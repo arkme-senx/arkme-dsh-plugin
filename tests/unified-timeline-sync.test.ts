@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { UnifiedChatTimelineService } from '../src/services/unified-chat-timeline-service.js'
 import { ArkmePluginError } from '../src/services/service-error.js'
+import { ArkmeUpstreamResponseError } from '../src/services/service.js'
 import { TimelineTokenCodec } from '../src/services/timeline-token.js'
 import { chatTimelineEventId } from '../src/services/timeline-event-id.js'
 import { UnifiedTimelineCache } from '../src/unified-timeline-cache.js'
@@ -30,6 +31,7 @@ function setup(unavailable = false, readbackMissing = false, createPort?: (port:
       case 'reserve': result = store.reserve(); break
       case 'invalidate-all': store.invalidateAll(); break
       case 'deny-scope': result = store.denyScope(command.scope, command.ticket, command.identity); break
+      case 'retire-windows': store.retireWindows(command.scope); break
       case 'confirm-access': result = store.confirmAccess(command.scope, command.ticket); break
       case 'read': result = readbackMissing ? undefined : store.read(command.scope, command.request, command.anchorId, command.latest); break
       case 'write': {
@@ -785,4 +787,87 @@ it.each([
   const reopened = new UnifiedTimelineCache(directory)
   try { expect(reopened.read(JSON.stringify(['test', 1, 'chat']), '', undefined, true)).toBeUndefined() }
   finally { reopened.close() }
+})
+
+it('retires stale SQLite projection pages and filtered world_public cards on chat_timeline_window_invalid while preserving synced native message bodies (R2-001)', async () => {
+  const { directory, owner, post } = setup()
+  const scope = JSON.stringify(['test', 1, 'chat'])
+  // Independently synced native message bodies must survive projection retirement.
+  await commitPinnedMessages(owner, 2, 1, [100, 200])
+
+  const worldCardItem = {
+    event_id: 'world-private-old',
+    kind: 'world_public',
+    source: 'world_public',
+    occurred_at: 150,
+    order_tie: 'world-private-old',
+    content_status: 'available',
+    payload: { record_uid: 'rec-world-old', nick_name: '好友' },
+  }
+  const worldReadySources = (worldCount: number) => CHAT_TIMELINE_SOURCES.map(source => ({
+    source,
+    status: 'ready' as const,
+    item_count: source === 'world_public' ? worldCount : source === 'wechat_import' ? 1 : 0,
+  }))
+  post.mockResolvedValueOnce(response('old-initial', {
+    timeline_items: [
+      { event_id: 'event-old', kind: 'wechat_import', source: 'wechat_import', occurred_at: 120, order_tie: 'event-old', content_status: 'available', payload: { text_content: 'old-initial' } },
+      worldCardItem,
+    ],
+    sources: worldReadySources(1),
+    newer_has_more: false,
+    newer_cursor: 'old-cursor-1',
+    window_token: 'win-old-1',
+  }))
+  const initial = await owner.read('ref')
+  const oldCursor = initial.unified!.newerCursor!
+  expect(initial.unified?.events.some(e => e.kind === 'world-public')).toBe(true)
+
+  // Commit a second page keyed by oldCursor too, so both latest=1 and cursor pages exist on disk.
+  post.mockResolvedValueOnce(response('old-newer-page', {
+    timeline_items: [
+      { event_id: 'event-old-2', kind: 'wechat_import', source: 'wechat_import', occurred_at: 160, order_tie: 'event-old-2', content_status: 'available', payload: { text_content: 'old-newer-page' } },
+      worldCardItem,
+    ],
+    sources: worldReadySources(1),
+    newer_has_more: true,
+    newer_cursor: 'old-cursor-2',
+    window_token: 'win-old-2',
+  }))
+  await owner.read('ref', { mode: 'newer', cursor: oldCursor })
+
+  // Private chat subscription scope changes -> upstream rejects oldCursor with chat_timeline_window_invalid.
+  post.mockRejectedValueOnce(new ArkmeUpstreamResponseError('arkme-code-2002', 'window invalid', false, 400, { reason: 'chat_timeline_window_invalid' }))
+  await expect(owner.read('ref', { mode: 'newer', cursor: oldCursor })).rejects.toMatchObject({ code: 'chat-timeline-window-invalid' })
+
+  // Client recovers with around; world_public stays status='ready' while the filtered card is absent.
+  post.mockResolvedValueOnce(response('fresh-around', {
+    timeline_items: [
+      { event_id: 'event-fresh', kind: 'wechat_import', source: 'wechat_import', occurred_at: 210, order_tie: 'event-fresh', content_status: 'available', payload: { text_content: 'fresh-around' } },
+    ],
+    sources: worldReadySources(0),
+    newer_has_more: true,
+    newer_cursor: 'fresh-cursor-1',
+    window_token: 'win-fresh-1',
+  }))
+  const recovered = await owner.read('ref', { mode: 'around', itemUid: '1', recordOwnerUserId: 2 })
+  expect(recovered.cache?.persistence).toBe('committed')
+  expect(recovered.unified?.events.some(e => e.kind === 'world-public')).toBe(false)
+
+  // Cold restart / preview reopen must NOT revive the stale world_public card or old cursor from SQLite,
+  // while independently synced native message bodies remain readable offline!
+  owner.reset()
+  await expect(owner.read('ref', { mode: 'newer', cursor: oldCursor, cacheOnly: true })).rejects.toMatchObject({ code: 'chat-timeline-cache-miss' })
+  const coldLatest = await owner.read('ref', { cacheOnly: true })
+  expect(coldLatest.unified?.events.some(e => e.kind === 'world-public')).toBe(false)
+  expect(coldLatest.unified?.newerCursor).toBeUndefined()
+  expect(coldLatest.items.map(item => item.itemUid)).toEqual(['1', '2'])
+
+  const reopened = new UnifiedTimelineCache(directory)
+  try {
+    expect(reopened.read(scope, '', undefined, true)).toBeUndefined()
+    const aroundCached = reopened.read(scope, '', recovered.unified!.events[0]!.eventId)
+    expect(aroundCached?.unified?.events.some(e => e.kind === 'world-public')).toBe(false)
+    expect(aroundCached?.unified?.newerCursor).toBe(recovered.unified!.newerCursor)
+  } finally { reopened.close() }
 })

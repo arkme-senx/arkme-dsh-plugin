@@ -140,7 +140,8 @@ export class UnifiedChatTimelineService {
   }
 
   private async queueInvalidation(sourceKey: string, timelineItemKey: string | undefined, terminal: boolean, refreshOnly: boolean,
-    denial?: { scope: string; userId: number; order: number; ticket: number | undefined; settle: (accepted: boolean, provisional?: boolean) => void | Promise<void> }): Promise<void> {
+    denial?: { scope: string; userId: number; order: number; ticket: number | undefined; settle: (accepted: boolean, provisional?: boolean) => void | Promise<void> },
+    retireWindowScope?: string): Promise<void> {
     if (this.disposed) return
     const known = this.knownSources.get(sourceKey)
     if (known) {
@@ -148,7 +149,7 @@ export class UnifiedChatTimelineService {
       known.refreshRevision++
       this.runtime.invalidateKey?.(this.runtime.requestScope(known.userId), 'unified-timeline:')
     }
-    const key = JSON.stringify([sourceKey, timelineItemKey ?? '', terminal, refreshOnly, denial?.scope])
+    const key = JSON.stringify([sourceKey, timelineItemKey ?? '', terminal, refreshOnly, denial?.scope, retireWindowScope])
     if (!this.pendingInvalidations.has(key) && this.pendingInvalidations.size >= 512) {
       // Arrival hints can be coalesced away; they must not erase durable bodies
       // during a large directory burst. Revocations always take precedence.
@@ -166,8 +167,10 @@ export class UnifiedChatTimelineService {
     }
     const command: TimelineCacheCommand = denial
       ? { kind: 'deny-scope', scope: denial.scope, identity: { account: `${this.runtime.config.environment}:${denial.userId}`, sourceKey }, ...(denial.ticket === undefined ? {} : { ticket: denial.ticket }) }
-      : { ...(known ? { kind: 'invalidate' as const, scope: known.scope } : { kind: 'invalidate-source' as const, sourceKey }),
-        ...(timelineItemKey ? { timelineItemKey } : {}), terminal, ...(refreshOnly ? { refreshOnly: true } : {}) }
+      : retireWindowScope !== undefined
+        ? { kind: 'retire-windows', scope: retireWindowScope }
+        : { ...(known ? { kind: 'invalidate' as const, scope: known.scope } : { kind: 'invalidate-source' as const, sourceKey }),
+          ...(timelineItemKey ? { timelineItemKey } : {}), terminal, ...(refreshOnly ? { refreshOnly: true } : {}) }
     if (denial && (this.pendingInvalidations.get(key)?.order ?? 0) > denial.order) {
       await this.drainInvalidations()
       return
@@ -422,6 +425,11 @@ export class UnifiedChatTimelineService {
       }
       if (error instanceof ArkmeUpstreamResponseError && error.code === 'arkme-code-2002'
         && objectValue(error.responseData).reason === 'chat_timeline_window_invalid') {
+        const current = await this.runtime.requireSession().catch(() => undefined)
+        if (!this.disposed && !signal.aborted && this.epoch === epoch
+          && current?.userId === session.userId && current?.refreshToken === session.refreshToken) {
+          await this.queueInvalidation(sourceKey, undefined, false, false, undefined, scope)
+        }
         throw new ArkmePluginError('chat-timeline-window-invalid', '当前时间线窗口需要重新加载', false, 409)
       }
       throw error
@@ -452,7 +460,7 @@ export class UnifiedChatTimelineService {
         joins.map(event => ({ ...objectValue(event.payload), join_at: event.occurred_at })),
         source, session, signal,
         mode === 'newer' && !query.reconcile ? 30 : 400,
-        mode === 'newer' && !query.reconcile ? () => { joinProfileTimedOut = true } : undefined,
+        () => { joinProfileTimedOut = true },
       ) : [],
     ]))
     const messageByRelation = new Map(messages.map(item => [item.timelineItemKey, item]))
@@ -605,6 +613,8 @@ export class UnifiedChatTimelineService {
       if (settled) await settled
     }
     return { ...result, cache: { origin: 'network', persistence: !persistPage ? 'deferred' : committed ? 'committed' : 'unavailable',
-      ...(committed ? { revision: result.cache?.revision ?? ticket! } : {}), stale: joinProfileTimedOut || state.refreshRevision !== refreshRevision || result.cache?.stale === true || !result.unified!.complete } }
+      ...(committed ? { revision: result.cache?.revision ?? ticket! } : {}),
+      stale: joinProfileTimedOut || state.refreshRevision !== refreshRevision || result.cache?.stale === true || !result.unified!.complete,
+      ...(joinProfileTimedOut ? { memberProfilesPending: true } : {}) } }
   }
 }

@@ -375,7 +375,9 @@ import {
 import {
   ConversationTimelineWatermarkTracker,
   planWindowInvalidRecovery,
+  resolveRebuiltViewport,
   unifiedWindowContainsAnchor,
+  unifiedWindowSourceAuthoritative,
 } from './conversation-timeline-coordinator.js'
 import {
   insertArkmeComposerMentionToken, reconcileArkmeComposerMentions, arkmeComposerAtomicDeletion,
@@ -3976,6 +3978,7 @@ export function ArkmeSurface({
     let rebuiltAround = false
     let readingAroundRecovery = false
     let rebuiltViewport: import('./conversation-memory-cache.js').ArkmeConversationViewportSnapshot | undefined
+    let rebuiltFallbackAnchorId: string | undefined
     let restoredLocalTimeline = false
     let restoredReadableTimeline = false
     let fellBackToDeferredLocal = false
@@ -4189,22 +4192,19 @@ export function ArkmeSurface({
           readingAroundRecovery = true
           if (recoveryPlan.fallbackAnchorId && recoveryPlan.fallbackAnchorId !== recoveryPlan.viewport.anchorId) {
             // Visible row was a non-anchorable card (e.g. world_public). Read around its nearest
-            // anchorable neighbor; if the card was filtered out by a subscription scope change while
-            // the neighbor is present, commit the fresh window and restore viewport to that neighbor.
+            // anchorable neighbor; only commit the fallback window when the card's source is
+            // authoritatively accounted for (not a transient `gap`) and the neighbor is present.
             const candidate = await readPage(conversationViewportAroundCursor(recoveryPlan.viewport))
             controller.signal.throwIfAborted()
             if (recoveryPlan.viewport.anchorId && unifiedWindowContainsAnchor(candidate.unified, recoveryPlan.viewport.anchorId)) {
               page = candidate
               rebuiltViewport = recoveryPlan.viewport
-            } else if (unifiedWindowContainsAnchor(candidate.unified, recoveryPlan.fallbackAnchorId)) {
-              const fallbackOffset = bodyRef.current === null ? undefined : arkmeConversationAnchorOffset(bodyRef.current, recoveryPlan.fallbackAnchorId)
-              const { anchorOffset: _staleOffset, ...baseFallbackViewport } = recoveryPlan.viewport
+              rebuiltFallbackAnchorId = recoveryPlan.fallbackAnchorId
+            } else if (unifiedWindowContainsAnchor(candidate.unified, recoveryPlan.fallbackAnchorId)
+              && unifiedWindowSourceAuthoritative(candidate.unified, recoveryPlan.fallbackSource)) {
               page = candidate
-              rebuiltViewport = {
-                ...baseFallbackViewport,
-                anchorId: recoveryPlan.fallbackAnchorId,
-                ...(fallbackOffset === undefined ? {} : { anchorOffset: fallbackOffset }),
-              }
+              rebuiltViewport = recoveryPlan.viewport
+              rebuiltFallbackAnchorId = recoveryPlan.fallbackAnchorId
             } else {
               throw new Error('已保留阅读位置，暂时无法恢复该历史消息，请重试或重新定位')
             }
@@ -4227,7 +4227,8 @@ export function ArkmeSurface({
         && selfFeedAuthorityChanged(caught.body.code))
       const missingConversationRead = !readingAroundRecovery
         && ((cursor?.unified !== undefined && cursor.unified.mode !== 'around')
-          || (cursor === undefined && !initialSavedViewport?.messageAnchor
+          || (cursor === undefined
+            && !(initialSavedViewport !== undefined && conversationViewportAroundCursor(initialSavedViewport) !== undefined)
             && !(intent === 'newer-refresh' && refreshWindow?.mode === 'around')))
       if (selfAccessChanged || sourceIsChat && invalidatesTimelineAccess(caught, missingConversationRead)) {
         // Abort competing in-flight timeline reads so they cannot repopulate a revoked window.
@@ -4446,10 +4447,20 @@ export function ArkmeSurface({
         // avoid rewriting scrollTop with an anchor restore while scrolling downward, unless a
         // `chat-timeline-window-invalid` recovery rebuilt the entire window.
         if (rebuilt || !(direction === 'newer' && intent === 'history' && (hadCachedTimeline || restoredLocalTimeline))) {
+          const resolvedRebuiltViewport = rebuilt
+            ? resolveRebuiltViewport({
+              rebuiltWindow: unified,
+              liveViewport: body === null ? undefined
+                : arkmeConversationViewport(body, rebuiltViewport?.stickToBottom ? 'latest-anchor' : 'history'),
+              plannedViewport: rebuiltViewport,
+              fallbackAnchorId: rebuiltFallbackAnchorId,
+              measureAnchorOffset: body === null ? undefined : id => arkmeConversationAnchorOffset(body, id),
+            })
+            : undefined
           pendingViewportRestoreRef.current = {
             sourceKey,
-            followLatest: rebuilt && rebuiltViewport !== undefined ? rebuiltViewport.stickToBottom === true : followLatest,
-            viewport: rebuilt && rebuiltViewport !== undefined ? rebuiltViewport
+            followLatest: rebuilt && resolvedRebuiltViewport !== undefined ? resolvedRebuiltViewport.stickToBottom === true : followLatest,
+            viewport: rebuilt && resolvedRebuiltViewport !== undefined ? resolvedRebuiltViewport
               : intent === 'return-to-latest' ? { scrollTop: 0, stickToBottom: true }
                 : !hadCachedTimeline && !restoredLocalTimeline ? initialSavedViewport
                   : body === null ? conversationCacheRef.current.getViewport(sourceKey)
@@ -4497,6 +4508,9 @@ export function ArkmeSurface({
         latestDelta: latestDeltaAfterRead,
         latestInterwoven: latestInterwovenAfterRead,
       })
+      if (!cachedHistory && page.cache?.memberProfilesPending !== true && authoritativeRead) {
+        timelineRefreshScheduler.clearRetry(`${sourceKey}:member-profiles:`)
+      }
       if (generation === timelineGenerationRef.current && windowRevision === timelineWindowRevisionRef.current
         && needsPostReadCatchup) {
         if (direction !== 'older' && direction !== 'newer' && catchupPass < 2) await loadTimeline(undefined, true, 40, 'refresh', catchupPass + 1)
@@ -4504,7 +4518,8 @@ export function ArkmeSurface({
       } else if (generation === timelineGenerationRef.current && windowRevision === timelineWindowRevisionRef.current
         && (direction === 'refresh' && !authoritativeRead
           || direction === 'newer'
-          || direction === 'older' && !cachedHistory)) {
+          || direction === 'older' && !cachedHistory
+          || !cachedHistory && page.cache?.memberProfilesPending === true)) {
         const reconcile = pendingTimelineReconcile(sourceKey, source.canonicalChatSourceKey, tailOnlyHistoricalWindow)
         const shouldRetryAfterPaging = reconcile.deltaPending || (reconcile.interwovenPending && reconcile.interwovenScheduled)
         if (direction === 'refresh' && !authoritativeRead ? reconcile.pending : (direction === 'newer' || direction === 'older') && shouldRetryAfterPaging) {
@@ -4512,11 +4527,11 @@ export function ArkmeSurface({
           timelineRefreshScheduler.retry(direction === 'refresh'
             ? reconcile.retryKey
             : `${reconcile.retryKey}:${direction}:${pageCursor ?? 'end'}`)
-        } else if (cursor?.unified?.mode === 'newer' && !rebuilt && !cachedHistory && page.cache?.stale === true) {
-          // A direct `mode=newer` read whose 30ms member-join profile budget timed out returns
-          // `cache.stale=true` with generic names; schedule a bounded 400ms-budget refresh even
-          // when no realtime invalidation revision is pending.
-          timelineRefreshScheduler.retry(`${sourceKey}:newer-stale:${unified.newerCursor ?? 'end'}`)
+        } else if (!cachedHistory && page.cache?.memberProfilesPending === true) {
+          // Member-join profile lookup timed out on fast `newer` or compensation `refresh`;
+          // schedule a bounded refresh keyed independently of pagination cursors so paging does not
+          // reset the retry budget and ordinary auxiliary source gaps never trigger extra refreshes.
+          timelineRefreshScheduler.retry(`${sourceKey}:member-profiles:${reconcile.retryKey}`)
         }
       }
       return

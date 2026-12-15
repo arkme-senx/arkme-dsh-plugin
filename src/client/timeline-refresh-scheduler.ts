@@ -25,6 +25,13 @@ export class TimelineRefreshScheduler {
     return true
   }
 
+  clearRetry(prefix?: string): void {
+    if (prefix === undefined || this.retryKey.startsWith(prefix)) {
+      this.retryKey = ''
+      this.retries = 0
+    }
+  }
+
   begin(consumesRefresh: boolean): () => void {
     const generation = this.generation
     this.readers++

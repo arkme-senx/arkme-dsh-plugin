@@ -281,6 +281,20 @@ export class UnifiedTimelineCache {
       this.db.exec('COMMIT'); return true
     } catch (error) { this.db.exec('ROLLBACK'); throw error }
   }
+  /** Drops invalidated projection windows and their stale cursors/auxiliary rows while preserving independently synced native message bodies. */
+  retireWindows(scope: string): void {
+    const fence = this.reserve()
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      this.prepare('INSERT INTO scopes VALUES (?,?) ON CONFLICT(scope) DO UPDATE SET fence=max(scopes.fence,excluded.fence)').run(scope, fence)
+      const retired = this.prepare('SELECT request FROM pages WHERE scope=? AND ticket<=?').all(scope, fence)
+      for (const row of retired) this.remove(scope, String(row.request))
+      this.collect(scope)
+      this.prepare('DELETE FROM sources WHERE scope=? AND NOT EXISTS (SELECT 1 FROM pages WHERE pages.scope=sources.scope)').run(scope)
+      this.pruneScopeFences()
+      this.db.exec('COMMIT')
+    } catch (error) { this.db.exec('ROLLBACK'); throw error }
+  }
   private clearDeniedScope(scope: string, ticket = this.reserve(), identity?: { account: string; sourceKey: string }): void {
     this.prepare('INSERT INTO scopes VALUES (?,?) ON CONFLICT(scope) DO UPDATE SET fence=max(scopes.fence,excluded.fence)').run(scope, ticket)
     this.prepare('DELETE FROM entries WHERE scope=?').run(scope)

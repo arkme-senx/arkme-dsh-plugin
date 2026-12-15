@@ -106,14 +106,17 @@ function makeAroundPage(
     windowTokens?: string[]
     extraEvents?: ArkmeUnifiedTimelineEvent[]
     teamMembershipStatus?: 'ready' | 'gap'
-    cache?: { origin: 'local' | 'network'; persistence: 'committed' | 'unavailable' | 'deferred'; revision?: number; stale: boolean }
+    worldPublicStatus?: 'ready' | 'gap' | 'not_applicable'
+    cache?: { origin: 'local' | 'network'; persistence: 'committed' | 'unavailable' | 'deferred'; revision?: number; stale: boolean; memberProfilesPending?: boolean }
   },
 ) {
   const windowTokens = opts.windowTokens ?? ['tok-around-1']
   const primaryToken = windowTokens[0]
   const extraEvents = opts.extraEvents ?? []
   const teamMembershipStatus = opts.teamMembershipStatus ?? 'ready'
+  const worldPublicStatus = opts.worldPublicStatus ?? 'ready'
   const teamMembershipCount = extraEvents.filter(event => event.source === 'team_membership').length
+  const worldPublicCount = extraEvents.filter(event => event.source === 'world_public').length
   const olderHasMore = opts.olderHasMore ?? false
   const unified: ArkmeUnifiedTimelineWindow = {
     protocolVersion: 2,
@@ -132,10 +135,10 @@ function makeAroundPage(
     ],
     sources: CHAT_TIMELINE_SOURCES.map(src => ({
       source: src,
-      status: src === 'team_membership' ? teamMembershipStatus : 'ready' as const,
-      itemCount: src === 'messages' ? items.length : src === 'team_membership' ? teamMembershipCount : 0,
+      status: src === 'team_membership' ? teamMembershipStatus : src === 'world_public' ? worldPublicStatus : 'ready' as const,
+      itemCount: src === 'messages' ? items.length : src === 'team_membership' ? teamMembershipCount : src === 'world_public' ? worldPublicCount : 0,
     })),
-    complete: teamMembershipStatus === 'ready',
+    complete: teamMembershipStatus === 'ready' && worldPublicStatus !== 'gap',
     windowTokens,
     hasMore: olderHasMore,
     olderHasMore,
@@ -1875,7 +1878,7 @@ describe('ArkmeSurface bottom newer-loading UX and refresh unblocking', () => {
     expect(renderedText(renderer!.toJSON())).toContain('重试加载')
   })
 
-  it('schedules a coalesced follow-up refresh when foreground-entry tail check hits a transient failure with no further realtime events (R1-004)', async () => {
+  it('schedules a coalesced follow-up refresh when foreground-entry tail check hits a transient failure with no further realtime events (R1-004/R2-006)', async () => {
     const caughtUpGroup: ArkmeSourceItem = { ...group, latestSequence: 101, unreadCount: 0, readSequence: 101 }
     const otherGroup: ArkmeSourceItem = {
       ...group,
@@ -1890,8 +1893,10 @@ describe('ArkmeSurface bottom newer-loading UX and refresh unblocking', () => {
     arkmeUi.selectSource(caughtUpGroup)
 
     const { ArkmeClientError } = await import('../../src/client/api.js')
-    let transientFailedOnce = false
-    let followUpCalls = 0
+    let transientDown = true
+    let newerTailCalls = 0
+    let scheduledRefreshCalls = 0
+    let initialized = false
     state.callArkme.mockImplementation(async (operation: string, params?: any) => {
       if (operation === 'user.profile' || operation === 'user.profile.refresh') return { profile: null, cachedAtMillis: 1, revision: 1 }
       if (operation === 'files.send.tasks') return []
@@ -1905,17 +1910,21 @@ describe('ArkmeSurface bottom newer-loading UX and refresh unblocking', () => {
           })
         }
         const reqMode = params?.cursor?.unified?.mode ?? 'initial'
-        if (!transientFailedOnce && reqMode === 'initial') {
+        if (!initialized && reqMode === 'initial') {
+          initialized = true
           return makeAroundPage(caughtUpGroup, [makeMessage(100, 'cached-100'), makeMessage(101, 'cached-101')], {
             newerHasMore: false, newerCursor: 'after-101', windowTokens: ['tok-cached-101'],
             cache: { origin: 'network', persistence: 'committed', stale: false },
           })
         }
-        if (reqMode === 'newer' && !transientFailedOnce) {
-          transientFailedOnce = true
-          throw new ArkmeClientError({ code: 'arkme-network-error', message: 'network blip', retryable: true })
+        if (reqMode === 'newer') {
+          newerTailCalls += 1
+          if (transientDown) {
+            // Non-retryable client network error exhausts loadTimeline immediately (does not succeed inside retryArkmeRead).
+            throw new ArkmeClientError({ code: 'arkme-read-exhausted', message: 'upstream down', retryable: true })
+          }
         }
-        followUpCalls += 1
+        scheduledRefreshCalls += 1
         return makeAroundPage(caughtUpGroup, [makeMessage(100, 'cached-100'), makeMessage(101, 'cached-101'), makeMessage(102, 'recovered-gap-102')], {
           newerHasMore: false, newerCursor: 'after-102', windowTokens: ['tok-recovered-102'],
           cache: { origin: 'network', persistence: 'committed', stale: false },
@@ -1937,22 +1946,26 @@ describe('ArkmeSurface bottom newer-loading UX and refresh unblocking', () => {
       await new Promise(resolve => setTimeout(resolve, 40))
     })
 
-    // Re-enter with sequenceGap=1 -> foreground tail hits transient failure, keeps cached rows visible,
-    // and schedules coalesced 1000ms refresh without needing any further realtime events.
+    // Re-enter with sequenceGap=1 while upstream is down -> foreground tail fails out of loadTimeline,
+    // keeps cached rows visible, and schedules coalesced 1000ms refresh without needing realtime events.
     await act(async () => {
       arkmeChatDirectory.publish([{ ...caughtUpGroup, latestSequence: 102 }, otherGroup])
       arkmeUi.selectSource({ ...caughtUpGroup, latestSequence: 102 })
-      await new Promise(resolve => setTimeout(resolve, 60))
+      await new Promise(resolve => setTimeout(resolve, 80))
     })
-    expect(transientFailedOnce).toBe(true)
+    expect(newerTailCalls).toBeGreaterThanOrEqual(1)
+    expect(scheduledRefreshCalls).toBe(0)
     expect(renderedText(renderer!.toJSON())).toContain('cached-100')
+    expect(renderedText(renderer!.toJSON())).not.toContain('recovered-gap-102')
 
+    // Upstream recovers with zero further realtime events; only the 1000ms scheduled refresh fetches msg-102.
+    transientDown = false
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 1150)) })
-    expect(followUpCalls).toBeGreaterThanOrEqual(1)
+    expect(scheduledRefreshCalls).toBe(1)
     expect(renderedText(renderer!.toJSON())).toContain('recovered-gap-102')
   })
 
-  it('schedules a bounded refresh to hydrate generic member-join names when direct mode=newer returns cache.stale=true with zero invalidations (R1-005)', async () => {
+  it('retries member-profile compensation when first refresh also times out, hydrates real name on recovery, and stays bounded (R1-005/R2-003)', async () => {
     arkmeChatDirectory.publish([group])
     arkmeUi.showConversationTarget(group, 'msg-100', 1_700_000_100_000, 7)
 
@@ -1987,17 +2000,27 @@ describe('ArkmeSurface bottom newer-loading UX and refresh unblocking', () => {
         })
       }
       if (operation === 'source.timeline' && params?.cursor?.unified?.mode === 'newer') {
-        // Direct newer timed out its 30ms member-join profile budget -> returns generic name + cache.stale=true.
+        // Direct newer timed out its 30ms member-join profile budget -> returns generic name + memberProfilesPending=true.
         return makeAroundPage(group, [makeMessage(102)], {
           newerHasMore: true,
           newerCursor: 'after-102',
           windowTokens: ['tok-newer-stale-join'],
           extraEvents: [makeJoinNotice('群成员')],
-          cache: { origin: 'network', persistence: 'deferred', stale: true },
+          cache: { origin: 'network', persistence: 'deferred', stale: true, memberProfilesPending: true },
         })
       }
       if (operation === 'source.timeline' && params?.cursor?.unified?.mode === 'refresh') {
         refreshCalls += 1
+        if (refreshCalls === 1) {
+          // First 400ms compensation refresh ALSO times out -> keeps memberProfilesPending=true so a 2nd bounded retry runs!
+          return makeAroundPage(group, [makeMessage(99), makeMessage(100), makeMessage(101), makeMessage(102)], {
+            newerHasMore: true,
+            newerCursor: 'after-102',
+            windowTokens: ['tok-refreshed-still-pending'],
+            extraEvents: [makeJoinNotice('群成员')],
+            cache: { origin: 'network', persistence: 'deferred', stale: true, memberProfilesPending: true },
+          })
+        }
         return makeAroundPage(group, [makeMessage(99), makeMessage(100), makeMessage(101), makeMessage(102)], {
           newerHasMore: true,
           newerCursor: 'after-102',
@@ -2021,9 +2044,241 @@ describe('ArkmeSurface bottom newer-loading UX and refresh unblocking', () => {
     })
     expect(renderedText(renderer!.toJSON())).toContain('群成员')
 
-    // Bounded compensation refresh runs after 250ms with zero realtime invalidations and hydrates 'Alice'.
-    await act(async () => { await new Promise(resolve => setTimeout(resolve, 400)) })
-    expect(refreshCalls).toBe(1)
+    // 1st compensation refresh runs at ~250ms (still timed out), 2nd runs at ~500ms and hydrates 'Alice'.
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 750)) })
+    expect(refreshCalls).toBe(2)
     expect(renderedText(renderer!.toJSON())).toContain('Alice')
+    // No further retries after hydration succeeds.
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 400)) })
+    expect(refreshCalls).toBe(2)
+  })
+
+  it('does not trigger extra full-window refresh for ordinary auxiliary source gaps on mode=newer and bounds member-profile retries across cursor changes (R2-003)', async () => {
+    arkmeChatDirectory.publish([group])
+    arkmeUi.showConversationTarget(group, 'msg-100', 1_700_000_100_000, 7)
+
+    let newerPage = 0
+    let refreshCalls = 0
+    state.callArkme.mockImplementation(async (operation: string, params?: any) => {
+      if (operation === 'user.profile' || operation === 'user.profile.refresh') return { profile: null, cachedAtMillis: 1, revision: 1 }
+      if (operation === 'files.send.tasks') return []
+      if (operation === 'source.interwoven-moments') return { state: 'disabled', moments: [], preparedAtMillis: 1 }
+      if (operation === 'source.members') return { source: group, items: [], total: 0, activeCount: 0 }
+      if (operation === 'source.timeline-around') {
+        return makeAroundPage(group, [makeMessage(99), makeMessage(100), makeMessage(101)], {
+          newerHasMore: true,
+          newerCursor: 'after-101',
+          windowTokens: ['tok-around-gap-only'],
+          cache: { origin: 'network', persistence: 'committed', stale: false },
+        })
+      }
+      if (operation === 'source.timeline' && params?.cursor?.unified?.mode === 'newer') {
+        newerPage += 1
+        if (newerPage === 1) {
+          // Auxiliary source gap ONLY (cache.stale=true, NO memberProfilesPending) -> must NOT schedule full-window refresh!
+          return makeAroundPage(group, [makeMessage(102)], {
+            newerHasMore: true,
+            newerCursor: 'after-102',
+            windowTokens: ['tok-gap-102'],
+            teamMembershipStatus: 'gap',
+            cache: { origin: 'network', persistence: 'committed', stale: true },
+          })
+        }
+        // Subsequent pages have persistent memberProfilesPending across changing cursors -> budget must NOT reset per cursor.
+        return makeAroundPage(group, [makeMessage(101 + newerPage)], {
+          newerHasMore: true,
+          newerCursor: `after-${101 + newerPage}`,
+          windowTokens: [`tok-pending-${101 + newerPage}`],
+          cache: { origin: 'network', persistence: 'deferred', stale: true, memberProfilesPending: true },
+        })
+      }
+      if (operation === 'source.timeline' && params?.cursor?.unified?.mode === 'refresh') {
+        refreshCalls += 1
+        return makeAroundPage(group, [makeMessage(99), makeMessage(100), makeMessage(101), makeMessage(102), makeMessage(103)], {
+          newerHasMore: true,
+          newerCursor: `after-${101 + newerPage}`,
+          windowTokens: [`tok-refresh-pending-${refreshCalls}`],
+          cache: { origin: 'network', persistence: 'deferred', stale: true, memberProfilesPending: true },
+        })
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    const body = createBodyMock()
+    await act(async () => {
+      renderer = mountSurface(body)
+      await new Promise(resolve => setTimeout(resolve, 40))
+    })
+
+    // Page 1: ordinary auxiliary source gap (no memberProfilesPending) -> zero full-window refresh.
+    await act(async () => {
+      newerObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
+      await new Promise(resolve => setTimeout(resolve, 400))
+    })
+    expect(newerPage).toBe(1)
+    expect(refreshCalls).toBe(0)
+
+    // Pages 2, 3, 4: changing cursors all return memberProfilesPending=true -> shared retry key caps total refreshes at <= 2!
+    for (let step = 0; step < 3; step += 1) {
+      await act(async () => {
+        newerObservers.at(-1)!([{ isIntersecting: false } as IntersectionObserverEntry], {} as IntersectionObserver)
+        newerObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
+        await new Promise(resolve => setTimeout(resolve, 350))
+      })
+    }
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 400)) })
+    expect(newerPage).toBeGreaterThanOrEqual(4)
+    expect(refreshCalls).toBeLessThanOrEqual(2)
+  })
+
+  it('preserves user scroll position made while around recovery is in flight instead of yanking back to pre-request anchor (R2-002)', async () => {
+    arkmeChatDirectory.publish([group])
+    arkmeUi.showConversationTarget(group, 'msg-100', 1_700_000_100_000, 7)
+
+    const { ArkmeClientError } = await import('../../src/client/api.js')
+    const aroundPending = deferred<ReturnType<typeof makeAroundPage>>()
+    state.callArkme.mockImplementation(async (operation: string, params?: any) => {
+      if (operation === 'user.profile' || operation === 'user.profile.refresh') return { profile: null, cachedAtMillis: 1, revision: 1 }
+      if (operation === 'files.send.tasks') return []
+      if (operation === 'source.interwoven-moments') return { state: 'disabled', moments: [], preparedAtMillis: 1 }
+      if (operation === 'source.members') return { source: group, items: [], total: 0, activeCount: 0 }
+      if (operation === 'source.timeline-around') {
+        return makeAroundPage(group, [makeMessage(99), makeMessage(100, 'pre-scroll-100'), makeMessage(101, 'in-flight-scroll-101')], {
+          newerHasMore: true,
+          newerCursor: 'expired-cursor-scroll',
+          windowTokens: ['tok-scroll-old'],
+          cache: { origin: 'network', persistence: 'committed', stale: false },
+        })
+      }
+      if (operation === 'source.timeline' && params?.cursor?.unified?.mode === 'newer') {
+        throw new ArkmeClientError({ code: 'chat-timeline-window-invalid', message: 'window expired', retryable: false })
+      }
+      if (operation === 'source.timeline' && params?.cursor?.unified?.mode === 'around') {
+        return aroundPending.promise
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    let row100Top = 40
+    let row101Top = 200
+    const row100 = {
+      dataset: { arkmeConversationRow: 'message:msg-100', arkmeMessageItemUid: 'msg-100', arkmeMessageOwnerId: '7' },
+      getBoundingClientRect: () => ({ top: row100Top, bottom: row100Top + 60, height: 60 }),
+    }
+    const row101 = {
+      dataset: { arkmeConversationRow: 'message:msg-101', arkmeMessageItemUid: 'msg-101', arkmeMessageOwnerId: '7' },
+      getBoundingClientRect: () => ({ top: row101Top, bottom: row101Top + 60, height: 60 }),
+    }
+    const body = createBodyMock()
+    body.scrollTop = 300
+    body.scrollHeight = 2000
+
+    await act(async () => {
+      renderer = mountSurface(body)
+      await new Promise(resolve => setTimeout(resolve, 40))
+    })
+
+    // Start newer paging while msg-100 is at top=40 -> triggers delayed around recovery.
+    body.querySelectorAll = () => [row100, row101] as any
+    await act(async () => {
+      newerObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
+      await new Promise(resolve => setTimeout(resolve, 30))
+    })
+
+    // While around recovery is still in flight, the user scrolls down so msg-101 is now visible at top=30 (scrollTop=1050).
+    body.scrollTop = 1050
+    row100Top = -120
+    row101Top = 30
+    body.querySelectorAll = () => [row101] as any
+
+    // Resolve rebuilt around window containing both msg-100 and msg-101 -> must stay anchored on msg-101 at scrollTop=1050!
+    await act(async () => {
+      aroundPending.resolve(makeAroundPage(group, [makeMessage(100, 'pre-scroll-100'), makeMessage(101, 'in-flight-scroll-101'), makeMessage(102, 'rebuilt-102')], {
+        newerHasMore: true,
+        newerCursor: 'fresh-cursor-scroll',
+        windowTokens: ['tok-scroll-rebuilt'],
+        cache: { origin: 'network', persistence: 'committed', stale: false },
+      }))
+      await new Promise(resolve => setTimeout(resolve, 50))
+    })
+    expect(renderedText(renderer!.toJSON())).toContain('rebuilt-102')
+    expect(body.scrollTop).toBe(1050)
+  })
+
+  it('preserves cached window instead of dropping visible world_public card when around rebuild omits it due to transient source gap (R2-004)', async () => {
+    const privateChat: ArkmeSourceItem = {
+      sourceRef: 'source-private-gap',
+      sourceKey: 'private_chat:peer-gap',
+      kind: 'private_chat',
+      displayName: '私聊好友Gap',
+      latestPreview: '最新消息',
+      activeAtMillis: 1_700_000_999_000,
+      unreadCount: 0,
+      latestSequence: 120,
+      readSequence: 100,
+    }
+    arkmeChatDirectory.publish([privateChat])
+    arkmeUi.showConversationTarget(privateChat, 'msg-100', 1_700_000_100_000, 7)
+
+    const { ArkmeClientError } = await import('../../src/client/api.js')
+    const worldCard: ArkmeUnifiedTimelineEvent = {
+      kind: 'world-public',
+      eventId: 'world-gap-100',
+      source: 'world_public',
+      occurredAtMillis: 1_700_000_100_500,
+      orderTie: 'world-gap-100',
+      windowToken: 'tok-gap-old',
+      contentStatus: 'available',
+      recordRef: 'rec-gap-world',
+      authorName: '好友公开快记',
+    }
+    state.callArkme.mockImplementation(async (operation: string, params?: any) => {
+      if (operation === 'user.profile' || operation === 'user.profile.refresh') return { profile: null, cachedAtMillis: 1, revision: 1 }
+      if (operation === 'files.send.tasks') return []
+      if (operation === 'source.interwoven-moments') return { state: 'disabled', moments: [], preparedAtMillis: 1 }
+      if (operation === 'source.members') return { source: privateChat, items: [], total: 0, activeCount: 0 }
+      if (operation === 'source.timeline-around') {
+        return makeAroundPage(privateChat, [makeMessage(99), makeMessage(100, 'gap-kept-100'), makeMessage(101)], {
+          newerHasMore: true,
+          newerCursor: 'expired-gap-cursor',
+          windowTokens: ['tok-gap-old'],
+          extraEvents: [worldCard],
+          cache: { origin: 'network', persistence: 'committed', stale: false },
+        })
+      }
+      if (operation === 'source.timeline' && params?.cursor?.unified?.mode === 'newer') {
+        throw new ArkmeClientError({ code: 'chat-timeline-window-invalid', message: 'window invalid', retryable: false })
+      }
+      if (operation === 'source.timeline' && params?.cursor?.unified?.mode === 'around') {
+        // world_public timed out (status='gap'), so card absence is NOT authoritative scope filtering!
+        return makeAroundPage(privateChat, [makeMessage(100, 'gap-kept-100'), makeMessage(101), makeMessage(102, 'gap-rebuilt-102')], {
+          newerHasMore: true,
+          newerCursor: 'fresh-gap-cursor',
+          windowTokens: ['tok-gap-rebuilt'],
+          worldPublicStatus: 'gap',
+          cache: { origin: 'network', persistence: 'committed', stale: true },
+        })
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    const body = createBodyMock()
+    await act(async () => {
+      renderer = mountSurface(body)
+      await new Promise(resolve => setTimeout(resolve, 40))
+    })
+    expect(renderedText(renderer!.toJSON())).toContain('对方发布了一条新的公开快记')
+
+    body.querySelectorAll = () => [{
+      dataset: { arkmeConversationRow: 'world-gap-100' },
+      getBoundingClientRect: () => ({ top: 40, bottom: 100, height: 60 }),
+    }] as any
+    await act(async () => {
+      newerObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
+      await new Promise(resolve => setTimeout(resolve, 60))
+    })
+    // Existing visible world card MUST be preserved when world_public was only a transient gap.
+    expect(renderedText(renderer!.toJSON())).toContain('对方发布了一条新的公开快记')
+    expect(renderedText(renderer!.toJSON())).not.toContain('gap-rebuilt-102')
   })
 })

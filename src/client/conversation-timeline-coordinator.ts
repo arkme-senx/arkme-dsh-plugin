@@ -302,6 +302,8 @@ export type WindowInvalidRecoveryPlan =
     readonly viewport: ArkmeConversationViewportSnapshot
     /** Nearest anchorable neighbor fallback when the visible row itself was a non-anchorable card (e.g. world_public). */
     readonly fallbackAnchorId?: string
+    /** Timeline source of the original non-anchorable row so fallback commit distinguishes authoritative filtering from transient source gaps. */
+    readonly fallbackSource?: ArkmeUnifiedTimelineEvent['source']
   }
   | { readonly kind: 'preserve-error'; readonly message: string }
 
@@ -322,6 +324,64 @@ export function unifiedWindowContainsAnchor(
   anchorId: string,
 ): boolean {
   return unified?.events.some(event => eventMatchesAnchorId(event, anchorId)) === true
+}
+
+/**
+ * Returns true when `source` is authoritatively accounted for in `unified` (i.e. not a transient `gap`),
+ * allowing a missing non-anchorable card to be treated as filtered rather than timed out.
+ */
+export function unifiedWindowSourceAuthoritative(
+  unified: Pick<ArkmeUnifiedTimelineWindow, 'sources' | 'complete'> | undefined,
+  source: ArkmeUnifiedTimelineEvent['source'] | undefined,
+): boolean {
+  if (unified === undefined) return false
+  if (source === undefined) return unified.complete
+  const status = unified.sources.find(entry => entry.source === source)
+  return status !== undefined ? status.status !== 'gap' : unified.complete
+}
+
+/**
+ * Resolves the viewport snapshot right before committing a rebuilt window so user scrolling
+ * while the recovery request was in flight is preserved whenever the currently visible row
+ * exists in the rebuilt window.
+ */
+export function resolveRebuiltViewport(params: {
+  readonly rebuiltWindow: Pick<ArkmeUnifiedTimelineWindow, 'events'> | undefined
+  readonly liveViewport: ArkmeConversationViewportSnapshot | undefined
+  readonly plannedViewport: ArkmeConversationViewportSnapshot | undefined
+  readonly fallbackAnchorId?: string | undefined
+  readonly measureAnchorOffset?: ((anchorId: string) => number | undefined) | undefined
+}): ArkmeConversationViewportSnapshot | undefined {
+  const { rebuiltWindow, liveViewport, plannedViewport, fallbackAnchorId, measureAnchorOffset } = params
+  if (liveViewport?.stickToBottom === true && plannedViewport?.stickToBottom === true) {
+    return { scrollTop: 0, stickToBottom: true }
+  }
+  if (liveViewport?.anchorId && unifiedWindowContainsAnchor(rebuiltWindow, liveViewport.anchorId)) {
+    return { ...liveViewport, stickToBottom: false }
+  }
+  if (plannedViewport?.anchorId && unifiedWindowContainsAnchor(rebuiltWindow, plannedViewport.anchorId)) {
+    const liveOffset = measureAnchorOffset?.(plannedViewport.anchorId)
+    const { anchorOffset: plannedOffset, ...basePlanned } = plannedViewport
+    const nextOffset = liveOffset ?? plannedOffset
+    return {
+      ...basePlanned,
+      ...(liveViewport === undefined ? {} : { scrollTop: liveViewport.scrollTop }),
+      stickToBottom: false,
+      ...(nextOffset === undefined ? {} : { anchorOffset: nextOffset }),
+    }
+  }
+  if (fallbackAnchorId && unifiedWindowContainsAnchor(rebuiltWindow, fallbackAnchorId)) {
+    const liveOffset = measureAnchorOffset?.(fallbackAnchorId)
+    const { anchorOffset: _staleOffset, ...basePlanned } = plannedViewport ?? { scrollTop: liveViewport?.scrollTop ?? 0, stickToBottom: false }
+    return {
+      ...basePlanned,
+      ...(liveViewport === undefined ? {} : { scrollTop: liveViewport.scrollTop }),
+      stickToBottom: false,
+      anchorId: fallbackAnchorId,
+      ...(liveOffset === undefined ? {} : { anchorOffset: liveOffset }),
+    }
+  }
+  return plannedViewport
 }
 
 interface AnchorableEventLocator {
@@ -444,7 +504,10 @@ export function planWindowInvalidRecovery(params: {
         ...(locator.contextRef ? { contextRef: locator.contextRef } : {}),
         ...(locator.systemRef ? { systemRef: locator.systemRef } : {}),
       },
-      ...(locator.anchorId !== originalAnchorId ? { fallbackAnchorId: locator.anchorId } : {}),
+      ...(locator.anchorId !== originalAnchorId ? {
+        fallbackAnchorId: locator.anchorId,
+        fallbackSource: events[targetIndex]!.source,
+      } : {}),
     }
   }
 

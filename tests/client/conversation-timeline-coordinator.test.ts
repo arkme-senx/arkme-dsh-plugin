@@ -2,7 +2,9 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   ConversationTimelineWatermarkTracker,
   planWindowInvalidRecovery,
+  resolveRebuiltViewport,
   unifiedWindowContainsAnchor,
+  unifiedWindowSourceAuthoritative,
 } from '../../src/client/conversation-timeline-coordinator.js'
 import { readConversationTimelineEntry } from '../../src/client/conversation-timeline-refresh.js'
 import { CHAT_TIMELINE_SOURCES, type ArkmeUnifiedTimelineEvent, type ArkmeUnifiedTimelineWindow } from '../../src/unified-chat-timeline.js'
@@ -186,8 +188,17 @@ describe('planWindowInvalidRecovery', () => {
     expect(plan.viewport.messageAnchor?.itemUid).toBe('msg-96')
     expect(plan.viewport.anchorId).toBe('world-public-95')
     expect(plan.fallbackAnchorId).toBe('message:msg-96')
+    expect(plan.fallbackSource).toBe('world_public')
     expect(unifiedWindowContainsAnchor(makeWindow([makeMessageEvent(95), makeMessageEvent(96)]), 'world-public-95')).toBe(false)
     expect(unifiedWindowContainsAnchor(makeWindow([makeMessageEvent(95), makeMessageEvent(96)]), 'message:msg-96')).toBe(true)
+    expect(unifiedWindowSourceAuthoritative({
+      complete: true,
+      sources: CHAT_TIMELINE_SOURCES.map(source => ({ source, status: 'ready' as const, itemCount: 0 })),
+    }, 'world_public')).toBe(true)
+    expect(unifiedWindowSourceAuthoritative({
+      complete: false,
+      sources: CHAT_TIMELINE_SOURCES.map(source => ({ source, status: source === 'world_public' ? 'gap' as const : 'ready' as const, itemCount: 0 })),
+    }, 'world_public')).toBe(false)
 
     // When rebuilt window includes 'world-public-95', recovery succeeds.
     const readWithCard = vi.fn(async (): Promise<ArkmeTimelinePage> => ({
@@ -293,5 +304,37 @@ describe('planWindowInvalidRecovery', () => {
       savedReading: { scrollTop: 100, stickToBottom: false, anchorId: 'message:msg-gone' },
       liveReading: undefined,
     }).kind).toBe('preserve-error')
+  })
+
+  it('prefers the user live viewport over pre-request planned viewport when the user scrolled while rebuild was in flight (R2-002)', () => {
+    const rebuiltWindow = makeWindow([makeMessageEvent(100), makeMessageEvent(101), makeMessageEvent(102)], { newerHasMore: true })
+    // User started at msg-100 (offset 40), scrolled to msg-101 (offset 25, scrollTop 1050) while around was in flight.
+    const resolved = resolveRebuiltViewport({
+      rebuiltWindow,
+      liveViewport: { scrollTop: 1050, stickToBottom: false, anchorId: 'message:msg-101', anchorOffset: 25 },
+      plannedViewport: { scrollTop: 300, stickToBottom: false, anchorId: 'message:msg-100', anchorOffset: 40 },
+      measureAnchorOffset: id => id === 'message:msg-100' ? -80 : 25,
+    })
+    expect(resolved).toEqual({
+      scrollTop: 1050,
+      stickToBottom: false,
+      anchorId: 'message:msg-101',
+      anchorOffset: 25,
+    })
+
+    // When live visible world card was filtered out, falls back to fallbackAnchorId measured live at commit time.
+    const fallbackResolved = resolveRebuiltViewport({
+      rebuiltWindow,
+      liveViewport: { scrollTop: 900, stickToBottom: false, anchorId: 'world-filtered', anchorOffset: 40 },
+      plannedViewport: { scrollTop: 300, stickToBottom: false, anchorId: 'world-filtered', anchorOffset: 40 },
+      fallbackAnchorId: 'message:msg-101',
+      measureAnchorOffset: id => id === 'message:msg-101' ? 180 : undefined,
+    })
+    expect(fallbackResolved).toMatchObject({
+      scrollTop: 900,
+      stickToBottom: false,
+      anchorId: 'message:msg-101',
+      anchorOffset: 180,
+    })
   })
 })
