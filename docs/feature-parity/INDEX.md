@@ -1,12 +1,12 @@
-# 跨端功能契约与避坑索引 v69
+# 跨端功能契约与避坑索引 v70
 
-> 最新编辑时间：2026-12-14 21:10 (UTC+08:00)
+> 最新编辑时间：2026-12-15 10:17 (UTC+08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
-| **全局代理 / 高延迟网络下 IM 连接复用、SSE 无损续传与未读即时消除** | 🟠 534 条单测 + 全量构建 + 真实全局代理 `user_id=11` 基准验证 + 跨模型评审 `APPROVE` 通过，待推 PR/合入 `dev`（`codex/c20261214-proxy-im-latency`） | v1 | [desktop-proxy-im-latency.md](./desktop-proxy-im-latency.md) | `src/services/http-transport.ts`, `src/services/service.ts`, `src/chat-realtime.ts`, `src/services/chat-realtime-service.ts`, `src/services/conversation-directory-service.ts`, `src/client/visible-message-read.ts`, `src/client/ArkmeSidebar.tsx` | 2026-12-14 21:38 |
+| **全局代理 / 高延迟网络下 IM 连接复用、SSE 无损续传与未读即时消除** | 🚀 已合入 `dev`（PR `#1654` + 前台守卫修复），正在合入 `master` 发布生产版 | v2 | [desktop-proxy-im-latency.md](./desktop-proxy-im-latency.md) | `src/services/http-transport.ts`, `src/services/service.ts`, `src/chat-realtime.ts`, `src/services/chat-realtime-service.ts`, `src/services/conversation-directory-service.ts`, `src/client/visible-message-read.ts`, `src/client/ArkmeSidebar.tsx` | 2026-12-15 10:17 |
 | **群聊未读提及与全员提醒** | 本地开发 | v1 | [group-unread-mention.md](group-unread-mention.md) | `source-service.ts`、`ArkmeVirtualWorkspace.tsx` | 2026-12-14 |
 | **桌面端 DSH 即我文档入口、免扫码回环 SSO、聊天富协作卡片与 `@同事` 通知聚合** | 🔵 本地实现与专项单测推进中（`feat/docs-phase25`） | v1 | [docs-workspace-integration.md](./docs-workspace-integration.md) | `src/docs-contract.ts`, `src/docs-sso-routes.ts`, `src/services/docs-service.ts`, `src/host-api.ts`, `src/client/{docs-open.ts,docs-link-preview-client.ts,docs-notification-store.ts,ArkmeDocsLinkCard.tsx,ArkmeNotificationCenter.tsx,ArkmeProductNavigation.tsx,redesign/contacts/TeamDetailPane.tsx}` | 2026-12-12 10:02 |
 | **联系人列表团队层级扁平化（默认展开 + 0/1/N 自适应 + 一键创建/加入/直达详情）** | 🟠 183/183 单测 + 3 轮跨模型评审 CLEAN APPROVE + 真实浏览器 0/1/7 团队实测通过，待发版（`feat/c20261210-contacts-team-flatten`） | v1 | [contacts-team-flatten.md](./contacts-team-flatten.md) | `src/client/redesign/contacts/ContactDirectorySurface.tsx`, `src/client/redesign/contacts/TeamDirectoryActions.tsx`, `src/client/redesign/contacts/contact-directory-state.ts`, `src/client/redesign/contacts/contacts-tab-store.ts`, `src/client/redesign/contacts/CollapsibleDirectorySection.tsx` | 2026-12-10 08:25 |

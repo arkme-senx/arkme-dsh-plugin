@@ -1,6 +1,6 @@
-# 桌面端全局代理 / 高延迟网络下 IM 传输复用、SSE 无损续传与未读即时消除契约 v1
+# 桌面端全局代理 / 高延迟网络下 IM 传输复用、SSE 无损续传与未读即时消除契约 v2
 
-> 最新编辑时间：2026-12-14 21:10 (UTC+08:00)
+> 最新编辑时间：2026-12-15 10:17 (UTC+08:00)
 
 本契约沉淀桌面端（`arkme-dsh-plugin`）在全局代理（如 Clash Verge TUN Fake-IP `198.18.0.0/16` + IPv6 `2001:2::/32`）及高 RTT 网络下消除消息收发慢、SSE 重连风暴与未读角标反复回弹的架构边界与负向红线，供各端对齐时先读后改。
 
@@ -30,7 +30,7 @@
    - 首屏主动头像预热上限 `50` 个会话、并发上限 `4`；其余会话滚动按需懒加载。
    - `ProfileService` 缺失用户负缓存 TTL 从 `30s` 提至 `10min`（且不再被调用方 `60s` `maxAgeMillis` 截断）；头像水合查询使用 `PUBLIC_PROFILE_AVATAR_CACHE_TTL_MS`（`10min`）+ `background-read` 队列。
 4. **未读即时消除与切会话防丢（`src/client/visible-message-read.ts` + `src/client/ArkmeSidebar.tsx`）**：
-   - `useVisibleMessageRead` 在 `measure()` 时同步采样当前可见最大可读序号至 `pendingObservedRef`，在 `scope` 切换的 `useLayoutEffect` cleanup 阶段直接刷出旧会话快照（绝不读取已切换的新会话 DOM），彻底消除 rAF 尚未触发即切走导致未读未消。
+   - `useVisibleMessageRead` 在 `measure()` 时同步采样当前可见最大可读序号至 `pendingObservedRef`，**仅在活跃会话切换（`scope: A → B` 且前台可见性仍允许）**时于 `useLayoutEffect` 立即刷出旧会话快照（绝不读取新会话 DOM）；窗口失焦（`blur`）、隐藏或表面切为非活跃（`scope → undefined`）时立即清空 `pendingObservedRef` 绝不误标已读。
    - `latestSequence - readSequence <= 20` 的常规小未读跳过远端 `locateFirstUnread` 串行往返，直接加载最新页并即时消未读；`findCachedConversationFirstUnread` 与 `unreadCoverage` 允许在 `timelineCache.stale` 时复用已缓存连续消息（`readLoadedTail` 仍严格要求 `!timelineCache.stale`，防跳读误消）。
 
 ## 3. 实测与评审已踩坑清单（Gotchas）
@@ -40,6 +40,7 @@
 - **Node `--experimental-strip-types` 参数属性限制**：类构造避免 `constructor(private readonly x)` 简写，改用显式字段声明以兼容 Node 22 原生 TS 执行。
 - **`tests/service-architecture.test.ts` 白名单校验**：在 `src/services/` 新增文件必须同步登记到 `expectedServiceFiles`。
 - **Gzip 空响应体防护**：`Content-Encoding: gzip` 且 `Content-Length: 0` 时不可接入 `zlib.createGunzip()`，否则会抛出 `Z_BUF_ERROR`。
+- **`useVisibleMessageRead` 失焦与非活跃守卫**：不可在 `scope → undefined`（保留层切为 `active={false}`）或 `blur` 后刷出 `pendingObservedRef`，否则会破坏前台可见性守卫测试（`tests/arkme-surface-refresh-boundaries.test.tsx`）。
 
 ## 4. 跨端验收检查项
 
