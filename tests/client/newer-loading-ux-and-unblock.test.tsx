@@ -107,6 +107,7 @@ function makeAroundPage(
     extraEvents?: ArkmeUnifiedTimelineEvent[]
     teamMembershipStatus?: 'ready' | 'gap'
     worldPublicStatus?: 'ready' | 'gap' | 'not_applicable'
+    groupMetadataStatus?: 'ready' | 'gap'
     cache?: { origin: 'local' | 'network'; persistence: 'committed' | 'unavailable' | 'deferred'; revision?: number; stale: boolean; memberProfilesPending?: boolean }
   },
 ) {
@@ -115,8 +116,10 @@ function makeAroundPage(
   const extraEvents = opts.extraEvents ?? []
   const teamMembershipStatus = opts.teamMembershipStatus ?? 'ready'
   const worldPublicStatus = opts.worldPublicStatus ?? 'ready'
+  const groupMetadataStatus = opts.groupMetadataStatus ?? 'ready'
   const teamMembershipCount = extraEvents.filter(event => event.source === 'team_membership').length
   const worldPublicCount = extraEvents.filter(event => event.source === 'world_public').length
+  const groupMetadataCount = extraEvents.filter(event => event.source === 'group_metadata').length
   const olderHasMore = opts.olderHasMore ?? false
   const unified: ArkmeUnifiedTimelineWindow = {
     protocolVersion: 2,
@@ -135,10 +138,10 @@ function makeAroundPage(
     ],
     sources: CHAT_TIMELINE_SOURCES.map(src => ({
       source: src,
-      status: src === 'team_membership' ? teamMembershipStatus : src === 'world_public' ? worldPublicStatus : 'ready' as const,
-      itemCount: src === 'messages' ? items.length : src === 'team_membership' ? teamMembershipCount : src === 'world_public' ? worldPublicCount : 0,
+      status: src === 'team_membership' ? teamMembershipStatus : src === 'world_public' ? worldPublicStatus : src === 'group_metadata' ? groupMetadataStatus : 'ready' as const,
+      itemCount: src === 'messages' ? items.length : src === 'team_membership' ? teamMembershipCount : src === 'world_public' ? worldPublicCount : src === 'group_metadata' ? groupMetadataCount : 0,
     })),
-    complete: teamMembershipStatus === 'ready' && worldPublicStatus !== 'gap',
+    complete: teamMembershipStatus === 'ready' && worldPublicStatus !== 'gap' && groupMetadataStatus === 'ready',
     windowTokens,
     hasMore: olderHasMore,
     olderHasMore,
@@ -2364,10 +2367,11 @@ describe('ArkmeSurface bottom newer-loading UX and refresh unblocking', () => {
     expect(body.scrollTop).toBe(1120)
   })
 
-  it('does not reset member-profile compensation retry budget when unrelated clean adjacent pages interleave with pending pages (R3-004)', async () => {
+  it('does not reset member-profile compensation retry budget when unrelated clean adjacent pages or scheduler retries interleave with pending pages (R3-004/R4-002)', async () => {
     arkmeChatDirectory.publish([group])
     arkmeUi.showConversationTarget(group, 'msg-100', 1_700_000_100_000, 7)
 
+    const { ArkmeClientError } = await import('../../src/client/api.js')
     const makeJoin = (id: string, seq: number): ArkmeUnifiedTimelineEvent => ({
       kind: 'member-join',
       eventId: id,
@@ -2406,6 +2410,11 @@ describe('ArkmeSurface bottom newer-loading UX and refresh unblocking', () => {
           })
         }
         if (newerCall === 2) {
+          // Retryable stale error (host-owned, matching real Host error shape) triggers timelineRefreshScheduler.retry(staleKey),
+          // overwriting the scheduler's retryKey slot without retrying inside retryArkmeRead!
+          throw new ArkmeClientError({ code: 'chat-timeline-stale', message: 'version race', retryable: true, recovery: { owner: 'host' } })
+        }
+        if (newerCall === 3) {
           // Unrelated clean newer page with NO member_join events -> must NOT reset the exhausted retry budget!
           return makeAroundPage(group, [makeMessage(103, 'clean-middle-103')], {
             newerHasMore: true,
@@ -2424,12 +2433,23 @@ describe('ArkmeSurface bottom newer-loading UX and refresh unblocking', () => {
       }
       if (operation === 'source.timeline' && params?.cursor?.unified?.mode === 'refresh') {
         refreshCalls += 1
+        if (refreshCalls <= 2) {
+          return makeAroundPage(group, [makeMessage(99), makeMessage(100), makeMessage(101), makeMessage(102)], {
+            newerHasMore: true,
+            newerCursor: 'after-102',
+            windowTokens: [`tok-refresh-${refreshCalls}`],
+            extraEvents: [makeJoin('join-102', 102)],
+            cache: { origin: 'network', persistence: 'deferred', stale: true, memberProfilesPending: true },
+          })
+        }
+        // Normal scheduler retry refresh runs with group_metadata='gap' so join-102 remains unhydrated without triggering a new member-profile retry.
         return makeAroundPage(group, [makeMessage(99), makeMessage(100), makeMessage(101), makeMessage(102)], {
           newerHasMore: true,
-          newerCursor: `after-${101 + newerCall}`,
+          newerCursor: 'after-102',
           windowTokens: [`tok-refresh-${refreshCalls}`],
           extraEvents: [makeJoin('join-102', 102)],
-          cache: { origin: 'network', persistence: 'deferred', stale: true, memberProfilesPending: true },
+          groupMetadataStatus: 'gap',
+          cache: { origin: 'network', persistence: 'committed', stale: true },
         })
       }
       throw new Error(`unexpected operation: ${operation}`)
@@ -2448,7 +2468,14 @@ describe('ArkmeSurface bottom newer-loading UX and refresh unblocking', () => {
     })
     expect(refreshCalls).toBe(2)
 
-    // 2. Clean unrelated newer page 2 merges into the window while join-102 is still unhydrated.
+    // 2. Retryable stale newer page overwrites TimelineRefreshScheduler.retryKey and triggers 1 normal refresh (refreshCalls=3),
+    // then clean unrelated newer page 3 merges into the window while join-102 is still unhydrated.
+    await act(async () => {
+      newerObservers.at(-1)!([{ isIntersecting: false } as IntersectionObserverEntry], {} as IntersectionObserver)
+      newerObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
+      await new Promise(resolve => setTimeout(resolve, 400))
+    })
+    expect(refreshCalls).toBe(3)
     await act(async () => {
       newerObservers.at(-1)!([{ isIntersecting: false } as IntersectionObserverEntry], {} as IntersectionObserver)
       newerObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
@@ -2456,14 +2483,14 @@ describe('ArkmeSurface bottom newer-loading UX and refresh unblocking', () => {
     })
     expect(renderedText(renderer!.toJSON())).toContain('clean-middle-103')
 
-    // 3. Another pending newer page 3 arrives -> retry budget MUST stay exhausted (still 2, NEVER reopened!).
+    // 3. Another pending newer page 4 arrives -> window-owned retry budget MUST stay exhausted (still 3, NEVER reopened!).
     await act(async () => {
       newerObservers.at(-1)!([{ isIntersecting: false } as IntersectionObserverEntry], {} as IntersectionObserver)
       newerObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
       await new Promise(resolve => setTimeout(resolve, 450))
     })
-    expect(newerCall).toBe(3)
-    expect(refreshCalls).toBe(2)
+    expect(newerCall).toBe(4)
+    expect(refreshCalls).toBe(3)
   })
 
   it('schedules bounded member-profile hydration when standalone around target locate returns memberProfilesPending=true with zero invalidations (R3-005)', async () => {

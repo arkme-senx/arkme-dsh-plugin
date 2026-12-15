@@ -43,6 +43,7 @@ export class UnifiedTimelineCache {
       CREATE TABLE IF NOT EXISTS refresh_hints (scope TEXT PRIMARY KEY, ticket INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS scopes (scope TEXT PRIMARY KEY, fence INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS scopes_by_fence ON scopes(fence DESC);
+      CREATE TABLE IF NOT EXISTS window_retirements (scope TEXT PRIMARY KEY, fence INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS cache_recovery (id INTEGER PRIMARY KEY, fence INTEGER NOT NULL);
       INSERT OR IGNORE INTO cache_recovery VALUES (1,0);
       CREATE TABLE IF NOT EXISTS pages (scope TEXT NOT NULL, request TEXT NOT NULL, metadata TEXT NOT NULL, touched INTEGER NOT NULL, ticket INTEGER NOT NULL, latest INTEGER NOT NULL, PRIMARY KEY(scope,request));
@@ -283,60 +284,89 @@ export class UnifiedTimelineCache {
   }
   /**
    * Drops invalidated projection windows and their stale cursors/auxiliary rows while preserving
-   * independently synced native message bodies and any newer generation already committed after
-   * a previous retirement fence.
+   * independently synced native message bodies and any newer generation already committed in SQLite.
+   * Deletion cutoff is bound to matched old-generation pages (never expanding over higher-ticket
+   * pages), while retirement generation tracking uses its own `window_retirements` fence table
+   * decoupled from ordinary `scopes.fence` invalidations.
    */
-  retireWindows(scope: string, ticket?: number, hints?: { cursors?: readonly string[]; windowTokens?: readonly string[] }): void {
+  retireWindows(
+    scope: string,
+    ticket?: number,
+    hints?: { cursors?: readonly string[]; windowTokens?: readonly string[]; requestKeys?: readonly string[] },
+  ): void {
     const requestedFence = ticket ?? this.reserve()
     this.db.exec('BEGIN IMMEDIATE')
     try {
-      const existingFence = Number(this.prepare('SELECT fence FROM scopes WHERE scope=?').get(scope)?.fence ?? 0)
-      const cutoff = this.windowRetirementCutoff(scope, requestedFence, existingFence, hints)
-      if (cutoff > 0) {
-        this.prepare('INSERT INTO scopes VALUES (?,?) ON CONFLICT(scope) DO UPDATE SET fence=max(scopes.fence,excluded.fence)').run(scope, cutoff)
-        const retired = this.prepare('SELECT request FROM pages WHERE scope=? AND ticket<=?').all(scope, cutoff)
+      const { deleteCutoff, writeFence } = this.windowRetirementBounds(scope, requestedFence, hints)
+      if (writeFence > 0) {
+        this.prepare('INSERT INTO scopes VALUES (?,?) ON CONFLICT(scope) DO UPDATE SET fence=max(scopes.fence,excluded.fence)').run(scope, writeFence)
+        this.prepare('INSERT INTO window_retirements VALUES (?,?) ON CONFLICT(scope) DO UPDATE SET fence=max(window_retirements.fence,excluded.fence)').run(scope, writeFence)
+      }
+      if (deleteCutoff > 0) {
+        const retired = this.prepare('SELECT request FROM pages WHERE scope=? AND ticket<=?').all(scope, deleteCutoff)
         for (const row of retired) this.remove(scope, String(row.request))
         this.collect(scope)
         this.prepare('DELETE FROM sources WHERE scope=? AND NOT EXISTS (SELECT 1 FROM pages WHERE pages.scope=sources.scope)').run(scope)
-        this.pruneScopeFences()
       }
+      if (writeFence > 0 || deleteCutoff > 0) this.pruneScopeFences()
       this.db.exec('COMMIT')
     } catch (error) { this.db.exec('ROLLBACK'); throw error }
   }
-  private windowRetirementCutoff(
+  private windowRetirementBounds(
     scope: string,
     requestedFence: number,
-    existingFence: number,
-    hints?: { cursors?: readonly string[]; windowTokens?: readonly string[] },
-  ): number {
-    let matched = false
+    hints?: { cursors?: readonly string[]; windowTokens?: readonly string[]; requestKeys?: readonly string[] },
+  ): { deleteCutoff: number; writeFence: number } {
+    let matchedMaxTicket: number | undefined
+    const noteMatch = (value: unknown) => {
+      if (value === null || value === undefined) return
+      const n = Number(value)
+      if (Number.isFinite(n) && n > 0) matchedMaxTicket = matchedMaxTicket === undefined ? n : Math.max(matchedMaxTicket, n)
+    }
     if (hints?.cursors?.length) {
       const selectCursor = this.prepare(
-        "SELECT 1 FROM pages WHERE scope=? AND ticket<=? AND (json_extract(metadata,'$.unified.newerCursor')=? OR json_extract(metadata,'$.unified.olderCursor')=?) LIMIT 1",
+        "SELECT max(ticket) AS ticket FROM pages WHERE scope=? AND ticket<=? AND (json_extract(metadata,'$.unified.newerCursor')=? OR json_extract(metadata,'$.unified.olderCursor')=?)",
       )
-      for (const cursor of hints.cursors) {
-        if (selectCursor.get(scope, requestedFence, cursor, cursor) !== undefined) {
-          matched = true
-          break
-        }
-      }
+      for (const cursor of hints.cursors) noteMatch(selectCursor.get(scope, requestedFence, cursor, cursor)?.ticket)
     }
-    if (!matched && hints?.windowTokens?.length) {
+    if (hints?.windowTokens?.length) {
       const selectToken = this.prepare(
-        'SELECT 1 FROM entries e JOIN pages p ON p.scope=e.scope AND p.request=e.request WHERE e.scope=? AND e.token=? AND p.ticket<=? LIMIT 1',
+        'SELECT max(p.ticket) AS ticket FROM entries e JOIN pages p ON p.scope=e.scope AND p.request=e.request WHERE e.scope=? AND e.token=? AND p.ticket<=?',
       )
-      for (const token of hints.windowTokens) {
-        if (selectToken.get(scope, token, requestedFence) !== undefined) {
-          matched = true
-          break
-        }
+      for (const token of hints.windowTokens) noteMatch(selectToken.get(scope, token, requestedFence)?.ticket)
+    }
+    if (hints?.requestKeys?.length) {
+      const selectRequest = this.prepare('SELECT ticket FROM pages WHERE scope=? AND request=? AND ticket<=?')
+      for (const request of hints.requestKeys) noteMatch(selectRequest.get(scope, request, requestedFence)?.ticket)
+    }
+    if (matchedMaxTicket !== undefined) {
+      const hasNewerCommitted = this.prepare('SELECT 1 FROM pages WHERE scope=? AND ticket>? LIMIT 1').get(scope, matchedMaxTicket) !== undefined
+      return {
+        deleteCutoff: matchedMaxTicket,
+        writeFence: hasNewerCommitted ? matchedMaxTicket : Math.max(matchedMaxTicket, requestedFence),
       }
     }
-    if (matched) return requestedFence
-    const hasNewerGeneration = existingFence > 0
-      && this.prepare('SELECT 1 FROM pages WHERE scope=? AND ticket>? LIMIT 1').get(scope, existingFence) !== undefined
-    if (hasNewerGeneration) return Math.min(requestedFence, existingFence)
-    return requestedFence
+    const retireFence = Number(this.prepare('SELECT fence FROM window_retirements WHERE scope=?').get(scope)?.fence ?? 0)
+    const hasNewerGeneration = retireFence > 0
+      && this.prepare('SELECT 1 FROM pages WHERE scope=? AND ticket>? LIMIT 1').get(scope, retireFence) !== undefined
+    if (hasNewerGeneration) {
+      const bound = Math.min(requestedFence, retireFence)
+      return { deleteCutoff: bound, writeFence: bound }
+    }
+    return { deleteCutoff: requestedFence, writeFence: requestedFence }
+  }
+  /** Drops all unverified cached projection windows while preserving independently synced native message bodies. */
+  retireAllWindows(): void {
+    const fence = this.reserve()
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      this.prepare('UPDATE cache_recovery SET fence=max(fence,?) WHERE id=1').run(fence)
+      this.prepare('INSERT INTO scopes SELECT scope,? FROM pages GROUP BY scope ON CONFLICT(scope) DO UPDATE SET fence=max(scopes.fence,excluded.fence)').run(fence)
+      this.prepare('UPDATE scopes SET fence=max(fence,?)').run(fence)
+      this.db.exec(`DELETE FROM entries; DELETE FROM pages; DELETE FROM sources; DELETE FROM window_retirements;
+        DELETE FROM contents WHERE refs=0 AND NOT EXISTS (SELECT 1 FROM message_sync_work w WHERE w.scope=contents.scope AND w.event_id=contents.event_id);`)
+      this.db.exec('COMMIT')
+    } catch (error) { this.db.exec('ROLLBACK'); throw error }
   }
   private clearDeniedScope(scope: string, ticket = this.reserve(), identity?: { account: string; sourceKey: string }): void {
     this.prepare('INSERT INTO scopes VALUES (?,?) ON CONFLICT(scope) DO UPDATE SET fence=max(scopes.fence,excluded.fence)').run(scope, ticket)
@@ -345,6 +375,7 @@ export class UnifiedTimelineCache {
     this.prepare('DELETE FROM contents WHERE scope=?').run(scope)
     this.prepare('DELETE FROM sources WHERE scope=?').run(scope)
     this.prepare('DELETE FROM refresh_hints WHERE scope=?').run(scope)
+    this.prepare('DELETE FROM window_retirements WHERE scope=?').run(scope)
     this.messageSync.denyScope(scope, identity)
   }
   /** Lost revocations discard projections, keeping sync identities for bounded recovery. */
@@ -356,7 +387,7 @@ export class UnifiedTimelineCache {
       this.prepare('UPDATE cache_recovery SET fence=? WHERE id=1').run(ticket)
       this.prepare('INSERT OR REPLACE INTO scopes SELECT scope,? FROM contents GROUP BY scope').run(ticket)
       this.prepare('UPDATE scopes SET fence=?').run(ticket)
-      this.db.exec(`DELETE FROM entries; DELETE FROM pages; DELETE FROM contents;
+      this.db.exec(`DELETE FROM entries; DELETE FROM pages; DELETE FROM contents; DELETE FROM window_retirements;
         UPDATE message_sync_work SET pending=1,stored_revision=-1,retry_at=0
         WHERE scope IN (SELECT scope FROM message_sync_sessions WHERE accessible=1);`)
       this.db.exec('COMMIT')

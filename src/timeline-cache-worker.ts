@@ -16,6 +16,7 @@ parentPort!.on('message', ({ id, command, sent }: { id: number; command: Timelin
       case 'retire-windows': store.retireWindows(command.scope, command.ticket, command.hints); break
       case 'confirm-access': value = store.confirmAccess(command.scope, command.ticket); break
       case 'invalidate-all': store.invalidateAll(); break
+      case 'retire-all-windows': store.retireAllWindows(); break
       case 'read': value = store.read(command.scope, command.request, command.anchorId, command.latest); break
       case 'write': {
         const access = { restored: false }

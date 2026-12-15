@@ -15,6 +15,7 @@ import type {
 import { conversationViewportAroundCursor } from './conversation-timeline-refresh.js'
 
 const MAX_TRACKED_WATERMARK_SOURCES = 128
+const MAX_MEMBER_PROFILE_RETRIES = 2
 
 export type TimelineWatermarkReadDirection = 'initial' | 'refresh' | 'around' | 'older' | 'newer'
 
@@ -36,6 +37,7 @@ interface SourceWatermarkState {
   appliedInterwovenMutation: number
   scheduledInterwovenMutation: number
   pendingMemberProfileEventIds: Set<string>
+  memberProfileRetries: number
 }
 
 function emptySourceWatermarkState(): SourceWatermarkState {
@@ -48,6 +50,7 @@ function emptySourceWatermarkState(): SourceWatermarkState {
     appliedInterwovenMutation: 0,
     scheduledInterwovenMutation: 0,
     pendingMemberProfileEventIds: new Set<string>(),
+    memberProfileRetries: 0,
   }
 }
 
@@ -178,15 +181,28 @@ export class ConversationTimelineWatermarkTracker {
       }
     }
 
+    const cleared = hadPending && pending.size === 0
+    if (pending.size === 0) {
+      state.memberProfileRetries = 0
+    }
+    let shouldSchedule = false
+    if (params.memberProfilesPending && state.memberProfileRetries < MAX_MEMBER_PROFILE_RETRIES) {
+      state.memberProfileRetries += 1
+      shouldSchedule = true
+    }
+
     return {
       hasPending: pending.size > 0,
-      shouldSchedule: params.memberProfilesPending,
-      cleared: hadPending && pending.size === 0,
+      shouldSchedule,
+      cleared,
     }
   }
 
   clearPendingMemberProfiles(sourceKey: string): void {
-    this.peek(sourceKey)?.pendingMemberProfileEventIds.clear()
+    const state = this.peek(sourceKey)
+    if (state === undefined) return
+    state.pendingMemberProfileEventIds.clear()
+    state.memberProfileRetries = 0
   }
 
   hasPendingDeltaRevision(

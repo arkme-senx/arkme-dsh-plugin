@@ -8,9 +8,10 @@ import type { ChatSyncCommand } from './chat-message-sync.js'
 export interface TimelineWindowRetirementHints {
   cursors?: string[]
   windowTokens?: string[]
+  requestKeys?: string[]
 }
 
-export type TimelineCacheCommand = { kind: 'reserve' | 'close' | 'invalidate-all' }
+export type TimelineCacheCommand = { kind: 'reserve' | 'close' | 'invalidate-all' | 'retire-all-windows' }
   | { kind: 'sync'; command: ChatSyncCommand }
   | { kind: 'read'; scope: string; request: string; anchorId?: string; latest?: boolean }
   | { kind: 'write'; scope: string; request: string; page: ArkmeTimelinePage; options: TimelineCacheCommit; readBack?: true }

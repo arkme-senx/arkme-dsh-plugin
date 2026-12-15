@@ -397,12 +397,33 @@ describe('planWindowInvalidRecovery', () => {
       memberProfilesPending: true,
     })).toEqual({ hasPending: true, shouldSchedule: true, cleared: false })
 
-    // Unrelated clean adjacent page does NOT cover join-102 -> must keep pending and NOT signal cleared!
+    // Second pending read uses the 2nd retry slot, and a 3rd pending read is capped (shouldSchedule=false)
+    // directly inside the window-level state machine, independent of TimelineRefreshScheduler keys (R4-002).
+    expect(tracker.reconcileMemberProfiles('s', {
+      replacesWindow: true,
+      pageEvents: windowWithJoin,
+      windowEvents: windowWithJoin,
+      memberProfilesPending: true,
+    })).toEqual({ hasPending: true, shouldSchedule: true, cleared: false })
+    expect(tracker.reconcileMemberProfiles('s', {
+      replacesWindow: true,
+      pageEvents: windowWithJoin,
+      windowEvents: windowWithJoin,
+      memberProfilesPending: true,
+    })).toEqual({ hasPending: true, shouldSchedule: false, cleared: false })
+
+    // Unrelated clean adjacent page does NOT cover join-102 -> must keep pending and NOT reset retry budget!
     expect(tracker.reconcileMemberProfiles('s', {
       replacesWindow: false,
       pageEvents: makeWindow([makeMessageEvent(103)]),
       windowEvents: makeWindow([makeMessageEvent(100), join102, makeMessageEvent(103)]),
       memberProfilesPending: false,
+    })).toEqual({ hasPending: true, shouldSchedule: false, cleared: false })
+    expect(tracker.reconcileMemberProfiles('s', {
+      replacesWindow: false,
+      pageEvents: makeWindow([join102]),
+      windowEvents: makeWindow([makeMessageEvent(100), join102, makeMessageEvent(103)]),
+      memberProfilesPending: true,
     })).toEqual({ hasPending: true, shouldSchedule: false, cleared: false })
 
     // Refresh with group_metadata gap also keeps join-102 pending.
@@ -418,12 +439,18 @@ describe('planWindowInvalidRecovery', () => {
       memberProfilesPending: false,
     })).toEqual({ hasPending: true, shouldSchedule: false, cleared: false })
 
-    // Authoritative replacement with group_metadata ready clears pending state cleanly.
+    // Authoritative replacement with group_metadata ready clears pending state and resets retry budget for future rounds.
     expect(tracker.reconcileMemberProfiles('s', {
       replacesWindow: true,
       pageEvents: windowWithJoin,
       windowEvents: windowWithJoin,
       memberProfilesPending: false,
     })).toEqual({ hasPending: false, shouldSchedule: false, cleared: true })
+    expect(tracker.reconcileMemberProfiles('s', {
+      replacesWindow: false,
+      pageEvents: makeWindow([join102]),
+      windowEvents: windowWithJoin,
+      memberProfilesPending: true,
+    })).toEqual({ hasPending: true, shouldSchedule: true, cleared: false })
   })
 })

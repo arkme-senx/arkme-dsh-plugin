@@ -4518,9 +4518,6 @@ export function ArkmeSurface({
           memberProfilesPending: page.cache?.memberProfilesPending === true,
         })
         : undefined
-      if (memberProfilesState?.cleared) {
-        timelineRefreshScheduler.clearRetry(`${sourceKey}:member-profiles:`)
-      }
       if (generation === timelineGenerationRef.current && windowRevision === timelineWindowRevisionRef.current
         && needsPostReadCatchup) {
         if (direction !== 'older' && direction !== 'newer' && catchupPass < 2) await loadTimeline(undefined, true, 40, 'refresh', catchupPass + 1)
@@ -4538,10 +4535,9 @@ export function ArkmeSurface({
             ? reconcile.retryKey
             : `${reconcile.retryKey}:${direction}:${pageCursor ?? 'end'}`)
         } else if (memberProfilesState?.shouldSchedule) {
-          // Member-join profile lookup timed out on fast `newer` or compensation `refresh`;
-          // schedule a bounded refresh keyed independently of pagination cursors so paging does not
-          // reset the retry budget and ordinary auxiliary source gaps never trigger extra refreshes.
-          timelineRefreshScheduler.retry(`${sourceKey}:member-profiles:${reconcile.retryKey}`)
+          // Member-profile retry budget is owned by ConversationTimelineWatermarkTracker per window;
+          // use the scheduler purely to coalesce the follow-up refresh without sharing its retry slot.
+          timelineRefreshScheduler.request()
         }
       }
       return
@@ -5134,9 +5130,6 @@ export function ArkmeSurface({
             memberProfilesPending: page.cache?.memberProfilesPending === true,
           })
           : undefined
-        if (aroundMemberProfiles?.cleared) {
-          timelineRefreshScheduler.clearRetry(`${conversationKey}:member-profiles:`)
-        }
         const aroundNeedsRefresh = timelineWatermarksRef.current.needsRefreshAfterAround(aroundScopeKey, {
           isUnified: Boolean(page.unified),
           tailOnly: aroundTailOnly,
@@ -5146,8 +5139,7 @@ export function ArkmeSurface({
         if (aroundNeedsRefresh) {
           void loadTimeline(undefined, true, 40, 'refresh').catch(caught => { setTimelineError(errorMessage(caught)) })
         } else if (aroundMemberProfiles?.shouldSchedule) {
-          const reconcile = pendingTimelineReconcile(conversationKey, source.canonicalChatSourceKey, aroundTailOnly)
-          timelineRefreshScheduler.retry(`${conversationKey}:member-profiles:${reconcile.retryKey}`)
+          timelineRefreshScheduler.request()
         }
       }).catch(caught => {
         const budgetTimedOut = aroundBudget !== undefined && aroundBudget.signal.aborted && !controller.signal.aborted
