@@ -11,6 +11,7 @@ export interface ConversationWindowContentSnapshot {
   viewport?: ArkmeConversationViewportSnapshot
   moments?: ArkmeInterwovenMention[]
   interwovenState?: ArkmeInterwovenState
+  unreadFallbackGuard?: { readonly through?: number | undefined }
 }
 export interface ConversationWindowBootstrap {
   version: 1
@@ -18,13 +19,22 @@ export interface ConversationWindowBootstrap {
   sourceKey: string
   auth: { status: 'authenticated'; environment: ArkmeAuthSnapshot['environment']; userId: number }
   config?: ArkmeClientConfig
+  unreadFallbackGuard?: { readonly through?: number | undefined }
   content?: ConversationWindowContentSnapshot
 }
-let provider: { accountKey: string; read(sourceKey: string): ConversationWindowContentSnapshot | undefined } | undefined
+let provider: {
+  accountKey: string
+  read(sourceKey: string): ConversationWindowContentSnapshot | undefined
+  readGuard?: ((sourceKey: string) => { readonly through?: number | undefined } | undefined) | undefined
+} | undefined
 
 /** The surface remains the cache owner; opening a window only copies its current projection. */
-export function registerConversationWindowContent(accountKey: string, read: NonNullable<typeof provider>['read']): () => void {
-  const entry = { accountKey, read }
+export function registerConversationWindowContent(
+  accountKey: string,
+  read: NonNullable<typeof provider>['read'],
+  readGuard?: NonNullable<typeof provider>['readGuard'],
+): () => void {
+  const entry = { accountKey, read, readGuard }
   provider = entry
   return () => { if (provider === entry) provider = undefined }
 }
@@ -33,6 +43,10 @@ export function readConversationWindowBootstrap(accountKey: string, sourceKey: s
   if (auth?.status !== 'authenticated' || auth.userId === undefined || `${auth.environment}:${auth.userId}` !== accountKey) return
   let content: ConversationWindowContentSnapshot | undefined
   try { content = provider?.accountKey === accountKey ? provider.read(sourceKey) : undefined } catch { /* Optional warm cache; keep the local-session fallback. */ }
+  let unreadFallbackGuard = content?.unreadFallbackGuard
+  if (unreadFallbackGuard === undefined) {
+    try { unreadFallbackGuard = provider?.accountKey === accountKey ? provider.readGuard?.(sourceKey) : undefined } catch { /* Optional guard metadata. */ }
+  }
   if (content) {
     const refs = [source?.avatarRef, ...(source?.avatarRefs ?? []), ...(source?.groupAvatar?.slots.map(slot => slot.avatarRef) ?? []),
       content.selfAvatarRef, ...content.timeline.items.flatMap(item => [item.avatarRef, item.selfRole?.avatarRef])]
@@ -45,6 +59,7 @@ export function readConversationWindowBootstrap(accountKey: string, sourceKey: s
     // Do not copy QR attempts or any future credential fields from the auth object.
     auth: { status: 'authenticated', environment: auth.environment, userId: auth.userId },
     ...(config?.environment === auth.environment ? { config } : {}),
+    ...(unreadFallbackGuard ? { unreadFallbackGuard } : {}),
     ...(content ? { content } : {}),
   }
   // Match the desktop broker limit. Oversized projections fall back to the existing local Host cache.
@@ -68,8 +83,20 @@ export function readConversationWindowContent(cache: ArkmeConversationMemoryCach
   const viewport = cache.getViewport(sourceKey)
   const moments = cache.getInterwovenMoments(sourceKey)
   const interwovenState = cache.getInterwovenState(sourceKey)
+  const unreadFallbackGuard = cache.getUnreadFallbackGuard(sourceKey)
   return { timeline, ...(viewport ? { viewport } : {}), ...(moments ? { moments } : {}),
-    ...(interwovenState ? { interwovenState } : {}) }
+    ...(interwovenState ? { interwovenState } : {}),
+    ...(unreadFallbackGuard ? { unreadFallbackGuard } : {}) }
+}
+export function restoreConversationWindowUnreadFallbackGuard(
+  cache: ArkmeConversationMemoryCache,
+  sourceKey: string,
+  guard: { readonly through?: number | undefined } | undefined,
+): void {
+  if (guard === undefined || typeof guard !== 'object' || guard === null) return
+  const through = guard.through
+  cache.setUnreadFallbackGuard(sourceKey,
+    typeof through === 'number' && Number.isSafeInteger(through) && through >= 0 ? { through } : {})
 }
 export function restoreConversationWindowContent(cache: ArkmeConversationMemoryCache, sourceKey: string, content: ConversationWindowContentSnapshot): void {
   // Transferring a projection does not make it a new authoritative read.
@@ -77,6 +104,7 @@ export function restoreConversationWindowContent(cache: ArkmeConversationMemoryC
   if (content.viewport) cache.storeViewport(sourceKey, content.viewport)
   if (content.moments) cache.storeInterwovenMoments(sourceKey, content.moments)
   if (content.interwovenState) cache.storeInterwovenState(sourceKey, content.interwovenState)
+  restoreConversationWindowUnreadFallbackGuard(cache, sourceKey, content.unreadFallbackGuard)
 }
 export function validConversationWindowBootstrap(value: ConversationWindowBootstrap | undefined, accountKey: string, sourceKey: string): value is ConversationWindowBootstrap {
   return value?.version === 1 && value.accountKey === accountKey && value.sourceKey === sourceKey

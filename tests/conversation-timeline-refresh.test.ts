@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { ArkmeClientError } from '../src/client/api.js'
 import { readConversationAdjacentPage, readConversationTimelineEntry, readConversationTimelineWindow } from '../src/client/conversation-timeline-refresh.js'
 import type { ArkmeConversationTimelineSnapshot } from '../src/client/conversation-memory-cache.js'
 import type { ArkmeSourceItem, ArkmeTimelineItem, ArkmeTimelinePage } from '../src/types.js'
@@ -244,5 +245,244 @@ describe('cache-first adjacent pages', () => {
     const remote = vi.fn()
     await expect(readConversationAdjacentPage(local, remote, scope.signal, false, 'requested', 'older')).rejects.toMatchObject({ name: 'AbortError' })
     expect(remote).not.toHaveBeenCalled()
+  })
+})
+
+describe('unified tokenless slice refresh avoids duplicate initial read', () => {
+  it('returns an incomplete initial unified response once instead of falling through to a second initial read', async () => {
+    const item1 = record(1)
+    const item2 = record(2)
+    const localSlice = {
+      protocolVersion: 2 as const,
+      events: [{
+        kind: 'message' as const,
+        source: 'messages' as const,
+        eventId: 'msg:1',
+        occurredAtMillis: item1.sendAtMillis,
+        orderTie: 'msg:1',
+        contentStatus: 'available' as const,
+        item: item1,
+      }],
+      sources: [{ source: 'messages' as const, status: 'ready' as const, itemCount: 1 }],
+      windowTokens: [],
+      complete: false,
+      hasMore: false,
+      olderHasMore: false,
+      newerHasMore: false,
+    }
+    const incompleteServerPage: ArkmeTimelinePage = {
+      ...page([item2, item1]),
+      unified: {
+        protocolVersion: 2 as const,
+        events: [
+          {
+            kind: 'message' as const,
+            source: 'messages' as const,
+            eventId: 'msg:1',
+            occurredAtMillis: item1.sendAtMillis,
+            orderTie: 'msg:1',
+            contentStatus: 'available' as const,
+            item: item1,
+          },
+          {
+            kind: 'message' as const,
+            source: 'messages' as const,
+            eventId: 'msg:2',
+            occurredAtMillis: item2.sendAtMillis,
+            orderTie: 'msg:2',
+            contentStatus: 'available' as const,
+            item: item2,
+          },
+        ],
+        sources: [
+          { source: 'messages' as const, status: 'ready' as const, itemCount: 2 },
+          { source: 'world_public' as const, status: 'gap' as const, itemCount: 0 },
+        ],
+        windowTokens: ['tok-1'],
+        complete: false,
+        hasMore: false,
+        olderHasMore: false,
+        newerHasMore: false,
+      },
+    }
+    const read = vi.fn().mockResolvedValue(incompleteServerPage)
+    const result = await readConversationTimelineWindow(
+      { items: [item1], mode: 'latest', unified: localSlice },
+      read,
+      new AbortController().signal,
+      () => true,
+    )
+    expect(result).toBe(incompleteServerPage)
+    expect(read).toHaveBeenCalledTimes(1)
+  })
+
+  it('recovers via one bounded initial read when auxiliary-gap token refresh hits chat-timeline-window-limit while following latest', async () => {
+    const item1 = record(1)
+    const item2 = record(2)
+    const anchoredWithAuxGap = {
+      protocolVersion: 2 as const,
+      events: [{
+        kind: 'message' as const,
+        source: 'messages' as const,
+        eventId: 'msg:1',
+        occurredAtMillis: item1.sendAtMillis,
+        orderTie: 'msg:1',
+        contentStatus: 'available' as const,
+        item: item1,
+      }],
+      sources: [
+        { source: 'messages' as const, status: 'ready' as const, itemCount: 1 },
+        { source: 'world_public' as const, status: 'gap' as const, itemCount: 0 },
+      ],
+      windowTokens: ['tok-large-1'],
+      complete: false,
+      hasMore: true,
+      olderHasMore: true,
+      newerHasMore: false,
+    }
+    const recoveredLatest: ArkmeTimelinePage = {
+      ...page([item2]),
+      hasMore: true,
+      unified: {
+        protocolVersion: 2,
+        events: [{
+          kind: 'message',
+          source: 'messages',
+          eventId: 'msg:2',
+          occurredAtMillis: item2.sendAtMillis,
+          orderTie: 'msg:2',
+          contentStatus: 'available',
+          item: item2,
+        }],
+        sources: [
+          { source: 'messages', status: 'ready', itemCount: 1 },
+          { source: 'world_public', status: 'ready', itemCount: 0 },
+        ],
+        windowTokens: ['tok-recovered-2'],
+        complete: true,
+        hasMore: true,
+        olderHasMore: true,
+        newerHasMore: false,
+      },
+    }
+    const read = vi.fn(async (cursor?: any) => {
+      if (cursor?.unified?.mode === 'refresh') {
+        throw new ArkmeClientError({ code: 'chat-timeline-window-limit', message: 'window limit reached', retryable: false })
+      }
+      return recoveredLatest
+    })
+    const result = await readConversationTimelineWindow(
+      { items: [item1], mode: 'latest', unified: anchoredWithAuxGap },
+      read,
+      new AbortController().signal,
+      () => true,
+    )
+    expect(result).toBe(recoveredLatest)
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(read.mock.calls[0]?.[0]?.unified?.mode).toBe('refresh')
+    expect(read.mock.calls[1]?.[0]).toBeUndefined()
+  })
+
+  it('recovers via bounded initial read on client-side merge limit and aborts replacement if user scrolled into history mid-flight', async () => {
+    const prevTokens = Array.from({ length: 490 }, (_, idx) => `tok-prev-${idx}`)
+    const refreshTokens = Array.from({ length: 20 }, (_, idx) => `tok-new-${idx}`)
+    const item1 = record(1)
+    const item2 = record(2)
+    const nearLimitWithAuxGap = {
+      protocolVersion: 2 as const,
+      events: [{
+        kind: 'message' as const,
+        source: 'messages' as const,
+        eventId: 'msg:1',
+        occurredAtMillis: item1.sendAtMillis,
+        orderTie: 'msg:1',
+        contentStatus: 'available' as const,
+        item: item1,
+      }],
+      sources: [
+        { source: 'messages' as const, status: 'ready' as const, itemCount: 1 },
+        { source: 'world_public' as const, status: 'gap' as const, itemCount: 0 },
+      ],
+      windowTokens: prevTokens,
+      complete: false,
+      hasMore: true,
+      olderHasMore: true,
+      newerHasMore: false,
+    }
+    const refreshOverflowPage: ArkmeTimelinePage = {
+      ...page([item1]),
+      hasMore: true,
+      unified: {
+        protocolVersion: 2,
+        events: [{
+          kind: 'message',
+          source: 'messages',
+          eventId: 'msg:1',
+          occurredAtMillis: item1.sendAtMillis,
+          orderTie: 'msg:1',
+          contentStatus: 'available',
+          item: item1,
+        }],
+        sources: [
+          { source: 'messages', status: 'ready', itemCount: 1 },
+          { source: 'world_public', status: 'gap', itemCount: 0 },
+        ],
+        windowTokens: refreshTokens,
+        complete: false,
+        hasMore: true,
+        olderHasMore: true,
+        newerHasMore: false,
+      },
+    }
+    const rebuiltPage: ArkmeTimelinePage = {
+      ...page([item2]),
+      hasMore: true,
+      unified: {
+        protocolVersion: 2,
+        events: [{
+          kind: 'message',
+          source: 'messages',
+          eventId: 'msg:2',
+          occurredAtMillis: item2.sendAtMillis,
+          orderTie: 'msg:2',
+          contentStatus: 'available',
+          item: item2,
+        }],
+        sources: [
+          { source: 'messages', status: 'ready', itemCount: 1 },
+          { source: 'world_public', status: 'ready', itemCount: 0 },
+        ],
+        windowTokens: ['tok-rebuilt'],
+        complete: true,
+        hasMore: true,
+        olderHasMore: true,
+        newerHasMore: false,
+      },
+    }
+    const read = vi.fn(async (cursor?: any) => cursor?.unified?.mode === 'refresh' ? refreshOverflowPage : rebuiltPage)
+    const recovered = await readConversationTimelineWindow(
+      { items: [item1], mode: 'latest', unified: nearLimitWithAuxGap },
+      read,
+      new AbortController().signal,
+      () => true,
+    )
+    expect(recovered).toBe(rebuiltPage)
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(read.mock.calls[0]?.[0]?.unified?.mode).toBe('refresh')
+    expect(read.mock.calls[1]?.[0]).toBeUndefined()
+
+    // If user scrolls into history while rebuild is in flight, refuse replacing the window.
+    let following = true
+    const readWithMidFlightScroll = vi.fn(async (cursor?: any) => {
+      if (cursor?.unified?.mode === 'refresh') return refreshOverflowPage
+      following = false
+      return rebuiltPage
+    })
+    await expect(readConversationTimelineWindow(
+      { items: [item1], mode: 'latest', unified: nearLimitWithAuxGap },
+      readWithMidFlightScroll,
+      new AbortController().signal,
+      () => following,
+    )).rejects.toThrow('已加载历史较多')
   })
 })
