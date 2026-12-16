@@ -219,20 +219,28 @@ export class ConversationTimelineWatermarkTracker {
   }
 
   /**
-   * Consumes the pending coalesced refresh reason right before an actual scheduled network refresh
-   * dispatches (after all deduplication and offline early returns). Only charges one member-profile
-   * retry slot when the winning coalesced reason is `member-profile`.
+   * Atomically claims the pending coalesced refresh reason for one dispatched refresh (`initial` or
+   * `refresh`) without charging retry budget yet. The caller settles member-profile budget only
+   * once a real non-cacheOnly remote request actually completes or fails without preemption/abort.
    */
-  consumeDispatchedRefreshReason(sourceKey: string): ScheduledTimelineRefreshReason {
+  takeScheduledRefreshReason(sourceKey: string): ScheduledTimelineRefreshReason {
     const state = this.peek(sourceKey)
     if (state === undefined) return 'none'
     const reason = state.scheduledRefreshReason
     state.scheduledRefreshReason = 'none'
-    if (reason !== 'member-profile') return reason
-    if (state.pendingMemberProfileEventIds.size === 0) return 'none'
-    if (state.memberProfileRetries >= MAX_MEMBER_PROFILE_RETRIES) return 'none'
+    return reason
+  }
+
+  /**
+   * Charges one member-profile retry slot after a member-profile-driven refresh executes a real
+   * non-cacheOnly remote read (never when cancelled/preempted in the browser queue or offline).
+   */
+  chargeMemberProfileRetry(sourceKey: string): boolean {
+    const state = this.peek(sourceKey)
+    if (state === undefined || state.pendingMemberProfileEventIds.size === 0) return false
+    if (state.memberProfileRetries >= MAX_MEMBER_PROFILE_RETRIES) return false
     state.memberProfileRetries += 1
-    return 'member-profile'
+    return true
   }
 
   /**

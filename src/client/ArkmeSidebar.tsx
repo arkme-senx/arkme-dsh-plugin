@@ -378,6 +378,7 @@ import {
   resolveRebuiltViewport,
   unifiedWindowContainsAnchor,
   unifiedWindowSourceAuthoritative,
+  type ScheduledTimelineRefreshReason,
 } from './conversation-timeline-coordinator.js'
 import {
   insertArkmeComposerMentionToken, reconcileArkmeComposerMentions, arkmeComposerAtomicDeletion,
@@ -3184,6 +3185,7 @@ export function ArkmeSurface({
     interwovenRevision: number
     latestSequence: number
     projectionRevision: number
+    scheduledReason?: ScheduledTimelineRefreshReason
   }>())
   const scheduledTimelineRefreshRef = useRef<() => void>(() => {})
   const liveTimelineTail = useMemo(() => new UnifiedTimelineLiveTail(), [authenticatedAccountKey, conversationKey])
@@ -4009,14 +4011,24 @@ export function ArkmeSurface({
     const hadCachedTimeline = conversationCacheRef.current.getTimeline(sourceKey) !== undefined
     const controller = new AbortController()
     const entryTrace = direction === 'initial' ? entryTraceRef.current : undefined
-    activeRequest?.controller.abort()
-    timelineRequestsRef.current.set(direction, { controller, requestKey, returnToLatest: intent === 'return-to-latest',
-      invalidationRevision, interwovenRevision, latestSequence: latestKnownSequence, projectionRevision: sourceProjectionRevision })
     const consumesRefresh = direction === 'refresh' || direction === 'initial'
-    const finishScheduledRead = timelineRefreshScheduler.begin(consumesRefresh)
+    const dispatchedRefreshReason: ScheduledTimelineRefreshReason = scheduledRefresh && consumesRefresh
+      ? timelineWatermarksRef.current.takeScheduledRefreshReason(watermarkScopeKey(sourceKey))
+      : 'none'
     if (!scheduledRefresh && consumesRefresh) {
       timelineWatermarksRef.current.clearScheduledRefreshReason(watermarkScopeKey(sourceKey))
     }
+    let pendingMemberProfileCharge = dispatchedRefreshReason === 'member-profile'
+    const settleMemberProfileCharge = () => {
+      if (!pendingMemberProfileCharge) return
+      pendingMemberProfileCharge = false
+      timelineWatermarksRef.current.chargeMemberProfileRetry(watermarkScopeKey(sourceKey))
+    }
+    activeRequest?.controller.abort()
+    timelineRequestsRef.current.set(direction, { controller, requestKey, returnToLatest: intent === 'return-to-latest',
+      invalidationRevision, interwovenRevision, latestSequence: latestKnownSequence, projectionRevision: sourceProjectionRevision,
+      ...(dispatchedRefreshReason !== 'none' ? { scheduledReason: dispatchedRefreshReason } : {}) })
+    const finishScheduledRead = timelineRefreshScheduler.begin(consumesRefresh)
     const readStartDeltas = new Map<string, ArkmeTimelineItem | undefined>()
     let page: ArkmeTimelinePage
     let rebuilt = false
@@ -4170,7 +4182,18 @@ export function ArkmeSurface({
           ...(sourceIsChat && (restoredReadableTimeline || intent === 'refresh' || intent === 'background' || intent === 'tail') ? { background: true } : {}),
           ...(pageCursor === undefined ? {} : { cursor: pageCursor }),
         }, signal, ...(historyTrace ? [{ historyTrace }] : []))
-        const result = historyTiming && timingKind ? await historyTiming.request(timingKind, send) : await send()
+        const isCacheOnly = pageCursor?.unified?.cacheOnly === true
+        const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false
+        let result: ArkmeTimelinePage
+        try {
+          result = historyTiming && timingKind ? await historyTiming.request(timingKind, send) : await send()
+        } catch (caught) {
+          if (!isCacheOnly && !isOfflineNow && !isArkmeRequestAbort(caught, controller.signal)) {
+            settleMemberProfileCharge()
+          }
+          throw caught
+        }
+        if (!isCacheOnly && !isOfflineNow) settleMemberProfileCharge()
         entryTrace?.('network-ready')
         for (const item of result.items) readStartDeltas.set(item.itemUid, start.get(item.itemUid))
         return result
@@ -4211,9 +4234,6 @@ export function ArkmeSurface({
         return offline ? readTimelinePage(localCursor) : readRemote()
       }
       try {
-        if (scheduledRefresh && direction === 'refresh') {
-          timelineWatermarksRef.current.consumeDispatchedRefreshReason(watermarkScopeKey(sourceKey))
-        }
         if (refreshWindow === undefined && initialSavedViewport?.stickToBottom === false
           && arkmeUi.getSnapshot().conversationTarget === undefined) {
           page = await readConversationTimelineEntry(initialSavedViewport, readPage, controller.signal)
@@ -6066,9 +6086,14 @@ export function ArkmeSurface({
     if (canPreemptBackgroundRefreshForNewer) {
       const activeRefresh = timelineRequestsRef.current.get('refresh')
       if (activeRefresh !== undefined && !activeRefresh.controller.signal.aborted) {
+        const preemptedReason = activeRefresh.scheduledReason
         activeRefresh.controller.abort()
         timelineRequestsRef.current.delete('refresh')
-        timelineRefreshScheduler.request()
+        if (preemptedReason === 'member-profile') {
+          timelineRefreshScheduler.requestMemberProfile(watermarkScopeKey(conversationKey))
+        } else {
+          timelineRefreshScheduler.request()
+        }
       }
     }
     pendingNewerAfterRefreshRef.current = undefined

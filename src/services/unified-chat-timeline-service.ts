@@ -3,7 +3,7 @@ import { isSystemTimelineAnchorSource, systemTimelineAnchorCodec } from './syste
 import type { OfflineContextService } from './offline-context-service.js'
 import { TimelineCacheWorker, type TimelineCachePort, type TimelineCacheCommand } from '../timeline-cache-port.js'
 import { reconcileUnifiedTimeline } from '../unified-timeline-reconcile.js'
-import { TIMELINE_CACHE_FILE } from '../unified-timeline-cache.js'
+import { TIMELINE_CACHE_FILE, UnifiedTimelineCache } from '../unified-timeline-cache.js'
 import { existsSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { mergeLocalTimelinePage, type LocalWindowBookmark } from './local-timeline-window.js'
@@ -65,14 +65,32 @@ export class UnifiedChatTimelineService {
   private storageRetryAt = 0
   private storageFailures = 0
   private invalidateAll = 0
+  private directFlushedInvalidateAll = 0
   private retireAllPending = 0
   private readOrder = 0
   private readonly knownSources = new Map<string, { scope: string; canonical?:string; userId: number; revision: number; refreshRevision: number; grantedAt: number; deniedAt: number }>()
-  private readonly pendingInvalidations = new Map<string, { command: TimelineCacheCommand; order?: number; settle?: (accepted: boolean, provisional?: boolean) => void | Promise<void> }>()
+  private readonly pendingInvalidations = new Map<string, { command: TimelineCacheCommand; order?: number; settle?: (accepted: boolean, provisional?: boolean) => void | Promise<void>; directFlushed?: boolean }>()
+  private readonly inFlightMutations = new Set<
+    | { readonly kind: 'deny-scope'; readonly scope: string; readonly sourceKey: string; readonly identity: { account: string; sourceKey: string }; readonly order: number }
+    | { readonly kind: 'retire-windows'; readonly scope: string; readonly generation?: string }
+  >()
   private readonly retiredGenerations = new Set<string>()
   private invalidating: Promise<void> | undefined
   private readonly unsubscribe: (() => void) | undefined
-  dispose(): void { this.disposed = true; this.epoch++; this.knownSources.clear(); this.pendingInvalidations.clear(); this.retiredGenerations.clear(); this.unsubscribe?.(); this.cache?.close(); this.cache = undefined }
+  dispose(): void {
+    if (this.disposed) return
+    const pending = this.collectPendingDirectMutations(true)
+    this.disposed = true
+    this.epoch++
+    this.knownSources.clear()
+    this.pendingInvalidations.clear()
+    this.inFlightMutations.clear()
+    this.retiredGenerations.clear()
+    this.unsubscribe?.()
+    this.cache?.close()
+    this.cache = undefined
+    if (pending !== undefined) this.flushPendingMutationsToSqlite(pending)
+  }
   reset(): void { this.epoch++; this.knownSources.clear() }
   constructor(private readonly runtime: ServiceRuntime, private readonly source: SourceService,
     private readonly chat: ChatService, private readonly interwoven: InterwovenService,
@@ -88,10 +106,13 @@ export class UnifiedChatTimelineService {
   private projectionsCleanPath(): string | undefined {
     return this.runtime.config.fileStateDirectory ? join(this.runtime.config.fileStateDirectory, 'timeline-projections-clean') : undefined
   }
-  private hasExistingTimelineDatabase(): boolean {
+  private resolveExistingTimelineDatabaseDirectory(): string | undefined {
     const dir = this.runtime.config.fileStateDirectory
-    if (!dir) return false
-    return existsSync(join(dir, 'timeline', TIMELINE_CACHE_FILE)) || existsSync(join(dir, TIMELINE_CACHE_FILE))
+    if (!dir) return undefined
+    const nested = join(dir, 'timeline')
+    if (existsSync(join(nested, TIMELINE_CACHE_FILE))) return nested
+    if (existsSync(join(dir, TIMELINE_CACHE_FILE))) return dir
+    return undefined
   }
   private noteRetiredGeneration(scope: string, generation: string): void {
     const key = JSON.stringify([scope, generation])
@@ -121,13 +142,94 @@ export class UnifiedChatTimelineService {
   }
   private scheduleStartupProjectionRevalidation(): void {
     if (!this.runtime.config.fileStateDirectory) return
-    if (this.hasExistingTimelineDatabase()) {
-      // Never rely on external filesystem sentinels across restarts: always conservatively
-      // revalidate persisted timeline projections once before opening projection reads while
-      // keeping independently synced native message bodies readable offline.
-      this.retireAllPending++
-    } else {
-      this.removeLegacyProjectionMarkers()
+    const legacyJournal = this.legacyPendingRetirementsPath()
+    const hasLegacyJournal = legacyJournal !== undefined && existsSync(legacyJournal)
+    // Remove any obsolete sentinel file from prior builds without invalidating confirmed SQLite windows.
+    const legacyClean = this.projectionsCleanPath()
+    if (legacyClean && existsSync(legacyClean)) {
+      try { rmSync(legacyClean, { force: true }) } catch { /* Best-effort cleanup of retired sentinel file. */ }
+    }
+    // Preserve all confirmed offline windows across normal restarts; only revalidate all projections
+    // when upgrading from a legacy crash that left `timeline-pending-retirements.json` behind.
+    if (hasLegacyJournal) {
+      if (this.resolveExistingTimelineDatabaseDirectory()) this.retireAllPending++
+      else this.removeLegacyProjectionMarkers()
+    }
+  }
+  private collectPendingDirectMutations(includeAllOnDispose: boolean): {
+    readonly invalidateAll: boolean
+    readonly retireAll: boolean
+    readonly commands: TimelineCacheCommand[]
+  } | undefined {
+    const invalidateAll = this.invalidateAll > this.directFlushedInvalidateAll
+    const retireAll = includeAllOnDispose && this.retireAllPending > 0
+    const commands: TimelineCacheCommand[] = []
+    for (const entry of this.pendingInvalidations.values()) {
+      if (entry.directFlushed) continue
+      const { command } = entry
+      if (command.kind === 'deny-scope' || command.kind === 'retire-windows') {
+        commands.push(command)
+      } else if (includeAllOnDispose && (command.kind === 'invalidate' || command.kind === 'invalidate-source') && !command.refreshOnly) {
+        commands.push(command)
+      }
+    }
+    if (includeAllOnDispose) {
+      for (const mutation of this.inFlightMutations) {
+        if (mutation.kind === 'deny-scope') {
+          const active = this.knownSources.get(mutation.sourceKey)
+          if (active && active.grantedAt >= mutation.order) continue
+          commands.push({ kind: 'deny-scope', scope: mutation.scope, identity: mutation.identity })
+        } else {
+          commands.push({
+            kind: 'retire-windows',
+            scope: mutation.scope,
+            ...(mutation.generation === undefined ? {} : { generation: mutation.generation }),
+          })
+        }
+      }
+    }
+    if (!invalidateAll && !retireAll && commands.length === 0) return undefined
+    return { invalidateAll, retireAll, commands }
+  }
+  private flushPendingMutationsToSqlite(
+    pending: { readonly invalidateAll: boolean; readonly retireAll: boolean; readonly commands: readonly TimelineCacheCommand[] },
+    markFlushedInMemory = false,
+  ): void {
+    const dbDir = this.resolveExistingTimelineDatabaseDirectory()
+    if (!dbDir) return
+    let direct: UnifiedTimelineCache | undefined
+    try {
+      direct = new UnifiedTimelineCache(dbDir)
+      if (pending.invalidateAll) direct.invalidateAll()
+      else if (pending.retireAll) direct.retireAllWindows()
+      for (const command of pending.commands) {
+        switch (command.kind) {
+          case 'deny-scope':
+            direct.denyScope(command.scope, command.ticket, command.identity)
+            break
+          case 'retire-windows':
+            direct.retireWindows(command.scope, command.ticket, command.generation)
+            break
+          case 'invalidate':
+            direct.invalidate(command.scope, command.timelineItemKey, command.terminal, command.refreshOnly)
+            break
+          case 'invalidate-source':
+            direct.invalidateSource(command.sourceKey, command.timelineItemKey, command.terminal, command.refreshOnly)
+            break
+        }
+      }
+      if (pending.invalidateAll || pending.retireAll) this.removeLegacyProjectionMarkers()
+      if (markFlushedInMemory) {
+        if (pending.invalidateAll) this.directFlushedInvalidateAll = this.invalidateAll
+        const flushedSet = new Set<TimelineCacheCommand>(pending.commands)
+        for (const entry of this.pendingInvalidations.values()) {
+          if (flushedSet.has(entry.command)) entry.directFlushed = true
+        }
+      }
+    } catch {
+      // If SQLite itself is unwritable (e.g. read-only storage), keep in-memory fences active.
+    } finally {
+      try { direct?.close() } catch { /* ignore */ }
     }
   }
 
@@ -273,12 +375,17 @@ export class UnifiedChatTimelineService {
       try {
         while ((this.invalidateAll || this.retireAllPending || this.pendingInvalidations.size) && !this.disposed) {
           const cache = this.storage()
-          if (!cache) return
+          if (!cache) {
+            const pendingDirect = this.collectPendingDirectMutations(false)
+            if (pendingDirect !== undefined) this.flushPendingMutationsToSqlite(pendingDirect, true)
+            return
+          }
           if (this.invalidateAll) {
             const invalidation = this.invalidateAll
             await this.callStorage(cache, { kind: 'invalidate-all' })
             if (this.invalidateAll === invalidation) {
               this.invalidateAll = 0
+              this.directFlushedInvalidateAll = 0
               this.retireAllPending = 0
               this.removeLegacyProjectionMarkers()
             }
@@ -307,6 +414,10 @@ export class UnifiedChatTimelineService {
       } catch {
         // callStorage owns failure/replacement of the exact worker. A healthy
         // admission rejection keeps this backlog fenced until the next owner call.
+        // Persist authoritative scope denials, window retirements, and overflow fences
+        // directly to the same SQLite authority so a crash or restart cannot revive them.
+        const pendingDirect = this.collectPendingDirectMutations(false)
+        if (pendingDirect !== undefined) this.flushPendingMutationsToSqlite(pendingDirect, true)
       }
       finally {
         this.invalidating = undefined
@@ -528,37 +639,69 @@ export class UnifiedChatTimelineService {
       // return 2001 for an individual missing target, so only `around` is exempt from scope denial.
       if (error instanceof ArkmePluginError && mode !== 'around'
         && ['arkme-code-1004', 'arkme-code-2001'].includes(error.code)) {
-        const current = await this.runtime.requireSession()
-        if (!this.disposed && !signal.aborted && this.epoch === epoch && accessState().grantedAt < order
-          && current.userId === session.userId && current.refreshToken === session.refreshToken) {
-          const ticket = await ticketPromise
-          let provisional = false
-          await this.queueInvalidation(sourceKey, undefined, true, false, { scope, ticket, order, userId: session.userId, settle: (accepted, pending) => {
-            const active = accessState()
-            if (this.disposed || this.epoch !== epoch || Math.max(active.grantedAt, active.deniedAt) > order) return
-            if (accepted) {
-              state.deniedAt = active.deniedAt = order
-              const notify = !provisional
-              provisional = pending === true
-              if (notify) return this.onTimelineAccess?.(session.userId, sourceKey, 'restricted')
-            } else if (provisional) {
-              state.deniedAt = active.deniedAt = 0
-              return this.onTimelineAccess?.(session.userId, sourceKey, 'accessible')
+        const pendingDenial = !this.disposed && this.epoch === epoch && accessState().grantedAt < order
+          ? {
+            kind: 'deny-scope' as const,
+            scope,
+            sourceKey,
+            identity: { account: `${this.runtime.config.environment}:${session.userId}`, sourceKey },
+            order,
+          }
+          : undefined
+        if (pendingDenial) this.inFlightMutations.add(pendingDenial)
+        try {
+          const current = await this.runtime.requireSession().catch(() => undefined)
+          if (!this.disposed && !signal.aborted && this.epoch === epoch && accessState().grantedAt < order
+            && current?.userId === session.userId && current?.refreshToken === session.refreshToken) {
+            const ticket = await ticketPromise
+            if (!this.disposed && !signal.aborted && this.epoch === epoch && accessState().grantedAt < order) {
+              if (pendingDenial) this.inFlightMutations.delete(pendingDenial)
+              let provisional = false
+              await this.queueInvalidation(sourceKey, undefined, true, false, { scope, ticket, order, userId: session.userId, settle: (accepted, pending) => {
+                const active = accessState()
+                if (this.disposed || this.epoch !== epoch || Math.max(active.grantedAt, active.deniedAt) > order) return
+                if (accepted) {
+                  state.deniedAt = active.deniedAt = order
+                  const notify = !provisional
+                  provisional = pending === true
+                  if (notify) return this.onTimelineAccess?.(session.userId, sourceKey, 'restricted')
+                } else if (provisional) {
+                  state.deniedAt = active.deniedAt = 0
+                  return this.onTimelineAccess?.(session.userId, sourceKey, 'accessible')
+                }
+              } })
             }
-          } })
+          }
+        } finally {
+          if (pendingDenial) this.inFlightMutations.delete(pendingDenial)
         }
       }
       if (error instanceof ArkmeUpstreamResponseError && error.code === 'arkme-code-2002'
         && objectValue(error.responseData).reason === 'chat_timeline_window_invalid') {
-        const current = await this.runtime.requireSession().catch(() => undefined)
-        if (!this.disposed && this.epoch === epoch
-          && current?.userId === session.userId && current?.refreshToken === session.refreshToken) {
-          const ticket = await ticketPromise
-          await this.queueInvalidation(sourceKey, undefined, false, false, undefined, {
+        const pendingRetirement = !this.disposed && this.epoch === epoch
+          ? {
+            kind: 'retire-windows' as const,
             scope,
-            ticket,
             ...(retirementGeneration === undefined ? {} : { generation: retirementGeneration }),
-          })
+          }
+          : undefined
+        if (pendingRetirement) this.inFlightMutations.add(pendingRetirement)
+        try {
+          const current = await this.runtime.requireSession().catch(() => undefined)
+          if (!this.disposed && this.epoch === epoch
+            && current?.userId === session.userId && current?.refreshToken === session.refreshToken) {
+            const ticket = await ticketPromise
+            if (!this.disposed && this.epoch === epoch) {
+              if (pendingRetirement) this.inFlightMutations.delete(pendingRetirement)
+              await this.queueInvalidation(sourceKey, undefined, false, false, undefined, {
+                scope,
+                ticket,
+                ...(retirementGeneration === undefined ? {} : { generation: retirementGeneration }),
+              })
+            }
+          }
+        } finally {
+          if (pendingRetirement) this.inFlightMutations.delete(pendingRetirement)
         }
         throw new ArkmePluginError('chat-timeline-window-invalid', '当前时间线窗口需要重新加载', false, 409)
       }

@@ -377,7 +377,7 @@ describe('planWindowInvalidRecovery', () => {
     })).toEqual({ scrollTop: 240, stickToBottom: false })
   })
 
-  it('tracks pending member-profile event IDs per window, prioritizes ordinary refreshes on the shared timer, and only consumes one slot on dispatched member-profile refresh (R3-004, R5-003, R6-003, R7-003)', () => {
+  it('tracks pending member-profile event IDs per window, prioritizes ordinary refreshes on the shared timer, and settles budget only after non-cancelled remote execution (R3-004, R5-003, R6-003, R7-003, R8-001)', () => {
     const tracker = new ConversationTimelineWatermarkTracker()
     const join102: ArkmeUnifiedTimelineEvent = {
       kind: 'member-join',
@@ -401,8 +401,19 @@ describe('planWindowInvalidRecovery', () => {
       memberProfilesPending: true,
     })).toEqual({ hasPending: true, canSchedule: true, cleared: false })
     expect(tracker.scheduleRefreshReason('s', 'member-profile')).toBe(true)
-    expect(tracker.consumeDispatchedRefreshReason('s')).toBe('other')
-    // Budget remains 0/2 because the coalesced refresh was owned by `other`.
+    // Atomically taking the reason yields `other` and resets to `none` (so even an `initial` read clears `other`, R8-001).
+    expect(tracker.takeScheduledRefreshReason('s')).toBe('other')
+    expect(tracker.takeScheduledRefreshReason('s')).toBe('none')
+
+    // Conversely, if `member-profile` queues first and `other` joins the same timer, `other` wins (R7-003).
+    expect(tracker.scheduleRefreshReason('s', 'member-profile')).toBe(true)
+    expect(tracker.scheduleRefreshReason('s', 'other')).toBe(true)
+    expect(tracker.takeScheduledRefreshReason('s')).toBe('other')
+
+    // Taking `member-profile` without settling (e.g. cancelled/preempted in browser queue or offline) burns ZERO budget (R8-001).
+    expect(tracker.scheduleRefreshReason('s', 'member-profile')).toBe(true)
+    expect(tracker.takeScheduledRefreshReason('s')).toBe('member-profile')
+    expect(tracker.takeScheduledRefreshReason('s')).toBe('none')
     expect(tracker.reconcileMemberProfiles('s', {
       replacesWindow: false,
       pageEvents: makeWindow([join102]),
@@ -410,24 +421,18 @@ describe('planWindowInvalidRecovery', () => {
       memberProfilesPending: true,
     })).toEqual({ hasPending: true, canSchedule: true, cleared: false })
 
-    // Conversely, if `member-profile` queues first and `other` joins the same timer, `other` wins (R7-003).
-    expect(tracker.scheduleRefreshReason('s', 'member-profile')).toBe(true)
-    expect(tracker.scheduleRefreshReason('s', 'other')).toBe(true)
-    expect(tracker.consumeDispatchedRefreshReason('s')).toBe('other')
-
-    // Clearing a queued member-profile reason (e.g. offline early return) never consumes budget (R7-003).
+    // Clearing a queued member-profile reason never consumes budget.
     expect(tracker.scheduleRefreshReason('s', 'member-profile')).toBe(true)
     tracker.clearScheduledRefreshReason('s')
-    expect(tracker.consumeDispatchedRefreshReason('s')).toBe('none')
+    expect(tracker.takeScheduledRefreshReason('s')).toBe('none')
 
-    // Multiple concurrent pages requesting member-profile compensation coalesce into ONE slot (R6-003).
+    // Multiple concurrent pages requesting member-profile compensation coalesce into ONE slot once settled (R6-003, R8-001).
     expect(tracker.scheduleRefreshReason('s', 'member-profile')).toBe(true)
     expect(tracker.scheduleRefreshReason('s', 'member-profile')).toBe(true)
-    expect(tracker.consumeDispatchedRefreshReason('s')).toBe('member-profile')
-    // A second unrelated scheduled refresh with no pending member-profile request does NOT consume budget.
-    expect(tracker.consumeDispatchedRefreshReason('s')).toBe('none')
+    expect(tracker.takeScheduledRefreshReason('s')).toBe('member-profile')
+    expect(tracker.chargeMemberProfileRetry('s')).toBe(true)
 
-    // Consuming retries caps strictly at 2 inside the window-level state machine, independent of TimelineRefreshScheduler keys (R4-002).
+    // Settling retries caps strictly at 2 inside the window-level state machine, independent of TimelineRefreshScheduler keys (R4-002).
     expect(tracker.reconcileMemberProfiles('s', {
       replacesWindow: true,
       pageEvents: windowWithJoin,
@@ -435,9 +440,10 @@ describe('planWindowInvalidRecovery', () => {
       memberProfilesPending: true,
     })).toEqual({ hasPending: true, canSchedule: true, cleared: false })
     expect(tracker.scheduleRefreshReason('s', 'member-profile')).toBe(true)
-    expect(tracker.consumeDispatchedRefreshReason('s')).toBe('member-profile')
+    expect(tracker.takeScheduledRefreshReason('s')).toBe('member-profile')
+    expect(tracker.chargeMemberProfileRetry('s')).toBe(true)
     expect(tracker.scheduleRefreshReason('s', 'member-profile')).toBe(false)
-    expect(tracker.consumeDispatchedRefreshReason('s')).toBe('none')
+    expect(tracker.chargeMemberProfileRetry('s')).toBe(false)
     expect(tracker.reconcileMemberProfiles('s', {
       replacesWindow: true,
       pageEvents: windowWithJoin,
@@ -480,7 +486,7 @@ describe('planWindowInvalidRecovery', () => {
       memberProfilesPending: false,
     })).toEqual({ hasPending: false, canSchedule: false, cleared: true })
     expect(tracker.scheduleRefreshReason('s', 'member-profile')).toBe(false)
-    expect(tracker.consumeDispatchedRefreshReason('s')).toBe('none')
+    expect(tracker.chargeMemberProfileRetry('s')).toBe(false)
     expect(tracker.reconcileMemberProfiles('s', {
       replacesWindow: false,
       pageEvents: makeWindow([join102]),
@@ -488,6 +494,7 @@ describe('planWindowInvalidRecovery', () => {
       memberProfilesPending: true,
     })).toEqual({ hasPending: true, canSchedule: true, cleared: false })
     expect(tracker.scheduleRefreshReason('s', 'member-profile')).toBe(true)
-    expect(tracker.consumeDispatchedRefreshReason('s')).toBe('member-profile')
+    expect(tracker.takeScheduledRefreshReason('s')).toBe('member-profile')
+    expect(tracker.chargeMemberProfileRetry('s')).toBe(true)
   })
 })

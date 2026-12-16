@@ -650,4 +650,171 @@ describe('ArkmeSurface member-profile compensation retry budget (R5-003)', () =>
     expect(refreshCalls).toBe(6)
     expect(JSON.stringify(renderer!.toJSON())).toContain('赵六')
   })
+
+  it('does not burn member-profile budget when queued refreshes are preempted/aborted by newer pagination twice, and still executes up to 2 real retries afterwards (R8-001)', async () => {
+    const olderObservers: IntersectionObserverCallback[] = []
+    const newerObservers: IntersectionObserverCallback[] = []
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        if (options?.rootMargin === '1200px 0px 0px') olderObservers.push(callback)
+        if (options?.rootMargin === '0px 0px 1200px') newerObservers.push(callback)
+      }
+      observe() {}
+      disconnect() {}
+    })
+
+    arkmeUi.showConversationTarget(group, 'msg-50', 1_700_000_050_000, 7)
+
+    let queuedRefreshAttempts = 0
+    let abortedRefreshAttempts = 0
+    let completedRefreshAttempts = 0
+    let newerCalls = 0
+    const pendingJoin = makeJoinEvent('join-r8-001-preempt', '群成员')
+
+    state.callArkme.mockImplementation(async (operation: string, params?: any, signal?: AbortSignal) => {
+      if (operation === 'user.profile' || operation === 'user.profile.refresh') return { profile: null, cachedAtMillis: 1, revision: 1 }
+      if (operation === 'files.send.tasks') return []
+      if (operation === 'source.interwoven-moments') return { state: 'disabled', moments: [], preparedAtMillis: 1 }
+      if (operation === 'source.members') return { source: group, items: [], total: 0, activeCount: 0 }
+      if (operation === 'source.timeline-around') {
+        return makePage(group, [makeMessage(50)], {
+          stale: false,
+          olderHasMore: true,
+          olderCursor: 'cur-older-preempt',
+          newerHasMore: true,
+          newerCursor: 'cur-newer-preempt-1',
+          windowToken: 'tok-around-preempt',
+        })
+      }
+      if (operation === 'source.timeline' && params?.cursor?.unified?.mode === 'older') {
+        return makePage(group, [makeMessage(49)], {
+          extraEvents: [pendingJoin],
+          memberProfilesPending: true,
+          stale: true,
+          olderHasMore: false,
+          windowToken: 'tok-older-preempt',
+        })
+      }
+      if (operation === 'source.timeline' && params?.cursor?.unified?.mode === 'newer') {
+        newerCalls += 1
+        return makePage(group, [makeMessage(50 + newerCalls)], {
+          stale: false,
+          newerHasMore: true,
+          newerCursor: `cur-newer-preempt-${newerCalls + 1}`,
+          windowToken: `tok-newer-preempt-${newerCalls}`,
+        })
+      }
+      if (operation === 'source.timeline' && params?.cursor?.unified?.mode === 'refresh') {
+        queuedRefreshAttempts += 1
+        // Simulate first TWO refresh attempts sitting in the browser request queue until preempted/aborted by newer paging!
+        if (queuedRefreshAttempts <= 2) {
+          return await new Promise<ReturnType<typeof makePage>>((_resolve, reject) => {
+            const onAbort = () => {
+              abortedRefreshAttempts += 1
+              reject(new DOMException('The operation was aborted', 'AbortError'))
+            }
+            if (signal?.aborted) onAbort()
+            else signal?.addEventListener('abort', onAbort, { once: true })
+          })
+        }
+        completedRefreshAttempts += 1
+        // Once unpreempted: real attempt #1 times out (budget 1/2), real attempt #2 hydrates '钱七' (budget 2/2)!
+        const hydrated = completedRefreshAttempts >= 2
+        return makePage(group, [makeMessage(49), makeMessage(50), makeMessage(51), makeMessage(52)], {
+          extraEvents: [hydrated ? makeJoinEvent('join-r8-001-preempt', '钱七') : pendingJoin],
+          memberProfilesPending: !hydrated,
+          stale: !hydrated,
+          olderHasMore: false,
+          newerHasMore: true,
+          newerCursor: 'cur-newer-preempt-3',
+          windowToken: 'tok-around-preempt',
+        })
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    await act(async () => {
+      renderer = mountSurface()
+      await new Promise(resolve => setTimeout(resolve, 60))
+    })
+
+    // 1. older returns memberProfilesPending=true -> schedules member-profile refresh.
+    await act(async () => {
+      olderObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
+      await new Promise(resolve => setTimeout(resolve, 320))
+    })
+    expect(queuedRefreshAttempts).toBe(1)
+
+    // 2. Preempt queued refresh #1 via newer paging -> aborted at 0 completed requests, budget remains 0/2!
+    await act(async () => {
+      newerObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
+      await new Promise(resolve => setTimeout(resolve, 340))
+    })
+    expect(abortedRefreshAttempts).toBe(1)
+    expect(queuedRefreshAttempts).toBe(2)
+
+    // 3. Preempt queued refresh #2 via newer paging -> aborted at 0 completed requests, budget STILL 0/2!
+    await act(async () => {
+      newerObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
+      await new Promise(resolve => setTimeout(resolve, 1000))
+    })
+    expect(abortedRefreshAttempts).toBe(2)
+    // After preemption stops, BOTH real member-profile retries (#1 timeout -> #2 hydrates '钱七') run and stop at 2!
+    expect(completedRefreshAttempts).toBe(2)
+    expect(JSON.stringify(renderer!.toJSON())).toContain('钱七')
+  })
+
+  it('consumes queued other reason on cacheless initial online recovery so subsequent member-profile retries still cap strictly at 2 (R8-001)', async () => {
+    let isOnline = false
+    vi.stubGlobal('navigator', { get onLine() { return isOnline } })
+
+    arkmeUi.selectSource(group)
+
+    let initialCalls = 0
+    let refreshCalls = 0
+    const pendingJoin = makeJoinEvent('join-r8-001-initial', '群成员')
+
+    state.callArkme.mockImplementation(async (operation: string, params?: any) => {
+      if (operation === 'user.profile' || operation === 'user.profile.refresh') return { profile: null, cachedAtMillis: 1, revision: 1 }
+      if (operation === 'files.send.tasks') return []
+      if (operation === 'source.interwoven-moments') return { state: 'disabled', moments: [], preparedAtMillis: 1 }
+      if (operation === 'source.members') return { source: group, items: [], total: 0, activeCount: 0 }
+      if (operation === 'source.timeline') {
+        if (params?.cursor?.unified?.mode === 'refresh') {
+          refreshCalls += 1
+          return makePage(group, [makeMessage(100)], {
+            extraEvents: [pendingJoin],
+            memberProfilesPending: true,
+            stale: true,
+          })
+        }
+        initialCalls += 1
+        return makePage(group, [makeMessage(100)], {
+          extraEvents: [pendingJoin],
+          memberProfilesPending: true,
+          stale: true,
+        })
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    // 1. Open conversation while offline with NO cache -> initial local read misses; conversation stays cacheless.
+    await act(async () => {
+      renderer = mountSurface()
+      await new Promise(resolve => setTimeout(resolve, 60))
+    })
+    expect(initialCalls).toBe(0)
+
+    // 2. Client comes online -> online event schedules `other` refresh which takes the cacheless `initial` branch!
+    // `initial` MUST consume `other` (leaving reason='none') so the ensuing pure member-profile retries run
+    // strictly 2 times (never 3 times from a leaked `other` reason)!
+    isOnline = true
+    await act(async () => {
+      window.dispatchEvent(new Event('online'))
+      await new Promise(resolve => setTimeout(resolve, 1100))
+    })
+
+    expect(initialCalls).toBe(1)
+    expect(refreshCalls).toBe(2)
+  })
 })
