@@ -4037,8 +4037,7 @@ export class ArkmeSdk {
     const route = trace ? `${this.route}?historyTrace=${encodeURIComponent(trace.id)}` : this.route
     transport?.transportLifecycle?.onQueueEnter?.()
     return await runArkmeBrowserRequest(operation, signal, async requestSignal => {
-      requestSignal?.throwIfAborted()
-      transport?.transportLifecycle?.onTransportStart?.()
+      if (!requestSignal?.aborted) transport?.transportLifecycle?.onTransportStart?.()
       const response = await this.fetchImpl(route, {
         method: 'POST',
         credentials: 'same-origin',

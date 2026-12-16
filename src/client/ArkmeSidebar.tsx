@@ -4661,7 +4661,7 @@ export function ArkmeSurface({
         : undefined
       if (generation === timelineGenerationRef.current && windowRevision === timelineWindowRevisionRef.current
         && needsPostReadCatchup) {
-        if (direction !== 'older' && direction !== 'newer' && catchupPass < 2) await loadTimeline(undefined, true, 40, 'refresh', catchupPass + 1)
+        if (direction !== 'newer' && !(tailOnlyHistoricalWindow && direction === 'older') && catchupPass < 2) await loadTimeline(undefined, true, 40, 'refresh', catchupPass + 1)
         else timelineRefreshScheduler.request()
       } else if (generation === timelineGenerationRef.current && windowRevision === timelineWindowRevisionRef.current
         && (direction === 'refresh' && !authoritativeRead
@@ -5947,7 +5947,6 @@ export function ArkmeSurface({
   useEffect(() => {
     if (!activeConversation || !authenticated || source === undefined || timelineStateKey !== conversationKey) return
     if (unifiedWindow !== undefined) return
-    if (conversationCacheRef.current.getTimeline(conversationKey) === undefined) return
     const deltaItems = conversationCacheRef.current.unappliedTimelineDeltaItems(conversationKey, chatDelta.items)
     const removedItemKeys = new Set(chatDelta.removedItemKeys)
     const retainedItems = removedItemKeys.size === 0
