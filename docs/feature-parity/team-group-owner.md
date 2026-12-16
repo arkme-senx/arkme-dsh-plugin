@@ -1,6 +1,6 @@
-# 团队群主与团队加群（DSH Plugin 跨端契约）v3
+# 团队群主与团队加群（DSH Plugin 跨端契约）v4
 
-> 最新编辑时间：2026-12-16 11:51 (UTC+08:00)
+> 最新编辑时间：2026-12-16 16:00 (UTC+08:00)
 
 ## 1. 产品拍板与明确禁止项（DO NOTs）
 
@@ -15,6 +15,10 @@
   - `TeamConversationDirectory` 仅在服务端明确返回 `team-workspace-unsupported`（`workspaceSupported === false`）时才退化到 `TeamConversationRootDirectory`；当 `folders/query` 仍在加载或瞬时失败（`workspaceSupported === undefined`）时**严禁**回退到仅展示私聊的旧目录视图，必须直接挂载 `TeamWorkspaceDirectory` 拉取 `team.app.workspace`；
   - `TeamWorkspaceDirectory` 在首屏加载（`!page && loading && visibleRows.length > 0`）与异常/部分源不可用（如 `unavailableSources.includes('groups')`）时，必须在列表**顶部**展示状态/重试条，禁止沉底隐藏在长客户会话列表之后；
   - 团队群主群（`owner_kind === 'team' && owner_team_id === teamId` 或 `membership.role === 'owner'`）由 `TeamAppService` 标记 `isOwner: true`，列表行徽标显示「群主」而非通用「群聊」。
+- **团队工作区三层持久 SWR 缓存（2026-12-16）**：
+  - `src/client/team-workspace-cache.ts` 维护 L1 账户级常驻内存（30s 新鲜期，按 `channel.jotmoId` 稳定键索引，含请求代际围栏）+ L2 脱敏 `localStorage` 首页快照（`dsh-arkme:team-workspace:v1:<accountKey>`，剥离 `nextCursor`、邀请与隐私锁正文，24h 过期，随 `clearLastNavigationCache` 与 `reconcileNavigationProviderInstance` 联动清空）+ 启动延迟 800ms 后台预热 Top-3 含群团队；
+  - `TeamWorkspaceDirectory` 同步读取缓存初值，返回主列表再重进 0ms 首帧直出且**不再显示「正在同步团队群聊…」**，仅首次无快照时显示同步提示；后台刷新遇瞬时 `groups` 缺口时保留已授权群聊行并展示顶部重试条；遇 `resetRequired` 或权限撤销错误立即驱逐 L1+L2；
+  - `team-conversation-directory.ts` 收到 `subscribeTeamWorkspaceChanges` 时不再清空 `workspaceFolders: []`，仅标脏并静默后台刷新。
 
 ## 2. Host + Tools + SDK + UI 能力矩阵
 
