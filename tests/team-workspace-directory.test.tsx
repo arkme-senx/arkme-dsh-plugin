@@ -146,3 +146,30 @@ it('retains the same team rows when only its encrypted reference rotates',async(
  await act(async()=>release({...page,items:[]}))
  expect(host.textContent).not.toContain('客户群')
 })
+
+it('shows top loading status above cached customers, top alert for unavailable groups, and owner tag',async()=>{
+ legacy.items=[customer('cached-customer',100)]
+ let release!:(p:TeamWorkspacePage)=>void
+ const pending=new Promise<TeamWorkspacePage>(resolve=>{release=resolve})
+ call.mockImplementation(async op=>op==='team.app.workspace'?pending:{schemaVersion:2,items:[],hasMore:false})
+ await mount()
+ const status=host.querySelector('[role="status"]')
+ const tree=host.querySelector('[role="tree"]')
+ expect(status?.textContent).toContain('正在同步团队群聊')
+ expect(tree).not.toBeNull()
+ expect(Boolean(status&&tree&&(status.compareDocumentPosition(tree)&Node.DOCUMENT_POSITION_FOLLOWING))).toBe(true)
+
+ await act(async()=>release({...page,complete:false,unavailableSources:['groups'],items:[{kind:'customer',key:'customer-b',activityAt:100,conversation:customer('ordinary',100)}]}))
+ const alert=host.querySelector('[role="alert"]')
+ expect(alert?.textContent).toContain('团队群聊暂不可用，当前列表尚不完整')
+ expect(Boolean(alert&&tree&&(alert.compareDocumentPosition(tree)&Node.DOCUMENT_POSITION_FOLLOWING))).toBe(true)
+
+ const ownerPage:TeamWorkspacePage={...page,items:[{kind:'group',key:'owner-group',activityAt:500,source:{...group,sourceKey:'team-owner-scope',displayName:'即我群聊1号群'},entryKey:'owner-pref',entryRef:'owner-pref-ref',isOwner:true},{kind:'group',key:'member-group',activityAt:300,source:group,entryKey:'group-pref',entryRef:'group-pref-ref'}]}
+ call.mockImplementation(async op=>op==='team.app.workspace'?ownerPage:{schemaVersion:2,items:[],hasMore:false})
+ await act(async()=>[...host.querySelectorAll<HTMLButtonElement>('button')].find(b=>b.textContent==='重试')!.click())
+ const rows=[...host.querySelectorAll<HTMLButtonElement>('[role="treeitem"]')]
+ expect(rows[0]?.textContent).toContain('即我群聊1号群')
+ expect(rows[0]?.textContent).toContain('群主')
+ expect(rows[1]?.textContent).toContain('客户群')
+ expect(rows[1]?.textContent).toContain('群聊')
+})

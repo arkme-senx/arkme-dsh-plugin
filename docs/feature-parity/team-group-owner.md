@@ -1,6 +1,6 @@
-# 团队群主与团队加群（DSH Plugin 跨端契约）v2
+# 团队群主与团队加群（DSH Plugin 跨端契约）v3
 
-> 最新编辑时间：2026-12-15 17:55 (UTC+08:00)
+> 最新编辑时间：2026-12-16 11:51 (UTC+08:00)
 
 ## 1. 产品拍板与明确禁止项（DO NOTs）
 
@@ -11,6 +11,10 @@
 - **团队发言消息头像叠加真实团队头像**：`TeamRepresentationDisplay` / `TeamRepresentationSnapshot` 透传后端 `representation.avatar_url`，`TeamRepresentationBadge` 在消息头像面向气泡的内下角（自己发言 `side="left"`、他人发言 `side="right"`）渲染带描边切口的真实团队圆形小头像（加载失败或无图回退 `<Users />` 图标）。
 - **权限直连团队实时角色**：禁止叠加第二层个人群管理员体系；以服务端 `capabilities`（`canRename` / `canDissolve` / `canTransferOwner` / `hasGovernanceAccess`）为准，群主团队成员（非 Owner/Admin）不可触发治理写操作；团队群主不可被移出或自行退群。
 - **不暴露原始内部 ID**：Tools 与公开 SDK 全部使用账号绑定的不透明 `teamRef` / `userRef` / `sourceRef` / `admissionRef`，由 Host 侧 `TeamAppService.resolveTeamId` 统一解封。
+- **团队工作区通道首屏稳态展示与群主标签（2026-12-16）**：
+  - `TeamConversationDirectory` 仅在服务端明确返回 `team-workspace-unsupported`（`workspaceSupported === false`）时才退化到 `TeamConversationRootDirectory`；当 `folders/query` 仍在加载或瞬时失败（`workspaceSupported === undefined`）时**严禁**回退到仅展示私聊的旧目录视图，必须直接挂载 `TeamWorkspaceDirectory` 拉取 `team.app.workspace`；
+  - `TeamWorkspaceDirectory` 在首屏加载（`!page && loading && visibleRows.length > 0`）与异常/部分源不可用（如 `unavailableSources.includes('groups')`）时，必须在列表**顶部**展示状态/重试条，禁止沉底隐藏在长客户会话列表之后；
+  - 团队群主群（`owner_kind === 'team' && owner_team_id === teamId` 或 `membership.role === 'owner'`）由 `TeamAppService` 标记 `isOwner: true`，列表行徽标显示「群主」而非通用「群聊」。
 
 ## 2. Host + Tools + SDK + UI 能力矩阵
 

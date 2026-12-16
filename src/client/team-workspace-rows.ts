@@ -5,7 +5,7 @@ import { teamEntryPinned, type TeamDirectoryPreferences, type TeamEntryTarget } 
 /** Both the second column and forwarding use these identity and ordering rules. */
 export function teamWorkspaceTarget(row: TeamWorkspaceEntry, channel?: TeamChannel): TeamEntryTarget {
   return row.kind === 'customer' ? { kind: 'conversation', conversation: row.conversation }
-    : { kind: 'group', source: row.source, entryKey: row.entryKey, entryRef: row.entryRef, channel }
+    : { kind: 'group', source: row.source, entryKey: row.entryKey, entryRef: row.entryRef, channel, ...(row.isOwner ? { isOwner: true } : {}) }
 }
 
 export function mergeTeamWorkspaceRows(input: {

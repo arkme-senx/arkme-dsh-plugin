@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/team-group-owner.md (跨端对齐必读：团队工作区群聊首屏置顶状态提示与群主标签)
 import {useCallback,useEffect,useLayoutEffect,useRef,useState,useSyncExternalStore} from 'react'
 import {ArrowLeft} from '@phosphor-icons/react/dist/icons/ArrowLeft'
 import {UserPlus} from '@phosphor-icons/react/dist/icons/UserPlus'
@@ -150,6 +151,8 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
       <button type="button" data-arkme-feedback="neutral" aria-label={tr('联系用户')} disabled={!channel} style={{marginLeft:'auto',width:32,height:32,display:'grid',placeItems:'center',padding:0,border:0,borderRadius:8,background:'transparent',color:'inherit',cursor:'pointer'}} onClick={()=>openTeamOutbound({accountKey,teamJotmoId:channel?.jotmoId})}><UserPlus size={20}/></button>
     </header>
     <ArkmeOverlayScrollArea ref={scroll} aria-label={tr('团队会话列表')} style={{padding:'0 6px 8px'}} onScroll={e=>{if(restored.current)arkmeUi.rememberTeamDirectoryScroll(scope,e.currentTarget.scrollTop)}}>
+      {(!page&&loading&&visibleRows.length>0)&&<div role="status" style={{display:'flex',alignItems:'center',justifyContent:'space-between',gap:8,margin:'2px 6px 6px',padding:'6px 10px',borderRadius:8,background:arkmeTheme.subtle,color:arkmeTheme.secondary,fontSize:12}}>{tr('正在同步团队群聊…')}</div>}
+      {(error||page&&!page.complete||page?.resetRequired)&&<div role="alert" className="team-opening-error" style={{margin:'2px 6px 8px'}}><p>{error||tr(page?.resetRequired?'来源权限已变化，请刷新目录':(Array.isArray(page?.unavailableSources)&&page.unavailableSources.includes('groups'))?'团队群聊暂不可用，当前列表尚不完整':'部分来源暂不可用，当前列表尚不完整')}</p><button type="button" disabled={loading} onClick={()=>{void load()}}>{tr('重试')}</button></div>}
       {invites.length>0&&<div aria-label={tr('待处理群聊邀请')} style={{display:'grid',gap:6,padding:'4px 6px 8px'}}>
         {invites.map(invite=><div key={invite.key} style={{padding:'10px 12px',borderRadius:10,background:arkmeTheme.subtle,fontSize:12,display:'grid',gap:6}}>
           <div style={{fontWeight:600}}>{tr('收到群聊邀请：「{v0}」',{v0:invite.groupTitle})}</div>
@@ -169,7 +172,6 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
         {showRemoved&&removed.map(row=>row.kind==='customer'?<TeamConversationRow key={row.key} accountKey={accountKey} conversation={row.conversation} showTeamName={false} onClick={()=>openTeamMessages({kind:'conversation',conversation:row.conversation})}/>:<TeamWorkspaceGroupRow key={row.key} accountKey={accountKey} target={targetFor(row) as Extract<TeamEntryTarget,{kind:'group'}>} selected={false}/>)}</div>}
       {(!page&&loading&&!visibleRows.length)&&<p className="team-empty" role="status">{tr('正在加载团队对话…')}</p>}
       {page?.complete&&!visibleRows.length&&!page.hasMore&&!error&&<p className="team-empty">{tr('还没有团队对话')}</p>}
-      {(error||page&&!page.complete||page?.resetRequired)&&<div role="alert" className="team-opening-error"><p>{error||tr(page?.resetRequired?'来源权限已变化，请刷新目录':'部分来源暂不可用，当前列表尚不完整')}</p><button type="button" disabled={loading} onClick={()=>{void load()}}>{tr('重试')}</button></div>}
       {page?.hasMore&&page.complete&&<div ref={sentinel} style={{minHeight:28,textAlign:'center',fontSize:12,color:arkmeTheme.secondary}}><button type="button" disabled={loading} onClick={()=>{void load(true)}}>{tr(loading?'正在加载更多…':'加载更多')}</button></div>}
     </ArkmeOverlayScrollArea>
   </section>
@@ -182,7 +184,7 @@ function TeamWorkspaceGroupRow({accountKey,target,selected}:{accountKey:string;t
   const muted = !visiblePreview || isArkmeMutedPreviewText(visiblePreview)
   return <><button type="button" role="treeitem" aria-selected={selected} data-team-group-source-key={source.sourceKey} data-arkme-feedback="neutral" onContextMenu={actions.onContextMenu} style={{...styles.chatRow,...(selected?{background:arkmeTheme.active}:{}),...actions.rowStyle}} onClick={()=>{void actions.open(()=>arkmeUi.selectSource(source))}}>
     <span style={styles.sourceAvatarWrap}><ArkmeSourceAvatar kind="group" groupAvatar={source.groupAvatar} avatarRefs={source.avatarRefs} size={38}/>{source.unreadCount>0&&<span style={styles.mentionUnread}>{source.unreadCount>99?'99+':source.unreadCount}</span>}</span>
-    <span data-arkme-conversation-content style={styles.chatContent}><span style={styles.chatTop}><span style={styles.entryName}>{source.displayName}</span><ArkmeTopicTagBadge label={tr('群聊')} truncate/><span style={{...styles.chatTime,marginLeft:'auto'}}>{conversationTimeLabel(source.activeAtMillis)}</span></span><span style={styles.chatBottom}><span style={styles.preview} data-arkme-preview-muted={muted ? 'true' : undefined}><ArkmeRichText text={preview} presentation="preview" emojiSize={20} /></span></span></span>
+    <span data-arkme-conversation-content style={styles.chatContent}><span style={styles.chatTop}><span style={styles.entryName}>{source.displayName}</span><ArkmeTopicTagBadge label={tr(target.isOwner?'群主':'群聊')} truncate/><span style={{...styles.chatTime,marginLeft:'auto'}}>{conversationTimeLabel(source.activeAtMillis)}</span></span><span style={styles.chatBottom}><span style={styles.preview} data-arkme-preview-muted={muted ? 'true' : undefined}><ArkmeRichText text={preview} presentation="preview" emojiSize={20} /></span></span></span>
     {actions.pinned&&<ArkmePinnedCorner/>}{actions.feedback}
   </button>{actions.overlays}</>
 }
