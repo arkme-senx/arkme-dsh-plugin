@@ -1463,12 +1463,15 @@ export class ArkmeChatTimelineDeltaStore {
   private readonly listeners = new Set<() => void>()
   readonly getSnapshot = (): ArkmeChatTimelineDeltaSnapshot => this.snapshot
   readonly getSnapshotForSource = (sourceKey: string): ArkmeChatTimelineSourceDeltaSnapshot => {
-    const existing = this.sourceSnapshots.get(sourceKey)
-    if (existing !== undefined) return existing
     const persisted = this.persistedAccessBySource.get(sourceKey)
-    if (persisted === 'restricted') return RESTRICTED_CHAT_TIMELINE_SOURCE_DELTA
-    if (persisted === 'recheck') return RECHECK_CHAT_TIMELINE_SOURCE_DELTA
-    return EMPTY_CHAT_TIMELINE_SOURCE_DELTA
+    const existing = this.sourceSnapshots.get(sourceKey)
+    if (persisted !== undefined) {
+      if (existing !== undefined && existing.syncReset?.access === persisted && existing.items.length === 0) {
+        return existing
+      }
+      return persisted === 'restricted' ? RESTRICTED_CHAT_TIMELINE_SOURCE_DELTA : RECHECK_CHAT_TIMELINE_SOURCE_DELTA
+    }
+    return existing ?? EMPTY_CHAT_TIMELINE_SOURCE_DELTA
   }
   readonly subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener)
@@ -1498,20 +1501,31 @@ export class ArkmeChatTimelineDeltaStore {
   }
   applySyncProjections(projections: readonly ChatSyncProjection[]): void {
     for (const { sourceKey, reset, changes } of projections) {
+      const previous = this.getSnapshotForSource(sourceKey)
       if (reset === 'restricted' || reset === 'recheck') {
         this.persistedAccessBySource.set(sourceKey, reset)
       } else if (reset === 'accessible') {
         this.persistedAccessBySource.delete(sourceKey)
       }
-      const previous = this.getSnapshotForSource(sourceKey)
+      const persisted = this.persistedAccessBySource.get(sourceKey)
       const next = new Map(reset ? undefined : previous.syncChanges)
+      const removed = new Set(reset ? [] : previous.removedItemKeys)
+      let removedChanged = false
       let visibilityChanged = false
       for (const change of changes) {
         const old = next.get(change.itemKey)
         // Personal-deletion tombstones (`!change.item`) must unconditionally supersede older body projections;
         // restored hydrated bodies (`change.item`) supersede a zero-revision personal-deletion tombstone.
         if (old && change.item && !(old.revision === 0 && !old.item) && old.revision > change.revision) continue
-        if (!change.item || (old && !old.item && old.revision === 0)) visibilityChanged = true
+        if (change.item) {
+          if (removed.delete(change.itemKey)) {
+            removedChanged = true
+            visibilityChanged = true
+          }
+          if (!old || !old.item) visibilityChanged = true
+        } else {
+          visibilityChanged = true
+        }
         next.delete(change.itemKey)
         next.set(change.itemKey, change)
       }
@@ -1533,9 +1547,16 @@ export class ArkmeChatTimelineDeltaStore {
       }
       this.sourceSnapshots.delete(sourceKey)
       this.sourceSnapshots.set(sourceKey, {
-        ...previous, syncChanges: next, syncChangeBytes: bytes,
+        ...previous,
+        syncChanges: next,
+        syncChangeBytes: bytes,
+        ...(removedChanged ? { removedItemKeys: [...removed] } : {}),
         ...(overflow || reset || visibilityChanged ? { revision: previous.revision + 1, invalidationRevision: previous.invalidationRevision + 1 } : {}),
-        ...(reset ? { syncReset: { access: reset }, items: [], removedItemKeys: [] } : {}),
+        ...(reset
+          ? { syncReset: { access: reset }, items: [], removedItemKeys: [] }
+          : persisted !== undefined
+            ? { syncReset: { access: persisted }, items: [] }
+            : {}),
       })
       if (reset) this.changeCursorsBySource.delete(sourceKey)
     }
@@ -1620,6 +1641,7 @@ export class ArkmeChatTimelineDeltaStore {
     const timelineItemKey = change.timelineItemKey.trim()
     if (sourceKey === '' || timelineItemKey === ''
       || !Number.isSafeInteger(change.changeVersion) || change.changeVersion <= 0) return false
+    if (this.persistedAccessBySource.has(sourceKey)) return false
     const previous = this.sourceSnapshots.get(sourceKey) ?? EMPTY_CHAT_TIMELINE_SOURCE_DELTA
     const cursors = this.changeCursorsBySource.get(sourceKey) ?? new Map<string, ArkmeChatTimelineChangeCursor>()
     const previousCursor = cursors.get(timelineItemKey)
@@ -1631,6 +1653,18 @@ export class ArkmeChatTimelineDeltaStore {
     else if (change.changeKind === 'recovered') removed.delete(timelineItemKey)
     const boundedRemovedItemKeys = [...removed].slice(-MAX_TIMELINE_REMOVED_ITEM_KEYS)
     const boundedRemovedItemKeySet = new Set(boundedRemovedItemKeys)
+    let nextSyncChanges = previous.syncChanges
+    let nextSyncChangeBytes = previous.syncChangeBytes
+    if ((change.changeKind === 'deleted' || change.relationTerminal) && previous.syncChanges?.has(timelineItemKey)) {
+      const pruned = new Map(previous.syncChanges)
+      const deletedEntry = pruned.get(timelineItemKey)
+      pruned.delete(timelineItemKey)
+      nextSyncChanges = pruned
+      if (deletedEntry?.item && nextSyncChangeBytes !== undefined) {
+        const itemSize = this.syncBodySizes.get(deletedEntry.item) ?? 0
+        nextSyncChangeBytes = Math.max(0, nextSyncChangeBytes - itemSize)
+      }
+    }
     cursors.delete(timelineItemKey)
     cursors.set(timelineItemKey, {
       changeVersion: change.changeVersion,
@@ -1643,6 +1677,8 @@ export class ArkmeChatTimelineDeltaStore {
     this.sourceSnapshots.delete(sourceKey)
     this.sourceSnapshots.set(sourceKey, {
       ...previous,
+      ...(nextSyncChanges !== undefined ? { syncChanges: nextSyncChanges } : {}),
+      ...(nextSyncChangeBytes !== undefined ? { syncChangeBytes: nextSyncChangeBytes } : {}),
       revision: previous.revision + 1,
       ...(previous.localCacheRevision ? { localCacheRevision: previous.localCacheRevision } : {}),
       items: previous.items.filter(item => !boundedRemovedItemKeySet.has(item.timelineItemKey ?? '')),

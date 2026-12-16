@@ -2427,13 +2427,20 @@ export function ArkmeSurface({
   const hideSyncWindow = syncReset?.access === 'restricted'
     || syncReset?.access === 'recheck'
     || syncReset !== undefined && !appliedSyncResets.current.has(syncReset)
+  const removedItemKeySet = useMemo(() => (chatDelta.removedItemKeys.length ? new Set(chatDelta.removedItemKeys) : undefined), [chatDelta.removedItemKeys])
   const unifiedWindow = useMemo(() => hideSyncWindow ? undefined
-    : rawUnifiedWindow && syncChanges?.size ? projectCommittedChatWindow(rawUnifiedWindow, syncChanges) : rawUnifiedWindow,
-  [hideSyncWindow, rawUnifiedWindow, syncChanges])
+    : rawUnifiedWindow && (syncChanges?.size || removedItemKeySet?.size)
+      ? projectCommittedChatWindow(rawUnifiedWindow, syncChanges ?? new Map(), removedItemKeySet)
+      : rawUnifiedWindow,
+  [hideSyncWindow, rawUnifiedWindow, removedItemKeySet, syncChanges])
   const items = useMemo(() => {
     if (hideSyncWindow) return []
-    return syncChanges?.size ? rawItems.flatMap(item => projectCommittedChatMessage(item, syncChanges) ?? []) : rawItems
-  }, [hideSyncWindow, rawItems, syncChanges])
+    if (!syncChanges?.size && !removedItemKeySet?.size) return rawItems
+    return rawItems.flatMap(item => {
+      if (removedItemKeySet?.size && item.timelineItemKey && removedItemKeySet.has(item.timelineItemKey)) return []
+      return syncChanges?.size ? (projectCommittedChatMessage(item, syncChanges) ?? []) : [item]
+    })
+  }, [hideSyncWindow, rawItems, removedItemKeySet, syncChanges])
   const timelineBotPresentations = useTimelineBotPresentations(authenticatedAccountKey, conversationKey,
     timelineStateKey === conversationKey && !hideSyncWindow ? source?.sourceRef : undefined, items)
   useLayoutEffect(() => {
@@ -4841,7 +4848,7 @@ export function ArkmeSurface({
         const projectedUnified = page.unified
           ? (() => {
             let next = removeUnifiedTimelineItems(page.unified, removedKeys)
-            if (syncChangesSnapshot?.size) next = projectCommittedChatWindow(next, syncChangesSnapshot)
+            if (syncChangesSnapshot?.size) next = projectCommittedChatWindow(next, syncChangesSnapshot, removedKeys)
             return next
           })()
           : undefined

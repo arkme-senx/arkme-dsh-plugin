@@ -971,7 +971,7 @@ describe('P2.2 dual-track sync store and service', () => {
     expect(dir.getSnapshot().sources[0]?.latestPreview).toBe('verified-msg')
   })
 
-  it('blocks late realtime publish during recheck and re-inserts restored messages inside covered timeline windows', () => {
+  it('blocks late realtime publish during recheck and prevents deleted messages from resurrecting via stale syncChanges', () => {
     const delta = new ArkmeChatTimelineDeltaStore()
     delta.applySyncProjections([{ sourceKey: 'source:grp', reset: 'recheck', changes: [] }])
     delta.publish([{
@@ -981,9 +981,29 @@ describe('P2.2 dual-track sync store and service', () => {
     expect(delta.getSnapshotForSource('source:grp').items).toEqual([])
     expect(delta.getSnapshotForSource('source:grp').syncReset?.access).toBe('recheck')
 
+    // Local deletion prunes stale syncChanges and neither unified nor preview projections resurrect it.
+    delta.applySyncProjections([{ sourceKey: 'source:grp', reset: 'accessible', changes: [] }])
     const msg1 = { timelineItemKey: 'key:1', itemUid: '1', sequence: 1, sendAtMillis: 1000, timelineEventId: 'ev:1', timelineOrderTie: '1', textContent: 'm1' } as never
-    const msg2 = { timelineItemKey: 'key:2', itemUid: '2', sequence: 2, sendAtMillis: 2000, timelineEventId: 'ev:2', timelineOrderTie: '2', textContent: 'm2-restored' } as never
+    const msg2 = { timelineItemKey: 'key:2', itemUid: '2', sequence: 2, sendAtMillis: 2000, timelineEventId: 'ev:2', timelineOrderTie: '2', textContent: 'm2' } as never
     const msg3 = { timelineItemKey: 'key:3', itemUid: '3', sequence: 3, sendAtMillis: 3000, timelineEventId: 'ev:3', timelineOrderTie: '3', textContent: 'm3' } as never
+    delta.applySyncProjections([{
+      sourceKey: 'source:grp',
+      changes: [{ itemKey: 'key:2', revision: 1, version: 1, item: msg2 }],
+    }])
+    expect(delta.getSnapshotForSource('source:grp').syncChanges?.has('key:2')).toBe(true)
+
+    expect(delta.applyTimelineChange({
+      sourceKey: 'source:grp',
+      timelineItemKey: 'key:2',
+      changeKind: 'deleted',
+      changeVersion: 2,
+      relationTerminal: true,
+      throughSequence: 3,
+    })).toBe(true)
+    const afterDelete = delta.getSnapshotForSource('source:grp')
+    expect(afterDelete.removedItemKeys).toContain('key:2')
+    expect(afterDelete.syncChanges?.has('key:2')).toBe(false)
+
     const baseWindow = {
       protocolVersion: 2 as const,
       complete: true,
@@ -997,8 +1017,22 @@ describe('P2.2 dual-track sync store and service', () => {
         { kind: 'message' as const, source: 'messages' as const, eventId: 'ev:3', occurredAtMillis: 3000, orderTie: '3', contentStatus: 'available' as const, item: msg3 },
       ],
     }
-    const restoredWindow = projectCommittedChatWindow(baseWindow, new Map([['key:2', { itemKey: 'key:2', revision: 1, version: 1, item: msg2 }]]))
-    expect(restoredWindow.events.map(e => e.eventId)).toEqual(['ev:1', 'ev:2', 'ev:3'])
+    // Even if a caller passes stale syncChanges alongside removedItemKeys, deleted items never resurrect.
+    const staleMap = new Map([['key:2', { itemKey: 'key:2', revision: 1, version: 1, item: msg2 }]])
+    const projectedWin = projectCommittedChatWindow(baseWindow, staleMap, new Set(afterDelete.removedItemKeys))
+    expect(projectedWin.events.map(e => e.eventId)).toEqual(['ev:1', 'ev:3'])
+    const projectedItems = projectCommittedChatItems([msg1, msg2, msg3], staleMap, new Set(afterDelete.removedItemKeys))
+    expect(projectedItems.map(i => (i as { itemUid: string }).itemUid)).toEqual(['1', '3'])
+
+    // Authoritative restore via applySyncProjections clears removedItemKeys and bumps invalidationRevision for canonical window reload.
+    const invBefore = afterDelete.invalidationRevision
+    delta.applySyncProjections([{
+      sourceKey: 'source:grp',
+      changes: [{ itemKey: 'key:2', revision: 3, version: 2, item: msg2 }],
+    }])
+    const afterRestore = delta.getSnapshotForSource('source:grp')
+    expect(afterRestore.removedItemKeys).not.toContain('key:2')
+    expect(afterRestore.invalidationRevision).toBeGreaterThan(invBefore)
   })
 
   it('adjudicates unchanged membership_recheck_pending sessions via /api/v1/chats/detail when session-diff returns 404', async () => {
@@ -1041,7 +1075,7 @@ describe('P2.2 dual-track sync store and service', () => {
     }
   })
 
-  it('preserves recheck/restricted guards across LRU eviction and restores messages into empty or non-unified preview windows', () => {
+  it('preserves recheck/restricted guards across LRU eviction even when late timeline-changed events arrive', () => {
     const delta = new ArkmeChatTimelineDeltaStore()
     delta.applySyncProjections([{ sourceKey: 'source:victim', reset: 'recheck', changes: [] }])
     // Evict source:victim from the 256-entry LRU window cache.
@@ -1049,11 +1083,38 @@ describe('P2.2 dual-track sync store and service', () => {
       delta.publish([{ source: { sourceRef: `ref-${i}`, sourceKey: `source:other-${i}`, latestSequence: 1 }, items: [] }])
     }
     expect(delta.getSnapshotForSource('source:victim').syncReset?.access).toBe('recheck')
+    // Late timeline-changed must not reconstruct an unguarded snapshot that masks persistedAccessBySource.
+    expect(delta.applyTimelineChange({
+      sourceKey: 'source:victim',
+      timelineItemKey: 'key:9',
+      changeKind: 'extended',
+      changeVersion: 1,
+      relationTerminal: false,
+      throughSequence: 9,
+    })).toBe(false)
+    expect(delta.getSnapshotForSource('source:victim').syncReset?.access).toBe('recheck')
+    expect(delta.getSnapshotForSource('source:victim').items).toEqual([])
     delta.publish([{
       source: { sourceRef: 'ref-victim', sourceKey: 'source:victim', latestSequence: 9 },
       items: [{ timelineItemKey: 'key:9', itemUid: '9', sequence: 9, sendAtMillis: 9000, textContent: 'must-not-leak' } as never],
     }])
     expect(delta.getSnapshotForSource('source:victim').items).toEqual([])
+    expect(delta.getSnapshotForSource('source:victim').syncReset?.access).toBe('recheck')
+
+    // Restricted guard also survives eviction + late timeline-changed.
+    delta.applySyncProjections([{ sourceKey: 'source:victim', reset: 'restricted', changes: [] }])
+    for (let i = 270; i < 540; i++) {
+      delta.publish([{ source: { sourceRef: `ref-${i}`, sourceKey: `source:other-${i}`, latestSequence: 1 }, items: [] }])
+    }
+    expect(delta.applyTimelineChange({
+      sourceKey: 'source:victim',
+      timelineItemKey: 'key:10',
+      changeKind: 'recovered',
+      changeVersion: 2,
+      relationTerminal: false,
+      throughSequence: 10,
+    })).toBe(false)
+    expect(delta.getSnapshotForSource('source:victim').syncReset?.access).toBe('restricted')
 
     const dir = new ArkmeChatDirectoryStore()
     dir.activateAccount('test:1')
@@ -1067,18 +1128,132 @@ describe('P2.2 dual-track sync store and service', () => {
       latestSequence: 2, latestPreview: 'late-summary', latestPreviewState: 'has_preview', latestPreviewUnavailable: false,
     }, 'key-1')
     expect(dir.getSnapshot().sources[0]?.latestPreview).toBeUndefined()
-
-    // Empty single-page window restores deleted message locally.
-    const msg = { timelineItemKey: 'key:1', itemUid: '1', sequence: 1, sendAtMillis: 1000, timelineEventId: 'ev:1', timelineOrderTie: '1', textContent: 'back' } as never
-    const emptyWin = {
-      protocolVersion: 2 as const, complete: true, sources: [], windowTokens: [],
-      olderHasMore: false, newerHasMore: false, hasMore: false, events: [],
-    }
-    const restoredWin = projectCommittedChatWindow(emptyWin, new Map([['key:1', { itemKey: 'key:1', revision: 1, version: 1, item: msg }]]))
-    expect(restoredWin.events.map(e => e.eventId)).toEqual(['ev:1'])
-    const restoredItems = projectCommittedChatItems([], new Map([['key:1', { itemKey: 'key:1', revision: 1, version: 1, item: msg }]]), { olderHasMore: false, newerHasMore: false })
-    expect(restoredItems).toHaveLength(1)
   })
+
+  it('recognizes business denial code arkme-code-2002 (inactive session) in /api/v1/chats/detail fallback and revokes access atomically', async () => {
+    let sentChange = false
+    const post = vi.fn(async (route: string, data: Record<string, unknown>) => {
+      if (route === CHAT_MESSAGE_SYNC_ACCOUNT_DIFF_ROUTE) {
+        if (data.after_account_pts === 0 && data.limit === 1) {
+          return { head_account_pts: 5, next_account_pts: 5, has_more: false, reset_required: false, changes: [] }
+        }
+        if (!sentChange) {
+          sentChange = true
+          return {
+            head_account_pts: 6, next_account_pts: 6, has_more: false, reset_required: false,
+            changes: [{ pts: 6, op_type: 'membership_change', chat_session_uid: 'chat', event_id: 'acct:6' }],
+          }
+        }
+        return { head_account_pts: 6, next_account_pts: 6, has_more: false, reset_required: false, changes: [] }
+      }
+      if (route === CHAT_MESSAGE_SYNC_SESSION_DIFF_ROUTE) {
+        throw new ArkmePluginError('not-found', 'not found', false, 404, { upstreamStatus: 404 })
+      }
+      if (route === '/api/v1/chats/detail') {
+        throw new ArkmePluginError('arkme-code-2002', 'session inactive', false, 502)
+      }
+      return { manifest_only: true, checkpoint: 'cp1', has_more: false, retry: false, sessions: [] }
+    })
+    const s = setup(post)
+    try {
+      s.service.start()
+      await vi.waitFor(() => expect(s.updates.at(-1)).toMatchObject({ phase: 'idle', pending: 0 }), { timeout: 8000 })
+      expect(s.projections.some(p => p.sourceKey === 'source:chat' && p.reset === 'restricted')).toBe(true)
+      const access = s.cache.sync({ action: 'directory-access', account: 'test:1', sourceKeys: ['source:chat'] }) as ChatSyncDirectoryAccess
+      expect(access).toEqual({ restricted: ['source:chat'], pendingRecheck: [] })
+    } finally {
+      s.close()
+    }
+  })
+
+  it('defers realtime group session-diff at historical anchor without triggering dirty catchup loops until returning to tail', async () => {
+    let manifestCalls = 0
+    const sessionDiffUids: string[] = []
+    const makeGroupHead = (uid: string) => ({
+      chat_session_uid: uid,
+      session_kind: 2,
+      membership_version: 2,
+      accessible: true,
+      complete: true,
+      position: { cursor: 500, membership_version: 2, initialized: true },
+    })
+    const post = vi.fn(async (route: string, data: Record<string, unknown>) => {
+      if (route === '/api/v1/chat/sync/account') {
+        if (data.mode === 'unread_manifest') {
+          manifestCalls++
+          return {
+            manifest_only: true,
+            checkpoint: 'cp1',
+            has_more: false,
+            retry: false,
+            sessions: [
+              { ...makeGroupHead('grp-1'), manifest: [row(1)] },
+              { ...makeGroupHead('grp-2'), manifest: [row(1)] },
+            ],
+          }
+        }
+        const wanted = data.bodies as Record<string, string[]>
+        return {
+          manifest_only: false,
+          checkpoint: 'cp1',
+          has_more: false,
+          retry: false,
+          sessions: Object.keys(wanted).map(uid => ({
+            ...makeGroupHead(uid),
+            items: [{ ...row(1), relation: { rel_uid: '1', seq: 1 }, record: {} }],
+          })),
+        }
+      }
+      if (route === CHAT_MESSAGE_SYNC_ACCOUNT_DIFF_ROUTE) {
+        return { head_account_pts: 5, next_account_pts: 5, has_more: false, reset_required: false, changes: [] }
+      }
+      if (route === CHAT_MESSAGE_SYNC_SESSION_DIFF_ROUTE) {
+        const uid = String(data.chat_session_uid)
+        sessionDiffUids.push(uid)
+        return {
+          chat_session_uid: uid,
+          session_kind: 2,
+          accessible: true,
+          membership_revision: 2,
+          head_session_pts: 11,
+          next_session_pts: 11,
+          has_more: false,
+          reset_required: false,
+          changes: [],
+        }
+      }
+      return { manifest_only: false, checkpoint: 'cp1', has_more: false, retry: false, sessions: [] }
+    })
+    const s = setup(post)
+    try {
+      s.service.start()
+      await vi.waitFor(() => expect(s.updates.at(-1)).toMatchObject({ phase: 'idle', pending: 0 }), { timeout: 8000 })
+      const baselineManifests = manifestCalls
+      // Pin grp-1 at a historical anchor (not at tail).
+      s.service.preferConversation(1, 'grp-1', false)
+      // Emit realtime hints for both active historical grp-1 and background grp-2.
+      s.service.accept({
+        type: 'sessions-delta',
+        updates: [
+          { sourceKey: 'source:grp-1', source: { sourceKey: 'source:grp-1', sourceRef: 'ref:grp-1', kind: 'group_chat' } as never },
+          { sourceKey: 'source:grp-2', source: { sourceKey: 'source:grp-2', sourceRef: 'ref:grp-2', kind: 'group_chat' } as never },
+        ],
+      } as never)
+      // Wait for the realtime cycle (5s debounce) to drain grp-2 while deferring grp-1.
+      await vi.waitFor(() => expect(sessionDiffUids).toEqual(['grp-2']), { timeout: 9000 })
+      await vi.waitFor(() => expect(s.updates.at(-1)).toMatchObject({ phase: 'idle', pending: 0 }), { timeout: 3000 })
+      // Deferred grp-1 must neither trigger a full-account manifest scan nor leave a dirty retry timer spinning.
+      expect(manifestCalls).toBe(baselineManifests)
+      expect((s.service as unknown as { dirty: boolean; timer: unknown }).dirty).toBe(false)
+      expect((s.service as unknown as { dirty: boolean; timer: unknown }).timer).toBeUndefined()
+      // Returning to live tail immediately wakes the deferred grp-1 session-diff without full-account manifest scan.
+      s.service.preferConversation(1, 'grp-1', true)
+      await vi.waitFor(() => expect(sessionDiffUids).toEqual(['grp-2', 'grp-1']), { timeout: 8000 })
+      expect(manifestCalls).toBe(baselineManifests)
+    } finally {
+      s.close()
+    }
+  }, 20000)
 
   it('recognizes business denial code arkme-code-1004 in /api/v1/chats/detail fallback and revokes access atomically', async () => {
     let sentChange = false

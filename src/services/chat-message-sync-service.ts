@@ -47,6 +47,7 @@ function isAuthoritativeChatDetailDenial(error: unknown): boolean {
   }
   return error.code === 'arkme-code-1004'
     || error.code === 'arkme-code-2001'
+    || error.code === 'arkme-code-2002'
     || error.code === 'arkme-code-403'
     || error.code === 'arkme-code-404'
     || [403, 404, 410].includes(error.httpStatus)
@@ -161,10 +162,14 @@ export class ChatMessageSyncService {
     const wasAtTail = this.activeConversationAtTail
     this.preferredConversation = uid ? { userId, uid } : undefined
     this.activeConversationAtTail = uid ? atTail : true
+    const hadDeferred = this.pendingSessionDiffOnTail
     if (!uid || previousUid !== uid) this.pendingSessionDiffOnTail = false
-    // Returning from a historical anchor to the live tail wakes deferred session-diff.
-    if (uid && atTail && (this.pendingSessionDiffOnTail || previousUid !== uid || !wasAtTail)) {
+    // Returning from a historical anchor to the live tail (or leaving the historical conversation)
+    // wakes deferred session-diff hints without triggering a full-account catchup scan.
+    if (uid && atTail && (hadDeferred || previousUid !== uid || !wasAtTail)) {
       this.pendingSessionDiffOnTail = false
+      if (this.started && !this.disposed) this.wake(0, 'realtime')
+    } else if (hadDeferred && (!uid || previousUid !== uid) && this.pendingRealtimeSourceKeys.size > 0) {
       if (this.started && !this.disposed) this.wake(0, 'realtime')
     }
   }
@@ -832,10 +837,15 @@ export class ChatMessageSyncService {
     }
     const activeUid = this.preferredConversation?.userId === session.userId ? this.preferredConversation.uid : undefined
     const resolvedSourceKeys = new Set<string>()
+    const deferredSourceKeys = new Set<string>()
     for (const uid of touchedUids) {
       const sk = await this.source.chatDirectorySourceKey(session.userId, uid)
       resolvedSourceKeys.add(sk)
-      if (uid === activeUid && !this.activeConversationAtTail) continue
+      if (uid === activeUid && !this.activeConversationAtTail) {
+        deferredSourceKeys.add(sk)
+        this.pendingSessionDiffOnTail = true
+        continue
+      }
       this.assert(generation, signal)
       const res = await this.syncSessionDiffInternal(uid, plan, account, session, key, generation, signal, 'background-read').catch(error => {
         this.assert(generation, signal)
@@ -856,7 +866,17 @@ export class ChatMessageSyncService {
         this.pendingRealtimeSourceKeys.delete(k)
       }
     }
-    if (this.pendingRealtimeSourceKeys.size > 0) this.dirty = true
+    let hasActionableRemaining = false
+    for (const k of this.pendingRealtimeSourceKeys.keys()) {
+      if (!deferredSourceKeys.has(k)) {
+        hasActionableRemaining = true
+        break
+      }
+    }
+    if (hasActionableRemaining) {
+      this.dirty = true
+      this.pendingTrigger ??= 'realtime'
+    }
     return plan
   }
   private async identify(page: ChatSyncPage, session: ArkmeSessionCredentials, key: string, signal: AbortSignal): Promise<void> {

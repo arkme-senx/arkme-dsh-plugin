@@ -56,14 +56,12 @@ export function ArkmeChatPreviewDialog({ source, onClose }: { source: ArkmeChatP
     viewport.current = arkmeConversationViewport(element)
   }, [timeline.page])
 
-  const projectedUnified = timeline.page?.unified && delta.syncChanges?.size
-    ? projectCommittedChatWindow(timeline.page.unified, delta.syncChanges)
+  const removedItemKeys = delta.removedItemKeys.length ? new Set(delta.removedItemKeys) : undefined
+  const projectedUnified = timeline.page?.unified && (delta.syncChanges?.size || removedItemKeys?.size)
+    ? projectCommittedChatWindow(timeline.page.unified, delta.syncChanges ?? new Map(), removedItemKeys)
     : timeline.page?.unified
-  const projectedItems = delta.syncChanges?.size
-    ? projectCommittedChatItems(timeline.page?.items ?? [], delta.syncChanges, {
-      olderHasMore: timeline.page?.hasMore ?? false,
-      newerHasMore: false,
-    })
+  const projectedItems = delta.syncChanges?.size || removedItemKeys?.size
+    ? projectCommittedChatItems(timeline.page?.items ?? [], delta.syncChanges ?? new Map(), removedItemKeys)
     : (timeline.page?.items ?? [])
   const rows = projectedUnified?.events ?? projectedItems.map(item => ({
     kind: 'message' as const, eventId: item.itemUid, occurredAtMillis: item.sendAtMillis, item,
