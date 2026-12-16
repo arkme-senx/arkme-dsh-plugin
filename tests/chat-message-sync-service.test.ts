@@ -18,8 +18,14 @@ function setup(post: (...args: any[]) => Promise<unknown>, observe?: (progress: 
   const interactionHints: string[][] = []
   const committedHints: Array<{ sourceKeys: string[]; readable: number }> = []
   let account = 1
+  const wrappedPost = async (route: string, ...rest: any[]) => {
+    if (route === '/api/v1/chat/sync/account-diff' || route === '/api/v1/chat/sync/session-diff') {
+      throw new ArkmePluginError('not-found', 'not found', false, 404, { upstreamStatus: 404 })
+    }
+    return await post(route, ...rest)
+  }
   const runtime = { config: { environment: 'test' }, requireSession: async () => ({ userId: account }), accountScopedSession: async () => ({ userId: account }), stateStore: { uniqueCode: async () => 'key' },
-    authenticatedChatPost: post, runBackgroundMessageProjection: async (fn: () => Promise<unknown>) => fn() }
+    authenticatedChatPost: wrappedPost, runBackgroundMessageProjection: async (fn: () => Promise<unknown>) => fn() }
   const service = new ChatMessageSyncService(runtime as never, { sync: async (c: ChatSyncCommand) => cache.sync(c), syncTicket: async () => cache.reserve() } as never,
     { chatDirectorySourceKey: async (_user: number, uid: string) => `source:${uid}`, chatTimelineItemKey: async (_user: number, _uid: string, id: string) => `key:${id}` } as never,
     { chatTimelineItems: async (data: { items: any[] }) => data.items.map(item => ({ timelineItemKey: `key:${item.rel_uid}`, itemUid: item.rel_uid, recordVersion: item.record_version, sequence: item.relation.seq, sendAtMillis: item.relation.seq, textContent: 'body' })) } as never,

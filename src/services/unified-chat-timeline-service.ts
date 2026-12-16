@@ -117,6 +117,10 @@ export class UnifiedChatTimelineService {
     if (!sourceKeys.length) return Promise.resolve([])
     return this.sync({ action: 'restricted-sources', account: `${this.runtime.config.environment}:${userId}`, sourceKeys })
   }
+  directoryAccess(userId: number, sourceKeys: readonly string[]): Promise<import('../chat-message-sync.js').ChatSyncDirectoryAccess> {
+    if (!sourceKeys.length) return Promise.resolve({ restricted: [], pendingRecheck: [] })
+    return this.sync({ action: 'directory-access', account: `${this.runtime.config.environment}:${userId}`, sourceKeys })
+  }
   async syncTicket(): Promise<number> {
     const storage = await this.readyStorage()
     if (!storage) throw new Error('message-sync-storage')

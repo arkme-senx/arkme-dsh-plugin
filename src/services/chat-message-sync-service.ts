@@ -1,5 +1,22 @@
 import { groupInteractionPeers } from './chat-realtime-service.js'
-import { CHAT_MESSAGE_SYNC_SESSION_ROUTE, parseChatSyncPage, type ArkmeMessageSyncProgress, type ChatSyncBatch, type ChatSyncPage, type ChatSyncPlan, type ChatSyncProjection, type ChatSyncSession, type ChatSyncUnreadPreview } from '../chat-message-sync.js'
+import {
+  CHAT_MESSAGE_SYNC_ACCOUNT_DIFF_ROUTE,
+  CHAT_MESSAGE_SYNC_SESSION_DIFF_ROUTE,
+  CHAT_MESSAGE_SYNC_SESSION_ROUTE,
+  parseChatAccountDiffPage,
+  parseChatSessionDiffPage,
+  parseChatSyncPage,
+  type ArkmeMessageSyncProgress,
+  type ChatAccountDiffPage,
+  type ChatSessionDiffPage,
+  type ChatSyncBatch,
+  type ChatSyncPage,
+  type ChatSyncPlan,
+  type ChatSyncProjection,
+  type ChatSyncSession,
+  type ChatSyncSessionDualTrackCursor,
+  type ChatSyncUnreadPreview,
+} from '../chat-message-sync.js'
 import { chatTimelineEventId } from './timeline-event-id.js'
 import { ArkmePluginError, type ServiceRuntime } from './service.js'
 import { isBackendRouteUnavailable } from './service-error.js'
@@ -10,6 +27,10 @@ import type { ArkmeChatClientEvent } from '../types.js'
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
 
 const ROUTE = '/api/v1/chat/sync/account'
+const DUAL_TRACK_UNAVAILABLE_COOLDOWN_MS = 300_000
+const RESET_COOLDOWN_MS = 30_000
+const MAX_RECHECK_SESSIONS_PER_DRAIN = 8
+const MAX_DIFF_PAGES = 1000
 const idle = (accountKey = ''): ArkmeMessageSyncProgress => ({ accountKey, cycle: 0, revision: 0, phase: 'idle', completed: 0, total: 0, pending: 0, terminal: 0 })
 
 /** One lifecycle per Host; a UI mount, Tool call or SDK consumer never owns a second pump. */
@@ -29,14 +50,22 @@ export class ChatMessageSyncService {
   private failures = 0
   private transportProbeUsed = false
   private preferredConversation: { userId: number; uid: string } | undefined
+  private activeConversationAtTail = true
+  private pendingSessionDiffOnTail = false
   private scopedSyncUnavailable = false
+  private dualTrackUnavailableUntil = 0
+  private sessionDiffUnavailableUntil = 0
+  private accountDiffConsecutiveResets = 0
+  private accountDiffResetCooldownUntil = 0
+  private readonly sessionDiffResets = new Map<string, { consecutive: number; cooldownUntil: number }>()
   private readonly restrictedSources = new Set<string>()
   private readonly unsubscribe?: () => void
   constructor(private readonly runtime: ServiceRuntime, private readonly timeline: UnifiedChatTimelineService,
     private readonly source: SourceService, private readonly chat: ChatService,
     private readonly publish: (progress: ArkmeMessageSyncProgress, sourceKeys?: string[], projections?: ChatSyncProjection[], interactionSourceKeys?: string[]) => void | Promise<void>,
     private readonly refreshUnread?: (session: ArkmeSessionCredentials, previews: ChatSyncUnreadPreview[], signal: AbortSignal) => Promise<void>,
-    private readonly resolveInteractionSources?: (userId: number, peers: readonly number[]) => string[] | undefined) {
+    private readonly resolveInteractionSources?: (userId: number, peers: readonly number[]) => string[] | undefined,
+    private readonly onSessionBaselineRebuild?: (userId: number, uid: string, signal: AbortSignal) => Promise<void>) {
     this.unsubscribe = runtime.subscribeAccountScope?.(() => { this.reset(); if (this.started) this.wake(0) })
   }
   private update(progress: ArkmeMessageSyncProgress, sourceKeys?: string[], projections?: ChatSyncProjection[], interactionSourceKeys?: string[]): void | Promise<void> {
@@ -67,7 +96,10 @@ export class ChatMessageSyncService {
     if (this.timer) clearTimeout(this.timer)
     this.timer = undefined; this.timerKind = undefined; this.dirty = false; this.failures = 0
     this.trigger = 'catchup'; this.pendingTrigger = undefined; this.transportProbeUsed = false
-    this.preferredConversation = undefined; this.scopedSyncUnavailable = false; this.restrictedSources.clear()
+    this.preferredConversation = undefined; this.activeConversationAtTail = true; this.pendingSessionDiffOnTail = false
+    this.scopedSyncUnavailable = false; this.dualTrackUnavailableUntil = 0; this.sessionDiffUnavailableUntil = 0
+    this.accountDiffConsecutiveResets = 0; this.accountDiffResetCooldownUntil = 0
+    this.sessionDiffResets.clear(); this.restrictedSources.clear()
     if (this.progress.accountKey) this.update(idle())
     else this.progress = idle()
   }
@@ -84,8 +116,17 @@ export class ChatMessageSyncService {
     // One trailing account check per bounded burst, never one request per message.
     else if (event.type === 'sessions-delta' || event.type === 'timeline-changed' || event.type === 'members-invalidated') this.wake(5000, 'realtime')
   }
-  preferConversation(userId: number, uid?: string): void {
+  preferConversation(userId: number, uid?: string, atTail = true): void {
+    const previousUid = this.preferredConversation?.uid
+    const wasAtTail = this.activeConversationAtTail
     this.preferredConversation = uid ? { userId, uid } : undefined
+    this.activeConversationAtTail = uid ? atTail : true
+    if (!uid || previousUid !== uid) this.pendingSessionDiffOnTail = false
+    // Returning from a historical anchor to the live tail wakes deferred session-diff.
+    if (uid && atTail && (this.pendingSessionDiffOnTail || previousUid !== uid || !wasAtTail)) {
+      this.pendingSessionDiffOnTail = false
+      if (this.started && !this.disposed) this.wake(0, 'realtime')
+    }
   }
   /** A successful Chat read can prove recovery before the realtime stream reopens. */
   resumeTransport(): void {
@@ -162,6 +203,327 @@ export class ChatMessageSyncService {
     if (!signal.aborted) this.transportProbeUsed = false
     return page
   }
+  private async requestAccountDiff(afterAccountPts: number, limit: number, session: ArkmeSessionCredentials, signal: AbortSignal): Promise<ChatAccountDiffPage> {
+    const body = { after_account_pts: afterAccountPts, limit }
+    const raw = await this.runtime.authenticatedChatPost<unknown>(CHAT_MESSAGE_SYNC_ACCOUNT_DIFF_ROUTE, body, session, signal, {
+      lane: 'background-read', traffic: 'message-sync', cancelWhenUnobserved: true,
+      key: `${CHAT_MESSAGE_SYNC_ACCOUNT_DIFF_ROUTE}:${afterAccountPts}:${limit}`,
+    })
+    const page = parseChatAccountDiffPage(raw)
+    if (!signal.aborted) this.transportProbeUsed = false
+    return page
+  }
+  private async requestSessionDiff(
+    uid: string,
+    afterSessionPts: number,
+    membershipRevision: number | null,
+    limit: number,
+    session: ArkmeSessionCredentials,
+    signal: AbortSignal,
+    lane: 'background-read' | 'interactive-read',
+  ): Promise<ChatSessionDiffPage> {
+    const body: Record<string, unknown> = {
+      chat_session_uid: uid,
+      after_session_pts: afterSessionPts,
+      limit,
+      ...(membershipRevision !== null ? { membership_revision: membershipRevision } : {}),
+    }
+    const raw = await this.runtime.authenticatedChatPost<unknown>(CHAT_MESSAGE_SYNC_SESSION_DIFF_ROUTE, body, session, signal, {
+      lane, traffic: 'message-sync', cancelWhenUnobserved: true,
+      key: `${CHAT_MESSAGE_SYNC_SESSION_DIFF_ROUTE}:${uid}:${afterSessionPts}:${membershipRevision ?? 'none'}:${limit}`,
+    })
+    const page = parseChatSessionDiffPage(raw)
+    if (!signal.aborted) this.transportProbeUsed = false
+    return page
+  }
+  private async runLegacyManifest(
+    plan: ChatSyncPlan,
+    account: string,
+    session: ArkmeSessionCredentials,
+    key: string,
+    generation: number,
+    signal: AbortSignal,
+  ): Promise<ChatSyncPlan> {
+    let ranges: Record<string, unknown> = plan.checkpoint ? {} : await this.timeline.sync({ action: 'ranges', account, epoch: plan.epoch })
+    let priority = this.trigger === 'catchup' && !this.scopedSyncUnavailable && this.preferredConversation?.userId === session.userId
+      ? this.preferredConversation.uid : undefined
+    // Each page yields network admission and the writer before the next read.
+    for (let pages = 0; ; pages++) {
+      this.assert(generation, signal)
+      if (pages >= 10000) throw new Error('message-sync-capacity')
+      const ticket = await this.timeline.syncTicket()
+      const uid = priority
+      priority = undefined
+      const args = { mode: 'unread_manifest', limit: uid ? 100 : 1000, checkpoint: plan.checkpoint, ...ranges }
+      let page: ChatSyncPage
+      try {
+        page = await this.request(uid ? { ...args, chat_session_uid: uid } : args, session, signal, uid ? CHAT_MESSAGE_SYNC_SESSION_ROUTE : ROUTE)
+      } catch (error) {
+        this.assert(generation, signal)
+        if (!uid || !isBackendRouteUnavailable(error)) throw error
+        this.scopedSyncUnavailable = true
+        continue
+      }
+      this.assert(generation, signal)
+      if (uid && page.sessions.some(entry => entry.uid !== uid)) throw new Error('message-sync-session-mismatch')
+      const needsCache = page.sessions.some(entry => entry.cacheRequired)
+      // The server requests cached ranges only when the request omitted them.
+      // Repeating that handshake cannot advance discovery, even with a newly encoded checkpoint.
+      if (needsCache && 'cached' in ranges) throw new Error('message-sync-checkpoint-stale')
+      if (needsCache) this.trigger = 'catchup'
+      if (!uid && page.hasMore && !page.retry && page.checkpoint === plan.checkpoint && !needsCache) throw new Error('message-sync-checkpoint-stale')
+      try {
+        await this.identify(page, session, key, signal)
+        this.assert(generation, signal)
+        const { bodies: _bodies, ...stored } = page
+        plan = await this.timeline.sync<ChatSyncPlan>({ action: 'manifest', account, epoch: plan.epoch, expectedCheckpoint: plan.checkpoint, page: stored, ticket, now: Date.now() })
+        this.assert(generation, signal)
+        const projections = plan.projections ?? []
+        if (this.restrictedSources.size) {
+          // The foreground can revoke access before this conversation ever enters the sync manifest.
+          const confirmed = new Set(projections.filter(change => change.reset).map(change => change.sourceKey))
+          for (const entry of page.sessions) {
+            if (entry.accessible && entry.sourceKey && this.restrictedSources.has(entry.sourceKey) && !confirmed.has(entry.sourceKey)) {
+              projections.push({ sourceKey: entry.sourceKey, reset: 'accessible', changes: [] })
+            }
+          }
+        }
+        if (projections.length) await this.update(plan.progress, undefined, projections)
+        if (needsCache) {
+          ranges = await this.timeline.sync({ action: 'ranges', account, epoch: plan.epoch })
+          priority = uid
+        }
+        ranges = 'cached' in ranges ? { cached: ranges.cached } : {}
+        if (page.retry) throw new Error('message-sync-upstream-pending')
+        if (!uid && !page.hasMore) break
+        // Each committed manifest page authorizes a bounded body batch.
+        // Publish it before scanning other membership windows.
+        if (page.sessions.some(entry => entry.accessible && entry.work.some(work => work.state === 'available'))) {
+          const ready = await this.timeline.sync<ChatSyncBatch[]>({
+            action: 'pending', account, epoch: plan.epoch, now: Date.now(), limit: 100, ...(uid === undefined ? {} : { uid }),
+          })
+          if (ready.length) plan = await this.hydratePending(ready, plan, account, session, key, generation, signal)
+        }
+      } catch (error) {
+        this.assert(generation, signal)
+        // Live invalidations can win the SQLite fence while this optional
+        // read is in flight. The account scan can continue at its committed checkpoint.
+        if (!uid || !(error instanceof Error) || error.message !== 'message-sync-stale') throw error
+      }
+    }
+    return plan
+  }
+  private async drainAccountDiff(
+    plan: ChatSyncPlan,
+    account: string,
+    session: ArkmeSessionCredentials,
+    key: string,
+    generation: number,
+    signal: AbortSignal,
+  ): Promise<{ plan: ChatSyncPlan; needsRebuild: boolean; cooledDown: boolean; fellBackToLegacy: boolean }> {
+    const now = Date.now()
+    if (now < this.accountDiffResetCooldownUntil) {
+      this.scheduleRetry(Math.max(200, this.accountDiffResetCooldownUntil - now))
+      return { plan, needsRebuild: false, cooledDown: true, fellBackToLegacy: false }
+    }
+    for (let pages = 0; pages < MAX_DIFF_PAGES; pages++) {
+      this.assert(generation, signal)
+      const dt = plan.dualTrack
+      if (!dt?.accountPtsReady) return { plan, needsRebuild: true, cooledDown: false, fellBackToLegacy: false }
+      let page: ChatAccountDiffPage
+      try {
+        page = await this.requestAccountDiff(dt.accountPts, 100, session, signal)
+      } catch (error) {
+        this.assert(generation, signal)
+        if (isBackendRouteUnavailable(error)) {
+          this.dualTrackUnavailableUntil = Date.now() + DUAL_TRACK_UNAVAILABLE_COOLDOWN_MS
+          return { plan, needsRebuild: false, cooledDown: false, fellBackToLegacy: true }
+        }
+        throw error
+      }
+      this.assert(generation, signal)
+      if (page.resetRequired) {
+        this.accountDiffConsecutiveResets++
+        plan = await this.timeline.sync<ChatSyncPlan>({
+          action: 'stage-account-anchor',
+          account,
+          epoch: plan.epoch,
+          anchorHead: page.headAccountPts,
+          rebuildBaseline: true,
+        })
+        this.assert(generation, signal)
+        if (this.accountDiffConsecutiveResets >= 2) {
+          this.accountDiffResetCooldownUntil = Date.now() + RESET_COOLDOWN_MS
+          this.scheduleRetry(RESET_COOLDOWN_MS)
+          return { plan, needsRebuild: false, cooledDown: true, fellBackToLegacy: false }
+        }
+        return { plan, needsRebuild: true, cooledDown: false, fellBackToLegacy: false }
+      }
+      this.accountDiffConsecutiveResets = 0
+      const ticket = await this.timeline.syncTicket()
+      const resolved: Record<string, { scope: string; sourceKey: string }> = Object.create(null)
+      const workIds: Record<string, { eventId: string; itemKey: string }> = Object.create(null)
+      for (const change of page.changes) {
+        this.assert(generation, signal)
+        const uid = change.chatSessionUid
+        if (!resolved[uid]) {
+          resolved[uid] = {
+            scope: JSON.stringify([this.runtime.config.environment, session.userId, uid]),
+            sourceKey: await this.source.chatDirectorySourceKey(session.userId, uid),
+          }
+        }
+        if (change.relationUid && !workIds[`${uid}:${change.relationUid}`]) {
+          workIds[`${uid}:${change.relationUid}`] = {
+            eventId: chatTimelineEventId(key, session.userId, this.runtime.config.environment, uid, `message:${uid}:${change.relationUid}`),
+            itemKey: await this.source.chatTimelineItemKey(session.userId, uid, change.relationUid),
+          }
+        }
+      }
+      this.assert(generation, signal)
+      plan = await this.timeline.sync<ChatSyncPlan>({
+        action: 'commit-account-diff',
+        account,
+        epoch: plan.epoch,
+        expectedAccountPts: dt.accountPts,
+        expectedAccountPtsReady: dt.accountPtsReady,
+        page,
+        resolved,
+        workIds,
+        ticket,
+        now: Date.now(),
+      })
+      this.assert(generation, signal)
+      if (plan.projections?.length) await this.update(plan.progress, undefined, plan.projections)
+      if (!page.hasMore) return { plan, needsRebuild: false, cooledDown: false, fellBackToLegacy: false }
+    }
+    throw new Error('message-sync-capacity')
+  }
+  private async syncSessionDiffInternal(
+    uid: string,
+    plan: ChatSyncPlan,
+    account: string,
+    session: ArkmeSessionCredentials,
+    key: string,
+    generation: number,
+    signal: AbortSignal,
+    lane: 'background-read' | 'interactive-read',
+  ): Promise<ChatSyncPlan> {
+    if (Date.now() < this.sessionDiffUnavailableUntil) return plan
+    const resetState = this.sessionDiffResets.get(uid)
+    if (resetState && Date.now() < resetState.cooldownUntil) {
+      this.scheduleRetry(Math.max(200, resetState.cooldownUntil - Date.now()))
+      return plan
+    }
+    const scope = JSON.stringify([this.runtime.config.environment, session.userId, uid])
+    const sourceKey = await this.source.chatDirectorySourceKey(session.userId, uid)
+    for (let pages = 0; pages < MAX_DIFF_PAGES; pages++) {
+      this.assert(generation, signal)
+      const cursor = await this.timeline.sync<ChatSyncSessionDualTrackCursor>({ action: 'session-cursor', account, uid })
+      this.assert(generation, signal)
+      if (cursor.accessible === false && !cursor.membershipRecheckPending) return plan
+      let page: ChatSessionDiffPage
+      try {
+        page = await this.requestSessionDiff(uid, cursor.ready ? cursor.sessionPts : 0, cursor.membershipRevision, 100, session, signal, lane)
+      } catch (error) {
+        this.assert(generation, signal)
+        if (isBackendRouteUnavailable(error)) {
+          this.sessionDiffUnavailableUntil = Date.now() + DUAL_TRACK_UNAVAILABLE_COOLDOWN_MS
+          return plan
+        }
+        throw error
+      }
+      this.assert(generation, signal)
+      if (page.resetRequired && page.accessible) {
+        const nextCount = (this.sessionDiffResets.get(uid)?.consecutive ?? 0) + 1
+        if (nextCount >= 2) {
+          this.sessionDiffResets.set(uid, { consecutive: nextCount, cooldownUntil: Date.now() + RESET_COOLDOWN_MS })
+          this.scheduleRetry(RESET_COOLDOWN_MS)
+          return plan
+        }
+        this.sessionDiffResets.set(uid, { consecutive: nextCount, cooldownUntil: 0 })
+        if (this.onSessionBaselineRebuild) {
+          await this.onSessionBaselineRebuild(session.userId, uid, signal)
+          this.assert(generation, signal)
+        }
+        const ticket = await this.timeline.syncTicket()
+        plan = await this.timeline.sync<ChatSyncPlan>({
+          action: 'commit-session-anchor',
+          account,
+          epoch: plan.epoch,
+          uid,
+          scope,
+          sourceKey,
+          sessionKind: page.sessionKind,
+          headSessionPts: page.headSessionPts,
+          membershipRevision: page.membershipRevision,
+          expectedSessionPts: cursor.sessionPts,
+          expectedMembershipRevision: cursor.membershipRevision,
+          expectedAuthRevision: cursor.authRevision,
+          clearRecheck: cursor.membershipRecheckPending,
+          ticket,
+        })
+        this.assert(generation, signal)
+        if (plan.projections?.length) await this.update(plan.progress, undefined, plan.projections)
+        return plan
+      }
+      this.sessionDiffResets.delete(uid)
+      const ticket = await this.timeline.syncTicket()
+      const workIds: Record<string, { eventId: string; itemKey: string }> = Object.create(null)
+      for (const change of page.changes) {
+        this.assert(generation, signal)
+        if (!workIds[`${uid}:${change.relationUid}`]) {
+          workIds[`${uid}:${change.relationUid}`] = {
+            eventId: chatTimelineEventId(key, session.userId, this.runtime.config.environment, uid, `message:${uid}:${change.relationUid}`),
+            itemKey: await this.source.chatTimelineItemKey(session.userId, uid, change.relationUid),
+          }
+        }
+      }
+      this.assert(generation, signal)
+      plan = await this.timeline.sync<ChatSyncPlan>({
+        action: 'commit-session-diff',
+        account,
+        epoch: plan.epoch,
+        expectedCursor: cursor,
+        page,
+        scope,
+        sourceKey,
+        workIds,
+        ticket,
+        now: Date.now(),
+      })
+      this.assert(generation, signal)
+      if (plan.projections?.length) await this.update(plan.progress, undefined, plan.projections)
+      if (!page.accessible || !page.hasMore) return plan
+    }
+    throw new Error('message-sync-capacity')
+  }
+  private async recheckPendingMemberships(
+    plan: ChatSyncPlan,
+    account: string,
+    session: ArkmeSessionCredentials,
+    key: string,
+    generation: number,
+    signal: AbortSignal,
+  ): Promise<ChatSyncPlan> {
+    if (Date.now() < this.sessionDiffUnavailableUntil) return plan
+    const pending = await this.timeline.sync<Array<{ uid: string; sourceKey: string }>>({
+      action: 'pending-rechecks',
+      account,
+      limit: MAX_RECHECK_SESSIONS_PER_DRAIN,
+    })
+    for (const item of pending) {
+      this.assert(generation, signal)
+      if (Date.now() < this.sessionDiffUnavailableUntil) break
+      try {
+        plan = await this.syncSessionDiffInternal(item.uid, plan, account, session, key, generation, signal, 'background-read')
+      } catch (error) {
+        this.assert(generation, signal)
+        if (error instanceof Error && error.message === 'message-sync-stale') continue
+        throw error
+      }
+    }
+    return plan
+  }
   private async identify(page: ChatSyncPage, session: ArkmeSessionCredentials, key: string, signal: AbortSignal): Promise<void> {
     for (const entry of page.sessions) {
       signal.throwIfAborted()
@@ -197,72 +559,67 @@ export class ChatMessageSyncService {
       plan = await this.timeline.sync<ChatSyncPlan>({ action: 'begin', account })
       this.assert(generation, signal); this.update(plan.progress)
       const key = await this.runtime.stateStore.uniqueCode()
+      const dualTrackAvailable = () => Date.now() >= this.dualTrackUnavailableUntil
+      let cooledDown = false
       if (plan.progress.phase === 'discovering') {
-        let ranges: Record<string, unknown> = plan.checkpoint ? {} : await this.timeline.sync({ action: 'ranges', account, epoch: plan.epoch })
-        let priority = this.trigger === 'catchup' && !this.scopedSyncUnavailable && this.preferredConversation?.userId === session.userId
-          ? this.preferredConversation.uid : undefined
-        // Each page yields network admission and the writer before the next read.
-        for (let pages = 0; ; pages++) {
-          this.assert(generation, signal)
-          if (pages >= 10000) throw new Error('message-sync-capacity')
-          const ticket = await this.timeline.syncTicket()
-          const uid = priority
-          priority = undefined
-          const args = { mode: 'unread_manifest', limit: uid ? 100 : 1000, checkpoint: plan.checkpoint, ...ranges }
-          let page: ChatSyncPage
-          try {
-            page = await this.request(uid ? { ...args, chat_session_uid: uid } : args, session, signal, uid ? CHAT_MESSAGE_SYNC_SESSION_ROUTE : ROUTE)
-          } catch (error) {
-            this.assert(generation, signal)
-            if (!uid || !isBackendRouteUnavailable(error)) throw error
-            this.scopedSyncUnavailable = true
-            continue
+        if (dualTrackAvailable() && plan.dualTrack?.accountPtsReady && plan.dualTrack.pendingAccountPtsAnchor < 0) {
+          const outcome = await this.drainAccountDiff(plan, account, session, key, generation, signal)
+          plan = outcome.plan
+          cooledDown = outcome.cooledDown
+          if (outcome.fellBackToLegacy || outcome.needsRebuild) {
+            plan = await this.runLegacyManifest(plan, account, session, key, generation, signal)
+            if (dualTrackAvailable() && plan.dualTrack?.postAnchorDiffPending) {
+              const post = await this.drainAccountDiff(plan, account, session, key, generation, signal)
+              plan = post.plan
+              cooledDown = post.cooledDown
+            }
           }
-          this.assert(generation, signal)
-          if (uid && page.sessions.some(entry => entry.uid !== uid)) throw new Error('message-sync-session-mismatch')
-          const needsCache = page.sessions.some(entry => entry.cacheRequired)
-          // The server requests cached ranges only when the request omitted them.
-          // Repeating that handshake cannot advance discovery, even with a newly encoded checkpoint.
-          if (needsCache && 'cached' in ranges) throw new Error('message-sync-checkpoint-stale')
-          if (needsCache) this.trigger = 'catchup'
-          if (!uid && page.hasMore && !page.retry && page.checkpoint === plan.checkpoint && !needsCache) throw new Error('message-sync-checkpoint-stale')
-          try {
-            await this.identify(page, session, key, signal)
-            this.assert(generation, signal)
-            const { bodies: _bodies, ...stored } = page
-            plan = await this.timeline.sync<ChatSyncPlan>({ action: 'manifest', account, epoch: plan.epoch, expectedCheckpoint: plan.checkpoint, page: stored, ticket, now: Date.now() })
-            this.assert(generation, signal)
-            const projections = plan.projections ?? []
-            if (this.restrictedSources.size) {
-              // The foreground can revoke access before this conversation ever enters the sync manifest.
-              const confirmed = new Set(projections.filter(change => change.reset).map(change => change.sourceKey))
-              for (const entry of page.sessions) {
-                if (entry.accessible && entry.sourceKey && this.restrictedSources.has(entry.sourceKey) && !confirmed.has(entry.sourceKey)) {
-                  projections.push({ sourceKey: entry.sourceKey, reset: 'accessible', changes: [] })
-                }
+        } else if (dualTrackAvailable()) {
+          if ((plan.dualTrack?.pendingAccountPtsAnchor ?? -1) < 0) {
+            try {
+              const probe = await this.requestAccountDiff(0, 1, session, signal)
+              this.assert(generation, signal)
+              plan = await this.timeline.sync<ChatSyncPlan>({
+                action: 'stage-account-anchor',
+                account,
+                epoch: plan.epoch,
+                anchorHead: probe.headAccountPts,
+                rebuildBaseline: true,
+              })
+              this.assert(generation, signal)
+            } catch (error) {
+              this.assert(generation, signal)
+              if (isBackendRouteUnavailable(error)) {
+                this.dualTrackUnavailableUntil = Date.now() + DUAL_TRACK_UNAVAILABLE_COOLDOWN_MS
+              } else {
+                throw error
               }
             }
-            if (projections.length) await this.update(plan.progress, undefined, projections)
-            if (needsCache) {
-              ranges = await this.timeline.sync({ action: 'ranges', account, epoch: plan.epoch })
-              priority = uid
-            }
-            ranges = 'cached' in ranges ? { cached: ranges.cached } : {}
-            if (page.retry) throw new Error('message-sync-upstream-pending')
-            if (!uid && !page.hasMore) break
-            // Each committed manifest page authorizes a bounded body batch.
-            // Publish it before scanning other membership windows.
-            if (page.sessions.some(entry => entry.accessible && entry.work.some(work => work.state === 'available'))) {
-              const ready = await this.timeline.sync<ChatSyncBatch[]>({
-                action: 'pending', account, epoch: plan.epoch, now: Date.now(), limit: 100, ...(uid === undefined ? {} : { uid }),
-              })
-              if (ready.length) plan = await this.hydratePending(ready, plan, account, session, key, generation, signal)
-            }
-          } catch (error) {
-            this.assert(generation, signal)
-            // Live invalidations can win the SQLite fence while this optional
-            // read is in flight. The account scan can continue at its committed checkpoint.
-            if (!uid || !(error instanceof Error) || error.message !== 'message-sync-stale') throw error
+          }
+          plan = await this.runLegacyManifest(plan, account, session, key, generation, signal)
+          if (dualTrackAvailable() && plan.dualTrack?.postAnchorDiffPending) {
+            const post = await this.drainAccountDiff(plan, account, session, key, generation, signal)
+            plan = post.plan
+            cooledDown = post.cooledDown
+          }
+        } else {
+          plan = await this.runLegacyManifest(plan, account, session, key, generation, signal)
+        }
+        plan = await this.recheckPendingMemberships(plan, account, session, key, generation, signal)
+        if (this.preferredConversation?.userId === session.userId && dualTrackAvailable()) {
+          if (!this.activeConversationAtTail) {
+            this.pendingSessionDiffOnTail = true
+          } else {
+            plan = await this.syncSessionDiffInternal(
+              this.preferredConversation.uid,
+              plan,
+              account,
+              session,
+              key,
+              generation,
+              signal,
+              'interactive-read',
+            )
           }
         }
         plan = await this.timeline.sync<ChatSyncPlan>({ action: 'freeze', account, epoch: plan.epoch })
@@ -281,7 +638,7 @@ export class ChatMessageSyncService {
         this.trigger = 'catchup'
         this.update({ ...plan.progress, phase: 'paused' })
         this.scheduleRetry(Math.max(2000, (plan.progress.retryAtMillis ?? 0) - Date.now()))
-      } else {
+      } else if (!cooledDown) {
         plan = await this.timeline.sync<ChatSyncPlan>({ action: 'finish', account, epoch: plan.epoch })
         this.assert(generation, signal); this.update(plan.progress); this.failures = 0
       }

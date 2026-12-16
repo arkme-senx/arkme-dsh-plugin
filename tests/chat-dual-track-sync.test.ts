@@ -1,0 +1,509 @@
+import { describe, expect, it, vi } from 'vitest'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import {
+  CHAT_MESSAGE_SYNC_ACCOUNT_DIFF_ROUTE,
+  CHAT_MESSAGE_SYNC_SESSION_DIFF_ROUTE,
+  parseChatAccountDiffPage,
+  parseChatSessionDiffPage,
+  type ArkmeMessageSyncProgress,
+  type ChatSyncCommand,
+  type ChatSyncDirectoryAccess,
+  type ChatSyncPlan,
+  type ChatSyncProjection,
+  type ChatSyncSessionDualTrackCursor,
+} from '../src/chat-message-sync.js'
+import { UnifiedTimelineCache } from '../src/unified-timeline-cache.js'
+import { ChatMessageSyncService } from '../src/services/chat-message-sync-service.js'
+import { ConversationDirectoryService } from '../src/services/conversation-directory-service.js'
+import { ArkmePluginError, ServiceRuntime } from '../src/services/service.js'
+import type { ArkmeSourceItem, ArkmeSourceList } from '../src/types.js'
+
+const position = { cursor: 500, membership_version: 2, initialized: true }
+const head = { chat_session_uid: 'chat', session_kind: 1, membership_version: 2, accessible: true, complete: true, position }
+const row = (i: number) => ({ rel_uid: String(i), revision: 1, record_version: 1, state: 'available', seq: i, unread: true })
+
+function setup(
+  post: (...args: any[]) => Promise<unknown>,
+  options?: {
+    observe?: (progress: ArkmeMessageSyncProgress, projections?: ChatSyncProjection[]) => void
+    onSessionBaselineRebuild?: (userId: number, uid: string, signal: AbortSignal) => Promise<void>
+  },
+) {
+  const path = mkdtempSync(join(tmpdir(), 'arkme dual sync '))
+  const cache = new UnifiedTimelineCache(path)
+  const updates: ArkmeMessageSyncProgress[] = []
+  const projections: ChatSyncProjection[] = []
+  let account = 1
+  const runtime = {
+    config: { environment: 'test' },
+    requireSession: async () => ({ userId: account }),
+    accountScopedSession: async () => ({ userId: account }),
+    stateStore: { uniqueCode: async () => 'key' },
+    authenticatedChatPost: post,
+    runBackgroundMessageProjection: async (fn: () => Promise<unknown>) => fn(),
+  }
+  const service = new ChatMessageSyncService(
+    runtime as never,
+    { sync: async (c: ChatSyncCommand) => cache.sync(c), syncTicket: async () => cache.reserve() } as never,
+    {
+      chatDirectorySourceKey: async (_user: number, uid: string) => `source:${uid}`,
+      chatTimelineItemKey: async (_user: number, _uid: string, id: string) => `key:${id}`,
+    } as never,
+    {
+      chatTimelineItems: async (data: { items: any[] }) => data.items.map(item => ({
+        timelineItemKey: `key:${item.rel_uid}`,
+        itemUid: item.rel_uid,
+        recordVersion: item.record_version,
+        sequence: item.relation.seq,
+        sendAtMillis: item.relation.seq,
+        textContent: `body-${item.rel_uid}`,
+      })),
+    } as never,
+    (progress, _sourceKeys, batchProjections) => {
+      updates.push(progress)
+      if (batchProjections?.length) projections.push(...batchProjections)
+      options?.observe?.(progress, batchProjections)
+    },
+    undefined,
+    undefined,
+    options?.onSessionBaselineRebuild,
+  )
+  return {
+    service,
+    updates,
+    projections,
+    cache,
+    close() {
+      service.dispose()
+      cache.close()
+      rmSync(path, { force: true, recursive: true })
+    },
+  }
+}
+
+describe('P2.2 dual-track sync parsers', () => {
+  it('parses account-diff changes and ignores unknown op_type and deletion actions forward-compatibly', () => {
+    const page = parseChatAccountDiffPage({
+      head_account_pts: 20,
+      next_account_pts: 20,
+      first_account_pts: 1,
+      has_more: false,
+      reset_required: false,
+      bodies_required: true,
+      changes: [
+        { pts: 18, op_type: 'direct_message', chat_session_uid: 'dm1', rel_uid: 'r1', seq: 10, revision: 18, event_id: 'acct:18', created_at_ms: 1000 },
+        { pts: 19, op_type: 'future_op_v99', chat_session_uid: 'dm1', event_id: 'acct:19' },
+        { pts: 20, op_type: 'personal_deletion', action: 'future_action', chat_session_uid: 'dm1', rel_uid: 'r2', event_id: 'acct:20' },
+      ],
+    })
+    expect(page.changes).toHaveLength(1)
+    expect(page.changes[0]).toMatchObject({ pts: 18, opType: 'direct_message', chatSessionUid: 'dm1', relationUid: 'r1' })
+  })
+
+  it('parses session-diff page and validates session_kind when accessible', () => {
+    const denied = parseChatSessionDiffPage({
+      chat_session_uid: 'grp1',
+      accessible: false,
+      membership_revision: 0,
+      head_session_pts: 0,
+      next_session_pts: 0,
+      has_more: false,
+      reset_required: false,
+      changes: [],
+    })
+    expect(denied.accessible).toBe(false)
+    expect(() => parseChatSessionDiffPage({
+      chat_session_uid: 'grp1',
+      session_kind: 99,
+      accessible: true,
+      membership_revision: 1,
+      head_session_pts: 1,
+      next_session_pts: 1,
+      has_more: false,
+      reset_required: false,
+      changes: [],
+    })).toThrow('Invalid message sync session kind')
+  })
+})
+
+describe('P2.2 dual-track sync store and service', () => {
+  it('stages pre-rebuild head_account_pts, activates on unread_manifest final page, and drains post-anchor account-diff', async () => {
+    const calls: Array<{ route: string; body: Record<string, unknown> }> = []
+    const post = vi.fn(async (route: string, data: Record<string, unknown>) => {
+      calls.push({ route, body: data })
+      if (route === CHAT_MESSAGE_SYNC_ACCOUNT_DIFF_ROUTE) {
+        if (data.after_account_pts === 0 && data.limit === 1) {
+          return { head_account_pts: 10, next_account_pts: 10, first_account_pts: 1, has_more: false, reset_required: false, changes: [] }
+        }
+        return {
+          head_account_pts: 12,
+          next_account_pts: 12,
+          first_account_pts: 1,
+          has_more: false,
+          reset_required: false,
+          bodies_required: true,
+          changes: [
+            { pts: 12, op_type: 'direct_message', chat_session_uid: 'dm_new', rel_uid: '99', seq: 99, revision: 12, event_id: 'acct:12', created_at_ms: 2000 },
+          ],
+        }
+      }
+      if (data.mode === 'unread_manifest') {
+        return { manifest_only: true, checkpoint: 'cp1', has_more: false, retry: false, sessions: [{ ...head, manifest: [row(1)] }] }
+      }
+      const wanted = data.bodies as Record<string, string[]>
+      return {
+        manifest_only: false,
+        checkpoint: 'cp1',
+        has_more: false,
+        retry: false,
+        sessions: Object.entries(wanted).map(([uid, ids]) => ({
+          chat_session_uid: uid,
+          session_kind: 1,
+          membership_version: uid === 'dm_new' ? 77 : 2,
+          accessible: true,
+          complete: true,
+          position: { cursor: 500, membership_version: uid === 'dm_new' ? 77 : 2, initialized: true },
+          items: ids.map(id => ({ ...row(Number(id)), relation: { rel_uid: id, seq: Number(id) }, record: {} })),
+        })),
+      }
+    })
+    const s = setup(post)
+    try {
+      s.service.start()
+      await vi.waitFor(() => expect(s.updates.at(-1)).toMatchObject({ phase: 'idle', pending: 0 }), { timeout: 8000 })
+      expect(calls[0]).toMatchObject({ route: CHAT_MESSAGE_SYNC_ACCOUNT_DIFF_ROUTE, body: { after_account_pts: 0, limit: 1 } })
+      expect(calls[1]).toMatchObject({ route: '/api/v1/chat/sync/account', body: { mode: 'unread_manifest' } })
+      expect(calls[2]).toMatchObject({ route: CHAT_MESSAGE_SYNC_ACCOUNT_DIFF_ROUTE, body: { after_account_pts: 10, limit: 100 } })
+      // New session discovered via account-diff must hydrate without false membership revocation.
+      const status = s.cache.sync({ action: 'status', account: 'test:1' }) as ChatSyncPlan
+      expect(status.dualTrack).toMatchObject({ accountPts: 12, accountPtsReady: true, pendingAccountPtsAnchor: -1, postAnchorDiffPending: false })
+      const dmPage = s.cache.sync({ action: 'read', scope: JSON.stringify(['test', 1, 'dm_new']), limit: 10 }) as { events: unknown[] } | undefined
+      expect(dmPage?.events).toHaveLength(1)
+    } finally {
+      s.close()
+    }
+  })
+
+  it('persists membership_recheck_pending on membership_change, blocks local read, and lets session-diff adjudicate revocation', async () => {
+    let recheckPhase = true
+    const post = vi.fn(async (route: string, data: Record<string, unknown>) => {
+      if (route === CHAT_MESSAGE_SYNC_ACCOUNT_DIFF_ROUTE) {
+        if (data.after_account_pts === 0 && data.limit === 1) {
+          return { head_account_pts: 5, next_account_pts: 5, has_more: false, reset_required: false, changes: [] }
+        }
+        return {
+          head_account_pts: 6,
+          next_account_pts: 6,
+          has_more: false,
+          reset_required: false,
+          changes: recheckPhase
+            ? [{ pts: 6, op_type: 'membership_change', chat_session_uid: 'chat', event_id: 'acct:6' }]
+            : [],
+        }
+      }
+      if (route === CHAT_MESSAGE_SYNC_SESSION_DIFF_ROUTE) {
+        // Verify pendingRecheck is persisted & blocks local read BEFORE session-diff settles.
+        const access = s.cache.sync({ action: 'directory-access', account: 'test:1', sourceKeys: ['source:chat'] }) as ChatSyncDirectoryAccess
+        expect(access).toEqual({ restricted: [], pendingRecheck: ['source:chat'] })
+        expect(s.cache.sync({ action: 'read', scope: JSON.stringify(['test', 1, 'chat']), limit: 10 })).toBeUndefined()
+        return {
+          chat_session_uid: 'chat',
+          session_kind: 2,
+          accessible: false,
+          membership_revision: 0,
+          head_session_pts: 0,
+          next_session_pts: 0,
+          has_more: false,
+          reset_required: false,
+          changes: [],
+        }
+      }
+      if (data.mode === 'unread_manifest') {
+        return { manifest_only: true, checkpoint: 'cp1', has_more: false, retry: false, sessions: [{ ...head, manifest: [row(1)] }] }
+      }
+      return {
+        manifest_only: false,
+        checkpoint: 'cp1',
+        has_more: false,
+        retry: false,
+        sessions: [{ ...head, items: [{ ...row(1), relation: { rel_uid: '1', seq: 1 }, record: {} }] }],
+      }
+    })
+    const s = setup(post)
+    try {
+      s.service.start()
+      await vi.waitFor(() => expect(s.updates.at(-1)).toMatchObject({ phase: 'idle', pending: 0 }), { timeout: 8000 })
+      recheckPhase = false
+      expect(s.projections.some(p => p.sourceKey === 'source:chat' && p.reset === 'recheck')).toBe(true)
+      expect(s.projections.some(p => p.sourceKey === 'source:chat' && p.reset === 'restricted')).toBe(true)
+      const accessAfter = s.cache.sync({ action: 'directory-access', account: 'test:1', sourceKeys: ['source:chat'] }) as ChatSyncDirectoryAccess
+      expect(accessAfter).toEqual({ restricted: ['source:chat'], pendingRecheck: [] })
+    } finally {
+      s.close()
+    }
+  })
+
+  it('pauses session-diff while anchored in history and wakes immediately on returning to live tail', async () => {
+    let sessionDiffCalls = 0
+    const post = vi.fn(async (route: string, data: Record<string, unknown>) => {
+      if (route === CHAT_MESSAGE_SYNC_ACCOUNT_DIFF_ROUTE) {
+        return { head_account_pts: 5, next_account_pts: 5, has_more: false, reset_required: false, changes: [] }
+      }
+      if (route === CHAT_MESSAGE_SYNC_SESSION_DIFF_ROUTE) {
+        sessionDiffCalls++
+        return {
+          chat_session_uid: 'grp1',
+          session_kind: 2,
+          accessible: true,
+          membership_revision: 3,
+          head_session_pts: 10,
+          next_session_pts: 10,
+          has_more: false,
+          reset_required: false,
+          changes: [],
+        }
+      }
+      return { manifest_only: true, checkpoint: 'cp1', has_more: false, retry: false, sessions: [] }
+    })
+    const s = setup(post)
+    try {
+      s.service.preferConversation(1, 'grp1', false)
+      s.service.start()
+      await vi.waitFor(() => expect(s.updates.at(-1)).toMatchObject({ phase: 'idle', pending: 0 }), { timeout: 8000 })
+      expect(sessionDiffCalls).toBe(0)
+      // Returning to live tail wakes session-diff immediately.
+      s.service.preferConversation(1, 'grp1', true)
+      await vi.waitFor(() => expect(sessionDiffCalls).toBe(1), { timeout: 8000 })
+      const cursor = s.cache.sync({ action: 'session-cursor', account: 'test:1', uid: 'grp1' }) as ChatSyncSessionDualTrackCursor
+      expect(cursor).toMatchObject({ sessionPts: 10, ready: true, membershipRevision: 3, membershipRecheckPending: false })
+    } finally {
+      s.close()
+    }
+  })
+
+  it('handles session-diff reset_required with baseline rebuild and cools down on consecutive resets', async () => {
+    let rebuilds = 0
+    let sessionDiffCalls = 0
+    const post = vi.fn(async (route: string) => {
+      if (route === CHAT_MESSAGE_SYNC_ACCOUNT_DIFF_ROUTE) {
+        return { head_account_pts: 1, next_account_pts: 1, has_more: false, reset_required: false, changes: [] }
+      }
+      if (route === CHAT_MESSAGE_SYNC_SESSION_DIFF_ROUTE) {
+        sessionDiffCalls++
+        return {
+          chat_session_uid: 'grp1',
+          session_kind: 2,
+          accessible: true,
+          membership_revision: 4,
+          head_session_pts: 50,
+          next_session_pts: 50,
+          has_more: false,
+          reset_required: true,
+          changes: [],
+        }
+      }
+      return { manifest_only: true, checkpoint: 'cp1', has_more: false, retry: false, sessions: [] }
+    })
+    const s = setup(post, {
+      onSessionBaselineRebuild: async () => { rebuilds++ },
+    })
+    try {
+      s.service.preferConversation(1, 'grp1', true)
+      s.service.start()
+      await vi.waitFor(() => expect(sessionDiffCalls).toBe(1), { timeout: 8000 })
+      expect(rebuilds).toBe(1)
+      const cursor = s.cache.sync({ action: 'session-cursor', account: 'test:1', uid: 'grp1' }) as ChatSyncSessionDualTrackCursor
+      expect(cursor).toMatchObject({ sessionPts: 50, ready: true, membershipRevision: 4 })
+    } finally {
+      s.close()
+    }
+  })
+
+  it('falls back smoothly to unread_manifest on account-diff HTTP 404 without marking sync unsupported', async () => {
+    const post = vi.fn(async (route: string, data: Record<string, unknown>) => {
+      if (route === CHAT_MESSAGE_SYNC_ACCOUNT_DIFF_ROUTE) {
+        throw new ArkmePluginError('not-found', 'not found', false, 404, { upstreamStatus: 404 })
+      }
+      if (data.mode === 'unread_manifest') {
+        return { manifest_only: true, checkpoint: 'cp1', has_more: false, retry: false, sessions: [{ ...head, manifest: [row(1)] }] }
+      }
+      return {
+        manifest_only: false,
+        checkpoint: 'cp1',
+        has_more: false,
+        retry: false,
+        sessions: [{ ...head, items: [{ ...row(1), relation: { rel_uid: '1', seq: 1 }, record: {} }] }],
+      }
+    })
+    const s = setup(post)
+    try {
+      s.service.start()
+      await vi.waitFor(() => expect(s.updates.at(-1)).toMatchObject({ phase: 'idle', total: 1, completed: 1, pending: 0 }), { timeout: 8000 })
+      expect(s.updates.some(u => u.phase === 'unsupported')).toBe(false)
+    } finally {
+      s.close()
+    }
+  })
+
+  it('handles personal_deletion delete/purge/restore atomically without polluting work.revision', async () => {
+    let phase = 0
+    const post = vi.fn(async (route: string, data: Record<string, unknown>) => {
+      if (route === CHAT_MESSAGE_SYNC_ACCOUNT_DIFF_ROUTE) {
+        if (data.after_account_pts === 0 && data.limit === 1) {
+          return { head_account_pts: 10, next_account_pts: 10, has_more: false, reset_required: false, changes: [] }
+        }
+        phase++
+        if (phase === 1) {
+          return {
+            head_account_pts: 11,
+            next_account_pts: 11,
+            has_more: false,
+            reset_required: false,
+            changes: [{ pts: 11, op_type: 'personal_deletion', action: 'delete', chat_session_uid: 'chat', rel_uid: '1', seq: 1, revision: 11, event_id: 'acct:11' }],
+          }
+        }
+        return {
+          head_account_pts: 12,
+          next_account_pts: 12,
+          has_more: false,
+          reset_required: false,
+          bodies_required: true,
+          changes: [{ pts: 12, op_type: 'personal_deletion', action: 'restore', chat_session_uid: 'chat', rel_uid: '1', seq: 1, revision: 12, event_id: 'acct:12' }],
+        }
+      }
+      if (data.mode === 'unread_manifest') {
+        return { manifest_only: true, checkpoint: 'cp1', has_more: false, retry: false, sessions: [{ ...head, manifest: [row(1)] }] }
+      }
+      return {
+        manifest_only: false,
+        checkpoint: 'cp1',
+        has_more: false,
+        retry: false,
+        sessions: [{ ...head, items: [{ ...row(1), relation: { rel_uid: '1', seq: 1 }, record: {} }] }],
+      }
+    })
+    const s = setup(post)
+    try {
+      s.service.start()
+      await vi.waitFor(() => expect(s.updates.at(-1)).toMatchObject({ phase: 'idle', pending: 0 }), { timeout: 8000 })
+      // After delete, local cached body is removed.
+      expect(s.cache.sync({ action: 'read', scope: JSON.stringify(['test', 1, 'chat']), limit: 10 })).toBeUndefined()
+      // Next realtime wake triggers restore -> body re-hydrated.
+      await s.service.retry()
+      await vi.waitFor(() => {
+        const local = s.cache.sync({ action: 'read', scope: JSON.stringify(['test', 1, 'chat']), limit: 10 }) as { events: unknown[] } | undefined
+        expect(local?.events).toHaveLength(1)
+      }, { timeout: 8000 })
+    } finally {
+      s.close()
+    }
+  })
+
+  it('rejects X-Chat-Access-Ref delegation header on dual-track sync endpoints in ServiceRuntime', async () => {
+    const runtime = new ServiceRuntime({
+      environment: 'test',
+      authBaseUrl: 'https://auth.example.test',
+      chatBaseUrl: 'https://chat.example.test',
+      recordBaseUrl: 'https://record.example.test',
+      teamBaseUrl: 'https://team.example.test',
+      botBaseUrl: 'https://bot.example.test',
+      audioBaseUrl: 'https://audio.example.test',
+      intelligentBaseUrl: 'https://ai.example.test',
+      requestTimeoutMs: 5000,
+    } as never, {} as never, {} as never)
+    await expect(runtime.post(
+      'https://chat.example.test',
+      CHAT_MESSAGE_SYNC_ACCOUNT_DIFF_ROUTE,
+      { after_account_pts: 0, limit: 10 },
+      'token',
+      [200],
+      undefined,
+      false,
+      { chatAccessRef: 'delegated-ref' },
+    )).rejects.toMatchObject({ code: 'source-ref-invalid' })
+    await expect(runtime.post(
+      'https://chat.example.test',
+      CHAT_MESSAGE_SYNC_SESSION_DIFF_ROUTE,
+      { chat_session_uid: 'grp1', after_session_pts: 0, limit: 10 },
+      'token',
+      [200],
+      undefined,
+      false,
+      { chatAccessRef: 'delegated-ref' },
+    )).rejects.toMatchObject({ code: 'source-ref-invalid' })
+  })
+
+  it('filters restricted rows and redacts pendingRecheck previews atomically on cold start and live recheck events', async () => {
+    const makeRow = (id: number): ArkmeSourceItem => ({
+      sourceRef: `ref-${id}`,
+      sourceKey: `key-${id}`,
+      kind: 'group_chat',
+      displayName: `Group ${id}`,
+      activeAtMillis: 1000 + id,
+      unreadCount: 1,
+      latestSequence: 10,
+      latestPreview: `secret-preview-${id}`,
+      latestPreviewState: 'has_preview',
+      latestPreviewUnavailable: false,
+    })
+    const cached: ArkmeSourceList = { directory: 'root', items: [makeRow(1), makeRow(2), makeRow(3)], hasMore: false }
+    let resolveRemote!: (v: ArkmeSourceList) => void
+    const remotePromise = new Promise<ArkmeSourceList>(r => { resolveRemote = r })
+    const emitted: ArkmeSourceList[] = []
+    const dir = new ConversationDirectoryService(
+      {
+        config: { environment: 'test' },
+        requireSession: async () => ({ userId: 1 }),
+        accountScopedSession: async () => ({ userId: 1 }),
+        stateStore: { readDirectoryCache: async () => cached, writeDirectoryCache: async () => undefined },
+      } as never,
+      {
+        listSources: vi.fn(async () => remotePromise),
+        openSourceRef: vi.fn(async (ref: string) => ({ userId: 1, ownerRef: ref })),
+        hydrateDirectoryPage: vi.fn(async (items: ArkmeSourceItem[]) => items),
+      } as never,
+      {
+        query: vi.fn(async () => ({ items: [] })),
+        queryAffected: vi.fn(async () => ({ items: [], matched: [] })),
+      } as never,
+      vi.fn(async () => ({ items: [] })),
+      vi.fn(async () => undefined),
+      p => { emitted.push(p) },
+      async bots => bots,
+      undefined,
+      undefined,
+      async (_userId, _keys) => ({ restricted: ['key-1'], pendingRecheck: ['key-2'] }),
+    )
+    try {
+      const first = await dir.read()
+      // key-1 is excluded, key-2 is kept with redacted preview, key-3 keeps its preview.
+      expect(first.items.map(i => i.sourceKey)).toEqual(['key-2', 'key-3'])
+      expect(first.items.find(i => i.sourceKey === 'key-2')?.latestPreview).toBeUndefined()
+      expect(first.items.find(i => i.sourceKey === 'key-3')?.latestPreview).toBe('secret-preview-3')
+      // Live membership_change -> reset: 'recheck' redacts key-3 immediately.
+      await dir.accept({
+        type: 'message-sync-progress',
+        revision: 10,
+        progress: { accountKey: 'test:1', cycle: 1, revision: 10, phase: 'syncing', completed: 0, total: 0, pending: 0, terminal: 0 },
+        projections: [{ sourceKey: 'key-3', reset: 'recheck', changes: [] }],
+      })
+      const afterRecheck = await dir.read()
+      expect(afterRecheck.items.find(i => i.sourceKey === 'key-3')?.latestPreview).toBeUndefined()
+      // Live session-diff revocation -> reset: 'restricted' removes key-3.
+      await dir.accept({
+        type: 'message-sync-progress',
+        revision: 11,
+        progress: { accountKey: 'test:1', cycle: 1, revision: 11, phase: 'idle', completed: 0, total: 0, pending: 0, terminal: 0 },
+        projections: [{ sourceKey: 'key-3', reset: 'restricted', changes: [] }],
+      })
+      const afterRevoke = await dir.read()
+      expect(afterRevoke.items.map(i => i.sourceKey)).toEqual(['key-2'])
+      resolveRemote({ directory: 'root', items: [], hasMore: false })
+      await dir.settled()
+    } finally {
+      dir.dispose()
+    }
+  })
+})

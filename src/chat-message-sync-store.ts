@@ -1,5 +1,18 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite'
-import type { ArkmeMessageSyncProgress, ChatSyncCommand, ChatSyncDisplayEdge, ChatSyncLocalPage, ChatSyncPlan, ChatSyncProjection, ChatSyncUnreadPreview, ChatSyncSession, ChatSyncWork } from './chat-message-sync.js'
+import type {
+  ArkmeMessageSyncProgress,
+  ChatSyncAccountDiffSideEffects,
+  ChatSyncCommand,
+  ChatSyncDirectoryAccess,
+  ChatSyncDisplayEdge,
+  ChatSyncLocalPage,
+  ChatSyncPlan,
+  ChatSyncProjection,
+  ChatSyncSession,
+  ChatSyncSessionDualTrackCursor,
+  ChatSyncUnreadPreview,
+  ChatSyncWork,
+} from './chat-message-sync.js'
 import type { ArkmeUnifiedTimelineEvent } from './unified-chat-timeline.js'
 
 const MAX_WORK = 100_000
@@ -56,8 +69,32 @@ export class ChatMessageSyncStore {
     this.db.exec(`CREATE TABLE IF NOT EXISTS timeline_access_grants (scope TEXT PRIMARY KEY, ticket INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS timeline_grants_by_ticket ON timeline_access_grants(ticket DESC);
       CREATE TABLE IF NOT EXISTS timeline_denied_sources (scope TEXT PRIMARY KEY, account TEXT NOT NULL, source_key TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS timeline_denials_by_account ON timeline_denied_sources(account,source_key);`)
+      CREATE INDEX IF NOT EXISTS timeline_denials_by_account ON timeline_denied_sources(account,source_key);
+      CREATE TABLE IF NOT EXISTS message_sync_session_pts (
+        account TEXT NOT NULL, uid TEXT NOT NULL, source_key TEXT NOT NULL,
+        session_pts INTEGER NOT NULL DEFAULT 0, session_pts_ready INTEGER NOT NULL DEFAULT 0,
+        membership_revision INTEGER NOT NULL DEFAULT -1, membership_recheck_pending INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(account,uid));
+      CREATE INDEX IF NOT EXISTS message_sync_session_pts_recheck ON message_sync_session_pts(account,source_key) WHERE membership_recheck_pending=1;
+      CREATE TRIGGER IF NOT EXISTS sync_session_pts_added AFTER INSERT ON message_sync_session_pts BEGIN UPDATE cache_stats SET bytes=bytes+length(CAST(NEW.account||NEW.uid||NEW.source_key AS BLOB))+96 WHERE id=1; END;
+      CREATE TRIGGER IF NOT EXISTS sync_session_pts_removed AFTER DELETE ON message_sync_session_pts BEGIN UPDATE cache_stats SET bytes=bytes-length(CAST(OLD.account||OLD.uid||OLD.source_key AS BLOB))-96 WHERE id=1; END;`)
+    this.ensureDualTrackColumns()
     this.initializeBudget()
+  }
+  private ensureDualTrackColumns(): void {
+    const existing = new Set(
+      this.db.prepare('PRAGMA table_info(message_sync_accounts)').all().map(row => String((row as Row).name)),
+    )
+    const additions: Array<[string, string]> = [
+      ['account_pts', 'INTEGER NOT NULL DEFAULT 0'],
+      ['account_pts_ready', 'INTEGER NOT NULL DEFAULT 0'],
+      ['pending_account_pts_anchor', 'INTEGER NOT NULL DEFAULT -1'],
+      ['post_anchor_diff_pending', 'INTEGER NOT NULL DEFAULT 0'],
+      ['auth_revision', 'INTEGER NOT NULL DEFAULT 0'],
+    ]
+    for (const [column, definition] of additions) {
+      if (!existing.has(column)) this.db.exec(`ALTER TABLE message_sync_accounts ADD COLUMN ${column} ${definition}`)
+    }
   }
   private initializeBudget(): void {
     // O(1) admission checks. Bootstrap once for older stores, then maintain in
@@ -67,6 +104,7 @@ export class ChatMessageSyncStore {
         COALESCE((SELECT SUM(length(CAST(checkpoint AS BLOB))+128) FROM message_sync_accounts),0)+
         COALESCE((SELECT SUM(length(CAST(scope||id||event_id||item_key AS BLOB))+192) FROM message_sync_work),0)+
         COALESCE((SELECT SUM(length(CAST(scope||source_key||position AS BLOB))+128) FROM message_sync_sessions),0)+
+        COALESCE((SELECT SUM(length(CAST(account||uid||source_key AS BLOB))+96) FROM message_sync_session_pts),0)+
         COALESCE((SELECT SUM(length(CAST(account||source_key AS BLOB))+64) FROM message_sync_acks),0),
         COALESCE((SELECT SUM(length(CAST(payload AS BLOB))) FROM contents c WHERE EXISTS(SELECT 1 FROM message_sync_work w WHERE w.scope=c.scope AND w.event_id=c.event_id)),0);`)
     this.db.exec(`CREATE TRIGGER IF NOT EXISTS sync_budget_account_added AFTER INSERT ON message_sync_accounts BEGIN UPDATE message_sync_stats SET metadata=metadata+length(CAST(NEW.checkpoint AS BLOB))+128 WHERE id=1; END;
@@ -74,6 +112,8 @@ export class ChatMessageSyncStore {
       CREATE TRIGGER IF NOT EXISTS sync_budget_ack_added AFTER INSERT ON message_sync_acks BEGIN UPDATE message_sync_stats SET metadata=metadata+length(CAST(NEW.account||NEW.source_key AS BLOB))+64 WHERE id=1; END;
       CREATE TRIGGER IF NOT EXISTS sync_budget_session_added AFTER INSERT ON message_sync_sessions BEGIN UPDATE message_sync_stats SET metadata=metadata+length(CAST(NEW.scope||NEW.source_key||NEW.position AS BLOB))+128 WHERE id=1; END;
       CREATE TRIGGER IF NOT EXISTS sync_budget_session_changed AFTER UPDATE OF position ON message_sync_sessions BEGIN UPDATE message_sync_stats SET metadata=metadata+length(CAST(NEW.position AS BLOB))-length(CAST(OLD.position AS BLOB)) WHERE id=1; END;
+      CREATE TRIGGER IF NOT EXISTS sync_budget_session_pts_added AFTER INSERT ON message_sync_session_pts BEGIN UPDATE message_sync_stats SET metadata=metadata+length(CAST(NEW.account||NEW.uid||NEW.source_key AS BLOB))+96 WHERE id=1; END;
+      CREATE TRIGGER IF NOT EXISTS sync_budget_session_pts_removed AFTER DELETE ON message_sync_session_pts BEGIN UPDATE message_sync_stats SET metadata=metadata-length(CAST(OLD.account||OLD.uid||OLD.source_key AS BLOB))-96 WHERE id=1; END;
       CREATE TRIGGER IF NOT EXISTS sync_budget_work_added AFTER INSERT ON message_sync_work BEGIN
         UPDATE message_sync_stats SET metadata=metadata+length(CAST(NEW.scope||NEW.id||NEW.event_id||NEW.item_key AS BLOB))+192,
         bodies=bodies+CASE WHEN (SELECT COUNT(*) FROM message_sync_work WHERE scope=NEW.scope AND event_id=NEW.event_id)=1 THEN COALESCE((SELECT length(CAST(payload AS BLOB)) FROM contents WHERE scope=NEW.scope AND event_id=NEW.event_id),0) ELSE 0 END WHERE id=1; END;
@@ -100,7 +140,19 @@ export class ChatMessageSyncStore {
     const progress: ArkmeMessageSyncProgress = { accountKey: account, cycle: Number(row.cycle), revision: Number(row.revision),
       phase: row.discovering ? 'discovering' : remaining.pending ? 'syncing' : 'idle', total: Number(row.total), completed: Number(row.completed),
       terminal: Number(row.terminal), pending: Number(remaining.pending), ...(Number(remaining.retry) > 0 ? { retryAtMillis: Number(remaining.retry) } : {}) }
-    return { progress, epoch: Number(row.epoch), checkpoint: String(row.checkpoint), active: row.active === 1 }
+    return {
+      progress,
+      epoch: Number(row.epoch),
+      checkpoint: String(row.checkpoint),
+      active: row.active === 1,
+      dualTrack: {
+        accountPts: Math.max(0, Number(row.account_pts ?? 0)),
+        accountPtsReady: Number(row.account_pts_ready ?? 0) === 1,
+        pendingAccountPtsAnchor: Number(row.pending_account_pts_anchor ?? -1),
+        postAnchorDiffPending: Number(row.post_anchor_diff_pending ?? 0) === 1,
+        authRevision: Math.max(0, Number(row.auth_revision ?? 0)),
+      },
+    }
   }
   command(command: ChatSyncCommand): unknown {
     if (command.action === 'read') return this.read(command.scope, command.limit, command.anchorId, command.before, command.excludeWindowRevision, command.displayBefore)
@@ -111,6 +163,60 @@ export class ChatMessageSyncStore {
       return this.prepare(`SELECT k.value AS source_key FROM json_each(?) k WHERE EXISTS (
         SELECT 1 FROM timeline_denied_sources d WHERE d.account=? AND d.source_key=k.value)`)
         .all(JSON.stringify([...new Set(command.sourceKeys)]), account).map(row => String(row.source_key))
+    }
+    if (command.action === 'directory-access') {
+      const encoded = JSON.stringify([...new Set(command.sourceKeys)])
+      this.db.exec('BEGIN DEFERRED')
+      try {
+        const restricted = this.prepare(`SELECT k.value AS source_key FROM json_each(?) k WHERE EXISTS (
+          SELECT 1 FROM timeline_denied_sources d WHERE d.account=? AND d.source_key=k.value)`)
+          .all(encoded, account).map(row => String(row.source_key))
+        const pendingRecheck = this.prepare(`SELECT k.value AS source_key FROM json_each(?) k WHERE EXISTS (
+          SELECT 1 FROM message_sync_session_pts p WHERE p.account=? AND p.source_key=k.value AND p.membership_recheck_pending=1)`)
+          .all(encoded, account).map(row => String(row.source_key))
+        this.db.exec('COMMIT')
+        return { restricted, pendingRecheck } satisfies ChatSyncDirectoryAccess
+      } catch (error) { this.db.exec('ROLLBACK'); throw error }
+    }
+    if (command.action === 'session-cursor') {
+      this.db.exec('BEGIN DEFERRED')
+      try {
+        const acct = this.prepare('SELECT auth_revision FROM message_sync_accounts WHERE account=?').get(account)
+        const authRevision = Math.max(0, Number(acct?.auth_revision ?? 0))
+        const ptsRow = this.prepare(`SELECT p.session_pts,p.session_pts_ready,p.membership_revision,p.membership_recheck_pending,s.accessible
+          FROM message_sync_session_pts p
+          LEFT JOIN message_sync_sessions s ON s.account=p.account AND s.uid=p.uid
+          WHERE p.account=? AND p.uid=?`).get(account, command.uid)
+        let cursor: ChatSyncSessionDualTrackCursor
+        if (ptsRow) {
+          const rev = Number(ptsRow.membership_revision)
+          cursor = {
+            sessionPts: Math.max(0, Number(ptsRow.session_pts)),
+            ready: Number(ptsRow.session_pts_ready) === 1,
+            membershipRevision: rev >= 0 ? rev : null,
+            membershipRecheckPending: Number(ptsRow.membership_recheck_pending) === 1,
+            accessible: ptsRow.accessible === null || ptsRow.accessible === undefined ? null : Number(ptsRow.accessible) !== 0,
+            authRevision,
+          }
+        } else {
+          const sessionRow = this.prepare('SELECT accessible FROM message_sync_sessions WHERE account=? AND uid=?').get(account, command.uid)
+          cursor = {
+            sessionPts: 0,
+            ready: false,
+            membershipRevision: null,
+            membershipRecheckPending: false,
+            accessible: sessionRow === undefined ? null : Number(sessionRow.accessible) !== 0,
+            authRevision,
+          }
+        }
+        this.db.exec('COMMIT')
+        return cursor
+      } catch (error) { this.db.exec('ROLLBACK'); throw error }
+    }
+    if (command.action === 'pending-rechecks') {
+      const limit = Math.max(1, Math.min(50, command.limit))
+      return this.prepare('SELECT uid,source_key FROM message_sync_session_pts WHERE account=? AND membership_recheck_pending=1 ORDER BY uid LIMIT ?')
+        .all(account, limit).map(row => ({ uid: String(row.uid), sourceKey: String(row.source_key) }))
     }
     if (command.action === 'ack') {
       if (!Number.isSafeInteger(command.through) || command.through < 0) return
@@ -136,7 +242,9 @@ export class ChatMessageSyncStore {
       }
       const rows: Row[] = [], quota = Math.max(1, Math.floor(Math.min(400, command.limit) / Math.max(1, sessions.length)))
       const pending = this.prepare(`SELECT w.*,s.kind,s.membership FROM message_sync_work w JOIN message_sync_sessions s ON s.account=w.account AND s.uid=w.uid
-        WHERE w.account=? AND w.uid=? AND w.pending=1 AND w.retry_at<=? AND s.accessible=1 ORDER BY w.sequence LIMIT ?`)
+        WHERE w.account=? AND w.uid=? AND w.pending=1 AND w.retry_at<=? AND s.accessible=1
+        AND NOT EXISTS (SELECT 1 FROM message_sync_session_pts p WHERE p.account=w.account AND p.uid=w.uid AND p.membership_recheck_pending=1)
+        ORDER BY w.sequence LIMIT ?`)
       for (const session of sessions) rows.push(...pending.all(account, String(session.uid), command.now, quota))
       if (command.uid === undefined && sessions.length) this.prepare('UPDATE message_sync_accounts SET dispatch_uid=? WHERE account=?').run(String(sessions.at(-1)!.uid), account)
       const bySession = new Map<string, { uid: string; kind: number; membership: number; work: ChatSyncWork[] }>()
@@ -171,6 +279,8 @@ export class ChatMessageSyncStore {
     const projections: ChatSyncProjection[] = []
     const unreadPreviews: ChatSyncUnreadPreview[] = []
     const committedGroupBodies: Record<string, string[]> = Object.create(null)
+    let accountDiffEffects: ChatSyncAccountDiffSideEffects | undefined
+    let sessionDiffOutcome: { enqueuedCount: number; accessRevoked: boolean } | undefined
     this.db.exec('BEGIN IMMEDIATE')
     try {
       if (command.action === 'begin') {
@@ -196,7 +306,31 @@ export class ChatMessageSyncStore {
             const projection = this.applySession(command, session, row, unreadPreviews, committedGroupBodies)
             if (projection.reset || projection.changes.length) projections.push(projection)
           }
-          if (command.action === 'manifest') this.prepare('UPDATE message_sync_accounts SET checkpoint=? WHERE account=?').run(command.page.checkpoint, account)
+          if (command.action === 'manifest') {
+            this.prepare('UPDATE message_sync_accounts SET checkpoint=? WHERE account=?').run(command.page.checkpoint, account)
+            if (!command.page.hasMore && !command.page.retry && Number(row.pending_account_pts_anchor ?? -1) >= 0) {
+              this.prepare(`UPDATE message_sync_accounts
+                SET account_pts=pending_account_pts_anchor,account_pts_ready=1,pending_account_pts_anchor=-1,post_anchor_diff_pending=1
+                WHERE account=?`).run(account)
+            }
+          }
+        } else if (command.action === 'stage-account-anchor') {
+          if (!Number.isSafeInteger(command.anchorHead) || command.anchorHead < 0) throw new Error('Invalid message sync number')
+          if (command.rebuildBaseline) {
+            this.prepare(`UPDATE message_sync_accounts
+              SET checkpoint='',active=1,discovering=1,account_pts=0,account_pts_ready=0,pending_account_pts_anchor=?,post_anchor_diff_pending=0
+              WHERE account=?`).run(command.anchorHead, account)
+          } else {
+            this.prepare(`UPDATE message_sync_accounts
+              SET account_pts=?,account_pts_ready=1,pending_account_pts_anchor=-1,post_anchor_diff_pending=0
+              WHERE account=?`).run(command.anchorHead, account)
+          }
+        } else if (command.action === 'commit-account-diff') {
+          accountDiffEffects = this.applyAccountDiff(command, row, projections)
+        } else if (command.action === 'commit-session-diff') {
+          sessionDiffOutcome = this.applySessionDiff(command, row, projections)
+        } else if (command.action === 'commit-session-anchor') {
+          this.applySessionAnchor(command, row, projections)
         } else if (command.action === 'freeze') {
           const counts = this.prepare('SELECT COALESCE(SUM(counted),0) AS total,COALESCE(SUM(counted*done),0) AS completed,COALESCE(SUM(CASE WHEN state IN (\'removed\',\'restricted\') THEN counted*done ELSE 0 END),0) AS terminal FROM message_sync_work WHERE account=? AND cycle=?').get(account, Number(row.cycle))!
           this.prepare('UPDATE message_sync_accounts SET discovering=0,total=?,completed=?,terminal=? WHERE account=?').run(Number(counts.total), Number(counts.completed), Number(counts.terminal), account)
@@ -210,9 +344,265 @@ export class ChatMessageSyncStore {
       const result = this.status(account)
       this.db.exec('COMMIT')
       return { ...result, ...(projections.length ? { projections } : {}), ...(unreadPreviews.length ? { unreadPreviews } : {}),
-        ...(Object.keys(committedGroupBodies).length ? { committedGroupBodies } : {}) }
+        ...(Object.keys(committedGroupBodies).length ? { committedGroupBodies } : {}),
+        ...(accountDiffEffects ? { accountDiffEffects } : {}),
+        ...(sessionDiffOutcome ? { sessionDiffOutcome } : {}) }
     } catch (error) { this.db.exec('ROLLBACK'); throw error }
   }
+  private applyAccountDiff(
+    command: Extract<ChatSyncCommand, { action: 'commit-account-diff' }>,
+    accountRow: Row,
+    projections: ChatSyncProjection[],
+  ): ChatSyncAccountDiffSideEffects {
+    const { account, page, resolved, workIds, ticket } = command
+    if (page.resetRequired) throw new Error('Invalid message sync account-diff commit')
+    const currentPts = Math.max(0, Number(accountRow.account_pts ?? 0))
+    const currentReady = Number(accountRow.account_pts_ready ?? 0) === 1
+    if (currentPts !== command.expectedAccountPts || currentReady !== command.expectedAccountPtsReady) {
+      throw new Error('message-sync-stale')
+    }
+    const defaultPosition = JSON.stringify({ cursor: 0, membership_version: 0, initialized: false })
+    const refreshSessionUids = new Set<string>()
+    const preferenceChangedSessions = new Set<string>()
+    const membershipChangedSessions = new Set<string>()
+    const bySource = new Map<string, ChatSyncProjection>()
+    const projectionFor = (sourceKey: string): ChatSyncProjection => {
+      let existing = bySource.get(sourceKey)
+      if (!existing) {
+        existing = { sourceKey, changes: [] }
+        bySource.set(sourceKey, existing)
+      }
+      return existing
+    }
+    let authorizationChanged = false
+    let enqueuedBodyCount = 0
+    const cycle = Number(accountRow.cycle)
+
+    const enqueueLiveBody = (uid: string, relUid: string, sequence: number): void => {
+      if (!relUid) return
+      const sessionMeta = resolved[uid]
+      const identity = workIds[`${uid}:${relUid}`]
+      if (!sessionMeta || !identity) throw new Error('message-sync-identity-missing')
+      const existingSession = this.prepare('SELECT accessible FROM message_sync_sessions WHERE account=? AND uid=?').get(account, uid)
+      if (existingSession && Number(existingSession.accessible) === 0) return
+      this.prepare(`INSERT OR IGNORE INTO message_sync_sessions(account,uid,scope,source_key,kind,membership,position,accessible)
+        VALUES (?,?,?,?,0,-1,?,1)`).run(account, uid, sessionMeta.scope, sessionMeta.sourceKey, defaultPosition)
+      // Preserve session-level CAS: never write account_pts into work.revision.
+      this.prepare(`INSERT INTO message_sync_work(
+        account,uid,id,scope,event_id,item_key,revision,version,stored_revision,stored_version,state,sequence,unread,cycle,counted,done,pending,attempts,retry_at
+      ) VALUES (?,?,?,?,?,?,0,0,-1,-1,'pending',?,1,?,1,0,1,0,0)
+      ON CONFLICT(account,uid,id) DO UPDATE SET
+        sequence=max(sequence,excluded.sequence),state='pending',cycle=excluded.cycle,counted=1,done=0,pending=1,attempts=0,retry_at=0`)
+        .run(account, uid, relUid, sessionMeta.scope, identity.eventId, identity.itemKey, sequence, cycle)
+      enqueuedBodyCount++
+    }
+
+    for (const change of page.changes) {
+      const uid = change.chatSessionUid
+      const sessionMeta = resolved[uid]
+      switch (change.opType) {
+        case 'direct_message':
+        case 'mention':
+          enqueueLiveBody(uid, change.relationUid, change.sequence)
+          refreshSessionUids.add(uid)
+          break
+        case 'personal_deletion': {
+          const action = change.action ?? 'delete'
+          refreshSessionUids.add(uid)
+          if (action === 'restore') {
+            enqueueLiveBody(uid, change.relationUid, change.sequence)
+            break
+          }
+          if (change.relationUid && sessionMeta) {
+            const identity = workIds[`${uid}:${change.relationUid}`]
+            if (identity) {
+              const exists = this.prepare('SELECT ticket FROM contents WHERE scope=? AND event_id=?').get(sessionMeta.scope, identity.eventId)
+              if (exists && Number(exists.ticket) > ticket) throw new Error('message-sync-stale')
+              this.prepare('DELETE FROM entries WHERE scope=? AND event_id=?').run(sessionMeta.scope, identity.eventId)
+              this.prepare('DELETE FROM contents WHERE scope=? AND event_id=?').run(sessionMeta.scope, identity.eventId)
+              this.prepare('INSERT OR REPLACE INTO scopes VALUES (?,?)').run(sessionMeta.scope, ticket)
+              if (action === 'purge') {
+                this.prepare('DELETE FROM message_sync_work WHERE account=? AND uid=? AND id=?').run(account, uid, change.relationUid)
+              } else {
+                this.prepare("UPDATE message_sync_work SET state='removed',pending=0,done=counted,retry_at=0,attempts=0 WHERE account=? AND uid=? AND id=?").run(account, uid, change.relationUid)
+              }
+              projectionFor(sessionMeta.sourceKey).changes.push({ itemKey: identity.itemKey, revision: change.revision, version: 0 })
+            }
+          }
+          break
+        }
+        case 'read_cursor':
+          refreshSessionUids.add(uid)
+          break
+        case 'session_preference':
+          refreshSessionUids.add(uid)
+          preferenceChangedSessions.add(uid)
+          break
+        case 'membership_change': {
+          if (!sessionMeta) throw new Error('message-sync-scope-missing')
+          authorizationChanged = true
+          membershipChangedSessions.add(uid)
+          refreshSessionUids.add(uid)
+          this.prepare(`INSERT INTO message_sync_session_pts(
+            account,uid,source_key,session_pts,session_pts_ready,membership_revision,membership_recheck_pending
+          ) VALUES (?,?,?,0,0,-1,1)
+          ON CONFLICT(account,uid) DO UPDATE SET
+            source_key=excluded.source_key,session_pts=0,session_pts_ready=0,membership_revision=-1,membership_recheck_pending=1`)
+            .run(account, uid, sessionMeta.sourceKey)
+          projectionFor(sessionMeta.sourceKey).reset = 'recheck'
+          break
+        }
+      }
+    }
+
+    const nextPts = currentReady ? Math.max(currentPts, page.nextAccountPts) : page.nextAccountPts
+    const authDelta = authorizationChanged ? 1 : 0
+    this.prepare(`UPDATE message_sync_accounts
+      SET account_pts=?,account_pts_ready=1,pending_account_pts_anchor=-1,post_anchor_diff_pending=?,auth_revision=auth_revision+?
+      WHERE account=?`).run(nextPts, page.hasMore ? 1 : 0, authDelta, account)
+    if (!accountRow.discovering && enqueuedBodyCount > 0) {
+      const counts = this.prepare("SELECT COALESCE(SUM(counted),0) AS total,COALESCE(SUM(counted*done),0) AS completed,COALESCE(SUM(CASE WHEN state IN ('removed','restricted') THEN counted*done ELSE 0 END),0) AS terminal FROM message_sync_work WHERE account=? AND cycle=?").get(account, cycle)!
+      this.prepare('UPDATE message_sync_accounts SET total=?,completed=?,terminal=? WHERE account=?').run(Number(counts.total), Number(counts.completed), Number(counts.terminal), account)
+    }
+    if (Number(this.prepare('SELECT COUNT(*) AS n FROM message_sync_work').get()!.n) > MAX_WORK
+      || Number(this.prepare('SELECT COUNT(*) AS n FROM message_sync_sessions').get()!.n) > MAX_SESSIONS
+      || Number(this.prepare('SELECT COUNT(*) AS n FROM message_sync_session_pts').get()!.n) > MAX_SESSIONS) {
+      throw new Error('message-sync-capacity')
+    }
+    for (const projection of bySource.values()) {
+      if (projection.reset || projection.changes.length) projections.push(projection)
+    }
+    return {
+      refreshSessionUids: [...refreshSessionUids],
+      preferenceChangedSessions: [...preferenceChangedSessions],
+      membershipChangedSessions: [...membershipChangedSessions],
+      enqueuedBodyCount,
+    }
+  }
+
+  private applySessionDiff(
+    command: Extract<ChatSyncCommand, { action: 'commit-session-diff' }>,
+    accountRow: Row,
+    projections: ChatSyncProjection[],
+  ): { enqueuedCount: number; accessRevoked: boolean } {
+    const { account, expectedCursor, page, scope, sourceKey, workIds, ticket } = command
+    if (page.resetRequired) throw new Error('Invalid message sync session-diff commit')
+    const currentAuthRev = Math.max(0, Number(accountRow.auth_revision ?? 0))
+    if (currentAuthRev !== expectedCursor.authRevision) throw new Error('message-sync-stale')
+    const ptsRow = this.prepare('SELECT session_pts,session_pts_ready,membership_revision,membership_recheck_pending FROM message_sync_session_pts WHERE account=? AND uid=?').get(account, page.chatSessionUid)
+    const currentPts = ptsRow ? Math.max(0, Number(ptsRow.session_pts)) : 0
+    const currentReady = ptsRow ? Number(ptsRow.session_pts_ready) === 1 : false
+    const currentRevRaw = ptsRow ? Number(ptsRow.membership_revision) : -1
+    const currentRev = currentRevRaw >= 0 ? currentRevRaw : null
+    if (currentPts !== expectedCursor.sessionPts || currentReady !== expectedCursor.ready || currentRev !== expectedCursor.membershipRevision) {
+      throw new Error('message-sync-stale')
+    }
+    const fence = Math.max(Number(this.prepare('SELECT fence FROM scopes WHERE scope=?').get(scope)?.fence ?? 0),
+      Number(this.prepare('SELECT fence FROM cache_recovery WHERE id=1').get()!.fence))
+    if (ticket < fence) throw new Error('message-sync-stale')
+    const oldSession = this.prepare('SELECT kind,membership,accessible FROM message_sync_sessions WHERE account=? AND uid=?').get(account, page.chatSessionUid)
+    const defaultPosition = JSON.stringify({ cursor: 0, membership_version: 0, initialized: false })
+
+    if (!page.accessible) {
+      if (this.hasNewerGrant(scope, ticket)) throw new Error('message-sync-stale')
+      this.prepare('DELETE FROM entries WHERE scope=?').run(scope)
+      this.prepare('DELETE FROM pages WHERE scope=?').run(scope)
+      this.prepare('DELETE FROM contents WHERE scope=?').run(scope)
+      this.prepare('INSERT OR REPLACE INTO scopes VALUES (?,?)').run(scope, ticket)
+      this.prepare(`INSERT INTO message_sync_sessions(account,uid,scope,source_key,kind,membership,position,accessible)
+        VALUES (?,?,?,?,?,-1,?,0)
+        ON CONFLICT(account,uid) DO UPDATE SET kind=CASE WHEN excluded.kind>0 THEN excluded.kind ELSE kind END,accessible=0`)
+        .run(account, page.chatSessionUid, scope, sourceKey, page.sessionKind, defaultPosition)
+      this.prepare(`INSERT INTO message_sync_session_pts(account,uid,source_key,session_pts,session_pts_ready,membership_revision,membership_recheck_pending)
+        VALUES (?,?,?,0,0,-1,0)
+        ON CONFLICT(account,uid) DO UPDATE SET source_key=excluded.source_key,session_pts=0,session_pts_ready=0,membership_revision=-1,membership_recheck_pending=0`)
+        .run(account, page.chatSessionUid, sourceKey)
+      this.recordDenial(scope, account, sourceKey)
+      this.restrictSession(account, page.chatSessionUid, accountRow)
+      if (!oldSession || Number(oldSession.accessible) !== 0) {
+        this.prepare('UPDATE message_sync_accounts SET auth_revision=auth_revision+1 WHERE account=?').run(account)
+      }
+      projections.push({ sourceKey, reset: 'restricted', changes: [] })
+      return { enqueuedCount: 0, accessRevoked: true }
+    }
+
+    const wasRecheck = Number(ptsRow?.membership_recheck_pending ?? 0) === 1
+    const restored = this.confirmAccess(scope, ticket, true)
+    if (wasRecheck || restored || (oldSession !== undefined && Number(oldSession.accessible) === 0)) {
+      projections.push({ sourceKey, reset: 'accessible', changes: [] })
+    }
+    this.prepare(`INSERT INTO message_sync_sessions(account,uid,scope,source_key,kind,membership,position,accessible)
+      VALUES (?,?,?,?,?,-1,?,1)
+      ON CONFLICT(account,uid) DO UPDATE SET kind=CASE WHEN excluded.kind>0 THEN excluded.kind ELSE kind END,accessible=1`)
+      .run(account, page.chatSessionUid, scope, sourceKey, page.sessionKind, defaultPosition)
+
+    const cycle = Number(accountRow.cycle)
+    let enqueuedCount = 0
+    for (const change of page.changes) {
+      const old = this.prepare('SELECT revision,pending,stored_version FROM message_sync_work WHERE account=? AND uid=? AND id=?').get(account, page.chatSessionUid, change.relationUid)
+      if (old && Number(old.revision) >= change.revision && Number(old.pending) === 0 && Number(old.stored_version) >= 0) continue
+      const identity = workIds[`${page.chatSessionUid}:${change.relationUid}`]
+      if (!identity) throw new Error('message-sync-identity-missing')
+      // Preserve existing record_version; session-diff intentionally omits record_version.
+      this.prepare(`INSERT INTO message_sync_work(
+        account,uid,id,scope,event_id,item_key,revision,version,stored_revision,stored_version,state,sequence,unread,cycle,counted,done,pending,attempts,retry_at
+      ) VALUES (?,?,?,?,?,?,?,0,-1,-1,'pending',?,1,?,1,0,1,0,0)
+      ON CONFLICT(account,uid,id) DO UPDATE SET
+        revision=max(revision,excluded.revision),sequence=max(sequence,excluded.sequence),state='pending',cycle=excluded.cycle,counted=1,done=0,pending=1,attempts=0,retry_at=0`)
+        .run(account, page.chatSessionUid, change.relationUid, scope, identity.eventId, identity.itemKey, change.revision, change.sequence, cycle)
+      enqueuedCount++
+    }
+
+    const nextPts = currentReady ? Math.max(currentPts, page.nextSessionPts) : page.nextSessionPts
+    this.prepare(`INSERT INTO message_sync_session_pts(account,uid,source_key,session_pts,session_pts_ready,membership_revision,membership_recheck_pending)
+      VALUES (?,?,?,?,1,?,0)
+      ON CONFLICT(account,uid) DO UPDATE SET
+        source_key=excluded.source_key,session_pts=excluded.session_pts,session_pts_ready=1,membership_revision=excluded.membership_revision,membership_recheck_pending=0`)
+      .run(account, page.chatSessionUid, sourceKey, nextPts, page.membershipRevision)
+    if (!accountRow.discovering && enqueuedCount > 0) {
+      const counts = this.prepare("SELECT COALESCE(SUM(counted),0) AS total,COALESCE(SUM(counted*done),0) AS completed,COALESCE(SUM(CASE WHEN state IN ('removed','restricted') THEN counted*done ELSE 0 END),0) AS terminal FROM message_sync_work WHERE account=? AND cycle=?").get(account, cycle)!
+      this.prepare('UPDATE message_sync_accounts SET total=?,completed=?,terminal=? WHERE account=?').run(Number(counts.total), Number(counts.completed), Number(counts.terminal), account)
+    }
+    if (Number(this.prepare('SELECT COUNT(*) AS n FROM message_sync_work').get()!.n) > MAX_WORK
+      || Number(this.prepare('SELECT COUNT(*) AS n FROM message_sync_sessions').get()!.n) > MAX_SESSIONS
+      || Number(this.prepare('SELECT COUNT(*) AS n FROM message_sync_session_pts').get()!.n) > MAX_SESSIONS) {
+      throw new Error('message-sync-capacity')
+    }
+    return { enqueuedCount, accessRevoked: false }
+  }
+
+  private applySessionAnchor(
+    command: Extract<ChatSyncCommand, { action: 'commit-session-anchor' }>,
+    accountRow: Row,
+    projections: ChatSyncProjection[],
+  ): void {
+    const { account, uid, scope, sourceKey, sessionKind, headSessionPts, membershipRevision, expectedSessionPts, expectedMembershipRevision, expectedAuthRevision, clearRecheck, ticket } = command
+    const currentAuthRev = Math.max(0, Number(accountRow.auth_revision ?? 0))
+    if (currentAuthRev !== expectedAuthRevision) throw new Error('message-sync-stale')
+    const session = this.prepare('SELECT accessible FROM message_sync_sessions WHERE account=? AND uid=?').get(account, uid)
+    if (session && Number(session.accessible) === 0) throw new Error('message-sync-stale')
+    const ptsRow = this.prepare('SELECT session_pts,membership_revision,membership_recheck_pending FROM message_sync_session_pts WHERE account=? AND uid=?').get(account, uid)
+    const currentPts = ptsRow ? Math.max(0, Number(ptsRow.session_pts)) : 0
+    const currentRevRaw = ptsRow ? Number(ptsRow.membership_revision) : -1
+    const currentRev = currentRevRaw >= 0 ? currentRevRaw : null
+    const pendingRecheck = Number(ptsRow?.membership_recheck_pending ?? 0) === 1
+    if ((!clearRecheck && pendingRecheck) || currentPts !== expectedSessionPts || currentRev !== expectedMembershipRevision) {
+      throw new Error('message-sync-stale')
+    }
+    const defaultPosition = JSON.stringify({ cursor: 0, membership_version: 0, initialized: false })
+    this.prepare(`INSERT INTO message_sync_sessions(account,uid,scope,source_key,kind,membership,position,accessible)
+      VALUES (?,?,?,?,?,-1,?,1)
+      ON CONFLICT(account,uid) DO UPDATE SET kind=CASE WHEN excluded.kind>0 THEN excluded.kind ELSE kind END,accessible=1`)
+      .run(account, uid, scope, sourceKey, sessionKind, defaultPosition)
+    this.prepare(`INSERT INTO message_sync_session_pts(account,uid,source_key,session_pts,session_pts_ready,membership_revision,membership_recheck_pending)
+      VALUES (?,?,?,?,1,?,0)
+      ON CONFLICT(account,uid) DO UPDATE SET
+        source_key=excluded.source_key,session_pts=excluded.session_pts,session_pts_ready=1,membership_revision=excluded.membership_revision,membership_recheck_pending=0`)
+      .run(account, uid, sourceKey, headSessionPts, membershipRevision)
+    const restored = this.confirmAccess(scope, ticket, true)
+    if (pendingRecheck || restored) projections.push({ sourceKey, reset: 'accessible', changes: [] })
+  }
+
   private applySession(command: Extract<ChatSyncCommand, { action: 'manifest' | 'commit' }>, session: ChatSyncSession, accountRow: Row, unreadPreviews: ChatSyncUnreadPreview[], committedGroupBodies: Record<string, string[]>): ChatSyncProjection {
     const { account, ticket, now } = command
     const scope = session.scope!, sourceKey = session.sourceKey!
@@ -222,12 +612,13 @@ export class ChatMessageSyncStore {
     const fence = Math.max(Number(this.prepare('SELECT fence FROM scopes WHERE scope=?').get(scope)?.fence ?? 0),
       Number(this.prepare('SELECT fence FROM cache_recovery WHERE id=1').get()!.fence))
     if (ticket < fence) throw new Error('message-sync-stale')
+    const dualTrackPlaceholder = oldSession !== undefined && Number(oldSession.membership) < 0
     if (command.action === 'commit' && (!oldSession || oldSession.accessible === 0 && session.accessible)) throw new Error('message-sync-membership-changed')
-    if (command.action === 'commit' && oldSession?.membership !== session.membership) session = { ...session, accessible: false, work: [] }
+    if (command.action === 'commit' && !dualTrackPlaceholder && oldSession?.membership !== session.membership) session = { ...session, accessible: false, work: [] }
     if (!session.accessible && this.hasNewerGrant(scope, ticket)) throw new Error('message-sync-stale')
     const projection: ChatSyncProjection = { sourceKey, changes: [] }
     if (!session.accessible && (oldSession?.accessible !== 0 || this.prepare('SELECT 1 FROM pages WHERE scope=? LIMIT 1').get(scope))) projection.reset = 'restricted'
-    else if (session.accessible && oldSession && (oldSession.accessible === 0 || oldSession.membership !== session.membership)) projection.reset = 'accessible'
+    else if (session.accessible && oldSession && (oldSession.accessible === 0 || !dualTrackPlaceholder && oldSession.membership !== session.membership)) projection.reset = 'accessible'
     if (projection.reset) {
       // Denial already cleared every old window. A foreground rejoin can commit
       // new structured events before this manifest catches up to the new membership.
@@ -241,7 +632,7 @@ export class ChatMessageSyncStore {
       this.prepare('INSERT OR REPLACE INTO scopes VALUES (?,?)').run(scope, ticket)
       this.prepare('UPDATE message_sync_work SET stored_revision=-1,stored_version=-1,pending=1 WHERE account=? AND uid=?').run(account, session.uid)
     }
-    if (command.action === 'manifest') {
+    if (command.action === 'manifest' || command.action === 'commit' && dualTrackPlaceholder && session.accessible) {
       this.prepare(`INSERT INTO message_sync_sessions VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(account,uid) DO UPDATE SET
         kind=excluded.kind,membership=excluded.membership,position=excluded.position,accessible=excluded.accessible`).run(account, session.uid, scope, sourceKey, session.kind, session.membership, JSON.stringify(session.position), session.accessible ? 1 : 0)
     }
@@ -358,8 +749,10 @@ export class ChatMessageSyncStore {
   }
   private read(scope: string, limit: number, anchorId?: string, before?: number, excludeWindowRevision?: number, displayBefore?: true | ChatSyncDisplayEdge): ChatSyncLocalPage | undefined {
     limit = Math.max(1, Math.min(100, limit))
-    const session = this.prepare('SELECT accessible FROM message_sync_sessions WHERE scope=?').get(scope)
+    const session = this.prepare('SELECT account,uid,accessible FROM message_sync_sessions WHERE scope=?').get(scope)
     if (!session?.accessible) return undefined
+    const recheck = this.prepare('SELECT membership_recheck_pending FROM message_sync_session_pts WHERE account=? AND uid=?').get(String(session.account), String(session.uid))
+    if (Number(recheck?.membership_recheck_pending ?? 0) === 1) return undefined
     const order = bodyDisplayKey('c.')
     let anchor: Row | undefined
     if (anchorId) {
