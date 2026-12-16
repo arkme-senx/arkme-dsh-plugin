@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -1473,5 +1473,340 @@ it('retires both conversation A and B across restart even if a partial legacy jo
   } finally {
     host3.owner.dispose()
     host3.store.close()
+  }
+})
+
+it('never leaves a clean sentinel when queue overflow escalates retirement to invalidateAll while a late write finishes, and keeps synced native bodies readable across restart (R6-001)', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'arkme timeline overflow-clean '))
+  const cleanSentinelPath = join(directory, 'timeline-projections-clean')
+  const scope = JSON.stringify(['test', 1, 'chat'])
+  const worldCard = {
+    event_id: 'world-overflow',
+    kind: 'world_public',
+    source: 'world_public',
+    occurred_at: 150,
+    order_tie: 'world-overflow',
+    content_status: 'available',
+    payload: { record_uid: 'rec-overflow', nick_name: '好友' },
+  }
+  const makeHost = (initialRejectMutations: boolean) => {
+    let rejectMutations = initialRejectMutations
+    let pauseNextWrite: ReturnType<typeof Promise.withResolvers<void>> | undefined
+    const store = new UnifiedTimelineCache(directory)
+    const post = vi.fn(async () => response())
+    const commands: string[] = []
+    const port: TimelineCachePort = {
+      isClosed: false,
+      async call<T>(command: TimelineCacheCommand): Promise<T> {
+        commands.push(command.kind)
+        if (rejectMutations && ['retire-windows', 'retire-all-windows', 'invalidate-all', 'invalidate', 'invalidate-source'].includes(command.kind)) {
+          throw new Error('worker rejected mutation')
+        }
+        let result: unknown
+        switch (command.kind) {
+          case 'sync': result = store.sync(command.command); break
+          case 'reserve': result = store.reserve(); break
+          case 'invalidate-all': store.invalidateAll(); break
+          case 'retire-all-windows': store.retireAllWindows(); break
+          case 'deny-scope': result = store.denyScope(command.scope, command.ticket, command.identity); break
+          case 'retire-windows': store.retireWindows(command.scope, command.ticket, command.generation); break
+          case 'confirm-access': result = store.confirmAccess(command.scope, command.ticket); break
+          case 'read': result = store.read(command.scope, command.request, command.anchorId, command.latest); break
+          case 'write': {
+            const access = { restored: false }
+            const accepted = store.write(command.scope, command.request, command.page, command.options, access)
+            const page = accepted && command.readBack ? store.read(command.scope, command.request) : undefined
+            if (pauseNextWrite) {
+              const gate = pauseNextWrite
+              pauseNextWrite = undefined
+              await gate.promise
+            }
+            result = access.restored && command.readBack ? { restoredAccess: true, page } : accepted && command.readBack ? page : accepted
+            break
+          }
+          case 'invalidate': store.invalidate(command.scope, command.timelineItemKey, command.terminal, command.refreshOnly); break
+          case 'invalidate-source': store.invalidateSource(command.sourceKey, command.timelineItemKey, command.terminal, command.refreshOnly); break
+        }
+        return result as T
+      },
+      close() {},
+    }
+    const owner = new UnifiedChatTimelineService(
+      { config: { environment: 'test', fileStateDirectory: directory }, stateStore: { uniqueCode: async () => 'secret' },
+        requireSession: async () => ({ userId: 1 }), authenticatedChatPost: post } as never,
+      { openSourceRef: async () => ({ kind: 'private_chat', ownerRef: 'chat' }), sourceItem: async () => ({ sourceRef: 'ref', sourceKey: 'source-key', kind: 'private_chat' }),
+        chatTimelineItemKey: async (_user: number, _chat: string, relation: string) => relation } as never,
+      { projectChatTimelineItems: async () => [] } as never, {} as never, () => port,
+    )
+    return {
+      owner,
+      store,
+      post,
+      commands,
+      setRejectMutations: (value: boolean) => { rejectMutations = value },
+      pauseNextWrite: () => {
+        pauseNextWrite = Promise.withResolvers<void>()
+        return pauseNextWrite
+      },
+    }
+  }
+  cleanup.push(() => rmSync(directory, { recursive: true, force: true }))
+
+  // 1. Host 1 commits synced native bodies + old projection, then starts a write that completes late AFTER queue overflow triggers invalidateAll.
+  const host1 = makeHost(false)
+  let oldCursor = ''
+  try {
+    await commitPinnedMessages(host1.owner, 2, 1, [100, 200])
+    host1.post.mockResolvedValueOnce(response('old-overflow', {
+      timeline_items: [
+        { event_id: 'ev-overflow-old', kind: 'wechat_import', source: 'wechat_import', occurred_at: 120, order_tie: 'ev-overflow-old', content_status: 'available', payload: { text_content: 'old-overflow' } },
+        worldCard,
+      ],
+      newer_has_more: false,
+      newer_cursor: 'cur-overflow-old',
+      window_token: 'win-overflow-1',
+    }))
+    const initial = await host1.owner.read('ref')
+    oldCursor = initial.unified!.newerCursor!
+    // While running, no static '1' clean sentinel may exist on disk.
+    expect(existsSync(cleanSentinelPath)).toBe(false)
+
+    // Launch a second read whose write commit pauses right before returning its receipt.
+    const lateWriteGate = host1.pauseNextWrite()
+    host1.post.mockResolvedValueOnce(response('late-write', {
+      timeline_items: [
+        { event_id: 'ev-late-write', kind: 'wechat_import', source: 'wechat_import', occurred_at: 130, order_tie: 'ev-late-write', content_status: 'available', payload: { text_content: 'late-write' } },
+        worldCard,
+      ],
+      newer_has_more: false,
+      newer_cursor: 'cur-late-write',
+      window_token: 'win-late-write',
+    }))
+    const lateRead = host1.owner.read('ref', { mode: 'around', itemUid: '1', recordOwnerUserId: 2 })
+    await vi.waitFor(() => expect(host1.commands.filter(c => c === 'write')).toHaveLength(2))
+
+    // Reject worker mutations, enqueue 2002 retirement, then overflow pendingInvalidations (>=512) so retirement escalates to invalidateAll + epoch++.
+    host1.setRejectMutations(true)
+    host1.post.mockRejectedValueOnce(new ArkmeUpstreamResponseError('arkme-code-2002', 'window invalid', false, 400, { reason: 'chat_timeline_window_invalid' }))
+    await expect(host1.owner.read('ref', { mode: 'newer', cursor: oldCursor })).rejects.toMatchObject({ code: 'chat-timeline-window-invalid' })
+    for (let i = 0; i < 515; i += 1) {
+      await host1.owner.invalidate(`other-source-${i}`, `item-${i}`)
+    }
+
+    // Release the late write receipt while invalidateAll is still unconfirmed -> MUST reject as stale AND MUST NOT create clean sentinel!
+    lateWriteGate.resolve()
+    await expect(lateRead).rejects.toMatchObject({ code: 'chat-timeline-stale' })
+    expect(existsSync(cleanSentinelPath)).toBe(false)
+  } finally {
+    host1.owner.dispose()
+    host1.store.close()
+  }
+  // dispose() with unconfirmed invalidateAll MUST NOT write clean sentinel either.
+  expect(existsSync(cleanSentinelPath)).toBe(false)
+
+  // Confirm stale projection is still physically on disk before restart.
+  const inspectOnDisk = new UnifiedTimelineCache(directory)
+  try { expect(inspectOnDisk.read(scope, '', undefined, true)?.cache?.stale).toBe(false) }
+  finally { inspectOnDisk.close() }
+
+  // 2. Host 2 restarts while worker still rejects retire-all-windows: old projections & cursors remain blocked while native bodies stay readable!
+  const host2 = makeHost(true)
+  try {
+    await expect(host2.owner.read('ref', { mode: 'newer', cursor: oldCursor, cacheOnly: true })).rejects.toMatchObject({ code: 'chat-timeline-cache-miss' })
+    const offlineBodies = await host2.owner.read('ref', { cacheOnly: true })
+    expect(offlineBodies.unified?.events.some(e => e.kind === 'world-public')).toBe(false)
+    expect(offlineBodies.unified?.newerCursor).toBeUndefined()
+    expect(offlineBodies.items.map(i => i.itemUid)).toEqual(['1', '2'])
+  } finally {
+    host2.owner.dispose()
+    host2.store.close()
+  }
+
+  // 3. Host 3 restarts with healthy worker: retires stale projections, preserves native bodies, commits fresh window, and writes clean sentinel on dispose.
+  const host3 = makeHost(false)
+  try {
+    const offlineBodies = await host3.owner.read('ref', { cacheOnly: true })
+    expect(offlineBodies.unified?.events.some(e => e.kind === 'world-public')).toBe(false)
+    expect(offlineBodies.items.map(i => i.itemUid)).toEqual(['1', '2'])
+    host3.post.mockResolvedValueOnce(response('fresh-after-overflow', { newer_cursor: 'cur-fresh', window_token: 'win-fresh' }))
+    await host3.owner.read('ref')
+  } finally {
+    host3.owner.dispose()
+    host3.store.close()
+  }
+  expect(existsSync(cleanSentinelPath)).toBe(true)
+
+  // 4. Host 4 restarts cleanly: consumes sentinel on startup and serves fresh projection directly without retire-all-windows.
+  const host4 = makeHost(false)
+  try {
+    expect(existsSync(cleanSentinelPath)).toBe(false)
+    const cached = await host4.owner.read('ref', { cacheOnly: true })
+    expect(host4.commands).not.toContain('retire-all-windows')
+    expect(cached.unified?.events.some(e => e.source === 'wechat_import')).toBe(true)
+  } finally {
+    host4.owner.dispose()
+    host4.store.close()
+  }
+})
+
+it('conservatively revalidates projections across restart when sentinel cannot be cleared on read-only storage and worker rejects retirement, while keeping native bodies readable (R6-001)', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'arkme timeline ro-sentinel '))
+  const cleanSentinelPath = join(directory, 'timeline-projections-clean')
+  const scope = JSON.stringify(['test', 1, 'chat'])
+  const worldCard = {
+    event_id: 'world-ro',
+    kind: 'world_public',
+    source: 'world_public',
+    occurred_at: 150,
+    order_tie: 'world-ro',
+    content_status: 'available',
+    payload: { record_uid: 'rec-ro', nick_name: '好友' },
+  }
+  const timelineDir = join(directory, 'timeline')
+  const restoreWritable = () => {
+    try { chmodSync(directory, 0o700) } catch { /* ignore */ }
+    try { if (existsSync(timelineDir)) chmodSync(timelineDir, 0o700) } catch { /* ignore */ }
+    try { if (existsSync(cleanSentinelPath)) chmodSync(cleanSentinelPath, 0o600) } catch { /* ignore */ }
+  }
+  cleanup.push(() => { restoreWritable(); rmSync(directory, { recursive: true, force: true }) })
+
+  const makeHost = (initialRejectRetire: boolean, blockReserveFor2002 = false) => {
+    let rejectRetire = initialRejectRetire
+    let reserveGate: ReturnType<typeof Promise.withResolvers<void>> | undefined
+    const store = new UnifiedTimelineCache(timelineDir)
+    const post = vi.fn(async () => response())
+    const port: TimelineCachePort = {
+      isClosed: false,
+      async call<T>(command: TimelineCacheCommand): Promise<T> {
+        if (rejectRetire && (command.kind === 'retire-windows' || command.kind === 'retire-all-windows')) {
+          throw new Error('worker rejected retirement')
+        }
+        let result: unknown
+        switch (command.kind) {
+          case 'sync': result = store.sync(command.command); break
+          case 'reserve': {
+            if (blockReserveFor2002 && reserveGate) await reserveGate.promise
+            result = store.reserve()
+            break
+          }
+          case 'invalidate-all': store.invalidateAll(); break
+          case 'retire-all-windows': store.retireAllWindows(); break
+          case 'deny-scope': result = store.denyScope(command.scope, command.ticket, command.identity); break
+          case 'retire-windows': store.retireWindows(command.scope, command.ticket, command.generation); break
+          case 'confirm-access': result = store.confirmAccess(command.scope, command.ticket); break
+          case 'read': result = store.read(command.scope, command.request, command.anchorId, command.latest); break
+          case 'write': {
+            const access = { restored: false }
+            const accepted = store.write(command.scope, command.request, command.page, command.options, access)
+            const page = accepted && command.readBack ? store.read(command.scope, command.request) : undefined
+            result = access.restored && command.readBack ? { restoredAccess: true, page } : accepted && command.readBack ? page : accepted
+            break
+          }
+          case 'invalidate': store.invalidate(command.scope, command.timelineItemKey, command.terminal, command.refreshOnly); break
+          case 'invalidate-source': store.invalidateSource(command.sourceKey, command.timelineItemKey, command.terminal, command.refreshOnly); break
+        }
+        return result as T
+      },
+      close() {},
+    }
+    const owner = new UnifiedChatTimelineService(
+      { config: { environment: 'test', fileStateDirectory: directory }, stateStore: { uniqueCode: async () => 'secret' },
+        requireSession: async () => ({ userId: 1 }), authenticatedChatPost: post } as never,
+      { openSourceRef: async () => ({ kind: 'private_chat', ownerRef: 'chat' }), sourceItem: async () => ({ sourceRef: 'ref', sourceKey: 'source-key', kind: 'private_chat' }),
+        chatTimelineItemKey: async (_user: number, _chat: string, relation: string) => relation } as never,
+      { projectChatTimelineItems: async () => [] } as never, {} as never, () => port,
+    )
+    return {
+      owner,
+      store,
+      post,
+      setRejectRetire: (value: boolean) => { rejectRetire = value },
+      armReserveGate: () => {
+        reserveGate = Promise.withResolvers<void>()
+        return reserveGate
+      },
+    }
+  }
+
+  // 1. Host 1 cleanly commits native bodies + old projection and disposes -> writes clean sentinel '1'.
+  const host1 = makeHost(false)
+  let oldCursor = ''
+  try {
+    await commitPinnedMessages(host1.owner, 2, 1, [100, 200])
+    host1.post.mockResolvedValueOnce(response('old-ro', {
+      timeline_items: [
+        { event_id: 'ev-ro-old', kind: 'wechat_import', source: 'wechat_import', occurred_at: 120, order_tie: 'ev-ro-old', content_status: 'available', payload: { text_content: 'old-ro' } },
+        worldCard,
+      ],
+      newer_has_more: false,
+      newer_cursor: 'cur-ro-old',
+      window_token: 'win-ro-1',
+    }))
+    oldCursor = (await host1.owner.read('ref')).unified!.newerCursor!
+  } finally {
+    host1.owner.dispose()
+    host1.store.close()
+  }
+  expect(existsSync(cleanSentinelPath)).toBe(true)
+
+  // 2. Host 2 starts cleanly (consuming '1' immediately), then storage turns read-only AND worker rejects 2002 retirement.
+  const host2 = makeHost(false)
+  try {
+    expect(existsSync(cleanSentinelPath)).toBe(false)
+    host2.setRejectRetire(true)
+    chmodSync(directory, 0o500)
+    host2.post.mockRejectedValueOnce(new ArkmeUpstreamResponseError('arkme-code-2002', 'window invalid', false, 400, { reason: 'chat_timeline_window_invalid' }))
+    await expect(host2.owner.read('ref', { mode: 'newer', cursor: oldCursor })).rejects.toMatchObject({ code: 'chat-timeline-window-invalid' })
+  } finally {
+    host2.owner.dispose()
+    host2.store.close()
+    restoreWritable()
+  }
+
+  // 3. Even if a read-only stale '1' sentinel is stuck on disk (both unlink & overwrite denied) AND worker still rejects,
+  // Host 3 fails closed on startup and refuses to serve stale projections while keeping synced native bodies readable!
+  writeFileSync(cleanSentinelPath, '1', { mode: 0o400 })
+  chmodSync(cleanSentinelPath, 0o400)
+  chmodSync(directory, 0o500)
+  const host3 = makeHost(true)
+  try {
+    await expect(host3.owner.read('ref', { mode: 'newer', cursor: oldCursor, cacheOnly: true })).rejects.toMatchObject({ code: 'chat-timeline-cache-miss' })
+    const offlineBodies = await host3.owner.read('ref', { cacheOnly: true })
+    expect(offlineBodies.unified?.events.some(e => e.kind === 'world-public')).toBe(false)
+    expect(offlineBodies.unified?.newerCursor).toBeUndefined()
+    expect(offlineBodies.items.map(i => i.itemUid)).toEqual(['1', '2'])
+  } finally {
+    host3.owner.dispose()
+    host3.store.close()
+    restoreWritable()
+  }
+
+  // 4. Also verify dispose() during an in-flight 2002 (while awaiting ticketPromise) never writes a clean sentinel.
+  const host4 = makeHost(false, true)
+  try {
+    const reserveGate = host4.armReserveGate()
+    host4.post.mockRejectedValueOnce(new ArkmeUpstreamResponseError('arkme-code-2002', 'window invalid', false, 400, { reason: 'chat_timeline_window_invalid' }))
+    const pending2002 = host4.owner.read('ref', { mode: 'newer', cursor: oldCursor })
+    await vi.waitFor(() => expect(host4.post).toHaveBeenCalledTimes(1))
+    // Dispose right while 2002 catch block is awaiting ticketPromise!
+    host4.owner.dispose()
+    reserveGate.resolve()
+    await expect(pending2002).rejects.toMatchObject({ code: 'chat-timeline-window-invalid' })
+    expect(existsSync(cleanSentinelPath)).toBe(false)
+  } finally {
+    host4.owner.dispose()
+    host4.store.close()
+  }
+
+  // 5. Host 5 restarts with healthy worker: runs retire-all-windows, wipes stale projection from SQLite, preserves native bodies!
+  const host5 = makeHost(false)
+  try {
+    const offlineBodies = await host5.owner.read('ref', { cacheOnly: true })
+    expect(offlineBodies.unified?.events.some(e => e.kind === 'world-public')).toBe(false)
+    expect(offlineBodies.items.map(i => i.itemUid)).toEqual(['1', '2'])
+    expect(host5.store.read(scope, '', undefined, true)).toBeUndefined()
+  } finally {
+    host5.owner.dispose()
+    host5.store.close()
   }
 })

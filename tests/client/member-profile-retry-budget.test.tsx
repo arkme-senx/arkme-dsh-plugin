@@ -81,12 +81,17 @@ function makePage(
     teamMembershipStatus?: 'ready' | 'gap'
     memberProfilesPending?: boolean
     stale?: boolean
+    olderHasMore?: boolean
+    olderCursor?: string
     newerHasMore?: boolean
     newerCursor?: string
+    windowToken?: string
   },
 ) {
   const extraEvents = opts.extraEvents ?? []
   const teamMembershipStatus = opts.teamMembershipStatus ?? 'ready'
+  const windowToken = opts.windowToken ?? 'tok-window'
+  const olderHasMore = opts.olderHasMore ?? false
   const unified: ArkmeUnifiedTimelineWindow = {
     protocolVersion: 2,
     events: [
@@ -96,7 +101,7 @@ function makePage(
         source: 'messages' as const,
         occurredAtMillis: item.sendAtMillis,
         orderTie: String(item.sequence ?? 0).padStart(12, '0'),
-        windowToken: 'tok-window',
+        windowToken,
         contentStatus: 'available' as const,
         item: { ...item, timelineEventId: item.itemUid },
       })),
@@ -108,9 +113,10 @@ function makePage(
       itemCount: src === 'messages' ? items.length : src === 'group_metadata' ? extraEvents.length : 0,
     })),
     complete: teamMembershipStatus === 'ready',
-    windowTokens: ['tok-window'],
-    hasMore: false,
-    olderHasMore: false,
+    windowTokens: [windowToken],
+    hasMore: olderHasMore,
+    olderHasMore,
+    ...(opts.olderCursor ? { olderCursor: opts.olderCursor } : {}),
     newerHasMore: opts.newerHasMore ?? false,
     ...(opts.newerCursor ? { newerCursor: opts.newerCursor } : {}),
   }
@@ -127,8 +133,9 @@ function makePage(
     anchorItemUid: items[0]?.itemUid ?? '',
     anchorIndex: 0,
     anchorSequence: items[0]?.sequence ?? 0,
-    hasMore: false,
-    olderHasMore: false,
+    hasMore: olderHasMore,
+    olderHasMore,
+    ...(opts.olderCursor ? { olderCursor: { unified: { mode: 'older' as const, cursor: opts.olderCursor } }, nextCursor: { unified: { mode: 'older' as const, cursor: opts.olderCursor } } } : {}),
     newerHasMore: opts.newerHasMore ?? false,
     ...(opts.newerCursor ? { newerCursor: { unified: { mode: 'newer' as const, cursor: opts.newerCursor } } } : {}),
   }
@@ -160,6 +167,20 @@ describe('ArkmeSurface member-profile compensation retry budget (R5-003)', () =>
       hasFocus: () => false,
       defaultView: view,
     })
+    const makeLocatedRow = (uid: string, seq: string) => ({
+      dataset: {
+        arkmeConversationRow: `message:${uid}`,
+        arkmeMessageItemUid: uid,
+        arkmeRecordOwnerUserId: '7',
+        arkmeReadSequence: seq,
+      },
+      classList: { add: () => {}, remove: () => {} },
+      style: { getPropertyValue: () => '', getPropertyPriority: () => '', setProperty: () => {}, removeProperty: () => {} },
+      getBoundingClientRect: () => ({ top: 200, bottom: 260, height: 60 }),
+      querySelector: () => null,
+    })
+    const row50 = makeLocatedRow('msg-50', '50')
+    const row100 = makeLocatedRow('msg-100', '100')
     return {
       scrollTop: 400,
       scrollHeight: 1600,
@@ -170,8 +191,8 @@ describe('ArkmeSurface member-profile compensation retry budget (R5-003)', () =>
       removeEventListener: () => {},
       getBoundingClientRect: () => ({ top: 0, bottom: 600, height: 600 }),
       scrollTo: vi.fn(),
-      querySelector: () => null,
-      querySelectorAll: () => [],
+      querySelector: (selector: string) => selector.includes('msg-50') ? row50 : selector.includes('msg-100') ? row100 : null,
+      querySelectorAll: () => [row50, row100],
     }
   }
 
@@ -320,5 +341,114 @@ describe('ArkmeSurface member-profile compensation retry budget (R5-003)', () =>
     })
 
     expect(refreshCalls).toBe(5)
+  })
+
+  it('consumes only one retry slot when concurrent older and newer pages coalesce into a single refresh, allowing a second compensation retry if the first times out (R6-003)', async () => {
+    const olderObservers: IntersectionObserverCallback[] = []
+    const newerObservers: IntersectionObserverCallback[] = []
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        if (options?.rootMargin === '1200px 0px 0px') olderObservers.push(callback)
+        if (options?.rootMargin === '0px 0px 1200px') newerObservers.push(callback)
+      }
+      observe() {}
+      disconnect() {}
+    })
+
+    arkmeUi.showConversationTarget(group, 'msg-50', 1_700_000_050_000, 7)
+
+    const olderGate = Promise.withResolvers<ReturnType<typeof makePage>>()
+    const newerGate = Promise.withResolvers<ReturnType<typeof makePage>>()
+    let olderCalls = 0
+    let newerCalls = 0
+    let refreshCalls = 0
+    const olderJoinPending = makeJoinEvent('join-r6-003-older', '群成员')
+    const newerJoinPending = makeJoinEvent('join-r6-003-newer', '群成员')
+
+    state.callArkme.mockImplementation(async (operation: string, params?: any) => {
+      if (operation === 'user.profile' || operation === 'user.profile.refresh') return { profile: null, cachedAtMillis: 1, revision: 1 }
+      if (operation === 'files.send.tasks') return []
+      if (operation === 'source.interwoven-moments') return { state: 'disabled', moments: [], preparedAtMillis: 1 }
+      if (operation === 'source.members') return { source: group, items: [], total: 0, activeCount: 0 }
+      if (operation === 'source.timeline-around') {
+        return makePage(group, [makeMessage(50)], {
+          stale: false,
+          olderHasMore: true,
+          olderCursor: 'cur-older-1',
+          newerHasMore: true,
+          newerCursor: 'cur-newer-1',
+          windowToken: 'tok-around',
+        })
+      }
+      if (operation === 'source.timeline' && params?.cursor?.unified?.mode === 'older') {
+        olderCalls += 1
+        return await olderGate.promise
+      }
+      if (operation === 'source.timeline' && params?.cursor?.unified?.mode === 'newer') {
+        newerCalls += 1
+        return await newerGate.promise
+      }
+      if (operation === 'source.timeline' && params?.cursor?.unified?.mode === 'refresh') {
+        refreshCalls += 1
+        // Both compensation refreshes time out:
+        // - Coalesced Refresh #1 consumes 1/2 -> times out -> schedules Refresh #2
+        // - Refresh #2 consumes 2/2 -> times out -> stops cleanly at 2!
+        return makePage(group, [makeMessage(49), makeMessage(50), makeMessage(51)], {
+          extraEvents: [olderJoinPending, newerJoinPending],
+          memberProfilesPending: true,
+          stale: true,
+          olderHasMore: false,
+          newerHasMore: true,
+          newerCursor: 'cur-newer-2',
+          windowToken: 'tok-around',
+        })
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    await act(async () => {
+      renderer = mountSurface()
+      await new Promise(resolve => setTimeout(resolve, 60))
+    })
+
+    expect(olderObservers.length).toBeGreaterThanOrEqual(1)
+    expect(newerObservers.length).toBeGreaterThanOrEqual(1)
+    // Trigger concurrent older and newer pagination simultaneously via both sentinels.
+    await act(async () => {
+      olderObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
+      newerObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
+      await new Promise(resolve => setTimeout(resolve, 30))
+    })
+    expect(olderCalls).toBe(1)
+    expect(newerCalls).toBe(1)
+
+    // Both pages resolve with memberProfilesPending=true and coalesce into a single scheduled refresh.
+    await act(async () => {
+      olderGate.resolve(makePage(group, [makeMessage(49)], {
+        extraEvents: [olderJoinPending],
+        memberProfilesPending: true,
+        stale: true,
+        olderHasMore: false,
+        windowToken: 'tok-older',
+      }))
+      newerGate.resolve(makePage(group, [makeMessage(51)], {
+        extraEvents: [newerJoinPending],
+        memberProfilesPending: true,
+        stale: true,
+        newerHasMore: true,
+        newerCursor: 'cur-newer-2',
+        windowToken: 'tok-newer',
+      }))
+      await new Promise(resolve => setTimeout(resolve, 40))
+    })
+
+    // Wait for Refresh #1 (after 250ms) and Refresh #2 (after another 250ms) + settle buffer.
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 900))
+    })
+
+    // Previously both older & newer eagerly burned 1 retry each (2/2) for one coalesced refresh, leaving refreshCalls === 1.
+    // Now the coalesced refresh burns 1/2 on dispatch, so a timeout still triggers the 2nd retry and stops cleanly at 2!
+    expect(refreshCalls).toBe(2)
   })
 })

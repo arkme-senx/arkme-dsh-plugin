@@ -38,6 +38,7 @@ interface SourceWatermarkState {
   scheduledInterwovenMutation: number
   pendingMemberProfileEventIds: Set<string>
   memberProfileRetries: number
+  memberProfileRefreshScheduled: boolean
 }
 
 function emptySourceWatermarkState(): SourceWatermarkState {
@@ -51,6 +52,7 @@ function emptySourceWatermarkState(): SourceWatermarkState {
     scheduledInterwovenMutation: 0,
     pendingMemberProfileEventIds: new Set<string>(),
     memberProfileRetries: 0,
+    memberProfileRefreshScheduled: false,
   }
 }
 
@@ -184,6 +186,7 @@ export class ConversationTimelineWatermarkTracker {
     const cleared = hadPending && pending.size === 0
     if (pending.size === 0) {
       state.memberProfileRetries = 0
+      state.memberProfileRefreshScheduled = false
     }
     const canSchedule = params.memberProfilesPending && state.memberProfileRetries < MAX_MEMBER_PROFILE_RETRIES
 
@@ -195,15 +198,45 @@ export class ConversationTimelineWatermarkTracker {
   }
 
   /**
-   * Consumes one member-profile compensation retry slot only when the caller actually schedules
-   * a member-profile follow-up refresh (never when another refresh branch handles or preempts it).
+   * Registers a pending member-profile compensation refresh for the current window idempotently.
+   * Multiple concurrent `older`/`newer` pages coalesce into a single scheduled refresh without
+   * consuming retry budget until that coalesced refresh is actually dispatched.
    */
-  consumeMemberProfileRetry(sourceKey: string): boolean {
+  requestMemberProfileRefresh(sourceKey: string): boolean {
     const state = this.peek(sourceKey)
     if (state === undefined || state.pendingMemberProfileEventIds.size === 0) return false
     if (state.memberProfileRetries >= MAX_MEMBER_PROFILE_RETRIES) return false
+    state.memberProfileRefreshScheduled = true
+    return true
+  }
+
+  /**
+   * Consumes one member-profile compensation retry slot when the coalesced scheduled refresh is
+   * actually dispatched. Returns false when no member-profile refresh was pending or budget is spent.
+   */
+  consumeScheduledMemberProfileRefresh(sourceKey: string): boolean {
+    const state = this.peek(sourceKey)
+    if (state === undefined || !state.memberProfileRefreshScheduled) return false
+    state.memberProfileRefreshScheduled = false
+    if (state.pendingMemberProfileEventIds.size === 0) return false
+    if (state.memberProfileRetries >= MAX_MEMBER_PROFILE_RETRIES) return false
     state.memberProfileRetries += 1
     return true
+  }
+
+  /**
+   * Clears any pending member-profile refresh flag when another refresh path supersedes the
+   * scheduled slot or the refresh scheduler resets across conversation/account switches.
+   */
+  clearScheduledMemberProfileRefresh(sourceKey?: string): void {
+    if (sourceKey !== undefined) {
+      const state = this.peek(sourceKey)
+      if (state !== undefined) state.memberProfileRefreshScheduled = false
+      return
+    }
+    for (const state of this.sources.values()) {
+      state.memberProfileRefreshScheduled = false
+    }
   }
 
   clearPendingMemberProfiles(sourceKey: string): void {
@@ -211,6 +244,7 @@ export class ConversationTimelineWatermarkTracker {
     if (state === undefined) return
     state.pendingMemberProfileEventIds.clear()
     state.memberProfileRetries = 0
+    state.memberProfileRefreshScheduled = false
   }
 
   hasPendingDeltaRevision(

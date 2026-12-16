@@ -3192,8 +3192,10 @@ export function ArkmeSurface({
   const timelineRefreshScheduler = useMemo(() => new TimelineRefreshScheduler(() => scheduledTimelineRefreshRef.current()), [])
   useLayoutEffect(() => {
     timelineRefreshScheduler.reset()
+    timelineWatermarksRef.current.clearScheduledMemberProfileRefresh()
     return () => {
       timelineRefreshScheduler.reset()
+      timelineWatermarksRef.current.clearScheduledMemberProfileRefresh()
       timelineGenerationRef.current += 1
       for (const request of timelineRequestsRef.current.values()) request.controller.abort()
       timelineRequestsRef.current.clear()
@@ -3879,6 +3881,7 @@ export function ArkmeSurface({
     intent: 'latest' | 'return-to-latest' | 'foreground' | 'background' | 'tail' | 'pagination' | 'history' | 'refresh' | 'newer-refresh' = cursor === undefined ? 'latest' : 'pagination',
     catchupPass = 0,
     historyTiming?: HistoryPageTiming,
+    scheduledRefresh = false,
   ): Promise<void> => {
     if (source === undefined) return
     const sourceRef = source.sourceRef
@@ -3963,7 +3966,7 @@ export function ArkmeSurface({
         if (target !== undefined) arkmeUi.consumeConversationTarget(target.revision)
       }
     }
-    const windowRevision = timelineWindowRevisionRef.current
+    let windowRevision = timelineWindowRevisionRef.current
     const startCommitRevision = timelineCommitRevisionRef.current
     const hadCachedTimeline = conversationCacheRef.current.getTimeline(sourceKey) !== undefined
     const controller = new AbortController()
@@ -3971,12 +3974,19 @@ export function ArkmeSurface({
     activeRequest?.controller.abort()
     timelineRequestsRef.current.set(direction, { controller, requestKey, returnToLatest: intent === 'return-to-latest',
       invalidationRevision, interwovenRevision, latestSequence: latestKnownSequence, projectionRevision: sourceProjectionRevision })
-    const finishScheduledRead = timelineRefreshScheduler.begin(direction === 'refresh' || direction === 'initial')
+    const consumesRefresh = direction === 'refresh' || direction === 'initial'
+    const finishScheduledRead = timelineRefreshScheduler.begin(consumesRefresh)
+    if (scheduledRefresh && direction === 'refresh') {
+      timelineWatermarksRef.current.consumeScheduledMemberProfileRefresh(watermarkScopeKey(sourceKey))
+    } else if (consumesRefresh) {
+      timelineWatermarksRef.current.clearScheduledMemberProfileRefresh(watermarkScopeKey(sourceKey))
+    }
     const readStartDeltas = new Map<string, ArkmeTimelineItem | undefined>()
     let page: ArkmeTimelinePage
     let rebuilt = false
     let rebuiltAround = false
     let readingAroundRecovery = false
+    let lastReadReplacedGeneration = false
     let rebuiltViewport: import('./conversation-memory-cache.js').ArkmeConversationViewportSnapshot | undefined
     let rebuiltFallbackAnchorId: string | undefined
     let restoredLocalTimeline = false
@@ -4128,6 +4138,8 @@ export function ArkmeSurface({
         return result
       }, { signal }), controller.signal)
       const readPage = (pageCursor?: ArkmeTimelineCursor) => {
+        const unifiedMode = pageCursor?.unified?.mode ?? (pageCursor === undefined ? 'initial' : undefined)
+        lastReadReplacedGeneration = unifiedMode === 'initial' || unifiedMode === 'around'
         if (source.kind === 'send_to_self' && pageCursor?.itemUid && pageCursor.sendAtMillis !== undefined) {
           const boundary = { itemUid: pageCursor.itemUid, sendAtMillis: pageCursor.sendAtMillis }
           const local = () => readTimelinePage(selfFeedLocalCursor(boundary), 'fallback')
@@ -4428,8 +4440,33 @@ export function ArkmeSurface({
         ...(unified.newerCursor ? { newerCursor: { unified: { mode: 'newer', cursor: unified.newerCursor } } } : {}),
         ...(cached?.aiPolishSettings ? { aiPolishSettings: cached.aiPolishSettings } : {}),
       }
+      const replacedWindowGeneration = !keepingLocalTail
+        && cached?.unified !== undefined
+        && (rebuilt || fellBackToDeferredLocal || lastReadReplacedGeneration)
       const changed = !arkmeConversationTimelineContentEqual(cached, snapshot)
       timelineCommitRevisionRef.current += 1
+      if (replacedWindowGeneration) {
+        // Whole-window replacements mint a new server generation; advance the window revision and
+        // discard any in-flight older/newer pagination issued against the previous generation.
+        windowRevision = ++timelineWindowRevisionRef.current
+        for (const [activeDirection, request] of timelineRequestsRef.current) {
+          if (activeDirection === 'older' || activeDirection === 'newer') {
+            request.controller.abort()
+            timelineRequestsRef.current.delete(activeDirection)
+          }
+        }
+        olderLoadRef.current = { preload: new ConversationHistoryPreload(), error: '' }
+        newerPreloadRef.current = new ConversationHistoryPreload()
+        newerTailCatchupRef.current = undefined
+        pendingNewerAfterRefreshRef.current = undefined
+        pendingManualNewerRef.current = undefined
+        newerContinuationReadyRef.current = undefined
+        setLoadingOlder(false)
+        setLoadingNewer(false)
+        if (recentRecall.current?.sourceKey === sourceKey && recentRecall.current.generation === generation) {
+          recentRecall.current = { ...recentRecall.current, windowRevision }
+        }
+      }
       conversationCacheRef.current.storeTimeline(sourceKey, snapshot)
       const tailOnlyHistoricalWindow = mode === 'around' && unified.newerHasMore
       const authoritativeRead = unified.complete && !keepingLocalTail && !cachedHistory
@@ -4499,6 +4536,7 @@ export function ArkmeSurface({
         && latestAfterRead > unifiedMessageSequence
         && (newerTailCatchupRef.current?.sourceKey !== sourceKey || newerTailCatchupRef.current.sequence < latestAfterRead)) {
         newerTailCatchupRef.current = { sourceKey, sequence: latestAfterRead }
+        timelineWatermarksRef.current.clearScheduledMemberProfileRefresh(scopeKey)
         timelineRefreshScheduler.request(250)
         scheduledNewerTailCatchup = true
       }
@@ -4522,6 +4560,7 @@ export function ArkmeSurface({
         : undefined
       if (generation === timelineGenerationRef.current && windowRevision === timelineWindowRevisionRef.current
         && needsPostReadCatchup) {
+        timelineWatermarksRef.current.clearScheduledMemberProfileRefresh(scopeKey)
         if (direction !== 'older' && direction !== 'newer' && catchupPass < 2) await loadTimeline(undefined, true, 40, 'refresh', catchupPass + 1)
         else timelineRefreshScheduler.request()
       } else if (generation === timelineGenerationRef.current && windowRevision === timelineWindowRevisionRef.current
@@ -4538,10 +4577,13 @@ export function ArkmeSurface({
             ? reconcile.retryKey
             : `${reconcile.retryKey}:${direction}:${pageCursor ?? 'end'}`)
         }
-        if (!scheduled && !scheduledNewerTailCatchup && memberProfilesState?.canSchedule
-          && timelineWatermarksRef.current.consumeMemberProfileRetry(scopeKey)) {
+        if (scheduled || scheduledNewerTailCatchup) {
+          timelineWatermarksRef.current.clearScheduledMemberProfileRefresh(scopeKey)
+        } else if (memberProfilesState?.canSchedule
+          && timelineWatermarksRef.current.requestMemberProfileRefresh(scopeKey)) {
           // Member-profile retry budget is owned by ConversationTimelineWatermarkTracker per window;
-          // consume a slot only when member-profile compensation is actually scheduled.
+          // register the pending reason idempotently so coalesced older/newer refreshes consume one
+          // slot only when the scheduled refresh actually dispatches.
           timelineRefreshScheduler.request()
         }
       }
@@ -4757,6 +4799,9 @@ export function ArkmeSurface({
         !retryingSyncResetLatest,
         40,
         retryingSyncResetLatest ? 'return-to-latest' : 'refresh',
+        0,
+        undefined,
+        !retryingSyncResetLatest,
       ).then(() => {
         if (retryingSyncResetLatest
           && pendingUnreadSyncResetLatestRef.current === pendingLatest
@@ -4937,6 +4982,7 @@ export function ArkmeSurface({
       for (const request of timelineRequestsRef.current.values()) request.controller.abort()
       timelineRequestsRef.current.clear()
       const windowRevision = ++timelineWindowRevisionRef.current
+      timelineWatermarksRef.current.clearScheduledMemberProfileRefresh(watermarkScopeKey(conversationKey))
       setLoadingOlder(false)
       setLoadingNewer(false)
       const controller = new AbortController()
@@ -5142,9 +5188,10 @@ export function ArkmeSurface({
           latestInterwoven: arkmeInterwovenInvalidation.getSnapshotForSource(conversationKey, source.canonicalChatSourceKey),
         })
         if (aroundNeedsRefresh) {
+          timelineWatermarksRef.current.clearScheduledMemberProfileRefresh(aroundScopeKey)
           void loadTimeline(undefined, true, 40, 'refresh').catch(caught => { setTimelineError(errorMessage(caught)) })
         } else if (aroundMemberProfiles?.canSchedule
-          && timelineWatermarksRef.current.consumeMemberProfileRetry(aroundScopeKey)) {
+          && timelineWatermarksRef.current.requestMemberProfileRefresh(aroundScopeKey)) {
           timelineRefreshScheduler.request()
         }
       }).catch(caught => {
@@ -5519,6 +5566,21 @@ export function ArkmeSurface({
         ...(next ? { nextCursor: next } : {}), ...(newer ? { newerCursor: newer } : {}), newerHasMore: unified.newerHasMore }
       pendingViewportRestoreRef.current = { sourceKey: conversationKey, followLatest: true,
         viewport: bodyRef.current ? arkmeConversationViewport(bodyRef.current, 'latest-anchor') : undefined }
+      const replacedWindowGeneration = unified !== projected
+      if (replacedWindowGeneration) {
+        timelineCommitRevisionRef.current += 1
+        timelineWindowRevisionRef.current += 1
+        for (const [activeDirection, request] of timelineRequestsRef.current) {
+          if (activeDirection === 'older' || activeDirection === 'newer') {
+            request.controller.abort()
+            timelineRequestsRef.current.delete(activeDirection)
+          }
+        }
+        olderLoadRef.current = { preload: new ConversationHistoryPreload(), error: '' }
+        newerPreloadRef.current = new ConversationHistoryPreload()
+        setLoadingOlder(false)
+        setLoadingNewer(false)
+      }
       conversationCacheRef.current.storeTimeline(conversationKey, snapshot)
       timelineRefreshScheduler.request(1000)
       setTimelineView(current => current.sourceKey === conversationKey ? { ...current, ...snapshot,
