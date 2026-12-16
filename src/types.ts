@@ -982,6 +982,8 @@ export interface ArkmeWorldInteractionItem {
   imageCount: number
   videoCount: number
   voiceCount: number
+  /** Known direct public reply count when reported by the backend; undefined means unknown. */
+  extendCount?: number
 }
 
 export interface ArkmeWorldInteractionPage {
@@ -3587,6 +3589,11 @@ export interface ArkmeGroupSettingsSnapshot {
   canRename: boolean
   canDissolve: boolean
   canLeave: boolean
+  canTransferOwner?: boolean
+  ownerDisplay?: import('./team-group-contract.js').GroupOwnerDisplay
+  actingAs?: import('./team-group-contract.js').GroupGovernanceActingAs
+  capabilities?: import('./team-group-contract.js').GroupGovernanceCapabilities
+  teamCount?: number
   messageDnd: boolean
   chatNotificationPolicyUpdatedAtMillis: number
 }
@@ -4897,6 +4904,7 @@ export type ArkmePluginOperation =
   | 'team.app.group.request'
   | 'team.app.workspace.request'
   | 'team.app.public-card'
+  | 'team.app.member.set-role'
   | 'recordings.voice-triggers'
   | 'recordings.voice-triggers.rules.set'
   | 'recordings.voice-triggers.decide'
@@ -5382,6 +5390,7 @@ export type ArkmePluginOperation =
   | 'group.rename'
   | 'group.leave'
   | 'group.dissolve'
+  | 'group.owner.transfer'
   | 'group.report'
   | 'user.card'
   | 'chat.private.open'

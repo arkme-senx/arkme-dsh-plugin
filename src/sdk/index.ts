@@ -1745,10 +1745,10 @@ export class ArkmeSdk {
     return await this.call<ArkmeOpenPrivateChatResult>('chat.private.open-from-contact', { contactRef: ref }, signal)
   }
 
-  /** Create an initially owner-only group chat with an idempotent client mutation id. */
+  /** Create an initially owner-only group chat (personal or team-owned) with an idempotent client mutation id. */
   async createGroup(
     title: string,
-    options: { clientMutationId?: string; signal?: AbortSignal } = {},
+    options: { clientMutationId?: string; ownerTeamRef?: string; signal?: AbortSignal } = {},
   ): Promise<ArkmeSourceItem> {
     const normalizedTitle = title.trim()
     if (normalizedTitle === '' || Array.from(normalizedTitle).length > 80) {
@@ -1761,7 +1761,39 @@ export class ArkmeSdk {
     return await this.call<ArkmeSourceItem>('group.create', {
       title: normalizedTitle,
       clientMutationId,
+      ...(options.ownerTeamRef?.trim() ? { ownerTeamRef: options.ownerTeamRef.trim() } : {}),
     }, options.signal)
+  }
+
+  /** Same-owner group ownership transfer (personal <-> team). Defaults shareHistoryWithTeam to true. */
+  async transferGroupOwner(
+    sourceRef: string,
+    input: import('../team-group-contract.js').GroupOwnerTransferInput,
+    signal?: AbortSignal,
+  ): Promise<import('../team-group-contract.js').GroupOwnerTransferResult> {
+    const normalizedSourceRef = sourceRef.trim()
+    if (normalizedSourceRef === '') throw new TypeError('Arkme group sourceRef must not be empty')
+    return await this.call<import('../team-group-contract.js').GroupOwnerTransferResult>('group.owner.transfer', {
+      sourceRef: normalizedSourceRef,
+      targetOwnerKind: input.targetOwnerKind,
+      ...(input.targetTeamRef?.trim() ? { targetTeamRef: input.targetTeamRef.trim() } : {}),
+      shareHistoryWithTeam: input.shareHistoryWithTeam !== false,
+      ...(typeof input.keepPersonalMember === 'boolean' ? { keepPersonalMember: input.keepPersonalMember } : {}),
+      ...(typeof input.keepOldTeamMember === 'boolean' ? { keepOldTeamMember: input.keepOldTeamMember } : {}),
+    }, signal)
+  }
+
+  /** Promote or demote a team member's role as team owner ('admin' | 'member'). */
+  async setTeamMemberRole(
+    userRef: string,
+    role: 'admin' | 'member',
+    signal?: AbortSignal,
+  ): Promise<{ status: 'ok' }> {
+    const normalizedUserRef = userRef.trim()
+    if (normalizedUserRef === '') throw new TypeError('Arkme team member userRef must not be empty')
+    if (role !== 'admin' && role !== 'member') throw new TypeError('Arkme team member role must be admin or member')
+    await this.call('team.app.member.set-role', { userRef: normalizedUserRef, role }, signal)
+    return { status: 'ok' }
   }
 
   async listBots(signal?: AbortSignal): Promise<ArkmeBotList> {
@@ -4058,7 +4090,7 @@ export type {TeamExtensionOptions,TeamExtensionPage} from '../team-message-contr
 export type {TeamMention} from '../team-app-contract.js'
 
 export type {TeamGroupContext,TeamGroupIdentity,TeamPublicCard,TeamRepresentationSelection,TeamRepresentationSnapshot,TeamRepresentationDisplay} from '../team-group-contract.js'
-export type {TeamGroupRequest,TeamGroupResponse,TeamGroupJoinContext,TeamGroupCommandInput,TeamGroupCommandResult,TeamGroupPage,TeamGroupParticipant,TeamGroupApproval} from '../team-group-contract.js'
+export type {TeamGroupRequest,TeamGroupResponse,TeamGroupJoinContext,TeamGroupCommandInput,TeamGroupCommandResult,TeamGroupPage,TeamGroupParticipant,TeamGroupApproval,TeamGroupInvite,GroupOwnerKind,GroupTeamJoinPolicy,GroupOwnerDisplay,GroupGovernanceActingAs,GroupGovernanceCapabilities,GroupOwnerTransferInput,GroupOwnerTransferResult} from '../team-group-contract.js'
 export type {TeamWorkspaceRequest,TeamWorkspaceResponse,TeamWorkspaceFolder,TeamWorkspaceEntry,TeamWorkspacePage,TeamGroupSourceCard,TeamGroupOccurrence,TeamGroupOccurrencePage} from '../team-group-contract.js'
 
 export type {TeamOutboundRecipient,TeamOutboundOpenResult} from '../team-outbound-contract.js'

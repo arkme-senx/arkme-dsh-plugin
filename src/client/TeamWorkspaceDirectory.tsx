@@ -5,7 +5,7 @@ import {TeamEntryRemovalList} from './TeamEntryRemovalFeedback.js'
 import {useTeamConversationEntryActions} from './TeamConversationEntryActions.js'
 import {ArkmePinnedCorner} from './ArkmePinnedCorner.js'
 import type {TeamChannel} from '../team-app-contract.js'
-import type {TeamWorkspaceEntry,TeamWorkspacePage} from '../team-group-contract.js'
+import type {TeamGroupCommandResult,TeamGroupInvite,TeamGroupPage,TeamWorkspaceEntry,TeamWorkspacePage} from '../team-group-contract.js'
 import {callArkme} from './api.js'
 import {ArkmeOverlayScrollArea} from './ArkmeOverlayScrollArea.js'
 import {ArkmeSourceAvatar} from './ArkmeAvatar.js'
@@ -29,6 +29,7 @@ import {TeamPreviewRetryScheduler} from './team-preview-retry.js'
 export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChannel,selectedKey,onBack}:{accountKey:string;teamRef:string;channel?:TeamChannel|undefined;selectedKey?:string|undefined;onBack():void}) {
   useArkmeLocale()
   const [channel,setChannel]=useState(initialChannel),[rows,setRows]=useState<TeamWorkspaceEntry[]>([]),[page,setPage]=useState<TeamWorkspacePage>(),[loading,setLoading]=useState(false),[error,setError]=useState(''),[pinRows,setPinRows]=useState<TeamWorkspaceEntry[]>([]),[showRemoved,setShowRemoved]=useState(false)
+  const [invites,setInvites]=useState<TeamGroupInvite[]>([]),[inviteBusy,setInviteBusy]=useState('')
   const controller=useRef<AbortController>(),lifecycle=useRef<AbortController>(),refreshPending=useRef(false),latest=useRef(page),rowsRef=useRef<TeamWorkspaceEntry[]>([]),scroll=useRef<HTMLDivElement>(null),sentinel=useRef<HTMLDivElement>(null),restored=useRef(false)
   const previewRetry=useRef<TeamPreviewRetryScheduler>()
   if(!previewRetry.current)previewRetry.current=new TeamPreviewRetryScheduler()
@@ -89,18 +90,41 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
       }
     }
   },[accountKey,teamRef])
+  const loadInvites=useCallback(async(signal?:AbortSignal)=>{
+    try {
+      const next=await callArkme<TeamGroupPage<TeamGroupInvite>>('team.app.group.invites',{expectedAccountKey:accountKey,teamRef,limit:20},signal)
+      if(!signal?.aborted && Array.isArray(next.items))setInvites(next.items)
+    } catch { /* non-managers or older servers return empty silently */ }
+  },[accountKey,teamRef])
+  const respondInvite=async(invite:TeamGroupInvite,accept:boolean)=>{
+    if(inviteBusy)return
+    setInviteBusy(invite.key);setError('')
+    try {
+      await callArkme<TeamGroupCommandResult>('team.app.group.command',{
+        expectedAccountKey:accountKey,
+        action:accept?'accept_invite':'decline_invite',
+        admissionRef:invite.admissionRef,
+        requestUid:crypto.randomUUID(),
+        expectedRevision:invite.revision,
+      })
+      setInvites(curr=>curr.filter(item=>item.key!==invite.key))
+      if(accept)void load()
+    } catch(e) { setError(e instanceof Error?e.message:tr('处理团队入群邀请失败')) }
+    finally { setInviteBusy('') }
+  }
   useEffect(()=>{if(initialChannel)setChannel(initialChannel)},[initialChannel])
   useEffect(()=>{
     // The parent key owns account/team state; rotating sealed refs only refresh rows.
     const life=new AbortController();lifecycle.current=life;refreshPending.current=false
     if(!initialChannel)void callArkme<TeamChannel>('team.app.channel',{expectedAccountKey:accountKey,teamRef},life.signal).then(value=>{if(!life.signal.aborted){setChannel(value);arkmeUi.resolveTeamDirectory(teamRef,value)}}).catch(e=>{if(!life.signal.aborted)setError(e instanceof Error?e.message:tr('团队暂不可用'))})
     void load()
-    const stop=subscribeTeamMessageChanges(account=>{if(account===accountKey)void load()})
-    const stopWorkspace=subscribeTeamWorkspaceChanges(account=>{if(account===accountKey)void load()})
-    const focus=()=>{void load()},timer=setInterval(()=>{if(document.visibilityState==='visible')void load()},60_000)
+    void loadInvites(life.signal)
+    const stop=subscribeTeamMessageChanges(account=>{if(account===accountKey){void load();void loadInvites(life.signal)}})
+    const stopWorkspace=subscribeTeamWorkspaceChanges(account=>{if(account===accountKey){void load();void loadInvites(life.signal)}})
+    const focus=()=>{void load();void loadInvites(life.signal)},timer=setInterval(()=>{if(document.visibilityState==='visible')void load()},60_000)
     window.addEventListener('focus',focus)
     return()=>{life.abort();controller.current?.abort();controller.current=undefined;refreshPending.current=false;previewRetry.current?.reset();stop();stopWorkspace();clearInterval(timer);window.removeEventListener('focus',focus)}
-  },[accountKey,teamRef,load])
+  },[accountKey,teamRef,load,loadInvites])
   useLayoutEffect(()=>{
     if((!page&&!allRows.length)||!channel||restored.current||!scroll.current)return
     scroll.current.scrollTop=arkmeUi.readTeamDirectoryScroll(scope);restored.current=true
@@ -126,6 +150,16 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
       <button type="button" data-arkme-feedback="neutral" aria-label={tr('联系用户')} disabled={!channel} style={{marginLeft:'auto',width:32,height:32,display:'grid',placeItems:'center',padding:0,border:0,borderRadius:8,background:'transparent',color:'inherit',cursor:'pointer'}} onClick={()=>openTeamOutbound({accountKey,teamJotmoId:channel?.jotmoId})}><UserPlus size={20}/></button>
     </header>
     <ArkmeOverlayScrollArea ref={scroll} aria-label={tr('团队会话列表')} style={{padding:'0 6px 8px'}} onScroll={e=>{if(restored.current)arkmeUi.rememberTeamDirectoryScroll(scope,e.currentTarget.scrollTop)}}>
+      {invites.length>0&&<div aria-label={tr('待处理群聊邀请')} style={{display:'grid',gap:6,padding:'4px 6px 8px'}}>
+        {invites.map(invite=><div key={invite.key} style={{padding:'10px 12px',borderRadius:10,background:arkmeTheme.subtle,fontSize:12,display:'grid',gap:6}}>
+          <div style={{fontWeight:600}}>{tr('收到群聊邀请：「{v0}」',{v0:invite.groupTitle})}</div>
+          {invite.inviteNote&&<div style={{color:arkmeTheme.secondary}}>{invite.inviteNote}</div>}
+          <div style={{display:'flex',gap:8}}>
+            <button type="button" disabled={inviteBusy===invite.key} style={{border:0,borderRadius:6,padding:'5px 10px',background:arkmeTheme.primaryAction,color:arkmeTheme.onPrimaryAction,cursor:'pointer',fontSize:12}} onClick={()=>{void respondInvite(invite,true)}}>{tr('同意加入')}</button>
+            <button type="button" disabled={inviteBusy===invite.key} style={{border:`1px solid ${arkmeTheme.borderSoft}`,borderRadius:6,padding:'5px 10px',background:'transparent',color:arkmeTheme.text,cursor:'pointer',fontSize:12}} onClick={()=>{void respondInvite(invite,false)}}>{tr('拒绝')}</button>
+          </div>
+        </div>)}
+      </div>}
       <div role="tree" aria-label={channel?.name??tr('团队对话')}><TeamEntryRemovalList accountKey={accountKey} targets={allRows.map(targetFor)} visible={visibleRows.map(targetFor)}>
         {targets=>targets.map(target=>target.kind==='conversation'
           ?<TeamConversationRow key={teamEntryKey(target)} accountKey={accountKey} conversation={target.conversation} showTeamName={false} selected={selectedKey===target.conversation.key} role="treeitem" onClick={()=>openTeamMessages({kind:'conversation',conversation:target.conversation})}/>

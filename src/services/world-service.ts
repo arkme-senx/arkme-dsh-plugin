@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/world-notification-fast-jump-and-identity.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { recordOwnerId, type RecordOwnerId } from '../record-owner-id.js'
 import {worldSoundProjection} from './world-sound-service.js'
 import { TimelineTokenCodec } from './timeline-token.js'
@@ -103,6 +104,42 @@ const MAX_ARKME_WORLD_AVATAR_RESOLUTION_CACHE_ENTRIES = 2048
 const ARKME_WORLD_EXTENSION_SHARE_CACHE_TTL_MILLIS = 5 * 60 * 1000
 const MAX_ARKME_WORLD_EXTENSION_SHARE_CACHE_ENTRIES = 512
 const ARKME_WORLD_RECORD_REF_TTL_MILLIS = 15 * 60 * 1000
+const WORLD_DEFAULT_PERSON_NAME = '即我用户'
+
+function resolveWorldPersonDisplayName(raw: unknown): string {
+  const value = stringValue(raw).trim()
+  if (value === '' || value === 'Arkme用户') return WORLD_DEFAULT_PERSON_NAME
+  return value
+}
+
+function raceWithAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal === undefined) return promise
+  if (signal.aborted) {
+    const abortError = signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError')
+    return Promise.reject(abortError)
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError'))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      value => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      error => {
+        signal.removeEventListener('abort', onAbort)
+        reject(error)
+      },
+    )
+  })
+}
+
+function optionalNonNegativeExtendCount(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) return undefined
+  return Math.trunc(raw)
+}
 const MAX_ARKME_WORLD_RECORD_REFS = 4096
 const ARKME_VOICEPRINT_PLAY_SCOPE = 2
 const ARKME_VOICEPRINT_INVITE_TOKEN_MAX_LENGTH = 2048
@@ -477,16 +514,28 @@ export class WorldService {
     signal?.throwIfAborted()
     const raw = await this.runtime.post<Record<string, unknown>>(
       this.runtime.config.worldBaseUrl, '/api/public/v1/world/read',
-      { record_uid: recordUid }, undefined, [200], signal,
+      { record_uid: recordUid }, undefined, [200], signal, false, { lane: 'interactive-read' },
     )
     const mixed = this.mixedItem(raw)
+    const isOwnRoot = !mixed.team_author && Math.trunc(numberValue(mixed.user_id)) === session.userId && isTopLevelWorldRecord(mixed) && isPublicRecordUid(recordUid)
+    const ownPoliciesPromise = isOwnRoot
+      ? this.getWorldRecordExternalIndexPolicies([recordUid], { expectedUserId: session.userId, ...(signal === undefined ? {} : { signal }) }).catch(error => {
+        if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) throw error
+        if (error instanceof ArkmePluginError && error.code === 'world-account-changed') throw error
+        return undefined
+      })
+      : Promise.resolve(undefined)
     const resolvedAvatars = await this.resolveWorldAvatarUrls([mixed], session, signal)
     if (epoch !== this.epoch) throw new ArkmePluginError('world-account-changed', '账号状态已变化', false, 409)
-    const item = await this.worldFeedItem(mixed, session.userId, resolvedAvatars, signal)
+    const [item, ownPolicies] = await Promise.all([
+      this.worldFeedItem(mixed, session.userId, resolvedAvatars, signal, { extensionShareLane: 'interactive-read' }),
+      ownPoliciesPromise,
+    ])
     signal?.throwIfAborted()
     if (!item) throw new ArkmePluginError('world-record-unavailable', '这条公开快记已不可用', false, 404)
-    if (item.isSelf === true && !item.teamAuthor && isTopLevelWorldRecord(mixed)) {
-      await this.hydrateOwnExternalIndexPolicies([{ item, recordUid }], session, signal)
+    if (ownPolicies !== undefined && item.isSelf === true && !item.teamAuthor) {
+      item.externalIndexPolicy = ownPolicies.policies[recordUid] ?? item.externalIndexPolicy ?? 'inherit'
+      item.accountAllowExternalIndex = ownPolicies.allow_external_index
     }
     signal?.throwIfAborted()
     if ((await this.runtime.requireSession()).userId !== session.userId || epoch !== this.epoch) throw new ArkmePluginError('world-account-changed', '账号状态已变化', false, 409)
@@ -499,7 +548,7 @@ export class WorldService {
     if (expectedUserId !== session.userId) throw new ArkmePluginError('world-account-changed', '账号已变化，请重新打开分享', false, 409)
     const recordUid = this.openWorldRecordRef(recordRef, session.userId).recordUid
     const response = await this.runtime.post<Record<string, unknown>>(
-      this.runtime.config.worldBaseUrl, '/api/public/v1/world/read', { record_uid: recordUid }, undefined, [200], signal,
+      this.runtime.config.worldBaseUrl, '/api/public/v1/world/read', { record_uid: recordUid }, undefined, [200], signal, false, { lane: 'interactive-read' },
     ).catch(error => {
       if (error instanceof ArkmePluginError && (error.code === 'arkme-code-404' || error.upstreamStatus === 404)) throw new ArkmePluginError('world-share-unavailable', '这条内容已不可公开分享，请刷新世界', false, 404)
       throw error
@@ -522,7 +571,7 @@ export class WorldService {
     if (epoch !== this.epoch || current.userId !== session.userId || current.refreshToken !== session.refreshToken) {
       throw new ArkmePluginError('world-account-changed', '账号已变化，请重新打开分享', false, 409)
     }
-    return { url, title: stringValue(raw.headline).trim() || `${stringValue(raw.nick_name).trim() || 'Arkme用户'}的世界`, previewText: stringValue(raw.text_content).trim().slice(0, 240) }
+    return { url, title: stringValue(raw.headline).trim() || `${resolveWorldPersonDisplayName(raw.nick_name)}的世界`, previewText: stringValue(raw.text_content).trim().slice(0, 240) }
   }
 
   async getExternalIndexSetting(
@@ -765,22 +814,26 @@ export class WorldService {
     }
     const data = await this.runtime.post<Record<string, unknown>>(this.runtime.config.worldBaseUrl, '/api/public/v1/world/query', {
       team_id: scope[0], parent_record_uid: scope[1], limit: Math.min(50, Math.max(1, Math.trunc(options.limit ?? 20))), before_at: cursor.at ?? 0, after_uid: cursor.uid ?? '',
-    }, undefined, [200], options.signal)
+    }, undefined, [200], options.signal, false, { lane: 'interactive-read' })
     if (!Array.isArray(data.items) || typeof data.has_more !== 'boolean') throw new ArkmePluginError('world-feed-invalid', '世界内容返回异常', true, 502)
     const raw = data.items.map(value => this.mixedItem(value))
     const avatars = await this.resolveWorldAvatarUrls(raw, session, options.signal)
     const projected = await Promise.all(raw.map(async v => {
       const item = await this.worldFeedItem(v, session.userId, avatars, options.signal)
-      return item ? { item, recordUid: stringValue(v.record_uid).trim() } : undefined
+      return item ? { item, recordUid: stringValue(v.record_uid).trim(), knownExtendCount: optionalNonNegativeExtendCount(v.extend_count) } : undefined
     }))
-    const entries = projected.filter((entry): entry is { item: ArkmeWorldFeedItem; recordUid: string } => !!entry)
+    const entries = projected.filter((entry): entry is { item: ArkmeWorldFeedItem; recordUid: string; knownExtendCount: number | undefined } => !!entry)
     const items = entries.map(entry => entry.item)
     if (!options.parentUID) {
       await this.hydrateOwnExternalIndexPolicies(entries, session, options.signal)
     }
     if (epoch !== this.epoch || (await this.runtime.requireSession()).userId !== session.userId) throw new ArkmePluginError('world-account-changed', '账号已变化', false, 409)
     if (data.has_more && (!Number.isSafeInteger(data.before_at) || Number(data.before_at) < 0 || !stringValue(data.after_uid))) throw new ArkmePluginError('world-feed-invalid', '世界分页返回异常', true, 502)
-    return { items, hasMore: data.has_more, ...(data.has_more ? { nextCursor: codec.seal(JSON.stringify({ scope, at: data.before_at, uid: data.after_uid }), 'world-feed-page') } : {}) }
+    return {
+      items,
+      hasMore: data.has_more,
+      ...(data.has_more ? { nextCursor: codec.seal(JSON.stringify({ scope, at: data.before_at, uid: data.after_uid }), 'world-feed-page') } : {}),
+    }
   }
   private mixedItem(value: unknown): Record<string, unknown> {
     const v = objectValue(value), p = objectValue(v.principal)
@@ -794,20 +847,48 @@ export class WorldService {
 
   async listWorldReplies(recordRef: string, options: { limit?: number; cursor?: string; signal?: AbortSignal } = {}): Promise<import('../types.js').ArkmeWorldRepliesPage> {
     const session = await this.runtime.requireSession()
+    const epoch = this.epoch
     const parent = this.openWorldRecordRef(recordRef, session.userId)
-    const page = await this.listMixedFeed({ ...options, parentUID: parent.recordUid })
-    return { items: page.items.map(item => ({
-      interactionRef: item.recordRef, parentRef: recordRef, authorName: item.authorName,
-      ...(item.authorRef ? { authorRef: item.authorRef } : {}),
-      ...(item.teamAuthor ? { teamAuthor: item.teamAuthor, publisher: item.publisher } : {}),
-      ...(item.memberType === undefined ? {} : { memberType: item.memberType }),
-      ...(item.avatarRef ? { avatarRef: item.avatarRef } : {}),
-      ...(item.avatarFallback ? { avatarFallback: item.avatarFallback } : {}),
-      isSelf: !item.teamAuthor && this.openWorldRecordRef(item.recordRef, session.userId).ownerUserId === session.userId,
-      textContent: item.textContent, ...(item.textFormat ? { textFormat: item.textFormat } : {}),
-      createdAtMillis: item.createdAtMillis, publishedAtMillis: item.publishedAtMillis,
-      imageRefs: item.imageRefs, imageCount: item.imageCount, videoCount: item.videoCount, voiceCount: item.voiceCount,
-    })), hasMore: page.hasMore, ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}) }
+    const codec = new TimelineTokenCodec(await this.runtime.stateStore.uniqueCode(), JSON.stringify([this.runtime.config.environment, session.userId]))
+    const scope = [0, parent.recordUid]
+    let cursor: Record<string, unknown> = {}
+    if (options.cursor) {
+      cursor = objectValue(JSON.parse(codec.open(options.cursor, 'world-feed-page')))
+      if (JSON.stringify(cursor.scope) !== JSON.stringify(scope)) throw new ArkmePluginError('world-cursor-invalid', '世界分页已失效，请刷新', false, 409)
+    }
+    const data = await this.runtime.post<Record<string, unknown>>(this.runtime.config.worldBaseUrl, '/api/public/v1/world/query', {
+      team_id: scope[0], parent_record_uid: scope[1], limit: Math.min(50, Math.max(1, Math.trunc(options.limit ?? 20))), before_at: cursor.at ?? 0, after_uid: cursor.uid ?? '',
+    }, undefined, [200], options.signal, false, { lane: 'interactive-read' })
+    if (!Array.isArray(data.items) || typeof data.has_more !== 'boolean') throw new ArkmePluginError('world-feed-invalid', '世界内容返回异常', true, 502)
+    const raw = data.items.map(value => this.mixedItem(value))
+    const avatars = await this.resolveWorldAvatarUrls(raw, session, options.signal)
+    options.signal?.throwIfAborted()
+    const projected = await Promise.all(raw.map(async v => {
+      const item = await this.worldFeedItem(v, session.userId, avatars, options.signal)
+      return item ? { item, knownExtendCount: optionalNonNegativeExtendCount(v.extend_count) } : undefined
+    }))
+    options.signal?.throwIfAborted()
+    const entries = projected.filter((entry): entry is { item: ArkmeWorldFeedItem; knownExtendCount: number | undefined } => !!entry)
+    if (epoch !== this.epoch || (await this.runtime.requireSession()).userId !== session.userId) throw new ArkmePluginError('world-account-changed', '账号已变化', false, 409)
+    if (data.has_more && (!Number.isSafeInteger(data.before_at) || Number(data.before_at) < 0 || !stringValue(data.after_uid))) throw new ArkmePluginError('world-feed-invalid', '世界分页返回异常', true, 502)
+    const nextCursor = data.has_more ? codec.seal(JSON.stringify({ scope, at: data.before_at, uid: data.after_uid }), 'world-feed-page') : undefined
+    return {
+      items: entries.map(({ item, knownExtendCount }) => ({
+        interactionRef: item.recordRef, parentRef: recordRef, authorName: item.authorName,
+        ...(item.authorRef ? { authorRef: item.authorRef } : {}),
+        ...(item.teamAuthor ? { teamAuthor: item.teamAuthor, publisher: item.publisher } : {}),
+        ...(item.memberType === undefined ? {} : { memberType: item.memberType }),
+        ...(item.avatarRef ? { avatarRef: item.avatarRef } : {}),
+        ...(item.avatarFallback ? { avatarFallback: item.avatarFallback } : {}),
+        isSelf: !item.teamAuthor && this.openWorldRecordRef(item.recordRef, session.userId).ownerUserId === session.userId,
+        textContent: item.textContent, ...(item.textFormat ? { textFormat: item.textFormat } : {}),
+        createdAtMillis: item.createdAtMillis, publishedAtMillis: item.publishedAtMillis,
+        imageRefs: item.imageRefs, imageCount: item.imageCount, videoCount: item.videoCount, voiceCount: item.voiceCount,
+        ...(knownExtendCount === undefined ? {} : { extendCount: knownExtendCount }),
+      })),
+      hasMore: data.has_more,
+      ...(nextCursor ? { nextCursor } : {}),
+    }
   }
 
   async listMyWorldFeed(
@@ -1329,7 +1410,10 @@ export class WorldService {
       const uid = stringValue(row.comment_uid), sequence = Number(row.sequence)
       if (!uid || !Number.isSafeInteger(sequence) || sequence <= 0 || before > 0 && sequence >= before) throw new ArkmePluginError('world-notifications-invalid', '世界通知分页异常', true, 502)
       const item = visible.get(uid)
-      return item ? { ...item, unavailable: false, replyToComment: row.reply_to_comment === true } : { interactionRef: await this.worldRecordRef(session.userId, uid), parentRef: '', authorName: '', textContent: '这条回复已不可访问', createdAtMillis: numberValue(row.at), publishedAtMillis: 0, imageCount: 0, videoCount: 0, voiceCount: 0, unavailable: true }
+      const locatorRef = await this.sealWorldNotificationLocator(session.userId, uid)
+      return item
+        ? { ...item, interactionRef: locatorRef, unavailable: false, replyToComment: row.reply_to_comment === true }
+        : { interactionRef: locatorRef, parentRef: '', authorName: '', textContent: '这条回复已不可访问', createdAtMillis: numberValue(row.at), publishedAtMillis: 0, imageCount: 0, videoCount: 0, voiceCount: 0, unavailable: true }
     }))
     const next = Number(data.before_sequence)
     if (data.has_more && (!items.length || !Number.isSafeInteger(next) || next <= 0 || next !== rows.at(-1)?.sequence || before > 0 && next >= before)) throw new ArkmePluginError('world-notifications-invalid', '世界通知分页未推进', true, 502)
@@ -1365,9 +1449,9 @@ export class WorldService {
   async worldNotificationTarget(interactionRef: string, signal?: AbortSignal): Promise<ArkmeWorldNotificationTarget> {
     const epoch = this.epoch
     const session = await this.runtime.requireSession()
-    const uid = this.openWorldRecordRef(interactionRef, session.userId).recordUid
+    const uid = await this.resolveWorldNotificationRecordUid(interactionRef, session.userId)
     const data = await this.runtime.post<Record<string, unknown>>(
-      this.runtime.config.worldBaseUrl, '/api/public/v1/world/thread', { record_uid: uid }, undefined, [200], signal,
+      this.runtime.config.worldBaseUrl, '/api/public/v1/world/thread', { record_uid: uid }, undefined, [200], signal, false, { lane: 'interactive-read' },
     )
     signal?.throwIfAborted()
     if ((await this.runtime.requireSession()).userId !== session.userId || epoch !== this.epoch) throw new ArkmePluginError('world-account-changed', '账号状态已变化', false, 409)
@@ -1377,15 +1461,25 @@ export class WorldService {
     for (let index = 1; index < raw.length; index++) {
       if (raw[index]!.parent_record_uid !== raw[index - 1]!.record_uid) throw new ArkmePluginError('world-thread-invalid', '回复路径返回异常', true, 502)
     }
+    const rootRaw = raw[0]
+    const rootUid = stringValue(rootRaw?.record_uid).trim()
+    const isOwnRoot = rootRaw !== undefined && !rootRaw.team_author && Math.trunc(numberValue(rootRaw.user_id)) === session.userId && isPublicRecordUid(rootUid)
+    const ownPoliciesPromise = isOwnRoot
+      ? this.getWorldRecordExternalIndexPolicies([rootUid], { expectedUserId: session.userId, ...(signal === undefined ? {} : { signal }) }).catch(error => {
+        if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) throw error
+        if (error instanceof ArkmePluginError && error.code === 'world-account-changed') throw error
+        return undefined
+      })
+      : Promise.resolve(undefined)
     const avatars = await this.resolveWorldAvatarUrls(raw, session, signal)
-    const root = await this.worldFeedItem(raw[0], session.userId, avatars, signal)
-    const replies = await Promise.all(raw.slice(1).map(item => this.worldInteractionItem(item, session.userId, avatars)))
-    if (root && root.isSelf === true && !root.teamAuthor) {
-      await this.hydrateOwnExternalIndexPolicies(
-        [{ item: root, recordUid: stringValue(raw[0]?.record_uid).trim() }],
-        session,
-        signal,
-      )
+    const [root, replies, ownPolicies] = await Promise.all([
+      this.worldFeedItem(rootRaw, session.userId, avatars, signal, { extensionShareLane: 'interactive-read' }),
+      Promise.all(raw.slice(1).map(item => this.worldInteractionItem(item, session.userId, avatars))),
+      ownPoliciesPromise,
+    ])
+    if (ownPolicies !== undefined && root && root.isSelf === true && !root.teamAuthor) {
+      root.externalIndexPolicy = ownPolicies.policies[rootUid] ?? root.externalIndexPolicy ?? 'inherit'
+      root.accountAllowExternalIndex = ownPolicies.allow_external_index
     }
     signal?.throwIfAborted()
     if ((await this.runtime.requireSession()).userId !== session.userId || epoch !== this.epoch) throw new ArkmePluginError('world-account-changed', '账号状态已变化', false, 409)
@@ -1396,7 +1490,7 @@ export class WorldService {
   async worldInteractionSummary(signal?: AbortSignal): Promise<ArkmeWorldInteractionSummary> {
     const session = await this.runtime.requireSession()
     const data = await this.runtime.authenticatedWorldPost<Record<string, unknown>>(
-      '/api/v1/world-interaction/summary', {}, session, signal,
+      '/api/v1/world-interaction/summary', {}, session, signal, { lane: 'interactive-read' },
     )
     const unreadCount = Math.max(0, Math.trunc(numberValue(data.unread_count ?? data.unreadCount)))
     const seenThroughSequence = Math.max(0, Math.trunc(numberValue(data.seen_through_sequence ?? data.seenThroughSequence)))
@@ -1725,7 +1819,7 @@ export class WorldService {
     const voiceCount = listValue(item.voices).length
     if (textContent === '' && headline === '' && imageCount + videoCount + voiceCount === 0) return undefined
     return {
-      authorName: stringValue(item.nick_name).trim() || 'Arkme用户', headline, textContent,
+      authorName: resolveWorldPersonDisplayName(item.nick_name), headline, textContent,
       tags: listValue(item.tags).map(stringValue).map(tag => tag.trim()).filter(tag => tag !== ''),
       templateKind: Math.trunc(numberValue(item.template_kind)),
       createdAtMillis: Math.trunc(numberValue(item.created_at)),
@@ -1740,7 +1834,7 @@ export class WorldService {
     viewerUserId: number,
     resolvedAvatars: ReadonlyMap<string, string>,
     signal?: AbortSignal,
-    options: { ownerList?: boolean; accountAllowExternalIndex?: boolean } = {},
+    options: { ownerList?: boolean; accountAllowExternalIndex?: boolean; extensionShareLane?: 'interactive-read' | 'background-read' } = {},
   ): Promise<ArkmeWorldFeedItem | undefined> {
     const item = objectValue(raw)
     const recordUid = stringValue(item.record_uid).trim()
@@ -1770,7 +1864,7 @@ export class WorldService {
       ? worldExtensionPublicationShare(rawExtensionPublication, item)
       : undefined
     if (isExtensionPublication && !isStickerPackPublication && extensionShare === undefined) {
-      extensionShare = await this.extensionPublicationShare(extensionId, signal)
+      extensionShare = await this.extensionPublicationShare(extensionId, signal, options.extensionShareLane)
     }
     const rawImages = listValue(item.images).map(stringValue).map(value => value.trim()).filter(value => value !== '')
     const videoCount = listValue(item.videos).length
@@ -1792,7 +1886,7 @@ export class WorldService {
         `avatar:${String(ownerUserId)}:${rawAvatar.startsWith('file_asset://') ? rawAvatar : worldImageAssetIdentity(avatarUrl)}`,
       )
       : undefined
-    const authorName = stringValue(item.nick_name ?? item.nickname).trim() || 'Arkme用户'
+    const authorName = resolveWorldPersonDisplayName(item.nick_name ?? item.nickname)
     const recordRef = await this.worldRecordRef(viewerUserId, recordUid, {
         ownerUserId,
         authorName,
@@ -1869,41 +1963,55 @@ export class WorldService {
     }
   }
 
-  private async extensionPublicationShare(extensionId: string, signal?: AbortSignal): Promise<ArkmeWorldExtensionShare | undefined> {
+  private async extensionPublicationShare(
+    extensionId: string,
+    signal?: AbortSignal,
+    lane: 'interactive-read' | 'background-read' = 'background-read',
+  ): Promise<ArkmeWorldExtensionShare | undefined> {
+    signal?.throwIfAborted()
     const normalized = extensionId.trim()
     if (normalized === '') return undefined
     const now = Date.now()
     const cached = this.extensionPublicationShareCache.get(normalized)
     if (cached !== undefined && cached.expiresAtMillis > now) return cached.share
-    const inFlight = this.extensionPublicationShareInFlight.get(normalized)
-    if (inFlight !== undefined) return await inFlight
-
-    const load = this.loadExtensionPublicationShare(normalized, signal)
-    this.extensionPublicationShareInFlight.set(normalized, load)
-    try {
-      const share = await load
-      if (this.extensionPublicationShareCache.size >= MAX_ARKME_WORLD_EXTENSION_SHARE_CACHE_ENTRIES) {
-        const oldestKey = this.extensionPublicationShareCache.keys().next().value
-        if (oldestKey !== undefined) this.extensionPublicationShareCache.delete(oldestKey)
-      }
-      this.extensionPublicationShareCache.set(normalized, {
-        ...(share === undefined ? {} : { share }),
-        expiresAtMillis: Date.now() + ARKME_WORLD_EXTENSION_SHARE_CACHE_TTL_MILLIS,
+    const inFlightKey = `${lane}:${normalized}`
+    let shared = this.extensionPublicationShareInFlight.get(inFlightKey)
+    if (shared === undefined) {
+      // Do not bind a single caller's AbortSignal to the shared in-flight request, so one
+      // caller navigating away cannot cancel another caller's lookup; instead race each caller's
+      // signal locally below. Bucket in-flight by lane so interactive-read never blocks behind background-read.
+      shared = this.loadExtensionPublicationShare(normalized, undefined, lane).then(share => {
+        if (this.extensionPublicationShareCache.size >= MAX_ARKME_WORLD_EXTENSION_SHARE_CACHE_ENTRIES) {
+          const oldestKey = this.extensionPublicationShareCache.keys().next().value
+          if (oldestKey !== undefined) this.extensionPublicationShareCache.delete(oldestKey)
+        }
+        this.extensionPublicationShareCache.set(normalized, {
+          ...(share === undefined ? {} : { share }),
+          expiresAtMillis: Date.now() + ARKME_WORLD_EXTENSION_SHARE_CACHE_TTL_MILLIS,
+        })
+        return share
+      }).finally(() => {
+        if (this.extensionPublicationShareInFlight.get(inFlightKey) === shared) {
+          this.extensionPublicationShareInFlight.delete(inFlightKey)
+        }
       })
-      return share
-    } finally {
-      this.extensionPublicationShareInFlight.delete(normalized)
+      this.extensionPublicationShareInFlight.set(inFlightKey, shared)
     }
+    return await raceWithAbortSignal(shared, signal)
   }
 
-  private async loadExtensionPublicationShare(extensionId: string, signal?: AbortSignal): Promise<ArkmeWorldExtensionShare | undefined> {
+  private async loadExtensionPublicationShare(
+    extensionId: string,
+    signal?: AbortSignal,
+    lane: 'interactive-read' | 'background-read' = 'background-read',
+  ): Promise<ArkmeWorldExtensionShare | undefined> {
     try {
       const detail = await this.runtime.extensionPost<unknown>(
         '/api/public/v1/extensions/detail',
         { extension_id: extensionId },
         signal,
         {
-          lane: 'background-read',
+          lane,
           key: `world-extension-share:${extensionId}`,
           cacheMs: ARKME_WORLD_EXTENSION_SHARE_CACHE_TTL_MILLIS,
           failureCooldownMs: 30_000,
@@ -1978,6 +2086,7 @@ export class WorldService {
         { items: unresolved },
         session,
         signal,
+        { lane: 'interactive-read' },
       )
     } catch {
       // Avatar decoration is best-effort; the World feed remains usable with its fallback avatar.
@@ -2049,7 +2158,7 @@ export class WorldService {
         `avatar:${String(ownerUserId)}:${rawAvatar.startsWith('file_asset://') ? rawAvatar : worldImageAssetIdentity(avatarUrl)}`,
       )
       : undefined
-    const authorName = stringValue(item.nick_name ?? item.nickname).trim() || 'Arkme用户'
+    const authorName = resolveWorldPersonDisplayName(item.nick_name ?? item.nickname)
     const interactionRef = await this.worldRecordRef(viewerUserId, recordUid, {
         ownerUserId,
         authorName,
@@ -2058,6 +2167,7 @@ export class WorldService {
           return textPreview === undefined ? {} : { textPreview }
         })(),
       })
+    const knownExtendCount = optionalNonNegativeExtendCount(item.extend_count)
     return {
       interactionRef,
       ...(item.team_author ? { publisher: await this.publicPublisher(item, viewerUserId, resolvedAvatars) } : {}),
@@ -2076,6 +2186,7 @@ export class WorldService {
       imageCount,
       videoCount,
       voiceCount,
+      ...(knownExtendCount === undefined ? {} : { extendCount: knownExtendCount }),
     }
   }
 
@@ -2138,7 +2249,7 @@ export class WorldService {
       ? new Map<number, string>()
       : await this.viewerLabels.privateDisplayNamesByUserIds([userId], { ...(options.signal ? { signal: options.signal } : {}) }).catch(() => new Map<number, string>())
     options.signal?.throwIfAborted()
-    return { userId, displayName: labels.get(userId) ?? entry.authorName ?? 'Arkme用户' }
+    return { userId, displayName: labels.get(userId) ?? resolveWorldPersonDisplayName(entry.authorName) }
   }
 
   /** Resolve viewer-local labels after World content has already been rendered. */
@@ -2210,7 +2321,7 @@ export class WorldService {
     if (epoch !== this.epoch || (await this.runtime.requireSession()).userId !== session.userId) throw new ArkmePluginError('world-account-changed', '账号状态已变化', false, 409)
     return entries.map(({ authorRef, entry }) => ({
       authorRef,
-      authorName: labels.get(entry.ownerUserId!) ?? entry.authorName ?? 'Arkme用户',
+      authorName: labels.get(entry.ownerUserId!) ?? resolveWorldPersonDisplayName(entry.authorName),
       memberType: memberships.get(entry.ownerUserId!) ?? 'unknown',
     }))
   }
@@ -2224,6 +2335,38 @@ export class WorldService {
       if (oldest === undefined) break
       this.worldRecordRefs.delete(oldest)
     }
+  }
+
+  private async sealWorldNotificationLocator(viewerUserId: number, recordUid: string): Promise<string> {
+    const codec = new TimelineTokenCodec(
+      await this.runtime.stateStore.uniqueCode(),
+      JSON.stringify([this.runtime.config.environment, viewerUserId]),
+    )
+    // Deterministic envelope bound to (uniqueCode, environment, viewerUserId) without timestamp,
+    // so notification item.id ("world:" + interactionRef) stays stable across refreshes.
+    const sealed = codec.seal(recordUid, 'world-notification-locator-v1')
+    return `arkme-world-notice-v1.${sealed}`
+  }
+
+  private async resolveWorldNotificationRecordUid(interactionRef: string, viewerUserId: number): Promise<string> {
+    const normalized = interactionRef.trim()
+    if (normalized.startsWith('arkme-world-notice-v1.')) {
+      const token = normalized.slice('arkme-world-notice-v1.'.length)
+      try {
+        const codec = new TimelineTokenCodec(
+          await this.runtime.stateStore.uniqueCode(),
+          JSON.stringify([this.runtime.config.environment, viewerUserId]),
+        )
+        const uid = codec.open(token, 'world-notification-locator-v1').trim()
+        if (uid !== '') {
+          return uid
+        }
+      } catch {
+        // Fall through to unified invalid-ref error below.
+      }
+      throw new ArkmePluginError('world-record-ref-invalid', '世界内容引用无效或已过期，请刷新世界', false, 403)
+    }
+    return this.openWorldRecordRef(normalized, viewerUserId).recordUid
   }
 
   private openWorldRecordRef(recordRef: string, viewerUserId: number): ArkmeWorldRecordRefEntry {

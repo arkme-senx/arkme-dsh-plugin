@@ -18,7 +18,22 @@ function groupItem(value: unknown): PublicGroup {
   if (mode !== 1 && mode !== 2 && mode !== 3) return invalid()
   const request = v.join_request === undefined || v.join_request === null ? undefined : objectValue(v.join_request)
   if (request && request.status !== 1 && request.status !== 2 && request.status !== 3) return invalid()
+  const rawOwner = v.owner_display && typeof v.owner_display === 'object' ? objectValue(v.owner_display) : undefined
+  const ownerDisplay = rawOwner && (rawOwner.kind === 'team' || rawOwner.kind === 'user')
+    ? {
+      kind: rawOwner.kind as 'team' | 'user',
+      ...(typeof rawOwner.user_id === 'number' && rawOwner.user_id > 0 ? { userId: rawOwner.user_id } : {}),
+      ...(stringValue(rawOwner.team_id).trim() ? { teamId: stringValue(rawOwner.team_id).trim() } : {}),
+      name: stringValue(rawOwner.name).trim(),
+      ...(stringValue(rawOwner.jotmo_id).trim() ? { jotmoId: stringValue(rawOwner.jotmo_id).trim() } : {}),
+      ...(stringValue(rawOwner.avatar_url).trim() ? { avatarUrl: stringValue(rawOwner.avatar_url).trim() } : {}),
+    }
+    : undefined
+  const rawPolicy = stringValue(v.team_join_policy).trim()
+  const teamJoinPolicy = rawPolicy === 'open' || rawPolicy === 'disabled' || rawPolicy === 'approval_required' ? rawPolicy : undefined
   return { chatSessionUid: uid(v.chat_session_uid), title: text(v.title), introduction: text(v.introduction), ownerUserId: userId(v.owner_user_id), hasJoined: boolean(v.has_joined), joinMode: mode,
+    ...(ownerDisplay ? { ownerDisplay } : {}),
+    ...(teamJoinPolicy ? { teamJoinPolicy } : {}),
     ...(request ? { joinRequest: { requestUid: uid(request.request_uid), status: request.status as 1 | 2 | 3 } } : {}) }
 }
 function personItem(value: unknown): PublicPerson {
@@ -35,7 +50,11 @@ function introduction(value: string): string {
 /** Chat owns listing, admission and pair identity; Host only adapts DTOs and opens existing sources. */
 export class PublicSocialService {
   private readonly codec: EncryptedReferenceCodec
-  constructor(private readonly runtime: ServiceRuntime, private readonly source: SourceService) {
+  constructor(
+    private readonly runtime: ServiceRuntime,
+    private readonly source: SourceService,
+    private readonly resolveTeamId?: (teamRef: string, actorUserId: number) => Promise<string>,
+  ) {
     this.codec = new EncryptedReferenceCodec(() => runtime.stateStore.uniqueCode(), () => new ArkmePluginError('public-social-reference-invalid', '引用已失效，请重新读取', false, 409))
   }
   private async seal(scope: string, kind: string, value: unknown) { const ref = await this.codec.seal('arkme-social-v1', { scope, kind, value }); await this.session(scope); return ref }
@@ -66,7 +85,8 @@ export class PublicSocialService {
   }
   async queryGroups(input: PublicGroupQuery, signal?: AbortSignal): Promise<PublicGroupPage> {
     if ((input.query?.length ?? 0) > 200 || (input.userId !== undefined && (!Number.isSafeInteger(input.userId) || input.userId <= 0))) throw new ArkmePluginError('public-social-query-invalid', '查询条件无效', false, 400)
-    const data = await this.post('/groups/query', { limit: 30, ...(input.query?.trim() ? { query: input.query.trim() } : {}), ...(input.cursor ? { before_uid: input.cursor } : {}), ...(input.userId ? { user_id: input.userId } : {}), ...(input.relation ? { relation: input.relation } : {}) }, input.accountScope, signal)
+    const ownerTeamId = input.ownerTeamId?.trim()
+    const data = await this.post('/groups/query', { limit: 30, ...(input.query?.trim() ? { query: input.query.trim() } : {}), ...(input.cursor ? { before_uid: input.cursor } : {}), ...(input.userId ? { user_id: input.userId } : {}), ...(ownerTeamId ? { owner_team_id: ownerTeamId } : {}), ...(input.relation ? { relation: input.relation } : {}) }, input.accountScope, signal)
     if (!Array.isArray(data.items) || typeof data.has_more !== 'boolean') return invalid()
     const items = data.items.map(groupItem), hasMore = data.has_more
     const nextCursor = hasMore ? uid(data.next_before_uid) : undefined
@@ -114,11 +134,29 @@ export class PublicSocialService {
     this.source.invalidateSourceListCache(session.userId, 'root')
     return result
   }
-  async joinGroup(chatSessionUid: string, requestUid: string, scope: string, signal?: AbortSignal): Promise<PublicGroupJoinResult> {
-    const data = await this.post('/groups/join', { chat_session_uid: uid(chatSessionUid), request_uid: uid(requestUid) }, scope, signal)
+  async joinGroup(
+    chatSessionUid: string,
+    requestUid: string,
+    scope: string,
+    signal?: AbortSignal,
+    options?: { joinAsTeamRef?: string; inviteNote?: string },
+  ): Promise<PublicGroupJoinResult> {
+    let joinAsTeamId: string | undefined
+    if (options?.joinAsTeamRef?.trim()) {
+      const session = await this.session(scope)
+      if (!this.resolveTeamId) throw new ArkmePluginError('public-social-team-unavailable', '当前环境不支持以团队身份加群', false, 501)
+      joinAsTeamId = await this.resolveTeamId(options.joinAsTeamRef.trim(), session.userId)
+    }
+    const inviteNote = options?.inviteNote?.trim().slice(0, 200)
+    const data = await this.post('/groups/join', {
+      chat_session_uid: uid(chatSessionUid),
+      request_uid: uid(requestUid),
+      ...(joinAsTeamId ? { join_as_team_id: joinAsTeamId } : {}),
+      ...(inviteNote ? { invite_note: inviteNote } : {}),
+    }, scope, signal)
     if (data.chat_session_uid !== chatSessionUid || (data.status !== 'joined' && data.status !== 'pending')) return invalid()
     const group = await this.readGroup(chatSessionUid, scope, signal)
-    const source = data.status === 'joined' ? await this.open(chatSessionUid, scope, 'group_chat', signal) : undefined
+    const source = (!joinAsTeamId && data.status === 'joined') ? await this.open(chatSessionUid, scope, 'group_chat', signal) : undefined
     return { status: data.status, group, ...(source ? { source } : {}) }
   }
   async openPerson(targetUserId: number, scope: string, signal?: AbortSignal): Promise<ArkmeSourceItem> {
@@ -181,8 +219,9 @@ export class PublicSocialService {
       case 'groups': {
         const cursor = input.cursor ? uid(await this.unseal(scope, 'group-cursor', input.cursor)) : undefined
         const profile = input.reference ? userId(await this.unseal(scope, 'person', input.reference)) : undefined
-        const page = await this.queryGroups({ accountScope: scope, ...(input.query ? { query: input.query } : {}), ...(cursor ? { cursor } : {}), ...(profile ? { userId: profile } : {}) }, signal)
-        return { operation: input.operation, accountScope: scope, hasMore: page.hasMore, ...(page.nextCursor ? { nextCursor: await this.seal(scope, 'group-cursor', page.nextCursor) } : {}), items: await Promise.all(page.items.map(async group => ({ reference: await this.seal(scope, 'group', group.chatSessionUid), title: group.title, introduction: group.introduction, hasJoined: group.hasJoined, joinMode: group.joinMode, approvalStatus: group.joinRequest?.status }))) }
+        const ownerTeamId = input.ownerTeamRef?.trim() && this.resolveTeamId ? await this.resolveTeamId(input.ownerTeamRef.trim(), session.userId) : undefined
+        const page = await this.queryGroups({ accountScope: scope, ...(input.query ? { query: input.query } : {}), ...(cursor ? { cursor } : {}), ...(profile ? { userId: profile } : {}), ...(ownerTeamId ? { ownerTeamId } : {}) }, signal)
+        return { operation: input.operation, accountScope: scope, hasMore: page.hasMore, ...(page.nextCursor ? { nextCursor: await this.seal(scope, 'group-cursor', page.nextCursor) } : {}), items: await Promise.all(page.items.map(async group => ({ reference: await this.seal(scope, 'group', group.chatSessionUid), title: group.title, introduction: group.introduction, hasJoined: group.hasJoined, joinMode: group.joinMode, approvalStatus: group.joinRequest?.status, ...(group.ownerDisplay ? { ownerDisplay: group.ownerDisplay } : {}), ...(group.teamJoinPolicy ? { teamJoinPolicy: group.teamJoinPolicy } : {}) }))) }
       }
       case 'people': {
         const cursor = input.cursor ? userId(await this.unseal(scope, 'person-cursor', input.cursor)) : undefined
@@ -206,7 +245,13 @@ export class PublicSocialService {
     switch (input.operation) {
       case 'join': {
         const id = uid(await this.unseal(scope, 'group', input.reference ?? '')), group = await this.readGroup(id, scope, signal)
-        const result = await this.joinGroup(id, group.joinRequest?.status !== 3 && group.joinRequest ? group.joinRequest.requestUid : uid(input.requestId ?? ''), scope, signal)
+        const result = await this.joinGroup(
+          id,
+          group.joinRequest?.status !== 3 && group.joinRequest ? group.joinRequest.requestUid : uid(input.requestId ?? ''),
+          scope,
+          signal,
+          input.joinAsTeamRef ? { joinAsTeamRef: input.joinAsTeamRef, ...(input.inviteNote ? { inviteNote: input.inviteNote } : {}) } : undefined,
+        )
         return { operation: 'join', status: result.status, ...(result.source ? { source: sourceResult(result.source) } : {}) }
       }
       case 'chat': return { operation: 'chat', ...sourceResult(await this.openPerson(userId(await this.unseal(scope, 'person', input.reference ?? '')), scope, signal)) }

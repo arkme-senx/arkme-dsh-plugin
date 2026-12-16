@@ -1,4 +1,52 @@
+// PARITY_SPEC: docs/feature-parity/team-group-owner.md (跨端对齐必读：团队群主/团队加群/同归属转让默认转全历史契约)
 import type { ArkmeTeam, ArkmeSourceItem } from './types.js'
+
+export type GroupOwnerKind = 'user' | 'team'
+export type GroupTeamJoinPolicy = 'approval_required' | 'open' | 'disabled'
+export interface GroupOwnerDisplay {
+  kind: GroupOwnerKind
+  userId?: number
+  teamId?: string
+  name: string
+  jotmoId?: string
+  avatarUrl?: string
+}
+export interface GroupGovernanceActingAs {
+  kind: 'personal' | 'team'
+  teamId?: string
+  teamName?: string
+  teamJotmoId?: string
+  teamRole?: number
+  roleLabel?: string
+}
+export interface GroupGovernanceCapabilities {
+  canViewConfig: boolean
+  canEditConfig: boolean
+  canRename: boolean
+  canManageMembers: boolean
+  canManageTeams: boolean
+  canManageApprovals: boolean
+  canManageAIPolishRules: boolean
+  canManageAIPolishModel: boolean
+  canViewLeaveEvents: boolean
+  canWithdrawOthers: boolean
+  canTransferOwner: boolean
+  canDissolve: boolean
+  hasGovernanceAccess: boolean
+}
+export interface GroupOwnerTransferInput {
+  targetOwnerKind: GroupOwnerKind
+  targetTeamRef?: string
+  /** Personal-to-team default MUST be true ("所有历史一并转"). */
+  shareHistoryWithTeam?: boolean
+  keepPersonalMember?: boolean
+  keepOldTeamMember?: boolean
+}
+export interface GroupOwnerTransferResult {
+  status: 'ok'
+  ownerDisplay: GroupOwnerDisplay
+  source?: ArkmeSourceItem
+}
 
 /** Team membership supplies identity candidates. It does not grant teammates group access. */
 export interface TeamGroupContext {
@@ -28,36 +76,40 @@ export interface TeamPublicCard {
 }
 
 export interface TeamRepresentationSelection {teamRef:string;membershipKind:'owner'|'member';membershipRevision:number;groupJoinAt:number;groupMembershipUid?:string;groupMembershipRevision?:number}
-export interface TeamRepresentationDisplay {name:string;jotmoId:string}
+export interface TeamRepresentationDisplay {name:string;jotmoId:string;avatarUrl?:string}
 export interface TeamRepresentationSnapshot extends TeamRepresentationSelection, TeamRepresentationDisplay {}
 export interface TeamGroupIdentity {team:ArkmeTeam;selection:TeamRepresentationSelection}
 export interface TeamRepresentationSendOptions {representation?:TeamRepresentationSelection;sendAtMillis?:number}
 
 export interface TeamGroupJoinContext {
   state:'ready' | 'backend_pending'
-  teams:Array<ArkmeTeam & {key:string;joined:boolean;revision:number}>
+  teams:Array<ArkmeTeam & {key:string;joined:boolean;revision:number;canManageTeam?:boolean;teamRole?:number}>
+  canInviteExternalTeam?:boolean
+  teamJoinPolicy?:GroupTeamJoinPolicy
+  ownerDisplay?:GroupOwnerDisplay
 }
-export type TeamGroupCommandAction = 'join'|'leave'|'remove'|'approve'|'reject'
+export type TeamGroupCommandAction = 'join'|'leave'|'remove'|'approve'|'reject'|'invite'|'accept_invite'|'decline_invite'
 export interface TeamGroupCommandInput {
-  sourceRef:string;teamRef:string;requestUid:string;action:TeamGroupCommandAction
+  sourceRef?:string;chatSessionUid?:string;teamRef?:string;targetTeamJotmoId?:string;inviteNote?:string;requestUid:string;action:TeamGroupCommandAction
   expectedRevision:number;admissionRef?:string
 }
 export interface TeamGroupCommandResult {
-  state:'joined'|'pending'|'rejected'|'left'|'removed'|'not_found'
+  state:'joined'|'pending'|'invited'|'rejected'|'left'|'removed'|'not_found'
   accessStatus:'available'|'unavailable'|'unknown'
   receiptRef?:string;revision?:number
 }
-export interface TeamGroupParticipant {key:string;mentionRef:string;teamRef:string;name:string;jotmoId:string;revision:number;canLeave?:boolean}
-export interface TeamGroupApproval {key:string;revision:number;admissionRef:string;teamRef:string;name:string;jotmoId:string;requestedAt:number}
+export interface TeamGroupParticipant {key:string;mentionRef:string;teamRef:string;name:string;jotmoId:string;revision:number;canLeave?:boolean;role?:'owner'|'member';isOwner?:boolean;visibleFromSeq?:number}
+export interface TeamGroupApproval {key:string;revision:number;admissionRef:string;teamRef:string;name:string;jotmoId:string;requestedAt:number;inviteNote?:string}
+export interface TeamGroupInvite {key:string;revision:number;admissionRef:string;chatSessionUid:string;groupTitle:string;teamRef:string;teamName:string;teamJotmoId:string;inviteNote?:string;requestedAt:number}
 export interface TeamGroupParticipantsPage extends TeamGroupPage<TeamGroupParticipant> {canManage:boolean;leaveAvailable:boolean}
 export type TeamGroupRequest =
   | {operation:'join-context';sourceRef:string}
   | {operation:'command';command:TeamGroupCommandInput}
   | {operation:'status';requestUid:string}
   | {operation:'participants'|'approvals';sourceRef:string;cursor?:string;limit?:number}
-  | {operation:'directory';teamRef:string;cursor?:string;limit?:number}
+  | {operation:'directory'|'invites';teamRef:string;cursor?:string;limit?:number}
 export interface TeamGroupPage<T> {items:T[];hasMore:boolean;nextCursor?:string}
-export type TeamGroupResponse = TeamGroupJoinContext | TeamGroupCommandResult | TeamGroupParticipantsPage | TeamGroupPage<TeamGroupApproval|ArkmeSourceItem>
+export type TeamGroupResponse = TeamGroupJoinContext | TeamGroupCommandResult | TeamGroupParticipantsPage | TeamGroupPage<TeamGroupApproval|TeamGroupInvite|ArkmeSourceItem>
 
 export interface TeamGroupSourceCard {
   ref:string;key:string;source:ArkmeSourceItem;activityAt:number;latestRef:string

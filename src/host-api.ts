@@ -1363,6 +1363,7 @@ export async function dispatchArkmeHostOperation(
   if (operation === 'team.app.group.context') return await service.executeTeamApp(operation, params, requestSignal)
   if (operation === 'team.app.outbound.open') return await service.executeTeamApp(operation, params, requestSignal)
   if (operation === 'team.app.public-card') return await service.executeTeamApp(operation, params, requestSignal)
+  if (operation === 'team.app.member.set-role') return await service.executeTeamApp(operation, params, requestSignal)
   if (operation.startsWith('team.app.')) return await service.executeTeamApp(operation as TeamAppOperation, params, requestSignal)
   if (operation === 'record.app.detail') return await service.personalRecordDetail(String(params.recordUid ?? ''), requestSignal)
   if (operation.startsWith('app.migration.')) {
@@ -2007,7 +2008,13 @@ export async function dispatchArkmeHostOperation(
     case 'group.create': return await service.createGroup(
       stringParam(params, 'title'),
       stringParam(params, 'clientMutationId'),
-      { ...(params.isPublic === undefined ? {} : { isPublic: requiredBooleanParam(params, 'isPublic') }), ...(params.introduction === undefined ? {} : { introduction: stringParam(params, 'introduction') }), ...(params.accountScope === undefined ? {} : { accountScope: stringParam(params, 'accountScope') }), ...(requestSignal ? { signal: requestSignal } : {}) },
+      {
+        ...(params.isPublic === undefined ? {} : { isPublic: requiredBooleanParam(params, 'isPublic') }),
+        ...(params.introduction === undefined ? {} : { introduction: stringParam(params, 'introduction') }),
+        ...(params.accountScope === undefined ? {} : { accountScope: stringParam(params, 'accountScope') }),
+        ...(typeof params.ownerTeamRef === 'string' && params.ownerTeamRef.trim() !== '' ? { ownerTeamRef: params.ownerTeamRef.trim() } : {}),
+        ...(requestSignal ? { signal: requestSignal } : {}),
+      },
     )
     case 'group.private.context': return await service.privateGroupContext({ sourceRef: stringParam(params, 'sourceRef'), accountScope: stringParam(params, 'accountScope') }, requestSignal)
     case 'identity.person.read':
@@ -2048,12 +2055,21 @@ export async function dispatchArkmeHostOperation(
     case 'social.groups.requests.resolve': return await service.resolvePublicGroupJoinRequest(stringParam(params, 'sourceRef'), stringParam(params, 'accountScope'), stringParam(params, 'requestRef'), requiredBooleanParam(params, 'approved'), requestSignal)
     case 'social.groups.query': {
       const userId = optionalPositiveIntegerParam(params, 'userId')
+      const ownerTeamId = typeof params.ownerTeamId === 'string' && params.ownerTeamId.trim() !== '' ? params.ownerTeamId.trim() : undefined
       const relation = params.relation
       if (relation !== undefined && relation !== 'created' && relation !== 'joined') throw new ArkmePluginError('public-social-query-invalid', '群聊查询范围无效', false, 400)
-      return await service.queryPublicGroups({ accountScope: stringParam(params, 'accountScope'), query: stringParam(params, 'query'), cursor: stringParam(params, 'cursor'), ...(userId ? { userId } : {}), ...(relation ? { relation } : {}) }, requestSignal)
+      return await service.queryPublicGroups({ accountScope: stringParam(params, 'accountScope'), query: stringParam(params, 'query'), cursor: stringParam(params, 'cursor'), ...(userId ? { userId } : {}), ...(ownerTeamId ? { ownerTeamId } : {}), ...(relation ? { relation } : {}) }, requestSignal)
     }
     case 'social.groups.read': return await service.readPublicGroup(stringParam(params, 'chatSessionUid'), stringParam(params, 'accountScope'), requestSignal)
-    case 'social.groups.join': return await service.joinPublicGroup(stringParam(params, 'chatSessionUid'), stringParam(params, 'requestUid'), stringParam(params, 'accountScope'), requestSignal)
+    case 'social.groups.join': return await service.joinPublicGroup(
+      stringParam(params, 'chatSessionUid'),
+      stringParam(params, 'requestUid'),
+      stringParam(params, 'accountScope'),
+      requestSignal,
+      typeof params.joinAsTeamRef === 'string' && params.joinAsTeamRef.trim() !== ''
+        ? { joinAsTeamRef: params.joinAsTeamRef.trim(), ...(typeof params.inviteNote === 'string' ? { inviteNote: params.inviteNote } : {}) }
+        : undefined,
+    )
     case 'social.groups.open': return await service.openPublicGroup(stringParam(params, 'chatSessionUid'), stringParam(params, 'accountScope'), requestSignal)
     case 'social.groups.settings': return await service.publicGroupSettings(stringParam(params, 'sourceRef'), stringParam(params, 'accountScope'), requestSignal)
     case 'social.groups.settings.set': return await service.setPublicGroup(stringParam(params, 'sourceRef'), stringParam(params, 'accountScope'), requiredBooleanParam(params, 'isPublic'), stringParam(params, 'introduction'), requestSignal)
@@ -3861,6 +3877,21 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     )
     case 'group.leave': return await service.leaveGroup(stringParam(params, 'sourceRef'))
     case 'group.dissolve': return await service.dissolveGroup(stringParam(params, 'sourceRef'))
+    case 'group.owner.transfer': {
+      const targetOwnerKind = stringParam(params, 'targetOwnerKind')
+      if (targetOwnerKind !== 'team' && targetOwnerKind !== 'user') throw new ArkmePluginError('group-transfer-invalid', '目标群主类型无效', false, 400)
+      return await service.transferGroupOwner(
+        stringParam(params, 'sourceRef'),
+        {
+          targetOwnerKind,
+          ...(typeof params.targetTeamRef === 'string' && params.targetTeamRef.trim() !== '' ? { targetTeamRef: params.targetTeamRef.trim() } : {}),
+          shareHistoryWithTeam: params.shareHistoryWithTeam !== false,
+          ...(typeof params.keepPersonalMember === 'boolean' ? { keepPersonalMember: params.keepPersonalMember } : {}),
+          ...(typeof params.keepOldTeamMember === 'boolean' ? { keepOldTeamMember: params.keepOldTeamMember } : {}),
+        },
+        requestSignal,
+      )
+    }
     case 'group.report': return await service.reportGroup(
       stringParam(params, 'sourceRef'),
       stringParam(params, 'reason'),

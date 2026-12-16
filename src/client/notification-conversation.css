@@ -12,7 +12,12 @@
 .arkme-notification-time { display: block; margin: 15px 0 22px; text-align: center; font-size: 11px; line-height: 18px; color: var(--dsw-alias-label-caption, #a3a8ae); }
 .arkme-notification-message-row { display: flex; align-items: flex-start; gap: 12px; }
 .arkme-notification-identity { flex: none; display: flex; flex-direction: column; align-items: center; gap: 5px; width: 50px; }
+.arkme-notification-avatar-wrap { position: relative; flex: none; width: 40px; height: 40px; display: inline-flex; align-items: center; justify-content: center; }
 .arkme-notification-avatar { flex: none; display: grid; place-items: center; width: 40px; height: 40px; border-radius: 50%; background: var(--dsw-alias-state-business-tertiary, #eef1f8); color: var(--dsw-alias-label-secondary, #68707c); }
+.arkme-notification-avatar--actor { overflow: hidden; font-size: 14px; font-weight: 600; line-height: 1; }
+.arkme-notification-avatar-img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.arkme-notification-avatar-badge { position: absolute; right: -2px; bottom: -2px; width: 16px; height: 16px; border-radius: 50%; display: grid; place-items: center; background: var(--dsw-alias-bg-base, #fff); color: var(--dsw-alias-label-secondary, #68707c); box-shadow: 0 0 0 1px var(--dsw-alias-border-l1, rgba(0,0,0,.08)); }
+.arkme-notification-avatar-badge-icon { display: block; width: 11px; height: 11px; background: currentColor; mask-size: contain; mask-repeat: no-repeat; mask-position: center; -webkit-mask-size: contain; -webkit-mask-repeat: no-repeat; -webkit-mask-position: center; }
 .arkme-notification-avatar-icon { display: block; width: 23px; height: 23px; background: currentColor; mask-size: contain; mask-repeat: no-repeat; mask-position: center; -webkit-mask-size: contain; -webkit-mask-repeat: no-repeat; -webkit-mask-position: center; }
 .arkme-notification-message-content { min-width: 0; max-width: min(760px, calc(100% - 62px)); }
 .arkme-notification-sender { font-size: 11px; line-height: 1.2; text-align: center; overflow-wrap: anywhere; color: var(--dsw-alias-label-secondary, #68707c); }

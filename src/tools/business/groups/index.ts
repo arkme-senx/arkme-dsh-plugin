@@ -160,7 +160,42 @@ const commonGroups = defineArkmeCoreToolModule({
   },
 })
 
+const transferOwnerToolModule = defineArkmeCoreToolModule({
+  meta: {
+    id: 'business.group.owner-transfer.v1', toolName: 'arkme_group_owner_transfer', kind: 'business', phase: 'core',
+    effect: 'write', grant: 'explicit-user-write', profiles: ['business', 'hybrid'],
+  },
+  create(ports) {
+    return defineTool({
+      name: 'arkme_group_owner_transfer',
+      description: 'Transfer group ownership between personal ownership and a team owned by the same user (same-owner transfer). When transferring from personal to team, share_history_with_team defaults to true (all history shared with the team). Call only after explicit human confirmation.',
+      parameters: {
+        group_source_ref: { type: 'string', required: true, description: 'Account-bound group_chat source_ref.' },
+        target_owner_kind: { type: 'string', enum: ['team', 'user'], required: true, description: 'Target owner kind: team or user.' },
+        target_team_ref: { type: 'string', description: 'Required opaque teamRef when target_owner_kind is team.' },
+        share_history_with_team: { type: 'boolean', description: 'When transferring to a team: true (default) shares all history from seq 1; false only exposes new messages after transfer.' },
+        keep_personal_member: { type: 'boolean', description: 'When transferring personal -> team: whether actor remains a personal member (default true).' },
+        keep_old_team_member: { type: 'boolean', description: 'When transferring team -> personal: whether old owner team stays as a participant team (default true).' },
+      },
+      output: TEXT_OUTPUT,
+      async execute(args, exec) {
+        return taggedJSON('Arkme 群主转让结果', await ports.transferGroupOwner(
+          args.group_source_ref,
+          {
+            targetOwnerKind: args.target_owner_kind as 'team' | 'user',
+            ...(typeof args.target_team_ref === 'string' && args.target_team_ref.trim() !== '' ? { targetTeamRef: args.target_team_ref.trim() } : {}),
+            shareHistoryWithTeam: args.share_history_with_team !== false,
+            ...(typeof args.keep_personal_member === 'boolean' ? { keepPersonalMember: args.keep_personal_member } : {}),
+            ...(typeof args.keep_old_team_member === 'boolean' ? { keepOldTeamMember: args.keep_old_team_member } : {}),
+          },
+          exec.signal,
+        ))
+      },
+    })
+  },
+})
+
 export const groupMemberToolModules: readonly ArkmeToolModule[] = [
   candidates, add, remove, restrictions, setRestriction, selfNickname, setSelfNickname, commonGroups,
 ]
-export const groupToolModules = [createGroupToolModule, renameGroupToolModule] as const
+export const groupToolModules = [createGroupToolModule, renameGroupToolModule, transferOwnerToolModule] as const

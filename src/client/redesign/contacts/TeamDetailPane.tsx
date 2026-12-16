@@ -288,6 +288,19 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView }: { accountKey
     })
   }
 
+  const setMemberRole = async (member: TeamMembers['items'][number], nextRole: 'admin' | 'member') => {
+    if (removing) return
+    const controller = controllerRef.current
+    setRemoving(member.userRef)
+    try {
+      await callArkme('team.app.member.set-role', { userRef: member.userRef, role: nextRole }, controller?.signal)
+      if (controller?.signal.aborted) return
+      setRemoving(''); await load(undefined, true)
+    } catch (error) {
+      if (!controller?.signal.aborted) setState(current => ({ ...current, message: loadErrorMessage(error) }))
+    } finally { if (!controller?.signal.aborted) setRemoving('') }
+  }
+
   const removeMember = async () => {
     if (!confirmRemoval || removing) return
     const member = confirmRemoval, controller = controllerRef.current
@@ -457,6 +470,7 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView }: { accountKey
             </span>
             <TeamMemberCodexEntry sync={member.codexSync} name={member.displayName} identityAvailable={!!member.jotmoId}
               busy={codexBusy} onOpen={() => { void openCodex(member) }} onRetry={() => refreshMemberSync(member)} />
+            {(member.canSetRole === true || (page.team.currentUserRole === 'owner' && member.role !== 'owner')) && <button type="button" className="arkme-team-action" disabled={!!removing} onClick={() => { void setMemberRole(member, member.role === 'admin' ? 'member' : 'admin') }}>{tr(member.role === 'admin' ? '取消管理员' : '设为管理员')}</button>}
             {member.canRemove && <button type="button" className="arkme-team-action" disabled={!!removing} onClick={() => { setConfirmRemoval({ userRef: member.userRef, name: member.displayName }) }}>{tr('移除')}</button>}</span>
           </div>)}
           {state.message !== undefined && <div className="arkme-team-member-more-error" role="alert">{state.message}</div>}

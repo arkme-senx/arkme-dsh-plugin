@@ -4788,7 +4788,7 @@ nextPublic = next
         ...(thoughtReplyFromWire(data.thought_reply) ? { thoughtReply:thoughtReplyFromWire(data.thought_reply)! } : {}),
  ...(data.visibility==='user' && typeof data.private_reply_ref==='string' ? {privateThoughtReply:true,privateThoughtReplyRef:data.private_reply_ref} : {}),
         recordUid: createdRecordUid,
-        ...(representation === undefined ? {} : { representation: { name: representation.name, jotmoId: representation.jotmoId } }),
+        ...(representation === undefined ? {} : { representation: { name: representation.name, jotmoId: representation.jotmoId, ...(representation.avatarUrl ? { avatarUrl: representation.avatarUrl } : {}) } }),
         parentRecordUid: stringValue(data.reply_to_record_uid) || reference.recordUid,
         recordOwnerUserId: session.userId,
         level: extensionLevel,
