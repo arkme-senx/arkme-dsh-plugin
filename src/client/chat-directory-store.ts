@@ -631,6 +631,7 @@ export class ArkmeChatDirectoryStore {
   }>()
   private readonly sourceKeysByRef = new Map<string, string>()
   private readonly restoredSourceRevisions = new Map<string, number>()
+  private readonly recheckSourceKeys = new Set<string>()
 
   constructor(options: ArkmeChatDirectoryStoreOptions = {}) {
     this.prepareLoad = options.prepareLoad
@@ -691,6 +692,7 @@ export class ArkmeChatDirectoryStore {
     this.optimisticUnreadBackups.clear()
     this.sourceKeysByRef.clear()
     this.restoredSourceRevisions.clear()
+    this.recheckSourceKeys.clear()
     if (this.snapshot.sources.length > 0 || this.snapshot.baselineReady || this.snapshot.isRefreshing || this.snapshot.rootReadError !== undefined || hadLocalMetadata) this.commit([])
   }
 
@@ -979,7 +981,30 @@ export class ArkmeChatDirectoryStore {
     if (baselineChanged || reconciled !== this.snapshot.sources) this.commit([...reconciled])
   }
 
+  applySyncAccessProjections(projections: readonly ChatSyncProjection[]): void {
+    let changed = false
+    for (const { sourceKey, reset } of projections) {
+      if (!reset) continue
+      if (reset === 'recheck') {
+        if (!this.recheckSourceKeys.has(sourceKey)) {
+          this.recheckSourceKeys.add(sourceKey)
+          changed = true
+        }
+      } else if (this.recheckSourceKeys.delete(sourceKey)) {
+        changed = true
+      }
+    }
+    if (changed && this.snapshot.sources.length > 0) this.commit([...this.snapshot.sources])
+  }
+
   private commit(sources: ArkmeSourceItem[]): void {
+    if (this.recheckSourceKeys.size > 0) {
+      sources = sources.map(source => (
+        this.recheckSourceKeys.has(directorySourceIdentity(source))
+          ? stripUnverifiedClearedChatPreview(source)
+          : source
+      ))
+    }
     if (this.snapshot.baselineReady !== this.baselineReady || this.snapshot.isRefreshing !== this.isRefreshing
       || (this.snapshot.sources.length === 0) !== (sources.length === 0)) {
       homeTourDiagnostic('directory-state-change', {
@@ -1296,6 +1321,7 @@ export class ArkmeChatDirectoryStore {
     this.optimisticUnreadBackups.clear()
     this.sourceKeysByRef.clear()
     this.restoredSourceRevisions.clear()
+    this.recheckSourceKeys.clear()
     if (this.snapshot.sources.length > 0 || this.snapshot.baselineReady || this.snapshot.isRefreshing || this.snapshot.rootReadError !== undefined) this.commit([])
   }
 
@@ -1452,11 +1478,13 @@ export class ArkmeChatTimelineDeltaStore {
     for (const { sourceKey, reset, changes } of projections) {
       const previous = this.getSnapshotForSource(sourceKey)
       const next = new Map(reset ? undefined : previous.syncChanges)
+      let visibilityChanged = false
       for (const change of changes) {
         const old = next.get(change.itemKey)
         // Personal-deletion tombstones (`!change.item`) must unconditionally supersede older body projections;
         // restored hydrated bodies (`change.item`) supersede a zero-revision personal-deletion tombstone.
         if (old && change.item && !(old.revision === 0 && !old.item) && old.revision > change.revision) continue
+        if (!change.item || (old && !old.item && old.revision === 0)) visibilityChanged = true
         next.delete(change.itemKey)
         next.set(change.itemKey, change)
       }
@@ -1479,7 +1507,7 @@ export class ArkmeChatTimelineDeltaStore {
       this.sourceSnapshots.delete(sourceKey)
       this.sourceSnapshots.set(sourceKey, {
         ...previous, syncChanges: next, syncChangeBytes: bytes,
-        ...(overflow || reset ? { revision: previous.revision + 1, invalidationRevision: previous.invalidationRevision + 1 } : {}),
+        ...(overflow || reset || visibilityChanged ? { revision: previous.revision + 1, invalidationRevision: previous.invalidationRevision + 1 } : {}),
         ...(reset ? { syncReset: { access: reset }, items: [], removedItemKeys: [] } : {}),
       })
       if (reset) this.changeCursorsBySource.delete(sourceKey)

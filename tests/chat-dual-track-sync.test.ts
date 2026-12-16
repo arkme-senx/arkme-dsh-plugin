@@ -17,7 +17,7 @@ import {
 import { UnifiedTimelineCache } from '../src/unified-timeline-cache.js'
 import { ChatMessageSyncService } from '../src/services/chat-message-sync-service.js'
 import { ConversationDirectoryService } from '../src/services/conversation-directory-service.js'
-import { ArkmeChatTimelineDeltaStore } from '../src/client/chat-directory-store.js'
+import { ArkmeChatDirectoryStore, ArkmeChatTimelineDeltaStore } from '../src/client/chat-directory-store.js'
 import { ArkmePluginError, ServiceRuntime } from '../src/services/service.js'
 import type { ArkmeSourceItem, ArkmeSourceList } from '../src/types.js'
 
@@ -858,5 +858,115 @@ describe('P2.2 dual-track sync store and service', () => {
     } finally {
       s.close()
     }
+  })
+
+  it('handles direct recheck accessible=true with a new JoinAt membership_version without intermediate restricted commit', async () => {
+    let sentChange = false
+    const post = vi.fn(async (route: string, data: Record<string, unknown>) => {
+      if (route === CHAT_MESSAGE_SYNC_ACCOUNT_DIFF_ROUTE) {
+        if (data.after_account_pts === 0 && data.limit === 1) {
+          return { head_account_pts: 10, next_account_pts: 10, has_more: false, reset_required: false, changes: [] }
+        }
+        if (!sentChange) {
+          sentChange = true
+          return {
+            head_account_pts: 11,
+            next_account_pts: 11,
+            has_more: false,
+            reset_required: false,
+            changes: [{ pts: 11, op_type: 'membership_change', chat_session_uid: 'chat', event_id: 'acct:11' }],
+          }
+        }
+        return { head_account_pts: 11, next_account_pts: 11, has_more: false, reset_required: false, changes: [] }
+      }
+      if (route === CHAT_MESSAGE_SYNC_SESSION_DIFF_ROUTE) {
+        return {
+          chat_session_uid: 'chat',
+          session_kind: 2,
+          accessible: true,
+          membership_revision: 12,
+          head_session_pts: 20,
+          next_session_pts: 20,
+          has_more: false,
+          reset_required: false,
+          changes: [{ cursor: 20, rel_uid: '2', seq: 2, revision: 1 }],
+        }
+      }
+      if (data.mode === 'unread_manifest') {
+        return { manifest_only: true, checkpoint: 'cp1', has_more: false, retry: false, sessions: [{ ...head, session_kind: 2, membership_version: 2, manifest: [] }] }
+      }
+      return {
+        manifest_only: false,
+        checkpoint: 'cp1',
+        has_more: false,
+        retry: false,
+        sessions: [{
+          ...head,
+          session_kind: 2,
+          membership_version: 555,
+          position: { cursor: 500, membership_version: 555, initialized: true },
+          items: [{ ...row(2), relation: { rel_uid: '2', seq: 2 }, record: {} }],
+        }],
+      }
+    })
+    const s = setup(post)
+    try {
+      s.service.start()
+      await vi.waitFor(() => expect(s.updates.at(-1)).toMatchObject({ phase: 'idle', pending: 0 }), { timeout: 8000 })
+      expect(s.projections.some(p => p.sourceKey === 'source:chat' && p.reset === 'restricted')).toBe(false)
+      const local = s.cache.sync({ action: 'read', scope: JSON.stringify(['test', 1, 'chat']), limit: 10 }) as { events: unknown[] } | undefined
+      expect(local?.events).toHaveLength(1)
+    } finally {
+      s.close()
+    }
+  })
+
+  it('keeps browser directory previews redacted across late realtime upserts while recheck is pending', () => {
+    const dir = new ArkmeChatDirectoryStore()
+    dir.activateAccount('test:1')
+    dir.publish([{
+      sourceRef: 'ref-1',
+      sourceKey: 'key-1',
+      kind: 'group_chat',
+      displayName: 'Group 1',
+      activeAtMillis: 1000,
+      unreadCount: 1,
+      latestSequence: 10,
+      latestPreview: 'sensitive-msg',
+      latestPreviewState: 'has_preview',
+      latestPreviewUnavailable: false,
+    }])
+    expect(dir.getSnapshot().sources[0]?.latestPreview).toBe('sensitive-msg')
+    dir.applySyncAccessProjections([{ sourceKey: 'key-1', reset: 'recheck', changes: [] }])
+    expect(dir.getSnapshot().sources[0]?.latestPreview).toBeUndefined()
+    // A late realtime sessions-delta upsert must not resurrect the unverified preview while recheck is pending.
+    dir.upsert({
+      sourceRef: 'ref-1',
+      sourceKey: 'key-1',
+      kind: 'group_chat',
+      displayName: 'Group 1',
+      activeAtMillis: 2000,
+      unreadCount: 2,
+      latestSequence: 11,
+      latestPreview: 'late-realtime-leak',
+      latestPreviewState: 'has_preview',
+      latestPreviewUnavailable: false,
+    }, 'key-1')
+    expect(dir.getSnapshot().sources[0]?.latestPreview).toBeUndefined()
+    // Once accessible is confirmed, new previews display normally again.
+    dir.applySyncAccessProjections([{ sourceKey: 'key-1', reset: 'accessible', changes: [] }])
+    dir.upsert({
+      sourceRef: 'ref-1',
+      sourceKey: 'key-1',
+      kind: 'group_chat',
+      displayName: 'Group 1',
+      activeAtMillis: 3000,
+      unreadCount: 0,
+      latestSequence: 12,
+      latestPreview: 'verified-msg',
+      latestPreviewState: 'has_preview',
+      latestPreviewUnavailable: false,
+    }, 'key-1')
+    expect(dir.getSnapshot().sources[0]?.latestPreview).toBe('verified-msg')
   })
 })

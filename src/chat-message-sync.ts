@@ -134,7 +134,7 @@ export type ChatSyncCommand =
   | { action: 'manifest' | 'commit'; account: string; epoch: number; expectedCheckpoint: string; page: Omit<ChatSyncPage, 'bodies'>; ticket: number; now: number; scoped?: boolean }
   | { action: 'freeze' | 'finish'; account: string; epoch: number }
   | { action: 'pending'; account: string; epoch: number; now: number; limit: number; uid?: string }
-  | { action: 'ranges'; account: string; epoch: number }
+  | { action: 'ranges'; account: string; epoch: number; uid?: string }
   | { action: 'stage-account-anchor'; account: string; epoch: number; anchorHead: number; rebuildBaseline: boolean }
   | {
     action: 'commit-account-diff'

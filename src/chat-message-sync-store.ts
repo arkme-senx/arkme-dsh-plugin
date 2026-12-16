@@ -275,19 +275,27 @@ export class ChatMessageSyncStore {
     }
     if (command.action === 'ranges') {
       this.assert(account, command.epoch)
-      const rows = this.prepare('SELECT uid,position FROM message_sync_sessions WHERE account=? AND accessible=1 ORDER BY uid LIMIT 10000').all(account)
+      const rows = command.uid !== undefined
+        ? this.prepare('SELECT uid,position FROM message_sync_sessions WHERE account=? AND uid=? AND accessible=1 LIMIT 1').all(account, command.uid)
+        : this.prepare('SELECT uid,position FROM message_sync_sessions WHERE account=? AND accessible=1 ORDER BY uid LIMIT 10000').all(account)
       const resume: Record<string, unknown> = {}, cached: Record<string, Array<{ from: number; to: number }>> = {}
       for (const row of rows) {
         const p = JSON.parse(String(row.position))
         if (p.initialized === true) resume[String(row.uid)] = { cursor: p.cursor, membership_version: p.membership_version }
       }
       // One indexed streaming scan, not one query per conversation.
-      const seqs = this.prepare(`SELECT w.uid,w.sequence FROM message_sync_work w
-        JOIN contents c ON c.scope=w.scope AND c.event_id=w.event_id
-        JOIN message_sync_sessions s ON s.account=w.account AND s.uid=w.uid
-        WHERE w.account=? AND s.accessible=1 AND w.pending=0 AND w.state='available' AND w.sequence>0 ORDER BY w.uid,w.sequence`)
+      const seqs = command.uid !== undefined
+        ? this.prepare(`SELECT w.uid,w.sequence FROM message_sync_work w
+            JOIN contents c ON c.scope=w.scope AND c.event_id=w.event_id
+            JOIN message_sync_sessions s ON s.account=w.account AND s.uid=w.uid
+            WHERE w.account=? AND w.uid=? AND s.accessible=1 AND w.pending=0 AND w.state='available' AND w.sequence>0 ORDER BY w.sequence`)
+        : this.prepare(`SELECT w.uid,w.sequence FROM message_sync_work w
+            JOIN contents c ON c.scope=w.scope AND c.event_id=w.event_id
+            JOIN message_sync_sessions s ON s.account=w.account AND s.uid=w.uid
+            WHERE w.account=? AND s.accessible=1 AND w.pending=0 AND w.state='available' AND w.sequence>0 ORDER BY w.uid,w.sequence`)
       let count = 0
-      for (const row of seqs.iterate(account)) {
+      const iter = command.uid !== undefined ? seqs.iterate(account, command.uid) : seqs.iterate(account)
+      for (const row of iter) {
         const uid = String(row.uid), seq = Number(row.sequence), ranges = cached[uid] ??= [], last = ranges.at(-1)
         if (last && seq <= last.to + 1) last.to = Math.max(last.to, seq)
         else { if (++count > 10000) throw new Error('message-sync-capacity'); ranges.push({ from: seq, to: seq }) }
@@ -352,7 +360,8 @@ export class ChatMessageSyncStore {
           const counts = this.prepare('SELECT COALESCE(SUM(counted),0) AS total,COALESCE(SUM(counted*done),0) AS completed,COALESCE(SUM(CASE WHEN state IN (\'removed\',\'restricted\') THEN counted*done ELSE 0 END),0) AS terminal FROM message_sync_work WHERE account=? AND cycle=?').get(account, Number(row.cycle))!
           this.prepare('UPDATE message_sync_accounts SET discovering=0,total=?,completed=?,terminal=? WHERE account=?').run(Number(counts.total), Number(counts.completed), Number(counts.terminal), account)
         } else if (command.action === 'finish') {
-          if (row.discovering || this.status(account).progress.pending) throw new Error('message-sync-incomplete')
+          const hasRechecks = this.prepare('SELECT 1 FROM message_sync_session_pts WHERE account=? AND membership_recheck_pending=1 LIMIT 1').get(account) !== undefined
+          if (row.discovering || this.status(account).progress.pending || hasRechecks) throw new Error('message-sync-incomplete')
           this.prepare('UPDATE message_sync_accounts SET active=0 WHERE account=?').run(account)
         }
       }
@@ -551,15 +560,16 @@ export class ChatMessageSyncStore {
         .run(account, page.chatSessionUid)
       projections.push({ sourceKey, reset: 'accessible', changes: [] })
     }
-    // When rejoining after restriction, reset legacy membership_version (JoinAt) to -1 so the next
-    // authoritative bodies/manifest response adopts the new JoinAt instead of falsely revoking access.
+    // When recovering from restriction or completing a membership_change recheck (which can cover an
+    // offline leave+rejoin in a single cycle), reset legacy membership_version (JoinAt) to -1 so the
+    // next authoritative bodies/manifest response adopts the new JoinAt instead of falsely revoking access.
     this.prepare(`INSERT INTO message_sync_sessions(account,uid,scope,source_key,kind,membership,position,accessible)
       VALUES (?,?,?,?,?,-1,?,1)
       ON CONFLICT(account,uid) DO UPDATE SET
         kind=CASE WHEN excluded.kind>0 THEN excluded.kind ELSE kind END,
         membership=CASE WHEN ? THEN -1 ELSE membership END,
         accessible=1`)
-      .run(account, page.chatSessionUid, scope, sourceKey, page.sessionKind, defaultPosition, wasRestricted ? 1 : 0)
+      .run(account, page.chatSessionUid, scope, sourceKey, page.sessionKind, defaultPosition, wasRecheck || wasRestricted ? 1 : 0)
 
     const cycle = Number(accountRow.cycle)
     let enqueuedCount = 0
@@ -623,7 +633,7 @@ export class ChatMessageSyncStore {
         kind=CASE WHEN excluded.kind>0 THEN excluded.kind ELSE kind END,
         membership=CASE WHEN ? THEN -1 ELSE membership END,
         accessible=1`)
-      .run(account, uid, scope, sourceKey, sessionKind, defaultPosition, wasRestricted ? 1 : 0)
+      .run(account, uid, scope, sourceKey, sessionKind, defaultPosition, pendingRecheck || wasRestricted ? 1 : 0)
     this.prepare(`INSERT INTO message_sync_session_pts(account,uid,scope,source_key,session_pts,session_pts_ready,membership_revision,membership_recheck_pending)
       VALUES (?,?,?,?,?,1,?,0)
       ON CONFLICT(account,uid) DO UPDATE SET
