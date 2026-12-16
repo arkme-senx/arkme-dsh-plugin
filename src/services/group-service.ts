@@ -21,7 +21,8 @@ import type {
   ArkmeSourceItem,
 } from '../types.js'
 import { ProfileService } from './profile-service.js'
-import { SourceService, type ArkmeSourceRefPayload } from './source-service.js'
+import { resolveChatBundlePrivacyLocked } from '../message-preview.js'
+import { SourceService, canPreserveChatPrivacyEpoch, type ArkmeSourceRefPayload } from './source-service.js'
 import { ArkmePluginError, ServiceRuntime, objectValue, stringValue } from './service.js'
 import { projectArkmeChatAttention } from '../chat-attention.js'
 
@@ -703,14 +704,24 @@ export class GroupService {
       signal,
       ...(source.groupDelegation ? [{ chatAccessRef: source.groupDelegation.accessRef, bypassCache: true }] as const : [] as const),
     )
-    const nextSource = await this.source.chatSourceFromBundle(data, session, this.source.cachedChatSourceByKey(`${String(session.userId)}:${source.ownerRef}`), [])
+    const cacheKey = `${String(session.userId)}:${source.ownerRef}`
+    const previousCached = this.source.cachedChatSourceByKey(cacheKey)
+    const nextSource = await this.source.chatSourceFromBundle(data, session, previousCached, [])
     try {
       await this.source.hydrateSourceAvatars([nextSource], new Map(), new Map([[0, source.ownerRef]]), session, signal)
     } catch {
       // Rename success is authoritative; avatar refresh is optional.
     }
-    this.source.setChatSourceByKey(`${String(session.userId)}:${source.ownerRef}`, nextSource)
-    this.source.invalidateSourceListCache(session.userId, 'root')
+    const currentBeforeWrite = this.source.cachedChatSourceByKey(cacheKey)
+    this.source.setChatSourceByKey(cacheKey, nextSource)
+    const preservePrivacyEpoch = canPreserveChatPrivacyEpoch(nextSource, currentBeforeWrite ?? previousCached, {
+      explicitBundlePrivacyLocked: resolveChatBundlePrivacyLocked(data),
+    }) && (previousCached === undefined || previousCached.privacyLocked === false)
+    if (preservePrivacyEpoch) {
+      this.source.invalidateSourceListCache(session.userId, 'root', { preservePrivacyEpoch: true })
+    } else {
+      this.source.invalidateSourceListCache(session.userId, 'root')
+    }
     return { source: nextSource, status: 'ok' }
   }
 

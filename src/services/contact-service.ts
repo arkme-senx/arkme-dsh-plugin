@@ -9,7 +9,8 @@ import type {
 } from '../types.js'
 import { ProfileService } from './profile-service.js'
 import { ArkmePluginError, ServiceRuntime, objectValue, stringValue } from './service.js'
-import { SourceService } from './source-service.js'
+import { resolveChatBundlePrivacyLocked } from '../message-preview.js'
+import { SourceService, canPreserveChatPrivacyEpoch } from './source-service.js'
 import { ChatRealtimeService } from './chat-realtime-service.js'
 
 const CONTACT_REF_TTL_MS = 10 * 60_000
@@ -140,8 +141,17 @@ export class ContactService {
     }
     const returnedUid = stringValue(objectValue(bundle.session).chat_session_uid).trim()
     if (returnedUid === '') throw new ArkmePluginError('contact-add-contract-invalid', '联系人添加响应不完整', true, 502)
+    const previousCached = this.source.cachedChatSource?.(session.userId, returnedUid)
     this.source.setChatSource(session.userId, returnedUid, source)
-    this.source.invalidateSourceListCache(session.userId, 'root')
+    const preservePrivacyEpoch = canPreserveChatPrivacyEpoch(source, previousCached, {
+      allowNewUnlocked: true,
+      explicitBundlePrivacyLocked: resolveChatBundlePrivacyLocked(bundle),
+    })
+    if (preservePrivacyEpoch) {
+      this.source.invalidateSourceListCache(session.userId, 'root', { preservePrivacyEpoch: true })
+    } else {
+      this.source.invalidateSourceListCache(session.userId, 'root')
+    }
     this.realtime.emitChatClientEvent({
       type: 'sessions-delta',
       revision: this.realtime.nextChatClientRevision(),

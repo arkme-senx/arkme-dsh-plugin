@@ -44,6 +44,7 @@ import {
   arkmeInterwovenInvalidation,
 } from '../../src/client/chat-directory-store.js'
 import { useArkmeRealtimeClientEvents } from '../../src/client/realtime-client-events.js'
+import { arkmeSelfPrivacyAuthority } from '../../src/client/self-privacy-authority.js'
 import { arkmeUi } from '../../src/client/ui-controller.js'
 
 function deferred<Value>() {
@@ -324,6 +325,7 @@ describe('ArkmeSurface bottom newer-loading UX and refresh unblocking', () => {
       disconnect() {}
     })
     state.callArkme.mockReset()
+    arkmeSelfPrivacyAuthority.reset()
     arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'test', userId: 42 })
     arkmeChatDirectory.activateAccount(undefined)
     arkmeChatDirectory.activateAccount('test:42')
@@ -340,6 +342,7 @@ describe('ArkmeSurface bottom newer-loading UX and refresh unblocking', () => {
       await act(async () => { renderer?.unmount() })
     }
     renderer = undefined
+    arkmeSelfPrivacyAuthority.reset()
     arkmeUi.showLogin()
     vi.useRealTimers()
     vi.unstubAllGlobals()

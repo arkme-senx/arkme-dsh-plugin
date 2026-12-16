@@ -1,5 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
-import { ArkmeComposerDraftStore, arkmeSourceComposerDraftKey } from '../src/client/composer-draft-store.js'
+import { ArkmeComposerDraftStore, arkmeComposerDraftStore, arkmeSourceComposerDraftKey } from '../src/client/composer-draft-store.js'
+import { arkmeSelfPrivacyAuthority } from '../src/client/self-privacy-authority.js'
+import {
+  publishSelfPrivacyWithdrawal,
+  reconcileSelfPrivacyNetworkEpoch,
+  resetSelfPrivacyForProviderInstanceChange,
+} from '../src/client/self-privacy-coordinator.js'
 import type { ArkmeTimelineItem } from '../src/types.js'
 import { arkmeDefaultEmojis } from '../src/client/arkme-emoji.js'
 
@@ -128,5 +134,156 @@ describe('extension draft ownership', () => {
     const store = new ArkmeComposerDraftStore({ getItem: () => null, setItem: () => { throw new Error('quota') } })
     store.setExtensionTarget(key, parent); store.setText(key, '正文')
     expect(store.get(key)).toMatchObject({ text: '正文', extensionTarget: { item: parent } })
+  })
+
+  it('revokes personal extensionTarget across all personal drafts on privacy withdrawal, prevents send-failure rollback and desktop draft bridge from resurrecting it, and preserves user text and attachments', () => {
+    arkmeSelfPrivacyAuthority.reset()
+    arkmeComposerDraftStore.clearAccount(42)
+    try {
+      reconcileSelfPrivacyNetworkEpoch('prod:42', '0:0:0', { userId: 42 })
+      const selfKey = arkmeSourceComposerDraftKey(42, { kind: 'send_to_self', sourceRef: 'self-ref', sourceKey: 'send_to_self:all' })!
+      const otherTopicKey = arkmeSourceComposerDraftKey(42, { kind: 'topic', sourceRef: 'topic-ref', topicHierarchyKey: 'topic:t1' })!
+      const chatKey = arkmeSourceComposerDraftKey(42, { kind: 'group_chat', sourceRef: 'group-ref', sourceKey: 'chat:g1' })!
+      const selfItem: ArkmeTimelineItem = { ...parent, itemUid: 'rec-secret-1', textContent: '锁前延展正文', isMe: true }
+      const topicItem: ArkmeTimelineItem = { ...parent, itemUid: 'rec-secret-2', textContent: '另一主题延展正文', isMe: true }
+      const localAttachment = {
+        localFile: {
+          fileRef: 'arkme-file-v1.00000000-0000-4000-8000-000000000002',
+          fileName: 'note.txt',
+          mimeType: 'text/plain',
+          size: 12,
+          fileKind: 4 as const,
+        },
+      }
+
+      // 1) Set extension targets on active self draft, unopened topic draft, and an unrelated group chat draft.
+      arkmeComposerDraftStore.setExtensionTarget(selfKey, selfItem)
+      arkmeComposerDraftStore.setText(selfKey, '我的补充文字')
+      arkmeComposerDraftStore.appendAttachments(selfKey, [localAttachment])
+
+      arkmeComposerDraftStore.setExtensionTarget(otherTopicKey, topicItem)
+      arkmeComposerDraftStore.setText(otherTopicKey, '未打开主题里的用户草稿')
+
+      arkmeComposerDraftStore.setExtensionTarget(chatKey, parent)
+      arkmeComposerDraftStore.setText(chatKey, '群聊回复草稿')
+
+      // Capture a pre-revocation remote snapshot (as desktop draft bridge would sync from a lagging window).
+      const staleRemoteSnapshot = JSON.parse(JSON.stringify(arkmeComposerDraftStore.get(otherTopicKey)))
+
+      // 2) Take self draft out of store to simulate an in-flight extension send.
+      const pendingSendDraft = arkmeComposerDraftStore.take(selfKey)
+      expect(pendingSendDraft.extensionTarget?.item.textContent).toBe('锁前延展正文')
+
+      // 3) Privacy withdrawal arrives while send is in flight (epoch advances to 0:0:1).
+      arkmeSelfPrivacyAuthority.markHardInvalidated('prod:42', {
+        accountScope: 'prod:42', epoch: '0:0:1', fresh: false, unverified: true,
+      })
+      publishSelfPrivacyWithdrawal(42)
+
+      // Unopened personal topic draft immediately loses extensionTarget while keeping user text.
+      expect(arkmeComposerDraftStore.get(otherTopicKey).extensionTarget).toBeUndefined()
+      expect(arkmeComposerDraftStore.get(otherTopicKey).text).toBe('未打开主题里的用户草稿')
+      // Group chat draft MUST remain completely untouched.
+      expect(arkmeComposerDraftStore.get(chatKey).extensionTarget?.item).toEqual(parent)
+      expect(arkmeComposerDraftStore.get(chatKey).text).toBe('群聊回复草稿')
+
+      // 4) In-flight send fails and rolls back pendingSendDraft -> MUST NOT resurrect revoked extensionTarget,
+      // while preserving user text and attachment!
+      arkmeComposerDraftStore.restore(selfKey, pendingSendDraft)
+      expect(arkmeComposerDraftStore.get(selfKey).extensionTarget).toBeUndefined()
+      expect(arkmeComposerDraftStore.get(selfKey).text).toBe('我的补充文字')
+      expect(arkmeComposerDraftStore.get(selfKey).attachments).toHaveLength(1)
+
+      // 5) Desktop draft bridge delivers the stale pre-revocation snapshot from another window -> MUST strip stale extensionTarget
+      // while retaining the remote user text!
+      reconcileSelfPrivacyNetworkEpoch('prod:42', '0:0:1', { userId: 42 })
+      arkmeComposerDraftStore.applyRemote(otherTopicKey, staleRemoteSnapshot)
+      expect(arkmeComposerDraftStore.get(otherTopicKey).extensionTarget).toBeUndefined()
+      expect(arkmeComposerDraftStore.get(otherTopicKey).text).toBe('未打开主题里的用户草稿')
+
+      // 6) Cold start from localStorage MUST strip persisted personal extensionTarget while preserving durable attachments/text.
+      const saved = JSON.stringify([[selfKey, {
+        text: '冷启动保留正文',
+        attachments: [localAttachment],
+        mentions: [],
+        emojis: [],
+        extensionTarget: { item: selfItem },
+      }]])
+      const coldStore = new ArkmeComposerDraftStore({ getItem: () => saved, setItem: () => {} })
+      expect(coldStore.get(selfKey).extensionTarget).toBeUndefined()
+      expect(coldStore.get(selfKey).text).toBe('冷启动保留正文')
+      expect(coldStore.get(selfKey).attachments).toHaveLength(1)
+    } finally {
+      arkmeComposerDraftStore.clearAccount(42)
+      arkmeSelfPrivacyAuthority.reset()
+    }
+  })
+
+  it('rejects cross-Host personal extensionTarget even with matching numeric epoch 0:0:0 and scrubs legacy browser storage in place on cold start', () => {
+    arkmeSelfPrivacyAuthority.reset()
+    arkmeComposerDraftStore.clearAccount(42)
+    try {
+      const selfKey = arkmeSourceComposerDraftKey(42, { kind: 'send_to_self', sourceRef: 'self-ref', sourceKey: 'send_to_self:all' })!
+      const selfItem: ArkmeTimelineItem = { ...parent, itemUid: 'rec-cross-host', textContent: '跨实例锁前正文', isMe: true }
+      const localAttachment = {
+        localFile: {
+          fileRef: 'arkme-file-v1.00000000-0000-4000-8000-000000000003',
+          fileName: 'keep.txt',
+          mimeType: 'text/plain',
+          size: 10,
+          fileKind: 4 as const,
+        },
+      }
+
+      // 1) Legacy browser localStorage containing personal extensionTarget and extension fileSendIdentity
+      // MUST be scrubbed in place immediately during cold-start constructor!
+      let rawSaved = JSON.stringify([[selfKey, {
+        text: '旧盘保留文字',
+        attachments: [localAttachment],
+        mentions: [],
+        emojis: [],
+        extensionTarget: { item: selfItem, privacyEpoch: '0:0:0' },
+        fileSendIdentity: {
+          recordUid: '00000000-0000-4000-8000-000000000021',
+          relationUid: '00000000-0000-4000-8000-000000000022',
+          fingerprint: JSON.stringify(['source-message-extension', selfKey, 'rec-cross-host', { text: '旧盘引用密文' }, null]),
+        },
+      }]])
+      const setItem = vi.fn((_k: string, value: string) => { rawSaved = value })
+      const coldStore = new ArkmeComposerDraftStore({ getItem: () => rawSaved, setItem })
+      expect(coldStore.get(selfKey).extensionTarget).toBeUndefined()
+      expect(coldStore.get(selfKey).text).toBe('旧盘保留文字')
+      expect(coldStore.get(selfKey).attachments).toHaveLength(1)
+      expect(setItem).toHaveBeenCalled()
+      expect(rawSaved).not.toContain('跨实例锁前正文')
+      expect(rawSaved).not.toContain('旧盘引用密文')
+
+      // 1b) Real beginFileSend() on a personal draft with an attachment MUST NOT persist double-encoded
+      //     source-message-extension fingerprint (containing quoted plaintext) into browser storage!
+      coldStore.setExtensionTarget(selfKey, selfItem)
+      coldStore.beginFileSend(
+        selfKey,
+        JSON.stringify(['source-message-extension', selfKey, selfItem.itemUid, { text: '真实发送引用密文' }, null]),
+      )
+      expect(rawSaved).not.toContain('真实发送引用密文')
+      expect(rawSaved).not.toContain('source-message-extension')
+
+      // 2) Host A at epoch 0:0:0 -> take pending draft -> Host restarts to Host B (which ALSO starts at 0:0:0!).
+      // Rolling back Host A's pending draft MUST NOT resurrect Host A's extensionTarget even though numeric epoch is still 0:0:0!
+      reconcileSelfPrivacyNetworkEpoch('prod:42', '0:0:0', { userId: 42, providerInstanceId: 'host-a' })
+      arkmeComposerDraftStore.setExtensionTarget(selfKey, selfItem)
+      arkmeComposerDraftStore.setText(selfKey, '跨重启保留正文')
+      const pendingFromHostA = arkmeComposerDraftStore.take(selfKey)
+      expect(pendingFromHostA.extensionTarget?.item.textContent).toBe('跨实例锁前正文')
+
+      resetSelfPrivacyForProviderInstanceChange('host-b')
+      reconcileSelfPrivacyNetworkEpoch('prod:42', '0:0:0', { userId: 42, providerInstanceId: 'host-b' })
+      arkmeComposerDraftStore.restore(selfKey, pendingFromHostA)
+      expect(arkmeComposerDraftStore.get(selfKey).extensionTarget).toBeUndefined()
+      expect(arkmeComposerDraftStore.get(selfKey).text).toBe('跨重启保留正文')
+    } finally {
+      arkmeComposerDraftStore.clearAccount(42)
+      arkmeSelfPrivacyAuthority.reset()
+    }
   })
 })

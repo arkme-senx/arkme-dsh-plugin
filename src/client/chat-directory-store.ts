@@ -14,7 +14,9 @@ import {
 } from '../presence.js'
 import { arkmeBadgeUnreadCount, projectArkmeChatAttentionFromMuted } from '../chat-attention.js'
 import { ArkmeClientError, callArkme } from './api.js'
+import { arkmeSelfPrivacyAuthority } from './self-privacy-authority.js'
 import { arkmeChatSourceIdentityKey, arkmeSourceIdentityKey } from './source-identity.js'
+import { arkmeUi } from './ui-controller.js'
 
 const DEFAULT_ROOT_CACHE_MAX_AGE_MS = 30_000
 const ROOT_DIRECTORY_PAGE_LIMIT = 20
@@ -616,6 +618,7 @@ export class ArkmeChatDirectoryStore {
   private refreshedAtMillis = 0
   private accountScopeKey: string | undefined
   private generation = 0
+  private sendToSelfRevokedThroughRevision = -1
   private projection: ArkmeSourceList["projection"]
   private localBots: NonNullable<ArkmeSourceList['projection']>['bots'] = []
   private localVisibility: NonNullable<ArkmeSourceList['projection']>['visibility'] = []
@@ -680,6 +683,7 @@ export class ArkmeChatDirectoryStore {
     this.conversationSnapshot = undefined
     this.accountScopeKey = normalized
     this.generation += 1
+    this.sendToSelfRevokedThroughRevision = -1
     this.preparation = undefined
     this.refreshInFlight = undefined
     this.refreshedAtMillis = 0
@@ -728,6 +732,7 @@ export class ArkmeChatDirectoryStore {
     const pending = (async () => {
       if (this.prepareLoad !== undefined) await this.prepareRoot()
       if (generation !== this.generation) return [...this.snapshot.sources]
+      const readPrivacyInstance = arkmeSelfPrivacyAuthority.currentToken().instanceGeneration
       const loaded: ArkmeSourceItem[] = []
       const seen = new Set<string>()
       let cursor: string | undefined
@@ -736,7 +741,7 @@ export class ArkmeChatDirectoryStore {
         if (generation !== this.generation) return [...this.snapshot.sources]
         if (page === undefined) return [...this.snapshot.sources]
         if (page.projection !== undefined) {
-          this.applyHostPage(page)
+          this.applyHostPage(page, readPrivacyInstance)
           this.refreshedAtMillis = this.now()
           return [...this.snapshot.sources]
         }
@@ -772,7 +777,7 @@ export class ArkmeChatDirectoryStore {
   }
 
   /** Host pages are upserts; neither cached snapshots nor later pages replace local live rows. */
-  applyHostPage(page: ArkmeSourceList): void {
+  applyHostPage(page: ArkmeSourceList, expectedPrivacyInstanceGeneration?: number): void {
     const projection = page.projection
     if (projection === undefined) return
     if (this.projection !== undefined && projection.revision < this.projection.revision) {
@@ -847,15 +852,47 @@ export class ArkmeChatDirectoryStore {
     const filteredRemovedSourceKeys = projection.removedSourceKeys && protectedIds.size > 0
       ? projection.removedSourceKeys.filter(key => !protectedIds.has(key))
       : projection.removedSourceKeys
+    const revoked = this.sendToSelfRevokedThroughRevision >= 0
+    const samePrivacyInstance = expectedPrivacyInstanceGeneration === undefined
+      || expectedPrivacyInstanceGeneration === arkmeSelfPrivacyAuthority.currentToken().instanceGeneration
+    const incomingSendToSelf = projection.sendToSelf
+    const canAcceptSendToSelfPreview = incomingSendToSelf?.latestPreview === undefined
+      || (
+        samePrivacyInstance
+        && (!revoked || projection.revision > this.sendToSelfRevokedThroughRevision)
+        && arkmeSelfPrivacyAuthority.canAcceptProjectionPreview(
+          this.accountScopeKey,
+          projection.sendToSelfPrivacyEpoch,
+          revoked,
+        )
+      )
+    let effectiveSendToSelf = incomingSendToSelf
+    if (incomingSendToSelf !== undefined && !canAcceptSendToSelfPreview) {
+      const stripped: ArkmeSourceItem = { ...incomingSendToSelf }
+      delete stripped.latestPreview
+      effectiveSendToSelf = stripped
+    } else {
+      if (incomingSendToSelf?.latestPreview !== undefined && projection.sendToSelfPrivacyEpoch !== undefined) {
+        arkmeSelfPrivacyAuthority.seedBaselineEpoch(this.accountScopeKey, projection.sendToSelfPrivacyEpoch)
+      }
+      if (revoked && projection.revision > this.sendToSelfRevokedThroughRevision && incomingSendToSelf?.latestPreview !== undefined) {
+        this.sendToSelfRevokedThroughRevision = -1
+      }
+    }
     this.projection = {
       ...projection,
+      ...(effectiveSendToSelf === undefined ? {} : { sendToSelf: effectiveSendToSelf }),
       ...(filteredRemovedSourceKeys === undefined ? {} : { removedSourceKeys: filteredRemovedSourceKeys }),
       bots: mergedBots,
       visibility: !visibilityChanged && previousProjection !== undefined
         ? previousProjection.visibility : [...visibility.values()],
     }
+    if (!canAcceptSendToSelfPreview) delete this.projection.sendToSelfPrivacyEpoch
     for (const field of ['botPinnedKeys', 'arkoProfile', 'arkoPreview', 'sendToSelf'] as const) {
-      if (previousProjection?.[field] !== undefined && JSON.stringify(previousProjection[field]) === JSON.stringify(projection[field])) Object.assign(this.projection, { [field]: previousProjection[field] })
+      const incomingField = field === 'sendToSelf' ? effectiveSendToSelf : projection[field]
+      if (previousProjection?.[field] !== undefined && JSON.stringify(previousProjection[field]) === JSON.stringify(incomingField)) {
+        Object.assign(this.projection, { [field]: previousProjection[field] })
+      }
     }
     this.retainBotVisibility(inheritedBots, mergedBots)
     if (JSON.stringify(mergedBots) === JSON.stringify(inheritedBots)) this.projection!.bots = inheritedBots
@@ -897,6 +934,22 @@ export class ArkmeChatDirectoryStore {
         await new Promise<void>(resolve => { setTimeout(resolve, delay) })
       }
     }
+  }
+
+  clearSendToSelfPreview(): void {
+    this.sendToSelfRevokedThroughRevision = Math.max(
+      this.sendToSelfRevokedThroughRevision,
+      this.projection?.revision ?? 0,
+    )
+    const projection = this.projection
+    const current = projection?.sendToSelf
+    if (projection === undefined || current === undefined || !current.latestPreview) return
+    const cleared: ArkmeSourceItem = { ...current }
+    delete cleared.latestPreview
+    const nextProjection = { ...projection, sendToSelf: cleared }
+    delete nextProjection.sendToSelfPrivacyEpoch
+    this.projection = nextProjection
+    this.commit(this.snapshot.sources)
   }
 
   /** Prune transient counterpartPresence entries whose authoritative observation has exceeded TTL. */
@@ -1391,6 +1444,18 @@ export class ArkmeChatDirectoryStore {
 export const arkmeChatDirectory = new ArkmeChatDirectoryStore({
   prepareLoad: async () => { await reconcileArkmeProviderInstance() },
 })
+
+let lastDirectorySelfPrivacyRevision = typeof arkmeUi.getSelfPrivacyRevision === 'function' ? arkmeUi.getSelfPrivacyRevision() : 0
+if (typeof arkmeUi.subscribe === 'function') {
+  arkmeUi.subscribe(() => {
+    if (typeof arkmeUi.getSelfPrivacyRevision !== 'function') return
+    const nextRevision = arkmeUi.getSelfPrivacyRevision()
+    if (nextRevision === lastDirectorySelfPrivacyRevision) return
+    lastDirectorySelfPrivacyRevision = nextRevision
+    arkmeChatDirectory.invalidateRoot()
+    arkmeChatDirectory.clearSendToSelfPreview()
+  })
+}
 
 export interface ArkmeChatTimelineDeltaSnapshot {
   revision: number

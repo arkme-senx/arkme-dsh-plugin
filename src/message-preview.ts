@@ -1381,7 +1381,7 @@ export function arkmeChatConversationPreview(raw: Record<string, unknown>, viewe
 export function arkmeTimelineConversationPreview(
   item: Pick<
     ArkmeTimelineItem,
-    'conversationPreview' | 'contentBlocks' | 'forwardRecords' | 'textFormat' | 'textContent' | 'title' | 'templateKind'
+    'conversationPreview' | 'contentBlocks' | 'forwardRecords' | 'textFormat' | 'textContent' | 'title' | 'templateKind' | 'callRecord'
   > & { displayKind?: number; status?: number },
   fallback = '非文本内容',
 ): string {
@@ -1389,6 +1389,10 @@ export function arkmeTimelineConversationPreview(
   if (item.forwardRecords !== undefined) return arkmeForwardConversationPreview(item.forwardRecords.title)
   const projected = item.conversationPreview?.trim()
   if (projected !== undefined && projected !== '') return projected
+  if (item.callRecord !== undefined) {
+    const callLabel = compactVisiblePreviewText(item.callRecord.text ?? '')
+    return callLabel || '[通话]'
+  }
 
   const isMarkdown = item.textFormat === 'markdown'
   if (item.displayKind === 1 || item.templateKind === 8) {
@@ -1411,10 +1415,17 @@ export function arkmeTimelineConversationPreview(
       : kinds.has('video') ? '[视频]'
         : kinds.has('image') ? '[图片]'
           : kinds.has('audio') || item.templateKind === 3 || item.templateKind === 4 ? '[语音]'
-            : blocks.some(block => block.renderRole === 3) ? '[表情]' : ''
+            : blocks.some(block => block.renderRole === 3) ? '[表情]'
+              : bodyBlocks.length > 0 ? '[附件]' : ''
   if (marker === '[表情]' && arkmeHasKnownEmojiToken(text)) marker = ''
   const preview = combineMediaPreviewPrefix(marker, text)
-  return arkmeEmojiTokenSafePrefix(preview, ARKME_DEFAULT_PREVIEW_MAX_CODE_POINTS) || fallback
+  const resolved = arkmeEmojiTokenSafePrefix(preview, ARKME_DEFAULT_PREVIEW_MAX_CODE_POINTS)
+  if (resolved !== '') return resolved
+  if (item.templateKind === 7) return '[录音]'
+  if (item.templateKind === 9) return '[通话]'
+  if (item.templateKind === 5) return '[卡片]'
+  if (item.templateKind === 2 || item.templateKind === 6) return '[附件]'
+  return fallback
 }
 
 export function formatArkoWorkroomReportPreview(

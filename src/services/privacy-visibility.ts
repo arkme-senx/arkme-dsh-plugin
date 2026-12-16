@@ -1,4 +1,5 @@
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
+import { SharedReadGroup } from '../shared-read-group.js'
 import { ArkmePluginError, ServiceRuntime, objectValue, stringValue } from './service.js'
 
 const CONTENT_ACCESS_PROTECTED = 2
@@ -6,10 +7,20 @@ const TOPIC_PRIVACY_PRIVATE = 2
 const PRIVACY_SNAPSHOT_LIMIT = 100
 const PRIVACY_SNAPSHOT_MAX_PAGES = 100
 const PRIVACY_SNAPSHOT_TTL_MS = 30_000
+const MAX_PRIVACY_SNAPSHOT_CONVERGENCE_RETRIES = 3
 
 interface PrivacySnapshotCacheEntry {
   lockedRecordUids: ReadonlySet<string>
+  epoch: string
   expiresAtMillis: number
+}
+
+function sameStringSet(left: ReadonlySet<string>, right: ReadonlySet<string>): boolean {
+  if (left.size !== right.size) return false
+  for (const item of left) {
+    if (!right.has(item)) return false
+  }
+  return true
 }
 
 function integerLikeValue(value: unknown): number {
@@ -41,33 +52,178 @@ export function arkmePrivacyLockedTopic(raw: unknown): boolean {
 
 /** Mirrors the mobile visibility snapshot: it returns only privacy metadata, never record content. */
 export class ArkmePrivacyVisibilityService {
+  onPrivacyChange?: (userId?: number) => void
+  onPrivacySnapshotUnavailable?: (userId: number) => void
+  onPrivacySnapshotVerified?: (userId: number) => void
   private readonly cache = new Map<number, PrivacySnapshotCacheEntry>()
-  private readonly inFlight = new Map<number, Promise<ReadonlySet<string>>>()
+  private readonly flights = new SharedReadGroup<{ lockedRecordUids: ReadonlySet<string>; epoch: string; expiresAtMillis: number }>()
+  private readonly clearGenerations = new Map<number, number>()
+  private readonly snapshotVersions = new Map<number, number>()
+  private readonly lastCommittedLocks = new Map<number, ReadonlySet<string>>()
+  private readonly observedLocks = new Map<number, Set<string>>()
+  private readonly unavailableUsers = new Set<number>()
+  private globalGeneration = 0
 
   constructor(private readonly runtime: ServiceRuntime) {}
 
+  private clearToken(userId: number): string {
+    return `${String(this.globalGeneration)}:${String(this.clearGenerations.get(userId) ?? 0)}`
+  }
+
+  currentEpoch(userId: number): string {
+    return `${String(this.globalGeneration)}:${String(this.clearGenerations.get(userId) ?? 0)}:${String(this.snapshotVersions.get(userId) ?? 0)}`
+  }
+
+  async lockedRecordUidsSnapshot(
+    session: ArkmeSessionCredentials,
+    signal?: AbortSignal,
+  ): Promise<{ lockedRecordUids: ReadonlySet<string>; epoch: string; expiresAtMillis: number }> {
+    for (let attempt = 0; attempt <= MAX_PRIVACY_SNAPSHOT_CONVERGENCE_RETRIES; attempt += 1) {
+      signal?.throwIfAborted()
+      const cached = this.cache.get(session.userId)
+      if (cached !== undefined && cached.expiresAtMillis > Date.now()
+        && cached.epoch === this.currentEpoch(session.userId)) {
+        return { lockedRecordUids: cached.lockedRecordUids, epoch: cached.epoch, expiresAtMillis: cached.expiresAtMillis }
+      }
+      const capturedClearToken = this.clearToken(session.userId)
+      try {
+        const snapshot = await this.flights.run(String(session.userId), async (innerSignal, isCurrent) => {
+          let locked: ReadonlySet<string>
+          try {
+            locked = await this.loadLockedRecordUids(session, innerSignal)
+          } catch (error) {
+            const isAbort = innerSignal.aborted
+              || (error instanceof DOMException && error.name === 'AbortError')
+              || (error instanceof Error && error.name === 'AbortError')
+            if (!isAbort && !this.hasFreshSnapshot(session.userId)) {
+              this.unavailableUsers.add(session.userId)
+              this.onPrivacySnapshotUnavailable?.(session.userId)
+            }
+            throw error
+          }
+          innerSignal.throwIfAborted()
+          if (!isCurrent() || capturedClearToken !== this.clearToken(session.userId)) {
+            throw new ArkmePluginError('privacy-snapshot-changed', '内容正在同步，请稍后重试', true, 409)
+          }
+          const previousLocks = this.lastCommittedLocks.get(session.userId)
+          const lockSetChanged = previousLocks !== undefined && !sameStringSet(previousLocks, locked)
+          const coldStartWithLocks = previousLocks === undefined && locked.size > 0
+          if (lockSetChanged || coldStartWithLocks) {
+            this.snapshotVersions.set(session.userId, (this.snapshotVersions.get(session.userId) ?? 0) + 1)
+          }
+          const committedEpoch = this.currentEpoch(session.userId)
+          const expiresAtMillis = Date.now() + PRIVACY_SNAPSHOT_TTL_MS
+          this.lastCommittedLocks.set(session.userId, locked)
+          this.observedLocks.delete(session.userId)
+          this.runtime.stateStore.selfFeed?.updateLocks(this.runtime.config.environment, session.userId, locked)
+          this.cache.set(session.userId, {
+            lockedRecordUids: locked,
+            epoch: committedEpoch,
+            expiresAtMillis,
+          })
+          this.unavailableUsers.delete(session.userId)
+          this.onPrivacySnapshotVerified?.(session.userId)
+          if (lockSetChanged || coldStartWithLocks) {
+            this.onPrivacyChange?.(session.userId)
+          }
+          return { lockedRecordUids: locked, epoch: committedEpoch, expiresAtMillis }
+        }, signal)
+        if (snapshot.epoch !== this.currentEpoch(session.userId)) {
+          throw new ArkmePluginError('privacy-snapshot-changed', '内容正在同步，请稍后重试', true, 409)
+        }
+        return snapshot
+      } catch (error) {
+        if (error instanceof ArkmePluginError && error.code === 'privacy-snapshot-changed') {
+          signal?.throwIfAborted()
+          if (attempt < MAX_PRIVACY_SNAPSHOT_CONVERGENCE_RETRIES) continue
+        }
+        throw error
+      }
+    }
+    throw new ArkmePluginError('privacy-snapshot-changed', '内容正在同步，请稍后重试', true, 409)
+  }
+
   async lockedRecordUids(session: ArkmeSessionCredentials, signal?: AbortSignal): Promise<ReadonlySet<string>> {
-    const cached = this.cache.get(session.userId)
-    if (cached !== undefined && cached.expiresAtMillis > Date.now()) return cached.lockedRecordUids
-    const existing = this.inFlight.get(session.userId)
-    if (existing !== undefined) return await existing
-    const request = this.loadLockedRecordUids(session, signal).then(locked => {
-      if (this.inFlight.get(session.userId) !== request) throw new ArkmePluginError('privacy-snapshot-changed', '隐私状态已变化，请重新读取', true, 409)
-      this.runtime.stateStore.selfFeed?.updateLocks(this.runtime.config.environment, session.userId, locked)
-      this.cache.set(session.userId, { lockedRecordUids: locked, expiresAtMillis: Date.now() + PRIVACY_SNAPSHOT_TTL_MS })
-      return locked
-    }).finally(() => { if (this.inFlight.get(session.userId) === request) this.inFlight.delete(session.userId) })
-    this.inFlight.set(session.userId, request)
-    return await request
+    return (await this.lockedRecordUidsSnapshot(session, signal)).lockedRecordUids
   }
 
   knownLocks(userId: number): ReadonlySet<string> | undefined { return this.cache.get(userId)?.lockedRecordUids }
 
-  clear(userId?: number): void {
-    if (userId === undefined) this.inFlight.clear()
-    else this.inFlight.delete(userId)
-    if (userId === undefined) this.cache.clear()
-    else this.cache.delete(userId)
+  /** True only when the cached privacy lock snapshot matches the current epoch and has not expired. */
+  hasFreshSnapshot(userId: number): boolean {
+    const cached = this.cache.get(userId)
+    return cached !== undefined && cached.expiresAtMillis > Date.now() && cached.epoch === this.currentEpoch(userId)
+  }
+
+  /** True only when the privacy visibility snapshot explicitly failed to refresh and has not yet recovered. */
+  isSnapshotUnavailable(userId: number): boolean {
+    return this.unavailableUsers.has(userId) && !this.hasFreshSnapshot(userId)
+  }
+
+  observeProtectedRecords(userId: number, recordUids: readonly string[]): boolean {
+    const cached = this.cache.get(userId)
+    const activeCache = cached !== undefined && cached.expiresAtMillis > Date.now() ? cached : undefined
+    const knownBaseline = activeCache?.lockedRecordUids ?? this.lastCommittedLocks.get(userId)
+    const previouslyObserved = this.observedLocks.get(userId)
+    const additions: string[] = []
+    const seenAdditions = new Set<string>()
+    for (const rawUid of recordUids) {
+      const uid = rawUid.trim()
+      if (uid === '' || seenAdditions.has(uid) || knownBaseline?.has(uid) || previouslyObserved?.has(uid)) continue
+      seenAdditions.add(uid)
+      additions.push(uid)
+    }
+    if (additions.length === 0) return false
+    this.snapshotVersions.set(userId, (this.snapshotVersions.get(userId) ?? 0) + 1)
+    const nextEpoch = this.currentEpoch(userId)
+    const selfFeed = this.runtime.stateStore.selfFeed
+    if (selfFeed?.addLocks) {
+      selfFeed.addLocks(this.runtime.config.environment, userId, additions)
+    } else if (activeCache !== undefined) {
+      const mergedForFallback = new Set(activeCache.lockedRecordUids)
+      for (const uid of additions) mergedForFallback.add(uid)
+      selfFeed?.updateLocks(this.runtime.config.environment, userId, mergedForFallback)
+    }
+    if (activeCache !== undefined) {
+      const merged = new Set(activeCache.lockedRecordUids)
+      for (const uid of additions) merged.add(uid)
+      this.lastCommittedLocks.set(userId, merged)
+      this.cache.set(userId, {
+        lockedRecordUids: merged,
+        epoch: nextEpoch,
+        expiresAtMillis: activeCache.expiresAtMillis,
+      })
+    } else {
+      const observed = previouslyObserved ?? new Set<string>()
+      for (const uid of additions) observed.add(uid)
+      this.observedLocks.set(userId, observed)
+      this.cache.delete(userId)
+    }
+    this.flights.invalidate(key => key === String(userId))
+    this.onPrivacyChange?.(userId)
+    return true
+  }
+
+  clear(userId?: number, options?: { resetBaseline?: boolean }): void {
+    if (userId === undefined) {
+      this.globalGeneration += 1
+      this.clearGenerations.clear()
+      this.snapshotVersions.clear()
+      this.lastCommittedLocks.clear()
+      this.observedLocks.clear()
+      this.unavailableUsers.clear()
+      this.flights.invalidate(() => true)
+      this.cache.clear()
+      return
+    }
+    this.clearGenerations.set(userId, (this.clearGenerations.get(userId) ?? 0) + 1)
+    if (options?.resetBaseline === true) {
+      this.lastCommittedLocks.delete(userId)
+      this.unavailableUsers.delete(userId)
+    }
+    this.observedLocks.delete(userId)
+    this.flights.invalidate(key => key === String(userId))
+    this.cache.delete(userId)
   }
 
   private async loadLockedRecordUids(session: ArkmeSessionCredentials, signal?: AbortSignal): Promise<ReadonlySet<string>> {

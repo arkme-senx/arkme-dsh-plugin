@@ -36,9 +36,23 @@ export function conversationAccountKey(): string | null {
  const auth = arkmeAuthStore.getSnapshot().auth
  return auth?.status === 'authenticated' && auth.userId !== undefined ? `${auth.environment}:${auth.userId}` : null
 }
+export function sanitizePersonalWindowSource(source: ArkmeSourceItem): ArkmeSourceItem {
+ if (source.kind !== 'send_to_self' && source.kind !== 'topic' && source.kind !== 'default_category') return source
+ return {
+  kind: source.kind,
+  sourceRef: source.sourceRef,
+  ...(source.sourceKey !== undefined ? { sourceKey: source.sourceKey } : {}),
+  displayName: source.displayName,
+  activeAtMillis: 0,
+  unreadCount: 0,
+  ...(source.topicKind !== undefined ? { topicKind: source.topicKind } : {}),
+  ...(source.topicHierarchyKey !== undefined ? { topicHierarchyKey: source.topicHierarchyKey } : {}),
+ }
+}
 export function conversationWindowTarget(accountKey: string, source: ArkmeSourceItem): ConversationWindowTarget | undefined {
  if (!['private_chat','group_chat','send_to_self'].includes(source.kind)) return
- return {accountKey, sourceKey: arkmeSourceIdentityKey(source), source}
+ const safeSource = sanitizePersonalWindowSource(source)
+ return {accountKey, sourceKey: arkmeSourceIdentityKey(safeSource), source: safeSource}
 }
 export async function openConversationWindow(source: ArkmeSourceItem): Promise<void> {
  const bridge = conversationWindowBridge()

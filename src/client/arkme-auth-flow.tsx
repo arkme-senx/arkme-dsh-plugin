@@ -216,11 +216,11 @@ export function useArkmeAuthFlow(
   }, [authView, localeId])
 
   const acceptAuthSnapshot = useCallback((snapshot: ArkmeAuthSnapshot) => {
-    if (snapshot.status === 'authenticated' || snapshot.status === 'binding-required') selectedLoginModeRef.current = undefined
     const previous = arkmeAuthStore.getSnapshot().auth
     const accountChanged = snapshot.status === 'authenticated'
       && (previous?.status !== 'authenticated' || previous.userId !== snapshot.userId || previous.environment !== snapshot.environment)
-    arkmeAuthStore.setAuth(snapshot)
+    if (!arkmeAuthStore.acceptHostAuthSnapshot(snapshot)) return
+    if (snapshot.status === 'authenticated' || snapshot.status === 'binding-required') selectedLoginModeRef.current = undefined
     if (snapshot.status === 'binding-required') {
       setLoginMode('phone')
       setAgreed(true)
@@ -482,8 +482,8 @@ export function useArkmeAuthFlow(
     setError('')
     try {
       const snapshot = await callArkme<ArkmeAuthSnapshot>('auth.logout')
+      if (!arkmeAuthStore.acceptHostAuthSnapshot(snapshot)) return
       ignoreStaleBindingAuthRef.current = true
-      arkmeAuthStore.setAuth(snapshot)
       setPhone('')
       setSmsCode('')
       setQr('')

@@ -87,7 +87,11 @@ export class RecordDeletionService {
       return result
     }
     finally {
-      this.sources.invalidateSourceListCache(session.userId)
+      this.sources.invalidateSourceListCache(
+        session.userId,
+        source.groupDelegation ? undefined : 'send_to_self',
+        { preservePrivacyEpoch: true },
+      )
       this.runtime.invalidateKey(this.runtime.requestScope(session.userId), 'calendar:')
     }
   }

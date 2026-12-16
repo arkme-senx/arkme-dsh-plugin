@@ -1,4 +1,4 @@
-import { normalizePreviewDisplayText } from '../message-preview.js'
+import { arkmeTimelineConversationPreview, combineMediaPreviewPrefix, formatContentBlocksMediaMarker, normalizePreviewDisplayText } from '../message-preview.js'
 import { findConversationRecord, matchesConversationRecord, type ConversationRecordTarget } from '../timeline-record-target.js'
 import { ArkmeRecallDetail, ArkmeRecallPolicyCard, ArkmeRecallPolicyPanel, ArkmeRecalledMessage,
   recallPolicyMenuItem, recallPolicyUpdatedText } from './ArkmeConversationRecall.js'
@@ -14,7 +14,7 @@ import { HistoryPageTiming, historyTimingEnabled } from './conversation-history-
 import { presentTimelineBotSender, useTimelineBotPresentations } from './timeline-bot-presentations.js'
 import { groupInteractionTrace, groupInteractionTraceKey } from '../group-interaction-diagnostics.js'
 import {useGroupTeamMentions} from './use-group-team-mentions.js'
-import { selfFeedAuthorityChanged, selfFeedLocalCursor } from '../self-feed-cursor.js'
+import { sanitizeSelfFeedErrorMessage, selfFeedAuthorityChanged, selfFeedLocalCursor, selfFeedTransientRace } from '../self-feed-cursor.js'
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
 
 import { MessageAvatar } from './MessageAvatar.js'
@@ -47,6 +47,8 @@ import { usePrivateMessageDnd } from './private-message-dnd.js'
 import { CopyLinkSnapshotContent } from './CopyLinkSnapshotContent.js'
 import { recordingShareTitle } from '../recording-forward-presentation.js'
 import { registerConversationWindowContent, readConversationWindowContent, restoreConversationWindowContent, restoreConversationWindowUnreadFallbackGuard, type ConversationWindowBootstrap } from './conversation-window-bootstrap.js'
+import { arkmeSelfPrivacyAuthority } from './self-privacy-authority.js'
+import { reconcileSelfPrivacyNetworkEpoch } from './self-privacy-coordinator.js'
 import { ArkmeComposerInputStats, useArkmeComposerInputTimePreference } from './ArkmeComposerInputStats.js'
 import { OfflineContextMessageLink, useOfflineContextMessageLinks } from './offline-context/OfflineContextMessageLink.js'
 import { ArkmeMessageSelectionBar } from './ArkmeMessageSelectionBar.js'
@@ -976,7 +978,7 @@ export function arkmeShouldBeginWechat(
 }
 
 function errorMessage(error: unknown): string {
-  if (error instanceof ArkmeClientError) return error.body.message
+  if (error instanceof ArkmeClientError) return sanitizeSelfFeedErrorMessage(error.body.code, error.body.message)
   return error instanceof Error ? error.message : String(error)
 }
 
@@ -1272,11 +1274,25 @@ function detailExtensionTimelineItem(
   }
 }
 
+function extensionMediaMarker(extension: ArkmeMessageCopyLinkExtensionItem): string {
+  const fromBlocks = formatContentBlocksMediaMarker(extension.contentBlocks)
+  if (fromBlocks !== '') return fromBlocks
+  const kinds = new Set(extension.mediaItems.map(item => item.fileKind))
+  if (kinds.has(4)) return '[文件]'
+  if (kinds.has(1) && kinds.has(3)) return '[图片] [视频]'
+  if (kinds.has(3)) return '[视频]'
+  if (kinds.has(1)) return '[图片]'
+  if (kinds.has(2)) return '[语音]'
+  return extension.mediaItems.length > 0 ? '[附件]' : ''
+}
+
 function extensionConversationPreview(extension: ArkmeMessageCopyLinkExtensionItem): string {
-  return (extension.textFormat === 'markdown' ? arkmeMarkdownPlainText(extension.textContent) : extension.textContent.trim())
+  const text = extension.textFormat === 'markdown' ? arkmeMarkdownPlainText(extension.textContent) : extension.textContent.trim()
+  const marker = extensionMediaMarker(extension)
+  return combineMediaPreviewPrefix(marker, text)
     || extension.title.trim()
     || extension.mediaItems.map(item => item.fileName.trim()).find(Boolean)
-    || '非文本内容'
+    || '[消息]'
 }
 
 
@@ -2091,7 +2107,7 @@ export function ArkmeSurface({
   )
   const sourceProjectionRevision = useSyncExternalStore(
     activeConversation && !sourceIsChat ? arkmeUi.subscribe : NOOP_SUBSCRIBE,
-    () => activeConversation && !sourceIsChat ? arkmeUi.getRecordRevision() : 0,
+    () => activeConversation && !sourceIsChat ? arkmeUi.getRecordRevision() + arkmeUi.getSelfPrivacyRevision() : 0,
     () => 0,
   )
   const teamIdentityScope=JSON.stringify([authenticatedAccountKey,conversationKey])
@@ -3217,6 +3233,16 @@ export function ArkmeSurface({
     arkmeChatTimelineDelta.getSnapshotForSource(targetSourceKey),
     arkmeInterwovenInvalidation.getSnapshotForSource(targetSourceKey, canonicalChatSourceKey),
   )
+  const selfPrivacySettledRevisionRef = useRef(arkmeUi.getSelfPrivacyRevision())
+  const selfPrivacyVerifiedSourceRef = useRef<{ sourceKey: string; revision: number }>()
+  const renderedTimelineItemUidsRef = useRef<string[]>([])
+  renderedTimelineItemUidsRef.current = timelineView.sourceKey === conversationKey
+    ? timelineView.items.map(item => item.itemUid)
+    : []
+  useEffect(() => {
+    selfPrivacySettledRevisionRef.current = arkmeUi.getSelfPrivacyRevision()
+    selfPrivacyVerifiedSourceRef.current = undefined
+  }, [authenticatedAccountKey])
   const timelineForegroundRef = useRef({ key: '', revision: -1 })
   const entryRetryRef = useRef<string>()
   const entryClickRef = useRef<{ key: string; at: number }>()
@@ -3337,6 +3363,7 @@ export function ArkmeSurface({
   const copyLinkDetailRequestRef = useRef<AbortController>()
   const copyLinkDetailScopeRef = useRef({ sending: false })
   const forwardPickerScopeRef = useRef<AbortController>()
+  const forwardPickerOriginRef = useRef<'native' | 'chat' | 'personal'>()
   const forwardSubmissionScopeRef = useRef({ sending: false, commands:new Map<string,{fingerprint:string;recordUid:string;relationUid:string;sendAtMillis:number}>() })
   const copyLinkRefreshTimerRef = useRef<number>()
   const lastReadAckRef = useRef<{ queue: ConversationReadAckQueue; sequence: number; failed: boolean }>()
@@ -3391,6 +3418,7 @@ export function ArkmeSurface({
     forwardSubmissionScopeRef.current = { sending: false, commands:new Map() }
     forwardPickerScopeRef.current?.abort()
     forwardPickerScopeRef.current = undefined
+    forwardPickerOriginRef.current = undefined
     if (copyLinkRefreshTimerRef.current !== undefined) {
       window.clearTimeout(copyLinkRefreshTimerRef.current)
       copyLinkRefreshTimerRef.current = undefined
@@ -3574,10 +3602,10 @@ export function ArkmeSurface({
   }, [active])
 
   const acceptAuthSnapshot = useCallback((snapshot: ArkmeAuthSnapshot) => {
-    if (snapshot.status === 'authenticated' || snapshot.status === 'binding-required') selectedLoginModeRef.current = undefined
     const previous = arkmeAuthStore.getSnapshot().auth
     const accountChanged = arkmeAuthenticatedAccountChanged(previous, snapshot)
-    arkmeAuthStore.setAuth(snapshot)
+    if (!arkmeAuthStore.acceptHostAuthSnapshot(snapshot)) return
+    if (snapshot.status === 'authenticated' || snapshot.status === 'binding-required') selectedLoginModeRef.current = undefined
     if (snapshot.status === 'binding-required') {
       setLoginMode('phone')
       setAgreed(true)
@@ -3950,7 +3978,7 @@ export function ArkmeSurface({
     cursor?: ArkmeTimelineCursor,
     preserve = false,
     limit = 40,
-    intent: 'latest' | 'return-to-latest' | 'foreground' | 'background' | 'tail' | 'pagination' | 'history' | 'refresh' | 'newer-refresh' = cursor === undefined ? 'latest' : 'pagination',
+    intent: 'latest' | 'return-to-latest' | 'foreground' | 'background' | 'tail' | 'pagination' | 'history' | 'refresh' | 'newer-refresh' | 'privacy-reload' = cursor === undefined ? 'latest' : 'pagination',
     catchupPass = 0,
     historyTiming?: HistoryPageTiming,
     scheduledRefresh = false,
@@ -3964,6 +3992,11 @@ export function ArkmeSurface({
     const deltaStart = arkmeChatTimelineDelta.getSnapshotForSource(sourceKey)
     const invalidationRevision = deltaStart.revision
     const legacyInvalidationRevision = deltaStart.invalidationRevision
+    const currentProjectionRevision = sourceIsChat
+      ? sourceProjectionRevision
+      : arkmeUi.getRecordRevision() + arkmeUi.getSelfPrivacyRevision()
+    const readSelfPrivacyRevision = !sourceIsChat ? arkmeUi.getSelfPrivacyRevision() : 0
+    const readSelfPrivacyToken = !sourceIsChat ? arkmeSelfPrivacyAuthority.currentToken() : undefined
     const latestKnownSequence = Math.max(
       source.latestSequence ?? 0,
       getConversationReadSource()?.latestSequence ?? 0,
@@ -3983,7 +4016,7 @@ export function ArkmeSurface({
         const covered = activeLatest.invalidationRevision >= invalidationRevision
           && activeLatest.interwovenRevision >= interwovenRevision
           && activeLatest.latestSequence >= latestKnownSequence
-          && activeLatest.projectionRevision >= sourceProjectionRevision
+          && activeLatest.projectionRevision >= currentProjectionRevision
         if (!covered) timelineRefreshScheduler.request()
         return
       }
@@ -4006,7 +4039,7 @@ export function ArkmeSurface({
       const covered = [...timelineRequestsRef.current.entries()].some(([direction, request]) =>
         !request.controller.signal.aborted && (direction === 'initial' || direction === 'refresh')
         && request.invalidationRevision >= invalidationRevision && request.interwovenRevision >= interwovenRevision
-        && request.latestSequence >= latestKnownSequence && request.projectionRevision >= sourceProjectionRevision)
+        && request.latestSequence >= latestKnownSequence && request.projectionRevision >= currentProjectionRevision)
       if (!covered) {
         if (scheduledRefresh) timelineRefreshScheduler.requeuePreservingReason()
         else timelineRefreshScheduler.request()
@@ -4030,7 +4063,7 @@ export function ArkmeSurface({
       if (scheduledRefresh) timelineWatermarksRef.current.clearScheduledRefreshReason(watermarkScopeKey(sourceKey))
       return
     }
-    if (intent === 'latest' || intent === 'return-to-latest') {
+    if (intent === 'latest' || intent === 'return-to-latest' || intent === 'privacy-reload') {
       timelineWindowRevisionRef.current += 1
       olderLoadRef.current = { preload: new ConversationHistoryPreload(), error: '' }
       newerPreloadRef.current = new ConversationHistoryPreload()
@@ -4039,6 +4072,7 @@ export function ArkmeSurface({
       pendingManualNewerRef.current = undefined
       setLoadingOlder(false)
       setLoadingNewer(false)
+      setNewerLoadFailure(undefined)
       for (const [activeDirection, request] of timelineRequestsRef.current) {
         if (activeDirection !== direction) request.controller.abort()
       }
@@ -4071,7 +4105,7 @@ export function ArkmeSurface({
     }
     activeRequest?.controller.abort()
     timelineRequestsRef.current.set(direction, { controller, requestKey, returnToLatest: intent === 'return-to-latest',
-      invalidationRevision, interwovenRevision, latestSequence: latestKnownSequence, projectionRevision: sourceProjectionRevision,
+      invalidationRevision, interwovenRevision, latestSequence: latestKnownSequence, projectionRevision: currentProjectionRevision,
       ...(dispatchedRefreshReason !== 'none' ? { scheduledReason: dispatchedRefreshReason } : {}) })
     const finishScheduledRead = timelineRefreshScheduler.begin(consumesRefresh)
     const readStartDeltas = new Map<string, ArkmeTimelineItem | undefined>()
@@ -4089,7 +4123,10 @@ export function ArkmeSurface({
     let initialSavedViewport: import('./conversation-memory-cache.js').ArkmeConversationViewportSnapshot | undefined
     try {
       const offline = typeof navigator !== 'undefined' && navigator.onLine === false
-      if (source.kind === 'send_to_self' && cursor === undefined && (!hadCachedTimeline || offline)) {
+      const allowLocalSelfCache = intent !== 'privacy-reload'
+        && selfPrivacySettledRevisionRef.current >= readSelfPrivacyRevision
+        && arkmeSelfPrivacyAuthority.canUseLocalSelfCache(authenticatedAccountKey)
+      if (source.kind === 'send_to_self' && cursor === undefined && allowLocalSelfCache && (!hadCachedTimeline || offline)) {
         const local = await withArkmeReadDeadline(signal => callArkme<ArkmeTimelinePage>('source.timeline', {
           sourceRef, limit, cursor: { unified: { mode: 'initial', cacheOnly: true } },
         }, signal), controller.signal).catch(caught => {
@@ -4393,6 +4430,16 @@ export function ArkmeSurface({
           sourceKey, mode: 'latest', items: [], aiPolishNotices: [], hasMore: false, newerHasMore: false,
           aroundSequenceRange: undefined, aiPolishSettings: undefined, nextCursor: undefined, newerCursor: undefined,
         })
+        if (source.kind === 'send_to_self' && caught instanceof ArkmeClientError
+          && selfFeedTransientRace(caught.body.code) && caught.body.retryable && cursor === undefined
+          && timelineRefreshScheduler.retry(`${sourceKey}:${invalidationRevision}:${interwovenRevision}:${currentProjectionRevision}`)) {
+          setTimelineError('')
+          setTimelineLoadingKey(sourceKey)
+          if (ownsSyncResetLatest && pendingUnreadSyncResetLatestRef.current === pendingSyncResetLatest) {
+            pendingUnreadSyncResetLatestRef.current = undefined
+          }
+          return
+        }
         setTimelineError(errorMessage(caught))
         if (ownsSyncResetLatest && pendingUnreadSyncResetLatestRef.current === pendingSyncResetLatest) {
           pendingUnreadSyncResetLatestRef.current = undefined
@@ -4481,6 +4528,36 @@ export function ArkmeSurface({
       return
     }
     if (!sourceIsChat && recordMutationReadEpoch !== recordMutations.readEpoch) { timelineRefreshScheduler.request(); return }
+    const activeSelfAccountKey = !sourceIsChat
+      ? (arkmeAuthenticatedAccountKey(arkmeAuthStore.getSnapshot().auth) ?? authenticatedAccountKey)
+      : undefined
+    if (!sourceIsChat && page.selfPrivacyEpoch !== undefined && activeSelfAccountKey !== undefined) {
+      const canReuseFreshFirstPage = cursor === undefined && refreshWindow === undefined
+      const nextExpectedRevision = arkmeUi.getSelfPrivacyRevision() + 1
+      if (canReuseFreshFirstPage) {
+        selfPrivacyVerifiedSourceRef.current = { sourceKey, revision: nextExpectedRevision }
+      }
+      const verification = reconcileSelfPrivacyNetworkEpoch(activeSelfAccountKey, page.selfPrivacyEpoch, {
+        expectedToken: readSelfPrivacyToken,
+        providerInstanceId: page.providerInstanceId,
+      })
+      if (selfPrivacyVerifiedSourceRef.current?.revision === nextExpectedRevision) {
+        selfPrivacyVerifiedSourceRef.current = undefined
+      }
+      if (!verification.accepted) {
+        if (cursor === undefined) {
+          setTimelineLoadingKey(current => current === sourceKey ? '' : current)
+          setTimelineSkeletonKey(current => current === sourceKey ? '' : current)
+        }
+        if (generation === timelineGenerationRef.current && windowRevision === timelineWindowRevisionRef.current && catchupPass < 2) {
+          void loadTimeline(undefined, false, 40, 'privacy-reload', catchupPass + 1).catch(() => undefined)
+        }
+        return
+      }
+      if (verification.epochChanged && !canReuseFreshFirstPage) {
+        return
+      }
+    }
     if (source.kind === 'send_to_self' && cursor === undefined) {
       const owner = fileTasksRef.current
       if (owner.tasks.some(task => task.state !== 'sent' || owner.activeTaskKeys.has(task.taskRef))) owner.refresh()
@@ -4763,7 +4840,7 @@ export function ArkmeSurface({
       ...(page.aiPolishSettings === undefined ? {} : { aiPolishSettings: page.aiPolishSettings }),
       ...(sourceIsChat
         ? { latestSequence: Math.max(cached.latestSequence ?? 0, source.latestSequence ?? 0, ...page.items.map(item => item.sequence ?? 0)) }
-        : { recordRevision: sourceProjectionRevision }),
+        : { recordRevision: currentProjectionRevision }),
     } : {
       mode: cursor === undefined
         ? 'latest'
@@ -4778,7 +4855,7 @@ export function ArkmeSurface({
       fetchedAtMillis: Date.now(),
       ...(sourceIsChat
         ? { latestSequence: Math.max(source.latestSequence ?? 0, ...page.items.map(item => item.sequence ?? 0)) }
-        : { recordRevision: sourceProjectionRevision }),
+        : { recordRevision: currentProjectionRevision }),
       ...(nextAiPolishSettings === undefined ? {} : { aiPolishSettings: nextAiPolishSettings }),
       ...(loadingNewerPage
         ? (cached?.nextCursor === undefined ? {} : { nextCursor: cached.nextCursor })
@@ -4789,6 +4866,14 @@ export function ArkmeSurface({
     }
     const contentChanged = !arkmeConversationTimelineContentEqual(cached, snapshot)
     const releasedMoments = conversationCacheRef.current.storeTimeline(sourceKey, snapshot)
+    if (source.kind === 'send_to_self' && cursor === undefined) {
+      const settledRevision = page.selfPrivacyEpoch !== undefined
+        ? Math.max(readSelfPrivacyRevision, arkmeUi.getSelfPrivacyRevision())
+        : readSelfPrivacyRevision
+      if (selfPrivacySettledRevisionRef.current < settledRevision) {
+        selfPrivacySettledRevisionRef.current = settledRevision
+      }
+    }
     const readIds = new Set(page.items.map(item => item.itemUid))
     conversationCacheRef.current.consumeTimelineDeltaItems(sourceKey, (delta?.items ?? []).filter(item => readIds.has(item.itemUid)))
     if (cursor === undefined) {
@@ -4855,6 +4940,102 @@ export function ArkmeSurface({
       }
     })
   }, [activeConversation, authenticatedAccountKey, conversationKey, loadTimeline, source, ui.authRevision])
+
+  useEffect(() => {
+    if (!authenticatedAccountKey) return
+    let lastPrivacyRevision = arkmeUi.getSelfPrivacyRevision()
+    return arkmeUi.subscribe(() => {
+      const nextPrivacyRevision = arkmeUi.getSelfPrivacyRevision()
+      if (nextPrivacyRevision === lastPrivacyRevision) return
+      lastPrivacyRevision = nextPrivacyRevision
+      // Immediately withdraw any open personal-source forward picker (and its SourceForwardAttempt/item snapshots)
+      // while leaving native (e.g. Codex/DSH) and chat forward pickers open and interactive.
+      if (forwardPickerOriginRef.current === 'personal') {
+        forwardPickerScopeRef.current?.abort()
+        forwardPickerScopeRef.current = undefined
+        forwardPickerOriginRef.current = undefined
+      }
+      setForwardTargetPicker(current => {
+        if (current === undefined || current.native !== undefined) return current
+        if (current.sourceKey.startsWith('private_chat:') || current.sourceKey.startsWith('group_chat:')) return current
+        return undefined
+      })
+      if (source !== undefined && !sourceIsChat) {
+        setRecordDeletion(undefined)
+        setTopicAssignment(undefined)
+        setSelectMode(undefined)
+        setMessageMenu(undefined)
+        setSnapshot(undefined)
+        setForwardSuccessFeedback(undefined)
+        setDrawer(undefined)
+        setDetailTarget({ itemUid: '' })
+        setDetailBackStack([])
+        setCopyLinkDetail(undefined)
+        setSelectedMoment(undefined)
+        setDetailState(undefined)
+        setMomentRelatedView('source-detail')
+        setMomentRelatedState({ kind: 'idle' })
+        setMomentRelatedDetailState({ kind: 'idle' })
+        setRecordReeditComposer(undefined)
+        if (composerDraftKey !== undefined) arkmeComposerDraftStore.setExtensionTarget(composerDraftKey, undefined)
+      }
+      const isActiveSelfTimeline = activeConversation && source !== undefined && !sourceIsChat
+        && activeSourceKeyRef.current === conversationKey && conversationKey !== ''
+      const skipSelfReload = isActiveSelfTimeline
+        && selfPrivacyVerifiedSourceRef.current?.revision === nextPrivacyRevision
+        && selfPrivacyVerifiedSourceRef.current.sourceKey === conversationKey
+      if (skipSelfReload) {
+        selfPrivacyVerifiedSourceRef.current = undefined
+      }
+      let reloadGeneration = timelineGenerationRef.current
+      if (isActiveSelfTimeline) {
+        if (!skipSelfReload) {
+          timelineGenerationRef.current += 1
+          timelineWindowRevisionRef.current += 1
+          reloadGeneration = timelineGenerationRef.current
+        }
+        olderLoadRef.current = { preload: new ConversationHistoryPreload(), error: '' }
+        newerPreloadRef.current = new ConversationHistoryPreload()
+        newerTailCatchupRef.current = undefined
+        pendingNewerAfterRefreshRef.current = undefined
+        pendingManualNewerRef.current = undefined
+        setLoadingOlder(false)
+        setLoadingNewer(false)
+        setNewerLoadFailure(undefined)
+        for (const request of timelineRequestsRef.current.values()) request.controller.abort()
+        timelineRequestsRef.current.clear()
+        conversationTargetAbortRef.current?.abort()
+        conversationTargetAbortRef.current = undefined
+        conversationTargetPagingRef.current = {
+          revision: 0,
+          generation: reloadGeneration,
+          pages: 0,
+          aroundRequested: false,
+        }
+        pendingConversationTargetLocateRef.current = undefined
+        const cachedItemUids = conversationCacheRef.current.getTimeline(conversationKey)?.items.map(item => item.itemUid) ?? []
+        messageMerge.forget(conversationKey, [...new Set([...cachedItemUids, ...renderedTimelineItemUidsRef.current])])
+        liveTimelineTail.clear()
+        setInterwovenMoments([])
+        if (!skipSelfReload) {
+          setTimelineView(current => current.sourceKey !== conversationKey ? current : {
+            sourceKey: conversationKey, mode: 'latest', items: [], aiPolishNotices: [], hasMore: false, newerHasMore: false,
+            aroundSequenceRange: undefined, aiPolishSettings: undefined, nextCursor: undefined, newerCursor: undefined,
+          })
+        }
+      }
+      conversationCacheRef.current.forgetTimelinesMatching(key => !key.startsWith('private_chat:') && !key.startsWith('group_chat:'))
+      if (isActiveSelfTimeline && !skipSelfReload) {
+        void loadTimeline(undefined, false, 40, 'privacy-reload').catch(caught => {
+          if (timelineGenerationRef.current === reloadGeneration) {
+            setTimelineLoadingKey(current => current === conversationKey ? '' : current)
+            setTimelineSkeletonKey(current => current === conversationKey ? '' : current)
+            setTimelineError(errorMessage(caught))
+          }
+        })
+      }
+    })
+  }, [activeConversation, authenticatedAccountKey, composerDraftKey, conversationKey, liveTimelineTail, loadTimeline, messageMerge, setRecordReeditComposer, source, sourceIsChat])
 
   useEffect(() => {
     if (!activeConversation || !authenticatedAccountKey || !source || !isArkmeSelfWorkspaceSource(source)) return
@@ -5460,7 +5641,12 @@ export function ArkmeSurface({
       cacheAccountKeyRef.current = authenticatedAccountKey
       if (conversationBootstrap && conversationBootstrap.accountKey === authenticatedAccountKey && conversationBootstrap.sourceKey === conversationKey) {
         if (conversationBootstrap.content) {
-          restoreConversationWindowContent(conversationCacheRef.current, conversationKey, conversationBootstrap.content)
+          restoreConversationWindowContent(
+            conversationCacheRef.current,
+            conversationKey,
+            conversationBootstrap.content,
+            { allowTimeline: sourceIsChat },
+          )
         }
         restoredBootstrapGuard = conversationBootstrap.unreadFallbackGuard ?? conversationBootstrap.content?.unreadFallbackGuard
         restoreConversationWindowUnreadFallbackGuard(
@@ -5605,6 +5791,7 @@ export function ArkmeSurface({
     forwardSubmissionScopeRef.current = { sending: false, commands:new Map() }
     forwardPickerScopeRef.current?.abort()
     forwardPickerScopeRef.current = undefined
+    forwardPickerOriginRef.current = undefined
     if (copyLinkRefreshTimerRef.current !== undefined) {
       window.clearTimeout(copyLinkRefreshTimerRef.current)
       copyLinkRefreshTimerRef.current = undefined
@@ -6431,8 +6618,8 @@ export function ArkmeSurface({
     setBusy(true); setError('')
     try {
       const snapshot = await callArkme<ArkmeAuthSnapshot>('auth.logout')
+      if (!arkmeAuthStore.acceptHostAuthSnapshot(snapshot)) return
       ignoreStaleBindingAuthRef.current = true
-      arkmeAuthStore.setAuth(snapshot)
       setPhone('')
       setSmsCode('')
       setQr('')
@@ -6736,6 +6923,15 @@ export function ArkmeSurface({
       } else releaseArkmeComposerDraft(pendingDraft)
       throw caught
     }
+    if (extensionTarget !== undefined && !arkmeComposerDraftStore.isPersonalExtensionTargetValid(targetDraftKey, extensionTarget)) {
+      const capture = await capturePromise.catch(() => undefined)
+      if (sameTargetAccount()) {
+        if (capture !== undefined) recordInputCaptureOwner.restoreForRetry(targetDraftKey, capture)
+        arkmeComposerDraftStore.restore(targetDraftKey, pendingDraft)
+        if (sameTargetComposer()) setError('所选延展内容已不可见，已为你保留输入内容')
+      } else releaseArkmeComposerDraft(pendingDraft)
+      return
+    }
     // take/restore keep the parent, content and send identity in one snapshot.
     const restorePendingDraft = () => arkmeComposerDraftStore.restore(targetDraftKey, pendingDraft)
     setHashTagTrigger(undefined)
@@ -6886,6 +7082,24 @@ export function ArkmeSurface({
     let stagedBackgroundFileRefs: string[] = []
     try {
       if (extensionTarget !== undefined) {
+        if (!arkmeComposerDraftStore.isPersonalExtensionTargetValid(targetDraftKey, extensionTarget)) {
+          let roleCleanupFailed = false
+          if (roleBound && roleAtSendStart !== undefined && sameTargetAccount()) {
+            try {
+              await callArkme('self-roles.unbind', { expectedUserId: targetUserId, recordUid, roleId: roleAtSendStart.roleId })
+            } catch { roleCleanupFailed = true }
+          }
+          messageMerge.forget(sendingSourceKey, [recordUid])
+          if (sameTargetComposer()) setItems(current => current.filter(item => item.itemUid !== recordUid))
+          if (sameTargetAccount()) {
+            recordInputCaptureOwner.restoreForRetry(targetDraftKey, inputCapture)
+            restorePendingDraft()
+          } else releaseArkmeComposerDraft(pendingDraft)
+          if (sameTargetComposer()) setError(roleCleanupFailed
+            ? '所选延展内容已不可见，角色状态清理未完成；已为你保留输入内容'
+            : '所选延展内容已不可见，已为你保留输入内容')
+          return
+        }
         providerWriteStarted = true
         const result = await callArkme<ArkmeSourceMessageExtendResult>('source.message-extension.extend', {
           sourceRef: targetSource.sourceRef,
@@ -6904,6 +7118,15 @@ export function ArkmeSurface({
         providerWriteSucceeded = true
         if (!sameTargetAccount()) throw new Error('账号已切换，本次延展结果已丢弃')
         await rebindRole(result.recordUid)
+        if (!arkmeComposerDraftStore.isPersonalExtensionTargetValid(targetDraftKey, extensionTarget)) {
+          messageMerge.forget(sendingSourceKey, [recordUid])
+          if (sameTargetComposer()) setItems(current => current.filter(item => item.itemUid !== recordUid))
+          await Promise.allSettled(pendingFileRefs.map(fileRef => callArkme('files.local.remove', { fileRef })))
+          releaseArkmeComposerDraft(pendingDraft)
+          arkmeUi.chatChanged()
+          arkmeUi.recordChanged()
+          return
+        }
         const targetSourceKey = arkmeSourceIdentityKey(targetSource)
         const cachedTimeline = conversationCacheRef.current.getTimeline(targetSourceKey)
         const extensionItems = messageMerge.confirm(
@@ -6935,7 +7158,9 @@ export function ArkmeSurface({
           arkmeChatDirectory.upsert({
             ...targetSource,
             ...(targetSource.privacyLocked === true ? {} : {
-              latestPreview: normalizePreviewDisplayText(textContent, { isMarkdown: textFormat === 'markdown', maxLength: 300 }) || '非文本内容',
+              latestPreview: (extensionItem !== undefined ? arkmeTimelineConversationPreview(extensionItem, '') : '')
+                || normalizePreviewDisplayText(textContent, { isMarkdown: textFormat === 'markdown', maxLength: 300 })
+                || '[消息]',
               latestPreviewState: 'has_preview',
               latestPreviewUnavailable: false,
             }),
@@ -7270,9 +7495,11 @@ export function ArkmeSurface({
         } catch { roleCleanupFailed = true }
       }
       const restoreComposerDraft = sameTargetAccount() && !durableFileSendUncertain
-      if (definitelyNotWritten && restoreComposerDraft) {
+      const revokedPersonalExtension = extensionTarget !== undefined
+        && !arkmeComposerDraftStore.isPersonalExtensionTargetValid(targetDraftKey, extensionTarget)
+      if ((definitelyNotWritten && restoreComposerDraft) || revokedPersonalExtension) {
         // The draft is restored right back into the composer; remove the un-written optimistic bubble
-        // instead of leaving an un-retryable dead bubble above the composer.
+        // instead of leaving an un-retryable dead bubble (or revoked personal parent snapshot) above the composer.
         messageMerge.forget(sendingSourceKey, [recordUid])
         if (sameTargetComposer()) setItems(current => current.filter(item => item.itemUid !== recordUid))
       } else {
@@ -9697,11 +9924,13 @@ export function ArkmeSurface({
     forwardPickerScopeRef.current?.abort()
     const controller = new AbortController()
     forwardPickerScopeRef.current = controller
+    forwardPickerOriginRef.current = sourceKey.startsWith('private_chat:') || sourceKey.startsWith('group_chat:') ? 'chat' : 'personal'
   }, [closeMessageMenu, conversationKey, items, reeditSubmissions.jobs, selectedMessageItems, showMessageActionStatus, source, auth?.userId])
   useEffect(() => {
     if (forwardPickerOpen) return
     forwardPickerScopeRef.current?.abort()
     forwardPickerScopeRef.current = undefined
+    forwardPickerOriginRef.current = undefined
   }, [forwardPickerOpen])
   const toggleForwardTarget = useCallback((target: ArkmeSourceItem) => {
     if (forwardTargetPicker === undefined || messageActionBusy === 'forward') return
@@ -9892,6 +10121,7 @@ export function ArkmeSurface({
           nativeForwardRequestRef.current = request
           signal.addEventListener('abort', cancel, { once: true })
           forwardPickerScopeRef.current = new AbortController()
+          forwardPickerOriginRef.current = 'native'
           setForwardTargetPicker({ native: request, sourceKey: '', items: [], itemUids: [], selectedTargetKeys: [], keyword: '', commentText: content.delivery.comment ?? '', sendError: '' })
         })
       },
@@ -9917,6 +10147,7 @@ export function ArkmeSurface({
       nativeForwardRequestRef.current = request
       signal.addEventListener('abort', cancel, { once: true })
       forwardPickerScopeRef.current = new AbortController()
+      forwardPickerOriginRef.current = 'native'
       setForwardTargetPicker({ native: request, sourceKey: '', items: [], itemUids: [], selectedTargetKeys: [], keyword: '', commentText: content.delivery.comment ?? '', sendError: '' })
     })
   }), [authenticatedAccountKey, authenticatedUserId])
@@ -11997,7 +12228,7 @@ export function ArkmeSurface({
             { id: 'forward', label: ARKME_MESSAGE_ACTION_MENU_LABELS[4], icon: <ArkmeMessageActionIcon kind="forward" />, disabled: arkmeTimelineMessageActionRef(messageMenuItem) === '', onSelect: () => openForwardTargetPicker([messageMenuItem]) },
             canPublishSelfNote(source, messageMenuItem) && authenticatedAccountKey !== undefined && { id: 'world', label: '发到世界', icon: <Globe size={16} />, onSelect: () => {
               if (!source) return
-              openWorldPublish({ accountKey: authenticatedAccountKey, origin: { sourceRef: source.sourceRef, itemUid: messageMenuItem.itemUid } }); closeMessageMenu()
+              openWorldPublish({ accountKey: authenticatedAccountKey, privacyScope: 'self', origin: { sourceRef: source.sourceRef, itemUid: messageMenuItem.itemUid } }); closeMessageMenu()
             } },
             { id: 'ask-dsh', label: askDsh.busy ? '准备中' : '问 DSH', icon: <AskDshIcon size={20} />,
               disabled: source === undefined || arkmeTimelineMessageActionRef(messageMenuItem) === '' || messageMenuItem.quickNoteDetailsSupported === false || messageActionBusy !== undefined,

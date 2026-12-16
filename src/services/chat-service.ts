@@ -2710,12 +2710,21 @@ export class ChatService {
         return { topic, topicUid: opened.ownerRef, records: [], hasMore: false }
       }
       let filtered = false
+      const discoveredProtectedUids: string[] = []
       for (const raw of page.records) {
-        if ((!isArkmeDSHInputTopic(topic) && isDshAgentInputRawRecord(raw)) || arkmePrivacyLockedRecord(raw) || lockedRecordUids.has(this.record.recordUid(raw))) {
+        const uid = this.record.recordUid(raw)
+        const rawProtected = arkmePrivacyLockedRecord(raw)
+        if (rawProtected && uid !== '' && !lockedRecordUids.has(uid)) {
+          discoveredProtectedUids.push(uid)
+        }
+        if ((!isArkmeDSHInputTopic(topic) && isDshAgentInputRawRecord(raw)) || rawProtected || lockedRecordUids.has(uid)) {
           filtered = true
           continue
         }
         records.push(raw)
+      }
+      if (discoveredProtectedUids.length > 0) {
+        this.privacy.observeProtectedRecords?.(session.userId, discoveredProtectedUids)
       }
       if (!merged && !filtered && records.length <= limit) {
         return {
@@ -2790,7 +2799,11 @@ export class ChatService {
       const source = await this.source.openSourceRef(sourceRef, session.userId)
       const limit = Math.min(100, Math.max(1, Math.trunc(options.limit ?? 30)))
       if (source.kind === 'send_to_self') {
-        const lockedRecordUids = await this.privacy.lockedRecordUids(session, options.signal)
+        const privacySnapshot = this.privacy.lockedRecordUidsSnapshot
+          ? await this.privacy.lockedRecordUidsSnapshot(session, options.signal)
+          : { lockedRecordUids: await this.privacy.lockedRecordUids(session, options.signal), epoch: undefined }
+        const lockedRecordUids = privacySnapshot.lockedRecordUids
+        const snapshotEpoch = privacySnapshot.epoch
         const rawRecords: unknown[] = []
         const seen = new Set<string>()
         const visited = new Set<string>()
@@ -2820,14 +2833,22 @@ export class ChatService {
           }
           const rows = listValue(data.items)
           let filtered = false
+          const discoveredProtectedUids: string[] = []
           for (const raw of rows) {
             const uid = this.record.recordUid(raw)
-            if (isDshAgentInputRawRecord(raw) || arkmePrivacyLockedRecord(raw) || lockedRecordUids.has(uid) || seen.has(uid)) {
+            const rawProtected = arkmePrivacyLockedRecord(raw)
+            if (rawProtected && uid !== '' && !lockedRecordUids.has(uid)) {
+              discoveredProtectedUids.push(uid)
+            }
+            if (isDshAgentInputRawRecord(raw) || rawProtected || lockedRecordUids.has(uid) || seen.has(uid)) {
               filtered = true
               continue
             }
             seen.add(uid)
             rawRecords.push(raw)
+          }
+          if (discoveredProtectedUids.length > 0) {
+            this.privacy.observeProtectedRecords?.(session.userId, discoveredProtectedUids)
           }
           hasMore = data.has_more === true
           const nextSendAt = numberValue(data.next_cursor_send_at)
@@ -2874,11 +2895,15 @@ export class ChatService {
         }))).filter(item => item.itemUid !== '')
         this.hydrateTimelineExtensionParents(items)
         const projectedItems = items.map(item => this.withRecordMessageActionRef(source, item, session.userId, signingKey))
+        const rawSource = await this.source.sourceItem(source)
+        const sanitizedSource: ArkmeSourceItem = { ...rawSource }
+        delete sanitizedSource.latestPreview
         return {
-          source: await this.source.sourceItem(source),
+          source: sanitizedSource,
           items: projectedItems,
           hasMore,
           ...(nextCursor === undefined ? {} : { nextCursor }),
+          ...(snapshotEpoch === undefined ? {} : { selfPrivacyEpoch: snapshotEpoch }),
         }
       }
       if (source.kind === 'default_category') {
@@ -2886,8 +2911,11 @@ export class ChatService {
           ? { sendAtMillis: options.cursor.sendAtMillis, recordUid: options.cursor.itemUid }
           : undefined)
         const signingKey = await this.runtime.stateStore.uniqueCode()
+        const rawSource = await this.source.sourceItem(source)
+        const sanitizedSource: ArkmeSourceItem = { ...rawSource }
+        delete sanitizedSource.latestPreview
         return {
-          source: await this.source.sourceItem(source),
+          source: sanitizedSource,
           items: page.items.map(item => this.withRecordMessageActionRef(
             source,
             this.withPersonalRecordCapabilities(source, this.record.recordTimelineItem(item), session.userId, signingKey, session.userId, ''),
@@ -2898,6 +2926,7 @@ export class ChatService {
           ...(page.nextCursor === undefined ? {} : {
             nextCursor: { sendAtMillis: page.nextCursor.sendAtMillis, itemUid: page.nextCursor.recordUid },
           }),
+          ...(page.selfPrivacyEpoch === undefined ? {} : { selfPrivacyEpoch: page.selfPrivacyEpoch }),
         }
       }
       if (source.kind === 'topic') {
@@ -2922,10 +2951,14 @@ export class ChatService {
             return await exactTopicSource()
           })
           : exactTopicSource()
-        const [lockedRecordUids, subtreeSources] = await Promise.all([
-          this.privacy.lockedRecordUids(session, options.signal),
+        const [privacySnapshot, subtreeSources] = await Promise.all([
+          this.privacy.lockedRecordUidsSnapshot
+            ? this.privacy.lockedRecordUidsSnapshot(session, options.signal)
+            : this.privacy.lockedRecordUids(session, options.signal).then(lockedRecordUids => ({ lockedRecordUids, epoch: undefined })),
           subtreeSourcesPromise,
         ])
+        const lockedRecordUids = privacySnapshot.lockedRecordUids
+        const snapshotEpoch = privacySnapshot.epoch
         const streams = await this.readTopicTimelineRawStreams(
           subtreeSources, session, limit, options.cursor, lockedRecordUids, options.signal,
         )
@@ -2987,10 +3020,14 @@ export class ChatService {
           throw new ArkmePluginError('topic-subtree-page-invalid', '下级主题快记分页未推进，请重试', true, 502)
         }
         const currentSource = subtreeSources[0] ?? await this.source.sourceItem(source)
+        const sanitizedTopicSource: ArkmeSourceItem = {
+          ...currentSource,
+          topicKind: metadata.topicKind,
+          displayName: arkmeTopicDisplayName(currentSource.displayName, metadata.topicKind),
+        }
+        delete sanitizedTopicSource.latestPreview
         return {
-          source: { ...currentSource,
-            topicKind: metadata.topicKind,
-            displayName: arkmeTopicDisplayName(currentSource.displayName, metadata.topicKind) },
+          source: sanitizedTopicSource,
           items: records.map(item => this.withRecordMessageActionRef(source, item, session.userId, signingKey)),
           hasMore,
           ...(hasMore ? subtreeSources.length === 1 && streams[0]?.nextCursor !== undefined
@@ -2998,6 +3035,7 @@ export class ChatService {
             : lastItem === undefined ? {} : {
               nextCursor: { sendAtMillis: lastItem.sendAtMillis, itemUid: lastItem.itemUid },
             } : {}),
+          ...(snapshotEpoch === undefined ? {} : { selfPrivacyEpoch: snapshotEpoch }),
         }
       }
       const aiPolishDecorations = source.kind === 'group_chat' && options.cursor === undefined

@@ -1,7 +1,13 @@
 import { arkmeChatDirectory } from './chat-directory-store.js'
 import { composerArticleStore, type ComposerArticleStore } from './composer-article-store.js'
 import { outgoingCallUi } from './outgoing-call-ui-controller.js'
-import { arkmeComposerDraftStore, type ArkmeComposerDraftStore } from './composer-draft-store.js'
+import {
+  arkmeComposerDraftStore,
+  isExtensionFileSendIdentity,
+  isPersonalComposerDraftKey,
+  type ArkmeComposerDraftSnapshot,
+  type ArkmeComposerDraftStore,
+} from './composer-draft-store.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { arkmeUi } from './ui-controller.js'
 import { conversationAccountKey, conversationWindowBridge, conversationWindowRequested, type ConversationWindowBridge } from './conversation-window.js'
@@ -28,6 +34,23 @@ function notifyBusy(key: string, value: boolean) {
  if (value) busy.add(key); else busy.delete(key)
  revision++; for (const listener of listeners) listener()
 }
+function sanitizeDraftForNativeBridge(key: string, draft: ArkmeComposerDraftSnapshot | undefined): Record<string, unknown> | null {
+ if (draft === undefined) return null
+ const personal = isPersonalComposerDraftKey(key)
+ const extensionTarget = personal ? undefined : draft.extensionTarget
+ const fileSendIdentity = personal && isExtensionFileSendIdentity(draft.fileSendIdentity)
+  ? undefined
+  : draft.fileSendIdentity
+ if (draft.text === '' && draft.attachments.length === 0 && draft.markdown === undefined && extensionTarget === undefined) return null
+ const { extensionTarget: _omitExtension, fileSendIdentity: _omitIdentity, ...rest } = draft
+ // Object URLs belong to their creating page; receivers resolve previews from the asset/file reference.
+ return {
+  ...rest,
+  ...(extensionTarget === undefined ? {} : { extensionTarget }),
+  ...(fileSendIdentity === undefined ? {} : { fileSendIdentity }),
+  attachments: draft.attachments.map(({previewUrl: _preview, ...item}) => item),
+ }
+}
 export async function connectConversationDrafts(bridge: ConversationWindowBridge, store: ArkmeComposerDraftStore, userId: number, accountKey: string, articles: ComposerArticleStore = composerArticleStore, signal?: AbortSignal): Promise<() => void> {
  const prefix = `arkme-composer:${userId}:`
  let applying = false, stopped = false
@@ -44,6 +67,13 @@ export async function connectConversationDrafts(bridge: ConversationWindowBridge
  const editedDuringBoot = new Set<string>()
  const stopBootEdits = store.subscribe((key, reason) => { if (applying || reason === 'evict') return; if (key === undefined) for (const key of new Set([...previous.keys(), ...store.entries().keys()])) editedDuringBoot.add(key); else editedDuringBoot.add(key) })
  const stopBootArticles = articles.subscribe(() => { if (applying) return; const next = articles.entries(); for (const key of new Set([...previousArticles.keys(), ...next.keys()])) if (previousArticles.get(key) !== next.get(key)) editedDuringBoot.add(key) })
+ let booting = true
+ const publishedDraftPayloads = new Map<string, string>()
+ const syncPublishedDraftPayload = (key: string, draft: ArkmeComposerDraftSnapshot | undefined) => {
+  const sanitized = sanitizeDraftForNativeBridge(key, draft)
+  if (sanitized === null) publishedDraftPayloads.delete(key)
+  else publishedDraftPayloads.set(key, JSON.stringify(sanitized))
+ }
  const apply = (event: Awaited<ReturnType<ConversationWindowBridge['snapshot']>>[number]) => {
   if (stopped || signal?.aborted || (event.accountKey !== undefined && event.accountKey !== accountKey)) return
   if ('key' in event && event.revision !== undefined) {
@@ -62,15 +92,27 @@ export async function connectConversationDrafts(bridge: ConversationWindowBridge
   if (saves.hasUnpublished(event.key) || editedDuringBoot.has(event.key)) return
   applying = true
   try { store.applyRemote(event.key,event.value); previous = new Map(store.entries()) } finally { applying = false }
+  syncPublishedDraftPayload(event.key, store.entries().get(event.key))
  }
- let booting = true
  const buffered: Parameters<typeof apply>[0][] = []
  const stopEvents = bridge.onEvent(event => { if (booting) buffered.push(event); else apply(event) })
  try { for (const event of await bridge.snapshot(accountKey)) apply(event); for (const event of buffered) apply(event); booting = false } catch (error) { stopEvents(); throw error } finally { stopBootEdits(); stopBootArticles() }
  if (signal?.aborted) return () => {}
  draftSaves.add(saves)
  const publish = (key: string, value: unknown, kind: 'draft' | 'article' = 'draft') => saves.save(key,{kind,value},true)
- for (const key of new Set([...store.entries().keys(), ...editedDuringBoot])) if (key.startsWith(prefix) && (!hydrated.has(key) || editedDuringBoot.has(key))) publish(key,store.entries().get(key) ?? null)
+ const publishDraft = (key: string, draft: ArkmeComposerDraftSnapshot | undefined, immediate = false) => {
+  const sanitized = sanitizeDraftForNativeBridge(key, draft)
+  const encoded = JSON.stringify(sanitized)
+  if (!immediate && publishedDraftPayloads.get(key) === encoded) return
+  if (sanitized === null && !immediate && !publishedDraftPayloads.has(key)) return
+  if (sanitized === null) publishedDraftPayloads.delete(key); else publishedDraftPayloads.set(key, encoded)
+  saves.save(key, {kind:'draft', value: sanitized}, immediate)
+ }
+ for (const key of new Set([...store.entries().keys(), ...editedDuringBoot])) {
+  if (key.startsWith(prefix) && (!hydrated.has(key) || editedDuringBoot.has(key))) {
+   publishDraft(key, store.entries().get(key), true)
+  }
+ }
  for (const key of new Set([...articles.entries().keys(), ...editedDuringBoot])) if (key.startsWith(articlePrefix) && (!hydrated.has(key) || editedDuringBoot.has(key))) publish(key,articles.entries().get(key) ?? null,'article')
  editedDuringBoot.clear()
  const stopArticles = articles.subscribe(() => {
@@ -88,10 +130,9 @@ export async function connectConversationDrafts(bridge: ConversationWindowBridge
   for (const key of keys) {
    if (!key.startsWith(prefix)) continue
    const draft = store.get(key)
-   const value = draft.text === '' && draft.attachments.length === 0 && draft.markdown === undefined && draft.extensionTarget === undefined ? null : draft
-   // Object URLs belong to their creating page; receivers resolve previews from the asset/file reference.
-   saves.save(key, {kind:'draft', value: value ? {...value, attachments: value.attachments.map(({previewUrl: _preview, ...item}) => item)} : null})
-   if (value === null) previous.delete(key); else previous.set(key, value)
+   const sanitized = sanitizeDraftForNativeBridge(key, draft)
+   publishDraft(key, draft)
+   if (sanitized === null) previous.delete(key); else previous.set(key, draft)
   }
   if (next !== undefined) previous = new Map(next)
  })
