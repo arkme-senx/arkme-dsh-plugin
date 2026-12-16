@@ -3,6 +3,8 @@ import {act} from 'react'
 import {createRoot,type Root} from 'react-dom/client'
 import {afterEach,beforeEach,expect,it,vi} from 'vitest'
 import {TeamWorkspaceDirectory} from '../src/client/TeamWorkspaceDirectory.js'
+import {clearLastNavigationCache,reconcileNavigationProviderInstance} from '../src/client/navigation-cache.js'
+import {markTeamWorkspaceCacheDirty,resetTeamWorkspaceCache,TEAM_WORKSPACE_CACHE_PREFIX} from '../src/client/team-workspace-cache.js'
 import {teamDirectoryPreferences} from '../src/client/team-directory-preferences.js'
 import {arkmeUi} from '../src/client/ui-controller.js'
 import type {TeamChannel,TeamConversation} from '../src/team-app-contract.js'
@@ -15,8 +17,8 @@ vi.mock('../src/client/TeamMessagingPanel.js',()=>({TeamConversationRow:({conver
 const channel={teamRef:'selected-team',jotmoId:'support',name:'Support'} as TeamChannel
 const customer=(key:string,at:number)=>({entryKey:key,key,ref:`ref-${key}`,side:'team',channel,visitor:{nickname:key},lastSeq:1,updatedAt:at,unread:0} as TeamConversation)
 let host:HTMLDivElement,root:Root
-beforeEach(()=>{vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT',true);call.mockReset();for(const key of Object.keys(prefs))delete prefs[key];legacy.items=[];host=document.createElement('div');document.body.append(host);root=createRoot(host)})
-afterEach(async()=>{await act(async()=>root.unmount());host.remove();vi.restoreAllMocks();vi.unstubAllGlobals()})
+beforeEach(()=>{vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT',true);resetTeamWorkspaceCache({clearPersisted:true});localStorage.clear();call.mockReset();for(const key of Object.keys(prefs))delete prefs[key];legacy.items=[];host=document.createElement('div');document.body.append(host);root=createRoot(host)})
+afterEach(async()=>{await act(async()=>root.unmount());host.remove();resetTeamWorkspaceCache({clearPersisted:true});localStorage.clear();vi.restoreAllMocks();vi.unstubAllGlobals()})
 const group={kind:'group_chat' as const,sourceRef:'encrypted-source',sourceKey:'team-scope',accessKind:'team_delegation' as const,displayName:'客户群',activeAtMillis:300,unreadCount:0}
 const page:TeamWorkspacePage={items:[{kind:'group',key:'group',activityAt:300,source:group,entryKey:'group-pref',entryRef:'group-pref-ref'},{kind:'customer',key:'customer-a',activityAt:200,conversation:customer('hidden',200)},{kind:'customer',key:'customer-b',activityAt:100,conversation:customer('ordinary',100)}],hasMore:false,complete:true,resetRequired:false,unavailableSources:[]}
 async function mount(){teamDirectoryPreferences.setWorkspaceAvailable('test:90',true);await act(async()=>root.render(<TeamWorkspaceDirectory accountKey="test:90" teamRef={channel.teamRef} channel={channel} onBack={()=>{}}/>))}
@@ -172,4 +174,159 @@ it('shows top loading status above cached customers, top alert for unavailable g
  expect(rows[0]?.textContent).toContain('群主')
  expect(rows[1]?.textContent).toContain('客户群')
  expect(rows[1]?.textContent).toContain('群聊')
+})
+
+it('serves L1 cached team groups immediately on unmount/remount without re-sync banner or redundant fetch within fresh TTL',async()=>{
+ legacy.items=[customer('cached-customer',100)]
+ call.mockImplementation(async op=>op==='team.app.workspace'?page:{schemaVersion:2,items:[],hasMore:false})
+ await mount()
+ expect(host.textContent).toContain('客户群')
+ expect(call.mock.calls.filter(([op])=>op==='team.app.workspace')).toHaveLength(1)
+
+ // Leave team directory back to main list (unmount) and immediately re-enter.
+ await act(async()=>root.render(null))
+ await mount()
+ expect(host.textContent).toContain('客户群')
+ expect(host.querySelector('[role="status"]')).toBeNull()
+ expect(call.mock.calls.filter(([op])=>op==='team.app.workspace')).toHaveLength(1)
+})
+
+it('renders cached groups immediately on remount after invalidation and revalidates silently in background',async()=>{
+ legacy.items=[customer('cached-customer',100)]
+ const updatedGroup={...group,displayName:'即我群聊1号群'}
+ const updatedPage:TeamWorkspacePage={...page,items:[{kind:'group',key:'group',activityAt:600,source:updatedGroup,entryKey:'group-pref',entryRef:'group-pref-ref',isOwner:true}]}
+ let release!:(p:TeamWorkspacePage)=>void,reads=0
+ const pending=new Promise<TeamWorkspacePage>(resolve=>{release=resolve})
+ call.mockImplementation(async op=>op==='team.app.workspace'?(++reads===1?page:pending):{schemaVersion:2,items:[],hasMore:false})
+ await mount()
+ expect(host.textContent).toContain('客户群')
+
+ // Unmount, mark dirty (as SSE team.group.timeline.changed does while outside folder), then remount.
+ await act(async()=>root.render(null))
+ markTeamWorkspaceCacheDirty('test:90')
+ await mount()
+ // Frame 0 renders cached group immediately with zero "正在同步团队群聊…" banner.
+ expect(host.textContent).toContain('客户群')
+ expect(host.querySelector('[role="status"]')).toBeNull()
+ expect(reads).toBe(2)
+
+ await act(async()=>release(updatedPage))
+ expect(host.textContent).toContain('即我群聊1号群')
+})
+
+it('hydrates sanitized L2 localStorage snapshot after memory clear (no sync banner, no stale cursor, stripped locked preview) and clears on logout/provider rotation',async()=>{
+ const lockedGroup={...group,sourceKey:'locked-group',displayName:'隐私群',privacyLocked:true,latestPreview:'机密消息'}
+ const pagedFirst:TeamWorkspacePage={...page,hasMore:true,nextCursor:'stale-cursor-1',items:[{kind:'group',key:'group',activityAt:500,source:lockedGroup,entryKey:'group-pref',entryRef:'group-pref-ref'}]}
+ let release!:(p:TeamWorkspacePage)=>void,reads=0
+ const pending=new Promise<TeamWorkspacePage>(resolve=>{release=resolve})
+ call.mockImplementation(async op=>op==='team.app.workspace'?(++reads===1?pagedFirst:pending):{schemaVersion:2,items:[],hasMore:false})
+ await mount()
+ expect(localStorage.getItem(`${TEAM_WORKSPACE_CACHE_PREFIX}test:90`)).not.toContain('机密消息')
+ expect(localStorage.getItem(`${TEAM_WORKSPACE_CACHE_PREFIX}test:90`)).not.toContain('stale-cursor-1')
+
+ // Simulate desktop restart: unmount and wipe L1 memory only (keep localStorage).
+ await act(async()=>root.render(null))
+ resetTeamWorkspaceCache({clearPersisted:false})
+ await mount()
+ expect(host.textContent).toContain('隐私群')
+ expect(host.textContent).not.toContain('机密消息')
+ expect(host.querySelector('[role="status"]')).toBeNull()
+ expect([...host.querySelectorAll('button')].some(b=>b.textContent==='加载更多')).toBe(false)
+ expect(reads).toBe(2)
+
+ await act(async()=>release({...page,hasMore:false}))
+ // Provider instance change and logout both purge L2 cache.
+ reconcileNavigationProviderInstance('provider-instance-2')
+ expect(localStorage.getItem(`${TEAM_WORKSPACE_CACHE_PREFIX}test:90`)).toBeNull()
+ call.mockImplementation(async op=>op==='team.app.workspace'?page:{schemaVersion:2,items:[],hasMore:false})
+ await act(async()=>root.render(null))
+ await mount()
+ expect(localStorage.getItem(`${TEAM_WORKSPACE_CACHE_PREFIX}test:90`)).not.toBeNull()
+ clearLastNavigationCache()
+ expect(localStorage.getItem(`${TEAM_WORKSPACE_CACHE_PREFIX}test:90`)).toBeNull()
+})
+
+it('preserves cached group rows when a background refresh encounters a transient groups gap while showing alert',async()=>{
+ let reads=0
+ call.mockImplementation(async op=>op==='team.app.workspace'?(++reads===1?page:{...page,complete:false,unavailableSources:['groups'],items:[{kind:'customer',key:'customer-b',activityAt:100,conversation:customer('ordinary',100)}]}):{schemaVersion:2,items:[],hasMore:false})
+ await mount()
+ expect(host.textContent).toContain('客户群')
+ await act(async()=>window.dispatchEvent(new Event('focus')))
+ expect(host.textContent).toContain('客户群')
+ expect(host.querySelector('[role="alert"]')?.textContent).toContain('团队群聊暂不可用，当前列表尚不完整')
+})
+
+it('fences stale in-flight workspace writes across markTeamWorkspaceCacheDirty and invalidates sibling teams',async()=>{
+ const { prewarmTeamWorkspacePages, readTeamWorkspaceCache, isTeamWorkspaceCacheFresh, writeTeamWorkspaceCache } = await import('../src/client/team-workspace-cache.js')
+ writeTeamWorkspaceCache('test:90', 'alpha', 'team-ref-a', { rows: page.items, page })
+ writeTeamWorkspaceCache('test:90', 'beta', 'team-ref-b', { rows: [], page: { ...page, items: [] } })
+ expect(isTeamWorkspaceCacheFresh(readTeamWorkspaceCache('test:90', 'alpha', 'team-ref-a'), 'team-ref-a')).toBe(true)
+ expect(isTeamWorkspaceCacheFresh(readTeamWorkspaceCache('test:90', 'beta', 'team-ref-b'), 'team-ref-b')).toBe(true)
+
+ // Start an in-flight prewarm for team gamma, then invalidate mid-flight via SSE group event for alpha's group.
+ let resolvePrewarm!: (p: TeamWorkspacePage) => void
+ const prewarmPromise = prewarmTeamWorkspacePages(
+  'test:90',
+  [{ channel: { ...channel, jotmoId: 'gamma', teamRef: 'team-ref-g', name: 'Gamma' }, groupCount: 1, unreadCount: 0, activityAt: 999 }],
+  new AbortController().signal,
+  () => new Promise<TeamWorkspacePage>(resolve => { resolvePrewarm = resolve }),
+ )
+ markTeamWorkspaceCacheDirty('test:90', group.sourceKey)
+ resolvePrewarm(page)
+ await prewarmPromise
+
+ // Both alpha and sibling beta are marked dirty, and the stale pre-invalidation prewarm was fenced out.
+ expect(isTeamWorkspaceCacheFresh(readTeamWorkspaceCache('test:90', 'alpha', 'team-ref-a'), 'team-ref-a')).toBe(false)
+ expect(isTeamWorkspaceCacheFresh(readTeamWorkspaceCache('test:90', 'beta', 'team-ref-b'), 'team-ref-b')).toBe(false)
+ expect(readTeamWorkspaceCache('test:90', 'gamma', 'team-ref-g')).toBeUndefined()
+})
+
+it('fences in-flight prewarm writes across eviction, protects paginated foreground rows from prewarm overwrite, avoids aborting on async channel load, and purges corrupt L2 on eviction',async()=>{
+ const { evictTeamWorkspaceCacheEntry, prewarmTeamWorkspacePages, readTeamWorkspaceCache, writeTeamWorkspaceCache } = await import('../src/client/team-workspace-cache.js')
+ // 1) Eviction generation fence blocks an already in-flight prewarm from writing revoked data back to L1/L2.
+ let releaseRevoked!: (p: TeamWorkspacePage) => void
+ const revokedPrewarm = prewarmTeamWorkspacePages(
+  'test:90',
+  [{ channel: { ...channel, jotmoId: 'revoked', teamRef: 'team-ref-revoked', name: 'Revoked' }, groupCount: 1, unreadCount: 0, activityAt: 500 }],
+  new AbortController().signal,
+  () => new Promise<TeamWorkspacePage>(resolve => { releaseRevoked = resolve }),
+ )
+ evictTeamWorkspaceCacheEntry('test:90', 'revoked', 'team-ref-revoked')
+ releaseRevoked(page)
+ await revokedPrewarm
+ expect(readTeamWorkspaceCache('test:90', 'revoked', 'team-ref-revoked')).toBeUndefined()
+ expect(localStorage.getItem(`${TEAM_WORKSPACE_CACHE_PREFIX}test:90`)).toBeNull()
+
+ // 2) Corrupted L2 payload is purged cleanly on eviction instead of lingering.
+ localStorage.setItem(`${TEAM_WORKSPACE_CACHE_PREFIX}test:90`, '{corrupt-json')
+ evictTeamWorkspaceCacheEntry('test:90', 'alpha', 'team-ref-a')
+ expect(localStorage.getItem(`${TEAM_WORKSPACE_CACHE_PREFIX}test:90`)).toBeNull()
+
+ // 3) Paginated foreground directory is never overwritten by a first-page prewarm write.
+ const page1: TeamWorkspacePage = { ...page, hasMore: true, nextCursor: 'c-2' }
+ const page2: TeamWorkspacePage = { ...page, hasMore: false, items: [{ kind: 'customer', key: 'customer-p2', activityAt: 50, conversation: customer('page2-customer', 50) }] }
+ call.mockImplementation(async (op, payload) => {
+  if (op !== 'team.app.workspace') return { schemaVersion: 2, items: [], hasMore: false }
+  return (payload as { cursor?: string })?.cursor === 'c-2' ? page2 : page1
+ })
+ await mount()
+ const loadMoreBtn = [...host.querySelectorAll('button')].find(b => b.textContent === '加载更多') as HTMLButtonElement
+ await act(async () => { loadMoreBtn.click() })
+ expect(host.textContent).toContain('page2-customer')
+ // Even a late direct prewarm write cannot overwrite foreground multi-page rows.
+ writeTeamWorkspaceCache('test:90', channel.jotmoId, 'team-ref-1', { rows: page1.items, page: page1, fetchedAt: Date.now() + 5_000, source: 'prewarm' })
+ expect(host.textContent).toContain('page2-customer')
+
+ // 4) Async channel resolution when initialChannel is omitted does NOT abort and duplicate team.app.workspace.
+ await act(async () => root.render(null))
+ resetTeamWorkspaceCache({ clearPersisted: true })
+ let workspaceCalls = 0
+ call.mockImplementation(async op => {
+  if (op === 'team.app.channel') return channel
+  if (op === 'team.app.workspace') { workspaceCalls += 1; return page }
+  return { schemaVersion: 2, items: [], hasMore: false }
+ })
+ await act(async () => root.render(<TeamWorkspaceDirectory accountKey="test:90" teamRef="team-ref-async" onBack={() => {}} />))
+ expect(workspaceCalls).toBe(1)
+ expect(host.textContent).toContain('客户群')
 })

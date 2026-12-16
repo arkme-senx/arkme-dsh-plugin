@@ -1,0 +1,479 @@
+// PARITY_SPEC: docs/feature-parity/team-group-owner.md (跨端对齐必读：桌面端团队工作区三层持久 SWR 缓存与安全清理围栏)
+import { stripPrivacyLockedChatPreview } from '../chat-policy-projection.js'
+import type { TeamGroupInvite, TeamWorkspaceEntry, TeamWorkspacePage, TeamWorkspaceFolder } from '../team-group-contract.js'
+
+export const TEAM_WORKSPACE_FRESH_MS = 30_000
+export const TEAM_WORKSPACE_PERSIST_TTL_MS = 24 * 60 * 60 * 1000
+export const TEAM_WORKSPACE_CACHE_PREFIX = 'dsh-arkme:team-workspace:v1:'
+
+const MAX_ACCOUNTS = 8
+const MAX_TEAMS_PER_ACCOUNT = 20
+const MAX_PERSISTED_ITEMS_PER_TEAM = 30
+const MAX_PERSISTED_BYTES = 512_000
+const PREWARM_MAX_TEAMS = 3
+
+export interface TeamWorkspaceCacheEntry {
+  rows: TeamWorkspaceEntry[]
+  page: TeamWorkspacePage
+  pinRows: TeamWorkspaceEntry[]
+  invites: TeamGroupInvite[]
+  teamRef: string
+  fetchedAt: number
+  dirty: boolean
+  fromPersisted: boolean
+  source: 'foreground' | 'prewarm'
+}
+
+export function isValidTeamWorkspacePage(next: unknown): next is TeamWorkspacePage {
+  if (!next || typeof next !== 'object') return false
+  const page = next as Partial<TeamWorkspacePage>
+  if (!Array.isArray(page.items) || typeof page.complete !== 'boolean' || typeof page.hasMore !== 'boolean') {
+    return false
+  }
+  if (page.hasMore && (typeof page.nextCursor !== 'string' || !page.nextCursor)) return false
+  return true
+}
+
+interface AccountBucket {
+  generation: number
+  entries: Map<string, TeamWorkspaceCacheEntry>
+}
+
+interface PersistedTeamSnapshot {
+  rows: TeamWorkspaceEntry[]
+  complete: boolean
+  unavailableSources: string[]
+  teamRef: string
+  savedAt: number
+}
+
+interface PersistedAccountPayload {
+  version: 1
+  accountKey: string
+  teams: Record<string, PersistedTeamSnapshot>
+}
+
+const accounts = new Map<string, AccountBucket>()
+const prewarmInFlight = new Set<string>()
+const listeners = new Map<string, Set<() => void>>()
+let globalGeneration = 1
+
+function storageOrUndefined(storage?: Storage): Storage | undefined {
+  if (storage !== undefined) return storage
+  try { return typeof window === 'undefined' ? undefined : window.localStorage }
+  catch { return undefined }
+}
+
+export function stableTeamWorkspaceKey(jotmoId: string | undefined, teamRef: string): { key: string; stable: boolean } {
+  const normalized = typeof jotmoId === 'string' ? jotmoId.trim() : ''
+  if (normalized !== '') return { key: `jotmo:${normalized}`, stable: true }
+  return { key: `ref:${teamRef}`, stable: false }
+}
+
+function listenerScopeKey(accountKey: string, teamKey: string): string {
+  return `${accountKey}\u0000${teamKey}`
+}
+
+function notify(accountKey: string, teamKey: string): void {
+  const set = listeners.get(listenerScopeKey(accountKey, teamKey))
+  if (!set) return
+  for (const listener of [...set]) listener()
+}
+
+function getOrCreateAccount(accountKey: string): AccountBucket {
+  let bucket = accounts.get(accountKey)
+  if (!bucket) {
+    bucket = { generation: globalGeneration, entries: new Map() }
+    accounts.set(accountKey, bucket)
+    if (accounts.size > MAX_ACCOUNTS) {
+      const oldest = accounts.keys().next().value
+      if (oldest !== undefined && oldest !== accountKey) accounts.delete(oldest)
+    }
+  } else {
+    // Refresh LRU order.
+    accounts.delete(accountKey)
+    accounts.set(accountKey, bucket)
+  }
+  return bucket
+}
+
+export function teamWorkspaceCacheGeneration(accountKey: string): number {
+  return accounts.get(accountKey)?.generation ?? globalGeneration
+}
+
+function sanitizeRowForPersistence(row: TeamWorkspaceEntry): TeamWorkspaceEntry | undefined {
+  if (!row || typeof row !== 'object' || typeof row.key !== 'string' || !row.key) return undefined
+  if (row.kind === 'group') {
+    if (!row.source || typeof row.source.sourceRef !== 'string' || !row.source.sourceRef) return undefined
+    const source = row.source.privacyLocked === true
+      ? stripPrivacyLockedChatPreview(row.source)
+      : row.source
+    return { ...row, source }
+  }
+  if (row.kind === 'customer') {
+    if (!row.conversation || typeof row.conversation.key !== 'string' || !row.conversation.key) return undefined
+    const conv = row.conversation
+    if (conv.preview && conv.preview.status !== 'available') {
+      const { preview: _stripped, ...rest } = conv
+      return { ...row, conversation: rest }
+    }
+    return row
+  }
+  return undefined
+}
+
+function readPersistedAccount(accountKey: string, storage?: Storage): Record<string, PersistedTeamSnapshot> {
+  const target = storageOrUndefined(storage)
+  if (!target || !accountKey) return {}
+  try {
+    const raw = target.getItem(`${TEAM_WORKSPACE_CACHE_PREFIX}${accountKey}`)
+    if (!raw || raw.length > MAX_PERSISTED_BYTES) return {}
+    const parsed = JSON.parse(raw) as Partial<PersistedAccountPayload>
+    if (parsed.version !== 1 || parsed.accountKey !== accountKey || !parsed.teams || typeof parsed.teams !== 'object') {
+      return {}
+    }
+    const now = Date.now()
+    const valid: Record<string, PersistedTeamSnapshot> = {}
+    for (const [key, snap] of Object.entries(parsed.teams)) {
+      if (!key.startsWith('jotmo:') || !snap || typeof snap !== 'object') continue
+      if (typeof snap.savedAt !== 'number' || !Number.isFinite(snap.savedAt) || now - snap.savedAt > TEAM_WORKSPACE_PERSIST_TTL_MS || snap.savedAt > now + 60_000) {
+        continue
+      }
+      if (!Array.isArray(snap.rows) || typeof snap.complete !== 'boolean' || typeof snap.teamRef !== 'string') continue
+      const sanitizedRows = snap.rows.slice(0, MAX_PERSISTED_ITEMS_PER_TEAM)
+        .map(sanitizeRowForPersistence)
+        .filter((item): item is TeamWorkspaceEntry => item !== undefined)
+      valid[key] = {
+        rows: sanitizedRows,
+        complete: snap.complete,
+        unavailableSources: Array.isArray(snap.unavailableSources) ? snap.unavailableSources.filter((s): s is string => typeof s === 'string') : [],
+        teamRef: snap.teamRef,
+        savedAt: snap.savedAt,
+      }
+    }
+    return valid
+  } catch {
+    return {}
+  }
+}
+
+function writePersistedAccount(accountKey: string, teams: Record<string, PersistedTeamSnapshot>, storage?: Storage): void {
+  const target = storageOrUndefined(storage)
+  if (!target || !accountKey) return
+  let entries = Object.entries(teams)
+    .sort(([, a], [, b]) => b.savedAt - a.savedAt)
+    .slice(0, MAX_TEAMS_PER_ACCOUNT)
+  if (entries.length === 0) {
+    try { target.removeItem(`${TEAM_WORKSPACE_CACHE_PREFIX}${accountKey}`) } catch { /* optional */ }
+    return
+  }
+  try {
+    while (entries.length > 0) {
+      const payload: PersistedAccountPayload = {
+        version: 1,
+        accountKey,
+        teams: Object.fromEntries(entries),
+      }
+      const serialized = JSON.stringify(payload)
+      if (serialized.length <= MAX_PERSISTED_BYTES) {
+        target.setItem(`${TEAM_WORKSPACE_CACHE_PREFIX}${accountKey}`, serialized)
+        return
+      }
+      entries = entries.slice(0, entries.length - 1)
+    }
+    // Even a single team exceeded MAX_PERSISTED_BYTES: remove stale persisted payload rather than leaving outdated data.
+    target.removeItem(`${TEAM_WORKSPACE_CACHE_PREFIX}${accountKey}`)
+  } catch { /* Browser storage is an optional acceleration layer. */ }
+}
+
+export function subscribeTeamWorkspaceCache(
+  accountKey: string,
+  jotmoId: string | undefined,
+  teamRef: string,
+  listener: () => void,
+): () => void {
+  const { key } = stableTeamWorkspaceKey(jotmoId, teamRef)
+  const scope = listenerScopeKey(accountKey, key)
+  let set = listeners.get(scope)
+  if (!set) {
+    set = new Set()
+    listeners.set(scope, set)
+  }
+  set.add(listener)
+  return () => {
+    set?.delete(listener)
+    if (set?.size === 0) listeners.delete(scope)
+  }
+}
+
+export function readTeamWorkspaceCache(
+  accountKey: string,
+  jotmoId: string | undefined,
+  teamRef: string,
+  storage?: Storage,
+): TeamWorkspaceCacheEntry | undefined {
+  if (!accountKey) return undefined
+  const { key, stable } = stableTeamWorkspaceKey(jotmoId, teamRef)
+  const bucket = accounts.get(accountKey)
+  const existing = bucket?.entries.get(key)
+  if (existing) {
+    // Refresh LRU order.
+    bucket!.entries.delete(key)
+    bucket!.entries.set(key, existing)
+    return existing
+  }
+  if (!stable) return undefined
+  const persisted = readPersistedAccount(accountKey, storage)[key]
+  if (!persisted) return undefined
+  // Persisted snapshots never reuse stale pagination cursors (`hasMore: false`) and always
+  // revalidate silently in the background (`fromPersisted: true, dirty: true`).
+  const hydrated: TeamWorkspaceCacheEntry = {
+    rows: persisted.rows,
+    page: {
+      items: persisted.rows,
+      hasMore: false,
+      complete: persisted.complete,
+      resetRequired: false,
+      unavailableSources: persisted.unavailableSources,
+    },
+    pinRows: [],
+    invites: [],
+    teamRef: persisted.teamRef,
+    fetchedAt: persisted.savedAt,
+    dirty: true,
+    fromPersisted: true,
+    source: 'foreground',
+  }
+  const targetBucket = getOrCreateAccount(accountKey)
+  targetBucket.entries.set(key, hydrated)
+  if (targetBucket.entries.size > MAX_TEAMS_PER_ACCOUNT) {
+    const oldest = targetBucket.entries.keys().next().value
+    if (oldest !== undefined && oldest !== key) targetBucket.entries.delete(oldest)
+  }
+  return hydrated
+}
+
+export function isTeamWorkspaceCacheFresh(
+  entry: TeamWorkspaceCacheEntry | undefined,
+  teamRef: string,
+  now = Date.now(),
+): boolean {
+  if (!entry) return false
+  if (entry.fromPersisted || entry.dirty) return false
+  if (!entry.page.complete || entry.page.resetRequired) return false
+  if (entry.teamRef !== teamRef) return false
+  return now - entry.fetchedAt < TEAM_WORKSPACE_FRESH_MS
+}
+
+export function writeTeamWorkspaceCache(
+  accountKey: string,
+  jotmoId: string | undefined,
+  teamRef: string,
+  data: {
+    rows: TeamWorkspaceEntry[]
+    page: TeamWorkspacePage
+    pinRows?: TeamWorkspaceEntry[]
+    invites?: TeamGroupInvite[]
+    fetchedAt?: number
+    source?: 'foreground' | 'prewarm'
+  },
+  expectedGeneration?: number,
+  storage?: Storage,
+): boolean {
+  if (!accountKey) return false
+  const currentGen = teamWorkspaceCacheGeneration(accountKey)
+  if (expectedGeneration !== undefined && expectedGeneration !== currentGen) return false
+  const { key, stable } = stableTeamWorkspaceKey(jotmoId, teamRef)
+  const bucket = getOrCreateAccount(accountKey)
+  if (expectedGeneration !== undefined && expectedGeneration !== bucket.generation) return false
+  const previous = bucket.entries.get(key)
+  const source = data.source ?? 'foreground'
+  // Never let a background first-page prewarm overwrite a live foreground multi-page cache entry.
+  if (source === 'prewarm' && previous && !previous.fromPersisted && !previous.dirty && previous.source === 'foreground') {
+    return false
+  }
+  const now = data.fetchedAt ?? Date.now()
+  const normalizedPage: TeamWorkspacePage = { ...data.page, items: data.rows }
+  const entry: TeamWorkspaceCacheEntry = {
+    rows: data.rows,
+    page: normalizedPage,
+    pinRows: data.pinRows ?? previous?.pinRows ?? [],
+    invites: data.invites ?? previous?.invites ?? [],
+    teamRef,
+    fetchedAt: now,
+    dirty: false,
+    fromPersisted: false,
+    source,
+  }
+  bucket.entries.delete(key)
+  bucket.entries.set(key, entry)
+  if (bucket.entries.size > MAX_TEAMS_PER_ACCOUNT) {
+    const oldest = bucket.entries.keys().next().value
+    if (oldest !== undefined && oldest !== key) bucket.entries.delete(oldest)
+  }
+  // Only persist authoritative, complete snapshots with a stable jotmoId to L2.
+  if (stable && data.page.complete && !data.page.resetRequired) {
+    const persisted = readPersistedAccount(accountKey, storage)
+    persisted[key] = {
+      rows: data.rows.slice(0, MAX_PERSISTED_ITEMS_PER_TEAM)
+        .map(sanitizeRowForPersistence)
+        .filter((item): item is TeamWorkspaceEntry => item !== undefined),
+      complete: true,
+      unavailableSources: [],
+      teamRef,
+      savedAt: now,
+    }
+    writePersistedAccount(accountKey, persisted, storage)
+  }
+  notify(accountKey, key)
+  return true
+}
+
+export function updateTeamWorkspaceCachePins(
+  accountKey: string,
+  jotmoId: string | undefined,
+  teamRef: string,
+  pinRows: TeamWorkspaceEntry[],
+): void {
+  const { key } = stableTeamWorkspaceKey(jotmoId, teamRef)
+  const entry = accounts.get(accountKey)?.entries.get(key)
+  if (!entry) return
+  entry.pinRows = pinRows
+}
+
+export function updateTeamWorkspaceCacheInvites(
+  accountKey: string,
+  jotmoId: string | undefined,
+  teamRef: string,
+  invites: TeamGroupInvite[],
+): void {
+  const { key } = stableTeamWorkspaceKey(jotmoId, teamRef)
+  const entry = accounts.get(accountKey)?.entries.get(key)
+  if (!entry) return
+  entry.invites = invites
+}
+
+export function markTeamWorkspaceCacheDirty(accountKey: string, _canonicalGroupKey?: string): void {
+  if (!accountKey) return
+  globalGeneration += 1
+  const bucket = accounts.get(accountKey)
+  if (!bucket) return
+  // Bump account generation so any pre-SSE in-flight load/prewarm cannot overwrite dirty=false
+  // with stale data, and invalidate all cached teams for this account because a group can span
+  // or newly join multiple teams under the same user (background revalidation is silent).
+  bucket.generation = globalGeneration
+  for (const entry of bucket.entries.values()) {
+    entry.dirty = true
+  }
+}
+
+export function evictTeamWorkspaceCacheEntry(
+  accountKey: string,
+  jotmoId: string | undefined,
+  teamRef: string,
+  storage?: Storage,
+): void {
+  if (!accountKey) return
+  const { key, stable } = stableTeamWorkspaceKey(jotmoId, teamRef)
+  // Bump account generation so any in-flight prewarm/load started before eviction/revocation
+  // is fenced out and cannot write revoked group rows back into L1 or L2.
+  globalGeneration += 1
+  const bucket = getOrCreateAccount(accountKey)
+  bucket.generation = globalGeneration
+  bucket.entries.delete(key)
+  prewarmInFlight.delete(listenerScopeKey(accountKey, key))
+  if (stable) {
+    const target = storageOrUndefined(storage)
+    const storageKey = `${TEAM_WORKSPACE_CACHE_PREFIX}${accountKey}`
+    const persisted = readPersistedAccount(accountKey, storage)
+    if (key in persisted) {
+      delete persisted[key]
+      writePersistedAccount(accountKey, persisted, storage)
+    } else if (Object.keys(persisted).length === 0 && target) {
+      // If persisted storage was corrupt or oversized (readPersistedAccount returned {}), purge it cleanly.
+      try { if (target.getItem(storageKey) !== null) target.removeItem(storageKey) } catch { /* optional */ }
+    }
+  }
+  notify(accountKey, key)
+}
+
+export function clearTeamWorkspaceCache(
+  accountKey: string,
+  options?: { clearPersisted?: boolean | undefined; storage?: Storage | undefined },
+): void {
+  if (!accountKey) return
+  globalGeneration += 1
+  const bucket = accounts.get(accountKey)
+  if (bucket) {
+    bucket.generation = globalGeneration
+    bucket.entries.clear()
+  }
+  accounts.delete(accountKey)
+  for (const flightKey of [...prewarmInFlight]) {
+    if (flightKey.startsWith(`${accountKey}\u0000`)) prewarmInFlight.delete(flightKey)
+  }
+  if (options?.clearPersisted) {
+    const target = storageOrUndefined(options.storage)
+    try { target?.removeItem(`${TEAM_WORKSPACE_CACHE_PREFIX}${accountKey}`) } catch { /* optional */ }
+  }
+}
+
+export function resetTeamWorkspaceCache(
+  options?: { clearPersisted?: boolean | undefined; storage?: Storage | undefined },
+): void {
+  globalGeneration += 1
+  accounts.clear()
+  prewarmInFlight.clear()
+  if (options?.clearPersisted) {
+    const target = storageOrUndefined(options.storage)
+    if (!target) return
+    try {
+      const staleKeys: string[] = []
+      for (let i = 0; i < target.length; i += 1) {
+        const key = target.key(i)
+        if (key?.startsWith(TEAM_WORKSPACE_CACHE_PREFIX) === true) staleKeys.push(key)
+      }
+      for (const key of staleKeys) target.removeItem(key)
+    } catch { /* optional */ }
+  }
+}
+
+/** Lazily prewarms up to Top-3 active teams that have group chats so even the first click opens in 0ms. */
+export async function prewarmTeamWorkspacePages(
+  accountKey: string,
+  folders: readonly TeamWorkspaceFolder[],
+  signal: AbortSignal,
+  fetchPage: (teamRef: string, signal: AbortSignal) => Promise<TeamWorkspacePage>,
+): Promise<void> {
+  if (!accountKey || signal.aborted || folders.length === 0) return
+  const candidates = [...folders]
+    .filter(folder => folder.groupCount > 0 && typeof folder.channel?.teamRef === 'string' && folder.channel.teamRef !== '' && typeof folder.channel?.jotmoId === 'string' && folder.channel.jotmoId.trim() !== '')
+    .sort((a, b) => b.activityAt - a.activityAt)
+    .slice(0, PREWARM_MAX_TEAMS)
+  for (const folder of candidates) {
+    if (signal.aborted) return
+    const jotmoId = folder.channel.jotmoId
+    const teamRef = folder.channel.teamRef
+    const { key } = stableTeamWorkspaceKey(jotmoId, teamRef)
+    const flightKey = listenerScopeKey(accountKey, key)
+    // Skip teams currently mounted in foreground (`listeners.has(flightKey)`) or already prewarming.
+    if (prewarmInFlight.has(flightKey) || (listeners.get(flightKey)?.size ?? 0) > 0) continue
+    const existing = readTeamWorkspaceCache(accountKey, jotmoId, teamRef)
+    if (isTeamWorkspaceCacheFresh(existing, teamRef)) continue
+    const startGen = teamWorkspaceCacheGeneration(accountKey)
+    prewarmInFlight.add(flightKey)
+    try {
+      const next = await fetchPage(teamRef, signal)
+      if (signal.aborted) return
+      if (!isValidTeamWorkspacePage(next)) continue
+      if (next.complete && !next.resetRequired) {
+        const deduped = [...new Map(next.items.map(row => [row.key, row])).values()]
+        writeTeamWorkspaceCache(accountKey, jotmoId, teamRef, { rows: deduped, page: next, source: 'prewarm' }, startGen)
+      }
+    } catch {
+      // Prewarm is strictly best-effort; foreground entry still handles errors & retries.
+    } finally {
+      prewarmInFlight.delete(flightKey)
+    }
+  }
+}
