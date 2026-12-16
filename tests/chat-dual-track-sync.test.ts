@@ -491,6 +491,7 @@ describe('P2.2 dual-track sync store and service', () => {
       })
       const afterRecheck = await dir.read()
       expect(afterRecheck.items.find(i => i.sourceKey === 'key-3')?.latestPreview).toBeUndefined()
+      expect(emitted.at(-1)?.items.find(i => i.sourceKey === 'key-3')?.latestPreview).toBeUndefined()
       // Live session-diff revocation -> reset: 'restricted' removes key-3.
       await dir.accept({
         type: 'message-sync-progress',
@@ -504,6 +505,209 @@ describe('P2.2 dual-track sync store and service', () => {
       await dir.settled()
     } finally {
       dir.dispose()
+    }
+  })
+
+  it('rebuilds session baseline via /sync/session in production default wiring without onSessionBaselineRebuild callback', async () => {
+    const routes: string[] = []
+    let sessionDiffCalls = 0
+    const post = vi.fn(async (route: string, data: Record<string, unknown>) => {
+      routes.push(route)
+      if (route === CHAT_MESSAGE_SYNC_ACCOUNT_DIFF_ROUTE) {
+        return { head_account_pts: 1, next_account_pts: 1, has_more: false, reset_required: false, changes: [] }
+      }
+      if (route === CHAT_MESSAGE_SYNC_SESSION_DIFF_ROUTE) {
+        sessionDiffCalls++
+        return {
+          chat_session_uid: 'grp1',
+          session_kind: 2,
+          accessible: true,
+          membership_revision: 5,
+          head_session_pts: 88,
+          next_session_pts: 88,
+          has_more: false,
+          reset_required: true,
+          changes: [],
+        }
+      }
+      if (route === '/api/v1/chat/sync/session') {
+        return {
+          manifest_only: true,
+          checkpoint: 'cp1',
+          has_more: false,
+          retry: false,
+          sessions: [{ ...head, chat_session_uid: 'grp1', session_kind: 2, manifest: [row(1)] }],
+        }
+      }
+      if (data.mode === 'unread_manifest') {
+        return { manifest_only: true, checkpoint: 'cp1', has_more: false, retry: false, sessions: [] }
+      }
+      return {
+        manifest_only: false,
+        checkpoint: 'cp1',
+        has_more: false,
+        retry: false,
+        sessions: [{ ...head, chat_session_uid: 'grp1', session_kind: 2, items: [{ ...row(1), relation: { rel_uid: '1', seq: 1 }, record: {} }] }],
+      }
+    })
+    // No onSessionBaselineRebuild callback passed (matches production ArkmeService wiring).
+    const s = setup(post)
+    try {
+      s.service.preferConversation(1, 'grp1', true)
+      s.service.start()
+      await vi.waitFor(() => expect(s.updates.at(-1)).toMatchObject({ phase: 'idle', pending: 0 }), { timeout: 8000 })
+      expect(sessionDiffCalls).toBe(1)
+      expect(routes).toContain('/api/v1/chat/sync/session')
+      const cursor = s.cache.sync({ action: 'session-cursor', account: 'test:1', uid: 'grp1' }) as ChatSyncSessionDualTrackCursor
+      expect(cursor).toMatchObject({ sessionPts: 88, ready: true, membershipRevision: 5 })
+      const local = s.cache.sync({ action: 'read', scope: JSON.stringify(['test', 1, 'grp1']), limit: 10 }) as { events: unknown[] } | undefined
+      expect(local?.events).toHaveLength(1)
+    } finally {
+      s.close()
+    }
+  })
+
+  it('drains more than 8 membership_change rechecks without requiring external wakeups and re-hydrates messages after restricted -> accessible recovery', async () => {
+    const rechecked: string[] = []
+    let emittedBatch = false
+    const post = vi.fn(async (route: string, data: Record<string, unknown>) => {
+      if (route === CHAT_MESSAGE_SYNC_ACCOUNT_DIFF_ROUTE) {
+        if (data.after_account_pts === 0 && data.limit === 1) {
+          return { head_account_pts: 10, next_account_pts: 10, has_more: false, reset_required: false, changes: [] }
+        }
+        if (!emittedBatch) {
+          emittedBatch = true
+          return {
+            head_account_pts: 20,
+            next_account_pts: 20,
+            has_more: false,
+            reset_required: false,
+            changes: Array.from({ length: 10 }, (_, idx) => ({
+              pts: 11 + idx,
+              op_type: 'membership_change',
+              chat_session_uid: `grp_${idx}`,
+              event_id: `acct:${11 + idx}`,
+            })),
+          }
+        }
+        return { head_account_pts: 20, next_account_pts: 20, has_more: false, reset_required: false, changes: [] }
+      }
+      if (route === CHAT_MESSAGE_SYNC_SESSION_DIFF_ROUTE) {
+        const uid = String(data.chat_session_uid)
+        rechecked.push(uid)
+        return {
+          chat_session_uid: uid,
+          session_kind: 2,
+          accessible: true,
+          membership_revision: 2,
+          head_session_pts: 3,
+          next_session_pts: 3,
+          has_more: false,
+          reset_required: false,
+          changes: [{ cursor: 3, rel_uid: '1', seq: 1, revision: 1 }],
+        }
+      }
+      if (data.mode === 'unread_manifest') {
+        return { manifest_only: true, checkpoint: 'cp1', has_more: false, retry: false, sessions: [] }
+      }
+      const wanted = data.bodies as Record<string, string[]>
+      return {
+        manifest_only: false,
+        checkpoint: 'cp1',
+        has_more: false,
+        retry: false,
+        sessions: Object.entries(wanted).map(([uid, ids]) => ({
+          chat_session_uid: uid,
+          session_kind: 2,
+          membership_version: 2,
+          accessible: true,
+          complete: true,
+          position,
+          items: ids.map(id => ({ ...row(Number(id)), unread: false, relation: { rel_uid: id, seq: Number(id) }, record: {} })),
+        })),
+      }
+    })
+    const s = setup(post)
+    try {
+      s.service.start()
+      await vi.waitFor(() => expect(rechecked).toHaveLength(10), { timeout: 8000 })
+      await vi.waitFor(() => expect(s.updates.at(-1)).toMatchObject({ phase: 'idle', pending: 0 }), { timeout: 8000 })
+      const remaining = s.cache.sync({ action: 'pending-rechecks', account: 'test:1', limit: 20 }) as unknown[]
+      expect(remaining).toHaveLength(0)
+      // Server returned unread=false on bodies; next begin should release read bodies cleanly.
+      const access = s.cache.sync({ action: 'directory-access', account: 'test:1', sourceKeys: ['source:grp_0', 'source:grp_9'] }) as ChatSyncDirectoryAccess
+      expect(access).toEqual({ restricted: [], pendingRecheck: [] })
+    } finally {
+      s.close()
+    }
+  })
+
+  it('does not activate account_pts_ready on a scoped manifest final page and blocks UnifiedTimelineCache window reads while recheck pending', () => {
+    const path = mkdtempSync(join(tmpdir(), 'arkme dual cache '))
+    const cache = new UnifiedTimelineCache(path)
+    try {
+      const begin = cache.sync({ action: 'begin', account: 'test:1' }) as ChatSyncPlan
+      cache.sync({ action: 'stage-account-anchor', account: 'test:1', epoch: begin.epoch, anchorHead: 42, rebuildBaseline: true })
+      const afterScoped = cache.sync({
+        action: 'manifest',
+        account: 'test:1',
+        epoch: begin.epoch,
+        expectedCheckpoint: '',
+        page: { checkpoint: 'cp-scoped', hasMore: false, retry: false, manifest: true, sessions: [] },
+        ticket: cache.reserve(),
+        now: Date.now(),
+        scoped: true,
+      }) as ChatSyncPlan
+      expect(afterScoped.dualTrack?.accountPtsReady).toBe(false)
+      expect(afterScoped.dualTrack?.pendingAccountPtsAnchor).toBe(42)
+
+      // Commit a cached foreground timeline window, then mark session membership_recheck_pending=1.
+      const scope = JSON.stringify(['test', 1, 'chat'])
+      const ticket = cache.reserve()
+      cache.write(scope, 'latest', {
+        source: { sourceRef: 'ref-chat', sourceKey: 'source:chat', kind: 'group_chat', displayName: 'Chat', activeAtMillis: 1, unreadCount: 0 },
+        items: [],
+        hasMore: false,
+        unified: {
+          protocolVersion: 2,
+          complete: true,
+          sources: [],
+          events: [],
+          windowTokens: [],
+          olderHasMore: false,
+          newerHasMore: false,
+          hasMore: false,
+        },
+      }, { ticket, latest: true })
+      expect(cache.read(scope, 'latest', undefined, true)).toBeDefined()
+
+      // Activate account_pts and commit a membership_change for 'chat'.
+      cache.sync({ action: 'stage-account-anchor', account: 'test:1', epoch: begin.epoch, anchorHead: 42, rebuildBaseline: false })
+      cache.sync({
+        action: 'commit-account-diff',
+        account: 'test:1',
+        epoch: begin.epoch,
+        expectedAccountPts: 42,
+        expectedAccountPtsReady: true,
+        page: {
+          headAccountPts: 43,
+          nextAccountPts: 43,
+          firstAccountPts: 1,
+          hasMore: false,
+          resetRequired: false,
+          bodiesRequired: false,
+          changes: [{ pts: 43, opType: 'membership_change', chatSessionUid: 'chat', relationUid: '', sequence: 0, revision: 0, eventId: 'acct:43', createdAtMs: 1000 }],
+        },
+        resolved: { chat: { scope, sourceKey: 'source:chat' } },
+        workIds: {},
+        ticket: cache.reserve(),
+        now: Date.now(),
+      })
+      // Persisted timeline window read must be blocked while membership_recheck_pending=1.
+      expect(cache.read(scope, 'latest', undefined, true)).toBeUndefined()
+    } finally {
+      cache.close()
+      rmSync(path, { force: true, recursive: true })
     }
   })
 })

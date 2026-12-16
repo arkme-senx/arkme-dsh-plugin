@@ -1808,7 +1808,7 @@ export class ConversationDirectoryService {
       await this.activate()
       if (session.userId !== this.userId || this.disposed) return
       let removed = false
-      let redacted = false
+      const redactedRows: ArkmeSourceItem[] = []
       let rejoined = false
       for (const { sourceKey, reset } of resets) {
         if (this.pendingAccessVersions.get(keyOfChange(sourceKey)) !== event.revision) continue
@@ -1826,12 +1826,12 @@ export class ConversationDirectoryService {
             const stripped = stripUnverifiedPreviewFields(existing)
             if (JSON.stringify(existing) !== JSON.stringify(stripped)) {
               this.sources.set(sourceKey, stripped)
-              redacted = true
+              redactedRows.push(stripped)
             }
           }
         } else if (reset === 'accessible' && (this.restrictedSources.delete(sourceKey) || this.pendingRecheckSources.delete(sourceKey) || this.sourceRemovals.has(sourceKey))) rejoined = true
       }
-      if (removed || redacted) this.publish([])
+      if (removed || redactedRows.length) this.publish(redactedRows)
       if (rejoined) {
         if (this.scan) this.rescanRequested = true
         else this.startScan()

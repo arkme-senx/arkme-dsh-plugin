@@ -113,20 +113,13 @@ export interface ChatSyncDirectoryAccess {
   restricted: string[]
   pendingRecheck: string[]
 }
-export interface ChatSyncAccountDiffSideEffects {
-  refreshSessionUids: string[]
-  preferenceChangedSessions: string[]
-  membershipChangedSessions: string[]
-  enqueuedBodyCount: number
-}
 export interface ChatSyncPlan {
   progress: ArkmeMessageSyncProgress; checkpoint: string; epoch: number; active: boolean
   dualTrack?: ChatSyncAccountDualTrackState
   projections?: ChatSyncProjection[]
   unreadPreviews?: ChatSyncUnreadPreview[]
   committedGroupBodies?: Record<string, string[]>
-  accountDiffEffects?: ChatSyncAccountDiffSideEffects
-  sessionDiffOutcome?: { enqueuedCount: number; accessRevoked: boolean }
+  affectedSourceKeys?: string[]
 }
 export interface ChatSyncBatch { uid: string; kind: number; membership: number; work: ChatSyncWork[] }
 export type ChatSyncDisplayEdge = [occurredAtMillis: number, orderTie: string, eventId: string]
@@ -137,7 +130,7 @@ export type ChatSyncCommand =
   | { action: 'restricted-sources'; account: string; sourceKeys: readonly string[] }
   | { action: 'directory-access'; account: string; sourceKeys: readonly string[] }
   | { action: 'ack'; account: string; sourceKey: string; through: number }
-  | { action: 'manifest' | 'commit'; account: string; epoch: number; expectedCheckpoint: string; page: Omit<ChatSyncPage, 'bodies'>; ticket: number; now: number }
+  | { action: 'manifest' | 'commit'; account: string; epoch: number; expectedCheckpoint: string; page: Omit<ChatSyncPage, 'bodies'>; ticket: number; now: number; scoped?: boolean }
   | { action: 'freeze' | 'finish'; account: string; epoch: number }
   | { action: 'pending'; account: string; epoch: number; now: number; limit: number; uid?: string }
   | { action: 'ranges'; account: string; epoch: number }

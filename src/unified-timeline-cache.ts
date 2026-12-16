@@ -108,6 +108,7 @@ export class UnifiedTimelineCache {
     if (occupied > MAX_SYNC_OCCUPIED_BYTES) throw new Error('message-sync-capacity')
   }
   read(scope: string, request: string, anchorId?: string, latest = false): ArkmeTimelinePage | undefined {
+    if (this.messageSync.isRecheckPending(scope)) return undefined
     // An anchor selects an actual covered window; never fabricate coverage by concatenating disjoint pages.
     const row = (anchorId
       ? this.prepare('SELECT p.request,p.metadata,p.ticket FROM entries e JOIN pages p ON p.scope=e.scope AND p.request=e.request WHERE e.scope=? AND e.event_id=? ORDER BY p.ticket DESC LIMIT 1').get(scope, anchorId)
