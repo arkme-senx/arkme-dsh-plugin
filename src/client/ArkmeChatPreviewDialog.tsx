@@ -12,7 +12,7 @@ import { ArkmeMessageContent } from './ArkmeRichContent.js'
 import { ArkmeMessageAuditStatus, ArkmeMessageReadReceiptLine } from './ArkmeMessageReadReceipt.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { arkmeChatTimelineDelta } from './chat-directory-store.js'
-import { projectCommittedChatMessage, projectCommittedChatWindow } from './unified-timeline-live-tail.js'
+import { projectCommittedChatItems, projectCommittedChatWindow } from './unified-timeline-live-tail.js'
 import { arkmeSourceIdentityKey } from './source-identity.js'
 import { suspendArkmeVisibleReadIntent } from './read-intent-visibility.js'
 import { useChatPreviewTimeline } from './use-chat-preview-timeline.js'
@@ -60,7 +60,10 @@ export function ArkmeChatPreviewDialog({ source, onClose }: { source: ArkmeChatP
     ? projectCommittedChatWindow(timeline.page.unified, delta.syncChanges)
     : timeline.page?.unified
   const projectedItems = delta.syncChanges?.size
-    ? (timeline.page?.items ?? []).flatMap(item => projectCommittedChatMessage(item, delta.syncChanges!) ?? [])
+    ? projectCommittedChatItems(timeline.page?.items ?? [], delta.syncChanges, {
+      olderHasMore: timeline.page?.hasMore ?? false,
+      newerHasMore: false,
+    })
     : (timeline.page?.items ?? [])
   const rows = projectedUnified?.events ?? projectedItems.map(item => ({
     kind: 'message' as const, eventId: item.itemUid, occurredAtMillis: item.sendAtMillis, item,

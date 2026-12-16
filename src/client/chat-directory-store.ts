@@ -631,7 +631,7 @@ export class ArkmeChatDirectoryStore {
   }>()
   private readonly sourceKeysByRef = new Map<string, string>()
   private readonly restoredSourceRevisions = new Map<string, number>()
-  private readonly recheckSourceKeys = new Set<string>()
+  private readonly blockedPreviewAccess = new Map<string, 'recheck' | 'restricted'>()
 
   constructor(options: ArkmeChatDirectoryStoreOptions = {}) {
     this.prepareLoad = options.prepareLoad
@@ -692,7 +692,7 @@ export class ArkmeChatDirectoryStore {
     this.optimisticUnreadBackups.clear()
     this.sourceKeysByRef.clear()
     this.restoredSourceRevisions.clear()
-    this.recheckSourceKeys.clear()
+    this.blockedPreviewAccess.clear()
     if (this.snapshot.sources.length > 0 || this.snapshot.baselineReady || this.snapshot.isRefreshing || this.snapshot.rootReadError !== undefined || hadLocalMetadata) this.commit([])
   }
 
@@ -985,12 +985,12 @@ export class ArkmeChatDirectoryStore {
     let changed = false
     for (const { sourceKey, reset } of projections) {
       if (!reset) continue
-      if (reset === 'recheck') {
-        if (!this.recheckSourceKeys.has(sourceKey)) {
-          this.recheckSourceKeys.add(sourceKey)
+      if (reset === 'recheck' || reset === 'restricted') {
+        if (this.blockedPreviewAccess.get(sourceKey) !== reset) {
+          this.blockedPreviewAccess.set(sourceKey, reset)
           changed = true
         }
-      } else if (this.recheckSourceKeys.delete(sourceKey)) {
+      } else if (this.blockedPreviewAccess.delete(sourceKey)) {
         changed = true
       }
     }
@@ -998,9 +998,9 @@ export class ArkmeChatDirectoryStore {
   }
 
   private commit(sources: ArkmeSourceItem[]): void {
-    if (this.recheckSourceKeys.size > 0) {
+    if (this.blockedPreviewAccess.size > 0) {
       sources = sources.map(source => (
-        this.recheckSourceKeys.has(directorySourceIdentity(source))
+        this.blockedPreviewAccess.has(directorySourceIdentity(source))
           ? stripUnverifiedClearedChatPreview(source)
           : source
       ))
@@ -1321,7 +1321,7 @@ export class ArkmeChatDirectoryStore {
     this.optimisticUnreadBackups.clear()
     this.sourceKeysByRef.clear()
     this.restoredSourceRevisions.clear()
-    this.recheckSourceKeys.clear()
+    this.blockedPreviewAccess.clear()
     if (this.snapshot.sources.length > 0 || this.snapshot.baselineReady || this.snapshot.isRefreshing || this.snapshot.rootReadError !== undefined) this.commit([])
   }
 
@@ -1438,17 +1438,38 @@ function retainNewestMapEntries<Value>(map: Map<string, Value>): void {
   }
 }
 
+const RESTRICTED_CHAT_TIMELINE_SOURCE_DELTA: ArkmeChatTimelineSourceDeltaSnapshot = {
+  revision: 0,
+  items: [],
+  removedItemKeys: [],
+  invalidationRevision: 0,
+  syncReset: { access: 'restricted' },
+}
+const RECHECK_CHAT_TIMELINE_SOURCE_DELTA: ArkmeChatTimelineSourceDeltaSnapshot = {
+  revision: 0,
+  items: [],
+  removedItemKeys: [],
+  invalidationRevision: 0,
+  syncReset: { access: 'recheck' },
+}
+
 export class ArkmeChatTimelineDeltaStore {
   private snapshot: ArkmeChatTimelineDeltaSnapshot = { revision: 0, itemsBySourceKey: {} }
   private readonly sourceSnapshots = new Map<string, ArkmeChatTimelineSourceDeltaSnapshot>()
+  private readonly persistedAccessBySource = new Map<string, 'restricted' | 'recheck'>()
   private readonly syncBodySizes = new WeakMap<object, number>()
   private readonly changeCursorsBySource = new Map<string, Map<string, ArkmeChatTimelineChangeCursor>>()
   private accountScopeKey: string | undefined
   private readonly listeners = new Set<() => void>()
   readonly getSnapshot = (): ArkmeChatTimelineDeltaSnapshot => this.snapshot
-  readonly getSnapshotForSource = (sourceKey: string): ArkmeChatTimelineSourceDeltaSnapshot => (
-    this.sourceSnapshots.get(sourceKey) ?? EMPTY_CHAT_TIMELINE_SOURCE_DELTA
-  )
+  readonly getSnapshotForSource = (sourceKey: string): ArkmeChatTimelineSourceDeltaSnapshot => {
+    const existing = this.sourceSnapshots.get(sourceKey)
+    if (existing !== undefined) return existing
+    const persisted = this.persistedAccessBySource.get(sourceKey)
+    if (persisted === 'restricted') return RESTRICTED_CHAT_TIMELINE_SOURCE_DELTA
+    if (persisted === 'recheck') return RECHECK_CHAT_TIMELINE_SOURCE_DELTA
+    return EMPTY_CHAT_TIMELINE_SOURCE_DELTA
+  }
   readonly subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener)
     return () => { this.listeners.delete(listener) }
@@ -1457,8 +1478,9 @@ export class ArkmeChatTimelineDeltaStore {
     const normalized = clientAccountScopeKey(scope)
     if (normalized === this.accountScopeKey) return
     this.accountScopeKey = normalized
-    const hadScopedSnapshots = this.sourceSnapshots.size > 0
+    const hadScopedSnapshots = this.sourceSnapshots.size > 0 || this.persistedAccessBySource.size > 0
     this.sourceSnapshots.clear()
+    this.persistedAccessBySource.clear()
     this.changeCursorsBySource.clear()
     if (!hadScopedSnapshots && Object.keys(this.snapshot.itemsBySourceKey).length === 0) return
     this.snapshot = { revision: this.snapshot.revision + 1, itemsBySourceKey: {} }
@@ -1476,6 +1498,11 @@ export class ArkmeChatTimelineDeltaStore {
   }
   applySyncProjections(projections: readonly ChatSyncProjection[]): void {
     for (const { sourceKey, reset, changes } of projections) {
+      if (reset === 'restricted' || reset === 'recheck') {
+        this.persistedAccessBySource.set(sourceKey, reset)
+      } else if (reset === 'accessible') {
+        this.persistedAccessBySource.delete(sourceKey)
+      }
       const previous = this.getSnapshotForSource(sourceKey)
       const next = new Map(reset ? undefined : previous.syncChanges)
       let visibilityChanged = false
@@ -1548,6 +1575,7 @@ export class ArkmeChatTimelineDeltaStore {
     }
     for (const update of updates) {
       const sourceKey = arkmeChatSourceIdentityKey(update.source)
+      if (this.persistedAccessBySource.has(sourceKey)) continue
       const previous = this.sourceSnapshots.get(sourceKey)
       if (previous?.syncReset?.access === 'restricted' || previous?.syncReset?.access === 'recheck') continue
       const removedItemKeys = previous?.removedItemKeys ?? []

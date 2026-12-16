@@ -33,6 +33,26 @@ const MAX_RECHECK_SESSIONS_PER_DRAIN = 8
 const MAX_DIFF_PAGES = 1000
 const idle = (accountKey = ''): ArkmeMessageSyncProgress => ({ accountKey, cycle: 0, revision: 0, phase: 'idle', completed: 0, total: 0, pending: 0, terminal: 0 })
 
+function isAuthoritativeChatDetailDenial(error: unknown): boolean {
+  if (!(error instanceof ArkmePluginError)) return false
+  if ([
+    'auth-http-401',
+    'auth-http-403',
+    'login-expired',
+    'login-required',
+    'account-unavailable',
+    'device-verification-required',
+  ].includes(error.code)) {
+    return false
+  }
+  return error.code === 'arkme-code-1004'
+    || error.code === 'arkme-code-2001'
+    || error.code === 'arkme-code-403'
+    || error.code === 'arkme-code-404'
+    || [403, 404, 410].includes(error.httpStatus)
+    || [403, 404, 410].includes(error.upstreamStatus ?? 0)
+}
+
 /** One lifecycle per Host; a UI mount, Tool call or SDK consumer never owns a second pump. */
 export class ChatMessageSyncService {
   private progress = idle()
@@ -543,11 +563,22 @@ export class ChatMessageSyncService {
     }
     const scope = JSON.stringify([this.runtime.config.environment, session.userId, uid])
     const sourceKey = await this.source.chatDirectorySourceKey(session.userId, uid)
+    // Claim this session's realtime hint generation BEFORE issuing the network read;
+    // release it only after its cursor commits so newer in-flight hints are never dropped.
+    const claimedRealtimeGen = this.pendingRealtimeSourceKeys.get(sourceKey)
+    const releaseSessionHint = (): void => {
+      if (claimedRealtimeGen !== undefined && this.pendingRealtimeSourceKeys.get(sourceKey) === claimedRealtimeGen) {
+        this.pendingRealtimeSourceKeys.delete(sourceKey)
+      }
+    }
     for (let pages = 0; pages < MAX_DIFF_PAGES; pages++) {
       this.assert(generation, signal)
       const cursor = await this.timeline.sync<ChatSyncSessionDualTrackCursor>({ action: 'session-cursor', account, uid })
       this.assert(generation, signal)
-      if (cursor.accessible === false && !cursor.membershipRecheckPending) return { plan, outcome: 'revoked' }
+      if (cursor.accessible === false && !cursor.membershipRecheckPending) {
+        releaseSessionHint()
+        return { plan, outcome: 'revoked' }
+      }
       // Reserve write ticket BEFORE issuing the network read so stale responses cannot beat newer foreground verdicts.
       const ticket = await this.timeline.syncTicket()
       let page: ChatSessionDiffPage
@@ -571,10 +602,15 @@ export class ChatMessageSyncService {
         }
         const rebuild = await this.rebuildSessionBaseline(uid, plan, account, session, key, generation, signal)
         plan = rebuild.plan
-        if (!rebuild.accessible) return { plan, outcome: 'revoked' }
+        if (!rebuild.accessible) {
+          releaseSessionHint()
+          return { plan, outcome: 'revoked' }
+        }
         if (!rebuild.rebuilt) {
           // Never advance session_pts without a real authoritative baseline rebuild; fall back to account manifest.
+          const claimedBeforeManifest = new Map(this.pendingRealtimeSourceKeys)
           plan = await this.runLegacyManifest(plan, account, session, key, generation, signal)
+          this.releaseClaimedRealtimeKeys(claimedBeforeManifest)
           return { plan, outcome: 'settled' }
         }
         // Use the rebuild's final pre-request write ticket so self-written fences from the rebuild do not reject
@@ -597,6 +633,7 @@ export class ChatMessageSyncService {
           ticket: anchorTicket,
         })
         this.assert(generation, signal)
+        releaseSessionHint()
         // Record consecutive reset only after rebuild + anchor commit succeeded.
         this.sessionDiffResets.set(uid, { consecutive: prevConsecutive + 1, cooldownUntil: 0 })
         if (plan.projections?.length) await this.update(plan.progress, undefined, plan.projections)
@@ -628,8 +665,14 @@ export class ChatMessageSyncService {
       })
       this.assert(generation, signal)
       if (plan.projections?.length) await this.update(plan.progress, undefined, plan.projections)
-      if (!page.accessible) return { plan, outcome: 'revoked' }
-      if (!page.hasMore) return { plan, outcome: 'settled' }
+      if (!page.accessible) {
+        releaseSessionHint()
+        return { plan, outcome: 'revoked' }
+      }
+      if (!page.hasMore) {
+        releaseSessionHint()
+        return { plan, outcome: 'settled' }
+      }
     }
     throw new Error('message-sync-capacity')
   }
@@ -640,7 +683,9 @@ export class ChatMessageSyncService {
     session: ArkmeSessionCredentials,
     generation: number,
     signal: AbortSignal,
-  ): Promise<ChatSyncPlan> {
+  ): Promise<{ plan: ChatSyncPlan; progressed: boolean; sawTransient: boolean }> {
+    let progressed = false
+    let sawTransient = false
     for (const item of pending) {
       this.assert(generation, signal)
       const cursor = await this.timeline.sync<ChatSyncSessionDualTrackCursor>({ action: 'session-cursor', account, uid: item.uid })
@@ -660,12 +705,12 @@ export class ChatMessageSyncService {
         accessible = raw?.current_member?.status === 1
       } catch (error) {
         this.assert(generation, signal)
-        if (error instanceof ArkmePluginError && [403, 404, 410].includes(error.upstreamStatus ?? error.httpStatus)) {
+        if (isAuthoritativeChatDetailDenial(error)) {
           accessible = false
         } else {
-          // Transient error: schedule bounded retry aligned with route cooldown instead of tight-looping.
-          this.scheduleRetry(Math.max(5000, Math.min(30_000, this.sessionDiffUnavailableUntil - Date.now())))
-          return plan
+          // Transient error: continue checking remaining sessions in the batch and schedule exponential backoff.
+          sawTransient = true
+          continue
         }
       }
       const scope = JSON.stringify([this.runtime.config.environment, session.userId, item.uid])
@@ -682,17 +727,23 @@ export class ChatMessageSyncService {
           ticket,
         })
         this.assert(generation, signal)
+        progressed = true
         if (plan.projections?.length) await this.update(plan.progress, undefined, plan.projections)
       } catch (error) {
         this.assert(generation, signal)
         if (error instanceof Error && error.message === 'message-sync-stale') {
-          this.scheduleRetry(1000)
+          sawTransient = true
           continue
         }
         throw error
       }
     }
-    return plan
+    if (sawTransient) {
+      const backoff = Math.min(30_000, 5000 * 2 ** Math.min(3, this.failures++))
+      const cooldownRemaining = this.sessionDiffUnavailableUntil - Date.now()
+      this.scheduleRetry(cooldownRemaining > 0 ? Math.min(backoff, Math.max(5000, cooldownRemaining)) : backoff)
+    }
+    return { plan, progressed, sawTransient }
   }
   private async recheckPendingMemberships(
     plan: ChatSyncPlan,
@@ -711,10 +762,9 @@ export class ChatMessageSyncService {
       })
       if (!pending.length) return plan
       if (Date.now() < this.sessionDiffUnavailableUntil) {
-        // Targeted authoritative /api/v1/chats/detail adjudication handles unchanged sessions (e.g. owner transfer)
-        // that legacy manifest omits, without tight-looping full account scans.
-        plan = await this.recheckViaChatDetailFallback(pending, plan, account, session, generation, signal)
-        if (pending.length < MAX_RECHECK_SESSIONS_PER_DRAIN) return plan
+        const fb = await this.recheckViaChatDetailFallback(pending, plan, account, session, generation, signal)
+        plan = fb.plan
+        if (!fb.progressed || fb.sawTransient || pending.length < MAX_RECHECK_SESSIONS_PER_DRAIN) return plan
         continue
       }
       let progressed = false
@@ -740,8 +790,9 @@ export class ChatMessageSyncService {
         }
       }
       if (sawUnavailable) {
-        plan = await this.recheckViaChatDetailFallback(pending, plan, account, session, generation, signal)
-        if (pending.length < MAX_RECHECK_SESSIONS_PER_DRAIN) return plan
+        const fb = await this.recheckViaChatDetailFallback(pending, plan, account, session, generation, signal)
+        plan = fb.plan
+        if (!fb.progressed || fb.sawTransient || pending.length < MAX_RECHECK_SESSIONS_PER_DRAIN) return plan
         continue
       }
       if (sawStale && !progressed) {
@@ -772,17 +823,19 @@ export class ChatMessageSyncService {
     signal: AbortSignal,
   ): Promise<ChatSyncPlan> {
     if (!this.pendingRealtimeSourceKeys.size || Date.now() < this.dualTrackUnavailableUntil) return plan
-    const claimed = new Map(this.pendingRealtimeSourceKeys)
-    const batchKeys = [...claimed.keys()]
+    const snapshot = new Map(this.pendingRealtimeSourceKeys)
+    const batchKeys = [...snapshot.keys()]
     const touchedUids = await this.timeline.sync<string[]>({ action: 'resolve-uids', account, sourceKeys: batchKeys })
     if (!touchedUids.length) {
-      this.releaseClaimedRealtimeKeys(claimed)
+      this.releaseClaimedRealtimeKeys(snapshot)
       return plan
     }
     const activeUid = this.preferredConversation?.userId === session.userId ? this.preferredConversation.uid : undefined
-    let allSettled = true
+    const resolvedSourceKeys = new Set<string>()
     for (const uid of touchedUids) {
-      if (uid === activeUid) continue
+      const sk = await this.source.chatDirectorySourceKey(session.userId, uid)
+      resolvedSourceKeys.add(sk)
+      if (uid === activeUid && !this.activeConversationAtTail) continue
       this.assert(generation, signal)
       const res = await this.syncSessionDiffInternal(uid, plan, account, session, key, generation, signal, 'background-read').catch(error => {
         this.assert(generation, signal)
@@ -791,15 +844,17 @@ export class ChatMessageSyncService {
       })
       plan = res.plan
       if (res.outcome === 'unavailable') {
+        const claimedBeforeManifest = new Map(this.pendingRealtimeSourceKeys)
         plan = await this.runLegacyManifest(plan, account, session, key, generation, signal)
-        allSettled = true
+        this.releaseClaimedRealtimeKeys(claimedBeforeManifest)
         break
       }
-      if (res.outcome === 'cooled-down') allSettled = false
     }
-    if (allSettled) {
-      // Only release generations that were claimed BEFORE this drain started; newer hints stay queued.
-      this.releaseClaimedRealtimeKeys(claimed)
+    // Release only keys that did not resolve to any known session; resolved sessions release per-session inside syncSessionDiffInternal.
+    for (const [k, gen] of snapshot) {
+      if (!resolvedSourceKeys.has(k) && this.pendingRealtimeSourceKeys.get(k) === gen) {
+        this.pendingRealtimeSourceKeys.delete(k)
+      }
     }
     if (this.pendingRealtimeSourceKeys.size > 0) this.dirty = true
     return plan

@@ -18,7 +18,7 @@ import { UnifiedTimelineCache } from '../src/unified-timeline-cache.js'
 import { ChatMessageSyncService } from '../src/services/chat-message-sync-service.js'
 import { ConversationDirectoryService } from '../src/services/conversation-directory-service.js'
 import { ArkmeChatDirectoryStore, ArkmeChatTimelineDeltaStore } from '../src/client/chat-directory-store.js'
-import { projectCommittedChatWindow } from '../src/client/unified-timeline-live-tail.js'
+import { projectCommittedChatItems, projectCommittedChatWindow } from '../src/client/unified-timeline-live-tail.js'
 import { ArkmePluginError, ServiceRuntime } from '../src/services/service.js'
 import type { ArkmeSourceItem, ArkmeSourceList } from '../src/types.js'
 
@@ -1036,6 +1036,81 @@ describe('P2.2 dual-track sync store and service', () => {
       await vi.waitFor(() => expect(s.updates.at(-1)).toMatchObject({ phase: 'idle', pending: 0 }), { timeout: 8000 })
       expect(detailCalls).toBe(1)
       expect(s.cache.sync({ action: 'pending-rechecks', account: 'test:1', limit: 10 })).toEqual([])
+    } finally {
+      s.close()
+    }
+  })
+
+  it('preserves recheck/restricted guards across LRU eviction and restores messages into empty or non-unified preview windows', () => {
+    const delta = new ArkmeChatTimelineDeltaStore()
+    delta.applySyncProjections([{ sourceKey: 'source:victim', reset: 'recheck', changes: [] }])
+    // Evict source:victim from the 256-entry LRU window cache.
+    for (let i = 0; i < 270; i++) {
+      delta.publish([{ source: { sourceRef: `ref-${i}`, sourceKey: `source:other-${i}`, latestSequence: 1 }, items: [] }])
+    }
+    expect(delta.getSnapshotForSource('source:victim').syncReset?.access).toBe('recheck')
+    delta.publish([{
+      source: { sourceRef: 'ref-victim', sourceKey: 'source:victim', latestSequence: 9 },
+      items: [{ timelineItemKey: 'key:9', itemUid: '9', sequence: 9, sendAtMillis: 9000, textContent: 'must-not-leak' } as never],
+    }])
+    expect(delta.getSnapshotForSource('source:victim').items).toEqual([])
+
+    const dir = new ArkmeChatDirectoryStore()
+    dir.activateAccount('test:1')
+    dir.publish([{
+      sourceRef: 'ref-1', sourceKey: 'key-1', kind: 'group_chat', displayName: 'G', activeAtMillis: 1, unreadCount: 0,
+      latestSequence: 1, latestPreview: 'old', latestPreviewState: 'has_preview', latestPreviewUnavailable: false,
+    }])
+    dir.applySyncAccessProjections([{ sourceKey: 'key-1', reset: 'restricted', changes: [] }])
+    dir.upsert({
+      sourceRef: 'ref-1', sourceKey: 'key-1', kind: 'group_chat', displayName: 'G', activeAtMillis: 2, unreadCount: 1,
+      latestSequence: 2, latestPreview: 'late-summary', latestPreviewState: 'has_preview', latestPreviewUnavailable: false,
+    }, 'key-1')
+    expect(dir.getSnapshot().sources[0]?.latestPreview).toBeUndefined()
+
+    // Empty single-page window restores deleted message locally.
+    const msg = { timelineItemKey: 'key:1', itemUid: '1', sequence: 1, sendAtMillis: 1000, timelineEventId: 'ev:1', timelineOrderTie: '1', textContent: 'back' } as never
+    const emptyWin = {
+      protocolVersion: 2 as const, complete: true, sources: [], windowTokens: [],
+      olderHasMore: false, newerHasMore: false, hasMore: false, events: [],
+    }
+    const restoredWin = projectCommittedChatWindow(emptyWin, new Map([['key:1', { itemKey: 'key:1', revision: 1, version: 1, item: msg }]]))
+    expect(restoredWin.events.map(e => e.eventId)).toEqual(['ev:1'])
+    const restoredItems = projectCommittedChatItems([], new Map([['key:1', { itemKey: 'key:1', revision: 1, version: 1, item: msg }]]), { olderHasMore: false, newerHasMore: false })
+    expect(restoredItems).toHaveLength(1)
+  })
+
+  it('recognizes business denial code arkme-code-1004 in /api/v1/chats/detail fallback and revokes access atomically', async () => {
+    let sentChange = false
+    const post = vi.fn(async (route: string, data: Record<string, unknown>) => {
+      if (route === CHAT_MESSAGE_SYNC_ACCOUNT_DIFF_ROUTE) {
+        if (data.after_account_pts === 0 && data.limit === 1) {
+          return { head_account_pts: 5, next_account_pts: 5, has_more: false, reset_required: false, changes: [] }
+        }
+        if (!sentChange) {
+          sentChange = true
+          return {
+            head_account_pts: 6, next_account_pts: 6, has_more: false, reset_required: false,
+            changes: [{ pts: 6, op_type: 'membership_change', chat_session_uid: 'chat', event_id: 'acct:6' }],
+          }
+        }
+        return { head_account_pts: 6, next_account_pts: 6, has_more: false, reset_required: false, changes: [] }
+      }
+      if (route === CHAT_MESSAGE_SYNC_SESSION_DIFF_ROUTE) {
+        throw new ArkmePluginError('not-found', 'not found', false, 404, { upstreamStatus: 404 })
+      }
+      if (route === '/api/v1/chats/detail') {
+        throw new ArkmePluginError('arkme-code-1004', 'no permission', false, 502)
+      }
+      return { manifest_only: true, checkpoint: 'cp1', has_more: false, retry: false, sessions: [] }
+    })
+    const s = setup(post)
+    try {
+      s.service.start()
+      await vi.waitFor(() => expect(s.updates.at(-1)).toMatchObject({ phase: 'idle', pending: 0 }), { timeout: 8000 })
+      expect(s.projections.some(p => p.sourceKey === 'source:chat' && p.reset === 'restricted')).toBe(true)
+      const access = s.cache.sync({ action: 'directory-access', account: 'test:1', sourceKeys: ['source:chat'] }) as ChatSyncDirectoryAccess
+      expect(access).toEqual({ restricted: ['source:chat'], pendingRecheck: [] })
     } finally {
       s.close()
     }

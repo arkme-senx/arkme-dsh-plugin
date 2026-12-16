@@ -53,6 +53,46 @@ export function projectCommittedChatMessage(
   return change.item
 }
 
+export function projectCommittedChatItems(
+  items: readonly ArkmeTimelineItem[],
+  changes: ReadonlyMap<string, ChatSyncProjection['changes'][number]>,
+  coverage?: { olderHasMore?: boolean; newerHasMore?: boolean },
+): ArkmeTimelineItem[] {
+  let minSeq = Number.POSITIVE_INFINITY
+  let maxSeq = 0
+  const presentKeys = new Set<string>()
+  const next: ArkmeTimelineItem[] = []
+  for (const raw of items) {
+    const seq = raw.sequence ?? 0
+    if (seq > 0) {
+      if (seq < minSeq) minSeq = seq
+      if (seq > maxSeq) maxSeq = seq
+    }
+    const projected = projectCommittedChatMessage(raw, changes)
+    if (!projected) continue
+    if (projected.timelineItemKey) presentKeys.add(projected.timelineItemKey)
+    next.push(projected)
+  }
+  const olderHasMore = coverage?.olderHasMore ?? true
+  const newerHasMore = coverage?.newerHasMore ?? false
+  const hasRange = Number.isFinite(minSeq)
+  const coversEmptyWindow = !hasRange && !olderHasMore && !newerHasMore
+  for (const [itemKey, change] of changes) {
+    if (next.length >= MAX_ACTIVE_TIMELINE_EVENTS) break
+    const restored = change.item
+    if (!restored || presentKeys.has(itemKey)) continue
+    const seq = restored.sequence ?? 0
+    if (seq <= 0) continue
+    const withinCoverage = coversEmptyWindow
+      || (hasRange && (!olderHasMore || seq >= minSeq) && (!newerHasMore || seq <= maxSeq))
+    if (!withinCoverage) continue
+    const insertAt = next.findIndex(existing => (existing.sequence ?? 0) > seq)
+    next.splice(insertAt < 0 ? next.length : insertAt, 0, restored)
+    presentKeys.add(itemKey)
+  }
+  return next
+}
+
 export function projectCommittedChatWindow(
   window: ArkmeUnifiedTimelineWindow,
   changes: ReadonlyMap<string, ChatSyncProjection['changes'][number]>,
@@ -78,27 +118,32 @@ export function projectCommittedChatWindow(
     if (item.timelineItemKey) presentKeys.add(item.timelineItemKey)
     return [{ ...event, item, contentStatus: 'available' as const }]
   })
-  // Re-insert restored bodies whose sequence falls inside this window's already-covered range.
-  if (Number.isFinite(minSeq)) {
-    for (const [itemKey, change] of changes) {
-      const restored = change.item
-      if (!restored || presentKeys.has(itemKey)) continue
-      const seq = restored.sequence ?? 0
-      if (seq <= 0 || seq < minSeq || (window.newerHasMore && seq > maxSeq)) continue
-      const restoredEvent: ArkmeUnifiedTimelineEvent = {
-        kind: 'message',
-        source: 'messages',
-        eventId: restored.timelineEventId ?? `message:${restored.itemUid}`,
-        occurredAtMillis: restored.sendAtMillis,
-        orderTie: restored.timelineOrderTie ?? restored.itemUid,
-        contentStatus: 'available',
-        item: restored,
-      }
-      const insertAt = events.findIndex(existing => compareUnifiedTimelineEvents(restoredEvent, existing) < 0)
-      events.splice(insertAt < 0 ? events.length : insertAt, 0, restoredEvent)
-      presentKeys.add(itemKey)
-      changed = true
+  // Re-insert restored bodies whose sequence falls inside this window's coverage (including empty/edge windows),
+  // bounded by MAX_ACTIVE_TIMELINE_EVENTS so a large syncChanges map cannot bloat the mounted window.
+  const hasRange = Number.isFinite(minSeq)
+  const coversEmptyWindow = !hasRange && !window.olderHasMore && !window.newerHasMore
+  for (const [itemKey, change] of changes) {
+    if (events.length >= MAX_ACTIVE_TIMELINE_EVENTS) break
+    const restored = change.item
+    if (!restored || presentKeys.has(itemKey)) continue
+    const seq = restored.sequence ?? 0
+    if (seq <= 0) continue
+    const withinCoverage = coversEmptyWindow
+      || (hasRange && (!window.olderHasMore || seq >= minSeq) && (!window.newerHasMore || seq <= maxSeq))
+    if (!withinCoverage) continue
+    const restoredEvent: ArkmeUnifiedTimelineEvent = {
+      kind: 'message',
+      source: 'messages',
+      eventId: restored.timelineEventId ?? `message:${restored.itemUid}`,
+      occurredAtMillis: restored.sendAtMillis,
+      orderTie: restored.timelineOrderTie ?? restored.itemUid,
+      contentStatus: 'available',
+      item: restored,
     }
+    const insertAt = events.findIndex(existing => compareUnifiedTimelineEvents(restoredEvent, existing) < 0)
+    events.splice(insertAt < 0 ? events.length : insertAt, 0, restoredEvent)
+    presentKeys.add(itemKey)
+    changed = true
   }
   return changed ? { ...window, events } : window
 }
