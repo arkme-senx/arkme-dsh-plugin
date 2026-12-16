@@ -1522,9 +1522,7 @@ export class ArkmeChatTimelineDeltaStore {
             removedChanged = true
             visibilityChanged = true
           }
-          if (!old || !old.item) visibilityChanged = true
-        } else {
-          visibilityChanged = true
+          if (old && !old.item) visibilityChanged = true
         }
         next.delete(change.itemKey)
         next.set(change.itemKey, change)
@@ -1551,7 +1549,9 @@ export class ArkmeChatTimelineDeltaStore {
         syncChanges: next,
         syncChangeBytes: bytes,
         ...(removedChanged ? { removedItemKeys: [...removed] } : {}),
-        ...(overflow || reset || visibilityChanged ? { revision: previous.revision + 1, invalidationRevision: previous.invalidationRevision + 1 } : {}),
+        ...(overflow || reset === 'recheck' || reset === 'restricted' || visibilityChanged
+          ? { revision: previous.revision + 1, invalidationRevision: previous.invalidationRevision + 1 }
+          : {}),
         ...(reset
           ? { syncReset: { access: reset }, items: [], removedItemKeys: [] }
           : persisted !== undefined
