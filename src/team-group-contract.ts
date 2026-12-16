@@ -116,7 +116,7 @@ export interface TeamGroupSourceCard {
 }
 export type TeamWorkspaceEntry =
   | {kind:'customer';key:string;activityAt:number;conversation:import('./team-app-contract.js').TeamConversation;sourceCard?:TeamGroupSourceCard}
-  | {kind:'group';key:string;activityAt:number;source:ArkmeSourceItem;entryKey:string;entryRef:string}
+  | {kind:'group';key:string;activityAt:number;source:ArkmeSourceItem;entryKey:string;entryRef:string;isOwner?:boolean}
 export interface TeamWorkspacePage extends TeamGroupPage<TeamWorkspaceEntry> {
   complete:boolean;unavailableSources:string[];resetRequired:boolean
 }
