@@ -2425,6 +2425,7 @@ export function ArkmeSurface({
   const syncChanges = chatDelta.syncChanges
   const appliedSyncResets = useRef(new WeakSet<object>())
   const hideSyncWindow = syncReset?.access === 'restricted'
+    || syncReset?.access === 'recheck'
     || syncReset !== undefined && !appliedSyncResets.current.has(syncReset)
   const unifiedWindow = useMemo(() => hideSyncWindow ? undefined
     : rawUnifiedWindow && syncChanges?.size ? projectCommittedChatWindow(rawUnifiedWindow, syncChanges) : rawUnifiedWindow,

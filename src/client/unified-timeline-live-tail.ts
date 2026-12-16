@@ -58,13 +58,48 @@ export function projectCommittedChatWindow(
   changes: ReadonlyMap<string, ChatSyncProjection['changes'][number]>,
 ): ArkmeUnifiedTimelineWindow {
   let changed = false
+  let minSeq = Number.POSITIVE_INFINITY
+  let maxSeq = 0
+  const presentKeys = new Set<string>()
   const events = window.events.flatMap<ArkmeUnifiedTimelineWindow['events'][number]>(event => {
     if (event.kind !== 'message') return [event]
+    const seq = event.item.sequence ?? 0
+    if (seq > 0) {
+      if (seq < minSeq) minSeq = seq
+      if (seq > maxSeq) maxSeq = seq
+    }
     const item = projectCommittedChatMessage(event.item, changes)
-    if (item === event.item) return [event]
+    if (item === event.item) {
+      if (event.item.timelineItemKey) presentKeys.add(event.item.timelineItemKey)
+      return [event]
+    }
     changed = true
-    return item ? [{ ...event, item, contentStatus: 'available' as const }] : []
+    if (!item) return []
+    if (item.timelineItemKey) presentKeys.add(item.timelineItemKey)
+    return [{ ...event, item, contentStatus: 'available' as const }]
   })
+  // Re-insert restored bodies whose sequence falls inside this window's already-covered range.
+  if (Number.isFinite(minSeq)) {
+    for (const [itemKey, change] of changes) {
+      const restored = change.item
+      if (!restored || presentKeys.has(itemKey)) continue
+      const seq = restored.sequence ?? 0
+      if (seq <= 0 || seq < minSeq || (window.newerHasMore && seq > maxSeq)) continue
+      const restoredEvent: ArkmeUnifiedTimelineEvent = {
+        kind: 'message',
+        source: 'messages',
+        eventId: restored.timelineEventId ?? `message:${restored.itemUid}`,
+        occurredAtMillis: restored.sendAtMillis,
+        orderTie: restored.timelineOrderTie ?? restored.itemUid,
+        contentStatus: 'available',
+        item: restored,
+      }
+      const insertAt = events.findIndex(existing => compareUnifiedTimelineEvents(restoredEvent, existing) < 0)
+      events.splice(insertAt < 0 ? events.length : insertAt, 0, restoredEvent)
+      presentKeys.add(itemKey)
+      changed = true
+    }
+  }
   return changed ? { ...window, events } : window
 }
 

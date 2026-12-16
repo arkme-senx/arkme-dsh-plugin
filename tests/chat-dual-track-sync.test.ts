@@ -18,6 +18,7 @@ import { UnifiedTimelineCache } from '../src/unified-timeline-cache.js'
 import { ChatMessageSyncService } from '../src/services/chat-message-sync-service.js'
 import { ConversationDirectoryService } from '../src/services/conversation-directory-service.js'
 import { ArkmeChatDirectoryStore, ArkmeChatTimelineDeltaStore } from '../src/client/chat-directory-store.js'
+import { projectCommittedChatWindow } from '../src/client/unified-timeline-live-tail.js'
 import { ArkmePluginError, ServiceRuntime } from '../src/services/service.js'
 import type { ArkmeSourceItem, ArkmeSourceList } from '../src/types.js'
 
@@ -968,5 +969,75 @@ describe('P2.2 dual-track sync store and service', () => {
       latestPreviewUnavailable: false,
     }, 'key-1')
     expect(dir.getSnapshot().sources[0]?.latestPreview).toBe('verified-msg')
+  })
+
+  it('blocks late realtime publish during recheck and re-inserts restored messages inside covered timeline windows', () => {
+    const delta = new ArkmeChatTimelineDeltaStore()
+    delta.applySyncProjections([{ sourceKey: 'source:grp', reset: 'recheck', changes: [] }])
+    delta.publish([{
+      source: { sourceRef: 'ref-grp', sourceKey: 'source:grp', latestSequence: 5 },
+      items: [{ timelineItemKey: 'key:5', itemUid: '5', sequence: 5, sendAtMillis: 5000, textContent: 'leaked' } as never],
+    }])
+    expect(delta.getSnapshotForSource('source:grp').items).toEqual([])
+    expect(delta.getSnapshotForSource('source:grp').syncReset?.access).toBe('recheck')
+
+    const msg1 = { timelineItemKey: 'key:1', itemUid: '1', sequence: 1, sendAtMillis: 1000, timelineEventId: 'ev:1', timelineOrderTie: '1', textContent: 'm1' } as never
+    const msg2 = { timelineItemKey: 'key:2', itemUid: '2', sequence: 2, sendAtMillis: 2000, timelineEventId: 'ev:2', timelineOrderTie: '2', textContent: 'm2-restored' } as never
+    const msg3 = { timelineItemKey: 'key:3', itemUid: '3', sequence: 3, sendAtMillis: 3000, timelineEventId: 'ev:3', timelineOrderTie: '3', textContent: 'm3' } as never
+    const baseWindow = {
+      protocolVersion: 2 as const,
+      complete: true,
+      sources: [],
+      windowTokens: [],
+      olderHasMore: false,
+      newerHasMore: false,
+      hasMore: false,
+      events: [
+        { kind: 'message' as const, source: 'messages' as const, eventId: 'ev:1', occurredAtMillis: 1000, orderTie: '1', contentStatus: 'available' as const, item: msg1 },
+        { kind: 'message' as const, source: 'messages' as const, eventId: 'ev:3', occurredAtMillis: 3000, orderTie: '3', contentStatus: 'available' as const, item: msg3 },
+      ],
+    }
+    const restoredWindow = projectCommittedChatWindow(baseWindow, new Map([['key:2', { itemKey: 'key:2', revision: 1, version: 1, item: msg2 }]]))
+    expect(restoredWindow.events.map(e => e.eventId)).toEqual(['ev:1', 'ev:2', 'ev:3'])
+  })
+
+  it('adjudicates unchanged membership_recheck_pending sessions via /api/v1/chats/detail when session-diff returns 404', async () => {
+    let detailCalls = 0
+    let sentChange = false
+    const post = vi.fn(async (route: string, data: Record<string, unknown>) => {
+      if (route === CHAT_MESSAGE_SYNC_ACCOUNT_DIFF_ROUTE) {
+        if (data.after_account_pts === 0 && data.limit === 1) {
+          return { head_account_pts: 5, next_account_pts: 5, has_more: false, reset_required: false, changes: [] }
+        }
+        if (!sentChange) {
+          sentChange = true
+          return {
+            head_account_pts: 6,
+            next_account_pts: 6,
+            has_more: false,
+            reset_required: false,
+            changes: [{ pts: 6, op_type: 'membership_change', chat_session_uid: 'chat', event_id: 'acct:6' }],
+          }
+        }
+        return { head_account_pts: 6, next_account_pts: 6, has_more: false, reset_required: false, changes: [] }
+      }
+      if (route === CHAT_MESSAGE_SYNC_SESSION_DIFF_ROUTE) {
+        throw new ArkmePluginError('not-found', 'not found', false, 404, { upstreamStatus: 404 })
+      }
+      if (route === '/api/v1/chats/detail') {
+        detailCalls++
+        return { session: { chat_session_uid: 'chat' }, current_member: { status: 1 } }
+      }
+      return { manifest_only: true, checkpoint: 'cp1', has_more: false, retry: false, sessions: [] }
+    })
+    const s = setup(post)
+    try {
+      s.service.start()
+      await vi.waitFor(() => expect(s.updates.at(-1)).toMatchObject({ phase: 'idle', pending: 0 }), { timeout: 8000 })
+      expect(detailCalls).toBe(1)
+      expect(s.cache.sync({ action: 'pending-rechecks', account: 'test:1', limit: 10 })).toEqual([])
+    } finally {
+      s.close()
+    }
   })
 })

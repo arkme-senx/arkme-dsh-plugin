@@ -356,6 +356,8 @@ export class ChatMessageSyncStore {
           this.applySessionDiff(command, row, projections)
         } else if (command.action === 'commit-session-anchor') {
           this.applySessionAnchor(command, row, projections)
+        } else if (command.action === 'resolve-recheck') {
+          this.applyResolveRecheck(command, row, projections)
         } else if (command.action === 'freeze') {
           const counts = this.prepare('SELECT COALESCE(SUM(counted),0) AS total,COALESCE(SUM(counted*done),0) AS completed,COALESCE(SUM(CASE WHEN state IN (\'removed\',\'restricted\') THEN counted*done ELSE 0 END),0) AS terminal FROM message_sync_work WHERE account=? AND cycle=?').get(account, Number(row.cycle))!
           this.prepare('UPDATE message_sync_accounts SET discovering=0,total=?,completed=?,terminal=? WHERE account=?').run(Number(counts.total), Number(counts.completed), Number(counts.terminal), account)
@@ -645,6 +647,55 @@ export class ChatMessageSyncStore {
         .run(account, uid)
       projections.push({ sourceKey, reset: 'accessible', changes: [] })
     }
+  }
+
+  private applyResolveRecheck(
+    command: Extract<ChatSyncCommand, { action: 'resolve-recheck' }>,
+    accountRow: Row,
+    projections: ChatSyncProjection[],
+  ): void {
+    const { account, uid, scope, sourceKey, accessible, expectedAuthRevision, ticket } = command
+    const fence = Math.max(Number(this.prepare('SELECT fence FROM scopes WHERE scope=?').get(scope)?.fence ?? 0),
+      Number(this.prepare('SELECT fence FROM cache_recovery WHERE id=1').get()!.fence))
+    if (ticket < fence) throw new Error('message-sync-stale')
+    const currentAuthRev = Math.max(0, Number(accountRow.auth_revision ?? 0))
+    if (currentAuthRev !== expectedAuthRevision) throw new Error('message-sync-stale')
+    const oldSession = this.prepare('SELECT accessible FROM message_sync_sessions WHERE account=? AND uid=?').get(account, uid)
+    const defaultPosition = JSON.stringify({ cursor: 0, membership_version: 0, initialized: false })
+    if (!accessible) {
+      if (this.hasNewerGrant(scope, ticket)) throw new Error('message-sync-stale')
+      this.prepare('DELETE FROM entries WHERE scope=?').run(scope)
+      this.prepare('DELETE FROM pages WHERE scope=?').run(scope)
+      this.prepare('DELETE FROM contents WHERE scope=?').run(scope)
+      this.prepare('INSERT OR REPLACE INTO scopes VALUES (?,?)').run(scope, ticket)
+      this.prepare(`INSERT INTO message_sync_sessions(account,uid,scope,source_key,kind,membership,position,accessible)
+        VALUES (?,?,?,?,0,-1,?,0)
+        ON CONFLICT(account,uid) DO UPDATE SET accessible=0`)
+        .run(account, uid, scope, sourceKey, defaultPosition)
+      this.prepare(`INSERT INTO message_sync_session_pts(account,uid,scope,source_key,session_pts,session_pts_ready,membership_revision,membership_recheck_pending)
+        VALUES (?,?,?,?,0,0,-1,0)
+        ON CONFLICT(account,uid) DO UPDATE SET scope=excluded.scope,source_key=excluded.source_key,session_pts=0,session_pts_ready=0,membership_revision=-1,membership_recheck_pending=0`)
+        .run(account, uid, scope, sourceKey)
+      this.recordDenial(scope, account, sourceKey)
+      this.restrictSession(account, uid, accountRow)
+      if (!oldSession || Number(oldSession.accessible) !== 0) {
+        this.prepare('UPDATE message_sync_accounts SET auth_revision=auth_revision+1 WHERE account=?').run(account)
+      }
+      projections.push({ sourceKey, reset: 'restricted', changes: [] })
+      return
+    }
+    this.prepare(`INSERT INTO message_sync_sessions(account,uid,scope,source_key,kind,membership,position,accessible)
+      VALUES (?,?,?,?,0,-1,?,1)
+      ON CONFLICT(account,uid) DO UPDATE SET membership=-1,accessible=1`)
+      .run(account, uid, scope, sourceKey, defaultPosition)
+    this.prepare(`INSERT INTO message_sync_session_pts(account,uid,scope,source_key,session_pts,session_pts_ready,membership_revision,membership_recheck_pending)
+      VALUES (?,?,?,?,0,0,-1,0)
+      ON CONFLICT(account,uid) DO UPDATE SET scope=excluded.scope,source_key=excluded.source_key,membership_recheck_pending=0`)
+      .run(account, uid, scope, sourceKey)
+    this.confirmAccess(scope, ticket, true)
+    this.prepare("UPDATE message_sync_work SET stored_revision=-1,stored_version=-1,state='pending',pending=1,retry_at=0 WHERE account=? AND uid=? AND state='restricted'")
+      .run(account, uid)
+    projections.push({ sourceKey, reset: 'accessible', changes: [] })
   }
 
   private applySession(command: Extract<ChatSyncCommand, { action: 'manifest' | 'commit' }>, session: ChatSyncSession, accountRow: Row, unreadPreviews: ChatSyncUnreadPreview[], committedGroupBodies: Record<string, string[]>): ChatSyncProjection {

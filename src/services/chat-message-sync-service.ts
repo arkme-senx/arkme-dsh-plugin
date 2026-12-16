@@ -58,7 +58,8 @@ export class ChatMessageSyncService {
   private accountDiffConsecutiveResets = 0
   private accountDiffResetCooldownUntil = 0
   private readonly sessionDiffResets = new Map<string, { consecutive: number; cooldownUntil: number }>()
-  private readonly pendingRealtimeSourceKeys = new Set<string>()
+  private readonly pendingRealtimeSourceKeys = new Map<string, number>()
+  private realtimeHintGeneration = 0
   private readonly restrictedSources = new Set<string>()
   private readonly unsubscribe?: () => void
   constructor(private readonly runtime: ServiceRuntime, private readonly timeline: UnifiedChatTimelineService,
@@ -100,7 +101,7 @@ export class ChatMessageSyncService {
     this.preferredConversation = undefined; this.activeConversationAtTail = true; this.pendingSessionDiffOnTail = false
     this.scopedSyncUnavailable = false; this.dualTrackUnavailableUntil = 0; this.sessionDiffUnavailableUntil = 0
     this.accountDiffConsecutiveResets = 0; this.accountDiffResetCooldownUntil = 0
-    this.sessionDiffResets.clear(); this.pendingRealtimeSourceKeys.clear(); this.restrictedSources.clear()
+    this.sessionDiffResets.clear(); this.pendingRealtimeSourceKeys.clear(); this.realtimeHintGeneration = 0; this.restrictedSources.clear()
     if (this.progress.accountKey) this.update(idle())
     else this.progress = idle()
   }
@@ -125,7 +126,7 @@ export class ChatMessageSyncService {
           overflow = true
           break
         }
-        this.pendingRealtimeSourceKeys.add(k)
+        this.pendingRealtimeSourceKeys.set(k, ++this.realtimeHintGeneration)
       }
       if (overflow) {
         this.pendingRealtimeSourceKeys.clear()
@@ -632,6 +633,67 @@ export class ChatMessageSyncService {
     }
     throw new Error('message-sync-capacity')
   }
+  private async recheckViaChatDetailFallback(
+    pending: Array<{ uid: string; sourceKey: string }>,
+    plan: ChatSyncPlan,
+    account: string,
+    session: ArkmeSessionCredentials,
+    generation: number,
+    signal: AbortSignal,
+  ): Promise<ChatSyncPlan> {
+    for (const item of pending) {
+      this.assert(generation, signal)
+      const cursor = await this.timeline.sync<ChatSyncSessionDualTrackCursor>({ action: 'session-cursor', account, uid: item.uid })
+      this.assert(generation, signal)
+      if (!cursor.membershipRecheckPending) continue
+      const ticket = await this.timeline.syncTicket()
+      let accessible: boolean
+      try {
+        const raw = await this.runtime.authenticatedChatPost<{ current_member?: { status?: number } }>(
+          '/api/v1/chats/detail',
+          { chat_session_uid: item.uid },
+          session,
+          signal,
+          { lane: 'background-read', traffic: 'message-sync', cancelWhenUnobserved: true, key: `recheck-detail:${item.uid}` },
+        )
+        this.assert(generation, signal)
+        accessible = raw?.current_member?.status === 1
+      } catch (error) {
+        this.assert(generation, signal)
+        if (error instanceof ArkmePluginError && [403, 404, 410].includes(error.upstreamStatus ?? error.httpStatus)) {
+          accessible = false
+        } else {
+          // Transient error: schedule bounded retry aligned with route cooldown instead of tight-looping.
+          this.scheduleRetry(Math.max(5000, Math.min(30_000, this.sessionDiffUnavailableUntil - Date.now())))
+          return plan
+        }
+      }
+      const scope = JSON.stringify([this.runtime.config.environment, session.userId, item.uid])
+      try {
+        plan = await this.timeline.sync<ChatSyncPlan>({
+          action: 'resolve-recheck',
+          account,
+          epoch: plan.epoch,
+          uid: item.uid,
+          scope,
+          sourceKey: item.sourceKey,
+          accessible,
+          expectedAuthRevision: cursor.authRevision,
+          ticket,
+        })
+        this.assert(generation, signal)
+        if (plan.projections?.length) await this.update(plan.progress, undefined, plan.projections)
+      } catch (error) {
+        this.assert(generation, signal)
+        if (error instanceof Error && error.message === 'message-sync-stale') {
+          this.scheduleRetry(1000)
+          continue
+        }
+        throw error
+      }
+    }
+    return plan
+  }
   private async recheckPendingMemberships(
     plan: ChatSyncPlan,
     account: string,
@@ -649,9 +711,11 @@ export class ChatMessageSyncService {
       })
       if (!pending.length) return plan
       if (Date.now() < this.sessionDiffUnavailableUntil) {
-        // When session-diff is temporarily unavailable (404/rollout), fall back to authoritative legacy manifest
-        // so recheck-blocked sessions cannot deadlock body hydration or local reads.
-        return await this.runLegacyManifest(plan, account, session, key, generation, signal)
+        // Targeted authoritative /api/v1/chats/detail adjudication handles unchanged sessions (e.g. owner transfer)
+        // that legacy manifest omits, without tight-looping full account scans.
+        plan = await this.recheckViaChatDetailFallback(pending, plan, account, session, generation, signal)
+        if (pending.length < MAX_RECHECK_SESSIONS_PER_DRAIN) return plan
+        continue
       }
       let progressed = false
       let sawStale = false
@@ -676,7 +740,9 @@ export class ChatMessageSyncService {
         }
       }
       if (sawUnavailable) {
-        return await this.runLegacyManifest(plan, account, session, key, generation, signal)
+        plan = await this.recheckViaChatDetailFallback(pending, plan, account, session, generation, signal)
+        if (pending.length < MAX_RECHECK_SESSIONS_PER_DRAIN) return plan
+        continue
       }
       if (sawStale && !progressed) {
         // Bounded short retry so a foreground fence collision never leaves membership_recheck_pending stranded.
@@ -692,6 +758,11 @@ export class ChatMessageSyncService {
     this.dirty = true
     return plan
   }
+  private releaseClaimedRealtimeKeys(claimed: ReadonlyMap<string, number>): void {
+    for (const [k, gen] of claimed) {
+      if (this.pendingRealtimeSourceKeys.get(k) === gen) this.pendingRealtimeSourceKeys.delete(k)
+    }
+  }
   private async drainRealtimeGroupSessions(
     plan: ChatSyncPlan,
     account: string,
@@ -701,14 +772,15 @@ export class ChatMessageSyncService {
     signal: AbortSignal,
   ): Promise<ChatSyncPlan> {
     if (!this.pendingRealtimeSourceKeys.size || Date.now() < this.dualTrackUnavailableUntil) return plan
-    const batchKeys = [...this.pendingRealtimeSourceKeys]
+    const claimed = new Map(this.pendingRealtimeSourceKeys)
+    const batchKeys = [...claimed.keys()]
     const touchedUids = await this.timeline.sync<string[]>({ action: 'resolve-uids', account, sourceKeys: batchKeys })
     if (!touchedUids.length) {
-      for (const k of batchKeys) this.pendingRealtimeSourceKeys.delete(k)
+      this.releaseClaimedRealtimeKeys(claimed)
       return plan
     }
     const activeUid = this.preferredConversation?.userId === session.userId ? this.preferredConversation.uid : undefined
-    let ranLegacy = false
+    let allSettled = true
     for (const uid of touchedUids) {
       if (uid === activeUid) continue
       this.assert(generation, signal)
@@ -720,13 +792,16 @@ export class ChatMessageSyncService {
       plan = res.plan
       if (res.outcome === 'unavailable') {
         plan = await this.runLegacyManifest(plan, account, session, key, generation, signal)
-        ranLegacy = true
+        allSettled = true
         break
       }
+      if (res.outcome === 'cooled-down') allSettled = false
     }
-    if (ranLegacy || touchedUids.length > 0) {
-      for (const k of batchKeys) this.pendingRealtimeSourceKeys.delete(k)
+    if (allSettled) {
+      // Only release generations that were claimed BEFORE this drain started; newer hints stay queued.
+      this.releaseClaimedRealtimeKeys(claimed)
     }
+    if (this.pendingRealtimeSourceKeys.size > 0) this.dirty = true
     return plan
   }
   private async identify(page: ChatSyncPage, session: ArkmeSessionCredentials, key: string, signal: AbortSignal): Promise<void> {
@@ -770,9 +845,10 @@ export class ChatMessageSyncService {
         const runBaselineAndPostDiff = async (currentPlan: ChatSyncPlan): Promise<ChatSyncPlan> => {
           let activePlan = currentPlan
           for (let attempt = 0; attempt < 2; attempt++) {
+            const claimedBeforeManifest = new Map(this.pendingRealtimeSourceKeys)
             activePlan = await this.runLegacyManifest(activePlan, account, session, key, generation, signal)
-            // A full account manifest covers all previously queued realtime group sourceKeys.
-            this.pendingRealtimeSourceKeys.clear()
+            // A full account manifest covers only realtime group hints claimed before the scan began.
+            this.releaseClaimedRealtimeKeys(claimedBeforeManifest)
             if (!dualTrackAvailable() || !activePlan.dualTrack?.postAnchorDiffPending) return activePlan
             const post = await this.drainAccountDiff(activePlan, account, session, key, generation, signal)
             activePlan = post.plan
@@ -817,8 +893,9 @@ export class ChatMessageSyncService {
           }
           plan = await runBaselineAndPostDiff(plan)
         } else {
+          const claimedBeforeManifest = new Map(this.pendingRealtimeSourceKeys)
           plan = await this.runLegacyManifest(plan, account, session, key, generation, signal)
-          this.pendingRealtimeSourceKeys.clear()
+          this.releaseClaimedRealtimeKeys(claimedBeforeManifest)
         }
         if (!cooledDown) {
           if (this.preferredConversation?.userId === session.userId && dualTrackAvailable()) {

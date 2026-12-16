@@ -12,6 +12,7 @@ import { ArkmeMessageContent } from './ArkmeRichContent.js'
 import { ArkmeMessageAuditStatus, ArkmeMessageReadReceiptLine } from './ArkmeMessageReadReceipt.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { arkmeChatTimelineDelta } from './chat-directory-store.js'
+import { projectCommittedChatMessage, projectCommittedChatWindow } from './unified-timeline-live-tail.js'
 import { arkmeSourceIdentityKey } from './source-identity.js'
 import { suspendArkmeVisibleReadIntent } from './read-intent-visibility.js'
 import { useChatPreviewTimeline } from './use-chat-preview-timeline.js'
@@ -55,9 +56,15 @@ export function ArkmeChatPreviewDialog({ source, onClose }: { source: ArkmeChatP
     viewport.current = arkmeConversationViewport(element)
   }, [timeline.page])
 
-  const rows = timeline.page?.unified?.events ?? timeline.page?.items.map(item => ({
+  const projectedUnified = timeline.page?.unified && delta.syncChanges?.size
+    ? projectCommittedChatWindow(timeline.page.unified, delta.syncChanges)
+    : timeline.page?.unified
+  const projectedItems = delta.syncChanges?.size
+    ? (timeline.page?.items ?? []).flatMap(item => projectCommittedChatMessage(item, delta.syncChanges!) ?? [])
+    : (timeline.page?.items ?? [])
+  const rows = projectedUnified?.events ?? projectedItems.map(item => ({
     kind: 'message' as const, eventId: item.itemUid, occurredAtMillis: item.sendAtMillis, item,
-  })) ?? []
+  }))
   const rowIds = rows.map(event => ({ id: event.kind === 'message' ? `message:${event.item.itemUid}` : event.eventId }))
   const renderedRows = rows.map((event, index) => {
           if (event.kind === 'offline-context') return <article key={event.eventId} data-arkme-conversation-row={event.eventId}><OfflineContextConnected entryRef={event.entryRef} revision={event.revision} title={event.title} source={source} /></article>

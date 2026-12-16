@@ -1549,6 +1549,7 @@ export class ArkmeChatTimelineDeltaStore {
     for (const update of updates) {
       const sourceKey = arkmeChatSourceIdentityKey(update.source)
       const previous = this.sourceSnapshots.get(sourceKey)
+      if (previous?.syncReset?.access === 'restricted' || previous?.syncReset?.access === 'recheck') continue
       const removedItemKeys = previous?.removedItemKeys ?? []
       const removedItemKeySet = new Set(removedItemKeys)
       const visibleItems = update.items.filter(item => !removedItemKeySet.has(item.timelineItemKey ?? ''))

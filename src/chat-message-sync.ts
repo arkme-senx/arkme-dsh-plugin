@@ -151,6 +151,17 @@ export type ChatSyncCommand =
   | { action: 'session-cursor'; account: string; uid: string }
   | { action: 'pending-rechecks'; account: string; limit: number }
   | {
+    action: 'resolve-recheck'
+    account: string
+    epoch: number
+    uid: string
+    scope: string
+    sourceKey: string
+    accessible: boolean
+    expectedAuthRevision: number
+    ticket: number
+  }
+  | {
     action: 'commit-session-diff'
     account: string
     epoch: number
