@@ -34,7 +34,7 @@ export function ArkmeChatPreviewDialog({ source, onClose }: { source: ArkmeChatP
   const delta = useSyncExternalStore(arkmeChatTimelineDelta.subscribe,
     () => arkmeChatTimelineDelta.getSnapshotForSource(sourceKey),
     () => arkmeChatTimelineDelta.getSnapshotForSource(sourceKey))
-  const restricted = delta.syncReset?.access === 'restricted'
+  const restricted = delta.syncReset?.access === 'restricted' || delta.syncReset?.access === 'recheck'
   const timeline = useChatPreviewTimeline(source.sourceRef, delta.revision, undefined, restricted)
   const dialog = useRef<HTMLDivElement>(null)
   const body = useRef<HTMLDivElement>(null)

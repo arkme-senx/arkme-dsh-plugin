@@ -188,6 +188,14 @@ export class ChatMessageSyncStore {
         return { restricted, pendingRecheck } satisfies ChatSyncDirectoryAccess
       } catch (error) { this.db.exec('ROLLBACK'); throw error }
     }
+    if (command.action === 'resolve-uids') {
+      if (!command.sourceKeys.length) return []
+      return this.prepare(`SELECT DISTINCT s.uid FROM json_each(?) k
+        JOIN message_sync_sessions s ON s.account=? AND s.source_key=k.value
+        WHERE s.accessible=1 LIMIT 64`)
+        .all(JSON.stringify([...new Set(command.sourceKeys.slice(0, 64))]), account)
+        .map(row => String(row.uid))
+    }
     if (command.action === 'session-cursor') {
       this.db.exec('BEGIN DEFERRED')
       try {
@@ -535,17 +543,23 @@ export class ChatMessageSyncStore {
 
     const wasRecheck = Number(ptsRow?.membership_recheck_pending ?? 0) === 1
     const restored = this.confirmAccess(scope, ticket, true)
-    const recoveredFromRestriction = wasRecheck || restored || (oldSession !== undefined && Number(oldSession.accessible) === 0)
+    const wasRestricted = oldSession !== undefined && Number(oldSession.accessible) === 0
+    const recoveredFromRestriction = wasRecheck || restored || wasRestricted
     if (recoveredFromRestriction) {
       // Match applySession recovery semantics so previously restricted work rows are re-hydrated cleanly.
       this.prepare("UPDATE message_sync_work SET stored_revision=-1,stored_version=-1,state='pending',pending=1,retry_at=0 WHERE account=? AND uid=? AND state='restricted'")
         .run(account, page.chatSessionUid)
       projections.push({ sourceKey, reset: 'accessible', changes: [] })
     }
+    // When rejoining after restriction, reset legacy membership_version (JoinAt) to -1 so the next
+    // authoritative bodies/manifest response adopts the new JoinAt instead of falsely revoking access.
     this.prepare(`INSERT INTO message_sync_sessions(account,uid,scope,source_key,kind,membership,position,accessible)
       VALUES (?,?,?,?,?,-1,?,1)
-      ON CONFLICT(account,uid) DO UPDATE SET kind=CASE WHEN excluded.kind>0 THEN excluded.kind ELSE kind END,accessible=1`)
-      .run(account, page.chatSessionUid, scope, sourceKey, page.sessionKind, defaultPosition)
+      ON CONFLICT(account,uid) DO UPDATE SET
+        kind=CASE WHEN excluded.kind>0 THEN excluded.kind ELSE kind END,
+        membership=CASE WHEN ? THEN -1 ELSE membership END,
+        accessible=1`)
+      .run(account, page.chatSessionUid, scope, sourceKey, page.sessionKind, defaultPosition, wasRestricted ? 1 : 0)
 
     const cycle = Number(accountRow.cycle)
     let enqueuedCount = 0
@@ -605,8 +619,11 @@ export class ChatMessageSyncStore {
     const wasRestricted = oldSession !== undefined && Number(oldSession.accessible) === 0
     this.prepare(`INSERT INTO message_sync_sessions(account,uid,scope,source_key,kind,membership,position,accessible)
       VALUES (?,?,?,?,?,-1,?,1)
-      ON CONFLICT(account,uid) DO UPDATE SET kind=CASE WHEN excluded.kind>0 THEN excluded.kind ELSE kind END,accessible=1`)
-      .run(account, uid, scope, sourceKey, sessionKind, defaultPosition)
+      ON CONFLICT(account,uid) DO UPDATE SET
+        kind=CASE WHEN excluded.kind>0 THEN excluded.kind ELSE kind END,
+        membership=CASE WHEN ? THEN -1 ELSE membership END,
+        accessible=1`)
+      .run(account, uid, scope, sourceKey, sessionKind, defaultPosition, wasRestricted ? 1 : 0)
     this.prepare(`INSERT INTO message_sync_session_pts(account,uid,scope,source_key,session_pts,session_pts_ready,membership_revision,membership_recheck_pending)
       VALUES (?,?,?,?,?,1,?,0)
       ON CONFLICT(account,uid) DO UPDATE SET
@@ -669,7 +686,9 @@ export class ChatMessageSyncStore {
       const eventId = work.eventId!, itemKey = work.itemKey!
       if (!eventId || !itemKey) throw new Error('message-sync-identity-missing')
       const exists = this.prepare("SELECT version,ticket,json_extract(payload,'$.contentStatus') AS content_status, json_extract(payload,'$.item.messageActionsV2') AS message_actions_v2 FROM contents WHERE scope=? AND event_id=?").get(scope, eventId)
-      const unread = (command.action === 'commit' && old && Number(old.stored_version) >= 0 ? old.unread === 1 : work.unread) && work.sequence > readThrough
+      // Always honor server-computed unread status merged with known read ACK watermarks so
+      // previously hydrated messages do not remain pinned as unread indefinitely.
+      const unread = work.unread && work.sequence > readThrough
       if (!unread && !old && !exists) {
         // A browser can still be displaying a realtime body that never reached SQLite.
         if (terminal) projection.changes.push({ itemKey, revision: work.revision, version: work.version })
@@ -697,8 +716,9 @@ export class ChatMessageSyncStore {
           if (unread && work.unread && work.sequence > (latestUnread?.sequence ?? 0)) {
             latestUnread = { uid: session.uid, sourceKey, sequence: work.sequence, item }
           }
-          // Newly downloaded tails already use the committed-body wakeup.
-          if (exists || Number(old?.stored_revision ?? -1) >= 0) {
+          // Newly downloaded tails already use the committed-body wakeup; also publish restored
+          // dual-track bodies (`old.state === 'pending'`) so browsers clear any deletion tombstone.
+          if (exists || Number(old?.stored_revision ?? -1) >= 0 || old?.state === 'pending') {
             projection.changes.push({ itemKey, revision: work.revision, version: work.version, item })
           }
         }

@@ -129,6 +129,7 @@ export type ChatSyncCommand =
   | { action: 'status'; account: string }
   | { action: 'restricted-sources'; account: string; sourceKeys: readonly string[] }
   | { action: 'directory-access'; account: string; sourceKeys: readonly string[] }
+  | { action: 'resolve-uids'; account: string; sourceKeys: readonly string[] }
   | { action: 'ack'; account: string; sourceKey: string; through: number }
   | { action: 'manifest' | 'commit'; account: string; epoch: number; expectedCheckpoint: string; page: Omit<ChatSyncPage, 'bodies'>; ticket: number; now: number; scoped?: boolean }
   | { action: 'freeze' | 'finish'; account: string; epoch: number }

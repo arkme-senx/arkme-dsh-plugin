@@ -239,7 +239,7 @@ function mergeSourceProjection(
   )
   let merged: ArkmeSourceItem = stale
     ? (() => {
-        if (existing.previewClearedUnverified === true) {
+        if (existing.previewClearedUnverified === true || source.previewClearedUnverified === true) {
           return stripUnverifiedClearedChatPreview({
             ...sourceWithMetadata,
             activeAtMillis: existing.activeAtMillis,
@@ -1454,7 +1454,9 @@ export class ArkmeChatTimelineDeltaStore {
       const next = new Map(reset ? undefined : previous.syncChanges)
       for (const change of changes) {
         const old = next.get(change.itemKey)
-        if (old && old.revision > change.revision) continue
+        // Personal-deletion tombstones (`!change.item`) must unconditionally supersede older body projections;
+        // restored hydrated bodies (`change.item`) supersede a zero-revision personal-deletion tombstone.
+        if (old && change.item && !(old.revision === 0 && !old.item) && old.revision > change.revision) continue
         next.delete(change.itemKey)
         next.set(change.itemKey, change)
       }
@@ -1477,7 +1479,7 @@ export class ArkmeChatTimelineDeltaStore {
       this.sourceSnapshots.delete(sourceKey)
       this.sourceSnapshots.set(sourceKey, {
         ...previous, syncChanges: next, syncChangeBytes: bytes,
-        ...(overflow ? { revision: previous.revision + 1, invalidationRevision: previous.invalidationRevision + 1 } : {}),
+        ...(overflow || reset ? { revision: previous.revision + 1, invalidationRevision: previous.invalidationRevision + 1 } : {}),
         ...(reset ? { syncReset: { access: reset }, items: [], removedItemKeys: [] } : {}),
       })
       if (reset) this.changeCursorsBySource.delete(sourceKey)

@@ -17,6 +17,7 @@ import {
 import { UnifiedTimelineCache } from '../src/unified-timeline-cache.js'
 import { ChatMessageSyncService } from '../src/services/chat-message-sync-service.js'
 import { ConversationDirectoryService } from '../src/services/conversation-directory-service.js'
+import { ArkmeChatTimelineDeltaStore } from '../src/client/chat-directory-store.js'
 import { ArkmePluginError, ServiceRuntime } from '../src/services/service.js'
 import type { ArkmeSourceItem, ArkmeSourceList } from '../src/types.js'
 
@@ -708,6 +709,154 @@ describe('P2.2 dual-track sync store and service', () => {
     } finally {
       cache.close()
       rmSync(path, { force: true, recursive: true })
+    }
+  })
+
+  it('supersedes positive-revision body projections with personal-deletion tombstones, restores them on re-hydration, and bumps revision on recheck', () => {
+    const store = new ArkmeChatTimelineDeltaStore()
+    const bodyV1 = { timelineItemKey: 'key:1', itemUid: '1', recordVersion: 1, sequence: 1, sendAtMillis: 1000, textContent: 'hello' } as never
+    const bodyV2 = { timelineItemKey: 'key:1', itemUid: '1', recordVersion: 2, sequence: 1, sendAtMillis: 1000, textContent: 'restored' } as never
+    store.applySyncProjections([{ sourceKey: 'source:dm', changes: [{ itemKey: 'key:1', revision: 5, version: 1, item: bodyV1 }] }])
+    expect(store.getSnapshotForSource('source:dm').syncChanges?.get('key:1')?.item).toBe(bodyV1)
+    // Personal deletion tombstone (revision=0, item=undefined) must overwrite revision=5 body.
+    store.applySyncProjections([{ sourceKey: 'source:dm', changes: [{ itemKey: 'key:1', revision: 0, version: 0 }] }])
+    expect(store.getSnapshotForSource('source:dm').syncChanges?.get('key:1')?.item).toBeUndefined()
+    // Restored body (revision=1, item=bodyV2) must overwrite the revision=0 tombstone.
+    store.applySyncProjections([{ sourceKey: 'source:dm', changes: [{ itemKey: 'key:1', revision: 1, version: 2, item: bodyV2 }] }])
+    expect(store.getSnapshotForSource('source:dm').syncChanges?.get('key:1')?.item).toBe(bodyV2)
+    // Recheck reset must bump revision so open preview dialogs invalidate immediately.
+    const revBefore = store.getSnapshotForSource('source:dm').revision
+    store.applySyncProjections([{ sourceKey: 'source:dm', reset: 'recheck', changes: [] }])
+    const snap = store.getSnapshotForSource('source:dm')
+    expect(snap.syncReset?.access).toBe('recheck')
+    expect(snap.revision).toBeGreaterThan(revBefore)
+  })
+
+  it('allows rejoin after restriction with a new JoinAt membership_version without false revocation on bodies commit', async () => {
+    let phase: 'revoked' | 'rejoined' = 'revoked'
+    const post = vi.fn(async (route: string, data: Record<string, unknown>) => {
+      if (route === CHAT_MESSAGE_SYNC_ACCOUNT_DIFF_ROUTE) {
+        if (data.after_account_pts === 0 && data.limit === 1) {
+          return { head_account_pts: 5, next_account_pts: 5, has_more: false, reset_required: false, changes: [] }
+        }
+        return {
+          head_account_pts: phase === 'revoked' ? 6 : 7,
+          next_account_pts: phase === 'revoked' ? 6 : 7,
+          has_more: false,
+          reset_required: false,
+          changes: [{ pts: phase === 'revoked' ? 6 : 7, op_type: 'membership_change', chat_session_uid: 'chat', event_id: `acct:${phase}` }],
+        }
+      }
+      if (route === CHAT_MESSAGE_SYNC_SESSION_DIFF_ROUTE) {
+        if (phase === 'revoked') {
+          return { chat_session_uid: 'chat', session_kind: 2, accessible: false, membership_revision: 0, head_session_pts: 0, next_session_pts: 0, has_more: false, reset_required: false, changes: [] }
+        }
+        return {
+          chat_session_uid: 'chat',
+          session_kind: 2,
+          accessible: true,
+          membership_revision: 9,
+          head_session_pts: 10,
+          next_session_pts: 10,
+          has_more: false,
+          reset_required: false,
+          changes: [{ cursor: 10, rel_uid: '1', seq: 1, revision: 1 }],
+        }
+      }
+      if (data.mode === 'unread_manifest') {
+        return { manifest_only: true, checkpoint: 'cp1', has_more: false, retry: false, sessions: phase === 'rejoined' ? [] : [{ ...head, session_kind: 2, membership_version: 2, manifest: [row(1)] }] }
+      }
+      // After rejoin, backend returns a newer JoinAt membership_version (999) on bodies.
+      return {
+        manifest_only: false,
+        checkpoint: 'cp1',
+        has_more: false,
+        retry: false,
+        sessions: [{
+          ...head,
+          session_kind: 2,
+          membership_version: phase === 'rejoined' ? 999 : 2,
+          position: { cursor: 500, membership_version: phase === 'rejoined' ? 999 : 2, initialized: true },
+          items: [{ ...row(1), relation: { rel_uid: '1', seq: 1 }, record: {} }],
+        }],
+      }
+    })
+    const s = setup(post)
+    try {
+      s.service.start()
+      await vi.waitFor(() => expect(s.projections.some(p => p.sourceKey === 'source:chat' && p.reset === 'restricted')).toBe(true), { timeout: 8000 })
+      await vi.waitFor(() => expect(s.updates.at(-1)).toMatchObject({ phase: 'idle', pending: 0 }), { timeout: 8000 })
+      phase = 'rejoined'
+      await s.service.retry()
+      await vi.waitFor(() => expect(s.projections.some(p => p.sourceKey === 'source:chat' && p.reset === 'accessible')).toBe(true), { timeout: 8000 })
+      await vi.waitFor(() => {
+        const local = s.cache.sync({ action: 'read', scope: JSON.stringify(['test', 1, 'chat']), limit: 10 }) as { events: unknown[] } | undefined
+        expect(local?.events).toHaveLength(1)
+      }, { timeout: 8000 })
+    } finally {
+      s.close()
+    }
+  })
+
+  it('commits session anchor cleanly when production baseline rebuild writes a new scope fence on membership reset, and does not latch cooldown after a transient rebuild failure', async () => {
+    let failRebuildOnce = true
+    let rebuildCalls = 0
+    const post = vi.fn(async (route: string, data: Record<string, unknown>) => {
+      if (route === CHAT_MESSAGE_SYNC_ACCOUNT_DIFF_ROUTE) {
+        return { head_account_pts: 1, next_account_pts: 1, has_more: false, reset_required: false, changes: [] }
+      }
+      if (route === CHAT_MESSAGE_SYNC_SESSION_DIFF_ROUTE) {
+        return {
+          chat_session_uid: 'chat',
+          session_kind: 2,
+          accessible: true,
+          membership_revision: 7,
+          head_session_pts: 66,
+          next_session_pts: 66,
+          has_more: false,
+          reset_required: true,
+          changes: [],
+        }
+      }
+      if (route === '/api/v1/chat/sync/session') {
+        rebuildCalls++
+        if (failRebuildOnce) {
+          failRebuildOnce = false
+          throw new ArkmePluginError('arkme-network-error', 'transient', true, 503)
+        }
+        // Return a newer membership_version (88) so applySession writes a new scopes.fence during rebuild.
+        return {
+          manifest_only: true,
+          checkpoint: 'cp1',
+          has_more: false,
+          retry: false,
+          sessions: [{ ...head, session_kind: 2, membership_version: 88, position: { cursor: 500, membership_version: 88, initialized: true }, manifest: [row(1)] }],
+        }
+      }
+      if (data.mode === 'unread_manifest') {
+        return { manifest_only: true, checkpoint: 'cp1', has_more: false, retry: false, sessions: [{ ...head, session_kind: 2, membership_version: 2, manifest: [] }] }
+      }
+      return {
+        manifest_only: false,
+        checkpoint: 'cp1',
+        has_more: false,
+        retry: false,
+        sessions: [{ ...head, session_kind: 2, membership_version: 88, position: { cursor: 500, membership_version: 88, initialized: true }, items: [{ ...row(1), relation: { rel_uid: '1', seq: 1 }, record: {} }] }],
+      }
+    })
+    const s = setup(post)
+    try {
+      s.service.preferConversation(1, 'chat', true)
+      s.service.start()
+      await vi.waitFor(() => expect(rebuildCalls).toBe(1), { timeout: 8000 })
+      // Retry after transient rebuild failure must succeed without being latched by cooldown or self-fenced.
+      await s.service.retry()
+      await vi.waitFor(() => {
+        const cursor = s.cache.sync({ action: 'session-cursor', account: 'test:1', uid: 'chat' }) as ChatSyncSessionDualTrackCursor
+        expect(cursor).toMatchObject({ sessionPts: 66, ready: true, membershipRevision: 7 })
+      }, { timeout: 8000 })
+    } finally {
+      s.close()
     }
   })
 })

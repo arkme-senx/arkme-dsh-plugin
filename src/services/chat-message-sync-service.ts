@@ -58,6 +58,7 @@ export class ChatMessageSyncService {
   private accountDiffConsecutiveResets = 0
   private accountDiffResetCooldownUntil = 0
   private readonly sessionDiffResets = new Map<string, { consecutive: number; cooldownUntil: number }>()
+  private readonly pendingRealtimeSourceKeys = new Set<string>()
   private readonly restrictedSources = new Set<string>()
   private readonly unsubscribe?: () => void
   constructor(private readonly runtime: ServiceRuntime, private readonly timeline: UnifiedChatTimelineService,
@@ -99,7 +100,7 @@ export class ChatMessageSyncService {
     this.preferredConversation = undefined; this.activeConversationAtTail = true; this.pendingSessionDiffOnTail = false
     this.scopedSyncUnavailable = false; this.dualTrackUnavailableUntil = 0; this.sessionDiffUnavailableUntil = 0
     this.accountDiffConsecutiveResets = 0; this.accountDiffResetCooldownUntil = 0
-    this.sessionDiffResets.clear(); this.restrictedSources.clear()
+    this.sessionDiffResets.clear(); this.pendingRealtimeSourceKeys.clear(); this.restrictedSources.clear()
     if (this.progress.accountKey) this.update(idle())
     else this.progress = idle()
   }
@@ -114,7 +115,25 @@ export class ChatMessageSyncService {
       if (!event.resumed) this.wake(0)
     }
     // One trailing account check per bounded burst, never one request per message.
-    else if (event.type === 'sessions-delta' || event.type === 'timeline-changed' || event.type === 'members-invalidated') this.wake(5000, 'realtime')
+    else if (event.type === 'sessions-delta' || event.type === 'timeline-changed' || event.type === 'members-invalidated') {
+      const keys = event.type === 'sessions-delta'
+        ? event.updates.map(u => u.sourceKey ?? u.source.sourceKey).filter((k): k is string => Boolean(k))
+        : event.sourceKey ? [event.sourceKey] : []
+      let overflow = false
+      for (const k of keys) {
+        if (this.pendingRealtimeSourceKeys.size >= 64 && !this.pendingRealtimeSourceKeys.has(k)) {
+          overflow = true
+          break
+        }
+        this.pendingRealtimeSourceKeys.add(k)
+      }
+      if (overflow) {
+        this.pendingRealtimeSourceKeys.clear()
+        this.wake(5000, 'catchup')
+      } else {
+        this.wake(5000, 'realtime')
+      }
+    }
   }
   preferConversation(userId: number, uid?: string, atTail = true): void {
     const previousUid = this.preferredConversation?.uid
@@ -335,6 +354,10 @@ export class ChatMessageSyncService {
       this.scheduleRetry(Math.max(200, this.accountDiffResetCooldownUntil - now))
       return { plan, needsRebuild: false, cooledDown: true, fellBackToLegacy: false }
     }
+    if (this.accountDiffResetCooldownUntil > 0) {
+      this.accountDiffResetCooldownUntil = 0
+      this.accountDiffConsecutiveResets = 0
+    }
     for (let pages = 0; pages < MAX_DIFF_PAGES; pages++) {
       this.assert(generation, signal)
       const dt = plan.dualTrack
@@ -417,14 +440,22 @@ export class ChatMessageSyncService {
     key: string,
     generation: number,
     signal: AbortSignal,
-  ): Promise<{ plan: ChatSyncPlan; rebuilt: boolean }> {
+  ): Promise<{ plan: ChatSyncPlan; rebuilt: boolean; lastTicket?: number }> {
     if (this.onSessionBaselineRebuild) {
       await this.onSessionBaselineRebuild(session.userId, uid, signal)
       this.assert(generation, signal)
       return { plan, rebuilt: true }
     }
     if (this.scopedSyncUnavailable) return { plan, rebuilt: false }
-    let ranges: Record<string, unknown> = plan.checkpoint ? {} : await this.timeline.sync({ action: 'ranges', account, epoch: plan.epoch })
+    const pickRanges = (raw: { resume?: Record<string, unknown>; cached?: Record<string, unknown> }, hasCheckpoint: boolean): Record<string, unknown> => {
+      const targetCached = raw.cached && uid in raw.cached ? { [uid]: raw.cached[uid] } : undefined
+      if (hasCheckpoint) return targetCached ? { cached: targetCached } : {}
+      return { ...(raw.resume ? { resume: raw.resume } : {}), ...(targetCached ? { cached: targetCached } : {}) }
+    }
+    let ranges: Record<string, unknown> = plan.checkpoint
+      ? {}
+      : pickRanges(await this.timeline.sync<{ resume?: Record<string, unknown>; cached?: Record<string, unknown> }>({ action: 'ranges', account, epoch: plan.epoch }), false)
+    let lastTicket: number | undefined
     for (let pages = 0; pages < 100; pages++) {
       this.assert(generation, signal)
       const ticket = await this.timeline.syncTicket()
@@ -462,13 +493,16 @@ export class ChatMessageSyncService {
         scoped: true,
       })
       this.assert(generation, signal)
+      lastTicket = ticket
       if (plan.projections?.length) await this.update(plan.progress, undefined, plan.projections)
       if (needsCache) {
-        ranges = await this.timeline.sync({ action: 'ranges', account, epoch: plan.epoch })
+        const nextRanges = await this.timeline.sync<{ resume?: Record<string, unknown>; cached?: Record<string, unknown> }>({ action: 'ranges', account, epoch: plan.epoch })
+        // Server rejects non-empty checkpoint paired with non-empty resume; keep only target session cached ranges.
+        ranges = pickRanges(nextRanges, Boolean(plan.checkpoint))
         continue
       }
       if (page.retry) throw new Error('message-sync-upstream-pending')
-      if (!page.hasMore) return { plan, rebuilt: true }
+      if (!page.hasMore) return { plan, rebuilt: true, lastTicket }
       ranges = 'cached' in ranges ? { cached: ranges.cached } : {}
     }
     throw new Error('message-sync-capacity')
@@ -488,6 +522,10 @@ export class ChatMessageSyncService {
     if (resetState && Date.now() < resetState.cooldownUntil) {
       this.scheduleRetry(Math.max(200, resetState.cooldownUntil - Date.now()))
       return plan
+    }
+    if (resetState && resetState.cooldownUntil > 0) {
+      // Cooldown expired: allow a fresh rebuild attempt instead of staying latched forever.
+      this.sessionDiffResets.delete(uid)
     }
     const scope = JSON.stringify([this.runtime.config.environment, session.userId, uid])
     const sourceKey = await this.source.chatDirectorySourceKey(session.userId, uid)
@@ -511,13 +549,12 @@ export class ChatMessageSyncService {
       }
       this.assert(generation, signal)
       if (page.resetRequired && page.accessible) {
-        const nextCount = (this.sessionDiffResets.get(uid)?.consecutive ?? 0) + 1
-        if (nextCount >= 2) {
-          this.sessionDiffResets.set(uid, { consecutive: nextCount, cooldownUntil: Date.now() + RESET_COOLDOWN_MS })
+        const prevConsecutive = this.sessionDiffResets.get(uid)?.consecutive ?? 0
+        if (prevConsecutive >= 1) {
+          this.sessionDiffResets.set(uid, { consecutive: prevConsecutive + 1, cooldownUntil: Date.now() + RESET_COOLDOWN_MS })
           this.scheduleRetry(RESET_COOLDOWN_MS)
           return plan
         }
-        this.sessionDiffResets.set(uid, { consecutive: nextCount, cooldownUntil: 0 })
         const rebuild = await this.rebuildSessionBaseline(uid, plan, account, session, key, generation, signal)
         plan = rebuild.plan
         if (!rebuild.rebuilt) {
@@ -525,6 +562,9 @@ export class ChatMessageSyncService {
           plan = await this.runLegacyManifest(plan, account, session, key, generation, signal)
           return plan
         }
+        // Use the rebuild's final pre-request write ticket so self-written fences from the rebuild do not reject
+        // this anchor, while any newer external foreground revocation after the rebuild still fences it out.
+        const anchorTicket = rebuild.lastTicket ?? ticket
         plan = await this.timeline.sync<ChatSyncPlan>({
           action: 'commit-session-anchor',
           account,
@@ -539,9 +579,11 @@ export class ChatMessageSyncService {
           expectedMembershipRevision: cursor.membershipRevision,
           expectedAuthRevision: cursor.authRevision,
           clearRecheck: cursor.membershipRecheckPending,
-          ticket,
+          ticket: anchorTicket,
         })
         this.assert(generation, signal)
+        // Record consecutive reset only after rebuild + anchor commit succeeded.
+        this.sessionDiffResets.set(uid, { consecutive: prevConsecutive + 1, cooldownUntil: 0 })
         if (plan.projections?.length) await this.update(plan.progress, undefined, plan.projections)
         return plan
       }
@@ -597,6 +639,7 @@ export class ChatMessageSyncService {
         return await this.runLegacyManifest(plan, account, session, key, generation, signal)
       }
       let progressed = false
+      let sawStale = false
       for (const item of pending) {
         this.assert(generation, signal)
         if (Date.now() < this.sessionDiffUnavailableUntil) {
@@ -607,11 +650,22 @@ export class ChatMessageSyncService {
           progressed = true
         } catch (error) {
           this.assert(generation, signal)
-          if (error instanceof Error && error.message === 'message-sync-stale') continue
+          if (error instanceof Error && error.message === 'message-sync-stale') {
+            sawStale = true
+            continue
+          }
           throw error
         }
       }
-      if (!progressed || pending.length < MAX_RECHECK_SESSIONS_PER_DRAIN) return plan
+      if (sawStale && !progressed) {
+        // Bounded short retry so a foreground fence collision never leaves membership_recheck_pending stranded.
+        this.scheduleRetry(1000)
+        return plan
+      }
+      if (!progressed || pending.length < MAX_RECHECK_SESSIONS_PER_DRAIN) {
+        if (sawStale) this.scheduleRetry(1000)
+        return plan
+      }
     }
     // More recheck batches remain beyond the bounded per-run budget; schedule immediate continuation.
     this.dirty = true
@@ -655,6 +709,23 @@ export class ChatMessageSyncService {
       const dualTrackAvailable = () => Date.now() >= this.dualTrackUnavailableUntil
       let cooledDown = false
       if (plan.progress.phase === 'discovering') {
+        const realtimeSourceKeys = [...this.pendingRealtimeSourceKeys]
+        this.pendingRealtimeSourceKeys.clear()
+        const runBaselineAndPostDiff = async (currentPlan: ChatSyncPlan): Promise<ChatSyncPlan> => {
+          let activePlan = currentPlan
+          for (let attempt = 0; attempt < 2; attempt++) {
+            activePlan = await this.runLegacyManifest(activePlan, account, session, key, generation, signal)
+            if (!dualTrackAvailable() || !activePlan.dualTrack?.postAnchorDiffPending) return activePlan
+            const post = await this.drainAccountDiff(activePlan, account, session, key, generation, signal)
+            activePlan = post.plan
+            cooledDown = post.cooledDown
+            if (cooledDown || !post.needsRebuild) return activePlan
+          }
+          // Bounded rebuild cap reached while still requesting rebuild; keep discovering=1 and retry after cooldown.
+          cooledDown = true
+          this.scheduleRetry(RESET_COOLDOWN_MS)
+          return activePlan
+        }
         if (dualTrackAvailable() && plan.dualTrack?.accountPtsReady && plan.dualTrack.pendingAccountPtsAnchor < 0) {
           const outcome = await this.drainAccountDiff(plan, account, session, key, generation, signal)
           plan = outcome.plan
@@ -662,12 +733,7 @@ export class ChatMessageSyncService {
           // Startup and non-resumed reconnects (`catchup`) still perform bounded incremental manifest catch-up
           // so non-active group chats (excluded from account_pts by backend contract) recover missed messages.
           if (!cooledDown && (outcome.fellBackToLegacy || outcome.needsRebuild || this.trigger === 'catchup')) {
-            plan = await this.runLegacyManifest(plan, account, session, key, generation, signal)
-            if (dualTrackAvailable() && plan.dualTrack?.postAnchorDiffPending) {
-              const post = await this.drainAccountDiff(plan, account, session, key, generation, signal)
-              plan = post.plan
-              cooledDown = post.cooledDown
-            }
+            plan = await runBaselineAndPostDiff(plan)
           }
         } else if (dualTrackAvailable()) {
           if ((plan.dualTrack?.pendingAccountPtsAnchor ?? -1) < 0) {
@@ -691,12 +757,7 @@ export class ChatMessageSyncService {
               }
             }
           }
-          plan = await this.runLegacyManifest(plan, account, session, key, generation, signal)
-          if (dualTrackAvailable() && plan.dualTrack?.postAnchorDiffPending) {
-            const post = await this.drainAccountDiff(plan, account, session, key, generation, signal)
-            plan = post.plan
-            cooledDown = post.cooledDown
-          }
+          plan = await runBaselineAndPostDiff(plan)
         } else {
           plan = await this.runLegacyManifest(plan, account, session, key, generation, signal)
         }
@@ -715,6 +776,26 @@ export class ChatMessageSyncService {
                 signal,
                 'interactive-read',
               )
+            }
+          }
+          // Persist bodies for non-active group chats touched by realtime / resumed-reconnect hints.
+          if (realtimeSourceKeys.length && this.trigger === 'realtime' && dualTrackAvailable()) {
+            const touchedUids = await this.timeline.sync<string[]>({ action: 'resolve-uids', account, sourceKeys: realtimeSourceKeys })
+            const activeUid = this.preferredConversation?.userId === session.userId ? this.preferredConversation.uid : undefined
+            for (const uid of touchedUids) {
+              if (uid === activeUid) continue
+              this.assert(generation, signal)
+              if (Date.now() < this.sessionDiffUnavailableUntil) {
+                plan = await this.runLegacyManifest(plan, account, session, key, generation, signal)
+                break
+              }
+              try {
+                plan = await this.syncSessionDiffInternal(uid, plan, account, session, key, generation, signal, 'background-read')
+              } catch (error) {
+                this.assert(generation, signal)
+                if (error instanceof Error && error.message === 'message-sync-stale') continue
+                throw error
+              }
             }
           }
           plan = await this.timeline.sync<ChatSyncPlan>({ action: 'freeze', account, epoch: plan.epoch })
