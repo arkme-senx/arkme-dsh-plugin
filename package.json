@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.122",
+  "version": "3.0.123",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.122 更新",
-      "summary": "release(team): 发布桌面端团队通道稳定性与群主标签修复 (#1671)",
-      "publishedAt": "2026-12-16T04:53:52.932Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.122"
+      "title": "Arkme 插件 3.0.123 更新",
+      "summary": "release: durable L1+L2 SWR cache & top-3 prewarm for team workspace (#1675)",
+      "publishedAt": "2026-12-16T08:42:32.036Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.123"
     },
     "localHistory": {
       "version": 1
