@@ -451,4 +451,203 @@ describe('ArkmeSurface member-profile compensation retry budget (R5-003)', () =>
     // Now the coalesced refresh burns 1/2 on dispatch, so a timeout still triggers the 2nd retry and stops cleanly at 2!
     expect(refreshCalls).toBe(2)
   })
+
+  it('does not burn member-profile budget when the client goes offline before the scheduled timer fires (R7-003)', async () => {
+    const olderObservers: IntersectionObserverCallback[] = []
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        if (options?.rootMargin === '1200px 0px 0px') olderObservers.push(callback)
+      }
+      observe() {}
+      disconnect() {}
+    })
+    let isOnline = true
+    vi.stubGlobal('navigator', { get onLine() { return isOnline } })
+
+    arkmeUi.showConversationTarget(group, 'msg-50', 1_700_000_050_000, 7)
+
+    let refreshCalls = 0
+    const pendingJoin = makeJoinEvent('join-r7-003-offline', '群成员')
+    state.callArkme.mockImplementation(async (operation: string, params?: any) => {
+      if (operation === 'user.profile' || operation === 'user.profile.refresh') return { profile: null, cachedAtMillis: 1, revision: 1 }
+      if (operation === 'files.send.tasks') return []
+      if (operation === 'source.interwoven-moments') return { state: 'disabled', moments: [], preparedAtMillis: 1 }
+      if (operation === 'source.members') return { source: group, items: [], total: 0, activeCount: 0 }
+      if (operation === 'source.timeline-around') {
+        return makePage(group, [makeMessage(50)], {
+          stale: false,
+          olderHasMore: true,
+          olderCursor: 'cur-older-offline',
+          newerHasMore: true,
+          newerCursor: 'cur-newer-offline',
+          windowToken: 'tok-around-offline',
+        })
+      }
+      if (operation === 'source.timeline' && params?.cursor?.unified?.mode === 'older') {
+        return makePage(group, [makeMessage(49)], {
+          extraEvents: [pendingJoin],
+          memberProfilesPending: true,
+          stale: true,
+          olderHasMore: false,
+          windowToken: 'tok-older-offline',
+        })
+      }
+      if (operation === 'source.timeline' && params?.cursor?.unified?.mode === 'refresh') {
+        refreshCalls += 1
+        return makePage(group, [makeMessage(49), makeMessage(50)], {
+          extraEvents: [pendingJoin],
+          memberProfilesPending: true,
+          stale: true,
+          olderHasMore: false,
+          newerHasMore: true,
+          newerCursor: 'cur-newer-offline',
+          windowToken: 'tok-around-offline',
+        })
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    await act(async () => {
+      renderer = mountSurface()
+      await new Promise(resolve => setTimeout(resolve, 60))
+    })
+
+    // Trigger older page with memberProfilesPending=true -> queues 250ms member-profile timer.
+    expect(olderObservers.length).toBeGreaterThanOrEqual(1)
+    await act(async () => {
+      olderObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
+      await new Promise(resolve => setTimeout(resolve, 40))
+    })
+
+    // Client goes offline BEFORE the 250ms timer fires -> early offline return MUST NOT dispatch or burn a retry slot!
+    isOnline = false
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 350))
+    })
+    expect(refreshCalls).toBe(0)
+
+    // Client comes back online -> online recovery refresh (#1, reason='other', budget still 0/2) times out,
+    // followed by the full 2 member-profile retries (#2 and #3), stopping cleanly at 3!
+    isOnline = true
+    await act(async () => {
+      window.dispatchEvent(new Event('online'))
+      await new Promise(resolve => setTimeout(resolve, 1100))
+    })
+    expect(refreshCalls).toBe(3)
+  })
+
+  it('keeps ordinary reconcile priority when one side queues reconcile retry before the other side registers member-profile compensation (R7-003)', async () => {
+    const olderObservers: IntersectionObserverCallback[] = []
+    const newerObservers: IntersectionObserverCallback[] = []
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        if (options?.rootMargin === '1200px 0px 0px') olderObservers.push(callback)
+        if (options?.rootMargin === '0px 0px 1200px') newerObservers.push(callback)
+      }
+      observe() {}
+      disconnect() {}
+    })
+
+    arkmeUi.showConversationTarget(group, 'msg-50', 1_700_000_050_000, 7)
+
+    const olderGate = Promise.withResolvers<ReturnType<typeof makePage>>()
+    const newerGate = Promise.withResolvers<ReturnType<typeof makePage>>()
+    let refreshCalls = 0
+    const pendingJoin = makeJoinEvent('join-r7-003-order', '群成员')
+
+    state.callArkme.mockImplementation(async (operation: string, params?: any) => {
+      if (operation === 'user.profile' || operation === 'user.profile.refresh') return { profile: null, cachedAtMillis: 1, revision: 1 }
+      if (operation === 'files.send.tasks') return []
+      if (operation === 'source.interwoven-moments') return { state: 'disabled', moments: [], preparedAtMillis: 1 }
+      if (operation === 'source.members') return { source: group, items: [], total: 0, activeCount: 0 }
+      if (operation === 'source.timeline-around') {
+        return makePage(group, [makeMessage(50)], {
+          stale: false,
+          olderHasMore: true,
+          olderCursor: 'cur-older-order',
+          newerHasMore: true,
+          newerCursor: 'cur-newer-order',
+          windowToken: 'tok-around-order',
+        })
+      }
+      if (operation === 'source.timeline' && params?.cursor?.unified?.mode === 'older') {
+        return await olderGate.promise
+      }
+      if (operation === 'source.timeline' && params?.cursor?.unified?.mode === 'newer') {
+        return await newerGate.promise
+      }
+      if (operation === 'source.timeline' && params?.cursor?.unified?.mode === 'refresh') {
+        refreshCalls += 1
+        // Refresh #1: coalesced ordinary catchup queued by older (newer's concurrent member-profile MUST keep reason='other', budget 0/2)
+        // Refresh #2: interwoven debounce refresh (budget 0/2)
+        // Refresh #3: normal reconcile retry #1 (budget 0/2)
+        // Refresh #4: normal reconcile retry #2 (budget 0/2)
+        // Refresh #5: member-profile retry #1 (budget 1/2) -> still times out
+        // Refresh #6: member-profile retry #2 (budget 2/2) -> hydrates real display name '赵六'!
+        const hydrated = refreshCalls >= 6
+        return makePage(group, [makeMessage(49), makeMessage(50), makeMessage(51)], {
+          extraEvents: [hydrated ? makeJoinEvent('join-r7-003-order', '赵六') : pendingJoin],
+          memberProfilesPending: !hydrated,
+          teamMembershipStatus: hydrated ? 'ready' : 'gap',
+          stale: !hydrated,
+          olderHasMore: false,
+          newerHasMore: true,
+          newerCursor: 'cur-newer-order-2',
+          windowToken: 'tok-around-order',
+        })
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    await act(async () => {
+      renderer = mountSurface()
+      await new Promise(resolve => setTimeout(resolve, 60))
+    })
+
+    expect(olderObservers.length).toBeGreaterThanOrEqual(1)
+    expect(newerObservers.length).toBeGreaterThanOrEqual(1)
+
+    // 1. Start older first (before interwoven invalidation so older sees needsPostReadCatchup=true).
+    await act(async () => {
+      olderObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+
+    // 2. Emit an interwoven invalidation (not yet debounced/scheduled), THEN start newer so newer has
+    // interwovenStart === latestInterwoven (needsPostReadCatchup=false & shouldRetryAfterPaging=false)
+    // and therefore enters `requestMemberProfile` when it finishes!
+    await act(async () => {
+      arkmeInterwovenInvalidation.invalidate(group.sourceKey!, undefined, false, 'team-group-event')
+      newerObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+
+    // 3. older resolves FIRST -> queues ordinary catchup refresh (`other`),
+    // then newer resolves SECOND -> calls `requestMemberProfile` on the SAME pending timer!
+    await act(async () => {
+      olderGate.resolve(makePage(group, [makeMessage(49)], {
+        stale: false,
+        olderHasMore: false,
+        windowToken: 'tok-older-order',
+      }))
+      await new Promise(resolve => setTimeout(resolve, 20))
+      newerGate.resolve(makePage(group, [makeMessage(51)], {
+        extraEvents: [pendingJoin],
+        memberProfilesPending: true,
+        stale: true,
+        newerHasMore: true,
+        newerCursor: 'cur-newer-order-2',
+        windowToken: 'tok-newer-order',
+      }))
+      await new Promise(resolve => setTimeout(resolve, 30))
+    })
+
+    // Wait for Refresh #1 (coalesced ordinary catchup) + Refresh #2 (interwoven debounce) + 2 normal reconcile retries + 2 member-profile retries = 6 total.
+    // If newer's concurrent member-profile registration had hijacked Refresh #1's reason, Refresh #6 would never fire and '赵六' would stay unhydrated!
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 2100))
+    })
+    expect(refreshCalls).toBe(6)
+    expect(JSON.stringify(renderer!.toJSON())).toContain('赵六')
+  })
 })

@@ -4,9 +4,8 @@ import type { OfflineContextService } from './offline-context-service.js'
 import { TimelineCacheWorker, type TimelineCachePort, type TimelineCacheCommand } from '../timeline-cache-port.js'
 import { reconcileUnifiedTimeline } from '../unified-timeline-reconcile.js'
 import { TIMELINE_CACHE_FILE } from '../unified-timeline-cache.js'
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
-import { securePrivateDirectorySync, securePrivateFileSync } from '../private-filesystem.js'
 import { mergeLocalTimelinePage, type LocalWindowBookmark } from './local-timeline-window.js'
 import { TimelineTokenCodec } from './timeline-token.js'
 import { chatTimelineEventId } from './timeline-event-id.js'
@@ -67,33 +66,20 @@ export class UnifiedChatTimelineService {
   private storageFailures = 0
   private invalidateAll = 0
   private retireAllPending = 0
-  private unconfirmedRetirements = 0
   private readOrder = 0
   private readonly knownSources = new Map<string, { scope: string; canonical?:string; userId: number; revision: number; refreshRevision: number; grantedAt: number; deniedAt: number }>()
   private readonly pendingInvalidations = new Map<string, { command: TimelineCacheCommand; order?: number; settle?: (accepted: boolean, provisional?: boolean) => void | Promise<void> }>()
   private readonly retiredGenerations = new Set<string>()
   private invalidating: Promise<void> | undefined
   private readonly unsubscribe: (() => void) | undefined
-  dispose(): void {
-    if (this.disposed) return
-    const clean = !this.hasUnconfirmedProjectionMutations()
-    this.disposed = true
-    this.epoch++
-    this.knownSources.clear()
-    this.pendingInvalidations.clear()
-    this.retiredGenerations.clear()
-    this.unsubscribe?.()
-    this.cache?.close()
-    this.cache = undefined
-    if (clean) this.writeProjectionsCleanOnDispose()
-  }
+  dispose(): void { this.disposed = true; this.epoch++; this.knownSources.clear(); this.pendingInvalidations.clear(); this.retiredGenerations.clear(); this.unsubscribe?.(); this.cache?.close(); this.cache = undefined }
   reset(): void { this.epoch++; this.knownSources.clear() }
   constructor(private readonly runtime: ServiceRuntime, private readonly source: SourceService,
     private readonly chat: ChatService, private readonly interwoven: InterwovenService,
     private readonly createCache: (directory: string) => TimelineCachePort = directory => new TimelineCacheWorker(directory),
     private readonly offlineContexts?: Pick<OfflineContextService, 'timelineReference' | 'timelineAnchor' | 'messageAnchor' | 'messageReference'>) {
     this.unsubscribe = runtime.subscribeAccountScope?.(() => this.reset())
-    this.loadProjectionCleanState()
+    this.scheduleStartupProjectionRevalidation()
   }
 
   private legacyPendingRetirementsPath(): string | undefined {
@@ -106,14 +92,6 @@ export class UnifiedChatTimelineService {
     const dir = this.runtime.config.fileStateDirectory
     if (!dir) return false
     return existsSync(join(dir, 'timeline', TIMELINE_CACHE_FILE)) || existsSync(join(dir, TIMELINE_CACHE_FILE))
-  }
-  private hasUnconfirmedProjectionMutations(): boolean {
-    if (this.invalidateAll || this.retireAllPending || this.unconfirmedRetirements) return true
-    for (const { command } of this.pendingInvalidations.values()) {
-      if (command.kind === 'retire-windows' || command.kind === 'deny-scope') return true
-      if ((command.kind === 'invalidate' || command.kind === 'invalidate-source') && !command.refreshOnly) return true
-    }
-    return false
   }
   private noteRetiredGeneration(scope: string, generation: string): void {
     const key = JSON.stringify([scope, generation])
@@ -135,60 +113,21 @@ export class UnifiedChatTimelineService {
     }
     return false
   }
-  private removeLegacyPendingRetirements(): boolean {
-    const legacyPath = this.legacyPendingRetirementsPath()
-    if (!legacyPath || !existsSync(legacyPath)) return true
-    try {
-      rmSync(legacyPath, { force: true })
-      return !existsSync(legacyPath)
-    } catch {
-      return false
+  private removeLegacyProjectionMarkers(): void {
+    for (const filePath of [this.legacyPendingRetirementsPath(), this.projectionsCleanPath()]) {
+      if (!filePath || !existsSync(filePath)) continue
+      try { rmSync(filePath, { force: true }) } catch { /* Best-effort cleanup of retired marker files. */ }
     }
   }
-  private consumeProjectionsCleanSentinel(cleanPath: string): boolean {
-    if (!existsSync(cleanPath)) return false
-    let wasClean = false
-    try { wasClean = readFileSync(cleanPath, 'utf8') === '1' } catch { wasClean = false }
-    let invalidated = false
-    try {
-      rmSync(cleanPath, { force: true })
-      invalidated = !existsSync(cleanPath)
-    } catch { /* Fall through to overwrite sentinel in place when unlink is denied. */ }
-    if (!invalidated) {
-      try {
-        writeFileSync(cleanPath, '0', { mode: 0o600 })
-        invalidated = readFileSync(cleanPath, 'utf8') !== '1'
-      } catch {
-        invalidated = false
-      }
-    }
-    return wasClean && invalidated
-  }
-  private writeProjectionsCleanOnDispose(): void {
-    const filePath = this.projectionsCleanPath()
-    const directory = this.runtime.config.fileStateDirectory
-    if (!filePath || !directory || !existsSync(directory) || !this.hasExistingTimelineDatabase()) return
-    try {
-      if (!this.removeLegacyPendingRetirements()) return
-      securePrivateDirectorySync(directory)
-      writeFileSync(filePath, '1', { mode: 0o600 })
-      securePrivateFileSync(filePath)
-    } catch {
-      // If clean confirmation cannot be persisted, next startup conservatively runs retire-all-windows.
-    }
-  }
-  private loadProjectionCleanState(): void {
-    const cleanPath = this.projectionsCleanPath()
-    if (!cleanPath) return
-    const legacyPath = this.legacyPendingRetirementsPath()
-    const hasLegacyJournal = legacyPath !== undefined && existsSync(legacyPath)
-    // Consume any previous clean-shutdown sentinel on startup so no static '1' stays on disk
-    // while this process runs (even if the filesystem later becomes read-only or the process crashes).
-    const consumedClean = this.consumeProjectionsCleanSentinel(cleanPath)
-    if ((!consumedClean || hasLegacyJournal) && this.hasExistingTimelineDatabase()) {
-      // Projections lack a verified, consumed clean-shutdown confirmation (or a legacy journal remains).
-      // Retire all projections once before opening projection reads while keeping synced native bodies readable.
+  private scheduleStartupProjectionRevalidation(): void {
+    if (!this.runtime.config.fileStateDirectory) return
+    if (this.hasExistingTimelineDatabase()) {
+      // Never rely on external filesystem sentinels across restarts: always conservatively
+      // revalidate persisted timeline projections once before opening projection reads while
+      // keeping independently synced native message bodies readable offline.
       this.retireAllPending++
+    } else {
+      this.removeLegacyProjectionMarkers()
     }
   }
 
@@ -341,7 +280,7 @@ export class UnifiedChatTimelineService {
             if (this.invalidateAll === invalidation) {
               this.invalidateAll = 0
               this.retireAllPending = 0
-              this.removeLegacyPendingRetirements()
+              this.removeLegacyProjectionMarkers()
             }
             continue
           }
@@ -354,7 +293,7 @@ export class UnifiedChatTimelineService {
               for (const [id, entry] of snapshotRetirements) {
                 if (this.pendingInvalidations.get(id) === entry) this.pendingInvalidations.delete(id)
               }
-              this.removeLegacyPendingRetirements()
+              this.removeLegacyProjectionMarkers()
             }
             continue
           }
@@ -611,20 +550,15 @@ export class UnifiedChatTimelineService {
       }
       if (error instanceof ArkmeUpstreamResponseError && error.code === 'arkme-code-2002'
         && objectValue(error.responseData).reason === 'chat_timeline_window_invalid') {
-        this.unconfirmedRetirements++
-        try {
-          const current = await this.runtime.requireSession().catch(() => undefined)
-          if (!this.disposed && this.epoch === epoch
-            && current?.userId === session.userId && current?.refreshToken === session.refreshToken) {
-            const ticket = await ticketPromise
-            await this.queueInvalidation(sourceKey, undefined, false, false, undefined, {
-              scope,
-              ticket,
-              ...(retirementGeneration === undefined ? {} : { generation: retirementGeneration }),
-            })
-          }
-        } finally {
-          this.unconfirmedRetirements--
+        const current = await this.runtime.requireSession().catch(() => undefined)
+        if (!this.disposed && this.epoch === epoch
+          && current?.userId === session.userId && current?.refreshToken === session.refreshToken) {
+          const ticket = await ticketPromise
+          await this.queueInvalidation(sourceKey, undefined, false, false, undefined, {
+            scope,
+            ticket,
+            ...(retirementGeneration === undefined ? {} : { generation: retirementGeneration }),
+          })
         }
         throw new ArkmePluginError('chat-timeline-window-invalid', '当前时间线窗口需要重新加载', false, 409)
       }

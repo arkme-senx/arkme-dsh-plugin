@@ -1195,19 +1195,23 @@ it('revalidates unconfirmed projections across restart when BOTH pending-marker 
     expect(existsSync(journalPath)).toBe(false)
     host3.post.mockResolvedValueOnce(response('fresh-after-corrupt', { newer_cursor: 'fresh-cur-after-corrupt', window_token: 'win-fresh-corrupt' }))
     await host3.owner.read('ref')
+    // Within the same running Host, fresh projections serve directly from SQLite without repeating retire-all-windows.
+    const retireCountBeforeCacheHit = host3.commands.filter(c => c === 'retire-all-windows').length
+    const cachedInSameHost = await host3.owner.read('ref', { cacheOnly: true })
+    expect(host3.commands.filter(c => c === 'retire-all-windows')).toHaveLength(retireCountBeforeCacheHit)
+    expect(cachedInSameHost.unified?.events.some(e => e.source === 'wechat_import')).toBe(true)
   } finally {
     host3.owner.dispose()
     host3.store.close()
   }
 
-  // 4. Host 4 restarts cleanly: corrupt journal is gone and clean sentinel exists -> NO repeat retire-all-windows, fresh projection reads directly!
+  // 4. Host 4 restarts cleanly: no external clean sentinel is trusted; projections conservatively revalidate once while synced native bodies remain readable!
   const host4 = makeHost(false)
   try {
-    const cached = await host4.owner.read('ref', { cacheOnly: true })
-    expect(host4.commands).not.toContain('retire-all-windows')
-    expect(cached.unified?.events.some(e => e.source === 'wechat_import')).toBe(true)
-    const rawProjection = host4.store.read(scope, '', undefined, true)
-    expect(rawProjection?.unified?.newerCursor).toBeDefined()
+    const offlineBodies = await host4.owner.read('ref', { cacheOnly: true })
+    expect(host4.commands).toContain('retire-all-windows')
+    expect(offlineBodies.items.map(item => item.itemUid)).toEqual(['1', '2'])
+    expect(host4.store.read(scope, '', undefined, true)).toBeUndefined()
   } finally {
     host4.owner.dispose()
     host4.store.close()
@@ -1622,7 +1626,7 @@ it('never leaves a clean sentinel when queue overflow escalates retirement to in
     host2.store.close()
   }
 
-  // 3. Host 3 restarts with healthy worker: retires stale projections, preserves native bodies, commits fresh window, and writes clean sentinel on dispose.
+  // 3. Host 3 restarts with healthy worker: retires stale projections, preserves native bodies, commits fresh window, and serves it within the same Host.
   const host3 = makeHost(false)
   try {
     const offlineBodies = await host3.owner.read('ref', { cacheOnly: true })
@@ -1630,26 +1634,18 @@ it('never leaves a clean sentinel when queue overflow escalates retirement to in
     expect(offlineBodies.items.map(i => i.itemUid)).toEqual(['1', '2'])
     host3.post.mockResolvedValueOnce(response('fresh-after-overflow', { newer_cursor: 'cur-fresh', window_token: 'win-fresh' }))
     await host3.owner.read('ref')
+    const retireCalls = host3.commands.filter(c => c === 'retire-all-windows').length
+    const cached = await host3.owner.read('ref', { cacheOnly: true })
+    expect(host3.commands.filter(c => c === 'retire-all-windows')).toHaveLength(retireCalls)
+    expect(cached.unified?.events.some(e => e.source === 'wechat_import')).toBe(true)
   } finally {
     host3.owner.dispose()
     host3.store.close()
   }
-  expect(existsSync(cleanSentinelPath)).toBe(true)
-
-  // 4. Host 4 restarts cleanly: consumes sentinel on startup and serves fresh projection directly without retire-all-windows.
-  const host4 = makeHost(false)
-  try {
-    expect(existsSync(cleanSentinelPath)).toBe(false)
-    const cached = await host4.owner.read('ref', { cacheOnly: true })
-    expect(host4.commands).not.toContain('retire-all-windows')
-    expect(cached.unified?.events.some(e => e.source === 'wechat_import')).toBe(true)
-  } finally {
-    host4.owner.dispose()
-    host4.store.close()
-  }
+  expect(existsSync(cleanSentinelPath)).toBe(false)
 })
 
-it('conservatively revalidates projections across restart when sentinel cannot be cleared on read-only storage and worker rejects retirement, while keeping native bodies readable (R6-001)', async () => {
+it('always revalidates projections on restart even if a stale sentinel survived read-only startup and write permission is later restored, and across 1004/2001 revocation dispose race (R6-001, R7-001, R7-002)', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'arkme timeline ro-sentinel '))
   const cleanSentinelPath = join(directory, 'timeline-projections-clean')
   const scope = JSON.stringify(['test', 1, 'chat'])
@@ -1670,25 +1666,23 @@ it('conservatively revalidates projections across restart when sentinel cannot b
   }
   cleanup.push(() => { restoreWritable(); rmSync(directory, { recursive: true, force: true }) })
 
-  const makeHost = (initialRejectRetire: boolean, blockReserveFor2002 = false) => {
+  const makeHost = (initialRejectRetire: boolean) => {
     let rejectRetire = initialRejectRetire
-    let reserveGate: ReturnType<typeof Promise.withResolvers<void>> | undefined
+    let sessionGate: ReturnType<typeof Promise.withResolvers<void>> | undefined
     const store = new UnifiedTimelineCache(timelineDir)
     const post = vi.fn(async () => response())
+    const commands: string[] = []
     const port: TimelineCachePort = {
       isClosed: false,
       async call<T>(command: TimelineCacheCommand): Promise<T> {
-        if (rejectRetire && (command.kind === 'retire-windows' || command.kind === 'retire-all-windows')) {
+        commands.push(command.kind)
+        if (rejectRetire && (command.kind === 'retire-windows' || command.kind === 'retire-all-windows' || command.kind === 'deny-scope')) {
           throw new Error('worker rejected retirement')
         }
         let result: unknown
         switch (command.kind) {
           case 'sync': result = store.sync(command.command); break
-          case 'reserve': {
-            if (blockReserveFor2002 && reserveGate) await reserveGate.promise
-            result = store.reserve()
-            break
-          }
+          case 'reserve': result = store.reserve(); break
           case 'invalidate-all': store.invalidateAll(); break
           case 'retire-all-windows': store.retireAllWindows(); break
           case 'deny-scope': result = store.denyScope(command.scope, command.ticket, command.identity); break
@@ -1710,8 +1704,19 @@ it('conservatively revalidates projections across restart when sentinel cannot b
       close() {},
     }
     const owner = new UnifiedChatTimelineService(
-      { config: { environment: 'test', fileStateDirectory: directory }, stateStore: { uniqueCode: async () => 'secret' },
-        requireSession: async () => ({ userId: 1 }), authenticatedChatPost: post } as never,
+      {
+        config: { environment: 'test', fileStateDirectory: directory },
+        stateStore: { uniqueCode: async () => 'secret' },
+        requireSession: async () => {
+          if (sessionGate) {
+            const gate = sessionGate
+            sessionGate = undefined
+            await gate.promise
+          }
+          return { userId: 1, refreshToken: 'tok-1' }
+        },
+        authenticatedChatPost: post,
+      } as never,
       { openSourceRef: async () => ({ kind: 'private_chat', ownerRef: 'chat' }), sourceItem: async () => ({ sourceRef: 'ref', sourceKey: 'source-key', kind: 'private_chat' }),
         chatTimelineItemKey: async (_user: number, _chat: string, relation: string) => relation } as never,
       { projectChatTimelineItems: async () => [] } as never, {} as never, () => port,
@@ -1720,15 +1725,16 @@ it('conservatively revalidates projections across restart when sentinel cannot b
       owner,
       store,
       post,
+      commands,
       setRejectRetire: (value: boolean) => { rejectRetire = value },
-      armReserveGate: () => {
-        reserveGate = Promise.withResolvers<void>()
-        return reserveGate
+      deferNextSession: () => {
+        sessionGate = Promise.withResolvers<void>()
+        return sessionGate
       },
     }
   }
 
-  // 1. Host 1 cleanly commits native bodies + old projection and disposes -> writes clean sentinel '1'.
+  // 1. Host 1 commits synced native bodies + old projection, then exits (NEVER writes a clean sentinel).
   const host1 = makeHost(false)
   let oldCursor = ''
   try {
@@ -1747,66 +1753,84 @@ it('conservatively revalidates projections across restart when sentinel cannot b
     host1.owner.dispose()
     host1.store.close()
   }
-  expect(existsSync(cleanSentinelPath)).toBe(true)
+  expect(existsSync(cleanSentinelPath)).toBe(false)
 
-  // 2. Host 2 starts cleanly (consuming '1' immediately), then storage turns read-only AND worker rejects 2002 retirement.
-  const host2 = makeHost(false)
+  // 2. R7-002 exact sequence: a legacy stale '1' sentinel sits read-only on disk while Host 2 starts read-only AND worker rejects retire-all-windows,
+  // then Host 2 exits and write permission is RESTORED before Host 3 restarts offline!
+  writeFileSync(cleanSentinelPath, '1', { mode: 0o400 })
+  chmodSync(cleanSentinelPath, 0o400)
+  chmodSync(directory, 0o500)
+  const host2 = makeHost(true)
   try {
-    expect(existsSync(cleanSentinelPath)).toBe(false)
-    host2.setRejectRetire(true)
-    chmodSync(directory, 0o500)
-    host2.post.mockRejectedValueOnce(new ArkmeUpstreamResponseError('arkme-code-2002', 'window invalid', false, 400, { reason: 'chat_timeline_window_invalid' }))
-    await expect(host2.owner.read('ref', { mode: 'newer', cursor: oldCursor })).rejects.toMatchObject({ code: 'chat-timeline-window-invalid' })
+    await expect(host2.owner.read('ref', { mode: 'newer', cursor: oldCursor, cacheOnly: true })).rejects.toMatchObject({ code: 'chat-timeline-cache-miss' })
+    const offlineBodies = await host2.owner.read('ref', { cacheOnly: true })
+    expect(offlineBodies.unified?.events.some(e => e.kind === 'world-public')).toBe(false)
+    expect(offlineBodies.items.map(i => i.itemUid)).toEqual(['1', '2'])
   } finally {
     host2.owner.dispose()
     host2.store.close()
     restoreWritable()
   }
 
-  // 3. Even if a read-only stale '1' sentinel is stuck on disk (both unlink & overwrite denied) AND worker still rejects,
-  // Host 3 fails closed on startup and refuses to serve stale projections while keeping synced native bodies readable!
-  writeFileSync(cleanSentinelPath, '1', { mode: 0o400 })
-  chmodSync(cleanSentinelPath, 0o400)
-  chmodSync(directory, 0o500)
-  const host3 = makeHost(true)
+  // 3. Write permission is now restored and the legacy '1' file is still on disk -> Host 3 restarts DIRECTLY offline!
+  // Host 3 MUST STILL run retire-all-windows (never trusting the stale '1'), wipe stale projections, delete the retired '1' file, and keep native bodies readable!
+  expect(existsSync(cleanSentinelPath)).toBe(true)
+  const host3 = makeHost(false)
   try {
     await expect(host3.owner.read('ref', { mode: 'newer', cursor: oldCursor, cacheOnly: true })).rejects.toMatchObject({ code: 'chat-timeline-cache-miss' })
     const offlineBodies = await host3.owner.read('ref', { cacheOnly: true })
+    expect(host3.commands).toContain('retire-all-windows')
     expect(offlineBodies.unified?.events.some(e => e.kind === 'world-public')).toBe(false)
     expect(offlineBodies.unified?.newerCursor).toBeUndefined()
     expect(offlineBodies.items.map(i => i.itemUid)).toEqual(['1', '2'])
+    expect(existsSync(cleanSentinelPath)).toBe(false)
+    expect(host3.store.read(scope, '', undefined, true)).toBeUndefined()
+
+    // Re-seed a projection for the R7-001 1004/2001 revocation + dispose race below.
+    host3.post.mockResolvedValueOnce(response('revoked-window', {
+      timeline_items: [
+        { event_id: 'ev-revoked', kind: 'wechat_import', source: 'wechat_import', occurred_at: 125, order_tie: 'ev-revoked', content_status: 'available', payload: { text_content: 'revoked-window' } },
+        worldCard,
+      ],
+      newer_has_more: false,
+      newer_cursor: 'cur-revoked',
+      window_token: 'win-revoked',
+    }))
+    oldCursor = (await host3.owner.read('ref')).unified!.newerCursor!
+
+    // 4. R7-001 exact sequence: non-around read receives 1004/2001 revocation, awaits requireSession(), and dispose() fires BEFORE deny-scope queues!
+    let deferredSession: ReturnType<typeof Promise.withResolvers<void>> | undefined
+    host3.post.mockImplementationOnce(async () => {
+      deferredSession = host3.deferNextSession()
+      throw new ArkmePluginError('arkme-code-2001', '已退出群聊', false, 403)
+    })
+    const revocationResult = host3.owner.read('ref').then(
+      () => undefined,
+      error => error,
+    )
+    await vi.waitFor(() => expect(deferredSession).toBeDefined())
+    // Dispose right while revocation catch handler is awaiting requireSession() (deny-scope never persisted to SQLite).
+    host3.owner.dispose()
+    deferredSession!.resolve()
+    expect(await revocationResult).toMatchObject({ code: 'arkme-code-2001' })
+    expect(existsSync(cleanSentinelPath)).toBe(false)
   } finally {
     host3.owner.dispose()
     host3.store.close()
-    restoreWritable()
   }
 
-  // 4. Also verify dispose() during an in-flight 2002 (while awaiting ticketPromise) never writes a clean sentinel.
-  const host4 = makeHost(false, true)
+  // 5. Host 4 restarts offline after the interrupted 2001 revocation: old projection MUST NOT be trusted/readable, while synced native bodies remain readable!
+  const host4 = makeHost(false)
   try {
-    const reserveGate = host4.armReserveGate()
-    host4.post.mockRejectedValueOnce(new ArkmeUpstreamResponseError('arkme-code-2002', 'window invalid', false, 400, { reason: 'chat_timeline_window_invalid' }))
-    const pending2002 = host4.owner.read('ref', { mode: 'newer', cursor: oldCursor })
-    await vi.waitFor(() => expect(host4.post).toHaveBeenCalledTimes(1))
-    // Dispose right while 2002 catch block is awaiting ticketPromise!
-    host4.owner.dispose()
-    reserveGate.resolve()
-    await expect(pending2002).rejects.toMatchObject({ code: 'chat-timeline-window-invalid' })
-    expect(existsSync(cleanSentinelPath)).toBe(false)
+    await expect(host4.owner.read('ref', { mode: 'newer', cursor: oldCursor, cacheOnly: true })).rejects.toMatchObject({ code: 'chat-timeline-cache-miss' })
+    const offlineBodies = await host4.owner.read('ref', { cacheOnly: true })
+    expect(host4.commands).toContain('retire-all-windows')
+    expect(offlineBodies.unified?.events.some(e => e.kind === 'world-public')).toBe(false)
+    expect(offlineBodies.unified?.newerCursor).toBeUndefined()
+    expect(offlineBodies.items.map(i => i.itemUid)).toEqual(['1', '2'])
+    expect(host4.store.read(scope, '', undefined, true)).toBeUndefined()
   } finally {
     host4.owner.dispose()
     host4.store.close()
-  }
-
-  // 5. Host 5 restarts with healthy worker: runs retire-all-windows, wipes stale projection from SQLite, preserves native bodies!
-  const host5 = makeHost(false)
-  try {
-    const offlineBodies = await host5.owner.read('ref', { cacheOnly: true })
-    expect(offlineBodies.unified?.events.some(e => e.kind === 'world-public')).toBe(false)
-    expect(offlineBodies.items.map(i => i.itemUid)).toEqual(['1', '2'])
-    expect(host5.store.read(scope, '', undefined, true)).toBeUndefined()
-  } finally {
-    host5.owner.dispose()
-    host5.store.close()
   }
 })

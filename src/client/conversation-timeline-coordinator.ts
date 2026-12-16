@@ -28,6 +28,8 @@ export interface TimelineReconcileStatus {
   readonly retryKey: string
 }
 
+export type ScheduledTimelineRefreshReason = 'none' | 'member-profile' | 'other'
+
 interface SourceWatermarkState {
   appliedUnifiedDelta: number
   appliedLegacyDelta: number
@@ -38,7 +40,7 @@ interface SourceWatermarkState {
   scheduledInterwovenMutation: number
   pendingMemberProfileEventIds: Set<string>
   memberProfileRetries: number
-  memberProfileRefreshScheduled: boolean
+  scheduledRefreshReason: ScheduledTimelineRefreshReason
 }
 
 function emptySourceWatermarkState(): SourceWatermarkState {
@@ -52,7 +54,7 @@ function emptySourceWatermarkState(): SourceWatermarkState {
     scheduledInterwovenMutation: 0,
     pendingMemberProfileEventIds: new Set<string>(),
     memberProfileRetries: 0,
-    memberProfileRefreshScheduled: false,
+    scheduledRefreshReason: 'none',
   }
 }
 
@@ -186,7 +188,7 @@ export class ConversationTimelineWatermarkTracker {
     const cleared = hadPending && pending.size === 0
     if (pending.size === 0) {
       state.memberProfileRetries = 0
-      state.memberProfileRefreshScheduled = false
+      if (state.scheduledRefreshReason === 'member-profile') state.scheduledRefreshReason = 'none'
     }
     const canSchedule = params.memberProfilesPending && state.memberProfileRetries < MAX_MEMBER_PROFILE_RETRIES
 
@@ -198,44 +200,53 @@ export class ConversationTimelineWatermarkTracker {
   }
 
   /**
-   * Registers a pending member-profile compensation refresh for the current window idempotently.
-   * Multiple concurrent `older`/`newer` pages coalesce into a single scheduled refresh without
-   * consuming retry budget until that coalesced refresh is actually dispatched.
+   * Registers the coalesced refresh reason for a conversation window with strict priority:
+   * ordinary reconcile/catchup/realtime refreshes (`other`) always take precedence over
+   * `member-profile` so a shared timer never charges member-profile budget for an ordinary refresh.
    */
-  requestMemberProfileRefresh(sourceKey: string): boolean {
+  scheduleRefreshReason(sourceKey: string, reason: 'member-profile' | 'other'): boolean {
+    if (reason === 'other') {
+      this.touch(sourceKey).scheduledRefreshReason = 'other'
+      return true
+    }
     const state = this.peek(sourceKey)
     if (state === undefined || state.pendingMemberProfileEventIds.size === 0) return false
     if (state.memberProfileRetries >= MAX_MEMBER_PROFILE_RETRIES) return false
-    state.memberProfileRefreshScheduled = true
+    if (state.scheduledRefreshReason !== 'other') {
+      state.scheduledRefreshReason = 'member-profile'
+    }
     return true
   }
 
   /**
-   * Consumes one member-profile compensation retry slot when the coalesced scheduled refresh is
-   * actually dispatched. Returns false when no member-profile refresh was pending or budget is spent.
+   * Consumes the pending coalesced refresh reason right before an actual scheduled network refresh
+   * dispatches (after all deduplication and offline early returns). Only charges one member-profile
+   * retry slot when the winning coalesced reason is `member-profile`.
    */
-  consumeScheduledMemberProfileRefresh(sourceKey: string): boolean {
+  consumeDispatchedRefreshReason(sourceKey: string): ScheduledTimelineRefreshReason {
     const state = this.peek(sourceKey)
-    if (state === undefined || !state.memberProfileRefreshScheduled) return false
-    state.memberProfileRefreshScheduled = false
-    if (state.pendingMemberProfileEventIds.size === 0) return false
-    if (state.memberProfileRetries >= MAX_MEMBER_PROFILE_RETRIES) return false
+    if (state === undefined) return 'none'
+    const reason = state.scheduledRefreshReason
+    state.scheduledRefreshReason = 'none'
+    if (reason !== 'member-profile') return reason
+    if (state.pendingMemberProfileEventIds.size === 0) return 'none'
+    if (state.memberProfileRetries >= MAX_MEMBER_PROFILE_RETRIES) return 'none'
     state.memberProfileRetries += 1
-    return true
+    return 'member-profile'
   }
 
   /**
-   * Clears any pending member-profile refresh flag when another refresh path supersedes the
-   * scheduled slot or the refresh scheduler resets across conversation/account switches.
+   * Clears any queued refresh reason when a scheduled timer is superseded, early-returned offline,
+   * or cancelled on conversation/account reset (never consuming member-profile budget).
    */
-  clearScheduledMemberProfileRefresh(sourceKey?: string): void {
+  clearScheduledRefreshReason(sourceKey?: string): void {
     if (sourceKey !== undefined) {
       const state = this.peek(sourceKey)
-      if (state !== undefined) state.memberProfileRefreshScheduled = false
+      if (state !== undefined) state.scheduledRefreshReason = 'none'
       return
     }
     for (const state of this.sources.values()) {
-      state.memberProfileRefreshScheduled = false
+      state.scheduledRefreshReason = 'none'
     }
   }
 
@@ -244,7 +255,7 @@ export class ConversationTimelineWatermarkTracker {
     if (state === undefined) return
     state.pendingMemberProfileEventIds.clear()
     state.memberProfileRetries = 0
-    state.memberProfileRefreshScheduled = false
+    if (state.scheduledRefreshReason === 'member-profile') state.scheduledRefreshReason = 'none'
   }
 
   hasPendingDeltaRevision(
