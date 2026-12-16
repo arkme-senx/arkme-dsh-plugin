@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -32,6 +33,7 @@ function setup(unavailable = false, readbackMissing = false, createPort?: (port:
       case 'invalidate-all': store.invalidateAll(); break
       case 'retire-all-windows': store.retireAllWindows(); break
       case 'deny-scope': result = store.denyScope(command.scope, command.ticket, command.identity); break
+      case 'revalidate-access': store.requireAccessRevalidation(command.scope); break
       case 'retire-windows': store.retireWindows(command.scope, command.ticket, command.generation); break
       case 'confirm-access': result = store.confirmAccess(command.scope, command.ticket); break
       case 'read': result = readbackMissing ? undefined : store.read(command.scope, command.request, command.anchorId, command.latest); break
@@ -906,6 +908,7 @@ it('persists unconfirmed window retirement across Host restart when worker rejec
           case 'invalidate-all': store.invalidateAll(); break
           case 'retire-all-windows': store.retireAllWindows(); break
           case 'deny-scope': result = store.denyScope(command.scope, command.ticket, command.identity); break
+      case 'revalidate-access': store.requireAccessRevalidation(command.scope); break
           case 'retire-windows': store.retireWindows(command.scope, command.ticket, command.generation); break
           case 'confirm-access': result = store.confirmAccess(command.scope, command.ticket); break
           case 'read': result = store.read(command.scope, command.request, command.anchorId, command.latest); break
@@ -1117,6 +1120,7 @@ it('revalidates unconfirmed projections across restart when BOTH pending-marker 
           case 'invalidate-all': store.invalidateAll(); break
           case 'retire-all-windows': store.retireAllWindows(); break
           case 'deny-scope': result = store.denyScope(command.scope, command.ticket, command.identity); break
+      case 'revalidate-access': store.requireAccessRevalidation(command.scope); break
           case 'retire-windows': store.retireWindows(command.scope, command.ticket, command.generation); break
           case 'confirm-access': result = store.confirmAccess(command.scope, command.ticket); break
           case 'read': result = store.read(command.scope, command.request, command.anchorId, command.latest); break
@@ -1145,7 +1149,7 @@ it('revalidates unconfirmed projections across restart when BOTH pending-marker 
   }
   cleanup.push(() => rmSync(directory, { recursive: true, force: true }))
 
-  // 1. Host 1 commits synced native bodies + old world_public window cleanly, then BOTH journal rename AND worker retire-windows fail!
+  // 1. Host 1 commits synced native bodies + old world_public window cleanly, then worker rejects retire-windows -> persisted in scoped pending file!
   const host1 = makeHost(false)
   let oldCursor = ''
   try {
@@ -1161,18 +1165,17 @@ it('revalidates unconfirmed projections across restart when BOTH pending-marker 
     }))
     const initial = await host1.owner.read('ref')
     oldCursor = initial.unified!.newerCursor!
-    // Force BOTH worker rejection AND journal renameSync failure (place a directory at journalPath, remove before restart so Host 2 sees ENOENT).
+    // Worker rejects retirement -> single-writer keeps pending retirement durable in timeline-pending-mutations.<id>.json without main-thread SQLite writes.
     host1.setRejectRetire(true)
-    mkdirSync(journalPath)
     host1.post.mockRejectedValueOnce(new ArkmeUpstreamResponseError('arkme-code-2002', 'window invalid', false, 400, { reason: 'chat_timeline_window_invalid' }))
     await expect(host1.owner.read('ref', { mode: 'newer', cursor: oldCursor })).rejects.toMatchObject({ code: 'chat-timeline-window-invalid' })
-    rmSync(journalPath, { recursive: true, force: true })
   } finally {
     host1.owner.dispose()
+    await host1.owner.whenDisposed()
     host1.store.close()
   }
 
-  // 2. Host 2 restarts (journal ENOENT, worker still rejecting): missing clean sentinel blocks old projections while keeping synced native bodies readable!
+  // 2. Host 2 restarts (worker still rejecting): pending retirement blocks old projections while keeping synced native bodies readable!
   const host2 = makeHost(true)
   try {
     await expect(host2.owner.read('ref', { mode: 'newer', cursor: oldCursor, cacheOnly: true })).rejects.toMatchObject({ code: 'chat-timeline-cache-miss' })
@@ -1182,17 +1185,21 @@ it('revalidates unconfirmed projections across restart when BOTH pending-marker 
     expect(offlineBodies.items.map(item => item.itemUid)).toEqual(['1', '2'])
   } finally {
     host2.owner.dispose()
+    await host2.owner.whenDisposed()
     host2.store.close()
   }
 
-  // 3. Host 3 restarts with a corrupt journal AND healthy worker: retires old projections, preserves native bodies, AND deletes the corrupt journal!
+  // 3. Host 3 restarts with a corrupt legacy journal AND corrupt pending file + healthy worker: retires old projections, preserves native bodies, AND cleans BOTH files!
+  const corruptPendingPath = join(directory, 'timeline-pending-mutations.deadbeef.json')
   writeFileSync(journalPath, '{corrupt-json')
+  writeFileSync(corruptPendingPath, '{corrupt-pending')
   const host3 = makeHost(false)
   try {
     const offlineBodies = await host3.owner.read('ref', { cacheOnly: true })
     expect(offlineBodies.unified?.events.some(e => e.kind === 'world-public')).toBe(false)
     expect(offlineBodies.items.map(item => item.itemUid)).toEqual(['1', '2'])
     expect(existsSync(journalPath)).toBe(false)
+    expect(existsSync(corruptPendingPath)).toBe(false)
     host3.post.mockResolvedValueOnce(response('fresh-after-corrupt', { newer_cursor: 'fresh-cur-after-corrupt', window_token: 'win-fresh-corrupt' }))
     await host3.owner.read('ref')
     // Within the same running Host, fresh projections serve directly from SQLite without repeating retire-all-windows.
@@ -1347,6 +1354,7 @@ it('retires both conversation A and B across restart even if a partial legacy jo
           case 'invalidate-all': store.invalidateAll(); break
           case 'retire-all-windows': store.retireAllWindows(); break
           case 'deny-scope': result = store.denyScope(command.scope, command.ticket, command.identity); break
+      case 'revalidate-access': store.requireAccessRevalidation(command.scope); break
           case 'retire-windows': store.retireWindows(command.scope, command.ticket, command.generation); break
           case 'confirm-access': result = store.confirmAccess(command.scope, command.ticket); break
           case 'read': result = store.read(command.scope, command.request, command.anchorId, command.latest); break
@@ -1514,6 +1522,7 @@ it('never leaves a clean sentinel when queue overflow escalates retirement to in
           case 'invalidate-all': store.invalidateAll(); break
           case 'retire-all-windows': store.retireAllWindows(); break
           case 'deny-scope': result = store.denyScope(command.scope, command.ticket, command.identity); break
+      case 'revalidate-access': store.requireAccessRevalidation(command.scope); break
           case 'retire-windows': store.retireWindows(command.scope, command.ticket, command.generation); break
           case 'confirm-access': result = store.confirmAccess(command.scope, command.ticket); break
           case 'read': result = store.read(command.scope, command.request, command.anchorId, command.latest); break
@@ -1604,33 +1613,36 @@ it('never leaves a clean sentinel when queue overflow escalates retirement to in
     expect(existsSync(cleanSentinelPath)).toBe(false)
   } finally {
     host1.owner.dispose()
+    await host1.owner.whenDisposed()
     host1.store.close()
   }
-  // dispose() with unconfirmed invalidateAll MUST NOT write clean sentinel either.
+  // dispose() with unconfirmed invalidateAll MUST NOT write clean sentinel and MUST keep a durable pending file.
   expect(existsSync(cleanSentinelPath)).toBe(false)
+  expect(readdirSync(directory).some(name => /^timeline-pending-mutations\.[a-f0-9]+\.json$/.test(name))).toBe(true)
 
-  // Confirm overflow invalidateAll was persisted directly into the single SQLite authority when the worker rejected it.
-  const inspectOnDisk = new UnifiedTimelineCache(directory)
-  try { expect(inspectOnDisk.read(scope, '', undefined, true)).toBeUndefined() }
-  finally { inspectOnDisk.close() }
-
-  // 2. Host 2 restarts while worker still rejects mutations: stale projections & cursors remain absent from SQLite!
+  // 2. Host 2 restarts while worker still rejects mutations: pending invalidateAll keeps offline reads blocked!
   const host2 = makeHost(true)
   try {
     await expect(host2.owner.read('ref', { mode: 'newer', cursor: oldCursor, cacheOnly: true })).rejects.toMatchObject({ code: 'chat-timeline-cache-miss' })
     await expect(host2.owner.read('ref', { cacheOnly: true })).rejects.toMatchObject({ code: 'chat-timeline-cache-miss' })
   } finally {
     host2.owner.dispose()
+    await host2.owner.whenDisposed()
     host2.store.close()
   }
 
-  // 3. Host 3 restarts with healthy worker: commits fresh window and preserves it cleanly across normal restart!
+  // 3. Host 3 restarts with healthy single worker: replays invalidateAll through the single worker, cleans pending file, commits fresh window and preserves it across normal restart!
   const host3 = makeHost(false)
   try {
+    await expect(host3.owner.read('ref', { cacheOnly: true })).rejects.toMatchObject({ code: 'chat-timeline-cache-miss' })
+    expect(host3.commands).toContain('invalidate-all')
+    expect(host3.store.read(scope, '', undefined, true)).toBeUndefined()
+    expect(readdirSync(directory).some(name => /^timeline-pending-mutations\.[a-f0-9]+\.json$/.test(name))).toBe(false)
     host3.post.mockResolvedValueOnce(response('fresh-after-overflow', { newer_cursor: 'cur-fresh', window_token: 'win-fresh' }))
     await host3.owner.read('ref')
   } finally {
     host3.owner.dispose()
+    await host3.owner.whenDisposed()
     host3.store.close()
   }
   expect(existsSync(cleanSentinelPath)).toBe(false)
@@ -1683,6 +1695,7 @@ it('preserves confirmed offline windows (unsynced native messages and wechat_imp
           case 'invalidate-all': store.invalidateAll(); break
           case 'retire-all-windows': store.retireAllWindows(); break
           case 'deny-scope': result = store.denyScope(command.scope, command.ticket, command.identity); break
+      case 'revalidate-access': store.requireAccessRevalidation(command.scope); break
           case 'retire-windows': store.retireWindows(command.scope, command.ticket, command.generation); break
           case 'confirm-access': result = store.confirmAccess(command.scope, command.ticket); break
           case 'read': result = store.read(command.scope, command.request, command.anchorId, command.latest); break
@@ -1856,6 +1869,380 @@ it('preserves confirmed offline windows (unsynced native messages and wechat_imp
     expect(host3.store.read(scopeNormal, '', undefined, true)).toBeDefined()
   } finally {
     host3.owner.dispose()
+    await host3.owner.whenDisposed()
     host3.store.close()
   }
+})
+
+it('never blocks the Host event loop on SQLITE_BUSY during dispose and replays only unconfirmed affected scopes on restart while unrelated chats stay readable offline (R9-001)', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'arkme timeline r9-001 busy '))
+  const timelineDir = join(directory, 'timeline')
+  const scopeNormal = JSON.stringify(['test', 1, 'chat-normal'])
+  const scopeRevoked = JSON.stringify(['test', 1, 'chat-revoked'])
+  const scopeRetired = JSON.stringify(['test', 1, 'chat-retired'])
+  cleanup.push(() => rmSync(directory, { recursive: true, force: true }))
+
+  const makeHost = (mode: 'healthy' | 'sqlite-busy') => {
+    let busyMode = mode === 'sqlite-busy'
+    let sessionGate: ReturnType<typeof Promise.withResolvers<void>> | undefined
+    const store = new UnifiedTimelineCache(timelineDir)
+    const post = vi.fn(async (_route?: string, body?: { chat_session_uid?: string }) =>
+      response('default', { chat_session_uid: body?.chat_session_uid ?? 'chat-normal' }))
+    const commands: string[] = []
+    let closeCalls = 0
+    const execute = async <T>(command: TimelineCacheCommand): Promise<T> => {
+      commands.push(command.kind)
+      if (busyMode && (command.kind === 'deny-scope' || command.kind === 'retire-windows' || command.kind === 'revalidate-access')) {
+        const busyError = Object.assign(new Error('database is locked'), { code: 'ERR_SQLITE_ERROR', errcode: 5 })
+        throw busyError
+      }
+      let result: unknown
+      switch (command.kind) {
+        case 'sync': result = store.sync(command.command); break
+        case 'reserve': result = store.reserve(); break
+        case 'invalidate-all': store.invalidateAll(); break
+        case 'retire-all-windows': store.retireAllWindows(); break
+        case 'deny-scope': result = store.denyScope(command.scope, command.ticket, command.identity); break
+        case 'revalidate-access': store.requireAccessRevalidation(command.scope); break
+        case 'retire-windows': store.retireWindows(command.scope, command.ticket, command.generation); break
+        case 'confirm-access': result = store.confirmAccess(command.scope, command.ticket); break
+        case 'read': result = store.read(command.scope, command.request, command.anchorId, command.latest); break
+        case 'write': {
+          const access = { restored: false }
+          const accepted = store.write(command.scope, command.request, command.page, command.options, access)
+          const page = accepted && command.readBack ? store.read(command.scope, command.request) : undefined
+          result = access.restored && command.readBack ? { restoredAccess: true, page } : accepted && command.readBack ? page : accepted
+          break
+        }
+        case 'invalidate': store.invalidate(command.scope, command.timelineItemKey, command.terminal, command.refreshOnly); break
+        case 'invalidate-source': store.invalidateSource(command.sourceKey, command.timelineItemKey, command.terminal, command.refreshOnly); break
+      }
+      return result as T
+    }
+    const port: TimelineCachePort = {
+      isClosed: false,
+      call: execute,
+      flushOnClose: execute,
+      close() { closeCalls += 1 },
+    }
+    const owner = new UnifiedChatTimelineService(
+      {
+        config: { environment: 'test', fileStateDirectory: directory },
+        stateStore: { uniqueCode: async () => 'secret' },
+        requireSession: async () => {
+          if (sessionGate) {
+            const gate = sessionGate
+            sessionGate = undefined
+            await gate.promise
+          }
+          return { userId: 1, refreshToken: 'tok-1' }
+        },
+        authenticatedChatPost: post,
+      } as never,
+      {
+        openSourceRef: async (ref: string) => ({ kind: 'private_chat', ownerRef: ref.replace('ref-', 'chat-') }),
+        sourceItem: async (src: { ownerRef: string }) => ({ sourceRef: `ref-${src.ownerRef.replace('chat-', '')}`, sourceKey: `key-${src.ownerRef}`, kind: 'private_chat' }),
+        chatTimelineItemKey: async (_user: number, _chat: string, relation: string) => relation,
+      } as never,
+      {
+        projectChatTimelineItems: async (payloads: Array<{ relation: { rel_uid: string; record_uid: string; seq: number }; text: string }>) =>
+          payloads.map<ArkmeTimelineItem>(p => ({
+            itemUid: p.relation.record_uid,
+            sequence: p.relation.seq,
+            recordOwnerUserId: 7,
+            senderName: 'peer',
+            isMe: false,
+            status: 1,
+            sendAtMillis: 100,
+            title: '',
+            textContent: p.text,
+            timelineItemKey: p.relation.rel_uid,
+          })),
+      } as never,
+      {} as never,
+      () => port,
+    )
+    return {
+      owner,
+      store,
+      post,
+      commands,
+      get closeCalls() { return closeCalls },
+      setBusy: (value: boolean) => { busyMode = value },
+      deferNextSession: () => {
+        sessionGate = Promise.withResolvers<void>()
+        return sessionGate
+      },
+    }
+  }
+
+  // 1. Seed 3 conversations with unsynced native messages & wechat_import.
+  const host1 = makeHost('healthy')
+  let retiredCursor = ''
+  try {
+    host1.post
+      .mockResolvedValueOnce(response('normal-wechat', {
+        chat_session_uid: 'chat-normal',
+        timeline_items: [
+          {
+            event_id: 'ev-normal-msg',
+            kind: 'message',
+            source: 'messages',
+            occurred_at: 100,
+            order_tie: '0001',
+            content_status: 'available',
+            payload: { relation: { rel_uid: 'rel-n1', record_uid: 'rec-n1', record_owner_user_id: 7, seq: 1 }, text: 'normal-unsynced-native' },
+          },
+          { event_id: 'ev-normal-wx', kind: 'wechat_import', source: 'wechat_import', occurred_at: 110, order_tie: '0002', content_status: 'available', payload: { text_content: 'normal-wechat' } },
+        ],
+        sources: CHAT_TIMELINE_SOURCES.map(src => ({ source: src, status: 'ready', item_count: src === 'messages' || src === 'wechat_import' ? 1 : 0 })),
+        newer_cursor: 'cur-normal',
+        window_token: 'win-normal',
+      }))
+      .mockResolvedValueOnce(response('revoked-init', { chat_session_uid: 'chat-revoked', newer_cursor: 'cur-revoked', window_token: 'win-revoked' }))
+      .mockResolvedValueOnce(response('retired-init', { chat_session_uid: 'chat-retired', newer_cursor: 'cur-retired', window_token: 'win-retired' }))
+    await host1.owner.read('ref-normal')
+    await host1.owner.read('ref-revoked')
+    retiredCursor = (await host1.owner.read('ref-retired')).unified!.newerCursor!
+
+    // 2. Start ref-revoked's remote read BEFORE lockHolder grabs BEGIN IMMEDIATE so reserve() succeeds
+    // with its original SQLite ticket T_revoked; then hold an actual external SQLite BEGIN IMMEDIATE
+    // write lock AND make the worker throw SQLITE_BUSY on mutations.
+    const revokedUpstream = Promise.withResolvers<ReturnType<typeof response>>()
+    host1.post.mockImplementationOnce(() => revokedUpstream.promise)
+    const revokedRead = host1.owner.read('ref-revoked').then(() => undefined, error => error)
+    await vi.waitFor(() => expect(host1.post).toHaveBeenCalledTimes(4))
+
+    const lockHolder = new DatabaseSync(join(timelineDir, 'chat-timeline-v2.sqlite3'))
+    lockHolder.exec('BEGIN IMMEDIATE')
+    try {
+      host1.setBusy(true)
+      host1.post.mockRejectedValueOnce(new ArkmeUpstreamResponseError('arkme-code-2002', 'window invalid', false, 400, { reason: 'chat_timeline_window_invalid' }))
+      await expect(host1.owner.read('ref-retired', { mode: 'newer', cursor: retiredCursor })).rejects.toMatchObject({ code: 'chat-timeline-window-invalid' })
+
+      const deferredSession = host1.deferNextSession()
+      revokedUpstream.reject(new ArkmePluginError('arkme-code-1004', '会话已失权', false, 403))
+      await vi.waitFor(() => expect(host1.owner['inFlightMutations'].size).toBe(1))
+
+      // dispose() MUST NOT open a synchronous main-thread SQLite connection (which would stall 1000ms on lockHolder's BEGIN IMMEDIATE)!
+      const startedAt = Date.now()
+      host1.owner.dispose()
+      const elapsedMs = Date.now() - startedAt
+      expect(elapsedMs).toBeLessThan(250)
+      await host1.owner.whenDisposed()
+      expect(host1.closeCalls).toBe(1)
+      deferredSession.resolve()
+      expect(await revokedRead).toMatchObject({ code: 'arkme-code-1004' })
+    } finally {
+      lockHolder.exec('ROLLBACK')
+      lockHolder.close()
+    }
+  } finally {
+    host1.owner.dispose()
+    await host1.owner.whenDisposed()
+    host1.store.close()
+  }
+
+  // Pending mutations file MUST survive SQLITE_BUSY failure during dispose.
+  expect(readdirSync(directory).some(name => /^timeline-pending-mutations\.[a-f0-9]+\.json$/.test(name))).toBe(true)
+
+  // 3. Restart offline (Host 2 with healthy single worker): replays ONLY chat-retired & chat-revoked BEFORE opening offline reads!
+  const host2 = makeHost('healthy')
+  try {
+    await expect(host2.owner.read('ref-revoked', { cacheOnly: true })).rejects.toMatchObject({ code: 'chat-timeline-cache-miss' })
+    await expect(host2.owner.read('ref-retired', { cacheOnly: true })).rejects.toMatchObject({ code: 'chat-timeline-cache-miss' })
+    expect(await host2.owner.restrictedSources(1, ['key-chat-revoked', 'key-chat-normal'])).toEqual(['key-chat-revoked'])
+    expect(host2.store.read(scopeRevoked, '', undefined, true)).toBeUndefined()
+    expect(host2.store.read(scopeRetired, '', undefined, true)).toBeUndefined()
+
+    // Unrelated chat-normal MUST remain readable offline (including unsynced native message + wechat_import) with ZERO retire-all-windows!
+    const preservedNormal = await host2.owner.read('ref-normal', { cacheOnly: true })
+    expect(host2.commands).not.toContain('retire-all-windows')
+    expect(preservedNormal.items.map(i => i.textContent)).toEqual(['normal-unsynced-native'])
+    expect(preservedNormal.unified?.events.some(e => e.source === 'wechat_import')).toBe(true)
+    expect(host2.store.read(scopeNormal, '', undefined, true)).toBeDefined()
+    expect(readdirSync(directory).some(name => /^timeline-pending-mutations\.[a-f0-9]+\.json$/.test(name))).toBe(false)
+  } finally {
+    host2.owner.dispose()
+    await host2.owner.whenDisposed()
+    host2.store.close()
+  }
+})
+
+it('preserves the original SQLite ticket across dispose and restart so an older in-flight 1004/2001 never overwrites a newer account-sync grant (R9-002)', async () => {
+  const runCase = async (options: { workerRejectsOnDispose: boolean; deferReserve: boolean; code: 'arkme-code-1004' | 'arkme-code-2001' }) => {
+    const directory = mkdtempSync(join(tmpdir(), 'arkme timeline r9-002 ticket '))
+    const timelineDir = join(directory, 'timeline')
+    cleanup.push(() => rmSync(directory, { recursive: true, force: true }))
+
+    const makeHost = (rejectOnDispose: boolean) => {
+      let rejectMutations = rejectOnDispose
+      let sessionGate: ReturnType<typeof Promise.withResolvers<void>> | undefined
+      let reserveGate: ReturnType<typeof Promise.withResolvers<void>> | undefined
+      const store = new UnifiedTimelineCache(timelineDir)
+      const post = vi.fn(async () => response('confirmed-window'))
+      const commands: TimelineCacheCommand[] = []
+      const execute = async <T>(command: TimelineCacheCommand): Promise<T> => {
+        commands.push(command)
+        if (command.kind === 'reserve' && reserveGate) {
+          const gate = reserveGate
+          reserveGate = undefined
+          await gate.promise
+        }
+        if (rejectMutations && (command.kind === 'deny-scope' || command.kind === 'revalidate-access')) {
+          throw new Error('worker unavailable during dispose')
+        }
+        let result: unknown
+        switch (command.kind) {
+          case 'sync': result = store.sync(command.command); break
+          case 'reserve': result = store.reserve(); break
+          case 'invalidate-all': store.invalidateAll(); break
+          case 'retire-all-windows': store.retireAllWindows(); break
+          case 'deny-scope': result = store.denyScope(command.scope, command.ticket, command.identity); break
+          case 'revalidate-access': store.requireAccessRevalidation(command.scope); break
+          case 'retire-windows': store.retireWindows(command.scope, command.ticket, command.generation); break
+          case 'confirm-access': result = store.confirmAccess(command.scope, command.ticket); break
+          case 'read': result = store.read(command.scope, command.request, command.anchorId, command.latest); break
+          case 'write': {
+            const access = { restored: false }
+            const accepted = store.write(command.scope, command.request, command.page, command.options, access)
+            const page = accepted && command.readBack ? store.read(command.scope, command.request) : undefined
+            result = access.restored && command.readBack ? { restoredAccess: true, page } : accepted && command.readBack ? page : accepted
+            break
+          }
+          case 'invalidate': store.invalidate(command.scope, command.timelineItemKey, command.terminal, command.refreshOnly); break
+          case 'invalidate-source': store.invalidateSource(command.sourceKey, command.timelineItemKey, command.terminal, command.refreshOnly); break
+        }
+        return result as T
+      }
+      const port: TimelineCachePort = {
+        isClosed: false,
+        call: execute,
+        flushOnClose: execute,
+        close() {},
+      }
+      const owner = new UnifiedChatTimelineService(
+        {
+          config: { environment: 'test', fileStateDirectory: directory },
+          stateStore: { uniqueCode: async () => 'secret' },
+          requireSession: async () => {
+            if (sessionGate) {
+              const gate = sessionGate
+              sessionGate = undefined
+              await gate.promise
+            }
+            return { userId: 1, refreshToken: 'tok-1' }
+          },
+          authenticatedChatPost: post,
+        } as never,
+        {
+          openSourceRef: async () => ({ kind: 'private_chat', ownerRef: 'chat' }),
+          sourceItem: async () => ({ sourceRef: 'ref', sourceKey: 'source-key', kind: 'private_chat' }),
+          chatTimelineItemKey: async (_user: number, _chat: string, relation: string) => relation,
+        } as never,
+        { projectChatTimelineItems: async () => [] } as never,
+        {} as never,
+        () => port,
+      )
+      return {
+        owner,
+        store,
+        post,
+        commands,
+        setRejectMutations: (value: boolean) => { rejectMutations = value },
+        deferNextSession: () => {
+          sessionGate = Promise.withResolvers<void>()
+          return sessionGate
+        },
+        deferNextReserve: () => {
+          reserveGate = Promise.withResolvers<void>()
+          return reserveGate
+        },
+      }
+    }
+
+    const host1 = makeHost(false)
+    try {
+      // Seed an initial committed window first.
+      await host1.owner.read('ref')
+
+      // Start an older read whose upstream request will later return 1004/2001.
+      const pendingReserve = options.deferReserve ? host1.deferNextReserve() : undefined
+      const olderUpstream = Promise.withResolvers<ReturnType<typeof response>>()
+      host1.post.mockImplementationOnce(() => olderUpstream.promise)
+      const olderRead = host1.owner.read('ref', { limit: 1 }).then(() => undefined, error => error)
+      await vi.waitFor(() => expect(host1.post).toHaveBeenCalledTimes(2))
+
+      // If reserve was deferred, release it right BEFORE account-sync commits the newer grant so
+      // ticket ordering is strictly T_old < T_new when reserve returns, OR keep it unresolved across dispose when workerRejectsOnDispose!
+      if (!options.deferReserve) {
+        // Reserve has already resolved to T_old < T_new; now commit newer account-sync grant!
+        await commitPinnedMessages(host1.owner, 2)
+      } else if (!options.workerRejectsOnDispose) {
+        // Defer reserve across post rejection and dispose(); account-sync commits a newer grant first using store directly after reserving T_old!
+        // First reserve T_old when gate releases AFTER dispose() starts waiting on ticketPromise.
+        await commitPinnedMessages(host1.owner, 2)
+      } else {
+        await commitPinnedMessages(host1.owner, 2)
+      }
+
+      // Now older upstream returns 1004/2001 and pauses in requireSession().
+      const deferredSession = host1.deferNextSession()
+      if (options.workerRejectsOnDispose) host1.setRejectMutations(true)
+      olderUpstream.reject(new ArkmePluginError(options.code, 'older denial', false, options.code === 'arkme-code-2001' ? 404 : 403))
+      await vi.waitFor(() => expect(host1.owner['inFlightMutations'].size).toBe(1))
+
+      // dispose() runs while older 1004/2001 is still awaiting requireSession() (and optionally reserve!).
+      host1.owner.dispose()
+      if (pendingReserve && !options.workerRejectsOnDispose) {
+        // Even if reserve stayed unresolved at dispose(), it MUST NOT degrade to ticketless deny-scope!
+        // Here release pendingReserve only AFTER dispose() kicked off drainOnDispose.
+        pendingReserve.resolve()
+      }
+      await host1.owner.whenDisposed()
+      deferredSession.resolve()
+      pendingReserve?.resolve()
+      expect(await olderRead).toMatchObject({ code: options.code })
+    } finally {
+      host1.owner.dispose()
+      await host1.owner.whenDisposed()
+      host1.store.close()
+    }
+
+    // Restart Host 2 and verify SQLite state!
+    const host2 = makeHost(false)
+    try {
+      // NEVER marked restricted when a newer grant exists!
+      expect(await host2.owner.restrictedSources(1, ['source-key'])).toEqual([])
+      if (!options.deferReserve) {
+        // Original ticket T_old < T_new was carried across dispose/restart -> SQLite rejected stale denial
+        // and BOTH the confirmed window AND synced native bodies stay immediately readable offline!
+        const offline = await host2.owner.read('ref', { cacheOnly: true })
+        expect(offline.items).toHaveLength(2)
+        expect(host2.commands.filter(c => c.kind === 'deny-scope').every(c => c.kind === 'deny-scope' && typeof c.ticket === 'number')).toBe(true)
+      } else if (options.workerRejectsOnDispose) {
+        // Reserve never resolved before crash/dispose -> persisted non-destructive `revalidate-access`
+        // (NEVER ticketless deny-scope): offline read is safely fenced until online confirmation,
+        // while newer grant / restrictedSources remain untouched and online read immediately restores offline access!
+        expect(host2.commands.some(c => c.kind === 'deny-scope')).toBe(false)
+        expect(host2.commands.some(c => c.kind === 'revalidate-access')).toBe(true)
+        await expect(host2.owner.read('ref', { cacheOnly: true })).rejects.toMatchObject({ code: 'chat-timeline-cache-miss' })
+        host2.post.mockResolvedValueOnce(response('reconfirmed-online'))
+        await host2.owner.read('ref')
+        const restored = await host2.owner.read('ref', { cacheOnly: true })
+        expect(restored.items).toHaveLength(2)
+      }
+    } finally {
+      host2.owner.dispose()
+      await host2.owner.whenDisposed()
+      host2.store.close()
+    }
+  }
+
+  // Case 1: Resolved ticket + healthy worker drain on dispose (1004)
+  await runCase({ workerRejectsOnDispose: false, deferReserve: false, code: 'arkme-code-1004' })
+  // Case 2: Resolved ticket + worker unavailable on dispose -> restart replay carries exact original ticket (2001)
+  await runCase({ workerRejectsOnDispose: true, deferReserve: false, code: 'arkme-code-2001' })
+  // Case 3: Unresolved reserve + worker unavailable on dispose -> non-destructive revalidate-access, never ticketless deny-scope
+  await runCase({ workerRejectsOnDispose: true, deferReserve: true, code: 'arkme-code-1004' })
 })

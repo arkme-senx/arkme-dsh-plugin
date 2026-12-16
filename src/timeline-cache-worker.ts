@@ -13,6 +13,7 @@ parentPort!.on('message', ({ id, command, sent }: { id: number; command: Timelin
       case 'sync': value = store.sync(command.command); break
       case 'reserve': value = store.reserve(); break
       case 'deny-scope': value = store.denyScope(command.scope, command.ticket, command.identity); break
+      case 'revalidate-access': store.requireAccessRevalidation(command.scope); break
       case 'retire-windows': store.retireWindows(command.scope, command.ticket, command.generation); break
       case 'confirm-access': value = store.confirmAccess(command.scope, command.ticket); break
       case 'invalidate-all': store.invalidateAll(); break

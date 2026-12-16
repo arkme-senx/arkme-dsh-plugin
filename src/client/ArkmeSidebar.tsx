@@ -171,6 +171,7 @@ import { PrivateGroupCreateDialog } from './PrivateGroupCreateDialog.js'
 import { copyIdentityShareLink } from './IdentityCopyLinkButton.js'
 import { arkmeTopicPathNames } from './source-tree.js'
 import { ArkmeReadTimeoutError, withArkmeReadDeadline } from './read-deadline.js'
+import { ArkmeRequestQueueOverflowError } from '../request-coordinator.js'
 
 function createTimeoutBudget(ms: number): { signal: AbortSignal; reason: ArkmeReadTimeoutError; cleanup: () => void } {
   const controller = new AbortController()
@@ -3207,9 +3208,9 @@ export function ArkmeSurface({
       rawTimelineRefreshScheduler.request()
       return true
     },
-    retry(key: string): boolean {
+    retry(key: string, reason: 'member-profile' | 'other' = 'other'): boolean {
       const accepted = rawTimelineRefreshScheduler.retry(key)
-      if (accepted) timelineWatermarksRef.current.scheduleRefreshReason(activeWatermarkScopeKeyRef.current, 'other')
+      if (accepted) timelineWatermarksRef.current.scheduleRefreshReason(activeWatermarkScopeKeyRef.current, reason)
       return accepted
     },
     begin(consumesRefresh: boolean): () => void {
@@ -4019,6 +4020,7 @@ export function ArkmeSurface({
       timelineWatermarksRef.current.clearScheduledRefreshReason(watermarkScopeKey(sourceKey))
     }
     let pendingMemberProfileCharge = dispatchedRefreshReason === 'member-profile'
+    let memberProfileTransportStarted = false
     const settleMemberProfileCharge = () => {
       if (!pendingMemberProfileCharge) return
       pendingMemberProfileCharge = false
@@ -4175,25 +4177,39 @@ export function ArkmeSurface({
         entryTrace?.('network-start')
         const start = new Map((sourceIsChat ? arkmeChatTimelineDelta.getSnapshotForSource(sourceKey).items : [])
           .map(item => [item.itemUid, item]))
+        const isCacheOnly = pageCursor?.unified?.cacheOnly === true
+        const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false
+        let queueEntered = false
+        let transportStarted = false
+        const transportLifecycle = !isCacheOnly && pendingMemberProfileCharge
+          ? {
+            onQueueEnter: () => { queueEntered = true },
+            onTransportStart: () => { transportStarted = true; memberProfileTransportStarted = true },
+          }
+          : undefined
         const send = (historyTrace?: import('../sdk/index.js').ArkmeSdkTransportOptions['historyTrace']) => callArkme<ArkmeTimelinePage>('source.timeline', {
           sourceRef, limit: refreshWindow === undefined || refreshWindow.unified && pageCursor === undefined ? limit : 100,
           ...(sourceIsChat ? { deferBotProfiles: true } : {}),
           ...(sourceIsChat && !restoredReadableTimeline && intent === 'foreground' ? { firstPaint: true } : {}),
           ...(sourceIsChat && (restoredReadableTimeline || intent === 'refresh' || intent === 'background' || intent === 'tail') ? { background: true } : {}),
           ...(pageCursor === undefined ? {} : { cursor: pageCursor }),
-        }, signal, ...(historyTrace ? [{ historyTrace }] : []))
-        const isCacheOnly = pageCursor?.unified?.cacheOnly === true
-        const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false
+        }, signal, ...(historyTrace || transportLifecycle ? [{
+          ...(historyTrace ? { historyTrace } : {}),
+          ...(transportLifecycle ? { transportLifecycle } : {}),
+        }] : []))
         let result: ArkmeTimelinePage
         try {
           result = historyTiming && timingKind ? await historyTiming.request(timingKind, send) : await send()
         } catch (caught) {
-          if (!isCacheOnly && !isOfflineNow && !isArkmeRequestAbort(caught, controller.signal)) {
+          const rejectedBeforeTransport = caught instanceof ArkmeRequestQueueOverflowError
+            || isArkmeRequestAbort(caught, controller.signal)
+            || (queueEntered && !transportStarted)
+          if (!isCacheOnly && !isOfflineNow && !rejectedBeforeTransport) {
             settleMemberProfileCharge()
           }
           throw caught
         }
-        if (!isCacheOnly && !isOfflineNow) settleMemberProfileCharge()
+        if (!isCacheOnly && !isOfflineNow && (!queueEntered || transportStarted)) settleMemberProfileCharge()
         entryTrace?.('network-ready')
         for (const item of result.items) readStartDeltas.set(item.itemUid, start.get(item.itemUid))
         return result
@@ -4294,8 +4310,19 @@ export function ArkmeSurface({
       }
       // Mounted reaction rows load their own state without delaying the message body.
     } catch (caught) {
+      if (memberProfileTransportStarted && !isArkmeRequestAbort(caught, controller.signal)) {
+        settleMemberProfileCharge()
+      }
       if (isArkmeRequestAbort(caught, controller.signal) || generation !== timelineGenerationRef.current
-        || windowRevision !== timelineWindowRevisionRef.current) return
+        || windowRevision !== timelineWindowRevisionRef.current) {
+        if (pendingMemberProfileCharge && !memberProfileTransportStarted
+          && generation === timelineGenerationRef.current
+          && windowRevision === timelineWindowRevisionRef.current
+          && timelineRequestsRef.current.get(direction)?.controller === controller) {
+          timelineWatermarksRef.current.scheduleRefreshReason(watermarkScopeKey(sourceKey), 'member-profile')
+        }
+        return
+      }
       const selfAccessChanged = source.kind === 'send_to_self' && (invalidatesTimelineAccess(caught) || caught instanceof ArkmeClientError
         && selfFeedAuthorityChanged(caught.body.code))
       const missingConversationRead = !readingAroundRecovery
@@ -4332,6 +4359,11 @@ export function ArkmeSurface({
       // A failed background checkpoint cannot invalidate already confirmed rows.
       // Keep freshness honest without inserting banners into the reading geometry.
       const cached = conversationCacheRef.current.getTimeline(sourceKey)
+      const memberProfileDeferredBeforeTransport = pendingMemberProfileCharge && !memberProfileTransportStarted
+      if (memberProfileDeferredBeforeTransport) {
+        timelineWatermarksRef.current.scheduleRefreshReason(watermarkScopeKey(sourceKey), 'member-profile')
+      }
+      const retryReason: 'member-profile' | 'other' = memberProfileDeferredBeforeTransport ? 'member-profile' : 'other'
       const refreshReconcile = direction === 'refresh' && cached?.unified !== undefined
         ? pendingTimelineReconcile(sourceKey, source.canonicalChatSourceKey, cached.mode === 'around' && cached.newerHasMore === true)
         : undefined
@@ -4343,18 +4375,22 @@ export function ArkmeSurface({
         const staleRetryKey = refreshReconcile?.pending
           ? refreshReconcile.retryKey
           : `${sourceKey}:${invalidationRevision}:${interwovenRevision}`
-        if (timelineRefreshScheduler.retry(staleRetryKey)) return
+        if (timelineRefreshScheduler.retry(staleRetryKey, retryReason)) return
       }
+      const isDeferredQueueFailure = caught instanceof ArkmeRequestQueueOverflowError
+        || (memberProfileDeferredBeforeTransport && caught instanceof ArkmeReadTimeoutError)
       if ((intent === 'refresh' || intent === 'background' || intent === 'tail' || restoredLocalTimeline) && cached !== undefined
         && (cached.items.length > 0 || (cached.unified?.events.length ?? 0) > 0)
-        && isArkmeTransientReadFailure(caught)) {
+        && (isArkmeTransientReadFailure(caught) || isDeferredQueueFailure)) {
         if (cached.cache !== undefined && !cached.cache.stale) {
           const cache = { ...cached.cache, stale: true }
           conversationCacheRef.current.storeTimeline(sourceKey, { ...cached, cache })
           setTimelineView(current => current.sourceKey === sourceKey ? { ...current, cache } : current)
         }
         if (!isRetryableTimelineStale && refreshReconcile?.pending) {
-          timelineRefreshScheduler.retry(refreshReconcile.retryKey)
+          timelineRefreshScheduler.retry(refreshReconcile.retryKey, retryReason)
+        } else if (isDeferredQueueFailure && intent !== 'tail') {
+          timelineRefreshScheduler.retry(`queue:${sourceKey}:${windowRevision}`, retryReason)
         }
         // Let foreground-entry `tail` propagate transient failures to its caller so it schedules
         // a coalesced follow-up refresh once upstream recovers, while still keeping cached rows stale.
@@ -4363,7 +4399,7 @@ export function ArkmeSurface({
       }
       if (!isRetryableTimelineStale && refreshReconcile?.pending
         && caught instanceof ArkmeClientError && caught.body.code === 'arkme-timeout') {
-        timelineRefreshScheduler.retry(refreshReconcile.retryKey)
+        timelineRefreshScheduler.retry(refreshReconcile.retryKey, retryReason)
       }
       if (!deferredLocalEntry || !isTimelineTransportFailure(caught)) {
         entryTrace?.('failed')

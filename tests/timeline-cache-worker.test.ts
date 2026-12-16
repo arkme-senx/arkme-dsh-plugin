@@ -36,3 +36,18 @@ it('keeps cold initialization recoverable after an individual caller deadline wi
     await expect(worker.call({kind:'reserve'})).resolves.toBe(17)
   } finally {worker.close()}
 },10000)
+
+it('drains full foreground queue and shutdown flush commands in FIFO order before close (R9-001)', async () => {
+  const worker = new TimelineCacheWorker('unused', fixture("const seen=[];parentPort.on('message', ({id, command}) => { seen.push(command.kind); const snapshot = command.kind === 'deny-scope' ? [...seen] : undefined; setTimeout(() => { parentPort.postMessage({id, value: snapshot ?? seen.length}); if (command.kind === 'close') parentPort.close(); }, 15); });"))
+  const foreground = Array.from({ length: 32 }, () => worker.call<number>({ kind: 'reserve' }))
+  await expect(worker.call({ kind: 'reserve' })).rejects.toThrow('unavailable')
+  const flushed = worker.flushOnClose<string[]>({ kind: 'deny-scope', scope: 's1', ticket: 5 })
+  expect(worker.isClosed).toBe(true)
+  await expect(worker.call({ kind: 'reserve' })).rejects.toThrow('unavailable')
+  worker.close()
+  expect(await Promise.all(foreground)).toHaveLength(32)
+  const seenAtFlush = await flushed
+  expect(seenAtFlush).toHaveLength(33)
+  expect(seenAtFlush.slice(0, 32).every(kind => kind === 'reserve')).toBe(true)
+  expect(seenAtFlush[32]).toBe('deny-scope')
+})

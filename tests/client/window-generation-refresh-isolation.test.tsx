@@ -112,6 +112,7 @@ function createRealHost(group: ArkmeSourceItem, authenticatedChatPost: ReturnTyp
         case 'invalidate-all': store.invalidateAll(); break
         case 'retire-all-windows': store.retireAllWindows(); break
         case 'deny-scope': result = store.denyScope(command.scope, command.ticket, command.identity); break
+        case 'revalidate-access': store.requireAccessRevalidation(command.scope); break
         case 'retire-windows': store.retireWindows(command.scope, command.ticket, command.generation); break
         case 'confirm-access': result = store.confirmAccess(command.scope, command.ticket); break
         case 'read': result = store.read(command.scope, command.request, command.anchorId, command.latest); break

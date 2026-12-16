@@ -35,6 +35,9 @@ vi.mock('../../src/client/api.js', async importOriginal => {
 })
 
 import { ArkmeSurface } from '../../src/client/ArkmeSidebar.js'
+import { ArkmeReadTimeoutError, withArkmeReadDeadline } from '../../src/client/read-deadline.js'
+import { ArkmeRequestQueueOverflowError } from '../../src/request-coordinator.js'
+import { createArkmeSdk, type ArkmeSdkTransportOptions } from '../../src/sdk/index.js'
 import { arkmeAuthStore } from '../../src/client/auth-store.js'
 import {
   arkmeChatDirectory,
@@ -816,5 +819,242 @@ describe('ArkmeSurface member-profile compensation retry budget (R5-003)', () =>
 
     expect(initialCalls).toBe(1)
     expect(refreshCalls).toBe(2)
+  })
+
+  it('reports onTransportStart=false on real SDK browser queue overflow, queue cancellation, and queue deadline timeout (R9-003)', async () => {
+    const admissionKey = Symbol.for('arkme.browser-loopback-admission.v1')
+    const sharedWindow = window as unknown as Record<symbol, unknown>
+    const previousPool = sharedWindow[admissionKey]
+    const previousLocation = window.location
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { origin: 'http://127.0.0.1:4173', protocol: 'http:' },
+    })
+    delete sharedWindow[admissionKey]
+
+    const inFlightFetches: Array<ReturnType<typeof Promise.withResolvers<Response>>> = []
+    let fetchCalls = 0
+    const sdk = createArkmeSdk({
+      route: '/api/arkme',
+      fetchImpl: (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        fetchCalls += 1
+        const gate = Promise.withResolvers<Response>()
+        inFlightFetches.push(gate)
+        const onAbort = () => gate.reject(new DOMException('The operation was aborted', 'AbortError'))
+        if (init?.signal?.aborted) onAbort()
+        else init?.signal?.addEventListener('abort', onAbort, { once: true })
+        return await gate.promise
+      }) as typeof fetch,
+    })
+
+    const fillers: Array<Promise<unknown>> = []
+    const fillerControllers: AbortController[] = []
+    try {
+      // Saturate the 4 active 'image' lane slots + 256 queued entries in runArkmeBrowserRequest.
+      for (let i = 0; i < 4 + 256; i += 1) {
+        const c = new AbortController()
+        fillerControllers.push(c)
+        fillers.push(sdk.call('source.timeline', { fill: i }, c.signal).catch(() => undefined))
+      }
+      await vi.waitFor(() => expect(fetchCalls).toBe(4))
+
+      // 1. Browser queue overflow MUST throw ArkmeRequestQueueOverflowError BEFORE onTransportStart / fetchImpl!
+      let overflowEntered = 0
+      let overflowStarted = 0
+      await expect(sdk.call('source.timeline', { probe: 'overflow' }, undefined, {
+        transportLifecycle: {
+          onQueueEnter: () => { overflowEntered += 1 },
+          onTransportStart: () => { overflowStarted += 1 },
+        },
+      })).rejects.toBeInstanceOf(ArkmeRequestQueueOverflowError)
+      expect(overflowEntered).toBe(1)
+      expect(overflowStarted).toBe(0)
+      expect(fetchCalls).toBe(4)
+
+      // Free 2 queue slots so we can test queue cancellation and queue deadline timeout while queued behind active fetches.
+      fillerControllers[4]!.abort()
+      fillerControllers[5]!.abort()
+      await Promise.resolve()
+
+      // 2. Queue cancellation MUST abort BEFORE onTransportStart / fetchImpl!
+      let cancelEntered = 0
+      let cancelStarted = 0
+      const cancelController = new AbortController()
+      const cancelledCall = sdk.call('source.timeline', { probe: 'cancel' }, cancelController.signal, {
+        transportLifecycle: {
+          onQueueEnter: () => { cancelEntered += 1 },
+          onTransportStart: () => { cancelStarted += 1 },
+        },
+      })
+      cancelController.abort()
+      await expect(cancelledCall).rejects.toMatchObject({ name: 'AbortError' })
+      expect(cancelEntered).toBe(1)
+      expect(cancelStarted).toBe(0)
+      expect(fetchCalls).toBe(4)
+
+      // 3. Queue deadline timeout MUST reject with ArkmeReadTimeoutError BEFORE onTransportStart / fetchImpl!
+      let timeoutEntered = 0
+      let timeoutStarted = 0
+      const timeoutController = new AbortController()
+      const timedOutCall = withArkmeReadDeadline(
+        readSignal => sdk.call('source.timeline', { probe: 'timeout' }, readSignal, {
+          transportLifecycle: {
+            onQueueEnter: () => { timeoutEntered += 1 },
+            onTransportStart: () => { timeoutStarted += 1 },
+          },
+        }),
+        timeoutController.signal,
+      )
+      timeoutController.abort(new ArkmeReadTimeoutError())
+      await expect(timedOutCall).rejects.toBeInstanceOf(ArkmeReadTimeoutError)
+      expect(timeoutEntered).toBe(1)
+      expect(timeoutStarted).toBe(0)
+      expect(fetchCalls).toBe(4)
+
+      // 4. Release all fillers; once queue recovers, a real call fires onTransportStart AND fetchImpl!
+      for (const c of fillerControllers) c.abort()
+      await Promise.all(fillers)
+      const previousCalls = fetchCalls
+      let realEntered = 0
+      let realStarted = 0
+      const realCall = sdk.call('source.timeline', { probe: 'real' }, undefined, {
+        transportLifecycle: {
+          onQueueEnter: () => { realEntered += 1 },
+          onTransportStart: () => { realStarted += 1 },
+        },
+      })
+      await vi.waitFor(() => expect(fetchCalls).toBe(previousCalls + 1))
+      inFlightFetches.at(-1)!.resolve(new Response(JSON.stringify({ ok: true, value: { ok: 1 } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }))
+      await expect(realCall).resolves.toEqual({ ok: 1 })
+      expect(realEntered).toBe(1)
+      expect(realStarted).toBe(1)
+    } finally {
+      for (const c of fillerControllers) c.abort()
+      await Promise.all(fillers)
+      Object.defineProperty(window, 'location', { configurable: true, value: previousLocation })
+      if (previousPool === undefined) delete sharedWindow[admissionKey]
+      else sharedWindow[admissionKey] = previousPool
+    }
+  })
+
+  it('does not burn member-profile retry budget on browser queue overflow or queue timeout, preserves member-profile reason, and executes strictly 2 real retries after queue recovery (R9-003)', async () => {
+    arkmeUi.selectSource(group)
+
+    const pendingJoin = makeJoinEvent('join-r9-003-queue', '群成员')
+    let refreshAttempt = 0
+    let queueRejections = 0
+    let queueTimeouts = 0
+    let realTransportRefreshes = 0
+
+    state.callArkme.mockImplementation(async (
+      operation: string,
+      params?: any,
+      _signal?: AbortSignal,
+      options?: { transportLifecycle?: ArkmeSdkTransportOptions['transportLifecycle'] },
+    ) => {
+      if (operation === 'user.profile' || operation === 'user.profile.refresh') return { profile: null, cachedAtMillis: 1, revision: 1 }
+      if (operation === 'files.send.tasks') return []
+      if (operation === 'source.interwoven-moments') return { state: 'disabled', moments: [], preparedAtMillis: 1 }
+      if (operation === 'source.members') return { source: group, items: [], total: 0, activeCount: 0 }
+      if (operation === 'source.timeline') {
+        if (params?.cursor?.unified?.mode === 'refresh') {
+          refreshAttempt += 1
+          options?.transportLifecycle?.onQueueEnter?.()
+          // Attempt #1: browser queue overflow BEFORE fetch starts -> 0 transport calls, 0 budget charged, preserves 'member-profile'!
+          if (refreshAttempt === 1) {
+            queueRejections += 1
+            throw new ArkmeRequestQueueOverflowError('image', 'other')
+          }
+          // Attempt #2: deadline timeout while waiting in browser queue BEFORE fetch starts -> 0 transport calls, 0 budget charged, preserves 'member-profile'!
+          if (refreshAttempt === 2) {
+            queueTimeouts += 1
+            throw new ArkmeReadTimeoutError()
+          }
+          // Attempts #3 and #4 (after queue recovers): REAL remote transports!
+          // Both still return memberProfilesPending=true: if queue failures burned budget we'd see 0 real retries;
+          // if queue failures upgraded reason to 'other' we'd see 3 real retries. Must be STRICTLY 2!
+          options?.transportLifecycle?.onTransportStart?.()
+          realTransportRefreshes += 1
+          return makePage(group, [makeMessage(100)], {
+            extraEvents: [realTransportRefreshes === 2 ? makeJoinEvent('join-r9-003-queue', '孙八') : pendingJoin],
+            memberProfilesPending: true,
+            stale: true,
+          })
+        }
+        return makePage(group, [makeMessage(100)], {
+          extraEvents: [pendingJoin],
+          memberProfilesPending: true,
+          stale: true,
+        })
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    await act(async () => {
+      renderer = mountSurface()
+      await new Promise(resolve => setTimeout(resolve, 1600))
+    })
+
+    expect(queueRejections).toBe(1)
+    expect(queueTimeouts).toBe(1)
+    expect(realTransportRefreshes).toBe(2)
+    expect(JSON.stringify(renderer!.toJSON())).toContain('孙八')
+  })
+
+  it('survives 2 consecutive browser queue overflows with 0 transport calls and still executes 2 full real retries after queue recovery (R9-003)', async () => {
+    arkmeUi.selectSource(group)
+
+    const pendingJoin = makeJoinEvent('join-r9-003-double-overflow', '群成员')
+    let refreshAttempt = 0
+    let queueRejections = 0
+    let realTransportRefreshes = 0
+
+    state.callArkme.mockImplementation(async (
+      operation: string,
+      params?: any,
+      _signal?: AbortSignal,
+      options?: { transportLifecycle?: ArkmeSdkTransportOptions['transportLifecycle'] },
+    ) => {
+      if (operation === 'user.profile' || operation === 'user.profile.refresh') return { profile: null, cachedAtMillis: 1, revision: 1 }
+      if (operation === 'files.send.tasks') return []
+      if (operation === 'source.interwoven-moments') return { state: 'disabled', moments: [], preparedAtMillis: 1 }
+      if (operation === 'source.members') return { source: group, items: [], total: 0, activeCount: 0 }
+      if (operation === 'source.timeline') {
+        if (params?.cursor?.unified?.mode === 'refresh') {
+          refreshAttempt += 1
+          options?.transportLifecycle?.onQueueEnter?.()
+          if (refreshAttempt <= 2) {
+            queueRejections += 1
+            throw new ArkmeRequestQueueOverflowError('image', 'other')
+          }
+          options?.transportLifecycle?.onTransportStart?.()
+          realTransportRefreshes += 1
+          const hydrated = realTransportRefreshes >= 2
+          return makePage(group, [makeMessage(100)], {
+            extraEvents: [hydrated ? makeJoinEvent('join-r9-003-double-overflow', '周九') : pendingJoin],
+            memberProfilesPending: !hydrated,
+            stale: !hydrated,
+          })
+        }
+        return makePage(group, [makeMessage(100)], {
+          extraEvents: [pendingJoin],
+          memberProfilesPending: true,
+          stale: true,
+        })
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    await act(async () => {
+      renderer = mountSurface()
+      await new Promise(resolve => setTimeout(resolve, 1600))
+    })
+
+    expect(queueRejections).toBe(2)
+    expect(realTransportRefreshes).toBe(2)
+    expect(JSON.stringify(renderer!.toJSON())).toContain('周九')
   })
 })
