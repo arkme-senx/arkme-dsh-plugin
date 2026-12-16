@@ -254,3 +254,22 @@ it('uses the original paged private directory when the workspace server route is
  expect(mocks.call.mock.calls.some(([op,p])=>op==='team.app.conversations'&&p.cursor==='old-page-2')).toBe(true)
  expect(mocks.call.mock.calls.some(([op])=>op==='team.app.workspace')).toBe(false)
 })
+
+it('still loads team workspace groups when folders probe fails transiently without unsupported code',async()=>{
+ const channel={teamRef:'arkme-team',name:'即我',jotmoId:'arkme_cn',publicRef:'',link:'',enabled:true,revision:1,canManage:true}
+ const ownerGroup={kind:'group_chat' as const,sourceRef:'enc-group',sourceKey:'arkme-group-1',accessKind:'team_delegation' as const,displayName:'即我群聊1号群',activeAtMillis:500,unreadCount:0}
+ mocks.call.mockImplementation(async(op:string)=>{
+  if(op==='team.app.workspace.request')throw new Error('transient timeout')
+  if(op==='team.app.attention')return {team:false,external:false,applications:false}
+  if(op.startsWith('team.app.entries.'))return {schemaVersion:2,items:[],hasMore:false}
+  if(op==='team.app.conversations')return {items:[],hasMore:false}
+  if(op==='team.app.workspace')return {items:[{kind:'group',key:'group-1',activityAt:500,source:ownerGroup,entryKey:'group-pref-1',entryRef:'group-ref-1',isOwner:true}],hasMore:false,complete:true,resetRequired:false,unavailableSources:[]}
+  throw new Error(op)
+ })
+ await act(async()=>{root.render(<Workspace/>);await tick()})
+ await act(async()=>{openTeamMessages({kind:'team',teamRef:channel.teamRef,channel});await tick()})
+ await act(async()=>{await tick()})
+ expect(mocks.call.mock.calls.some(([op])=>op==='team.app.workspace')).toBe(true)
+ expect(host.textContent).toContain('即我群聊1号群')
+ expect(host.textContent).toContain('群主')
+})

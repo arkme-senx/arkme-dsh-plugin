@@ -1074,7 +1074,12 @@ export class TeamAppService {
   private async workspaceRows(raw:Record<string,unknown>,actor:number,teamId:string,signal?:AbortSignal):Promise<import('../team-group-contract.js').TeamWorkspaceEntry[]> {
     const items=await Promise.all(list(raw.items).map(async row=>{
         const key=await this.key(`workspace:${str(row.key)}`,actor),activityAt=num(row.activity_at)
-        if(row.conversation_kind==='team_group')return {kind:'group' as const,key,activityAt,source:await this.groupSource(obj(row.group),actor,teamId),entryKey:teamEntryCloudKey(actor,'group',`${teamId}:${str(obj(row.group).chat_session_uid)}`),entryRef:await this.ref('entry-group',{team_id:recordOwnerId(teamId),group_uid:obj(row.group).chat_session_uid},actor)}
+        if(row.conversation_kind==='team_group'){
+          const rawGroup=obj(row.group)
+          const ownerTeamId=typeof rawGroup.owner_team_id==='number'&&Number.isFinite(rawGroup.owner_team_id)?String(rawGroup.owner_team_id):str(rawGroup.owner_team_id).trim()
+          const isOwner=(str(rawGroup.owner_kind)==='team'&&ownerTeamId===teamId)||str(obj(rawGroup.membership).role)==='owner'
+          return {kind:'group' as const,key,activityAt,source:await this.groupSource(rawGroup,actor,teamId),entryKey:teamEntryCloudKey(actor,'group',`${teamId}:${str(rawGroup.chat_session_uid)}`),entryRef:await this.ref('entry-group',{team_id:recordOwnerId(teamId),group_uid:rawGroup.chat_session_uid},actor),...(isOwner?{isOwner:true}:{})}
+        }
         const c=obj(row.conversation)
         if(row.conversation_kind!=='team_direct'||String(recordOwnerId(c.team_id))!==teamId||c.side!=='team')throw invalid()
         return {kind:'customer' as const,key,activityAt,conversation:{...await this.conversation(c,actor),...(row.source_card?{hasGroupSources:true}:{})},...(row.source_card?{sourceCard:await this.sourceCard(obj(row.source_card),actor,str(c.conversation_uid))}:{})}
