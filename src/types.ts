@@ -982,6 +982,8 @@ export interface ArkmeWorldInteractionItem {
   imageCount: number
   videoCount: number
   voiceCount: number
+  /** Known direct public reply count when reported by the backend; undefined means unknown. */
+  extendCount?: number
 }
 
 export interface ArkmeWorldInteractionPage {

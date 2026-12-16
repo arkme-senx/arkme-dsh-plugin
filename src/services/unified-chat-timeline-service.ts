@@ -894,6 +894,7 @@ export class UnifiedChatTimelineService {
     const post = () => measureConversationReadPhase('upstream', () => this.runtime.authenticatedChatPost(route(protocol),
       protocol === 3 && !source.groupDelegation ? { ...body, recall_policy_cards: true } : body, session, signal, {
       ...(source.groupDelegation ? { chatAccessRef: source.groupDelegation.accessRef } : {}),
+      ...(protocol === 3 ? { extraHeaders: { 'X-Jotmo-Team-Membership-Version': '2' } } : {}),
       chatMessageActionsV2: true,
       lane: background || mode === 'refresh' ? 'background-read' : 'interactive-read',
       key: `unified-timeline:v${protocol}:${JSON.stringify(body)}`, cancelWhenUnobserved: true,
@@ -1118,9 +1119,23 @@ export class UnifiedChatTimelineService {
         projected.push({ ...order, kind: 'notice', text: event.kind === 'group_invite' ? '群聊已创建'
           : '群成员加入了群聊' })
       } else if(event.source==='team_membership') {
+        if(payload.chat_session_uid!==source.ownerRef)throw invalid()
+        const kind=String(payload.kind??'')
+        const teamName=stringValue(payload.team_name).trim()
+        const actorName=stringValue(payload.actor_display_name).trim()
         const labels:Record<string,string>={joined:'加入了群聊',left:'退出了群聊',removed:'已被移出群聊'}
-        if(payload.chat_session_uid!==source.ownerRef||!stringValue(payload.team_name)||!labels[String(payload.kind)])throw invalid()
-        projected.push({...order,kind:'notice',text:`${stringValue(payload.team_name)}团队${labels[String(payload.kind)]}`})
+        if(kind==='owner_transferred_to_team') {
+          projected.push({...order,kind:'notice',text:`群主已变更为「${teamName||'即我团队'}」团队`})
+        } else if(kind==='owner_transferred_to_user') {
+          const teamLabel=teamName?`「${teamName}」团队`:'原团队'
+          projected.push({...order,kind:'notice',text:actorName?`群主已由${teamLabel}变更为 ${actorName}`:`群主已由${teamLabel}变更为个人群主`})
+        } else if(labels[kind]) {
+          if(!teamName)continue
+          projected.push({...order,kind:'notice',text:`${teamName}团队${labels[kind]}`})
+        } else {
+          // Forward-compatible: silently ignore unrecognized future team_membership event kinds.
+          continue
+        }
       } else if (event.source === 'ai_polish') {
         const actor = stringValue(payload.actor_display_name_snapshot)
         const rule = stringValue(payload.rule_name) || stringValue(payload.rule_text)

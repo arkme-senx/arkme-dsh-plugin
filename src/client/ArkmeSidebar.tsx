@@ -10440,7 +10440,7 @@ export function ArkmeSurface({
                   : null
                 const messageAvatar = personalMessageAvatar && item.representation
                   ? <span style={{ position: 'relative', display: 'inline-flex', alignSelf: 'flex-start' }}>
-                    {personalMessageAvatar}<TeamRepresentationBadge value={item.representation} compact />
+                    {personalMessageAvatar}<TeamRepresentationBadge value={item.representation} compact side={presentationIsMe ? 'left' : 'right'} />
                   </span> : personalMessageAvatar
                 const selectionAnchor = arkmeMessageSelectionAnchor(item)
                 const isHighlighted = highlightedTargetUid === row.id || recordReeditHighlightUid === item.itemUid
@@ -11265,7 +11265,8 @@ export function ArkmeSurface({
           <ArkmeWorldSurface
             accountScope={authenticatedAccountKey}
             active={!ui.worldTeamTarget}
-            key={`world:${auth?.environment}:${auth?.userId}:${ui.worldNavigationRevision ?? 0}:${ui.worldInteractionRef ?? ''}`}
+            key={`world:${auth?.environment}:${auth?.userId}`}
+            navigationRevision={ui.worldNavigationRevision ?? 0}
             initialScope={ui.worldInitialScope ?? 'all'}
             actorName={selfProfile?.displayName || selfProfile?.nickname || '我'} actorAvatarRef={selfProfile?.avatarRef}
             {...(ui.worldInteractionRef === undefined ? {} : { notificationRef: ui.worldInteractionRef })}

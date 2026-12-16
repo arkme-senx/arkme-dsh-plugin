@@ -38,7 +38,8 @@ export class GroupRepresentationCodec {
     const s=objectValue(raw);if(!/^[1-9][0-9]*$/.test(stringValue(s.team_id))||!stringValue(s.name)||!stringValue(s.jotmo_id))throw invalid()
     const teamRef=await this.codec.seal('team-app-team',{team_id:s.team_id,viewer:actor,environment:this.runtime.config.environment})
     const selection=readTeamRepresentationSelection({teamRef,membershipKind:s.membership_kind,membershipRevision:s.membership_revision,groupJoinAt:s.group_join_at,...(s.group_membership_uid?{groupMembershipUid:s.group_membership_uid,groupMembershipRevision:s.group_membership_revision}:{})})!
-    return {...selection,name:stringValue(s.name),jotmoId:stringValue(s.jotmo_id)}
+    const avatarUrl=stringValue(s.avatar_url).trim()
+    return {...selection,name:stringValue(s.name),jotmoId:stringValue(s.jotmo_id),...(avatarUrl?{avatarUrl}:{})}
   }
 }
 
@@ -51,5 +52,6 @@ export function readTeamRepresentationDisplay(raw: unknown): import('../team-gro
   if (raw === undefined || raw === null) return undefined
   const value = objectValue(raw), name = stringValue(value.name), jotmoId = stringValue(value.jotmo_id)
   if (!name.trim() || !jotmoId.trim()) throw new ArkmePluginError('team-representation-display-invalid', '团队展示信息无效，请刷新后重试', true, 502)
-  return { name, jotmoId }
+  const avatarUrl = stringValue(value.avatar_url).trim()
+  return { name, jotmoId, ...(avatarUrl ? { avatarUrl } : {}) }
 }
