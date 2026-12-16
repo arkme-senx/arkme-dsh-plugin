@@ -173,6 +173,11 @@ import { arkmeTopicPathNames } from './source-tree.js'
 import { ArkmeReadTimeoutError, withArkmeReadDeadline } from './read-deadline.js'
 import { ArkmeRequestQueueOverflowError } from '../request-coordinator.js'
 
+function isArkmeQueueOverflowError(error: unknown): boolean {
+  return error instanceof ArkmeRequestQueueOverflowError
+    || (error instanceof Error && error.name === 'ArkmeRequestQueueOverflowError')
+}
+
 function createTimeoutBudget(ms: number): { signal: AbortSignal; reason: ArkmeReadTimeoutError; cleanup: () => void } {
   const controller = new AbortController()
   const reason = new ArkmeReadTimeoutError()
@@ -4201,7 +4206,7 @@ export function ArkmeSurface({
         try {
           result = historyTiming && timingKind ? await historyTiming.request(timingKind, send) : await send()
         } catch (caught) {
-          const rejectedBeforeTransport = caught instanceof ArkmeRequestQueueOverflowError
+          const rejectedBeforeTransport = isArkmeQueueOverflowError(caught)
             || isArkmeRequestAbort(caught, controller.signal)
             || (queueEntered && !transportStarted)
           if (!isCacheOnly && !isOfflineNow && !rejectedBeforeTransport) {
@@ -4377,7 +4382,7 @@ export function ArkmeSurface({
           : `${sourceKey}:${invalidationRevision}:${interwovenRevision}`
         if (timelineRefreshScheduler.retry(staleRetryKey, retryReason)) return
       }
-      const isDeferredQueueFailure = caught instanceof ArkmeRequestQueueOverflowError
+      const isDeferredQueueFailure = isArkmeQueueOverflowError(caught)
         || (memberProfileDeferredBeforeTransport && caught instanceof ArkmeReadTimeoutError)
       if ((intent === 'refresh' || intent === 'background' || intent === 'tail' || restoredLocalTimeline) && cached !== undefined
         && (cached.items.length > 0 || (cached.unified?.events.length ?? 0) > 0)

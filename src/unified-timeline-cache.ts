@@ -49,6 +49,8 @@ export class UnifiedTimelineCache {
       CREATE INDEX IF NOT EXISTS retired_generations_ticket ON retired_generations(ticket DESC);
       CREATE TABLE IF NOT EXISTS access_revalidations (scope TEXT PRIMARY KEY, fence INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS access_revalidations_fence ON access_revalidations(fence DESC);
+      CREATE TABLE IF NOT EXISTS access_revalidation_floor (id INTEGER PRIMARY KEY, fence INTEGER NOT NULL);
+      INSERT OR IGNORE INTO access_revalidation_floor VALUES (1,0);
       CREATE TABLE IF NOT EXISTS cache_recovery (id INTEGER PRIMARY KEY, fence INTEGER NOT NULL);
       INSERT OR IGNORE INTO cache_recovery VALUES (1,0);
       CREATE TABLE IF NOT EXISTS pages (scope TEXT NOT NULL, request TEXT NOT NULL, metadata TEXT NOT NULL, touched INTEGER NOT NULL, ticket INTEGER NOT NULL, latest INTEGER NOT NULL, PRIMARY KEY(scope,request));
@@ -101,8 +103,15 @@ export class UnifiedTimelineCache {
   reserve(): number {
     return Number(this.prepare('UPDATE clock SET ticket=ticket+1 WHERE id=1 RETURNING ticket').get()!.ticket)
   }
+  private requiresAccessRevalidation(scope: string): boolean {
+    if (this.prepare('SELECT 1 FROM access_revalidations WHERE scope=?').get(scope) !== undefined) return true
+    const floor = Number(this.prepare('SELECT fence FROM access_revalidation_floor WHERE id=1').get()?.fence ?? 0)
+    if (floor <= 0) return false
+    const grantTicket = Number(this.prepare('SELECT ticket FROM timeline_access_grants WHERE scope=?').get(scope)?.ticket ?? 0)
+    return grantTicket < floor
+  }
   sync(command: ChatSyncCommand): unknown {
-    if (command.action === 'read' && this.prepare('SELECT 1 FROM access_revalidations WHERE scope=?').get(command.scope) !== undefined) {
+    if (command.action === 'read' && this.requiresAccessRevalidation(command.scope)) {
       return undefined
     }
     const result = this.messageSync.command(command)
@@ -126,7 +135,7 @@ export class UnifiedTimelineCache {
     if (occupied > MAX_SYNC_OCCUPIED_BYTES) throw new Error('message-sync-capacity')
   }
   read(scope: string, request: string, anchorId?: string, latest = false): ArkmeTimelinePage | undefined {
-    if (this.prepare('SELECT 1 FROM access_revalidations WHERE scope=?').get(scope) !== undefined) return undefined
+    if (this.requiresAccessRevalidation(scope)) return undefined
     // An anchor selects an actual covered window; never fabricate coverage by concatenating disjoint pages.
     const row = (anchorId
       ? this.prepare('SELECT p.request,p.metadata,p.ticket FROM entries e JOIN pages p ON p.scope=e.scope AND p.request=e.request WHERE e.scope=? AND e.event_id=? ORDER BY p.ticket DESC LIMIT 1').get(scope, anchorId)
@@ -317,10 +326,22 @@ export class UnifiedTimelineCache {
     this.db.exec('BEGIN IMMEDIATE')
     try {
       this.prepare('INSERT INTO access_revalidations VALUES (?,?) ON CONFLICT(scope) DO UPDATE SET fence=max(access_revalidations.fence,excluded.fence)').run(scope, fence)
+      // Prefer pruning uncached/unsynced scopes first; only advance the global revalidation floor
+      // if more than 1024 scopes with active offline rows simultaneously require revalidation.
+      const uncachedOldest = this.prepare(`SELECT fence FROM access_revalidations
+        WHERE scope NOT IN (SELECT scope FROM pages) AND scope NOT IN (SELECT scope FROM message_sync_sessions)
+        ORDER BY fence DESC LIMIT 1 OFFSET 1024`).get()
+      if (uncachedOldest) {
+        this.prepare('UPDATE cache_recovery SET fence=max(fence,?) WHERE id=1').run(uncachedOldest.fence!)
+        this.prepare(`DELETE FROM access_revalidations WHERE fence<=?
+          AND scope NOT IN (SELECT scope FROM pages) AND scope NOT IN (SELECT scope FROM message_sync_sessions)`).run(uncachedOldest.fence!)
+      }
       const oldest = this.prepare('SELECT fence FROM access_revalidations ORDER BY fence DESC LIMIT 1 OFFSET 1024').get()
       if (oldest) {
-        this.prepare('UPDATE cache_recovery SET fence=max(fence,?) WHERE id=1').run(oldest.fence!)
-        this.prepare('DELETE FROM access_revalidations WHERE fence<=?').run(oldest.fence!)
+        const floor = Number(oldest.fence!)
+        this.prepare('UPDATE cache_recovery SET fence=max(fence,?) WHERE id=1').run(floor)
+        this.prepare('UPDATE access_revalidation_floor SET fence=max(fence,?) WHERE id=1').run(floor)
+        this.prepare('DELETE FROM access_revalidations WHERE fence<=?').run(floor)
       }
       this.db.exec('COMMIT')
     } catch (error) { this.db.exec('ROLLBACK'); throw error }
@@ -397,6 +418,7 @@ export class UnifiedTimelineCache {
       this.prepare('INSERT OR REPLACE INTO scopes SELECT scope,? FROM contents GROUP BY scope').run(ticket)
       this.prepare('UPDATE scopes SET fence=?').run(ticket)
       this.db.exec(`DELETE FROM entries; DELETE FROM pages; DELETE FROM page_generations; DELETE FROM contents; DELETE FROM retired_generations; DELETE FROM access_revalidations;
+        UPDATE access_revalidation_floor SET fence=0 WHERE id=1;
         UPDATE message_sync_work SET pending=1,stored_revision=-1,retry_at=0
         WHERE scope IN (SELECT scope FROM message_sync_sessions WHERE accessible=1);`)
       this.db.exec('COMMIT')

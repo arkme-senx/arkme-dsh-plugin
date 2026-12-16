@@ -119,7 +119,9 @@ it('keeps authoritative membership invalidations queued through an overflow of u
   congested = false
   delivered.length = 0
   await expect(owner.read('ref', { cacheOnly: true })).rejects.toMatchObject({ code: 'chat-timeline-cache-miss' })
-  expect(delivered.slice(0, 2)).toEqual(['invalidate-all', 'deny-scope'])
+  // Since `reserve` failed during congestion (no SQLite ticket), membership revocation degrades safely to
+  // non-destructive `revalidate-access` and still survives the 600-item invalidation overflow after `invalidate-all`.
+  expect(delivered.slice(0, 2)).toEqual(['invalidate-all', 'revalidate-access'])
 })
 
 it('publishes only after the complete refresh and tail are committed, and restarts from that window', async () => {
@@ -2245,4 +2247,47 @@ it('preserves the original SQLite ticket across dispose and restart so an older 
   await runCase({ workerRejectsOnDispose: true, deferReserve: false, code: 'arkme-code-2001' })
   // Case 3: Unresolved reserve + worker unavailable on dispose -> non-destructive revalidate-access, never ticketless deny-scope
   await runCase({ workerRejectsOnDispose: true, deferReserve: true, code: 'arkme-code-1004' })
+})
+
+it('degrades online 1004/2001 to non-destructive revalidate-access when reserve fails so a newer account-sync grant is never overwritten (R10-001)', async () => {
+  let rejectReserve = false
+  const delivered: TimelineCacheCommand[] = []
+  const { owner, post } = setup(false, false, port => ({
+    isClosed: false,
+    close() { port.close() },
+    async call<T>(command: TimelineCacheCommand): Promise<T> {
+      if (rejectReserve && command.kind === 'reserve') throw new Error('worker foreground queue full')
+      delivered.push(command)
+      return await port.call<T>(command)
+    },
+  }))
+  const access = vi.fn()
+  owner.onTimelineAccess = access
+
+  // 1. Worker foreground queue rejects reserve() when the older read starts -> ticket resolves to undefined.
+  rejectReserve = true
+  const olderUpstream = Promise.withResolvers<ReturnType<typeof response>>()
+  post.mockImplementationOnce(() => olderUpstream.promise)
+  const olderRead = owner.read('ref').then(() => undefined, error => error)
+  await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(1))
+
+  // 2. Worker queue clears and account-sync commits a newer accessible grant with synced native bodies!
+  rejectReserve = false
+  await commitPinnedMessages(owner, 2)
+
+  // 3. Older read now finishes online with 1004 (no SQLite ticket!) -> MUST emit revalidate-access, NEVER ticketless deny-scope!
+  delivered.length = 0
+  olderUpstream.reject(new ArkmePluginError('arkme-code-1004', 'older denial without ticket', false, 403))
+  expect(await olderRead).toMatchObject({ code: 'arkme-code-1004' })
+
+  expect(delivered.some(cmd => cmd.kind === 'deny-scope')).toBe(false)
+  expect(delivered.some(cmd => cmd.kind === 'revalidate-access')).toBe(true)
+  expect(access.mock.calls.filter(([, , verdict]) => verdict === 'restricted')).toHaveLength(0)
+  expect(await owner.restrictedSources(1, ['source-key'])).toEqual([])
+  // Offline reads remain safely fenced until online confirmation, then restore full synced messages immediately!
+  await expect(owner.read('ref', { cacheOnly: true })).rejects.toMatchObject({ code: 'chat-timeline-cache-miss' })
+  post.mockResolvedValueOnce(response('reconfirmed-after-r10-001'))
+  await owner.read('ref')
+  const restored = await owner.read('ref', { cacheOnly: true })
+  expect(restored.items).toHaveLength(2)
 })

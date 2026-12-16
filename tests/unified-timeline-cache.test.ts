@@ -340,3 +340,75 @@ it('keeps a cutoff for in-flight writes when compacting window-only conversation
     expect(store.write('original', 'current', page())).toBe(true)
   } finally { store.close() }
 })
+
+it('never reopens unconfirmed offline pages or synced message bodies when compacting access_revalidations past 1024 entries (R10-003)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'arkme revalidation compaction ')); directories.push(dir)
+  let store = new UnifiedTimelineCache(dir)
+  try {
+    // 1. Seed target scope with BOTH a committed projection window AND independently synced native message bodies.
+    const targetScope = 'scope-target'
+    store.write(targetScope, 'initial', page('target-window'), { latest: true, confirmAccess: true })
+    const { epoch } = store.sync({ action: 'begin', account: 'test:1' }) as { epoch: number }
+    const session = {
+      uid: 'chat-target', kind: 1, membership: 1, accessible: true, complete: true,
+      position: { cursor: 10, initialized: true, membership_version: 1 }, cacheRequired: false,
+      scope: targetScope, sourceKey: 'key-target',
+      work: [{ id: 'm1', revision: 1, version: 1, state: 'available' as const, sequence: 1, unread: true, eventId: 'ev:m1', itemKey: 'k:m1' }],
+    }
+    const manifestPage = { manifest: true, checkpoint: 'cp-1', hasMore: false, retry: false, sessions: [session] }
+    store.sync({ action: 'manifest', account: 'test:1', epoch, expectedCheckpoint: '', page: manifestPage, ticket: store.reserve(), now: 0 })
+    store.sync({ action: 'freeze', account: 'test:1', epoch })
+    store.sync({
+      action: 'commit', account: 'test:1', epoch, expectedCheckpoint: 'cp-1', ticket: store.reserve(), now: 0,
+      page: {
+        ...manifestPage, manifest: false,
+        sessions: [{
+          ...session,
+          work: [{
+            ...session.work[0]!,
+            event: {
+              eventId: 'ev:m1', kind: 'message' as const, source: 'messages' as const, occurredAtMillis: 100, orderTie: 'm1', contentStatus: 'available' as const,
+              item: { itemUid: 'm1', sequence: 1, recordOwnerUserId: 2, recordVersion: 1, timelineItemKey: 'k:m1', textContent: 'synced-body' } as never,
+            },
+          }],
+        }],
+      },
+    })
+
+    // 2. Fence targetScope, then push >1024 additional scopes WITH live cached rows to force global floor compaction!
+    store.requireAccessRevalidation(targetScope)
+    for (let i = 0; i < 1030; i += 1) {
+      const s = `scope-burst-${i}`
+      if (i < 10) store.write(s, 'initial', page(`w-${i}`), { latest: true, confirmAccess: true })
+      store.requireAccessRevalidation(s)
+    }
+    // Also force hard table eviction of targetScope itself (e.g. if >1024 live-session scopes existed) by adding 1025 session-backed scopes:
+    const db = new DatabaseSync(join(dir, TIMELINE_CACHE_FILE))
+    try {
+      db.exec('BEGIN IMMEDIATE')
+      const insertSession = db.prepare(`INSERT OR IGNORE INTO message_sync_sessions(account,uid,scope,source_key,kind,membership,position,accessible)
+        VALUES ('test:1',?,?,?,1,1,'{}',1)`)
+      for (let i = 0; i < 1026; i += 1) insertSession.run(`u-${i}`, `live-scope-${i}`, `k-${i}`)
+      db.exec('COMMIT')
+    } finally { db.close() }
+    for (let i = 0; i < 1026; i += 1) store.requireAccessRevalidation(`live-scope-${i}`)
+
+    // 3. Verify targetScope row was compacted out of access_revalidations, YET BOTH read() AND sync('read') remain blocked across restart!
+    store.close(); store = new UnifiedTimelineCache(dir)
+    const inspect = new DatabaseSync(join(dir, TIMELINE_CACHE_FILE), { readOnly: true })
+    try {
+      expect(inspect.prepare('SELECT COUNT(*) AS n FROM access_revalidations').get()?.n).toBeLessThanOrEqual(1024)
+      expect(inspect.prepare('SELECT fence FROM access_revalidations WHERE scope=?').get(targetScope)).toBeUndefined()
+      expect(Number(inspect.prepare('SELECT fence FROM access_revalidation_floor WHERE id=1').get()?.fence ?? 0)).toBeGreaterThan(0)
+    } finally { inspect.close() }
+
+    expect(store.read(targetScope, '', undefined, true)).toBeUndefined()
+    expect(store.sync({ action: 'read', scope: targetScope, limit: 20 })).toBeUndefined()
+
+    // 4. Online confirmation with a newer ticket clears the floor constraint for targetScope and restores offline reads!
+    const freshTicket = store.reserve()
+    expect(store.confirmAccess(targetScope, freshTicket)).toBe(true)
+    expect(store.read(targetScope, '', undefined, true)?.unified?.events[0]).toMatchObject({ text: 'target-window' })
+    expect((store.sync({ action: 'read', scope: targetScope, limit: 20 }) as { events: unknown[] } | undefined)?.events).toHaveLength(1)
+  } finally { store.close() }
+})
