@@ -3,6 +3,7 @@ import type { TeamRepresentationSendOptions, TeamRepresentationSnapshot } from '
 import type { ArkmeHostPolicy } from './host-policy.js'
 import type { ArkmeTeamAvatar } from './team-profile-contract.js'
 import type { RecordOwnerId } from './record-owner-id.js'
+import type { ArkmeRecordingOriginKind } from './recording-origin-shared.js'
 export type { ArkmeLinkMetadata } from './link-metadata.js'
 export type {
   ArkmeDocsLinkPreview,
@@ -3727,6 +3728,8 @@ export interface ArkmeRecordingPlayback {
   mimeType: string
   startOffsetMillis: number
   endOffsetMillis: number
+  /** Optional recording origin kind projected by jotmo-audio for client-side playback loudness normalization. */
+  originKind?: ArkmeRecordingOriginKind
 }
 
 export interface ArkmeRecordingSpeakerCandidate {

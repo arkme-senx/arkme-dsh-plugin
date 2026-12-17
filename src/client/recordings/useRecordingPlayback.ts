@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ArkmeRecordingPlayback, ArkmeRecordingWorkbenchItem } from '../../types.js'
 import { callArkme } from '../api.js'
+import { requiresPendantPlaybackLoudnessBoost } from './pendant-playback-dsp.js'
+import { attachPendantPlaybackEnhancer, warmUpPendantPlaybackAudioContext } from './pendant-playback-enhancer.js'
 
 export function recordingItemPlaybackRef(item: ArkmeRecordingWorkbenchItem): string {
   return item.playable === false ? '' : item.retainedPlaybackRef || item.itemRef
@@ -119,12 +121,24 @@ export function useRecordingPlayback(mediaPath: string, loadFollowing?: (last: A
       audio.addEventListener('pause', onPause)
       audio.addEventListener('ended', onEnded)
       audio.addEventListener('error', onError)
+      const enhancement = requiresPendantPlaybackLoudnessBoost(playback.originKind)
+        ? attachPendantPlaybackEnhancer(audio, playback.originKind)
+        : undefined
       cleanupRef.current = () => {
+        enhancement?.detach()
         audio.removeEventListener('timeupdate', onTimeUpdate)
         audio.removeEventListener('play', onPlay)
         audio.removeEventListener('pause', onPause)
         audio.removeEventListener('ended', onEnded)
         audio.removeEventListener('error', onError)
+      }
+      if (enhancement !== undefined) {
+        await enhancement.ready
+        if (requestRevisionRef.current !== requestRevision || audioRef.current?.audio !== audio) {
+          enhancement.detach()
+          audio.pause()
+          return
+        }
       }
       setActiveItemRef(recordingItemPlaybackRef(item))
       await audio.play()
@@ -214,6 +228,7 @@ export function useRecordingPlayback(mediaPath: string, loadFollowing?: (last: A
   }, [currentItems, stop])
 
   const playItem = async (item: ArkmeRecordingWorkbenchItem, seekAtMillis = item.startAtMillis, stopAtMillis?: number) => {
+    warmUpPendantPlaybackAudioContext()
     if (stopAtMillis !== undefined && (!Number.isFinite(stopAtMillis) || !Number.isFinite(seekAtMillis)
       || seekAtMillis < item.startAtMillis || stopAtMillis > item.endAtMillis || stopAtMillis <= seekAtMillis)) {
       stop(); setError('试听范围无效'); return
@@ -223,6 +238,7 @@ export function useRecordingPlayback(mediaPath: string, loadFollowing?: (last: A
   }
 
   const playAt = async (items: readonly ArkmeRecordingWorkbenchItem[], selectedAtMillis: number) => {
+    warmUpPendantPlaybackAudioContext()
     const ordered = items.filter(recordingItemPlaybackRef).sort((left, right) => left.startAtMillis - right.startAtMillis
       || left.endAtMillis - right.endAtMillis || left.itemId.localeCompare(right.itemId))
     const index = ordered.findIndex(item => selectedAtMillis >= item.startAtMillis && selectedAtMillis < item.endAtMillis)
@@ -296,6 +312,9 @@ export function useRecordingPlayback(mediaPath: string, loadFollowing?: (last: A
     }
     try {
       setError('')
+      if (requiresPendantPlaybackLoudnessBoost(audioRef.current?.playback.originKind)) {
+        warmUpPendantPlaybackAudioContext()
+      }
       await audio.play()
     } catch (reason) {
       if (audioRef.current?.audio !== audio) return

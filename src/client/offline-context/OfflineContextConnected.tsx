@@ -10,6 +10,8 @@ import { OfflineContextPending } from './OfflineContextPending.js'
 import { OfflineContextCard } from './OfflineContextCard.js'
 import { tr } from '../locale.js'
 import { arkmeChatTimelineDelta } from '../chat-directory-store.js'
+import { requiresPendantPlaybackLoudnessBoost } from '../recordings/pendant-playback-dsp.js'
+import { attachPendantPlaybackEnhancer, warmUpPendantPlaybackAudioContext } from '../recordings/pendant-playback-enhancer.js'
 
 const sdk = createArkmeSdk()
 type Options = { messageRef: string; label: string }[]
@@ -35,6 +37,18 @@ function ConnectedCard({ entryRef, revision, source, relinkOptions, onChanged }:
   const [transcript, setTranscript] = useState<OfflineContextTranscript>()
   const id = useId()
   const lifecycle = useRef<AbortController | undefined>(undefined)
+  const playbackEnhancers = useRef<Map<HTMLAudioElement, () => void>>(new Map())
+  const playbackDialogGen = useRef(0)
+  const playbackRequestGen = useRef(0)
+  useEffect(() => {
+    const gen = ++playbackDialogGen.current
+    return () => {
+      if (playbackDialogGen.current === gen) playbackDialogGen.current += 1
+      for (const detach of playbackEnhancers.current.values()) detach()
+      playbackEnhancers.current.clear()
+    }
+  }, [playback])
+  useEffect(() => () => { playbackRequestGen.current += 1 }, [entryRef, revision, refresh])
   useEffect(() => {
     const controller = new AbortController(); lifecycle.current = controller
     return () => controller.abort()
@@ -96,7 +110,15 @@ function ConnectedCard({ entryRef, revision, source, relinkOptions, onChanged }:
       arkmeUi.showConversationTarget(source, item.itemUid, item.sendAtMillis, item.recordOwnerUserId)
     },
     openTranscript: async transcriptRef => { const signal = lifecycle.current?.signal; const value = await sdk.offlineContext({ operation: 'transcript', transcriptRef }, signal); signal?.throwIfAborted(); setTranscript(value as OfflineContextTranscript) },
-    play: async playbackRef => { const signal = lifecycle.current?.signal; const value = await sdk.offlineContext({ operation: 'playback', playbackRef }, signal); signal?.throwIfAborted(); setPlayback(value as OfflineContextPlayback) },
+    play: async playbackRef => {
+      warmUpPendantPlaybackAudioContext()
+      const reqGen = ++playbackRequestGen.current
+      const signal = lifecycle.current?.signal
+      const value = await sdk.offlineContext({ operation: 'playback', playbackRef }, signal)
+      signal?.throwIfAborted()
+      if (playbackRequestGen.current !== reqGen) return
+      setPlayback(value as OfflineContextPlayback)
+    },
   }), [changed, source])
   return <>
     {error && <p role="alert">{error}<button type="button" onClick={() => setRefresh(n => n + 1)}>{tr('重新读取')}</button></p>}
@@ -107,8 +129,26 @@ function ConnectedCard({ entryRef, revision, source, relinkOptions, onChanged }:
           .then(changed).catch(() => { if (!lifecycle.current?.signal.aborted) setError(tr('重试未能确认结果，请稍后核对状态。')) })
       }}>{tr('重试原操作')}</button>)}
     </p>}
-    {playback && <ArkmeConfirmDialog titleId={id} title={tr('回听所选原文')} description={tr('播放本次交流所选的录音片段。')} busy={false} confirmLabel={tr('知道了')} busyLabel="" onConfirm={() => setPlayback(undefined)} onClose={() => setPlayback(undefined)}>
+    {playback && <ArkmeConfirmDialog titleId={id} title={tr('回听所选原文')} description={tr('播放本次交流所选的录音片段。')} busy={false} confirmLabel={tr('知道了')} busyLabel="" onConfirm={() => { playbackRequestGen.current += 1; setPlayback(undefined) }} onClose={() => { playbackRequestGen.current += 1; setPlayback(undefined) }}>
       {playback.clips.map((clip, index) => <audio key={clip.playbackRef} controls aria-label={`${tr('原文音频')} ${index + 1}`} src={sdk.mediaUrl(clip.playbackRef)}
+        onPlay={event => {
+          if (!requiresPendantPlaybackLoudnessBoost(clip.originKind)) return
+          warmUpPendantPlaybackAudioContext()
+          const audio = event.currentTarget
+          if (playbackEnhancers.current.has(audio)) return
+          const gen = playbackDialogGen.current
+          const handle = attachPendantPlaybackEnhancer(audio, clip.originKind)
+          playbackEnhancers.current.set(audio, handle.detach)
+          void handle.ready.then(attached => {
+            if (playbackDialogGen.current !== gen) {
+              handle.detach()
+              return
+            }
+            if (!attached && playbackEnhancers.current.get(audio) === handle.detach) {
+              playbackEnhancers.current.delete(audio)
+            }
+          })
+        }}
         onLoadedMetadata={event => { event.currentTarget.currentTime = clip.startOffsetMillis / 1000 }}
         onTimeUpdate={event => { const audio = event.currentTarget; if (audio.currentTime >= clip.endOffsetMillis / 1000) audio.pause() }}
         onSeeking={event => { const audio = event.currentTarget; const start = clip.startOffsetMillis / 1000, end = clip.endOffsetMillis / 1000; if (audio.currentTime < start || audio.currentTime > end) audio.currentTime = start }} />)}
