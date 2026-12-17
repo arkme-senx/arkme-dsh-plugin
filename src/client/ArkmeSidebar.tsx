@@ -8225,6 +8225,7 @@ export function ArkmeSurface({
       if (!live) return []
       const { auditStatus: _liveAuditStatus, ...liveBase } = live
       return [{ ...liveBase, itemUid: uid, status: receipt?.status ?? 1,
+        ...(receipt?.sendAtMillis === undefined ? {} : { sendAtMillis: receipt.sendAtMillis }),
         ...(receipt?.auditStatus === undefined ? {} : { auditStatus: receipt.auditStatus }),
         ...(receipt?.sequence === undefined ? {} : { sequence: receipt.sequence }) }]
     })

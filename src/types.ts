@@ -3198,6 +3198,8 @@ export interface ArkmeSourceSendResult {
   /** Server-side moderation status (0/2=pass, 1=pending, 3=rejected), separated from delivery/hydration status. */
   auditStatus?: number
   sequence?: number
+  /** Authoritative server send time confirmed for a personal Record send. */
+  sendAtMillis?: number
   localState: 'synced' | 'failed'
   error?: string
   warningText?: string

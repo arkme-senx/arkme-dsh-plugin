@@ -76,8 +76,12 @@ export function createArkmeFileTransfers(options: {
         const taskCreatedAtMillis = 'createdAtMillis' in input && typeof input.createdAtMillis === 'number'
           ? input.createdAtMillis
           : undefined
-        const refreshStalePersonalSendAt = taskCreatedAtMillis !== undefined
-          && Date.now() - taskCreatedAtMillis > STALE_PERSONAL_SEND_AT_MS
+        const recoveredFromAdmission = 'recoveredFromAdmission' in input && input.recoveredFromAdmission === true
+        const intentAgeAnchor = recoveredFromAdmission && input.content.sendAtMillis !== undefined
+          ? Math.min(taskCreatedAtMillis ?? input.content.sendAtMillis, input.content.sendAtMillis)
+          : taskCreatedAtMillis
+        const refreshStalePersonalSendAt = intentAgeAnchor !== undefined
+          && Date.now() - intentAgeAnchor > STALE_PERSONAL_SEND_AT_MS
         let result = await options.chat.sendSourceRich(input.sourceRef, {
           ...input.content,
           ...(ordinaryAssets.length === 0 ? {} : { assets: ordinaryAssets }),

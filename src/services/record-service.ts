@@ -2034,6 +2034,14 @@ export class RecordService {
         ...(hashTags.length===0 && !pending.excerpt ? {} : {content_payload:{payload_kind:1,schema_version:1,text_state:1,text_format:'plain',...(hashTags.length?{hash_tags:hashTags}:{}),...(pending.excerpt?{excerpt:pending.excerpt}:{})}}),
         send_at: sendAt,
       })
+      const discardStalePending = async (currentPending: ArkmePendingWrite): Promise<void> => {
+        await this.runtime.stateStore.discardPending(session.userId, currentPending)
+        const remaining = (await this.runtime.stateStore.listPending(session.userId))
+          .find(item => item.recordUid === currentPending.recordUid)
+        if (remaining !== undefined) {
+          await this.runtime.stateStore.discardPending(session.userId, remaining)
+        }
+      }
       const settleAcceptedReceipt = async (
         currentPending: ArkmePendingWrite,
         receipt: Extract<PersonalRecordWriteReceipt, { state: 'accepted' }>,
@@ -2041,8 +2049,12 @@ export class RecordService {
         if (receipt.completionStatus === 'completed') {
           if (receipt.currentVersion === 1 && receipt.recordStatus === 1) {
             await this.syncCreatedRecordTags(currentPending.recordUid, ownText, session.userId, options?.signal, undefined, noteStart)
+            await this.runtime.stateStore.markSynced(session.userId, currentPending.recordUid, receipt.recordStatus, receipt.acceptedAt)
+          } else {
+            // Server record has been edited (v2+) or deleted/purged: remove the stale v0 pending
+            // row atomically instead of promoting pre-edit outbox text as synced cache content.
+            await discardStalePending(currentPending)
           }
-          await this.runtime.stateStore.markSynced(session.userId, currentPending.recordUid, receipt.recordStatus, receipt.acceptedAt)
           return { recordUid: currentPending.recordUid, status: receipt.recordStatus }
         }
         let synced = await this.syncPendingSendAt(session.userId, currentPending, receipt.acceptedAt)
@@ -2055,13 +2067,37 @@ export class RecordService {
             return { recordUid: currentPending.recordUid, status: receipt.recordStatus }
           }
         }
-        const replayed = await this.createPersonalRecord<Record<string, unknown>>(
-          '/api/v1/records/create',
-          createBody(receipt.acceptedAt),
-          session,
-          options?.signal,
-          { omitSelfRoleSnapshot: true },
-        )
+        if (receipt.currentVersion !== 1 || receipt.recordStatus !== 1) {
+          // Record was edited or deleted while completion is still pending; do not replay v1 create.
+          throw new ArkmePluginError('record-send-completion-pending', '记录已受理，服务端正在补齐同步，请稍后重试', true, 409)
+        }
+        let replayed: Record<string, unknown>
+        try {
+          replayed = await this.createPersonalRecord<Record<string, unknown>>(
+            '/api/v1/records/create',
+            createBody(receipt.acceptedAt),
+            session,
+            options?.signal,
+            { omitSelfRoleSnapshot: true },
+          )
+        } catch (replayError) {
+          if (!isRecordCreateRejection(replayError)) throw replayError
+          let refreshedReceipt: PersonalRecordWriteReceipt
+          try {
+            refreshedReceipt = await readPersonalRecordWriteReceipt(this.runtime, session, currentPending.recordUid, options?.signal)
+          } catch {
+            throw replayError
+          }
+          if (refreshedReceipt.state === 'accepted') {
+            if (refreshedReceipt.completionStatus === 'completed') {
+              return await settleAcceptedReceipt(synced.pending, refreshedReceipt)
+            }
+            if (refreshedReceipt.currentVersion !== 1 || refreshedReceipt.recordStatus !== 1) {
+              throw new ArkmePluginError('record-send-completion-pending', '记录已受理，服务端正在补齐同步，请稍后重试', true, 409)
+            }
+          }
+          throw replayError
+        }
         const result = {
           recordUid: stringValue(replayed.record_uid) || currentPending.recordUid,
           status: numberValue(replayed.status) || receipt.recordStatus,

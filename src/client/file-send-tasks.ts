@@ -50,7 +50,7 @@ export function fileTaskTimelineItem(task: ArkmeFileSendTask): ArkmeTimelineItem
   const blocks = [...assetBlocks, ...localBlocks].sort((a, b) => (order.get(a.key) ?? Infinity) - (order.get(b.key) ?? Infinity)).map((entry, index) => ({ ...entry.block, sortOrder: index }))
   return {
     itemUid: task.result?.itemUid ?? task.recordUid, ...(task.relationUid ? { timelineOrderTie: task.relationUid } : {}), title: task.content.title ?? '', textContent: task.content.textContent ?? '', textFormat: task.content.textFormat ?? 'plain',
-    sendAtMillis: task.content.sendAtMillis ?? task.createdAtMillis, senderName: '我', isMe: true, status: task.result?.status ?? 0, displayKind: 0,
+    sendAtMillis: task.result?.sendAtMillis ?? task.content.sendAtMillis ?? task.createdAtMillis, senderName: '我', isMe: true, status: task.result?.status ?? 0, displayKind: 0,
     ...(task.result?.auditStatus === undefined ? {} : { auditStatus: task.result.auditStatus }),
     ...(task.content.recordDurationMillis === undefined ? {} : { recordDurationMillis: task.content.recordDurationMillis }),
     ...(task.content.captureContext === undefined ? {} : { captureContext: task.content.captureContext }),

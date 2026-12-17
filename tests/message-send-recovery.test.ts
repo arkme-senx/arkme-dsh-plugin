@@ -7,6 +7,7 @@ import { ArkmePluginError, ServiceRuntime, type ArkmeServiceConfig } from '../sr
 import { ChatService } from '../src/services/chat-service.js'
 import { RecordService } from '../src/services/record-service.js'
 import { createArkmeFileTransfers } from '../src/file-transfer-owner.js'
+import { fileTaskTimelineItem } from '../src/client/file-send-tasks.js'
 import type { ArkmeFileSendTask } from '../src/file-transfer-contract.js'
 
 const owners: FileTransfers[] = [], directories: string[] = []
@@ -264,7 +265,7 @@ it('reconciles personal record receipts via /records/receipt/get and falls back 
   } as unknown as ChatService
   const check = () => ChatService.prototype.confirmSourceSend.call(service, input)
 
-  // Primary receipt endpoint: exact not_accepted, pending completion (forces replay), and completed.
+  // Primary receipt endpoint: not_accepted, active v1 pending (replayable), v2+/deleted pending (inconclusive), and completed (with accepted_at).
   post.mockResolvedValueOnce({ record_uid: input.recordUid, accepted: false, record_exists: false })
   await expect(check()).resolves.toBe(false)
   post.mockResolvedValueOnce({
@@ -274,9 +275,19 @@ it('reconciles personal record receipts via /records/receipt/get and falls back 
   await expect(check()).resolves.toBe(false)
   post.mockResolvedValueOnce({
     record_uid: input.recordUid, accepted: true, accepted_at: 1000,
+    record_exists: true, record_status: 1, current_version: 2, completion_status: 'pending',
+  })
+  await expect(check()).resolves.toBeUndefined()
+  post.mockResolvedValueOnce({
+    record_uid: input.recordUid, accepted: true, accepted_at: 1000,
+    record_exists: true, record_status: 2, current_version: 1, completion_status: 'pending',
+  })
+  await expect(check()).resolves.toBeUndefined()
+  post.mockResolvedValueOnce({
+    record_uid: input.recordUid, accepted: true, accepted_at: 1000,
     record_exists: true, record_status: 1, current_version: 2, completion_status: 'completed',
   })
-  await expect(check()).resolves.toMatchObject({ itemUid: input.recordUid, status: 1, localState: 'synced' })
+  await expect(check()).resolves.toMatchObject({ itemUid: input.recordUid, status: 1, sendAtMillis: 1000, localState: 'synced' })
   expect(invalidateRecordProjection).toHaveBeenCalledTimes(1)
 
   // Legacy fallback when both /records/receipt/get and /records/write-receipt/get return 404.
@@ -395,10 +406,10 @@ it('refreshes stale (>5m) send_at on desktop FileTransfers send_to_self retry an
   })
 
   // Run each case sequentially so ordered same-source text tasks never mask one another.
-  for (const [uid, text] of [
-    [recordUidRefresh, '离线超时重传快记'],
-    [recordUidPending, '首发部分落库快记'],
-    [recordUidCompleted, '首发已完成快记'],
+  for (const [uid, text, expectedResultSendAt] of [
+    [recordUidRefresh, '离线超时重传快记', retryTime],
+    [recordUidPending, '首发部分落库快记', baseTime],
+    [recordUidCompleted, '首发已完成快记', baseTime],
   ] as const) {
     failPhase = true
     vi.setSystemTime(baseTime)
@@ -409,11 +420,15 @@ it('refreshes stale (>5m) send_at on desktop FileTransfers send_to_self retry an
     vi.setSystemTime(retryTime)
     await owner.retry(task.taskRef)
     await owner.settled()
-    expect((await owner.tasks()).find(t => t.taskRef === task.taskRef)).toMatchObject({
+    const settledTask = (await owner.tasks()).find(t => t.taskRef === task.taskRef)!
+    expect(settledTask).toMatchObject({
       state: 'sent',
       createdAtMillis: baseTime,
       content: { sendAtMillis: baseTime },
+      result: { sendAtMillis: expectedResultSendAt },
     })
+    // R2-004: confirmed bubble uses authoritative result.sendAtMillis while disk task.content stays frozen.
+    expect(fileTaskTimelineItem(settledTask).sendAtMillis).toBe(expectedResultSendAt)
   }
 
   const retryCreates = requests.filter(r => !r.failPhase && r.path === '/api/v1/records/create')
@@ -423,6 +438,87 @@ it('refreshes stale (>5m) send_at on desktop FileTransfers send_to_self retry an
   ])
   // Completed v2 record settled directly via receipt without any create replay after initial drop.
   expect(retryCreates.some(r => r.body.record_uid === recordUidCompleted)).toBe(false)
+
+  // R2-001: admission recovery (>5m with no prior Host task) refreshes send_at when unaccepted,
+  // preserves exact 5m boundary, and settles immediately with authoritative sendAtMillis when completed.
+  const recoveryStaleUid = '10000000-0000-4000-8000-000000000011'
+  const recoveryExactUid = '10000000-0000-4000-8000-000000000012'
+  const recoveryCompletedUid = '10000000-0000-4000-8000-000000000013'
+  const recoveryV2PendingUid = '10000000-0000-4000-8000-000000000014'
+  let v2PendingCompleted = false
+  fetchImpl.mockImplementation(async (urlInput, init) => {
+    const path = new URL(String(urlInput)).pathname
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+    requests.push({ path, body, failPhase: false })
+    if (path === '/api/v1/records/attachments/capability') {
+      return new Response(JSON.stringify({ code: 0, data: { supported: false } }), { status: 200 })
+    }
+    if (path === '/api/v1/records/create') {
+      return new Response(JSON.stringify({ code: 0, data: { record_uid: body.record_uid, status: 1 } }), { status: 200 })
+    }
+    if (path === '/api/v1/records/receipt/get') {
+      if (body.record_uid === recoveryCompletedUid) {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            record_uid: recoveryCompletedUid, revision_uid: '', accepted: true, accepted_version: 1,
+            accepted_at: baseTime, record_exists: true, record_status: 1, current_version: 1, completion_status: 'completed',
+          },
+        }), { status: 200 })
+      }
+      if (body.record_uid === recoveryV2PendingUid) {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            record_uid: recoveryV2PendingUid, revision_uid: '', accepted: true, accepted_version: 1,
+            accepted_at: baseTime, record_exists: true, record_status: 1, current_version: 2,
+            completion_status: v2PendingCompleted ? 'completed' : 'pending',
+          },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({
+        code: 0, data: { record_uid: body.record_uid, revision_uid: '', accepted: false, record_exists: false },
+      }), { status: 200 })
+    }
+    throw new Error(`unexpected ${path}`)
+  })
+
+  requests.length = 0
+  vi.setSystemTime(retryTime)
+  const recStale = await owner.enqueue(makeInput(recoveryStaleUid, '浏览器意图超时恢复'), { signal: new AbortController().signal })
+  await owner.settled()
+  const recStaleFinal = (await owner.tasks()).find(t => t.taskRef === recStale.taskRef)!
+  expect(recStaleFinal).toMatchObject({ state: 'sent', content: { sendAtMillis: baseTime }, result: { sendAtMillis: retryTime } })
+  expect(fileTaskTimelineItem(recStaleFinal).sendAtMillis).toBe(retryTime)
+
+  vi.setSystemTime(baseTime + 5 * 60 * 1000)
+  const recExact = await owner.enqueue(makeInput(recoveryExactUid, '恰好5分钟恢复'), { signal: new AbortController().signal })
+  await owner.settled()
+  expect((await owner.tasks()).find(t => t.taskRef === recExact.taskRef)).toMatchObject({
+    state: 'sent', content: { sendAtMillis: baseTime }, result: { sendAtMillis: baseTime },
+  })
+
+  vi.setSystemTime(retryTime)
+  const recCompleted = await owner.enqueue(makeInput(recoveryCompletedUid, '已落库完成恢复'), { signal: new AbortController().signal })
+  await owner.settled()
+  expect((await owner.tasks()).find(t => t.taskRef === recCompleted.taskRef)).toMatchObject({
+    state: 'sent', content: { sendAtMillis: baseTime }, result: { sendAtMillis: baseTime },
+  })
+
+  // R2-002: admission recovery on edited v2 pending-completion stays uncertain without issuing v1 create, then settles on completed.
+  await expect(owner.enqueue(makeInput(recoveryV2PendingUid, '已编辑待完成恢复'), { signal: new AbortController().signal }))
+    .rejects.toMatchObject({ code: 'file-send-uncertain' })
+  v2PendingCompleted = true
+  const recV2Done = await owner.enqueue(makeInput(recoveryV2PendingUid, '已编辑待完成恢复'), { signal: new AbortController().signal })
+  await owner.settled()
+  expect((await owner.tasks()).find(t => t.taskRef === recV2Done.taskRef)).toMatchObject({
+    state: 'sent', result: { sendAtMillis: baseTime },
+  })
+
+  expect(requests.filter(r => r.path === '/api/v1/records/create').map(r => [r.body.record_uid, r.body.send_at])).toEqual([
+    [recoveryStaleUid, retryTime],
+    [recoveryExactUid, baseTime],
+  ])
 })
 
 it.each(['private_chat', 'group_chat'])('holds scalar %s messages until a lost receipt resolves across restart', async kind => {

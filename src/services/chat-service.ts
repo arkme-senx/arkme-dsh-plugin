@@ -6062,6 +6062,7 @@ nextPublic = next
             sourceRef,
             itemUid: confirmedRecordUid,
             status,
+            sendAtMillis: confirmedSendAt,
             localState: 'synced',
           }, session, {
             sourceKind: 'record',
@@ -6085,13 +6086,42 @@ nextPublic = next
               receipt.currentVersion === 1 && receipt.recordStatus === 1,
             )
           }
-          const replayed = await this.record.createPersonalRecord<Record<string, unknown>>(
-            createPath,
-            personalBody(receipt.acceptedAt),
-            session,
-            options.signal,
-            { trackWriteOutcome: true, omitSelfRoleSnapshot: true },
-          )
+          if (receipt.currentVersion !== 1 || receipt.recordStatus !== 1) {
+            // Record was edited or deleted while completion is still pending; do not replay v1 create.
+            throw new ArkmePluginError('record-send-completion-pending', '记录已受理，服务端正在补齐同步，请稍后重试', true, 409, { writeOutcomeUnknown: true })
+          }
+          let replayed: Record<string, unknown>
+          try {
+            replayed = await this.record.createPersonalRecord<Record<string, unknown>>(
+              createPath,
+              personalBody(receipt.acceptedAt),
+              session,
+              options.signal,
+              { trackWriteOutcome: true, omitSelfRoleSnapshot: true },
+            )
+          } catch (replayError) {
+            if (!isRecordCreateRejection(replayError)) throw replayError
+            let refreshedReceipt: PersonalRecordWriteReceipt
+            try {
+              refreshedReceipt = await readPersonalRecordWriteReceipt(this.runtime, session, recordUid, options.signal)
+            } catch {
+              throw replayError
+            }
+            if (refreshedReceipt.state === 'accepted') {
+              if (refreshedReceipt.completionStatus === 'completed') {
+                return await finishPersonalRecord(
+                  recordUid,
+                  refreshedReceipt.recordStatus,
+                  refreshedReceipt.acceptedAt,
+                  refreshedReceipt.currentVersion === 1 && refreshedReceipt.recordStatus === 1,
+                )
+              }
+              if (refreshedReceipt.currentVersion !== 1 || refreshedReceipt.recordStatus !== 1) {
+                throw new ArkmePluginError('record-send-completion-pending', '记录已受理，服务端正在补齐同步，请稍后重试', true, 409, { writeOutcomeUnknown: true })
+              }
+            }
+            throw replayError
+          }
           return await finishPersonalRecord(
             stringValue(replayed.record_uid).trim() || recordUid,
             numberValue(replayed.status) || receipt.recordStatus,
@@ -6441,11 +6471,19 @@ nextPublic = next
       const receipt = await readPersonalRecordWriteReceipt(this.runtime, session, input.recordUid, signal)
       if (receipt.state === 'not_accepted') return false
       if (receipt.state === 'accepted') {
-        // Pending completion means server core write landed but projections/relations
-        // are not complete yet; return negative so FileTransfers replays idempotent create.
-        if (receipt.completionStatus === 'pending') return false
+        if (receipt.completionStatus === 'pending') {
+          // Only active v1 pending records can be safely completed via idempotent v1 create replay;
+          // edited (v2+) or deleted records remain uncertain until server worker marks completion.
+          return receipt.currentVersion === 1 && receipt.recordStatus === 1 ? false : undefined
+        }
         await this.realtime?.invalidateRecordProjection?.({ contentOnly: true })
-        return { sourceRef: input.sourceRef, itemUid: input.recordUid, status: receipt.recordStatus, localState: 'synced' }
+        return {
+          sourceRef: input.sourceRef,
+          itemUid: input.recordUid,
+          status: receipt.recordStatus,
+          sendAtMillis: receipt.acceptedAt,
+          localState: 'synced',
+        }
       }
       let data: Record<string, unknown>
       try {
@@ -6461,7 +6499,14 @@ nextPublic = next
       if (stringValue(core.record_uid) !== input.recordUid || Number(core.owner_user_id) !== session.userId || numberValue(core.status) !== 1) {
         throw new ArkmePluginError('record-send-receipt-unverified', '原快记状态无法核对，请勿重复发送', false, 409)
       }
-      return { sourceRef: input.sourceRef, itemUid: input.recordUid, status: 1, localState: 'synced' }
+      const detailSendAt = Number(core.send_at)
+      return {
+        sourceRef: input.sourceRef,
+        itemUid: input.recordUid,
+        status: 1,
+        ...(Number.isSafeInteger(detailSendAt) && detailSendAt > 0 ? { sendAtMillis: detailSendAt } : {}),
+        localState: 'synced',
+      }
     }
     if(source.kind!=='group_chat'&&source.kind!=='private_chat')return null
     const result=await this.sourceChatPost<Record<string,unknown>>(source,'/api/v1/chats/records/receipt/get',{chat_session_uid:source.ownerRef,record_uid:input.recordUid,rel_uid:input.relationUid},session,signal,{lane:'interactive-read',bypassCache:true})

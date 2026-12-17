@@ -1089,7 +1089,7 @@ describe('RecordService', () => {
     }
   })
 
-  it('settles already-completed v2+ edited non-forward quoted note via receipt without replaying create or overwriting edited tags (R1-003)', async () => {
+  it('settles completed v2+ edited quoted notes by discarding stale v0 pending cache while keeping v1 synced cache, and defers v2+/deleted pending-completion without v1 create replay (R1-003/R2-002/R2-003)', async () => {
     vi.useFakeTimers()
     const directory = await mkdtemp(join(tmpdir(), 'arkme-v2-quoted-receipt-'))
     let db: ArkmeLocalDatabase | undefined
@@ -1101,52 +1101,77 @@ describe('RecordService', () => {
         async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
         async write() {}, async delete() {},
       }
-      const recordUid = '44444444-4444-4444-8444-444444444444'
+      const v2Uid = '44444444-4444-4444-8444-444444444444'
+      const v1Uid = '44444444-4444-4444-8444-444444444445'
+      const deletedPendingUid = '44444444-4444-4444-8444-444444444446'
       db = new ArkmeLocalDatabase(directory, new ArkmeStateStore(directory))
       let offline = true
+      const receiptByUid = new Map<string, Record<string, unknown>>([
+        [v2Uid, {
+          record_uid: v2Uid, revision_uid: '', accepted: true, accepted_version: 1,
+          accepted_at: baseTime, record_exists: true, record_status: 1, current_version: 2, completion_status: 'pending',
+        }],
+        [v1Uid, {
+          record_uid: v1Uid, revision_uid: '', accepted: true, accepted_version: 1,
+          accepted_at: baseTime, record_exists: true, record_status: 1, current_version: 1, completion_status: 'completed',
+        }],
+        [deletedPendingUid, {
+          record_uid: deletedPendingUid, revision_uid: '', accepted: true, accepted_version: 1,
+          accepted_at: baseTime, record_exists: true, record_status: 2, current_version: 2, completion_status: 'pending',
+        }],
+      ])
       const requests: string[] = []
-      const fetchImpl = vi.fn(async (input) => {
+      const fetchImpl = vi.fn(async (input, init) => {
         const path = new URL(String(input)).pathname
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
         requests.push(path)
         if (offline) throw new TypeError('response lost after server accepted')
         if (path === '/api/v1/records/receipt/get') {
-          return new Response(JSON.stringify({
-            code: 0,
-            data: {
-              record_uid: recordUid,
-              revision_uid: '',
-              accepted: true,
-              accepted_version: 1,
-              accepted_at: baseTime,
-              record_exists: true,
-              record_status: 1,
-              current_version: 2,
-              completion_status: 'completed',
-            },
-          }), { status: 200 })
+          return new Response(JSON.stringify({ code: 0, data: receiptByUid.get(String(body.record_uid)) }), { status: 200 })
+        }
+        if (path === '/api/v1/records/tags/set') {
+          return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 })
         }
         throw new Error(`unexpected replay ${path}`)
       }) as typeof fetch
       const runtime = new ServiceRuntime(config, sessions, db, fetchImpl)
       const service = new RecordService(runtime, { richContentBlocks: () => [], recordMediaUnavailable: () => false } as never, {} as never)
 
-      await expect(sendSelectedTextSelfNote(runtime, {
-        expectedAccountKey: 'test:42',
-        recordUid,
-        noteText: '自己 #笔记',
-        quote: { version: 1, sourceLabel: 'Codex', senderName: '作者', sourceAtMillis: 1, text: '引用正文' },
-      }, async (text, user, excerpt) => {
-        const res = await service.createTextForConversation(recordUid, text, { expectedUserId: user, excerpt })
-        return { sourceRef: 'self', itemUid: res.recordUid, status: res.status, localState: res.localState }
-      })).rejects.toMatchObject({ code: 'self-note-unconfirmed' })
+      for (const uid of [v2Uid, v1Uid, deletedPendingUid]) {
+        await expect(sendSelectedTextSelfNote(runtime, {
+          expectedAccountKey: 'test:42',
+          recordUid: uid,
+          noteText: '自己 #笔记',
+          quote: { version: 1, sourceLabel: 'Codex', senderName: '作者', sourceAtMillis: 1, text: '引用正文' },
+        }, async (text, user, excerpt) => {
+          const res = await service.createTextForConversation(uid, text, { expectedUserId: user, excerpt })
+          return { sourceRef: 'self', itemUid: res.recordUid, status: res.status, localState: res.localState }
+        })).rejects.toMatchObject({ code: 'self-note-unconfirmed' })
+      }
 
       requests.length = 0
       offline = false
       vi.setSystemTime(retryTime)
-      await expect(service.retryPending(recordUid)).resolves.toEqual({ recordUid, status: 1 })
-      expect(requests).toEqual(['/api/v1/records/receipt/get'])
+
+      // R2-002: v2 edited or soft-deleted records still in pending completion must NEVER replay v1 create.
+      await expect(service.retryPending(v2Uid)).rejects.toMatchObject({ code: 'record-send-completion-pending', retryable: true })
+      await expect(service.retryPending(deletedPendingUid)).rejects.toMatchObject({ code: 'record-send-completion-pending', retryable: true })
+      expect(requests).toEqual(['/api/v1/records/receipt/get', '/api/v1/records/receipt/get'])
+
+      // Once server completion finishes for v2 & deleted records, settle by discarding stale v0 pending row (R2-003).
+      receiptByUid.set(v2Uid, { ...receiptByUid.get(v2Uid)!, completion_status: 'completed' })
+      receiptByUid.set(deletedPendingUid, { ...receiptByUid.get(deletedPendingUid)!, completion_status: 'completed' })
+      requests.length = 0
+      await expect(service.retryPending(v2Uid)).resolves.toEqual({ recordUid: v2Uid, status: 1 })
+      await expect(service.retryPending(deletedPendingUid)).resolves.toEqual({ recordUid: deletedPendingUid, status: 2 })
+      expect(requests).toEqual(['/api/v1/records/receipt/get', '/api/v1/records/receipt/get'])
+      expect((await db.cachedSnapshot(42)).items.find(i => i.recordUid === v2Uid)).toBeUndefined()
+      expect((await db.cachedSnapshot(42)).items.find(i => i.recordUid === deletedPendingUid)).toBeUndefined()
+
+      // Active v1 completed record still promotes to synced cache with authoritative accepted_at.
+      await expect(service.retryPending(v1Uid)).resolves.toEqual({ recordUid: v1Uid, status: 1 })
       expect(await db.listPending(42)).toEqual([])
-      expect((await db.cachedSnapshot(42)).items.find(i => i.recordUid === recordUid))
+      expect((await db.cachedSnapshot(42)).items.find(i => i.recordUid === v1Uid))
         .toMatchObject({ status: 1, localState: 'synced', sendAtMillis: baseTime })
     } finally {
       db?.close()
