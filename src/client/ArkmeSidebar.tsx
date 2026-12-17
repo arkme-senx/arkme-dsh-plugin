@@ -76,8 +76,8 @@ import { ConversationReadAckQueue } from './conversation-read-ack-queue.js'
 import { WindowedTimelineRows } from './WindowedTimelineRows.js'
 import { ConversationViewportPersistence } from './conversation-viewport-persistence.js'
 import { ArkmeTimelinePublicNote } from './ArkmeTimelinePublicNote.js'
-import { mergeUnifiedTimelineWindow, unifiedTimelineEventRowId, type ArkmeTimelineMemberJoinEvent } from '../unified-chat-timeline.js'
-import { MAX_ACTIVE_TIMELINE_EVENTS, MAX_ACTIVE_TIMELINE_TOKENS, recoverLocalOnlyOlderWindow, resolveRestorableViewportForEvents } from './unified-timeline-window.js'
+import { mergeUnifiedTimelineWindow, unifiedTimelineEventRowId, type ArkmeTimelineMemberJoinEvent, type ArkmeUnifiedTimelineEvent, type ArkmeUnifiedTimelineWindow } from '../unified-chat-timeline.js'
+import { MAX_ACTIVE_TIMELINE_EVENTS, MAX_ACTIVE_TIMELINE_TOKENS, recoverLocalOnlyOlderWindow, resolveRestorableViewportForEvents, type UnifiedTimelineWindowSourceState } from './unified-timeline-window.js'
 import { arkmeClipboardFiles, arkmeClipboardImageFiles } from './clipboard-files.js'
 export { arkmeClipboardFiles, arkmeClipboardImageFiles } from './clipboard-files.js'
 import { ArkmeSendTaskStatus } from './ArkmeSendTaskStatus.js'
@@ -2419,6 +2419,10 @@ export function ArkmeSurface({
     newerCursor,
     newerHasMore: snapshotNewerHasMore,
   } = timelineView
+  const renderedTimelineSourceKeyRef = useRef(timelineStateKey)
+  useLayoutEffect(() => {
+    renderedTimelineSourceKeyRef.current = timelineStateKey
+  }, [timelineStateKey])
   const knownLatestSequence = Math.max(
     source?.latestSequence ?? 0,
     conversationReadSource?.latestSequence ?? 0,
@@ -4089,6 +4093,90 @@ export function ArkmeSurface({
     let fellBackToDeferredLocal = false
     let deferredLocalEntry: (() => Promise<ArkmeTimelinePage>) | undefined
     let initialSavedViewport: import('./conversation-memory-cache.js').ArkmeConversationViewportSnapshot | undefined
+    const followLatest = intent === 'refresh' || intent === 'background' || intent === 'tail'
+    const liveConversationBody = () => (
+      bodyRef.current !== null && renderedTimelineSourceKeyRef.current === sourceKey
+        ? bodyRef.current
+        : null
+    )
+    const localSliceRestoreViewport = (snapshotMode: 'latest' | 'around' | undefined) => {
+      if (intent === 'return-to-latest') return { scrollTop: 0, stickToBottom: true }
+      if (!hadCachedTimeline && !restoredLocalTimeline) return initialSavedViewport
+      const body = liveConversationBody()
+      if (body === null) return conversationCacheRef.current.getViewport(sourceKey) ?? initialSavedViewport
+      const viewportMode = intent === 'history' || intent === 'newer-refresh' || direction === 'newer' || snapshotMode === 'around'
+        ? 'history'
+        : followLatest
+          ? 'latest-anchor'
+          : undefined
+      return arkmeConversationViewport(body, viewportMode)
+    }
+    const resolveTimelineCommitState = (
+      candidateUnified: ArkmeUnifiedTimelineWindow,
+      candidateCache: ArkmeTimelinePage['cache'] | undefined,
+      options: {
+        readonly cachedSnapshot: ArkmeConversationTimelineSnapshot | undefined
+        readonly isRebuilt: boolean
+        readonly isRebuiltAround: boolean
+        readonly isKeepingLocalTail: boolean
+        readonly isCachedHistory: boolean
+        readonly hasPendingLiveTail: boolean
+      },
+    ) => {
+      const latestAfterRead = Math.max(
+        latestKnownSequence,
+        getConversationReadSource()?.latestSequence ?? 0,
+        arkmeChatTimelineDelta.getSnapshotForSource(sourceKey).latestSequence ?? 0,
+      )
+      const unifiedMessageSequence = unifiedTimelineMessageSequence(candidateUnified)
+      const effectiveCache = options.isKeepingLocalTail || options.isCachedHistory
+        ? options.cachedSnapshot?.cache
+        : !options.hasPendingLiveTail
+          ? candidateCache
+          : { origin: 'network' as const, persistence: 'deferred' as const, stale: true }
+      const authoritativeLatestTail = !candidateUnified.newerHasMore && candidateUnified.complete && candidateUnified.windowTokens.length > 0
+        && effectiveCache?.stale !== true
+        && (latestAfterRead === 0 || unifiedMessageSequence >= latestAfterRead)
+      const promotedAroundToLatest = (options.isRebuiltAround || restoredLocalTimeline
+        || options.cachedSnapshot?.unified?.windowTokens.length === 0) && authoritativeLatestTail
+      const mode: 'latest' | 'around' = options.isRebuiltAround && !authoritativeLatestTail ? 'around'
+        : intent === 'newer-refresh'
+          ? (options.cachedSnapshot?.mode === 'around' ? (authoritativeLatestTail ? 'latest' : 'around') : 'latest')
+          : options.isRebuilt || promotedAroundToLatest || intent === 'return-to-latest'
+            || direction === 'newer' && !candidateUnified.newerHasMore && candidateUnified.complete && effectiveCache?.stale !== true
+            || cursor === undefined && direction !== 'refresh' && !restoredLocalTimeline
+            ? 'latest' : options.cachedSnapshot?.mode ?? 'latest'
+      return { latestAfterRead, unifiedMessageSequence, effectiveCache, mode }
+    }
+    const canRestoreLocalSliceCandidate = (
+      baseSnapshot: ArkmeConversationTimelineSnapshot | undefined,
+      isRebuiltAround: boolean,
+      events: readonly ArkmeUnifiedTimelineEvent[],
+      fallbackNextMode: 'latest' | 'around',
+      nextWindow: UnifiedTimelineWindowSourceState | undefined,
+      candidatePage: ArkmeTimelinePage | undefined,
+    ) => {
+      const removedKeys = new Set(arkmeChatTimelineDelta.getSnapshotForSource(sourceKey).removedItemKeys)
+      const candidateUnified = candidatePage?.unified
+        ? removeUnifiedTimelineItems(candidatePage.unified, removedKeys)
+        : undefined
+      const nextMode = candidateUnified
+        ? resolveTimelineCommitState(candidateUnified, candidatePage?.cache, {
+          cachedSnapshot: baseSnapshot,
+          isRebuilt: isRebuiltAround,
+          isRebuiltAround,
+          isKeepingLocalTail: false,
+          isCachedHistory: false,
+          hasPendingLiveTail: liveTimelineTail.hasPendingAfter(candidateUnified, liveReadRevision, candidatePage?.unified),
+        }).mode
+        : fallbackNextMode
+      return resolveRestorableViewportForEvents(
+        liveConversationBody(),
+        localSliceRestoreViewport(baseSnapshot?.mode),
+        candidateUnified ? candidateUnified.events : events,
+        { nextMode, nextWindow: candidateUnified ?? nextWindow, previousEvents: baseSnapshot?.unified?.events },
+      ).ok
+    }
     try {
       const offline = typeof navigator !== 'undefined' && navigator.onLine === false
       if (source.kind === 'send_to_self' && cursor === undefined && (!hadCachedTimeline || offline)) {
@@ -4223,6 +4311,7 @@ export function ArkmeSurface({
         const start = new Map((sourceIsChat ? arkmeChatTimelineDelta.getSnapshotForSource(sourceKey).items : [])
           .map(item => [item.itemUid, item]))
         const isCacheOnly = pageCursor?.unified?.cacheOnly === true
+        const isAccessProbe = pageCursor?.unified?.accessProbe === true
         if (!isCacheOnly) {
           lastUnifiedReadMode = pageCursor?.unified?.mode ?? (pageCursor === undefined ? 'initial' : undefined)
         }
@@ -4236,9 +4325,9 @@ export function ArkmeSurface({
           }
           : undefined
         const send = (historyTrace?: import('../sdk/index.js').ArkmeSdkTransportOptions['historyTrace']) => callArkme<ArkmeTimelinePage>('source.timeline', {
-          sourceRef, limit: refreshWindow === undefined || refreshWindow.unified && pageCursor === undefined ? limit : 100,
+          sourceRef, limit: isAccessProbe ? 1 : (refreshWindow === undefined || refreshWindow.unified && pageCursor === undefined ? limit : 100),
           ...(sourceIsChat ? { deferBotProfiles: true } : {}),
-          ...(sourceIsChat && !restoredReadableTimeline && intent === 'foreground' ? { firstPaint: true } : {}),
+          ...(sourceIsChat && !isAccessProbe && !restoredReadableTimeline && intent === 'foreground' ? { firstPaint: true } : {}),
           ...(sourceIsChat && (restoredReadableTimeline || intent === 'refresh' || intent === 'background' || intent === 'tail') ? { background: true } : {}),
           ...(pageCursor === undefined ? {} : { cursor: pageCursor }),
         }, signal, ...(historyTrace || transportLifecycle ? [{
@@ -4264,7 +4353,7 @@ export function ArkmeSurface({
       }, { signal }), controller.signal)
       const readPage = (pageCursor?: ArkmeTimelineCursor) => {
         const unifiedMode = pageCursor?.unified?.mode ?? (pageCursor === undefined ? 'initial' : undefined)
-        lastReadReplacedGeneration = unifiedMode === 'initial' || unifiedMode === 'around'
+        lastReadReplacedGeneration = (unifiedMode === 'initial' && pageCursor?.unified?.accessProbe !== true) || unifiedMode === 'around'
         if (source.kind === 'send_to_self' && pageCursor?.itemUid && pageCursor.sendAtMillis !== undefined) {
           const boundary = { itemUid: pageCursor.itemUid, sendAtMillis: pageCursor.sendAtMillis }
           const local = () => readTimelinePage(selfFeedLocalCursor(boundary), 'fallback')
@@ -4310,15 +4399,17 @@ export function ArkmeSurface({
             && bodyRef.current !== null && arkmeConversationViewport(bodyRef.current).stickToBottom
             && arkmeUi.getSnapshot().conversationTarget === undefined,
             () => {
-              const reading = conversationCacheRef.current.getViewport(sourceKey)
+              const reading = localSliceRestoreViewport(refreshWindow?.mode)
               return reading?.stickToBottom === false ? reading.anchorId : undefined
             },
-            (events, nextMode, nextWindow) => resolveRestorableViewportForEvents(
-              bodyRef.current,
-              bodyRef.current !== null ? arkmeConversationViewport(bodyRef.current, 'history') : conversationCacheRef.current.getViewport(sourceKey),
+            (events, nextMode, nextWindow, candidatePage) => canRestoreLocalSliceCandidate(
+              refreshWindow,
+              false,
               events,
-              { nextMode, nextWindow, previousEvents: refreshWindow?.unified?.events },
-            ).ok)
+              nextMode,
+              nextWindow,
+              candidatePage,
+            ))
       } catch (caught) {
         if (caught instanceof ArkmeClientError && caught.body.code === 'chat-timeline-cache-miss'
           && sourceIsChat && cursor?.unified?.mode === 'older' && cursor.unified.cacheOnly === true) {
@@ -4326,19 +4417,23 @@ export function ArkmeSurface({
             throw new Error(tr('本机没有已保存的更早消息，联网后重试'))
           }
           readingAroundRecovery = true
+          const localOlderSnapshot = conversationCacheRef.current.getTimeline(sourceKey)
           const recovered = await recoverLocalOnlyOlderWindow(
-            conversationCacheRef.current.getTimeline(sourceKey)?.unified,
+            localOlderSnapshot?.unified,
             recoveryCursor => readTimelinePage(recoveryCursor, 'cloud'),
             error => error instanceof ArkmeClientError && error.body.code === 'arkme-code-2001',
-            () => bodyRef.current !== null
-              ? arkmeConversationViewport(bodyRef.current, 'history').anchorId
-              : conversationCacheRef.current.getViewport(sourceKey)?.anchorId,
-            (events, nextMode, nextWindow) => resolveRestorableViewportForEvents(
-              bodyRef.current,
-              bodyRef.current !== null ? arkmeConversationViewport(bodyRef.current, 'history') : conversationCacheRef.current.getViewport(sourceKey),
+            () => {
+              const reading = localSliceRestoreViewport(localOlderSnapshot?.mode)
+              return reading?.stickToBottom === false ? reading.anchorId : undefined
+            },
+            (events, nextMode, nextWindow, candidatePage) => canRestoreLocalSliceCandidate(
+              localOlderSnapshot,
+              true,
               events,
-              { nextMode, ...(nextWindow ? { nextWindow } : {}), previousEvents: conversationCacheRef.current.getTimeline(sourceKey)?.unified?.events },
-            ).ok,
+              nextMode,
+              nextWindow,
+              candidatePage,
+            ),
             controller.signal,
           )
           page = recovered.page
@@ -4593,27 +4688,15 @@ export function ArkmeSurface({
         throw new Error('已加载历史较多，请通过搜索或日历重新定位后继续')
       }
       const nativeItems = unified.events.flatMap(event => event.kind === 'message' ? [event.item] : [])
-      const latestAfterRead = Math.max(
-        latestKnownSequence,
-        getConversationReadSource()?.latestSequence ?? 0,
-        arkmeChatTimelineDelta.getSnapshotForSource(sourceKey).latestSequence ?? 0,
-      )
-      const unifiedMessageSequence = unifiedTimelineMessageSequence(unified)
       const cachedHistory = !fellBackToDeferredLocal && (direction === 'older' || direction === 'newer') && page.cache?.origin === 'local' && cached !== undefined
-      const effectiveCache = keepingLocalTail || cachedHistory ? cached?.cache
-        : !liveTimelineTail.hasPending ? page.cache : { origin: 'network' as const, persistence: 'deferred' as const, stale: true }
-      const authoritativeLatestTail = !unified.newerHasMore && unified.complete && unified.windowTokens.length > 0
-        && effectiveCache?.stale !== true
-        && (latestAfterRead === 0 || unifiedMessageSequence >= latestAfterRead)
-      const promotedAroundToLatest = (rebuiltAround || restoredLocalTimeline
-        || cached?.unified?.windowTokens.length === 0) && authoritativeLatestTail
-      const mode = rebuiltAround && !authoritativeLatestTail ? 'around' as const
-        : intent === 'newer-refresh'
-        ? (cached?.mode === 'around' ? (authoritativeLatestTail ? 'latest' as const : 'around' as const) : 'latest' as const)
-        : rebuilt || promotedAroundToLatest || intent === 'return-to-latest'
-          || direction === 'newer' && !unified.newerHasMore && unified.complete && effectiveCache?.stale !== true
-          || cursor === undefined && direction !== 'refresh' && !restoredLocalTimeline
-        ? 'latest' as const : cached?.mode ?? 'latest'
+      const { latestAfterRead, unifiedMessageSequence, effectiveCache, mode } = resolveTimelineCommitState(unified, page.cache, {
+        cachedSnapshot: cached,
+        isRebuilt: rebuilt,
+        isRebuiltAround: rebuiltAround,
+        isKeepingLocalTail: keepingLocalTail,
+        isCachedHistory: cachedHistory,
+        hasPendingLiveTail: liveTimelineTail.hasPending,
+      })
       const snapshot: ArkmeConversationTimelineSnapshot = {
         cache: effectiveCache,
         unified, mode, items: messageMerge.merge(sourceKey, nativeItems, Date.now(), cached?.items, unified), aiPolishNotices: [],
@@ -4628,7 +4711,6 @@ export function ArkmeSurface({
         && (rebuilt || fellBackToDeferredLocal || lastReadReplacedGeneration)
       const changed = !arkmeConversationTimelineContentEqual(cached, snapshot)
       const body = bodyRef.current
-      const followLatest = intent === 'refresh' || intent === 'background' || intent === 'tail'
       const shouldRestoreViewport = (changed || intent === 'return-to-latest')
         && (rebuilt || !(direction === 'newer' && intent === 'history' && (hadCachedTimeline || restoredLocalTimeline)))
       const usesRebuiltViewport = rebuilt && !rebuiltFromLocalOlder
@@ -4638,13 +4720,15 @@ export function ArkmeSurface({
             : body === null ? conversationCacheRef.current.getViewport(sourceKey)
               : arkmeConversationViewport(body, followLatest ? 'latest-anchor' : intent === 'history' || intent === 'newer-refresh' || direction === 'newer' ? 'history' : undefined)
       )
-      let restoreViewport = shouldRestoreViewport && !usesRebuiltViewport ? captureDefaultViewport() : undefined
       const localWindowReplacement = !keepingLocalTail && (
         rebuiltFromLocalOlder
         || (!rebuilt && cached?.unified?.windowTokens.length === 0 && (direction === 'refresh' || direction === 'initial' || intent === 'newer-refresh'))
       )
+      let restoreViewport = shouldRestoreViewport && !usesRebuiltViewport
+        ? (localWindowReplacement ? localSliceRestoreViewport(cached?.mode) : captureDefaultViewport())
+        : undefined
       if (localWindowReplacement && shouldRestoreViewport && intent !== 'return-to-latest') {
-        const resolved = resolveRestorableViewportForEvents(body, restoreViewport, unified.events, {
+        const resolved = resolveRestorableViewportForEvents(liveConversationBody(), restoreViewport, unified.events, {
           nextMode: mode,
           nextWindow: unified,
           previousEvents: cached?.unified?.events,

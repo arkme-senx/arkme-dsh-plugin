@@ -297,6 +297,11 @@ export class UnifiedChatTimelineService {
     const mode = query.mode ?? 'initial'
     if (!['initial', 'older', 'newer', 'around', 'refresh'].includes(mode)
       || query.cacheOnly !== undefined && typeof query.cacheOnly !== 'boolean'
+      || query.accessProbe !== undefined && typeof query.accessProbe !== 'boolean'
+      || query.accessProbe && (mode !== 'initial' || query.cacheOnly || query.reconcile
+        || query.cursor !== undefined || query.windowTokens !== undefined || query.anchorId !== undefined
+        || query.newerCursor !== undefined || query.systemRef !== undefined || query.contextRef !== undefined
+        || query.messageRef !== undefined || query.itemUid !== undefined || query.recordOwnerUserId !== undefined)
       || query.anchorId !== undefined && (!query.cacheOnly || typeof query.anchorId !== 'string' || !query.anchorId || query.anchorId.length > 1024)
       || query.reconcile !== undefined && typeof query.reconcile !== 'boolean'
       || query.reconcile && (mode !== 'refresh' || query.cacheOnly || query.cursor !== undefined || !query.windowTokens?.length)
@@ -449,7 +454,7 @@ export class UnifiedChatTimelineService {
         : undefined
       return { ...hydrated, source: sourceItem, ...(publicCache ? { cache: publicCache } : {}) }
     }
-    const durable = mode !== 'refresh' || query.reconcile === true
+    const durable = !query.accessProbe && (mode !== 'refresh' || query.reconcile === true)
     // Reserve before the remote read so a later removal can fence this result.
     // The worker acknowledgement can arrive while the network read is running.
     const confirmsAccess = mode === 'initial' || mode === 'refresh'
@@ -504,7 +509,7 @@ export class UnifiedChatTimelineService {
       throw new ArkmePluginError('chat-timeline-window-invalid', '当前时间线窗口需要重新加载', false, 409)
     }
     let protocol: WireProtocol = cursor?.protocol ?? windows?.[0]?.protocol ?? 3
-    const body = { chat_session_uid: source.ownerRef, mode, limit: pageQuery.limit ?? 40,
+    const body = { chat_session_uid: source.ownerRef, mode, limit: pageQuery.accessProbe ? 1 : (pageQuery.limit ?? 40),
       ...(cursor ? { cursor: cursor.token } : {}),
       ...(windows ? { window_tokens: windows.map(w => w.token) } : {}),
       ...(mode === 'around' && pageQuery.systemRef ? systemTimelineAnchorCodec(key, this.runtime.config.environment, session.userId, source.ownerRef, source.groupDelegation ? sourceItem.sourceKey : undefined).open(pageQuery.systemRef) : {}),
@@ -578,6 +583,27 @@ export class UnifiedChatTimelineService {
     }
     const seal = (value: string, purpose: string) => codec.seal(JSON.stringify(windowGeneration ? ['wire', protocol, value, windowGeneration] : ['wire', protocol, value]), purpose)
     const { data, sources, events } = parseUnifiedTimelineResponse(raw, source.ownerRef, protocol)
+    if (pageQuery.accessProbe) {
+      signal?.throwIfAborted()
+      if (this.disposed || this.epoch !== epoch || (await this.runtime.requireSession()).userId !== session.userId) {
+        throw new ArkmePluginError('chat-timeline-stale', '账号或会话状态已变化', false, 409)
+      }
+      return {
+        source: await this.source.sourceItem(source),
+        items: [],
+        unified: {
+          protocolVersion: 2,
+          events: [],
+          sources,
+          complete: false,
+          windowTokens: [],
+          olderHasMore: false,
+          newerHasMore: false,
+          hasMore: false,
+        },
+        hasMore: false,
+      }
+    }
     // Only missing/protected and recall are access verdicts; incomplete reads cannot replace a committed window.
     if (events.some(event => {
       if (event.source === 'messages' && event.kind === 'message_recalled') return false

@@ -7,6 +7,8 @@ export interface ArkmeUnifiedTimelineQuery {
   cacheOnly?: boolean
   /** Read a committed window containing this opaque event/row identity; cacheOnly only. */
   anchorId?: string
+  /** Verify conversation access on an initial read without persisting a window or updating directory previews. */
+  accessProbe?: boolean
   /** Host completes all refresh pages before committing. Bounded by 2000 events / 4 MiB. */
   reconcile?: boolean
   /** Optional tail catch-up in the same reconcile transaction; never used for history reading. */

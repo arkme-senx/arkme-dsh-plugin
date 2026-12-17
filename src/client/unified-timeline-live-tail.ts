@@ -138,12 +138,10 @@ export class UnifiedTimelineLiveTail {
     return accepted ? this.project(window) : window
   }
 
-  /** Request order is not coverage: a completed read may still lag a delivered body. */
-  reconcile(
+  private pendingConfirmationState(
     window: ArkmeUnifiedTimelineWindow,
-    readRevision: number,
     authoritativePage?: ArkmeUnifiedTimelineWindow,
-  ): ArkmeUnifiedTimelineWindow {
+  ) {
     const pageIds = new Set(authoritativePage?.events.map(event => event.eventId) ?? [])
     const ids = new Set([
       ...window.events.filter(event => event.windowToken !== undefined).map(event => event.eventId),
@@ -159,6 +157,33 @@ export class UnifiedTimelineLiveTail {
     )
     const frontier = window.complete && !window.newerHasMore
       ? Math.max(0, ...authoritativeEvents.flatMap(event => event.kind === 'message' ? [event.item.sequence ?? 0] : [])) : 0
+    return { ids, recalledKeys, frontier }
+  }
+
+  hasPendingAfter(
+    window: ArkmeUnifiedTimelineWindow,
+    readRevision: number,
+    authoritativePage?: ArkmeUnifiedTimelineWindow,
+  ): boolean {
+    if (!this.pending.size) return false
+    const { ids, recalledKeys, frontier } = this.pendingConfirmationState(window, authoritativePage)
+    for (const [id, entry] of this.pending) {
+      const explicitlyConfirmed = ids.has(id)
+        || (entry.item.timelineItemKey !== undefined && recalledKeys.has(entry.item.timelineItemKey))
+      if (!explicitlyConfirmed && !(entry.revision <= readRevision && (entry.item.sequence ?? Infinity) <= frontier)) {
+        return true
+      }
+    }
+    return false
+  }
+
+  /** Request order is not coverage: a completed read may still lag a delivered body. */
+  reconcile(
+    window: ArkmeUnifiedTimelineWindow,
+    readRevision: number,
+    authoritativePage?: ArkmeUnifiedTimelineWindow,
+  ): ArkmeUnifiedTimelineWindow {
+    const { ids, recalledKeys, frontier } = this.pendingConfirmationState(window, authoritativePage)
     for (const [id, entry] of this.pending) {
       const explicitlyConfirmed = ids.has(id)
         || (entry.item.timelineItemKey !== undefined && recalledKeys.has(entry.item.timelineItemKey))

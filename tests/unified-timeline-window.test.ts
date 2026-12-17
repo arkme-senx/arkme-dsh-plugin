@@ -292,7 +292,7 @@ describe('local-only window recovery for non-message anchors and cacheOnly older
     expect(accessibleAfterAll2001.mock.calls).toEqual([
       [{ unified: { mode: 'around', itemUid: '2', recordOwnerUserId: 2 } }],
       [{ unified: { mode: 'around', itemUid: '1', recordOwnerUserId: 2 } }],
-      [{ unified: { mode: 'initial' } }],
+      [{ unified: { mode: 'initial', accessProbe: true } }],
     ])
     expect(preservedErr).toBeInstanceOf(Error)
     expect(preservedErr).not.toBeInstanceOf(ArkmeClientError)
@@ -304,7 +304,7 @@ describe('local-only window recovery for non-message anchors and cacheOnly older
     expect(revokedAll2001.mock.calls).toEqual([
       [{ unified: { mode: 'around', itemUid: '2', recordOwnerUserId: 2 } }],
       [{ unified: { mode: 'around', itemUid: '1', recordOwnerUserId: 2 } }],
-      [{ unified: { mode: 'initial' } }],
+      [{ unified: { mode: 'initial', accessProbe: true } }],
     ])
     expect(revokedErr).toBeInstanceOf(ArkmeClientError)
     expect((revokedErr as ArkmeClientError).body.code).toBe('arkme-code-2001')
@@ -409,13 +409,23 @@ describe('local-only window recovery for non-message anchors and cacheOnly older
     })
     await expect(recoverLocalOnlyOlderWindow(current, allMissingAccessible, err => err === missingError, () => 'message:m-10'))
       .rejects.toThrow('已保留当前阅读位置，暂时无法加载更早消息，请重试')
-    expect(allMissingAccessible.mock.calls.map(([c]) => c.unified?.mode)).toEqual(['around', 'around', 'around', 'initial'])
+    expect(allMissingAccessible.mock.calls).toEqual([
+      [{ unified: { mode: 'around', itemUid: '10', recordOwnerUserId: 2 } }],
+      [{ unified: { mode: 'around', itemUid: '20', recordOwnerUserId: 2 } }],
+      [{ unified: { mode: 'around', itemUid: '80', recordOwnerUserId: 2 } }],
+      [{ unified: { mode: 'initial', accessProbe: true } }],
+    ])
 
     // - Revoked chat: initial probe returns 2001 -> propagates ArkmeClientError so caller revokes cache.
     const allMissingRevoked = vi.fn().mockRejectedValue(missingError)
     await expect(recoverLocalOnlyOlderWindow(current, allMissingRevoked, err => err === missingError, () => 'message:m-10'))
       .rejects.toBe(missingError)
-    expect(allMissingRevoked.mock.calls.map(([c]) => c.unified?.mode)).toEqual(['around', 'around', 'around', 'initial'])
+    expect(allMissingRevoked.mock.calls).toEqual([
+      [{ unified: { mode: 'around', itemUid: '10', recordOwnerUserId: 2 } }],
+      [{ unified: { mode: 'around', itemUid: '20', recordOwnerUserId: 2 } }],
+      [{ unified: { mode: 'around', itemUid: '80', recordOwnerUserId: 2 } }],
+      [{ unified: { mode: 'initial', accessProbe: true } }],
+    ])
 
     let readingAnchor: string | undefined = 'message:m-10'
     const readMoved = vi.fn(async () => {
@@ -687,5 +697,132 @@ describe('local-only window recovery for non-message anchors and cacheOnly older
         nextMode, nextWindow, previousEvents,
       }).ok,
     )).resolves.toBe(authoritativePage)
+  })
+
+  it('probes conversation access when an earlier unrestorable around candidate is followed by 2001 on both recovery paths (R2-001)', async () => {
+    const sliceEvents = [messageEvent('1'), messageEvent('2'), messageEvent('3')]
+    const localSlice = { ...window(sliceEvents), windowTokens: [] }
+    const unrestorablePage = page(window([messageEvent('99')]))
+    const missing = notFoundError()
+
+    for (const outcome of ['revoked', 'accessible'] as const) {
+      // 1. Refresh path (!followTail, windowTokens=[]): candidate 1 succeeds unrestorable, candidate 2 returns 2001.
+      const readRefresh = vi.fn(async (cursor: ArkmeTimelineCursor) => {
+        if (cursor.unified?.mode === 'initial') {
+          expect(cursor.unified.accessProbe).toBe(true)
+          if (outcome === 'revoked') throw missing
+          return page(window([]))
+        }
+        if (readRefresh.mock.calls.length === 1) return unrestorablePage
+        throw missing
+      })
+      const refreshErr = await refreshUnifiedTimelineWindow(
+        localSlice,
+        readRefresh,
+        signal(),
+        false,
+        () => 'message:m-2',
+      ).catch(e => e)
+      expect(readRefresh.mock.calls.map(([c]) => ({ mode: c.unified?.mode, accessProbe: c.unified?.accessProbe }))).toEqual([
+        { mode: 'around', accessProbe: undefined },
+        { mode: 'around', accessProbe: undefined },
+        { mode: 'around', accessProbe: undefined },
+        { mode: 'initial', accessProbe: true },
+      ])
+      if (outcome === 'revoked') {
+        expect(refreshErr).toBe(missing)
+      } else {
+        expect(refreshErr).toBeInstanceOf(Error)
+        expect(refreshErr).not.toBeInstanceOf(ArkmeClientError)
+        expect((refreshErr as Error).message).toBe('阅读位置已变化，已保留当前窗口')
+      }
+
+      // 2. cacheOnly older recovery path: candidate 1 succeeds unrestorable, candidate 2/3 return 2001.
+      const readOlder = vi.fn(async (cursor: ArkmeTimelineCursor) => {
+        if (cursor.unified?.mode === 'initial') {
+          expect(cursor.unified.accessProbe).toBe(true)
+          if (outcome === 'revoked') throw missing
+          return page(window([]))
+        }
+        if (readOlder.mock.calls.length === 1) return unrestorablePage
+        throw missing
+      })
+      const olderErr = await recoverLocalOnlyOlderWindow(
+        localSlice,
+        readOlder,
+        err => err === missing,
+        () => 'message:m-3',
+      ).catch(e => e)
+      expect(readOlder.mock.calls.map(([c]) => ({ mode: c.unified?.mode, accessProbe: c.unified?.accessProbe }))).toEqual([
+        { mode: 'around', accessProbe: undefined },
+        { mode: 'around', accessProbe: undefined },
+        { mode: 'around', accessProbe: undefined },
+        { mode: 'initial', accessProbe: true },
+      ])
+      if (outcome === 'revoked') {
+        expect(olderErr).toBe(missing)
+      } else {
+        expect(olderErr).toBeInstanceOf(Error)
+        expect(olderErr).not.toBeInstanceOf(ArkmeClientError)
+        expect((olderErr as Error).message).toBe('阅读位置已变化，已保留当前窗口')
+      }
+    }
+
+    // 3. When a later around candidate returns HTTP 200 (proving live access after an earlier 2001), skip the extra probe.
+    const twoCandidateSlice = { ...window([messageEvent('1'), messageEvent('2')]), windowTokens: [] }
+    const read2001ThenUnrestorable = vi.fn()
+      .mockRejectedValueOnce(missing)
+      .mockResolvedValueOnce(unrestorablePage)
+    await expect(recoverLocalOnlyOlderWindow(
+      twoCandidateSlice,
+      read2001ThenUnrestorable,
+      err => err === missing,
+      () => 'message:m-2',
+    )).rejects.toThrow('阅读位置已变化，已保留当前窗口')
+    expect(read2001ThenUnrestorable).toHaveBeenCalledTimes(2)
+  })
+
+  it('invokes canRestoreViewport even when readingAnchor returns undefined and forwards candidatePage for commit-mode parity (R2-002)', async () => {
+    const sliceEvents = [messageEvent('1'), messageEvent('2'), messageEvent('3')]
+    const localSlice = { ...window(sliceEvents), windowTokens: [] }
+    const missPage = page(window([messageEvent('99')]))
+    const hitPage = page(window([messageEvent('2'), messageEvent('3')]))
+    const read = vi.fn()
+      .mockResolvedValueOnce(missPage)
+      .mockResolvedValueOnce(hitPage)
+
+    const result = await refreshUnifiedTimelineWindow(
+      localSlice,
+      read,
+      signal(),
+      false,
+      () => undefined,
+      events => events.some(event => event.eventId === 'm-3'),
+      'around',
+    )
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(result).toBe(hitPage)
+
+    // Older recovery forwards candidatePage so callers can reject stale pages whose commit mode degrades to 'around'.
+    const staleCompletePage: ArkmeTimelinePage = {
+      ...page(window([messageEvent('1'), messageEvent('2')])),
+      cache: { origin: 'network', persistence: 'committed', stale: true },
+    }
+    const freshCompletePage: ArkmeTimelinePage = {
+      ...page(window([messageEvent('1'), messageEvent('2'), messageEvent('3')])),
+      cache: { origin: 'network', persistence: 'committed', stale: false },
+    }
+    const readOlder = vi.fn()
+      .mockResolvedValueOnce(staleCompletePage)
+      .mockResolvedValueOnce(freshCompletePage)
+    const recovered = await recoverLocalOnlyOlderWindow(
+      localSlice,
+      readOlder,
+      () => false,
+      () => 'community-welcome:999',
+      (_events, _nextMode, _nextWindow, candidatePage) => candidatePage?.cache?.stale === false,
+    )
+    expect(readOlder).toHaveBeenCalledTimes(2)
+    expect(recovered.page).toBe(freshCompletePage)
   })
 })

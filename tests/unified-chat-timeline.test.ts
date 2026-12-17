@@ -452,3 +452,160 @@ describe('sealed system event navigation', () => {
   } finally { service.dispose() }
  })
 })
+
+describe('non-mutating conversation access probe (R2-003)', () => {
+  it('verifies access without overwriting committed SQLite latest window or directory preview, and still revokes cache on denial', async () => {
+    const { mkdtempSync, rmSync } = await import('node:fs')
+    const { join } = await import('node:path')
+    const { tmpdir } = await import('node:os')
+    const { UnifiedTimelineCache } = await import('../src/unified-timeline-cache.js')
+    const { ArkmePluginError } = await import('../src/services/service.js')
+    const { ArkmeService } = await import('../src/arkme-service.js')
+
+    const dir = mkdtempSync(join(tmpdir(), 'arkme access probe '))
+    let store: InstanceType<typeof UnifiedTimelineCache> | undefined
+    const createCache = (directory: string) => {
+      store = new UnifiedTimelineCache(directory)
+      let closed = false
+      return {
+        get isClosed() { return closed },
+        async call<T>(command: import('../src/timeline-cache-port.js').TimelineCacheCommand): Promise<T> {
+          switch (command.kind) {
+            case 'reserve': return store!.reserve() as T
+            case 'read': return store!.read(command.scope, command.request, command.anchorId, command.latest) as T
+            case 'write': {
+              const access = { restored: false }
+              const ok = store!.write(command.scope, command.request, command.page, command.options, access)
+              if (!ok) return false as T
+              const readBack = command.readBack ? store!.read(command.scope, command.request) : undefined
+              return (access.restored ? { restoredAccess: true, page: readBack } : readBack ?? true) as T
+            }
+            case 'confirm-access': return store!.confirmAccess(command.scope, command.ticket) as T
+            case 'deny-scope': return store!.denyScope(command.scope, command.ticket, command.identity) as T
+            case 'retire-windows': store!.retireWindows(command.scope, command.ticket, command.generation); return undefined as T
+            case 'invalidate': store!.invalidate(command.scope, command.timelineItemKey, command.terminal, command.refreshOnly); return undefined as T
+            case 'invalidate-source': store!.invalidateSource(command.sourceKey, command.timelineItemKey, command.terminal, command.refreshOnly); return undefined as T
+            case 'invalidate-all': store!.invalidateAll(); return undefined as T
+            case 'sync': return store!.sync(command.command) as T
+          }
+        },
+        close() { closed = true; store?.close() },
+      }
+    }
+
+    const session = { userId: 1, accessToken: 'tok', refreshToken: 'ref-tok' }
+    const initialRaw = {
+      ...response(),
+      window_token: 'win-with-world',
+      timeline_items: [
+        {
+          event_id: 'world-card-1',
+          kind: 'world_public',
+          source: 'world_public',
+          occurred_at: 1700000001000,
+          order_tie: '1',
+          content_status: 'available',
+          payload: { record_uid: 'world-rec-1', nick_name: '世界作者' },
+        },
+      ],
+    }
+    const gapProbeRaw = {
+      ...response(),
+      window_token: 'win-probe-gap',
+      complete: false,
+      sources: statuses().map(s => ({
+        source: s.source,
+        status: s.source === 'world_public' ? 'gap' : 'ready',
+        item_count: 0,
+      })),
+      timeline_items: [],
+    }
+    let nextProbeOutcome: 'gap' | 'revoked' = 'gap'
+    const post = vi.fn(async (_route: string, body: Record<string, unknown>) => {
+      if (post.mock.calls.length === 1) return initialRaw
+      if (nextProbeOutcome === 'revoked') {
+        throw new ArkmePluginError('arkme-code-2001', '无权限访问该会话', false, 404)
+      }
+      return gapProbeRaw
+    })
+    const projectMessages = vi.fn(async () => [])
+    const onTimelineAccess = vi.fn()
+    const sourceItem = { sourceRef: 'ref', sourceKey: 'chat:probe-1', kind: 'group_chat' as const, displayName: '探测测试群' }
+    const runtime = {
+      requireSession: async () => session,
+      config: { environment: 'test', fileStateDirectory: dir },
+      stateStore: { uniqueCode: async () => 'key' },
+      authenticatedChatPost: post,
+    }
+    const sourceService = {
+      openSourceRef: async () => ({ kind: 'group_chat', ownerRef: 'chat' }),
+      sourceItem: async () => sourceItem,
+    }
+    const service = new UnifiedChatTimelineService(
+      runtime as never,
+      sourceService as never,
+      { projectChatTimelineItems: projectMessages } as never,
+      {} as never,
+      createCache,
+    )
+    service.onTimelineAccess = onTimelineAccess
+
+    try {
+      // 1. Seed a committed latest window containing a world_public card in SQLite.
+      const committed = await service.read('ref')
+      expect(committed.unified?.events.map(e => e.kind)).toEqual(['world-public'])
+      expect(committed.cache?.persistence).toBe('committed')
+
+      const beforeLocal = await service.read('ref', { mode: 'initial', cacheOnly: true })
+      expect(beforeLocal.unified?.events.map(e => e.kind)).toEqual(['world-public'])
+
+      // 2. Run accessProbe through ArkmeService.readSource while upstream returns world_public=gap.
+      projectMessages.mockClear()
+      const rememberTimelinePreview = vi.fn()
+      const preferConversation = vi.fn()
+      const preferChatProjection = vi.fn()
+      const withSelfRoleSnapshots = vi.fn(async (page: unknown) => page)
+      const probeResult = await ArkmeService.prototype.readSource.call({
+        runtime,
+        source: sourceService,
+        unifiedTimeline: service,
+        directory: { rememberTimelinePreview },
+        messageSync: { preferConversation },
+        realtime: { preferChatProjection },
+        withSelfRoleSnapshots,
+      }, 'ref', { limit: 100, cursor: { unified: { mode: 'initial', accessProbe: true } } })
+
+      expect(probeResult.items).toEqual([])
+      expect(probeResult.cache?.persistence).toBe('deferred')
+      expect(post.mock.calls[1]?.[1]).toMatchObject({ mode: 'initial', limit: 1 })
+      expect(projectMessages).not.toHaveBeenCalled()
+      expect(rememberTimelinePreview).not.toHaveBeenCalled()
+      expect(preferConversation).not.toHaveBeenCalled()
+      expect(preferChatProjection).not.toHaveBeenCalled()
+      expect(withSelfRoleSnapshots).not.toHaveBeenCalled()
+
+      // 3. Unanchored local open MUST still read the original committed latest window with the world_public card!
+      const afterProbeLocal = await service.read('ref', { mode: 'initial', cacheOnly: true })
+      expect(afterProbeLocal.unified?.events.map(e => e.kind)).toEqual(['world-public'])
+
+      // 4. Invalid accessProbe combinations are rejected before hitting upstream.
+      const callsBeforeInvalid = post.mock.calls.length
+      await expect(service.read('ref', { mode: 'around', accessProbe: true, itemUid: '1', recordOwnerUserId: 2 }))
+        .rejects.toMatchObject({ code: 'chat-timeline-query-invalid' })
+      await expect(service.read('ref', { mode: 'initial', cacheOnly: true, accessProbe: true }))
+        .rejects.toMatchObject({ code: 'chat-timeline-query-invalid' })
+      expect(post.mock.calls.length).toBe(callsBeforeInvalid)
+
+      // 5. When membership is revoked, accessProbe propagates 2001, fires restricted access, and clears SQLite cache.
+      nextProbeOutcome = 'revoked'
+      await expect(service.read('ref', { mode: 'initial', accessProbe: true }))
+        .rejects.toMatchObject({ code: 'arkme-code-2001' })
+      expect(onTimelineAccess).toHaveBeenLastCalledWith(1, 'chat:probe-1', 'restricted')
+      await expect(service.read('ref', { mode: 'initial', cacheOnly: true }))
+        .rejects.toMatchObject({ code: 'chat-timeline-cache-miss' })
+    } finally {
+      service.dispose()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
