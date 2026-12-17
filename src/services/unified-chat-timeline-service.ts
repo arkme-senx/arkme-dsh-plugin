@@ -136,6 +136,8 @@ export class UnifiedChatTimelineService {
   private readonly knownSources = new Map<string, { scope: string; canonical?:string; userId: number; revision: number; refreshRevision: number; grantedAt: number; deniedAt: number }>()
   private readonly pendingInvalidations = new Map<string, { command: TimelineCacheCommand; order?: number; settle?: (accepted: boolean, provisional?: boolean) => void | Promise<void> }>()
   private readonly inFlightMutations = new Set<InFlightTimelineMutation>()
+  private disposeRemainingInFlight: Set<InFlightTimelineMutation> | undefined
+  private disposeKnownSnapshot: ReadonlyMap<string, { grantedAt: number }> | undefined
   private readonly absorbedPendingPaths = new Set<string>()
   private readonly retiredGenerations = new Set<string>()
   private invalidating: Promise<void> | undefined
@@ -144,7 +146,7 @@ export class UnifiedChatTimelineService {
   whenDisposed(): Promise<void> { return this.disposing ?? Promise.resolve() }
   dispose(): void {
     if (this.disposed) return
-    const cache = this.cache
+    let cache = this.cache
     const existingDrain = this.invalidating
     const inFlight = [...this.inFlightMutations]
     const knownSnapshot = new Map(this.knownSources)
@@ -154,17 +156,26 @@ export class UnifiedChatTimelineService {
     this.knownSources.clear()
     this.retiredGenerations.clear()
     this.inFlightMutations.clear()
+    this.disposeRemainingInFlight = new Set(inFlight)
+    this.disposeKnownSnapshot = knownSnapshot
     this.unsubscribe?.()
     this.cache = undefined
-    const persistedState = this.syncPendingMutationsFile(inFlight, knownSnapshot)
+    const persistedState = this.syncPendingMutationsFile(this.disposeRemainingInFlight, knownSnapshot)
     const hasAnyFlushWork = persistedState.hasPending || inFlight.length > 0 || this.pendingInvalidations.size > 0
       || this.invalidateAll > 0 || this.retireAllPending > 0
+    if ((!cache || cache.isClosed === true) && hasAnyFlushWork && !persistedState.persisted
+      && this.runtime.config.fileStateDirectory && this.resolveExistingTimelineDatabaseDirectory()) {
+      // Old worker is already absent/closed and pending file could not be persisted;
+      // open a single replacement worker to flush directly into SQLite before exiting.
+      try { cache = this.createCache(join(this.runtime.config.fileStateDirectory, 'timeline')) }
+      catch { /* Keep pending state in memory when both disk and SQLite are unavailable. */ }
+    }
     if (!cache) return
     if (!existingDrain && !hasAnyFlushWork) {
       cache.close()
       return
     }
-    this.disposing = this.drainOnDispose(cache, existingDrain, inFlight, knownSnapshot)
+    this.disposing = this.drainOnDispose(cache, existingDrain, inFlight, knownSnapshot, persistedState.persisted)
   }
   reset(): void { this.epoch++; this.knownSources.clear() }
   constructor(private readonly runtime: ServiceRuntime, private readonly source: SourceService,
@@ -181,8 +192,17 @@ export class UnifiedChatTimelineService {
   private projectionsCleanPath(): string | undefined {
     return this.runtime.config.fileStateDirectory ? join(this.runtime.config.fileStateDirectory, 'timeline-projections-clean') : undefined
   }
-  private pendingMutationsPath(): string | undefined {
-    return this.runtime.config.fileStateDirectory ? join(this.runtime.config.fileStateDirectory, `timeline-pending-mutations.${this.ownerId}.json`) : undefined
+  private pendingMutationsFileName(): string {
+    return `timeline-pending-mutations.${this.ownerId}.json`
+  }
+  private pendingMutationsDirs(): string[] {
+    const dir = this.runtime.config.fileStateDirectory
+    if (!dir) return []
+    const dirs: string[] = []
+    if (existsSync(dir)) dirs.push(dir)
+    const nested = join(dir, 'timeline')
+    if (existsSync(nested)) dirs.push(nested)
+    return dirs
   }
   private resolveExistingTimelineDatabaseDirectory(): string | undefined {
     const dir = this.runtime.config.fileStateDirectory
@@ -229,9 +249,12 @@ export class UnifiedChatTimelineService {
     }
   }
   private removeOwnedAndAbsorbedPendingFiles(): void {
-    const owned = this.pendingMutationsPath()
-    if (owned && existsSync(owned)) {
-      try { rmSync(owned, { force: true }) } catch { /* Best-effort cleanup once confirmed in SQLite. */ }
+    const fileName = this.pendingMutationsFileName()
+    for (const dir of this.pendingMutationsDirs()) {
+      const owned = join(dir, fileName)
+      if (existsSync(owned)) {
+        try { rmSync(owned, { force: true }) } catch { /* Best-effort cleanup once confirmed in SQLite. */ }
+      }
     }
     for (const filePath of [...this.absorbedPendingPaths]) {
       try {
@@ -243,7 +266,9 @@ export class UnifiedChatTimelineService {
   }
   private loadPendingMutationsOnStartup(): void {
     const dir = this.runtime.config.fileStateDirectory
-    if (!dir || !existsSync(dir)) return
+    if (!dir) return
+    const scanDirs = this.pendingMutationsDirs()
+    if (scanDirs.length === 0) return
     const hasDb = this.resolveExistingTimelineDatabaseDirectory() !== undefined
     // Remove any obsolete sentinel file from prior builds without invalidating confirmed SQLite windows.
     const legacyClean = this.projectionsCleanPath()
@@ -257,16 +282,20 @@ export class UnifiedChatTimelineService {
       if (hasDb) this.retireAllPending++
       else this.removeLegacyProjectionMarkers()
     }
-    let entries: string[]
-    try {
-      entries = readdirSync(dir)
-    } catch {
-      if (hasDb) this.retireAllPending++
-      return
+    const pendingFilePaths: string[] = []
+    for (const scanDir of scanDirs) {
+      let entries: string[]
+      try {
+        entries = readdirSync(scanDir)
+      } catch {
+        if (hasDb) this.retireAllPending++
+        continue
+      }
+      for (const name of entries.filter(name => PENDING_MUTATIONS_FILE_RE.test(name)).sort()) {
+        pendingFilePaths.push(join(scanDir, name))
+      }
     }
-    const pendingFiles = entries.filter(name => PENDING_MUTATIONS_FILE_RE.test(name)).sort()
-    for (const name of pendingFiles) {
-      const filePath = join(dir, name)
+    for (const filePath of pendingFilePaths) {
       if (!hasDb) {
         try { rmSync(filePath, { force: true }) } catch { /* ignore */ }
         continue
@@ -372,25 +401,38 @@ export class UnifiedChatTimelineService {
     knownSnapshot: ReadonlyMap<string, { grantedAt: number }> = this.knownSources,
   ): { readonly hasPending: boolean; readonly persisted: boolean } {
     const snapshot = this.buildPendingMutationsSnapshot(inFlight, knownSnapshot)
-    const dir = this.runtime.config.fileStateDirectory
-    const target = this.pendingMutationsPath()
+    const dirs = this.pendingMutationsDirs()
     if (snapshot === undefined) {
-      if (dir && target && existsSync(dir)) this.removeOwnedAndAbsorbedPendingFiles()
+      if (dirs.length > 0) this.removeOwnedAndAbsorbedPendingFiles()
       return { hasPending: false, persisted: true }
     }
-    if (!dir || !target || !existsSync(dir)) return { hasPending: true, persisted: false }
-    const tmp = `${target}.${randomBytes(4).toString('hex')}.tmp`
-    try {
-      writeFileSync(tmp, JSON.stringify(snapshot), { mode: 0o600 })
-      renameSync(tmp, target)
-      return { hasPending: true, persisted: true }
-    } catch {
-      try { if (existsSync(tmp)) rmSync(tmp, { force: true }) } catch { /* ignore */ }
-      return { hasPending: true, persisted: false }
+    if (dirs.length === 0) return { hasPending: true, persisted: false }
+    const payload = JSON.stringify(snapshot)
+    const fileName = this.pendingMutationsFileName()
+    for (const dir of dirs) {
+      const target = join(dir, fileName)
+      const tmp = `${target}.${randomBytes(4).toString('hex')}.tmp`
+      try {
+        writeFileSync(tmp, payload, { mode: 0o600 })
+        renameSync(tmp, target)
+        for (const other of dirs) {
+          if (other === dir) continue
+          const stale = join(other, fileName)
+          try { if (existsSync(stale)) rmSync(stale, { force: true }) } catch { /* ignore */ }
+        }
+        return { hasPending: true, persisted: true }
+      } catch {
+        try { if (existsSync(tmp)) rmSync(tmp, { force: true }) } catch { /* ignore */ }
+      }
     }
+    return { hasPending: true, persisted: false }
   }
   private persistLateMutationAfterDispose(mutation: InFlightTimelineMutation): void {
     if (!this.disposed) return
+    if (mutation.kind === 'deny-scope') {
+      const active = this.disposeKnownSnapshot?.get(mutation.sourceKey)
+      if (active && active.grantedAt >= mutation.order) return
+    }
     const key = mutation.kind === 'deny-scope'
       ? JSON.stringify(['late-dispose-deny', mutation.scope, mutation.ticketBox.value ?? null])
       : JSON.stringify(['late-dispose-retire', mutation.scope, mutation.generation ?? null])
@@ -405,13 +447,14 @@ export class UnifiedChatTimelineService {
         ...(mutation.generation === undefined ? {} : { generation: mutation.generation }),
       }
     this.pendingInvalidations.set(key, { command })
-    this.syncPendingMutationsFile([], this.knownSources)
+    this.syncPendingMutationsFile(this.disposeRemainingInFlight ?? [], this.disposeKnownSnapshot ?? this.knownSources)
   }
   private async drainOnDispose(
     cache: TimelineCachePort,
     existingDrain: Promise<void> | undefined,
     inFlight: ReadonlyArray<InFlightTimelineMutation>,
     knownSnapshot: ReadonlyMap<string, { grantedAt: number }>,
+    initiallyPersisted: boolean,
   ): Promise<void> {
     const workerAlreadyClosed = cache.isClosed === true
     const send = <T>(command: TimelineCacheCommand): Promise<T> =>
@@ -432,6 +475,18 @@ export class UnifiedChatTimelineService {
         ])
       } finally {
         if (timer !== undefined) clearTimeout(timer)
+      }
+    }
+    const drainPendingMap = async (): Promise<void> => {
+      for (const [id, entry] of [...this.pendingInvalidations.entries()]) {
+        const { command } = entry
+        if (this.isAuthoritativeCommand(command)
+          || ((command.kind === 'invalidate' || command.kind === 'invalidate-source') && !command.refreshOnly)) {
+          await send(command)
+          if (this.pendingInvalidations.get(id) === entry) this.pendingInvalidations.delete(id)
+        } else {
+          this.pendingInvalidations.delete(id)
+        }
       }
     }
     let allConfirmed = true
@@ -455,20 +510,14 @@ export class UnifiedChatTimelineService {
           }
         }
       }
-      for (const [id, entry] of [...this.pendingInvalidations.entries()]) {
-        const { command } = entry
-        if (this.isAuthoritativeCommand(command)
-          || ((command.kind === 'invalidate' || command.kind === 'invalidate-source') && !command.refreshOnly)) {
-          await send(command)
-          if (this.pendingInvalidations.get(id) === entry) this.pendingInvalidations.delete(id)
-        } else {
-          this.pendingInvalidations.delete(id)
-        }
-      }
+      await drainPendingMap()
       for (const mutation of inFlight) {
         if (mutation.kind === 'deny-scope') {
           const active = knownSnapshot.get(mutation.sourceKey)
-          if (active && active.grantedAt >= mutation.order) continue
+          if (active && active.grantedAt >= mutation.order) {
+            this.disposeRemainingInFlight?.delete(mutation)
+            continue
+          }
           const ticket = await waitTicket(mutation.ticketBox, mutation.ticketPromise)
           if (ticket !== undefined) {
             await send({ kind: 'deny-scope', scope: mutation.scope, ticket, identity: mutation.identity })
@@ -484,13 +533,21 @@ export class UnifiedChatTimelineService {
             ...(mutation.generation === undefined ? {} : { generation: mutation.generation }),
           })
         }
+        this.disposeRemainingInFlight?.delete(mutation)
       }
+      // Also flush any late authoritative mutations persisted while awaiting inFlight confirmations.
+      if (this.pendingInvalidations.size > 0) await drainPendingMap()
     } catch {
-      // Keep the already-persisted pending-mutations file untouched so the next startup replays
-      // only the unconfirmed scopes through the single SQLite worker before opening offline reads.
+      // Keep/refresh the pending-mutations file so the next startup replays only the
+      // unconfirmed scopes through the single SQLite worker before opening offline reads.
       allConfirmed = false
+      if (!initiallyPersisted) {
+        this.syncPendingMutationsFile(this.disposeRemainingInFlight ?? [], knownSnapshot)
+      }
     } finally {
-      if (allConfirmed && this.invalidateAll === 0 && this.retireAllPending === 0 && !this.hasAuthoritativePendingInvalidations()) {
+      if (allConfirmed && this.invalidateAll === 0 && this.retireAllPending === 0
+        && !this.hasAuthoritativePendingInvalidations()
+        && (this.disposeRemainingInFlight?.size ?? 0) === 0) {
         this.removeOwnedAndAbsorbedPendingFiles()
       }
       cache.close()
@@ -583,7 +640,9 @@ export class UnifiedChatTimelineService {
     }
     const key = retireWindow !== undefined
       ? JSON.stringify(['retire-windows', retireWindow.scope, retireWindow.generation ?? null])
-      : JSON.stringify([sourceKey, timelineItemKey ?? '', terminal, refreshOnly, denial?.scope])
+      : denial && denial.ticket === undefined
+        ? JSON.stringify(['revalidate-access', denial.scope])
+        : JSON.stringify([sourceKey, timelineItemKey ?? '', terminal, refreshOnly, denial?.scope])
     if (!this.pendingInvalidations.has(key) && this.pendingInvalidations.size >= 512) {
       // Arrival hints can be coalesced away; they must not erase durable bodies
       // during a large directory burst. Revocations always take precedence.

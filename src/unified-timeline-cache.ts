@@ -73,7 +73,12 @@ export class UnifiedTimelineCache {
       CREATE TRIGGER IF NOT EXISTS content_removed AFTER DELETE ON contents BEGIN UPDATE cache_stats SET bytes=bytes-length(CAST(OLD.payload AS BLOB)) WHERE id=1; END;
       CREATE TRIGGER IF NOT EXISTS page_added AFTER INSERT ON pages BEGIN UPDATE cache_stats SET bytes=bytes+length(CAST(NEW.metadata AS BLOB)) WHERE id=1; END;
       CREATE TRIGGER IF NOT EXISTS page_removed AFTER DELETE ON pages BEGIN UPDATE cache_stats SET bytes=bytes-length(CAST(OLD.metadata AS BLOB)) WHERE id=1; END;`)
-    this.messageSync = new ChatMessageSyncStore(this.db, () => this.reserve(), () => this.enforceSyncBudget())
+    this.messageSync = new ChatMessageSyncStore(
+      this.db,
+      () => this.reserve(),
+      () => this.enforceSyncBudget(),
+      (scope, ticket) => { this.prepare('DELETE FROM access_revalidations WHERE scope=? AND fence<=?').run(scope, ticket) },
+    )
     // Older caches can already be at the file cap. Reclaim their least-recent
     // windows before the first write; no VACUUM or loss of authority fences.
     this.db.exec('BEGIN IMMEDIATE')
@@ -114,14 +119,7 @@ export class UnifiedTimelineCache {
     if (command.action === 'read' && this.requiresAccessRevalidation(command.scope)) {
       return undefined
     }
-    const result = this.messageSync.command(command)
-    if ((command.action === 'manifest' || command.action === 'commit') && command.ticket !== undefined) {
-      const clear = this.prepare('DELETE FROM access_revalidations WHERE scope=? AND fence<=?')
-      for (const session of command.page.sessions) {
-        if (session.accessible && session.scope) clear.run(session.scope, command.ticket)
-      }
-    }
-    return result
+    return this.messageSync.command(command)
   }
   private syncBytes(): number {
     return Number(this.prepare('SELECT metadata+bodies AS bytes FROM message_sync_stats WHERE id=1').get()!.bytes)
@@ -211,7 +209,6 @@ export class UnifiedTimelineCache {
       if (ticket < fence || ticket < existing || retiredGeneration) { this.db.exec('ROLLBACK'); return false }
       if (options.confirmAccess) {
         const restored = this.messageSync.confirmAccess(scope, ticket)
-        this.prepare('DELETE FROM access_revalidations WHERE scope=? AND fence<=?').run(scope, ticket)
         if (access) access.restored = restored
       }
       let removed = false
@@ -302,7 +299,6 @@ export class UnifiedTimelineCache {
         Number(this.prepare('SELECT fence FROM cache_recovery WHERE id=1').get()!.fence))
       if (ticket < fence) { this.db.exec('ROLLBACK'); return false }
       const restored = this.messageSync.confirmAccess(scope, ticket)
-      this.prepare('DELETE FROM access_revalidations WHERE scope=? AND fence<=?').run(scope, ticket)
       this.db.exec('COMMIT'); return restored ? 'restored' : true
     } catch (error) { this.db.exec('ROLLBACK'); throw error }
   }

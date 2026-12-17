@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -2290,4 +2290,191 @@ it('degrades online 1004/2001 to non-destructive revalidate-access when reserve 
   await owner.read('ref')
   const restored = await owner.read('ref', { cacheOnly: true })
   expect(restored.items).toHaveLength(2)
+})
+
+it('does not let an older ticketed deny-scope overwrite a newer ticketless revalidate-access in pendingInvalidations', async () => {
+  let rejectReserve = false
+  let pauseDrain = false
+  let drainGate: ReturnType<typeof Promise.withResolvers<void>> | undefined
+  const delivered: TimelineCacheCommand[] = []
+  const { owner, post } = setup(false, false, port => ({
+    isClosed: false,
+    close() { port.close() },
+    async call<T>(command: TimelineCacheCommand): Promise<T> {
+      if (rejectReserve && command.kind === 'reserve') throw new Error('worker foreground queue full')
+      if (pauseDrain && (command.kind === 'revalidate-access' || command.kind === 'deny-scope')) {
+        drainGate ??= Promise.withResolvers<void>()
+        await drainGate.promise
+      }
+      delivered.push(command)
+      return await port.call<T>(command)
+    },
+  }))
+
+  // 1. Start an older read that gets a valid SQLite ticket T_old.
+  const olderUpstream = Promise.withResolvers<ReturnType<typeof response>>()
+  post.mockImplementationOnce(() => olderUpstream.promise)
+  const olderRead = owner.read('ref', { limit: 1 }).then(() => undefined, error => error)
+  await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(1))
+
+  // 2. Account sync commits a newer accessible grant T_new > T_old with synced native bodies.
+  await commitPinnedMessages(owner, 2)
+
+  // 3. Start a NEWER read while worker reserve fails (ticket === undefined).
+  rejectReserve = true
+  const newerUpstream = Promise.withResolvers<ReturnType<typeof response>>()
+  post.mockImplementationOnce(() => newerUpstream.promise)
+  const newerRead = owner.read('ref', { limit: 2 }).then(() => undefined, error => error)
+  await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(2))
+  rejectReserve = false
+
+  // 4. Pause drain so both 1004 results enqueue into pendingInvalidations before worker runs them:
+  //    newer (ticketless -> revalidate-access) first, then older (T_old -> deny-scope) second!
+  pauseDrain = true
+  delivered.length = 0
+  newerUpstream.reject(new ArkmePluginError('arkme-code-1004', 'newer real denial', false, 403))
+  await vi.waitFor(() => expect(owner['pendingInvalidations'].size).toBe(1))
+  olderUpstream.reject(new ArkmePluginError('arkme-code-1004', 'older stale denial', false, 403))
+  await vi.waitFor(() => expect(owner['pendingInvalidations'].size).toBe(2))
+
+  pauseDrain = false
+  drainGate?.resolve()
+  expect(await newerRead).toMatchObject({ code: 'arkme-code-1004' })
+  expect(await olderRead).toMatchObject({ code: 'arkme-code-1004' })
+
+  // Even though older deny-scope(T_old) is rejected by hasNewerGrant, newer revalidate-access MUST survive and fence offline reads!
+  expect(delivered.some(cmd => cmd.kind === 'revalidate-access')).toBe(true)
+  await expect(owner.read('ref', { cacheOnly: true })).rejects.toMatchObject({ code: 'chat-timeline-cache-miss' })
+})
+
+it('preserves unconfirmed inFlight revocations when a late post-dispose mutation arrives and falls back to timeline dir when parent dir is read-only', async () => {
+  const rootDir = mkdtempSync(join(tmpdir(), 'arkme late dispose fallback '))
+  cleanup.push(() => {
+    try { chmodSync(rootDir, 0o700) } catch { /* ignore */ }
+    rmSync(rootDir, { recursive: true, force: true })
+  })
+  const dbDir = join(rootDir, 'timeline')
+  const makeHost = (rejectDisposeDrain: boolean) => {
+    const store = new UnifiedTimelineCache(dbDir)
+    let sessionGate: ReturnType<typeof Promise.withResolvers<void>> | undefined
+    let flushGate: ReturnType<typeof Promise.withResolvers<void>> | undefined
+    const post = vi.fn(async (_route?: string, body?: { chat_session_uid?: string }) => response('seeded', { chat_session_uid: body?.chat_session_uid ?? 'chat' }))
+    const dispatch = (command: TimelineCacheCommand): unknown => {
+      switch (command.kind) {
+        case 'reserve': return store.reserve()
+        case 'read': return store.read(command.scope, command.request, command.anchorId, command.latest)
+        case 'write': {
+          const access = { restored: false }
+          const accepted = store.write(command.scope, command.request, command.page, command.options, access)
+          const page = accepted && command.readBack ? store.read(command.scope, command.request) : undefined
+          return access.restored && command.readBack ? { restoredAccess: true, page } : accepted && command.readBack ? page : accepted
+        }
+        case 'confirm-access': return store.confirmAccess(command.scope, command.ticket)
+        case 'deny-scope': return store.denyScope(command.scope, command.ticket, command.identity)
+        case 'revalidate-access': return store.requireAccessRevalidation(command.scope)
+        case 'retire-windows': return store.retireWindows(command.scope, command.ticket, command.generation)
+        case 'retire-all-windows': return store.retireAllWindows()
+        case 'invalidate-all': return store.invalidateAll()
+        case 'invalidate': return store.invalidate(command.scope, command.timelineItemKey, command.terminal, command.refreshOnly)
+        case 'invalidate-source': return store.invalidateSource(command.sourceKey, command.timelineItemKey, command.terminal, command.refreshOnly)
+        case 'sync': return store.sync(command.command)
+      }
+    }
+    const port: TimelineCachePort = {
+      isClosed: false,
+      close() { this.isClosed = true },
+      async call<T>(command: TimelineCacheCommand): Promise<T> {
+        return dispatch(command) as T
+      },
+      async flushOnClose<T>(command: TimelineCacheCommand): Promise<T> {
+        if (flushGate) await flushGate.promise
+        if (rejectDisposeDrain) throw new Error('SQLITE_BUSY during dispose')
+        return dispatch(command) as T
+      },
+    }
+    const owner = new UnifiedChatTimelineService(
+      {
+        config: { environment: 'test', requestTimeoutMs: 5000, fileStateDirectory: rootDir },
+        stateStore: { uniqueCode: async () => 'secret' },
+        requireSession: async () => {
+          if (sessionGate) {
+            const gate = sessionGate
+            sessionGate = undefined
+            await gate.promise
+          }
+          return { userId: 1, refreshToken: 'rt' }
+        },
+        authenticatedChatPost: post,
+      } as never,
+      {
+        openSourceRef: async (ref: string) => ({ kind: 'private_chat', ownerRef: ref }),
+        sourceItem: async (src: { ownerRef: string }) => ({ sourceRef: src.ownerRef, sourceKey: `key:${src.ownerRef}`, kind: 'private_chat' }),
+        chatTimelineItemKey: async (_user: number, _chat: string, relation: string) => relation,
+      } as never,
+      { projectChatTimelineItems: async () => [] } as never,
+      {} as never,
+      () => port,
+    )
+    return {
+      owner,
+      store,
+      post,
+      deferNextSession: () => { sessionGate = Promise.withResolvers<void>(); return sessionGate },
+      deferFlushOnClose: () => { flushGate = Promise.withResolvers<void>(); return flushGate },
+    }
+  }
+
+  const host1 = makeHost(true)
+  try {
+    // 1. Seed two separate conversations into SQLite.
+    await host1.owner.read('chat-a')
+    await host1.owner.read('chat-b')
+
+    // 2. Start read A (will enter inFlightMutations with 1004 before dispose) and read B (will finish with 1004 AFTER dispose!).
+    const upstreamA = Promise.withResolvers<ReturnType<typeof response>>()
+    const upstreamB = Promise.withResolvers<ReturnType<typeof response>>()
+    host1.post.mockImplementationOnce(() => upstreamA.promise)
+    host1.post.mockImplementationOnce(() => upstreamB.promise)
+    const readA = host1.owner.read('chat-a', { limit: 1 }).then(() => undefined, error => error)
+    const readB = host1.owner.read('chat-b', { limit: 1 }).then(() => undefined, error => error)
+    await vi.waitFor(() => expect(host1.post).toHaveBeenCalledTimes(4))
+
+    const sessionGate = host1.deferNextSession()
+    upstreamA.reject(new ArkmePluginError('arkme-code-1004', 'revoked A', false, 403))
+    await vi.waitFor(() => expect(host1.owner['inFlightMutations'].size).toBe(1))
+
+    // 3. Make parent fileStateDirectory read-only (0o500) while dbDir remains writable (0o700), then dispose!
+    const flushGate = host1.deferFlushOnClose()
+    chmodSync(rootDir, 0o500)
+    host1.owner.dispose()
+
+    // 4. While drainOnDispose is still awaiting flushOnClose for chat-a, chat-b fails late with 1004!
+    upstreamB.reject(new ArkmePluginError('arkme-code-1004', 'late revoked B', false, 403))
+    await vi.waitFor(() => expect(host1.owner['pendingInvalidations'].size).toBeGreaterThanOrEqual(1))
+
+    // 5. Release flushGate -> Worker fails with SQLITE_BUSY -> BOTH chat-a AND chat-b must survive in the fallback pending file in dbDir!
+    flushGate.resolve()
+    await host1.owner.whenDisposed()
+    sessionGate.resolve()
+    expect(await readA).toMatchObject({ code: 'arkme-code-1004' })
+    expect(await readB).toMatchObject({ code: 'arkme-code-1004' })
+    expect(readdirSync(dbDir).some(name => /^timeline-pending-mutations\..+\.json$/.test(name))).toBe(true)
+  } finally {
+    chmodSync(rootDir, 0o700)
+    host1.owner.dispose()
+    await host1.owner.whenDisposed()
+    host1.store.close()
+  }
+
+  // 6. Restart Host 2 and verify BOTH chat-a (inFlight) AND chat-b (late post-dispose) stay revoked offline!
+  const host2 = makeHost(false)
+  try {
+    await expect(host2.owner.read('chat-a', { cacheOnly: true })).rejects.toMatchObject({ code: 'chat-timeline-cache-miss' })
+    await expect(host2.owner.read('chat-b', { cacheOnly: true })).rejects.toMatchObject({ code: 'chat-timeline-cache-miss' })
+    expect(readdirSync(dbDir).some(name => /^timeline-pending-mutations\..+\.json$/.test(name))).toBe(false)
+  } finally {
+    host2.owner.dispose()
+    await host2.owner.whenDisposed()
+    host2.store.close()
+  }
 })

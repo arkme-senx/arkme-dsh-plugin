@@ -412,3 +412,36 @@ it('never reopens unconfirmed offline pages or synced message bodies when compac
     expect((store.sync({ action: 'read', scope: targetScope, limit: 20 }) as { events: unknown[] } | undefined)?.events).toHaveLength(1)
   } finally { store.close() }
 })
+
+it('does not clear access_revalidations when sync commit downgrades a membership-mismatched session to restricted', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'arkme sync commit downgrade ')); directories.push(dir)
+  const store = new UnifiedTimelineCache(dir)
+  try {
+    const scope = 'scope-mismatch'
+    store.write(scope, 'initial', page('cached-window'), { latest: true, confirmAccess: true })
+    const { epoch } = store.sync({ action: 'begin', account: 'test:1' }) as { epoch: number }
+    const manifestSession = {
+      uid: 'chat-mismatch', kind: 2, membership: 1, accessible: true, complete: true,
+      position: { cursor: 10, initialized: true, membership_version: 1 }, cacheRequired: false,
+      scope, sourceKey: 'key-mismatch', work: [],
+    }
+    store.sync({
+      action: 'manifest', account: 'test:1', epoch, expectedCheckpoint: '', ticket: store.reserve(), now: 0,
+      page: { manifest: true, checkpoint: 'cp-1', hasMore: false, retry: false, sessions: [manifestSession] },
+    })
+    store.sync({ action: 'freeze', account: 'test:1', epoch })
+    store.requireAccessRevalidation(scope)
+
+    // Commit carries accessible: true in payload, but membership=2 mismatches stored membership=1 -> applySession downgrades it to restricted!
+    store.sync({
+      action: 'commit', account: 'test:1', epoch, expectedCheckpoint: 'cp-1', ticket: store.reserve(), now: 0,
+      page: { manifest: false, checkpoint: 'cp-1', hasMore: false, retry: false, sessions: [{ ...manifestSession, membership: 2 }] },
+    })
+
+    const inspect = new DatabaseSync(join(dir, TIMELINE_CACHE_FILE), { readOnly: true })
+    try {
+      expect(inspect.prepare('SELECT fence FROM access_revalidations WHERE scope=?').get(scope)).toBeDefined()
+    } finally { inspect.close() }
+    expect(store.read(scope, '', undefined, true)).toBeUndefined()
+  } finally { store.close() }
+})
