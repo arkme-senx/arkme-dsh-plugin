@@ -5,12 +5,11 @@ import type { ArkmeTimelinePage } from './types.js'
 import type { TimelineCacheCommit } from './unified-timeline-cache.js'
 import type { ChatSyncCommand } from './chat-message-sync.js'
 
-export type TimelineCacheCommand = { kind: 'reserve' | 'close' | 'invalidate-all' | 'retire-all-windows' }
+export type TimelineCacheCommand = { kind: 'reserve' | 'close' | 'invalidate-all' }
   | { kind: 'sync'; command: ChatSyncCommand }
   | { kind: 'read'; scope: string; request: string; anchorId?: string; latest?: boolean }
   | { kind: 'write'; scope: string; request: string; page: ArkmeTimelinePage; options: TimelineCacheCommit; readBack?: true }
   | { kind: 'deny-scope'; scope: string; ticket?: number; identity?: { account: string; sourceKey: string } }
-  | { kind: 'revalidate-access'; scope: string }
   | { kind: 'retire-windows'; scope: string; ticket?: number; generation?: string }
   | { kind: 'confirm-access'; scope: string; ticket: number }
   | { kind: 'invalidate'; scope: string; timelineItemKey?: string; terminal?: boolean; refreshOnly?: boolean }
@@ -19,8 +18,6 @@ export interface TimelineCachePort {
   /** False distinguishes a healthy worker's admission rejection from a dead worker. */
   readonly isClosed?: boolean
   call<T>(command: TimelineCacheCommand): Promise<T>
-  /** Optional single-writer shutdown flush path that bypasses foreground admission caps before close. */
-  flushOnClose?<T>(command: TimelineCacheCommand): Promise<T>
   close(): void
 }
 const unavailable = () => new Error('Timeline storage unavailable')
@@ -62,7 +59,6 @@ export class TimelineCacheWorker implements TimelineCachePort {
   private queuedBytes = 0
   private nextId = 0
   private closed = false
-  private closing = false
   get isClosed(): boolean { return this.closed }
   private initialized = false
   private readonly startupTimer: ReturnType<typeof setTimeout>
@@ -86,18 +82,10 @@ export class TimelineCacheWorker implements TimelineCachePort {
     this.worker.on('exit', () => this.fail())
   }
   call<T>(command: TimelineCacheCommand): Promise<T> {
-    return this.enqueue<T>(command, false)
-  }
-  flushOnClose<T>(command: TimelineCacheCommand): Promise<T> {
-    if (this.closing) return Promise.reject(unavailable())
-    this.closed = true
-    return this.enqueue<T>(command, true)
-  }
-  private enqueue<T>(command: TimelineCacheCommand, bypassAdmission: boolean): Promise<T> {
-    if (this.closing || (!bypassAdmission && (this.closed || this.pending.size >= 32))) return Promise.reject(unavailable())
+    if (this.closed || this.pending.size >= 32) return Promise.reject(unavailable())
     let bytes: number
     try { bytes = commandBytes(command) } catch { return Promise.reject(unavailable()) }
-    if (!bypassAdmission && this.queuedBytes + bytes > 64 * 1024 * 1024) return Promise.reject(unavailable())
+    if (this.queuedBytes + bytes > 64 * 1024 * 1024) return Promise.reject(unavailable())
     const id = ++this.nextId
     const sent = conversationReadTracing() ? Date.now() : undefined
     const recordTiming = sent === undefined ? undefined : AsyncResource.bind((queue: number, sqlite: number) => {
@@ -107,7 +95,7 @@ export class TimelineCacheWorker implements TimelineCachePort {
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         console.warn('arkme: timeline storage request timed out', { kind: command.kind, ...(command.kind === 'sync' ? { action: command.command.action } : {}), pending: this.pending.size })
-        if (!this.initialized && !this.closing) {
+        if (!this.initialized) {
           // Cold startup must not permanently disable offline reads. The caller
           // still falls back at 5s; retain admission accounting until the queued
           // reply arrives, or the bounded 30s startup deadline terminates it.
@@ -122,17 +110,15 @@ export class TimelineCacheWorker implements TimelineCachePort {
     })
   }
   private fail(): void {
-    this.closed = true; this.closing = true; clearTimeout(this.startupTimer)
+    this.closed = true; clearTimeout(this.startupTimer)
     for (const request of this.pending.values()) { clearTimeout(request.timer); request.reject(unavailable()) }
     this.pending.clear()
     this.queuedBytes = 0
   }
   close(): void {
-    if (this.closing) return
+    if (this.closed) return
+    // FIFO close drains already accepted commits; crash/timeout relies on SQLite recovery.
+    void this.call({ kind: 'close' }).finally(() => { this.fail(); void this.worker.terminate() }).catch(() => undefined)
     this.closed = true
-    // FIFO close drains already accepted commits and shutdown flushes; crash/timeout relies on recovery.
-    const closing = this.enqueue({ kind: 'close' }, true)
-    this.closing = true
-    void closing.finally(() => { this.fail(); void this.worker.terminate() }).catch(() => undefined)
   }
 }

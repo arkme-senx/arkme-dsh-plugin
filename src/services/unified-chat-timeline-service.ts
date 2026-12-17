@@ -3,8 +3,6 @@ import { isSystemTimelineAnchorSource, systemTimelineAnchorCodec } from './syste
 import type { OfflineContextService } from './offline-context-service.js'
 import { TimelineCacheWorker, type TimelineCachePort, type TimelineCacheCommand } from '../timeline-cache-port.js'
 import { reconcileUnifiedTimeline } from '../unified-timeline-reconcile.js'
-import { TIMELINE_CACHE_FILE } from '../unified-timeline-cache.js'
-import { existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { mergeLocalTimelinePage, type LocalWindowBookmark } from './local-timeline-window.js'
 import { TimelineTokenCodec } from './timeline-token.js'
@@ -56,162 +54,30 @@ export function parseUnifiedTimelineResponse(raw: unknown, sessionUid: string, p
   return { data, sources, events }
 }
 
-interface PendingTicketBox {
-  settled: boolean
-  value: number | undefined
-}
-type InFlightTimelineMutation =
-  | {
-    readonly kind: 'deny-scope'
-    readonly scope: string
-    readonly sourceKey: string
-    readonly identity: { account: string; sourceKey: string }
-    readonly order: number
-    readonly ticketBox: PendingTicketBox
-    readonly ticketPromise: Promise<number | undefined> | undefined
-  }
-  | {
-    readonly kind: 'retire-windows'
-    readonly scope: string
-    readonly generation?: string
-    readonly ticketBox: PendingTicketBox
-    readonly ticketPromise: Promise<number | undefined> | undefined
-  }
-type PersistedTimelineMutationCommand =
-  | { readonly kind: 'deny-scope'; readonly scope: string; readonly ticket?: number; readonly identity?: { account: string; sourceKey: string } }
-  | { readonly kind: 'revalidate-access'; readonly scope: string }
-  | { readonly kind: 'retire-windows'; readonly scope: string; readonly ticket?: number; readonly generation?: string }
-  | { readonly kind: 'invalidate'; readonly scope: string; readonly timelineItemKey?: string; readonly terminal?: boolean }
-  | { readonly kind: 'invalidate-source'; readonly sourceKey: string; readonly timelineItemKey?: string; readonly terminal?: boolean }
-interface PersistedPendingMutationsFile {
-  readonly version: 1
-  readonly invalidateAll: boolean
-  readonly retireAll: boolean
-  readonly commands: readonly PersistedTimelineMutationCommand[]
-}
-const PENDING_MUTATIONS_FILE_RE = /^timeline-pending-mutations(?:\.[a-f0-9]+)?\.json$/
-
-function isPersistedTimelineMutationCommand(raw: unknown): raw is PersistedTimelineMutationCommand {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false
-  const cmd = raw as Record<string, unknown>
-  switch (cmd.kind) {
-    case 'deny-scope':
-      return typeof cmd.scope === 'string' && cmd.scope.length > 0
-        && (cmd.ticket === undefined || (typeof cmd.ticket === 'number' && Number.isSafeInteger(cmd.ticket) && cmd.ticket > 0))
-        && (cmd.identity === undefined || (typeof cmd.identity === 'object' && cmd.identity !== null
-          && typeof (cmd.identity as Record<string, unknown>).account === 'string'
-          && typeof (cmd.identity as Record<string, unknown>).sourceKey === 'string'))
-    case 'revalidate-access':
-      return typeof cmd.scope === 'string' && cmd.scope.length > 0
-    case 'retire-windows':
-      return typeof cmd.scope === 'string' && cmd.scope.length > 0
-        && (cmd.ticket === undefined || (typeof cmd.ticket === 'number' && Number.isSafeInteger(cmd.ticket) && cmd.ticket > 0))
-        && (cmd.generation === undefined || typeof cmd.generation === 'string')
-    case 'invalidate':
-      return typeof cmd.scope === 'string' && cmd.scope.length > 0
-        && (cmd.timelineItemKey === undefined || typeof cmd.timelineItemKey === 'string')
-        && (cmd.terminal === undefined || typeof cmd.terminal === 'boolean')
-    case 'invalidate-source':
-      return typeof cmd.sourceKey === 'string' && cmd.sourceKey.length > 0
-        && (cmd.timelineItemKey === undefined || typeof cmd.timelineItemKey === 'string')
-        && (cmd.terminal === undefined || typeof cmd.terminal === 'boolean')
-    default:
-      return false
-  }
-}
-
 /** One remote structure read shared by UI, SDK and Tools. Content adapters never query structure. */
 export class UnifiedChatTimelineService {
   onTimelineAccess?: (userId: number, sourceKey: string, access: 'restricted' | 'accessible', restored?: true) => void | Promise<void>
-  private readonly ownerId = randomBytes(8).toString('hex')
   private cache: TimelineCachePort | undefined
   private epoch = 0
   private disposed = false
-  private disposedAtEpoch: number | undefined
   private storageRetryAt = 0
   private storageFailures = 0
   private invalidateAll = 0
-  private retireAllPending = 0
   private readOrder = 0
   private readonly knownSources = new Map<string, { scope: string; canonical?:string; userId: number; revision: number; refreshRevision: number; grantedAt: number; deniedAt: number }>()
   private readonly pendingInvalidations = new Map<string, { command: TimelineCacheCommand; order?: number; settle?: (accepted: boolean, provisional?: boolean) => void | Promise<void> }>()
-  private readonly inFlightMutations = new Set<InFlightTimelineMutation>()
-  private disposeRemainingInFlight: Set<InFlightTimelineMutation> | undefined
-  private disposeKnownSnapshot: ReadonlyMap<string, { grantedAt: number }> | undefined
-  private readonly absorbedPendingPaths = new Set<string>()
   private readonly retiredGenerations = new Set<string>()
   private invalidating: Promise<void> | undefined
-  private disposing: Promise<void> | undefined
   private readonly unsubscribe: (() => void) | undefined
-  whenDisposed(): Promise<void> { return this.disposing ?? Promise.resolve() }
-  dispose(): void {
-    if (this.disposed) return
-    let cache = this.cache
-    const existingDrain = this.invalidating
-    const inFlight = [...this.inFlightMutations]
-    const knownSnapshot = new Map(this.knownSources)
-    this.disposed = true
-    this.disposedAtEpoch = this.epoch
-    this.epoch++
-    this.knownSources.clear()
-    this.retiredGenerations.clear()
-    this.inFlightMutations.clear()
-    this.disposeRemainingInFlight = new Set(inFlight)
-    this.disposeKnownSnapshot = knownSnapshot
-    this.unsubscribe?.()
-    this.cache = undefined
-    const persistedState = this.syncPendingMutationsFile(this.disposeRemainingInFlight, knownSnapshot)
-    const hasAnyFlushWork = persistedState.hasPending || inFlight.length > 0 || this.pendingInvalidations.size > 0
-      || this.invalidateAll > 0 || this.retireAllPending > 0
-    if ((!cache || cache.isClosed === true) && hasAnyFlushWork && !persistedState.persisted
-      && this.runtime.config.fileStateDirectory && this.resolveExistingTimelineDatabaseDirectory()) {
-      // Old worker is already absent/closed and pending file could not be persisted;
-      // open a single replacement worker to flush directly into SQLite before exiting.
-      try { cache = this.createCache(join(this.runtime.config.fileStateDirectory, 'timeline')) }
-      catch { /* Keep pending state in memory when both disk and SQLite are unavailable. */ }
-    }
-    if (!cache) return
-    if (!existingDrain && !hasAnyFlushWork) {
-      cache.close()
-      return
-    }
-    this.disposing = this.drainOnDispose(cache, existingDrain, inFlight, knownSnapshot, persistedState.persisted)
-  }
+  dispose(): void { this.disposed = true; this.epoch++; this.knownSources.clear(); this.pendingInvalidations.clear(); this.retiredGenerations.clear(); this.unsubscribe?.(); this.cache?.close(); this.cache = undefined }
   reset(): void { this.epoch++; this.knownSources.clear() }
   constructor(private readonly runtime: ServiceRuntime, private readonly source: SourceService,
     private readonly chat: ChatService, private readonly interwoven: InterwovenService,
     private readonly createCache: (directory: string) => TimelineCachePort = directory => new TimelineCacheWorker(directory),
     private readonly offlineContexts?: Pick<OfflineContextService, 'timelineReference' | 'timelineAnchor' | 'messageAnchor' | 'messageReference'>) {
     this.unsubscribe = runtime.subscribeAccountScope?.(() => this.reset())
-    this.loadPendingMutationsOnStartup()
   }
 
-  private legacyPendingRetirementsPath(): string | undefined {
-    return this.runtime.config.fileStateDirectory ? join(this.runtime.config.fileStateDirectory, 'timeline-pending-retirements.json') : undefined
-  }
-  private projectionsCleanPath(): string | undefined {
-    return this.runtime.config.fileStateDirectory ? join(this.runtime.config.fileStateDirectory, 'timeline-projections-clean') : undefined
-  }
-  private pendingMutationsFileName(): string {
-    return `timeline-pending-mutations.${this.ownerId}.json`
-  }
-  private pendingMutationsDirs(): string[] {
-    const dir = this.runtime.config.fileStateDirectory
-    if (!dir) return []
-    const dirs: string[] = []
-    if (existsSync(dir)) dirs.push(dir)
-    const nested = join(dir, 'timeline')
-    if (existsSync(nested)) dirs.push(nested)
-    return dirs
-  }
-  private resolveExistingTimelineDatabaseDirectory(): string | undefined {
-    const dir = this.runtime.config.fileStateDirectory
-    if (!dir) return undefined
-    const nested = join(dir, 'timeline')
-    if (existsSync(join(nested, TIMELINE_CACHE_FILE))) return nested
-    if (existsSync(join(dir, TIMELINE_CACHE_FILE))) return dir
-    return undefined
-  }
   private noteRetiredGeneration(scope: string, generation: string): void {
     const key = JSON.stringify([scope, generation])
     this.retiredGenerations.delete(key)
@@ -231,327 +97,6 @@ export class UnifiedChatTimelineService {
       }
     }
     return false
-  }
-  private isAuthoritativeCommand(command: TimelineCacheCommand): boolean {
-    return command.kind === 'deny-scope' || command.kind === 'retire-windows' || command.kind === 'revalidate-access'
-      || ((command.kind === 'invalidate' || command.kind === 'invalidate-source') && command.terminal === true)
-  }
-  private hasAuthoritativePendingInvalidations(): boolean {
-    for (const { command } of this.pendingInvalidations.values()) {
-      if (this.isAuthoritativeCommand(command)) return true
-    }
-    return false
-  }
-  private removeLegacyProjectionMarkers(): void {
-    for (const filePath of [this.legacyPendingRetirementsPath(), this.projectionsCleanPath()]) {
-      if (!filePath || !existsSync(filePath)) continue
-      try { rmSync(filePath, { force: true }) } catch { /* Best-effort cleanup of retired marker files. */ }
-    }
-  }
-  private removeOwnedAndAbsorbedPendingFiles(): void {
-    const fileName = this.pendingMutationsFileName()
-    for (const dir of this.pendingMutationsDirs()) {
-      const owned = join(dir, fileName)
-      if (existsSync(owned)) {
-        try { rmSync(owned, { force: true }) } catch { /* Best-effort cleanup once confirmed in SQLite. */ }
-      }
-    }
-    for (const filePath of [...this.absorbedPendingPaths]) {
-      try {
-        if (existsSync(filePath)) rmSync(filePath, { force: true })
-        this.absorbedPendingPaths.delete(filePath)
-      } catch { /* Retry cleanup on next confirmation. */ }
-    }
-    this.removeLegacyProjectionMarkers()
-  }
-  private loadPendingMutationsOnStartup(): void {
-    const dir = this.runtime.config.fileStateDirectory
-    if (!dir) return
-    const scanDirs = this.pendingMutationsDirs()
-    if (scanDirs.length === 0) return
-    const hasDb = this.resolveExistingTimelineDatabaseDirectory() !== undefined
-    // Remove any obsolete sentinel file from prior builds without invalidating confirmed SQLite windows.
-    const legacyClean = this.projectionsCleanPath()
-    if (legacyClean && existsSync(legacyClean)) {
-      try { rmSync(legacyClean, { force: true }) } catch { /* Best-effort cleanup of retired sentinel file. */ }
-    }
-    // Preserve all confirmed offline windows across normal restarts; only revalidate all projections
-    // when upgrading from a legacy crash that left `timeline-pending-retirements.json` behind.
-    const legacyJournal = this.legacyPendingRetirementsPath()
-    if (legacyJournal && existsSync(legacyJournal)) {
-      if (hasDb) this.retireAllPending++
-      else this.removeLegacyProjectionMarkers()
-    }
-    const pendingFilePaths: string[] = []
-    for (const scanDir of scanDirs) {
-      let entries: string[]
-      try {
-        entries = readdirSync(scanDir)
-      } catch {
-        if (hasDb) this.retireAllPending++
-        continue
-      }
-      for (const name of entries.filter(name => PENDING_MUTATIONS_FILE_RE.test(name)).sort()) {
-        pendingFilePaths.push(join(scanDir, name))
-      }
-    }
-    for (const filePath of pendingFilePaths) {
-      if (!hasDb) {
-        try { rmSync(filePath, { force: true }) } catch { /* ignore */ }
-        continue
-      }
-      this.absorbedPendingPaths.add(filePath)
-      try {
-        const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Partial<PersistedPendingMutationsFile> | null
-        if (!parsed || typeof parsed !== 'object' || parsed.version !== 1
-          || typeof parsed.invalidateAll !== 'boolean' || typeof parsed.retireAll !== 'boolean'
-          || !Array.isArray(parsed.commands) || parsed.commands.some(cmd => !isPersistedTimelineMutationCommand(cmd))) {
-          this.retireAllPending++
-          continue
-        }
-        if (parsed.invalidateAll) this.invalidateAll++
-        if (parsed.retireAll) this.retireAllPending++
-        for (const cmd of parsed.commands) {
-          if (cmd.kind === 'retire-windows') {
-            if (cmd.generation !== undefined) this.noteRetiredGeneration(cmd.scope, cmd.generation)
-            const key = JSON.stringify(['retire-windows', cmd.scope, cmd.generation ?? null])
-            const existing = this.pendingInvalidations.get(key)?.command
-            const existingTicket = existing?.kind === 'retire-windows' ? existing.ticket : undefined
-            const mergedTicket = existingTicket !== undefined && cmd.ticket !== undefined
-              ? Math.max(existingTicket, cmd.ticket)
-              : cmd.ticket ?? existingTicket
-            this.pendingInvalidations.set(key, {
-              command: {
-                kind: 'retire-windows',
-                scope: cmd.scope,
-                ...(mergedTicket === undefined ? {} : { ticket: mergedTicket }),
-                ...(cmd.generation === undefined ? {} : { generation: cmd.generation }),
-              },
-            })
-          } else if (cmd.kind === 'deny-scope') {
-            const key = JSON.stringify(['persisted-deny-scope', cmd.scope, cmd.ticket ?? null])
-            this.pendingInvalidations.set(key, { command: cmd })
-          } else if (cmd.kind === 'revalidate-access') {
-            const key = JSON.stringify(['revalidate-access', cmd.scope])
-            this.pendingInvalidations.set(key, { command: cmd })
-          } else if (cmd.kind === 'invalidate') {
-            const key = JSON.stringify(['persisted-invalidate', cmd.scope, cmd.timelineItemKey ?? '', cmd.terminal === true])
-            this.pendingInvalidations.set(key, { command: cmd })
-          } else {
-            const key = JSON.stringify(['persisted-invalidate-source', cmd.sourceKey, cmd.timelineItemKey ?? '', cmd.terminal === true])
-            this.pendingInvalidations.set(key, { command: cmd })
-          }
-        }
-      } catch {
-        this.retireAllPending++
-      }
-    }
-  }
-  private buildPendingMutationsSnapshot(
-    inFlight: Iterable<InFlightTimelineMutation>,
-    knownSnapshot: ReadonlyMap<string, { grantedAt: number }>,
-  ): PersistedPendingMutationsFile | undefined {
-    const invalidateAll = this.invalidateAll > 0
-    const retireAll = this.retireAllPending > 0
-    const commands: PersistedTimelineMutationCommand[] = []
-    for (const { command } of this.pendingInvalidations.values()) {
-      if (command.kind === 'deny-scope') {
-        commands.push(command)
-      } else if (command.kind === 'revalidate-access') {
-        commands.push(command)
-      } else if (command.kind === 'retire-windows') {
-        commands.push(command)
-      } else if ((command.kind === 'invalidate' || command.kind === 'invalidate-source') && command.terminal === true) {
-        commands.push({
-          ...command,
-          terminal: true,
-        })
-      }
-    }
-    for (const mutation of inFlight) {
-      if (mutation.kind === 'deny-scope') {
-        const active = knownSnapshot.get(mutation.sourceKey)
-        if (active && active.grantedAt >= mutation.order) continue
-        if (mutation.ticketBox.settled && mutation.ticketBox.value !== undefined) {
-          commands.push({
-            kind: 'deny-scope',
-            scope: mutation.scope,
-            ticket: mutation.ticketBox.value,
-            identity: mutation.identity,
-          })
-        } else {
-          // Never degrade an unresolved/missing ticket into an unconditional ticketless deny-scope
-          // that could overwrite a newer account-sync grant; fence offline reads for this scope instead.
-          commands.push({ kind: 'revalidate-access', scope: mutation.scope })
-        }
-      } else {
-        commands.push({
-          kind: 'retire-windows',
-          scope: mutation.scope,
-          ...(mutation.ticketBox.settled && mutation.ticketBox.value !== undefined ? { ticket: mutation.ticketBox.value } : {}),
-          ...(mutation.generation === undefined ? {} : { generation: mutation.generation }),
-        })
-      }
-    }
-    if (!invalidateAll && !retireAll && commands.length === 0) return undefined
-    return { version: 1, invalidateAll, retireAll, commands }
-  }
-  private syncPendingMutationsFile(
-    inFlight: Iterable<InFlightTimelineMutation> = this.inFlightMutations,
-    knownSnapshot: ReadonlyMap<string, { grantedAt: number }> = this.knownSources,
-  ): { readonly hasPending: boolean; readonly persisted: boolean } {
-    const snapshot = this.buildPendingMutationsSnapshot(inFlight, knownSnapshot)
-    const dirs = this.pendingMutationsDirs()
-    if (snapshot === undefined) {
-      if (dirs.length > 0) this.removeOwnedAndAbsorbedPendingFiles()
-      return { hasPending: false, persisted: true }
-    }
-    if (dirs.length === 0) return { hasPending: true, persisted: false }
-    const payload = JSON.stringify(snapshot)
-    const fileName = this.pendingMutationsFileName()
-    for (const dir of dirs) {
-      const target = join(dir, fileName)
-      const tmp = `${target}.${randomBytes(4).toString('hex')}.tmp`
-      try {
-        writeFileSync(tmp, payload, { mode: 0o600 })
-        renameSync(tmp, target)
-        for (const other of dirs) {
-          if (other === dir) continue
-          const stale = join(other, fileName)
-          try { if (existsSync(stale)) rmSync(stale, { force: true }) } catch { /* ignore */ }
-        }
-        return { hasPending: true, persisted: true }
-      } catch {
-        try { if (existsSync(tmp)) rmSync(tmp, { force: true }) } catch { /* ignore */ }
-      }
-    }
-    return { hasPending: true, persisted: false }
-  }
-  private persistLateMutationAfterDispose(mutation: InFlightTimelineMutation): void {
-    if (!this.disposed) return
-    if (mutation.kind === 'deny-scope') {
-      const active = this.disposeKnownSnapshot?.get(mutation.sourceKey)
-      if (active && active.grantedAt >= mutation.order) return
-    }
-    const key = mutation.kind === 'deny-scope'
-      ? JSON.stringify(['late-dispose-deny', mutation.scope, mutation.ticketBox.value ?? null])
-      : JSON.stringify(['late-dispose-retire', mutation.scope, mutation.generation ?? null])
-    const command: TimelineCacheCommand = mutation.kind === 'deny-scope'
-      ? (mutation.ticketBox.settled && mutation.ticketBox.value !== undefined
-        ? { kind: 'deny-scope', scope: mutation.scope, ticket: mutation.ticketBox.value, identity: mutation.identity }
-        : { kind: 'revalidate-access', scope: mutation.scope })
-      : {
-        kind: 'retire-windows',
-        scope: mutation.scope,
-        ...(mutation.ticketBox.settled && mutation.ticketBox.value !== undefined ? { ticket: mutation.ticketBox.value } : {}),
-        ...(mutation.generation === undefined ? {} : { generation: mutation.generation }),
-      }
-    this.pendingInvalidations.set(key, { command })
-    this.syncPendingMutationsFile(this.disposeRemainingInFlight ?? [], this.disposeKnownSnapshot ?? this.knownSources)
-  }
-  private async drainOnDispose(
-    cache: TimelineCachePort,
-    existingDrain: Promise<void> | undefined,
-    inFlight: ReadonlyArray<InFlightTimelineMutation>,
-    knownSnapshot: ReadonlyMap<string, { grantedAt: number }>,
-    initiallyPersisted: boolean,
-  ): Promise<void> {
-    const workerAlreadyClosed = cache.isClosed === true
-    const send = <T>(command: TimelineCacheCommand): Promise<T> =>
-      cache.flushOnClose ? cache.flushOnClose<T>(command) : cache.call<T>(command)
-    const waitTicket = async (
-      box: PendingTicketBox,
-      promise: Promise<number | undefined> | undefined,
-    ): Promise<number | undefined> => {
-      if (box.settled || !promise || workerAlreadyClosed) return box.value
-      let timer: ReturnType<typeof setTimeout> | undefined
-      try {
-        return await Promise.race([
-          promise,
-          new Promise<undefined>(resolve => {
-            timer = setTimeout(() => resolve(undefined), 2000)
-            timer.unref?.()
-          }),
-        ])
-      } finally {
-        if (timer !== undefined) clearTimeout(timer)
-      }
-    }
-    const drainPendingMap = async (): Promise<void> => {
-      for (const [id, entry] of [...this.pendingInvalidations.entries()]) {
-        const { command } = entry
-        if (this.isAuthoritativeCommand(command)
-          || ((command.kind === 'invalidate' || command.kind === 'invalidate-source') && !command.refreshOnly)) {
-          await send(command)
-          if (this.pendingInvalidations.get(id) === entry) this.pendingInvalidations.delete(id)
-        } else {
-          this.pendingInvalidations.delete(id)
-        }
-      }
-    }
-    let allConfirmed = true
-    try {
-      if (existingDrain) await existingDrain.catch(() => undefined)
-      if (this.invalidateAll > 0) {
-        const invalidation = this.invalidateAll
-        await send({ kind: 'invalidate-all' })
-        if (this.invalidateAll === invalidation) {
-          this.invalidateAll = 0
-          this.retireAllPending = 0
-        }
-      } else if (this.retireAllPending > 0) {
-        const pendingAll = this.retireAllPending
-        const snapshotRetirements = [...this.pendingInvalidations.entries()].filter(([, entry]) => entry.command.kind === 'retire-windows')
-        await send({ kind: 'retire-all-windows' })
-        if (this.retireAllPending === pendingAll) {
-          this.retireAllPending = 0
-          for (const [id, entry] of snapshotRetirements) {
-            if (this.pendingInvalidations.get(id) === entry) this.pendingInvalidations.delete(id)
-          }
-        }
-      }
-      await drainPendingMap()
-      for (const mutation of inFlight) {
-        if (mutation.kind === 'deny-scope') {
-          const active = knownSnapshot.get(mutation.sourceKey)
-          if (active && active.grantedAt >= mutation.order) {
-            this.disposeRemainingInFlight?.delete(mutation)
-            continue
-          }
-          const ticket = await waitTicket(mutation.ticketBox, mutation.ticketPromise)
-          if (ticket !== undefined) {
-            await send({ kind: 'deny-scope', scope: mutation.scope, ticket, identity: mutation.identity })
-          } else {
-            await send({ kind: 'revalidate-access', scope: mutation.scope })
-          }
-        } else {
-          const ticket = await waitTicket(mutation.ticketBox, mutation.ticketPromise)
-          await send({
-            kind: 'retire-windows',
-            scope: mutation.scope,
-            ...(ticket === undefined ? {} : { ticket }),
-            ...(mutation.generation === undefined ? {} : { generation: mutation.generation }),
-          })
-        }
-        this.disposeRemainingInFlight?.delete(mutation)
-      }
-      // Also flush any late authoritative mutations persisted while awaiting inFlight confirmations.
-      if (this.pendingInvalidations.size > 0) await drainPendingMap()
-    } catch {
-      // Keep/refresh the pending-mutations file so the next startup replays only the
-      // unconfirmed scopes through the single SQLite worker before opening offline reads.
-      allConfirmed = false
-      if (!initiallyPersisted) {
-        this.syncPendingMutationsFile(this.disposeRemainingInFlight ?? [], knownSnapshot)
-      }
-    } finally {
-      if (allConfirmed && this.invalidateAll === 0 && this.retireAllPending === 0
-        && !this.hasAuthoritativePendingInvalidations()
-        && (this.disposeRemainingInFlight?.size ?? 0) === 0) {
-        this.removeOwnedAndAbsorbedPendingFiles()
-      }
-      cache.close()
-    }
   }
 
   private storage(): TimelineCachePort | undefined {
@@ -590,7 +135,7 @@ export class UnifiedChatTimelineService {
   private async readyStorage(): Promise<TimelineCachePort | undefined> {
     await this.drainInvalidations()
     // No offline projection may bypass an undelivered revocation or window retirement.
-    return this.invalidateAll || this.retireAllPending || this.pendingInvalidations.size ? undefined : this.storage()
+    return this.invalidateAll || this.pendingInvalidations.size ? undefined : this.storage()
   }
   private async readySyncStorage(): Promise<TimelineCachePort | undefined> {
     await this.drainInvalidations()
@@ -640,9 +185,7 @@ export class UnifiedChatTimelineService {
     }
     const key = retireWindow !== undefined
       ? JSON.stringify(['retire-windows', retireWindow.scope, retireWindow.generation ?? null])
-      : denial && denial.ticket === undefined
-        ? JSON.stringify(['revalidate-access', denial.scope])
-        : JSON.stringify([sourceKey, timelineItemKey ?? '', terminal, refreshOnly, denial?.scope])
+      : JSON.stringify([sourceKey, timelineItemKey ?? '', terminal, refreshOnly, denial?.scope])
     if (!this.pendingInvalidations.has(key) && this.pendingInvalidations.size >= 512) {
       // Arrival hints can be coalesced away; they must not erase durable bodies
       // during a large directory burst. Revocations always take precedence.
@@ -653,16 +196,14 @@ export class UnifiedChatTimelineService {
         // Never serve potentially revoked data when revocations alone overflow.
         // A global projection reset cannot replace an authoritative membership denial.
         for (const [id, { command }] of this.pendingInvalidations) {
-          if (command.kind !== 'deny-scope' && command.kind !== 'revalidate-access') this.pendingInvalidations.delete(id)
+          if (command.kind !== 'deny-scope') this.pendingInvalidations.delete(id)
         }
         this.invalidateAll++; this.epoch++
       }
     }
     let command: TimelineCacheCommand
     if (denial) {
-      command = denial.ticket !== undefined
-        ? { kind: 'deny-scope', scope: denial.scope, ticket: denial.ticket, identity: { account: `${this.runtime.config.environment}:${denial.userId}`, sourceKey } }
-        : { kind: 'revalidate-access', scope: denial.scope }
+      command = { kind: 'deny-scope', scope: denial.scope, identity: { account: `${this.runtime.config.environment}:${denial.userId}`, sourceKey }, ...(denial.ticket === undefined ? {} : { ticket: denial.ticket }) }
     } else if (retireWindow !== undefined) {
       if (retireWindow.generation !== undefined) this.noteRetiredGeneration(retireWindow.scope, retireWindow.generation)
       const existing = this.pendingInvalidations.get(key)?.command
@@ -684,11 +225,8 @@ export class UnifiedChatTimelineService {
       await this.drainInvalidations()
       return
     }
-    const queued = { command, ...(denial && command.kind === 'deny-scope' ? { order: denial.order, settle: denial.settle } : {}) }
+    const queued = { command, ...(denial ? { order: denial.order, settle: denial.settle } : {}) }
     this.pendingInvalidations.set(key, queued)
-    if (this.invalidateAll > 0 || this.isAuthoritativeCommand(command)) {
-      this.syncPendingMutationsFile()
-    }
     // A sessions delta can contain hundreds of sources. Coalesce duplicate hints
     // and drain sequentially instead of overflowing the shared Worker admission queue.
     await this.drainInvalidations()
@@ -697,53 +235,27 @@ export class UnifiedChatTimelineService {
   }
 
   private async drainInvalidations(): Promise<void> {
-    if (!this.invalidateAll && !this.retireAllPending && !this.pendingInvalidations.size) return
+    if (!this.invalidateAll && !this.pendingInvalidations.size) return
     this.invalidating ??= Promise.resolve().then(async () => {
       const notifications: Array<() => void | Promise<void>> = []
       try {
-        while ((this.invalidateAll || this.retireAllPending || this.pendingInvalidations.size) && !this.disposed) {
+        while ((this.invalidateAll || this.pendingInvalidations.size) && !this.disposed) {
           const cache = this.storage()
           if (!cache) return
           if (this.invalidateAll) {
             const invalidation = this.invalidateAll
             await this.callStorage(cache, { kind: 'invalidate-all' })
-            if (this.invalidateAll === invalidation) {
-              this.invalidateAll = 0
-              this.retireAllPending = 0
-              if (!this.disposed) this.syncPendingMutationsFile()
-            }
-            continue
-          }
-          if (this.retireAllPending) {
-            const pendingAll = this.retireAllPending
-            const snapshotRetirements = [...this.pendingInvalidations.entries()].filter(([, entry]) => entry.command.kind === 'retire-windows')
-            await this.callStorage(cache, { kind: 'retire-all-windows' })
-            if (this.retireAllPending === pendingAll) {
-              this.retireAllPending = 0
-              for (const [id, entry] of snapshotRetirements) {
-                if (this.pendingInvalidations.get(id) === entry) this.pendingInvalidations.delete(id)
-              }
-              if (!this.disposed) this.syncPendingMutationsFile()
-            }
+            if (this.invalidateAll === invalidation) this.invalidateAll = 0
             continue
           }
           const [id, queued] = this.pendingInvalidations.entries().next().value!
           const accepted = await this.callStorage(cache, queued.command)
           if (this.pendingInvalidations.get(id) === queued) {
             this.pendingInvalidations.delete(id)
-            if (!this.disposed && (this.isAuthoritativeCommand(queued.command) || this.absorbedPendingPaths.size > 0)) {
-              this.syncPendingMutationsFile()
-            }
             if (queued.settle) notifications.push(() => queued.settle!(accepted !== false))
           }
         }
-      } catch {
-        // callStorage owns failure/replacement of the exact worker. Keep the pending backlog
-        // fenced in memory and durable on disk until the single SQLite worker confirms commit.
-        if (!this.disposed && (this.invalidateAll > 0 || this.retireAllPending > 0 || this.hasAuthoritativePendingInvalidations())) {
-          this.syncPendingMutationsFile()
-        }
-      }
+      } catch { /* callStorage owns failure/replacement of the exact worker. */ }
       finally {
         this.invalidating = undefined
         // A directory notification may read this same SQLite owner after the membership change.
@@ -889,13 +401,9 @@ export class UnifiedChatTimelineService {
     // The worker acknowledgement can arrive while the network read is running.
     const confirmsAccess = mode === 'initial' || mode === 'refresh'
     const ticketSource = cache ?? this.storage()
-    const ticketBox: PendingTicketBox = { settled: false, value: undefined }
     const ticketPromise = ticketSource && (durable || confirmsAccess)
-      ? this.callStorage<number>(ticketSource, { kind: 'reserve' })
-        .then(value => { ticketBox.settled = true; ticketBox.value = value; return value })
-        .catch(() => { ticketBox.settled = true; ticketBox.value = undefined; return undefined })
+      ? this.callStorage<number>(ticketSource, { kind: 'reserve' }).catch(() => undefined)
       : undefined
-    if (!ticketPromise) ticketBox.settled = true
     await assertCurrent()
     // A continuation belongs to the wire protocol and window generation that issued it.
     // Published v2 tokens contained the upstream string directly; legacy v3 tokens used a 3-tuple.
@@ -972,90 +480,43 @@ export class UnifiedChatTimelineService {
       // return 2001 for an individual missing target, so only `around` is exempt from scope denial.
       if (error instanceof ArkmePluginError && mode !== 'around'
         && ['arkme-code-1004', 'arkme-code-2001'].includes(error.code)) {
-        const denialMutation: InFlightTimelineMutation = {
-          kind: 'deny-scope',
-          scope,
-          sourceKey,
-          identity: { account: `${this.runtime.config.environment}:${session.userId}`, sourceKey },
-          order,
-          ticketBox,
-          ticketPromise,
-        }
-        if (this.disposed && this.disposedAtEpoch === epoch && accessState().grantedAt < order) {
-          this.persistLateMutationAfterDispose(denialMutation)
-        }
-        const pendingDenial: InFlightTimelineMutation | undefined = !this.disposed && this.epoch === epoch && accessState().grantedAt < order
-          ? denialMutation
-          : undefined
-        if (pendingDenial) {
-          this.inFlightMutations.add(pendingDenial)
-          this.syncPendingMutationsFile()
-        }
-        try {
-          const current = await this.runtime.requireSession().catch(() => undefined)
-          if (!this.disposed && !signal.aborted && this.epoch === epoch && accessState().grantedAt < order
-            && current?.userId === session.userId && current?.refreshToken === session.refreshToken) {
-            const ticket = await ticketPromise
-            if (!this.disposed && !signal.aborted && this.epoch === epoch && accessState().grantedAt < order) {
-              if (pendingDenial) this.inFlightMutations.delete(pendingDenial)
-              let provisional = false
-              await this.queueInvalidation(sourceKey, undefined, true, false, { scope, ticket, order, userId: session.userId, settle: (accepted, pending) => {
-                const active = accessState()
-                if (this.disposed || this.epoch !== epoch || Math.max(active.grantedAt, active.deniedAt) > order) return
-                if (accepted) {
-                  state.deniedAt = active.deniedAt = order
-                  const notify = !provisional
-                  provisional = pending === true
-                  if (notify) return this.onTimelineAccess?.(session.userId, sourceKey, 'restricted')
-                } else if (provisional) {
-                  state.deniedAt = active.deniedAt = 0
-                  return this.onTimelineAccess?.(session.userId, sourceKey, 'accessible')
-                }
-              } })
-            }
-          }
-        } finally {
-          if (pendingDenial && this.inFlightMutations.delete(pendingDenial) && !this.disposed) {
-            this.syncPendingMutationsFile()
+        const current = await this.runtime.requireSession().catch(() => undefined)
+        if (!this.disposed && !signal.aborted && this.epoch === epoch && accessState().grantedAt < order
+          && current?.userId === session.userId && current?.refreshToken === session.refreshToken) {
+          const ticket = await ticketPromise
+          if (!this.disposed && !signal.aborted && this.epoch === epoch && accessState().grantedAt < order) {
+            let provisional = false
+            await this.queueInvalidation(sourceKey, undefined, true, false, { scope, ticket, order, userId: session.userId, settle: (accepted, pending) => {
+              const active = accessState()
+              if (this.disposed || this.epoch !== epoch || Math.max(active.grantedAt, active.deniedAt) > order) return
+              if (accepted) {
+                state.deniedAt = active.deniedAt = order
+                const notify = !provisional
+                provisional = pending === true
+                if (notify) return this.onTimelineAccess?.(session.userId, sourceKey, 'restricted')
+              } else if (provisional) {
+                state.deniedAt = active.deniedAt = 0
+                return this.onTimelineAccess?.(session.userId, sourceKey, 'accessible')
+              }
+            } })
           }
         }
       }
       if (error instanceof ArkmeUpstreamResponseError && error.code === 'arkme-code-2002'
         && objectValue(error.responseData).reason === 'chat_timeline_window_invalid') {
-        const retirementMutation: InFlightTimelineMutation = {
-          kind: 'retire-windows',
-          scope,
-          ...(retirementGeneration === undefined ? {} : { generation: retirementGeneration }),
-          ticketBox,
-          ticketPromise,
+        if (!this.disposed && this.epoch === epoch && retirementGeneration !== undefined) {
+          this.noteRetiredGeneration(scope, retirementGeneration)
         }
-        if (this.disposed && this.disposedAtEpoch === epoch) {
-          this.persistLateMutationAfterDispose(retirementMutation)
-        }
-        const pendingRetirement: InFlightTimelineMutation | undefined = !this.disposed && this.epoch === epoch
-          ? retirementMutation
-          : undefined
-        if (pendingRetirement) {
-          this.inFlightMutations.add(pendingRetirement)
-          this.syncPendingMutationsFile()
-        }
-        try {
-          const current = await this.runtime.requireSession().catch(() => undefined)
-          if (!this.disposed && this.epoch === epoch
-            && current?.userId === session.userId && current?.refreshToken === session.refreshToken) {
-            const ticket = await ticketPromise
-            if (!this.disposed && this.epoch === epoch) {
-              if (pendingRetirement) this.inFlightMutations.delete(pendingRetirement)
-              await this.queueInvalidation(sourceKey, undefined, false, false, undefined, {
-                scope,
-                ticket,
-                ...(retirementGeneration === undefined ? {} : { generation: retirementGeneration }),
-              })
-            }
-          }
-        } finally {
-          if (pendingRetirement && this.inFlightMutations.delete(pendingRetirement) && !this.disposed) {
-            this.syncPendingMutationsFile()
+        const current = await this.runtime.requireSession().catch(() => undefined)
+        if (!this.disposed && this.epoch === epoch
+          && current?.userId === session.userId && current?.refreshToken === session.refreshToken) {
+          const ticket = await ticketPromise
+          if (!this.disposed && this.epoch === epoch) {
+            await this.queueInvalidation(sourceKey, undefined, false, false, undefined, {
+              scope,
+              ticket,
+              ...(retirementGeneration === undefined ? {} : { generation: retirementGeneration }),
+            })
           }
         }
         throw new ArkmePluginError('chat-timeline-window-invalid', '当前时间线窗口需要重新加载', false, 409)

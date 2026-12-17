@@ -22,7 +22,7 @@ export class ChatMessageSyncStore {
     if (!statement) { statement = this.db.prepare(sql); this.statements.set(sql, statement) }
     return statement
   }
-  constructor(private readonly db: DatabaseSync, private readonly reserve: () => number, private readonly enforceBudget: () => void, private readonly onAccessConfirmed?: (scope: string, ticket: number) => void) {
+  constructor(private readonly db: DatabaseSync, private readonly reserve: () => number, private readonly enforceBudget: () => void) {
     db.exec(`CREATE TABLE IF NOT EXISTS message_sync_accounts (
       account TEXT PRIMARY KEY, epoch INTEGER NOT NULL, checkpoint TEXT NOT NULL DEFAULT '', cycle INTEGER NOT NULL DEFAULT 0,
       active INTEGER NOT NULL DEFAULT 0, discovering INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0,
@@ -322,7 +322,6 @@ export class ChatMessageSyncStore {
     this.prepare(`INSERT INTO timeline_access_grants VALUES (?,?) ON CONFLICT(scope) DO UPDATE SET ticket=excluded.ticket
       WHERE timeline_access_grants.ticket<excluded.ticket`).run(scope, ticket)
     const restored = Number(this.prepare('DELETE FROM timeline_denied_sources WHERE scope=?').run(scope).changes) > 0
-    this.onAccessConfirmed?.(scope, ticket)
     if (membership || --this.grantsUntilPrune > 0) return restored
     this.grantsUntilPrune = 128
     // Keep proof for every retained window and membership. Bound proof for evicted scopes.

@@ -341,107 +341,30 @@ it('keeps a cutoff for in-flight writes when compacting window-only conversation
   } finally { store.close() }
 })
 
-it('never reopens unconfirmed offline pages or synced message bodies when compacting access_revalidations past 1024 entries (R10-003)', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'arkme revalidation compaction ')); directories.push(dir)
+it('retires only the targeted window generation, rejects late writes for it, and preserves newer generations and rollback-safe denial', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'arkme retired generations ')); directories.push(dir)
   let store = new UnifiedTimelineCache(dir)
   try {
-    // 1. Seed target scope with BOTH a committed projection window AND independently synced native message bodies.
-    const targetScope = 'scope-target'
-    store.write(targetScope, 'initial', page('target-window'), { latest: true, confirmAccess: true })
-    const { epoch } = store.sync({ action: 'begin', account: 'test:1' }) as { epoch: number }
-    const session = {
-      uid: 'chat-target', kind: 1, membership: 1, accessible: true, complete: true,
-      position: { cursor: 10, initialized: true, membership_version: 1 }, cacheRequired: false,
-      scope: targetScope, sourceKey: 'key-target',
-      work: [{ id: 'm1', revision: 1, version: 1, state: 'available' as const, sequence: 1, unread: true, eventId: 'ev:m1', itemKey: 'k:m1' }],
-    }
-    const manifestPage = { manifest: true, checkpoint: 'cp-1', hasMore: false, retry: false, sessions: [session] }
-    store.sync({ action: 'manifest', account: 'test:1', epoch, expectedCheckpoint: '', page: manifestPage, ticket: store.reserve(), now: 0 })
-    store.sync({ action: 'freeze', account: 'test:1', epoch })
-    store.sync({
-      action: 'commit', account: 'test:1', epoch, expectedCheckpoint: 'cp-1', ticket: store.reserve(), now: 0,
-      page: {
-        ...manifestPage, manifest: false,
-        sessions: [{
-          ...session,
-          work: [{
-            ...session.work[0]!,
-            event: {
-              eventId: 'ev:m1', kind: 'message' as const, source: 'messages' as const, occurredAtMillis: 100, orderTie: 'm1', contentStatus: 'available' as const,
-              item: { itemUid: 'm1', sequence: 1, recordOwnerUserId: 2, recordVersion: 1, timelineItemKey: 'k:m1', textContent: 'synced-body' } as never,
-            },
-          }],
-        }],
-      },
-    })
+    expect(store.write('s', 'req-gen1', page('gen1'), { latest: true, generation: 'gen1', confirmAccess: true })).toBe(true)
+    expect(store.write('s', 'req-gen2', page('gen2'), { latest: false, generation: 'gen2', confirmAccess: true })).toBe(true)
+    store.retireWindows('s', store.reserve(), 'gen1')
+    expect(store.read('s', 'req-gen1')).toBeUndefined()
+    expect(store.read('s', 'req-gen2')?.unified?.events).toMatchObject([{ text: 'gen2' }])
+    expect(store.write('s', 'req-gen1-late', page('gen1-late'), { ticket: store.reserve(), generation: 'gen1' })).toBe(false)
 
-    // 2. Fence targetScope, then push >1024 additional scopes WITH live cached rows to force global floor compaction!
-    store.requireAccessRevalidation(targetScope)
-    for (let i = 0; i < 1030; i += 1) {
-      const s = `scope-burst-${i}`
-      if (i < 10) store.write(s, 'initial', page(`w-${i}`), { latest: true, confirmAccess: true })
-      store.requireAccessRevalidation(s)
-    }
-    // Also force hard table eviction of targetScope itself (e.g. if >1024 live-session scopes existed) by adding 1025 session-backed scopes:
-    const db = new DatabaseSync(join(dir, TIMELINE_CACHE_FILE))
-    try {
-      db.exec('BEGIN IMMEDIATE')
-      const insertSession = db.prepare(`INSERT OR IGNORE INTO message_sync_sessions(account,uid,scope,source_key,kind,membership,position,accessible)
-        VALUES ('test:1',?,?,?,1,1,'{}',1)`)
-      for (let i = 0; i < 1026; i += 1) insertSession.run(`u-${i}`, `live-scope-${i}`, `k-${i}`)
-      db.exec('COMMIT')
-    } finally { db.close() }
-    for (let i = 0; i < 1026; i += 1) store.requireAccessRevalidation(`live-scope-${i}`)
-
-    // 3. Verify targetScope row was compacted out of access_revalidations, YET BOTH read() AND sync('read') remain blocked across restart!
+    // Reopen and verify retired generation survives restart while gen2 stays readable.
     store.close(); store = new UnifiedTimelineCache(dir)
-    const inspect = new DatabaseSync(join(dir, TIMELINE_CACHE_FILE), { readOnly: true })
+    expect(store.read('s', 'req-gen1')).toBeUndefined()
+    expect(store.read('s', 'req-gen2')?.unified?.events).toMatchObject([{ text: 'gen2' }])
+    expect(store.write('s', 'req-gen1-after-restart', page('gen1-late-2'), { ticket: store.reserve(), generation: 'gen1' })).toBe(false)
+
+    // denyScope removes all pages, page_generations, and retired_generations cleanly using v3.0.123-compatible tables.
+    expect(store.denyScope('s', store.reserve(), { account: 'test:1', sourceKey: 'k' })).toBe(true)
+    expect(store.read('s', 'req-gen2')).toBeUndefined()
+    const db = new DatabaseSync(join(dir, TIMELINE_CACHE_FILE), { readOnly: true })
     try {
-      expect(inspect.prepare('SELECT COUNT(*) AS n FROM access_revalidations').get()?.n).toBeLessThanOrEqual(1024)
-      expect(inspect.prepare('SELECT fence FROM access_revalidations WHERE scope=?').get(targetScope)).toBeUndefined()
-      expect(Number(inspect.prepare('SELECT fence FROM access_revalidation_floor WHERE id=1').get()?.fence ?? 0)).toBeGreaterThan(0)
-    } finally { inspect.close() }
-
-    expect(store.read(targetScope, '', undefined, true)).toBeUndefined()
-    expect(store.sync({ action: 'read', scope: targetScope, limit: 20 })).toBeUndefined()
-
-    // 4. Online confirmation with a newer ticket clears the floor constraint for targetScope and restores offline reads!
-    const freshTicket = store.reserve()
-    expect(store.confirmAccess(targetScope, freshTicket)).toBe(true)
-    expect(store.read(targetScope, '', undefined, true)?.unified?.events[0]).toMatchObject({ text: 'target-window' })
-    expect((store.sync({ action: 'read', scope: targetScope, limit: 20 }) as { events: unknown[] } | undefined)?.events).toHaveLength(1)
-  } finally { store.close() }
-})
-
-it('does not clear access_revalidations when sync commit downgrades a membership-mismatched session to restricted', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'arkme sync commit downgrade ')); directories.push(dir)
-  const store = new UnifiedTimelineCache(dir)
-  try {
-    const scope = 'scope-mismatch'
-    store.write(scope, 'initial', page('cached-window'), { latest: true, confirmAccess: true })
-    const { epoch } = store.sync({ action: 'begin', account: 'test:1' }) as { epoch: number }
-    const manifestSession = {
-      uid: 'chat-mismatch', kind: 2, membership: 1, accessible: true, complete: true,
-      position: { cursor: 10, initialized: true, membership_version: 1 }, cacheRequired: false,
-      scope, sourceKey: 'key-mismatch', work: [],
-    }
-    store.sync({
-      action: 'manifest', account: 'test:1', epoch, expectedCheckpoint: '', ticket: store.reserve(), now: 0,
-      page: { manifest: true, checkpoint: 'cp-1', hasMore: false, retry: false, sessions: [manifestSession] },
-    })
-    store.sync({ action: 'freeze', account: 'test:1', epoch })
-    store.requireAccessRevalidation(scope)
-
-    // Commit carries accessible: true in payload, but membership=2 mismatches stored membership=1 -> applySession downgrades it to restricted!
-    store.sync({
-      action: 'commit', account: 'test:1', epoch, expectedCheckpoint: 'cp-1', ticket: store.reserve(), now: 0,
-      page: { manifest: false, checkpoint: 'cp-1', hasMore: false, retry: false, sessions: [{ ...manifestSession, membership: 2 }] },
-    })
-
-    const inspect = new DatabaseSync(join(dir, TIMELINE_CACHE_FILE), { readOnly: true })
-    try {
-      expect(inspect.prepare('SELECT fence FROM access_revalidations WHERE scope=?').get(scope)).toBeDefined()
-    } finally { inspect.close() }
-    expect(store.read(scope, '', undefined, true)).toBeUndefined()
+      expect(db.prepare('SELECT COUNT(*) AS n FROM page_generations WHERE scope=?').get('s')?.n).toBe(0)
+      expect(db.prepare('SELECT COUNT(*) AS n FROM retired_generations WHERE scope=?').get('s')?.n).toBe(0)
+    } finally { db.close() }
   } finally { store.close() }
 })
