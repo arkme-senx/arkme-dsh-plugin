@@ -59,6 +59,47 @@ describe('MediaService', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(2)
   })
 
+  it('propagates optional origin_kind from playback resolve and context playback while ignoring unknown values', async () => {
+    const sessions: ArkmeSessionStore = {
+      async read() { return { userId: 42, accessToken: 'fixture', refreshToken: 'fixture' } },
+      async write() {}, async delete() {},
+    }
+    const locator = { child_id: '123456789012345678901234', source: 'primary' as const, ordinal: 0 }
+    const revision = 'c'.repeat(64)
+    let originField: unknown = 'pendant'
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ code: 200, data: {
+      clip_ref: { ...locator, audio_revision: revision },
+      content_path: `/api/v1/audio/clips/${locator.child_id}/primary/0/${revision}`,
+      content_type: 'audio/ogg',
+      duration_ms: 1500,
+      ...(originField === undefined ? {} : { origin_kind: originField }),
+    } }), { headers: { 'content-type': 'application/json' } }))
+    const runtime = new ServiceRuntime(config, sessions, {} as StateStore, fetchImpl)
+    const media = new MediaService(runtime, new ProfileService(runtime), {} as never, {} as never)
+
+    const pendant = await media.issueRecordingPlaybackMedia({ viewerUserId: 42, locator })
+    expect(pendant.playbackRef).toMatch(/^arkme-media-v1\./)
+    expect(pendant.originKind).toBe('pendant')
+
+    originField = undefined
+    const legacy = await media.issueRecordingPlaybackMedia({ viewerUserId: 42, locator })
+    expect(legacy.originKind).toBeUndefined()
+
+    originField = 'future_unknown_origin'
+    const unknown = await media.issueRecordingPlaybackMedia({ viewerUserId: 42, locator })
+    expect(unknown.originKind).toBeUndefined()
+
+    vi.spyOn(runtime, 'authenticatedAudioPost').mockResolvedValue({
+      clips: [
+        { clip_ref: { ...locator, audio_revision: revision }, mime_type: 'audio/ogg', start_offset_ms: 0, end_offset_ms: 800, origin_kind: 'legacy_hardware' },
+        { clip_ref: { ...locator, ordinal: 1, audio_revision: revision }, mime_type: 'audio/ogg', start_offset_ms: 800, end_offset_ms: 1600 },
+      ],
+    })
+    const ctx = await media.issueContextPlayback({ child_id: locator.child_id })
+    expect(ctx.clips[0]?.originKind).toBe('legacy_hardware')
+    expect(ctx.clips[1]?.originKind).toBeUndefined()
+  })
+
   it.each(['ordinal', 'path', 'mime', 'duration'])('rejects mismatched locator resolution %s without OSS fallback', async mode => {
     const sessions: ArkmeSessionStore = {
       async read() { return { userId: 42, accessToken: 'fixture', refreshToken: 'fixture' } },
