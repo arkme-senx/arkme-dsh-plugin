@@ -1,13 +1,16 @@
-import { mkdtemp } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import type { ArkmeSessionStore } from '../../src/keychain-store.js'
+import { ArkmeLocalDatabase } from '../../src/local-database.js'
 import { ArkmeStateStore } from '../../src/state-store.js'
 import type { ArkmePendingWrite } from '../../src/types.js'
 import { MediaService } from '../../src/services/media-service.js'
 import { ProfileService } from '../../src/services/profile-service.js'
 import { arkmeRecordCaptureContextPayload, RecordService } from '../../src/services/record-service.js'
+import { sendSelectedTextForward } from '../../src/services/selected-text-forward.js'
+import { sendSelectedTextSelfNote } from '../../src/services/selected-text-self-note.js'
 import { ArkmePluginError, ServiceRuntime, type ArkmeServiceConfig, type StateStore } from '../../src/services/service.js'
 
 const config: ArkmeServiceConfig = {
@@ -877,7 +880,7 @@ describe('RecordService', () => {
     })).resolves.toMatchObject({ recordUid, localState: 'failed' })
     expect(pending).toMatchObject([{ recordUid, recordDurationMillis: 3_200, captureContext, attempts: 1 }])
 
-    await expect(service.retryPending(recordUid)).resolves.toEqual({ recordUid, status: 1 })
+    await expect(service.retryPending(recordUid)).resolves.toEqual({ recordUid, status: 1, sendAtMillis: expect.any(Number) })
     const createBodies = requests.filter(request => request.url.endsWith('/api/v1/records/create')).map(request => request.body)
     expect(createBodies).toHaveLength(2)
     for (const body of createBodies) {
@@ -901,6 +904,621 @@ describe('RecordService', () => {
       tags: [{ tag_text: '项目', start_index: 0, length: 3 }],
     })
     expect(pending).toEqual([])
+  })
+
+  it('refreshes stale send_at (>5m) in real SQLite after negative receipt while preserving createdAtMillis, exact-5m boundary, and valid forward excerpts across restart', async () => {
+    vi.useFakeTimers()
+    const directory = await mkdtemp(join(tmpdir(), 'arkme-stale-sendat-sqlite-'))
+    let db: ArkmeLocalDatabase | undefined
+    try {
+      const baseTime = 1_700_000_000_000
+      const retryTime = baseTime + 5 * 60 * 1000 + 1
+      vi.setSystemTime(baseTime)
+      const sessions: ArkmeSessionStore = {
+        async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+        async write() {}, async delete() {},
+      }
+      const staleUid = '11111111-1111-4111-8111-111111111111'
+      const exactUid = '22222222-2222-4222-8222-222222222222'
+      const forwardUid = '33333333-3333-4333-8333-333333333333'
+      db = new ArkmeLocalDatabase(directory, new ArkmeStateStore(directory))
+      let offline = true
+      const requests: Array<{ path: string; body: Record<string, unknown> }> = []
+      const fetchImpl = vi.fn(async (input, init) => {
+        const url = String(input)
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        requests.push({ path: new URL(url).pathname, body })
+        if (offline) throw new TypeError('offline')
+        if (url.endsWith('/api/v1/records/receipt/get')) {
+          return new Response(JSON.stringify({
+            code: 0,
+            data: { record_uid: body.record_uid, revision_uid: '', accepted: false, record_exists: false },
+          }), { status: 200 })
+        }
+        return new Response(JSON.stringify({ code: 0, data: { record_uid: body.record_uid, status: 1 } }), { status: 200 })
+      }) as typeof fetch
+      const makeService = (store: ArkmeLocalDatabase) => {
+        const runtime = new ServiceRuntime(config, sessions, store, fetchImpl)
+        const profile = new ProfileService(runtime)
+        const media = new MediaService(runtime, profile, {
+          async openWorldImageRef() { throw new Error('unexpected') },
+        }, { recordUid() { return '' } })
+        return { runtime, service: new RecordService(runtime, media, { async openSourceRef() { throw new Error('unexpected') } }) }
+      }
+
+      const first = makeService(db)
+      await expect(first.service.createText(staleUid, 'delayed offline note')).rejects.toThrow()
+      await expect(sendSelectedTextForward(first.runtime, {
+        expectedAccountKey: 'test:42',
+        recordUid: forwardUid,
+        relationUid: forwardUid,
+        sendAtMillis: baseTime,
+        commentText: '',
+        quote: { version: 1, sourceLabel: '私聊', senderName: '作者', sourceAtMillis: 1, text: '独立摘录' },
+      }, { kind: 'send_to_self', ownerRef: 'self' }, async (text, userId, excerpt) => {
+        const res = await first.service.createTextForConversation(forwardUid, text, { expectedUserId: userId, excerpt, sendAtMillis: baseTime })
+        return { sourceRef: 'self', itemUid: res.recordUid, status: res.status, localState: res.localState }
+      })).rejects.toThrow()
+      vi.setSystemTime(retryTime - 5 * 60 * 1000)
+      await expect(first.service.createText(exactUid, 'exact 5m note')).rejects.toThrow()
+
+      // Reopen SQLite after restart and retry >5m later.
+      db.close()
+      db = new ArkmeLocalDatabase(directory, new ArkmeStateStore(directory))
+      const second = makeService(db)
+      requests.length = 0
+      offline = false
+      vi.setSystemTime(retryTime)
+
+      await expect(second.service.retryPending(staleUid)).resolves.toEqual({ recordUid: staleUid, status: 1, sendAtMillis: retryTime })
+      await expect(second.service.retryPending(exactUid)).resolves.toEqual({ recordUid: exactUid, status: 1, sendAtMillis: retryTime - 5 * 60 * 1000 })
+      await expect(second.service.retryPending(forwardUid)).resolves.toEqual({ recordUid: forwardUid, status: 1, sendAtMillis: baseTime })
+
+      expect(requests.filter(r => r.path === '/api/v1/records/receipt/get').map(r => r.body.record_uid)).toEqual([staleUid])
+      expect(requests.filter(r => r.path === '/api/v1/records/create').map(r => [r.body.record_uid, r.body.send_at])).toEqual([
+        [staleUid, retryTime],
+        [exactUid, retryTime - 5 * 60 * 1000],
+        [forwardUid, baseTime],
+      ])
+      expect(await db.listPending(42)).toEqual([])
+      const cached = (await db.cachedSnapshot(42)).items
+      expect(cached.find(i => i.recordUid === staleUid)).toMatchObject({ sendAtMillis: retryTime, localState: 'synced' })
+      expect(cached.find(i => i.recordUid === exactUid)).toMatchObject({ sendAtMillis: retryTime - 5 * 60 * 1000, localState: 'synced' })
+      expect(cached.find(i => i.recordUid === forwardUid)).toMatchObject({ sendAtMillis: baseTime, localState: 'synced' })
+    } finally {
+      db?.close()
+      await rm(directory, { recursive: true, force: true })
+      vi.useRealTimers()
+    }
+  })
+
+  it('replays pending-completion create with authoritative server send_at (without self_role_snapshot) across restart without overwriting send_at on subsequent >5m retries', async () => {
+    vi.useFakeTimers()
+    const directory = await mkdtemp(join(tmpdir(), 'arkme-pending-completion-replay-'))
+    let db: ArkmeLocalDatabase | undefined
+    try {
+      const baseTime = 1_700_000_000_000
+      const retry1Time = baseTime + 10 * 60 * 1000
+      const retry2Time = baseTime + 20 * 60 * 1000
+      vi.setSystemTime(baseTime)
+      const sessions: ArkmeSessionStore = {
+        async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+        async write() {}, async delete() {},
+      }
+      const recordUid = 'ccfe56ca-4d7a-4c95-b383-fce1c65a635b'
+      db = new ArkmeLocalDatabase(directory, new ArkmeStateStore(directory))
+      await db.putPending(42, {
+        recordUid,
+        textContent: 'lost response note',
+        createdAtMillis: baseTime,
+        sendAtMillis: baseTime,
+        attempts: 1,
+      })
+
+      let failReplayOnce = true
+      const requests: Array<{ path: string; body: Record<string, unknown> }> = []
+      const fetchImpl = vi.fn(async (input, init) => {
+        const url = String(input)
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        requests.push({ path: new URL(url).pathname, body })
+        if (url.endsWith('/api/v1/records/receipt/get')) {
+          return new Response(JSON.stringify({
+            code: 0,
+            data: {
+              record_uid: recordUid,
+              revision_uid: '',
+              accepted: true,
+              accepted_version: 1,
+              accepted_at: baseTime,
+              record_exists: true,
+              record_status: 1,
+              current_version: 1,
+              completion_status: 'pending',
+            },
+          }), { status: 200 })
+        }
+        if (url.endsWith('/api/v1/records/create')) {
+          if (failReplayOnce) {
+            failReplayOnce = false
+            throw new TypeError('network timeout during replay')
+          }
+          expect(body.send_at).toBe(baseTime)
+          expect(body.self_role_snapshot).toBeUndefined()
+          return new Response(JSON.stringify({ code: 0, data: { record_uid: recordUid, status: 1 } }), { status: 200 })
+        }
+        throw new Error(`unexpected url ${url}`)
+      }) as typeof fetch
+
+      const makeService = (store: ArkmeLocalDatabase) => {
+        const runtime = new ServiceRuntime(config, sessions, store, fetchImpl)
+        const profile = new ProfileService(runtime)
+        const media = new MediaService(runtime, profile, {
+          async openWorldImageRef() { throw new Error('unexpected') },
+        }, { recordUid() { return '' } })
+        const service = new RecordService(runtime, media, { async openSourceRef() { throw new Error('unexpected') } })
+        service.selfRoles = {
+          prepare: vi.fn(async () => ({ role_id: 'drifted-role', name: '新角色' })),
+          acknowledge: vi.fn(async () => {}),
+        } as never
+        return service
+      }
+
+      // Retry #1 at +10m: sees accepted+pending at baseTime, replays with baseTime (not retry1Time), replay times out.
+      vi.setSystemTime(retry1Time)
+      await expect(makeService(db).createText(recordUid, 'lost response note')).rejects.toThrow()
+      expect((await db.listPending(42))[0]).toMatchObject({ recordUid, sendAtMillis: baseTime, createdAtMillis: baseTime })
+
+      // Reopen SQLite & Retry #2 at +20m: still queries receipt, keeps baseTime (never overwrites with retry2Time), replays once & settles.
+      db.close()
+      db = new ArkmeLocalDatabase(directory, new ArkmeStateStore(directory))
+      vi.setSystemTime(retry2Time)
+      await expect(makeService(db).retryPending(recordUid)).resolves.toEqual({ recordUid, status: 1, sendAtMillis: baseTime })
+      expect(requests.map(r => [r.path, r.body.send_at])).toEqual([
+        ['/api/v1/records/receipt/get', undefined],
+        ['/api/v1/records/create', baseTime],
+        ['/api/v1/records/receipt/get', undefined],
+        ['/api/v1/records/create', baseTime],
+      ])
+      expect(await db.listPending(42)).toEqual([])
+      expect((await db.cachedSnapshot(42)).items.find(i => i.recordUid === recordUid))
+        .toMatchObject({ status: 1, localState: 'synced', sendAtMillis: baseTime })
+    } finally {
+      db?.close()
+      await rm(directory, { recursive: true, force: true })
+      vi.useRealTimers()
+    }
+  })
+
+  it('settles completed v2+ edited quoted notes by discarding stale v0 pending cache while keeping v1 synced cache, and defers v2+/deleted pending-completion without v1 create replay (R1-003/R2-002/R2-003)', async () => {
+    vi.useFakeTimers()
+    const directory = await mkdtemp(join(tmpdir(), 'arkme-v2-quoted-receipt-'))
+    let db: ArkmeLocalDatabase | undefined
+    try {
+      const baseTime = 1_700_000_000_000
+      const retryTime = baseTime + 10 * 60 * 1000
+      vi.setSystemTime(baseTime)
+      const sessions: ArkmeSessionStore = {
+        async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+        async write() {}, async delete() {},
+      }
+      const v2Uid = '44444444-4444-4444-8444-444444444444'
+      const v1Uid = '44444444-4444-4444-8444-444444444445'
+      const deletedPendingUid = '44444444-4444-4444-8444-444444444446'
+      db = new ArkmeLocalDatabase(directory, new ArkmeStateStore(directory))
+      let offline = true
+      const receiptByUid = new Map<string, Record<string, unknown>>([
+        [v2Uid, {
+          record_uid: v2Uid, revision_uid: '', accepted: true, accepted_version: 1,
+          accepted_at: baseTime, record_exists: true, record_status: 1, current_version: 2, completion_status: 'pending',
+        }],
+        [v1Uid, {
+          record_uid: v1Uid, revision_uid: '', accepted: true, accepted_version: 1,
+          accepted_at: baseTime, record_exists: true, record_status: 1, current_version: 1, completion_status: 'completed',
+        }],
+        [deletedPendingUid, {
+          record_uid: deletedPendingUid, revision_uid: '', accepted: true, accepted_version: 1,
+          accepted_at: baseTime, record_exists: true, record_status: 2, current_version: 2, completion_status: 'pending',
+        }],
+      ])
+      const requests: string[] = []
+      const fetchImpl = vi.fn(async (input, init) => {
+        const path = new URL(String(input)).pathname
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        requests.push(path)
+        if (offline) throw new TypeError('response lost after server accepted')
+        if (path === '/api/v1/records/receipt/get') {
+          return new Response(JSON.stringify({ code: 0, data: receiptByUid.get(String(body.record_uid)) }), { status: 200 })
+        }
+        if (path === '/api/v1/records/create') {
+          return new Response(JSON.stringify({
+            code: 0,
+            data: { record_uid: body.record_uid, status: 1, version: 1, send_at: body.send_at },
+          }), { status: 200 })
+        }
+        if (path === '/api/v1/records/tags/set') {
+          return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 })
+        }
+        throw new Error(`unexpected replay ${path}`)
+      }) as typeof fetch
+      const runtime = new ServiceRuntime(config, sessions, db, fetchImpl)
+      const service = new RecordService(runtime, { richContentBlocks: () => [], recordMediaUnavailable: () => false } as never, {} as never)
+
+      for (const uid of [v2Uid, v1Uid, deletedPendingUid]) {
+        await expect(sendSelectedTextSelfNote(runtime, {
+          expectedAccountKey: 'test:42',
+          recordUid: uid,
+          noteText: '自己 #笔记',
+          quote: { version: 1, sourceLabel: 'Codex', senderName: '作者', sourceAtMillis: 1, text: '引用正文' },
+        }, async (text, user, excerpt) => {
+          const res = await service.createTextForConversation(uid, text, { expectedUserId: user, excerpt })
+          return { sourceRef: 'self', itemUid: res.recordUid, status: res.status, localState: res.localState }
+        })).rejects.toMatchObject({ code: 'self-note-unconfirmed' })
+      }
+
+      requests.length = 0
+      offline = false
+      vi.setSystemTime(retryTime)
+
+      // R2-002: v2 edited or soft-deleted records still in pending completion must NEVER replay v1 create.
+      await expect(service.retryPending(v2Uid)).rejects.toMatchObject({ code: 'record-send-completion-pending', retryable: true })
+      await expect(service.retryPending(deletedPendingUid)).rejects.toMatchObject({ code: 'record-send-completion-pending', retryable: true })
+      expect(requests).toEqual(['/api/v1/records/receipt/get', '/api/v1/records/receipt/get'])
+
+      // Once server completion finishes for v2 & deleted records, settle by discarding stale v0 pending row (R2-003).
+      receiptByUid.set(v2Uid, { ...receiptByUid.get(v2Uid)!, completion_status: 'completed' })
+      receiptByUid.set(deletedPendingUid, { ...receiptByUid.get(deletedPendingUid)!, completion_status: 'completed' })
+      requests.length = 0
+      await expect(service.retryPending(v2Uid)).resolves.toEqual({ recordUid: v2Uid, status: 1, sendAtMillis: baseTime, recordVersion: 2, contentSuperseded: true })
+      await expect(service.retryPending(deletedPendingUid)).resolves.toEqual({ recordUid: deletedPendingUid, status: 2, sendAtMillis: baseTime, recordVersion: 2, contentSuperseded: true })
+      expect(requests).toEqual(['/api/v1/records/receipt/get', '/api/v1/records/receipt/get'])
+      expect((await db.cachedSnapshot(42)).items.find(i => i.recordUid === v2Uid)).toBeUndefined()
+      expect((await db.cachedSnapshot(42)).items.find(i => i.recordUid === deletedPendingUid)).toBeUndefined()
+
+      // Active v1 completed record still promotes to synced cache with authoritative accepted_at.
+      await expect(service.retryPending(v1Uid)).resolves.toEqual({ recordUid: v1Uid, status: 1, sendAtMillis: baseTime, recordVersion: 1 })
+      expect(await db.listPending(42)).toEqual([])
+      expect((await db.cachedSnapshot(42)).items.find(i => i.recordUid === v1Uid))
+        .toMatchObject({ status: 1, localState: 'synced', sendAtMillis: baseTime })
+    } finally {
+      db?.close()
+      await rm(directory, { recursive: true, force: true })
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not resurrect or overwrite a concurrently synced SQLite row during stale retry, and preserves original create rejection errors (R1-004/R1-005)', async () => {
+    vi.useFakeTimers()
+    const directory = await mkdtemp(join(tmpdir(), 'arkme-cas-race-and-err-'))
+    let db: ArkmeLocalDatabase | undefined
+    try {
+      const baseTime = 1_700_000_000_000
+      const retryTime = baseTime + 10 * 60 * 1000
+      vi.setSystemTime(retryTime)
+      const sessions: ArkmeSessionStore = {
+        async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+        async write() {}, async delete() {},
+      }
+      const racedUid = '55555555-5555-4555-8555-555555555555'
+      const rejectedUid = '66666666-6666-4666-8666-666666666666'
+      db = new ArkmeLocalDatabase(directory, new ArkmeStateStore(directory))
+      await db.putPending(42, {
+        recordUid: racedUid,
+        textContent: 'concurrently synced note',
+        createdAtMillis: baseTime,
+        sendAtMillis: baseTime,
+        attempts: 1,
+      })
+      await db.putPending(42, {
+        recordUid: rejectedUid,
+        textContent: 'rejected note',
+        createdAtMillis: baseTime,
+        sendAtMillis: baseTime,
+        attempts: 1,
+      })
+
+      let releaseReceipt!: () => void
+      let receiptCallsForRejected = 0
+      const fetchImpl = vi.fn(async (input, init) => {
+        const path = new URL(String(input)).pathname
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        if (body.record_uid === racedUid && path === '/api/v1/records/receipt/get') {
+          await new Promise<void>(resolve => { releaseReceipt = resolve })
+          return new Response(JSON.stringify({
+            code: 0,
+            data: { record_uid: racedUid, revision_uid: '', accepted: false, record_exists: false },
+          }), { status: 200 })
+        }
+        if (body.record_uid === rejectedUid && path === '/api/v1/records/receipt/get') {
+          receiptCallsForRejected += 1
+          if (receiptCallsForRejected === 1) {
+            return new Response(JSON.stringify({
+              code: 0,
+              data: { record_uid: rejectedUid, revision_uid: '', accepted: false, record_exists: false },
+            }), { status: 200 })
+          }
+          return new Response('server unavailable', { status: 503 })
+        }
+        if (body.record_uid === rejectedUid && path === '/api/v1/records/create') {
+          return new Response(JSON.stringify({ code: 40001, message: 'content blocked by policy' }), { status: 200 })
+        }
+        throw new Error(`unexpected ${path} for ${body.record_uid}`)
+      }) as typeof fetch
+
+      const runtime = new ServiceRuntime(config, sessions, db, fetchImpl)
+      const service = new RecordService(runtime, {} as never, {} as never)
+
+      // Race: while retryPending awaits receipt/get, another caller marks the SQLite row synced at baseTime.
+      const racedRetry = service.retryPending(racedUid)
+      await vi.waitFor(() => expect(releaseReceipt).toBeTypeOf('function'))
+      await db.markSynced(42, racedUid, 1, baseTime)
+      releaseReceipt()
+      await expect(racedRetry).rejects.toMatchObject({ code: 'outbox-entry-not-found' })
+      expect((await db.listPending(42)).map(i => i.recordUid)).toEqual([rejectedUid])
+      expect((await db.cachedSnapshot(42)).items.find(i => i.recordUid === racedUid))
+        .toMatchObject({ status: 1, localState: 'synced', sendAtMillis: baseTime })
+
+      // Original 40001 create rejection must NOT be masked when follow-up receipt lookup fails with 503.
+      await expect(service.retryPending(rejectedUid)).rejects.toMatchObject({
+        code: 'arkme-code-40001',
+        message: expect.stringContaining('content blocked by policy'),
+      })
+      const stillPending = (await db.listPending(42)).find(i => i.recordUid === rejectedUid)
+      expect(stillPending?.lastError).toContain('content blocked by policy')
+    } finally {
+      db?.close()
+      await rm(directory, { recursive: true, force: true })
+      vi.useRealTimers()
+    }
+  })
+
+  it('pre-checks receipt within 5m after a prior refresh without issuing stale v1 create (R3-002), and discards stale v0 cache when create replay returns v2+/deleted (R3-003)', async () => {
+    vi.useFakeTimers()
+    const directory = await mkdtemp(join(tmpdir(), 'arkme-r3-precheck-and-v2-ack-'))
+    let db: ArkmeLocalDatabase | undefined
+    try {
+      const t0 = 1_700_000_000_000
+      const t6 = t0 + 6 * 60 * 1000
+      const t7 = t0 + 7 * 60 * 1000
+      const sessions: ArkmeSessionStore = {
+        async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+        async write() {}, async delete() {},
+      }
+      const v2PendingUid = '77777777-7777-4777-8777-777777777771'
+      const deletedPendingUid = '77777777-7777-4777-8777-777777777772'
+      const replayReturnsV2Uid = '77777777-7777-4777-8777-777777777773'
+      const replayReturnsDeletedUid = '77777777-7777-4777-8777-777777777774'
+
+      db = new ArkmeLocalDatabase(directory, new ArkmeStateStore(directory))
+      const acknowledgeSpy = vi.spyOn(db.selfFeed, 'acknowledge')
+      // R3-002: entries already refreshed at minute 6 (sendAtMillis=t6, createdAtMillis=t0), retried 1m later at t7.
+      await db.putPending(42, {
+        recordUid: v2PendingUid, textContent: 'old v1 text', createdAtMillis: t0, sendAtMillis: t6, attempts: 2,
+      })
+      await db.putPending(42, {
+        recordUid: deletedPendingUid, textContent: 'old deleted text', createdAtMillis: t0, sendAtMillis: t6, attempts: 2,
+      })
+      // R3-003: active v1 pending entries whose replay returns v2 active / deleted from server readback.
+      await db.putPending(42, {
+        recordUid: replayReturnsV2Uid, textContent: 'stale pre-edit body', createdAtMillis: t0, sendAtMillis: t0, attempts: 1,
+      })
+      await db.putPending(42, {
+        recordUid: replayReturnsDeletedUid, textContent: 'stale pre-delete body', createdAtMillis: t0, sendAtMillis: t0, attempts: 1,
+      })
+
+      const requests: Array<{ path: string; uid: string }> = []
+      const fetchImpl = vi.fn(async (input, init) => {
+        const path = new URL(String(input)).pathname
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        const uid = String(body.record_uid)
+        requests.push({ path, uid })
+        if (path === '/api/v1/records/receipt/get') {
+          if (uid === v2PendingUid) {
+            return new Response(JSON.stringify({
+              code: 0,
+              data: { record_uid: uid, revision_uid: '', accepted: true, accepted_version: 1, accepted_at: t6, record_exists: true, record_status: 1, current_version: 2, completion_status: 'pending' },
+            }), { status: 200 })
+          }
+          if (uid === deletedPendingUid) {
+            return new Response(JSON.stringify({
+              code: 0,
+              data: { record_uid: uid, revision_uid: '', accepted: true, accepted_version: 1, accepted_at: t6, record_exists: true, record_status: 2, current_version: 2, completion_status: 'pending' },
+            }), { status: 200 })
+          }
+          return new Response(JSON.stringify({
+            code: 0,
+            data: { record_uid: uid, revision_uid: '', accepted: true, accepted_version: 1, accepted_at: t0, record_exists: true, record_status: 1, current_version: 1, completion_status: 'pending' },
+          }), { status: 200 })
+        }
+        if (path === '/api/v1/records/create') {
+          if (uid === replayReturnsV2Uid) {
+            return new Response(JSON.stringify({ code: 0, data: { record_uid: uid, status: 1, version: 2, send_at: t0 } }), { status: 200 })
+          }
+          if (uid === replayReturnsDeletedUid) {
+            return new Response(JSON.stringify({ code: 0, data: { record_uid: uid, status: 2, version: 2, send_at: t0 } }), { status: 200 })
+          }
+          throw new Error(`unexpected create for ${uid}`)
+        }
+        throw new Error(`unexpected ${path}`)
+      }) as typeof fetch
+
+      const runtime = new ServiceRuntime(config, sessions, db, fetchImpl)
+      const service = new RecordService(runtime, {} as never, {} as never)
+
+      vi.setSystemTime(t7)
+      await expect(service.retryPending(v2PendingUid)).rejects.toMatchObject({ code: 'record-send-completion-pending', retryable: true })
+      await expect(service.retryPending(deletedPendingUid)).rejects.toMatchObject({ code: 'record-send-completion-pending', retryable: true })
+      expect(requests).toEqual([
+        { path: '/api/v1/records/receipt/get', uid: v2PendingUid },
+        { path: '/api/v1/records/receipt/get', uid: deletedPendingUid },
+      ])
+
+      await expect(service.retryPending(replayReturnsV2Uid)).resolves.toEqual({ recordUid: replayReturnsV2Uid, status: 1, sendAtMillis: t0, recordVersion: 2, contentSuperseded: true })
+      await expect(service.retryPending(replayReturnsDeletedUid)).resolves.toEqual({ recordUid: replayReturnsDeletedUid, status: 2, sendAtMillis: t0, recordVersion: 2, contentSuperseded: true })
+      expect(acknowledgeSpy).not.toHaveBeenCalled()
+      const cached = (await db.cachedSnapshot(42)).items
+      expect(cached.find(i => i.recordUid === replayReturnsV2Uid)).toBeUndefined()
+      expect(cached.find(i => i.recordUid === replayReturnsDeletedUid)).toBeUndefined()
+      expect((await db.listPending(42)).map(i => i.recordUid).sort()).toEqual([v2PendingUid, deletedPendingUid].sort())
+    } finally {
+      db?.close()
+      await rm(directory, { recursive: true, force: true })
+      vi.useRealTimers()
+    }
+  })
+
+  it('reconciles persisted self_feed_rows in real SQLite on v2 edit/delete receipt so offline reopen cannot resurface stale v1 while preserving restored v3 (R7-001)', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const directory = await mkdtemp(join(tmpdir(), 'arkme-r7-self-feed-reconcile-'))
+    let db: ArkmeLocalDatabase | undefined
+    try {
+      const t0 = 1_700_000_000_000
+      const t10 = t0 + 10 * 60 * 1000
+      const editedUid = '88888888-8888-4888-8888-888888888881'
+      const deletedUid = '88888888-8888-4888-8888-888888888882'
+      const restoredUid = '88888888-8888-4888-8888-888888888883'
+      const sessions: ArkmeSessionStore = {
+        async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+        async write() {}, async delete() {},
+      }
+      db = new ArkmeLocalDatabase(directory, new ArkmeStateStore(directory))
+      const baseItem = (uid: string, text: string, version: number) => ({
+        itemUid: uid, title: '', textContent: text, textFormat: 'plain' as const,
+        sendAtMillis: t0, senderName: '我', isMe: true, status: 1, version, recordVersion: version,
+      })
+
+      // Seed both pending_writes AND persisted self_feed_rows (v1 for edited/deleted, already-restored v3 for restoredUid).
+      await db.putPending(42, { recordUid: editedUid, textContent: '旧v1待编辑正文', createdAtMillis: t0, sendAtMillis: t0, attempts: 1 })
+      await db.putPending(42, { recordUid: deletedUid, textContent: '旧v1待删除正文', createdAtMillis: t0, sendAtMillis: t0, attempts: 1 })
+      await db.putPending(42, { recordUid: restoredUid, textContent: '旧v1已恢复正文', createdAtMillis: t0, sendAtMillis: t0, attempts: 1 })
+      const seedTicket = db.selfFeed.reserve('test', 42)
+      expect(db.selfFeed.commit('test', 42, seedTicket, undefined, {
+        items: [
+          baseItem(editedUid, '磁盘旧v1待编辑正文', 1),
+          baseItem(deletedUid, '磁盘旧v1待删除正文', 1),
+          baseItem(restoredUid, '回收站恢复后的磁盘v3正文', 3),
+        ],
+        hasMore: false,
+      })).toBe(true)
+
+      // Start an older read flight BEFORE reconciliation to ensure stale in-flight commits are invalidated.
+      const staleReadTicket = db.selfFeed.reserve('test', 42)
+
+      const fetchImpl = vi.fn(async (input, init) => {
+        const path = new URL(String(input)).pathname
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        const uid = String(body.record_uid)
+        if (path === '/api/v1/records/receipt/get') {
+          if (uid === editedUid) {
+            return new Response(JSON.stringify({
+              code: 0,
+              data: { record_uid: uid, revision_uid: '', accepted: true, accepted_version: 1, accepted_at: t0, record_exists: true, record_status: 1, current_version: 2, completion_status: 'completed' },
+            }), { status: 200 })
+          }
+          return new Response(JSON.stringify({
+            code: 0,
+            data: { record_uid: uid, revision_uid: '', accepted: true, accepted_version: 1, accepted_at: t0, record_exists: true, record_status: 2, current_version: 2, completion_status: 'completed' },
+          }), { status: 200 })
+        }
+        throw new Error(`unexpected ${path}`)
+      }) as typeof fetch
+
+      vi.setSystemTime(t10)
+      const runtime = new ServiceRuntime(config, sessions, db, fetchImpl)
+      const service = new RecordService(runtime, {} as never, {} as never)
+
+      await expect(service.retryPending(editedUid)).resolves.toEqual({ recordUid: editedUid, status: 1, sendAtMillis: t0, recordVersion: 2, contentSuperseded: true })
+      await expect(service.retryPending(deletedUid)).resolves.toEqual({ recordUid: deletedUid, status: 2, sendAtMillis: t0, recordVersion: 2, contentSuperseded: true })
+      await expect(service.retryPending(restoredUid)).resolves.toEqual({ recordUid: restoredUid, status: 2, sendAtMillis: t0, recordVersion: 2, contentSuperseded: true })
+
+      // Active v2 edits and preserved restored v3 records MUST NOT enter hiddenLocalSubset (so active
+      // progressive attachment tasks remain visible/retryable), while deleted records are hidden.
+      expect(db.selfFeed.hiddenLocalSubset('test', 42, [editedUid, deletedUid, restoredUid])).toEqual(new Set([deletedUid]))
+
+      // Stale in-flight read ticket from before reconciliation must fail to commit stale v1 back to disk.
+      expect(db.selfFeed.commit('test', 42, staleReadTicket, undefined, {
+        items: [baseItem(editedUid, '迟到的旧v1正文', 1)],
+        hasMore: false,
+      })).toBe(false)
+
+      // A late stale v1 write acknowledgement is also blocked by self_feed_min_versions.
+      const staleAckTicket = db.selfFeed.reserve('test', 42, editedUid)
+      db.selfFeed.acknowledge('test', 42, staleAckTicket, baseItem(editedUid, '迟到的本地ack旧v1', 1))
+      expect(db.selfFeed.read('test', 42, undefined, 20).find(i => i.itemUid === editedUid)).toBeUndefined()
+
+      // Even a brand-new read ticket returning stale v1 (or deleted v2) is blocked by self_feed_min_versions/self_feed_deletions;
+      // authoritative v2 (for edit) and restored v3 (for delete) are accepted.
+      const staleFreshTicket = db.selfFeed.reserve('test', 42)
+      expect(db.selfFeed.commit('test', 42, staleFreshTicket, undefined, {
+        items: [baseItem(editedUid, '再次返回的旧v1', 1)],
+        hasMore: false,
+      })).toBe(false)
+      const staleDeletedTicket = db.selfFeed.reserve('test', 42)
+      expect(db.selfFeed.commit('test', 42, staleDeletedTicket, undefined, {
+        items: [baseItem(deletedUid, '删除前的v2', 2)],
+        hasMore: false,
+      })).toBe(false)
+      const staleRestoredTicket = db.selfFeed.reserve('test', 42)
+      expect(db.selfFeed.commit('test', 42, staleRestoredTicket, undefined, {
+        items: [baseItem(restoredUid, '旧v2不能覆盖v3', 2)],
+        hasMore: false,
+      })).toBe(false)
+
+      // Simulate offline reopen after remote refresh failure: reopen SQLite from disk!
+      db.close()
+      db = new ArkmeLocalDatabase(directory, new ArkmeStateStore(directory))
+      const offlineItems = db.selfFeed.read('test', 42, undefined, 20)
+      expect(offlineItems.map(i => [i.itemUid, i.textContent, i.recordVersion])).toEqual([
+        [restoredUid, '回收站恢复后的磁盘v3正文', 3],
+      ])
+
+      // Later authoritative v2 edit & v3 restored commits succeed cleanly while retaining version floors
+      // so higher-ticket stale reads started before edit/restore still cannot overwrite disk rows (R8-001).
+      const lowTicket1 = db.selfFeed.reserve('test', 42)
+      const lowTicket2 = db.selfFeed.reserve('test', 42)
+      const highStaleTicket = db.selfFeed.reserve('test', 42)
+      expect(db.selfFeed.commit('test', 42, lowTicket1, undefined, {
+        items: [
+          baseItem(editedUid, '权威新版v2正文', 2),
+          baseItem(deletedUid, '回收站恢复后的v3正文', 3),
+          baseItem(restoredUid, '回收站恢复后的磁盘v3正文', 3),
+        ],
+        hasMore: false,
+      })).toBe(true)
+      // Re-running reconciliation when v2/v3 is already cached keeps version floors intact.
+      db.selfFeed.reconcileSupersededReceipt('test', 42, editedUid, 1, 2)
+      db.selfFeed.reconcileSupersededReceipt('test', 42, deletedUid, 2, 2)
+      expect(db.selfFeed.commit('test', 42, lowTicket2, undefined, {
+        items: [
+          baseItem(editedUid, '权威新版v2正文', 2),
+          baseItem(deletedUid, '回收站恢复后的v3正文', 3),
+          baseItem(restoredUid, '回收站恢复后的磁盘v3正文', 3),
+        ],
+        hasMore: false,
+      })).toBe(true)
+      // Higher-ticket late reads carrying stale v1 (edited) or pre-delete v2 (restored) MUST be rejected.
+      expect(db.selfFeed.commit('test', 42, highStaleTicket, undefined, {
+        items: [baseItem(editedUid, '高票号迟到的旧v1正文', 1)],
+        hasMore: false,
+      })).toBe(false)
+      const highStaleRestoredTicket = db.selfFeed.reserve('test', 42)
+      expect(db.selfFeed.commit('test', 42, highStaleRestoredTicket, undefined, {
+        items: [baseItem(deletedUid, '高票号迟到的删除前v2正文', 2)],
+        hasMore: false,
+      })).toBe(false)
+
+      // Reopen SQLite from disk again to prove v2 & restored v3 survive interleaved high-ticket stale reads.
+      db.close()
+      db = new ArkmeLocalDatabase(directory, new ArkmeStateStore(directory))
+      expect(db.selfFeed.read('test', 42, undefined, 20).map(i => [i.itemUid, i.textContent, i.recordVersion]).sort()).toEqual([
+        [editedUid, '权威新版v2正文', 2],
+        [deletedUid, '回收站恢复后的v3正文', 3],
+        [restoredUid, '回收站恢复后的磁盘v3正文', 3],
+      ].sort())
+    } finally {
+      db?.close()
+      await rm(directory, { recursive: true, force: true })
+      vi.useRealTimers()
+    }
   })
 
   it('keeps an accepted record synced when post-commit tag projection sync fails', async () => {
@@ -931,7 +1549,7 @@ describe('RecordService', () => {
     const recordUid = 'ccfe56ca-4d7a-4c95-b383-fce1c65a635b'
 
     await expect(service.createTextForConversation(recordUid, '#项目')).resolves.toEqual({
-      recordUid, status: 1, localState: 'synced',
+      recordUid, status: 1, sendAtMillis: expect.any(Number), localState: 'synced',
     })
     expect(pending).toEqual([])
     expect(warn).toHaveBeenCalledWith(

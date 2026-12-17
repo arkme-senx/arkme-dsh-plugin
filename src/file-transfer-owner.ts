@@ -77,7 +77,7 @@ export function createArkmeFileTransfers(options: {
           ...(ordinaryAssets.length === 0 ? {} : { assets: ordinaryAssets }),
           ...(backgroundSound === undefined ? {} : { backgroundSound }),
         }, {
-          recordUid: input.recordUid, relationUid: input.relationUid, expectedUserId, signal, allowPlainText: true,
+          recordUid: input.recordUid, relationUid: input.relationUid, expectedUserId, signal, allowPlainText: true, refreshStalePersonalSendAt: true,
           ...(pending ? { pendingAttachments: pending, ...(input.attachmentOrder ? { attachmentOrder: input.attachmentOrder } : {}), ...(input.backgroundSound ? { backgroundAmplitudes: input.backgroundSound.amplitudes } : {}) } : {}),
         })
         if (input.location !== undefined) {

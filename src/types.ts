@@ -634,6 +634,12 @@ export interface ArkmeRecordTagList {
 export interface ArkmeCreateTextResult {
   recordUid: string
   status: number
+  /** Authoritative server send time confirmed for a personal Record send. */
+  sendAtMillis?: number
+  /** Authoritative server record version confirmed for a personal Record send. */
+  recordVersion?: number
+  /** True when the server record was already edited (v2+) or deleted/non-active. */
+  contentSuperseded?: true
 }
 
 /** Result of creating a canonical Record backed by uploaded file assets. */
@@ -777,6 +783,12 @@ export interface ArkmeConversationWriteResult {
  thoughtReply?: import('./thought-reply.js').ArkmeThoughtReplySnapshot
   recordUid: string
   status: number
+  /** Authoritative server send time confirmed for a personal Record send. */
+  sendAtMillis?: number
+  /** Authoritative server record version confirmed for a personal Record send. */
+  recordVersion?: number
+  /** True when the server record was already edited (v2+) or deleted/non-active. */
+  contentSuperseded?: true
   localState: 'synced' | 'failed'
   error?: string
 }
@@ -3199,6 +3211,12 @@ export interface ArkmeSourceSendResult {
   /** Server-side moderation status (0/2=pass, 1=pending, 3=rejected), separated from delivery/hydration status. */
   auditStatus?: number
   sequence?: number
+  /** Authoritative server send time confirmed for a personal Record send. */
+  sendAtMillis?: number
+  /** Authoritative server record version confirmed for a personal Record send. */
+  recordVersion?: number
+  /** True when server record was already edited (v2+) or deleted, so local submitted content must not be rendered or retained as a placeholder. */
+  contentSuperseded?: true
   localState: 'synced' | 'failed'
   error?: string
   warningText?: string

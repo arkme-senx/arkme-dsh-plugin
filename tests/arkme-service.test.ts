@@ -2394,7 +2394,8 @@ describe('ArkmeService', () => {
     const topic = await service.createTopic('主题')
     const sent = await service.sendSourceText(topic.source.sourceRef, '正文', { recordUid: 'record' })
     expect(sent.localState).toBe('synced')
-    expect(sent.messageActionRef).toEqual(expect.any(String))
+    expect(sent.contentSuperseded).toBe(true)
+    expect(sent.messageActionRef).toBeUndefined()
     expect(sent.recordTopicAssignmentRef).toBeUndefined()
   })
 
@@ -4772,7 +4773,7 @@ describe('ArkmeService', () => {
     }])
     expect(state.events.slice(0, 2)).toEqual(['local-pending', 'remote-create'])
 
-    await expect(service.retryPending(recordUid)).resolves.toEqual({ recordUid, status: 1 })
+    await expect(service.retryPending(recordUid)).resolves.toEqual({ recordUid, status: 1, sendAtMillis: expect.any(Number) })
     expect(bodies).toHaveLength(2)
     expect(bodies[0]?.record_uid).toBe(recordUid)
     expect(bodies[1]?.record_uid).toBe(recordUid)
