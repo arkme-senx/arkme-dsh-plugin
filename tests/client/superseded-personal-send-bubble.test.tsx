@@ -25,11 +25,12 @@ vi.mock('../../src/client/api.js', async importOriginal => {
   return { ...actual, callArkme: emptyTimelineCacheFixture(memberPageFixture(state.callArkme)) }
 })
 
+import { ArkmeActionMenu } from '../../src/client/ArkmeDshMenu.js'
 import { ArkmeSurface } from '../../src/client/ArkmeSidebar.js'
 import { arkmeAuthStore } from '../../src/client/auth-store.js'
 import { arkmeChatDirectory } from '../../src/client/chat-directory-store.js'
 import { arkmeComposerDraftStore, arkmeSourceComposerDraftKey } from '../../src/client/composer-draft-store.js'
-import { applyConversationSendResult } from '../../src/client/conversation-message-merge.js'
+import { ArkmeConversationMessageMergeOwner, applyConversationSendResult } from '../../src/client/conversation-message-merge.js'
 import { wakeArkmeFileTask } from '../../src/client/file-send-tasks.js'
 import { arkmeUi } from '../../src/client/ui-controller.js'
 
@@ -387,8 +388,35 @@ describe('ArkmeSurface superseded personal send bubble suppression & authoritati
     expect(timelineReads).toBeGreaterThan(readsBeforeSupersede)
   })
 
-  it('keeps an already-loaded authoritative v2 record visible when a late direct send returns active contentSuperseded, and removes it when deleted (R5-002)', async () => {
-    for (const variant of ['v2-active', 'deleted'] as const) {
+  it('keeps an already-loaded authoritative v2 record visible when a late direct send returns active contentSuperseded, removes v1/v2 on matching delete receipt, and preserves restored v3 (R5-002/R6-001)', async () => {
+    // Merge owner monotonic version checks across cache, view, refreshes, and late pagination:
+    const mergeOwner = new ArkmeConversationMessageMergeOwner()
+    const uid = '00000000-0000-4000-8000-0000000000f1'
+    const pendingV1: ArkmeTimelineItem = {
+      itemUid: uid, title: '', textContent: '本地待投影旧v1正文', sendAtMillis: baseTime,
+      senderName: '我', isMe: true, status: 1, version: 1, recordVersion: 1,
+      localState: 'pending', awaitingTimelineProjection: true,
+    }
+    const authV2: ArkmeTimelineItem = {
+      itemUid: uid, title: '', textContent: '远端权威v2正文', sendAtMillis: baseTime,
+      senderName: '我', isMe: true, status: 1, version: 2, recordVersion: 2,
+    }
+    const restoredV3: ArkmeTimelineItem = {
+      itemUid: uid, title: '', textContent: '回收站恢复后的v3正文', sendAtMillis: baseTime,
+      senderName: '我', isMe: true, status: 1, version: 3, recordVersion: 3,
+    }
+    // Active v2 receipt evicts pending v1 immediately and blocks late stale v1 page reads while keeping v2.
+    expect(mergeOwner.settleSuperseded('record:self', uid, { itemUid: uid, status: 1, recordVersion: 2 }, [existingItem, pendingV1]).map(i => i.itemUid)).toEqual(['remote-middle-item'])
+    expect(mergeOwner.merge('record:self', [existingItem, pendingV1]).map(i => i.itemUid)).toEqual(['remote-middle-item'])
+    expect(mergeOwner.filterSuperseded('record:self', [existingItem, pendingV1]).map(i => i.itemUid)).toEqual(['remote-middle-item'])
+    expect(mergeOwner.merge('record:self', [existingItem, authV2]).map(i => i.textContent)).toEqual(['远端权威v2正文', '中间已有快记'])
+    // Stale v2 deletion receipt evicts v2 but MUST preserve restored v3 (v3 > v2).
+    expect(mergeOwner.settleSuperseded('record:self', uid, { itemUid: uid, status: 2, recordVersion: 2 }, [existingItem, authV2]).map(i => i.itemUid)).toEqual(['remote-middle-item'])
+    expect(mergeOwner.settleSuperseded('record:self', uid, { itemUid: uid, status: 2, recordVersion: 2 }, [existingItem, restoredV3]).map(i => i.textContent)).toEqual(['中间已有快记', '回收站恢复后的v3正文'])
+    expect(mergeOwner.merge('record:self', [existingItem, authV2]).map(i => i.itemUid)).toEqual(['remote-middle-item'])
+    expect(mergeOwner.merge('record:self', [existingItem, restoredV3]).map(i => i.textContent)).toEqual(['回收站恢复后的v3正文', '中间已有快记'])
+
+    for (const variant of ['v1-pending-omitted', 'v2-active', 'deleted-v2', 'restored-v3-vs-deleted-v2'] as const) {
       if (renderer) {
         await act(async () => { renderer!.unmount() })
         renderer = undefined
@@ -421,8 +449,9 @@ describe('ArkmeSurface superseded personal send bubble suppression & authoritati
         await new Promise(resolve => setTimeout(resolve, 20))
       })
 
+      const draftKey = arkmeSourceComposerDraftKey(42, selfSource)!
       act(() => {
-        arkmeComposerDraftStore.setText(arkmeSourceComposerDraftKey(42, selfSource)!, '发出的旧v1正文')
+        arkmeComposerDraftStore.setText(draftKey, '发出的旧v1正文')
       })
       await act(async () => {
         renderer!.root.findByProps({ 'aria-label': '发送消息' }).props.onClick()
@@ -430,18 +459,22 @@ describe('ArkmeSurface superseded personal send bubble suppression & authoritati
       })
       expect(sentUid).not.toBe('')
 
-      // Before the direct send receipt arrives, a timeline refresh loads and caches the same UID with authoritative recordVersion (no timelineEventId).
-      const loadedRemoteItem: ArkmeTimelineItem = {
-        itemUid: sentUid,
-        title: '',
-        textContent: variant === 'v2-active' ? '他端已保存的新版v2正文' : '删除前缓存的旧版v1正文',
-        sendAtMillis: baseTime + 120_000,
-        senderName: '我',
-        isMe: true,
-        status: 1,
-        version: variant === 'v2-active' ? 2 : 1,
-        recordVersion: variant === 'v2-active' ? 2 : 1,
-      }
+      const loadedRemoteItem: ArkmeTimelineItem = variant === 'v1-pending-omitted'
+        ? {
+          itemUid: sentUid, title: '', textContent: '本地待投影的旧v1正文', sendAtMillis: baseTime + 120_000,
+          senderName: '我', isMe: true, status: 1, version: 1, recordVersion: 1,
+          localState: 'pending', awaitingTimelineProjection: true,
+        }
+        : variant === 'restored-v3-vs-deleted-v2'
+          ? {
+            itemUid: sentUid, title: '', textContent: '回收站恢复后的新版v3正文', sendAtMillis: baseTime + 120_000,
+            senderName: '我', isMe: true, status: 1, version: 3, recordVersion: 3,
+          }
+          : {
+            itemUid: sentUid, title: '',
+            textContent: variant === 'v2-active' ? '他端已保存的新版v2正文' : '删除前缓存的旧版v2正文',
+            sendAtMillis: baseTime + 120_000, senderName: '我', isMe: true, status: 1, version: 2, recordVersion: 2,
+          }
       currentRemoteItems = [existingItem, loadedRemoteItem]
       await act(async () => {
         arkmeUi.recordChanged()
@@ -450,13 +483,14 @@ describe('ArkmeSurface superseded personal send bubble suppression & authoritati
       })
       expect(renderedText(renderer!.toJSON())).toContain(loadedRemoteItem.textContent)
 
-      // Late direct-send receipt arrives with contentSuperseded; subsequent refresh returns the exact same v2 page (or empty for deleted).
-      if (variant === 'deleted') currentRemoteItems = [existingItem]
+      // On v1-pending-omitted and deleted-v2, subsequent server page omits sentUid.
+      if (variant === 'v1-pending-omitted' || variant === 'deleted-v2') currentRemoteItems = [existingItem]
       await act(async () => {
         resolveSend({
           sourceRef: 'self-source',
           itemUid: sentUid,
-          status: variant === 'v2-active' ? 1 : 2,
+          status: variant === 'deleted-v2' || variant === 'restored-v3-vs-deleted-v2' ? 2 : 1,
+          recordVersion: 2,
           sendAtMillis: baseTime,
           contentSuperseded: true,
           localState: 'synced',
@@ -468,11 +502,136 @@ describe('ArkmeSurface superseded personal send bubble suppression & authoritati
       const finalText = renderedText(renderer!.toJSON())
       expect(finalText).toContain('中间已有快记')
       expect(finalText).not.toContain('发出的旧v1正文')
-      if (variant === 'v2-active') {
+      // Composer draft must stay cleared (not restored on superseded settlement).
+      expect(arkmeComposerDraftStore.get(draftKey).text).toBe('')
+      if (variant === 'v1-pending-omitted') {
+        expect(finalText).not.toContain('本地待投影的旧v1正文')
+      } else if (variant === 'v2-active') {
         expect(finalText).toContain('他端已保存的新版v2正文')
+      } else if (variant === 'deleted-v2') {
+        expect(finalText).not.toContain('删除前缓存的旧版v2正文')
       } else {
-        expect(finalText).not.toContain('删除前缓存的旧版v1正文')
+        expect(finalText).toContain('回收站恢复后的新版v3正文')
       }
+    }
+  })
+
+  it.each(['absent-from-page', 'v2-present-on-page'] as const)('preserves manual retry entry for failed superseded progressive attachment without rendering stale body (%s, R6-002)', async layout => {
+    const uid = '00000000-0000-4000-8000-0000000000e9'
+    const failedProgressive: ArkmeFileSendTask = {
+      taskRef: `arkme-send-v1.failed-progressive-${layout}`,
+      sourceRef: 'self-source',
+      recordUid: uid,
+      relationUid: uid,
+      delivery: 'progressive',
+      fileRefs: ['arkme-file-v1.00000000-0000-4000-8000-0000000000f9'],
+      files: [{
+        fileRef: 'arkme-file-v1.00000000-0000-4000-8000-0000000000f9',
+        fileName: 'surviving-slot.png',
+        mimeType: 'image/png',
+        size: 256,
+        fileKind: 1,
+        progress: { phase: 'failed', sentBytes: 0, totalBytes: 256 },
+      }],
+      content: { textContent: '绝不能露出的旧版提交正文', sendAtMillis: baseTime },
+      createdAtMillis: baseTime,
+      state: 'failed',
+      retryable: true,
+      error: '附件上传失败，请重试',
+      revision: 3,
+      result: {
+        sourceRef: 'self-source',
+        itemUid: uid,
+        status: 1,
+        recordVersion: 2,
+        sendAtMillis: baseTime,
+        contentSuperseded: true,
+        localState: 'synced',
+      },
+    }
+    const v2RemoteItem: ArkmeTimelineItem = {
+      itemUid: uid,
+      title: '',
+      textContent: '当前页已展示的新版v2正文',
+      sendAtMillis: baseTime + 120_000,
+      senderName: '我',
+      isMe: true,
+      status: 1,
+      version: 2,
+      recordVersion: 2,
+    }
+    let currentTasks: ArkmeFileSendTask[] = [failedProgressive]
+    const retriedTaskRefs: string[] = []
+    state.callArkme.mockImplementation((operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'sources.list') return Promise.resolve({ directory: 'root', items: [selfSource], hasMore: false })
+      if (operation === 'files.capabilities') return Promise.resolve({ version: 2 })
+      if (operation === 'files.policy') return Promise.resolve({ maxAttachments: 20, maxUploadBytes: 100 * 1024 * 1024, textMessagesVersion: 1 })
+      if (operation === 'files.send.tasks') return Promise.resolve(currentTasks)
+      if (operation === 'files.send.retry') {
+        retriedTaskRefs.push(String(params?.taskRef ?? ''))
+        const sentTask: ArkmeFileSendTask = { ...failedProgressive, state: 'sent', revision: 4 }
+        delete sentTask.error
+        currentTasks = [sentTask]
+        return Promise.resolve(sentTask)
+      }
+      if (operation === 'source.timeline') {
+        return Promise.resolve({
+          source: selfSource,
+          items: layout === 'v2-present-on-page' ? [existingItem, v2RemoteItem] : [existingItem],
+          hasMore: false,
+        })
+      }
+      if (operation === 'self-roles.list') return Promise.resolve([])
+      if (operation === 'records.pending') return Promise.resolve({ items: [] })
+      if (operation === 'topics.list') return Promise.resolve([])
+      if (operation === 'conversation.viewport.read') return Promise.resolve([])
+      return Promise.resolve({})
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />)
+      await Promise.resolve()
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+
+    const initialText = renderedText(renderer!.toJSON())
+    expect(initialText).not.toContain('绝不能露出的旧版提交正文')
+    expect(initialText).not.toContain('surviving-slot.png')
+    expect(initialText).toContain('附件上传失败，消息已发送')
+    if (layout === 'absent-from-page') {
+      expect(renderer!.root.findAllByProps({ 'data-arkme-send-placeholder': 'attachment-recovery' })).toHaveLength(1)
+    } else {
+      expect(initialText).toContain('当前页已展示的新版v2正文')
+      expect(renderer!.root.findAllByProps({ 'data-arkme-send-placeholder': 'attachment-recovery' })).toHaveLength(0)
+    }
+
+    const trigger = renderer!.root.findByProps({ 'data-arkme-send-recovery-trigger': true })
+    await act(async () => {
+      trigger.props.onClick({
+        stopPropagation: vi.fn(),
+        currentTarget: { getBoundingClientRect: () => ({ left: 10, top: 20, right: 80, bottom: 40 }) },
+      })
+      await Promise.resolve()
+    })
+
+    const menu = renderer!.root.findAllByType(ArkmeActionMenu).find(node => node.props.label === '消息操作')
+    expect(menu).toBeDefined()
+    const retryAction = (menu!.props.actions as Array<{ id: string; onSelect: () => void } | false>).find(action => action && action.id === 'retry-send')
+    expect(retryAction).toBeTruthy()
+
+    await act(async () => {
+      if (retryAction) retryAction.onSelect()
+      await Promise.resolve()
+      await new Promise(resolve => setTimeout(resolve, 30))
+    })
+
+    expect(retriedTaskRefs).toEqual([failedProgressive.taskRef])
+    expect(renderer!.root.findAllByProps({ 'data-arkme-send-recovery-trigger': true })).toHaveLength(0)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-send-placeholder': 'attachment-recovery' })).toHaveLength(0)
+    const afterRetryText = renderedText(renderer!.toJSON())
+    expect(afterRetryText).not.toContain('绝不能露出的旧版提交正文')
+    if (layout === 'v2-present-on-page') {
+      expect(afterRetryText).toContain('当前页已展示的新版v2正文')
     }
   })
 })

@@ -2081,6 +2081,7 @@ export class RecordService {
           recordUid: outcome.recordUid,
           status: outcome.status,
           sendAtMillis: outcome.sendAtMillis,
+          ...(outcome.version === undefined ? {} : { recordVersion: outcome.version }),
           ...(activeV1 ? {} : { contentSuperseded: true as const }),
         }
       }
@@ -2100,6 +2101,7 @@ export class RecordService {
           recordUid: currentPending.recordUid,
           status: receipt.recordStatus,
           sendAtMillis: receipt.acceptedAt,
+          recordVersion: receipt.currentVersion,
           ...(isAuthoritativeActiveV1Record(receipt.recordStatus, receipt.currentVersion) ? {} : { contentSuperseded: true as const }),
         })
         let synced = await this.syncPendingSendAt(session.userId, currentPending, receipt.acceptedAt)
@@ -2152,7 +2154,6 @@ export class RecordService {
       }
 
       let effectivePending = pending
-      let refreshedSendAt = false
       const now = Date.now()
       const needsReceiptPrecheck = options?.allowRefreshStaleSendAt === true
         && effectivePending.excerpt?.kind !== 'forward'
@@ -2172,7 +2173,6 @@ export class RecordService {
             throw new ArkmePluginError('outbox-entry-not-found', '待重试内容不存在', false, 404)
           }
           effectivePending = synced.pending
-          refreshedSendAt = effectivePending.sendAtMillis !== pending.sendAtMillis
         }
       }
 
@@ -2187,8 +2187,9 @@ export class RecordService {
         )
       } catch (error) {
         // Forwarded excerpts must keep their immutable command receipt and send time.
+        // All other personal record sends reconcile 40001 rejections (e.g. ErrRecordStaleVersion
+        // after another device edited/deleted the record) against /records/receipt/get regardless of age.
         const canReconcile = effectivePending.excerpt?.kind !== 'forward'
-          && (Boolean(effectivePending.excerpt) || refreshedSendAt || effectivePending.sendAtMillis !== effectivePending.createdAtMillis)
         if (!canReconcile || !isRecordCreateRejection(error)) throw error
         let receipt: PersonalRecordWriteReceipt
         try {
@@ -2221,11 +2222,13 @@ export class RecordService {
         const synced = await this.syncPendingSendAt(session.userId, effectivePending, at)
         if (synced.kind === 'gone') {
           const detailStatus = numberValue(core.status) || 1
-          const detailActiveV1 = isAuthoritativeActiveV1Record(detailStatus, parsePositiveRecordInt(core.version))
+          const detailVersion = parsePositiveRecordInt(core.version)
+          const detailActiveV1 = isAuthoritativeActiveV1Record(detailStatus, detailVersion)
           return {
             recordUid: effectivePending.recordUid,
             status: detailStatus,
             sendAtMillis: at,
+            ...(detailVersion === undefined ? {} : { recordVersion: detailVersion }),
             ...(detailActiveV1 ? {} : { contentSuperseded: true as const }),
           }
         }

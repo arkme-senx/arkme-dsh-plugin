@@ -1162,14 +1162,14 @@ describe('RecordService', () => {
       receiptByUid.set(v2Uid, { ...receiptByUid.get(v2Uid)!, completion_status: 'completed' })
       receiptByUid.set(deletedPendingUid, { ...receiptByUid.get(deletedPendingUid)!, completion_status: 'completed' })
       requests.length = 0
-      await expect(service.retryPending(v2Uid)).resolves.toEqual({ recordUid: v2Uid, status: 1, sendAtMillis: baseTime, contentSuperseded: true })
-      await expect(service.retryPending(deletedPendingUid)).resolves.toEqual({ recordUid: deletedPendingUid, status: 2, sendAtMillis: baseTime, contentSuperseded: true })
+      await expect(service.retryPending(v2Uid)).resolves.toEqual({ recordUid: v2Uid, status: 1, sendAtMillis: baseTime, recordVersion: 2, contentSuperseded: true })
+      await expect(service.retryPending(deletedPendingUid)).resolves.toEqual({ recordUid: deletedPendingUid, status: 2, sendAtMillis: baseTime, recordVersion: 2, contentSuperseded: true })
       expect(requests).toEqual(['/api/v1/records/receipt/get', '/api/v1/records/receipt/get'])
       expect((await db.cachedSnapshot(42)).items.find(i => i.recordUid === v2Uid)).toBeUndefined()
       expect((await db.cachedSnapshot(42)).items.find(i => i.recordUid === deletedPendingUid)).toBeUndefined()
 
       // Active v1 completed record still promotes to synced cache with authoritative accepted_at.
-      await expect(service.retryPending(v1Uid)).resolves.toEqual({ recordUid: v1Uid, status: 1, sendAtMillis: baseTime })
+      await expect(service.retryPending(v1Uid)).resolves.toEqual({ recordUid: v1Uid, status: 1, sendAtMillis: baseTime, recordVersion: 1 })
       expect(await db.listPending(42)).toEqual([])
       expect((await db.cachedSnapshot(42)).items.find(i => i.recordUid === v1Uid))
         .toMatchObject({ status: 1, localState: 'synced', sendAtMillis: baseTime })
@@ -1346,8 +1346,8 @@ describe('RecordService', () => {
         { path: '/api/v1/records/receipt/get', uid: deletedPendingUid },
       ])
 
-      await expect(service.retryPending(replayReturnsV2Uid)).resolves.toEqual({ recordUid: replayReturnsV2Uid, status: 1, sendAtMillis: t0, contentSuperseded: true })
-      await expect(service.retryPending(replayReturnsDeletedUid)).resolves.toEqual({ recordUid: replayReturnsDeletedUid, status: 2, sendAtMillis: t0, contentSuperseded: true })
+      await expect(service.retryPending(replayReturnsV2Uid)).resolves.toEqual({ recordUid: replayReturnsV2Uid, status: 1, sendAtMillis: t0, recordVersion: 2, contentSuperseded: true })
+      await expect(service.retryPending(replayReturnsDeletedUid)).resolves.toEqual({ recordUid: replayReturnsDeletedUid, status: 2, sendAtMillis: t0, recordVersion: 2, contentSuperseded: true })
       expect(acknowledgeSpy).not.toHaveBeenCalled()
       const cached = (await db.cachedSnapshot(42)).items
       expect(cached.find(i => i.recordUid === replayReturnsV2Uid)).toBeUndefined()

@@ -3160,7 +3160,7 @@ export function ArkmeSurface({
   const applySupersededSend = useCallback((
     targetSourceKey: string,
     originalUid: string,
-    supersededResult: Pick<ArkmeSourceSendResult, 'itemUid' | 'status'>,
+    supersededResult: Pick<ArkmeSourceSendResult, 'itemUid' | 'status' | 'recordVersion'>,
     updateVisibleItems: boolean,
   ): boolean => {
     let mutated = false
@@ -4771,7 +4771,7 @@ export function ArkmeSurface({
       ...(nextAroundSequenceRange === undefined ? {} : { aroundSequenceRange: nextAroundSequenceRange }),
       items: cursor === undefined
         ? messageMerge.merge(sourceKey, authoritativeItems, Date.now(), cached?.items)
-        : mergeItems(cached?.items ?? [], authoritativeItems),
+        : messageMerge.filterSuperseded(sourceKey, mergeItems(cached?.items ?? [], authoritativeItems)),
       aiPolishNotices: cursor === undefined ? page.aiPolishNotices ?? [] : cached?.aiPolishNotices ?? [],
       hasMore: loadingNewerPage ? cached?.hasMore ?? false : page.hasMore,
       newerHasMore: loadingNewerPage ? page.hasMore : cursor === undefined ? false : cached?.newerHasMore ?? false,
@@ -4963,8 +4963,9 @@ export function ArkmeSurface({
     let warningText = ''
     const sourceKey = arkmeSourceIdentityKey(source)
     for (const task of fileTasks.tasks) {
-      if (task.result?.contentSuperseded && !notifiedSupersededTasks.current.has(task.taskRef)) {
-        notifiedSupersededTasks.current.add(task.taskRef)
+      const supersededKey = `${authenticatedAccountKey ?? ''}\0${task.taskRef}`
+      if (task.result?.contentSuperseded && !notifiedSupersededTasks.current.has(supersededKey)) {
+        notifiedSupersededTasks.current.add(supersededKey)
         if (notifiedSupersededTasks.current.size > 200) {
           const oldest = notifiedSupersededTasks.current.values().next().value as string | undefined
           if (oldest !== undefined) notifiedSupersededTasks.current.delete(oldest)
@@ -5006,7 +5007,7 @@ export function ArkmeSurface({
       task.content.textContent === serializeArkmeComposerDraft(current).text.trim() && JSON.stringify(task.fileRefs) === JSON.stringify(refs))) {
       arkmeComposerDraftStore.clear(composerDraftKey)
     }
-  }, [activeConversation, applySupersededSend, messageMerge, fileTasks.tasks, fileTasks.activeTaskKeys, source, sourceIsChat,
+  }, [activeConversation, applySupersededSend, authenticatedAccountKey, messageMerge, fileTasks.tasks, fileTasks.activeTaskKeys, source, sourceIsChat,
     authenticatedUserId, timelineRefreshScheduler, composerDraftKey])
 
   useEffect(() => {
@@ -5216,12 +5217,13 @@ export function ArkmeSurface({
           : undefined
         const rawPageItems = page.unified ? page.items : reconcileTimelinePage(cached?.items ?? [],
           delta, page.items, readStartDeltas)
-        const items = rawPageItems.flatMap(item => {
+        const rawItems = rawPageItems.flatMap(item => {
           if (item.timelineItemKey && removedKeys.has(item.timelineItemKey)) return []
           if (!syncChangesSnapshot?.size) return [item]
           const committed = projectCommittedChatMessage(item, syncChangesSnapshot)
           return committed ? [committed] : []
         })
+        const items = page.unified ? rawItems : messageMerge.filterSuperseded(conversationKey, rawItems)
         const locatedRecord = target.systemRef || target.contextRef
           ? undefined
           : findConversationRecord(items, target, item => item)
@@ -8256,13 +8258,13 @@ export function ArkmeSurface({
     }
   }, [fileAdmissionScope, fileTasks.tasks, items, hideSyncWindow, liveTextSends, visibleFileAdmissions])
 
-  const sendPlaceholdersRef = useRef(new Map<string, 'admission' | 'confirmed'>())
+  const sendPlaceholdersRef = useRef(new Map<string, 'admission' | 'confirmed' | 'attachment-recovery'>())
   const { canonicalDisplayItems, sendPlaceholders } = useMemo(() => {
     const remoteIds = new Set(items.map(item => item.itemUid))
     const hasSend = conversationSendIndex(items)
     const remoteItems = items.map(item => bindSentFileTaskLocals(item, fileTasks.tasks))
     const extensionItems = publicTimelineExtensionSends(extensionSendTasks).filter(task => !remoteIds.has(task.result?.recordUid ?? task.recordUid)).map(detailExtensionSendTimelineItem)
-    const sendPlaceholders = new Map<string, 'admission' | 'confirmed'>()
+    const sendPlaceholders = new Map<string, 'admission' | 'confirmed' | 'attachment-recovery'>()
     const taskItems = visibleFileTasks.flatMap(task => {
       const uid = task.result?.itemUid ?? task.recordUid
       if (hasSend(uid, task.relationUid)) return []
@@ -8296,11 +8298,36 @@ export function ArkmeSurface({
         // Sync projections are wire items and do not carry local photo presentation.
         return [committed === item ? item : bindSentFileTaskLocals(committed, fileTasks.tasks)]
       }) : displayItems
+    const projectedBase = source ? recordMutations.projectWindow(visible, source, selfSources) : visible
+    const hasProjectedSend = conversationSendIndex(projectedBase)
+    const supersededRecoveryItems: ArkmeTimelineItem[] = hideSyncWindow ? [] : visibleFileTasks.flatMap(task => {
+      if (!task.result?.contentSuperseded || task.state === 'sent'
+        || task.fileRefs.length === 0 || task.delivery !== 'progressive'
+        || !fileTaskShowsInlineStatus(task, undefined)) return []
+      const uid = task.result.itemUid ?? task.recordUid
+      if (hasProjectedSend(uid, task.relationUid)) return []
+      sendPlaceholders.set(uid, 'attachment-recovery')
+      return [{
+        itemUid: uid,
+        ...(task.relationUid ? { timelineOrderTie: task.relationUid } : {}),
+        title: '',
+        textContent: '',
+        textFormat: 'plain',
+        sendAtMillis: task.result.sendAtMillis ?? task.content.sendAtMillis ?? task.createdAtMillis,
+        senderName: '我',
+        isMe: true,
+        status: task.result.status,
+        displayKind: 0,
+      }]
+    })
     const previousPlaceholders = sendPlaceholdersRef.current
     const stablePlaceholders = previousPlaceholders.size === sendPlaceholders.size
       && [...sendPlaceholders.entries()].every(([key, value]) => previousPlaceholders.get(key) === value)
       ? previousPlaceholders : (sendPlaceholdersRef.current = sendPlaceholders)
-    return { canonicalDisplayItems: source ? recordMutations.projectWindow(visible, source, selfSources).sort(compareTimelineMessages) : visible, sendPlaceholders: stablePlaceholders }
+    const canonicalDisplayItems = supersededRecoveryItems.length
+      ? [...projectedBase, ...supersededRecoveryItems].sort(compareTimelineMessages)
+      : projectedBase.sort(compareTimelineMessages)
+    return { canonicalDisplayItems, sendPlaceholders: stablePlaceholders }
   }, [items, hideSyncWindow, syncChanges, visibleFileTasks, fileTasks.tasks, fileTasks.activeTaskKeys, fileAdmissionScope, liveTextSends, timelineMode, recordMutations, recordMutationSnapshot, source, selfSources, extensionSendTasks])
   const reeditItemsRef = useRef(new Set<ArkmeTimelineItem>())
   const { displayItems, reeditItems } = useMemo(() => {
@@ -10671,8 +10698,9 @@ export function ArkmeSurface({
                               : messageTimestamp}
                           </ArkmeConversationMessageBubble>
                           const messageFileTasks = timelineFileTasksByItem.get(item.itemUid)?.filter(task => matchesFileSendTask(item, task)) ?? []
+                          const statusOnlyPlaceholder = sendPlaceholder === 'admission' || sendPlaceholder === 'attachment-recovery'
                           const chatSendAccessory = sourceIsChat && source.accessKind !== 'team_delegation'
-                            && presentationIsMe && sendPlaceholder !== 'admission'
+                            && presentationIsMe && !statusOnlyPlaceholder
                           const pendingTask = chatSendAccessory ? messageFileTasks.find(task => task.result?.localState !== 'synced'
                             && (task.state === 'queued' || task.state === 'uploading' || task.state === 'sending'
                               || retryingFileTasks.has(task.taskRef))) : undefined
@@ -10686,7 +10714,7 @@ export function ArkmeSurface({
                           const hideReceipt = chatSendAccessory && messageFileTasks.some(task => task.state !== 'sent'
                             && task.result?.localState !== 'synced')
                           const fileSendStatus = messageFileTasks
-                            .filter(task => task.state !== 'sent' && fileTaskShowsInlineStatus(task, sendPlaceholder === 'admission' ? undefined : item.contentBlocks)
+                            .filter(task => task.state !== 'sent' && fileTaskShowsInlineStatus(task, statusOnlyPlaceholder ? undefined : item.contentBlocks)
                               && (task !== pendingTask || task.state === 'uploading' && task.fileRefs.length > 0))
                             .map(task => {
                               const working = retryingFileTasks.has(task.taskRef)
@@ -10710,12 +10738,12 @@ export function ArkmeSurface({
                                         event.stopPropagation()
                                         timelineActions.current.openFileRecoveryMenu(item, task, event.currentTarget)
                                       }}>
-                                      <WarningCircleIcon size={15} aria-hidden />{compact && sendPlaceholder !== 'admission' ? null : statusText}
+                                      <WarningCircleIcon size={15} aria-hidden />{compact && !statusOnlyPlaceholder ? null : statusText}
                                     </button>
                                   : <span>{statusText}</span>}
                               </ArkmeSendTaskStatus>
                             })
-                          if (sendPlaceholder === 'admission') return <div data-arkme-send-placeholder="admission">{fileSendStatus}</div>
+                          if (statusOnlyPlaceholder) return <div data-arkme-send-placeholder={sendPlaceholder}>{fileSendStatus}</div>
                           const sendFailure = selfWorkspace && messageFileTasks.length ? undefined : conversationMessageSendFailure(item)
                           const textSendStatus = sendFailure && <ArkmeSendTaskStatus label={tr('消息发送状态')} state={sendFailure.state} own={presentationIsMe}>
                             {sendFailure.state === 'uncertain' ? '发送结果待确认' : '发送失败'}：{sendFailure.message}

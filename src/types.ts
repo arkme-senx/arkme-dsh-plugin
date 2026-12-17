@@ -635,6 +635,8 @@ export interface ArkmeCreateTextResult {
   status: number
   /** Authoritative server send time confirmed for a personal Record send. */
   sendAtMillis?: number
+  /** Authoritative server record version confirmed for a personal Record send. */
+  recordVersion?: number
   /** True when the server record was already edited (v2+) or deleted/non-active. */
   contentSuperseded?: true
 }
@@ -782,6 +784,8 @@ export interface ArkmeConversationWriteResult {
   status: number
   /** Authoritative server send time confirmed for a personal Record send. */
   sendAtMillis?: number
+  /** Authoritative server record version confirmed for a personal Record send. */
+  recordVersion?: number
   /** True when the server record was already edited (v2+) or deleted/non-active. */
   contentSuperseded?: true
   localState: 'synced' | 'failed'
@@ -3208,6 +3212,8 @@ export interface ArkmeSourceSendResult {
   sequence?: number
   /** Authoritative server send time confirmed for a personal Record send. */
   sendAtMillis?: number
+  /** Authoritative server record version confirmed for a personal Record send. */
+  recordVersion?: number
   /** True when server record was already edited (v2+) or deleted, so local submitted content must not be rendered or retained as a placeholder. */
   contentSuperseded?: true
   localState: 'synced' | 'failed'
