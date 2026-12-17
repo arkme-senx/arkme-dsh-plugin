@@ -2419,10 +2419,6 @@ export function ArkmeSurface({
     newerCursor,
     newerHasMore: snapshotNewerHasMore,
   } = timelineView
-  const renderedTimelineSourceKeyRef = useRef(timelineStateKey)
-  useLayoutEffect(() => {
-    renderedTimelineSourceKeyRef.current = timelineStateKey
-  }, [timelineStateKey])
   const knownLatestSequence = Math.max(
     source?.latestSequence ?? 0,
     conversationReadSource?.latestSequence ?? 0,
@@ -2537,6 +2533,18 @@ export function ArkmeSurface({
   const [momentRelatedState, setMomentRelatedState] = useState<ArkmeRelatedQuickNotesLoadState>({ kind: 'idle' })
   const [momentRelatedDetailState, setMomentRelatedDetailState] = useState<ArkmeRelatedQuickNoteDetailState>({ kind: 'idle' })
   const [timelineLoadingKey, setTimelineLoadingKey] = useState('')
+  const renderedTimelineDomRef = useRef<{ sourceKey: string; hasRenderedTimeline: boolean }>({
+    sourceKey: timelineStateKey,
+    hasRenderedTimeline: timelineLoadingKey !== timelineStateKey
+      && (rawUnifiedWindow !== undefined || rawItems.length > 0),
+  })
+  useLayoutEffect(() => {
+    renderedTimelineDomRef.current = {
+      sourceKey: timelineStateKey,
+      hasRenderedTimeline: timelineLoadingKey !== timelineStateKey
+        && (rawUnifiedWindow !== undefined || rawItems.length > 0),
+    }
+  }, [timelineStateKey, timelineLoadingKey, rawUnifiedWindow, rawItems.length])
   const [timelineSkeletonKey, setTimelineSkeletonKey] = useState('')
   const [longArticleCreating, setLongArticleCreating] = useState(false)
   const [articlePickerScope, setArticlePickerScope] = useState<ArkmeComposerAsyncScope>()
@@ -4094,22 +4102,52 @@ export function ArkmeSurface({
     let deferredLocalEntry: (() => Promise<ArkmeTimelinePage>) | undefined
     let initialSavedViewport: import('./conversation-memory-cache.js').ArkmeConversationViewportSnapshot | undefined
     const followLatest = intent === 'refresh' || intent === 'background' || intent === 'tail'
-    const liveConversationBody = () => (
-      bodyRef.current !== null && renderedTimelineSourceKeyRef.current === sourceKey
-        ? bodyRef.current
-        : null
-    )
-    const localSliceRestoreViewport = (snapshotMode: 'latest' | 'around' | undefined) => {
+    const liveConversationBody = (baseSnapshot?: ArkmeConversationTimelineSnapshot) => {
+      const body = bodyRef.current
+      if (body === null || body.clientHeight <= 0) return null
+      const rendered = renderedTimelineDomRef.current
+      if (rendered.sourceKey !== sourceKey || !rendered.hasRenderedTimeline) return null
+      if (pendingViewportRestoreRef.current?.sourceKey === sourceKey) return null
+      if ((baseSnapshot?.unified?.events.length ?? 0) > 0
+        && body.querySelectorAll('[data-arkme-conversation-row]').length === 0) {
+        return null
+      }
+      return body
+    }
+    const savedFallbackViewport = (baseSnapshot?: ArkmeConversationTimelineSnapshot) => {
+      const pending = pendingViewportRestoreRef.current?.sourceKey === sourceKey
+        ? pendingViewportRestoreRef.current.viewport
+        : undefined
+      if (pending !== undefined) return pending
+      const stored = conversationCacheRef.current.getViewport(sourceKey)
+      const rendered = renderedTimelineDomRef.current
+      if (rendered.sourceKey !== sourceKey || !rendered.hasRenderedTimeline) {
+        return initialSavedViewport ?? stored
+      }
+      const body = bodyRef.current
+      const unmountedRows = body !== null && body.clientHeight > 0
+        && (baseSnapshot?.unified?.events.length ?? 0) > 0
+        && body.querySelectorAll('[data-arkme-conversation-row]').length === 0
+      if (unmountedRows) {
+        return stored?.anchorId !== undefined ? stored : initialSavedViewport ?? stored
+      }
+      return stored ?? initialSavedViewport
+    }
+    const localSliceRestoreViewport = (baseSnapshot: ArkmeConversationTimelineSnapshot | undefined) => {
       if (intent === 'return-to-latest') return { scrollTop: 0, stickToBottom: true }
       if (!hadCachedTimeline && !restoredLocalTimeline) return initialSavedViewport
-      const body = liveConversationBody()
-      if (body === null) return conversationCacheRef.current.getViewport(sourceKey) ?? initialSavedViewport
-      const viewportMode = intent === 'history' || intent === 'newer-refresh' || direction === 'newer' || snapshotMode === 'around'
+      const body = liveConversationBody(baseSnapshot)
+      if (body === null) return savedFallbackViewport(baseSnapshot)
+      const viewportMode = intent === 'history' || intent === 'newer-refresh' || direction === 'newer' || baseSnapshot?.mode === 'around'
         ? 'history'
         : followLatest
           ? 'latest-anchor'
           : undefined
-      return arkmeConversationViewport(body, viewportMode)
+      const captured = arkmeConversationViewport(body, viewportMode)
+      if (!captured.stickToBottom && captured.anchorId === undefined && (baseSnapshot?.unified?.events.length ?? 0) > 0) {
+        return savedFallbackViewport(baseSnapshot)
+      }
+      return captured
     }
     const resolveTimelineCommitState = (
       candidateUnified: ArkmeUnifiedTimelineWindow,
@@ -4171,8 +4209,8 @@ export function ArkmeSurface({
         }).mode
         : fallbackNextMode
       return resolveRestorableViewportForEvents(
-        liveConversationBody(),
-        localSliceRestoreViewport(baseSnapshot?.mode),
+        liveConversationBody(baseSnapshot),
+        localSliceRestoreViewport(baseSnapshot),
         candidateUnified ? candidateUnified.events : events,
         { nextMode, nextWindow: candidateUnified ?? nextWindow, previousEvents: baseSnapshot?.unified?.events },
       ).ok
@@ -4399,7 +4437,7 @@ export function ArkmeSurface({
             && bodyRef.current !== null && arkmeConversationViewport(bodyRef.current).stickToBottom
             && arkmeUi.getSnapshot().conversationTarget === undefined,
             () => {
-              const reading = localSliceRestoreViewport(refreshWindow?.mode)
+              const reading = localSliceRestoreViewport(refreshWindow)
               return reading?.stickToBottom === false ? reading.anchorId : undefined
             },
             (events, nextMode, nextWindow, candidatePage) => canRestoreLocalSliceCandidate(
@@ -4423,7 +4461,7 @@ export function ArkmeSurface({
             recoveryCursor => readTimelinePage(recoveryCursor, 'cloud'),
             error => error instanceof ArkmeClientError && error.body.code === 'arkme-code-2001',
             () => {
-              const reading = localSliceRestoreViewport(localOlderSnapshot?.mode)
+              const reading = localSliceRestoreViewport(localOlderSnapshot)
               return reading?.stickToBottom === false ? reading.anchorId : undefined
             },
             (events, nextMode, nextWindow, candidatePage) => canRestoreLocalSliceCandidate(
@@ -4725,10 +4763,10 @@ export function ArkmeSurface({
         || (!rebuilt && cached?.unified?.windowTokens.length === 0 && (direction === 'refresh' || direction === 'initial' || intent === 'newer-refresh'))
       )
       let restoreViewport = shouldRestoreViewport && !usesRebuiltViewport
-        ? (localWindowReplacement ? localSliceRestoreViewport(cached?.mode) : captureDefaultViewport())
+        ? (localWindowReplacement ? localSliceRestoreViewport(cached) : captureDefaultViewport())
         : undefined
       if (localWindowReplacement && shouldRestoreViewport && intent !== 'return-to-latest') {
-        const resolved = resolveRestorableViewportForEvents(liveConversationBody(), restoreViewport, unified.events, {
+        const resolved = resolveRestorableViewportForEvents(liveConversationBody(cached), restoreViewport, unified.events, {
           nextMode: mode,
           nextWindow: unified,
           previousEvents: cached?.unified?.events,

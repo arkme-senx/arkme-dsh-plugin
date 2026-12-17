@@ -780,6 +780,61 @@ describe('local-only window recovery for non-message anchors and cacheOnly older
       () => 'message:m-2',
     )).rejects.toThrow('阅读位置已变化，已保留当前窗口')
     expect(read2001ThenUnrestorable).toHaveBeenCalledTimes(2)
+
+    // 4. R3-001: unrestorable 200 -> 2001 -> timeout must still verify conversation access before propagating timeout.
+    const timeoutErr = new ArkmeClientError({ ok: false, code: 'arkme-timeout', message: 'timeout', retryable: true })
+    for (const outcome of ['revoked', 'accessible'] as const) {
+      const readRefreshTimeout = vi.fn(async (cursor: ArkmeTimelineCursor) => {
+        if (cursor.unified?.mode === 'initial') {
+          expect(cursor.unified.accessProbe).toBe(true)
+          if (outcome === 'revoked') throw missing
+          return page(window([]))
+        }
+        const attempt = readRefreshTimeout.mock.calls.length
+        if (attempt === 1) return unrestorablePage
+        if (attempt === 2) throw missing
+        throw timeoutErr
+      })
+      const refreshResult = await refreshUnifiedTimelineWindow(
+        localSlice,
+        readRefreshTimeout,
+        signal(),
+        false,
+        () => 'message:m-2',
+      ).catch(e => e)
+      expect(readRefreshTimeout.mock.calls.map(([c]) => ({ mode: c.unified?.mode, accessProbe: c.unified?.accessProbe }))).toEqual([
+        { mode: 'around', accessProbe: undefined },
+        { mode: 'around', accessProbe: undefined },
+        { mode: 'around', accessProbe: undefined },
+        { mode: 'initial', accessProbe: true },
+      ])
+      expect(refreshResult).toBe(outcome === 'revoked' ? missing : timeoutErr)
+
+      const readOlderTimeout = vi.fn(async (cursor: ArkmeTimelineCursor) => {
+        if (cursor.unified?.mode === 'initial') {
+          expect(cursor.unified.accessProbe).toBe(true)
+          if (outcome === 'revoked') throw missing
+          return page(window([]))
+        }
+        const attempt = readOlderTimeout.mock.calls.length
+        if (attempt === 1) return unrestorablePage
+        if (attempt === 2) throw missing
+        throw timeoutErr
+      })
+      const olderResult = await recoverLocalOnlyOlderWindow(
+        localSlice,
+        readOlderTimeout,
+        err => err === missing,
+        () => 'message:m-3',
+      ).catch(e => e)
+      expect(readOlderTimeout.mock.calls.map(([c]) => ({ mode: c.unified?.mode, accessProbe: c.unified?.accessProbe }))).toEqual([
+        { mode: 'around', accessProbe: undefined },
+        { mode: 'around', accessProbe: undefined },
+        { mode: 'around', accessProbe: undefined },
+        { mode: 'initial', accessProbe: true },
+      ])
+      expect(olderResult).toBe(outcome === 'revoked' ? missing : timeoutErr)
+    }
   })
 
   it('invokes canRestoreViewport even when readingAnchor returns undefined and forwards candidatePage for commit-mode parity (R2-002)', async () => {

@@ -293,6 +293,7 @@ async function recoverAroundCandidates(options: {
   } = options
   let unresolvedMissingAnchor = false
   let sawUnrestorablePage = false
+  let candidateFailure: unknown
   for (const candidate of candidates) {
     signal?.throwIfAborted()
     let candidatePage: ArkmeTimelinePage
@@ -300,9 +301,17 @@ async function recoverAroundCandidates(options: {
       candidatePage = await read({ unified: candidate.query })
     } catch (error) {
       signal?.throwIfAborted()
-      if (!isMissingAnchorError(error)) throw error
-      unresolvedMissingAnchor = true
-      continue
+      if (isMissingAnchorError(error)) {
+        unresolvedMissingAnchor = true
+        continue
+      }
+      if (!unresolvedMissingAnchor
+        || isTimelineAccessProbeError(error)
+        || (error instanceof Error && error.name === 'AbortError')) {
+        throw error
+      }
+      candidateFailure = error
+      break
     }
     signal?.throwIfAborted()
     unresolvedMissingAnchor = false
@@ -345,6 +354,9 @@ async function recoverAroundCandidates(options: {
       () => read({ unified: { mode: 'initial', accessProbe: true } }),
       signal,
     )
+  }
+  if (candidateFailure !== undefined) {
+    throw candidateFailure
   }
   if (sawUnrestorablePage) {
     throw new Error('阅读位置已变化，已保留当前窗口')

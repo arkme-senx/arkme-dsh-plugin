@@ -278,7 +278,9 @@ export class UnifiedChatTimelineService {
       AbortSignal.any([shared, AbortSignal.timeout(Math.min(this.runtime.config.requestTimeoutMs ?? 30000, 30000))]), background, firstPaint, deferBotProfiles)
     // SQLite has its own bounded Worker admission and epoch/commit fences. It must
     // never wait behind an unrelated conversation's network/recovery deadline.
-    return !query.cacheOnly && this.runtime.runCompositeOwnerRead
+    // Access probes also bypass composite coalescing so an in-flight pre-revocation
+    // read can never satisfy a post-2001 authorization check.
+    return !query.cacheOnly && !query.accessProbe && this.runtime.runCompositeOwnerRead
       ? await this.runtime.runCompositeOwnerRead('chat.timeline.window', { sourceRef, query, ...(firstPaint ? { firstPaint } : {}), ...(deferBotProfiles ? { deferBotProfiles } : {}) }, operation, signal,
         background || query.mode === 'refresh' ? 'background-read' : 'interactive-read')
       : await operation(signal ?? new AbortController().signal)
@@ -516,19 +518,35 @@ export class UnifiedChatTimelineService {
       ...(mode === 'around' && pageQuery.contextRef ? { anchor_source: 'offline_context', anchor_id: await this.offlineContexts?.timelineAnchor(pageQuery.contextRef, source.ownerRef) } : {}),
       ...(mode === 'around' && pageQuery.messageRef ? await this.offlineContexts?.messageAnchor(pageQuery.messageRef, source.ownerRef) : {}),
       ...(mode === 'around' && !pageQuery.systemRef && !pageQuery.contextRef && !pageQuery.messageRef ? { record_uid: pageQuery.itemUid, record_owner_user_id: recordOwnerId(pageQuery.recordOwnerUserId) } : {}) }
-    const post = () => measureConversationReadPhase('upstream', () => this.runtime.authenticatedChatPost(route(protocol),
-      protocol === 3 && !source.groupDelegation ? { ...body, recall_policy_cards: true } : body, session, signal, {
-      ...(source.groupDelegation ? { chatAccessRef: source.groupDelegation.accessRef } : {}),
-      ...(protocol === 3 ? { extraHeaders: { 'X-Jotmo-Team-Membership-Version': '2' } } : {}),
-      chatMessageActionsV2: true,
-      lane: background || mode === 'refresh' ? 'background-read' : 'interactive-read',
-      key: `unified-timeline:v${protocol}:${JSON.stringify(body)}`, cancelWhenUnobserved: true,
-    }))
+    const post = () => pageQuery.accessProbe
+      // Verify personal membership / team delegation via members/page (limit=1) with no
+      // coordinator coalescing and no world-subscription MarkRead side effects.
+      ? measureConversationReadPhase('upstream', () => this.runtime.authenticatedChatPost(
+        '/api/v1/chats/members/page',
+        { chat_session_uid: source.ownerRef, after_user_id: 0, limit: 1, active_only: true },
+        session,
+        signal,
+        {
+          ...(source.groupDelegation ? { chatAccessRef: source.groupDelegation.accessRef } : {}),
+          lane: background ? 'background-read' : 'interactive-read',
+          bypassCache: true,
+          bypassInFlight: true,
+          cancelWhenUnobserved: true,
+        },
+      ))
+      : measureConversationReadPhase('upstream', () => this.runtime.authenticatedChatPost(route(protocol),
+        protocol === 3 && !source.groupDelegation ? { ...body, recall_policy_cards: true } : body, session, signal, {
+        ...(source.groupDelegation ? { chatAccessRef: source.groupDelegation.accessRef } : {}),
+        ...(protocol === 3 ? { extraHeaders: { 'X-Jotmo-Team-Membership-Version': '2' } } : {}),
+        chatMessageActionsV2: true,
+        lane: background || mode === 'refresh' ? 'background-read' : 'interactive-read',
+        key: `unified-timeline:v${protocol}:${JSON.stringify(body)}`, cancelWhenUnobserved: true,
+      }))
     let raw: unknown
     try {
       try { raw = await post() }
       catch (error) {
-        if (source.groupDelegation || protocols.size || !['initial', 'around'].includes(mode) || !isBackendRouteUnavailable(error)) throw error
+        if (pageQuery.accessProbe || source.groupDelegation || protocols.size || !['initial', 'around'].includes(mode) || !isBackendRouteUnavailable(error)) throw error
         protocol = 2
         raw = await post()
       }
@@ -581,9 +599,16 @@ export class UnifiedChatTimelineService {
       }
       throw error
     }
-    const seal = (value: string, purpose: string) => codec.seal(JSON.stringify(windowGeneration ? ['wire', protocol, value, windowGeneration] : ['wire', protocol, value]), purpose)
-    const { data, sources, events } = parseUnifiedTimelineResponse(raw, source.ownerRef, protocol)
     if (pageQuery.accessProbe) {
+      const data = objectValue(raw)
+      const validSelfRole = data.self_role === 1 || data.self_role === 2 || data.self_role === 3
+        || data.self_role === 'owner' || data.self_role === 'admin' || data.self_role === 'member' || data.self_role === 'participant'
+      const validAccess = source.groupDelegation
+        ? data.access_kind === 'team_delegation' && data.self_role == null
+        : validSelfRole && (data.access_kind === undefined || data.access_kind === 'personal_membership')
+      if (stringValue(data.chat_session_uid) !== source.ownerRef || !Array.isArray(data.items) || typeof data.has_more !== 'boolean' || !validAccess) {
+        throw invalid()
+      }
       signal?.throwIfAborted()
       if (this.disposed || this.epoch !== epoch || (await this.runtime.requireSession()).userId !== session.userId) {
         throw new ArkmePluginError('chat-timeline-stale', '账号或会话状态已变化', false, 409)
@@ -594,7 +619,7 @@ export class UnifiedChatTimelineService {
         unified: {
           protocolVersion: 2,
           events: [],
-          sources,
+          sources: [],
           complete: false,
           windowTokens: [],
           olderHasMore: false,
@@ -604,6 +629,8 @@ export class UnifiedChatTimelineService {
         hasMore: false,
       }
     }
+    const seal = (value: string, purpose: string) => codec.seal(JSON.stringify(windowGeneration ? ['wire', protocol, value, windowGeneration] : ['wire', protocol, value]), purpose)
+    const { data, sources, events } = parseUnifiedTimelineResponse(raw, source.ownerRef, protocol)
     // Only missing/protected and recall are access verdicts; incomplete reads cannot replace a committed window.
     if (events.some(event => {
       if (event.source === 'messages' && event.kind === 'message_recalled') return false

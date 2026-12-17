@@ -750,4 +750,230 @@ describe('Local-only slice window recovery R1-001/R1-003 end-to-end integration'
     expect(aroundAttempts).toBe(2)
     expect(renderedText(renderer!.toJSON())).toContain('补齐更早消息0')
   })
+
+  it('probes access and clears cache when candidate 1 is unrestorable, candidate 2 returns 2001, and candidate 3 times out (R3-001)', async () => {
+    const timeoutGroup: ArkmeSourceItem = {
+      ...group,
+      sourceRef: 'source-group-r3-timeout',
+      sourceKey: 'chat:group-r3-timeout',
+    }
+    arkmeChatDirectory.publish([timeoutGroup])
+    arkmeUi.selectSource(timeoutGroup)
+
+    const localSlice = makeLocalOnlySlice(timeoutGroup, [
+      makeMessage(1, '超时撤权消息1'),
+      makeMessage(2, '超时撤权消息2'),
+      makeMessage(3, '超时撤权消息3'),
+    ])
+    let servedInitialLocal = false
+    let aroundAttempt = 0
+    let probed = false
+
+    state.callArkme.mockImplementation(async (operation: string, params?: { cursor?: ArkmeTimelineCursor }) => {
+      if (operation === 'user.profile' || operation === 'user.profile.refresh') return { profile: null, cachedAtMillis: 1, revision: 1 }
+      if (operation === 'files.send.tasks') return []
+      if (operation === 'source.interwoven-moments') return { state: 'disabled', moments: [], preparedAtMillis: 1 }
+      if (operation === 'source.members') return { source: timeoutGroup, items: [], total: 0, activeCount: 0 }
+      if (operation === 'source.timeline') {
+        const u = params?.cursor?.unified
+        if (u?.mode === 'initial' && u.cacheOnly === true) {
+          servedInitialLocal = true
+          return localSlice
+        }
+        if (u === undefined && servedInitialLocal) {
+          throw clientError('arkme-network-error', 'offline', false)
+        }
+        if (u?.mode === 'older' && u.cacheOnly === true) {
+          throw clientError('chat-timeline-cache-miss', '没有已确认的本地时间线')
+        }
+        if (u?.mode === 'around') {
+          aroundAttempt += 1
+          if (aroundAttempt === 1) {
+            const miss = makeMessage(99, '不匹配候选1')
+            return {
+              source: timeoutGroup,
+              items: [miss.item],
+              hasMore: false,
+              unified: {
+                events: [miss],
+                windowTokens: ['tok-miss-r3'],
+                olderHasMore: false,
+                newerHasMore: true,
+                complete: true,
+                sources: CHAT_TIMELINE_SOURCES.map(src => ({ source: src, status: 'ready', itemCount: src === 'messages' ? 1 : 0 })),
+              },
+            }
+          }
+          if (aroundAttempt === 2) throw clientError('arkme-code-2001', 'revoked mid-loop')
+          throw clientError('arkme-timeout', 'timeout on candidate 3', false)
+        }
+        if (u?.mode === 'initial' && u.accessProbe === true) {
+          probed = true
+          throw clientError('arkme-code-2001', '无权限访问该会话')
+        }
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    const body = createBodyMock(300, 1600, 400)
+    body.querySelectorAll = () => [
+      { dataset: { arkmeConversationRow: 'message:ev-msg-3' }, getBoundingClientRect: () => ({ top: 100, bottom: 160 }) },
+    ]
+
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+        createNodeMock: element => element.props.className === 'arkme-conversation-body'
+          ? body
+          : element.props.style?.width === '100%' && element.props.style?.height === 1
+            ? { getBoundingClientRect: () => ({ top: 0, bottom: 1 }) }
+            : null,
+      })
+      await new Promise(resolve => setTimeout(resolve, 60))
+    })
+    expect(renderedText(renderer!.toJSON())).toContain('超时撤权消息3')
+
+    await act(async () => {
+      olderObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
+      await new Promise(resolve => setTimeout(resolve, 80))
+    })
+
+    expect(aroundAttempt).toBe(3)
+    expect(probed).toBe(true)
+    expect(renderedText(renderer!.toJSON())).not.toContain('超时撤权消息3')
+  })
+
+  it('uses saved history anchor instead of empty cold-start container when SQLite returns a sparse local slice before DOM rows commit (R3-003)', async () => {
+    const coldGroup: ArkmeSourceItem = {
+      ...group,
+      sourceRef: 'source-group-cold-anchor-r3',
+      sourceKey: 'chat:group-cold-anchor-r3',
+      latestSequence: 30,
+      readSequence: 30,
+    }
+    arkmeChatDirectory.publish([coldGroup])
+    arkmeUi.selectSource(coldGroup)
+
+    // 10-message local slice: midpoint candidates would be rec-6/rec-7/rec-5, NOT the saved anchor rec-10.
+    const events = Array.from({ length: 10 }, (_, idx) => makeMessage(idx + 1, `冷启切片消息${idx + 1}`))
+    const savedMsg = events[9]!
+    const remoteExtra = makeMessage(11, '线上恢复成功消息11')
+    const localSlice: ArkmeTimelinePage = {
+      ...makeLocalOnlySlice(coldGroup, events),
+      unified: {
+        ...makeLocalOnlySlice(coldGroup, events).unified!,
+        newerHasMore: true,
+      },
+    }
+    const requestedAroundUids: string[] = []
+
+    // Empty DOM container while cold-start loading placeholder is mounted (0 rendered rows yet).
+    const body = createBodyMock(0, 400, 400)
+    const mountedRows: unknown[] = []
+    let mountedRowCountAtFirstAround = -1
+    body.querySelectorAll = () => mountedRows
+    body.querySelector = (selector: string) => {
+      if (selector.includes('message:ev-msg-10') && mountedRows.length > 0) return mountedRows[0] as never
+      return null
+    }
+    const mountRenderedRows = () => {
+      body.scrollHeight = 1600
+      mountedRows.splice(0, mountedRows.length, {
+        dataset: { arkmeConversationRow: 'message:ev-msg-10', arkmeMessageItemUid: 'rec-10', arkmeMessageOwnerId: '7' },
+        getBoundingClientRect: () => ({ top: 100 + 340 - body.scrollTop, bottom: 100 + 390 - body.scrollTop, height: 50 }),
+      })
+    }
+
+    state.callArkme.mockImplementation(async (operation: string, params?: { cursor?: ArkmeTimelineCursor }) => {
+      if (operation === 'user.profile' || operation === 'user.profile.refresh') return { profile: null, cachedAtMillis: 1, revision: 1 }
+      if (operation === 'files.send.tasks') return []
+      if (operation === 'source.interwoven-moments') return { state: 'disabled', moments: [], preparedAtMillis: 1 }
+      if (operation === 'source.members') return { source: coldGroup, items: [], total: 0, activeCount: 0 }
+      if (operation === 'conversation.viewport.read') {
+        return [
+          [
+            coldGroup.sourceKey,
+            {
+              scrollTop: 900,
+              stickToBottom: false,
+              anchorId: 'message:ev-msg-10',
+              anchorOffset: 40,
+            },
+          ],
+        ]
+      }
+      if (operation === 'conversation.viewport.write') return { ok: true }
+      if (operation === 'source.timeline') {
+        const u = params?.cursor?.unified
+        if (u?.mode === 'initial' && u.cacheOnly === true) {
+          return localSlice
+        }
+        if (u?.mode === 'around') {
+          if (mountedRowCountAtFirstAround === -1) mountedRowCountAtFirstAround = mountedRows.length
+          requestedAroundUids.push(String(u.itemUid ?? ''))
+          if (u.itemUid === 'rec-10') {
+            return {
+              source: coldGroup,
+              items: [savedMsg.item, remoteExtra.item],
+              hasMore: false,
+              unified: {
+                events: [savedMsg, remoteExtra],
+                windowTokens: ['tok-cold-anchor-10'],
+                olderHasMore: true,
+                olderCursor: 'older-10',
+                newerHasMore: true,
+                newerCursor: 'newer-10',
+                complete: true,
+                sources: CHAT_TIMELINE_SOURCES.map(src => ({ source: src, status: 'ready', itemCount: src === 'messages' ? 2 : 0 })),
+              },
+            }
+          }
+          // If midpoint candidates were mistakenly chosen, return a disjoint window that fails recovery.
+          const wrong = makeMessage(99, '错误中点候选')
+          return {
+            source: coldGroup,
+            items: [wrong.item],
+            hasMore: false,
+            unified: {
+              events: [wrong],
+              windowTokens: ['tok-wrong-mid'],
+              olderHasMore: true,
+              olderCursor: 'older-mid',
+              newerHasMore: true,
+              newerCursor: 'newer-mid',
+              complete: true,
+              sources: CHAT_TIMELINE_SOURCES.map(src => ({ source: src, status: 'ready', itemCount: src === 'messages' ? 1 : 0 })),
+            },
+          }
+        }
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+        unstable_isConcurrent: true,
+        createNodeMock: element => {
+          if (element.props.className === 'arkme-conversation-body') return body
+          if (element.props.className === 'arkme-conversation-records') {
+            mountRenderedRows()
+            return {}
+          }
+          if (element.props.style?.width === '100%' && element.props.style?.height === 1) {
+            return { getBoundingClientRect: () => ({ top: 0, bottom: 1 }) }
+          }
+          return null
+        },
+      } as Parameters<typeof create>[1])
+      await new Promise(resolve => setTimeout(resolve, 80))
+    })
+
+    // First around request MUST fire while DOM rows are not yet committed (0 rows),
+    // target saved anchor rec-10 (NOT midpoint rec-6), commit cleanly, and restore
+    // the exact saved pixel offset (content top 340 - anchorOffset 40 => scrollTop 300).
+    expect(mountedRowCountAtFirstAround).toBe(0)
+    expect(requestedAroundUids[0]).toBe('rec-10')
+    expect(body.scrollTop).toBe(300)
+    expect(renderedText(renderer!.toJSON())).toContain('线上恢复成功消息11')
+    expect(renderedText(renderer!.toJSON())).not.toContain('错误中点候选')
+  })
 })
