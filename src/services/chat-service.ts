@@ -138,7 +138,9 @@ import { ProfileService } from './profile-service.js'
 import { ArkmePrivacyVisibilityService, arkmePrivacyLockedRecord, arkmePrivacyLockedTopic } from './privacy-visibility.js'
 import {
   arkmeRecordCaptureContextPayload,
+  isAuthoritativeActiveV1Record,
   isRecordCreateRejection,
+  parsePositiveRecordInt,
   readPersonalRecordWriteReceipt,
   RecordService,
   STALE_PERSONAL_SEND_AT_MS,
@@ -6045,10 +6047,11 @@ nextPublic = next
         const finishPersonalRecord = async (
           confirmedRecordUid: string,
           status: number,
+          version: number | undefined,
           confirmedSendAt: number,
-          syncTags: boolean,
         ) => {
-          if (syncTags) {
+          const activeV1 = isAuthoritativeActiveV1Record(status, version)
+          if (activeV1) {
             await this.record.syncCreatedRecordTags?.(
               confirmedRecordUid,
               textContent,
@@ -6058,13 +6061,17 @@ nextPublic = next
             )
           }
           await this.realtime.invalidateRecordProjection({ contentOnly: true })
-          return await this.withConfirmedSendReferences({
+          const baseResult: ArkmeSourceSendResult = {
             sourceRef,
             itemUid: confirmedRecordUid,
             status,
             sendAtMillis: confirmedSendAt,
             localState: 'synced',
-          }, session, {
+          }
+          if (!activeV1) {
+            return baseResult
+          }
+          return await this.withConfirmedSendReferences(baseResult, session, {
             sourceKind: 'record',
             sourceOwnerRef: source.ownerRef,
             recordUid,
@@ -6082,11 +6089,11 @@ nextPublic = next
             return await finishPersonalRecord(
               recordUid,
               receipt.recordStatus,
+              receipt.currentVersion,
               receipt.acceptedAt,
-              receipt.currentVersion === 1 && receipt.recordStatus === 1,
             )
           }
-          if (receipt.currentVersion !== 1 || receipt.recordStatus !== 1) {
+          if (!isAuthoritativeActiveV1Record(receipt.recordStatus, receipt.currentVersion)) {
             // Record was edited or deleted while completion is still pending; do not replay v1 create.
             throw new ArkmePluginError('record-send-completion-pending', '记录已受理，服务端正在补齐同步，请稍后重试', true, 409, { writeOutcomeUnknown: true })
           }
@@ -6112,11 +6119,11 @@ nextPublic = next
                 return await finishPersonalRecord(
                   recordUid,
                   refreshedReceipt.recordStatus,
+                  refreshedReceipt.currentVersion,
                   refreshedReceipt.acceptedAt,
-                  refreshedReceipt.currentVersion === 1 && refreshedReceipt.recordStatus === 1,
                 )
               }
-              if (refreshedReceipt.currentVersion !== 1 || refreshedReceipt.recordStatus !== 1) {
+              if (!isAuthoritativeActiveV1Record(refreshedReceipt.recordStatus, refreshedReceipt.currentVersion)) {
                 throw new ArkmePluginError('record-send-completion-pending', '记录已受理，服务端正在补齐同步，请稍后重试', true, 409, { writeOutcomeUnknown: true })
               }
             }
@@ -6125,8 +6132,8 @@ nextPublic = next
           return await finishPersonalRecord(
             stringValue(replayed.record_uid).trim() || recordUid,
             numberValue(replayed.status) || receipt.recordStatus,
-            receipt.acceptedAt,
-            true,
+            parsePositiveRecordInt(replayed.version),
+            parsePositiveRecordInt(replayed.send_at) ?? receipt.acceptedAt,
           )
         }
         if (
@@ -6153,8 +6160,8 @@ nextPublic = next
           return await finishPersonalRecord(
             stringValue(result.record_uid).trim() || recordUid,
             numberValue(result.status),
-            sendAtMillis,
-            true,
+            parsePositiveRecordInt(result.version),
+            parsePositiveRecordInt(result.send_at) ?? sendAtMillis,
           )
         } catch (error) {
           if (options.refreshStalePersonalSendAt !== true || !isRecordCreateRejection(error)) throw error

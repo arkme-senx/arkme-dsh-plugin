@@ -1265,6 +1265,101 @@ describe('RecordService', () => {
     }
   })
 
+  it('pre-checks receipt within 5m after a prior refresh without issuing stale v1 create (R3-002), and discards stale v0 cache when create replay returns v2+/deleted (R3-003)', async () => {
+    vi.useFakeTimers()
+    const directory = await mkdtemp(join(tmpdir(), 'arkme-r3-precheck-and-v2-ack-'))
+    let db: ArkmeLocalDatabase | undefined
+    try {
+      const t0 = 1_700_000_000_000
+      const t6 = t0 + 6 * 60 * 1000
+      const t7 = t0 + 7 * 60 * 1000
+      const sessions: ArkmeSessionStore = {
+        async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+        async write() {}, async delete() {},
+      }
+      const v2PendingUid = '77777777-7777-4777-8777-777777777771'
+      const deletedPendingUid = '77777777-7777-4777-8777-777777777772'
+      const replayReturnsV2Uid = '77777777-7777-4777-8777-777777777773'
+      const replayReturnsDeletedUid = '77777777-7777-4777-8777-777777777774'
+
+      db = new ArkmeLocalDatabase(directory, new ArkmeStateStore(directory))
+      const acknowledgeSpy = vi.spyOn(db.selfFeed, 'acknowledge')
+      // R3-002: entries already refreshed at minute 6 (sendAtMillis=t6, createdAtMillis=t0), retried 1m later at t7.
+      await db.putPending(42, {
+        recordUid: v2PendingUid, textContent: 'old v1 text', createdAtMillis: t0, sendAtMillis: t6, attempts: 2,
+      })
+      await db.putPending(42, {
+        recordUid: deletedPendingUid, textContent: 'old deleted text', createdAtMillis: t0, sendAtMillis: t6, attempts: 2,
+      })
+      // R3-003: active v1 pending entries whose replay returns v2 active / deleted from server readback.
+      await db.putPending(42, {
+        recordUid: replayReturnsV2Uid, textContent: 'stale pre-edit body', createdAtMillis: t0, sendAtMillis: t0, attempts: 1,
+      })
+      await db.putPending(42, {
+        recordUid: replayReturnsDeletedUid, textContent: 'stale pre-delete body', createdAtMillis: t0, sendAtMillis: t0, attempts: 1,
+      })
+
+      const requests: Array<{ path: string; uid: string }> = []
+      const fetchImpl = vi.fn(async (input, init) => {
+        const path = new URL(String(input)).pathname
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        const uid = String(body.record_uid)
+        requests.push({ path, uid })
+        if (path === '/api/v1/records/receipt/get') {
+          if (uid === v2PendingUid) {
+            return new Response(JSON.stringify({
+              code: 0,
+              data: { record_uid: uid, revision_uid: '', accepted: true, accepted_version: 1, accepted_at: t6, record_exists: true, record_status: 1, current_version: 2, completion_status: 'pending' },
+            }), { status: 200 })
+          }
+          if (uid === deletedPendingUid) {
+            return new Response(JSON.stringify({
+              code: 0,
+              data: { record_uid: uid, revision_uid: '', accepted: true, accepted_version: 1, accepted_at: t6, record_exists: true, record_status: 2, current_version: 2, completion_status: 'pending' },
+            }), { status: 200 })
+          }
+          return new Response(JSON.stringify({
+            code: 0,
+            data: { record_uid: uid, revision_uid: '', accepted: true, accepted_version: 1, accepted_at: t0, record_exists: true, record_status: 1, current_version: 1, completion_status: 'pending' },
+          }), { status: 200 })
+        }
+        if (path === '/api/v1/records/create') {
+          if (uid === replayReturnsV2Uid) {
+            return new Response(JSON.stringify({ code: 0, data: { record_uid: uid, status: 1, version: 2, send_at: t0 } }), { status: 200 })
+          }
+          if (uid === replayReturnsDeletedUid) {
+            return new Response(JSON.stringify({ code: 0, data: { record_uid: uid, status: 2, version: 2, send_at: t0 } }), { status: 200 })
+          }
+          throw new Error(`unexpected create for ${uid}`)
+        }
+        throw new Error(`unexpected ${path}`)
+      }) as typeof fetch
+
+      const runtime = new ServiceRuntime(config, sessions, db, fetchImpl)
+      const service = new RecordService(runtime, {} as never, {} as never)
+
+      vi.setSystemTime(t7)
+      await expect(service.retryPending(v2PendingUid)).rejects.toMatchObject({ code: 'record-send-completion-pending', retryable: true })
+      await expect(service.retryPending(deletedPendingUid)).rejects.toMatchObject({ code: 'record-send-completion-pending', retryable: true })
+      expect(requests).toEqual([
+        { path: '/api/v1/records/receipt/get', uid: v2PendingUid },
+        { path: '/api/v1/records/receipt/get', uid: deletedPendingUid },
+      ])
+
+      await expect(service.retryPending(replayReturnsV2Uid)).resolves.toEqual({ recordUid: replayReturnsV2Uid, status: 1 })
+      await expect(service.retryPending(replayReturnsDeletedUid)).resolves.toEqual({ recordUid: replayReturnsDeletedUid, status: 2 })
+      expect(acknowledgeSpy).not.toHaveBeenCalled()
+      const cached = (await db.cachedSnapshot(42)).items
+      expect(cached.find(i => i.recordUid === replayReturnsV2Uid)).toBeUndefined()
+      expect(cached.find(i => i.recordUid === replayReturnsDeletedUid)).toBeUndefined()
+      expect((await db.listPending(42)).map(i => i.recordUid).sort()).toEqual([v2PendingUid, deletedPendingUid].sort())
+    } finally {
+      db?.close()
+      await rm(directory, { recursive: true, force: true })
+      vi.useRealTimers()
+    }
+  })
+
   it('keeps an accepted record synced when post-commit tag projection sync fails', async () => {
     const sessions: ArkmeSessionStore = {
       async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },

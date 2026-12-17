@@ -16,7 +16,7 @@ import { isLongArticleImageMimeType, LONG_ARTICLE_IMAGE_MAX_BYTES } from '../lon
 
 type Metadata = Pick<ArkmeLocalFile, 'fileName' | 'mimeType' | 'size'>
 interface StoredFile extends ArkmeLocalFile { sha256: string; createdAtMillis: number; lastAccessedAtMillis?: number; asset?: ArkmeUploadedAsset; retention?: 'references'; longArticle?: true }
-interface StoredSendTask extends ArkmeFileSendTask { orderedPipeline?: true; awaitingPipeline?: true; inlinePhotoPreviewSupported?: true; photoThumbnailSupported?: true; photoThumbnails?: Record<string, ProgressiveTarget>; completions?: Record<string, { generation: number; completion: ArkmeUploadCompletion }>; retryAfterMillis?: number; sourceKey?: string; contentDigest?: string; recoveredFromAdmission?: true }
+interface StoredSendTask extends ArkmeFileSendTask { orderedPipeline?: true; awaitingPipeline?: true; inlinePhotoPreviewSupported?: true; photoThumbnailSupported?: true; photoThumbnails?: Record<string, ProgressiveTarget>; completions?: Record<string, { generation: number; completion: ArkmeUploadCompletion }>; retryAfterMillis?: number; sourceKey?: string; contentDigest?: string }
 interface FileState { version: 1; files: Record<string, StoredFile>; tasks: StoredSendTask[]; textTasks: StoredSendTask[]; originals: Record<string, string>; teamSends?: TeamSendTask[] }
 export type FileTransferSendOutcome =
   | { kind: 'owner_accepted'; result: ArkmeSourceSendResult }
@@ -861,7 +861,7 @@ export class FileTransfers {
       }
       assertArkmeBackgroundSoundLocalFiles(backgroundSound, files)
       await this.assertUser(userId)
-      const task: StoredSendTask = { ...normalizedInput, content, ...(sourceKey ? { sourceKey } : {}), ...(recovery ? { recoveredFromAdmission: true as const } : {}), taskRef: `arkme-send-v1.${randomUUID()}`, createdAtMillis: Date.now(), state: 'queued', files, retryAttempts: 0, delivery: files.length && this.ports.progressive ? 'negotiating' : 'legacy' }
+      const task: StoredSendTask = { ...normalizedInput, content, ...(sourceKey ? { sourceKey } : {}), taskRef: `arkme-send-v1.${randomUUID()}`, createdAtMillis: Date.now(), state: 'queued', files, retryAttempts: 0, delivery: files.length && this.ports.progressive ? 'negotiating' : 'legacy' }
       if (task.delivery === 'negotiating') {
         for (const file of task.files) file.attachmentUid = progressiveAttachmentUid(task.recordUid, file.fileRef)
       }
@@ -1035,7 +1035,7 @@ export class FileTransfers {
     }
     return true
   }
-  private publicTask({ orderedPipeline: _orderedPipeline, awaitingPipeline: _awaitingPipeline, completions: _completions, retryAfterMillis: _retryAfterMillis, sourceKey: _sourceKey, contentDigest: _contentDigest, inlinePhotoPreviewSupported: _inlinePhotoPreviewSupported, photoThumbnailSupported: _photoThumbnailSupported, photoThumbnails: _photoThumbnails, recoveredFromAdmission: _recoveredFromAdmission, ...task }: StoredSendTask, sourceRef = task.sourceRef): ArkmeFileSendTask {
+  private publicTask({ orderedPipeline: _orderedPipeline, awaitingPipeline: _awaitingPipeline, completions: _completions, retryAfterMillis: _retryAfterMillis, sourceKey: _sourceKey, contentDigest: _contentDigest, inlinePhotoPreviewSupported: _inlinePhotoPreviewSupported, photoThumbnailSupported: _photoThumbnailSupported, photoThumbnails: _photoThumbnails, ...task }: StoredSendTask, sourceRef = task.sourceRef): ArkmeFileSendTask {
     return clone({ ...task, sourceRef, ...(task.result ? { result: { ...task.result, sourceRef } } : {}) })
   }
 

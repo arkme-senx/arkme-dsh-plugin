@@ -519,6 +519,102 @@ it('refreshes stale (>5m) send_at on desktop FileTransfers send_to_self retry an
     [recoveryStaleUid, retryTime],
     [recoveryExactUid, baseTime],
   ])
+
+  // R3-001: legacy pre-upgrade ledger without any recovery marker (intent >10m old, Host createdAtMillis 1m old)
+  // still refreshes send_at when unaccepted and preserves receipt accepted_at when already accepted.
+  const legacyUnacceptedUid = '10000000-0000-4000-8000-000000000021'
+  const legacyAcceptedUid = '10000000-0000-4000-8000-000000000022'
+  const legacyDir = await mkdtemp(join(tmpdir(), 'arkme legacy stale ledger '))
+  directories.push(legacyDir)
+  await mkdir(join(legacyDir, '42'), { recursive: true })
+  const legacyNow = baseTime + 10 * 60 * 1000
+  const hostCreatedRecently = legacyNow - 60_000
+  await writeFile(join(legacyDir, '42', 'text-sends.json'), JSON.stringify({
+    version: 1,
+    tasks: [
+      {
+        taskRef: 'arkme-send-v1.legacy-unaccepted',
+        sourceRef: 'self-source',
+        sourceKey: 'send_to_self:self',
+        recordUid: legacyUnacceptedUid,
+        relationUid: legacyUnacceptedUid,
+        fileRefs: [],
+        files: [],
+        content: { textContent: '存量未受理快记', sendAtMillis: baseTime },
+        createdAtMillis: hostCreatedRecently,
+        state: 'failed',
+        retryable: true,
+        retryAttempts: 1,
+        delivery: 'legacy',
+      },
+      {
+        taskRef: 'arkme-send-v1.legacy-accepted',
+        sourceRef: 'self-source',
+        sourceKey: 'send_to_self:self',
+        recordUid: legacyAcceptedUid,
+        relationUid: legacyAcceptedUid,
+        fileRefs: [],
+        files: [],
+        content: { textContent: '存量已受理快记', sendAtMillis: baseTime },
+        createdAtMillis: hostCreatedRecently,
+        state: 'failed',
+        retryable: true,
+        retryAttempts: 1,
+        delivery: 'legacy',
+      },
+    ],
+  }), 'utf8')
+  const legacyRequests: Array<{ path: string; body: Record<string, unknown> }> = []
+  fetchImpl.mockImplementation(async (urlInput, init) => {
+    const path = new URL(String(urlInput)).pathname
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+    legacyRequests.push({ path, body })
+    if (path === '/api/v1/records/attachments/capability') {
+      return new Response(JSON.stringify({ code: 0, data: { supported: false } }), { status: 200 })
+    }
+    if (path === '/api/v1/records/receipt/get') {
+      if (body.record_uid === legacyAcceptedUid) {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            record_uid: legacyAcceptedUid, revision_uid: '', accepted: true, accepted_version: 1,
+            accepted_at: baseTime, record_exists: true, record_status: 1, current_version: 1, completion_status: 'completed',
+          },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({
+        code: 0, data: { record_uid: body.record_uid, revision_uid: '', accepted: false, record_exists: false },
+      }), { status: 200 })
+    }
+    if (path === '/api/v1/records/create') {
+      return new Response(JSON.stringify({ code: 0, data: { record_uid: body.record_uid, status: 1, version: 1, send_at: body.send_at } }), { status: 200 })
+    }
+    throw new Error(`unexpected ${path}`)
+  })
+  const legacyOwner = createArkmeFileTransfers({
+    directory: legacyDir,
+    maxUploadBytes: 1024,
+    runtime,
+    source: source as never,
+    media: {} as never,
+    chat,
+  })!
+  owners.push(legacyOwner)
+  vi.setSystemTime(legacyNow)
+  await legacyOwner.retry('arkme-send-v1.legacy-unaccepted')
+  await legacyOwner.settled()
+  await legacyOwner.retry('arkme-send-v1.legacy-accepted')
+  await legacyOwner.settled()
+  const legacyTasks = await legacyOwner.tasks()
+  expect(legacyTasks.find(t => t.taskRef === 'arkme-send-v1.legacy-unaccepted')).toMatchObject({
+    state: 'sent', createdAtMillis: hostCreatedRecently, content: { sendAtMillis: baseTime }, result: { sendAtMillis: legacyNow },
+  })
+  expect(legacyTasks.find(t => t.taskRef === 'arkme-send-v1.legacy-accepted')).toMatchObject({
+    state: 'sent', createdAtMillis: hostCreatedRecently, content: { sendAtMillis: baseTime }, result: { sendAtMillis: baseTime },
+  })
+  expect(legacyRequests.filter(r => r.path === '/api/v1/records/create').map(r => [r.body.record_uid, r.body.send_at])).toEqual([
+    [legacyUnacceptedUid, legacyNow],
+  ])
 })
 
 it.each(['private_chat', 'group_chat'])('holds scalar %s messages until a lost receipt resolves across restart', async kind => {
