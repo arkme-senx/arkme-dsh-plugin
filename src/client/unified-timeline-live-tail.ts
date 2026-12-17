@@ -139,12 +139,32 @@ export class UnifiedTimelineLiveTail {
   }
 
   /** Request order is not coverage: a completed read may still lag a delivered body. */
-  reconcile(window: ArkmeUnifiedTimelineWindow, readRevision: number): ArkmeUnifiedTimelineWindow {
-    const ids = new Set(window.events.filter(event => event.windowToken !== undefined).map(event => event.eventId))
+  reconcile(
+    window: ArkmeUnifiedTimelineWindow,
+    readRevision: number,
+    authoritativePage?: ArkmeUnifiedTimelineWindow,
+  ): ArkmeUnifiedTimelineWindow {
+    const pageIds = new Set(authoritativePage?.events.map(event => event.eventId) ?? [])
+    const ids = new Set([
+      ...window.events.filter(event => event.windowToken !== undefined).map(event => event.eventId),
+      ...pageIds,
+    ])
+    const authoritativeEvents = [
+      ...window.events.filter(event => !this.pending.has(event.eventId) || ids.has(event.eventId)),
+      ...(authoritativePage?.events ?? []),
+    ]
+    const recalledKeys = new Set(
+      authoritativeEvents.flatMap(event =>
+        event.kind === 'notice' && event.recall?.timelineItemKey ? [event.recall.timelineItemKey] : []),
+    )
     const frontier = window.complete && !window.newerHasMore
-      ? Math.max(0, ...window.events.flatMap(event => event.kind === 'message' ? [event.item.sequence ?? 0] : [])) : 0
+      ? Math.max(0, ...authoritativeEvents.flatMap(event => event.kind === 'message' ? [event.item.sequence ?? 0] : [])) : 0
     for (const [id, entry] of this.pending) {
-      if (ids.has(id) || entry.revision <= readRevision && (entry.item.sequence ?? Infinity) <= frontier) this.pending.delete(id)
+      const explicitlyConfirmed = ids.has(id)
+        || (entry.item.timelineItemKey !== undefined && recalledKeys.has(entry.item.timelineItemKey))
+      if (explicitlyConfirmed || entry.revision <= readRevision && (entry.item.sequence ?? Infinity) <= frontier) {
+        this.pending.delete(id)
+      }
     }
     return this.project(window)
   }

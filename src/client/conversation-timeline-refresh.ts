@@ -1,4 +1,5 @@
 import { isUnifiedTimelineWindowLimitError, refreshUnifiedTimelineWindow } from './unified-timeline-window.js'
+import { unifiedTimelineEventMatchesAnchorId } from '../unified-chat-timeline.js'
 import type { ArkmeTimelineCursor, ArkmeTimelineItem, ArkmeTimelinePage } from '../types.js'
 import { ArkmeClientError } from './api.js'
 import { isArkmeTransientReadFailure } from './read-retry.js'
@@ -238,10 +239,9 @@ export async function readConversationTimelineEntry(
   signal.throwIfAborted()
   const page = await readPage(conversationViewportAroundCursor(viewport))
   signal.throwIfAborted()
-  if (!viewport.stickToBottom && viewport.anchorId && !page.unified?.events.some(event => {
-    const id = event.kind === 'message' ? `message:${event.eventId}`
-      : event.kind === 'moment' ? `moment:${event.item.momentId}` : event.eventId
-    return id === viewport.anchorId || event.kind === 'message' && `message:${event.item.timelineItemKey}` === viewport.anchorId
-  })) throw new Error('已保留阅读位置，暂时无法恢复该历史消息，请重试或重新定位')
+  if (!viewport.stickToBottom && viewport.anchorId && !page.unified?.events.some(event =>
+    unifiedTimelineEventMatchesAnchorId(event, viewport.anchorId!))) {
+    throw new Error('已保留阅读位置，暂时无法恢复该历史消息，请重试或重新定位')
+  }
   return page
 }

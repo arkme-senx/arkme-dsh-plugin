@@ -75,6 +75,22 @@ export interface ArkmeUnifiedTimelineWindow {
   hasMore: boolean
 }
 
+/** Canonical DOM row identity (`data-arkme-conversation-row`) shared by render, anchor lookup, and viewport recovery. */
+export function unifiedTimelineEventRowId(event: ArkmeUnifiedTimelineEvent): string {
+  if (event.kind === 'message') return `message:${event.eventId}`
+  if (event.kind === 'moment') return `moment:${event.item.momentId}`
+  if (event.kind === 'notice' && event.recall) return `message:${event.eventId}`
+  return event.eventId
+}
+
+/** Matches either the canonical rendered row identity or legacy message/recall item-key anchor identity. */
+export function unifiedTimelineEventMatchesAnchorId(event: ArkmeUnifiedTimelineEvent, anchorId: string): boolean {
+  if (unifiedTimelineEventRowId(event) === anchorId) return true
+  if (event.kind === 'message' && event.item.timelineItemKey !== undefined && `message:${event.item.timelineItemKey}` === anchorId) return true
+  if (event.kind === 'notice' && event.recall?.timelineItemKey !== undefined && `message:${event.recall.timelineItemKey}` === anchorId) return true
+  return false
+}
+
 /** Reverse of the Chat owner's descending total order; never use locale collation. */
 export function compareUnifiedTimelineEvents(a: ArkmeTimelineEventOrder, b: ArkmeTimelineEventOrder): number {
   if (a.occurredAtMillis !== b.occurredAtMillis) return a.occurredAtMillis - b.occurredAtMillis

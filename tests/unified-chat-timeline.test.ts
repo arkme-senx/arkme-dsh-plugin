@@ -333,7 +333,14 @@ describe('unified member join names', () => {
         const page = await newerPending
         expect(lookupSignal?.aborted).toBe(true)
         expect(page.unified?.events[0]).toMatchObject({ kind: 'member-join', item: { invitees: [{ displayName: '群成员' }] } })
-        expect(page.cache).toMatchObject({ persistence: 'deferred', stale: true })
+        expect(page.cache).toMatchObject({ persistence: 'deferred', stale: true, memberProfilesPending: true })
+        // A 400ms compensation refresh that ALSO times out keeps memberProfilesPending=true and never commits generic names.
+        expect(initial.cache).toMatchObject({ persistence: 'deferred', stale: true, memberProfilesPending: true })
+        const refreshPending = service.read('ref', { mode: 'refresh', windowTokens: page.unified!.windowTokens })
+        await vi.advanceTimersByTimeAsync(400)
+        const refreshed = await refreshPending
+        expect(refreshed.unified?.events[0]).toMatchObject({ kind: 'member-join', item: { invitees: [{ displayName: '群成员' }] } })
+        expect(refreshed.cache).toMatchObject({ persistence: 'deferred', stale: true, memberProfilesPending: true })
       } finally { service.dispose() }
     } finally {
       vi.useRealTimers()
