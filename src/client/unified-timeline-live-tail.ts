@@ -53,17 +53,38 @@ export function projectCommittedChatMessage(
   return change.item
 }
 
+export function projectCommittedChatItems(
+  items: readonly ArkmeTimelineItem[],
+  changes: ReadonlyMap<string, ChatSyncProjection['changes'][number]>,
+  removedItemKeys?: ReadonlySet<string>,
+): ArkmeTimelineItem[] {
+  const next: ArkmeTimelineItem[] = []
+  for (const raw of items) {
+    if (removedItemKeys?.size && raw.timelineItemKey && removedItemKeys.has(raw.timelineItemKey)) continue
+    const projected = projectCommittedChatMessage(raw, changes)
+    if (!projected) continue
+    next.push(projected)
+  }
+  return next
+}
+
 export function projectCommittedChatWindow(
   window: ArkmeUnifiedTimelineWindow,
   changes: ReadonlyMap<string, ChatSyncProjection['changes'][number]>,
+  removedItemKeys?: ReadonlySet<string>,
 ): ArkmeUnifiedTimelineWindow {
   let changed = false
   const events = window.events.flatMap<ArkmeUnifiedTimelineWindow['events'][number]>(event => {
     if (event.kind !== 'message') return [event]
+    if (removedItemKeys?.size && event.item.timelineItemKey && removedItemKeys.has(event.item.timelineItemKey)) {
+      changed = true
+      return []
+    }
     const item = projectCommittedChatMessage(event.item, changes)
     if (item === event.item) return [event]
     changed = true
-    return item ? [{ ...event, item, contentStatus: 'available' as const }] : []
+    if (!item) return []
+    return [{ ...event, item, contentStatus: 'available' as const }]
   })
   return changed ? { ...window, events } : window
 }
@@ -78,7 +99,7 @@ export class UnifiedTimelineLiveTail {
   get readRevision(): number { return this.revision }
   get hasPending(): boolean { return this.pending.size > 0 }
 
-  receive(window: ArkmeUnifiedTimelineWindow, items: readonly ArkmeTimelineItem[]): ArkmeUnifiedTimelineWindow {
+  receive(window: ArkmeUnifiedTimelineWindow, items: readonly ArkmeTimelineItem[], options?: { allowAuxiliaryGap?: boolean }): ArkmeUnifiedTimelineWindow {
     // Attachment completion edits an existing occurrence without advancing its sequence.
     const visible = new Map(window.events.flatMap(event => event.kind === 'message' ? [[event.eventId, event.item] as const] : []))
     const changes = new Map<string, ChatSyncProjection['changes'][number]>()
@@ -95,7 +116,10 @@ export class UnifiedTimelineLiveTail {
       }
     }
     if (changes.size) window = projectCommittedChatWindow(window, changes)
-    if (!window.complete || window.newerHasMore) return window
+    const frontierReady = !window.newerHasMore && (window.complete
+      || (options?.allowAuxiliaryGap === true && window.windowTokens.length > 0
+        && window.sources.some(source => source.source === 'messages' && source.status === 'ready')))
+    if (!frontierReady) return window
     const messages = window.events.flatMap(event => event.kind === 'message' ? [event.item] : [])
     let sequence = Math.max(0, ...messages.map(item => item.sequence ?? 0))
     // Without a confirmed frontier we cannot prove that a tail is gap-free.
@@ -115,12 +139,32 @@ export class UnifiedTimelineLiveTail {
   }
 
   /** Request order is not coverage: a completed read may still lag a delivered body. */
-  reconcile(window: ArkmeUnifiedTimelineWindow, readRevision: number): ArkmeUnifiedTimelineWindow {
-    const ids = new Set(window.events.filter(event => event.windowToken !== undefined).map(event => event.eventId))
+  reconcile(
+    window: ArkmeUnifiedTimelineWindow,
+    readRevision: number,
+    authoritativePage?: ArkmeUnifiedTimelineWindow,
+  ): ArkmeUnifiedTimelineWindow {
+    const pageIds = new Set(authoritativePage?.events.map(event => event.eventId) ?? [])
+    const ids = new Set([
+      ...window.events.filter(event => event.windowToken !== undefined).map(event => event.eventId),
+      ...pageIds,
+    ])
+    const authoritativeEvents = [
+      ...window.events.filter(event => !this.pending.has(event.eventId) || ids.has(event.eventId)),
+      ...(authoritativePage?.events ?? []),
+    ]
+    const recalledKeys = new Set(
+      authoritativeEvents.flatMap(event =>
+        event.kind === 'notice' && event.recall?.timelineItemKey ? [event.recall.timelineItemKey] : []),
+    )
     const frontier = window.complete && !window.newerHasMore
-      ? Math.max(0, ...window.events.flatMap(event => event.kind === 'message' ? [event.item.sequence ?? 0] : [])) : 0
+      ? Math.max(0, ...authoritativeEvents.flatMap(event => event.kind === 'message' ? [event.item.sequence ?? 0] : [])) : 0
     for (const [id, entry] of this.pending) {
-      if (ids.has(id) || entry.revision <= readRevision && (entry.item.sequence ?? Infinity) <= frontier) this.pending.delete(id)
+      const explicitlyConfirmed = ids.has(id)
+        || (entry.item.timelineItemKey !== undefined && recalledKeys.has(entry.item.timelineItemKey))
+      if (explicitlyConfirmed || entry.revision <= readRevision && (entry.item.sequence ?? Infinity) <= frontier) {
+        this.pending.delete(id)
+      }
     }
     return this.project(window)
   }

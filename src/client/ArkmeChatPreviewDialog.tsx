@@ -12,6 +12,7 @@ import { ArkmeMessageContent } from './ArkmeRichContent.js'
 import { ArkmeMessageAuditStatus, ArkmeMessageReadReceiptLine } from './ArkmeMessageReadReceipt.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { arkmeChatTimelineDelta } from './chat-directory-store.js'
+import { projectCommittedChatItems, projectCommittedChatWindow } from './unified-timeline-live-tail.js'
 import { arkmeSourceIdentityKey } from './source-identity.js'
 import { suspendArkmeVisibleReadIntent } from './read-intent-visibility.js'
 import { useChatPreviewTimeline } from './use-chat-preview-timeline.js'
@@ -34,7 +35,7 @@ export function ArkmeChatPreviewDialog({ source, onClose }: { source: ArkmeChatP
   const delta = useSyncExternalStore(arkmeChatTimelineDelta.subscribe,
     () => arkmeChatTimelineDelta.getSnapshotForSource(sourceKey),
     () => arkmeChatTimelineDelta.getSnapshotForSource(sourceKey))
-  const restricted = delta.syncReset?.access === 'restricted'
+  const restricted = delta.syncReset?.access === 'restricted' || delta.syncReset?.access === 'recheck'
   const timeline = useChatPreviewTimeline(source.sourceRef, delta.revision, undefined, restricted)
   const dialog = useRef<HTMLDivElement>(null)
   const body = useRef<HTMLDivElement>(null)
@@ -55,9 +56,16 @@ export function ArkmeChatPreviewDialog({ source, onClose }: { source: ArkmeChatP
     viewport.current = arkmeConversationViewport(element)
   }, [timeline.page])
 
-  const rows = timeline.page?.unified?.events ?? timeline.page?.items.map(item => ({
+  const removedItemKeys = delta.removedItemKeys.length ? new Set(delta.removedItemKeys) : undefined
+  const projectedUnified = timeline.page?.unified && (delta.syncChanges?.size || removedItemKeys?.size)
+    ? projectCommittedChatWindow(timeline.page.unified, delta.syncChanges ?? new Map(), removedItemKeys)
+    : timeline.page?.unified
+  const projectedItems = delta.syncChanges?.size || removedItemKeys?.size
+    ? projectCommittedChatItems(timeline.page?.items ?? [], delta.syncChanges ?? new Map(), removedItemKeys)
+    : (timeline.page?.items ?? [])
+  const rows = projectedUnified?.events ?? projectedItems.map(item => ({
     kind: 'message' as const, eventId: item.itemUid, occurredAtMillis: item.sendAtMillis, item,
-  })) ?? []
+  }))
   const rowIds = rows.map(event => ({ id: event.kind === 'message' ? `message:${event.item.itemUid}` : event.eventId }))
   const renderedRows = rows.map((event, index) => {
           if (event.kind === 'offline-context') return <article key={event.eventId} data-arkme-conversation-row={event.eventId}><OfflineContextConnected entryRef={event.entryRef} revision={event.revision} title={event.title} source={source} /></article>

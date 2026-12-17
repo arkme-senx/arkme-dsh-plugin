@@ -34,7 +34,7 @@ import type {
   ArkmeTopicHierarchyMoveResult,
   ArkmeTopicRenameResult,
 } from '../types.js'
-import { ProfileService, type ArkmePublicProfile } from './profile-service.js'
+import { ProfileService, PUBLIC_PROFILE_AVATAR_CACHE_TTL_MS, type ArkmePublicProfile } from './profile-service.js'
 import { ArkmePrivacyVisibilityService, arkmePrivacyLockedRecord, arkmePrivacyLockedTopic } from './privacy-visibility.js'
 import {
   CHAT_SESSION_CONVERSATION_LIST_ENTITY,
@@ -191,6 +191,10 @@ export function arkmeGroupBotBindingBody(
 
 function groupOwnerProjection(kind: ArkmeSourceKind, bundle: Record<string, unknown>, viewer: number): Pick<ArkmeSourceItem, 'viewerIsGroupOwner'> {
   if (kind !== 'group_chat') return {}
+  const caps = bundle.capabilities && typeof bundle.capabilities === 'object' ? objectValue(bundle.capabilities) : undefined
+  if (caps && typeof caps.has_governance_access === 'boolean') {
+    return { viewerIsGroupOwner: caps.has_governance_access }
+  }
   if (bundle.access_kind === 'team_delegation' || bundle.current_member === null) return { viewerIsGroupOwner: false }
   const member = objectValue(bundle.current_member)
   if (String(recordOwnerId(member.user_id)) !== String(viewer)) return {}
@@ -2270,7 +2274,7 @@ export class SourceService {
     }
     let profiles: ReadonlyMap<number, ArkmePublicProfile>
     try {
-      profiles = await this.profile.publicProfileSummariesByUserIds([...targetUserIds], session, signal)
+      profiles = await this.profile.publicProfileSummariesByUserIds([...targetUserIds], session, signal, PUBLIC_PROFILE_AVATAR_CACHE_TTL_MS, 'background-read')
     } catch (error) {
       // A failed profile read is not an authoritative avatar deletion. Callers
       // may have seeded the rows with their last successful presentation.

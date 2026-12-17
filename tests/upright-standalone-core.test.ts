@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createServer, type Server } from 'node:http'
+import { createConnection } from 'node:net'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -983,6 +984,385 @@ describe('Phase 3 Upright Architecture — Standalone Core HTTP + Proxy', () => 
     } finally {
       releaseBg()
       bgSpy.mockRestore()
+    }
+  })
+
+  it('does not block busy-status or onlyIfIdle shutdown on DSH GET/HEAD/OPTIONS pre-header requests or SSE streams while blocking non-SSE POSTs until headers/completion', async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'arkme-standalone-dsh-sse-idle-'))
+    const controlToken = 'dsh-sse-idle-token-xyz'
+    const openUpstreamStreams: Array<{ end: () => void }> = []
+    const methodArrived = new Map<string, () => void>()
+    const methodGates = new Map<string, Promise<void>>()
+    const methodReleases = new Map<string, () => void>()
+    const methodReadyPromises = new Map<string, Promise<void>>()
+    for (const method of ['GET', 'HEAD', 'OPTIONS'] as const) {
+      methodReadyPromises.set(method, new Promise<void>(resolve => { methodArrived.set(method, resolve) }))
+      methodGates.set(method, new Promise<void>(resolve => { methodReleases.set(method, resolve) }))
+    }
+
+    let postSseEntered!: () => void
+    const postSseArrived = new Promise<void>(resolve => { postSseEntered = resolve })
+    let releasePostSseHeaders!: () => void
+    const postSseHeaderGate = new Promise<void>(resolve => { releasePostSseHeaders = resolve })
+
+    let mutateEntered!: () => void
+    const mutateArrived = new Promise<void>(resolve => { mutateEntered = resolve })
+    let releaseMutate!: () => void
+    const mutateGate = new Promise<void>(resolve => { releaseMutate = resolve })
+
+    mockDshServer = createServer((req, res) => {
+      if (req.url === '/api/pre-header' && (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS')) {
+        methodArrived.get(req.method)?.()
+        void methodGates.get(req.method)?.then(() => {
+          if (!res.writableEnded && !res.destroyed) {
+            res.writeHead(200, { 'Content-Type': 'application/json' })
+            res.end(req.method === 'HEAD' ? undefined : JSON.stringify({ method: req.method }))
+          }
+        })
+        return
+      }
+      if (req.url === '/api/events' && req.method === 'GET') {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+        })
+        res.write(': connected\n\n')
+        openUpstreamStreams.push(res)
+        req.on('close', () => {
+          if (!res.writableEnded) res.end()
+        })
+        return
+      }
+      if (req.url === '/api/stream-post' && req.method === 'POST') {
+        postSseEntered()
+        void postSseHeaderGate.then(() => {
+          if (res.writableEnded || res.destroyed) return
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache',
+          })
+          res.write('data: ready\n\n')
+          openUpstreamStreams.push(res)
+          req.on('close', () => {
+            if (!res.writableEnded) res.end()
+          })
+        })
+        return
+      }
+      if (req.url === '/api/mutate' && req.method === 'POST') {
+        mutateEntered()
+        void mutateGate.then(() => {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: true }))
+        })
+        return
+      }
+      res.writeHead(404).end()
+    })
+    await new Promise<void>(resolve => { mockDshServer!.listen(0, '127.0.0.1', () => { resolve() }) })
+    const dshAddr = mockDshServer.address() as { port: number }
+    const dshOrigin = `http://127.0.0.1:${String(dshAddr.port)}`
+
+    let shutdownResolved!: () => void
+    const shutdownCalled = new Promise<void>(resolve => { shutdownResolved = resolve })
+    core = await startArkmeStandaloneCore({
+      environment: 'test',
+      dshHome: tmpDir,
+      stateDirectory: join(tmpDir, 'state'),
+      controlToken,
+      initialDshTarget: { origin: dshOrigin },
+      sessionStore: createMemorySessionStore(),
+      pendingSessionStore: createMemorySessionStore(),
+      onShutdownRequest: () => { shutdownResolved() },
+    })
+    const baseUrl = core.url.replace(/\/+$/, '')
+
+    const getSseAbort = new AbortController()
+    const postSseAbort = new AbortController()
+    try {
+      // 1. Verify GET / HEAD / OPTIONS are exempt by HTTP method even BEFORE upstream sends any headers.
+      for (const method of ['GET', 'HEAD', 'OPTIONS'] as const) {
+        const pendingReq = fetch(`${baseUrl}/api/pre-header`, { method })
+        await methodReadyPromises.get(method)
+        const preHeaderBusy = await fetch(`${baseUrl}/_arkme-core/busy-status`, {
+          headers: { 'x-arkme-core-control-token': controlToken },
+        })
+        expect(preHeaderBusy.status).toBe(200)
+        expect(await preHeaderBusy.json()).toEqual({ ok: true, busy: false, reasons: [] })
+        methodReleases.get(method)?.()
+        expect((await pendingReq).status).toBe(200)
+      }
+
+      // 2. Open long-lived GET SSE stream proxied to DSH and read its initial heartbeat.
+      const getSseRes = await fetch(`${baseUrl}/api/events`, { signal: getSseAbort.signal })
+      expect(getSseRes.status).toBe(200)
+      const getReader = getSseRes.body!.getReader()
+      const firstGetChunk = await getReader.read()
+      expect(new TextDecoder().decode(firstGetChunk.value)).toContain(': connected')
+
+      // 3. POST returning text/event-stream blocks BEFORE SSE headers arrive, then releases immediately once headers arrive.
+      const postSsePromise = fetch(`${baseUrl}/api/stream-post`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+        signal: postSseAbort.signal,
+      })
+      await postSseArrived
+      const postPreHeaderBusy = await fetch(`${baseUrl}/_arkme-core/busy-status`, {
+        headers: { 'x-arkme-core-control-token': controlToken },
+      })
+      expect(await postPreHeaderBusy.json()).toEqual({ ok: true, busy: true, reasons: ['active-request'] })
+
+      releasePostSseHeaders()
+      const postSseRes = await postSsePromise
+      expect(postSseRes.status).toBe(200)
+      const postReader = postSseRes.body!.getReader()
+      const firstPostChunk = await postReader.read()
+      expect(new TextDecoder().decode(firstPostChunk.value)).toContain('data: ready')
+
+      // Both long-lived SSE streams are open, yet busy-status must report idle.
+      const idleStatusRes = await fetch(`${baseUrl}/_arkme-core/busy-status`, {
+        headers: { 'x-arkme-core-control-token': controlToken },
+      })
+      expect(idleStatusRes.status).toBe(200)
+      expect(await idleStatusRes.json()).toEqual({ ok: true, busy: false, reasons: [] })
+
+      // 4. A genuine in-flight non-SSE POST mutation to DSH must still report active-request and reject onlyIfIdle shutdown.
+      const mutatePromise = fetch(`${baseUrl}/api/mutate`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'save' }),
+      })
+      await mutateArrived
+
+      const busyStatusRes = await fetch(`${baseUrl}/_arkme-core/busy-status`, {
+        headers: { 'x-arkme-core-control-token': controlToken },
+      })
+      expect(await busyStatusRes.json()).toEqual({ ok: true, busy: true, reasons: ['active-request'] })
+
+      const busyShutdown = await fetch(`${baseUrl}/_arkme-core/shutdown`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-arkme-core-control-token': controlToken,
+        },
+        body: JSON.stringify({ onlyIfIdle: true }),
+      })
+      expect(busyShutdown.status).toBe(409)
+      expect(await busyShutdown.json()).toEqual({ ok: false, busy: true, reasons: ['active-request'] })
+
+      // 5. Once the mutation finishes, onlyIfIdle shutdown succeeds even while both DSH SSE streams remain connected.
+      releaseMutate()
+      expect((await mutatePromise).status).toBe(200)
+
+      const idleShutdown = await fetch(`${baseUrl}/_arkme-core/shutdown`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-arkme-core-control-token': controlToken,
+        },
+        body: JSON.stringify({ onlyIfIdle: true }),
+      })
+      expect(idleShutdown.status).toBe(200)
+      expect(await idleShutdown.json()).toEqual({ ok: true, shuttingDown: true })
+      await shutdownCalled
+      core = undefined
+    } finally {
+      for (const release of methodReleases.values()) release()
+      releasePostSseHeaders()
+      releaseMutate()
+      getSseAbort.abort()
+      postSseAbort.abort()
+      for (const stream of openUpstreamStreams) {
+        stream.end()
+      }
+    }
+  })
+
+  it('aborts downstream connection on mid-body upstream drop and releases active-request when a pipelined client disconnects', async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'arkme-standalone-dsh-proxy-resilience-'))
+    const controlToken = 'dsh-proxy-resilience-token-xyz'
+    let partialSocketDestroy!: () => void
+    let pipelinedGetArrived!: () => void
+    const pipelinedGetReady = new Promise<void>(resolve => { pipelinedGetArrived = resolve })
+    let pipelinedPostArrived!: () => void
+    const pipelinedPostReady = new Promise<void>(resolve => { pipelinedPostArrived = resolve })
+    let pipelinedGetClosed!: () => void
+    const pipelinedGetClosedPromise = new Promise<void>(resolve => { pipelinedGetClosed = resolve })
+    let pipelinedPostClosed!: () => void
+    const pipelinedPostClosedPromise = new Promise<void>(resolve => { pipelinedPostClosed = resolve })
+
+    mockDshServer = createServer((req, res) => {
+      if (req.url === '/api/truncated' && req.method === 'POST') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.write('{"partial":true')
+        partialSocketDestroy = () => {
+          req.socket.destroy()
+        }
+        setTimeout(() => { partialSocketDestroy() }, 20)
+        return
+      }
+      if (req.url === '/api/pipe-get' && req.method === 'GET') {
+        pipelinedGetArrived()
+        res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' })
+        res.write(': open\n\n')
+        req.on('close', () => {
+          pipelinedGetClosed()
+          if (!res.writableEnded) res.end()
+        })
+        return
+      }
+      if (req.url === '/api/pipe-post' && req.method === 'POST') {
+        pipelinedPostArrived()
+        req.on('close', () => {
+          pipelinedPostClosed()
+          if (!res.writableEnded) res.end()
+        })
+        return
+      }
+      res.writeHead(404).end()
+    })
+    await new Promise<void>(resolve => { mockDshServer!.listen(0, '127.0.0.1', () => { resolve() }) })
+    const dshAddr = mockDshServer.address() as { port: number }
+    const dshOrigin = `http://127.0.0.1:${String(dshAddr.port)}`
+
+    core = await startArkmeStandaloneCore({
+      environment: 'test',
+      dshHome: tmpDir,
+      stateDirectory: join(tmpDir, 'state'),
+      controlToken,
+      initialDshTarget: { origin: dshOrigin },
+      sessionStore: createMemorySessionStore(),
+      pendingSessionStore: createMemorySessionStore(),
+    })
+    const baseUrl = core.url.replace(/\/+$/, '')
+    const parsedBase = new URL(baseUrl)
+
+    // 1. Mid-body upstream TCP reset must abort downstream response instead of terminating chunked body cleanly.
+    const truncatedRes = await fetch(`${baseUrl}/api/truncated`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    })
+    expect(truncatedRes.status).toBe(200)
+    await expect(truncatedRes.text()).rejects.toThrow()
+
+    // Busy counter must return to idle after the aborted stream.
+    const afterTruncatedBusy = await fetch(`${baseUrl}/_arkme-core/busy-status`, {
+      headers: { 'x-arkme-core-control-token': controlToken },
+    })
+    expect(await afterTruncatedBusy.json()).toEqual({ ok: true, busy: false, reasons: [] })
+
+    // 2. HTTP/1.1 pipelined GET + POST on one TCP connection: destroying the client socket must destroy BOTH upstreams and clear active-request.
+    const rawSocket = createConnection({ host: parsedBase.hostname, port: Number(parsedBase.port) })
+    await new Promise<void>((resolve, reject) => {
+      rawSocket.once('connect', () => { resolve() })
+      rawSocket.once('error', reject)
+    })
+    rawSocket.write(
+      'GET /api/pipe-get HTTP/1.1\r\n'
+      + `Host: ${parsedBase.host}\r\n`
+      + 'Connection: keep-alive\r\n\r\n'
+      + 'POST /api/pipe-post HTTP/1.1\r\n'
+      + `Host: ${parsedBase.host}\r\n`
+      + 'Content-Type: application/json\r\n'
+      + 'Content-Length: 2\r\n'
+      + 'Connection: keep-alive\r\n\r\n'
+      + '{}',
+    )
+    await Promise.all([pipelinedGetReady, pipelinedPostReady])
+
+    // While pipelined POST is in flight, busy-status reports active-request.
+    const duringPipeBusy = await fetch(`${baseUrl}/_arkme-core/busy-status`, {
+      headers: { 'x-arkme-core-control-token': controlToken },
+    })
+    expect(await duringPipeBusy.json()).toEqual({ ok: true, busy: true, reasons: ['active-request'] })
+
+    // Disconnect raw client socket abruptly.
+    rawSocket.destroy()
+    await Promise.all([pipelinedGetClosedPromise, pipelinedPostClosedPromise])
+
+    // Busy counter must immediately settle back to idle (no leaked active-request from queued ServerResponse).
+    const afterPipeBusy = await fetch(`${baseUrl}/_arkme-core/busy-status`, {
+      headers: { 'x-arkme-core-control-token': controlToken },
+    })
+    expect(await afterPipeBusy.json()).toEqual({ ok: true, busy: false, reasons: [] })
+  })
+
+  it('does not block busy-status on DSH-forwarded background read and aborts upstream proxy when client disconnects', async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'arkme-standalone-dsh-bg-read-'))
+    const controlToken = 'dsh-bg-read-token-xyz'
+    let dshEntered!: () => void
+    const dshArrived = new Promise<void>(resolve => { dshEntered = resolve })
+    let upstreamClosed!: () => void
+    const upstreamClosedPromise = new Promise<void>(resolve => { upstreamClosed = resolve })
+
+    mockDshServer = createServer((req, res) => {
+      dshEntered()
+      req.on('close', () => {
+        upstreamClosed()
+        if (!res.writableEnded) res.end()
+      })
+      res.on('close', () => {
+        upstreamClosed()
+      })
+    })
+    await new Promise<void>(resolve => { mockDshServer!.listen(0, '127.0.0.1', () => { resolve() }) })
+    const dshAddr = mockDshServer.address() as { port: number }
+    const dshOrigin = `http://127.0.0.1:${String(dshAddr.port)}`
+
+    let shutdownResolved!: () => void
+    const shutdownCalled = new Promise<void>(resolve => { shutdownResolved = resolve })
+    core = await startArkmeStandaloneCore({
+      environment: 'test',
+      dshHome: tmpDir,
+      stateDirectory: join(tmpDir, 'state'),
+      controlToken,
+      initialDshTarget: { origin: dshOrigin },
+      sessionStore: createMemorySessionStore(),
+      pendingSessionStore: createMemorySessionStore(),
+      onShutdownRequest: () => { shutdownResolved() },
+    })
+    const baseUrl = core.url.replace(/\/+$/, '')
+
+    const clientAbort = new AbortController()
+    try {
+      const bgReq = fetch(`${baseUrl}/arkme-self/api`, {
+        method: 'POST',
+        headers: {
+          origin: baseUrl,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ operation: 'miniapps.notifications.summary', params: {} }),
+        signal: clientAbort.signal,
+      }).catch(() => undefined)
+      await dshArrived
+
+      const busyRes = await fetch(`${baseUrl}/_arkme-core/busy-status`, {
+        headers: { 'x-arkme-core-control-token': controlToken },
+      })
+      expect(busyRes.status).toBe(200)
+      expect(await busyRes.json()).toEqual({ ok: true, busy: false, reasons: [] })
+
+      // Aborting the client request tears down the upstream proxy request promptly.
+      clientAbort.abort()
+      await Promise.all([bgReq, upstreamClosedPromise])
+
+      const shutdownRes = await fetch(`${baseUrl}/_arkme-core/shutdown`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-arkme-core-control-token': controlToken,
+        },
+        body: JSON.stringify({ onlyIfIdle: true }),
+      })
+      expect(shutdownRes.status).toBe(200)
+      expect(await shutdownRes.json()).toEqual({ ok: true, shuttingDown: true })
+      await shutdownCalled
+      core = undefined
+    } finally {
+      clientAbort.abort()
     }
   })
 

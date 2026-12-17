@@ -41,9 +41,9 @@ interface CacheEntry<T> {
 
 const PROFILE_CACHE_TTL_MS = 60_000
 const PUBLIC_PROFILE_CACHE_TTL_MS = PUBLIC_PERSON_FRESH_MS
-const PUBLIC_PROFILE_NEGATIVE_CACHE_TTL_MS = 30_000
+const PUBLIC_PROFILE_NEGATIVE_CACHE_TTL_MS = 10 * 60 * 1000
 const PUBLIC_PROFILE_CACHE_MAX_ENTRIES = 4_096
-const PUBLIC_PROFILE_AVATAR_CACHE_TTL_MS = 10 * 60 * 1000
+export const PUBLIC_PROFILE_AVATAR_CACHE_TTL_MS = 10 * 60 * 1000
 const ARKME_ID_MIN_LENGTH_DEFAULT = 6
 const ARKME_ID_MIN_LENGTH_STAFF = 5
 const ARKME_ID_MAX_LENGTH = 20
@@ -695,13 +695,16 @@ export class ProfileService {
           assertCurrent()
           if (stored) this.publicReadStamp = Math.max(this.publicReadStamp, stored.updatedAtMillis)
           cached = this.publicProfileCache.get(`${session.userId}:${userId}`)
-          if (maxAgeMillis > 0 && !cached && stored && now - stored.updatedAtMillis < Math.min(maxAgeMillis, PUBLIC_PROFILE_CACHE_TTL_MS)) {
-            cached = { value: stored.profile, expiresAtMillis: stored.updatedAtMillis + PUBLIC_PROFILE_CACHE_TTL_MS, fetchedAtMillis: stored.updatedAtMillis }
+          if (maxAgeMillis > 0 && !cached && stored && now - stored.updatedAtMillis < Math.min(maxAgeMillis, PUBLIC_PROFILE_AVATAR_CACHE_TTL_MS)) {
+            cached = { value: stored.profile, expiresAtMillis: stored.updatedAtMillis + PUBLIC_PROFILE_AVATAR_CACHE_TTL_MS, fetchedAtMillis: stored.updatedAtMillis }
             this.cachePublicProfile(`${session.userId}:${userId}`, cached)
           }
         }
-        if (maxAgeMillis <= 0 || cached === undefined || cached.expiresAtMillis <= now
-          || (cached.fetchedAtMillis ?? cached.expiresAtMillis - (cached.value === null ? PUBLIC_PROFILE_NEGATIVE_CACHE_TTL_MS : PUBLIC_PROFILE_CACHE_TTL_MS)) + maxAgeMillis <= now) {
+        const staleNegative = cached !== undefined && cached.value === null && cached.expiresAtMillis <= now
+        const stalePositive = cached !== undefined && cached.value !== null
+          && (cached.expiresAtMillis <= now
+            || (cached.fetchedAtMillis ?? cached.expiresAtMillis - PUBLIC_PROFILE_AVATAR_CACHE_TTL_MS) + maxAgeMillis <= now)
+        if (maxAgeMillis <= 0 || cached === undefined || staleNegative || stalePositive) {
           missing.push(userId)
           continue
         }
@@ -796,7 +799,7 @@ export class ProfileService {
             value, fetchedAtMillis: Math.max(startedAtMillis, this.publicProfileCache.get(`${session.userId}:${userId}`)?.fetchedAtMillis ?? 0),
             expiresAtMillis: Date.now() + (value === null
               ? PUBLIC_PROFILE_NEGATIVE_CACHE_TTL_MS
-              : PUBLIC_PROFILE_CACHE_TTL_MS),
+              : Math.max(PUBLIC_PROFILE_CACHE_TTL_MS, PUBLIC_PROFILE_AVATAR_CACHE_TTL_MS)),
           })
         }
         await this.runtime.stateStore?.cachePublicPeople?.(this.runtime.config.environment, session.userId,

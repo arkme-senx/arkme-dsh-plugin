@@ -7,7 +7,7 @@ import type { TeamEntryAction, TeamEntryReference, TeamEntryPreferencePage, Team
 import type { ArkmeSourceItem } from '../types.js'
 import type { TeamConversationGroup } from './team-conversation-directory.js'
 
-export type TeamGroupEntryTarget={kind:'group';source:ArkmeSourceItem;entryKey:string;entryRef:string;channel?:TeamChannel|undefined}
+export type TeamGroupEntryTarget={kind:'group';source:ArkmeSourceItem;entryKey:string;entryRef:string;channel?:TeamChannel|undefined;isOwner?:boolean}
 export type TeamEntryTarget = TeamGroupEntryTarget | { kind: 'folder'; group: TeamConversationGroup } | { kind: 'conversation'; conversation: TeamConversation }
 function canRestoreEntry(target: TeamEntryTarget): boolean {
   return target.kind === 'group' || (target.kind === 'folder'

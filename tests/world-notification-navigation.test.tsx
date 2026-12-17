@@ -49,3 +49,41 @@ it('opens a reaction on the root post without treating that post as a missing re
   expect(request.mock.calls.filter(([op])=>op==='world.notification-target')).toHaveLength(1)
  }finally{await act(async()=>view?.unmount());request.mockRestore()}
 })
+
+it('renders the focused notification reply immediately from thread.path before world.replies settles without firing a duplicate notification-target', async () => {
+  const root = {
+    recordRef: 'original', authorName: '原作者', headline: '', textContent: '发布了小程序', tags: [],
+    templateKind: 0, createdAtMillis: 1000, publishedAtMillis: 1000, imageRefs: [], imageCount: 0, videoCount: 0, voiceCount: 0, extendCount: 1,
+  }
+  const reply = {
+    interactionRef: 'target-reply', parentRef: 'original', authorName: '即我用户8938',
+    avatarFallback: { kind: 'phone_default' as const, colorIndex: 4, label: '38' },
+    textContent: '好听', createdAtMillis: 1100, publishedAtMillis: 1100, imageCount: 0, videoCount: 0, voiceCount: 0, extendCount: 0,
+  }
+  let resolveReplies!: (value: { items: typeof reply[]; hasMore: boolean }) => void
+  const repliesPromise = new Promise<{ items: typeof reply[]; hasMore: boolean }>(resolve => { resolveReplies = resolve })
+  const request = vi.spyOn(api, 'callArkme').mockImplementation(async (operation) => {
+    if (operation === 'world.notification-target') return { root, interactionRef: 'notice-locator', path: [reply] }
+    if (operation === 'world.replies') return await repliesPromise
+    if (operation === 'world.author-labels') return []
+    if (operation === 'world.voiceprint.availability') return []
+    return { items: [], hasMore: false }
+  })
+  let view: ReactTestRenderer | undefined
+  try {
+    await act(async () => { view = create(<ArkmeWorldSurface notificationRef="notice-locator" />) })
+    // Even while world.replies is still pending, target comment is already rendered and focused!
+    expect(view!.root.findAllByProps({ 'data-world-notification-focus': true })).toHaveLength(1)
+    expect(JSON.stringify(view!.toJSON())).toContain('好听')
+    expect(JSON.stringify(view!.toJSON())).toContain('即我用户8938')
+    expect(request.mock.calls.filter(([op]) => op === 'world.notification-target')).toHaveLength(1)
+
+    await act(async () => { resolveReplies({ items: [reply], hasMore: false }); await Promise.resolve() })
+    // Only 1 root page request, zero redundant leaf probes, zero duplicate notification-target calls.
+    expect(request.mock.calls.filter(([op]) => op === 'world.replies')).toHaveLength(1)
+    expect(request.mock.calls.filter(([op]) => op === 'world.notification-target')).toHaveLength(1)
+  } finally {
+    await act(async () => { view?.unmount() })
+    request.mockRestore()
+  }
+})

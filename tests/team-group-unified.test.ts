@@ -49,3 +49,40 @@ it('isolates committed windows/cursors by team generation and checks current acc
     expect(commands.filter(c=>c.kind==='read')).toHaveLength(reads)
   } finally {service.dispose()}
 })
+
+it('requests team_membership v2, formats owner transfer notices, and skips unrecognized future kinds without throwing',async()=>{
+  const session={userId:90,accessToken:'fake',refreshToken:'fake-refresh'}
+  const seenHeaders:Array<Record<string,string>|undefined>=[]
+  const post=vi.fn(async(path,body,_session,_signal,options)=>{
+    expect(path).toBe('/api/v1/chat/timeline/unified/v3')
+    seenHeaders.push(options?.extraHeaders)
+    return {
+      protocol_version:3,
+      chat_session_uid:body.chat_session_uid,
+      timeline_items:[
+        {event_id:'tm:1',kind:'team_membership',source:'team_membership',occurred_at:100,order_tie:'tm:1',content_status:'available',payload:{chat_session_uid:'group',team_name:'即我产品',kind:'owner_transferred_to_team'}},
+        {event_id:'tm:2',kind:'team_membership',source:'team_membership',occurred_at:200,order_tie:'tm:2',content_status:'available',payload:{chat_session_uid:'group',team_name:'即我产品',kind:'owner_transferred_to_user',actor_display_name:'张三'}},
+        {event_id:'tm:3',kind:'team_membership',source:'team_membership',occurred_at:300,order_tie:'tm:3',content_status:'available',payload:{chat_session_uid:'group',team_name:'即我产品',kind:'owner_transferred_to_user'}},
+        {event_id:'tm:4',kind:'team_membership',source:'team_membership',occurred_at:400,order_tie:'tm:4',content_status:'available',payload:{chat_session_uid:'group',team_name:'运营',kind:'left'}},
+        {event_id:'tm:5',kind:'team_membership',source:'team_membership',occurred_at:500,order_tie:'tm:5',content_status:'available',payload:{chat_session_uid:'group',team_name:'   ',kind:'joined'}},
+        {event_id:'tm:6',kind:'team_membership',source:'team_membership',occurred_at:600,order_tie:'tm:6',content_status:'available',payload:{chat_session_uid:'group',team_name:'即我产品',kind:'future_unknown_kind'}},
+      ],
+      sources:CHAT_TIMELINE_SOURCES.map(source=>({source,status:source==='team_membership'?'ready':'not_applicable',item_count:source==='team_membership'?6:0})),
+      complete:true,window_token:'window',older_cursor:'older',has_more:false,older_has_more:false,newer_has_more:false,
+    }
+  })
+  const runtime={requireSession:async()=>session,config:{environment:'test',fileStateDirectory:'virtual'},stateStore:{uniqueCode:async()=>'fake-key'},authenticatedChatPost:post}
+  const source=new SourceService(runtime as never,{} as never,{} as never)
+  const groupRef=await source.sealSourceRef(90,'group_chat','group','产品群')
+  const service=new UnifiedChatTimelineService(runtime as never,source,{projectChatTimelineItems:async()=>[]} as never,{} as never)
+  try {
+    const page=await service.read(groupRef)
+    expect(seenHeaders[0]).toEqual({'X-Jotmo-Team-Membership-Version':'2'})
+    expect(page.unified!.events.map(e=>e.kind==='notice'?e.text:'')).toEqual([
+      '群主已变更为「即我产品」团队',
+      '群主已由「即我产品」团队变更为 张三',
+      '群主已由「即我产品」团队变更为个人群主',
+      '运营团队退出了群聊',
+    ])
+  } finally {service.dispose()}
+})

@@ -46,7 +46,7 @@ import { cancelConversationFollow, followConversationBottom, scrollConversationT
 import { usePrivateMessageDnd } from './private-message-dnd.js'
 import { CopyLinkSnapshotContent } from './CopyLinkSnapshotContent.js'
 import { recordingShareTitle } from '../recording-forward-presentation.js'
-import { registerConversationWindowContent, readConversationWindowContent, restoreConversationWindowContent, type ConversationWindowBootstrap } from './conversation-window-bootstrap.js'
+import { registerConversationWindowContent, readConversationWindowContent, restoreConversationWindowContent, restoreConversationWindowUnreadFallbackGuard, type ConversationWindowBootstrap } from './conversation-window-bootstrap.js'
 import { ArkmeComposerInputStats, useArkmeComposerInputTimePreference } from './ArkmeComposerInputStats.js'
 import { OfflineContextMessageLink, useOfflineContextMessageLinks } from './offline-context/OfflineContextMessageLink.js'
 import { ArkmeMessageSelectionBar } from './ArkmeMessageSelectionBar.js'
@@ -76,7 +76,7 @@ import { ConversationReadAckQueue } from './conversation-read-ack-queue.js'
 import { WindowedTimelineRows } from './WindowedTimelineRows.js'
 import { ConversationViewportPersistence } from './conversation-viewport-persistence.js'
 import { ArkmeTimelinePublicNote } from './ArkmeTimelinePublicNote.js'
-import { mergeUnifiedTimelineWindow, type ArkmeTimelineMemberJoinEvent } from '../unified-chat-timeline.js'
+import { mergeUnifiedTimelineWindow, unifiedTimelineEventRowId, type ArkmeTimelineMemberJoinEvent } from '../unified-chat-timeline.js'
 import { MAX_ACTIVE_TIMELINE_EVENTS, MAX_ACTIVE_TIMELINE_TOKENS } from './unified-timeline-window.js'
 import { arkmeClipboardFiles, arkmeClipboardImageFiles } from './clipboard-files.js'
 export { arkmeClipboardFiles, arkmeClipboardImageFiles } from './clipboard-files.js'
@@ -170,7 +170,20 @@ import { UserPlus } from '@phosphor-icons/react/dist/csr/UserPlus'
 import { PrivateGroupCreateDialog } from './PrivateGroupCreateDialog.js'
 import { copyIdentityShareLink } from './IdentityCopyLinkButton.js'
 import { arkmeTopicPathNames } from './source-tree.js'
-import { withArkmeReadDeadline } from './read-deadline.js'
+import { ArkmeReadTimeoutError, withArkmeReadDeadline } from './read-deadline.js'
+import { ArkmeRequestQueueOverflowError } from '../request-coordinator.js'
+
+function isArkmeQueueOverflowError(error: unknown): boolean {
+  return error instanceof ArkmeRequestQueueOverflowError
+    || (error instanceof Error && error.name === 'ArkmeRequestQueueOverflowError')
+}
+
+function createTimeoutBudget(ms: number): { signal: AbortSignal; reason: ArkmeReadTimeoutError; cleanup: () => void } {
+  const controller = new AbortController()
+  const reason = new ArkmeReadTimeoutError()
+  const timer = setTimeout(() => { controller.abort(reason) }, Math.max(0, ms))
+  return { signal: controller.signal, reason, cleanup: () => clearTimeout(timer) }
+}
 import { ArkmeCallDetailDrawer } from './ArkmeCallDetailDrawer.js'
 import {
   Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
@@ -228,7 +241,7 @@ import type {
 import { projectRecordReedit, useRecordReeditSubmissions } from './record-reedit-submissions.js'
 import { hydrateRecordReeditEditor, useRecordReeditEditors, type ArkmeRecordReeditComposerState } from './record-reedit-editors.js'
 import { recordReeditBackground, RecordReeditAcceptanceUnknown } from './record-reedit-background.js'
-import { conversationEntryTracingEnabled, conversationViewportAroundCursor, readConversationAdjacentPage, readConversationTimelineEntry, readConversationTimelineWindow, readInitialConversationCache, isTimelineTransportFailure, invalidatesTimelineAccess, traceConversationEntry } from './conversation-timeline-refresh.js'
+import { conversationEntryTracingEnabled, conversationViewportAroundCursor, readConversationAdjacentPage, readConversationTimelineEntry, readConversationTimelineWindow, readInitialConversationCache, isAuthoritativeUnreadCoverageWindow, isTimelineTransportFailure, invalidatesTimelineAccess, maxContiguousUnreadSequence, traceConversationEntry } from './conversation-timeline-refresh.js'
 import { useScrollBottomVisibility } from './use-scroll-bottom-visibility.js'
 import { ArkmeConversationBottomControl } from './ArkmeConversationBottomControl.js'
 import { projectArkmeChatAttentionFromMuted } from '../chat-attention.js'
@@ -348,7 +361,7 @@ import {
   arkmeChatDirectory, arkmeChatTimelineDelta, arkmeInterwovenInvalidation,
   type ArkmeChatDirectorySnapshot,
   type ArkmeChatTimelineSourceDeltaSnapshot,
-  type ArkmeInterwovenInvalidationSnapshot,
+  type ArkmeInterwovenSourceInvalidationSnapshot,
 } from './chat-directory-store.js'
 import {
   ArkmeConversationMemoryCache,
@@ -365,6 +378,14 @@ import {
   arkmeConversationViewport, arkmeConversationAnchorOffset, arkmeConversationReadingDate, arkmeConversationTargetScrollTop, useConversationViewport,
   type ArkmeConversationViewportRestore,
 } from './conversation-viewport.js'
+import {
+  ConversationTimelineWatermarkTracker,
+  planWindowInvalidRecovery,
+  resolveRebuiltViewport,
+  unifiedWindowContainsAnchor,
+  unifiedWindowSourceAuthoritative,
+  type ScheduledTimelineRefreshReason,
+} from './conversation-timeline-coordinator.js'
 import {
   insertArkmeComposerMentionToken, reconcileArkmeComposerMentions, arkmeComposerAtomicDeletion,
   arkmeComposerCanSend,
@@ -503,9 +524,9 @@ const EMPTY_CHAT_DIRECTORY_SNAPSHOT: ArkmeChatDirectorySnapshot = {
   isRefreshing: false,
 }
 const EMPTY_CHAT_DELTA_SNAPSHOT: ArkmeChatTimelineSourceDeltaSnapshot = {
-  revision: 0, items: [], removedItemKeys: [], invalidationRevision: 0,
+  revision: 0, items: [], removedItemKeys: [], invalidationRevision: 0, windowMutationRevision: 0,
 }
-const EMPTY_INTERWOVEN_INVALIDATION: ArkmeInterwovenInvalidationSnapshot = Object.freeze({ revision: 0 })
+const EMPTY_INTERWOVEN_INVALIDATION: ArkmeInterwovenSourceInvalidationSnapshot = Object.freeze({ revision: 0, windowMutationRevision: 0 })
 const NOOP_SUBSCRIBE = (): (() => void) => () => undefined
 const INACTIVE_RECORD_INPUT_RECORDER: ArkmeBackgroundSoundRecorder = Object.freeze({
   async start() {},
@@ -1302,6 +1323,7 @@ interface ArkmeTimelineViewState {
   hasMore: boolean
   newerCursor: ArkmeTimelineCursor | undefined
   newerHasMore: boolean
+  commitRevision?: number | undefined
 }
 
 interface ArkmeComposerAsyncScope {
@@ -2417,14 +2439,22 @@ export function ArkmeSurface({
   const syncChanges = chatDelta.syncChanges
   const appliedSyncResets = useRef(new WeakSet<object>())
   const hideSyncWindow = syncReset?.access === 'restricted'
+    || syncReset?.access === 'recheck'
     || syncReset !== undefined && !appliedSyncResets.current.has(syncReset)
+  const removedItemKeySet = useMemo(() => (chatDelta.removedItemKeys.length ? new Set(chatDelta.removedItemKeys) : undefined), [chatDelta.removedItemKeys])
   const unifiedWindow = useMemo(() => hideSyncWindow ? undefined
-    : rawUnifiedWindow && syncChanges?.size ? projectCommittedChatWindow(rawUnifiedWindow, syncChanges) : rawUnifiedWindow,
-  [hideSyncWindow, rawUnifiedWindow, syncChanges])
+    : rawUnifiedWindow && (syncChanges?.size || removedItemKeySet?.size)
+      ? projectCommittedChatWindow(rawUnifiedWindow, syncChanges ?? new Map(), removedItemKeySet)
+      : rawUnifiedWindow,
+  [hideSyncWindow, rawUnifiedWindow, removedItemKeySet, syncChanges])
   const items = useMemo(() => {
     if (hideSyncWindow) return []
-    return syncChanges?.size ? rawItems.flatMap(item => projectCommittedChatMessage(item, syncChanges) ?? []) : rawItems
-  }, [hideSyncWindow, rawItems, syncChanges])
+    if (!syncChanges?.size && !removedItemKeySet?.size) return rawItems
+    return rawItems.flatMap(item => {
+      if (removedItemKeySet?.size && item.timelineItemKey && removedItemKeySet.has(item.timelineItemKey)) return []
+      return syncChanges?.size ? (projectCommittedChatMessage(item, syncChanges) ?? []) : [item]
+    })
+  }, [hideSyncWindow, rawItems, removedItemKeySet, syncChanges])
   const timelineBotPresentations = useTimelineBotPresentations(authenticatedAccountKey, conversationKey,
     timelineStateKey === conversationKey && !hideSyncWindow ? source?.sourceRef : undefined, items)
   useLayoutEffect(() => {
@@ -2592,8 +2622,11 @@ export function ArkmeSurface({
   const olderLoadError = olderLoadRef.current.error
   const [loadingNewer, setLoadingNewer] = useState(false)
   const [newerLoadFailure, setNewerLoadFailure] = useState<{ generation: number; windowRevision: number }>()
+  const [newerAutoPaused, setNewerAutoPaused] = useState<{ generation: number; windowRevision: number }>()
   const [newerResumeRevision, setNewerResumeRevision] = useState(0)
   const newerPreloadRef = useRef(new ConversationHistoryPreload())
+  const newerContinuationReadyRef = useRef<{ generation: number; windowRevision: number }>()
+  const newerLoadTokenRef = useRef(0)
   const newerTailCatchupRef = useRef<{ sourceKey: string; sequence: number }>()
   const timelineCommitRevisionRef = useRef(0)
   const pendingNewerAfterRefreshRef = useRef<{ generation: number; windowRevision: number; manual: boolean }>()
@@ -2622,7 +2655,7 @@ export function ArkmeSurface({
     if (transient) pendingMessageHighlightRef.current = afterMessageVisible(body, row, highlight)
     else highlight()
   }, [quoteNavigation.located])
-  const conversationTargetPagingRef = useRef({ revision: 0, pages: 0, aroundRequested: false })
+  const conversationTargetPagingRef = useRef({ revision: 0, generation: 0, pages: 0, aroundRequested: false })
   const conversationTargetLocatedRevisionRef = useRef(0)
   const conversationTargetAbortRef = useRef<AbortController>()
   const [error, setError] = useState(initialAuth?.status === 'binding-required' ? t('error.binding.required') : '')
@@ -3133,11 +3166,27 @@ export function ArkmeSurface({
       }
       const content = readConversationWindowContent(conversationCacheRef.current, sourceKey)
       return content && selfProfile?.avatarRef.trim() ? {...content, selfAvatarRef: selfProfile.avatarRef.trim()} : content
+    }, sourceKey => {
+      if (cacheAccountKeyRef.current !== authenticatedAccountKey) return undefined
+      return conversationCacheRef.current.getUnreadFallbackGuard(sourceKey)
     })
   }, [active, authenticatedAccountKey, conversationKey, selfProfile?.avatarRef])
   const timelineGenerationRef = useRef(0)
   const timelineWindowRevisionRef = useRef(0)
-  const appliedTimelineInvalidationsRef = useRef(new Map<string, number>())
+  const timelineWatermarksRef = useRef(new ConversationTimelineWatermarkTracker())
+  const accountKeyRef = useRef(authenticatedAccountKey)
+  accountKeyRef.current = authenticatedAccountKey
+  const watermarkScopeKey = (sourceKey: string) => `${accountKeyRef.current ?? 'logged-out'}:${sourceKey}`
+  const pendingTimelineReconcile = (
+    targetSourceKey: string,
+    canonicalChatSourceKey: string | undefined,
+    tailOnly: boolean,
+  ) => timelineWatermarksRef.current.evaluateReconcile(
+    watermarkScopeKey(targetSourceKey),
+    tailOnly,
+    arkmeChatTimelineDelta.getSnapshotForSource(targetSourceKey),
+    arkmeInterwovenInvalidation.getSnapshotForSource(targetSourceKey, canonicalChatSourceKey),
+  )
   const timelineForegroundRef = useRef({ key: '', revision: -1 })
   const entryRetryRef = useRef<string>()
   const entryClickRef = useRef<{ key: string; at: number }>()
@@ -3150,12 +3199,41 @@ export function ArkmeSurface({
     interwovenRevision: number
     latestSequence: number
     projectionRevision: number
+    scheduledReason?: ScheduledTimelineRefreshReason
   }>())
   const scheduledTimelineRefreshRef = useRef<() => void>(() => {})
   const liveTimelineTail = useMemo(() => new UnifiedTimelineLiveTail(), [authenticatedAccountKey, conversationKey])
   const readAckQueue = useMemo(() => new ConversationReadAckQueue(), [authenticatedAccountKey, conversationKey, activeConversation])
   useEffect(() => () => { readAckQueue.close() }, [readAckQueue])
-  const timelineRefreshScheduler = useMemo(() => new TimelineRefreshScheduler(() => scheduledTimelineRefreshRef.current()), [])
+  const activeWatermarkScopeKeyRef = useRef(watermarkScopeKey(conversationKey))
+  activeWatermarkScopeKeyRef.current = watermarkScopeKey(conversationKey)
+  const rawTimelineRefreshScheduler = useMemo(() => new TimelineRefreshScheduler(() => scheduledTimelineRefreshRef.current()), [])
+  const timelineRefreshScheduler = useMemo(() => ({
+    request(delayMillis?: number): void {
+      timelineWatermarksRef.current.scheduleRefreshReason(activeWatermarkScopeKeyRef.current, 'other')
+      rawTimelineRefreshScheduler.request(delayMillis)
+    },
+    requeuePreservingReason(delayMillis?: number): void {
+      rawTimelineRefreshScheduler.request(delayMillis)
+    },
+    requestMemberProfile(scopeKey: string): boolean {
+      if (!timelineWatermarksRef.current.scheduleRefreshReason(scopeKey, 'member-profile')) return false
+      rawTimelineRefreshScheduler.request()
+      return true
+    },
+    retry(key: string, reason: 'member-profile' | 'other' = 'other'): boolean {
+      const accepted = rawTimelineRefreshScheduler.retry(key)
+      if (accepted) timelineWatermarksRef.current.scheduleRefreshReason(activeWatermarkScopeKeyRef.current, reason)
+      return accepted
+    },
+    begin(consumesRefresh: boolean): () => void {
+      return rawTimelineRefreshScheduler.begin(consumesRefresh)
+    },
+    reset(): void {
+      rawTimelineRefreshScheduler.reset()
+      timelineWatermarksRef.current.clearScheduledRefreshReason()
+    },
+  }), [rawTimelineRefreshScheduler])
   useLayoutEffect(() => {
     timelineRefreshScheduler.reset()
     return () => {
@@ -3183,9 +3261,27 @@ export function ArkmeSurface({
   const unreadLocateReadScope = useRef<string>()
   const visibleUnreadLocateKey = `${authenticatedAccountKey}:${conversationKey}`
   const [unreadMarker, setUnreadMarker] = useState<{ scope: string; sequence: number; through: number }>()
+  const [unreadFallbackGuard, setUnreadFallbackGuard] = useState<{ scope: string; through?: number | undefined }>()
+  const unreadFallbackGuardRef = useRef<{ scope: string; through?: number | undefined }>()
+  const activateUnreadFallbackGuard = useCallback((scope: string, through: number | undefined) => {
+    const stored = through !== undefined ? { through } : {}
+    conversationCacheRef.current.setUnreadFallbackGuard(conversationKey, stored)
+    const next = { scope, ...stored }
+    unreadFallbackGuardRef.current = next
+    setUnreadFallbackGuard(next)
+  }, [conversationKey])
+  const clearUnreadFallbackGuard = useCallback((scope?: string) => {
+    if (scope !== undefined && unreadFallbackGuardRef.current?.scope !== scope
+      && conversationCacheRef.current.getUnreadFallbackGuard(conversationKey) === undefined) return
+    conversationCacheRef.current.setUnreadFallbackGuard(conversationKey, undefined)
+    unreadFallbackGuardRef.current = undefined
+    setUnreadFallbackGuard(undefined)
+  }, [conversationKey])
   const unreadEntryAttempt = useRef<string>()
+  const unreadEntryInFlightRef = useRef<{ scope: string; generation: number }>()
   const firstUnreadRequest = useRef<AbortController>()
   const unreadSelectionInFlight = useRef<typeof ui.conversationUnreadSelection>()
+  const pendingUnreadSyncResetLatestRef = useRef<{ scope: string; key: string; generation: number; started: boolean }>()
   const pendingConversationTargetLocateRef = useRef<{
     sourceKey: string
     itemUid: string
@@ -3197,6 +3293,8 @@ export function ArkmeSurface({
     transientHighlight?: boolean
     firstUnread?: boolean
     sequence?: number | undefined
+    fallbackThrough?: number | undefined
+    commitRevision?: number | undefined
   }>()
   const interwovenRequestRef = useRef<AbortController>()
   const interwovenGenerationRef = useRef(0)
@@ -3229,7 +3327,17 @@ export function ArkmeSurface({
     timelineRequestsRef.current.clear()
     conversationTargetAbortRef.current?.abort()
     conversationTargetAbortRef.current = undefined
+    conversationTargetPagingRef.current = {
+      revision: 0,
+      generation: timelineGenerationRef.current,
+      pages: 0,
+      aroundRequested: false,
+    }
     pendingConversationTargetLocateRef.current = undefined
+    const priorUnreadEntryInFlight = unreadEntryInFlightRef.current
+    const priorPendingSyncResetLatest = pendingUnreadSyncResetLatestRef.current
+    unreadEntryInFlightRef.current = undefined
+    pendingUnreadSyncResetLatestRef.current = undefined
     setHighlightedTargetUid('')
     interwovenGenerationRef.current += 1
     interwovenRequestRef.current?.abort()
@@ -3708,6 +3816,25 @@ export function ArkmeSurface({
     if (!source || !authenticatedAccountKey || cacheAccountKeyRef.current !== authenticatedAccountKey || firstUnreadRequest.current
       || arkmeUi.getSnapshot().conversationUnreadSelection?.sourceKey === conversationKey) return
     const current = getConversationReadSource() ?? source
+    const cachedFallbackGuard = conversationCacheRef.current.getUnreadFallbackGuard(conversationKey)
+    const fallbackGuard = unreadFallbackGuardRef.current?.scope === visibleUnreadLocateKey
+      ? unreadFallbackGuardRef.current
+      : cachedFallbackGuard !== undefined ? { scope: visibleUnreadLocateKey, ...cachedFallbackGuard } : undefined
+    if (fallbackGuard?.scope === visibleUnreadLocateKey) {
+      const cachedForGuard = conversationCacheRef.current.getTimeline(conversationKey)
+      const effectiveThrough = fallbackGuard.through ?? current.readSequence
+      if (!isAuthoritativeUnreadCoverageWindow(cachedForGuard?.unified, cachedForGuard?.cache)
+        || effectiveThrough === undefined) {
+        return
+      }
+      const seqs = (cachedForGuard?.items ?? [])
+        .map(item => item.sequence)
+        .filter((seq): seq is number => typeof seq === 'number' && Number.isSafeInteger(seq) && seq > 0)
+      const contiguousMax = maxContiguousUnreadSequence(seqs, effectiveThrough)
+      if (readSequence > contiguousMax) {
+        return
+      }
+    }
     if (current.unreadCount > 0 && current.readSequence !== undefined
       && unreadEntryAttempt.current !== visibleUnreadLocateKey) return
     if (readSequence <= (current.readSequence ?? 0)) return
@@ -3732,8 +3859,9 @@ export function ArkmeSurface({
       } catch (caught) {
         if (cacheAccountKeyRef.current !== authenticatedAccountKey) return
         if (caught instanceof ArkmeClientError && caught.body.code === 'source-read-pending') {
-          // The Host owns recovery. Only its read-ack event may confirm the directory watermark.
-          arkmeChatDirectory.rejectOptimisticRead(source.sourceRef, source.sourceKey, readSequence)
+          // The Host durably persisted this read intent for background recovery.
+          // Retain the optimistic unread badge reduction (confirmed readSequence stays server-authoritative
+          // until the Host emits read-ack) so switching conversations never bounces the badge back under proxy jitter.
           if (activeSourceKeyRef.current === conversationKey) showMessageActionStatus(tr('已保存阅读位置，联网后同步已读状态'))
           return
         }
@@ -3795,6 +3923,7 @@ export function ArkmeSurface({
     intent: 'latest' | 'return-to-latest' | 'foreground' | 'background' | 'tail' | 'pagination' | 'history' | 'refresh' | 'newer-refresh' = cursor === undefined ? 'latest' : 'pagination',
     catchupPass = 0,
     historyTiming?: HistoryPageTiming,
+    scheduledRefresh = false,
   ): Promise<void> => {
     if (source === undefined) return
     const sourceRef = source.sourceRef
@@ -3802,20 +3931,43 @@ export function ArkmeSurface({
     if (arkmeChatTimelineDelta.getSnapshotForSource(sourceKey).syncReset?.access === 'restricted') return
     const generation = timelineGenerationRef.current
     const recordMutationReadEpoch = recordMutations.readEpoch
-    const invalidationRevision = arkmeChatTimelineDelta.getSnapshotForSource(sourceKey).revision
+    const deltaStart = arkmeChatTimelineDelta.getSnapshotForSource(sourceKey)
+    const invalidationRevision = deltaStart.revision
+    const legacyInvalidationRevision = deltaStart.invalidationRevision
     const latestKnownSequence = Math.max(
       source.latestSequence ?? 0,
       getConversationReadSource()?.latestSequence ?? 0,
       arkmeChatTimelineDelta.getSnapshotForSource(sourceKey).latestSequence ?? 0,
     )
     const liveReadRevision = liveTimelineTail.readRevision
-    const interwovenRevision = arkmeInterwovenInvalidation.getSnapshotForSource(sourceKey,source.canonicalChatSourceKey).revision
+    const interwovenStart = arkmeInterwovenInvalidation.getSnapshotForSource(sourceKey, source.canonicalChatSourceKey)
+    const interwovenRevision = interwovenStart.revision
+    const pendingSyncResetLatest = pendingUnreadSyncResetLatestRef.current
+    const ownsSyncResetLatest = sourceIsChat && cursor === undefined && intent !== 'newer-refresh'
+      && pendingSyncResetLatest?.key === sourceKey && pendingSyncResetLatest.generation === generation
+      && arkmeUi.getSnapshot().conversationTarget === undefined
+    if (ownsSyncResetLatest) {
+      intent = 'return-to-latest'
+      const activeLatest = timelineRequestsRef.current.get('initial')
+      if (activeLatest?.returnToLatest && !activeLatest.controller.signal.aborted) {
+        const covered = activeLatest.invalidationRevision >= invalidationRevision
+          && activeLatest.interwovenRevision >= interwovenRevision
+          && activeLatest.latestSequence >= latestKnownSequence
+          && activeLatest.projectionRevision >= sourceProjectionRevision
+        if (!covered) timelineRefreshScheduler.request()
+        return
+      }
+    }
     let refreshWindow = intent === 'refresh' || intent === 'background' || intent === 'foreground' || intent === 'newer-refresh'
       ? conversationCacheRef.current.getTimeline(sourceKey) : undefined
-    if ((intent === 'refresh' || intent === 'background' || intent === 'foreground') && firstUnreadRequest.current) return
+    if ((intent === 'refresh' || intent === 'background' || intent === 'foreground') && firstUnreadRequest.current) {
+      if (scheduledRefresh) timelineWatermarksRef.current.clearScheduledRefreshReason(watermarkScopeKey(sourceKey))
+      return
+    }
     if ((intent === 'refresh' || intent === 'background' || intent === 'foreground') && conversationTargetAbortRef.current !== undefined
       && !conversationTargetAbortRef.current.signal.aborted) {
-      timelineRefreshScheduler.request()
+      if (scheduledRefresh) timelineRefreshScheduler.requeuePreservingReason()
+      else timelineRefreshScheduler.request()
       return
     }
     if ((intent === 'background' || intent === 'foreground') && conversationCacheRef.current.getTimeline(sourceKey)?.mode === 'around') return
@@ -3825,7 +3977,12 @@ export function ArkmeSurface({
         !request.controller.signal.aborted && (direction === 'initial' || direction === 'refresh')
         && request.invalidationRevision >= invalidationRevision && request.interwovenRevision >= interwovenRevision
         && request.latestSequence >= latestKnownSequence && request.projectionRevision >= sourceProjectionRevision)
-      if (!covered) timelineRefreshScheduler.request()
+      if (!covered) {
+        if (scheduledRefresh) timelineRefreshScheduler.requeuePreservingReason()
+        else timelineRefreshScheduler.request()
+      } else if (scheduledRefresh) {
+        timelineWatermarksRef.current.clearScheduledRefreshReason(watermarkScopeKey(sourceKey))
+      }
       return
     }
     const direction = intent === 'newer-refresh' ? 'newer'
@@ -3839,7 +3996,10 @@ export function ArkmeSurface({
       : `${sourceKey}:refresh:${invalidationRevision}`
     const activeRequest = timelineRequestsRef.current.get(direction)
     if (activeRequest !== undefined && !activeRequest.controller.signal.aborted
-      && activeRequest.requestKey === requestKey && intent !== 'return-to-latest') return
+      && activeRequest.requestKey === requestKey && intent !== 'return-to-latest') {
+      if (scheduledRefresh) timelineWatermarksRef.current.clearScheduledRefreshReason(watermarkScopeKey(sourceKey))
+      return
+    }
     if (intent === 'latest' || intent === 'return-to-latest') {
       timelineWindowRevisionRef.current += 1
       olderLoadRef.current = { preload: new ConversationHistoryPreload(), error: '' }
@@ -3860,21 +4020,41 @@ export function ArkmeSurface({
         if (target !== undefined) arkmeUi.consumeConversationTarget(target.revision)
       }
     }
-    const windowRevision = timelineWindowRevisionRef.current
+    let windowRevision = timelineWindowRevisionRef.current
     const startCommitRevision = timelineCommitRevisionRef.current
     const hadCachedTimeline = conversationCacheRef.current.getTimeline(sourceKey) !== undefined
     const controller = new AbortController()
     const entryTrace = direction === 'initial' ? entryTraceRef.current : undefined
+    const consumesRefresh = direction === 'refresh' || direction === 'initial'
+    const dispatchedRefreshReason: ScheduledTimelineRefreshReason = scheduledRefresh && consumesRefresh
+      ? timelineWatermarksRef.current.takeScheduledRefreshReason(watermarkScopeKey(sourceKey))
+      : 'none'
+    if (!scheduledRefresh && consumesRefresh) {
+      timelineWatermarksRef.current.clearScheduledRefreshReason(watermarkScopeKey(sourceKey))
+    }
+    let pendingMemberProfileCharge = dispatchedRefreshReason === 'member-profile'
+    let memberProfileTransportStarted = false
+    const settleMemberProfileCharge = () => {
+      if (!pendingMemberProfileCharge) return
+      pendingMemberProfileCharge = false
+      timelineWatermarksRef.current.chargeMemberProfileRetry(watermarkScopeKey(sourceKey))
+    }
     activeRequest?.controller.abort()
     timelineRequestsRef.current.set(direction, { controller, requestKey, returnToLatest: intent === 'return-to-latest',
-      invalidationRevision, interwovenRevision, latestSequence: latestKnownSequence, projectionRevision: sourceProjectionRevision })
-    const finishScheduledRead = timelineRefreshScheduler.begin(direction === 'refresh' || direction === 'initial')
+      invalidationRevision, interwovenRevision, latestSequence: latestKnownSequence, projectionRevision: sourceProjectionRevision,
+      ...(dispatchedRefreshReason !== 'none' ? { scheduledReason: dispatchedRefreshReason } : {}) })
+    const finishScheduledRead = timelineRefreshScheduler.begin(consumesRefresh)
     const readStartDeltas = new Map<string, ArkmeTimelineItem | undefined>()
     let page: ArkmeTimelinePage
     let rebuilt = false
     let rebuiltAround = false
+    let readingAroundRecovery = false
+    let lastReadReplacedGeneration = false
+    let rebuiltViewport: import('./conversation-memory-cache.js').ArkmeConversationViewportSnapshot | undefined
+    let rebuiltFallbackAnchorId: string | undefined
     let restoredLocalTimeline = false
     let restoredReadableTimeline = false
+    let fellBackToDeferredLocal = false
     let deferredLocalEntry: (() => Promise<ArkmeTimelinePage>) | undefined
     let initialSavedViewport: import('./conversation-memory-cache.js').ArkmeConversationViewportSnapshot | undefined
     try {
@@ -3910,6 +4090,7 @@ export function ArkmeSurface({
           setTimelineSkeletonKey(current => current === sourceKey ? '' : current)
         }
         if (offline) {
+          timelineWatermarksRef.current.clearScheduledRefreshReason(watermarkScopeKey(sourceKey))
           if (!conversationCacheRef.current.getTimeline(sourceKey)) setTimelineError(tr('离线时无法读取云端记录'))
           return
         }
@@ -3918,6 +4099,7 @@ export function ArkmeSurface({
       // For member chats the open window is already usable until the online event reconciles it.
       if (sourceIsChat && source.accessKind !== 'team_delegation' && offline && hadCachedTimeline
         && cursor === undefined && intent !== 'return-to-latest' && intent !== 'newer-refresh') {
+        timelineWatermarksRef.current.clearScheduledRefreshReason(watermarkScopeKey(sourceKey))
         setTimelineLoadingKey(current => current === sourceKey ? '' : current)
         setTimelineSkeletonKey(current => current === sourceKey ? '' : current)
         return
@@ -4008,19 +4190,46 @@ export function ArkmeSurface({
         entryTrace?.('network-start')
         const start = new Map((sourceIsChat ? arkmeChatTimelineDelta.getSnapshotForSource(sourceKey).items : [])
           .map(item => [item.itemUid, item]))
+        const isCacheOnly = pageCursor?.unified?.cacheOnly === true
+        const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false
+        let queueEntered = false
+        let transportStarted = false
+        const transportLifecycle = !isCacheOnly && pendingMemberProfileCharge
+          ? {
+            onQueueEnter: () => { queueEntered = true },
+            onTransportStart: () => { transportStarted = true; memberProfileTransportStarted = true },
+          }
+          : undefined
         const send = (historyTrace?: import('../sdk/index.js').ArkmeSdkTransportOptions['historyTrace']) => callArkme<ArkmeTimelinePage>('source.timeline', {
           sourceRef, limit: refreshWindow === undefined || refreshWindow.unified && pageCursor === undefined ? limit : 100,
           ...(sourceIsChat ? { deferBotProfiles: true } : {}),
           ...(sourceIsChat && !restoredReadableTimeline && intent === 'foreground' ? { firstPaint: true } : {}),
           ...(sourceIsChat && (restoredReadableTimeline || intent === 'refresh' || intent === 'background' || intent === 'tail') ? { background: true } : {}),
           ...(pageCursor === undefined ? {} : { cursor: pageCursor }),
-        }, signal, ...(historyTrace ? [{ historyTrace }] : []))
-        const result = historyTiming && timingKind ? await historyTiming.request(timingKind, send) : await send()
+        }, signal, ...(historyTrace || transportLifecycle ? [{
+          ...(historyTrace ? { historyTrace } : {}),
+          ...(transportLifecycle ? { transportLifecycle } : {}),
+        }] : []))
+        let result: ArkmeTimelinePage
+        try {
+          result = historyTiming && timingKind ? await historyTiming.request(timingKind, send) : await send()
+        } catch (caught) {
+          const rejectedBeforeTransport = isArkmeQueueOverflowError(caught)
+            || isArkmeRequestAbort(caught, controller.signal)
+            || (queueEntered && !transportStarted)
+          if (!isCacheOnly && !isOfflineNow && !rejectedBeforeTransport) {
+            settleMemberProfileCharge()
+          }
+          throw caught
+        }
+        if (!isCacheOnly && !isOfflineNow && (!queueEntered || transportStarted)) settleMemberProfileCharge()
         entryTrace?.('network-ready')
         for (const item of result.items) readStartDeltas.set(item.itemUid, start.get(item.itemUid))
         return result
       }, { signal }), controller.signal)
       const readPage = (pageCursor?: ArkmeTimelineCursor) => {
+        const unifiedMode = pageCursor?.unified?.mode ?? (pageCursor === undefined ? 'initial' : undefined)
+        lastReadReplacedGeneration = unifiedMode === 'initial' || unifiedMode === 'around'
         if (source.kind === 'send_to_self' && pageCursor?.itemUid && pageCursor.sendAtMillis !== undefined) {
           const boundary = { itemUid: pageCursor.itemUid, sendAtMillis: pageCursor.sendAtMillis }
           const local = () => readTimelinePage(selfFeedLocalCursor(boundary), 'fallback')
@@ -4071,33 +4280,83 @@ export function ArkmeSurface({
             })
       } catch (caught) {
         if (!(caught instanceof ArkmeClientError) || caught.body.code !== 'chat-timeline-window-invalid') throw caught
-        const reading = conversationCacheRef.current.getViewport(sourceKey)
-        if (refreshWindow?.unified && reading?.anchorId && !reading.stickToBottom) {
-          const event = refreshWindow.unified.events.find(event => `message:${event.eventId}` === reading.anchorId)
-          const anchor = conversationViewportAroundCursor(reading) ? reading
-            : event?.kind === 'message' && event.item.recordOwnerUserId !== undefined
-            ? { ...reading, messageAnchor: { itemUid: event.item.itemUid, recordOwnerUserId: event.item.recordOwnerUserId } } : undefined
-          if (!anchor) {
-            throw new Error('阅读窗口已过期，已保留当前位置，请通过搜索或日历重新定位')
+        const recoveryPlan = planWindowInvalidRecovery({
+          recoveryWindow: refreshWindow ?? conversationCacheRef.current.getTimeline(sourceKey),
+          savedReading: conversationCacheRef.current.getViewport(sourceKey),
+          liveReading: bodyRef.current && bodyRef.current.clientHeight > 0 && bodyRef.current.scrollHeight > 0
+            ? arkmeConversationViewport(bodyRef.current)
+            : undefined,
+        })
+        if (recoveryPlan.kind === 'preserve-error') {
+          throw new Error(recoveryPlan.message)
+        }
+        if (recoveryPlan.kind === 'around') {
+          readingAroundRecovery = true
+          if (recoveryPlan.fallbackAnchorId && recoveryPlan.fallbackAnchorId !== recoveryPlan.viewport.anchorId) {
+            // Visible row was a non-anchorable card (e.g. world_public). Read around its nearest
+            // anchorable neighbor; only commit the fallback window when the card's source is
+            // authoritatively accounted for (not a transient `gap`) and the neighbor is present.
+            const candidate = await readPage(conversationViewportAroundCursor(recoveryPlan.viewport))
+            controller.signal.throwIfAborted()
+            if (recoveryPlan.viewport.anchorId && unifiedWindowContainsAnchor(candidate.unified, recoveryPlan.viewport.anchorId)) {
+              page = candidate
+              rebuiltViewport = recoveryPlan.viewport
+              rebuiltFallbackAnchorId = recoveryPlan.fallbackAnchorId
+            } else if (unifiedWindowContainsAnchor(candidate.unified, recoveryPlan.fallbackAnchorId)
+              && unifiedWindowSourceAuthoritative(candidate.unified, recoveryPlan.fallbackSource)) {
+              page = candidate
+              rebuiltViewport = recoveryPlan.viewport
+              rebuiltFallbackAnchorId = recoveryPlan.fallbackAnchorId
+            } else {
+              throw new Error('已保留阅读位置，暂时无法恢复该历史消息，请重试或重新定位')
+            }
+          } else {
+            page = await readConversationTimelineEntry(recoveryPlan.viewport, readPage, controller.signal)
+            rebuiltViewport = recoveryPlan.viewport
           }
-          page = await readConversationTimelineEntry(anchor, readPage, controller.signal)
           rebuiltAround = true
-        } else page = await readPage()
+        } else {
+          page = await readPage()
+          rebuiltViewport = { scrollTop: 0, stickToBottom: true }
+        }
         rebuilt = true
       }
       // Mounted reaction rows load their own state without delaying the message body.
     } catch (caught) {
+      if (memberProfileTransportStarted && !isArkmeRequestAbort(caught, controller.signal)) {
+        settleMemberProfileCharge()
+      }
       if (isArkmeRequestAbort(caught, controller.signal) || generation !== timelineGenerationRef.current
-        || windowRevision !== timelineWindowRevisionRef.current) return
+        || windowRevision !== timelineWindowRevisionRef.current) {
+        if (pendingMemberProfileCharge && !memberProfileTransportStarted
+          && generation === timelineGenerationRef.current
+          && windowRevision === timelineWindowRevisionRef.current
+          && timelineRequestsRef.current.get(direction)?.controller === controller) {
+          timelineWatermarksRef.current.scheduleRefreshReason(watermarkScopeKey(sourceKey), 'member-profile')
+        }
+        return
+      }
       const selfAccessChanged = source.kind === 'send_to_self' && (invalidatesTimelineAccess(caught) || caught instanceof ArkmeClientError
         && selfFeedAuthorityChanged(caught.body.code))
-      if (selfAccessChanged || sourceIsChat && invalidatesTimelineAccess(caught,
-        !initialSavedViewport?.messageAnchor && !(intent === 'newer-refresh' && refreshWindow?.mode === 'around') && cursor === undefined)) {
+      const missingConversationRead = !readingAroundRecovery
+        && ((cursor?.unified !== undefined && cursor.unified.mode !== 'around')
+          || (cursor === undefined
+            && !(initialSavedViewport !== undefined && conversationViewportAroundCursor(initialSavedViewport) !== undefined)
+            && !(intent === 'newer-refresh' && refreshWindow?.mode === 'around')))
+      if (selfAccessChanged || sourceIsChat && invalidatesTimelineAccess(caught, missingConversationRead)) {
+        // Abort competing in-flight timeline reads so they cannot repopulate a revoked window.
+        for (const [activeDirection, request] of timelineRequestsRef.current) {
+          if (request.controller !== controller) {
+            request.controller.abort()
+            timelineRequestsRef.current.delete(activeDirection)
+          }
+        }
         if (selfAccessChanged) {
           setBlockedSelfTaskScope(sourceKey)
           messageMerge.forget(sourceKey, conversationCacheRef.current.getTimeline(sourceKey)?.items.map(item => item.itemUid) ?? [])
         }
         conversationCacheRef.current.forgetTimeline(sourceKey)
+        timelineWatermarksRef.current.clearPendingMemberProfiles(watermarkScopeKey(sourceKey))
         liveTimelineTail.clear()
         setInterwovenMoments([])
         setTimelineView(current => current.sourceKey !== sourceKey ? current : {
@@ -4105,31 +4364,68 @@ export function ArkmeSurface({
           aroundSequenceRange: undefined, aiPolishSettings: undefined, nextCursor: undefined, newerCursor: undefined,
         })
         setTimelineError(errorMessage(caught))
+        if (ownsSyncResetLatest && pendingUnreadSyncResetLatestRef.current === pendingSyncResetLatest) {
+          pendingUnreadSyncResetLatestRef.current = undefined
+        }
         throw caught
       }
       // A failed background checkpoint cannot invalidate already confirmed rows.
       // Keep freshness honest without inserting banners into the reading geometry.
       const cached = conversationCacheRef.current.getTimeline(sourceKey)
-      if (intent !== 'newer-refresh' && caught instanceof ArkmeClientError && caught.body.code === 'chat-timeline-stale'
-        && caught.body.retryable && timelineRefreshScheduler.retry(`${sourceKey}:${invalidationRevision}:${interwovenRevision}`)) return
-      if ((intent === 'refresh' || intent === 'background' || restoredLocalTimeline) && cached !== undefined
+      const memberProfileDeferredBeforeTransport = pendingMemberProfileCharge && !memberProfileTransportStarted
+      if (memberProfileDeferredBeforeTransport) {
+        timelineWatermarksRef.current.scheduleRefreshReason(watermarkScopeKey(sourceKey), 'member-profile')
+      }
+      const retryReason: 'member-profile' | 'other' = memberProfileDeferredBeforeTransport ? 'member-profile' : 'other'
+      const refreshReconcile = direction === 'refresh' && cached?.unified !== undefined
+        ? pendingTimelineReconcile(sourceKey, source.canonicalChatSourceKey, cached.mode === 'around' && cached.newerHasMore === true)
+        : undefined
+      const isRetryableTimelineStale = intent !== 'newer-refresh'
+        && caught instanceof ArkmeClientError
+        && caught.body.code === 'chat-timeline-stale'
+        && caught.body.retryable
+      if (isRetryableTimelineStale) {
+        const staleRetryKey = refreshReconcile?.pending
+          ? refreshReconcile.retryKey
+          : `${sourceKey}:${invalidationRevision}:${interwovenRevision}`
+        if (timelineRefreshScheduler.retry(staleRetryKey, retryReason)) return
+      }
+      const isDeferredQueueFailure = isArkmeQueueOverflowError(caught)
+        || (memberProfileDeferredBeforeTransport && caught instanceof ArkmeReadTimeoutError)
+      if ((intent === 'refresh' || intent === 'background' || intent === 'tail' || restoredLocalTimeline) && cached !== undefined
         && (cached.items.length > 0 || (cached.unified?.events.length ?? 0) > 0)
-        && isArkmeTransientReadFailure(caught)) {
+        && (isArkmeTransientReadFailure(caught) || isDeferredQueueFailure)) {
         if (cached.cache !== undefined && !cached.cache.stale) {
           const cache = { ...cached.cache, stale: true }
           conversationCacheRef.current.storeTimeline(sourceKey, { ...cached, cache })
           setTimelineView(current => current.sourceKey === sourceKey ? { ...current, cache } : current)
         }
+        if (!isRetryableTimelineStale && refreshReconcile?.pending) {
+          timelineRefreshScheduler.retry(refreshReconcile.retryKey, retryReason)
+        } else if (isDeferredQueueFailure && intent !== 'tail') {
+          timelineRefreshScheduler.retry(`queue:${sourceKey}:${windowRevision}`, retryReason)
+        }
+        // Let foreground-entry `tail` propagate transient failures to its caller so it schedules
+        // a coalesced follow-up refresh once upstream recovers, while still keeping cached rows stale.
+        if (intent === 'tail') throw caught
         return
+      }
+      if (!isRetryableTimelineStale && refreshReconcile?.pending
+        && caught instanceof ArkmeClientError && caught.body.code === 'arkme-timeout') {
+        timelineRefreshScheduler.retry(refreshReconcile.retryKey, retryReason)
       }
       if (!deferredLocalEntry || !isTimelineTransportFailure(caught)) {
         entryTrace?.('failed')
+        if (ownsSyncResetLatest && pendingUnreadSyncResetLatestRef.current === pendingSyncResetLatest) {
+          pendingUnreadSyncResetLatestRef.current = undefined
+        }
         throw caught
       }
       // The browser may have an active interface while the upstream is unreachable.
       // Reopen the exact durable window, under the current Host authorization.
+      fellBackToDeferredLocal = true
       page = await deferredLocalEntry()
-      if (page.cache) page = { ...page, cache: { ...page.cache, stale: true } }
+      page = { ...page, cache: page.cache ? { ...page.cache, stale: true } : { origin: 'local', persistence: 'committed', stale: true } }
     } finally {
       if (timelineRequestsRef.current.get(direction)?.controller === controller) {
         timelineRequestsRef.current.delete(direction)
@@ -4142,6 +4438,7 @@ export function ArkmeSurface({
         pendingNewerAfterRefreshRef.current = undefined
         newerPreloadRef.current.leaveThreshold()
         if (pending.manual) pendingManualNewerRef.current = { generation, windowRevision }
+        else newerContinuationReadyRef.current = { generation, windowRevision }
         setNewerResumeRevision(value => value + 1)
       }
     }
@@ -4168,13 +4465,38 @@ export function ArkmeSurface({
       const cached = conversationCacheRef.current.getTimeline(sourceKey)
       let canonical = rebuilt || direction === 'refresh' || intent === 'newer-refresh' || restoredLocalTimeline ? page.unified : mergeUnifiedTimelineWindow(cached?.unified, page.unified,
         cursor?.unified?.mode ?? 'initial')
-      // A local body commit may lead the structure endpoint. Keep its explicitly
-      // partial latest tail until that endpoint actually reaches the same frontier.
-      const keepingLocalTail = cached?.mode === 'latest' && cached.unified?.windowTokens.length === 0
+      const scopeKey = watermarkScopeKey(sourceKey)
+      const removedKeys = new Set(arkmeChatTimelineDelta.getSnapshotForSource(sourceKey).removedItemKeys)
+      messageMerge.removeOccurrences(sourceKey, removedKeys)
+      liveTimelineTail.remove(removedKeys)
+      messageMerge.forget(sourceKey, (cached?.items ?? []).filter(item => removedKeys.has(item.timelineItemKey ?? '')).map(item => item.itemUid))
+      const cachedTailMessages = cached?.mode === 'latest' && (direction === 'initial' || direction === 'refresh' || intent === 'newer-refresh')
+        ? (cached.unified?.events ?? []).flatMap(event => event.kind === 'message'
+          && !removedKeys.has(event.item.timelineItemKey ?? '')
+          ? [{ ...event.item, timelineEventId: event.eventId, timelineOrderTie: event.orderTie }] : [])
+        : []
+      // A local body commit may lead the structure endpoint. When the server returned an
+      // anchored window (`windowTokens.length > 0`) whose message source is ready and
+      // `liveTimelineTail` can bridge contiguously to the local confirmed frontier, adopt
+      // the server's `windowTokens`, cursors, and any auxiliary source gap/stale flags
+      // instead of staying stuck in a tokenless local slice (`mode=initial` loop).
+      let keepingLocalTail = false
+      const wantsLocalTailKeep = cached?.mode === 'latest' && cached.unified?.windowTokens.length === 0
         && !cached.unified.complete && !canonical.newerHasMore && (direction === 'initial' || direction === 'refresh' || intent === 'newer-refresh')
         && unifiedTimelineMessageSequence(cached.unified) > unifiedTimelineMessageSequence(canonical)
-      if (keepingLocalTail) canonical = cached.unified!
-      const removedKeys = new Set(arkmeChatTimelineDelta.getSnapshotForSource(sourceKey).removedItemKeys)
+      if (wantsLocalTailKeep) {
+        const cleanedCached = removeUnifiedTimelineItems(cached.unified!, removedKeys)
+        const cachedEffectiveSequence = unifiedTimelineMessageSequence(cleanedCached)
+        const messagesReady = canonical.complete
+          || canonical.sources.some(sourceStatus => sourceStatus.source === 'messages' && sourceStatus.status === 'ready')
+        const bridged = canonical.windowTokens.length > 0 && messagesReady && cachedTailMessages.length > 0
+          ? liveTimelineTail.receive(removeUnifiedTimelineItems(canonical, removedKeys), cachedTailMessages, { allowAuxiliaryGap: true })
+          : undefined
+        if (!bridged || unifiedTimelineMessageSequence(bridged) < cachedEffectiveSequence) {
+          keepingLocalTail = true
+          canonical = cached.unified!
+        }
+      }
       const recall = recentRecall.current
       if (recall?.sourceKey === sourceKey && recall.generation === generation && recall.windowRevision === windowRevision) {
         const observed = page.unified.events.some(event => event.kind === 'notice'
@@ -4184,17 +4506,16 @@ export function ArkmeSurface({
         // A read between the deletion hint and the canonical notice can omit the row entirely.
         else canonical = projectChatRecall(canonical, recall.notice)
       }
-      messageMerge.removeOccurrences(sourceKey, removedKeys)
-      liveTimelineTail.remove(removedKeys)
-      messageMerge.forget(sourceKey, (cached?.items ?? []).filter(item => removedKeys.has(item.timelineItemKey ?? '')).map(item => item.itemUid))
-      if (cached?.mode === 'latest' && (direction === 'initial' || direction === 'refresh' || intent === 'newer-refresh')) {
+      if (!wantsLocalTailKeep && cachedTailMessages.length > 0) {
         // A previously confirmed tail can also lead a later structure read.
         // Reuse the bounded contiguous overlay instead of letting rows regress.
-        liveTimelineTail.receive(canonical, (cached.unified?.events ?? []).flatMap(event => event.kind === 'message'
-          && !removedKeys.has(event.item.timelineItemKey ?? '')
-          ? [{ ...event.item, timelineEventId: event.eventId, timelineOrderTie: event.orderTie }] : []))
+        liveTimelineTail.receive(canonical, cachedTailMessages)
       }
-      const unified = liveTimelineTail.reconcile(removeUnifiedTimelineItems(canonical, removedKeys), direction === 'initial' || direction === 'refresh' || intent === 'newer-refresh' || rebuilt ? liveReadRevision : -1)
+      const unified = liveTimelineTail.reconcile(
+        removeUnifiedTimelineItems(canonical, removedKeys),
+        direction === 'initial' || direction === 'refresh' || intent === 'newer-refresh' || intent === 'tail' || rebuilt ? liveReadRevision : -1,
+        !keepingLocalTail && !fellBackToDeferredLocal ? page.unified : undefined,
+      )
       if (unified.events.length > MAX_ACTIVE_TIMELINE_EVENTS || unified.windowTokens.length > MAX_ACTIVE_TIMELINE_TOKENS) {
         throw new Error('已加载历史较多，请通过搜索或日历重新定位后继续')
       }
@@ -4205,8 +4526,8 @@ export function ArkmeSurface({
         arkmeChatTimelineDelta.getSnapshotForSource(sourceKey).latestSequence ?? 0,
       )
       const unifiedMessageSequence = unifiedTimelineMessageSequence(unified)
-      const cachedHistory = (direction === 'older' || direction === 'newer') && page.cache?.origin === 'local' && cached !== undefined
-      const effectiveCache = keepingLocalTail || cachedHistory ? cached.cache
+      const cachedHistory = !fellBackToDeferredLocal && (direction === 'older' || direction === 'newer') && page.cache?.origin === 'local' && cached !== undefined
+      const effectiveCache = keepingLocalTail || cachedHistory ? cached?.cache
         : !liveTimelineTail.hasPending ? page.cache : { origin: 'network' as const, persistence: 'deferred' as const, stale: true }
       const authoritativeLatestTail = !unified.newerHasMore && unified.complete && unified.windowTokens.length > 0
         && effectiveCache?.stale !== true
@@ -4229,21 +4550,70 @@ export function ArkmeSurface({
         ...(unified.newerCursor ? { newerCursor: { unified: { mode: 'newer', cursor: unified.newerCursor } } } : {}),
         ...(cached?.aiPolishSettings ? { aiPolishSettings: cached.aiPolishSettings } : {}),
       }
+      const replacedWindowGeneration = !keepingLocalTail
+        && cached?.unified !== undefined
+        && (rebuilt || fellBackToDeferredLocal || lastReadReplacedGeneration)
       const changed = !arkmeConversationTimelineContentEqual(cached, snapshot)
       timelineCommitRevisionRef.current += 1
+      if (replacedWindowGeneration) {
+        // Whole-window replacements mint a new server generation; advance the window revision and
+        // discard any in-flight older/newer pagination issued against the previous generation.
+        windowRevision = ++timelineWindowRevisionRef.current
+        for (const [activeDirection, request] of timelineRequestsRef.current) {
+          if (activeDirection === 'older' || activeDirection === 'newer') {
+            request.controller.abort()
+            timelineRequestsRef.current.delete(activeDirection)
+          }
+        }
+        olderLoadRef.current = { preload: new ConversationHistoryPreload(), error: '' }
+        newerPreloadRef.current = new ConversationHistoryPreload()
+        newerTailCatchupRef.current = undefined
+        pendingNewerAfterRefreshRef.current = undefined
+        pendingManualNewerRef.current = undefined
+        newerContinuationReadyRef.current = undefined
+        setLoadingOlder(false)
+        setLoadingNewer(false)
+        if (recentRecall.current?.sourceKey === sourceKey && recentRecall.current.generation === generation) {
+          recentRecall.current = { ...recentRecall.current, windowRevision }
+        }
+      }
       conversationCacheRef.current.storeTimeline(sourceKey, snapshot)
-      appliedTimelineInvalidationsRef.current.set(sourceKey, Math.max(appliedTimelineInvalidationsRef.current.get(sourceKey) ?? 0, invalidationRevision))
+      const tailOnlyHistoricalWindow = mode === 'around' && unified.newerHasMore
+      const authoritativeRead = unified.complete && !keepingLocalTail && !cachedHistory
+        && !fellBackToDeferredLocal && page.cache?.stale !== true
+      timelineWatermarksRef.current.commitUnifiedRead(scopeKey, {
+        direction,
+        tailOnly: tailOnlyHistoricalWindow,
+        authoritative: authoritativeRead,
+        deltaStart,
+        interwovenStart,
+      })
       if (changed || intent === 'return-to-latest') {
         const body = bodyRef.current
         const followLatest = intent === 'refresh' || intent === 'background' || intent === 'tail'
         // Appending a newer history page below the viewport preserves existing row positions;
-        // avoid rewriting scrollTop with an anchor restore while the user is scrolling downward.
-        if (!(direction === 'newer' && intent === 'history' && (hadCachedTimeline || restoredLocalTimeline))) {
-          pendingViewportRestoreRef.current = { sourceKey, followLatest,
-            viewport: intent === 'return-to-latest' ? { scrollTop: 0, stickToBottom: true }
-              : !hadCachedTimeline && !restoredLocalTimeline ? initialSavedViewport
-                : body === null ? conversationCacheRef.current.getViewport(sourceKey)
-                  : arkmeConversationViewport(body, followLatest ? 'latest-anchor' : intent === 'history' || intent === 'newer-refresh' || direction === 'newer' ? 'history' : undefined) }
+        // avoid rewriting scrollTop with an anchor restore while scrolling downward, unless a
+        // `chat-timeline-window-invalid` recovery rebuilt the entire window.
+        if (rebuilt || !(direction === 'newer' && intent === 'history' && (hadCachedTimeline || restoredLocalTimeline))) {
+          const resolvedRebuiltViewport = rebuilt
+            ? resolveRebuiltViewport({
+              rebuiltWindow: unified,
+              liveViewport: body === null ? undefined
+                : arkmeConversationViewport(body, rebuiltViewport?.stickToBottom ? 'latest-anchor' : 'history'),
+              plannedViewport: rebuiltViewport,
+              fallbackAnchorId: rebuiltFallbackAnchorId,
+              measureAnchorOffset: body === null ? undefined : id => arkmeConversationAnchorOffset(body, id),
+            })
+            : undefined
+          pendingViewportRestoreRef.current = {
+            sourceKey,
+            followLatest: rebuilt && resolvedRebuiltViewport !== undefined ? resolvedRebuiltViewport.stickToBottom === true : followLatest,
+            viewport: rebuilt && resolvedRebuiltViewport !== undefined ? resolvedRebuiltViewport
+              : intent === 'return-to-latest' ? { scrollTop: 0, stickToBottom: true }
+                : !hadCachedTimeline && !restoredLocalTimeline ? initialSavedViewport
+                  : body === null ? conversationCacheRef.current.getViewport(sourceKey)
+                    : arkmeConversationViewport(body, followLatest ? 'latest-anchor' : intent === 'history' || intent === 'newer-refresh' || direction === 'newer' ? 'history' : undefined),
+          }
         } else if (pendingViewportRestoreRef.current?.sourceKey === sourceKey && pendingViewportRestoreRef.current.followLatest) {
           pendingViewportRestoreRef.current = undefined
         }
@@ -4266,19 +4636,61 @@ export function ArkmeSurface({
       }
       setTimelineLoadingKey(current => current === sourceKey ? '' : current)
       setTimelineSkeletonKey(current => current === sourceKey ? '' : current)
+      if (ownsSyncResetLatest && pendingUnreadSyncResetLatestRef.current === pendingSyncResetLatest) {
+        pendingUnreadSyncResetLatestRef.current = undefined
+      }
       if (intent === 'return-to-latest') setHighlightedTargetUid('')
+      let scheduledNewerTailCatchup = false
       if (generation === timelineGenerationRef.current && windowRevision === timelineWindowRevisionRef.current
         && direction === 'newer' && (intent !== 'newer-refresh' || mode === 'latest' && !unified.newerCursor) && !unified.newerHasMore && unified.complete
         && latestAfterRead > unifiedMessageSequence
         && (newerTailCatchupRef.current?.sourceKey !== sourceKey || newerTailCatchupRef.current.sequence < latestAfterRead)) {
         newerTailCatchupRef.current = { sourceKey, sequence: latestAfterRead }
         timelineRefreshScheduler.request(250)
+        scheduledNewerTailCatchup = true
       }
+      const latestDeltaAfterRead = arkmeChatTimelineDelta.getSnapshotForSource(sourceKey)
+      const latestInterwovenAfterRead = arkmeInterwovenInvalidation.getSnapshotForSource(sourceKey, source.canonicalChatSourceKey)
+      const needsPostReadCatchup = timelineWatermarksRef.current.needsCatchupAfterUnifiedRead(scopeKey, {
+        tailOnly: tailOnlyHistoricalWindow,
+        deltaStart,
+        interwovenStart,
+        latestDelta: latestDeltaAfterRead,
+        latestInterwoven: latestInterwovenAfterRead,
+      })
+      const replacesWindow = direction === 'initial' || direction === 'refresh' || intent === 'newer-refresh' || rebuilt
+      const memberProfilesState = !cachedHistory
+        ? timelineWatermarksRef.current.reconcileMemberProfiles(scopeKey, {
+          replacesWindow,
+          pageEvents: page.unified,
+          windowEvents: unified,
+          memberProfilesPending: page.cache?.memberProfilesPending === true,
+        })
+        : undefined
       if (generation === timelineGenerationRef.current && windowRevision === timelineWindowRevisionRef.current
-        && (arkmeChatTimelineDelta.getSnapshotForSource(sourceKey).revision > (appliedTimelineInvalidationsRef.current.get(sourceKey) ?? invalidationRevision)
-          || arkmeInterwovenInvalidation.getSnapshotForSource(sourceKey,source.canonicalChatSourceKey).revision > interwovenRevision)) {
-        if (catchupPass < 2) await loadTimeline(undefined, true, 40, 'refresh', catchupPass + 1)
+        && needsPostReadCatchup) {
+        if (direction !== 'newer' && !(tailOnlyHistoricalWindow && direction === 'older') && catchupPass < 2) await loadTimeline(undefined, true, 40, 'refresh', catchupPass + 1)
         else timelineRefreshScheduler.request()
+      } else if (generation === timelineGenerationRef.current && windowRevision === timelineWindowRevisionRef.current
+        && (direction === 'refresh' && !authoritativeRead
+          || direction === 'newer'
+          || direction === 'older' && !cachedHistory
+          || memberProfilesState?.canSchedule === true)) {
+        const reconcile = pendingTimelineReconcile(sourceKey, source.canonicalChatSourceKey, tailOnlyHistoricalWindow)
+        const shouldRetryAfterPaging = reconcile.deltaPending || (reconcile.interwovenPending && reconcile.interwovenScheduled)
+        let scheduled = false
+        if (direction === 'refresh' && !authoritativeRead ? reconcile.pending : (direction === 'newer' || direction === 'older') && shouldRetryAfterPaging) {
+          const pageCursor = direction === 'newer' ? unified.newerCursor : unified.olderCursor
+          scheduled = timelineRefreshScheduler.retry(direction === 'refresh'
+            ? reconcile.retryKey
+            : `${reconcile.retryKey}:${direction}:${pageCursor ?? 'end'}`)
+        }
+        if (!scheduled && !scheduledNewerTailCatchup && memberProfilesState?.canSchedule) {
+          // Member-profile retry budget is owned by ConversationTimelineWatermarkTracker per window;
+          // ordinary reconcile/catchup/realtime refreshes keep priority (`other`) on the shared timer
+          // and a slot is only charged right before an actual member-profile network read dispatches.
+          timelineRefreshScheduler.requestMemberProfile(scopeKey)
+        }
       }
       return
     }
@@ -4349,8 +4761,12 @@ export function ArkmeSurface({
     const releasedMoments = conversationCacheRef.current.storeTimeline(sourceKey, snapshot)
     const readIds = new Set(page.items.map(item => item.itemUid))
     conversationCacheRef.current.consumeTimelineDeltaItems(sourceKey, (delta?.items ?? []).filter(item => readIds.has(item.itemUid)))
-    if (cursor === undefined) appliedTimelineInvalidationsRef.current.set(sourceKey,
-      Math.max(appliedTimelineInvalidationsRef.current.get(sourceKey) ?? 0, invalidationRevision))
+    if (cursor === undefined) {
+      timelineWatermarksRef.current.commitLegacyRead(watermarkScopeKey(sourceKey), {
+        authoritative: !fellBackToDeferredLocal && page.cache?.stale !== true,
+        deltaStart,
+      })
+    }
     const releasedMomentsChanged = releasedMoments !== undefined
       && JSON.stringify(releasedMoments) !== JSON.stringify(interwovenMomentsRef.current)
     if (contentChanged || releasedMomentsChanged || intent === 'return-to-latest') {
@@ -4383,7 +4799,7 @@ export function ArkmeSurface({
       setTimelineSkeletonKey(current => current === sourceKey ? '' : current)
     }
     if (generation === timelineGenerationRef.current && windowRevision === timelineWindowRevisionRef.current
-      && arkmeChatTimelineDelta.getSnapshotForSource(sourceKey).invalidationRevision > invalidationRevision) {
+      && arkmeChatTimelineDelta.getSnapshotForSource(sourceKey).invalidationRevision > legacyInvalidationRevision) {
       const refresh = loadTimeline(undefined, true, 40, 'refresh')
       if (intent === 'return-to-latest') void refresh.catch(caught => {
         if (generation === timelineGenerationRef.current && windowRevision === timelineWindowRevisionRef.current) setTimelineError(errorMessage(caught))
@@ -4428,9 +4844,14 @@ export function ArkmeSurface({
     const generation = timelineGenerationRef.current
     const request = new AbortController()
     firstUnreadRequest.current = request
+    const deadlineAt = Date.now() + 5_000
+    const locateBudget = createTimeoutBudget(5_000)
+    const locateSignal = AbortSignal.any([request.signal, locateBudget.signal])
     try {
       const cached = conversationCacheRef.current.getTimeline(conversationKey)
-      const local = !cached?.cache?.stale ? findCachedConversationFirstUnread(cached?.unified, after) : undefined
+      // buildConversationUnreadCoverage checks contiguous sequences from `after + 1`, so an already-cached
+      // first unread remains valid even when newer tail messages marked the window stale.
+      const local = findCachedConversationFirstUnread(cached?.unified, after)
       const first = local ?? await withArkmeReadDeadline(async signal => {
         const legacy = () => findConversationFirstUnread(after, current.latestSequence,
           afterSequence => callArkme<ArkmeTimelinePage>('source.timeline', {
@@ -4447,19 +4868,23 @@ export function ArkmeSurface({
           if (caught instanceof ArkmeClientError && caught.body.code === 'chat-unread-locate-unsupported') return await legacy()
           throw caught
         }
-      }, request.signal)
+      }, locateSignal)
       if (request.signal.aborted || generation !== timelineGenerationRef.current || !activeConversationRef.current
         || cacheAccountKeyRef.current !== authenticatedAccountKey || arkmeUi.getSnapshot().conversationTarget
         || arkmeChatTimelineDelta.getSnapshotForSource(conversationKey).syncReset?.access === 'restricted') return false
       if (!first || first.sequence === undefined) return false
       setUnreadMarker({ scope: visibleUnreadLocateKey, sequence: first.sequence, through: after })
       arkmeUi.showConversationTarget(source, first.itemUid, first.sendAtMillis, conversationTargetIdentity(first),
-        undefined, false, false, undefined, undefined, true)
+        undefined, false, false, undefined, undefined, true, { deadlineAt, through: after })
       return true
     } catch (caught) {
+      if (invalidatesTimelineAccess(caught)) throw caught
+      if (locateBudget.signal.aborted && !request.signal.aborted
+        && (caught === locateBudget.reason || caught === locateSignal.reason)) return false
       if (!isArkmeRequestAbort(caught, request.signal)) throw caught
       return false
     } finally {
+      locateBudget.cleanup()
       if (firstUnreadRequest.current === request) firstUnreadRequest.current = undefined
     }
   }, [activeConversation, authenticatedAccountKey, conversationKey, getConversationReadSource, source, sourceIsChat, visibleUnreadLocateKey])
@@ -4467,11 +4892,39 @@ export function ArkmeSurface({
     scheduledTimelineRefreshRef.current = () => {
       if (!activeConversation || !authenticated) return
       const generation = timelineGenerationRef.current
-      void loadTimeline(undefined, true, 40, 'refresh').catch(caught => {
-        if (generation === timelineGenerationRef.current) setTimelineError(errorMessage(caught))
+      const pendingLatest = pendingUnreadSyncResetLatestRef.current
+      const retryingSyncResetLatest = pendingLatest?.key === conversationKey && pendingLatest.generation === generation
+      if (retryingSyncResetLatest && arkmeUi.getSnapshot().conversationTarget) {
+        pendingUnreadSyncResetLatestRef.current = undefined
+        return
+      }
+      if (retryingSyncResetLatest && timelineRequestsRef.current.get('initial')?.returnToLatest) return
+      void loadTimeline(
+        undefined,
+        !retryingSyncResetLatest,
+        40,
+        retryingSyncResetLatest ? 'return-to-latest' : 'refresh',
+        0,
+        undefined,
+        !retryingSyncResetLatest,
+      ).then(() => {
+        if (retryingSyncResetLatest
+          && pendingUnreadSyncResetLatestRef.current === pendingLatest
+          && conversationCacheRef.current.getTimeline(conversationKey) !== undefined) {
+          pendingUnreadSyncResetLatestRef.current = undefined
+        }
+      }).catch(caught => {
+        if (retryingSyncResetLatest && pendingUnreadSyncResetLatestRef.current === pendingLatest) {
+          pendingUnreadSyncResetLatestRef.current = undefined
+        }
+        if (generation === timelineGenerationRef.current) {
+          setTimelineLoadingKey(current => current === conversationKey ? '' : current)
+          setTimelineSkeletonKey(current => current === conversationKey ? '' : current)
+          setTimelineError(errorMessage(caught))
+        }
       })
     }
-  }, [activeConversation, authenticated, loadTimeline])
+  }, [activeConversation, authenticated, conversationKey, loadTimeline])
 
   useEffect(() => {
     if (!activeConversation || source === undefined || authenticatedUserId === undefined) return
@@ -4512,9 +4965,11 @@ export function ArkmeSurface({
   useEffect(() => {
     const target = ui.conversationTarget
     if (!activeConversation || !authenticated || source === undefined || target === undefined
-      || timelineStateKey !== conversationKey) return
+      || timelineStateKey !== conversationKey
+      || arkmeUi.getSnapshot().conversationTarget?.revision !== target.revision) return
     if (conversationTargetLocatedRevisionRef.current === target.revision) return
-    if (conversationTargetPagingRef.current.revision !== target.revision) {
+    if (conversationTargetPagingRef.current.revision !== target.revision
+      || conversationTargetPagingRef.current.generation !== timelineGenerationRef.current) {
       unreadLocateReadScope.current = undefined
       // A newer locate wins even when its row is already loaded (no around request).
       const returning = timelineRequestsRef.current.get('initial')
@@ -4522,10 +4977,21 @@ export function ArkmeSurface({
         returning.controller.abort()
         timelineRequestsRef.current.delete('initial')
         timelineWindowRevisionRef.current += 1
+        setLoadingOlder(false)
+        setLoadingNewer(false)
+      }
+      if (!target.firstUnread) {
+        unreadEntryInFlightRef.current = undefined
+        pendingUnreadSyncResetLatestRef.current = undefined
       }
       conversationTargetAbortRef.current?.abort()
       conversationTargetAbortRef.current = undefined
-      conversationTargetPagingRef.current = { revision: target.revision, pages: 0, aroundRequested: false }
+      conversationTargetPagingRef.current = {
+        revision: target.revision,
+        generation: timelineGenerationRef.current,
+        pages: 0,
+        aroundRequested: false,
+      }
       newerPreloadRef.current = new ConversationHistoryPreload()
       if (pendingConversationTargetLocateRef.current?.revision !== target.revision) {
         pendingConversationTargetLocateRef.current = undefined
@@ -4540,9 +5006,14 @@ export function ArkmeSurface({
       arkmeUi.consumeConversationTarget(target.revision)
       return
     }
+    const cachedTargetRecord = !target.systemRef && !target.contextRef
+      ? findConversationRecord(items, target, item => item)
+      : undefined
+    const cachedTargetLocatable = cachedTargetRecord !== undefined && (!target.firstUnread
+      || (cachedTargetRecord.status === 1 && (!source || recordMutations.project(cachedTargetRecord, source, selfSources) !== undefined)))
     if (target.systemRef && conversationCacheRef.current.getTimeline(conversationKey)?.unified?.events.some(event => event.eventId === target.itemUid)
       || target.contextRef && conversationCacheRef.current.getTimeline(conversationKey)?.unified?.events.some(event => event.kind === 'offline-context' && event.entryRef === target.contextRef)
-      || !target.systemRef && !target.contextRef && findConversationRecord(items, target, item => item)
+      || cachedTargetLocatable
       || target.momentId && recordOwnerId(target.recordOwnerUserId) === 0) {
       if (pendingConversationTargetLocateRef.current?.revision === target.revision) return
       let animationFrame = 0
@@ -4582,6 +5053,7 @@ export function ArkmeSurface({
             if (target.firstUnread) {
               conversationCacheRef.current.storeViewport(conversationKey, arkmeConversationViewport(body, 'history'))
               unreadLocateReadScope.current = visibleUnreadLocateKey
+              clearUnreadFallbackGuard(visibleUnreadLocateKey)
             }
             conversationTargetLocatedRevisionRef.current = target.revision
             const calendarFinished = finishCalendarNavigation(target.revision)
@@ -4615,11 +5087,49 @@ export function ArkmeSurface({
       for (const request of timelineRequestsRef.current.values()) request.controller.abort()
       timelineRequestsRef.current.clear()
       const windowRevision = ++timelineWindowRevisionRef.current
+      timelineWatermarksRef.current.clearScheduledRefreshReason(watermarkScopeKey(conversationKey))
+      setLoadingOlder(false)
+      setLoadingNewer(false)
       const controller = new AbortController()
       conversationTargetAbortRef.current?.abort()
       conversationTargetAbortRef.current = controller
       const finishScheduledRead = timelineRefreshScheduler.begin(false)
+      const fallbackThrough = target.unreadLocate?.through ?? getConversationReadSource()?.readSequence
+      const remainingBudgetMs = target.firstUnread
+        ? (target.unreadLocate !== undefined ? target.unreadLocate.deadlineAt - Date.now() : 5_000)
+        : undefined
+      const fallbackToLatestFromUnreadTarget = () => {
+        setLoadingOlder(false)
+        setLoadingNewer(false)
+        setUnreadMarker(undefined)
+        activateUnreadFallbackGuard(visibleUnreadLocateKey, fallbackThrough)
+        arkmeUi.consumeConversationTarget(target.revision)
+        if (activeConversationRef.current) {
+          void loadTimeline(undefined, false, 40, 'return-to-latest').catch(fallbackErr => {
+            if (generation === timelineGenerationRef.current) {
+              setTimelineLoadingKey(current => current === conversationKey ? '' : current)
+              setTimelineSkeletonKey(current => current === conversationKey ? '' : current)
+              setTimelineError(errorMessage(fallbackErr))
+            }
+          })
+        }
+      }
+      if (target.firstUnread && remainingBudgetMs !== undefined && remainingBudgetMs <= 0) {
+        conversationTargetAbortRef.current = undefined
+        if (pendingConversationTargetLocateRef.current?.revision === target.revision) {
+          pendingConversationTargetLocateRef.current = undefined
+        }
+        finishScheduledRead()
+        fallbackToLatestFromUnreadTarget()
+        return
+      }
+      const aroundBudget = target.firstUnread
+        ? createTimeoutBudget(remainingBudgetMs ?? 5_000)
+        : undefined
+      const aroundSignal = aroundBudget ? AbortSignal.any([controller.signal, aroundBudget.signal]) : controller.signal
       let readStartDeltas = new Map<string, ArkmeTimelineItem>()
+      const aroundStartDelta = arkmeChatTimelineDelta.getSnapshotForSource(conversationKey)
+      const aroundStartInterwoven = arkmeInterwovenInvalidation.getSnapshotForSource(conversationKey, source.canonicalChatSourceKey)
       void withArkmeReadDeadline(signal => retryArkmeRead<ArkmeTimelineAroundPage>(() => {
         readStartDeltas = new Map(arkmeChatTimelineDelta.getSnapshotForSource(conversationKey).items.map(item => [item.itemUid, item]))
         if (target.systemRef || target.contextRef) return callArkme<ArkmeTimelinePage>('source.timeline', {
@@ -4640,16 +5150,50 @@ export function ArkmeSurface({
           afterLimit: 20,
           deferBotProfiles: true,
         }, signal)
-      }, { signal }), controller.signal).then(async page => {
-        if (target.transientHighlight) await prepareTimelineReactions(page.items, controller.signal)
+      }, { signal }), aroundSignal).then(async page => {
+        if (target.transientHighlight) await prepareTimelineReactions(page.items, aroundSignal)
         if (controller.signal.aborted || generation !== timelineGenerationRef.current
           || windowRevision !== timelineWindowRevisionRef.current
+          || cacheAccountKeyRef.current !== authenticatedAccountKey
           || arkmeUi.getSnapshot().conversationTarget?.revision !== target.revision) return
         const cached = conversationCacheRef.current.getTimeline(conversationKey)
         const delta = sourceIsChat ? arkmeChatTimelineDelta.getSnapshotForSource(conversationKey) : undefined
-        const items = page.unified ? page.items : reconcileTimelinePage(cached?.items ?? [],
+        const removedKeys = new Set(delta?.removedItemKeys ?? [])
+        const syncChangesSnapshot = delta?.syncChanges
+        const projectedUnified = page.unified
+          ? (() => {
+            let next = removeUnifiedTimelineItems(page.unified, removedKeys)
+            if (syncChangesSnapshot?.size) next = projectCommittedChatWindow(next, syncChangesSnapshot, removedKeys)
+            return next
+          })()
+          : undefined
+        const rawPageItems = page.unified ? page.items : reconcileTimelinePage(cached?.items ?? [],
           delta, page.items, readStartDeltas)
-        if (target.systemRef ? !page.unified?.events.some(event => event.eventId === target.itemUid) : target.contextRef ? !page.unified?.events.some(event => event.kind === 'offline-context' && event.entryRef === target.contextRef) : !findConversationRecord(items, target, item => item)) throw new Error(target.systemRef ? '该系统通知已不可用，请刷新后重试' : target.contextRef ? '该线下交流已不可用，请刷新后重试' : '未找到要定位的快记')
+        const items = rawPageItems.flatMap(item => {
+          if (item.timelineItemKey && removedKeys.has(item.timelineItemKey)) return []
+          if (!syncChangesSnapshot?.size) return [item]
+          const committed = projectCommittedChatMessage(item, syncChangesSnapshot)
+          return committed ? [committed] : []
+        })
+        const locatedRecord = target.systemRef || target.contextRef
+          ? undefined
+          : findConversationRecord(items, target, item => item)
+        const locatedTarget = target.systemRef
+          ? projectedUnified?.events.some(event => event.eventId === target.itemUid)
+          : target.contextRef
+          ? projectedUnified?.events.some(event => event.kind === 'offline-context' && event.entryRef === target.contextRef)
+          : target.firstUnread
+          ? (projectedUnified
+            ? projectedUnified.events.some(event => event.kind === 'message'
+              && event.contentStatus !== 'unavailable'
+              && event.item.status === 1
+              && matchesConversationRecord(event.item, target)
+              && (!source || recordMutations.project(event.item, source, selfSources) !== undefined))
+            : locatedRecord !== undefined
+              && locatedRecord.status === 1
+              && (!source || recordMutations.project(locatedRecord, source, selfSources) !== undefined))
+          : locatedRecord !== undefined
+        if (!locatedTarget) throw new Error(target.systemRef ? '该系统通知已不可用，请刷新后重试' : target.contextRef ? '该线下交流已不可用，请刷新后重试' : '未找到要定位的快记')
         timelineRequestsRef.current.get('initial')?.controller.abort()
         timelineRequestsRef.current.delete('initial')
         timelineWindowRevisionRef.current += 1
@@ -4660,12 +5204,12 @@ export function ArkmeSurface({
         pendingManualNewerRef.current = undefined
         setLoadingOlder(false)
         setLoadingNewer(false)
-        const nextAroundSequenceRange = arkmeConversationTimelineSequenceRange(page.items)
-        const mode = target.firstUnread && page.unified?.newerHasMore === false ? 'latest' : 'around'
+        const nextAroundSequenceRange = arkmeConversationTimelineSequenceRange(items)
+        const mode = target.firstUnread && projectedUnified?.newerHasMore === false ? 'latest' : 'around'
         const snapshot: ArkmeConversationTimelineSnapshot = {
           mode,
           ...(nextAroundSequenceRange === undefined ? {} : { aroundSequenceRange: nextAroundSequenceRange }),
-          unified: page.unified,
+          unified: projectedUnified,
           cache: page.cache,
           items,
           aiPolishNotices: cached?.aiPolishNotices ?? [],
@@ -4679,8 +5223,25 @@ export function ArkmeSurface({
           ...(page.olderCursor === undefined ? {} : { nextCursor: page.olderCursor }),
           ...(page.newerCursor === undefined ? {} : { newerCursor: page.newerCursor }),
         }
-        timelineCommitRevisionRef.current += 1
+        const commitRevision = ++timelineCommitRevisionRef.current
         conversationCacheRef.current.storeTimeline(conversationKey, snapshot)
+        const aroundScopeKey = watermarkScopeKey(conversationKey)
+        const aroundTailOnly = Boolean(page.unified && mode === 'around' && snapshot.newerHasMore)
+        const authoritativeAroundRead = (!page.unified || page.unified.complete) && page.cache?.stale !== true
+        if (page.unified) {
+          timelineWatermarksRef.current.commitUnifiedRead(aroundScopeKey, {
+            direction: 'around',
+            tailOnly: aroundTailOnly,
+            authoritative: authoritativeAroundRead,
+            deltaStart: aroundStartDelta,
+            interwovenStart: aroundStartInterwoven,
+          })
+        } else {
+          timelineWatermarksRef.current.commitLegacyRead(aroundScopeKey, {
+            authoritative: authoritativeAroundRead,
+            deltaStart: aroundStartDelta,
+          })
+        }
         const readIds = new Set(page.items.map(item => item.itemUid))
         conversationCacheRef.current.consumeTimelineDeltaItems(conversationKey, (delta?.items ?? []).filter(item => readIds.has(item.itemUid)))
         conversationTargetAbortRef.current = undefined
@@ -4693,7 +5254,7 @@ export function ArkmeSurface({
           sequence: target.sequence,
           revision: target.revision,
           transientHighlight: target.transientHighlight === true,
-          ...(target.firstUnread ? { firstUnread: true } : {}),
+          ...(target.firstUnread ? { firstUnread: true, fallbackThrough, commitRevision } : {}),
           ...(target.momentId ? { momentId: target.momentId } : {}),
           ...(target.contextRef ? { contextRef: target.contextRef } : {}),
           ...(target.systemRef ? { systemRef: target.systemRef } : {}),
@@ -4711,17 +5272,45 @@ export function ArkmeSurface({
           hasMore: snapshot.hasMore,
           newerCursor: snapshot.newerCursor,
           newerHasMore: snapshot.newerHasMore ?? false,
+          commitRevision,
         })
-        if ((page.unified ? arkmeChatTimelineDelta.getSnapshotForSource(conversationKey).revision : arkmeChatTimelineDelta.getSnapshotForSource(conversationKey).invalidationRevision)
-          > (appliedTimelineInvalidationsRef.current.get(conversationKey) ?? 0)) {
+        if (!target.firstUnread) {
+          setTimelineLoadingKey(current => current === conversationKey ? '' : current)
+          setTimelineSkeletonKey(current => current === conversationKey ? '' : current)
+        }
+        const aroundMemberProfiles = page.unified
+          ? timelineWatermarksRef.current.reconcileMemberProfiles(aroundScopeKey, {
+            replacesWindow: true,
+            pageEvents: page.unified,
+            windowEvents: snapshot.unified,
+            memberProfilesPending: page.cache?.memberProfilesPending === true,
+          })
+          : undefined
+        const aroundNeedsRefresh = timelineWatermarksRef.current.needsRefreshAfterAround(aroundScopeKey, {
+          isUnified: Boolean(page.unified),
+          tailOnly: aroundTailOnly,
+          latestDelta: arkmeChatTimelineDelta.getSnapshotForSource(conversationKey),
+          latestInterwoven: arkmeInterwovenInvalidation.getSnapshotForSource(conversationKey, source.canonicalChatSourceKey),
+        })
+        if (aroundNeedsRefresh) {
           void loadTimeline(undefined, true, 40, 'refresh').catch(caught => { setTimelineError(errorMessage(caught)) })
+        } else if (aroundMemberProfiles?.canSchedule) {
+          timelineRefreshScheduler.requestMemberProfile(aroundScopeKey)
         }
       }).catch(caught => {
-        if (isArkmeRequestAbort(caught, controller.signal)) return
-        if (generation !== timelineGenerationRef.current || windowRevision !== timelineWindowRevisionRef.current) return
+        const budgetTimedOut = aroundBudget !== undefined && aroundBudget.signal.aborted && !controller.signal.aborted
+          && (caught === aroundBudget.reason || caught === aroundSignal.reason)
+        if (!budgetTimedOut && isArkmeRequestAbort(caught, controller.signal)) return
+        if (generation !== timelineGenerationRef.current || windowRevision !== timelineWindowRevisionRef.current
+          || cacheAccountKeyRef.current !== authenticatedAccountKey
+          || arkmeUi.getSnapshot().conversationTarget?.revision !== target.revision) return
         conversationTargetAbortRef.current = undefined
         if (pendingConversationTargetLocateRef.current?.revision === target.revision) {
           pendingConversationTargetLocateRef.current = undefined
+        }
+        if (target.firstUnread && !invalidatesTimelineAccess(caught, false)) {
+          fallbackToLatestFromUnreadTarget()
+          return
         }
         if (target.firstUnread) {
           setUnreadMarker(undefined)
@@ -4736,12 +5325,17 @@ export function ArkmeSurface({
             messageActionStatusTimerRef.current = undefined
           }, MESSAGE_ACTION_NOTICE_MS)
         }
-        if (arkmeChatTimelineDelta.getSnapshotForSource(conversationKey).revision
-          > (appliedTimelineInvalidationsRef.current.get(conversationKey) ?? 0)) {
+        const cachedOnAroundFailure = conversationCacheRef.current.getTimeline(conversationKey)
+        if (timelineWatermarksRef.current.needsRefreshAfterAroundFailure(watermarkScopeKey(conversationKey), {
+          cachedIsLegacy: cachedOnAroundFailure !== undefined && cachedOnAroundFailure.unified === undefined,
+          cachedTailOnly: Boolean(cachedOnAroundFailure?.unified && cachedOnAroundFailure.mode === 'around' && cachedOnAroundFailure.newerHasMore),
+          latestDelta: arkmeChatTimelineDelta.getSnapshotForSource(conversationKey),
+        })) {
           timelineRefreshScheduler.request(0)
         }
         arkmeUi.consumeConversationTarget(target.revision)
       }).finally(() => {
+        aroundBudget?.cleanup()
         if (conversationTargetAbortRef.current === controller) conversationTargetAbortRef.current = undefined
         finishScheduledRead()
       })
@@ -4765,9 +5359,10 @@ export function ArkmeSurface({
         arkmeUi.consumeConversationTarget(target.revision)
       })
       .finally(() => {
-        if (conversationTargetPagingRef.current.revision === target.revision) setLoadingOlder(false)
+        if (conversationTargetPagingRef.current.revision === target.revision
+          && conversationTargetPagingRef.current.generation === timelineGenerationRef.current) setLoadingOlder(false)
       })
-  }, [activeConversation, authenticated, conversationKey, hasMore, items, interwovenMoments, loadTimeline, prepareTimelineReactions, loadingOlder, nextCursor, source, sourceIsChat, sourceProjectionRevision, timelineStateKey, ui.conversationTarget, finishCalendarNavigation, ownsCalendarNavigation, openLocatedDetail, timelineRefreshScheduler])
+  }, [activeConversation, activateUnreadFallbackGuard, authenticated, authenticatedAccountKey, clearUnreadFallbackGuard, conversationKey, hasMore, items, interwovenMoments, loadTimeline, prepareTimelineReactions, loadingOlder, nextCursor, source, sourceIsChat, sourceProjectionRevision, syncReset, timelineStateKey, ui.conversationTarget, visibleUnreadLocateKey, finishCalendarNavigation, getConversationReadSource, ownsCalendarNavigation, openLocatedDetail, timelineRefreshScheduler])
 
   useEffect(() => {
     const pending = pendingExtensionParentDetailRef.current
@@ -4790,28 +5385,109 @@ export function ArkmeSurface({
     setLoadingOlder(false)
     setLoadingNewer(false)
     setNewerLoadFailure(undefined)
+    setNewerAutoPaused(undefined)
     for (const request of timelineRequestsRef.current.values()) request.controller.abort()
     timelineRequestsRef.current.clear()
     conversationTargetAbortRef.current?.abort()
     conversationTargetAbortRef.current = undefined
+    conversationTargetPagingRef.current = {
+      revision: 0,
+      generation: timelineGenerationRef.current,
+      pages: 0,
+      aroundRequested: false,
+    }
     pendingConversationTargetLocateRef.current = undefined
+    const priorUnreadEntryInFlight = unreadEntryInFlightRef.current
+    const priorPendingSyncResetLatest = pendingUnreadSyncResetLatestRef.current
+    unreadEntryInFlightRef.current = undefined
+    pendingUnreadSyncResetLatestRef.current = undefined
     setHighlightedTargetUid('')
     viewportPersistence.setScope(authenticatedAccountKey, conversationWindowRequested() ? `conversation:${conversationKey}` : 'main')
     const accountChanged = cacheAccountKeyRef.current !== authenticatedAccountKey
+    let restoredBootstrapGuard: { readonly through?: number | undefined } | undefined
     if (accountChanged) {
       conversationCacheRef.current.clear()
-      appliedTimelineInvalidationsRef.current.clear()
+      timelineWatermarksRef.current.clear()
       cacheAccountKeyRef.current = authenticatedAccountKey
-      if (conversationBootstrap && conversationBootstrap.accountKey === authenticatedAccountKey && conversationBootstrap.sourceKey === conversationKey
-        && conversationBootstrap.content) {
-        restoreConversationWindowContent(conversationCacheRef.current, conversationKey, conversationBootstrap.content)
+      if (conversationBootstrap && conversationBootstrap.accountKey === authenticatedAccountKey && conversationBootstrap.sourceKey === conversationKey) {
+        if (conversationBootstrap.content) {
+          restoreConversationWindowContent(conversationCacheRef.current, conversationKey, conversationBootstrap.content)
+        }
+        restoredBootstrapGuard = conversationBootstrap.unreadFallbackGuard ?? conversationBootstrap.content?.unreadFallbackGuard
+        restoreConversationWindowUnreadFallbackGuard(
+          conversationCacheRef.current,
+          conversationKey,
+          restoredBootstrapGuard,
+        )
       }
     }
     const sourceKey = authenticated && conversationKey !== '' ? conversationKey : undefined
     if (sourceKey && syncReset && !appliedSyncResets.current.has(syncReset)) {
       appliedSyncResets.current.add(syncReset)
+      const resetScope = `${authenticatedAccountKey}:${sourceKey}`
+      const priorGuard = restoredBootstrapGuard
+        ?? conversationCacheRef.current.getUnreadFallbackGuard(sourceKey)
+        ?? (unreadFallbackGuardRef.current?.scope === resetScope
+          ? (unreadFallbackGuardRef.current.through !== undefined ? { through: unreadFallbackGuardRef.current.through } : {})
+          : undefined)
       conversationCacheRef.current.forgetTimeline(sourceKey)
       liveTimelineTail.clear()
+      if (priorGuard !== undefined && syncReset.access !== 'restricted') {
+        restoreConversationWindowUnreadFallbackGuard(conversationCacheRef.current, sourceKey, priorGuard)
+        const restored = conversationCacheRef.current.getUnreadFallbackGuard(sourceKey)
+        const next = restored !== undefined ? { scope: resetScope, ...restored } : undefined
+        unreadFallbackGuardRef.current = next
+        setUnreadFallbackGuard(next)
+      }
+      const uiSnapshot = arkmeUi.getSnapshot()
+      const activeTarget = uiSnapshot.conversationTarget
+      const selectedKey = uiSnapshot.selectedSource ? arkmeSourceIdentityKey(uiSnapshot.selectedSource) : ''
+      const hasExplicitTarget = activeTarget !== undefined
+        && activeTarget.firstUnread !== true
+        && (selectedKey === '' || selectedKey === sourceKey)
+      const hadUnreadEntryInFlight = priorUnreadEntryInFlight?.scope === resetScope
+      const hadPendingSyncResetLatest = priorPendingSyncResetLatest?.scope === resetScope
+      const hadFirstUnreadPhase1 = firstUnreadRequest.current !== undefined
+      const hadFirstUnreadPhase2 = activeTarget?.firstUnread === true && (selectedKey === '' || selectedKey === sourceKey)
+      const hadUnreadSelection = uiSnapshot.conversationUnreadSelection?.sourceKey === sourceKey
+      if (hadUnreadEntryInFlight || hadPendingSyncResetLatest || hadFirstUnreadPhase1 || hadFirstUnreadPhase2 || hadUnreadSelection) {
+        firstUnreadRequest.current?.abort()
+        firstUnreadRequest.current = undefined
+        unreadSelectionInFlight.current = undefined
+        setUnreadMarker(undefined)
+        if (hadFirstUnreadPhase2) arkmeUi.consumeConversationTarget(activeTarget.revision)
+        if (hadUnreadSelection && uiSnapshot.conversationUnreadSelection) {
+          arkmeUi.consumeConversationUnreadSelection(uiSnapshot.conversationUnreadSelection)
+        }
+        if (syncReset.access === 'restricted') {
+          conversationCacheRef.current.setUnreadFallbackGuard(sourceKey, undefined)
+          unreadFallbackGuardRef.current = undefined
+          setUnreadFallbackGuard(undefined)
+        } else if (!hasExplicitTarget) {
+          // Readable syncReset interrupted unread locate (viewport hydrate, Phase 1, Phase 2,
+          // or an in-flight syncReset return-to-latest handoff) with no newer explicit target:
+          // arm the fallback guard and hand off to a bounded `return-to-latest` load.
+          unreadEntryAttempt.current = resetScope
+          const through = (hadFirstUnreadPhase2 ? activeTarget.unreadLocate?.through : undefined)
+            ?? priorGuard?.through
+            ?? getConversationReadSource()?.readSequence
+          const stored = through !== undefined ? { through } : {}
+          conversationCacheRef.current.setUnreadFallbackGuard(sourceKey, stored)
+          const next = { scope: resetScope, ...stored }
+          unreadFallbackGuardRef.current = next
+          setUnreadFallbackGuard(next)
+          pendingUnreadSyncResetLatestRef.current = {
+            scope: resetScope,
+            key: sourceKey,
+            generation: timelineGenerationRef.current,
+            started: false,
+          }
+        }
+      } else if (syncReset.access === 'restricted') {
+        conversationCacheRef.current.setUnreadFallbackGuard(sourceKey, undefined)
+        unreadFallbackGuardRef.current = undefined
+        setUnreadFallbackGuard(undefined)
+      }
     }
     const cachedTimeline = sourceKey === undefined
       ? undefined
@@ -4947,7 +5623,7 @@ export function ArkmeSurface({
     const viewport = bodyRef.current === null ? undefined : arkmeConversationViewport(bodyRef.current, 'latest-anchor')
     pendingViewportRestoreRef.current = { sourceKey: conversationKey, viewport, followLatest: true }
     conversationCacheRef.current.storeTimeline(conversationKey, snapshot)
-    appliedTimelineInvalidationsRef.current.set(conversationKey, chatDelta.revision)
+    timelineWatermarksRef.current.markLiveTailProjected(watermarkScopeKey(conversationKey), chatDelta)
     // Rendering is immediate; coalesce only the durable all-source checkpoint.
     timelineRefreshScheduler.request(1000)
     setTimelineView(current => current.sourceKey !== conversationKey ? current : { ...current, ...snapshot,
@@ -4973,7 +5649,7 @@ export function ArkmeSurface({
       let nativeItems = unified.events.flatMap(event => event.kind === 'message' ? [event.item] : [])
       if (!nativeItems.length) return
       const projected = cached.unified && liveTimelineTail.receive(cached.unified, unified.events.flatMap(event => event.kind === 'message'
-        ? [{ ...event.item, timelineEventId: event.eventId, timelineOrderTie: event.orderTie }] : []))
+        ? [{ ...event.item, timelineEventId: event.eventId, timelineOrderTie: event.orderTie }] : []), { allowAuxiliaryGap: true })
       if (projected === cached.unified && Math.max(0, ...nativeItems.map(item => item.sequence ?? 0))
         <= (cached.unified ? unifiedTimelineMessageSequence(cached.unified) : Math.max(0, ...cached.items.map(item => item.sequence ?? 0)))) return
       if (projected && projected !== cached.unified) unified = projected
@@ -4993,6 +5669,21 @@ export function ArkmeSurface({
         ...(next ? { nextCursor: next } : {}), ...(newer ? { newerCursor: newer } : {}), newerHasMore: unified.newerHasMore }
       pendingViewportRestoreRef.current = { sourceKey: conversationKey, followLatest: true,
         viewport: bodyRef.current ? arkmeConversationViewport(bodyRef.current, 'latest-anchor') : undefined }
+      const replacedWindowGeneration = unified !== projected
+      if (replacedWindowGeneration) {
+        timelineCommitRevisionRef.current += 1
+        timelineWindowRevisionRef.current += 1
+        for (const [activeDirection, request] of timelineRequestsRef.current) {
+          if (activeDirection === 'older' || activeDirection === 'newer') {
+            request.controller.abort()
+            timelineRequestsRef.current.delete(activeDirection)
+          }
+        }
+        olderLoadRef.current = { preload: new ConversationHistoryPreload(), error: '' }
+        newerPreloadRef.current = new ConversationHistoryPreload()
+        setLoadingOlder(false)
+        setLoadingNewer(false)
+      }
       conversationCacheRef.current.storeTimeline(conversationKey, snapshot)
       timelineRefreshScheduler.request(1000)
       setTimelineView(current => current.sourceKey === conversationKey ? { ...current, ...snapshot,
@@ -5006,10 +5697,38 @@ export function ArkmeSurface({
   useEffect(() => {
     if (!activeConversation || !authenticated || source === undefined || syncReset?.access === 'restricted') return
     const target = arkmeUi.getSnapshot().conversationTarget
-    if (sourceIsChat && target) unreadEntryAttempt.current = visibleUnreadLocateKey
+    if (sourceIsChat && target) {
+      unreadEntryAttempt.current = visibleUnreadLocateKey
+      if (!target.firstUnread) {
+        unreadEntryInFlightRef.current = undefined
+        pendingUnreadSyncResetLatestRef.current = undefined
+      }
+    }
     if (sourceIsChat && (timelineStateKey !== conversationKey || firstUnreadRequest.current
       || target && (target.firstUnread || target.systemRef || target.contextRef || recordOwnerId(target.recordOwnerUserId) !== 0))) return
     const generation = timelineGenerationRef.current
+    const pendingLatest = pendingUnreadSyncResetLatestRef.current
+    if (sourceIsChat && !target && pendingLatest?.key === conversationKey && pendingLatest.generation === generation) {
+      if (pendingLatest.started) return
+      const handoff = { ...pendingLatest, started: true }
+      pendingUnreadSyncResetLatestRef.current = handoff
+      void loadTimeline(undefined, false, 40, 'return-to-latest').then(() => {
+        if (pendingUnreadSyncResetLatestRef.current === handoff
+          && conversationCacheRef.current.getTimeline(conversationKey) !== undefined) {
+          pendingUnreadSyncResetLatestRef.current = undefined
+        }
+      }).catch(caught => {
+        if (pendingUnreadSyncResetLatestRef.current === handoff) {
+          pendingUnreadSyncResetLatestRef.current = undefined
+        }
+        if (generation === timelineGenerationRef.current) {
+          setTimelineLoadingKey(current => current === conversationKey ? '' : current)
+          setTimelineSkeletonKey(current => current === conversationKey ? '' : current)
+          setTimelineError(errorMessage(caught))
+        }
+      })
+      return
+    }
     const unreadSelection = ui.conversationUnreadSelection
     if (sourceIsChat && unreadSelection?.sourceKey === conversationKey) {
       if (unreadSelectionInFlight.current === unreadSelection) return
@@ -5019,7 +5738,17 @@ export function ArkmeSurface({
         const isCurrent = () => generation === timelineGenerationRef.current && activeConversationRef.current
           && arkmeUi.getSnapshot().conversationUnreadSelection === unreadSelection
         const openUnread = async () => {
-          if (await locateFirstUnread() || !isCurrent()) return
+          const readBeforeLocate = getConversationReadSource()?.readSequence
+          let located = false
+          try {
+            located = await locateFirstUnread()
+          } catch (caught) {
+            // Fall back to latest timeline on transient/content-pending unread-locate errors
+            // instead of stranding the user on an empty error screen.
+            if (!isCurrent() || invalidatesTimelineAccess(caught)) throw caught
+          }
+          if (located || !isCurrent()) return
+          activateUnreadFallbackGuard(visibleUnreadLocateKey, readBeforeLocate)
           await loadTimeline(undefined, false, 40, 'return-to-latest')
         }
         void openUnread().catch(caught => {
@@ -5046,7 +5775,15 @@ export function ArkmeSurface({
     if (sourceIsChat && unreadEntryAttempt.current !== visibleUnreadLocateKey) {
       unreadEntryAttempt.current = visibleUnreadLocateKey
       const readState = getConversationReadSource()
-      if (!target && (!hasCachedTimeline || conversationCacheRef.current.getViewport(conversationKey)?.stickToBottom !== false)
+      // Small unread sequence spans (<= 20) always fit inside the standard 40-item latest page.
+      // Skipping the extra remote locateFirstUnread + timeline-around serial round trips avoids
+      // multi-second proxy stalls and lets visible messages clear unread immediately.
+      const unreadSequenceSpan = readState?.latestSequence !== undefined && readState.readSequence !== undefined
+        ? readState.latestSequence - readState.readSequence
+        : undefined
+      const needsRemoteUnreadLocate = unreadSequenceSpan === undefined || unreadSequenceSpan > 20
+      if (!target && needsRemoteUnreadLocate
+        && (!hasCachedTimeline || conversationCacheRef.current.getViewport(conversationKey)?.stickToBottom !== false)
         && readState?.unreadCount && readState.readSequence !== undefined
         && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
         const continueEntry = () => {
@@ -5054,21 +5791,40 @@ export function ArkmeSurface({
             setForegroundReadRevision(value => value + 1)
           }
         }
+        unreadEntryInFlightRef.current = { scope: visibleUnreadLocateKey, generation }
         const enter = async () => {
-          // Cold entry must check durable history before choosing a new unread boundary.
-          if (!hasCachedTimeline) {
-            await withArkmeReadDeadline(signal => viewportPersistence.hydrate(signal), AbortSignal.timeout(120)).catch(() => undefined)
+          try {
+            // Cold entry must check durable history before choosing a new unread boundary.
+            if (!hasCachedTimeline) {
+              await withArkmeReadDeadline(signal => viewportPersistence.hydrate(signal), AbortSignal.timeout(120)).catch(() => undefined)
+            }
+            if (generation !== timelineGenerationRef.current || arkmeUi.getSnapshot().conversationTarget) return
+            if (conversationCacheRef.current.getViewport(conversationKey)?.stickToBottom === false) {
+              continueEntry()
+            } else if (!await locateFirstUnread()) {
+              if (generation !== timelineGenerationRef.current || arkmeUi.getSnapshot().conversationTarget) return
+              activateUnreadFallbackGuard(visibleUnreadLocateKey, readState.readSequence)
+              continueEntry()
+            }
+          } finally {
+            if (unreadEntryInFlightRef.current?.generation === generation) {
+              unreadEntryInFlightRef.current = undefined
+            }
           }
-          if (generation !== timelineGenerationRef.current || arkmeUi.getSnapshot().conversationTarget) return
-          if (conversationCacheRef.current.getViewport(conversationKey)?.stickToBottom === false) {
-            continueEntry()
-          } else if (!await locateFirstUnread()) continueEntry()
         }
-        void enter().catch(continueEntry)
+        void enter().catch(() => {
+          if (generation !== timelineGenerationRef.current || arkmeUi.getSnapshot().conversationTarget) return
+          activateUnreadFallbackGuard(visibleUnreadLocateKey, readState.readSequence)
+          continueEntry()
+        })
         return
       }
     }
-    const invalidated = chatDelta.invalidationRevision > (appliedTimelineInvalidationsRef.current.get(conversationKey) ?? 0)
+    const invalidated = timelineWatermarksRef.current.isForegroundInvalidated(
+      watermarkScopeKey(conversationKey),
+      cachedTimeline?.unified !== undefined,
+      chatDelta,
+    )
     if (cachedTimeline?.mode === 'around') {
       // An explicit unread directory click requests current messages; a reaction locate keeps history.
       if (sourceIsChat && arkmeUi.getSnapshot().conversationTarget === undefined
@@ -5134,7 +5890,7 @@ export function ArkmeSurface({
           ? !hasReadableCache || !isArkmeTransientReadFailure(caught) : !hasCachedTimeline)) setTimelineError(errorMessage(caught))
       }
     })
-  }, [activeConversation, authenticated, chatDelta.items, chatDelta.latestSequence, conversationKey, conversationReadSource?.latestSequence, foregroundReadRevision, loadTimeline, notificationActivationRevision, source, sourceIsChat, sourceProjectionRevision, timelineRefreshScheduler, syncReset,
+  }, [activeConversation, activateUnreadFallbackGuard, authenticated, chatDelta.items, chatDelta.latestSequence, conversationKey, conversationReadSource?.latestSequence, foregroundReadRevision, loadTimeline, notificationActivationRevision, source, sourceIsChat, sourceProjectionRevision, timelineRefreshScheduler, syncReset,
     timelineStateKey, ui.conversationTarget?.revision, ui.conversationUnreadSelection, visibleUnreadLocateKey, getConversationReadSource, locateFirstUnread, viewportPersistence])
   useEffect(() => {
     if (!authenticated || source === undefined || timelineStateKey !== conversationKey) return
@@ -5160,6 +5916,7 @@ export function ArkmeSurface({
     return () => window.removeEventListener('online', refresh)
   }, [activeConversation, authenticated, sourceIsChat, source?.kind, hideSyncWindow, timelineRefreshScheduler])
 
+  const ignoreTailOnlyAroundChange = unifiedWindow !== undefined && timelineMode === 'around' && snapshotNewerHasMore
   const consumedInterwovenRefreshRevisionRef = useRef(0)
   useEffect(() => {
     if (!activeConversation || !authenticated || !sourceIsChat || hideSyncWindow) return
@@ -5171,25 +5928,29 @@ export function ArkmeSurface({
     if (liveTimelineTail.hasPending) { timelineRefreshScheduler.request(1000); return }
     void loadTimeline(undefined, true, 40, 'refresh').catch(caught => setTimelineError(errorMessage(caught)))
   }, [activeConversation, authenticated, conversationKey, sourceIsChat, interwovenRefreshRevision, unifiedWindow, loadTimeline, liveTimelineTail, timelineRefreshScheduler, hideSyncWindow, timelineError])
-  const appliedInterwovenInvalidationsRef = useRef(new Map<string, number>())
+  const effectiveInterwovenRevision = ignoreTailOnlyAroundChange
+    ? interwovenInvalidation.windowMutationRevision
+    : interwovenInvalidation.revision
+  const hasInterwovenRefreshTarget = unifiedWindow !== undefined || timelineError !== ''
   useEffect(() => {
     const observationKey = `${authenticatedAccountKey ?? 'logged-out'}:${conversationKey}`
-    const applied = appliedInterwovenInvalidationsRef.current.get(observationKey) ?? 0
-    if (interwovenInvalidation.revision <= applied) return
-    if (!activeConversation || !authenticated || typeof window === 'undefined') return
-    const revision = interwovenInvalidation.revision
+    if (!timelineWatermarksRef.current.shouldScheduleInterwovenDebounce(
+      observationKey,
+      ignoreTailOnlyAroundChange,
+      effectiveInterwovenRevision,
+    )) return
+    if (!activeConversation || !authenticated || !hasInterwovenRefreshTarget || typeof window === 'undefined') return
+    const revision = effectiveInterwovenRevision
     const timer = setTimeout(() => {
-      appliedInterwovenInvalidationsRef.current.delete(observationKey)
-      appliedInterwovenInvalidationsRef.current.set(observationKey, revision)
-      while (appliedInterwovenInvalidationsRef.current.size > 64) {
-        const oldest = appliedInterwovenInvalidationsRef.current.keys().next().value as string | undefined
-        if (oldest === undefined) break
-        appliedInterwovenInvalidationsRef.current.delete(oldest)
-      }
+      if (!timelineWatermarksRef.current.isInterwovenRevisionPending(observationKey, ignoreTailOnlyAroundChange, revision)) return
+      if (!conversationCacheRef.current.getTimeline(conversationKey)?.unified && !timelineError) return
+      // Only mark this revision as scheduled for debounce deduplication;
+      // committed applied* watermarks advance exclusively when an authoritative read succeeds.
+      timelineWatermarksRef.current.markInterwovenScheduled(observationKey, ignoreTailOnlyAroundChange, revision)
       setInterwovenRefreshRevision(value => value + 1)
     }, 250)
     return () => { clearTimeout(timer) }
-  }, [activeConversation, authenticated, authenticatedAccountKey, conversationKey, interwovenInvalidation.revision])
+  }, [activeConversation, authenticated, authenticatedAccountKey, conversationKey, hasInterwovenRefreshTarget, ignoreTailOnlyAroundChange, effectiveInterwovenRevision, timelineError])
 
   useEffect(() => {
     if (!activeConversation || !authenticated || source === undefined || timelineStateKey !== conversationKey) return
@@ -5220,13 +5981,20 @@ export function ArkmeSurface({
     })
   }, [activeConversation, aroundSequenceRange, authenticated, chatDelta, conversationKey, items, source, timelineMode, timelineStateKey, unifiedWindow])
 
-  const timelineChangeRevision = unifiedWindow === undefined ? chatDelta.invalidationRevision : chatDelta.revision
+  const hasUnifiedWindow = unifiedWindow !== undefined
+  const timelineChangeRevision = !hasUnifiedWindow
+    ? chatDelta.invalidationRevision
+    : ignoreTailOnlyAroundChange ? chatDelta.windowMutationRevision : chatDelta.revision
   useEffect(() => {
     if (!activeConversation || !authenticated || source === undefined || timelineChangeRevision <= 0) return
-    const applied = appliedTimelineInvalidationsRef.current.get(conversationKey) ?? 0
-    if (timelineChangeRevision <= applied) return
+    if (!timelineWatermarksRef.current.hasPendingDeltaRevision(
+      watermarkScopeKey(conversationKey),
+      hasUnifiedWindow,
+      ignoreTailOnlyAroundChange,
+      timelineChangeRevision,
+    )) return
     void loadTimeline(undefined, true, 40, 'refresh').catch(caught => { setTimelineError(errorMessage(caught)) })
-  }, [activeConversation, authenticated, timelineChangeRevision, conversationKey, loadTimeline, source])
+  }, [activeConversation, authenticated, hasUnifiedWindow, ignoreTailOnlyAroundChange, timelineChangeRevision, conversationKey, loadTimeline, source])
 
   useEffect(() => {
     if (!activeConversation || !authenticated || source?.kind !== 'group_chat'
@@ -5339,12 +6107,16 @@ export function ArkmeSurface({
 
   const newerLoadFailed = newerLoadFailure?.generation === timelineGenerationRef.current
     && newerLoadFailure?.windowRevision === timelineWindowRevisionRef.current
+  const newerAutoPausedActive = newerAutoPaused?.generation === timelineGenerationRef.current
+    && newerAutoPaused?.windowRevision === timelineWindowRevisionRef.current
   const canLoadNewer = newerCursor !== undefined || canRefreshMissingNewerTail
+  const canPreemptBackgroundRefreshForNewer = timelineMode === 'around' && newerHasMore && newerCursor !== undefined
   const hasActiveTimelineRefresh = () => {
-    const refresh = timelineRequestsRef.current.get('refresh')
     const initial = timelineRequestsRef.current.get('initial')
+    if (initial !== undefined && !initial.controller.signal.aborted) return true
+    if (canPreemptBackgroundRefreshForNewer) return false
+    const refresh = timelineRequestsRef.current.get('refresh')
     return refresh !== undefined && !refresh.controller.signal.aborted
-      || initial !== undefined && !initial.controller.signal.aborted
   }
   const loadNewerHistory = useCallback(async (manual = false) => {
     if (!activeConversation || !authenticated || timelineStateKey !== conversationKey || !newerHasMore || !canLoadNewer
@@ -5359,11 +6131,26 @@ export function ArkmeSurface({
       }
       return
     }
+    if (canPreemptBackgroundRefreshForNewer) {
+      const activeRefresh = timelineRequestsRef.current.get('refresh')
+      if (activeRefresh !== undefined && !activeRefresh.controller.signal.aborted) {
+        const preemptedReason = activeRefresh.scheduledReason
+        activeRefresh.controller.abort()
+        timelineRequestsRef.current.delete('refresh')
+        if (preemptedReason === 'member-profile') {
+          timelineRefreshScheduler.requestMemberProfile(watermarkScopeKey(conversationKey))
+        } else {
+          timelineRefreshScheduler.request()
+        }
+      }
+    }
     pendingNewerAfterRefreshRef.current = undefined
     pendingManualNewerRef.current = undefined
     if (manual) newerPreloadRef.current.leaveThreshold()
+    setNewerAutoPaused(undefined)
     const current = () => generation === timelineGenerationRef.current
       && windowRevision === timelineWindowRevisionRef.current
+    const loadToken = ++newerLoadTokenRef.current
     setLoadingNewer(true)
     try {
       if (newerCursor !== undefined) await loadTimeline(newerCursor, true, 40, 'history')
@@ -5375,10 +6162,12 @@ export function ArkmeSurface({
     } catch {
       if (current()) setNewerLoadFailure({ generation, windowRevision })
     } finally {
-      if (current()) setLoadingNewer(false)
+      if (generation === timelineGenerationRef.current && newerLoadTokenRef.current === loadToken) {
+        setLoadingNewer(false)
+      }
     }
-  }, [activeConversation, authenticated, timelineStateKey, conversationKey, newerHasMore, canLoadNewer, newerCursor,
-    loadingNewer, loadTimeline, ui.conversationTarget])
+  }, [activeConversation, authenticated, canPreemptBackgroundRefreshForNewer, timelineStateKey, conversationKey, newerHasMore, canLoadNewer, newerCursor,
+    loadingNewer, loadTimeline, timelineRefreshScheduler, ui.conversationTarget])
 
   useEffect(() => {
     const pending = pendingManualNewerRef.current
@@ -5395,16 +6184,17 @@ export function ArkmeSurface({
       newerPreloadSequenceRef.current = { key: conversationKey, sequence: knownLatestSequence }
       pendingNewerAfterRefreshRef.current = undefined
       setNewerLoadFailure(current => current === undefined ? current : undefined)
+      setNewerAutoPaused(current => current === undefined ? current : undefined)
       return
     }
     const previous = newerPreloadSequenceRef.current
     if (previous.key !== conversationKey || knownLatestSequence > previous.sequence) {
       newerPreloadRef.current.leaveThreshold()
       newerPreloadSequenceRef.current = { key: conversationKey, sequence: knownLatestSequence }
+      setNewerAutoPaused(current => current === undefined ? current : undefined)
     }
   }, [conversationKey, knownLatestSequence, newerHasMore])
 
-  const newerContinuationReadyRef = useRef<{ generation: number; windowRevision: number }>()
   const newerSentinelNearRef = useRef(false)
   const newerScrollTopRef = useRef<{ key: string; scrollTop: number }>()
   const maybePreloadNewerNearBottom = useCallback((fromContinuation = false) => {
@@ -5435,7 +6225,13 @@ export function ArkmeSurface({
     }
     const cursorKey = JSON.stringify([newerCursor ?? 'refresh-local-tail', knownLatestSequence])
     if (preload.shouldRequest(cursorKey, root.scrollHeight, newerProgressRef.current)) void loadNewerHistory(false)
-  }, [activeConversation, authenticated, ui.conversationTarget, loadingNewer, newerHasMore, canLoadNewer,
+    else if (preload.isBlocked(cursorKey)) {
+      const generation = timelineGenerationRef.current
+      const windowRevision = timelineWindowRevisionRef.current
+      setNewerAutoPaused(current => current?.generation === generation && current.windowRevision === windowRevision
+        ? current : { generation, windowRevision })
+    }
+  }, [activeConversation, authenticated, canPreemptBackgroundRefreshForNewer, ui.conversationTarget, loadingNewer, newerHasMore, canLoadNewer,
     newerLoadFailed, timelineStateKey, conversationKey, newerCursor, knownLatestSequence, loadNewerHistory])
   const maybePreloadNewerRef = useRef(maybePreloadNewerNearBottom)
   maybePreloadNewerRef.current = maybePreloadNewerNearBottom
@@ -5460,6 +6256,7 @@ export function ArkmeSurface({
       if (!near) {
         pendingNewerAfterRefreshRef.current = undefined
         preload.leaveThreshold()
+        setNewerAutoPaused(current => current === undefined ? current : undefined)
         return
       }
       if (hasActiveTimelineRefresh()) {
@@ -5471,12 +6268,18 @@ export function ArkmeSurface({
         return
       }
       if (preload.shouldRequest(cursorKey, root.scrollHeight, newerProgressRef.current)) void loadNewerHistory(false)
+      else if (preload.isBlocked(cursorKey)) {
+        const generation = timelineGenerationRef.current
+        const windowRevision = timelineWindowRevisionRef.current
+        setNewerAutoPaused(current => current?.generation === generation && current.windowRevision === windowRevision
+          ? current : { generation, windowRevision })
+      }
     }, 'bottom')
     return () => {
       if (frame !== undefined && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(frame)
       stop()
     }
-  }, [activeConversation, authenticated, conversationKey, timelineStateKey, loadNewerHistory,
+  }, [activeConversation, authenticated, canPreemptBackgroundRefreshForNewer, conversationKey, timelineStateKey, loadNewerHistory,
     loadingNewer, newerCursor, canLoadNewer, newerHasMore, newerLoadFailed, knownLatestSequence, newerResumeRevision, ui.conversationTarget])
 
   useEffect(() => {
@@ -7583,13 +8386,14 @@ export function ArkmeSurface({
               const item = messageByEvent.get(event.eventId)
                 ?? (event.item.status === 1 && occurrence && (occurrence.recordVersion ?? occurrence.version ?? 0) >= (event.item.recordVersion ?? event.item.version ?? 0) ? occurrence : undefined)
                 ?? bindSentFileTaskLocals(source ? recordMutations.project(event.item, source, selfSources)! : event.item, fileTasks.tasks)
-              return { kind: 'message' as const, id: `message:${event.eventId}`, renderKey: conversationMessageRenderKey(item.timelineEventId ? item : { ...item, timelineEventId: event.eventId }), occurredAtMillis: event.occurredAtMillis,
+              return { kind: 'message' as const, id: unifiedTimelineEventRowId(event), renderKey: conversationMessageRenderKey(item.timelineEventId ? item : { ...item, timelineEventId: event.eventId }), occurredAtMillis: event.occurredAtMillis,
                 readSequence: event.contentStatus === 'available' && event.item.status === 1 ? event.item.sequence : undefined, item }
             }
-            return event.kind === 'world-public' || event.kind === 'offline-context' ? { ...event, id: event.eventId }
-            : event.kind === 'moment' ? { kind: 'moment' as const, id: `moment:${event.item.momentId}`, occurredAtMillis: event.occurredAtMillis, item: event.item }
-              : event.kind === 'member-event' || event.kind === 'member-join' ? { ...event, id: event.eventId }
-                : { kind: 'notice' as const, id: event.kind === 'notice' && event.recall ? `message:${event.eventId}` : event.eventId,
+            const rowId = unifiedTimelineEventRowId(event)
+            return event.kind === 'world-public' || event.kind === 'offline-context' ? { ...event, id: rowId }
+            : event.kind === 'moment' ? { kind: 'moment' as const, id: rowId, occurredAtMillis: event.occurredAtMillis, item: event.item }
+              : event.kind === 'member-event' || event.kind === 'member-join' ? { ...event, id: rowId }
+                : { kind: 'notice' as const, id: rowId,
                   occurredAtMillis: event.occurredAtMillis, systemRef: event.systemRef,
                   ...(event === pendingRecall ? { recallPending: true as const } : {}),
                   ...(event.kind === 'notice' && event.retryable ? { retryContent: true as const } : {}),
@@ -7711,7 +8515,33 @@ export function ArkmeSurface({
     const body = bodyRef.current
     if (pending === undefined || body === null || pending.sourceKey !== timelineStateKey) return
     const row = arkmeConversationTargetRow(body, pending)
-    if (row === undefined) return
+    if (row === undefined) {
+      if (pending.firstUnread && !hideSyncWindow
+        && pending.commitRevision !== undefined
+        && timelineView.commitRevision === pending.commitRevision
+        && arkmeUi.getSnapshot().conversationTarget?.revision === pending.revision) {
+        const generation = timelineGenerationRef.current
+        const targetKey = pending.sourceKey
+        const fallbackThrough = pending.fallbackThrough ?? getConversationReadSource()?.readSequence
+        pendingConversationTargetLocateRef.current = undefined
+        setUnreadMarker(undefined)
+        activateUnreadFallbackGuard(visibleUnreadLocateKey, fallbackThrough)
+        arkmeUi.consumeConversationTarget(pending.revision)
+        if (activeConversationRef.current) {
+          void loadTimeline(undefined, false, 40, 'return-to-latest').catch(fallbackErr => {
+            if (generation === timelineGenerationRef.current) {
+              setTimelineLoadingKey(current => current === targetKey ? '' : current)
+              setTimelineSkeletonKey(current => current === targetKey ? '' : current)
+              setTimelineError(errorMessage(fallbackErr))
+            }
+          })
+        } else {
+          setTimelineLoadingKey(current => current === targetKey ? '' : current)
+          setTimelineSkeletonKey(current => current === targetKey ? '' : current)
+        }
+      }
+      return
+    }
     const calendarLocate = ownsCalendarNavigation(pending.revision)
     pendingConversationTargetLocateRef.current = undefined
     pendingViewportRestoreRef.current = undefined
@@ -7723,6 +8553,7 @@ export function ArkmeSurface({
       // The ready layout can restore the cached viewport before the scroll event fires.
       conversationCacheRef.current.storeViewport(pending.sourceKey, arkmeConversationViewport(body, 'history'))
       unreadLocateReadScope.current = visibleUnreadLocateKey
+      clearUnreadFallbackGuard(visibleUnreadLocateKey)
       setTimelineLoadingKey(current => current === pending.sourceKey ? '' : current)
       setTimelineSkeletonKey(current => current === pending.sourceKey ? '' : current)
     }
@@ -7731,7 +8562,7 @@ export function ArkmeSurface({
     if (!pending.firstUnread) highlightLocatedMessage(body, row, highlightUid, pending.transientHighlight === true, calendarFinished || pending.transientHighlight === true)
     if (arkmeUi.getSnapshot().conversationTarget?.openDetail === true) openLocatedDetail(pending, pending.revision)
     arkmeUi.consumeConversationTarget(pending.revision)
-  }, [displayRows, timelineStateKey, finishCalendarNavigation, ownsCalendarNavigation, openLocatedDetail])
+  }, [displayRows, timelineStateKey, timelineView.commitRevision, hideSyncWindow, visibleUnreadLocateKey, clearUnreadFallbackGuard, activateUnreadFallbackGuard, getConversationReadSource, loadTimeline, finishCalendarNavigation, ownsCalendarNavigation, openLocatedDetail])
   const activeSelectMode = selectMode?.sourceKey === conversationKey ? selectMode : undefined
   const exitMessageSelectMode = useCallback(() => {
     const body = bodyRef.current
@@ -9060,26 +9891,50 @@ export function ArkmeSurface({
   })
   const readLoadedTail = !!unifiedWindow?.complete && !newerHasMore && !newerTailMissing && !!unifiedWindow.windowTokens.length && !timelineCache?.stale
     && unifiedWindow.sources.find(status => status.source === 'messages')?.status === 'ready'
+  const loadedMessageSequences = useMemo(() => {
+    const seqs: number[] = []
+    for (const row of displayRows) {
+      if (row.kind === 'message' && 'readSequence' in row && typeof row.readSequence === 'number' && Number.isSafeInteger(row.readSequence) && row.readSequence > 0) {
+        seqs.push(row.readSequence)
+      }
+    }
+    return seqs
+  }, [displayRows])
+  const confirmedReadSequence = conversationReadSource?.readSequence
+  const unreadFallbackHasGap = useMemo(() => {
+    const cachedGuard = activeConversation ? conversationCacheRef.current.getUnreadFallbackGuard(conversationKey) : undefined
+    const guard = activeConversation && unreadFallbackGuard?.scope === visibleUnreadLocateKey
+      ? unreadFallbackGuard
+      : cachedGuard !== undefined ? { scope: visibleUnreadLocateKey, ...cachedGuard } : undefined
+    if (guard === undefined) return false
+    if (!isAuthoritativeUnreadCoverageWindow(unifiedWindow, timelineCache)) return true
+    const effectiveThrough = guard.through ?? confirmedReadSequence
+    if (effectiveThrough === undefined) return true
+    if (loadedMessageSequences.length === 0) return true
+    const maxLoaded = Math.max(...loadedMessageSequences)
+    if (maxLoaded <= effectiveThrough) return false
+    return maxLoaded > maxContiguousUnreadSequence(loadedMessageSequences, effectiveThrough)
+  }, [activeConversation, conversationKey, unreadFallbackGuard, visibleUnreadLocateKey, unifiedWindow, timelineCache, confirmedReadSequence, loadedMessageSequences])
   const visibleReadScope = activeConversation && authenticated && sourceIsChat && timelineStateKey === conversationKey
     && timelineLoadingKey !== conversationKey && (timelineMode !== 'around' || unreadLocateReadScope.current === visibleUnreadLocateKey
       || readLoadedTail)
     && ui.conversationTarget === undefined && ui.conversationUnreadSelection === undefined && syncReset?.access !== 'restricted'
+    && !unreadFallbackHasGap
     && !unifiedWindow?.sources.some(status => status.source === 'messages' && status.status === 'gap')
     ? `${authenticatedAccountKey}:${conversationKey}` : undefined
-  const confirmedReadSequence = conversationReadSource?.readSequence
   const marker = activeConversation && unreadMarker?.scope === visibleUnreadLocateKey ? unreadMarker : undefined
   const remainingUnread = activeConversation && sourceIsChat && syncReset?.access !== 'restricted'
     ? conversationReadSource?.unreadCount ?? 0 : 0
   const unreadCoverage = useMemo(() => {
     if (!visibleReadScope || confirmedReadSequence === undefined
       || unifiedWindow?.sources.find(status => status.source === 'messages')?.status !== 'ready'
-      || !unifiedWindow.windowTokens.length || timelineCache?.stale) return undefined
+      || !unifiedWindow.windowTokens.length) return undefined
     const coveredThrough = marker && marker.through <= confirmedReadSequence
       ? Math.max(confirmedReadSequence, marker.sequence - 1) : confirmedReadSequence
     return { ...buildConversationUnreadCoverage(displayRows.flatMap(row =>
       row.kind === 'message' && 'readSequence' in row && typeof row.readSequence === 'number' ? [{ readSequence: row.readSequence, item: row.item }] : []),
     coveredThrough), through: confirmedReadSequence }
-  }, [visibleReadScope, displayRows, unifiedWindow, confirmedReadSequence, timelineCache?.stale, marker])
+  }, [visibleReadScope, displayRows, unifiedWindow, confirmedReadSequence, marker])
 
   const loadedTailReadSequence = useMemo(() => !readLoadedTail ? 0 : displayRows.reduce((sequence, row) =>
     row.kind === 'message' && isIncomingForRead(row.item) && 'readSequence' in row && typeof row.readSequence === 'number' && Number.isSafeInteger(row.readSequence)
@@ -9091,12 +9946,27 @@ export function ArkmeSurface({
   useEffect(() => () => {
     firstUnreadRequest.current?.abort()
     firstUnreadRequest.current = undefined
+    unreadEntryInFlightRef.current = undefined
     unreadLocateReadScope.current = undefined
+    unreadFallbackGuardRef.current = undefined
     unreadEntryAttempt.current = undefined
   }, [activeConversation, authenticatedAccountKey, conversationKey])
-  useEffect(() => { if (ui.conversationTarget !== undefined) firstUnreadRequest.current?.abort() },
-    [ui.conversationTarget?.revision])
-  useLayoutEffect(() => { setUnreadMarker(undefined) }, [activeConversation, visibleUnreadLocateKey])
+  useEffect(() => {
+    if (ui.conversationTarget !== undefined) {
+      firstUnreadRequest.current?.abort()
+      if (!ui.conversationTarget.firstUnread) {
+        unreadEntryInFlightRef.current = undefined
+        pendingUnreadSyncResetLatestRef.current = undefined
+      }
+    }
+  }, [ui.conversationTarget?.revision])
+  useLayoutEffect(() => {
+    setUnreadMarker(undefined)
+    const restored = activeConversation ? conversationCacheRef.current.getUnreadFallbackGuard(conversationKey) : undefined
+    const next = restored !== undefined ? { scope: visibleUnreadLocateKey, ...restored } : undefined
+    unreadFallbackGuardRef.current = next
+    setUnreadFallbackGuard(next)
+  }, [activeConversation, conversationKey, visibleUnreadLocateKey])
   const handleConversationScroll = useCallback(() => {
     // Capture synchronously: switching conversations before the next frame must
     // retain the outgoing reading position, never sample the replacement DOM.
@@ -9577,7 +10447,7 @@ export function ArkmeSurface({
                   : null
                 const messageAvatar = personalMessageAvatar && item.representation
                   ? <span style={{ position: 'relative', display: 'inline-flex', alignSelf: 'flex-start' }}>
-                    {personalMessageAvatar}<TeamRepresentationBadge value={item.representation} compact />
+                    {personalMessageAvatar}<TeamRepresentationBadge value={item.representation} compact side={presentationIsMe ? 'left' : 'right'} />
                   </span> : personalMessageAvatar
                 const selectionAnchor = arkmeMessageSelectionAnchor(item)
                 const isHighlighted = highlightedTargetUid === row.id || recordReeditHighlightUid === item.itemUid
@@ -10402,7 +11272,8 @@ export function ArkmeSurface({
           <ArkmeWorldSurface
             accountScope={authenticatedAccountKey}
             active={!ui.worldTeamTarget}
-            key={`world:${auth?.environment}:${auth?.userId}:${ui.worldNavigationRevision ?? 0}:${ui.worldInteractionRef ?? ''}`}
+            key={`world:${auth?.environment}:${auth?.userId}`}
+            navigationRevision={ui.worldNavigationRevision ?? 0}
             initialScope={ui.worldInitialScope ?? 'all'}
             actorName={selfProfile?.displayName || selfProfile?.nickname || '我'} actorAvatarRef={selfProfile?.avatarRef}
             {...(ui.worldInteractionRef === undefined ? {} : { notificationRef: ui.worldInteractionRef })}
@@ -10521,11 +11392,11 @@ export function ArkmeSurface({
 
             </ul>}</ArkmeAttachmentNavigationProvider>
             <div ref={newerSentinelRef} style={styles.sentinel} />
-            {newerHasMore && (newerLoadFailed || loadingNewer || canLoadNewer) && <div role={newerLoadFailed ? 'alert' : 'status'}
-              aria-live={newerLoadFailed ? undefined : 'polite'}
-              data-arkme-newer-status={newerLoadFailed ? 'error' : loadingNewer ? 'loading' : 'idle'}
-              data-arkme-newer-loading={loadingNewer && !newerLoadFailed || undefined}
+            {newerHasMore && (newerLoadFailed || (newerAutoPausedActive && canLoadNewer && !loadingNewer)) && <div
+              role={newerLoadFailed ? 'alert' : 'status'}
+              data-arkme-newer-status={newerLoadFailed ? 'error' : 'paused'}
               data-arkme-newer-load-error={newerLoadFailed || undefined}
+              data-arkme-newer-paused={!newerLoadFailed && newerAutoPausedActive || undefined}
               style={{ minHeight: 36, padding: '6px 0 14px', flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8,
                 fontSize: 11, color: newerLoadFailed ? arkmeTheme.danger : arkmeTheme.secondary }}>
               {newerLoadFailed ? <>{tr('暂时无法加载后续消息')}
@@ -10533,11 +11404,10 @@ export function ArkmeSurface({
                   style={{ border: 0, padding: 0, background: 'transparent', color: 'inherit', cursor: 'pointer', font: 'inherit', textDecoration: 'underline' }}>
                   {loadingNewer ? tr('正在重试…') : tr('重试加载')}
                 </button></>
-                : loadingNewer ? tr('正在加载更新消息…')
-                : canLoadNewer ? <button type="button" onClick={() => { void loadNewerHistory(true) }}
-                  style={{ border: 0, padding: 0, background: 'transparent', color: 'inherit', cursor: 'pointer', font: 'inherit' }}>
-                  {tr('继续加载更新消息')}
-                </button> : null}
+                : <button type="button" onClick={() => { void loadNewerHistory(true) }}
+                  style={{ border: 0, padding: 0, background: 'transparent', color: 'inherit', cursor: 'pointer', font: 'inherit', textDecoration: 'underline' }}>
+                  {tr('继续加载后续消息')}
+                </button>}
             </div>}
             <div ref={endAccessoryRef} data-arkme-conversation-end-accessory aria-hidden={activeSelectMode !== undefined || undefined}
               style={{ flexShrink: 0, visibility: activeSelectMode === undefined ? 'visible' : 'hidden', ...(displayRows.length === 0 ? { marginTop: 'auto' } : {}) }}>
@@ -10558,7 +11428,7 @@ export function ArkmeSurface({
           />
           {active && activeConversation && timelineStateKey === conversationKey && <ArkmeConversationBottomControl
             key={`${authenticatedAccountKey}:${conversationKey}`}
-            showBackToBottom={bottomVisibility.visible || timelineMode === 'around' || newerHasMore}
+            showBackToBottom={bottomVisibility.visible || timelineMode === 'around' || newerHasMore || unreadFallbackHasGap}
             {...(sourceIsChat ? { unreadCount: remainingUnread } : {})}
             historical={unifiedWindow !== undefined && (timelineMode === 'around' || newerHasMore)}
             onReturnToLatest={async () => {
@@ -10566,9 +11436,24 @@ export function ArkmeSurface({
                 || arkmeUi.getSnapshot().conversationTarget?.firstUnread) return
               const generation = timelineGenerationRef.current
               const viewport = bodyRef.current
-              if (sourceIsChat && remainingUnread > 0 && viewport
-                && visibleMessageReadSequence(viewport) <= (getConversationReadSource()?.readSequence ?? 0)) {
-                if (await locateFirstUnread()) return
+              if (sourceIsChat && remainingUnread > 0 && (
+                unreadFallbackHasGap
+                || (viewport && visibleMessageReadSequence(viewport) <= (getConversationReadSource()?.readSequence ?? 0))
+              )) {
+                const readBeforeLocate = getConversationReadSource()?.readSequence
+                let located = false
+                try {
+                  located = await locateFirstUnread()
+                } catch (caught) {
+                  if (generation !== timelineGenerationRef.current || !activeConversationRef.current) return
+                  if (invalidatesTimelineAccess(caught)) {
+                    setTimelineError(errorMessage(caught))
+                    return
+                  }
+                }
+                if (located) return
+                if (generation !== timelineGenerationRef.current || !activeConversationRef.current) return
+                activateUnreadFallbackGuard(visibleUnreadLocateKey, readBeforeLocate)
               }
               if (generation === timelineGenerationRef.current && activeConversationRef.current) await returnToLatest()
             }}

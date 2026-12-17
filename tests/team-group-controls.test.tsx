@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { TeamGroupIdentityPicker, TeamGroupJoinPanel } from '../src/client/TeamGroupControls.js'
 import { AddMembersDrawer } from '../src/client/ArkmeGroupChatControls.js'
 import { TeamRepresentationBadge, TeamRepresentationAvatar } from '../src/client/TeamRepresentationBadge.js'
+import { readTeamRepresentationDisplay } from '../src/services/group-representation.js'
 import { arkmeAuthStore } from '../src/client/auth-store.js'
 import {subscribeTeamWorkspaceChanges} from '../src/client/team-messaging-events.js'
 import { canChooseTeamGroupIdentity, TEAM_GROUP_PENDING_TEXT, type TeamGroupContext } from '../src/team-group-contract.js'
@@ -273,4 +274,22 @@ it('retains the colleague pending notice and disables admission when the server 
   expect(host.textContent).toContain(TEAM_GROUP_PENDING_TEXT)
   expect(host.querySelector('button')?.disabled).toBe(true)
   expect(call.mock.calls.map(([op]) => op)).toEqual(['team.app.group.join-context'])
+})
+
+it('renders real team avatar on compact overlay, supports inner-bottom side placement, and parses avatar_url', async () => {
+  expect(readTeamRepresentationDisplay({ name: '产品团队', jotmo_id: 'prod', avatar_url: 'https://cdn.example.com/team.png' }))
+    .toEqual({ name: '产品团队', jotmoId: 'prod', avatarUrl: 'https://cdn.example.com/team.png' })
+  await mount(<TeamRepresentationAvatar value={{ name: '产品团队', jotmoId: 'prod', avatarUrl: 'https://cdn.example.com/team.png' }} side="left"><span data-personal-avatar>我</span></TeamRepresentationAvatar>)
+  const marker = host.querySelector<HTMLButtonElement>('[data-arkme-team-representation="marker"]')!
+  expect(marker.style.left).toBe('-2px')
+  const img = marker.querySelector('img')
+  expect(img?.getAttribute('src')).toBe('https://cdn.example.com/team.png')
+  // Image load error falls back to icon, and switching avatarUrl resets error state.
+  await act(async () => { img!.dispatchEvent(new Event('error')) })
+  expect(host.querySelector('[data-arkme-team-representation="marker"] img')).toBeNull()
+  await mount(<TeamRepresentationAvatar value={{ name: '产品团队', jotmoId: 'prod', avatarUrl: 'https://cdn.example.com/team-v2.png' }} side="right"><span data-personal-avatar>他</span></TeamRepresentationAvatar>)
+  expect(host.querySelector('[data-arkme-team-representation="marker"] img')?.getAttribute('src')).toBe('https://cdn.example.com/team-v2.png')
+  // Unsafe protocol must not render an img element.
+  await mount(<TeamRepresentationAvatar value={{ name: '产品团队', jotmoId: 'prod', avatarUrl: 'javascript:alert(1)' }}><span data-personal-avatar>他</span></TeamRepresentationAvatar>)
+  expect(host.querySelector('[data-arkme-team-representation="marker"] img')).toBeNull()
 })

@@ -33,6 +33,7 @@ const CORE_CONFIRMATION_TOOLS = new Set([
   'arkme_recording_speaker_correct',
   'arkme_recording_speaker_evidence_build',
   'arkme_team_members_add',
+  'arkme_team_member_set_role',
   'arkme_team_profile_update', 'arkme_team_external_chat_share', 'arkme_team_message_send', 'arkme_team_message_forward', 'arkme_team_message_copy_link', 'arkme_team_message_report', 'arkme_team_message_recall', 'arkme_team_message_delete', 'arkme_chat_message_action', 'arkme_team_message_edit', 'arkme_team_send_task', 'arkme_team_mark_change',
   'arkme_team_outbound_open',
   'arkme_team_groups_change',
@@ -71,6 +72,7 @@ const CORE_CONFIRMATION_TOOLS = new Set([
   'arkme_contact_private_chat_open',
   'arkme_group_create',
   'arkme_group_rename',
+  'arkme_group_owner_transfer',
   'arkme_world_voiceprint_invite',
   'arkme_world_private_chat_open',
   'arkme_voiceprint_invite',
@@ -154,8 +156,16 @@ function coreConfirmationQuestion(name: string, args: Record<string, unknown>): 
   if (name === 'arkme_team_outbound_open') return '是否使用刚才选定的团队与客户打开团队接待？只有之后发送首条消息才会触达客户。'
   if(name==='arkme_team_groups_change') {
     const command=args.command as Record<string,unknown>|undefined
-    const labels:Record<string,string>={join:'申请加入',leave:'退出',remove:'移除团队参与者',approve:'批准团队入群申请',reject:'拒绝团队入群申请'}
+    const labels:Record<string,string>={join:'申请加入',leave:'退出',remove:'移除团队参与者',approve:'批准团队入群申请',reject:'拒绝团队入群申请',invite:'邀请外部团队入群',accept_invite:'同意加入群聊',decline_invite:'拒绝群聊邀请'}
     return `是否对刚才选定的群聊执行“${labels[String(command?.action)]??'团队入群操作'}”？团队加入后，当前有效同事可查看并参与团队本次入群以来的群聊。`
+  }
+  if (name === 'arkme_team_member_set_role') return args.role === 'admin' ? '是否确认将该团队成员设为团队管理员？管理员可协助管理团队日常事务及团队名下群聊的日常治理。' : '是否确认取消该成员的团队管理员身份并恢复为普通成员？'
+  if (name === 'arkme_group_owner_transfer') {
+    if (args.target_owner_kind === 'team') {
+      const shareAll = args.share_history_with_team !== false
+      return `是否确认将该群聊群主转让给选定团队（${shareAll ? '所有历史消息一并转给团队' : '仅开放转让后新消息'}）？`
+    }
+    return '是否确认将该团队群的群主转回给你个人？'
   }
   if (name === 'arkme_team_notification_policy_set') return `是否确认${args.muted === true ? '开启' : '关闭'}刚才选定团队对话的个人消息免打扰？消息和未读记录仍会保留。`;
   if (name === 'arkme_team_members_add') return '确认将选定的同事直接加入团队？他们将获得团队共享内容的访问权限。';

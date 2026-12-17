@@ -11,7 +11,7 @@ it('opens a durable timeline reference through the public detail owner, rechecks
   const result = await owner().readWorldRecord(reference)
   expect(result).toMatchObject({ authorName: '小明', textContent: '公开正文' })
   expect(JSON.stringify(result)).not.toContain('private-locator')
-  expect(post).toHaveBeenCalledWith('https://world.test', '/api/public/v1/world/read', { record_uid: 'private-locator' }, undefined, [200], undefined)
+  expect(post).toHaveBeenCalledWith('https://world.test', '/api/public/v1/world/read', { record_uid: 'private-locator' }, undefined, [200], undefined, false, { lane: 'interactive-read' })
   await expect(owner().readWorldRecord(reference)).resolves.toMatchObject({ textContent: '公开正文' })
   userId = 9
   await expect(owner().readWorldRecord(reference)).rejects.toMatchObject({ code: 'chat-timeline-token-invalid' })

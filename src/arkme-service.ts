@@ -1132,8 +1132,8 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
           sourceRef, chatSessionUid, text, recordUid, relationUid, session, undefined, undefined, signal,
         )
       },
-    }, () => { void this.realtime.refreshAttentionSummary() })
-    this.publicSocial = new PublicSocialService(this.runtime, this.source)
+    }, () => { void this.realtime.refreshAttentionSummary() }, (teamRef, actorUserId) => this.teamApp.resolveTeamId(teamRef, actorUserId))
+    this.publicSocial = new PublicSocialService(this.runtime, this.source, (teamRef, actorUserId) => this.teamApp.resolveTeamId(teamRef, actorUserId))
     this.relatedRecording = new RelatedRecordingService(this.runtime, this.source)
     this.community = new CommunityService(this.runtime, this.source, this.profile)
     this.interwoven = new InterwovenService(this.runtime, this.source, this.profile)
@@ -1168,7 +1168,8 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
       },
       async (bots, userId) => await this.bot.restoreDirectoryBots(bots, userId),
       async (ref, signal) => await this.unifiedTimeline.read(ref, { cacheOnly: true, limit: 1 }, signal),
-      (userId, keys) => this.unifiedTimeline.restrictedSources(userId, keys))
+      (userId, keys) => this.unifiedTimeline.restrictedSources(userId, keys),
+      (userId, keys) => this.unifiedTimeline.directoryAccess(userId, keys))
     this.realtime.offlineContextInvalidation = async () => await this.unifiedTimeline.refreshKnownWindows()
     this.realtime.selfRoleInvalidation = async () => await this.selfRoles.refresh()
     this.realtime.directoryInvalidation = async hint => await this.directory.invalidate(hint)
@@ -3033,9 +3034,26 @@ recordingAnalysisV1: true,
   async createGroup(
     title: string,
     clientMutationId: string,
-    options: { signal?: AbortSignal; isPublic?: boolean; introduction?: string; accountScope?: string } = {},
+    options: { signal?: AbortSignal; isPublic?: boolean; introduction?: string; accountScope?: string; ownerTeamRef?: string } = {},
   ): Promise<ArkmeSourceItem> {
     return await this.group.createGroup(title, clientMutationId, options)
+  }
+
+  async transferGroupOwner(
+    sourceRef: string,
+    input: import('./team-group-contract.js').GroupOwnerTransferInput,
+    signal?: AbortSignal,
+  ): Promise<import('./team-group-contract.js').GroupOwnerTransferResult> {
+    return await this.group.transferGroupOwner(sourceRef, input, signal)
+  }
+
+  async setTeamMemberRole(
+    userRef: string,
+    role: 'admin' | 'member',
+    signal?: AbortSignal,
+  ): Promise<{ status: 'ok' }> {
+    await this.teamApp.execute('team.app.member.set-role', { userRef, role }, signal)
+    return { status: 'ok' }
   }
 
   async queryPublicGroups(input: PublicGroupQuery, signal?: AbortSignal) { return await this.publicSocial.queryGroups(input, signal) }
@@ -3043,7 +3061,7 @@ recordingAnalysisV1: true,
   async queryPublicPeople(input: PublicPeopleQuery, signal?: AbortSignal) { return await this.publicSocial.queryPeople(input, signal) }
   async readPublicPerson(userId: number | undefined, scope: string, signal?: AbortSignal) { return await this.publicSocial.readPerson(userId, scope, signal) }
   async setPublicPerson(scope: string, listed: boolean, introduction: string, signal?: AbortSignal) { return await this.publicSocial.setPerson(scope, listed, introduction, signal) }
-  async joinPublicGroup(uid: string, requestUid: string, scope: string, signal?: AbortSignal) { return await this.publicSocial.joinGroup(uid, requestUid, scope, signal) }
+  async joinPublicGroup(uid: string, requestUid: string, scope: string, signal?: AbortSignal, options?: { joinAsTeamRef?: string; inviteNote?: string }) { return await this.publicSocial.joinGroup(uid, requestUid, scope, signal, options) }
   async openPublicGroup(uid: string, scope: string, signal?: AbortSignal) { return await this.publicSocial.openGroup(uid, scope, signal) }
   async privateGroupContext(input: PrivateGroupRequest, signal?: AbortSignal) { return await this.privateGroupCreate.readContext(input, signal) }
   async identityPersonProfile(scope: string, target: IdentityShareTarget, signal?: AbortSignal): Promise<import('./identity-share-contract.js').IdentityPersonProfile>
@@ -3490,6 +3508,9 @@ recordingAnalysisV1: true,
       const page = await this.unifiedTimeline.read(sourceRef, {
         ...options.cursor?.unified, ...(options.limit === undefined ? {} : { limit: options.limit }),
       }, options.signal, options.background === true, options.firstPaint === true, options.deferBotProfiles === true)
+      if (!options.background && !options.cursor?.unified?.cacheOnly && !source.groupDelegation && !options.signal?.aborted) {
+        this.messageSync.preferConversation(session.userId, source.ownerRef, page.unified?.newerHasMore !== true)
+      }
       if (!options.cursor?.unified?.cacheOnly && options.cursor?.unified?.mode !== 'older' && !source.groupDelegation && !options.signal?.aborted) this.directory.rememberTimelinePreview(session.userId, page)
       return await this.withSelfRoleSnapshots(page, session.userId)
     }

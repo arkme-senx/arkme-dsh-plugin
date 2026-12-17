@@ -1,5 +1,11 @@
 import { directoryTraceSignals, groupInteractionTrace } from '../group-interaction-diagnostics.js'
 import { bindConversationRead, conversationReadTracing, countConversationHttpAttempt, measureConversationReadPhase, noteConversationRead, recordConversationReadPhase } from '../conversation-read-diagnostics.js'
+import {
+  extractTransportErrorCode,
+  isArkmePooledFetch,
+  type ArkmeHttpPool,
+  type ArkmePooledRequestInit,
+} from './http-transport.js'
 import { ArkmePluginError } from './service-error.js'
 import { OrderedChatSends, type OrderedChatSend } from './ordered-chat-send.js'
 export { ArkmePluginError } from './service-error.js'
@@ -732,7 +738,7 @@ export class ServiceRuntime {
       '/api/v1/chats/extensions/summaries/batch', '/api/v1/chats/records/revisions/query',
       '/api/v1/chats/recording-favorites/status', '/api/v1/chats/recording-favorites/page', '/api/v1/chats/recording-favorites/detail',
       '/api/v1/chats/recording-favorites/notifications/page', '/api/v1/chats/recording-favorites/notifications/summary',
-      '/api/v1/chats/members/records/aggregate', '/api/v1/chat/sync/account', '/api/v1/chats/list', '/api/v1/chats/display-snapshots', '/api/v1/chats/unread-snapshot', '/api/v1/chats/contacts/list', '/api/v1/chats/common-group/query',
+      '/api/v1/chats/members/records/aggregate', '/api/v1/chat/sync/account', '/api/v1/chat/sync/session', '/api/v1/chat/sync/account-diff', '/api/v1/chat/sync/session-diff', '/api/v1/chats/list', '/api/v1/chats/display-snapshots', '/api/v1/chats/unread-snapshot', '/api/v1/chats/contacts/list', '/api/v1/chats/common-group/query',
     ]).has(path)) return true
     if (baseUrl === this.config.recordBaseUrl && new Set([
       '/api/v1/records/revisions/query', '/api/v1/records/forward/capability', '/api/v1/search/records/scene/query', '/api/v1/reactions/query', '/api/v1/reactions/team/query', '/api/v1/reactions/team/actors/query', '/api/v1/reactions/team/groups/query', '/api/v1/reactions/notifications/query',
@@ -784,6 +790,11 @@ export class ServiceRuntime {
     preserveHttpError = false,
     preserveForbiddenError = false,
   ): Promise<T> {
+    if (baseUrl === this.config.chatBaseUrl
+      && ['/api/v1/chat/sync/account-diff', '/api/v1/chat/sync/session-diff'].includes(path)
+      && options.chatAccessRef !== undefined) {
+      throw new ArkmePluginError('source-ref-invalid', '双轨同步仅支持个人成员身份', false, 400)
+    }
     const directoryRead = baseUrl === this.config.chatBaseUrl && path === '/api/v1/chats/interwoven/directory/query'
       && !(body instanceof FormData)
     const read = this.registeredRead(baseUrl, path) && !(body instanceof FormData)
@@ -793,7 +804,7 @@ export class ServiceRuntime {
     const projectionLane = this.messageSyncLane.getStore()
     // Match owner and exact read routes: mutations/auth refresh must keep their existing admission.
     const messageSync = baseUrl === this.config.chatBaseUrl
-      && ['/api/v1/chat/timeline/unified', '/api/v1/chat/timeline/unified/v2','/api/v1/chat/timeline/unified/v3', '/api/v1/chat/timeline/tail', '/api/v1/chat/sync/account'].includes(path)
+      && ['/api/v1/chat/timeline/unified', '/api/v1/chat/timeline/unified/v2','/api/v1/chat/timeline/unified/v3', '/api/v1/chat/timeline/tail', '/api/v1/chat/sync/account', '/api/v1/chat/sync/session', '/api/v1/chat/sync/account-diff', '/api/v1/chat/sync/session-diff'].includes(path)
       || (projectionLane !== undefined || options.traffic === 'message-sync') && (
         baseUrl === this.config.authBaseUrl && path === '/api/v1/auth/get-public-users-by-ids'
         || baseUrl === this.config.chatBaseUrl && ['/api/v1/chats/display-snapshots', '/api/v1/chats/detail'].includes(path)
@@ -819,12 +830,21 @@ export class ServiceRuntime {
       }
       if (timelineDiagnostic) console.info('dsh-arkme: timeline_transport_queue', { atMillis: Date.now(), path, pool: messageSync ? 'message-sync' : 'shared', event, ...detail })
     })
+    const effectiveLane: ArkmeRequestLane = read
+      ? this.readPriority.getStore() ?? (lane === 'background-read' || path === '/api/v1/reactions/notifications/query' ? 'background-read' : 'interactive-read')
+      : independentRead
+        ? this.readPriority.getStore() ?? (lane === 'background-read' ? 'background-read' : 'interactive-read')
+        : lane
+    const transportPool: ArkmeHttpPool = effectiveLane === 'background-read' || effectiveLane === 'image' ? 'background' : 'interactive'
+    const retryOnStaleSocket = read || independentRead
+      || (baseUrl === this.config.chatBaseUrl && path === '/api/v1/chats/cursor/update')
+      || (baseUrl === this.config.teamBaseUrl && path === '/api/v1/team/conversations/read/advance')
     return await measureReaction('upstream-total', { route: path }, () => coordinator.run<T>({
       scope: options.scope ?? 'public',
 
       ...(baseUrl === this.config.chatBaseUrl && ['/api/v1/chats/messages/preparing', '/api/v1/chats/messages/preparing/cancel'].includes(path)
         ? { deferToWrites: true } : {}),
-      lane: independentRead ? this.readPriority.getStore() ?? (lane === 'background-read' ? 'background-read' : 'interactive-read') : lane,
+      lane: effectiveLane,
       service: options.service ?? this.requestService(baseUrl),
       ...(options.key === undefined ? {} : { key: options.key }),
       ...(options.cacheMs === undefined ? {} : { cacheMs: options.cacheMs }),
@@ -839,7 +859,7 @@ export class ServiceRuntime {
         continuation: typeof body.cursor === 'string' && /^[a-f0-9]{64}$/.test(String(body.expected_version)),
       } : {}),
       ...(read ? {
-        lane: this.readPriority.getStore() ?? (lane === 'background-read' || path === '/api/v1/reactions/notifications/query' ? 'background-read' as const : 'interactive-read' as const),
+        lane: effectiveLane,
         route,
         key: `owner-read:${route}:${stableReadParameters(body)}${options.stringIdFields?.length?`:string-ids:${[...options.stringIdFields].sort().join(",")}`:""}`,
         cacheMs: 0,
@@ -858,7 +878,7 @@ export class ServiceRuntime {
         const send = () => measureReaction('upstream-http', { route: path }, () => this.postDirect<T>(
           baseUrl, path, body, bearer, successCodes, coordinatedSignal, preferDataError,
           preserveHttpError, preserveForbiddenError, requestTimeoutMs, options.chatAccessRef,options.stringIdFields, options.chatMessageActionsV2,
-          undefined, options.service, options.extraHeaders,
+          undefined, options.service, options.extraHeaders, transportPool, retryOnStaleSocket,
         ))
         try {
           if (!historyTransport) return await send()
@@ -884,6 +904,18 @@ export class ServiceRuntime {
     })
   }
 
+  private async dispatchFetch(
+    pool: ArkmeHttpPool,
+    url: string,
+    init: ArkmePooledRequestInit,
+  ): Promise<Response> {
+    if (isArkmePooledFetch(this.fetchImpl)) {
+      return await this.fetchImpl.fetchPool(pool, url, init)
+    }
+    const { retryOnStaleSocket: _retry, ...standardInit } = init
+    return await this.fetchImpl(url, standardInit)
+  }
+
   async postDirect<T>(
     baseUrl: string,
     path: string,
@@ -901,6 +933,8 @@ export class ServiceRuntime {
     responseOverride?: Response,
     service?: ArkmeRequestService,
     extraHeaders?: Readonly<Record<string, string>>,
+    transportPool: ArkmeHttpPool = 'interactive',
+    retryOnStaleSocket = false,
   ): Promise<T> {
     const controller = new AbortController()
     const abort = (): void => controller.abort(signal.reason)
@@ -917,7 +951,7 @@ export class ServiceRuntime {
     const timeout = setTimeout(() => controller.abort(), Math.max(requestBudget, requestTimeoutMs))
     try {
       const multipart = body instanceof FormData
-      const response = responseOverride ?? await this.fetchImpl(joinUrl(baseUrl, path), {
+      const response = responseOverride ?? await this.dispatchFetch(transportPool, joinUrl(baseUrl, path), {
         method: 'POST',
         headers: {
           ...(extraHeaders ?? {}),
@@ -932,6 +966,7 @@ export class ServiceRuntime {
         },
         body: multipart ? body : stringifyOwnerJson(body,stringIdFields),
         signal: controller.signal,
+        retryOnStaleSocket: retryOnStaleSocket && !multipart,
       })
       if (path === '/api/public/v1/auth/login-by-pwd' && response.headers.get('X-Jotmo-Auth-Failure') === 'device_verification_required') {
         throw new ArkmePluginError('device-verification-required', '此设备已取消信任，请使用验证码、扫码或授权方式重新登录', false, 403)
@@ -1014,6 +1049,10 @@ export class ServiceRuntime {
       if ((error as Error).name === 'AbortError') {
         throw new ArkmePluginError('arkme-timeout', 'Arkme 服务请求超时', true, 504, { cause: error })
       }
+      const causeCode = extractTransportErrorCode(error)
+      if (causeCode !== undefined) {
+        console.warn('dsh-arkme: upstream_transport_error', { method: 'POST', path, pool: transportPool, causeCode })
+      }
       throw new ArkmePluginError('arkme-network-error', '无法连接Arkme 服务', true, 502, { cause: error })
     } finally {
       clearTimeout(timeout)
@@ -1030,9 +1069,11 @@ export class ServiceRuntime {
     options: ArkmeRemoteRequestOptions = {},
     preferDataError = false,
   ): Promise<T> {
+    const effectiveLane: ArkmeRequestLane = this.readPriority.getStore() ?? options.lane ?? 'interactive-read'
+    const transportPool: ArkmeHttpPool = effectiveLane === 'background-read' || effectiveLane === 'image' ? 'background' : 'interactive'
     return await this.requestCoordinator.run({
       scope: options.scope ?? 'public',
-      lane: this.readPriority.getStore() ?? options.lane ?? 'interactive-read',
+      lane: effectiveLane,
       service: options.service ?? this.requestService(baseUrl),
       ...(options.key === undefined ? {} : { key: options.key }),
       ...(options.cacheMs === undefined ? {} : { cacheMs: options.cacheMs }),
@@ -1044,7 +1085,7 @@ export class ServiceRuntime {
         || !['auth-http-401', 'auth-http-403', 'login-expired'].includes(error.code),
       serviceCooldownMs: error => this.remoteServiceCooldownMs(error),
       operation: async coordinatedSignal => await this.getDirect(
-        baseUrl, path, bearer, successCodes, coordinatedSignal, preferDataError,
+        baseUrl, path, bearer, successCodes, coordinatedSignal, preferDataError, transportPool,
       ),
     })
   }
@@ -1056,6 +1097,7 @@ export class ServiceRuntime {
     successCodes: readonly number[],
     signal: AbortSignal = new AbortController().signal,
     preferDataError = false,
+    transportPool: ArkmeHttpPool = 'interactive',
   ): Promise<T> {
     const controller = new AbortController()
     const abort = (): void => controller.abort(signal.reason)
@@ -1063,7 +1105,7 @@ export class ServiceRuntime {
     else signal.addEventListener('abort', abort, { once: true })
     const timeout = setTimeout(() => controller.abort(), this.config.requestTimeoutMs)
     try {
-      const response = await this.fetchImpl(joinUrl(baseUrl, path), {
+      const response = await this.dispatchFetch(transportPool, joinUrl(baseUrl, path), {
         method: 'GET',
         headers: {
           'Accept-Language': 'zh-CN',
@@ -1071,6 +1113,7 @@ export class ServiceRuntime {
           ...(bearer === undefined ? {} : { Authorization: `Bearer ${bearer}` }),
         },
         signal: controller.signal,
+        retryOnStaleSocket: true,
       })
       if (response.status === 401 || response.status === 403) {
         throw new ArkmePluginError(`auth-http-${response.status}`, 'Arkme 登录凭据已失效', false, response.status)
@@ -1109,6 +1152,10 @@ export class ServiceRuntime {
       if (error instanceof ArkmePluginError) throw error
       if ((error as Error).name === 'AbortError') {
         throw new ArkmePluginError('arkme-timeout', 'Arkme请求超时', true, 504, { cause: error })
+      }
+      const causeCode = extractTransportErrorCode(error)
+      if (causeCode !== undefined) {
+        console.warn('dsh-arkme: upstream_transport_error', { method: 'GET', path, pool: transportPool, causeCode })
       }
       throw new ArkmePluginError('arkme-network-error', '无法连接Arkme 服务', true, 502, { cause: error })
     } finally {

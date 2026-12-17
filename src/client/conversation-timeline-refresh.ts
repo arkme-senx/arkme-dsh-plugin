@@ -1,4 +1,5 @@
-import { refreshUnifiedTimelineWindow } from './unified-timeline-window.js'
+import { isUnifiedTimelineWindowLimitError, refreshUnifiedTimelineWindow } from './unified-timeline-window.js'
+import { unifiedTimelineEventMatchesAnchorId } from '../unified-chat-timeline.js'
 import type { ArkmeTimelineCursor, ArkmeTimelineItem, ArkmeTimelinePage } from '../types.js'
 import { ArkmeClientError } from './api.js'
 import { isArkmeTransientReadFailure } from './read-retry.js'
@@ -109,6 +110,29 @@ export interface ConversationTimelineReadWindow {
   readonly aroundSequenceRange?: { readonly minimumSequence: number; readonly maximumSequence: number }
 }
 
+export function maxContiguousUnreadSequence(
+  sequences: readonly number[],
+  through: number,
+): number {
+  const sorted = Array.from(new Set(sequences.filter(seq => Number.isSafeInteger(seq) && seq > through))).sort((a, b) => a - b)
+  let cursor = through
+  for (const seq of sorted) {
+    if (seq === cursor + 1) cursor = seq
+    else break
+  }
+  return cursor
+}
+
+export function isAuthoritativeUnreadCoverageWindow(
+  unified: import('../unified-chat-timeline.js').ArkmeUnifiedTimelineWindow | undefined,
+  cache: ArkmeTimelinePage['cache'] | undefined,
+): boolean {
+  return unified !== undefined
+    && unified.windowTokens.length > 0
+    && !cache?.stale
+    && unified.sources.find(status => status.source === 'messages')?.status === 'ready'
+}
+
 /** Refresh the loaded records, not the navigation window. Apply only after all reads succeed. */
 export async function readConversationTimelineWindow(
   snapshot: ConversationTimelineReadWindow,
@@ -120,16 +144,38 @@ export async function readConversationTimelineWindow(
   // Following the live tail needs one bounded authoritative page. Re-reading
   // every previously visited page makes latency and response bytes grow forever.
   // Check again after I/O: a reader may have scrolled into history meanwhile.
+  const messagesReadyWithAuxiliaryGap = snapshot.unified !== undefined
+    && snapshot.mode !== 'around'
+    && followsLatest?.() === true
+    && snapshot.unified.windowTokens.length > 0
+    && !snapshot.unified.complete
+    && snapshot.unified.sources.find(status => status.source === 'messages')?.status === 'ready'
   if (snapshot.unified && snapshot.mode !== 'around' && followsLatest?.()) {
-    signal.throwIfAborted()
-    const latest = await readPage()
-    signal.throwIfAborted()
-    if (latest.unified?.complete && followsLatest()) return latest
+    if (!messagesReadyWithAuxiliaryGap) {
+      signal.throwIfAborted()
+      const latest = await readPage()
+      signal.throwIfAborted()
+      if (latest.unified && followsLatest() && (latest.unified.complete || snapshot.unified.windowTokens.length === 0)) return latest
+    }
     // A partial source must not erase known events; retain the ordinary atomic
     // reconciliation, also when the user changed their reading intent.
   }
-  if (snapshot.unified) return await refreshUnifiedTimelineWindow(snapshot.unified, readPage, signal,
-    snapshot.mode !== 'around' && (snapshot.unified.windowTokens.length > 0 || followsLatest?.() !== false), readingAnchor)
+  if (snapshot.unified) {
+    try {
+      return await refreshUnifiedTimelineWindow(snapshot.unified, readPage, signal,
+        snapshot.mode !== 'around' && (snapshot.unified.windowTokens.length > 0 || followsLatest?.() !== false), readingAnchor)
+    } catch (error) {
+      const isWindowLimit = isUnifiedTimelineWindowLimitError(error)
+        || (error instanceof ArkmeClientError && error.body.code === 'chat-timeline-window-limit')
+      if (messagesReadyWithAuxiliaryGap && isWindowLimit && followsLatest?.() === true) {
+        signal.throwIfAborted()
+        const rebuilt = await readPage()
+        signal.throwIfAborted()
+        if (followsLatest() === true) return rebuilt
+      }
+      throw error
+    }
+  }
   const records = snapshot.items.filter(item => item.status === 1 && item.awaitingTimelineProjection !== true)
   const aroundRange = snapshot.mode === 'around' ? snapshot.aroundSequenceRange : undefined
   const sequenced = aroundRange !== undefined || records.length > 0 && records.every(item => (item.sequence ?? 0) > 0)
@@ -193,10 +239,9 @@ export async function readConversationTimelineEntry(
   signal.throwIfAborted()
   const page = await readPage(conversationViewportAroundCursor(viewport))
   signal.throwIfAborted()
-  if (!viewport.stickToBottom && viewport.anchorId && !page.unified?.events.some(event => {
-    const id = event.kind === 'message' ? `message:${event.eventId}`
-      : event.kind === 'moment' ? `moment:${event.item.momentId}` : event.eventId
-    return id === viewport.anchorId || event.kind === 'message' && `message:${event.item.timelineItemKey}` === viewport.anchorId
-  })) throw new Error('已保留阅读位置，暂时无法恢复该历史消息，请重试或重新定位')
+  if (!viewport.stickToBottom && viewport.anchorId && !page.unified?.events.some(event =>
+    unifiedTimelineEventMatchesAnchorId(event, viewport.anchorId!))) {
+    throw new Error('已保留阅读位置，暂时无法恢复该历史消息，请重试或重新定位')
+  }
   return page
 }
