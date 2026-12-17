@@ -4,6 +4,8 @@ import {
   type ArkmeUnifiedTimelineEvent,
   type ArkmeUnifiedTimelineWindow,
 } from '../unified-chat-timeline.js'
+import { recordOwnerId } from '../record-owner-id.js'
+import type { ArkmeTimelineCursor } from '../types.js'
 import type {
   ArkmeChatTimelineSourceDeltaSnapshot,
   ArkmeInterwovenSourceInvalidationSnapshot,
@@ -472,11 +474,17 @@ export type WindowInvalidRecoveryPlan =
 
 const WINDOW_EXPIRED_PRESERVE_ERROR = '阅读窗口已过期，已保留当前位置，请通过搜索或日历重新定位'
 
+function isRenderableTimelineEvent(event: ArkmeUnifiedTimelineEvent): boolean {
+  if (event.kind === 'message' && event.contentStatus === 'unavailable') return false
+  if (event.kind === 'notice' && event.hidden === true) return false
+  return true
+}
+
 export function unifiedWindowContainsAnchor(
   unified: Pick<ArkmeUnifiedTimelineWindow, 'events'> | undefined,
   anchorId: string,
 ): boolean {
-  return unified?.events.some(event => unifiedTimelineEventMatchesAnchorId(event, anchorId)) === true
+  return unified?.events.some(event => isRenderableTimelineEvent(event) && unifiedTimelineEventMatchesAnchorId(event, anchorId)) === true
 }
 
 /**
@@ -548,11 +556,17 @@ interface AnchorableEventLocator {
 }
 
 function eventAroundLocator(event: ArkmeUnifiedTimelineEvent): AnchorableEventLocator | undefined {
-  if (event.kind === 'message' && event.item.recordOwnerUserId !== undefined) {
-    return {
-      anchorId: unifiedTimelineEventRowId(event),
-      messageAnchor: { itemUid: event.item.itemUid, recordOwnerUserId: event.item.recordOwnerUserId },
+  if (!isRenderableTimelineEvent(event)) return undefined
+  if (event.kind === 'message') {
+    const itemUid = event.item.itemUid.trim()
+    const owner = recordOwnerId(event.item.recordOwnerUserId)
+    if (itemUid && owner) {
+      return {
+        anchorId: unifiedTimelineEventRowId(event),
+        messageAnchor: { itemUid, recordOwnerUserId: owner },
+      }
     }
+    return undefined
   }
   if (event.kind === 'offline-context' && event.entryRef) {
     return {
@@ -567,6 +581,91 @@ function eventAroundLocator(event: ArkmeUnifiedTimelineEvent): AnchorableEventLo
     }
   }
   return undefined
+}
+
+export interface LocalSliceAroundAnchorPlan {
+  readonly cursor: NonNullable<ArkmeTimelineCursor['unified']>
+  readonly anchorId: string
+  readonly fallbackAnchorId?: string
+  readonly fallbackSource?: ArkmeUnifiedTimelineEvent['source']
+}
+
+function locatorToAroundCursor(locator: AnchorableEventLocator): NonNullable<ArkmeTimelineCursor['unified']> {
+  if (locator.messageAnchor) {
+    return {
+      mode: 'around',
+      itemUid: locator.messageAnchor.itemUid,
+      recordOwnerUserId: locator.messageAnchor.recordOwnerUserId,
+    }
+  }
+  if (locator.contextRef) return { mode: 'around', contextRef: locator.contextRef }
+  return { mode: 'around', systemRef: locator.systemRef! }
+}
+
+/**
+ * Selects one deterministic `around` anchor for a tokenless local-only slice.
+ * When the requested anchor is a non-anchorable row (e.g. `member-join`, `world-public`,
+ * `notice`, or `community-welcome`), picks the nearest anchorable neighbor while keeping
+ * the original row identity and source so callers can enforce authoritative continuity.
+ */
+export function locateLocalSliceAroundAnchor(
+  events: readonly ArkmeUnifiedTimelineEvent[],
+  requestedAnchorId?: string,
+  options?: { readonly defaultIndex?: 'middle' | 'oldest' },
+): LocalSliceAroundAnchorPlan | undefined {
+  const defaultIndex = options?.defaultIndex === 'oldest' ? 0 : Math.floor(events.length / 2)
+  if (requestedAnchorId) {
+    const targetIndex = events.findIndex(event => unifiedTimelineEventMatchesAnchorId(event, requestedAnchorId))
+    if (targetIndex >= 0) {
+      const locator = findNearestAnchorableEvent(events, targetIndex)
+      if (locator === undefined) return undefined
+      return {
+        cursor: locatorToAroundCursor(locator),
+        anchorId: requestedAnchorId,
+        ...(locator.anchorId !== requestedAnchorId ? {
+          fallbackAnchorId: locator.anchorId,
+          fallbackSource: events[targetIndex]!.source,
+        } : {}),
+      }
+    }
+    if (requestedAnchorId.startsWith('community-welcome:')) {
+      const locator = findNearestAnchorableEvent(events, defaultIndex)
+      if (locator === undefined) return undefined
+      return {
+        cursor: locatorToAroundCursor(locator),
+        anchorId: requestedAnchorId,
+        fallbackAnchorId: locator.anchorId,
+      }
+    }
+    if (options?.defaultIndex !== 'oldest') {
+      return undefined
+    }
+  }
+  const locator = findNearestAnchorableEvent(events, defaultIndex)
+  if (locator === undefined) return undefined
+  return {
+    cursor: locatorToAroundCursor(locator),
+    anchorId: locator.anchorId,
+  }
+}
+
+export function isLocalSliceRecoveryAcceptable(
+  nextWindow: Pick<ArkmeUnifiedTimelineWindow, 'events' | 'sources' | 'complete'> | undefined,
+  anchorId: string | undefined,
+  fallbackAnchorId?: string,
+  fallbackSource?: ArkmeUnifiedTimelineEvent['source'],
+  options?: { readonly nextMode?: 'latest' | 'around' },
+): boolean {
+  if (nextWindow === undefined) return false
+  if (anchorId === undefined) return true
+  if (anchorId.startsWith('community-welcome:')) {
+    if (options?.nextMode !== 'around') return true
+    return fallbackAnchorId !== undefined && unifiedWindowContainsAnchor(nextWindow, fallbackAnchorId)
+  }
+  if (unifiedWindowContainsAnchor(nextWindow, anchorId)) return true
+  return fallbackAnchorId !== undefined
+    && unifiedWindowContainsAnchor(nextWindow, fallbackAnchorId)
+    && unifiedWindowSourceAuthoritative(nextWindow, fallbackSource)
 }
 
 function findNearestAnchorableEvent(

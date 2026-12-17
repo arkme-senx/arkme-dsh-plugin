@@ -3686,8 +3686,7 @@ recordingAnalysisV1: true,
       || source.kind !== 'private_chat' && source.kind !== 'group_chat')) {
       throw new ArkmePluginError('chat-desktop-local-unsupported', '此会话不能使用桌面本地读取', false, 400)
     }
-    const accessProbe = options.cursor?.unified?.accessProbe === true
-    if (!options.background && !options.cursor?.unified?.cacheOnly && !accessProbe && (!options.cursor || options.cursor.unified?.mode === 'initial') && !options.signal?.aborted) {
+    if (!options.background && !options.cursor?.unified?.cacheOnly && (!options.cursor || options.cursor.unified?.mode === 'initial') && !options.signal?.aborted) {
       const memberChat = (source.kind === 'private_chat' || source.kind === 'group_chat') && !source.groupDelegation
       this.messageSync.preferConversation(session.userId, memberChat ? source.ownerRef : undefined)
     }
@@ -3700,16 +3699,15 @@ recordingAnalysisV1: true,
         return await this.chat.readSource(sourceRef, options)
       }
       if (options.cursor && !options.cursor.unified) throw new ArkmePluginError('chat-timeline-legacy-cursor', '请重新打开聊天以建立统一时间线窗口', false, 409)
-      if (!options.cursor?.unified?.cacheOnly && !accessProbe) this.realtime.preferChatProjection(session.userId, source.ownerRef)
+      if (!options.cursor?.unified?.cacheOnly) this.realtime.preferChatProjection(session.userId, source.ownerRef)
       const page = await this.unifiedTimeline.read(sourceRef, {
-        ...options.cursor?.unified,
-        ...(accessProbe ? { limit: 1 } : options.limit === undefined ? {} : { limit: options.limit }),
+        ...options.cursor?.unified, ...(options.limit === undefined ? {} : { limit: options.limit }),
       }, options.signal, options.background === true, options.firstPaint === true, options.deferBotProfiles === true)
-      if (!options.background && !options.cursor?.unified?.cacheOnly && !accessProbe && !source.groupDelegation && !options.signal?.aborted) {
+      if (!options.background && !options.cursor?.unified?.cacheOnly && !source.groupDelegation && !options.signal?.aborted) {
         this.messageSync.preferConversation(session.userId, source.ownerRef, page.unified?.newerHasMore !== true)
       }
-      if (!options.cursor?.unified?.cacheOnly && !accessProbe && options.cursor?.unified?.mode !== 'older' && !source.groupDelegation && !options.signal?.aborted) this.directory.rememberTimelinePreview(session.userId, page)
-      return accessProbe ? page : await this.withSelfRoleSnapshots(page, session.userId)
+      if (!options.cursor?.unified?.cacheOnly && options.cursor?.unified?.mode !== 'older' && !source.groupDelegation && !options.signal?.aborted) this.directory.rememberTimelinePreview(session.userId, page)
+      return await this.withSelfRoleSnapshots(page, session.userId)
     }
     this.lastAuthenticatedUserId = session.userId
     const selfFeed = source.kind === 'send_to_self' ? this.runtime.stateStore.selfFeed : undefined

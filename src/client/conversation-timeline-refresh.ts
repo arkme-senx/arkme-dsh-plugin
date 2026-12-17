@@ -1,4 +1,4 @@
-import { isUnifiedTimelineWindowLimitError, refreshUnifiedTimelineWindow, type CanRestoreViewportCallback } from './unified-timeline-window.js'
+import { isUnifiedTimelineWindowLimitError, refreshUnifiedTimelineWindow } from './unified-timeline-window.js'
 import { unifiedTimelineEventMatchesAnchorId } from '../unified-chat-timeline.js'
 import type { ArkmeTimelineCursor, ArkmeTimelineItem, ArkmeTimelinePage } from '../types.js'
 import { ArkmeClientError } from './api.js'
@@ -140,7 +140,6 @@ export async function readConversationTimelineWindow(
   signal: AbortSignal,
   followsLatest?: () => boolean,
   readingAnchor?: () => string | undefined,
-  canRestoreViewport?: CanRestoreViewportCallback,
 ): Promise<ArkmeTimelinePage> {
   // Following the live tail needs one bounded authoritative page. Re-reading
   // every previously visited page makes latency and response bytes grow forever.
@@ -164,7 +163,7 @@ export async function readConversationTimelineWindow(
   if (snapshot.unified) {
     try {
       return await refreshUnifiedTimelineWindow(snapshot.unified, readPage, signal,
-        snapshot.mode !== 'around' && (snapshot.unified.windowTokens.length > 0 || followsLatest?.() !== false), readingAnchor, canRestoreViewport, snapshot.mode ?? 'latest')
+        snapshot.mode !== 'around' && (snapshot.unified.windowTokens.length > 0 || followsLatest?.() !== false), readingAnchor)
     } catch (error) {
       const isWindowLimit = isUnifiedTimelineWindowLimitError(error)
         || (error instanceof ArkmeClientError && error.body.code === 'chat-timeline-window-limit')
