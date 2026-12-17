@@ -2068,7 +2068,8 @@ export class RecordService {
         currentPending: ArkmePendingWrite,
         outcome: { recordUid: string; status: number; version: number | undefined; sendAtMillis: number },
       ): Promise<ArkmeCreateTextResult> => {
-        if (isAuthoritativeActiveV1Record(outcome.status, outcome.version)) {
+        const activeV1 = isAuthoritativeActiveV1Record(outcome.status, outcome.version)
+        if (activeV1) {
           await this.syncCreatedRecordTags(outcome.recordUid, ownText, session.userId, options?.signal, undefined, noteStart)
           await this.runtime.stateStore.markSynced(session.userId, currentPending.recordUid, outcome.status, outcome.sendAtMillis)
         } else {
@@ -2076,7 +2077,12 @@ export class RecordService {
           // row atomically instead of promoting pre-edit outbox text as synced cache content.
           await discardStalePending(currentPending)
         }
-        return { recordUid: outcome.recordUid, status: outcome.status }
+        return {
+          recordUid: outcome.recordUid,
+          status: outcome.status,
+          sendAtMillis: outcome.sendAtMillis,
+          ...(activeV1 ? {} : { contentSuperseded: true as const }),
+        }
       }
       const settleAcceptedReceipt = async (
         currentPending: ArkmePendingWrite,
@@ -2090,14 +2096,20 @@ export class RecordService {
             sendAtMillis: receipt.acceptedAt,
           })
         }
+        const goneReceiptResult = (): ArkmeCreateTextResult => ({
+          recordUid: currentPending.recordUid,
+          status: receipt.recordStatus,
+          sendAtMillis: receipt.acceptedAt,
+          ...(isAuthoritativeActiveV1Record(receipt.recordStatus, receipt.currentVersion) ? {} : { contentSuperseded: true as const }),
+        })
         let synced = await this.syncPendingSendAt(session.userId, currentPending, receipt.acceptedAt)
         if (synced.kind === 'gone') {
-          return { recordUid: currentPending.recordUid, status: receipt.recordStatus }
+          return goneReceiptResult()
         }
         if (synced.kind === 'concurrent' && synced.pending.sendAtMillis !== receipt.acceptedAt) {
           synced = await this.syncPendingSendAt(session.userId, synced.pending, receipt.acceptedAt)
           if (synced.kind === 'gone') {
-            return { recordUid: currentPending.recordUid, status: receipt.recordStatus }
+            return goneReceiptResult()
           }
         }
         if (!isAuthoritativeActiveV1Record(receipt.recordStatus, receipt.currentVersion)) {
@@ -2208,7 +2220,14 @@ export class RecordService {
         confirmedSendAt = at
         const synced = await this.syncPendingSendAt(session.userId, effectivePending, at)
         if (synced.kind === 'gone') {
-          return { recordUid: effectivePending.recordUid, status: numberValue(core.status) || 1 }
+          const detailStatus = numberValue(core.status) || 1
+          const detailActiveV1 = isAuthoritativeActiveV1Record(detailStatus, parsePositiveRecordInt(core.version))
+          return {
+            recordUid: effectivePending.recordUid,
+            status: detailStatus,
+            sendAtMillis: at,
+            ...(detailActiveV1 ? {} : { contentSuperseded: true as const }),
+          }
         }
         data = { record_uid: effectivePending.recordUid, status: core.status, version: core.version, send_at: at }
       }

@@ -5331,15 +5331,36 @@ nextPublic = next
       if(result.localState==='synced') {
         try { await this.realtime.invalidateRecordProjection({contentOnly:true}) } catch { /* Accepted owner truth survives a local refresh failure. */ }
       }
-      return {sourceRef,itemUid:result.recordUid,status:result.status,localState:result.localState}
+      return {
+        sourceRef,
+        itemUid:result.recordUid,
+        status:result.status,
+        ...(result.sendAtMillis===undefined?{}:{sendAtMillis:result.sendAtMillis}),
+        ...(result.contentSuperseded?{contentSuperseded:true as const}:{}),
+        localState:result.localState,
+      }
     }
     if(target.kind==='topic') {
       const senderSnapshot=await this.profile.recordSenderSnapshot?.(session)
       options.signal?.throwIfAborted()
       const data=await this.record.createPersonalRecord<Record<string,unknown>>('/api/v1/topics/records/create',{topic_uid:target.ownerRef,record_uid:options.recordUid,template_kind:1,title:'',text_content:text,content_payload:payload,...(senderSnapshot?{sender_snapshot:senderSnapshot}:{}),send_at:options.sendAtMillis},session,options.signal)
-      await this.record.syncCreatedRecordTags(stringValue(data.record_uid),own,session.userId,options.signal,undefined,excerpt.note_start)
+      const confirmedRecordUid=stringValue(data.record_uid).trim()||options.recordUid
+      const confirmedStatus=parsePositiveRecordInt(data.record_status??data.status)??0
+      const confirmedVersion=parsePositiveRecordInt(data.version)
+      const confirmedSendAt=parsePositiveRecordInt(data.send_at)??options.sendAtMillis
+      const activeV1=isAuthoritativeActiveV1Record(confirmedStatus,confirmedVersion)
+      if(activeV1) {
+        await this.record.syncCreatedRecordTags(confirmedRecordUid,own,session.userId,options.signal,undefined,excerpt.note_start)
+      }
       try { await this.realtime.invalidateRecordProjection({contentOnly:true}) } catch { /* Accepted owner truth survives a local refresh failure. */ }
-      return {sourceRef,itemUid:stringValue(data.record_uid),status:numberValue(data.record_status),localState:'synced'}
+      return {
+        sourceRef,
+        itemUid:confirmedRecordUid,
+        status:confirmedStatus,
+        ...(confirmedSendAt===undefined?{}:{sendAtMillis:confirmedSendAt}),
+        ...(activeV1?{}:{contentSuperseded:true as const}),
+        localState:'synced',
+      }
     }
     if(target.kind!=='private_chat'&&target.kind!=='group_chat')throw new ArkmePluginError('selected-text-target-invalid','此目标不支持摘录',false,400)
     return this.sendChatSourceTextRaw(sourceRef,target.ownerRef,text,options.recordUid,options.relationUid??randomUUID(),session,undefined,payload,options.signal,options.sendAtMillis===undefined?{}:{sendAtMillis:options.sendAtMillis})
@@ -5386,19 +5407,22 @@ nextPublic = next
           ...(options.captureContext === undefined ? {} : { captureContext: options.captureContext }),
         })
         if (result.localState !== 'failed') await this.realtime.invalidateRecordProjection({ contentOnly: true })
+        const confirmedSendAt = result.sendAtMillis ?? sendAtMillis
         return await this.withConfirmedSendReferences({
           sourceRef,
           itemUid: result.recordUid,
           status: result.status,
+          ...(result.sendAtMillis === undefined ? {} : { sendAtMillis: result.sendAtMillis }),
+          ...(result.contentSuperseded ? { contentSuperseded: true as const } : {}),
           localState: result.localState,
           ...(result.error === undefined ? {} : { error: result.error }),
         }, session, {
           sourceKind: 'record',
           sourceOwnerRef: source.ownerRef,
-          recordUid,
+          recordUid: result.recordUid,
           title: '',
           textContent: text,
-          sendAtMillis,
+          sendAtMillis: confirmedSendAt,
           templateKind: 1,
           displayKind: 0,
         })
@@ -5425,24 +5449,15 @@ nextPublic = next
           },
           session,
         )
-        await this.record.syncCreatedRecordTags?.(
-          stringValue(result.record_uid).trim() || recordUid,
-          text,
-          session.userId,
-        )
-        await this.realtime.invalidateRecordProjection({ contentOnly: true })
-        return await this.withConfirmedSendReferences({
-          sourceRef,
-          itemUid: stringValue(result.record_uid).trim() || recordUid,
-          status: numberValue(result.status),
-          localState: 'synced',
-        }, session, {
-          sourceKind: 'record',
-          sourceOwnerRef: source.ownerRef,
+        return await this.finishPersonalRecordSend(session, sourceRef, source, {
           recordUid,
+          confirmedRecordUid: stringValue(result.record_uid).trim() || recordUid,
+          status: parsePositiveRecordInt(result.record_status ?? result.status) ?? 0,
+          version: parsePositiveRecordInt(result.version),
+          sendAtMillis: parsePositiveRecordInt(result.send_at) ?? sendAtMillis,
           title: '',
           textContent: text,
-          sendAtMillis,
+          textFormat: 'plain',
           templateKind: 1,
           displayKind: 0,
         })
@@ -6051,42 +6066,20 @@ nextPublic = next
           status: number,
           version: number | undefined,
           confirmedSendAt: number,
-        ) => {
-          const activeV1 = isAuthoritativeActiveV1Record(status, version)
-          if (activeV1) {
-            await this.record.syncCreatedRecordTags?.(
-              confirmedRecordUid,
-              textContent,
-              session.userId,
-              options.signal,
-              input.textFormat,
-            )
-          }
-          await this.realtime.invalidateRecordProjection({ contentOnly: true })
-          const baseResult: ArkmeSourceSendResult = {
-            sourceRef,
-            itemUid: confirmedRecordUid,
-            status,
-            sendAtMillis: confirmedSendAt,
-            ...(activeV1 ? {} : { contentSuperseded: true as const }),
-            localState: 'synced',
-          }
-          if (!activeV1) {
-            return baseResult
-          }
-          return await this.withConfirmedSendReferences(baseResult, session, {
-            sourceKind: 'record',
-            sourceOwnerRef: source.ownerRef,
-            recordUid,
-            title,
-            textContent,
-            textFormat: input.textFormat ?? 'plain',
-            sendAtMillis: confirmedSendAt,
-            templateKind,
-            displayKind,
-            assets,
-          })
-        }
+        ) => await this.finishPersonalRecordSend(session, sourceRef, source, {
+          recordUid,
+          confirmedRecordUid,
+          status,
+          version,
+          sendAtMillis: confirmedSendAt,
+          title,
+          textContent,
+          textFormat: input.textFormat ?? 'plain',
+          templateKind,
+          displayKind,
+          assets,
+          ...(options.signal === undefined ? {} : { signal: options.signal }),
+        })
         const settlePersonalReceipt = async (receipt: Extract<PersonalRecordWriteReceipt, { state: 'accepted' }>) => {
           if (receipt.completionStatus === 'completed') {
             return await finishPersonalRecord(
@@ -8549,12 +8542,67 @@ nextPublic = next
    * write: a local key-store failure must never turn an accepted write into a
    * retryable send failure.
    */
+  private async finishPersonalRecordSend(
+    session: ArkmeSessionCredentials,
+    sourceRef: string,
+    source: ArkmeSourceRefPayload,
+    input: {
+      recordUid: string
+      confirmedRecordUid: string
+      status: number
+      version: number | undefined
+      sendAtMillis: number
+      title: string
+      textContent: string
+      textFormat: 'plain' | 'markdown'
+      templateKind: number
+      displayKind: number
+      assets?: readonly ArkmeUploadedAsset[]
+      signal?: AbortSignal
+    },
+  ): Promise<ArkmeSourceSendResult> {
+    const activeV1 = isAuthoritativeActiveV1Record(input.status, input.version)
+    if (activeV1) {
+      await this.record.syncCreatedRecordTags?.(
+        input.confirmedRecordUid,
+        input.textContent,
+        session.userId,
+        input.signal,
+        input.textFormat,
+      )
+    }
+    await this.realtime.invalidateRecordProjection({ contentOnly: true })
+    const baseResult: ArkmeSourceSendResult = {
+      sourceRef,
+      itemUid: input.confirmedRecordUid,
+      status: input.status,
+      sendAtMillis: input.sendAtMillis,
+      ...(activeV1 ? {} : { contentSuperseded: true as const }),
+      localState: 'synced',
+    }
+    if (!activeV1) {
+      return baseResult
+    }
+    return await this.withConfirmedSendReferences(baseResult, session, {
+      sourceKind: 'record',
+      sourceOwnerRef: source.ownerRef,
+      recordUid: input.recordUid,
+      title: input.title,
+      textContent: input.textContent,
+      textFormat: input.textFormat,
+      sendAtMillis: input.sendAtMillis,
+      templateKind: input.templateKind,
+      displayKind: input.displayKind,
+      ...(input.assets === undefined ? {} : { assets: input.assets }),
+    })
+  }
+
   private async withConfirmedSendReferences(
     sent: ArkmeSourceSendResult,
     session: ArkmeSessionCredentials,
     input: ArkmeSentMessageActionInput,
   ): Promise<ArkmeSourceSendResult> {
-    if (sent.localState !== 'synced') return sent
+    if (sent.localState !== 'synced' || sent.contentSuperseded) return sent
     const recordUid = sent.itemUid.trim() || input.recordUid.trim()
     const relationUid = input.relationUid?.trim() ?? ''
     if (recordUid === '' || (input.sourceKind === 'chat_relation' && relationUid === '')) return sent

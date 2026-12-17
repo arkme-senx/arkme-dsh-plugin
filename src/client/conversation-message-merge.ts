@@ -37,6 +37,13 @@ export function isConversationMessagePubliclyVisible(item: Pick<ArkmeTimelineIte
 function isAuthoritativeTimelineItem(item: ArkmeTimelineItem): boolean {
   return item.timelineEventId !== undefined || item.messageActionRef !== undefined
 }
+function isLocalPendingPlaceholder(item: ArkmeTimelineItem): boolean {
+  return item.status === 0
+    && item.timelineEventId === undefined
+    && item.messageActionRef === undefined
+    && item.recordVersion === undefined
+    && item.version === undefined
+}
 export function conversationMessageDefaultUnread(item: ArkmeTimelineItem): boolean {
   return (item as PresentedMessage)[localSubmission] === true && item.status >= 0
     && isConversationMessagePubliclyVisible(item)
@@ -224,6 +231,29 @@ export class ArkmeConversationMessageMergeOwner extends ConfirmedSendRetentionOw
         else this.submissions.delete(key)
       }
     }
+  }
+
+  /**
+   * Reconciles a send receipt whose server record was already edited (v2+) or deleted/non-active.
+   * Always drops local optimistic submission state and retained pre-edit overlays.
+   * Keeps already-loaded authoritative items for active v2+ records (`status === 1`),
+   * while removing matching items when the server record is no longer active (`status !== 1`).
+   */
+  settleSuperseded(
+    sourceKey: string,
+    originalUid: string,
+    result: Pick<ArkmeSourceSendResult, 'itemUid' | 'status'>,
+    current: readonly ArkmeTimelineItem[],
+  ): ArkmeTimelineItem[] {
+    this.releasePending(sourceKey, originalUid)
+    this.forget(sourceKey, [originalUid, result.itemUid])
+    const targets = new Set([originalUid, result.itemUid])
+    const deleted = result.status !== 1
+    return current.filter(item => {
+      if (!targets.has(item.itemUid)) return true
+      if (deleted) return false
+      return !isLocalPendingPlaceholder(item)
+    })
   }
 
   removeOccurrences(sourceKey: string, keys: ReadonlySet<string>): void {

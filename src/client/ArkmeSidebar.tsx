@@ -2577,6 +2577,7 @@ export function ArkmeSurface({
     }
   }, [fileAdmissionScope, fileTasks.tasks, visibleFileAdmissions])
   const notifiedFileTasks = useRef(new Set<string>())
+  const notifiedSupersededTasks = useRef(new Set<string>())
   useEffect(() => { setDraftPreview(undefined) }, [authenticatedUserId])
   useEffect(() => () => { for (const controller of stageControllers.current) controller.abort() }, [authenticatedUserId])
   const [busy, setBusy] = useState(false)
@@ -3156,6 +3157,35 @@ export function ArkmeSurface({
     () => new ArkmeConversationMessageMergeOwner(),
     [authenticatedAccountKey],
   )
+  const applySupersededSend = useCallback((
+    targetSourceKey: string,
+    originalUid: string,
+    supersededResult: Pick<ArkmeSourceSendResult, 'itemUid' | 'status'>,
+    updateVisibleItems: boolean,
+  ): boolean => {
+    let mutated = false
+    const cachedTimeline = conversationCacheRef.current.getTimeline(targetSourceKey)
+    if (cachedTimeline !== undefined) {
+      const nextCachedItems = messageMerge.settleSuperseded(targetSourceKey, originalUid, supersededResult, cachedTimeline.items)
+      if (nextCachedItems.length !== cachedTimeline.items.length) {
+        mutated = true
+        conversationCacheRef.current.storeTimeline(targetSourceKey, {
+          ...cachedTimeline,
+          items: nextCachedItems,
+        })
+      }
+    } else {
+      messageMerge.settleSuperseded(targetSourceKey, originalUid, supersededResult, [])
+    }
+    if (updateVisibleItems) {
+      setTimelineView(current => {
+        if (current.sourceKey !== targetSourceKey) return current
+        const nextItems = messageMerge.settleSuperseded(targetSourceKey, originalUid, supersededResult, current.items)
+        return nextItems.length === current.items.length ? current : { ...current, items: nextItems }
+      })
+    }
+    return mutated
+  }, [messageMerge])
   const cacheAccountKeyRef = useRef<string>()
   useEffect(() => {
     if (!authenticatedAccountKey) return
@@ -4931,7 +4961,20 @@ export function ArkmeSurface({
     let changed = false
     let needsRefresh = false
     let warningText = ''
+    const sourceKey = arkmeSourceIdentityKey(source)
     for (const task of fileTasks.tasks) {
+      if (task.result?.contentSuperseded && !notifiedSupersededTasks.current.has(task.taskRef)) {
+        notifiedSupersededTasks.current.add(task.taskRef)
+        if (notifiedSupersededTasks.current.size > 200) {
+          const oldest = notifiedSupersededTasks.current.values().next().value as string | undefined
+          if (oldest !== undefined) notifiedSupersededTasks.current.delete(oldest)
+        }
+        const cacheMutated = applySupersededSend(sourceKey, task.recordUid, task.result, true)
+        if (task.state !== 'sent' || fileTasks.activeTaskKeys.has(task.taskRef) || cacheMutated) {
+          changed = true
+          needsRefresh = true
+        }
+      }
       if (task.state !== 'sent' || !fileTasks.activeTaskKeys.has(task.taskRef) || notifiedFileTasks.current.has(task.taskRef)) continue
       notifiedFileTasks.current.add(task.taskRef)
       if (notifiedFileTasks.current.size > 200) {
@@ -4943,9 +4986,9 @@ export function ArkmeSurface({
       // projection land before the receipt's bounded catch-up below.
       needsRefresh ||= !sourceIsChat || source.accessKind === 'team_delegation' || !task.result?.sequence || Boolean(task.result?.contentSuperseded)
       if (task.result?.contentSuperseded) {
-        messageMerge.forget(arkmeSourceIdentityKey(source), [task.result.itemUid, task.recordUid])
+        applySupersededSend(sourceKey, task.recordUid, task.result, true)
       } else if (task.fileRefs.length) {
-        messageMerge.retain(arkmeSourceIdentityKey(source), fileTaskTimelineItem(task))
+        messageMerge.retain(sourceKey, fileTaskTimelineItem(task))
       }
       if ((task.result?.warningText ?? '') !== '') warningText = task.result?.warningText ?? ''
     }
@@ -4963,7 +5006,7 @@ export function ArkmeSurface({
       task.content.textContent === serializeArkmeComposerDraft(current).text.trim() && JSON.stringify(task.fileRefs) === JSON.stringify(refs))) {
       arkmeComposerDraftStore.clear(composerDraftKey)
     }
-  }, [activeConversation, messageMerge, fileTasks.tasks, fileTasks.activeTaskKeys, source, sourceIsChat,
+  }, [activeConversation, applySupersededSend, messageMerge, fileTasks.tasks, fileTasks.activeTaskKeys, source, sourceIsChat,
     authenticatedUserId, timelineRefreshScheduler, composerDraftKey])
 
   useEffect(() => {
@@ -7095,11 +7138,9 @@ export function ArkmeSurface({
       await rebindRole(result.itemUid)
       backgroundDirectUploadCacheRef.current.delete(recordUid)
       if (result.contentSuperseded) {
-        messageMerge.releasePending(sendingSourceKey, recordUid)
-        messageMerge.forget(sendingSourceKey, [recordUid, result.itemUid])
-        if (sameTargetComposer()) {
-          setItems(current => current.filter(item => item.timelineEventId || (item.itemUid !== recordUid && item.itemUid !== result.itemUid)))
-          if (backgroundCaptureFeedback !== '') setError(backgroundCaptureFeedback)
+        applySupersededSend(sendingSourceKey, recordUid, result, sameTargetComposer())
+        if (sameTargetComposer() && backgroundCaptureFeedback !== '') {
+          setError(backgroundCaptureFeedback)
         }
         releaseArkmeComposerDraft(pendingDraft)
         if (isArkmeSelfWorkspaceSource(targetSource)) arkmeUi.recordChanged()
@@ -8225,6 +8266,7 @@ export function ArkmeSurface({
     const taskItems = visibleFileTasks.flatMap(task => {
       const uid = task.result?.itemUid ?? task.recordUid
       if (hasSend(uid, task.relationUid)) return []
+      if (task.result?.contentSuperseded) return []
       const live = liveTextSends.get(task.recordUid)
       if (task.taskRef.startsWith('local-admission.')) {
         if (live) return [live]
@@ -8232,7 +8274,6 @@ export function ArkmeSurface({
         return [fileTaskTimelineItem(task)]
       }
       if (task.state !== 'sent') return [live ?? fileTaskTimelineItem(task)]
-      if (task.result?.contentSuperseded) return []
       if (task.fileRefs.length) {
         return !isArkmeSelfWorkspaceSource(source) || fileTasks.activeTaskKeys.has(task.taskRef) ? [fileTaskTimelineItem(task)] : []
       }

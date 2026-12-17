@@ -880,7 +880,7 @@ describe('RecordService', () => {
     })).resolves.toMatchObject({ recordUid, localState: 'failed' })
     expect(pending).toMatchObject([{ recordUid, recordDurationMillis: 3_200, captureContext, attempts: 1 }])
 
-    await expect(service.retryPending(recordUid)).resolves.toEqual({ recordUid, status: 1 })
+    await expect(service.retryPending(recordUid)).resolves.toEqual({ recordUid, status: 1, sendAtMillis: expect.any(Number) })
     const createBodies = requests.filter(request => request.url.endsWith('/api/v1/records/create')).map(request => request.body)
     expect(createBodies).toHaveLength(2)
     for (const body of createBodies) {
@@ -970,9 +970,9 @@ describe('RecordService', () => {
       offline = false
       vi.setSystemTime(retryTime)
 
-      await expect(second.service.retryPending(staleUid)).resolves.toEqual({ recordUid: staleUid, status: 1 })
-      await expect(second.service.retryPending(exactUid)).resolves.toEqual({ recordUid: exactUid, status: 1 })
-      await expect(second.service.retryPending(forwardUid)).resolves.toEqual({ recordUid: forwardUid, status: 1 })
+      await expect(second.service.retryPending(staleUid)).resolves.toEqual({ recordUid: staleUid, status: 1, sendAtMillis: retryTime })
+      await expect(second.service.retryPending(exactUid)).resolves.toEqual({ recordUid: exactUid, status: 1, sendAtMillis: retryTime - 5 * 60 * 1000 })
+      await expect(second.service.retryPending(forwardUid)).resolves.toEqual({ recordUid: forwardUid, status: 1, sendAtMillis: baseTime })
 
       expect(requests.filter(r => r.path === '/api/v1/records/receipt/get').map(r => r.body.record_uid)).toEqual([staleUid])
       expect(requests.filter(r => r.path === '/api/v1/records/create').map(r => [r.body.record_uid, r.body.send_at])).toEqual([
@@ -1072,7 +1072,7 @@ describe('RecordService', () => {
       db.close()
       db = new ArkmeLocalDatabase(directory, new ArkmeStateStore(directory))
       vi.setSystemTime(retry2Time)
-      await expect(makeService(db).retryPending(recordUid)).resolves.toEqual({ recordUid, status: 1 })
+      await expect(makeService(db).retryPending(recordUid)).resolves.toEqual({ recordUid, status: 1, sendAtMillis: baseTime })
       expect(requests.map(r => [r.path, r.body.send_at])).toEqual([
         ['/api/v1/records/receipt/get', undefined],
         ['/api/v1/records/create', baseTime],
@@ -1162,14 +1162,14 @@ describe('RecordService', () => {
       receiptByUid.set(v2Uid, { ...receiptByUid.get(v2Uid)!, completion_status: 'completed' })
       receiptByUid.set(deletedPendingUid, { ...receiptByUid.get(deletedPendingUid)!, completion_status: 'completed' })
       requests.length = 0
-      await expect(service.retryPending(v2Uid)).resolves.toEqual({ recordUid: v2Uid, status: 1 })
-      await expect(service.retryPending(deletedPendingUid)).resolves.toEqual({ recordUid: deletedPendingUid, status: 2 })
+      await expect(service.retryPending(v2Uid)).resolves.toEqual({ recordUid: v2Uid, status: 1, sendAtMillis: baseTime, contentSuperseded: true })
+      await expect(service.retryPending(deletedPendingUid)).resolves.toEqual({ recordUid: deletedPendingUid, status: 2, sendAtMillis: baseTime, contentSuperseded: true })
       expect(requests).toEqual(['/api/v1/records/receipt/get', '/api/v1/records/receipt/get'])
       expect((await db.cachedSnapshot(42)).items.find(i => i.recordUid === v2Uid)).toBeUndefined()
       expect((await db.cachedSnapshot(42)).items.find(i => i.recordUid === deletedPendingUid)).toBeUndefined()
 
       // Active v1 completed record still promotes to synced cache with authoritative accepted_at.
-      await expect(service.retryPending(v1Uid)).resolves.toEqual({ recordUid: v1Uid, status: 1 })
+      await expect(service.retryPending(v1Uid)).resolves.toEqual({ recordUid: v1Uid, status: 1, sendAtMillis: baseTime })
       expect(await db.listPending(42)).toEqual([])
       expect((await db.cachedSnapshot(42)).items.find(i => i.recordUid === v1Uid))
         .toMatchObject({ status: 1, localState: 'synced', sendAtMillis: baseTime })
@@ -1346,8 +1346,8 @@ describe('RecordService', () => {
         { path: '/api/v1/records/receipt/get', uid: deletedPendingUid },
       ])
 
-      await expect(service.retryPending(replayReturnsV2Uid)).resolves.toEqual({ recordUid: replayReturnsV2Uid, status: 1 })
-      await expect(service.retryPending(replayReturnsDeletedUid)).resolves.toEqual({ recordUid: replayReturnsDeletedUid, status: 2 })
+      await expect(service.retryPending(replayReturnsV2Uid)).resolves.toEqual({ recordUid: replayReturnsV2Uid, status: 1, sendAtMillis: t0, contentSuperseded: true })
+      await expect(service.retryPending(replayReturnsDeletedUid)).resolves.toEqual({ recordUid: replayReturnsDeletedUid, status: 2, sendAtMillis: t0, contentSuperseded: true })
       expect(acknowledgeSpy).not.toHaveBeenCalled()
       const cached = (await db.cachedSnapshot(42)).items
       expect(cached.find(i => i.recordUid === replayReturnsV2Uid)).toBeUndefined()
@@ -1388,7 +1388,7 @@ describe('RecordService', () => {
     const recordUid = 'ccfe56ca-4d7a-4c95-b383-fce1c65a635b'
 
     await expect(service.createTextForConversation(recordUid, '#项目')).resolves.toEqual({
-      recordUid, status: 1, localState: 'synced',
+      recordUid, status: 1, sendAtMillis: expect.any(Number), localState: 'synced',
     })
     expect(pending).toEqual([])
     expect(warn).toHaveBeenCalledWith(

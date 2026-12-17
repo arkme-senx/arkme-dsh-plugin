@@ -633,6 +633,10 @@ export interface ArkmeRecordTagList {
 export interface ArkmeCreateTextResult {
   recordUid: string
   status: number
+  /** Authoritative server send time confirmed for a personal Record send. */
+  sendAtMillis?: number
+  /** True when the server record was already edited (v2+) or deleted/non-active. */
+  contentSuperseded?: true
 }
 
 /** Result of creating a canonical Record backed by uploaded file assets. */
@@ -776,6 +780,10 @@ export interface ArkmeConversationWriteResult {
  thoughtReply?: import('./thought-reply.js').ArkmeThoughtReplySnapshot
   recordUid: string
   status: number
+  /** Authoritative server send time confirmed for a personal Record send. */
+  sendAtMillis?: number
+  /** True when the server record was already edited (v2+) or deleted/non-active. */
+  contentSuperseded?: true
   localState: 'synced' | 'failed'
   error?: string
 }

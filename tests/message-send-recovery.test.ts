@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -6,6 +7,8 @@ import { FileTransfers, type FileTransferPorts } from '../src/services/file-tran
 import { ArkmePluginError, ServiceRuntime, type ArkmeServiceConfig } from '../src/services/service.js'
 import { ChatService } from '../src/services/chat-service.js'
 import { RecordService } from '../src/services/record-service.js'
+import { ArkmeLocalDatabase } from '../src/local-database.js'
+import { ArkmeStateStore } from '../src/state-store.js'
 import { createArkmeFileTransfers } from '../src/file-transfer-owner.js'
 import { bindSentFileTaskLocals, fileTaskTimelineItem } from '../src/client/file-send-tasks.js'
 import type { ArkmeFileSendTask } from '../src/file-transfer-contract.js'
@@ -936,4 +939,309 @@ it('preserves the sixth automatic resend when its negative receipt succeeds but 
   expect(await f.owner.tasks()).toMatchObject([{ taskRef: initial.taskRef, state: 'sent', retryAttempts: 6 }])
   expect(f.send).toHaveBeenCalledTimes(2)
   expect(f.reconcile).toHaveBeenCalledTimes(6)
+})
+
+it('propagates contentSuperseded and authoritative sendAtMillis on direct sendSourceText for send_to_self and topic (R5-001)', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'arkme direct text superseded '))
+  directories.push(directory)
+  vi.useFakeTimers({ toFake: ['Date'] })
+  const baseTime = 1_700_000_000_000
+  const retryTime = baseTime + 10 * 60 * 1000
+  const selfV2Uid = '20000000-0000-4000-8000-000000000001'
+  const selfDeletedUid = '20000000-0000-4000-8000-000000000002'
+  const selfRefreshedV1Uid = '20000000-0000-4000-8000-000000000003'
+  const topicActiveUid = '20000000-0000-4000-8000-000000000004'
+  const topicV2Uid = '20000000-0000-4000-8000-000000000005'
+  const config = {
+    environment: 'test', authBaseUrl: 'https://auth.test', subjectBaseUrl: 'https://subject.test',
+    recordBaseUrl: 'https://record.test', chatBaseUrl: 'https://chat.test', botBaseUrl: 'https://bot.test',
+    imBaseUrl: 'https://im.test', webrtcBaseUrl: 'https://webrtc.test', worldBaseUrl: 'https://world.test',
+    relationBaseUrl: 'https://relation.test', intelligentBaseUrl: 'https://intelligent.test',
+    routePath: '/arkme-self/api', audioBaseUrl: 'https://audio.test', requestTimeoutMs: 5_000,
+    maxTextLength: 20_000, geetestCaptchaId: 'captcha-test-id-1234567890', interwovenMomentsEnabled: true,
+  } as ArkmeServiceConfig
+  const sessions = {
+    async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+    async write() {}, async delete() {},
+  }
+  const db = new ArkmeLocalDatabase(directory, new ArkmeStateStore(directory))
+  const stateStore = db
+  const requests: Array<{ path: string; body: Record<string, unknown> }> = []
+  let failFirstCreate = true
+  const fetchImpl = vi.fn(async (urlInput, init) => {
+    const path = new URL(String(urlInput)).pathname
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+    requests.push({ path, body })
+    if (path === '/api/v1/records/create') {
+      if (failFirstCreate) {
+        return new Response(JSON.stringify({ code: 50000, message: 'temporary offline' }), { status: 500 })
+      }
+      return new Response(JSON.stringify({
+        code: 0,
+        data: { record_uid: body.record_uid, status: 1, version: 1, send_at: body.send_at },
+      }), { status: 200 })
+    }
+    if (path === '/api/v1/records/receipt/get') {
+      const uid = String(body.record_uid)
+      if (uid === selfV2Uid) {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            record_uid: uid, revision_uid: '', accepted: true, accepted_version: 1,
+            accepted_at: baseTime, record_exists: true, record_status: 1, current_version: 2, completion_status: 'completed',
+          },
+        }), { status: 200 })
+      }
+      if (uid === selfDeletedUid) {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            record_uid: uid, revision_uid: '', accepted: true, accepted_version: 1,
+            accepted_at: baseTime, record_exists: true, record_status: 2, current_version: 2, completion_status: 'completed',
+          },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({
+        code: 0,
+        data: { record_uid: uid, accepted: false, record_exists: false },
+      }), { status: 200 })
+    }
+    if (path === '/api/v1/topics/records/create') {
+      const uid = String(body.record_uid)
+      if (uid === topicActiveUid) {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: { record_uid: uid, record_status: 1, version: 1, send_at: retryTime + 5_000 },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({
+        code: 0,
+        data: { record_uid: uid, record_status: 1, version: 2, send_at: baseTime },
+      }), { status: 200 })
+    }
+    if (path === '/api/v1/records/tags/set') {
+      return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 })
+    }
+    throw new Error(`unexpected ${path}`)
+  }) as typeof fetch
+
+  try {
+    const runtime = new ServiceRuntime(config, sessions, stateStore, fetchImpl)
+    const sourcePort = {
+      openSourceRef: async (ref: string) => ref === 'topic-source'
+        ? { kind: 'topic' as const, ownerRef: 'topic-1' }
+        : { kind: 'send_to_self' as const, ownerRef: 'self' },
+      sourceScopeKey: async (s: { kind: string; ownerRef: string }) => `${s.kind}:${s.ownerRef}`,
+    }
+    const record = new RecordService(runtime, {} as never, sourcePort as never)
+    const realtime = { invalidateRecordProjection: vi.fn(async () => {}) }
+    const chat = new ChatService(
+      runtime, sourcePort as never, {} as never, {} as never, record, {} as never, {} as never, {} as never, realtime as never,
+    )
+
+    vi.setSystemTime(baseTime)
+    await expect(chat.sendSourceText('self-source', '#旧标签 已编辑直发', { recordUid: selfV2Uid })).resolves.toMatchObject({ localState: 'failed' })
+    await expect(chat.sendSourceText('self-source', '#旧标签 已删除直发', { recordUid: selfDeletedUid })).resolves.toMatchObject({ localState: 'failed' })
+    await expect(chat.sendSourceText('self-source', '#活跃 刷新时间直发', { recordUid: selfRefreshedV1Uid })).resolves.toMatchObject({ localState: 'failed' })
+
+    failFirstCreate = false
+    requests.length = 0
+    vi.setSystemTime(retryTime)
+
+    const v2Res = await chat.sendSourceText('self-source', '#旧标签 已编辑直发', { recordUid: selfV2Uid })
+    expect(v2Res).toMatchObject({
+      itemUid: selfV2Uid, status: 1, sendAtMillis: baseTime, contentSuperseded: true, localState: 'synced',
+    })
+    expect(v2Res.messageActionRef).toBeUndefined()
+    expect(v2Res.recordTopicAssignmentRef).toBeUndefined()
+
+    const delRes = await chat.sendSourceText('self-source', '#旧标签 已删除直发', { recordUid: selfDeletedUid })
+    expect(delRes).toMatchObject({
+      itemUid: selfDeletedUid, status: 2, sendAtMillis: baseTime, contentSuperseded: true, localState: 'synced',
+    })
+    expect(delRes.messageActionRef).toBeUndefined()
+    expect(delRes.recordTopicAssignmentRef).toBeUndefined()
+
+    const activeV1Res = await chat.sendSourceText('self-source', '#活跃 刷新时间直发', { recordUid: selfRefreshedV1Uid })
+    expect(activeV1Res).toMatchObject({
+      itemUid: selfRefreshedV1Uid, status: 1, sendAtMillis: retryTime, localState: 'synced',
+    })
+    expect(activeV1Res.contentSuperseded).toBeUndefined()
+    expect(activeV1Res.messageActionRef).toBeTruthy()
+    expect(activeV1Res.recordTopicAssignmentRef).toBeTruthy()
+
+    // Stale v2/deleted pending rows discarded; active v1 promoted to synced cache with refreshed time.
+    expect(await stateStore.listPending(42)).toEqual([])
+    expect(requests.filter(r => r.path === '/api/v1/records/tags/set').map(r => r.body.record_uid)).toEqual([selfRefreshedV1Uid])
+
+    // Topic direct sendSourceText reads real record_status + version + send_at.
+    requests.length = 0
+    const topicActive = await chat.sendSourceText('topic-source', '#主题标签 活跃正文', { recordUid: topicActiveUid })
+    expect(topicActive).toMatchObject({
+      itemUid: topicActiveUid, status: 1, sendAtMillis: retryTime + 5_000, localState: 'synced',
+    })
+    expect(topicActive.contentSuperseded).toBeUndefined()
+    expect(topicActive.messageActionRef).toBeTruthy()
+    expect(topicActive.recordTopicAssignmentRef).toBeTruthy()
+
+    const topicV2 = await chat.sendSourceText('topic-source', '#旧主题标签 已编辑正文', { recordUid: topicV2Uid })
+    expect(topicV2).toMatchObject({
+      itemUid: topicV2Uid, status: 1, sendAtMillis: baseTime, contentSuperseded: true, localState: 'synced',
+    })
+    expect(topicV2.messageActionRef).toBeUndefined()
+    expect(topicV2.recordTopicAssignmentRef).toBeUndefined()
+    expect(requests.filter(r => r.path === '/api/v1/records/tags/set').map(r => r.body.record_uid)).toEqual([topicActiveUid])
+  } finally {
+    db.close()
+  }
+})
+
+it('preserves contentSuperseded across progressive attachment queued/uploading/failed states while still uploading surviving v2 slots (R5-001)', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'arkme progressive superseded '))
+  directories.push(directory)
+  vi.useFakeTimers({ toFake: ['Date'] })
+  const baseTime = 1_700_000_000_000
+  const uid = '20000000-0000-4000-8000-000000000011'
+  const config = {
+    environment: 'test', authBaseUrl: 'https://auth.test', subjectBaseUrl: 'https://subject.test',
+    recordBaseUrl: 'https://record.test', chatBaseUrl: 'https://chat.test', botBaseUrl: 'https://bot.test',
+    imBaseUrl: 'https://im.test', webrtcBaseUrl: 'https://webrtc.test', worldBaseUrl: 'https://world.test',
+    relationBaseUrl: 'https://relation.test', intelligentBaseUrl: 'https://intelligent.test',
+    routePath: '/arkme-self/api', audioBaseUrl: 'https://audio.test', requestTimeoutMs: 5_000,
+    maxTextLength: 20_000, geetestCaptchaId: 'captcha-test-id-1234567890', interwovenMomentsEnabled: true,
+  } as ArkmeServiceConfig
+  const sessions = {
+    async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+    async write() {}, async delete() {},
+  }
+  const stateStore = { uniqueCode: async () => 'test-signing-key' }
+  let receiptReconciled = false
+  const fetchImpl = vi.fn(async (urlInput, init) => {
+    const path = new URL(String(urlInput)).pathname
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+    if (path === '/api/v1/records/attachments/capability') {
+      return new Response(JSON.stringify({ code: 0, data: { supported: true, max_attachments: 20 } }), { status: 200 })
+    }
+    if (path === '/api/v1/records/create') {
+      throw new ArkmePluginError('arkme-network-error', 'connection reset after send', true, 502, { writeOutcomeUnknown: true })
+    }
+    if (path === '/api/v1/records/receipt/get') {
+      receiptReconciled = true
+      return new Response(JSON.stringify({
+        code: 0,
+        data: {
+          record_uid: body.record_uid, revision_uid: '', accepted: true, accepted_version: 1,
+          accepted_at: baseTime, record_exists: true, record_status: 1, current_version: 2, completion_status: 'completed',
+        },
+      }), { status: 200 })
+    }
+    throw new Error(`unexpected ${path}`)
+  }) as typeof fetch
+
+  const runtime = new ServiceRuntime(config, sessions, stateStore as never, fetchImpl)
+  const sourcePort = {
+    openSourceRef: async () => ({ kind: 'send_to_self' as const, ownerRef: 'self' }),
+    sourceScopeKey: async () => 'send_to_self:self',
+  }
+  const record = new RecordService(runtime, {} as never, sourcePort as never)
+  const realtime = { invalidateRecordProjection: vi.fn(async () => {}) }
+  const chat = new ChatService(
+    runtime, sourcePort as never, {} as never, {} as never, record, {} as never, {} as never, {} as never, realtime as never,
+  )
+
+  let reconcileAttachmentsAttempt = 0
+  const uploadedTargets: Array<{ record_uid: string; attachment_uid: string }> = []
+  let uploadingSnapshot: ArkmeFileSendTask | undefined
+  let expectedAttachmentUid = ''
+  const owner = new FileTransfers(directory, {
+    currentUser: async () => 42,
+    validateSource: async () => 'self',
+    upload: async () => { throw new Error('should use progressive upload') },
+    fetchMedia: async () => { throw new Error('unexpected download') },
+    progressive: {
+      supported: async () => true,
+      reconcile: async () => {
+        reconcileAttachmentsAttempt += 1
+        if (reconcileAttachmentsAttempt === 1) {
+          uploadingSnapshot = (await owner.tasks('self-source')).find(t => t.recordUid === uid)
+          throw new ArkmePluginError('attachment-reconcile-temp', '附件核对暂时失败', true, 502)
+        }
+        return [{
+          attachmentUid: expectedAttachmentUid,
+          generation: 1,
+          state: reconcileAttachmentsAttempt === 2 ? 'pending' : 'ready',
+          ...(reconcileAttachmentsAttempt >= 3 ? { fileAssetUid: 'asset-surviving-v2' } : {}),
+        }]
+      },
+      retry: async () => [],
+      upload: async (_path, file, _onProgress, _userId, _signal, target) => {
+        uploadedTargets.push({ record_uid: target.record_uid, attachment_uid: target.attachment_uid })
+        return { fileAssetUid: 'asset-surviving-v2', fileName: file.fileName, mimeType: file.mimeType, size: file.size, fileKind: file.fileKind }
+      },
+    },
+    send: async (sendInput, assets, backgroundSound, _userId, signal, pending) => {
+      try {
+        const result = await chat.sendSourceRich(sendInput.sourceRef, {
+          ...sendInput.content,
+          assets,
+          ...(backgroundSound === undefined ? {} : { backgroundSound }),
+          ...(pending === undefined ? {} : { pendingAttachments: pending }),
+        }, {
+          recordUid: sendInput.recordUid,
+          relationUid: sendInput.relationUid,
+          allowPlainText: true,
+          refreshStalePersonalSendAt: true,
+          ...(signal === undefined ? {} : { signal }),
+        })
+        return { kind: 'owner_accepted', result }
+      } catch (error) {
+        if (error instanceof ArkmePluginError && error.writeOutcomeUnknown) {
+          return { kind: 'owner_outcome_unknown', code: error.code, message: error.message }
+        }
+        throw error
+      }
+    },
+    reconcile: async (task, signal) => {
+      const confirmed = await chat.confirmSourceSend(task, signal)
+      if (confirmed === false) return null
+      return confirmed ?? undefined
+    },
+  })
+  owners.push(owner)
+
+  vi.setSystemTime(baseTime)
+  const staged = await owner.stageBytes(Buffer.from('fake-png-bytes').toString('base64'), { fileName: 'surviving.png', mimeType: 'image/png' })
+  expectedAttachmentUid = `pa-${createHash('sha256').update(`${uid}:${staged.fileRef}`).digest('hex')}`
+  const enqueued = await owner.enqueue({
+    sourceRef: 'self-source',
+    recordUid: uid,
+    relationUid: uid,
+    fileRefs: [staged.fileRef],
+    content: {
+      textContent: '旧版渐进附件正文',
+      sendAtMillis: baseTime,
+    },
+  })
+  await owner.settled()
+  expect((await owner.tasks('self-source'))[0]?.state).toBe('uncertain')
+
+  // Reconcile gets completed v2 receipt -> contentSuperseded: true in queued -> uploading -> failed!
+  const queuedTask = await owner.reconcile(enqueued.taskRef)
+  expect(queuedTask.state).toBe('queued')
+  expect(queuedTask.result).toMatchObject({ itemUid: uid, status: 1, sendAtMillis: baseTime, contentSuperseded: true, localState: 'synced' })
+  await owner.settled()
+  expect(receiptReconciled).toBe(true)
+  expect(uploadingSnapshot?.state).toBe('uploading')
+  expect(uploadingSnapshot?.result).toMatchObject({ itemUid: uid, status: 1, sendAtMillis: baseTime, contentSuperseded: true, localState: 'synced' })
+  const failedTask = (await owner.tasks('self-source'))[0]!
+  expect(failedTask.state).toBe('failed')
+  expect(failedTask.result).toMatchObject({ itemUid: uid, status: 1, sendAtMillis: baseTime, contentSuperseded: true, localState: 'synced' })
+
+  // Retrying the progressive task uploads the surviving v2 attachment slot without re-sending the record body.
+  await owner.retry(enqueued.taskRef)
+  await owner.settled()
+  const finalTask = (await owner.tasks('self-source'))[0]!
+  expect(finalTask.state).toBe('sent')
+  expect(finalTask.result).toMatchObject({ itemUid: uid, status: 1, sendAtMillis: baseTime, contentSuperseded: true, localState: 'synced' })
+  expect(uploadedTargets).toEqual([{ record_uid: uid, attachment_uid: expectedAttachmentUid }])
 })

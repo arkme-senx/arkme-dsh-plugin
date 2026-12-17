@@ -312,4 +312,167 @@ describe('ArkmeSurface superseded personal send bubble suppression & authoritati
     expect(text).not.toContain('已被他端编辑的旧直发文本')
     expect(timelineReads).toBeGreaterThan(readsBeforeSend)
   })
+
+  it.each(['queued', 'uploading', 'failed'] as const)('suppresses superseded progressive attachment bubble while task is %s (R5-001)', async taskState => {
+    let timelineReads = 0
+    const progressiveTask: ArkmeFileSendTask = {
+      taskRef: `arkme-send-v1.progressive-superseded-${taskState}`,
+      sourceRef: 'self-source',
+      recordUid: '00000000-0000-4000-8000-0000000000d1',
+      relationUid: '00000000-0000-4000-8000-0000000000d1',
+      delivery: 'progressive',
+      fileRefs: ['arkme-file-v1.00000000-0000-4000-8000-0000000000e1'],
+      files: [{
+        fileRef: 'arkme-file-v1.00000000-0000-4000-8000-0000000000e1',
+        fileName: 'progressive.png',
+        mimeType: 'image/png',
+        size: 128,
+        fileKind: 1,
+        progress: { phase: 'queued', sentBytes: 0, totalBytes: 128 },
+      }],
+      content: { textContent: '渐进附件旧版正文不应该渲染', sendAtMillis: baseTime },
+      createdAtMillis: baseTime,
+      state: 'uncertain',
+      revision: 1,
+    }
+    const supersededProgressive: ArkmeFileSendTask = {
+      ...progressiveTask,
+      state: taskState,
+      revision: 2,
+      ...(taskState === 'failed' ? { error: '附件核对失败', retryable: true } : {}),
+      result: {
+        sourceRef: 'self-source',
+        itemUid: progressiveTask.recordUid,
+        status: 1,
+        sendAtMillis: baseTime,
+        contentSuperseded: true,
+        localState: 'synced',
+      },
+    }
+    let currentTasks: ArkmeFileSendTask[] = [progressiveTask]
+    state.callArkme.mockImplementation((operation: string) => {
+      if (operation === 'sources.list') return Promise.resolve({ directory: 'root', items: [selfSource], hasMore: false })
+      if (operation === 'files.capabilities') return Promise.resolve({ version: 2 })
+      if (operation === 'files.policy') return Promise.resolve({ maxAttachments: 20, maxUploadBytes: 100 * 1024 * 1024, textMessagesVersion: 1 })
+      if (operation === 'files.send.tasks') return Promise.resolve(currentTasks)
+      if (operation === 'source.timeline') {
+        timelineReads += 1
+        return Promise.resolve({ source: selfSource, items: [existingItem], hasMore: false })
+      }
+      if (operation === 'self-roles.list') return Promise.resolve([])
+      if (operation === 'records.pending') return Promise.resolve({ items: [] })
+      if (operation === 'topics.list') return Promise.resolve([])
+      if (operation === 'conversation.viewport.read') return Promise.resolve([])
+      return Promise.resolve({})
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />)
+      await Promise.resolve()
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+    expect(renderedText(renderer!.toJSON())).toContain('渐进附件旧版正文不应该渲染')
+    const readsBeforeSupersede = timelineReads
+
+    currentTasks = [supersededProgressive]
+    await act(async () => {
+      wakeArkmeFileTask(42, supersededProgressive.taskRef, supersededProgressive)
+      await Promise.resolve()
+      await new Promise(resolve => setTimeout(resolve, 350))
+    })
+
+    const text = renderedText(renderer!.toJSON())
+    expect(text).toContain('中间已有快记')
+    expect(text).not.toContain('渐进附件旧版正文不应该渲染')
+    expect(timelineReads).toBeGreaterThan(readsBeforeSupersede)
+  })
+
+  it('keeps an already-loaded authoritative v2 record visible when a late direct send returns active contentSuperseded, and removes it when deleted (R5-002)', async () => {
+    for (const variant of ['v2-active', 'deleted'] as const) {
+      if (renderer) {
+        await act(async () => { renderer!.unmount() })
+        renderer = undefined
+      }
+      let resolveSend!: (value: ArkmeSourceSendResult) => void
+      let sentUid = ''
+      let currentRemoteItems: ArkmeTimelineItem[] = [existingItem]
+      state.callArkme.mockImplementation((operation: string, params?: Record<string, unknown>) => {
+        if (operation === 'sources.list') return Promise.resolve({ directory: 'root', items: [selfSource], hasMore: false })
+        if (operation === 'files.capabilities') return Promise.resolve({ version: 1 })
+        if (operation === 'files.policy') return Promise.resolve({ maxAttachments: 20, maxUploadBytes: 100 * 1024 * 1024, textMessagesVersion: 1 })
+        if (operation === 'files.send.tasks') return Promise.resolve([])
+        if (operation === 'source.timeline') {
+          return Promise.resolve({ source: selfSource, items: currentRemoteItems, hasMore: false })
+        }
+        if (operation === 'source.send-text') {
+          sentUid = String(params?.recordUid ?? '')
+          return new Promise<ArkmeSourceSendResult>(resolve => { resolveSend = resolve })
+        }
+        if (operation === 'self-roles.list') return Promise.resolve([])
+        if (operation === 'records.pending') return Promise.resolve({ items: [] })
+        if (operation === 'topics.list') return Promise.resolve([])
+        if (operation === 'conversation.viewport.read') return Promise.resolve([])
+        return Promise.resolve({})
+      })
+
+      await act(async () => {
+        renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />)
+        await Promise.resolve()
+        await new Promise(resolve => setTimeout(resolve, 20))
+      })
+
+      act(() => {
+        arkmeComposerDraftStore.setText(arkmeSourceComposerDraftKey(42, selfSource)!, '发出的旧v1正文')
+      })
+      await act(async () => {
+        renderer!.root.findByProps({ 'aria-label': '发送消息' }).props.onClick()
+        await Promise.resolve()
+      })
+      expect(sentUid).not.toBe('')
+
+      // Before the direct send receipt arrives, a timeline refresh loads and caches the same UID with authoritative recordVersion (no timelineEventId).
+      const loadedRemoteItem: ArkmeTimelineItem = {
+        itemUid: sentUid,
+        title: '',
+        textContent: variant === 'v2-active' ? '他端已保存的新版v2正文' : '删除前缓存的旧版v1正文',
+        sendAtMillis: baseTime + 120_000,
+        senderName: '我',
+        isMe: true,
+        status: 1,
+        version: variant === 'v2-active' ? 2 : 1,
+        recordVersion: variant === 'v2-active' ? 2 : 1,
+      }
+      currentRemoteItems = [existingItem, loadedRemoteItem]
+      await act(async () => {
+        arkmeUi.recordChanged()
+        await Promise.resolve()
+        await new Promise(resolve => setTimeout(resolve, 350))
+      })
+      expect(renderedText(renderer!.toJSON())).toContain(loadedRemoteItem.textContent)
+
+      // Late direct-send receipt arrives with contentSuperseded; subsequent refresh returns the exact same v2 page (or empty for deleted).
+      if (variant === 'deleted') currentRemoteItems = [existingItem]
+      await act(async () => {
+        resolveSend({
+          sourceRef: 'self-source',
+          itemUid: sentUid,
+          status: variant === 'v2-active' ? 1 : 2,
+          sendAtMillis: baseTime,
+          contentSuperseded: true,
+          localState: 'synced',
+        })
+        await Promise.resolve()
+        await new Promise(resolve => setTimeout(resolve, 350))
+      })
+
+      const finalText = renderedText(renderer!.toJSON())
+      expect(finalText).toContain('中间已有快记')
+      expect(finalText).not.toContain('发出的旧v1正文')
+      if (variant === 'v2-active') {
+        expect(finalText).toContain('他端已保存的新版v2正文')
+      } else {
+        expect(finalText).not.toContain('删除前缓存的旧版v1正文')
+      }
+    }
+  })
 })
