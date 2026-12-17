@@ -291,6 +291,7 @@ export function useArkmeRealtimeClientEvents(
           if (update.progress.accountKey === authenticatedAccountScope) {
             if (update.projections?.length) {
               arkmeChatTimelineDelta.applySyncProjections(update.projections)
+              arkmeChatDirectory.applySyncAccessProjections(update.projections)
               arkmeInterwovenInvalidation.applyGroupAccess(update.projections)
             }
             if (update.interactionSourceKeys?.length) {

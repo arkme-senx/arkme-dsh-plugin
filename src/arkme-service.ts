@@ -1168,7 +1168,8 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
       },
       async (bots, userId) => await this.bot.restoreDirectoryBots(bots, userId),
       async (ref, signal) => await this.unifiedTimeline.read(ref, { cacheOnly: true, limit: 1 }, signal),
-      (userId, keys) => this.unifiedTimeline.restrictedSources(userId, keys))
+      (userId, keys) => this.unifiedTimeline.restrictedSources(userId, keys),
+      (userId, keys) => this.unifiedTimeline.directoryAccess(userId, keys))
     this.realtime.offlineContextInvalidation = async () => await this.unifiedTimeline.refreshKnownWindows()
     this.realtime.selfRoleInvalidation = async () => await this.selfRoles.refresh()
     this.realtime.directoryInvalidation = async hint => await this.directory.invalidate(hint)
@@ -3507,6 +3508,9 @@ recordingAnalysisV1: true,
       const page = await this.unifiedTimeline.read(sourceRef, {
         ...options.cursor?.unified, ...(options.limit === undefined ? {} : { limit: options.limit }),
       }, options.signal, options.background === true, options.firstPaint === true, options.deferBotProfiles === true)
+      if (!options.background && !options.cursor?.unified?.cacheOnly && !source.groupDelegation && !options.signal?.aborted) {
+        this.messageSync.preferConversation(session.userId, source.ownerRef, page.unified?.newerHasMore !== true)
+      }
       if (!options.cursor?.unified?.cacheOnly && options.cursor?.unified?.mode !== 'older' && !source.groupDelegation && !options.signal?.aborted) this.directory.rememberTimelinePreview(session.userId, page)
       return await this.withSelfRoleSnapshots(page, session.userId)
     }
