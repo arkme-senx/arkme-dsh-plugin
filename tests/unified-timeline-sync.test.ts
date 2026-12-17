@@ -86,15 +86,29 @@ it('forwards only authoritative conversation access decisions to the cross-windo
   expect(access.mock.calls).toEqual([[1, 'source-key', 'restricted'], [1, 'source-key', 'accessible', true]])
 })
 
-it('retains the confirmed window after a missing around target or a failed upstream connection', async () => {
+it('retains the confirmed window after an explicit missing around anchor or failed upstream connection, and denies on bare 2001 revocation', async () => {
   const { owner, post } = setup()
+  const access = vi.fn()
   await owner.read('ref')
-  post.mockRejectedValueOnce(new ArkmePluginError('arkme-code-2001', '记录不存在', false, 404))
-  await expect(owner.read('ref', { mode: 'around', itemUid: 'missing', recordOwnerUserId: 9 })).rejects.toMatchObject({ code: 'arkme-code-2001' })
+  owner.onTimelineAccess = access
+  post.mockRejectedValueOnce(new ArkmeUpstreamResponseError('arkme-code-2001', '记录不存在', false, 404, { reason: 'chat_timeline_anchor_not_found' }))
+  await expect(owner.read('ref', { mode: 'around', itemUid: 'missing', recordOwnerUserId: 9 })).rejects.toMatchObject({
+    code: 'arkme-code-2001',
+    reason: 'chat_timeline_anchor_not_found',
+  })
   post.mockRejectedValueOnce(new ArkmePluginError('arkme-http-error', '网关暂不可用', true, 502))
   await expect(owner.read('ref')).rejects.toMatchObject({ code: 'arkme-http-error' })
   owner.reset()
   expect((await owner.read('ref', { cacheOnly: true })).unified?.events).toHaveLength(1)
+  expect(access).not.toHaveBeenCalledWith(1, 'source-key', 'restricted')
+
+  // Bare 2001 (no anchor_not_found reason) on mode=around represents revoked membership/missing chat
+  // and must deny the persistent SQLite scope so reopening cannot resurrect revoked rows.
+  post.mockRejectedValueOnce(new ArkmeUpstreamResponseError('arkme-code-2001', '会话不可读取', false, 404, null))
+  await expect(owner.read('ref', { mode: 'around', itemUid: '1', recordOwnerUserId: 9 })).rejects.toMatchObject({ code: 'arkme-code-2001' })
+  owner.reset()
+  await expect(owner.read('ref', { cacheOnly: true })).rejects.toMatchObject({ code: 'chat-timeline-cache-miss' })
+  expect(access).toHaveBeenCalledWith(1, 'source-key', 'restricted')
 })
 
 it('keeps authoritative membership invalidations queued through an overflow of unrelated item revocations', async () => {

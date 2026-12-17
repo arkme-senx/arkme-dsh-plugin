@@ -2,6 +2,7 @@ import type { ArkmePluginErrorBody } from '../types.js'
 
 export class ArkmePluginError extends Error {
   readonly publishReceipt?: ArkmePluginErrorBody['publishReceipt']
+  readonly reason?: string
   readonly upstreamStatus?: number
   readonly retryAfterMillis?: number
   readonly failureKind?: ArkmePluginErrorBody['failureKind']
@@ -17,6 +18,7 @@ export class ArkmePluginError extends Error {
     readonly retryable: boolean,
     readonly httpStatus = 400,
     options?: ErrorOptions & {
+      reason?: string
       upstreamStatus?: number
       retryAfterMillis?: number
       writeOutcomeUnknown?: boolean
@@ -30,6 +32,7 @@ export class ArkmePluginError extends Error {
     super(message, options)
     this.name = 'ArkmePluginError'
     if (options?.publishReceipt !== undefined) this.publishReceipt = options.publishReceipt
+    if (options?.reason !== undefined) this.reason = options.reason
     if (options?.upstreamStatus !== undefined) this.upstreamStatus = options.upstreamStatus
     if (options?.retryAfterMillis !== undefined) this.retryAfterMillis = options.retryAfterMillis
     if (options?.failureKind !== undefined) this.failureKind = options.failureKind

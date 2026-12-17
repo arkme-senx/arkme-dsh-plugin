@@ -1,5 +1,13 @@
 import { describe, expect, it, vi } from 'vitest'
-import { refreshUnifiedTimelineWindow } from '../src/client/unified-timeline-window.js'
+import {
+  isLocalSliceRecoveryAcceptable,
+  locateLocalSliceAroundAnchor,
+  recoverLocalOnlyOlderWindow,
+  refreshUnifiedTimelineWindow,
+  resolveLocalSliceCommitViewport,
+} from '../src/client/unified-timeline-window.js'
+import { invalidatesTimelineAccess } from '../src/client/conversation-timeline-refresh.js'
+import { ArkmeClientError } from '../src/client/api.js'
 import { reconcileUnifiedTimeline } from '../src/unified-timeline-reconcile.js'
 import { CHAT_TIMELINE_SOURCES, type ArkmeUnifiedTimelineEvent, type ArkmeUnifiedTimelineWindow } from '../src/unified-chat-timeline.js'
 import type { ArkmeTimelinePage } from '../src/types.js'
@@ -119,4 +127,233 @@ it('reopens a local-only window around the actual reading anchor and rejects mov
   read.mockImplementationOnce(async()=>{anchor='message:70';return page(window(messages.slice(0,20)))})
   await expect(readConversationTimelineWindow({unified:previous,items:[],mode:'latest'},read,signal(),()=>false,()=>anchor)).rejects.toThrow('已保留当前窗口')
   expect(previous.events).toHaveLength(80)
+})
+
+describe('local-only slice deterministic single-anchor recovery', () => {
+  const msg = (id: number, owner: number | string = 2, status: 'available' | 'unavailable' = 'available'): ArkmeUnifiedTimelineEvent => ({
+    eventId: `ev-msg-${id}`,
+    kind: 'message',
+    source: 'messages',
+    contentStatus: status,
+    orderTie: String(id).padStart(6, '0'),
+    occurredAtMillis: 1000 + id,
+    item: {
+      itemUid: `rec-${id}`,
+      relationUid: `rel-${id}`,
+      timelineEventId: `ev-msg-${id}`,
+      timelineItemKey: `key:${id}`,
+      recordOwnerUserId: owner as number,
+      title: '',
+      textContent: `msg-${id}`,
+      sendAtMillis: 1000 + id,
+      senderName: '测试',
+      isMe: false,
+      status: 1,
+      sequence: id,
+    },
+  })
+
+  const worldCard = (id: string, seq: number): ArkmeUnifiedTimelineEvent => ({
+    eventId: id,
+    kind: 'world-public',
+    source: 'world_public',
+    contentStatus: 'available',
+    orderTie: String(seq).padStart(6, '0'),
+    occurredAtMillis: 1000 + seq,
+    recordRef: `rec-${id}`,
+    authorName: '作者',
+  })
+
+  const joinRow = (id: string, seq: number, systemRef?: string): ArkmeUnifiedTimelineEvent => ({
+    eventId: id,
+    kind: 'member-join',
+    source: 'group_metadata',
+    contentStatus: 'available',
+    orderTie: String(seq).padStart(6, '0'),
+    occurredAtMillis: 1000 + seq,
+    ...(systemRef ? { systemRef } : {}),
+    item: { eventId: id, action: 'join', occurredAtMillis: 1000 + seq, invitees: [] },
+  })
+
+  it('uses systemRef/contextRef directly when present and falls back to nearest valid message for non-message rows', async () => {
+    const withSystemRef: ArkmeUnifiedTimelineWindow = { ...window([joinRow('join-sys', 1, 'sys-ref-1')]), windowTokens: [] }
+    const readSys = vi.fn(async () => page(window([joinRow('join-sys', 1, 'sys-ref-1')])))
+    await refreshUnifiedTimelineWindow(withSystemRef, readSys, signal(), false, () => 'join-sys')
+    expect(readSys).toHaveBeenCalledExactlyOnceWith({ unified: { mode: 'around', systemRef: 'sys-ref-1' } })
+
+    const withNeighbor: ArkmeUnifiedTimelineWindow = {
+      ...window([msg(1), msg(2, 0), joinRow('join-10', 3), msg(4, 2, 'unavailable'), msg(5)]),
+      windowTokens: [],
+    }
+    // Index 2 is join-10: index 3 is unavailable, index 1 has invalid owner 0, index 4 (msg 5) is distance 2 forward.
+    const plan = locateLocalSliceAroundAnchor(withNeighbor.events, 'join-10')
+    expect(plan).toEqual({
+      cursor: { mode: 'around', itemUid: 'rec-5', recordOwnerUserId: 2 },
+      anchorId: 'join-10',
+      fallbackAnchorId: 'message:ev-msg-5',
+      fallbackSource: 'group_metadata',
+    })
+
+    const unlocatable: ArkmeUnifiedTimelineWindow = { ...window([joinRow('join-only', 1)]), windowTokens: [] }
+    await expect(refreshUnifiedTimelineWindow(unlocatable, vi.fn(), signal(), false, () => 'join-only'))
+      .rejects.toThrow('已保留当前阅读位置，暂时无法恢复线上窗口')
+  })
+
+  it('propagates 2001 directly without swallowing or extra probe calls on both refresh and older recovery', async () => {
+    const localSlice: ArkmeUnifiedTimelineWindow = { ...window([msg(1), joinRow('join-2', 2), msg(3)]), windowTokens: [] }
+    const err2001 = new ArkmeClientError({ code: 'arkme-code-2001', message: '会话不存在或无权访问', retryable: false })
+    const readRefresh = vi.fn().mockRejectedValue(err2001)
+    await expect(refreshUnifiedTimelineWindow(localSlice, readRefresh, signal(), false, () => 'join-2')).rejects.toBe(err2001)
+    expect(readRefresh).toHaveBeenCalledTimes(1)
+
+    const readOlder = vi.fn().mockRejectedValue(err2001)
+    await expect(recoverLocalOnlyOlderWindow(localSlice, readOlder, signal(), () => 'message:ev-msg-1')).rejects.toBe(err2001)
+    expect(readOlder).toHaveBeenCalledTimes(1)
+  })
+
+  it('protects world_public cards during transient source gap and allows neighbor fallback only when authoritative', async () => {
+    const card = worldCard('world-1', 2)
+    const localSlice: ArkmeUnifiedTimelineWindow = { ...window([msg(1), card, msg(3)]), windowTokens: [] }
+
+    const gapWindow = window([msg(1), msg(3)])
+    gapWindow.complete = false
+    gapWindow.sources.find(s => s.source === 'world_public')!.status = 'gap'
+    await expect(refreshUnifiedTimelineWindow(localSlice, vi.fn().mockResolvedValue(page(gapWindow)), signal(), false, () => 'world-1'))
+      .rejects.toThrow('阅读位置已变化，已保留当前窗口')
+
+    const authoritativeWindow = window([msg(1), msg(3)])
+    authoritativeWindow.sources.find(s => s.source === 'world_public')!.status = 'not_applicable'
+    const ok = await refreshUnifiedTimelineWindow(localSlice, vi.fn().mockResolvedValue(page(authoritativeWindow)), signal(), false, () => 'world-1')
+    expect(ok.unified?.events.map(e => e.eventId)).toEqual(['ev-msg-1', 'ev-msg-3'])
+  })
+
+  it('validates community-welcome anchors against final window mode (latest vs around)', () => {
+    const w = window([msg(1)])
+    expect(isLocalSliceRecoveryAcceptable(w, 'community-welcome:1', 'message:ev-msg-1', undefined, { nextMode: 'latest' })).toBe(true)
+    expect(isLocalSliceRecoveryAcceptable(w, 'community-welcome:1', 'message:ev-msg-1', undefined, { nextMode: 'around' })).toBe(true)
+    expect(isLocalSliceRecoveryAcceptable(window([msg(9)]), 'community-welcome:1', 'message:ev-msg-1', undefined, { nextMode: 'around' })).toBe(false)
+  })
+
+  it('recovers cacheOnly older miss around the current reading anchor (not index 0) and rejects tokenless windows', async () => {
+    const events = Array.from({ length: 40 }, (_, i) => msg(i + 1))
+    const localSlice: ArkmeUnifiedTimelineWindow = { ...window(events), windowTokens: [] }
+
+    // User scrolled to item #21: anchoring around #21 covers visible row #21 in one single around call.
+    const read = vi.fn(async () => page({ ...window(events.slice(1, 40)), olderCursor: 'srv-older-1', newerHasMore: true }))
+    const recovered = await recoverLocalOnlyOlderWindow(localSlice, read, signal(), () => 'message:ev-msg-21')
+    expect(read).toHaveBeenCalledExactlyOnceWith({ unified: { mode: 'around', itemUid: 'rec-21', recordOwnerUserId: 2 } })
+    expect(recovered.rebuiltAround).toBe(true)
+    expect(recovered.page.unified?.windowTokens).toEqual(['window'])
+    expect(recovered.page.unified?.olderCursor).toBe('srv-older-1')
+
+    // Tokenless response must be rejected so cacheOnly pagination cannot loop.
+    const tokenless = vi.fn(async () => page({ ...window(events), windowTokens: [] }))
+    await expect(recoverLocalOnlyOlderWindow(localSlice, tokenless, signal(), () => 'message:ev-msg-21'))
+      .rejects.toThrow('已保留当前阅读位置，暂时无法加载更早消息')
+
+    // Without a reading anchor, falls back to earliest anchorable event (index 0).
+    const readOldest = vi.fn(async () => page(window(events.slice(0, 20))))
+    await recoverLocalOnlyOlderWindow(localSlice, readOldest, signal())
+    expect(readOldest).toHaveBeenCalledExactlyOnceWith({ unified: { mode: 'around', itemUid: 'rec-1', recordOwnerUserId: 2 } })
+  })
+
+  it('distinguishes chat_timeline_anchor_not_found from bare 2001 revocation in invalidatesTimelineAccess', () => {
+    const anchorMissing = new ArkmeClientError({
+      code: 'arkme-code-2001',
+      message: '锚点不存在',
+      retryable: false,
+      reason: 'chat_timeline_anchor_not_found',
+    })
+    const bareRevoked = new ArkmeClientError({
+      code: 'arkme-code-2001',
+      message: '会话不存在或无权访问',
+      retryable: false,
+    })
+    expect(invalidatesTimelineAccess(anchorMissing, true)).toBe(false)
+    expect(invalidatesTimelineAccess(anchorMissing, false)).toBe(false)
+    expect(invalidatesTimelineAccess(bareRevoked, true)).toBe(true)
+    expect(invalidatesTimelineAccess(bareRevoked, false)).toBe(false)
+  })
+
+  it('requires a visible intersecting surviving row when committing a fallback replacement (R5-002)', () => {
+    const card = worldCard('world-1', 1)
+    const m2 = msg(2)
+    const prev = { ...window([card, m2]), windowTokens: [] }
+    const nextAuth = window([m2])
+    nextAuth.sources.find(s => s.source === 'world_public')!.status = 'not_applicable'
+
+    // Card is the only visible row; fallback m2 is offscreen -> must reject replacement.
+    expect(resolveLocalSliceCommitViewport({
+      previousWindow: prev,
+      previousMode: 'latest',
+      nextWindow: nextAuth,
+      nextMode: 'around',
+      rebuiltFromLocalOlder: false,
+      viewport: { scrollTop: 200, stickToBottom: false, anchorId: 'world-1', anchorOffset: 20 },
+      unmountedVirtualScroll: false,
+      liveDomReady: true,
+      visibleRows: [{ anchorId: 'world-1', anchorOffset: 20 }],
+      preferredFallbackAnchorId: 'message:ev-msg-2',
+    })).toEqual({ acceptable: false })
+
+    // Community-welcome is the only visible row in around mode -> must reject replacement.
+    expect(resolveLocalSliceCommitViewport({
+      previousWindow: prev,
+      previousMode: 'latest',
+      nextWindow: nextAuth,
+      nextMode: 'around',
+      rebuiltFromLocalOlder: false,
+      viewport: { scrollTop: 100, stickToBottom: false, anchorId: 'community-welcome:1', anchorOffset: 10 },
+      unmountedVirtualScroll: false,
+      liveDomReady: true,
+      visibleRows: [{ anchorId: 'community-welcome:1', anchorOffset: 10 }],
+      preferredFallbackAnchorId: 'message:ev-msg-2',
+    })).toEqual({ acceptable: false })
+
+    // Once m2 intersects the viewport, commit directly with m2's measured live pixel offset.
+    expect(resolveLocalSliceCommitViewport({
+      previousWindow: prev,
+      previousMode: 'latest',
+      nextWindow: nextAuth,
+      nextMode: 'around',
+      rebuiltFromLocalOlder: false,
+      viewport: { scrollTop: 240, stickToBottom: false, anchorId: 'world-1', anchorOffset: -180 },
+      unmountedVirtualScroll: false,
+      liveDomReady: true,
+      visibleRows: [
+        { anchorId: 'world-1', anchorOffset: -180 },
+        { anchorId: 'message:ev-msg-2', anchorOffset: 220 },
+      ],
+      preferredFallbackAnchorId: 'message:ev-msg-2',
+    })).toEqual({
+      acceptable: true,
+      viewport: { scrollTop: 240, stickToBottom: false, anchorId: 'message:ev-msg-2', anchorOffset: 220 },
+    })
+
+    // Cold-start keeps persisted viewport when original anchor survives; rejects unmeasured offscreen fallback.
+    expect(resolveLocalSliceCommitViewport({
+      previousWindow: prev,
+      previousMode: 'around',
+      nextWindow: nextAuth,
+      nextMode: 'around',
+      rebuiltFromLocalOlder: false,
+      viewport: { scrollTop: 500, stickToBottom: false, anchorId: 'message:ev-msg-2', anchorOffset: 40 },
+      unmountedVirtualScroll: false,
+      liveDomReady: false,
+    })).toEqual({
+      acceptable: true,
+      viewport: { scrollTop: 500, stickToBottom: false, anchorId: 'message:ev-msg-2', anchorOffset: 40 },
+    })
+    expect(resolveLocalSliceCommitViewport({
+      previousWindow: prev,
+      previousMode: 'around',
+      nextWindow: nextAuth,
+      nextMode: 'around',
+      rebuiltFromLocalOlder: false,
+      viewport: { scrollTop: 500, stickToBottom: false, anchorId: 'world-1', anchorOffset: 40 },
+      unmountedVirtualScroll: false,
+      liveDomReady: false,
+      preferredFallbackAnchorId: 'message:ev-msg-2',
+    })).toEqual({ acceptable: false })
+  })
 })

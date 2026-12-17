@@ -79,7 +79,7 @@ import { WindowedTimelineRows } from './WindowedTimelineRows.js'
 import { ConversationViewportPersistence } from './conversation-viewport-persistence.js'
 import { ArkmeTimelinePublicNote } from './ArkmeTimelinePublicNote.js'
 import { mergeUnifiedTimelineWindow, unifiedTimelineEventRowId, type ArkmeTimelineMemberJoinEvent } from '../unified-chat-timeline.js'
-import { MAX_ACTIVE_TIMELINE_EVENTS, MAX_ACTIVE_TIMELINE_TOKENS } from './unified-timeline-window.js'
+import { MAX_ACTIVE_TIMELINE_EVENTS, MAX_ACTIVE_TIMELINE_TOKENS, recoverLocalOnlyOlderWindow } from './unified-timeline-window.js'
 import { arkmeClipboardFiles, arkmeClipboardImageFiles } from './clipboard-files.js'
 export { arkmeClipboardFiles, arkmeClipboardImageFiles } from './clipboard-files.js'
 import { ArkmeSendTaskStatus } from './ArkmeSendTaskStatus.js'
@@ -377,12 +377,14 @@ import {
   type ArkmeConversationTimelineSequenceRange,
 } from './conversation-memory-cache.js'
 import {
-  arkmeConversationViewport, arkmeConversationAnchorOffset, arkmeConversationReadingDate, arkmeConversationTargetScrollTop, useConversationViewport,
+  arkmeConversationViewport, arkmeConversationAnchorOffset, arkmeConversationVisibleRowAnchors, arkmeConversationReadingDate, arkmeConversationTargetScrollTop, useConversationViewport,
   type ArkmeConversationViewportRestore,
 } from './conversation-viewport.js'
 import {
   ConversationTimelineWatermarkTracker,
+  locateLocalSliceAroundAnchor,
   planWindowInvalidRecovery,
+  resolveLocalSliceCommitViewport,
   resolveRebuiltViewport,
   unifiedWindowContainsAnchor,
   unifiedWindowSourceAuthoritative,
@@ -2435,6 +2437,10 @@ export function ArkmeSurface({
     newerCursor,
     newerHasMore: snapshotNewerHasMore,
   } = timelineView
+  const renderedTimelineSourceKeyRef = useRef(timelineStateKey)
+  useLayoutEffect(() => {
+    renderedTimelineSourceKeyRef.current = timelineStateKey
+  }, [timelineStateKey])
   const knownLatestSequence = Math.max(
     source?.latestSequence ?? 0,
     conversationReadSource?.latestSequence ?? 0,
@@ -4111,9 +4117,11 @@ export function ArkmeSurface({
     const readStartDeltas = new Map<string, ArkmeTimelineItem | undefined>()
     let page: ArkmeTimelinePage
     let rebuilt = false
+    let rebuiltFromLocalOlder = false
     let rebuiltAround = false
     let readingAroundRecovery = false
     let lastReadReplacedGeneration = false
+    let lastUnifiedReadMode: NonNullable<ArkmeTimelineCursor['unified']>['mode'] | undefined
     let rebuiltViewport: import('./conversation-memory-cache.js').ArkmeConversationViewportSnapshot | undefined
     let rebuiltFallbackAnchorId: string | undefined
     let restoredLocalTimeline = false
@@ -4121,6 +4129,46 @@ export function ArkmeSurface({
     let fellBackToDeferredLocal = false
     let deferredLocalEntry: (() => Promise<ArkmeTimelinePage>) | undefined
     let initialSavedViewport: import('./conversation-memory-cache.js').ArkmeConversationViewportSnapshot | undefined
+    const followLatest = intent === 'refresh' || intent === 'background' || intent === 'tail'
+    const captureLocalSliceViewport = (baseSnapshot: ArkmeConversationTimelineSnapshot | undefined): {
+      readonly viewport: import('./conversation-memory-cache.js').ArkmeConversationViewportSnapshot | undefined
+      readonly unmountedVirtualScroll: boolean
+      readonly liveDomReady: boolean
+    } => {
+      if (intent === 'return-to-latest') {
+        return { viewport: { scrollTop: 0, stickToBottom: true }, unmountedVirtualScroll: false, liveDomReady: false }
+      }
+      const pending = pendingViewportRestoreRef.current?.sourceKey === sourceKey
+        ? pendingViewportRestoreRef.current.viewport
+        : undefined
+      const saved = pending ?? conversationCacheRef.current.getViewport(sourceKey) ?? initialSavedViewport
+      if (!hadCachedTimeline && !restoredLocalTimeline) {
+        return { viewport: initialSavedViewport, unmountedVirtualScroll: false, liveDomReady: false }
+      }
+      const body = bodyRef.current
+      if (body === null || body.clientHeight <= 0
+        || renderedTimelineSourceKeyRef.current !== sourceKey
+        || pendingViewportRestoreRef.current?.sourceKey === sourceKey) {
+        return { viewport: saved, unmountedVirtualScroll: false, liveDomReady: false }
+      }
+      if (body.querySelectorAll('[data-arkme-conversation-row]').length === 0) {
+        // Cold start: container exists before local rows commit to DOM.
+        return { viewport: saved, unmountedVirtualScroll: false, liveDomReady: false }
+      }
+      const viewportMode = intent === 'history' || intent === 'newer-refresh'
+        || direction === 'older' || direction === 'newer' || baseSnapshot?.mode === 'around'
+        ? 'history'
+        : followLatest
+          ? 'latest-anchor'
+          : undefined
+      const live = arkmeConversationViewport(body, viewportMode)
+      if (!live.stickToBottom && live.anchorId === undefined) {
+        // Mounted rows exist elsewhere in the virtualized list, so the user scrolled into an
+        // unmounted chunk. Never fall back to a pre-scroll saved anchor.
+        return { viewport: live, unmountedVirtualScroll: true, liveDomReady: true }
+      }
+      return { viewport: live, unmountedVirtualScroll: false, liveDomReady: true }
+    }
     try {
       const offline = typeof navigator !== 'undefined' && navigator.onLine === false
       const allowLocalSelfCache = intent !== 'privacy-reload'
@@ -4297,6 +4345,7 @@ export function ArkmeSurface({
       const readPage = (pageCursor?: ArkmeTimelineCursor) => {
         const unifiedMode = pageCursor?.unified?.mode ?? (pageCursor === undefined ? 'initial' : undefined)
         lastReadReplacedGeneration = unifiedMode === 'initial' || unifiedMode === 'around'
+        if (pageCursor?.unified?.cacheOnly !== true) lastUnifiedReadMode = unifiedMode
         if (source.kind === 'send_to_self' && pageCursor?.itemUid && pageCursor.sendAtMillis !== undefined) {
           const boundary = { itemUid: pageCursor.itemUid, sendAtMillis: pageCursor.sendAtMillis }
           const local = () => readTimelinePage(selfFeedLocalCursor(boundary), 'fallback')
@@ -4334,59 +4383,96 @@ export function ArkmeSurface({
           && arkmeUi.getSnapshot().conversationTarget === undefined) {
           page = await readConversationTimelineEntry(initialSavedViewport, readPage, controller.signal)
           rebuiltAround = conversationViewportAroundCursor(initialSavedViewport) !== undefined
-        } else page = refreshWindow === undefined ? await readPage(cursor)
-          : await readConversationTimelineWindow(refreshWindow, readPage, controller.signal, () =>
-            // On conversation entry the shared DOM may still belong to the outgoing
-            // view. Saved history intent takes precedence until layout restores it.
-            conversationCacheRef.current.getViewport(sourceKey)?.stickToBottom !== false
-            && bodyRef.current !== null && arkmeConversationViewport(bodyRef.current).stickToBottom
-            && arkmeUi.getSnapshot().conversationTarget === undefined,
-            () => {
-              const reading = conversationCacheRef.current.getViewport(sourceKey)
-              return reading?.stickToBottom === false ? reading.anchorId : undefined
-            })
-      } catch (caught) {
-        if (!(caught instanceof ArkmeClientError) || caught.body.code !== 'chat-timeline-window-invalid') throw caught
-        const recoveryPlan = planWindowInvalidRecovery({
-          recoveryWindow: refreshWindow ?? conversationCacheRef.current.getTimeline(sourceKey),
-          savedReading: conversationCacheRef.current.getViewport(sourceKey),
-          liveReading: bodyRef.current && bodyRef.current.clientHeight > 0 && bodyRef.current.scrollHeight > 0
-            ? arkmeConversationViewport(bodyRef.current)
-            : undefined,
-        })
-        if (recoveryPlan.kind === 'preserve-error') {
-          throw new Error(recoveryPlan.message)
-        }
-        if (recoveryPlan.kind === 'around') {
-          readingAroundRecovery = true
-          if (recoveryPlan.fallbackAnchorId && recoveryPlan.fallbackAnchorId !== recoveryPlan.viewport.anchorId) {
-            // Visible row was a non-anchorable card (e.g. world_public). Read around its nearest
-            // anchorable neighbor; only commit the fallback window when the card's source is
-            // authoritatively accounted for (not a transient `gap`) and the neighbor is present.
-            const candidate = await readPage(conversationViewportAroundCursor(recoveryPlan.viewport))
-            controller.signal.throwIfAborted()
-            if (recoveryPlan.viewport.anchorId && unifiedWindowContainsAnchor(candidate.unified, recoveryPlan.viewport.anchorId)) {
-              page = candidate
-              rebuiltViewport = recoveryPlan.viewport
-              rebuiltFallbackAnchorId = recoveryPlan.fallbackAnchorId
-            } else if (unifiedWindowContainsAnchor(candidate.unified, recoveryPlan.fallbackAnchorId)
-              && unifiedWindowSourceAuthoritative(candidate.unified, recoveryPlan.fallbackSource)) {
-              page = candidate
-              rebuiltViewport = recoveryPlan.viewport
-              rebuiltFallbackAnchorId = recoveryPlan.fallbackAnchorId
-            } else {
-              throw new Error('已保留阅读位置，暂时无法恢复该历史消息，请重试或重新定位')
-            }
-          } else {
-            page = await readConversationTimelineEntry(recoveryPlan.viewport, readPage, controller.signal)
-            rebuiltViewport = recoveryPlan.viewport
-          }
-          rebuiltAround = true
         } else {
-          page = await readPage()
-          rebuiltViewport = { scrollTop: 0, stickToBottom: true }
+          if (refreshWindow?.unified?.windowTokens.length === 0
+            && captureLocalSliceViewport(refreshWindow).unmountedVirtualScroll) {
+            throw new Error('阅读位置已变化，已保留当前窗口')
+          }
+          page = refreshWindow === undefined ? await readPage(cursor)
+            : await readConversationTimelineWindow(refreshWindow, readPage, controller.signal, () => {
+              const captured = captureLocalSliceViewport(refreshWindow)
+              if (captured.unmountedVirtualScroll) return false
+              if (!captured.liveDomReady) {
+                return bodyRef.current !== null
+                  && captured.viewport?.stickToBottom !== false
+                  && arkmeUi.getSnapshot().conversationTarget === undefined
+              }
+              return conversationCacheRef.current.getViewport(sourceKey)?.stickToBottom !== false
+                && captured.viewport?.stickToBottom === true
+                && arkmeUi.getSnapshot().conversationTarget === undefined
+            }, () => {
+              const captured = captureLocalSliceViewport(refreshWindow)
+              return captured.viewport?.stickToBottom === false ? captured.viewport.anchorId : undefined
+            })
         }
-        rebuilt = true
+      } catch (caught) {
+        if (caught instanceof ArkmeClientError && caught.body.code === 'chat-timeline-cache-miss'
+          && sourceIsChat && cursor?.unified?.mode === 'older' && cursor.unified.cacheOnly === true) {
+          if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+            throw new Error(tr('本机没有已保存的更早消息，联网后重试'))
+          }
+          const localOlderSnapshot = conversationCacheRef.current.getTimeline(sourceKey)
+          if (captureLocalSliceViewport(localOlderSnapshot).unmountedVirtualScroll) {
+            throw new Error('阅读位置已变化，已保留当前窗口')
+          }
+          const recovered = await recoverLocalOnlyOlderWindow(
+            localOlderSnapshot?.unified,
+            recoveryCursor => readTimelinePage(recoveryCursor, 'cloud'),
+            controller.signal,
+            () => {
+              const captured = captureLocalSliceViewport(localOlderSnapshot)
+              return captured.viewport?.stickToBottom === false ? captured.viewport.anchorId : undefined
+            },
+          )
+          page = recovered.page
+          rebuiltAround = recovered.rebuiltAround
+          rebuiltFallbackAnchorId = recovered.fallbackAnchorId
+          rebuilt = true
+          rebuiltFromLocalOlder = true
+        } else if (caught instanceof ArkmeClientError && caught.body.code === 'chat-timeline-window-invalid') {
+          const recoveryPlan = planWindowInvalidRecovery({
+            recoveryWindow: refreshWindow ?? conversationCacheRef.current.getTimeline(sourceKey),
+            savedReading: conversationCacheRef.current.getViewport(sourceKey),
+            liveReading: bodyRef.current && bodyRef.current.clientHeight > 0 && bodyRef.current.scrollHeight > 0
+              ? arkmeConversationViewport(bodyRef.current)
+              : undefined,
+          })
+          if (recoveryPlan.kind === 'preserve-error') {
+            throw new Error(recoveryPlan.message)
+          }
+          if (recoveryPlan.kind === 'around') {
+            readingAroundRecovery = true
+            if (recoveryPlan.fallbackAnchorId && recoveryPlan.fallbackAnchorId !== recoveryPlan.viewport.anchorId) {
+              // Visible row was a non-anchorable card (e.g. world_public). Read around its nearest
+              // anchorable neighbor; only commit the fallback window when the card's source is
+              // authoritatively accounted for (not a transient `gap`) and the neighbor is present.
+              const candidate = await readPage(conversationViewportAroundCursor(recoveryPlan.viewport))
+              controller.signal.throwIfAborted()
+              if (recoveryPlan.viewport.anchorId && unifiedWindowContainsAnchor(candidate.unified, recoveryPlan.viewport.anchorId)) {
+                page = candidate
+                rebuiltViewport = recoveryPlan.viewport
+                rebuiltFallbackAnchorId = recoveryPlan.fallbackAnchorId
+              } else if (unifiedWindowContainsAnchor(candidate.unified, recoveryPlan.fallbackAnchorId)
+                && unifiedWindowSourceAuthoritative(candidate.unified, recoveryPlan.fallbackSource)) {
+                page = candidate
+                rebuiltViewport = recoveryPlan.viewport
+                rebuiltFallbackAnchorId = recoveryPlan.fallbackAnchorId
+              } else {
+                throw new Error('已保留阅读位置，暂时无法恢复该历史消息，请重试或重新定位')
+              }
+            } else {
+              page = await readConversationTimelineEntry(recoveryPlan.viewport, readPage, controller.signal)
+              rebuiltViewport = recoveryPlan.viewport
+            }
+            rebuiltAround = true
+          } else {
+            page = await readPage()
+            rebuiltViewport = { scrollTop: 0, stickToBottom: true }
+          }
+          rebuilt = true
+        } else {
+          throw caught
+        }
       }
       // Mounted reaction rows load their own state without delaying the message body.
     } catch (caught) {
@@ -4405,8 +4491,10 @@ export function ArkmeSurface({
       }
       const selfAccessChanged = source.kind === 'send_to_self' && (invalidatesTimelineAccess(caught) || caught instanceof ArkmeClientError
         && selfFeedAuthorityChanged(caught.body.code))
+      const localSliceRefreshRead = refreshWindow?.unified?.windowTokens.length === 0
       const missingConversationRead = !readingAroundRecovery
-        && ((cursor?.unified !== undefined && cursor.unified.mode !== 'around')
+        && (localSliceRefreshRead
+          || (cursor?.unified !== undefined && cursor.unified.mode !== 'around')
           || (cursor === undefined
             && !(initialSavedViewport !== undefined && conversationViewportAroundCursor(initialSavedViewport) !== undefined)
             && !(intent === 'newer-refresh' && refreshWindow?.mode === 'around')))
@@ -4527,6 +4615,13 @@ export function ArkmeSurface({
       timelineRefreshScheduler.request()
       return
     }
+    if (rebuilt && direction === 'older' && timelineCommitRevisionRef.current !== startCommitRevision) {
+      olderLoadRef.current.preload.leaveThreshold()
+      setLoadingOlder(false)
+      setTimelineLoadingKey(current => current === sourceKey ? '' : current)
+      setTimelineSkeletonKey(current => current === sourceKey ? '' : current)
+      return
+    }
     if (!sourceIsChat && recordMutationReadEpoch !== recordMutations.readEpoch) { timelineRefreshScheduler.request(); return }
     const activeSelfAccountKey = !sourceIsChat
       ? (arkmeAuthenticatedAccountKey(arkmeAuthStore.getSnapshot().auth) ?? authenticatedAccountKey)
@@ -4641,7 +4736,7 @@ export function ArkmeSurface({
         && (latestAfterRead === 0 || unifiedMessageSequence >= latestAfterRead)
       const promotedAroundToLatest = (rebuiltAround || restoredLocalTimeline
         || cached?.unified?.windowTokens.length === 0) && authoritativeLatestTail
-      const mode = rebuiltAround && !authoritativeLatestTail ? 'around' as const
+      const mode = (rebuiltAround || lastUnifiedReadMode === 'around' && unified.newerHasMore) && !authoritativeLatestTail ? 'around' as const
         : intent === 'newer-refresh'
         ? (cached?.mode === 'around' ? (authoritativeLatestTail ? 'latest' as const : 'around' as const) : 'latest' as const)
         : rebuilt || promotedAroundToLatest || intent === 'return-to-latest'
@@ -4661,6 +4756,45 @@ export function ArkmeSurface({
         && cached?.unified !== undefined
         && (rebuilt || fellBackToDeferredLocal || lastReadReplacedGeneration)
       const changed = !arkmeConversationTimelineContentEqual(cached, snapshot)
+      const localWindowReplacement = !keepingLocalTail && !fellBackToDeferredLocal && (
+        rebuiltFromLocalOlder
+        || (cached?.unified?.windowTokens.length === 0 && (rebuilt || direction === 'refresh' || direction === 'initial' || intent === 'newer-refresh'))
+      )
+      const usesLocalSliceViewport = localWindowReplacement && intent !== 'return-to-latest'
+      let localSliceCommitViewport: import('./conversation-memory-cache.js').ArkmeConversationViewportSnapshot | undefined
+      if (usesLocalSliceViewport) {
+        const captured = captureLocalSliceViewport(cached)
+        const localAnchorId = captured.viewport?.stickToBottom === false ? captured.viewport.anchorId : undefined
+        const needsVisibleFallback = captured.liveDomReady && !captured.unmountedVirtualScroll
+          && localAnchorId !== undefined
+          && (localAnchorId.startsWith('community-welcome:')
+            ? mode === 'around'
+            : !unifiedWindowContainsAnchor(unified, localAnchorId))
+        const localPlan = needsVisibleFallback && cached?.unified
+          ? locateLocalSliceAroundAnchor(cached.unified.events, localAnchorId)
+          : undefined
+        const commitDecision = resolveLocalSliceCommitViewport({
+          previousWindow: cached?.unified,
+          previousMode: cached?.mode,
+          nextWindow: unified,
+          nextMode: mode,
+          rebuiltFromLocalOlder,
+          viewport: captured.viewport,
+          unmountedVirtualScroll: captured.unmountedVirtualScroll,
+          liveDomReady: captured.liveDomReady,
+          visibleRows: needsVisibleFallback && bodyRef.current !== null
+            ? arkmeConversationVisibleRowAnchors(bodyRef.current)
+            : undefined,
+          preferredFallbackAnchorId: localPlan?.fallbackAnchorId ?? rebuiltFallbackAnchorId,
+        })
+        if (!commitDecision.acceptable) {
+          if (ownsSyncResetLatest && pendingUnreadSyncResetLatestRef.current === pendingSyncResetLatest) {
+            pendingUnreadSyncResetLatestRef.current = undefined
+          }
+          throw new Error('阅读位置已变化，已保留当前窗口')
+        }
+        localSliceCommitViewport = commitDecision.viewport
+      }
       timelineCommitRevisionRef.current += 1
       if (replacedWindowGeneration) {
         // Whole-window replacements mint a new server generation; advance the window revision and
@@ -4697,12 +4831,11 @@ export function ArkmeSurface({
       })
       if (changed || intent === 'return-to-latest') {
         const body = bodyRef.current
-        const followLatest = intent === 'refresh' || intent === 'background' || intent === 'tail'
         // Appending a newer history page below the viewport preserves existing row positions;
         // avoid rewriting scrollTop with an anchor restore while scrolling downward, unless a
         // `chat-timeline-window-invalid` recovery rebuilt the entire window.
         if (rebuilt || !(direction === 'newer' && intent === 'history' && (hadCachedTimeline || restoredLocalTimeline))) {
-          const resolvedRebuiltViewport = rebuilt
+          const resolvedRebuiltViewport = !usesLocalSliceViewport && rebuilt
             ? resolveRebuiltViewport({
               rebuiltWindow: unified,
               liveViewport: body === null ? undefined
@@ -4714,12 +4847,16 @@ export function ArkmeSurface({
             : undefined
           pendingViewportRestoreRef.current = {
             sourceKey,
-            followLatest: rebuilt && resolvedRebuiltViewport !== undefined ? resolvedRebuiltViewport.stickToBottom === true : followLatest,
-            viewport: rebuilt && resolvedRebuiltViewport !== undefined ? resolvedRebuiltViewport
-              : intent === 'return-to-latest' ? { scrollTop: 0, stickToBottom: true }
-                : !hadCachedTimeline && !restoredLocalTimeline ? initialSavedViewport
-                  : body === null ? conversationCacheRef.current.getViewport(sourceKey)
-                    : arkmeConversationViewport(body, followLatest ? 'latest-anchor' : intent === 'history' || intent === 'newer-refresh' || direction === 'newer' ? 'history' : undefined),
+            followLatest: usesLocalSliceViewport
+              ? (localSliceCommitViewport?.stickToBottom === true ? followLatest : false)
+              : rebuilt && resolvedRebuiltViewport !== undefined ? resolvedRebuiltViewport.stickToBottom === true : followLatest,
+            viewport: usesLocalSliceViewport
+              ? localSliceCommitViewport
+              : rebuilt && resolvedRebuiltViewport !== undefined ? resolvedRebuiltViewport
+                : intent === 'return-to-latest' ? { scrollTop: 0, stickToBottom: true }
+                  : !hadCachedTimeline && !restoredLocalTimeline ? initialSavedViewport
+                    : body === null ? conversationCacheRef.current.getViewport(sourceKey)
+                      : arkmeConversationViewport(body, followLatest ? 'latest-anchor' : intent === 'history' || intent === 'newer-refresh' || direction === 'newer' ? 'history' : undefined),
           }
         } else if (pendingViewportRestoreRef.current?.sourceKey === sourceKey && pendingViewportRestoreRef.current.followLatest) {
           pendingViewportRestoreRef.current = undefined

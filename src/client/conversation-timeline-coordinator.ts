@@ -1,6 +1,5 @@
 import {
   unifiedTimelineEventMatchesAnchorId,
-  unifiedTimelineEventRowId,
   type ArkmeUnifiedTimelineEvent,
   type ArkmeUnifiedTimelineWindow,
 } from '../unified-chat-timeline.js'
@@ -13,6 +12,24 @@ import type {
   ArkmeConversationViewportSnapshot,
 } from './conversation-memory-cache.js'
 import { conversationViewportAroundCursor } from './conversation-timeline-refresh.js'
+import {
+  findNearestAnchorableEvent,
+  isLocalSliceRecoveryAcceptable,
+  locateLocalSliceAroundAnchor,
+  resolveLocalSliceCommitViewport,
+  unifiedWindowContainsAnchor,
+  unifiedWindowSourceAuthoritative,
+  type LocalSliceAroundAnchorPlan,
+} from './unified-timeline-window.js'
+
+export {
+  isLocalSliceRecoveryAcceptable,
+  locateLocalSliceAroundAnchor,
+  resolveLocalSliceCommitViewport,
+  unifiedWindowContainsAnchor,
+  unifiedWindowSourceAuthoritative,
+  type LocalSliceAroundAnchorPlan,
+}
 
 const MAX_TRACKED_WATERMARK_SOURCES = 128
 const MAX_MEMBER_PROFILE_RETRIES = 2
@@ -472,27 +489,6 @@ export type WindowInvalidRecoveryPlan =
 
 const WINDOW_EXPIRED_PRESERVE_ERROR = '阅读窗口已过期，已保留当前位置，请通过搜索或日历重新定位'
 
-export function unifiedWindowContainsAnchor(
-  unified: Pick<ArkmeUnifiedTimelineWindow, 'events'> | undefined,
-  anchorId: string,
-): boolean {
-  return unified?.events.some(event => unifiedTimelineEventMatchesAnchorId(event, anchorId)) === true
-}
-
-/**
- * Returns true when `source` is authoritatively accounted for in `unified` (i.e. not a transient `gap`),
- * allowing a missing non-anchorable card to be treated as filtered rather than timed out.
- */
-export function unifiedWindowSourceAuthoritative(
-  unified: Pick<ArkmeUnifiedTimelineWindow, 'sources' | 'complete'> | undefined,
-  source: ArkmeUnifiedTimelineEvent['source'] | undefined,
-): boolean {
-  if (unified === undefined) return false
-  if (source === undefined) return unified.complete
-  const status = unified.sources.find(entry => entry.source === source)
-  return status !== undefined ? status.status !== 'gap' : unified.complete
-}
-
 /**
  * Resolves the viewport snapshot right before committing a rebuilt window so user scrolling
  * while the recovery request was in flight is preserved whenever the currently visible row
@@ -538,56 +534,6 @@ export function resolveRebuiltViewport(params: {
     return { scrollTop: liveViewport.scrollTop, stickToBottom: false }
   }
   return plannedViewport
-}
-
-interface AnchorableEventLocator {
-  readonly anchorId: string
-  readonly messageAnchor?: { readonly itemUid: string; readonly recordOwnerUserId: number | string }
-  readonly contextRef?: string
-  readonly systemRef?: string
-}
-
-function eventAroundLocator(event: ArkmeUnifiedTimelineEvent): AnchorableEventLocator | undefined {
-  if (event.kind === 'message' && event.item.recordOwnerUserId !== undefined) {
-    return {
-      anchorId: unifiedTimelineEventRowId(event),
-      messageAnchor: { itemUid: event.item.itemUid, recordOwnerUserId: event.item.recordOwnerUserId },
-    }
-  }
-  if (event.kind === 'offline-context' && event.entryRef) {
-    return {
-      anchorId: unifiedTimelineEventRowId(event),
-      contextRef: event.entryRef,
-    }
-  }
-  if (event.systemRef) {
-    return {
-      anchorId: unifiedTimelineEventRowId(event),
-      systemRef: event.systemRef,
-    }
-  }
-  return undefined
-}
-
-function findNearestAnchorableEvent(
-  events: readonly ArkmeUnifiedTimelineEvent[],
-  targetIndex: number,
-): AnchorableEventLocator | undefined {
-  for (let offset = 0; offset < events.length; offset += 1) {
-    const forward = targetIndex + offset
-    if (forward >= 0 && forward < events.length) {
-      const locator = eventAroundLocator(events[forward]!)
-      if (locator !== undefined) return locator
-    }
-    if (offset > 0) {
-      const backward = targetIndex - offset
-      if (backward >= 0 && backward < events.length) {
-        const locator = eventAroundLocator(events[backward]!)
-        if (locator !== undefined) return locator
-      }
-    }
-  }
-  return undefined
 }
 
 /**
