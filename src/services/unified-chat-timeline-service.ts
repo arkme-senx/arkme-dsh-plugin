@@ -761,7 +761,7 @@ export class UnifiedChatTimelineService {
       }
       if (persisted) {
         committed = true
-        const persistedGeneration = persisted.cache?.windowGeneration ?? (windowGeneration || undefined)
+        const persistedGeneration = persisted.cache?.windowGeneration
         result = persistedGeneration ? rewritePageTokens(persisted, persistedGeneration) : persisted
       }
     }
