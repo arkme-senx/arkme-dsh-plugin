@@ -1227,14 +1227,17 @@ describe('SourceService', () => {
     expect(requestsFor('/api/v1/topics/hierarchy/relations/list')).toHaveLength(1)
     expect(requestsFor('/api/v1/records/uncategorized/query')).toHaveLength(1)
     service.invalidateSourceListCache(42, 'send_to_self')
-    await service.listSources('send_to_self', { limit: 100, cursor: first.nextCursor })
+    await expect(service.listSources('send_to_self', { limit: 100, cursor: first.nextCursor })).rejects.toMatchObject({
+      code: 'privacy-snapshot-changed',
+    })
+    await service.listSources('send_to_self', { limit: 100 })
     expect(requestsFor('/api/v1/topics/hierarchy/relations/list')).toHaveLength(2)
     expect(requestsFor('/api/v1/records/uncategorized/query')).toHaveLength(2)
 
     expect(displayListBodies).toEqual([
       { limit: 100, keyword: '', privacy_state: 1 },
       { limit: 100, keyword: '', privacy_state: 1, offset: 100 },
-      { limit: 100, keyword: '', privacy_state: 1, offset: 100 },
+      { limit: 100, keyword: '', privacy_state: 1 },
     ])
     expect(first.hasMore).toBe(true)
     expect(first.nextCursor).toEqual(expect.any(String))
@@ -1865,18 +1868,18 @@ describe('[Clients R3-002] privacy-safe refresh bypasses transport in-flight coa
       expect(service.cachedChatSource(42, 'chat-locked')).toBeUndefined()
       expect(service.cachedChatSource(42, 'chat-safe')?.latestPreview).toBe('最新公开预览')
 
-      // 2) Continuous privacy epoch advances exhaust bounded retry budget (1) and throw retryable privacy-epoch-stale.
+      // 2) Continuous privacy epoch advances exhaust bounded retry budget (3) and throw retryable privacy-epoch-stale with neutral wording.
       const read2 = service.listSources('root', { limit: 30, refresh: true, firstPaint: true })
-      await vi.waitFor(() => { expect(pendingReleases).toHaveLength(1) })
-      service.pruneChatSourceCache(42, new Set())
-      pendingReleases.shift()!(makeListResponse('chat-stale-1', '过期1', '过期明文1'))
-      await vi.waitFor(() => { expect(pendingReleases).toHaveLength(1) })
-      service.pruneChatSourceCache(42, new Set())
-      pendingReleases.shift()!(makeListResponse('chat-stale-2', '过期2', '过期明文2'))
-      await expect(read2).rejects.toMatchObject({ code: 'privacy-epoch-stale', retryable: true })
-      expect(listCalls).toBe(4)
+      for (let i = 1; i <= 4; i += 1) {
+        await vi.waitFor(() => { expect(pendingReleases).toHaveLength(1) })
+        service.pruneChatSourceCache(42, new Set())
+        pendingReleases.shift()!(makeListResponse(`chat-stale-${i}`, `过期${i}`, `过期明文${i}`))
+      }
+      await expect(read2).rejects.toSatisfy((error: { code?: string; retryable?: boolean; message?: string }) =>
+        error.code === 'privacy-epoch-stale' && error.retryable === true && !String(error.message ?? '').includes('隐私状态'))
+      expect(listCalls).toBe(6)
       expect(service.cachedChatSource(42, 'chat-stale-1')).toBeUndefined()
-      expect(service.cachedChatSource(42, 'chat-stale-2')).toBeUndefined()
+      expect(service.cachedChatSource(42, 'chat-stale-4')).toBeUndefined()
 
       // 3) Aborted signal does NOT retry after privacy epoch advance.
       const controller = new AbortController()
@@ -1886,7 +1889,7 @@ describe('[Clients R3-002] privacy-safe refresh bypasses transport in-flight coa
       controller.abort()
       pendingReleases.shift()!(makeListResponse('group-aborted', '取消群', '取消明文'))
       await expect(read3).rejects.toMatchObject({ name: 'AbortError' })
-      expect(listCalls).toBe(5)
+      expect(listCalls).toBe(7)
       expect(service.cachedChatSource(42, 'group-aborted')).toBeUndefined()
     } finally {
       runtime.dispose()

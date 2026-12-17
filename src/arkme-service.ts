@@ -1,5 +1,6 @@
 // PARITY_SPEC: docs/feature-parity/arko-activity-ledger.md (跨端对齐必读：个人行为账本持久化、账号隔离与退出恢复)
 import { createHash } from 'node:crypto'
+import { ARKME_PROTECTED_MESSAGE_PREVIEW, arkmeTimelineConversationPreview } from './message-preview.js'
 import { findConversationRecord } from './timeline-record-target.js'
 import { GameService } from './services/game-service.js'
 import { RecordingDeletionConfirmations } from './recording-deletion-confirmation.js'
@@ -257,6 +258,7 @@ import { ProfileService, type ArkmePublicAvatarPresentation } from './services/p
 import { RecordService } from './services/record-service.js'
 import { RelatedQuickNoteService } from './services/related-quick-note-service.js'
 import { parseSelfFeedBoundary, selfFeedLocalCursor } from './self-feed-cursor.js'
+import { SharedReadGroup } from './shared-read-group.js'
 import { ArkmePrivacyVisibilityService } from './services/privacy-visibility.js'
 import { RecordingService } from './services/recording-service.js'
 import { AudioRecordingImportGateway } from './services/recording-import-gateway.js'
@@ -1144,6 +1146,12 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
     this.realtime = new ChatRealtimeService(this.runtime, this.source, {
       invalidateSelfFeed: (userId, recordUids) => {
         this.privacy.clear(userId)
+        this.selfFeedReads?.invalidate(key => key.startsWith(`${this.config.environment}:${String(userId)}:`))
+        this.advanceSelfFeedReadBarrier(userId)
+        this.bumpSelfSidebarHydrationGeneration(userId)
+        this.sendToSelfAuthority?.delete(userId)
+        this.lastHydratedSelfSidebarKey?.delete(`${this.config.environment}:${String(userId)}`)
+        this.pendingHydratedSelfSidebarKey?.delete(`${this.config.environment}:${String(userId)}`)
         this.stateStore.selfFeed?.invalidate(this.config.environment, userId, recordUids)
       },
       interactionSourceKeys: (userId, peers) => this.directory.interactionSourceKeys(userId, peers),
@@ -1175,6 +1183,17 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
     this.realtime.directoryInvalidation = async hint => await this.directory.invalidate(hint)
     this.realtime.directoryAttention = async retry => await this.directory.attentionSummary(retry)
     this.realtime.directoryBaseline = async () => await this.directory.complete()
+    this.realtime.selfPrivacyState = userId => this.currentSelfPrivacyState(userId)
+    this.privacy.onPrivacyChange = userId => {
+      if (userId !== undefined) this.handleSelfPrivacyChange(userId)
+    }
+    this.privacy.onPrivacySnapshotUnavailable = userId => {
+      this.handleSelfPrivacyChange(userId)
+    }
+    this.privacy.onPrivacySnapshotVerified = userId => {
+      this.selfPrivacyUnverified?.delete(userId)
+      this.lastSelfPrivacyHardInvalidationEpoch?.delete(userId)
+    }
     this.realtime.subscribeChatRealtime(event => { if (event.type !== 'message-sync-progress' && event.type !== 'directory-update' && event.type !== 'file-send-progress') void this.directory.accept(event).catch(() => undefined) })
     this.chat = new ChatService(
       this.runtime,
@@ -1443,8 +1462,16 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
     this.calendar.dispose()
     this.directory.reset()
     this.realtime.resetAttentionSummary()
+    this.lastAuthenticatedUserId = undefined
     for (const userId of userIds) {
-      this.privacy.clear(userId)
+      this.privacy.clear(userId, { resetBaseline: true })
+      this.selfFeedReads?.invalidate(key => key.startsWith(`${this.config.environment}:${String(userId)}:`))
+      this.bumpSelfSidebarHydrationGeneration(userId)
+      this.lastSelfPrivacyHardInvalidationEpoch?.delete(userId)
+      this.handleSelfPrivacyChange(userId)
+      this.selfPrivacyUnverified?.delete(userId)
+      this.lastHydratedSelfSidebarKey?.delete(`${this.config.environment}:${String(userId)}`)
+      this.pendingHydratedSelfSidebarKey?.delete(`${this.config.environment}:${String(userId)}`)
       this.stateStore.selfFeed?.invalidate(this.config.environment, userId)
     }
     this.teamDelivery.pause()
@@ -1552,8 +1579,14 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
 
   chatRealtimeInitialEvent(): ArkmeChatClientEvent {
     const baseline = this.realtime.chatRealtimeInitialEvent()
+    if (baseline.type !== 'reconcile') return baseline
     const loginDevicesConnection = this.deviceLock.loginDevicesConnection()
-    return baseline.type === 'reconcile' && loginDevicesConnection ? { ...baseline, loginDevicesConnection } : baseline
+    const selfPrivacy = baseline.selfPrivacy ?? this.currentSelfPrivacyState()
+    return {
+      ...baseline,
+      ...(loginDevicesConnection ? { loginDevicesConnection } : {}),
+      ...(selfPrivacy ? { selfPrivacy } : {}),
+    }
   }
 
   private handleChatRealtimeNotice(notice: ArkmeChatRealtimeNotice): void {
@@ -1675,10 +1708,18 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
 
   async authStatus(): Promise<ArkmeAuthSnapshot> {
     const snapshot = await this.auth.authStatus()
-    if (snapshot.status === 'authenticated') void this.fileTransfers?.resume().catch(() => undefined)
+    if (snapshot.status === 'authenticated') {
+      if (snapshot.userId !== undefined) this.lastAuthenticatedUserId = snapshot.userId
+      void this.fileTransfers?.resume().catch(() => undefined)
+    } else if (snapshot.status === 'logged-out' || snapshot.status === 'expired') {
+      this.lastAuthenticatedUserId = undefined
+    }
     void this.deviceLock.refresh().catch(() => undefined)
     void this.recordingPresenceWriter.resumeCurrent().catch(() => undefined)
-    return snapshot
+    const selfPrivacy = snapshot.status === 'authenticated' && snapshot.userId !== undefined
+      ? this.selfPrivacyStateForUser(snapshot.userId)
+      : undefined
+    return selfPrivacy === undefined ? snapshot : { ...snapshot, selfPrivacy }
   }
 
   runWithReadPriority<T>(lane: 'interactive-read' | 'background-read', operation: () => Promise<T>): Promise<T> {
@@ -1974,6 +2015,18 @@ recordingAnalysisV1: true,
   async callShareViewers(callRef: string, cursor = '', signal?: AbortSignal) { return await this.callHistory.shareViewers(callRef, cursor, signal) }
   async retryCallSummary(callRef: string, signal?: AbortSignal): Promise<ArkmeCallSummaryRetryResult> { return await this.callHistory.retryCallSummary(callRef, signal) }
   dispose(): void {
+    this.selfFeedReads?.clear()
+    this.selfFeedReadSeqs?.clear()
+    this.selfFirstPageCommittedSeqs?.clear()
+    this.selfDegradedCommittedRanges?.clear()
+    this.selfSidebarGenerations?.clear()
+    this.sendToSelfWriteSeqs?.clear()
+    this.sendToSelfAuthority?.clear()
+    this.lastSelfPrivacyHardInvalidationEpoch?.clear()
+    this.selfPrivacyUnverified?.clear()
+    this.lastAuthenticatedUserId = undefined
+    this.lastHydratedSelfSidebarKey?.clear()
+    this.pendingHydratedSelfSidebarKey?.clear()
     this.recordingDeletionConfirmations.invalidate()
     this.worldSuggestionsOwner.dispose()
     this.recordExport.dispose(); this.directoryExport.dispose()
@@ -2785,12 +2838,151 @@ recordingAnalysisV1: true,
       return await this.directory.read(options.refresh === true, options.signal)
     }
     const { userId } = await this.runtime.requireSession()
-    const page = await this.source.listSources(directory, options)
+    this.lastAuthenticatedUserId = userId
     if (directory === 'send_to_self') {
-      const sendToSelf = page.items.find(item => item.kind === 'send_to_self')
-      if (sendToSelf !== undefined) void this.directory.rememberSpecial({ sendToSelf }, userId).catch(() => undefined)
+      const isFirstPage = (options.cursor?.trim() ?? '') === ''
+      const effectiveLimit = Math.min(100, Math.max(1, Math.trunc(options.limit ?? 30)))
+      const maxAttempts = isFirstPage ? 4 : 1
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        options.signal?.throwIfAborted()
+        const meta: import('./services/source-service.js').ArkmeSourceListInternalMeta = {}
+        const epochBefore = this.privacy?.currentEpoch?.(userId)
+        const sidebarGenBefore = this.selfSidebarHydrationGeneration(userId)
+        const effectiveOptions = attempt > 0 ? { ...options, refresh: true } : options
+        let page: ArkmeSourceList
+        try {
+          page = await this.source.listSources(
+            directory,
+            this.source instanceof SourceService
+              ? { ...effectiveOptions, internalMeta: meta }
+              : effectiveOptions,
+          )
+        } catch (error) {
+          const isAbort = options.signal?.aborted === true
+            || (error instanceof DOMException && error.name === 'AbortError')
+            || (error instanceof Error && error.name === 'AbortError')
+          if (isAbort) throw error
+          const prevAuthority = this.sendToSelfAuthority?.get(userId)
+          const currentEpochAfterError = this.privacy?.currentEpoch?.(userId)
+          const privacyEpochChanged = currentEpochAfterError !== undefined
+            && ((prevAuthority !== undefined && prevAuthority.epoch !== currentEpochAfterError)
+              || (epochBefore !== undefined && epochBefore !== currentEpochAfterError))
+          const locksUnavailableAfterError = currentEpochAfterError !== undefined
+            && this.isSelfPrivacySnapshotUnavailable(userId)
+          if (privacyEpochChanged || locksUnavailableAfterError) {
+            this.handleSelfPrivacyChange(userId)
+            if (privacyEpochChanged) {
+              throw new ArkmePluginError('privacy-snapshot-changed', '内容正在同步，请稍后重试', true, 409, { cause: error })
+            }
+          }
+          throw error
+        }
+        const pageEpoch = meta.selfPrivacyEpoch ?? epochBefore
+        const currentEpoch = this.privacy?.currentEpoch?.(userId)
+        if (pageEpoch !== undefined && currentEpoch !== undefined && pageEpoch !== currentEpoch) {
+          options.signal?.throwIfAborted()
+          if (attempt + 1 < maxAttempts) continue
+          this.handleSelfPrivacyChange(userId)
+          throw new ArkmePluginError('privacy-snapshot-changed', '内容正在同步，请稍后重试', true, 409)
+        }
+        const currentDirEpoch = this.source instanceof SourceService
+          ? this.source.currentSelfDirectoryEpoch(userId)
+          : undefined
+        const pageDirEpoch = meta.selfDirectoryEpoch ?? currentDirEpoch
+        const directoryStale = meta.staleInvalidated === true
+          || (pageDirEpoch !== undefined && currentDirEpoch !== undefined && pageDirEpoch !== currentDirEpoch)
+        const isTruncatedPage = page.hasMore === true
+        const isSmallSubPage = isTruncatedPage && effectiveLimit < 100
+        if (directoryStale) {
+          if (isFirstPage) {
+            options.signal?.throwIfAborted()
+            if (attempt + 1 < maxAttempts) continue
+            throw new ArkmePluginError('self-feed-read-stale', '内容正在同步，请稍后重试', true, 409)
+          }
+          throw new ArkmePluginError('privacy-snapshot-changed', '内容正在同步，请稍后重试', true, 409)
+        }
+        if (isFirstPage && !isSmallSubPage && sidebarGenBefore !== this.selfSidebarHydrationGeneration(userId)) {
+          options.signal?.throwIfAborted()
+          if (attempt + 1 < maxAttempts) continue
+          throw new ArkmePluginError('self-feed-read-stale', '内容正在同步，请稍后重试', true, 409)
+        }
+        const sendToSelf = isFirstPage ? page.items.find(item => item.kind === 'send_to_self') : undefined
+        const locksValid = pageEpoch === undefined || this.hasFreshSelfPrivacySnapshot(userId)
+        if (locksValid) {
+          this.selfPrivacyUnverified?.delete(userId)
+          this.lastSelfPrivacyHardInvalidationEpoch?.delete(userId)
+        }
+        if (sendToSelf !== undefined && locksValid) {
+          const authority = this.sendToSelfAuthority?.get(userId)
+          const timelineAuthoritative = authority?.source === 'timeline'
+            && authority.epoch === pageEpoch
+            && authority.directoryEpoch === pageDirEpoch
+          if (timelineAuthoritative) {
+            let alignedSendToSelf: ArkmeSourceItem | undefined
+            const alignedPage: ArkmeSourceList = {
+              ...page,
+              ...(pageEpoch === undefined ? {} : { selfPrivacyEpoch: pageEpoch }),
+              items: page.items.map(item => {
+                if (item.kind !== 'send_to_self') return item
+                const aligned: ArkmeSourceItem = {
+                  ...item,
+                  activeAtMillis: authority.activeAtMillis,
+                }
+                if (authority.latestPreview === undefined) delete aligned.latestPreview
+                else aligned.latestPreview = authority.latestPreview
+                alignedSendToSelf = aligned
+                return aligned
+              }),
+            }
+            const persistedSendToSelf = this.directory?.currentSendToSelf?.(userId)
+            const persistedPreview = persistedSendToSelf?.latestPreview?.trim() || undefined
+            const authorityPreview = authority.latestPreview?.trim() || undefined
+            if (alignedSendToSelf !== undefined
+              && (persistedSendToSelf === undefined
+                || persistedSendToSelf.activeAtMillis !== authority.activeAtMillis
+                || persistedPreview !== authorityPreview)) {
+              const writeSeq = this.bumpSendToSelfWriteSeq(userId)
+              void this.directory?.rememberSpecial?.(
+                { sendToSelf: alignedSendToSelf, ...(pageEpoch === undefined ? {} : { sendToSelfPrivacyEpoch: pageEpoch }) },
+                userId,
+                () => (pageEpoch === undefined
+                  || (this.privacy?.currentEpoch?.(userId) === pageEpoch
+                    && this.hasFreshSelfPrivacySnapshot(userId)))
+                  && (pageDirEpoch === undefined || !(this.source instanceof SourceService)
+                    || this.source.currentSelfDirectoryEpoch(userId) === pageDirEpoch)
+                  && sidebarGenBefore === this.selfSidebarHydrationGeneration(userId)
+                  && this.sendToSelfWriteSeq(userId) === writeSeq,
+              )?.catch?.(() => undefined)
+            }
+            return alignedPage
+          }
+          if (!isSmallSubPage) {
+            const writeSeq = this.bumpSendToSelfWriteSeq(userId)
+            ;(this.sendToSelfAuthority ??= new Map()).set(userId, {
+              epoch: pageEpoch,
+              directoryEpoch: pageDirEpoch,
+              source: 'directory',
+              activeAtMillis: sendToSelf.activeAtMillis,
+              latestPreview: sendToSelf.latestPreview,
+            })
+            void this.directory.rememberSpecial(
+              { sendToSelf, ...(pageEpoch === undefined ? {} : { sendToSelfPrivacyEpoch: pageEpoch }) },
+              userId,
+              () => (pageEpoch === undefined
+                || (this.privacy?.currentEpoch?.(userId) === pageEpoch
+                  && this.hasFreshSelfPrivacySnapshot(userId)))
+                && (pageDirEpoch === undefined || !(this.source instanceof SourceService)
+                  || this.source.currentSelfDirectoryEpoch(userId) === pageDirEpoch)
+                && sidebarGenBefore === this.selfSidebarHydrationGeneration(userId)
+                && this.sendToSelfWriteSeq(userId) === writeSeq,
+            ).catch(() => undefined)
+          }
+        }
+        return locksValid && pageEpoch !== undefined ? { ...page, selfPrivacyEpoch: pageEpoch } : page
+      }
+      throw new ArkmePluginError('privacy-snapshot-changed', '内容正在同步，请稍后重试', true, 409)
     }
-    return page
+    return await this.source.listSources(directory, options)
   }
 
   async setChatDirectoryPin(sourceRef: string, pinned: boolean, signal?: AbortSignal): Promise<ArkmeSourceDirectoryPinResult> { const { userId } = await this.runtime.requireSession(); const result = await this.source.setChatDirectoryPin(sourceRef, pinned, signal); await this.directory.confirmPin(sourceRef, result.pinned, result.policyUpdatedAtMillis, userId).catch(() => undefined); return result }
@@ -3464,6 +3656,9 @@ recordingAnalysisV1: true,
       if (current.userId !== session.userId || current.refreshToken !== session.refreshToken) {
         throw new ArkmePluginError('read-account-changed', '登录账号已变化，请重新读取', false, 409)
       }
+      if (this.isSelfPrivacyUnverified(session.userId)) {
+        return { source: resultSource, items: [], hasMore: false }
+      }
       const locked = store?.hiddenLocalSubset(this.config.environment, session.userId, pending.map(item => item.recordUid))
       const confirmed = store?.read(this.config.environment, session.userId, before, limit + 1) ?? []
       const confirmedHead = store?.hasHead(this.config.environment, session.userId) === true
@@ -3516,28 +3711,491 @@ recordingAnalysisV1: true,
       if (!options.cursor?.unified?.cacheOnly && !accessProbe && options.cursor?.unified?.mode !== 'older' && !source.groupDelegation && !options.signal?.aborted) this.directory.rememberTimelinePreview(session.userId, page)
       return accessProbe ? page : await this.withSelfRoleSnapshots(page, session.userId)
     }
+    this.lastAuthenticatedUserId = session.userId
     const selfFeed = source.kind === 'send_to_self' ? this.runtime.stateStore.selfFeed : undefined
-    let ticket: number | undefined
-    try { ticket = selfFeed?.reserve(this.config.environment, session.userId) } catch { /* Local storage can degrade independently of the remote read. */ }
-    try {
-      const page = await this.withSelfRoleSnapshots(await this.chat.readSource(sourceRef, options), session.userId)
-      if (selfFeed && ticket !== undefined) {
-        const current = await this.runtime.requireSession()
+    const maxAttempts = 4
+    if (selfFeed === undefined) {
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         options.signal?.throwIfAborted()
-        if (current.userId !== session.userId || current.refreshToken !== session.refreshToken) {
-          throw new ArkmePluginError('read-account-changed', '登录账号已变化，请重新读取', false, 409)
-        }
-        const currentLocks = this.privacy.knownLocks(session.userId)
-        if (page.items.some(item => currentLocks?.has(item.itemUid)) || !selfFeed.commit(this.config.environment, session.userId, ticket, options.cursor, page)) {
-          throw new ArkmePluginError('self-feed-read-stale', '快记或隐私状态已变化，请重新读取', true, 409)
+        const epochBefore = this.privacy?.currentEpoch?.(session.userId)
+        try {
+          const page = await this.withSelfRoleSnapshots(await this.chat.readSource(sourceRef, options), session.userId)
+          const current = await this.runtime.requireSession()
+          options.signal?.throwIfAborted()
+          if (current.userId !== session.userId || current.refreshToken !== session.refreshToken) {
+            throw new ArkmePluginError('read-account-changed', '登录账号已变化，请重新读取', false, 409)
+          }
+          const currentEpoch = this.privacy?.currentEpoch?.(session.userId)
+          const currentLocks = this.privacy?.knownLocks?.(session.userId)
+          const filterEpoch = page.selfPrivacyEpoch
+          const locksFresh = this.hasFreshSelfPrivacySnapshot(session.userId)
+          const staleFilterEpoch = filterEpoch !== undefined
+            && ((currentEpoch !== undefined && filterEpoch !== currentEpoch) || !locksFresh)
+          if (staleFilterEpoch || page.items.some(item => currentLocks?.has(item.itemUid))) {
+            throw new ArkmePluginError('self-feed-read-stale', '内容正在同步，请稍后重试', true, 409)
+          }
+          if (locksFresh) {
+            this.selfPrivacyUnverified?.delete(session.userId)
+            this.lastSelfPrivacyHardInvalidationEpoch?.delete(session.userId)
+          }
+          const verifiedEpoch = filterEpoch !== undefined
+            ? filterEpoch
+            : (locksFresh && epochBefore !== undefined && epochBefore === currentEpoch ? epochBefore : undefined)
+          return verifiedEpoch === undefined ? page : { ...page, selfPrivacyEpoch: verifiedEpoch }
+        } catch (error) {
+          if (error instanceof ArkmePluginError
+            && (error.code === 'self-feed-read-stale' || error.code === 'privacy-snapshot-changed')) {
+            options.signal?.throwIfAborted()
+            if (attempt + 1 < maxAttempts) continue
+          }
+          this.handlePersonalReadPrivacyError(session.userId, epochBefore, options.signal, error)
+          throw error
         }
       }
-      return page
-    } finally {
-      if (selfFeed && ticket !== undefined) {
-        try { selfFeed.release(this.config.environment, session.userId, ticket) } catch { /* Incomplete reservations are bounded and cannot publish. */ }
+      throw new ArkmePluginError('self-feed-read-stale', '内容正在同步，请稍后重试', true, 409)
+    }
+    const flightKey = `${this.config.environment}:${String(session.userId)}:${String(options.limit ?? '')}:${JSON.stringify(options.cursor ?? null)}:${options.deferBotProfiles === true ? '1' : '0'}`
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      options.signal?.throwIfAborted()
+      const epochBefore = this.privacy?.currentEpoch?.(session.userId)
+      try {
+        const flight = await this.selfFeedReadGroup().run(flightKey, async (innerSignal, isCurrent) => {
+          const readSeq = this.nextSelfFeedReadSeq(session.userId)
+          let ticket: number | undefined
+          try { ticket = selfFeed.reserve(this.config.environment, session.userId) } catch { /* Local storage can degrade independently of the remote read. */ }
+          try {
+            const page = await this.withSelfRoleSnapshots(
+              await this.chat.readSource(sourceRef, { ...options, signal: innerSignal }),
+              session.userId,
+            )
+            const current = await this.runtime.requireSession()
+            innerSignal.throwIfAborted()
+            if (current.userId !== session.userId || current.refreshToken !== session.refreshToken) {
+              throw new ArkmePluginError('read-account-changed', '登录账号已变化，请重新读取', false, 409)
+            }
+            const currentEpoch = this.privacy?.currentEpoch?.(session.userId)
+            const currentLocks = this.privacy.knownLocks(session.userId)
+            const filterEpoch = page.selfPrivacyEpoch
+            const locksFresh = this.hasFreshSelfPrivacySnapshot(session.userId)
+            const staleFilterEpoch = filterEpoch !== undefined
+              && ((currentEpoch !== undefined && filterEpoch !== currentEpoch) || !locksFresh)
+            const supersededByFirstPage = options.cursor === undefined
+              && readSeq < this.selfFirstPageCommittedSeq(session.userId)
+            const supersededByDegradedRange = this.hasNewerOverlappingDegradedSelfFeedRange(
+              session.userId,
+              readSeq,
+              options.cursor,
+              page,
+            )
+            if (!isCurrent() || staleFilterEpoch || supersededByFirstPage || supersededByDegradedRange
+              || page.items.some(item => currentLocks?.has(item.itemUid))) {
+              throw new ArkmePluginError('self-feed-read-stale', '内容正在同步，请稍后重试', true, 409)
+            }
+            const commitEpoch = filterEpoch
+              ?? (locksFresh && epochBefore !== undefined && epochBefore === currentEpoch ? epochBefore : undefined)
+            const projectionEpoch = commitEpoch ?? currentEpoch
+            if (ticket !== undefined) {
+              if (!selfFeed.commit(this.config.environment, session.userId, ticket, options.cursor, page)) {
+                throw new ArkmePluginError('self-feed-read-stale', '内容正在同步，请稍后重试', true, 409)
+              }
+            }
+            if (options.cursor === undefined) {
+              this.recordCommittedSelfFirstPageReadSeq(session.userId, readSeq)
+            }
+            if (ticket === undefined) {
+              this.recordDegradedSelfFeedRange(session.userId, readSeq, options.cursor, page)
+            }
+            if (options.cursor === undefined) {
+              if (page.items.length > 0) {
+                const newestItem = page.items.reduce((latest, item) => (
+                  item.sendAtMillis > latest.sendAtMillis ? item : latest
+                ))
+                this.syncHydratedSelfSidebarPreview(
+                  session.userId,
+                  page.source,
+                  newestItem,
+                  projectionEpoch,
+                  locksFresh,
+                )
+              } else {
+                this.clearEmptySelfSidebarPreview(
+                  session.userId,
+                  page.source,
+                  projectionEpoch,
+                  currentLocks,
+                )
+              }
+            }
+            return { page, ...(commitEpoch === undefined ? {} : { commitEpoch }) }
+          } finally {
+            if (ticket !== undefined) {
+              try { selfFeed.release(this.config.environment, session.userId, ticket) } catch { /* Incomplete reservations are bounded and cannot publish. */ }
+            }
+          }
+        }, options.signal)
+        if (flight.commitEpoch !== undefined
+          && (flight.commitEpoch !== this.privacy?.currentEpoch?.(session.userId)
+            || !this.hasFreshSelfPrivacySnapshot(session.userId))) {
+          throw new ArkmePluginError('self-feed-read-stale', '内容正在同步，请稍后重试', true, 409)
+        }
+        if (this.hasFreshSelfPrivacySnapshot(session.userId)) {
+          this.selfPrivacyUnverified?.delete(session.userId)
+          this.lastSelfPrivacyHardInvalidationEpoch?.delete(session.userId)
+        }
+        return flight.commitEpoch === undefined
+          ? flight.page
+          : { ...flight.page, selfPrivacyEpoch: flight.commitEpoch }
+      } catch (error) {
+        if (error instanceof ArkmePluginError
+          && (error.code === 'self-feed-read-stale' || error.code === 'privacy-snapshot-changed')) {
+          options.signal?.throwIfAborted()
+          if (attempt + 1 < maxAttempts) continue
+        }
+        this.handlePersonalReadPrivacyError(session.userId, epochBefore, options.signal, error)
+        throw error
       }
     }
+    throw new ArkmePluginError('self-feed-read-stale', '内容正在同步，请稍后重试', true, 409)
+  }
+
+  private selfFeedReads: SharedReadGroup<{ page: ArkmeTimelinePage; commitEpoch?: string }> | undefined
+  private selfFeedReadSeqs: Map<number, number> | undefined
+  private selfFirstPageCommittedSeqs: Map<number, number> | undefined
+  private selfDegradedCommittedRanges: Map<number, Array<{
+    readSeq: number
+    upper?: { sendAtMillis: number; itemUid: string }
+    lower?: { sendAtMillis: number; itemUid: string }
+  }>> | undefined
+  private selfSidebarGenerations: Map<number, number> | undefined
+  private sendToSelfWriteSeqs: Map<number, number> | undefined
+  private sendToSelfAuthority: Map<number, {
+    epoch: string | undefined
+    directoryEpoch: number | undefined
+    source: 'timeline' | 'directory'
+    activeAtMillis: number
+    latestPreview: string | undefined
+  }> | undefined
+  private lastSelfPrivacyHardInvalidationEpoch: Map<number, string> | undefined
+  private selfPrivacyUnverified: Set<number> | undefined
+  private lastAuthenticatedUserId: number | undefined
+  private lastHydratedSelfSidebarKey: Map<string, string> | undefined
+  private pendingHydratedSelfSidebarKey: Map<string, string> | undefined
+
+  private selfFeedReadGroup(): SharedReadGroup<{ page: ArkmeTimelinePage; commitEpoch?: string }> {
+    return this.selfFeedReads ??= new SharedReadGroup<{ page: ArkmeTimelinePage; commitEpoch?: string }>()
+  }
+
+  private nextSelfFeedReadSeq(userId: number): number {
+    const seqs = (this.selfFeedReadSeqs ??= new Map<number, number>())
+    const next = (seqs.get(userId) ?? 0) + 1
+    seqs.set(userId, next)
+    return next
+  }
+
+  private selfFirstPageCommittedSeq(userId: number): number {
+    return this.selfFirstPageCommittedSeqs?.get(userId) ?? 0
+  }
+
+  private recordCommittedSelfFirstPageReadSeq(userId: number, readSeq: number): void {
+    const committed = (this.selfFirstPageCommittedSeqs ??= new Map<number, number>())
+    if (readSeq > (committed.get(userId) ?? 0)) committed.set(userId, readSeq)
+  }
+
+  private advanceSelfFeedReadBarrier(userId: number): void {
+    const barrierSeq = this.nextSelfFeedReadSeq(userId)
+    this.recordCommittedSelfFirstPageReadSeq(userId, barrierSeq)
+    this.selfDegradedCommittedRanges?.delete(userId)
+  }
+
+  private selfFeedRangeBounds(
+    before: ArkmeTimelineCursor | undefined,
+    page: Pick<ArkmeTimelinePage, 'nextCursor' | 'hasMore'>,
+  ): { upper?: { sendAtMillis: number; itemUid: string }; lower?: { sendAtMillis: number; itemUid: string } } {
+    const upper = before?.sendAtMillis !== undefined && before.itemUid
+      ? { sendAtMillis: before.sendAtMillis, itemUid: before.itemUid }
+      : undefined
+    const end = page.nextCursor
+    const lower = page.hasMore && end?.itemUid && Number.isSafeInteger(end.sendAtMillis)
+      ? { sendAtMillis: end.sendAtMillis!, itemUid: end.itemUid }
+      : undefined
+    return { ...(upper === undefined ? {} : { upper }), ...(lower === undefined ? {} : { lower }) }
+  }
+
+  private compareSelfFeedBoundary(
+    left: { sendAtMillis: number; itemUid: string },
+    right: { sendAtMillis: number; itemUid: string },
+  ): number {
+    if (left.sendAtMillis !== right.sendAtMillis) return left.sendAtMillis < right.sendAtMillis ? -1 : 1
+    if (left.itemUid === right.itemUid) return 0
+    return left.itemUid < right.itemUid ? -1 : 1
+  }
+
+  private hasNewerOverlappingDegradedSelfFeedRange(
+    userId: number,
+    readSeq: number,
+    before: ArkmeTimelineCursor | undefined,
+    page: Pick<ArkmeTimelinePage, 'nextCursor' | 'hasMore'>,
+  ): boolean {
+    const ranges = this.selfDegradedCommittedRanges?.get(userId)
+    if (ranges === undefined || ranges.length === 0) return false
+    const { upper, lower } = this.selfFeedRangeBounds(before, page)
+    return ranges.some(entry => entry.readSeq > readSeq
+      && (upper === undefined || entry.lower === undefined || this.compareSelfFeedBoundary(entry.lower, upper) < 0)
+      && (lower === undefined || entry.upper === undefined || this.compareSelfFeedBoundary(entry.upper, lower) > 0))
+  }
+
+  private recordDegradedSelfFeedRange(
+    userId: number,
+    readSeq: number,
+    before: ArkmeTimelineCursor | undefined,
+    page: Pick<ArkmeTimelinePage, 'nextCursor' | 'hasMore'>,
+  ): void {
+    const byUser = (this.selfDegradedCommittedRanges ??= new Map())
+    const ranges = byUser.get(userId) ?? []
+    ranges.push({ readSeq, ...this.selfFeedRangeBounds(before, page) })
+    if (ranges.length > 128) ranges.splice(0, ranges.length - 128)
+    byUser.set(userId, ranges)
+  }
+
+  private selfSidebarHydrationGeneration(userId: number): number {
+    return this.selfSidebarGenerations?.get(userId) ?? 0
+  }
+
+  private bumpSelfSidebarHydrationGeneration(userId: number): number {
+    const generations = (this.selfSidebarGenerations ??= new Map<number, number>())
+    const next = (generations.get(userId) ?? 0) + 1
+    generations.set(userId, next)
+    return next
+  }
+
+  private sendToSelfWriteSeq(userId: number): number {
+    return this.sendToSelfWriteSeqs?.get(userId) ?? 0
+  }
+
+  private hasFreshSelfPrivacySnapshot(userId: number): boolean {
+    if (this.privacy?.hasFreshSnapshot) return this.privacy.hasFreshSnapshot(userId)
+    return this.privacy?.knownLocks?.(userId) !== undefined
+  }
+
+  private isSelfPrivacySnapshotUnavailable(userId: number): boolean {
+    if (this.privacy?.isSnapshotUnavailable) return this.privacy.isSnapshotUnavailable(userId)
+    return this.privacy?.knownLocks?.(userId) === undefined
+  }
+
+  private isSelfPrivacyUnverified(userId: number): boolean {
+    return (this.selfPrivacyUnverified?.has(userId) === true || this.privacy?.isSnapshotUnavailable?.(userId) === true)
+      && !this.hasFreshSelfPrivacySnapshot(userId)
+  }
+
+  private selfPrivacyStateForUser(userId: number): import('./types.js').ArkmeSelfPrivacyState | undefined {
+    const epoch = this.privacy?.currentEpoch?.(userId)
+    if (epoch === undefined) return undefined
+    const fresh = this.hasFreshSelfPrivacySnapshot(userId)
+    const unverified = this.isSelfPrivacyUnverified(userId)
+    return {
+      accountScope: `${this.config.environment}:${String(userId)}`,
+      epoch,
+      fresh,
+      unverified,
+    }
+  }
+
+  private currentSelfPrivacyState(userId?: number): import('./types.js').ArkmeSelfPrivacyState | undefined {
+    const effectiveUserId = userId ?? this.lastAuthenticatedUserId
+    if (effectiveUserId === undefined) return undefined
+    return this.selfPrivacyStateForUser(effectiveUserId)
+  }
+
+  private handlePersonalReadPrivacyError(
+    userId: number,
+    epochBefore: string | undefined,
+    signal: AbortSignal | undefined,
+    error: unknown,
+  ): void {
+    const isAbort = signal?.aborted === true
+      || (error instanceof DOMException && error.name === 'AbortError')
+      || (error instanceof Error && error.name === 'AbortError')
+    if (isAbort) return
+    const currentEpochAfterError = this.privacy?.currentEpoch?.(userId)
+    const privacyEpochChanged = currentEpochAfterError !== undefined
+      && epochBefore !== undefined && epochBefore !== currentEpochAfterError
+    const locksUnavailableAfterError = currentEpochAfterError !== undefined
+      && this.isSelfPrivacySnapshotUnavailable(userId)
+    if (privacyEpochChanged || locksUnavailableAfterError) {
+      this.handleSelfPrivacyChange(userId)
+    }
+  }
+
+  private bumpSendToSelfWriteSeq(userId: number): number {
+    const seqs = (this.sendToSelfWriteSeqs ??= new Map<number, number>())
+    const next = (seqs.get(userId) ?? 0) + 1
+    seqs.set(userId, next)
+    return next
+  }
+
+  private handleSelfPrivacyChange(userId: number): void {
+    this.sendToSelfAuthority?.delete(userId)
+    this.selfFeedReads?.invalidate(key => key.startsWith(`${this.config.environment}:${String(userId)}:`))
+    this.advanceSelfFeedReadBarrier(userId)
+    const snapshotFresh = this.hasFreshSelfPrivacySnapshot(userId)
+    if (!snapshotFresh) {
+      ;(this.selfPrivacyUnverified ??= new Set<number>()).add(userId)
+    }
+    const clearSeq = this.bumpSendToSelfWriteSeq(userId)
+    void this.directory?.clearSendToSelfPreview?.(
+      userId,
+      () => this.sendToSelfWriteSeq(userId) === clearSeq,
+    )?.catch?.(() => undefined)
+    const currentEpoch = this.privacy?.currentEpoch?.(userId)
+    const dedupeKey = currentEpoch === undefined ? undefined : `${currentEpoch}:${snapshotFresh ? 'fresh' : 'unverified'}`
+    const dedupe = (this.lastSelfPrivacyHardInvalidationEpoch ??= new Map<number, string>())
+    if (dedupeKey !== undefined && dedupe.get(userId) === dedupeKey) return
+    if (dedupeKey !== undefined) dedupe.set(userId, dedupeKey)
+    this.source?.invalidateSourceListCache?.(userId, 'send_to_self')
+    const accountScope = `${this.config.environment}:${String(userId)}`
+    const selfPrivacy = this.selfPrivacyStateForUser(userId)
+    if (this.realtime?.emitChatClientEvent && this.realtime?.nextChatClientRevision) {
+      const readSession = this.runtime?.sessionStore?.read
+      if (readSession) {
+        void readSession.call(this.runtime.sessionStore).then(session => {
+          if (session?.userId !== userId) return
+          this.realtime.emitChatClientEvent({
+            type: 'projection-invalidated',
+            projection: 'topic-directory',
+            revision: this.realtime.nextChatClientRevision(),
+            hard: true,
+            accountScope,
+            ...(selfPrivacy === undefined ? {} : { selfPrivacy }),
+          })
+        }).catch(() => undefined)
+      }
+    }
+  }
+
+  private clearEmptySelfSidebarPreview(
+    userId: number,
+    source: ArkmeSourceItem,
+    expectedPrivacyEpoch: string | undefined,
+    currentLocks: ReadonlySet<string> | undefined,
+  ): void {
+    const currentSendToSelf = this.directory?.currentSendToSelf?.(userId)
+    const currentPreview = currentSendToSelf?.latestPreview?.trim() ?? ''
+    if (currentPreview === ARKME_PROTECTED_MESSAGE_PREVIEW && (currentLocks?.size ?? 0) > 0) return
+    const accountKey = `${this.config.environment}:${String(userId)}`
+    const directoryEpoch = this.source instanceof SourceService
+      ? this.source.currentSelfDirectoryEpoch(userId)
+      : undefined
+    const hydrationGeneration = this.bumpSelfSidebarHydrationGeneration(userId)
+    const writeSeq = this.bumpSendToSelfWriteSeq(userId)
+    ;(this.sendToSelfAuthority ??= new Map()).set(userId, {
+      epoch: expectedPrivacyEpoch,
+      directoryEpoch,
+      source: 'timeline',
+      activeAtMillis: 0,
+      latestPreview: undefined,
+    })
+    this.lastHydratedSelfSidebarKey?.delete(accountKey)
+    this.pendingHydratedSelfSidebarKey?.delete(accountKey)
+    this.source?.invalidateSourceListCache?.(userId, 'send_to_self', { preservePrivacyEpoch: true })
+    if (currentSendToSelf === undefined || (currentPreview === '' && currentSendToSelf.activeAtMillis === 0)) return
+    const nextSendToSelf: ArkmeSourceItem = {
+      ...(currentSendToSelf ?? source),
+      activeAtMillis: 0,
+    }
+    delete nextSendToSelf.latestPreview
+    const hadFreshSnapshot = this.hasFreshSelfPrivacySnapshot(userId)
+    void this.directory?.rememberSpecial?.(
+      { sendToSelf: nextSendToSelf, ...(expectedPrivacyEpoch === undefined ? {} : { sendToSelfPrivacyEpoch: expectedPrivacyEpoch }) },
+      userId,
+      () => (expectedPrivacyEpoch === undefined
+        || (this.privacy?.currentEpoch?.(userId) === expectedPrivacyEpoch
+          && (!hadFreshSnapshot || this.hasFreshSelfPrivacySnapshot(userId))))
+        && this.selfSidebarHydrationGeneration(userId) === hydrationGeneration
+        && this.sendToSelfWriteSeq(userId) === writeSeq,
+    )?.catch?.(() => undefined)
+  }
+
+  private syncHydratedSelfSidebarPreview(
+    userId: number,
+    source: ArkmeSourceItem,
+    headItem: ArkmeTimelineItem,
+    expectedPrivacyEpoch: string | undefined,
+    hadFreshSnapshot: boolean,
+  ): void {
+    const hydratedPreview = arkmeTimelineConversationPreview(headItem, '').trim()
+    if (hydratedPreview === '' || hydratedPreview === '[附件]') return
+    const accountKey = `${this.config.environment}:${String(userId)}`
+    const dedupeKey = `${headItem.itemUid}:${String(headItem.recordVersion ?? headItem.version ?? 0)}:${hydratedPreview}`
+    const synced = (this.lastHydratedSelfSidebarKey ??= new Map<string, string>())
+    const pending = (this.pendingHydratedSelfSidebarKey ??= new Map<string, string>())
+    const currentSendToSelf = this.directory?.currentSendToSelf?.(userId)
+    const currentPreview = currentSendToSelf?.latestPreview?.trim() ?? ''
+    const protectedHead = currentSendToSelf !== undefined
+      && currentPreview === ARKME_PROTECTED_MESSAGE_PREVIEW
+      && (headItem.sendAtMillis < currentSendToSelf.activeAtMillis
+        || (headItem.sendAtMillis === currentSendToSelf.activeAtMillis
+          && (this.privacy?.knownLocks?.(userId)?.size ?? 0) > 0))
+    if (protectedHead) return
+    const directoryEpoch = this.source instanceof SourceService
+      ? this.source.currentSelfDirectoryEpoch(userId)
+      : undefined
+    // Always record confirmed timeline authority for the current (privacyEpoch, directoryEpoch),
+    // even when the directory already shows the exact same preview and timestamp.
+    ;(this.sendToSelfAuthority ??= new Map()).set(userId, {
+      epoch: expectedPrivacyEpoch,
+      directoryEpoch,
+      source: 'timeline',
+      activeAtMillis: headItem.sendAtMillis,
+      latestPreview: hydratedPreview,
+    })
+    const alreadyMatches = currentSendToSelf !== undefined
+      && currentSendToSelf.activeAtMillis === headItem.sendAtMillis
+      && currentPreview === hydratedPreview
+    if (alreadyMatches) {
+      this.bumpSelfSidebarHydrationGeneration(userId)
+      this.bumpSendToSelfWriteSeq(userId)
+      pending.delete(accountKey)
+      return
+    }
+    if (currentSendToSelf === undefined && synced.get(accountKey) === dedupeKey) {
+      this.bumpSelfSidebarHydrationGeneration(userId)
+      this.bumpSendToSelfWriteSeq(userId)
+      pending.delete(accountKey)
+      return
+    }
+    if (pending.get(accountKey) === dedupeKey) return
+    const hydrationGeneration = this.bumpSelfSidebarHydrationGeneration(userId)
+    const writeSeq = this.bumpSendToSelfWriteSeq(userId)
+    this.source?.invalidateSourceListCache?.(userId, 'send_to_self', { preservePrivacyEpoch: true })
+    const nextSendToSelf: ArkmeSourceItem = {
+      ...(currentSendToSelf ?? source),
+      latestPreview: hydratedPreview,
+      activeAtMillis: headItem.sendAtMillis,
+    }
+    const write = this.directory?.rememberSpecial?.(
+      { sendToSelf: nextSendToSelf, ...(expectedPrivacyEpoch === undefined ? {} : { sendToSelfPrivacyEpoch: expectedPrivacyEpoch }) },
+      userId,
+      () => (expectedPrivacyEpoch === undefined
+        || (this.privacy?.currentEpoch?.(userId) === expectedPrivacyEpoch
+          && (!hadFreshSnapshot || this.hasFreshSelfPrivacySnapshot(userId))))
+        && this.selfSidebarHydrationGeneration(userId) === hydrationGeneration
+        && this.sendToSelfWriteSeq(userId) === writeSeq,
+    )
+    if (write === undefined) {
+      synced.set(accountKey, dedupeKey)
+      return
+    }
+    pending.set(accountKey, dedupeKey)
+    void write
+      .then(applied => {
+        if (applied !== false && this.selfSidebarHydrationGeneration(userId) === hydrationGeneration) {
+          synced.set(accountKey, dedupeKey)
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (pending.get(accountKey) === dedupeKey) pending.delete(accountKey)
+      })
   }
   async readSourceAround(sourceRef: string, itemUid: string, recordOwnerUserId: RecordOwnerId, options: { beforeLimit?: number; afterLimit?: number; signal?: AbortSignal; deferBotProfiles?: boolean } = {}): Promise<ArkmeTimelineAroundPage> {
     const session = await this.runtime.requireSession()

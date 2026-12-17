@@ -7,7 +7,7 @@ import { arkmeAuthStore } from './auth-store.js'
 import { arkmeUi } from './ui-controller.js'
 import { arkmeAvatarImages } from './avatar-image-runtime.js'
 import { useArkmeRealtimeClientEvents } from './realtime-client-events.js'
-import { conversationAccountKey, conversationWindowBridge, type ConversationWindowTarget } from './conversation-window.js'
+import { conversationAccountKey, conversationWindowBridge, sanitizePersonalWindowSource, type ConversationWindowTarget } from './conversation-window.js'
 import { arkmeSourceIdentityKey } from './source-identity.js'
 import { tr, useArkmeLocale } from './locale.js'
 function ConversationContent({target}: {target: ConversationWindowTarget}) {
@@ -59,10 +59,12 @@ export function ArkmeConversationWindow() {
    // Install the scope and warm bytes before mounting any message/avatar subscribers.
    arkmeAvatarImages.activateScope(context.accountKey)
    if (seeded && bootstrap.content?.avatars) arkmeAvatarImages.restore?.(context.accountKey, bootstrap.content.avatars)
-   current = context
-   arkmeUi.selectSource(context.source)
-   document.title = `${context.source.displayName} · Arkme`
-   setTarget(seeded ? context : {accountKey: context.accountKey, sourceKey: context.sourceKey, source: context.source})
+   const safeSource = sanitizePersonalWindowSource(context.source)
+   const safeContext: ConversationWindowTarget = { ...context, source: safeSource }
+   current = safeContext
+   arkmeUi.selectSource(safeSource)
+   document.title = `${safeSource.displayName} · Arkme`
+   setTarget(seeded ? safeContext : {accountKey: context.accountKey, sourceKey: context.sourceKey, source: safeSource})
    // The first paint uses the trusted local seed. Refresh failure must not discard it.
    if (seeded) void refresh()
   })().catch(caught => { if (alive) setError(caught instanceof Error ? caught.message : '会话加载失败') })

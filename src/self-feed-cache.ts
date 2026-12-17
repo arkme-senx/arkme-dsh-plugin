@@ -192,6 +192,23 @@ export class SelfFeedCache {
     }
   }
 
+  /** Atomically add newly discovered locks and purge matching cached rows without removing existing persisted locks. */
+  addLocks(environment: string, user: number, locked: Iterable<string>): void {
+    const normalized = [...new Set([...locked].map(uid => uid.trim()).filter(Boolean))]
+    if (normalized.length === 0) return
+    const ids = JSON.stringify(normalized)
+    this.db.exec('SAVEPOINT add_self_feed_locks')
+    try {
+      this.db.prepare('INSERT OR IGNORE INTO self_feed_locks SELECT ?,?,value FROM json_each(?)').run(environment, user, ids)
+      this.db.prepare('DELETE FROM self_feed_rows WHERE environment=? AND user_id=? AND uid IN (SELECT value FROM json_each(?))')
+        .run(environment, user, ids)
+      this.db.exec('RELEASE add_self_feed_locks')
+    } catch (error) {
+      this.db.exec('ROLLBACK TO add_self_feed_locks; RELEASE add_self_feed_locks')
+      throw error
+    }
+  }
+
   lockedSubset(environment: string, user: number, ids: readonly string[]): Set<string> {
     return new Set(this.db.prepare('SELECT uid FROM self_feed_locks WHERE environment=? AND user_id=? AND uid IN (SELECT value FROM json_each(?))')
       .all(environment, user, JSON.stringify(ids)).map(row => String(row.uid)))

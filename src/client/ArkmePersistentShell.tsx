@@ -26,6 +26,9 @@ import { ArkmeSurface } from './ArkmeSidebar.js'
 import { ArkmeNavigation } from './ArkmeVirtualWorkspace.js'
 import type { ArkmeDshMessageSearchResult } from './ArkmeSearchSurface.js'
 import { ARKME_DEFAULT_SHARE_WEBSITE } from '../types.js'
+import { selfFeedAuthorityChanged } from '../self-feed-cursor.js'
+import { arkmeSelfPrivacyAuthority } from './self-privacy-authority.js'
+import { reconcileSelfPrivacyNetworkEpoch } from './self-privacy-coordinator.js'
 import { ContactDirectoryAddDialog } from './redesign/contacts/ContactDirectoryAddDialog.js'
 import { ContactDirectorySurface } from './redesign/contacts/ContactDirectorySurface.js'
 import { DirectoryDetailPane } from './redesign/contacts/DirectoryDetailPane.js'
@@ -262,7 +265,40 @@ function PersistentDirectoryPanel({ active, mode, children }: { active: boolean;
   </div>
 }
 
+const SEND_TO_SELF_RETRY_DELAYS_MS = [1_500, 4_000] as const
+
+function stripSendToSelfPreview(source: ArkmeSourceItem | undefined): ArkmeSourceItem | undefined {
+  if (source === undefined || !source.latestPreview) return source
+  const next: ArkmeSourceItem = { ...source }
+  delete next.latestPreview
+  return next
+}
+
 /** Arkme permanently owns the DSH sidebar seat. */
+export function selectPersistentSendToSelfSource(
+  localState: {
+    userId: number
+    source: ArkmeSourceItem
+    baselineProjected: ArkmeSourceItem | undefined
+    privacyRevision?: number
+  } | undefined,
+  projectedSendToSelf: ArkmeSourceItem | undefined,
+  authenticatedUserId: number | undefined,
+  currentPrivacyRevision?: number,
+  privacyUnverified?: boolean,
+): ArkmeSourceItem | undefined {
+  const chosen = localState === undefined || localState.userId !== authenticatedUserId
+    ? projectedSendToSelf
+    : projectedSendToSelf !== undefined && projectedSendToSelf !== localState.baselineProjected
+      ? projectedSendToSelf
+      : currentPrivacyRevision !== undefined
+        && localState.privacyRevision !== undefined
+        && localState.privacyRevision !== currentPrivacyRevision
+        ? stripSendToSelfPreview(localState.source)
+        : localState.source
+  return privacyUnverified === true ? stripSendToSelfPreview(chosen) : chosen
+}
+
 export function ArkmePersistentSidebar({
   collapsed, useSessions, renderSlot, closeDetails,
   searchDshMessages = async () => ({ items: [], hasMore: false }), openDshSession = () => undefined,
@@ -273,6 +309,9 @@ export function ArkmePersistentSidebar({
   const ui = useSyncExternalStore(arkmeUi.subscribe, arkmeUi.getViewSnapshot, arkmeUi.getViewSnapshot)
   const recordRevision = useSyncExternalStore(
     arkmeUi.subscribe, arkmeUi.getRecordRevision, arkmeUi.getRecordRevision,
+  )
+  const selfPrivacyRevision = useSyncExternalStore(
+    arkmeUi.subscribe, arkmeUi.getSelfPrivacyRevision, arkmeUi.getSelfPrivacyRevision,
   )
   const authState = useSyncExternalStore(arkmeAuthStore.subscribe, arkmeAuthStore.getSnapshot, arkmeAuthStore.getSnapshot)
   const harnessMode = ui.mode === 'harness'
@@ -297,7 +336,14 @@ export function ArkmePersistentSidebar({
   const [sendToSelfState, setSendToSelfState] = useState<{
     userId: number
     source: ArkmeSourceItem
+    baselineProjected: ArkmeSourceItem | undefined
+    privacyRevision: number
   }>()
+  const [sendToSelfRetry, setSendToSelfRetry] = useState<{
+    userId: number | undefined
+    recordRevision: number
+    attempt: number
+  }>({ userId: authenticatedUserId, recordRevision, attempt: 0 })
   const directoryVisible = !loginMode && ui.calendarOpen !== true
     && (ui.mode === 'source' || ui.mode === 'bot' || ui.mode === 'arko' || ui.mode === 'notifications' || ui.mode === 'team' || harnessMode || ui.mode === 'codex' || ui.mode === 'arko-home')
   const [preferredSidebarWidth, setPreferredSidebarWidth] = useState<number | undefined>(() => readPersistentSidebarWidth())
@@ -315,25 +361,112 @@ export function ArkmePersistentSidebar({
   const maxResizableWidth = resolvePersistentSidebarWidth(frameWidth, ARKME_PERSISTENT_SIDEBAR_MAX_WIDTH)
   const renderedDirectoryWidth = renderedSidebarWidth - ARKME_PERSISTENT_SIDEBAR_CHROME_WIDTH
   const compactDirectory = !contactsMode && renderedDirectoryWidth <= ARKME_PERSISTENT_DIRECTORY_COMPACT_WIDTH
+  const activeSendToSelfRetryAttempt = sendToSelfRetry.userId === authenticatedUserId
+    && sendToSelfRetry.recordRevision === recordRevision
+    ? sendToSelfRetry.attempt
+    : 0
   useEffect(() => {
     if (authenticatedUserId === undefined) {
       setSendToSelfState(undefined)
       return
     }
     const controller = new AbortController()
+    let retryTimer: number | undefined
+    const readPrivacyRevision = arkmeUi.getSelfPrivacyRevision()
+    const readPrivacyToken = arkmeSelfPrivacyAuthority.currentToken()
+    const readAccountKey = contactsAccountKey
+    // Immediately withdraw any pre-revocation local summary before awaiting the new read.
+    setSendToSelfState(previous => {
+      if (previous === undefined || previous.userId !== authenticatedUserId
+        || previous.privacyRevision === readPrivacyRevision || !previous.source.latestPreview) return previous
+      return {
+        ...previous,
+        source: stripSendToSelfPreview(previous.source)!,
+        privacyRevision: readPrivacyRevision,
+      }
+    })
+    const baselineProjected = arkmeChatDirectory.getSnapshot().projection?.sendToSelf
     void callArkme<ArkmeSourceList>('sources.list', {
       directory: 'send_to_self', limit: 100,
     }, controller.signal).then(page => {
       const source = page.items.find(item => item.kind === 'send_to_self')
-      if (source !== undefined && !controller.signal.aborted) {
-        setSendToSelfState({ userId: authenticatedUserId, source })
+      if (source === undefined || controller.signal.aborted
+        || arkmeUi.getSelfPrivacyRevision() !== readPrivacyRevision) return
+      let effectivePrivacyRevision = readPrivacyRevision
+      let effectiveBaselineProjected = baselineProjected
+      if (readAccountKey !== undefined) {
+        if (page.selfPrivacyEpoch !== undefined) {
+          const verification = reconcileSelfPrivacyNetworkEpoch(readAccountKey, page.selfPrivacyEpoch, {
+            expectedToken: readPrivacyToken,
+            userId: authenticatedUserId,
+            providerInstanceId: page.providerInstanceId,
+          })
+          if (!verification.accepted) {
+            setSendToSelfState(previous => {
+              if (previous === undefined || previous.userId !== authenticatedUserId || !previous.source.latestPreview) return previous
+              return { ...previous, source: stripSendToSelfPreview(previous.source)!, privacyRevision: arkmeUi.getSelfPrivacyRevision() }
+            })
+            if (SEND_TO_SELF_RETRY_DELAYS_MS[activeSendToSelfRetryAttempt] !== undefined) {
+              retryTimer = window.setTimeout(() => {
+                if (controller.signal.aborted) return
+                setSendToSelfRetry({
+                  userId: authenticatedUserId,
+                  recordRevision,
+                  attempt: activeSendToSelfRetryAttempt + 1,
+                })
+              }, 0)
+            }
+            return
+          }
+          if (verification.epochChanged) {
+            effectivePrivacyRevision = verification.privacyRevision
+            effectiveBaselineProjected = arkmeChatDirectory.getSnapshot().projection?.sendToSelf
+          }
+        } else if (arkmeSelfPrivacyAuthority.hasEstablishedEpoch(readAccountKey)
+          || arkmeSelfPrivacyAuthority.isUnverified(readAccountKey)) {
+          return
+        }
       }
-    }).catch(() => undefined)
-    return () => controller.abort()
-  }, [authenticatedUserId, recordRevision])
-  const sendToSelfSource = sendToSelfState !== undefined && sendToSelfState.userId === authenticatedUserId
-    ? sendToSelfState.source
-    : directorySnapshot.projection?.sendToSelf
+      setSendToSelfState({
+        userId: authenticatedUserId,
+        source,
+        baselineProjected: effectiveBaselineProjected,
+        privacyRevision: effectivePrivacyRevision,
+      })
+    }).catch(error => {
+      if (controller.signal.aborted) return
+      const code = (error as { body?: { code?: string }; code?: string } | undefined)?.body?.code
+        ?? (error as { code?: string } | undefined)?.code ?? ''
+      if (recordRevision > 0 || selfFeedAuthorityChanged(code)) {
+        setSendToSelfState(previous => {
+          if (previous === undefined || previous.userId !== authenticatedUserId || !previous.source.latestPreview) return previous
+          return { ...previous, source: stripSendToSelfPreview(previous.source)!, privacyRevision: readPrivacyRevision }
+        })
+      }
+      const nextDelayMs = SEND_TO_SELF_RETRY_DELAYS_MS[activeSendToSelfRetryAttempt]
+      if (nextDelayMs !== undefined) {
+        retryTimer = window.setTimeout(() => {
+          if (controller.signal.aborted) return
+          setSendToSelfRetry({
+            userId: authenticatedUserId,
+            recordRevision,
+            attempt: activeSendToSelfRetryAttempt + 1,
+          })
+        }, nextDelayMs)
+      }
+    })
+    return () => {
+      controller.abort()
+      if (retryTimer !== undefined) window.clearTimeout(retryTimer)
+    }
+  }, [authenticatedUserId, contactsAccountKey, recordRevision, selfPrivacyRevision, activeSendToSelfRetryAttempt])
+  const sendToSelfSource = selectPersistentSendToSelfSource(
+    sendToSelfState,
+    directorySnapshot.projection?.sendToSelf,
+    authenticatedUserId,
+    selfPrivacyRevision,
+    arkmeSelfPrivacyAuthority.isUnverified(contactsAccountKey),
+  )
   const searchDsh = useCallback(async (query: string, signal: AbortSignal): Promise<ArkmeDshMessageSearchResult> => {
     const result = await searchDshMessages(query, signal)
     return {

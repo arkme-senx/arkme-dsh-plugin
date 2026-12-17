@@ -3,7 +3,7 @@ import { PRIVATE_GROUP_MAX_PEOPLE, type PrivateGroupRequest, type PrivateGroupSe
 import { commonGroupChanges } from './common-group-service.js'
 import type { ContactDirectoryService } from './contact-directory-service.js'
 import type { GroupService } from './group-service.js'
-import type { SourceService } from './source-service.js'
+import { canPreserveChatPrivacyEpoch, type SourceService } from './source-service.js'
 import { ArkmePluginError, objectValue, stringValue, type ServiceRuntime } from './service.js'
 
 type Context = { session: ArkmeSessionCredentials; scope: string; peerId: number; peerName: string; avatarRef?: string }
@@ -135,11 +135,17 @@ export class PrivateGroupCreateService {
     }
     if (matches.length > 0 && !input.allowDuplicate && !ownRequestAlreadyExists) return { status: 'matches', matches }
     await this.session(input.accountScope); signal?.throwIfAborted()
+    const previousCached = this.source.cachedChatSource?.(ctx.session.userId, input.clientMutationId)
     const source = await this.groups.createGroup(input.title, input.clientMutationId, {
       accountScope: input.accountScope, isPublic: input.isPublic, memberUserIds: ids.filter(id => id !== ctx.session.userId), ...(signal ? { signal } : {}),
     })
     await this.session(input.accountScope); signal?.throwIfAborted()
-    this.source.invalidateSourceListCache(ctx.session.userId, 'root')
+    const preservePrivacyEpoch = canPreserveChatPrivacyEpoch(source, previousCached, { allowNewUnlocked: true })
+    if (preservePrivacyEpoch) {
+      this.source.invalidateSourceListCache(ctx.session.userId, 'root', { preservePrivacyEpoch: true })
+    } else {
+      this.source.invalidateSourceListCache(ctx.session.userId, 'root')
+    }
     return { status: 'created', source }
   }
 }

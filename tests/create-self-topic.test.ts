@@ -34,13 +34,19 @@ function directory(items?: ArkmeSourceItem[]) {
   caches.push(cache)
   return { cache, read }
 }
+async function warmDirectory(items: ArkmeSourceItem[]) {
+  const { cache, read } = directory(items)
+  await cache.ensure()
+  read.mockClear()
+  return { cache, read }
+}
 beforeEach(() => { vi.mocked(callArkme).mockReset() })
 afterEach(() => { for (const cache of caches.splice(0)) cache.dispose() })
 
 describe('creating a self topic without reloading the directory', () => {
   it.each([false, true])('keeps a late child hidden while its parent archive is pending (partial=%s)', async partial => {
     const parent = topic('parent'), child = topic('child', 0, 'parent')
-    const { cache, read } = directory([parent])
+    const { cache, read } = await warmDirectory([parent])
     const creation = deferred<{ source: ArkmeSourceItem; warning?: string }>()
     const background = deferred<ArkmeSourceList>()
     read.mockReturnValue(background.promise)
@@ -62,7 +68,7 @@ describe('creating a self topic without reloading the directory', () => {
   })
 
   it('does not block a warm creation on an older read and reconciles its stale result afterward', async () => {
-    const { cache, read } = directory([topic('old', 1024)])
+    const { cache, read } = await warmDirectory([topic('old', 1024)])
     const old = deferred<ArkmeSourceList>()
     read.mockReturnValueOnce(old.promise).mockResolvedValue({ items: [...roots, topic('old', 2048), topic('new', 1024)], hasMore: false })
     const pending = cache.ensure(true)
@@ -82,7 +88,7 @@ describe('creating a self topic without reloading the directory', () => {
     const oldSecond = topic('A manually second', 2048, parent)
     const created = topic('new', 0, parent)
     const parentSources = parent ? [topic(parent)] : []
-    const { cache, read } = directory([...parentSources, oldSecond, oldFirst])
+    const { cache, read } = await warmDirectory([...parentSources, oldSecond, oldFirst])
     const background = deferred<ArkmeSourceList>()
     read.mockImplementation(() => background.promise)
     vi.mocked(callArkme).mockResolvedValueOnce({ source: created })
@@ -116,7 +122,7 @@ describe('creating a self topic without reloading the directory', () => {
 
   it('keeps consecutive creations first with one background read per completed mutation', async () => {
     let items = [topic('Z old', 1024), topic('A old', 2048)]
-    const { cache, read } = directory(items)
+    const { cache, read } = await warmDirectory(items)
     read.mockImplementation(async () => ({ items: [...roots, ...structuredClone(items)], hasMore: false }))
     vi.mocked(callArkme).mockImplementation(async (op, params) => {
       if (op === 'topic.create') {
@@ -134,14 +140,14 @@ describe('creating a self topic without reloading the directory', () => {
   })
 
   it('ignores system topics as ordering anchors and supports empty siblings', async () => {
-    const { cache } = directory([{ ...topic('system'), topicKind: 3 }])
+    const { cache } = await warmDirectory([{ ...topic('system'), topicKind: 3 }])
     vi.mocked(callArkme).mockResolvedValueOnce({ source: topic('new') }).mockResolvedValueOnce({ sourceRef: 'new', siblingOrder: 1024 })
     expect((await createSelfTopic({ title: 'new' }, cache)).warning).toBeUndefined()
     expect(callArkme).toHaveBeenLastCalledWith('topic.hierarchy.move', { sourceRef: 'new' }, expect.any(AbortSignal))
   })
 
   it('retains the new row when background reconciliation fails without repeating the write', async () => {
-    const { cache, read } = directory([topic('old', 1024)])
+    const { cache, read } = await warmDirectory([topic('old', 1024)])
     read.mockRejectedValue(Error('offline'))
     vi.mocked(callArkme).mockResolvedValueOnce({ source: topic('new') }).mockResolvedValueOnce({ sourceRef: 'new', siblingOrder: 1024 })
     expect((await createSelfTopic({ title: 'new' }, cache)).warning).toBeUndefined()
@@ -152,7 +158,7 @@ describe('creating a self topic without reloading the directory', () => {
   })
 
   it('reports partial creation or failed ordering without offering a blind create retry', async () => {
-    const { cache } = directory([])
+    const { cache } = await warmDirectory([])
     vi.mocked(callArkme).mockResolvedValueOnce({ source: topic('new'), warning: '子主题创建未完成' })
     expect((await createSelfTopic({ title: 'new' }, cache)).warning).toBe('子主题创建未完成')
     expect(callArkme).toHaveBeenCalledOnce()
@@ -167,13 +173,13 @@ describe('creating a self topic without reloading the directory', () => {
     read.mockResolvedValue({ items: roots, hasMore: true })
     await expect(createSelfTopic({ title: 'new' }, cache)).rejects.toThrow('主题加载未完成')
     expect(callArkme).not.toHaveBeenCalled()
-    const ready = directory([])
+    const ready = await warmDirectory([])
     await expect(createSelfTopic({ title: 'new', parentSourceRef: 'gone' }, ready.cache)).rejects.toThrow('父主题已变化')
     expect(callArkme).not.toHaveBeenCalled()
   })
 
   it('cancels on account disposal and cannot repopulate the old account after late creation', async () => {
-    const { cache, read } = directory([])
+    const { cache, read } = await warmDirectory([])
     const created = deferred<{ source: ArkmeSourceItem }>()
     vi.mocked(callArkme).mockReturnValue(created.promise)
     const pending = createSelfTopic({ title: 'new' }, cache)

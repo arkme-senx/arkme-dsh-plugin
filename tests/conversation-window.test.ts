@@ -280,3 +280,105 @@ it('does not apply or migrate a delayed snapshot after its account connection is
  const stop=await connecting
  expect(store.get(key).text).toBe('new account content');expect(publish).not.toHaveBeenCalled();stop()
 })
+
+it('strips personal extensionTarget from native draft bridge publish, never exposes legacy native disk plaintext on cold start, never clobbers a sibling window edit, and preserves local personal extensionTarget across withConversationSend', async () => {
+ const { arkmeAuthStore } = await import('../src/client/auth-store.js')
+ const { arkmeSelfPrivacyAuthority } = await import('../src/client/self-privacy-authority.js')
+ const { arkmeComposerDraftStore, arkmeSourceComposerDraftKey } = await import('../src/client/composer-draft-store.js')
+ const { withConversationSend, flushConversationDrafts } = await import('../src/client/conversation-window-sync.js')
+ arkmeSelfPrivacyAuthority.reset()
+ arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'prod', userId: 7 })
+ const selfKey = arkmeSourceComposerDraftKey(7, { kind: 'send_to_self', sourceRef: 'self-ref', sourceKey: 'send_to_self:all' })!
+ const legacyParent = {
+  itemUid: 'locked-rec-1', messageActionRef: 'opaque-self-action', senderName: '我', isMe: true,
+  sendAtMillis: 1000, title: '', textContent: '原生磁盘锁前私密父正文', status: 1,
+ }
+ const persisted = new Map<string, any>([
+  [selfKey, {
+   kind: 'draft',
+   key: selfKey,
+   revision: 1,
+   value: {
+    text: '旧磁盘正文',
+    attachments: [],
+    mentions: [],
+    emojis: [],
+    extensionTarget: { item: legacyParent, privacyEpoch: '0:0:0' },
+    fileSendIdentity: {
+     recordUid: '00000000-0000-4000-8000-000000000011',
+     relationUid: '00000000-0000-4000-8000-000000000012',
+     fingerprint: JSON.stringify(['source-message-extension', selfKey, 'locked-rec-1', { text: '锁前引用密文' }, null]),
+    },
+   },
+  }],
+ ])
+ const publishedEvents: any[] = []
+ const listeners = new Set<(event: any) => void>()
+ let snapshotResolve!: (events: any[]) => void
+ const snapshotPromise = new Promise<any[]>(resolve => { snapshotResolve = resolve })
+ const bridge: any = {
+  version: 1,
+  draftPersistence: 1,
+  snapshot: async () => await snapshotPromise,
+  onEvent: (fn: (event: any) => void) => { listeners.add(fn); return () => listeners.delete(fn) },
+  publish: async (event: any) => {
+   publishedEvents.push(structuredClone(event))
+   if (event.kind === 'draft') {
+    if (event.value === null) persisted.delete(event.key)
+    else persisted.set(event.key, { ...event, revision: (persisted.get(event.key)?.revision ?? 0) + 1 })
+   }
+   return true
+  },
+  acquire: async () => true,
+  consumed: async () => {},
+  release: async () => {},
+ }
+ const coldStore = new ArkmeComposerDraftStore()
+ const connecting = connectConversationDrafts(bridge, coldStore, 7, 'prod:7')
+ const legacySnapshot = [...persisted.values()]
+ // Sibling Window B saves a newer clean edit on the broker BEFORE Window A finishes booting!
+ persisted.set(selfKey, {
+  kind: 'draft',
+  key: selfKey,
+  revision: 2,
+  value: { text: '窗口B较新正文', attachments: [], mentions: [], emojis: [] },
+ })
+ snapshotResolve(legacySnapshot)
+ const stop = await connecting
+ try {
+  // 1) Cold start MUST NEVER expose legacy native disk extensionTarget (even when authority has no epoch yet),
+  //    AND MUST NOT issue a blind unguarded overwrite that clobbers sibling Window B's newer edit on the broker!
+  expect(coldStore.get(selfKey).extensionTarget).toBeUndefined()
+  expect(coldStore.get(selfKey).fileSendIdentity).toBeUndefined()
+  await flushConversationDrafts()
+  expect(publishedEvents).toHaveLength(0)
+  expect(persisted.get(selfKey)?.value?.text).toBe('窗口B较新正文')
+
+  // 2) Setting a new local personal extensionTarget + editing text MUST NEVER publish extensionTarget to native bridge!
+  publishedEvents.length = 0
+  coldStore.setExtensionTarget(selfKey, { ...legacyParent, itemUid: 'new-self-rec', textContent: '新私密快记正文' })
+  coldStore.setText(selfKey, '继续编辑正文')
+  await flushConversationDrafts()
+  expect(coldStore.get(selfKey).extensionTarget?.item.textContent).toBe('新私密快记正文')
+  expect(JSON.stringify(publishedEvents)).not.toContain('新私密快记正文')
+  expect(JSON.stringify(persisted.get(selfKey))).not.toContain('新私密快记正文')
+  expect(persisted.get(selfKey)?.value?.text).toBe('继续编辑正文')
+
+  // 3) withConversationSend hydrates broker snapshot (without extensionTarget) -> MUST preserve valid local extensionTarget!
+  bridge.snapshot = async () => [...persisted.values()]
+  arkmeComposerDraftStore.clearAccount(7)
+  arkmeComposerDraftStore.setExtensionTarget(selfKey, { ...legacyParent, itemUid: 'send-rec', textContent: '单窗待发延展正文' })
+  arkmeComposerDraftStore.setText(selfKey, '继续编辑正文')
+  vi.stubGlobal('arkmeConversation', bridge)
+  let observedExtensionInsideSend: string | undefined
+  await withConversationSend(selfKey, async consumed => {
+   observedExtensionInsideSend = arkmeComposerDraftStore.get(selfKey).extensionTarget?.item.textContent
+   await consumed()
+  })
+  expect(observedExtensionInsideSend).toBe('单窗待发延展正文')
+ } finally {
+  stop()
+  arkmeComposerDraftStore.clearAccount(7)
+  arkmeSelfPrivacyAuthority.reset()
+ }
+})

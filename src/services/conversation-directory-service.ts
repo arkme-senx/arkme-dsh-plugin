@@ -469,7 +469,7 @@ export class ConversationDirectoryService {
   private cachedBotKeys = new Map<string, string>()
   private botPinnedKeys = new Set<string>()
   private deletedBotRefs = new Set<string>()
-  private special: Pick<NonNullable<ArkmeSourceList['projection']>, 'sendToSelf' | 'arkoProfile' | 'arkoPreview'> = {}
+  private special: Pick<NonNullable<ArkmeSourceList['projection']>, 'sendToSelf' | 'sendToSelfPrivacyEpoch' | 'arkoProfile' | 'arkoPreview'> = {}
   private phase: NonNullable<ArkmeSourceList['projection']>['phase'] = 'cached'
   private error: string | undefined
   private restore: Promise<void> | undefined
@@ -603,7 +603,16 @@ export class ConversationDirectoryService {
         }
         this.botPinnedKeys = new Set(cached.projection?.botPinnedKeys ?? [])
         this.deletedBotRefs = new Set(cached.projection?.removedBotRefs ?? [])
-        this.special = { ...(cached.projection?.sendToSelf === undefined ? {} : { sendToSelf: cached.projection.sendToSelf }),
+        // Cold start restores only personal entry metadata from disk; unverified disk latestPreview
+        // and process-local sendToSelfPrivacyEpoch must never surface until the current Host verifies privacy.
+        const restoredSendToSelf = cached.projection?.sendToSelf === undefined
+          ? undefined
+          : (() => {
+            const copy: ArkmeSourceItem = { ...cached.projection.sendToSelf }
+            delete copy.latestPreview
+            return copy
+          })()
+        this.special = { ...(restoredSendToSelf === undefined ? {} : { sendToSelf: restoredSendToSelf }),
           ...(cached.projection?.arkoProfile === undefined ? {} : { arkoProfile: cached.projection.arkoProfile }),
           ...(cached.projection?.arkoPreview === undefined ? {} : { arkoPreview: cached.projection.arkoPreview }) }
         this.revision = Math.max(this.revision, cached.projection?.revision ?? 0)
@@ -840,7 +849,7 @@ export class ConversationDirectoryService {
       const degraded = visibilityFailed || absentVerificationFailed
       this.phase = degraded ? 'failed' : 'complete'
       if (degraded) this.recoveryScan = true
-      else this.source.invalidateSourceListCache?.(userId, 'root')
+      else this.source.invalidateSourceListCache?.(userId, 'root', { preservePrivacyEpoch: true })
       if (!this.recoveryScan && this.pendingChanges.size === 0) {
         this.refreshError = undefined
         this.refreshRetries = 0
@@ -1490,14 +1499,49 @@ export class ConversationDirectoryService {
     }
   }
 
-  async rememberSpecial(patch: typeof this.special, expectedUserId?: number): Promise<void> {
+  currentSendToSelf(expectedUserId?: number): ArkmeSourceItem | undefined {
+    if (expectedUserId !== undefined && this.userId !== expectedUserId) return undefined
+    return this.special.sendToSelf
+  }
+
+  async clearSendToSelfPreview(
+    expectedUserId?: number,
+    shouldClear?: () => boolean,
+  ): Promise<boolean> {
     await this.activate()
-    if (expectedUserId !== undefined && this.userId !== expectedUserId) return
-    if (patch.arkoPreview !== undefined && this.special.arkoPreview !== undefined && patch.arkoPreview.createdAtMillis < this.special.arkoPreview.createdAtMillis) delete patch.arkoPreview
-    const next = { ...this.special, ...patch }
-    if (JSON.stringify(next) === JSON.stringify(this.special)) return
+    if (expectedUserId !== undefined && this.userId !== expectedUserId) return false
+    if (shouldClear !== undefined && !shouldClear()) return false
+    const current = this.special.sendToSelf
+    if (current === undefined || current.latestPreview === undefined || current.latestPreview === '') return false
+    const nextSendToSelf: ArkmeSourceItem = { ...current }
+    delete nextSendToSelf.latestPreview
+    const nextSpecial = { ...this.special, sendToSelf: nextSendToSelf }
+    delete nextSpecial.sendToSelfPrivacyEpoch
+    this.special = nextSpecial
+    this.publish([])
+    return true
+  }
+
+  async rememberSpecial(
+    patch: typeof this.special,
+    expectedUserId?: number,
+    shouldApply?: () => boolean,
+  ): Promise<boolean> {
+    await this.activate()
+    if (expectedUserId !== undefined && this.userId !== expectedUserId) return false
+    if (shouldApply !== undefined && !shouldApply()) return false
+    const nextPatch = { ...patch }
+    if (nextPatch.arkoPreview !== undefined && this.special.arkoPreview !== undefined
+      && nextPatch.arkoPreview.createdAtMillis < this.special.arkoPreview.createdAtMillis) {
+      delete nextPatch.arkoPreview
+    }
+    const next = { ...this.special, ...nextPatch }
+    if (JSON.stringify(next) === JSON.stringify(this.special)) {
+      return Object.keys(nextPatch).length > 0
+    }
     this.special = next
     this.publish([])
+    return true
   }
 
   async confirmVisibility(entryKind: 'source' | 'bot', entryRef: string, hidden: boolean, expectedUserId?: number): Promise<void> {

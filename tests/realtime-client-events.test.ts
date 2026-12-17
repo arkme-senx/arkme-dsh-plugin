@@ -12,6 +12,7 @@ import * as providerInstance from '../src/client/provider-instance-runtime.js'
 import { arkmeAuthStore } from '../src/client/auth-store.js'
 import { selfTopicDirectory, resetSelfTopicDirectories } from '../src/client/self-topic-directory-cache.js'
 import { arkmeChatDirectory, arkmeChatTimelineDelta, arkmeInterwovenInvalidation } from '../src/client/chat-directory-store.js'
+import { arkmeSelfPrivacyAuthority } from '../src/client/self-privacy-authority.js'
 import { arkmeMessageReadReceipts } from '../src/client/message-read-receipt-store.js'
 import { arkmeConversationMembers } from '../src/client/conversation-members-store.js'
 import { arkmeMemberEvents } from '../src/client/member-event-cache.js'
@@ -111,12 +112,14 @@ const delta: Extract<ArkmeChatClientEvent, { type: 'sessions-delta' }> = {
 }
 
 beforeEach(() => {
+  arkmeSelfPrivacyAuthority.reset()
   arkmeChatDirectory.activateAccount(undefined)
   // These routing tests supply only sources.list responses; instance transport is independent.
   vi.spyOn(providerInstance, 'reconcileArkmeProviderInstance').mockResolvedValue(false)
 })
 
 afterEach(() => {
+  arkmeSelfPrivacyAuthority.reset()
   arkmeMemberEvents.activateAccount(undefined)
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
@@ -246,12 +249,27 @@ it('revalidates archive membership without clearing directory rows or refreshing
   await act(async () => { renderer = create(createElement(Harness)) })
   const contentRevision = arkmeUi.getRecordRevision()
   const directoryRevision = arkmeUi.getTopicDirectoryRevision()
+  const selfPrivacyRevision = arkmeUi.getSelfPrivacyRevision()
   await act(async () => { socket.onmessage?.({data: JSON.stringify({type: 'projection-invalidated', projection: 'topic-directory', revision: 1})} as MessageEvent<string>) })
   expect(directory).toHaveBeenCalledExactlyOnceWith()
   expect(arkmeUi.getTopicDirectoryRevision()).toBe(directoryRevision + 1)
   expect(arkmeUi.getRecordRevision()).toBe(contentRevision)
+  expect(arkmeUi.getSelfPrivacyRevision()).toBe(selfPrivacyRevision)
   expect(interwoven).not.toHaveBeenCalled()
   expect(calendar).not.toHaveBeenCalled()
+  await act(async () => {
+    socket.onmessage?.({data: JSON.stringify({type: 'projection-invalidated', projection: 'topic-directory', revision: 2, hard: true, accountScope: 'test:99'})} as MessageEvent<string>)
+  })
+  expect(directory).toHaveBeenCalledTimes(1)
+  expect(arkmeUi.getSelfPrivacyRevision()).toBe(selfPrivacyRevision)
+  await act(async () => {
+    socket.onmessage?.({data: JSON.stringify({type: 'projection-invalidated', projection: 'topic-directory', revision: 3, hard: true, accountScope: 'test:42'})} as MessageEvent<string>)
+  })
+  expect(directory).toHaveBeenNthCalledWith(2, true, 42)
+  expect(arkmeUi.getTopicDirectoryRevision()).toBe(directoryRevision + 2)
+  expect(arkmeUi.getRecordRevision()).toBe(contentRevision)
+  expect(arkmeUi.getSelfPrivacyRevision()).toBe(selfPrivacyRevision + 1)
+  expect(calendar).toHaveBeenCalledWith({ hard: true })
   await act(async () => { renderer.unmount() })
 })
 
@@ -926,6 +944,118 @@ it('retains Team notices across auth refresh and closes them only when the accou
     expect(close).toHaveBeenCalledOnce()
   } finally {
     await act(async () => renderer?.unmount())
+    arkmeAuthStore.setAuth({ status: 'logged-out', environment: 'test' })
+  }
+})
+
+it('rejects a delayed retired-Host first reconcile baseline and publishes withdrawal when a new-Host first reconcile arrives after local baseline reset', async () => {
+  const { arkmeComposerDraftStore, arkmeSourceComposerDraftKey } = await import('../src/client/composer-draft-store.js')
+  const { arkmeSelfPrivacyAuthority } = await import('../src/client/self-privacy-authority.js')
+  const { resetSelfPrivacyForProviderInstanceChange } = await import('../src/client/self-privacy-coordinator.js')
+  let socket!: FakeWebSocket
+  class FakeWebSocket {
+    onopen: (() => void) | null = null
+    onmessage: ((event: MessageEvent<string>) => void) | null = null
+    constructor() { socket = this }
+    close() {}
+  }
+  vi.stubGlobal('WebSocket', FakeWebSocket)
+  vi.spyOn(arkmeAuthStore, 'refresh').mockResolvedValue({ status: 'authenticated', userId: 42, environment: 'test' })
+  vi.spyOn(clientApi, 'callArkme').mockResolvedValue({ items: [], hasMore: false })
+
+  const auth: ArkmeAuthSnapshot = { status: 'authenticated', userId: 42, environment: 'test' }
+  arkmeSelfPrivacyAuthority.reset()
+  arkmeComposerDraftStore.clearAccount(42)
+  arkmeAuthStore.setAuth(auth)
+  arkmeChatDirectory.activateAccount('test:42')
+
+  function Harness({ revision }: { revision: number }) {
+    useArkmeRealtimeClientEvents(auth, revision, false)
+    return null
+  }
+  let renderer!: ReactTestRenderer
+  const selfKey = arkmeSourceComposerDraftKey(42, { kind: 'send_to_self', sourceRef: 'self-ref', sourceKey: 'send_to_self:all' })!
+  try {
+    // Scenario 1: Global authority already switched host-old -> host-new (retiring host-old).
+    // Newly mounted realtime hook (local providerInstanceId === undefined) receives a delayed host-old reconcile first,
+    // then a valid host-new reconcile + directory-update. It MUST drop host-old and accept host-new!
+    arkmeSelfPrivacyAuthority.observeProviderInstance('host-old')
+    resetSelfPrivacyForProviderInstanceChange('host-new')
+    expect(arkmeSelfPrivacyAuthority.isRetiredProviderInstance('host-old')).toBe(true)
+
+    await act(async () => { renderer = create(createElement(Harness, { revision: 1 })) })
+    await act(async () => {
+      socket.onmessage?.({
+        data: JSON.stringify({
+          type: 'reconcile',
+          revision: 1,
+          providerInstanceId: 'host-old',
+          selfPrivacy: { accountScope: 'test:42', epoch: '0:0:0', fresh: true, unverified: false },
+        }),
+      } as MessageEvent<string>)
+      socket.onmessage?.({
+        data: JSON.stringify({
+          type: 'reconcile',
+          revision: 1,
+          providerInstanceId: 'host-new',
+          selfPrivacy: { accountScope: 'test:42', epoch: '0:0:1', fresh: true, unverified: false },
+        }),
+      } as MessageEvent<string>)
+      socket.onmessage?.({
+        data: JSON.stringify({
+          type: 'directory-update',
+          revision: 2,
+          providerInstanceId: 'host-new',
+          page: {
+            directory: 'root',
+            items: [],
+            hasMore: false,
+            projection: {
+              phase: 'complete', revision: 1, cachedAtMillis: 1, pendingChanges: false, bots: [], visibility: [],
+              sendToSelf: { kind: 'send_to_self', sourceRef: 'self-ref', displayName: '发给自己', activeAtMillis: 100, unreadCount: 0, latestPreview: '新实例公开摘要' },
+              sendToSelfPrivacyEpoch: '0:0:1',
+            },
+          },
+        }),
+      } as MessageEvent<string>)
+      await Promise.resolve()
+    })
+    expect(arkmeChatDirectory.getSnapshot().projection?.sendToSelf?.latestPreview).toBe('新实例公开摘要')
+    expect(arkmeSelfPrivacyAuthority.currentProviderInstanceId()).toBe('host-new')
+
+    // Scenario 2: Effect rebuilds (revision changes -> local providerInstanceId resets to undefined) while global authority
+    // is still on host-new and a personal extensionTarget is open. First reconcile arrives from host-third ->
+    // MUST switch authority AND publish unified privacy withdrawal so the personal extensionTarget is revoked!
+    arkmeComposerDraftStore.setExtensionTarget(selfKey, {
+      itemUid: 'rec-open-before-restart',
+      messageActionRef: 'opaque-self',
+      senderName: '我',
+      isMe: true,
+      sendAtMillis: 1000,
+      title: '',
+      textContent: '重启前已打开的个人延展正文',
+      status: 1,
+    })
+    expect(arkmeComposerDraftStore.get(selfKey).extensionTarget?.item.textContent).toBe('重启前已打开的个人延展正文')
+
+    await act(async () => { renderer.update(createElement(Harness, { revision: 2 })) })
+    await act(async () => {
+      socket.onmessage?.({
+        data: JSON.stringify({
+          type: 'reconcile',
+          revision: 1,
+          providerInstanceId: 'host-third',
+          selfPrivacy: { accountScope: 'test:42', epoch: '0:0:0', fresh: true, unverified: false },
+        }),
+      } as MessageEvent<string>)
+      await Promise.resolve()
+    })
+    expect(arkmeSelfPrivacyAuthority.currentProviderInstanceId()).toBe('host-third')
+    expect(arkmeComposerDraftStore.get(selfKey).extensionTarget).toBeUndefined()
+  } finally {
+    await act(async () => renderer?.unmount())
+    arkmeComposerDraftStore.clearAccount(42)
+    arkmeSelfPrivacyAuthority.reset()
     arkmeAuthStore.setAuth({ status: 'logged-out', environment: 'test' })
   }
 })

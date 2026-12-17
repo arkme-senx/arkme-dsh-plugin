@@ -6,13 +6,13 @@ import type { ArkmeClientAccountScope } from './chat-directory-store.js'
 import { reconcileNavigationProviderInstance } from './navigation-cache.js'
 import { resetRecordingSpeakerCaches } from './recordings/recording-speaker-options-store.js'
 import { privateChatActions } from './private-chat-actions-store.js'
-import { invalidateSelfTopicDirectories } from './self-topic-directory-cache.js'
+import { resetSelfPrivacyForProviderInstanceChange } from './self-privacy-coordinator.js'
 import { teamOutboundContacts } from './team-outbound-contacts.js'
 import { openedTeamConversations } from './team-opened-conversations.js'
 
 interface ArkmeProviderInstanceGuardOptions {
   loadInstance(): Promise<string>
-  onInvalidate(): void
+  onInvalidate(instanceId: string): void
   storage?: Storage
 }
 
@@ -41,7 +41,7 @@ export function createArkmeProviderInstanceGuard(options: ArkmeProviderInstanceG
       observedInstanceId = instanceId
       const changed = liveInstanceChanged || persistedInstanceChanged
       homeTourDiagnostic('provider-check-result', { liveInstanceChanged, persistedInstanceChanged, changed })
-      if (changed) options.onInvalidate()
+      if (changed) options.onInvalidate(instanceId)
       return changed
     })()
     pending = check
@@ -65,10 +65,12 @@ export function revalidateArkmeProviderAvatarImages(
 export const reconcileArkmeProviderInstance = createArkmeProviderInstanceGuard({
   loadInstance: async () => {
     const instance = await callArkme<{ instanceId: string }>('provider.instance')
+    const normalized = typeof instance?.instanceId === 'string' ? instance.instanceId.trim() : ''
+    if (normalized !== '') resetSelfPrivacyForProviderInstanceChange(normalized)
     return instance.instanceId
   },
-  onInvalidate: () => {
-    invalidateSelfTopicDirectories(true)
+  onInvalidate: instanceId => {
+    resetSelfPrivacyForProviderInstanceChange(instanceId)
     privateChatActions.reset()
     teamOutboundContacts.reset()
     openedTeamConversations.reset()

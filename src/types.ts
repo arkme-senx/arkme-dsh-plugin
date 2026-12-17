@@ -34,6 +34,13 @@ export interface ArkmeLogoutFeedback {
   message?: string
 }
 
+export interface ArkmeSelfPrivacyState {
+  accountScope: string
+  epoch: string
+  fresh: boolean
+  unverified: boolean
+}
+
 export interface ArkmeAuthSnapshot {
   status: ArkmeAuthStatus
   environment: ArkmeEnvironment
@@ -43,6 +50,8 @@ export interface ArkmeAuthSnapshot {
   expiresAtMillis?: number
   restDaysCancel?: number
   cancellationNotice?: 'done' | 'waiting'
+  selfPrivacy?: ArkmeSelfPrivacyState
+  providerInstanceId?: string
 }
 
 export interface ArkmeCancellationSnapshot {
@@ -51,6 +60,7 @@ export interface ArkmeCancellationSnapshot {
   cancel_at: number
   has_phone: boolean
   changed?: boolean
+  providerInstanceId?: string
 }
 
 export interface ArkmeCaptchaResult {
@@ -507,6 +517,7 @@ export interface ArkmeSelfRecordList {
   items: ArkmeSelfRecordItem[]
   hasMore: boolean
   nextCursor?: ArkmeRecordCursor
+  selfPrivacyEpoch?: string
 }
 
 export interface ArkmeSelfSummary {
@@ -2170,6 +2181,7 @@ export interface ArkmeDirectoryProjection {
   removedBotRefs?: string[]
   botPinnedKeys?: string[]
   sendToSelf?: ArkmeSourceItem
+  sendToSelfPrivacyEpoch?: string
   arkoProfile?: ArkmeArkoProfile
   arkoPreview?: { text: string; createdAtMillis: number }
   avatarRefs?: string[]
@@ -2188,6 +2200,8 @@ export interface ArkmeSourceList {
   total?: number
   hasMore: boolean
   nextCursor?: string
+  selfPrivacyEpoch?: string
+  providerInstanceId?: string
 }
 
 /** Built-in UI result for creating a personal topic without exposing its server UID. */
@@ -3132,6 +3146,8 @@ export interface ArkmeTimelinePage {
   aiPolishSettings?: ArkmeGroupAiPolishSnapshot
   hasMore: boolean
   nextCursor?: ArkmeTimelineCursor
+  selfPrivacyEpoch?: string
+  providerInstanceId?: string
 }
 
 /** A continuous chat timeline window centered on an exact record. */
@@ -4772,6 +4788,7 @@ export type ArkmeChatClientEvent = {
   /** Latest server-owned full attention summary for Browser SSE reconnects. */
   attentionSummary?: ArkmeChatAttentionSummary
   loginDevicesConnection?: { accountScope: string; connected: boolean }
+  selfPrivacy?: ArkmeSelfPrivacyState
 } | {
   type: 'login-devices-changed'
   revision: number
@@ -4853,6 +4870,11 @@ export type ArkmeChatClientEvent = {
   retainTopicCounts?: boolean
   /** The connection reconcile event already owns the group interaction refresh. */
   recordReconnect?: true
+  /** Confirmed privacy changes must immediately drop cached memory and persisted topic projections. */
+  hard?: true
+  /** Optional account scope (`env:userId`) for privacy-sensitive invalidations. */
+  accountScope?: string
+  selfPrivacy?: ArkmeSelfPrivacyState
 } | {
   type: 'team-message-notification'
   revision: number

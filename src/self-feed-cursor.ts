@@ -18,8 +18,21 @@ export function parseSelfFeedBoundary(value: unknown): SelfFeedBoundary | undefi
   } catch { /* An invalid cursor never becomes a first-page read. */ }
 }
 
+/** Transient optimistic-fencing codes caused by concurrent reads or invalidations. */
+export function selfFeedTransientRace(code: unknown): boolean {
+  return code === 'self-feed-read-stale' || code === 'privacy-snapshot-changed' || code === 'privacy-epoch-stale'
+}
+
 /** A prior projection can no longer be displayed while these failures are resolved. */
 export function selfFeedAuthorityChanged(code: unknown): boolean {
   return code === 'self-feed-read-stale' || code === 'privacy-snapshot-changed'
     || code === 'privacy-visibility-snapshot-invalid' || code === 'privacy-visibility-snapshot-incomplete'
+}
+
+/** Never leak internal concurrency-fencing privacy wording as a user-facing state. */
+export function sanitizeSelfFeedErrorMessage(code: unknown, rawMessage: string): string {
+  if (selfFeedTransientRace(code) && /隐私状态已(?:变化|变更)/.test(rawMessage)) {
+    return '内容正在同步，请稍后重试'
+  }
+  return rawMessage
 }

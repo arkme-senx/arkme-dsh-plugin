@@ -59,6 +59,19 @@ import { ARKME_DSH_INPUT_TOPIC_KIND, arkmeSourceAllowsUserWrite, arkmeTopicDispl
 
 export { arkmeChatConversationPreview, arkmeForwardConversationPreview, arkmeTimelineConversationPreview }
 
+/** Preserve chat privacyEpoch only when the fresh bundle explicitly confirms unlocked and no privacy transition occurred. */
+export function canPreserveChatPrivacyEpoch(
+  nextSource: Pick<ArkmeSourceItem, 'privacyLocked'> | undefined,
+  previousCached?: Pick<ArkmeSourceItem, 'privacyLocked'>,
+  options: { allowNewUnlocked?: boolean; explicitBundlePrivacyLocked?: boolean | undefined } = {},
+): boolean {
+  if ('explicitBundlePrivacyLocked' in options && options.explicitBundlePrivacyLocked !== false) return false
+  if (nextSource?.privacyLocked !== false) return false
+  return previousCached !== undefined
+    ? previousCached.privacyLocked === false
+    : options.allowNewUnlocked === true
+}
+
 export interface ArkmeSourceRefPayload {
   version: 1
   userId: number
@@ -102,7 +115,13 @@ export interface ArkmePrivateChatViewerLabel {
   remark: string
 }
 
-interface CacheEntry<T> { value: T; expiresAtMillis: number; privacyEpoch?: number }
+interface CacheEntry<T> {
+  value: T
+  expiresAtMillis: number
+  privacyEpoch?: number
+  selfPrivacyEpoch?: string
+  selfDirectoryEpoch?: number
+}
 interface SelfDirectoryContext {
   hierarchyData: Record<string, unknown> | undefined
   summaryResult: PromiseSettledResult<ArkmeSelfSummary>
@@ -118,7 +137,7 @@ export interface ArkmeSourceRecordReader {
 
 const SOURCE_LIST_CACHE_TTL_MS = 30_000
 const SOURCE_LIST_CACHE_MAX_ENTRIES = 200
-const MAX_PRIVACY_EPOCH_RETRIES = 1
+const MAX_PRIVACY_EPOCH_RETRIES = 3
 const GROUP_AVATAR_CACHE_TTL_MS = 5 * 60_000
 const GROUP_AVATAR_NEGATIVE_CACHE_TTL_MS = 60_000
 const TOPIC_DISSOLVE_RECORD_CONCURRENCY = 6
@@ -415,11 +434,27 @@ function parseCacheKeyUserId(cacheKey: string): number | undefined {
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined
 }
 
+export interface ArkmeSourceListInternalMeta {
+  selfPrivacyEpoch?: string | undefined
+  selfDirectoryEpoch?: number | undefined
+  staleInvalidated?: boolean | undefined
+}
+
+interface SourceListFlightResult {
+  page: ArkmeSourceList
+  privacyEpoch?: number
+  selfPrivacyEpoch?: string
+  selfDirectoryEpoch?: number
+  wasCurrent: boolean
+}
+
 export class SourceService {
   private readonly chatSourceCache = new Map<string, ArkmeSourceItem>()
   private readonly chatPrivacyEpochs = new Map<number, number>()
+  private readonly selfDirectoryEpochs = new Map<number, number>()
+  private readonly selfPrivacyObservers = new Map<number, Set<() => void>>()
   private readonly sourceListCache = new Map<string, CacheEntry<ArkmeSourceList>>()
-  private readonly sourceListInFlight = new SharedReadGroup<ArkmeSourceList>()
+  private readonly sourceListInFlight = new SharedReadGroup<SourceListFlightResult>()
   private readonly selfDirectoryContexts = new Map<number, CacheEntry<SelfDirectoryContext>>()
   private readonly selfDirectoryContextReads = new SharedReadGroup<SelfDirectoryContext>()
   private readonly groupAvatarSnapshotCache = new Map<string, CacheEntry<ArkmeGroupAvatarSnapshotProjection | null>>()
@@ -479,8 +514,9 @@ export class SourceService {
   applyConfirmedChatPolicy(policy: ChatPolicySnapshot): void {
     const cacheKey = `${String(policy.user_id)}:${policy.chat_session_uid}`
     const cached = this.chatSourceCache.get(cacheKey)
+    const privacyLocked = policy.privacy_state !== 1
+    const privacyUnchanged = cached !== undefined && cached.privacyLocked === privacyLocked && !privacyLocked
     if (cached !== undefined) {
-      const privacyLocked = policy.privacy_state !== 1
       const next: ArkmeSourceItem = {
         ...cached,
         isPinned: policy.pin_state === 2,
@@ -494,7 +530,11 @@ export class SourceService {
       }
       this.storeChatSourceByKey(cacheKey, privacyLocked ? stripPrivacyLockedChatPreview(next) : next)
     }
-    this.invalidateSourceListCache(policy.user_id, 'root')
+    if (privacyUnchanged) {
+      this.invalidateSourceListCache(policy.user_id, 'root', { preservePrivacyEpoch: true })
+    } else {
+      this.invalidateSourceListCache(policy.user_id, 'root')
+    }
   }
 
   private projectChatSourceAttention(source: ArkmeSourceItem): ArkmeSourceItem {
@@ -907,6 +947,8 @@ export class SourceService {
 
   dispose(): void {
     for (const userId of this.chatPrivacyEpochs.keys()) this.bumpPrivacyEpoch(userId)
+    for (const userId of this.selfDirectoryEpochs.keys()) this.bumpSelfDirectoryEpoch(userId)
+    this.selfPrivacyObservers.clear()
     this.chatSourceCache.clear()
     this.sourceListCache.clear()
     this.sourceListInFlight.clear()
@@ -914,6 +956,24 @@ export class SourceService {
     this.selfDirectoryContextReads.clear()
     this.groupAvatarSnapshotCache.clear()
     this.topicDissolveProgress.clear()
+  }
+
+  currentSelfDirectoryEpoch(userId: number): number {
+    return this.selfDirectoryEpochs.get(userId) ?? 0
+  }
+
+  private bumpSelfDirectoryEpoch(userId: number): number {
+    const next = this.currentSelfDirectoryEpoch(userId) + 1
+    this.selfDirectoryEpochs.set(userId, next)
+    return next
+  }
+
+  private notifySelfPrivacyObservers(userId: number): void {
+    const observers = this.selfPrivacyObservers.get(userId)
+    if (!observers || observers.size === 0) return
+    for (const notify of [...observers]) {
+      try { notify() } catch { /* Best-effort local abort notification. */ }
+    }
   }
 
   async createTopic(titleInput: string, parentSourceRef?: string, options: { contextSourceRef?: string; signal?: AbortSignal } = {}): Promise<ArkmeTopicCreateResult> {
@@ -1445,7 +1505,15 @@ export class SourceService {
 
   async listSources(
     directory: ArkmeSourceDirectory,
-    options: { limit?: number; cursor?: string; signal?: AbortSignal; refresh?: boolean; firstPaint?: boolean; background?: boolean } = {},
+    options: {
+      limit?: number
+      cursor?: string
+      signal?: AbortSignal
+      refresh?: boolean
+      firstPaint?: boolean
+      background?: boolean
+      internalMeta?: ArkmeSourceListInternalMeta
+    } = {},
   ): Promise<ArkmeSourceList> {
     options.signal?.throwIfAborted()
     const session = await this.runtime.requireSession()
@@ -1462,18 +1530,50 @@ export class SourceService {
     const pageCachePrefix = `${String(session.userId)}:${directory}:${String(limit)}:${cursor}:`
     const cacheKey = `${pageCachePrefix}${options.firstPaint === true ? 'first' : 'full'}`
     const isRootDirectory = directory === 'root'
-    const maxAttempts = isRootDirectory ? MAX_PRIVACY_EPOCH_RETRIES + 1 : 1
+    const isSelfDirectory = directory === 'send_to_self'
+    const cursorTopicPage = isSelfDirectory && cursor !== '' ? this.decodeTopicDirectoryCursor(cursor) : undefined
+    const expectedCursorPrivacyEpoch = cursorTopicPage?.privacyEpoch
+    const expectedCursorDirectoryEpoch = cursorTopicPage?.directoryEpoch
+    const maxAttempts = isRootDirectory || (isSelfDirectory && cursor === '')
+      ? MAX_PRIVACY_EPOCH_RETRIES + 1
+      : 1
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       options.signal?.throwIfAborted()
       const isPrivacyRetry = attempt > 0
+      if (isSelfDirectory && isPrivacyRetry) {
+        this.selfDirectoryContexts.delete(session.userId)
+        this.selfDirectoryContextReads.invalidate(key => key === String(session.userId))
+      }
       this.pruneSourceListCache()
       const cached = this.sourceListCache.get(cacheKey)
       const currentEpoch = isRootDirectory ? this.currentPrivacyEpoch(session.userId) : undefined
+      const currentSelfPrivacyEpoch = isSelfDirectory ? this.privacy.currentEpoch?.(session.userId) : undefined
+      const currentSelfDirectoryEpoch = isSelfDirectory ? this.currentSelfDirectoryEpoch(session.userId) : undefined
+      if ((expectedCursorPrivacyEpoch !== undefined
+        && currentSelfPrivacyEpoch !== undefined
+        && expectedCursorPrivacyEpoch !== currentSelfPrivacyEpoch)
+        || (expectedCursorDirectoryEpoch !== undefined
+          && currentSelfDirectoryEpoch !== undefined
+          && expectedCursorDirectoryEpoch !== currentSelfDirectoryEpoch)) {
+        if (cached !== undefined) this.sourceListCache.delete(cacheKey)
+        throw new ArkmePluginError('privacy-snapshot-changed', '内容正在同步，请稍后重试', true, 409)
+      }
       if ((options.refresh !== true || isPrivacyRetry) && cached !== undefined && cached.expiresAtMillis > Date.now()
-        && (currentEpoch === undefined || cached.privacyEpoch === currentEpoch)) {
+        && (currentEpoch === undefined || cached.privacyEpoch === currentEpoch)
+        && (currentSelfPrivacyEpoch === undefined || cached.selfPrivacyEpoch === currentSelfPrivacyEpoch)
+        && (currentSelfDirectoryEpoch === undefined || cached.selfDirectoryEpoch === currentSelfDirectoryEpoch)) {
+        if (options.internalMeta !== undefined) {
+          options.internalMeta.selfPrivacyEpoch = cached.selfPrivacyEpoch
+          options.internalMeta.selfDirectoryEpoch = cached.selfDirectoryEpoch
+          options.internalMeta.staleInvalidated = false
+        }
         return cloneSourceList(cached.value)
       }
-      if (cached !== undefined && currentEpoch !== undefined && cached.privacyEpoch !== currentEpoch) {
+      if (cached !== undefined && (
+        (currentEpoch !== undefined && cached.privacyEpoch !== currentEpoch)
+        || (currentSelfPrivacyEpoch !== undefined && cached.selfPrivacyEpoch !== currentSelfPrivacyEpoch)
+        || (currentSelfDirectoryEpoch !== undefined && cached.selfDirectoryEpoch !== currentSelfDirectoryEpoch)
+      )) {
         this.sourceListCache.delete(cacheKey)
       }
       if (options.refresh === true && !isPrivacyRetry) {
@@ -1488,37 +1588,120 @@ export class SourceService {
       const flightKey = options.refresh === true && !isRootDirectory ? `${cacheKey}:refresh` : cacheKey
       const effectiveOptions = isPrivacyRetry ? { ...options, refresh: true } : options
       try {
-        const result = await this.sourceListInFlight.run(flightKey, async (signal, isCurrent) => {
+        const flight = await this.sourceListInFlight.run(flightKey, async (signal, isCurrent) => {
           const capturedEpoch = isRootDirectory ? this.currentPrivacyEpoch(session.userId) : undefined
+          let capturedSelfPrivacyEpoch = isSelfDirectory ? this.privacy.currentEpoch?.(session.userId) : undefined
+          const capturedSelfDirectoryEpoch = isSelfDirectory ? this.currentSelfDirectoryEpoch(session.userId) : undefined
+          let capturedSelfPrivacyExpiresAtMillis: number | undefined
           const page = await this.listSourcesUncached(session, directory, {
             ...effectiveOptions, signal, ...(cursor === '' ? {} : { cursor }), isCurrent,
             ...(capturedEpoch === undefined ? {} : { expectedEpoch: capturedEpoch }),
+            ...(capturedSelfDirectoryEpoch === undefined ? {} : { expectedSelfDirectoryEpoch: capturedSelfDirectoryEpoch }),
+            ...(isSelfDirectory ? {
+              onSelfPrivacySnapshot: (epoch: string, expiresAtMillis: number) => {
+                capturedSelfPrivacyEpoch = epoch
+                capturedSelfPrivacyExpiresAtMillis = expiresAtMillis
+              },
+            } : {}),
           }, limit)
           signal.throwIfAborted()
           if (capturedEpoch !== undefined && capturedEpoch !== this.currentPrivacyEpoch(session.userId)) {
-            throw new ArkmePluginError('privacy-epoch-stale', '会话列表隐私状态已变更，请重试', true, 409)
+            throw new ArkmePluginError('privacy-epoch-stale', '会话列表正在同步，请稍后重试', true, 409)
           }
-          if (isCurrent()) {
+          if (isSelfDirectory
+            && capturedSelfPrivacyEpoch !== undefined
+            && capturedSelfPrivacyEpoch !== this.privacy.currentEpoch?.(session.userId)) {
+            throw new ArkmePluginError('privacy-snapshot-changed', '内容正在同步，请稍后重试', true, 409)
+          }
+          const current = isCurrent()
+          if (isSelfDirectory && cursor !== ''
+            && (!current
+              || (capturedSelfDirectoryEpoch !== undefined
+                && capturedSelfDirectoryEpoch !== this.currentSelfDirectoryEpoch(session.userId)))) {
+            throw new ArkmePluginError('privacy-snapshot-changed', '内容正在同步，请稍后重试', true, 409)
+          }
+          if (current
+            && (capturedSelfDirectoryEpoch === undefined
+              || capturedSelfDirectoryEpoch === this.currentSelfDirectoryEpoch(session.userId))) {
+            const defaultExpiresAt = Date.now() + SOURCE_LIST_CACHE_TTL_MS
+            const expiresAtMillis = capturedSelfPrivacyExpiresAtMillis === undefined
+              ? defaultExpiresAt
+              : Math.min(defaultExpiresAt, capturedSelfPrivacyExpiresAtMillis)
             this.sourceListCache.delete(cacheKey)
             this.sourceListCache.set(cacheKey, {
               value: cloneSourceList(page),
-              expiresAtMillis: Date.now() + SOURCE_LIST_CACHE_TTL_MS,
+              expiresAtMillis,
               ...(capturedEpoch === undefined ? {} : { privacyEpoch: capturedEpoch }),
+              ...(capturedSelfPrivacyEpoch === undefined ? {} : { selfPrivacyEpoch: capturedSelfPrivacyEpoch }),
+              ...(capturedSelfDirectoryEpoch === undefined ? {} : { selfDirectoryEpoch: capturedSelfDirectoryEpoch }),
             })
             this.pruneSourceListCache()
           }
-          return page
+          return {
+            page,
+            ...(capturedEpoch === undefined ? {} : { privacyEpoch: capturedEpoch }),
+            ...(capturedSelfPrivacyEpoch === undefined ? {} : { selfPrivacyEpoch: capturedSelfPrivacyEpoch }),
+            ...(capturedSelfDirectoryEpoch === undefined ? {} : { selfDirectoryEpoch: capturedSelfDirectoryEpoch }),
+            wasCurrent: current
+              && (capturedSelfDirectoryEpoch === undefined
+                || capturedSelfDirectoryEpoch === this.currentSelfDirectoryEpoch(session.userId)),
+          }
         }, options.signal)
-        return cloneSourceList(result)
+        if (isRootDirectory && flight.privacyEpoch !== undefined
+          && flight.privacyEpoch !== this.currentPrivacyEpoch(session.userId)) {
+          throw new ArkmePluginError('privacy-epoch-stale', '会话列表正在同步，请稍后重试', true, 409)
+        }
+        if (isSelfDirectory && flight.selfPrivacyEpoch !== undefined
+          && (flight.selfPrivacyEpoch !== this.privacy.currentEpoch?.(session.userId)
+            || (expectedCursorPrivacyEpoch !== undefined && flight.selfPrivacyEpoch !== expectedCursorPrivacyEpoch))) {
+          throw new ArkmePluginError('privacy-snapshot-changed', '内容正在同步，请稍后重试', true, 409)
+        }
+        if (isSelfDirectory && cursor !== ''
+          && (!flight.wasCurrent
+            || (flight.selfDirectoryEpoch !== undefined
+              && flight.selfDirectoryEpoch !== this.currentSelfDirectoryEpoch(session.userId))
+            || (expectedCursorDirectoryEpoch !== undefined
+              && flight.selfDirectoryEpoch !== expectedCursorDirectoryEpoch))) {
+          throw new ArkmePluginError('privacy-snapshot-changed', '内容正在同步，请稍后重试', true, 409)
+        }
+        if (options.internalMeta !== undefined) {
+          options.internalMeta.selfPrivacyEpoch = flight.selfPrivacyEpoch
+          options.internalMeta.selfDirectoryEpoch = flight.selfDirectoryEpoch
+          options.internalMeta.staleInvalidated = !flight.wasCurrent
+            || (flight.selfDirectoryEpoch !== undefined
+              && flight.selfDirectoryEpoch !== this.currentSelfDirectoryEpoch(session.userId))
+        }
+        return cloneSourceList(flight.page)
       } catch (error) {
         if (isRootDirectory && error instanceof ArkmePluginError && error.code === 'privacy-epoch-stale') {
+          options.signal?.throwIfAborted()
+          if (attempt + 1 < maxAttempts) continue
+        }
+        if (isSelfDirectory && cursor !== '') {
+          const isAbort = options.signal?.aborted === true
+            || (error instanceof DOMException && error.name === 'AbortError')
+            || (error instanceof Error && error.name === 'AbortError')
+          const currentAfterError = this.privacy.currentEpoch?.(session.userId)
+          const currentDirAfterError = this.currentSelfDirectoryEpoch(session.userId)
+          if (!isAbort && (
+            (expectedCursorPrivacyEpoch !== undefined && currentAfterError !== undefined
+              && expectedCursorPrivacyEpoch !== currentAfterError)
+            || (expectedCursorDirectoryEpoch !== undefined && expectedCursorDirectoryEpoch !== currentDirAfterError)
+          )) {
+            throw new ArkmePluginError('privacy-snapshot-changed', '内容正在同步，请稍后重试', true, 409, { cause: error })
+          }
+        }
+        if (isSelfDirectory && cursor === ''
+          && error instanceof ArkmePluginError && error.code === 'privacy-snapshot-changed') {
           options.signal?.throwIfAborted()
           if (attempt + 1 < maxAttempts) continue
         }
         throw error
       }
     }
-    throw new ArkmePluginError('privacy-epoch-stale', '会话列表隐私状态已变更，请重试', true, 409)
+    throw isSelfDirectory
+      ? new ArkmePluginError('privacy-snapshot-changed', '内容正在同步，请稍后重试', true, 409)
+      : new ArkmePluginError('privacy-epoch-stale', '会话列表正在同步，请稍后重试', true, 409)
   }
 
   async selfTarget(signal?: AbortSignal): Promise<ArkmeSourceItem> {
@@ -1544,28 +1727,45 @@ export class SourceService {
     }
     const selectedKey = await this.topicHierarchyKey(session.userId, selected.ownerRef)
     const byHierarchyKey = new Map<string, ArkmeSourceItem>()
-    let cursor: string | undefined
-    const visitedCursors = new Set<string>()
-    for (let pageIndex = 0; pageIndex < 100; pageIndex += 1) {
-      signal?.throwIfAborted()
-      const page = await this.listSources('send_to_self', {
-        limit: 100,
-        ...(cursor === undefined ? {} : { cursor }),
-        ...(signal === undefined ? {} : { signal }),
-      })
-      for (const item of page.items) {
-        if (item.kind !== 'topic' || item.topicHierarchyKey === undefined) continue
-        byHierarchyKey.set(item.topicHierarchyKey, item)
+    for (let scanAttempt = 0; scanAttempt <= MAX_PRIVACY_EPOCH_RETRIES; scanAttempt += 1) {
+      byHierarchyKey.clear()
+      let cursor: string | undefined
+      const visitedCursors = new Set<string>()
+      let restartScan = false
+      for (let pageIndex = 0; pageIndex < 100; pageIndex += 1) {
+        signal?.throwIfAborted()
+        let page: ArkmeSourceList
+        try {
+          page = await this.listSources('send_to_self', {
+            limit: 100,
+            ...(cursor === undefined ? {} : { cursor }),
+            ...(scanAttempt > 0 && cursor === undefined ? { refresh: true } : {}),
+            ...(signal === undefined ? {} : { signal }),
+          })
+        } catch (error) {
+          if (error instanceof ArkmePluginError && error.code === 'privacy-snapshot-changed'
+            && scanAttempt < MAX_PRIVACY_EPOCH_RETRIES) {
+            signal?.throwIfAborted()
+            restartScan = true
+            break
+          }
+          throw error
+        }
+        for (const item of page.items) {
+          if (item.kind !== 'topic' || item.topicHierarchyKey === undefined) continue
+          byHierarchyKey.set(item.topicHierarchyKey, item)
+        }
+        if (!page.hasMore || page.nextCursor === undefined) break
+        if (visitedCursors.has(page.nextCursor)) {
+          throw new ArkmePluginError('topic-subtree-cursor-invalid', '主题层级分页未推进，请重试', true, 502)
+        }
+        visitedCursors.add(page.nextCursor)
+        cursor = page.nextCursor
+        if (pageIndex === 99) {
+          throw new ArkmePluginError('topic-subtree-pagination-limit', '主题层级加载未完成，请重试', true, 502)
+        }
       }
-      if (!page.hasMore || page.nextCursor === undefined) break
-      if (visitedCursors.has(page.nextCursor)) {
-        throw new ArkmePluginError('topic-subtree-cursor-invalid', '主题层级分页未推进，请重试', true, 502)
-      }
-      visitedCursors.add(page.nextCursor)
-      cursor = page.nextCursor
-      if (pageIndex === 99) {
-        throw new ArkmePluginError('topic-subtree-pagination-limit', '主题层级加载未完成，请重试', true, 502)
-      }
+      if (!restartScan) break
     }
     const selectedSource = byHierarchyKey.get(selectedKey) ?? {
       ...await this.sourceItem(selected),
@@ -1682,7 +1882,7 @@ export class SourceService {
         throw error
       }
     }
-    throw new ArkmePluginError('privacy-epoch-stale', '会话列表隐私状态已变更，请重试', true, 409)
+    throw new ArkmePluginError('privacy-epoch-stale', '会话列表正在同步，请稍后重试', true, 409)
   }
 
   async countGroupSources(signal?: AbortSignal): Promise<number> {
@@ -1706,6 +1906,36 @@ export class SourceService {
     throw new ArkmePluginError('directory-groups-pagination-limit', '群聊列表超过安全分页上限', false, 502)
   }
 
+  private observeProtectedRecordItems(
+    userId: number,
+    items: readonly unknown[],
+    kind: 'record' | 'topic',
+  ): boolean {
+    const discoveredProtectedUids: string[] = []
+    for (const raw of items) {
+      if (kind === 'record') {
+        const uid = stringValue(objectValue(raw).record_uid ?? objectValue(objectValue(raw).record_core).record_uid).trim()
+        if (uid !== '' && (this.recordReader.isPrivacyLocked?.(raw) === true || arkmePrivacyLockedRecord(raw))) {
+          discoveredProtectedUids.push(uid)
+        }
+      } else {
+        const latest = objectValue(objectValue(raw).latest_record_core)
+        const latestUid = stringValue(latest.record_uid).trim()
+        if (latestUid !== '' && arkmePrivacyLockedRecord(latest)) {
+          discoveredProtectedUids.push(latestUid)
+        }
+      }
+    }
+    if (discoveredProtectedUids.length === 0) return false
+    if (this.privacy.observeProtectedRecords?.(userId, discoveredProtectedUids) === true) {
+      this.selfDirectoryContexts.delete(userId)
+      this.selfDirectoryContextReads.invalidate(key => key === String(userId))
+      this.notifySelfPrivacyObservers(userId)
+      return true
+    }
+    return false
+  }
+
   private async selfDirectoryContext(session: ArkmeSessionCredentials, signal?: AbortSignal): Promise<SelfDirectoryContext> {
     const cached = this.selfDirectoryContexts.get(session.userId)
     if (cached && cached.expiresAtMillis > Date.now()) return cached.value
@@ -1714,7 +1944,11 @@ export class SourceService {
         this.runtime.authenticatedPost<Record<string, unknown>>('/api/v1/topics/hierarchy/relations/list', {}, session, inner).catch(() => undefined),
         Promise.allSettled([
           this.recordReader.summary(),
-          this.runtime.authenticatedPost<Record<string, unknown>>('/api/v1/records/uncategorized/query', { limit: 10 }, session, inner),
+          this.runtime.authenticatedPost<Record<string, unknown>>('/api/v1/records/uncategorized/query', { limit: 10 }, session, inner)
+            .then(result => {
+              this.observeProtectedRecordItems(session.userId, listValue(result.items), 'record')
+              return result
+            }),
         ]),
       ])
       const value = { hierarchyData, summaryResult, latestRecordsResult }
@@ -1728,17 +1962,85 @@ export class SourceService {
   private async listSourcesUncached(
     session: ArkmeSessionCredentials,
     directory: ArkmeSourceDirectory,
-    options: { limit?: number; cursor?: string; signal?: AbortSignal; refresh?: boolean; firstPaint?: boolean; background?: boolean; isCurrent?: () => boolean; expectedEpoch?: number },
+    options: {
+      limit?: number
+      cursor?: string
+      signal?: AbortSignal
+      refresh?: boolean
+      firstPaint?: boolean
+      background?: boolean
+      isCurrent?: () => boolean
+      expectedEpoch?: number
+      expectedSelfDirectoryEpoch?: number
+      onSelfPrivacySnapshot?: (epoch: string, expiresAtMillis: number) => void
+    },
     limit: number,
     sessionKind?: number,
   ): Promise<ArkmeSourceList> {
     if (directory === 'send_to_self') {
-      const lockedRecordUids = await this.privacy.lockedRecordUids(session, options.signal)
       const topicPage = options.cursor === undefined || options.cursor.trim() === ''
         ? undefined
         : this.decodeTopicDirectoryCursor(options.cursor)
-      const [data, { hierarchyData, summaryResult, latestRecordsResult }] = await Promise.all([
-        this.runtime.authenticatedPost<Record<string, unknown>>(
+      const directoryEpoch = options.expectedSelfDirectoryEpoch ?? this.currentSelfDirectoryEpoch(session.userId)
+      if (topicPage?.directoryEpoch !== undefined && topicPage.directoryEpoch !== directoryEpoch) {
+        throw new ArkmePluginError('privacy-snapshot-changed', '内容正在同步，请稍后重试', true, 409)
+      }
+      const snapshot = this.privacy.lockedRecordUidsSnapshot
+        ? await this.privacy.lockedRecordUidsSnapshot(session, options.signal)
+        : { lockedRecordUids: await this.privacy.lockedRecordUids(session, options.signal), epoch: undefined, expiresAtMillis: undefined }
+      const { lockedRecordUids, epoch: snapshotEpoch, expiresAtMillis: snapshotExpiresAtMillis } = snapshot
+      if (snapshotEpoch !== undefined && snapshotExpiresAtMillis !== undefined) {
+        options.onSelfPrivacySnapshot?.(snapshotEpoch, snapshotExpiresAtMillis)
+      }
+      if (topicPage?.privacyEpoch !== undefined && snapshotEpoch !== undefined && topicPage.privacyEpoch !== snapshotEpoch) {
+        throw new ArkmePluginError('privacy-snapshot-changed', '内容正在同步，请稍后重试', true, 409)
+      }
+      let cachedSelfFeedItems: readonly ArkmeTimelineItem[] | undefined
+      const readCachedSelfFeedItems = (): readonly ArkmeTimelineItem[] => {
+        if (cachedSelfFeedItems === undefined) {
+          try {
+            cachedSelfFeedItems = this.runtime.stateStore.selfFeed?.read(this.runtime.config.environment, session.userId, undefined, 20) ?? []
+          } catch {
+            cachedSelfFeedItems = []
+          }
+        }
+        return cachedSelfFeedItems
+      }
+      let hydratedSelfFeedPreviews: Map<string, string> | undefined
+      const readHydratedSelfFeedPreview = (recordUid: string): string => {
+        if (recordUid === '' || lockedRecordUids.has(recordUid)) return ''
+        if (hydratedSelfFeedPreviews === undefined) {
+          hydratedSelfFeedPreviews = new Map()
+          for (const cachedItem of readCachedSelfFeedItems()) {
+            if (lockedRecordUids.has(cachedItem.itemUid)) continue
+            const preview = arkmeTimelineConversationPreview(cachedItem, '')
+            if (preview !== '') hydratedSelfFeedPreviews.set(cachedItem.itemUid, preview)
+          }
+        }
+        return hydratedSelfFeedPreviews.get(recordUid) ?? ''
+      }
+      const readController = new AbortController()
+      const forwardAbort = (): void => { readController.abort(options.signal?.reason) }
+      if (options.signal?.aborted === true) {
+        readController.abort(options.signal.reason)
+      } else {
+        options.signal?.addEventListener('abort', forwardAbort, { once: true })
+      }
+      const onPrivacyObserved = (): void => { readController.abort() }
+      let observers = this.selfPrivacyObservers.get(session.userId)
+      if (observers === undefined) {
+        observers = new Set()
+        this.selfPrivacyObservers.set(session.userId, observers)
+      }
+      observers.add(onPrivacyObserved)
+      let data: Record<string, unknown>
+      let directoryContext: SelfDirectoryContext
+      try {
+        // Start context first so uncategorized/query runs alongside topics/display/list,
+        // while Promise.all still fails fast on topics errors or privacy-change aborts
+        // without waiting on slow summary/hierarchy requests.
+        const contextPromise = this.selfDirectoryContext(session, readController.signal)
+        const topicsPromise = this.runtime.authenticatedPost<Record<string, unknown>>(
           '/api/v1/topics/display/list',
           {
             limit: Math.min(100, Math.max(1, limit)),
@@ -1749,11 +2051,28 @@ export class SourceService {
             ...(topicPage?.offset === undefined ? {} : { offset: topicPage.offset }),
           },
           session,
-          options.signal,
-        ),
-        this.selfDirectoryContext(session, options.signal),
-      ])
+          readController.signal,
+        ).then(result => {
+          this.observeProtectedRecordItems(session.userId, listValue(result.items), 'topic')
+          return result
+        })
+        ;[data, directoryContext] = await Promise.all([topicsPromise, contextPromise])
+      } catch (error) {
+        options.signal?.throwIfAborted()
+        if (snapshotEpoch !== undefined && snapshotEpoch !== this.privacy.currentEpoch?.(session.userId)) {
+          throw new ArkmePluginError('privacy-snapshot-changed', '内容正在同步，请稍后重试', true, 409, { cause: error })
+        }
+        throw error
+      } finally {
+        options.signal?.removeEventListener('abort', forwardAbort)
+        observers.delete(onPrivacyObserved)
+        if (observers.size === 0) this.selfPrivacyObservers.delete(session.userId)
+      }
       options.signal?.throwIfAborted()
+      if (snapshotEpoch !== undefined && snapshotEpoch !== this.privacy.currentEpoch?.(session.userId)) {
+        throw new ArkmePluginError('privacy-snapshot-changed', '内容正在同步，请稍后重试', true, 409)
+      }
+      const { hierarchyData, summaryResult, latestRecordsResult } = directoryContext
       const cached = summaryResult.status === 'rejected' || latestRecordsResult.status === 'rejected'
         ? await this.runtime.stateStore.cachedSnapshot(session.userId).catch(() => undefined)
         : undefined
@@ -1761,28 +2080,58 @@ export class SourceService {
       const defaultRecordCount = summaryResult.status === 'fulfilled'
         ? summaryResult.value.recordCount
         : cached?.summary?.recordCount
-      const defaultLatestRecord = latestRecordsResult.status === 'fulfilled'
-        ? listValue(latestRecordsResult.value.items)
-          .map(raw => this.recordReader.isDSHAgentInput?.(raw) === true
-            || this.recordReader.isPrivacyLocked?.(raw) === true
-            || arkmePrivacyLockedRecord(raw)
-            || lockedRecordUids.has(stringValue(objectValue(raw).record_uid ?? objectValue(objectValue(raw).record_core).record_uid).trim())
-            ? undefined
-            : this.recordReader.recordItem(raw))
-          .find(item => item !== undefined)
-        : cached?.items.reduce<ArkmeSelfRecordItem | undefined>((latest, item) => (
-          item.creationSource === 3
+      let defaultLatestAtMillis = 0
+      let defaultLatestPreview = ''
+      if (latestRecordsResult.status === 'fulfilled') {
+        const defaultLatestEntry = listValue(latestRecordsResult.value.items)
+          .map(raw => {
+            if (this.recordReader.isDSHAgentInput?.(raw) === true
+              || this.recordReader.isPrivacyLocked?.(raw) === true
+              || arkmePrivacyLockedRecord(raw)
+              || lockedRecordUids.has(stringValue(objectValue(raw).record_uid ?? objectValue(objectValue(raw).record_core).record_uid).trim())) {
+              return undefined
+            }
+            const record = this.recordReader.recordItem(raw)
+            return record === undefined ? undefined : { raw: objectValue(raw), record }
+          })
+          .find(entry => entry !== undefined)
+        if (defaultLatestEntry !== undefined) {
+          defaultLatestAtMillis = defaultLatestEntry.record.sendAtMillis
+          const hasRichRecordProjection = (defaultLatestEntry.record.contentBlocks?.length ?? 0) > 0
+            || defaultLatestEntry.record.forwardRecords !== undefined
+          const rawPreview = arkmeChatConversationPreview(defaultLatestEntry.raw, session.userId)
+          const recordPreview = arkmeTimelineConversationPreview(defaultLatestEntry.record, '')
+          let preview = hasRichRecordProjection
+            ? (recordPreview || rawPreview)
+            : (rawPreview || recordPreview)
+          if (preview === '' || preview === '[附件]') {
+            const hydrated = readHydratedSelfFeedPreview(defaultLatestEntry.record.recordUid)
+            if (hydrated !== '') preview = hydrated
+          }
+          defaultLatestPreview = preview
+        }
+      } else {
+        const cachedSelfFeedItem = readCachedSelfFeedItems()
+          .find(item => item.selfTopic === undefined && !lockedRecordUids.has(item.itemUid))
+        const defaultLatestRecord = cached?.items.reduce<ArkmeSelfRecordItem | undefined>((latest, item) => (
+          item.creationSource === 3 || lockedRecordUids.has(item.recordUid)
             ? latest
             : latest === undefined || item.sendAtMillis > latest.sendAtMillis ? item : latest
         ), undefined)
-      const defaultLatestPreview = defaultLatestRecord === undefined
-        ? ''
-        : arkmeTimelineConversationPreview(defaultLatestRecord, '')
+        if (cachedSelfFeedItem !== undefined
+          && (defaultLatestRecord === undefined || cachedSelfFeedItem.sendAtMillis >= defaultLatestRecord.sendAtMillis)) {
+          defaultLatestAtMillis = cachedSelfFeedItem.sendAtMillis
+          defaultLatestPreview = arkmeTimelineConversationPreview(cachedSelfFeedItem, '')
+        } else if (defaultLatestRecord !== undefined) {
+          defaultLatestAtMillis = defaultLatestRecord.sendAtMillis
+          defaultLatestPreview = arkmeTimelineConversationPreview(defaultLatestRecord, '')
+        }
+      }
       const defaultCategory: ArkmeSourceItem = {
         sourceRef: await this.sealSourceRef(session.userId, 'default_category', 'uncategorized', '未分类'),
         kind: 'default_category',
         displayName: '未分类',
-        activeAtMillis: defaultLatestRecord?.sendAtMillis ?? 0,
+        activeAtMillis: defaultLatestAtMillis,
         unreadCount: 0,
         ...(defaultLatestPreview === '' ? {} : { latestPreview: defaultLatestPreview }),
         ...(defaultRecordCount === undefined ? {} : { recordCount: defaultRecordCount }),
@@ -1827,6 +2176,15 @@ export class SourceService {
         if (status !== undefined && numberValue(status) !== 1) continue
         const summary = objectValue(item.summary)
         const latest = objectValue(item.latest_record_core)
+        const latestRecordUid = stringValue(latest.record_uid).trim()
+        const latestLocked = arkmePrivacyLockedRecord(latest) || (latestRecordUid !== '' && lockedRecordUids.has(latestRecordUid))
+        let topicLatestPreview = latestLocked
+          ? ARKME_PROTECTED_MESSAGE_PREVIEW
+          : arkmeChatConversationPreview(latest, session.userId)
+        if (!latestLocked && latestRecordUid !== '' && (topicLatestPreview === '' || topicLatestPreview === '[附件]')) {
+          const hydrated = readHydratedSelfFeedPreview(latestRecordUid)
+          if (hydrated !== '') topicLatestPreview = hydrated
+        }
         const parent = objectValue(
           core.parent_topic_core ?? core.parent_topic ?? item.parent_topic_core ?? item.parent_topic,
         )
@@ -1845,7 +2203,7 @@ export class SourceService {
           ...(parentTopicUid === '' || parentTopicUid === topicUid ? {} : { parentTopicUid }),
           siblingOrder: numberValue(siblingOrderByChild.get(topicUid) ?? core.sibling_order ?? item.sibling_order),
           title,
-          latestPreview: arkmeChatConversationPreview(latest, session.userId),
+          latestPreview: topicLatestPreview,
           latestMessageAtMillis: numberValue(latest.send_at ?? summary.latest_send_at),
           activeAtMillis: numberValue(latest.send_at ?? summary.latest_send_at ?? core.update_at),
           recordCount: numberValue(summary.record_count),
@@ -1899,7 +2257,7 @@ export class SourceService {
       )
       const aggregateLatestPreview = latestAggregateItem === undefined || latestAggregateItem.activeAtMillis <= 0
         ? ''
-        : latestAggregateItem.latestPreview?.trim() || '非文本内容'
+        : latestAggregateItem.latestPreview?.trim() || ''
       const aggregateSource: ArkmeSourceItem = {
         ...await this.selfTargetForAccount(session.userId),
         ...(aggregateLatestPreview === '' ? {} : { latestPreview: aggregateLatestPreview }),
@@ -1916,6 +2274,10 @@ export class SourceService {
       const hasMore = data.has_more === true && (preferredPageCursor !== undefined || preferredOffset !== undefined)
       const totalValue = data.total ?? data.total_count
       const total = totalValue === undefined ? undefined : Math.max(0, numberValue(totalValue))
+      options.signal?.throwIfAborted()
+      if (snapshotEpoch !== undefined && snapshotEpoch !== this.privacy.currentEpoch?.(session.userId)) {
+        throw new ArkmePluginError('privacy-snapshot-changed', '内容正在同步，请稍后重试', true, 409)
+      }
       return {
         directory,
         items: [aggregateSource, defaultCategory, ...topics],
@@ -1925,6 +2287,8 @@ export class SourceService {
           nextCursor: this.encodeTopicDirectoryCursor({
             ...(preferredPageCursor === undefined ? {} : { pageCursor: preferredPageCursor }),
             ...(preferredOffset === undefined ? {} : { offset: preferredOffset }),
+            ...(snapshotEpoch === undefined ? {} : { privacyEpoch: snapshotEpoch }),
+            directoryEpoch,
           }),
         } : {}),
       }
@@ -1954,7 +2318,7 @@ export class SourceService {
     )
     options.signal?.throwIfAborted()
     if (capturedEpoch !== this.currentPrivacyEpoch(session.userId)) {
-      throw new ArkmePluginError('privacy-epoch-stale', '会话列表隐私状态已变更，请重试', true, 409)
+      throw new ArkmePluginError('privacy-epoch-stale', '会话列表正在同步，请稍后重试', true, 409)
     }
     const presenceObservedAtMillis = Date.now()
     const items: ArkmeSourceItem[] = []
@@ -2097,7 +2461,7 @@ export class SourceService {
     // must not depend on later mutation of the directory row object.
     options.signal?.throwIfAborted()
     if (capturedEpoch !== this.currentPrivacyEpoch(session.userId)) {
-      throw new ArkmePluginError('privacy-epoch-stale', '会话列表隐私状态已变更，请重试', true, 409)
+      throw new ArkmePluginError('privacy-epoch-stale', '会话列表正在同步，请稍后重试', true, 409)
     }
     if (options.isCurrent?.() !== false) {
       for (const [index, uid] of chatSessionUidByIndex) {
@@ -2126,6 +2490,7 @@ export class SourceService {
     options?: { preservePrivacyEpoch?: boolean },
   ): void {
     if (directory === undefined || directory === 'send_to_self') {
+      if (options?.preservePrivacyEpoch !== true) this.bumpSelfDirectoryEpoch(userId)
       this.selfDirectoryContexts.delete(userId)
       this.selfDirectoryContextReads.invalidate(key => key === String(userId))
     }
@@ -2752,23 +3117,41 @@ export class SourceService {
     }
   }
 
-  private encodeTopicDirectoryCursor(value: { pageCursor?: Record<string, unknown>; offset?: number }): string {
+  private encodeTopicDirectoryCursor(value: {
+    pageCursor?: Record<string, unknown>
+    offset?: number
+    privacyEpoch?: string
+    directoryEpoch?: number
+  }): string {
     return this.encodeCursor({ directory: 'send_to_self', ...value })
   }
 
-  private decodeTopicDirectoryCursor(cursor: string): { pageCursor?: Record<string, unknown>; offset?: number } {
+  private decodeTopicDirectoryCursor(cursor: string): {
+    pageCursor?: Record<string, unknown>
+    offset?: number
+    privacyEpoch?: string
+    directoryEpoch?: number
+  } {
     const value = this.decodeCursor(cursor)
     if (value.directory !== 'send_to_self') {
       throw new ArkmePluginError('source-cursor-invalid', '发给自己的主题分页游标无效', false)
     }
     const pageCursor = objectValue(value.pageCursor)
     const offset = numberValue(value.offset)
+    const privacyEpoch = stringValue(value.privacyEpoch).trim()
+    const rawDirectoryEpoch = value.directoryEpoch
+    const directoryEpoch = typeof rawDirectoryEpoch === 'number'
+      && Number.isSafeInteger(rawDirectoryEpoch) && rawDirectoryEpoch >= 0
+      ? rawDirectoryEpoch
+      : undefined
     if (Object.keys(pageCursor).length === 0 && offset <= 0) {
       throw new ArkmePluginError('source-cursor-invalid', '发给自己的主题分页游标无效', false)
     }
     return {
       ...(Object.keys(pageCursor).length === 0 ? {} : { pageCursor }),
       ...(offset <= 0 ? {} : { offset }),
+      ...(privacyEpoch === '' ? {} : { privacyEpoch }),
+      ...(directoryEpoch === undefined ? {} : { directoryEpoch }),
     }
   }
 }
