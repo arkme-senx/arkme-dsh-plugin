@@ -327,8 +327,69 @@ function normalizedRecordCaptureContext(input: ArkmeRecordCaptureContext | undef
   return Object.keys(normalized).length === 0 ? undefined : normalized
 }
 
-function isRecordCreateRejection(error: unknown): boolean {
+export const STALE_PERSONAL_SEND_AT_MS = 5 * 60 * 1000
+
+export type PersonalRecordWriteReceipt =
+  | { readonly state: 'not_accepted' }
+  | {
+      readonly state: 'accepted'
+      readonly acceptedAt: number
+      readonly completionStatus: 'completed' | 'pending'
+      readonly recordStatus: number
+      readonly currentVersion: number
+    }
+  | { readonly state: 'unavailable' }
+
+export function isRecordCreateRejection(error: unknown): boolean {
   return error instanceof ArkmeUpstreamResponseError && error.code === 'arkme-code-40001' && !error.writeOutcomeUnknown
+}
+
+export async function readPersonalRecordWriteReceipt(
+  runtime: Pick<ServiceRuntime, 'authenticatedPost'>,
+  session: ArkmeSessionCredentials,
+  recordUid: string,
+  signal?: AbortSignal,
+): Promise<PersonalRecordWriteReceipt> {
+  const requestOptions = { bypassCache: true, cacheMs: 0, lane: 'interactive-read' as const }
+  const read = (route: string) => runtime.authenticatedPost<Record<string, unknown>>(
+    route,
+    { record_uid: recordUid },
+    session,
+    signal,
+    requestOptions,
+  )
+  let data: Record<string, unknown>
+  try {
+    data = await read('/api/v1/records/receipt/get')
+  } catch (error) {
+    if (!isBackendRouteUnavailable(error)) throw error
+    try {
+      data = await read('/api/v1/records/write-receipt/get')
+    } catch (fallbackError) {
+      if (isBackendRouteUnavailable(fallbackError)) return { state: 'unavailable' }
+      throw fallbackError
+    }
+  }
+  if (data.record_uid !== recordUid || typeof data.accepted !== 'boolean') {
+    throw new ArkmePluginError('record-send-receipt-unverified', '原快记回执无法核对，请稍后重试', true, 409)
+  }
+  if (data.accepted === false) return { state: 'not_accepted' }
+  const acceptedAt = Number(data.accepted_at)
+  const completionStatus = data.completion_status === 'completed' || data.completion_status === 'pending'
+    ? data.completion_status
+    : undefined
+  if (!Number.isSafeInteger(acceptedAt) || acceptedAt <= 0 || completionStatus === undefined) {
+    throw new ArkmePluginError('record-send-receipt-unverified', '原快记回执状态未就绪，请稍后重试', true, 409)
+  }
+  const rawStatus = Number(data.record_status)
+  const rawVersion = Number(data.current_version)
+  return {
+    state: 'accepted',
+    acceptedAt,
+    completionStatus,
+    recordStatus: Number.isSafeInteger(rawStatus) && rawStatus > 0 ? rawStatus : 1,
+    currentVersion: Number.isSafeInteger(rawVersion) && rawVersion > 0 ? rawVersion : 1,
+  }
 }
 
 export class RecordService {
@@ -339,17 +400,24 @@ export class RecordService {
   private closed = false
   selfRoles?: SelfRoleService
 
-  async createPersonalRecord<T>(path: string, body: Record<string, unknown>, session?: ArkmeSessionCredentials, signal?: AbortSignal, options: Parameters<ServiceRuntime['authenticatedPost']>[4] = {}): Promise<T> {
+  async createPersonalRecord<T>(
+    path: string,
+    body: Record<string, unknown>,
+    session?: ArkmeSessionCredentials,
+    signal?: AbortSignal,
+    options: Parameters<ServiceRuntime['authenticatedPost']>[4] & { omitSelfRoleSnapshot?: boolean } = {},
+  ): Promise<T> {
+    const { omitSelfRoleSnapshot, ...postOptions } = options
     const account = session ?? await this.runtime.requireSession()
     const uid = String(body.record_uid ?? '')
-    const snapshot = await this.selfRoles?.prepare(account, uid)
+    const snapshot = omitSelfRoleSnapshot === true ? undefined : await this.selfRoles?.prepare(account, uid)
     const payload = { ...body, ...(snapshot === undefined ? {} : { self_role_snapshot: snapshot }) }
     const cache = path === '/api/v1/records/create' ? this.runtime.stateStore?.selfFeed : undefined
     const environment = this.runtime.config?.environment
     let ticket: number | undefined
     try { if (cache && environment) ticket = cache.reserve(environment, account.userId, uid) } catch { /* Sending remains available if the projection is unavailable. */ }
     try {
-      const result = await this.runtime.authenticatedPost<T>(path, payload, account, signal, options)
+      const result = await this.runtime.authenticatedPost<T>(path, payload, account, signal, postOptions)
       const receipt = objectValue(result)
       if (cache && environment && ticket !== undefined && uid && receipt.record_uid === uid && receipt.status === 1) {
         try {
@@ -1657,11 +1725,9 @@ export class RecordService {
       if(previous.textContent!==normalizedText || JSON.stringify(previous.excerpt)!==JSON.stringify(excerpt) || changedExcerptTime) {
         throw new ArkmePluginError('record-intent-conflict','发送内容已冻结，请核对原请求',false,409)
       }
-      const prepared = options.sendAtMillis === undefined
-        ? await this.refreshStalePendingSendAt(session.userId, previous)
-        : { pending: previous, refreshed: false }
-      return this.sendPending(session, prepared.pending, {
-        allowDetailReconcile: prepared.refreshed || prepared.pending.sendAtMillis !== prepared.pending.createdAtMillis,
+      return await this.sendPending(session, previous, {
+        allowRefreshStaleSendAt: options.sendAtMillis === undefined,
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
       })
     }
     const now = options.sendAtMillis ?? Date.now()
@@ -1900,26 +1966,34 @@ export class RecordService {
     return await this.runtime.stateStore.listPending(session.userId)
   }
 
-  private static readonly STALE_RETRY_SEND_AT_MS = 5 * 60 * 1000
-
-  private async refreshStalePendingSendAt(
+  private async syncPendingSendAt(
     userId: number,
     pending: ArkmePendingWrite,
-  ): Promise<{ pending: ArkmePendingWrite; refreshed: boolean }> {
-    const now = Date.now()
-    if (pending.excerpt?.kind === 'forward' || now - pending.sendAtMillis <= RecordService.STALE_RETRY_SEND_AT_MS) {
-      return { pending, refreshed: false }
+    nextSendAtMillis: number,
+  ): Promise<
+    | { readonly kind: 'ready'; readonly pending: ArkmePendingWrite }
+    | { readonly kind: 'concurrent'; readonly pending: ArkmePendingWrite }
+    | { readonly kind: 'gone' }
+  > {
+    if (nextSendAtMillis === pending.sendAtMillis) {
+      return { kind: 'ready', pending }
     }
     if (this.runtime.stateStore.updatePendingSendAt) {
-      const updated = await this.runtime.stateStore.updatePendingSendAt(userId, pending.recordUid, pending.sendAtMillis, now)
-      if (updated) return { pending: { ...pending, sendAtMillis: now }, refreshed: true }
-      const latest = (await this.runtime.stateStore.listPending(userId)).find(item => item.recordUid === pending.recordUid)
-      if (latest !== undefined) return { pending: latest, refreshed: latest.sendAtMillis !== pending.sendAtMillis }
-      return { pending, refreshed: false }
+      const updated = await this.runtime.stateStore.updatePendingSendAt(
+        userId,
+        pending.recordUid,
+        pending.sendAtMillis,
+        nextSendAtMillis,
+      )
+      if (updated) return { kind: 'ready', pending: { ...pending, sendAtMillis: nextSendAtMillis } }
+      const latest = (await this.runtime.stateStore.listPending(userId))
+        .find(item => item.recordUid === pending.recordUid)
+      if (latest === undefined) return { kind: 'gone' }
+      return { kind: 'concurrent', pending: latest }
     }
-    const target = { ...pending, sendAtMillis: now }
+    const target = { ...pending, sendAtMillis: nextSendAtMillis }
     await this.runtime.stateStore.putPending(userId, target)
-    return { pending: target, refreshed: true }
+    return { kind: 'ready', pending: target }
   }
 
   async retryPending(recordUid: string): Promise<ArkmeCreateTextResult> {
@@ -1929,16 +2003,13 @@ export class RecordService {
     if (pending === undefined) {
       throw new ArkmePluginError('outbox-entry-not-found', '待重试内容不存在', false, 404)
     }
-    const prepared = await this.refreshStalePendingSendAt(session.userId, pending)
-    return await this.sendPending(session, prepared.pending, {
-      allowDetailReconcile: prepared.refreshed || prepared.pending.sendAtMillis !== prepared.pending.createdAtMillis,
-    })
+    return await this.sendPending(session, pending, { allowRefreshStaleSendAt: true })
   }
 
   private async sendPending(
     session: ArkmeSessionCredentials,
     pending: ArkmePendingWrite,
-    options?: { allowDetailReconcile?: boolean },
+    options?: { allowRefreshStaleSendAt?: boolean; signal?: AbortSignal },
   ): Promise<ArkmeCreateTextResult> {
     try {
       const captureContext = pending.captureContext === undefined
@@ -1963,49 +2034,123 @@ export class RecordService {
         ...(hashTags.length===0 && !pending.excerpt ? {} : {content_payload:{payload_kind:1,schema_version:1,text_state:1,text_format:'plain',...(hashTags.length?{hash_tags:hashTags}:{}),...(pending.excerpt?{excerpt:pending.excerpt}:{})}}),
         send_at: sendAt,
       })
-      let confirmedSendAt = pending.sendAtMillis
-      let data:Record<string,unknown>
-      try { data = await this.createPersonalRecord<Record<string, unknown>>(
-        '/api/v1/records/create',
-        createBody(pending.sendAtMillis),
-        session,
-      ) } catch(error) {
-        // Legacy notes lack a Record create anchor. Forwarded excerpts must
-        // use the owner's immutable command receipt, including its send time.
-        const canReconcile = pending.excerpt?.kind !== 'forward'
-          && (Boolean(pending.excerpt) || options?.allowDetailReconcile === true)
+      const settleAcceptedReceipt = async (
+        currentPending: ArkmePendingWrite,
+        receipt: Extract<PersonalRecordWriteReceipt, { state: 'accepted' }>,
+      ): Promise<ArkmeCreateTextResult> => {
+        if (receipt.completionStatus === 'completed') {
+          if (receipt.currentVersion === 1 && receipt.recordStatus === 1) {
+            await this.syncCreatedRecordTags(currentPending.recordUid, ownText, session.userId, options?.signal, undefined, noteStart)
+          }
+          await this.runtime.stateStore.markSynced(session.userId, currentPending.recordUid, receipt.recordStatus, receipt.acceptedAt)
+          return { recordUid: currentPending.recordUid, status: receipt.recordStatus }
+        }
+        let synced = await this.syncPendingSendAt(session.userId, currentPending, receipt.acceptedAt)
+        if (synced.kind === 'gone') {
+          return { recordUid: currentPending.recordUid, status: receipt.recordStatus }
+        }
+        if (synced.kind === 'concurrent' && synced.pending.sendAtMillis !== receipt.acceptedAt) {
+          synced = await this.syncPendingSendAt(session.userId, synced.pending, receipt.acceptedAt)
+          if (synced.kind === 'gone') {
+            return { recordUid: currentPending.recordUid, status: receipt.recordStatus }
+          }
+        }
+        const replayed = await this.createPersonalRecord<Record<string, unknown>>(
+          '/api/v1/records/create',
+          createBody(receipt.acceptedAt),
+          session,
+          options?.signal,
+          { omitSelfRoleSnapshot: true },
+        )
+        const result = {
+          recordUid: stringValue(replayed.record_uid) || currentPending.recordUid,
+          status: numberValue(replayed.status) || receipt.recordStatus,
+        }
+        await this.syncCreatedRecordTags(result.recordUid, ownText, session.userId, options?.signal, undefined, noteStart)
+        await this.runtime.stateStore.markSynced(session.userId, currentPending.recordUid, result.status, receipt.acceptedAt)
+        return result
+      }
+
+      let effectivePending = pending
+      let refreshedSendAt = false
+      if (
+        options?.allowRefreshStaleSendAt === true
+        && effectivePending.excerpt?.kind !== 'forward'
+        && Date.now() - effectivePending.sendAtMillis > STALE_PERSONAL_SEND_AT_MS
+      ) {
+        const receipt = await readPersonalRecordWriteReceipt(this.runtime, session, effectivePending.recordUid, options.signal)
+        if (receipt.state === 'accepted') {
+          return await settleAcceptedReceipt(effectivePending, receipt)
+        }
+        if (receipt.state === 'not_accepted') {
+          const synced = await this.syncPendingSendAt(session.userId, effectivePending, Date.now())
+          if (synced.kind === 'gone') {
+            throw new ArkmePluginError('outbox-entry-not-found', '待重试内容不存在', false, 404)
+          }
+          effectivePending = synced.pending
+          refreshedSendAt = effectivePending.sendAtMillis !== pending.sendAtMillis
+        }
+      }
+
+      let confirmedSendAt = effectivePending.sendAtMillis
+      let data: Record<string, unknown>
+      try {
+        data = await this.createPersonalRecord<Record<string, unknown>>(
+          '/api/v1/records/create',
+          createBody(effectivePending.sendAtMillis),
+          session,
+          options?.signal,
+        )
+      } catch (error) {
+        // Forwarded excerpts must keep their immutable command receipt and send time.
+        const canReconcile = effectivePending.excerpt?.kind !== 'forward'
+          && (Boolean(effectivePending.excerpt) || refreshedSendAt || effectivePending.sendAtMillis !== effectivePending.createdAtMillis)
         if (!canReconcile || !isRecordCreateRejection(error)) throw error
-        const existing=await this.runtime.authenticatedPost<Record<string,unknown>>('/api/v1/records/detail',{record_uid:pending.recordUid},session,undefined,{bypassCache:true,cacheMs:0,lane:'interactive-read'})
+        let receipt: PersonalRecordWriteReceipt
+        try {
+          receipt = await readPersonalRecordWriteReceipt(this.runtime, session, effectivePending.recordUid, options?.signal)
+        } catch {
+          throw error
+        }
+        if (receipt.state === 'accepted') {
+          return await settleAcceptedReceipt(effectivePending, receipt)
+        }
+        if (receipt.state === 'not_accepted' || !effectivePending.excerpt) throw error
+        // Legacy server without /api/v1/records/receipt/get: keep conservative detail reconciliation for non-forward excerpts.
+        let existing: Record<string, unknown>
+        try {
+          existing = await this.runtime.authenticatedPost<Record<string, unknown>>(
+            '/api/v1/records/detail',
+            { record_uid: effectivePending.recordUid },
+            session,
+            options?.signal,
+            { bypassCache: true, cacheMs: 0, lane: 'interactive-read' },
+          )
+        } catch {
+          throw error
+        }
         const core=objectValue(existing.record_core),excerpt=readRecordExcerpt(objectValue(core.content_payload).excerpt,stringValue(core.text_content))
-        if(core.record_uid!==pending.recordUid||Number(core.owner_user_id)!==session.userId||Number(core.status)!==1||Number(core.content_access_state??existing.content_access_state)!==1||arkmePrivacyLockedRecord(existing)||core.text_content!==pending.textContent||JSON.stringify(excerpt)!==JSON.stringify(pending.excerpt))throw error
+        if(core.record_uid!==effectivePending.recordUid||Number(core.owner_user_id)!==session.userId||Number(core.status)!==1||Number(core.content_access_state??existing.content_access_state)!==1||arkmePrivacyLockedRecord(existing)||core.text_content!==effectivePending.textContent||JSON.stringify(excerpt)!==JSON.stringify(effectivePending.excerpt))throw error
         const at=Number(core.send_at)
         if(!Number.isSafeInteger(at)||at<=0)throw error
         confirmedSendAt = at
-        if (this.runtime.stateStore.updatePendingSendAt) {
-          await this.runtime.stateStore.updatePendingSendAt(session.userId, pending.recordUid, pending.sendAtMillis, at)
-        } else {
-          await this.runtime.stateStore.putPending(session.userId,{...pending,sendAtMillis:at})
+        const synced = await this.syncPendingSendAt(session.userId, effectivePending, at)
+        if (synced.kind === 'gone') {
+          return { recordUid: effectivePending.recordUid, status: numberValue(core.status) || 1 }
         }
-        if (options?.allowDetailReconcile === true) {
-          // Replay /api/v1/records/create with the authoritative server send_at so
-          // jotmo-record's idempotent completion pipeline finishes all read projections.
-          data = await this.createPersonalRecord<Record<string, unknown>>(
-            '/api/v1/records/create',
-            createBody(at),
-            session,
-          )
-        } else {
-          data={record_uid:pending.recordUid,status:core.status}
-        }
+        data = { record_uid: effectivePending.recordUid, status: core.status }
       }
       const result = {
-        recordUid: stringValue(data.record_uid) || pending.recordUid,
+        recordUid: stringValue(data.record_uid) || effectivePending.recordUid,
         status: numberValue(data.status),
       }
-      await this.syncCreatedRecordTags(result.recordUid, ownText, session.userId, undefined, undefined, noteStart)
-      await this.runtime.stateStore.markSynced(session.userId, pending.recordUid, result.status, confirmedSendAt)
+      await this.syncCreatedRecordTags(result.recordUid, ownText, session.userId, options?.signal, undefined, noteStart)
+      await this.runtime.stateStore.markSynced(session.userId, effectivePending.recordUid, result.status, confirmedSendAt)
       return result
     } catch (error) {
+      if (error instanceof ArkmePluginError && error.code === 'outbox-entry-not-found') {
+        throw error
+      }
       if (pending.excerpt?.kind === 'forward' && isRecordCreateRejection(error)) {
         await this.runtime.stateStore.discardPending(session.userId, pending)
       } else {

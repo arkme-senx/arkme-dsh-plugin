@@ -402,5 +402,29 @@ it('conditionally updates pending send_at_millis without resurrecting synced rec
   expect(await db.listPending(userId)).toEqual([])
   expect((await db.cachedSnapshot(userId)).items.find(item => item.recordUid === 'pending-cas-1'))
     .toMatchObject({ status: 1, localState: 'synced', sendAtMillis: created })
+
+  // Valid forward excerpt row must keep its frozen send_at_millis in SQLite.
+  await db.putPending(userId, {
+    recordUid: 'pending-forward-1',
+    textContent: '来自 私聊 · 作者\n独立摘录',
+    excerpt: {
+      schema_version: 1,
+      kind: 'forward',
+      header_end: 10,
+      quote_start: 11,
+      quote_end: 15,
+      note_start: 15,
+      frozen_digest: 'a'.repeat(64),
+    },
+    createdAtMillis: created,
+    sendAtMillis: created,
+    attempts: 1,
+  })
+  expect(await db.updatePendingSendAt(userId, 'pending-forward-1', created, refreshed)).toBe(false)
+  expect(await db.listPending(userId)).toMatchObject([{
+    recordUid: 'pending-forward-1',
+    createdAtMillis: created,
+    sendAtMillis: created,
+  }])
   db.close()
 })

@@ -7,6 +7,7 @@ import { FileTransfers, type FileTransferSendOutcome } from './services/file-tra
 import type { ChatService } from './services/chat-service.js'
 import type { MediaService } from './services/media-service.js'
 import { ArkmePluginError, type ServiceRuntime } from './services/service.js'
+import { STALE_PERSONAL_SEND_AT_MS } from './services/record-service.js'
 import { loadOptionalSharp } from './services/sharp-loader.js'
 import type { SourceService } from './services/source-service.js'
 export type { ArkmeFileSendInput, ArkmeLocalFile } from './file-transfer-contract.js'
@@ -72,12 +73,18 @@ export function createArkmeFileTransfers(options: {
           const uploaded = new Map((pending ? [] : input.fileRefs).map((ref, index) => [assets[index]!.fileAssetUid, ref]))
           ordinaryAssets.sort((a, b) => (order.get(uploaded.get(a.fileAssetUid) ?? a.fileAssetUid) ?? Infinity) - (order.get(uploaded.get(b.fileAssetUid) ?? b.fileAssetUid) ?? Infinity))
         }
+        const taskCreatedAtMillis = 'createdAtMillis' in input && typeof input.createdAtMillis === 'number'
+          ? input.createdAtMillis
+          : undefined
+        const refreshStalePersonalSendAt = taskCreatedAtMillis !== undefined
+          && Date.now() - taskCreatedAtMillis > STALE_PERSONAL_SEND_AT_MS
         let result = await options.chat.sendSourceRich(input.sourceRef, {
           ...input.content,
           ...(ordinaryAssets.length === 0 ? {} : { assets: ordinaryAssets }),
           ...(backgroundSound === undefined ? {} : { backgroundSound }),
         }, {
           recordUid: input.recordUid, relationUid: input.relationUid, expectedUserId, signal, allowPlainText: true,
+          ...(refreshStalePersonalSendAt ? { refreshStalePersonalSendAt: true } : {}),
           ...(pending ? { pendingAttachments: pending, ...(input.attachmentOrder ? { attachmentOrder: input.attachmentOrder } : {}), ...(input.backgroundSound ? { backgroundAmplitudes: input.backgroundSound.amplitudes } : {}) } : {}),
         })
         if (input.location !== undefined) {

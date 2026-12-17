@@ -824,7 +824,7 @@ export class ArkmeStateStore {
       const key = String(userId)
       const current = state.pendingByUser[key] ?? []
       const index = current.findIndex(item => item.recordUid === recordUid && item.sendAtMillis === expectedSendAtMillis)
-      if (index === -1) return
+      if (index === -1 || current[index]!.excerpt?.kind === 'forward') return
       current[index] = { ...current[index]!, sendAtMillis: nextSendAtMillis }
       state.pendingByUser[key] = current
       updated = true

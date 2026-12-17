@@ -948,6 +948,22 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
     nextSendAtMillis: number,
   ): Promise<boolean> {
     await this.ensureMigrated(userId)
+    const existing = this.database.prepare(`
+      SELECT text_content, content_payload_json, sync_state, send_at_millis
+      FROM record_cache
+      WHERE user_id = ? AND record_uid = ?
+    `).get(userId, recordUid) as {
+      text_content: string
+      content_payload_json: string | null
+      sync_state: string
+      send_at_millis: number
+    } | undefined
+    if (!existing || (existing.sync_state !== 'pending' && existing.sync_state !== 'failed') || existing.send_at_millis !== expectedSendAtMillis) {
+      return false
+    }
+    if (this.excerptFields(existing.content_payload_json, existing.text_content).excerpt?.kind === 'forward') {
+      return false
+    }
     const result = this.database.prepare(`
       UPDATE record_cache
       SET send_at_millis = ?, updated_at_millis = ?

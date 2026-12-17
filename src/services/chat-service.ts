@@ -136,7 +136,14 @@ import { MediaService, type ArkmeMediaDescriptor, type ArkmeChatMediaSource } fr
 import { MessageActionService } from './message-action-service.js'
 import { ProfileService } from './profile-service.js'
 import { ArkmePrivacyVisibilityService, arkmePrivacyLockedRecord, arkmePrivacyLockedTopic } from './privacy-visibility.js'
-import { arkmeRecordCaptureContextPayload, RecordService } from './record-service.js'
+import {
+  arkmeRecordCaptureContextPayload,
+  isRecordCreateRejection,
+  readPersonalRecordWriteReceipt,
+  RecordService,
+  STALE_PERSONAL_SEND_AT_MS,
+  type PersonalRecordWriteReceipt,
+} from './record-service.js'
 import type { ArkmeRelatedQuickNoteSourceLocator } from './related-quick-note-service.js'
 import { ArkmePluginError, ArkmeUpstreamResponseError, ServiceRuntime, objectValue, stringValue, waitForSharedRequest, type ArkmeRemoteRequestOptions } from './service.js'
 import { arkmeMentionMetadataFromRecord, arkmeMentionMetadataMentionsViewer } from '../mention-metadata.js'
@@ -5923,7 +5930,7 @@ nextPublic = next
   async sendSourceRich(
       sourceRef: string,
       input: ArkmeRichSendInput,
-      options: { recordUid?: string; relationUid?: string; expectedUserId?: number; signal?: AbortSignal; sendAtMillis?: number; pendingAttachments?: PendingAttachment[]; attachmentOrder?: string[]; backgroundAmplitudes?: number[]; allowPlainText?: true } = {},
+      options: { recordUid?: string; relationUid?: string; expectedUserId?: number; signal?: AbortSignal; sendAtMillis?: number; pendingAttachments?: PendingAttachment[]; attachmentOrder?: string[]; backgroundAmplitudes?: number[]; allowPlainText?: true; refreshStalePersonalSendAt?: boolean } = {},
     ): Promise<ArkmeSourceSendResult> {
     requireFrozenTeamSendTime(input)
       if (this.runtime.config.richMediaSendEnabled === false && (
@@ -6013,10 +6020,12 @@ nextPublic = next
           ...(options.backgroundAmplitudes?.length ? { background_sound_amplitudes: options.backgroundAmplitudes } : {}),
         }
       }
-      const sendAtMillis = options.sendAtMillis ?? input.sendAtMillis ?? Date.now()
-      const senderSnapshot = source.kind === 'send_to_self' || source.kind === 'default_category' || source.kind === 'topic'
+      const queuedSendAtMillis = options.sendAtMillis ?? input.sendAtMillis
+      let sendAtMillis = queuedSendAtMillis ?? Date.now()
+      const isPersonalRecordSource = source.kind === 'send_to_self' || source.kind === 'default_category' || source.kind === 'topic'
+      const senderSnapshot = isPersonalRecordSource
         ? await this.profile.recordSenderSnapshot?.(session) : undefined
-      const commonBody = {
+      const buildCommonBody = (sendAt: number) => ({
         record_uid: recordUid,
         template_kind: templateKind,
         display_kind: displayKind,
@@ -6026,65 +6035,110 @@ nextPublic = next
         ...(recordDurationMillis === 0 ? {} : { record_duration_millis: recordDurationMillis }),
         ...(captureContext === undefined || Object.keys(captureContext).length === 0 ? {} : { capture_context: captureContext }),
         ...(contentPayload === undefined ? {} : { content_payload: contentPayload }),
-        send_at: sendAtMillis,
+        send_at: sendAt,
+      })
+      if (isPersonalRecordSource) {
+        const createPath = source.kind === 'topic' ? '/api/v1/topics/records/create' : '/api/v1/records/create'
+        const personalBody = (sendAt: number) => source.kind === 'topic'
+          ? { topic_uid: source.ownerRef, ...buildCommonBody(sendAt) }
+          : buildCommonBody(sendAt)
+        const finishPersonalRecord = async (
+          confirmedRecordUid: string,
+          status: number,
+          confirmedSendAt: number,
+          syncTags: boolean,
+        ) => {
+          if (syncTags) {
+            await this.record.syncCreatedRecordTags?.(
+              confirmedRecordUid,
+              textContent,
+              session.userId,
+              options.signal,
+              input.textFormat,
+            )
+          }
+          await this.realtime.invalidateRecordProjection({ contentOnly: true })
+          return await this.withConfirmedSendReferences({
+            sourceRef,
+            itemUid: confirmedRecordUid,
+            status,
+            localState: 'synced',
+          }, session, {
+            sourceKind: 'record',
+            sourceOwnerRef: source.ownerRef,
+            recordUid,
+            title,
+            textContent,
+            textFormat: input.textFormat ?? 'plain',
+            sendAtMillis: confirmedSendAt,
+            templateKind,
+            displayKind,
+            assets,
+          })
+        }
+        const settlePersonalReceipt = async (receipt: Extract<PersonalRecordWriteReceipt, { state: 'accepted' }>) => {
+          if (receipt.completionStatus === 'completed') {
+            return await finishPersonalRecord(
+              recordUid,
+              receipt.recordStatus,
+              receipt.acceptedAt,
+              receipt.currentVersion === 1 && receipt.recordStatus === 1,
+            )
+          }
+          const replayed = await this.record.createPersonalRecord<Record<string, unknown>>(
+            createPath,
+            personalBody(receipt.acceptedAt),
+            session,
+            options.signal,
+            { trackWriteOutcome: true, omitSelfRoleSnapshot: true },
+          )
+          return await finishPersonalRecord(
+            stringValue(replayed.record_uid).trim() || recordUid,
+            numberValue(replayed.status) || receipt.recordStatus,
+            receipt.acceptedAt,
+            true,
+          )
+        }
+        if (
+          options.refreshStalePersonalSendAt === true
+          && queuedSendAtMillis !== undefined
+          && Date.now() - queuedSendAtMillis > STALE_PERSONAL_SEND_AT_MS
+        ) {
+          const receipt = await readPersonalRecordWriteReceipt(this.runtime, session, recordUid, options.signal)
+          if (receipt.state === 'accepted') {
+            return await settlePersonalReceipt(receipt)
+          }
+          if (receipt.state === 'not_accepted') {
+            sendAtMillis = Date.now()
+          }
+        }
+        try {
+          const result = await this.record.createPersonalRecord<Record<string, unknown>>(
+            createPath,
+            personalBody(sendAtMillis),
+            session,
+            options.signal,
+            { trackWriteOutcome: true },
+          )
+          return await finishPersonalRecord(
+            stringValue(result.record_uid).trim() || recordUid,
+            numberValue(result.status),
+            sendAtMillis,
+            true,
+          )
+        } catch (error) {
+          if (options.refreshStalePersonalSendAt !== true || !isRecordCreateRejection(error)) throw error
+          let receipt: PersonalRecordWriteReceipt
+          try {
+            receipt = await readPersonalRecordWriteReceipt(this.runtime, session, recordUid, options.signal)
+          } catch {
+            throw error
+          }
+          if (receipt.state !== 'accepted') throw error
+          return await settlePersonalReceipt(receipt)
+        }
       }
-      if (source.kind === 'send_to_self' || source.kind === 'default_category') {
-        const result = await this.record.createPersonalRecord<Record<string, unknown>>(
-          '/api/v1/records/create', commonBody, session, options.signal, { trackWriteOutcome: true },
-        )
-        await this.record.syncCreatedRecordTags?.(
-          stringValue(result.record_uid).trim() || recordUid,
-          textContent,
-          session.userId, options.signal, input.textFormat,
-        )
-        await this.realtime.invalidateRecordProjection({ contentOnly: true })
-        return await this.withConfirmedSendReferences({
-          sourceRef,
-          itemUid: stringValue(result.record_uid).trim() || recordUid,
-          status: numberValue(result.status),
-          localState: 'synced',
-        }, session, {
-          sourceKind: 'record',
-          sourceOwnerRef: source.ownerRef,
-          recordUid,
-          title,
-          textContent,
-          textFormat: input.textFormat ?? 'plain',
-          sendAtMillis,
-          templateKind,
-          displayKind,
-          assets,
-        })
-      }
-      if (source.kind === 'topic') {
-        const result = await this.record.createPersonalRecord<Record<string, unknown>>(
-          '/api/v1/topics/records/create', { topic_uid: source.ownerRef, ...commonBody }, session, options.signal,
-          { trackWriteOutcome: true },
-        )
-        await this.record.syncCreatedRecordTags?.(
-          stringValue(result.record_uid).trim() || recordUid,
-          textContent,
-          session.userId, options.signal, input.textFormat,
-        )
-        await this.realtime.invalidateRecordProjection({ contentOnly: true })
-        return await this.withConfirmedSendReferences({
-          sourceRef,
-          itemUid: stringValue(result.record_uid).trim() || recordUid,
-          status: numberValue(result.status),
-          localState: 'synced',
-        }, session, {
-          sourceKind: 'record',
-          sourceOwnerRef: source.ownerRef,
-          recordUid,
-          title,
-          textContent,
-          textFormat: input.textFormat ?? 'plain',
-          sendAtMillis,
-          templateKind,
-          displayKind,
-          assets,
-        })
-      }
+      const commonBody = buildCommonBody(sendAtMillis)
       const result = await this.sourceMessageCreation<Record<string, unknown>>(source,
         '/api/v1/chats/records/send',
         { chat_session_uid: source.ownerRef, rel_uid: relationUid, ...commonBody, ...(input.representation===undefined?{}:{representation:await new GroupRepresentationCodec(this.runtime).selection(input.representation,session.userId)}) },
@@ -6384,6 +6438,15 @@ nextPublic = next
   async confirmSourceSend(input:import('../file-transfer-contract.js').ArkmeFileSendInput,signal?:AbortSignal):Promise<ArkmeSourceSendResult|undefined|null|false>{
     const session=await this.runtime.requireSession(),source=await this.source.openSourceRef(input.sourceRef,session.userId)
     if (source.kind === 'send_to_self' || source.kind === 'default_category' || source.kind === 'topic') {
+      const receipt = await readPersonalRecordWriteReceipt(this.runtime, session, input.recordUid, signal)
+      if (receipt.state === 'not_accepted') return false
+      if (receipt.state === 'accepted') {
+        // Pending completion means server core write landed but projections/relations
+        // are not complete yet; return negative so FileTransfers replays idempotent create.
+        if (receipt.completionStatus === 'pending') return false
+        await this.realtime?.invalidateRecordProjection?.({ contentOnly: true })
+        return { sourceRef: input.sourceRef, itemUid: input.recordUid, status: receipt.recordStatus, localState: 'synced' }
+      }
       let data: Record<string, unknown>
       try {
         data = await this.runtime.authenticatedPost<Record<string, unknown>>('/api/v1/records/detail',

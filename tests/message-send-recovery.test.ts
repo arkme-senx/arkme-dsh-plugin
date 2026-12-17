@@ -3,8 +3,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { FileTransfers, type FileTransferPorts } from '../src/services/file-transfers.js'
-import { ArkmePluginError } from '../src/services/service.js'
+import { ArkmePluginError, ServiceRuntime, type ArkmeServiceConfig } from '../src/services/service.js'
 import { ChatService } from '../src/services/chat-service.js'
+import { RecordService } from '../src/services/record-service.js'
 import { createArkmeFileTransfers } from '../src/file-transfer-owner.js'
 import type { ArkmeFileSendTask } from '../src/file-transfer-contract.js'
 
@@ -253,21 +254,175 @@ it('honors Retry-After and stops recovery when the account disappears', async ()
   f.setUser(99); await vi.advanceTimersByTimeAsync(1); await f.owner.settled()
   expect(f.send).toHaveBeenCalledOnce(); expect(vi.getTimerCount()).toBe(0)
 })
-it('recognizes only an exact missing Record as a negative receipt', async () => {
+it('reconciles personal record receipts via /records/receipt/get and falls back to exact missing /records/detail on legacy servers', async () => {
   const post = vi.fn()
+  const invalidateRecordProjection = vi.fn(async () => {})
   const service = {
     runtime: { requireSession: async () => ({ userId: 42 }), authenticatedPost: post },
     source: { openSourceRef: async () => ({ kind: 'topic', ownerRef: 'topic' }) },
+    realtime: { invalidateRecordProjection },
   } as unknown as ChatService
   const check = () => ChatService.prototype.confirmSourceSend.call(service, input)
-  post.mockRejectedValueOnce(new ArkmePluginError('arkme-code-40001', 'record is not found（服务错误码 40001）', false, 502))
+
+  // Primary receipt endpoint: exact not_accepted, pending completion (forces replay), and completed.
+  post.mockResolvedValueOnce({ record_uid: input.recordUid, accepted: false, record_exists: false })
   await expect(check()).resolves.toBe(false)
-  post.mockRejectedValueOnce(new ArkmePluginError('arkme-code-40001', 'record is private', false, 502))
+  post.mockResolvedValueOnce({
+    record_uid: input.recordUid, accepted: true, accepted_at: 1000,
+    record_exists: true, record_status: 1, current_version: 1, completion_status: 'pending',
+  })
+  await expect(check()).resolves.toBe(false)
+  post.mockResolvedValueOnce({
+    record_uid: input.recordUid, accepted: true, accepted_at: 1000,
+    record_exists: true, record_status: 1, current_version: 2, completion_status: 'completed',
+  })
+  await expect(check()).resolves.toMatchObject({ itemUid: input.recordUid, status: 1, localState: 'synced' })
+  expect(invalidateRecordProjection).toHaveBeenCalledTimes(1)
+
+  // Legacy fallback when both /records/receipt/get and /records/write-receipt/get return 404.
+  const route404 = () => new ArkmePluginError('arkme-http-404', 'not found', false, 404, { upstreamStatus: 404 })
+  post.mockRejectedValueOnce(route404()).mockRejectedValueOnce(route404())
+    .mockRejectedValueOnce(new ArkmePluginError('arkme-code-40001', 'record is not found（服务错误码 40001）', false, 502))
+  await expect(check()).resolves.toBe(false)
+  post.mockRejectedValueOnce(route404()).mockRejectedValueOnce(route404())
+    .mockRejectedValueOnce(new ArkmePluginError('arkme-code-40001', 'record is private', false, 502))
   await expect(check()).rejects.toMatchObject({ code: 'arkme-code-40001' })
-  post.mockResolvedValueOnce({ record_core: { record_uid: input.recordUid, owner_user_id: 99, status: 1 } })
+  post.mockRejectedValueOnce(route404()).mockRejectedValueOnce(route404())
+    .mockResolvedValueOnce({ record_core: { record_uid: input.recordUid, owner_user_id: 99, status: 1 } })
   await expect(check()).rejects.toMatchObject({ code: 'record-send-receipt-unverified' })
-  post.mockResolvedValueOnce({ record_core: { record_uid: input.recordUid, owner_user_id: 42, status: 1 } })
+  post.mockRejectedValueOnce(route404()).mockRejectedValueOnce(route404())
+    .mockResolvedValueOnce({ record_core: { record_uid: input.recordUid, owner_user_id: 42, status: 1 } })
   await expect(check()).resolves.toMatchObject({ itemUid: input.recordUid, localState: 'synced' })
+})
+
+it('refreshes stale (>5m) send_at on desktop FileTransfers send_to_self retry and replays authoritative send_at on pending completion without mutating disk task.content (R1-002)', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'arkme self durable stale retry '))
+  directories.push(directory)
+  vi.useFakeTimers({ toFake: ['Date'] })
+  const baseTime = 1_700_000_000_000
+  const retryTime = baseTime + 10 * 60 * 1000
+  vi.setSystemTime(baseTime)
+
+  const recordUidRefresh = '10000000-0000-4000-8000-000000000001'
+  const recordUidPending = '10000000-0000-4000-8000-000000000002'
+  const recordUidCompleted = '10000000-0000-4000-8000-000000000003'
+  const config = {
+    environment: 'test', authBaseUrl: 'https://auth.test', subjectBaseUrl: 'https://subject.test',
+    recordBaseUrl: 'https://record.test', chatBaseUrl: 'https://chat.test', botBaseUrl: 'https://bot.test',
+    imBaseUrl: 'https://im.test', webrtcBaseUrl: 'https://webrtc.test', worldBaseUrl: 'https://world.test',
+    relationBaseUrl: 'https://relation.test', intelligentBaseUrl: 'https://intelligent.test',
+    routePath: '/arkme-self/api', audioBaseUrl: 'https://audio.test', requestTimeoutMs: 5_000,
+    maxTextLength: 20_000, geetestCaptchaId: 'captcha-test-id-1234567890', interwovenMomentsEnabled: true,
+  } as ArkmeServiceConfig
+  const sessions = {
+    async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+    async write() {}, async delete() {},
+  }
+  const stateStore = { uniqueCode: async () => 'test-signing-key' }
+  const requests: Array<{ path: string; body: Record<string, unknown>; failPhase: boolean }> = []
+  let failPhase = true
+  const fetchImpl = vi.fn(async (urlInput, init) => {
+    const path = new URL(String(urlInput)).pathname
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+    requests.push({ path, body, failPhase })
+    if (path === '/api/v1/records/attachments/capability') {
+      return new Response(JSON.stringify({ code: 0, data: { supported: false } }), { status: 200 })
+    }
+    if (path === '/api/v1/records/create') {
+      if (failPhase) {
+        throw new TypeError('connection dropped after server write')
+      }
+      return new Response(JSON.stringify({ code: 0, data: { record_uid: body.record_uid, status: 1 } }), { status: 200 })
+    }
+    if (path === '/api/v1/records/receipt/get') {
+      if (body.record_uid === recordUidRefresh) {
+        return new Response(JSON.stringify({
+          code: 0, data: { record_uid: recordUidRefresh, revision_uid: '', accepted: false, record_exists: false },
+        }), { status: 200 })
+      }
+      if (body.record_uid === recordUidPending) {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            record_uid: recordUidPending, revision_uid: '', accepted: true, accepted_version: 1,
+            accepted_at: baseTime, record_exists: true, record_status: 1, current_version: 1, completion_status: 'pending',
+          },
+        }), { status: 200 })
+      }
+      if (body.record_uid === recordUidCompleted) {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            record_uid: recordUidCompleted, revision_uid: '', accepted: true, accepted_version: 1,
+            accepted_at: baseTime, record_exists: true, record_status: 1, current_version: 2, completion_status: 'completed',
+          },
+        }), { status: 200 })
+      }
+    }
+    throw new Error(`unexpected ${path}`)
+  }) as typeof fetch
+
+  const runtime = new ServiceRuntime(config, sessions, stateStore as never, fetchImpl)
+  const source = {
+    openSourceRef: async () => ({ kind: 'send_to_self' as const, ownerRef: 'self' }),
+    sourceScopeKey: async () => 'self',
+  }
+  const record = new RecordService(runtime, {} as never, source as never)
+  record.selfRoles = {
+    prepare: vi.fn(async () => ({ role_id: 'role-1', name: '角色' })),
+    acknowledge: vi.fn(async () => {}),
+  } as never
+  const realtime = { invalidateRecordProjection: vi.fn(async () => {}) }
+  const chat = new ChatService(
+    runtime, source as never, {} as never, {} as never, record, {} as never, {} as never, {} as never, realtime as never,
+  )
+  const owner = createArkmeFileTransfers({
+    directory,
+    maxUploadBytes: 1024,
+    runtime,
+    source: source as never,
+    media: {} as never,
+    chat,
+  })!
+  owners.push(owner)
+
+  const makeInput = (recordUid: string, textContent: string) => ({
+    sourceRef: 'self-source',
+    recordUid,
+    relationUid: recordUid,
+    fileRefs: [],
+    content: { textContent, sendAtMillis: baseTime },
+  })
+
+  // Run each case sequentially so ordered same-source text tasks never mask one another.
+  for (const [uid, text] of [
+    [recordUidRefresh, '离线超时重传快记'],
+    [recordUidPending, '首发部分落库快记'],
+    [recordUidCompleted, '首发已完成快记'],
+  ] as const) {
+    failPhase = true
+    vi.setSystemTime(baseTime)
+    const task = await owner.enqueue(makeInput(uid, text))
+    await owner.settled()
+
+    failPhase = false
+    vi.setSystemTime(retryTime)
+    await owner.retry(task.taskRef)
+    await owner.settled()
+    expect((await owner.tasks()).find(t => t.taskRef === task.taskRef)).toMatchObject({
+      state: 'sent',
+      createdAtMillis: baseTime,
+      content: { sendAtMillis: baseTime },
+    })
+  }
+
+  const retryCreates = requests.filter(r => !r.failPhase && r.path === '/api/v1/records/create')
+  expect(retryCreates.map(r => [r.body.record_uid, r.body.send_at, r.body.self_role_snapshot !== undefined])).toEqual([
+    [recordUidRefresh, retryTime, true],
+    [recordUidPending, baseTime, false],
+  ])
+  // Completed v2 record settled directly via receipt without any create replay after initial drop.
+  expect(retryCreates.some(r => r.body.record_uid === recordUidCompleted)).toBe(false)
 })
 
 it.each(['private_chat', 'group_chat'])('holds scalar %s messages until a lost receipt resolves across restart', async kind => {
