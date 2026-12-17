@@ -8521,7 +8521,7 @@ nextPublic = next
       attemptedSendAt?: number,
     ) => {
       const receiptActiveV1 = isAuthoritativeActiveV1Record(receipt.recordStatus, receipt.currentVersion)
-      if (receipt.completionStatus === 'completed' && (mode === 'precheck' || !receiptActiveV1)) {
+      if (receipt.completionStatus === 'completed' && !receiptActiveV1) {
         return await finish(
           input.recordUid,
           receipt.recordStatus,

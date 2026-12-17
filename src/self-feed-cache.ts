@@ -236,10 +236,17 @@ export class SelfFeedCache {
         && deletions.every(row => (versions.get(String(row.uid)) ?? 0) > Number(row.version))
         && minVersions.every(row => (versions.get(String(row.uid)) ?? 0) > Number(row.version))
       if (publish) {
-        if (deletions.length) this.db.prepare(`DELETE FROM self_feed_deletions WHERE environment=? AND user_id=?
-          AND uid IN (SELECT value FROM json_each(?))`).run(environment, user, JSON.stringify(ids))
-        if (minVersions.length) this.db.prepare(`DELETE FROM self_feed_min_versions WHERE environment=? AND user_id=?
-          AND uid IN (SELECT value FROM json_each(?))`).run(environment, user, JSON.stringify(ids))
+        if (deletions.length) {
+          // Keep the cleared deletion version as a persistent min-version floor so higher-ticket
+          // stale pages read before deletion/restore cannot overwrite the restored record.
+          const keepFloor = this.db.prepare(`INSERT INTO self_feed_min_versions VALUES(?,?,?,?)
+            ON CONFLICT(environment,user_id,uid) DO UPDATE SET version=max(version,excluded.version)`)
+          for (const row of deletions) {
+            keepFloor.run(environment, user, String(row.uid), Number(row.version))
+          }
+          this.db.prepare(`DELETE FROM self_feed_deletions WHERE environment=? AND user_id=?
+            AND uid IN (SELECT value FROM json_each(?))`).run(environment, user, JSON.stringify(ids))
+        }
         this.db.prepare('INSERT INTO self_feed_ranges VALUES(?,?,?,?,?,?,?)').run(ticket, environment, user,
           upper?.sendAtMillis ?? null, upper?.itemUid ?? null, lower?.sendAtMillis ?? null, lower?.itemUid ?? null)
         // A late request older than the bounded ordering log must revalidate.

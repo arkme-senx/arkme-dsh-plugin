@@ -2112,7 +2112,7 @@ export class RecordService {
         mode: 'precheck' | 'after-rejection' = 'precheck',
       ): Promise<ArkmeCreateTextResult> => {
         const receiptActiveV1 = isAuthoritativeActiveV1Record(receipt.recordStatus, receipt.currentVersion)
-        if (receipt.completionStatus === 'completed' && (mode === 'precheck' || !receiptActiveV1)) {
+        if (receipt.completionStatus === 'completed' && !receiptActiveV1) {
           return await settleConfirmedOutcome(currentPending, {
             recordUid: currentPending.recordUid,
             status: receipt.recordStatus,

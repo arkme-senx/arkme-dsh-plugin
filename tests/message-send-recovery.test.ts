@@ -625,6 +625,7 @@ it('refreshes stale (>5m) send_at on desktop FileTransfers send_to_self retry an
   })
   expect(legacyRequests.filter(r => r.path === '/api/v1/records/create').map(r => [r.body.record_uid, r.body.send_at])).toEqual([
     [legacyUnacceptedUid, legacyNow],
+    [legacyAcceptedUid, baseTime],
   ])
 })
 
@@ -1422,6 +1423,18 @@ it('preserves backend 40001 rejection on conflicting body/topic sends while sett
     await expect(chat.sendSourceRich('topic-B', { textContent: '#冲突 换了主题', sendAtMillis: baseTime }, {
       recordUid: topicRaceConflictUid, allowPlainText: true, refreshStalePersonalSendAt: true,
     })).rejects.toMatchObject({ code: 'arkme-code-40001' })
+    expect(requests.filter(r => r.path === '/api/v1/records/tags/set')).toEqual([])
+
+    // 3b. >5m precheck directly hitting an existing active v1 record in Topic A STILL replays create(accepted_at)
+    //     so Topic B / conflicting body is rejected by jotmo-record instead of settling from UID receipt alone (R8-002).
+    requests.length = 0
+    vi.setSystemTime(retryAfter5m + 5_000)
+    await expect(chat.sendSourceRich('topic-B', { textContent: '#预查冲突 主题B复用主题A的UID', sendAtMillis: baseTime }, {
+      recordUid: existingTopicAUid, allowPlainText: true, refreshStalePersonalSendAt: true,
+    })).rejects.toMatchObject({ code: 'arkme-code-40001' })
+    expect(requests.filter(r => r.path === '/api/v1/topics/records/create').map(r => [r.body.topic_uid, r.body.send_at])).toEqual([
+      ['topic-B', baseTime],
+    ])
     expect(requests.filter(r => r.path === '/api/v1/records/tags/set')).toEqual([])
 
     // 4. Forwarded topic excerpt hitting 40001 does NOT query receipt and preserves frozen rejection semantics.

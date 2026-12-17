@@ -1129,6 +1129,12 @@ describe('RecordService', () => {
         if (path === '/api/v1/records/receipt/get') {
           return new Response(JSON.stringify({ code: 0, data: receiptByUid.get(String(body.record_uid)) }), { status: 200 })
         }
+        if (path === '/api/v1/records/create') {
+          return new Response(JSON.stringify({
+            code: 0,
+            data: { record_uid: body.record_uid, status: 1, version: 1, send_at: body.send_at },
+          }), { status: 200 })
+        }
         if (path === '/api/v1/records/tags/set') {
           return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 })
         }
@@ -1465,9 +1471,12 @@ describe('RecordService', () => {
         [restoredUid, '回收站恢复后的磁盘v3正文', 3],
       ])
 
-      // Later authoritative v2 edit & v3 restored commits succeed cleanly.
-      const freshV2Ticket = db.selfFeed.reserve('test', 42)
-      expect(db.selfFeed.commit('test', 42, freshV2Ticket, undefined, {
+      // Later authoritative v2 edit & v3 restored commits succeed cleanly while retaining version floors
+      // so higher-ticket stale reads started before edit/restore still cannot overwrite disk rows (R8-001).
+      const lowTicket1 = db.selfFeed.reserve('test', 42)
+      const lowTicket2 = db.selfFeed.reserve('test', 42)
+      const highStaleTicket = db.selfFeed.reserve('test', 42)
+      expect(db.selfFeed.commit('test', 42, lowTicket1, undefined, {
         items: [
           baseItem(editedUid, '权威新版v2正文', 2),
           baseItem(deletedUid, '回收站恢复后的v3正文', 3),
@@ -1475,7 +1484,36 @@ describe('RecordService', () => {
         ],
         hasMore: false,
       })).toBe(true)
-      expect(db.selfFeed.read('test', 42, undefined, 20).map(i => i.itemUid).sort()).toEqual([editedUid, deletedUid, restoredUid].sort())
+      // Re-running reconciliation when v2/v3 is already cached keeps version floors intact.
+      db.selfFeed.reconcileSupersededReceipt('test', 42, editedUid, 1, 2)
+      db.selfFeed.reconcileSupersededReceipt('test', 42, deletedUid, 2, 2)
+      expect(db.selfFeed.commit('test', 42, lowTicket2, undefined, {
+        items: [
+          baseItem(editedUid, '权威新版v2正文', 2),
+          baseItem(deletedUid, '回收站恢复后的v3正文', 3),
+          baseItem(restoredUid, '回收站恢复后的磁盘v3正文', 3),
+        ],
+        hasMore: false,
+      })).toBe(true)
+      // Higher-ticket late reads carrying stale v1 (edited) or pre-delete v2 (restored) MUST be rejected.
+      expect(db.selfFeed.commit('test', 42, highStaleTicket, undefined, {
+        items: [baseItem(editedUid, '高票号迟到的旧v1正文', 1)],
+        hasMore: false,
+      })).toBe(false)
+      const highStaleRestoredTicket = db.selfFeed.reserve('test', 42)
+      expect(db.selfFeed.commit('test', 42, highStaleRestoredTicket, undefined, {
+        items: [baseItem(deletedUid, '高票号迟到的删除前v2正文', 2)],
+        hasMore: false,
+      })).toBe(false)
+
+      // Reopen SQLite from disk again to prove v2 & restored v3 survive interleaved high-ticket stale reads.
+      db.close()
+      db = new ArkmeLocalDatabase(directory, new ArkmeStateStore(directory))
+      expect(db.selfFeed.read('test', 42, undefined, 20).map(i => [i.itemUid, i.textContent, i.recordVersion]).sort()).toEqual([
+        [editedUid, '权威新版v2正文', 2],
+        [deletedUid, '回收站恢复后的v3正文', 3],
+        [restoredUid, '回收站恢复后的磁盘v3正文', 3],
+      ].sort())
     } finally {
       db?.close()
       await rm(directory, { recursive: true, force: true })
