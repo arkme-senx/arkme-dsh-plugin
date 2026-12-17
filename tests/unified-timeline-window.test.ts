@@ -1,6 +1,12 @@
 import { describe, expect, it, vi } from 'vitest'
-import { recoverLocalOnlyOlderWindow, refreshUnifiedTimelineWindow } from '../src/client/unified-timeline-window.js'
-import { isLocalSliceRecoveryAcceptable, locateLocalSliceAroundAnchor } from '../src/client/conversation-timeline-coordinator.js'
+import {
+  isLocalSliceRecoveryAcceptable,
+  locateLocalSliceAroundAnchor,
+  recoverLocalOnlyOlderWindow,
+  refreshUnifiedTimelineWindow,
+  resolveLocalSliceCommitViewport,
+} from '../src/client/unified-timeline-window.js'
+import { invalidatesTimelineAccess } from '../src/client/conversation-timeline-refresh.js'
 import { ArkmeClientError } from '../src/client/api.js'
 import { reconcileUnifiedTimeline } from '../src/unified-timeline-reconcile.js'
 import { CHAT_TIMELINE_SOURCES, type ArkmeUnifiedTimelineEvent, type ArkmeUnifiedTimelineWindow } from '../src/unified-chat-timeline.js'
@@ -249,5 +255,105 @@ describe('local-only slice deterministic single-anchor recovery', () => {
     const readOldest = vi.fn(async () => page(window(events.slice(0, 20))))
     await recoverLocalOnlyOlderWindow(localSlice, readOldest, signal())
     expect(readOldest).toHaveBeenCalledExactlyOnceWith({ unified: { mode: 'around', itemUid: 'rec-1', recordOwnerUserId: 2 } })
+  })
+
+  it('distinguishes chat_timeline_anchor_not_found from bare 2001 revocation in invalidatesTimelineAccess', () => {
+    const anchorMissing = new ArkmeClientError({
+      code: 'arkme-code-2001',
+      message: '锚点不存在',
+      retryable: false,
+      reason: 'chat_timeline_anchor_not_found',
+    })
+    const bareRevoked = new ArkmeClientError({
+      code: 'arkme-code-2001',
+      message: '会话不存在或无权访问',
+      retryable: false,
+    })
+    expect(invalidatesTimelineAccess(anchorMissing, true)).toBe(false)
+    expect(invalidatesTimelineAccess(anchorMissing, false)).toBe(false)
+    expect(invalidatesTimelineAccess(bareRevoked, true)).toBe(true)
+    expect(invalidatesTimelineAccess(bareRevoked, false)).toBe(false)
+  })
+
+  it('requires a visible intersecting surviving row when committing a fallback replacement (R5-002)', () => {
+    const card = worldCard('world-1', 1)
+    const m2 = msg(2)
+    const prev = { ...window([card, m2]), windowTokens: [] }
+    const nextAuth = window([m2])
+    nextAuth.sources.find(s => s.source === 'world_public')!.status = 'not_applicable'
+
+    // Card is the only visible row; fallback m2 is offscreen -> must reject replacement.
+    expect(resolveLocalSliceCommitViewport({
+      previousWindow: prev,
+      previousMode: 'latest',
+      nextWindow: nextAuth,
+      nextMode: 'around',
+      rebuiltFromLocalOlder: false,
+      viewport: { scrollTop: 200, stickToBottom: false, anchorId: 'world-1', anchorOffset: 20 },
+      unmountedVirtualScroll: false,
+      liveDomReady: true,
+      visibleRows: [{ anchorId: 'world-1', anchorOffset: 20 }],
+      preferredFallbackAnchorId: 'message:ev-msg-2',
+    })).toEqual({ acceptable: false })
+
+    // Community-welcome is the only visible row in around mode -> must reject replacement.
+    expect(resolveLocalSliceCommitViewport({
+      previousWindow: prev,
+      previousMode: 'latest',
+      nextWindow: nextAuth,
+      nextMode: 'around',
+      rebuiltFromLocalOlder: false,
+      viewport: { scrollTop: 100, stickToBottom: false, anchorId: 'community-welcome:1', anchorOffset: 10 },
+      unmountedVirtualScroll: false,
+      liveDomReady: true,
+      visibleRows: [{ anchorId: 'community-welcome:1', anchorOffset: 10 }],
+      preferredFallbackAnchorId: 'message:ev-msg-2',
+    })).toEqual({ acceptable: false })
+
+    // Once m2 intersects the viewport, commit directly with m2's measured live pixel offset.
+    expect(resolveLocalSliceCommitViewport({
+      previousWindow: prev,
+      previousMode: 'latest',
+      nextWindow: nextAuth,
+      nextMode: 'around',
+      rebuiltFromLocalOlder: false,
+      viewport: { scrollTop: 240, stickToBottom: false, anchorId: 'world-1', anchorOffset: -180 },
+      unmountedVirtualScroll: false,
+      liveDomReady: true,
+      visibleRows: [
+        { anchorId: 'world-1', anchorOffset: -180 },
+        { anchorId: 'message:ev-msg-2', anchorOffset: 220 },
+      ],
+      preferredFallbackAnchorId: 'message:ev-msg-2',
+    })).toEqual({
+      acceptable: true,
+      viewport: { scrollTop: 240, stickToBottom: false, anchorId: 'message:ev-msg-2', anchorOffset: 220 },
+    })
+
+    // Cold-start keeps persisted viewport when original anchor survives; rejects unmeasured offscreen fallback.
+    expect(resolveLocalSliceCommitViewport({
+      previousWindow: prev,
+      previousMode: 'around',
+      nextWindow: nextAuth,
+      nextMode: 'around',
+      rebuiltFromLocalOlder: false,
+      viewport: { scrollTop: 500, stickToBottom: false, anchorId: 'message:ev-msg-2', anchorOffset: 40 },
+      unmountedVirtualScroll: false,
+      liveDomReady: false,
+    })).toEqual({
+      acceptable: true,
+      viewport: { scrollTop: 500, stickToBottom: false, anchorId: 'message:ev-msg-2', anchorOffset: 40 },
+    })
+    expect(resolveLocalSliceCommitViewport({
+      previousWindow: prev,
+      previousMode: 'around',
+      nextWindow: nextAuth,
+      nextMode: 'around',
+      rebuiltFromLocalOlder: false,
+      viewport: { scrollTop: 500, stickToBottom: false, anchorId: 'world-1', anchorOffset: 40 },
+      unmountedVirtualScroll: false,
+      liveDomReady: false,
+      preferredFallbackAnchorId: 'message:ev-msg-2',
+    })).toEqual({ acceptable: false })
   })
 })

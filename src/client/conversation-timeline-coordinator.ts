@@ -1,11 +1,8 @@
 import {
   unifiedTimelineEventMatchesAnchorId,
-  unifiedTimelineEventRowId,
   type ArkmeUnifiedTimelineEvent,
   type ArkmeUnifiedTimelineWindow,
 } from '../unified-chat-timeline.js'
-import { recordOwnerId } from '../record-owner-id.js'
-import type { ArkmeTimelineCursor } from '../types.js'
 import type {
   ArkmeChatTimelineSourceDeltaSnapshot,
   ArkmeInterwovenSourceInvalidationSnapshot,
@@ -15,6 +12,24 @@ import type {
   ArkmeConversationViewportSnapshot,
 } from './conversation-memory-cache.js'
 import { conversationViewportAroundCursor } from './conversation-timeline-refresh.js'
+import {
+  findNearestAnchorableEvent,
+  isLocalSliceRecoveryAcceptable,
+  locateLocalSliceAroundAnchor,
+  resolveLocalSliceCommitViewport,
+  unifiedWindowContainsAnchor,
+  unifiedWindowSourceAuthoritative,
+  type LocalSliceAroundAnchorPlan,
+} from './unified-timeline-window.js'
+
+export {
+  isLocalSliceRecoveryAcceptable,
+  locateLocalSliceAroundAnchor,
+  resolveLocalSliceCommitViewport,
+  unifiedWindowContainsAnchor,
+  unifiedWindowSourceAuthoritative,
+  type LocalSliceAroundAnchorPlan,
+}
 
 const MAX_TRACKED_WATERMARK_SOURCES = 128
 const MAX_MEMBER_PROFILE_RETRIES = 2
@@ -474,33 +489,6 @@ export type WindowInvalidRecoveryPlan =
 
 const WINDOW_EXPIRED_PRESERVE_ERROR = '阅读窗口已过期，已保留当前位置，请通过搜索或日历重新定位'
 
-function isRenderableTimelineEvent(event: ArkmeUnifiedTimelineEvent): boolean {
-  if (event.kind === 'message' && event.contentStatus === 'unavailable') return false
-  if (event.kind === 'notice' && event.hidden === true) return false
-  return true
-}
-
-export function unifiedWindowContainsAnchor(
-  unified: Pick<ArkmeUnifiedTimelineWindow, 'events'> | undefined,
-  anchorId: string,
-): boolean {
-  return unified?.events.some(event => isRenderableTimelineEvent(event) && unifiedTimelineEventMatchesAnchorId(event, anchorId)) === true
-}
-
-/**
- * Returns true when `source` is authoritatively accounted for in `unified` (i.e. not a transient `gap`),
- * allowing a missing non-anchorable card to be treated as filtered rather than timed out.
- */
-export function unifiedWindowSourceAuthoritative(
-  unified: Pick<ArkmeUnifiedTimelineWindow, 'sources' | 'complete'> | undefined,
-  source: ArkmeUnifiedTimelineEvent['source'] | undefined,
-): boolean {
-  if (unified === undefined) return false
-  if (source === undefined) return unified.complete
-  const status = unified.sources.find(entry => entry.source === source)
-  return status !== undefined ? status.status !== 'gap' : unified.complete
-}
-
 /**
  * Resolves the viewport snapshot right before committing a rebuilt window so user scrolling
  * while the recovery request was in flight is preserved whenever the currently visible row
@@ -546,147 +534,6 @@ export function resolveRebuiltViewport(params: {
     return { scrollTop: liveViewport.scrollTop, stickToBottom: false }
   }
   return plannedViewport
-}
-
-interface AnchorableEventLocator {
-  readonly anchorId: string
-  readonly messageAnchor?: { readonly itemUid: string; readonly recordOwnerUserId: number | string }
-  readonly contextRef?: string
-  readonly systemRef?: string
-}
-
-function eventAroundLocator(event: ArkmeUnifiedTimelineEvent): AnchorableEventLocator | undefined {
-  if (!isRenderableTimelineEvent(event)) return undefined
-  if (event.kind === 'message') {
-    const itemUid = event.item.itemUid.trim()
-    const owner = recordOwnerId(event.item.recordOwnerUserId)
-    if (itemUid && owner) {
-      return {
-        anchorId: unifiedTimelineEventRowId(event),
-        messageAnchor: { itemUid, recordOwnerUserId: owner },
-      }
-    }
-    return undefined
-  }
-  if (event.kind === 'offline-context' && event.entryRef) {
-    return {
-      anchorId: unifiedTimelineEventRowId(event),
-      contextRef: event.entryRef,
-    }
-  }
-  if (event.systemRef) {
-    return {
-      anchorId: unifiedTimelineEventRowId(event),
-      systemRef: event.systemRef,
-    }
-  }
-  return undefined
-}
-
-export interface LocalSliceAroundAnchorPlan {
-  readonly cursor: NonNullable<ArkmeTimelineCursor['unified']>
-  readonly anchorId: string
-  readonly fallbackAnchorId?: string
-  readonly fallbackSource?: ArkmeUnifiedTimelineEvent['source']
-}
-
-function locatorToAroundCursor(locator: AnchorableEventLocator): NonNullable<ArkmeTimelineCursor['unified']> {
-  if (locator.messageAnchor) {
-    return {
-      mode: 'around',
-      itemUid: locator.messageAnchor.itemUid,
-      recordOwnerUserId: locator.messageAnchor.recordOwnerUserId,
-    }
-  }
-  if (locator.contextRef) return { mode: 'around', contextRef: locator.contextRef }
-  return { mode: 'around', systemRef: locator.systemRef! }
-}
-
-/**
- * Selects one deterministic `around` anchor for a tokenless local-only slice.
- * When the requested anchor is a non-anchorable row (e.g. `member-join`, `world-public`,
- * `notice`, or `community-welcome`), picks the nearest anchorable neighbor while keeping
- * the original row identity and source so callers can enforce authoritative continuity.
- */
-export function locateLocalSliceAroundAnchor(
-  events: readonly ArkmeUnifiedTimelineEvent[],
-  requestedAnchorId?: string,
-  options?: { readonly defaultIndex?: 'middle' | 'oldest' },
-): LocalSliceAroundAnchorPlan | undefined {
-  const defaultIndex = options?.defaultIndex === 'oldest' ? 0 : Math.floor(events.length / 2)
-  if (requestedAnchorId) {
-    const targetIndex = events.findIndex(event => unifiedTimelineEventMatchesAnchorId(event, requestedAnchorId))
-    if (targetIndex >= 0) {
-      const locator = findNearestAnchorableEvent(events, targetIndex)
-      if (locator === undefined) return undefined
-      return {
-        cursor: locatorToAroundCursor(locator),
-        anchorId: requestedAnchorId,
-        ...(locator.anchorId !== requestedAnchorId ? {
-          fallbackAnchorId: locator.anchorId,
-          fallbackSource: events[targetIndex]!.source,
-        } : {}),
-      }
-    }
-    if (requestedAnchorId.startsWith('community-welcome:')) {
-      const locator = findNearestAnchorableEvent(events, defaultIndex)
-      if (locator === undefined) return undefined
-      return {
-        cursor: locatorToAroundCursor(locator),
-        anchorId: requestedAnchorId,
-        fallbackAnchorId: locator.anchorId,
-      }
-    }
-    if (options?.defaultIndex !== 'oldest') {
-      return undefined
-    }
-  }
-  const locator = findNearestAnchorableEvent(events, defaultIndex)
-  if (locator === undefined) return undefined
-  return {
-    cursor: locatorToAroundCursor(locator),
-    anchorId: locator.anchorId,
-  }
-}
-
-export function isLocalSliceRecoveryAcceptable(
-  nextWindow: Pick<ArkmeUnifiedTimelineWindow, 'events' | 'sources' | 'complete'> | undefined,
-  anchorId: string | undefined,
-  fallbackAnchorId?: string,
-  fallbackSource?: ArkmeUnifiedTimelineEvent['source'],
-  options?: { readonly nextMode?: 'latest' | 'around' },
-): boolean {
-  if (nextWindow === undefined) return false
-  if (anchorId === undefined) return true
-  if (anchorId.startsWith('community-welcome:')) {
-    if (options?.nextMode !== 'around') return true
-    return fallbackAnchorId !== undefined && unifiedWindowContainsAnchor(nextWindow, fallbackAnchorId)
-  }
-  if (unifiedWindowContainsAnchor(nextWindow, anchorId)) return true
-  return fallbackAnchorId !== undefined
-    && unifiedWindowContainsAnchor(nextWindow, fallbackAnchorId)
-    && unifiedWindowSourceAuthoritative(nextWindow, fallbackSource)
-}
-
-function findNearestAnchorableEvent(
-  events: readonly ArkmeUnifiedTimelineEvent[],
-  targetIndex: number,
-): AnchorableEventLocator | undefined {
-  for (let offset = 0; offset < events.length; offset += 1) {
-    const forward = targetIndex + offset
-    if (forward >= 0 && forward < events.length) {
-      const locator = eventAroundLocator(events[forward]!)
-      if (locator !== undefined) return locator
-    }
-    if (offset > 0) {
-      const backward = targetIndex - offset
-      if (backward >= 0 && backward < events.length) {
-        const locator = eventAroundLocator(events[backward]!)
-        if (locator !== undefined) return locator
-      }
-    }
-  }
-  return undefined
 }
 
 /**

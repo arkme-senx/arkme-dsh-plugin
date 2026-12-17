@@ -26,9 +26,10 @@ export function traceConversationEntry(start: number, cache: 'memory' | 'cold') 
 // A retryable permission or stale-account response must not trigger local recovery.
 export function invalidatesTimelineAccess(error: unknown, missingConversation = true): boolean {
   if (!(error instanceof ArkmeClientError)) return false
-  const { code } = error.body
-  // On initial/refresh the unified timeline owner's 2001 covers an absent chat or membership.
-  // An around query can instead refer to an individual message that no longer exists.
+  const { code, reason } = error.body
+  // An active member's missing single `around` anchor carries an explicit backend reason.
+  if (code === 'arkme-code-2001' && reason === 'chat_timeline_anchor_not_found') return false
+  // On conversation-scoped reads and updated around endpoints, bare 2001 covers an absent chat or membership.
   return missingConversation && code === 'arkme-code-2001' || ['arkme-code-1004', 'auth-http-401', 'auth-http-403',
     'login-required', 'login-expired', 'source-ref-invalid', 'read-account-changed', 'chat-timeline-source-invalid',
     'team-source-access-changed', 'team-account-changed'].includes(code)

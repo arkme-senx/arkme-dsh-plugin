@@ -528,10 +528,22 @@ export class UnifiedChatTimelineService {
         raw = await post()
       }
     } catch (error) {
-      // The chat membership gate is authoritative on every conversation-scoped timeline read
-      // (initial/refresh/older/newer and reconcile sub-requests). Only an `around` lookup can
-      // return 2001 for an individual missing target, so only `around` is exempt from scope denial.
-      if (error instanceof ArkmePluginError && mode !== 'around'
+      const upstreamReason = error instanceof ArkmeUpstreamResponseError
+        ? stringValue(objectValue(error.responseData).reason).trim()
+        : ''
+      // An active member's missing single `around` anchor carries an explicit backend reason.
+      // Preserve the confirmed local timeline cache and forward the scoped reason to the client.
+      if (mode === 'around' && error instanceof ArkmeUpstreamResponseError
+        && error.code === 'arkme-code-2001'
+        && upstreamReason === 'chat_timeline_anchor_not_found') {
+        throw new ArkmePluginError(error.code, error.message, false, error.httpStatus, {
+          reason: 'chat_timeline_anchor_not_found',
+          ...(error.upstreamStatus === undefined ? {} : { upstreamStatus: error.upstreamStatus }),
+        })
+      }
+      // The chat membership gate is authoritative on every timeline read (including `around`
+      // without `chat_timeline_anchor_not_found`), so bare 2001/1004 denies the persistent cache.
+      if (error instanceof ArkmePluginError
         && ['arkme-code-1004', 'arkme-code-2001'].includes(error.code)) {
         const current = await this.runtime.requireSession().catch(() => undefined)
         if (!this.disposed && !signal.aborted && this.epoch === epoch && accessState().grantedAt < order

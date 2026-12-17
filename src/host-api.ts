@@ -1295,6 +1295,7 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
       writeJson(res, known.httpStatus, {
         ok: false,
         error: { code: known.code, message: known.message, retryable: known.retryable,
+          ...(known.reason === undefined ? {} : { reason: known.reason }),
           ...(known.writeOutcomeUnknown === true ? { writeOutcomeUnknown: true } : {}),
           ...(known.failureKind === undefined ? {} : { failureKind: known.failureKind }),
           ...(known.retryAfterMillis === undefined ? {} : { retryAfterMillis: known.retryAfterMillis }),

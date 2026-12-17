@@ -655,4 +655,220 @@ describe('Local-only slice deterministic window recovery integration', () => {
     expect(body.scrollTop).toBe(8000)
     expect(renderedText(renderer!.toJSON())).not.toContain('不应回跳覆盖的新消息12')
   })
+
+  it('preserves active local slice on 2001 with chat_timeline_anchor_not_found across refresh and older recovery, then clears on bare 2001 revocation (R5-001)', async () => {
+    const group: ArkmeSourceItem = {
+      ...baseGroup,
+      sourceRef: 'source-group-r5-001',
+      sourceKey: 'chat:group-r5-001',
+    }
+    arkmeChatDirectory.publish([group])
+    arkmeUi.selectSource(group)
+
+    const m1 = makeMessage(1, '有效成员本地消息1')
+    const m2 = makeMessage(2, '有效成员本地消息2')
+    const localSlice = makeLocalOnlySlice(group, [m1, m2])
+    let errorMode: 'anchor-missing' | 'revoked' = 'anchor-missing'
+    let aroundCalls = 0
+
+    const body = createBodyMock(200, 1200, 400)
+    const row1 = {
+      dataset: { arkmeConversationRow: 'message:ev-msg-1', arkmeMessageItemUid: 'rec-1', arkmeMessageOwnerId: '7' },
+      getBoundingClientRect: () => ({ top: 140, bottom: 190, height: 50 }),
+    }
+    body.querySelectorAll = () => [row1]
+
+    state.callArkme.mockImplementation(async (operation: string, params?: { cursor?: ArkmeTimelineCursor }) => {
+      if (operation === 'user.profile' || operation === 'user.profile.refresh') return { profile: null, cachedAtMillis: 1, revision: 1 }
+      if (operation === 'files.send.tasks') return []
+      if (operation === 'source.interwoven-moments') return { state: 'disabled', moments: [], preparedAtMillis: 1 }
+      if (operation === 'source.members') return { source: group, items: [], total: 0, activeCount: 0 }
+      if (operation === 'conversation.viewport.read') {
+        return [[group.sourceKey, {
+          scrollTop: 200,
+          stickToBottom: false,
+          anchorId: 'message:ev-msg-1',
+          anchorOffset: 40,
+          messageAnchor: { itemUid: 'rec-1', recordOwnerUserId: 7 },
+        }]]
+      }
+      if (operation === 'conversation.viewport.write') return { ok: true }
+      if (operation === 'source.timeline') {
+        const u = params?.cursor?.unified
+        if (u?.mode === 'initial' && u.cacheOnly === true) return localSlice
+        if (u?.mode === 'older' && u.cacheOnly === true) {
+          throw new ArkmeClientError({ code: 'chat-timeline-cache-miss', message: 'miss', retryable: false })
+        }
+        if (u?.mode === 'around') {
+          aroundCalls += 1
+          if (errorMode === 'anchor-missing') {
+            throw new ArkmeClientError({
+              code: 'arkme-code-2001',
+              message: '该条消息已删除',
+              retryable: false,
+              reason: 'chat_timeline_anchor_not_found',
+            })
+          }
+          throw new ArkmeClientError({ code: 'arkme-code-2001', message: '会话不存在或无权访问', retryable: false })
+        }
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    // 1. Initial refresh hits around -> 2001 with chat_timeline_anchor_not_found: must preserve local slice!
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+        createNodeMock: element => element.props.className === 'arkme-conversation-body'
+          ? body
+          : element.props.style?.width === '100%' && element.props.style?.height === 1
+            ? { getBoundingClientRect: () => ({ top: 0, bottom: 1 }) }
+            : null,
+      })
+      await new Promise(resolve => setTimeout(resolve, 60))
+    })
+    expect(aroundCalls).toBe(1)
+    expect(renderedText(renderer!.toJSON())).toContain('有效成员本地消息1')
+
+    // 2. cacheOnly older recovery hits around -> 2001 with chat_timeline_anchor_not_found: still preserves local slice!
+    await act(async () => {
+      olderObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
+      await new Promise(resolve => setTimeout(resolve, 80))
+    })
+    expect(aroundCalls).toBe(2)
+    expect(renderedText(renderer!.toJSON())).toContain('有效成员本地消息1')
+
+    // 3. Member is actually revoked -> bare 2001 (no reason) on older recovery immediately clears local slice!
+    errorMode = 'revoked'
+    const retryButtons = renderer!.root.findAll(node => node.type === 'button' && renderedText(node.props.children).includes('重试'))
+    expect(retryButtons.length).toBeGreaterThan(0)
+    await act(async () => {
+      retryButtons[0]!.props.onClick()
+      await new Promise(resolve => setTimeout(resolve, 80))
+    })
+    expect(aroundCalls).toBe(3)
+    expect(renderedText(renderer!.toJSON())).not.toContain('有效成员本地消息1')
+  })
+
+  it('rejects replacing a sole visible card when fallback neighbor is offscreen, then commits with exact pixel offset once neighbor enters viewport (R5-002)', async () => {
+    const group: ArkmeSourceItem = {
+      ...baseGroup,
+      sourceRef: 'source-group-r5-002',
+      sourceKey: 'chat:group-r5-002',
+    }
+    arkmeChatDirectory.publish([group])
+    arkmeUi.selectSource(group)
+
+    const card = makeWorldCard('world-tall-card', 1, '高卡片作者')
+    const m2 = makeMessage(2, '相邻存活消息2')
+    const m0 = makeMessage(0, '更早历史消息0')
+    const localSlice: ArkmeTimelinePage = {
+      ...makeLocalOnlySlice(group, [card, m2]),
+      unified: { ...makeLocalOnlySlice(group, [card, m2]).unified!, newerHasMore: true },
+    }
+
+    // rootRect is [100, 500]. Initially ONLY world-tall-card is visible (top=120, bottom=580);
+    // m2 is mounted offscreen below the viewport (layoutY=660 -> top=100+660-200=560 > 500).
+    const body = createBodyMock(200, 1600, 400)
+    const cardRow = {
+      dataset: { arkmeConversationRow: 'world-tall-card' },
+      getBoundingClientRect: () => ({ top: 100 + 220 - body.scrollTop, bottom: 100 + 680 - body.scrollTop, height: 460 }),
+    }
+    const msgRow = {
+      dataset: { arkmeConversationRow: 'message:ev-msg-2', arkmeMessageItemUid: 'rec-2', arkmeMessageOwnerId: '7' },
+      getBoundingClientRect: () => ({ top: 100 + 700 - body.scrollTop, bottom: 100 + 750 - body.scrollTop, height: 50 }),
+    }
+    let aroundCalls = 0
+    let postCommitMsgLayoutY = 700
+    let phase2PreCommitMeasured = false
+    msgRow.getBoundingClientRect = () => {
+      const y = postCommitMsgLayoutY
+      if (body.scrollTop === 400 && aroundCalls === 2 && !phase2PreCommitMeasured) {
+        // First read at scrollTop=400 during around #2 is arkmeConversationVisibleRowAnchors (offset=300);
+        // right afterward React commits the new window without the tall card, shifting m2 up to layoutY=520.
+        phase2PreCommitMeasured = true
+        postCommitMsgLayoutY = 520
+      }
+      return {
+        top: 100 + y - body.scrollTop,
+        bottom: 100 + y + 50 - body.scrollTop,
+        height: 50,
+      }
+    }
+    body.querySelectorAll = () => phase2PreCommitMeasured ? [msgRow] : [cardRow, msgRow]
+
+    state.callArkme.mockImplementation(async (operation: string, params?: { cursor?: ArkmeTimelineCursor }) => {
+      if (operation === 'user.profile' || operation === 'user.profile.refresh') return { profile: null, cachedAtMillis: 1, revision: 1 }
+      if (operation === 'files.send.tasks') return []
+      if (operation === 'source.interwoven-moments') return { state: 'disabled', moments: [], preparedAtMillis: 1 }
+      if (operation === 'source.members') return { source: group, items: [], total: 0, activeCount: 0 }
+      if (operation === 'conversation.viewport.read') {
+        return [[group.sourceKey, { scrollTop: 200, stickToBottom: false, anchorId: 'world-tall-card', anchorOffset: 20 }]]
+      }
+      if (operation === 'conversation.viewport.write') return { ok: true }
+      if (operation === 'source.timeline') {
+        const u = params?.cursor?.unified
+        if (u?.mode === 'initial' && u.cacheOnly === true) return localSlice
+        if (u?.mode === 'older' && u.cacheOnly === true) {
+          throw new ArkmeClientError({ code: 'chat-timeline-cache-miss', message: 'miss', retryable: false })
+        }
+        if (u?.mode === 'around') {
+          aroundCalls += 1
+          return {
+            source: group,
+            items: [m0.item, m2.item],
+            hasMore: false,
+            unified: {
+              protocolVersion: 2,
+              events: [m0, m2],
+              windowTokens: ['tok-r5-002'],
+              olderHasMore: false,
+              newerHasMore: true,
+              newerCursor: 'newer-r5-002',
+              hasMore: false,
+              complete: true,
+              sources: CHAT_TIMELINE_SOURCES.map(src => ({
+                source: src,
+                status: src === 'messages' ? 'ready' : 'not_applicable',
+                itemCount: src === 'messages' ? 2 : 0,
+              })),
+            },
+          }
+        }
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    // Phase 1: world-tall-card is the ONLY visible row (m2 is offscreen at top=600 > 500).
+    // Authoritative around response removes card and returns [m0, m2] -> must REJECT and keep old window!
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+        createNodeMock: element => element.props.className === 'arkme-conversation-body'
+          ? body
+          : element.props.style?.width === '100%' && element.props.style?.height === 1
+            ? { getBoundingClientRect: () => ({ top: 0, bottom: 1 }) }
+            : null,
+      })
+      await new Promise(resolve => setTimeout(resolve, 60))
+    })
+    expect(aroundCalls).toBe(1)
+    expect(renderedText(renderer!.toJSON())).toContain('高卡片作者')
+    expect(renderedText(renderer!.toJSON())).not.toContain('更早历史消息0')
+    expect(body.scrollTop).toBe(200)
+
+    // Phase 2: User scrolls down to scrollTop=400 so m2 enters viewport (top=100+700-400=400 inside [100,500], offset=300),
+    // then triggers cacheOnly older recovery. After commit removes the tall card above m2, m2 shifts to layoutY=520
+    // (offset=120 at scrollTop=400), and viewport restore adjusts scrollTop to 220 so m2 remains at exact pixel offset 300!
+    body.scrollTop = 400
+    await act(async () => {
+      olderObservers.at(-1)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
+      await new Promise(resolve => setTimeout(resolve, 80))
+    })
+
+    expect(aroundCalls).toBe(2)
+    expect(renderedText(renderer!.toJSON())).toContain('更早历史消息0')
+    expect(renderedText(renderer!.toJSON())).toContain('相邻存活消息2')
+    // m2 was at offset 300 before commit (700 - 400 = 300); after layout shifted m2 to 520,
+    // scrollTop was adjusted to 220 so m2 remains at exact pixel offset 520 - 220 = 300!
+    expect(body.scrollTop).toBe(220)
+  })
 })
