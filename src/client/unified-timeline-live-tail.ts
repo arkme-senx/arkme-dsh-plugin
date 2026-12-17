@@ -53,17 +53,38 @@ export function projectCommittedChatMessage(
   return change.item
 }
 
+export function projectCommittedChatItems(
+  items: readonly ArkmeTimelineItem[],
+  changes: ReadonlyMap<string, ChatSyncProjection['changes'][number]>,
+  removedItemKeys?: ReadonlySet<string>,
+): ArkmeTimelineItem[] {
+  const next: ArkmeTimelineItem[] = []
+  for (const raw of items) {
+    if (removedItemKeys?.size && raw.timelineItemKey && removedItemKeys.has(raw.timelineItemKey)) continue
+    const projected = projectCommittedChatMessage(raw, changes)
+    if (!projected) continue
+    next.push(projected)
+  }
+  return next
+}
+
 export function projectCommittedChatWindow(
   window: ArkmeUnifiedTimelineWindow,
   changes: ReadonlyMap<string, ChatSyncProjection['changes'][number]>,
+  removedItemKeys?: ReadonlySet<string>,
 ): ArkmeUnifiedTimelineWindow {
   let changed = false
   const events = window.events.flatMap<ArkmeUnifiedTimelineWindow['events'][number]>(event => {
     if (event.kind !== 'message') return [event]
+    if (removedItemKeys?.size && event.item.timelineItemKey && removedItemKeys.has(event.item.timelineItemKey)) {
+      changed = true
+      return []
+    }
     const item = projectCommittedChatMessage(event.item, changes)
     if (item === event.item) return [event]
     changed = true
-    return item ? [{ ...event, item, contentStatus: 'available' as const }] : []
+    if (!item) return []
+    return [{ ...event, item, contentStatus: 'available' as const }]
   })
   return changed ? { ...window, events } : window
 }
