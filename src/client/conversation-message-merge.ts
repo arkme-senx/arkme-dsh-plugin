@@ -114,6 +114,7 @@ export function applyConversationSendResult(
     [localSubmission]: result.localState === 'failed' ? undefined : (base as PresentedMessage)[localSubmission],
     itemUid: result.itemUid,
     status: result.status,
+    ...(result.sendAtMillis === undefined ? {} : { sendAtMillis: result.sendAtMillis }),
     ...(result.auditStatus === undefined ? {} : { auditStatus: result.auditStatus }),
     ...(result.messageActionRef === undefined ? {} : { messageActionRef: result.messageActionRef }),
     ...(result.recordTopicAssignmentRef === undefined ? {} : { recordTopicAssignmentRef: result.recordTopicAssignmentRef }),

@@ -4941,8 +4941,12 @@ export function ArkmeSurface({
       changed = true
       // Ordinary chat sends already schedule a Host projection. Let that
       // projection land before the receipt's bounded catch-up below.
-      needsRefresh ||= !sourceIsChat || source.accessKind === 'team_delegation' || !task.result?.sequence
-      if (task.fileRefs.length) messageMerge.retain(arkmeSourceIdentityKey(source), fileTaskTimelineItem(task))
+      needsRefresh ||= !sourceIsChat || source.accessKind === 'team_delegation' || !task.result?.sequence || Boolean(task.result?.contentSuperseded)
+      if (task.result?.contentSuperseded) {
+        messageMerge.forget(arkmeSourceIdentityKey(source), [task.result.itemUid, task.recordUid])
+      } else if (task.fileRefs.length) {
+        messageMerge.retain(arkmeSourceIdentityKey(source), fileTaskTimelineItem(task))
+      }
       if ((task.result?.warningText ?? '') !== '') warningText = task.result?.warningText ?? ''
     }
     if (changed) {
@@ -7090,6 +7094,19 @@ export function ArkmeSurface({
       if (mentionTrace) groupInteractionTrace('send-confirmed-in-ui', { message: mentionTrace, sequence: result.sequence })
       await rebindRole(result.itemUid)
       backgroundDirectUploadCacheRef.current.delete(recordUid)
+      if (result.contentSuperseded) {
+        messageMerge.releasePending(sendingSourceKey, recordUid)
+        messageMerge.forget(sendingSourceKey, [recordUid, result.itemUid])
+        if (sameTargetComposer()) {
+          setItems(current => current.filter(item => item.timelineEventId || (item.itemUid !== recordUid && item.itemUid !== result.itemUid)))
+          if (backgroundCaptureFeedback !== '') setError(backgroundCaptureFeedback)
+        }
+        releaseArkmeComposerDraft(pendingDraft)
+        if (isArkmeSelfWorkspaceSource(targetSource)) arkmeUi.recordChanged()
+        else arkmeUi.chatChanged()
+        if (sameTargetComposer()) timelineRefreshScheduler.request()
+        return
+      }
       if (result.localState !== 'failed') {
         rememberSentHashTags(targetAccountKey, result.itemUid, rawTextContent, now, textFormat)
       }
@@ -8192,7 +8209,7 @@ export function ArkmeSurface({
       const pending = new Set(visibleFileAdmissions.map(entry => entry.task.recordUid))
       for (const item of items) if (item.status === 0) pending.add(item.itemUid)
       for (const task of fileTasks.tasks) {
-        if (!next.has(task.result?.itemUid ?? task.recordUid)) pending.add(task.recordUid)
+        if (!task.result?.contentSuperseded && !next.has(task.result?.itemUid ?? task.recordUid)) pending.add(task.recordUid)
       }
       for (const uid of liveTextSends.keys()) if (hideSyncWindow || !pending.has(uid) || next.has(uid)) liveTextSends.delete(uid)
     }
@@ -8215,6 +8232,7 @@ export function ArkmeSurface({
         return [fileTaskTimelineItem(task)]
       }
       if (task.state !== 'sent') return [live ?? fileTaskTimelineItem(task)]
+      if (task.result?.contentSuperseded) return []
       if (task.fileRefs.length) {
         return !isArkmeSelfWorkspaceSource(source) || fileTasks.activeTaskKeys.has(task.taskRef) ? [fileTaskTimelineItem(task)] : []
       }

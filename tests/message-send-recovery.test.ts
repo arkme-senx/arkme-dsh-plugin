@@ -7,7 +7,7 @@ import { ArkmePluginError, ServiceRuntime, type ArkmeServiceConfig } from '../sr
 import { ChatService } from '../src/services/chat-service.js'
 import { RecordService } from '../src/services/record-service.js'
 import { createArkmeFileTransfers } from '../src/file-transfer-owner.js'
-import { fileTaskTimelineItem } from '../src/client/file-send-tasks.js'
+import { bindSentFileTaskLocals, fileTaskTimelineItem } from '../src/client/file-send-tasks.js'
 import type { ArkmeFileSendTask } from '../src/file-transfer-contract.js'
 
 const owners: FileTransfers[] = [], directories: string[] = []
@@ -287,8 +287,15 @@ it('reconciles personal record receipts via /records/receipt/get and falls back 
     record_uid: input.recordUid, accepted: true, accepted_at: 1000,
     record_exists: true, record_status: 1, current_version: 2, completion_status: 'completed',
   })
-  await expect(check()).resolves.toMatchObject({ itemUid: input.recordUid, status: 1, sendAtMillis: 1000, localState: 'synced' })
-  expect(invalidateRecordProjection).toHaveBeenCalledTimes(1)
+  await expect(check()).resolves.toMatchObject({ itemUid: input.recordUid, status: 1, sendAtMillis: 1000, contentSuperseded: true, localState: 'synced' })
+  post.mockResolvedValueOnce({
+    record_uid: input.recordUid, accepted: true, accepted_at: 1000,
+    record_exists: true, record_status: 1, current_version: 1, completion_status: 'completed',
+  })
+  const activeV1 = await check()
+  expect(activeV1).toMatchObject({ itemUid: input.recordUid, status: 1, sendAtMillis: 1000, localState: 'synced' })
+  expect((activeV1 as { contentSuperseded?: boolean }).contentSuperseded).toBeUndefined()
+  expect(invalidateRecordProjection).toHaveBeenCalledTimes(2)
 
   // Legacy fallback when both /records/receipt/get and /records/write-receipt/get return 404.
   const route404 = () => new ArkmePluginError('arkme-http-404', 'not found', false, 404, { upstreamStatus: 404 })
@@ -615,6 +622,141 @@ it('refreshes stale (>5m) send_at on desktop FileTransfers send_to_self retry an
   expect(legacyRequests.filter(r => r.path === '/api/v1/records/create').map(r => [r.body.record_uid, r.body.send_at])).toEqual([
     [legacyUnacceptedUid, legacyNow],
   ])
+})
+
+it('normalizes topic creation record_status for active v1 tags/action refs and marks v2+/deleted topic replay contentSuperseded (R4-001/R4-002/R4-003)', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  const baseTime = 1_700_000_000_000
+  const retryTime = baseTime + 10 * 60 * 1000
+  const topicActiveUid = '10000000-0000-4000-8000-000000000031'
+  const topicDeletedReplayUid = '10000000-0000-4000-8000-000000000032'
+  const config = {
+    environment: 'test', authBaseUrl: 'https://auth.test', subjectBaseUrl: 'https://subject.test',
+    recordBaseUrl: 'https://record.test', chatBaseUrl: 'https://chat.test', botBaseUrl: 'https://bot.test',
+    imBaseUrl: 'https://im.test', webrtcBaseUrl: 'https://webrtc.test', worldBaseUrl: 'https://world.test',
+    relationBaseUrl: 'https://relation.test', intelligentBaseUrl: 'https://intelligent.test',
+    routePath: '/arkme-self/api', audioBaseUrl: 'https://audio.test', requestTimeoutMs: 5_000,
+    maxTextLength: 20_000, geetestCaptchaId: 'captcha-test-id-1234567890', interwovenMomentsEnabled: true,
+  } as ArkmeServiceConfig
+  const sessions = {
+    async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+    async write() {}, async delete() {},
+  }
+  const stateStore = { uniqueCode: async () => 'test-signing-key' }
+  const topicRequests: Array<{ path: string; body: Record<string, unknown> }> = []
+  const fetchImpl = vi.fn(async (urlInput, init) => {
+    const path = new URL(String(urlInput)).pathname
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+    topicRequests.push({ path, body })
+    if (path === '/api/v1/topics/records/create') {
+      const uid = String(body.record_uid)
+      if (uid === topicActiveUid) {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            record_uid: uid,
+            record_status: 1,
+            topic_uid: 'topic-1',
+            rel_uid: 'rel-1',
+            relation_status: 1,
+            version: 1,
+            send_at: baseTime,
+          },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({
+        code: 0,
+        data: {
+          record_uid: uid,
+          record_status: 2,
+          topic_uid: 'topic-1',
+          rel_uid: 'rel-2',
+          relation_status: 2,
+          version: 2,
+          send_at: baseTime,
+        },
+      }), { status: 200 })
+    }
+    if (path === '/api/v1/records/tags/set') {
+      return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 })
+    }
+    if (path === '/api/v1/records/receipt/get') {
+      return new Response(JSON.stringify({
+        code: 0,
+        data: {
+          record_uid: body.record_uid, revision_uid: '', accepted: true, accepted_version: 1,
+          accepted_at: baseTime, record_exists: true, record_status: 1, current_version: 1, completion_status: 'pending',
+        },
+      }), { status: 200 })
+    }
+    throw new Error(`unexpected ${path}`)
+  }) as typeof fetch
+  const runtime = new ServiceRuntime(config, sessions, stateStore as never, fetchImpl)
+  const topicSource = {
+    openSourceRef: async () => ({ kind: 'topic' as const, ownerRef: 'topic-1' }),
+    sourceScopeKey: async () => 'topic:topic-1',
+  }
+  const record = new RecordService(runtime, {} as never, topicSource as never)
+  const realtime = { invalidateRecordProjection: vi.fn(async () => {}) }
+  const topicChat = new ChatService(
+    runtime, topicSource as never, {} as never, {} as never, record, {} as never, {} as never, {} as never, realtime as never,
+  )
+  vi.setSystemTime(baseTime)
+  const activeTopicRes = await topicChat.sendSourceRich(
+    'topic-source',
+    { textContent: '#项目 主题笔记', sendAtMillis: baseTime },
+    { recordUid: topicActiveUid, relationUid: topicActiveUid, allowPlainText: true },
+  )
+  expect(activeTopicRes).toMatchObject({ itemUid: topicActiveUid, status: 1, sendAtMillis: baseTime, localState: 'synced' })
+  expect(activeTopicRes.messageActionRef).toBeTruthy()
+  expect(activeTopicRes.recordTopicAssignmentRef).toBeTruthy()
+  expect(activeTopicRes.contentSuperseded).toBeUndefined()
+  expect(topicRequests.filter(r => r.path === '/api/v1/records/tags/set')).toHaveLength(1)
+
+  topicRequests.length = 0
+  vi.setSystemTime(retryTime)
+  const deletedReplayRes = await topicChat.sendSourceRich(
+    'topic-source',
+    { textContent: '#旧标签 待重放主题', sendAtMillis: baseTime },
+    { recordUid: topicDeletedReplayUid, relationUid: topicDeletedReplayUid, allowPlainText: true, refreshStalePersonalSendAt: true },
+  )
+  expect(deletedReplayRes).toMatchObject({
+    itemUid: topicDeletedReplayUid, status: 2, sendAtMillis: baseTime, contentSuperseded: true, localState: 'synced',
+  })
+  expect(deletedReplayRes.messageActionRef).toBeUndefined()
+  expect(topicRequests.filter(r => r.path === '/api/v1/records/tags/set')).toHaveLength(0)
+
+  // R4-002: bindSentFileTaskLocals must not bind old pre-edit local file blocks when contentSuperseded is true.
+  const supersededTask: ArkmeFileSendTask = {
+    taskRef: 'arkme-send-v1.superseded-file',
+    sourceRef: 'self-source',
+    recordUid: topicDeletedReplayUid,
+    relationUid: topicDeletedReplayUid,
+    fileRefs: ['arkme-file-v1.00000000-0000-4000-8000-000000000099'],
+    files: [{
+      fileRef: 'arkme-file-v1.00000000-0000-4000-8000-000000000099',
+      fileName: 'old.png',
+      mimeType: 'image/png',
+      size: 128,
+      fileKind: 1,
+      progress: { phase: 'ready', sentBytes: 128, totalBytes: 128 },
+      asset: { fileAssetUid: 'asset-old', fileName: 'old.png', mimeType: 'image/png', size: 128, fileKind: 1 },
+    }],
+    content: { textContent: 'old caption', sendAtMillis: baseTime },
+    createdAtMillis: baseTime,
+    state: 'sent',
+    result: deletedReplayRes,
+  }
+  const v2Item = {
+    itemUid: topicDeletedReplayUid,
+    textContent: 'edited caption',
+    sendAtMillis: baseTime,
+    senderName: '我',
+    isMe: true,
+    status: 1,
+    contentBlocks: [{ kind: 'image' as const, mediaRef: 'remote', fileAssetUid: 'asset-old', fileName: 'old.png', mimeType: 'image/png', size: 128, sortOrder: 0 }],
+  }
+  expect(bindSentFileTaskLocals(v2Item, [supersededTask])).toBe(v2Item)
 })
 
 it.each(['private_chat', 'group_chat'])('holds scalar %s messages until a lost receipt resolves across restart', async kind => {

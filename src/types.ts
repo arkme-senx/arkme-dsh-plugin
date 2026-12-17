@@ -3200,6 +3200,8 @@ export interface ArkmeSourceSendResult {
   sequence?: number
   /** Authoritative server send time confirmed for a personal Record send. */
   sendAtMillis?: number
+  /** True when server record was already edited (v2+) or deleted, so local submitted content must not be rendered or retained as a placeholder. */
+  contentSuperseded?: true
   localState: 'synced' | 'failed'
   error?: string
   warningText?: string

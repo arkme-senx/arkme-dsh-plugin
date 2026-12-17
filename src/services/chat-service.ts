@@ -6041,6 +6041,8 @@ nextPublic = next
       })
       if (isPersonalRecordSource) {
         const createPath = source.kind === 'topic' ? '/api/v1/topics/records/create' : '/api/v1/records/create'
+        const createdRecordStatus = (raw: Record<string, unknown>, fallback = 0): number =>
+          parsePositiveRecordInt(source.kind === 'topic' ? (raw.record_status ?? raw.status) : raw.status) ?? fallback
         const personalBody = (sendAt: number) => source.kind === 'topic'
           ? { topic_uid: source.ownerRef, ...buildCommonBody(sendAt) }
           : buildCommonBody(sendAt)
@@ -6066,6 +6068,7 @@ nextPublic = next
             itemUid: confirmedRecordUid,
             status,
             sendAtMillis: confirmedSendAt,
+            ...(activeV1 ? {} : { contentSuperseded: true as const }),
             localState: 'synced',
           }
           if (!activeV1) {
@@ -6131,7 +6134,7 @@ nextPublic = next
           }
           return await finishPersonalRecord(
             stringValue(replayed.record_uid).trim() || recordUid,
-            numberValue(replayed.status) || receipt.recordStatus,
+            createdRecordStatus(replayed, receipt.recordStatus),
             parsePositiveRecordInt(replayed.version),
             parsePositiveRecordInt(replayed.send_at) ?? receipt.acceptedAt,
           )
@@ -6159,7 +6162,7 @@ nextPublic = next
           )
           return await finishPersonalRecord(
             stringValue(result.record_uid).trim() || recordUid,
-            numberValue(result.status),
+            createdRecordStatus(result),
             parsePositiveRecordInt(result.version),
             parsePositiveRecordInt(result.send_at) ?? sendAtMillis,
           )
@@ -6484,11 +6487,13 @@ nextPublic = next
           return receipt.currentVersion === 1 && receipt.recordStatus === 1 ? false : undefined
         }
         await this.realtime?.invalidateRecordProjection?.({ contentOnly: true })
+        const activeV1 = isAuthoritativeActiveV1Record(receipt.recordStatus, receipt.currentVersion)
         return {
           sourceRef: input.sourceRef,
           itemUid: input.recordUid,
           status: receipt.recordStatus,
           sendAtMillis: receipt.acceptedAt,
+          ...(activeV1 ? {} : { contentSuperseded: true as const }),
           localState: 'synced',
         }
       }
@@ -6506,12 +6511,14 @@ nextPublic = next
       if (stringValue(core.record_uid) !== input.recordUid || Number(core.owner_user_id) !== session.userId || numberValue(core.status) !== 1) {
         throw new ArkmePluginError('record-send-receipt-unverified', '原快记状态无法核对，请勿重复发送', false, 409)
       }
-      const detailSendAt = Number(core.send_at)
+      const detailSendAt = parsePositiveRecordInt(core.send_at)
+      const detailActiveV1 = isAuthoritativeActiveV1Record(1, parsePositiveRecordInt(core.version))
       return {
         sourceRef: input.sourceRef,
         itemUid: input.recordUid,
         status: 1,
-        ...(Number.isSafeInteger(detailSendAt) && detailSendAt > 0 ? { sendAtMillis: detailSendAt } : {}),
+        ...(detailSendAt === undefined ? {} : { sendAtMillis: detailSendAt }),
+        ...(detailActiveV1 ? {} : { contentSuperseded: true as const }),
         localState: 'synced',
       }
     }

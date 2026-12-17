@@ -73,7 +73,7 @@ export function matchesFileSendTask(item: ArkmeTimelineItem, task: ArkmeFileSend
     timelineOrderTie: task.relationUid, isMe: true }, item)
 }
 export function bindSentFileTaskLocals(item: ArkmeTimelineItem, tasks: readonly ArkmeFileSendTask[]): ArkmeTimelineItem {
-  const matching = tasks.filter(task => task.fileRefs.length > 0 && matchesFileSendTask(item, task))
+  const matching = tasks.filter(task => task.fileRefs.length > 0 && !task.result?.contentSuperseded && matchesFileSendTask(item, task))
   if (!matching.length) return item
   if (item.isMe && matching.some(task => task.files.some(file => file.fileKind === 1))) item = retainFileMessageRenderKey(item)
   if (item.contentBlocks === undefined || item.contentBlocks.length === 0) return item
