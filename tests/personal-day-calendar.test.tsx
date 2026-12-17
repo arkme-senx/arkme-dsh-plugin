@@ -44,6 +44,12 @@ beforeEach(() => {
     if (operation === 'recordings.day') return { dateStamp: params.dateStamp, totalDurationMillis: 3600000,
       coverage: { state: 'ready', intervals: [{ startAtMillis: params.dateStamp + 3600000, endAtMillis: params.dateStamp + 7200000, sourceLabel: '我的录音', status: 'saved' }] },
       transcript: { state: 'empty', items: [], message: '', processingCount: 0, totalDurationMillis: 0 } }
+    if (operation === 'calendar.day-review.month-status') {
+      if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(String(params.month ?? ''))) {
+        throw new Error(`invalid month-status month: ${String(params.month)}`)
+      }
+      return { supported: true, month: params.month, timezone: params.timezone, days: [] }
+    }
     throw new Error(`unexpected ${operation}`)
   })
 })
@@ -140,7 +146,7 @@ describe('first-rail personal day calendar', () => {
     expect(navigate).not.toHaveBeenCalled()
     await clickText('前往原始来源')
     expect(navigate).toHaveBeenCalledExactlyOnceWith(dateStamp, dateStamp + 3600000)
-    expect(mocks.read.mock.calls.every(call => ['calendar.buckets', 'calendar.activity', 'recordings.calendar'].includes(call[0]))).toBe(true)
+    expect(mocks.read.mock.calls.every(call => ['calendar.buckets', 'calendar.activity', 'recordings.calendar', 'calendar.day-review.month-status'].includes(call[0]))).toBe(true)
   })
   it('refreshes current date on invalidation, cancels reads on close, and resets account state', async () => {
     await mount()
@@ -242,4 +248,43 @@ it('does not poll while idle, but each calendar invalidation reloads day arrange
     await act(async () => { arkmeCalendarInvalidations.publishAll() })
     expect(counts().arrangements-after.arrangements).toBe(3)
   } finally { vi.useRealTimers() }
+})
+
+it('sends YYYY-MM to month-status, renders initial review badge, and updates badge live from day review state', async () => {
+  const original = mocks.read.getMockImplementation()!
+  const currentMonth = date.slice(0, 7)
+  const firstOfMonth = `${currentMonth}-01`
+  mocks.read.mockImplementation(async (operation, ...args) => {
+    if (operation === 'calendar.day-review.month-status') {
+      const params = args[0] as { month?: string; timezone?: string }
+      expect(params.month).toBe(currentMonth)
+      return {
+        supported: true,
+        month: params.month,
+        timezone: params.timezone,
+        days: [{ date: firstOfMonth, status: 'ready', hasResult: true, running: false, latestResultId: 'r1', generatedAtMillis: dateStamp }],
+      }
+    }
+    if (operation === 'calendar.day-review.state') {
+      return {
+        supported: true,
+        job: null,
+        freshness: 'unchanged',
+        versions: [{ id: 'rev-today', generatedAtMillis: dateStamp }],
+        result: {
+          id: 'rev-today', snapshotId: 'snap-today', generatedAtMillis: dateStamp, modelName: 'deepseek',
+          sourceKinds: ['self'], coverage: [{ kind: 'self', status: 'complete', count: 1, note: '' }],
+          sources: [{ ref: 'r', kind: 'self', label: '原文' }],
+          summary: [{ text: '今日回顾', sourceRefs: ['r'] }], timeline: [],
+        },
+      }
+    }
+    return original(operation, ...args)
+  })
+  await mount()
+  const firstCell = view!.root.findByProps({ 'data-calendar-date': firstOfMonth })
+  expect(firstCell.props['data-day-review-status']).toBe('ready')
+  await clickText('日总结')
+  const todayCell = view!.root.findByProps({ 'data-calendar-date': date })
+  expect(todayCell.props['data-day-review-status']).toBe('ready')
 })

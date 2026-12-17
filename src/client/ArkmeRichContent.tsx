@@ -21,6 +21,8 @@ import { preserveTextTogglePosition } from './preserve-text-toggle-position.js'
 import { ArkmeMarkdownBody } from './ArkmeMarkdownBody.js'
 import { ArkmeShareLinkPreview } from './ArkmeShareLinkPreview.js'
 import { parseShareLink } from '../share-link-preview.js'
+import { ArkmeDocsLinkCard } from './ArkmeDocsLinkCard.js'
+import { collectDocsLinkTargets } from '../docs-contract.js'
 import { useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import { ArkmeAttachmentTooltip } from './ArkmeAttachmentTooltip.js'
 import { createPortal } from 'react-dom'
@@ -1480,6 +1482,15 @@ export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachme
   useEffect(() => {
     if (item.status !== 1) setStickerDetailTarget(undefined)
   }, [item.status])
+  const isArticle = item.templateKind === 8 || item.displayKind === 1
+  const bodyTextFormat = item.senderKind === 'bot' && item.textContent.trim() !== ''
+    ? 'markdown' : item.textFormat ?? 'plain'
+  const text = item.textContent || (!isArticle && blocks.length === 0 ? item.title : '')
+  const linkLabelMode: ArkmeLinkLabelMode = presentation === 'detail' ? 'raw' : 'resolved'
+  const docsTargets = useMemo(
+    () => (linkLabelMode === 'resolved' && text ? collectDocsLinkTargets(text, bodyTextFormat) : []),
+    [linkLabelMode, text, bodyTextFormat],
+  )
   const [articleOpen, setArticleOpen] = useState(false)
   const [failures, setFailures] = useState<Map<string, MediaFailure>>(() => new Map())
   const [retryVersions, setRetryVersions] = useState<Map<string, number>>(() => new Map())
@@ -1559,11 +1570,6 @@ export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachme
     setPreview({ sourceKey: mediaSourceKey, itemUid: item.itemUid, fileAssetUid: block.fileAssetUid, mediaRef: block.mediaRef, forceDownload })
   }
   const openAsFile = (block: ArkmeContentBlock) => { openPreview(block, true) }
-  const isArticle = item.templateKind === 8 || item.displayKind === 1
-  const bodyTextFormat = item.senderKind === 'bot' && item.textContent.trim() !== ''
-    ? 'markdown' : item.textFormat ?? 'plain'
-  const text = item.textContent || (!isArticle && blocks.length === 0 ? item.title : '')
-  const linkLabelMode: ArkmeLinkLabelMode = presentation === 'detail' ? 'raw' : 'resolved'
   // A voice note's single audio owns its transcript even with photos/files.
   // Generic attachments and ambiguous multi-audio notes retain their order.
   const isVoiceNote = item.templateKind === 3 || item.templateKind === 4
@@ -1678,6 +1684,11 @@ export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachme
         </>}
         {!(isArticle && bodyTextFormat === 'markdown') && renderRows}
       </>}
+      {docsTargets.length > 0 && (
+        <div data-arkme-docs-cards="true" style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+          {docsTargets.map(target => <ArkmeDocsLinkCard key={target.canonicalUrl} target={target} readOnly={readOnly} />)}
+        </div>
+      )}
       {item.mediaUnavailable === true && (blocks.length > 0 || text !== '') && <p style={{ ...styles.text, color: arkmeTheme.tertiary, fontSize: 12 }}>{tr("部分媒体暂时无法加载，请刷新对话后重试")}</p>}
       {!isArticle && blocks.length === 0 && text === '' && <p style={styles.text}>
         {item.mediaUnavailable === true ? '媒体暂时无法加载' : '暂不支持的非文本内容'}

@@ -2214,4 +2214,48 @@ describe('recording import dialog behavior', () => {
     expect(mocks.uploadArkmeRecording).not.toHaveBeenCalled()
   })
 
+  it('passes frozen sourceTag jointly with archive timeZone on submit and does not let a hidden invalid sourceTag trap retry of submitted rows', async () => {
+    mocks.callArkme.mockImplementation(async operation => {
+      if (operation === 'recordings.strategies') return { userId: 42, strategy: 'system-sd-asr/v1' }
+      if (operation === 'recordings.import.list') return currentSnapshot()
+      if (operation === 'recordings.import.preflight') return { duplicateFileNames: [] }
+      if (operation === 'recordings.import.tasks.register') return { supported: true, registered: true }
+      if (operation === 'recordings.import.source-tags.register') return
+      if (operation === 'recordings.import.tasks.cancel' || operation === 'recordings.import.tasks.fail') return
+      if (operation === 'recordings.workflow') return { supported: false }
+      throw new Error(`unexpected operation: ${String(operation)}`)
+    })
+    await choose([new File(['a'], 'A.m4a', { type: 'audio/mp4' })])
+    const tagInput = renderer.root.findByProps({ id: 'arkme-recording-source-tag' })
+    await act(async () => { tagInput.props.onChange({ target: { value: '  Zoom 会议  ' } }); await tick() })
+
+    // Submitting uploads with BOTH timeZone and trimmed sourceTag.
+    mocks.uploadArkmeRecording.mockRejectedValueOnce(new Error('network drop'))
+    await act(async () => { button(renderer, '导入').props.onClick(); await tick() })
+    expect(mocks.uploadArkmeRecording).toHaveBeenCalledWith(
+      '/arkme-self/api/recording/import',
+      expect.any(File),
+      expect.any(Number),
+      42,
+      expect.objectContaining({
+        sourceTag: 'Zoom 会议',
+        timeZone: expect.any(String),
+      }),
+    )
+
+    // The failed row A.m4a now has a frozen submission (row.submission set). Adding a fresh
+    // unsubmitted row (timestamped filename -> no re-confirm on A.m4a), typing >40 chars into
+    // sourceTagInput, and deleting the unsubmitted row hides the input; the top 导入 button
+    // MUST remain enabled to retry the already-submitted row A.m4a!
+    await choose([new File(['b'], '20261203095021.WAV', { type: 'audio/wav' })], false)
+    const tagInput2 = renderer.root.findByProps({ id: 'arkme-recording-source-tag' })
+    await act(async () => { tagInput2.props.onChange({ target: { value: '超'.repeat(45) } }); await tick() })
+    expect(button(renderer, '导入').props.disabled).toBe(true)
+
+    const deleteB = renderer.root.findByProps({ 'aria-label': '删除 20261203095021.WAV' })
+    await act(async () => { deleteB.props.onClick(); await tick() })
+    expect(renderer.root.findAllByProps({ id: 'arkme-recording-source-tag' })).toHaveLength(0)
+    expect(button(renderer, '导入').props.disabled).toBe(false)
+  })
+
 })

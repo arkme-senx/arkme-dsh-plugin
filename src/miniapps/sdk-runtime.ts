@@ -522,6 +522,13 @@ export function uiClose(client: MiniAppBridgeClient): Promise<{ ok: boolean }> {
   return client.request('mp.ui.close', {})
 }
 
+export function uiOpenTaskForm(
+  client: MiniAppBridgeClient,
+  params: { code: string },
+): Promise<{ opened: boolean; code?: string; url?: string }> {
+  return client.request('mp.ui.openTaskForm', params)
+}
+
 export function notificationGetPermissionStatus(
   client: MiniAppBridgeClient,
 ): Promise<MiniAppNotificationPermissionStatus> {
@@ -631,6 +638,27 @@ export function manageTeamAgent(
   return client.request('mp.data.teamAgent.manage', params)
 }
 
+export function queryTeamIntake(
+  client: MiniAppBridgeClient,
+  params: { action: string; payload?: Record<string, unknown> },
+): Promise<Record<string, unknown>> {
+  return client.request('mp.data.teamIntake.query', params)
+}
+
+export function mutateTeamIntake(
+  client: MiniAppBridgeClient,
+  params: { action: string; payload?: Record<string, unknown> },
+): Promise<Record<string, unknown>> {
+  return client.request('mp.data.teamIntake.mutate', params)
+}
+
+export function manageTeamIntake(
+  client: MiniAppBridgeClient,
+  params: { action: string; payload?: Record<string, unknown> },
+): Promise<Record<string, unknown>> {
+  return client.request('mp.data.teamIntake.manage', params)
+}
+
 /**
  * Convenience Node/test adapter connecting `MockMiniAppBridge` to `MiniAppBridgeClient`.
  */
@@ -702,6 +730,7 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
       getTheme: () => uiGetTheme(client),
       shareMiniApp: () => uiShareMiniApp(client),
       saveImage: (params: { data_url: string; filename?: string }) => client.request<{ saved: boolean }>('mp.ui.saveImage', params),
+      openTaskForm: (params: { code: string }) => uiOpenTaskForm(client, params),
       close: () => uiClose(client),
     },
     ai: {
@@ -753,6 +782,12 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
       getMeta: () => storageGetMeta(client),
       commitMigration: (params: { from_version: number; to_version: number }) => storageCommitMigration(client, params),
     },
+    teamCollection: {
+      upsert: (params: { team_id: number; items: Array<Record<string, unknown>>; client_schema_version?: number }) => client.request('mp.teamCollection.upsert', params),
+      delete: (params: { team_id: number; items: Array<Record<string, unknown>>; client_schema_version?: number }) => client.request('mp.teamCollection.delete', params),
+      query: (params: { team_id: number; collection: string; sort_start?: string; sort_end?: string; tags?: string[]; order?: 'asc' | 'desc'; limit?: number; cursor?: string }) => client.request('mp.teamCollection.query', params),
+      sync: (params: { team_id: number; collection?: string; since_seq: number; limit?: number }) => client.request('mp.teamCollection.sync', params),
+    },
     data: {
       arrangement: {
         query: (params?: Parameters<typeof queryArrangements>[1]) => queryArrangements(client, params),
@@ -779,6 +814,11 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
         query: (params: { action: string; payload?: Record<string, unknown> }) => queryTeamAgent(client, params),
         mutate: (params: { action: string; payload?: Record<string, unknown> }) => mutateTeamAgent(client, params),
         manage: (params: { action: string; payload?: Record<string, unknown> }) => manageTeamAgent(client, params),
+      },
+      teamIntake: {
+        query: (params: { action: string; payload?: Record<string, unknown> }) => queryTeamIntake(client, params),
+        mutate: (params: { action: string; payload?: Record<string, unknown> }) => mutateTeamIntake(client, params),
+        manage: (params: { action: string; payload?: Record<string, unknown> }) => manageTeamIntake(client, params),
       },
     },
     room: {

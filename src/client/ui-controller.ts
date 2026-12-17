@@ -30,7 +30,7 @@ function sameSelectedSource(left: ArkmeSourceItem | undefined, right: ArkmeSourc
     && left.accessKind===right.accessKind && left.teamWorkspace?.ref===right.teamWorkspace?.ref && left.teamWorkspace?.jotmoId===right.teamWorkspace?.jotmoId
     && left.peerMemberType === right.peerMemberType
     && left.latestPreview === right.latestPreview && left.activeAtMillis === right.activeAtMillis
-    && left.unreadCount === right.unreadCount && left.hasUnreadMention === right.hasUnreadMention
+    && left.unreadCount === right.unreadCount && left.hasUnreadMention === right.hasUnreadMention && left.unreadMentionKind === right.unreadMentionKind
     && left.badgeUnreadCount === right.badgeUnreadCount
     && left.notificationAllowed === right.notificationAllowed
     && left.directMessageAdmissionApplicable === right.directMessageAdmissionApplicable
@@ -100,7 +100,7 @@ export interface ArkmeUiState {
   notificationActivationRevision?: number
   conversationUnreadJumpRevision?: number
   conversationUnreadSelection?: { sourceKey: string }
-  conversationTarget?: { sequence?: number; revision: number; itemUid: string; sendAtMillis: number; recordOwnerUserId?: RecordOwnerId; momentId?: string; contextRef?: string; systemRef?: string; transientHighlight?: boolean; openDetail?: boolean; firstUnread?: boolean }
+  conversationTarget?: { sequence?: number; revision: number; itemUid: string; sendAtMillis: number; recordOwnerUserId?: RecordOwnerId; momentId?: string; contextRef?: string; systemRef?: string; transientHighlight?: boolean; openDetail?: boolean; firstUnread?: boolean; unreadLocate?: { deadlineAt: number; through?: number } }
   recordingTarget?: ArkmeRecordingTarget
   recordingFavorite?: { favoriteRef: string; fromNotifications: boolean } | undefined
   recordingReturnDateStamp?: number
@@ -161,6 +161,7 @@ export interface ArkmeArkoPrefillDraft {
 export interface ArkmeMiniAppOpenRequest {
   extensionId: string
   launchParams?: Record<string, string>
+  launchTeamRef?: string
   launchSource?: string
   accountKey?: string
   shareUrl?: string
@@ -257,6 +258,7 @@ export class ArkmeUiController {
   openMiniApp(request: ArkmeMiniAppOpenRequest): void {
     const extensionId = request.extensionId.trim()
     if (extensionId === '') throw new TypeError('小程序 ID 不能为空')
+    const launchTeamRef = request.launchTeamRef?.trim()
     const launchSource = request.launchSource?.trim()
     const accountKey = request.accountKey?.trim()
     const shareUrl = request.shareUrl?.trim()
@@ -268,6 +270,7 @@ export class ArkmeUiController {
         revision: ++this.miniAppLaunchRevision,
         extensionId,
         ...(request.launchParams === undefined ? {} : { launchParams: { ...request.launchParams } }),
+        ...(launchTeamRef ? { launchTeamRef } : {}),
         ...(launchSource ? { launchSource } : {}),
         ...(accountKey ? { accountKey } : {}),
         ...(shareUrl ? { shareUrl } : {}),
@@ -1056,7 +1059,7 @@ export class ArkmeUiController {
   }
 
   showConversationTarget(source: ArkmeSourceItem, itemUid: string, sendAtMillis: number,
-    identity?: RecordOwnerId | { recordOwnerUserId?: RecordOwnerId | undefined; sequence?: number | undefined }, momentId?: string, transientHighlight = false, openDetail = false, contextRef?: string, systemRef?: string, firstUnread = false): void {
+    identity?: RecordOwnerId | { recordOwnerUserId?: RecordOwnerId | undefined; sequence?: number | undefined }, momentId?: string, transientHighlight = false, openDetail = false, contextRef?: string, systemRef?: string, firstUnread = false, unreadLocate?: { deadlineAt: number; through?: number | undefined }): void {
     this.leaveContacts()
     const recordOwnerUserId = typeof identity === 'object' ? identity.recordOwnerUserId : identity
     const sequence = typeof identity === 'object' ? identity.sequence : undefined
@@ -1083,6 +1086,7 @@ export class ArkmeUiController {
         transientHighlight,
         ...(openDetail ? { openDetail: true } : {}),
         ...(firstUnread ? { firstUnread: true } : {}),
+        ...(firstUnread && unreadLocate !== undefined ? { unreadLocate: { deadlineAt: unreadLocate.deadlineAt, ...(unreadLocate.through !== undefined ? { through: unreadLocate.through } : {}) } } : {}),
         itemUid: normalizedItemUid,
         ...(sequence && Number.isSafeInteger(sequence) && sequence > 0 ? { sequence } : {}),
         ...(momentId ? { momentId } : {}),

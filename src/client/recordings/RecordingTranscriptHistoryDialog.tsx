@@ -4,6 +4,8 @@ import { X } from '@phosphor-icons/react/dist/icons/X'
 import { Check } from '@phosphor-icons/react/dist/icons/Check'
 import type { ArkmeRecordingTranscriptPage, ArkmeRecordingTranscriptVersionPage, ArkmeRecordingWindow, ArkmeRecordingWorkbenchItem } from '../../types.js'
 import { appendRecordingTranscriptPage } from '../../recording-transcript-page.js'
+import { mergeRecordingOriginSummaries, type ArkmeRecordingOriginSummary } from '../../recording-origin-shared.js'
+import { buildOriginVisualMap, type RecordingOriginVisual } from './recording-origin-presentation.js'
 import { ArkmeConfirmDialog } from '../ArkmeConfirmDialog.js'
 import { callArkme } from '../api.js'
 import { arkmeTheme as colors } from '../arkme-theme.js'
@@ -34,13 +36,13 @@ export async function loadTranscriptHistoryPage(dateStamp: number, window: Arkme
 
 export function RecordingTranscriptHistoryDialog({ dateStamp, window, versions, timeZone, renderItem, onClose }: {
   dateStamp: number; window?: ArkmeRecordingWindow | undefined; versions: ArkmeRecordingTranscriptVersionPage
-  timeZone?: string | undefined; renderItem(item: ArkmeRecordingWorkbenchItem): ReactNode; onClose(): void
+  timeZone?: string | undefined; renderItem(item: ArkmeRecordingWorkbenchItem, originVisuals?: { list: RecordingOriginVisual[]; byKey: Map<string, RecordingOriginVisual> }): ReactNode; onClose(): void
 }) {
   useArkmeLocale()
   // This viewer pins its input on mount; parent keys it by account/date scope.
   const [input] = useState({ dateStamp, window, versions })
-  const cache = useRef<{ current?: ArkmeRecordingTranscriptPage; list: ArkmeRecordingTranscriptVersionPage; history: TranscriptHistoryVersion[] }>({ list: input.versions, history: [] })
-  const [data, setData] = useState<{ current: ArkmeRecordingWorkbenchItem[]; history: TranscriptHistoryVersion[] }>({ current: [], history: [] })
+  const cache = useRef<{ current?: ArkmeRecordingTranscriptPage; list: ArkmeRecordingTranscriptVersionPage; history: TranscriptHistoryVersion[]; origins?: ArkmeRecordingOriginSummary[] | undefined }>({ list: input.versions, history: [] })
+  const [data, setData] = useState<{ current: ArkmeRecordingWorkbenchItem[]; history: TranscriptHistoryVersion[]; origins?: ArkmeRecordingOriginSummary[] | undefined }>({ current: [], history: [] })
   const [limit, setLimit] = useState(10)
   const [retry, setRetry] = useState(0)
   const [loading, setLoading] = useState(true)
@@ -67,6 +69,7 @@ export function RecordingTranscriptHistoryDialog({ dateStamp, window, versions, 
     const load = async () => {
       const saved = cache.current
       saved.current ??= await loadTranscriptHistoryPage(input.dateStamp, input.window, '', signal)
+      saved.origins = mergeRecordingOriginSummaries(saved.origins, saved.current.origins)
       while (saved.history.length < limit) {
         let version = saved.list.versions[saved.history.length]
         if (!version && saved.list.nextCursor) {
@@ -82,6 +85,7 @@ export function RecordingTranscriptHistoryDialog({ dateStamp, window, versions, 
         if (!version) break
         const page = await loadTranscriptHistoryPage(input.dateStamp, input.window, version.versionRef, signal)
         if (signal.aborted) return
+        saved.origins = mergeRecordingOriginSummaries(saved.origins, page.origins)
         saved.history.push({ ...version, items: page.items })
       }
     }
@@ -90,13 +94,18 @@ export function RecordingTranscriptHistoryDialog({ dateStamp, window, versions, 
     }).finally(() => {
       if (signal.aborted) return
       const saved = cache.current
-      setData({ current: saved.current?.items ?? [], history: [...saved.history] })
+      setData({
+        current: saved.current?.items ?? [],
+        history: [...saved.history],
+        ...(saved.origins ? { origins: saved.origins } : {}),
+      })
       setMore(saved.history.length < saved.list.versions.length || !!saved.list.nextCursor)
       setLoading(false)
     })
     return () => controller.abort()
   }, [input, limit, retry])
   const periods = useMemo(() => buildTranscriptHistoryPeriods(data.current, data.history), [data])
+  const historyOriginVisuals = useMemo(() => buildOriginVisualMap(data.origins), [data.origins])
   const formatMinute = (value: number) => new Intl.DateTimeFormat(arkmeIntlLocale(), { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', ...(timeZone ? { timeZone } : {}) }).format(value)
   const versionLabel = (createdAt: number) => tr('{v0} 更新前', { v0: new Intl.DateTimeFormat(arkmeIntlLocale(), {
     month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', ...(timeZone ? { timeZone } : {}),
@@ -140,7 +149,7 @@ export function RecordingTranscriptHistoryDialog({ dateStamp, window, versions, 
             </div>}
           </div>
           <div style={{ minWidth: 0, paddingBottom: 18 }}>
-            <ul style={{ listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: 4 }}>{chosen.items.map(item => renderItem(item))}</ul>
+            <ul style={{ listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: 4 }}>{chosen.items.map(item => renderItem(item, historyOriginVisuals))}</ul>
             {!chosen.items.length && <p style={{ fontSize: 13, color: colors.tertiary }}>{tr('该时段当前暂无转写')}</p>}
           </div>
         </section>

@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/group-unread-mention.md (跨端对齐必读：群聊未读提及优先级与旧接口兼容)
 import {recordOwnerId, type RecordOwnerId} from '../record-owner-id.js'
 import { EncryptedReferenceCodec } from '../encrypted-reference.js'
 import {
@@ -33,7 +34,7 @@ import type {
   ArkmeTopicHierarchyMoveResult,
   ArkmeTopicRenameResult,
 } from '../types.js'
-import { ProfileService, type ArkmePublicProfile } from './profile-service.js'
+import { ProfileService, PUBLIC_PROFILE_AVATAR_CACHE_TTL_MS, type ArkmePublicProfile } from './profile-service.js'
 import { ArkmePrivacyVisibilityService, arkmePrivacyLockedRecord, arkmePrivacyLockedTopic } from './privacy-visibility.js'
 import {
   CHAT_SESSION_CONVERSATION_LIST_ENTITY,
@@ -43,6 +44,7 @@ import { ArkmePluginError, ServiceRuntime, objectValue, stringValue } from './se
 import { arkmeMentionMetadataMentionsViewer } from '../mention-metadata.js'
 import { projectArkmeChatAttention, projectArkmeChatAttentionFromMuted } from '../chat-attention.js'
 import { retainNewerArkmeChatPolicy, stripPrivacyLockedChatPreview } from '../chat-policy-projection.js'
+import { cloneArkmeCounterpartPresence, mergeArkmeSourcePresence, parseArkmeCounterpartPresence } from '../presence.js'
 import {
   ARKME_PROTECTED_MESSAGE_PREVIEW,
   arkmeChatConversationPreview,
@@ -189,6 +191,10 @@ export function arkmeGroupBotBindingBody(
 
 function groupOwnerProjection(kind: ArkmeSourceKind, bundle: Record<string, unknown>, viewer: number): Pick<ArkmeSourceItem, 'viewerIsGroupOwner'> {
   if (kind !== 'group_chat') return {}
+  const caps = bundle.capabilities && typeof bundle.capabilities === 'object' ? objectValue(bundle.capabilities) : undefined
+  if (caps && typeof caps.has_governance_access === 'boolean') {
+    return { viewerIsGroupOwner: caps.has_governance_access }
+  }
   if (bundle.access_kind === 'team_delegation' || bundle.current_member === null) return { viewerIsGroupOwner: false }
   const member = objectValue(bundle.current_member)
   if (String(recordOwnerId(member.user_id)) !== String(viewer)) return {}
@@ -237,7 +243,12 @@ function backendBooleanValue(value: unknown): boolean | undefined {
   return undefined
 }
 
-function chatUnreadMentionState(unread: Record<string, unknown>): boolean | undefined {
+export function chatUnreadMentionKind(unread: Record<string, unknown>): ArkmeSourceItem['unreadMentionKind'] {
+  const kind = unread.unread_attention_kind ?? unread.unreadAttentionKind
+  return kind === 'all' || kind === 'direct' ? kind : undefined
+}
+
+export function chatUnreadMentionState(unread: Record<string, unknown>): boolean | undefined {
   const explicit = backendBooleanValue(unread.has_unread_attention ?? unread.hasUnreadAttention)
   if (explicit !== undefined) return explicit
   const rawCount = unread.unread_attention_count ?? unread.unreadAttentionCount
@@ -379,6 +390,7 @@ function safeFailureMessage(error: unknown): string {
 function cloneSourceItem(value: ArkmeSourceItem): ArkmeSourceItem {
   return {
     ...value,
+    ...(value.counterpartPresence === undefined ? {} : { counterpartPresence: cloneArkmeCounterpartPresence(value.counterpartPresence) ?? null }),
     ...(value.avatarRefs === undefined ? {} : { avatarRefs: [...value.avatarRefs] }),
     ...(value.groupAvatar === undefined ? {} : {
       groupAvatar: {
@@ -492,8 +504,19 @@ export class SourceService {
   }
 
   private storeChatSourceByKey(cacheKey: string, source: ArkmeSourceItem): void {
-    const projected = retainNewerArkmeChatPolicy(this.chatSourceCache.get(cacheKey), source)
-    this.chatSourceCache.set(cacheKey, cloneSourceItem(this.projectChatSourceAttention(projected)))
+    const existing = this.chatSourceCache.get(cacheKey)
+    const projected = retainNewerArkmeChatPolicy(existing, source)
+    const presence = mergeArkmeSourcePresence(existing, projected)
+    const merged: ArkmeSourceItem = { ...projected }
+    if (presence.counterpartPresence === undefined) {
+      delete merged.counterpartPresence
+      delete merged.presenceObservedAtMillis
+    } else {
+      merged.counterpartPresence = presence.counterpartPresence
+      if (presence.presenceObservedAtMillis === undefined) delete merged.presenceObservedAtMillis
+      else merged.presenceObservedAtMillis = presence.presenceObservedAtMillis
+    }
+    this.chatSourceCache.set(cacheKey, cloneSourceItem(this.projectChatSourceAttention(merged)))
   }
 
   /**
@@ -1933,6 +1956,7 @@ export class SourceService {
     if (capturedEpoch !== this.currentPrivacyEpoch(session.userId)) {
       throw new ArkmePluginError('privacy-epoch-stale', '会话列表隐私状态已变更，请重试', true, 409)
     }
+    const presenceObservedAtMillis = Date.now()
     const items: ArkmeSourceItem[] = []
     const chatSessionUidByIndex = new Map<number, string>()
     const privateUserIdByIndex = new Map<number, number>()
@@ -1977,9 +2001,18 @@ export class SourceService {
           ? false
           : backendMentionState === undefined && !latestPreviewMentionsViewer
             ? undefined
-            : backendMentionState === true || latestPreviewMentionsViewer
+            : backendMentionState ?? latestPreviewMentionsViewer
       const botGroupTarget = kind === 'group_chat' ? arkmeGroupBotBindingTargetFromBundle(bundle) : undefined
       const chatDirectoryMetadata = arkmeChatDirectoryMetadataFromBundle(bundle, kind === 'group_chat' ? uid : '')
+      const counterpartUserId = numberValue(counterpart.user_id)
+      const directPresenceEligible = sessionKind === 1
+        && listValue(bundle.bot_participants).length === 0
+        && Number.isSafeInteger(counterpartUserId)
+        && counterpartUserId > 0
+        && counterpartUserId !== session.userId
+      const parsedCounterpartPresence = directPresenceEligible
+        ? parseArkmeCounterpartPresence(bundle.counterpart_presence) ?? null
+        : null
       const baseItem: ArkmeSourceItem = {
         sourceRef: await this.sealSourceRef(
           session.userId,
@@ -1997,6 +2030,8 @@ export class SourceService {
         sourceKey: await this.chatDirectorySourceKey(session.userId, uid),
         kind,
         directMessageAdmissionApplicable: sessionKind === 1 && numberValue(counterpart.user_id) > 0,
+        counterpartPresence: parsedCounterpartPresence,
+        presenceObservedAtMillis,
         ...groupOwnerProjection(kind, bundle, session.userId),
         displayName,
         ...(kind === 'private_chat' && privateNickname !== '' ? { privateNickname } : {}),
@@ -2025,6 +2060,7 @@ export class SourceService {
         activeAtMillis: previewProjection.activeAtMillis,
         ...attention,
         ...(hasUnreadMention === undefined ? {} : { hasUnreadMention }),
+        ...(hasUnreadMention ? { unreadMentionKind: chatUnreadMentionKind(unread) } : {}),
         readSequence: numberValue(unread.read_seq),
         isPinned,
         privacyLocked: previewProjection.privacyLocked,
@@ -2238,7 +2274,7 @@ export class SourceService {
     }
     let profiles: ReadonlyMap<number, ArkmePublicProfile>
     try {
-      profiles = await this.profile.publicProfileSummariesByUserIds([...targetUserIds], session, signal)
+      profiles = await this.profile.publicProfileSummariesByUserIds([...targetUserIds], session, signal, PUBLIC_PROFILE_AVATAR_CACHE_TTL_MS, 'background-read')
     } catch (error) {
       // A failed profile read is not an authoritative avatar deletion. Callers
       // may have seeded the rows with their last successful presentation.
@@ -2521,7 +2557,7 @@ export class SourceService {
     session: ArkmeSessionCredentials,
     cached: ArkmeSourceItem | undefined,
     timelineItems: ArkmeTimelineItem[],
-    options: { previewSnapshot?: boolean; previewUpdatedAtMillis?: number } = {},
+    options: { previewSnapshot?: boolean; previewUpdatedAtMillis?: number; presenceAuthoritative?: boolean } = {},
   ): Promise<ArkmeSourceItem> {
     const chatSession = objectValue(bundle.session)
     const counterpart = objectValue(bundle.private_counterpart)
@@ -2625,9 +2661,20 @@ export class SourceService {
         ? false
         : backendMentionState === undefined && !latestMentionsViewer
           ? cached?.hasUnreadMention
-          : backendMentionState === true || latestMentionsViewer
+          : backendMentionState ?? latestMentionsViewer
     const botGroupTarget = kind === 'group_chat' ? arkmeGroupBotBindingTargetFromBundle(bundle) : undefined
     const chatDirectoryMetadata = arkmeChatDirectoryMetadataFromBundle(bundle, kind === 'group_chat' ? uid : '')
+    const directPresenceEligible = sessionKind === 1
+      && listValue(bundle.bot_participants).length === 0
+      && Number.isSafeInteger(peerUserId)
+      && peerUserId > 0
+      && peerUserId !== session.userId
+    const bundlePresence = directPresenceEligible ? parseArkmeCounterpartPresence(bundle.counterpart_presence) : undefined
+    const presencePatch: Pick<ArkmeSourceItem, 'counterpartPresence' | 'presenceObservedAtMillis'> = options.presenceAuthoritative === true
+      ? { counterpartPresence: bundlePresence ?? null, presenceObservedAtMillis: Date.now() }
+      : bundlePresence !== undefined
+        ? { counterpartPresence: bundlePresence, presenceObservedAtMillis: Date.now() }
+        : {}
     const baseItem: ArkmeSourceItem = {
       sourceRef: await this.sealSourceRef(
         session.userId,
@@ -2645,6 +2692,7 @@ export class SourceService {
       sourceKey: await this.chatDirectorySourceKey(session.userId, uid),
       kind,
       directMessageAdmissionApplicable: sessionKind === 1 && numberValue(counterpart.user_id) > 0,
+      ...presencePatch,
       ...groupOwnerProjection(kind, bundle, session.userId),
       displayName,
       ...(kind === 'private_chat' && privateNickname !== '' ? { privateNickname } : {}),
@@ -2672,6 +2720,8 @@ export class SourceService {
       ...attention,
       ...(Number.isSafeInteger(unread.read_seq) && Number(unread.read_seq) >= 0 ? { readSequence: Number(unread.read_seq) } : {}),
       ...(hasUnreadMention === undefined ? {} : { hasUnreadMention }),
+      ...(hasUnreadMention ? { unreadMentionKind: backendMentionState === undefined
+        ? cached?.unreadMentionKind : chatUnreadMentionKind(unread) } : {}),
       isPinned,
       ...(explicitPrivacyLocked === undefined ? {} : { privacyLocked: explicitPrivacyLocked }),
       chatPolicyUpdatedAtMillis: numberValue(currentPolicy.update_at),

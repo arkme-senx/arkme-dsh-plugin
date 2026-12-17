@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/group-unread-mention.md (跨端对齐必读：群聊未读提及优先级与旧接口兼容)
 import { groupInteractionTrace, groupInteractionTraceKey, groupInteractionTraceEnabled } from '../group-interaction-diagnostics.js'
 import { ConversationActionFeedbackContext, useConversationActionFeedback } from './use-conversation-action-feedback.js'
 import { TeamEntryRemovalContext, teamRemovalActions, teamRemovalEvidence, teamRemovalKey } from './TeamEntryRemovalFeedback.js'
@@ -32,6 +33,8 @@ import { directorySearchLayout } from './directory-search-layout.js'
 import { ArkmeActionMenu } from './ArkmeDshMenu.js'
 import { retainedTopicSelection } from './retained-topic-selection.js'
 import { ArkmePinnedCorner } from './ArkmePinnedCorner.js'
+import { ArkmePresenceDot } from './ArkmePresenceDot.js'
+import { effectiveArkmeCounterpartPresence } from '../presence.js'
 import { useHarnessActivity } from './use-harness-activity.js'
 import { useCodexEntryAvailability } from './redesign/contacts/use-codex-entry-availability.js'
 import { CodexActivityLabel } from './redesign/contacts/CodexActivityPreview.js'
@@ -722,7 +725,7 @@ export function arkmeRootChatPreviewParts(source: ArkmeSourceItem): { mentionPre
   const preview = compactVisiblePreviewText(source.latestPreview ?? '')
     || (isArkmeOfficialAuthor(source) ? OFFICIAL_AUTHOR_PREVIEW : '')
   const mentionPrefix = source.kind === 'group_chat' && source.hasUnreadMention === true && preview !== '' && preview !== '已隐藏'
-    ? '[有人@我] '
+    ? (source.unreadMentionKind === 'all' ? '[@所有人] ' : '[有人@我] ')
     : ''
   return { mentionPrefix, preview }
 }
@@ -2250,6 +2253,12 @@ export function ArkmeNavigation({
             {row.pinned && <ArkmePinnedCorner />}
             <span style={styles.sourceAvatarWrap}>
               <ArkmeDirectorySourceAvatar source={source} size={38} />
+              {source.kind === 'private_chat' && source.directMessageAdmissionApplicable !== false && (
+                <ArkmePresenceDot
+                  presence={effectiveArkmeCounterpartPresence(source.counterpartPresence, source.presenceObservedAtMillis)}
+                  ringColor={colors.panel}
+                />
+              )}
               {unreadPlacement === 'avatar' && <span style={styles.mentionUnread}>{unreadText}</span>}
               {unreadPlacement === 'dot' && <span style={styles.mutedUnreadDot} />}
             </span>

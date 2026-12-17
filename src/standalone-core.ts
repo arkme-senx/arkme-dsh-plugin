@@ -1,4 +1,4 @@
-// PARITY_SPEC: docs/feature-parity/desktop-dsh-login-path-and-miniapp-ux.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+// PARITY_SPEC: docs/feature-parity/desktop-dsh-login-path-and-miniapp-ux.md, docs/feature-parity/runtime-inplace-refresh.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { createHash, randomBytes } from 'node:crypto'
 import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib'
 import { validateSessionEventData, validateSurfaceMetadata } from '@deepseek-ai/dsh-session/surface'
 import { ArkmePluginError, ArkmeService } from './arkme-service.js'
+import { createArkmePooledFetch, tryConfigureIpv4FirstDns } from './services/http-transport.js'
 import { setHarnessNodeModulesPath } from './services/sharp-loader.js'
 import { AppMigrationManager, migrationStateRoot } from './app-migration.js'
 import { DshAccountSessions } from './dsh-remote/account-sessions.js'
@@ -19,7 +20,8 @@ import {
   ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS,
   resolveExtensionTrustedSigningKeys,
 } from './extensions/trusted-signing-keys.js'
-import { ArkmeDesktopMiniAppRuntime } from './miniapps/desktop-runtime.js'
+import { ArkmeDesktopMiniAppRuntime, launchSystemBrowserUrl, openTrustedTaskFormExternalUrl } from './miniapps/desktop-runtime.js'
+import { createArkmeDocsSsoCompleteHandler } from './docs-sso-routes.js'
 import { createDefaultDshRemoteSocket } from './dsh-remote/default-socket-factory.js'
 import { ArkmeRemoteRealtimeTransport } from './dsh-remote/realtime-transport.js'
 import { createGameAssetHandler } from './game-assets.js'
@@ -113,6 +115,8 @@ export interface StandaloneCoreOptions {
   maxWebSessions?: number
   /** Idle eviction timeout in milliseconds for inactive browser-session runtimes in webMode (defaults to 30 minutes). */
   webSessionIdleTimeoutMs?: number
+  /** Grace period in milliseconds before pausing upstream IM SSE after the last browser WS disconnects in webMode (defaults to 45 seconds). */
+  webRealtimePauseIdleMs?: number
   /** Optional custom fetch implementation (primarily for deterministic testing). */
   fetchImpl?: FetchLike
   /** Optional custom session store for desktop mode (primarily for cross-platform testing). */
@@ -125,6 +129,8 @@ export interface StandaloneCoreOptions {
   onShutdownRequest?: () => void
   /** Optional custom desktop local file/folder opener (primarily for deterministic testing). */
   openLocalPath?: (path: string, signal: AbortSignal) => Promise<void>
+  /** Optional custom desktop external URL opener for trusted MiniApp links (defaults to OS opener). */
+  openExternalUrl?: (url: string) => void | Promise<void>
 }
 
 export interface StandaloneCoreHandle {
@@ -188,6 +194,7 @@ const PRE_DELIVERY_CONNECT_ERROR_CODES = new Set([
 
 const DEFAULT_MAX_WEB_SESSIONS = 32
 const DEFAULT_WEB_SESSION_IDLE_MS = 30 * 60_000
+const DEFAULT_WEB_REALTIME_PAUSE_IDLE_MS = 45_000
 const WEB_SID_MAX_AGE_SECONDS = 30 * 24 * 60 * 60
 
 function shouldForwardOperationToDsh(operation: unknown): boolean {
@@ -314,6 +321,8 @@ function defaultCoreConfig(environment: 'prod' | 'test', stateDirectory: string,
     teamBaseUrl: isProd ? 'https://team.jotmo.cc' : 'https://jotmo-team.senguo.me',
     memoryCoreBaseUrl: isProd ? 'https://memory-core.jotmo.cc' : 'https://jotmo-memory-core.senguo.me',
     openApiBaseUrl: isProd ? 'https://openapi.jotmo.cc' : 'https://jotmo-openapi.senguo.me',
+    docsBaseUrl: isProd ? 'https://docs.jotmo.cc' : 'https://jotmo-docs.senguo.me',
+    docsApiBaseUrl: isProd ? 'https://docs-api.jotmo.cc' : 'https://jotmo-docs-api.senguo.me',
     shareWebsite: isProd ? 'https://jiwo.cc' : 'https://jotmo-app.senguo.me',
     extensionPublishBaseUrl: isProd ? 'https://extension-publish.jotmo.cc' : '',
     dshRemoteRealtimeBaseUrl: isProd ? 'https://realtime.jotmo.cc' : 'https://jotmo-realtime.senguo.me',
@@ -474,7 +483,7 @@ function renderStandaloneShellHtml(
     .arkme-preboot-detail{font-size:13px;line-height:1.5;color:var(--arkme-preboot-muted);margin:0;word-break:break-word;}
     .arkme-preboot-btn{margin-top:4px;padding:8px 18px;border-radius:8px;border:none;background:var(--arkme-preboot-accent);color:#ffffff;font-size:13px;font-weight:500;cursor:pointer;}
   </style>`
-  const bootThemeScript = `<script>(function(){try{var p=localStorage.getItem('dsh:theme');var d=p==='dark'||(p!=='light'&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches);document.documentElement.setAttribute('data-arkme-boot-theme',d?'dark':'light');document.documentElement.style.colorScheme=d?'dark':'light';if(/[?&](arkmeScreenshot|arkmeConversation|arkmeLongArticle)=1(?:&|$)/.test(window.location.search)){document.documentElement.setAttribute('data-arkme-boot-minimal','1');}}catch(e){}})();</script>`
+  const bootThemeScript = `<script>(function(){try{var p=localStorage.getItem('dsh:theme');var d=p==='dark'||(p!=='light'&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches);document.documentElement.setAttribute('data-arkme-boot-theme',d?'dark':'light');document.documentElement.style.colorScheme=d?'dark':'light';if(/[?&](arkmeScreenshot|arkmeConversation|arkmeLongArticle|arkmeMiniApp)=1(?:&|$)/.test(window.location.search)){document.documentElement.setAttribute('data-arkme-boot-minimal','1');}}catch(e){}})();</script>`
   const bootSkeletonHtml = webMode
     ? `<div id="arkme-standalone-boot-skeleton" data-arkme-boot-skeleton="true" role="status" aria-live="polite"><div class="arkme-preboot-main"><div class="arkme-preboot-dot"></div><div class="arkme-preboot-status">正在打开即我…</div></div></div>`
     : `<div id="arkme-standalone-boot-skeleton" data-arkme-boot-skeleton="true" role="status" aria-live="polite"><div class="arkme-preboot-rail arkme-preboot-chrome"><div class="arkme-preboot-dot"></div><div class="arkme-preboot-dot"></div><div class="arkme-preboot-dot"></div></div><div class="arkme-preboot-list arkme-preboot-chrome"><div class="arkme-preboot-bar" style="width:48%"></div><div class="arkme-preboot-row"><div class="arkme-preboot-avatar"></div><div class="arkme-preboot-lines"><div class="arkme-preboot-bar" style="width:62%"></div><div class="arkme-preboot-bar-soft" style="width:86%"></div></div></div><div class="arkme-preboot-row"><div class="arkme-preboot-avatar"></div><div class="arkme-preboot-lines"><div class="arkme-preboot-bar" style="width:54%"></div><div class="arkme-preboot-bar-soft" style="width:78%"></div></div></div><div class="arkme-preboot-row"><div class="arkme-preboot-avatar"></div><div class="arkme-preboot-lines"><div class="arkme-preboot-bar" style="width:68%"></div><div class="arkme-preboot-bar-soft" style="width:72%"></div></div></div></div><div class="arkme-preboot-main"><div class="arkme-preboot-status">正在打开即我…</div></div></div>`
@@ -512,6 +521,18 @@ async function readRequestBody(req: IncomingMessage, maxBytes = MAX_HOST_API_REQ
   return Buffer.concat(chunks)
 }
 
+function isEventStreamHeaderValue(value: string | string[] | undefined): boolean {
+  if (value === undefined) return false
+  const first = Array.isArray(value) ? value[0] : value
+  if (first === undefined) return false
+  return first.split(';', 1)[0]!.trim().toLowerCase() === 'text/event-stream'
+}
+
+function shouldTrackDesktopHttpMethod(method: string | undefined): boolean {
+  const normalized = (method ?? 'GET').toUpperCase()
+  return normalized !== 'GET' && normalized !== 'HEAD' && normalized !== 'OPTIONS'
+}
+
 function proxyHttpRequest(
   req: IncomingMessage,
   res: ServerResponse,
@@ -519,6 +540,7 @@ function proxyHttpRequest(
   bufferedBody?: Buffer,
   onUpstreamError?: (error: NodeJS.ErrnoException) => boolean,
   extraHeaders?: Readonly<Record<string, string>>,
+  onUpstreamResponse?: (upstreamRes: IncomingMessage) => void,
 ): void {
   const safeReqUrl = (req.url ?? '/').replace(/^\/+/, '/')
   const targetUrl = new URL(safeReqUrl, target.origin)
@@ -545,6 +567,20 @@ function proxyHttpRequest(
     delete headers['transfer-encoding']
   }
 
+  const clientSocket = req.socket ?? undefined
+  if (res.destroyed || res.writableEnded || clientSocket?.destroyed) {
+    return
+  }
+
+  let clientAborted = false
+  let activeUpstreamRes: IncomingMessage | undefined
+  let cleanupClientListeners = () => {}
+  const abortClientResponse = () => {
+    cleanupClientListeners()
+    if (!res.writableEnded && !res.destroyed) {
+      res.destroy()
+    }
+  }
   const upstream = httpRequest({
     protocol: targetUrl.protocol,
     hostname: targetUrl.hostname,
@@ -553,18 +589,56 @@ function proxyHttpRequest(
     path: `${targetUrl.pathname}${targetUrl.search}`,
     headers,
   }, upstreamRes => {
+    activeUpstreamRes = upstreamRes
+    upstreamRes.on('error', () => {
+      abortClientResponse()
+    })
+    upstreamRes.on('close', () => {
+      if (!upstreamRes.complete) {
+        abortClientResponse()
+      }
+    })
+    if (clientAborted || res.destroyed || res.writableEnded || clientSocket?.destroyed) {
+      upstreamRes.destroy()
+      return
+    }
+    onUpstreamResponse?.(upstreamRes)
     const responseHeaders: Record<string, string | string[] | undefined> = { ...upstreamRes.headers }
     delete responseHeaders['x-frame-options']
     res.writeHead(upstreamRes.statusCode ?? 502, responseHeaders)
     upstreamRes.pipe(res)
   })
+  const onClientClose = () => {
+    if (res.writableFinished) return
+    clientAborted = true
+    cleanupClientListeners()
+    if (bufferedBody === undefined) req.unpipe(upstream)
+    activeUpstreamRes?.destroy()
+    if (!upstream.destroyed) upstream.destroy()
+  }
+  const onResponseFinish = () => {
+    cleanupClientListeners()
+  }
+  cleanupClientListeners = () => {
+    res.off('close', onClientClose)
+    res.off('finish', onResponseFinish)
+    clientSocket?.off('close', onClientClose)
+  }
+  res.once('close', onClientClose)
+  res.once('finish', onResponseFinish)
+  clientSocket?.once('close', onClientClose)
   upstream.on('error', (error: NodeJS.ErrnoException) => {
+    if (clientAborted) return
     if (!res.headersSent && !res.writableEnded && !res.destroyed) {
-      if (onUpstreamError?.(error) === true) return
+      if (onUpstreamError?.(error) === true) {
+        cleanupClientListeners()
+        return
+      }
+      cleanupClientListeners()
       res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' })
       res.end(JSON.stringify({ ok: false, error: { code: 'dsh-engine-unavailable', message: `DSH 引擎暂不可用：${error.message}`, retryable: true } }))
-    } else if (!res.writableEnded && !res.destroyed) {
-      res.end()
+    } else {
+      abortClientResponse()
     }
   })
   if (bufferedBody !== undefined) upstream.end(bufferedBody)
@@ -627,6 +701,7 @@ function createArkmeCoreRuntime(params: {
   allowNonLoopback: boolean
   allowedOrigins?: readonly string[]
   webMode: boolean
+  webRealtimePauseIdleMs?: number
   boundSid?: string
   cookieSecret?: string | Buffer
   secureCookies: boolean
@@ -635,6 +710,7 @@ function createArkmeCoreRuntime(params: {
   sessionStore?: ArkmeSessionStore
   pendingSessionStore?: ArkmeSessionStore
   openLocalPath?: (path: string, signal: AbortSignal) => Promise<void>
+  openExternalUrl?: (url: string) => void | Promise<void>
 }): ArkmeCoreRuntime {
   const {
     environment,
@@ -647,12 +723,18 @@ function createArkmeCoreRuntime(params: {
     allowNonLoopback,
     allowedOrigins,
     webMode,
+    webRealtimePauseIdleMs,
     boundSid,
     cookieSecret,
     secureCookies,
     screenshotEditor,
-    fetchImpl,
+    fetchImpl: providedFetchImpl,
   } = params
+
+  tryConfigureIpv4FirstDns()
+  const fetchMocked = typeof fetch === 'function' && 'mock' in fetch
+  const ownedPooledFetch = providedFetchImpl === undefined && !fetchMocked ? createArkmePooledFetch() : undefined
+  const fetchImpl = providedFetchImpl ?? ownedPooledFetch
 
   const stateStore = new ArkmeStateStore(stateDirectory)
   const localDatabase = new ArkmeLocalDatabase(stateDirectory, stateStore)
@@ -660,13 +742,57 @@ function createArkmeCoreRuntime(params: {
   let closed = false
   let stopChatRealtime: (() => void) | undefined
   let activeChatRealtimeUserId: number | undefined
+  let webChatPausedForIdle = false
+  let webChatPauseTimer: ReturnType<typeof setTimeout> | undefined
   let resetCloudRemoteConnection: () => void = () => undefined
   let realtimeEventsRef: ArkmeRealtimeEvents | undefined
   let serviceRef: ArkmeService | undefined
 
+  const rawPauseIdleMs = webRealtimePauseIdleMs ?? DEFAULT_WEB_REALTIME_PAUSE_IDLE_MS
+  const pauseIdleMs = Number.isFinite(rawPauseIdleMs)
+    ? Math.max(0, Math.trunc(rawPauseIdleMs))
+    : DEFAULT_WEB_REALTIME_PAUSE_IDLE_MS
+
+  const clearWebChatPauseTimer = () => {
+    if (webChatPauseTimer !== undefined) {
+      clearTimeout(webChatPauseTimer)
+      webChatPauseTimer = undefined
+    }
+  }
+
+  const ensureWebChatRealtimeRunning = () => {
+    if (closed || !webMode || activeChatRealtimeUserId === undefined || !serviceRef) return
+    clearWebChatPauseTimer()
+    webChatPausedForIdle = false
+    if (!stopChatRealtime) {
+      // Detach from any active HTTP AsyncLocalStorage so background polling/refresh loops
+      // never inherit a finished request's cookies or closed ServerResponse.
+      stopChatRealtime = runOutsideWebCookieContext(() => serviceRef!.startChatRealtime())
+    }
+  }
+
+  const scheduleWebChatRealtimePause = () => {
+    if (closed || !webMode || !stopChatRealtime) return
+    if ((realtimeEventsRef?.clientCount() ?? 0) > 0) return
+    clearWebChatPauseTimer()
+    webChatPauseTimer = setTimeout(() => {
+      webChatPauseTimer = undefined
+      if (closed || !webMode) return
+      if ((realtimeEventsRef?.clientCount() ?? 0) > 0) return
+      webChatPausedForIdle = true
+      if (stopChatRealtime) {
+        stopChatRealtime()
+        stopChatRealtime = undefined
+      }
+    }, pauseIdleMs)
+    webChatPauseTimer.unref()
+  }
+
   const syncWebSessionLifecycle = (session: ArkmeSessionCredentials | undefined) => {
     if (closed || !webMode) return
     if (session === undefined) {
+      clearWebChatPauseTimer()
+      webChatPausedForIdle = false
       if (stopChatRealtime) {
         stopChatRealtime()
         stopChatRealtime = undefined
@@ -676,7 +802,10 @@ function createArkmeCoreRuntime(params: {
       realtimeEventsRef?.disconnectAll(4001, 'Session ended')
       return
     }
-    if (activeChatRealtimeUserId !== undefined && activeChatRealtimeUserId !== session.userId) {
+    const accountChanged = activeChatRealtimeUserId !== session.userId
+    if (activeChatRealtimeUserId !== undefined && accountChanged) {
+      clearWebChatPauseTimer()
+      webChatPausedForIdle = false
       if (stopChatRealtime) {
         stopChatRealtime()
         stopChatRealtime = undefined
@@ -685,10 +814,14 @@ function createArkmeCoreRuntime(params: {
       realtimeEventsRef?.disconnectAll(4002, 'Account switched')
     }
     activeChatRealtimeUserId = session.userId
-    if (!stopChatRealtime && serviceRef) {
-      // Detach from any active HTTP AsyncLocalStorage so background polling/refresh loops
-      // never inherit a finished request's cookies or closed ServerResponse.
-      stopChatRealtime = runOutsideWebCookieContext(() => serviceRef!.startChatRealtime())
+    const hasWsClient = (realtimeEventsRef?.clientCount() ?? 0) > 0
+    // Avoid bouncing an already idle-paused runtime back on during background HTTP token refreshes
+    // when zero browser WS tabs are open; initial login or account switch still starts eagerly.
+    if (hasWsClient || accountChanged || !webChatPausedForIdle) {
+      ensureWebChatRealtimeRunning()
+      if (!hasWsClient) {
+        scheduleWebChatRealtimePause()
+      }
     }
   }
 
@@ -926,17 +1059,27 @@ function createArkmeCoreRuntime(params: {
     if (params.miniAppDesktopRuntime) return params.miniAppDesktopRuntime
     if (ownedStandaloneMiniAppRuntime === undefined) {
       ownedStandaloneMiniAppRuntime = new ArkmeDesktopMiniAppRuntime({
-        extensionPost: async <T>(path: string, body: Record<string, unknown>, signal?: AbortSignal) => await service.extensionPost<T>(
+        extensionPost: async <T>(
+          path: string,
+          body: Record<string, unknown>,
+          signal?: AbortSignal,
+          reqOpts?: { headers?: Record<string, string> },
+        ) => await service.extensionPost<T>(
           path,
           body,
           signal,
-          path === '/api/v1/miniapps/collection/events/wait'
-            ? { lane: 'background-read', requestTimeoutMs: 35_000 }
-            : {},
+          {
+            ...(path === '/api/v1/miniapps/collection/events/wait'
+              ? { lane: 'background-read', requestTimeoutMs: 35_000 }
+              : {}),
+            ...(reqOpts?.headers ? { extraHeaders: reqOpts.headers } : {}),
+          },
         ),
         runtimeInvoke: async (body, signal) => await service.extensionRuntimeInvoke(body, signal),
         currentUserId: async () => (await sessionStore.read())?.userId,
         webPort: boundPort,
+        environment,
+        openExternalUrl: params.openExternalUrl ?? ((url) => openTrustedTaskFormExternalUrl(url)),
         trustedSigningKeys: resolveExtensionTrustedSigningKeys(environment, ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS),
         cacheDirectory: join(stateDirectory, 'miniapp-desktop-preview'),
         fetchImpl: fetchImpl as typeof fetch,
@@ -958,6 +1101,7 @@ function createArkmeCoreRuntime(params: {
     remoteUnavailableReason: () => webMode ? 'Web 端仅支持连接已在线的远端电脑 DSH' : '本机 DSH 引擎尚未启动或暂不可用',
     teamService,
     ...(teamCodex ? { teamCodex } : {}),
+    ...(!webMode ? { openDocsExternalUrl: params.openExternalUrl ?? launchSystemBrowserUrl } : {}),
   })
   const richMediaOptions = {
     expectedPort: boundPort,
@@ -974,6 +1118,13 @@ function createArkmeCoreRuntime(params: {
     ...(webSessionStore
       ? {
         authorizeUpgrade: async () => (await webSessionStore.read()) !== undefined,
+        onClientsChanged: (count: number) => {
+          if (count > 0) {
+            ensureWebChatRealtimeRunning()
+          } else {
+            scheduleWebChatRealtimePause()
+          }
+        },
       }
       : {}),
   })
@@ -995,6 +1146,13 @@ function createArkmeCoreRuntime(params: {
     { kind: 'exact', path: `${routePath}/voiceprint/enroll`, handler: createArkmeVoiceprintEnrollmentHandler(service, { expectedPort: boundPort, allowNonLoopback, ...(allowedOrigins ? { allowedOrigins } : {}) }) },
     { kind: 'exact', path: `${routePath}/extension-icon`, handler: createArkmeExtensionIconReadHandler({ expectedPort: boundPort, allowNonLoopback, ...(allowedOrigins ? { allowedOrigins } : {}), manager: () => cloudMarketClient }) },
     { kind: 'exact', path: `${routePath}/extension-preview`, handler: createArkmeExtensionPreviewReadHandler({ expectedPort: boundPort, allowNonLoopback, ...(allowedOrigins ? { allowedOrigins } : {}), manager: () => cloudMarketClient }) },
+    ...(!webMode
+      ? [{
+        kind: 'exact' as const,
+        path: `${routePath}/docs-sso/complete`,
+        handler: createArkmeDocsSsoCompleteHandler(service, { expectedPort: boundPort, allowNonLoopback }),
+      }]
+      : []),
   ]
   let activeRecordingUploadRequests = 0
   if (localRecorder) {
@@ -1039,6 +1197,7 @@ function createArkmeCoreRuntime(params: {
   const close = async (cleanupStateDir = false): Promise<void> => {
     if (closed) return
     closed = true
+    clearWebChatPauseTimer()
     startupAbort.abort()
     if (stopChatRealtime) {
       stopChatRealtime()
@@ -1059,6 +1218,7 @@ function createArkmeCoreRuntime(params: {
     if (localRecorder) await localRecorder.dispose().catch(() => undefined)
     await service.activityLedger.persistPending()
     service.dispose()
+    ownedPooledFetch?.dispose()
     localDatabase.close()
     if (startupScavengeTask) await startupScavengeTask
     await stateStore.close().catch(() => undefined)
@@ -1164,7 +1324,9 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
     }
   }
 
-  const trackProxiedDesktopResponse = (res: ServerResponse): void => {
+  const trackProxiedDesktopResponse = (req: IncomingMessage, res: ServerResponse): (() => void) => {
+    const clientSocket = req.socket ?? undefined
+    if (res.writableEnded || res.destroyed || clientSocket?.destroyed) return () => {}
     activeDesktopHandlers += 1
     let settled = false
     const release = () => {
@@ -1172,6 +1334,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
       settled = true
       res.off('finish', release)
       res.off('close', release)
+      clientSocket?.off('close', release)
       activeDesktopHandlers = Math.max(0, activeDesktopHandlers - 1)
       if (activeDesktopHandlers === 0) {
         for (const notify of desktopDrainWaiters) notify()
@@ -1180,6 +1343,8 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
     }
     res.once('finish', release)
     res.once('close', release)
+    clientSocket?.once('close', release)
+    return release
   }
 
   const waitForDesktopHandlersToDrain = (timeoutMs = 1_500): Promise<boolean> => {
@@ -1327,6 +1492,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
       allowNonLoopback,
       ...(allowedOrigins ? { allowedOrigins } : {}),
       webMode: true,
+      ...(options.webRealtimePauseIdleMs !== undefined ? { webRealtimePauseIdleMs: options.webRealtimePauseIdleMs } : {}),
       boundSid: sid,
       cookieSecret: cookieSecret!,
       secureCookies,
@@ -1710,10 +1876,12 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
                 const extraHeaders = typeof parsedOp === 'string' && parsedOp.startsWith('miniapps.') && boundPort > 0
                   ? { [FRAME_ANCESTOR_ORIGIN_HEADER]: `http://127.0.0.1:${boundPort}` }
                   : undefined
-                trackProxiedDesktopResponse(res)
+                const releaseProxyTracking = isBackgroundRead ? undefined : trackProxiedDesktopResponse(req, res)
                 proxyHttpRequest(req, res, dshTarget, rawBody, error => {
                   if (shuttingDown || !canFallbackOperationToCloud(parsedOp, error)) return false
-                  void invokeLocalReplay().catch(fallbackError => {
+                  const replayPromise = invokeLocalReplay()
+                  releaseProxyTracking?.()
+                  void replayPromise.catch(fallbackError => {
                     if (!res.headersSent && !res.writableEnded && !res.destroyed) {
                       res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({
                         ok: false,
@@ -1726,7 +1894,11 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
                     }
                   })
                   return true
-                }, extraHeaders)
+                }, extraHeaders, upstreamRes => {
+                  if (releaseProxyTracking && isEventStreamHeaderValue(upstreamRes.headers['content-type'])) {
+                    releaseProxyTracking()
+                  }
+                })
                 return
               }
             } else {
@@ -1763,8 +1935,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
             return
           }
           try {
-            const matchedMethod = (req.method ?? 'GET').toUpperCase()
-            if (!webMode && matchedMethod !== 'GET' && matchedMethod !== 'HEAD') {
+            if (!webMode && shouldTrackDesktopHttpMethod(req.method)) {
               await runTrackedDesktopHandler(() => Promise.resolve(matched(req, res)))
             } else {
               await matched(req, res)
@@ -1785,8 +1956,14 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
             respondShuttingDown(res)
             return
           }
-          trackProxiedDesktopResponse(res)
-          proxyHttpRequest(req, res, dshTarget)
+          const releaseProxyTracking = shouldTrackDesktopHttpMethod(req.method)
+            ? trackProxiedDesktopResponse(req, res)
+            : undefined
+          proxyHttpRequest(req, res, dshTarget, undefined, undefined, undefined, upstreamRes => {
+            if (releaseProxyTracking && isEventStreamHeaderValue(upstreamRes.headers['content-type'])) {
+              releaseProxyTracking()
+            }
+          })
           return
         }
 
@@ -1884,6 +2061,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
       ...(options.sessionStore ? { sessionStore: options.sessionStore } : {}),
       ...(options.pendingSessionStore ? { pendingSessionStore: options.pendingSessionStore } : {}),
       ...(options.openLocalPath ? { openLocalPath: options.openLocalPath } : {}),
+      ...(options.openExternalUrl ? { openExternalUrl: options.openExternalUrl } : {}),
       fetchImpl,
     })
   }

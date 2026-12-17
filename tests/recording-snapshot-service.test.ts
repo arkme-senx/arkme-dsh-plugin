@@ -41,3 +41,137 @@ it('discards a detail response if account changes in flight', async () => {
   const f = fixture(); f.post.mockImplementationOnce(async () => { f.changeAccount(); return { status: 'uploaded' } })
   await expect(f.service.recordingSnapshot({ accountKey: 'test:42', sessionRef: 'owned' }, false)).rejects.toThrow('账号已切换')
 })
+it('strips internal device_uid from recordingSnapshot response and desktopRecordingDevice output', async () => {
+  const f = fixture()
+  f.post.mockResolvedValueOnce({
+    status: 'uploaded',
+    recording_device: {
+      platform: 'desktop',
+      name: 'Studio Mac',
+      model: 'Mac15,6',
+      device_uid: 'dsk-secret-uid-12345678',
+      upload_channel: 'pc_direct',
+    },
+  } as any)
+  const snapshot = await f.service.recordingSnapshot({ accountKey: 'test:42', sessionRef: 'owned' }, false)
+  expect(snapshot.recording_device).toEqual({
+    platform: 'desktop',
+    name: 'Studio Mac',
+    model: 'Mac15,6',
+    upload_channel: 'pc_direct',
+  })
+  expect((snapshot.recording_device as Record<string, unknown>)?.device_uid).toBeUndefined()
+
+  const localDev = await f.service.desktopRecordingDevice()
+  expect(localDev.upload_channel).toBe('pc_direct')
+  expect(localDev.device_uid).toBeUndefined()
+})
+it('strips internal device_uid from inbound recording_device before forwarding snapshot save', async () => {
+  const f = fixture()
+  await f.service.recordingSnapshot({
+    accountKey: 'test:42',
+    sessionRef: 'owned',
+    recording_device: {
+      platform: 'desktop',
+      name: 'Studio Mac',
+      model: 'Mac15,6',
+      device_uid: 'dsk-should-not-forward-1234',
+      upload_channel: 'pc_direct',
+    },
+  }, true)
+  expect(f.post).toHaveBeenCalledWith(
+    '/api/v1/audio/recording-snapshot',
+    {
+      session_id: 'audio-id',
+      recording_device: {
+        platform: 'desktop',
+        name: 'Studio Mac',
+        model: 'Mac15,6',
+        upload_channel: 'pc_direct',
+      },
+    },
+    { userId: 42 },
+    undefined,
+    { bypassCache: true },
+  )
+
+  // Malformed IPC null/array recording_device must be ignored safely without throwing TypeError.
+  f.post.mockClear()
+  const location = { status: 'timeout' as const, coordinate_system: 'wgs84' as const }
+  await f.service.recordingSnapshot({
+    accountKey: 'test:42',
+    sessionRef: 'owned',
+    recording_device: null as unknown as any,
+    upload_location: location,
+  }, true)
+  expect(f.post).toHaveBeenCalledWith(
+    '/api/v1/audio/recording-snapshot',
+    { session_id: 'audio-id', upload_location: location },
+    { userId: 42 },
+    undefined,
+    { bypassCache: true },
+  )
+})
+
+it('enforces strict plain-object field whitelist on inbound/outbound recording_device and blocks host-owned browser device writes even without upload_location', async () => {
+  const f = fixture()
+  // 1. Inbound whitelist strips unknown keys, non-string fields, serial_number, source_tag, and non-client upload_channel.
+  f.post.mockResolvedValueOnce({
+    status: 'uploaded',
+    recording_device: {
+      platform: 'desktop',
+      name: 'Studio Mac',
+      upload_channel: 'pc_direct',
+      serial_number: '2658DB36AE426580',
+      device_uid: 'secret-uid',
+      hardware_uid: 'internal-leaked-hw',
+      case_serial: 'secret-case',
+    },
+  } as any)
+  const res = await f.service.recordingSnapshot({
+    accountKey: 'test:42',
+    sessionRef: 'owned',
+    recording_device: {
+      platform: 'desktop',
+      name: 'Studio Mac',
+      upload_channel: 'case_wifi' as any,
+      serial_number: 'SPOOFED123456789',
+      source_tag: 'spoofed-tag',
+      extra_internal: 'drop-me',
+    } as any,
+  }, true)
+  expect(f.post).toHaveBeenCalledWith(
+    '/api/v1/audio/recording-snapshot',
+    {
+      session_id: 'audio-id',
+      recording_device: { platform: 'desktop', name: 'Studio Mac' },
+    },
+    { userId: 42 },
+    undefined,
+    { bypassCache: true },
+  )
+  // Outbound whitelist preserves serial_number while stripping device_uid and unknown internal keys.
+  expect(res.recording_device).toEqual({
+    platform: 'desktop',
+    name: 'Studio Mac',
+    upload_channel: 'pc_direct',
+    serial_number: '2658DB36AE426580',
+  })
+
+  // 2. Host-owned job (recordingKind=1 or 3) unconditionally suppresses inbound browser recording_device
+  // even when upload_location is omitted, falling back to read-only get-recording-snapshot.
+  f.post.mockClear()
+  f.job.mockResolvedValueOnce({ sessionId: 'audio-id', recordingKind: 1 } as any)
+  await f.service.recordingSnapshot({
+    accountKey: 'test:42',
+    importRef: 'local',
+    recording_device: { platform: 'desktop', name: 'Stale Browser Name', upload_channel: 'pc_direct' },
+  }, true)
+  expect(f.post).toHaveBeenCalledWith(
+    '/api/v1/audio/get-recording-snapshot',
+    { session_id: 'audio-id' },
+    { userId: 42 },
+    undefined,
+    { bypassCache: true },
+  )
+})

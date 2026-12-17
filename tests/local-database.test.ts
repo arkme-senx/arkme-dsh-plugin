@@ -373,3 +373,58 @@ it('does not accumulate retired Bot handles in durable visibility metadata', asy
   expect((await db.readDirectoryCache(1))?.projection?.visibility).toEqual([{ entryKind: 'bot', entryRef: 'new', hidden: true }])
   db.close()
 })
+
+it('conditionally updates pending send_at_millis without resurrecting synced records or altering created_at_millis', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-arkme-pending-sendat-'))
+  const db = new ArkmeLocalDatabase(directory, new ArkmeStateStore(directory))
+  const userId = 10001
+  const created = 1_700_000_000_000
+  const refreshed = created + 600_000
+
+  await db.putPending(userId, {
+    recordUid: 'pending-cas-1',
+    textContent: 'delayed note',
+    createdAtMillis: created,
+    sendAtMillis: created,
+    attempts: 1,
+  })
+  expect(await db.updatePendingSendAt(userId, 'pending-cas-1', created + 1, refreshed)).toBe(false)
+  expect(await db.updatePendingSendAt(userId, 'pending-cas-1', created, refreshed)).toBe(true)
+  expect(await db.listPending(userId)).toMatchObject([{
+    recordUid: 'pending-cas-1',
+    createdAtMillis: created,
+    sendAtMillis: refreshed,
+  }])
+
+  await db.markSynced(userId, 'pending-cas-1', 1, created)
+  expect(await db.updatePendingSendAt(userId, 'pending-cas-1', refreshed, refreshed + 600_000)).toBe(false)
+  await db.markSynced(userId, 'pending-cas-1', 1, refreshed + 600_000)
+  expect(await db.listPending(userId)).toEqual([])
+  expect((await db.cachedSnapshot(userId)).items.find(item => item.recordUid === 'pending-cas-1'))
+    .toMatchObject({ status: 1, localState: 'synced', sendAtMillis: created })
+
+  // Valid forward excerpt row must keep its frozen send_at_millis in SQLite.
+  await db.putPending(userId, {
+    recordUid: 'pending-forward-1',
+    textContent: '来自 私聊 · 作者\n独立摘录',
+    excerpt: {
+      schema_version: 1,
+      kind: 'forward',
+      header_end: 10,
+      quote_start: 11,
+      quote_end: 15,
+      note_start: 15,
+      frozen_digest: 'a'.repeat(64),
+    },
+    createdAtMillis: created,
+    sendAtMillis: created,
+    attempts: 1,
+  })
+  expect(await db.updatePendingSendAt(userId, 'pending-forward-1', created, refreshed)).toBe(false)
+  expect(await db.listPending(userId)).toMatchObject([{
+    recordUid: 'pending-forward-1',
+    createdAtMillis: created,
+    sendAtMillis: created,
+  }])
+  db.close()
+})

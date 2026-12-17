@@ -27,6 +27,7 @@ import { HARNESS_LAYOUT_MODULES, type HarnessLayoutPart } from './harness-conver
 import { harnessConversationLayoutAsset, readHarnessConversationLayout } from './harness-conversation-layout-assets.js'
 import { readInstalledPluginVersion } from './plugin-update.js'
 import { DshConnectionDiagnostics } from './dsh-remote/connection-diagnostics.js'
+import { createArkmePooledFetch, tryConfigureIpv4FirstDns } from './services/http-transport.js'
 import { createDesktopLifecycleReader } from './services/desktop-attention-bridge.js'
 import { homedir } from 'node:os'
 import { readFileSync, realpathSync } from 'node:fs'
@@ -103,7 +104,12 @@ import type { DynamicCordisRunnerLike } from './extensions/types.js'
 import { ArkmeStateStore } from './state-store.js'
 import { registerArkmeExtensionTools } from './tools/extensions/index.js'
 import { registerArkmeMiniAppTools } from './tools/miniapps/index.js'
-import { ArkmeDesktopMiniAppRuntime } from './miniapps/desktop-runtime.js'
+import {
+  ArkmeDesktopMiniAppRuntime,
+  launchSystemBrowserUrl,
+  openTrustedTaskFormExternalUrl,
+} from './miniapps/desktop-runtime.js'
+import { createArkmeDocsSsoCompleteHandler } from './docs-sso-routes.js'
 import { ensureDshProcessPathHydrated } from './login-shell-path.js'
 import { registerArkmeTools } from './tools/index.js'
 import type { ArkmeToolProfile } from './tools/index.js'
@@ -142,6 +148,8 @@ export interface Config {
   openApiBaseUrl: string
   openApiMcpEnabled: boolean
   extensionPublishBaseUrl: string
+  docsBaseUrl?: string
+  docsApiBaseUrl?: string
   extensionArtifactDirectory: string
   extensionTrustedSigningKeys: string
   extensionShareDiscoveryEnabled: boolean
@@ -205,6 +213,8 @@ export const Config: Schema<Config> = Schema.object({
   audioBaseUrl: Schema.string().default('https://jotmo-audio.senguo.me'),
   openApiBaseUrl: Schema.string().default(''),
   openApiMcpEnabled: Schema.boolean().default(true),
+  docsBaseUrl: Schema.string().default(''),
+  docsApiBaseUrl: Schema.string().default(''),
   extensionPublishBaseUrl: Schema.string().default(''),
   extensionArtifactDirectory: Schema.string().default(''),
   extensionTrustedSigningKeys: Schema.string().default(ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS),
@@ -338,11 +348,14 @@ export function apply(ctx: Context, config: Config): void {
   const rawSessionStore = createArkmeSessionStore(`${config.keychainServicePrefix}.${config.environment}`)
   const sessionStore = new ObservedArkmeSessionStore(rawSessionStore)
   const pendingSessionStore = createArkmeSessionStore(`${config.keychainServicePrefix}.${config.environment}.pending-binding`)
+  tryConfigureIpv4FirstDns()
+  const fetchMocked = typeof fetch === 'function' && 'mock' in fetch
+  const ownedPooledFetch = !fetchMocked ? createArkmePooledFetch() : undefined
   const service: ArkmeService = new ArkmeService(
     { ...config, ...(appVersion === undefined ? {} : { appVersion }), fileStateDirectory: join(stateDirectory, 'files'), recordingImportDirectory: join(stateDirectory, 'recording-imports') },
     sessionStore,
     localDatabase,
-    fetch,
+    ownedPooledFetch ?? fetch,
     pendingSessionStore,
     undefined,
     undefined,
@@ -590,17 +603,27 @@ export function apply(ctx: Context, config: Config): void {
   // in standalone-core or Electron cold start) so local bash tool calls see npm/node/brew/etc.
   void ensureDshProcessPathHydrated(ctx.logger)
   const miniAppDesktopRuntime = new ArkmeDesktopMiniAppRuntime({
-    extensionPost: async <T>(path: string, body: Record<string, unknown>, signal?: AbortSignal) => await service.extensionPost<T>(
+    extensionPost: async <T>(
+      path: string,
+      body: Record<string, unknown>,
+      signal?: AbortSignal,
+      reqOpts?: { headers?: Record<string, string> },
+    ) => await service.extensionPost<T>(
       path,
       body,
       signal,
-      path === '/api/v1/miniapps/collection/events/wait'
-        ? { lane: 'background-read', requestTimeoutMs: 35_000 }
-        : {},
+      {
+        ...(path === '/api/v1/miniapps/collection/events/wait'
+          ? { lane: 'background-read', requestTimeoutMs: 35_000 }
+          : {}),
+        ...(reqOpts?.headers ? { extraHeaders: reqOpts.headers } : {}),
+      },
     ),
     runtimeInvoke: async (body, signal) => await service.extensionRuntimeInvoke(body, signal),
     currentUserId: async () => (await sessionStore.read())?.userId,
     webPort,
+    environment: config.environment,
+    openExternalUrl: (url) => openTrustedTaskFormExternalUrl(url),
     trustedSigningKeys: resolveExtensionTrustedSigningKeys(config.environment, config.extensionTrustedSigningKeys),
     cacheDirectory: join(stateDirectory, 'miniapp-desktop-preview'),
     activityLedger: service.activityLedger,
@@ -974,6 +997,7 @@ export function apply(ctx: Context, config: Config): void {
     openApiMcpController,
     teamService,
     teamCodex,
+    openDocsExternalUrl: launchSystemBrowserUrl,
   })
   const gameAssetHandler = createGameAssetHandler(`${config.routePath}/game`)
   ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: `${config.routePath}/game`, handler: gameAssetHandler }), 'dsh-arkme: independent game assets')
@@ -1012,6 +1036,10 @@ export function apply(ctx: Context, config: Config): void {
   const extensionIconReadHandler = createArkmeExtensionIconReadHandler(extensionIconOptions)
   const extensionPreviewUploadHandler = createArkmeExtensionPreviewUploadHandler(extensionIconOptions)
   const extensionPreviewReadHandler = createArkmeExtensionPreviewReadHandler(extensionIconOptions)
+  const docsSsoCompleteHandler = createArkmeDocsSsoCompleteHandler(service, {
+    expectedPort: webPort,
+    allowNonLoopback: config.allowNonLoopback,
+  })
   const realtimeEvents = new ArkmeRealtimeEvents(service, {
     expectedPort: webPort,
     allowNonLoopback: config.allowNonLoopback,
@@ -1127,6 +1155,7 @@ export function apply(ctx: Context, config: Config): void {
     await service.activityLedger.persistPending()
     await localRecorder.dispose()
     service.dispose()
+    ownedPooledFetch?.dispose()
     localDatabase.close()
     extensionStore.close()
     ownedExtensionStore.close()
@@ -1167,6 +1196,11 @@ export function apply(ctx: Context, config: Config): void {
     path: config.routePath,
     handler,
   }), 'dsh-arkme: local BFF route')
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: `${config.routePath}/docs-sso/complete`,
+    handler: docsSsoCompleteHandler,
+  }), 'dsh-arkme: desktop docs SSO loopback relay')
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: ARKME_HARNESS_EMBED_PATH,
@@ -1279,6 +1313,12 @@ export function resolveArkmeConfig(ctx: Context, config: Config): Config {
     openApiBaseUrl: (config.openApiBaseUrl.trim() === ''
       ? config.environment === 'prod' ? 'https://openapi.jotmo.cc' : 'https://jotmo-openapi.senguo.me'
       : config.openApiBaseUrl).replace(/\/+$/, ''),
+    docsBaseUrl: ((config.docsBaseUrl ?? '').trim() === ''
+      ? config.environment === 'prod' ? 'https://docs.jotmo.cc' : 'https://jotmo-docs.senguo.me'
+      : config.docsBaseUrl!.trim()).replace(/\/+$/, ''),
+    docsApiBaseUrl: ((config.docsApiBaseUrl ?? '').trim() === ''
+      ? config.environment === 'prod' ? 'https://docs-api.jotmo.cc' : 'https://jotmo-docs-api.senguo.me'
+      : config.docsApiBaseUrl!.trim()).replace(/\/+$/, ''),
     shareWebsite: config.shareWebsite.trim() === ''
       ? config.environment === 'prod' ? 'https://jiwo.cc' : 'https://jotmo-app.senguo.me'
       : config.shareWebsite,
@@ -1308,6 +1348,8 @@ function validateConfig(ctx: Context, config: Config): void {
       ...(config.memoryCoreBaseUrl ? [config.memoryCoreBaseUrl] : []),
       config.audioBaseUrl,
       config.openApiBaseUrl,
+      ...(config.docsBaseUrl ? [config.docsBaseUrl] : []),
+      ...(config.docsApiBaseUrl ? [config.docsApiBaseUrl] : []),
       config.shareWebsite,
       ...(config.dshRemoteRealtimeBaseUrl.trim() !== '' ? [config.dshRemoteRealtimeBaseUrl] : []),
     ].filter(origin => new URL(origin).hostname.endsWith('.senguo.me'))
@@ -1348,6 +1390,8 @@ function validateConfig(ctx: Context, config: Config): void {
     ...(config.memoryCoreBaseUrl ? [['memoryCoreBaseUrl', config.memoryCoreBaseUrl] as const] : []),
     ['audioBaseUrl', config.audioBaseUrl],
     ['openApiBaseUrl', config.openApiBaseUrl],
+    ...(config.docsBaseUrl ? [['docsBaseUrl', config.docsBaseUrl] as const] : []),
+    ...(config.docsApiBaseUrl ? [['docsApiBaseUrl', config.docsApiBaseUrl] as const] : []),
     ['shareWebsite', config.shareWebsite],
     ...(config.dshRemoteRealtimeBaseUrl.trim() !== ''
       ? [['dshRemoteRealtimeBaseUrl', config.dshRemoteRealtimeBaseUrl] as const]

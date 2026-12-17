@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/miniapp-desktop-window.md (跨端对齐必读：桌面端独立小程序新窗口承载与无损缩放)
 // PARITY_SPEC: docs/feature-parity/miniapp-desktop-responsive.md (跨端对齐必读：桌面端宽屏自适应双态容器、原位单会话缩放与实测视口体检)
 // PARITY_SPEC: docs/feature-parity/miniapp-native-ui.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 // PARITY_SPEC: docs/feature-parity/miniapp-notifications.md (跨端对齐必读：桌面端小程序可选通知授权、按需弹窗与规则设置面板)
@@ -6,6 +7,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
+import { ArkmeFloatingArkoCompanion, trackDesktopMiniAppOverlayMount } from './ArkmeFloatingArkoCompanion.js'
+import { ArkmeMiniAppWindowHeader } from './ArkmeMiniAppWindowHeader.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { callArkme } from './api.js'
 import { arkmeAuthStore } from './auth-store.js'
@@ -18,6 +21,7 @@ import type {
   ArkmeMiniAppNotificationRule,
   ArkmeMiniAppNotificationRulesResult,
 } from '../miniapp-notification-contract.js'
+import type { ArkmeTeam } from '../types.js'
 import {
   computeMiniAppAuditScore,
   sanitizeLiveDomAuditSnapshot,
@@ -39,9 +43,11 @@ import {
   resolveMiniAppPlayerGeometry,
   VIEWPORT_PRESET_WIDTH,
   writePersistedMiniAppSizeMode,
+  type MiniAppPlayerShellGeometry,
   type MiniAppPlayerSizeMode,
   type PlayerViewportPreset,
 } from './miniapp-player-layout.js'
+import type { MiniAppWindowCommand, MiniAppWindowResolvedChrome } from './miniapp-window.js'
 export type { MiniAppPlayerSizeMode, PlayerViewportPreset } from './miniapp-player-layout.js'
 
 export interface PlayerRuntimeAuditEvent {
@@ -272,9 +278,21 @@ export interface ArkmeMiniAppPlayerModalProps {
   accountKey?: string
   shareUrl?: string
   onClose: () => void
+  presentation?: 'modal' | 'window'
+  windowChrome?: MiniAppWindowResolvedChrome | undefined
+  windowFullScreen?: boolean | undefined
+  windowCommand?: { seq: number; command: MiniAppWindowCommand } | undefined
+  onTitleChange?: (title: string) => void
+  onSizeModeChange?: (
+    geometry: Pick<MiniAppPlayerShellGeometry, 'resolvedMode' | 'fallbackViewportWidth' | 'fallbackViewportHeight'>,
+    devPreviewOpen: boolean,
+  ) => void
+  onVisitStarted?: (info: { sessionId: string; visitId: string; openedAtMs: number }) => void
+  onPrefillArko?: (prompt: string) => Promise<boolean> | boolean
 }
 
 const PUBLISHED_MINIAPP_ID_RE = /^mp-[0-9a-f]{32}$/
+const TRUSTED_TASK_FORM_URL_RE = /^https:\/\/(?:app\.jotmo\.cc|jotmo-app\.senguo\.me)\/f\/[A-Za-z0-9_-]{4,64}$/
 const COLLECTION_WAIT_TIMEOUT_MS = 20_000
 
 let desktopMiniAppVisitSeq = 0
@@ -287,6 +305,10 @@ function createMiniAppVisitId(sessionId: string): string {
 
 const SCOPE_LABELS: Record<string, { title: string; highRisk?: boolean; disclosure?: string }> = {
   'storage:private': { title: '小程序私有存储' },
+  'storage:team': {
+    title: '读写团队共享集合数据',
+    disclosure: '允许此小程序在你授权的团队空间内读写与同步团队成员共享的集合数据；你可限定仅授权指定团队，或授权当前账号全部团队。',
+  },
   'arrangement:read': { title: '读取安排' },
   'arrangement:write': { title: '创建或修改安排' },
   'arrangement:delete': { title: '删除安排（高危）', highRisk: true },
@@ -308,6 +330,19 @@ const SCOPE_LABELS: Record<string, { title: string; highRisk?: boolean; disclosu
     title: '管理团队 AI 规范策略、邀请与费用校准（高敏）',
     highRisk: true,
     disclosure: '允许此小程序修改团队 AI 规范必选检查项、人工核准状态、费用单价配置或管理团队邀请链接。',
+  },
+  'team_intake:read': {
+    title: '读取团队需求与知识库',
+    disclosure: '读取已授权团队的需求池、项目列表、知识库、采集规范与检索自测结果，仅限已加入团队且按成员角色实时鉴权。',
+  },
+  'team_intake:write': {
+    title: '协作处理团队需求',
+    disclosure: '在已授权团队中确认、更新、流转和合并需求池条目，严格按成员身份实时鉴权。',
+  },
+  'team_intake:manage': {
+    title: '管理团队需求项目与知识库',
+    highRisk: true,
+    disclosure: '管理已授权团队的需求项目、知识库文档、常驻采集规范、Arko 收集表单绑定与连接器令牌（仅团队管理员可操作）。',
   },
   'notification:send': {
     title: '发送通知',
@@ -363,38 +398,109 @@ function isAllOnlyGrantScope(scope: string): boolean {
     scope === 'activity:write' ||
     scope === 'event:read' ||
     scope === 'event:write' ||
-    scope === 'event:manage' ||
+    scope === 'event:manage'
+  )
+}
+
+function clampTeamIntakeDependentsToRead(
+  grants: Record<string, SelectedGrantEntry>,
+): Record<string, SelectedGrantEntry> {
+  const readEntry = grants['team_intake:read']
+  if (!readEntry || readEntry.range !== 'selected_teams') return grants
+  const readRefs = readEntry.allowedTeamRefs ?? []
+  const readSet = new Set(readRefs)
+  let changed = false
+  const next: Record<string, SelectedGrantEntry> = { ...grants }
+  for (const depScope of ['team_intake:write', 'team_intake:manage'] as const) {
+    const dep = next[depScope]
+    if (!dep) continue
+    if (dep.range === 'all') {
+      next[depScope] = { ...dep, range: 'selected_teams', allowedTeamRefs: [...readRefs] }
+      changed = true
+      continue
+    }
+    if (dep.range === 'selected_teams' && Array.isArray(dep.allowedTeamRefs)) {
+      const clamped = dep.allowedTeamRefs.filter((ref) => readSet.has(ref))
+      if (clamped.length !== dep.allowedTeamRefs.length) {
+        next[depScope] = { ...dep, allowedTeamRefs: clamped }
+        changed = true
+      }
+    }
+  }
+  return changed ? next : grants
+}
+
+export function isTeamRangeGrantScope(scope: string): boolean {
+  return (
+    scope === 'storage:team' ||
     scope === 'team_agent:read' ||
     scope === 'team_agent:write' ||
-    scope === 'team_agent:manage'
+    scope === 'team_agent:manage' ||
+    scope === 'team_intake:read' ||
+    scope === 'team_intake:write' ||
+    scope === 'team_intake:manage'
   )
+}
+
+export type SelectedGrantRange = 'created_by_app' | 'topics' | 'all' | 'selected_teams'
+
+export interface SelectedGrantEntry {
+  enabled: boolean
+  range: SelectedGrantRange
+  allowedTeamRefs?: string[]
+}
+
+function teamRoleLabel(role: ArkmeTeam['currentUserRole']): string {
+  if (role === 'owner') return '所有者'
+  if (role === 'admin') return '管理员'
+  return '成员'
 }
 
 export function buildInitialSelectedGrants(
   session: DesktopMiniAppSessionSummary,
-): Record<string, { enabled: boolean; range: 'created_by_app' | 'topics' | 'all' }> {
+): Record<string, SelectedGrantEntry> {
   const grantedByScope = new Map(session.grantedPermissions.map((g) => [g.scope, g]))
   const activityWriteDefaultOn = isActivityWriteDefaultEnabled(session)
-  const init: Record<string, { enabled: boolean; range: 'created_by_app' | 'topics' | 'all' }> = {}
+  const init: Record<string, SelectedGrantEntry> = {}
   for (const p of session.permissions) {
     const existing = grantedByScope.get(p.scope)
     const isNotification = p.scope === 'notification:send'
     const isActivityWrite = p.scope === 'activity:write'
-    const range: 'created_by_app' | 'topics' | 'all' =
-      isAllOnlyGrantScope(p.scope)
+    const isTeamScope = isTeamRangeGrantScope(p.scope)
+    let range: SelectedGrantRange
+    let allowedTeamRefs: string[] | undefined
+    if (isAllOnlyGrantScope(p.scope)) {
+      range = 'all'
+    } else if (isTeamScope) {
+      if (existing !== undefined) {
+        if (existing.range === 'all') {
+          range = 'all'
+        } else if (existing.range === 'selected_teams') {
+          range = 'selected_teams'
+          allowedTeamRefs = Array.isArray(existing.allowedTeamRefs) ? [...existing.allowedTeamRefs] : []
+        } else {
+          range = p.default_range === 'all' ? 'all' : 'selected_teams'
+          if (range === 'selected_teams') allowedTeamRefs = []
+        }
+      } else {
+        range = p.default_range === 'all' ? 'all' : 'selected_teams'
+        if (range === 'selected_teams') allowedTeamRefs = []
+      }
+    } else if (existing !== undefined) {
+      range = existing.range === 'all'
         ? 'all'
-        : existing !== undefined
-          ? (existing.range === 'all'
-              ? 'all'
-              : existing.range === 'topics' && Array.isArray(existing.allowed_topic_uids) && existing.allowed_topic_uids.length > 0
-                ? 'topics'
-                : 'created_by_app')
-          : (p.default_range === 'all' ? 'all' : 'created_by_app')
+        : existing.range === 'topics' && Array.isArray(existing.allowed_topic_uids) && existing.allowed_topic_uids.length > 0
+          ? 'topics'
+          : 'created_by_app'
+    } else {
+      range = p.default_range === 'all' ? 'all' : 'created_by_app'
+    }
     init[p.scope] = {
       enabled: session.grantsConfirmed
         ? existing !== undefined
         : (existing !== undefined ? true : (isActivityWrite ? activityWriteDefaultOn : (isNotification ? false : p.required))),
       range,
+      ...(allowedTeamRefs !== undefined ? { allowedTeamRefs } : {}),
     }
   }
   return init
@@ -613,7 +719,21 @@ interface PendingConfirmState {
   startedAt: number
 }
 
-export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose }: ArkmeMiniAppPlayerModalProps) {
+export function ArkmeMiniAppPlayerModal({
+  session,
+  accountKey,
+  shareUrl,
+  onClose,
+  presentation = 'modal',
+  windowChrome,
+  windowFullScreen,
+  windowCommand,
+  onTitleChange,
+  onSizeModeChange,
+  onVisitStarted,
+  onPrefillArko,
+}: ArkmeMiniAppPlayerModalProps) {
+  const isWindow = presentation === 'window'
   const authSnapshot = useSyncExternalStore(
     arkmeAuthStore.subscribe,
     arkmeAuthStore.getSnapshot,
@@ -628,6 +748,7 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
   }, [accountKey, authSnapshot])
   const [activeSession, setActiveSession] = useState<DesktopMiniAppSessionSummary>(session)
   const [title, setTitle] = useState(session.name)
+  const [companionStateSnapshot, setCompanionStateSnapshot] = useState<Record<string, string>>({})
   const [backVisible, setBackVisible] = useState(false)
   const [pullRefreshing, setPullRefreshing] = useState(false)
   const [nativeModalBusy, setNativeModalBusy] = useState(false)
@@ -661,6 +782,12 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
   const auditEventSeqRef = useRef(0)
   const [diagEntries, setDiagEntries] = useState<MiniAppDiagEntry[]>([])
   const [copiedNotice, setCopiedNotice] = useState(false)
+  const [windowMenuOpen, setWindowMenuOpen] = useState(false)
+  const [shellWidthPx, setShellWidthPx] = useState(0)
+  const [iframeReadyState, setIframeReadyState] = useState(false)
+  const shellRef = useRef<HTMLElement | null>(null)
+  const lastHandledCommandSeqRef = useRef(0)
+  const lastWindowCmdRef = useRef<{ source: 'keydown' | 'command'; command: MiniAppWindowCommand; at: number } | null>(null)
   const [grantBusy, setGrantBusy] = useState(false)
   const [grantError, setGrantError] = useState('')
   const [settingsOpen, setSettingsOpen] = useState(false)
@@ -668,14 +795,26 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
   const [rulesError, setRulesError] = useState('')
   const [rulesData, setRulesData] = useState<ArkmeMiniAppNotificationRulesResult>()
   const [ruleBusyKey, setRuleBusyKey] = useState<string>()
-  const [selectedGrants, setSelectedGrants] = useState<Record<string, { enabled: boolean; range: 'created_by_app' | 'topics' | 'all' }>>(
+  const [selectedGrants, setSelectedGrants] = useState<Record<string, SelectedGrantEntry>>(
     () => buildInitialSelectedGrants(session),
   )
+  const [availableTeams, setAvailableTeams] = useState<ArkmeTeam[]>([])
+  const [teamsLoading, setTeamsLoading] = useState(false)
+  const [teamsError, setTeamsError] = useState('')
+  const teamsRequestSeqRef = useRef(0)
+  const teamsAbortRef = useRef<AbortController | null>(null)
+  const manuallyEditedTeamScopesRef = useRef<Set<string>>(new Set())
+  const [settingsTeamDirty, setSettingsTeamDirty] = useState(false)
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmState>()
   const pendingConfirmRef = useRef<PendingConfirmState | undefined>(undefined)
   const [confirmBusy, setConfirmBusy] = useState(false)
+  const [pendingTaskMount, setPendingTaskMount] = useState<{ shareCode: string; nonce: number; fallbackUrl?: string } | undefined>(undefined)
+  const floatingArkoEligibleRef = useRef<boolean>(false)
+  const taskMountNonceRef = useRef<number>(0)
+  const pendingTaskMountReplyRef = useRef<Map<number, { reply: Record<string, unknown>; envelopeId: string; method: string; callSessionId: string; startedAt: number }>>(new Map())
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
   const toastTimerRef = useRef<number | undefined>(undefined)
+  const copiedTimerRef = useRef<number | undefined>(undefined)
   const diagSeqRef = useRef(0)
   const activeSessionIdRef = useRef<string>(session.sessionId)
   const activeVisitIdRef = useRef<string>('')
@@ -700,6 +839,8 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
     toastTimerRef.current = window.setTimeout(() => { setToast('') }, 2400)
   }
 
+  useEffect(() => trackDesktopMiniAppOverlayMount(), [])
+
   useEffect(() => {
     const switchedSession = observedCollectionSessionIdRef.current !== session.sessionId
     activeSessionIdRef.current = session.sessionId
@@ -707,6 +848,7 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
     setTitle(session.name)
     setBackVisible(false)
     if (switchedSession) {
+      setCompanionStateSnapshot({})
       setDiagEntries([])
       setLiveAuditSnapshot(undefined)
       setWhiteScreenConfirmed(false)
@@ -726,13 +868,23 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
       setGrantError('')
       setGrantBusy(false)
       setSettingsOpen(false)
+      setWindowMenuOpen(false)
       rulesRequestSeqRef.current += 1
       rulesAbortRef.current?.abort()
       rulesAbortRef.current = null
       setRulesLoading(false)
       setRulesData(undefined)
       setRulesError('')
+      teamsRequestSeqRef.current += 1
+      teamsAbortRef.current?.abort()
+      teamsAbortRef.current = null
+      setAvailableTeams([])
+      setTeamsLoading(false)
+      setTeamsError('')
+      manuallyEditedTeamScopesRef.current = new Set()
+      setSettingsTeamDirty(false)
       iframeReadyRef.current = false
+      setIframeReadyState(false)
       pendingCollectionNoticeRef.current = null
       lastKnownCollectionSeqRef.current = 0
       observedCollectionSessionIdRef.current = session.sessionId
@@ -747,11 +899,15 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
     setSizeMode(readPersistedMiniAppSizeMode(session, resolvedAccountKey))
   }, [session, resolvedAccountKey])
 
+  const onVisitStartedRef = useRef(onVisitStarted)
+  onVisitStartedRef.current = onVisitStarted
+
   useEffect(() => {
     const sid = session.sessionId
     const visitId = createMiniAppVisitId(sid)
     activeVisitIdRef.current = visitId
     const mountedAt = Date.now()
+    onVisitStartedRef.current?.({ sessionId: sid, visitId, openedAtMs: mountedAt })
     const openPromise = Promise.resolve(
       callArkme('miniapps.desktop.visit-open', { sessionId: sid, visitId }),
     ).catch(() => undefined)
@@ -774,6 +930,7 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
     const controller = new AbortController()
     bridgeAbortRef.current = controller
     iframeReadyRef.current = false
+    setIframeReadyState(false)
     setPendingConfirm(undefined)
     pendingConfirmRef.current = undefined
     setConfirmBusy(false)
@@ -891,6 +1048,27 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
     measuredViewportRef.current = undefined
   }, [reloadSeq])
 
+  const lastWindowLayoutKeyRef = useRef<string | undefined>(undefined)
+
+  useEffect(() => {
+    onTitleChange?.(title)
+  }, [title, onTitleChange])
+
+  useEffect(() => {
+    if (!isWindow || !onSizeModeChange) return
+    const layoutKey = `${activeSession.sessionId}:${geometry.resolvedMode}:${geometry.fallbackViewportWidth}x${geometry.fallbackViewportHeight}:${devPreviewOpen ? 'dev' : 'clean'}`
+    if (lastWindowLayoutKeyRef.current === undefined) {
+      lastWindowLayoutKeyRef.current = layoutKey
+      return
+    }
+    if (lastWindowLayoutKeyRef.current === layoutKey) return
+    const prevSessionPrefix = `${activeSession.sessionId}:`
+    const switchedSession = !lastWindowLayoutKeyRef.current.startsWith(prevSessionPrefix)
+    lastWindowLayoutKeyRef.current = layoutKey
+    if (switchedSession) return
+    onSizeModeChange(geometry, devPreviewOpen)
+  }, [isWindow, onSizeModeChange, activeSession.sessionId, geometry, devPreviewOpen])
+
   useEffect(() => {
     hostSizeModeRef.current = geometry.hostSizeMode
     iframeRef.current?.contentWindow?.postMessage(
@@ -914,6 +1092,32 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
       }
     }
   }, [viewportPreset, sizeMode, devPreviewOpen, highlightOverflow, activeSession.sessionId, activeSession.grantsConfirmed, activeSession.permissions.length, reloadSeq, scheduleLiveAudit])
+
+  useEffect(() => {
+    if (!isWindow || typeof window === 'undefined') return
+    const updateWidth = () => {
+      const rectWidth = shellRef.current?.getBoundingClientRect?.().width ?? 0
+      const measured = rectWidth > 0 ? Math.round(rectWidth) : (typeof window.innerWidth === 'number' && window.innerWidth > 0 ? Math.round(window.innerWidth) : 0)
+      setShellWidthPx((prev) => (prev === measured ? prev : measured))
+    }
+    updateWidth()
+    window.addEventListener('resize', updateWidth)
+    let ro: ResizeObserver | undefined
+    if (typeof ResizeObserver === 'function' && shellRef.current) {
+      ro = new ResizeObserver(updateWidth)
+      ro.observe(shellRef.current)
+    }
+    return () => {
+      window.removeEventListener('resize', updateWidth)
+      ro?.disconnect()
+    }
+  }, [isWindow])
+
+  useEffect(() => {
+    if (pendingConfirm !== undefined) {
+      setWindowMenuOpen(false)
+    }
+  }, [pendingConfirm])
 
   useEffect(() => {
     postReplyToIframe({ v: 1, type: 'event', source: 'host', target: 'web', event: 'ui.hostModalBusy', payload: { busy: pendingConfirm !== undefined || settingsOpen } })
@@ -981,6 +1185,9 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
           ...(callVisitId ? { visitId: callVisitId } : {}),
           envelope,
           ...(confirmationToken ? { confirmationToken } : {}),
+          ...(floatingArkoEligibleRef.current && pendingConfirmRef.current === undefined
+            ? { preferInHostTaskForm: true }
+            : {}),
         },
         signal,
       )
@@ -1016,6 +1223,61 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
         const result = res.reply.result && typeof res.reply.result === 'object' ? res.reply.result as Record<string, unknown> : undefined
         const ok = result?.ok !== false
         const err = result?.error && typeof result.error === 'object' ? result.error as Record<string, unknown> : undefined
+        if (
+          ok &&
+          typeof res.mountTaskFormCode === 'string' &&
+          /^[A-Za-z0-9_-]{6,32}$/.test(res.mountTaskFormCode.trim()) &&
+          floatingArkoEligibleRef.current &&
+          pendingConfirmRef.current === undefined
+        ) {
+          taskMountNonceRef.current += 1
+          const nonce = taskMountNonceRef.current
+          pendingTaskMountReplyRef.current.set(nonce, {
+            reply: res.reply as unknown as Record<string, unknown>,
+            envelopeId: typeof envelope.id === 'string' ? envelope.id : '',
+            method,
+            callSessionId,
+            startedAt,
+          })
+          setPendingTaskMount({
+            shareCode: res.mountTaskFormCode.trim(),
+            nonce,
+            ...(typeof res.openUrl === 'string' ? { fallbackUrl: res.openUrl } : {}),
+          })
+          return
+        } else if (ok && typeof res.openUrl === 'string') {
+          if (!TRUSTED_TASK_FORM_URL_RE.test(res.openUrl)) {
+            const msg = '拒绝打开非受信任的收集表单链接'
+            pushDiag({ method, ok: false, code: 'invalid_request', message: msg, durationMs: Math.max(0, Date.now() - startedAt) })
+            postReplyToIframe({
+              v: 1,
+              type: 'response',
+              id: typeof envelope.id === 'string' ? envelope.id : '',
+              source: 'host',
+              target: 'web',
+              method,
+              result: { ok: false, data: null, error: { code: 'invalid_request', message: msg }, meta: {} },
+            }, callSessionId)
+            return
+          }
+          const openedWin = typeof window !== 'undefined' && typeof window.open === 'function'
+            ? window.open(res.openUrl, '_blank', 'noopener,noreferrer')
+            : null
+          if (!openedWin) {
+            const msg = '浏览器拦截了弹窗，请允许弹窗或复制链接打开'
+            pushDiag({ method, ok: false, code: 'popup_blocked', message: msg, durationMs: Math.max(0, Date.now() - startedAt) })
+            postReplyToIframe({
+              v: 1,
+              type: 'response',
+              id: typeof envelope.id === 'string' ? envelope.id : '',
+              source: 'host',
+              target: 'web',
+              method,
+              result: { ok: false, data: null, error: { code: 'popup_blocked', message: msg }, meta: { url: res.openUrl } },
+            }, callSessionId)
+            return
+          }
+        }
         pushDiag({
           method,
           ok,
@@ -1032,6 +1294,7 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
         }
         if (envelope.type === 'ready' && bridgeGenRef.current === callGen && activeSessionIdRef.current === callSessionId) {
           iframeReadyRef.current = true
+          setIframeReadyState(true)
           flushPendingCollectionNotice(callSessionId)
         }
       }
@@ -1080,6 +1343,24 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
           setPullRefreshing(false)
         } else if (method === 'mp.ui.setTitle' && typeof params.title === 'string' && params.title.trim() !== '') {
           setTitle(params.title.trim())
+        } else if (method === 'mp.companion.setState' && params.state && typeof params.state === 'object' && !Array.isArray(params.state)) {
+          const nextState: Record<string, string> = {}
+          let count = 0
+          for (const [k, v] of Object.entries(params.state as Record<string, unknown>)) {
+            if (count >= 24) break
+            const cleanKey = k.trim().slice(0, 64)
+            if (!cleanKey) continue
+            const lowerKey = cleanKey.toLowerCase()
+            if (/(password|passwd|token|secret|cookie|authorization|otp|credential)/i.test(lowerKey)) continue
+            if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+              const cleanVal = String(v).trim().slice(0, 120)
+              if (cleanVal) {
+                nextState[cleanKey] = cleanVal
+                count += 1
+              }
+            }
+          }
+          setCompanionStateSnapshot(nextState)
         } else if (method === 'mp.ui.setOrientation' && (params.orientation === 'portrait' || params.orientation === 'landscape' || params.orientation === 'auto')) {
           setRuntimeOrientation(params.orientation)
         } else if (method === 'mp.ui.toast' && typeof params.message === 'string') {
@@ -1193,10 +1474,79 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        if (isWindow && windowMenuOpen) {
+          setWindowMenuOpen(false)
+          return
+        }
         if (pendingConfirm && !confirmBusy) {
           handleRejectConfirmation()
+        } else if (isWindow) {
+          if (settingsOpen) setSettingsOpen(false)
+          else if (diagOpen) setDiagOpen(false)
         } else {
           onClose()
+        }
+        return
+      }
+      if (!isWindow) return
+      const isMac = typeof navigator !== 'undefined' && /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent || '')
+      const primaryMod = isMac ? (event.metaKey && !event.ctrlKey) : (event.ctrlKey && !event.metaKey)
+      const lowerKey = event.key.toLowerCase()
+      const currentNeedsConsent = !activeSession.grantsConfirmed && activeSession.permissions.length > 0
+
+      const claimCommandOnce = (cmd: MiniAppWindowCommand): boolean => {
+        const now = Date.now()
+        const prev = lastWindowCmdRef.current
+        // Only suppress duplicate delivery of the same keystroke across keydown vs main-process command channels;
+        // never throttle rapid consecutive presses from the same source.
+        if (prev && prev.command === cmd && prev.source !== 'keydown' && now - prev.at < 80) return false
+        lastWindowCmdRef.current = { source: 'keydown', command: cmd, at: now }
+        return true
+      }
+
+      if (primaryMod && !event.shiftKey && !event.altKey && lowerKey === 'r') {
+        event.preventDefault()
+        if (!currentNeedsConsent && !settingsOpen && !nativeModalBusy && !pendingConfirm && claimCommandOnce('reload')) {
+          iframeReadyRef.current = false
+          setIframeReadyState(false)
+          setPendingConfirm(undefined)
+          pendingConfirmRef.current = undefined
+          setConfirmBusy(false)
+          setWindowMenuOpen(false)
+          setReloadSeq((n) => n + 1)
+        }
+        return
+      }
+      if (primaryMod && !event.shiftKey && !event.altKey && event.key === ',') {
+        event.preventDefault()
+        if (!currentNeedsConsent && !nativeModalBusy && claimCommandOnce('toggle-settings')) {
+          setWindowMenuOpen(false)
+          setSettingsOpen((open) => !open)
+        }
+        return
+      }
+      if (primaryMod && event.shiftKey && !event.altKey && lowerKey === 'm') {
+        event.preventDefault()
+        if (!currentNeedsConsent && !settingsOpen && !nativeModalBusy && !pendingConfirm && claimCommandOnce('toggle-size-mode')) {
+          setWindowMenuOpen(false)
+          if (!geometry.isDeclaredResponsive && !devPreviewOpen && !geometry.isTryingWideOnCompact) {
+            applySizeMode('wide')
+          } else {
+            applySizeMode(geometry.hostSizeMode === 'compact' ? 'wide' : 'compact', true)
+          }
+        }
+        return
+      }
+      const isDevPreviewShortcut = isMac
+        ? (event.metaKey && event.altKey && !event.ctrlKey && lowerKey === 'i')
+        : (event.ctrlKey && event.shiftKey && !event.metaKey && lowerKey === 'i')
+      if (isDevPreviewShortcut) {
+        event.preventDefault()
+        if (!currentNeedsConsent && !nativeModalBusy && claimCommandOnce('toggle-dev-preview')) {
+          setWindowMenuOpen(false)
+          const next = !devPreviewOpen
+          setDevPreviewOpen(next)
+          if (next) scheduleLiveAudit(180)
         }
       }
     }
@@ -1208,8 +1558,49 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
       window.removeEventListener('message', onMessage)
       document.removeEventListener('keydown', onKeyDown)
       if (toastTimerRef.current !== undefined) window.clearTimeout(toastTimerRef.current)
+      if (copiedTimerRef.current !== undefined) window.clearTimeout(copiedTimerRef.current)
     }
-  }, [activeSession.sessionId, confirmBusy, devPreviewOpen, onClose, pendingConfirm, scheduleLiveAudit, shareUrl])
+  }, [activeSession.grantsConfirmed, activeSession.permissions.length, activeSession.sessionId, applySizeMode, confirmBusy, devPreviewOpen, diagOpen, geometry.hostSizeMode, geometry.isDeclaredResponsive, geometry.isTryingWideOnCompact, isWindow, nativeModalBusy, onClose, pendingConfirm, scheduleLiveAudit, settingsOpen, shareUrl, windowMenuOpen])
+
+  useEffect(() => {
+    if (!isWindow || !windowCommand) return
+    if (windowCommand.seq <= lastHandledCommandSeqRef.current) return
+    lastHandledCommandSeqRef.current = windowCommand.seq
+    const currentNeedsConsent = !activeSession.grantsConfirmed && activeSession.permissions.length > 0
+    if (currentNeedsConsent) return
+    const now = Date.now()
+    const prev = lastWindowCmdRef.current
+    if (prev && prev.command === windowCommand.command && prev.source !== 'command' && now - prev.at < 80) return
+    lastWindowCmdRef.current = { source: 'command', command: windowCommand.command, at: now }
+    if (windowCommand.command === 'reload') {
+      if (settingsOpen || nativeModalBusy || pendingConfirmRef.current) return
+      iframeReadyRef.current = false
+      setIframeReadyState(false)
+      setPendingConfirm(undefined)
+      pendingConfirmRef.current = undefined
+      setConfirmBusy(false)
+      setWindowMenuOpen(false)
+      setReloadSeq((n) => n + 1)
+    } else if (windowCommand.command === 'toggle-settings') {
+      if (nativeModalBusy) return
+      setWindowMenuOpen(false)
+      setSettingsOpen((open) => !open)
+    } else if (windowCommand.command === 'toggle-size-mode') {
+      if (settingsOpen || nativeModalBusy || pendingConfirmRef.current) return
+      setWindowMenuOpen(false)
+      if (!geometry.isDeclaredResponsive && !devPreviewOpen && !geometry.isTryingWideOnCompact) {
+        applySizeMode('wide')
+      } else {
+        applySizeMode(geometry.hostSizeMode === 'compact' ? 'wide' : 'compact', true)
+      }
+    } else if (windowCommand.command === 'toggle-dev-preview') {
+      if (nativeModalBusy) return
+      setWindowMenuOpen(false)
+      const next = !devPreviewOpen
+      setDevPreviewOpen(next)
+      if (next) scheduleLiveAudit(180)
+    }
+  }, [activeSession.grantsConfirmed, activeSession.permissions.length, applySizeMode, devPreviewOpen, geometry.hostSizeMode, geometry.isDeclaredResponsive, geometry.isTryingWideOnCompact, isWindow, nativeModalBusy, scheduleLiveAudit, settingsOpen, windowCommand])
 
   const hasStoragePrivateGrant = activeSession.grantedPermissions.some((g) => g.scope === 'storage:private')
 
@@ -1383,9 +1774,289 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
     }
   }, [settingsOpen, declaresNotification, isPublishedMiniApp, loadNotificationRules])
 
+  const hasTeamRangeScope = useMemo(
+    () => activeSession.permissions.some((p) => isTeamRangeGrantScope(p.scope)),
+    [activeSession.permissions],
+  )
+  const hasExistingSelectedTeamsGrant = useMemo(
+    () => activeSession.grantedPermissions.some((g) => isTeamRangeGrantScope(g.scope) && g.range === 'selected_teams'),
+    [activeSession.grantedPermissions],
+  )
+
+  const loadAvailableTeams = useCallback(async () => {
+    if (!hasTeamRangeScope) return
+    const callSessionId = activeSessionIdRef.current
+    teamsRequestSeqRef.current += 1
+    const requestSeq = teamsRequestSeqRef.current
+    teamsAbortRef.current?.abort()
+    const controller = new AbortController()
+    teamsAbortRef.current = controller
+    setTeamsLoading(true)
+    setTeamsError('')
+    try {
+      const rawTeams = await callArkme<ArkmeTeam[]>('team.app.teams', {}, controller.signal)
+      if (
+        controller.signal.aborted ||
+        teamsRequestSeqRef.current !== requestSeq ||
+        activeSessionIdRef.current !== callSessionId
+      ) {
+        return
+      }
+      const teams = Array.isArray(rawTeams)
+        ? rawTeams.filter((t): t is ArkmeTeam => Boolean(t && typeof t.teamRef === 'string' && t.teamRef.trim() !== ''))
+        : []
+      setAvailableTeams(teams)
+      if (hasExistingSelectedTeamsGrant && teams.length > 0) {
+        try {
+          const projected = await callArkme<{ grantedTeamRefsByScope?: Record<string, string[]> }>(
+            'miniapps.desktop.grant-teams',
+            { sessionId: callSessionId, teamRefs: teams.map((t) => t.teamRef) },
+            controller.signal,
+          )
+          if (
+            controller.signal.aborted ||
+            teamsRequestSeqRef.current !== requestSeq ||
+            activeSessionIdRef.current !== callSessionId
+          ) {
+            return
+          }
+          const byScope = projected?.grantedTeamRefsByScope
+          if (byScope && typeof byScope === 'object') {
+            setSelectedGrants((prev) => {
+              let changed = false
+              const next: Record<string, SelectedGrantEntry> = { ...prev }
+              for (const [scope, refs] of Object.entries(byScope)) {
+                if (!isTeamRangeGrantScope(scope) || !Array.isArray(refs) || refs.length === 0) continue
+                if (manuallyEditedTeamScopesRef.current.has(scope)) continue
+                const current = next[scope]
+                if (!current || current.range !== 'selected_teams') continue
+                if (Array.isArray(current.allowedTeamRefs) && current.allowedTeamRefs.length > 0) continue
+                next[scope] = { ...current, allowedTeamRefs: [...refs] }
+                changed = true
+              }
+              return changed ? next : prev
+            })
+          }
+        } catch {
+          // Graceful fallback when host helper is unavailable in standalone unit tests
+        }
+      }
+    } catch (err) {
+      if (
+        controller.signal.aborted ||
+        teamsRequestSeqRef.current !== requestSeq ||
+        activeSessionIdRef.current !== callSessionId
+      ) {
+        return
+      }
+      setTeamsError(err instanceof Error ? err.message : tr('无法加载团队列表'))
+    } finally {
+      if (
+        teamsRequestSeqRef.current === requestSeq &&
+        activeSessionIdRef.current === callSessionId
+      ) {
+        if (teamsAbortRef.current === controller) {
+          teamsAbortRef.current = null
+        }
+        setTeamsLoading(false)
+      }
+    }
+  }, [hasTeamRangeScope, hasExistingSelectedTeamsGrant])
+
+  useEffect(() => {
+    const showTeamControls = hasTeamRangeScope && ((!activeSession.grantsConfirmed && activeSession.permissions.length > 0) || settingsOpen)
+    if (showTeamControls) {
+      void loadAvailableTeams()
+    }
+    return () => {
+      teamsRequestSeqRef.current += 1
+      teamsAbortRef.current?.abort()
+      teamsAbortRef.current = null
+    }
+  }, [hasTeamRangeScope, activeSession.grantsConfirmed, activeSession.permissions.length, activeSession.sessionId, settingsOpen, loadAvailableTeams])
+
+  const hasIncompleteTeamSelection = useMemo(() => {
+    return activeSession.permissions.some((p) => {
+      if (!isTeamRangeGrantScope(p.scope)) return false
+      const state = selectedGrants[p.scope]
+      const enabled = p.required || state?.enabled === true
+      if (!enabled) return false
+      const range = state?.range ?? (p.default_range === 'all' ? 'all' : 'selected_teams')
+      if (range !== 'selected_teams') return false
+      return (state?.allowedTeamRefs?.length ?? 0) === 0
+    })
+  }, [activeSession.permissions, selectedGrants])
+
+  const handleTeamRangeChange = (scope: string, nextRange: 'selected_teams' | 'all', inSettings = false) => {
+    setGrantError('')
+    if (inSettings) setSettingsTeamDirty(true)
+    setSelectedGrants((prev) => {
+      const current = prev[scope] ?? { enabled: true, range: nextRange }
+      if (nextRange === 'selected_teams') {
+        const existingRefs = current.allowedTeamRefs ?? []
+        let inheritedRefs = existingRefs
+        const readEntry = (scope === 'team_intake:write' || scope === 'team_intake:manage') ? prev['team_intake:read'] : undefined
+        if (inheritedRefs.length === 0) {
+          if (readEntry && readEntry.range === 'selected_teams' && Array.isArray(readEntry.allowedTeamRefs) && readEntry.allowedTeamRefs.length > 0) {
+            inheritedRefs = [...readEntry.allowedTeamRefs]
+          } else {
+            for (const otherPerm of activeSession.permissions) {
+              if (!isTeamRangeGrantScope(otherPerm.scope) || otherPerm.scope === scope) continue
+              const otherRefs = prev[otherPerm.scope]?.allowedTeamRefs
+              if (Array.isArray(otherRefs) && otherRefs.length > 0) {
+                inheritedRefs = [...otherRefs]
+                break
+              }
+            }
+          }
+        }
+        if (readEntry && readEntry.range === 'selected_teams' && Array.isArray(readEntry.allowedTeamRefs)) {
+          const readSet = new Set(readEntry.allowedTeamRefs)
+          inheritedRefs = inheritedRefs.filter((ref) => readSet.has(ref))
+        }
+        const next: Record<string, SelectedGrantEntry> = {
+          ...prev,
+          [scope]: { ...current, range: 'selected_teams', allowedTeamRefs: inheritedRefs },
+        }
+        return clampTeamIntakeDependentsToRead(next)
+      }
+      const { allowedTeamRefs: _omit, ...rest } = current
+      const next: Record<string, SelectedGrantEntry> = {
+        ...prev,
+        [scope]: { ...rest, range: 'all' },
+      }
+      if (scope === 'team_intake:write' || scope === 'team_intake:manage') {
+        const readEntry = next['team_intake:read']
+        if (readEntry && readEntry.range === 'selected_teams') {
+          const { allowedTeamRefs: _omitRead, ...readRest } = readEntry
+          next['team_intake:read'] = { ...readRest, enabled: true, range: 'all' }
+        }
+      }
+      return clampTeamIntakeDependentsToRead(next)
+    })
+  }
+
+  const handleToggleTeamOption = (scope: string, teamRef: string, checked: boolean, inSettings = false) => {
+    setGrantError('')
+    if (inSettings) setSettingsTeamDirty(true)
+    manuallyEditedTeamScopesRef.current.add(scope)
+    setSelectedGrants((prev) => {
+      const current = prev[scope] ?? { enabled: true, range: 'selected_teams', allowedTeamRefs: [] }
+      const prevRefs = current.allowedTeamRefs ?? []
+      const nextRefs = checked
+        ? (prevRefs.includes(teamRef) ? prevRefs : [...prevRefs, teamRef])
+        : prevRefs.filter((r) => r !== teamRef)
+      const next: Record<string, SelectedGrantEntry> = {
+        ...prev,
+        [scope]: { ...current, range: 'selected_teams', allowedTeamRefs: nextRefs },
+      }
+      // Smooth UX: propagate team choices to sibling team-range scopes that have not been manually customized yet.
+      for (const otherPerm of activeSession.permissions) {
+        if (!isTeamRangeGrantScope(otherPerm.scope) || otherPerm.scope === scope) continue
+        if (manuallyEditedTeamScopesRef.current.has(otherPerm.scope)) continue
+        const other = next[otherPerm.scope]
+        if (!other) continue
+        const otherRange = other.range
+        if (otherRange === 'selected_teams') {
+          next[otherPerm.scope] = { ...other, allowedTeamRefs: [...nextRefs] }
+        }
+      }
+      // Invariant: explicit check on team_intake:write / team_intake:manage unions into team_intake:read;
+      // afterwards clamp all team_intake dependents to stay a subset of team_intake:read (preventing peer propagation
+      // from storage:team / team_agent:* from expanding write/manage past a manually narrowed team_intake:read).
+      if (checked && (scope === 'team_intake:write' || scope === 'team_intake:manage')) {
+        const readEntry = next['team_intake:read']
+        if (readEntry && readEntry.range === 'selected_teams') {
+          const readRefs = readEntry.allowedTeamRefs ?? []
+          if (!readRefs.includes(teamRef)) {
+            next['team_intake:read'] = { ...readEntry, allowedTeamRefs: [...readRefs, teamRef] }
+          }
+        }
+      }
+      return clampTeamIntakeDependentsToRead(next)
+    })
+  }
+
   const handleTogglePermissionInSettings = async (scope: string, enabled: boolean) => {
     const callSessionId = activeSessionIdRef.current
     setGrantError('')
+    if (enabled && isTeamRangeGrantScope(scope)) {
+      const state = selectedGrants[scope]
+      const targetRange = state?.range ?? (activeSession.permissions.find((p) => p.scope === scope)?.default_range === 'all' ? 'all' : 'selected_teams')
+      if (targetRange === 'selected_teams') {
+        let refs = state?.allowedTeamRefs ?? []
+        const readEntry = (scope === 'team_intake:write' || scope === 'team_intake:manage') ? selectedGrants['team_intake:read'] : undefined
+        if (refs.length === 0) {
+          if (readEntry && readEntry.range === 'selected_teams' && Array.isArray(readEntry.allowedTeamRefs) && readEntry.allowedTeamRefs.length > 0) {
+            refs = [...readEntry.allowedTeamRefs]
+          } else {
+            for (const otherPerm of activeSession.permissions) {
+              if (!isTeamRangeGrantScope(otherPerm.scope) || otherPerm.scope === scope) continue
+              const otherRefs = selectedGrants[otherPerm.scope]?.allowedTeamRefs
+              if (Array.isArray(otherRefs) && otherRefs.length > 0) {
+                refs = [...otherRefs]
+                break
+              }
+            }
+          }
+        }
+        if (readEntry && readEntry.range === 'selected_teams' && Array.isArray(readEntry.allowedTeamRefs)) {
+          const readSet = new Set(readEntry.allowedTeamRefs)
+          refs = refs.filter((ref) => readSet.has(ref))
+        }
+        if (refs.length === 0) {
+          // Expand inline team picker in settings so the user can choose at least one team before persisting.
+          setSelectedGrants((prev) => ({
+            ...prev,
+            [scope]: { enabled: true, range: 'selected_teams', allowedTeamRefs: [] },
+          }))
+          setSettingsTeamDirty(true)
+          return
+        }
+        setGrantBusy(true)
+        try {
+          const updated = await callArkme<DesktopMiniAppSessionSummary>('miniapps.desktop.grant', {
+            sessionId: callSessionId,
+            toggle: { scope, enabled: true, range: 'selected_teams', allowedTeamRefs: refs },
+            ...(typeof activeSession.grantRevision === 'number' ? { expectedGrantRevision: activeSession.grantRevision } : {}),
+          })
+          if (activeSessionIdRef.current !== callSessionId) return
+          setActiveSession(updated)
+          setSelectedGrants(buildInitialSelectedGrants(updated))
+          setSettingsTeamDirty(false)
+          void executeHostBridge({ v: 1, type: 'ready', source: 'web', target: 'host' }, '__bridge.capabilities.refresh', Date.now())
+        } catch (err) {
+          if (activeSessionIdRef.current !== callSessionId) return
+          setGrantError(err instanceof Error ? err.message : tr('权限更新失败'))
+        } finally {
+          if (activeSessionIdRef.current === callSessionId) {
+            setGrantBusy(false)
+          }
+        }
+        return
+      }
+      setGrantBusy(true)
+      try {
+        const updated = await callArkme<DesktopMiniAppSessionSummary>('miniapps.desktop.grant', {
+          sessionId: callSessionId,
+          toggle: { scope, enabled: true, range: 'all' },
+          ...(typeof activeSession.grantRevision === 'number' ? { expectedGrantRevision: activeSession.grantRevision } : {}),
+        })
+        if (activeSessionIdRef.current !== callSessionId) return
+        setActiveSession(updated)
+        setSelectedGrants(buildInitialSelectedGrants(updated))
+        setSettingsTeamDirty(false)
+        void executeHostBridge({ v: 1, type: 'ready', source: 'web', target: 'host' }, '__bridge.capabilities.refresh', Date.now())
+      } catch (err) {
+        if (activeSessionIdRef.current !== callSessionId) return
+        setGrantError(err instanceof Error ? err.message : tr('权限更新失败'))
+      } finally {
+        if (activeSessionIdRef.current === callSessionId) {
+          setGrantBusy(false)
+        }
+      }
+      return
+    }
     setGrantBusy(true)
     try {
       const updated = await callArkme<DesktopMiniAppSessionSummary>('miniapps.desktop.grant', {
@@ -1395,6 +2066,7 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
       if (activeSessionIdRef.current !== callSessionId) return
       setActiveSession(updated)
       setSelectedGrants(buildInitialSelectedGrants(updated))
+      setSettingsTeamDirty(false)
       postReplyToIframe({
         v: 1,
         type: 'capabilities',
@@ -1403,7 +2075,7 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
         method: 'capabilities.changed',
         params: {
           granted_permissions: updated.grantedPermissions.map((g) => g.scope),
-          grants: updated.grantedPermissions,
+          grants: updated.grantedPermissions.map(({ allowedTeamRefs: _r, allowedTeamCount: _c, ...rest }) => rest),
         },
       }, callSessionId)
       if (scope === 'notification:send' && isPublishedMiniApp) {
@@ -1472,6 +2144,10 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
 
   const handleConfirmGrants = async () => {
     const callSessionId = activeSessionIdRef.current
+    if (hasIncompleteTeamSelection) {
+      setGrantError(tr('请为每个「指定团队」权限至少勾选 1 个团队'))
+      return
+    }
     setGrantError('')
     setGrantBusy(true)
     try {
@@ -1480,7 +2156,19 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
         .filter((p) => p.required || selectedGrants[p.scope]?.enabled === true)
         .map((p) => {
           const existing = currentByScope.get(p.scope)
-          const selectedRange = selectedGrants[p.scope]?.range
+          const selected = selectedGrants[p.scope]
+          const selectedRange = selected?.range
+          if (isTeamRangeGrantScope(p.scope)) {
+            const effectiveRange = selectedRange ?? (p.default_range === 'all' ? 'all' : 'selected_teams')
+            if (effectiveRange === 'selected_teams') {
+              return {
+                scope: p.scope,
+                range: 'selected_teams' as const,
+                allowedTeamRefs: [...(selected?.allowedTeamRefs ?? [])],
+              }
+            }
+            return { scope: p.scope, range: 'all' as const }
+          }
           if (
             selectedRange === 'topics' &&
             existing?.range === 'topics' &&
@@ -1494,6 +2182,28 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
             range: isAllOnlyGrantScope(p.scope) || selectedRange === 'all' ? 'all' : 'created_by_app',
           }
         })
+      const submittedIntakeRead = grants.find((g) => g.scope === 'team_intake:read')
+      if (
+        grants.some((g) => g.scope === 'team_intake:write' || g.scope === 'team_intake:manage') &&
+        !submittedIntakeRead
+      ) {
+        setGrantError(tr('授予团队需求协作或管理权限前，必须同时授予「读取团队需求与知识库」权限'))
+        setGrantBusy(false)
+        return
+      }
+      if (submittedIntakeRead?.range === 'selected_teams') {
+        const readRefSet = new Set(submittedIntakeRead.allowedTeamRefs ?? [])
+        const exceedsRead = grants.some((g) => {
+          if (g.scope !== 'team_intake:write' && g.scope !== 'team_intake:manage') return false
+          if (g.range === 'all') return true
+          return (g.allowedTeamRefs ?? []).some((ref) => !readRefSet.has(ref))
+        })
+        if (exceedsRead) {
+          setGrantError(tr('team_intake_scope_exceeds_read：团队需求协作或管理授权团队不可超出「读取团队需求与知识库」已选团队'))
+          setGrantBusy(false)
+          return
+        }
+      }
       const updated = await callArkme<DesktopMiniAppSessionSummary>('miniapps.desktop.grant', {
         sessionId: callSessionId,
         grants,
@@ -1502,6 +2212,10 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
       if (activeSessionIdRef.current !== callSessionId) return
       setActiveSession(updated)
       setSelectedGrants(buildInitialSelectedGrants(updated))
+      setSettingsTeamDirty(false)
+      if (settingsOpen) {
+        void executeHostBridge({ v: 1, type: 'ready', source: 'web', target: 'host' }, '__bridge.capabilities.refresh', Date.now())
+      }
     } catch (err) {
       if (activeSessionIdRef.current !== callSessionId) return
       setGrantError(err instanceof Error ? err.message : '权限授权保存失败')
@@ -1603,6 +2317,20 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
   const iframeSrc = `${activeSession.previewUrl}${activeSession.previewUrl.includes('?') ? '&' : '?'}r=${reloadSeq}`
 
   const prefillArkoAndClose = (prompt: string, fallbackToast: string) => {
+    if (onPrefillArko) {
+      void Promise.resolve(onPrefillArko(prompt)).then((handled) => {
+        if (handled) {
+          onClose()
+          return
+        }
+        void navigator.clipboard?.writeText(prompt)
+        showToast(fallbackToast)
+      }).catch(() => {
+        void navigator.clipboard?.writeText(prompt)
+        showToast(fallbackToast)
+      })
+      return
+    }
     const auth = arkmeAuthStore.getSnapshot().auth
     const draftKey = arkmeArkoComposerDraftKey(auth?.status === 'authenticated' ? auth.userId : undefined)
     if (draftKey !== undefined) {
@@ -1630,37 +2358,247 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
     prefillArkoAndClose(prompt, tr('已复制宽屏升级指令，请粘贴发给 Arko'))
   }
 
+  const renderTeamRangeControls = (
+    perm: DesktopMiniAppSessionSummary['permissions'][number],
+    state: SelectedGrantEntry,
+    inSettings = false,
+  ) => {
+    const effectiveRange: 'selected_teams' | 'all' = state.range === 'all' ? 'all' : 'selected_teams'
+    const selectedRefs = state.allowedTeamRefs ?? []
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingLeft: 22, marginTop: 2 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <span style={{ fontSize: 11, color: arkmeTheme.caption }}>{tr('团队范围：')}</span>
+          <select
+            data-miniapp-range-scope={perm.scope}
+            value={effectiveRange}
+            disabled={grantBusy}
+            onChange={(e) => {
+              handleTeamRangeChange(perm.scope, e.target.value === 'all' ? 'all' : 'selected_teams', inSettings)
+            }}
+            style={{
+              fontSize: 11,
+              padding: '2px 6px',
+              borderRadius: 6,
+              border: `1px solid ${arkmeTheme.borderSoft}`,
+              background: arkmeTheme.base,
+              color: arkmeTheme.text,
+            }}
+          >
+            <option value="selected_teams">{tr('指定团队')}</option>
+            <option value="all">{tr('全部团队')}</option>
+          </select>
+        </div>
+        {effectiveRange === 'selected_teams' && (
+          <div
+            data-miniapp-team-picker-scope={perm.scope}
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 6,
+              padding: '8px 10px',
+              borderRadius: 8,
+              border: `1px solid ${arkmeTheme.borderSoft}`,
+              background: arkmeTheme.base,
+            }}
+          >
+            {teamsLoading && availableTeams.length === 0 ? (
+              <div style={{ fontSize: 11, color: arkmeTheme.caption }}>{tr('正在加载团队列表…')}</div>
+            ) : teamsError !== '' ? (
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 11, color: arkmeTheme.danger }}>
+                <span>{teamsError}</span>
+                <button
+                  type="button"
+                  style={{ ...styles.actionBtn, height: 22, fontSize: 11, padding: '0 8px' }}
+                  onClick={() => { void loadAvailableTeams() }}
+                >
+                  {tr('重试')}
+                </button>
+              </div>
+            ) : availableTeams.length === 0 ? (
+              <div style={{ fontSize: 11, color: arkmeTheme.caption }}>
+                {tr('当前账号暂无可选择的团队，可先加入团队或切换为「全部团队」。')}
+              </div>
+            ) : (
+              availableTeams.map((team) => {
+                const checked = selectedRefs.includes(team.teamRef)
+                const initial = (team.name || '团').trim().slice(0, 1)
+                const isCustomAvatar = team.avatar?.mode === 'custom'
+                return (
+                  <label
+                    key={team.key ?? team.teamRef}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                      fontSize: 12,
+                      color: arkmeTheme.text,
+                      cursor: grantBusy ? 'default' : 'pointer',
+                    }}
+                  >
+                    <span style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                      <input
+                        type="checkbox"
+                        data-miniapp-team-option={team.teamRef}
+                        data-miniapp-team-checkbox={`${perm.scope}:${team.teamRef}`}
+                        checked={checked}
+                        disabled={grantBusy}
+                        onChange={(e) => {
+                          handleToggleTeamOption(perm.scope, team.teamRef, e.target.checked, inSettings)
+                        }}
+                      />
+                      <span
+                        aria-hidden="true"
+                        style={{
+                          width: 20,
+                          height: 20,
+                          borderRadius: 6,
+                          flex: 'none',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          fontSize: 11,
+                          fontWeight: 600,
+                          background: isCustomAvatar ? arkmeTheme.accentSoft : arkmeTheme.layer2,
+                          color: isCustomAvatar ? arkmeTheme.accent : arkmeTheme.secondary,
+                          border: `1px solid ${arkmeTheme.borderSoft}`,
+                        }}
+                      >
+                        {initial}
+                      </span>
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {team.name}
+                      </span>
+                    </span>
+                    <span style={{ fontSize: 10, color: arkmeTheme.caption, flex: 'none' }}>
+                      {tr(teamRoleLabel(team.currentUserRole))}
+                    </span>
+                  </label>
+                )
+              })
+            )}
+            {selectedRefs.length === 0 && (
+              <div
+                data-miniapp-team-selection-required={perm.scope}
+                style={{ fontSize: 11, color: arkmeTheme.danger }}
+              >
+                {tr('请至少勾选 1 个团队')}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    )
+  }
+
   const scopeBadgeLabel = geometry.isDeclaredResponsive
     ? tr('宽屏小程序')
     : geometry.resolvedMode === 'landscape-compact'
       ? tr('横屏小程序')
       : tr('小程序')
 
-  const modal = (
-    <div
-      style={styles.backdrop}
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !pendingConfirm) onClose()
-      }}
-    >
+  const pullToRefreshAvailable =
+    activeSession.display?.pull_to_refresh === true
+    && activeSession.display?.immersive !== true
+    && activeSession.display?.orientation !== 'landscape'
+
+  const handleReloadMiniApp = () => {
+    if (nativeModalBusy || pendingConfirm) return
+    iframeReadyRef.current = false
+    setIframeReadyState(false)
+    setPendingConfirm(undefined)
+    pendingConfirmRef.current = undefined
+    setConfirmBusy(false)
+    setReloadSeq((n) => n + 1)
+  }
+
+  const handlePullRefreshAction = () => {
+    if (nativeModalBusy || pullRefreshing || !iframeReadyRef.current) return
+    setPullRefreshing(true)
+    postReplyToIframe({ v: 1, type: 'event', source: 'host', target: 'web', event: 'ui.pullRefresh', payload: {} })
+  }
+
+  const handleCopyShareUrl = () => {
+    if (!shareUrl) return
+    if (!navigator.clipboard?.writeText) {
+      showToast(tr('复制链接失败，请手动复制'))
+      return
+    }
+    void navigator.clipboard.writeText(shareUrl).then(() => {
+      setCopiedNotice(true)
+      showToast(tr('已复制分享链接'))
+      if (copiedTimerRef.current !== undefined) window.clearTimeout(copiedTimerRef.current)
+      copiedTimerRef.current = window.setTimeout(() => setCopiedNotice(false), 1800)
+    }).catch(() => {
+      showToast(tr('复制链接失败，请手动复制'))
+    })
+  }
+
+  const shellSection = (
       <section
-        style={{
+        ref={shellRef}
+        style={isWindow ? {
+          ...styles.shell,
+          width: '100vw',
+          height: '100vh',
+          borderRadius: 0,
+          border: 0,
+          boxShadow: 'none',
+        } : {
           ...styles.shell,
           width: geometry.widthCss,
           height: geometry.heightCss,
           borderRadius: geometry.borderRadiusPx,
           transition: 'width 160ms ease, height 160ms ease, border-radius 160ms ease',
         }}
-        role="dialog"
-        aria-modal="true"
+        role={isWindow ? 'application' : 'dialog'}
+        {...(isWindow ? {} : { 'aria-modal': 'true' as const })}
         aria-label={tr('小程序桌面体验')}
         data-miniapp-player="desktop"
+        data-miniapp-presentation={isWindow ? 'window' : 'modal'}
         data-miniapp-viewport-preset={viewportPreset}
         data-miniapp-size-mode={geometry.resolvedMode}
         data-miniapp-layout-declared={geometry.isDeclaredResponsive ? 'responsive' : 'compact'}
         data-miniapp-dev-preview={devPreviewOpen ? 'open' : 'closed'}
         data-miniapp-theme-mode={previewTheme}
       >
+        {isWindow ? (
+          <ArkmeMiniAppWindowHeader
+            chrome={windowChrome}
+            isFullScreen={windowFullScreen}
+            containerWidthPx={shellWidthPx}
+            title={title}
+            scopeBadgeLabel={scopeBadgeLabel}
+            version={activeSession.version}
+            sourceKind={activeSession.sourceKind}
+            geometry={geometry}
+            needsConsent={needsConsent}
+            backVisible={backVisible}
+            nativeModalBusy={nativeModalBusy}
+            hasPendingConfirm={Boolean(pendingConfirm)}
+            settingsOpen={settingsOpen}
+            devPreviewOpen={devPreviewOpen}
+            pullToRefreshAvailable={pullToRefreshAvailable}
+            pullRefreshing={pullRefreshing}
+            iframeReady={iframeReadyState}
+            shareUrl={shareUrl}
+            copiedNotice={copiedNotice}
+            menuOpen={windowMenuOpen}
+            onMenuOpenChange={setWindowMenuOpen}
+            onBack={() => postReplyToIframe({ v: 1, type: 'event', source: 'host', target: 'web', event: 'nav.back', payload: { source: 'button' } }, activeSessionIdRef.current)}
+            onSelectSizeMode={(mode, persist) => applySizeMode(mode, persist)}
+            onReload={handleReloadMiniApp}
+            onPullRefresh={handlePullRefreshAction}
+            onToggleSettings={() => { if (!nativeModalBusy) setSettingsOpen((open) => !open) }}
+            onToggleDevPreview={() => {
+              const next = !devPreviewOpen
+              setDevPreviewOpen(next)
+              if (next) scheduleLiveAudit(180)
+            }}
+            onCopyShareUrl={handleCopyShareUrl}
+          />
+        ) : (
         <header
           style={{
             ...styles.header,
@@ -1792,21 +2730,13 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
               {settingsOpen ? tr('返回') : tr('权限设置')}
             </button>
           )}
-          {!needsConsent && activeSession.display?.pull_to_refresh === true && activeSession.display?.immersive !== true && activeSession.display?.orientation !== 'landscape' && <button type="button" style={styles.actionBtn} disabled={nativeModalBusy || pullRefreshing || !iframeReadyRef.current} onClick={() => {
-            setPullRefreshing(true)
-            postReplyToIframe({ v: 1, type: 'event', source: 'host', target: 'web', event: 'ui.pullRefresh', payload: {} })
-          }}>{pullRefreshing ? tr('刷新中…') : tr('模拟下拉刷新')}</button>}
+          {!needsConsent && pullToRefreshAvailable && <button type="button" style={styles.actionBtn} disabled={nativeModalBusy || pullRefreshing || !iframeReadyRef.current} onClick={handlePullRefreshAction}>{pullRefreshing ? tr('刷新中…') : tr('模拟下拉刷新')}</button>}
           {!needsConsent && (
             <button
               type="button"
               style={styles.actionBtn}
-              onClick={() => {
-                iframeReadyRef.current = false
-                setPendingConfirm(undefined)
-                pendingConfirmRef.current = undefined
-                setConfirmBusy(false)
-                setReloadSeq((n) => n + 1)
-              }}
+              disabled={nativeModalBusy || Boolean(pendingConfirm)}
+              onClick={handleReloadMiniApp}
               title={tr('重新加载小程序')}
             >
               {tr('刷新')}
@@ -1816,12 +2746,7 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
             <button
               type="button"
               style={styles.actionBtn}
-              onClick={() => {
-                void navigator.clipboard?.writeText(shareUrl).then(() => {
-                  setCopiedNotice(true)
-                  window.setTimeout(() => setCopiedNotice(false), 1800)
-                })
-              }}
+              onClick={handleCopyShareUrl}
             >
               {copiedNotice ? tr('已复制') : tr('复制链接')}
             </button>
@@ -1832,6 +2757,7 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
             onClick={onClose}
           />
         </header>
+        )}
 
         {needsConsent ? (
           <>
@@ -1854,11 +2780,17 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
                 const info = SCOPE_LABELS[perm.scope] ?? { title: perm.scope }
                 const existingGrant = activeSession.grantedPermissions.find((g) => g.scope === perm.scope)
                 const existingTopicCount = existingGrant?.range === 'topics' && Array.isArray(existingGrant.allowed_topic_uids) ? existingGrant.allowed_topic_uids.length : 0
-                const state = selectedGrants[perm.scope] ?? {
+                const isTeamScope = isTeamRangeGrantScope(perm.scope)
+                const state: SelectedGrantEntry = selectedGrants[perm.scope] ?? {
                   enabled: true,
-                  range: isAllOnlyGrantScope(perm.scope) ? 'all' as const : 'created_by_app' as const,
+                  range: isAllOnlyGrantScope(perm.scope)
+                    ? 'all'
+                    : isTeamScope
+                      ? (perm.default_range === 'all' ? 'all' : 'selected_teams')
+                      : 'created_by_app',
+                  ...(isTeamScope && perm.default_range !== 'all' ? { allowedTeamRefs: [] } : {}),
                 }
-                const supportsRangeChoice = perm.scope.startsWith('arrangement:') || perm.scope.startsWith('record:') || existingTopicCount > 0
+                const supportsRangeChoice = !isTeamScope && (perm.scope.startsWith('arrangement:') || perm.scope.startsWith('record:') || existingTopicCount > 0)
                 return (
                   <div key={perm.scope} style={styles.consentCard}>
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
@@ -1874,6 +2806,7 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
                     {info.disclosure && (
                       <div style={{ fontSize: 11, color: info.highRisk ? arkmeTheme.danger : arkmeTheme.caption, paddingLeft: 22, lineHeight: '16px' }}>{tr(info.disclosure)}</div>
                     )}
+                    {isTeamScope && renderTeamRangeControls(perm, state, false)}
                     {supportsRangeChoice && (
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, paddingLeft: 22, marginTop: 2 }}>
                         <span style={{ fontSize: 11, color: arkmeTheme.caption }}>{tr('数据范围：')}</span>
@@ -1915,11 +2848,17 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
                 const info = SCOPE_LABELS[perm.scope] ?? { title: perm.scope }
                 const existingGrant = activeSession.grantedPermissions.find((g) => g.scope === perm.scope)
                 const existingTopicCount = existingGrant?.range === 'topics' && Array.isArray(existingGrant.allowed_topic_uids) ? existingGrant.allowed_topic_uids.length : 0
-                const state = selectedGrants[perm.scope] ?? {
+                const isTeamScope = isTeamRangeGrantScope(perm.scope)
+                const state: SelectedGrantEntry = selectedGrants[perm.scope] ?? {
                   enabled: existingGrant !== undefined || (perm.scope === 'activity:write' && isActivityWriteDefaultEnabled(activeSession)),
-                  range: isAllOnlyGrantScope(perm.scope) ? 'all' as const : 'created_by_app' as const,
+                  range: isAllOnlyGrantScope(perm.scope)
+                    ? 'all'
+                    : isTeamScope
+                      ? (perm.default_range === 'all' ? 'all' : 'selected_teams')
+                      : 'created_by_app',
+                  ...(isTeamScope && perm.default_range !== 'all' ? { allowedTeamRefs: [] } : {}),
                 }
-                const supportsRangeChoice = perm.scope.startsWith('arrangement:') || perm.scope.startsWith('record:') || existingTopicCount > 0
+                const supportsRangeChoice = !isTeamScope && (perm.scope.startsWith('arrangement:') || perm.scope.startsWith('record:') || existingTopicCount > 0)
                 return (
                   <div key={perm.scope} style={styles.consentCard}>
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
@@ -1930,10 +2869,61 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
                           checked={state.enabled}
                           onChange={(e) => {
                             const checked = e.target.checked
-                            setSelectedGrants((prev) => ({
-                              ...prev,
-                              [perm.scope]: { ...state, enabled: checked },
-                            }))
+                            setSelectedGrants((prev) => {
+                              let nextEntry: SelectedGrantEntry = { ...state, enabled: checked }
+                              if (checked && isTeamScope && nextEntry.range === 'selected_teams' && (nextEntry.allowedTeamRefs?.length ?? 0) === 0) {
+                                const readEntry = (perm.scope === 'team_intake:write' || perm.scope === 'team_intake:manage')
+                                  ? prev['team_intake:read']
+                                  : undefined
+                                if (readEntry && readEntry.range === 'selected_teams' && Array.isArray(readEntry.allowedTeamRefs) && readEntry.allowedTeamRefs.length > 0) {
+                                  nextEntry = { ...nextEntry, allowedTeamRefs: [...readEntry.allowedTeamRefs] }
+                                } else {
+                                  for (const otherPerm of activeSession.permissions) {
+                                    if (!isTeamRangeGrantScope(otherPerm.scope) || otherPerm.scope === perm.scope) continue
+                                    const otherRefs = prev[otherPerm.scope]?.allowedTeamRefs
+                                    if (Array.isArray(otherRefs) && otherRefs.length > 0) {
+                                      nextEntry = { ...nextEntry, allowedTeamRefs: [...otherRefs] }
+                                      break
+                                    }
+                                  }
+                                }
+                              }
+                              const next: Record<string, SelectedGrantEntry> = {
+                                ...prev,
+                                [perm.scope]: nextEntry,
+                              }
+                              if (checked && (perm.scope === 'team_intake:write' || perm.scope === 'team_intake:manage')) {
+                                const readPerm = activeSession.permissions.find((p) => p.scope === 'team_intake:read')
+                                if (readPerm) {
+                                  const readPrev = next['team_intake:read']
+                                  if (!readPrev || !readPrev.enabled) {
+                                    const readRange: SelectedGrantRange = readPrev?.range ?? (readPerm.default_range === 'all' ? 'all' : 'selected_teams')
+                                    next['team_intake:read'] = {
+                                      enabled: true,
+                                      range: readRange,
+                                      ...(readRange === 'selected_teams'
+                                        ? {
+                                            allowedTeamRefs:
+                                              (readPrev?.allowedTeamRefs?.length ?? 0) > 0
+                                                ? [...(readPrev?.allowedTeamRefs ?? [])]
+                                                : [...(nextEntry.allowedTeamRefs ?? [])],
+                                          }
+                                        : {}),
+                                    }
+                                  }
+                                }
+                              }
+                              if (!checked && perm.scope === 'team_intake:read') {
+                                for (const depScope of ['team_intake:write', 'team_intake:manage'] as const) {
+                                  const depPerm = activeSession.permissions.find((p) => p.scope === depScope)
+                                  const depState = next[depScope]
+                                  if (depPerm && !depPerm.required && depState?.enabled) {
+                                    next[depScope] = { ...depState, enabled: false }
+                                  }
+                                }
+                              }
+                              return clampTeamIntakeDependentsToRead(next)
+                            })
                           }}
                         />
                         <span>{info.title}</span>
@@ -1946,6 +2936,7 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
                     {info.disclosure && (
                       <div style={{ fontSize: 11, color: info.highRisk ? arkmeTheme.danger : arkmeTheme.caption, paddingLeft: 22, lineHeight: '16px' }}>{tr(info.disclosure)}</div>
                     )}
+                    {isTeamScope && state.enabled && renderTeamRangeControls(perm, state, false)}
                     {supportsRangeChoice && state.enabled && (
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, paddingLeft: 22, marginTop: 2 }}>
                         <span style={{ fontSize: 11, color: arkmeTheme.caption }}>{tr('数据范围：')}</span>
@@ -1992,11 +2983,13 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
                 type="button"
                 data-miniapp-consent-approve="true"
                 onClick={() => { void handleConfirmGrants() }}
-                disabled={grantBusy}
+                disabled={grantBusy || hasIncompleteTeamSelection}
                 style={{
                   flex: 1, height: 36, borderRadius: 10, border: 0,
                   background: arkmeTheme.primaryAction, color: arkmeTheme.onPrimaryAction,
-                  font: 'inherit', fontSize: 13, fontWeight: 600, cursor: 'pointer',
+                  opacity: grantBusy || hasIncompleteTeamSelection ? 0.55 : 1,
+                  font: 'inherit', fontSize: 13, fontWeight: 600,
+                  cursor: grantBusy || hasIncompleteTeamSelection ? 'not-allowed' : 'pointer',
                 }}
               >
                 {grantBusy ? tr('授权中…') : tr('同意授权并启动')}
@@ -2146,7 +3139,10 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
                 </div>
               </div>
             )}
-            <div style={styles.viewportWrap}>
+            <div style={isWindow && devPreviewOpen && geometry.resolvedMode === 'compact'
+              ? { ...styles.viewportWrap, display: 'flex', justifyContent: 'center', background: arkmeTheme.base }
+              : styles.viewportWrap}
+            >
               <iframe
                 ref={iframeRef}
                 key={`${activeSession.sessionId}-${reloadSeq}`}
@@ -2172,6 +3168,12 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
                 }}
                 style={{
                   ...styles.iframe,
+                  ...(isWindow && devPreviewOpen && geometry.resolvedMode === 'compact'
+                    ? {
+                        width: `min(100%, ${VIEWPORT_PRESET_WIDTH[viewportPreset]}px)`,
+                        boxShadow: '0 0 0 1px rgba(15, 23, 42, 0.08)',
+                      }
+                    : {}),
                   background: previewTheme === 'dark' ? '#111317' : '#FFFFFF',
                 }}
                 sandbox="allow-scripts allow-forms allow-downloads"
@@ -2192,7 +3194,19 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
                     gap: 12,
                   }}
                 >
-                  <div style={{ fontSize: 14, fontWeight: 650, color: arkmeTheme.text }}>{tr('权限与通知设置')}</div>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                    <div style={{ fontSize: 14, fontWeight: 650, color: arkmeTheme.text }}>{tr('权限与通知设置')}</div>
+                    {isWindow && (
+                      <button
+                        type="button"
+                        data-miniapp-settings-done="true"
+                        style={styles.actionBtn}
+                        onClick={() => setSettingsOpen(false)}
+                      >
+                        {tr('完成')}
+                      </button>
+                    )}
+                  </div>
                   {grantError !== '' && (
                     <div role="alert" style={{ padding: '8px 10px', borderRadius: 8, background: 'rgba(229,72,77,0.1)', color: arkmeTheme.danger, fontSize: 12 }}>
                       {grantError}
@@ -2200,7 +3214,14 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
                   )}
                   {activeSession.permissions.map((perm) => {
                     const info = SCOPE_LABELS[perm.scope] ?? { title: perm.scope }
-                    const granted = activeSession.grantedPermissions.some((g) => g.scope === perm.scope)
+                    const isTeamScope = isTeamRangeGrantScope(perm.scope)
+                    const existingGrant = activeSession.grantedPermissions.find((g) => g.scope === perm.scope)
+                    const granted = existingGrant !== undefined
+                    const state: SelectedGrantEntry = selectedGrants[perm.scope] ?? {
+                      enabled: granted,
+                      range: isTeamScope ? (existingGrant?.range === 'all' ? 'all' : 'selected_teams') : 'all',
+                    }
+                    const checked = isTeamScope ? (perm.required || state.enabled) : granted
                     return (
                       <div key={perm.scope} style={styles.consentCard}>
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
@@ -2208,14 +3229,14 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
                             <input
                               type="checkbox"
                               data-miniapp-settings-scope={perm.scope}
-                              checked={granted}
+                              checked={checked}
                               disabled={perm.required || grantBusy}
                               onChange={(e) => { void handleTogglePermissionInSettings(perm.scope, e.target.checked) }}
                             />
                             <span>{info.title}</span>
                           </label>
-                          <span style={{ fontSize: 11, color: granted ? '#16A34A' : arkmeTheme.caption }}>
-                            {perm.required ? tr('必需') : granted ? tr('已开启') : tr('已关闭')}
+                          <span style={{ fontSize: 11, color: checked ? '#16A34A' : arkmeTheme.caption }}>
+                            {perm.required ? tr('必需') : checked ? tr('已开启') : tr('已关闭')}
                           </span>
                         </div>
                         {perm.reason && (
@@ -2224,9 +3245,32 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
                         {info.disclosure && (
                           <div style={{ fontSize: 11, color: info.highRisk ? arkmeTheme.danger : arkmeTheme.caption, paddingLeft: 22, lineHeight: '16px' }}>{tr(info.disclosure)}</div>
                         )}
+                        {isTeamScope && checked && renderTeamRangeControls(perm, state, true)}
                       </div>
                     )
                   })}
+                  {hasTeamRangeScope && settingsTeamDirty && (
+                    <button
+                      type="button"
+                      data-miniapp-settings-save-teams="true"
+                      disabled={grantBusy || hasIncompleteTeamSelection}
+                      onClick={() => { void handleConfirmGrants() }}
+                      style={{
+                        height: 34,
+                        borderRadius: 8,
+                        border: 0,
+                        background: arkmeTheme.primaryAction,
+                        color: arkmeTheme.onPrimaryAction,
+                        opacity: grantBusy || hasIncompleteTeamSelection ? 0.55 : 1,
+                        font: 'inherit',
+                        fontSize: 12,
+                        fontWeight: 600,
+                        cursor: grantBusy || hasIncompleteTeamSelection ? 'not-allowed' : 'pointer',
+                      }}
+                    >
+                      {grantBusy ? tr('保存中…') : tr('保存团队授权范围')}
+                    </button>
+                  )}
                   {!declaresActivityWrite && (
                     <div
                       data-miniapp-capability-unadapted="activity_semantic_v1"
@@ -2625,7 +3669,66 @@ export function ArkmeMiniAppPlayerModal({ session, accountKey, shareUrl, onClose
             </footer>}
           </>
         )}
+        <ArkmeFloatingArkoCompanion
+          surface="miniapp"
+          suppressed={Boolean(pendingConfirm)}
+          pendingTaskMount={pendingTaskMount}
+          onEligibilityChange={(nextEligible) => {
+            floatingArkoEligibleRef.current = nextEligible
+          }}
+          onTaskMountResult={(nonce, mountOk, fallbackUrl, errorMessage) => {
+            const pending = pendingTaskMountReplyRef.current.get(nonce)
+            if (!pending) return
+            pendingTaskMountReplyRef.current.delete(nonce)
+            if (mountOk) {
+              pushDiag({ method: pending.method, ok: true, durationMs: Math.max(0, Date.now() - pending.startedAt) })
+              postReplyToIframe(pending.reply, pending.callSessionId)
+              return
+            }
+            if (fallbackUrl && TRUSTED_TASK_FORM_URL_RE.test(fallbackUrl) && typeof window !== 'undefined' && typeof window.open === 'function') {
+              const openedWin = window.open(fallbackUrl, '_blank', 'noopener,noreferrer')
+              if (openedWin) {
+                pushDiag({ method: pending.method, ok: true, durationMs: Math.max(0, Date.now() - pending.startedAt) })
+                postReplyToIframe(pending.reply, pending.callSessionId)
+                return
+              }
+            }
+            const msg = errorMessage || '浮窗挂载失败且外部窗口被拦截，请允许弹窗后重试'
+            pushDiag({ method: pending.method, ok: false, code: 'mount_failed', message: msg, durationMs: Math.max(0, Date.now() - pending.startedAt) })
+            postReplyToIframe({
+              v: 1,
+              type: 'response',
+              id: pending.envelopeId,
+              source: 'host',
+              target: 'web',
+              method: pending.method,
+              result: { ok: false, data: null, error: { code: 'mount_failed', message: msg }, meta: {} },
+            }, pending.callSessionId)
+          }}
+          contextMeta={{
+            mode: 'miniapp',
+            targetId: activeSession.extensionId,
+            targetName: title || activeSession.name,
+            title: title || activeSession.name,
+            summary: activeSession.description
+              ? `桌面端即我小程序「${title || activeSession.name}」：${activeSession.description}`
+              : `桌面端即我小程序「${title || activeSession.name}」`,
+            stateSnapshot: companionStateSnapshot,
+          }}
+        />
       </section>
+  )
+
+  if (isWindow) return shellSection
+
+  const modal = (
+    <div
+      style={styles.backdrop}
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget && !pendingConfirm) onClose()
+      }}
+    >
+      {shellSection}
     </div>
   )
 

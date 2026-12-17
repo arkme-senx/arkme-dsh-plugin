@@ -1,9 +1,12 @@
+// PARITY_SPEC: docs/feature-parity/online-presence.md
 import { recordOwnerId, type RecordOwnerId } from '../record-owner-id.js'
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
 
 import { contactDirectoryLetter } from '../contact-directory-presentation.js'
+import { cloneArkmeCounterpartPresence, isArkmePresenceEntryFresh, parseArkmeCounterpartPresence } from '../presence.js'
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
 import type {
+  ArkmeCounterpartPresence,
   ArkmeDirectoryContactProfile,
   ArkmeGroupAvatarFallback,
   ArkmeDirectoryItem,
@@ -32,6 +35,8 @@ interface ContactDirectoryRefEntry {
   accountName?: string
   avatarRef?: string
   avatarFallback?: ArkmeGroupAvatarFallback
+  counterpartPresence?: ArkmeCounterpartPresence | null
+  presenceObservedAtMillis?: number
   expiresAtMillis: number
 }
 
@@ -40,6 +45,8 @@ interface ContactDirectoryDescriptor {
   chatSessionUid?: string
   displayNameSnapshot?: string
   remark: string
+  counterpartPresence?: ArkmeCounterpartPresence | null
+  presenceObservedAtMillis?: number
 }
 
 const CONTACT_DIRECTORY_REF_TTL_MS = 30 * 60_000
@@ -408,13 +415,21 @@ export class ContactDirectoryService {
       }
       // A directory refresh must keep the current detail and row bound to the same contact.
       const contactRef = previous?.[0] ?? `arkme-directory-contact-v1.${randomUUID()}`
+      const nowMillis = Date.now()
+      const descriptorPresenceFresh = descriptor.presenceObservedAtMillis === undefined
+        || isArkmePresenceEntryFresh(descriptor.presenceObservedAtMillis, nowMillis)
+      const effectivePresence = descriptorPresenceFresh
+        ? cloneArkmeCounterpartPresence(descriptor.counterpartPresence)
+        : null
       const entry: ContactDirectoryRefEntry = {
         viewerUserId: session.userId,
         targetUserId: descriptor.targetUserId,
         ...(descriptor.chatSessionUid === undefined ? {} : { chatSessionUid: descriptor.chatSessionUid }),
         ...(descriptor.displayNameSnapshot === undefined ? {} : { displayNameSnapshot: descriptor.displayNameSnapshot }),
+        ...(effectivePresence === undefined ? {} : { counterpartPresence: effectivePresence ?? null }),
+        ...(descriptorPresenceFresh && descriptor.presenceObservedAtMillis !== undefined ? { presenceObservedAtMillis: descriptor.presenceObservedAtMillis } : {}),
         ...identity,
-        expiresAtMillis: Date.now() + CONTACT_DIRECTORY_REF_TTL_MS,
+        expiresAtMillis: nowMillis + CONTACT_DIRECTORY_REF_TTL_MS,
       }
       this.contactRefs.delete(contactRef)
       this.contactRefs.set(contactRef, entry)
@@ -424,6 +439,8 @@ export class ContactDirectoryService {
         ...(entry.accountName === undefined ? {} : { accountName: entry.accountName }),
         ...(entry.avatarRef === undefined ? {} : { avatarRef: entry.avatarRef }),
         ...(entry.avatarFallback === undefined ? {} : { avatarFallback: entry.avatarFallback }),
+        ...(entry.counterpartPresence === undefined ? {} : { counterpartPresence: cloneArkmeCounterpartPresence(entry.counterpartPresence) ?? null }),
+        ...(entry.presenceObservedAtMillis === undefined ? {} : { presenceObservedAtMillis: entry.presenceObservedAtMillis }),
         letter: '#',
       }
       item.letter = contactDirectoryLetter(item)
@@ -480,6 +497,7 @@ export class ContactDirectoryService {
         },
       )
       if (!Array.isArray(data.items)) throw new ArkmePluginError('directory-contact-contract-invalid', '联系人列表响应不完整', false, 502)
+      const observedAtMillis = Date.now()
       const rawItems = data.items
       for (const value of rawItems) {
         const raw = objectValue(value)
@@ -491,6 +509,8 @@ export class ContactDirectoryService {
           targetUserId,
           ...(chatSessionUid === '' ? {} : { chatSessionUid }),
           remark: stringValue(raw.remark).trim(),
+          counterpartPresence: parseArkmeCounterpartPresence(raw.counterpart_presence) ?? null,
+          presenceObservedAtMillis: observedAtMillis,
         })
       }
       if (data.has_more !== true) {
@@ -529,6 +549,7 @@ export class ContactDirectoryService {
         },
       )
       if (!Array.isArray(data.items)) throw new ArkmePluginError('directory-contact-contract-invalid', '私聊联系人列表响应不完整', false, 502)
+      const observedAtMillis = Date.now()
       for (const value of data.items) {
         const bundle = objectValue(value)
         const chatSession = objectValue(bundle.session)
@@ -539,6 +560,7 @@ export class ContactDirectoryService {
         const chatSessionUid = stringValue(chatSession.chat_session_uid).trim()
         const existing = descriptorsByUserId.get(targetUserId)
         if (existing !== undefined) {
+          // contacts/list is authoritative for presence of contacts it returned; never resurrect hidden status from chats/list.
           if (existing.chatSessionUid === undefined && chatSessionUid !== '') {
             descriptorsByUserId.set(targetUserId, { ...existing, chatSessionUid })
           }
@@ -553,6 +575,8 @@ export class ContactDirectoryService {
           ...(chatSessionUid === '' ? {} : { chatSessionUid }),
           ...(displayNameSnapshot === '' ? {} : { displayNameSnapshot }),
           remark: stringValue(supplement.remark).trim(),
+          counterpartPresence: parseArkmeCounterpartPresence(bundle.counterpart_presence) ?? null,
+          presenceObservedAtMillis: observedAtMillis,
         })
       }
       if (data.has_more !== true) {

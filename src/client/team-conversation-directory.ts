@@ -8,6 +8,7 @@ import type { TeamChannel, TeamConversation, TeamPage, TeamSide, TeamConversatio
 import { teamDirectoryPreferences, teamEntryHidden, teamEntryPinned, type TeamDirectoryPreferences } from './team-directory-preferences.js'
 import { openedTeamConversations, mergeOpenedTeamConversation } from './team-opened-conversations.js'
 import { TeamPreviewRetryScheduler } from './team-preview-retry.js'
+import { clearTeamWorkspaceCache, markTeamWorkspaceCacheDirty, prewarmTeamWorkspacePages } from './team-workspace-cache.js'
 
 type Snapshot = { workspaceSupported?:boolean; workspaceFolders:TeamWorkspaceFolder[]; foldersError?:string; items: TeamConversation[]; hasMore: boolean; loading: boolean; hasLoaded: boolean; error?: string }
 const empty: Snapshot = Object.freeze({ workspaceFolders:[], items: [], hasMore: false, loading: false, hasLoaded: false })
@@ -82,6 +83,18 @@ export function startTeamDirectory(key: string): () => void {
   let pendingMore = false
   let folderRequest: AbortController | undefined
   let foldersReady: Promise<void> | undefined
+  let prewarmTimer: ReturnType<typeof setTimeout> | undefined
+  const scheduleWorkspacePrewarm = (folders: readonly TeamWorkspaceFolder[]) => {
+    if (prewarmTimer !== undefined) { clearTimeout(prewarmTimer); prewarmTimer = undefined }
+    if (controller.signal.aborted || account !== key || folders.length === 0) return
+    prewarmTimer = setTimeout(() => {
+      prewarmTimer = undefined
+      if (controller.signal.aborted || account !== key || document.visibilityState !== 'visible') return
+      void prewarmTeamWorkspacePages(key, folders, controller.signal, (teamRef, signal) =>
+        callArkme<import('../team-group-contract.js').TeamWorkspacePage>('team.app.workspace', { expectedAccountKey: key, teamRef }, signal),
+      )
+    }, 800)
+  }
   const previewRetry = new TeamPreviewRetryScheduler()
   pendingReads.clear(); readStateFrontiers.clear()
   account = key; openedTeamConversations.activate(key); snapshot = { ...empty, items: itemsNow() }; emit()
@@ -115,7 +128,7 @@ export function startTeamDirectory(key: string): () => void {
       try {
         const value=await callArkme<TeamWorkspaceFolder[]>('team.app.workspace.request',{expectedAccountKey:key,...priority,request:{operation:'folders'}},folders.signal,transport)
         if(!Array.isArray(value))throw new Error('团队群文件夹暂时无法刷新')
-        if(!folders.signal.aborted&&account===key&&token===revision){const {foldersError:_,...current}=snapshot;snapshot={...current,workspaceSupported:true,workspaceFolders:value};teamDirectoryPreferences.setWorkspaceAvailable(key,true)}
+        if(!folders.signal.aborted&&account===key&&token===revision){const {foldersError:_,...current}=snapshot;snapshot={...current,workspaceSupported:true,workspaceFolders:value};teamDirectoryPreferences.setWorkspaceAvailable(key,true);scheduleWorkspacePrewarm(value)}
       } catch(e) {
         if(!folders.signal.aborted&&account===key&&token===revision) {
           if ((e as {body?:{code?:string}})?.body?.code === 'team-workspace-unsupported') {
@@ -267,6 +280,7 @@ export function startTeamDirectory(key: string): () => void {
     if (changed !== key) return
     if (!receiptOnly) {
       ++revision
+      markTeamWorkspaceCacheDirty(key)
       const invalidate=(row:TeamConversation)=>teamChangeAffectsConversationPreview(change,row)?withoutTeamConversationMaterial(row):row
       for (const [side,page] of pages) pages.set(side,{...page,items:page.items.map(invalidate)})
       for (const [id, row] of pins) pins.set(id, invalidate(row))
@@ -275,15 +289,16 @@ export function startTeamDirectory(key: string): () => void {
     }
     void refresh(false, receiptOnly === true, true)
   })
-  const stopWorkspace=subscribeTeamWorkspaceChanges(changed=>{if(changed===key){++revision;snapshot={...snapshot,workspaceFolders:[]};emit();void refresh(false, false, true)}})
+  const stopWorkspace=subscribeTeamWorkspaceChanges((changed,canonicalGroupKey)=>{if(changed===key){++revision;markTeamWorkspaceCacheDirty(key,canonicalGroupKey);void refresh(false, false, true)}})
   const focus = () => { void refresh(false, false, true) }
   const timer = setInterval(() => { if (document.visibilityState === 'visible') focus() }, 60_000)
   window.addEventListener('focus', focus)
   window.addEventListener('online', focus)
   void refresh(false, false, true)
   return () => {
+    if (prewarmTimer !== undefined) { clearTimeout(prewarmTimer); prewarmTimer = undefined }
     controller.abort(); folderRequest?.abort(); previewRetry.reset(); stop(); stopOpened(); stopWorkspace(); clearInterval(timer); window.removeEventListener('focus', focus); window.removeEventListener('online', focus)
-    if (request === refresh) { pendingReads.clear(); readStateFrontiers.clear(); account = ''; request = undefined; discard = undefined; snapshot = empty; openedTeamConversations.reset(key); emit() }
+    if (request === refresh) { pendingReads.clear(); readStateFrontiers.clear(); account = ''; request = undefined; discard = undefined; snapshot = empty; openedTeamConversations.reset(key); clearTeamWorkspaceCache(key, { clearPersisted: false }); emit() }
   }
 }
 

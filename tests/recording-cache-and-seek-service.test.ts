@@ -1,10 +1,11 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { RecordingCacheStore, recordingCalendarCacheKey, recordingDayCacheKey } from '../src/recording-cache-store.js'
 import { RecordingService, type RecordingServiceDependencies } from '../src/services/recording-service.js'
-import { ArkmePluginError, type ServiceRuntime } from '../src/services/service.js'
+import { ArkmePluginError, ArkmeUpstreamResponseError, type ServiceRuntime } from '../src/services/service.js'
 import { recordingZonedWindow } from '../src/recording-time.js'
 import type { ArkmeRecordingWorkbenchItem } from '../src/types.js'
 import { childId, recordingId, recordingOwnerResponse } from './fixtures/recording-owner.js'
@@ -333,6 +334,89 @@ describe('RecordingCacheStore SQLite durability, isolation and time-indexed seek
       })
     } finally {
       store3.dispose()
+    }
+  })
+
+  it('resets pre-origin derived day cache when PRAGMA user_version < 2 while preserving surface state, and retains origins in writeDayItemsWindow (P1-1)', () => {
+    const dir = tempDir()
+    const dayDate = new Date(2026, 10, 20).getTime()
+    const window = recordingZonedWindow('2026-11-20', 'Asia/Shanghai')
+    const dayKey = recordingDayCacheKey(dayDate, window)
+
+    // Bootstrap v2 DB, write day + surface state, then simulate a pre-origin v0 DB.
+    const store0 = new RecordingCacheStore(dir)
+    store0.writeDayPart('prod', 1001, dayKey, dayDate, {
+      dateStamp: dayDate,
+      transcript: {
+        dateStamp: dayDate, transcriptSource: 'system', viewRef: 'view-legacy-v0', retainedSnapshot: true,
+        nextCursor: '', state: 'ready', message: '', totalDurationMillis: 30_000, processingCount: 0,
+        items: [makeItem(0, window.dateStamp, '旧缓存无来源')],
+      },
+    })
+    store0.writeSurfaceState('prod', 1001, {
+      selectedDateStamp: dayDate,
+      selectedDateCivilKey: '2026-11-20',
+      visibleMonthStamp: new Date(2026, 10, 1).getTime(),
+      updatedAtMillis: 999_999,
+    })
+    store0.dispose()
+
+    const rawDb = new DatabaseSync(join(dir, 'recordings', 'recording-cache-v1.sqlite3'))
+    rawDb.exec('PRAGMA user_version = 0;')
+    rawDb.close()
+
+    // Reopening upgrades user_version -> 2, purges stale pre-origin day/item cache, preserves surface state.
+    const store1 = new RecordingCacheStore(dir)
+    try {
+      expect(store1.readDay('prod', 1001, dayKey)).toBeNull()
+      expect(store1.readSurfaceState('prod', 1001)?.selectedDateCivilKey).toBe('2026-11-20')
+
+      // writeDayItemsWindow retains projected origins on new/changed viewRef.
+      const origins = [{ originKey: 'sealed-pendant-a', originKind: 'pendant' as const, displayName: '吊坠 A1', shortSuffix: 'A1' }]
+      store1.writeDayItemsWindow('prod', 1001, dayKey, dayDate, 'view-v2-origin', [
+        { ...makeItem(0, window.dateStamp, '带来源的新片段'), originKey: 'sealed-pendant-a' },
+      ], { complete: true, retainedSnapshot: true, origins })
+    } finally {
+      store1.dispose()
+    }
+
+    // Reopening a v2 DB preserves day/item cache & origins.
+    const store2 = new RecordingCacheStore(dir)
+    try {
+      const hydrated = store2.readDay('prod', 1001, dayKey)
+      expect(hydrated?.day?.transcript.origins).toEqual([{ originKey: 'sealed-pendant-a', originKind: 'pendant', displayName: '吊坠 A1', shortSuffix: 'A1' }])
+      expect(hydrated?.day?.transcript.items[0]?.originKey).toBe('sealed-pendant-a')
+
+      // NOTE-1: writeDayOverview (bare day_json) followed by writeDayItemsWindow(complete: true, retainedSnapshot: true, origins)
+      // synthesizes the transcript shell and retains origins on the same viewRef.
+      const day2Date = new Date(2026, 10, 21).getTime()
+      const day2Key = recordingDayCacheKey(day2Date, recordingZonedWindow('2026-11-21', 'Asia/Shanghai'))
+      const day2Origins = [{ originKey: 'sealed-mic-b', originKind: 'desktop_mic' as const, displayName: '电脑麦克风' }]
+      store2.writeDayOverview('prod', 1001, day2Key, day2Date, 'view-ov-first', { viewRef: 'view-ov-first', items: [] }, 'raw-ov-first')
+      store2.writeDayItemsWindow('prod', 1001, day2Key, day2Date, 'view-ov-first', [
+        { ...makeItem(0, day2Date, '概览后回填完整片段'), originKey: 'sealed-mic-b' },
+      ], { complete: true, retainedSnapshot: true, origins: day2Origins })
+      const hydratedDay2 = store2.readDay('prod', 1001, day2Key)
+      expect(hydratedDay2?.day?.transcript.origins).toEqual(day2Origins)
+      expect(hydratedDay2?.day?.transcript.items).toHaveLength(1)
+
+      // FLAG-2: partial non-prefix seek (complete: false) on a brand-new or viewRefChanged day
+      // MUST NOT fabricate an empty transcript shell in readDay(), while seekDayItems still marks retainedSnapshot.
+      const day3Date = new Date(2026, 10, 22).getTime()
+      const day3Key = recordingDayCacheKey(day3Date, recordingZonedWindow('2026-11-22', 'Asia/Shanghai'))
+      const midItem = { ...makeItem(50, day3Date, '中段直跳片段'), originKey: 'sealed-mic-b' }
+      store2.writeDayItemsWindow('prod', 1001, day3Key, day3Date, 'view-v2', [midItem], {
+        range: [midItem.startAtMillis, midItem.endAtMillis],
+        complete: false,
+        retainedSnapshot: true,
+        origins: day2Origins,
+      })
+      expect(store2.readDay('prod', 1001, day3Key)).toBeNull()
+      const seekHit = store2.seekDayItems('prod', 1001, day3Key, midItem.startAtMillis + 500, 10, 2)
+      expect(seekHit?.retainedSnapshot).toBe(true)
+      expect(seekHit?.items.map(i => i.itemId)).toEqual([midItem.itemId])
+    } finally {
+      store2.dispose()
     }
   })
 })
@@ -1306,6 +1390,183 @@ describe('RecordingService fast overview, unchanged check and instant seek', () 
       // Late unmount flush from Account A (test:7001) after switching to Account B (test:8002) MUST be ignored!
       expect(await service.accessRecordingSurfaceState(stateA, undefined, 'test:7001')).toBeNull()
       expect((await service.accessRecordingSurfaceState(undefined, undefined, 'test:8002'))?.selectedDateCivilKey).toBe('2026-11-02')
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it('interoperates with real jotmo-audio@e5acc9a overview/query contracts (strict JSON, paginated overview, nested speaker_identity, 1001 around_at fallback) and isolates origin-filtered pages from SQLite cache (P0-1/P0-2/P0-3)', async () => {
+    const dir = tempDir()
+    const window = recordingZonedWindow('2026-11-18', 'Asia/Shanghai')
+    const date = new Date(2026, 10, 18).getTime()
+    const startAt = window.dateStamp + 9 * 3600_000
+    const sessionA = '123456789012345678901234'
+    const sessionB = '123456789012345678901235'
+    const rawSnapshotAll = 'current:real-e5acc9a-all'
+    const rawSnapshotFiltered = 'current:real-e5acc9a-only-a'
+    const rawOrigins = [
+      { origin_key: 'pendant:111122223333AAA1', origin_kind: 'pendant', display_name: '吊坠 AAA1', upload_channel: 'case_wifi', provenance: 'verified_hardware', recorder_serial: '111122223333AAA1', session_count: 1 },
+      { origin_key: 'manual_import:pc', origin_kind: 'manual_import', display_name: 'PC 手动上传', upload_channel: 'pc_import', provenance: 'client_declared', file_names: ['notes.mp3'], session_count: 1 },
+    ]
+    const page1OverviewItem = {
+      id: 'body:42:ov-0',
+      session_id: sessionA,
+      child_id: childId,
+      asr_item_index: 0,
+      transcript_source: 'primary' as const,
+      start_at: startAt,
+      end_at: startAt + 20_000,
+      speaker: { number: 0, name: '旧名' },
+      speaker_identity: { reference: 'speaker:1111111111111111', user_id: 42, label: '我自己', kind: 'user' },
+      speaker_edit: { s: startAt, e: startAt + 20_000, revision: 'a'.repeat(64), source_number: 0, assignment_number: 0, partition_id: 'part-self-1' },
+      memory_owner_user_id: 42,
+      playable: true,
+      is_background: false,
+      active_ranges: [{ start_at: startAt, end_at: startAt + 20_000 }],
+      active_ranges_complete: true,
+      text_count: 6,
+      text_total_length: 6,
+      text_preview: '上午吊坠开场',
+    }
+    const page2OverviewItem = {
+      id: 'body:42:ov-1',
+      session_id: sessionB,
+      child_id: childId,
+      asr_item_index: 1,
+      transcript_source: 'primary' as const,
+      start_at: startAt + 3_600_000,
+      end_at: startAt + 3_600_000 + 20_000,
+      speaker: { number: 1, name: '旧客名' },
+      speaker_identity: { reference: 'speaker:2222222222222222', user_id: 0, label: '访客小王', kind: 'named' },
+      memory_owner_user_id: 99,
+      playable: true,
+      is_background: false,
+      active_ranges: [{ start_at: startAt + 3_600_000, end_at: startAt + 3_600_000 + 20_000 }],
+      active_ranges_complete: true,
+      text_count: 8,
+      text_total_length: 8,
+      text_preview: '导入音频核心纪要',
+    }
+
+    const post = vi.fn(async (path: string, body: Record<string, unknown>) => {
+      // Simulate real jotmo-audio DisallowUnknownFields() returning business code 1001.
+      if (path === '/api/v1/audio/transcripts/current/overview') {
+        if ('known_snapshot_id' in body || 'known_overview_hash' in body) {
+          throw new ArkmeUpstreamResponseError('arkme-code-1001', 'invalid param', true, 502)
+        }
+        if (body.cursor === 'ov-page-2') {
+          return {
+            snapshot_id: rawSnapshotAll,
+            items: [page2OverviewItem],
+            next_cursor: '',
+            origins: rawOrigins,
+            session_origins: { [sessionB]: 'manual_import:pc' },
+            session_file_names: { [sessionB]: 'notes.mp3' },
+          }
+        }
+        return {
+          snapshot_id: rawSnapshotAll,
+          items: [page1OverviewItem],
+          next_cursor: 'ov-page-2',
+          origins: rawOrigins,
+          session_origins: { [sessionA]: 'pendant:111122223333AAA1' },
+        }
+      }
+      if (path === '/api/v1/audio/transcripts/current/query') {
+        if ('around_at' in body || 'before_count' in body) {
+          throw new ArkmeUpstreamResponseError('arkme-code-1001', 'invalid param', true, 502)
+        }
+        if (Array.isArray(body.origin_keys) && body.origin_keys.length > 0) {
+          return {
+            snapshot_id: rawSnapshotFiltered,
+            items: [{
+              id: page1OverviewItem.id, session_id: sessionA, child_id: childId, asr_item_index: 0,
+              transcript_source: 'primary' as const, start_at: page1OverviewItem.start_at, end_at: page1OverviewItem.end_at,
+              text: '上午吊坠开场', speaker: { number: 0, name: '我自己' }, playable: true,
+              active_ranges: page1OverviewItem.active_ranges, active_ranges_complete: true,
+            }],
+            next_cursor: '',
+            origins: rawOrigins,
+            session_origins: { [sessionA]: 'pendant:111122223333AAA1' },
+          }
+        }
+        return {
+          snapshot_id: rawSnapshotAll,
+          items: [{
+            id: page1OverviewItem.id, session_id: sessionA, child_id: childId, asr_item_index: 0,
+            transcript_source: 'primary' as const, start_at: page1OverviewItem.start_at, end_at: page1OverviewItem.end_at,
+            text: '上午吊坠开场', speaker: { number: 0, name: '我自己' }, playable: true,
+            active_ranges: page1OverviewItem.active_ranges, active_ranges_complete: true,
+          }],
+          next_cursor: 'unfiltered-page-2',
+          origins: rawOrigins,
+          session_origins: { [sessionA]: 'pendant:111122223333AAA1' },
+        }
+      }
+      const owner = recordingOwnerResponse(path, body, [{
+        startAt, duration: 2 * 3600_000,
+        items: [
+          { text: '上午吊坠开场', start: 0, end: 20_000, ordinal: 0, speaker: { reference: 'speaker:1111111111111111', label: '我自己', user_id: 42 } },
+          { text: '导入音频核心纪要', start: 3_600_000, end: 3_600_000 + 20_000, ordinal: 1, speaker: { reference: 'speaker:2222222222222222', label: '访客小王' } },
+        ],
+      }])
+      if (owner) return owner
+      throw new Error(`unexpected path ${path}`)
+    })
+
+    const service = new RecordingService({
+      subscribeAccountScope: () => () => {},
+      config: { environment: 'test', maxTextLength: 20_000, fileStateDirectory: dir },
+      requireSession: async () => ({ userId: 42, accessToken: 'tok', refreshToken: 'ref' }),
+      authenticatedAudioPost: post,
+      stateStore: { uniqueCode: async () => 'ref-test-key' },
+    } as unknown as ServiceRuntime, {} as RecordingServiceDependencies)
+
+    try {
+      // 1. Unfiltered page 1 populates SQLite with nextCursor='unfiltered-page-2' (itemsComplete=false) and 2 origins.
+      const page1 = await service.recordingTranscriptPage(date, { window })
+      expect(page1.origins).toHaveLength(2)
+      expect(page1.nextCursor).not.toBe('')
+
+      // 2. Paginated real e5acc9a overview works across 2 pages, projects nested speaker_identity/speaker_edit/memory_owner_user_id and sealed originKey!
+      const overview = await service.recordingDayOverview(date, page1.viewRef, page1.nextCursor, undefined, {
+        window, source: 'system', retainedSnapshot: true,
+      })
+      expect(overview.items).toHaveLength(2)
+      expect(overview.items[0]).toMatchObject({ speakerLabel: '我自己', recordingBelongsToViewer: true, textCount: 6 })
+      expect(overview.items[1]).toMatchObject({ speakerLabel: '访客小王', recordingBelongsToViewer: false, textCount: 8 })
+      expect(overview.items[0]?.originKey).toBe(page1.origins![0]!.originKey)
+      expect(overview.items[1]?.originKey).toBe(page1.origins![1]!.originKey)
+      expect(overview.metrics?.textCount).toBe(14)
+      expect(Object.values(overview.metrics?.speakerTextCounts ?? {})).toEqual([6])
+
+      // Second overview call must NOT send known_snapshot_id / known_overview_hash when backend emitted no overview_hash.
+      const overview2 = await service.recordingDayOverview(date, page1.viewRef, page1.nextCursor, undefined, {
+        window, source: 'system', retainedSnapshot: true,
+      })
+      expect(overview2.items).toHaveLength(2)
+
+      // 3. P0-3: Origin-filtered recordingTranscriptPage MUST NOT overwrite or mark complete the unfiltered SQLite day cache!
+      const filteredPage = await service.recordingTranscriptPage(date, {
+        window,
+        originKeys: [page1.origins![0]!.originKey],
+      })
+      expect(filteredPage.items).toHaveLength(1)
+      expect(filteredPage.nextCursor).toBe('')
+      const cachedDay = await service.readCachedRecordingDay(date, window, 120)
+      expect(cachedDay?.day?.transcript.viewRef).toBe(page1.viewRef)
+      expect(cachedDay?.itemsComplete).toBe(false)
+      expect(cachedDay?.day?.transcript.nextCursor).toBe(page1.nextCursor)
+      expect(cachedDay?.overview?.items).toHaveLength(2)
+
+      // 4. P0-2: around_at rejected with arkme-code-1001 falls back cleanly to time-slice owner window!
+      const seeked = await service.recordingTranscriptSeek({
+        dateStamp: date,
+        targetAtMillis: page2OverviewItem.start_at + 1000,
+        window,
+      })
+      expect(seeked.items.some(it => it.text === '导入音频核心纪要')).toBe(true)
+      expect(seeked.focusItemId).toBeDefined()
     } finally {
       service.dispose()
     }

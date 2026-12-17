@@ -17,10 +17,10 @@ const note: CSSProperties = { color: theme.tertiary, fontSize: 12, lineHeight: 1
 const label: CSSProperties = { display: 'block', fontSize: 13, color: theme.secondary, marginBottom: 10 }
 const capabilities = ['record_thought', 'chat_thought'] as const
 type HistoryScene = Exclude<ArkoReplyScene, 'arko_chat'>
-const historyScenes = arkoReplyScenes.filter((scene): scene is HistoryScene => scene !== 'arko_chat')
+const historyScenes = arkoReplyScenes.filter((scene): scene is HistoryScene => scene !== 'arko_chat' && scene !== 'direct_receive')
 const groupScenes = [
   { label: '快记', scenes: ['record_auto', 'record_mention'] },
-  { label: '私聊', scenes: ['direct_receive', 'direct_sent', 'direct_mention'] },
+  { label: '私聊', scenes: ['direct_sent', 'direct_mention'] },
   { label: '群聊', scenes: ['group_mention', 'group_auto', 'group_private_followup'] },
 ] as const
 interface HistoryState { thoughts: ArkoReplyHistoryEntry[]; offset: number; thoughtMore: boolean; warning: string }
@@ -73,7 +73,7 @@ function ArkoReplyManagerBody({ accountScope, onClose }: { accountScope: string;
   const title = target ? tr(arkoReplySceneInfo[target].title) : more ? tr('提示词') : tr('回复管理')
   const changedCount = arkoReplyScenes.filter(scene => arkoReplySceneInfo[scene].availability === 'existing' && officialArkoReplyPrompt(scene) && book.scenes[scene]).length
   const rows = [
-    ...history.thoughts.map(entry => ({ key: entry.key, title: arkoReplySceneInfo[entry.scene].title, source: entry.source.displayName, at: entry.item.sendAtMillis, content: entry.thought.display?.headline || entry.thought.content,
+    ...history.thoughts.map(entry => ({ key: entry.key, title: arkoReplySceneInfo[entry.scene].title, source: entry.source.displayName, at: entry.item.sendAtMillis, content: entry.thought.content,
       open: () => openThought(entry), disabled: false })),
   ].sort((a, b) => b.at - a.at)
   return <ArkmeDetailShell title={title} label={tr('Arko 回复管理')} onClose={() => navigate(onClose)}

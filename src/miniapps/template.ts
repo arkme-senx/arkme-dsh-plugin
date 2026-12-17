@@ -400,6 +400,9 @@ export function onHostEvent(eventName: string, listener: EventListener): () => v
 export function uiSaveImage(params: { data_url: string; filename?: string }): Promise<{ saved: boolean }> {
   return defaultClient.call('mp.ui.saveImage', params)
 }
+export function uiOpenTaskForm(params: { code: string }): Promise<{ opened: boolean; code?: string; url?: string }> {
+  return defaultClient.call('mp.ui.openTaskForm', params)
+}
 
 export function uiConfirm(params: { title?: string; message?: string; destructive?: boolean; confirm_text?: string; cancel_text?: string }): Promise<{ confirmed: boolean }> {
   return defaultClient.call('mp.ui.confirm', params, 600_000)
@@ -543,10 +546,11 @@ const MAX_EXTRACTED_BYTES = 12 * 1024 * 1024
 const ALL_ONLY_SCOPES = new Set([
   'recording:read', 'call:read', 'person:read',
   'event:read', 'event:write', 'event:manage',
-  'team_agent:read', 'team_agent:write', 'team_agent:manage',
   'ai:embed', 'ai:multimodal', 'ai:media_gen',
   'pipeline:run', 'notification:send', 'activity:write',
 ])
+const TEAM_SCOPES = new Set(['storage:team', 'team_agent:read', 'team_agent:write', 'team_agent:manage', 'team_intake:read', 'team_intake:write', 'team_intake:manage'])
+const TEAM_RANGES = new Set(['selected_teams', 'all'])
 const CHAT_RANGES = new Set(['selected_chats', 'direct_only', 'group_only', 'all'])
 const STD_RANGES = new Set(['created_by_app', 'topics', 'all'])
 const ROOM_COEXIST_SCOPES = new Set(['room:session', 'room:state', 'storage:private', 'ai:complete', 'activity:write'])
@@ -640,7 +644,9 @@ function extractForbiddenActivityMetricKeys(callArgs) {
 
 function validGrantRangeForScope(scope, range) {
   if (scope === 'room:session' || scope === 'room:state') return range === 'room'
+  if (scope === 'conversation:mount' || scope === 'conversation:state') return range === 'conversation'
   if (scope === 'chat:read') return CHAT_RANGES.has(range)
+  if (TEAM_SCOPES.has(scope)) return TEAM_RANGES.has(range)
   if (scope === 'ai:complete') return range === 'all' || range === 'created_by_app'
   if (ALL_ONLY_SCOPES.has(scope)) return range === 'all'
   return STD_RANGES.has(range)
@@ -737,6 +743,7 @@ const scopeRules = [
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})arrangement(?:\${dot})delete\\\\b|['"]mp\\\\.data\\\\.arrangement\\\\.delete['"]\`, 'g'), 'arrangement:delete'],
   [new RegExp(\`\\\\bmp(?:\${dot})storage(?:\${dot})(?:get|set|remove|listKeys|getMeta|commitMigration)\\\\b|['"]mp\\\\.storage\\\\.(?:get|set|remove|listKeys|getMeta|commitMigration)['"]\`, 'g'), 'storage:private'],
   [new RegExp(\`\\\\bmp(?:\${dot})collection(?:\${dot})(?:upsert|delete|query|sync|resync|vectorSearch|beginMigration|commitMigration|abortMigration)\\\\b|['"]mp\\\\.collection\\\\.(?:upsert|delete|query|sync|resync|vectorSearch|beginMigration|commitMigration|abortMigration)['"]\`, 'g'), 'storage:private'],
+  [new RegExp(\`\\\\bmp(?:\${dot})team(?:Collection|(?:\${dot})collection)(?:\${dot})(?:upsert|delete|query|sync|resync)\\\\b|['"]mp\\\\.team(?:Collection|\\\\.collection)\\\\.(?:upsert|delete|query|sync|resync)['"]\`, 'g'), 'storage:team'],
   [new RegExp(\`\\\\bmp(?:\${dot})media(?:\${dot})(?:pickImage|pickVideo)\\\\b|['"]mp\\\\.media\\\\.(?:pickImage|pickVideo)['"]\`, 'g'), 'media:pick'],
   [new RegExp(\`\\\\bmp(?:\${dot})media(?:\${dot})(?:takePhoto|scanCode)\\\\b|['"]mp\\\\.media\\\\.(?:takePhoto|scanCode)['"]\`, 'g'), 'media:camera'],
   [new RegExp(\`\\\\bmp(?:\${dot})media(?:\${dot})recordAudio\\\\b|['"]mp\\\\.media\\\\.recordAudio['"]\`, 'g'), 'media:microphone'],
@@ -757,6 +764,9 @@ const scopeRules = [
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})teamAgent(?:\${dot})query\\\\b|['"]mp\\\\.data\\\\.teamAgent\\\\.query['"]\`, 'g'), 'team_agent:read'],
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})teamAgent(?:\${dot})mutate\\\\b|['"]mp\\\\.data\\\\.teamAgent\\\\.mutate['"]\`, 'g'), 'team_agent:write'],
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})teamAgent(?:\${dot})manage\\\\b|['"]mp\\\\.data\\\\.teamAgent\\\\.manage['"]\`, 'g'), 'team_agent:manage'],
+  [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})teamIntake(?:\${dot})query\\\\b|['"]mp\\\\.data\\\\.teamIntake\\\\.query['"]\`, 'g'), 'team_intake:read'],
+  [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})teamIntake(?:\${dot})mutate\\\\b|['"]mp\\\\.data\\\\.teamIntake\\\\.mutate['"]\`, 'g'), 'team_intake:write'],
+  [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})teamIntake(?:\${dot})manage\\\\b|['"]mp\\\\.data\\\\.teamIntake\\\\.manage['"]\`, 'g'), 'team_intake:manage'],
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})recording(?:\${dot})(?:query|batchGet|transcript|summaries|summaryRead|resolveSpeakers)\\\\b|['"]mp\\\\.data\\\\.recording\\\\.(?:query|batchGet|transcript|summaries|summaryRead|resolveSpeakers)['"]\`, 'g'), 'recording:read'],
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})call(?:\${dot})(?:query|batchGet|transcript)\\\\b|['"]mp\\\\.data\\\\.call\\\\.(?:query|batchGet|transcript)['"]\`, 'g'), 'call:read'],
   [new RegExp(\`\\\\bmp(?:\${dot})data(?:\${dot})chat(?:\${dot})(?:listConversations|queryConversations|resolveConversations|queryMessages|searchMessages|batchGetMessages|readContext|listMembers|listMessageSources|readMessageChanges|readMessageContent|stats)\\\\b|['"]mp\\\\.data\\\\.chat\\\\.(?:listConversations|queryConversations|resolveConversations|queryMessages|searchMessages|batchGetMessages|readContext|listMembers|listMessageSources|readMessageChanges|readMessageContent|stats)['"]\`, 'g'), 'chat:read'],
@@ -876,6 +886,17 @@ if (manifest && Array.isArray(manifest.permissions)) {
     }
     if (p.scope === 'activity:write' && p.required !== false) {
       errors.push('manifest.json 中 activity:write 权限必须声明为可选 (required: false)')
+    }
+  }
+  if ((declared.has('team_intake:write') || declared.has('team_intake:manage')) && !declared.has('team_intake:read')) {
+    errors.push('manifest.json 中声明 team_intake:write 或 team_intake:manage 权限时必须同时声明 team_intake:read')
+  } else {
+    const permByScope = new Map(manifest.permissions.filter((p) => p && typeof p.scope === 'string').map((p) => [p.scope, p]))
+    if (
+      (permByScope.get('team_intake:write')?.required === true || permByScope.get('team_intake:manage')?.required === true) &&
+      permByScope.get('team_intake:read')?.required !== true
+    ) {
+      errors.push('manifest.json 中当 team_intake:write 或 team_intake:manage 为必需（required: true）时，team_intake:read 也必须为必需（required: true）')
     }
   }
   if (declared.has('room:session') || declared.has('room:state')) {

@@ -19,6 +19,7 @@ import { GearSix } from '@phosphor-icons/react/dist/icons/GearSix'
 import { DownloadSimple } from '@phosphor-icons/react/dist/icons/DownloadSimple'
 import { GlobeHemisphereWest } from '@phosphor-icons/react/dist/icons/GlobeHemisphereWest'
 import { AddressBook } from '@phosphor-icons/react/dist/icons/AddressBook'
+import { FileText } from '@phosphor-icons/react/dist/icons/FileText'
 import type { Icon } from '@phosphor-icons/react/lib'
 import type { ArkmeUserProfile, ArkmeUserProfileSnapshot } from '../types.js'
 import pluginManifest from '../../package.json' with { type: 'json' }
@@ -35,6 +36,7 @@ import { arkmeAuthStore } from './auth-store.js'
 import { arkmeAppUpdateStore, hasPendingDesktopUpdate } from './app-update-store.js'
 import { arkmeChatDirectory } from './chat-directory-store.js'
 import { arkmeUi } from './ui-controller.js'
+import { openDocsTarget } from './docs-open.js'
 import { ARKME_NAVIGATION_WIDTH, ARKME_PROFILE_AVATAR_SIZE } from './arkme-layout.js'
 import { arkmeTheme as theme } from './arkme-theme.js'
 import { directRecordingStore } from './recordings/direct-recording-store.js'
@@ -54,7 +56,7 @@ export interface ArkmeProductNavigationProps {
 }
 
 type NavigationItem = {
-  id: 'conversations' | 'contacts' | 'calls' | 'recordings' | 'calendar' | 'arrangements' | 'world' | 'explore' | 'extensions'
+  id: 'conversations' | 'contacts' | 'calls' | 'recordings' | 'calendar' | 'arrangements' | 'world' | 'explore' | 'docs' | 'extensions'
   label: string
   icon: Icon
 }
@@ -68,6 +70,7 @@ const items: NavigationItem[] = [
   { id: 'arrangements', get label() { return tr("安排") }, icon: ListChecks },
   { id: 'world', get label() { return tr("世界") }, icon: GlobeHemisphereWest },
   { id: 'explore', get label() { return tr("探索") }, icon: GlobeHemisphereWest },
+  { id: 'docs', get label() { return tr("文档") }, icon: FileText },
   { id: 'extensions', get label() { return tr("市集") }, icon: PuzzlePiece },
 ]
 
@@ -173,6 +176,7 @@ export function ArkmeProductNavigation({
     finally { setLockBusy(false) }
   }
   const navigationHint = useArkmeNavigationTooltip(!compact && !hidden)
+  const [docsOpenError, setDocsOpenError] = useState('')
   const [devicesOpenScope, setDevicesOpenScope] = useState<string>()
   const [membershipOpenScope, setMembershipOpenScope] = useState<string>()
   const memberUserId = authState.auth?.status === 'authenticated' ? authState.auth.userId : undefined
@@ -272,6 +276,7 @@ export function ArkmeProductNavigation({
   useEffect(() => { navigationHint.hide() }, [navigationHint.hide, memberScope, activeId, isRecording, profileOpen, locked])
 
   const activate = (id: NavigationItem['id']) => {
+    setDocsOpenError('')
     if (locked) {
       if (id === 'conversations') arkmeUi.showHarness()
       else arkmeUi.openWebLoginDialog()
@@ -279,6 +284,18 @@ export function ArkmeProductNavigation({
     }
     if (id === 'extensions') {
       arkmeUi.showExtensions()
+      return
+    }
+    if (id === 'docs') {
+      void openDocsTarget({}, {
+        onError: err => {
+          if (err.message.includes('登录') || err.message.includes('login-required')) {
+            arkmeUi.openWebLoginDialog()
+          } else {
+            setDocsOpenError(err.message)
+          }
+        },
+      })
       return
     }
     if (id === 'contacts') arkmeUi.showContacts()
@@ -410,6 +427,30 @@ export function ArkmeProductNavigation({
       })}
       </div>
       {navigationHint.tooltip}
+      {docsOpenError && !hidden && !locked && (
+        <div
+          role="alert"
+          data-arkme-docs-error="true"
+          onClick={() => setDocsOpenError('')}
+          style={{
+            position: 'fixed',
+            left: compact ? 84 : 76,
+            top: 16,
+            zIndex: 9999,
+            maxWidth: 300,
+            padding: '8px 12px',
+            borderRadius: 8,
+            background: theme.danger,
+            color: theme.onPrimaryAction,
+            fontSize: 12,
+            lineHeight: 1.4,
+            boxShadow: '0 4px 12px rgba(0, 0, 0, 0.18)',
+            cursor: 'pointer',
+          }}
+        >
+          {docsOpenError}
+        </div>
+      )}
       {isRecording && recordingHintOpen && <ArkmeRecordingNavigationHint anchor={recordingButtonRef} elapsedMillis={recording.elapsedMillis} startedAt={recording.startedAt} id={recordingHintId} />}
       {ui.calendarOpen === true && typeof document !== 'undefined' && createPortal(<ArkmePersonalDayCalendar
         accountScope={authState.auth?.status === 'authenticated' ? `${authState.auth.environment}:${authState.auth.userId}` : undefined}

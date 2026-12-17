@@ -37,6 +37,17 @@ describe('Arko durable pending turn owner',()=>{
   expect(await restarted.arkoPendingTurns(20002)).toEqual([])
   expect((await readFile(file,'utf8'))).toContain('/private/path.png')
  })
+ it('retains inputFile references across restart for file-only pending turns',async()=>{
+  const root=await directory(),first=new ArkmeStateStore(root)
+  const fileTurn:ArkmeArkoPendingTurn={
+   userId:10001,sessionId:88,clientTurnUid:'22222222-2222-4222-8222-222222222222',text:'',
+   inputFile:{fileRef:'arkme-file-v1.22222222-2222-4222-8222-222222222222',fileName:'spec.pdf',mimeType:'application/pdf',size:2048,fileKind:2},
+   createdAtMillis:2,localUserMessageId:'local-user-file',localAssistantMessageId:'local-assistant-file',
+  }
+  await first.prepareArkoTurn(fileTurn.userId,fileTurn)
+  const restarted=new ArkmeStateStore(root)
+  expect(await restarted.arkoFileRefs(10001)).toEqual(['arkme-file-v1.22222222-2222-4222-8222-222222222222'])
+ })
  it('rejects paths, non-images and duplicate local references before persistence',()=>{
   const pending=turn(),image=pending.images![0]!
   expect(isValidArkoPendingTurn(pending)).toBe(true)

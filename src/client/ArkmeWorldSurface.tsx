@@ -1,4 +1,6 @@
+// PARITY_SPEC: docs/feature-parity/world-notification-fast-jump-and-identity.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { formatArkmeDateTime } from './display-time-zone.js'
+import { phoneDefaultAvatarBackground } from './ArkmeAvatar.js'
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
 import { WorldSubscribeButton, WorldSubscriptionEntry } from './WorldSubscriptions.js'
 import { WorldSuggestionsEntry } from './WorldSuggestions.js'
@@ -883,9 +885,11 @@ export function worldInteractionThreads(rootRef: string, items: readonly ArkmeWo
 
 function InteractionAvatar({ item, reply, compact }: { item: ArkmeWorldInteractionItem; reply: boolean; compact: boolean }) {
   const size = compact ? (reply ? 20 : 24) : (reply ? 22 : 28)
+  const phoneFallback = item.avatarRef === undefined && item.avatarFallback?.kind === 'phone_default' ? item.avatarFallback : undefined
   return <span style={{
     ...styles.interactionAvatar,
     ...(reply ? styles.interactionReplyAvatar : {}),
+    ...(phoneFallback ? { background: phoneDefaultAvatarBackground(phoneFallback.colorIndex), color: '#fff', fontWeight: 700 } : {}),
     width: size,
     height: size,
     fontSize: reply ? (compact ? 8 : 9) : (compact ? 9 : 11),
@@ -918,6 +922,7 @@ function WorldImageThumbnails({ item, detail = false, onSelect }: { item: Pick<A
 
 export const WorldTeamReplyContext = createContext<TeamWorldContext | undefined>(undefined)
 export const WorldNotificationFocus = createContext<string | undefined>(undefined)
+export const WorldNotificationSeedPath = createContext<readonly ArkmeWorldInteractionItem[] | undefined>(undefined)
 
 function InteractionRow({ item, replyToName, replyToMemberType, compact, previewImages = false, replyTargetRef, onReply }: {
   item: ArkmeWorldInteractionItem
@@ -1245,7 +1250,11 @@ export function WorldPublisherAttribution({ item }: { item: ArkmeWorldFeedItem }
 }
 
 export function WorldAuthorAvatar({ item }: { item: ArkmeWorldFeedItem }) {
-  return <span data-arkme-avatar style={styles.avatar}>{item.avatarRef === undefined
+  const phoneFallback = item.avatarRef === undefined && item.avatarFallback?.kind === 'phone_default' ? item.avatarFallback : undefined
+  return <span data-arkme-avatar style={{
+    ...styles.avatar,
+    ...(phoneFallback ? { background: phoneDefaultAvatarBackground(phoneFallback.colorIndex), color: '#fff', fontWeight: 700 } : {}),
+  }}>{item.avatarRef === undefined
     ? item.avatarFallback?.label ?? item.authorName.slice(0, 1)
     : <WorldImage imageRef={item.avatarRef} alt={tr('{v0}的头像', { v0: item.authorName })} avatar />}</span>
 }
@@ -1328,6 +1337,7 @@ export function WorldCard({ item, playable, voiceprintActive, voiceprintLoading,
   commentPreviewVersion?: number
 }) {
   useArkmeLocale()
+  const notificationFocus = useContext(WorldNotificationFocus)
   const [previewIndex, setPreviewIndex] = useState<number>()
   const [reactionUnavailable, setReactionUnavailable] = useState(false)
   const onReactionUnavailable = useCallback(() => { invalidateWorldImages(item.imageRefs); setReactionUnavailable(true); setPreviewIndex(undefined) }, [item.imageRefs])
@@ -1428,7 +1438,7 @@ export function WorldCard({ item, playable, voiceprintActive, voiceprintLoading,
       />}
       </ArkmeWorldReactions>
     </footer>
-    {!interactionsOpen && (teamCommentPreview || item.extendCount > 0) && <WorldInteractionPreview item={item} onOpen={composeComment} teamPreview={teamCommentPreview} refreshVersion={commentPreviewVersion ?? 0} />}
+    {!interactionsOpen && !notificationFocus && (teamCommentPreview || item.extendCount > 0) && <WorldInteractionPreview item={item} onOpen={composeComment} teamPreview={teamCommentPreview} refreshVersion={commentPreviewVersion ?? 0} />}
     {interactionsOpen && <InteractionPanel item={item} commentsRefreshKey={commentsRefreshKey} textareaRef={commentInputRef} onClose={() => { onOpenInteractions(item) }} onInteractionCreated={onInteractionCreated} detail={detail} />}
     {previewIndex !== undefined && <WorldImagePreviewDialog item={item} previewIndex={previewIndex} onClose={() => { setPreviewIndex(undefined) }} onSelect={setPreviewIndex} />}
   </article>
@@ -1992,7 +2002,25 @@ function ScopedInteractionPanel({ item, textareaRef, onClose, onInteractionCreat
   const sendController = useRef<AbortController>()
   useEffect(() => () => sendController.current?.abort(), [])
   const focusRef = useContext(WorldNotificationFocus)
-  const [state, setState] = useState<{ status: 'loading' | 'error' | 'ready'; items: ArkmeWorldInteractionItem[]; message?: string; hasMore: boolean; loadingMore?: boolean }>({ status: 'loading', items: [], hasMore: false })
+  const seedPath = useContext(WorldNotificationSeedPath)
+  const validSeedItems = (() => {
+    if (!seedPath?.length) return [] as ArkmeWorldInteractionItem[]
+    const seen = new Set<string>([item.recordRef])
+    let expectedParent = item.recordRef
+    for (const entry of seedPath) {
+      if (entry.parentRef !== expectedParent || seen.has(entry.interactionRef)) return [] as ArkmeWorldInteractionItem[]
+      seen.add(entry.interactionRef)
+      expectedParent = entry.interactionRef
+    }
+    return [...seedPath]
+  })()
+  const seedItemsRef = useRef<ArkmeWorldInteractionItem[]>(validSeedItems)
+  seedItemsRef.current = validSeedItems
+  const [state, setState] = useState<{ status: 'loading' | 'error' | 'ready'; items: ArkmeWorldInteractionItem[]; message?: string; hasMore: boolean; loadingMore?: boolean }>(() => (
+    validSeedItems.length > 0
+      ? { status: 'ready', items: validSeedItems, hasMore: false }
+      : { status: 'loading', items: [], hasMore: false }
+  ))
   const continuation = useRef<WorldCommentContinuation[]>([])
   const moreInFlight = useRef(false)
   const [draft, setDraft] = useState('')
@@ -2021,10 +2049,37 @@ function ScopedInteractionPanel({ item, textareaRef, onClose, onInteractionCreat
     loadController.current?.abort()
     const controller = new AbortController()
     loadController.current = controller
-    // Keep the authorized page visible while refreshing; a failed read still clears it.
-    setState(current => { const { message: _message, ...rest } = current; return current.items.length ? rest : { status: 'loading', items: [], hasMore: false } })
+    const seedItems = seedItemsRef.current
+    const seedHasFocus = Boolean(focusRef && seedItems.some(value => value.interactionRef === focusRef))
+    // Keep authorized target path or existing comments visible immediately while loading surrounding replies.
+    setState(current => {
+      const { message: _message, ...rest } = current
+      if (current.items.length > 0) return rest
+      if (seedItems.length > 0) return { status: 'ready', items: seedItems, hasMore: false }
+      return { status: 'loading', items: [], hasMore: false }
+    })
+    if (seedItems.length > 0) hydrateViewerAuthorLabels(seedItems, controller.signal)
     continuation.current = []; moreInFlight.current = false
     void (async () => {
+      if (seedHasFocus) {
+        // Notification fast-path: target path is already rendered; hydrate only root page 1 without eager 32-call BFS.
+        const rootPage = await callArkme<ArkmeWorldRepliesPage>('world.replies', { recordRef: item.recordRef, limit: 20 }, controller.signal)
+        if (rootPage.items.length > 20 || rootPage.items.some(entry => entry.parentRef !== item.recordRef || entry.interactionRef === item.recordRef)) {
+          throw new Error('评论层级返回异常，请重试')
+        }
+        const pending: WorldCommentContinuation[] = []
+        for (const entry of rootPage.items) {
+          if (entry.extendCount !== 0) {
+            pending.push({ parentRef: entry.interactionRef, path: [item.recordRef, entry.interactionRef] })
+          }
+        }
+        if (rootPage.hasMore) {
+          if (!rootPage.nextCursor) throw new Error('评论分页未推进，请重试')
+          pending.push({ parentRef: item.recordRef, path: [item.recordRef], cursor: rootPage.nextCursor })
+        }
+        const merged = [...new Map([...rootPage.items, ...seedItems].map(value => [value.interactionRef, value])).values()]
+        return { items: merged, pending }
+      }
       const page = await loadWorldCommentPage([{ parentRef: item.recordRef, path: [item.recordRef] }],
         (recordRef, limit, cursor) => callArkme<ArkmeWorldRepliesPage>('world.replies', { recordRef, limit, ...(cursor ? { cursor } : {}) }, controller.signal), controller.signal)
       if (!focusRef || page.items.some(value => value.interactionRef === focusRef)) return page
@@ -2038,7 +2093,19 @@ function ScopedInteractionPanel({ item, textareaRef, onClose, onInteractionCreat
         setState({ status: 'ready', items: page.items, hasMore: page.pending.length > 0, ...(focusRef && !page.items.some(value => value.interactionRef === focusRef) ? { message: tr('未找到这条回复，可能已删除或不可查看') } : {}) })
         hydrateViewerAuthorLabels(page.items, controller.signal)
       })
-      .catch(error => { if (!controller.signal.aborted) setState({ status: 'error', items: [], hasMore: false, message: messageOf(error, '评论暂时无法加载') }) })
+      .catch(error => {
+        if (controller.signal.aborted) return
+        if (seedHasFocus && seedItems.length > 0) {
+          setState(current => ({
+            status: 'ready',
+            items: current.items.length > 0 ? current.items : seedItems,
+            hasMore: false,
+            message: messageOf(error, '其余评论暂时无法加载'),
+          }))
+          return
+        }
+        setState({ status: 'error', items: [], hasMore: false, message: messageOf(error, '评论暂时无法加载') })
+      })
   }, [focusRef, hydrateViewerAuthorLabels, item.recordRef])
   useEffect(() => {
     load()
@@ -2161,9 +2228,10 @@ function worldAuthorCardMember(item: ArkmeWorldFeedItem): ArkmeMemberProfileIden
   }
 }
 
-export function ArkmeWorldSurface({ notificationRef, target, initialScope = 'all', currentUserId, accountScope, onBackToWorld, onSourceActivated, active = true }: {
+export function ArkmeWorldSurface({ notificationRef, navigationRevision, target, initialScope = 'all', currentUserId, accountScope, onBackToWorld, onSourceActivated, active = true }: {
   active?: boolean
   notificationRef?: string
+  navigationRevision?: number
   target?: ArkmeWorldViewTarget
   initialScope?: WorldScope
   currentUserId?: number
@@ -2176,6 +2244,8 @@ export function ArkmeWorldSurface({ notificationRef, target, initialScope = 'all
   useArkmeLocale()
   const [notificationTarget, setNotificationTarget] = useState(notificationRef)
   const [notificationFocus, setNotificationFocus] = useState<string>()
+  const [notificationPath, setNotificationPath] = useState<ArkmeWorldInteractionItem[]>()
+  const [notificationView, setNotificationView] = useState<ArkmeWorldViewState>(() => loadingState())
   const [scope, setScope] = useState<WorldScope>(initialScope)
   const [publicTab, setPublicTab] = useState<PublicSocialTab>()
   const [visitedDirectories, setVisitedDirectories] = useState<PublicSocialTab[]>([])
@@ -2183,6 +2253,26 @@ export function ArkmeWorldSurface({ notificationRef, target, initialScope = 'all
   const [profileGroupView, setProfileGroupView] = useState<{ uid?: string }>()
   const [createGroupOpen, setCreateGroupOpen] = useState(false)
   useEffect(() => { setProfileGroupView(undefined) }, [target?.userId, scope])
+  const lastNavigationRef = useRef<{ revision: number | undefined; notificationRef: string | undefined; initialScope: WorldScope }>({
+    revision: navigationRevision,
+    notificationRef,
+    initialScope,
+  })
+  useEffect(() => {
+    const prev = lastNavigationRef.current
+    if (prev.revision === navigationRevision && prev.notificationRef === notificationRef && prev.initialScope === initialScope) return
+    lastNavigationRef.current = { revision: navigationRevision, notificationRef, initialScope }
+    setPublicTab(undefined)
+    setProfileGroupView(undefined)
+    setActionMessage(undefined)
+    setNotificationFocus(undefined)
+    setNotificationPath(undefined)
+    setInteractionRecordRef(undefined)
+    setNotificationTarget(notificationRef)
+    if (!notificationRef) {
+      setScope(initialScope)
+    }
+  }, [navigationRevision, notificationRef, initialScope])
   const [views, setViews] = useState<Record<WorldScope, ArkmeWorldViewState>>({ all: loadingState(), mine: loadingState() })
   const [loaded, setLoaded] = useState<Record<WorldScope, boolean>>({ all: false, mine: false })
   const [composerOpen, setComposerOpen] = useState(false)
@@ -2233,7 +2323,7 @@ export function ArkmeWorldSurface({ notificationRef, target, initialScope = 'all
   }, [worldAccountKey])
   const [actionMessage, setActionMessage] = useState<string>()
   const [targetView, setTargetView] = useState<ArkmeWorldViewState>(() => loadingState())
-  const loadControllers = useRef<Partial<Record<WorldScope | 'target', AbortController>>>({})
+  const loadControllers = useRef<Partial<Record<WorldScope | 'target' | 'notification', AbortController>>>({})
   const pendingAuthorLabels = useRef(new Map<string, { owner: string; refs: Set<string> }>())
   const [authorLabelsRevision, bumpAuthorLabelsRevision] = useState(0)
   const audioRef = useRef<HTMLAudioElement>()
@@ -2241,7 +2331,7 @@ export function ArkmeWorldSurface({ notificationRef, target, initialScope = 'all
   const voiceprintAudioRefsRef = useRef(new Set<HTMLAudioElement>())
   const voiceprintAudioUrlsRef = useRef(new Map<HTMLAudioElement, string>())
   const voiceprintTokenRef = useRef(0)
-  const state = target === undefined ? views[scope] : targetView
+  const state = target !== undefined ? targetView : notificationTarget ? notificationView : views[scope]
 
   const applyViewerAuthorLabels = useCallback((labels: readonly ArkmeWorldAuthorLabel[]) => {
     const labelsByRef = new Map(labels.map(label => [label.authorRef, label.authorName]))
@@ -2254,6 +2344,7 @@ export function ArkmeWorldSurface({ notificationRef, target, initialScope = 'all
       return all === current.all && mine === current.mine ? current : { all, mine }
     })
     setTargetView(update)
+    setNotificationView(update)
     setAuthorCardItem(current => {
       if (current?.authorRef === undefined) return current
       const authorName = labelsByRef.get(current.authorRef)
@@ -2471,25 +2562,39 @@ export function ArkmeWorldSurface({ notificationRef, target, initialScope = 'all
 
   const loadNotification = useCallback(() => {
     if (!notificationTarget) return
-    loadControllers.current.all?.abort()
+    loadControllers.current.notification?.abort()
     const controller = new AbortController()
-    loadControllers.current.all = controller
-    setViews(current => ({ ...current, all: loadingState() }))
+    loadControllers.current.notification = controller
+    setNotificationView(loadingState())
+    setNotificationFocus(undefined)
+    setNotificationPath(undefined)
     void callArkme<ArkmeWorldNotificationTarget>('world.notification-target', { interactionRef: notificationTarget }, controller.signal).then(value => {
       if (controller.signal.aborted) return
       const [hydratedRoot = value.root] = hydrateExternalIndexItems([value.root])
+      const validatedPath = (() => {
+        const seen = new Set<string>([hydratedRoot.recordRef])
+        let expectedParent = hydratedRoot.recordRef
+        for (const entry of value.path) {
+          if (entry.parentRef !== expectedParent || seen.has(entry.interactionRef)) return [] as ArkmeWorldInteractionItem[]
+          seen.add(entry.interactionRef)
+          expectedParent = entry.interactionRef
+        }
+        return [...value.path]
+      })()
       setViews(current => ({
-        ...current,
+        all: applyKnownExternalIndexPolicies(current.all),
         mine: applyKnownExternalIndexPolicies(current.mine),
-        all: { status: 'success', items: [hydratedRoot], hasMore: false },
       }))
       setTargetView(applyKnownExternalIndexPolicies)
-      setLoaded(current => ({ ...current, all: true }))
-      setNotificationFocus(value.path.at(-1)?.interactionRef)
+      setNotificationPath(validatedPath)
+      setNotificationFocus(validatedPath.at(-1)?.interactionRef)
       setInteractionRecordRef(hydratedRoot.recordRef)
+      setNotificationView({ status: 'success', items: [hydratedRoot], hasMore: false })
       queueAuthorLabels('notification', notificationTarget, [hydratedRoot], true)
     }).catch(error => {
-      if (!controller.signal.aborted) setViews(current => ({ ...current, all: { status: 'error', items: [], message: messageOf(error, tr('这条世界动态或评论已不可查看')) } }))
+      if (!controller.signal.aborted) setNotificationView({ status: 'error', items: [], message: messageOf(error, tr('这条世界动态或评论已不可查看')) })
+    }).finally(() => {
+      if (loadControllers.current.notification === controller) delete loadControllers.current.notification
     })
     return () => controller.abort()
   }, [applyKnownExternalIndexPolicies, hydrateExternalIndexItems, notificationTarget, queueAuthorLabels])
@@ -2562,8 +2667,8 @@ export function ArkmeWorldSurface({ notificationRef, target, initialScope = 'all
     else loadUser(target, 0, true)
   }
   const selectScope = (next: WorldScope) => {
-    if (notificationTarget) { loadControllers.current.all?.abort(); setLoaded(current => ({ ...current, all: false })) }
-    setPublicTab(undefined); setProfileGroupView(undefined); setNotificationTarget(undefined); setActionMessage(undefined); setInteractionRecordRef(undefined); setScope(next)
+    if (notificationTarget) { loadControllers.current.notification?.abort() }
+    setPublicTab(undefined); setProfileGroupView(undefined); setNotificationTarget(undefined); setNotificationFocus(undefined); setNotificationPath(undefined); setActionMessage(undefined); setInteractionRecordRef(undefined); setScope(next)
   }
   const selectDirectory = (tab: PublicSocialTab) => {
     if (publicTab === tab) return
@@ -2582,6 +2687,7 @@ export function ArkmeWorldSurface({ notificationRef, target, initialScope = 'all
     )
     setViews(current => ({ all: update(current.all), mine: update(current.mine) }))
     setTargetView(update)
+    setNotificationView(update)
   }
   const openPrivateChatForAuthor = async (item: ArkmeWorldFeedItem) => {
     if (item.authorRef === undefined || authorCardBusy) return
@@ -2755,6 +2861,7 @@ export function ArkmeWorldSurface({ notificationRef, target, initialScope = 'all
       )
       setViews(current => ({ all: applyPolicy(current.all), mine: applyPolicy(current.mine) }))
       setTargetView(applyPolicy)
+      setNotificationView(applyPolicy)
       setActionMessage(result.policy === 'deny'
         ? tr('已设为仅站内可见（不参与外部搜索）')
         : result.allow_external_index
@@ -2782,7 +2889,7 @@ export function ArkmeWorldSurface({ notificationRef, target, initialScope = 'all
   }
 
   const profileUserId = target?.userId ?? (scope === 'mine' ? currentUserId : undefined)
-  return <WorldNotificationFocus.Provider value={notificationTarget ? notificationFocus : undefined}><main style={styles.root} data-arkme-owned="world-surface" aria-label={tr("世界")}>
+  return <WorldNotificationFocus.Provider value={notificationTarget ? notificationFocus : undefined}><WorldNotificationSeedPath.Provider value={notificationTarget ? notificationPath : undefined}><main style={styles.root} data-arkme-owned="world-surface" aria-label={tr("世界")}>
     {accountScope && profileGroupView ? <PublicSocialDirectory
       key={`${accountScope}:${profileUserId}:groups`}
       accountScope={accountScope} currentUserId={currentUserId} mode="groups"
@@ -2832,5 +2939,5 @@ export function ArkmeWorldSurface({ notificationRef, target, initialScope = 'all
       onClose={() => { if (!authorCardBusy) setAuthorCardItem(undefined) }}
       onSend={() => { void openPrivateChatForAuthor(authorCardItem) }}
     />}
-  </main></WorldNotificationFocus.Provider>
+  </main></WorldNotificationSeedPath.Provider></WorldNotificationFocus.Provider>
 }

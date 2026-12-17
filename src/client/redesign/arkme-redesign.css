@@ -2004,10 +2004,13 @@ body[data-ds-dark-theme] .arkme-contact-directory-surface { background: var(--ds
 .arkme-contact-directory-row.is-static { cursor: default; }
 .arkme-contact-directory-row.is-selected { background: var(--dsw-alias-interactive-bg-active, #eef0f4); }
 .arkme-contact-directory-row:not(.is-static):hover { background: var(--dsw-alias-interactive-bg-hover, #f6f6f7); }
+.arkme-contact-directory-avatar-wrap { position: relative; width: 38px; height: 38px; flex: none; display: inline-flex; align-items: center; justify-content: center; }
 .arkme-contact-directory-avatar { width: 38px; height: 38px; flex: none; display: grid; place-items: center; overflow: hidden; border-radius: 50%; }
 .arkme-contact-directory-row-copy { min-width: 0; flex: 1; display: grid; align-content: center; overflow: hidden; }
 .arkme-contact-directory-row-copy strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; line-height: 18px; font-weight: 600; }
 .arkme-contact-directory-row-copy small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dsw-alias-label-secondary, #68707c); font-size: 11px; line-height: 16px; }
+.arkme-contact-directory-presence { flex: none; margin-left: auto; padding-left: 6px; color: var(--dsw-alias-label-tertiary, var(--arkme-muted)); font-size: 11px; line-height: 16px; white-space: nowrap; }
+.arkme-contact-directory-presence.is-online { color: #22c55e; font-weight: 500; }
 .arkme-contact-directory-letter { padding: 8px 10px 2px; color: var(--dsw-alias-label-tertiary, var(--arkme-muted)); font-size: 11px; line-height: 16px; font-weight: 600; }
 .arkme-contact-directory-alphabetical, .arkme-contact-directory-letter-group { min-width: 0; }
 .arkme-contact-directory-status, .arkme-contact-directory-warning { margin: 3px 8px; padding: 7px 9px; color: var(--dsw-alias-label-secondary, var(--arkme-muted)); font-size: 11px; line-height: 16px; overflow-wrap: anywhere; }
@@ -2022,7 +2025,7 @@ body[data-ds-dark-theme] .arkme-contact-directory-surface { background: var(--ds
 .arkme-contact-profile { width: min(100%, 600px); min-width: 0; margin: 0 auto; }
 .arkme-contact-profile-main { display: grid; grid-template-columns: 72px minmax(0, 1fr); align-items: start; gap: 24px; padding-bottom: 30px; }
 /* Harness applies superellipse corners globally; avatar silhouettes stay circular. */
-[data-arkme-avatar], [data-arkme-avatar] *, .arkme-contact-profile-avatar { corner-shape: round; }
+[data-arkme-avatar], [data-arkme-avatar] *, .arkme-contact-profile-avatar, .arkme-presence-dot { corner-shape: round; }
 /* Follow rendered feedback, including async refresh and permission removal, without duplicating its state. */
 [data-world-record-ref]:not(:has(> footer [data-arkme-message-reactions], > [data-world-team-comments] [data-world-comment-level])) > [data-world-feedback-heading] { display: none; }
 .arkme-contact-profile-avatar { width: 72px; height: 72px; display: grid; place-items: center; overflow: hidden; border-radius: 50%; }

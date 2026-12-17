@@ -1,17 +1,19 @@
+// PARITY_SPEC: docs/feature-parity/desktop-proxy-im-latency.md (跨端对齐必读：高延迟/全局代理下的传输连接复用、SSE续传与未读即时消除约定)
 import { setTimeout as delay } from 'node:timers/promises'
 import { retainNewerArkmeChatActivity, stripUnverifiedClearedChatPreview } from '../chat-activity-preview.js'
 import { projectArkmeConversationAttention } from '../conversation-attention.js'
-import type { ArkmeBotSummary, ArkmeChatClientEvent, ArkmeConversationDirectoryVisibilityItem, ArkmeSourceItem, ArkmeSourceList, ArkmeTimelinePage } from '../types.js'
+import type { ArkmeBotSummary, ArkmeChatClientEvent, ArkmeConversationDirectoryVisibilityItem, ArkmeSourceItem, ArkmeSourceList, ArkmeSourceReadResult, ArkmeTimelinePage } from '../types.js'
 import { projectArkmeChatAttentionFromMuted } from '../chat-attention.js'
 import { retainNewerArkmeChatPolicy, stripPrivacyLockedChatPreview } from '../chat-policy-projection.js'
 import { ARKME_PROTECTED_MESSAGE_PREVIEW, resolveChatBundlePrivacyLocked } from '../message-preview.js'
-import type { ChatSyncUnreadPreview } from '../chat-message-sync.js'
+import type { ChatSyncDirectoryAccess, ChatSyncUnreadPreview } from '../chat-message-sync.js'
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
-import { arkmeTimelineConversationPreview, projectChatBundlePreview, type SourceService } from './source-service.js'
+import { arkmeTimelineConversationPreview, chatUnreadMentionState, chatUnreadMentionKind, projectChatBundlePreview, type SourceService } from './source-service.js'
 import type { ConversationDirectoryVisibilityService } from './conversation-directory-visibility-service.js'
 import { ArkmePluginError, objectValue, type ServiceRuntime } from './service.js'
 import type { ArkmeChatPolicyUpdatedHint, ArkmeConversationListPreferenceUpdatedHint } from '../chat-realtime.js'
 import { conversationListPreferenceRefKey } from './conversation-list-preference-service.js'
+import { mergeArkmeSourcePresence, stripArkmeSourceTransientPresence } from '../presence.js'
 
 type DirectoryHint = ArkmeChatPolicyUpdatedHint | ArkmeConversationListPreferenceUpdatedHint
 type PendingDirectoryChange = { entityKind: 1 | 2; entityUid: string; revision: number; policyUpdatedAtMillis: number }
@@ -21,7 +23,9 @@ const ABSENT_DETAIL_CONCURRENCY = 4
 const MAX_REFRESH_RETRIES = 5
 const MAX_PAGE_RATE_LIMIT_RETRIES = 2
 const MAX_PAGE_RATE_LIMIT_DELAY_MS = 30_000
-const PAGE_SIZE = 20
+const PAGE_SIZE = 50
+const EAGER_AVATAR_HYDRATION_LIMIT = 50
+const AVATAR_WARM_CONCURRENCY = 4
 const MAX_ROWS = 20_000
 const keyOf = (source: ArkmeSourceItem) => source.sourceKey ?? source.sourceRef
 const isDirectChat = (item: ArkmeSourceItem): boolean =>
@@ -130,6 +134,14 @@ function extractBundleSequence(bundle: Record<string, unknown>): number | undefi
   return undefined
 }
 
+function snapshotMention(current: ArkmeSourceItem, unread: Record<string, unknown>, count: number) {
+  if (current.kind !== 'group_chat') return {}
+  const hasUnreadMention = count > 0 && chatUnreadMentionState(unread)
+  return hasUnreadMention === undefined ? {} : {
+    hasUnreadMention, unreadMentionKind: hasUnreadMention ? chatUnreadMentionKind(unread) : undefined,
+  }
+}
+
 function projectAuthoritativeDisplaySnapshot(
   current: ArkmeSourceItem,
   bundle: Record<string, unknown>,
@@ -173,6 +185,7 @@ function projectAuthoritativeDisplaySnapshot(
     ...(latestSequence === undefined ? {} : { latestSequence }),
     ...(readSequence === undefined ? {} : { readSequence }),
     ...projectArkmeChatAttentionFromMuted(unreadCount, isMuted === true),
+    ...snapshotMention(current, unread, unreadCount),
     ...(isPinned === undefined ? {} : { isPinned }),
     privacyLocked: false,
     ...(updatedAt === undefined ? {} : {
@@ -275,6 +288,7 @@ export function mergeDirectorySource(previous: ArkmeSourceItem | undefined, inco
       'unreadCount',
       'badgeUnreadCount',
       'hasUnreadMention',
+      'unreadMentionKind',
     ] as const) {
       if (previous[field] !== undefined) Object.assign(merged, { [field]: previous[field] })
       else delete merged[field]
@@ -384,18 +398,34 @@ export function mergeDirectorySource(previous: ArkmeSourceItem | undefined, inco
   // Message sequence and read cursor are separate server facts; restored relations can
   // change unread counts without changing the last message sequence.
   const readSequence = Math.max(previous.readSequence ?? 0, incoming.readSequence ?? 0)
+  if (!stale && incoming.hasUnreadMention !== undefined) merged.unreadMentionKind = incoming.unreadMentionKind
   if (readSequence > 0) {
     merged.readSequence = readSequence
     if ((merged.latestSequence ?? 0) <= readSequence) merged.unreadCount = 0
     else if ((incoming.readSequence ?? 0) < (previous.readSequence ?? 0)
-      && (incoming.latestSequence ?? 0) <= (previous.latestSequence ?? 0)) merged.unreadCount = previous.unreadCount
+      && (incoming.latestSequence ?? 0) <= (previous.latestSequence ?? 0)) {
+      merged.unreadCount = previous.unreadCount
+      if (previous.hasUnreadMention === undefined) delete merged.hasUnreadMention
+      else merged.hasUnreadMention = previous.hasUnreadMention
+      merged.unreadMentionKind = previous.unreadMentionKind
+    }
   }
   Object.assign(merged, projectArkmeChatAttentionFromMuted(merged.unreadCount, merged.isMuted === true))
   if (merged.unreadCount === 0) merged.hasUnreadMention = false
+  if (!merged.hasUnreadMention) delete merged.unreadMentionKind
   // A sparse realtime source carries no authoritative avatar deletion.
   if (!incoming.avatarRef && previous.avatarRef !== undefined) merged.avatarRef = previous.avatarRef
   if (!incoming.avatarRefs?.length && previous.avatarRefs !== undefined) merged.avatarRefs = previous.avatarRefs
   if (!incoming.groupAvatar?.slots.length && previous.groupAvatar !== undefined) merged.groupAvatar = previous.groupAvatar
+  const mergedPresence = mergeArkmeSourcePresence(previous, incoming)
+  if (mergedPresence.counterpartPresence === undefined) {
+    delete merged.counterpartPresence
+    delete merged.presenceObservedAtMillis
+  } else {
+    merged.counterpartPresence = mergedPresence.counterpartPresence
+    if (mergedPresence.presenceObservedAtMillis === undefined) delete merged.presenceObservedAtMillis
+    else merged.presenceObservedAtMillis = mergedPresence.presenceObservedAtMillis
+  }
   const policyProjected = retainNewerArkmeChatPolicy(previous, merged)
   if (authoritativePreviewReplacement) {
     return policyProjected.privacyLocked === true
@@ -405,13 +435,13 @@ export function mergeDirectorySource(previous: ArkmeSourceItem | undefined, inco
   return retainNewerArkmeChatActivity(previous, policyProjected)
 }
 
-function projectReadAck(source: ArkmeSourceItem, ack: { effectiveReadSequence: number; unreadCount: number; latestSequence?: number }): ArkmeSourceItem {
+function projectReadAck(source: ArkmeSourceItem, ack: Omit<ArkmeSourceReadResult, 'sourceRef'>): ArkmeSourceItem {
   if ((source.readSequence ?? 0) > ack.effectiveReadSequence) return source
   const latestSequence = Math.max(ack.effectiveReadSequence, ack.latestSequence ?? 0)
   return { ...source, readSequence: Math.max(source.readSequence ?? 0, ack.effectiveReadSequence),
     ...((source.latestSequence ?? 0) <= latestSequence ? {
       ...(ack.latestSequence === undefined ? {} : { latestSequence }), unreadCount: ack.unreadCount,
-      badgeUnreadCount: source.isMuted ? 0 : ack.unreadCount, ...(ack.unreadCount === 0 ? { hasUnreadMention: false } : {}),
+      badgeUnreadCount: source.isMuted ? 0 : ack.unreadCount, ...(ack.unreadCount === 0 ? { hasUnreadMention: false, unreadMentionKind: undefined } : ack.mention),
     } : {}) }
 }
 
@@ -426,9 +456,10 @@ export class ConversationDirectoryService {
   private cachedAtMillis = 0
   private sourceRemovals = new Map<string, number>()
   private restrictedSources = new Set<string>()
+  private pendingRecheckSources = new Set<string>()
   private readonly pendingAccessVersions = new Map<string, number>()
   private cachedDirectoryRestored = false
-  private pendingReadAcks = new Map<string, { effectiveReadSequence: number; unreadCount: number; latestSequence?: number }>()
+  private pendingReadAcks = new Map<string, Omit<ArkmeSourceReadResult, 'sourceRef'>>()
   private visibilityMutations = new Map<string, number>()
   private sources = new Map<string, ArkmeSourceItem>()
   private mutations = new Map<string, number>()
@@ -475,6 +506,7 @@ export class ConversationDirectoryService {
     private readonly restoreBots: (items: ArkmeBotSummary[], userId: number) => Promise<ArkmeBotSummary[]> = async items => items,
     private readonly readLocalTimeline?: (sourceRef: string, signal: AbortSignal) => Promise<ArkmeTimelinePage>,
     private readonly readRestrictedSources?: (userId: number, sourceKeys: readonly string[]) => Promise<string[]>,
+    private readonly readDirectoryAccess?: (userId: number, sourceKeys: readonly string[]) => Promise<ChatSyncDirectoryAccess>,
   ) {}
 
   dispose(): void { this.disposed = true; this.reset() }
@@ -489,7 +521,7 @@ export class ConversationDirectoryService {
     this.authoritativePreviewRevision = 0
     this.userId = undefined
     this.cachedDirectoryRestored = false
-    this.restrictedSources.clear(); this.sourceRemovals.clear(); this.pendingReadAcks.clear(); this.sources.clear(); this.mutations.clear(); this.nameMutations.clear(); this.visibility.clear(); this.visibilityMutations.clear(); this.avatars.clear()
+    this.restrictedSources.clear(); this.pendingRecheckSources.clear(); this.sourceRemovals.clear(); this.pendingReadAcks.clear(); this.sources.clear(); this.mutations.clear(); this.nameMutations.clear(); this.visibility.clear(); this.visibilityMutations.clear(); this.avatars.clear()
     this.bots = []; this.cachedBotKeys.clear(); this.botPinnedKeys.clear(); this.deletedBotRefs.clear(); this.special = {}; this.restore = undefined; this.scan = undefined; this.firstPage = undefined; this.rawBaseline = undefined; this.avatarWork = undefined
     this.phase = 'cached'; this.error = undefined; this.lastPublished = ''; this.cachedAtMillis = 0; this.rescanRequested = false; this.rawBaselineComplete = false; this.rawBaselineSettled = false
   }
@@ -509,12 +541,17 @@ export class ConversationDirectoryService {
         // The timeline database commits membership changes before the asynchronous directory cache can flush.
         // Check all cached chats in one worker read, including after an interrupted or failed directory write.
         let visible = cached.items
-        if (this.readRestrictedSources) {
+        if (this.readDirectoryAccess || this.readRestrictedSources) {
           const keys = [...new Set([...visible.filter(isDirectChat).map(keyOf), ...(cached.projection?.removedSourceKeys ?? [])])]
           try {
-            const restricted = keys.length ? await this.readRestrictedSources(userId, keys) : []
+            const access = keys.length
+              ? this.readDirectoryAccess
+                ? await this.readDirectoryAccess(userId, keys)
+                : { restricted: await this.readRestrictedSources!(userId, keys), pendingRecheck: [] }
+              : { restricted: [], pendingRecheck: [] }
             if (generation !== this.generation) return
-            this.restrictedSources = new Set(restricted)
+            this.restrictedSources = new Set(access.restricted)
+            this.pendingRecheckSources = new Set(access.pendingRecheck)
             visible = visible.filter(item => !this.restrictedSources.has(keyOf(item)))
           } catch {
             // Unverified disk previews are withheld. Fresh authorized directory reads remain available.
@@ -522,11 +559,15 @@ export class ConversationDirectoryService {
           }
         }
         const items = await this.recoverLocalPreviews(
-          visible.map(item => item.privacyLocked === true
-            ? stripPrivacyLockedChatPreview(item)
-            : item.previewClearedUnverified === true
-              ? stripUnverifiedClearedChatPreview(item)
-              : item),
+          visible.map(rawItem => {
+            const item = stripArkmeSourceTransientPresence(rawItem)
+            if (this.pendingRecheckSources.has(keyOf(item))) return stripUnverifiedClearedChatPreview(item)
+            return item.privacyLocked === true
+              ? stripPrivacyLockedChatPreview(item)
+              : item.previewClearedUnverified === true
+                ? stripUnverifiedClearedChatPreview(item)
+                : item
+          }),
           this.controller.signal,
         )
         if (generation !== this.generation) return
@@ -705,6 +746,7 @@ export class ConversationDirectoryService {
       let first = true
       let visibilityFailed = false
       let absentVerificationFailed = false
+      let eagerAvatarsQueued = 0
       do {
         stage = 'source-page'
         signal.throwIfAborted()
@@ -775,7 +817,13 @@ export class ConversationDirectoryService {
         this.phase = 'syncing'
         this.apply(pageItems, visibility.items, atRevision, false, itemRevisions)
         if (first) { first = false; ready() }
-        for (const item of pageItems) if (this.sources.has(keyOf(item))) this.avatars.set(keyOf(item), item)
+        for (const item of pageItems) {
+          if (eagerAvatarsQueued >= EAGER_AVATAR_HYDRATION_LIMIT) break
+          if (this.sources.has(keyOf(item))) {
+            this.avatars.set(keyOf(item), item)
+            eagerAvatarsQueued += 1
+          }
+        }
         this.startAvatars(generation)
         if (!page.hasMore) break
         cursor = page.nextCursor!; visited.add(cursor)
@@ -803,10 +851,7 @@ export class ConversationDirectoryService {
       const previousAvatarWork = this.avatarWork
       const avatarWork = (async () => {
         await previousAvatarWork
-        for (const ref of refs) {
-          signal.throwIfAborted()
-          await this.warmAvatar(ref, signal).catch(() => undefined)
-        }
+        await this.warmAvatarsBounded(refs, signal)
       })().catch(() => undefined).finally(() => {
         if (this.avatarWork !== avatarWork) return
         this.avatarWork = undefined
@@ -846,7 +891,8 @@ export class ConversationDirectoryService {
       const previous = this.sources.get(key)
       const ack = this.pendingReadAcks.get(key) ?? this.pendingReadAcks.get(item.sourceRef)
       const incoming = ack === undefined ? item : projectReadAck(item, ack)
-      const merged = mergeDirectorySource(previous, incoming, (this.mutations.get(key) ?? 0) > effectiveRevision, (this.nameMutations.get(key) ?? 0) > effectiveRevision)
+      const rawMerged = mergeDirectorySource(previous, incoming, (this.mutations.get(key) ?? 0) > effectiveRevision, (this.nameMutations.get(key) ?? 0) > effectiveRevision)
+      const merged = this.pendingRecheckSources.has(key) ? stripUnverifiedPreviewFields(rawMerged) : rawMerged
       if (authoritativeAvatars) {
         merged.avatarRef = item.avatarRef ?? ''
         merged.avatarRefs = item.avatarRefs ?? []
@@ -929,8 +975,8 @@ export class ConversationDirectoryService {
       return false
     }
     const queued = this.diskPending.get(userId)
-    const rows = new Map((queued?.items ?? []).map(item => [keyOf(item), item]))
-    for (const item of page.items) rows.set(keyOf(item), item)
+    const rows = new Map((queued?.items ?? []).map(item => [keyOf(item), stripArkmeSourceTransientPresence(item)]))
+    for (const item of page.items) rows.set(keyOf(item), stripArkmeSourceTransientPresence(item))
     for (const key of this.sourceRemovals.keys()) rows.delete(key)
     const hidden = new Map((queued?.projection?.visibility ?? []).map(item => [`${item.entryKind}:${item.entryRef}`, item]))
     for (const item of page.projection!.visibility) hidden.set(`${item.entryKind}:${item.entryRef}`, item)
@@ -970,10 +1016,7 @@ export class ConversationDirectoryService {
           return updated
         }), [], this.revision, true)
         const refs = new Set(hydrated.flatMap(item => [item.avatarRef, ...(item.avatarRefs ?? [])]).filter((ref): ref is string => ref !== undefined && ref.trim() !== ''))
-        for (const ref of refs) {
-          signal.throwIfAborted()
-          await this.warmAvatar(ref, signal).catch(() => undefined)
-        }
+        await this.warmAvatarsBounded(refs, signal)
         if (refs.size > 0 && generation === this.generation) {
           this.revision++
           const page = this.snapshot([], [])
@@ -983,6 +1026,20 @@ export class ConversationDirectoryService {
     })().catch(() => { /* Decorations keep their last good snapshot and retry on the next directory sync. */ })
       .finally(() => { if (this.avatarWork === pending) this.avatarWork = undefined })
     this.avatarWork = pending
+  }
+
+  private async warmAvatarsBounded(refs: ReadonlySet<string>, signal: AbortSignal): Promise<void> {
+    if (refs.size === 0) return
+    const list = [...refs]
+    let nextIndex = 0
+    const workerCount = Math.min(AVATAR_WARM_CONCURRENCY, list.length)
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+      while (nextIndex < list.length) {
+        signal.throwIfAborted()
+        const ref = list[nextIndex++]!
+        await this.warmAvatar(ref, signal).catch(() => undefined)
+      }
+    }))
   }
 
   async rememberBots(items: ArkmeBotSummary[], expectedUserId: number): Promise<void> {
@@ -1296,7 +1353,7 @@ export class ConversationDirectoryService {
               session,
               strippedBase,
               [],
-              { previewSnapshot: true },
+              { previewSnapshot: true, presenceAuthoritative: true },
             )
             : projectAuthoritativeDetailSnapshot(strippedBase, normalizedDetail, userId)
           if (generation !== this.generation) return
@@ -1728,6 +1785,7 @@ export class ConversationDirectoryService {
         latestSequence: latest,
         readSequence: read,
         ...projectArkmeChatAttentionFromMuted(count, current.isMuted === true),
+        ...snapshotMention(current, unread, count),
       }
       rows.push(effectivePrivacyLocked === true ? stripPrivacyLockedChatPreview(nextRow) : nextRow)
     }
@@ -1750,18 +1808,30 @@ export class ConversationDirectoryService {
       await this.activate()
       if (session.userId !== this.userId || this.disposed) return
       let removed = false
+      const redactedRows: ArkmeSourceItem[] = []
       let rejoined = false
       for (const { sourceKey, reset } of resets) {
         if (this.pendingAccessVersions.get(keyOfChange(sourceKey)) !== event.revision) continue
         if (reset === 'restricted') {
+          this.pendingRecheckSources.delete(sourceKey)
           this.restrictedSources.add(sourceKey)
           if (!this.sourceRemovals.has(sourceKey)) {
             this.removeSource(sourceKey, this.sources.get(sourceKey)?.sourceRef)
             removed = true
           }
-        } else if (reset === 'accessible' && (this.restrictedSources.delete(sourceKey) || this.sourceRemovals.has(sourceKey))) rejoined = true
+        } else if (reset === 'recheck') {
+          this.pendingRecheckSources.add(sourceKey)
+          const existing = this.sources.get(sourceKey)
+          if (existing) {
+            const stripped = stripUnverifiedPreviewFields(existing)
+            if (JSON.stringify(existing) !== JSON.stringify(stripped)) {
+              this.sources.set(sourceKey, stripped)
+              redactedRows.push(stripped)
+            }
+          }
+        } else if (reset === 'accessible' && (this.restrictedSources.delete(sourceKey) || this.pendingRecheckSources.delete(sourceKey) || this.sourceRemovals.has(sourceKey))) rejoined = true
       }
-      if (removed) this.publish([])
+      if (removed || redactedRows.length) this.publish(redactedRows)
       if (rejoined) {
         if (this.scan) this.rescanRequested = true
         else this.startScan()

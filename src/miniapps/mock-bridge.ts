@@ -19,7 +19,7 @@ export interface MockMiniAppBridgeOptions {
   extensionId?: string
   appVersion?: string
   scenario?: MockMiniAppScenario
-  grantedPermissions?: Array<{ scope: MiniAppPermissionScope; range?: MiniAppPermissionRange }>
+  grantedPermissions?: Array<{ scope: MiniAppPermissionScope; range?: MiniAppPermissionRange; allowed_team_ids?: number[] }>
   declaredPermissions?: MiniAppPermissionScope[]
   storedSchemaVersion?: number
   targetSchemaVersion?: number
@@ -100,6 +100,7 @@ export class MockMiniAppBridge {
   private readonly appVersion: string
   private readonly scenario: MockMiniAppScenario
   private readonly granted: Map<MiniAppPermissionScope, MiniAppPermissionRange | undefined>
+  private readonly grantedTeamIds: Map<MiniAppPermissionScope, number[]>
   private readonly declared: Set<MiniAppPermissionScope>
   private readonly confirmAction: (action: 'delete' | 'batch_update', summary: { count: number; titles: string[] }) => boolean
   private readonly confirmNotificationPermission: (reason: string) => boolean
@@ -107,6 +108,7 @@ export class MockMiniAppBridge {
 
   private arrangements: Map<string, MiniAppArrangementItem>
   private liveStorage = new Map<string, string>()
+  private teamCollections = new Map<number, { docs: Map<string, Record<string, unknown>>; seq: number }>()
   private notificationRules = new Map<string, MiniAppNotificationRule>()
   private notifications: MiniAppNotificationRecord[] = []
   private notificationPromptDismissedInSession = false
@@ -133,7 +135,7 @@ export class MockMiniAppBridge {
     this.confirmAction = options.confirmAction ?? (() => this.scenario !== 'fault_inject')
     this.confirmNotificationPermission = options.confirmNotificationPermission ?? (() => this.scenario !== 'fault_inject')
 
-    const defaultGrants: Array<{ scope: MiniAppPermissionScope; range?: MiniAppPermissionRange }> =
+    const defaultGrants: Array<{ scope: MiniAppPermissionScope; range?: MiniAppPermissionRange; allowed_team_ids?: number[] }> =
       options.grantedPermissions ??
       (this.scenario === 'fault_inject'
         ? [
@@ -149,6 +151,11 @@ export class MockMiniAppBridge {
           ])
 
     this.granted = new Map(defaultGrants.map((g) => [g.scope, g.range]))
+    this.grantedTeamIds = new Map(
+      defaultGrants
+        .filter((g) => g.range === 'selected_teams' && Array.isArray(g.allowed_team_ids) && g.allowed_team_ids.length > 0)
+        .map((g) => [g.scope, [...g.allowed_team_ids!]]),
+    )
     this.declared = new Set<MiniAppPermissionScope>([
       ...this.granted.keys(),
       ...(options.declaredPermissions ?? []),
@@ -304,9 +311,19 @@ export class MockMiniAppBridge {
       // Strictly zero custom payload: always shares fixed card only.
       return this.ok(id, method, { shared: true, extension_id: this.extensionId, card: `#miniapp:${this.extensionId}` })
     }
+    if (method === 'mp.ui.openTaskForm') {
+      const code = typeof params.code === 'string' ? params.code : ''
+      if (!/^[A-Za-z0-9_-]{4,64}$/.test(code)) {
+        return this.err(id, method, 'invalid_request', '表单 code 格式无效（仅允许 4..64 位字母、数字、下划线或连字符）')
+      }
+      return this.ok(id, method, { opened: true, code, url: `https://app.jotmo.cc/f/${code}` })
+    }
 
     if (method.startsWith('mp.storage.')) {
       return this.handleStorage(id, method, params)
+    }
+    if (method.startsWith('mp.teamCollection.')) {
+      return this.handleTeamCollection(id, method, params)
     }
     if (method.startsWith('mp.data.arrangement.')) {
       return this.handleArrangement(id, method, params)
@@ -316,6 +333,9 @@ export class MockMiniAppBridge {
     }
     if (method.startsWith('mp.data.teamAgent.')) {
       return this.handleTeamAgent(id, method, params)
+    }
+    if (method.startsWith('mp.data.teamIntake.')) {
+      return this.handleTeamIntake(id, method, params)
     }
     if (method.startsWith('mp.notification.')) {
       return this.handleNotification(id, method, params)
@@ -343,7 +363,11 @@ export class MockMiniAppBridge {
       app_version: this.appVersion,
       theme: DEFAULT_THEME,
       storage_migration: migration,
-      granted_permissions: [...this.granted.entries()].map(([scope, range]) => ({ scope, ...(range ? { range } : {}) })),
+      granted_permissions: [...this.granted.entries()].map(([scope, range]) => ({
+        scope,
+        ...(range ? { range } : {}),
+        ...(range === 'selected_teams' && this.grantedTeamIds.has(scope) ? { allowed_team_ids: [...this.grantedTeamIds.get(scope)!] } : {}),
+      })),
     }
   }
 
@@ -750,8 +774,10 @@ export class MockMiniAppBridge {
       return this.err(id, method, 'method_not_found', `Unknown teamAgent method: ${method}`)
     }
     const range = this.granted.get(requiredScope)
-    if (!this.granted.has(requiredScope) || range !== 'all') {
-      return this.err(id, method, 'permission_denied', `Missing ${requiredScope} (range=all)`)
+    const allowedTeamIds = this.grantedTeamIds.get(requiredScope)
+    const validTeamRange = range === 'all' || (range === 'selected_teams' && Array.isArray(allowedTeamIds) && allowedTeamIds.length > 0)
+    if (!this.granted.has(requiredScope) || !validTeamRange) {
+      return this.err(id, method, 'permission_denied', `Missing ${requiredScope} (range=selected_teams|all)`)
     }
     const action = typeof params.action === 'string' ? params.action.trim() : ''
     if (!action) {
@@ -766,6 +792,20 @@ export class MockMiniAppBridge {
         return this.err(id, method, 'invalid_request', `${method} 的 payload 必须为普通 JSON 对象`)
       }
     }
+    if (range === 'selected_teams') {
+      if (action === 'invites/accept') {
+        return this.err(id, method, 'permission_denied', '指定团队授权模式下不支持 invites/accept')
+      }
+      if (action !== 'teams/list') {
+        const payloadObj = params.payload as Record<string, unknown> | undefined
+        const teamId = typeof payloadObj?.team_id === 'number' && Number.isSafeInteger(payloadObj.team_id) && payloadObj.team_id > 0
+          ? payloadObj.team_id
+          : 0
+        if (!teamId || !allowedTeamIds?.includes(teamId)) {
+          return this.err(id, method, 'permission_denied', '当前团队未在已授权团队范围内')
+        }
+      }
+    }
     if (method === 'mp.data.teamAgent.query') {
       if (action === 'teams/list') return this.ok(id, method, { teams: [], total: 0 })
       if (action === 'timeline/overview') return this.ok(id, method, { summary: {}, members: [], events: [], items: [], has_more: false })
@@ -776,6 +816,186 @@ export class MockMiniAppBridge {
       return this.ok(id, method, { ok: true, action, items: [], total: 0 })
     }
     return this.ok(id, method, { ok: true, action, updated: true })
+  }
+
+  private handleTeamIntake(id: string, method: string, params: Record<string, unknown>): MiniAppBridgeResponseEnvelope {
+    const scopeMap: Record<string, MiniAppPermissionScope> = {
+      'mp.data.teamIntake.query': 'team_intake:read',
+      'mp.data.teamIntake.mutate': 'team_intake:write',
+      'mp.data.teamIntake.manage': 'team_intake:manage',
+    }
+    const requiredScope = scopeMap[method]
+    if (!requiredScope) {
+      return this.err(id, method, 'method_not_found', `Unknown teamIntake method: ${method}`)
+    }
+    const range = this.granted.get(requiredScope)
+    const allowedTeamIds = this.grantedTeamIds.get(requiredScope)
+    const validTeamRange = range === 'all' || (range === 'selected_teams' && Array.isArray(allowedTeamIds) && allowedTeamIds.length > 0)
+    if (!this.granted.has(requiredScope) || !validTeamRange) {
+      return this.err(id, method, 'permission_denied', `Missing ${requiredScope} (range=selected_teams|all)`)
+    }
+    const readRange = this.granted.get('team_intake:read')
+    const readAllowedTeamIds = this.grantedTeamIds.get('team_intake:read')
+    if (method === 'mp.data.teamIntake.mutate' || method === 'mp.data.teamIntake.manage') {
+      const validReadRange = readRange === 'all' || (readRange === 'selected_teams' && Array.isArray(readAllowedTeamIds) && readAllowedTeamIds.length > 0)
+      if (!this.granted.has('team_intake:read') || !validReadRange) {
+        return this.err(id, method, 'permission_denied', `${requiredScope} requires team_intake:read`)
+      }
+    }
+    const action = typeof params.action === 'string' ? params.action.trim() : ''
+    if (!action) {
+      return this.err(id, method, 'invalid_request', `${method} 需要非空 action 字符串`)
+    }
+    if (params.payload !== undefined) {
+      if (params.payload === null || typeof params.payload !== 'object' || Array.isArray(params.payload)) {
+        return this.err(id, method, 'invalid_request', `${method} 的 payload 必须为普通 JSON 对象`)
+      }
+      const proto = Object.getPrototypeOf(params.payload)
+      if (proto !== Object.prototype && proto !== null) {
+        return this.err(id, method, 'invalid_request', `${method} 的 payload 必须为普通 JSON 对象`)
+      }
+    }
+    if (range === 'selected_teams' || ((method === 'mp.data.teamIntake.mutate' || method === 'mp.data.teamIntake.manage') && readRange === 'selected_teams')) {
+      if (!(method === 'mp.data.teamIntake.query' && action === 'teams/list')) {
+        const payloadObj = params.payload as Record<string, unknown> | undefined
+        const teamId = typeof payloadObj?.team_id === 'number' && Number.isSafeInteger(payloadObj.team_id) && payloadObj.team_id > 0
+          ? payloadObj.team_id
+          : 0
+        const allowedPrimary = range !== 'selected_teams' || Boolean(teamId && allowedTeamIds?.includes(teamId))
+        const allowedRead = (method === 'mp.data.teamIntake.query') || readRange !== 'selected_teams' || Boolean(teamId && readAllowedTeamIds?.includes(teamId))
+        if (!teamId || !allowedPrimary || !allowedRead) {
+          return this.err(id, method, 'permission_denied', '当前团队未在已授权团队范围内')
+        }
+      }
+    }
+    if (method === 'mp.data.teamIntake.query') {
+      if (action === 'teams/list') return this.ok(id, method, { teams: [], total: 0 })
+      return this.ok(id, method, { ok: true, action, items: [], total: 0 })
+    }
+    return this.ok(id, method, { ok: true, action, updated: true })
+  }
+
+  private handleTeamCollection(id: string, method: string, params: Record<string, unknown>): MiniAppBridgeResponseEnvelope {
+    const range = this.granted.get('storage:team')
+    const allowedTeamIds = this.grantedTeamIds.get('storage:team')
+    const validTeamRange = range === 'all' || (range === 'selected_teams' && Array.isArray(allowedTeamIds) && allowedTeamIds.length > 0)
+    if (!this.granted.has('storage:team') || !validTeamRange) {
+      return this.err(id, method, 'permission_denied', 'Missing storage:team permission')
+    }
+    const teamId = typeof params.team_id === 'number' && Number.isSafeInteger(params.team_id) && params.team_id > 0 ? params.team_id : 0
+    if (!teamId) {
+      return this.err(id, method, 'invalid_request', `${method} 需要正整数 team_id`)
+    }
+    if (range === 'selected_teams' && !allowedTeamIds?.includes(teamId)) {
+      return this.err(id, method, 'permission_denied', '当前团队未在 storage:team 已授权团队范围内')
+    }
+    let bucket = this.teamCollections.get(teamId)
+    if (!bucket) {
+      bucket = { docs: new Map(), seq: 0 }
+      this.teamCollections.set(teamId, bucket)
+    }
+    if (method === 'mp.teamCollection.upsert') {
+      const items = Array.isArray(params.items) ? params.items as Array<Record<string, unknown>> : []
+      const results: Array<Record<string, unknown>> = []
+      const now = this.now()
+      for (const item of items) {
+        const col = String(item.collection ?? '').trim()
+        const docId = String(item.doc_id ?? '').trim()
+        const key = `${col}\0${docId}`
+        const existing = bucket.docs.get(key)
+        const curVer = typeof existing?.version === 'number' ? existing.version : 0
+        bucket.seq += 1
+        const nextVer = curVer + 1
+        bucket.docs.set(key, {
+          collection: col,
+          doc_id: docId,
+          team_id: teamId,
+          version: nextVer,
+          seq: bucket.seq,
+          sort_key: typeof item.sort_key === 'string' ? item.sort_key : undefined,
+          tags: Array.isArray(item.tags) ? item.tags.map(String) : undefined,
+          payload: item.payload && typeof item.payload === 'object' ? item.payload : {},
+          permissions: { can_edit: true, can_delete: true },
+          deleted: false,
+          updated_at: now,
+        })
+        results.push({ collection: col, doc_id: docId, status: 'applied', version: nextVer, seq: bucket.seq })
+      }
+      return this.ok(id, method, {
+        team_id: teamId,
+        stored_schema_version: this.storedSchemaVersion,
+        latest_seq: bucket.seq,
+        doc_count: [...bucket.docs.values()].filter((d) => d.deleted !== true).length,
+        total_bytes: 0,
+        results,
+      })
+    }
+    if (method === 'mp.teamCollection.delete') {
+      const items = Array.isArray(params.items) ? params.items as Array<Record<string, unknown>> : []
+      const results: Array<Record<string, unknown>> = []
+      const now = this.now()
+      for (const item of items) {
+        const col = String(item.collection ?? '').trim()
+        const docId = String(item.doc_id ?? '').trim()
+        const key = `${col}\0${docId}`
+        const existing = bucket.docs.get(key)
+        if (!existing || existing.deleted === true) {
+          results.push({ collection: col, doc_id: docId, status: 'applied', version: Number(existing?.version ?? 0), seq: Number(existing?.seq ?? 0) })
+          continue
+        }
+        bucket.seq += 1
+        const nextVer = Number(existing.version ?? 0) + 1
+        bucket.docs.set(key, { ...existing, version: nextVer, seq: bucket.seq, payload: undefined, deleted: true, updated_at: now })
+        results.push({ collection: col, doc_id: docId, status: 'applied', version: nextVer, seq: bucket.seq })
+      }
+      return this.ok(id, method, {
+        team_id: teamId,
+        stored_schema_version: this.storedSchemaVersion,
+        latest_seq: bucket.seq,
+        doc_count: [...bucket.docs.values()].filter((d) => d.deleted !== true).length,
+        total_bytes: 0,
+        results,
+      })
+    }
+    if (method === 'mp.teamCollection.query') {
+      const col = String(params.collection ?? '').trim()
+      const items = [...bucket.docs.values()].filter((d) => d.collection === col && d.deleted !== true)
+      return this.ok(id, method, {
+        team_id: teamId,
+        stored_schema_version: this.storedSchemaVersion,
+        latest_seq: bucket.seq,
+        items,
+        has_more: false,
+      })
+    }
+    if (method === 'mp.teamCollection.sync') {
+      const col = typeof params.collection === 'string' ? params.collection.trim() : ''
+      const sinceSeq = typeof params.since_seq === 'number' && Number.isFinite(params.since_seq)
+        ? Math.max(0, Math.trunc(params.since_seq))
+        : 0
+      if (sinceSeq > bucket.seq) {
+        return this.ok(id, method, {
+          team_id: teamId,
+          stored_schema_version: this.storedSchemaVersion,
+          latest_seq: bucket.seq,
+          min_available_seq: 1,
+          items: [],
+          has_more: false,
+          full_resync_required: true,
+        })
+      }
+      const items = [...bucket.docs.values()].filter((d) => (!col || d.collection === col) && Number(d.seq ?? 0) > sinceSeq)
+      return this.ok(id, method, {
+        team_id: teamId,
+        stored_schema_version: this.storedSchemaVersion,
+        latest_seq: bucket.seq,
+        min_available_seq: 1,
+        items,
+        has_more: false,
+        full_resync_required: false,
+      })
+    }
+    return this.err(id, method, 'method_not_found', `Unknown teamCollection method: ${method}`)
   }
 
   private handleNotification(id: string, method: string, params: Record<string, unknown>): MiniAppBridgeResponseEnvelope {

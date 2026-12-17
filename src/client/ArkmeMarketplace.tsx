@@ -34,6 +34,7 @@ import { ArkmeExtensionPreviewGallery } from './ArkmeExtensionPreviewGallery.js'
 import { ArkmeExtensionPublishDialog, type ArkmeExtensionPublishFormValue } from './ArkmeExtensionPublishDialog.js'
 import { ArkmeExtensionEditDialog, type ArkmeExtensionEditFormValue } from './ArkmeExtensionEditDialog.js'
 import { ArkmeMiniAppPlayerModal } from './ArkmeMiniAppPlayerModal.js'
+import { openMiniAppInWindowOrFallback, openPreloadedMiniAppSessionInWindowOrFallback } from './miniapp-window.js'
 import { ArkmeStickerMarketModal } from './ArkmeStickerMarketModal.js'
 import { arkmeStickerPackStore } from './sticker-pack-store.js'
 import type { DesktopMiniAppSessionSummary } from '../miniapps/desktop-runtime.js'
@@ -3053,9 +3054,29 @@ export function ArkmeMarketplace({
     setInstallError('')
     setMiniAppOpeningId(extensionId)
     try {
-      const session = await callArkme<DesktopMiniAppSessionSummary>('miniapps.desktop.open', { extensionId })
-      setLatestMiniAppSession(session)
-      setMiniAppPlayer({ session, ...(shareUrl === undefined ? {} : { shareUrl }) })
+      const result = await openMiniAppInWindowOrFallback({
+        extensionId,
+        ...(shareUrl === undefined ? {} : { shareUrl }),
+      })
+      if (!result.reused) setLatestMiniAppSession(result.session)
+      if (result.mode === 'modal') {
+        setMiniAppPlayer({ session: result.session, ...(shareUrl === undefined ? {} : { shareUrl }) })
+      }
+    } catch (err) {
+      setInstallError(err instanceof Error ? err.message : '打开移动端小程序桌面体验失败')
+    } finally {
+      setMiniAppOpeningId(undefined)
+    }
+  }
+  const openLatestMiniAppSession = async (session: DesktopMiniAppSessionSummary) => {
+    if (miniAppOpeningId === session.extensionId) return
+    setInstallError('')
+    setMiniAppOpeningId(session.extensionId)
+    try {
+      const result = await openPreloadedMiniAppSessionInWindowOrFallback(session)
+      if (result.mode === 'modal') {
+        setMiniAppPlayer({ session: result.session })
+      }
     } catch (err) {
       setInstallError(err instanceof Error ? err.message : '打开移动端小程序桌面体验失败')
     } finally {
@@ -3731,7 +3752,7 @@ export function ArkmeMarketplace({
               type="button"
               data-arkme-feedback="primary"
               style={{ ...styles.installSmall, background: ARKME_EXTENSION_PRIMARY_ACTION_BG, color: ARKME_EXTENSION_PRIMARY_ACTION_FG }}
-              onClick={() => setMiniAppPlayer({ session: latestMiniAppSession })}
+              onClick={() => { void openLatestMiniAppSession(latestMiniAppSession) }}
             >{tr('立即体验')}</button>
           </div>
         )}

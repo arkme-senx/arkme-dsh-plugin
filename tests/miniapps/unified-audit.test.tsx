@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import vm from 'node:vm'
 import {
   auditMiniAppDirectory,
   buildServerContractManifest,
@@ -14,6 +15,7 @@ import {
   type DesktopMiniAppSessionSummary,
   type MiniAppManifestV0,
 } from '../../src/miniapps/index.js'
+import { buildAuditMockBridgeScript } from '../../src/miniapps/audit.js'
 import { runCli } from '../../src/miniapps/cli.js'
 import { writeMiniAppBlueprint } from '../../src/miniapps/blueprints.js'
 import { MINIAPP_PLACEHOLDER_ICON_PNG_BASE64 } from '../../src/miniapps/template.js'
@@ -50,7 +52,7 @@ afterEach(() => {
 })
 
 describe('Conversation mount protocol parity & 8-domain static audit', () => {
-  it('validates conversation:mount / conversation:state coexistence, schema, scope extraction, and publisher passthrough', () => {
+  it('validates conversation:mount / conversation:state coexistence, schema, scope extraction, and publisher passthrough', async () => {
     const distDir = makeTempDir('arkme-conv-valid-')
     mkdirSync(path.join(distDir, 'assets'), { recursive: true })
     const manifest: MiniAppManifestV0 = {
@@ -109,10 +111,61 @@ describe('Conversation mount protocol parity & 8-domain static audit', () => {
       `,
     )
 
-    expect(extractMiniAppScopesFromCode('mp.conversation.getContext(); mp.conversation.collection.upsert({});')).toEqual([
+    expect(extractMiniAppScopesFromCode('mp.conversation.getContext(); mp.conversation.listMembers({}); mp.conversation.collection.upsert({});')).toEqual([
       'conversation:mount',
       'conversation:state',
     ])
+    expect(extractMiniAppScopesFromCode('mp.conversation.listMembers({});')).toEqual([
+      'conversation:state',
+    ])
+    expect(extractMiniAppScopesFromCode('mp.conversation.pickContext();')).toEqual([
+      'conversation:mount',
+    ])
+
+    // In-memory verification of the audit mock bridge conversation contract.
+    const collabScript = buildAuditMockBridgeScript({ manifest: manifest as any, themeMode: 'light' })
+    const collabCtx: any = {
+      window: {},
+      addEventListener() {},
+      document: { documentElement: { style: { setProperty() {} }, setAttribute() {} }, addEventListener() {} },
+      console,
+      Promise,
+      Date,
+      setTimeout,
+      clearTimeout,
+    }
+    collabCtx.window = collabCtx
+    vm.runInNewContext(collabScript, collabCtx)
+    const convCtx = await collabCtx.window.mp.conversation.getContext()
+    expect(convCtx.mounted_in_conversation).toBe(true)
+    expect(convCtx.self?.member_token).toBe('m_000000000001')
+    expect(convCtx.my_member_token).toBeUndefined()
+    expect(convCtx.members).toBeUndefined()
+    const memberRes = await collabCtx.window.mp.conversation.listMembers({ space_id: convCtx.space_id })
+    expect(memberRes.items.length).toBeGreaterThanOrEqual(2)
+    expect(memberRes.items[0].is_self).toBe(true)
+    await expect(collabCtx.window.mp.conversation.pickContext()).rejects.toMatchObject({ code: 'not_supported' })
+
+    const mountOnlyManifest = {
+      ...manifest,
+      permissions: [{ scope: 'conversation:mount', required: true, default_range: 'conversation', reason: '挂载到对话入口' }],
+      conversation: { supported_kinds: ['group'] },
+    }
+    const personalScript = buildAuditMockBridgeScript({ manifest: mountOnlyManifest as any, themeMode: 'light' })
+    const personalCtx: any = {
+      window: {},
+      addEventListener() {},
+      document: { documentElement: { style: { setProperty() {} }, setAttribute() {} }, addEventListener() {} },
+      console,
+      Promise,
+      Date,
+      setTimeout,
+      clearTimeout,
+    }
+    personalCtx.window = personalCtx
+    vm.runInNewContext(personalScript, personalCtx)
+    await expect(personalCtx.window.mp.conversation.listMembers({})).rejects.toMatchObject({ code: 'undeclared_permission' })
+    await expect(personalCtx.window.mp.conversation.pickContext()).resolves.toMatchObject({ selected: false, cancelled: true })
 
     const okReport = verifyMiniAppDirectory(distDir)
     expect(okReport.ok).toBe(true)
@@ -132,6 +185,80 @@ describe('Conversation mount protocol parity & 8-domain static audit', () => {
     const badReport = verifyMiniAppDirectory(distDir)
     expect(badReport.ok).toBe(false)
     expect(badReport.errors.map((e) => e.code)).toContain('manifest_conversation_personal_data_conflict')
+
+    // Valid emit_chat_cards + emit_member_notifications on group/direct with conversation:state passes
+    const notifManifest = {
+      ...manifest,
+      conversation: {
+        ...manifest.conversation,
+        collections: {
+          todos: {
+            ...(manifest.conversation as Record<string, Record<string, Record<string, unknown>>>).collections.todos,
+            emit_chat_cards: true,
+            emit_member_notifications: true,
+          },
+        },
+      },
+    }
+    writeFileSync(path.join(distDir, 'manifest.json'), JSON.stringify(notifManifest))
+    const notifReport = verifyMiniAppDirectory(distDir)
+    expect(notifReport.errors).toEqual([])
+
+    // Independent negative coverage for both flags: quick_note-only, missing conversation:state, and non-boolean values
+    const baseTodos = (manifest.conversation as Record<string, Record<string, Record<string, unknown>>>).collections.todos
+    for (const flag of ['emit_chat_cards', 'emit_member_notifications'] as const) {
+      const expectedPath = `manifest.json#conversation.collections.todos.${flag}`
+
+      const quickNoteOnly = {
+        ...manifest,
+        conversation: {
+          ...manifest.conversation,
+          supported_kinds: ['quick_note'],
+          collections: { todos: { ...baseTodos, [flag]: true } },
+        },
+      }
+      writeFileSync(path.join(distDir, 'manifest.json'), JSON.stringify(quickNoteOnly))
+      const qnReport = verifyMiniAppDirectory(distDir)
+      expect(qnReport.ok).toBe(false)
+      expect(qnReport.errors).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ code: 'manifest_conversation_invalid', path: expectedPath }),
+        ]),
+      )
+
+      const missingStatePerm = {
+        ...manifest,
+        permissions: [{ scope: 'conversation:mount', reason: '挂载到当前对话', required: true }],
+        conversation: {
+          ...manifest.conversation,
+          collections: { todos: { ...baseTodos, [flag]: true } },
+        },
+      }
+      writeFileSync(path.join(distDir, 'manifest.json'), JSON.stringify(missingStatePerm))
+      const permReport = verifyMiniAppDirectory(distDir)
+      expect(permReport.ok).toBe(false)
+      expect(permReport.errors).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ code: 'manifest_conversation_permission_missing', path: expectedPath }),
+        ]),
+      )
+
+      const nonBoolFlag = {
+        ...manifest,
+        conversation: {
+          ...manifest.conversation,
+          collections: { todos: { ...baseTodos, [flag]: 'yes' } },
+        },
+      }
+      writeFileSync(path.join(distDir, 'manifest.json'), JSON.stringify(nonBoolFlag))
+      const typeReport = verifyMiniAppDirectory(distDir)
+      expect(typeReport.ok).toBe(false)
+      expect(typeReport.errors).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ code: 'manifest_conversation_invalid', path: expectedPath }),
+        ]),
+      )
+    }
   })
 
   it('catches all 8-domain static issues and respects inline suppression while never suppressing errors', async () => {

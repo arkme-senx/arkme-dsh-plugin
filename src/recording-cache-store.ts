@@ -9,11 +9,13 @@ import type {
   ArkmeRecordingDay,
   ArkmeRecordingDayOverview,
   ArkmeRecordingDayPartial,
+  ArkmeRecordingOriginSummary,
   ArkmeRecordingSurfaceState,
   ArkmeRecordingWindow,
   ArkmeRecordingWorkbenchItem,
 } from './types.js'
 
+const CACHE_SCHEMA_VERSION = 2
 const MAX_DAYS_PER_ACCOUNT = 60
 const MAX_BYTES_PER_ACCOUNT = 96 * 1024 * 1024
 const MAX_DAY_BYTES = 16 * 1024 * 1024
@@ -273,6 +275,19 @@ export class RecordingCacheStore {
       try { db.exec("ALTER TABLE recording_day_snapshots ADD COLUMN overview_hash TEXT NOT NULL DEFAULT ''") } catch { /* already exists */ }
       try { db.exec('ALTER TABLE recording_day_items ADD COLUMN in_prefix INTEGER NOT NULL DEFAULT 0') } catch { /* already exists */ }
       try { db.exec('ALTER TABLE recording_day_items ADD COLUMN text_complete INTEGER NOT NULL DEFAULT 1') } catch { /* already exists */ }
+      const versionRow = db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined
+      const schemaVersion = Number(versionRow?.user_version ?? 0)
+      if (schemaVersion < CACHE_SCHEMA_VERSION) {
+        // v2 introduces recording origin catalog/item projections (origins, originKey, originFileName).
+        // Reset derived day/item caches once on upgrade while preserving user surface state and calendar.
+        db.exec(`
+          BEGIN IMMEDIATE;
+          DELETE FROM recording_day_items;
+          DELETE FROM recording_day_snapshots;
+          PRAGMA user_version = ${String(CACHE_SCHEMA_VERSION)};
+          COMMIT;
+        `)
+      }
       try { securePrivateFileSync(this.dbPath) } catch { /* ignore chmod errors on special filesystems */ }
       this.db = db
     } catch {
@@ -400,19 +415,24 @@ export class RecordingCacheStore {
             `).all(environment, userId, dayKey) as Array<{ item_json: string }>
             items = prefixRows.map(row => JSON.parse(row.item_json) as ArkmeRecordingWorkbenchItem)
           }
-          day = {
-            dateStamp: parsedDay.dateStamp,
-            totalDurationMillis: parsedDay.totalDurationMillis ?? parsedDay.transcript.totalDurationMillis ?? 0,
-            ...(parsedDay.coverage ? { coverage: parsedDay.coverage } : {}),
-            ...(parsedDay.metrics ? { metrics: parsedDay.metrics } : {}),
-            summary: parsedDay.summary ?? { state: 'empty', message: '', items: [] },
-            timeline: parsedDay.timeline ?? { state: 'empty', message: '', items: [] },
-            transcript: {
-              ...parsedDay.transcript,
-              items,
-              state: items.length > 0 ? 'ready' : parsedDay.transcript.state,
-              nextCursor,
-            },
+          if (!itemsComplete && items.length === 0 && nextCursor === '' && totalCachedItems > 0) {
+            // Non-prefix seek windows alone must not hydrate a fabricated empty day transcript.
+            day = undefined
+          } else {
+            day = {
+              dateStamp: parsedDay.dateStamp,
+              totalDurationMillis: parsedDay.totalDurationMillis ?? parsedDay.transcript.totalDurationMillis ?? 0,
+              ...(parsedDay.coverage ? { coverage: parsedDay.coverage } : {}),
+              ...(parsedDay.metrics ? { metrics: parsedDay.metrics } : {}),
+              summary: parsedDay.summary ?? { state: 'empty', message: '', items: [] },
+              timeline: parsedDay.timeline ?? { state: 'empty', message: '', items: [] },
+              transcript: {
+                ...parsedDay.transcript,
+                items,
+                state: items.length > 0 ? 'ready' : parsedDay.transcript.state,
+                nextCursor,
+              },
+            }
           }
         }
       } catch {
@@ -518,8 +538,8 @@ export class RecordingCacheStore {
       const slice = scopedItems.slice(start, end)
       let retainedSnapshot: true | undefined
       try {
-        const parsedDay = JSON.parse(snap.day_json ?? '{}') as Partial<ArkmeRecordingDay>
-        if (parsedDay.transcript?.retainedSnapshot === true) retainedSnapshot = true
+        const parsedDay = JSON.parse(snap.day_json ?? '{}') as Partial<ArkmeRecordingDay> & { retainedSnapshot?: unknown }
+        if (parsedDay.transcript?.retainedSnapshot === true || parsedDay.retainedSnapshot === true) retainedSnapshot = true
       } catch { /* ignore */ }
       db.prepare(
         'UPDATE recording_day_snapshots SET accessed_at=? WHERE environment=? AND user_id=? AND day_key=?',
@@ -586,8 +606,8 @@ export class RecordingCacheStore {
       const { start, end } = selectWindowBounds(scopedItems.length, limit, offset, reverse, -1, 0)
       let retainedSnapshot: true | undefined
       try {
-        const parsedDay = JSON.parse(snap.day_json ?? '{}') as Partial<ArkmeRecordingDay>
-        if (parsedDay.transcript?.retainedSnapshot === true) retainedSnapshot = true
+        const parsedDay = JSON.parse(snap.day_json ?? '{}') as Partial<ArkmeRecordingDay> & { retainedSnapshot?: unknown }
+        if (parsedDay.transcript?.retainedSnapshot === true || parsedDay.retainedSnapshot === true) retainedSnapshot = true
       } catch { /* ignore */ }
       return {
         viewRef: snap.view_ref,
@@ -865,6 +885,7 @@ export class RecordingCacheStore {
       complete?: boolean
       retainedSnapshot?: true
       extendPrefix?: { fromCursor: string; nextCursor: string }
+      origins?: readonly ArkmeRecordingOriginSummary[]
     },
   ): void {
     const db = this.database()
@@ -904,10 +925,53 @@ export class RecordingCacheStore {
         const overviewJson = viewRefChanged ? null : (existing?.overview_json ?? null)
         const rawSnapshotId = viewRefChanged ? '' : (existing?.raw_snapshot_id ?? '')
         const overviewHash = viewRefChanged ? '' : (existing?.overview_hash ?? '')
-        let dayJson = existing?.day_json && !viewRefChanged ? existing.day_json : JSON.stringify({
-          dateStamp,
-          ...(options?.retainedSnapshot ? { transcript: { dateStamp, transcriptSource: 'system', viewRef, retainedSnapshot: true, nextCursor: '', state: 'ready', message: '', items: [], totalDurationMillis: 0, processingCount: 0 } } : {}),
-        })
+        const incomingOrigins = options?.origins && options.origins.length > 0 ? options.origins : undefined
+        let dayJson: string
+        if (existing?.day_json && !viewRefChanged) {
+          if (incomingOrigins || options?.retainedSnapshot) {
+            try {
+              const prevDay = JSON.parse(existing.day_json) as Partial<ArkmeRecordingDay> & { retainedSnapshot?: unknown }
+              if (prevDay.transcript) {
+                if (incomingOrigins && !(prevDay.transcript.origins && prevDay.transcript.origins.length > 0)) {
+                  dayJson = JSON.stringify({ ...prevDay, transcript: { ...prevDay.transcript, origins: incomingOrigins } })
+                } else {
+                  dayJson = existing.day_json
+                }
+              } else if (options?.retainedSnapshot && options?.complete === true) {
+                // Only synthesize a transcript shell when complete=true (e.g. legacy overview fallback
+                // following writeDayOverview); partial non-prefix seek writes must not fabricate an empty prefix.
+                dayJson = JSON.stringify({
+                  ...prevDay,
+                  retainedSnapshot: true,
+                  dateStamp: prevDay.dateStamp ?? dateStamp,
+                  transcript: {
+                    dateStamp, transcriptSource: 'system', viewRef, retainedSnapshot: true, nextCursor: '', state: 'ready', message: '', items: [], totalDurationMillis: 0, processingCount: 0,
+                    ...(incomingOrigins ? { origins: incomingOrigins } : {}),
+                  },
+                })
+              } else if (options?.retainedSnapshot && prevDay.retainedSnapshot !== true) {
+                dayJson = JSON.stringify({ ...prevDay, retainedSnapshot: true })
+              } else {
+                dayJson = existing.day_json
+              }
+            } catch {
+              dayJson = existing.day_json
+            }
+          } else {
+            dayJson = existing.day_json
+          }
+        } else {
+          dayJson = JSON.stringify({
+            dateStamp,
+            ...(options?.retainedSnapshot ? { retainedSnapshot: true } : {}),
+            ...(options?.retainedSnapshot && options?.complete === true ? {
+              transcript: {
+                dateStamp, transcriptSource: 'system', viewRef, retainedSnapshot: true, nextCursor: '', state: 'ready', message: '', items: [], totalDurationMillis: 0, processingCount: 0,
+                ...(incomingOrigins ? { origins: incomingOrigins } : {}),
+              },
+            } : {}),
+          })
+        }
 
         const existingMaxSortRow = viewRefChanged ? { maxSort: -1 } : db.prepare(
           'SELECT COALESCE(MAX(sort_order), -1) AS maxSort FROM recording_day_items WHERE environment=? AND user_id=? AND day_key=?',

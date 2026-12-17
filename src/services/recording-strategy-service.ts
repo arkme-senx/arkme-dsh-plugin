@@ -1,12 +1,13 @@
 import { recordingStrategy, type RecordingComparisonAvailability, type RecordingStrategyOptions, type RecordingStrategyPage, type RecordingStrategySources } from '../recording-strategy-contract.js'
 import { recordingPlaybackLocator, type RecordingPlaybackLocator } from '../recording-playback-ref.js'
+import type { ArkmeRecordingOriginKind } from '../recording-origin-shared.js'
 import { ArkmePluginError, objectValue, type ServiceRuntime } from './service.js'
 
 export interface RecordingStrategyRefs {
   openSession(ref: string): Promise<{ sessionId: string }>
   open(ref: string): Promise<Record<string, unknown>>
   seal(payload: Record<string, unknown>): Promise<string>
-  playback(viewerUserId: number, locator: RecordingPlaybackLocator, signal?: AbortSignal): Promise<string>
+  playback(viewerUserId: number, locator: RecordingPlaybackLocator, signal?: AbortSignal): Promise<string | { playbackRef: string; originKind?: ArkmeRecordingOriginKind }>
 }
 function invalid(): never { throw new ArkmePluginError('recording-strategy-invalid', '录音策略参数或结果无效，请刷新重试', false, 400) }
 function text(value: unknown): string { if (typeof value !== 'string') invalid(); return value }
@@ -65,7 +66,16 @@ export class RecordingStrategyService {
       if (item.kind !== 'item') invalid()
       const locator = recordingPlaybackLocator(item.locator)
       if (!locator) invalid()
-      return { playbackRef: await this.refs.playback(session.userId, locator, signal), mimeType: 'audio/ogg', startOffsetMillis: 0, endOffsetMillis: integer(item.duration) }
+      const issued = await this.refs.playback(session.userId, locator, signal)
+      const playbackRef = typeof issued === 'string' ? issued : issued.playbackRef
+      const originKind = typeof issued === 'string' ? undefined : issued.originKind
+      return {
+        playbackRef,
+        mimeType: 'audio/ogg',
+        startOffsetMillis: 0,
+        endOffsetMillis: integer(item.duration),
+        ...(originKind === undefined ? {} : { originKind }),
+      }
     }
     const source = await this.refs.open(text(input.sourceRef))
     if (source.kind !== 'source') invalid()

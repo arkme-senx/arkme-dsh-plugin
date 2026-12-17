@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({ read: vi.fn(), retry: vi.fn(), listeners: new 
 vi.mock('../src/sdk/index.js', () => ({ createArkmeSdk: () => ({ sourceMessageThoughtContinuations: mocks.read, retrySourceMessageThoughtContinuation: mocks.retry }) }))
 vi.mock('../src/client/auth-store.js', () => ({ arkmeAuthStore: { subscribe: (fn: () => void) => { mocks.listeners.add(fn); return () => mocks.listeners.delete(fn) }, getSnapshot: () => mocks.snapshot } }))
 import { useThoughtContinuations } from '../src/client/thought-continuations.js'
+import { publishThoughtInvalidation } from '../src/client/thought-invalidations.js'
 const item = { id: 'a'.repeat(64), recordUid: 'root', replyRecordUid: 'human', status: 'generating', content: '', canRetry: false }
 function page(status = 'generating', scope = 'test:11') { return { accountScope: scope, supported: true, items: [{ ...item, status, content: status === 'ready' ? 'answer' : '' }] } }
 let host: HTMLDivElement, root: Root
@@ -17,8 +18,8 @@ beforeEach(() => {
   host = document.createElement('div'); document.body.append(host); root = createRoot(host)
 })
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
-function App({ source = 'source', tasks = [] }: { source?: string; tasks?: unknown[] }) {
-  const state = useThoughtContinuations(source, 'signed-action', tasks as never)
+function App({ source = 'source', tasks = [], rootUid = 'root', sourceKey = 'chat-source' }: { source?: string; tasks?: unknown[]; rootUid?: string; sourceKey?: string }) {
+  const state = useThoughtContinuations(source, 'signed-action', tasks as never, rootUid, sourceKey)
   return <div data-pending={state.pendingReplyRecordUids.join(',')}>{state.items.map(row => <p key={row.id}>{row.status}:{row.content}</p>)}{state.error}<button onClick={() => state.retry(item.id)}>retry</button><button onClick={state.loadMore}>more</button><button onClick={state.refresh}>refresh</button></div>
 }
 it('polls one mounted detail, stops on ready and cancels everything on unmount', async () => {
@@ -159,4 +160,58 @@ it('keeps the whole expanded window on transient later-page failure and clears i
   await act(async () => vi.advanceTimersByTimeAsync(3000))
   expect(host.querySelectorAll('p')).toHaveLength(0)
   expect(host.textContent).toContain('Access denied')
+})
+
+it('wakes immediately on matching biz_type=10 thoughtReplyRootUid invalidations without waiting for the 3s poll', async () => {
+  await act(async () => root.render(<App rootUid="root" sourceKey="chat-source"/>))
+  expect(mocks.read).toHaveBeenCalledTimes(1)
+  mocks.read.mockResolvedValue(page('ready'))
+  // Unrelated root or source does not trigger a read.
+  await act(async () => publishThoughtInvalidation({ accountScope: 'test:11', sourceKey: 'chat-source', thoughtReplyRootUid: 'other-root' }))
+  await act(async () => publishThoughtInvalidation({ accountScope: 'test:11', sourceKey: 'other-source', thoughtReplyRootUid: 'root' }))
+  expect(mocks.read).toHaveBeenCalledTimes(1)
+  // Matching root wakes immediately without advancing timers.
+  await act(async () => publishThoughtInvalidation({ accountScope: 'test:11', sourceKey: 'chat-source', thoughtReplyRootUid: 'root' }))
+  expect(mocks.read).toHaveBeenCalledTimes(2)
+  expect(host.textContent).toContain('answer')
+})
+
+it('expires unmatched pending continuation ids after timeout and flushes SSE recheck queued during retry', async () => {
+  mocks.read.mockResolvedValue({ accountScope: 'test:11', supported: true, items: [] })
+  await act(async () => root.render(<App rootUid="root" tasks={[{ recordUid: 'lost-turn', thoughtReplyRef: 'signed', state: 'sent' }]}/>))
+  expect(host.firstElementChild?.getAttribute('data-pending')).toBe('lost-turn')
+  await act(async () => vi.advanceTimersByTimeAsync(93_000))
+  await act(async () => root.render(<App rootUid="root" tasks={[]}/>))
+  expect(host.firstElementChild?.getAttribute('data-pending')).toBe('')
+
+  let releaseRetry!: (value: unknown) => void
+  mocks.read.mockResolvedValue(page('failed'))
+  await act(async () => root.render(<App rootUid="root" source="source-2" tasks={[]}/>))
+  mocks.retry.mockImplementationOnce(() => new Promise(resolve => { releaseRetry = resolve }))
+  const before = mocks.read.mock.calls.length
+  await act(async () => host.querySelector<HTMLButtonElement>('button')!.click())
+  await act(async () => publishThoughtInvalidation({ accountScope: 'test:11', sourceKey: 'chat-source', thoughtReplyRootUid: 'root' }))
+  mocks.read.mockResolvedValue(page('ready'))
+  await act(async () => releaseRetry(page('generating')))
+  expect(mocks.read.mock.calls.length).toBeGreaterThan(before)
+  expect(host.textContent).toContain('answer')
+})
+
+it('restores pending tracking and polling when a failed send task is retried with the same recordUid', async () => {
+  mocks.read.mockResolvedValue({ accountScope: 'test:11', supported: true, items: [] })
+  await act(async () => root.render(<App rootUid="root" tasks={[{ recordUid: 'retry-turn', thoughtReplyRef: 'signed', state: 'sending' }]}/>))
+  expect(host.firstElementChild?.getAttribute('data-pending')).toBe('retry-turn')
+  await act(async () => root.render(<App rootUid="root" tasks={[{ recordUid: 'retry-turn', thoughtReplyRef: 'signed', state: 'failed' }]}/>))
+  expect(host.firstElementChild?.getAttribute('data-pending')).toBe('')
+  // User retries the failed send with the same recordUid: pending & polling must resume.
+  await act(async () => root.render(<App rootUid="root" tasks={[{ recordUid: 'retry-turn', thoughtReplyRef: 'signed', state: 'sending' }]}/>))
+  expect(host.firstElementChild?.getAttribute('data-pending')).toBe('retry-turn')
+  await act(async () => root.render(<App rootUid="root" tasks={[{ recordUid: 'retry-turn', thoughtReplyRef: 'signed', state: 'sent' }]}/>))
+  expect(host.firstElementChild?.getAttribute('data-pending')).toBe('retry-turn')
+  const before = mocks.read.mock.calls.length
+  mocks.read.mockResolvedValue({ accountScope: 'test:11', supported: true, items: [{ ...item, replyRecordUid: 'retry-turn', status: 'ready', content: 'retried answer' }] })
+  await act(async () => vi.advanceTimersByTimeAsync(3000))
+  expect(mocks.read.mock.calls.length).toBeGreaterThan(before)
+  expect(host.textContent).toContain('retried answer')
+  expect(host.firstElementChild?.getAttribute('data-pending')).toBe('')
 })

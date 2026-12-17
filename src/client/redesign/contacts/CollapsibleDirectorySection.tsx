@@ -6,8 +6,10 @@ export interface CollapsibleDirectorySectionProps {
   section: ContactDirectorySectionState
   label: string
   emptyLabel: string
+  emptyContent?: ReactNode
   countLabel?: string
   active?: boolean
+  suppressLoadMoreSentinel?: boolean
   actions?: ReactNode
   children: ReactNode
   onToggle(): void
@@ -19,8 +21,10 @@ export function CollapsibleDirectorySection({
   section,
   label,
   emptyLabel,
+  emptyContent,
   countLabel,
   active = true,
+  suppressLoadMoreSentinel = false,
   children,
   actions,
   onToggle,
@@ -37,7 +41,7 @@ export function CollapsibleDirectorySection({
   useEffect(() => {
     const sentinel = sentinelRef.current
     const directory = sectionRef.current?.closest<HTMLElement>('.arkme-contact-directory')
-    if (!active || !section.expanded || !section.hasMore || section.status !== 'ready' || sentinel === null || !directory) return
+    if (!active || !section.expanded || !section.hasMore || suppressLoadMoreSentinel || section.status !== 'ready' || sentinel === null || !directory) return
     let requested = false
     const load = () => { if (!requested) { requested = true; loadMoreRef.current() } }
     if (typeof IntersectionObserver === 'function') {
@@ -57,7 +61,7 @@ export function CollapsibleDirectorySection({
     directory.addEventListener('scroll', check, { passive: true })
     window.addEventListener('resize', check)
     return () => { requested = true; directory.removeEventListener('scroll', check); window.removeEventListener('resize', check) }
-  }, [active, section.expanded, section.hasMore, section.status, section.generation, section.nextCursor])
+  }, [active, section.expanded, section.hasMore, suppressLoadMoreSentinel, section.status, section.generation, section.nextCursor])
   const handleToggle = () => {
     const element = sectionRef.current
     const directory = element?.closest<HTMLElement>('.arkme-contact-directory')
@@ -91,7 +95,11 @@ export function CollapsibleDirectorySection({
       {section.expanded && section.status === 'loading' && <div role="status" className="arkme-contact-directory-status">
         {hasItems && section.loadingMode === 'replace' ? tr("正在更新…") : tr("正在加载…")}
       </div>}
-      {section.expanded && section.status === 'empty' && <div className="arkme-contact-directory-empty">{emptyLabel}</div>}
+      {section.expanded && section.status === 'empty' && (
+        emptyContent !== undefined
+          ? emptyContent
+          : <div className="arkme-contact-directory-empty">{emptyLabel}</div>
+      )}
       {section.expanded && section.status === 'error' && <div className="arkme-contact-directory-warning" role="alert">
         <span>{section.warning ?? tr("加载失败")}</span>
         <button type="button" onClick={onRetry}>{tr("刷新")}</button>
@@ -100,7 +108,7 @@ export function CollapsibleDirectorySection({
         && <div className="arkme-contact-directory-warning" role="status">
           <span>{section.warning}</span><button type="button" onClick={onRetry}>{tr("刷新")}</button>
         </div>}
-      {section.expanded && section.hasMore && <div ref={sentinelRef} data-directory-page-sentinel={section.section} aria-hidden style={{ height: 1 }} />}
+      {section.expanded && section.hasMore && !suppressLoadMoreSentinel && <div ref={sentinelRef} data-directory-page-sentinel={section.section} aria-hidden style={{ height: 1 }} />}
     </div>
   </section>
 }

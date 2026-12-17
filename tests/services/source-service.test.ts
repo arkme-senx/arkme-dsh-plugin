@@ -1,7 +1,7 @@
 import { joinedBundle } from '../fixtures/member-joined.js'
 import { describe, expect, it, vi } from 'vitest'
 import type { ArkmeSessionStore } from '../../src/keychain-store.js'
-import { ProfileService } from '../../src/services/profile-service.js'
+import { PUBLIC_PROFILE_AVATAR_CACHE_TTL_MS, ProfileService } from '../../src/services/profile-service.js'
 import { ServiceRuntime, type ArkmeServiceConfig, type StateStore } from '../../src/services/service.js'
 import { arkmeChatConversationPreview, arkmeTimelineConversationPreview, SourceService } from '../../src/services/source-service.js'
 import type { ArkmeSourceItem, ArkmeSourceList } from '../../src/types.js'
@@ -221,7 +221,7 @@ describe('SourceService', () => {
     const sources = await service.chatSourcesBySessionUids(['private-1'])
     const hydrated = await service.hydrateDirectoryPage([...sources.values()], new AbortController().signal)
     expect(hydrated[0]).toMatchObject({ peerUserId: 17, avatarRef: 'opaque-peer-avatar' })
-    expect(readProfiles).toHaveBeenCalledWith([17], session, expect.any(AbortSignal))
+    expect(readProfiles).toHaveBeenCalledWith([17], session, expect.any(AbortSignal), PUBLIC_PROFILE_AVATAR_CACHE_TTL_MS, 'background-read')
     for (const userId of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
       const pending = await service.chatSourceFromBundle({ session: { chat_session_uid: 'pending', session_kind: 3 },
         private_counterpart: { user_id: userId } }, session, undefined, [])

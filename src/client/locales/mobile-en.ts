@@ -270,6 +270,7 @@ export const mobileEnglish: Record<string, string> = {
   "解散中": "Dissolving",
   "新建子主题": "Create subtopic",
   "创建主题": "Create topic",
+  "[@所有人] ": "[@Everyone] ",
   "[有人@我] ": "[Mentioned me] ",
   "取消置顶": "Unpin",
   "置顶对话": "Pin conversation",

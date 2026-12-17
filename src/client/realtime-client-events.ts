@@ -11,10 +11,13 @@ import { callArkme } from './api.js'
 import type { ArkmeMessageSyncProgress } from '../chat-message-sync.js'
 import { officialNotifications } from './official-notification-store.js'
 import { miniAppNotifications } from './miniapp-notification-store.js'
+import { docsNotifications } from './docs-notification-store.js'
 import { invalidateTeamMessages,invalidateTeamWorkspace } from './team-messaging-events.js'
 import { arkmeAvatarImages } from './avatar-image-runtime.js'
 import { homeTourDiagnostic } from './home-tour-diagnostics.js'
 import { arkmeConversationMembers } from './conversation-members-store.js'
+import { arkmeGroupMemberPresence } from './group-member-presence-store.js'
+import { ARKME_PRESENCE_REFRESH_INTERVAL_MS } from '../presence.js'
 import { useEffect, useRef } from 'react'
 import { publishMemberEventHint } from './member-event-hints.js'
 import { arkmeMemberEvents } from './member-event-cache.js'
@@ -113,6 +116,7 @@ export function useArkmeRealtimeClientEvents(
       arkmeCalendarMonths.activateAccount(undefined)
       privateChatActions.activateAccount(undefined)
       arkmeConversationMembers.activateAccount(undefined)
+      arkmeGroupMemberPresence.activateAccount(undefined)
       arkmeMemberEvents.activateAccount(undefined)
       arkmeChatDirectory.activateAccount(undefined)
       arkmeChatTimelineDelta.activateAccount(undefined)
@@ -129,6 +133,7 @@ export function useArkmeRealtimeClientEvents(
     arkmeCalendarMonths.activateAccount(authenticatedAccountScope)
     privateChatActions.activateAccount(authenticatedAccountScope)
     arkmeConversationMembers.activateAccount(authenticatedAccountScope)
+    arkmeGroupMemberPresence.activateAccount(authenticatedAccountScope)
     arkmeMemberEvents.activateAccount(authenticatedAccountScope)
     arkmeChatDirectory.activateAccount(authenticatedAccountScope)
     arkmeChatTimelineDelta.activateAccount(authenticatedAccountScope)
@@ -165,8 +170,10 @@ export function useArkmeRealtimeClientEvents(
     }
     let events: ReturnType<typeof connectArkmeRealtime> | undefined
     const updateForeground = () => {
-      arkmeConversationMembers.setForeground(typeof document === 'undefined' || document.visibilityState !== 'hidden')
-      arkmeMessageReadReceipts.setForeground(typeof document === 'undefined' || document.visibilityState !== 'hidden')
+      const visible = typeof document === 'undefined' || document.visibilityState !== 'hidden'
+      arkmeConversationMembers.setForeground(visible)
+      arkmeGroupMemberPresence.setForeground(visible)
+      arkmeMessageReadReceipts.setForeground(visible)
     }
     const reconcileReceipts = () => { arkmeMessageReadReceipts.reconcile() }
     const browserDocument = typeof document === 'undefined' ? undefined : document
@@ -187,6 +194,7 @@ export function useArkmeRealtimeClientEvents(
       if (ownsMessagePreparing) arkmeMessagePreparing.reset()
       reconcileReceipts()
       arkmeConversationMembers.refreshActive()
+      arkmeGroupMemberPresence.refreshActive()
       invalidateDirectMessageAdmission()
       // The first generation already checks the instance before any directory read.
       // Joining it avoids treating its initial check as a later invalidation.
@@ -211,6 +219,7 @@ export function useArkmeRealtimeClientEvents(
           }
           observedRevision = undefined
           arkmeConversationMembers.reset()
+          arkmeGroupMemberPresence.reset()
           try {
             await recoverArkmeProviderInstanceDirectory({
               accountScope: authenticatedAccountScope,
@@ -282,6 +291,7 @@ export function useArkmeRealtimeClientEvents(
           if (update.progress.accountKey === authenticatedAccountScope) {
             if (update.projections?.length) {
               arkmeChatTimelineDelta.applySyncProjections(update.projections)
+              arkmeChatDirectory.applySyncAccessProjections(update.projections)
               arkmeInterwovenInvalidation.applyGroupAccess(update.projections)
             }
             if (update.interactionSourceKeys?.length) {
@@ -295,7 +305,7 @@ export function useArkmeRealtimeClientEvents(
         if(update.type==='team-invalidated'&&(update.change?.kind==='team.group.changed'||update.change?.kind==='team.group.source.changed'||update.change?.kind==='team.group.timeline.changed')) {invalidateTeamWorkspace(authenticatedAccountScope,update.change.canonicalChatSourceKey);if(update.change.canonicalChatSourceKey)arkmeInterwovenInvalidation.invalidate(update.change.canonicalChatSourceKey, undefined, false, 'team-group-event');return}
         // A subscription snapshot is not an upstream reconnect. Only a gap
         // or the Host's explicit reconcile invalidates already authorized Team content.
-        const teamReconcile = update.type === 'reconcile' && (update.refresh !== 'if-stale' || localReconnectGap)
+        const teamReconcile = update.type === 'reconcile' && (!update.resumed || localReconnectGap) && (update.refresh !== 'if-stale' || localReconnectGap)
         if(teamReconcile||update.type==='team-invalidated'&&!update.change&&!update.receiptOnly)invalidateTeamWorkspace(authenticatedAccountScope)
         if (update.type === 'team-invalidated' || teamReconcile) invalidateTeamMessages(authenticatedAccountScope, update.type === 'team-invalidated' && update.receiptOnly === true,update.type==='team-invalidated'?update.change:undefined)
         if (update.type === 'team-invalidated') return
@@ -325,6 +335,10 @@ export function useArkmeRealtimeClientEvents(
           return
         }
         if (update.type === 'reconcile') {
+          if (update.resumed === true && !localReconnectGap) {
+            if (update.attentionSummary !== undefined) arkmeAttentionSummary.apply(update.attentionSummary)
+            return
+          }
           publishThoughtInvalidation({ accountScope: authenticatedAccountScope })
           invalidateMessageQuoteSources()
           invalidateMessageMarks(true)
@@ -332,6 +346,7 @@ export function useArkmeRealtimeClientEvents(
           void callArkme<ArkmeMessageSyncProgress>('chat.sync.status', {}).then(progress => { if (!stopped) arkmeMessageSync.apply(progress) }).catch(() => undefined)
           officialNotifications.invalidate(authenticatedAccountScope)
           miniAppNotifications.invalidate(authenticatedAccountScope)
+          docsNotifications.invalidate(authenticatedAccountScope)
           favoriteChanges.publish(authenticatedAccountScope)
           if (ownsMessagePreparing) arkmeMessagePreparing.reset()
           if (update.attentionSummary !== undefined) arkmeAttentionSummary.apply(update.attentionSummary)
@@ -362,6 +377,7 @@ export function useArkmeRealtimeClientEvents(
             update.effectiveReadSequence,
             update.unreadCount,
             update.latestSequence,
+            update.mention,
           )
           return
         }
@@ -380,6 +396,7 @@ export function useArkmeRealtimeClientEvents(
         if (update.type === 'projection-invalidated' && update.projection === 'recording_favorites') { favoriteChanges.publish(authenticatedAccountScope); return }
         if (update.type === 'projection-invalidated' && update.projection === 'official_notification') { officialNotifications.invalidate(authenticatedAccountScope); return }
         if (update.type === 'projection-invalidated' && update.projection === 'miniapp_notifications') { miniAppNotifications.invalidate(authenticatedAccountScope); return }
+        if (update.type === 'projection-invalidated' && update.projection === 'docs_notifications') { docsNotifications.invalidate(authenticatedAccountScope); return }
         if (update.type === 'projection-invalidated' && update.projection === 'chat_extensions') { invalidateMessageQuoteSources(); return }
         if (update.type === 'projection-invalidated' && update.projection === 'message_annotations') { invalidateMessageMarks(); return }
         if (update.type === 'projection-invalidated') {
@@ -552,18 +569,42 @@ export function useArkmeRealtimeClientEvents(
         if (joinedPreReconnectRead && !stopped) recoverDirectory()
       })
       arkmeConversationMembers.refreshActive()
+      arkmeGroupMemberPresence.refreshActive()
       reconcileReceipts()
     }
     browserWindow?.addEventListener('online', handleOnline)
     const handleWindowFocus = () => {
       if (ownsMessagePreparing) recoverDirectory()
       arkmeConversationMembers.refreshActive()
+      arkmeGroupMemberPresence.refreshActive()
       reconcileReceipts()
       arkmeUi.chatChanged()
     }
     browserWindow?.addEventListener('focus', handleWindowFocus)
+    // Keep foreground conversation-list presence fresh and prune stale (>60s) dots on offline/failure.
+    const presenceRefreshTimer = ownsMessagePreparing
+      ? setInterval(() => {
+          if (stopped) return
+          if (browserDocument?.visibilityState === 'hidden') return
+          if (browserWindow?.navigator?.onLine === false) {
+            arkmeChatDirectory.pruneExpiredPresence()
+            return
+          }
+          void refreshUnread(true).catch(() => {
+            if (!stopped) arkmeChatDirectory.pruneExpiredPresence()
+          })
+        }, ARKME_PRESENCE_REFRESH_INTERVAL_MS)
+      : undefined
+    const presencePruneTimer = ownsMessagePreparing
+      ? setInterval(() => {
+          if (stopped) return
+          arkmeChatDirectory.pruneExpiredPresence()
+        }, 15_000)
+      : undefined
     return () => {
       stopped = true
+      if (presenceRefreshTimer !== undefined) clearInterval(presenceRefreshTimer)
+      if (presencePruneTimer !== undefined) clearInterval(presencePruneTimer)
       recoveryController?.abort()
       if (ownsMessagePreparing) arkmeMessagePreparing.reset()
       disconnectEvents()

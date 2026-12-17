@@ -174,3 +174,106 @@ export function parseDayReviewModels(value: unknown, q: DayReviewQuery): DayRevi
   if (!models.length || new Set(models.map(m => m.code)).size !== models.length) invalid()
   return { defaultCode: reviewText(v.default_code, 128), models, ...(unified ? { unified: true, defaultRoute: typeof v.default_route === 'string' && v.default_route.length <= 256 ? v.default_route : invalid() } : {}) }
 }
+
+export interface DayReviewMonthQuery {
+  accountScope: string
+  month: string
+  timezone: string
+}
+export interface DayReviewMonthDayStatus {
+  date: string
+  status: 'ready' | 'running' | 'failed'
+  hasResult: boolean
+  running: boolean
+  latestResultId?: string
+  generatedAtMillis?: number
+}
+export interface DayReviewMonthStatus {
+  supported: boolean
+  month: string
+  timezone: string
+  days: DayReviewMonthDayStatus[]
+}
+export const emptyDayReviewMonthStatus = (month: string, timezone: string): DayReviewMonthStatus => ({
+  supported: false, month, timezone, days: [],
+})
+export function parseDayReviewMonthQuery(value: unknown): DayReviewMonthQuery {
+  const v = reviewObject(value), month = reviewText(v.month, 7), timezone = reviewText(v.timezone, 100)
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) invalid()
+  new Intl.DateTimeFormat('en', { timeZone: timezone }).format()
+  return { accountScope: reviewText(v.accountScope, 200), month, timezone }
+}
+export function parseDayReviewMonthStatus(value: unknown, q: DayReviewMonthQuery): DayReviewMonthStatus {
+  const v = reviewObject(value)
+  if (v.schema_version !== 1 || v.scope !== 'calendar_day' || v.month !== q.month || v.time_zone !== q.timezone) invalid()
+  const rawDays = array(v.days, 31)
+  const seen = new Set<string>()
+  const days = rawDays.map((raw): DayReviewMonthDayStatus => {
+    const item = reviewObject(raw)
+    const date = reviewText(item.date, 10)
+    if (!date.startsWith(`${q.month}-`) || !/^\d{4}-\d{2}-\d{2}$/.test(date) || new Date(`${date}T00:00:00Z`).toISOString().slice(0, 10) !== date || seen.has(date)) invalid()
+    seen.add(date)
+    const status = String(item.status)
+    if (!['ready', 'running', 'failed'].includes(status)) invalid()
+    const hasResult = item.has_result === true
+    const running = item.running === true
+    const latestResultId = item.latest_result_id === undefined || item.latest_result_id === '' ? undefined : reviewText(item.latest_result_id)
+    const generatedAtMillis = item.generated_at === undefined || item.generated_at === 0 ? undefined : number(item.generated_at)
+    return {
+      date,
+      status: status as DayReviewMonthDayStatus['status'],
+      hasResult,
+      running,
+      ...(latestResultId ? { latestResultId } : {}),
+      ...(generatedAtMillis !== undefined ? { generatedAtMillis } : {}),
+    }
+  }).sort((a, b) => a.date.localeCompare(b.date))
+  return { supported: true, month: q.month, timezone: q.timezone, days }
+}
+
+export function formatDayReviewMarkdown(result: DayReviewResult, bucketDate: string, timezone: string, scope: 'mainline' | 'all' = 'mainline'): string {
+  const lines: string[] = [`# ${bucketDate} 全数据日回顾`, '']
+  const formatTime = (at: number | null) => at === null ? '时间未知' : new Intl.DateTimeFormat('zh-CN', { timeZone: timezone, hour: '2-digit', minute: '2-digit', hour12: false }).format(at)
+  const summaryTodos = result.summary.flatMap(point => point.details?.todos ?? [])
+  if (result.summaryMarkdown?.trim()) {
+    const md = result.summaryMarkdown.trim()
+    lines.push(md, '')
+    const missingTodos = summaryTodos.filter(todo => !md.includes(todo))
+    if (missingTodos.length) {
+      lines.push('### 待办事项', '')
+      for (const todo of missingTodos) lines.push(`- [ ] ${todo}`)
+      lines.push('')
+    }
+  } else if (result.summary.length) {
+    lines.push('## 日总结', '')
+    for (const point of result.summary) {
+      if (point.sectionTitle) lines.push(`### ${point.sectionTitle}`)
+      lines.push(point.text)
+      if (point.details?.todos.length) {
+        for (const todo of point.details.todos) lines.push(`- [ ] ${todo}`)
+      }
+      lines.push('')
+    }
+  }
+  const visible = scope === 'mainline' && result.timeline.some(e => e.selfActive === false)
+    ? result.timeline.filter(e => e.selfActive !== false)
+    : result.timeline
+  if (visible.length) {
+    lines.push('## 时间轴', '')
+    for (const ev of visible) {
+      const range = ev.startAtMillis !== null && ev.endAtMillis !== null && ev.endAtMillis > ev.startAtMillis
+        ? `${formatTime(ev.startAtMillis)}–${formatTime(ev.endAtMillis)}`
+        : formatTime(ev.startAtMillis)
+      lines.push(`- **${range} · ${ev.title}**`)
+      lines.push(`  ${ev.text}`)
+      if (ev.parallelActions?.length) {
+        for (const act of ev.parallelActions) lines.push(`  - 并行动作：${act}`)
+      }
+      if (ev.details?.todos.length) {
+        for (const todo of ev.details.todos) lines.push(`  - [ ] ${todo}`)
+      }
+    }
+    lines.push('')
+  }
+  return lines.join('\n').trim()
+}

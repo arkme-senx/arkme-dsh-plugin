@@ -117,7 +117,7 @@ it.each(['agent', 'call_summary', 'asen_call'])('shows one %s task total and ret
 })
 
 it.each([
-  ['personal_profile', '个人档案'], ['record_thought', '阿森有想法（快记）'], ['chat_thought', '阿森有想法（聊天）'],
+  ['personal_profile', '个人档案'], ['record_thought', 'Arko 有想法（快记）'], ['chat_thought', 'Arko 有想法（聊天）'],
   ['arrangement_recognition', '安排'], ['goal_insight', '目标'],
   ['arkme', 'DSH 对话'], ['agent', 'Agent'], ['', 'AI 调用'], ['future-business', 'AI 调用'],
   ['audio_entity', '录音实体识别'], ['call_summary', '通话 AI 总结'], ['asen_call', '呼叫阿森'],

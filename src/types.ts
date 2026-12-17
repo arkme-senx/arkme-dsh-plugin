@@ -3,7 +3,23 @@ import type { TeamRepresentationSendOptions, TeamRepresentationSnapshot } from '
 import type { ArkmeHostPolicy } from './host-policy.js'
 import type { ArkmeTeamAvatar } from './team-profile-contract.js'
 import type { RecordOwnerId } from './record-owner-id.js'
+import type { ArkmeRecordingOriginKind } from './recording-origin-shared.js'
 export type { ArkmeLinkMetadata } from './link-metadata.js'
+export type {
+  ArkmeDocsLinkPreview,
+  ArkmeDocsLinkTarget,
+  ArkmeDocsNotification,
+  ArkmeDocsNotificationPage,
+  ArkmeDocsNotificationSummary,
+  ArkmeDocsOpenInput,
+  ArkmeDocsOpenResult,
+} from './docs-contract.js'
+export type {
+  ArkmeRecordingOriginKind,
+  ArkmeRecordingOriginProvenance,
+  ArkmeRecordingOriginSummary,
+  ArkmeRecordingUploadChannel,
+} from './recording-origin-shared.js'
 
 export type ArkmeEnvironment = 'test' | 'prod'
 
@@ -183,7 +199,7 @@ export type ArkmeDirectoryItem =
   | { kind: 'unmarked-speaker'; candidateRef: string; /** Stable read-only identity, not a mutation credential. */ identityKey?: string; speakerToken?: string; displayName: string; subtitle: string; appearanceDays?: number; latestAtMillis?: number }
   | { kind: 'manual-speaker'; speakerKey: string; speakerRef: string; displayName: string }
   | { kind: 'team'; teamRef: string; displayName: string; publicId: string; role: ArkmeTeamRole; avatar?: ArkmeTeamAvatar }
-  | { kind: 'contact'; contactRef: string; displayName: string; nickname: string; remark: string; accountName?: string; avatarRef?: string; avatarFallback?: ArkmeGroupAvatarFallback; letter: string }
+  | { kind: 'contact'; contactRef: string; displayName: string; nickname: string; remark: string; accountName?: string; avatarRef?: string; avatarFallback?: ArkmeGroupAvatarFallback; letter: string; counterpartPresence?: ArkmeCounterpartPresence | null; presenceObservedAtMillis?: number }
 
 export interface ArkmeDirectoryPage {
   section: ArkmeDirectorySectionKind
@@ -618,6 +634,12 @@ export interface ArkmeRecordTagList {
 export interface ArkmeCreateTextResult {
   recordUid: string
   status: number
+  /** Authoritative server send time confirmed for a personal Record send. */
+  sendAtMillis?: number
+  /** Authoritative server record version confirmed for a personal Record send. */
+  recordVersion?: number
+  /** True when the server record was already edited (v2+) or deleted/non-active. */
+  contentSuperseded?: true
 }
 
 /** Result of creating a canonical Record backed by uploaded file assets. */
@@ -761,6 +783,12 @@ export interface ArkmeConversationWriteResult {
  thoughtReply?: import('./thought-reply.js').ArkmeThoughtReplySnapshot
   recordUid: string
   status: number
+  /** Authoritative server send time confirmed for a personal Record send. */
+  sendAtMillis?: number
+  /** Authoritative server record version confirmed for a personal Record send. */
+  recordVersion?: number
+  /** True when the server record was already edited (v2+) or deleted/non-active. */
+  contentSuperseded?: true
   localState: 'synced' | 'failed'
   error?: string
 }
@@ -967,6 +995,8 @@ export interface ArkmeWorldInteractionItem {
   imageCount: number
   videoCount: number
   voiceCount: number
+  /** Known direct public reply count when reported by the backend; undefined means unknown. */
+  extendCount?: number
 }
 
 export interface ArkmeWorldInteractionPage {
@@ -1823,6 +1853,7 @@ recordingAnalysisV1?: true
     recordingFileImport?: true
     recordingTranscriptPages?: true
     recordingTranscriptVersions?: true
+    recordingOriginTraceability?: true
     relatedRecordings?: true
     /** Optional additive capability so older Providers remain detectable by consumer plugins. */
     worldFeed?: true
@@ -1998,6 +2029,20 @@ export interface ArkmeGroupAvatarPresentation {
   slots: ArkmeGroupAvatarSlot[]
 }
 
+export type ArkmePresenceTier = 'online' | 'push_reachable' | 'uncertain'
+export type ArkmePresenceActivityBucket = 'now' | 'today' | 'recent_3d' | 'recent_15d' | 'none'
+
+export interface ArkmeCounterpartPresence {
+  tier: ArkmePresenceTier
+  activityBucket: ArkmePresenceActivityBucket
+}
+
+export interface ArkmeGroupMemberPresenceBatch {
+  displayMode: string
+  items: Record<string, ArkmeCounterpartPresence>
+  failedMemberRefs: string[]
+}
+
 export interface ArkmeSourceItem {
   accessKind?:'personal_membership'|'team_delegation'
   teamWorkspace?:{ref:string;jotmoId:string}
@@ -2020,6 +2065,10 @@ export interface ArkmeSourceItem {
   peerUserId?: number
   /** Private-chat counterpart membership from Chat; never the viewer's membership. */
   peerMemberType?: 'free' | 'vip' | 'svip' | 'unknown'
+  /** Ephemeral counterpart online/reachability status from authoritative Chat reads. Never persisted to SQLite. */
+  counterpartPresence?: ArkmeCounterpartPresence | null
+  /** Wall-clock timestamp when counterpartPresence was authoritatively observed from backend. */
+  presenceObservedAtMillis?: number
   /** Opaque reference to this topic's parent when both topic labels are available in the same response. */
   parentSourceRef?: string
   /** Opaque topic identity for reconciling hierarchy across paginated directory responses. */
@@ -2061,6 +2110,7 @@ export interface ArkmeSourceItem {
   /** Whether new-message notifications are allowed for this conversation. */
   notificationAllowed?: boolean
   hasUnreadMention?: boolean
+  unreadMentionKind?: 'all' | 'direct' | undefined
   /** Effective chat notification state. True when mute is on or push notifications are disabled. */
   isMuted?: boolean
   /** Server-persisted conversation pin state for private and group chats. */
@@ -3074,7 +3124,7 @@ export interface ArkmeMessageCopyLinkResolveResult {
 
 export interface ArkmeTimelinePage {
   /** Cache state is independent of source completeness and never a server sync/ack cursor. */
-  cache?: { origin: 'local' | 'network'; persistence: 'committed' | 'unavailable' | 'deferred'; revision?: number; stale: boolean }
+  cache?: { origin: 'local' | 'network'; persistence: 'committed' | 'unavailable' | 'deferred'; revision?: number; stale: boolean; memberProfilesPending?: boolean; /** @internal */ windowGeneration?: string }
   unified?: import('./unified-chat-timeline.js').ArkmeUnifiedTimelineWindow
   source: ArkmeSourceItem
   items: ArkmeTimelineItem[]
@@ -3161,6 +3211,12 @@ export interface ArkmeSourceSendResult {
   /** Server-side moderation status (0/2=pass, 1=pending, 3=rejected), separated from delivery/hydration status. */
   auditStatus?: number
   sequence?: number
+  /** Authoritative server send time confirmed for a personal Record send. */
+  sendAtMillis?: number
+  /** Authoritative server record version confirmed for a personal Record send. */
+  recordVersion?: number
+  /** True when server record was already edited (v2+) or deleted, so local submitted content must not be rendered or retained as a placeholder. */
+  contentSuperseded?: true
   localState: 'synced' | 'failed'
   error?: string
   warningText?: string
@@ -3264,6 +3320,7 @@ export interface ArkmeSourceReadResult {
   sourceRef: string
   effectiveReadSequence: number
   unreadCount: number
+  mention?: { hasUnreadMention: boolean; unreadMentionKind?: ArkmeSourceItem['unreadMentionKind'] }
   /** Server frontier at which unreadCount was computed; optional for older Hosts. */
   latestSequence?: number
 }
@@ -3551,6 +3608,11 @@ export interface ArkmeGroupSettingsSnapshot {
   canRename: boolean
   canDissolve: boolean
   canLeave: boolean
+  canTransferOwner?: boolean
+  ownerDisplay?: import('./team-group-contract.js').GroupOwnerDisplay
+  actingAs?: import('./team-group-contract.js').GroupGovernanceActingAs
+  capabilities?: import('./team-group-contract.js').GroupGovernanceCapabilities
+  teamCount?: number
   messageDnd: boolean
   chatNotificationPolicyUpdatedAtMillis: number
 }
@@ -3654,6 +3716,10 @@ export interface ArkmeRecordingWorkbenchItem {
   itemRef: string
   transcriptSource: ArkmeRecordingTranscriptSource
   sessionKey: string
+  /** Opaque account-bound recording device/source identifier. */
+  originKey?: string
+  /** Exact imported filename for manual-import rows (shown on hover). */
+  originFileName?: string
   startAtMillis: number
   endAtMillis: number
   speakerNumber: number
@@ -3680,6 +3746,8 @@ export interface ArkmeRecordingPlayback {
   mimeType: string
   startOffsetMillis: number
   endOffsetMillis: number
+  /** Optional recording origin kind projected by jotmo-audio for client-side playback loudness normalization. */
+  originKind?: ArkmeRecordingOriginKind
 }
 
 export interface ArkmeRecordingSpeakerCandidate {
@@ -3979,6 +4047,8 @@ export interface ArkmeRecordingTranscriptPage extends ArkmeRecordingTranscriptSe
   viewRef: string
   /** Empty only when this snapshot has been read completely. */
   nextCursor: string
+  /** Full day recording origin catalog (preserved even when originKeys filters items). */
+  origins?: import('./recording-origin-shared.js').ArkmeRecordingOriginSummary[]
 }
 
 export interface ArkmeRecordingTranscriptPageOptions {
@@ -3986,6 +4056,8 @@ export interface ArkmeRecordingTranscriptPageOptions {
   window?: ArkmeRecordingWindow
   source?: ArkmeRecordingTranscriptSource
   cursor?: string
+  /** Optional opaque originKey filter tokens from a prior transcript page. */
+  originKeys?: readonly string[]
   signal?: AbortSignal | undefined
 }
 
@@ -4033,7 +4105,7 @@ export interface ArkmeRecordingSurfaceState {
 }
 
 export type ArkmeRecordingOverviewItem = Pick<ArkmeRecordingWorkbenchItem,
-  'itemId' | 'itemRef' | 'startAtMillis' | 'endAtMillis' | 'speakerKey' | 'speakerLabel' | 'speakerColorIndex' | 'speakerAvatarRef' | 'isBackground' | 'recordingBelongsToViewer' | 'playable' | 'activeRanges' | 'activeRangesComplete'> & {
+  'itemId' | 'itemRef' | 'originKey' | 'startAtMillis' | 'endAtMillis' | 'speakerKey' | 'speakerLabel' | 'speakerColorIndex' | 'speakerAvatarRef' | 'isBackground' | 'recordingBelongsToViewer' | 'playable' | 'activeRanges' | 'activeRangesComplete'> & {
     textPreview?: string
     textCount?: number
   }
@@ -4049,6 +4121,8 @@ export interface ArkmeRecordingCoverageInterval {
   endAtMillis: number
   sourceLabel: string
   status: 'saved' | 'processing' | 'local' | 'submitted' | 'recording'
+  originKey?: string
+  originDisplayName?: string
 }
 
 export interface ArkmeRecordingCoverage {
@@ -4691,6 +4765,8 @@ export type ArkmeChatClientEvent = {
   type: 'reconcile'
   revision: number
   connected: boolean
+  /** True when the server resumed from Last-Event-ID without missing events; skips full reconcile storms. */
+  resumed?: boolean
   refresh?: 'none' | 'if-stale' | 'force'
   connectionGeneration: number
   /** Latest server-owned full attention summary for Browser SSE reconnects. */
@@ -4726,6 +4802,7 @@ export type ArkmeChatClientEvent = {
   sourceKey?: string
   timelineItemKey?: string
   clear?: boolean
+  thoughtReplyRootUid?: string
   stream?: import('./record-thought-contract.js').ArkmeThoughtStreamUpdate
 } | {
   type: 'recall-policy-changed'
@@ -4771,7 +4848,7 @@ export type ArkmeChatClientEvent = {
 } | {
   type: 'projection-invalidated'
   revision: number
-  projection: 'chat_extensions' | 'team_codex' | 'message_annotations' | 'dsh_annotations' | 'offline_context' | 'official_notification' | 'miniapp_notifications' | 'recording_favorites' | 'record' | 'self_role' | 'topic-directory' | 'chat.direct_message_admission'
+  projection: 'chat_extensions' | 'team_codex' | 'message_annotations' | 'dsh_annotations' | 'offline_context' | 'official_notification' | 'miniapp_notifications' | 'docs_notifications' | 'recording_favorites' | 'record' | 'self_role' | 'topic-directory' | 'chat.direct_message_admission'
   /** Confirmed content-only writes may retain visible topic counts while revalidating. */
   retainTopicCounts?: boolean
   /** The connection reconcile event already owns the group interaction refresh. */
@@ -4800,6 +4877,7 @@ export type ArkmeChatClientEvent = {
   sourceKey?: string
   effectiveReadSequence: number
   unreadCount: number
+  mention?: NonNullable<ArkmeSourceReadResult['mention']>
   latestSequence?: number
 } | {
   type: 'read-receipts-invalidated'
@@ -4847,6 +4925,7 @@ export type ArkmePluginOperation =
   | 'team.app.group.request'
   | 'team.app.workspace.request'
   | 'team.app.public-card'
+  | 'team.app.member.set-role'
   | 'recordings.voice-triggers'
   | 'recordings.voice-triggers.rules.set'
   | 'recordings.voice-triggers.decide'
@@ -4867,6 +4946,8 @@ export type ArkmePluginOperation =
   | 'native-chat.annotations'
   | 'arko.models'
   | 'arko.ask'
+  | 'arko.companion.eligibility'
+  | 'arko.task.session'
   | 'arko.history'
   | 'arko.pending.read'
   | 'arko.run.status'
@@ -5145,6 +5226,7 @@ export type ArkmePluginOperation =
   | 'recordings.speech-statistics.occurrences'
   | 'recordings.speech-statistics.source'
   | 'calendar.day-review.state'
+  | 'calendar.day-review.month-status'
   | 'calendar.day-review.confirmation'
   | 'calendar.day-review.create'
   | 'calendar.day-review.result'
@@ -5329,6 +5411,7 @@ export type ArkmePluginOperation =
   | 'group.rename'
   | 'group.leave'
   | 'group.dissolve'
+  | 'group.owner.transfer'
   | 'group.report'
   | 'user.card'
   | 'chat.private.open'
@@ -5477,9 +5560,15 @@ export type ArkmeHostOperation = ArkmePluginOperation
   | 'topic.candidates'
   | 'source.record-delete'
   | 'source.record-topic.assign'
+  | 'source.members.presence'
   | 'provider.instance'
   | 'link.metadata'
   | 'share.preview'
+  | 'docs.open'
+  | 'docs.link.preview'
+  | 'docs.notifications.summary'
+  | 'docs.notifications.list'
+  | 'docs.notifications.mark-read'
   | 'directory.contact.profile'
   | 'directory.contact.remark.update'
   | 'directory.contact.world'
@@ -5531,6 +5620,7 @@ export type ArkmeHostOperation = ArkmePluginOperation
   | 'recordings.generate'
   | 'recordings.import.preflight'
   | 'recordings.import.strategies.register'
+  | 'recordings.import.source-tags.register'
   | 'recordings.import.tasks.register'
   | 'recordings.import.tasks.cancel'
   | 'recordings.import.tasks.fail'
@@ -5600,6 +5690,8 @@ export type ArkmeHostOperation = ArkmePluginOperation
   | 'arko.pending.prepare'
   | 'arko.pending.acknowledge'
   | 'arko.ask'
+  | 'arko.companion.eligibility'
+  | 'arko.task.session'
   | 'arko.run.status'
   | 'arko.cancel'
   | 'message-actions.copy-link'
@@ -5645,6 +5737,7 @@ export type ArkmeHostOperation = ArkmePluginOperation
   | 'miniapps.desktop.close'
   | 'miniapps.desktop.latest'
   | 'miniapps.desktop.grant'
+  | 'miniapps.desktop.grant-teams'
   | 'miniapps.desktop.bridge'
   | 'miniapps.desktop.wait-changes'
   | 'miniapps.desktop.notification-decline'

@@ -11,9 +11,16 @@ function consumeRecovery(budget: ViewRecoveryBudget, count = 1): void {
 
 /** One mounted day owns continuation and refresh. A revision replacement is
  * published atomically after restoring its loaded range; no mixed pages. */
-export function useRecordingTranscriptPages(page: ArkmeRecordingTranscriptPage | undefined, scope: string, onChange: (value: ArkmeRecordingTranscriptPage) => void) {
+export function useRecordingTranscriptPages(
+  page: ArkmeRecordingTranscriptPage | undefined,
+  scope: string,
+  onChange: (value: ArkmeRecordingTranscriptPage) => void,
+  originKeys?: readonly string[] | null,
+) {
   const latest = useRef(page), currentScope = useRef(scope), publish = useRef(onChange)
+  const latestOriginKeys = useRef(originKeys)
   latest.current = page; currentScope.current = scope; publish.current = onChange
+  latestOriginKeys.current = originKeys
   const active = useRef<{ controller: AbortController; promise: Promise<ArkmeRecordingTranscriptPage | undefined>;
     budget: ViewRecoveryBudget; recoveries: number }>()
   const publishedView = useRef(page?.viewRef)
@@ -58,8 +65,13 @@ export function useRecordingTranscriptPages(page: ArkmeRecordingTranscriptPage |
     }
     const fetchPage = async (cursor?: string) => {
       ensureCurrent()
+      const activeOriginKeys = latestOriginKeys.current
       const value = await callArkme<ArkmeRecordingTranscriptPage>('recordings.transcript.page', {
-        dateStamp: start.dateStamp, source: start.transcriptSource, ...(start.versionRef ? { versionRef: start.versionRef } : {}), ...(start.window ? { window: start.window } : {}), ...(cursor ? { cursor } : {}),
+        dateStamp: start.dateStamp, source: start.transcriptSource,
+        ...(start.versionRef ? { versionRef: start.versionRef } : {}),
+        ...(start.window ? { window: start.window } : {}),
+        ...(activeOriginKeys && activeOriginKeys.length > 0 ? { originKeys: activeOriginKeys } : {}),
+        ...(cursor ? { cursor } : {}),
       }, controller.signal)
       ensureCurrent()
       return value

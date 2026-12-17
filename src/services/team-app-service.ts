@@ -1,5 +1,6 @@
 import { ConversationRecallOwner, recallUnavailableError } from './conversation-recall-service.js'
 import { isBackendRouteUnavailable } from './service-error.js'
+// PARITY_SPEC: docs/feature-parity/team-group-owner.md (跨端对齐必读：团队管理员设置、外部团队邀请、团队群待处理邀请与能力判定)
 import {TeamMemberAddition} from './team-member-addition.js'
 import { teamHistoryOperation, teamHistoryChunk, type TeamHistoryAdapter } from './team-history-service.js'
 import type { TeamHistoryAction, TeamHistoryOptions } from '../team-history-contract.js'
@@ -45,7 +46,7 @@ import {
   normalizePreviewDisplayText,
   resolveArkmeMessagePreview,
 } from '../message-preview.js'
-import type { SourceService, ArkmeGroupAvatarSnapshotProjection } from './source-service.js'
+import { chatUnreadMentionKind, chatUnreadMentionState, type SourceService, type ArkmeGroupAvatarSnapshotProjection } from './source-service.js'
 import type { TeamMemberCandidatePort, TeamMemberCandidatePage, TeamMemberCandidateSource, TeamMemberAddResult } from '../team-member-add-contract.js'
 import { remapLongArticleAssets } from '../long-article-content.js'
 import { sharedAttachments, sharedAttachmentAt, sharedContentBlock, sharedForwardPreview } from '../team-external-chat-presentation.js'
@@ -204,6 +205,200 @@ export class TeamAppService {
     return id
   }
   async worldTeamRef(id: import('../record-owner-id.js').RecordOwnerId, actor: number): Promise<string> { return this.ref('team', { team_id: id }, actor) }
+  private async mapWithControlledConcurrency<T, R>(
+    items: readonly T[],
+    concurrency: number,
+    signal: AbortSignal | undefined,
+    fn: (item: T) => Promise<R>,
+  ): Promise<R[]> {
+    const out: R[] = new Array(items.length)
+    for (let i = 0; i < items.length; i += concurrency) {
+      signal?.throwIfAborted()
+      const slice = items.slice(i, i + concurrency)
+      const chunk = await Promise.all(slice.map((item) => fn(item)))
+      for (let j = 0; j < chunk.length; j++) {
+        out[i + j] = chunk[j]!
+      }
+    }
+    signal?.throwIfAborted()
+    return out
+  }
+  /**
+   * Host-only MiniApp grant helper: resolves multiple groups of opaque viewer-scoped `teamRef`s
+   * against ONE shared `/api/v1/team/list-mine` membership snapshot so batch multi-scope grants
+   * stay consistent even when the cross-grant union exceeds 200 refs. Each group is individually
+   * enforced to contain 1..200 valid team refs. NEVER exposes raw numeric `team_id`s to the renderer.
+   */
+  async resolveMiniAppTeamRefGroups(
+    groups: readonly (readonly string[])[],
+    signal?: AbortSignal,
+  ): Promise<Array<{ teamIds: number[]; validRefsByTeamId: Map<number, string>; teamIdByRef: Map<string, number> }>> {
+    if (!Array.isArray(groups) || groups.length === 0) {
+      throw new ArkmePluginError('miniapp-grant-team-required', '请至少选择 1 个团队', false, 400)
+    }
+    const normalizedGroups: string[][] = []
+    const uniqueRefs: string[] = []
+    const uniqueRefSet = new Set<string>()
+    for (const group of groups) {
+      if (!Array.isArray(group) || group.length === 0) {
+        throw new ArkmePluginError('miniapp-grant-team-required', '请至少选择 1 个团队', false, 400)
+      }
+      if (group.length > 200) {
+        throw new ArkmePluginError('miniapp-grant-team-limit', '单次最多选择 200 个团队', false, 400)
+      }
+      const cleaned: string[] = []
+      for (const rawRef of group) {
+        if (typeof rawRef !== 'string' || rawRef.trim() === '') {
+          throw new ArkmePluginError('miniapp-grant-team-invalid', '团队引用无效，请刷新团队列表后重试', false, 400)
+        }
+        const trimmedRef = rawRef.trim()
+        cleaned.push(trimmedRef)
+        if (!uniqueRefSet.has(trimmedRef)) {
+          uniqueRefSet.add(trimmedRef)
+          uniqueRefs.push(trimmedRef)
+        }
+      }
+      normalizedGroups.push(cleaned)
+    }
+    signal?.throwIfAborted()
+    const session = await this.runtime.requireSession()
+    const actor = session.userId
+    const data = obj(await this.runtime.authenticatedTeamPost('/api/v1/team/list-mine', {}, session, signal, true))
+    const memberTeamIds = new Set<number>()
+    for (const rawTeam of list(data.teams)) {
+      const id = recordOwnerId(rawTeam.team_id)
+      if (typeof id === 'number' && Number.isSafeInteger(id) && id > 0) {
+        memberTeamIds.add(id)
+      }
+    }
+    const decodedIds = await this.mapWithControlledConcurrency(
+      uniqueRefs,
+      12,
+      signal,
+      async (trimmedRef) => {
+        const decoded = await this.open('team', trimmedRef, actor)
+        if (decoded.environment !== this.runtime.config.environment) {
+          throw invalid()
+        }
+        const id = recordOwnerId(decoded.team_id)
+        if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0 || !memberTeamIds.has(id)) {
+          throw new ArkmePluginError('miniapp-grant-team-forbidden', '所选团队无效或你已不是该团队成员，请刷新团队列表后重试', false, 403)
+        }
+        return id
+      },
+    )
+    const idByUniqueRef = new Map<string, number>()
+    for (let i = 0; i < uniqueRefs.length; i++) {
+      idByUniqueRef.set(uniqueRefs[i]!, decodedIds[i]!)
+    }
+    signal?.throwIfAborted()
+    const current = await this.runtime.accountScopedSession()
+    if (!current || current.userId !== actor || current.refreshToken !== session.refreshToken) {
+      throw new ArkmePluginError('team-account-changed', '登录账号已变化，请重新打开授权页面', false, 409)
+    }
+    return normalizedGroups.map((cleaned) => {
+      const validRefsByTeamId = new Map<number, string>()
+      const teamIdByRef = new Map<string, number>()
+      for (const trimmedRef of cleaned) {
+        const id = idByUniqueRef.get(trimmedRef)!
+        if (!validRefsByTeamId.has(id)) {
+          validRefsByTeamId.set(id, trimmedRef)
+        }
+        teamIdByRef.set(trimmedRef, id)
+      }
+      const teamIds = [...validRefsByTeamId.keys()].sort((a, b) => a - b)
+      if (teamIds.length === 0 || teamIds.length > 200) {
+        throw new ArkmePluginError('miniapp-grant-team-invalid', '有效团队数量必须在 1..200 之间', false, 400)
+      }
+      return { teamIds, validRefsByTeamId, teamIdByRef }
+    })
+  }
+  async resolveMiniAppTeamRefs(
+    teamRefs: readonly string[],
+    signal?: AbortSignal,
+  ): Promise<{ teamIds: number[]; validRefsByTeamId: Map<number, string>; teamIdByRef: Map<string, number> }> {
+    const [resolved] = await this.resolveMiniAppTeamRefGroups([teamRefs], signal)
+    return resolved!
+  }
+  /**
+   * Host-only MiniApp grant helper: reverse-maps stored numeric `allowed_team_ids`
+   * against the current account's `list-mine` teams into opaque `teamRef`s for renderer UI
+   * check-box hydration. NEVER exposes raw numeric `team_id`s to the renderer.
+   */
+  async projectMiniAppGrantedTeamRefs(
+    input: {
+      grantsByScope: ReadonlyMap<string, readonly number[]>
+      candidateTeamRefs?: readonly string[]
+    },
+    signal?: AbortSignal,
+  ): Promise<{ teams: Array<ArkmeTeam & { key: string }>; grantedTeamRefsByScope: Record<string, string[]> }> {
+    signal?.throwIfAborted()
+    const session = await this.runtime.requireSession()
+    const actor = session.userId
+    const data = obj(await this.runtime.authenticatedTeamPost('/api/v1/team/list-mine', {}, session, signal, true))
+    const rawTeams = list(data.teams)
+    const teams: Array<ArkmeTeam & { key: string }> = []
+    const memberTeamIds = new Set<number>()
+    const teamRefById = new Map<number, string>()
+    const projectedTeams = await this.mapWithControlledConcurrency(
+      rawTeams,
+      12,
+      signal,
+      async (rawTeam) => ({ rawTeam, projected: await this.team(rawTeam, actor) }),
+    )
+    for (const { rawTeam, projected } of projectedTeams) {
+      const id = recordOwnerId(rawTeam.team_id)
+      teams.push(projected)
+      if (typeof id === 'number' && Number.isSafeInteger(id) && id > 0) {
+        memberTeamIds.add(id)
+        teamRefById.set(id, projected.teamRef)
+      }
+    }
+    if (Array.isArray(input.candidateTeamRefs) && input.candidateTeamRefs.length > 0) {
+      const candidates = input.candidateTeamRefs
+        .slice(0, 500)
+        .filter((rawRef): rawRef is string => typeof rawRef === 'string' && rawRef.trim() !== '')
+        .map((rawRef) => rawRef.trim())
+      const decodedCandidates = await this.mapWithControlledConcurrency(
+        candidates,
+        12,
+        signal,
+        async (trimmedRef): Promise<{ id: number; ref: string } | undefined> => {
+          try {
+            const decoded = await this.open('team', trimmedRef, actor)
+            if (decoded.environment !== this.runtime.config.environment) return undefined
+            const id = recordOwnerId(decoded.team_id)
+            if (typeof id === 'number' && Number.isSafeInteger(id) && id > 0 && memberTeamIds.has(id)) {
+              return { id, ref: trimmedRef }
+            }
+          } catch {
+            // Ignore stale or unrelated candidate teamRef entries
+          }
+          return undefined
+        },
+      )
+      for (const entry of decodedCandidates) {
+        if (entry) {
+          teamRefById.set(entry.id, entry.ref)
+        }
+      }
+    }
+    signal?.throwIfAborted()
+    const grantedTeamRefsByScope: Record<string, string[]> = {}
+    for (const [scope, ids] of input.grantsByScope.entries()) {
+      const refs: string[] = []
+      const seen = new Set<string>()
+      for (const id of ids) {
+        const ref = teamRefById.get(id)
+        if (ref && !seen.has(ref)) {
+          seen.add(ref)
+          refs.push(ref)
+        }
+      }
+      grantedTeamRefsByScope[scope] = refs
+    }
+    return { teams, grantedTeamRefsByScope }
+  }
   async resolveConversation(ref:string,actor:number):Promise<{conversation_uid:string;side:TeamSide}>{
     const value=await this.open('conversation',ref,actor)
     if(!str(value.conversation_uid)||!['team','external'].includes(str(value.side)))throw invalid()
@@ -616,11 +811,20 @@ export class TeamAppService {
     return { available: data.available === true, reason: str(data.reason) }
   }
 
+  async resolveTeamId(teamRef: string, actorUserId: number): Promise<string> {
+    const opened = await this.open('team', teamRef, actorUserId)
+    const id = String(recordOwnerId(opened.team_id))
+    if (opened.environment !== this.runtime.config.environment || !/^[1-9][0-9]*$/.test(id)) throw invalid()
+    return id
+  }
+
   private async groupOperation(operation:TeamAppOperation,p:Record<string,unknown>,session:ArkmeSessionCredentials,signal?:AbortSignal):Promise<unknown> {
     const actor=session.userId
-    const source = operation==='team.app.group.directory'||operation==='team.app.group.status' ? undefined
-      : await this.contacts?.openSourceRef?.(str(p.sourceRef),actor)
-    if (source && source.kind!=='group_chat' || !source && operation!=='team.app.group.directory'&&operation!=='team.app.group.status') throw invalid()
+    const commandAction = operation==='team.app.group.join' ? 'join' : str(p.action)
+    const isInviteRespond = operation==='team.app.group.command' && (commandAction==='accept_invite' || commandAction==='decline_invite')
+    const needsSource = operation!=='team.app.group.directory' && operation!=='team.app.group.invites' && operation!=='team.app.group.status' && !isInviteRespond
+    const source = needsSource ? await this.contacts?.openSourceRef?.(str(p.sourceRef),actor) : undefined
+    if (source && source.kind!=='group_chat' || !source && needsSource) throw invalid()
     const call = async (path: string, body: Record<string, unknown>, read = true) => {
       try {
         return obj(await this.runtime.authenticatedChatPost(`/api/v1/chats/team-group/${path}`, body, session, signal,
@@ -642,25 +846,76 @@ export class TeamAppService {
       const memberships=new Map(list(raw.team_memberships).map(m=>[str(m.team_id),m]))
       const teams=await Promise.all(list(raw.teams).map(async t=>{
         const member=memberships.get(str(t.team_id)),team=await this.team(t,actor)
-        return {...team,joined:member?.active===true,revision:num(member?.revision)}
+        const teamRole = num(t.team_role)
+        const canManageTeam = teamRole === 1 || teamRole === 2 || (teamRole === 0 && (t.membership_kind === 'owner' || team.currentUserRole === 'owner' || team.currentUserRole === 'admin'))
+        return {...team,joined:member?.active===true,revision:num(member?.revision),canManageTeam,...(teamRole > 0 ? { teamRole } : {})}
       }))
-      return {state:'ready',teams} satisfies TeamGroupJoinContext
+      const rawPolicy = str(raw.team_join_policy)
+      const teamJoinPolicy = (rawPolicy === 'open' || rawPolicy === 'disabled' || rawPolicy === 'approval_required') ? rawPolicy : undefined
+      const rawOwner = raw.owner_display && typeof raw.owner_display === 'object' ? obj(raw.owner_display) : undefined
+      const ownerDisplay = rawOwner && (rawOwner.kind === 'team' || rawOwner.kind === 'user')
+        ? {
+          kind: rawOwner.kind as 'team' | 'user',
+          ...(num(rawOwner.user_id) > 0 ? { userId: num(rawOwner.user_id) } : {}),
+          ...(str(rawOwner.team_id) ? { teamId: str(rawOwner.team_id) } : {}),
+          name: str(rawOwner.name),
+          ...(str(rawOwner.jotmo_id) ? { jotmoId: str(rawOwner.jotmo_id) } : {}),
+          ...(str(rawOwner.avatar_url) ? { avatarUrl: str(rawOwner.avatar_url) } : {}),
+        }
+        : undefined
+      return {
+        state:'ready',
+        teams,
+        ...(raw.can_invite_external_team === true ? { canInviteExternalTeam: true } : {}),
+        ...(teamJoinPolicy ? { teamJoinPolicy } : {}),
+        ...(ownerDisplay ? { ownerDisplay } : {}),
+      } satisfies TeamGroupJoinContext
     }
     if(operation==='team.app.group.status') {
       if(!/^[A-Za-z0-9._:-]{1,128}$/.test(str(p.requestUid)))throw invalid()
       return this.groupCommandResult(await call('status',{request_uid:p.requestUid}),actor)
     }
     if(operation==='team.app.group.join'||operation==='team.app.group.command') {
-      const action=operation==='team.app.group.join'?'join':str(p.action)
-      const team=await this.open('team',p.teamRef,actor),id=String(recordOwnerId(team.team_id))
-      if(team.environment!==this.runtime.config.environment||!/^[1-9][0-9]*$/.test(id)||!['join','leave','remove','approve','reject'].includes(action)
-        ||!/^[A-Za-z0-9._:-]{1,128}$/.test(str(p.requestUid))||!Number.isSafeInteger(p.expectedRevision)||Number(p.expectedRevision)<0)throw invalid()
+      const action=commandAction
+      const allowedActions = ['join','leave','remove','approve','reject','invite','accept_invite','decline_invite']
+      if(!allowedActions.includes(action)||!/^[A-Za-z0-9._:-]{1,128}$/.test(str(p.requestUid))||!Number.isSafeInteger(p.expectedRevision)||Number(p.expectedRevision)<0)throw invalid()
       const admission=p.admissionRef?await this.open('group-admission',p.admissionRef,actor):undefined
+      if(isInviteRespond) {
+        if(!admission||admission.environment!==this.runtime.config.environment||!str(admission.group)||!str(admission.team)||!str(admission.admission_uid))throw invalid()
+        return this.groupCommandResult(await call('command',{
+          action,
+          chat_session_uid:str(admission.group),
+          team_id:str(admission.team),
+          request_uid:p.requestUid,
+          expected_revision:p.expectedRevision,
+          target_request_uid:str(admission.admission_uid),
+        },false),actor)
+      }
+      const targetJotmoId = str(p.targetTeamJotmoId).trim().replace(/^@+/, '')
+      if (targetJotmoId && !/^[A-Za-z0-9_.-]{1,64}$/.test(targetJotmoId)) throw invalid()
+      const inviteNote = Array.from(str(p.inviteNote).trim()).slice(0, 200).join('')
+      let id = ''
+      if (p.teamRef) {
+        const team=await this.open('team',p.teamRef,actor)
+        id=String(recordOwnerId(team.team_id))
+        if(team.environment!==this.runtime.config.environment||!/^[1-9][0-9]*$/.test(id))throw invalid()
+      } else if (action !== 'invite' || !targetJotmoId) {
+        throw invalid()
+      }
       if((action==='approve'||action==='reject')!==!!admission || admission&&(admission.environment!==this.runtime.config.environment||admission.group!==group||admission.team!==id||!str(admission.admission_uid)))throw invalid()
-      return this.groupCommandResult(await call('command',{action,chat_session_uid:group,team_id:id,request_uid:p.requestUid,expected_revision:p.expectedRevision,...(admission?{target_request_uid:admission.admission_uid}:{})},false),actor)
+      return this.groupCommandResult(await call('command',{
+        action,
+        chat_session_uid:group,
+        ...(id ? { team_id: id } : {}),
+        ...(targetJotmoId ? { target_team_jotmo_id: targetJotmoId } : {}),
+        ...(inviteNote ? { invite_note: inviteNote } : {}),
+        request_uid:p.requestUid,
+        expected_revision:p.expectedRevision,
+        ...(admission?{target_request_uid:admission.admission_uid}:{}),
+      },false),actor)
     }
-    const kind=operation==='team.app.group.directory'?'directory':operation==='team.app.group.participants'?'participants':'approvals'
-    const team=kind==='directory'?await this.open('team',p.teamRef,actor):undefined
+    const kind=operation==='team.app.group.directory'?'directory':operation==='team.app.group.invites'?'invites':operation==='team.app.group.participants'?'participants':'approvals'
+    const team=(kind==='directory'||kind==='invites')?await this.open('team',p.teamRef,actor):undefined
     if(team&&(team.environment!==this.runtime.config.environment||!/^[1-9][0-9]*$/.test(String(recordOwnerId(team.team_id)))))throw invalid()
     const scope=group??String(recordOwnerId(team?.team_id))
     const after=p.cursor?await this.open('group-page',p.cursor,actor):undefined
@@ -677,12 +932,52 @@ export class TeamAppService {
     }
     let items=await Promise.all(list(raw.items).map(async row=>{
       if(kind==='directory')return this.groupSource(row,actor,String(recordOwnerId(team!.team_id)))
-      const admission=obj(row.admission),display=kind==='approvals'?obj(row.team):row
-      const id=kind==='approvals'?str(obj(admission.command).team_id):str(row.team_id)
+      const admission=obj(row.admission),display=kind==='approvals'||kind==='invites'?obj(row.team):row
+      const id=kind==='approvals'||kind==='invites'?str(obj(admission.command).team_id):str(row.team_id)
       if(!/^[1-9][0-9]*$/.test(id))throw invalid()
       const teamRef=await this.ref('team',{team_id:id},actor)
-      if(kind==='participants')return {key:await new GroupTeamMentionCodec(this.runtime).key(source!,row),mentionRef:await new GroupTeamMentionCodec(this.runtime).seal(source!,row),teamRef,name:str(row.team_name),jotmoId:str(row.team_jotmo_id),revision:num(row.revision),canLeave:row.can_leave===true}
-      return {key:await this.key(`group-approval:${str(admission.admission_uid)}`,actor),revision:num(row.expected_revision),teamRef,name:str(display.name),jotmoId:str(display.jotmo_id),requestedAt:num(admission.accepted_at),admissionRef:await this.ref('group-admission',{group,team:id,admission_uid:admission.admission_uid},actor)}
+      if(kind==='participants') {
+        const isOwner = str(row.role) === 'owner'
+        return {
+          key:await new GroupTeamMentionCodec(this.runtime).key(source!,row),
+          mentionRef:await new GroupTeamMentionCodec(this.runtime).seal(source!,row),
+          teamRef,
+          name:str(row.team_name),
+          jotmoId:str(row.team_jotmo_id),
+          revision:num(row.revision),
+          canLeave:row.can_leave===true,
+          role:isOwner?'owner' as const:'member' as const,
+          isOwner,
+          ...(num(row.visible_from_seq) > 0 ? { visibleFromSeq: num(row.visible_from_seq) } : {}),
+        }
+      }
+      if(kind==='invites') {
+        const inviteChatUid = str(row.chat_session_uid) || str(obj(admission.command).chat_session_uid)
+        const inviteNote = str(row.invite_note) || str(obj(admission.command).invite_note)
+        return {
+          key:await this.key(`group-invite:${str(admission.admission_uid)}`,actor),
+          revision:num(row.expected_revision),
+          admissionRef:await this.ref('group-admission',{group:inviteChatUid,team:id,admission_uid:admission.admission_uid},actor),
+          chatSessionUid:inviteChatUid,
+          groupTitle:str(row.group_title) || '群聊',
+          teamRef,
+          teamName:str(display.name),
+          teamJotmoId:str(display.jotmo_id),
+          ...(inviteNote ? { inviteNote } : {}),
+          requestedAt:num(admission.accepted_at),
+        }
+      }
+      const inviteNote = str(obj(admission.command).invite_note)
+      return {
+        key:await this.key(`group-approval:${str(admission.admission_uid)}`,actor),
+        revision:num(row.expected_revision),
+        teamRef,
+        name:str(display.name),
+        jotmoId:str(display.jotmo_id),
+        requestedAt:num(admission.accepted_at),
+        ...(inviteNote ? { inviteNote } : {}),
+        admissionRef:await this.ref('group-admission',{group,team:id,admission_uid:admission.admission_uid},actor),
+      }
     }))
     if(kind==='directory')items=await this.groupSourcesAvatars(items as import('../types.js').ArkmeSourceItem[],list(raw.items),actor,signal)
     const next=kind==='participants'?raw.next_team_id:raw.next_after
@@ -691,7 +986,7 @@ export class TeamAppService {
   }
 
   private async groupCommandResult(raw:Record<string,unknown>,actor:number):Promise<TeamGroupCommandResult> {
-    const states:Record<string,TeamGroupCommandResult['state']>={joined:'joined',already_joined:'joined',pending_approval:'pending',rejected:'rejected',left:'left',removed:'removed',not_found:'not_found'}
+    const states:Record<string,TeamGroupCommandResult['state']>={joined:'joined',already_joined:'joined',pending_approval:'pending',invited:'invited',rejected:'rejected',left:'left',removed:'removed',not_found:'not_found'}
     const state=states[str(raw.state)]
     if(!state)throw invalid()
     if(state==='not_found')return {state,accessStatus:'unavailable'}
@@ -734,12 +1029,14 @@ export class TeamAppService {
     const senderName = str(relation.display_name_snapshot)
     const sender = representation ? `${senderName || '群成员'} [${representation.name}]` : senderName
     const omitSenderPrefix = activityWon || isArkmeMutedPreviewText(preview)
+    const hasUnreadMention = num(unread.unread_count) > 0 && chatUnreadMentionState(unread) === true
     const latestPreviewState = normalizeLatestPreviewState(presentation.latest_preview_state ?? presentation.latestPreviewState)
     return {
       ...source,
       unreadCount: num(unread.unread_count),
       badgeUnreadCount: num(unread.unread_count),
-      hasUnreadMention: unread.has_unread_attention === true,
+      hasUnreadMention,
+      unreadMentionKind: hasUnreadMention ? chatUnreadMentionKind(unread) : undefined,
       latestPreview: preview ? (!omitSenderPrefix && sender ? `${sender}：${preview}` : preview) : '',
       ...(latestPreviewState === undefined ? {} : { latestPreviewState }),
       latestSequence: num(unread.session_last_seq),
@@ -777,7 +1074,12 @@ export class TeamAppService {
   private async workspaceRows(raw:Record<string,unknown>,actor:number,teamId:string,signal?:AbortSignal):Promise<import('../team-group-contract.js').TeamWorkspaceEntry[]> {
     const items=await Promise.all(list(raw.items).map(async row=>{
         const key=await this.key(`workspace:${str(row.key)}`,actor),activityAt=num(row.activity_at)
-        if(row.conversation_kind==='team_group')return {kind:'group' as const,key,activityAt,source:await this.groupSource(obj(row.group),actor,teamId),entryKey:teamEntryCloudKey(actor,'group',`${teamId}:${str(obj(row.group).chat_session_uid)}`),entryRef:await this.ref('entry-group',{team_id:recordOwnerId(teamId),group_uid:obj(row.group).chat_session_uid},actor)}
+        if(row.conversation_kind==='team_group'){
+          const rawGroup=obj(row.group)
+          const ownerTeamId=typeof rawGroup.owner_team_id==='number'&&Number.isFinite(rawGroup.owner_team_id)?String(rawGroup.owner_team_id):str(rawGroup.owner_team_id).trim()
+          const isOwner=(str(rawGroup.owner_kind)==='team'&&ownerTeamId===teamId)||str(obj(rawGroup.membership).role)==='owner'
+          return {kind:'group' as const,key,activityAt,source:await this.groupSource(rawGroup,actor,teamId),entryKey:teamEntryCloudKey(actor,'group',`${teamId}:${str(rawGroup.chat_session_uid)}`),entryRef:await this.ref('entry-group',{team_id:recordOwnerId(teamId),group_uid:rawGroup.chat_session_uid},actor),...(isOwner?{isOwner:true}:{})}
+        }
         const c=obj(row.conversation)
         if(row.conversation_kind!=='team_direct'||String(recordOwnerId(c.team_id))!==teamId||c.side!=='team')throw invalid()
         return {kind:'customer' as const,key,activityAt,conversation:{...await this.conversation(c,actor),...(row.source_card?{hasGroupSources:true}:{})},...(row.source_card?{sourceCard:await this.sourceCard(obj(row.source_card),actor,str(c.conversation_uid))}:{})}
@@ -866,7 +1168,7 @@ export class TeamAppService {
     const actor = session.userId
     if (operation === 'team.app.group.request') {
       const request=obj(p.request), kind=str(request.operation)
-      if (!['join-context','command','status','participants','approvals','directory'].includes(kind)) throw invalid()
+      if (!['join-context','command','status','participants','approvals','directory','invites'].includes(kind)) throw invalid()
       return this.dispatch(`team.app.group.${kind}` as TeamAppOperation, {...(kind==='command'?obj(request.command):request),expectedAccountKey:p.expectedAccountKey},session,post,signal)
     }
     if(operation==='team.app.workspace.request') {
@@ -1160,7 +1462,7 @@ export class TeamAppService {
             userRef: await this.ref('member', { team_id: id, user_id: recordOwnerId(v.user_id) }, actor), displayName: str(v.display_name) || '用户',
             ...(v.jotmo_id ? { jotmoId: str(v.jotmo_id), ...presentations.get(str(v.jotmo_id)) } : {}),
             identityState: v.identity_state === 'ready' ? 'ready' as const : v.identity_state === 'unavailable' ? 'unavailable' as const : 'incomplete' as const,
-            role: role(v.role), joinedAtMillis: num(v.joined_at), canRemove: v.can_remove === true,
+            role: role(v.role), joinedAtMillis: num(v.joined_at), canRemove: v.can_remove === true, canSetRole: v.can_set_role === true,
             codexSync: readTeamMemberCodexSync(v.codex_sync),
           }))),
         } satisfies TeamMembers
@@ -1168,6 +1470,14 @@ export class TeamAppService {
       case 'team.app.member.remove': {
         const ref = await this.open('member', p.userRef, actor)
         return await post('members/remove', { team_id: ref.team_id, target_user_id: ref.user_id })
+      }
+      case 'team.app.member.set-role': {
+        const ref = await this.open('member', p.userRef, actor)
+        const targetUserId = String(recordOwnerId(ref.user_id))
+        if (targetUserId === String(actor)) throw invalid()
+        const targetRole = p.role === 'admin' || p.role === 2 ? 2 : p.role === 'member' || p.role === 3 ? 3 : 0
+        if (targetRole !== 2 && targetRole !== 3) throw invalid()
+        return await post('members/set-role', { team_id: String(recordOwnerId(ref.team_id)), target_user_id: targetUserId, role: targetRole }, false, { stringIdFields: ['team_id', 'target_user_id'] })
       }
       case 'team.app.leave': return await post('members/leave', { team_id: await teamID() })
       case 'team.app.create.check': return await this.checkTeamJotmoId(str(p.jotmoId).trim(), session, signal)
@@ -1259,7 +1569,7 @@ export class TeamAppService {
         }))
         return {state:'ready',membershipPolicy:'independent',groupJoinAt:num(raw.group_join_at),teams} satisfies TeamGroupContext
       }
-      case 'team.app.group.join-context': case 'team.app.group.join': case 'team.app.group.directory':
+      case 'team.app.group.join-context': case 'team.app.group.join': case 'team.app.group.directory': case 'team.app.group.invites':
       case 'team.app.group.command': case 'team.app.group.status': case 'team.app.group.participants': case 'team.app.group.approvals':
         return this.groupOperation(operation,p,session,signal)
       case 'team.app.members.add': case 'team.app.members.add-recover': case 'team.app.members.add-retry': case 'team.app.members.add-ack': {

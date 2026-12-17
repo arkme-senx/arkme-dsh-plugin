@@ -103,6 +103,11 @@ describe('Arkme send-to-self source list', () => {
       activeAtMillis: 1, unreadCount: 1, hasUnreadMention: true, latestPreview: '私聊消息',
     }
 
+    const later = { ...groupChat, unreadMentionKind: 'all' as const, latestPreview: '后续普通消息' }
+    expect(arkmeRootChatPreview(later)).toBe('[@所有人] 后续普通消息')
+    expect(arkmeRootChatPreview({ ...later, unreadMentionKind: 'direct' })).toBe('[有人@我] 后续普通消息')
+    expect(arkmeRootChatPreview({ ...later, hasUnreadMention: false })).toBe('后续普通消息')
+    expect(arkmeRootChatPreview({ ...later, privacyLocked: true })).toBe('')
     expect(arkmeRootChatPreview(groupChat)).toBe('[有人@我] @所有人 开会')
     expect(arkmeRootChatPreviewParts(groupChat)).toEqual({ mentionPrefix: '[有人@我] ', preview: '@所有人 开会' })
     expect(arkmeRootChatUnreadPlacement(groupChat)).toBe('avatar')

@@ -7,10 +7,12 @@ import { ClockIcon as Clock } from '@phosphor-icons/react/dist/csr/Clock'
 import { StackIcon as Stack } from '@phosphor-icons/react/dist/csr/Stack'
 import { CheckCircleIcon as CheckCircle } from '@phosphor-icons/react/dist/csr/CheckCircle'
 import { RecordingDetailRow } from './RecordingDetailRow.js'
+import { OriginKindIcon } from './RecordingOriginBadge.js'
 import mapCss from '../location-quick-view.css?inline'
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { recordingDeviceLabel, type RecordingSnapshot, type RecordingUploadLocation } from '../../recording-snapshot.js'
+import { distinctOriginSourceTag, localizedOriginDisplayName, originProvenanceLabel, originUploadChannelLabel } from './recording-origin-presentation.js'
 import { recordingFileStatusLabel, type RecordingFile } from './recording-day-files.js'
 import { recordingDisplayName } from './recording-display-name.js'
 import { recordingAudioDurationLabel } from './recording-audio-duration.js'
@@ -60,14 +62,52 @@ export function RecordingSnapshotDialog({ file, accountKey, onClose }: { file: R
   const duration = durationCandidate && Number.isFinite(durationCandidate) && durationCandidate > 0 ? durationCandidate : undefined
   const uploadStatus = data?.status === 'uploaded' ? tr('上传完成') : data?.status === 'uploading' ? tr('正在上传')
     : ['preparing', 'paused', 'uploading', 'failed', 'cancelled', 'incomplete'].includes(file.status) ? tr(recordingFileStatusLabel(file)) : tr('尚未确认上传完成')
+  const origin = data?.origin ?? ('origin' in file ? file.origin : undefined)
+  const localSourceTag = 'importRef' in file ? file.sourceTag?.trim() || undefined : undefined
+  const isImportFallback = !origin && (data?.recording_device?.upload_channel === 'pc_import' || data?.recording_device?.upload_channel === 'mobile_import' || localSourceTag !== undefined)
+  const isCaptureDevice = origin
+    ? (origin.originKind === 'pendant' || origin.originKind === 'legacy_hardware' || origin.originKind === 'desktop_mic' || origin.originKind === 'mobile_mic')
+    : (Boolean(data?.recording_device) && !isImportFallback)
+  const originRowIcon = origin
+    ? <OriginKindIcon kind={origin.originKind} size={22} />
+    : isImportFallback
+      ? <OriginKindIcon kind="manual_import" size={22} />
+      : isCaptureDevice
+        ? <Microphone size={22} weight="regular" />
+        : <OriginKindIcon kind="legacy_unknown" size={22} />
+  const ownerSerial = origin?.originKind === 'pendant' ? data?.recording_device?.serial_number?.trim() : undefined
+  const extraTag = origin ? distinctOriginSourceTag(origin) : undefined
+  const localizedOriginName = origin ? localizedOriginDisplayName(origin) : undefined
+  const deviceLabel = origin
+    ? `${localizedOriginName}${ownerSerial && !localizedOriginName!.includes(ownerSerial) ? ` (${ownerSerial})` : ''}${extraTag ? ` · ${extraTag}` : ''}`
+    : localSourceTag
+      ? localSourceTag
+      : data?.recording_device?.upload_channel === 'pc_import'
+        ? tr('PC 手动上传')
+        : data?.recording_device?.upload_channel === 'mobile_import'
+          ? tr('手机手动导入')
+          : recordingDeviceLabel(data?.recording_device, tr('未记录'))
+  const sourceParts: string[] = []
+  if (origin) {
+    sourceParts.push(`${originUploadChannelLabel(origin.uploadChannel)} · ${originProvenanceLabel(origin.provenance)}`)
+    // Legacy/old-client FileUpload sessions defaulted recording_kind=2 for billing;
+    // never append contradictory "全天候录音" alongside a manual_import origin.
+    const isContradictoryDefaultAllDay = origin.originKind === 'manual_import' && data?.recording_kind === 2
+    if (!isContradictoryDefaultAllDay && (data?.recording_kind === 1 || data?.recording_kind === 2 || data?.recording_kind === 3)) {
+      sourceParts.push(source)
+    }
+  } else {
+    sourceParts.push(source)
+  }
+  const sourceDetail = sourceParts.join(' · ')
   const rows = [
     [tr('上传地点'), validPoint ? location?.address || `${latitude.toFixed(6)}, ${longitude.toFixed(6)}` : tr(recordingLocationStatus(location))],
-    [tr('录音设备'), recordingDeviceLabel(data?.recording_device, tr('未记录'))],
+    [tr(isCaptureDevice ? '录音设备' : '录音来源'), deviceLabel],
     [tr('录音开始时间'), instant(startAt)],
     [tr('录音结束时间'), instant(endAt)],
     [tr('完成上传'), instant(data?.upload_completed_at)],
     [tr('时长'), duration === undefined ? tr('未记录') : recordingAudioDurationLabel(duration)],
-    [tr('来源'), source],
+    [tr('来源'), sourceDetail],
     [tr('上传状态'), uploadStatus],
   ]
   const rowIcons = [MapPin, Microphone, Play, Stop, CloudArrowUp, Clock, Stack, CheckCircle]
@@ -84,7 +124,8 @@ export function RecordingSnapshotDialog({ file, accountKey, onClose }: { file: R
     {error && <p role="alert" style={{ color: theme.danger }}>{error} <button type="button" onClick={() => setAttempt(value => value + 1)}>{tr('重试')}</button></p>}
     <dl style={{ margin: '16px 0 0' }}>{rows.map(([label, value], index) => {
       const Icon = rowIcons[index]!
-      return <RecordingDetailRow key={label} icon={<Icon size={22} weight="regular" />} label={label!} value={value!} />
+      const iconNode = index === 1 ? originRowIcon : <Icon size={22} weight="regular" />
+      return <RecordingDetailRow key={label} icon={iconNode} label={label!} value={value!} />
     })}</dl>
     <p style={{ marginBottom: 0, color: '#8e8e93', fontSize: 12 }}>{tr('时区：{timeZone}', { timeZone: timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone })}</p>
   </dialog>, document.body)

@@ -8,7 +8,13 @@ import { GeneratedArtifacts } from '../generated-artifacts.js'
 import { consumeArkoExport } from '../arko-history-export.js'
 import type { ArkmeArkoHistoryQuery, ArkmeArkoSearchQuery, ArkmeArkoMessagePage, ArkmeArkoSearchPage, ArkmeArkoContextQuery, ArkmeArkoContextWindow, ArkmeArkoExport, ArkmeArkoExportProgress } from '../arko-history-contract.js'
 import { randomUUID } from 'node:crypto'
-import { isValidArkoPendingTurn, type ArkmeArkoPendingTurn, type ArkmeArkoStoredTurn } from '../arko-turn-contract.js'
+import {
+  ARKO_INPUT_FILE_MAX_BYTES,
+  isAllowedArkoInputFileMime,
+  isValidArkoPendingTurn,
+  type ArkmeArkoPendingTurn,
+  type ArkmeArkoStoredTurn,
+} from '../arko-turn-contract.js'
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
 import type {
   ArkmeArkoAskResult,
@@ -985,12 +991,14 @@ export class ArkoService {
       replyToRunUid?: string
       replyToAssistantMsgId?: number
       imageFileRefs?: readonly string[]
+      inputFileRef?: string
       expectedUserId?: number
       delegated?: {
         scope?: string
         name?: string
       }
       delegatedCreationSource?: import('../creation-context.js').DelegatedCreationSource
+      companionScreenContext?: Record<string, unknown>
       signal?: AbortSignal
     } = {},
   ): Promise<ArkmeArkoAskResult> {
@@ -1004,6 +1012,7 @@ export class ArkoService {
       const turn=previous.turn
       if (turn.text!==text || (options.sessionId!==undefined && turn.sessionId!==options.sessionId)
         || JSON.stringify(turn.images?.map(file=>file.fileRef) ?? [])!==JSON.stringify(options.imageFileRefs ?? [])
+        || (turn.inputFile?.fileRef ?? '')!==(options.inputFileRef?.trim() ?? '')
         || turn.replyToRunUid!==(options.replyToRunUid?.trim() || undefined)
         || turn.replyToAssistantMsgId!==options.replyToAssistantMsgId
         || (options.modelRouteKey!==undefined && turn.modelRouteKey!==options.modelRouteKey)) {
@@ -1033,8 +1042,14 @@ export class ArkoService {
       throw new ArkmePluginError('arko-model-route-invalid', '请选择有效的 Arko 模型', false)
     }
     const imageFileRefs = options.imageFileRefs ?? []
+    const inputFileRef = options.inputFileRef?.trim() ?? ''
+    if (imageFileRefs.length > 0 && inputFileRef !== '') {
+      throw new ArkmePluginError('arko-attachment-conflict', '单条消息不能同时附加图片组和文件，请分开发送', false, 400)
+    }
     let attachments: ArkmeUploadedAsset[] = []
     let files: ArkmeLocalFile[] = previous?.turn.images ?? []
+    let inputFile: ArkmeLocalFile | undefined = previous?.turn.inputFile
+    let uploadedInputFile: ArkmeUploadedAsset | undefined
     if (imageFileRefs.length > 0) {
       if (hasContinuationRun && !(await this.arkoRunStatus(sessionId,replyToRunUid,options.signal)).imageInputSupported) {
         throw new ArkmePluginError('arko-image-continuation-unavailable','当前任务使用的模型不支持图片，图片已保留',false)
@@ -1060,6 +1075,33 @@ export class ArkoService {
       attachments = await this.images.upload(imageFileRefs, options.signal)
       if (attachments.length !== imageFileRefs.length) throw new ArkmePluginError('arko-image-upload-incomplete', '图片上传未完成，请重试', true)
       if ((await this.runtime.requireSession()).userId !== session.userId) throw new ArkmePluginError('arko-account-changed', '账号已切换，本次发送已取消', false)
+    } else if (inputFileRef !== '') {
+      if (!/^arkme-file-v1\.[0-9a-f-]{36}$/.test(inputFileRef)) {
+        throw new ArkmePluginError('arko-file-invalid', '请选择有效的文件附件', false, 400)
+      }
+      if (this.images === undefined) {
+        throw new ArkmePluginError('arko-files-unavailable', '当前环境暂不支持文件附件上传', false)
+      }
+      inputFile = (await this.images.read(inputFileRef)).file
+      if (!isAllowedArkoInputFileMime(inputFile.mimeType)) {
+        throw new ArkmePluginError('arko-file-invalid', '暂不支持该文件类型（支持 PDF/Word/Excel/PPT/TXT/MD/CSV/JSON/ZIP/音视频）', false, 400)
+      }
+      if (inputFile.size <= 0 || inputFile.size > ARKO_INPUT_FILE_MAX_BYTES) {
+        throw new ArkmePluginError('arko-file-invalid', '文件为空或超过 100 MiB 限制', false, 400)
+      }
+      const turn = previous?.turn ?? this.newPendingTurn(session.userId, sessionId, clientTurnUid, text, [], modelRouteKey, replyToRunUid, replyToAssistantMsgId, inputFile)
+      if (this.images.withReferences === undefined) {
+        throw new ArkmePluginError('arko-recovery-unavailable', '当前插件缺少可靠文件恢复能力，请更新插件', false)
+      }
+      await this.images.withReferences([inputFileRef], session.userId, () => this.runtime.stateStore.prepareArkoTurn(session.userId, turn))
+      const uploadedList = await this.images.upload([inputFileRef], options.signal)
+      uploadedInputFile = uploadedList[0]
+      if (!uploadedInputFile?.fileAssetUid) {
+        throw new ArkmePluginError('arko-file-upload-incomplete', '文件上传未完成，请重试', true)
+      }
+      if ((await this.runtime.requireSession()).userId !== session.userId) {
+        throw new ArkmePluginError('arko-account-changed', '账号已切换，本次发送已取消', false)
+      }
     }
     const delegatedScope = options.delegated?.scope?.trim()
     const extra = options.delegated === undefined
@@ -1069,6 +1111,7 @@ export class ArkoService {
           ...(delegatedScope ? { dsh_session_id: delegatedScope } : {}),
         })
     const clientContext = this.desktopClientContext()
+    const sanitizedScreenContext = sanitizeDesktopCompanionScreenContext(options.companionScreenContext)
     const body: Record<string, unknown> = {
       model: 2,
       session_id: sessionId,
@@ -1080,23 +1123,35 @@ export class ArkoService {
         reply_to_run_uid: replyToRunUid,
         reply_to_assistant_msg_id: replyToAssistantMsgId,
       } : {}),
-      client_capabilities: ['dsh.arko.v1', ...(attachments.length ? ['dsh.arko.images.v1'] : [])],
+      client_capabilities: [
+        'dsh.arko.v1',
+        ...(options.delegated === undefined ? ['screen_screenshot_share.v1'] : []),
+        ...(attachments.length ? ['dsh.arko.images.v1'] : []),
+        ...(uploadedInputFile ? ['dsh.arko.input-attachment.v1'] : []),
+      ],
       ...(clientContext === undefined ? {} : { client_context: clientContext }),
+      ...(sanitizedScreenContext === undefined ? {} : { companion_screen_context: sanitizedScreenContext }),
       ...(options.delegatedCreationSource === undefined ? {} : { delegated_creation_source: options.delegatedCreationSource }),
       ...(attachments.length === 0 ? {} : {
         attachments_protocol_version: 1,
         attachments: attachments.map(asset => ({ type: 'image', file_asset_uid: asset.fileAssetUid,
           file_name: asset.fileName, mime_type: asset.mimeType, size: asset.size })),
       }),
+      ...(uploadedInputFile === undefined ? {} : {
+        input_attachment: {
+          type: 'file',
+          file_asset_uid: uploadedInputFile.fileAssetUid,
+        },
+      }),
     }
     if (modelRouteKey !== '') body.model_route_key = modelRouteKey
-    const turn=previous?.turn ?? this.newPendingTurn(session.userId,sessionId,clientTurnUid,text,files,modelRouteKey,replyToRunUid,replyToAssistantMsgId)
+    const turn=previous?.turn ?? this.newPendingTurn(session.userId,sessionId,clientTurnUid,text,files,modelRouteKey,replyToRunUid,replyToAssistantMsgId,inputFile)
     await this.runtime.stateStore.prepareArkoTurn(session.userId,turn,body)
     return this.postArkoTurn(session,{turn,request:body},options.waitMillis,options.signal)
   }
 
-  private newPendingTurn(userId:number,sessionId:number,clientTurnUid:string,text:string,images:ArkmeLocalFile[],modelRouteKey:string,replyToRunUid:string,replyToAssistantMsgId?:number):ArkmeArkoPendingTurn {
-    return {userId,sessionId,clientTurnUid,text,...(images.length?{images}:{}),createdAtMillis:Date.now(),localUserMessageId:randomUUID(),localAssistantMessageId:randomUUID(),
+  private newPendingTurn(userId:number,sessionId:number,clientTurnUid:string,text:string,images:ArkmeLocalFile[],modelRouteKey:string,replyToRunUid:string,replyToAssistantMsgId?:number,inputFile?:ArkmeLocalFile):ArkmeArkoPendingTurn {
+    return {userId,sessionId,clientTurnUid,text,...(images.length?{images}:{}),...(inputFile?{inputFile}:{}),createdAtMillis:Date.now(),localUserMessageId:randomUUID(),localAssistantMessageId:randomUUID(),
       ...(replyToRunUid ? {replyToRunUid,replyToAssistantMsgId:replyToAssistantMsgId!} : modelRouteKey ? {modelRouteKey} : {})}
   }
   async arkoPendingTurns(expectedUserId?:number):Promise<ArkmeArkoPendingTurn[]> {
@@ -1107,9 +1162,9 @@ export class ArkoService {
   async arkoPrepareTurn(turn:ArkmeArkoPendingTurn):Promise<void> {
     const session=await this.runtime.requireSession()
     if (!isValidArkoPendingTurn(turn,session.userId)) throw new ArkmePluginError('arko-turn-invalid','Arko 待确认消息无效',false)
-    const refs=turn.images?.map(file=>file.fileRef) ?? []
+    const refs=[...(turn.images?.map(file=>file.fileRef) ?? []), ...(turn.inputFile ? [turn.inputFile.fileRef] : [])]
     if (refs.length) {
-      if (!this.images?.withReferences) throw new ArkmePluginError('arko-recovery-unavailable','可靠图片恢复能力不可用',false)
+      if (!this.images?.withReferences) throw new ArkmePluginError('arko-recovery-unavailable','可靠附件恢复能力不可用',false)
       await this.images.withReferences(refs,session.userId,()=>this.runtime.stateStore.prepareArkoTurn(session.userId,turn))
     } else await this.runtime.stateStore.prepareArkoTurn(session.userId,turn)
   }
@@ -1129,7 +1184,11 @@ export class ArkoService {
     const body: Record<string, unknown> = { ...rawBody, client_capabilities: clientCapabilities }
     if ((await this.runtime.requireSession()).userId!==stored.turn.userId) throw new ArkmePluginError('arko-account-changed','账号已切换，本次发送已取消',false)
     const accepted = await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>(
-      Array.isArray(body.attachments) && body.attachments.length ? '/api/v1/qa/new-msg-v3' : '/api/v1/qa/new-msg-v2',
+      body.input_attachment !== undefined
+        ? '/api/v1/qa/new-msg-v4'
+        : Array.isArray(body.attachments) && body.attachments.length
+          ? '/api/v1/qa/new-msg-v3'
+          : '/api/v1/qa/new-msg-v2',
       body,
       session,
       signal,
@@ -1288,6 +1347,37 @@ export class ArkoService {
     return { sessionId, assistantMsgId, runUid: normalizedRunUid, status }
   }
 
+  async arkoCompanionEligibility(
+    domain: 'desktop' | 'web' = 'desktop',
+    signal?: AbortSignal,
+  ): Promise<{ eligible: boolean; killSwitch: boolean }> {
+    const normalized = domain === 'web' ? 'web' : 'desktop'
+    try {
+      const session = await this.runtime.requireSession()
+      const data = await this.runtime.authenticatedIntelligentGet<Record<string, unknown>>(
+        `/api/v1/companion/live/eligibility?domain=${normalized}`,
+        session,
+        signal,
+        { lane: 'interactive-read', cacheMs: 30_000 },
+      )
+      const killSwitch = booleanValue(data.kill_switch)
+      const eligible = data.eligible !== false && !killSwitch
+      return { eligible, killSwitch }
+    } catch (error) {
+      if (
+        error instanceof ArkmePluginError &&
+        (['auth-http-401', 'auth-http-403', 'arkme-code-1004'].includes(error.code) ||
+          error.httpStatus === 403 ||
+          error.httpStatus === 404 ||
+          error.upstreamStatus === 403 ||
+          error.upstreamStatus === 404)
+      ) {
+        return { eligible: false, killSwitch: false }
+      }
+      return { eligible: true, killSwitch: false }
+    }
+  }
+
   async arkoSubmitClientAction(input: {
     sessionId: number
     assistantMsgId: number
@@ -1317,6 +1407,282 @@ export class ArkoService {
       signal,
     )
     return { ok: true }
+  }
+
+  /**
+   * Isolated TaskProtocol / Conversational Form session proxy for desktop, web.jiwo.cc,
+   * and desktop miniapp-host Arko floating windows.
+   * SECURITY: Strictly forwards to /api/v1/tasks/sessions/* without main-chat session_id,
+   * companion_screen_context, or client_capabilities so the memory firewall & Consent Air-Gap remain intact.
+   */
+  async arkoTaskSession(
+    input: {
+      action:
+        | 'meta'
+        | 'startByCode'
+        | 'detail'
+        | 'message'
+        | 'consent'
+        | 'privacyIsolate'
+        | 'defer'
+        | 'confirmPrepare'
+        | 'confirmSubmit'
+        | 'myList'
+        | 'mySubmission'
+      shareCode?: string
+      instanceUid?: string
+      submissionUid?: string
+      objectiveId?: string
+      committed?: boolean
+      expectedVersion?: number
+      expectedUserId?: number
+      respondentMode?: 'host_user' | 'host_isolated'
+      forceRestart?: boolean
+      includeMessages?: boolean
+      isolate?: boolean
+      text?: string
+      confirmHash?: string
+      saveToMemory?: boolean
+      tab?: string
+      beforeCreatedAt?: number
+      beforeInstanceUid?: string
+      limit?: number
+      waitMillis?: number
+    },
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const session = await this.runtime.requireSession()
+    if (
+      typeof input.expectedUserId === 'number' &&
+      Number.isSafeInteger(input.expectedUserId) &&
+      input.expectedUserId > 0 &&
+      session.userId !== input.expectedUserId
+    ) {
+      throw new ArkmePluginError('arko-account-changed', '账号已切换，请重新操作', false, 409)
+    }
+
+    const codePattern = /^[A-Za-z0-9_-]{6,32}$/
+    switch (input.action) {
+      case 'meta': {
+        const code = (input.shareCode || '').trim()
+        if (!codePattern.test(code)) {
+          throw new ArkmePluginError('invalid-task-code', '表单分享码格式无效', false, 400)
+        }
+        return await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>(
+          `/api/public/v1/tasks/${encodeURIComponent(code)}/meta`,
+          {},
+          session,
+          signal,
+        )
+      }
+      case 'startByCode': {
+        const code = (input.shareCode || '').trim()
+        if (!codePattern.test(code)) {
+          throw new ArkmePluginError('invalid-task-code', '表单分享码格式无效', false, 400)
+        }
+        return await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>(
+          '/api/v1/tasks/sessions/start-by-code',
+          {
+            share_code: code,
+            ...(input.respondentMode ? { respondent_mode: input.respondentMode } : {}),
+            ...(input.forceRestart ? { force_restart: true } : {}),
+          },
+          session,
+          signal,
+        )
+      }
+      case 'detail': {
+        const uid = (input.instanceUid || '').trim()
+        if (!uid) throw new ArkmePluginError('invalid-task-instance', '缺少任务实例 ID', false, 400)
+        return await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>(
+          '/api/v1/tasks/sessions/detail',
+          { instance_uid: uid, include_messages: input.includeMessages !== false },
+          session,
+          signal,
+        )
+      }
+      case 'consent': {
+        const uid = (input.instanceUid || '').trim()
+        const objId = (input.objectiveId || '').trim()
+        if (!uid || !objId) throw new ArkmePluginError('invalid-task-consent', '缺少任务实例或授权项 ID', false, 400)
+        return await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>(
+          '/api/v1/tasks/sessions/consent',
+          {
+            instance_uid: uid,
+            ...(typeof input.expectedVersion === 'number' ? { expected_version: input.expectedVersion } : {}),
+            objective_id: objId,
+            committed: input.committed === true,
+          },
+          session,
+          signal,
+        )
+      }
+      case 'privacyIsolate': {
+        const uid = (input.instanceUid || '').trim()
+        if (!uid) throw new ArkmePluginError('invalid-task-instance', '缺少任务实例 ID', false, 400)
+        return await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>(
+          '/api/v1/tasks/sessions/privacy/isolate',
+          {
+            instance_uid: uid,
+            ...(typeof input.expectedVersion === 'number' ? { expected_version: input.expectedVersion } : {}),
+            isolate: input.isolate === true,
+          },
+          session,
+          signal,
+        )
+      }
+      case 'defer': {
+        const uid = (input.instanceUid || '').trim()
+        if (!uid) throw new ArkmePluginError('invalid-task-instance', '缺少任务实例 ID', false, 400)
+        return await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>(
+          '/api/v1/tasks/sessions/defer',
+          {
+            instance_uid: uid,
+            ...(typeof input.expectedVersion === 'number' ? { expected_version: input.expectedVersion } : {}),
+          },
+          session,
+          signal,
+        )
+      }
+      case 'confirmPrepare': {
+        const uid = (input.instanceUid || '').trim()
+        if (!uid) throw new ArkmePluginError('invalid-task-instance', '缺少任务实例 ID', false, 400)
+        return await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>(
+          '/api/v1/tasks/sessions/confirm/prepare',
+          {
+            instance_uid: uid,
+            ...(typeof input.expectedVersion === 'number' ? { expected_version: input.expectedVersion } : {}),
+          },
+          session,
+          signal,
+        )
+      }
+      case 'confirmSubmit': {
+        const uid = (input.instanceUid || '').trim()
+        const hash = (input.confirmHash || '').trim()
+        if (!uid || !hash) throw new ArkmePluginError('invalid-task-confirm', '缺少任务实例或确认摘要', false, 400)
+        return await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>(
+          '/api/v1/tasks/sessions/confirm/submit',
+          {
+            instance_uid: uid,
+            ...(typeof input.expectedVersion === 'number' ? { expected_version: input.expectedVersion } : {}),
+            confirm_hash: hash,
+            ...(typeof input.saveToMemory === 'boolean' ? { save_to_memory: input.saveToMemory } : {}),
+          },
+          session,
+          signal,
+        )
+      }
+      case 'myList': {
+        const safeLimit =
+          typeof input.limit === 'number' && Number.isFinite(input.limit) && input.limit > 0
+            ? Math.min(50, Math.max(1, Math.trunc(input.limit)))
+            : undefined
+        return await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>(
+          '/api/v1/tasks/sessions/my-list',
+          {
+            ...(input.tab ? { tab: input.tab } : {}),
+            ...(typeof input.beforeCreatedAt === 'number' && input.beforeCreatedAt > 0
+              ? { before_created_at: input.beforeCreatedAt }
+              : {}),
+            ...(input.beforeInstanceUid ? { before_instance_uid: input.beforeInstanceUid } : {}),
+            ...(safeLimit !== undefined ? { limit: safeLimit } : {}),
+          },
+          session,
+          signal,
+        )
+      }
+      case 'mySubmission': {
+        const uid = (input.instanceUid || '').trim()
+        const subUid = (input.submissionUid || '').trim()
+        if (!uid && !subUid) throw new ArkmePluginError('invalid-task-submission', '缺少记录标识', false, 400)
+        return await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>(
+          '/api/v1/tasks/sessions/my-submission',
+          {
+            ...(uid ? { instance_uid: uid } : {}),
+            ...(subUid ? { submission_uid: subUid } : {}),
+          },
+          session,
+          signal,
+        )
+      }
+      case 'message': {
+        const uid = (input.instanceUid || '').trim()
+        const text = (input.text || '').trim()
+        if (!uid || !text) {
+          throw new ArkmePluginError('invalid-task-message', '请输入任务消息内容', false, 400)
+        }
+        const timezone =
+          typeof Intl !== 'undefined'
+            ? Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai'
+            : 'Asia/Shanghai'
+        const accepted = await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>(
+          '/api/v1/tasks/sessions/message',
+          {
+            instance_uid: uid,
+            text,
+            timezone,
+            client_turn_uid: randomUUID(),
+            client_context: {
+              platform: process.platform === 'win32' ? 'windows' : process.platform === 'linux' ? 'linux' : 'macos',
+              form_factor: 'desktop',
+              runtime_flavor: 'desktop_dsh',
+            },
+          },
+          session,
+          signal,
+        )
+        const sessionId = numberValue(accepted.session_id)
+        const userMsgId = numberValue(accepted.user_msg_id)
+        const assistantMsgId = numberValue(accepted.assistant_msg_id)
+        const runUid = stringValue(accepted.run_uid).trim()
+        if (
+          !Number.isSafeInteger(sessionId) || sessionId <= 0 ||
+          !Number.isSafeInteger(userMsgId) || userMsgId <= 0 ||
+          !Number.isSafeInteger(assistantMsgId) || assistantMsgId <= 0
+        ) {
+          throw new ArkmePluginError('task-message-contract-invalid', '任务消息响应不完整', true, 502)
+        }
+        const safeWaitMs =
+          typeof input.waitMillis === 'number' && Number.isFinite(input.waitMillis)
+            ? Math.min(55_000, Math.max(1_000, Math.trunc(input.waitMillis)))
+            : 55_000
+        let events: { events: string[]; timedOut: boolean }
+        try {
+          events = await this.authenticatedIntelligentSseEvents(
+            '/api/v1/qa/stream-v2',
+            { session_id: sessionId, user_msg_id: userMsgId, assistant_msg_id: assistantMsgId },
+            safeWaitMs,
+            session,
+            signal,
+          )
+        } catch (error) {
+          if (error instanceof ArkmePluginError && error.code === 'arko-stream-cancelled') throw error
+          events = { events: [], timedOut: true }
+        }
+        const projected = this.projectArkoStreamEvents({
+          sessionId,
+          userMsgId,
+          assistantMsgId,
+          runUid,
+          initialStatus: 'queued',
+          events: events.events,
+          timedOut: events.timedOut,
+        })
+        return {
+          text: projected.text,
+          status: projected.status,
+          errorMessage: projected.errorMessage,
+          sessionId,
+          userMsgId,
+          assistantMsgId,
+          runUid,
+          instance: accepted.instance,
+          progress: accepted.progress,
+          privacy_bar: accepted.privacy_bar,
+        }
+      }
+    }
   }
 
   private arkoProfileDisplayName(profile: ArkmeArkoProfile): string {
@@ -1564,4 +1930,124 @@ export class ArkoService {
       ...(run === undefined ? {} : { run }),
     }
   }
+}
+
+const COMPANION_SCREEN_MAX_BYTES = 16 * 1024
+const COMPANION_SENSITIVE_KEY_EXACT_TOKENS = new Set([
+  'password', 'passwd', 'token', 'secret', 'authorization', 'cookie',
+  'apikey', 'privatekey', 'session', 'ticket', 'otp', 'auth', 'credential', 'credentials',
+])
+
+function isSensitiveCompanionKey(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (!trimmed) return false
+  // Split camelCase / PascalCase boundaries before lowercasing so accessToken, refreshToken,
+  // userPassword, sessionToken, apiKey, privateKey are always caught while authorName/author_name stays intact.
+  const lower = trimmed
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+    .toLowerCase()
+  if (COMPANION_SENSITIVE_KEY_EXACT_TOKENS.has(lower)) return true
+  const segments = lower.split(/[^a-z0-9]+/).filter(Boolean)
+  if (segments.some(seg => COMPANION_SENSITIVE_KEY_EXACT_TOKENS.has(seg))) return true
+  return lower.includes('api_key') || lower.includes('private_key') || lower.includes('access_token') || lower.includes('refresh_token')
+}
+
+function sanitizeCompanionString(raw: unknown, maxRunes: number): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const cleaned = raw
+    .replace(/</g, '＜')
+    .replace(/>/g, '＞')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!cleaned) return undefined
+  const runes = Array.from(cleaned)
+  return runes.length <= maxRunes ? cleaned : runes.slice(0, maxRunes).join('')
+}
+
+/**
+ * Strictly sanitizes desktop/miniapp companion_screen_context to match jotmo-intelligent's
+ * 14-field allowlist (DisallowUnknownFields) and <= 16 KiB UTF-8 serialized ceiling.
+ */
+export function sanitizeDesktopCompanionScreenContext(
+  raw: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const out: Record<string, unknown> = {}
+  const strFields: Array<[string, number]> = [
+    ['domain', 32],
+    ['target_id', 128],
+    ['target_name', 80],
+    ['page_id', 128],
+    ['route', 256],
+    ['title', 80],
+    ['render_mode', 32],
+    ['screen_summary', 1400],
+    ['modal_summary', 300],
+    ['semantic_card_hint', 900],
+  ]
+  for (const [key, maxRunes] of strFields) {
+    const val = sanitizeCompanionString(raw[key], maxRunes)
+    if (val !== undefined) out[key] = val
+  }
+  if (raw.is_puzzle === true) out.is_puzzle = true
+  if (Array.isArray(raw.visible_actions)) {
+    const seen = new Set<string>()
+    const actions: string[] = []
+    for (const item of raw.visible_actions) {
+      if (actions.length >= 24) break
+      const clean = sanitizeCompanionString(item, 48)
+      if (!clean || isSensitiveCompanionKey(clean) || seen.has(clean)) continue
+      seen.add(clean)
+      actions.push(clean)
+    }
+    if (actions.length > 0) out.visible_actions = actions
+  }
+  if (raw.state_snapshot && typeof raw.state_snapshot === 'object' && !Array.isArray(raw.state_snapshot)) {
+    const src = raw.state_snapshot as Record<string, unknown>
+    const state: Record<string, string> = {}
+    let count = 0
+    for (const key of Object.keys(src).sort()) {
+      if (count >= 24) break
+      if (isSensitiveCompanionKey(key)) continue
+      const ck = sanitizeCompanionString(key, 64)
+      if (!ck || isSensitiveCompanionKey(ck)) continue
+      const cv = sanitizeCompanionString(src[key], 120)
+      if (!cv) continue
+      state[ck] = cv
+      count++
+    }
+    if (count > 0) out.state_snapshot = state
+  }
+  if (Array.isArray(raw.recent_signals)) {
+    const sigs: string[] = []
+    for (const item of raw.recent_signals) {
+      if (sigs.length >= 8) break
+      const clean = sanitizeCompanionString(item, 160)
+      if (clean) sigs.push(clean)
+    }
+    if (sigs.length > 0) out.recent_signals = sigs
+  }
+  if (Object.keys(out).length === 0) return undefined
+  if (Buffer.byteLength(JSON.stringify(out), 'utf8') > COMPANION_SCREEN_MAX_BYTES) {
+    for (const ratio of [0.6, 0.35, 0.15, 0]) {
+      if (Buffer.byteLength(JSON.stringify(out), 'utf8') <= COMPANION_SCREEN_MAX_BYTES) break
+      for (const field of ['screen_summary', 'semantic_card_hint', 'modal_summary'] as const) {
+        const cur = out[field]
+        if (typeof cur !== 'string') continue
+        const runes = Array.from(cur)
+        const nextLen = Math.floor(runes.length * ratio)
+        if (nextLen <= 0) delete out[field]
+        else out[field] = runes.slice(0, nextLen).join('')
+        if (Buffer.byteLength(JSON.stringify(out), 'utf8') <= COMPANION_SCREEN_MAX_BYTES) break
+      }
+    }
+    if (Buffer.byteLength(JSON.stringify(out), 'utf8') > COMPANION_SCREEN_MAX_BYTES) {
+      delete out.recent_signals
+      delete out.visible_actions
+      delete out.state_snapshot
+    }
+  }
+  return Object.keys(out).length === 0 ? undefined : out
 }

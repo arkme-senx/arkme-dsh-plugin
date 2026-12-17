@@ -10,8 +10,13 @@ export interface ArkmeGroupToolPort {
   createGroup(
     title: string,
     clientMutationId: string,
-    options?: { signal?: AbortSignal },
+    options?: { signal?: AbortSignal; ownerTeamRef?: string },
   ): Promise<ArkmeSourceItem>
+  transferGroupOwner(
+    sourceRef: string,
+    input: import('../../team-group-contract.js').GroupOwnerTransferInput,
+    signal?: AbortSignal,
+  ): Promise<import('../../team-group-contract.js').GroupOwnerTransferResult>
   renameGroup(
     sourceRef: string,
     title: string,

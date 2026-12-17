@@ -11,6 +11,7 @@ import { homeTourDiagnostic } from './home-tour-diagnostics.js'
 import { arkmeTopicDisplayName, isArkmeDSHInputTopic } from '../topic-policy.js'
 import { stripPrivacyLockedChatPreview } from '../chat-policy-projection.js'
 import { stripUnverifiedClearedChatPreview } from '../chat-activity-preview.js'
+import { resetTeamWorkspaceCache } from './team-workspace-cache.js'
 
 const POINTER_KEY = 'dsh-arkme:navigation:v1:last-user'
 const CACHE_KEY_PREFIX = 'dsh-arkme:navigation:v1:user:'
@@ -138,6 +139,8 @@ function sourceItem(value: unknown): ArkmeSourceItem | undefined {
       ? { badgeUnreadCount: Math.max(0, Math.trunc(item.badgeUnreadCount)) }
       : {}),
     ...(typeof item.notificationAllowed === 'boolean' ? { notificationAllowed: item.notificationAllowed } : {}),
+    ...(item.hasUnreadMention === true && (item.unreadMentionKind === 'all' || item.unreadMentionKind === 'direct')
+      ? { unreadMentionKind: item.unreadMentionKind } : {}),
     ...(typeof item.hasUnreadMention === 'boolean' ? { hasUnreadMention: item.hasUnreadMention } : {}),
     ...(typeof item.isMuted === 'boolean' ? { isMuted: item.isMuted } : {}),
     ...(typeof item.isPinned === 'boolean' ? { isPinned: item.isPinned } : {}),
@@ -239,6 +242,7 @@ export function writeNavigationCache(cache: ArkmeNavigationCache, storage?: Stor
 
 export function clearLastNavigationCache(storage?: Storage): void {
   const target = storageOrUndefined(storage)
+  resetTeamWorkspaceCache({ clearPersisted: true, storage: target })
   if (target === undefined) return
   try { target.removeItem(POINTER_KEY) }
   catch { /* Ignore unavailable browser storage. */ }
@@ -262,6 +266,7 @@ export function reconcileNavigationProviderInstance(instanceId: string, storage?
       if (key === POINTER_KEY || key?.startsWith(CACHE_KEY_PREFIX) === true) staleKeys.push(key)
     }
     for (const key of staleKeys) target.removeItem(key)
+    resetTeamWorkspaceCache({ clearPersisted: true, storage: target })
     target.setItem(PROVIDER_INSTANCE_KEY, normalized)
     return true
   } catch {

@@ -1,6 +1,7 @@
 import { OriginalFileStore, originalFileKey } from './original-file-store.js'
 import { inspectImageBytes, loadOptionalSharp, requestDesktopImageBridge } from './sharp-loader.js'
 import { recordingPlaybackPath, recordingPlaybackRef, recordingPlaybackLocator, sameRecordingPlaybackLocation, type RecordingPlaybackLocator, type RecordingPlaybackRef } from '../recording-playback-ref.js'
+import { parseOptionalRecordingOriginKind, type ArkmeRecordingOriginKind } from '../recording-origin-shared.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { avatarReferenceDiagnostic, logArkmeAvatarDiagnostic } from '../avatar-diagnostics.js'
 import { createReadStream } from 'node:fs'
@@ -1250,15 +1251,22 @@ export class MediaService {
         || !['audio/ogg', 'audio/flac', 'audio/mpeg', 'audio/mp4', 'audio/wav'].includes(String(clip.mime_type))
         || !Number.isSafeInteger(clip.start_offset_ms) || !Number.isSafeInteger(clip.end_offset_ms) || Number(clip.start_offset_ms) < 0 || Number(clip.end_offset_ms) <= Number(clip.start_offset_ms)) throw new ArkmePluginError('offline-context-audio-invalid', '音频来源暂不可用', false, 502)
       if ((await this.runtime.requireSession()).userId !== session.userId) throw new ArkmePluginError('offline-context-account-changed', '账号已变化', false, 409)
-      clips.push({ playbackRef: this.issueRecordingClip(session.userId, ref.child_id, ref), mimeType: String(clip.mime_type), startOffsetMillis: Number(clip.start_offset_ms), endOffsetMillis: Number(clip.end_offset_ms) })
+      const originKind = parseOptionalRecordingOriginKind(clip.origin_kind)
+      clips.push({
+        playbackRef: this.issueRecordingClip(session.userId, ref.child_id, ref),
+        mimeType: String(clip.mime_type),
+        startOffsetMillis: Number(clip.start_offset_ms),
+        endOffsetMillis: Number(clip.end_offset_ms),
+        ...(originKind === undefined ? {} : { originKind }),
+      })
     }
     return { clips }
   }
 
-  async issueRecordingPlaybackMediaRef(input: {
+  async issueRecordingPlaybackMedia(input: {
     viewerUserId: number
     locator: RecordingPlaybackLocator
-  }, signal?: AbortSignal): Promise<string> {
+  }, signal?: AbortSignal): Promise<{ playbackRef: string; originKind?: ArkmeRecordingOriginKind }> {
     signal?.throwIfAborted()
     const session = await this.runtime.requireSession()
     if (input.viewerUserId !== session.userId) {
@@ -1280,7 +1288,16 @@ export class MediaService {
       || !Number.isSafeInteger(resolved.duration_ms) || numberValue(resolved.duration_ms) <= 0) {
       throw new ArkmePluginError('recording-media-invalid', '录音媒体解析结果不匹配', false, 502)
     }
-    return this.issueRecordingClip(session.userId, locator.child_id, current)
+    const playbackRef = this.issueRecordingClip(session.userId, locator.child_id, current)
+    const originKind = parseOptionalRecordingOriginKind(resolved.origin_kind)
+    return originKind === undefined ? { playbackRef } : { playbackRef, originKind }
+  }
+
+  async issueRecordingPlaybackMediaRef(input: {
+    viewerUserId: number
+    locator: RecordingPlaybackLocator
+  }, signal?: AbortSignal): Promise<string> {
+    return (await this.issueRecordingPlaybackMedia(input, signal)).playbackRef
   }
 
   async verifyRecordingPlayback(input: { viewerUserId: number; locator: RecordingPlaybackLocator }, signal?: AbortSignal): Promise<void> {

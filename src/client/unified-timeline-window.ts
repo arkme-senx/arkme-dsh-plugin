@@ -1,6 +1,6 @@
 import { recordOwnerId } from '../record-owner-id.js'
 import type { ArkmeTimelineCursor, ArkmeTimelinePage } from '../types.js'
-import { mergeUnifiedTimelineWindow, type ArkmeUnifiedTimelineEvent, type ArkmeUnifiedTimelineWindow } from '../unified-chat-timeline.js'
+import { mergeUnifiedTimelineWindow, unifiedTimelineEventMatchesAnchorId, unifiedTimelineEventRowId, type ArkmeUnifiedTimelineEvent, type ArkmeUnifiedTimelineWindow } from '../unified-chat-timeline.js'
 import { ArkmeClientError } from './api.js'
 import type { ArkmeConversationViewportSnapshot } from './conversation-memory-cache.js'
 
@@ -51,19 +51,11 @@ function eventAroundQuery(event: ArkmeUnifiedTimelineEvent): NonNullable<ArkmeTi
 }
 
 export function unifiedTimelineEventAnchorId(event: ArkmeUnifiedTimelineEvent): string {
-  if (event.kind === 'message') return `message:${event.eventId}`
-  if (event.kind === 'moment') return `moment:${event.item.momentId}`
-  if (event.kind === 'notice' && event.recall) return `message:${event.eventId}`
-  return event.eventId
+  return unifiedTimelineEventRowId(event)
 }
 
 export function matchesUnifiedTimelineAnchor(event: ArkmeUnifiedTimelineEvent, id: string): boolean {
-  if (id === event.eventId || id === `message:${event.eventId}`) return true
-  if (event.kind === 'message') {
-    return event.item.timelineItemKey !== undefined && id === `message:${event.item.timelineItemKey}`
-  }
-  if (event.kind === 'moment') return id === `moment:${event.item.momentId}`
-  return false
+  return unifiedTimelineEventMatchesAnchorId(event, id) || id === event.eventId || id === `message:${event.eventId}`
 }
 
 function matchesLocatableMessage(event: ArkmeUnifiedTimelineEvent, anchor: LocatableMessageEvent): boolean {
@@ -296,6 +288,17 @@ export async function recoverLocalOnlyOlderWindow(
 }
 
 /** Host owns pagination and the durable commit; Browser only applies the completed projection. */
+export class UnifiedTimelineWindowLimitError extends Error {
+  constructor(message = '已加载历史较多，请重新定位后继续') {
+    super(message)
+    this.name = 'UnifiedTimelineWindowLimitError'
+  }
+}
+
+export function isUnifiedTimelineWindowLimitError(error: unknown): boolean {
+  return error instanceof UnifiedTimelineWindowLimitError
+}
+
 export async function refreshUnifiedTimelineWindow(
   previous: ArkmeUnifiedTimelineWindow,
   read: (cursor: ArkmeTimelineCursor) => Promise<ArkmeTimelinePage>,
@@ -338,7 +341,7 @@ export async function refreshUnifiedTimelineWindow(
     }
     return page
   }
-  if (previous.windowTokens.length > MAX_ACTIVE_TIMELINE_TOKENS) throw new Error('已加载历史较多，请重新定位后继续')
+  if (previous.windowTokens.length > MAX_ACTIVE_TIMELINE_TOKENS) throw new UnifiedTimelineWindowLimitError()
   const page = await read({ unified: { mode: 'refresh', windowTokens: previous.windowTokens, reconcile: true,
     ...(followTail && previous.newerCursor ? { newerCursor: previous.newerCursor } : {}) } })
   signal.throwIfAborted()
@@ -348,7 +351,7 @@ export async function refreshUnifiedTimelineWindow(
     combined.newerCursor = page.unified.newerCursor
     combined.newerHasMore = page.unified.newerHasMore
   }
-  if (combined.events.length > MAX_ACTIVE_TIMELINE_EVENTS || combined.windowTokens.length > MAX_ACTIVE_TIMELINE_TOKENS) throw new Error('已加载历史较多，请重新定位后继续')
+  if (combined.events.length > MAX_ACTIVE_TIMELINE_EVENTS || combined.windowTokens.length > MAX_ACTIVE_TIMELINE_TOKENS) throw new UnifiedTimelineWindowLimitError()
   const { nextCursor: _next, ...metadata } = page
   return { ...metadata, unified: combined, items: combined.events.flatMap(event => event.kind === 'message' ? [event.item] : []),
     hasMore: combined.olderHasMore, ...(combined.olderCursor ? { nextCursor: { unified: { mode: 'older' as const, cursor: combined.olderCursor } } } : {}) }

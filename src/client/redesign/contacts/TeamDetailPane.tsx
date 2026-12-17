@@ -5,6 +5,7 @@ import {TeamProfileEditor} from './TeamProfileEditor.js'
 import {TeamFeatureLinks} from './TeamFeatureLinks.js'
 import type {ArkmeTeamProfile} from '../../../team-profile-contract.js'
 import { ChatCircle } from '@phosphor-icons/react/dist/icons/ChatCircle'
+import { FileText } from '@phosphor-icons/react/dist/icons/FileText'
 import { Globe } from '@phosphor-icons/react/dist/icons/Globe'
 import { UsersThree } from '@phosphor-icons/react/dist/icons/UsersThree'
 import { TeamInternalGroupDialog } from '../../TeamInternalGroupDialog.js'
@@ -26,10 +27,12 @@ import { ArkmeUserAvatar } from '../../ArkmeAvatar.js'
 import { TeamCodexSyncDialog } from './TeamCodexSyncDialog.js'
 import { TeamMemberCodexEntry } from './TeamMemberCodexEntry.js'
 import { arkmeUi } from '../../ui-controller.js'
+import { openDocsTarget } from '../../docs-open.js'
 import {
   buildTeamAiActivityWebUrl,
   resolveTeamAiMiniAppExtensionId,
 } from '../../team-ai-miniapp-config.js'
+import { resolveTeamIntakeMiniAppExtensionId } from '../../team-intake-miniapp-config.js'
 
 interface TeamDetailState {
   status: 'loading' | 'ready' | 'error'
@@ -269,6 +272,35 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView }: { accountKey
     setAiBoardFallbackUrl(webUrl)
   }
 
+  const teamIntakeExtensionId = resolveTeamIntakeMiniAppExtensionId(accountKey)
+
+  const openTeamIntakeHub = () => {
+    if (!state.page || !teamIntakeExtensionId) return
+    arkmeUi.openMiniApp({
+      extensionId: teamIntakeExtensionId,
+      accountKey,
+      launchSource: 'team_detail',
+      launchTeamRef: state.page.team.teamRef,
+      launchParams: {
+        team_jotmo_id: state.page.team.jotmoId,
+        entry: 'team_detail',
+      },
+    })
+  }
+
+  const setMemberRole = async (member: TeamMembers['items'][number], nextRole: 'admin' | 'member') => {
+    if (removing) return
+    const controller = controllerRef.current
+    setRemoving(member.userRef)
+    try {
+      await callArkme('team.app.member.set-role', { userRef: member.userRef, role: nextRole }, controller?.signal)
+      if (controller?.signal.aborted) return
+      setRemoving(''); await load(undefined, true)
+    } catch (error) {
+      if (!controller?.signal.aborted) setState(current => ({ ...current, message: loadErrorMessage(error) }))
+    } finally { if (!controller?.signal.aborted) setRemoving('') }
+  }
+
   const removeMember = async () => {
     if (!confirmRemoval || removing) return
     const member = confirmRemoval, controller = controllerRef.current
@@ -373,6 +405,34 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView }: { accountKey
             </span>
             <span>{tr('AI 作战看板')}</span><span className="arkme-team-feature-arrow" aria-hidden="true">›</span>
           </button>
+          {teamIntakeExtensionId && (
+            <button type="button" className="arkme-team-feature" data-team-feature="team-intake-hub" onClick={openTeamIntakeHub}>
+              <span className="arkme-team-feature-icon" aria-hidden="true">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M4 7h16M4 12h10M4 17h7" />
+                  <circle cx="18" cy="15" r="3" />
+                </svg>
+              </span>
+              <span>{tr('团队需求中枢')}</span><span className="arkme-team-feature-arrow" aria-hidden="true">›</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="arkme-team-feature"
+            data-team-feature="team-docs"
+            disabled={!page.team.jotmoId}
+            onClick={() => {
+              if (page.team.jotmoId) {
+                void openDocsTarget(
+                  { teamJotmoId: page.team.jotmoId },
+                  { onError: err => setState(current => ({ ...current, message: err.message })) },
+                )
+              }
+            }}
+          >
+            <span className="arkme-team-feature-icon" aria-hidden="true"><FileText size={22} /></span>
+            <span>{tr('团队文档')}</span><span className="arkme-team-feature-arrow" aria-hidden="true">›</span>
+          </button>
       </TeamFeatureLinks>
       {aiBoardFallbackUrl && (
         <div className="arkme-team-features-container">
@@ -410,6 +470,7 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView }: { accountKey
             </span>
             <TeamMemberCodexEntry sync={member.codexSync} name={member.displayName} identityAvailable={!!member.jotmoId}
               busy={codexBusy} onOpen={() => { void openCodex(member) }} onRetry={() => refreshMemberSync(member)} />
+            {(member.canSetRole === true || (page.team.currentUserRole === 'owner' && member.role !== 'owner')) && <button type="button" className="arkme-team-action" disabled={!!removing} onClick={() => { void setMemberRole(member, member.role === 'admin' ? 'member' : 'admin') }}>{tr(member.role === 'admin' ? '取消管理员' : '设为管理员')}</button>}
             {member.canRemove && <button type="button" className="arkme-team-action" disabled={!!removing} onClick={() => { setConfirmRemoval({ userRef: member.userRef, name: member.displayName }) }}>{tr('移除')}</button>}</span>
           </div>)}
           {state.message !== undefined && <div className="arkme-team-member-more-error" role="alert">{state.message}</div>}

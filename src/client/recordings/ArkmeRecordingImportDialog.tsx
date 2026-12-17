@@ -39,6 +39,7 @@ import type {
   RecordingImportDisplayStatus,
 } from '../../recording-import-shared.js'
 import { recordingImportFileNameKey } from '../../recording-import-shared.js'
+import { MAX_RECORDING_SOURCE_TAG_RUNES, sanitizeRecordingSourceTagInput } from '../../recording-origin-shared.js'
 import { callArkme, lookupArkmeRecordingImport, uploadArkmeRecording, type RecordingImportSnapshot } from '../api.js'
 import { arkmeTheme } from '../arkme-theme.js'
 import { registerNativeRecordingFile, type ArkmeRecordingSelection } from './recording-import-selection.js'
@@ -62,6 +63,7 @@ interface StagedRecording {
   timeContext?: RecordingImportTimeContext
   timeZoneEditing?: boolean
   strategy?: RecordingStrategy
+  sourceTag?: string
   ownership: Ownership
   submitting: boolean
   batch?: RecordingImportBatch
@@ -815,6 +817,9 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
   const [queueRequested, setQueueRequested] = useState(true)
   const [queueReady, setQueueReady] = useState(false)
   const [queueNotice, setQueueNotice] = useState('正在恢复导入队列…')
+  const [sourceTagInput, setSourceTagInput] = useState('')
+  const parsedSourceTag = sanitizeRecordingSourceTagInput(sourceTagInput)
+  useEffect(() => { setSourceTagInput('') }, [accountKey])
   const rowsRef = useRef<StagedRecording[]>([])
   const jobsRef = useRef<RecordingImportSnapshot[]>([])
   const jobsInitializedRef = useRef(false)
@@ -899,7 +904,11 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
     id: row.id, accountKey, fileName: row.file.name, fileSize: row.file.size,
     lastModified: row.file.lastModified, mimeType: row.file.type,
     source: row.source ?? { kind: 'file', file: row.file }, selected: row.selected,
-    startAt: row.startAt, ...(validRecordingTimeContext(row.timeContext) ? { timeContext: row.timeContext } : {}), ...(row.strategy === undefined ? {} : { strategy: row.strategy }), ownership: row.ownership, error: row.error,
+    startAt: row.startAt,
+    ...(validRecordingTimeContext(row.timeContext) ? { timeContext: row.timeContext } : {}),
+    ...(row.strategy === undefined ? {} : { strategy: row.strategy }),
+    ...(row.sourceTag === undefined ? {} : { sourceTag: row.sourceTag }),
+    ownership: row.ownership, error: row.error,
     ...(row.needsAccess ? { needsAccess: true } : {}),
     ...(row.submission === undefined ? {} : { submission: row.submission }),
     ...(row.batch === undefined ? {} : { batch: row.batch }),
@@ -1007,7 +1016,12 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
       journalIDs.current = new Set(saved.map(row => row.id))
       const restored: StagedRecording[] = saved.map(row => ({
         id: row.id, file: importFilePlaceholder(row), source: row.source, selected: row.selected,
-        startAt: row.startAt, ...(validRecordingTimeContext(row.timeContext) ? { timeContext: row.timeContext } : {}), ...(row.strategy === undefined ? {} : { strategy: row.strategy }), ownership: row.ownership, submitting: false, validating: false, error: validRecordingTimeContext(row.timeContext) ? row.error : '请确认旧队列的录音来源时区后再导入',
+        startAt: row.startAt,
+        ...(validRecordingTimeContext(row.timeContext) ? { timeContext: row.timeContext } : {}),
+        ...(row.strategy === undefined ? {} : { strategy: row.strategy }),
+        ...(row.sourceTag === undefined ? {} : { sourceTag: row.sourceTag }),
+        ownership: row.ownership, submitting: false, validating: false,
+        error: validRecordingTimeContext(row.timeContext) ? row.error : '请确认旧队列的录音来源时区后再导入',
         ...(row.needsAccess ? { needsAccess: true } : {}),
         ...(row.batch === undefined ? {} : { batch: row.batch }),
         ...(row.submission === undefined ? {} : { submission: row.submission }),
@@ -1473,8 +1487,18 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
         try {
           const native = row.source?.kind === 'desktop' ? desktopImportBridge() : undefined
           const nativeToken = row.source?.kind === 'desktop' ? row.source.token : undefined
+          if (native && nativeToken && row.sourceTag !== undefined) {
+            // Re-assert frozen sourceTag idempotently right before native v1 bridge upload so
+            // overlapping large batches (>256 pruned entries) can never drop an active task's tag.
+            await callArkme('recordings.import.source-tags.register', {
+              expectedUserId: currentUserId,
+              tasks: [{ taskId: row.id, sourceTag: row.sourceTag }],
+            }, controller.signal)
+          }
           const cancelNative = () => { if (native) void native.cancel(row.id).catch(() => undefined) }
           controller.signal.addEventListener('abort', cancelNative, { once: true })
+          // Never extend v1 desktop bridge upload headers; desktop sourceTag is
+          // frozen in the Host journal via recordings.import.source-tags.register.
           const accepted = await (native && nativeToken ? native.upload(nativeToken, {
             id: row.id, path: importPath, headers: {
               'Content-Type': row.file.type || (row.file.name.toLowerCase().endsWith('.wav') ? 'audio/wav' : row.file.name.toLowerCase().endsWith('.mp3') ? 'audio/mpeg' : 'audio/mp4'),
@@ -1490,6 +1514,7 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
             row.ownership === 'self' ? currentUserId : 0,
             {
               ...(row.batch === undefined ? {} : { batch: row.batch }),
+              ...(row.sourceTag === undefined ? {} : { sourceTag: row.sourceTag }),
               clientTaskId: row.id,
               timeZone: row.timeContext!.archiveTimeZone,
               ...(row.strategy === undefined ? {} : { strategy: row.strategy }),
@@ -1541,11 +1566,17 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
       setError('请先登录后再导入我的录音')
       return
     }
+    const hasNewSubmission = requested.some(row => !row.submission)
+    if (restoredGroup === undefined && hasNewSubmission && !parsedSourceTag.valid) {
+      setError(tr('来源备注格式无效，请修改后再导入'))
+      return
+    }
     const group = restoredGroup ?? crypto.randomUUID()
     const ids = new Set(requested.map(row => row.id))
     const controller = new AbortController()
     submissionControllersRef.current.add(controller)
     for (const id of ids) submissionOwnersRef.current.set(id, controller)
+    const frozenSourceTag = restoredGroup === undefined && hasNewSubmission ? parsedSourceTag.value : undefined
     // New work uses the server-owned recipe. Only restored submissions retain
     // legacy strategy parameters, so retries keep their original request identity.
     const snapshot = (async () => {
@@ -1553,25 +1584,37 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
       for (const row of requested) if (!row.submission) {
         delete row.strategy
         row.submission = group
+        if (frozenSourceTag !== undefined) row.sourceTag = frozenSourceTag
       }
       const frozen = new Map(requested.map(row => [row.id, row]))
       publishRows(current => current.map(row => {
         const accepted = frozen.get(row.id)
         if (!accepted) return row
         const { strategy: _legacy, ...rest } = row
-        return { ...rest, ...(accepted.strategy === undefined ? {} : { strategy: accepted.strategy }), submission: accepted.submission! }
+        return {
+          ...rest,
+          ...(accepted.strategy === undefined ? {} : { strategy: accepted.strategy }),
+          ...(accepted.sourceTag === undefined ? {} : { sourceTag: accepted.sourceTag }),
+          submission: accepted.submission!,
+        }
       }))
       persistRows(rowsRef.current, true)
       await journalTail.current
       // The v1 desktop bridge accepts only the original upload headers. Keep
-      // the frozen strategy in the Host journal, keyed by the existing task ID.
+      // frozen strategy and sourceTag in the Host journal, keyed by task ID.
       const nativeRows = requested.filter(row => row.source?.kind === 'desktop' && row.strategy !== undefined)
       if (nativeRows.length) await callArkme('recordings.import.strategies.register', {
         expectedUserId: currentUserId,
         tasks: nativeRows.map(row => ({ taskId: row.id, strategy: recordingStrategy(row.strategy) })),
       }, controller.signal)
+      const nativeTaggedRows = requested.filter(row => row.source?.kind === 'desktop' && row.sourceTag !== undefined)
+      if (nativeTaggedRows.length) await callArkme('recordings.import.source-tags.register', {
+        expectedUserId: currentUserId,
+        tasks: nativeTaggedRows.map(row => ({ taskId: row.id, sourceTag: row.sourceTag! })),
+      }, controller.signal)
     })().then(() => ({}), error => ({ error }))
     const duplicateCheck = duplicateCheckQueueRef.current
+    if (restoredGroup === undefined && frozenSourceTag !== undefined) setSourceTagInput('')
     setError('')
     setWorkflowNotice(tr('已加入导入队列，可以继续添加文件；关闭此窗口后后台会继续处理。'))
     publishRows(current => current.map(row => ids.has(row.id) ? { ...row, submitting: true, error: '' } : row))
@@ -1805,7 +1848,8 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
   const fileSelectionDisabled = !queueReady || pending
   const canEnqueue = (row: StagedRecording) => !row.needsAccess && (row.selection?.ok !== false || row.selection.message === '')
   const hasImportCandidates = selectableRows.some(canEnqueue)
-  const importDisabled = !queueReady || pending
+  const hasNewSelectedSubmission = selectedRows.some(row => !row.submission && canEnqueue(row))
+  const importDisabled = !queueReady || pending || (hasNewSelectedSubmission && !parsedSourceTag.valid)
     || !selectedRows.some(canEnqueue) || activeDuplicateNames.length > 0
   const queuedCount = submittingRows.filter(row => (row.uploadStartedAtMillis ?? 0) === 0).length
 
@@ -1816,7 +1860,8 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
     const displayedStartAtMillis = ownerStartOverrides[key] === undefined ? task.startAtMillis : parseArkmeLocalDateTime(value, ownerStartOverrides[key]?.timeZone ?? displayTimeZone, ownerStartOverrides[key]?.offsetMinutes)
     const end = 'delivery' in task && task.delivery ? task.delivery.displayEndAt : task.endAtMillis
     const endLabel = end === null ? tr('待确认') : recordingImportEndLabel(displayedStartAtMillis, Math.max(0, end - task.startAtMillis), ownerStartOverrides[key]?.timeZone ?? displayTimeZone)
-    return <span style={styles.fileCell}><span style={styles.fileName} title={displayName}>{displayName}</span><span style={styles.timeEditor}><ArkmeLocalDateTimeInput
+    const taskSourceTag = 'importRef' in task ? task.sourceTag?.trim() || undefined : ('origin' in task ? task.origin?.sourceTag?.trim() || undefined : undefined)
+    return <span style={styles.fileCell}><span style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}><span style={styles.fileName} title={displayName}>{displayName}</span>{taskSourceTag && <span data-recording-import-row-tag title={tr('已绑定来源备注：{v0}', { v0: taskSourceTag })} style={{ flex: 'none', maxWidth: 120, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', padding: '0 6px', height: 18, lineHeight: '18px', borderRadius: 999, fontSize: 10.5, border: `1px solid ${desktop.border}`, color: desktop.secondary }}>{taskSourceTag}</span>}</span><span style={styles.timeEditor}><ArkmeLocalDateTimeInput
       style={styles.timeInput}
       label={tr("{v0}录音开始时间", { v0: displayName })}
       value={value}
@@ -1963,6 +2008,32 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
             <span>{tr('日历与归档时区：{v0}', { v0: displayTimeZone })}</span>
             <datalist id={timeZoneListId}>{timeZoneOptions.map(zone => <option key={zone} value={zone} />)}</datalist>
           </div>
+          {rows.some(row => !row.submission) && <div style={{ padding: '0 24px 8px', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <label htmlFor="arkme-recording-source-tag" style={{ fontSize: 12, color: desktop.secondary, whiteSpace: 'nowrap' }}>{tr('来源备注（可选）')}</label>
+            <input
+              id="arkme-recording-source-tag"
+              type="text"
+              maxLength={MAX_RECORDING_SOURCE_TAG_RUNES * 4}
+              disabled={pending}
+              value={sourceTagInput}
+              onChange={event => { setSourceTagInput(event.target.value) }}
+              placeholder={tr('如：Zoom 会议、飞书录音、外部录音笔（可留空）')}
+              style={{
+                flex: '1 1 220px',
+                minWidth: 0,
+                height: 28,
+                padding: '0 8px',
+                boxSizing: 'border-box',
+                border: `1px solid ${parsedSourceTag.valid ? desktop.border : desktop.danger}`,
+                borderRadius: 6,
+                background: desktop.background,
+                color: desktop.text,
+                font: 'inherit',
+                fontSize: 12,
+              }}
+            />
+            {!parsedSourceTag.valid && <small style={styles.error}>{tr('最多 {v0} 个字符，不能包含控制字符', { v0: String(MAX_RECORDING_SOURCE_TAG_RUNES) })}</small>}
+          </div>}
           {submittingRows.length > 0
             ? <p role="status" aria-live="polite" aria-label={tr('录音导入队列')} style={styles.srOnly}>{submittingRows.some(row => row.validating)
               ? tr('已加入导入队列 · {v0} 个文件，正在准备 {v1} 个。可以关闭此窗口，后台继续处理。', { v0: String(submittingRows.length), v1: String(submittingRows.filter(row => row.validating).length) })
@@ -1987,7 +2058,7 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
             const processingSource = stagedProcessingSource(row, durationNowMillis)
             return <div key={row.id} style={styles.row} role="row">
               <span style={styles.cellCenter}>{row.submitting ? null : <input style={styles.checkbox} aria-label={tr("选择 {v0}", { v0: row.file.name })} type="checkbox" checked={row.selected} disabled={pending} onChange={event => { updateRow(row.id, { selected: event.target.checked }) }} />}</span>
-              <span style={styles.fileCell}><span style={styles.fileName}>{row.file.name}</span><span style={styles.timeEditor}><ArkmeLocalDateTimeInput style={styles.timeInput} label={tr("{v0}录音开始时间", { v0: row.file.name })} value={row.startAt} disabled={rowLocked}
+              <span style={styles.fileCell}><span style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}><span style={styles.fileName}>{row.file.name}</span>{row.sourceTag && <span data-recording-import-row-tag title={tr('已绑定来源备注：{v0}', { v0: row.sourceTag })} style={{ flex: 'none', maxWidth: 140, display: 'inline-flex', alignItems: 'center', gap: 4, padding: '0 6px', height: 18, lineHeight: '18px', borderRadius: 999, fontSize: 10.5, border: `1px solid ${desktop.border}`, color: desktop.secondary }}><span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{row.sourceTag}</span>{!row.submission && !row.submitting && <button type="button" disabled={pending} aria-label={tr('清除来源备注')} onClick={() => { publishRows(current => current.map(item => { if (item.id !== row.id) return item; const { sourceTag: _removed, ...rest } = item; return rest })) }} style={{ border: 0, padding: 0, background: 'transparent', color: desktop.tertiary, cursor: pending ? 'default' : 'pointer', font: 'inherit', fontSize: 12, lineHeight: 1 }}>×</button>}</span>}</span><span style={styles.timeEditor}><ArkmeLocalDateTimeInput style={styles.timeInput} label={tr("{v0}录音开始时间", { v0: row.file.name })} value={row.startAt} disabled={rowLocked}
                 onValueChange={next => { void editStagedMetadata(row.id, { startAt: next, timeContext: createRecordingTimeContext(next, row.timeContext?.sourceTimeZone ?? sourceTimeZone, row.timeContext?.archiveTimeZone ?? displayTimeZone) }) }} /><span aria-hidden>–</span><span style={styles.endTime} aria-label={tr("{v0}录音结束时间", { v0: row.file.name })}>{row.selection?.ok === true ? recordingImportEndLabel(start, duration, row.timeContext?.sourceTimeZone ?? sourceTimeZone) : '—'}</span></span><span style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap', fontSize: 12 }}>
                 <span>{tr('来源时区')}</span><RecordingTimeZoneInput value={row.timeContext?.sourceTimeZone ?? sourceTimeZone} list={timeZoneListId}
                   label={tr('来源时区 {v0}', { v0: row.file.name })} disabled={rowLocked && Boolean(row.timeContext)}
@@ -2001,7 +2072,7 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
               </span>{timeError !== '' && <small style={styles.error}>{timeError}</small>}{rowError !== '' && rowError !== timeError && <small style={styles.error}>{rowError}</small>}</span>
               <span style={styles.cellCenter}>{row.selection?.ok === true ? recordingAudioDurationLabel(duration) : '—'}</span><span style={styles.cellCenter}>{row.file.size === 0 && row.source?.kind === 'handle' ? '—' : fileSizeLabel(row.file.size)}</span>
               <span style={styles.ownership} aria-label={tr("{v0}数据归属", { v0: row.file.name })}><button data-arkme-feedback="neutral" type="button" aria-pressed={row.ownership === 'self'} disabled={rowLocked} style={{ ...styles.ownershipButton, ...(row.ownership === 'self' ? styles.ownershipSelected : {}) }} onClick={() => { if (row.ownership !== 'self') setOwnershipChange({ kind: 'staged', id: row.id, ownership: 'self' }) }}>{tr("我的")}</button><button data-arkme-feedback="neutral" type="button" aria-pressed={row.ownership === 'other'} disabled={rowLocked} style={{ ...styles.ownershipButton, ...(row.ownership === 'other' ? styles.ownershipSelected : {}) }} onClick={() => { if (row.ownership !== 'other') setOwnershipChange({ kind: 'staged', id: row.id, ownership: 'other' }) }}>{tr("他人")}</button></span>
-              <span style={styles.status}>{row.needsAccess ? <button type="button" style={styles.historyButton} disabled={pending} onClick={() => { void restoreAccess(row) }}>恢复访问</button> : row.validating ? <span title={tr('正在读取文件并校验格式与时长；云端文件可能需要先由系统下载。')}>{row.preparing ? tr('正在准备') : tr('等待准备')}</span> : rowError !== '' ? <><small style={styles.error}>{row.selection?.ok === true ? tr('导入失败') : tr('准备失败')}</small><button type="button" aria-label={tr('重试 {v0}', { v0: row.file.name })} disabled={pending} style={styles.historyButton} onClick={() => { void submitRows(row.id) }}>{tr('重试')}</button></> : row.submitting ? uploadActive ? <><span style={styles.progress} aria-label={tr("上传进度 {v0}%", { v0: String(Math.round(uploadProgress * 100)) })}><span style={{ ...styles.progressValue, display: 'block', width: `${String(uploadProgress * 100)}%` }} /></span><span>{tr("上传中")}</span></> : tr("排队中") : tr("待导入")}</span><span style={styles.cellCenter}>{processingDurationCell(processingSource)}</span>
+              <span style={styles.status}>{row.needsAccess ? <button type="button" style={styles.historyButton} disabled={pending} onClick={() => { void restoreAccess(row) }}>恢复访问</button> : row.validating ? <span title={tr('正在读取文件并校验格式与时长；云端文件可能需要先由系统下载。')}>{row.preparing ? tr('正在准备') : tr('等待准备')}</span> : rowError !== '' ? <><small style={styles.error}>{row.selection?.ok === true ? tr('导入失败') : tr('准备失败')}</small><button type="button" aria-label={tr('重试 {v0}', { v0: row.file.name })} disabled={pending || (!row.submission && !parsedSourceTag.valid)} style={styles.historyButton} onClick={() => { void submitRows(row.id) }}>{tr('重试')}</button></> : row.submitting ? uploadActive ? <><span style={styles.progress} aria-label={tr("上传进度 {v0}%", { v0: String(Math.round(uploadProgress * 100)) })}><span style={{ ...styles.progressValue, display: 'block', width: `${String(uploadProgress * 100)}%` }} /></span><span>{tr("上传中")}</span></> : tr("排队中") : tr("待导入")}</span><span style={styles.cellCenter}>{processingDurationCell(processingSource)}</span>
               <button data-arkme-feedback="neutral" type="button" aria-label={tr("删除 {v0}", { v0: row.file.name })} style={styles.iconButton} disabled={pending || row.submitting} onClick={() => { void (async () => {
                 if (row.submission) await callArkme('recordings.import.tasks.cancel', { taskId: row.id, expectedUserId: currentUserId }, lifecycleAbortRef.current?.signal)
                 publishRows(current => current.filter(item => item.id !== row.id))

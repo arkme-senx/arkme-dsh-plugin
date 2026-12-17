@@ -17,6 +17,7 @@ import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { CommonGroupDatabase } from './common-group-database.js'
+import { stripArkmeSourceTransientPresence } from './presence.js'
 import type { BotDisplayCacheEntry } from './chat-sender-display.js'
 import type { ArkmeStateStore } from './state-store.js'
 import type {
@@ -537,7 +538,7 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
     if (meta === undefined) return undefined
     const rows = this.database.prepare('SELECT payload, visibility FROM conversation_directory WHERE user_id=?').all(userId) as unknown as Array<{ payload: string; visibility: string | null }>
     const projection = JSON.parse(meta.payload) as ArkmeDirectoryProjection
-    return { directory: 'root', items: rows.map(row => JSON.parse(row.payload) as ArkmeSourceItem), hasMore: projection.phase !== 'complete',
+    return { directory: 'root', items: rows.map(row => stripArkmeSourceTransientPresence(JSON.parse(row.payload) as ArkmeSourceItem)), hasMore: projection.phase !== 'complete',
       projection: { ...projection, phase: 'cached', visibility: rows.flatMap(row => row.visibility === null ? [] : [JSON.parse(row.visibility)]).concat(projection.visibility.filter(item => item.entryKind === 'bot')) } }
   }
 
@@ -550,7 +551,7 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
         ON CONFLICT(user_id, identity) DO UPDATE SET payload=excluded.payload,
           visibility=COALESCE(excluded.visibility, conversation_directory.visibility)
         WHERE conversation_directory.payload != excluded.payload OR (excluded.visibility IS NOT NULL AND excluded.visibility IS NOT conversation_directory.visibility)`)
-      for (const source of page.items.filter(source => !page.projection!.removedSourceKeys?.includes(source.sourceKey ?? source.sourceRef))) upsert.run(userId, source.sourceKey ?? source.sourceRef, JSON.stringify(source), visibility.has(source.sourceRef) ? JSON.stringify(visibility.get(source.sourceRef)) : null)
+      for (const source of page.items.filter(source => !page.projection!.removedSourceKeys?.includes(source.sourceKey ?? source.sourceRef))) upsert.run(userId, source.sourceKey ?? source.sourceRef, JSON.stringify(stripArkmeSourceTransientPresence(source)), visibility.has(source.sourceRef) ? JSON.stringify(visibility.get(source.sourceRef)) : null)
       for (const item of page.projection!.visibility.filter(item => item.entryKind === 'source')) {
         this.database.prepare("UPDATE conversation_directory SET visibility=? WHERE user_id=? AND json_extract(payload, '$.sourceRef')=? AND visibility IS NOT ?").run(JSON.stringify(item), userId, item.entryRef, JSON.stringify(item))
       }
@@ -940,6 +941,40 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
     this.secureDatabaseFiles()
   }
 
+  async updatePendingSendAt(
+    userId: number,
+    recordUid: string,
+    expectedSendAtMillis: number,
+    nextSendAtMillis: number,
+  ): Promise<boolean> {
+    await this.ensureMigrated(userId)
+    const existing = this.database.prepare(`
+      SELECT text_content, content_payload_json, sync_state, send_at_millis
+      FROM record_cache
+      WHERE user_id = ? AND record_uid = ?
+    `).get(userId, recordUid) as {
+      text_content: string
+      content_payload_json: string | null
+      sync_state: string
+      send_at_millis: number
+    } | undefined
+    if (!existing || (existing.sync_state !== 'pending' && existing.sync_state !== 'failed') || existing.send_at_millis !== expectedSendAtMillis) {
+      return false
+    }
+    if (this.excerptFields(existing.content_payload_json, existing.text_content).excerpt?.kind === 'forward') {
+      return false
+    }
+    const result = this.database.prepare(`
+      UPDATE record_cache
+      SET send_at_millis = ?, updated_at_millis = ?
+      WHERE user_id = ? AND record_uid = ? AND sync_state IN ('pending', 'failed') AND send_at_millis = ?
+    `).run(nextSendAtMillis, Date.now(), userId, recordUid, expectedSendAtMillis)
+    const updated = Number(result.changes) > 0
+    if (updated) this.bumpRevision(userId)
+    this.secureDatabaseFiles()
+    return updated
+  }
+
   async discardPending(userId: number, pending: ArkmePendingWrite): Promise<void> {
     await this.ensureMigrated(userId)
     const result = this.database.prepare(`
@@ -1124,6 +1159,10 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
     return await this.operationalState.recordingImportStrategies(...args)
   }
 
+  async recordingImportSourceTags(...args: Parameters<ArkmeStateStore['recordingImportSourceTags']>) {
+    return await this.operationalState.recordingImportSourceTags(...args)
+  }
+
   async planRecordingToolBatch(...args: Parameters<ArkmeStateStore['planRecordingToolBatch']>) {
     return await this.operationalState.planRecordingToolBatch(...args)
   }
@@ -1172,13 +1211,20 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
     this.secureDatabaseFiles()
   }
 
-  async markSynced(userId: number, recordUid: string, status: number): Promise<void> {
+  async markSynced(userId: number, recordUid: string, status: number, sendAtMillis?: number): Promise<void> {
     await this.ensureMigrated(userId)
-    const result = this.database.prepare(`
-      UPDATE record_cache
-      SET sync_state = 'synced', status = ?, last_error = NULL, updated_at_millis = ?
-      WHERE user_id = ? AND record_uid = ?
-    `).run(status, Date.now(), userId, recordUid)
+    const now = Date.now()
+    const result = sendAtMillis !== undefined && Number.isSafeInteger(sendAtMillis) && sendAtMillis > 0
+      ? this.database.prepare(`
+          UPDATE record_cache
+          SET sync_state = 'synced', status = ?, send_at_millis = ?, last_error = NULL, updated_at_millis = ?
+          WHERE user_id = ? AND record_uid = ? AND sync_state IN ('pending', 'failed')
+        `).run(status, sendAtMillis, now, userId, recordUid)
+      : this.database.prepare(`
+          UPDATE record_cache
+          SET sync_state = 'synced', status = ?, last_error = NULL, updated_at_millis = ?
+          WHERE user_id = ? AND record_uid = ?
+        `).run(status, now, userId, recordUid)
     if (Number(result.changes) > 0) this.bumpRevision(userId)
     this.secureDatabaseFiles()
   }

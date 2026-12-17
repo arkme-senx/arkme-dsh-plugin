@@ -13,6 +13,8 @@ import { bindConversationWindows } from './conversation-window-sync.js'
 import { createRoot } from 'react-dom/client'
 import { registerLongArticleWindowRoot } from './long-article-window-root.js'
 import { bindLongArticleWindowAccount, longArticleWindowRequested } from './long-article-window.js'
+import { registerMiniAppWindowRoot } from './miniapp-window-root.js'
+import { bindMiniAppWindowMainHost, miniAppWindowRequested } from './miniapp-window.js'
 import { bindAttachmentPreviewAccount } from './attachment-preview-auth-binding.js'
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
@@ -162,6 +164,12 @@ export function apply(ctx: ClientContext): void {
     return
   }
 
+  if (miniAppWindowRequested()) {
+    ctx.effect(() => connectArkmeLocale(ctx.locale), 'dsh-arkme: miniapp window language')
+    registerMiniAppWindowRoot(ctx)
+    return
+  }
+
 	if (deepSeekHarnessEmbedRequested()) return
 	if (typeof window !== 'undefined' && window.location !== undefined && window.history !== undefined) {
 		ctx.effect(() => observeExtensionShareDeepLinks(
@@ -212,6 +220,7 @@ export function apply(ctx: ClientContext): void {
   ctx.effect(() => bindScreenshotAskDsh(), 'dsh-arkme: screenshot ask DSH')
   ctx.effect(() => bindConversationWindows(), 'dsh-arkme: conversation window lifetime')
   ctx.effect(() => bindLongArticleWindowAccount(), 'dsh-arkme: article window account')
+  ctx.effect(() => bindMiniAppWindowMainHost(), 'dsh-arkme: miniapp window host')
   ctx.effect(() => bindAttachmentPreviewAccount(), 'dsh-arkme: attachment preview account lifetime')
   ctx.effect(() => arkmeAppUpdateStore.start(), 'dsh-arkme: client app update bridge')
   ctx.effect(() => installHarnessConversationLayoutLoader(ctx, document), 'dsh-arkme: native wide conversation exports')

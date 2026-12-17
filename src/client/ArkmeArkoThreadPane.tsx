@@ -46,6 +46,11 @@ import {
 } from './harness-home-handoff.js'
 import { tr, useArkmeLocale } from './locale.js'
 import { ArkmeMarkdownBody } from './ArkmeMarkdownBody.js'
+import {
+  DesktopScreenshotConfirmCard,
+  parseDesktopScreenshotActionFromRaw,
+  type DesktopPendingScreenshotAction,
+} from './ArkmeFloatingArkoCompanion.js'
 import { ArkmeStickerDetailModal } from './ArkmeStickerDetailModal.js'
 import { createStickerPackLinkRenderer } from './ArkmeStickerPackLaunchCard.js'
 import { ArkmeMessageStickerCards } from './ArkmeStickerWorkshopJobCard.js'
@@ -358,6 +363,8 @@ export function ArkmeArkoThreadPane({
   const accountKeyRef = useRef(accountKey)
   accountKeyRef.current = accountKey
   const [highlightedMsgId, setHighlightedMsgId] = useState<number>()
+  const [screenshotActions, setScreenshotActions] = useState<Record<string, DesktopPendingScreenshotAction>>({})
+  useEffect(() => { setScreenshotActions({}) }, [accountKey, sessionId])
   const originHighlightTimerRef = useRef<number | undefined>(undefined)
 
   useEffect(() => () => {
@@ -586,6 +593,18 @@ export function ArkmeArkoThreadPane({
         }
         return item
       }))
+      const inlineScreenshot = parseDesktopScreenshotActionFromRaw(
+        result.run?.clientAction as Record<string, unknown> | undefined,
+        {
+          sessionId: result.sessionId,
+          assistantMsgId: result.assistantMsgId,
+          runUid: result.runUid || result.run?.runUid || '',
+        },
+      )
+      if (inlineScreenshot) {
+        const key = `${String(result.sessionId)}:${String(result.assistantMsgId)}`
+        setScreenshotActions(prev => prev[key]?.actionUid === inlineScreenshot.actionUid ? prev : { ...prev, [key]: inlineScreenshot })
+      }
       if (active && result.runUid) {
         setActiveRun({ sessionId: result.sessionId, assistantMsgId: result.assistantMsgId, runUid: result.runUid })
       } else {
@@ -627,15 +646,31 @@ export function ArkmeArkoThreadPane({
             runUid: activeRun.runUid,
           }, controller.signal)
           if (controller.signal.aborted) return
-          if (status.status === 'waiting_tool' && status.clientAction?.kind === 'client.appearance.theme_preview.v1') {
+          const assistantId = status.surfaceAssistantMsgId || activeRun.assistantMsgId
+          const screenshotAction = parseDesktopScreenshotActionFromRaw(
+            status.clientAction as Record<string, unknown> | undefined,
+            {
+              sessionId: activeRun.sessionId,
+              assistantMsgId: assistantId,
+              runUid: activeRun.runUid,
+            },
+          )
+          if (screenshotAction) {
+            const key = `${String(activeRun.sessionId)}:${String(assistantId)}`
+            setScreenshotActions(prev => prev[key]?.actionUid === screenshotAction.actionUid ? prev : { ...prev, [key]: screenshotAction })
+          } else if (status.status === 'waiting_tool' && status.clientAction?.kind === 'client.appearance.theme_preview.v1') {
             void handleArkoAppearanceClientAction({
               sessionId: activeRun.sessionId,
-              assistantMsgId: status.surfaceAssistantMsgId || activeRun.assistantMsgId,
+              assistantMsgId: assistantId,
               runUid: activeRun.runUid,
               clientAction: status.clientAction,
             })
           }
           if (!isRunActive(status.status)) {
+            setScreenshotActions(prev => {
+              const entries = Object.entries(prev).filter(([, act]) => act.runUid !== activeRun.runUid)
+              return entries.length === Object.keys(prev).length ? prev : Object.fromEntries(entries)
+            })
             setActiveRun(undefined)
             setSending(false)
             await loadThreadMessages(controller.signal)
@@ -658,6 +693,10 @@ export function ArkmeArkoThreadPane({
         sessionId: activeRun.sessionId,
         assistantMsgId: activeRun.assistantMsgId,
         runUid: activeRun.runUid,
+      })
+      setScreenshotActions(prev => {
+        const entries = Object.entries(prev).filter(([, act]) => act.runUid !== activeRun.runUid)
+        return entries.length === Object.keys(prev).length ? prev : Object.fromEntries(entries)
       })
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : tr('停止失败'))
@@ -873,6 +912,27 @@ export function ArkmeArkoThreadPane({
                   setShareThemeTarget({ theme, ...(cardLayout ? { cardLayout } : {}) })
                 }}
               />}
+              {(() => {
+                const shotKey = item.messageId !== undefined ? `${String(sessionId)}:${String(item.messageId)}` : undefined
+                const pendingShot = shotKey ? screenshotActions[shotKey] : undefined
+                if (!pendingShot || !shotKey) return null
+                return <div style={{ maxWidth: 420 }}>
+                  <DesktopScreenshotConfirmCard
+                    action={pendingShot}
+                    currentPageId={`desktop:arko:thread:${String(sessionId)}`}
+                    currentPageTitle={effectiveTitle}
+                    expectedUserId={userId}
+                    onResolved={() => {
+                      setScreenshotActions(prev => {
+                        if (!(shotKey in prev)) return prev
+                        const next = { ...prev }
+                        delete next[shotKey]
+                        return next
+                      })
+                    }}
+                  />
+                </div>
+              })()}
             </div>
           </div>
         })}

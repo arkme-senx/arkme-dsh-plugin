@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/contacts-team-flatten.md
 import type {
   ArkmeDirectoryItem,
   ArkmeDirectoryContactProfile,
@@ -73,6 +74,7 @@ export type ContactDirectoryAction =
     accountKey: string
     generation: number
     mode: ContactDirectoryLoadMode
+    silent?: boolean
   }
   | {
     type: 'load-success'
@@ -102,7 +104,7 @@ function createSection(
     total: 0,
     hasMore: false,
     nextCursor: undefined,
-    expanded: section === 'contacts',
+    expanded: section === 'contacts' || section === 'teams',
     generation: 0,
     accountKey,
     warning: undefined,
@@ -231,7 +233,7 @@ export function contactDirectoryReducer(
       if (state.accountKey !== action.accountKey
         || current.accountKey !== action.accountKey
         || action.generation <= current.generation) return state
-      if (action.mode === 'count') {
+      if (action.mode === 'count' || (action.silent === true && (current.status === 'ready' || current.status === 'empty'))) {
         return updateSection(state, action.section, { ...current, generation: action.generation })
       }
       return updateSection(state, action.section, {

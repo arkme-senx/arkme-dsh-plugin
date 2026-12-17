@@ -2394,7 +2394,8 @@ describe('ArkmeService', () => {
     const topic = await service.createTopic('主题')
     const sent = await service.sendSourceText(topic.source.sourceRef, '正文', { recordUid: 'record' })
     expect(sent.localState).toBe('synced')
-    expect(sent.messageActionRef).toEqual(expect.any(String))
+    expect(sent.contentSuperseded).toBe(true)
+    expect(sent.messageActionRef).toBeUndefined()
     expect(sent.recordTopicAssignmentRef).toBeUndefined()
   })
 
@@ -3020,7 +3021,7 @@ describe('ArkmeService', () => {
             },
             current_member: { user_id: 10001, role: 1, status: 1 },
             current_policy: { mute_state: 2, notify_state: 2 },
-            sort_active_at: 195, unread_snapshot: { unread_count: 1, has_unread_attention: '1', unread_attention_count: 1 },
+            sort_active_at: 195, unread_snapshot: { unread_count: 1, has_unread_attention: '1', unread_attention_count: 1, unread_attention_kind: 'all' },
           },
         ],
         has_more: false,
@@ -3179,6 +3180,7 @@ describe('ArkmeService', () => {
         isMuted: true,
         unreadCount: 1,
         hasUnreadMention: true,
+        unreadMentionKind: 'all',
       },
     ])
     const privateRef = sources.items[0]!.sourceRef
@@ -4771,7 +4773,7 @@ describe('ArkmeService', () => {
     }])
     expect(state.events.slice(0, 2)).toEqual(['local-pending', 'remote-create'])
 
-    await expect(service.retryPending(recordUid)).resolves.toEqual({ recordUid, status: 1 })
+    await expect(service.retryPending(recordUid)).resolves.toEqual({ recordUid, status: 1, sendAtMillis: expect.any(Number) })
     expect(bodies).toHaveLength(2)
     expect(bodies[0]?.record_uid).toBe(recordUid)
     expect(bodies[1]?.record_uid).toBe(recordUid)
@@ -5330,7 +5332,7 @@ describe('ArkmeService', () => {
       content: '帮我总结今天的快记',
       extra: '{}',
       client_turn_uid: '11111111-1111-4111-8111-111111111111',
-      client_capabilities: ['dsh.arko.v1', 'appearance_theme.v1'],
+      client_capabilities: ['dsh.arko.v1', 'screen_screenshot_share.v1', 'appearance_theme.v1'],
     })
     expect(requests[2]?.body).not.toHaveProperty('model_route_key')
     expect(requests.every(request => request.authorization === 'Bearer access')).toBe(true)

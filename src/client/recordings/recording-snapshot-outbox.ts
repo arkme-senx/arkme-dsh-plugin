@@ -129,10 +129,27 @@ export class RecordingSnapshotOutbox {
         try {
           await this.deps.send({ accountKey: current.accountKey, importRef: current.importRef, ...(current.device ? { recording_device: current.device } : {}), ...(current.location ? { upload_location: current.location } : {}) })
           current.sent = true; this.save(current)
-        } catch { /* Retry exact facts, never request a new location. */ }
+        } catch (error) {
+          // Terminal server rejection (e.g., deleted/trashed session, invalid payload, or immutable conflict)
+          // will never succeed on replay; settle the entry instead of retrying every 30 s forever.
+          if (isPermanentSnapshotRejection(error)) {
+            current.sent = true; this.save(current)
+          }
+          /* Otherwise retry exact facts, never request a new location. */
+        }
       }).catch(() => undefined)
     }))
   }
+}
+
+function isPermanentSnapshotRejection(error: unknown): boolean {
+  const body = (error as { body?: { code?: unknown } } | null | undefined)?.body
+  const code = typeof body?.code === 'string'
+    ? body.code
+    : typeof (error as { code?: unknown } | null | undefined)?.code === 'string'
+      ? (error as { code: string }).code
+      : ''
+  return code === 'recording-snapshot-rejected' || code === 'arkme-code-1001'
 }
 
 export function recordingDeviceSnapshot(): RecordingDevice {

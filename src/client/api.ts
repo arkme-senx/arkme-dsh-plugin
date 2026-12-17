@@ -34,6 +34,8 @@ export interface RecordingImportUploadOptions {
   strategy?: import('../recording-strategy-contract.js').RecordingStrategy
   /** Manual microphone capture is 1; ordinary file/directory import defaults to 3. */
   recordingKind?: 1 | 3
+  /** Optional short source note for manually imported audio (max 40 chars). */
+  sourceTag?: string
 }
 
 function recordingImportMime(file: File): string {
@@ -78,6 +80,7 @@ export async function uploadArkmeRecording(
     if (options.strategy) request.setRequestHeader('X-Arkme-Recording-Strategy', options.strategy)
     if (options.clientTaskId) request.setRequestHeader('X-Arkme-Import-Task', options.clientTaskId)
     if (options.batch || options.timeZone) request.setRequestHeader('X-Arkme-Import-Batch', encodeURIComponent(JSON.stringify(options.batch ?? { kind: 'archive-time-zone-v1', timeZone: options.timeZone })))
+    if (options.sourceTag) request.setRequestHeader('X-Arkme-Source-Tag', encodeURIComponent(options.sourceTag))
     request.upload.onprogress = event => {
       options.onProgress?.({
         uploadedBytes: Math.max(0, Math.min(file.size, Math.trunc(event.loaded))),
@@ -145,9 +148,15 @@ type ArkmeUiOperation = ArkmePluginOperation | TeamAppOperation | RecordAppOpera
   | 'conversation.viewport.write'
   | 'emoji.recent.record'
   | 'topic.candidates'
+  | 'source.members.presence'
   | 'provider.instance'
   | 'link.metadata'
   | 'share.preview'
+  | 'docs.open'
+  | 'docs.link.preview'
+  | 'docs.notifications.summary'
+  | 'docs.notifications.list'
+  | 'docs.notifications.mark-read'
   | 'directory.list'
   | 'private-interaction.summary'
   | 'private-interaction.query'
@@ -216,6 +225,7 @@ type ArkmeUiOperation = ArkmePluginOperation | TeamAppOperation | RecordAppOpera
   | 'recordings.workflow'
   | 'recordings.import.preflight'
   | 'recordings.import.strategies.register'
+  | 'recordings.import.source-tags.register'
   | 'recordings.import.tasks.register'
   | 'recordings.import.tasks.cancel'
   | 'recordings.import.tasks.fail'
@@ -292,6 +302,8 @@ type ArkmeUiOperation = ArkmePluginOperation | TeamAppOperation | RecordAppOpera
   | 'arko.pending.prepare'
   | 'arko.pending.acknowledge'
   | 'arko.ask'
+  | 'arko.companion.eligibility'
+  | 'arko.task.session'
   | 'arko.run.status'
   | 'arko.cancel'
   | 'app.migration.status'
@@ -365,6 +377,7 @@ type ArkmeUiOperation = ArkmePluginOperation | TeamAppOperation | RecordAppOpera
   | 'miniapps.desktop.close'
   | 'miniapps.desktop.latest'
   | 'miniapps.desktop.grant'
+  | 'miniapps.desktop.grant-teams'
   | 'miniapps.desktop.bridge'
   | 'miniapps.desktop.wait-changes'
   | 'miniapps.desktop.notification-decline'
@@ -403,8 +416,15 @@ export async function callArkme<T>(
   operation: ArkmeUiOperation,
   params?: Record<string, unknown>,
   signal?: AbortSignal,
-  options?: { priority?: 'background'; avatarDownload?: true; traceId?: string; historyTrace?: import('../sdk/index.js').ArkmeSdkTransportOptions['historyTrace'] },
+  options?: {
+    priority?: 'background'
+    avatarDownload?: true
+    traceId?: string
+    historyTrace?: import('../sdk/index.js').ArkmeSdkTransportOptions['historyTrace']
+    transportLifecycle?: import('../sdk/index.js').ArkmeSdkTransportOptions['transportLifecycle']
+  },
 ): Promise<T> {
+  options?.transportLifecycle?.onQueueEnter?.()
   if (conversationWindowRequested() && !await conversationWindowBridge()?.active()) throw new Error('会话窗口已失效，请关闭后重新打开')
   const auth = arkmeAuthStore.getSnapshot().auth
   const accountKey = (operation.startsWith('team.app.') || operation === 'contacts.team-join') && auth?.status === 'authenticated'
@@ -488,13 +508,14 @@ export async function callArkme<T>(
       }
       const traceId = operation === 'private-interaction.directory' ? options?.traceId : undefined
       if (traceId) groupInteractionTrace('directory-bridge-dispatch', { traceId, priority: fetchPriority })
-      const value = fetchPriority === undefined && !options?.historyTrace && traceId === undefined && !background
+      const value = fetchPriority === undefined && !options?.historyTrace && !options?.transportLifecycle && traceId === undefined && !background
         ? await callProvider<T>(operation as ArkmePluginOperation, parameters, requestSignal)
         : await callProvider<T>(operation as ArkmePluginOperation, parameters, requestSignal, {
           ...(fetchPriority === undefined ? {} : { priority: fetchPriority }),
           ...(background ? { readPriority: 'background' as const } : {}),
           ...(traceId ? { directoryTraceId: traceId } : {}),
           ...(options?.historyTrace ? { historyTrace: options.historyTrace } : {}),
+          ...(options?.transportLifecycle ? { transportLifecycle: options.transportLifecycle } : {}),
         })
       if (background) {
         requestSignal?.throwIfAborted()

@@ -760,4 +760,103 @@ describe('recording fast load, durable SQLite cache hydration, and instant timel
     expect(surfaceWrites.filter(w => w.state.selectedDateCivilKey === '2026-11-01')).toHaveLength(0)
     expect(surfaceWrites.filter(w => w.expectedAccountKey === 'test:7001')).toHaveLength(0)
   })
+
+  it('preserves fresh seek window when background SWR advances day viewRef to match, renders origin transition divider, and clears seek on same-day target jump (P1-2/P1-5/P2-2)', async () => {
+    const origins = [
+      { originKey: 'org-a', originKind: 'pendant' as const, displayName: '吊坠 A1', shortSuffix: 'A1' },
+      { originKey: 'org-b', originKind: 'desktop_mic' as const, displayName: '电脑麦克风' },
+    ]
+    const morningCached = { ...makeItem(DAY_NOV_3, 9, 'swr-m1', '缓存早间句'), originKey: 'org-a' }
+    const eveningA = { ...makeItem(DAY_NOV_3, 18, 'swr-e1', '傍晚吊坠句'), originKey: 'org-a' }
+    const eveningB = { ...makeItem(DAY_NOV_3, 18.2, 'swr-e2', '傍晚电脑麦克风句'), originKey: 'org-b' }
+
+    const cachedDayV1: ArkmeRecordingDay = {
+      ...makeDay(DAY_NOV_3, [morningCached], { retainedSnapshot: true, nextCursor: 'c-v1', viewRef: 'view-v1' }),
+      transcript: {
+        ...makeDay(DAY_NOV_3, [morningCached], { retainedSnapshot: true, nextCursor: 'c-v1', viewRef: 'view-v1' }).transcript,
+        origins,
+      },
+    }
+    const cachedOverviewV1 = {
+      viewRef: 'view-v1',
+      items: [morningCached, eveningA, eveningB].map(({ text, ...rest }) => ({ ...rest, textCount: text.length, textPreview: text })),
+    }
+    const slowDayV2 = Promise.withResolvers<ArkmeRecordingDay>()
+
+    api.call.mockImplementation(async (op: string, params: Record<string, unknown>) => {
+      if (op === 'recordings.cache.surface-state') return null
+      if (op === 'recordings.cache.calendar') return null
+      if (op === 'recordings.cache.read') {
+        return {
+          day: cachedDayV1,
+          overview: cachedOverviewV1,
+          itemsComplete: false,
+          totalCachedItems: 1,
+          cachedAtMillis: Date.now() - 30_000,
+        } satisfies ArkmeRecordingCachedDaySnapshot
+      }
+      if (op === 'recordings.calendar') return { fromStamp: DAY_NOV_1, toStamp: DAY_NOV_3 + 86400_000, days: [] }
+      if (op === 'recordings.day' && params.part === 'transcript') return slowDayV2.promise
+      if (op === 'recordings.day' && params.part === 'coverage') return { dateStamp: DAY_NOV_3, coverage: { state: 'ready', intervals: [] } }
+      if (op === 'recordings.day' && params.part === 'metrics') return { dateStamp: DAY_NOV_3 }
+      if (op === 'recordings.day.overview') return { ...cachedOverviewV1, viewRef: 'view-v2' }
+      if (op === 'recordings.transcript.seek') {
+        return {
+          dateStamp: DAY_NOV_3,
+          transcriptSource: 'system',
+          viewRef: 'view-v2',
+          retainedSnapshot: true,
+          items: [eveningA, eveningB],
+          focusItemId: eveningA.itemId,
+          prevCursor: '',
+          nextCursor: '',
+          hasMoreBefore: false,
+          hasMoreAfter: false,
+        } satisfies ArkmeRecordingTranscriptSeekPage
+      }
+      if (op === 'recordings.entities') return { entities: [], pollable: false, version: 'v1' }
+      if (op === 'recordings.transcript.versions') return { versions: [] }
+      if (op === 'transcript.local.read') return {}
+      return { options: [] }
+    })
+
+    await act(async () => {
+      renderer = create(<ArkmeRecordingSurface onOpenRecordingImport={() => {}} recordingRefreshRevision={0} />)
+      await tick()
+      await tick()
+    })
+
+    // User immediately clicks 18:00 while SWR network refresh is still pending; seek returns fresh view-v2!
+    await act(async () => {
+      renderer.root.findByType(ArkmeRecordingTimeline).props.onSelectAtMillis(eveningA.startAtMillis)
+      await tick()
+      await tick()
+    })
+    expect(renderer.root.findAllByProps({ 'data-recording-seeked-transcript': true })).toHaveLength(1)
+    expect(renderer.root.findAllByProps({ 'data-recording-origin-divider': true })).toHaveLength(1)
+
+    // Background SWR completes with matching view-v2 -> seeked window MUST remain visible (P1-5)!
+    const freshDayV2: ArkmeRecordingDay = {
+      ...makeDay(DAY_NOV_3, [morningCached], { retainedSnapshot: true, nextCursor: 'c-v2', viewRef: 'view-v2' }),
+      transcript: {
+        ...makeDay(DAY_NOV_3, [morningCached], { retainedSnapshot: true, nextCursor: 'c-v2', viewRef: 'view-v2' }).transcript,
+        origins,
+      },
+    }
+    await act(async () => {
+      slowDayV2.resolve(freshDayV2)
+      await tick()
+      await tick()
+    })
+    expect(renderer.root.findAllByProps({ 'data-recording-seeked-transcript': true })).toHaveLength(1)
+    expect(renderer.root.findAllByType(ArkmeRecordingTranscriptRow).map(r => r.props.item.itemId)).toEqual(['swr-e1', 'swr-e2'])
+
+    // Same-day external recordingTarget navigation MUST clear active seek window (P1-2)!
+    await act(async () => {
+      arkmeUi.showRecordingTarget(DAY_NOV_3, morningCached.startAtMillis)
+      await tick()
+      await tick()
+    })
+    expect(renderer.root.findAllByProps({ 'data-recording-seeked-transcript': true })).toHaveLength(0)
+  })
 })

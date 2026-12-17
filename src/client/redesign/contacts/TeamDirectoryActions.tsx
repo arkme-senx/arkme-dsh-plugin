@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/contacts-team-flatten.md
 import { openTeamEntryMessages } from '../../team-entry-navigation.js'
 import { Plus } from '@phosphor-icons/react/dist/icons/Plus'
 import { UsersThree } from '@phosphor-icons/react/dist/icons/UsersThree'
@@ -17,14 +18,58 @@ import { teamJoinLabel, teamJoinState, teamMembershipErrorText, teamMessageLinkR
 import { retryArkmeRead } from '../../read-retry.js'
 import { withArkmeReadDeadline } from '../../read-deadline.js'
 
-/** Team membership lives next to the existing Team directory, independent of messages. */
-export function TeamDirectoryActions({ accountKey, onChanged, onSelect }: {
-  accountKey: string; onChanged(): void; onSelect(selection: ArkmeDirectorySelection): void
+export type TeamDirectoryActionMode = 'create' | 'join' | 'link'
+
+/** Inline 1-click create/join affordances rendered directly inside the expanded Team section. */
+export function TeamDirectoryQuickActions({ variant, onAction }: {
+  variant: 'empty' | 'inline'
+  onAction(mode: 'create' | 'join'): void
 }) {
   useArkmeLocale()
-  const [mode, setMode] = useState<'create' | 'join' | 'link'>()
+  if (variant === 'empty') {
+    return <div className="arkme-team-empty-card" data-team-empty-actions="true">
+      <p className="arkme-team-empty-hint">{tr('暂无团队，可立即创建或加入')}</p>
+      <div className="arkme-team-quick-actions" role="group" aria-label={tr('团队快捷操作')}>
+        <button type="button" className="arkme-team-quick-btn is-primary" data-team-quick-action="create" onClick={() => { onAction('create') }}>
+          <Plus size={14} aria-hidden />
+          <span>{tr('创建团队')}</span>
+        </button>
+        <button type="button" className="arkme-team-quick-btn" data-team-quick-action="join" onClick={() => { onAction('join') }}>
+          <UsersThree size={14} aria-hidden />
+          <span>{tr('加入团队')}</span>
+        </button>
+      </div>
+    </div>
+  }
+  return <div className="arkme-team-quick-actions is-inline" role="group" aria-label={tr('团队快捷操作')}>
+    <button type="button" className="arkme-team-quick-btn" data-team-quick-action="create" onClick={() => { onAction('create') }}>
+      <Plus size={14} aria-hidden />
+      <span>{tr('创建团队')}</span>
+    </button>
+    <button type="button" className="arkme-team-quick-btn" data-team-quick-action="join" onClick={() => { onAction('join') }}>
+      <UsersThree size={14} aria-hidden />
+      <span>{tr('加入团队')}</span>
+    </button>
+  </div>
+}
+
+/** Team membership lives next to the existing Team directory, independent of messages. */
+export function TeamDirectoryActions({ accountKey, mode: controlledMode, onModeChange, onChanged, onSelect }: {
+  accountKey: string
+  mode?: TeamDirectoryActionMode | undefined
+  onModeChange?(mode: TeamDirectoryActionMode | undefined): void
+  onChanged(): void
+  onSelect(selection: ArkmeDirectorySelection): void
+}) {
+  useArkmeLocale()
+  const [uncontrolledMode, setUncontrolledMode] = useState<TeamDirectoryActionMode>()
   const [menuOpen, setMenuOpen] = useState(false)
-  const choose = (next: 'create' | 'join' | 'link') => { setMenuOpen(false); setMode(next) }
+  const mode = onModeChange === undefined ? uncontrolledMode : controlledMode
+  const setMode = (next: TeamDirectoryActionMode | undefined) => {
+    if (onModeChange !== undefined) onModeChange(next)
+    else setUncontrolledMode(next)
+  }
+  const choose = (next: TeamDirectoryActionMode) => { setMenuOpen(false); setMode(next) }
   return <div className="arkme-team-directory-actions">
     <ArkmeActionMenu autoFocus open={menuOpen} label={tr('团队操作')} align="end" onClose={() => { setMenuOpen(false) }}
       anchor={<button type="button" className="arkme-team-directory-add" aria-label={tr('团队操作')}

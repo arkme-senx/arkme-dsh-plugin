@@ -52,7 +52,7 @@ export function useCreatedArrangements() {
 }
 
 type CreateProps = {
-  accountScope: string; open: boolean; dateContext?: ArkmeArrangementDateContext; onClose(): void; onSaved(items: ArkmeArrangementItem[]): void
+  accountScope: string; open: boolean; dateContext?: ArkmeArrangementDateContext; prefillText?: string | undefined; onClose(): void; onSaved(items: ArkmeArrangementItem[]): void
 }
 
 export function ArkmeArrangementCreate(props: CreateProps) {
@@ -60,9 +60,21 @@ export function ArkmeArrangementCreate(props: CreateProps) {
 }
 
 /** Both calendar and board use this entire composer and submission lifecycle. */
-function ArrangementCreate({ accountScope, open, dateContext, onClose, onSaved }: CreateProps) {
+function ArrangementCreate({ accountScope, open, dateContext, prefillText, onClose, onSaved }: CreateProps) {
   const key = `arkme:arrangement-create:${accountScope}${dateContext ? `:date:${dateContext.defaultDate}:${dateContext.timezone}` : ''}`
   const [draft, setDraft] = useState(() => readDraft(key))
+  const appliedPrefill = useRef<string>()
+  useEffect(() => {
+    if (!open) { appliedPrefill.current = undefined; return }
+    const next = prefillText?.trim()
+    if (!next || appliedPrefill.current === next) return
+    appliedPrefill.current = next
+    setDraft(current => {
+      const existing = current.input.trim()
+      if (existing === next || existing.split('\n').some(line => line.trim() === next)) return current
+      return { ...current, input: existing ? `${current.input}\n${next}` : next }
+    })
+  }, [open, prefillText])
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const input = useRef<HTMLTextAreaElement>(null)

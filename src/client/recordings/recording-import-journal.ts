@@ -23,6 +23,7 @@ export interface ImportQueueRecord {
   startAt: string
   timeContext?: import('../../recording-import-time.js').RecordingImportTimeContext
   strategy?: import('../../recording-strategy-contract.js').RecordingStrategy
+  sourceTag?: string
   ownership: 'self' | 'other'
   /** Absent means a candidate, never permission to upload it automatically. */
   submission?: string

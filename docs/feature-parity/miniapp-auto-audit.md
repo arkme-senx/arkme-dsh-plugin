@@ -1,6 +1,6 @@
-# 小程序全维度自动体检引擎与桌面实时体检面板契约 v2
+# 小程序全维度自动体检引擎与桌面实时体检面板契约 v3
 
-> 最新编辑时间：2026-12-01 11:27 (UTC-08:00)
+> 最新编辑时间：2026-12-06 21:25 (UTC+08:00)
 
 本契约记录 `arkme-dsh-plugin`（桌面端播放器 + CLI + DSH Agent 工具）与 `jotmo-frontend-ios` 在「小程序全维度自动体检（Phase 3）」上的产品口径、负向红线与避坑要点，供后续 Android / 鸿蒙 / Web 端对齐。
 
@@ -21,7 +21,7 @@
 1. `ux_baseline`：视口与安全区、竖屏 `375×667`/`390×844` 精确横向溢出节点定位、`light`/`dark` WCAG 对比度、`<44px` 触控热区、`<16px` 输入框、硬编码纯黑/纯白无 `--arkme-*`、`≤4×4px` 占位图标、Canvas 缺 `immersive`/`disable_bounce`、全屏 `user-select:none` 误伤输入框、顶部重复自绘导航栏。
 2. `native_ui`：阻塞式 `alert/confirm/prompt`、`pull_to_refresh` 监听与 5s 内 `stopPullRefresh()` 实测、`setBackButton` 配对 `nav.back`、裸调 `mp.ui.{confirm,actionSheet,pick*}` 缺 `window.arkmeUI` 兼容、`min_bridge_version` 校验、`arkme-v1` 可选升级建议。
 3. `activity`：敏感指标键拦截、`activity_spec` 接线校验、`begin` 缺 `end` 泄漏检测、运行时 `kind` 核对、`activity_semantic_v1` 升级建议。
-4. `conversation`：`conversation:mount/state` 权限依赖与严格共存白名单（禁与 `chat:read`/`record:*`/`room:*`/`notification:send` 共存）、`manifest.conversation` 校验、`searchable: true` 需写 `doc.search`、UI 需遵守 `doc.permissions.{can_edit,can_delete}`、禁假设明文 `user_id`/`chat_session_uid`。
+4. `conversation`：`conversation:mount/state` 权限依赖与严格共存白名单（禁与 `chat:read`/`record:*`/`room:*`/`notification:send` 共存）、`manifest.conversation` 校验（`collections.<name>.emit_chat_cards` 与 `emit_member_notifications` 均为可选布尔字段，启用时必须同时声明 `conversation:state` 且 `supported_kinds` 包含 `direct` 或 `group`，不得仅支持 `quick_note`，且无需放宽 `notification:send` 互斥红线）、`searchable: true` 需写 `doc.search`、UI 需遵守 `doc.permissions.{can_edit,can_delete}`、禁假设明文 `user_id`/`chat_session_uid`。
 5. `room`：实时房间 `authority_seat` 权限护栏、旁观者 `seat_index === -1` 只读护栏、`>4 KiB` 实时帧拦截与 `>45 msg/s` 频控检测。
 6. `notification`：静/动态拦截首屏无点击自动调 `requestPermission()`、`schedule.upsert` 缺权限检查、主界面调试按钮残留。
 7. `storage_sync`：静/动态拦截 `localStorage`/`sessionStorage`/`document.cookie` 写入（iOS 为 `nonPersistent` 沙箱，关即丢数据）、`mp.collection.sync` 缺 `full_resync_required` 兜底。

@@ -11,6 +11,8 @@ import { ConversationSettingSwitch } from './ConversationSettingSwitch.js'
 import { copyIdentityShareLink } from './IdentityCopyLinkButton.js'
 import { tr, useArkmeLocale } from './locale.js'
 import { ArkmeRightPanelHeader } from './ArkmeRightPanelHeader.js'
+import { ArkmePresenceDot } from './ArkmePresenceDot.js'
+import { useGroupMemberPresence } from './group-member-presence-store.js'
 import {
   memo, useCallback, useEffect, useRef, useState,
   type CSSProperties, type MouseEventHandler, type ReactNode, type RefObject,
@@ -31,6 +33,7 @@ import { MapPin } from '@phosphor-icons/react/dist/icons/MapPin'
 import qrcode from 'qrcode-generator'
 import type {
   ArkmeConversationMemberItem,
+  ArkmeCounterpartPresence,
   ArkmeGroupActionTarget,
   ArkmeGroupAiPolishModelsResult,
   ArkmeGroupAiPolishMutationResult,
@@ -53,7 +56,9 @@ import type {
   ArkmeGroupProjectionResult,
   ArkmeGroupSettingsSnapshot,
   ArkmeSourceItem,
+  ArkmeTeam,
 } from '../types.js'
+import type { GroupOwnerTransferResult } from '../team-group-contract.js'
 import { arkmeConversationMembers } from './conversation-members-store.js'
 import { useConversationMembers } from './use-conversation-members.js'
 import { callArkme } from './api.js'
@@ -364,8 +369,9 @@ function Avatar({ imageRef, size = 32, lazy = false }: { imageRef: string | unde
   </span>
 }
 
-export const GroupMemberRow = memo(function GroupMemberRow({ member, onMemberOpen, onMemberContextMenu, onMemberHover }: {
+export const GroupMemberRow = memo(function GroupMemberRow({ member, presence, onMemberOpen, onMemberContextMenu, onMemberHover }: {
   member: ArkmeConversationMemberItem
+  presence?: ArkmeCounterpartPresence | undefined
   onMemberOpen: (member: ArkmeConversationMemberItem) => void
   onMemberContextMenu: (member: ArkmeConversationMemberItem, rect: DOMRect) => void
   onMemberHover?: ((member: ArkmeConversationMemberItem, anchor: HTMLElement, side: 'left') => void) | undefined
@@ -391,7 +397,10 @@ export const GroupMemberRow = memo(function GroupMemberRow({ member, onMemberOpe
       onMemberContextMenu(member, (avatar ?? event.currentTarget).getBoundingClientRect())
     }}
   >
-    <span data-arkme-member-avatar="true"><Avatar imageRef={member.avatarRef} lazy /></span>
+    <span data-arkme-member-avatar="true" style={{ position: 'relative', display: 'inline-flex', flex: 'none' }}>
+      <Avatar imageRef={member.avatarRef} lazy />
+      {!member.isSelf && member.status === 'active' && <ArkmePresenceDot presence={presence} ringColor={colors.panel} />}
+    </span>
     <span style={styles.memberMain}>
       <span style={styles.memberNameLine}>
         <span style={styles.memberName}>{member.displayName}{member.isSelf ? tr('（我）') : ''}</span>
@@ -454,6 +463,7 @@ export function GroupMembersDrawer(props: {
   const panelRef = useRef<HTMLElement>(null)
   const resize = useResizableNoteDetail(panelRef, 'arkme:group-members-width:v1', '调整群成员宽度', 262)
   const snapshot = useConversationMembers(props.accountScope, props.source, props.open)
+  const memberPresence = useGroupMemberPresence(props.accountScope, props.source, snapshot.items, props.open)
   const bots = useGroupBots(props.accountScope, props.source.sourceRef, props.open)
   const teams=useGroupTeamMentions(props.accountScope??'',props.source.sourceRef,props.open)
   const loading = snapshot.refreshing
@@ -485,6 +495,7 @@ export function GroupMembersDrawer(props: {
       >{snapshot.error}{tr("，点击重试")}</button>}
       {snapshot.ready && !loading && snapshot.error === undefined && items.length === 0 && bots.ready && bots.items.length === 0 && (teams.ready||teams.unavailable) && teams.items.length===0 ? <div style={styles.empty}>{tr("暂无群成员")}</div> : null}
       {items.map(member => <GroupMemberRow key={member.memberRef} member={member}
+        presence={!member.isSelf && member.status === 'active' ? memberPresence.get(member.memberRef) : undefined}
         onMemberOpen={props.onMemberOpen} onMemberContextMenu={props.onMemberContextMenu} onMemberHover={props.onMemberHover} />)}
       {bots.items.map(bot => <GroupBotRow key={bot.directoryKey || bot.botRef} bot={bot}
         onBotOpen={props.onBotOpen} onBotContextMenu={props.onBotContextMenu} onBotHover={props.onBotHover} />)}
@@ -1514,7 +1525,7 @@ function GroupSettingsMenu(props: {
     }
   }, [props.open, props.source.sourceRef])
 
-  const effective = snapshot ?? {
+  const effective: ArkmeGroupSettingsSnapshot = snapshot ?? {
     target: {
       sourceRef: props.source.sourceRef,
       ...(props.source.sourceKey === undefined ? {} : { sourceKey: props.source.sourceKey }),
@@ -1527,12 +1538,54 @@ function GroupSettingsMenu(props: {
     canDissolve: false,
     canLeave: false,
     messageDnd,
+    chatNotificationPolicyUpdatedAtMillis: 0,
   }
   const actionTarget: ArkmeGroupActionTarget = {
     sourceRef: effective.target.sourceRef,
     ...(effective.target.sourceKey === undefined ? {} : { sourceKey: effective.target.sourceKey }),
     kind: effective.target.kind,
     displayName: effective.target.displayName,
+  }
+
+  const [transferOpen, setTransferOpen] = useState(false)
+  const [transferTeams, setTransferTeams] = useState<ArkmeTeam[]>([])
+  const [transferTeamRef, setTransferTeamRef] = useState('')
+  const [shareHistoryWithTeam, setShareHistoryWithTeam] = useState(true)
+  const [keepPersonalOrTeam, setKeepPersonalOrTeam] = useState(true)
+  const [transferBusy, setTransferBusy] = useState(false)
+  const [transferError, setTransferError] = useState('')
+  useEffect(() => {
+    if (!transferOpen || effective.ownerDisplay?.kind === 'team') return
+    const controller = new AbortController()
+    void Promise.resolve(callArkme<ArkmeTeam[]>('team.app.teams', {}, controller.signal))
+      .then(list => {
+        if (!controller.signal.aborted && Array.isArray(list)) {
+          const owned = list.filter(t => t.currentUserRole === 'owner')
+          setTransferTeams(owned)
+          if (owned.length > 0 && !transferTeamRef) setTransferTeamRef(owned[0]!.teamRef)
+        }
+      }).catch(() => {})
+    return () => controller.abort()
+  }, [transferOpen, effective.ownerDisplay?.kind, transferTeamRef])
+
+  const submitTransfer = async () => {
+    if (transferBusy) return
+    const toPersonal = effective.ownerDisplay?.kind === 'team'
+    if (!toPersonal && !transferTeamRef) { setTransferError(tr('请选择要转入的团队')); return }
+    setTransferBusy(true); setTransferError('')
+    try {
+      await callArkme<GroupOwnerTransferResult>('group.owner.transfer', {
+        sourceRef: actionTarget.sourceRef,
+        targetOwnerKind: toPersonal ? 'user' : 'team',
+        ...(toPersonal ? { keepOldTeamMember: keepPersonalOrTeam } : { targetTeamRef: transferTeamRef, shareHistoryWithTeam, keepPersonalMember: keepPersonalOrTeam }),
+      })
+      setTransferOpen(false)
+      props.onMembershipChanged(actionTarget)
+    } catch (caught) {
+      setTransferError(errorMessage(caught))
+    } finally {
+      setTransferBusy(false)
+    }
   }
 
   const leaveOrDissolve = useCallback(async () => {
@@ -1564,6 +1617,9 @@ function GroupSettingsMenu(props: {
       .finally(() => { setBusy(false) })
   }
   const entries: MenuEntry[] = [
+    ...(effective.ownerDisplay?.kind === 'team'
+      ? [{ type: 'label' as const, id: 'team-owner-label', text: tr('团队群主：{v0}', { v0: effective.ownerDisplay.name || '团队' }) }]
+      : []),
     { type: 'label', id: 'personal-label', text: '个人设置' },
     { id: recognitionAction.id, label: recognitionAction.label, icon: recognitionAction.icon, disabled: recognitionAction.disabled === true },
     ...(recognitionAction.error ? [{ id: 'recognition-error', label: <span role="status">{recognitionAction.error}</span>, disabled: true }] : []),
@@ -1596,7 +1652,8 @@ function GroupSettingsMenu(props: {
     ><span style={{ flexShrink: 0 }}>{tr("AI 表达润色")}</span><span style={{ marginLeft: 'auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: colors.secondary, fontSize: 13 }}>{polishStatus}</span><CaretRight size={12} color={colors.secondary} style={{ flexShrink: 0 }} aria-hidden /></span>,
     icon: <MagicWandIcon />,
   })
-  const canManage = effective.selfRole === 'owner' && effective.selfStatus === 'active'
+  const canManage = effective.capabilities ? effective.capabilities.hasGovernanceAccess : (effective.selfRole === 'owner' && effective.selfStatus === 'active')
+  const canTransferOwner = effective.canTransferOwner === true || effective.capabilities?.canTransferOwner === true || (!effective.capabilities && effective.selfRole === 'owner' && effective.selfStatus === 'active')
   const canManageRecall = props.source.accessKind !== 'team_delegation' && (snapshot ? canManage
     : props.selfRole && props.selfRole !== 'unknown' ? props.selfRole === 'owner' : props.source.viewerIsGroupOwner === true)
   entries.push(
@@ -1609,6 +1666,7 @@ function GroupSettingsMenu(props: {
     { type: 'separator', id: 'management-separator' },
     { id: 'rename', label: '修改群名称', icon: <ClientIcon src={icons.rename} size={16} />, disabled: !effective.canRename },
     { id: 'restrictions', label: '禁止加入名单', icon: <Prohibit size={16} aria-hidden />, disabled: !canManage },
+    ...(canTransferOwner ? [{ id: 'transfer-owner', label: tr(effective.ownerDisplay?.kind === 'team' ? '转回给我个人' : '转让给我的团队'), icon: <ClientIcon src={icons.members} size={16} /> }] : []),
     ...(props.onInternalGroupOpen ? [{ id: 'internal-group', label: '关联为团队内部群', icon: <ClientIcon src={icons.members} size={16} />, disabled: !canManage }] : []),
   ]
   entries.push(
@@ -1635,7 +1693,7 @@ function GroupSettingsMenu(props: {
     props.onOpenChange(false)
     props.onClose()
   }
-  return <ArkmeDshMenu
+  return <><ArkmeDshMenu
     open={props.open}
     label={tr("群聊设置")}
     conversationAppearance
@@ -1672,6 +1730,10 @@ function GroupSettingsMenu(props: {
         if (canManage) { close(); props.onInternalGroupOpen?.() }
         return
       }
+      if (id === 'transfer-owner') {
+        if (canTransferOwner) { close(); setShareHistoryWithTeam(true); setKeepPersonalOrTeam(true); setTransferError(''); setTransferOpen(true) }
+        return
+      }
       if (id === 'leave') { close(); void leaveOrDissolve() }
     }}
     anchor={<ArkmeConversationHeaderIconButton
@@ -1683,6 +1745,50 @@ function GroupSettingsMenu(props: {
       onClick={() => { props.onOpenChange(!props.open) }}
     ><ArkmeConversationMoreIcon /></ArkmeConversationHeaderIconButton>}
   />
+    {transferOpen && createPortal(<div style={styles.dialogScrim} role="presentation" onMouseDown={e => { if (e.target === e.currentTarget && !transferBusy) setTransferOpen(false) }}>
+      <div role="dialog" aria-modal="true" style={styles.dialog}>
+        <h3 style={styles.dialogTitle}>{tr(effective.ownerDisplay?.kind === 'team' ? '将群主转回给我个人' : '转让群主给我的团队')}</h3>
+        {effective.ownerDisplay?.kind !== 'team' ? <div style={{ display: 'grid', gap: 10 }}>
+          {transferTeams.length === 0
+            ? <p style={{ fontSize: 13, color: colors.secondary, margin: 0 }}>{tr('你目前没有作为创建者拥有的团队，无法转给团队。')}</p>
+            : <>
+              <label style={{ display: 'grid', gap: 6, fontSize: 13 }}>
+                <span>{tr('选择接收团队')}</span>
+                <select value={transferTeamRef} disabled={transferBusy} style={styles.dialogInput} onChange={e => setTransferTeamRef(e.target.value)}>
+                  {transferTeams.map(t => <option key={t.teamRef} value={t.teamRef}>{t.name} (@{t.jotmoId})</option>)}
+                </select>
+              </label>
+              <fieldset style={{ border: `1px solid ${colors.border}`, borderRadius: 8, padding: 10, margin: 0, display: 'grid', gap: 8 }}>
+                <legend style={{ fontSize: 12, color: colors.secondary, padding: '0 4px' }}>{tr('历史消息可见范围')}</legend>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
+                  <input type="radio" name="share-history" checked={shareHistoryWithTeam} disabled={transferBusy} onChange={() => setShareHistoryWithTeam(true)} />
+                  <span>{tr('所有历史消息一并转给团队（默认）')}</span>
+                </label>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
+                  <input type="radio" name="share-history" checked={!shareHistoryWithTeam} disabled={transferBusy} onChange={() => setShareHistoryWithTeam(false)} />
+                  <span>{tr('仅开放转让后新消息')}</span>
+                </label>
+              </fieldset>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
+                <input type="checkbox" checked={keepPersonalOrTeam} disabled={transferBusy} onChange={e => setKeepPersonalOrTeam(e.target.checked)} />
+                <span>{tr('我本人继续保留在个人群成员列表')}</span>
+              </label>
+            </>}
+        </div> : <div style={{ display: 'grid', gap: 10 }}>
+          <p style={{ fontSize: 13, color: colors.secondary, margin: 0 }}>{tr('转回个人后，你将成为该群聊的个人群主。')}</p>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
+            <input type="checkbox" checked={keepPersonalOrTeam} disabled={transferBusy} onChange={e => setKeepPersonalOrTeam(e.target.checked)} />
+            <span>{tr('原群主团队保留为参与团队')}</span>
+          </label>
+        </div>}
+        {transferError && <p role="alert" style={{ color: arkmeTheme.danger, fontSize: 12, margin: '8px 0 0' }}>{transferError}</p>}
+        <div style={styles.dialogActions}>
+          <button type="button" style={{ ...styles.dialogButton, background: colors.subtle, color: colors.text }} disabled={transferBusy} onClick={() => setTransferOpen(false)}>{tr('取消')}</button>
+          <button type="button" style={{ ...styles.dialogButton, background: arkmeTheme.primaryAction, color: arkmeTheme.onPrimaryAction }} disabled={transferBusy || (effective.ownerDisplay?.kind !== 'team' && !transferTeamRef)} onClick={() => { void submitTransfer() }}>{tr(transferBusy ? '处理中…' : '确认转让')}</button>
+        </div>
+      </div>
+    </div>, document.body)}
+  </>
 }
 
 function GroupJoinRestrictionsPanel(props: {

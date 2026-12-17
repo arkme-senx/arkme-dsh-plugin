@@ -37,6 +37,34 @@ export function isConversationMessagePubliclyVisible(item: Pick<ArkmeTimelineIte
 function isAuthoritativeTimelineItem(item: ArkmeTimelineItem): boolean {
   return item.timelineEventId !== undefined || item.messageActionRef !== undefined
 }
+interface SupersededWatermark {
+  readonly deleted: boolean
+  readonly recordVersion?: number
+  readonly expiresAtMillis: number
+}
+function positiveRecordVersion(value: number | undefined): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined
+}
+function isPendingOrAwaitingProjection(item: ArkmeTimelineItem): boolean {
+  return item.status === 0
+    || item.awaitingTimelineProjection === true
+    || item.localState === 'pending'
+    || item.localState === 'failed'
+}
+function shouldEvictForSuperseded(item: ArkmeTimelineItem, watermark: SupersededWatermark): boolean {
+  if (isPendingOrAwaitingProjection(item)) return true
+  const itemVersion = positiveRecordVersion(item.recordVersion ?? item.version)
+  if (watermark.deleted) {
+    if (watermark.recordVersion !== undefined) {
+      return itemVersion === undefined || itemVersion <= watermark.recordVersion
+    }
+    return itemVersion === undefined || itemVersion <= 1
+  }
+  if (watermark.recordVersion !== undefined) {
+    return itemVersion === undefined || itemVersion < watermark.recordVersion
+  }
+  return itemVersion === undefined || itemVersion <= 1
+}
 export function conversationMessageDefaultUnread(item: ArkmeTimelineItem): boolean {
   return (item as PresentedMessage)[localSubmission] === true && item.status >= 0
     && isConversationMessagePubliclyVisible(item)
@@ -114,6 +142,7 @@ export function applyConversationSendResult(
     [localSubmission]: result.localState === 'failed' ? undefined : (base as PresentedMessage)[localSubmission],
     itemUid: result.itemUid,
     status: result.status,
+    ...(result.sendAtMillis === undefined ? {} : { sendAtMillis: result.sendAtMillis }),
     ...(result.auditStatus === undefined ? {} : { auditStatus: result.auditStatus }),
     ...(result.messageActionRef === undefined ? {} : { messageActionRef: result.messageActionRef }),
     ...(result.recordTopicAssignmentRef === undefined ? {} : { recordTopicAssignmentRef: result.recordTopicAssignmentRef }),
@@ -146,6 +175,7 @@ interface Submission {
 /** One account-scoped merge owner for local sends, receipts, live deltas and read snapshots. */
 export class ArkmeConversationMessageMergeOwner extends ConfirmedSendRetentionOwner<ArkmeTimelineItem> {
   private readonly submissions = new Map<string, Submission>()
+  private readonly supersededWatermarks = new Map<string, SupersededWatermark>()
   constructor(private readonly capacity = 64) {
     super({ maxItems: capacity, ttlMillis: ARKME_CONVERSATION_TIMELINE_FRESH_MILLIS * 4,
       key: item => item.itemUid, canRetain: item => item.isMe && item.status >= 0,
@@ -225,6 +255,72 @@ export class ArkmeConversationMessageMergeOwner extends ConfirmedSendRetentionOw
     }
   }
 
+  /**
+   * Reconciles a send receipt whose server record was already edited (v2+) or deleted/non-active.
+   * Always drops local optimistic submission state, retained pre-edit overlays, and awaiting-projection copies.
+   * Applies monotonic version rules (shared across cache, view, refreshes, and late pagination):
+   * - Active v2+ receipt (`status === 1`): evicts pending/unversioned/lower-version copies; keeps `itemVersion >= receiptVersion`.
+   * - Deleted/non-active receipt (`status !== 1`): evicts copies through `receiptVersion`; keeps newer restored records (`itemVersion > receiptVersion`).
+   */
+  settleSuperseded(
+    sourceKey: string,
+    originalUid: string,
+    result: Pick<ArkmeSourceSendResult, 'itemUid' | 'status' | 'recordVersion'>,
+    current: readonly ArkmeTimelineItem[],
+    now = Date.now(),
+  ): ArkmeTimelineItem[] {
+    this.prune(now)
+    this.releasePending(sourceKey, originalUid)
+    this.forget(sourceKey, [originalUid, result.itemUid])
+    const recordVersion = positiveRecordVersion(result.recordVersion)
+    const watermark: SupersededWatermark = {
+      deleted: result.status !== 1,
+      ...(recordVersion === undefined ? {} : { recordVersion }),
+      expiresAtMillis: now + ARKME_CONVERSATION_TIMELINE_FRESH_MILLIS * 4,
+    }
+    for (const uid of new Set([originalUid, result.itemUid])) {
+      this.recordSupersededWatermark(sourceKey, uid, watermark)
+    }
+    return this.filterSuperseded(sourceKey, current, now)
+  }
+
+  filterSuperseded(sourceKey: string, items: readonly ArkmeTimelineItem[], now = Date.now()): ArkmeTimelineItem[] {
+    this.prune(now)
+    if (this.supersededWatermarks.size === 0) return [...items]
+    return items.filter(item => {
+      const watermark = this.supersededWatermarks.get(`${sourceKey}\0${item.itemUid}`)
+      if (watermark === undefined) return true
+      return !shouldEvictForSuperseded(item, watermark)
+    })
+  }
+
+  private recordSupersededWatermark(sourceKey: string, uid: string, next: SupersededWatermark): void {
+    const key = `${sourceKey}\0${uid}`
+    const existing = this.supersededWatermarks.get(key)
+    if (existing !== undefined) {
+      if (existing.recordVersion !== undefined && next.recordVersion !== undefined) {
+        if (next.recordVersion < existing.recordVersion) return
+        if (next.recordVersion === existing.recordVersion) {
+          this.supersededWatermarks.set(key, {
+            deleted: existing.deleted || next.deleted,
+            recordVersion: existing.recordVersion,
+            expiresAtMillis: Math.max(existing.expiresAtMillis, next.expiresAtMillis),
+          })
+          return
+        }
+      } else if (existing.recordVersion !== undefined && next.recordVersion === undefined) {
+        return
+      }
+    }
+    const maxWatermarks = this.capacity * 2
+    while (this.supersededWatermarks.size >= maxWatermarks && !this.supersededWatermarks.has(key)) {
+      const oldest = this.supersededWatermarks.keys().next().value as string | undefined
+      if (oldest === undefined) break
+      this.supersededWatermarks.delete(oldest)
+    }
+    this.supersededWatermarks.set(key, next)
+  }
+
   removeOccurrences(sourceKey: string, keys: ReadonlySet<string>): void {
     for (const [key, entry] of this.submissions) {
       if (entry.sourceKey === sourceKey && keys.has(entry.item.timelineItemKey ?? '')) {
@@ -235,21 +331,23 @@ export class ArkmeConversationMessageMergeOwner extends ConfirmedSendRetentionOw
     }
   }
 
-  override clear(): void { super.clear(); this.submissions.clear() }
+  override clear(): void { super.clear(); this.submissions.clear(); this.supersededWatermarks.clear() }
 
   override merge(sourceKey: string, incoming: ArkmeTimelineItem[], now = Date.now(),
     previous: readonly ArkmeTimelineItem[] = [], window?: ArkmeUnifiedTimelineWindow): ArkmeTimelineItem[] {
     this.prune(now)
-    const incomingIds = new Set(incoming.map(item => item.timelineEventId ?? item.itemUid))
-    const matchingPrevious = previous.filter(item => incomingIds.has(item.timelineEventId ?? item.itemUid))
-    const authoritative = mergeConversationMessages(matchingPrevious, incoming)
+    const filteredIncoming = this.filterSuperseded(sourceKey, incoming, now)
+    const filteredPrevious = this.filterSuperseded(sourceKey, previous, now)
+    const incomingIds = new Set(filteredIncoming.map(item => item.timelineEventId ?? item.itemUid))
+    const matchingPrevious = filteredPrevious.filter(item => incomingIds.has(item.timelineEventId ?? item.itemUid))
+    const authoritative = mergeConversationMessages(matchingPrevious, filteredIncoming)
     const byEvent = new Map(authoritative.map(item => [item.timelineEventId, item]))
     const byRelation = new Map(authoritative.filter(item => item.timelineOrderTie).map(item => [item.timelineOrderTie, item]))
     const byUid = new Map<string, ArkmeTimelineItem | undefined>()
     for (const item of authoritative) byUid.set(item.itemUid, byUid.has(item.itemUid) ? undefined : item)
     const local: ArkmeTimelineItem[] = []
     const ready = window?.sources.some(source => source.source === 'messages' && source.status === 'ready')
-    const sequences = incoming.flatMap(item => (item.sequence ?? 0) > 0 ? [item.sequence!] : [])
+    const sequences = filteredIncoming.flatMap(item => (item.sequence ?? 0) > 0 ? [item.sequence!] : [])
     const first = Math.min(...sequences), last = Math.max(0, ...sequences)
     for (const [key, entry] of this.submissions) {
       if (entry.sourceKey !== sourceKey || entry.removed) continue
@@ -275,10 +373,11 @@ export class ArkmeConversationMessageMergeOwner extends ConfirmedSendRetentionOw
         local.push(overlay)
       }
     }
-    return mergeConversationMessages(local, super.merge(sourceKey, authoritative, now))
+    return this.filterSuperseded(sourceKey, mergeConversationMessages(local, super.merge(sourceKey, authoritative, now)), now)
   }
 
   private prune(now: number): void {
     for (const [key, entry] of this.submissions) if (!entry.pending && entry.expiresAtMillis <= now) this.submissions.delete(key)
+    for (const [key, entry] of this.supersededWatermarks) if (entry.expiresAtMillis <= now) this.supersededWatermarks.delete(key)
   }
 }

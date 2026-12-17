@@ -67,6 +67,14 @@ import { LogoutFeedback } from './logout-feedback.js'
 import { OfficialNotificationService } from './services/official-notification-service.js'
 import type { ArkmeOfficialNotificationRead } from './official-notification-contract.js'
 import { MiniAppNotificationService } from './services/miniapp-notification-service.js'
+import { DocsService } from './services/docs-service.js'
+import type {
+  ArkmeDocsLinkPreview,
+  ArkmeDocsNotificationPage,
+  ArkmeDocsNotificationSummary,
+  ArkmeDocsOpenInput,
+  ArkmeDocsOpenResult,
+} from './docs-contract.js'
 import type {
   ArkmeMiniAppNotificationReadInput,
   ArkmeMiniAppNotificationRuleDeleteInput,
@@ -671,6 +679,7 @@ export class ArkmeService {
   private readonly recordingWorkflowService: RecordingWorkflowService
   private readonly officialNotifications: OfficialNotificationService
   private readonly miniAppNotifications: MiniAppNotificationService
+  private readonly docs: DocsService
   private readonly archives: ArchiveService
   private readonly source: SourceService
   private readonly conversationDirectoryVisibility: ConversationDirectoryVisibilityService
@@ -811,6 +820,9 @@ export class ArkmeService {
     return await this.executeTeamApp(action==='retry'?'team.app.send.retry-task':'team.app.send.cancel-task',{conversationRef,taskRef},signal) as TeamSendTask
   }
   async fetchTeamMedia(mediaRef: string, range: string | undefined, signal: AbortSignal) { return await this.teamApp.fetchMedia(mediaRef, range, signal) }
+  async resolveMiniAppTeamGrantRefs(teamRefs: readonly string[], signal?: AbortSignal) { return await this.teamApp.resolveMiniAppTeamRefs(teamRefs, signal) }
+  async resolveMiniAppTeamGrantRefGroups(groups: readonly (readonly string[])[], signal?: AbortSignal) { return await this.teamApp.resolveMiniAppTeamRefGroups(groups, signal) }
+  async projectMiniAppGrantedTeamRefs(input: { grantsByScope: ReadonlyMap<string, readonly number[]>; candidateTeamRefs?: readonly string[] }, signal?: AbortSignal) { return await this.teamApp.projectMiniAppGrantedTeamRefs(input, signal) }
   async worldSuggestions(input: import('./world-suggestions-contract.js').WorldSuggestionsRequest, signal?: AbortSignal) { return this.worldSuggestionsOwner.execute(input, signal) }
   async worldSuggestionDraft(origin: import('./world-publish-source.js').WorldPublishOrigin, signal?: AbortSignal) {
     const session = await this.runtime.requireSession()
@@ -1012,6 +1024,7 @@ export class ArkmeService {
     this.recordingWorkflowService = new RecordingWorkflowService(this.runtime)
     this.officialNotifications = new OfficialNotificationService(this.runtime)
     this.miniAppNotifications = new MiniAppNotificationService(this.runtime)
+    this.docs = new DocsService(this.runtime)
     this.archives = new ArchiveService(this.runtime, this.source)
     this.recordDeletion = new RecordDeletionService(this.runtime, this.source, undefined,
       async userId => this.fileTransfers ? this.fileTransfers.retainedSendUids(userId) : [])
@@ -1119,8 +1132,8 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
           sourceRef, chatSessionUid, text, recordUid, relationUid, session, undefined, undefined, signal,
         )
       },
-    }, () => { void this.realtime.refreshAttentionSummary() })
-    this.publicSocial = new PublicSocialService(this.runtime, this.source)
+    }, () => { void this.realtime.refreshAttentionSummary() }, (teamRef, actorUserId) => this.teamApp.resolveTeamId(teamRef, actorUserId))
+    this.publicSocial = new PublicSocialService(this.runtime, this.source, (teamRef, actorUserId) => this.teamApp.resolveTeamId(teamRef, actorUserId))
     this.relatedRecording = new RelatedRecordingService(this.runtime, this.source)
     this.community = new CommunityService(this.runtime, this.source, this.profile)
     this.interwoven = new InterwovenService(this.runtime, this.source, this.profile)
@@ -1155,7 +1168,8 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
       },
       async (bots, userId) => await this.bot.restoreDirectoryBots(bots, userId),
       async (ref, signal) => await this.unifiedTimeline.read(ref, { cacheOnly: true, limit: 1 }, signal),
-      (userId, keys) => this.unifiedTimeline.restrictedSources(userId, keys))
+      (userId, keys) => this.unifiedTimeline.restrictedSources(userId, keys),
+      (userId, keys) => this.unifiedTimeline.directoryAccess(userId, keys))
     this.realtime.offlineContextInvalidation = async () => await this.unifiedTimeline.refreshKnownWindows()
     this.realtime.selfRoleInvalidation = async () => await this.selfRoles.refresh()
     this.realtime.directoryInvalidation = async hint => await this.directory.invalidate(hint)
@@ -1525,6 +1539,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
   async recordingSpeechSource(input: unknown, signal?: AbortSignal) { return this.speechStatistics.source(input, signal) }
   async dayReviewConfirmationAccount(input: unknown, signal?: AbortSignal) { return this.calendarDayReview.confirmationAccount(input, signal) }
   async dayReviewState(input: unknown, signal?: AbortSignal) { return this.calendarDayReview.state(input, signal) }
+  async dayReviewMonthStatus(input: unknown, signal?: AbortSignal) { return this.calendarDayReview.monthStatus(input, signal) }
   async createDayReview(input: unknown, signal?: AbortSignal) { return this.calendarDayReview.create(input, signal) }
   async dayReviewResult(input: unknown, signal?: AbortSignal) { return this.calendarDayReview.result(input, signal) }
   async dayReviewSource(input: unknown, signal?: AbortSignal) { return this.calendarDayReview.source(input, signal) }
@@ -1744,6 +1759,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
           ? { recordingFileImport: true as const } : {}),
         recordingTranscriptPages: true,
         recordingTranscriptVersions: true,
+        recordingOriginTraceability: true,
         authStatus: true,
         passwordLogin: true,
         realtimeDictationV1: true,
@@ -2005,6 +2021,7 @@ recordingAnalysisV1: true,
     this.relatedQuickNote.dispose()
     this.world.dispose()
     this.linkMetadata.dispose()
+    this.docs.dispose()
     this.activityLedger.dispose()
   }
 
@@ -2180,8 +2197,10 @@ recordingAnalysisV1: true,
   /** @internal Built-in loopback UI only. */ async cancelRecordingImportTask(taskId: string, expectedUserId: number) { return this.recording.cancelRecordingImportTask(taskId, expectedUserId) }
   /** @internal Built-in loopback UI only. */ async registerRecordingImportTasks(tasks: unknown, expectedUserId: number, signal?: AbortSignal) { return this.recording.registerRecordingImportTasks(tasks, expectedUserId, signal) }
   /** @internal Built-in loopback UI only. */ async registerRecordingImportStrategies(tasks: unknown, expectedUserId: number, signal?: AbortSignal): Promise<void> { await this.recording.registerRecordingImportStrategies(tasks, expectedUserId, signal) }
+  /** @internal Built-in loopback UI only. */ async registerRecordingImportSourceTags(tasks: unknown, expectedUserId: number, signal?: AbortSignal): Promise<void> { await this.recording.registerRecordingImportSourceTags(tasks, expectedUserId, signal) }
   /** @internal Built-in loopback UI only. */ async recordingImportReceipt(taskId: string, expectedUserId: number): Promise<PublicRecordingImportJob | null> { return await this.recording.recordingImportReceipt(taskId, expectedUserId) }
-  /** @internal Built-in loopback UI only. */ async acceptRecordingImport(sourceHandle: string, metadata: { clientTaskId?: string; timeZone?: string; batch?: RecordingImportBatch; fileName: string; mimeType: string; fileSize: number; sha256: string; startAtMillis: number; belongUserId: number; recordingKind?: 0 | 1 | 3 }, expectedUserId: number): Promise<PublicRecordingImportJob> { return await this.recording.acceptRecordingImport(sourceHandle, metadata, expectedUserId) }
+  /** @internal Built-in loopback UI only. */ async acceptRecordingImport(sourceHandle: string, metadata: { clientTaskId?: string; timeZone?: string; batch?: RecordingImportBatch; fileName: string; mimeType: string; fileSize: number; sha256: string; startAtMillis: number; belongUserId: number; recordingKind?: 0 | 1 | 3; sourceTag?: string; strategy?: string; remoteClient?: boolean }, expectedUserId: number): Promise<PublicRecordingImportJob> { return await this.recording.acceptRecordingImport(sourceHandle, metadata, expectedUserId) }
+  /** @internal Built-in loopback UI only. */ async desktopRecordingDevice(): Promise<import('./recording-snapshot.js').RecordingDevice> { return await this.recording.desktopRecordingDevice() }
   async importRecordingFile(input: RecordingFileImportInput, signal?: AbortSignal): Promise<PublicRecordingImportJob> {
     const result = await this.importRecordingFiles([input], signal)
     const item = result.items[0]
@@ -2292,6 +2311,20 @@ recordingAnalysisV1: true,
 
   async arkoConversationsMarkRead(sessionIds: readonly number[], signal?: AbortSignal): Promise<{ sessionIds: number[] }> {
     return await this.arko.arkoConversationsMarkRead(sessionIds, signal)
+  }
+
+  async arkoCompanionEligibility(
+    domain: 'desktop' | 'web' = 'desktop',
+    signal?: AbortSignal,
+  ): Promise<{ eligible: boolean; killSwitch: boolean }> {
+    return await this.arko.arkoCompanionEligibility(domain, signal)
+  }
+
+  async arkoTaskSession(
+    input: Parameters<ArkoService['arkoTaskSession']>[0],
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    return await this.arko.arkoTaskSession(input, signal)
   }
 
   async arkoSubmitClientAction(input: {
@@ -2439,12 +2472,14 @@ recordingAnalysisV1: true,
       replyToRunUid?: string
       replyToAssistantMsgId?: number
       imageFileRefs?: readonly string[]
+      inputFileRef?: string
       expectedUserId?: number
       delegated?: {
         scope?: string
         name?: string
       }
       delegatedCreationSource?: import('./creation-context.js').DelegatedCreationSource
+      companionScreenContext?: Record<string, unknown>
       signal?: AbortSignal
     } = {},
   ): Promise<ArkmeArkoAskResult> {
@@ -2634,6 +2669,25 @@ recordingAnalysisV1: true,
   }
   deleteMiniAppNotificationRule(input: ArkmeMiniAppNotificationRuleDeleteInput, signal?: AbortSignal) {
     return this.miniAppNotifications.deleteRule(input, signal)
+  }
+
+  prepareDocsOpen(input: ArkmeDocsOpenInput = {}, options: { handoffOrigin?: string } = {}): Promise<ArkmeDocsOpenResult> {
+    return this.docs.prepareOpenUrl(input, options)
+  }
+  completeDocsSsoHandoff(params: { nonce: string; state: string; returnTo?: string; signal?: AbortSignal }): Promise<{ redirectUrl: string }> {
+    return this.docs.completeSsoHandoff(params)
+  }
+  previewDocsLink(url: string, signal?: AbortSignal): Promise<ArkmeDocsLinkPreview | null> {
+    return this.docs.previewLink(url, signal)
+  }
+  docsNotificationSummary(signal?: AbortSignal, accountKey?: string): Promise<ArkmeDocsNotificationSummary> {
+    return this.docs.notificationSummary(signal, accountKey)
+  }
+  listDocsNotifications(input: { unreadOnly?: boolean; limit?: number; accountKey?: string } = {}, signal?: AbortSignal): Promise<ArkmeDocsNotificationPage> {
+    return this.docs.listNotifications(input, signal)
+  }
+  markDocsNotificationsRead(input: { notificationIds?: readonly string[]; threadId?: string; markAll?: boolean; accountKey?: string } = {}, signal?: AbortSignal): Promise<{ updatedCount: number }> {
+    return this.docs.markNotificationsRead(input, signal)
   }
 
   async listArchives(cursor?: string, signal?: AbortSignal): Promise<ArkmeArchivePage> {
@@ -2929,6 +2983,9 @@ recordingAnalysisV1: true,
   async sourceMembersPresentation(sourceRef: string, memberRefs: readonly string[], options: { signal?: AbortSignal } = {}) {
     return await this.chat.sourceMembersPresentation(sourceRef, memberRefs, options)
   }
+  async sourceMembersPresence(sourceRef: string, memberRefs: readonly string[], options: { signal?: AbortSignal } = {}) {
+    return await this.chat.sourceMembersPresence(sourceRef, memberRefs, options)
+  }
 
   async listSourceMembers(
     sourceRef: string,
@@ -2977,9 +3034,26 @@ recordingAnalysisV1: true,
   async createGroup(
     title: string,
     clientMutationId: string,
-    options: { signal?: AbortSignal; isPublic?: boolean; introduction?: string; accountScope?: string } = {},
+    options: { signal?: AbortSignal; isPublic?: boolean; introduction?: string; accountScope?: string; ownerTeamRef?: string } = {},
   ): Promise<ArkmeSourceItem> {
     return await this.group.createGroup(title, clientMutationId, options)
+  }
+
+  async transferGroupOwner(
+    sourceRef: string,
+    input: import('./team-group-contract.js').GroupOwnerTransferInput,
+    signal?: AbortSignal,
+  ): Promise<import('./team-group-contract.js').GroupOwnerTransferResult> {
+    return await this.group.transferGroupOwner(sourceRef, input, signal)
+  }
+
+  async setTeamMemberRole(
+    userRef: string,
+    role: 'admin' | 'member',
+    signal?: AbortSignal,
+  ): Promise<{ status: 'ok' }> {
+    await this.teamApp.execute('team.app.member.set-role', { userRef, role }, signal)
+    return { status: 'ok' }
   }
 
   async queryPublicGroups(input: PublicGroupQuery, signal?: AbortSignal) { return await this.publicSocial.queryGroups(input, signal) }
@@ -2987,7 +3061,7 @@ recordingAnalysisV1: true,
   async queryPublicPeople(input: PublicPeopleQuery, signal?: AbortSignal) { return await this.publicSocial.queryPeople(input, signal) }
   async readPublicPerson(userId: number | undefined, scope: string, signal?: AbortSignal) { return await this.publicSocial.readPerson(userId, scope, signal) }
   async setPublicPerson(scope: string, listed: boolean, introduction: string, signal?: AbortSignal) { return await this.publicSocial.setPerson(scope, listed, introduction, signal) }
-  async joinPublicGroup(uid: string, requestUid: string, scope: string, signal?: AbortSignal) { return await this.publicSocial.joinGroup(uid, requestUid, scope, signal) }
+  async joinPublicGroup(uid: string, requestUid: string, scope: string, signal?: AbortSignal, options?: { joinAsTeamRef?: string; inviteNote?: string }) { return await this.publicSocial.joinGroup(uid, requestUid, scope, signal, options) }
   async openPublicGroup(uid: string, scope: string, signal?: AbortSignal) { return await this.publicSocial.openGroup(uid, scope, signal) }
   async privateGroupContext(input: PrivateGroupRequest, signal?: AbortSignal) { return await this.privateGroupCreate.readContext(input, signal) }
   async identityPersonProfile(scope: string, target: IdentityShareTarget, signal?: AbortSignal): Promise<import('./identity-share-contract.js').IdentityPersonProfile>
@@ -3434,6 +3508,9 @@ recordingAnalysisV1: true,
       const page = await this.unifiedTimeline.read(sourceRef, {
         ...options.cursor?.unified, ...(options.limit === undefined ? {} : { limit: options.limit }),
       }, options.signal, options.background === true, options.firstPaint === true, options.deferBotProfiles === true)
+      if (!options.background && !options.cursor?.unified?.cacheOnly && !source.groupDelegation && !options.signal?.aborted) {
+        this.messageSync.preferConversation(session.userId, source.ownerRef, page.unified?.newerHasMore !== true)
+      }
       if (!options.cursor?.unified?.cacheOnly && options.cursor?.unified?.mode !== 'older' && !source.groupDelegation && !options.signal?.aborted) this.directory.rememberTimelinePreview(session.userId, page)
       return await this.withSelfRoleSnapshots(page, session.userId)
     }

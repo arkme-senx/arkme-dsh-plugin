@@ -1,5 +1,5 @@
 // PARITY_SPEC: docs/feature-parity/full-data-day-review-v2.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
-import { DAY_REVIEW_LEGACY_SOURCES, validDayReviewModelRoute, parseDayReviewModels, assertDayReviewEnvelope, emptyDayReviewState, parseDayReviewQuery, parseDayReviewResult, parseDayReviewState, reviewKinds, reviewObject, reviewText, type DayReviewQuery, type DayReviewOriginalEvidence, type DayReviewEvidenceQuery, type DayReviewSource } from '../calendar-day-review.js'
+import { DAY_REVIEW_LEGACY_SOURCES, validDayReviewModelRoute, parseDayReviewModels, assertDayReviewEnvelope, emptyDayReviewState, emptyDayReviewMonthStatus, parseDayReviewQuery, parseDayReviewMonthQuery, parseDayReviewMonthStatus, parseDayReviewResult, parseDayReviewState, reviewKinds, reviewObject, reviewText, type DayReviewQuery, type DayReviewMonthQuery, type DayReviewMonthStatus, type DayReviewOriginalEvidence, type DayReviewEvidenceQuery, type DayReviewSource } from '../calendar-day-review.js'
 import { parseReviewPromptConfig, parseReviewPromptSupport, sameReviewPrompts, type ReviewPromptSupport } from '../calendar-day-review-prompts.js'
 import type { ExploreSource } from '../explore-contract.js'
 import type { ArkmeCallDetail, ArkmeRecordingWindow } from '../types.js'
@@ -28,7 +28,7 @@ export class CalendarDayReviewService {
     this.unsubscribe = runtime.subscribeAccountScope(() => { this.epoch++ })
   }
   dispose(): void { this.epoch++; this.unsubscribe() }
-  private async guard(q: DayReviewQuery, session: ArkmeSessionCredentials, epoch: number, signal?: AbortSignal) {
+  private async guard(q: Pick<DayReviewQuery, 'accountScope'>, session: ArkmeSessionCredentials, epoch: number, signal?: AbortSignal) {
     signal?.throwIfAborted()
     const current = await this.runtime.requireSession()
     if (epoch !== this.epoch || current.userId !== session.userId || q.accountScope !== `${this.runtime.config.environment}:${current.userId}`) {
@@ -95,6 +95,24 @@ export class CalendarDayReviewService {
     if (pending) state.pendingRequestId = reviewText(pending.requestId)
     await this.guard(query, session, epoch, signal)
     return state
+  }
+  async monthStatus(input: unknown, signal?: AbortSignal): Promise<DayReviewMonthStatus> {
+    const query: DayReviewMonthQuery = parseDayReviewMonthQuery(input), epoch = this.epoch, session = await this.runtime.requireSession()
+    await this.guard(query, session, epoch, signal)
+    const capability = await this.capabilities(session, signal)
+    await this.guard(query, session, epoch, signal)
+    if (!capability || capability.month_status_v1 !== true) return emptyDayReviewMonthStatus(query.month, query.timezone)
+    let value: unknown
+    try {
+      value = await this.request('month-status', { schema_version: 1, scope: 'calendar_day', month: query.month, time_zone: query.timezone }, session, signal)
+    } catch (error) {
+      if (error instanceof ArkmePluginError && [404, 501].includes(error.upstreamStatus ?? error.httpStatus)) {
+        return emptyDayReviewMonthStatus(query.month, query.timezone)
+      }
+      throw error
+    }
+    await this.guard(query, session, epoch, signal)
+    return parseDayReviewMonthStatus(value, query)
   }
   private day(q: DayReviewQuery) { return JSON.stringify([q.bucketDate, q.timezone]) }
   private storage() {

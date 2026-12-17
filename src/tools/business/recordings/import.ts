@@ -1,6 +1,7 @@
 import { recordingTimeZone } from '../../../recording-import-time.js'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { PublicRecordingImportJob } from '../../../recording-import-contract.js'
+import { normalizeRecordingSourceTag } from '../../../recording-origin.js'
 import { isRecordingInstantOnOrAfterUnixEpoch } from '../../../recording-time.js'
 import { defineArkmeCoreToolModule } from '../../contract/module.js'
 import { taggedJSON, TEXT_OUTPUT } from '../../shared/output.js'
@@ -12,6 +13,7 @@ function importFacts(job: PublicRecordingImportJob) {
     file_name: job.fileName, file_size: job.fileSize, ownership: job.ownership,
     start_at_millis: job.startAtMillis, end_at_millis: job.endAtMillis,
     duration_millis: job.durationMillis, progress: job.progress,
+    ...(job.sourceTag === undefined ? {} : { source_tag: job.sourceTag }),
     ...(job.errorCode === undefined ? {} : { error_code: job.errorCode }),
     ...(job.errorMessage === undefined ? {} : { error_message: failureMessage }),
     retryable: job.retryable ?? false,
@@ -39,6 +41,7 @@ export const recordingImportToolModule = defineArkmeCoreToolModule({
       start_at_millis: { type: 'integer', description: 'Upload only: actual recording start instant in Unix milliseconds, not the upload time.' },
       time_zone: { type: 'string', description: 'Explicit IANA archive/workflow timezone. Defaults to UTC; start_at_millis is always an absolute instant and is never reinterpreted.' },
       ownership: { type: 'string', enum: ['self', 'other'], description: 'Upload only: self (default) or other (unbound recording ownership).' },
+      source_tag: { type: 'string', description: 'Upload only: optional short source note (max 40 chars, e.g. Zoom meeting or conference recorder).' },
       import_ref: { type: 'string', description: 'Status/retry only: unchanged import_ref returned by this tool.' },
       revision: { type: 'integer', description: 'Retry only: latest revision from status, at least 1.' },
     },
@@ -48,6 +51,7 @@ export const recordingImportToolModule = defineArkmeCoreToolModule({
       exec.signal?.throwIfAborted()
       if (args.action === 'upload') {
         const timeZone = recordingTimeZone(args.time_zone ?? 'UTC')
+        const sourceTag = normalizeRecordingSourceTag(args.source_tag)
         if (args.files !== undefined) {
           if (!Array.isArray(args.files) || !args.files.length || args.files.length > 10_000
             || args.file_ref !== undefined || args.start_at_millis !== undefined || args.import_ref !== undefined || args.revision !== undefined
@@ -55,7 +59,13 @@ export const recordingImportToolModule = defineArkmeCoreToolModule({
           const inputs = args.files.map(row => {
             if (typeof row.file_ref !== 'string' || !/^arkme-file-v1\.[0-9a-f-]{36}$/.test(row.file_ref)
               || !Number.isSafeInteger(row.start_at_millis) || !isRecordingInstantOnOrAfterUnixEpoch(row.start_at_millis)) throw new TypeError('每个文件需要有效引用和真实录音开始时间')
-            return { timeZone, fileRef: row.file_ref, startAtMillis: row.start_at_millis, ownership: args.ownership ?? 'self' as const }
+            return {
+              timeZone,
+              fileRef: row.file_ref,
+              startAtMillis: row.start_at_millis,
+              ownership: args.ownership ?? 'self' as const,
+              ...(sourceTag === undefined ? {} : { sourceTag }),
+            }
           })
           if (new Set(inputs.map(input => input.fileRef)).size !== inputs.length) throw new TypeError('同一批次不能重复包含文件引用')
           const result = await ports.importRecordingFiles(inputs, exec.signal)
@@ -71,12 +81,16 @@ export const recordingImportToolModule = defineArkmeCoreToolModule({
           throw new TypeError('上传需要有效文件引用、真实录音开始时间和 self/other 归属；不能混用任务查询参数')
         }
         return importResult(await ports.importRecordingFile({
-          timeZone, fileRef: args.file_ref, startAtMillis: args.start_at_millis!, ownership: args.ownership ?? 'self',
+          timeZone,
+          fileRef: args.file_ref,
+          startAtMillis: args.start_at_millis!,
+          ownership: args.ownership ?? 'self',
+          ...(sourceTag === undefined ? {} : { sourceTag }),
         }, exec.signal))
       }
       if ((args.action !== 'status' && args.action !== 'retry')
         || typeof args.import_ref !== 'string' || args.import_ref.trim() === '' || args.import_ref.length > 4096
-        || args.file_ref !== undefined || args.files !== undefined || args.start_at_millis !== undefined || args.ownership !== undefined || args.time_zone !== undefined
+        || args.file_ref !== undefined || args.files !== undefined || args.start_at_millis !== undefined || args.ownership !== undefined || args.time_zone !== undefined || args.source_tag !== undefined
         || (args.action === 'status' && args.revision !== undefined)
         || (args.action === 'retry' && (!Number.isSafeInteger(args.revision) || args.revision! < 1))) {
         throw new TypeError('查询需要原任务引用；重试还需要最新任务版本，不能混用上传参数')

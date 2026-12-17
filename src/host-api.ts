@@ -1,4 +1,7 @@
 import { localRecordingDevice } from './recording-device.js'
+import { RecordingImportContractError } from './recording-import-contract.js'
+import { normalizeRecordingSourceTag } from './recording-origin.js'
+import { MAX_RECORDING_ORIGIN_FILTER_KEYS } from './recording-origin-shared.js'
 import { recordingDeliveryQuery } from './recording-delivery.js'
 import { readPriorityHeader, supportsBackgroundRead } from './read-scheduling.js'
 import { directoryTraceHeader, directoryTraceSignals, groupInteractionTrace, groupInteractionTraceEnabled, isDirectoryTraceId } from './group-interaction-diagnostics.js'
@@ -73,7 +76,50 @@ import { parseArkmeRecordReeditAttachments } from './record-reedit-contract.js'
 import type { ManagedOpenApiMcpController } from './openapi-mcp/controller.js'
 import type { TeamServicePort } from './services/team-service.js'
 import type { TeamCodexService } from './team-codex-service.js'
-import type { ArkmeDesktopMiniAppRuntime } from './miniapps/desktop-runtime.js'
+import type {
+  ArkmeDesktopMiniAppRuntime,
+  DesktopMiniAppGrantInput,
+  DesktopMiniAppSessionSummary,
+} from './miniapps/desktop-runtime.js'
+
+function isSensitiveTeamIdLaunchParamKey(key: string): boolean {
+  return key.trim().toLowerCase() === 'team_id'
+}
+
+function sanitizeMiniAppSessionForRenderer(
+  summary: DesktopMiniAppSessionSummary,
+  allowedTeamRefsByScope?: ReadonlyMap<string, readonly string[]>,
+): DesktopMiniAppSessionSummary {
+  let sanitizedLaunchParams: Record<string, string> | undefined
+  if (summary.launchParams) {
+    const entries = Object.entries(summary.launchParams).filter(([key]) => !isSensitiveTeamIdLaunchParamKey(key))
+    if (entries.length > 0) {
+      sanitizedLaunchParams = Object.fromEntries(entries)
+    }
+  }
+  const { launchParams: _rawLaunchParams, ...restSummary } = summary
+  return {
+    ...restSummary,
+    ...(sanitizedLaunchParams === undefined ? {} : { launchParams: sanitizedLaunchParams }),
+    grantedPermissions: summary.grantedPermissions.map((grant) => {
+      const sanitized: DesktopMiniAppGrantInput = {
+        scope: grant.scope,
+        range: grant.range,
+        ...(Array.isArray(grant.allowed_topic_uids) ? { allowed_topic_uids: [...grant.allowed_topic_uids] } : {}),
+      }
+      if (grant.range === 'selected_teams') {
+        const mappedRefs = allowedTeamRefsByScope?.get(grant.scope)
+        if (mappedRefs && mappedRefs.length > 0) {
+          sanitized.allowedTeamRefs = [...mappedRefs]
+          sanitized.allowedTeamCount = mappedRefs.length
+        } else if (Array.isArray(grant.allowed_team_ids) && grant.allowed_team_ids.length > 0) {
+          sanitized.allowedTeamCount = grant.allowed_team_ids.length
+        }
+      }
+      return sanitized
+    }),
+  }
+}
 
 const MAX_STANDARD_REQUEST_BYTES = 128 * 1024
 const MAX_MESSAGE_ACTION_REF_CHARS = 1024 * 1024
@@ -980,6 +1026,7 @@ export interface ArkmeHostApiOptions {
   teamService?: TeamServicePort
   teamCodex?: TeamCodexService
   miniAppDesktopRuntime?: ArkmeDesktopMiniAppRuntime | (() => ArkmeDesktopMiniAppRuntime | undefined)
+  openDocsExternalUrl?: (url: string) => void | Promise<void>
 }
 
 export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiOptions) {
@@ -1095,6 +1142,9 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
       if (['link.metadata', 'share.preview'].includes(request.operation) && origin === undefined) {
         throw new ArkmePluginError('origin-required', '网址名称解析必须从当前 DSH 页面发起', false, 403)
       }
+      if (['docs.open', 'docs.link.preview', 'docs.notifications.summary', 'docs.notifications.list', 'docs.notifications.mark-read'].includes(request.operation) && origin === undefined) {
+        throw new ArkmePluginError('origin-required', '文档操作必须从当前 DSH 页面发起', false, 403)
+      }
       if (['user-ban.ban', 'user-ban.unban'].includes(request.operation) && origin === undefined) {
         throw new ArkmePluginError('origin-required', '封禁操作必须从当前 DSH 页面发起', false, 403)
       }
@@ -1107,7 +1157,7 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
       if(request.operation==='codex.work-records'&&origin===undefined&&!['tasks','events','marks'].includes(String((request.params?.request as {action?:unknown})?.action)))throw new ArkmePluginError('origin-required','该敏感操作需要受信任来源',false,403)
       if (request.operation === 'recordings.speaker.evidence.query' && params.action === 'build' && origin === undefined) throw new ArkmePluginError('origin-required', '该敏感变更必须从当前 DSH 页面发起', false, 403)
       if (request.operation === 'offline-context' && origin === undefined) throw new ArkmePluginError('origin-required','上下文操作需要受信任来源',false,403)
-      if (['recordings.import.strategies.register', 'recordings.import.tasks.register', 'recordings.import.tasks.cancel', 'recordings.import.tasks.fail'].includes(request.operation) && (!isLoopback(req.socket.remoteAddress) || origin === undefined)) {
+      if (['recordings.import.strategies.register', 'recordings.import.source-tags.register', 'recordings.import.tasks.register', 'recordings.import.tasks.cancel', 'recordings.import.tasks.fail'].includes(request.operation) && (!isLoopback(req.socket.remoteAddress) || origin === undefined)) {
         throw new ArkmePluginError('origin-required', '录音导入策略登记必须从本机页面发起', false, 403)
       }
       if (['beans.topup.create', 'beans.aiPoints.purchase', 'arrangements.conversation.recognition.set','arrangements.occurrences.reviews.decide','arrangements.occurrences.history.preview','arrangements.occurrences.history.apply','arrangements.recognition.settings.set', 'arrangements.recognition.preview', 'arrangements.recognition.apply', 'recordings.voice-triggers.rules.set', 'recordings.voice-triggers.decide', 'recordings.import.file', 'recordings.strategies.start', 'recordings.strategies.preference.set', 'explore.mutate', 'explore.settings.save', 'source.record-delete', 'user.arkme-id.set', 'extensions.delete', 'extensions.reviews.create', 'extensions.audit.check', 'extensions.install.start', 'extensions.install.pause', 'extensions.install.resume', 'extensions.enabled.set', 'extensions.metadata.update', 'extensions.share.rotate', 'extensions.preview.delete', 'extensions.preview.reorder', 'extensions.uninstall', 'extensions.restart', 'extensions.client.failure', 'extensions.persistent.invoke', 'extensions.bundle.invoke', 'extensions.mine.publish', 'extensions.publish.resume', 'extensions.quarantine.dismiss', 'extensions.quarantine.reenable', 'music-works.publish', 'music-works.unpublish', 'remote.renameDesktop', 'remote.session.native', 'remote.session.command', 'message-actions.copy-link', 'message-actions.forward', 'native-chat.forward', 'native-chat.copy-link', 'codex.forward', 'codex.copy-link', 'world.forward', 'self-note.quote.send', 'selected-text.forward', 'codex.local-mark.change', 'recordings.analysis', 'recordings.summary-model-config.set', 'recordings.generate', 'recordings.compare.start', 'recordings.entities.start', 'recordings.entities.feedback', 'recordings.entities.feedback.undo', 'recordings.forward', 'recordings.copy-link', 'recordings.presence.capture', 'recordings.snapshot.save', 'recordings.import.retry', 'recordings.import.cancel', 'recordings.import.session.update-start', 'recordings.import.session.update-ownership', 'recordings.import.session.delete', 'recordings.import.transcription.retry', 'recordings.speaker.assign-item', 'recordings.speaker.unassign-item', 'recordings.speaker.correction.apply', 'recordings.speaker.correction.undo', 'speaker-directory.seen', 'openapi.mcp.retry', 'team.create', 'team.join-by-jotmo-id']
@@ -1115,7 +1165,7 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
         throw new ArkmePluginError('origin-required', '该敏感变更必须从当前 DSH 页面发起', false, 403)
       }
       if (['data.export', 'data.export.saved', 'data.export.directory.pick', 'data.export.directory.open'].includes(request.operation) && origin === undefined) throw new ArkmePluginError('origin-required', '导出必须从当前页面确认后发起', false, 403)
-      if (['arko.ask', 'arko.pending.prepare', 'arko.pending.acknowledge'].includes(request.operation) && origin === undefined) {
+      if (['arko.ask', 'arko.pending.prepare', 'arko.pending.acknowledge', 'arko.task.session'].includes(request.operation) && origin === undefined) {
         throw new ArkmePluginError('origin-required', 'Arko 输入必须由当前 DSH 页面发起', false, 403)
       }
       if (['calendar.day-recap', 'calendar.day-review.create', 'calendar.day-review.resume', 'calendar.day-review.reconcile', 'recordings.speech-statistics.create', 'chat.word-frequency.create'].includes(request.operation) && origin === undefined) {
@@ -1208,6 +1258,19 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
         activeMiniAppDesktopRuntime,
         options.extensionRuntime,
         options.cloudMarketClient?.(),
+        !options.allowNonLoopback
+          && options.openDocsExternalUrl !== undefined
+          && isLoopback(req.socket.remoteAddress)
+          && origin !== undefined
+          && [`localhost:${String(options.expectedPort)}`, `127.0.0.1:${String(options.expectedPort)}`].includes(req.headers.host ?? '')
+          && (() => {
+            try { return new URL(origin).host === req.headers.host } catch { return false }
+          })()
+          ? {
+              handoffOrigin: `http://127.0.0.1:${String(options.expectedPort)}`,
+              openExternal: options.openDocsExternalUrl,
+            }
+          : undefined,
       ), measured => { phases = measured }, request.operation === 'source.timeline' && isLoopback(req.socket.remoteAddress)
         ? historyReadTrace(confirmationUrl.searchParams.get('historyTrace')) : undefined)
       const priority = req.headers[readPriorityHeader.toLowerCase()]
@@ -1224,6 +1287,8 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
           ? new ArkmePluginError(error.code, error.message, error.retryable, error.retryable ? 503 : 409)
         : error instanceof ArkmeOutgoingCallError
           ? new ArkmePluginError(error.code, error.message, error.retryable, error.code === 'call-active' ? 409 : 400)
+        : error instanceof RecordingImportContractError
+          ? new ArkmePluginError(error.code, error.message, error.retryable, error.code.endsWith('-conflict') ? 409 : 400)
         : error instanceof DshRemoteError
           ? new ArkmePluginError(error.code, error.message, error.retryable, error.retryable ? 503 : 409)
           : new ArkmePluginError('internal-error', 'Arkme 插件处理失败', true, 500, { cause: error })
@@ -1268,6 +1333,10 @@ export async function dispatchArkmeHostOperation(
   miniAppDesktopRuntime?: ArkmeDesktopMiniAppRuntime,
   extensionRuntime?: ArkmeExtensionRuntimeInvoker,
   cloudMarketClient?: ArkmeCloudMarketClient,
+  docsOpenHandoff?: {
+    handoffOrigin?: string
+    openExternal?: (url: string) => void | Promise<void>
+  },
 ): Promise<unknown> {
   const marketReader = (): ArkmeExtensionManager | ArkmeCloudMarketClient =>
     extensionManager ?? cloudMarketClient ?? requireExtensionManager(undefined)
@@ -1294,6 +1363,7 @@ export async function dispatchArkmeHostOperation(
   if (operation === 'team.app.group.context') return await service.executeTeamApp(operation, params, requestSignal)
   if (operation === 'team.app.outbound.open') return await service.executeTeamApp(operation, params, requestSignal)
   if (operation === 'team.app.public-card') return await service.executeTeamApp(operation, params, requestSignal)
+  if (operation === 'team.app.member.set-role') return await service.executeTeamApp(operation, params, requestSignal)
   if (operation.startsWith('team.app.')) return await service.executeTeamApp(operation as TeamAppOperation, params, requestSignal)
   if (operation === 'record.app.detail') return await service.personalRecordDetail(String(params.recordUid ?? ''), requestSignal)
   if (operation.startsWith('app.migration.')) {
@@ -1333,6 +1403,71 @@ export async function dispatchArkmeHostOperation(
       service, stringParam(params, 'url'), requestSignal === undefined ? {} : { signal: requestSignal }, extensionManager ?? cloudMarketClient,
     )
     case 'share.preview': return await service.resolveSharePreview(stringParam(params, 'url'), requestSignal)
+    case 'docs.link.preview': return await service.previewDocsLink(stringParam(params, 'url'), requestSignal)
+    case 'docs.open': {
+      const readOpt = (key: string): string | undefined => {
+        const val = params[key]
+        if (val === undefined || val === '') return undefined
+        if (typeof val !== 'string') throw new ArkmePluginError('docs-input-invalid', '文档参数无效', false, 400)
+        return val
+      }
+      const url = readOpt('url')
+      const path = readOpt('path')
+      const teamJotmoId = readOpt('teamJotmoId')
+      const nodeId = readOpt('nodeId')
+      const threadId = readOpt('threadId')
+      const result = await service.prepareDocsOpen(
+        {
+          ...(url ? { url } : {}),
+          ...(path ? { path } : {}),
+          ...(teamJotmoId ? { teamJotmoId } : {}),
+          ...(nodeId ? { nodeId } : {}),
+          ...(threadId ? { threadId } : {}),
+        },
+        docsOpenHandoff?.handoffOrigin ? { handoffOrigin: docsOpenHandoff.handoffOrigin } : {},
+      )
+      if (docsOpenHandoff?.openExternal) {
+        await docsOpenHandoff.openExternal(result.url)
+        return { ...result, openedInBrowser: true }
+      }
+      return result
+    }
+    case 'docs.notifications.summary': {
+      const accountKey = typeof params.accountKey === 'string' && params.accountKey.trim() !== '' ? params.accountKey.trim() : undefined
+      return await service.docsNotificationSummary(requestSignal, accountKey)
+    }
+    case 'docs.notifications.list': {
+      const accountKey = typeof params.accountKey === 'string' && params.accountKey.trim() !== '' ? params.accountKey.trim() : undefined
+      const limit = params.limit === undefined ? undefined : numberParam(params, 'limit', 30)
+      return await service.listDocsNotifications(
+        {
+          ...(booleanParam(params, 'unreadOnly') ? { unreadOnly: true } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+          ...(accountKey ? { accountKey } : {}),
+        },
+        requestSignal,
+      )
+    }
+    case 'docs.notifications.mark-read': {
+      const accountKey = typeof params.accountKey === 'string' && params.accountKey.trim() !== '' ? params.accountKey.trim() : undefined
+      const threadId = typeof params.threadId === 'string' && params.threadId.trim() !== '' ? params.threadId.trim() : undefined
+      const notificationIds = Array.isArray(params.notificationIds)
+        ? params.notificationIds.filter((v): v is string => typeof v === 'string' && v.trim() !== '')
+        : undefined
+      const markAll = booleanParam(params, 'markAll')
+      if (!notificationIds?.length && !threadId && !markAll) {
+        throw new ArkmePluginError('docs-input-invalid', '必须提供要标为已读的通知参数', false, 400)
+      }
+      return await service.markDocsNotificationsRead(
+        {
+          ...(notificationIds?.length ? { notificationIds } : {}),
+          ...(threadId ? { threadId } : {}),
+          ...(markAll ? { markAll: true } : {}),
+          ...(accountKey ? { accountKey } : {}),
+        },
+        requestSignal,
+      )
+    }
     case 'source.link-metadata.resolve': {
       const url = stringParam(params, 'url')
       return await resolveArkmeLinkMetadata(
@@ -1873,7 +2008,13 @@ export async function dispatchArkmeHostOperation(
     case 'group.create': return await service.createGroup(
       stringParam(params, 'title'),
       stringParam(params, 'clientMutationId'),
-      { ...(params.isPublic === undefined ? {} : { isPublic: requiredBooleanParam(params, 'isPublic') }), ...(params.introduction === undefined ? {} : { introduction: stringParam(params, 'introduction') }), ...(params.accountScope === undefined ? {} : { accountScope: stringParam(params, 'accountScope') }), ...(requestSignal ? { signal: requestSignal } : {}) },
+      {
+        ...(params.isPublic === undefined ? {} : { isPublic: requiredBooleanParam(params, 'isPublic') }),
+        ...(params.introduction === undefined ? {} : { introduction: stringParam(params, 'introduction') }),
+        ...(params.accountScope === undefined ? {} : { accountScope: stringParam(params, 'accountScope') }),
+        ...(typeof params.ownerTeamRef === 'string' && params.ownerTeamRef.trim() !== '' ? { ownerTeamRef: params.ownerTeamRef.trim() } : {}),
+        ...(requestSignal ? { signal: requestSignal } : {}),
+      },
     )
     case 'group.private.context': return await service.privateGroupContext({ sourceRef: stringParam(params, 'sourceRef'), accountScope: stringParam(params, 'accountScope') }, requestSignal)
     case 'identity.person.read':
@@ -1914,12 +2055,21 @@ export async function dispatchArkmeHostOperation(
     case 'social.groups.requests.resolve': return await service.resolvePublicGroupJoinRequest(stringParam(params, 'sourceRef'), stringParam(params, 'accountScope'), stringParam(params, 'requestRef'), requiredBooleanParam(params, 'approved'), requestSignal)
     case 'social.groups.query': {
       const userId = optionalPositiveIntegerParam(params, 'userId')
+      const ownerTeamId = typeof params.ownerTeamId === 'string' && params.ownerTeamId.trim() !== '' ? params.ownerTeamId.trim() : undefined
       const relation = params.relation
       if (relation !== undefined && relation !== 'created' && relation !== 'joined') throw new ArkmePluginError('public-social-query-invalid', '群聊查询范围无效', false, 400)
-      return await service.queryPublicGroups({ accountScope: stringParam(params, 'accountScope'), query: stringParam(params, 'query'), cursor: stringParam(params, 'cursor'), ...(userId ? { userId } : {}), ...(relation ? { relation } : {}) }, requestSignal)
+      return await service.queryPublicGroups({ accountScope: stringParam(params, 'accountScope'), query: stringParam(params, 'query'), cursor: stringParam(params, 'cursor'), ...(userId ? { userId } : {}), ...(ownerTeamId ? { ownerTeamId } : {}), ...(relation ? { relation } : {}) }, requestSignal)
     }
     case 'social.groups.read': return await service.readPublicGroup(stringParam(params, 'chatSessionUid'), stringParam(params, 'accountScope'), requestSignal)
-    case 'social.groups.join': return await service.joinPublicGroup(stringParam(params, 'chatSessionUid'), stringParam(params, 'requestUid'), stringParam(params, 'accountScope'), requestSignal)
+    case 'social.groups.join': return await service.joinPublicGroup(
+      stringParam(params, 'chatSessionUid'),
+      stringParam(params, 'requestUid'),
+      stringParam(params, 'accountScope'),
+      requestSignal,
+      typeof params.joinAsTeamRef === 'string' && params.joinAsTeamRef.trim() !== ''
+        ? { joinAsTeamRef: params.joinAsTeamRef.trim(), ...(typeof params.inviteNote === 'string' ? { inviteNote: params.inviteNote } : {}) }
+        : undefined,
+    )
     case 'social.groups.open': return await service.openPublicGroup(stringParam(params, 'chatSessionUid'), stringParam(params, 'accountScope'), requestSignal)
     case 'social.groups.settings': return await service.publicGroupSettings(stringParam(params, 'sourceRef'), stringParam(params, 'accountScope'), requestSignal)
     case 'social.groups.settings.set': return await service.setPublicGroup(stringParam(params, 'sourceRef'), stringParam(params, 'accountScope'), requiredBooleanParam(params, 'isPublic'), stringParam(params, 'introduction'), requestSignal)
@@ -2079,9 +2229,18 @@ export async function dispatchArkmeHostOperation(
         || params.versionRef !== undefined && typeof params.versionRef !== 'string') {
         throw new ArkmePluginError('recording-page-input-invalid', '录音分页参数无效', false, 400)
       }
+      let originKeys: string[] | undefined
+      if (params.originKeys !== undefined) {
+        if (!Array.isArray(params.originKeys) || params.originKeys.length > MAX_RECORDING_ORIGIN_FILTER_KEYS
+          || !params.originKeys.every((entry): entry is string => typeof entry === 'string' && entry.trim() !== '')) {
+          throw new ArkmePluginError('recording-origin-invalid', '录音来源筛选参数无效', false, 400)
+        }
+        originKeys = params.originKeys
+      }
       return await service.recordingTranscriptPage(numberParam(params, 'dateStamp', Number.NaN), {
         source, cursor: stringParam(params, 'cursor'), signal: requestSignal,
         ...(typeof params.versionRef === 'string' && params.versionRef ? { versionRef: params.versionRef } : {}),
+        ...(originKeys && originKeys.length > 0 ? { originKeys } : {}),
         ...(params.window === undefined ? {} : { window: recordingWindowParam(params.window) }),
       })
     }
@@ -2170,16 +2329,20 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       requestSignal,
       ...(params.window === undefined ? [] : [params.window as ArkmeRecordingWindow]),
     )
-    case 'recordings.import.file': return await service.importRecordingFile({
-      ...(params.strategy === undefined ? {} : { strategy: recordingStrategy(params.strategy) }),
-      fileRef: stringParam(params, 'fileRef').trim(),
-      ...(params.timeZone === undefined ? {} : { timeZone: stringParam(params, 'timeZone') }),
-      startAtMillis: numberParam(params, 'startAtMillis', Number.NaN),
-      ownership: recordingImportOwnershipParam(params),
-    }, requestSignal)
+    case 'recordings.import.file': {
+      const sourceTag = normalizeRecordingSourceTag(params.sourceTag)
+      return await service.importRecordingFile({
+        ...(params.strategy === undefined ? {} : { strategy: recordingStrategy(params.strategy) }),
+        fileRef: stringParam(params, 'fileRef').trim(),
+        ...(params.timeZone === undefined ? {} : { timeZone: stringParam(params, 'timeZone') }),
+        startAtMillis: numberParam(params, 'startAtMillis', Number.NaN),
+        ownership: recordingImportOwnershipParam(params),
+        ...(sourceTag === undefined ? {} : { sourceTag }),
+      }, requestSignal)
+    }
     case 'offline-context': return await service.offlineContext(params as unknown as OfflineContextRequest,requestSignal)
     case 'recordings.delivery.page': return service.recordingDeliveryPage(recordingDeliveryQuery(params), requestSignal)
-    case 'recordings.device.get': return localRecordingDevice()
+    case 'recordings.device.get': return typeof service.desktopRecordingDevice === 'function' ? await service.desktopRecordingDevice() : await localRecordingDevice({ uploadChannel: 'pc_direct' })
     case 'recordings.snapshot.get': return service.recordingSnapshot(params as unknown as import('./recording-snapshot.js').RecordingSnapshotInput, false, requestSignal)
     case 'recordings.snapshot.save': return service.recordingSnapshot(params as unknown as import('./recording-snapshot.js').RecordingSnapshotInput, true, requestSignal)
     case 'recordings.files.storage': return service.recordingFileStorage({ sessionRefs: params.sessionRefs as string[] }, requestSignal)
@@ -2200,6 +2363,9 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     case 'recordings.import.tasks.cancel': return await service.cancelRecordingImportTask(stringParam(params, 'taskId'), numberParam(params, 'expectedUserId', Number.NaN))
     case 'recordings.import.tasks.register': return await service.registerRecordingImportTasks(params.tasks, numberParam(params, 'expectedUserId', Number.NaN), requestSignal)
     case 'recordings.import.strategies.register': return await service.registerRecordingImportStrategies(
+      params.tasks, numberParam(params, 'expectedUserId', Number.NaN), requestSignal,
+    )
+    case 'recordings.import.source-tags.register': return await service.registerRecordingImportSourceTags(
       params.tasks, numberParam(params, 'expectedUserId', Number.NaN), requestSignal,
     )
     case 'recordings.import.list': return await service.recordingImportList(requestSignal, params.limit === undefined ? undefined : {
@@ -2364,6 +2530,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     case 'recordings.speech-statistics.occurrences': return await service.recordingSpeechOccurrences(params, requestSignal)
     case 'recordings.speech-statistics.source': return await service.recordingSpeechSource(params, requestSignal)
     case 'calendar.day-review.state': return await service.dayReviewState(params, requestSignal)
+    case 'calendar.day-review.month-status': return await service.dayReviewMonthStatus(params, requestSignal)
     case 'calendar.day-review.create': return await service.createDayReview(params, requestSignal)
     case 'calendar.day-review.result': return await service.dayReviewResult(params, requestSignal)
     case 'calendar.day-review.source': return await service.dayReviewSource(params, requestSignal)
@@ -2619,23 +2786,89 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         || params.imageFileRefs.some(ref => typeof ref !== 'string'))) {
         throw new ArkmePluginError('arko-image-invalid', '图片附件参数无效', false)
       }
+      if (params.inputFileRef !== undefined && typeof params.inputFileRef !== 'string') {
+        throw new ArkmePluginError('arko-file-invalid', '文件附件参数无效', false)
+      }
       const imageFileRefs = stringListParam(params, 'imageFileRefs')
+      const inputFileRef = stringParam(params, 'inputFileRef').trim()
       const expectedUserId = optionalPositiveIntegerParam(params, 'expectedUserId')
       const sessionId = optionalPositiveIntegerParam(params, 'sessionId')
       const clientTurnUid = stringParam(params, 'clientTurnUid')
       const replyToAssistantMsgId = optionalPositiveIntegerParam(params, 'replyToAssistantMsgId')
       const replyToRunUid = stringParam(params, 'replyToRunUid')
       const modelRouteKey = stringParam(params, 'modelRouteKey')
+      const companionScreenContext = params.companionScreenContext && typeof params.companionScreenContext === 'object' && !Array.isArray(params.companionScreenContext)
+        ? params.companionScreenContext as Record<string, unknown>
+        : undefined
       return await service.arkoAsk(stringParam(params, 'text'), {
         waitMillis: arkoWaitMillisParam(params),
         ...(imageFileRefs.length === 0 ? {} : { imageFileRefs }),
+        ...(inputFileRef === '' ? {} : { inputFileRef }),
         ...(expectedUserId === undefined ? {} : { expectedUserId }),
         ...(sessionId === undefined ? {} : { sessionId }),
         ...(clientTurnUid === '' ? {} : { clientTurnUid }),
         ...(modelRouteKey === '' ? {} : { modelRouteKey }),
         ...(replyToRunUid === '' ? {} : { replyToRunUid }),
         ...(replyToAssistantMsgId === undefined ? {} : { replyToAssistantMsgId }),
+        ...(companionScreenContext === undefined ? {} : { companionScreenContext }),
       })
+    }
+    case 'arko.companion.eligibility': {
+      const rawDomain = stringParam(params, 'domain')
+      return await service.arkoCompanionEligibility(rawDomain === 'web' ? 'web' : 'desktop', requestSignal)
+    }
+    case 'arko.task.session': {
+      const action = stringParam(params, 'action').trim()
+      const allowedActions = [
+        'meta', 'startByCode', 'detail', 'message', 'consent', 'privacyIsolate',
+        'defer', 'confirmPrepare', 'confirmSubmit', 'myList', 'mySubmission',
+      ] as const
+      if (!(allowedActions as readonly string[]).includes(action)) {
+        throw new ArkmePluginError('invalid-task-action', '不支持的任务会话动作', false, 400)
+      }
+      const shareCode = stringParam(params, 'shareCode').trim()
+      const instanceUid = stringParam(params, 'instanceUid').trim()
+      const submissionUid = stringParam(params, 'submissionUid').trim()
+      const objectiveId = stringParam(params, 'objectiveId').trim()
+      const expectedVersion = optionalNumberParam(params, 'expectedVersion')
+      const expectedUserId = optionalNumberParam(params, 'expectedUserId')
+      const rawRespMode = stringParam(params, 'respondentMode').trim()
+      const respondentMode = rawRespMode === 'host_isolated' ? 'host_isolated' : rawRespMode === 'host_user' ? 'host_user' : undefined
+      const text = typeof params.text === 'string' ? params.text : undefined
+      const confirmHash = stringParam(params, 'confirmHash').trim()
+      const tab = stringParam(params, 'tab').trim()
+      const beforeCreatedAt = optionalNumberParam(params, 'beforeCreatedAt')
+      const beforeInstanceUid = stringParam(params, 'beforeInstanceUid').trim()
+      const rawLimit = optionalNumberParam(params, 'limit')
+      const limit = rawLimit !== undefined && Number.isFinite(rawLimit)
+        ? Math.min(50, Math.max(1, Math.trunc(rawLimit)))
+        : undefined
+      const rawWaitMillis = optionalNumberParam(params, 'waitMillis')
+      const waitMillis = rawWaitMillis !== undefined && Number.isSafeInteger(Math.trunc(rawWaitMillis))
+        ? Math.min(55_000, Math.max(1_000, Math.trunc(rawWaitMillis)))
+        : undefined
+      return await service.arkoTaskSession({
+        action: action as (typeof allowedActions)[number],
+        ...(shareCode ? { shareCode } : {}),
+        ...(instanceUid ? { instanceUid } : {}),
+        ...(submissionUid ? { submissionUid } : {}),
+        ...(objectiveId ? { objectiveId } : {}),
+        ...(typeof params.committed === 'boolean' ? { committed: params.committed } : {}),
+        ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+        ...(expectedUserId !== undefined ? { expectedUserId } : {}),
+        ...(respondentMode ? { respondentMode } : {}),
+        ...(params.forceRestart === true ? { forceRestart: true } : {}),
+        ...(typeof params.includeMessages === 'boolean' ? { includeMessages: params.includeMessages } : {}),
+        ...(typeof params.isolate === 'boolean' ? { isolate: params.isolate } : {}),
+        ...(text !== undefined ? { text } : {}),
+        ...(confirmHash ? { confirmHash } : {}),
+        ...(typeof params.saveToMemory === 'boolean' ? { saveToMemory: params.saveToMemory } : {}),
+        ...(tab ? { tab } : {}),
+        ...(beforeCreatedAt !== undefined ? { beforeCreatedAt } : {}),
+        ...(beforeInstanceUid ? { beforeInstanceUid } : {}),
+        ...(limit !== undefined ? { limit } : {}),
+        ...(waitMillis !== undefined ? { waitMillis } : {}),
+      }, requestSignal)
     }
     case 'arko.run.status': return await service.arkoRunStatus(
       numberParam(params, 'sessionId', 0),
@@ -3144,6 +3377,11 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       return await service.sourceMembersPresentation(stringParam(params, 'sourceRef'), params.memberRefs as string[],
         requestSignal === undefined ? {} : { signal: requestSignal })
     }
+    case 'source.members.presence': {
+      if (!Array.isArray(params.memberRefs) || params.memberRefs.some(value => typeof value !== 'string')) throw new ArkmePluginError('member-presence-invalid', '成员引用必须为字符串列表', false, 400)
+      return await service.sourceMembersPresence(stringParam(params, 'sourceRef'), params.memberRefs as string[],
+        requestSignal === undefined ? {} : { signal: requestSignal })
+    }
     case 'source.members': return await service.listSourceMembers(
       stringParam(params, 'sourceRef'),
       { activeOnly: params.activeOnly !== false, ...(requestSignal === undefined ? {} : { signal: requestSignal }) },
@@ -3639,6 +3877,21 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     )
     case 'group.leave': return await service.leaveGroup(stringParam(params, 'sourceRef'))
     case 'group.dissolve': return await service.dissolveGroup(stringParam(params, 'sourceRef'))
+    case 'group.owner.transfer': {
+      const targetOwnerKind = stringParam(params, 'targetOwnerKind')
+      if (targetOwnerKind !== 'team' && targetOwnerKind !== 'user') throw new ArkmePluginError('group-transfer-invalid', '目标群主类型无效', false, 400)
+      return await service.transferGroupOwner(
+        stringParam(params, 'sourceRef'),
+        {
+          targetOwnerKind,
+          ...(typeof params.targetTeamRef === 'string' && params.targetTeamRef.trim() !== '' ? { targetTeamRef: params.targetTeamRef.trim() } : {}),
+          shareHistoryWithTeam: params.shareHistoryWithTeam !== false,
+          ...(typeof params.keepPersonalMember === 'boolean' ? { keepPersonalMember: params.keepPersonalMember } : {}),
+          ...(typeof params.keepOldTeamMember === 'boolean' ? { keepOldTeamMember: params.keepOldTeamMember } : {}),
+        },
+        requestSignal,
+      )
+    }
     case 'group.report': return await service.reportGroup(
       stringParam(params, 'sourceRef'),
       stringParam(params, 'reason'),
@@ -4115,7 +4368,31 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       )
     }
     case 'miniapps.desktop.latest': {
-      return miniAppDesktopRuntime?.getLatestSession() ?? null
+      const latest = miniAppDesktopRuntime?.getLatestSession()
+      return latest ? sanitizeMiniAppSessionForRenderer(latest) : null
+    }
+    case 'miniapps.desktop.grant-teams': {
+      if (!miniAppDesktopRuntime) {
+        throw new ArkmePluginError('miniapp-runtime-unavailable', '桌面端小程序体验运行时暂不可用', true, 503)
+      }
+      if (typeof service.projectMiniAppGrantedTeamRefs !== 'function') {
+        throw new ArkmePluginError('miniapp-team-grant-unavailable', '团队授权映射能力暂不可用', true, 503)
+      }
+      const sessionId = stringParam(params, 'sessionId').trim()
+      if (sessionId === '') {
+        throw new ArkmePluginError('miniapp-grant-session-required', '请指定有效的小程序会话 ID', false, 400)
+      }
+      const candidateTeamRefs = Array.isArray(params.teamRefs)
+        ? params.teamRefs.filter((r): r is string => typeof r === 'string' && r.trim() !== '').map((r) => r.trim())
+        : undefined
+      const grantsByScope = miniAppDesktopRuntime.getSessionGrantedTeamIds(sessionId)
+      return await service.projectMiniAppGrantedTeamRefs(
+        {
+          grantsByScope,
+          ...(candidateTeamRefs && candidateTeamRefs.length > 0 ? { candidateTeamRefs } : {}),
+        },
+        requestSignal,
+      )
     }
     case 'miniapps.desktop.grant': {
       if (!miniAppDesktopRuntime) {
@@ -4126,26 +4403,156 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       const rawToggle = params.toggle && typeof params.toggle === 'object' && !Array.isArray(params.toggle)
         ? params.toggle as Record<string, unknown>
         : undefined
-      const toggle = rawToggle && typeof rawToggle.scope === 'string' && typeof rawToggle.enabled === 'boolean'
-        ? { scope: rawToggle.scope.trim(), enabled: rawToggle.enabled }
-        : undefined
       const expectedGrantRevision = typeof params.expectedGrantRevision === 'number' && Number.isFinite(params.expectedGrantRevision)
         ? Math.trunc(params.expectedGrantRevision)
         : undefined
-      const grants = rawGrants
-        .filter((g): g is Record<string, unknown> => g !== null && typeof g === 'object')
-        .map((g) => ({
-          scope: typeof g.scope === 'string' ? g.scope : '',
-          range: (g.range === 'all' ? 'all' : g.range === 'topics' ? 'topics' : 'created_by_app') as 'created_by_app' | 'all' | 'topics',
-          ...(Array.isArray(g.allowed_topic_uids) ? { allowed_topic_uids: g.allowed_topic_uids.map(String) } : {}),
-        }))
+      const resolvedTeamRefsByScope = new Map<string, string[]>()
+      let toggle: {
+        scope: string
+        enabled: boolean
+        range?: DesktopMiniAppGrantInput['range']
+        allowed_team_ids?: number[]
+      } | undefined
+      if (rawToggle && typeof rawToggle.scope === 'string' && typeof rawToggle.enabled === 'boolean') {
+        if (rawToggle.allowed_team_ids !== undefined || rawToggle.allowedTeamIds !== undefined) {
+          throw new ArkmePluginError('miniapp-grant-failed', '禁止直接提交裸数字 team_id，请通过团队引用授权', false, 400)
+        }
+        const scope = rawToggle.scope.trim()
+        const rawToggleRange = typeof rawToggle.range === 'string' ? rawToggle.range.trim() : ''
+        if (rawToggle.enabled && rawToggleRange === 'selected_teams') {
+          const rawRefs = Array.isArray(rawToggle.allowedTeamRefs)
+            ? rawToggle.allowedTeamRefs.filter((r): r is string => typeof r === 'string' && r.trim() !== '').map((r) => r.trim())
+            : []
+          if (rawRefs.length === 0 || rawRefs.length > 200) {
+            throw new ArkmePluginError('miniapp-grant-failed', '指定团队授权需要选择 1..200 个有效团队', false, 400)
+          }
+          if (typeof service.resolveMiniAppTeamGrantRefs !== 'function') {
+            throw new ArkmePluginError('miniapp-team-grant-unavailable', '团队授权校验能力暂不可用', true, 503)
+          }
+          const resolved = await service.resolveMiniAppTeamGrantRefs(rawRefs, requestSignal)
+          toggle = { scope, enabled: true, range: 'selected_teams', allowed_team_ids: resolved.teamIds }
+          resolvedTeamRefsByScope.set(
+            scope,
+            resolved.teamIds.map((id) => resolved.validRefsByTeamId.get(id)!).filter(Boolean),
+          )
+        } else if (rawToggle.enabled && rawToggleRange === 'all') {
+          toggle = { scope, enabled: true, range: 'all' }
+        } else {
+          toggle = { scope, enabled: rawToggle.enabled }
+        }
+      }
+      let grants: DesktopMiniAppGrantInput[] = []
+      if (!toggle) {
+        const rawGrantObjects = rawGrants.filter((g): g is Record<string, unknown> => g !== null && typeof g === 'object' && !Array.isArray(g))
+        for (const g of rawGrantObjects) {
+          if (g.allowed_team_ids !== undefined || g.allowedTeamIds !== undefined) {
+            throw new ArkmePluginError('miniapp-grant-failed', '禁止直接提交裸数字 team_id，请通过团队引用授权', false, 400)
+          }
+        }
+        // Align deduplication with desktop-runtime (first occurrence per scope wins) before resolving team refs.
+        const seenGrantScopes = new Set<string>()
+        const grantObjects: Record<string, unknown>[] = []
+        for (const g of rawGrantObjects) {
+          const scope = typeof g.scope === 'string' ? g.scope.trim() : ''
+          if (scope !== '') {
+            if (seenGrantScopes.has(scope)) continue
+            seenGrantScopes.add(scope)
+          }
+          grantObjects.push(g)
+        }
+        // Resolve all selected_teams grant groups against ONE shared list-mine snapshot.
+        const selectedTeamGrantEntries: Array<{ index: number; refs: string[] }> = []
+        const selectedTeamEntryPosByIndex = new Map<number, number>()
+        const uniqueAllTeamRefs = new Set<string>()
+        for (let i = 0; i < grantObjects.length; i++) {
+          const g = grantObjects[i]!
+          if (g.range !== 'selected_teams') continue
+          if (!Array.isArray(g.allowedTeamRefs) || g.allowedTeamRefs.length === 0 || g.allowedTeamRefs.length > 200) {
+            throw new ArkmePluginError('miniapp-grant-failed', '指定团队授权需要至少选择 1 个有效团队（最多 200 个）', false, 400)
+          }
+          const refs: string[] = []
+          for (const item of g.allowedTeamRefs) {
+            if (typeof item !== 'string' || item.trim() === '') {
+              throw new ArkmePluginError('miniapp-grant-failed', '团队引用格式无效，请刷新团队列表后重试', false, 400)
+            }
+            const trimmed = item.trim()
+            refs.push(trimmed)
+            uniqueAllTeamRefs.add(trimmed)
+          }
+          selectedTeamEntryPosByIndex.set(i, selectedTeamGrantEntries.length)
+          selectedTeamGrantEntries.push({ index: i, refs })
+        }
+        let resolvedGroups: Array<{ teamIds: number[]; validRefsByTeamId: Map<number, string>; teamIdByRef: Map<string, number> }> | undefined
+        if (selectedTeamGrantEntries.length > 0) {
+          if (typeof service.resolveMiniAppTeamGrantRefGroups === 'function') {
+            resolvedGroups = await service.resolveMiniAppTeamGrantRefGroups(
+              selectedTeamGrantEntries.map((entry) => entry.refs),
+              requestSignal,
+            )
+          } else if (typeof service.resolveMiniAppTeamGrantRefs === 'function' && uniqueAllTeamRefs.size <= 200) {
+            const batchResolved = await service.resolveMiniAppTeamGrantRefs([...uniqueAllTeamRefs], requestSignal)
+            resolvedGroups = selectedTeamGrantEntries.map((entry) => {
+              const validRefsByTeamId = new Map<number, string>()
+              const teamIdByRef = new Map<string, number>()
+              for (const ref of entry.refs) {
+                const id = batchResolved.teamIdByRef.get(ref)
+                if (typeof id === 'number' && Number.isSafeInteger(id) && id > 0) {
+                  if (!validRefsByTeamId.has(id)) validRefsByTeamId.set(id, ref)
+                  teamIdByRef.set(ref, id)
+                }
+              }
+              const teamIds = [...validRefsByTeamId.keys()].sort((a, b) => a - b)
+              return { teamIds, validRefsByTeamId, teamIdByRef }
+            })
+          } else {
+            throw new ArkmePluginError('miniapp-team-grant-unavailable', '团队授权校验能力暂不可用', true, 503)
+          }
+        }
+        grants = []
+        for (let i = 0; i < grantObjects.length; i++) {
+          const g = grantObjects[i]!
+          const scope = typeof g.scope === 'string' ? g.scope.trim() : ''
+          if (g.range === 'selected_teams') {
+            const entryPos = selectedTeamEntryPosByIndex.get(i)
+            const resolved = entryPos !== undefined ? resolvedGroups?.[entryPos] : undefined
+            const resolvedIds = resolved?.teamIds ?? []
+            const orderedRefs = resolved
+              ? resolvedIds.map((id) => resolved.validRefsByTeamId.get(id)!).filter(Boolean)
+              : []
+            if (resolvedIds.length === 0 || resolvedIds.length > 200) {
+              throw new ArkmePluginError('miniapp-grant-failed', '指定团队授权需要至少选择 1 个有效团队（最多 200 个）', false, 400)
+            }
+            resolvedTeamRefsByScope.set(scope, orderedRefs)
+            grants.push({
+              scope,
+              range: 'selected_teams',
+              allowed_team_ids: resolvedIds,
+            })
+            continue
+          }
+          const range: DesktopMiniAppGrantInput['range'] =
+            g.range === 'all'
+              ? 'all'
+              : g.range === 'topics'
+                ? 'topics'
+                : g.range === 'room'
+                  ? 'room'
+                  : 'created_by_app'
+          grants.push({
+            scope,
+            range,
+            ...(Array.isArray(g.allowed_topic_uids) ? { allowed_topic_uids: g.allowed_topic_uids.map(String) } : {}),
+          })
+        }
+      }
       try {
-        return await miniAppDesktopRuntime.confirmGrants({
+        const updated = await miniAppDesktopRuntime.confirmGrants({
           sessionId,
           ...(toggle ? { toggle } : { grants }),
           ...(expectedGrantRevision === undefined ? {} : { expectedGrantRevision }),
           ...(requestSignal === undefined ? {} : { signal: requestSignal }),
         })
+        return sanitizeMiniAppSessionForRenderer(updated, resolvedTeamRefsByScope)
       } catch (error) {
         if (error instanceof ArkmePluginError) throw error
         const message = error instanceof Error ? error.message : '小程序权限授权失败'
@@ -4167,13 +4574,17 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       const visitId = stringParam(params, 'visitId').trim()
       const envelope = params.envelope && typeof params.envelope === 'object' ? params.envelope as Record<string, unknown> : {}
       const confirmationToken = stringParam(params, 'confirmationToken').trim()
-      return await miniAppDesktopRuntime.handleBridgeCall({
+      const bridgeResult = await miniAppDesktopRuntime.handleBridgeCall({
         sessionId,
         ...(visitId === '' ? {} : { visitId }),
         envelope,
         ...(confirmationToken === '' ? {} : { confirmationToken }),
+        ...(params.preferInHostTaskForm === true ? { preferInHostTaskForm: true } : {}),
         ...(requestSignal === undefined ? {} : { signal: requestSignal }),
       })
+      return bridgeResult.session
+        ? { ...bridgeResult, session: sanitizeMiniAppSessionForRenderer(bridgeResult.session) }
+        : bridgeResult
     }
     case 'miniapps.desktop.wait-changes': {
       if (!miniAppDesktopRuntime) {
@@ -4211,20 +4622,49 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       const extensionId = stringParam(params, 'extensionId').trim()
       const shareRef = stringParam(params, 'shareRef').trim()
       const launchSource = stringParam(params, 'launchSource').trim()
-      const launchParams = params.launchParams && typeof params.launchParams === 'object' && !Array.isArray(params.launchParams)
+      const launchTeamRef = stringParam(params, 'launchTeamRef').trim()
+      const rawLaunchParams = params.launchParams && typeof params.launchParams === 'object' && !Array.isArray(params.launchParams)
         ? params.launchParams as Record<string, unknown>
         : undefined
+      let launchParams: Record<string, unknown> | undefined
+      if (rawLaunchParams !== undefined) {
+        const filtered: Record<string, unknown> = {}
+        for (const [key, value] of Object.entries(rawLaunchParams)) {
+          if (isSensitiveTeamIdLaunchParamKey(key)) continue
+          filtered[key] = value
+        }
+        if (Object.keys(filtered).length > 0) launchParams = filtered
+      }
+      if (launchTeamRef !== '') {
+        if (typeof service.resolveMiniAppTeamGrantRefs !== 'function') {
+          console.warn('[arkme-host-api] miniapps.desktop.open: resolveMiniAppTeamGrantRefs unavailable; omitting team_id for launchTeamRef')
+        } else {
+          try {
+            const resolvedTeam = await service.resolveMiniAppTeamGrantRefs([launchTeamRef], requestSignal)
+            const resolvedTeamId = resolvedTeam.teamIds[0]
+            if (typeof resolvedTeamId === 'number' && Number.isSafeInteger(resolvedTeamId) && resolvedTeamId > 0) {
+              launchParams = { ...(launchParams ?? {}), team_id: String(resolvedTeamId) }
+            }
+          } catch (err) {
+            console.warn(
+              '[arkme-host-api] miniapps.desktop.open: failed to resolve launchTeamRef; omitting team_id:',
+              err instanceof Error ? err.message : String(err),
+            )
+          }
+        }
+      }
       if (extensionId === '') {
         throw new ArkmePluginError('miniapp-extension-id-required', '请指定要体验的小程序 ID', false, 400)
       }
       try {
-        return await miniAppDesktopRuntime.openCloud({
+        const opened = await miniAppDesktopRuntime.openCloud({
           extensionId,
           ...(shareRef === '' ? {} : { shareRef }),
           ...(launchSource === '' ? {} : { launchSource }),
           ...(launchParams === undefined ? {} : { launchParams }),
           ...(requestSignal === undefined ? {} : { signal: requestSignal }),
         })
+        return sanitizeMiniAppSessionForRenderer(opened)
       } catch (error) {
         if (error instanceof ArkmePluginError) throw error
         throw new ArkmePluginError(

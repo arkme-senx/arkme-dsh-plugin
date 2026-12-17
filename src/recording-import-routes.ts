@@ -12,6 +12,7 @@ import {
   type PublicRecordingImportJob,
 } from './recording-import-contract.js'
 import { isRecordingInstantOnOrAfterUnixEpoch } from './recording-time.js'
+import { normalizeRecordingSourceTag } from './recording-origin.js'
 import { ArkmePluginError } from './services/service.js'
 
 export interface ArkmeRecordingImportRouteOptions {
@@ -50,7 +51,7 @@ interface ArkmeRecordingImportAcceptor {
   recordingImportReceipt?(taskId: string, expectedUserId: number): Promise<PublicRecordingImportJob | null>
   acceptRecordingImport(
     sourceHandle: string,
-    metadata: { clientTaskId?: string; timeZone?: string; batch?: RecordingImportBatch; fileName: string; mimeType: string; fileSize: number; sha256: string; startAtMillis: number; belongUserId: number; recordingKind: 0 | 1 | 3; strategy?: string },
+    metadata: { clientTaskId?: string; timeZone?: string; batch?: RecordingImportBatch; fileName: string; mimeType: string; fileSize: number; sha256: string; startAtMillis: number; belongUserId: number; recordingKind: 0 | 1 | 3; strategy?: string; sourceTag?: string; remoteClient?: boolean },
     expectedUserId: number,
   ): Promise<PublicRecordingImportJob>
 }
@@ -124,11 +125,24 @@ export function createArkmeRecordingImportHandler(
       const belongUserId = nonNegativeIntegerHeader(req, 'x-arkme-belong-user')
       const strategyHeader = headerText(req, 'x-arkme-recording-strategy')
       const strategy = strategyHeader ? recordingStrategy(strategyHeader) : undefined
+      const rawSourceTagHeader = headerText(req, 'x-arkme-source-tag')
+      let sourceTag: string | undefined
+      if (rawSourceTagHeader !== '') {
+        let decoded = ''
+        try { decoded = decodeURIComponent(rawSourceTagHeader) } catch {
+          throw new ArkmePluginError('recording-source-tag-invalid', '录音来源备注编码无效', false, 400)
+        }
+        sourceTag = normalizeRecordingSourceTag(decoded)
+      }
       const recordingKindHeader = headerText(req, 'x-arkme-recording-kind').trim()
       const recordingKind = recordingKindHeader === '' ? 0 : Number(recordingKindHeader)
       if (recordingKind !== 0 && recordingKind !== 1 && recordingKind !== 3) {
         throw new ArkmePluginError('recording-import-kind-invalid', '录音来源分类无效', false)
       }
+      if (recordingKind !== 3 && sourceTag !== undefined) {
+        throw new ArkmePluginError('recording-source-tag-invalid', '仅手动导入录音支持来源备注', false, 400)
+      }
+      const remoteClient = !isLoopback(req.socket.remoteAddress)
       let batch: RecordingImportBatch | undefined
       const batchHeader = headerText(req, 'x-arkme-import-batch')
       if (batchHeader) {
@@ -199,6 +213,8 @@ export function createArkmeRecordingImportHandler(
         belongUserId,
         recordingKind,
         ...(strategy === undefined ? {} : { strategy }),
+        ...(sourceTag === undefined ? {} : { sourceTag }),
+        ...(remoteClient ? { remoteClient: true } : {}),
         ...(batch ? { batch } : {}),
       }, expectedUserId)
       accepted = true

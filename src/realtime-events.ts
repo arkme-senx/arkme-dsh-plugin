@@ -31,6 +31,7 @@ export class ArkmeRealtimeEvents {
       allowNonLoopback: boolean
       allowedOrigins?: readonly string[]
       authorizeUpgrade?: (req: IncomingMessage) => boolean | Promise<boolean>
+      onClientsChanged?: (count: number) => void
     },
   ) {
     this.unsubscribe = service.subscribeChatRealtime(event => {
@@ -59,8 +60,12 @@ export class ArkmeRealtimeEvents {
       this.server.handleUpgrade(req, socket, head, client => {
         client.on('error', () => { client.terminate() })
         client.on('pong', () => { this.awaitingPong.delete(client) })
-        client.on('close', () => { this.awaitingPong.delete(client) })
+        client.on('close', () => {
+          this.awaitingPong.delete(client)
+          this.options.onClientsChanged?.(this.server.clients.size)
+        })
         client.on('message', () => { client.close(1008, 'Receive-only channel') })
+        this.options.onClientsChanged?.(this.server.clients.size)
         client.send(eventFrame(this.service.chatRealtimeInitialEvent()))
       })
     }

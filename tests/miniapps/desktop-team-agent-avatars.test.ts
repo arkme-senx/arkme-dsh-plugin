@@ -1301,4 +1301,135 @@ describe('Desktop MiniApp teamAgent zero-network avatar proxy', () => {
       primary: { address: 'fc00:3fff:ffff:ffff:ffff:ffff:ffff:ffff', family: 6 },
     })
   })
+
+  it('deduplicates rotating OSS presigned avatar URLs across 15s polls, keeps distinct x-oss-process/generic params separate, honors cooldown on failed rotating URLs, and never throws on opaque schemes', async () => {
+    const url1 = 'https://jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com/records/files/11/images/01a03bce.jpg?x-oss-credential=AK1&x-oss-date=20261210T093737Z&x-oss-expires=3600&x-oss-process=image%2Fresize%2Cw_256&x-oss-signature=sig_1111&x-oss-signature-version=OSS4-HMAC-SHA256'
+    const url2 = 'https://jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com/records/files/11/images/01a03bce.jpg?x-oss-credential=AK1&x-oss-date=20261210T093754Z&x-oss-expires=3600&x-oss-process=image%2Fresize%2Cw_256&x-oss-signature=sig_2222&x-oss-signature-version=OSS4-HMAC-SHA256'
+    const urlDifferentProcess = 'https://jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com/records/files/11/images/01a03bce.jpg?x-oss-date=20261210T093754Z&x-oss-process=image%2Fresize%2Cw_64&x-oss-signature=sig_3333'
+    const genericSig1 = 'https://cdn.example.com/avatar?signature=v1'
+    const genericSig2 = 'https://cdn.example.com/avatar?signature=v2'
+    const failing1 = 'https://jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com/records/files/99/missing.jpg?x-oss-date=20261210T093737Z&x-oss-signature=sig_fail1'
+    const failing2 = 'https://jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com/records/files/99/missing.jpg?x-oss-date=20261210T093754Z&x-oss-signature=sig_fail2'
+    const opaqueFile = 'file:///etc/passwd?x-oss-signature=1&x-oss-date=20261210'
+    const opaqueDataSvg = 'data:image/svg+xml;base64,PHN2Zy8+?x-oss-signature=1'
+
+    let poll = 0
+    const fetchAvatar = vi.fn(async (url: string) => {
+      if (url.includes('/missing.jpg')) return null
+      return { data: VALID_WEBP, mimeType: 'image/webp' }
+    })
+
+    const runtime = new ArkmeDesktopMiniAppRuntime({
+      extensionPost: vi.fn(async () => ({}) as never),
+      runtimeInvoke: vi.fn(async () => {
+        poll += 1
+        return {
+          ok: true as const,
+          result: {
+            members: [
+              { member: { user_id: 11, avatar_url: poll === 1 ? url1 : url2 } },
+              { member: { user_id: 11, avatar_url: urlDifferentProcess } },
+              { member: { user_id: 12, avatar_url: poll === 1 ? genericSig1 : genericSig2 } },
+              { member: { user_id: 99, avatar_url: poll === 1 ? failing1 : failing2 } },
+              { member: { user_id: 100, avatar_url: opaqueFile } },
+              { member: { user_id: 101, avatar_url: opaqueDataSvg } },
+            ],
+          },
+        }
+      }),
+      currentUserId: async () => 11,
+      webPort: 4173,
+      fetchAvatar,
+    })
+    activeRuntimes.push(runtime)
+
+    const { sessionId } = await openGrantedTeamAgentSession(runtime)
+    const first = await queryTeamAgent(runtime, sessionId)
+    const second = await queryTeamAgent(runtime, sessionId)
+
+    const m1 = first.members as Array<{ member: { avatar_url: string } }>
+    const m2 = second.members as Array<{ member: { avatar_url: string } }>
+
+    // Rotating OSS signature reuses identical handle & avoids re-download
+    expect(m1[0]?.member.avatar_url).toContain('/_media/avatar_ta_u11_')
+    expect(m2[0]?.member.avatar_url).toBe(m1[0]?.member.avatar_url)
+    // Different x-oss-process produces a distinct handle
+    expect(m1[1]?.member.avatar_url).toContain('/_media/avatar_ta_u11_')
+    expect(m1[1]?.member.avatar_url).not.toBe(m1[0]?.member.avatar_url)
+    // Generic `?signature=v1` vs `?signature=v2` without cloud markers stay distinct
+    expect(m1[2]?.member.avatar_url).toContain('/_media/avatar_ta_u12_')
+    expect(m2[2]?.member.avatar_url).toContain('/_media/avatar_ta_u12_')
+    expect(m2[2]?.member.avatar_url).not.toBe(m1[2]?.member.avatar_url)
+    // Failed rotating presigned URL hits cooldown on poll 2 (only 1 fetch total for /missing.jpg)
+    expect(m1[3]?.member.avatar_url).toBe('')
+    expect(m2[3]?.member.avatar_url).toBe('')
+    // Opaque schemes with presigned query params scrub cleanly to "" without throwing
+    expect(m1[4]?.member.avatar_url).toBe('')
+    expect(m1[5]?.member.avatar_url).toBe('')
+
+    const missingCalls = fetchAvatar.mock.calls.filter(([u]) => u.includes('/missing.jpg'))
+    expect(missingCalls).toHaveLength(1)
+    // Total fetches across 2 polls: url1 (1) + urlDifferentProcess (1) + genericSig1 (1) + genericSig2 (1) + failing1 (1) = 5
+    expect(fetchAvatar).toHaveBeenCalledTimes(5)
+
+    // Cancel-and-retry regression: aborting the last waiter on a presigned URL must evict dedupKey
+    // immediately so a retry with a rotated signature starts a fresh fetch even before the aborted fetch settles.
+    let releaseFirstAborted: (() => void) | undefined
+    let cancelCalls = 0
+    const cancelFetchAvatar = vi.fn(async (_url: string) => {
+      cancelCalls += 1
+      if (cancelCalls === 1) {
+        await new Promise<void>((resolve) => {
+          releaseFirstAborted = resolve
+        })
+        return null
+      }
+      return { data: VALID_WEBP, mimeType: 'image/webp' }
+    })
+    let cancelPoll = 0
+    const cancelRuntime = new ArkmeDesktopMiniAppRuntime({
+      extensionPost: vi.fn(async () => ({}) as never),
+      runtimeInvoke: vi.fn(async () => {
+        cancelPoll += 1
+        return {
+          ok: true as const,
+          result: { members: [{ member: { user_id: 11, avatar_url: cancelPoll === 1 ? url1 : url2 } }] },
+        }
+      }),
+      currentUserId: async () => 11,
+      webPort: 4173,
+      fetchAvatar: cancelFetchAvatar,
+    })
+    activeRuntimes.push(cancelRuntime)
+    const cancelSession = await openGrantedTeamAgentSession(cancelRuntime)
+    const abortCtrl = new AbortController()
+    const firstAbortedPromise = cancelRuntime.handleBridgeCall({
+      sessionId: cancelSession.sessionId,
+      signal: abortCtrl.signal,
+      envelope: {
+        v: 1,
+        type: 'request',
+        id: 'req_cancel_presigned_1',
+        source: 'web',
+        target: 'host',
+        method: 'mp.data.teamAgent.query',
+        params: { action: 'timeline/overview', payload: {} },
+      },
+    })
+    await new Promise((r) => setTimeout(r, 15))
+    abortCtrl.abort(new Error('caller_cancelled'))
+    await firstAbortedPromise
+
+    // Retry with rotated signature BEFORE the first aborted fetch settles
+    const retried = await queryTeamAgent(cancelRuntime, cancelSession.sessionId)
+    const retriedAvatar = (retried.members as Array<{ member: { avatar_url: string } }>)[0]?.member.avatar_url
+    expect(retriedAvatar).toContain('/_media/avatar_ta_u11_')
+    expect(cancelFetchAvatar).toHaveBeenCalledTimes(2)
+    releaseFirstAborted?.()
+    await new Promise((r) => setTimeout(r, 10))
+    // Settling the stale aborted fetch must not break subsequent cached queries
+    const afterSettle = await queryTeamAgent(cancelRuntime, cancelSession.sessionId)
+    expect((afterSettle.members as Array<{ member: { avatar_url: string } }>)[0]?.member.avatar_url).toBe(retriedAvatar)
+    expect(cancelFetchAvatar).toHaveBeenCalledTimes(2)
+  })
 })

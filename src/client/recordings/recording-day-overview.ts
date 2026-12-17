@@ -23,7 +23,9 @@ export async function readRecordingDayOverview(first: ArkmeRecordingTranscriptPa
       const previous = items.get(item.itemId)
       if (previous && (page.items[0] !== item || lastItemId !== item.itemId)) throw new Error('录音概览片段重复，请刷新重试')
       items.set(item.itemId, {
-        itemId: item.itemId, itemRef: item.itemRef, startAtMillis: item.startAtMillis, endAtMillis: item.endAtMillis,
+        itemId: item.itemId, itemRef: item.itemRef,
+        ...(item.originKey === undefined ? {} : { originKey: item.originKey }),
+        startAtMillis: item.startAtMillis, endAtMillis: item.endAtMillis,
         speakerKey: item.speakerKey, speakerLabel: item.speakerLabel, speakerColorIndex: item.speakerColorIndex,
         ...(item.speakerAvatarRef === undefined ? {} : { speakerAvatarRef: item.speakerAvatarRef }),
         ...(item.recordingBelongsToViewer === undefined ? {} : { recordingBelongsToViewer: item.recordingBelongsToViewer }),

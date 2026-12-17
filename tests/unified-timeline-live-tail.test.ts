@@ -3,7 +3,7 @@ import { projectChatRecall, projectCommittedChatMessage, projectCommittedChatWin
   UnifiedTimelineLiveTail, type ChatRecallNotice } from '../src/client/unified-timeline-live-tail.js'
 import { ArkmeChatTimelineDeltaStore } from '../src/client/chat-directory-store.js'
 import { ConversationReadAckQueue } from '../src/client/conversation-read-ack-queue.js'
-import { CHAT_TIMELINE_SOURCES, type ArkmeUnifiedTimelineWindow } from '../src/unified-chat-timeline.js'
+import { CHAT_TIMELINE_SOURCES, mergeUnifiedTimelineWindow, type ArkmeUnifiedTimelineWindow } from '../src/unified-chat-timeline.js'
 import type { ArkmeTimelineItem } from '../src/types.js'
 
 const item = (sequence: number): ArkmeTimelineItem => ({ itemUid: `record-${sequence}`, timelineEventId: `event-${sequence}`,
@@ -219,4 +219,65 @@ it('stabilizes committed projections with inherited capabilities across repeated
   const updated = projectCommittedChatWindow(projected, changes)
   expect(updated.events[0]).toMatchObject({ item: { textContent: 'edited again', recordVersion: 3, messageActionsV2: true } })
   expect(projectCommittedChatWindow(updated, changes)).toBe(updated)
+})
+
+it('does not clear pending live-tail messages when a merged newer response is complete and empty (R5-001a)', () => {
+  const owner = new UnifiedTimelineLiveTail()
+  const base = window([1, 2])
+  const projected = owner.receive(base, [item(3)])
+  expect(owner.hasPending).toBe(true)
+  expect(projected.events.map(e => e.eventId)).toEqual(['event-1', 'event-2', 'event-3'])
+
+  const readRev = owner.readRevision
+  // Server returns a complete empty newer page while event-3 has not yet been indexed.
+  const emptyNewerPage: ArkmeUnifiedTimelineWindow = {
+    ...window([]),
+    windowTokens: ['tok-empty-newer'],
+    olderHasMore: true,
+    newerHasMore: false,
+    newerCursor: 'after-2',
+  }
+  const merged = mergeUnifiedTimelineWindow(projected, emptyNewerPage, 'newer')
+  const reconciled = owner.reconcile(merged, readRev, emptyNewerPage)
+  expect(owner.hasPending).toBe(true)
+  expect(reconciled.events.map(e => e.eventId)).toEqual(['event-1', 'event-2', 'event-3'])
+
+  // Once a subsequent authoritative newer page confirms event-3, pending clears cleanly.
+  const confirmedPage: ArkmeUnifiedTimelineWindow = {
+    ...window([3]),
+    windowTokens: ['tok-confirmed-3'],
+    olderHasMore: true,
+    newerHasMore: false,
+    newerCursor: 'after-3',
+  }
+  const mergedConfirmed = mergeUnifiedTimelineWindow(reconciled, confirmedPage, 'newer')
+  const finalWindow = owner.reconcile(mergedConfirmed, readRev, confirmedPage)
+  expect(owner.hasPending).toBe(false)
+  expect(finalWindow.events.map(e => e.eventId)).toEqual(['event-1', 'event-2', 'event-3'])
+})
+
+it('retires a pending live-tail message when an authoritative recall notice arrives for its timelineItemKey', () => {
+  const owner = new UnifiedTimelineLiveTail()
+  owner.receive(window([1, 2]), [item(3)])
+  expect(owner.hasPending).toBe(true)
+
+  const recallNotice: ChatRecallNotice = {
+    kind: 'notice',
+    text: '对方撤回了一条消息',
+    eventId: 'recall-3',
+    source: 'messages',
+    occurredAtMillis: 3,
+    orderTie: '00000003',
+    windowToken: 'confirmed',
+    contentStatus: 'available',
+    recall: { own: false, timelineItemKey: 'relation-3' },
+  }
+  const recalledWindow: ArkmeUnifiedTimelineWindow = {
+    ...window([1, 2]),
+    events: [...window([1, 2]).events, recallNotice],
+  }
+  const afterRecall = owner.reconcile(recalledWindow, owner.readRevision, recalledWindow)
+  expect(owner.hasPending).toBe(false)
+  expect(afterRecall.events.some(e => e.eventId === 'event-3')).toBe(false)
+  expect(afterRecall.events.some(e => e.eventId === 'recall-3')).toBe(true)
 })
