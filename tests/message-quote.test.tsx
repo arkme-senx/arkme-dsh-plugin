@@ -102,16 +102,20 @@ it('uses 延展 for self and offers underline without silently claiming unsuppor
   await act(async () => { buttons.find(button => button.textContent === '延展')!.click(); await new Promise(resolve => setTimeout(resolve, 20)) })
   expect(reply).toHaveBeenCalledWith(expect.objectContaining({ sourceRef: 'self' }), expect.objectContaining({ text: '可以', start: 7 }))
 })
-it('keeps self topic quote drafts separate and preserves body when cancelling', () => {
+it('keeps self topic quote drafts separate, preserves body when cancelling, and never persists personal quotes across cold start', () => {
   const quote: ArkmeMessageQuote = { version: 1, projection: 'arkme-text-v1', sourceDigest: digest(base), start: 7, end: 9, text: '可以', prefix: '可以，先检查。', suffix: '，再处理。' }
   const topic = arkmeSourceComposerDraftKey(42, { kind: 'topic', sourceRef: 'topic-ref', sourceKey: 'topic:a' })!
   const other = arkmeSourceComposerDraftKey(42, { kind: 'topic', sourceRef: 'other-ref', sourceKey: 'topic:b' })!
   let saved = ''; const storage = { getItem: () => saved || null, setItem: (_: string, value: string) => { saved = value } }
   const store = new ArkmeComposerDraftStore(storage); store.setText(topic, '延展正文'); store.setExtensionTarget(topic, { ...base, isMe: true }, quote)
-  const restored = new ArkmeComposerDraftStore(storage)
-  expect(restored.get(topic).extensionTarget?.quote).toEqual(quote)
-  expect(restored.get(other).extensionTarget).toBeUndefined()
-  restored.setExtensionTarget(topic, undefined); expect(restored.get(topic).text).toBe('延展正文')
+  expect(store.get(topic).extensionTarget?.quote).toEqual(quote)
+  expect(store.get(other).extensionTarget).toBeUndefined()
+  // Personal quotes remain single-window in-memory only and must never be persisted to browser storage.
+  expect(saved).not.toContain('可以，先检查。')
+  const coldRestored = new ArkmeComposerDraftStore(storage)
+  expect(coldRestored.get(topic).extensionTarget).toBeUndefined()
+  expect(coldRestored.get(other).extensionTarget).toBeUndefined()
+  store.setExtensionTarget(topic, undefined); expect(store.get(topic).text).toBe('延展正文')
 })
 
 it('matches Go JSON scalar context when a 32-unit hint splits an emoji',()=>{

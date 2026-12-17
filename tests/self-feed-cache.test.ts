@@ -151,14 +151,21 @@ it('keeps existing history after a local create but fences in-flight network out
     for (const kind of ['deleted', 'locked']) {
       const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<unknown>()
       read.mockImplementationOnce(() => { started.resolve(); return finish.promise })
+      read.mockResolvedValueOnce({ source, items: [item('a', 9)], hasMore: false })
       const pending = service.readSource('self')
       await started.promise
       if (kind === 'deleted') await changed.invalidateRecordProjection({ recordUids: ['b'] })
       else cache.updateLocks('prod', 7, new Set(['b']))
       finish.resolve({ source, items: rows, hasMore: false })
-      await expect(pending).rejects.toMatchObject({code:'self-feed-read-stale'})
+      const recovered = await pending
+      expect(recovered.items.map(row => row.itemUid)).toEqual(['a'])
       expect(cache.read('prod', 7, undefined, 10).map(row => row.itemUid)).toEqual(['a'])
     }
+    cache.updateLocks('prod', 7, new Set(['b']))
+    read.mockResolvedValue({ source, items: rows, hasMore: false })
+    await expect(service.readSource('self')).rejects.toSatisfy((error: { code?: string; message?: string }) =>
+      error.code === 'self-feed-read-stale' && !String(error.message ?? '').includes('隐私状态'))
+    expect(cache.read('prod', 7, undefined, 10).map(row => row.itemUid)).toEqual(['a'])
   } finally { db.close() }
 })
 

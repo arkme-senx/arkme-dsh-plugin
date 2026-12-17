@@ -9,9 +9,11 @@ describe('Jiwo scan login Host operations', () => {
       cancelJiwoLogin: vi.fn(async (attemptId: string) => ({ canceled: attemptId !== '' })),
     }
 
-    await expect(dispatchArkmeHostOperation(service as never, 'auth.app.begin', {})).resolves.toEqual({ status: 'pending' })
+    await expect(dispatchArkmeHostOperation(service as never, 'auth.app.begin', {})).resolves.toEqual({
+      status: 'pending', providerInstanceId: expect.any(String),
+    })
     await expect(dispatchArkmeHostOperation(service as never, 'auth.app.poll', { attemptId: 'local-1' })).resolves.toEqual({
-      status: 'pending', attemptId: 'local-1',
+      status: 'pending', attemptId: 'local-1', providerInstanceId: expect.any(String),
     })
     await expect(dispatchArkmeHostOperation(service as never, 'auth.app.cancel', { attemptId: 'local-1' })).resolves.toEqual({ canceled: true })
   })
@@ -26,8 +28,12 @@ describe('cancellation Host operations', () => {
       resolveCancellationLogin: vi.fn(async (continueLogin: boolean) => ({ continueLogin })),
     }
     await expect(dispatchArkmeHostOperation(service as never, 'auth.cancellation.preview', { expectedUserId: 7 })).resolves.toEqual({ expectedUserId: 7 })
-    await expect(dispatchArkmeHostOperation(service as never, 'auth.cancellation.submit', { expectedUserId: 7, expectedMode: 'waiting' })).resolves.toEqual({ expectedUserId: 7, expectedMode: 'waiting' })
-    await expect(dispatchArkmeHostOperation(service as never, 'auth.cancellation.login.resolve', { continueLogin: false })).resolves.toEqual({ continueLogin: false })
+    await expect(dispatchArkmeHostOperation(service as never, 'auth.cancellation.submit', { expectedUserId: 7, expectedMode: 'waiting' })).resolves.toEqual({
+      expectedUserId: 7, expectedMode: 'waiting', providerInstanceId: expect.any(String),
+    })
+    await expect(dispatchArkmeHostOperation(service as never, 'auth.cancellation.login.resolve', { continueLogin: false })).resolves.toEqual({
+      continueLogin: false, providerInstanceId: expect.any(String),
+    })
     await expect(dispatchArkmeHostOperation(service as never, 'auth.cancellation.login.resolve', {})).rejects.toThrow()
   })
 })

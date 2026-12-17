@@ -2,6 +2,8 @@ import { ArkmeCloseButton } from './ArkmeCloseButton.js'
 import { useEffect, useRef, useState } from 'react'
 import type { ArkmeCancellationSnapshot } from '../types.js'
 import { callArkme } from './api.js'
+import { arkmeAuthStore } from './auth-store.js'
+import { arkmeSelfPrivacyAuthority } from './self-privacy-authority.js'
 import { tr } from './locale.js'
 
 export function ArkmeAccountCancellation({ userId, disabled, onBusyChange, onComplete }: {
@@ -20,12 +22,30 @@ export function ArkmeAccountCancellation({ userId, disabled, onBusyChange, onCom
   const run = async (submit: boolean) => {
     if (busyRef.current || disabled || submit && confirmation !== '确认注销') return
     const current = generation.current
+    const startAuth = arkmeAuthStore.getSnapshot().auth
+    const startInstanceGeneration = arkmeSelfPrivacyAuthority.currentToken().instanceGeneration
     busyRef.current = true; setBusy(true); onBusyChange(true); setError('')
     try {
       const result = submit
         ? await callArkme<ArkmeCancellationSnapshot>('auth.cancellation.submit', { expectedUserId: userId, expectedMode: preview!.mode })
         : await callArkme<ArkmeCancellationSnapshot>('auth.cancellation.preview', { expectedUserId: userId })
       if (generation.current !== current) return
+      if (submit) {
+        const currentAuth = arkmeAuthStore.getSnapshot().auth
+        if ((startAuth !== undefined || currentAuth !== undefined)
+          && (currentAuth?.status !== 'authenticated' || currentAuth.userId !== userId)) return
+        const responseInstanceId = result.providerInstanceId?.trim() || undefined
+        if (responseInstanceId !== undefined) {
+          if (arkmeSelfPrivacyAuthority.isRetiredProviderInstance(responseInstanceId)) return
+          const observed = arkmeSelfPrivacyAuthority.currentProviderInstanceId()
+          if (observed !== undefined && observed !== responseInstanceId) {
+            void arkmeAuthStore.refresh().catch(() => undefined)
+            return
+          }
+        } else if (arkmeSelfPrivacyAuthority.currentToken().instanceGeneration !== startInstanceGeneration) {
+          return
+        }
+      }
       if (submit && (result.status === 'done' || result.status === 'waiting')) onComplete(result)
       else {
         setPreview(result); setConfirmation('')

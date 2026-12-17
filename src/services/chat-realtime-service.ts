@@ -198,6 +198,7 @@ export class ChatRealtimeService {
   directoryInvalidation?: (hint: ArkmeChatPolicyUpdatedHint | ArkmeConversationListPreferenceUpdatedHint) => Promise<void>
   directoryAttention?: (retry: boolean) => Promise<ArkmeChatAttentionSummary>
   directoryBaseline?: () => Promise<import('../types.js').ArkmeSourceList>
+  selfPrivacyState?: (userId?: number) => import('../types.js').ArkmeSelfPrivacyState | undefined
   private disposed = false
   private readonly chatRealtime: ArkmeChatRealtimeRuntime
   private readonly chatClientListeners = new Set<(event: ArkmeChatClientEvent) => void>()
@@ -350,11 +351,13 @@ export class ChatRealtimeService {
 
   chatRealtimeInitialEvent(): ArkmeChatClientEvent {
     const state = this.chatRealtime.state()
+    const selfPrivacy = this.selfPrivacyState?.(this.attentionOwnerUserId)
     return {
       type: 'reconcile', revision: this.chatClientRevision, connected: state.connected,
       connectionGeneration: state.connectionGeneration,
       refresh: 'if-stale',
       ...(this.latestAttentionSummary === undefined ? {} : { attentionSummary: { ...this.latestAttentionSummary } }),
+      ...(selfPrivacy === undefined ? {} : { selfPrivacy }),
     }
   }
 
@@ -417,11 +420,13 @@ export class ChatRealtimeService {
         if (this.connectionBaselineRetryTimer !== undefined) clearTimeout(this.connectionBaselineRetryTimer)
         this.connectionBaselineRetryTimer = undefined
         console.info('dsh-arkme: sse_resumed', { connectionGeneration: generation })
+        const selfPrivacy = this.selfPrivacyState?.(notice.connectionUserId ?? this.attentionOwnerUserId)
         this.emitChatClientEvent({
           type: 'reconcile', revision: this.nextChatClientRevision(), connected: notice.state.connected,
           resumed: true,
           connectionGeneration: generation,
           refresh: 'none',
+          ...(selfPrivacy === undefined ? {} : { selfPrivacy }),
         })
         if (this.pendingChatProjections.size > 0) this.scheduleProjectionFlush(0)
         return
@@ -435,10 +440,12 @@ export class ChatRealtimeService {
       this.connectionBaselineRetryCount = 0
       if (this.connectionBaselineRetryTimer !== undefined) clearTimeout(this.connectionBaselineRetryTimer)
       this.connectionBaselineRetryTimer = undefined
+      const selfPrivacy = this.selfPrivacyState?.(notice.connectionUserId ?? this.attentionOwnerUserId)
       this.emitChatClientEvent({
         type: 'reconcile', revision: this.nextChatClientRevision(), connected: notice.state.connected,
         connectionGeneration: generation,
         refresh: 'none',
+        ...(selfPrivacy === undefined ? {} : { selfPrivacy }),
       })
       void this.reconcileChatConnectionBaseline(generation, notice.connectionUserId)
       void this.refreshAttentionSummary()

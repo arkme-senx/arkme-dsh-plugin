@@ -214,6 +214,7 @@ function sameWorldTarget(left: ArkmeWorldViewTarget | undefined, right: ArkmeWor
 export class ArkmeUiController {
   private state: ArkmeUiState = { authRevision: 0, chatRevision: 0, recordRevision: 0, topicDirectoryRevision: 0, mode: 'login' }
   private viewState: ArkmeUiViewState = viewStateOf(this.state)
+  private selfPrivacyRevision = 0
   /** Runtime-only conversation memory. A fresh client always starts in Harness. */
   private lastConversationDestination: ArkmeConversationDestination | undefined
   /** A cloud conversation survives home visits; home is never a conversation-mode target. */
@@ -240,6 +241,7 @@ export class ArkmeUiController {
   readonly getChatRevision = (): number => this.state.chatRevision
   readonly getTopicDirectoryRevision = (): number => this.state.topicDirectoryRevision
   readonly getRecordRevision = (): number => this.state.recordRevision
+  readonly getSelfPrivacyRevision = (): number => this.selfPrivacyRevision
 
   readonly subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener)
@@ -359,6 +361,11 @@ export class ArkmeUiController {
 
   recordChanged(): void {
     this.publish({ ...this.state, recordRevision: this.state.recordRevision + 1 })
+  }
+
+  selfPrivacyChanged(): void {
+    this.selfPrivacyRevision += 1
+    for (const listener of this.listeners) listener()
   }
 
   showLogin(): void {

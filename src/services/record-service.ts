@@ -1664,7 +1664,11 @@ export class RecordService {
 
   async list(limit: number, cursor?: ArkmeRecordCursor): Promise<ArkmeSelfRecordList> {
     const session = await this.runtime.requireSession()
-    const lockedRecordUids = await this.privacy.lockedRecordUids(session)
+    const snapshot = this.privacy.lockedRecordUidsSnapshot
+      ? await this.privacy.lockedRecordUidsSnapshot(session)
+      : { lockedRecordUids: await this.privacy.lockedRecordUids(session), epoch: undefined }
+    const lockedRecordUids = snapshot.lockedRecordUids
+    const snapshotEpoch = snapshot.epoch
     const normalizedLimit = Math.min(50, Math.max(1, Math.trunc(limit || 30)))
     let requestCursor = cursor
     let hasMore = false
@@ -1683,8 +1687,16 @@ export class RecordService {
         session,
       )
       const rawPageItems = listValue(data.items)
-      const visiblePageItems = rawPageItems.filter(raw => !isDSHAgentInputRecord(raw)
-        && !arkmePrivacyLockedRecord(raw) && !lockedRecordUids.has(this.recordUid(raw)))
+      const discoveredProtectedUids: string[] = []
+      const visiblePageItems = rawPageItems.filter(raw => {
+        const uid = this.recordUid(raw)
+        const rawProtected = arkmePrivacyLockedRecord(raw)
+        if (rawProtected && uid !== '' && !lockedRecordUids.has(uid)) discoveredProtectedUids.push(uid)
+        return !isDSHAgentInputRecord(raw) && !rawProtected && !lockedRecordUids.has(uid)
+      })
+      if (discoveredProtectedUids.length > 0) {
+        this.privacy.observeProtectedRecords?.(session.userId, discoveredProtectedUids)
+      }
       visibleRawItems.push(...visiblePageItems)
       hasMore = data.has_more === true
       const nextSendAt = numberValue(data.next_cursor_send_at)
@@ -1727,6 +1739,7 @@ export class RecordService {
       items,
       hasMore: hasMore || visibleOverflow,
       ...(nextCursor === undefined ? {} : { nextCursor }),
+      ...(snapshotEpoch === undefined ? {} : { selfPrivacyEpoch: snapshotEpoch }),
     }
     await this.runtime.stateStore.cachePage(session.userId, page, cursor)
     return page

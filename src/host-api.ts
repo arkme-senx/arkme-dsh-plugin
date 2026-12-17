@@ -1491,15 +1491,15 @@ export async function dispatchArkmeHostOperation(
     case 'device.lock.unlock': return await service.requestDeviceUnlock()
     case 'dictation.realtime': return await service.realtimeDictationCommand(objectValue(params.request) as unknown as RealtimeDictationRequest, requestSignal)
     case 'dictation.transcribe': return await service.transcribeDictation({ expectedUserId: numberParam(params, 'expectedUserId', 0), segmentId: stringParam(params, 'segmentId'), pcm: stringParam(params, 'pcm') }, requestSignal)
-    case 'auth.status': return await service.authStatus()
+    case 'auth.status': return { ...(await service.authStatus()), providerInstanceId: ARKME_RUNTIME_INSTANCE_ID }
     case 'auth.config': return service.clientConfig()
-    case 'auth.begin': return await service.beginWechatLogin()
-    case 'auth.poll': return await service.pollWechatLogin(stringParam(params, 'attemptId'))
-    case 'auth.app.begin': return await service.beginJiwoLogin()
-    case 'auth.app.poll': return await service.pollJiwoLogin(stringParam(params, 'attemptId'))
+    case 'auth.begin': return { ...(await service.beginWechatLogin()), providerInstanceId: ARKME_RUNTIME_INSTANCE_ID }
+    case 'auth.poll': return { ...(await service.pollWechatLogin(stringParam(params, 'attemptId'))), providerInstanceId: ARKME_RUNTIME_INSTANCE_ID }
+    case 'auth.app.begin': return { ...(await service.beginJiwoLogin()), providerInstanceId: ARKME_RUNTIME_INSTANCE_ID }
+    case 'auth.app.poll': return { ...(await service.pollJiwoLogin(stringParam(params, 'attemptId'))), providerInstanceId: ARKME_RUNTIME_INSTANCE_ID }
     case 'auth.app.cancel': return await service.cancelJiwoLogin(stringParam(params, 'attemptId'))
-    case 'auth.test.login': return await service.testLogin(numberParam(params, 'userId', 0))
-    case 'auth.password.login': return await service.loginByPassword(stringParam(params, 'account'), stringParam(params, 'password'), requestSignal)
+    case 'auth.test.login': return { ...(await service.testLogin(numberParam(params, 'userId', 0))), providerInstanceId: ARKME_RUNTIME_INSTANCE_ID }
+    case 'auth.password.login': return { ...(await service.loginByPassword(stringParam(params, 'account'), stringParam(params, 'password'), requestSignal)), providerInstanceId: ARKME_RUNTIME_INSTANCE_ID }
     case 'auth.email.send': return await service.sendEmailBindCode(numberParam(params, 'expectedUserId', 0), stringParam(params, 'email'))
     case 'auth.email.bind': return await service.bindEmail(numberParam(params, 'expectedUserId', 0), stringParam(params, 'email'), stringParam(params, 'code'))
     case 'auth.phone.send': return await service.sendPhoneCode(
@@ -1508,15 +1508,15 @@ export async function dispatchArkmeHostOperation(
     )
     case 'auth.phone.unbind.check': return await service.checkPhoneUnbindEligibility(numberParam(params, 'expectedUserId', 0))
     case 'auth.phone.unbind.send': return await service.sendPhoneUnbindCode(captchaParam(params))
-    case 'auth.phone.unbind': return await service.unbindPhone(stringParam(params, 'code'))
-    case 'auth.phone.verify': return await service.verifyPhoneCode(
+    case 'auth.phone.unbind': return { ...(await service.unbindPhone(stringParam(params, 'code'))), providerInstanceId: ARKME_RUNTIME_INSTANCE_ID }
+    case 'auth.phone.verify': return { ...(await service.verifyPhoneCode(
       stringParam(params, 'phone'),
       stringParam(params, 'code'),
-    )
+    )), providerInstanceId: ARKME_RUNTIME_INSTANCE_ID }
     case 'auth.cancellation.preview': return await service.previewCancellation(numberParam(params, 'expectedUserId', 0))
-    case 'auth.cancellation.submit': return await service.submitCancellation(numberParam(params, 'expectedUserId', 0), stringParam(params, 'expectedMode'))
-    case 'auth.cancellation.login.resolve': return await service.resolveCancellationLogin(requiredBooleanParam(params, 'continueLogin'))
-    case 'auth.logout': return await service.logout()
+    case 'auth.cancellation.submit': return { ...(await service.submitCancellation(numberParam(params, 'expectedUserId', 0), stringParam(params, 'expectedMode'))), providerInstanceId: ARKME_RUNTIME_INSTANCE_ID }
+    case 'auth.cancellation.login.resolve': return { ...(await service.resolveCancellationLogin(requiredBooleanParam(params, 'continueLogin'))), providerInstanceId: ARKME_RUNTIME_INSTANCE_ID }
+    case 'auth.logout': return { ...(await service.logout()), providerInstanceId: ARKME_RUNTIME_INSTANCE_ID }
     case 'auth.logout.feedback': return service.logoutFailureFeedback()
     case 'chat.notification.get':
       return await service.conversationNotification(stringParam(params, 'sourceRef'), undefined, requestSignal)
@@ -3302,16 +3302,19 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       stringParam(params, 'keyword'), stringParam(params, 'cursor') || undefined, requestSignal,
     )
     case 'sources.self-target': return await service.selfTarget(requestSignal)
-    case 'sources.list': return await service.listSources(
-      stringParam(params, 'directory') as ArkmeSourceDirectory,
-      {
-        limit: numberParam(params, 'limit', 30),
-        ...(stringParam(params, 'cursor') === '' ? {} : { cursor: stringParam(params, 'cursor') }),
-        refresh: booleanParam(params, 'refresh'),
-        localFirst: booleanParam(params, 'localFirst'),
-        ...(requestSignal === undefined ? {} : { signal: requestSignal }),
-      },
-    )
+    case 'sources.list': return {
+      ...(await service.listSources(
+        stringParam(params, 'directory') as ArkmeSourceDirectory,
+        {
+          limit: numberParam(params, 'limit', 30),
+          ...(stringParam(params, 'cursor') === '' ? {} : { cursor: stringParam(params, 'cursor') }),
+          refresh: booleanParam(params, 'refresh'),
+          localFirst: booleanParam(params, 'localFirst'),
+          ...(requestSignal === undefined ? {} : { signal: requestSignal }),
+        },
+      )),
+      providerInstanceId: ARKME_RUNTIME_INSTANCE_ID,
+    }
     case 'conversation.directory.bot-pin': return await service.setBotDirectoryPin(stringParam(params, 'botRef'), booleanParam(params, 'pinned'))
     case 'conversation.directory.visibility.query': return await service.conversationDirectoryVisibilitySnapshot(
       stringListParam(params, 'sourceRefs').map(value => value.trim()).filter(value => value !== ''),
@@ -3345,15 +3348,18 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       return await service.timelineBotPresentations(stringParam(params, 'sourceRef'), params.refs, requestSignal)
     case 'source.timeline': {
       const cursor = timelineCursorParam(params)
-      return await service.readSource(
-        stringParam(params, 'sourceRef'),
-        { limit: numberParam(params, 'limit', 30), ...(cursor === undefined ? {} : { cursor }),
-          ...(params?.background === true ? { background: true } : {}),
-          ...(params?.firstPaint === true ? { firstPaint: true } : {}),
-          ...(params?.deferBotProfiles === true ? { deferBotProfiles: true } : {}),
-          ...(params.desktopLocal === true ? { desktopLocal: true } : {}),
-          ...(requestSignal === undefined ? {} : { signal: requestSignal }) },
-      )
+      return {
+        ...(await service.readSource(
+          stringParam(params, 'sourceRef'),
+          { limit: numberParam(params, 'limit', 30), ...(cursor === undefined ? {} : { cursor }),
+            ...(params?.background === true ? { background: true } : {}),
+            ...(params?.firstPaint === true ? { firstPaint: true } : {}),
+            ...(params?.deferBotProfiles === true ? { deferBotProfiles: true } : {}),
+            ...(params.desktopLocal === true ? { desktopLocal: true } : {}),
+            ...(requestSignal === undefined ? {} : { signal: requestSignal }) },
+        )),
+        providerInstanceId: ARKME_RUNTIME_INSTANCE_ID,
+      }
     }
     case 'source.timeline-around': return await service.readSourceAround(
       stringParam(params, 'sourceRef'),

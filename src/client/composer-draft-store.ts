@@ -5,6 +5,7 @@ import { composerExtensionTarget, readComposerExtensionTarget, type ArkmeCompose
 import type { ArkmeTimelineItem, ArkmeSourceItem, ArkmeUploadedAsset } from '../types.js'
 import type { ArkmeLocalFile } from '../file-transfer-contract.js'
 import { arkmeEmojiById, type ArkmeEmoji } from './arkme-emoji.js'
+import { arkmeSelfPrivacyAuthority } from './self-privacy-authority.js'
 import { arkmeSourceIdentityKey } from './source-identity.js'
 
 export interface ArkmeAttachmentPreparation extends Omit<ArkmeLocalFile, 'fileRef'> {
@@ -348,6 +349,21 @@ function accountPrefix(userId: number): string {
   return `arkme-composer:${String(userId)}:`
 }
 
+export function isPersonalComposerDraftKey(key: string): boolean {
+  return /^arkme-composer:\d+:source:(send_to_self|default_category|topic):/.test(key)
+}
+
+export function isExtensionFileSendIdentity(identity: ArkmeComposerDraftSnapshot['fileSendIdentity']): boolean {
+  return typeof identity?.fingerprint === 'string' && identity.fingerprint.includes('source-message-extension')
+}
+
+function composerDraftUserId(key: string): number | undefined {
+  const match = /^arkme-composer:(\d+):/.exec(key)
+  if (!match) return undefined
+  const parsed = Number(match[1])
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined
+}
+
 export function arkmeSourceComposerDraftKey(
   userId: number | undefined,
   source: Pick<ArkmeSourceItem, 'kind' | 'sourceRef' | 'sourceKey' | 'topicHierarchyKey'> | undefined,
@@ -383,6 +399,44 @@ export class ArkmeComposerDraftStore {
   private readonly departures = new Map<string, number>()
   private contentEditRevision = 0
   private readonly restoredKeys = new Set<string>()
+  private globalPersonalPrivacyGeneration = 0
+  private readonly accountPersonalPrivacyGenerations = new Map<number, number>()
+  private readonly extensionPrivacyStamps = new WeakMap<ArkmeComposerExtensionTarget, {
+    generation: number
+    instanceGeneration: number
+    providerInstanceId: string | undefined
+    privacyEpoch: string | undefined
+  }>()
+  private personalPrivacyGeneration(userId: number | undefined): number {
+    return this.globalPersonalPrivacyGeneration
+      + (userId === undefined ? 0 : this.accountPersonalPrivacyGenerations.get(userId) ?? 0)
+  }
+  /**
+   * Validates whether a personal extension target is still bound to the live account,
+   * current Host instance, and unrevoked privacy generation/epoch.
+   * Deserialized or cross-instance personal targets without an in-memory stamp are always rejected.
+   */
+  isPersonalExtensionTargetValid(
+    key: string | undefined,
+    target: ArkmeComposerExtensionTarget | undefined,
+  ): boolean {
+    if (key === undefined || target === undefined || !isPersonalComposerDraftKey(key)) return true
+    const userId = composerDraftUserId(key)
+    const stamped = this.extensionPrivacyStamps.get(target)
+    if (stamped === undefined) return false
+    if (stamped.generation !== this.personalPrivacyGeneration(userId)) return false
+    const token = arkmeSelfPrivacyAuthority.currentToken()
+    if (stamped.instanceGeneration !== token.instanceGeneration) return false
+    const currentProvider = arkmeSelfPrivacyAuthority.currentProviderInstanceId()
+    if (stamped.providerInstanceId !== undefined) {
+      if (arkmeSelfPrivacyAuthority.isRetiredProviderInstance(stamped.providerInstanceId)) return false
+      if (currentProvider !== undefined && stamped.providerInstanceId !== currentProvider) return false
+    }
+    if (arkmeSelfPrivacyAuthority.isAnyScopeUnverifiedForUser(userId)) return false
+    const activeEpoch = arkmeSelfPrivacyAuthority.currentEpochForUser(userId)
+    if (activeEpoch !== undefined && stamped.privacyEpoch !== activeEpoch) return false
+    return true
+  }
   isRestored(key: string | undefined): boolean { return key !== undefined && this.restoredKeys.has(key) }
   beginFileSend(key: string, submissionScope = 'file-send'): { recordUid: string; relationUid: string; sendAtMillis?: number } {
     const draft = this.get(key)
@@ -401,25 +455,45 @@ export class ArkmeComposerDraftStore {
     try {
       const saved = JSON.parse(storage?.getItem(ArkmeComposerDraftStore.storageKey) ?? '[]') as unknown
       if (!Array.isArray(saved)) return
+      let scrubbedLegacyPersonalExtension = false
       for (const entry of saved.slice(0, 100)) {
         if (!Array.isArray(entry) || typeof entry[0] !== 'string' || !entry[0].startsWith('arkme-composer:')) continue
         const draft = entry[1] as ArkmeComposerDraftSnapshot
         const maxTextLength = /^arkme-composer:\d+:arko$/.test(entry[0]) ? 60 * 1024 : 20_000
         if (typeof draft?.text !== 'string' || draft.text.length > maxTextLength || !Array.isArray(draft.attachments) || !Array.isArray(draft.mentions) || !Array.isArray(draft.emojis)) continue
         const attachments = draft.attachments.flatMap(item => { const value = durableComposerAttachment(item); return value ? [value] : [] }).slice(0, 9)
-        const extensionTarget = readComposerExtensionTarget(draft.extensionTarget)
-        if (draft.extensionTarget !== undefined && extensionTarget === undefined) continue
+        const personal = isPersonalComposerDraftKey(entry[0])
+        const parsedExtensionTarget = readComposerExtensionTarget(draft.extensionTarget)
+        if (!personal && draft.extensionTarget !== undefined && parsedExtensionTarget === undefined) continue
+        if (personal && (draft.extensionTarget !== undefined || isExtensionFileSendIdentity(draft.fileSendIdentity))) {
+          scrubbedLegacyPersonalExtension = true
+        }
+        // Never restore unverified personal quick-note quote snapshots from browser storage on cold start.
+        const extensionTarget = personal ? undefined : parsedExtensionTarget
+        const fileSendIdentity = personal && isExtensionFileSendIdentity(draft.fileSendIdentity)
+          ? undefined
+          : draft.fileSendIdentity
         if (attachments.length > 0 || draft.markdown?.document?.type === 'doc' || extensionTarget !== undefined) {
-          const { editedAtMillis: _savedTime, leftAtMillis: _savedDeparture, ...content } = draft
+          const {
+            editedAtMillis: _savedTime,
+            leftAtMillis: _savedDeparture,
+            extensionTarget: _savedExtension,
+            fileSendIdentity: _savedIdentity,
+            ...content
+          } = draft
           const editedAtMillis = arkmeDraftEditedAtMillis(draft)
           this.drafts.set(entry[0], { ...content, attachments, ...(editedAtMillis ? { editedAtMillis } : {}),
             ...(draft.leftAtMillis === undefined ? {} : { leftAtMillis: arkmeDraftActivityAtMillis(draft) }),
-            ...(extensionTarget === undefined ? {} : { extensionTarget }) })
+            ...(extensionTarget === undefined ? {} : { extensionTarget }),
+            ...(fileSendIdentity === undefined ? {} : { fileSendIdentity }) })
           this.restoredKeys.add(entry[0])
         }
       }
       this.refreshPersisted()
       this.lastPersisted = this.persistedPayload()
+      if (scrubbedLegacyPersonalExtension) {
+        storage?.setItem(ArkmeComposerDraftStore.storageKey, this.lastPersisted)
+      }
     } catch { /* An unavailable browser store must not prevent editing a local draft. */ }
   }
 
@@ -438,9 +512,30 @@ export class ArkmeComposerDraftStore {
     const draft = value as ArkmeComposerDraftSnapshot | undefined
     if (!draft || typeof draft.text !== 'string' || !Array.isArray(draft.attachments)
       || !Array.isArray(draft.mentions) || !Array.isArray(draft.emojis)) return
-    const extensionTarget = readComposerExtensionTarget(draft.extensionTarget)
-    if (draft.extensionTarget !== undefined && extensionTarget === undefined) return
-    this.storeOrDelete(key, { ...draft, ...(extensionTarget === undefined ? {} : { extensionTarget }) }, 'preserve')
+    const personal = isPersonalComposerDraftKey(key)
+    const parsedExtensionTarget = personal ? undefined : readComposerExtensionTarget(draft.extensionTarget)
+    if (!personal && draft.extensionTarget !== undefined && parsedExtensionTarget === undefined) return
+    const localCurrent = personal ? this.drafts.get(key) : undefined
+    // Personal extension targets are strictly single-window in-memory: never hydrate from remote/native disk,
+    // while preserving an already-valid local target across text updates and withConversationSend broker snapshots.
+    const preservedLocalExtension = personal
+      && localCurrent?.extensionTarget !== undefined
+      && this.isPersonalExtensionTargetValid(key, localCurrent.extensionTarget)
+      ? localCurrent.extensionTarget
+      : undefined
+    const extensionTarget = personal ? preservedLocalExtension : parsedExtensionTarget
+    const incomingIdentity = personal && isExtensionFileSendIdentity(draft.fileSendIdentity)
+      ? undefined
+      : draft.fileSendIdentity
+    const fileSendIdentity = personal && preservedLocalExtension !== undefined && localCurrent?.fileSendIdentity !== undefined
+      ? localCurrent.fileSendIdentity
+      : incomingIdentity
+    const { extensionTarget: _ignored, fileSendIdentity: _ignoredIdentity, ...rest } = draft
+    this.storeOrDelete(key, {
+      ...rest,
+      ...(extensionTarget === undefined ? {} : { extensionTarget }),
+      ...(fileSendIdentity === undefined ? {} : { fileSendIdentity }),
+    }, 'preserve')
   }
 
   readonly getRevision = (): number => this.revision
@@ -468,7 +563,37 @@ export class ArkmeComposerDraftStore {
   setExtensionTarget(key: string | undefined, item: ArkmeTimelineItem | undefined, quote?: import('../message-quote.js').ArkmeMessageQuote): void {
     if (key === undefined) return
     const { extensionTarget: _previous, fileSendIdentity: _identity, ...draft } = this.get(key)
-    this.storeOrDelete(key, { ...draft, ...(item === undefined ? {} : { extensionTarget: composerExtensionTarget(item, quote) }) })
+    let nextTarget: ArkmeComposerExtensionTarget | undefined
+    if (item !== undefined) {
+      const personal = isPersonalComposerDraftKey(key)
+      const userId = personal ? composerDraftUserId(key) : undefined
+      const privacyEpoch = personal ? arkmeSelfPrivacyAuthority.currentEpochForUser(userId) : undefined
+      nextTarget = composerExtensionTarget(item, quote, privacyEpoch)
+      if (personal) {
+        this.extensionPrivacyStamps.set(nextTarget, {
+          generation: this.personalPrivacyGeneration(userId),
+          instanceGeneration: arkmeSelfPrivacyAuthority.currentToken().instanceGeneration,
+          providerInstanceId: arkmeSelfPrivacyAuthority.currentProviderInstanceId(),
+          privacyEpoch,
+        })
+      }
+    }
+    this.storeOrDelete(key, { ...draft, ...(nextTarget === undefined ? {} : { extensionTarget: nextTarget }) })
+  }
+
+  /** Revoke personal extension quote snapshots across all personal drafts while preserving user text and attachments. */
+  revokePersonalExtensionTargets(userId?: number): void {
+    if (userId === undefined) {
+      this.globalPersonalPrivacyGeneration += 1
+    } else if (validUserId(userId)) {
+      this.accountPersonalPrivacyGenerations.set(userId, (this.accountPersonalPrivacyGenerations.get(userId) ?? 0) + 1)
+    }
+    for (const [key, draft] of [...this.drafts.entries()]) {
+      if (!isPersonalComposerDraftKey(key) || draft.extensionTarget === undefined) continue
+      if (userId !== undefined && composerDraftUserId(key) !== userId) continue
+      const { extensionTarget: _revoked, fileSendIdentity: _identity, ...preserved } = draft
+      this.storeOrDelete(key, preserved, 'preserve')
+    }
   }
 
   setMarkdown(key: string | undefined, markdown: ArkmeMarkdownDraft, text: string, mentions: readonly ArkmeComposerMention[], emojis: readonly ArkmeComposerEmoji[]): void {
@@ -694,8 +819,14 @@ export class ArkmeComposerDraftStore {
       }
     }
     const restoreOriginal = current === EMPTY_DRAFT
-    const restoreIdentity = restoreOriginal ? snapshot.fileSendIdentity : undefined
-    const extensionTarget = restoreOriginal ? snapshot.extensionTarget : current.extensionTarget
+    const validSnapshotExtension = this.isPersonalExtensionTargetValid(key, snapshot.extensionTarget)
+    const extensionTarget = restoreOriginal
+      ? (validSnapshotExtension ? snapshot.extensionTarget : undefined)
+      : current.extensionTarget
+    const allowSnapshotIdentity = restoreOriginal
+      && (snapshot.extensionTarget === undefined || validSnapshotExtension)
+      && (!isPersonalComposerDraftKey(key) || !isExtensionFileSendIdentity(snapshot.fileSendIdentity) || validSnapshotExtension)
+    const restoreIdentity = allowSnapshotIdentity ? snapshot.fileSendIdentity : undefined
     const editedAtMillis = Math.max(arkmeDraftEditedAtMillis(current), arkmeDraftEditedAtMillis(snapshot))
     const leftAtMillis = Math.max(arkmeDraftActivityAtMillis(current), arkmeDraftActivityAtMillis(snapshot), this.departures.get(key) ?? 0)
     this.storeOrDelete(key, {
@@ -772,10 +903,18 @@ export class ArkmeComposerDraftStore {
     const keys = key === undefined ? new Set([...this.persisted.keys(), ...this.drafts.keys()]) : [key]
     for (const changedKey of keys) {
       const draft = this.drafts.get(changedKey)
-      if (draft === undefined || (draft.extensionTarget === undefined && draft.markdown === undefined && !draft.attachments.some(item => item.localFile !== undefined || item.asset !== undefined))) {
+      const personal = isPersonalComposerDraftKey(changedKey)
+      const persistedExtensionTarget = draft === undefined || personal ? undefined : draft.extensionTarget
+      if (draft === undefined || (persistedExtensionTarget === undefined && draft.markdown === undefined && !draft.attachments.some(item => item.localFile !== undefined || item.asset !== undefined))) {
         this.persisted.delete(changedKey)
       } else {
-        this.persisted.set(changedKey, JSON.stringify([changedKey, { ...draft,
+        const persistedIdentity = personal && isExtensionFileSendIdentity(draft.fileSendIdentity)
+          ? undefined
+          : draft.fileSendIdentity
+        const { extensionTarget: _omitPersonal, fileSendIdentity: _omitIdentity, ...rest } = draft
+        this.persisted.set(changedKey, JSON.stringify([changedKey, { ...rest,
+          ...(persistedExtensionTarget === undefined ? {} : { extensionTarget: persistedExtensionTarget }),
+          ...(persistedIdentity === undefined ? {} : { fileSendIdentity: persistedIdentity }),
           attachments: draft.attachments.flatMap(item => { const value = durableComposerAttachment(item); return value ? [value] : [] }),
         }]))
       }
@@ -815,3 +954,6 @@ export class ArkmeComposerDraftStore {
 
 function browserDraftStorage(): Storage | undefined { try { return typeof window === 'undefined' ? undefined : window.localStorage } catch { return undefined } }
 export const arkmeComposerDraftStore = new ArkmeComposerDraftStore(browserDraftStorage())
+arkmeSelfPrivacyAuthority.registerWithdrawalListener(userId => {
+  arkmeComposerDraftStore.revokePersonalExtensionTargets(userId)
+})

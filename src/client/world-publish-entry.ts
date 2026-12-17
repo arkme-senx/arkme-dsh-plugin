@@ -1,7 +1,7 @@
 import type { ArkmeTeam } from '../types.js'
 import type { WorldPublishOrigin } from '../world-publish-source.js'
 import { isNativeForwardCaller } from './native-forward-entry.js'
-export interface WorldPublishRequest { accountKey: string; origin: WorldPublishOrigin }
+export interface WorldPublishRequest { accountKey: string; origin: WorldPublishOrigin; privacyScope?: 'self' | undefined }
 type Presenter = (request: WorldPublishRequest, signal?: AbortSignal) => void
 const key = '__arkmeWorldPublishEntry'
 type Host = Window & { [key]?: { open(request: WorldPublishRequest, signal: AbortSignal | undefined, caller: Window): void } }

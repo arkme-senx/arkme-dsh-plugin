@@ -2,7 +2,8 @@ import type { ArkmeSourceItem } from '../types.js'
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
 import type { PublicGroup, PublicGroupPage, PublicGroupQuery, PublicGroupJoinResult, PublicGroupSettings, PublicPeoplePage, PublicPeopleQuery, PublicPerson } from '../public-social-contract.js'
 import { ArkmePluginError, objectValue, stringValue, type ServiceRuntime } from './service.js'
-import type { SourceService } from './source-service.js'
+import { resolveChatBundlePrivacyLocked } from '../message-preview.js'
+import { canPreserveChatPrivacyEpoch, type SourceService } from './source-service.js'
 import { EncryptedReferenceCodec } from '../encrypted-reference.js'
 import type { PublicJoinRequestPage, PublicSocialReadInput, PublicSocialWriteInput, PublicSocialReadResult, PublicSocialWriteResult } from '../public-social-contract.js'
 
@@ -127,11 +128,22 @@ export class PublicSocialService {
     await this.session(scope); signal?.throwIfAborted()
     const member = objectValue(bundle.current_member), identity = objectValue(bundle.session)
     if (identity.chat_session_uid !== uidValue || member.user_id !== session.userId || member.status !== 1) return invalid()
-    const result = await this.source.chatSourceFromBundle(bundle, session, this.source.cachedChatSource(session.userId, uidValue), [])
+    const previousCached = this.source.cachedChatSource(session.userId, uidValue)
+    const result = await this.source.chatSourceFromBundle(bundle, session, previousCached, [])
     if (result.kind !== expectedKind) return invalid()
     await this.session(scope); signal?.throwIfAborted()
-    this.source.setChatSource(session.userId, uidValue, result, capturedEpoch)
-    this.source.invalidateSourceListCache(session.userId, 'root')
+    const currentBeforeWrite = this.source.cachedChatSource(session.userId, uidValue)
+    const wrote = this.source.setChatSource(session.userId, uidValue, result, capturedEpoch)
+    const preservePrivacyEpoch = wrote
+      && canPreserveChatPrivacyEpoch(result, currentBeforeWrite ?? previousCached, {
+        explicitBundlePrivacyLocked: resolveChatBundlePrivacyLocked(bundle),
+      })
+      && (previousCached === undefined || previousCached.privacyLocked === false)
+    if (preservePrivacyEpoch) {
+      this.source.invalidateSourceListCache(session.userId, 'root', { preservePrivacyEpoch: true })
+    } else {
+      this.source.invalidateSourceListCache(session.userId, 'root')
+    }
     return result
   }
   async joinGroup(

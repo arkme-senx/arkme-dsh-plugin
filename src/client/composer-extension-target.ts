@@ -1,15 +1,16 @@
 import type { ArkmeContentBlock, ArkmeTimelineItem } from '../types.js'
 import { readMessageQuote, type ArkmeMessageQuote } from '../message-quote.js'
 
-export interface ArkmeComposerExtensionTarget { item: ArkmeTimelineItem; quote?: ArkmeMessageQuote }
+export interface ArkmeComposerExtensionTarget { item: ArkmeTimelineItem; quote?: ArkmeMessageQuote; privacyEpoch?: string }
 
 // Host action refs encode the original text (maxTextLength allows 100,000
 // code units), so the signed reference can be much larger than its UI preview.
 const MAX_MESSAGE_ACTION_REF_LENGTH = 1_048_576
 
 /** Keep only the bounded preview and opaque action reference owned by a draft. */
-export function composerExtensionTarget(item: ArkmeTimelineItem, quote?: ArkmeMessageQuote): ArkmeComposerExtensionTarget {
-  return { ...(quote === undefined ? {} : { quote }), item: {
+export function composerExtensionTarget(item: ArkmeTimelineItem, quote?: ArkmeMessageQuote, privacyEpoch?: string): ArkmeComposerExtensionTarget {
+  const normalizedEpoch = typeof privacyEpoch === 'string' && privacyEpoch.trim() !== '' ? privacyEpoch.trim().slice(0, 128) : undefined
+  return { ...(quote === undefined ? {} : { quote }), ...(normalizedEpoch === undefined ? {} : { privacyEpoch: normalizedEpoch }), item: {
     itemUid: item.itemUid, messageActionRef: item.messageActionRef!,
     senderName: item.senderName.slice(0, 256), isMe: item.isMe, sendAtMillis: item.sendAtMillis,
     title: item.title.slice(0, 500), textContent: item.textContent.slice(0, 2_000), status: item.status,
@@ -43,5 +44,10 @@ export function readComposerExtensionTarget(value: unknown): ArkmeComposerExtens
       && ['image', 'video', 'audio', 'file'].includes(block.kind)
       && bounded(block.mediaRef, 16_384) && bounded(block.fileName, 256) && bounded(block.mimeType, 256)
       && Number.isFinite(block.size) && Number.isFinite(block.sortOrder)))) return undefined
-  return composerExtensionTarget(item, quote)
+  const rawEpoch = (value as Partial<ArkmeComposerExtensionTarget> | null)?.privacyEpoch
+  const privacyEpoch = typeof rawEpoch === 'string' && rawEpoch.trim() !== '' && rawEpoch.trim().length <= 128
+    ? rawEpoch.trim()
+    : undefined
+  if (rawEpoch !== undefined && privacyEpoch === undefined) return undefined
+  return composerExtensionTarget(item, quote, privacyEpoch)
 }

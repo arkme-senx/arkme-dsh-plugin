@@ -25,7 +25,15 @@ export interface ArkmeNavigationCache {
   selectedSourceRef?: string
   sources: Partial<Record<ArkmeSourceDirectory, ArkmeSourceItem[]>>
   updatedAtMillis: number
-  selfTopics?: { environment: ArkmeEnvironment; complete: boolean; refreshedAtMillis: number }
+  selfTopics?: { environment: ArkmeEnvironment; complete: boolean; refreshedAtMillis: number; privacyEpoch?: string }
+}
+
+function stripPersonalNavigationPreview(item: ArkmeSourceItem): ArkmeSourceItem {
+  if ((item.kind !== 'send_to_self' && item.kind !== 'default_category' && item.kind !== 'topic')
+    || item.latestPreview === undefined) return item
+  const copy: ArkmeSourceItem = { ...item }
+  delete copy.latestPreview
+  return copy
 }
 
 function storageOrUndefined(storage?: Storage): Storage | undefined {
@@ -163,7 +171,10 @@ function sourceItem(value: unknown): ArkmeSourceItem | undefined {
   return projected.previewClearedUnverified === true ? stripUnverifiedClearedChatPreview(projected) : projected
 }
 
-function parseCache(raw: string | null, expectedUserId?: number): ArkmeNavigationCache | undefined {
+function parseCacheWithSanitizeFlag(
+  raw: string | null,
+  expectedUserId?: number,
+): { cache: ArkmeNavigationCache; scrubbedLegacy: boolean } | undefined {
   if (raw === null || raw.length > 2_000_000) return undefined
   try {
     const value = JSON.parse(raw) as Record<string, unknown>
@@ -175,33 +186,51 @@ function parseCache(raw: string | null, expectedUserId?: number): ArkmeNavigatio
       : {}
     const sources: ArkmeNavigationCache['sources'] = {}
     const removedRefs = new Set<string>()
+    let scrubbedLegacy = false
     for (const directory of ['root', 'send_to_self'] as const) {
-      if (!Array.isArray(rawSources[directory])) continue
-      sources[directory] = rawSources[directory]
+      const rawList = rawSources[directory]
+      if (!Array.isArray(rawList)) continue
+      for (const entry of rawList) {
+        if (!entry || typeof entry !== 'object') continue
+        const rawItem = entry as { kind?: unknown; latestPreview?: unknown; privacyLocked?: unknown }
+        const isPersonal = rawItem.kind === 'send_to_self' || rawItem.kind === 'default_category' || rawItem.kind === 'topic'
+        if ((isPersonal || rawItem.privacyLocked === true) && typeof rawItem.latestPreview === 'string') {
+          scrubbedLegacy = true
+          break
+        }
+      }
+      sources[directory] = rawList
         .map(sourceItem).filter((item): item is ArkmeSourceItem => {
           if (!item) return false
           if (directory === 'send_to_self' && isArkmeDSHInputTopic(item)) { removedRefs.add(item.sourceRef); return false }
           return true
         })
+        .map(stripPersonalNavigationPreview)
         .slice(0, MAX_CACHED_SOURCES)
     }
     const metadata = value.selfTopics as Record<string, unknown> | undefined
+    const privacyEpoch = typeof metadata?.privacyEpoch === 'string' && metadata.privacyEpoch.trim() !== ''
+      ? metadata.privacyEpoch.trim()
+      : undefined
     const selfTopics: ArkmeNavigationCache['selfTopics'] = metadata && (metadata.environment === 'prod' || metadata.environment === 'test')
       && typeof metadata.complete === 'boolean' && typeof metadata.refreshedAtMillis === 'number' && Number.isFinite(metadata.refreshedAtMillis)
       ? { environment: metadata.environment, complete: metadata.complete && (rawSources.send_to_self as unknown[] | undefined)?.length === sources.send_to_self?.length,
-        refreshedAtMillis: metadata.refreshedAtMillis } : undefined
+        refreshedAtMillis: metadata.refreshedAtMillis, ...(privacyEpoch === undefined ? {} : { privacyEpoch }) } : undefined
     return {
-      version: 1,
-      userId,
-      directory: value.directory,
-      ...(typeof value.selectedSourceRef === 'string' && value.selectedSourceRef !== '' && !removedRefs.has(value.selectedSourceRef)
-        ? { selectedSourceRef: value.selectedSourceRef }
-        : {}),
-      sources,
-      ...(selfTopics === undefined ? {} : { selfTopics }),
-      updatedAtMillis: typeof value.updatedAtMillis === 'number' && Number.isFinite(value.updatedAtMillis)
-        ? value.updatedAtMillis
-        : 0,
+      scrubbedLegacy,
+      cache: {
+        version: 1,
+        userId,
+        directory: value.directory,
+        ...(typeof value.selectedSourceRef === 'string' && value.selectedSourceRef !== '' && !removedRefs.has(value.selectedSourceRef)
+          ? { selectedSourceRef: value.selectedSourceRef }
+          : {}),
+        sources,
+        ...(selfTopics === undefined ? {} : { selfTopics }),
+        updatedAtMillis: typeof value.updatedAtMillis === 'number' && Number.isFinite(value.updatedAtMillis)
+          ? value.updatedAtMillis
+          : 0,
+      },
     }
   } catch { return undefined }
 }
@@ -209,7 +238,22 @@ function parseCache(raw: string | null, expectedUserId?: number): ArkmeNavigatio
 export function readNavigationCache(userId: number, storage?: Storage): ArkmeNavigationCache | undefined {
   const target = storageOrUndefined(storage)
   if (target === undefined || !Number.isSafeInteger(userId) || userId <= 0) return undefined
-  try { return parseCache(target.getItem(`${CACHE_KEY_PREFIX}${String(userId)}`), userId) }
+  const key = `${CACHE_KEY_PREFIX}${String(userId)}`
+  try {
+    const raw = target.getItem(key)
+    if (raw === null) return undefined
+    const parsed = parseCacheWithSanitizeFlag(raw, userId)
+    if (parsed === undefined) {
+      // Scrub oversized (>2MB) or unrecoverable legacy cache under this known account so old plaintext cannot linger on disk.
+      try { target.removeItem(key) } catch { /* Optional storage cleanup. */ }
+      return undefined
+    }
+    // Scrub legacy plaintext personal/locked previews in-place on disk as soon as they are read.
+    if (parsed.scrubbedLegacy) {
+      try { target.setItem(key, JSON.stringify(parsed.cache)) } catch { /* Optional storage migration. */ }
+    }
+    return parsed.cache
+  }
   catch { return undefined }
 }
 
@@ -225,12 +269,20 @@ export function readLastNavigationCache(storage?: Storage): ArkmeNavigationCache
 export function writeNavigationCache(cache: ArkmeNavigationCache, storage?: Storage): void {
   const target = storageOrUndefined(storage)
   if (target === undefined) return
-  const sanitized = cache.sources.root?.some(item => item.privacyLocked === true)
+  const needsRootSanitize = cache.sources.root?.some(item => item.privacyLocked === true
+    || ((item.kind === 'send_to_self' || item.kind === 'default_category' || item.kind === 'topic') && item.latestPreview !== undefined)) === true
+  const needsSelfSanitize = cache.sources.send_to_self?.some(item => item.latestPreview !== undefined) === true
+  const sanitized = needsRootSanitize || needsSelfSanitize
     ? {
         ...cache,
         sources: {
           ...cache.sources,
-          root: cache.sources.root.map(item => item.privacyLocked === true ? stripPrivacyLockedChatPreview(item) : item),
+          ...(needsRootSanitize && cache.sources.root !== undefined
+            ? { root: cache.sources.root.map(item => stripPersonalNavigationPreview(item.privacyLocked === true ? stripPrivacyLockedChatPreview(item) : item)) }
+            : {}),
+          ...(needsSelfSanitize && cache.sources.send_to_self !== undefined
+            ? { send_to_self: cache.sources.send_to_self.map(stripPersonalNavigationPreview) }
+            : {}),
         },
       }
     : cache
@@ -238,6 +290,38 @@ export function writeNavigationCache(cache: ArkmeNavigationCache, storage?: Stor
     target.setItem(`${CACHE_KEY_PREFIX}${String(sanitized.userId)}`, JSON.stringify(sanitized))
     target.setItem(POINTER_KEY, String(sanitized.userId))
   } catch { /* Browser storage is an optional acceleration layer. */ }
+}
+
+/** Wipe persisted personal topic caches across all accounts when privacy resets without a specific userId. */
+export function clearAllNavigationSelfTopicCaches(storage?: Storage): void {
+  const target = storageOrUndefined(storage)
+  if (target === undefined) return
+  try {
+    const keys: string[] = []
+    for (let index = 0; index < target.length; index += 1) {
+      const key = target.key(index)
+      if (key?.startsWith(CACHE_KEY_PREFIX) === true) keys.push(key)
+    }
+    for (const key of keys) {
+      const raw = target.getItem(key)
+      if (raw === null) continue
+      const result = parseCacheWithSanitizeFlag(raw)
+      if (result === undefined) {
+        target.removeItem(key)
+        continue
+      }
+      const parsed = result.cache
+      if (parsed.sources.send_to_self === undefined && parsed.selfTopics === undefined) {
+        if (result.scrubbedLegacy) target.setItem(key, JSON.stringify(parsed))
+        continue
+      }
+      const nextSources = { ...parsed.sources }
+      delete nextSources.send_to_self
+      const nextCache: ArkmeNavigationCache = { ...parsed, sources: nextSources, updatedAtMillis: Date.now() }
+      delete nextCache.selfTopics
+      target.setItem(key, JSON.stringify(nextCache))
+    }
+  } catch { /* Ignore unavailable browser storage. */ }
 }
 
 export function clearLastNavigationCache(storage?: Storage): void {

@@ -1577,6 +1577,12 @@ describe('ArkmeService', () => {
       status: 'authenticated',
       environment: 'test',
       userId: 10013,
+      selfPrivacy: {
+        accountScope: 'test:10013',
+        epoch: '0:0:0',
+        fresh: false,
+        unverified: false,
+      },
     })
     expect(profileRequests).toBe(1)
   })
