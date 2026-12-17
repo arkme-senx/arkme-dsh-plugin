@@ -4081,6 +4081,7 @@ export function ArkmeSurface({
     let rebuiltAround = false
     let readingAroundRecovery = false
     let lastReadReplacedGeneration = false
+    let lastUnifiedReadMode: NonNullable<ArkmeTimelineCursor['unified']>['mode'] | undefined
     let rebuiltViewport: import('./conversation-memory-cache.js').ArkmeConversationViewportSnapshot | undefined
     let rebuiltFallbackAnchorId: string | undefined
     let restoredLocalTimeline = false
@@ -4222,6 +4223,9 @@ export function ArkmeSurface({
         const start = new Map((sourceIsChat ? arkmeChatTimelineDelta.getSnapshotForSource(sourceKey).items : [])
           .map(item => [item.itemUid, item]))
         const isCacheOnly = pageCursor?.unified?.cacheOnly === true
+        if (!isCacheOnly) {
+          lastUnifiedReadMode = pageCursor?.unified?.mode ?? (pageCursor === undefined ? 'initial' : undefined)
+        }
         const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false
         let queueEntered = false
         let transportStarted = false
@@ -4309,11 +4313,11 @@ export function ArkmeSurface({
               const reading = conversationCacheRef.current.getViewport(sourceKey)
               return reading?.stickToBottom === false ? reading.anchorId : undefined
             },
-            (events, nextMode) => resolveRestorableViewportForEvents(
+            (events, nextMode, nextWindow) => resolveRestorableViewportForEvents(
               bodyRef.current,
               bodyRef.current !== null ? arkmeConversationViewport(bodyRef.current, 'history') : conversationCacheRef.current.getViewport(sourceKey),
               events,
-              { nextMode },
+              { nextMode, nextWindow, previousEvents: refreshWindow?.unified?.events },
             ).ok)
       } catch (caught) {
         if (caught instanceof ArkmeClientError && caught.body.code === 'chat-timeline-cache-miss'
@@ -4329,12 +4333,13 @@ export function ArkmeSurface({
             () => bodyRef.current !== null
               ? arkmeConversationViewport(bodyRef.current, 'history').anchorId
               : conversationCacheRef.current.getViewport(sourceKey)?.anchorId,
-            (events, nextMode) => resolveRestorableViewportForEvents(
+            (events, nextMode, nextWindow) => resolveRestorableViewportForEvents(
               bodyRef.current,
               bodyRef.current !== null ? arkmeConversationViewport(bodyRef.current, 'history') : conversationCacheRef.current.getViewport(sourceKey),
               events,
-              { nextMode },
+              { nextMode, ...(nextWindow ? { nextWindow } : {}), previousEvents: conversationCacheRef.current.getTimeline(sourceKey)?.unified?.events },
             ).ok,
+            controller.signal,
           )
           page = recovered.page
           rebuiltAround = recovered.rebuiltAround
@@ -4401,11 +4406,12 @@ export function ArkmeSurface({
       }
       const selfAccessChanged = source.kind === 'send_to_self' && (invalidatesTimelineAccess(caught) || caught instanceof ArkmeClientError
         && selfFeedAuthorityChanged(caught.body.code))
-      const missingConversationRead = !readingAroundRecovery
-        && ((cursor?.unified !== undefined && cursor.unified.mode !== 'around')
-          || (cursor === undefined
-            && !(initialSavedViewport !== undefined && conversationViewportAroundCursor(initialSavedViewport) !== undefined)
-            && !(intent === 'newer-refresh' && refreshWindow?.mode === 'around')))
+      const missingConversationRead = lastUnifiedReadMode === 'initial'
+        || (!readingAroundRecovery
+          && ((cursor?.unified !== undefined && cursor.unified.mode !== 'around')
+            || (cursor === undefined
+              && !(initialSavedViewport !== undefined && conversationViewportAroundCursor(initialSavedViewport) !== undefined)
+              && !(intent === 'newer-refresh' && refreshWindow?.mode === 'around'))))
       if (selfAccessChanged || sourceIsChat && invalidatesTimelineAccess(caught, missingConversationRead)) {
         // Abort competing in-flight timeline reads so they cannot repopulate a revoked window.
         for (const [activeDirection, request] of timelineRequestsRef.current) {
@@ -4638,7 +4644,11 @@ export function ArkmeSurface({
         || (!rebuilt && cached?.unified?.windowTokens.length === 0 && (direction === 'refresh' || direction === 'initial' || intent === 'newer-refresh'))
       )
       if (localWindowReplacement && shouldRestoreViewport && intent !== 'return-to-latest') {
-        const resolved = resolveRestorableViewportForEvents(body, restoreViewport, unified.events, { nextMode: mode })
+        const resolved = resolveRestorableViewportForEvents(body, restoreViewport, unified.events, {
+          nextMode: mode,
+          nextWindow: unified,
+          previousEvents: cached?.unified?.events,
+        })
         if (!resolved.ok) {
           if (ownsSyncResetLatest && pendingUnreadSyncResetLatestRef.current === pendingSyncResetLatest) {
             pendingUnreadSyncResetLatestRef.current = undefined

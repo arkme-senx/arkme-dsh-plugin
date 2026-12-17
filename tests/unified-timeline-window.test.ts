@@ -192,10 +192,14 @@ describe('local-only window recovery for non-message anchors and cacheOnly older
     const returned = page(window([events[0]!, events[2]!]))
     const read = vi.fn().mockResolvedValue(returned)
 
-    // Without a visible surviving row in the viewport, dropping message:m-pending must be rejected.
+    // Without a visible surviving row in the viewport, dropping message:m-pending must be rejected
+    // after exhausting the nearby locatable candidates (R1-002).
     await expect(refreshUnifiedTimelineWindow(previous, read, signal(), false, () => 'message:m-pending'))
       .rejects.toThrow('阅读位置已变化，已保留当前窗口')
-    expect(read).toHaveBeenCalledExactlyOnceWith({ unified: { mode: 'around', itemUid: '2', recordOwnerUserId: 2 } })
+    expect(read.mock.calls).toEqual([
+      [{ unified: { mode: 'around', itemUid: '2', recordOwnerUserId: 2 } }],
+      [{ unified: { mode: 'around', itemUid: '1', recordOwnerUserId: 2 } }],
+    ])
 
     // When the viewport proves message:m-2 is visibly mounted in the DOM, admission and restore succeed together.
     const fakeRoot = {
@@ -278,11 +282,32 @@ describe('local-only window recovery for non-message anchors and cacheOnly older
     ])
     expect(result).toBe(returned)
 
-    const allMissing = vi.fn().mockRejectedValue(notFoundError())
-    const err = await refreshUnifiedTimelineWindow(previous, allMissing, signal(), false, () => 'join-10').catch(e => e)
-    expect(err).toBeInstanceOf(Error)
-    expect(err).not.toBeInstanceOf(ArkmeClientError)
-    expect((err as Error).message).toContain('已保留当前阅读位置')
+    // When all around candidates return 2001, verify access via bounded mode='initial' probe:
+    // - Accessible chat (initial succeeds): preserve current window (never commit initial page or throw ArkmeClientError).
+    const accessibleAfterAll2001 = vi.fn(async (cursor: ArkmeTimelineCursor) => {
+      if (cursor.unified?.mode === 'initial') return page(window([messageEvent('99')]))
+      throw notFoundError()
+    })
+    const preservedErr = await refreshUnifiedTimelineWindow(previous, accessibleAfterAll2001, signal(), false, () => 'join-10').catch(e => e)
+    expect(accessibleAfterAll2001.mock.calls).toEqual([
+      [{ unified: { mode: 'around', itemUid: '2', recordOwnerUserId: 2 } }],
+      [{ unified: { mode: 'around', itemUid: '1', recordOwnerUserId: 2 } }],
+      [{ unified: { mode: 'initial' } }],
+    ])
+    expect(preservedErr).toBeInstanceOf(Error)
+    expect(preservedErr).not.toBeInstanceOf(ArkmeClientError)
+    expect((preservedErr as Error).message).toContain('已保留当前阅读位置')
+
+    // - Revoked chat (initial probe also returns 2001): propagate ArkmeClientError so callers clear revoked cache (R1-001).
+    const revokedAll2001 = vi.fn().mockRejectedValue(notFoundError())
+    const revokedErr = await refreshUnifiedTimelineWindow(previous, revokedAll2001, signal(), false, () => 'join-10').catch(e => e)
+    expect(revokedAll2001.mock.calls).toEqual([
+      [{ unified: { mode: 'around', itemUid: '2', recordOwnerUserId: 2 } }],
+      [{ unified: { mode: 'around', itemUid: '1', recordOwnerUserId: 2 } }],
+      [{ unified: { mode: 'initial' } }],
+    ])
+    expect(revokedErr).toBeInstanceOf(ArkmeClientError)
+    expect((revokedErr as ArkmeClientError).body.code).toBe('arkme-code-2001')
   })
 
   it('rejects fallback confirmation when itemUid collides with a different owner and rejects unknown anchor drift', async () => {
@@ -376,10 +401,21 @@ describe('local-only window recovery for non-message anchors and cacheOnly older
     ])
     expect(fallbackRecovered).toEqual({ page: remoteAround, rebuiltAround: true })
 
-    const allMissing = vi.fn().mockRejectedValue(missingError)
-    await expect(recoverLocalOnlyOlderWindow(current, allMissing, err => err === missingError, () => 'message:m-10'))
+    // R1-001: when all 3 around candidates return 2001, verify access via bounded mode='initial' probe:
+    // - Accessible chat: preserves current window without jumping to initial.
+    const allMissingAccessible = vi.fn(async (cursor: ArkmeTimelineCursor) => {
+      if (cursor.unified?.mode === 'initial') return page(window([messageEvent('99')]))
+      throw missingError
+    })
+    await expect(recoverLocalOnlyOlderWindow(current, allMissingAccessible, err => err === missingError, () => 'message:m-10'))
       .rejects.toThrow('已保留当前阅读位置，暂时无法加载更早消息，请重试')
-    expect(allMissing).toHaveBeenCalledTimes(3)
+    expect(allMissingAccessible.mock.calls.map(([c]) => c.unified?.mode)).toEqual(['around', 'around', 'around', 'initial'])
+
+    // - Revoked chat: initial probe returns 2001 -> propagates ArkmeClientError so caller revokes cache.
+    const allMissingRevoked = vi.fn().mockRejectedValue(missingError)
+    await expect(recoverLocalOnlyOlderWindow(current, allMissingRevoked, err => err === missingError, () => 'message:m-10'))
+      .rejects.toBe(missingError)
+    expect(allMissingRevoked.mock.calls.map(([c]) => c.unified?.mode)).toEqual(['around', 'around', 'around', 'initial'])
 
     let readingAnchor: string | undefined = 'message:m-10'
     const readMoved = vi.fn(async () => {
@@ -518,5 +554,138 @@ describe('local-only window recovery for non-message anchors and cacheOnly older
       () => 'community-welcome:999',
       (events, nextMode) => resolveRestorableViewportForEvents(welcomeOnlyRoot, welcomeCaptured, events, { nextMode }).ok,
     )).resolves.toBe(aroundWithNewer)
+  })
+
+  it('keeps trying remaining candidates within the 3-attempt bound when an earlier successful around page misses the visible viewport (R1-002)', async () => {
+    // Older recovery: candidate 1 (msg 1) covers only 1..20, missing visible msg 21; candidate 2 (msg 2) covers 2..21 + olderCursor.
+    const sliceEvents = [messageEvent('1'), messageEvent('2'), messageEvent('21')]
+    const currentLocal = { ...window(sliceEvents), windowTokens: [] }
+    const page1 = page({ ...window([messageEvent('1'), messageEvent('2')]), olderHasMore: true, olderCursor: 'older-from-1' })
+    const page2 = page({ ...window([messageEvent('2'), messageEvent('21')]), olderHasMore: true, olderCursor: 'older-from-2' })
+    const readOlder = vi.fn()
+      .mockResolvedValueOnce(page1)
+      .mockResolvedValueOnce(page2)
+
+    const olderRecovered = await recoverLocalOnlyOlderWindow(
+      currentLocal,
+      readOlder,
+      err => err instanceof ArkmeClientError && err.body.code === 'arkme-code-2001',
+      () => 'message:m-21',
+    )
+    expect(readOlder.mock.calls).toEqual([
+      [{ unified: { mode: 'around', itemUid: '1', recordOwnerUserId: 2 } }],
+      [{ unified: { mode: 'around', itemUid: '2', recordOwnerUserId: 2 } }],
+    ])
+    expect(olderRecovered).toEqual({ page: page2, rebuiltAround: true })
+
+    // Normal refresh (!followTail, windowTokens=[]): candidate 1 succeeds without visible row; candidate 2 preserves it.
+    const refreshEvents: ArkmeUnifiedTimelineEvent[] = [messageEvent('1'), joinEvent('join-10'), messageEvent('2')]
+    const localRefresh = { ...window(refreshEvents), windowTokens: [] }
+    const missViewportPage = page(window([messageEvent('99')]))
+    const hitViewportPage = page(window([messageEvent('1'), joinEvent('join-10')]))
+    const readRefresh = vi.fn()
+      .mockResolvedValueOnce(missViewportPage)
+      .mockResolvedValueOnce(hitViewportPage)
+
+    const refreshed = await refreshUnifiedTimelineWindow(localRefresh, readRefresh, signal(), false, () => 'join-10')
+    expect(readRefresh.mock.calls).toEqual([
+      [{ unified: { mode: 'around', itemUid: '2', recordOwnerUserId: 2 } }],
+      [{ unified: { mode: 'around', itemUid: '1', recordOwnerUserId: 2 } }],
+    ])
+    expect(refreshed).toBe(hitViewportPage)
+
+    // Stops trying further candidates immediately if the reader leaves the local slice mid-flight.
+    let dynamicAnchor = 'message:m-21'
+    const readDrift = vi.fn(async () => {
+      dynamicAnchor = 'message:m-outside-slice'
+      return page1
+    })
+    await expect(recoverLocalOnlyOlderWindow(
+      currentLocal,
+      readDrift,
+      () => false,
+      () => dynamicAnchor,
+    )).rejects.toThrow('阅读位置已变化，已保留当前窗口')
+    expect(readDrift).toHaveBeenCalledTimes(1)
+  })
+
+  it('preserves active world_public anchor on transient source gap and allows surviving neighbor replacement only when source is authoritative (R1-003)', async () => {
+    const worldCard: ArkmeUnifiedTimelineEvent = {
+      eventId: 'world-card-1',
+      kind: 'world-public',
+      source: 'world_public',
+      contentStatus: 'available',
+      orderTie: '1',
+      occurredAtMillis: 1,
+      item: { itemUid: 'world-1', textContent: '世界公开卡片' } as never,
+    }
+    const neighborMsg = messageEvent('2')
+    const previousEvents: ArkmeUnifiedTimelineEvent[] = [worldCard, neighborMsg]
+    const viewport = { scrollTop: 320, stickToBottom: false, anchorId: 'world-card-1', anchorOffset: 0 }
+    const fakeRoot = {
+      getBoundingClientRect: () => ({ top: 100, bottom: 500 }),
+      querySelectorAll: () => [
+        { dataset: { arkmeConversationRow: 'world-card-1' }, getBoundingClientRect: () => ({ top: 100, bottom: 160 }) },
+        { dataset: { arkmeConversationRow: 'message:m-2' }, getBoundingClientRect: () => ({ top: 172, bottom: 232 }) },
+      ] as never,
+    }
+
+    const gapWindow = {
+      ...window([neighborMsg]),
+      complete: false,
+      sources: [
+        { source: 'messages' as const, status: 'ready' as const, itemCount: 1 },
+        { source: 'world_public' as const, status: 'gap' as const, itemCount: 0 },
+      ],
+    }
+    const authoritativeWindow = {
+      ...window([neighborMsg]),
+      complete: true,
+      sources: [
+        { source: 'messages' as const, status: 'ready' as const, itemCount: 1 },
+        { source: 'world_public' as const, status: 'not_applicable' as const, itemCount: 0 },
+      ],
+    }
+
+    // 1. Direct gate rejects replacement when world_public is in gap, accepts with exact neighbor pixel offset once not_applicable.
+    expect(resolveRestorableViewportForEvents(fakeRoot, viewport, gapWindow.events, {
+      nextMode: 'around', nextWindow: gapWindow, previousEvents,
+    })).toEqual({ ok: false })
+    expect(resolveRestorableViewportForEvents(fakeRoot, viewport, authoritativeWindow.events, {
+      nextMode: 'around', nextWindow: authoritativeWindow, previousEvents,
+    })).toEqual({
+      ok: true,
+      viewport: {
+        scrollTop: 320,
+        stickToBottom: false,
+        anchorId: 'message:m-2',
+        anchorOffset: 72,
+      },
+    })
+
+    // 2. Refresh on pure-local slice rejects gap page and succeeds once world_public is authoritative.
+    const localWorldWindow = { ...window(previousEvents), windowTokens: [] }
+    await expect(refreshUnifiedTimelineWindow(
+      localWorldWindow,
+      vi.fn().mockResolvedValue(page(gapWindow)),
+      signal(),
+      false,
+      () => 'world-card-1',
+      (events, nextMode, nextWindow) => resolveRestorableViewportForEvents(fakeRoot, viewport, events, {
+        nextMode, nextWindow, previousEvents,
+      }).ok,
+    )).rejects.toThrow('阅读位置已变化，已保留当前窗口')
+
+    const authoritativePage = page(authoritativeWindow)
+    await expect(refreshUnifiedTimelineWindow(
+      localWorldWindow,
+      vi.fn().mockResolvedValue(authoritativePage),
+      signal(),
+      false,
+      () => 'world-card-1',
+      (events, nextMode, nextWindow) => resolveRestorableViewportForEvents(fakeRoot, viewport, events, {
+        nextMode, nextWindow, previousEvents,
+      }).ok,
+    )).resolves.toBe(authoritativePage)
   })
 })

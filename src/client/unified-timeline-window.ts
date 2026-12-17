@@ -149,17 +149,65 @@ function collectAroundCandidates(
  * exact pixel offset; otherwise returns `{ ok: false }` so callers keep the
  * current window instead of falling back to a stale scrollTop.
  */
+export type UnifiedTimelineWindowSourceState = Pick<ArkmeUnifiedTimelineWindow, 'sources' | 'complete'>
+
+export type CanRestoreViewportCallback = (
+  events: readonly ArkmeUnifiedTimelineEvent[],
+  nextMode: 'latest' | 'around',
+  nextWindow?: UnifiedTimelineWindowSourceState,
+) => boolean
+
+const ACCESS_INVALIDATING_PROBE_CODES = new Set([
+  'arkme-code-2001', 'arkme-code-1004', 'auth-http-401', 'auth-http-403',
+  'login-required', 'login-expired', 'source-ref-invalid', 'read-account-changed',
+  'chat-timeline-source-invalid', 'team-source-access-changed', 'team-account-changed',
+])
+
+function isTimelineAccessProbeError(error: unknown): boolean {
+  return error instanceof ArkmeClientError && ACCESS_INVALIDATING_PROBE_CODES.has(error.body.code)
+}
+
+function isTimelineSourceAuthoritative(
+  window: UnifiedTimelineWindowSourceState | undefined,
+  source: ArkmeUnifiedTimelineEvent['source'] | undefined,
+): boolean {
+  if (window === undefined) return true
+  if (source === undefined) return window.complete
+  const status = window.sources.find(entry => entry.source === source)
+  return status !== undefined ? status.status !== 'gap' : window.complete
+}
+
+async function probeConversationAccessAfterAmbiguous2001(
+  readInitial: () => Promise<ArkmeTimelinePage>,
+  signal?: AbortSignal,
+): Promise<void> {
+  try {
+    await readInitial()
+  } catch (probeError) {
+    signal?.throwIfAborted()
+    if (isTimelineAccessProbeError(probeError)) throw probeError
+  }
+}
+
 export function resolveRestorableViewportForEvents(
   root: Pick<HTMLDivElement, 'getBoundingClientRect' | 'querySelectorAll'> | null,
   viewport: ArkmeConversationViewportSnapshot | undefined,
   nextEvents: readonly ArkmeUnifiedTimelineEvent[],
-  options?: { readonly nextMode?: 'latest' | 'around' },
+  options?: {
+    readonly nextMode?: 'latest' | 'around'
+    readonly nextWindow?: UnifiedTimelineWindowSourceState | undefined
+    readonly previousEvents?: readonly ArkmeUnifiedTimelineEvent[] | undefined
+  },
 ): ResolvedViewportRestore {
   if (!viewport || viewport.stickToBottom) return { ok: true, viewport }
   if (!viewport.anchorId) return { ok: false }
   const renderable = nextEvents.filter(isRenderableTimelineEvent)
   if (renderable.some(event => matchesUnifiedTimelineAnchor(event, viewport.anchorId!))) {
     return { ok: true, viewport }
+  }
+  const originalEvent = options?.previousEvents?.find(event => matchesUnifiedTimelineAnchor(event, viewport.anchorId!))
+  if (originalEvent !== undefined && !isTimelineSourceAuthoritative(options?.nextWindow, originalEvent.source)) {
+    return { ok: false }
   }
   // community-welcome is only rendered when timelineMode !== 'around'.
   // When transitioning to 'around' (or unknown mode), fall through to DOM visible row matching.
@@ -193,21 +241,28 @@ function inferredOlderRecoveryMode(unified: ArkmeUnifiedTimelineWindow | undefin
 }
 
 function readingAnchorRestorable(
-  returnedEvents: readonly ArkmeUnifiedTimelineEvent[],
+  returnedWindow: ArkmeUnifiedTimelineWindow | undefined,
   currentAnchor: string,
   requestedAnchor: string | undefined,
   usedCandidate: AroundCandidate | undefined,
   nextMode: 'latest' | 'around',
-  canRestoreViewport?: (events: readonly ArkmeUnifiedTimelineEvent[], nextMode: 'latest' | 'around') => boolean,
+  canRestoreViewport?: CanRestoreViewportCallback,
+  previousEvents?: readonly ArkmeUnifiedTimelineEvent[],
 ): boolean {
+  const returnedEvents = returnedWindow?.events ?? []
   const renderable = returnedEvents.filter(isRenderableTimelineEvent)
   if (renderable.some(event => matchesUnifiedTimelineAnchor(event, currentAnchor))) return true
+  const originalEvent = previousEvents?.find(event => matchesUnifiedTimelineAnchor(event, currentAnchor))
+  if (originalEvent !== undefined && returnedWindow !== undefined
+    && !isTimelineSourceAuthoritative(returnedWindow, originalEvent.source)) {
+    return false
+  }
   if (nextMode === 'latest' && currentAnchor === requestedAnchor && currentAnchor.startsWith('community-welcome:')
     && usedCandidate !== undefined && !usedCandidate.exact && usedCandidate.message !== undefined
     && renderable.some(event => matchesLocatableMessage(event, usedCandidate.message!))) {
     return true
   }
-  return canRestoreViewport ? canRestoreViewport(renderable, nextMode) : false
+  return canRestoreViewport ? canRestoreViewport(renderable, nextMode, returnedWindow) : false
 }
 
 /** Build ordered remote around cursors from the oldest locatable events when a local-only older page misses cache. */
@@ -250,41 +305,66 @@ export async function recoverLocalOnlyOlderWindow(
   readCloud: (cursor: ArkmeTimelineCursor) => Promise<ArkmeTimelinePage>,
   isMissingAnchorError: (error: unknown) => boolean,
   readingAnchor?: () => string | undefined,
-  canRestoreViewport?: (events: readonly ArkmeUnifiedTimelineEvent[], nextMode: 'latest' | 'around') => boolean,
+  canRestoreViewport?: CanRestoreViewportCallback,
+  signal?: AbortSignal,
 ): Promise<{ page: ArkmeTimelinePage; rebuiltAround: boolean }> {
+  signal?.throwIfAborted()
   const candidates = localOnlyOlderRecoveryCursors(currentWindow, MAX_AROUND_RECOVERY_ATTEMPTS)
   if (candidates.length === 0) {
     throw new Error('已保留当前阅读位置，暂时无法加载更早消息，请重试')
   }
-  let page: ArkmeTimelinePage | undefined
+  const initialAnchor = readingAnchor?.()
+  let sawMissingAnchorError = false
+  let sawAccessibleResponse = false
+  let sawUnrestorablePage = false
   for (const candidate of candidates) {
+    signal?.throwIfAborted()
+    let candidatePage: ArkmeTimelinePage
     try {
-      page = await readCloud(candidate)
-      break
+      candidatePage = await readCloud(candidate)
     } catch (error) {
+      signal?.throwIfAborted()
       if (!isMissingAnchorError(error)) throw error
+      sawMissingAnchorError = true
+      continue
     }
-  }
-  if (!page) {
-    throw new Error('已保留当前阅读位置，暂时无法加载更早消息，请重试')
-  }
-  if (readingAnchor && currentWindow?.events.length) {
+    signal?.throwIfAborted()
+    sawAccessibleResponse = true
+    if (!readingAnchor || !currentWindow?.events.length) {
+      return { page: candidatePage, rebuiltAround: true }
+    }
     const currentAnchor = readingAnchor()
-    const returnedEvents = page.unified?.events ?? []
-    const nextMode = inferredOlderRecoveryMode(page.unified)
+    const nextMode = inferredOlderRecoveryMode(candidatePage.unified)
     const preserved = currentAnchor !== undefined && readingAnchorRestorable(
-      returnedEvents,
+      candidatePage.unified,
       currentAnchor,
       currentAnchor,
       undefined,
       nextMode,
       canRestoreViewport,
+      currentWindow.events,
     )
-    if (!preserved) {
-      throw new Error('阅读位置已变化，已保留当前窗口')
+    if (preserved) {
+      return { page: candidatePage, rebuiltAround: true }
+    }
+    sawUnrestorablePage = true
+    // Stop trying further anchors if the reader has already moved outside the recovered slice.
+    if (currentAnchor === undefined || (currentAnchor !== initialAnchor
+      && !currentAnchor.startsWith('community-welcome:')
+      && !currentWindow.events.some(event => matchesUnifiedTimelineAnchor(event, currentAnchor)))) {
+      break
     }
   }
-  return { page, rebuiltAround: true }
+  if (sawUnrestorablePage) {
+    throw new Error('阅读位置已变化，已保留当前窗口')
+  }
+  if (sawMissingAnchorError && !sawAccessibleResponse) {
+    await probeConversationAccessAfterAmbiguous2001(
+      () => readCloud({ unified: { mode: 'initial' } }),
+      signal,
+    )
+  }
+  throw new Error('已保留当前阅读位置，暂时无法加载更早消息，请重试')
 }
 
 /** Host owns pagination and the durable commit; Browser only applies the completed projection. */
@@ -305,7 +385,7 @@ export async function refreshUnifiedTimelineWindow(
   signal: AbortSignal,
   followTail: boolean,
   readingAnchor?: () => string | undefined,
-  canRestoreViewport?: (events: readonly ArkmeUnifiedTimelineEvent[], nextMode: 'latest' | 'around') => boolean,
+  canRestoreViewport?: CanRestoreViewportCallback,
   targetMode: 'latest' | 'around' = 'latest',
 ): Promise<ArkmeTimelinePage> {
   signal.throwIfAborted()
@@ -314,32 +394,52 @@ export async function refreshUnifiedTimelineWindow(
     const requestedAnchor = readingAnchor?.()
     const { candidates } = collectAroundCandidates(previous.events, requestedAnchor)
     if (!followTail && candidates.length === 0) throw new Error('已保留当前阅读位置，暂时无法恢复线上窗口')
-    let page: ArkmeTimelinePage | undefined
-    let usedCandidate: AroundCandidate | undefined
     if (followTail) {
-      page = await read({ unified: { mode: 'initial' } })
-    } else {
-      for (const candidate of candidates) {
-        try {
-          page = await read({ unified: candidate.query })
-          usedCandidate = candidate
-          break
-        } catch (error) {
-          signal.throwIfAborted()
-          if (!isAroundAnchorNotFoundError(error)) throw error
-        }
-      }
-      if (!page) throw new Error('已保留当前阅读位置，暂时无法恢复线上窗口')
-    }
-    signal.throwIfAborted()
-    const currentAnchor = readingAnchor?.()
-    if (currentAnchor) {
-      const returnedEvents = page.unified?.events ?? []
-      if (!readingAnchorRestorable(returnedEvents, currentAnchor, requestedAnchor, usedCandidate, targetMode, canRestoreViewport)) {
+      const page = await read({ unified: { mode: 'initial' } })
+      signal.throwIfAborted()
+      const currentAnchor = readingAnchor?.()
+      if (currentAnchor && !readingAnchorRestorable(page.unified, currentAnchor, requestedAnchor, undefined, targetMode, canRestoreViewport, previous.events)) {
         throw new Error('阅读位置已变化，已保留当前窗口')
       }
+      return page
     }
-    return page
+    let sawMissingAnchorError = false
+    let sawAccessibleResponse = false
+    let sawUnrestorablePage = false
+    for (const candidate of candidates) {
+      signal.throwIfAborted()
+      let candidatePage: ArkmeTimelinePage
+      try {
+        candidatePage = await read({ unified: candidate.query })
+      } catch (error) {
+        signal.throwIfAborted()
+        if (!isAroundAnchorNotFoundError(error)) throw error
+        sawMissingAnchorError = true
+        continue
+      }
+      signal.throwIfAborted()
+      sawAccessibleResponse = true
+      const currentAnchor = readingAnchor?.()
+      if (!currentAnchor || readingAnchorRestorable(candidatePage.unified, currentAnchor, requestedAnchor, candidate, targetMode, canRestoreViewport, previous.events)) {
+        return candidatePage
+      }
+      sawUnrestorablePage = true
+      if (currentAnchor !== requestedAnchor
+        && !currentAnchor.startsWith('community-welcome:')
+        && !previous.events.some(event => matchesUnifiedTimelineAnchor(event, currentAnchor))) {
+        break
+      }
+    }
+    if (sawUnrestorablePage) {
+      throw new Error('阅读位置已变化，已保留当前窗口')
+    }
+    if (sawMissingAnchorError && !sawAccessibleResponse) {
+      await probeConversationAccessAfterAmbiguous2001(
+        () => read({ unified: { mode: 'initial' } }),
+        signal,
+      )
+    }
+    throw new Error('已保留当前阅读位置，暂时无法恢复线上窗口')
   }
   if (previous.windowTokens.length > MAX_ACTIVE_TIMELINE_TOKENS) throw new UnifiedTimelineWindowLimitError()
   const page = await read({ unified: { mode: 'refresh', windowTokens: previous.windowTokens, reconcile: true,
