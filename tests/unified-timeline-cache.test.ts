@@ -352,11 +352,22 @@ it('retires only the targeted window generation, rejects late writes for it, and
     expect(store.read('s', 'req-gen2')?.unified?.events).toMatchObject([{ text: 'gen2' }])
     expect(store.write('s', 'req-gen1-late', page('gen1-late'), { ticket: store.reserve(), generation: 'gen1' })).toBe(false)
 
-    // Reopen and verify retired generation survives restart while gen2 stays readable.
+    // Reopen and verify retired generation survives restart while gen2 stays readable with windowGeneration metadata.
     store.close(); store = new UnifiedTimelineCache(dir)
     expect(store.read('s', 'req-gen1')).toBeUndefined()
-    expect(store.read('s', 'req-gen2')?.unified?.events).toMatchObject([{ text: 'gen2' }])
+    const gen2Read = store.read('s', 'req-gen2')
+    expect(gen2Read?.unified?.events).toMatchObject([{ text: 'gen2' }])
+    expect(gen2Read?.cache?.windowGeneration).toBe('gen2')
     expect(store.write('s', 'req-gen1-after-restart', page('gen1-late-2'), { ticket: store.reserve(), generation: 'gen1' })).toBe(false)
+
+    // Direct `DELETE FROM pages` (e.g. dual-track sync) triggers automatic `page_generations` cleanup (R12-005).
+    expect(store.write('s-direct', 'req-direct', page('direct'), { latest: true, generation: 'gen-direct' })).toBe(true)
+    const dbDirect = new DatabaseSync(join(dir, TIMELINE_CACHE_FILE))
+    try {
+      expect(dbDirect.prepare('SELECT COUNT(*) AS n FROM page_generations WHERE scope=?').get('s-direct')?.n).toBe(1)
+      dbDirect.prepare('DELETE FROM pages WHERE scope=?').run('s-direct')
+      expect(dbDirect.prepare('SELECT COUNT(*) AS n FROM page_generations WHERE scope=?').get('s-direct')?.n).toBe(0)
+    } finally { dbDirect.close() }
 
     // denyScope removes all pages, page_generations, and retired_generations cleanly using v3.0.123-compatible tables.
     expect(store.denyScope('s', store.reserve(), { account: 'test:1', sourceKey: 'k' })).toBe(true)

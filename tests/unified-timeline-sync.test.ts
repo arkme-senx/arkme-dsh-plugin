@@ -868,8 +868,12 @@ it('retires stale SQLite projection pages and filtered world_public cards on cha
     expect(reopened.read(scope, '', undefined, true)).toBeUndefined()
     const aroundCached = reopened.read(scope, '', recovered.unified!.events[0]!.eventId)
     expect(aroundCached?.unified?.events.some(e => e.kind === 'world-public')).toBe(false)
-    expect(aroundCached?.unified?.newerCursor).toBe(recovered.unified!.newerCursor)
+    expect(aroundCached?.unified?.newerCursor).toBeDefined()
+    expect(aroundCached?.cache?.windowGeneration).toBeDefined()
   } finally { reopened.close() }
+  const hydratedAround = await owner.read('ref', { mode: 'around', itemUid: '1', recordOwnerUserId: 2, cacheOnly: true, anchorId: recovered.unified!.events[0]!.eventId })
+  expect(hydratedAround.unified?.newerCursor).toBe(recovered.unified!.newerCursor)
+  expect(hydratedAround.cache?.windowGeneration).toBeUndefined()
 })
 
 it('preserves a freshly committed around window when a late stale-cursor chat_timeline_window_invalid arrives after rebuild (R3-002)', async () => {
@@ -916,9 +920,11 @@ it('preserves a freshly committed around window when a late stale-cursor chat_ti
   const reopened = new UnifiedTimelineCache(directory)
   try {
     const cachedFresh = reopened.read(scope, '', freshAnchor)
-    expect(cachedFresh?.unified?.newerCursor).toBe(freshCursor)
+    expect(cachedFresh?.unified?.newerCursor).toBeDefined()
     expect(cachedFresh?.cache?.stale).toBe(false)
   } finally { reopened.close() }
+  const hydratedFresh = await owner.read('ref', { mode: 'around', itemUid: '1', recordOwnerUserId: 2, cacheOnly: true, anchorId: freshAnchor })
+  expect(hydratedFresh.unified?.newerCursor).toBe(freshCursor)
 
   // A subsequent genuine invalidation against the NEW generation's cursor DOES retire the gen2 window.
   post.mockRejectedValueOnce(windowInvalid())
@@ -955,9 +961,11 @@ it('preserves a higher-ticket around window when an older page still exists with
   try {
     expect(reopened.read(scope, '', undefined, true)).toBeUndefined()
     const preserved = reopened.read(scope, '', gen2Anchor)
-    expect(preserved?.unified?.newerCursor).toBe(gen2.unified!.newerCursor)
+    expect(preserved?.unified?.newerCursor).toBeDefined()
     expect(preserved?.cache?.stale).toBe(false)
   } finally { reopened.close() }
+  const hydratedGen2 = await owner.read('ref', { mode: 'around', itemUid: '1', recordOwnerUserId: 2, cacheOnly: true, anchorId: gen2Anchor })
+  expect(hydratedGen2.unified?.newerCursor).toBe(gen2.unified!.newerCursor)
 
   // 2. Ordinary invalidate() advances scopes.fence; a subsequent window_retirement with empty hints must NOT become a no-op!
   const scope2 = JSON.stringify(['test', 1, 'chat-ordinary-inv'])
@@ -1039,9 +1047,11 @@ it('rejects a late succeeding old-generation continuation and preserves a newer 
     expect(reopenedAfterGen1.read(scope, '', undefined, true)).toBeUndefined()
     expect(reopenedAfterGen1.read(scope, '', gen1Early.unified!.events[0]!.eventId)).toBeUndefined()
     const preservedGen2 = reopenedAfterGen1.read(scope, '', gen2Anchor)
-    expect(preservedGen2?.unified?.newerCursor).toBe(gen2Cursor)
+    expect(preservedGen2?.unified?.newerCursor).toBeDefined()
     expect(preservedGen2?.cache?.stale).toBe(false)
   } finally { reopenedAfterGen1.close() }
+  const hydratedAfterGen1 = await owner.read('ref', { mode: 'around', itemUid: '1', recordOwnerUserId: 2, cacheOnly: true, anchorId: gen2Anchor })
+  expect(hydratedAfterGen1.unified?.newerCursor).toBe(gen2Cursor)
 
   // 4. A gen2 continuation commits cleanly, and a later genuine 2002 on gen2 retires ALL gen2 pages!
   post.mockResolvedValueOnce(response('gen2-cont', {
@@ -1061,4 +1071,60 @@ it('rejects a late succeeding old-generation continuation and preserves a newer 
     expect(reopenedAfterGen2.read(scope, '', gen2Anchor)).toBeUndefined()
     expect(reopenedAfterGen2.read(scope, '', gen2Cont.unified!.events[0]!.eventId)).toBeUndefined()
   } finally { reopenedAfterGen2.close() }
+})
+
+it('persists v3.0.123-compatible 3-tuple tokens in SQLite while re-attaching generation on Host cacheOnly reads (R12-004)', async () => {
+  const { directory, owner, post } = setup()
+  const scope = JSON.stringify(['test', 1, 'chat'])
+  const codec = new TimelineTokenCodec('secret', scope)
+  post.mockResolvedValueOnce(response('around-v123-compat', {
+    timeline_items: [{ event_id: 'event-around-v123', kind: 'wechat_import', source: 'wechat_import', occurred_at: 300, order_tie: 'event-around-v123', content_status: 'available', payload: { text_content: 'around-v123-compat' } }],
+    older_has_more: true,
+    older_cursor: 'raw-older-cursor',
+    newer_has_more: true,
+    newer_cursor: 'raw-newer-cursor',
+    has_more: true,
+    next_cursor: 'raw-older-cursor',
+    window_token: 'raw-win-token',
+  }))
+  const around = await owner.read('ref', { mode: 'around', itemUid: '1', recordOwnerUserId: 2 })
+  const anchorId = around.unified!.events[0]!.eventId
+  expect(around.cache?.windowGeneration).toBeUndefined()
+
+  // 1. Inspect SQLite directly (simulating v3.0.123 rollback): EVERY stored token MUST be a strict 3-tuple `['wire', 3, raw]`!
+  const reopened = new UnifiedTimelineCache(directory)
+  try {
+    const stored = reopened.read(scope, '', anchorId)
+    expect(stored).toBeDefined()
+    expect(JSON.parse(codec.open(stored!.unified!.windowTokens[0]!, 'window'))).toEqual(['wire', 3, 'raw-win-token'])
+    expect(JSON.parse(codec.open(stored!.unified!.olderCursor!, 'older'))).toEqual(['wire', 3, 'raw-older-cursor'])
+    expect(JSON.parse(codec.open(stored!.unified!.newerCursor!, 'newer'))).toEqual(['wire', 3, 'raw-newer-cursor'])
+    expect(JSON.parse(codec.open(stored!.unified!.nextCursor!, 'older'))).toEqual(['wire', 3, 'raw-older-cursor'])
+    expect(JSON.parse(codec.open(stored!.unified!.events[0]!.windowToken!, 'window'))).toEqual(['wire', 3, 'raw-win-token'])
+    expect(stored!.cache?.windowGeneration).toBeTruthy()
+  } finally { reopened.close() }
+
+  // 2. New Host `cacheOnly` read re-attaches the 4-tuple generation cleanly and never exposes `windowGeneration` to callers!
+  const cached = await owner.read('ref', { mode: 'around', itemUid: '1', recordOwnerUserId: 2, cacheOnly: true, anchorId })
+  expect(cached.cache?.windowGeneration).toBeUndefined()
+  expect(cached.unified!.windowTokens[0]).toBe(around.unified!.windowTokens[0])
+  expect(cached.unified!.olderCursor).toBe(around.unified!.olderCursor)
+  expect(cached.unified!.newerCursor).toBe(around.unified!.newerCursor)
+  expect(cached.unified!.nextCursor).toBe(around.unified!.nextCursor)
+  expect(cached.nextCursor?.unified?.cursor).toBe(around.unified!.nextCursor)
+  expect(cached.unified!.events[0]!.windowToken).toBe(around.unified!.windowTokens[0])
+
+  // 3. Reconcile refresh using 4-tuple windowTokens from Client still normalizes refreshTokens to match 3-tuple entries.token in SQLite!
+  post.mockResolvedValueOnce(response('reconciled-after-around', {
+    timeline_items: [{ event_id: 'event-around-v123', kind: 'wechat_import', source: 'wechat_import', occurred_at: 300, order_tie: 'event-around-v123', content_status: 'available', payload: { text_content: 'reconciled-after-around' } }],
+    older_has_more: true,
+    older_cursor: 'raw-older-cursor',
+    newer_has_more: false,
+    has_more: true,
+    next_cursor: 'raw-older-cursor',
+    window_token: 'raw-win-token',
+  }))
+  const reconciled = await owner.read('ref', { mode: 'refresh', reconcile: true, windowTokens: cached.unified!.windowTokens })
+  expect(reconciled.cache?.persistence).toBe('committed')
+  expect(reconciled.unified!.windowTokens[0]).toBe(cached.unified!.windowTokens[0])
 })

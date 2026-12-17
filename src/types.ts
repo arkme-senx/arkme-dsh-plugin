@@ -3111,7 +3111,7 @@ export interface ArkmeMessageCopyLinkResolveResult {
 
 export interface ArkmeTimelinePage {
   /** Cache state is independent of source completeness and never a server sync/ack cursor. */
-  cache?: { origin: 'local' | 'network'; persistence: 'committed' | 'unavailable' | 'deferred'; revision?: number; stale: boolean; memberProfilesPending?: boolean }
+  cache?: { origin: 'local' | 'network'; persistence: 'committed' | 'unavailable' | 'deferred'; revision?: number; stale: boolean; memberProfilesPending?: boolean; /** @internal */ windowGeneration?: string }
   unified?: import('./unified-chat-timeline.js').ArkmeUnifiedTimelineWindow
   source: ArkmeSourceItem
   items: ArkmeTimelineItem[]

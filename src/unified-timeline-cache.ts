@@ -68,7 +68,8 @@ export class UnifiedTimelineCache {
       CREATE TRIGGER IF NOT EXISTS content_changed AFTER UPDATE OF payload ON contents WHEN NEW.payload<>OLD.payload BEGIN UPDATE cache_stats SET bytes=bytes+length(CAST(NEW.payload AS BLOB))-length(CAST(OLD.payload AS BLOB)) WHERE id=1; END;
       CREATE TRIGGER IF NOT EXISTS content_removed AFTER DELETE ON contents BEGIN UPDATE cache_stats SET bytes=bytes-length(CAST(OLD.payload AS BLOB)) WHERE id=1; END;
       CREATE TRIGGER IF NOT EXISTS page_added AFTER INSERT ON pages BEGIN UPDATE cache_stats SET bytes=bytes+length(CAST(NEW.metadata AS BLOB)) WHERE id=1; END;
-      CREATE TRIGGER IF NOT EXISTS page_removed AFTER DELETE ON pages BEGIN UPDATE cache_stats SET bytes=bytes-length(CAST(OLD.metadata AS BLOB)) WHERE id=1; END;`)
+      CREATE TRIGGER IF NOT EXISTS page_removed AFTER DELETE ON pages BEGIN UPDATE cache_stats SET bytes=bytes-length(CAST(OLD.metadata AS BLOB)) WHERE id=1; END;
+      CREATE TRIGGER IF NOT EXISTS page_generation_removed AFTER DELETE ON pages BEGIN DELETE FROM page_generations WHERE scope=OLD.scope AND request=OLD.request; END;`)
     this.messageSync = new ChatMessageSyncStore(this.db, () => this.reserve(), () => this.enforceSyncBudget())
     // Older caches can already be at the file cap. Reclaim their least-recent
     // windows before the first write; no VACUUM or loss of authority fences.
@@ -150,7 +151,15 @@ export class UnifiedTimelineCache {
     page.items = page.unified.events.flatMap(event => event.kind === 'message' ? [event.item] : [])
     const fence = Number(this.prepare('SELECT fence FROM scopes WHERE scope=?').get(scope)?.fence ?? 0)
     const refreshTicket = Number(this.prepare('SELECT ticket FROM refresh_hints WHERE scope=?').get(scope)?.ticket ?? 0)
-    page.cache = { origin: 'local', persistence: 'committed', revision: row.ticket, stale: pendingSources.size > 0 || Math.max(fence, refreshTicket) > row.ticket }
+    const generationRow = this.prepare('SELECT generation FROM page_generations WHERE scope=? AND request=?').get(scope, row.request)
+    const windowGeneration = typeof generationRow?.generation === 'string' && generationRow.generation ? generationRow.generation : undefined
+    page.cache = {
+      origin: 'local',
+      persistence: 'committed',
+      revision: row.ticket,
+      stale: pendingSources.size > 0 || Math.max(fence, refreshTicket) > row.ticket,
+      ...(windowGeneration ? { windowGeneration } : {}),
+    }
     this.prepare('UPDATE pages SET touched=? WHERE scope=? AND request=?').run(this.reserve(), scope, row.request)
     return page
   }

@@ -344,6 +344,48 @@ export class UnifiedChatTimelineService {
       if (this.disposed || this.epoch !== epoch || state.revision !== revision || Math.max(state.deniedAt, accessState().deniedAt) > order || currentSession.userId !== session.userId || currentSession.refreshToken !== session.refreshToken) throw new ArkmePluginError('chat-timeline-stale', '账号或会话状态已变化，请重试', true, 409)
       if(source.groupDelegation) await this.source.authorizeGroupDelegation(source,session,signal)
     }
+    // Keep SQLite pages.metadata/entries.token strictly in v3.0.123-compatible 3-tuple format
+    // so in-place runtime rollback can always refresh and paginate cached windows, while attaching
+    // the generation from `page_generations` only on Host<->Client boundaries.
+    const rewriteToken = (token: string, purpose: string, generation?: string): string => {
+      try {
+        const value = codec.open(token, purpose)
+        let parsed: unknown
+        try { parsed = JSON.parse(value) } catch { return token }
+        if (!Array.isArray(parsed) || parsed[0] !== 'wire'
+          || (parsed.length !== 3 && parsed.length !== 4)
+          || ![2, 3].includes(parsed[1])
+          || typeof parsed[2] !== 'string' || !parsed[2]) {
+          return token
+        }
+        return codec.seal(JSON.stringify(generation ? ['wire', parsed[1], parsed[2], generation] : ['wire', parsed[1], parsed[2]]), purpose)
+      } catch {
+        return token
+      }
+    }
+    const rewritePageTokens = (page: ArkmeTimelinePage, generation?: string): ArkmeTimelinePage => {
+      if (!page.unified) return page
+      const nextCursorMode = page.nextCursor?.unified?.mode ?? (mode === 'initial' || mode === 'around' ? 'older' : mode)
+      const nextUnifiedCursor = page.unified.nextCursor
+        ? rewriteToken(page.unified.nextCursor, nextCursorMode, generation)
+        : undefined
+      return {
+        ...page,
+        unified: {
+          ...page.unified,
+          windowTokens: page.unified.windowTokens.map(token => rewriteToken(token, 'window', generation)),
+          ...(page.unified.olderCursor ? { olderCursor: rewriteToken(page.unified.olderCursor, 'older', generation) } : {}),
+          ...(page.unified.newerCursor ? { newerCursor: rewriteToken(page.unified.newerCursor, 'newer', generation) } : {}),
+          ...(nextUnifiedCursor ? { nextCursor: nextUnifiedCursor } : {}),
+          events: page.unified.events.map(event => (
+            event.windowToken ? { ...event, windowToken: rewriteToken(event.windowToken, 'window', generation) } : event
+          )),
+        },
+        ...(page.nextCursor?.unified && nextUnifiedCursor
+          ? { nextCursor: { ...page.nextCursor, unified: { ...page.nextCursor.unified, cursor: nextUnifiedCursor } } }
+          : {}),
+      }
+    }
     if (query.cacheOnly) {
       await measureConversationReadPhase('access', assertCurrent)
       const cacheMiss = () => new ArkmePluginError('chat-timeline-cache-miss', '没有已确认的本地时间线', false, 404)
@@ -397,8 +439,15 @@ export class UnifiedChatTimelineService {
       }
       if (!cached) throw new ArkmePluginError('chat-timeline-cache-miss', '没有已确认的本地时间线', false, 404)
       await measureConversationReadPhase('access', assertCurrent)
-      return { ...cached, source: sourceItem, ...(cached.cache ? { cache: { ...cached.cache,
-        stale: cached.cache.stale === true || state.refreshRevision !== refreshRevision } } : {}) }
+      const cachedGeneration = cached.cache?.windowGeneration
+      const hydrated = cachedGeneration ? rewritePageTokens(cached, cachedGeneration) : cached
+      const publicCache = hydrated.cache
+        ? (() => {
+          const { windowGeneration: _ignoredGeneration, ...rest } = hydrated.cache
+          return { ...rest, stale: rest.stale === true || state.refreshRevision !== refreshRevision }
+        })()
+        : undefined
+      return { ...hydrated, source: sourceItem, ...(publicCache ? { cache: publicCache } : {}) }
     }
     const durable = mode !== 'refresh' || query.reconcile === true
     // Reserve before the remote read so a later removal can fence this result.
@@ -699,10 +748,12 @@ export class UnifiedChatTimelineService {
     let committed = false, restored = false
     if (persistPage && cache && ticket !== undefined) {
       let persisted: ArkmeTimelinePage | { restoredAccess: true; page: ArkmeTimelinePage | undefined } | false | undefined
-      try { persisted = await measureConversationReadPhase('cache-commit', () => this.callStorage<typeof persisted>(cache, { kind: 'write', scope, request: requestKey, page: result, readBack: true,
+      const storagePage = rewritePageTokens(result, undefined)
+      const storageRefreshTokens = query.reconcile ? query.windowTokens!.map(token => rewriteToken(token, 'window', undefined)) : undefined
+      try { persisted = await measureConversationReadPhase('cache-commit', () => this.callStorage<typeof persisted>(cache, { kind: 'write', scope, request: requestKey, page: storagePage, readBack: true,
         options: { ticket, confirmAccess: confirmsAccess, latest: (mode === 'initial' || query.reconcile === true && !!query.newerCursor) && !result.unified!.newerHasMore,
           generation: windowGeneration,
-          ...(query.reconcile ? { refreshTokens: query.windowTokens! } : {}) } })) } catch { /* The previous committed window survives. */ }
+          ...(storageRefreshTokens ? { refreshTokens: storageRefreshTokens } : {}) } })) } catch { /* The previous committed window survives. */ }
       if (persisted === false) throw new ArkmePluginError('chat-timeline-stale', '会话已有更新，请重试', true, 409)
       if (persisted && 'restoredAccess' in persisted) {
         restored = true
@@ -710,7 +761,8 @@ export class UnifiedChatTimelineService {
       }
       if (persisted) {
         committed = true
-        result = persisted
+        const persistedGeneration = persisted.cache?.windowGeneration ?? (windowGeneration || undefined)
+        result = persistedGeneration ? rewritePageTokens(persisted, persistedGeneration) : persisted
       }
     }
     await assertCurrent()
