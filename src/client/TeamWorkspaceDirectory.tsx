@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/team-group-owner.md (跨端对齐必读：团队工作区群聊首屏置顶状态提示与群主标签)
 import {useCallback,useEffect,useLayoutEffect,useRef,useState,useSyncExternalStore} from 'react'
 import {ArrowLeft} from '@phosphor-icons/react/dist/icons/ArrowLeft'
 import {UserPlus} from '@phosphor-icons/react/dist/icons/UserPlus'
@@ -24,13 +25,17 @@ import {readTeamDirectory,subscribeTeamDirectory} from './team-conversation-dire
 import {openedTeamConversations} from './team-opened-conversations.js'
 import {mergeTeamWorkspaceRows,teamWorkspaceTarget} from './team-workspace-rows.js'
 import {TeamPreviewRetryScheduler} from './team-preview-retry.js'
+import {evictTeamWorkspaceCacheEntry,isTeamWorkspaceCacheFresh,isValidTeamWorkspacePage,markTeamWorkspaceCacheDirty,readTeamWorkspaceCache,subscribeTeamWorkspaceCache,teamWorkspaceCacheGeneration,updateTeamWorkspaceCacheInvites,updateTeamWorkspaceCachePins,writeTeamWorkspaceCache,type TeamWorkspaceCacheEntry} from './team-workspace-cache.js'
 
 /** One server cursor owns the mixed stream. Client rows are presentation only. */
 export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChannel,selectedKey,onBack}:{accountKey:string;teamRef:string;channel?:TeamChannel|undefined;selectedKey?:string|undefined;onBack():void}) {
   useArkmeLocale()
-  const [channel,setChannel]=useState(initialChannel),[rows,setRows]=useState<TeamWorkspaceEntry[]>([]),[page,setPage]=useState<TeamWorkspacePage>(),[loading,setLoading]=useState(false),[error,setError]=useState(''),[pinRows,setPinRows]=useState<TeamWorkspaceEntry[]>([]),[showRemoved,setShowRemoved]=useState(false)
-  const [invites,setInvites]=useState<TeamGroupInvite[]>([]),[inviteBusy,setInviteBusy]=useState('')
-  const controller=useRef<AbortController>(),lifecycle=useRef<AbortController>(),refreshPending=useRef(false),latest=useRef(page),rowsRef=useRef<TeamWorkspaceEntry[]>([]),scroll=useRef<HTMLDivElement>(null),sentinel=useRef<HTMLDivElement>(null),restored=useRef(false)
+  const initialCached=useRef<TeamWorkspaceCacheEntry|null|undefined>(undefined)
+  if(initialCached.current===undefined)initialCached.current=readTeamWorkspaceCache(accountKey,initialChannel?.jotmoId,teamRef)??null
+  const [channel,setChannel]=useState(initialChannel),[rows,setRows]=useState<TeamWorkspaceEntry[]>(()=>initialCached.current?.rows??[]),[page,setPage]=useState<TeamWorkspacePage|undefined>(()=>initialCached.current?.page),[loading,setLoading]=useState(false),[error,setError]=useState(''),[pinRows,setPinRows]=useState<TeamWorkspaceEntry[]>(()=>initialCached.current?.pinRows??[]),[showRemoved,setShowRemoved]=useState(false)
+  const [invites,setInvites]=useState<TeamGroupInvite[]>(()=>initialCached.current?.invites??[]),[inviteBusy,setInviteBusy]=useState('')
+  const controller=useRef<AbortController>(),lifecycle=useRef<AbortController>(),refreshPending=useRef(false),latest=useRef<TeamWorkspacePage|undefined>(initialCached.current?.page),rowsRef=useRef<TeamWorkspaceEntry[]>(initialCached.current?.rows??[]),syncedAtRef=useRef<number>(initialCached.current?.fetchedAt??0),channelRef=useRef<TeamChannel|undefined>(initialChannel),scroll=useRef<HTMLDivElement>(null),sentinel=useRef<HTMLDivElement>(null),restored=useRef(false)
+  channelRef.current=channel
   const previewRetry=useRef<TeamPreviewRetryScheduler>()
   if(!previewRetry.current)previewRetry.current=new TeamPreviewRetryScheduler()
   const scope=JSON.stringify([accountKey,channel?.jotmoId??teamRef])
@@ -56,7 +61,8 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
       }
       request.signal.throwIfAborted()
       setPinRows(found)
-    })().catch(()=>{if(!request.signal.aborted)setPinRows([])})
+      updateTeamWorkspaceCachePins(accountKey,channel.jotmoId,teamRef,found)
+    })().catch(()=>{if(!request.signal.aborted){setPinRows([]);updateTeamWorkspaceCachePins(accountKey,channel.jotmoId,teamRef,[])}})
     return()=>request.abort()
   },[accountKey,teamRef,rows,channel])
   const load=useCallback(async(more=false):Promise<void>=>{
@@ -67,14 +73,27 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
     const previous=latest.current
     if(more&&(!previous?.hasMore||!previous.complete))return
     const request=new AbortController();controller.current=request;refreshPending.current=false;if(!more)previewRetry.current?.cancel();setLoading(true);setError('')
+    const startGen=teamWorkspaceCacheGeneration(accountKey)
     try {
       const next=await callArkme<TeamWorkspacePage>('team.app.workspace',{expectedAccountKey:accountKey,teamRef,...(more?{cursor:previous!.nextCursor}:{})},request.signal)
       if(request.signal.aborted)return
-      if(!Array.isArray(next.items)||typeof next.complete!=='boolean'||typeof next.hasMore!=='boolean'||next.hasMore&&!next.nextCursor||more&&next.complete&&next.hasMore&&next.nextCursor===previous?.nextCursor)throw new Error(tr('团队目录分页异常，请重试'))
-      latest.current=next;setPage(next)
-      const mergedRows=[...new Map([...(more&&!next.resetRequired?rowsRef.current:[]),...next.items].map(row=>[row.key,row])).values()]
+      if(!isValidTeamWorkspacePage(next)||more&&next.complete&&next.hasMore&&next.nextCursor===previous?.nextCursor)throw new Error(tr('团队目录分页异常，请重试'))
+      // Never delete previously authorized cached group rows on an incomplete background response
+      // where the groups source is transiently unavailable (keep them visible alongside the alert/retry strip).
+      const preserveCachedGroups=!more&&!next.complete&&!next.resetRequired&&Array.isArray(next.unavailableSources)&&next.unavailableSources.includes('groups')
+      const preservedGroups=preserveCachedGroups?rowsRef.current.filter(row=>row.kind==='group'):[]
+      const mergedRows=[...new Map([...(more&&!next.resetRequired?rowsRef.current:preservedGroups),...next.items].map(row=>[row.key,row])).values()]
+      const normalizedPage:TeamWorkspacePage={...next,items:mergedRows}
+      latest.current=normalizedPage;setPage(normalizedPage)
       rowsRef.current=mergedRows
       setRows(mergedRows)
+      if(next.resetRequired) {
+        evictTeamWorkspaceCacheEntry(accountKey,channelRef.current?.jotmoId,teamRef)
+      } else if(next.complete) {
+        const now=Date.now()
+        syncedAtRef.current=now
+        writeTeamWorkspaceCache(accountKey,channelRef.current?.jotmoId,teamRef,{rows:mergedRows,page:normalizedPage,fetchedAt:now,source:'foreground'},startGen)
+      }
       if(!more){
         const customerConversations=mergedRows.filter((row):row is Extract<TeamWorkspaceEntry,{kind:'customer'}>=>row.kind==='customer').map(row=>row.conversation)
         previewRetry.current?.reconcile(customerConversations,()=>{void load(false)})
@@ -82,7 +101,10 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
     } catch(e) {
       if(request.signal.aborted)return
       setError(e instanceof Error?e.message:tr('团队目录暂时无法加载'))
-      if(/team-(not_accessible|account-changed)|login-|team_group_(forbidden|membership_stale)/.test(String((e as {body?:{code?:string}})?.body?.code))){rowsRef.current=[];setRows([]);setPinRows([]);latest.current=undefined;setPage(undefined)}
+      if(/team-(not_accessible|account-changed)|login-|team_group_(forbidden|membership_stale)/.test(String((e as {body?:{code?:string}})?.body?.code))){
+        evictTeamWorkspaceCacheEntry(accountKey,channelRef.current?.jotmoId,teamRef)
+        rowsRef.current=[];setRows([]);setPinRows([]);setInvites([]);latest.current=undefined;setPage(undefined)
+      }
     } finally {
       if(controller.current===request){
         controller.current=undefined
@@ -93,7 +115,7 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
   const loadInvites=useCallback(async(signal?:AbortSignal)=>{
     try {
       const next=await callArkme<TeamGroupPage<TeamGroupInvite>>('team.app.group.invites',{expectedAccountKey:accountKey,teamRef,limit:20},signal)
-      if(!signal?.aborted && Array.isArray(next.items))setInvites(next.items)
+      if(!signal?.aborted && Array.isArray(next.items)){setInvites(next.items);updateTeamWorkspaceCacheInvites(accountKey,channelRef.current?.jotmoId,teamRef,next.items)}
     } catch { /* non-managers or older servers return empty silently */ }
   },[accountKey,teamRef])
   const respondInvite=async(invite:TeamGroupInvite,accept:boolean)=>{
@@ -107,20 +129,57 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
         requestUid:crypto.randomUUID(),
         expectedRevision:invite.revision,
       })
-      setInvites(curr=>curr.filter(item=>item.key!==invite.key))
-      if(accept)void load()
+      setInvites(curr=>{const updated=curr.filter(item=>item.key!==invite.key);updateTeamWorkspaceCacheInvites(accountKey,channelRef.current?.jotmoId,teamRef,updated);return updated})
+      if(accept){markTeamWorkspaceCacheDirty(accountKey);void load()}
     } catch(e) { setError(e instanceof Error?e.message:tr('处理团队入群邀请失败')) }
     finally { setInviteBusy('') }
   }
+  const mountedKeyRef=useRef(`${accountKey}\u0000${teamRef}`)
   useEffect(()=>{if(initialChannel)setChannel(initialChannel)},[initialChannel])
+  // Keep lightweight cache subscription & opportunistic hydration decoupled from the main
+  // data-fetching effect so async `team.app.channel` resolution never aborts an in-flight `load()`.
+  useEffect(()=>{
+    let disposed=false
+    const cached=readTeamWorkspaceCache(accountKey,channel?.jotmoId,teamRef)
+    if(cached&&!latest.current){
+      latest.current=cached.page;rowsRef.current=cached.rows;syncedAtRef.current=cached.fetchedAt;setPage(cached.page);setRows(cached.rows);setPinRows(cached.pinRows);setInvites(cached.invites)
+    }
+    const stopCache=subscribeTeamWorkspaceCache(accountKey,channel?.jotmoId,teamRef,()=>{
+      if(disposed||controller.current)return
+      const synced=readTeamWorkspaceCache(accountKey,channel?.jotmoId,teamRef)
+      if(!synced)return
+      // Never let a first-page background prewarm overwrite an already-loaded foreground directory.
+      if(synced.source==='prewarm'&&latest.current)return
+      if(!latest.current||synced.fetchedAt>syncedAtRef.current){
+        latest.current=synced.page;rowsRef.current=synced.rows;syncedAtRef.current=synced.fetchedAt;setPage(synced.page);setRows(synced.rows)
+      }
+    })
+    return()=>{disposed=true;stopCache()}
+  },[accountKey,teamRef,channel?.jotmoId])
   useEffect(()=>{
     // The parent key owns account/team state; rotating sealed refs only refresh rows.
     const life=new AbortController();lifecycle.current=life;refreshPending.current=false
+    const nextMountKey=`${accountKey}\u0000${teamRef}`
+    if(mountedKeyRef.current!==nextMountKey){
+      mountedKeyRef.current=nextMountKey
+      const nextCached=readTeamWorkspaceCache(accountKey,channelRef.current?.jotmoId,teamRef)
+      if(nextCached){
+        latest.current=nextCached.page;rowsRef.current=nextCached.rows;syncedAtRef.current=nextCached.fetchedAt
+        setPage(nextCached.page);setRows(nextCached.rows);setPinRows(nextCached.pinRows);setInvites(nextCached.invites)
+      } else {
+        latest.current=undefined;rowsRef.current=[];syncedAtRef.current=0
+        setPage(undefined);setRows([]);setPinRows([]);setInvites([])
+      }
+      restored.current=false
+    }
     if(!initialChannel)void callArkme<TeamChannel>('team.app.channel',{expectedAccountKey:accountKey,teamRef},life.signal).then(value=>{if(!life.signal.aborted){setChannel(value);arkmeUi.resolveTeamDirectory(teamRef,value)}}).catch(e=>{if(!life.signal.aborted)setError(e instanceof Error?e.message:tr('团队暂不可用'))})
-    void load()
+    const cached=readTeamWorkspaceCache(accountKey,channelRef.current?.jotmoId,teamRef)
+    if(!isTeamWorkspaceCacheFresh(cached,teamRef)) {
+      void load()
+    }
     void loadInvites(life.signal)
-    const stop=subscribeTeamMessageChanges(account=>{if(account===accountKey){void load();void loadInvites(life.signal)}})
-    const stopWorkspace=subscribeTeamWorkspaceChanges(account=>{if(account===accountKey){void load();void loadInvites(life.signal)}})
+    const stop=subscribeTeamMessageChanges(account=>{if(account===accountKey){markTeamWorkspaceCacheDirty(accountKey);void load();void loadInvites(life.signal)}})
+    const stopWorkspace=subscribeTeamWorkspaceChanges((account,canonicalGroupKey)=>{if(account===accountKey){markTeamWorkspaceCacheDirty(accountKey,canonicalGroupKey);void load();void loadInvites(life.signal)}})
     const focus=()=>{void load();void loadInvites(life.signal)},timer=setInterval(()=>{if(document.visibilityState==='visible')void load()},60_000)
     window.addEventListener('focus',focus)
     return()=>{life.abort();controller.current?.abort();controller.current=undefined;refreshPending.current=false;previewRetry.current?.reset();stop();stopWorkspace();clearInterval(timer);window.removeEventListener('focus',focus)}
@@ -150,6 +209,8 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
       <button type="button" data-arkme-feedback="neutral" aria-label={tr('联系用户')} disabled={!channel} style={{marginLeft:'auto',width:32,height:32,display:'grid',placeItems:'center',padding:0,border:0,borderRadius:8,background:'transparent',color:'inherit',cursor:'pointer'}} onClick={()=>openTeamOutbound({accountKey,teamJotmoId:channel?.jotmoId})}><UserPlus size={20}/></button>
     </header>
     <ArkmeOverlayScrollArea ref={scroll} aria-label={tr('团队会话列表')} style={{padding:'0 6px 8px'}} onScroll={e=>{if(restored.current)arkmeUi.rememberTeamDirectoryScroll(scope,e.currentTarget.scrollTop)}}>
+      {(!page&&loading&&visibleRows.length>0)&&<div role="status" style={{display:'flex',alignItems:'center',justifyContent:'space-between',gap:8,margin:'2px 6px 6px',padding:'6px 10px',borderRadius:8,background:arkmeTheme.subtle,color:arkmeTheme.secondary,fontSize:12}}>{tr('正在同步团队群聊…')}</div>}
+      {(error||page&&!page.complete||page?.resetRequired)&&<div role="alert" className="team-opening-error" style={{margin:'2px 6px 8px'}}><p>{error||tr(page?.resetRequired?'来源权限已变化，请刷新目录':(Array.isArray(page?.unavailableSources)&&page.unavailableSources.includes('groups'))?'团队群聊暂不可用，当前列表尚不完整':'部分来源暂不可用，当前列表尚不完整')}</p><button type="button" disabled={loading} onClick={()=>{void load()}}>{tr('重试')}</button></div>}
       {invites.length>0&&<div aria-label={tr('待处理群聊邀请')} style={{display:'grid',gap:6,padding:'4px 6px 8px'}}>
         {invites.map(invite=><div key={invite.key} style={{padding:'10px 12px',borderRadius:10,background:arkmeTheme.subtle,fontSize:12,display:'grid',gap:6}}>
           <div style={{fontWeight:600}}>{tr('收到群聊邀请：「{v0}」',{v0:invite.groupTitle})}</div>
@@ -169,7 +230,6 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
         {showRemoved&&removed.map(row=>row.kind==='customer'?<TeamConversationRow key={row.key} accountKey={accountKey} conversation={row.conversation} showTeamName={false} onClick={()=>openTeamMessages({kind:'conversation',conversation:row.conversation})}/>:<TeamWorkspaceGroupRow key={row.key} accountKey={accountKey} target={targetFor(row) as Extract<TeamEntryTarget,{kind:'group'}>} selected={false}/>)}</div>}
       {(!page&&loading&&!visibleRows.length)&&<p className="team-empty" role="status">{tr('正在加载团队对话…')}</p>}
       {page?.complete&&!visibleRows.length&&!page.hasMore&&!error&&<p className="team-empty">{tr('还没有团队对话')}</p>}
-      {(error||page&&!page.complete||page?.resetRequired)&&<div role="alert" className="team-opening-error"><p>{error||tr(page?.resetRequired?'来源权限已变化，请刷新目录':'部分来源暂不可用，当前列表尚不完整')}</p><button type="button" disabled={loading} onClick={()=>{void load()}}>{tr('重试')}</button></div>}
       {page?.hasMore&&page.complete&&<div ref={sentinel} style={{minHeight:28,textAlign:'center',fontSize:12,color:arkmeTheme.secondary}}><button type="button" disabled={loading} onClick={()=>{void load(true)}}>{tr(loading?'正在加载更多…':'加载更多')}</button></div>}
     </ArkmeOverlayScrollArea>
   </section>
@@ -182,7 +242,7 @@ function TeamWorkspaceGroupRow({accountKey,target,selected}:{accountKey:string;t
   const muted = !visiblePreview || isArkmeMutedPreviewText(visiblePreview)
   return <><button type="button" role="treeitem" aria-selected={selected} data-team-group-source-key={source.sourceKey} data-arkme-feedback="neutral" onContextMenu={actions.onContextMenu} style={{...styles.chatRow,...(selected?{background:arkmeTheme.active}:{}),...actions.rowStyle}} onClick={()=>{void actions.open(()=>arkmeUi.selectSource(source))}}>
     <span style={styles.sourceAvatarWrap}><ArkmeSourceAvatar kind="group" groupAvatar={source.groupAvatar} avatarRefs={source.avatarRefs} size={38}/>{source.unreadCount>0&&<span style={styles.mentionUnread}>{source.unreadCount>99?'99+':source.unreadCount}</span>}</span>
-    <span data-arkme-conversation-content style={styles.chatContent}><span style={styles.chatTop}><span style={styles.entryName}>{source.displayName}</span><ArkmeTopicTagBadge label={tr('群聊')} truncate/><span style={{...styles.chatTime,marginLeft:'auto'}}>{conversationTimeLabel(source.activeAtMillis)}</span></span><span style={styles.chatBottom}><span style={styles.preview} data-arkme-preview-muted={muted ? 'true' : undefined}><ArkmeRichText text={preview} presentation="preview" emojiSize={20} /></span></span></span>
+    <span data-arkme-conversation-content style={styles.chatContent}><span style={styles.chatTop}><span style={styles.entryName}>{source.displayName}</span><ArkmeTopicTagBadge label={tr(target.isOwner?'群主':'群聊')} truncate/><span style={{...styles.chatTime,marginLeft:'auto'}}>{conversationTimeLabel(source.activeAtMillis)}</span></span><span style={styles.chatBottom}><span style={styles.preview} data-arkme-preview-muted={muted ? 'true' : undefined}><ArkmeRichText text={preview} presentation="preview" emojiSize={20} /></span></span></span>
     {actions.pinned&&<ArkmePinnedCorner/>}{actions.feedback}
   </button>{actions.overlays}</>
 }
