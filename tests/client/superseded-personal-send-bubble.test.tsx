@@ -32,6 +32,7 @@ import { arkmeChatDirectory } from '../../src/client/chat-directory-store.js'
 import { arkmeComposerDraftStore, arkmeSourceComposerDraftKey } from '../../src/client/composer-draft-store.js'
 import { ArkmeConversationMessageMergeOwner, applyConversationSendResult } from '../../src/client/conversation-message-merge.js'
 import { wakeArkmeFileTask } from '../../src/client/file-send-tasks.js'
+import { recordArchiveStore } from '../../src/client/record-archive-store.js'
 import { arkmeUi } from '../../src/client/ui-controller.js'
 
 function renderedText(value: unknown): string {
@@ -93,6 +94,7 @@ describe('ArkmeSurface superseded personal send bubble suppression & authoritati
       renderer = undefined
     }
     arkmeUi.showLogin()
+    recordArchiveStore.replace('test:42', [])
     vi.unstubAllGlobals()
   })
 
@@ -516,7 +518,7 @@ describe('ArkmeSurface superseded personal send bubble suppression & authoritati
     }
   })
 
-  it.each(['absent-from-page', 'v2-present-on-page'] as const)('preserves manual retry entry for failed superseded progressive attachment without rendering stale body (%s, R6-002)', async layout => {
+  it.each(['absent-from-page', 'v2-present-on-page', 'single-record-archived'] as const)('preserves manual retry & discard entry for failed superseded progressive attachment without rendering stale or archived body (%s, R6-002/R7-002)', async layout => {
     const uid = '00000000-0000-4000-8000-0000000000e9'
     const failedProgressive: ArkmeFileSendTask = {
       taskRef: `arkme-send-v1.failed-progressive-${layout}`,
@@ -562,6 +564,7 @@ describe('ArkmeSurface superseded personal send bubble suppression & authoritati
     }
     let currentTasks: ArkmeFileSendTask[] = [failedProgressive]
     const retriedTaskRefs: string[] = []
+    const discardedTaskRefs: string[] = []
     state.callArkme.mockImplementation((operation: string, params?: Record<string, unknown>) => {
       if (operation === 'sources.list') return Promise.resolve({ directory: 'root', items: [selfSource], hasMore: false })
       if (operation === 'files.capabilities') return Promise.resolve({ version: 2 })
@@ -574,10 +577,17 @@ describe('ArkmeSurface superseded personal send bubble suppression & authoritati
         currentTasks = [sentTask]
         return Promise.resolve(sentTask)
       }
+      if (operation === 'files.send.discard') {
+        discardedTaskRefs.push(String(params?.taskRef ?? ''))
+        currentTasks = []
+        return Promise.resolve({})
+      }
       if (operation === 'source.timeline') {
         return Promise.resolve({
           source: selfSource,
-          items: layout === 'v2-present-on-page' ? [existingItem, v2RemoteItem] : [existingItem],
+          // In single-record-archived, even if the page still returns v2RemoteItem (before server refresh),
+          // archive filtering hides its body while preserving the sanitized attachment-recovery trigger.
+          items: layout === 'absent-from-page' ? [existingItem] : [existingItem, v2RemoteItem],
           hasMore: false,
         })
       }
@@ -594,11 +604,21 @@ describe('ArkmeSurface superseded personal send bubble suppression & authoritati
       await new Promise(resolve => setTimeout(resolve, 20))
     })
 
+    if (layout === 'single-record-archived') {
+      // Confirm v2RemoteItem was loaded first, then archive the single record locally while it remains in timeline cache.
+      expect(renderedText(renderer!.toJSON())).toContain('当前页已展示的新版v2正文')
+      await act(async () => {
+        recordArchiveStore.replace('test:42', [uid])
+        await Promise.resolve()
+      })
+    }
+
     const initialText = renderedText(renderer!.toJSON())
     expect(initialText).not.toContain('绝不能露出的旧版提交正文')
     expect(initialText).not.toContain('surviving-slot.png')
     expect(initialText).toContain('附件上传失败，消息已发送')
-    if (layout === 'absent-from-page') {
+    if (layout === 'absent-from-page' || layout === 'single-record-archived') {
+      expect(initialText).not.toContain('当前页已展示的新版v2正文')
       expect(renderer!.root.findAllByProps({ 'data-arkme-send-placeholder': 'attachment-recovery' })).toHaveLength(1)
     } else {
       expect(initialText).toContain('当前页已展示的新版v2正文')
@@ -616,8 +636,25 @@ describe('ArkmeSurface superseded personal send bubble suppression & authoritati
 
     const menu = renderer!.root.findAllByType(ArkmeActionMenu).find(node => node.props.label === '消息操作')
     expect(menu).toBeDefined()
-    const retryAction = (menu!.props.actions as Array<{ id: string; onSelect: () => void } | false>).find(action => action && action.id === 'retry-send')
+    const actions = menu!.props.actions as Array<{ id: string; onSelect: () => void } | false>
+    const retryAction = actions.find(action => action && action.id === 'retry-send')
+    const discardAction = actions.find(action => action && action.id === 'discard-send')
     expect(retryAction).toBeTruthy()
+    expect(discardAction).toBeTruthy()
+
+    if (layout === 'single-record-archived') {
+      // Verify discard also invokes files.send.discard with the original taskRef on archived record.
+      await act(async () => {
+        if (discardAction) discardAction.onSelect()
+        await Promise.resolve()
+        await new Promise(resolve => setTimeout(resolve, 30))
+      })
+      expect(discardedTaskRefs).toEqual([failedProgressive.taskRef])
+      expect(renderer!.root.findAllByProps({ 'data-arkme-send-recovery-trigger': true })).toHaveLength(0)
+      expect(renderer!.root.findAllByProps({ 'data-arkme-send-placeholder': 'attachment-recovery' })).toHaveLength(0)
+      expect(renderedText(renderer!.toJSON())).not.toContain('当前页已展示的新版v2正文')
+      return
+    }
 
     await act(async () => {
       if (retryAction) retryAction.onSelect()

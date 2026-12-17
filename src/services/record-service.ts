@@ -353,6 +353,25 @@ export function isRecordCreateRejection(error: unknown): boolean {
   return error instanceof ArkmeUpstreamResponseError && error.code === 'arkme-code-40001' && !error.writeOutcomeUnknown
 }
 
+export function isRecordStaleVersionError(error: unknown): boolean {
+  return isRecordCreateRejection(error)
+    && /^record version is stale(?:（服务错误码 40001）)?$/.test((error as Error).message)
+}
+
+export function reconcileSelfFeedSuperseded(
+  runtime: Pick<ServiceRuntime, 'config' | 'stateStore'> | undefined,
+  userId: number,
+  recordUid: string,
+  status: number,
+  version: number | undefined,
+): void {
+  const environment = runtime?.config?.environment
+  if (!environment) return
+  try {
+    runtime.stateStore?.selfFeed?.reconcileSupersededReceipt?.(environment, userId, recordUid, status, version)
+  } catch { /* Disk self-feed reconciliation cannot roll back authoritative owner settlement. */ }
+}
+
 export async function readPersonalRecordWriteReceipt(
   runtime: Pick<ServiceRuntime, 'authenticatedPost'>,
   session: ArkmeSessionCredentials,
@@ -1749,6 +1768,7 @@ export class RecordService {
       }
       return await this.sendPending(session, previous, {
         allowRefreshStaleSendAt: options.sendAtMillis === undefined,
+        isFrozenRetry: true,
         ...(options.signal === undefined ? {} : { signal: options.signal }),
       })
     }
@@ -2025,13 +2045,13 @@ export class RecordService {
     if (pending === undefined) {
       throw new ArkmePluginError('outbox-entry-not-found', '待重试内容不存在', false, 404)
     }
-    return await this.sendPending(session, pending, { allowRefreshStaleSendAt: true })
+    return await this.sendPending(session, pending, { allowRefreshStaleSendAt: true, isFrozenRetry: true })
   }
 
   private async sendPending(
     session: ArkmeSessionCredentials,
     pending: ArkmePendingWrite,
-    options?: { allowRefreshStaleSendAt?: boolean; signal?: AbortSignal },
+    options?: { allowRefreshStaleSendAt?: boolean; isFrozenRetry?: boolean; signal?: AbortSignal },
   ): Promise<ArkmeCreateTextResult> {
     try {
       const captureContext = pending.captureContext === undefined
@@ -2074,8 +2094,9 @@ export class RecordService {
           await this.runtime.stateStore.markSynced(session.userId, currentPending.recordUid, outcome.status, outcome.sendAtMillis)
         } else {
           // Server record has been edited (v2+) or deleted/purged: remove the stale v0 pending
-          // row atomically instead of promoting pre-edit outbox text as synced cache content.
+          // row and reconcile disk self_feed_rows so offline reopen cannot resurface stale v1.
           await discardStalePending(currentPending)
+          reconcileSelfFeedSuperseded(this.runtime, session.userId, outcome.recordUid, outcome.status, outcome.version)
         }
         return {
           recordUid: outcome.recordUid,
@@ -2088,8 +2109,10 @@ export class RecordService {
       const settleAcceptedReceipt = async (
         currentPending: ArkmePendingWrite,
         receipt: Extract<PersonalRecordWriteReceipt, { state: 'accepted' }>,
+        mode: 'precheck' | 'after-rejection' = 'precheck',
       ): Promise<ArkmeCreateTextResult> => {
-        if (receipt.completionStatus === 'completed') {
+        const receiptActiveV1 = isAuthoritativeActiveV1Record(receipt.recordStatus, receipt.currentVersion)
+        if (receipt.completionStatus === 'completed' && (mode === 'precheck' || !receiptActiveV1)) {
           return await settleConfirmedOutcome(currentPending, {
             recordUid: currentPending.recordUid,
             status: receipt.recordStatus,
@@ -2097,13 +2120,28 @@ export class RecordService {
             sendAtMillis: receipt.acceptedAt,
           })
         }
-        const goneReceiptResult = (): ArkmeCreateTextResult => ({
-          recordUid: currentPending.recordUid,
-          status: receipt.recordStatus,
-          sendAtMillis: receipt.acceptedAt,
-          recordVersion: receipt.currentVersion,
-          ...(isAuthoritativeActiveV1Record(receipt.recordStatus, receipt.currentVersion) ? {} : { contentSuperseded: true as const }),
-        })
+        const goneReceiptResult = (): ArkmeCreateTextResult => {
+          if (!receiptActiveV1) {
+            reconcileSelfFeedSuperseded(this.runtime, session.userId, currentPending.recordUid, receipt.recordStatus, receipt.currentVersion)
+          }
+          return {
+            recordUid: currentPending.recordUid,
+            status: receipt.recordStatus,
+            sendAtMillis: receipt.acceptedAt,
+            recordVersion: receipt.currentVersion,
+            ...(receiptActiveV1 ? {} : { contentSuperseded: true as const }),
+          }
+        }
+        if (!receiptActiveV1) {
+          // Record was edited or deleted while completion is still pending; do not replay v1 create.
+          throw new ArkmePluginError('record-send-completion-pending', '记录已受理，服务端正在补齐同步，请稍后重试', true, 409)
+        }
+        // After a 40001 create rejection on an active v1 record, only replay when send_at actually
+        // differed (e.g. a >5m refresh race). If the exact acceptedAt was already rejected, it is
+        // a genuine body/origin/validation conflict that must never be settled from receipt alone.
+        if (mode === 'after-rejection' && currentPending.sendAtMillis === receipt.acceptedAt) {
+          throw new ArkmePluginError('record-create-conflict-unverified', '原快记内容冲突，未结案', false, 409)
+        }
         let synced = await this.syncPendingSendAt(session.userId, currentPending, receipt.acceptedAt)
         if (synced.kind === 'gone') {
           return goneReceiptResult()
@@ -2113,10 +2151,6 @@ export class RecordService {
           if (synced.kind === 'gone') {
             return goneReceiptResult()
           }
-        }
-        if (!isAuthoritativeActiveV1Record(receipt.recordStatus, receipt.currentVersion)) {
-          // Record was edited or deleted while completion is still pending; do not replay v1 create.
-          throw new ArkmePluginError('record-send-completion-pending', '记录已受理，服务端正在补齐同步，请稍后重试', true, 409)
         }
         let replayed: Record<string, unknown>
         try {
@@ -2136,10 +2170,16 @@ export class RecordService {
             throw replayError
           }
           if (refreshedReceipt.state === 'accepted') {
-            if (refreshedReceipt.completionStatus === 'completed') {
-              return await settleAcceptedReceipt(synced.pending, refreshedReceipt)
+            const refreshedActiveV1 = isAuthoritativeActiveV1Record(refreshedReceipt.recordStatus, refreshedReceipt.currentVersion)
+            if (refreshedReceipt.completionStatus === 'completed' && !refreshedActiveV1) {
+              return await settleConfirmedOutcome(synced.pending, {
+                recordUid: currentPending.recordUid,
+                status: refreshedReceipt.recordStatus,
+                version: refreshedReceipt.currentVersion,
+                sendAtMillis: refreshedReceipt.acceptedAt,
+              })
             }
-            if (!isAuthoritativeActiveV1Record(refreshedReceipt.recordStatus, refreshedReceipt.currentVersion)) {
+            if (!refreshedActiveV1) {
               throw new ArkmePluginError('record-send-completion-pending', '记录已受理，服务端正在补齐同步，请稍后重试', true, 409)
             }
           }
@@ -2154,6 +2194,7 @@ export class RecordService {
       }
 
       let effectivePending = pending
+      let refreshedSendAt = effectivePending.sendAtMillis !== effectivePending.createdAtMillis
       const now = Date.now()
       const needsReceiptPrecheck = options?.allowRefreshStaleSendAt === true
         && effectivePending.excerpt?.kind !== 'forward'
@@ -2165,7 +2206,7 @@ export class RecordService {
       if (needsReceiptPrecheck) {
         const receipt = await readPersonalRecordWriteReceipt(this.runtime, session, effectivePending.recordUid, options.signal)
         if (receipt.state === 'accepted') {
-          return await settleAcceptedReceipt(effectivePending, receipt)
+          return await settleAcceptedReceipt(effectivePending, receipt, 'precheck')
         }
         if (receipt.state === 'not_accepted' && Date.now() - effectivePending.sendAtMillis > STALE_PERSONAL_SEND_AT_MS) {
           const synced = await this.syncPendingSendAt(session.userId, effectivePending, Date.now())
@@ -2173,6 +2214,7 @@ export class RecordService {
             throw new ArkmePluginError('outbox-entry-not-found', '待重试内容不存在', false, 404)
           }
           effectivePending = synced.pending
+          if (effectivePending.sendAtMillis !== pending.sendAtMillis) refreshedSendAt = true
         }
       }
 
@@ -2187,9 +2229,11 @@ export class RecordService {
         )
       } catch (error) {
         // Forwarded excerpts must keep their immutable command receipt and send time.
-        // All other personal record sends reconcile 40001 rejections (e.g. ErrRecordStaleVersion
-        // after another device edited/deleted the record) against /records/receipt/get regardless of age.
+        // Only verified frozen retries (persisted pending row matching the original command) or
+        // non-forward excerpts may reconcile a 40001 rejection against /records/receipt/get;
+        // brand-new create calls never turn a payload/target conflict into synced.
         const canReconcile = effectivePending.excerpt?.kind !== 'forward'
+          && (Boolean(effectivePending.excerpt) || (options?.isFrozenRetry === true && (refreshedSendAt || isRecordStaleVersionError(error))))
         if (!canReconcile || !isRecordCreateRejection(error)) throw error
         let receipt: PersonalRecordWriteReceipt
         try {
@@ -2198,7 +2242,14 @@ export class RecordService {
           throw error
         }
         if (receipt.state === 'accepted') {
-          return await settleAcceptedReceipt(effectivePending, receipt)
+          try {
+            return await settleAcceptedReceipt(effectivePending, receipt, 'after-rejection')
+          } catch (settleError) {
+            if (settleError instanceof ArkmePluginError && settleError.code === 'record-create-conflict-unverified') {
+              throw error
+            }
+            throw settleError
+          }
         }
         if (receipt.state === 'not_accepted' || !effectivePending.excerpt) throw error
         // Legacy server without /api/v1/records/receipt/get: keep conservative detail reconciliation for non-forward excerpts.
@@ -2224,6 +2275,9 @@ export class RecordService {
           const detailStatus = numberValue(core.status) || 1
           const detailVersion = parsePositiveRecordInt(core.version)
           const detailActiveV1 = isAuthoritativeActiveV1Record(detailStatus, detailVersion)
+          if (!detailActiveV1) {
+            reconcileSelfFeedSuperseded(this.runtime, session.userId, effectivePending.recordUid, detailStatus, detailVersion)
+          }
           return {
             recordUid: effectivePending.recordUid,
             status: detailStatus,

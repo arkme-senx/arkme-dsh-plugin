@@ -321,6 +321,7 @@ it('refreshes stale (>5m) send_at on desktop FileTransfers send_to_self retry an
   directories.push(directory)
   vi.useFakeTimers({ toFake: ['Date'] })
   const baseTime = 1_700_000_000_000
+  vi.setSystemTime(baseTime)
   const retryTime = baseTime + 10 * 60 * 1000
   vi.setSystemTime(baseTime)
 
@@ -630,6 +631,7 @@ it('refreshes stale (>5m) send_at on desktop FileTransfers send_to_self retry an
 it('normalizes topic creation record_status for active v1 tags/action refs and marks v2+/deleted topic replay contentSuperseded (R4-001/R4-002/R4-003)', async () => {
   vi.useFakeTimers({ toFake: ['Date'] })
   const baseTime = 1_700_000_000_000
+  vi.setSystemTime(baseTime)
   const retryTime = baseTime + 10 * 60 * 1000
   const topicActiveUid = '10000000-0000-4000-8000-000000000031'
   const topicDeletedReplayUid = '10000000-0000-4000-8000-000000000032'
@@ -946,6 +948,7 @@ it('propagates contentSuperseded and authoritative sendAtMillis on direct sendSo
   directories.push(directory)
   vi.useFakeTimers({ toFake: ['Date'] })
   const baseTime = 1_700_000_000_000
+  vi.setSystemTime(baseTime)
   const retryTime = baseTime + 10 * 60 * 1000
   const selfV2Uid = '20000000-0000-4000-8000-000000000001'
   const selfDeletedUid = '20000000-0000-4000-8000-000000000002'
@@ -1101,6 +1104,7 @@ it('preserves contentSuperseded across progressive attachment queued/uploading/f
   directories.push(directory)
   vi.useFakeTimers({ toFake: ['Date'] })
   const baseTime = 1_700_000_000_000
+  vi.setSystemTime(baseTime)
   const uid = '20000000-0000-4000-8000-000000000011'
   const config = {
     environment: 'test', authBaseUrl: 'https://auth.test', subjectBaseUrl: 'https://subject.test',
@@ -1246,19 +1250,20 @@ it('preserves contentSuperseded across progressive attachment queued/uploading/f
   expect(uploadedTargets).toEqual([{ record_uid: uid, attachment_uid: expectedAttachmentUid }])
 })
 
-it('reconciles 40001 stale-version create rejections via /records/receipt/get across topic direct text, <5m self text, and direct rich sends while keeping forward excerpts frozen (R6-003)', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'arkme 40001 direct reconcile '))
+it('preserves backend 40001 rejection on conflicting body/topic sends while settling verified frozen replays via server equality check or stale-version receipt (R7-003)', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'arkme 40001 conflict guard '))
   directories.push(directory)
   vi.useFakeTimers({ toFake: ['Date'] })
   const baseTime = 1_700_000_000_000
+  vi.setSystemTime(baseTime)
   const retryWithin5m = baseTime + 60 * 1000
-  const topicV2Uid = '30000000-0000-4000-8000-000000000001'
-  const topicDeletedUid = '30000000-0000-4000-8000-000000000002'
-  const topicRejectedUid = '30000000-0000-4000-8000-000000000003'
+  const retryAfter5m = baseTime + 10 * 60 * 1000
+  const existingTopicAUid = '30000000-0000-4000-8000-000000000001'
   const selfWithin5mV2Uid = '30000000-0000-4000-8000-000000000004'
-  const directRichSelfV2Uid = '30000000-0000-4000-8000-000000000005'
-  const directRichTopicDeletedUid = '30000000-0000-4000-8000-000000000006'
-  const topicForwardRejectedUid = '30000000-0000-4000-8000-000000000007'
+  const selfConflictNewUid = '30000000-0000-4000-8000-000000000005'
+  const topicRaceExactUid = '30000000-0000-4000-8000-000000000006'
+  const topicRaceConflictUid = '30000000-0000-4000-8000-000000000007'
+  const topicForwardRejectedUid = '30000000-0000-4000-8000-000000000008'
   const config = {
     environment: 'test', authBaseUrl: 'https://auth.test', subjectBaseUrl: 'https://subject.test',
     recordBaseUrl: 'https://record.test', chatBaseUrl: 'https://chat.test', botBaseUrl: 'https://bot.test',
@@ -1274,43 +1279,62 @@ it('reconciles 40001 stale-version create rejections via /records/receipt/get ac
   const db = new ArkmeLocalDatabase(directory, new ArkmeStateStore(directory))
   const requests: Array<{ path: string; body: Record<string, unknown> }> = []
   let failSelfInitial = true
+  // Simulate real jotmo-record server store: validates exact (origin/topic_uid, text_content, send_at) on active v1,
+  // and returns ErrRecordStaleVersion ("record version is stale") on v2+.
+  const serverRecords = new Map<string, { topicUid: string; text: string; sendAt: number; status: number; version: number }>([
+    [existingTopicAUid, { topicUid: 'topic-A', text: '主题A原正文', sendAt: baseTime, status: 1, version: 1 }],
+    [selfConflictNewUid, { topicUid: '', text: '服务端原正文', sendAt: baseTime, status: 1, version: 1 }],
+  ])
+  const precheckCounts = new Map<string, number>()
+
   const fetchImpl = vi.fn(async (urlInput, init) => {
     const path = new URL(String(urlInput)).pathname
     const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
     requests.push({ path, body })
-    if (path === '/api/v1/records/create') {
-      const uid = String(body.record_uid)
+    const uid = String(body.record_uid ?? '')
+    if (path === '/api/v1/records/create' || path === '/api/v1/topics/records/create') {
       if (uid === selfWithin5mV2Uid && failSelfInitial) {
         return new Response(JSON.stringify({ code: 50000, message: 'lost initial response' }), { status: 500 })
       }
-      return new Response(JSON.stringify({ code: 40001, message: 'record version conflict' }), { status: 200 })
-    }
-    if (path === '/api/v1/topics/records/create') {
-      return new Response(JSON.stringify({ code: 40001, message: 'record version conflict' }), { status: 200 })
+      // Race simulation: record lands on server AFTER precheck saw not_accepted and BEFORE create arrives.
+      if (uid === topicRaceExactUid && !serverRecords.has(uid)) {
+        serverRecords.set(uid, { topicUid: 'topic-A', text: '#重放 正确正文', sendAt: baseTime, status: 1, version: 1 })
+      }
+      if (uid === topicRaceConflictUid && !serverRecords.has(uid)) {
+        serverRecords.set(uid, { topicUid: 'topic-A', text: '主题A的另一条正文', sendAt: baseTime, status: 1, version: 1 })
+      }
+      const existing = serverRecords.get(uid)
+      if (existing) {
+        if (existing.version > 1 || existing.status !== 1) {
+          return new Response(JSON.stringify({ code: 40001, message: 'record version is stale' }), { status: 200 })
+        }
+        const incomingTopic = path === '/api/v1/topics/records/create' ? String(body.topic_uid ?? '') : ''
+        if (existing.topicUid === incomingTopic && existing.text === String(body.text_content ?? '') && existing.sendAt === Number(body.send_at)) {
+          return new Response(JSON.stringify({
+            code: 0,
+            data: path === '/api/v1/topics/records/create'
+              ? { record_uid: uid, record_status: existing.status, topic_uid: incomingTopic, version: existing.version, send_at: existing.sendAt }
+              : { record_uid: uid, status: existing.status, version: existing.version, send_at: existing.sendAt },
+          }), { status: 200 })
+        }
+        return new Response(JSON.stringify({ code: 40001, message: 'record core has conflict in same version' }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ code: 40001, message: 'record core has conflict in same version' }), { status: 200 })
     }
     if (path === '/api/v1/records/receipt/get') {
-      const uid = String(body.record_uid)
-      if (uid === topicV2Uid || uid === selfWithin5mV2Uid || uid === directRichSelfV2Uid) {
-        return new Response(JSON.stringify({
-          code: 0,
-          data: {
-            record_uid: uid, revision_uid: '', accepted: true, accepted_version: 1,
-            accepted_at: baseTime, record_exists: true, record_status: 1, current_version: 2, completion_status: 'completed',
-          },
-        }), { status: 200 })
-      }
-      if (uid === topicDeletedUid || uid === directRichTopicDeletedUid) {
-        return new Response(JSON.stringify({
-          code: 0,
-          data: {
-            record_uid: uid, revision_uid: '', accepted: true, accepted_version: 1,
-            accepted_at: baseTime, record_exists: true, record_status: 2, current_version: 2, completion_status: 'completed',
-          },
-        }), { status: 200 })
+      const count = (precheckCounts.get(uid) ?? 0) + 1
+      precheckCounts.set(uid, count)
+      const existing = serverRecords.get(uid)
+      if (!existing) {
+        return new Response(JSON.stringify({ code: 0, data: { record_uid: uid, accepted: false, record_exists: false } }), { status: 200 })
       }
       return new Response(JSON.stringify({
         code: 0,
-        data: { record_uid: uid, accepted: false, record_exists: false },
+        data: {
+          record_uid: uid, revision_uid: '', accepted: true, accepted_version: 1,
+          accepted_at: existing.sendAt, record_exists: true, record_status: existing.status,
+          current_version: existing.version, completion_status: 'completed',
+        },
       }), { status: 200 })
     }
     if (path === '/api/v1/records/tags/set') {
@@ -1322,9 +1346,11 @@ it('reconciles 40001 stale-version create rejections via /records/receipt/get ac
   try {
     const runtime = new ServiceRuntime(config, sessions, db, fetchImpl)
     const sourcePort = {
-      openSourceRef: async (ref: string) => ref === 'topic-source'
-        ? { kind: 'topic' as const, ownerRef: 'topic-1' }
-        : { kind: 'send_to_self' as const, ownerRef: 'self' },
+      openSourceRef: async (ref: string) => ref === 'topic-A'
+        ? { kind: 'topic' as const, ownerRef: 'topic-A' }
+        : ref === 'topic-B'
+          ? { kind: 'topic' as const, ownerRef: 'topic-B' }
+          : { kind: 'send_to_self' as const, ownerRef: 'self' },
       sourceScopeKey: async (s: { kind: string; ownerRef: string }) => `${s.kind}:${s.ownerRef}`,
     }
     const record = new RecordService(runtime, {} as never, sourcePort as never)
@@ -1333,56 +1359,69 @@ it('reconciles 40001 stale-version create rejections via /records/receipt/get ac
       runtime, sourcePort as never, {} as never, {} as never, record, {} as never, {} as never, {} as never, realtime as never,
     )
 
-    // Seed <5m pending self note whose first response was lost.
+    // Seed <5m frozen pending self note whose first response was lost, then edited to v2 on server.
     vi.setSystemTime(baseTime)
     await expect(chat.sendSourceText('self-source', '#标签 五分钟内被编辑', { recordUid: selfWithin5mV2Uid }))
       .resolves.toMatchObject({ localState: 'failed' })
     failSelfInitial = false
+    serverRecords.set(selfWithin5mV2Uid, { topicUid: '', text: '他端新版v2正文', sendAt: baseTime, status: 1, version: 2 })
 
     requests.length = 0
     vi.setSystemTime(retryWithin5m)
 
-    // 1. Ordinary topic direct sendSourceText hitting 40001 reconciles via receipt for v2 active & deleted.
-    const topicV2 = await chat.sendSourceText('topic-source', '#标签 主题直发重放', { recordUid: topicV2Uid })
-    expect(topicV2).toMatchObject({
-      itemUid: topicV2Uid, status: 1, sendAtMillis: baseTime, recordVersion: 2, contentSuperseded: true, localState: 'synced',
-    })
-    expect(topicV2.messageActionRef).toBeUndefined()
-    expect(topicV2.recordTopicAssignmentRef).toBeUndefined()
-
-    const topicDeleted = await chat.sendSourceText('topic-source', '#标签 主题删除重放', { recordUid: topicDeletedUid })
-    expect(topicDeleted).toMatchObject({
-      itemUid: topicDeletedUid, status: 2, sendAtMillis: baseTime, recordVersion: 2, contentSuperseded: true, localState: 'synced',
-    })
-    expect(topicDeleted.messageActionRef).toBeUndefined()
-
-    // Genuine 40001 rejection (receipt not_accepted) preserves original 40001 error.
-    await expect(chat.sendSourceText('topic-source', '真正被拒内容', { recordUid: topicRejectedUid }))
+    // 1. Conflicting direct sends with existing Topic A UID (different body in Topic A, or moved to Topic B) MUST reject with 40001 and NEVER sign refs or sync tags.
+    await expect(chat.sendSourceText('topic-A', '#冲突 改了正文', { recordUid: existingTopicAUid }))
       .rejects.toMatchObject({ code: 'arkme-code-40001' })
+    await expect(chat.sendSourceText('topic-B', '主题A原正文', { recordUid: existingTopicAUid }))
+      .rejects.toMatchObject({ code: 'arkme-code-40001' })
+    const richAsset = { fileAssetUid: 'asset-direct-rich-1', fileName: 'direct.png', mimeType: 'image/png', size: 128, fileKind: 1 as const }
+    await expect(chat.sendSourceRich('topic-B', { textContent: '主题A原正文', assets: [richAsset] }, { recordUid: existingTopicAUid }))
+      .rejects.toMatchObject({ code: 'arkme-code-40001' })
+    // Brand-new self send reusing an existing UID with conflicting body must NOT mark local text synced!
+    const conflictedSelf = await chat.sendSourceText('self-source', '#冲突 改写本地正文', { recordUid: selfConflictNewUid })
+    expect(conflictedSelf).toMatchObject({ itemUid: selfConflictNewUid, status: 0, localState: 'failed' })
+    expect(conflictedSelf.messageActionRef).toBeUndefined()
+    expect((await db.cachedSnapshot(42)).items.find(i => i.recordUid === selfConflictNewUid && i.localState === 'synced')).toBeUndefined()
+    expect(requests.filter(r => r.path === '/api/v1/records/receipt/get')).toEqual([])
 
-    // 2. <5m send_to_self direct text retry hitting 40001 reconciles via receipt and discards stale v0 pending row.
+    // 2. Frozen <5m retries hitting ErrRecordStaleVersion ("record version is stale") reconcile cleanly
+    //    with contentSuperseded (for both RecordService self text and durable FileTransfers sendSourceRich),
+    //    while <5m durable sendSourceRich hitting same-version body/topic conflict still rejects with 40001.
     const selfV2 = await chat.sendSourceText('self-source', '#标签 五分钟内被编辑', { recordUid: selfWithin5mV2Uid })
     expect(selfV2).toMatchObject({
       itemUid: selfWithin5mV2Uid, status: 1, sendAtMillis: baseTime, recordVersion: 2, contentSuperseded: true, localState: 'synced',
     })
     expect(selfV2.messageActionRef).toBeUndefined()
-    expect(await db.listPending(42)).toEqual([])
+    expect((await db.listPending(42)).find(i => i.recordUid === selfWithin5mV2Uid)).toBeUndefined()
 
-    // 3. Direct sendSourceRich (without refreshStalePersonalSendAt) hitting 40001 reconciles on both self and topic.
-    const richAsset = { fileAssetUid: 'asset-direct-rich-1', fileName: 'direct.png', mimeType: 'image/png', size: 128, fileKind: 1 as const }
-    const richSelfV2 = await chat.sendSourceRich('self-source', { textContent: '直发富文本', assets: [richAsset] }, { recordUid: directRichSelfV2Uid })
-    expect(richSelfV2).toMatchObject({
-      itemUid: directRichSelfV2Uid, status: 1, sendAtMillis: baseTime, recordVersion: 2, contentSuperseded: true, localState: 'synced',
+    const durableWithin5mV2 = await chat.sendSourceRich('self-source', { textContent: '#标签 五分钟内被编辑', sendAtMillis: baseTime }, {
+      recordUid: selfWithin5mV2Uid, allowPlainText: true, refreshStalePersonalSendAt: true,
     })
-    expect(richSelfV2.messageActionRef).toBeUndefined()
-
-    const richTopicDel = await chat.sendSourceRich('topic-source', { textContent: '主题富文本', assets: [richAsset] }, { recordUid: directRichTopicDeletedUid })
-    expect(richTopicDel).toMatchObject({
-      itemUid: directRichTopicDeletedUid, status: 2, sendAtMillis: baseTime, recordVersion: 2, contentSuperseded: true, localState: 'synced',
+    expect(durableWithin5mV2).toMatchObject({
+      itemUid: selfWithin5mV2Uid, status: 1, sendAtMillis: baseTime, recordVersion: 2, contentSuperseded: true, localState: 'synced',
     })
-    expect(richTopicDel.messageActionRef).toBeUndefined()
+    expect(durableWithin5mV2.messageActionRef).toBeUndefined()
+    await expect(chat.sendSourceRich('topic-B', { textContent: '主题A原正文', sendAtMillis: baseTime }, {
+      recordUid: existingTopicAUid, allowPlainText: true, refreshStalePersonalSendAt: true,
+    })).rejects.toMatchObject({ code: 'arkme-code-40001' })
 
-    // No stale tag syncs were fired for any superseded record.
+    // 3. >5m refreshed durable retry race against active v1:
+    //    - Exact command replay succeeds because server verifies identical (topic_uid, text, accepted_at).
+    //    - Conflicting target topic (Topic B vs Topic A) STILL rejects with 40001 on replay and NEVER signs refs or syncs tags.
+    requests.length = 0
+    vi.setSystemTime(retryAfter5m)
+    const exactRaceRes = await chat.sendSourceRich('topic-A', { textContent: '#重放 正确正文', sendAtMillis: baseTime }, {
+      recordUid: topicRaceExactUid, allowPlainText: true, refreshStalePersonalSendAt: true,
+    })
+    expect(exactRaceRes).toMatchObject({ itemUid: topicRaceExactUid, status: 1, sendAtMillis: baseTime, recordVersion: 1, localState: 'synced' })
+    expect(exactRaceRes.messageActionRef).toBeTruthy()
+    expect(exactRaceRes.recordTopicAssignmentRef).toBeTruthy()
+    expect(requests.filter(r => r.path === '/api/v1/records/tags/set').map(r => r.body.record_uid)).toEqual([topicRaceExactUid])
+
+    requests.length = 0
+    await expect(chat.sendSourceRich('topic-B', { textContent: '#冲突 换了主题', sendAtMillis: baseTime }, {
+      recordUid: topicRaceConflictUid, allowPlainText: true, refreshStalePersonalSendAt: true,
+    })).rejects.toMatchObject({ code: 'arkme-code-40001' })
     expect(requests.filter(r => r.path === '/api/v1/records/tags/set')).toEqual([])
 
     // 4. Forwarded topic excerpt hitting 40001 does NOT query receipt and preserves frozen rejection semantics.
@@ -1390,7 +1429,7 @@ it('reconciles 40001 stale-version create rejections via /records/receipt/get ac
     const quote = '原文片段'
     const forwardText = `${quote}\n\n附言`
     const frozenDigest = createHash('sha256').update(quote).digest('hex')
-    await expect(chat.sendSourceExcerpt('topic-source', forwardText, {
+    await expect(chat.sendSourceExcerpt('topic-A', forwardText, {
       schema_version: 1,
       kind: 'forward',
       quote_start: 0,

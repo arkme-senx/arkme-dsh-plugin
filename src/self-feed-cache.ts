@@ -23,6 +23,7 @@ export class SelfFeedCache {
       );
       CREATE TABLE IF NOT EXISTS self_feed_locks (environment TEXT,user_id INTEGER,uid TEXT,PRIMARY KEY(environment,user_id,uid));
       CREATE TABLE IF NOT EXISTS self_feed_deletions (environment TEXT,user_id INTEGER,uid TEXT,version INTEGER NOT NULL,PRIMARY KEY(environment,user_id,uid));
+      CREATE TABLE IF NOT EXISTS self_feed_min_versions (environment TEXT NOT NULL,user_id INTEGER NOT NULL,uid TEXT NOT NULL,version INTEGER NOT NULL,PRIMARY KEY(environment,user_id,uid));
       CREATE TABLE IF NOT EXISTS self_feed_heads (environment TEXT,user_id INTEGER,ticket INTEGER,first_uid TEXT,PRIMARY KEY(environment,user_id));
     `)
     if (!db.prepare('PRAGMA table_info(self_feed_flights)').all().some(column => column.name === 'write_uid')) {
@@ -85,9 +86,78 @@ export class SelfFeedCache {
     }
   }
 
+  /**
+   * Reconciles a personal record send receipt whose server record was already edited (v2+)
+   * or deleted/non-active directly in the disk cache, invalidating stale in-flight tickets:
+   * - Active edit receipt (status === 1, version V >= 2): evicts cached rows with version <= V - 1
+   *   (or pending copies) and raises self_feed_min_versions to V - 1 (without marking the active
+   *   record deleted in self_feed_deletions, so active progressive attachment tasks remain visible
+   *   and retryable while stale v1 commits/acknowledgements are blocked).
+   * - Deletion receipt (status !== 1, version V): evicts cached rows with version <= V and records
+   *   a self_feed_deletions floor at V, preserving strictly newer restored rows (> V) via a version
+   *   floor instead of hiding them.
+   */
+  reconcileSupersededReceipt(environment: string, user: number, recordUid: string, status: number, version?: number): void {
+    if (!recordUid) return
+    const deleted = status !== 1
+    const normalizedVersion = typeof version === 'number' && Number.isSafeInteger(version) && version > 0 ? version : undefined
+    const staleThreshold = deleted ? (normalizedVersion ?? 1) : (normalizedVersion !== undefined ? normalizedVersion - 1 : 1)
+    this.db.exec('SAVEPOINT reconcile_self_feed_receipt')
+    try {
+      const existingRow = this.db.prepare('SELECT body FROM self_feed_rows WHERE environment=? AND user_id=? AND uid=?')
+        .get(environment, user, recordUid) as { body: string } | undefined
+      let preserveNewerRow = false
+      if (existingRow !== undefined) {
+        try {
+          const parsed = JSON.parse(existingRow.body) as Partial<ArkmeTimelineItem>
+          const rawVersion = parsed.recordVersion ?? parsed.version
+          const existingVersion = typeof rawVersion === 'number' && Number.isSafeInteger(rawVersion) && rawVersion > 0 ? rawVersion : 0
+          const isPendingCopy = parsed.status === 0
+            || parsed.awaitingTimelineProjection === true
+            || parsed.localState === 'pending'
+            || parsed.localState === 'failed'
+          preserveNewerRow = !isPendingCopy && existingVersion > staleThreshold
+        } catch {
+          preserveNewerRow = false
+        }
+      }
+      if (preserveNewerRow) {
+        this.db.prepare('DELETE FROM self_feed_flights WHERE environment=? AND user_id=? AND write_uid=?')
+          .run(environment, user, recordUid)
+        this.db.prepare(`INSERT INTO self_feed_min_versions VALUES(?,?,?,?) ON CONFLICT(environment,user_id,uid)
+          DO UPDATE SET version=max(version,excluded.version)`)
+          .run(environment, user, recordUid, staleThreshold)
+      } else {
+        this.db.prepare('DELETE FROM self_feed_flights WHERE environment=? AND user_id=? AND (write_uid IS NULL OR write_uid=?)')
+          .run(environment, user, recordUid)
+        this.db.prepare('DELETE FROM self_feed_ranges WHERE environment=? AND user_id=?')
+          .run(environment, user)
+        if (deleted) {
+          this.db.prepare(`INSERT INTO self_feed_deletions VALUES(?,?,?,?) ON CONFLICT(environment,user_id,uid)
+            DO UPDATE SET version=max(version,excluded.version)`)
+            .run(environment, user, recordUid, staleThreshold)
+        } else {
+          this.db.prepare(`INSERT INTO self_feed_min_versions VALUES(?,?,?,?) ON CONFLICT(environment,user_id,uid)
+            DO UPDATE SET version=max(version,excluded.version)`)
+            .run(environment, user, recordUid, staleThreshold)
+        }
+        if (existingRow !== undefined) {
+          this.db.prepare('DELETE FROM self_feed_rows WHERE environment=? AND user_id=? AND uid=?')
+            .run(environment, user, recordUid)
+        }
+      }
+      this.db.exec('RELEASE reconcile_self_feed_receipt')
+    } catch (error) {
+      this.db.exec('ROLLBACK TO reconcile_self_feed_receipt; RELEASE reconcile_self_feed_receipt')
+      throw error
+    }
+  }
+
   needsDeletionTrim(environment: string, user: number): boolean {
     return !!this.db.prepare('SELECT 1 FROM self_feed_deletions WHERE environment=? AND user_id=? LIMIT 1 OFFSET ?')
       .get(environment, user, MAX_ROWS)
+      || !!this.db.prepare('SELECT 1 FROM self_feed_min_versions WHERE environment=? AND user_id=? LIMIT 1 OFFSET ?')
+        .get(environment, user, MAX_ROWS)
   }
 
   trimDeletions(environment: string, user: number, retainedTaskUids: readonly string[]): void {
@@ -99,6 +169,9 @@ export class SelfFeedCache {
       AND NOT EXISTS (SELECT 1 FROM record_cache WHERE user_id=self_feed_deletions.user_id
         AND record_uid=self_feed_deletions.uid AND sync_state IN ('pending','failed'))`)
       .run(environment, user, environment, user, MAX_ROWS, JSON.stringify(retainedTaskUids))
+    this.db.prepare(`DELETE FROM self_feed_min_versions WHERE environment=? AND user_id=?
+      AND rowid IN (SELECT rowid FROM self_feed_min_versions WHERE environment=? AND user_id=? ORDER BY rowid DESC LIMIT -1 OFFSET ?)`)
+      .run(environment, user, environment, user, MAX_ROWS)
   }
 
   updateLocks(environment: string, user: number, locked: ReadonlySet<string>): void {
@@ -156,11 +229,16 @@ export class SelfFeedCache {
       const ids = page.items.map(item => item.itemUid)
       const deletions = this.db.prepare(`SELECT uid,version FROM self_feed_deletions
         WHERE environment=? AND user_id=? AND uid IN (SELECT value FROM json_each(?))`).all(environment, user, JSON.stringify(ids))
+      const minVersions = this.db.prepare(`SELECT uid,version FROM self_feed_min_versions
+        WHERE environment=? AND user_id=? AND uid IN (SELECT value FROM json_each(?))`).all(environment, user, JSON.stringify(ids))
       const versions = new Map(page.items.map(item => [item.itemUid, item.recordVersion ?? item.version ?? 0]))
       const publish = !!claimed.changes && !newer && !this.lockedSubset(environment, user, ids).size
         && deletions.every(row => (versions.get(String(row.uid)) ?? 0) > Number(row.version))
+        && minVersions.every(row => (versions.get(String(row.uid)) ?? 0) > Number(row.version))
       if (publish) {
         if (deletions.length) this.db.prepare(`DELETE FROM self_feed_deletions WHERE environment=? AND user_id=?
+          AND uid IN (SELECT value FROM json_each(?))`).run(environment, user, JSON.stringify(ids))
+        if (minVersions.length) this.db.prepare(`DELETE FROM self_feed_min_versions WHERE environment=? AND user_id=?
           AND uid IN (SELECT value FROM json_each(?))`).run(environment, user, JSON.stringify(ids))
         this.db.prepare('INSERT INTO self_feed_ranges VALUES(?,?,?,?,?,?,?)').run(ticket, environment, user,
           upper?.sendAtMillis ?? null, upper?.itemUid ?? null, lower?.sendAtMillis ?? null, lower?.itemUid ?? null)
@@ -213,7 +291,11 @@ export class SelfFeedCache {
     try {
       const claimed = this.db.prepare('DELETE FROM self_feed_flights WHERE environment=? AND user_id=? AND ticket=? AND write_uid=?')
         .run(environment, user, ticket, item.itemUid)
-      if (claimed.changes && !this.hiddenLocalSubset(environment, user, [item.itemUid]).size && Number.isSafeInteger(item.sendAtMillis)) {
+      const minVersionRow = this.db.prepare('SELECT version FROM self_feed_min_versions WHERE environment=? AND user_id=? AND uid=?')
+        .get(environment, user, item.itemUid) as { version: number } | undefined
+      const ackVersion = item.recordVersion ?? item.version ?? 1
+      const blockedByMinVersion = minVersionRow !== undefined && ackVersion <= Number(minVersionRow.version)
+      if (claimed.changes && !blockedByMinVersion && !this.hiddenLocalSubset(environment, user, [item.itemUid]).size && Number.isSafeInteger(item.sendAtMillis)) {
         const body = JSON.stringify(item)
         const bytes = Buffer.byteLength(body)
         if (bytes <= MAX_ROW_BYTES) {

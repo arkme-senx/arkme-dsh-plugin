@@ -1360,6 +1360,129 @@ describe('RecordService', () => {
     }
   })
 
+  it('reconciles persisted self_feed_rows in real SQLite on v2 edit/delete receipt so offline reopen cannot resurface stale v1 while preserving restored v3 (R7-001)', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const directory = await mkdtemp(join(tmpdir(), 'arkme-r7-self-feed-reconcile-'))
+    let db: ArkmeLocalDatabase | undefined
+    try {
+      const t0 = 1_700_000_000_000
+      const t10 = t0 + 10 * 60 * 1000
+      const editedUid = '88888888-8888-4888-8888-888888888881'
+      const deletedUid = '88888888-8888-4888-8888-888888888882'
+      const restoredUid = '88888888-8888-4888-8888-888888888883'
+      const sessions: ArkmeSessionStore = {
+        async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+        async write() {}, async delete() {},
+      }
+      db = new ArkmeLocalDatabase(directory, new ArkmeStateStore(directory))
+      const baseItem = (uid: string, text: string, version: number) => ({
+        itemUid: uid, title: '', textContent: text, textFormat: 'plain' as const,
+        sendAtMillis: t0, senderName: '我', isMe: true, status: 1, version, recordVersion: version,
+      })
+
+      // Seed both pending_writes AND persisted self_feed_rows (v1 for edited/deleted, already-restored v3 for restoredUid).
+      await db.putPending(42, { recordUid: editedUid, textContent: '旧v1待编辑正文', createdAtMillis: t0, sendAtMillis: t0, attempts: 1 })
+      await db.putPending(42, { recordUid: deletedUid, textContent: '旧v1待删除正文', createdAtMillis: t0, sendAtMillis: t0, attempts: 1 })
+      await db.putPending(42, { recordUid: restoredUid, textContent: '旧v1已恢复正文', createdAtMillis: t0, sendAtMillis: t0, attempts: 1 })
+      const seedTicket = db.selfFeed.reserve('test', 42)
+      expect(db.selfFeed.commit('test', 42, seedTicket, undefined, {
+        items: [
+          baseItem(editedUid, '磁盘旧v1待编辑正文', 1),
+          baseItem(deletedUid, '磁盘旧v1待删除正文', 1),
+          baseItem(restoredUid, '回收站恢复后的磁盘v3正文', 3),
+        ],
+        hasMore: false,
+      })).toBe(true)
+
+      // Start an older read flight BEFORE reconciliation to ensure stale in-flight commits are invalidated.
+      const staleReadTicket = db.selfFeed.reserve('test', 42)
+
+      const fetchImpl = vi.fn(async (input, init) => {
+        const path = new URL(String(input)).pathname
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        const uid = String(body.record_uid)
+        if (path === '/api/v1/records/receipt/get') {
+          if (uid === editedUid) {
+            return new Response(JSON.stringify({
+              code: 0,
+              data: { record_uid: uid, revision_uid: '', accepted: true, accepted_version: 1, accepted_at: t0, record_exists: true, record_status: 1, current_version: 2, completion_status: 'completed' },
+            }), { status: 200 })
+          }
+          return new Response(JSON.stringify({
+            code: 0,
+            data: { record_uid: uid, revision_uid: '', accepted: true, accepted_version: 1, accepted_at: t0, record_exists: true, record_status: 2, current_version: 2, completion_status: 'completed' },
+          }), { status: 200 })
+        }
+        throw new Error(`unexpected ${path}`)
+      }) as typeof fetch
+
+      vi.setSystemTime(t10)
+      const runtime = new ServiceRuntime(config, sessions, db, fetchImpl)
+      const service = new RecordService(runtime, {} as never, {} as never)
+
+      await expect(service.retryPending(editedUid)).resolves.toEqual({ recordUid: editedUid, status: 1, sendAtMillis: t0, recordVersion: 2, contentSuperseded: true })
+      await expect(service.retryPending(deletedUid)).resolves.toEqual({ recordUid: deletedUid, status: 2, sendAtMillis: t0, recordVersion: 2, contentSuperseded: true })
+      await expect(service.retryPending(restoredUid)).resolves.toEqual({ recordUid: restoredUid, status: 2, sendAtMillis: t0, recordVersion: 2, contentSuperseded: true })
+
+      // Active v2 edits and preserved restored v3 records MUST NOT enter hiddenLocalSubset (so active
+      // progressive attachment tasks remain visible/retryable), while deleted records are hidden.
+      expect(db.selfFeed.hiddenLocalSubset('test', 42, [editedUid, deletedUid, restoredUid])).toEqual(new Set([deletedUid]))
+
+      // Stale in-flight read ticket from before reconciliation must fail to commit stale v1 back to disk.
+      expect(db.selfFeed.commit('test', 42, staleReadTicket, undefined, {
+        items: [baseItem(editedUid, '迟到的旧v1正文', 1)],
+        hasMore: false,
+      })).toBe(false)
+
+      // A late stale v1 write acknowledgement is also blocked by self_feed_min_versions.
+      const staleAckTicket = db.selfFeed.reserve('test', 42, editedUid)
+      db.selfFeed.acknowledge('test', 42, staleAckTicket, baseItem(editedUid, '迟到的本地ack旧v1', 1))
+      expect(db.selfFeed.read('test', 42, undefined, 20).find(i => i.itemUid === editedUid)).toBeUndefined()
+
+      // Even a brand-new read ticket returning stale v1 (or deleted v2) is blocked by self_feed_min_versions/self_feed_deletions;
+      // authoritative v2 (for edit) and restored v3 (for delete) are accepted.
+      const staleFreshTicket = db.selfFeed.reserve('test', 42)
+      expect(db.selfFeed.commit('test', 42, staleFreshTicket, undefined, {
+        items: [baseItem(editedUid, '再次返回的旧v1', 1)],
+        hasMore: false,
+      })).toBe(false)
+      const staleDeletedTicket = db.selfFeed.reserve('test', 42)
+      expect(db.selfFeed.commit('test', 42, staleDeletedTicket, undefined, {
+        items: [baseItem(deletedUid, '删除前的v2', 2)],
+        hasMore: false,
+      })).toBe(false)
+      const staleRestoredTicket = db.selfFeed.reserve('test', 42)
+      expect(db.selfFeed.commit('test', 42, staleRestoredTicket, undefined, {
+        items: [baseItem(restoredUid, '旧v2不能覆盖v3', 2)],
+        hasMore: false,
+      })).toBe(false)
+
+      // Simulate offline reopen after remote refresh failure: reopen SQLite from disk!
+      db.close()
+      db = new ArkmeLocalDatabase(directory, new ArkmeStateStore(directory))
+      const offlineItems = db.selfFeed.read('test', 42, undefined, 20)
+      expect(offlineItems.map(i => [i.itemUid, i.textContent, i.recordVersion])).toEqual([
+        [restoredUid, '回收站恢复后的磁盘v3正文', 3],
+      ])
+
+      // Later authoritative v2 edit & v3 restored commits succeed cleanly.
+      const freshV2Ticket = db.selfFeed.reserve('test', 42)
+      expect(db.selfFeed.commit('test', 42, freshV2Ticket, undefined, {
+        items: [
+          baseItem(editedUid, '权威新版v2正文', 2),
+          baseItem(deletedUid, '回收站恢复后的v3正文', 3),
+          baseItem(restoredUid, '回收站恢复后的磁盘v3正文', 3),
+        ],
+        hasMore: false,
+      })).toBe(true)
+      expect(db.selfFeed.read('test', 42, undefined, 20).map(i => i.itemUid).sort()).toEqual([editedUid, deletedUid, restoredUid].sort())
+    } finally {
+      db?.close()
+      await rm(directory, { recursive: true, force: true })
+      vi.useRealTimers()
+    }
+  })
+
   it('keeps an accepted record synced when post-commit tag projection sync fails', async () => {
     const sessions: ArkmeSessionStore = {
       async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },

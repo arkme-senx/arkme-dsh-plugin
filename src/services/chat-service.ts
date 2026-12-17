@@ -140,8 +140,10 @@ import {
   arkmeRecordCaptureContextPayload,
   isAuthoritativeActiveV1Record,
   isRecordCreateRejection,
+  isRecordStaleVersionError,
   parsePositiveRecordInt,
   readPersonalRecordWriteReceipt,
+  reconcileSelfFeedSuperseded,
   RecordService,
   STALE_PERSONAL_SEND_AT_MS,
   type PersonalRecordWriteReceipt,
@@ -5358,7 +5360,7 @@ nextPublic = next
           send_at: sendAt,
         }),
         ...(options.sendAtMillis === undefined ? {} : { initialSendAtMillis: options.sendAtMillis }),
-        canReconcileCreateRejection: excerpt.kind !== 'forward',
+        canReconcileCreateRejection: false,
         title: '',
         textContent: text,
         tagText: own,
@@ -5459,6 +5461,7 @@ nextPublic = next
             send_at: sendAt,
           }),
           initialSendAtMillis: sendAtMillis,
+          canReconcileCreateRejection: false,
           title: '',
           textContent: text,
           textFormat: 'plain',
@@ -6070,7 +6073,7 @@ nextPublic = next
           buildBody: personalBody,
           initialSendAtMillis: sendAtMillis,
           ...(queuedSendAtMillis === undefined ? {} : { queuedSendAtMillis }),
-          ...(options.refreshStalePersonalSendAt === true ? { refreshStalePersonalSendAt: true } : {}),
+          ...(options.refreshStalePersonalSendAt === true ? { refreshStalePersonalSendAt: true, canReconcileCreateRejection: true } : { canReconcileCreateRejection: false }),
           trackWriteOutcome: true,
           title,
           textContent,
@@ -6389,8 +6392,11 @@ nextPublic = next
           // edited (v2+) or deleted records remain uncertain until server worker marks completion.
           return receipt.currentVersion === 1 && receipt.recordStatus === 1 ? false : undefined
         }
-        await this.realtime?.invalidateRecordProjection?.({ contentOnly: true })
         const activeV1 = isAuthoritativeActiveV1Record(receipt.recordStatus, receipt.currentVersion)
+        if (!activeV1) {
+          reconcileSelfFeedSuperseded(this.runtime, session.userId, input.recordUid, receipt.recordStatus, receipt.currentVersion)
+        }
+        await this.realtime?.invalidateRecordProjection?.({ contentOnly: true })
         return {
           sourceRef: input.sourceRef,
           itemUid: input.recordUid,
@@ -6418,6 +6424,9 @@ nextPublic = next
       const detailSendAt = parsePositiveRecordInt(core.send_at)
       const detailVersion = parsePositiveRecordInt(core.version)
       const detailActiveV1 = isAuthoritativeActiveV1Record(1, detailVersion)
+      if (!detailActiveV1) {
+        reconcileSelfFeedSuperseded(this.runtime, session.userId, input.recordUid, 1, detailVersion)
+      }
       return {
         sourceRef: input.sourceRef,
         itemUid: input.recordUid,
@@ -8506,8 +8515,13 @@ nextPublic = next
       ...(input.swallowInvalidateError === undefined ? {} : { swallowInvalidateError: input.swallowInvalidateError }),
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     })
-    const settlePersonalReceipt = async (receipt: Extract<PersonalRecordWriteReceipt, { state: 'accepted' }>) => {
-      if (receipt.completionStatus === 'completed') {
+    const settlePersonalReceipt = async (
+      receipt: Extract<PersonalRecordWriteReceipt, { state: 'accepted' }>,
+      mode: 'precheck' | 'after-rejection',
+      attemptedSendAt?: number,
+    ) => {
+      const receiptActiveV1 = isAuthoritativeActiveV1Record(receipt.recordStatus, receipt.currentVersion)
+      if (receipt.completionStatus === 'completed' && (mode === 'precheck' || !receiptActiveV1)) {
         return await finish(
           input.recordUid,
           receipt.recordStatus,
@@ -8515,9 +8529,12 @@ nextPublic = next
           receipt.acceptedAt,
         )
       }
-      if (!isAuthoritativeActiveV1Record(receipt.recordStatus, receipt.currentVersion)) {
+      if (!receiptActiveV1) {
         // Record was edited or deleted while completion is still pending; do not replay v1 create.
         throw new ArkmePluginError('record-send-completion-pending', '记录已受理，服务端正在补齐同步，请稍后重试', true, 409, { writeOutcomeUnknown: true })
+      }
+      if (mode === 'after-rejection' && attemptedSendAt === receipt.acceptedAt) {
+        throw new ArkmePluginError('record-create-conflict-unverified', '原快记内容冲突，未结案', false, 409)
       }
       let replayed: Record<string, unknown>
       try {
@@ -8537,7 +8554,8 @@ nextPublic = next
           throw replayError
         }
         if (refreshedReceipt.state === 'accepted') {
-          if (refreshedReceipt.completionStatus === 'completed') {
+          const refreshedActiveV1 = isAuthoritativeActiveV1Record(refreshedReceipt.recordStatus, refreshedReceipt.currentVersion)
+          if (refreshedReceipt.completionStatus === 'completed' && !refreshedActiveV1) {
             return await finish(
               input.recordUid,
               refreshedReceipt.recordStatus,
@@ -8545,7 +8563,7 @@ nextPublic = next
               refreshedReceipt.acceptedAt,
             )
           }
-          if (!isAuthoritativeActiveV1Record(refreshedReceipt.recordStatus, refreshedReceipt.currentVersion)) {
+          if (!refreshedActiveV1) {
             throw new ArkmePluginError('record-send-completion-pending', '记录已受理，服务端正在补齐同步，请稍后重试', true, 409, { writeOutcomeUnknown: true })
           }
         }
@@ -8560,6 +8578,7 @@ nextPublic = next
     }
 
     let sendAtMillis = input.initialSendAtMillis
+    let refreshedSendAt = false
     if (
       input.refreshStalePersonalSendAt === true
       && input.queuedSendAtMillis !== undefined
@@ -8567,10 +8586,11 @@ nextPublic = next
     ) {
       const receipt = await readPersonalRecordWriteReceipt(this.runtime, session, input.recordUid, input.signal)
       if (receipt.state === 'accepted') {
-        return await settlePersonalReceipt(receipt)
+        return await settlePersonalReceipt(receipt, 'precheck')
       }
       if (receipt.state === 'not_accepted') {
         sendAtMillis = Date.now()
+        refreshedSendAt = sendAtMillis !== input.queuedSendAtMillis
       }
     }
     try {
@@ -8588,7 +8608,11 @@ nextPublic = next
         parsePositiveRecordInt(result.send_at) ?? sendAtMillis,
       )
     } catch (error) {
-      if (input.canReconcileCreateRejection === false || !isRecordCreateRejection(error)) throw error
+      // Only reconcile a 40001 create rejection for a frozen durable task when either we just observed
+      // not_accepted and refreshed send_at (race with an earlier attempt) or the backend explicitly
+      // returned ErrRecordStaleVersion ("record version is stale", i.e. server record is already v2+/deleted).
+      // Unfrozen direct sends and same-version payload/topic conflicts always preserve backend 40001 rejections.
+      if (input.canReconcileCreateRejection !== true || (!refreshedSendAt && !isRecordStaleVersionError(error)) || !isRecordCreateRejection(error)) throw error
       let receipt: PersonalRecordWriteReceipt
       try {
         receipt = await readPersonalRecordWriteReceipt(this.runtime, session, input.recordUid, input.signal)
@@ -8596,7 +8620,14 @@ nextPublic = next
         throw error
       }
       if (receipt.state === 'accepted') {
-        return await settlePersonalReceipt(receipt)
+        try {
+          return await settlePersonalReceipt(receipt, 'after-rejection', sendAtMillis)
+        } catch (settleError) {
+          if (settleError instanceof ArkmePluginError && settleError.code === 'record-create-conflict-unverified') {
+            throw error
+          }
+          throw settleError
+        }
       }
       throw error
     }
@@ -8635,6 +8666,8 @@ nextPublic = next
         input.tagStartOffset === undefined ? input.textFormat : undefined,
         input.tagStartOffset,
       )
+    } else {
+      reconcileSelfFeedSuperseded(this.runtime, session.userId, input.confirmedRecordUid, input.status, input.version)
     }
     if (input.swallowInvalidateError) {
       try { await this.realtime.invalidateRecordProjection({ contentOnly: true }) } catch { /* Accepted owner truth survives a local refresh failure. */ }
