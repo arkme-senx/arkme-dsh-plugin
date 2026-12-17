@@ -4758,7 +4758,7 @@ export function ArkmeSurface({
       const changed = !arkmeConversationTimelineContentEqual(cached, snapshot)
       const localWindowReplacement = !keepingLocalTail && !fellBackToDeferredLocal && (
         rebuiltFromLocalOlder
-        || (!rebuilt && cached?.unified?.windowTokens.length === 0 && (direction === 'refresh' || direction === 'initial' || intent === 'newer-refresh'))
+        || (cached?.unified?.windowTokens.length === 0 && (rebuilt || direction === 'refresh' || direction === 'initial' || intent === 'newer-refresh'))
       )
       const usesLocalSliceViewport = localWindowReplacement && intent !== 'return-to-latest'
       let localSliceCommitViewport: import('./conversation-memory-cache.js').ArkmeConversationViewportSnapshot | undefined

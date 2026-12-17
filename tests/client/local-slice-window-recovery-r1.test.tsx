@@ -871,4 +871,132 @@ describe('Local-only slice deterministic window recovery integration', () => {
     // scrollTop was adjusted to 220 so m2 remains at exact pixel offset 520 - 220 = 300!
     expect(body.scrollTop).toBe(220)
   })
+
+  it('enforces local-slice visible-row viewport gate on second around recovery after chat-timeline-window-invalid (R6-002)', async () => {
+    const direct: ArkmeSourceItem = {
+      ...baseGroup,
+      kind: 'private_chat',
+      sourceRef: 'source-direct-r6-002',
+      sourceKey: 'chat:direct-r6-002',
+    }
+    arkmeChatDirectory.publish([direct])
+    arkmeUi.selectSource(direct)
+
+    const card = makeWorldCard('world-tall-card-r6', 1, '私聊高卡片作者')
+    const m2 = makeMessage(2, '私聊相邻存活消息2')
+    const m0 = makeMessage(0, '私聊更早历史消息0')
+    const localSlice: ArkmeTimelinePage = {
+      ...makeLocalOnlySlice(direct, [card, m2]),
+      unified: { ...makeLocalOnlySlice(direct, [card, m2]).unified!, newerHasMore: true },
+    }
+
+    // rootRect is [100, 500]. Initially ONLY world-tall-card-r6 intersects the viewport;
+    // m2 is mounted offscreen below (layoutY=700 -> top=100+700-200=600 > 500).
+    const body = createBodyMock(200, 1600, 400)
+    const cardRow = {
+      dataset: { arkmeConversationRow: 'world-tall-card-r6' },
+      getBoundingClientRect: () => ({ top: 100 + 220 - body.scrollTop, bottom: 100 + 680 - body.scrollTop, height: 460 }),
+    }
+    const msgRow = {
+      dataset: { arkmeConversationRow: 'message:ev-msg-2', arkmeMessageItemUid: 'rec-2', arkmeMessageOwnerId: '7' },
+      getBoundingClientRect: () => ({ top: 100 + 700 - body.scrollTop, bottom: 100 + 750 - body.scrollTop, height: 50 }),
+    }
+    let aroundCalls = 0
+    let postCommitMsgLayoutY = 700
+    let phase2PreCommitMeasured = false
+    msgRow.getBoundingClientRect = () => {
+      const y = postCommitMsgLayoutY
+      if (body.scrollTop === 400 && aroundCalls === 4 && !phase2PreCommitMeasured) {
+        // First read at scrollTop=400 during around #4 is arkmeConversationVisibleRowAnchors (offset=300);
+        // right afterward React commits the rebuilt window without the tall card, shifting m2 up to layoutY=520.
+        phase2PreCommitMeasured = true
+        postCommitMsgLayoutY = 520
+      }
+      return {
+        top: 100 + y - body.scrollTop,
+        bottom: 100 + y + 50 - body.scrollTop,
+        height: 50,
+      }
+    }
+    body.querySelectorAll = () => phase2PreCommitMeasured ? [msgRow] : [cardRow, msgRow]
+
+    state.callArkme.mockImplementation(async (operation: string, params?: { cursor?: ArkmeTimelineCursor }) => {
+      if (operation === 'user.profile' || operation === 'user.profile.refresh') return { profile: null, cachedAtMillis: 1, revision: 1 }
+      if (operation === 'files.send.tasks') return []
+      if (operation === 'source.interwoven-moments') return { state: 'disabled', moments: [], preparedAtMillis: 1 }
+      if (operation === 'source.members') return { source: direct, items: [], total: 0, activeCount: 0 }
+      if (operation === 'conversation.viewport.read') {
+        return [[direct.sourceKey, { scrollTop: 200, stickToBottom: false, anchorId: 'world-tall-card-r6', anchorOffset: 20 }]]
+      }
+      if (operation === 'conversation.viewport.write') return { ok: true }
+      if (operation === 'source.timeline') {
+        const u = params?.cursor?.unified
+        if (u?.mode === 'initial' && u.cacheOnly === true) return localSlice
+        if (u?.mode === 'around') {
+          aroundCalls += 1
+          // Odd around calls hit chat-timeline-window-invalid (e.g. worldSubScopeDrift),
+          // triggering second around recovery (rebuilt=true) on the even calls.
+          if (aroundCalls % 2 === 1) {
+            throw new ArkmeClientError({
+              code: 'chat-timeline-window-invalid',
+              message: 'subscription scope changed',
+              retryable: false,
+            })
+          }
+          return {
+            source: direct,
+            items: [m0.item, m2.item],
+            hasMore: false,
+            unified: {
+              protocolVersion: 2,
+              events: [m0, m2],
+              windowTokens: [`tok-r6-002-${aroundCalls}`],
+              olderHasMore: false,
+              newerHasMore: true,
+              newerCursor: `newer-r6-002-${aroundCalls}`,
+              hasMore: false,
+              complete: true,
+              sources: CHAT_TIMELINE_SOURCES.map(src => ({
+                source: src,
+                status: src === 'messages' ? 'ready' : 'not_applicable',
+                itemCount: src === 'messages' ? 2 : 0,
+              })),
+            },
+          }
+        }
+      }
+      throw new Error(`unexpected operation: ${operation}`)
+    })
+
+    // Phase 1: First around returns chat-timeline-window-invalid; second around authoritatively
+    // omits the sole visible card leaving only offscreen neighbor m2 -> must REJECT and keep old slice!
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+        createNodeMock: element => element.props.className === 'arkme-conversation-body'
+          ? body
+          : element.props.style?.width === '100%' && element.props.style?.height === 1
+            ? { getBoundingClientRect: () => ({ top: 0, bottom: 1 }) }
+            : null,
+      })
+      await new Promise(resolve => setTimeout(resolve, 80))
+    })
+    expect(aroundCalls).toBe(2)
+    expect(renderedText(renderer!.toJSON())).toContain('对方发布了一条新的公开快记')
+    expect(renderedText(renderer!.toJSON())).not.toContain('私聊更早历史消息0')
+    expect(body.scrollTop).toBe(200)
+
+    // Phase 2: User scrolls down so m2 enters viewport (offset=300). Another refresh hits
+    // chat-timeline-window-invalid -> second around now commits with exact measured pixel offset!
+    body.scrollTop = 400
+    await act(async () => {
+      arkmeChatTimelineDelta.invalidateWindows([direct.sourceKey])
+      await new Promise(resolve => setTimeout(resolve, 120))
+    })
+
+    expect(aroundCalls).toBe(4)
+    expect(renderedText(renderer!.toJSON())).not.toContain('对方发布了一条新的公开快记')
+    expect(renderedText(renderer!.toJSON())).toContain('私聊更早历史消息0')
+    expect(renderedText(renderer!.toJSON())).toContain('私聊相邻存活消息2')
+    expect(body.scrollTop).toBe(220)
+  })
 })
