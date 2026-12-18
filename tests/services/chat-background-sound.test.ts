@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
-  ChatService, arkmeRichContentPayload, arkmeSnapshotBackgroundSoundState,
+  ChatService, arkmeReconcileCreationBackgroundPayload, arkmeRichContentPayload, arkmeSnapshotBackgroundSoundState,
 } from '../../src/services/chat-service.js'
 
 const normalAudio = {
@@ -146,6 +146,64 @@ describe('ChatService background-sound payload owner', () => {
     expect(arkmeSnapshotBackgroundSoundState({
       files: [{ file_asset_uid: 'ordinary-audio', file_kind: 2, mime_type: 'audio/mp4', content_file_role: 1 }],
     })).toBe('not-recorded')
+    expect(arkmeSnapshotBackgroundSoundState({
+      media_refs: [{
+        file_asset_uid: '',
+        content_file_role: 4,
+        binding_type: 4,
+        upload: { attachment_uid: 'pa-bg-1', generation: 1, kind: 2, state: 'pending', size: 12_345 },
+      }],
+    })).toBe('uploading')
+    expect(arkmeSnapshotBackgroundSoundState({
+      media_refs: [{
+        file_asset_uid: '',
+        content_file_role: 4,
+        binding_type: 4,
+        upload: { attachment_uid: 'pa-bg-1', generation: 1, kind: 2, state: 'failed', failure_code: 'upload_expired', size: 12_345 },
+      }],
+    })).toBe('failed')
+    expect(arkmeSnapshotBackgroundSoundState({
+      media_refs: [{
+        file_asset_uid: 'srv-bg-1',
+        content_file_role: 4,
+        binding_type: 4,
+        upload: { attachment_uid: 'pa-bg-1', generation: 1, kind: 2, state: 'ready', size: 12_345 },
+      }],
+    })).toBe('available')
+  })
+
+  it('reconciles creation v1 pending background slots against latest owner payload without mixing later audio', () => {
+    const v1 = {
+      media_refs: [{
+        file_asset_uid: '',
+        content_file_role: 4,
+        binding_type: 4,
+        sort_order: 0,
+        upload: { attachment_uid: 'pa-bg-v1', generation: 1, kind: 2, state: 'pending', size: 40_960 },
+      }],
+    }
+    const latest = {
+      media_refs: [
+        {
+          file_asset_uid: 'srv-bg-v1',
+          content_file_role: 4,
+          binding_type: 4,
+          sort_order: 0,
+          upload: { attachment_uid: 'pa-bg-v1', generation: 1, kind: 2, state: 'ready', size: 40_960 },
+        },
+        {
+          file_asset_uid: 'srv-later-bg',
+          content_file_role: 4,
+          binding_type: 4,
+          sort_order: 1,
+          upload: { attachment_uid: 'pa-later', generation: 1, kind: 2, state: 'ready', size: 40_960 },
+        },
+      ],
+    }
+    const reconciled = arkmeReconcileCreationBackgroundPayload(v1, latest)
+    expect(arkmeSnapshotBackgroundSoundState(reconciled)).toBe('available')
+    expect((reconciled.media_refs as unknown[]).length).toBe(1)
+    expect((reconciled.media_refs as Record<string, unknown>[])[0]!.file_asset_uid).toBe('srv-bg-v1')
   })
 })
 

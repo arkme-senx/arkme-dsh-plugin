@@ -9579,6 +9579,45 @@ export function ArkmeSurface({
       if (snapshotRequestRef.current === controller) snapshotRequestRef.current = undefined
     })
   }, [closeMessageMenu, source])
+  const snapshotActionRef = snapshot?.actionRef
+  const snapshotBackgroundState = snapshot?.detail?.backgroundSound
+  const snapshotLiveSignal = `${chatDelta.revision}:${chatDelta.invalidationRevision}:${sourceProjectionRevision}`
+  const snapshotLiveSignalRef = useRef<{ actionRef: string; signal: string } | undefined>(undefined)
+  useEffect(() => {
+    if (!activeConversation || source === undefined || snapshotActionRef === undefined
+      || (snapshotBackgroundState !== 'uploading' && snapshotBackgroundState !== 'failed')) {
+      snapshotLiveSignalRef.current = undefined
+      return
+    }
+    const previous = snapshotLiveSignalRef.current
+    if (previous === undefined || previous.actionRef !== snapshotActionRef) {
+      snapshotLiveSignalRef.current = { actionRef: snapshotActionRef, signal: snapshotLiveSignal }
+      return
+    }
+    if (previous.signal === snapshotLiveSignal) return
+    snapshotLiveSignalRef.current = { actionRef: snapshotActionRef, signal: snapshotLiveSignal }
+    const controller = new AbortController()
+    snapshotRequestRef.current?.abort()
+    snapshotRequestRef.current = controller
+    void callArkme<ArkmeMessageSnapshotDetail>('source.message-snapshot.detail', {
+      sourceRef: source.sourceRef,
+      actionRef: snapshotActionRef,
+    }, controller.signal).then(detail => {
+      if (controller.signal.aborted || snapshotRequestRef.current !== controller || !activeConversationRef.current) return
+      setSnapshot(current => {
+        if (current?.actionRef !== snapshotActionRef) return current
+        const { loadError: _loadError, ...rest } = current
+        return { ...rest, detail, loading: false }
+      })
+    }).catch(() => {
+      // Keep the existing uploading/failed detail visible on transient live refresh errors.
+    }).finally(() => {
+      if (snapshotRequestRef.current === controller) snapshotRequestRef.current = undefined
+    })
+    return () => {
+      controller.abort()
+    }
+  }, [activeConversation, source, snapshotActionRef, snapshotBackgroundState, snapshotLiveSignal])
   const openMessageReport = useCallback((item: ArkmeTimelineItem) => {
     if (!activeConversationRef.current) return
     closeMessageMenu()

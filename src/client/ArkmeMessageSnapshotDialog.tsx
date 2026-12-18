@@ -42,6 +42,7 @@ const styles = {
   error: { marginTop: 18, padding: '12px 14px', borderRadius: 12, background: arkmeTheme.dangerSoft, color: arkmeTheme.danger, fontSize: 14, lineHeight: '21px' },
   backgroundAction: { marginLeft: 8, padding: 0, border: 0, background: 'transparent', color: arkmeTheme.success, cursor: 'pointer', font: 'inherit', fontSize: 14, lineHeight: '20px' },
   backgroundPlayer: { minWidth: 0, display: 'flex', justifyContent: 'flex-end', color: arkmeTheme.text },
+  backgroundStatus: { display: 'inline-flex', alignItems: 'center', gap: 6, color: arkmeTheme.secondary },
   backgroundWaveform: { height: 20, display: 'inline-flex', alignItems: 'center', gap: 3, color: arkmeTheme.secondary, verticalAlign: 'middle' },
   backgroundWaveformBar: { width: 2, minWidth: 2, borderRadius: 2, background: 'currentColor' },
 } as const
@@ -126,30 +127,42 @@ export function ArkmeMessageSnapshotDialogContent({ item, detail, previewText, m
   const locationCapture = detail?.locationCapture ?? item.locationCapture
   const locationText = detail?.locationLabel?.trim() || locationDetailLabel(locationCapture)
   const backgroundSoundAvailable = detail?.backgroundSound === 'available'
+  const backgroundSoundUploading = detail?.backgroundSound === 'uploading'
+  const backgroundSoundFailed = detail?.backgroundSound === 'failed'
   const backgroundSoundPlayback = detail?.backgroundSoundPlayback
   const backgroundSoundPlaylist = backgroundSoundPlayback?.mediaUrls ?? backgroundSoundPlayback?.mediaRefs
     .filter(value => value.trim() !== '')
     .map(arkmeVoiceMediaUrl) ?? []
   const backgroundSoundCanEnable = !historical && !metadataUnavailable && backgroundSoundSupported && backgroundSoundEligibilityReason === 'eligible'
-  const backgroundSoundValue = (metadataUnavailable || historical && detail?.backgroundSound === 'unknown') && !backgroundSoundAvailable ? '未记录' : backgroundSoundPlaylist.length > 0 && backgroundSoundPlayback !== undefined
-    ? <div style={styles.backgroundPlayer}><ArkmeVoiceContent
-      sourceKey={`snapshot-background:${item.itemUid}`}
-      playlist={backgroundSoundPlaylist}
-      durationSeconds={backgroundSoundPlayback.durationSeconds}
-      contentLabel="背景音"
-      visualization={<SnapshotBackgroundWaveform amplitudes={backgroundSoundPlayback.amplitudes} />}
-    /></div>
-    : backgroundSoundAvailable ? '背景音暂不可播放'
-      : historical ? detail?.backgroundSound === 'disabled' ? '未开启背景音' : detail?.backgroundSound === 'not-recorded' ? '未录制背景音' : '未记录'
-      : !backgroundSoundSupported ? '当前运行环境不支持背景音'
-        : backgroundSoundEligibilityReason === 'membership-required' ? '免费版暂不支持背景音'
-          : backgroundSoundEligibilityReason === 'membership-unavailable' ? '暂时无法确认会员权益'
-            : backgroundSoundEnabled ? '未录制背景音' : '未开启背景音'
+  const backgroundSoundFailedText = detail?.backgroundSoundFailureCode === 'source_missing'
+    ? tr('背景音上传失败（原文件缺失）')
+    : detail?.backgroundSoundFailureCode === 'upload_cancelled'
+      ? tr('背景音上传已取消')
+      : tr('背景音上传失败')
+  const backgroundSoundValue = (metadataUnavailable || historical && detail?.backgroundSound === 'unknown') && !backgroundSoundAvailable && !backgroundSoundUploading && !backgroundSoundFailed ? '未记录'
+    : backgroundSoundPlaylist.length > 0 && backgroundSoundPlayback !== undefined
+      ? <div style={styles.backgroundPlayer}><ArkmeVoiceContent
+        sourceKey={`snapshot-background:${item.itemUid}`}
+        playlist={backgroundSoundPlaylist}
+        durationSeconds={backgroundSoundPlayback.durationSeconds}
+        contentLabel="背景音"
+        visualization={<SnapshotBackgroundWaveform amplitudes={backgroundSoundPlayback.amplitudes} />}
+      /></div>
+      : backgroundSoundUploading
+        ? <span role="status" style={styles.backgroundStatus} data-arkme-snapshot-bg-status="uploading">{tr('背景音上传中...')}</span>
+        : backgroundSoundFailed
+          ? <span role="status" style={styles.backgroundStatus} data-arkme-snapshot-bg-status="failed">{backgroundSoundFailedText}</span>
+          : backgroundSoundAvailable ? '背景音暂不可播放'
+            : historical ? detail?.backgroundSound === 'disabled' ? '未开启背景音' : detail?.backgroundSound === 'not-recorded' ? '未录制背景音' : '未记录'
+              : !backgroundSoundSupported ? '当前运行环境不支持背景音'
+                : backgroundSoundEligibilityReason === 'membership-required' ? '免费版暂不支持背景音'
+                  : backgroundSoundEligibilityReason === 'membership-unavailable' ? '暂时无法确认会员权益'
+                    : backgroundSoundEnabled ? '未录制背景音' : '未开启背景音'
   const recordedNumber = (v: number | undefined): v is number => v !== undefined && Number.isFinite(v) && v >= 0
   const recordedTime = (v: number | undefined) => recordedNumber(v) && v > 0
   const rows = [
-    { icon: <Ear size={19} weight="light" />, label: '背景音', value: backgroundSoundValue, action: backgroundSoundCanEnable && !backgroundSoundAvailable && !backgroundSoundEnabled,
-      visible: backgroundSoundAvailable || !metadataUnavailable && backgroundSoundSupported && (detail?.backgroundSound !== undefined && detail.backgroundSound !== 'unknown' || backgroundSoundEnabled || onEnableBackgroundSound !== undefined) },
+    { icon: <Ear size={19} weight="light" />, label: '背景音', value: backgroundSoundValue, action: backgroundSoundCanEnable && !backgroundSoundAvailable && !backgroundSoundUploading && !backgroundSoundFailed && !backgroundSoundEnabled,
+      visible: backgroundSoundAvailable || backgroundSoundUploading || backgroundSoundFailed || !metadataUnavailable && backgroundSoundSupported && (detail?.backgroundSound !== undefined && detail.backgroundSound !== 'unknown' || backgroundSoundEnabled || onEnableBackgroundSound !== undefined) },
     { icon: <Cloud size={19} weight="light" />, label: '天气', value: detail?.weather, visible: !!detail?.weather?.trim() },
     { icon: <Mountains size={19} weight="light" />, label: '海拔', value: numberLabel(detail?.altitudeMeters, 'm'), visible: detail?.altitudeMeters !== undefined && Number.isFinite(detail.altitudeMeters) },
     { icon: <PersonSimpleWalk size={19} weight="light" />, label: '移动状态', value: detail?.movement, visible: !!detail?.movement?.trim() },

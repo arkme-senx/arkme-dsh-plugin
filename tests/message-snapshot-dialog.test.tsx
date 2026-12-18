@@ -75,6 +75,28 @@ describe('message snapshot dialog', () => {
     expect(enabled).toContain('未录制背景音')
     expect(disabled).toContain('未开启背景音')
     expect(disabled).toContain('去开启')
+
+    const uploading = renderToStaticMarkup(<ArkmeMessageSnapshotDialogContent item={item} onEnableBackgroundSound={() => {}} detail={{
+      itemUid: item.itemUid, textContent: item.textContent, backgroundSound: 'uploading',
+    }} />)
+    expect(uploading).toContain('背景音上传中...')
+    expect(uploading).not.toContain('去开启')
+
+    const failedDefault = renderToStaticMarkup(<ArkmeMessageSnapshotDialogContent item={item} detail={{
+      itemUid: item.itemUid, textContent: item.textContent, backgroundSound: 'failed', backgroundSoundFailureCode: 'upload_expired',
+    }} />)
+    expect(failedDefault).toContain('背景音上传失败')
+    expect(failedDefault).not.toContain('去开启')
+
+    const failedMissing = renderToStaticMarkup(<ArkmeMessageSnapshotDialogContent item={item} detail={{
+      itemUid: item.itemUid, textContent: item.textContent, backgroundSound: 'failed', backgroundSoundFailureCode: 'source_missing',
+    }} />)
+    expect(failedMissing).toContain('背景音上传失败（原文件缺失）')
+
+    const failedCancelled = renderToStaticMarkup(<ArkmeMessageSnapshotDialogContent item={item} detail={{
+      itemUid: item.itemUid, textContent: item.textContent, backgroundSound: 'failed', backgroundSoundFailureCode: 'upload_cancelled',
+    }} />)
+    expect(failedCancelled).toContain('背景音上传已取消')
   })
 
   it('renders a playable background waveform with no more than 30 bars', () => {

@@ -2329,7 +2329,8 @@ export interface ArkmeMessageSnapshotDetail {
   viewTimes?: number
   shareTimes?: number
   captureContext?: ArkmeRecordCaptureContext
-  backgroundSound: 'available' | 'not-recorded' | 'disabled' | 'unknown'
+  backgroundSound: 'available' | 'uploading' | 'failed' | 'not-recorded' | 'disabled' | 'unknown'
+  backgroundSoundFailureCode?: string
   backgroundSoundPlayback?: ArkmeMessageSnapshotBackgroundSoundPlayback
   locationCapture?: ArkmeRecordLocationCapture
   locationLabel?: string

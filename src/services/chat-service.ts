@@ -550,10 +550,85 @@ function snapshotBackgroundAmplitudes(values: Record<string, unknown>): number[]
   })
 }
 
+function snapshotBackgroundUploadInfo(
+  values: Record<string, unknown>,
+): { state: 'uploading' } | { state: 'failed'; failureCode?: string } | undefined {
+  let failed: { state: 'failed'; failureCode?: string } | undefined
+  for (const media of snapshotBackgroundMedia(values)) {
+    if (!isSnapshotBackgroundMedia(media)) continue
+    const upload = objectValue(media.upload)
+    if (Object.keys(upload).length === 0) continue
+    const state = firstSnapshotText(upload.state)?.toLowerCase()
+    if (state === 'pending') return { state: 'uploading' }
+    if (state === 'failed' && failed === undefined) {
+      const failureCode = firstSnapshotText(upload.failure_code, upload.failureCode)
+      failed = failureCode === undefined ? { state: 'failed' } : { state: 'failed', failureCode }
+    }
+  }
+  return failed
+}
+
+/**
+ * Reconciles creation-time progressive role=4 slots in v1 `originalPayload` against the
+ * latest authoritative `latestPayload` so edited messages never stay frozen in `pending`
+ * once background sound upload finishes or fails, without mixing in later-added audio.
+ */
+export function arkmeReconcileCreationBackgroundPayload(
+  originalPayload: Record<string, unknown>,
+  latestPayload: Record<string, unknown>,
+): Record<string, unknown> {
+  const originalRefs = listValue(originalPayload.media_refs ?? originalPayload.mediaRefs)
+  if (originalRefs.length === 0) return originalPayload
+  const latestRefs = listValue(latestPayload.media_refs ?? latestPayload.mediaRefs)
+  if (latestRefs.length === 0) return originalPayload
+  const latestBySlotUid = new Map<string, Record<string, unknown>>()
+  for (const rawRef of latestRefs) {
+    const ref = objectValue(rawRef)
+    if (!isSnapshotBackgroundMedia(ref)) continue
+    const upload = objectValue(ref.upload)
+    const uid = firstSnapshotText(upload.attachment_uid, upload.attachmentUid)
+    if (uid !== undefined) latestBySlotUid.set(uid, ref)
+  }
+  if (latestBySlotUid.size === 0) return originalPayload
+  let changed = false
+  const reconciled = originalRefs.map(rawRef => {
+    const ref = objectValue(rawRef)
+    if (!isSnapshotBackgroundMedia(ref)) return rawRef
+    const origUpload = objectValue(ref.upload)
+    const uid = firstSnapshotText(origUpload.attachment_uid, origUpload.attachmentUid)
+    if (uid === undefined) return rawRef
+    const latest = latestBySlotUid.get(uid)
+    if (latest === undefined) return rawRef
+    const latestUpload = objectValue(latest.upload)
+    const origKind = integerLikeValue(origUpload.kind)
+    const latestKind = integerLikeValue(latestUpload.kind)
+    const origSize = integerLikeValue(origUpload.size)
+    const latestSize = integerLikeValue(latestUpload.size)
+    const origGen = integerLikeValue(origUpload.generation) ?? 0
+    const latestGen = integerLikeValue(latestUpload.generation) ?? 0
+    if (origKind !== 2 || latestKind !== 2 || origSize === undefined || origSize !== latestSize || latestGen < origGen) {
+      return rawRef
+    }
+    changed = true
+    return {
+      ...ref,
+      file_asset_uid: firstSnapshotText(latest.file_asset_uid, latest.fileAssetUid) ?? ref.file_asset_uid ?? '',
+      upload: latestUpload,
+    }
+  })
+  if (!changed) return originalPayload
+  return {
+    ...originalPayload,
+    media_refs: reconciled,
+  }
+}
+
 /** Background availability is a media fact; waveform samples alone never manufacture it. */
 export function arkmeSnapshotBackgroundSoundState(
   values: Record<string, unknown>,
 ): ArkmeMessageSnapshotDetail['backgroundSound'] {
+  const uploadInfo = snapshotBackgroundUploadInfo(values)
+  if (uploadInfo !== undefined) return uploadInfo.state
   const hasBackgroundMedia = snapshotBackgroundMedia(values)
     .some(file => snapshotMediaIdentity(file) !== undefined && isSnapshotBackgroundMedia(file))
   if (hasBackgroundMedia) return 'available'
@@ -671,6 +746,8 @@ function snapshotDetailFromChatRaw(raw: Record<string, unknown>, fallback: { ite
   const altitudeMeters = [location.altitude, location.alt, position.altitude, position.alt].map(finiteNumberValue).find(value => value !== undefined)
   const movement = snapshotMovement({ ...values, ...location, ...position })
   const backgroundSound = arkmeSnapshotBackgroundSoundState(values)
+  const backgroundUploadInfo = snapshotBackgroundUploadInfo(values)
+  const backgroundSoundFailureCode = backgroundUploadInfo?.state === 'failed' ? backgroundUploadInfo.failureCode : undefined
   const status = numberValue(values.status)
   const syncState = status === 2 ? 'syncing' as const : status < 0 ? 'failed' as const : syncedAtMillis !== undefined || status === 1 ? 'synced' as const : 'not-synced' as const
   const belongDate = snapshotDateLabel(startAtMillis ?? completeAtMillis)
@@ -686,6 +763,7 @@ function snapshotDetailFromChatRaw(raw: Record<string, unknown>, fallback: { ite
     ...(nonNegativeNumberValue(values.share_times, values.shareTimes) === undefined ? {} : {shareTimes:Math.trunc(nonNegativeNumberValue(values.share_times,values.shareTimes)!)}),
     ...(captureContext === undefined ? {} : { captureContext }),
     backgroundSound,
+    ...(backgroundSoundFailureCode === undefined ? {} : { backgroundSoundFailureCode }),
     ...(locationLabel === undefined ? {} : { locationLabel }),
     ...(weather === undefined ? {} : { weather }),
     ...(altitudeMeters === undefined ? {} : { altitudeMeters }),
@@ -7684,6 +7762,10 @@ nextPublic = next
       environmentRevisionUid = typeof original?.revision_uid === 'string' ? original.revision_uid : undefined
       // Latest text stays visible. Only creation properties come from version 1;
       // an absent original never inherits the latest edit's device or location.
+      const reconciledCreationPayload = arkmeReconcileCreationBackgroundPayload(
+        objectValue(original?.content_payload),
+        detailPayload,
+      )
       raw = {record:{record_uid:reference.recordUid,text_content:recordCore.text_content,
         text_format:recordCore.text_format,status:recordCore.status,
         record_started_at:recordCore.record_started_at,send_at:recordCore.send_at,
@@ -7691,7 +7773,7 @@ nextPublic = next
         edit_duration_millis:recordCore.edit_duration_millis,create_at:recordCore.create_at,
         view_times:recordCore.view_times,share_times:recordCore.share_times,
         capture_context:objectValue(original?.edit_capture_context),
-        content_payload:objectValue(original?.content_payload),extra:objectValue(original?.template_extra)},
+        content_payload:reconciledCreationPayload,extra:objectValue(original?.template_extra)},
         location:objectValue(objectValue(original?.edit_capture_context).automatic_location ?? listValue(original?.edit_locations)[0])}
     }
     // Flutter obtains weather and resolved place context from this record
@@ -7756,6 +7838,7 @@ nextPublic = next
       return detail
     }
     if (options.locationOnly) return detail
+    if (detail.backgroundSound === 'uploading' || detail.backgroundSound === 'failed') return detail
     const backgroundValues = snapshotBackgroundValuesFromChatRaw(raw)
     const backgroundAssets = snapshotBackgroundMediaAssets(backgroundValues)
     if (backgroundAssets.length === 0) return detail
