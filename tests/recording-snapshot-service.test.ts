@@ -303,3 +303,106 @@ it('projects whitelisted audio_bytes, capture_telemetry, and mobile_ble origin w
   const rotatedSnap = await f.service.recordingSnapshot({ accountKey: 'test:42', sessionRef: 'owned' }, false)
   expect(rotatedSnap.capture_telemetry).toEqual({ start_battery_pct: 80 })
 })
+
+it('aligns upload_location projection with jotmo-audio contract (wgs84, 1024B UTF-8 address, non-available stripping)', async () => {
+  const f = fixture()
+  const ascii600 = 'A'.repeat(600)
+  const utf8Over1024 = '中'.repeat(342) // 342 * 3 = 1026 UTF-8 bytes (> 1024)
+  const utf8Exact1024 = `${'中'.repeat(341)}a` // 341 * 3 + 1 = 1024 UTF-8 bytes
+
+  // 1. 600B ASCII address on valid WGS84 available location is preserved.
+  f.post.mockResolvedValueOnce({
+    status: 'uploaded',
+    upload_location: {
+      status: 'available',
+      coordinate_system: 'wgs84',
+      latitude: 30.2741,
+      longitude: 120.1551,
+      captured_at: 1_791_936_000_000,
+      accuracy_meters: 12.5,
+      address: ascii600,
+    },
+  } as any)
+  const snap600 = await f.service.recordingSnapshot({ accountKey: 'test:42', sessionRef: 'owned' }, false)
+  expect(snap600.upload_location).toEqual({
+    status: 'available',
+    coordinate_system: 'wgs84',
+    latitude: 30.2741,
+    longitude: 120.1551,
+    captured_at: 1_791_936_000_000,
+    accuracy_meters: 12.5,
+    address: ascii600,
+  })
+
+  // 2. Exact 1024B UTF-8 address is preserved; >1024B multi-byte UTF-8 address is dropped without dropping valid coordinates.
+  f.post.mockResolvedValueOnce({
+    status: 'uploaded',
+    upload_location: {
+      status: 'available',
+      coordinate_system: 'wgs84',
+      latitude: 30.2741,
+      longitude: 120.1551,
+      captured_at: 1_791_936_000_000,
+      address: utf8Exact1024,
+    },
+  } as any)
+  const snap1024 = await f.service.recordingSnapshot({ accountKey: 'test:42', sessionRef: 'owned' }, false)
+  expect(snap1024.upload_location?.address).toBe(utf8Exact1024)
+
+  f.post.mockResolvedValueOnce({
+    status: 'uploaded',
+    upload_location: {
+      status: 'available',
+      coordinate_system: 'wgs84',
+      latitude: 30.2741,
+      longitude: 120.1551,
+      captured_at: 1_791_936_000_000,
+      address: utf8Over1024,
+    },
+  } as any)
+  const snapOver = await f.service.recordingSnapshot({ accountKey: 'test:42', sessionRef: 'owned' }, false)
+  expect(snapOver.upload_location).toEqual({
+    status: 'available',
+    coordinate_system: 'wgs84',
+    latitude: 30.2741,
+    longitude: 120.1551,
+    captured_at: 1_791_936_000_000,
+  })
+
+  // 3. Unknown or missing coordinate_system is rejected (never coerced into wgs84).
+  for (const badCoord of ['gcj02', 'bd09', '', undefined]) {
+    f.post.mockResolvedValueOnce({
+      status: 'uploaded',
+      upload_location: {
+        status: 'available',
+        ...(badCoord === undefined ? {} : { coordinate_system: badCoord }),
+        latitude: 30.2741,
+        longitude: 120.1551,
+        captured_at: 1_791_936_000_000,
+        address: 'Hangzhou',
+      },
+    } as any)
+    const snapBadCoord = await f.service.recordingSnapshot({ accountKey: 'test:42', sessionRef: 'owned' }, false)
+    expect(snapBadCoord.upload_location).toBeUndefined()
+  }
+
+  // 4. Non-available status strips latitude, longitude, accuracy_meters, and address while preserving status/coordinate_system/captured_at.
+  f.post.mockResolvedValueOnce({
+    status: 'uploaded',
+    upload_location: {
+      status: 'denied',
+      coordinate_system: 'wgs84',
+      captured_at: 1_791_936_000_000,
+      latitude: 30.2741,
+      longitude: 120.1551,
+      accuracy_meters: 5,
+      address: 'Should Be Stripped',
+    },
+  } as any)
+  const snapDenied = await f.service.recordingSnapshot({ accountKey: 'test:42', sessionRef: 'owned' }, false)
+  expect(snapDenied.upload_location).toEqual({
+    status: 'denied',
+    coordinate_system: 'wgs84',
+    captured_at: 1_791_936_000_000,
+  })
+})

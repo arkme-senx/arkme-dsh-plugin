@@ -88,25 +88,40 @@ function validBatteryPct(value: unknown): number | undefined {
   return n !== undefined && n <= 100 ? n : undefined
 }
 
+const UTF8_ENCODER = new TextEncoder()
+const MAX_UPLOAD_LOCATION_ADDRESS_UTF8_BYTES = 1024
+
 export function sanitizeRecordingUploadLocation(value: unknown): RecordingUploadLocation | undefined {
   if (!isPlainRecord(value)) return undefined
   const status = typeof value.status === 'string' ? value.status.trim() as RecordingUploadLocation['status'] : undefined
   if (!status || !VALID_LOCATION_STATUSES.has(status)) return undefined
-  const out: RecordingUploadLocation = { status, coordinate_system: 'wgs84' }
-  if (typeof value.latitude === 'number' && Number.isFinite(value.latitude) && Math.abs(value.latitude) <= 90) {
-    out.latitude = value.latitude
-  }
-  if (typeof value.longitude === 'number' && Number.isFinite(value.longitude) && Math.abs(value.longitude) <= 180) {
-    out.longitude = value.longitude
-  }
+  const coordinateSystem = typeof value.coordinate_system === 'string' ? value.coordinate_system.trim() : undefined
+  if (coordinateSystem !== 'wgs84') return undefined
   const capturedAt = finiteNonNegativeInt(value.captured_at)
+  const out: RecordingUploadLocation = { status, coordinate_system: 'wgs84' }
   if (capturedAt !== undefined) out.captured_at = capturedAt
+  if (status !== 'available') {
+    return out
+  }
+  const latitude = typeof value.latitude === 'number' && Number.isFinite(value.latitude) && Math.abs(value.latitude) <= 90
+    ? value.latitude
+    : undefined
+  const longitude = typeof value.longitude === 'number' && Number.isFinite(value.longitude) && Math.abs(value.longitude) <= 180
+    ? value.longitude
+    : undefined
+  if (latitude === undefined || longitude === undefined) {
+    return undefined
+  }
+  out.latitude = latitude
+  out.longitude = longitude
   if (typeof value.accuracy_meters === 'number' && Number.isFinite(value.accuracy_meters) && value.accuracy_meters >= 0) {
     out.accuracy_meters = value.accuracy_meters
   }
   if (typeof value.address === 'string') {
     const trimmed = value.address.trim()
-    if (trimmed !== '' && trimmed.length <= 512) out.address = trimmed
+    if (trimmed !== '' && UTF8_ENCODER.encode(trimmed).byteLength <= MAX_UPLOAD_LOCATION_ADDRESS_UTF8_BYTES) {
+      out.address = trimmed
+    }
   }
   return out
 }
