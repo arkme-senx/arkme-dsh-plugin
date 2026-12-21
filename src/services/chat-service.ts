@@ -7930,18 +7930,14 @@ nextPublic = next
       )) {
         throw error
       }
-      if (hasProgressiveSlots) throw error
-      return detail
+      return hasProgressiveSlots ? { ...detail, backgroundSoundUnresolved: true } : detail
     }
     const orderedMedia = backgroundAssets.map(asset => issued.get(`${reference.recordUid}\0${asset.fileAssetUid}`))
     const missingAny = orderedMedia.some(item => item === undefined)
     if (!hasProgressiveSlots && missingAny) return detail
     const completeMedia = orderedMedia.filter((item): item is NonNullable<typeof item> => item !== undefined)
     if (completeMedia.length === 0) {
-      if (hasProgressiveSlots) {
-        throw new ArkmePluginError('snapshot-media-not-ready', '背景音正在同步，请稍后重试', true, 503)
-      }
-      return detail
+      return hasProgressiveSlots ? { ...detail, backgroundSoundUnresolved: true } : detail
     }
     const issuedDurationSeconds = completeMedia.every(item => item.durationSeconds !== undefined)
       ? completeMedia.reduce((total, item) => total + (item.durationSeconds ?? 0), 0)

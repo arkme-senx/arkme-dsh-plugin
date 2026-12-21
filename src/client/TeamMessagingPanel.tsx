@@ -311,6 +311,8 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
   const [forwardDetailKey, setForwardDetailKey] = useState<string>()
   const detailOpenRequest = useRef(0)
   const [snapshotKey, setSnapshotKey] = useState<string>()
+  const snapshotSessionSeqRef = useRef(0)
+  const activeSnapshotSessionRef = useRef(0)
   const [recallTarget,setRecallTarget]=useState<TeamMessage>()
   const [recallPolicyOpen, setRecallPolicyOpen] = useState(false)
   const [recallPolicyRevision, setRecallPolicyRevision] = useState(0)
@@ -320,7 +322,14 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
   const [captureNotice,setCaptureNotice]=useState('')
   const [teamCardOpen, setTeamCardOpen] = useState(false)
   useEffect(() => { setTeamCardOpen(false) }, [accountKey, conversation.key])
-  const closeSnapshot = useCallback(() => setSnapshotKey(undefined), [])
+  const openSnapshot = useCallback((key: string) => {
+    activeSnapshotSessionRef.current = ++snapshotSessionSeqRef.current
+    setSnapshotKey(key)
+  }, [])
+  const closeSnapshot = useCallback(() => {
+    activeSnapshotSessionRef.current = 0
+    setSnapshotKey(undefined)
+  }, [])
   const [showsInputTime, setShowsInputTime] = useArkmeComposerInputTimePreference()
   const [recordMode, setRecordMode] = useState<'owner'|'mentioned'>('owner')
   const [visitorRecords, setVisitorRecords] = useState(false), [recordPerson, setRecordPerson] = useState<TeamIdentity>(), [locatedKey, setLocatedKey] = useState<string>()
@@ -445,7 +454,7 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
   const recovering = useRef(false), recoverAgain = useRef(false), recoveryStarted = useRef(false)
   const accessLost = useRef(onAccessLost); accessLost.current = onAccessLost
   useEffect(() => { try { persistTeamDraft(localStorage, storageKey, draft) } catch { setError(tr("草稿未能保存到本机，请勿关闭窗口")) } }, [storageKey, draft])
-  useEffect(() => () => { ctrl.current.abort(); attachmentQueue.current?.dispose(); for (const item of draftRef.current.attachments ?? []) releaseArkmeComposerAttachment(item) }, [])
+  useEffect(() => () => { activeSnapshotSessionRef.current = 0; ctrl.current.abort(); attachmentQueue.current?.dispose(); for (const item of draftRef.current.attachments ?? []) releaseArkmeComposerAttachment(item) }, [])
   const revokeAccess = useCallback(() => {
     generation.current++
     recordCapture.sync({draftKey:recordDraftKey,isActive:false,hasUserContent:false})
@@ -1107,8 +1116,8 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
     if(target){setEditing({message:target,text:pending.content.text_content,...(pending.content.mentions?{mentions:pending.content.mentions}:{})});setError(tr('上次编辑的结果待确认，请点击保存核对。'))}
   },[timeline?.messages,editing,busy])
   const snapshot = displayedMessages.find(message => message.key === snapshotKey && message.own && message.state === 'published' && message.contentStatus === 'available')
-  const snapshotOpenRef = useRef(false); snapshotOpenRef.current = snapshot !== undefined
-  useEffect(() => { if (snapshotKey && !snapshot) setSnapshotKey(undefined) }, [snapshotKey, !!snapshot])
+  if (snapshot === undefined) activeSnapshotSessionRef.current = 0
+  useEffect(() => { if (snapshotKey && !snapshot) closeSnapshot() }, [snapshotKey, !!snapshot, closeSnapshot])
   useEffect(() => { if (snapshot !== undefined) void arkmeMicrophonePermissionState() }, [snapshot?.key])
   const snapshotState=useTeamMessageSnapshot(accountKey,conversation.ref,snapshot,closeSnapshot)
   const detail = displayedMessages.find(message => message.key === detailKey && (message.state === 'recalled' || message.state === 'published' && ['available','revalidating'].includes(message.contentStatus)))
@@ -1381,14 +1390,14 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
         <div style={messageLayout.titleLine}><strong style={messageLayout.title}>{current.side === 'team' ? current.visitor?.nickname : current.channel.name}</strong><TeamVisitorMembership conversation={current} />
           {current.side === 'external' && <button type="button" aria-label={tr('查看团队资料与功能介绍')} aria-haspopup="dialog" aria-expanded={teamCardOpen}
             style={{ border: 0, padding: 0, background: 'transparent', cursor: 'pointer', flexShrink: 0 }} onClick={() => {
-              setDetailKey(undefined); setSnapshotKey(undefined); setVisitorRecords(false); receiptRef.current = undefined; setReceiptMessage(undefined); setTeamCardOpen(true)
+              setDetailKey(undefined); closeSnapshot(); setVisitorRecords(false); receiptRef.current = undefined; setReceiptMessage(undefined); setTeamCardOpen(true)
             }}><ArkmeTopicTagBadge label={tr('团队')} /></button>}
         </div>
         <small style={messageLayout.headerSubtitle}>{current.side === 'team' ? `${current.channel.name} · ${tr('外部用户')}` : tr('团队对话')}</small>
       </div></div>
       <TeamConversationTools onRecallPolicy={current.side === 'team' && current.channel.canManage
         ? () => setRecallPolicyOpen(true) : undefined} key={`${accountKey}:${conversation.key}`} conversation={current} accountKey={accountKey} host={paneHost}
-        overlayOpen={!!(teamCardOpen || detailKey || snapshotKey || visitorRecords || receiptMessage || recallPolicyOpen || recallDetail)} resolveIdentity={personName} onOpenPanel={() => { setTeamCardOpen(false); setDetailKey(undefined); setSnapshotKey(undefined); setVisitorRecords(false); receiptRef.current = undefined; setReceiptMessage(undefined) }}
+        overlayOpen={!!(teamCardOpen || detailKey || snapshotKey || visitorRecords || receiptMessage || recallPolicyOpen || recallDetail)} resolveIdentity={personName} onOpenPanel={() => { setTeamCardOpen(false); setDetailKey(undefined); closeSnapshot(); setVisitorRecords(false); receiptRef.current = undefined; setReceiptMessage(undefined) }}
         getReadingDate={() => {
           const node = scroller.current
           if (!node) return undefined
@@ -1433,7 +1442,7 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
             : <TeamAvatar identity={m.sender} size={messageLayout.messageAvatar.width as number} />} writable={current.channel.enabled && !current.blocked}
           showReceipts={current.side === 'team'} receiptStore={receiptStore} busy={busy || selection.busy || copyLinkBusy || askDsh.busy}
           selecting={selection.ids !== undefined} selected={selection.ids?.has(m.key) ?? false}
-          onSelect={() => { setDetailKey(undefined); selection.enter(new Set([m.key])) }} onToggle={() => selection.toggle(m.key)} onDetail={() => openMessageDetail(m)} onSnapshot={() => {setDetailKey(undefined);setSnapshotKey(m.key)}}
+          onSelect={() => { setDetailKey(undefined); selection.enter(new Set([m.key])) }} onToggle={() => selection.toggle(m.key)} onDetail={() => openMessageDetail(m)} onSnapshot={() => { setDetailKey(undefined); openSnapshot(m.key) }}
           onCopyLink={()=>{void copyTeamLink([m])}} onForward={()=>openTeamForward([m])}
           onAsk={canAskDshTeamMessage(m)?()=>{void askMessages([m])}:undefined} askBusy={askDsh.busy}
           onReply={()=>chooseReply(m)} onOpenReply={()=>{void locateReply(m)}}
@@ -1480,16 +1489,19 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
       backgroundSoundEligibilityReason={recordPolicy.backgroundSoundEligibilityReason}
       onEnableBackgroundSound={() => { closeSnapshot(); arkmeUi.openDshSettings('general') }}
       onAuthorizeBackgroundSound={() => {
-        const sameContext = () => {
+        const openedSession = activeSnapshotSessionRef.current
+        const sameOpenedSnapshot = () => {
           const auth = arkmeAuthStore.getSnapshot().auth
-          return !ctrl.current.signal.aborted
+          return openedSession !== 0
+            && activeSnapshotSessionRef.current === openedSession
+            && !ctrl.current.signal.aborted
             && auth?.status === 'authenticated'
             && `${auth.environment}:${String(auth.userId)}` === accountKey
         }
         void requestArkmeBackgroundSoundPermission().then(() => {
-          if (sameContext()) setCaptureNotice(tr('背景音麦克风已授权，后续输入时自动记录'))
+          if (sameOpenedSnapshot()) setCaptureNotice(tr('背景音麦克风已授权，后续输入时自动记录'))
         }).catch(() => {
-          if (sameContext() && snapshotOpenRef.current && arkmeMicrophoneCapturePermissionState() === 'prompt') {
+          if (sameOpenedSnapshot() && arkmeMicrophoneCapturePermissionState() === 'prompt') {
             closeSnapshot()
             arkmeUi.openDshSettings('general')
           }

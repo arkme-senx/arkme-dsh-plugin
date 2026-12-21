@@ -505,8 +505,9 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
       await Promise.resolve()
       await Promise.resolve()
       expect(onDetail).toHaveBeenCalledTimes(1)
+      setTimeoutSpy.mockClear()
 
-      // 1. Retryable network error on silent refresh: keeps UI intact, does NOT call onError, schedules zero timers.
+      // 1. Retryable network error on silent refresh: keeps UI intact, does NOT call onError, schedules one bounded recovery timer.
       controller.observe({
         active: true,
         sourceRef: 'src-1',
@@ -523,9 +524,9 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
       await Promise.resolve()
       expect(fetchDetail).toHaveBeenCalledTimes(2)
       expect(onError).not.toHaveBeenCalled()
-      expect(setTimeoutSpy).not.toHaveBeenCalled()
+      expect(setTimeoutSpy).toHaveBeenCalledTimes(1)
 
-      // 2. Next push event recovers normally.
+      // 2. Next push event cancels pending timer and recovers normally.
       controller.observe({
         active: true,
         sourceRef: 'src-1',
@@ -543,7 +544,8 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
       expect(fetchDetail).toHaveBeenCalledTimes(3)
       expect(onDetail).toHaveBeenCalledTimes(2)
 
-      // 3. Non-retryable rejection (e.g. privacy-lock / 40001 protected) immediately calls onError and closes controller.
+      // 3. Non-retryable rejection (e.g. privacy-lock / 40001 protected) immediately calls onError and closes controller without scheduling any retry.
+      setTimeoutSpy.mockClear()
       controller.observe({
         active: true,
         sourceRef: 'src-1',
@@ -1028,5 +1030,97 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
     await Promise.resolve()
     await Promise.resolve()
     expect(onSilentDetail).toHaveBeenCalledTimes(1)
+  })
+
+  it('recovers playback after a final completion event hits transient media lag or 502 with no further push, while preserving text and active playback', async () => {
+    vi.useFakeTimers()
+    try {
+      const controller = new ArkmeMessageSnapshotRefreshController({ transientRetryDelayMs: 500 })
+      let state = beginArkmeMessageSnapshotLoad(TARGET_ITEM, 'action-recover')
+      let call = 0
+      const fetchDetail = vi.fn(async (): Promise<ArkmeMessageSnapshotDetail> => {
+        call += 1
+        // 1. Initial open hits transient media 502: returns authorized detail with backgroundSoundUnresolved=true and no playback.
+        if (call === 1) {
+          return makeDetail('available', { backgroundSoundUnresolved: true })
+        }
+        // 2. Bounded recovery retry on initial open recovers partial segment A.
+        if (call === 2) {
+          return makeDetail('available', {
+            backgroundSoundUnresolved: true,
+            backgroundSoundPlayback: { mediaRefs: ['seg-a'], amplitudes: [0.4], durationSeconds: 4 },
+          })
+        }
+        // 3. Final completion event arrives, but batch-list temporarily returns empty delivery list.
+        if (call === 3) {
+          return makeDetail('available', { backgroundSoundUnresolved: true })
+        }
+        // 4. Single bounded recovery retry for the same final token delivers [seg-a, seg-b] and converges!
+        return makeDetail('available', {
+          backgroundSoundPlayback: { mediaRefs: ['seg-a', 'seg-b'], amplitudes: [0.4, 0.8], durationSeconds: 9 },
+        })
+      })
+      const onDetail = vi.fn((detail: ArkmeMessageSnapshotDetail) => {
+        state = applyArkmeMessageSnapshotDetail(state, 'action-recover', detail)!
+      })
+      const onError = vi.fn()
+      const onTargetDeleted = vi.fn()
+
+      controller.open({
+        sourceRef: 'src-1',
+        actionRef: 'action-recover',
+        liveSignal: sig('chat-target:v1'),
+        fetchDetail,
+        isActive: () => true,
+        onDetail,
+        onError,
+        onTargetDeleted,
+      })
+      await Promise.resolve()
+      await Promise.resolve()
+      // Initial open keeps authorized detail visible despite missing playback.
+      expect(state.loadError).toBeUndefined()
+      expect(state.detail?.textContent).toBe('带背景音的消息')
+      expect(state.detail?.backgroundSound).toBe('available')
+      expect(state.detail?.backgroundSoundPlayback).toBeUndefined()
+
+      // Bounded recovery retry fires with no new event and recovers segment A.
+      await vi.advanceTimersByTimeAsync(500)
+      expect(fetchDetail).toHaveBeenCalledTimes(2)
+      expect(state.detail?.backgroundSoundPlayback?.mediaRefs).toEqual(['seg-a'])
+      // Same token retry is bounded to 1 attempt — advancing further without a new event MUST NOT poll.
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(fetchDetail).toHaveBeenCalledTimes(2)
+
+      // Final completion push arrives once, hits transient empty media delivery -> preserves existing [seg-a] playback!
+      controller.observe({
+        active: true,
+        sourceRef: 'src-1',
+        actionRef: 'action-recover',
+        liveSignal: sig('chat-target:v2-final'),
+        hasUnresolvedBackground: true,
+        fetchDetail,
+        isActive: () => true,
+        onDetail,
+        onError,
+        onTargetDeleted,
+      })
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(fetchDetail).toHaveBeenCalledTimes(3)
+      expect(state.detail?.backgroundSoundPlayback?.mediaRefs).toEqual(['seg-a'])
+      expect(onError).not.toHaveBeenCalled()
+
+      // Single bounded recovery retry for v2-final fires with NO further push and delivers [seg-a, seg-b].
+      await vi.advanceTimersByTimeAsync(500)
+      expect(fetchDetail).toHaveBeenCalledTimes(4)
+      expect(state.detail?.backgroundSoundPlayback?.mediaRefs).toEqual(['seg-a', 'seg-b'])
+      expect(state.detail?.backgroundSoundUnresolved).toBeUndefined()
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(fetchDetail).toHaveBeenCalledTimes(4)
+      controller.close()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

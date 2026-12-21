@@ -7,6 +7,7 @@ import type { ArkmeChatTimelineSourceDeltaSnapshot } from './chat-directory-stor
 
 export const DEFAULT_MAX_SNAPSHOT_TARGET_REFRESHES = 20
 export const DEFAULT_MAX_SNAPSHOT_BROAD_REFRESHES = 5
+export const DEFAULT_SNAPSHOT_TRANSIENT_RETRY_DELAY_MS = 1_500
 
 export interface ArkmeMessageSnapshotDialogState {
   item: ArkmeTimelineItem
@@ -152,7 +153,20 @@ export function applyArkmeMessageSnapshotDetail(
 ): ArkmeMessageSnapshotDialogState | undefined {
   if (current === undefined || current.actionRef !== actionRef) return current
   const { loadError: _loadError, redactPreview: _redactPreview, ...rest } = current
-  return { ...rest, detail, loading: false }
+  const preservedPlayback = detail.backgroundSound === 'available'
+    && detail.backgroundSoundUnresolved === true
+    && detail.backgroundSoundPlayback === undefined
+    && current.detail?.backgroundSound === 'available'
+    && current.detail.backgroundSoundPlayback !== undefined
+    ? current.detail.backgroundSoundPlayback
+    : undefined
+  return {
+    ...rest,
+    detail: preservedPlayback === undefined
+      ? detail
+      : { ...detail, backgroundSoundPlayback: preservedPlayback },
+    loading: false,
+  }
 }
 
 export function applyArkmeMessageSnapshotError(
@@ -208,6 +222,7 @@ type RefreshChannel = 'target' | 'broad'
 interface RefreshControllerOptions {
   maxTargetRefreshes?: number
   maxBroadRefreshes?: number
+  transientRetryDelayMs?: number
 }
 
 /**
@@ -224,6 +239,7 @@ interface RefreshControllerOptions {
 export class ArkmeMessageSnapshotRefreshController {
   private readonly maxTargetRefreshes: number
   private readonly maxBroadRefreshes: number
+  private readonly transientRetryDelayMs: number
 
   private generation = 0
   private activeRequest: { controller: AbortController; kind: 'open' | 'silent'; channel?: RefreshChannel } | undefined
@@ -242,6 +258,8 @@ export class ArkmeMessageSnapshotRefreshController {
 
   private targetRefreshCount = 0
   private broadRefreshCount = 0
+  private retryTimer: ReturnType<typeof globalThis.setTimeout> | undefined
+  private retriedSameToken = false
   private latestCallbacks: {
     fetchDetail: ArkmeSnapshotDetailFetcher
     isActive: () => boolean
@@ -253,6 +271,7 @@ export class ArkmeMessageSnapshotRefreshController {
   constructor(options: RefreshControllerOptions = {}) {
     this.maxTargetRefreshes = Math.max(1, Math.trunc(options.maxTargetRefreshes ?? DEFAULT_MAX_SNAPSHOT_TARGET_REFRESHES))
     this.maxBroadRefreshes = Math.max(1, Math.trunc(options.maxBroadRefreshes ?? DEFAULT_MAX_SNAPSHOT_BROAD_REFRESHES))
+    this.transientRetryDelayMs = Math.max(0, Math.trunc(options.transientRetryDelayMs ?? DEFAULT_SNAPSHOT_TRANSIENT_RETRY_DELAY_MS))
   }
 
   open(params: ArkmeMessageSnapshotOpenParams): void {
@@ -292,6 +311,9 @@ export class ArkmeMessageSnapshotRefreshController {
       params.onDetail(detail)
       if (this.hasUnresolvedBackground) {
         this.maybeTriggerNextRefresh(generation)
+        if (this.activeRequest === undefined && detail.backgroundSound === 'available' && detail.backgroundSoundUnresolved === true) {
+          this.scheduleSameTokenRetry(generation, 'target')
+        }
       }
     }).catch(caught => {
       if (this.generation !== generation || controller.signal.aborted || !params.isActive()) return
@@ -341,6 +363,8 @@ export class ArkmeMessageSnapshotRefreshController {
 
   close(): void {
     this.generation += 1
+    this.cancelRetryTimer()
+    this.retriedSameToken = false
     this.activeRequest?.controller.abort()
     this.activeRequest = undefined
     this.activeTarget = undefined
@@ -356,6 +380,30 @@ export class ArkmeMessageSnapshotRefreshController {
     this.targetRefreshCount = 0
     this.broadRefreshCount = 0
     this.latestCallbacks = undefined
+  }
+
+  private cancelRetryTimer(): void {
+    if (this.retryTimer !== undefined) {
+      globalThis.clearTimeout(this.retryTimer)
+      this.retryTimer = undefined
+    }
+  }
+
+  private hasRefreshBudget(channel: RefreshChannel): boolean {
+    return channel === 'target'
+      ? this.targetRefreshCount < this.maxTargetRefreshes
+      : this.broadRefreshCount < this.maxBroadRefreshes
+  }
+
+  private scheduleSameTokenRetry(generation: number, channel: RefreshChannel): void {
+    if (this.generation !== generation || this.activeRequest !== undefined || this.retryTimer !== undefined) return
+    if (this.hasUnresolvedBackground !== true || this.retriedSameToken || !this.hasRefreshBudget(channel)) return
+    this.retriedSameToken = true
+    this.retryTimer = globalThis.setTimeout(() => {
+      this.retryTimer = undefined
+      if (this.generation !== generation || this.activeRequest !== undefined || this.hasUnresolvedBackground !== true) return
+      this.startSilentRefresh(generation, channel)
+    }, this.transientRetryDelayMs)
   }
 
   private composeTargetToken(targetSignal: string): string {
@@ -382,18 +430,20 @@ export class ArkmeMessageSnapshotRefreshController {
   private startSilentRefresh(generation: number, channel: RefreshChannel): void {
     if (this.generation !== generation || this.activeTarget === undefined || this.latestCallbacks === undefined) return
     if (this.hasUnresolvedBackground !== true || this.activeRequest !== undefined) return
-    if (channel === 'target' ? this.targetRefreshCount >= this.maxTargetRefreshes : this.broadRefreshCount >= this.maxBroadRefreshes) {
-      return
-    }
+    if (!this.hasRefreshBudget(channel)) return
     const { sourceRef, actionRef } = this.activeTarget
     const callbacks = this.latestCallbacks
     if (!callbacks.isActive()) return
 
+    this.cancelRetryTimer()
     if (channel === 'target') this.targetRefreshCount += 1
     else this.broadRefreshCount += 1
 
     const attemptedTarget = this.latestTargetToken
     const attemptedBroad = this.latestBroadToken
+    if (attemptedTarget !== this.lastAttemptedTargetToken || attemptedBroad !== this.lastAttemptedBroadToken) {
+      this.retriedSameToken = false
+    }
     this.lastAttemptedTargetToken = attemptedTarget
     this.lastAttemptedBroadToken = attemptedBroad
 
@@ -409,6 +459,9 @@ export class ArkmeMessageSnapshotRefreshController {
       this.lastSucceededBroadToken = attemptedBroad
       if (this.hasUnresolvedBackground) {
         this.maybeTriggerNextRefresh(generation)
+        if (this.activeRequest === undefined && detail.backgroundSound === 'available' && detail.backgroundSoundUnresolved === true) {
+          this.scheduleSameTokenRetry(generation, channel)
+        }
       }
     }).catch(caught => {
       if (this.generation !== generation || controller.signal.aborted) return
@@ -421,6 +474,9 @@ export class ArkmeMessageSnapshotRefreshController {
       }
       if (this.hasUnresolvedBackground === true) {
         this.maybeTriggerNextRefresh(generation)
+        if (this.activeRequest === undefined) {
+          this.scheduleSameTokenRetry(generation, channel)
+        }
       }
     })
   }

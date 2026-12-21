@@ -1827,4 +1827,48 @@ describe('Team send UI recovery', () => {
     expect(JSON.stringify(renderer!.toJSON())).not.toContain('newer-private-device')
   })
 
+  it('ignores a stale microphone authorization failure from a previously closed team snapshot', async () => {
+    const msgA: TeamMessage = { key: 'own-a', ref: 'own-a-ref', seq: 1, revision: 1, side: 'external', sender: { nickname: '我' }, own: true, state: 'published', createdAt: 1000, canEdit: true, canDelete: true, version: 1, contentStatus: 'available', content: { template_kind: 1, text_content: '消息A' }, media: [] }
+    const msgB: TeamMessage = { key: 'own-b', ref: 'own-b-ref', seq: 2, revision: 1, side: 'external', sender: { nickname: '我' }, own: true, state: 'published', createdAt: 2000, canEdit: true, canDelete: true, version: 1, contentStatus: 'available', content: { template_kind: 1, text_content: '消息B' }, media: [] }
+    let rejectMic!: (error: unknown) => void
+    const getUserMedia = vi.fn(() => new Promise<MediaStream>((_resolve, reject) => { rejectMic = reject }))
+    const originalMediaDevices = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices')
+    const originalPermissions = Object.getOwnPropertyDescriptor(navigator, 'permissions')
+    Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia } })
+    Object.defineProperty(navigator, 'permissions', { configurable: true, value: { query: vi.fn(async () => ({ state: 'prompt' as PermissionState })) } })
+    const openSettings = vi.spyOn(arkmeUi, 'openDshSettings').mockImplementation(() => {})
+    try {
+      mocks.call.mockImplementation(async (op: string) => {
+        if (op === 'team.app.timeline') return { conversation, messages: [msgA, msgB], hasMore: false, beforeSeq: 0 }
+        if (op === 'provider.capabilities') return { contractVersion: 1, provider: '@senguoyun/dsh-arkme', sdk: '@senguoyun/dsh-arkme/sdk', environment: 'prod', features: { backgroundSound: true }, limits: {} }
+        if (op === 'settings.background-sound.get') return { userId: 7, found: true, enabled: true, eligible: true, memberType: 2, eligibilityReason: 'eligible' }
+        if (op === 'team.app.snapshot.read') return { schemaVersion: 1, version: 1, snapshotVersion: 1, recorded: true, detail: { itemUid: 'opaque', textContent: '', backgroundSound: 'not-recorded' } }
+        return []
+      })
+      await mount()
+      const messages = renderer!.root.findAllByType(TeamConversationMessage)
+      await act(async () => messages[0]!.props.onSnapshot())
+      const snapshotA = renderer!.root.findByType(ArkmeMessageSnapshotDialog)
+      expect(snapshotA.props.item.textContent).toBe('消息A')
+      await act(async () => { snapshotA.props.onAuthorizeBackgroundSound() })
+      expect(getUserMedia).toHaveBeenCalledTimes(1)
+
+      // Close A and open B before A's microphone request settles.
+      await act(async () => snapshotA.props.onClose())
+      await act(async () => messages[1]!.props.onSnapshot())
+      expect(renderer!.root.findByType(ArkmeMessageSnapshotDialog).props.item.textContent).toBe('消息B')
+
+      // Old request fails with a transient device-busy error mapped to 'prompt'.
+      await act(async () => { rejectMic(Object.assign(new Error('busy'), { name: 'NotReadableError' })); await tick() })
+      expect(openSettings).not.toHaveBeenCalled()
+      expect(renderer!.root.findByType(ArkmeMessageSnapshotDialog).props.item.textContent).toBe('消息B')
+    } finally {
+      openSettings.mockRestore()
+      if (originalMediaDevices) Object.defineProperty(navigator, 'mediaDevices', originalMediaDevices)
+      else delete (navigator as unknown as Record<string, unknown>).mediaDevices
+      if (originalPermissions) Object.defineProperty(navigator, 'permissions', originalPermissions)
+      else delete (navigator as unknown as Record<string, unknown>).permissions
+    }
+  })
+
 })

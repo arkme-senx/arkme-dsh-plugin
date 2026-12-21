@@ -2782,8 +2782,9 @@ export function ArkmeSurface({
   }>()
   const [retryingFileTasks, setRetryingFileTasks] = useState<ReadonlySet<string>>(() => new Set())
   const [snapshot, setSnapshot] = useState<ArkmeMessageSnapshotDialogState>()
-  const snapshotOpenRef = useRef(false)
-  snapshotOpenRef.current = activeConversation && snapshot !== undefined
+  const snapshotSessionSeqRef = useRef(0)
+  const activeSnapshotSessionRef = useRef(0)
+  if (!activeConversation || snapshot === undefined) activeSnapshotSessionRef.current = 0
   const [messageReportTarget, setMessageReportTarget] = useState<{item:ArkmeTimelineItem;sourceRef:string}>()
   const [messageWithdrawalTarget, setMessageWithdrawalTarget] = useState<{
     item: ArkmeTimelineItem; sourceRef: string; notice?: ChatRecallNotice | undefined
@@ -9553,10 +9554,12 @@ export function ArkmeSurface({
     }
   }, [authenticatedAccountKey, closeMessageMenu, composerDraftKey, persistRecordReeditBeforeContextExit, findRecordReeditCandidate, showMessageActionStatus, source, reeditSubmissions.jobs, updateRecordReeditCandidate, items])
   const closeMessageSnapshot = useCallback(() => {
+    activeSnapshotSessionRef.current = 0
     snapshotRefreshControllerRef.current?.close()
     setSnapshot(undefined)
   }, [])
   useEffect(() => () => {
+    activeSnapshotSessionRef.current = 0
     snapshotRefreshControllerRef.current?.close()
   }, [])
   const fetchMessageSnapshotDetail = useCallback((
@@ -9571,6 +9574,7 @@ export function ArkmeSurface({
     if (!activeConversationRef.current) return
     closeMessageMenu()
     snapshotRefreshControllerRef.current?.close()
+    activeSnapshotSessionRef.current = ++snapshotSessionSeqRef.current
     void arkmeMicrophonePermissionState()
     const actionRef = arkmeTimelineMessageActionRef(item)
     const initialState = beginArkmeMessageSnapshotLoad(item, actionRef, options?.redacted === true)
@@ -12532,21 +12536,24 @@ export function ArkmeSurface({
             arkmeUi.openDshSettings('general')
           }}
           onAuthorizeBackgroundSound={() => {
+            const openedSession = activeSnapshotSessionRef.current
             const targetAccountKey = authenticatedAccountKey
             const targetConversationKey = conversationKey
-            const sameContext = () => {
+            const sameOpenedSnapshot = () => {
               const currentAuth = arkmeAuthStore.getSnapshot().auth
               const currentAccountKey = currentAuth?.status === 'authenticated'
                 ? `${currentAuth.environment}:${String(currentAuth.userId)}`
                 : undefined
-              return currentAccountKey === targetAccountKey
+              return openedSession !== 0
+                && activeSnapshotSessionRef.current === openedSession
+                && currentAccountKey === targetAccountKey
                 && activeConversationRef.current
                 && activeSourceKeyRef.current === targetConversationKey
             }
             void requestArkmeBackgroundSoundPermission().then(() => {
-              if (sameContext()) showMessageActionStatus(tr('背景音麦克风已授权，后续输入时自动记录'))
+              if (sameOpenedSnapshot()) showMessageActionStatus(tr('背景音麦克风已授权，后续输入时自动记录'))
             }).catch(() => {
-              if (sameContext() && snapshotOpenRef.current && arkmeMicrophoneCapturePermissionState() === 'prompt') {
+              if (sameOpenedSnapshot() && arkmeMicrophoneCapturePermissionState() === 'prompt') {
                 closeMessageSnapshot()
                 arkmeUi.openDshSettings('general')
               }

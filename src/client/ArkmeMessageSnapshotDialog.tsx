@@ -167,15 +167,19 @@ export function ArkmeMessageSnapshotDialogContent({ item, detail, previewText, m
                       : backgroundSoundMicrophonePermission === 'denied' ? tr('麦克风权限已拒绝')
                         : backgroundSoundMicrophonePermission === 'unavailable' ? tr('当前环境不支持麦克风录音')
                           : tr('未录制背景音')
-  const backgroundSoundAction = !backgroundSoundCanEnable || backgroundSoundAvailable || backgroundSoundUploading || backgroundSoundFailed
-    ? undefined
-    : !backgroundSoundEnabled
-      ? { label: tr('去开启›'), onClick: onEnableBackgroundSound }
-      : backgroundSoundMicrophonePermission === 'prompt'
-        ? { label: tr('去授权›'), onClick: onAuthorizeBackgroundSound ?? onEnableBackgroundSound }
-        : backgroundSoundMicrophonePermission === 'denied'
-          ? { label: tr('去设置›'), onClick: onEnableBackgroundSound }
-          : undefined
+  const backgroundSoundAction = backgroundSoundAvailable && backgroundSoundPlaylist.length === 0
+    ? !historical && !metadataUnavailable && onRetry !== undefined
+      ? { label: tr('重试'), onClick: onRetry }
+      : undefined
+    : !backgroundSoundCanEnable || backgroundSoundAvailable || backgroundSoundUploading || backgroundSoundFailed
+      ? undefined
+      : !backgroundSoundEnabled
+        ? { label: tr('去开启›'), onClick: onEnableBackgroundSound }
+        : backgroundSoundMicrophonePermission === 'prompt'
+          ? { label: tr('去授权›'), onClick: onAuthorizeBackgroundSound ?? onEnableBackgroundSound }
+          : backgroundSoundMicrophonePermission === 'denied'
+            ? { label: tr('去设置›'), onClick: onEnableBackgroundSound }
+            : undefined
   const recordedNumber = (v: number | undefined): v is number => v !== undefined && Number.isFinite(v) && v >= 0
   const recordedTime = (v: number | undefined) => recordedNumber(v) && v > 0
   const rows = [

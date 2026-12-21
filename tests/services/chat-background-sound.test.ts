@@ -650,11 +650,19 @@ describe('ChatService background-sound payload owner', () => {
     expect(lagOnlyA.backgroundSoundUnresolved).toBe(true)
     expect(lagOnlyA.backgroundSoundPlayback?.mediaRefs).toEqual(partial.backgroundSoundPlayback?.mediaRefs)
 
-    // 3. Final segment ready in detail, but batch-list returns 502 or empty items -> rejects retryable so silent refresh keeps A playing.
+    // 3. Final segment ready in detail, but batch-list returns 502 or empty items -> keeps authorized detail visible with backgroundSoundUnresolved=true (no full-dialog error).
     stage = 'settled-v2-502'
-    await expect(chat.messageSnapshotDetail('chat-ref', 'rec-prog')).rejects.toMatchObject({ retryable: true })
+    const degraded502 = await chat.messageSnapshotDetail('chat-ref', 'rec-prog')
+    expect(degraded502.textContent).toBe('多段上传')
+    expect(degraded502.backgroundSound).toBe('available')
+    expect(degraded502.backgroundSoundUnresolved).toBe(true)
+    expect(degraded502.backgroundSoundPlayback).toBeUndefined()
     stage = 'settled-v2-empty'
-    await expect(chat.messageSnapshotDetail('chat-ref', 'rec-prog')).rejects.toMatchObject({ code: 'snapshot-media-not-ready', retryable: true })
+    const degradedEmpty = await chat.messageSnapshotDetail('chat-ref', 'rec-prog')
+    expect(degradedEmpty.textContent).toBe('多段上传')
+    expect(degradedEmpty.backgroundSound).toBe('available')
+    expect(degradedEmpty.backgroundSoundUnresolved).toBe(true)
+    expect(degradedEmpty.backgroundSoundPlayback).toBeUndefined()
 
     // 4. Next immediate read succeeds with both segments [A, B] (bypassing 1s cache) and clears backgroundSoundUnresolved.
     stage = 'settled-v2'

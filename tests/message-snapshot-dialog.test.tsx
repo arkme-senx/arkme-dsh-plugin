@@ -222,6 +222,23 @@ describe('message snapshot dialog', () => {
     expect(uploadingWhileUnauth).toContain('背景音上传中...')
     expect(uploadingWhileUnauth).not.toContain('未授权麦克风')
     expect(uploadingWhileUnauth).not.toContain('去授权')
+
+    // Available-but-unplayable media exposes an inline retry action when onRetry is provided.
+    const onRetry = vi.fn()
+    let retryRenderer!: TestRenderer.ReactTestRenderer
+    act(() => {
+      retryRenderer = TestRenderer.create(<ArkmeMessageSnapshotDialogContent
+        item={item}
+        backgroundSoundEnabled
+        onRetry={onRetry}
+        detail={{ itemUid: item.itemUid, textContent: item.textContent, backgroundSound: 'available', backgroundSoundUnresolved: true }}
+      />)
+    })
+    const retryButtons = retryRenderer.root.findAllByType('button')
+    expect(retryButtons.map(node => node.children.join(''))).toEqual(['重试'])
+    act(() => { retryButtons[0]!.props.onClick() })
+    expect(onRetry).toHaveBeenCalledTimes(1)
+    act(() => { retryRenderer.unmount() })
   })
 
   it('renders a playable background waveform with no more than 30 bars', () => {
