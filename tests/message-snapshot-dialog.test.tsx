@@ -37,6 +37,22 @@ describe('message snapshot dialog', () => {
     expect(markup).not.toContain('aria-label="记忆快照"')
   })
 
+  it('redacts cached message preview text, title, location, and player when rendering a non-retryable access-revoked error without item', () => {
+    const markup = renderToStaticMarkup(<ArkmeMessageSnapshotDialogContent
+      loadError="隐私锁快记不能在 Arkme 插件中查看"
+      onRetry={() => {}}
+    />)
+
+    expect(markup).toContain('快记详情未加载成功：隐私锁快记不能在 Arkme 插件中查看')
+    expect(markup).toContain('role="alert"')
+    expect(markup).toContain('重试')
+    expect(markup).not.toContain('这是一条快记')
+    expect(markup).not.toContain('aria-label="快记统计"')
+    expect(markup).not.toContain('aria-label="记忆快照"')
+    expect(markup).not.toContain('data-arkme-snapshot-waveform')
+    expect(markup).not.toContain('<audio')
+  })
+
   it('only exposes the detail action when a current message carries a signed reference', () => {
     expect(arkmeCanOpenMessageSnapshot(item)).toBe(true)
     expect(arkmeCanOpenMessageSnapshot({ ...item, messageActionRef: undefined })).toBe(false)

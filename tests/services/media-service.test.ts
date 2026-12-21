@@ -703,15 +703,18 @@ it('proxies favorite clips with fresh authorization, Range and no-store, rejecti
   expect(fetchImpl).toHaveBeenCalledOnce()
 })
 
-it('skips issuing search audio when batch-list reports content_access_state=2 and bypasses 1s cache when requested for progressive versions', async () => {
+it('skips locked rows on search audio while issueSnapshotAudioMedia bypasses 1s cache and rejects locked or omitted records', async () => {
   const sessions: ArkmeSessionStore = {
     async read() { return { userId: 42, accessToken: 'fixture', refreshToken: 'fixture' } },
     async write() {}, async delete() {},
   }
-  let stage: 'v1' | 'v2' | 'locked' = 'v1'
+  let stage: 'v1' | 'v2' | 'locked' | 'omitted' = 'v1'
   const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
     const url = new URL(String(input))
     if (url.pathname === '/api/v1/records/media/batch-list') {
+      if (stage === 'omitted') {
+        return new Response(JSON.stringify({ code: 0, data: { items: [] } }), { status: 200 })
+      }
       if (stage === 'locked') {
         return new Response(JSON.stringify({
           code: 0,
@@ -768,31 +771,46 @@ it('skips issuing search audio when batch-list reports content_access_state=2 an
   const runtime = new ServiceRuntime(config, sessions, {} as StateStore, fetchImpl)
   const media = new MediaService(runtime, new ProfileService(runtime), {} as never, {} as never)
 
-  const v1 = await media.issueSearchAudioMedia(
+  const v1 = await media.issueSnapshotAudioMedia(
     [{ recordUid: 'rec-prog', fileAssetUid: 'asset-a' }],
     undefined,
-    { cacheKeySuffix: 'v1', bypassCache: true },
+    { cacheKeySuffix: 'v1' },
   )
   expect(v1.get('rec-prog\0asset-a')?.mediaRef).toMatch(/^arkme-media-v1\./)
 
   stage = 'v2'
-  const v2 = await media.issueSearchAudioMedia(
+  const v2 = await media.issueSnapshotAudioMedia(
     [
       { recordUid: 'rec-prog', fileAssetUid: 'asset-a' },
       { recordUid: 'rec-prog', fileAssetUid: 'asset-b' },
     ],
     undefined,
-    { cacheKeySuffix: 'v2', bypassCache: true },
+    { cacheKeySuffix: 'v2' },
   )
   expect(v2.get('rec-prog\0asset-a')?.mediaRef).toMatch(/^arkme-media-v1\./)
   expect(v2.get('rec-prog\0asset-b')?.mediaRef).toMatch(/^arkme-media-v1\./)
 
   stage = 'locked'
-  const locked = await media.issueSearchAudioMedia(
+  // Search callers silently skip protected records.
+  const lockedSearch = await media.issueSearchAudioMedia(
     [{ recordUid: 'rec-prog', fileAssetUid: 'asset-a' }],
     undefined,
     { cacheKeySuffix: 'v3', bypassCache: true },
   )
-  expect(locked.size).toBe(0)
-  expect(fetchImpl).toHaveBeenCalledTimes(3)
+  expect(lockedSearch.size).toBe(0)
+
+  // Snapshot callers propagate explicit non-retryable access errors.
+  await expect(media.issueSnapshotAudioMedia(
+    [{ recordUid: 'rec-prog', fileAssetUid: 'asset-a' }],
+    undefined,
+    { cacheKeySuffix: 'v3' },
+  )).rejects.toMatchObject({ code: 'record-privacy-locked', httpStatus: 403, retryable: false })
+
+  stage = 'omitted'
+  await expect(media.issueSnapshotAudioMedia(
+    [{ recordUid: 'rec-prog', fileAssetUid: 'asset-a' }],
+    undefined,
+    { cacheKeySuffix: 'v4' },
+  )).rejects.toMatchObject({ code: 'record-unavailable', httpStatus: 404, retryable: false })
+  expect(fetchImpl).toHaveBeenCalledTimes(5)
 })

@@ -479,6 +479,7 @@ import {
   ArkmeMessageSnapshotRefreshController,
   arkmeMessageSnapshotLiveSignal,
   arkmeSnapshotHasUnresolvedBackground,
+  isNonRetryableSnapshotError,
 } from './message-snapshot-live-refresh.js'
 import { ArkmeMessageReportDialog, arkmeCanReportTimelineMessage } from './ArkmeMessageReportDialog.js'
 import {
@@ -2775,7 +2776,7 @@ export function ArkmeSurface({
     recoveryTaskRef?: string
   }>()
   const [retryingFileTasks, setRetryingFileTasks] = useState<ReadonlySet<string>>(() => new Set())
-  const [snapshot, setSnapshot] = useState<{ item: ArkmeTimelineItem; actionRef: string; detail?: ArkmeMessageSnapshotDetail; loading: boolean; loadError?: string }>()
+  const [snapshot, setSnapshot] = useState<{ item: ArkmeTimelineItem; actionRef: string; detail?: ArkmeMessageSnapshotDetail; loading: boolean; loadError?: string; redactPreview?: boolean }>()
   const [messageReportTarget, setMessageReportTarget] = useState<{item:ArkmeTimelineItem;sourceRef:string}>()
   const [messageWithdrawalTarget, setMessageWithdrawalTarget] = useState<{
     item: ArkmeTimelineItem; sourceRef: string; notice?: ChatRecallNotice | undefined
@@ -9597,15 +9598,21 @@ export function ArkmeSurface({
       onDetail: detail => {
         setSnapshot(current => {
           if (current?.actionRef !== actionRef) return current
-          const { loadError: _loadError, ...rest } = current
+          const { loadError: _loadError, redactPreview: _redactPreview, ...rest } = current
           return { ...rest, detail, loading: false }
         })
       },
       onError: caught => {
+        const redact = isNonRetryableSnapshotError(caught)
         setSnapshot(current => {
           if (current?.actionRef !== actionRef) return current
           const { detail: _clearedDetail, ...rest } = current
-          return { ...rest, loading: false, loadError: errorMessage(caught) || '请稍后重试' }
+          return {
+            ...rest,
+            loading: false,
+            loadError: errorMessage(caught) || '请稍后重试',
+            ...(redact ? { redactPreview: true } : {}),
+          }
         })
       },
     })
@@ -9637,15 +9644,21 @@ export function ArkmeSurface({
       onDetail: detail => {
         setSnapshot(current => {
           if (current === undefined || snapshotActionRef === undefined || current.actionRef !== snapshotActionRef) return current
-          const { loadError: _loadError, ...rest } = current
+          const { loadError: _loadError, redactPreview: _redactPreview, ...rest } = current
           return { ...rest, detail, loading: false }
         })
       },
       onError: caught => {
+        const redact = isNonRetryableSnapshotError(caught)
         setSnapshot(current => {
           if (current === undefined || snapshotActionRef === undefined || current.actionRef !== snapshotActionRef) return current
           const { detail: _clearedDetail, ...rest } = current
-          return { ...rest, loading: false, loadError: errorMessage(caught) || '请稍后重试' }
+          return {
+            ...rest,
+            loading: false,
+            loadError: errorMessage(caught) || '请稍后重试',
+            ...(redact ? { redactPreview: true } : {}),
+          }
         })
       },
     })
@@ -12523,7 +12536,7 @@ export function ArkmeSurface({
           }}
         />}
         {activeConversation && snapshot !== undefined && <ArkmeMessageSnapshotDialog
-          item={snapshot.item}
+          {...(snapshot.redactPreview ? {} : { item: snapshot.item })}
           {...(snapshot.detail === undefined ? {} : { detail: snapshot.detail })}
           loading={snapshot.loading}
           {...(snapshot.loadError === undefined ? {} : { loadError: snapshot.loadError })}

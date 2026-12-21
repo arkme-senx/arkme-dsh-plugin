@@ -298,7 +298,7 @@ describe('ChatService background-sound payload owner', () => {
 
   it('short-circuits media reads for uploading/failed snapshots, marks partial readiness unresolved, and queries v1 directly via cursor_version=2', async () => {
     const authenticatedPost = vi.fn()
-    const issueSearchAudioMedia = vi.fn(async (requests: Array<{ recordUid: string; fileAssetUid: string }>) => new Map(
+    const issueSnapshotAudioMedia = vi.fn(async (requests: Array<{ recordUid: string; fileAssetUid: string }>) => new Map(
       requests.map(req => [`${req.recordUid}\0${req.fileAssetUid}`, { mediaRef: `media-ref-${req.fileAssetUid}`, durationSeconds: 4.5 }]),
     ))
     const runtime = {
@@ -310,7 +310,7 @@ describe('ChatService background-sound payload owner', () => {
     const source = {
       openSourceRef: vi.fn(async () => ({ kind: 'send_to_self', ownerRef: 'self' })),
     }
-    const media = { issueSearchAudioMedia }
+    const media = { issueSnapshotAudioMedia }
     const chat = new ChatService(
       runtime as never, source as never, {} as never, media as never, {} as never,
       {} as never, {} as never, {} as never,
@@ -356,7 +356,7 @@ describe('ChatService background-sound payload owner', () => {
     expect(uploadingDetail.backgroundSound).toBe('uploading')
     expect(uploadingDetail.backgroundSoundUnresolved).toBe(true)
     expect(uploadingDetail.backgroundSoundPlayback).toBeUndefined()
-    expect(issueSearchAudioMedia).not.toHaveBeenCalled()
+    expect(issueSnapshotAudioMedia).not.toHaveBeenCalled()
 
     // 2. Partial multi-segment readiness issues only ready assets, omits failure code, and preserves backgroundSoundUnresolved=true.
     authenticatedPost.mockImplementation(async (path: string) => {
@@ -396,14 +396,14 @@ describe('ChatService background-sound payload owner', () => {
     expect(partialDetail.backgroundSoundFailureCode).toBeUndefined()
     expect(partialDetail.backgroundSoundUnresolved).toBe(true)
     expect(partialDetail.backgroundSoundPlayback?.mediaRefs).toEqual(['media-ref-srv-ready-1'])
-    expect(issueSearchAudioMedia).toHaveBeenCalledWith(
+    expect(issueSnapshotAudioMedia).toHaveBeenCalledWith(
       [{ recordUid: 'rec-partial', fileAssetUid: 'srv-ready-1' }],
       undefined,
-      { cacheKeySuffix: 'v1', bypassCache: true },
+      { cacheKeySuffix: 'v1' },
     )
 
     // 3. Edited creation record uses indexed cursor_version=2, limit=1 directly and reconciles creation slot without mixing later audio.
-    issueSearchAudioMedia.mockClear()
+    issueSnapshotAudioMedia.mockClear()
     const revisionBodies: Record<string, unknown>[] = []
     authenticatedPost.mockImplementation(async (path: string, body: Record<string, unknown>) => {
       if (path === '/api/v1/records/detail') {
@@ -463,19 +463,30 @@ describe('ChatService background-sound payload owner', () => {
     expect(editedDetail.backgroundSound).toBe('available')
     expect(editedDetail.backgroundSoundUnresolved).toBeUndefined()
     expect(editedDetail.backgroundSoundPlayback?.mediaRefs).toEqual(['media-ref-srv-a'])
-    expect(issueSearchAudioMedia).toHaveBeenCalledWith(
+    expect(issueSnapshotAudioMedia).toHaveBeenCalledWith(
       [{ recordUid: 'rec-edited', fileAssetUid: 'srv-a' }],
       undefined,
-      { cacheKeySuffix: 'v60', bypassCache: true },
+      { cacheKeySuffix: 'v60' },
     )
   })
 
-  it('bypasses stale 1s media cache across progressive partial-v1 -> settled-v2 and enforces privacy-lock/inactive/upstream denial deterministically', async () => {
+  it('bypasses stale 1s media cache, preserves progressive playback across transient media lag/502, and rejects privacy-locked/inactive/omitted snapshots deterministically', async () => {
     const sessions: ArkmeSessionStore = {
       async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
       async write() {}, async delete() {},
     }
-    type Stage = 'partial-v1' | 'settled-v2' | 'batch-locked' | 'detail-locked' | 'detail-inactive' | 'revision-protected' | 'chat-not-found'
+    type Stage =
+      | 'partial-v1'
+      | 'settled-v2-lag-only-a'
+      | 'settled-v2-empty'
+      | 'settled-v2-502'
+      | 'settled-v2'
+      | 'batch-locked'
+      | 'batch-omitted'
+      | 'detail-locked'
+      | 'detail-inactive'
+      | 'revision-protected'
+      | 'chat-not-found'
     let stage: Stage = 'partial-v1'
     const calledPaths: string[] = []
     const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -514,10 +525,7 @@ describe('ChatService background-sound payload owner', () => {
             code: 0,
             data: {
               record_core: {
-                record_uid: reqRecordUid, owner_user_id: 42, status: 2, version: 3, has_manual_edit: true, content_access_state: 1, text_content: '非活跃记录',
-                content_payload: {
-                  media_refs: [{ file_asset_uid: '', content_file_role: 4, binding_type: 4, upload: { attachment_uid: 'pa-a', generation: 1, kind: 2, state: 'pending', size: 1000 } }],
-                },
+                record_uid: reqRecordUid, owner_user_id: 42, status: 2, version: 3, has_manual_edit: true, content_access_state: 1, text_content: '',
               },
             },
           }), { status: 200 })
@@ -554,6 +562,7 @@ describe('ChatService background-sound payload owner', () => {
           data: {
             record_core: {
               record_uid: reqRecordUid, owner_user_id: 42, status: 1, version: 2, has_manual_edit: false, text_content: '多段上传',
+              location: { lat: 30.1, lon: 120.2 },
               content_payload: {
                 media_refs: [
                   { file_asset_uid: 'srv-seg-a', content_file_role: 4, binding_type: 4, sort_order: 0, upload: { attachment_uid: 'pa-a', generation: 1, kind: 2, state: 'ready', size: 1000 } },
@@ -574,7 +583,19 @@ describe('ChatService background-sound payload owner', () => {
             data: { items: [{ record_uid: reqRecordUid, content_access_state: 2, items: [] }] },
           }), { status: 200 })
         }
-        if (stage === 'partial-v1') {
+        if (stage === 'batch-omitted') {
+          return new Response(JSON.stringify({ code: 0, data: { items: [] } }), { status: 200 })
+        }
+        if (stage === 'settled-v2-502') {
+          return new Response('upstream unavailable', { status: 502 })
+        }
+        if (stage === 'settled-v2-empty') {
+          return new Response(JSON.stringify({
+            code: 0,
+            data: { items: [{ record_uid: reqRecordUid, content_access_state: 1, items: [] }] },
+          }), { status: 200 })
+        }
+        if (stage === 'partial-v1' || stage === 'settled-v2-lag-only-a') {
           return new Response(JSON.stringify({
             code: 0,
             data: {
@@ -616,12 +637,26 @@ describe('ChatService background-sound payload owner', () => {
       chatSessionUid: 'chat-1', relationUid: `rel-${String(actionRef)}`, sourceSequence: 9, sendAtMillis: 1_786_000_000_000, textContent: '测试', title: '',
     }))
 
-    // 1. Partial v1 -> immediately followed by settled v2 bypasses 1s media cache and returns both segments.
+    // 1. Partial v1 issues playable A with backgroundSoundUnresolved=true.
     const partial = await chat.messageSnapshotDetail('chat-ref', 'rec-prog')
     expect(partial.backgroundSound).toBe('available')
     expect(partial.backgroundSoundUnresolved).toBe(true)
     expect(partial.backgroundSoundPlayback?.mediaRefs).toHaveLength(1)
 
+    // 2. Final segment ready in detail, but batch-list only delivers A so far -> preserves A's playback AND stays unresolved for future push.
+    stage = 'settled-v2-lag-only-a'
+    const lagOnlyA = await chat.messageSnapshotDetail('chat-ref', 'rec-prog')
+    expect(lagOnlyA.backgroundSound).toBe('available')
+    expect(lagOnlyA.backgroundSoundUnresolved).toBe(true)
+    expect(lagOnlyA.backgroundSoundPlayback?.mediaRefs).toEqual(partial.backgroundSoundPlayback?.mediaRefs)
+
+    // 3. Final segment ready in detail, but batch-list returns 502 or empty items -> rejects retryable so silent refresh keeps A playing.
+    stage = 'settled-v2-502'
+    await expect(chat.messageSnapshotDetail('chat-ref', 'rec-prog')).rejects.toMatchObject({ retryable: true })
+    stage = 'settled-v2-empty'
+    await expect(chat.messageSnapshotDetail('chat-ref', 'rec-prog')).rejects.toMatchObject({ code: 'snapshot-media-not-ready', retryable: true })
+
+    // 4. Next immediate read succeeds with both segments [A, B] (bypassing 1s cache) and clears backgroundSoundUnresolved.
     stage = 'settled-v2'
     const settled = await chat.messageSnapshotDetail('chat-ref', 'rec-prog')
     expect(settled.backgroundSound).toBe('available')
@@ -629,12 +664,21 @@ describe('ChatService background-sound payload owner', () => {
     expect(settled.backgroundSoundPlayback?.mediaRefs).toHaveLength(2)
     expect(settled.backgroundSoundPlayback?.durationSeconds).toBe(9)
 
-    // 2. /media/batch-list returning content_access_state=2 emits no backgroundSoundPlayback.
+    // 5. /media/batch-list returning content_access_state=2 or omitting record rejects non-retryable instead of returning pre-lock text/location.
     stage = 'batch-locked'
-    const batchLocked = await chat.messageSnapshotDetail('chat-ref', 'rec-prog')
-    expect(batchLocked.backgroundSoundPlayback).toBeUndefined()
+    await expect(chat.messageSnapshotDetail('chat-ref', 'rec-prog')).rejects.toMatchObject({
+      code: 'record-privacy-locked',
+      httpStatus: 403,
+      retryable: false,
+    })
+    stage = 'batch-omitted'
+    await expect(chat.messageSnapshotDetail('chat-ref', 'rec-prog')).rejects.toMatchObject({
+      code: 'record-unavailable',
+      httpStatus: 404,
+      retryable: false,
+    })
 
-    // 3. /records/detail returning content_access_state=2 throws non-retryable record-privacy-locked without calling revisions/location/media.
+    // 6. /records/detail returning content_access_state=2 throws non-retryable record-privacy-locked without calling revisions/location/media.
     calledPaths.length = 0
     stage = 'detail-locked'
     await expect(chat.messageSnapshotDetail('chat-ref', 'rec-locked')).rejects.toMatchObject({
@@ -646,24 +690,25 @@ describe('ChatService background-sound payload owner', () => {
     expect(calledPaths).not.toContain('/api/v1/records/location/context/get')
     expect(calledPaths).not.toContain('/api/v1/records/media/batch-list')
 
-    // 4. Inactive status !== 1 skips revisions/location/media and strips uploading/unresolved state.
+    // 7. Inactive status !== 1 throws non-retryable record-unavailable without calling revisions/location/media or projecting stale text.
     calledPaths.length = 0
     stage = 'detail-inactive'
-    const inactive = await chat.messageSnapshotDetail('chat-ref', 'rec-inactive')
-    expect(inactive.backgroundSound).toBe('unknown')
-    expect(inactive.backgroundSoundUnresolved).toBeUndefined()
-    expect(inactive.backgroundSoundPlayback).toBeUndefined()
+    await expect(chat.messageSnapshotDetail('chat-ref', 'rec-inactive')).rejects.toMatchObject({
+      code: 'record-unavailable',
+      httpStatus: 404,
+      retryable: false,
+    })
     expect(calledPaths).not.toContain('/api/v1/records/revisions/query')
     expect(calledPaths).not.toContain('/api/v1/records/location/context/get')
     expect(calledPaths).not.toContain('/api/v1/records/media/batch-list')
 
-    // 5. /revisions/query 40001 protected error propagates directly (never leaks pre-revocation text/location).
+    // 8. /revisions/query 40001 protected error propagates directly (never leaks pre-revocation text/location).
     stage = 'revision-protected'
     await expect(chat.messageSnapshotDetail('chat-ref', 'rec-rev-denied')).rejects.toMatchObject({
       code: 'arkme-code-40001',
     })
 
-    // 6. /chats/records/detail 2001 error propagates directly as non-retryable.
+    // 9. /chats/records/detail 2001 error propagates directly as non-retryable.
     stage = 'chat-not-found'
     await expect(chat.messageSnapshotDetail('chat-ref', 'rec-chat-denied')).rejects.toMatchObject({
       code: 'arkme-code-2001',

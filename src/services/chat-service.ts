@@ -7764,6 +7764,9 @@ nextPublic = next
     if (arkmePrivacyLockedRecord(recordRaw)) {
       throw new ArkmePluginError('record-privacy-locked', '隐私锁快记不能在 Arkme 插件中查看', false, 403)
     }
+    if (recordCore.status !== undefined && numberValue(recordCore.status) !== 1) {
+      throw new ArkmePluginError('record-unavailable', '当前快记不可访问', false, 404)
+    }
     const detailRecordUid = firstSnapshotText(
       recordCore.record_uid, recordCore.recordUid, recordCore.uid,
       recordRaw.record_uid, recordRaw.recordUid, recordRaw.uid,
@@ -7813,8 +7816,7 @@ nextPublic = next
       },
     }
     let environmentRevisionUid: string | undefined
-    const recordStatusInactive = recordCore.status !== undefined && numberValue(recordCore.status) !== 1
-    const needsOriginal = !recordStatusInactive && (recordCore.has_manual_edit === true || recordCore.has_manual_edit === undefined && numberValue(recordCore.version) > 1)
+    const needsOriginal = recordCore.has_manual_edit === true || recordCore.has_manual_edit === undefined && numberValue(recordCore.version) > 1
     if (!options.includeAttachments && needsOriginal) {
       const original = await this.recordCreationSnapshot(reference.recordUid,session,options.signal)
       environmentRevisionUid = typeof original?.revision_uid === 'string' ? original.revision_uid : undefined
@@ -7840,7 +7842,7 @@ nextPublic = next
     // desktop detail dialog shows. This enrichment is optional for legacy
     // records: an unavailable context must not hide the otherwise complete
     // snapshot.
-    const locationContext = options.includeAttachments || recordStatusInactive || needsOriginal && !environmentRevisionUid ? undefined : await this.runtime.authenticatedPost<Record<string, unknown>>(
+    const locationContext = options.includeAttachments || needsOriginal && !environmentRevisionUid ? undefined : await this.runtime.authenticatedPost<Record<string, unknown>>(
       '/api/v1/records/location/context/get',
       { record_uid: reference.recordUid, ...(environmentRevisionUid ? {revision_uid:environmentRevisionUid} : {}) },
       session,
@@ -7896,20 +7898,6 @@ nextPublic = next
       return detail
     }
     if (options.locationOnly) return detail
-    if (recordStatusInactive) {
-      const {
-        backgroundSoundPlayback: _clearInactivePlayback,
-        backgroundSoundFailureCode: _clearInactiveFailureCode,
-        backgroundSoundUnresolved: _clearInactiveUnresolved,
-        ...cleanDetail
-      } = detail
-      return {
-        ...cleanDetail,
-        ...(cleanDetail.backgroundSound === 'uploading' || cleanDetail.backgroundSound === 'failed'
-          ? { backgroundSound: 'unknown' as const }
-          : {}),
-      }
-    }
     const backgroundValues = snapshotBackgroundValuesFromChatRaw(raw)
     const backgroundAssets = snapshotBackgroundMediaAssets(backgroundValues)
     if (backgroundAssets.length === 0) return detail
@@ -7919,22 +7907,42 @@ nextPublic = next
     let issued: Awaited<ReturnType<MediaService['issueSearchAudioMedia']>>
     try {
       const requests = backgroundAssets.map(asset => ({ recordUid: reference.recordUid, fileAssetUid: asset.fileAssetUid }))
-      issued = hasProgressiveSlots
-        ? await this.media.issueSearchAudioMedia(requests, options.signal, {
-          ...(recordVersion > 0 ? { cacheKeySuffix: `v${String(recordVersion)}` } : {}),
-          // Progressive snapshots must not serve a 1-second stale batch-list cache after the last segment settles.
-          bypassCache: true,
-        })
+      issued = typeof this.media.issueSnapshotAudioMedia === 'function'
+        ? await this.media.issueSnapshotAudioMedia(
+          requests,
+          options.signal,
+          recordVersion > 0 ? { cacheKeySuffix: `v${String(recordVersion)}` } : undefined,
+        )
         : await this.media.issueSearchAudioMedia(requests, options.signal)
     } catch (error) {
-      // Media playback is an optional snapshot enrichment, but caller
-      // cancellation still owns the entire interactive read.
+      // Caller cancellation, explicit access denial/unavailability, and transient
+      // progressive media failures propagate instead of silently committing a degraded snapshot.
       if (options.signal?.aborted === true) throw error
+      if (error instanceof ArkmePluginError && (
+        !error.retryable
+        || error.code === 'record-privacy-locked'
+        || error.code === 'record-unavailable'
+        || error.code === 'arkme-code-40001'
+        || error.code === 'arkme-code-2001'
+        || error.code === 'arkme-code-1000'
+        || error.httpStatus === 401 || error.httpStatus === 403 || error.httpStatus === 404
+        || error.upstreamStatus === 401 || error.upstreamStatus === 403 || error.upstreamStatus === 404
+      )) {
+        throw error
+      }
+      if (hasProgressiveSlots) throw error
       return detail
     }
     const orderedMedia = backgroundAssets.map(asset => issued.get(`${reference.recordUid}\0${asset.fileAssetUid}`))
-    if (orderedMedia.some(item => item === undefined)) return detail
+    const missingAny = orderedMedia.some(item => item === undefined)
+    if (!hasProgressiveSlots && missingAny) return detail
     const completeMedia = orderedMedia.filter((item): item is NonNullable<typeof item> => item !== undefined)
+    if (completeMedia.length === 0) {
+      if (hasProgressiveSlots) {
+        throw new ArkmePluginError('snapshot-media-not-ready', '背景音正在同步，请稍后重试', true, 503)
+      }
+      return detail
+    }
     const issuedDurationSeconds = completeMedia.every(item => item.durationSeconds !== undefined)
       ? completeMedia.reduce((total, item) => total + (item.durationSeconds ?? 0), 0)
       : undefined
@@ -7945,6 +7953,7 @@ nextPublic = next
       ?? (detail.recordDurationMillis === undefined ? undefined : detail.recordDurationMillis / 1_000)
     return {
       ...detail,
+      ...(hasProgressiveSlots && missingAny ? { backgroundSoundUnresolved: true } : {}),
       backgroundSoundPlayback: {
         mediaRefs: completeMedia.map(item => item.mediaRef),
         amplitudes: snapshotBackgroundAmplitudes(backgroundValues),

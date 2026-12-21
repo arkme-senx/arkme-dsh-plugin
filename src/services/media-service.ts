@@ -1852,7 +1852,7 @@ export class MediaService {
     recordUids: string[],
     session: ArkmeSessionCredentials,
     signal?: AbortSignal,
-    options?: { cacheKeySuffix?: string; bypassCache?: boolean },
+    options?: { cacheKeySuffix?: string; bypassCache?: boolean; rejectOnProtected?: boolean },
   ): Promise<Map<string, unknown[]>> {
     const expectedRecordUids = [...new Set(recordUids.map(value => value.trim()).filter(value => value !== ''))]
     const displayItemsByRecordUid = new Map<string, unknown[]>()
@@ -1878,10 +1878,20 @@ export class MediaService {
       if (recordUid === '' || !expectedRecordUids.includes(recordUid)) continue
       const accessState = Math.trunc(numberValue(result.content_access_state ?? result.contentAccessState))
       if (accessState === 2) {
+        if (options?.rejectOnProtected === true) {
+          throw new ArkmePluginError('record-privacy-locked', '隐私锁快记不能在 Arkme 插件中查看', false, 403)
+        }
         displayItemsByRecordUid.set(recordUid, [])
         continue
       }
       displayItemsByRecordUid.set(recordUid, listValue(result.items))
+    }
+    if (options?.rejectOnProtected === true) {
+      for (const expectedUid of expectedRecordUids) {
+        if (!displayItemsByRecordUid.has(expectedUid)) {
+          throw new ArkmePluginError('record-unavailable', '当前快记不可访问', false, 404)
+        }
+      }
     }
     return displayItemsByRecordUid
   }
@@ -1889,7 +1899,7 @@ export class MediaService {
   async issueSearchAudioMedia(
     requests: Array<{ recordUid: string; fileAssetUid: string }>,
     signal?: AbortSignal,
-    options?: { cacheKeySuffix?: string; bypassCache?: boolean },
+    options?: { cacheKeySuffix?: string; bypassCache?: boolean; rejectOnProtected?: boolean },
   ): Promise<Map<string, ArkmeIssuedAudioMedia>> {
     const normalized = [...new Map(requests.map(request => {
       const recordUid = request.recordUid.trim()
@@ -1929,6 +1939,22 @@ export class MediaService {
       })
     }
     return media
+  }
+
+  /**
+   * Snapshot-scoped background audio lookup: always bypasses the 1s batch cache and
+   * rejects with a non-retryable access error when the record is privacy-locked or omitted.
+   */
+  async issueSnapshotAudioMedia(
+    requests: Array<{ recordUid: string; fileAssetUid: string }>,
+    signal?: AbortSignal,
+    options?: { cacheKeySuffix?: string },
+  ): Promise<Map<string, ArkmeIssuedAudioMedia>> {
+    return this.issueSearchAudioMedia(requests, signal, {
+      ...options,
+      bypassCache: true,
+      rejectOnProtected: true,
+    })
   }
 
   async issueSearchAudioMediaRefs(

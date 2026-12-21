@@ -55,10 +55,11 @@ export function arkmeMessageSnapshotLiveSignal(input: ArkmeMessageSnapshotLiveSi
   const observedTargetItemSig = matchedItem === undefined
     ? undefined
     : `${String(matchedItem.status)}:${String(matchedItem.textContent.length)}:${matchedItem.messageActionRef ?? ''}`
+  const targetRemoved = targetKey !== '' && input.chatDelta.removedItemKeys.includes(targetKey)
   const fullInvalidation = input.chatDelta.fullInvalidationRevision ?? 0
   const syncReset = input.chatDelta.syncReset?.access ?? ''
   return {
-    targetSignal: `chat-target:${syncSig}|${String(input.itemChangeVersion)}`,
+    targetSignal: `chat-target:${syncSig}|${String(input.itemChangeVersion)}|${targetRemoved ? 'deleted' : ''}`,
     ...(observedTargetItemSig === undefined ? {} : { observedTargetItemSig }),
     broadSignal: `chat-broad:${String(fullInvalidation)}|${syncReset}|${String(input.chatUiRevision)}`,
   }

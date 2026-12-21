@@ -561,4 +561,66 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
       setTimeoutSpy.mockRestore()
     }
   })
+
+  it('invalidates a cold-opened uploading snapshot on the first terminal deleted event even when local itemChangeVersion was 0 (R1-004)', async () => {
+    const store = new ArkmeChatTimelineDeltaStore()
+    store.activateAccount('prod:42')
+    const signalOf = () => arkmeMessageSnapshotLiveSignal({
+      sourceIsChat: true,
+      item: TARGET_ITEM,
+      chatDelta: store.getSnapshotForSource(SOURCE_KEY),
+      itemChangeVersion: store.getItemChangeVersion(SOURCE_KEY, TARGET_ITEM.timelineItemKey!),
+      chatUiRevision: 0,
+      sourceProjectionRevision: 0,
+    })
+
+    const controller = new ArkmeMessageSnapshotRefreshController()
+    const fetchDetail = vi.fn()
+      .mockResolvedValueOnce(makeDetail('uploading'))
+      .mockRejectedValueOnce({ body: { code: 'arkme-code-2001', message: '资源不存在', retryable: false } })
+    const onDetail = vi.fn()
+    const onError = vi.fn()
+
+    const initialSig = signalOf()
+    controller.open({
+      sourceRef: 'src-1',
+      actionRef: 'action-target',
+      liveSignal: initialSig,
+      fetchDetail,
+      isActive: () => true,
+      onDetail,
+      onError,
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(fetchDetail).toHaveBeenCalledTimes(1)
+
+    // First terminal deleted event arrives with no prior change cursor -> targetSignal MUST advance and trigger revocation.
+    store.applyTimelineChange({
+      sourceKey: SOURCE_KEY,
+      timelineItemKey: TARGET_ITEM.timelineItemKey!,
+      changeKind: 'deleted',
+      changeVersion: 1,
+      relationTerminal: true,
+      throughSequence: 12,
+    })
+    const deletedSig = signalOf()
+    expect(deletedSig.targetSignal).not.toBe(initialSig.targetSignal)
+
+    controller.observe({
+      active: true,
+      sourceRef: 'src-1',
+      actionRef: 'action-target',
+      liveSignal: deletedSig,
+      hasUnresolvedBackground: true,
+      fetchDetail,
+      isActive: () => true,
+      onDetail,
+      onError,
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(fetchDetail).toHaveBeenCalledTimes(2)
+    expect(onError).toHaveBeenCalledTimes(1)
+  })
 })
