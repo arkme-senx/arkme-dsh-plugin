@@ -941,6 +941,40 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
     this.secureDatabaseFiles()
   }
 
+  async updatePendingSendAt(
+    userId: number,
+    recordUid: string,
+    expectedSendAtMillis: number,
+    nextSendAtMillis: number,
+  ): Promise<boolean> {
+    await this.ensureMigrated(userId)
+    const existing = this.database.prepare(`
+      SELECT text_content, content_payload_json, sync_state, send_at_millis
+      FROM record_cache
+      WHERE user_id = ? AND record_uid = ?
+    `).get(userId, recordUid) as {
+      text_content: string
+      content_payload_json: string | null
+      sync_state: string
+      send_at_millis: number
+    } | undefined
+    if (!existing || (existing.sync_state !== 'pending' && existing.sync_state !== 'failed') || existing.send_at_millis !== expectedSendAtMillis) {
+      return false
+    }
+    if (this.excerptFields(existing.content_payload_json, existing.text_content).excerpt?.kind === 'forward') {
+      return false
+    }
+    const result = this.database.prepare(`
+      UPDATE record_cache
+      SET send_at_millis = ?, updated_at_millis = ?
+      WHERE user_id = ? AND record_uid = ? AND sync_state IN ('pending', 'failed') AND send_at_millis = ?
+    `).run(nextSendAtMillis, Date.now(), userId, recordUid, expectedSendAtMillis)
+    const updated = Number(result.changes) > 0
+    if (updated) this.bumpRevision(userId)
+    this.secureDatabaseFiles()
+    return updated
+  }
+
   async discardPending(userId: number, pending: ArkmePendingWrite): Promise<void> {
     await this.ensureMigrated(userId)
     const result = this.database.prepare(`
@@ -1177,13 +1211,20 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
     this.secureDatabaseFiles()
   }
 
-  async markSynced(userId: number, recordUid: string, status: number): Promise<void> {
+  async markSynced(userId: number, recordUid: string, status: number, sendAtMillis?: number): Promise<void> {
     await this.ensureMigrated(userId)
-    const result = this.database.prepare(`
-      UPDATE record_cache
-      SET sync_state = 'synced', status = ?, last_error = NULL, updated_at_millis = ?
-      WHERE user_id = ? AND record_uid = ?
-    `).run(status, Date.now(), userId, recordUid)
+    const now = Date.now()
+    const result = sendAtMillis !== undefined && Number.isSafeInteger(sendAtMillis) && sendAtMillis > 0
+      ? this.database.prepare(`
+          UPDATE record_cache
+          SET sync_state = 'synced', status = ?, send_at_millis = ?, last_error = NULL, updated_at_millis = ?
+          WHERE user_id = ? AND record_uid = ? AND sync_state IN ('pending', 'failed')
+        `).run(status, sendAtMillis, now, userId, recordUid)
+      : this.database.prepare(`
+          UPDATE record_cache
+          SET sync_state = 'synced', status = ?, last_error = NULL, updated_at_millis = ?
+          WHERE user_id = ? AND record_uid = ?
+        `).run(status, now, userId, recordUid)
     if (Number(result.changes) > 0) this.bumpRevision(userId)
     this.secureDatabaseFiles()
   }

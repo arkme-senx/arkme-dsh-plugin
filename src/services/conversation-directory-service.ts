@@ -6,7 +6,7 @@ import type { ArkmeBotSummary, ArkmeChatClientEvent, ArkmeConversationDirectoryV
 import { projectArkmeChatAttentionFromMuted } from '../chat-attention.js'
 import { retainNewerArkmeChatPolicy, stripPrivacyLockedChatPreview } from '../chat-policy-projection.js'
 import { ARKME_PROTECTED_MESSAGE_PREVIEW, resolveChatBundlePrivacyLocked } from '../message-preview.js'
-import type { ChatSyncUnreadPreview } from '../chat-message-sync.js'
+import type { ChatSyncDirectoryAccess, ChatSyncUnreadPreview } from '../chat-message-sync.js'
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
 import { arkmeTimelineConversationPreview, chatUnreadMentionState, chatUnreadMentionKind, projectChatBundlePreview, type SourceService } from './source-service.js'
 import type { ConversationDirectoryVisibilityService } from './conversation-directory-visibility-service.js'
@@ -456,6 +456,7 @@ export class ConversationDirectoryService {
   private cachedAtMillis = 0
   private sourceRemovals = new Map<string, number>()
   private restrictedSources = new Set<string>()
+  private pendingRecheckSources = new Set<string>()
   private readonly pendingAccessVersions = new Map<string, number>()
   private cachedDirectoryRestored = false
   private pendingReadAcks = new Map<string, Omit<ArkmeSourceReadResult, 'sourceRef'>>()
@@ -468,7 +469,7 @@ export class ConversationDirectoryService {
   private cachedBotKeys = new Map<string, string>()
   private botPinnedKeys = new Set<string>()
   private deletedBotRefs = new Set<string>()
-  private special: Pick<NonNullable<ArkmeSourceList['projection']>, 'sendToSelf' | 'arkoProfile' | 'arkoPreview'> = {}
+  private special: Pick<NonNullable<ArkmeSourceList['projection']>, 'sendToSelf' | 'sendToSelfPrivacyEpoch' | 'arkoProfile' | 'arkoPreview'> = {}
   private phase: NonNullable<ArkmeSourceList['projection']>['phase'] = 'cached'
   private error: string | undefined
   private restore: Promise<void> | undefined
@@ -505,6 +506,7 @@ export class ConversationDirectoryService {
     private readonly restoreBots: (items: ArkmeBotSummary[], userId: number) => Promise<ArkmeBotSummary[]> = async items => items,
     private readonly readLocalTimeline?: (sourceRef: string, signal: AbortSignal) => Promise<ArkmeTimelinePage>,
     private readonly readRestrictedSources?: (userId: number, sourceKeys: readonly string[]) => Promise<string[]>,
+    private readonly readDirectoryAccess?: (userId: number, sourceKeys: readonly string[]) => Promise<ChatSyncDirectoryAccess>,
   ) {}
 
   dispose(): void { this.disposed = true; this.reset() }
@@ -519,7 +521,7 @@ export class ConversationDirectoryService {
     this.authoritativePreviewRevision = 0
     this.userId = undefined
     this.cachedDirectoryRestored = false
-    this.restrictedSources.clear(); this.sourceRemovals.clear(); this.pendingReadAcks.clear(); this.sources.clear(); this.mutations.clear(); this.nameMutations.clear(); this.visibility.clear(); this.visibilityMutations.clear(); this.avatars.clear()
+    this.restrictedSources.clear(); this.pendingRecheckSources.clear(); this.sourceRemovals.clear(); this.pendingReadAcks.clear(); this.sources.clear(); this.mutations.clear(); this.nameMutations.clear(); this.visibility.clear(); this.visibilityMutations.clear(); this.avatars.clear()
     this.bots = []; this.cachedBotKeys.clear(); this.botPinnedKeys.clear(); this.deletedBotRefs.clear(); this.special = {}; this.restore = undefined; this.scan = undefined; this.firstPage = undefined; this.rawBaseline = undefined; this.avatarWork = undefined
     this.phase = 'cached'; this.error = undefined; this.lastPublished = ''; this.cachedAtMillis = 0; this.rescanRequested = false; this.rawBaselineComplete = false; this.rawBaselineSettled = false
   }
@@ -539,12 +541,17 @@ export class ConversationDirectoryService {
         // The timeline database commits membership changes before the asynchronous directory cache can flush.
         // Check all cached chats in one worker read, including after an interrupted or failed directory write.
         let visible = cached.items
-        if (this.readRestrictedSources) {
+        if (this.readDirectoryAccess || this.readRestrictedSources) {
           const keys = [...new Set([...visible.filter(isDirectChat).map(keyOf), ...(cached.projection?.removedSourceKeys ?? [])])]
           try {
-            const restricted = keys.length ? await this.readRestrictedSources(userId, keys) : []
+            const access = keys.length
+              ? this.readDirectoryAccess
+                ? await this.readDirectoryAccess(userId, keys)
+                : { restricted: await this.readRestrictedSources!(userId, keys), pendingRecheck: [] }
+              : { restricted: [], pendingRecheck: [] }
             if (generation !== this.generation) return
-            this.restrictedSources = new Set(restricted)
+            this.restrictedSources = new Set(access.restricted)
+            this.pendingRecheckSources = new Set(access.pendingRecheck)
             visible = visible.filter(item => !this.restrictedSources.has(keyOf(item)))
           } catch {
             // Unverified disk previews are withheld. Fresh authorized directory reads remain available.
@@ -554,6 +561,7 @@ export class ConversationDirectoryService {
         const items = await this.recoverLocalPreviews(
           visible.map(rawItem => {
             const item = stripArkmeSourceTransientPresence(rawItem)
+            if (this.pendingRecheckSources.has(keyOf(item))) return stripUnverifiedClearedChatPreview(item)
             return item.privacyLocked === true
               ? stripPrivacyLockedChatPreview(item)
               : item.previewClearedUnverified === true
@@ -595,7 +603,16 @@ export class ConversationDirectoryService {
         }
         this.botPinnedKeys = new Set(cached.projection?.botPinnedKeys ?? [])
         this.deletedBotRefs = new Set(cached.projection?.removedBotRefs ?? [])
-        this.special = { ...(cached.projection?.sendToSelf === undefined ? {} : { sendToSelf: cached.projection.sendToSelf }),
+        // Cold start restores only personal entry metadata from disk; unverified disk latestPreview
+        // and process-local sendToSelfPrivacyEpoch must never surface until the current Host verifies privacy.
+        const restoredSendToSelf = cached.projection?.sendToSelf === undefined
+          ? undefined
+          : (() => {
+            const copy: ArkmeSourceItem = { ...cached.projection.sendToSelf }
+            delete copy.latestPreview
+            return copy
+          })()
+        this.special = { ...(restoredSendToSelf === undefined ? {} : { sendToSelf: restoredSendToSelf }),
           ...(cached.projection?.arkoProfile === undefined ? {} : { arkoProfile: cached.projection.arkoProfile }),
           ...(cached.projection?.arkoPreview === undefined ? {} : { arkoPreview: cached.projection.arkoPreview }) }
         this.revision = Math.max(this.revision, cached.projection?.revision ?? 0)
@@ -832,7 +849,7 @@ export class ConversationDirectoryService {
       const degraded = visibilityFailed || absentVerificationFailed
       this.phase = degraded ? 'failed' : 'complete'
       if (degraded) this.recoveryScan = true
-      else this.source.invalidateSourceListCache?.(userId, 'root')
+      else this.source.invalidateSourceListCache?.(userId, 'root', { preservePrivacyEpoch: true })
       if (!this.recoveryScan && this.pendingChanges.size === 0) {
         this.refreshError = undefined
         this.refreshRetries = 0
@@ -883,7 +900,8 @@ export class ConversationDirectoryService {
       const previous = this.sources.get(key)
       const ack = this.pendingReadAcks.get(key) ?? this.pendingReadAcks.get(item.sourceRef)
       const incoming = ack === undefined ? item : projectReadAck(item, ack)
-      const merged = mergeDirectorySource(previous, incoming, (this.mutations.get(key) ?? 0) > effectiveRevision, (this.nameMutations.get(key) ?? 0) > effectiveRevision)
+      const rawMerged = mergeDirectorySource(previous, incoming, (this.mutations.get(key) ?? 0) > effectiveRevision, (this.nameMutations.get(key) ?? 0) > effectiveRevision)
+      const merged = this.pendingRecheckSources.has(key) ? stripUnverifiedPreviewFields(rawMerged) : rawMerged
       if (authoritativeAvatars) {
         merged.avatarRef = item.avatarRef ?? ''
         merged.avatarRefs = item.avatarRefs ?? []
@@ -1481,14 +1499,49 @@ export class ConversationDirectoryService {
     }
   }
 
-  async rememberSpecial(patch: typeof this.special, expectedUserId?: number): Promise<void> {
+  currentSendToSelf(expectedUserId?: number): ArkmeSourceItem | undefined {
+    if (expectedUserId !== undefined && this.userId !== expectedUserId) return undefined
+    return this.special.sendToSelf
+  }
+
+  async clearSendToSelfPreview(
+    expectedUserId?: number,
+    shouldClear?: () => boolean,
+  ): Promise<boolean> {
     await this.activate()
-    if (expectedUserId !== undefined && this.userId !== expectedUserId) return
-    if (patch.arkoPreview !== undefined && this.special.arkoPreview !== undefined && patch.arkoPreview.createdAtMillis < this.special.arkoPreview.createdAtMillis) delete patch.arkoPreview
-    const next = { ...this.special, ...patch }
-    if (JSON.stringify(next) === JSON.stringify(this.special)) return
+    if (expectedUserId !== undefined && this.userId !== expectedUserId) return false
+    if (shouldClear !== undefined && !shouldClear()) return false
+    const current = this.special.sendToSelf
+    if (current === undefined || current.latestPreview === undefined || current.latestPreview === '') return false
+    const nextSendToSelf: ArkmeSourceItem = { ...current }
+    delete nextSendToSelf.latestPreview
+    const nextSpecial = { ...this.special, sendToSelf: nextSendToSelf }
+    delete nextSpecial.sendToSelfPrivacyEpoch
+    this.special = nextSpecial
+    this.publish([])
+    return true
+  }
+
+  async rememberSpecial(
+    patch: typeof this.special,
+    expectedUserId?: number,
+    shouldApply?: () => boolean,
+  ): Promise<boolean> {
+    await this.activate()
+    if (expectedUserId !== undefined && this.userId !== expectedUserId) return false
+    if (shouldApply !== undefined && !shouldApply()) return false
+    const nextPatch = { ...patch }
+    if (nextPatch.arkoPreview !== undefined && this.special.arkoPreview !== undefined
+      && nextPatch.arkoPreview.createdAtMillis < this.special.arkoPreview.createdAtMillis) {
+      delete nextPatch.arkoPreview
+    }
+    const next = { ...this.special, ...nextPatch }
+    if (JSON.stringify(next) === JSON.stringify(this.special)) {
+      return Object.keys(nextPatch).length > 0
+    }
     this.special = next
     this.publish([])
+    return true
   }
 
   async confirmVisibility(entryKind: 'source' | 'bot', entryRef: string, hidden: boolean, expectedUserId?: number): Promise<void> {
@@ -1799,18 +1852,30 @@ export class ConversationDirectoryService {
       await this.activate()
       if (session.userId !== this.userId || this.disposed) return
       let removed = false
+      const redactedRows: ArkmeSourceItem[] = []
       let rejoined = false
       for (const { sourceKey, reset } of resets) {
         if (this.pendingAccessVersions.get(keyOfChange(sourceKey)) !== event.revision) continue
         if (reset === 'restricted') {
+          this.pendingRecheckSources.delete(sourceKey)
           this.restrictedSources.add(sourceKey)
           if (!this.sourceRemovals.has(sourceKey)) {
             this.removeSource(sourceKey, this.sources.get(sourceKey)?.sourceRef)
             removed = true
           }
-        } else if (reset === 'accessible' && (this.restrictedSources.delete(sourceKey) || this.sourceRemovals.has(sourceKey))) rejoined = true
+        } else if (reset === 'recheck') {
+          this.pendingRecheckSources.add(sourceKey)
+          const existing = this.sources.get(sourceKey)
+          if (existing) {
+            const stripped = stripUnverifiedPreviewFields(existing)
+            if (JSON.stringify(existing) !== JSON.stringify(stripped)) {
+              this.sources.set(sourceKey, stripped)
+              redactedRows.push(stripped)
+            }
+          }
+        } else if (reset === 'accessible' && (this.restrictedSources.delete(sourceKey) || this.pendingRecheckSources.delete(sourceKey) || this.sourceRemovals.has(sourceKey))) rejoined = true
       }
-      if (removed) this.publish([])
+      if (removed || redactedRows.length) this.publish(redactedRows)
       if (rejoined) {
         if (this.scan) this.rescanRequested = true
         else this.startScan()

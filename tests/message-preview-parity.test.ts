@@ -2109,7 +2109,7 @@ describe('R1 client closure regressions (privacy lock, confirmed_empty, scan_exh
 
       expect(listRequests.every(req => req.privacy_state === 1)).toBe(true)
       expect(displaySnapshotRequests.some(uids => uids.includes('chat-a') && uids.includes('chat-d'))).toBe(true)
-      expect(invalidateSpy).toHaveBeenCalledWith(42, 'root')
+      expect(invalidateSpy).toHaveBeenCalledWith(42, 'root', { preservePrivacyEpoch: true })
       expect(sourceService.cachedChatSource(42, 'chat-a')).toBeUndefined()
 
       const postScan = await directory.read()

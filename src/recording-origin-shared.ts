@@ -6,6 +6,30 @@ export type ArkmeRecordingOriginKind =
   | 'manual_import'
   | 'legacy_unknown'
 
+const RECORDING_ORIGIN_KINDS: ReadonlySet<ArkmeRecordingOriginKind> = new Set([
+  'pendant',
+  'legacy_hardware',
+  'desktop_mic',
+  'mobile_mic',
+  'manual_import',
+  'legacy_unknown',
+])
+
+export function parseOptionalRecordingOriginKind(raw: unknown): ArkmeRecordingOriginKind | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim() as ArkmeRecordingOriginKind
+  return RECORDING_ORIGIN_KINDS.has(trimmed) ? trimmed : undefined
+}
+
+/**
+ * Only hardware pendant origins (`pendant` / `legacy_hardware`) receive playback-side loudness
+ * normalization; phone/PC microphones, manual imports, redacted shared copies, and unknown/missing
+ * origins always bypass untouched.
+ */
+export function requiresPendantPlaybackLoudnessBoost(originKind: ArkmeRecordingOriginKind | undefined): boolean {
+  return originKind === 'pendant' || originKind === 'legacy_hardware'
+}
+
 export type ArkmeRecordingUploadChannel =
   | 'case_wifi'
   | 'pc_import'

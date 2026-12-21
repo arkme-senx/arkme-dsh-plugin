@@ -1,11 +1,12 @@
-# 跨端功能契约与避坑索引 v75
+# 跨端功能契约与避坑索引 v76
 
-> 最新编辑时间：2026-12-16 11:51 (UTC+08:00)
+> 最新编辑时间：2026-12-17 12:38 (UTC+08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| **吊坠录音回放自动增益（自然均衡档：85Hz HPF + 底噪追踪人声 AGC + -2 dBFS 软限幅，仅 `pendant`/`legacy_hardware` 生效）** | 🧪 开发验证与跨模型评审中（`feat/pendant-playback-loudness-20261217`） | v1 | [pendant-playback-loudness.md](./pendant-playback-loudness.md) | `src/recording-origin-shared.ts`, `src/services/{media-service,recording-service,recording-strategy-service}.ts`, `src/client/recordings/{pendant-playback-dsp,pendant-playback-enhancer,useRecordingPlayback,useRecordingStrategyPlayback}.ts`, `src/client/offline-context/OfflineContextConnected.tsx` | 2026-12-17 12:38 |
 | **团队群主、团队加群、群主转让单行提示、团队工作区首屏防丢群、群主标签与三层持久 SWR 缓存** | 🔵 本地实现与 110/110 单测及构建通过（`feat/c20261216-team-workspace-swr-cache`） | v4 | [team-group-owner.md](./team-group-owner.md) | `src/team-group-contract.ts`, `src/services/{group-representation,unified-chat-timeline-service,team-app-service,group-service}.ts`, `src/client/{team-workspace-cache,team-conversation-directory,navigation-cache}.ts`, `src/client/{TeamRepresentationBadge,TeamConversationDirectory,TeamWorkspaceDirectory,ArkmeSidebar}.tsx` | 2026-12-16 16:00 |
 | **桌面端世界评论通知极速直达与真实头像昵称对齐** | 🧪 本地单测与评审收敛验证中（`codex/c20261215-world-notif-perf-identity`） | v1 | [world-notification-fast-jump-and-identity.md](./world-notification-fast-jump-and-identity.md) | `src/services/world-service.ts`, `src/client/world-comment-page.ts`, `src/client/ArkmeWorldSurface.tsx`, `src/client/ArkmeNotificationMessage.tsx`, `src/client/ArkmeNotificationCenter.tsx` | 2026-12-15 18:10 |
 | **全局代理 / 高延迟网络下 IM 连接复用、SSE 无损续传与未读即时消除** | ✅ 已上线 `v3.0.119`（PR `#1654`/`#1656`/`#1657`） | v2 | [desktop-proxy-im-latency.md](./desktop-proxy-im-latency.md) | `src/services/http-transport.ts`, `src/services/service.ts`, `src/chat-realtime.ts`, `src/services/chat-realtime-service.ts`, `src/services/conversation-directory-service.ts`, `src/client/visible-message-read.ts`, `src/client/ArkmeSidebar.tsx` | 2026-12-15 11:32 |

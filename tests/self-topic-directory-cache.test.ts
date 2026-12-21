@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { SelfTopicDirectoryCache } from '../src/client/self-topic-directory-cache.js'
-import type { ArkmeNavigationCache } from '../src/client/navigation-cache.js'
+import { SelfTopicDirectoryCache, invalidateSelfTopicDirectories, resetSelfTopicDirectories } from '../src/client/self-topic-directory-cache.js'
+import { readNavigationCache, writeNavigationCache, type ArkmeNavigationCache } from '../src/client/navigation-cache.js'
+import { arkmeSelfPrivacyAuthority } from '../src/client/self-privacy-authority.js'
+import { reconcileSelfPrivacyHostState, resetSelfPrivacyForProviderInstanceChange } from '../src/client/self-privacy-coordinator.js'
 import type { ArkmeSourceItem, ArkmeSourceList } from '../src/types.js'
 
 const source = (sourceRef: string, kind: ArkmeSourceItem['kind'], recordCount = 1): ArkmeSourceItem => ({
@@ -25,12 +27,20 @@ function fixture(seed?: Partial<ArkmeNavigationCache>, initialTime = 100_000) {
   const make = (environment: 'prod' | 'test' = 'prod') => new SelfTopicDirectoryCache(42, environment, load, () => saved, write, () => now)
   return { load, write, make, advance: (ms: number) => { now += ms }, getSaved: () => saved }
 }
-afterEach(() => vi.useRealTimers())
+afterEach(() => {
+  resetSelfTopicDirectories()
+  arkmeSelfPrivacyAuthority.reset()
+  vi.unstubAllGlobals()
+  vi.useRealTimers()
+})
 describe('shared topic directory cache', () => {
   it('hides overlapping subtrees immediately and rolls back only the failed intent', async () => {
     const tree = [...base, { ...source('child', 'topic'), parentTopicHierarchyKey: 'a' },
       { ...source('grandchild', 'topic'), parentTopicHierarchyKey: 'child' }]
-    const f = fixture({ sources: { send_to_self: tree } }), cache = f.make()
+    const f = fixture(), cache = f.make()
+    f.load.mockResolvedValueOnce(page(tree))
+    await cache.ensure()
+    f.write.mockClear()
     const child = cache.beginArchive(tree[4]!)!
     const parent = cache.beginArchive(base[2]!)!
     expect(cache.getSnapshot().sources.map(identity => identity.sourceRef)).toEqual(['self', 'default', 'b'])
@@ -118,16 +128,24 @@ describe('shared topic directory cache', () => {
     await cache.ensure(); expect(f.load).toHaveBeenCalledTimes(1)
     expect(cache.getSnapshot()).toMatchObject({ complete: true, loading: false })
   })
-  it('hydrates a full snapshot after restart and skips reads within the freshness window', async () => {
+  it('hydrates only fixed entries after restart, revalidates once against the current Host, and then skips reads within the freshness window', async () => {
     const f = fixture(), first = f.make()
     await first.ensure()
     const restarted = f.make()
-    expect(restarted.getSnapshot().sources).toEqual(base)
+    expect(restarted.getSnapshot().sources).toEqual(base.slice(0, 2))
+    expect(restarted.getSnapshot().complete).toBe(false)
     await restarted.ensure()
-    expect(f.load).toHaveBeenCalledTimes(1)
+    expect(restarted.getSnapshot().sources).toEqual(base)
+    expect(restarted.getSnapshot().complete).toBe(true)
+    expect(f.load).toHaveBeenCalledTimes(2)
+    await restarted.ensure()
+    expect(f.load).toHaveBeenCalledTimes(2)
   })
   it('retains a complete list and its persisted copy through all refresh pages', async () => {
-    const f = fixture({}), cache = f.make(), last = deferred<ArkmeSourceList>()
+    const f = fixture(), cache = f.make(), last = deferred<ArkmeSourceList>()
+    await cache.ensure()
+    f.write.mockClear()
+    f.load.mockClear()
     f.advance(61_000)
     f.load.mockImplementation(async cursor => cursor ? last.promise : page(base.slice(0, 3), 'next'))
     const pending = cache.ensure(); await vi.waitFor(() => expect(f.load).toHaveBeenCalledTimes(2))
@@ -159,7 +177,8 @@ describe('shared topic directory cache', () => {
     expect(cache.getSnapshot().sources.at(-1)?.sourceRef).toBe('new-topic')
   })
   it('retains known counts on network failure, and manual retry really revalidates', async () => {
-    const f = fixture({}), cache = f.make()
+    const f = fixture(), cache = f.make()
+    await cache.ensure()
     f.load.mockRejectedValueOnce(Error('offline'))
     await cache.ensure(true)
     expect(cache.getSnapshot()).toMatchObject({ sources: base, complete: true, error: 'offline', loading: false })
@@ -208,5 +227,215 @@ describe('shared topic directory cache', () => {
     await cache.ensure()
     expect(cache.getSnapshot()).toMatchObject({ loading: false, complete: false, error: '主题加载未完成，请重试' })
     expect(f.write).not.toHaveBeenCalled()
+  })
+
+  it('strips persisted send_to_self latestPreview on cold start, revalidates fresh disk cache against the current Host, and wipes unmounted disk caches on provider reset', async () => {
+    const store = new Map<string, string>()
+    const memoryStorage: Storage = {
+      get length() { return store.size },
+      clear() { store.clear() },
+      getItem(key) { return store.get(key) ?? null },
+      key(index) { return [...store.keys()][index] ?? null },
+      removeItem(key) { store.delete(key) },
+      setItem(key, value) { store.set(key, value) },
+    }
+    vi.stubGlobal('window', { localStorage: memoryStorage })
+
+    const now = 100_000
+    const rawPreLockItems: ArkmeSourceItem[] = [
+      { ...source('self', 'send_to_self'), latestPreview: '离线前秘密摘要' },
+      { ...source('default', 'default_category'), latestPreview: '未分类秘密摘要' },
+      { ...source('locked-topic', 'topic', 3), latestPreview: '已加锁主题秘密摘要' },
+    ]
+    // Simulate legacy or pre-restart localStorage payload written 5s ago (< FRESH_MS=60s) carrying plaintext latestPreview.
+    memoryStorage.setItem('dsh-arkme:navigation:v1:user:42', JSON.stringify({
+      version: 1,
+      userId: 42,
+      directory: 'root',
+      updatedAtMillis: now - 5_000,
+      sources: { send_to_self: rawPreLockItems },
+      selfTopics: { environment: 'prod', complete: true, refreshedAtMillis: now - 5_000 },
+    }))
+
+    // 1) Same-Provider cold start with fresh disk cache: constructor MUST strip latestPreview immediately,
+    // and ensure() MUST NOT skip revalidation via FRESH_MS.
+    const pendingRead = deferred<ArkmeSourceList>()
+    const load = vi.fn<(cursor: string | undefined, signal: AbortSignal, refresh: boolean) => Promise<ArkmeSourceList>>()
+      .mockReturnValueOnce(pendingRead.promise)
+    const coldCache = new SelfTopicDirectoryCache(42, 'prod', load, readNavigationCache, writeNavigationCache, () => now)
+    expect(coldCache.getSnapshot().sources.map(item => item.kind)).toEqual(['send_to_self', 'default_category'])
+    expect(coldCache.getSnapshot().sources.map(item => item.latestPreview)).toEqual([undefined, undefined])
+
+    const ensureTask = coldCache.ensure()
+    await vi.waitFor(() => { expect(load).toHaveBeenCalledTimes(1) })
+    // While sources.list is hanging, pre-lock summaries remain absent.
+    expect(coldCache.getSnapshot().sources.some(item => item.latestPreview !== undefined)).toBe(false)
+
+    // Current Host returns post-lock epoch 0:0:1 without locked-topic.
+    const postLockItems: ArkmeSourceItem[] = [
+      { ...source('self', 'send_to_self'), latestPreview: '核验后公开摘要' },
+      { ...source('default', 'default_category'), latestPreview: '核验后未分类' },
+    ]
+    pendingRead.resolve({ directory: 'send_to_self', items: postLockItems, hasMore: false, selfPrivacyEpoch: '0:0:1' })
+    await ensureTask
+    expect(coldCache.getSnapshot().sources).toEqual(postLockItems)
+    // Persisted localStorage copy must also omit plaintext latestPreview for send_to_self.
+    expect(readNavigationCache(42)?.sources.send_to_self?.map(item => item.latestPreview)).toEqual([undefined, undefined])
+    // Once verified in this Host instance, a subsequent ensure() within FRESH_MS skips redundant fetches.
+    await coldCache.ensure()
+    expect(load).toHaveBeenCalledTimes(1)
+    coldCache.dispose()
+
+    // 2) If auth.status already established epoch 0:0:2 before construction, stale 0:0:1 disk cache is rejected outright.
+    reconcileSelfPrivacyHostState({ accountScope: 'prod:42', epoch: '0:0:2', fresh: true, unverified: false }, { userId: 42 })
+    // Re-seed stale 0:0:1 metadata as if user hadn't mounted the topic cache when 0:0:2 arrived.
+    memoryStorage.setItem('dsh-arkme:navigation:v1:user:42', JSON.stringify({
+      version: 1,
+      userId: 42,
+      directory: 'root',
+      updatedAtMillis: now,
+      sources: { send_to_self: rawPreLockItems },
+      selfTopics: { environment: 'prod', complete: true, refreshedAtMillis: now, privacyEpoch: '0:0:1' },
+    }))
+    const afterAuthCache = new SelfTopicDirectoryCache(42, 'prod', load, readNavigationCache, writeNavigationCache, () => now)
+    expect(afterAuthCache.getSnapshot().sources).toEqual([])
+    expect(afterAuthCache.getSnapshot().complete).toBe(false)
+    afterAuthCache.dispose()
+
+    // 3) Provider restart (resetSelfPrivacyForProviderInstanceChange without userId) wipes unmounted localStorage send_to_self caches.
+    memoryStorage.setItem('dsh-arkme:navigation:v1:user:99', JSON.stringify({
+      version: 1,
+      userId: 99,
+      directory: 'root',
+      updatedAtMillis: now,
+      sources: { send_to_self: rawPreLockItems },
+      selfTopics: { environment: 'prod', complete: true, refreshedAtMillis: now, privacyEpoch: '0:0:0' },
+    }))
+    resetSelfPrivacyForProviderInstanceChange()
+    expect(readNavigationCache(99)?.sources.send_to_self).toBeUndefined()
+    expect(readNavigationCache(99)?.selfTopics).toBeUndefined()
+    invalidateSelfTopicDirectories(true)
+  })
+
+  it('exposes only fixed entries before first Host verification, scrubs legacy plaintext in raw localStorage on read, and withholds unverified topics while first read hangs or fails', async () => {
+    const store = new Map<string, string>()
+    const memoryStorage: Storage = {
+      get length() { return store.size },
+      clear() { store.clear() },
+      getItem(key) { return store.get(key) ?? null },
+      key(index) { return [...store.keys()][index] ?? null },
+      removeItem(key) { store.delete(key) },
+      setItem(key, value) { store.set(key, value) },
+    }
+    vi.stubGlobal('window', { localStorage: memoryStorage })
+
+    const now = 200_000
+    const rawKey = 'dsh-arkme:navigation:v1:user:42'
+    memoryStorage.setItem(rawKey, JSON.stringify({
+      version: 1,
+      userId: 42,
+      directory: 'root',
+      updatedAtMillis: now - 3_000,
+      sources: {
+        root: [{ ...source('self', 'send_to_self'), latestPreview: '根目录旧明文' }],
+        send_to_self: [
+          { ...source('self', 'send_to_self'), latestPreview: '旧版盘内明文' },
+          { ...source('default', 'default_category'), latestPreview: '未分类旧明文' },
+          { ...source('locked-topic', 'topic', 7), displayName: '私密主题', latestPreview: '锁前主题密文' },
+        ],
+      },
+      selfTopics: { environment: 'prod', complete: true, refreshedAtMillis: now - 3_000 },
+    }))
+
+    const hangingFirstRead = deferred<ArkmeSourceList>()
+    const load = vi.fn<(cursor: string | undefined, signal: AbortSignal, refresh: boolean) => Promise<ArkmeSourceList>>()
+      .mockReturnValueOnce(hangingFirstRead.promise)
+      .mockRejectedValueOnce(new Error('network down'))
+      .mockResolvedValueOnce({
+        directory: 'send_to_self',
+        items: [
+          { ...source('self', 'send_to_self'), latestPreview: '核验后发给自己' },
+          { ...source('default', 'default_category'), latestPreview: '核验后未分类' },
+          { ...source('public-topic', 'topic', 2), displayName: '公开主题', latestPreview: '核验后主题摘要' },
+        ],
+        hasMore: false,
+        selfPrivacyEpoch: '0:0:1',
+      })
+
+    // 1) Cold-start constructor: MUST expose ONLY fixed entries (no unverified topic rows), complete=false,
+    // AND reading legacy localStorage MUST immediately scrub raw plaintext in-place!
+    const cache = new SelfTopicDirectoryCache(42, 'prod', load, readNavigationCache, writeNavigationCache, () => now)
+    expect(cache.getSnapshot().complete).toBe(false)
+    expect(cache.getSnapshot().sources.map(item => item.kind)).toEqual(['send_to_self', 'default_category'])
+    expect(JSON.stringify(cache.getSnapshot())).not.toContain('私密主题')
+    expect(JSON.stringify(cache.getSnapshot())).not.toContain('旧版盘内明文')
+    const rawAfterRead = memoryStorage.getItem(rawKey) ?? ''
+    expect(rawAfterRead).not.toContain('旧版盘内明文')
+    expect(rawAfterRead).not.toContain('未分类旧明文')
+    expect(rawAfterRead).not.toContain('锁前主题密文')
+    expect(rawAfterRead).not.toContain('根目录旧明文')
+
+    // 2) While first read hangs: unverified topic rows stay hidden.
+    const firstAttempt = cache.ensure()
+    await vi.waitFor(() => { expect(load).toHaveBeenCalledTimes(1) })
+    expect(cache.getSnapshot().sources.map(item => item.kind)).toEqual(['send_to_self', 'default_category'])
+    expect(JSON.stringify(cache.getSnapshot())).not.toContain('私密主题')
+
+    // 3) First read fails -> unverified topics still stay hidden and complete stays false.
+    hangingFirstRead.reject(new Error('timeout'))
+    await firstAttempt
+    expect(cache.getSnapshot().complete).toBe(false)
+    expect(JSON.stringify(cache.getSnapshot())).not.toContain('私密主题')
+
+    // Second read also fails -> still hidden.
+    await cache.ensure()
+    expect(load).toHaveBeenCalledTimes(2)
+    expect(cache.getSnapshot().complete).toBe(false)
+    expect(JSON.stringify(cache.getSnapshot())).not.toContain('私密主题')
+
+    // 4) Third read verifies against current Host -> verified public topic appears, raw storage still omits latestPreview.
+    await cache.ensure()
+    expect(load).toHaveBeenCalledTimes(3)
+    expect(cache.getSnapshot().complete).toBe(true)
+    expect(cache.getSnapshot().sources.map(item => item.sourceRef)).toEqual(['self', 'default', 'public-topic'])
+    expect(memoryStorage.getItem(rawKey) ?? '').not.toContain('核验后主题摘要')
+    cache.dispose()
+  })
+
+  it('removes oversized legacy navigation cache (>2MB) containing personal plaintext on cold start even when initial Host read fails', async () => {
+    const store = new Map<string, string>()
+    const memoryStorage: Storage = {
+      get length() { return store.size },
+      clear() { store.clear() },
+      getItem(key) { return store.get(key) ?? null },
+      key(index) { return [...store.keys()][index] ?? null },
+      removeItem(key) { store.delete(key) },
+      setItem(key, value) { store.set(key, value) },
+    }
+    vi.stubGlobal('window', { localStorage: memoryStorage })
+
+    const rawKey = 'dsh-arkme:navigation:v1:user:42'
+    const hugePadding = '密'.repeat(2_100_000)
+    memoryStorage.setItem(rawKey, JSON.stringify({
+      version: 1,
+      userId: 42,
+      directory: 'send_to_self',
+      updatedAtMillis: 100_000,
+      sources: {
+        send_to_self: [
+          { ...source('self', 'send_to_self'), latestPreview: `超大旧盘隐私明文-${hugePadding}` },
+        ],
+      },
+      selfTopics: { environment: 'prod', complete: true, refreshedAtMillis: 100_000 },
+    }))
+    expect((memoryStorage.getItem(rawKey) ?? '').length).toBeGreaterThan(2_000_000)
+
+    const load = vi.fn<(cursor: string | undefined, signal: AbortSignal, refresh: boolean) => Promise<ArkmeSourceList>>()
+      .mockRejectedValue(new Error('host unavailable'))
+    const cache = new SelfTopicDirectoryCache(42, 'prod', load, readNavigationCache, writeNavigationCache, () => 200_000)
+    await cache.ensure()
+    expect(memoryStorage.getItem(rawKey)).toBeNull()
+    expect(readNavigationCache(42, memoryStorage)).toBeUndefined()
+    cache.dispose()
   })
 })

@@ -3,6 +3,7 @@ import { ArkmeCloseButton } from '../ArkmeCloseButton.js'
 import { requireDirectMessageSendAllowed } from '../direct-message-admission.js'
 import { tr, useArkmeLocale, arkmeIntlLocale } from '../locale.js'
 import { arkmeSourceAllowsUserWrite } from '../../topic-policy.js'
+import { sanitizeSelfFeedErrorMessage } from '../../self-feed-cursor.js'
 import { X } from '@phosphor-icons/react/dist/icons/X'
 import { CaretLeft } from '@phosphor-icons/react/dist/icons/CaretLeft'
 import { CaretRight } from '@phosphor-icons/react/dist/icons/CaretRight'
@@ -18,7 +19,22 @@ import { useEffect, useRef, useState } from 'react'
 import type { ArkmeSourceItem, ArkmeSourceList } from '../../types.js'
 import { recordingForwardTargetKey as targetKey, type RecordingForwardAttempt } from './recording-forward-attempt.js'
 import { callArkme } from '../api.js'
+import { arkmeAuthStore } from '../auth-store.js'
+import { arkmeSelfPrivacyAuthority } from '../self-privacy-authority.js'
+import { reconcileSelfPrivacyNetworkEpoch } from '../self-privacy-coordinator.js'
+import { arkmeUi } from '../ui-controller.js'
 import { arkmeTheme as colors } from '../arkme-theme.js'
+
+function isPersonalForwardSource(source: ArkmeSourceItem): boolean {
+  return source.kind === 'send_to_self' || source.kind === 'default_category' || source.kind === 'topic'
+}
+
+function stripPersonalSourcePreview(source: ArkmeSourceItem): ArkmeSourceItem {
+  if (!isPersonalForwardSource(source) || source.latestPreview === undefined) return source
+  const copy: ArkmeSourceItem = { ...source }
+  delete copy.latestPreview
+  return copy
+}
 
 function TargetAvatar({ target, size }: { target: ArkmeSourceItem; size: number }) {
   return target.kind === 'send_to_self' || target.kind === 'topic'
@@ -52,6 +68,19 @@ export function RecordingTranscriptForward({ attempt, onClose, onComplete, maxCo
   const closed = useRef(false)
   const closeButton = useRef<HTMLButtonElement>(null)
   const recordSupported = capability !== undefined && 'supported' in capability && capability.supported
+  const directoryRef = useRef(directory)
+  directoryRef.current = directory
+  const recordSupportedRef = useRef(recordSupported)
+  recordSupportedRef.current = recordSupported
+  const selfVerifiedPrivacyRef = useRef<{ revision: number; origin: 'self-target' | 'self-directory' }>()
+  const loadSelfTargetRef = useRef<(restartAttempt?: number, forceRefresh?: boolean) => Promise<void>>(async () => {})
+  const loadRef = useRef<(cursor?: string, restartAttempt?: number, forceRefresh?: boolean) => Promise<void>>(async () => {})
+  const activeAccountScope = () => {
+    const auth = arkmeAuthStore.getSnapshot().auth
+    return auth?.status === 'authenticated' && auth.userId !== undefined
+      ? `${auth.environment}:${String(auth.userId)}`
+      : undefined
+  }
 
   const checkCapability = async () => {
     capabilityController.current?.abort()
@@ -70,18 +99,102 @@ export function RecordingTranscriptForward({ attempt, onClose, onComplete, maxCo
     const previous = document.activeElement
     closeButton.current?.focus()
     void checkCapability()
+    let lastPrivacyRevision = arkmeUi.getSelfPrivacyRevision()
+    const stopPrivacy = arkmeUi.subscribe(() => {
+      const nextPrivacyRevision = arkmeUi.getSelfPrivacyRevision()
+      if (nextPrivacyRevision === lastPrivacyRevision) return
+      lastPrivacyRevision = nextPrivacyRevision
+      if (closed.current) return
+      const selfOrigin = selfVerifiedPrivacyRef.current?.revision === nextPrivacyRevision
+        ? selfVerifiedPrivacyRef.current.origin
+        : undefined
+      if (selfOrigin !== undefined) selfVerifiedPrivacyRef.current = undefined
+      if (selfOrigin !== 'self-target') {
+        selfTargetController.current?.abort()
+        setSelfTarget(undefined)
+      }
+      setSelected(previousSelected => {
+        let changed = false
+        const next = new Map<string, ArkmeSourceItem>()
+        for (const [key, item] of previousSelected) {
+          if (isPersonalForwardSource(item)) {
+            if (!attempt.hasSent(key)) {
+              changed = true
+              continue
+            }
+            if (item.latestPreview !== undefined) {
+              next.set(key, stripPersonalSourcePreview(item))
+              changed = true
+              continue
+            }
+          }
+          next.set(key, item)
+        }
+        return changed ? next : previousSelected
+      })
+      if (directoryRef.current === 'send_to_self') {
+        if (selfOrigin !== 'self-directory') {
+          directoryController.current?.abort()
+          setTargets([])
+          setNextCursor(undefined)
+          setLoading(false)
+          void loadRef.current(undefined, 0, true)
+        }
+      } else {
+        setTargets(previousTargets => previousTargets.map(stripPersonalSourcePreview))
+        if (recordSupportedRef.current && selfOrigin !== 'self-target') {
+          void loadSelfTargetRef.current(0, true)
+        }
+      }
+    })
     return () => {
-      closed.current = true; selfTargetController.current?.abort(); capabilityController.current?.abort(); controller.current?.abort(); directoryController.current?.abort()
+      closed.current = true; stopPrivacy(); selfTargetController.current?.abort(); capabilityController.current?.abort(); controller.current?.abort(); directoryController.current?.abort()
       if (previous instanceof HTMLElement) previous.focus()
     }
   }, [])
 
-  const loadSelfTarget = async () => {
+  const loadSelfTarget = async (restartAttempt = 0, forceRefresh = false) => {
     selfTargetController.current?.abort()
     const request = new AbortController(); selfTargetController.current = request
+    const readPrivacyRevision = arkmeUi.getSelfPrivacyRevision()
+    const readPrivacyToken = arkmeSelfPrivacyAuthority.currentToken()
+    const accountScope = activeAccountScope()
     try {
-      const page = await callArkme<ArkmeSourceList>('sources.list', { directory: 'send_to_self', limit: 50 }, request.signal)
+      const page = await callArkme<ArkmeSourceList>('sources.list', {
+        directory: 'send_to_self',
+        limit: 50,
+        ...(restartAttempt > 0 || forceRefresh ? { refresh: true } : {}),
+      }, request.signal)
       if (request.signal.aborted || closed.current) return
+      if (arkmeUi.getSelfPrivacyRevision() !== readPrivacyRevision) {
+        setSelfTarget(undefined)
+        if (restartAttempt < 2) void loadSelfTarget(restartAttempt + 1, true)
+        return
+      }
+      if (accountScope !== undefined) {
+        if (page.selfPrivacyEpoch !== undefined) {
+          const nextExpectedRevision = arkmeUi.getSelfPrivacyRevision() + 1
+          selfVerifiedPrivacyRef.current = { revision: nextExpectedRevision, origin: 'self-target' }
+          const verification = reconcileSelfPrivacyNetworkEpoch(accountScope, page.selfPrivacyEpoch, {
+            expectedToken: readPrivacyToken,
+            providerInstanceId: page.providerInstanceId,
+          })
+          if (selfVerifiedPrivacyRef.current?.revision === nextExpectedRevision) {
+            selfVerifiedPrivacyRef.current = undefined
+          }
+          if (!verification.accepted) {
+            setSelfTarget(undefined)
+            if (restartAttempt < 2) void loadSelfTarget(restartAttempt + 1, true)
+            return
+          }
+          if (verification.epochChanged) setSelfTarget(undefined)
+        } else if (arkmeSelfPrivacyAuthority.hasEstablishedEpoch(accountScope)
+          || arkmeSelfPrivacyAuthority.isUnverified(accountScope)) {
+          setSelfTarget(undefined)
+          if (restartAttempt < 2) void loadSelfTarget(restartAttempt + 1, true)
+          return
+        }
+      }
       const target = page.items.find(item => item.kind === 'send_to_self')
       if (target === undefined) throw new Error('未能读取发给自己入口，请重试')
       setSelfTarget(target)
@@ -90,36 +203,126 @@ export function RecordingTranscriptForward({ attempt, onClose, onComplete, maxCo
       if (!request.signal.aborted && !closed.current) setLoadError('未能读取发给自己入口，联系人和群聊仍可使用')
     }
   }
+  loadSelfTargetRef.current = loadSelfTarget
 
   useEffect(() => {
     if (recordSupported) void loadSelfTarget()
     return () => { selfTargetController.current?.abort() }
   }, [recordSupported])
 
-  const load = async (cursor?: string) => {
+  const load = async (cursor?: string, restartAttempt = 0, forceRefresh = false) => {
     directoryController.current?.abort()
     const request = new AbortController(); directoryController.current = request
+    const requestDirectory = directory
+    const readPrivacyRevision = arkmeUi.getSelfPrivacyRevision()
+    const readPrivacyToken = arkmeSelfPrivacyAuthority.currentToken()
+    const accountScope = activeAccountScope()
     setLoading(true); setLoadError('')
-    if (directory === 'root' && recordSupported && selfTarget === undefined) void loadSelfTarget()
+    if (requestDirectory === 'root' && recordSupported && selfTarget === undefined) void loadSelfTarget()
+    const clearPersonalDirectoryState = () => {
+      setTargets([])
+      setNextCursor(undefined)
+      setSelfTarget(undefined)
+      setSelected(previous => {
+        const next = new Map([...previous].filter(([key, item]) => (
+          attempt.hasSent(key) || !isPersonalForwardSource(item)
+        )))
+        return next.size === previous.size ? previous : next
+      })
+    }
     try {
-      const page = await callArkme<ArkmeSourceList>('sources.list', { directory, limit: 50, ...(cursor === undefined ? {} : { cursor }) }, request.signal)
+      const page = await callArkme<ArkmeSourceList>('sources.list', {
+        directory: requestDirectory,
+        limit: 50,
+        ...(cursor === undefined ? {} : { cursor }),
+        ...(restartAttempt > 0 || forceRefresh ? { refresh: true } : {}),
+      }, request.signal)
       if (request.signal.aborted || closed.current) return
+      if (requestDirectory === 'send_to_self') {
+        if (arkmeUi.getSelfPrivacyRevision() !== readPrivacyRevision) {
+          clearPersonalDirectoryState()
+          if (restartAttempt < 2) void load(undefined, restartAttempt + 1, true)
+          return
+        }
+        if (accountScope !== undefined) {
+          if (page.selfPrivacyEpoch !== undefined) {
+            const isFirstPage = cursor === undefined
+            const nextExpectedRevision = arkmeUi.getSelfPrivacyRevision() + 1
+            if (isFirstPage) {
+              selfVerifiedPrivacyRef.current = { revision: nextExpectedRevision, origin: 'self-directory' }
+            }
+            const verification = reconcileSelfPrivacyNetworkEpoch(accountScope, page.selfPrivacyEpoch, {
+              expectedToken: readPrivacyToken,
+              providerInstanceId: page.providerInstanceId,
+            })
+            if (selfVerifiedPrivacyRef.current?.revision === nextExpectedRevision) {
+              selfVerifiedPrivacyRef.current = undefined
+            }
+            if (!verification.accepted || (verification.epochChanged && !isFirstPage)) {
+              clearPersonalDirectoryState()
+              if (restartAttempt < 2) {
+                void load(undefined, restartAttempt + 1, true)
+                return
+              }
+              setLoadError('内容正在同步，请稍后重试')
+              return
+            }
+            if (verification.epochChanged) {
+              setTargets([])
+              setNextCursor(undefined)
+            }
+          } else if (arkmeSelfPrivacyAuthority.hasEstablishedEpoch(accountScope)
+            || arkmeSelfPrivacyAuthority.isUnverified(accountScope)) {
+            clearPersonalDirectoryState()
+            if (restartAttempt < 2) {
+              void load(undefined, restartAttempt + 1, true)
+              return
+            }
+            setLoadError('内容正在同步，请稍后重试')
+            return
+          }
+        }
+      }
+      const rawPageItems = requestDirectory === 'send_to_self' && cursor !== undefined
+        ? page.items.filter(item => item.kind === 'topic')
+        : page.items
+      const pageItems = requestDirectory === 'root'
+        ? rawPageItems.map(stripPersonalSourcePreview)
+        : rawPageItems
+      if (requestDirectory === 'send_to_self' && cursor === undefined) {
+        const verifiedSelf = pageItems.find(item => item.kind === 'send_to_self')
+        if (verifiedSelf !== undefined) setSelfTarget(verifiedSelf)
+      }
       setSelected(previous => {
         const next = new Map(previous)
-        for (const item of page.items) if (next.has(targetKey(item))) next.set(targetKey(item), item)
+        for (const item of pageItems) if (next.has(targetKey(item))) next.set(targetKey(item), item)
         return next
       })
       setTargets(previous => {
         const values = new Map((cursor === undefined ? [] : previous).map(item => [targetKey(item), item]))
-        for (const item of page.items) if (arkmeSourceAllowsUserWrite(item) && targetKey(item) !== '') values.set(targetKey(item), item)
+        for (const item of pageItems) if (arkmeSourceAllowsUserWrite(item) && targetKey(item) !== '') values.set(targetKey(item), item)
         return [...values.values()]
       })
       if (page.hasMore && (page.nextCursor === undefined || page.nextCursor === cursor)) {
         setLoadError('目标列表分页暂不可用，请刷新后重试'); setNextCursor(undefined)
       } else setNextCursor(page.hasMore ? page.nextCursor : undefined)
-    } catch (reason) { if (!request.signal.aborted && !closed.current) setLoadError(reason instanceof Error ? reason.message : '读取转发目标失败') }
+    } catch (reason) {
+      if (request.signal.aborted || closed.current) return
+      const code = (reason as { body?: { code?: string }; code?: string } | undefined)?.body?.code
+        ?? (reason as { code?: string } | undefined)?.code ?? ''
+      if (requestDirectory === 'send_to_self' && /privacy|self-feed-read-stale/.test(code)) {
+        clearPersonalDirectoryState()
+        if (cursor !== undefined && restartAttempt < 2) {
+          void load(undefined, restartAttempt + 1, true)
+          return
+        }
+      }
+      const rawMessage = reason instanceof Error ? reason.message : '读取转发目标失败'
+      setLoadError(sanitizeSelfFeedErrorMessage(code, rawMessage))
+    }
     finally { if (!request.signal.aborted && !closed.current) setLoading(false) }
   }
+  loadRef.current = load
 
   useEffect(() => { setTargets([]); setNextCursor(undefined); setFilter(''); void load(); return () => { directoryController.current?.abort() } }, [directory])
 

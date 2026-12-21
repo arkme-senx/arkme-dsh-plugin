@@ -6,7 +6,8 @@ import type { ChatService } from './chat-service.js'
 import type { ContactDirectoryService } from './contact-directory-service.js'
 import type { GroupService } from './group-service.js'
 import type { ProfileService } from './profile-service.js'
-import type { SourceService } from './source-service.js'
+import { resolveChatBundlePrivacyLocked } from '../message-preview.js'
+import { canPreserveChatPrivacyEpoch, type SourceService } from './source-service.js'
 import type { WorldService } from './world-service.js'
 import { ArkmePluginError, objectValue, stringValue, type ServiceRuntime } from './service.js'
 
@@ -168,10 +169,22 @@ export class IdentityShareService {
     await this.session(scope, signal)
     const own = objectValue(detail.current_member), identity = objectValue(detail.session)
     if (identity.chat_session_uid !== uid || identity.session_kind !== 2 || identity.status !== 1 || own.user_id !== session.userId || own.status !== 1) throw invalid()
-    const source = await this.source.chatSourceFromBundle(detail, session, this.source.cachedChatSource(session.userId, uid), [])
+    const previousCached = this.source.cachedChatSource(session.userId, uid)
+    const source = await this.source.chatSourceFromBundle(detail, session, previousCached, [])
     await this.session(scope, signal)
     if (source.kind !== 'group_chat') throw invalid()
-    this.source.setChatSource(session.userId, uid, source, capturedEpoch); this.source.invalidateSourceListCache(session.userId, 'root')
+    const currentBeforeWrite = this.source.cachedChatSource(session.userId, uid)
+    const wrote = this.source.setChatSource(session.userId, uid, source, capturedEpoch)
+    const preservePrivacyEpoch = wrote
+      && canPreserveChatPrivacyEpoch(source, currentBeforeWrite ?? previousCached, {
+        explicitBundlePrivacyLocked: resolveChatBundlePrivacyLocked(detail),
+      })
+      && (previousCached === undefined || previousCached.privacyLocked === false)
+    if (preservePrivacyEpoch) {
+      this.source.invalidateSourceListCache(session.userId, 'root', { preservePrivacyEpoch: true })
+    } else {
+      this.source.invalidateSourceListCache(session.userId, 'root')
+    }
     return { status: 'opened', source }
   }
   async open(scope: string, url: string, expectedUserId?: number, signal?: AbortSignal): Promise<IdentityShareActionResult> {

@@ -1,4 +1,5 @@
 import { isUnifiedTimelineWindowLimitError, refreshUnifiedTimelineWindow } from './unified-timeline-window.js'
+import { unifiedTimelineEventMatchesAnchorId } from '../unified-chat-timeline.js'
 import type { ArkmeTimelineCursor, ArkmeTimelineItem, ArkmeTimelinePage } from '../types.js'
 import { ArkmeClientError } from './api.js'
 import { isArkmeTransientReadFailure } from './read-retry.js'
@@ -25,9 +26,10 @@ export function traceConversationEntry(start: number, cache: 'memory' | 'cold') 
 // A retryable permission or stale-account response must not trigger local recovery.
 export function invalidatesTimelineAccess(error: unknown, missingConversation = true): boolean {
   if (!(error instanceof ArkmeClientError)) return false
-  const { code } = error.body
-  // On initial/refresh the unified timeline owner's 2001 covers an absent chat or membership.
-  // An around query can instead refer to an individual message that no longer exists.
+  const { code, reason } = error.body
+  // An active member's missing single `around` anchor carries an explicit backend reason.
+  if (code === 'arkme-code-2001' && reason === 'chat_timeline_anchor_not_found') return false
+  // On conversation-scoped reads and updated around endpoints, bare 2001 covers an absent chat or membership.
   return missingConversation && code === 'arkme-code-2001' || ['arkme-code-1004', 'auth-http-401', 'auth-http-403',
     'login-required', 'login-expired', 'source-ref-invalid', 'read-account-changed', 'chat-timeline-source-invalid',
     'team-source-access-changed', 'team-account-changed'].includes(code)
@@ -238,10 +240,9 @@ export async function readConversationTimelineEntry(
   signal.throwIfAborted()
   const page = await readPage(conversationViewportAroundCursor(viewport))
   signal.throwIfAborted()
-  if (!viewport.stickToBottom && viewport.anchorId && !page.unified?.events.some(event => {
-    const id = event.kind === 'message' ? `message:${event.eventId}`
-      : event.kind === 'moment' ? `moment:${event.item.momentId}` : event.eventId
-    return id === viewport.anchorId || event.kind === 'message' && `message:${event.item.timelineItemKey}` === viewport.anchorId
-  })) throw new Error('已保留阅读位置，暂时无法恢复该历史消息，请重试或重新定位')
+  if (!viewport.stickToBottom && viewport.anchorId && !page.unified?.events.some(event =>
+    unifiedTimelineEventMatchesAnchorId(event, viewport.anchorId!))) {
+    throw new Error('已保留阅读位置，暂时无法恢复该历史消息，请重试或重新定位')
+  }
   return page
 }

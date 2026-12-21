@@ -710,7 +710,7 @@ export function PhoneBindDialog({
     try {
       const auth = await callArkme<ArkmeAuthSnapshot>(unbind ? 'auth.phone.unbind' : 'auth.phone.verify', unbind ? { code } : { phone, code })
       if (!mountedRef.current) return
-      arkmeAuthStore.setAuth(auth)
+      if (!arkmeAuthStore.acceptHostAuthSnapshot(auth)) return
       confirmPhoneBinding(auth, !unbind)
       if (unbind && auth.status === 'binding-required') {
         onClose()
@@ -953,7 +953,7 @@ export function ArkmeSettingsSurface({ view = 'account', workBuddyGrant }: { vie
     setError('')
     try {
       const snapshot = await callArkme<ArkmeAuthSnapshot>('auth.logout')
-      arkmeAuthStore.setAuth(snapshot)
+      if (!arkmeAuthStore.acceptHostAuthSnapshot(snapshot)) return
       clearLastNavigationCache()
       arkmeUi.authChanged(false)
     } catch (caught) {
@@ -1262,8 +1262,15 @@ export function ArkmeSettingsSurface({ view = 'account', workBuddyGrant }: { vie
         <button className="arkme-account-logout-confirm" data-arkme-feedback="danger" type="button" disabled={logoutBusy || cancellationBusy} onClick={() => { void logout() }}>{logoutBusy ? tr("正在退出…") : tr("退出登录")}</button>
         {authenticatedUserId !== undefined ? <ArkmeAccountCancellation key={authenticatedAccountKey} userId={authenticatedUserId} disabled={logoutBusy}
           onBusyChange={setCancellationBusy} onComplete={result => {
-            arkmeAuthStore.setAuth({ status: 'logged-out', environment: authState.auth!.environment,
-              cancellationNotice: result.status === 'done' ? 'done' : 'waiting' })
+            const currentAuth = arkmeAuthStore.getSnapshot().auth
+            if (currentAuth?.status !== 'authenticated' || currentAuth.userId !== authenticatedUserId) return
+            const accepted = arkmeAuthStore.acceptHostAuthSnapshot({
+              status: 'logged-out',
+              environment: currentAuth.environment,
+              cancellationNotice: result.status === 'done' ? 'done' : 'waiting',
+              ...(result.providerInstanceId === undefined ? {} : { providerInstanceId: result.providerInstanceId }),
+            })
+            if (!accepted) return
             clearLastNavigationCache()
             arkmeUi.authChanged(false)
           }} /> : null}

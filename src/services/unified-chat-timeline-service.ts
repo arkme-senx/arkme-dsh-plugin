@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { mergeLocalTimelinePage, type LocalWindowBookmark } from './local-timeline-window.js'
 import { TimelineTokenCodec } from './timeline-token.js'
 import { chatTimelineEventId } from './timeline-event-id.js'
-import { createHmac } from 'node:crypto'
+import { createHmac, randomBytes } from 'node:crypto'
 import type { ChatSyncCommand, ChatSyncDisplayEdge, ChatSyncLocalPage } from '../chat-message-sync.js'
 import { recallChatCodec, recallPolicyEvent } from './conversation-recall-service.js'
 import { recordOwnerId } from '../record-owner-id.js'
@@ -66,15 +66,37 @@ export class UnifiedChatTimelineService {
   private readOrder = 0
   private readonly knownSources = new Map<string, { scope: string; canonical?:string; userId: number; revision: number; refreshRevision: number; grantedAt: number; deniedAt: number }>()
   private readonly pendingInvalidations = new Map<string, { command: TimelineCacheCommand; order?: number; settle?: (accepted: boolean, provisional?: boolean) => void | Promise<void> }>()
+  private readonly retiredGenerations = new Set<string>()
   private invalidating: Promise<void> | undefined
   private readonly unsubscribe: (() => void) | undefined
-  dispose(): void { this.disposed = true; this.epoch++; this.knownSources.clear(); this.pendingInvalidations.clear(); this.unsubscribe?.(); this.cache?.close(); this.cache = undefined }
+  dispose(): void { this.disposed = true; this.epoch++; this.knownSources.clear(); this.pendingInvalidations.clear(); this.retiredGenerations.clear(); this.unsubscribe?.(); this.cache?.close(); this.cache = undefined }
   reset(): void { this.epoch++; this.knownSources.clear() }
   constructor(private readonly runtime: ServiceRuntime, private readonly source: SourceService,
     private readonly chat: ChatService, private readonly interwoven: InterwovenService,
     private readonly createCache: (directory: string) => TimelineCachePort = directory => new TimelineCacheWorker(directory),
     private readonly offlineContexts?: Pick<OfflineContextService, 'timelineReference' | 'timelineAnchor' | 'messageAnchor' | 'messageReference'>) {
     this.unsubscribe = runtime.subscribeAccountScope?.(() => this.reset())
+  }
+
+  private noteRetiredGeneration(scope: string, generation: string): void {
+    const key = JSON.stringify([scope, generation])
+    this.retiredGenerations.delete(key)
+    this.retiredGenerations.add(key)
+    while (this.retiredGenerations.size > 512) {
+      const oldest = this.retiredGenerations.values().next().value
+      if (oldest === undefined) break
+      this.retiredGenerations.delete(oldest)
+    }
+  }
+  private isWindowGenerationRetired(scope: string, generation: string): boolean {
+    if (this.retiredGenerations.has(JSON.stringify([scope, generation]))) return true
+    for (const { command } of this.pendingInvalidations.values()) {
+      if (command.kind === 'retire-windows' && command.scope === scope
+        && (command.generation === undefined || command.generation === generation)) {
+        return true
+      }
+    }
+    return false
   }
 
   private storage(): TimelineCachePort | undefined {
@@ -103,13 +125,25 @@ export class UnifiedChatTimelineService {
       throw error
     }
   }
+  private hasSyncBlockingInvalidations(): boolean {
+    if (this.invalidateAll) return true
+    for (const { command } of this.pendingInvalidations.values()) {
+      if (command.kind !== 'retire-windows') return true
+    }
+    return false
+  }
   private async readyStorage(): Promise<TimelineCachePort | undefined> {
     await this.drainInvalidations()
-    // No offline projection may bypass an undelivered revocation.
+    // No offline projection may bypass an undelivered revocation or window retirement.
     return this.invalidateAll || this.pendingInvalidations.size ? undefined : this.storage()
   }
+  private async readySyncStorage(): Promise<TimelineCachePort | undefined> {
+    await this.drainInvalidations()
+    // Window retirements only affect projections, never independently synced native message bodies.
+    return this.hasSyncBlockingInvalidations() ? undefined : this.storage()
+  }
   async sync<T>(command: ChatSyncCommand): Promise<T> {
-    const storage = await this.readyStorage()
+    const storage = await this.readySyncStorage()
     if (!storage) throw new Error('message-sync-storage')
     return await this.callStorage<T>(storage, { kind: 'sync', command })
   }
@@ -117,8 +151,12 @@ export class UnifiedChatTimelineService {
     if (!sourceKeys.length) return Promise.resolve([])
     return this.sync({ action: 'restricted-sources', account: `${this.runtime.config.environment}:${userId}`, sourceKeys })
   }
+  directoryAccess(userId: number, sourceKeys: readonly string[]): Promise<import('../chat-message-sync.js').ChatSyncDirectoryAccess> {
+    if (!sourceKeys.length) return Promise.resolve({ restricted: [], pendingRecheck: [] })
+    return this.sync({ action: 'directory-access', account: `${this.runtime.config.environment}:${userId}`, sourceKeys })
+  }
   async syncTicket(): Promise<number> {
-    const storage = await this.readyStorage()
+    const storage = await this.readySyncStorage()
     if (!storage) throw new Error('message-sync-storage')
     return await this.callStorage<number>(storage, { kind: 'reserve' })
   }
@@ -140,15 +178,18 @@ export class UnifiedChatTimelineService {
   }
 
   private async queueInvalidation(sourceKey: string, timelineItemKey: string | undefined, terminal: boolean, refreshOnly: boolean,
-    denial?: { scope: string; userId: number; order: number; ticket: number | undefined; settle: (accepted: boolean, provisional?: boolean) => void | Promise<void> }): Promise<void> {
+    denial?: { scope: string; userId: number; order: number; ticket: number | undefined; settle: (accepted: boolean, provisional?: boolean) => void | Promise<void> },
+    retireWindow?: { scope: string; ticket: number | undefined; generation?: string }): Promise<void> {
     if (this.disposed) return
     const known = this.knownSources.get(sourceKey)
     if (known) {
-      if (!refreshOnly && !denial) known.revision++
-      known.refreshRevision++
+      if (!refreshOnly && !denial && !retireWindow) known.revision++
+      if (!retireWindow) known.refreshRevision++
       this.runtime.invalidateKey?.(this.runtime.requestScope(known.userId), 'unified-timeline:')
     }
-    const key = JSON.stringify([sourceKey, timelineItemKey ?? '', terminal, refreshOnly, denial?.scope])
+    const key = retireWindow !== undefined
+      ? JSON.stringify(['retire-windows', retireWindow.scope, retireWindow.generation ?? null])
+      : JSON.stringify([sourceKey, timelineItemKey ?? '', terminal, refreshOnly, denial?.scope])
     if (!this.pendingInvalidations.has(key) && this.pendingInvalidations.size >= 512) {
       // Arrival hints can be coalesced away; they must not erase durable bodies
       // during a large directory burst. Revocations always take precedence.
@@ -164,10 +205,26 @@ export class UnifiedChatTimelineService {
         this.invalidateAll++; this.epoch++
       }
     }
-    const command: TimelineCacheCommand = denial
-      ? { kind: 'deny-scope', scope: denial.scope, identity: { account: `${this.runtime.config.environment}:${denial.userId}`, sourceKey }, ...(denial.ticket === undefined ? {} : { ticket: denial.ticket }) }
-      : { ...(known ? { kind: 'invalidate' as const, scope: known.scope } : { kind: 'invalidate-source' as const, sourceKey }),
+    let command: TimelineCacheCommand
+    if (denial) {
+      command = { kind: 'deny-scope', scope: denial.scope, identity: { account: `${this.runtime.config.environment}:${denial.userId}`, sourceKey }, ...(denial.ticket === undefined ? {} : { ticket: denial.ticket }) }
+    } else if (retireWindow !== undefined) {
+      if (retireWindow.generation !== undefined) this.noteRetiredGeneration(retireWindow.scope, retireWindow.generation)
+      const existing = this.pendingInvalidations.get(key)?.command
+      const existingTicket = existing?.kind === 'retire-windows' ? existing.ticket : undefined
+      const mergedTicket = existingTicket !== undefined && retireWindow.ticket !== undefined
+        ? Math.max(existingTicket, retireWindow.ticket)
+        : retireWindow.ticket ?? existingTicket
+      command = {
+        kind: 'retire-windows',
+        scope: retireWindow.scope,
+        ...(mergedTicket === undefined ? {} : { ticket: mergedTicket }),
+        ...(retireWindow.generation === undefined ? {} : { generation: retireWindow.generation }),
+      }
+    } else {
+      command = { ...(known ? { kind: 'invalidate' as const, scope: known.scope } : { kind: 'invalidate-source' as const, sourceKey }),
         ...(timelineItemKey ? { timelineItemKey } : {}), terminal, ...(refreshOnly ? { refreshOnly: true } : {}) }
+    }
     if (denial && (this.pendingInvalidations.get(key)?.order ?? 0) > denial.order) {
       await this.drainInvalidations()
       return
@@ -202,10 +259,7 @@ export class UnifiedChatTimelineService {
             if (queued.settle) notifications.push(() => queued.settle!(accepted !== false))
           }
         }
-      } catch {
-        // callStorage owns failure/replacement of the exact worker. A healthy
-        // admission rejection keeps this backlog fenced until the next owner call.
-      }
+      } catch { /* callStorage owns failure/replacement of the exact worker. */ }
       finally {
         this.invalidating = undefined
         // A directory notification may read this same SQLite owner after the membership change.
@@ -290,6 +344,48 @@ export class UnifiedChatTimelineService {
       if (this.disposed || this.epoch !== epoch || state.revision !== revision || Math.max(state.deniedAt, accessState().deniedAt) > order || currentSession.userId !== session.userId || currentSession.refreshToken !== session.refreshToken) throw new ArkmePluginError('chat-timeline-stale', '账号或会话状态已变化，请重试', true, 409)
       if(source.groupDelegation) await this.source.authorizeGroupDelegation(source,session,signal)
     }
+    // Keep SQLite pages.metadata/entries.token strictly in v3.0.123-compatible 3-tuple format
+    // so in-place runtime rollback can always refresh and paginate cached windows, while attaching
+    // the generation from `page_generations` only on Host<->Client boundaries.
+    const rewriteToken = (token: string, purpose: string, generation?: string): string => {
+      try {
+        const value = codec.open(token, purpose)
+        let parsed: unknown
+        try { parsed = JSON.parse(value) } catch { return token }
+        if (!Array.isArray(parsed) || parsed[0] !== 'wire'
+          || (parsed.length !== 3 && parsed.length !== 4)
+          || ![2, 3].includes(parsed[1])
+          || typeof parsed[2] !== 'string' || !parsed[2]) {
+          return token
+        }
+        return codec.seal(JSON.stringify(generation ? ['wire', parsed[1], parsed[2], generation] : ['wire', parsed[1], parsed[2]]), purpose)
+      } catch {
+        return token
+      }
+    }
+    const rewritePageTokens = (page: ArkmeTimelinePage, generation?: string): ArkmeTimelinePage => {
+      if (!page.unified) return page
+      const nextCursorMode = page.nextCursor?.unified?.mode ?? (mode === 'initial' || mode === 'around' ? 'older' : mode)
+      const nextUnifiedCursor = page.unified.nextCursor
+        ? rewriteToken(page.unified.nextCursor, nextCursorMode, generation)
+        : undefined
+      return {
+        ...page,
+        unified: {
+          ...page.unified,
+          windowTokens: page.unified.windowTokens.map(token => rewriteToken(token, 'window', generation)),
+          ...(page.unified.olderCursor ? { olderCursor: rewriteToken(page.unified.olderCursor, 'older', generation) } : {}),
+          ...(page.unified.newerCursor ? { newerCursor: rewriteToken(page.unified.newerCursor, 'newer', generation) } : {}),
+          ...(nextUnifiedCursor ? { nextCursor: nextUnifiedCursor } : {}),
+          events: page.unified.events.map(event => (
+            event.windowToken ? { ...event, windowToken: rewriteToken(event.windowToken, 'window', generation) } : event
+          )),
+        },
+        ...(page.nextCursor?.unified && nextUnifiedCursor
+          ? { nextCursor: { ...page.nextCursor, unified: { ...page.nextCursor.unified, cursor: nextUnifiedCursor } } }
+          : {}),
+      }
+    }
     if (query.cacheOnly) {
       await measureConversationReadPhase('access', assertCurrent)
       const cacheMiss = () => new ArkmePluginError('chat-timeline-cache-miss', '没有已确认的本地时间线', false, 404)
@@ -343,34 +439,70 @@ export class UnifiedChatTimelineService {
       }
       if (!cached) throw new ArkmePluginError('chat-timeline-cache-miss', '没有已确认的本地时间线', false, 404)
       await measureConversationReadPhase('access', assertCurrent)
-      return { ...cached, source: sourceItem, ...(cached.cache ? { cache: { ...cached.cache,
-        stale: cached.cache.stale === true || state.refreshRevision !== refreshRevision } } : {}) }
+      const cachedGeneration = cached.cache?.windowGeneration
+      const hydrated = cachedGeneration ? rewritePageTokens(cached, cachedGeneration) : cached
+      const publicCache = hydrated.cache
+        ? (() => {
+          const { windowGeneration: _ignoredGeneration, ...rest } = hydrated.cache
+          return { ...rest, stale: rest.stale === true || state.refreshRevision !== refreshRevision }
+        })()
+        : undefined
+      return { ...hydrated, source: sourceItem, ...(publicCache ? { cache: publicCache } : {}) }
     }
     const durable = mode !== 'refresh' || query.reconcile === true
     // Reserve before the remote read so a later removal can fence this result.
     // The worker acknowledgement can arrive while the network read is running.
     const confirmsAccess = mode === 'initial' || mode === 'refresh'
-    const ticketPromise = cache && (durable || confirmsAccess) ? this.callStorage<number>(cache, { kind: 'reserve' }).catch(() => undefined) : undefined
+    const ticketSource = cache ?? this.storage()
+    const ticketPromise = ticketSource && (durable || confirmsAccess)
+      ? this.callStorage<number>(ticketSource, { kind: 'reserve' }).catch(() => undefined)
+      : undefined
     await assertCurrent()
-    let joinProfileTimedOut = false
-    const readPage = async (pageQuery: ArkmeUnifiedTimelineQuery): Promise<ArkmeTimelinePage> => {
-    const mode = pageQuery.mode ?? 'initial'
-    // A continuation belongs to the wire protocol that issued it. Published v2
-    // tokens contained the upstream string directly; their personal scope is unchanged.
-    const open = (token: string, purpose: string): { protocol: WireProtocol; token: string } => {
+    // A continuation belongs to the wire protocol and window generation that issued it.
+    // Published v2 tokens contained the upstream string directly; legacy v3 tokens used a 3-tuple.
+    const open = (token: string, purpose: string): { protocol: WireProtocol; token: string; generation?: string } => {
       const value = codec.open(token, purpose)
       let parsed: unknown
       try { parsed = JSON.parse(value) } catch { /* Opaque published v2 token. */ }
       if (Array.isArray(parsed) && parsed[0] === 'wire') {
-        if (parsed.length !== 3 || ![2, 3].includes(parsed[1]) || typeof parsed[2] !== 'string' || !parsed[2]) throw invalid()
-        return { protocol: parsed[1] as WireProtocol, token: parsed[2] }
+        if ((parsed.length !== 3 && parsed.length !== 4)
+          || ![2, 3].includes(parsed[1])
+          || typeof parsed[2] !== 'string' || !parsed[2]
+          || (parsed.length === 4 && (typeof parsed[3] !== 'string' || !parsed[3] || parsed[3].length > 64))) {
+          throw invalid()
+        }
+        return { protocol: parsed[1] as WireProtocol, token: parsed[2], ...(parsed.length === 4 ? { generation: parsed[3] as string } : {}) }
       }
       return { protocol: source.groupDelegation ? 3 : 2, token: value }
     }
+    let windowGeneration: string
+    let retirementGeneration: string | undefined
+    if (mode === 'initial' || mode === 'around') {
+      windowGeneration = randomBytes(9).toString('base64url')
+      retirementGeneration = undefined
+    } else {
+      const openedInputs = [
+        ...(query.cursor ? [open(query.cursor, mode)] : []),
+        ...(query.windowTokens?.map(token => open(token, 'window')) ?? []),
+        ...(query.reconcile && query.newerCursor ? [open(query.newerCursor, 'newer')] : []),
+      ]
+      const generations = new Set(openedInputs.map(entry => entry.generation ?? ''))
+      if (generations.size > 1) throw new ArkmePluginError('chat-timeline-window-invalid', '当前时间线窗口需要重新加载', false, 409)
+      windowGeneration = [...generations][0] ?? ''
+      retirementGeneration = windowGeneration
+    }
+    let joinProfileTimedOut = false
+    const readPage = async (pageQuery: ArkmeUnifiedTimelineQuery): Promise<ArkmeTimelinePage> => {
+    const mode = pageQuery.mode ?? 'initial'
     const cursor = pageQuery.cursor ? open(pageQuery.cursor, mode) : undefined
     const windows = pageQuery.windowTokens?.map(token => open(token, 'window'))
     const protocols = new Set([...(cursor ? [cursor.protocol] : []), ...(windows?.map(w => w.protocol) ?? [])])
-    if (protocols.size > 1 || source.groupDelegation && protocols.has(2)) throw new ArkmePluginError('chat-timeline-window-invalid', '当前时间线窗口需要重新加载', false, 409)
+    const pageGenerations = new Set([...(cursor ? [cursor.generation ?? ''] : []), ...(windows?.map(w => w.generation ?? '') ?? [])])
+    if (protocols.size > 1 || source.groupDelegation && protocols.has(2)
+      || pageGenerations.size > 1
+      || pageGenerations.size === 1 && !pageGenerations.has(windowGeneration)) {
+      throw new ArkmePluginError('chat-timeline-window-invalid', '当前时间线窗口需要重新加载', false, 409)
+    }
     let protocol: WireProtocol = cursor?.protocol ?? windows?.[0]?.protocol ?? 3
     const body = { chat_session_uid: source.ownerRef, mode, limit: pageQuery.limit ?? 40,
       ...(cursor ? { cursor: cursor.token } : {}),
@@ -396,37 +528,67 @@ export class UnifiedChatTimelineService {
         raw = await post()
       }
     } catch (error) {
-      // The chat membership gate is authoritative on a conversation read. An around
-      // lookup can return NotFound for one message, so it cannot revoke a whole scope.
-      if (error instanceof ArkmePluginError && (mode === 'initial' || mode === 'refresh')
+      const upstreamReason = error instanceof ArkmeUpstreamResponseError
+        ? stringValue(objectValue(error.responseData).reason).trim()
+        : ''
+      // An active member's missing single `around` anchor carries an explicit backend reason.
+      // Preserve the confirmed local timeline cache and forward the scoped reason to the client.
+      if (mode === 'around' && error instanceof ArkmeUpstreamResponseError
+        && error.code === 'arkme-code-2001'
+        && upstreamReason === 'chat_timeline_anchor_not_found') {
+        throw new ArkmePluginError(error.code, error.message, false, error.httpStatus, {
+          reason: 'chat_timeline_anchor_not_found',
+          ...(error.upstreamStatus === undefined ? {} : { upstreamStatus: error.upstreamStatus }),
+        })
+      }
+      // The chat membership gate is authoritative on every timeline read (including `around`
+      // without `chat_timeline_anchor_not_found`), so bare 2001/1004 denies the persistent cache.
+      if (error instanceof ArkmePluginError
         && ['arkme-code-1004', 'arkme-code-2001'].includes(error.code)) {
-        const current = await this.runtime.requireSession()
+        const current = await this.runtime.requireSession().catch(() => undefined)
         if (!this.disposed && !signal.aborted && this.epoch === epoch && accessState().grantedAt < order
-          && current.userId === session.userId && current.refreshToken === session.refreshToken) {
+          && current?.userId === session.userId && current?.refreshToken === session.refreshToken) {
           const ticket = await ticketPromise
-          let provisional = false
-          await this.queueInvalidation(sourceKey, undefined, true, false, { scope, ticket, order, userId: session.userId, settle: (accepted, pending) => {
-            const active = accessState()
-            if (this.disposed || this.epoch !== epoch || Math.max(active.grantedAt, active.deniedAt) > order) return
-            if (accepted) {
-              state.deniedAt = active.deniedAt = order
-              const notify = !provisional
-              provisional = pending === true
-              if (notify) return this.onTimelineAccess?.(session.userId, sourceKey, 'restricted')
-            } else if (provisional) {
-              state.deniedAt = active.deniedAt = 0
-              return this.onTimelineAccess?.(session.userId, sourceKey, 'accessible')
-            }
-          } })
+          if (!this.disposed && !signal.aborted && this.epoch === epoch && accessState().grantedAt < order) {
+            let provisional = false
+            await this.queueInvalidation(sourceKey, undefined, true, false, { scope, ticket, order, userId: session.userId, settle: (accepted, pending) => {
+              const active = accessState()
+              if (this.disposed || this.epoch !== epoch || Math.max(active.grantedAt, active.deniedAt) > order) return
+              if (accepted) {
+                state.deniedAt = active.deniedAt = order
+                const notify = !provisional
+                provisional = pending === true
+                if (notify) return this.onTimelineAccess?.(session.userId, sourceKey, 'restricted')
+              } else if (provisional) {
+                state.deniedAt = active.deniedAt = 0
+                return this.onTimelineAccess?.(session.userId, sourceKey, 'accessible')
+              }
+            } })
+          }
         }
       }
       if (error instanceof ArkmeUpstreamResponseError && error.code === 'arkme-code-2002'
         && objectValue(error.responseData).reason === 'chat_timeline_window_invalid') {
+        if (!this.disposed && this.epoch === epoch && retirementGeneration !== undefined) {
+          this.noteRetiredGeneration(scope, retirementGeneration)
+        }
+        const current = await this.runtime.requireSession().catch(() => undefined)
+        if (!this.disposed && this.epoch === epoch
+          && current?.userId === session.userId && current?.refreshToken === session.refreshToken) {
+          const ticket = await ticketPromise
+          if (!this.disposed && this.epoch === epoch) {
+            await this.queueInvalidation(sourceKey, undefined, false, false, undefined, {
+              scope,
+              ticket,
+              ...(retirementGeneration === undefined ? {} : { generation: retirementGeneration }),
+            })
+          }
+        }
         throw new ArkmePluginError('chat-timeline-window-invalid', '当前时间线窗口需要重新加载', false, 409)
       }
       throw error
     }
-    const seal = (value: string, purpose: string) => codec.seal(JSON.stringify(['wire', protocol, value]), purpose)
+    const seal = (value: string, purpose: string) => codec.seal(JSON.stringify(windowGeneration ? ['wire', protocol, value, windowGeneration] : ['wire', protocol, value]), purpose)
     const { data, sources, events } = parseUnifiedTimelineResponse(raw, source.ownerRef, protocol)
     // Only missing/protected and recall are access verdicts; incomplete reads cannot replace a committed window.
     if (events.some(event => {
@@ -452,7 +614,7 @@ export class UnifiedChatTimelineService {
         joins.map(event => ({ ...objectValue(event.payload), join_at: event.occurred_at })),
         source, session, signal,
         mode === 'newer' && !query.reconcile ? 30 : 400,
-        mode === 'newer' && !query.reconcile ? () => { joinProfileTimedOut = true } : undefined,
+        () => { joinProfileTimedOut = true },
       ) : [],
     ]))
     const messageByRelation = new Map(messages.map(item => [item.timelineItemKey, item]))
@@ -591,19 +753,29 @@ export class UnifiedChatTimelineService {
     let result = query.reconcile ? await reconcileUnifiedTimeline(query, readPage, signal) : await readPage(query)
     const ticket = await ticketPromise
     await assertCurrent()
+    if (this.isWindowGenerationRetired(scope, windowGeneration)) {
+      throw new ArkmePluginError('chat-timeline-stale', '会话已有更新，请重试', true, 409)
+    }
     const persistPage = durable && !joinProfileTimedOut
     let committed = false, restored = false
-    if (persistPage && ticket !== undefined) {
+    if (persistPage && cache && ticket !== undefined) {
       let persisted: ArkmeTimelinePage | { restoredAccess: true; page: ArkmeTimelinePage | undefined } | false | undefined
-      try { persisted = await measureConversationReadPhase('cache-commit', () => this.callStorage<typeof persisted>(cache!, { kind: 'write', scope, request: requestKey, page: result, readBack: true,
+      const storagePage = rewritePageTokens(result, undefined)
+      const storageRefreshTokens = query.reconcile ? query.windowTokens!.map(token => rewriteToken(token, 'window', undefined)) : undefined
+      try { persisted = await measureConversationReadPhase('cache-commit', () => this.callStorage<typeof persisted>(cache, { kind: 'write', scope, request: requestKey, page: storagePage, readBack: true,
         options: { ticket, confirmAccess: confirmsAccess, latest: (mode === 'initial' || query.reconcile === true && !!query.newerCursor) && !result.unified!.newerHasMore,
-          ...(query.reconcile ? { refreshTokens: query.windowTokens! } : {}) } })) } catch { /* The previous committed window survives. */ }
+          generation: windowGeneration,
+          ...(storageRefreshTokens ? { refreshTokens: storageRefreshTokens } : {}) } })) } catch { /* The previous committed window survives. */ }
       if (persisted === false) throw new ArkmePluginError('chat-timeline-stale', '会话已有更新，请重试', true, 409)
       if (persisted && 'restoredAccess' in persisted) {
         restored = true
         persisted = persisted.page
       }
-      if (persisted) { committed = true; result = persisted }
+      if (persisted) {
+        committed = true
+        const persistedGeneration = persisted.cache?.windowGeneration
+        result = persistedGeneration ? rewritePageTokens(persisted, persistedGeneration) : persisted
+      }
     }
     await assertCurrent()
     if (confirmsAccess) {
@@ -619,6 +791,8 @@ export class UnifiedChatTimelineService {
       if (settled) await settled
     }
     return { ...result, cache: { origin: 'network', persistence: !persistPage ? 'deferred' : committed ? 'committed' : 'unavailable',
-      ...(committed ? { revision: result.cache?.revision ?? ticket! } : {}), stale: joinProfileTimedOut || state.refreshRevision !== refreshRevision || result.cache?.stale === true || !result.unified!.complete } }
+      ...(committed ? { revision: result.cache?.revision ?? ticket! } : {}),
+      stale: joinProfileTimedOut || state.refreshRevision !== refreshRevision || result.cache?.stale === true || !result.unified!.complete,
+      ...(joinProfileTimedOut ? { memberProfilesPending: true } : {}) } }
   }
 }

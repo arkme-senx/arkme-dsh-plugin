@@ -1,12 +1,16 @@
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { ArrowLeft } from '@phosphor-icons/react/dist/icons/ArrowLeft'
 import type { ArkmeArkoHistoryItem, ArkmeArkoHistoryPage, ArkmeSourceItem, ArkmeTimelineCursor, ArkmeTimelineItem, ArkmeTimelinePage } from '../types.js'
 import type { DshAccountSession, DshAccountSessionHistory, DshAccountSessionPage, DshAccountSessionCursor, DshSessionHistoryCursor } from '../dsh-remote/account-session-types.js'
 import type { DshRemoteTimelineNode } from '../dsh-remote/types.js'
 import { ArkmeClientError, callArkme } from './api.js'
-import { selfFeedAuthorityChanged, selfFeedLocalCursor } from '../self-feed-cursor.js'
+import { arkmeAuthStore } from './auth-store.js'
+import { arkmeSelfPrivacyAuthority } from './self-privacy-authority.js'
+import { reconcileSelfPrivacyNetworkEpoch } from './self-privacy-coordinator.js'
+import { arkmeUi } from './ui-controller.js'
+import { sanitizeSelfFeedErrorMessage, selfFeedAuthorityChanged, selfFeedLocalCursor } from '../self-feed-cursor.js'
 import { invalidatesTimelineAccess, isTimelineTransportFailure, readInitialConversationCache } from './conversation-timeline-refresh.js'
 import { ArkmeMessageContent } from './ArkmeRichContent.js'
 import { ArkmeMarkdownBody } from './ArkmeMarkdownBody.js'
@@ -31,10 +35,19 @@ const personalPreviewRecovery = {
 }
 
 /** Read-only pagination, isolated per mounted account and source. Failed pages retain visible content. */
-export function useBuiltinPreviewPage<T>(read: PreviewRead<T>, key: (item: T) => string, recovery?: { clearsPage: (error: unknown) => boolean }) {
+export function useBuiltinPreviewPage<T>(
+  read: PreviewRead<T>,
+  key: (item: T) => string,
+  recovery?: { clearsPage: (error: unknown) => boolean },
+  hardResetRevision?: number,
+  shouldSkipHardReset?: (revision: number) => boolean,
+) {
   const [page, setPage] = useState<Page<T>>(), [loading, setLoading] = useState(true), [error, setError] = useState('')
   const request = useRef<AbortController>(), failedCursor = useRef<string>(), keyRef = useRef(key)
+  const lastHardResetRevision = useRef(hardResetRevision)
+  const shouldSkipHardResetRef = useRef(shouldSkipHardReset)
   keyRef.current = key
+  shouldSkipHardResetRef.current = shouldSkipHardReset
   const load = useCallback(async (cursor?: string) => {
     if (request.current) return
     const controller = new AbortController(); request.current = controller; failedCursor.current = cursor
@@ -51,7 +64,8 @@ export function useBuiltinPreviewPage<T>(read: PreviewRead<T>, key: (item: T) =>
     } catch (caught) {
       if (!controller.signal.aborted) {
         if (recovery?.clearsPage(caught)) setPage(undefined)
-        setError(caught instanceof Error ? caught.message : tr('加载失败，请重试'))
+        const rawMessage = caught instanceof Error ? caught.message : tr('加载失败，请重试')
+        setError(caught instanceof ArkmeClientError ? sanitizeSelfFeedErrorMessage(caught.body.code, rawMessage) : rawMessage)
       }
     } finally {
       clearTimeout(timer)
@@ -64,6 +78,17 @@ export function useBuiltinPreviewPage<T>(read: PreviewRead<T>, key: (item: T) =>
     if (recovery) window.addEventListener('online', reload)
     return () => { window.removeEventListener('online', reload); request.current?.abort(); request.current = undefined }
   }, [load, recovery])
+  useEffect(() => {
+    if (hardResetRevision === undefined || hardResetRevision === lastHardResetRevision.current) return
+    lastHardResetRevision.current = hardResetRevision
+    if (shouldSkipHardResetRef.current?.(hardResetRevision) === true) return
+    request.current?.abort()
+    request.current = undefined
+    failedCursor.current = undefined
+    setPage(undefined)
+    setError('')
+    void load()
+  }, [hardResetRevision, load])
   return { page, loading, error, more: () => load(page?.cursor), retry: () => load(failedCursor.current) }
 }
 
@@ -98,8 +123,26 @@ function Bubble({ own, name, at, children }: { own: boolean; name: string; at: n
 
 function SelfPreview({ source }: { source: ArkmeSourceItem }) {
   const aggregate = source.kind === 'send_to_self'
+  const selfPrivacyRevision = useSyncExternalStore(
+    arkmeUi.subscribe,
+    arkmeUi.getSelfPrivacyRevision,
+    arkmeUi.getSelfPrivacyRevision,
+  )
   const denied = useRef<unknown>()
+  const selfVerifiedPrivacyRevisionRef = useRef<number>()
+  const activeAccount = () => {
+    const auth = arkmeAuthStore.getSnapshot().auth
+    return auth?.status === 'authenticated' && auth.userId !== undefined
+      ? { scope: `${auth.environment}:${String(auth.userId)}`, userId: auth.userId }
+      : { scope: undefined, userId: undefined }
+  }
   const read = useCallback<PreviewRead<ArkmeTimelineItem>>(async (value, signal, showCached) => {
+    const { scope: accountScope, userId: authenticatedUserId } = activeAccount()
+    const readPrivacyRevision = arkmeUi.getSelfPrivacyRevision()
+    const readPrivacyToken = arkmeSelfPrivacyAuthority.currentToken()
+    const localCacheBlocked = () => denied.current !== undefined
+      || !arkmeSelfPrivacyAuthority.canUseLocalSelfCache(accountScope)
+      || arkmeUi.getSelfPrivacyRevision() !== readPrivacyRevision
     const cursor: ArkmeTimelineCursor | undefined = value === undefined ? undefined : JSON.parse(value)
     const getPage = async (requestCursor: ArkmeTimelineCursor | undefined, readSignal: AbortSignal) => {
       try {
@@ -115,7 +158,34 @@ function SelfPreview({ source }: { source: ArkmeSourceItem }) {
       if (page.hasMore && !page.nextCursor) throw new Error(tr('历史分页异常，请重试'))
       return { items: page.items, ...(page.hasMore ? { cursor: JSON.stringify(page.nextCursor) } : {}) }
     }
-    if (!aggregate) return pageView(await getPage(cursor, signal))
+    const acceptNetworkPage = (current: ArkmeTimelinePage, isFirstPage: boolean): Page<ArkmeTimelineItem> => {
+      if (arkmeUi.getSelfPrivacyRevision() !== readPrivacyRevision) {
+        throw new ArkmeClientError({ code: 'privacy-snapshot-changed', message: '内容正在同步，请稍后重试', retryable: true })
+      }
+      if (current.selfPrivacyEpoch !== undefined && accountScope !== undefined) {
+        const nextExpectedRevision = arkmeUi.getSelfPrivacyRevision() + 1
+        if (isFirstPage) {
+          selfVerifiedPrivacyRevisionRef.current = nextExpectedRevision
+        }
+        const verification = reconcileSelfPrivacyNetworkEpoch(accountScope, current.selfPrivacyEpoch, {
+          expectedToken: readPrivacyToken,
+          userId: authenticatedUserId,
+          providerInstanceId: current.providerInstanceId,
+        })
+        if (selfVerifiedPrivacyRevisionRef.current === nextExpectedRevision && !verification.epochChanged) {
+          selfVerifiedPrivacyRevisionRef.current = undefined
+        }
+        if (!verification.accepted || (verification.epochChanged && !isFirstPage)) {
+          throw new ArkmeClientError({ code: 'privacy-snapshot-changed', message: '内容正在同步，请稍后重试', retryable: true })
+        }
+      }
+      return pageView(current)
+    }
+    if (!aggregate) {
+      const current = await getPage(cursor, signal)
+      signal.throwIfAborted()
+      return acceptNetworkPage(current, !cursor)
+    }
     const boundary = cursor?.itemUid && cursor.sendAtMillis !== undefined ? { itemUid: cursor.itemUid, sendAtMillis: cursor.sendAtMillis } : undefined
     if (cursor && !boundary) throw new Error(tr('历史分页异常，请重试'))
     const local = (readSignal: AbortSignal) => getPage(selfFeedLocalCursor(boundary), readSignal)
@@ -126,29 +196,43 @@ function SelfPreview({ source }: { source: ArkmeSourceItem }) {
       return { ...pageView(page), warning: tr('当前离线，显示本机已保存的聊天记录') }
     }
     if (navigator.onLine === false || cursor?.unified?.cacheOnly) {
-      if (denied.current) throw denied.current
+      if (localCacheBlocked()) {
+        throw denied.current ?? new ArkmeClientError({ code: 'privacy-snapshot-changed', message: '内容正在同步，请稍后重试', retryable: true })
+      }
       return savedView(await local(signal))
     }
     let cached: ArkmeTimelinePage | undefined
-    if (!cursor && !denied.current) {
+    if (!cursor && !localCacheBlocked()) {
       try { cached = await readInitialConversationCache(local, signal, false) } catch (error) {
         signal.throwIfAborted()
         if (denied.current) throw error
       }
-      if (cached && (cached.items.length || cached.cache?.persistence === 'committed')) showCached(pageView(cached))
+      if (!localCacheBlocked() && cached && (cached.items.length || cached.cache?.persistence === 'committed')) showCached(pageView(cached))
     }
     try {
       const current = await getPage(cursor, signal)
       signal.throwIfAborted()
+      const accepted = acceptNetworkPage(current, !cursor)
       denied.current = undefined
-      return pageView(current)
+      return accepted
     } catch (error) {
       signal.throwIfAborted()
-      if (denied.current || !isTimelineTransportFailure(error)) throw error
+      if (localCacheBlocked() || personalPreviewRecovery.clearsPage(error) || !isTimelineTransportFailure(error)) throw error
       return savedView(cached ?? await local(signal))
     }
   }, [source.sourceRef, aggregate])
-  const state = useBuiltinPreviewPage(read, item => item.itemUid, aggregate ? personalPreviewRecovery : undefined)
+  const shouldSkipHardReset = useCallback((revision: number) => {
+    const matches = selfVerifiedPrivacyRevisionRef.current === revision
+    selfVerifiedPrivacyRevisionRef.current = undefined
+    return matches
+  }, [])
+  const state = useBuiltinPreviewPage(
+    read,
+    item => item.itemUid,
+    personalPreviewRecovery,
+    selfPrivacyRevision,
+    shouldSkipHardReset,
+  )
   return <PreviewPage state={state}>{[...state.page?.items ?? []].sort((a,b) => a.sendAtMillis - b.sendAtMillis).map(item =>
     <Bubble key={item.itemUid} own={item.isMe} name={item.senderName || tr('我')} at={item.sendAtMillis}><ArkmeMessageContent item={item} presentation="detail" /></Bubble>)}</PreviewPage>
 }

@@ -649,6 +649,8 @@ export interface ArkmeSdkTransportOptions {
   /** @internal Loopback directory timing correlation. */
   directoryTraceId?: string
   historyTrace?: { id: string; response(status: number, serverTiming: string | null): void }
+  /** @internal Signals browser queue entry and actual remote transport start (immediately before fetch). */
+  transportLifecycle?: { onQueueEnter?(): void; onTransportStart?(): void }
 }
 
 export interface ArkmeSdkOptions {
@@ -4033,7 +4035,9 @@ export class ArkmeSdk {
       : ['source.message-preparing.report', 'source.message-preparing.cancel'].includes(operation) ? 'low' : undefined)
     const trace = transport?.historyTrace
     const route = trace ? `${this.route}?historyTrace=${encodeURIComponent(trace.id)}` : this.route
+    transport?.transportLifecycle?.onQueueEnter?.()
     return await runArkmeBrowserRequest(operation, signal, async requestSignal => {
+      if (!requestSignal?.aborted) transport?.transportLifecycle?.onTransportStart?.()
       const response = await this.fetchImpl(route, {
         method: 'POST',
         credentials: 'same-origin',

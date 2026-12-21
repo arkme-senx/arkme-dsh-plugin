@@ -28,6 +28,12 @@ import { arkmeAuthStore } from './auth-store.js'
 import { arkmeCalendarInvalidations } from './calendar-invalidation-store.js'
 import { arkmeCalendarMonths } from './calendar-month-cache.js'
 import { activateSelfTopicDirectoryAccount, invalidateSelfTopicDirectories, resetSelfTopicDirectories } from './self-topic-directory-cache.js'
+import { arkmeSelfPrivacyAuthority } from './self-privacy-authority.js'
+import {
+  reconcileSelfPrivacyHardInvalidation,
+  reconcileSelfPrivacyHostState,
+  resetSelfPrivacyForProviderInstanceChange,
+} from './self-privacy-coordinator.js'
 import { arkmeAttentionSummary } from './attention-summary-store.js'
 import {
   arkmeChatDirectory, arkmeChatTimelineDelta, arkmeInterwovenInvalidation,
@@ -247,10 +253,17 @@ export function useArkmeRealtimeClientEvents(
         if (update.providerInstanceId !== undefined && (typeof update.providerInstanceId !== 'string'
           || update.providerInstanceId.length === 0 || update.providerInstanceId.length > 160)) return
         if (update.providerInstanceId !== undefined) {
+          if (arkmeSelfPrivacyAuthority.isRetiredProviderInstance(update.providerInstanceId)) {
+            diagnoseAttention('old-instance', update)
+            return
+          }
           if (awaitingBaseline || providerInstanceId === undefined) {
             if (update.type !== 'reconcile') { diagnoseAttention('awaiting-baseline', update); return }
             if (providerInstanceId !== update.providerInstanceId) {
-              if (providerInstanceId !== undefined) {
+              const hadLocalInstance = providerInstanceId !== undefined
+              const instance = resetSelfPrivacyForProviderInstanceChange(update.providerInstanceId)
+              if (instance.stale) { diagnoseAttention('old-instance', update); return }
+              if (hadLocalInstance || instance.changed) {
                 handledInstanceGeneration = connectionGeneration
                 arkmeChatDirectory.activateAccount(undefined)
                 arkmeChatDirectory.activateAccount(authenticatedAccountScope)
@@ -291,6 +304,7 @@ export function useArkmeRealtimeClientEvents(
           if (update.progress.accountKey === authenticatedAccountScope) {
             if (update.projections?.length) {
               arkmeChatTimelineDelta.applySyncProjections(update.projections)
+              arkmeChatDirectory.applySyncAccessProjections(update.projections)
               arkmeInterwovenInvalidation.applyGroupAccess(update.projections)
             }
             if (update.interactionSourceKeys?.length) {
@@ -334,6 +348,12 @@ export function useArkmeRealtimeClientEvents(
           return
         }
         if (update.type === 'reconcile') {
+          if (update.selfPrivacy !== undefined && update.selfPrivacy.accountScope === authenticatedAccountScope) {
+            reconcileSelfPrivacyHostState(update.selfPrivacy, {
+              userId: authenticatedUserId,
+              providerInstanceId: update.providerInstanceId,
+            })
+          }
           if (update.resumed === true && !localReconnectGap) {
             if (update.attentionSummary !== undefined) arkmeAttentionSummary.apply(update.attentionSummary)
             return
@@ -412,8 +432,15 @@ export function useArkmeRealtimeClientEvents(
           if (update.projection === 'self_role') { window.dispatchEvent(new Event('arkme-self-roles-changed')); return }
           if (update.projection === 'chat.direct_message_admission') { invalidateDirectMessageAdmission(); return }
           if (update.projection === 'topic-directory') {
-            invalidateSelfTopicDirectories()
-            arkmeUi.topicDirectoryChanged()
+            if (update.accountScope !== undefined && update.accountScope !== authenticatedAccountScope) return
+            if (update.hard === true) {
+              reconcileSelfPrivacyHardInvalidation(authenticatedAccountScope, update.selfPrivacy, {
+                userId: authenticatedUserId,
+              })
+            } else {
+              invalidateSelfTopicDirectories()
+              arkmeUi.topicDirectoryChanged()
+            }
             return
           }
           if (update.projection !== 'record') return

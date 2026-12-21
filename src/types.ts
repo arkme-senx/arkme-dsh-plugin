@@ -3,6 +3,7 @@ import type { TeamRepresentationSendOptions, TeamRepresentationSnapshot } from '
 import type { ArkmeHostPolicy } from './host-policy.js'
 import type { ArkmeTeamAvatar } from './team-profile-contract.js'
 import type { RecordOwnerId } from './record-owner-id.js'
+import type { ArkmeRecordingOriginKind } from './recording-origin-shared.js'
 export type { ArkmeLinkMetadata } from './link-metadata.js'
 export type {
   ArkmeDocsLinkPreview,
@@ -33,6 +34,13 @@ export interface ArkmeLogoutFeedback {
   message?: string
 }
 
+export interface ArkmeSelfPrivacyState {
+  accountScope: string
+  epoch: string
+  fresh: boolean
+  unverified: boolean
+}
+
 export interface ArkmeAuthSnapshot {
   status: ArkmeAuthStatus
   environment: ArkmeEnvironment
@@ -42,6 +50,8 @@ export interface ArkmeAuthSnapshot {
   expiresAtMillis?: number
   restDaysCancel?: number
   cancellationNotice?: 'done' | 'waiting'
+  selfPrivacy?: ArkmeSelfPrivacyState
+  providerInstanceId?: string
 }
 
 export interface ArkmeCancellationSnapshot {
@@ -50,6 +60,7 @@ export interface ArkmeCancellationSnapshot {
   cancel_at: number
   has_phone: boolean
   changed?: boolean
+  providerInstanceId?: string
 }
 
 export interface ArkmeCaptchaResult {
@@ -506,6 +517,7 @@ export interface ArkmeSelfRecordList {
   items: ArkmeSelfRecordItem[]
   hasMore: boolean
   nextCursor?: ArkmeRecordCursor
+  selfPrivacyEpoch?: string
 }
 
 export interface ArkmeSelfSummary {
@@ -633,6 +645,12 @@ export interface ArkmeRecordTagList {
 export interface ArkmeCreateTextResult {
   recordUid: string
   status: number
+  /** Authoritative server send time confirmed for a personal Record send. */
+  sendAtMillis?: number
+  /** Authoritative server record version confirmed for a personal Record send. */
+  recordVersion?: number
+  /** True when the server record was already edited (v2+) or deleted/non-active. */
+  contentSuperseded?: true
 }
 
 /** Result of creating a canonical Record backed by uploaded file assets. */
@@ -776,6 +794,12 @@ export interface ArkmeConversationWriteResult {
  thoughtReply?: import('./thought-reply.js').ArkmeThoughtReplySnapshot
   recordUid: string
   status: number
+  /** Authoritative server send time confirmed for a personal Record send. */
+  sendAtMillis?: number
+  /** Authoritative server record version confirmed for a personal Record send. */
+  recordVersion?: number
+  /** True when the server record was already edited (v2+) or deleted/non-active. */
+  contentSuperseded?: true
   localState: 'synced' | 'failed'
   error?: string
 }
@@ -2157,6 +2181,7 @@ export interface ArkmeDirectoryProjection {
   removedBotRefs?: string[]
   botPinnedKeys?: string[]
   sendToSelf?: ArkmeSourceItem
+  sendToSelfPrivacyEpoch?: string
   arkoProfile?: ArkmeArkoProfile
   arkoPreview?: { text: string; createdAtMillis: number }
   avatarRefs?: string[]
@@ -2175,6 +2200,8 @@ export interface ArkmeSourceList {
   total?: number
   hasMore: boolean
   nextCursor?: string
+  selfPrivacyEpoch?: string
+  providerInstanceId?: string
 }
 
 /** Built-in UI result for creating a personal topic without exposing its server UID. */
@@ -3111,7 +3138,7 @@ export interface ArkmeMessageCopyLinkResolveResult {
 
 export interface ArkmeTimelinePage {
   /** Cache state is independent of source completeness and never a server sync/ack cursor. */
-  cache?: { origin: 'local' | 'network'; persistence: 'committed' | 'unavailable' | 'deferred'; revision?: number; stale: boolean }
+  cache?: { origin: 'local' | 'network'; persistence: 'committed' | 'unavailable' | 'deferred'; revision?: number; stale: boolean; memberProfilesPending?: boolean; /** @internal */ windowGeneration?: string }
   unified?: import('./unified-chat-timeline.js').ArkmeUnifiedTimelineWindow
   source: ArkmeSourceItem
   items: ArkmeTimelineItem[]
@@ -3119,6 +3146,8 @@ export interface ArkmeTimelinePage {
   aiPolishSettings?: ArkmeGroupAiPolishSnapshot
   hasMore: boolean
   nextCursor?: ArkmeTimelineCursor
+  selfPrivacyEpoch?: string
+  providerInstanceId?: string
 }
 
 /** A continuous chat timeline window centered on an exact record. */
@@ -3198,6 +3227,12 @@ export interface ArkmeSourceSendResult {
   /** Server-side moderation status (0/2=pass, 1=pending, 3=rejected), separated from delivery/hydration status. */
   auditStatus?: number
   sequence?: number
+  /** Authoritative server send time confirmed for a personal Record send. */
+  sendAtMillis?: number
+  /** Authoritative server record version confirmed for a personal Record send. */
+  recordVersion?: number
+  /** True when server record was already edited (v2+) or deleted, so local submitted content must not be rendered or retained as a placeholder. */
+  contentSuperseded?: true
   localState: 'synced' | 'failed'
   error?: string
   warningText?: string
@@ -3727,6 +3762,8 @@ export interface ArkmeRecordingPlayback {
   mimeType: string
   startOffsetMillis: number
   endOffsetMillis: number
+  /** Optional recording origin kind projected by jotmo-audio for client-side playback loudness normalization. */
+  originKind?: ArkmeRecordingOriginKind
 }
 
 export interface ArkmeRecordingSpeakerCandidate {
@@ -4751,6 +4788,7 @@ export type ArkmeChatClientEvent = {
   /** Latest server-owned full attention summary for Browser SSE reconnects. */
   attentionSummary?: ArkmeChatAttentionSummary
   loginDevicesConnection?: { accountScope: string; connected: boolean }
+  selfPrivacy?: ArkmeSelfPrivacyState
 } | {
   type: 'login-devices-changed'
   revision: number
@@ -4832,6 +4870,11 @@ export type ArkmeChatClientEvent = {
   retainTopicCounts?: boolean
   /** The connection reconcile event already owns the group interaction refresh. */
   recordReconnect?: true
+  /** Confirmed privacy changes must immediately drop cached memory and persisted topic projections. */
+  hard?: true
+  /** Optional account scope (`env:userId`) for privacy-sensitive invalidations. */
+  accountScope?: string
+  selfPrivacy?: ArkmeSelfPrivacyState
 } | {
   type: 'team-message-notification'
   revision: number
@@ -5752,6 +5795,7 @@ export interface ArkmePluginErrorBody {
   code: string
   message: string
   retryable: boolean
+  reason?: string
   writeOutcomeUnknown?: true
   failureKind?: 'rate_limited' | 'concurrency_limited' | 'service_unavailable'
   retryAfterMillis?: number

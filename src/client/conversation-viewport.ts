@@ -129,6 +129,24 @@ export function arkmeConversationAnchorOffset(root: HTMLDivElement, anchorId: st
   return undefined
 }
 
+export interface ArkmeVisibleRowAnchor {
+  readonly anchorId: string
+  readonly anchorOffset: number
+}
+
+export function arkmeConversationVisibleRowAnchors(root: HTMLDivElement): ArkmeVisibleRowAnchor[] {
+  const rootRect = root.getBoundingClientRect()
+  const visible: ArkmeVisibleRowAnchor[] = []
+  for (const row of root.querySelectorAll<HTMLElement>('[data-arkme-conversation-row]')) {
+    const anchorId = row.dataset.arkmeConversationRow
+    if (anchorId === undefined) continue
+    const rowRect = row.getBoundingClientRect()
+    if (rowRect.bottom <= rootRect.top || rowRect.top >= rootRect.bottom) continue
+    visible.push({ anchorId, anchorOffset: rowRect.top - rootRect.top })
+  }
+  return visible
+}
+
 /** Bind the shared scrollport to its committed conversation, never to an outgoing cleanup. */
 export function useConversationViewport({ active, sourceKey, renderedSourceKey, bodyRef, store, pendingRestore, restoreIntent, readState, navigationRevision }: {
   active: boolean

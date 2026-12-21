@@ -107,9 +107,10 @@ arkoFileRefs(userId:number):Promise<string[]>
   cacheProfile(userId: number, profile: ArkmeUserProfile): Promise<ArkmeUserProfileSnapshot>
   listPending(userId: number, page?: { environment?: string; limit: number; before: import('../self-feed-cursor.js').SelfFeedBoundary | undefined }): Promise<ArkmePendingWrite[]>
   putPending(userId: number, pending: ArkmePendingWrite): Promise<void>
+  updatePendingSendAt?(userId: number, recordUid: string, expectedSendAtMillis: number, nextSendAtMillis: number): Promise<boolean>
   discardPending(userId: number, pending: ArkmePendingWrite): Promise<void>
   markAttempt(userId: number, recordUid: string, error: string): Promise<void>
-  markSynced(userId: number, recordUid: string, status: number): Promise<void>
+  markSynced(userId: number, recordUid: string, status: number, sendAtMillis?: number): Promise<void>
   listExtensionReviewOperations(userId: number): Promise<ArkmeExtensionReviewOperation[]>
   putExtensionReviewOperation(userId: number, operation: ArkmeExtensionReviewOperation): Promise<void>
   markExtensionReviewOperation(
@@ -737,7 +738,7 @@ export class ServiceRuntime {
       '/api/v1/chats/extensions/summaries/batch', '/api/v1/chats/records/revisions/query',
       '/api/v1/chats/recording-favorites/status', '/api/v1/chats/recording-favorites/page', '/api/v1/chats/recording-favorites/detail',
       '/api/v1/chats/recording-favorites/notifications/page', '/api/v1/chats/recording-favorites/notifications/summary',
-      '/api/v1/chats/members/records/aggregate', '/api/v1/chat/sync/account', '/api/v1/chats/list', '/api/v1/chats/display-snapshots', '/api/v1/chats/unread-snapshot', '/api/v1/chats/contacts/list', '/api/v1/chats/common-group/query',
+      '/api/v1/chats/members/records/aggregate', '/api/v1/chat/sync/account', '/api/v1/chat/sync/session', '/api/v1/chat/sync/account-diff', '/api/v1/chat/sync/session-diff', '/api/v1/chats/list', '/api/v1/chats/display-snapshots', '/api/v1/chats/unread-snapshot', '/api/v1/chats/contacts/list', '/api/v1/chats/common-group/query',
     ]).has(path)) return true
     if (baseUrl === this.config.recordBaseUrl && new Set([
       '/api/v1/records/revisions/query', '/api/v1/records/forward/capability', '/api/v1/search/records/scene/query', '/api/v1/reactions/query', '/api/v1/reactions/team/query', '/api/v1/reactions/team/actors/query', '/api/v1/reactions/team/groups/query', '/api/v1/reactions/notifications/query',
@@ -789,6 +790,11 @@ export class ServiceRuntime {
     preserveHttpError = false,
     preserveForbiddenError = false,
   ): Promise<T> {
+    if (baseUrl === this.config.chatBaseUrl
+      && ['/api/v1/chat/sync/account-diff', '/api/v1/chat/sync/session-diff'].includes(path)
+      && options.chatAccessRef !== undefined) {
+      throw new ArkmePluginError('source-ref-invalid', '双轨同步仅支持个人成员身份', false, 400)
+    }
     const directoryRead = baseUrl === this.config.chatBaseUrl && path === '/api/v1/chats/interwoven/directory/query'
       && !(body instanceof FormData)
     const read = this.registeredRead(baseUrl, path) && !(body instanceof FormData)
@@ -798,7 +804,7 @@ export class ServiceRuntime {
     const projectionLane = this.messageSyncLane.getStore()
     // Match owner and exact read routes: mutations/auth refresh must keep their existing admission.
     const messageSync = baseUrl === this.config.chatBaseUrl
-      && ['/api/v1/chat/timeline/unified', '/api/v1/chat/timeline/unified/v2','/api/v1/chat/timeline/unified/v3', '/api/v1/chat/timeline/tail', '/api/v1/chat/sync/account'].includes(path)
+      && ['/api/v1/chat/timeline/unified', '/api/v1/chat/timeline/unified/v2','/api/v1/chat/timeline/unified/v3', '/api/v1/chat/timeline/tail', '/api/v1/chat/sync/account', '/api/v1/chat/sync/session', '/api/v1/chat/sync/account-diff', '/api/v1/chat/sync/session-diff'].includes(path)
       || (projectionLane !== undefined || options.traffic === 'message-sync') && (
         baseUrl === this.config.authBaseUrl && path === '/api/v1/auth/get-public-users-by-ids'
         || baseUrl === this.config.chatBaseUrl && ['/api/v1/chats/display-snapshots', '/api/v1/chats/detail'].includes(path)

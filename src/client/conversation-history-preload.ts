@@ -28,6 +28,12 @@ export class ConversationHistoryPreload {
     this.blockedAt = undefined
   }
 
+  isBlocked(cursor?: string): boolean {
+    return this.blockedAt !== undefined
+      || this.requested.size >= MAX_ACTIVE_TIMELINE_TOKENS
+      || (cursor !== undefined && this.requested.has(cursor))
+  }
+
   shouldRequest(cursor: string, scrollHeight: number, progress?: ConversationHistoryPreloadProgress, nowMillis = Date.now()): boolean {
     if (this.blockedAt !== undefined && nowMillis - this.blockedAt >= PRELOAD_NO_GROWTH_RECOVERY_MS) {
       this.noGrowth = 0

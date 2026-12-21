@@ -38,13 +38,28 @@ export function registerConversationWindowContent(
   provider = entry
   return () => { if (provider === entry) provider = undefined }
 }
+function isPersonalWindowBootstrap(sourceKey: string, source?: ArkmeSourceItem): boolean {
+  if (source?.kind !== undefined) return source.kind !== 'private_chat' && source.kind !== 'group_chat'
+  return !sourceKey.startsWith('private_chat:') && !sourceKey.startsWith('group_chat:') && !sourceKey.startsWith('chat:')
+}
+
 export function readConversationWindowBootstrap(accountKey: string, sourceKey: string, source?: ArkmeSourceItem): ConversationWindowBootstrap | undefined {
   const { auth, config } = arkmeAuthStore.getSnapshot()
   if (auth?.status !== 'authenticated' || auth.userId === undefined || `${auth.environment}:${auth.userId}` !== accountKey) return
   let content: ConversationWindowContentSnapshot | undefined
   try { content = provider?.accountKey === accountKey ? provider.read(sourceKey) : undefined } catch { /* Optional warm cache; keep the local-session fallback. */ }
+  const personalWindow = isPersonalWindowBootstrap(sourceKey, source)
+  if (content && personalWindow) {
+    // Personal windows never persist record plaintext across the desktop IPC bootstrap;
+    // preserve only scroll position and self avatar, while record bodies come from Host authorization.
+    content = {
+      timeline: { mode: 'latest', items: [], aiPolishNotices: [], hasMore: false },
+      ...(content.viewport ? { viewport: content.viewport } : {}),
+      ...(content.selfAvatarRef ? { selfAvatarRef: content.selfAvatarRef } : {}),
+    }
+  }
   let unreadFallbackGuard = content?.unreadFallbackGuard
-  if (unreadFallbackGuard === undefined) {
+  if (unreadFallbackGuard === undefined && !personalWindow) {
     try { unreadFallbackGuard = provider?.accountKey === accountKey ? provider.readGuard?.(sourceKey) : undefined } catch { /* Optional guard metadata. */ }
   }
   if (content) {
@@ -77,16 +92,23 @@ export function readConversationWindowBootstrap(accountKey: string, sourceKey: s
     return JSON.parse(JSON.stringify(sessionOnly)) as ConversationWindowBootstrap
   } catch { return undefined }
 }
-export function readConversationWindowContent(cache: ArkmeConversationMemoryCache, sourceKey: string): ConversationWindowContentSnapshot | undefined {
+export function readConversationWindowContent(
+  cache: ArkmeConversationMemoryCache,
+  sourceKey: string,
+): ConversationWindowContentSnapshot | undefined {
   const timeline = cache.getTimeline(sourceKey)
   if (!timeline) return
   const viewport = cache.getViewport(sourceKey)
   const moments = cache.getInterwovenMoments(sourceKey)
   const interwovenState = cache.getInterwovenState(sourceKey)
   const unreadFallbackGuard = cache.getUnreadFallbackGuard(sourceKey)
-  return { timeline, ...(viewport ? { viewport } : {}), ...(moments ? { moments } : {}),
+  return {
+    timeline,
+    ...(viewport ? { viewport } : {}),
+    ...(moments ? { moments } : {}),
     ...(interwovenState ? { interwovenState } : {}),
-    ...(unreadFallbackGuard ? { unreadFallbackGuard } : {}) }
+    ...(unreadFallbackGuard ? { unreadFallbackGuard } : {}),
+  }
 }
 export function restoreConversationWindowUnreadFallbackGuard(
   cache: ArkmeConversationMemoryCache,
@@ -98,13 +120,19 @@ export function restoreConversationWindowUnreadFallbackGuard(
   cache.setUnreadFallbackGuard(sourceKey,
     typeof through === 'number' && Number.isSafeInteger(through) && through >= 0 ? { through } : {})
 }
-export function restoreConversationWindowContent(cache: ArkmeConversationMemoryCache, sourceKey: string, content: ConversationWindowContentSnapshot): void {
+export function restoreConversationWindowContent(
+  cache: ArkmeConversationMemoryCache,
+  sourceKey: string,
+  content: ConversationWindowContentSnapshot,
+  options?: { allowTimeline?: boolean },
+): void {
+  if (content.viewport) cache.storeViewport(sourceKey, content.viewport)
+  restoreConversationWindowUnreadFallbackGuard(cache, sourceKey, content.unreadFallbackGuard)
+  if (options?.allowTimeline === false) return
   // Transferring a projection does not make it a new authoritative read.
   cache.storeTimeline(sourceKey, { ...content.timeline, fetchedAtMillis: 0 })
-  if (content.viewport) cache.storeViewport(sourceKey, content.viewport)
   if (content.moments) cache.storeInterwovenMoments(sourceKey, content.moments)
   if (content.interwovenState) cache.storeInterwovenState(sourceKey, content.interwovenState)
-  restoreConversationWindowUnreadFallbackGuard(cache, sourceKey, content.unreadFallbackGuard)
 }
 export function validConversationWindowBootstrap(value: ConversationWindowBootstrap | undefined, accountKey: string, sourceKey: string): value is ConversationWindowBootstrap {
   return value?.version === 1 && value.accountKey === accountKey && value.sourceKey === sourceKey

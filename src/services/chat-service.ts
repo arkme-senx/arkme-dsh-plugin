@@ -136,7 +136,18 @@ import { MediaService, type ArkmeMediaDescriptor, type ArkmeChatMediaSource } fr
 import { MessageActionService } from './message-action-service.js'
 import { ProfileService } from './profile-service.js'
 import { ArkmePrivacyVisibilityService, arkmePrivacyLockedRecord, arkmePrivacyLockedTopic } from './privacy-visibility.js'
-import { arkmeRecordCaptureContextPayload, RecordService } from './record-service.js'
+import {
+  arkmeRecordCaptureContextPayload,
+  isAuthoritativeActiveV1Record,
+  isRecordCreateRejection,
+  isRecordStaleVersionError,
+  parsePositiveRecordInt,
+  readPersonalRecordWriteReceipt,
+  reconcileSelfFeedSuperseded,
+  RecordService,
+  STALE_PERSONAL_SEND_AT_MS,
+  type PersonalRecordWriteReceipt,
+} from './record-service.js'
 import type { ArkmeRelatedQuickNoteSourceLocator } from './related-quick-note-service.js'
 import { ArkmePluginError, ArkmeUpstreamResponseError, ServiceRuntime, objectValue, stringValue, waitForSharedRequest, type ArkmeRemoteRequestOptions } from './service.js'
 import { arkmeMentionMetadataFromRecord, arkmeMentionMetadataMentionsViewer } from '../mention-metadata.js'
@@ -2699,12 +2710,21 @@ export class ChatService {
         return { topic, topicUid: opened.ownerRef, records: [], hasMore: false }
       }
       let filtered = false
+      const discoveredProtectedUids: string[] = []
       for (const raw of page.records) {
-        if ((!isArkmeDSHInputTopic(topic) && isDshAgentInputRawRecord(raw)) || arkmePrivacyLockedRecord(raw) || lockedRecordUids.has(this.record.recordUid(raw))) {
+        const uid = this.record.recordUid(raw)
+        const rawProtected = arkmePrivacyLockedRecord(raw)
+        if (rawProtected && uid !== '' && !lockedRecordUids.has(uid)) {
+          discoveredProtectedUids.push(uid)
+        }
+        if ((!isArkmeDSHInputTopic(topic) && isDshAgentInputRawRecord(raw)) || rawProtected || lockedRecordUids.has(uid)) {
           filtered = true
           continue
         }
         records.push(raw)
+      }
+      if (discoveredProtectedUids.length > 0) {
+        this.privacy.observeProtectedRecords?.(session.userId, discoveredProtectedUids)
       }
       if (!merged && !filtered && records.length <= limit) {
         return {
@@ -2779,7 +2799,11 @@ export class ChatService {
       const source = await this.source.openSourceRef(sourceRef, session.userId)
       const limit = Math.min(100, Math.max(1, Math.trunc(options.limit ?? 30)))
       if (source.kind === 'send_to_self') {
-        const lockedRecordUids = await this.privacy.lockedRecordUids(session, options.signal)
+        const privacySnapshot = this.privacy.lockedRecordUidsSnapshot
+          ? await this.privacy.lockedRecordUidsSnapshot(session, options.signal)
+          : { lockedRecordUids: await this.privacy.lockedRecordUids(session, options.signal), epoch: undefined }
+        const lockedRecordUids = privacySnapshot.lockedRecordUids
+        const snapshotEpoch = privacySnapshot.epoch
         const rawRecords: unknown[] = []
         const seen = new Set<string>()
         const visited = new Set<string>()
@@ -2809,14 +2833,22 @@ export class ChatService {
           }
           const rows = listValue(data.items)
           let filtered = false
+          const discoveredProtectedUids: string[] = []
           for (const raw of rows) {
             const uid = this.record.recordUid(raw)
-            if (isDshAgentInputRawRecord(raw) || arkmePrivacyLockedRecord(raw) || lockedRecordUids.has(uid) || seen.has(uid)) {
+            const rawProtected = arkmePrivacyLockedRecord(raw)
+            if (rawProtected && uid !== '' && !lockedRecordUids.has(uid)) {
+              discoveredProtectedUids.push(uid)
+            }
+            if (isDshAgentInputRawRecord(raw) || rawProtected || lockedRecordUids.has(uid) || seen.has(uid)) {
               filtered = true
               continue
             }
             seen.add(uid)
             rawRecords.push(raw)
+          }
+          if (discoveredProtectedUids.length > 0) {
+            this.privacy.observeProtectedRecords?.(session.userId, discoveredProtectedUids)
           }
           hasMore = data.has_more === true
           const nextSendAt = numberValue(data.next_cursor_send_at)
@@ -2863,11 +2895,15 @@ export class ChatService {
         }))).filter(item => item.itemUid !== '')
         this.hydrateTimelineExtensionParents(items)
         const projectedItems = items.map(item => this.withRecordMessageActionRef(source, item, session.userId, signingKey))
+        const rawSource = await this.source.sourceItem(source)
+        const sanitizedSource: ArkmeSourceItem = { ...rawSource }
+        delete sanitizedSource.latestPreview
         return {
-          source: await this.source.sourceItem(source),
+          source: sanitizedSource,
           items: projectedItems,
           hasMore,
           ...(nextCursor === undefined ? {} : { nextCursor }),
+          ...(snapshotEpoch === undefined ? {} : { selfPrivacyEpoch: snapshotEpoch }),
         }
       }
       if (source.kind === 'default_category') {
@@ -2875,8 +2911,11 @@ export class ChatService {
           ? { sendAtMillis: options.cursor.sendAtMillis, recordUid: options.cursor.itemUid }
           : undefined)
         const signingKey = await this.runtime.stateStore.uniqueCode()
+        const rawSource = await this.source.sourceItem(source)
+        const sanitizedSource: ArkmeSourceItem = { ...rawSource }
+        delete sanitizedSource.latestPreview
         return {
-          source: await this.source.sourceItem(source),
+          source: sanitizedSource,
           items: page.items.map(item => this.withRecordMessageActionRef(
             source,
             this.withPersonalRecordCapabilities(source, this.record.recordTimelineItem(item), session.userId, signingKey, session.userId, ''),
@@ -2887,6 +2926,7 @@ export class ChatService {
           ...(page.nextCursor === undefined ? {} : {
             nextCursor: { sendAtMillis: page.nextCursor.sendAtMillis, itemUid: page.nextCursor.recordUid },
           }),
+          ...(page.selfPrivacyEpoch === undefined ? {} : { selfPrivacyEpoch: page.selfPrivacyEpoch }),
         }
       }
       if (source.kind === 'topic') {
@@ -2911,10 +2951,14 @@ export class ChatService {
             return await exactTopicSource()
           })
           : exactTopicSource()
-        const [lockedRecordUids, subtreeSources] = await Promise.all([
-          this.privacy.lockedRecordUids(session, options.signal),
+        const [privacySnapshot, subtreeSources] = await Promise.all([
+          this.privacy.lockedRecordUidsSnapshot
+            ? this.privacy.lockedRecordUidsSnapshot(session, options.signal)
+            : this.privacy.lockedRecordUids(session, options.signal).then(lockedRecordUids => ({ lockedRecordUids, epoch: undefined })),
           subtreeSourcesPromise,
         ])
+        const lockedRecordUids = privacySnapshot.lockedRecordUids
+        const snapshotEpoch = privacySnapshot.epoch
         const streams = await this.readTopicTimelineRawStreams(
           subtreeSources, session, limit, options.cursor, lockedRecordUids, options.signal,
         )
@@ -2976,10 +3020,14 @@ export class ChatService {
           throw new ArkmePluginError('topic-subtree-page-invalid', '下级主题快记分页未推进，请重试', true, 502)
         }
         const currentSource = subtreeSources[0] ?? await this.source.sourceItem(source)
+        const sanitizedTopicSource: ArkmeSourceItem = {
+          ...currentSource,
+          topicKind: metadata.topicKind,
+          displayName: arkmeTopicDisplayName(currentSource.displayName, metadata.topicKind),
+        }
+        delete sanitizedTopicSource.latestPreview
         return {
-          source: { ...currentSource,
-            topicKind: metadata.topicKind,
-            displayName: arkmeTopicDisplayName(currentSource.displayName, metadata.topicKind) },
+          source: sanitizedTopicSource,
           items: records.map(item => this.withRecordMessageActionRef(source, item, session.userId, signingKey)),
           hasMore,
           ...(hasMore ? subtreeSources.length === 1 && streams[0]?.nextCursor !== undefined
@@ -2987,6 +3035,7 @@ export class ChatService {
             : lastItem === undefined ? {} : {
               nextCursor: { sendAtMillis: lastItem.sendAtMillis, itemUid: lastItem.itemUid },
             } : {}),
+          ...(snapshotEpoch === undefined ? {} : { selfPrivacyEpoch: snapshotEpoch }),
         }
       }
       const aiPolishDecorations = source.kind === 'group_chat' && options.cursor === undefined
@@ -5322,15 +5371,45 @@ nextPublic = next
       if(result.localState==='synced') {
         try { await this.realtime.invalidateRecordProjection({contentOnly:true}) } catch { /* Accepted owner truth survives a local refresh failure. */ }
       }
-      return {sourceRef,itemUid:result.recordUid,status:result.status,localState:result.localState}
+      return {
+        sourceRef,
+        itemUid:result.recordUid,
+        status:result.status,
+        ...(result.sendAtMillis===undefined?{}:{sendAtMillis:result.sendAtMillis}),
+        ...(result.recordVersion===undefined?{}:{recordVersion:result.recordVersion}),
+        ...(result.contentSuperseded?{contentSuperseded:true as const}:{}),
+        localState:result.localState,
+      }
     }
     if(target.kind==='topic') {
       const senderSnapshot=await this.profile.recordSenderSnapshot?.(session)
       options.signal?.throwIfAborted()
-      const data=await this.record.createPersonalRecord<Record<string,unknown>>('/api/v1/topics/records/create',{topic_uid:target.ownerRef,record_uid:options.recordUid,template_kind:1,title:'',text_content:text,content_payload:payload,...(senderSnapshot?{sender_snapshot:senderSnapshot}:{}),send_at:options.sendAtMillis},session,options.signal)
-      await this.record.syncCreatedRecordTags(stringValue(data.record_uid),own,session.userId,options.signal,undefined,excerpt.note_start)
-      try { await this.realtime.invalidateRecordProjection({contentOnly:true}) } catch { /* Accepted owner truth survives a local refresh failure. */ }
-      return {sourceRef,itemUid:stringValue(data.record_uid),status:numberValue(data.record_status),localState:'synced'}
+      return await this.sendPersonalRecordCreate(session, sourceRef, target, {
+        recordUid: options.recordUid,
+        createPath: '/api/v1/topics/records/create',
+        buildBody: sendAt => ({
+          topic_uid: target.ownerRef,
+          record_uid: options.recordUid,
+          template_kind: 1,
+          title: '',
+          text_content: text,
+          content_payload: payload,
+          ...(senderSnapshot ? { sender_snapshot: senderSnapshot } : {}),
+          send_at: sendAt,
+        }),
+        ...(options.sendAtMillis === undefined ? {} : { initialSendAtMillis: options.sendAtMillis }),
+        canReconcileCreateRejection: false,
+        title: '',
+        textContent: text,
+        tagText: own,
+        tagStartOffset: excerpt.note_start,
+        textFormat: 'plain',
+        templateKind: 1,
+        displayKind: 0,
+        attachConfirmedReferences: false,
+        swallowInvalidateError: true,
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+      })
     }
     if(target.kind!=='private_chat'&&target.kind!=='group_chat')throw new ArkmePluginError('selected-text-target-invalid','此目标不支持摘录',false,400)
     return this.sendChatSourceTextRaw(sourceRef,target.ownerRef,text,options.recordUid,options.relationUid??randomUUID(),session,undefined,payload,options.signal,options.sendAtMillis===undefined?{}:{sendAtMillis:options.sendAtMillis})
@@ -5377,19 +5456,23 @@ nextPublic = next
           ...(options.captureContext === undefined ? {} : { captureContext: options.captureContext }),
         })
         if (result.localState !== 'failed') await this.realtime.invalidateRecordProjection({ contentOnly: true })
+        const confirmedSendAt = result.sendAtMillis ?? sendAtMillis
         return await this.withConfirmedSendReferences({
           sourceRef,
           itemUid: result.recordUid,
           status: result.status,
+          ...(result.sendAtMillis === undefined ? {} : { sendAtMillis: result.sendAtMillis }),
+          ...(result.recordVersion === undefined ? {} : { recordVersion: result.recordVersion }),
+          ...(result.contentSuperseded ? { contentSuperseded: true as const } : {}),
           localState: result.localState,
           ...(result.error === undefined ? {} : { error: result.error }),
         }, session, {
           sourceKind: 'record',
           sourceOwnerRef: source.ownerRef,
-          recordUid,
+          recordUid: result.recordUid,
           title: '',
           textContent: text,
-          sendAtMillis,
+          sendAtMillis: confirmedSendAt,
           templateKind: 1,
           displayKind: 0,
         })
@@ -5400,9 +5483,10 @@ nextPublic = next
         const captureContext = options.captureContext === undefined
           ? undefined
           : arkmeRecordCaptureContextPayload(options.captureContext)
-        const result = await this.record.createPersonalRecord<Record<string, unknown>>(
-          '/api/v1/topics/records/create',
-          {
+        return await this.sendPersonalRecordCreate(session, sourceRef, source, {
+          recordUid,
+          createPath: '/api/v1/topics/records/create',
+          buildBody: sendAt => ({
             topic_uid: source.ownerRef, record_uid: recordUid, template_kind: 1, title: '', text_content: text,
             ...(senderSnapshot === undefined ? {} : { sender_snapshot: senderSnapshot }),
             ...(Math.max(0, Math.trunc(options.recordDurationMillis ?? 0)) === 0
@@ -5412,30 +5496,16 @@ nextPublic = next
               ? {}
               : { capture_context: captureContext }),
             ...(hashTagContentPayload === undefined ? {} : { content_payload: hashTagContentPayload }),
-            send_at: sendAtMillis,
-          },
-          session,
-        )
-        await this.record.syncCreatedRecordTags?.(
-          stringValue(result.record_uid).trim() || recordUid,
-          text,
-          session.userId,
-        )
-        await this.realtime.invalidateRecordProjection({ contentOnly: true })
-        return await this.withConfirmedSendReferences({
-          sourceRef,
-          itemUid: stringValue(result.record_uid).trim() || recordUid,
-          status: numberValue(result.status),
-          localState: 'synced',
-        }, session, {
-          sourceKind: 'record',
-          sourceOwnerRef: source.ownerRef,
-          recordUid,
+            send_at: sendAt,
+          }),
+          initialSendAtMillis: sendAtMillis,
+          canReconcileCreateRejection: false,
           title: '',
           textContent: text,
-          sendAtMillis,
+          textFormat: 'plain',
           templateKind: 1,
           displayKind: 0,
+          ...(options.signal === undefined ? {} : { signal: options.signal }),
         })
       }
       const relationUid = options.relationUid?.trim() || randomUUID()
@@ -5923,7 +5993,7 @@ nextPublic = next
   async sendSourceRich(
       sourceRef: string,
       input: ArkmeRichSendInput,
-      options: { recordUid?: string; relationUid?: string; expectedUserId?: number; signal?: AbortSignal; sendAtMillis?: number; pendingAttachments?: PendingAttachment[]; attachmentOrder?: string[]; backgroundAmplitudes?: number[]; allowPlainText?: true } = {},
+      options: { recordUid?: string; relationUid?: string; expectedUserId?: number; signal?: AbortSignal; sendAtMillis?: number; pendingAttachments?: PendingAttachment[]; attachmentOrder?: string[]; backgroundAmplitudes?: number[]; allowPlainText?: true; refreshStalePersonalSendAt?: boolean } = {},
     ): Promise<ArkmeSourceSendResult> {
     requireFrozenTeamSendTime(input)
       if (this.runtime.config.richMediaSendEnabled === false && (
@@ -6013,10 +6083,12 @@ nextPublic = next
           ...(options.backgroundAmplitudes?.length ? { background_sound_amplitudes: options.backgroundAmplitudes } : {}),
         }
       }
-      const sendAtMillis = options.sendAtMillis ?? input.sendAtMillis ?? Date.now()
-      const senderSnapshot = source.kind === 'send_to_self' || source.kind === 'default_category' || source.kind === 'topic'
+      const queuedSendAtMillis = options.sendAtMillis ?? input.sendAtMillis
+      let sendAtMillis = queuedSendAtMillis ?? Date.now()
+      const isPersonalRecordSource = source.kind === 'send_to_self' || source.kind === 'default_category' || source.kind === 'topic'
+      const senderSnapshot = isPersonalRecordSource
         ? await this.profile.recordSenderSnapshot?.(session) : undefined
-      const commonBody = {
+      const buildCommonBody = (sendAt: number) => ({
         record_uid: recordUid,
         template_kind: templateKind,
         display_kind: displayKind,
@@ -6026,65 +6098,31 @@ nextPublic = next
         ...(recordDurationMillis === 0 ? {} : { record_duration_millis: recordDurationMillis }),
         ...(captureContext === undefined || Object.keys(captureContext).length === 0 ? {} : { capture_context: captureContext }),
         ...(contentPayload === undefined ? {} : { content_payload: contentPayload }),
-        send_at: sendAtMillis,
-      }
-      if (source.kind === 'send_to_self' || source.kind === 'default_category') {
-        const result = await this.record.createPersonalRecord<Record<string, unknown>>(
-          '/api/v1/records/create', commonBody, session, options.signal, { trackWriteOutcome: true },
-        )
-        await this.record.syncCreatedRecordTags?.(
-          stringValue(result.record_uid).trim() || recordUid,
-          textContent,
-          session.userId, options.signal, input.textFormat,
-        )
-        await this.realtime.invalidateRecordProjection({ contentOnly: true })
-        return await this.withConfirmedSendReferences({
-          sourceRef,
-          itemUid: stringValue(result.record_uid).trim() || recordUid,
-          status: numberValue(result.status),
-          localState: 'synced',
-        }, session, {
-          sourceKind: 'record',
-          sourceOwnerRef: source.ownerRef,
+        send_at: sendAt,
+      })
+      if (isPersonalRecordSource) {
+        const createPath = source.kind === 'topic' ? '/api/v1/topics/records/create' : '/api/v1/records/create'
+        const personalBody = (sendAt: number | undefined) => source.kind === 'topic'
+          ? { topic_uid: source.ownerRef, ...buildCommonBody(sendAt ?? sendAtMillis) }
+          : buildCommonBody(sendAt ?? sendAtMillis)
+        return await this.sendPersonalRecordCreate(session, sourceRef, source, {
           recordUid,
+          createPath,
+          buildBody: personalBody,
+          initialSendAtMillis: sendAtMillis,
+          ...(queuedSendAtMillis === undefined ? {} : { queuedSendAtMillis }),
+          ...(options.refreshStalePersonalSendAt === true ? { refreshStalePersonalSendAt: true, canReconcileCreateRejection: true } : { canReconcileCreateRejection: false }),
+          trackWriteOutcome: true,
           title,
           textContent,
           textFormat: input.textFormat ?? 'plain',
-          sendAtMillis,
           templateKind,
           displayKind,
           assets,
+          ...(options.signal === undefined ? {} : { signal: options.signal }),
         })
       }
-      if (source.kind === 'topic') {
-        const result = await this.record.createPersonalRecord<Record<string, unknown>>(
-          '/api/v1/topics/records/create', { topic_uid: source.ownerRef, ...commonBody }, session, options.signal,
-          { trackWriteOutcome: true },
-        )
-        await this.record.syncCreatedRecordTags?.(
-          stringValue(result.record_uid).trim() || recordUid,
-          textContent,
-          session.userId, options.signal, input.textFormat,
-        )
-        await this.realtime.invalidateRecordProjection({ contentOnly: true })
-        return await this.withConfirmedSendReferences({
-          sourceRef,
-          itemUid: stringValue(result.record_uid).trim() || recordUid,
-          status: numberValue(result.status),
-          localState: 'synced',
-        }, session, {
-          sourceKind: 'record',
-          sourceOwnerRef: source.ownerRef,
-          recordUid,
-          title,
-          textContent,
-          textFormat: input.textFormat ?? 'plain',
-          sendAtMillis,
-          templateKind,
-          displayKind,
-          assets,
-        })
-      }
+      const commonBody = buildCommonBody(sendAtMillis)
       const result = await this.sourceMessageCreation<Record<string, unknown>>(source,
         '/api/v1/chats/records/send',
         { chat_session_uid: source.ownerRef, rel_uid: relationUid, ...commonBody, ...(input.representation===undefined?{}:{representation:await new GroupRepresentationCodec(this.runtime).selection(input.representation,session.userId)}) },
@@ -6384,6 +6422,29 @@ nextPublic = next
   async confirmSourceSend(input:import('../file-transfer-contract.js').ArkmeFileSendInput,signal?:AbortSignal):Promise<ArkmeSourceSendResult|undefined|null|false>{
     const session=await this.runtime.requireSession(),source=await this.source.openSourceRef(input.sourceRef,session.userId)
     if (source.kind === 'send_to_self' || source.kind === 'default_category' || source.kind === 'topic') {
+      const receipt = await readPersonalRecordWriteReceipt(this.runtime, session, input.recordUid, signal)
+      if (receipt.state === 'not_accepted') return false
+      if (receipt.state === 'accepted') {
+        if (receipt.completionStatus === 'pending') {
+          // Only active v1 pending records can be safely completed via idempotent v1 create replay;
+          // edited (v2+) or deleted records remain uncertain until server worker marks completion.
+          return receipt.currentVersion === 1 && receipt.recordStatus === 1 ? false : undefined
+        }
+        const activeV1 = isAuthoritativeActiveV1Record(receipt.recordStatus, receipt.currentVersion)
+        if (!activeV1) {
+          reconcileSelfFeedSuperseded(this.runtime, session.userId, input.recordUid, receipt.recordStatus, receipt.currentVersion)
+        }
+        await this.realtime?.invalidateRecordProjection?.({ contentOnly: true })
+        return {
+          sourceRef: input.sourceRef,
+          itemUid: input.recordUid,
+          status: receipt.recordStatus,
+          sendAtMillis: receipt.acceptedAt,
+          recordVersion: receipt.currentVersion,
+          ...(activeV1 ? {} : { contentSuperseded: true as const }),
+          localState: 'synced',
+        }
+      }
       let data: Record<string, unknown>
       try {
         data = await this.runtime.authenticatedPost<Record<string, unknown>>('/api/v1/records/detail',
@@ -6398,7 +6459,21 @@ nextPublic = next
       if (stringValue(core.record_uid) !== input.recordUid || Number(core.owner_user_id) !== session.userId || numberValue(core.status) !== 1) {
         throw new ArkmePluginError('record-send-receipt-unverified', '原快记状态无法核对，请勿重复发送', false, 409)
       }
-      return { sourceRef: input.sourceRef, itemUid: input.recordUid, status: 1, localState: 'synced' }
+      const detailSendAt = parsePositiveRecordInt(core.send_at)
+      const detailVersion = parsePositiveRecordInt(core.version)
+      const detailActiveV1 = isAuthoritativeActiveV1Record(1, detailVersion)
+      if (!detailActiveV1) {
+        reconcileSelfFeedSuperseded(this.runtime, session.userId, input.recordUid, 1, detailVersion)
+      }
+      return {
+        sourceRef: input.sourceRef,
+        itemUid: input.recordUid,
+        status: 1,
+        ...(detailSendAt === undefined ? {} : { sendAtMillis: detailSendAt }),
+        ...(detailVersion === undefined ? {} : { recordVersion: detailVersion }),
+        ...(detailActiveV1 ? {} : { contentSuperseded: true as const }),
+        localState: 'synced',
+      }
     }
     if(source.kind!=='group_chat'&&source.kind!=='private_chat')return null
     const result=await this.sourceChatPost<Record<string,unknown>>(source,'/api/v1/chats/records/receipt/get',{chat_session_uid:source.ownerRef,record_uid:input.recordUid,rel_uid:input.relationUid},session,signal,{lane:'interactive-read',bypassCache:true})
@@ -8427,12 +8502,248 @@ nextPublic = next
    * write: a local key-store failure must never turn an accepted write into a
    * retryable send failure.
    */
+  private async sendPersonalRecordCreate(
+    session: ArkmeSessionCredentials,
+    sourceRef: string,
+    source: ArkmeSourceRefPayload,
+    input: {
+      recordUid: string
+      createPath: '/api/v1/records/create' | '/api/v1/topics/records/create'
+      buildBody: (sendAt: number | undefined) => Record<string, unknown>
+      initialSendAtMillis?: number
+      queuedSendAtMillis?: number
+      refreshStalePersonalSendAt?: boolean
+      canReconcileCreateRejection?: boolean
+      trackWriteOutcome?: boolean
+      title: string
+      textContent: string
+      tagText?: string
+      tagStartOffset?: number
+      textFormat: 'plain' | 'markdown'
+      templateKind: number
+      displayKind: number
+      assets?: readonly ArkmeUploadedAsset[]
+      attachConfirmedReferences?: boolean
+      swallowInvalidateError?: boolean
+      signal?: AbortSignal
+    },
+  ): Promise<ArkmeSourceSendResult> {
+    const createdRecordStatus = (raw: Record<string, unknown>, fallback = 0): number =>
+      parsePositiveRecordInt(source.kind === 'topic' ? (raw.record_status ?? raw.status) : raw.status) ?? fallback
+    const finish = async (
+      confirmedRecordUid: string,
+      status: number,
+      version: number | undefined,
+      confirmedSendAt: number | undefined,
+    ) => await this.finishPersonalRecordSend(session, sourceRef, source, {
+      recordUid: input.recordUid,
+      confirmedRecordUid,
+      status,
+      version,
+      ...(confirmedSendAt === undefined ? {} : { sendAtMillis: confirmedSendAt }),
+      title: input.title,
+      textContent: input.textContent,
+      ...(input.tagText === undefined ? {} : { tagText: input.tagText }),
+      ...(input.tagStartOffset === undefined ? {} : { tagStartOffset: input.tagStartOffset }),
+      textFormat: input.textFormat,
+      templateKind: input.templateKind,
+      displayKind: input.displayKind,
+      ...(input.assets === undefined ? {} : { assets: input.assets }),
+      ...(input.attachConfirmedReferences === undefined ? {} : { attachConfirmedReferences: input.attachConfirmedReferences }),
+      ...(input.swallowInvalidateError === undefined ? {} : { swallowInvalidateError: input.swallowInvalidateError }),
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    const settlePersonalReceipt = async (
+      receipt: Extract<PersonalRecordWriteReceipt, { state: 'accepted' }>,
+      mode: 'precheck' | 'after-rejection',
+      attemptedSendAt?: number,
+    ) => {
+      const receiptActiveV1 = isAuthoritativeActiveV1Record(receipt.recordStatus, receipt.currentVersion)
+      if (receipt.completionStatus === 'completed' && !receiptActiveV1) {
+        return await finish(
+          input.recordUid,
+          receipt.recordStatus,
+          receipt.currentVersion,
+          receipt.acceptedAt,
+        )
+      }
+      if (!receiptActiveV1) {
+        // Record was edited or deleted while completion is still pending; do not replay v1 create.
+        throw new ArkmePluginError('record-send-completion-pending', '记录已受理，服务端正在补齐同步，请稍后重试', true, 409, { writeOutcomeUnknown: true })
+      }
+      if (mode === 'after-rejection' && attemptedSendAt === receipt.acceptedAt) {
+        throw new ArkmePluginError('record-create-conflict-unverified', '原快记内容冲突，未结案', false, 409)
+      }
+      let replayed: Record<string, unknown>
+      try {
+        replayed = await this.record.createPersonalRecord<Record<string, unknown>>(
+          input.createPath,
+          input.buildBody(receipt.acceptedAt),
+          session,
+          input.signal,
+          { ...(input.trackWriteOutcome ? { trackWriteOutcome: true } : {}), omitSelfRoleSnapshot: true },
+        )
+      } catch (replayError) {
+        if (!isRecordCreateRejection(replayError)) throw replayError
+        let refreshedReceipt: PersonalRecordWriteReceipt
+        try {
+          refreshedReceipt = await readPersonalRecordWriteReceipt(this.runtime, session, input.recordUid, input.signal)
+        } catch {
+          throw replayError
+        }
+        if (refreshedReceipt.state === 'accepted') {
+          const refreshedActiveV1 = isAuthoritativeActiveV1Record(refreshedReceipt.recordStatus, refreshedReceipt.currentVersion)
+          if (refreshedReceipt.completionStatus === 'completed' && !refreshedActiveV1) {
+            return await finish(
+              input.recordUid,
+              refreshedReceipt.recordStatus,
+              refreshedReceipt.currentVersion,
+              refreshedReceipt.acceptedAt,
+            )
+          }
+          if (!refreshedActiveV1) {
+            throw new ArkmePluginError('record-send-completion-pending', '记录已受理，服务端正在补齐同步，请稍后重试', true, 409, { writeOutcomeUnknown: true })
+          }
+        }
+        throw replayError
+      }
+      return await finish(
+        stringValue(replayed.record_uid).trim() || input.recordUid,
+        createdRecordStatus(replayed, receipt.recordStatus),
+        parsePositiveRecordInt(replayed.version),
+        parsePositiveRecordInt(replayed.send_at) ?? receipt.acceptedAt,
+      )
+    }
+
+    let sendAtMillis = input.initialSendAtMillis
+    let refreshedSendAt = false
+    if (
+      input.refreshStalePersonalSendAt === true
+      && input.queuedSendAtMillis !== undefined
+      && Date.now() - input.queuedSendAtMillis > STALE_PERSONAL_SEND_AT_MS
+    ) {
+      const receipt = await readPersonalRecordWriteReceipt(this.runtime, session, input.recordUid, input.signal)
+      if (receipt.state === 'accepted') {
+        return await settlePersonalReceipt(receipt, 'precheck')
+      }
+      if (receipt.state === 'not_accepted') {
+        sendAtMillis = Date.now()
+        refreshedSendAt = sendAtMillis !== input.queuedSendAtMillis
+      }
+    }
+    try {
+      const result = await this.record.createPersonalRecord<Record<string, unknown>>(
+        input.createPath,
+        input.buildBody(sendAtMillis),
+        session,
+        input.signal,
+        ...(input.trackWriteOutcome ? [{ trackWriteOutcome: true }] : []),
+      )
+      return await finish(
+        stringValue(result.record_uid).trim() || input.recordUid,
+        createdRecordStatus(result),
+        parsePositiveRecordInt(result.version),
+        parsePositiveRecordInt(result.send_at) ?? sendAtMillis,
+      )
+    } catch (error) {
+      // Only reconcile a 40001 create rejection for a frozen durable task when either we just observed
+      // not_accepted and refreshed send_at (race with an earlier attempt) or the backend explicitly
+      // returned ErrRecordStaleVersion ("record version is stale", i.e. server record is already v2+/deleted).
+      // Unfrozen direct sends and same-version payload/topic conflicts always preserve backend 40001 rejections.
+      if (input.canReconcileCreateRejection !== true || (!refreshedSendAt && !isRecordStaleVersionError(error)) || !isRecordCreateRejection(error)) throw error
+      let receipt: PersonalRecordWriteReceipt
+      try {
+        receipt = await readPersonalRecordWriteReceipt(this.runtime, session, input.recordUid, input.signal)
+      } catch {
+        throw error
+      }
+      if (receipt.state === 'accepted') {
+        try {
+          return await settlePersonalReceipt(receipt, 'after-rejection', sendAtMillis)
+        } catch (settleError) {
+          if (settleError instanceof ArkmePluginError && settleError.code === 'record-create-conflict-unverified') {
+            throw error
+          }
+          throw settleError
+        }
+      }
+      throw error
+    }
+  }
+
+  private async finishPersonalRecordSend(
+    session: ArkmeSessionCredentials,
+    sourceRef: string,
+    source: ArkmeSourceRefPayload,
+    input: {
+      recordUid: string
+      confirmedRecordUid: string
+      status: number
+      version: number | undefined
+      sendAtMillis?: number
+      title: string
+      textContent: string
+      tagText?: string
+      tagStartOffset?: number
+      textFormat: 'plain' | 'markdown'
+      templateKind: number
+      displayKind: number
+      assets?: readonly ArkmeUploadedAsset[]
+      attachConfirmedReferences?: boolean
+      swallowInvalidateError?: boolean
+      signal?: AbortSignal
+    },
+  ): Promise<ArkmeSourceSendResult> {
+    const activeV1 = isAuthoritativeActiveV1Record(input.status, input.version)
+    if (activeV1) {
+      await this.record.syncCreatedRecordTags?.(
+        input.confirmedRecordUid,
+        input.tagText ?? input.textContent,
+        session.userId,
+        input.signal,
+        input.tagStartOffset === undefined ? input.textFormat : undefined,
+        input.tagStartOffset,
+      )
+    } else {
+      reconcileSelfFeedSuperseded(this.runtime, session.userId, input.confirmedRecordUid, input.status, input.version)
+    }
+    if (input.swallowInvalidateError) {
+      try { await this.realtime.invalidateRecordProjection({ contentOnly: true }) } catch { /* Accepted owner truth survives a local refresh failure. */ }
+    } else {
+      await this.realtime.invalidateRecordProjection({ contentOnly: true })
+    }
+    const baseResult: ArkmeSourceSendResult = {
+      sourceRef,
+      itemUid: input.confirmedRecordUid,
+      status: input.status,
+      ...(input.sendAtMillis === undefined ? {} : { sendAtMillis: input.sendAtMillis }),
+      ...(input.version === undefined ? {} : { recordVersion: input.version }),
+      ...(activeV1 ? {} : { contentSuperseded: true as const }),
+      localState: 'synced',
+    }
+    if (!activeV1 || input.attachConfirmedReferences === false) {
+      return baseResult
+    }
+    return await this.withConfirmedSendReferences(baseResult, session, {
+      sourceKind: 'record',
+      sourceOwnerRef: source.ownerRef,
+      recordUid: input.recordUid,
+      title: input.title,
+      textContent: input.textContent,
+      textFormat: input.textFormat,
+      sendAtMillis: input.sendAtMillis ?? Date.now(),
+      templateKind: input.templateKind,
+      displayKind: input.displayKind,
+      ...(input.assets === undefined ? {} : { assets: input.assets }),
+    })
+  }
+
   private async withConfirmedSendReferences(
     sent: ArkmeSourceSendResult,
     session: ArkmeSessionCredentials,
     input: ArkmeSentMessageActionInput,
   ): Promise<ArkmeSourceSendResult> {
-    if (sent.localState !== 'synced') return sent
+    if (sent.localState !== 'synced' || sent.contentSuperseded) return sent
     const recordUid = sent.itemUid.trim() || input.recordUid.trim()
     const relationUid = input.relationUid?.trim() ?? ''
     if (recordUid === '' || (input.sourceKind === 'chat_relation' && relationUid === '')) return sent

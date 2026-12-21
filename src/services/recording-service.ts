@@ -26,6 +26,7 @@ import {
   openRecordingOriginKeys,
   parseRawRecordingOrigin,
   projectRecordingOriginSummary,
+  type ArkmeRecordingOriginKind,
   type RawAudioRecordingOrigin,
   type RecordingOriginBinding,
   type RecordingOriginSealer,
@@ -132,6 +133,7 @@ export interface ArkmeRecordingProfileReader {
 
 export interface ArkmeRecordingMediaIssuer {
   issueRecordingPlaybackMediaRef(input: { viewerUserId: number; locator: RecordingPlaybackLocator }, signal?: AbortSignal): Promise<string>
+  issueRecordingPlaybackMedia?(input: { viewerUserId: number; locator: RecordingPlaybackLocator }, signal?: AbortSignal): Promise<{ playbackRef: string; originKind?: ArkmeRecordingOriginKind }>
   verifyRecordingPlayback?(input: { viewerUserId: number; locator: RecordingPlaybackLocator }, signal?: AbortSignal): Promise<void>
 }
 
@@ -675,10 +677,20 @@ export class RecordingService {
       open: ref => this.openRecordingRef(prefix, ref),
       seal: async payload => this.sealRecordingRefWithKey(prefix, payload, await this.recordingRefKey(prefix)),
       playback: async (viewerUserId, locator, signal) => {
-        if (!this.media) throw new ArkmePluginError('recording-playback-unavailable', '录音播放当前不可用', true, 503)
-        return this.media.issueRecordingPlaybackMediaRef({ viewerUserId, locator }, signal)
+        return await this.issuePlaybackMedia({ viewerUserId, locator }, signal)
       },
     }).request(input, signal)
+  }
+
+  private async issuePlaybackMedia(
+    input: { viewerUserId: number; locator: RecordingPlaybackLocator },
+    signal?: AbortSignal,
+  ): Promise<{ playbackRef: string; originKind?: ArkmeRecordingOriginKind }> {
+    if (this.media === undefined) throw new ArkmePluginError('recording-playback-unavailable', '录音播放当前不可用', true, 503)
+    if (this.media.issueRecordingPlaybackMedia !== undefined) {
+      return await this.media.issueRecordingPlaybackMedia(input, signal)
+    }
+    return { playbackRef: await this.media.issueRecordingPlaybackMediaRef(input, signal) }
   }
 
   async recordingPlayback(itemRef: string, signal?: AbortSignal): Promise<ArkmeRecordingPlayback> {
@@ -699,21 +711,28 @@ export class RecordingService {
       if (createHash('sha256').update(text).digest('hex') !== clip.textDigest) {
         throw new ArkmePluginError('recording-playback-unavailable', '原音已不可用', false, 410)
       }
-      const playbackRef = await this.media.issueRecordingPlaybackMediaRef({ viewerUserId: session.userId, locator }, signal)
+      const issued = await this.issuePlaybackMedia({ viewerUserId: session.userId, locator }, signal)
       await this.ensureRecordingSession(session, signal)
-      return { playbackRef, mimeType: 'application/octet-stream', startOffsetMillis: 0, endOffsetMillis: endAt - startAt }
+      return {
+        playbackRef: issued.playbackRef,
+        mimeType: 'application/octet-stream',
+        startOffsetMillis: 0,
+        endOffsetMillis: endAt - startAt,
+        ...(issued.originKind === undefined ? {} : { originKind: issued.originKind }),
+      }
     }
     const payload = await this.openRecordingCorrectionItemRef(itemRef)
     await this.ensureRecordingSession(session, signal)
-    const playbackRef = await this.media.issueRecordingPlaybackMediaRef({
+    const issued = await this.issuePlaybackMedia({
       viewerUserId: payload.viewerUserId, locator: this.itemLocator(payload),
     }, signal)
     await this.ensureRecordingSession(session, signal)
     return {
-      playbackRef,
+      playbackRef: issued.playbackRef,
       mimeType: 'application/octet-stream',
       startOffsetMillis: 0,
       endOffsetMillis: Math.max(0, payload.endAtMillis - payload.startAtMillis),
+      ...(issued.originKind === undefined ? {} : { originKind: issued.originKind }),
     }
   }
 
