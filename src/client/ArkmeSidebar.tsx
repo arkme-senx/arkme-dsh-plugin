@@ -477,9 +477,12 @@ import { usePersonalExtensionParents } from './use-personal-extension-parents.js
 import { ArkmeMessageSnapshotDialog, arkmeCanOpenMessageSnapshot } from './ArkmeMessageSnapshotDialog.js'
 import {
   ArkmeMessageSnapshotRefreshController,
+  applyArkmeMessageSnapshotDetail,
+  applyArkmeMessageSnapshotError,
   arkmeMessageSnapshotLiveSignal,
   arkmeSnapshotHasUnresolvedBackground,
-  isNonRetryableSnapshotError,
+  beginArkmeMessageSnapshotLoad,
+  type ArkmeMessageSnapshotDialogState,
 } from './message-snapshot-live-refresh.js'
 import { ArkmeMessageReportDialog, arkmeCanReportTimelineMessage } from './ArkmeMessageReportDialog.js'
 import {
@@ -2776,7 +2779,7 @@ export function ArkmeSurface({
     recoveryTaskRef?: string
   }>()
   const [retryingFileTasks, setRetryingFileTasks] = useState<ReadonlySet<string>>(() => new Set())
-  const [snapshot, setSnapshot] = useState<{ item: ArkmeTimelineItem; actionRef: string; detail?: ArkmeMessageSnapshotDetail; loading: boolean; loadError?: string; redactPreview?: boolean }>()
+  const [snapshot, setSnapshot] = useState<ArkmeMessageSnapshotDialogState>()
   const [messageReportTarget, setMessageReportTarget] = useState<{item:ArkmeTimelineItem;sourceRef:string}>()
   const [messageWithdrawalTarget, setMessageWithdrawalTarget] = useState<{
     item: ArkmeTimelineItem; sourceRef: string; notice?: ChatRecallNotice | undefined
@@ -9560,32 +9563,31 @@ export function ArkmeSurface({
     sourceRef,
     actionRef,
   }, signal), [])
-  const openMessageSnapshot = useCallback((item: ArkmeTimelineItem) => {
+  const openMessageSnapshot = useCallback((item: ArkmeTimelineItem, options?: { redacted?: boolean }) => {
     if (!activeConversationRef.current) return
     closeMessageMenu()
     snapshotRefreshControllerRef.current?.close()
     const actionRef = arkmeTimelineMessageActionRef(item)
-    const {captureContext: _context, locationCapture: _location, ...preview} = item
-    setSnapshot({ item: preview, actionRef, loading: true })
+    const initialState = beginArkmeMessageSnapshotLoad(item, actionRef, options?.redacted === true)
+    setSnapshot(initialState)
     if (source === undefined) {
-      setSnapshot(current => current?.actionRef === actionRef
-        ? { ...current, loading: false, loadError: '当前对话不可用，请刷新后重试' }
-        : current)
+      setSnapshot(current => applyArkmeMessageSnapshotError(current, actionRef, undefined, '当前对话不可用，请刷新后重试'))
       return
     }
     if (actionRef === '') {
-      setSnapshot(current => current?.actionRef === actionRef
-        ? { ...current, loading: false, loadError: '快记详情引用无效，请刷新后重试' }
-        : current)
+      setSnapshot(current => applyArkmeMessageSnapshotError(current, actionRef, undefined, '快记详情引用无效，请刷新后重试'))
       return
     }
     const openedLiveSignal = arkmeMessageSnapshotLiveSignal({
       sourceIsChat,
-      item: preview,
+      item: initialState.item,
       chatDelta: sourceIsChat ? arkmeChatTimelineDelta.getSnapshotForSource(conversationKey) : chatDelta,
       itemChangeVersion: sourceIsChat
-        ? arkmeChatTimelineDelta.getItemChangeVersion(conversationKey, preview.timelineItemKey ?? '')
+        ? arkmeChatTimelineDelta.getItemChangeVersion(conversationKey, initialState.item.timelineItemKey ?? '')
         : 0,
+      itemDeleted: sourceIsChat
+        ? arkmeChatTimelineDelta.isItemDeleted(conversationKey, initialState.item.timelineItemKey ?? '')
+        : false,
       chatUiRevision: sourceIsChat ? arkmeUi.getRecordRevision() + arkmeUi.getChatRevision() : 0,
       sourceProjectionRevision: !sourceIsChat ? arkmeUi.getRecordRevision() + arkmeUi.getSelfPrivacyRevision() : 0,
     })
@@ -9596,27 +9598,14 @@ export function ArkmeSurface({
       fetchDetail: fetchMessageSnapshotDetail,
       isActive: () => activeConversationRef.current,
       onDetail: detail => {
-        setSnapshot(current => {
-          if (current?.actionRef !== actionRef) return current
-          const { loadError: _loadError, redactPreview: _redactPreview, ...rest } = current
-          return { ...rest, detail, loading: false }
-        })
+        setSnapshot(current => applyArkmeMessageSnapshotDetail(current, actionRef, detail))
       },
       onError: caught => {
-        const redact = isNonRetryableSnapshotError(caught)
-        setSnapshot(current => {
-          if (current?.actionRef !== actionRef) return current
-          const { detail: _clearedDetail, ...rest } = current
-          return {
-            ...rest,
-            loading: false,
-            loadError: errorMessage(caught) || '请稍后重试',
-            ...(redact ? { redactPreview: true } : {}),
-          }
-        })
+        setSnapshot(current => applyArkmeMessageSnapshotError(current, actionRef, caught, errorMessage(caught) || '请稍后重试'))
       },
+      onTargetDeleted: closeMessageSnapshot,
     })
-  }, [chatDelta, closeMessageMenu, conversationKey, fetchMessageSnapshotDetail, source, sourceIsChat])
+  }, [chatDelta, closeMessageMenu, closeMessageSnapshot, conversationKey, fetchMessageSnapshotDetail, source, sourceIsChat])
   const snapshotActionRef = snapshot?.actionRef
   const snapshotHasUnresolvedBackground = snapshot?.detail === undefined
     ? undefined
@@ -9624,11 +9613,15 @@ export function ArkmeSurface({
   const snapshotItemChangeVersion = sourceIsChat && snapshot !== undefined
     ? arkmeChatTimelineDelta.getItemChangeVersion(conversationKey, snapshot.item.timelineItemKey ?? '')
     : 0
+  const snapshotItemDeleted = sourceIsChat && snapshot !== undefined
+    ? arkmeChatTimelineDelta.isItemDeleted(conversationKey, snapshot.item.timelineItemKey ?? '')
+    : false
   const snapshotLiveSignal = arkmeMessageSnapshotLiveSignal({
     sourceIsChat,
     item: snapshot?.item,
     chatDelta,
     itemChangeVersion: snapshotItemChangeVersion,
+    itemDeleted: snapshotItemDeleted,
     chatUiRevision: conversationArrangementRevision,
     sourceProjectionRevision,
   })
@@ -9642,33 +9635,24 @@ export function ArkmeSurface({
       fetchDetail: fetchMessageSnapshotDetail,
       isActive: () => activeConversationRef.current,
       onDetail: detail => {
-        setSnapshot(current => {
-          if (current === undefined || snapshotActionRef === undefined || current.actionRef !== snapshotActionRef) return current
-          const { loadError: _loadError, redactPreview: _redactPreview, ...rest } = current
-          return { ...rest, detail, loading: false }
-        })
+        if (snapshotActionRef === undefined) return
+        setSnapshot(current => applyArkmeMessageSnapshotDetail(current, snapshotActionRef, detail))
       },
       onError: caught => {
-        const redact = isNonRetryableSnapshotError(caught)
-        setSnapshot(current => {
-          if (current === undefined || snapshotActionRef === undefined || current.actionRef !== snapshotActionRef) return current
-          const { detail: _clearedDetail, ...rest } = current
-          return {
-            ...rest,
-            loading: false,
-            loadError: errorMessage(caught) || '请稍后重试',
-            ...(redact ? { redactPreview: true } : {}),
-          }
-        })
+        if (snapshotActionRef === undefined) return
+        setSnapshot(current => applyArkmeMessageSnapshotError(current, snapshotActionRef, caught, errorMessage(caught) || '请稍后重试'))
       },
+      onTargetDeleted: closeMessageSnapshot,
     })
   }, [
     activeConversation,
+    closeMessageSnapshot,
     fetchMessageSnapshotDetail,
     snapshotActionRef,
     snapshotHasUnresolvedBackground,
     snapshotLiveSignal.broadSignal,
     snapshotLiveSignal.observedTargetItemSig,
+    snapshotLiveSignal.targetDeleted,
     snapshotLiveSignal.targetSignal,
     source?.sourceRef,
   ])
@@ -12548,7 +12532,7 @@ export function ArkmeSurface({
             closeMessageSnapshot()
             arkmeUi.openDshSettings()
           }}
-          onRetry={() => { openMessageSnapshot(snapshot.item) }}
+          onRetry={() => { openMessageSnapshot(snapshot.item, { redacted: snapshot.redactPreview === true }) }}
           onClose={closeMessageSnapshot}
         />}
         {activeConversation && source !== undefined && memberMenu !== undefined && visibleMemberMenu !== undefined && <ArkmeMemberActionMenu

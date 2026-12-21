@@ -7900,7 +7900,7 @@ nextPublic = next
     if (options.locationOnly) return detail
     const backgroundValues = snapshotBackgroundValuesFromChatRaw(raw)
     const backgroundAssets = snapshotBackgroundMediaAssets(backgroundValues)
-    if (backgroundAssets.length === 0) return detail
+    if (backgroundAssets.length === 0 || this.runtime.config?.richMediaRenderEnabled === false) return detail
     const hasProgressiveSlots = detail.backgroundSoundUnresolved === true
       || backgroundAssets.some(asset => asset.progressive)
     const recordVersion = Math.trunc(numberValue(recordCore.version))

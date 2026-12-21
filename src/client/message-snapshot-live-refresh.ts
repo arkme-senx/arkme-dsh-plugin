@@ -8,11 +8,21 @@ import type { ArkmeChatTimelineSourceDeltaSnapshot } from './chat-directory-stor
 export const DEFAULT_MAX_SNAPSHOT_TARGET_REFRESHES = 20
 export const DEFAULT_MAX_SNAPSHOT_BROAD_REFRESHES = 5
 
+export interface ArkmeMessageSnapshotDialogState {
+  item: ArkmeTimelineItem
+  actionRef: string
+  detail?: ArkmeMessageSnapshotDetail
+  loading: boolean
+  loadError?: string
+  redactPreview?: boolean
+}
+
 export interface ArkmeMessageSnapshotLiveSignalInput {
   sourceIsChat: boolean
   item: Pick<ArkmeTimelineItem, 'itemUid' | 'timelineItemKey'> | undefined
   chatDelta: ArkmeChatTimelineSourceDeltaSnapshot
   itemChangeVersion: number
+  itemDeleted?: boolean
   chatUiRevision: number
   sourceProjectionRevision: number
 }
@@ -29,6 +39,12 @@ export interface ArkmeMessageSnapshotLiveSignal {
    * Disappearing from that rolling window when unrelated messages publish must never trigger a refresh.
    */
   observedTargetItemSig?: string
+  /**
+   * Independent authoritative target-deletion signal (self delete or group-owner withdrawal).
+   * Immediately cancels in-flight reads and invalidates/closes the snapshot regardless of background
+   * sound convergence or refresh budget.
+   */
+  targetDeleted?: boolean
   /** Broader conversation/account fallback signal (full invalidation / sync reset / UI revisions). */
   broadSignal: string
 }
@@ -55,12 +71,14 @@ export function arkmeMessageSnapshotLiveSignal(input: ArkmeMessageSnapshotLiveSi
   const observedTargetItemSig = matchedItem === undefined
     ? undefined
     : `${String(matchedItem.status)}:${String(matchedItem.textContent.length)}:${matchedItem.messageActionRef ?? ''}`
-  const targetRemoved = targetKey !== '' && input.chatDelta.removedItemKeys.includes(targetKey)
+  const targetDeleted = input.itemDeleted === true
+    || (targetKey !== '' && input.chatDelta.removedItemKeys.includes(targetKey))
   const fullInvalidation = input.chatDelta.fullInvalidationRevision ?? 0
   const syncReset = input.chatDelta.syncReset?.access ?? ''
   return {
-    targetSignal: `chat-target:${syncSig}|${String(input.itemChangeVersion)}|${targetRemoved ? 'deleted' : ''}`,
+    targetSignal: `chat-target:${syncSig}|${String(input.itemChangeVersion)}`,
     ...(observedTargetItemSig === undefined ? {} : { observedTargetItemSig }),
+    ...(targetDeleted ? { targetDeleted: true } : {}),
     broadSignal: `chat-broad:${String(fullInvalidation)}|${syncReset}|${String(input.chatUiRevision)}`,
   }
 }
@@ -77,7 +95,7 @@ export function arkmeSnapshotHasUnresolvedBackground(
 /**
  * Classifies deterministic non-retryable snapshot errors (access denied, privacy lock, deleted/not found,
  * account changed, or record/chat business rejections) so silent refresh immediately clears stale detail
- * via `onError` instead of keeping stale text/location/audio visible.
+ * and redacts cached preview text via `onError`.
  */
 export function isNonRetryableSnapshotError(error: unknown): boolean {
   if (error === null || typeof error !== 'object') return false
@@ -105,6 +123,56 @@ export function isNonRetryableSnapshotError(error: unknown): boolean {
   return status === 401 || status === 403 || status === 404
 }
 
+/** Strips cached text/title/context/location while retaining only identity/action refs needed to retry or reconcile. */
+export function redactArkmeSnapshotItem(item: ArkmeTimelineItem): ArkmeTimelineItem {
+  const { captureContext: _capture, locationCapture: _location, ...rest } = item
+  return {
+    ...rest,
+    title: '',
+    textContent: '',
+  }
+}
+
+export function beginArkmeMessageSnapshotLoad(
+  item: ArkmeTimelineItem,
+  actionRef: string,
+  redacted = false,
+): ArkmeMessageSnapshotDialogState {
+  if (redacted) {
+    return { item: redactArkmeSnapshotItem(item), actionRef, loading: true, redactPreview: true }
+  }
+  const { captureContext: _capture, locationCapture: _location, ...preview } = item
+  return { item: preview, actionRef, loading: true }
+}
+
+export function applyArkmeMessageSnapshotDetail(
+  current: ArkmeMessageSnapshotDialogState | undefined,
+  actionRef: string,
+  detail: ArkmeMessageSnapshotDetail,
+): ArkmeMessageSnapshotDialogState | undefined {
+  if (current === undefined || current.actionRef !== actionRef) return current
+  const { loadError: _loadError, redactPreview: _redactPreview, ...rest } = current
+  return { ...rest, detail, loading: false }
+}
+
+export function applyArkmeMessageSnapshotError(
+  current: ArkmeMessageSnapshotDialogState | undefined,
+  actionRef: string,
+  caught: unknown,
+  message: string,
+): ArkmeMessageSnapshotDialogState | undefined {
+  if (current === undefined || current.actionRef !== actionRef) return current
+  const redact = current.redactPreview === true || isNonRetryableSnapshotError(caught)
+  const { detail: _clearedDetail, ...rest } = current
+  return {
+    ...rest,
+    item: redact ? redactArkmeSnapshotItem(rest.item) : rest.item,
+    loading: false,
+    loadError: message,
+    ...(redact ? { redactPreview: true } : {}),
+  }
+}
+
 export type ArkmeSnapshotDetailFetcher = (
   sourceRef: string,
   actionRef: string,
@@ -119,6 +187,7 @@ export interface ArkmeMessageSnapshotOpenParams {
   isActive: () => boolean
   onDetail: (detail: ArkmeMessageSnapshotDetail) => void
   onError: (error: unknown) => void
+  onTargetDeleted: () => void
 }
 
 export interface ArkmeMessageSnapshotObserveParams {
@@ -131,6 +200,7 @@ export interface ArkmeMessageSnapshotObserveParams {
   isActive: () => boolean
   onDetail: (detail: ArkmeMessageSnapshotDetail) => void
   onError: (error: unknown) => void
+  onTargetDeleted: () => void
 }
 
 type RefreshChannel = 'target' | 'broad'
@@ -143,11 +213,13 @@ interface RefreshControllerOptions {
 /**
  * Single-owner, purely event-driven live-refresh coordinator for the message snapshot dialog.
  * - Strictly monotonic generations discard stale responses across reopen/close/switch.
+ * - Treats authoritative target deletion (`targetDeleted`) as an immediate cancellation/invalidation
+ *   signal regardless of in-flight reads, background sound convergence, or refresh budget.
  * - Separates target-message refresh budget from broad account/window refresh budget so
  *   unrelated invalidations never starve target updates.
  * - Zero polling timers: commits authoritative responses directly; on silent refresh error,
- *   non-retryable rejections close and invoke `onError` (clearing stale detail/player), while
- *   retryable transient failures keep the current view and wait for the next push event.
+ *   non-retryable rejections close and invoke `onError`, while retryable transient failures
+ *   keep the current view and wait for the next push event.
  */
 export class ArkmeMessageSnapshotRefreshController {
   private readonly maxTargetRefreshes: number
@@ -175,6 +247,7 @@ export class ArkmeMessageSnapshotRefreshController {
     isActive: () => boolean
     onDetail: (detail: ArkmeMessageSnapshotDetail) => void
     onError: (error: unknown) => void
+    onTargetDeleted: () => void
   } | undefined
 
   constructor(options: RefreshControllerOptions = {}) {
@@ -184,6 +257,10 @@ export class ArkmeMessageSnapshotRefreshController {
 
   open(params: ArkmeMessageSnapshotOpenParams): void {
     this.close()
+    if (params.liveSignal.targetDeleted === true) {
+      if (params.isActive()) params.onTargetDeleted()
+      return
+    }
     const generation = this.generation
     const controller = new AbortController()
     this.activeTarget = { sourceRef: params.sourceRef, actionRef: params.actionRef }
@@ -205,6 +282,7 @@ export class ArkmeMessageSnapshotRefreshController {
       isActive: params.isActive,
       onDetail: params.onDetail,
       onError: params.onError,
+      onTargetDeleted: params.onTargetDeleted,
     }
 
     void params.fetchDetail(params.sourceRef, params.actionRef, controller.signal).then(detail => {
@@ -232,6 +310,12 @@ export class ArkmeMessageSnapshotRefreshController {
       || this.activeTarget.actionRef !== params.actionRef) {
       return
     }
+    if (params.liveSignal.targetDeleted === true) {
+      const stillActive = params.isActive()
+      this.close()
+      if (stillActive) params.onTargetDeleted()
+      return
+    }
     if (params.liveSignal.observedTargetItemSig !== undefined) {
       if (this.lastObservedTargetItemSig !== undefined
         && this.lastObservedTargetItemSig !== params.liveSignal.observedTargetItemSig) {
@@ -246,6 +330,7 @@ export class ArkmeMessageSnapshotRefreshController {
       isActive: params.isActive,
       onDetail: params.onDetail,
       onError: params.onError,
+      onTargetDeleted: params.onTargetDeleted,
     }
     if (params.hasUnresolvedBackground !== undefined) {
       this.hasUnresolvedBackground = params.hasUnresolvedBackground

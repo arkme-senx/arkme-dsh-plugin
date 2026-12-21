@@ -2,8 +2,11 @@ import { describe, expect, it, vi } from 'vitest'
 import { ArkmeChatTimelineDeltaStore } from '../../src/client/chat-directory-store.js'
 import {
   ArkmeMessageSnapshotRefreshController,
+  applyArkmeMessageSnapshotDetail,
+  applyArkmeMessageSnapshotError,
   arkmeMessageSnapshotLiveSignal,
   arkmeSnapshotHasUnresolvedBackground,
+  beginArkmeMessageSnapshotLoad,
   isNonRetryableSnapshotError,
   type ArkmeMessageSnapshotLiveSignal,
 } from '../../src/client/message-snapshot-live-refresh.js'
@@ -16,7 +19,7 @@ const TARGET_ITEM: ArkmeTimelineItem = {
   senderName: '我',
   isMe: true,
   sendAtMillis: 1_786_000_000_000,
-  title: '',
+  title: '敏感标题',
   textContent: '带背景音的消息',
   status: 1,
   messageActionRef: 'action-target',
@@ -31,11 +34,17 @@ function makeDetail(backgroundSound: ArkmeMessageSnapshotDetail['backgroundSound
   }
 }
 
-function sig(targetSignal: string, broadSignal = 'chat-broad:0||0', observedTargetItemSig?: string): ArkmeMessageSnapshotLiveSignal {
+function sig(
+  targetSignal: string,
+  broadSignal = 'chat-broad:0||0',
+  observedTargetItemSig?: string,
+  targetDeleted?: boolean,
+): ArkmeMessageSnapshotLiveSignal {
   return {
     targetSignal,
     broadSignal,
     ...(observedTargetItemSig === undefined ? {} : { observedTargetItemSig }),
+    ...(targetDeleted === true ? { targetDeleted: true } : {}),
   }
 }
 
@@ -55,6 +64,7 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
       item: TARGET_ITEM,
       chatDelta: store.getSnapshotForSource(SOURCE_KEY),
       itemChangeVersion: store.getItemChangeVersion(SOURCE_KEY, TARGET_ITEM.timelineItemKey!),
+      itemDeleted: store.isItemDeleted(SOURCE_KEY, TARGET_ITEM.timelineItemKey!),
       chatUiRevision,
       sourceProjectionRevision,
     })
@@ -66,6 +76,7 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
     }])
     const withTargetInWindow = signalOf()
     expect(withTargetInWindow.observedTargetItemSig).toBeDefined()
+    expect(withTargetInWindow.targetDeleted).toBeUndefined()
 
     // Trigger whole-conversation invalidation, then immediately publish unrelated message.
     store.invalidateWindows([SOURCE_KEY])
@@ -81,6 +92,7 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
     expect(afterUnrelatedPublish.broadSignal).toBe(afterInvalidation.broadSignal)
     expect(afterUnrelatedPublish.targetSignal).toBe(afterInvalidation.targetSignal)
     expect(afterUnrelatedPublish.observedTargetItemSig).toBeUndefined()
+    expect(afterUnrelatedPublish.targetDeleted).toBeUndefined()
 
     // Unrelated timeline-changed and P2.2 sync projection must NOT alter either signal.
     store.applyTimelineChange({
@@ -122,8 +134,9 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
     const afterExtended = signalOf()
     expect(afterExtended.targetSignal).not.toBe(afterSync.targetSignal)
 
-    // timeline-changed(deleted) resets itemChangeVersion to 0.
+    // timeline-changed(deleted) resets itemChangeVersion to 0 and marks independent targetDeleted=true.
     expect(store.getItemChangeVersion(SOURCE_KEY, 'rel-target')).toBe(3)
+    expect(store.isItemDeleted(SOURCE_KEY, 'rel-target')).toBe(false)
     store.applyTimelineChange({
       sourceKey: SOURCE_KEY,
       timelineItemKey: 'rel-target',
@@ -133,14 +146,17 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
       throughSequence: 12,
     })
     expect(store.getItemChangeVersion(SOURCE_KEY, 'rel-target')).toBe(0)
+    expect(store.isItemDeleted(SOURCE_KEY, 'rel-target')).toBe(true)
+    expect(signalOf().targetDeleted).toBe(true)
 
     // Non-chat personal record source tracks sourceProjectionRevision via targetSignal (full target budget).
     expect(signalOf(0, 1, false).targetSignal).not.toBe(signalOf(0, 2, false).targetSignal)
   })
 
-  it('does not trigger a refresh when target disappears from rolling chatDelta.items due to an unrelated publish', async () => {
+  it('does not trigger a refresh or close when target disappears from rolling chatDelta.items due to an unrelated publish', async () => {
     const controller = new ArkmeMessageSnapshotRefreshController()
     const fetchDetail = vi.fn().mockResolvedValue(makeDetail('uploading'))
+    const onTargetDeleted = vi.fn()
     controller.open({
       sourceRef: 'src-1',
       actionRef: 'action-target',
@@ -149,12 +165,13 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
       isActive: () => true,
       onDetail: vi.fn(),
       onError: vi.fn(),
+      onTargetDeleted,
     })
     await Promise.resolve()
     await Promise.resolve()
     expect(fetchDetail).toHaveBeenCalledTimes(1)
 
-    // Target leaves rolling chatDelta.items window when another message publishes: 0 extra fetches.
+    // Target leaves rolling chatDelta.items window when another message publishes: 0 extra fetches and NOT deleted.
     controller.observe({
       active: true,
       sourceRef: 'src-1',
@@ -165,9 +182,11 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
       isActive: () => true,
       onDetail: vi.fn(),
       onError: vi.fn(),
+      onTargetDeleted,
     })
     await Promise.resolve()
     expect(fetchDetail).toHaveBeenCalledTimes(1)
+    expect(onTargetDeleted).not.toHaveBeenCalled()
   })
 
   it('isolates broad account/focus refresh budget from target-message budget so broad churn never starves the real completion event', async () => {
@@ -190,6 +209,7 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
       isActive: () => true,
       onDetail: detail => { received.push(detail) },
       onError: vi.fn(),
+      onTargetDeleted: vi.fn(),
     })
     await Promise.resolve()
     await Promise.resolve()
@@ -206,6 +226,7 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
         isActive: () => true,
         onDetail: detail => { received.push(detail) },
         onError: vi.fn(),
+        onTargetDeleted: vi.fn(),
       })
       await Promise.resolve()
       await Promise.resolve()
@@ -223,6 +244,7 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
       isActive: () => true,
       onDetail: detail => { received.push(detail) },
       onError: vi.fn(),
+      onTargetDeleted: vi.fn(),
     })
     await Promise.resolve()
     await Promise.resolve()
@@ -255,6 +277,7 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
       isActive: () => true,
       onDetail: detail => { received.push(detail) },
       onError: vi.fn(),
+      onTargetDeleted: vi.fn(),
     })
     await Promise.resolve()
     await Promise.resolve()
@@ -270,6 +293,7 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
         isActive: () => true,
         onDetail: detail => { received.push(detail) },
         onError: vi.fn(),
+        onTargetDeleted: vi.fn(),
       })
       await Promise.resolve()
       await Promise.resolve()
@@ -304,6 +328,7 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
       isActive: () => true,
       onDetail: detail => { received.push(detail) },
       onError: vi.fn(),
+      onTargetDeleted: vi.fn(),
     })
     await Promise.resolve()
     await Promise.resolve()
@@ -319,6 +344,7 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
       isActive: () => true,
       onDetail: detail => { received.push(detail) },
       onError: vi.fn(),
+      onTargetDeleted: vi.fn(),
     })
     await Promise.resolve()
     await Promise.resolve()
@@ -336,6 +362,7 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
       isActive: () => true,
       onDetail: detail => { received.push(detail) },
       onError: vi.fn(),
+      onTargetDeleted: vi.fn(),
     })
     await Promise.resolve()
     expect(fetchDetail).toHaveBeenCalledTimes(2)
@@ -356,6 +383,7 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
     const received: ArkmeMessageSnapshotDetail[] = []
     const onDetail = (detail: ArkmeMessageSnapshotDetail) => { received.push(detail) }
     const onError = vi.fn()
+    const onTargetDeleted = vi.fn()
 
     controller.open({
       sourceRef: 'src-1',
@@ -365,6 +393,7 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
       isActive: () => true,
       onDetail,
       onError,
+      onTargetDeleted,
     })
 
     // Signal s1 arrives BEFORE open resolves.
@@ -378,6 +407,7 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
       isActive: () => true,
       onDetail,
       onError,
+      onTargetDeleted,
     })
     openReq.resolve(makeDetail('uploading'))
     await Promise.resolve()
@@ -395,6 +425,7 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
       isActive: () => true,
       onDetail,
       onError,
+      onTargetDeleted,
     })
     controller.observe({
       active: true,
@@ -406,6 +437,7 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
       isActive: () => true,
       onDetail,
       onError,
+      onTargetDeleted,
     })
     expect(signals[1]!.aborted).toBe(false)
     expect(fetchDetail).toHaveBeenCalledTimes(2)
@@ -426,6 +458,7 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
       isActive: () => true,
       onDetail,
       onError,
+      onTargetDeleted,
     })
     expect(signals[2]!.aborted).toBe(true)
     silent2.resolve(makeDetail('available'))
@@ -460,6 +493,7 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
         .mockRejectedValueOnce({ body: { code: 'arkme-code-40001', message: 'record revision query target is protected', retryable: true } })
       const onDetail = vi.fn()
       const onError = vi.fn()
+      const onTargetDeleted = vi.fn()
 
       controller.open({
         sourceRef: 'src-1',
@@ -469,6 +503,7 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
         isActive: () => true,
         onDetail,
         onError,
+        onTargetDeleted,
       })
       await Promise.resolve()
       await Promise.resolve()
@@ -485,6 +520,7 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
         isActive: () => true,
         onDetail,
         onError,
+        onTargetDeleted,
       })
       await Promise.resolve()
       await Promise.resolve()
@@ -503,6 +539,7 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
         isActive: () => true,
         onDetail,
         onError,
+        onTargetDeleted,
       })
       await Promise.resolve()
       await Promise.resolve()
@@ -520,6 +557,7 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
         isActive: () => true,
         onDetail,
         onError,
+        onTargetDeleted,
       })
       await Promise.resolve()
       await Promise.resolve()
@@ -538,6 +576,7 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
         isActive: () => true,
         onDetail,
         onError,
+        onTargetDeleted,
       })
       await Promise.resolve()
       expect(fetchDetail).toHaveBeenCalledTimes(4)
@@ -552,6 +591,7 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
         isActive: () => true,
         onDetail,
         onError,
+        onTargetDeleted,
       })
       await Promise.resolve()
       await Promise.resolve()
@@ -562,7 +602,8 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
     }
   })
 
-  it('invalidates a cold-opened uploading snapshot on the first terminal deleted event even when local itemChangeVersion was 0 (R1-004)', async () => {
+  it('immediately aborts in-flight open or silent refresh and invokes onTargetDeleted on authoritative terminal deletion regardless of convergence or budget (R2-002/R2-003)', async () => {
+    // 1. In-flight silent refresh (final segment settled before withdrawal) MUST NOT overwrite deletion.
     const store = new ArkmeChatTimelineDeltaStore()
     store.activateAccount('prod:42')
     const signalOf = () => arkmeMessageSnapshotLiveSignal({
@@ -570,57 +611,228 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
       item: TARGET_ITEM,
       chatDelta: store.getSnapshotForSource(SOURCE_KEY),
       itemChangeVersion: store.getItemChangeVersion(SOURCE_KEY, TARGET_ITEM.timelineItemKey!),
+      itemDeleted: store.isItemDeleted(SOURCE_KEY, TARGET_ITEM.timelineItemKey!),
       chatUiRevision: 0,
       sourceProjectionRevision: 0,
     })
 
-    const controller = new ArkmeMessageSnapshotRefreshController()
-    const fetchDetail = vi.fn()
-      .mockResolvedValueOnce(makeDetail('uploading'))
-      .mockRejectedValueOnce({ body: { code: 'arkme-code-2001', message: '资源不存在', retryable: false } })
+    const controller = new ArkmeMessageSnapshotRefreshController({ maxTargetRefreshes: 1 })
+    const silentFinal = deferred<ArkmeMessageSnapshotDetail>()
+    const signals: AbortSignal[] = []
+    const fetchDetail = vi.fn((_src: string, _act: string, signal: AbortSignal) => {
+      signals.push(signal)
+      if (signals.length === 1) {
+        return Promise.resolve(makeDetail('available', {
+          backgroundSoundUnresolved: true,
+          backgroundSoundPlayback: { mediaRefs: ['seg-a'], amplitudes: [0.5] },
+        }))
+      }
+      return silentFinal.promise
+    })
     const onDetail = vi.fn()
     const onError = vi.fn()
+    const onTargetDeleted = vi.fn()
 
-    const initialSig = signalOf()
     controller.open({
       sourceRef: 'src-1',
       actionRef: 'action-target',
-      liveSignal: initialSig,
+      liveSignal: signalOf(),
       fetchDetail,
       isActive: () => true,
       onDetail,
       onError,
+      onTargetDeleted,
     })
     await Promise.resolve()
     await Promise.resolve()
-    expect(fetchDetail).toHaveBeenCalledTimes(1)
+    expect(onDetail).toHaveBeenCalledTimes(1)
 
-    // First terminal deleted event arrives with no prior change cursor -> targetSignal MUST advance and trigger revocation.
+    // Exhaust the sole target refresh budget with an in-flight final-segment silent refresh.
     store.applyTimelineChange({
       sourceKey: SOURCE_KEY,
       timelineItemKey: TARGET_ITEM.timelineItemKey!,
-      changeKind: 'deleted',
-      changeVersion: 1,
-      relationTerminal: true,
+      changeKind: 'extended',
+      changeVersion: 2,
+      relationTerminal: false,
       throughSequence: 12,
     })
-    const deletedSig = signalOf()
-    expect(deletedSig.targetSignal).not.toBe(initialSig.targetSignal)
-
     controller.observe({
       active: true,
       sourceRef: 'src-1',
       actionRef: 'action-target',
-      liveSignal: deletedSig,
+      liveSignal: signalOf(),
       hasUnresolvedBackground: true,
       fetchDetail,
       isActive: () => true,
       onDetail,
       onError,
+      onTargetDeleted,
+    })
+    expect(fetchDetail).toHaveBeenCalledTimes(2)
+    expect(signals[1]!.aborted).toBe(false)
+
+    // Authoritative terminal deletion arrives WHILE silentFinal is still in flight (and budget is exhausted!).
+    store.applyTimelineChange({
+      sourceKey: SOURCE_KEY,
+      timelineItemKey: TARGET_ITEM.timelineItemKey!,
+      changeKind: 'deleted',
+      changeVersion: 3,
+      relationTerminal: true,
+      throughSequence: 12,
+    })
+    controller.observe({
+      active: true,
+      sourceRef: 'src-1',
+      actionRef: 'action-target',
+      liveSignal: signalOf(),
+      hasUnresolvedBackground: true,
+      fetchDetail,
+      isActive: () => true,
+      onDetail,
+      onError,
+      onTargetDeleted,
+    })
+    expect(signals[1]!.aborted).toBe(true)
+    expect(onTargetDeleted).toHaveBeenCalledTimes(1)
+
+    // Late pre-deletion settled response resolves -> MUST be discarded!
+    silentFinal.resolve(makeDetail('available', {
+      backgroundSoundPlayback: { mediaRefs: ['seg-a', 'seg-b'], amplitudes: [0.5, 0.8] },
+    }))
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(onDetail).toHaveBeenCalledTimes(1)
+
+    // 2. Initial open() in-flight variant: terminal deletion aborts open and discards late response.
+    const openDeferred = deferred<ArkmeMessageSnapshotDetail>()
+    const openSignals: AbortSignal[] = []
+    const fetchOpen = vi.fn((_src: string, _act: string, signal: AbortSignal) => {
+      openSignals.push(signal)
+      return openDeferred.promise
+    })
+    const onOpenDetail = vi.fn()
+    const onOpenDeleted = vi.fn()
+    controller.open({
+      sourceRef: 'src-1',
+      actionRef: 'action-open-del',
+      liveSignal: sig('chat-target:|0'),
+      fetchDetail: fetchOpen,
+      isActive: () => true,
+      onDetail: onOpenDetail,
+      onError: vi.fn(),
+      onTargetDeleted: onOpenDeleted,
+    })
+    controller.observe({
+      active: true,
+      sourceRef: 'src-1',
+      actionRef: 'action-open-del',
+      liveSignal: sig('chat-target:|0', 'chat-broad:0||0', undefined, true),
+      hasUnresolvedBackground: undefined,
+      fetchDetail: fetchOpen,
+      isActive: () => true,
+      onDetail: onOpenDetail,
+      onError: vi.fn(),
+      onTargetDeleted: onOpenDeleted,
+    })
+    expect(openSignals[0]!.aborted).toBe(true)
+    expect(onOpenDeleted).toHaveBeenCalledTimes(1)
+    openDeferred.resolve(makeDetail('available'))
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(onOpenDetail).not.toHaveBeenCalled()
+
+    // 3. Already-settled snapshot (`hasUnresolvedBackground === false`) also closes immediately on targetDeleted.
+    const onSettledDeleted = vi.fn()
+    controller.open({
+      sourceRef: 'src-1',
+      actionRef: 'action-settled-del',
+      liveSignal: sig('chat-target:|0'),
+      fetchDetail: vi.fn().mockResolvedValue(makeDetail('available')),
+      isActive: () => true,
+      onDetail: vi.fn(),
+      onError: vi.fn(),
+      onTargetDeleted: onSettledDeleted,
     })
     await Promise.resolve()
     await Promise.resolve()
-    expect(fetchDetail).toHaveBeenCalledTimes(2)
-    expect(onError).toHaveBeenCalledTimes(1)
+    controller.observe({
+      active: true,
+      sourceRef: 'src-1',
+      actionRef: 'action-settled-del',
+      liveSignal: sig('chat-target:|0', 'chat-broad:0||0', undefined, true),
+      hasUnresolvedBackground: false,
+      fetchDetail: vi.fn(),
+      isActive: () => true,
+      onDetail: vi.fn(),
+      onError: vi.fn(),
+      onTargetDeleted: onSettledDeleted,
+    })
+    expect(onSettledDeleted).toHaveBeenCalledTimes(1)
+  })
+
+  it('scrubs cached preview text/title on revocation and keeps snapshot redacted across retry loading and transient 502 until re-authorized (R2-001)', () => {
+    // 1. Initial open -> 403 privacy lock -> retry (loading) -> transient 502 -> retry -> authorized detail.
+    let state = beginArkmeMessageSnapshotLoad(TARGET_ITEM, 'action-target', false)
+    expect(state.redactPreview).toBeUndefined()
+    expect(state.item.textContent).toBe('带背景音的消息')
+
+    state = applyArkmeMessageSnapshotError(
+      state,
+      'action-target',
+      { body: { code: 'record-privacy-locked', retryable: false } },
+      '隐私锁快记不能在 Arkme 插件中查看',
+    )!
+    expect(state.redactPreview).toBe(true)
+    expect(state.detail).toBeUndefined()
+    expect(state.item.textContent).toBe('')
+    expect(state.item.title).toBe('')
+    expect(state.item.messageActionRef).toBe('action-target')
+
+    // User clicks Retry while revoked: loading state MUST stay redacted with empty preview text/title.
+    state = beginArkmeMessageSnapshotLoad(state.item, 'action-target', state.redactPreview === true)
+    expect(state.loading).toBe(true)
+    expect(state.redactPreview).toBe(true)
+    expect(state.item.textContent).toBe('')
+    expect(state.item.title).toBe('')
+
+    // Retry hits transient 502 (retryable: true): MUST remain redacted with empty preview text/title.
+    state = applyArkmeMessageSnapshotError(
+      state,
+      'action-target',
+      { body: { code: 'arkme-http-error', retryable: true } },
+      'Arkme 服务返回 HTTP 502',
+    )!
+    expect(state.redactPreview).toBe(true)
+    expect(state.detail).toBeUndefined()
+    expect(state.item.textContent).toBe('')
+    expect(state.item.title).toBe('')
+
+    // Record is unlocked and retry succeeds: clears redactPreview and presents only authorized server detail.
+    const authorized = makeDetail('available', { textContent: '解锁后的权威正文' })
+    state = applyArkmeMessageSnapshotDetail(state, 'action-target', authorized)!
+    expect(state.redactPreview).toBeUndefined()
+    expect(state.loadError).toBeUndefined()
+    expect(state.detail).toEqual(authorized)
+    expect(state.item.textContent).toBe('')
+
+    // 2. Silent refresh revocation from an already-loaded playing snapshot scrubs detail + item equally.
+    let playingState = applyArkmeMessageSnapshotDetail(
+      beginArkmeMessageSnapshotLoad(TARGET_ITEM, 'action-target', false),
+      'action-target',
+      makeDetail('available', {
+        backgroundSoundUnresolved: true,
+        backgroundSoundPlayback: { mediaRefs: ['seg-a'], amplitudes: [0.5] },
+      }),
+    )!
+    playingState = applyArkmeMessageSnapshotError(
+      playingState,
+      'action-target',
+      { body: { code: 'record-unavailable', retryable: false } },
+      '当前快记不可访问',
+    )!
+    expect(playingState.redactPreview).toBe(true)
+    expect(playingState.detail).toBeUndefined()
+    expect(playingState.item.textContent).toBe('')
+    expect(playingState.item.title).toBe('')
   })
 })

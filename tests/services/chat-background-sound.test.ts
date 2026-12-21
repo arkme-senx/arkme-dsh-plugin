@@ -714,6 +714,24 @@ describe('ChatService background-sound payload owner', () => {
       code: 'arkme-code-2001',
       retryable: false,
     })
+
+    // 10. When richMediaRenderEnabled is explicitly false, progressive snapshots still resolve text/metadata cleanly without throwing.
+    stage = 'settled-v2'
+    const disabledMediaRuntime = new ServiceRuntime({ ...testRuntimeConfig, richMediaRenderEnabled: false }, sessions, {} as StateStore, fetchImpl)
+    const disabledMedia = new MediaService(disabledMediaRuntime, new ProfileService(disabledMediaRuntime), {} as never, {} as never)
+    const disabledMediaChat = new ChatService(
+      disabledMediaRuntime, source as never, {} as never, disabledMedia, {} as never,
+      {} as never, {} as never, {} as never,
+      { scheduleChatSessionProjection() {} } as never,
+    )
+    vi.spyOn(disabledMediaChat as never, 'openMessageActionRef' as never).mockImplementation(async (actionRef: unknown) => ({
+      recordUid: String(actionRef), senderUserId: 42, recordOwnerUserId: 42, sourceKind: 'chat_relation',
+      chatSessionUid: 'chat-1', relationUid: `rel-${String(actionRef)}`, sourceSequence: 9, sendAtMillis: 1_786_000_000_000, textContent: '测试', title: '',
+    }))
+    const noRichDetail = await disabledMediaChat.messageSnapshotDetail('chat-ref', 'rec-no-rich')
+    expect(noRichDetail.textContent).toBe('多段上传')
+    expect(noRichDetail.backgroundSound).toBe('available')
+    expect(noRichDetail.backgroundSoundPlayback).toBeUndefined()
   })
 })
 
