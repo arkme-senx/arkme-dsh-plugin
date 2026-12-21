@@ -1852,10 +1852,12 @@ export class MediaService {
     recordUids: string[],
     session: ArkmeSessionCredentials,
     signal?: AbortSignal,
+    options: { cacheKeySuffix?: string; bypassCache?: boolean } = {},
   ): Promise<Map<string, unknown[]>> {
     const expectedRecordUids = [...new Set(recordUids.map(value => value.trim()).filter(value => value !== ''))]
     const displayItemsByRecordUid = new Map<string, unknown[]>()
     if (expectedRecordUids.length === 0) return displayItemsByRecordUid
+    const suffix = options.cacheKeySuffix?.trim() ? `:${options.cacheKeySuffix.trim()}` : ''
     const data = await this.runtime.authenticatedPost<Record<string, unknown>>(
       '/api/v1/records/media/batch-list',
       { record_uids: expectedRecordUids },
@@ -1864,8 +1866,9 @@ export class MediaService {
       {
         lane: 'interactive-read',
         scope: 'record-media-page',
-        key: expectedRecordUids.join(','),
-        cacheMs: 1_000,
+        // Always namespace by route (and optional record version) because ServiceRuntime scopes by account.
+        key: `record-media-batch:${expectedRecordUids.join(',')}${suffix}`,
+        ...(options.bypassCache === true ? {} : { cacheMs: 1_000 }),
       },
     )
     // The deployed Record owner names the per-record projection array `items`.
@@ -1908,6 +1911,7 @@ export class MediaService {
   async issueSearchAudioMedia(
     requests: Array<{ recordUid: string; fileAssetUid: string }>,
     signal?: AbortSignal,
+    options: { cacheKeySuffix?: string; bypassCache?: boolean } = {},
   ): Promise<Map<string, ArkmeIssuedAudioMedia>> {
     const normalized = [...new Map(requests.map(request => {
       const recordUid = request.recordUid.trim()
@@ -1921,6 +1925,7 @@ export class MediaService {
       normalized.map(request => request.recordUid),
       session,
       signal,
+      options,
     )
     for (const request of normalized) {
       const rawItem = (displayItemsByRecordUid.get(request.recordUid) ?? []).find(raw => {
@@ -1940,12 +1945,16 @@ export class MediaService {
     recordUid: string,
     creationAttachmentUids: readonly string[],
     signal?: AbortSignal,
+    options: { recordVersion?: number } = {},
   ): Promise<Map<string, { fileAssetUid: string; media: ArkmeIssuedAudioMedia }>> {
     const trimmedRecordUid = recordUid.trim()
     const orderedUids = [...new Set(creationAttachmentUids.map(value => value.trim()).filter(value => value !== ''))].slice(0, 20)
     const recovered = new Map<string, { fileAssetUid: string; media: ArkmeIssuedAudioMedia }>()
     if (trimmedRecordUid === '' || orderedUids.length === 0 || this.runtime.config.richMediaRenderEnabled === false) return recovered
     const session = await this.runtime.requireSession()
+    const versionSuffix = options.recordVersion !== undefined && Number.isSafeInteger(options.recordVersion) && options.recordVersion > 0
+      ? `:v${String(options.recordVersion)}`
+      : ''
     const data = await this.runtime.authenticatedPost<Record<string, unknown>>(
       '/api/v1/records/media/list',
       { record_uid: trimmedRecordUid },
@@ -1954,7 +1963,8 @@ export class MediaService {
       {
         lane: 'interactive-read',
         scope: 'record-media-creation-bg',
-        key: trimmedRecordUid,
+        // Distinct route-prefixed key prevents RequestCoordinator from coalescing with `/media/batch-list`.
+        key: `record-media-list:${trimmedRecordUid}${versionSuffix}`,
       },
     )
     const responseRecordUid = stringValue(data.record_uid ?? data.recordUid).trim()

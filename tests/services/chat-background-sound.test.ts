@@ -1,7 +1,20 @@
 import { describe, expect, it, vi } from 'vitest'
+import type { ArkmeSessionStore } from '../../src/keychain-store.js'
 import {
   ChatService, arkmeReconcileCreationBackgroundPayload, arkmeRichContentPayload, arkmeSnapshotBackgroundSoundState,
 } from '../../src/services/chat-service.js'
+import { MediaService } from '../../src/services/media-service.js'
+import { ProfileService } from '../../src/services/profile-service.js'
+import { ServiceRuntime, type ArkmeServiceConfig, type StateStore } from '../../src/services/service.js'
+
+const testRuntimeConfig: ArkmeServiceConfig = {
+  environment: 'test', authBaseUrl: 'https://auth.test', subjectBaseUrl: 'https://subject.test',
+  recordBaseUrl: 'https://record.test', chatBaseUrl: 'https://chat.test', botBaseUrl: 'https://bot.test',
+  imBaseUrl: 'https://im.test', webrtcBaseUrl: 'https://webrtc.test', worldBaseUrl: 'https://world.test',
+  relationBaseUrl: 'https://relation.test', intelligentBaseUrl: 'https://intelligent.test',
+  routePath: '/arkme-self/api', audioBaseUrl: 'https://audio.test', requestTimeoutMs: 5_000,
+  maxTextLength: 20_000, geetestCaptchaId: 'captcha-test-id-1234567890', interwovenMomentsEnabled: true,
+}
 
 const normalAudio = {
   fileAssetUid: 'asset-normal-audio',
@@ -390,7 +403,11 @@ describe('ChatService background-sound payload owner', () => {
     expect(partialDetail.backgroundSoundFailureCode).toBeUndefined()
     expect(partialDetail.backgroundSoundUnresolved).toBe(true)
     expect(partialDetail.backgroundSoundPlayback?.mediaRefs).toEqual(['media-ref-srv-ready-1'])
-    expect(issueSearchAudioMedia).toHaveBeenCalledWith([{ recordUid: 'rec-partial', fileAssetUid: 'srv-ready-1' }], undefined)
+    expect(issueSearchAudioMedia).toHaveBeenCalledWith(
+      [{ recordUid: 'rec-partial', fileAssetUid: 'srv-ready-1' }],
+      undefined,
+      { cacheKeySuffix: 'v1', bypassCache: true },
+    )
 
     // 3. Mixed edited creation record: B (sort_order=0) needs creation_attachment_uid recovery,
     //    A (sort_order=1) resolves directly via latest payload, C is later-added same-size audio (must be excluded),
@@ -468,8 +485,186 @@ describe('ChatService background-sound payload owner', () => {
       'media-ref-recovered-pa-b-lost',
       'media-ref-srv-a',
     ])
-    expect(issueSearchAudioMedia).toHaveBeenCalledWith([{ recordUid: 'rec-mixed-edit', fileAssetUid: 'srv-a' }], undefined)
-    expect(issueCreationBackgroundAudioMedia).toHaveBeenCalledWith('rec-mixed-edit', ['pa-b-lost'], undefined)
+    expect(issueSearchAudioMedia).toHaveBeenCalledWith(
+      [{ recordUid: 'rec-mixed-edit', fileAssetUid: 'srv-a' }],
+      undefined,
+      { cacheKeySuffix: 'v60', bypassCache: true },
+    )
+    expect(issueCreationBackgroundAudioMedia).toHaveBeenCalledWith('rec-mixed-edit', ['pa-b-lost'], undefined, { recordVersion: 60 })
+  })
+
+  it('routes /media/batch-list and /media/list separately through the real RequestCoordinator and bypasses stale 1s media cache when final segment settles', async () => {
+    const sessions: ArkmeSessionStore = {
+      async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+      async write() {}, async delete() {},
+    }
+    const calledPaths: string[] = []
+    let stage: 'mixed-edit' | 'partial-v1' | 'settled-v2' | 'settled-v2-transient-media-fail' = 'mixed-edit'
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input))
+      calledPaths.push(url.pathname)
+      if (url.pathname === '/api/v1/records/detail') {
+        if (stage === 'mixed-edit') {
+          return new Response(JSON.stringify({
+            code: 0,
+            data: {
+              record_core: {
+                record_uid: 'rec-real-1', owner_user_id: 42, status: 1, version: 5, has_manual_edit: true, text_content: '混合编辑',
+                content_payload: {
+                  media_refs: [
+                    { file_asset_uid: 'srv-a', content_file_role: 4, binding_type: 4, sort_order: 1, upload: { attachment_uid: 'pa-a', generation: 1, kind: 2, state: 'ready', size: 1000 } },
+                    { file_asset_uid: 'srv-b', content_file_role: 4, binding_type: 4, sort_order: 0 },
+                  ],
+                },
+              },
+            },
+          }), { status: 200 })
+        }
+        if (stage === 'partial-v1') {
+          return new Response(JSON.stringify({
+            code: 0,
+            data: {
+              record_core: {
+                record_uid: 'rec-real-2', owner_user_id: 42, status: 1, version: 1, text_content: '多段上传',
+                content_payload: {
+                  media_refs: [
+                    { file_asset_uid: 'srv-seg-a', content_file_role: 4, binding_type: 4, sort_order: 0, upload: { attachment_uid: 'pa-a', generation: 1, kind: 2, state: 'ready', size: 1000 } },
+                    { file_asset_uid: '', content_file_role: 4, binding_type: 4, sort_order: 1, upload: { attachment_uid: 'pa-b', generation: 1, kind: 2, state: 'pending', size: 1000 } },
+                  ],
+                },
+              },
+            },
+          }), { status: 200 })
+        }
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            record_core: {
+              record_uid: 'rec-real-2', owner_user_id: 42, status: 1, version: 2, has_manual_edit: false, text_content: '多段上传',
+              content_payload: {
+                media_refs: [
+                  { file_asset_uid: 'srv-seg-a', content_file_role: 4, binding_type: 4, sort_order: 0, upload: { attachment_uid: 'pa-a', generation: 1, kind: 2, state: 'ready', size: 1000 } },
+                  { file_asset_uid: 'srv-seg-b', content_file_role: 4, binding_type: 4, sort_order: 1, upload: { attachment_uid: 'pa-b', generation: 1, kind: 2, state: 'ready', size: 1000 } },
+                ],
+              },
+            },
+          },
+        }), { status: 200 })
+      }
+      if (url.pathname === '/api/v1/records/revisions/query') {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            record_uid: 'rec-real-1',
+            items: [{
+              record_uid: 'rec-real-1', revision_uid: 'rev-1', version: 1,
+              content_payload: {
+                media_refs: [
+                  { file_asset_uid: '', content_file_role: 4, binding_type: 4, sort_order: 0, upload: { attachment_uid: 'pa-b-lost', generation: 1, kind: 2, state: 'pending', size: 1000 } },
+                  { file_asset_uid: '', content_file_role: 4, binding_type: 4, sort_order: 1, upload: { attachment_uid: 'pa-a', generation: 1, kind: 2, state: 'pending', size: 1000 } },
+                ],
+              },
+            }],
+          },
+        }), { status: 200 })
+      }
+      if (url.pathname === '/api/v1/records/media/batch-list') {
+        if (stage === 'mixed-edit') {
+          return new Response(JSON.stringify({
+            code: 0,
+            data: {
+              items: [{
+                record_uid: 'rec-real-1',
+                items: [{ file_asset_uid: 'srv-a', content_file_role: 4, binding_type: 4, delivery_state: 1, mime_type: 'audio/mp4', duration_sec: 4, download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/a.m4a' }],
+              }],
+            },
+          }), { status: 200 })
+        }
+        if (stage === 'partial-v1') {
+          return new Response(JSON.stringify({
+            code: 0,
+            data: {
+              items: [{
+                record_uid: 'rec-real-2',
+                items: [{ file_asset_uid: 'srv-seg-a', content_file_role: 4, binding_type: 4, delivery_state: 1, mime_type: 'audio/mp4', duration_sec: 4, download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/seg-a.m4a' }],
+              }],
+            },
+          }), { status: 200 })
+        }
+        if (stage === 'settled-v2-transient-media-fail') {
+          return new Response('upstream error', { status: 502 })
+        }
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            items: [{
+              record_uid: 'rec-real-2',
+              items: [
+                { file_asset_uid: 'srv-seg-a', content_file_role: 4, binding_type: 4, delivery_state: 1, mime_type: 'audio/mp4', duration_sec: 4, download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/seg-a.m4a' },
+                { file_asset_uid: 'srv-seg-b', content_file_role: 4, binding_type: 4, delivery_state: 1, mime_type: 'audio/mp4', duration_sec: 5, download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/seg-b.m4a' },
+              ],
+            }],
+          },
+        }), { status: 200 })
+      }
+      if (url.pathname === '/api/v1/records/media/list') {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            record_uid: 'rec-real-1',
+            content_access_state: 1,
+            items: [{
+              file_asset_uid: 'srv-b', creation_attachment_uid: 'pa-b-lost', content_file_role: 4, binding_type: 4, delivery_state: 1,
+              mime_type: 'audio/mp4', duration_sec: 3, download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/b.m4a',
+            }],
+          },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 })
+    }) as typeof fetch
+
+    const runtime = new ServiceRuntime(testRuntimeConfig, sessions, {} as StateStore, fetchImpl)
+    const media = new MediaService(runtime, new ProfileService(runtime), {} as never, {} as never)
+    const source = { openSourceRef: vi.fn(async () => ({ kind: 'send_to_self', ownerRef: 'self' })) }
+    const chat = new ChatService(
+      runtime, source as never, {} as never, media, {} as never,
+      {} as never, {} as never, {} as never,
+      { scheduleChatSessionProjection() {} } as never,
+    )
+    vi.spyOn(chat as never, 'openMessageActionRef' as never).mockImplementation(async (actionRef: unknown) => ({
+      recordUid: String(actionRef), senderUserId: 42, recordOwnerUserId: 42, sourceKind: 'record',
+      chatSessionUid: '', relationUid: '', sourceSequence: 0, sendAtMillis: 1_786_000_000_000, textContent: '测试', title: '',
+    }))
+
+    // R2-002: real RequestCoordinator executes BOTH `/media/batch-list` and `/media/list` without key collision -> [B, A].
+    const mixed = await chat.messageSnapshotDetail('self-ref', 'rec-real-1')
+    expect(calledPaths).toContain('/api/v1/records/media/batch-list')
+    expect(calledPaths).toContain('/api/v1/records/media/list')
+    expect(mixed.backgroundSound).toBe('available')
+    expect(mixed.backgroundSoundUnresolved).toBeUndefined()
+    expect(mixed.backgroundSoundPlayback?.mediaRefs).toHaveLength(2)
+    expect(mixed.backgroundSoundPlayback?.durationSeconds).toBe(7)
+
+    // R2-001: partial v1 -> settled v2 within <1s MUST bypass stale batch-list cache and deliver [A, B].
+    stage = 'partial-v1'
+    const partial = await chat.messageSnapshotDetail('self-ref', 'rec-real-2')
+    expect(partial.backgroundSound).toBe('available')
+    expect(partial.backgroundSoundUnresolved).toBe(true)
+    expect(partial.backgroundSoundPlayback?.mediaRefs).toHaveLength(1)
+
+    // Transient 502 on media read during v2 keeps backgroundSoundUnresolved=true so controller retries instead of stopping.
+    stage = 'settled-v2-transient-media-fail'
+    const transientFail = await chat.messageSnapshotDetail('self-ref', 'rec-real-2')
+    expect(transientFail.backgroundSound).toBe('available')
+    expect(transientFail.backgroundSoundUnresolved).toBe(true)
+
+    // Next immediate read succeeds with both segments [A, B] and clears unresolved.
+    stage = 'settled-v2'
+    const settled = await chat.messageSnapshotDetail('self-ref', 'rec-real-2')
+    expect(settled.backgroundSound).toBe('available')
+    expect(settled.backgroundSoundUnresolved).toBeUndefined()
+    expect(settled.backgroundSoundPlayback?.mediaRefs).toHaveLength(2)
+    expect(settled.backgroundSoundPlayback?.durationSeconds).toBe(9)
   })
 })
 

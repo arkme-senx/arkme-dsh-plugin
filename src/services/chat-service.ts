@@ -522,7 +522,7 @@ function snapshotBackgroundUploadState(media: Record<string, unknown>): 'pending
 }
 
 type ArkmeSnapshotBackgroundSlot =
-  | { kind: 'asset'; fileAssetUid: string; sortOrder: number; index: number }
+  | { kind: 'asset'; fileAssetUid: string; progressive: boolean; sortOrder: number; index: number }
   | { kind: 'creation_slot'; creationAttachmentUid: string; sortOrder: number; index: number }
   | { kind: 'unresolved'; state: 'pending' | 'failed'; sortOrder: number; index: number }
 
@@ -549,7 +549,7 @@ function snapshotBackgroundOrderedSlots(
     )
     if (fileAssetUid === undefined || fileAssetUid.length > 512
       || /[\u0000-\u001f\u007f]/u.test(fileAssetUid)) return []
-    return [{ kind: 'asset', fileAssetUid, sortOrder, index }]
+    return [{ kind: 'asset', fileAssetUid, progressive: uploadState === 'ready', sortOrder, index }]
   }).sort((left, right) => left.sortOrder - right.sortOrder || left.index - right.index)
   const seenAssets = new Set<string>()
   const seenCreationSlots = new Set<string>()
@@ -7921,35 +7921,55 @@ nextPublic = next
     const creationRecoverySlots = orderedSlots.filter((slot): slot is Extract<ArkmeSnapshotBackgroundSlot, { kind: 'creation_slot' }> => slot.kind === 'creation_slot')
     if (readyAssetSlots.length === 0 && creationRecoverySlots.length === 0) return detail
 
+    // Pure non-progressive multi-segment records keep the strict all-or-nothing completeness rule.
+    const hasProgressiveOrRecoverySlots = orderedSlots.some(slot => slot.kind !== 'asset' || slot.progressive)
+    const recordVersion = Math.trunc(numberValue(recordCore.version))
+    const versionKeySuffix = recordVersion > 0 ? `v${String(recordVersion)}` : undefined
+    const isAccessDeniedError = (error: unknown) => error instanceof ArkmePluginError
+      && (error.httpStatus === 401 || error.httpStatus === 403 || error.upstreamStatus === 401 || error.upstreamStatus === 403)
+    let accessDenied = false
+    let transientMediaError = false
+
     let issuedAssets: Awaited<ReturnType<MediaService['issueSearchAudioMedia']>> = new Map()
     if (readyAssetSlots.length > 0) {
       try {
-        issuedAssets = await this.media.issueSearchAudioMedia(
-          readyAssetSlots.map(asset => ({ recordUid: reference.recordUid, fileAssetUid: asset.fileAssetUid })),
-          options.signal,
-        )
+        const assetRequests = readyAssetSlots.map(asset => ({ recordUid: reference.recordUid, fileAssetUid: asset.fileAssetUid }))
+        issuedAssets = hasProgressiveOrRecoverySlots
+          ? await this.media.issueSearchAudioMedia(
+            assetRequests,
+            options.signal,
+            {
+              ...(versionKeySuffix === undefined ? {} : { cacheKeySuffix: versionKeySuffix }),
+              // Progressive snapshots must not serve a 1-second stale batch-list cache after the last segment settles.
+              bypassCache: true,
+            },
+          )
+          : await this.media.issueSearchAudioMedia(assetRequests, options.signal)
       } catch (error) {
         // Media playback is an optional snapshot enrichment, but caller
         // cancellation still owns the entire interactive read.
         if (options.signal?.aborted === true) throw error
+        if (isAccessDeniedError(error)) accessDenied = true
+        else transientMediaError = true
       }
     }
 
     let recoveredCreationAssets: Awaited<ReturnType<MediaService['issueCreationBackgroundAudioMedia']>> = new Map()
-    if (creationRecoverySlots.length > 0) {
+    if (creationRecoverySlots.length > 0 && !accessDenied) {
       try {
         recoveredCreationAssets = await this.media.issueCreationBackgroundAudioMedia(
           reference.recordUid,
           creationRecoverySlots.map(slot => slot.creationAttachmentUid),
           options.signal,
+          ...(recordVersion > 0 ? [{ recordVersion }] : []),
         )
       } catch (error) {
         if (options.signal?.aborted === true) throw error
+        if (isAccessDeniedError(error)) accessDenied = true
+        else transientMediaError = true
       }
     }
 
-    // Pure non-progressive multi-segment records keep the strict all-or-nothing completeness rule.
-    const hasProgressiveOrRecoverySlots = orderedSlots.some(slot => slot.kind !== 'asset')
     const resolvedMedia: ArkmeIssuedAudioMedia[] = []
     const seenResolvedAssets = new Set<string>()
     let missingReadyAssetCount = 0
@@ -7976,8 +7996,20 @@ nextPublic = next
       }
     }
 
-    const stillHasUnresolvedSlots = orderedSlots.some(slot => slot.kind === 'unresolved') || unrecoveredCreationSlotCount > 0
+    if (accessDenied) {
+      const { backgroundSoundUnresolved: _clearDeniedUnresolved, ...cleanDetail } = detail
+      return cleanDetail
+    }
+
+    const mediaDeliveryIncomplete = hasProgressiveOrRecoverySlots && (missingReadyAssetCount > 0 || transientMediaError)
+    const stillHasUnresolvedSlots = orderedSlots.some(slot => slot.kind === 'unresolved')
+      || unrecoveredCreationSlotCount > 0
+      || mediaDeliveryIncomplete
+
     if (resolvedMedia.length === 0 || (!hasProgressiveOrRecoverySlots && missingReadyAssetCount > 0)) {
+      if (stillHasUnresolvedSlots && detail.backgroundSoundUnresolved !== true) {
+        return { ...detail, backgroundSoundUnresolved: true }
+      }
       return detail
     }
     const issuedDurationSeconds = resolvedMedia.every(item => item.durationSeconds !== undefined)

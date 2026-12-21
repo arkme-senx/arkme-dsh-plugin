@@ -133,8 +133,8 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
     })
     expect(store.getItemChangeVersion(SOURCE_KEY, 'rel-target')).toBe(0)
 
-    // Non-chat personal record source tracks sourceProjectionRevision via broadSignal.
-    expect(signalOf(0, 1, false).broadSignal).not.toBe(signalOf(0, 2, false).broadSignal)
+    // Non-chat personal record source tracks sourceProjectionRevision via targetSignal (full target budget).
+    expect(signalOf(0, 1, false).targetSignal).not.toBe(signalOf(0, 2, false).targetSignal)
   })
 
   it('does not trigger a refresh when target disappears from rolling chatDelta.items due to an unrelated publish', async () => {
@@ -451,5 +451,165 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
     await Promise.resolve()
     await Promise.resolve()
     expect(received.map(d => d.backgroundSound)).toEqual(['uploading', 'uploading', 'available'])
+  })
+
+  it('keeps target backoff timer alive across unrelated broad notifications after broad budget exhaustion, and retries incomplete ready media delivery', async () => {
+    const timers = new Map<number, () => void>()
+    let nextTimerId = 1
+    const controller = new ArkmeMessageSnapshotRefreshController({
+      maxBroadRefreshes: 1,
+      maxTargetRefreshes: 5,
+      retryDelaysMs: [1_500],
+      scheduleTimer: callback => {
+        const id = nextTimerId++
+        timers.set(id, callback)
+        return id
+      },
+      clearTimer: handle => { timers.delete(handle as number) },
+    })
+    const fetchDetail = vi.fn()
+      .mockResolvedValueOnce(makeDetail('uploading'))
+      .mockResolvedValueOnce(makeDetail('uploading')) // consumes the 1 broad refresh
+      .mockRejectedValueOnce(new Error('transient target 502')) // target completion attempt #1 fails
+      .mockResolvedValueOnce(makeDetail('available', { backgroundSoundUnresolved: true })) // media delivery temporarily incomplete
+      .mockResolvedValueOnce(makeDetail('available', { backgroundSoundPlayback: { mediaRefs: ['a', 'b'], amplitudes: [0.5] } }))
+    const received: ArkmeMessageSnapshotDetail[] = []
+
+    controller.open({
+      sourceRef: 'src-1',
+      actionRef: 'action-target',
+      liveSignal: sig('chat-target:v1', 'chat-broad:0||0'),
+      fetchDetail,
+      isActive: () => true,
+      onDetail: detail => { received.push(detail) },
+      onError: vi.fn(),
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // Exhaust broad budget (maxBroadRefreshes=1).
+    controller.observe({
+      active: true,
+      sourceRef: 'src-1',
+      actionRef: 'action-target',
+      liveSignal: sig('chat-target:v1', 'chat-broad:0||1'),
+      hasUnresolvedBackground: true,
+      fetchDetail,
+      isActive: () => true,
+      onDetail: detail => { received.push(detail) },
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(fetchDetail).toHaveBeenCalledTimes(2)
+
+    // Target completion arrives and transiently fails -> schedules target backoff timer.
+    controller.observe({
+      active: true,
+      sourceRef: 'src-1',
+      actionRef: 'action-target',
+      liveSignal: sig('chat-target:v2', 'chat-broad:0||1'),
+      hasUnresolvedBackground: true,
+      fetchDetail,
+      isActive: () => true,
+      onDetail: detail => { received.push(detail) },
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(timers.size).toBe(1)
+
+    // Unrelated broad notification arrives while broad budget is exhausted -> MUST NOT cancel target retry timer (R2-003).
+    controller.observe({
+      active: true,
+      sourceRef: 'src-1',
+      actionRef: 'action-target',
+      liveSignal: sig('chat-target:v2', 'chat-broad:0||2'),
+      hasUnresolvedBackground: true,
+      fetchDetail,
+      isActive: () => true,
+      onDetail: detail => { received.push(detail) },
+    })
+    expect(timers.size).toBe(1)
+
+    // Fire target retry -> returns available + unresolved (transient media error); verify new target signal supersedes cleanly.
+    const fireFirst = [...timers.values()][0]!
+    timers.clear()
+    fireFirst()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(fetchDetail).toHaveBeenCalledTimes(4)
+    expect(received.at(-1)?.backgroundSoundUnresolved).toBe(true)
+
+    // A new target signal supersedes any pending retry immediately and settles to complete playback.
+    controller.observe({
+      active: true,
+      sourceRef: 'src-1',
+      actionRef: 'action-target',
+      liveSignal: sig('chat-target:v3', 'chat-broad:0||2'),
+      hasUnresolvedBackground: true,
+      fetchDetail,
+      isActive: () => true,
+      onDetail: detail => { received.push(detail) },
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(fetchDetail).toHaveBeenCalledTimes(5)
+    expect(received.at(-1)?.backgroundSoundPlayback?.mediaRefs).toEqual(['a', 'b'])
+    expect(timers.size).toBe(0)
+  })
+
+  it('grants personal record sources the full target budget beyond 5 unrelated record invalidations (R2-005)', async () => {
+    const store = new ArkmeChatTimelineDeltaStore()
+    const controller = new ArkmeMessageSnapshotRefreshController({
+      maxBroadRefreshes: 2,
+      maxTargetRefreshes: 10,
+      retryDelaysMs: [],
+    })
+    const fetchDetail = vi.fn()
+      .mockResolvedValueOnce(makeDetail('uploading'))
+      .mockResolvedValueOnce(makeDetail('uploading'))
+      .mockResolvedValueOnce(makeDetail('uploading'))
+      .mockResolvedValueOnce(makeDetail('uploading'))
+      .mockResolvedValueOnce(makeDetail('uploading'))
+      .mockResolvedValueOnce(makeDetail('uploading'))
+      .mockResolvedValueOnce(makeDetail('available'))
+    const received: ArkmeMessageSnapshotDetail[] = []
+    const recordSig = (rev: number) => arkmeMessageSnapshotLiveSignal({
+      sourceIsChat: false,
+      item: TARGET_ITEM,
+      chatDelta: store.getSnapshotForSource(SOURCE_KEY),
+      itemChangeVersion: 0,
+      chatUiRevision: 0,
+      sourceProjectionRevision: rev,
+    })
+
+    controller.open({
+      sourceRef: 'self-src',
+      actionRef: 'action-self',
+      liveSignal: recordSig(0),
+      fetchDetail,
+      isActive: () => true,
+      onDetail: detail => { received.push(detail) },
+      onError: vi.fn(),
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // 5 unrelated record invalidations + 1 final target completion invalidation -> all handled within target budget.
+    for (let rev = 1; rev <= 6; rev += 1) {
+      controller.observe({
+        active: true,
+        sourceRef: 'self-src',
+        actionRef: 'action-self',
+        liveSignal: recordSig(rev),
+        hasUnresolvedBackground: true,
+        fetchDetail,
+        isActive: () => true,
+        onDetail: detail => { received.push(detail) },
+      })
+      await Promise.resolve()
+      await Promise.resolve()
+    }
+    expect(fetchDetail).toHaveBeenCalledTimes(7)
+    expect(received.at(-1)?.backgroundSound).toBe('available')
   })
 })

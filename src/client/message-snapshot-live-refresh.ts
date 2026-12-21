@@ -33,9 +33,10 @@ export interface ArkmeMessageSnapshotLiveSignal {
 
 export function arkmeMessageSnapshotLiveSignal(input: ArkmeMessageSnapshotLiveSignalInput): ArkmeMessageSnapshotLiveSignal {
   if (!input.sourceIsChat) {
+    // Personal record sources have no per-message chat delta channel; grant them the full target budget.
     return {
-      targetSignal: 'record',
-      broadSignal: `record:${String(input.sourceProjectionRevision)}`,
+      targetSignal: `record:${String(input.sourceProjectionRevision)}`,
+      broadSignal: 'record-broad',
     }
   }
   const targetKey = input.item?.timelineItemKey?.trim() ?? ''
@@ -143,6 +144,7 @@ export class ArkmeMessageSnapshotRefreshController {
   private broadRefreshCount = 0
   private sameSignalRetryAttempt = 0
   private retryTimer: unknown
+  private retryChannel: RefreshChannel | undefined
   private latestCallbacks: {
     fetchDetail: ArkmeSnapshotDetailFetcher
     isActive: () => boolean
@@ -230,7 +232,11 @@ export class ArkmeMessageSnapshotRefreshController {
       this.cancelRetryTimer()
       return
     }
-    if (targetAdvanced || broadAdvanced) {
+    if (targetAdvanced) {
+      this.sameSignalRetryAttempt = 0
+      this.cancelRetryTimer()
+    } else if (broadAdvanced && this.retryChannel !== 'target' && this.hasBudget('broad')) {
+      // Never let an exhausted broad-channel event cancel an already scheduled target-channel retry.
       this.sameSignalRetryAttempt = 0
       this.cancelRetryTimer()
     }
@@ -268,6 +274,7 @@ export class ArkmeMessageSnapshotRefreshController {
       this.clearTimer(this.retryTimer)
       this.retryTimer = undefined
     }
+    this.retryChannel = undefined
   }
 
   private selectPendingChannel(): RefreshChannel | undefined {
@@ -316,16 +323,32 @@ export class ArkmeMessageSnapshotRefreshController {
     void callbacks.fetchDetail(sourceRef, actionRef, controller.signal).then(detail => {
       if (this.generation !== generation || controller.signal.aborted || !callbacks.isActive()) return
       if (this.activeRequest?.controller === controller) this.activeRequest = undefined
-      this.lastSucceededTargetToken = attemptedTarget
-      this.lastSucceededBroadToken = attemptedBroad
-      this.sameSignalRetryAttempt = 0
       this.hasUnresolvedBackground = arkmeSnapshotHasUnresolvedBackground(detail)
       callbacks.onDetail(detail)
       if (!this.hasUnresolvedBackground) {
+        this.lastSucceededTargetToken = attemptedTarget
+        this.lastSucceededBroadToken = attemptedBroad
+        this.sameSignalRetryAttempt = 0
         this.cancelRetryTimer()
         return
       }
-      this.maybeTriggerNextRefresh(generation)
+      // If the record itself already transitioned to `available` but media delivery is still incomplete
+      // (transient media issuance error or replication lag), schedule bounded backoff retry on the same signal.
+      const incompleteReadyMedia = detail.backgroundSound === 'available' && detail.backgroundSoundUnresolved === true
+      if (!incompleteReadyMedia) {
+        this.lastSucceededTargetToken = attemptedTarget
+        this.lastSucceededBroadToken = attemptedBroad
+        this.sameSignalRetryAttempt = 0
+        this.maybeTriggerNextRefresh(generation)
+        return
+      }
+      const newerChannel = this.selectPendingChannel()
+      if (newerChannel !== undefined) {
+        this.sameSignalRetryAttempt = 0
+        this.startSilentRefresh(generation, newerChannel)
+        return
+      }
+      this.scheduleSameSignalRetry(generation, channel)
     }).catch(() => {
       if (this.generation !== generation || controller.signal.aborted) return
       if (this.activeRequest?.controller === controller) this.activeRequest = undefined
@@ -337,27 +360,33 @@ export class ArkmeMessageSnapshotRefreshController {
         this.startSilentRefresh(generation, newerChannel)
         return
       }
-      // Otherwise keep the existing uploading/failed UI visible and schedule a bounded backoff retry
-      // for the same unacknowledged signal so a lone transient failure never strands the final event.
-      const delayMs = this.retryDelaysMs[this.sameSignalRetryAttempt]
-      if (delayMs === undefined || !this.hasBudget(channel)) return
-      this.sameSignalRetryAttempt += 1
-      this.retryTimer = this.scheduleTimer(() => {
-        this.retryTimer = undefined
-        if (this.generation !== generation || this.activeRequest !== undefined || this.hasUnresolvedBackground !== true) return
-        const superseded = this.selectPendingChannel()
-        if (superseded !== undefined) {
-          this.sameSignalRetryAttempt = 0
-          this.startSilentRefresh(generation, superseded)
-          return
-        }
-        const stillUnacked = channel === 'target'
-          ? this.latestTargetToken !== this.lastSucceededTargetToken
-          : this.latestBroadToken !== this.lastSucceededBroadToken
-        if (stillUnacked && this.hasBudget(channel)) {
-          this.startSilentRefresh(generation, channel)
-        }
-      }, delayMs)
+      this.scheduleSameSignalRetry(generation, channel)
     })
+  }
+
+  private scheduleSameSignalRetry(generation: number, channel: RefreshChannel): void {
+    // Keep the existing UI visible and schedule a bounded backoff retry for the same unacknowledged
+    // signal so a lone transient detail/media error never strands the final completion event.
+    const delayMs = this.retryDelaysMs[this.sameSignalRetryAttempt]
+    if (delayMs === undefined || !this.hasBudget(channel)) return
+    this.sameSignalRetryAttempt += 1
+    this.retryChannel = channel
+    this.retryTimer = this.scheduleTimer(() => {
+      this.retryTimer = undefined
+      this.retryChannel = undefined
+      if (this.generation !== generation || this.activeRequest !== undefined || this.hasUnresolvedBackground !== true) return
+      const superseded = this.selectPendingChannel()
+      if (superseded !== undefined) {
+        this.sameSignalRetryAttempt = 0
+        this.startSilentRefresh(generation, superseded)
+        return
+      }
+      const stillUnacked = channel === 'target'
+        ? this.latestTargetToken !== this.lastSucceededTargetToken
+        : this.latestBroadToken !== this.lastSucceededBroadToken
+      if (stillUnacked && this.hasBudget(channel)) {
+        this.startSilentRefresh(generation, channel)
+      }
+    }, delayMs)
   }
 }
