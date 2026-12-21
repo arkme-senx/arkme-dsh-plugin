@@ -22,7 +22,6 @@ export interface ArkmeMessageSnapshotLiveSignalInput {
   item: Pick<ArkmeTimelineItem, 'itemUid' | 'timelineItemKey'> | undefined
   chatDelta: ArkmeChatTimelineSourceDeltaSnapshot
   itemChangeVersion: number
-  itemDeleted?: boolean
   chatUiRevision: number
   sourceProjectionRevision: number
 }
@@ -71,8 +70,9 @@ export function arkmeMessageSnapshotLiveSignal(input: ArkmeMessageSnapshotLiveSi
   const observedTargetItemSig = matchedItem === undefined
     ? undefined
     : `${String(matchedItem.status)}:${String(matchedItem.textContent.length)}:${matchedItem.messageActionRef ?? ''}`
-  const targetDeleted = input.itemDeleted === true
-    || (targetKey !== '' && input.chatDelta.removedItemKeys.includes(targetKey))
+  const targetDeleted = targetKey !== ''
+    && (input.chatDelta.removedItemKeys.includes(targetKey)
+      || (syncChange !== undefined && syncChange.item === undefined))
   const fullInvalidation = input.chatDelta.fullInvalidationRevision ?? 0
   const syncReset = input.chatDelta.syncReset?.access ?? ''
   return {

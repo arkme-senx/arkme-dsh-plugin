@@ -64,7 +64,6 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
       item: TARGET_ITEM,
       chatDelta: store.getSnapshotForSource(SOURCE_KEY),
       itemChangeVersion: store.getItemChangeVersion(SOURCE_KEY, TARGET_ITEM.timelineItemKey!),
-      itemDeleted: store.isItemDeleted(SOURCE_KEY, TARGET_ITEM.timelineItemKey!),
       chatUiRevision,
       sourceProjectionRevision,
     })
@@ -134,9 +133,8 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
     const afterExtended = signalOf()
     expect(afterExtended.targetSignal).not.toBe(afterSync.targetSignal)
 
-    // timeline-changed(deleted) resets itemChangeVersion to 0 and marks independent targetDeleted=true.
+    // timeline-changed(deleted) resets itemChangeVersion to 0 and marks independent targetDeleted=true via removedItemKeys.
     expect(store.getItemChangeVersion(SOURCE_KEY, 'rel-target')).toBe(3)
-    expect(store.isItemDeleted(SOURCE_KEY, 'rel-target')).toBe(false)
     store.applyTimelineChange({
       sourceKey: SOURCE_KEY,
       timelineItemKey: 'rel-target',
@@ -146,7 +144,6 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
       throughSequence: 12,
     })
     expect(store.getItemChangeVersion(SOURCE_KEY, 'rel-target')).toBe(0)
-    expect(store.isItemDeleted(SOURCE_KEY, 'rel-target')).toBe(true)
     expect(signalOf().targetDeleted).toBe(true)
 
     // Non-chat personal record source tracks sourceProjectionRevision via targetSignal (full target budget).
@@ -611,7 +608,6 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
       item: TARGET_ITEM,
       chatDelta: store.getSnapshotForSource(SOURCE_KEY),
       itemChangeVersion: store.getItemChangeVersion(SOURCE_KEY, TARGET_ITEM.timelineItemKey!),
-      itemDeleted: store.isItemDeleted(SOURCE_KEY, TARGET_ITEM.timelineItemKey!),
       chatUiRevision: 0,
       sourceProjectionRevision: 0,
     })
@@ -834,5 +830,203 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
     expect(playingState.detail).toBeUndefined()
     expect(playingState.item.textContent).toBe('')
     expect(playingState.item.title).toBe('')
+  })
+
+  it('re-enables opening a snapshot after personal delete + P2.2 recovery while keeping group withdrawal terminal and cancelling in-flight reads on P2.2 tombstones (R3-001/R3-002)', async () => {
+    const store = new ArkmeChatTimelineDeltaStore()
+    store.activateAccount('prod:42')
+    const signalOf = () => arkmeMessageSnapshotLiveSignal({
+      sourceIsChat: true,
+      item: TARGET_ITEM,
+      chatDelta: store.getSnapshotForSource(SOURCE_KEY),
+      itemChangeVersion: store.getItemChangeVersion(SOURCE_KEY, TARGET_ITEM.timelineItemKey!),
+      chatUiRevision: 0,
+      sourceProjectionRevision: 0,
+    })
+
+    // 1. Personal deletion push (relationTerminal=true) followed by zero-revision P2.2 tombstone marks targetDeleted=true.
+    store.applyTimelineChange({
+      sourceKey: SOURCE_KEY,
+      timelineItemKey: TARGET_ITEM.timelineItemKey!,
+      changeKind: 'deleted',
+      changeVersion: 5,
+      relationTerminal: true,
+      throughSequence: 12,
+    })
+    store.applySyncProjections([{
+      sourceKey: SOURCE_KEY,
+      changes: [{ itemKey: TARGET_ITEM.timelineItemKey!, revision: 0, version: 5 }],
+    }])
+    expect(signalOf().targetDeleted).toBe(true)
+
+    // Same-account recovery via P2.2 hydrated body clears removedItemKeys and tombstone -> clicking snapshot MUST fetch detail!
+    store.applySyncProjections([{
+      sourceKey: SOURCE_KEY,
+      changes: [{ itemKey: TARGET_ITEM.timelineItemKey!, revision: 12, version: 6, item: TARGET_ITEM }],
+    }])
+    expect(signalOf().targetDeleted).toBeUndefined()
+
+    const controller = new ArkmeMessageSnapshotRefreshController()
+    const fetchRecovered = vi.fn().mockResolvedValue(makeDetail('available'))
+    const onRecoveredDetail = vi.fn()
+    const onRecoveredDeleted = vi.fn()
+    controller.open({
+      sourceRef: 'src-1',
+      actionRef: 'action-recovered',
+      liveSignal: signalOf(),
+      fetchDetail: fetchRecovered,
+      isActive: () => true,
+      onDetail: onRecoveredDetail,
+      onError: vi.fn(),
+      onTargetDeleted: onRecoveredDeleted,
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(fetchRecovered).toHaveBeenCalledTimes(1)
+    expect(onRecoveredDetail).toHaveBeenCalledTimes(1)
+    expect(onRecoveredDeleted).not.toHaveBeenCalled()
+
+    // 2. P2.2-only deletion tombstone (no real-time applyTimelineChange) immediately aborts in-flight open AND silent refresh (R3-002).
+    const openDeferred = deferred<ArkmeMessageSnapshotDetail>()
+    const openSignals: AbortSignal[] = []
+    const onP22OpenDetail = vi.fn()
+    const onP22OpenDeleted = vi.fn()
+    controller.open({
+      sourceRef: 'src-1',
+      actionRef: 'action-p22-open',
+      liveSignal: signalOf(),
+      fetchDetail: vi.fn((_s, _a, signal) => { openSignals.push(signal); return openDeferred.promise }),
+      isActive: () => true,
+      onDetail: onP22OpenDetail,
+      onError: vi.fn(),
+      onTargetDeleted: onP22OpenDeleted,
+    })
+    store.applySyncProjections([{
+      sourceKey: SOURCE_KEY,
+      changes: [{ itemKey: TARGET_ITEM.timelineItemKey!, revision: 20, version: 7 }],
+    }])
+    expect(signalOf().targetDeleted).toBe(true)
+    controller.observe({
+      active: true,
+      sourceRef: 'src-1',
+      actionRef: 'action-p22-open',
+      liveSignal: signalOf(),
+      hasUnresolvedBackground: undefined,
+      fetchDetail: vi.fn(),
+      isActive: () => true,
+      onDetail: onP22OpenDetail,
+      onError: vi.fn(),
+      onTargetDeleted: onP22OpenDeleted,
+    })
+    expect(openSignals[0]!.aborted).toBe(true)
+    expect(onP22OpenDeleted).toHaveBeenCalledTimes(1)
+    openDeferred.resolve(makeDetail('available'))
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(onP22OpenDetail).not.toHaveBeenCalled()
+
+    // 3. Stale older hydrated body (revision 15 < withdrawal tombstone revision 20) MUST NOT resurrect withdrawn snapshot.
+    store.applySyncProjections([{
+      sourceKey: SOURCE_KEY,
+      changes: [{ itemKey: TARGET_ITEM.timelineItemKey!, revision: 15, version: 6, item: TARGET_ITEM }],
+    }])
+    expect(signalOf().targetDeleted).toBe(true)
+    const fetchWithdrawn = vi.fn()
+    const onWithdrawnDeleted = vi.fn()
+    controller.open({
+      sourceRef: 'src-1',
+      actionRef: 'action-withdrawn',
+      liveSignal: signalOf(),
+      fetchDetail: fetchWithdrawn,
+      isActive: () => true,
+      onDetail: vi.fn(),
+      onError: vi.fn(),
+      onTargetDeleted: onWithdrawnDeleted,
+    })
+    expect(fetchWithdrawn).not.toHaveBeenCalled()
+    expect(onWithdrawnDeleted).toHaveBeenCalledTimes(1)
+
+    // 4. P2.2-only tombstone arriving during in-flight final-segment silent refresh immediately aborts & discards late response.
+    const freshStore = new ArkmeChatTimelineDeltaStore()
+    freshStore.activateAccount('prod:42')
+    const freshSignal = () => arkmeMessageSnapshotLiveSignal({
+      sourceIsChat: true,
+      item: TARGET_ITEM,
+      chatDelta: freshStore.getSnapshotForSource(SOURCE_KEY),
+      itemChangeVersion: freshStore.getItemChangeVersion(SOURCE_KEY, TARGET_ITEM.timelineItemKey!),
+      chatUiRevision: 0,
+      sourceProjectionRevision: 0,
+    })
+    const silentDeferred = deferred<ArkmeMessageSnapshotDetail>()
+    const silentSignals: AbortSignal[] = []
+    const onSilentDetail = vi.fn()
+    const onSilentDeleted = vi.fn()
+    const fetchSilent = vi.fn((_s: string, _a: string, signal: AbortSignal) => {
+      silentSignals.push(signal)
+      if (silentSignals.length === 1) {
+        return Promise.resolve(makeDetail('available', {
+          backgroundSoundUnresolved: true,
+          backgroundSoundPlayback: { mediaRefs: ['seg-a'], amplitudes: [0.5] },
+        }))
+      }
+      return silentDeferred.promise
+    })
+    controller.open({
+      sourceRef: 'src-1',
+      actionRef: 'action-p22-silent',
+      liveSignal: freshSignal(),
+      fetchDetail: fetchSilent,
+      isActive: () => true,
+      onDetail: onSilentDetail,
+      onError: vi.fn(),
+      onTargetDeleted: onSilentDeleted,
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    freshStore.applyTimelineChange({
+      sourceKey: SOURCE_KEY,
+      timelineItemKey: TARGET_ITEM.timelineItemKey!,
+      changeKind: 'extended',
+      changeVersion: 2,
+      relationTerminal: false,
+      throughSequence: 12,
+    })
+    controller.observe({
+      active: true,
+      sourceRef: 'src-1',
+      actionRef: 'action-p22-silent',
+      liveSignal: freshSignal(),
+      hasUnresolvedBackground: true,
+      fetchDetail: fetchSilent,
+      isActive: () => true,
+      onDetail: onSilentDetail,
+      onError: vi.fn(),
+      onTargetDeleted: onSilentDeleted,
+    })
+    expect(silentSignals[1]!.aborted).toBe(false)
+    freshStore.applySyncProjections([{
+      sourceKey: SOURCE_KEY,
+      changes: [{ itemKey: TARGET_ITEM.timelineItemKey!, revision: 25, version: 8 }],
+    }])
+    controller.observe({
+      active: true,
+      sourceRef: 'src-1',
+      actionRef: 'action-p22-silent',
+      liveSignal: freshSignal(),
+      hasUnresolvedBackground: true,
+      fetchDetail: fetchSilent,
+      isActive: () => true,
+      onDetail: onSilentDetail,
+      onError: vi.fn(),
+      onTargetDeleted: onSilentDeleted,
+    })
+    expect(silentSignals[1]!.aborted).toBe(true)
+    expect(onSilentDeleted).toHaveBeenCalledTimes(1)
+    silentDeferred.resolve(makeDetail('available', {
+      backgroundSoundPlayback: { mediaRefs: ['seg-a', 'seg-b'], amplitudes: [0.5, 0.8] },
+    }))
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(onSilentDetail).toHaveBeenCalledTimes(1)
   })
 })

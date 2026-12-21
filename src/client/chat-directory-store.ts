@@ -1556,14 +1556,6 @@ export class ArkmeChatTimelineDeltaStore {
     if (cursor === undefined || cursor.changeKind === 'deleted') return 0
     return cursor.changeVersion
   }
-  isItemDeleted(sourceKey: string, timelineItemKey: string): boolean {
-    const normalizedSource = sourceKey.trim()
-    const normalizedItem = timelineItemKey.trim()
-    if (normalizedSource === '' || normalizedItem === '') return false
-    const cursor = this.changeCursorsBySource.get(normalizedSource)?.get(normalizedItem)
-    if (cursor?.changeKind === 'deleted') return true
-    return this.sourceSnapshots.get(normalizedSource)?.removedItemKeys.includes(normalizedItem) === true
-  }
   activateAccount(scope: ArkmeClientAccountScope): void {
     const normalized = clientAccountScopeKey(scope)
     if (normalized === this.accountScopeKey) return

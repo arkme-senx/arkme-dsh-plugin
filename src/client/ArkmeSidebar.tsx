@@ -9585,9 +9585,6 @@ export function ArkmeSurface({
       itemChangeVersion: sourceIsChat
         ? arkmeChatTimelineDelta.getItemChangeVersion(conversationKey, initialState.item.timelineItemKey ?? '')
         : 0,
-      itemDeleted: sourceIsChat
-        ? arkmeChatTimelineDelta.isItemDeleted(conversationKey, initialState.item.timelineItemKey ?? '')
-        : false,
       chatUiRevision: sourceIsChat ? arkmeUi.getRecordRevision() + arkmeUi.getChatRevision() : 0,
       sourceProjectionRevision: !sourceIsChat ? arkmeUi.getRecordRevision() + arkmeUi.getSelfPrivacyRevision() : 0,
     })
@@ -9613,15 +9610,11 @@ export function ArkmeSurface({
   const snapshotItemChangeVersion = sourceIsChat && snapshot !== undefined
     ? arkmeChatTimelineDelta.getItemChangeVersion(conversationKey, snapshot.item.timelineItemKey ?? '')
     : 0
-  const snapshotItemDeleted = sourceIsChat && snapshot !== undefined
-    ? arkmeChatTimelineDelta.isItemDeleted(conversationKey, snapshot.item.timelineItemKey ?? '')
-    : false
   const snapshotLiveSignal = arkmeMessageSnapshotLiveSignal({
     sourceIsChat,
     item: snapshot?.item,
     chatDelta,
     itemChangeVersion: snapshotItemChangeVersion,
-    itemDeleted: snapshotItemDeleted,
     chatUiRevision: conversationArrangementRevision,
     sourceProjectionRevision,
   })
