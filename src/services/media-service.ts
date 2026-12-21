@@ -1932,19 +1932,36 @@ export class MediaService {
     return media
   }
 
-  /** Recovers finalized creation-time role=4 background audio via `creation_attachment_uid` when legacy edits dropped `upload` descriptors. */
+  /**
+   * Recovers finalized creation-time role=4 background audio via owner-only `/api/v1/records/media/list`
+   * (`creation_attachment_uid` is only populated on the single-record endpoint, never on `/media/batch-list`).
+   */
   async issueCreationBackgroundAudioMedia(
     recordUid: string,
     creationAttachmentUids: readonly string[],
     signal?: AbortSignal,
-  ): Promise<ArkmeIssuedAudioMedia[]> {
+  ): Promise<Map<string, { fileAssetUid: string; media: ArkmeIssuedAudioMedia }>> {
     const trimmedRecordUid = recordUid.trim()
     const orderedUids = [...new Set(creationAttachmentUids.map(value => value.trim()).filter(value => value !== ''))].slice(0, 20)
-    if (trimmedRecordUid === '' || orderedUids.length === 0 || this.runtime.config.richMediaRenderEnabled === false) return []
+    const recovered = new Map<string, { fileAssetUid: string; media: ArkmeIssuedAudioMedia }>()
+    if (trimmedRecordUid === '' || orderedUids.length === 0 || this.runtime.config.richMediaRenderEnabled === false) return recovered
     const session = await this.runtime.requireSession()
-    const displayItemsByRecordUid = await this.queryRecordMediaDisplayItems([trimmedRecordUid], session, signal)
-    const rows = displayItemsByRecordUid.get(trimmedRecordUid) ?? []
-    const out: ArkmeIssuedAudioMedia[] = []
+    const data = await this.runtime.authenticatedPost<Record<string, unknown>>(
+      '/api/v1/records/media/list',
+      { record_uid: trimmedRecordUid },
+      session,
+      signal,
+      {
+        lane: 'interactive-read',
+        scope: 'record-media-creation-bg',
+        key: trimmedRecordUid,
+      },
+    )
+    const responseRecordUid = stringValue(data.record_uid ?? data.recordUid).trim()
+    if (responseRecordUid !== '' && responseRecordUid !== trimmedRecordUid) return recovered
+    const accessState = Math.trunc(numberValue(data.content_access_state ?? data.contentAccessState))
+    if (accessState !== 1) return recovered
+    const rows = listValue(data.items)
     for (const creationUid of orderedUids) {
       const rawItem = rows.find(raw => {
         const item = objectValue(raw)
@@ -1958,9 +1975,9 @@ export class MediaService {
       const fileAssetUid = stringValue(objectValue(rawItem).file_asset_uid).trim()
       if (fileAssetUid === '') continue
       const issued = this.issueAudioDisplayItem(trimmedRecordUid, fileAssetUid, rawItem, session)
-      if (issued !== undefined) out.push(issued)
+      if (issued !== undefined) recovered.set(creationUid, { fileAssetUid, media: issued })
     }
-    return out
+    return recovered
   }
 
   async issueSearchAudioMediaRefs(

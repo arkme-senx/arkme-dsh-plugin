@@ -133,7 +133,7 @@ import { ARKME_MESSAGE_READ_RECEIPT_MAX_ITEMS } from '../types.js'
 import { ArkoService } from './arko-service.js'
 import { BotService } from './bot-service.js'
 import { GroupAiPolishService } from './group-ai-polish-service.js'
-import { MediaService, type ArkmeMediaDescriptor, type ArkmeChatMediaSource } from './media-service.js'
+import { MediaService, type ArkmeIssuedAudioMedia, type ArkmeMediaDescriptor, type ArkmeChatMediaSource } from './media-service.js'
 import { MessageActionService } from './message-action-service.js'
 import { ProfileService } from './profile-service.js'
 import { ArkmePrivacyVisibilityService, arkmePrivacyLockedRecord, arkmePrivacyLockedTopic } from './privacy-visibility.js'
@@ -489,11 +489,6 @@ function snapshotMediaIdentity(media: Record<string, unknown>): string | undefin
   return undefined
 }
 
-interface ArkmeSnapshotBackgroundMediaAsset {
-  fileAssetUid: string
-  sortOrder: number
-}
-
 function snapshotBackgroundMedia(values: Record<string, unknown>): Record<string, unknown>[] {
   const nestedBackground = parsedObject(values.background_sound ?? values.backgroundSound)
   return [
@@ -526,24 +521,56 @@ function snapshotBackgroundUploadState(media: Record<string, unknown>): 'pending
   return undefined
 }
 
-function snapshotBackgroundMediaAssets(values: Record<string, unknown>): ArkmeSnapshotBackgroundMediaAsset[] {
-  const ordered = snapshotBackgroundMedia(values).flatMap((media, index) => {
+type ArkmeSnapshotBackgroundSlot =
+  | { kind: 'asset'; fileAssetUid: string; sortOrder: number; index: number }
+  | { kind: 'creation_slot'; creationAttachmentUid: string; sortOrder: number; index: number }
+  | { kind: 'unresolved'; state: 'pending' | 'failed'; sortOrder: number; index: number }
+
+function snapshotBackgroundOrderedSlots(
+  values: Record<string, unknown>,
+  lostCreationSlotUids: ReadonlySet<string>,
+): ArkmeSnapshotBackgroundSlot[] {
+  const ordered = snapshotBackgroundMedia(values).flatMap((media, index): ArkmeSnapshotBackgroundSlot[] => {
     if (!isSnapshotBackgroundMedia(media)) return []
+    const explicitOrder = finiteNumberValue(media.sort_order ?? media.sortOrder)
+    const sortOrder = explicitOrder === undefined ? index : Math.trunc(explicitOrder)
     const uploadState = snapshotBackgroundUploadState(media)
-    if (uploadState === 'pending' || uploadState === 'failed') return []
+    if (uploadState === 'pending' || uploadState === 'failed') {
+      const upload = objectValue(media.upload)
+      const uid = firstSnapshotText(upload.attachment_uid, upload.attachmentUid)
+      if (uploadState === 'pending' && uid !== undefined && lostCreationSlotUids.has(uid)) {
+        return [{ kind: 'creation_slot', creationAttachmentUid: uid, sortOrder, index }]
+      }
+      return [{ kind: 'unresolved', state: uploadState, sortOrder, index }]
+    }
     const fileAssetUid = firstSnapshotText(
       media.file_asset_uid, media.fileAssetUid,
       media.source_file_asset_uid, media.sourceFileAssetUid,
     )
     if (fileAssetUid === undefined || fileAssetUid.length > 512
       || /[\u0000-\u001f\u007f]/u.test(fileAssetUid)) return []
-    const explicitOrder = finiteNumberValue(media.sort_order ?? media.sortOrder)
-    return [{ fileAssetUid, sortOrder: explicitOrder === undefined ? index : Math.trunc(explicitOrder), index }]
+    return [{ kind: 'asset', fileAssetUid, sortOrder, index }]
   }).sort((left, right) => left.sortOrder - right.sortOrder || left.index - right.index)
-  return [...new Map(ordered.map(item => [item.fileAssetUid, {
-    fileAssetUid: item.fileAssetUid,
-    sortOrder: item.sortOrder,
-  }])).values()]
+  const seenAssets = new Set<string>()
+  const seenCreationSlots = new Set<string>()
+  return ordered.filter(slot => {
+    if (slot.kind === 'asset') {
+      if (seenAssets.has(slot.fileAssetUid)) return false
+      seenAssets.add(slot.fileAssetUid)
+      return true
+    }
+    if (slot.kind === 'creation_slot') {
+      if (seenCreationSlots.has(slot.creationAttachmentUid)) return false
+      seenCreationSlots.add(slot.creationAttachmentUid)
+      return true
+    }
+    return true
+  })
+}
+
+function snapshotBackgroundMediaAssets(values: Record<string, unknown>): Array<{ fileAssetUid: string; sortOrder: number }> {
+  return snapshotBackgroundOrderedSlots(values, new Set<string>()).flatMap(slot =>
+    slot.kind === 'asset' ? [{ fileAssetUid: slot.fileAssetUid, sortOrder: slot.sortOrder }] : [])
 }
 
 function snapshotBackgroundHasReadyMedia(values: Record<string, unknown>): boolean {
@@ -785,8 +812,11 @@ function snapshotDetailFromChatRaw(raw: Record<string, unknown>, fallback: { ite
   const altitudeMeters = [location.altitude, location.alt, position.altitude, position.alt].map(finiteNumberValue).find(value => value !== undefined)
   const movement = snapshotMovement({ ...values, ...location, ...position })
   const backgroundSound = arkmeSnapshotBackgroundSoundState(values)
-  const backgroundUploadInfo = backgroundSound === 'failed' ? snapshotBackgroundUploadInfo(values) : undefined
-  const backgroundSoundFailureCode = backgroundUploadInfo?.state === 'failed' ? backgroundUploadInfo.failureCode : undefined
+  const backgroundUploadInfo = snapshotBackgroundUploadInfo(values)
+  const backgroundSoundFailureCode = backgroundSound === 'failed' && backgroundUploadInfo?.state === 'failed'
+    ? backgroundUploadInfo.failureCode
+    : undefined
+  const backgroundSoundUnresolved = backgroundUploadInfo !== undefined ? true : undefined
   const status = numberValue(values.status)
   const syncState = status === 2 ? 'syncing' as const : status < 0 ? 'failed' as const : syncedAtMillis !== undefined || status === 1 ? 'synced' as const : 'not-synced' as const
   const belongDate = snapshotDateLabel(startAtMillis ?? completeAtMillis)
@@ -803,6 +833,7 @@ function snapshotDetailFromChatRaw(raw: Record<string, unknown>, fallback: { ite
     ...(captureContext === undefined ? {} : { captureContext }),
     backgroundSound,
     ...(backgroundSoundFailureCode === undefined ? {} : { backgroundSoundFailureCode }),
+    ...(backgroundSoundUnresolved === undefined ? {} : { backgroundSoundUnresolved }),
     ...(locationLabel === undefined ? {} : { locationLabel }),
     ...(weather === undefined ? {} : { weather }),
     ...(altitudeMeters === undefined ? {} : { altitudeMeters }),
@@ -7689,10 +7720,13 @@ nextPublic = next
   }
 
   private async recordCreationSnapshot(recordUid: string, session: ArkmeSessionCredentials, signal?: AbortSignal): Promise<Record<string, unknown> | undefined> {
-    let cursor = 0
+    // Query version < 2 directly via the (owner, record, version) index so silent refreshes on
+    // heavily edited records read at most 1 revision row instead of paging the full history.
+    let cursor = 2
+    let limit = 1
     for (;;) {
       const page = await this.runtime.authenticatedPost<Record<string, unknown>>('/api/v1/records/revisions/query',
-        {record_uid:recordUid,limit:50,cursor_version:cursor},session,signal)
+        {record_uid:recordUid,limit,cursor_version:cursor},session,signal)
       if (typeof page.record_uid === 'string' && page.record_uid !== recordUid) throw new ArkmePluginError('message-snapshot-detail-mismatch','快记创建环境身份不一致',false,502)
       for (const row of listValue(page.items)) {
         const item = objectValue(row)
@@ -7702,6 +7736,7 @@ nextPublic = next
       const next = numberValue(page.next_cursor_version)
       if (page.has_more !== true || next <= 0 || cursor > 0 && next >= cursor) return undefined
       cursor = next
+      limit = 50
     }
   }
 
@@ -7880,65 +7915,90 @@ nextPublic = next
     }
     if (options.locationOnly) return detail
     const backgroundValues = snapshotBackgroundValuesFromChatRaw(raw)
-    if (detail.backgroundSound === 'failed') return detail
-    if (detail.backgroundSound === 'uploading') {
-      if (lostCreationBackgroundSlotUids.length === 0) return detail
-      let recovered: Awaited<ReturnType<MediaService['issueCreationBackgroundAudioMedia']>>
+    const lostSlotSet = new Set(lostCreationBackgroundSlotUids)
+    const orderedSlots = snapshotBackgroundOrderedSlots(backgroundValues, lostSlotSet)
+    const readyAssetSlots = orderedSlots.filter((slot): slot is Extract<ArkmeSnapshotBackgroundSlot, { kind: 'asset' }> => slot.kind === 'asset')
+    const creationRecoverySlots = orderedSlots.filter((slot): slot is Extract<ArkmeSnapshotBackgroundSlot, { kind: 'creation_slot' }> => slot.kind === 'creation_slot')
+    if (readyAssetSlots.length === 0 && creationRecoverySlots.length === 0) return detail
+
+    let issuedAssets: Awaited<ReturnType<MediaService['issueSearchAudioMedia']>> = new Map()
+    if (readyAssetSlots.length > 0) {
       try {
-        recovered = await this.media.issueCreationBackgroundAudioMedia(
+        issuedAssets = await this.media.issueSearchAudioMedia(
+          readyAssetSlots.map(asset => ({ recordUid: reference.recordUid, fileAssetUid: asset.fileAssetUid })),
+          options.signal,
+        )
+      } catch (error) {
+        // Media playback is an optional snapshot enrichment, but caller
+        // cancellation still owns the entire interactive read.
+        if (options.signal?.aborted === true) throw error
+      }
+    }
+
+    let recoveredCreationAssets: Awaited<ReturnType<MediaService['issueCreationBackgroundAudioMedia']>> = new Map()
+    if (creationRecoverySlots.length > 0) {
+      try {
+        recoveredCreationAssets = await this.media.issueCreationBackgroundAudioMedia(
           reference.recordUid,
-          lostCreationBackgroundSlotUids,
+          creationRecoverySlots.map(slot => slot.creationAttachmentUid),
           options.signal,
         )
       } catch (error) {
         if (options.signal?.aborted === true) throw error
-        return detail
-      }
-      if (recovered.length === 0) return detail
-      const issuedDurationSeconds = recovered.every(item => item.durationSeconds !== undefined)
-        ? recovered.reduce((total, item) => total + (item.durationSeconds ?? 0), 0)
-        : undefined
-      const durationSeconds = issuedDurationSeconds
-        ?? (detail.recordDurationMillis === undefined ? undefined : detail.recordDurationMillis / 1_000)
-      return {
-        ...detail,
-        backgroundSound: 'available',
-        backgroundSoundPlayback: {
-          mediaRefs: recovered.map(item => item.mediaRef),
-          amplitudes: snapshotBackgroundAmplitudes(backgroundValues),
-          ...(durationSeconds === undefined || durationSeconds <= 0 ? {} : { durationSeconds }),
-        },
       }
     }
-    const backgroundAssets = snapshotBackgroundMediaAssets(backgroundValues)
-    if (backgroundAssets.length === 0) return detail
-    let issued: Awaited<ReturnType<MediaService['issueSearchAudioMedia']>>
-    try {
-      issued = await this.media.issueSearchAudioMedia(
-        backgroundAssets.map(asset => ({ recordUid: reference.recordUid, fileAssetUid: asset.fileAssetUid })),
-        options.signal,
-      )
-    } catch (error) {
-      // Media playback is an optional snapshot enrichment, but caller
-      // cancellation still owns the entire interactive read.
-      if (options.signal?.aborted === true) throw error
+
+    // Pure non-progressive multi-segment records keep the strict all-or-nothing completeness rule.
+    const hasProgressiveOrRecoverySlots = orderedSlots.some(slot => slot.kind !== 'asset')
+    const resolvedMedia: ArkmeIssuedAudioMedia[] = []
+    const seenResolvedAssets = new Set<string>()
+    let missingReadyAssetCount = 0
+    let unrecoveredCreationSlotCount = 0
+    for (const slot of orderedSlots) {
+      if (slot.kind === 'asset') {
+        const media = issuedAssets.get(`${reference.recordUid}\0${slot.fileAssetUid}`)
+        if (media === undefined) {
+          missingReadyAssetCount += 1
+          continue
+        }
+        if (seenResolvedAssets.has(slot.fileAssetUid)) continue
+        seenResolvedAssets.add(slot.fileAssetUid)
+        resolvedMedia.push(media)
+      } else if (slot.kind === 'creation_slot') {
+        const recovered = recoveredCreationAssets.get(slot.creationAttachmentUid)
+        if (recovered === undefined) {
+          unrecoveredCreationSlotCount += 1
+          continue
+        }
+        if (seenResolvedAssets.has(recovered.fileAssetUid)) continue
+        seenResolvedAssets.add(recovered.fileAssetUid)
+        resolvedMedia.push(recovered.media)
+      }
+    }
+
+    const stillHasUnresolvedSlots = orderedSlots.some(slot => slot.kind === 'unresolved') || unrecoveredCreationSlotCount > 0
+    if (resolvedMedia.length === 0 || (!hasProgressiveOrRecoverySlots && missingReadyAssetCount > 0)) {
       return detail
     }
-    const orderedMedia = backgroundAssets.map(asset => issued.get(`${reference.recordUid}\0${asset.fileAssetUid}`))
-    if (orderedMedia.some(item => item === undefined)) return detail
-    const completeMedia = orderedMedia.filter(item => item !== undefined)
-    const issuedDurationSeconds = completeMedia.every(item => item.durationSeconds !== undefined)
-      ? completeMedia.reduce((total, item) => total + (item.durationSeconds ?? 0), 0)
+    const issuedDurationSeconds = resolvedMedia.every(item => item.durationSeconds !== undefined)
+      ? resolvedMedia.reduce((total, item) => total + (item.durationSeconds ?? 0), 0)
       : undefined
     // Current generic-file display rows do not always retain media duration.
     // The record capture duration is the same owner fact used by the desktop
     // detail and is a better total fallback than one segment's metadata.
     const durationSeconds = issuedDurationSeconds
       ?? (detail.recordDurationMillis === undefined ? undefined : detail.recordDurationMillis / 1_000)
+    const {
+      backgroundSoundFailureCode: _clearedFailureCode,
+      backgroundSoundUnresolved: _previousUnresolved,
+      ...baseDetail
+    } = detail
     return {
-      ...detail,
+      ...baseDetail,
+      backgroundSound: 'available',
+      ...(stillHasUnresolvedSlots ? { backgroundSoundUnresolved: true } : {}),
       backgroundSoundPlayback: {
-        mediaRefs: completeMedia.map(item => item.mediaRef),
+        mediaRefs: resolvedMedia.map(item => item.mediaRef),
         amplitudes: snapshotBackgroundAmplitudes(backgroundValues),
         ...(durationSeconds === undefined || durationSeconds <= 0 ? {} : { durationSeconds }),
       },

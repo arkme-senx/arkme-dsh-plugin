@@ -1638,7 +1638,7 @@ export class ArkmeChatTimelineDeltaStore {
           ? {
             revision: previous.revision + 1,
             invalidationRevision: previous.invalidationRevision + 1,
-            ...(overflow || reset === 'recheck' || reset === 'restricted'
+            ...(reset === 'recheck' || reset === 'restricted'
               ? { fullInvalidationRevision: (previous.fullInvalidationRevision ?? 0) + 1 }
               : {}),
             windowMutationRevision: previous.windowMutationRevision + 1,
@@ -1664,7 +1664,6 @@ export class ArkmeChatTimelineDeltaStore {
         syncChangeBytes: 0,
         revision: source.revision + 1,
         invalidationRevision: source.invalidationRevision + 1,
-        fullInvalidationRevision: (source.fullInvalidationRevision ?? 0) + 1,
         windowMutationRevision: source.windowMutationRevision + 1,
       })
       bytes -= source.syncChangeBytes
@@ -1713,6 +1712,7 @@ export class ArkmeChatTimelineDeltaStore {
         items: [...visibleItems],
         removedItemKeys,
         invalidationRevision: previous?.invalidationRevision ?? 0,
+        ...(previous?.fullInvalidationRevision ? { fullInvalidationRevision: previous.fullInvalidationRevision } : {}),
         windowMutationRevision: previous?.windowMutationRevision ?? 0,
         ...(update.source.latestSequence === undefined ? {} : { latestSequence: update.source.latestSequence }),
       })

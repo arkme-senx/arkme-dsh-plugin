@@ -478,6 +478,7 @@ import { ArkmeMessageSnapshotDialog, arkmeCanOpenMessageSnapshot } from './Arkme
 import {
   ArkmeMessageSnapshotRefreshController,
   arkmeMessageSnapshotLiveSignal,
+  arkmeSnapshotHasUnresolvedBackground,
 } from './message-snapshot-live-refresh.js'
 import { ArkmeMessageReportDialog, arkmeCanReportTimelineMessage } from './ArkmeMessageReportDialog.js'
 import {
@@ -9608,7 +9609,9 @@ export function ArkmeSurface({
     })
   }, [chatDelta, closeMessageMenu, conversationKey, fetchMessageSnapshotDetail, source, sourceIsChat])
   const snapshotActionRef = snapshot?.actionRef
-  const snapshotBackgroundState = snapshot?.detail?.backgroundSound
+  const snapshotHasUnresolvedBackground = snapshot?.detail === undefined
+    ? undefined
+    : arkmeSnapshotHasUnresolvedBackground(snapshot.detail)
   const snapshotItemChangeVersion = sourceIsChat && snapshot !== undefined
     ? arkmeChatTimelineDelta.getItemChangeVersion(conversationKey, snapshot.item.timelineItemKey ?? '')
     : 0
@@ -9626,7 +9629,7 @@ export function ArkmeSurface({
       sourceRef: source?.sourceRef,
       actionRef: snapshotActionRef,
       liveSignal: snapshotLiveSignal,
-      backgroundState: snapshotBackgroundState,
+      hasUnresolvedBackground: snapshotHasUnresolvedBackground,
       fetchDetail: fetchMessageSnapshotDetail,
       isActive: () => activeConversationRef.current,
       onDetail: detail => {
@@ -9637,7 +9640,16 @@ export function ArkmeSurface({
         })
       },
     })
-  }, [activeConversation, fetchMessageSnapshotDetail, snapshotActionRef, snapshotBackgroundState, snapshotLiveSignal, source?.sourceRef])
+  }, [
+    activeConversation,
+    fetchMessageSnapshotDetail,
+    snapshotActionRef,
+    snapshotHasUnresolvedBackground,
+    snapshotLiveSignal.broadSignal,
+    snapshotLiveSignal.observedTargetItemSig,
+    snapshotLiveSignal.targetSignal,
+    source?.sourceRef,
+  ])
   const openMessageReport = useCallback((item: ArkmeTimelineItem) => {
     if (!activeConversationRef.current) return
     closeMessageMenu()

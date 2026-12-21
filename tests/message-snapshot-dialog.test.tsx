@@ -1,6 +1,8 @@
 import { renderToStaticMarkup } from 'react-dom/server'
+import TestRenderer, { act } from 'react-test-renderer'
 import { describe, expect, it } from 'vitest'
 import { ArkmeMessageSnapshotDialogContent, arkmeCanOpenMessageSnapshot, arkmeMessageSnapshotWaveformHeights } from '../src/client/ArkmeMessageSnapshotDialog.js'
+import { ArkmeVoiceContent } from '../src/client/ArkmeVoiceContent.js'
 import type { ArkmeTimelineItem } from '../src/types.js'
 
 const item: ArkmeTimelineItem = {
@@ -119,6 +121,41 @@ describe('message snapshot dialog', () => {
     expect(markup.match(/data-arkme-snapshot-waveform-bar="true"/g)).toHaveLength(30)
     expect(markup).toContain('/arkme-self/api/media?ref=opaque%20segment%2F1')
     expect(arkmeMessageSnapshotWaveformHeights(amplitudes)).toHaveLength(30)
+  })
+
+  it('preserves the mounted ArkmeVoiceContent audio instance when progressive background segments append to the playlist', () => {
+    let renderer!: TestRenderer.ReactTestRenderer
+    act(() => {
+      renderer = TestRenderer.create(<ArkmeVoiceContent
+        sourceKey="snapshot-background:rec-multi"
+        playlist={['/arkme-self/api/media?ref=seg-1']}
+        durationSeconds={4}
+        contentLabel="背景音"
+      />)
+    })
+    const initialAudio = renderer.root.findByType('audio')
+    act(() => {
+      renderer.update(<ArkmeVoiceContent
+        sourceKey="snapshot-background:rec-multi"
+        playlist={['/arkme-self/api/media?ref=seg-1', '/arkme-self/api/media?ref=seg-2']}
+        durationSeconds={9}
+        contentLabel="背景音"
+      />)
+    })
+    // Prefix extension MUST keep the exact same mounted audio fiber instead of interrupting playback.
+    expect(renderer.root.findByType('audio')).toBe(initialAudio)
+
+    // Replacing segment 0 MUST remount cleanly.
+    act(() => {
+      renderer.update(<ArkmeVoiceContent
+        sourceKey="snapshot-background:rec-multi"
+        playlist={['/arkme-self/api/media?ref=seg-other']}
+        durationSeconds={5}
+        contentLabel="背景音"
+      />)
+    })
+    expect(renderer.root.findByType('audio')).not.toBe(initialAudio)
+    act(() => { renderer.unmount() })
   })
 
   it('does not offer microphone enablement to free or unresolved memberships', () => {

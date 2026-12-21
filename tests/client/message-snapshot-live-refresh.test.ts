@@ -3,6 +3,8 @@ import { ArkmeChatTimelineDeltaStore } from '../../src/client/chat-directory-sto
 import {
   ArkmeMessageSnapshotRefreshController,
   arkmeMessageSnapshotLiveSignal,
+  arkmeSnapshotHasUnresolvedBackground,
+  type ArkmeMessageSnapshotLiveSignal,
 } from '../../src/client/message-snapshot-live-refresh.js'
 import type { ArkmeMessageSnapshotDetail, ArkmeTimelineItem } from '../../src/types.js'
 
@@ -28,6 +30,14 @@ function makeDetail(backgroundSound: ArkmeMessageSnapshotDetail['backgroundSound
   }
 }
 
+function sig(targetSignal: string, broadSignal = 'chat-broad:0||0', observedTargetItemSig?: string): ArkmeMessageSnapshotLiveSignal {
+  return {
+    targetSignal,
+    broadSignal,
+    ...(observedTargetItemSig === undefined ? {} : { observedTargetItemSig }),
+  }
+}
+
 function deferred<T>() {
   let resolve!: (value: T) => void
   let reject!: (reason?: unknown) => void
@@ -36,7 +46,7 @@ function deferred<T>() {
 }
 
 describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController', () => {
-  it('ignores unrelated chat messages while reacting precisely to P2.2 syncChanges, target timeline-changed, and full invalidation', () => {
+  it('preserves fullInvalidationRevision across unrelated publish, ignores target departure from rolling chatDelta.items, and tracks P2.2 / timeline-changed precisely', () => {
     const store = new ArkmeChatTimelineDeltaStore()
     store.activateAccount('prod:42')
     const signalOf = (chatUiRevision = 0, sourceProjectionRevision = 0, sourceIsChat = true) => arkmeMessageSnapshotLiveSignal({
@@ -48,13 +58,30 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
       sourceProjectionRevision,
     })
 
-    const initial = signalOf()
+    // Place target in rolling delta window first, then overwrite with unrelated publish + invalidation.
+    store.publish([{
+      source: { sourceRef: 'src-1', sourceKey: SOURCE_KEY, latestSequence: 10 },
+      items: [TARGET_ITEM],
+    }])
+    const withTargetInWindow = signalOf()
+    expect(withTargetInWindow.observedTargetItemSig).toBeDefined()
 
-    // Unrelated message publish, timeline-changed, and P2.2 sync projection must NOT alter the signal.
+    // Trigger whole-conversation invalidation, then immediately publish unrelated message.
+    store.invalidateWindows([SOURCE_KEY])
+    const afterInvalidation = signalOf()
+    expect(afterInvalidation.broadSignal).not.toBe(withTargetInWindow.broadSignal)
+
     store.publish([{
       source: { sourceRef: 'src-1', sourceKey: SOURCE_KEY, latestSequence: 11 },
       items: [{ ...TARGET_ITEM, itemUid: 'rec-other-1', timelineItemKey: 'rel-other-1', textContent: '别人说话 1' }],
     }])
+    const afterUnrelatedPublish = signalOf()
+    // fullInvalidationRevision MUST survive publish without reverting to 0.
+    expect(afterUnrelatedPublish.broadSignal).toBe(afterInvalidation.broadSignal)
+    expect(afterUnrelatedPublish.targetSignal).toBe(afterInvalidation.targetSignal)
+    expect(afterUnrelatedPublish.observedTargetItemSig).toBeUndefined()
+
+    // Unrelated timeline-changed and P2.2 sync projection must NOT alter either signal.
     store.applyTimelineChange({
       sourceKey: SOURCE_KEY,
       timelineItemKey: 'rel-other-2',
@@ -72,17 +99,17 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
         item: { ...TARGET_ITEM, itemUid: 'rec-other-3', timelineItemKey: 'rel-other-3' },
       }],
     }])
-    expect(signalOf()).toBe(initial)
+    expect(signalOf()).toEqual(afterUnrelatedPublish)
 
-    // P2.2 sync projection targeting our message MUST change the signal even when chatDelta.revision does not increment.
+    // P2.2 sync projection targeting our message MUST change targetSignal even when chatDelta.revision does not increment.
     store.applySyncProjections([{
       sourceKey: SOURCE_KEY,
       changes: [{ itemKey: 'rel-target', revision: 11, version: 2, item: TARGET_ITEM }],
     }])
     const afterSync = signalOf()
-    expect(afterSync).not.toBe(initial)
+    expect(afterSync.targetSignal).not.toBe(afterUnrelatedPublish.targetSignal)
 
-    // timeline-changed(extended) targeting our message MUST change the signal.
+    // timeline-changed(extended) targeting our message MUST change targetSignal.
     store.applyTimelineChange({
       sourceKey: SOURCE_KEY,
       timelineItemKey: 'rel-target',
@@ -92,9 +119,9 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
       throughSequence: 12,
     })
     const afterExtended = signalOf()
-    expect(afterExtended).not.toBe(afterSync)
+    expect(afterExtended.targetSignal).not.toBe(afterSync.targetSignal)
 
-    // timeline-changed(deleted) resets itemChangeVersion to 0 and should not be treated as a ready background update.
+    // timeline-changed(deleted) resets itemChangeVersion to 0.
     expect(store.getItemChangeVersion(SOURCE_KEY, 'rel-target')).toBe(3)
     store.applyTimelineChange({
       sourceKey: SOURCE_KEY,
@@ -106,61 +133,251 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
     })
     expect(store.getItemChangeVersion(SOURCE_KEY, 'rel-target')).toBe(0)
 
-    // Whole-conversation invalidation bumps fullInvalidationRevision.
-    const beforeInv = signalOf()
-    store.invalidateWindows([SOURCE_KEY])
-    expect(signalOf()).not.toBe(beforeInv)
-
-    // Non-chat personal record source tracks sourceProjectionRevision.
-    expect(signalOf(0, 1, false)).not.toBe(signalOf(0, 2, false))
+    // Non-chat personal record source tracks sourceProjectionRevision via broadSignal.
+    expect(signalOf(0, 1, false).broadSignal).not.toBe(signalOf(0, 2, false).broadSignal)
   })
 
-  it('eliminates the open-in-flight race by running one follow-up silent refresh when an update arrives before initial detail returns', async () => {
+  it('does not trigger a refresh when target disappears from rolling chatDelta.items due to an unrelated publish', async () => {
     const controller = new ArkmeMessageSnapshotRefreshController()
-    const first = deferred<ArkmeMessageSnapshotDetail>()
-    const second = deferred<ArkmeMessageSnapshotDetail>()
+    const fetchDetail = vi.fn().mockResolvedValue(makeDetail('uploading'))
+    controller.open({
+      sourceRef: 'src-1',
+      actionRef: 'action-target',
+      liveSignal: sig('chat-target:|0', 'chat-broad:0||0', '1:7:action-target'),
+      fetchDetail,
+      isActive: () => true,
+      onDetail: vi.fn(),
+      onError: vi.fn(),
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(fetchDetail).toHaveBeenCalledTimes(1)
+
+    // Target leaves rolling chatDelta.items window when another message publishes: 0 extra fetches.
+    controller.observe({
+      active: true,
+      sourceRef: 'src-1',
+      actionRef: 'action-target',
+      liveSignal: sig('chat-target:|0', 'chat-broad:0||0', undefined),
+      hasUnresolvedBackground: true,
+      fetchDetail,
+      isActive: () => true,
+      onDetail: vi.fn(),
+    })
+    await Promise.resolve()
+    expect(fetchDetail).toHaveBeenCalledTimes(1)
+  })
+
+  it('isolates broad account/focus refresh budget from target-message budget so broad churn never starves the real completion event', async () => {
+    const controller = new ArkmeMessageSnapshotRefreshController({
+      maxBroadRefreshes: 2,
+      maxTargetRefreshes: 5,
+      retryDelaysMs: [],
+    })
     const fetchDetail = vi.fn()
-      .mockReturnValueOnce(first.promise)
-      .mockReturnValueOnce(second.promise)
+      .mockResolvedValueOnce(makeDetail('uploading'))
+      .mockResolvedValueOnce(makeDetail('uploading'))
+      .mockResolvedValueOnce(makeDetail('uploading'))
+      .mockResolvedValueOnce(makeDetail('available'))
     const received: ArkmeMessageSnapshotDetail[] = []
 
     controller.open({
       sourceRef: 'src-1',
       actionRef: 'action-target',
-      liveSignal: 'chat:v1',
+      liveSignal: sig('chat-target:v1', 'chat-broad:0||0'),
       fetchDetail,
       isActive: () => true,
       onDetail: detail => { received.push(detail) },
       onError: vi.fn(),
     })
+    await Promise.resolve()
+    await Promise.resolve()
 
-    // Realtime signal arrives BEFORE the initial open fetch resolves.
+    // Exhaust broad budget with 5 unrelated account/focus revisions -> only 2 broad refreshes run.
+    for (let rev = 1; rev <= 5; rev += 1) {
+      controller.observe({
+        active: true,
+        sourceRef: 'src-1',
+        actionRef: 'action-target',
+        liveSignal: sig('chat-target:v1', `chat-broad:0||${String(rev)}`),
+        hasUnresolvedBackground: true,
+        fetchDetail,
+        isActive: () => true,
+        onDetail: detail => { received.push(detail) },
+      })
+      await Promise.resolve()
+      await Promise.resolve()
+    }
+    expect(fetchDetail).toHaveBeenCalledTimes(3) // 1 open + 2 capped broad refreshes
+
+    // Real target completion event arrives -> target budget is untouched and MUST refresh immediately.
     controller.observe({
       active: true,
       sourceRef: 'src-1',
       actionRef: 'action-target',
-      liveSignal: 'chat:v2',
-      backgroundState: undefined,
+      liveSignal: sig('chat-target:v2', 'chat-broad:0||5'),
+      hasUnresolvedBackground: true,
       fetchDetail,
       isActive: () => true,
       onDetail: detail => { received.push(detail) },
     })
-    expect(fetchDetail).toHaveBeenCalledTimes(1)
-
-    // Initial fetch resolves with stale `uploading`: controller must immediately follow up once.
-    first.resolve(makeDetail('uploading'))
     await Promise.resolve()
     await Promise.resolve()
-    expect(received.map(d => d.backgroundSound)).toEqual(['uploading'])
-    expect(fetchDetail).toHaveBeenCalledTimes(2)
-
-    second.resolve(makeDetail('available'))
-    await Promise.resolve()
-    await Promise.resolve()
-    expect(received.map(d => d.backgroundSound)).toEqual(['uploading', 'available'])
+    expect(fetchDetail).toHaveBeenCalledTimes(4)
+    expect(received.at(-1)?.backgroundSound).toBe('available')
   })
 
-  it('coalesces burst signals into single-flight silent refreshes without aborting an in-flight read and stops once available', async () => {
+  it('retries a lone terminal completion signal after a transient fetch failure with bounded backoff and cancels timer on close', async () => {
+    const timers = new Map<number, () => void>()
+    let nextTimerId = 1
+    const controller = new ArkmeMessageSnapshotRefreshController({
+      retryDelaysMs: [1_500, 3_000],
+      scheduleTimer: callback => {
+        const id = nextTimerId++
+        timers.set(id, callback)
+        return id
+      },
+      clearTimer: handle => { timers.delete(handle as number) },
+    })
+    const fetchDetail = vi.fn()
+      .mockResolvedValueOnce(makeDetail('uploading'))
+      .mockRejectedValueOnce(new Error('transient 502'))
+      .mockResolvedValueOnce(makeDetail('available'))
+    const received: ArkmeMessageSnapshotDetail[] = []
+    const onError = vi.fn()
+
+    controller.open({
+      sourceRef: 'src-1',
+      actionRef: 'action-target',
+      liveSignal: sig('chat-target:v1'),
+      fetchDetail,
+      isActive: () => true,
+      onDetail: detail => { received.push(detail) },
+      onError,
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // Terminal completion event arrives, first fetch fails transiently, NO further events ever arrive.
+    controller.observe({
+      active: true,
+      sourceRef: 'src-1',
+      actionRef: 'action-target',
+      liveSignal: sig('chat-target:v2'),
+      hasUnresolvedBackground: true,
+      fetchDetail,
+      isActive: () => true,
+      onDetail: detail => { received.push(detail) },
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(fetchDetail).toHaveBeenCalledTimes(2)
+    expect(onError).not.toHaveBeenCalled()
+    expect(timers.size).toBe(1)
+
+    // Backoff timer fires and recovers the terminal event without any new push.
+    const retryCallback = [...timers.values()][0]!
+    timers.clear()
+    retryCallback()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(fetchDetail).toHaveBeenCalledTimes(3)
+    expect(received.at(-1)?.backgroundSound).toBe('available')
+    expect(timers.size).toBe(0)
+
+    // Verify close() cancels any pending retry timer cleanly.
+    const fetchAlwaysFail = vi.fn()
+      .mockResolvedValueOnce(makeDetail('uploading'))
+      .mockRejectedValueOnce(new Error('transient'))
+    controller.open({
+      sourceRef: 'src-1',
+      actionRef: 'action-2',
+      liveSignal: sig('chat-target:a1'),
+      fetchDetail: fetchAlwaysFail,
+      isActive: () => true,
+      onDetail: vi.fn(),
+      onError: vi.fn(),
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    controller.observe({
+      active: true,
+      sourceRef: 'src-1',
+      actionRef: 'action-2',
+      liveSignal: sig('chat-target:a2'),
+      hasUnresolvedBackground: true,
+      fetchDetail: fetchAlwaysFail,
+      isActive: () => true,
+      onDetail: vi.fn(),
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(timers.size).toBe(1)
+    controller.close()
+    expect(timers.size).toBe(0)
+  })
+
+  it('continues refreshing partial multi-segment available snapshots until all slots resolve, then stops', async () => {
+    const controller = new ArkmeMessageSnapshotRefreshController()
+    const firstReady = makeDetail('available', {
+      backgroundSoundUnresolved: true,
+      backgroundSoundPlayback: { mediaRefs: ['seg-a'], amplitudes: [0.5] },
+    })
+    const allReady = makeDetail('available', {
+      backgroundSoundPlayback: { mediaRefs: ['seg-a', 'seg-b'], amplitudes: [0.5, 0.8] },
+    })
+    expect(arkmeSnapshotHasUnresolvedBackground(firstReady)).toBe(true)
+    expect(arkmeSnapshotHasUnresolvedBackground(allReady)).toBe(false)
+
+    const fetchDetail = vi.fn()
+      .mockResolvedValueOnce(firstReady)
+      .mockResolvedValueOnce(allReady)
+    const received: ArkmeMessageSnapshotDetail[] = []
+
+    controller.open({
+      sourceRef: 'src-1',
+      actionRef: 'action-multi',
+      liveSignal: sig('chat-target:v1'),
+      fetchDetail,
+      isActive: () => true,
+      onDetail: detail => { received.push(detail) },
+      onError: vi.fn(),
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // Segment B finishes -> controller MUST refresh despite backgroundSound === 'available'.
+    controller.observe({
+      active: true,
+      sourceRef: 'src-1',
+      actionRef: 'action-multi',
+      liveSignal: sig('chat-target:v2'),
+      hasUnresolvedBackground: true,
+      fetchDetail,
+      isActive: () => true,
+      onDetail: detail => { received.push(detail) },
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(fetchDetail).toHaveBeenCalledTimes(2)
+    expect(received.at(-1)?.backgroundSoundPlayback?.mediaRefs).toEqual(['seg-a', 'seg-b'])
+
+    // Subsequent events stop once all segments converged.
+    controller.observe({
+      active: true,
+      sourceRef: 'src-1',
+      actionRef: 'action-multi',
+      liveSignal: sig('chat-target:v3'),
+      hasUnresolvedBackground: false,
+      fetchDetail,
+      isActive: () => true,
+      onDetail: detail => { received.push(detail) },
+    })
+    await Promise.resolve()
+    expect(fetchDetail).toHaveBeenCalledTimes(2)
+  })
+
+  it('eliminates the open-in-flight race and coalesces burst signals without aborting an in-flight silent refresh', async () => {
     const controller = new ArkmeMessageSnapshotRefreshController()
     const openReq = deferred<ArkmeMessageSnapshotDetail>()
     const silent1 = deferred<ArkmeMessageSnapshotDetail>()
@@ -178,36 +395,36 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
     controller.open({
       sourceRef: 'src-1',
       actionRef: 'action-target',
-      liveSignal: 'chat:s0',
+      liveSignal: sig('chat-target:s0'),
       fetchDetail,
       isActive: () => true,
       onDetail,
       onError: vi.fn(),
     })
+
+    // Signal s1 arrives BEFORE open resolves.
+    controller.observe({
+      active: true,
+      sourceRef: 'src-1',
+      actionRef: 'action-target',
+      liveSignal: sig('chat-target:s1'),
+      hasUnresolvedBackground: undefined,
+      fetchDetail,
+      isActive: () => true,
+      onDetail,
+    })
     openReq.resolve(makeDetail('uploading'))
     await Promise.resolve()
     await Promise.resolve()
-
-    // First signal starts silent refresh #1.
-    controller.observe({
-      active: true,
-      sourceRef: 'src-1',
-      actionRef: 'action-target',
-      liveSignal: 'chat:s1',
-      backgroundState: 'uploading',
-      fetchDetail,
-      isActive: () => true,
-      onDetail,
-    })
     expect(fetchDetail).toHaveBeenCalledTimes(2)
 
-    // Burst signals s2 & s3 arrive while silent #1 is still in flight: MUST NOT abort silent #1!
+    // Burst signals s2 & s3 arrive while silent #1 is in flight -> MUST NOT abort silent #1.
     controller.observe({
       active: true,
       sourceRef: 'src-1',
       actionRef: 'action-target',
-      liveSignal: 'chat:s2',
-      backgroundState: 'uploading',
+      liveSignal: sig('chat-target:s2'),
+      hasUnresolvedBackground: true,
       fetchDetail,
       isActive: () => true,
       onDetail,
@@ -216,8 +433,8 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
       active: true,
       sourceRef: 'src-1',
       actionRef: 'action-target',
-      liveSignal: 'chat:s3',
-      backgroundState: 'uploading',
+      liveSignal: sig('chat-target:s3'),
+      hasUnresolvedBackground: true,
       fetchDetail,
       isActive: () => true,
       onDetail,
@@ -225,91 +442,14 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
     expect(signals[1]!.aborted).toBe(false)
     expect(fetchDetail).toHaveBeenCalledTimes(2)
 
-    // Silent #1 finishes still uploading -> coalesced follow-up silent #2 launches once.
     silent1.resolve(makeDetail('uploading'))
     await Promise.resolve()
     await Promise.resolve()
     expect(fetchDetail).toHaveBeenCalledTimes(3)
 
-    // Silent #2 finishes available -> further signals must NOT trigger extra requests.
     silent2.resolve(makeDetail('available'))
     await Promise.resolve()
     await Promise.resolve()
-    controller.observe({
-      active: true,
-      sourceRef: 'src-1',
-      actionRef: 'action-target',
-      liveSignal: 'chat:s4',
-      backgroundState: 'available',
-      fetchDetail,
-      isActive: () => true,
-      onDetail,
-    })
-    expect(fetchDetail).toHaveBeenCalledTimes(3)
     expect(received.map(d => d.backgroundSound)).toEqual(['uploading', 'uploading', 'available'])
-  })
-
-  it('aborts and discards late responses on close or reopen, keeps state on transient errors, and enforces the silent refresh cap', async () => {
-    const controller = new ArkmeMessageSnapshotRefreshController({ maxSilentRefreshes: 2 })
-    const openReq = deferred<ArkmeMessageSnapshotDetail>()
-    const signals: AbortSignal[] = []
-    const fetchDetail = vi.fn((_src: string, _act: string, signal: AbortSignal) => {
-      signals.push(signal)
-      return openReq.promise
-    })
-    const onDetail = vi.fn()
-    const onError = vi.fn()
-
-    controller.open({
-      sourceRef: 'src-1',
-      actionRef: 'action-1',
-      liveSignal: 'chat:0',
-      fetchDetail,
-      isActive: () => true,
-      onDetail,
-      onError,
-    })
-    controller.close()
-    expect(signals[0]!.aborted).toBe(true)
-    openReq.resolve(makeDetail('available'))
-    await Promise.resolve()
-    await Promise.resolve()
-    expect(onDetail).not.toHaveBeenCalled()
-
-    // Reopen and verify transient silent error does not invoke onError or tight-loop, and cap stops at 2.
-    const fetchCapped = vi.fn()
-      .mockResolvedValueOnce(makeDetail('failed', { backgroundSoundFailureCode: 'upload_expired' }))
-      .mockRejectedValueOnce(new Error('network blip'))
-      .mockResolvedValueOnce(makeDetail('failed', { backgroundSoundFailureCode: 'upload_expired' }))
-    controller.open({
-      sourceRef: 'src-1',
-      actionRef: 'action-2',
-      liveSignal: 'chat:a0',
-      fetchDetail: fetchCapped,
-      isActive: () => true,
-      onDetail,
-      onError,
-    })
-    await Promise.resolve()
-    await Promise.resolve()
-    expect(onDetail).toHaveBeenCalledTimes(1)
-
-    for (const sig of ['chat:a1', 'chat:a2', 'chat:a3', 'chat:a4']) {
-      controller.observe({
-        active: true,
-        sourceRef: 'src-1',
-        actionRef: 'action-2',
-        liveSignal: sig,
-        backgroundState: 'failed',
-        fetchDetail: fetchCapped,
-        isActive: () => true,
-        onDetail,
-      })
-      await Promise.resolve()
-      await Promise.resolve()
-    }
-    // 1 initial open + at most 2 capped silent refreshes = 3 total calls; transient error never surfaced as fatal dialog error.
-    expect(fetchCapped).toHaveBeenCalledTimes(3)
-    expect(onError).not.toHaveBeenCalled()
   })
 })

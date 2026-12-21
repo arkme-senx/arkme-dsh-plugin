@@ -703,10 +703,27 @@ it('proxies favorite clips with fresh authorization, Range and no-store, rejecti
   expect(fetchImpl).toHaveBeenCalledOnce()
 })
 
-it('recovers finalized role=4 creation background audio by creation_attachment_uid while rejecting ordinary or undelivered items', async () => {
-  const authenticatedPost = vi.fn(async () => ({
-    items: [{
+it('recovers finalized role=4 creation background audio via single-record /media/list while rejecting locked, ordinary, untrusted, or undelivered items', async () => {
+  const authenticatedPost = vi.fn(async (path: string, body: Record<string, unknown>) => {
+    expect(path).toBe('/api/v1/records/media/list')
+    if (body.record_uid === 'rec-bg-locked') {
+      return {
+        record_uid: 'rec-bg-locked',
+        content_access_state: 2,
+        items: [{
+          file_asset_uid: 'asset-locked',
+          creation_attachment_uid: 'pa-bg-1',
+          content_file_role: 4,
+          binding_type: 4,
+          delivery_state: 1,
+          mime_type: 'audio/mp4',
+          download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/locked.m4a',
+        }],
+      }
+    }
+    return {
       record_uid: 'rec-bg-1',
+      content_access_state: 1,
       items: [
         // Ordinary body audio with matching creation_attachment_uid must be ignored.
         {
@@ -738,6 +755,15 @@ it('recovers finalized role=4 creation background audio by creation_attachment_u
           mime_type: 'audio/mp4',
           download_url: 'https://evil.test/bg.m4a',
         },
+        // Later-added role=4 audio with no creation_attachment_uid must be ignored.
+        {
+          file_asset_uid: 'asset-bg-later',
+          content_file_role: 4,
+          binding_type: 4,
+          delivery_state: 1,
+          mime_type: 'audio/mp4',
+          download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/later.m4a',
+        },
         // Legitimate finalized role=4 creation background sound.
         {
           file_asset_uid: 'asset-bg-ok',
@@ -750,8 +776,8 @@ it('recovers finalized role=4 creation background audio by creation_attachment_u
           download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/bg.m4a',
         },
       ],
-    }],
-  }))
+    }
+  })
   const runtime = {
     config: { ...config, environment: 'test', richMediaRenderEnabled: true },
     requireSession: vi.fn(async () => ({ userId: 42, accessToken: 'fixture', refreshToken: 'fixture' })),
@@ -759,7 +785,11 @@ it('recovers finalized role=4 creation background audio by creation_attachment_u
   } as unknown as ServiceRuntime
   const media = new MediaService(runtime, {} as never, {} as never, {} as never)
   const issued = await media.issueCreationBackgroundAudioMedia('rec-bg-1', ['pa-bg-1', 'pa-bg-evil', 'pa-bg-missing'])
-  expect(issued).toHaveLength(1)
-  expect(issued[0]!.mediaRef).toMatch(/^arkme-media-v1\./)
-  expect(issued[0]!.durationSeconds).toBe(5)
+  expect([...issued.keys()]).toEqual(['pa-bg-1'])
+  expect(issued.get('pa-bg-1')!.fileAssetUid).toBe('asset-bg-ok')
+  expect(issued.get('pa-bg-1')!.media.mediaRef).toMatch(/^arkme-media-v1\./)
+  expect(issued.get('pa-bg-1')!.media.durationSeconds).toBe(5)
+
+  const locked = await media.issueCreationBackgroundAudioMedia('rec-bg-locked', ['pa-bg-1'])
+  expect(locked.size).toBe(0)
 })

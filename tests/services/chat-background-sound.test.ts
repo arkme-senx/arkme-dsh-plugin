@@ -283,14 +283,14 @@ describe('ChatService background-sound payload owner', () => {
     }
   })
 
-  it('short-circuits media reads for uploading/failed snapshots and recovers legacy edited creation slots via creation_attachment_uid', async () => {
+  it('short-circuits media reads for uploading/failed snapshots, marks partial readiness unresolved, queries v1 directly via cursor_version=2, and merges ordered direct + creation-recovered slots', async () => {
     const authenticatedPost = vi.fn()
-    const issueSearchAudioMedia = vi.fn(async () => new Map([
-      ['rec-partial\0srv-ready-1', { mediaRef: 'media-ref-ready-1', durationSeconds: 4.5 }],
-    ]))
-    const issueCreationBackgroundAudioMedia = vi.fn(async () => [
-      { mediaRef: 'media-ref-legacy-1', durationSeconds: 3.2 },
-    ])
+    const issueSearchAudioMedia = vi.fn(async (requests: Array<{ recordUid: string; fileAssetUid: string }>) => new Map(
+      requests.map(req => [`${req.recordUid}\0${req.fileAssetUid}`, { mediaRef: `media-ref-${req.fileAssetUid}`, durationSeconds: 4.5 }]),
+    ))
+    const issueCreationBackgroundAudioMedia = vi.fn(async (_recordUid: string, slotUids: readonly string[]) => new Map(
+      slotUids.map(uid => [uid, { fileAssetUid: `srv-recovered-${uid}`, media: { mediaRef: `media-ref-recovered-${uid}`, durationSeconds: 3.2 } }]),
+    ))
     const runtime = {
       config: { richMediaSendEnabled: true, maxTextLength: 20_000 },
       requireSession: vi.fn(async () => ({ userId: 42, accessToken: 'access', refreshToken: 'refresh' })),
@@ -322,7 +322,7 @@ describe('ChatService background-sound payload owner', () => {
       title: '',
     }))
 
-    // 1. Pending slot short-circuits media issuance.
+    // 1. Pending slot short-circuits media issuance and flags unresolved.
     authenticatedPost.mockImplementation(async (path: string) => {
       if (path === '/api/v1/records/detail') {
         return {
@@ -347,11 +347,12 @@ describe('ChatService background-sound payload owner', () => {
     })
     const uploadingDetail = await chat.messageSnapshotDetail('self-ref', 'rec-uploading')
     expect(uploadingDetail.backgroundSound).toBe('uploading')
+    expect(uploadingDetail.backgroundSoundUnresolved).toBe(true)
     expect(uploadingDetail.backgroundSoundPlayback).toBeUndefined()
     expect(issueSearchAudioMedia).not.toHaveBeenCalled()
     expect(issueCreationBackgroundAudioMedia).not.toHaveBeenCalled()
 
-    // 2. Partial multi-segment readiness issues only ready assets and omits failure code.
+    // 2. Partial multi-segment readiness issues only ready assets, omits failure code, and preserves backgroundSoundUnresolved=true.
     authenticatedPost.mockImplementation(async (path: string) => {
       if (path === '/api/v1/records/detail') {
         return {
@@ -387,48 +388,88 @@ describe('ChatService background-sound payload owner', () => {
     const partialDetail = await chat.messageSnapshotDetail('self-ref', 'rec-partial')
     expect(partialDetail.backgroundSound).toBe('available')
     expect(partialDetail.backgroundSoundFailureCode).toBeUndefined()
-    expect(partialDetail.backgroundSoundPlayback?.mediaRefs).toEqual(['media-ref-ready-1'])
+    expect(partialDetail.backgroundSoundUnresolved).toBe(true)
+    expect(partialDetail.backgroundSoundPlayback?.mediaRefs).toEqual(['media-ref-srv-ready-1'])
     expect(issueSearchAudioMedia).toHaveBeenCalledWith([{ recordUid: 'rec-partial', fileAssetUid: 'srv-ready-1' }], undefined)
 
-    // 3. Legacy edit dropped latest upload descriptor: recover via creation_attachment_uid.
-    authenticatedPost.mockImplementation(async (path: string) => {
+    // 3. Mixed edited creation record: B (sort_order=0) needs creation_attachment_uid recovery,
+    //    A (sort_order=1) resolves directly via latest payload, C is later-added same-size audio (must be excluded),
+    //    and revision lookup uses indexed cursor_version=2, limit=1 directly.
+    issueSearchAudioMedia.mockClear()
+    issueCreationBackgroundAudioMedia.mockClear()
+    const revisionBodies: Record<string, unknown>[] = []
+    authenticatedPost.mockImplementation(async (path: string, body: Record<string, unknown>) => {
       if (path === '/api/v1/records/detail') {
         return {
           record_core: {
-            record_uid: 'rec-legacy-edit',
+            record_uid: 'rec-mixed-edit',
             owner_user_id: 42,
             status: 1,
-            version: 3,
+            version: 60,
             has_manual_edit: true,
-            text_content: '已编辑',
-            content_payload: { media_refs: [] },
+            text_content: '已编辑多次',
+            content_payload: {
+              media_refs: [
+                {
+                  file_asset_uid: 'srv-a',
+                  content_file_role: 4,
+                  binding_type: 4,
+                  sort_order: 1,
+                  upload: { attachment_uid: 'pa-a', generation: 1, kind: 2, state: 'ready', size: 9_600 },
+                },
+                {
+                  file_asset_uid: 'srv-c-later',
+                  content_file_role: 4,
+                  binding_type: 4,
+                  sort_order: 2,
+                  upload: { attachment_uid: 'pa-c-later', generation: 1, kind: 2, state: 'ready', size: 9_600 },
+                },
+              ],
+            },
           },
         }
       }
       if (path === '/api/v1/records/revisions/query') {
+        revisionBodies.push(body)
         return {
-          record_uid: 'rec-legacy-edit',
+          record_uid: 'rec-mixed-edit',
           items: [{
-            record_uid: 'rec-legacy-edit',
+            record_uid: 'rec-mixed-edit',
             revision_uid: 'rev-1',
             version: 1,
             content_payload: {
-              media_refs: [{
-                file_asset_uid: '',
-                content_file_role: 4,
-                binding_type: 4,
-                upload: { attachment_uid: 'pa-legacy-1', generation: 1, kind: 2, state: 'pending', size: 9_600 },
-              }],
+              media_refs: [
+                {
+                  file_asset_uid: '',
+                  content_file_role: 4,
+                  binding_type: 4,
+                  sort_order: 0,
+                  upload: { attachment_uid: 'pa-b-lost', generation: 1, kind: 2, state: 'pending', size: 9_600 },
+                },
+                {
+                  file_asset_uid: '',
+                  content_file_role: 4,
+                  binding_type: 4,
+                  sort_order: 1,
+                  upload: { attachment_uid: 'pa-a', generation: 1, kind: 2, state: 'pending', size: 9_600 },
+                },
+              ],
             },
           }],
         }
       }
       return {}
     })
-    const recoveredDetail = await chat.messageSnapshotDetail('self-ref', 'rec-legacy-edit')
-    expect(recoveredDetail.backgroundSound).toBe('available')
-    expect(recoveredDetail.backgroundSoundPlayback?.mediaRefs).toEqual(['media-ref-legacy-1'])
-    expect(issueCreationBackgroundAudioMedia).toHaveBeenCalledWith('rec-legacy-edit', ['pa-legacy-1'], undefined)
+    const mixedDetail = await chat.messageSnapshotDetail('self-ref', 'rec-mixed-edit')
+    expect(revisionBodies).toEqual([{ record_uid: 'rec-mixed-edit', limit: 1, cursor_version: 2 }])
+    expect(mixedDetail.backgroundSound).toBe('available')
+    expect(mixedDetail.backgroundSoundUnresolved).toBeUndefined()
+    expect(mixedDetail.backgroundSoundPlayback?.mediaRefs).toEqual([
+      'media-ref-recovered-pa-b-lost',
+      'media-ref-srv-a',
+    ])
+    expect(issueSearchAudioMedia).toHaveBeenCalledWith([{ recordUid: 'rec-mixed-edit', fileAssetUid: 'srv-a' }], undefined)
+    expect(issueCreationBackgroundAudioMedia).toHaveBeenCalledWith('rec-mixed-edit', ['pa-b-lost'], undefined)
   })
 })
 
