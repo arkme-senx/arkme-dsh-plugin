@@ -703,157 +703,63 @@ it('proxies favorite clips with fresh authorization, Range and no-store, rejecti
   expect(fetchImpl).toHaveBeenCalledOnce()
 })
 
-it('recovers finalized role=4 creation background audio via single-record /media/list while rejecting locked, ordinary, untrusted, or undelivered items', async () => {
-  const authenticatedPost = vi.fn(async (path: string, body: Record<string, unknown>) => {
-    expect(path).toBe('/api/v1/records/media/list')
-    if (body.record_uid === 'rec-bg-locked') {
-      return {
-        record_uid: 'rec-bg-locked',
-        content_access_state: 2,
-        items: [{
-          file_asset_uid: 'asset-locked',
-          creation_attachment_uid: 'pa-bg-1',
-          content_file_role: 4,
-          binding_type: 4,
-          delivery_state: 1,
-          mime_type: 'audio/mp4',
-          download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/locked.m4a',
-        }],
-      }
-    }
-    return {
-      record_uid: 'rec-bg-1',
-      content_access_state: 1,
-      items: [
-        // Ordinary body audio with matching creation_attachment_uid must be ignored.
-        {
-          file_asset_uid: 'asset-body',
-          creation_attachment_uid: 'pa-bg-1',
-          content_file_role: 1,
-          binding_type: 1,
-          delivery_state: 1,
-          mime_type: 'audio/mp4',
-          download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/body.m4a',
-        },
-        // Undelivered role=4 item must be ignored.
-        {
-          file_asset_uid: 'asset-bg-pending',
-          creation_attachment_uid: 'pa-bg-1',
-          content_file_role: 4,
-          binding_type: 4,
-          delivery_state: 0,
-          mime_type: 'audio/mp4',
-          download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/pending.m4a',
-        },
-        // Untrusted host must be rejected.
-        {
-          file_asset_uid: 'asset-bg-evil',
-          creation_attachment_uid: 'pa-bg-evil',
-          content_file_role: 4,
-          binding_type: 4,
-          delivery_state: 1,
-          mime_type: 'audio/mp4',
-          download_url: 'https://evil.test/bg.m4a',
-        },
-        // Later-added role=4 audio with no creation_attachment_uid must be ignored.
-        {
-          file_asset_uid: 'asset-bg-later',
-          content_file_role: 4,
-          binding_type: 4,
-          delivery_state: 1,
-          mime_type: 'audio/mp4',
-          download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/later.m4a',
-        },
-        // Legitimate finalized role=4 creation background sound.
-        {
-          file_asset_uid: 'asset-bg-ok',
-          creation_attachment_uid: 'pa-bg-1',
-          content_file_role: 4,
-          binding_type: 4,
-          delivery_state: 1,
-          mime_type: 'audio/mp4',
-          duration_sec: 5,
-          download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/bg.m4a',
-        },
-      ],
-    }
-  })
-  const runtime = {
-    config: { ...config, environment: 'test', richMediaRenderEnabled: true },
-    requireSession: vi.fn(async () => ({ userId: 42, accessToken: 'fixture', refreshToken: 'fixture' })),
-    authenticatedPost,
-  } as unknown as ServiceRuntime
-  const media = new MediaService(runtime, {} as never, {} as never, {} as never)
-  const issued = await media.issueCreationBackgroundAudioMedia('rec-bg-1', ['pa-bg-1', 'pa-bg-evil', 'pa-bg-missing'])
-  expect(issued.access).toBe('available')
-  expect([...issued.recoveredBySlotUid.keys()]).toEqual(['pa-bg-1'])
-  expect(issued.recoveredBySlotUid.get('pa-bg-1')!.fileAssetUid).toBe('asset-bg-ok')
-  expect(issued.recoveredBySlotUid.get('pa-bg-1')!.media.mediaRef).toMatch(/^arkme-media-v1\./)
-  expect(issued.recoveredBySlotUid.get('pa-bg-1')!.media.durationSeconds).toBe(5)
-
-  const locked = await media.issueCreationBackgroundAudioMedia('rec-bg-locked', ['pa-bg-1'])
-  expect(locked.access).toBe('protected')
-  expect(locked.recoveredBySlotUid.size).toBe(0)
-})
-
-it('preserves content_access_state on snapshot background lookups and revokes previously issued mediaRefs when locked or omitted', async () => {
+it('skips issuing search audio when batch-list reports content_access_state=2 and bypasses 1s cache when requested for progressive versions', async () => {
   const sessions: ArkmeSessionStore = {
     async read() { return { userId: 42, accessToken: 'fixture', refreshToken: 'fixture' } },
     async write() {}, async delete() {},
   }
-  let batchMode: 'available' | 'locked' | 'omitted' = 'available'
-  let listMode: 'available' | 'locked' = 'available'
+  let stage: 'v1' | 'v2' | 'locked' = 'v1'
   const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
     const url = new URL(String(input))
     if (url.pathname === '/api/v1/records/media/batch-list') {
-      if (batchMode === 'omitted') return new Response(JSON.stringify({ code: 0, data: { items: [] } }), { status: 200 })
-      if (batchMode === 'locked') {
+      if (stage === 'locked') {
         return new Response(JSON.stringify({
           code: 0,
-          data: { items: [{ record_uid: 'rec-lock-1', content_access_state: 2, items: [] }] },
-        }), { status: 200 })
-      }
-      return new Response(JSON.stringify({
-        code: 0,
-        data: {
-          items: [{
-            record_uid: 'rec-lock-1',
-            content_access_state: 1,
+          data: {
             items: [{
-              file_asset_uid: 'asset-a',
-              content_file_role: 4,
-              delivery_state: 1,
-              mime_type: 'audio/mp4',
-              duration_sec: 4,
-              download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/lock-a.m4a',
+              record_uid: 'rec-prog',
+              content_access_state: 2,
+              items: [{
+                file_asset_uid: 'asset-a',
+                content_file_role: 4,
+                delivery_state: 1,
+                mime_type: 'audio/mp4',
+                download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/locked.m4a',
+              }],
             }],
-          }],
-        },
-      }), { status: 200 })
-    }
-    if (url.pathname === '/api/v1/records/media/list') {
-      if (listMode === 'locked') {
-        return new Response(JSON.stringify({
-          code: 0,
-          data: { record_uid: 'rec-lock-2', content_access_state: 2, items: [] },
+          },
         }), { status: 200 })
       }
-      return new Response(JSON.stringify({
-        code: 0,
-        data: {
-          record_uid: 'rec-lock-2',
-          content_access_state: 1,
-          items: [{
-            file_asset_uid: 'asset-b',
-            creation_attachment_uid: 'pa-b',
+      const items = stage === 'v1'
+        ? [{
+          file_asset_uid: 'asset-a',
+          content_file_role: 4,
+          delivery_state: 1,
+          mime_type: 'audio/mp4',
+          duration_sec: 4,
+          download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/a.m4a',
+        }]
+        : [
+          {
+            file_asset_uid: 'asset-a',
             content_file_role: 4,
-            binding_type: 4,
             delivery_state: 1,
             mime_type: 'audio/mp4',
-            duration_sec: 3,
-            download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/lock-b.m4a',
-          }],
-        },
+            duration_sec: 4,
+            download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/a.m4a',
+          },
+          {
+            file_asset_uid: 'asset-b',
+            content_file_role: 4,
+            delivery_state: 1,
+            mime_type: 'audio/mp4',
+            duration_sec: 5,
+            download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/b.m4a',
+          },
+        ]
+      return new Response(JSON.stringify({
+        code: 0,
+        data: { items: [{ record_uid: 'rec-prog', content_access_state: 1, items }] },
       }), { status: 200 })
     }
     return new Response('audio-bytes', { status: 200, headers: { 'content-type': 'audio/mp4' } })
@@ -862,135 +768,31 @@ it('preserves content_access_state on snapshot background lookups and revokes pr
   const runtime = new ServiceRuntime(config, sessions, {} as StateStore, fetchImpl)
   const media = new MediaService(runtime, new ProfileService(runtime), {} as never, {} as never)
 
-  // Batch lookup: available -> fetchMedia works; then content_access_state=2 immediately revokes issued ref.
-  const batchOk = await media.issueSnapshotBackgroundAudioMedia('rec-lock-1', ['asset-a'], undefined, { bypassCache: true })
-  expect(batchOk.access).toBe('available')
-  const refA = batchOk.mediaByAssetUid.get('asset-a')!.mediaRef
-  await expect((await media.fetchMedia(refA)).response.text()).resolves.toBe('audio-bytes')
+  const v1 = await media.issueSearchAudioMedia(
+    [{ recordUid: 'rec-prog', fileAssetUid: 'asset-a' }],
+    undefined,
+    { cacheKeySuffix: 'v1', bypassCache: true },
+  )
+  expect(v1.get('rec-prog\0asset-a')?.mediaRef).toMatch(/^arkme-media-v1\./)
 
-  batchMode = 'locked'
-  const batchLocked = await media.issueSnapshotBackgroundAudioMedia('rec-lock-1', ['asset-a'], undefined, { bypassCache: true })
-  expect(batchLocked.access).toBe('protected')
-  expect(batchLocked.mediaByAssetUid.size).toBe(0)
-  await expect(media.fetchMedia(refA)).rejects.toMatchObject({ code: 'media-ref-invalid' })
+  stage = 'v2'
+  const v2 = await media.issueSearchAudioMedia(
+    [
+      { recordUid: 'rec-prog', fileAssetUid: 'asset-a' },
+      { recordUid: 'rec-prog', fileAssetUid: 'asset-b' },
+    ],
+    undefined,
+    { cacheKeySuffix: 'v2', bypassCache: true },
+  )
+  expect(v2.get('rec-prog\0asset-a')?.mediaRef).toMatch(/^arkme-media-v1\./)
+  expect(v2.get('rec-prog\0asset-b')?.mediaRef).toMatch(/^arkme-media-v1\./)
 
-  // Omitted record from batch-list (deleted / non-owned) also reports protected and revokes refs.
-  batchMode = 'available'
-  const reissued = await media.issueSnapshotBackgroundAudioMedia('rec-lock-1', ['asset-a'], undefined, { bypassCache: true })
-  const refA2 = reissued.mediaByAssetUid.get('asset-a')!.mediaRef
-  batchMode = 'omitted'
-  const batchOmitted = await media.issueSnapshotBackgroundAudioMedia('rec-lock-1', ['asset-a'], undefined, { bypassCache: true })
-  expect(batchOmitted.access).toBe('protected')
-  await expect(media.fetchMedia(refA2)).rejects.toMatchObject({ code: 'media-ref-invalid' })
-
-  // Single-record /media/list creation recovery: available -> fetchMedia works; then content_access_state=2 revokes ref.
-  const listOk = await media.issueCreationBackgroundAudioMedia('rec-lock-2', ['pa-b'])
-  expect(listOk.access).toBe('available')
-  const refB = listOk.recoveredBySlotUid.get('pa-b')!.media.mediaRef
-  await expect((await media.fetchMedia(refB)).response.text()).resolves.toBe('audio-bytes')
-
-  listMode = 'locked'
-  const listLocked = await media.issueCreationBackgroundAudioMedia('rec-lock-2', ['pa-b'])
-  expect(listLocked.access).toBe('protected')
-  expect(listLocked.recoveredBySlotUid.size).toBe(0)
-  await expect(media.fetchMedia(refB)).rejects.toMatchObject({ code: 'media-ref-invalid' })
-})
-
-it('blocks stale pre-revocation media responses from re-issuing refs after concurrent revocation and allows recovery on a post-unlock read (R4-004)', async () => {
-  const sessions: ArkmeSessionStore = {
-    async read() { return { userId: 42, accessToken: 'fixture', refreshToken: 'fixture' } },
-    async write() {}, async delete() {},
-  }
-  let resolveSlowBatch!: (response: Response) => void
-  let batchCallCount = 0
-  let listMode: 'locked' | 'not-found' | 'generic-invalid' = 'locked'
-  const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
-    const url = new URL(String(input))
-    if (url.pathname === '/api/v1/records/media/batch-list') {
-      batchCallCount += 1
-      if (batchCallCount === 1) {
-        return await new Promise<Response>(resolve => { resolveSlowBatch = resolve })
-      }
-      return new Response(JSON.stringify({
-        code: 0,
-        data: {
-          items: [{
-            record_uid: 'rec-race',
-            content_access_state: 1,
-            items: [{
-              file_asset_uid: 'asset-race',
-              content_file_role: 4,
-              delivery_state: 1,
-              mime_type: 'audio/mp4',
-              duration_sec: 4,
-              download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/race-unlocked.m4a',
-            }],
-          }],
-        },
-      }), { status: 200 })
-    }
-    if (url.pathname === '/api/v1/records/media/list') {
-      if (listMode === 'locked') {
-        return new Response(JSON.stringify({
-          code: 0,
-          data: { record_uid: 'rec-race', content_access_state: 2, items: [] },
-        }), { status: 200 })
-      }
-      if (listMode === 'not-found') {
-        return new Response(JSON.stringify({ code: 40001, message: 'record is not found', data: null }), { status: 200 })
-      }
-      return new Response(JSON.stringify({ code: 40001, message: 'limit must be positive', data: null }), { status: 200 })
-    }
-    return new Response('race-audio', { status: 200, headers: { 'content-type': 'audio/mp4' } })
-  }) as typeof fetch
-
-  const runtime = new ServiceRuntime(config, sessions, {} as StateStore, fetchImpl)
-  const media = new MediaService(runtime, new ProfileService(runtime), {} as never, {} as never)
-
-  // Start batch read BEFORE lock, then let concurrent /media/list return content_access_state=2 first.
-  const slowBatchPromise = media.issueSnapshotBackgroundAudioMedia('rec-race', ['asset-race'])
-  await Promise.resolve()
-  await Promise.resolve()
-
-  const locked = await media.issueCreationBackgroundAudioMedia('rec-race', ['pa-race'])
-  expect(locked.access).toBe('protected')
-
-  // Now the pre-revocation batch response resolves late with content_access_state=1 -> MUST NOT issue a ref!
-  resolveSlowBatch(new Response(JSON.stringify({
-    code: 0,
-    data: {
-      items: [{
-        record_uid: 'rec-race',
-        content_access_state: 1,
-        items: [{
-          file_asset_uid: 'asset-race',
-          content_file_role: 4,
-          delivery_state: 1,
-          mime_type: 'audio/mp4',
-          duration_sec: 4,
-          download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/race-stale.m4a',
-        }],
-      }],
-    },
-  }), { status: 200 }))
-  const lateResult = await slowBatchPromise
-  expect(lateResult.access).toBe('protected')
-  expect(lateResult.mediaByAssetUid.size).toBe(0)
-
-  // A fresh read started AFTER unlock uses the new access epoch and bypasses pre-revocation cache.
-  const unlocked = await media.issueSnapshotBackgroundAudioMedia('rec-race', ['asset-race'])
-  expect(unlocked.access).toBe('available')
-  const freshRef = unlocked.mediaByAssetUid.get('asset-race')!.mediaRef
-  await expect((await media.fetchMedia(freshRef)).response.text()).resolves.toBe('race-audio')
-
-  // HTTP 200 code 40001 with "record is not found" classifies as protected and revokes freshRef,
-  // whereas a generic 40001 validation error still rejects instead of falsely revoking access.
-  listMode = 'generic-invalid'
-  await expect(media.issueCreationBackgroundAudioMedia('rec-race', ['pa-race'])).rejects.toMatchObject({ code: 'arkme-code-40001' })
-  await expect((await media.fetchMedia(freshRef)).response.text()).resolves.toBe('race-audio')
-
-  listMode = 'not-found'
-  const notFound = await media.issueCreationBackgroundAudioMedia('rec-race', ['pa-race'])
-  expect(notFound.access).toBe('protected')
-  await expect(media.fetchMedia(freshRef)).rejects.toMatchObject({ code: 'media-ref-invalid' })
+  stage = 'locked'
+  const locked = await media.issueSearchAudioMedia(
+    [{ recordUid: 'rec-prog', fileAssetUid: 'asset-a' }],
+    undefined,
+    { cacheKeySuffix: 'v3', bypassCache: true },
+  )
+  expect(locked.size).toBe(0)
+  expect(fetchImpl).toHaveBeenCalledTimes(3)
 })

@@ -9602,9 +9602,11 @@ export function ArkmeSurface({
         })
       },
       onError: caught => {
-        setSnapshot(current => current?.actionRef === actionRef
-          ? { ...current, loading: false, loadError: errorMessage(caught) || '请稍后重试' }
-          : current)
+        setSnapshot(current => {
+          if (current?.actionRef !== actionRef) return current
+          const { detail: _clearedDetail, ...rest } = current
+          return { ...rest, loading: false, loadError: errorMessage(caught) || '请稍后重试' }
+        })
       },
     })
   }, [chatDelta, closeMessageMenu, conversationKey, fetchMessageSnapshotDetail, source, sourceIsChat])
@@ -9637,6 +9639,13 @@ export function ArkmeSurface({
           if (current === undefined || snapshotActionRef === undefined || current.actionRef !== snapshotActionRef) return current
           const { loadError: _loadError, ...rest } = current
           return { ...rest, detail, loading: false }
+        })
+      },
+      onError: caught => {
+        setSnapshot(current => {
+          if (current === undefined || snapshotActionRef === undefined || current.actionRef !== snapshotActionRef) return current
+          const { detail: _clearedDetail, ...rest } = current
+          return { ...rest, loading: false, loadError: errorMessage(caught) || '请稍后重试' }
         })
       },
     })

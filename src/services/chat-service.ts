@@ -133,7 +133,7 @@ import { ARKME_MESSAGE_READ_RECEIPT_MAX_ITEMS } from '../types.js'
 import { ArkoService } from './arko-service.js'
 import { BotService } from './bot-service.js'
 import { GroupAiPolishService } from './group-ai-polish-service.js'
-import { MediaService, type ArkmeIssuedAudioMedia, type ArkmeMediaDescriptor, type ArkmeChatMediaSource, isArkmeRecordAccessDeniedError } from './media-service.js'
+import { MediaService, type ArkmeMediaDescriptor, type ArkmeChatMediaSource } from './media-service.js'
 import { MessageActionService } from './message-action-service.js'
 import { ProfileService } from './profile-service.js'
 import { ArkmePrivacyVisibilityService, arkmePrivacyLockedRecord, arkmePrivacyLockedTopic } from './privacy-visibility.js'
@@ -521,56 +521,45 @@ function snapshotBackgroundUploadState(media: Record<string, unknown>): 'pending
   return undefined
 }
 
-type ArkmeSnapshotBackgroundSlot =
-  | { kind: 'asset'; fileAssetUid: string; progressive: boolean; sortOrder: number; index: number }
-  | { kind: 'creation_slot'; creationAttachmentUid: string; sortOrder: number; index: number }
-  | { kind: 'unresolved'; state: 'pending' | 'failed'; sortOrder: number; index: number }
+interface ArkmeSnapshotBackgroundMediaAsset {
+  fileAssetUid: string
+  progressive: boolean
+  sortOrder: number
+}
 
-function snapshotBackgroundOrderedSlots(
-  values: Record<string, unknown>,
-  lostCreationSlotUids: ReadonlySet<string>,
-): ArkmeSnapshotBackgroundSlot[] {
-  const ordered = snapshotBackgroundMedia(values).flatMap((media, index): ArkmeSnapshotBackgroundSlot[] => {
+function snapshotBackgroundMediaAssets(values: Record<string, unknown>): ArkmeSnapshotBackgroundMediaAsset[] {
+  const ordered = snapshotBackgroundMedia(values).flatMap((media, index) => {
     if (!isSnapshotBackgroundMedia(media)) return []
-    const explicitOrder = finiteNumberValue(media.sort_order ?? media.sortOrder)
-    const sortOrder = explicitOrder === undefined ? index : Math.trunc(explicitOrder)
     const uploadState = snapshotBackgroundUploadState(media)
-    if (uploadState === 'pending' || uploadState === 'failed') {
-      const upload = objectValue(media.upload)
-      const uid = firstSnapshotText(upload.attachment_uid, upload.attachmentUid)
-      if (uploadState === 'pending' && uid !== undefined && lostCreationSlotUids.has(uid)) {
-        return [{ kind: 'creation_slot', creationAttachmentUid: uid, sortOrder, index }]
-      }
-      return [{ kind: 'unresolved', state: uploadState, sortOrder, index }]
-    }
+    if (uploadState === 'pending' || uploadState === 'failed') return []
     const fileAssetUid = firstSnapshotText(
       media.file_asset_uid, media.fileAssetUid,
       media.source_file_asset_uid, media.sourceFileAssetUid,
     )
     if (fileAssetUid === undefined || fileAssetUid.length > 512
       || /[\u0000-\u001f\u007f]/u.test(fileAssetUid)) return []
-    return [{ kind: 'asset', fileAssetUid, progressive: uploadState === 'ready', sortOrder, index }]
+    const explicitOrder = finiteNumberValue(media.sort_order ?? media.sortOrder)
+    return [{
+      fileAssetUid,
+      progressive: uploadState === 'ready',
+      sortOrder: explicitOrder === undefined ? index : Math.trunc(explicitOrder),
+      index,
+    }]
   }).sort((left, right) => left.sortOrder - right.sortOrder || left.index - right.index)
-  const seenAssets = new Set<string>()
-  const seenCreationSlots = new Set<string>()
-  return ordered.filter(slot => {
-    if (slot.kind === 'asset') {
-      if (seenAssets.has(slot.fileAssetUid)) return false
-      seenAssets.add(slot.fileAssetUid)
-      return true
+  const deduped = new Map<string, ArkmeSnapshotBackgroundMediaAsset>()
+  for (const item of ordered) {
+    const existing = deduped.get(item.fileAssetUid)
+    if (existing === undefined) {
+      deduped.set(item.fileAssetUid, {
+        fileAssetUid: item.fileAssetUid,
+        progressive: item.progressive,
+        sortOrder: item.sortOrder,
+      })
+    } else if (item.progressive && !existing.progressive) {
+      existing.progressive = true
     }
-    if (slot.kind === 'creation_slot') {
-      if (seenCreationSlots.has(slot.creationAttachmentUid)) return false
-      seenCreationSlots.add(slot.creationAttachmentUid)
-      return true
-    }
-    return true
-  })
-}
-
-function snapshotBackgroundMediaAssets(values: Record<string, unknown>): Array<{ fileAssetUid: string; sortOrder: number }> {
-  return snapshotBackgroundOrderedSlots(values, new Set<string>()).flatMap(slot =>
-    slot.kind === 'asset' ? [{ fileAssetUid: slot.fileAssetUid, sortOrder: slot.sortOrder }] : [])
+  }
+  return [...deduped.values()]
 }
 
 function snapshotBackgroundHasReadyMedia(values: Record<string, unknown>): boolean {
@@ -614,12 +603,17 @@ function snapshotBackgroundUploadInfo(
   return failed
 }
 
-function creationBackgroundReconciliation(
+/**
+ * Reconciles creation-time progressive role=4 slots in v1 `originalPayload` against the
+ * latest authoritative `latestPayload` so edited messages never stay frozen in `pending`
+ * once background sound upload finishes or fails, without mixing in later-added audio.
+ */
+export function arkmeReconcileCreationBackgroundPayload(
   originalPayload: Record<string, unknown>,
   latestPayload: Record<string, unknown>,
-): { payload: Record<string, unknown>; lostPendingSlotUids: string[] } {
+): Record<string, unknown> {
   const originalRefs = listValue(originalPayload.media_refs ?? originalPayload.mediaRefs)
-  if (originalRefs.length === 0) return { payload: originalPayload, lostPendingSlotUids: [] }
+  if (originalRefs.length === 0) return originalPayload
   const latestRefs = listValue(latestPayload.media_refs ?? latestPayload.mediaRefs)
   const latestBySlotUid = new Map<string, Record<string, unknown>>()
   for (const rawRef of latestRefs) {
@@ -629,20 +623,18 @@ function creationBackgroundReconciliation(
     const uid = firstSnapshotText(upload.attachment_uid, upload.attachmentUid)
     if (uid !== undefined) latestBySlotUid.set(uid, ref)
   }
+  if (latestBySlotUid.size === 0) return originalPayload
   let changed = false
-  const lostPendingSlotUids: string[] = []
   const reconciled = originalRefs.map(rawRef => {
     const ref = objectValue(rawRef)
     if (!isSnapshotBackgroundMedia(ref)) return rawRef
     const origUpload = objectValue(ref.upload)
+    const origState = firstSnapshotText(origUpload.state)?.toLowerCase()
+    if (origState !== 'pending' && origState !== 'failed') return rawRef
     const uid = firstSnapshotText(origUpload.attachment_uid, origUpload.attachmentUid)
     if (uid === undefined) return rawRef
-    const origState = firstSnapshotText(origUpload.state)?.toLowerCase()
     const latest = latestBySlotUid.get(uid)
-    if (latest === undefined) {
-      if (origState === 'pending') lostPendingSlotUids.push(uid)
-      return rawRef
-    }
+    if (latest === undefined) return rawRef
     const latestUpload = objectValue(latest.upload)
     const origKind = integerLikeValue(origUpload.kind)
     const latestKind = integerLikeValue(latestUpload.kind)
@@ -654,6 +646,9 @@ function creationBackgroundReconciliation(
       return rawRef
     }
     const latestState = firstSnapshotText(latestUpload.state)?.toLowerCase()
+    if (latestState !== 'pending' && latestState !== 'failed' && latestState !== 'ready') {
+      return rawRef
+    }
     const latestFileAssetUid = firstSnapshotText(latest.file_asset_uid, latest.fileAssetUid)
     if (latestState === 'ready' && latestFileAssetUid === undefined) {
       return rawRef
@@ -662,32 +657,17 @@ function creationBackgroundReconciliation(
     const { fileAssetUid: _oldCamelAssetUid, ...restRef } = ref
     return {
       ...restRef,
-      file_asset_uid: latestFileAssetUid ?? firstSnapshotText(ref.file_asset_uid, ref.fileAssetUid) ?? '',
+      file_asset_uid: latestState === 'ready' ? latestFileAssetUid! : '',
       upload: latestUpload,
     }
   })
-  if (!changed) return { payload: originalPayload, lostPendingSlotUids }
+  if (!changed) return originalPayload
   // Clear camelCase `mediaRefs` when updating `media_refs` so old pending refs cannot coexist with reconciled refs.
   const { mediaRefs: _droppedCamelMediaRefs, ...restOriginal } = originalPayload
   return {
-    payload: {
-      ...restOriginal,
-      media_refs: reconciled,
-    },
-    lostPendingSlotUids,
+    ...restOriginal,
+    media_refs: reconciled,
   }
-}
-
-/**
- * Reconciles creation-time progressive role=4 slots in v1 `originalPayload` against the
- * latest authoritative `latestPayload` so edited messages never stay frozen in `pending`
- * once background sound upload finishes or fails, without mixing in later-added audio.
- */
-export function arkmeReconcileCreationBackgroundPayload(
-  originalPayload: Record<string, unknown>,
-  latestPayload: Record<string, unknown>,
-): Record<string, unknown> {
-  return creationBackgroundReconciliation(originalPayload, latestPayload).payload
 }
 
 /** Background availability is a media fact; waveform samples alone never manufacture it. */
@@ -7561,39 +7541,23 @@ nextPublic = next
     if (!isChatSource || reference.relationUid === '') {
       throw new ArkmePluginError('message-snapshot-record-invalid', '快记记录身份无效，请刷新后重试', false, 400)
     }
-    let data: Record<string, unknown>
-    try {
-      data = await this.sourceChatPost<Record<string, unknown>>(source,
-        '/api/v1/chats/records/detail',
-        {
-          chat_session_uid: reference.chatSessionUid,
-          record_uid: reference.recordUid,
-          record_owner_user_id: recordOwnerUserId,
-          rel_uid: reference.relationUid,
-          ...(reference.sourceSequence <= 0 ? {} : { seq: reference.sourceSequence }),
-        },
-        session,
-        options.signal,
-        {
-          lane: 'interactive-read',
-          key: `message-snapshot-detail:${reference.chatSessionUid}:${reference.relationUid}:${reference.recordUid}:${String(reference.sourceSequence)}`,
-          failureCooldownMs: 1_000,
-        },
-      )
-    } catch (error) {
-      if (options.signal?.aborted !== true && isArkmeRecordAccessDeniedError(error, 'chat')) {
-        if (typeof this.media.revokeRecordAudioMediaRefs === 'function') {
-          this.media.revokeRecordAudioMediaRefs(session.userId, reference.recordUid)
-        }
-        throw new ArkmePluginError(
-          'message-snapshot-access-revoked',
-          error instanceof Error && error.message.trim() !== '' ? error.message : '当前消息详情暂不可访问',
-          false,
-          403,
-        )
-      }
-      throw error
-    }
+    const data = await this.sourceChatPost<Record<string, unknown>>(source,
+      '/api/v1/chats/records/detail',
+      {
+        chat_session_uid: reference.chatSessionUid,
+        record_uid: reference.recordUid,
+        record_owner_user_id: recordOwnerUserId,
+        rel_uid: reference.relationUid,
+        ...(reference.sourceSequence <= 0 ? {} : { seq: reference.sourceSequence }),
+      },
+      session,
+      options.signal,
+      {
+        lane: 'interactive-read',
+        key: `message-snapshot-detail:${reference.chatSessionUid}:${reference.relationUid}:${reference.recordUid}:${String(reference.sourceSequence)}`,
+        failureCooldownMs: 1_000,
+      },
+    )
     // This is the same mounted-record response used by the Flutter client.
     // It establishes the chat relation identity before the owner-record
     // hydration below supplies the full memory snapshot fields.
@@ -7776,33 +7740,17 @@ nextPublic = next
     // such as location, weather, device context and lifecycle timestamps.
     // Deliberately do not swallow this failure: showing a plausible but empty
     // snapshot is worse than telling the user that the full detail failed.
-    let recordData: Record<string, unknown>
-    try {
-      recordData = await this.runtime.authenticatedPost<Record<string, unknown>>(
-        '/api/v1/records/detail',
-        { record_uid: reference.recordUid },
-        session,
-        options.signal,
-        {
-          lane: 'interactive-read',
-          key: `message-snapshot-record-core:${reference.recordUid}`,
-          failureCooldownMs: 1_000,
-        },
-      )
-    } catch (error) {
-      if (options.signal?.aborted !== true && isArkmeRecordAccessDeniedError(error, 'record')) {
-        if (typeof this.media.revokeRecordAudioMediaRefs === 'function') {
-          this.media.revokeRecordAudioMediaRefs(session.userId, reference.recordUid)
-        }
-        throw new ArkmePluginError(
-          'message-snapshot-access-revoked',
-          error instanceof Error && error.message.trim() !== '' ? error.message : '当前快记详情暂不可访问',
-          false,
-          403,
-        )
-      }
-      throw error
-    }
+    const recordData = await this.runtime.authenticatedPost<Record<string, unknown>>(
+      '/api/v1/records/detail',
+      { record_uid: reference.recordUid },
+      session,
+      options.signal,
+      {
+        lane: 'interactive-read',
+        key: `message-snapshot-record-core:${reference.recordUid}`,
+        failureCooldownMs: 1_000,
+      },
+    )
     const recordRaw = objectValue(recordData)
     const chatRecord = objectValue(chatRaw.record)
     // Flutter treats a flat response as the record core when older services do
@@ -7812,6 +7760,9 @@ nextPublic = next
     if (options.locationOnly && (recordOwnerId(recordCore.owner_user_id) !== session.userId || recordCore.status !== 1
       || recordCore.content_access_state !== 1 || arkmePrivacyLockedRecord(recordRaw))) {
       throw new ArkmePluginError('location-record-restricted', '当前记录位置不可访问', false, 403)
+    }
+    if (arkmePrivacyLockedRecord(recordRaw)) {
+      throw new ArkmePluginError('record-privacy-locked', '隐私锁快记不能在 Arkme 插件中查看', false, 403)
     }
     const detailRecordUid = firstSnapshotText(
       recordCore.record_uid, recordCore.recordUid, recordCore.uid,
@@ -7862,47 +7813,26 @@ nextPublic = next
       },
     }
     let environmentRevisionUid: string | undefined
-    let lostCreationBackgroundSlotUids: string[] = []
-    const recordAccessRestricted = arkmePrivacyLockedRecord(recordRaw) || (recordCore.status !== undefined && numberValue(recordCore.status) !== 1)
-    if (recordAccessRestricted && typeof this.media.revokeRecordAudioMediaRefs === 'function') {
-      this.media.revokeRecordAudioMediaRefs(session.userId, reference.recordUid)
-    }
-    let revisionAccessProtected = false
-    const needsOriginal = !recordAccessRestricted && (recordCore.has_manual_edit === true || recordCore.has_manual_edit === undefined && numberValue(recordCore.version) > 1)
+    const recordStatusInactive = recordCore.status !== undefined && numberValue(recordCore.status) !== 1
+    const needsOriginal = !recordStatusInactive && (recordCore.has_manual_edit === true || recordCore.has_manual_edit === undefined && numberValue(recordCore.version) > 1)
     if (!options.includeAttachments && needsOriginal) {
-      let original: Record<string, unknown> | undefined
-      try {
-        original = await this.recordCreationSnapshot(reference.recordUid,session,options.signal)
-      } catch (error) {
-        if (options.signal?.aborted === true) throw error
-        if (isArkmeRecordAccessDeniedError(error, 'record')) {
-          if (typeof this.media.revokeRecordAudioMediaRefs === 'function') {
-            this.media.revokeRecordAudioMediaRefs(session.userId, reference.recordUid)
-          }
-          revisionAccessProtected = true
-        } else {
-          throw error
-        }
-      }
-      if (!revisionAccessProtected) {
-        environmentRevisionUid = typeof original?.revision_uid === 'string' ? original.revision_uid : undefined
-        // Latest text stays visible. Only creation properties come from version 1;
-        // an absent original never inherits the latest edit's device or location.
-        const creationReconciled = creationBackgroundReconciliation(
-          objectValue(original?.content_payload),
-          detailPayload,
-        )
-        lostCreationBackgroundSlotUids = creationReconciled.lostPendingSlotUids
-        raw = {record:{record_uid:reference.recordUid,text_content:recordCore.text_content,
-          text_format:recordCore.text_format,status:recordCore.status,
-          record_started_at:recordCore.record_started_at,send_at:recordCore.send_at,
-          server_synced_at:recordCore.server_synced_at,record_duration_millis:recordCore.record_duration_millis,
-          edit_duration_millis:recordCore.edit_duration_millis,create_at:recordCore.create_at,
-          view_times:recordCore.view_times,share_times:recordCore.share_times,
-          capture_context:objectValue(original?.edit_capture_context),
-          content_payload:creationReconciled.payload,extra:objectValue(original?.template_extra)},
-          location:objectValue(objectValue(original?.edit_capture_context).automatic_location ?? listValue(original?.edit_locations)[0])}
-      }
+      const original = await this.recordCreationSnapshot(reference.recordUid,session,options.signal)
+      environmentRevisionUid = typeof original?.revision_uid === 'string' ? original.revision_uid : undefined
+      // Latest text stays visible. Only creation properties come from version 1;
+      // an absent original never inherits the latest edit's device or location.
+      const creationPayload = arkmeReconcileCreationBackgroundPayload(
+        objectValue(original?.content_payload),
+        detailPayload,
+      )
+      raw = {record:{record_uid:reference.recordUid,text_content:recordCore.text_content,
+        text_format:recordCore.text_format,status:recordCore.status,
+        record_started_at:recordCore.record_started_at,send_at:recordCore.send_at,
+        server_synced_at:recordCore.server_synced_at,record_duration_millis:recordCore.record_duration_millis,
+        edit_duration_millis:recordCore.edit_duration_millis,create_at:recordCore.create_at,
+        view_times:recordCore.view_times,share_times:recordCore.share_times,
+        capture_context:objectValue(original?.edit_capture_context),
+        content_payload:creationPayload,extra:objectValue(original?.template_extra)},
+        location:objectValue(objectValue(original?.edit_capture_context).automatic_location ?? listValue(original?.edit_locations)[0])}
     }
     // Flutter obtains weather and resolved place context from this record
     // service endpoint after the core record has been read. `records/detail`
@@ -7910,7 +7840,7 @@ nextPublic = next
     // desktop detail dialog shows. This enrichment is optional for legacy
     // records: an unavailable context must not hide the otherwise complete
     // snapshot.
-    const locationContext = options.includeAttachments || recordAccessRestricted || revisionAccessProtected || needsOriginal && !environmentRevisionUid ? undefined : await this.runtime.authenticatedPost<Record<string, unknown>>(
+    const locationContext = options.includeAttachments || recordStatusInactive || needsOriginal && !environmentRevisionUid ? undefined : await this.runtime.authenticatedPost<Record<string, unknown>>(
       '/api/v1/records/location/context/get',
       { record_uid: reference.recordUid, ...(environmentRevisionUid ? {revision_uid:environmentRevisionUid} : {}) },
       session,
@@ -7966,15 +7896,11 @@ nextPublic = next
       return detail
     }
     if (options.locationOnly) return detail
-    const stripProtectedBackground = (): ArkmeMessageSnapshotDetail => {
-      if (typeof this.media.revokeRecordAudioMediaRefs === 'function') {
-        this.media.revokeRecordAudioMediaRefs(session.userId, reference.recordUid)
-      }
+    if (recordStatusInactive) {
       const {
-        backgroundSoundPlayback: _clearProtectedPlayback,
-        backgroundSoundFailureCode: _clearProtectedFailureCode,
-        backgroundSoundUnresolved: _clearProtectedUnresolved,
-        backgroundSoundMediaIncomplete: _clearProtectedIncomplete,
+        backgroundSoundPlayback: _clearInactivePlayback,
+        backgroundSoundFailureCode: _clearInactiveFailureCode,
+        backgroundSoundUnresolved: _clearInactiveUnresolved,
         ...cleanDetail
       } = detail
       return {
@@ -7984,139 +7910,43 @@ nextPublic = next
           : {}),
       }
     }
-    if (recordAccessRestricted || revisionAccessProtected) {
-      return stripProtectedBackground()
-    }
     const backgroundValues = snapshotBackgroundValuesFromChatRaw(raw)
-    const lostSlotSet = new Set(lostCreationBackgroundSlotUids)
-    const orderedSlots = snapshotBackgroundOrderedSlots(backgroundValues, lostSlotSet)
-    const readyAssetSlots = orderedSlots.filter((slot): slot is Extract<ArkmeSnapshotBackgroundSlot, { kind: 'asset' }> => slot.kind === 'asset')
-    const creationRecoverySlots = orderedSlots.filter((slot): slot is Extract<ArkmeSnapshotBackgroundSlot, { kind: 'creation_slot' }> => slot.kind === 'creation_slot')
-    if (readyAssetSlots.length === 0 && creationRecoverySlots.length === 0) return detail
-
-    // Pure non-progressive multi-segment records keep the strict all-or-nothing completeness rule.
-    const hasProgressiveOrRecoverySlots = orderedSlots.some(slot => slot.kind !== 'asset' || slot.progressive)
+    const backgroundAssets = snapshotBackgroundMediaAssets(backgroundValues)
+    if (backgroundAssets.length === 0) return detail
+    const hasProgressiveSlots = detail.backgroundSoundUnresolved === true
+      || backgroundAssets.some(asset => asset.progressive)
     const recordVersion = Math.trunc(numberValue(recordCore.version))
-    let accessProtected = false
-    let transientMediaError = false
-
-    let issuedByAssetUid = new Map<string, ArkmeIssuedAudioMedia>()
-    if (readyAssetSlots.length > 0) {
-      try {
-        if (typeof this.media.issueSnapshotBackgroundAudioMedia === 'function') {
-          const lookup = await this.media.issueSnapshotBackgroundAudioMedia(
-            reference.recordUid,
-            readyAssetSlots.map(asset => asset.fileAssetUid),
-            options.signal,
-            {
-              ...(recordVersion > 0 ? { recordVersion } : {}),
-              // Progressive snapshots must not serve a 1-second stale batch-list cache after the last segment settles.
-              ...(hasProgressiveOrRecoverySlots ? { bypassCache: true } : {}),
-            },
-          )
-          if (lookup.access === 'protected') accessProtected = true
-          else issuedByAssetUid = lookup.mediaByAssetUid
-        } else {
-          const legacyIssued = await this.media.issueSearchAudioMedia(
-            readyAssetSlots.map(asset => ({ recordUid: reference.recordUid, fileAssetUid: asset.fileAssetUid })),
-            options.signal,
-          )
-          for (const asset of readyAssetSlots) {
-            const media = legacyIssued.get(`${reference.recordUid}\0${asset.fileAssetUid}`)
-            if (media !== undefined) issuedByAssetUid.set(asset.fileAssetUid, media)
-          }
-        }
-      } catch (error) {
-        // Media playback is an optional snapshot enrichment, but caller
-        // cancellation still owns the entire interactive read.
-        if (options.signal?.aborted === true) throw error
-        if (isArkmeRecordAccessDeniedError(error, 'record')) accessProtected = true
-        else transientMediaError = true
-      }
-    }
-
-    let recoveredBySlotUid = new Map<string, { fileAssetUid: string; media: ArkmeIssuedAudioMedia }>()
-    if (creationRecoverySlots.length > 0 && !accessProtected) {
-      try {
-        const lookup = await this.media.issueCreationBackgroundAudioMedia(
-          reference.recordUid,
-          creationRecoverySlots.map(slot => slot.creationAttachmentUid),
-          options.signal,
-          ...(recordVersion > 0 ? [{ recordVersion }] : []),
-        )
-        if (lookup.access === 'protected') accessProtected = true
-        else recoveredBySlotUid = lookup.recoveredBySlotUid
-      } catch (error) {
-        if (options.signal?.aborted === true) throw error
-        if (isArkmeRecordAccessDeniedError(error, 'record')) accessProtected = true
-        else transientMediaError = true
-      }
-    }
-
-    if (accessProtected) {
-      return stripProtectedBackground()
-    }
-
-    const resolvedMedia: ArkmeIssuedAudioMedia[] = []
-    const seenResolvedAssets = new Set<string>()
-    let missingReadyAssetCount = 0
-    let unrecoveredCreationSlotCount = 0
-    for (const slot of orderedSlots) {
-      if (slot.kind === 'asset') {
-        const media = issuedByAssetUid.get(slot.fileAssetUid)
-        if (media === undefined) {
-          missingReadyAssetCount += 1
-          continue
-        }
-        if (seenResolvedAssets.has(slot.fileAssetUid)) continue
-        seenResolvedAssets.add(slot.fileAssetUid)
-        resolvedMedia.push(media)
-      } else if (slot.kind === 'creation_slot') {
-        const recovered = recoveredBySlotUid.get(slot.creationAttachmentUid)
-        if (recovered === undefined) {
-          unrecoveredCreationSlotCount += 1
-          continue
-        }
-        if (seenResolvedAssets.has(recovered.fileAssetUid)) continue
-        seenResolvedAssets.add(recovered.fileAssetUid)
-        resolvedMedia.push(recovered.media)
-      }
-    }
-
-    const mediaIncomplete = hasProgressiveOrRecoverySlots && (missingReadyAssetCount > 0 || transientMediaError)
-    const slotsUnresolved = orderedSlots.some(slot => slot.kind === 'unresolved') || unrecoveredCreationSlotCount > 0
-
-    if (resolvedMedia.length === 0 || (!hasProgressiveOrRecoverySlots && missingReadyAssetCount > 0)) {
-      if (mediaIncomplete) {
-        return {
-          ...detail,
-          ...(slotsUnresolved ? { backgroundSoundUnresolved: true } : {}),
-          backgroundSoundMediaIncomplete: true,
-        }
-      }
+    let issued: Awaited<ReturnType<MediaService['issueSearchAudioMedia']>>
+    try {
+      const requests = backgroundAssets.map(asset => ({ recordUid: reference.recordUid, fileAssetUid: asset.fileAssetUid }))
+      issued = hasProgressiveSlots
+        ? await this.media.issueSearchAudioMedia(requests, options.signal, {
+          ...(recordVersion > 0 ? { cacheKeySuffix: `v${String(recordVersion)}` } : {}),
+          // Progressive snapshots must not serve a 1-second stale batch-list cache after the last segment settles.
+          bypassCache: true,
+        })
+        : await this.media.issueSearchAudioMedia(requests, options.signal)
+    } catch (error) {
+      // Media playback is an optional snapshot enrichment, but caller
+      // cancellation still owns the entire interactive read.
+      if (options.signal?.aborted === true) throw error
       return detail
     }
-    const issuedDurationSeconds = resolvedMedia.every(item => item.durationSeconds !== undefined)
-      ? resolvedMedia.reduce((total, item) => total + (item.durationSeconds ?? 0), 0)
+    const orderedMedia = backgroundAssets.map(asset => issued.get(`${reference.recordUid}\0${asset.fileAssetUid}`))
+    if (orderedMedia.some(item => item === undefined)) return detail
+    const completeMedia = orderedMedia.filter((item): item is NonNullable<typeof item> => item !== undefined)
+    const issuedDurationSeconds = completeMedia.every(item => item.durationSeconds !== undefined)
+      ? completeMedia.reduce((total, item) => total + (item.durationSeconds ?? 0), 0)
       : undefined
     // Current generic-file display rows do not always retain media duration.
     // The record capture duration is the same owner fact used by the desktop
     // detail and is a better total fallback than one segment's metadata.
     const durationSeconds = issuedDurationSeconds
       ?? (detail.recordDurationMillis === undefined ? undefined : detail.recordDurationMillis / 1_000)
-    const {
-      backgroundSoundFailureCode: _clearedFailureCode,
-      backgroundSoundUnresolved: _previousUnresolved,
-      backgroundSoundMediaIncomplete: _previousIncomplete,
-      ...baseDetail
-    } = detail
     return {
-      ...baseDetail,
-      backgroundSound: 'available',
-      ...(slotsUnresolved ? { backgroundSoundUnresolved: true } : {}),
-      ...(mediaIncomplete ? { backgroundSoundMediaIncomplete: true } : {}),
+      ...detail,
       backgroundSoundPlayback: {
-        mediaRefs: resolvedMedia.map(item => item.mediaRef),
+        mediaRefs: completeMedia.map(item => item.mediaRef),
         amplitudes: snapshotBackgroundAmplitudes(backgroundValues),
         ...(durationSeconds === undefined || durationSeconds <= 0 ? {} : { durationSeconds }),
       },

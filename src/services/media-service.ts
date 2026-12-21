@@ -99,65 +99,13 @@ type VideoVariantTag = 'h264' | 'hevc' | 'poster'
 type MediaRefreshTarget = ArkmeMediaRefreshContext & { fileAssetUid: string; preferPreview: boolean; videoVariant?: VideoVariantTag }
 type MediaSource = { chatRecordingPath: string; remoteUrl?: never; worldSound?: never; recordingClip?: never; chatSource?: never } | { remoteUrl: string; worldSound?: true; recordingClip?: never;chatSource?:never } | { recordingClip: RecordingPlaybackRef; remoteUrl?: never;worldSound?:never;chatSource?:never } | {chatSource:Record<string,unknown>;remoteUrl?:never;worldSound?:never;recordingClip?:never}
 
-type StoredMediaDescriptor = ArkmeMediaDescriptor & MediaSource & {
-  chatRecordingPath?: string
-  refreshTarget?: MediaRefreshTarget
-  ownerRecordUid?: string
-  ownerRecordEpoch?: number
-}
-type IssuableMediaDescriptor = Omit<ArkmeMediaDescriptor, 'viewerUserId' | 'expiresAtMillis' | 'stableKey'> & MediaSource & {
-  refreshTarget?: MediaRefreshTarget
-  ownerRecordUid?: string
-  ownerRecordEpoch?: number
-}
-
-const RECORD_ACCESS_DENIED_MESSAGE_MARKERS = [
-  'record is not found',
-  'is protected',
-  'must be active',
-  'no longer readable',
-  'representation_forbidden',
-] as const
-
-/**
- * Classifies explicit upstream access-revocation / non-existence errors across HTTP statuses
- * and HTTP-200 business error envelopes from `jotmo-record` and `jotmo-chat`, without broadly
- * collapsing generic `40001` parameter validation errors into access denial.
- */
-export function isArkmeRecordAccessDeniedError(error: unknown, route: 'chat' | 'record' = 'record'): boolean {
-  if (!(error instanceof ArkmePluginError)) return false
-  if (error.httpStatus === 401 || error.httpStatus === 403 || error.httpStatus === 404
-    || error.upstreamStatus === 401 || error.upstreamStatus === 403 || error.upstreamStatus === 404) {
-    return true
-  }
-  if (error.code === 'message-snapshot-not-owned'
-    || error.code === 'message-snapshot-access-revoked'
-    || error.code === 'arkme-code-1000'
-    || error.code === 'arkme-code-2001') {
-    return true
-  }
-  if (route === 'chat' && error.code === 'arkme-code-2002') return true
-  if (route === 'record' && error.code === 'arkme-code-40001') {
-    const normalized = error.message.trim().toLowerCase()
-    return RECORD_ACCESS_DENIED_MESSAGE_MARKERS.some(marker => normalized.includes(marker))
-  }
-  return false
-}
+type StoredMediaDescriptor = ArkmeMediaDescriptor & MediaSource & { chatRecordingPath?: string; refreshTarget?: MediaRefreshTarget }
+type IssuableMediaDescriptor = Omit<ArkmeMediaDescriptor, 'viewerUserId' | 'expiresAtMillis' | 'stableKey'> & MediaSource & { refreshTarget?: MediaRefreshTarget }
 
 /** Safe browser playback data issued from one verified record audio asset. */
 export interface ArkmeIssuedAudioMedia {
   mediaRef: string
   durationSeconds?: number
-}
-
-export interface ArkmeSnapshotAudioLookupResult {
-  access: 'available' | 'protected'
-  mediaByAssetUid: Map<string, ArkmeIssuedAudioMedia>
-}
-
-export interface ArkmeCreationBackgroundAudioLookupResult {
-  access: 'available' | 'protected'
-  recoveredBySlotUid: Map<string, { fileAssetUid: string; media: ArkmeIssuedAudioMedia }>
 }
 
 /** Persist only the confirmation payload, never signed storage URLs. */
@@ -280,8 +228,6 @@ export function ossSignedUrlExpiresAtMillis(raw: string): number | undefined {
 function stripPrivateMediaDescriptor(descriptor: StoredMediaDescriptor): ArkmeMediaDescriptor {
   const {
     refreshTarget: _refreshTarget,
-    ownerRecordUid: _ownerRecordUid,
-    ownerRecordEpoch: _ownerRecordEpoch,
     chatSource: _chatSource,
     chatRecordingPath: _chatRecordingPath,
     remoteUrl: _remoteUrl,
@@ -1045,10 +991,7 @@ export class MediaService {
   ): Promise<{ response: Response; descriptor: ArkmeMediaDescriptor }> {
     const session = await this.runtime.requireSession()
     const descriptor = this.mediaRefs.get(mediaRef)
-    const epochStale = descriptor?.ownerRecordUid !== undefined
-      && descriptor.ownerRecordEpoch !== undefined
-      && this.currentRecordAudioEpoch(session.userId, descriptor.ownerRecordUid) !== descriptor.ownerRecordEpoch
-    if (descriptor === undefined || descriptor.viewerUserId !== session.userId || epochStale) {
+    if (descriptor === undefined || descriptor.viewerUserId !== session.userId) {
       this.mediaRefs.delete(mediaRef)
       if (descriptor?.stableKey !== undefined) this.stableMediaRefs.delete(descriptor.stableKey)
       throw new ArkmePluginError('media-ref-invalid', '媒体引用已失效，请刷新对话后重试', false, 404)
@@ -1905,46 +1848,16 @@ export class MediaService {
     return [...new Map(refs.map(item => [stringValue(item.file_asset_uid).trim(), item])).values()]
   }
 
-  private readonly recordAudioAccessEpoch = new Map<string, number>()
-
-  private recordAudioAccessKey(viewerUserId: number, recordUid: string): string {
-    return `${String(viewerUserId)}\0${recordUid}`
-  }
-
-  private currentRecordAudioEpoch(viewerUserId: number, recordUid: string): number {
-    return this.recordAudioAccessEpoch.get(this.recordAudioAccessKey(viewerUserId, recordUid)) ?? 0
-  }
-
-  revokeRecordAudioMediaRefs(viewerUserId: number, recordUid: string): void {
-    const trimmedRecordUid = recordUid.trim()
-    if (trimmedRecordUid === '') return
-    const accessKey = this.recordAudioAccessKey(viewerUserId, trimmedRecordUid)
-    const nextEpoch = (this.recordAudioAccessEpoch.get(accessKey) ?? 0) + 1
-    this.recordAudioAccessEpoch.delete(accessKey)
-    this.recordAudioAccessEpoch.set(accessKey, nextEpoch)
-    if (this.recordAudioAccessEpoch.size > 4_096) {
-      const oldestKey = this.recordAudioAccessEpoch.keys().next().value
-      if (oldestKey !== undefined) this.recordAudioAccessEpoch.delete(oldestKey)
-    }
-    for (const [ref, descriptor] of this.mediaRefs) {
-      if (descriptor.viewerUserId === viewerUserId && descriptor.ownerRecordUid === trimmedRecordUid) {
-        this.mediaRefs.delete(ref)
-        if (descriptor.stableKey !== undefined) this.stableMediaRefs.delete(descriptor.stableKey)
-      }
-    }
-  }
-
-  private async queryRecordMediaBatch(
+  private async queryRecordMediaDisplayItems(
     recordUids: string[],
     session: ArkmeSessionCredentials,
     signal?: AbortSignal,
-    options: { cacheKeySuffix?: string; bypassCache?: boolean } = {},
-  ): Promise<{ itemsByRecordUid: Map<string, unknown[]>; accessStateByRecordUid: Map<string, number> }> {
+    options?: { cacheKeySuffix?: string; bypassCache?: boolean },
+  ): Promise<Map<string, unknown[]>> {
     const expectedRecordUids = [...new Set(recordUids.map(value => value.trim()).filter(value => value !== ''))]
-    const itemsByRecordUid = new Map<string, unknown[]>()
-    const accessStateByRecordUid = new Map<string, number>()
-    if (expectedRecordUids.length === 0) return { itemsByRecordUid, accessStateByRecordUid }
-    const suffix = options.cacheKeySuffix?.trim() ? `:${options.cacheKeySuffix.trim()}` : ''
+    const displayItemsByRecordUid = new Map<string, unknown[]>()
+    if (expectedRecordUids.length === 0) return displayItemsByRecordUid
+    const suffix = options?.cacheKeySuffix?.trim() ? `:${options.cacheKeySuffix.trim()}` : ''
     const data = await this.runtime.authenticatedPost<Record<string, unknown>>(
       '/api/v1/records/media/batch-list',
       { record_uids: expectedRecordUids },
@@ -1953,9 +1866,8 @@ export class MediaService {
       {
         lane: 'interactive-read',
         scope: 'record-media-page',
-        // Always namespace by route (and optional record version) because ServiceRuntime scopes by account.
         key: `record-media-batch:${expectedRecordUids.join(',')}${suffix}`,
-        ...(options.bypassCache === true ? {} : { cacheMs: 1_000 }),
+        ...(options?.bypassCache === true ? {} : { cacheMs: 1_000 }),
       },
     )
     // The deployed Record owner names the per-record projection array `items`.
@@ -1965,58 +1877,19 @@ export class MediaService {
       const recordUid = stringValue(result.record_uid).trim()
       if (recordUid === '' || !expectedRecordUids.includes(recordUid)) continue
       const accessState = Math.trunc(numberValue(result.content_access_state ?? result.contentAccessState))
-      if (accessState > 0) accessStateByRecordUid.set(recordUid, accessState)
       if (accessState === 2) {
-        itemsByRecordUid.set(recordUid, [])
+        displayItemsByRecordUid.set(recordUid, [])
         continue
       }
-      itemsByRecordUid.set(recordUid, listValue(result.items))
+      displayItemsByRecordUid.set(recordUid, listValue(result.items))
     }
-    return { itemsByRecordUid, accessStateByRecordUid }
-  }
-
-  private async queryRecordMediaDisplayItems(
-    recordUids: string[],
-    session: ArkmeSessionCredentials,
-    signal?: AbortSignal,
-    options: { cacheKeySuffix?: string; bypassCache?: boolean } = {},
-  ): Promise<Map<string, unknown[]>> {
-    return (await this.queryRecordMediaBatch(recordUids, session, signal, options)).itemsByRecordUid
-  }
-
-  private issueAudioDisplayItem(
-    recordUid: string,
-    fileAssetUid: string,
-    rawItem: unknown,
-    session: ArkmeSessionCredentials,
-    expectedEpoch: number,
-  ): ArkmeIssuedAudioMedia | undefined {
-    if (this.currentRecordAudioEpoch(session.userId, recordUid) !== expectedEpoch) return undefined
-    const item = objectValue(rawItem)
-    const remoteUrl = safeHttpsUrl(item.download_url ?? item.preview_url)
-    if (remoteUrl === undefined) return undefined
-    const parsedUrl = new URL(remoteUrl)
-    const mimeType = stringValue(item.mime_type).trim() || 'audio/mpeg'
-    if (!allowedSignedRecordAudioHost(this.runtime.config.environment, parsedUrl.hostname) || !mimeType.startsWith('audio/')) return undefined
-    const key = `${recordUid}\0${fileAssetUid}`
-    const durationSeconds = numberValue(item.duration_sec ?? item.durationSec ?? item.duration)
-      || numberValue(item.duration_millis ?? item.durationMillis ?? item.duration_ms) / 1_000
-    return {
-      mediaRef: this.issueMediaRef(session.userId, {
-        remoteUrl,
-        mimeType,
-        fileName: stringValue(item.file_name).trim() || '语音',
-        size: Math.max(0, numberValue(item.size)),
-        ownerRecordUid: recordUid,
-        ownerRecordEpoch: expectedEpoch,
-      }, `search-audio\0${key}`),
-      ...(durationSeconds > 0 && Number.isFinite(durationSeconds) ? { durationSeconds } : {}),
-    }
+    return displayItemsByRecordUid
   }
 
   async issueSearchAudioMedia(
     requests: Array<{ recordUid: string; fileAssetUid: string }>,
     signal?: AbortSignal,
+    options?: { cacheKeySuffix?: string; bypassCache?: boolean },
   ): Promise<Map<string, ArkmeIssuedAudioMedia>> {
     const normalized = [...new Map(requests.map(request => {
       const recordUid = request.recordUid.trim()
@@ -2026,171 +1899,36 @@ export class MediaService {
     const media = new Map<string, ArkmeIssuedAudioMedia>()
     if (normalized.length === 0 || this.runtime.config.richMediaRenderEnabled === false) return media
     const session = await this.runtime.requireSession()
-    const epochByRecordUid = new Map<string, number>()
-    let hasRevokedEpoch = false
-    for (const request of normalized) {
-      if (!epochByRecordUid.has(request.recordUid)) {
-        const epoch = this.currentRecordAudioEpoch(session.userId, request.recordUid)
-        epochByRecordUid.set(request.recordUid, epoch)
-        if (epoch > 0) hasRevokedEpoch = true
-      }
-    }
-    const epochSuffix = hasRevokedEpoch
-      ? `e${[...epochByRecordUid.entries()].map(([uid, epoch]) => `${uid}=${String(epoch)}`).join(',')}`
-      : undefined
     const displayItemsByRecordUid = await this.queryRecordMediaDisplayItems(
       normalized.map(request => request.recordUid),
       session,
       signal,
-      epochSuffix === undefined ? {} : { cacheKeySuffix: epochSuffix, bypassCache: true },
+      options,
     )
     for (const request of normalized) {
-      const expectedEpoch = epochByRecordUid.get(request.recordUid) ?? 0
-      if (this.currentRecordAudioEpoch(session.userId, request.recordUid) !== expectedEpoch) continue
       const rawItem = (displayItemsByRecordUid.get(request.recordUid) ?? []).find(raw => {
         return stringValue(objectValue(raw).file_asset_uid).trim() === request.fileAssetUid
       })
-      const issued = this.issueAudioDisplayItem(request.recordUid, request.fileAssetUid, rawItem, session, expectedEpoch)
-      if (issued !== undefined) media.set(`${request.recordUid}\0${request.fileAssetUid}`, issued)
+      const item = objectValue(rawItem)
+      const remoteUrl = safeHttpsUrl(item.download_url ?? item.preview_url)
+      if (remoteUrl === undefined) continue
+      const parsedUrl = new URL(remoteUrl)
+      const mimeType = stringValue(item.mime_type).trim() || 'audio/mpeg'
+      if (!allowedSignedRecordAudioHost(this.runtime.config.environment, parsedUrl.hostname) || !mimeType.startsWith('audio/')) continue
+      const key = `${request.recordUid}\0${request.fileAssetUid}`
+      const durationSeconds = numberValue(item.duration_sec ?? item.durationSec ?? item.duration)
+        || numberValue(item.duration_millis ?? item.durationMillis ?? item.duration_ms) / 1_000
+      media.set(key, {
+        mediaRef: this.issueMediaRef(session.userId, {
+          remoteUrl,
+          mimeType,
+          fileName: stringValue(item.file_name).trim() || '语音',
+          size: Math.max(0, numberValue(item.size)),
+        }, `search-audio\0${key}`),
+        ...(durationSeconds > 0 && Number.isFinite(durationSeconds) ? { durationSeconds } : {}),
+      })
     }
     return media
-  }
-
-  /**
-   * Snapshot-scoped background audio lookup that preserves explicit `content_access_state`
-   * (revoking issued refs + advancing access epoch on `protected` / missing / denied) and
-   * prevents late pre-revocation responses from re-issuing refs.
-   */
-  async issueSnapshotBackgroundAudioMedia(
-    recordUid: string,
-    fileAssetUids: readonly string[],
-    signal?: AbortSignal,
-    options: { recordVersion?: number; bypassCache?: boolean } = {},
-  ): Promise<ArkmeSnapshotAudioLookupResult> {
-    const trimmedRecordUid = recordUid.trim()
-    const orderedUids = [...new Set(fileAssetUids.map(value => value.trim()).filter(value => value !== ''))].slice(0, 50)
-    const mediaByAssetUid = new Map<string, ArkmeIssuedAudioMedia>()
-    if (trimmedRecordUid === '' || orderedUids.length === 0 || this.runtime.config.richMediaRenderEnabled === false) {
-      return { access: 'available', mediaByAssetUid }
-    }
-    const session = await this.runtime.requireSession()
-    const epochBefore = this.currentRecordAudioEpoch(session.userId, trimmedRecordUid)
-    const suffixParts: string[] = []
-    if (options.recordVersion !== undefined && Number.isSafeInteger(options.recordVersion) && options.recordVersion > 0) {
-      suffixParts.push(`v${String(options.recordVersion)}`)
-    }
-    if (epochBefore > 0) suffixParts.push(`e${String(epochBefore)}`)
-    const cacheKeySuffix = suffixParts.length > 0 ? suffixParts.join(':') : undefined
-    let batch: { itemsByRecordUid: Map<string, unknown[]>; accessStateByRecordUid: Map<string, number> }
-    try {
-      batch = await this.queryRecordMediaBatch(
-        [trimmedRecordUid],
-        session,
-        signal,
-        {
-          ...(cacheKeySuffix === undefined ? {} : { cacheKeySuffix }),
-          ...(options.bypassCache === true || epochBefore > 0 ? { bypassCache: true } : {}),
-        },
-      )
-    } catch (error) {
-      if (signal?.aborted === true) throw error
-      if (isArkmeRecordAccessDeniedError(error, 'record')) {
-        this.revokeRecordAudioMediaRefs(session.userId, trimmedRecordUid)
-        return { access: 'protected', mediaByAssetUid }
-      }
-      throw error
-    }
-    if (this.currentRecordAudioEpoch(session.userId, trimmedRecordUid) !== epochBefore) {
-      return { access: 'protected', mediaByAssetUid }
-    }
-    const accessState = batch.accessStateByRecordUid.get(trimmedRecordUid)
-    if (accessState === 2 || !batch.itemsByRecordUid.has(trimmedRecordUid)) {
-      this.revokeRecordAudioMediaRefs(session.userId, trimmedRecordUid)
-      return { access: 'protected', mediaByAssetUid }
-    }
-    const rows = batch.itemsByRecordUid.get(trimmedRecordUid) ?? []
-    for (const fileAssetUid of orderedUids) {
-      const rawItem = rows.find(raw => stringValue(objectValue(raw).file_asset_uid).trim() === fileAssetUid)
-      const issued = this.issueAudioDisplayItem(trimmedRecordUid, fileAssetUid, rawItem, session, epochBefore)
-      if (issued !== undefined) mediaByAssetUid.set(fileAssetUid, issued)
-    }
-    return { access: 'available', mediaByAssetUid }
-  }
-
-  /**
-   * Recovers finalized creation-time role=4 background audio via owner-only `/api/v1/records/media/list`
-   * (`creation_attachment_uid` is only populated on the single-record endpoint, never on `/media/batch-list`).
-   */
-  async issueCreationBackgroundAudioMedia(
-    recordUid: string,
-    creationAttachmentUids: readonly string[],
-    signal?: AbortSignal,
-    options: { recordVersion?: number } = {},
-  ): Promise<ArkmeCreationBackgroundAudioLookupResult> {
-    const trimmedRecordUid = recordUid.trim()
-    const orderedUids = [...new Set(creationAttachmentUids.map(value => value.trim()).filter(value => value !== ''))].slice(0, 20)
-    const recoveredBySlotUid = new Map<string, { fileAssetUid: string; media: ArkmeIssuedAudioMedia }>()
-    if (trimmedRecordUid === '' || orderedUids.length === 0 || this.runtime.config.richMediaRenderEnabled === false) {
-      return { access: 'available', recoveredBySlotUid }
-    }
-    const session = await this.runtime.requireSession()
-    const epochBefore = this.currentRecordAudioEpoch(session.userId, trimmedRecordUid)
-    const versionSuffix = options.recordVersion !== undefined && Number.isSafeInteger(options.recordVersion) && options.recordVersion > 0
-      ? `:v${String(options.recordVersion)}`
-      : ''
-    const epochSuffix = epochBefore > 0 ? `:e${String(epochBefore)}` : ''
-    let data: Record<string, unknown>
-    try {
-      data = await this.runtime.authenticatedPost<Record<string, unknown>>(
-        '/api/v1/records/media/list',
-        { record_uid: trimmedRecordUid },
-        session,
-        signal,
-        {
-          lane: 'interactive-read',
-          scope: 'record-media-creation-bg',
-          // Distinct route+epoch key prevents RequestCoordinator from coalescing across routes or pre-revocation reads.
-          key: `record-media-list:${trimmedRecordUid}${versionSuffix}${epochSuffix}`,
-        },
-      )
-    } catch (error) {
-      if (signal?.aborted === true) throw error
-      if (isArkmeRecordAccessDeniedError(error, 'record')) {
-        this.revokeRecordAudioMediaRefs(session.userId, trimmedRecordUid)
-        return { access: 'protected', recoveredBySlotUid }
-      }
-      throw error
-    }
-    if (this.currentRecordAudioEpoch(session.userId, trimmedRecordUid) !== epochBefore) {
-      return { access: 'protected', recoveredBySlotUid }
-    }
-    const responseRecordUid = stringValue(data.record_uid ?? data.recordUid).trim()
-    if (responseRecordUid !== '' && responseRecordUid !== trimmedRecordUid) {
-      return { access: 'available', recoveredBySlotUid }
-    }
-    const accessState = Math.trunc(numberValue(data.content_access_state ?? data.contentAccessState))
-    if (accessState === 2) {
-      this.revokeRecordAudioMediaRefs(session.userId, trimmedRecordUid)
-      return { access: 'protected', recoveredBySlotUid }
-    }
-    if (accessState !== 1) return { access: 'available', recoveredBySlotUid }
-    const rows = listValue(data.items)
-    for (const creationUid of orderedUids) {
-      const rawItem = rows.find(raw => {
-        const item = objectValue(raw)
-        const role = Math.trunc(numberValue(item.content_file_role ?? item.contentFileRole))
-        const binding = Math.trunc(numberValue(item.binding_type ?? item.bindingType))
-        const delivery = Math.trunc(numberValue(item.delivery_state ?? item.deliveryState))
-        const itemCreationUid = stringValue(item.creation_attachment_uid ?? item.creationAttachmentUid).trim()
-        return itemCreationUid === creationUid && (role === RECORD_CONTENT_FILE_ROLE_BACKGROUND_SOUND || binding === 4) && delivery === 1
-      })
-      if (rawItem === undefined) continue
-      const fileAssetUid = stringValue(objectValue(rawItem).file_asset_uid).trim()
-      if (fileAssetUid === '') continue
-      const issued = this.issueAudioDisplayItem(trimmedRecordUid, fileAssetUid, rawItem, session, epochBefore)
-      if (issued !== undefined) recoveredBySlotUid.set(creationUid, { fileAssetUid, media: issued })
-    }
-    return { access: 'available', recoveredBySlotUid }
   }
 
   async issueSearchAudioMediaRefs(
