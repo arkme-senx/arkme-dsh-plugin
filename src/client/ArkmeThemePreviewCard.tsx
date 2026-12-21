@@ -116,7 +116,7 @@ export async function handleArkoAppearanceClientAction(input: {
 
 function currentDocumentIsDark(): boolean {
   if (typeof document === 'undefined') return false
-  return document.body?.getAttribute('data-ds-dark-theme') === 'dark'
+  return Boolean(document.body?.hasAttribute('data-ds-dark-theme'))
 }
 
 export function DesktopThemeMiniPreview({

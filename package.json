@@ -96,6 +96,9 @@
     },
     "localHistory": {
       "version": 1
+    },
+    "desktopThemePreference": {
+      "version": 1
     }
   },
   "scripts": {

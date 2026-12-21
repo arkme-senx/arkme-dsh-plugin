@@ -616,7 +616,7 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
   const dshRuntimeReady = desktopEngine.runtimeMode !== 'web' && (!desktopEngine.upright || desktopEngine.status === 'ready')
   const prevDshRuntimeReadyRef = useRef(dshRuntimeReady)
   const previewMode: 'light' | 'dark' = typeof document !== 'undefined'
-    && document.body?.getAttribute('data-ds-dark-theme') === 'dark'
+    && Boolean(document.body?.hasAttribute('data-ds-dark-theme'))
     ? 'dark'
     : 'light'
 
