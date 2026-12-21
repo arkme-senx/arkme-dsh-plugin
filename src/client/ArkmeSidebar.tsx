@@ -475,6 +475,10 @@ import { ArkmeConversationDetailDismiss } from './ArkmeDetailShell.js'
 import { ArkmeTimelineDetailDrawer, ForwardRecordsDetail, arkmeTimelineDetailSenderText } from './ArkmeNoteDetails.js'
 import { usePersonalExtensionParents } from './use-personal-extension-parents.js'
 import { ArkmeMessageSnapshotDialog, arkmeCanOpenMessageSnapshot } from './ArkmeMessageSnapshotDialog.js'
+import {
+  ArkmeMessageSnapshotRefreshController,
+  arkmeMessageSnapshotLiveSignal,
+} from './message-snapshot-live-refresh.js'
 import { ArkmeMessageReportDialog, arkmeCanReportTimelineMessage } from './ArkmeMessageReportDialog.js'
 import {
   arkmeSourceSupportsLocationCapture,
@@ -3365,7 +3369,11 @@ export function ArkmeSurface({
   const momentRelatedRequestRef = useRef<AbortController>()
   const momentRelatedDetailRequestRef = useRef<AbortController>()
   const momentRelatedGenerationRef = useRef(0)
-  const snapshotRequestRef = useRef<AbortController>()
+  const snapshotRefreshControllerRef = useRef<ArkmeMessageSnapshotRefreshController>()
+  const snapshotRefreshController = () => {
+    snapshotRefreshControllerRef.current ??= new ArkmeMessageSnapshotRefreshController()
+    return snapshotRefreshControllerRef.current
+  }
   const copyLinkDetailRequestRef = useRef<AbortController>()
   const copyLinkDetailScopeRef = useRef({ sending: false })
   const forwardPickerScopeRef = useRef<AbortController>()
@@ -3416,8 +3424,7 @@ export function ArkmeSurface({
     relatedPageAbortRef.current?.abort()
     relatedPageAbortRef.current = undefined
     for (const controller of stageControllers.current) controller.abort()
-    snapshotRequestRef.current?.abort()
-    snapshotRequestRef.current = undefined
+    snapshotRefreshControllerRef.current?.close()
     copyLinkDetailRequestRef.current?.abort()
     copyLinkDetailRequestRef.current = undefined
     copyLinkDetailScopeRef.current = { sending: false }
@@ -5920,8 +5927,7 @@ export function ArkmeSurface({
     relatedGenerationRef.current += 1
     relatedPageAbortRef.current?.abort()
     relatedPageAbortRef.current = undefined
-    snapshotRequestRef.current?.abort()
-    snapshotRequestRef.current = undefined
+    snapshotRefreshControllerRef.current?.close()
     copyLinkDetailRequestRef.current?.abort()
     copyLinkDetailRequestRef.current = undefined
     copyLinkDetailScopeRef.current = { sending: false }
@@ -9538,15 +9544,24 @@ export function ArkmeSurface({
     }
   }, [authenticatedAccountKey, closeMessageMenu, composerDraftKey, persistRecordReeditBeforeContextExit, findRecordReeditCandidate, showMessageActionStatus, source, reeditSubmissions.jobs, updateRecordReeditCandidate, items])
   const closeMessageSnapshot = useCallback(() => {
-    snapshotRequestRef.current?.abort()
-    snapshotRequestRef.current = undefined
+    snapshotRefreshControllerRef.current?.close()
     setSnapshot(undefined)
   }, [])
+  useEffect(() => () => {
+    snapshotRefreshControllerRef.current?.close()
+  }, [])
+  const fetchMessageSnapshotDetail = useCallback((
+    sourceRef: string,
+    actionRef: string,
+    signal: AbortSignal,
+  ) => callArkme<ArkmeMessageSnapshotDetail>('source.message-snapshot.detail', {
+    sourceRef,
+    actionRef,
+  }, signal), [])
   const openMessageSnapshot = useCallback((item: ArkmeTimelineItem) => {
     if (!activeConversationRef.current) return
     closeMessageMenu()
-    snapshotRequestRef.current?.abort()
-    snapshotRequestRef.current = undefined
+    snapshotRefreshControllerRef.current?.close()
     const actionRef = arkmeTimelineMessageActionRef(item)
     const {captureContext: _context, locationCapture: _location, ...preview} = item
     setSnapshot({ item: preview, actionRef, loading: true })
@@ -9562,62 +9577,67 @@ export function ArkmeSurface({
         : current)
       return
     }
-    const controller = new AbortController()
-    snapshotRequestRef.current = controller
-    void callArkme<ArkmeMessageSnapshotDetail>('source.message-snapshot.detail', {
+    const openedLiveSignal = arkmeMessageSnapshotLiveSignal({
+      sourceIsChat,
+      item: preview,
+      chatDelta: sourceIsChat ? arkmeChatTimelineDelta.getSnapshotForSource(conversationKey) : chatDelta,
+      itemChangeVersion: sourceIsChat
+        ? arkmeChatTimelineDelta.getItemChangeVersion(conversationKey, preview.timelineItemKey ?? '')
+        : 0,
+      chatUiRevision: sourceIsChat ? arkmeUi.getRecordRevision() + arkmeUi.getChatRevision() : 0,
+      sourceProjectionRevision: !sourceIsChat ? arkmeUi.getRecordRevision() + arkmeUi.getSelfPrivacyRevision() : 0,
+    })
+    snapshotRefreshController().open({
       sourceRef: source.sourceRef,
       actionRef,
-    }, controller.signal).then(detail => {
-      if (controller.signal.aborted || snapshotRequestRef.current !== controller || !activeConversationRef.current) return
-      setSnapshot(current => current?.actionRef === actionRef ? { ...current, detail, loading: false } : current)
-    }).catch(caught => {
-      if (controller.signal.aborted || snapshotRequestRef.current !== controller || !activeConversationRef.current) return
-      setSnapshot(current => current?.actionRef === actionRef
-        ? { ...current, loading: false, loadError: errorMessage(caught) || '请稍后重试' }
-        : current)
-    }).finally(() => {
-      if (snapshotRequestRef.current === controller) snapshotRequestRef.current = undefined
+      liveSignal: openedLiveSignal,
+      fetchDetail: fetchMessageSnapshotDetail,
+      isActive: () => activeConversationRef.current,
+      onDetail: detail => {
+        setSnapshot(current => {
+          if (current?.actionRef !== actionRef) return current
+          const { loadError: _loadError, ...rest } = current
+          return { ...rest, detail, loading: false }
+        })
+      },
+      onError: caught => {
+        setSnapshot(current => current?.actionRef === actionRef
+          ? { ...current, loading: false, loadError: errorMessage(caught) || '请稍后重试' }
+          : current)
+      },
     })
-  }, [closeMessageMenu, source])
+  }, [chatDelta, closeMessageMenu, conversationKey, fetchMessageSnapshotDetail, source, sourceIsChat])
   const snapshotActionRef = snapshot?.actionRef
   const snapshotBackgroundState = snapshot?.detail?.backgroundSound
-  const snapshotLiveSignal = `${chatDelta.revision}:${chatDelta.invalidationRevision}:${sourceProjectionRevision}`
-  const snapshotLiveSignalRef = useRef<{ actionRef: string; signal: string } | undefined>(undefined)
+  const snapshotItemChangeVersion = sourceIsChat && snapshot !== undefined
+    ? arkmeChatTimelineDelta.getItemChangeVersion(conversationKey, snapshot.item.timelineItemKey ?? '')
+    : 0
+  const snapshotLiveSignal = arkmeMessageSnapshotLiveSignal({
+    sourceIsChat,
+    item: snapshot?.item,
+    chatDelta,
+    itemChangeVersion: snapshotItemChangeVersion,
+    chatUiRevision: conversationArrangementRevision,
+    sourceProjectionRevision,
+  })
   useEffect(() => {
-    if (!activeConversation || source === undefined || snapshotActionRef === undefined
-      || (snapshotBackgroundState !== 'uploading' && snapshotBackgroundState !== 'failed')) {
-      snapshotLiveSignalRef.current = undefined
-      return
-    }
-    const previous = snapshotLiveSignalRef.current
-    if (previous === undefined || previous.actionRef !== snapshotActionRef) {
-      snapshotLiveSignalRef.current = { actionRef: snapshotActionRef, signal: snapshotLiveSignal }
-      return
-    }
-    if (previous.signal === snapshotLiveSignal) return
-    snapshotLiveSignalRef.current = { actionRef: snapshotActionRef, signal: snapshotLiveSignal }
-    const controller = new AbortController()
-    snapshotRequestRef.current?.abort()
-    snapshotRequestRef.current = controller
-    void callArkme<ArkmeMessageSnapshotDetail>('source.message-snapshot.detail', {
-      sourceRef: source.sourceRef,
+    snapshotRefreshControllerRef.current?.observe({
+      active: activeConversation,
+      sourceRef: source?.sourceRef,
       actionRef: snapshotActionRef,
-    }, controller.signal).then(detail => {
-      if (controller.signal.aborted || snapshotRequestRef.current !== controller || !activeConversationRef.current) return
-      setSnapshot(current => {
-        if (current?.actionRef !== snapshotActionRef) return current
-        const { loadError: _loadError, ...rest } = current
-        return { ...rest, detail, loading: false }
-      })
-    }).catch(() => {
-      // Keep the existing uploading/failed detail visible on transient live refresh errors.
-    }).finally(() => {
-      if (snapshotRequestRef.current === controller) snapshotRequestRef.current = undefined
+      liveSignal: snapshotLiveSignal,
+      backgroundState: snapshotBackgroundState,
+      fetchDetail: fetchMessageSnapshotDetail,
+      isActive: () => activeConversationRef.current,
+      onDetail: detail => {
+        setSnapshot(current => {
+          if (current === undefined || snapshotActionRef === undefined || current.actionRef !== snapshotActionRef) return current
+          const { loadError: _loadError, ...rest } = current
+          return { ...rest, detail, loading: false }
+        })
+      },
     })
-    return () => {
-      controller.abort()
-    }
-  }, [activeConversation, source, snapshotActionRef, snapshotBackgroundState, snapshotLiveSignal])
+  }, [activeConversation, fetchMessageSnapshotDetail, snapshotActionRef, snapshotBackgroundState, snapshotLiveSignal, source?.sourceRef])
   const openMessageReport = useCallback((item: ArkmeTimelineItem) => {
     if (!activeConversationRef.current) return
     closeMessageMenu()
@@ -12494,6 +12514,7 @@ export function ArkmeSurface({
             closeMessageSnapshot()
             arkmeUi.openDshSettings()
           }}
+          onRetry={() => { openMessageSnapshot(snapshot.item) }}
           onClose={closeMessageSnapshot}
         />}
         {activeConversation && source !== undefined && memberMenu !== undefined && visibleMemberMenu !== undefined && <ArkmeMemberActionMenu

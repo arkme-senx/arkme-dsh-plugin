@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/background-sound-progressive-status.md@v1
 import { ChatReadRecovery } from '../chat-read-recovery.js'
 import {
   buildStickerMetaWire,
@@ -517,9 +518,19 @@ function isSnapshotBackgroundMedia(media: Record<string, unknown>): boolean {
     || integerLikeValue(media.file_type ?? media.fileType ?? media.type) === 5
 }
 
+function snapshotBackgroundUploadState(media: Record<string, unknown>): 'pending' | 'failed' | 'ready' | undefined {
+  const upload = objectValue(media.upload)
+  if (Object.keys(upload).length === 0) return undefined
+  const state = firstSnapshotText(upload.state)?.toLowerCase()
+  if (state === 'pending' || state === 'failed' || state === 'ready') return state
+  return undefined
+}
+
 function snapshotBackgroundMediaAssets(values: Record<string, unknown>): ArkmeSnapshotBackgroundMediaAsset[] {
   const ordered = snapshotBackgroundMedia(values).flatMap((media, index) => {
     if (!isSnapshotBackgroundMedia(media)) return []
+    const uploadState = snapshotBackgroundUploadState(media)
+    if (uploadState === 'pending' || uploadState === 'failed') return []
     const fileAssetUid = firstSnapshotText(
       media.file_asset_uid, media.fileAssetUid,
       media.source_file_asset_uid, media.sourceFileAssetUid,
@@ -533,6 +544,15 @@ function snapshotBackgroundMediaAssets(values: Record<string, unknown>): ArkmeSn
     fileAssetUid: item.fileAssetUid,
     sortOrder: item.sortOrder,
   }])).values()]
+}
+
+function snapshotBackgroundHasReadyMedia(values: Record<string, unknown>): boolean {
+  return snapshotBackgroundMedia(values).some(file => {
+    if (!isSnapshotBackgroundMedia(file)) return false
+    const uploadState = snapshotBackgroundUploadState(file)
+    if (uploadState === 'pending' || uploadState === 'failed') return false
+    return snapshotMediaIdentity(file) !== undefined
+  })
 }
 
 function snapshotBackgroundAmplitudes(values: Record<string, unknown>): number[] {
@@ -556,16 +576,79 @@ function snapshotBackgroundUploadInfo(
   let failed: { state: 'failed'; failureCode?: string } | undefined
   for (const media of snapshotBackgroundMedia(values)) {
     if (!isSnapshotBackgroundMedia(media)) continue
-    const upload = objectValue(media.upload)
-    if (Object.keys(upload).length === 0) continue
-    const state = firstSnapshotText(upload.state)?.toLowerCase()
+    const state = snapshotBackgroundUploadState(media)
     if (state === 'pending') return { state: 'uploading' }
     if (state === 'failed' && failed === undefined) {
+      const upload = objectValue(media.upload)
       const failureCode = firstSnapshotText(upload.failure_code, upload.failureCode)
       failed = failureCode === undefined ? { state: 'failed' } : { state: 'failed', failureCode }
     }
   }
   return failed
+}
+
+function creationBackgroundReconciliation(
+  originalPayload: Record<string, unknown>,
+  latestPayload: Record<string, unknown>,
+): { payload: Record<string, unknown>; lostPendingSlotUids: string[] } {
+  const originalRefs = listValue(originalPayload.media_refs ?? originalPayload.mediaRefs)
+  if (originalRefs.length === 0) return { payload: originalPayload, lostPendingSlotUids: [] }
+  const latestRefs = listValue(latestPayload.media_refs ?? latestPayload.mediaRefs)
+  const latestBySlotUid = new Map<string, Record<string, unknown>>()
+  for (const rawRef of latestRefs) {
+    const ref = objectValue(rawRef)
+    if (!isSnapshotBackgroundMedia(ref)) continue
+    const upload = objectValue(ref.upload)
+    const uid = firstSnapshotText(upload.attachment_uid, upload.attachmentUid)
+    if (uid !== undefined) latestBySlotUid.set(uid, ref)
+  }
+  let changed = false
+  const lostPendingSlotUids: string[] = []
+  const reconciled = originalRefs.map(rawRef => {
+    const ref = objectValue(rawRef)
+    if (!isSnapshotBackgroundMedia(ref)) return rawRef
+    const origUpload = objectValue(ref.upload)
+    const uid = firstSnapshotText(origUpload.attachment_uid, origUpload.attachmentUid)
+    if (uid === undefined) return rawRef
+    const origState = firstSnapshotText(origUpload.state)?.toLowerCase()
+    const latest = latestBySlotUid.get(uid)
+    if (latest === undefined) {
+      if (origState === 'pending') lostPendingSlotUids.push(uid)
+      return rawRef
+    }
+    const latestUpload = objectValue(latest.upload)
+    const origKind = integerLikeValue(origUpload.kind)
+    const latestKind = integerLikeValue(latestUpload.kind)
+    const origSize = integerLikeValue(origUpload.size)
+    const latestSize = integerLikeValue(latestUpload.size)
+    const origGen = integerLikeValue(origUpload.generation)
+    const latestGen = integerLikeValue(latestUpload.generation)
+    if (origKind !== 2 || latestKind !== 2 || origSize <= 0 || origSize !== latestSize || origGen <= 0 || latestGen < origGen) {
+      return rawRef
+    }
+    const latestState = firstSnapshotText(latestUpload.state)?.toLowerCase()
+    const latestFileAssetUid = firstSnapshotText(latest.file_asset_uid, latest.fileAssetUid)
+    if (latestState === 'ready' && latestFileAssetUid === undefined) {
+      return rawRef
+    }
+    changed = true
+    const { fileAssetUid: _oldCamelAssetUid, ...restRef } = ref
+    return {
+      ...restRef,
+      file_asset_uid: latestFileAssetUid ?? firstSnapshotText(ref.file_asset_uid, ref.fileAssetUid) ?? '',
+      upload: latestUpload,
+    }
+  })
+  if (!changed) return { payload: originalPayload, lostPendingSlotUids }
+  // Clear camelCase `mediaRefs` when updating `media_refs` so old pending refs cannot coexist with reconciled refs.
+  const { mediaRefs: _droppedCamelMediaRefs, ...restOriginal } = originalPayload
+  return {
+    payload: {
+      ...restOriginal,
+      media_refs: reconciled,
+    },
+    lostPendingSlotUids,
+  }
 }
 
 /**
@@ -577,61 +660,17 @@ export function arkmeReconcileCreationBackgroundPayload(
   originalPayload: Record<string, unknown>,
   latestPayload: Record<string, unknown>,
 ): Record<string, unknown> {
-  const originalRefs = listValue(originalPayload.media_refs ?? originalPayload.mediaRefs)
-  if (originalRefs.length === 0) return originalPayload
-  const latestRefs = listValue(latestPayload.media_refs ?? latestPayload.mediaRefs)
-  if (latestRefs.length === 0) return originalPayload
-  const latestBySlotUid = new Map<string, Record<string, unknown>>()
-  for (const rawRef of latestRefs) {
-    const ref = objectValue(rawRef)
-    if (!isSnapshotBackgroundMedia(ref)) continue
-    const upload = objectValue(ref.upload)
-    const uid = firstSnapshotText(upload.attachment_uid, upload.attachmentUid)
-    if (uid !== undefined) latestBySlotUid.set(uid, ref)
-  }
-  if (latestBySlotUid.size === 0) return originalPayload
-  let changed = false
-  const reconciled = originalRefs.map(rawRef => {
-    const ref = objectValue(rawRef)
-    if (!isSnapshotBackgroundMedia(ref)) return rawRef
-    const origUpload = objectValue(ref.upload)
-    const uid = firstSnapshotText(origUpload.attachment_uid, origUpload.attachmentUid)
-    if (uid === undefined) return rawRef
-    const latest = latestBySlotUid.get(uid)
-    if (latest === undefined) return rawRef
-    const latestUpload = objectValue(latest.upload)
-    const origKind = integerLikeValue(origUpload.kind)
-    const latestKind = integerLikeValue(latestUpload.kind)
-    const origSize = integerLikeValue(origUpload.size)
-    const latestSize = integerLikeValue(latestUpload.size)
-    const origGen = integerLikeValue(origUpload.generation) ?? 0
-    const latestGen = integerLikeValue(latestUpload.generation) ?? 0
-    if (origKind !== 2 || latestKind !== 2 || origSize === undefined || origSize !== latestSize || latestGen < origGen) {
-      return rawRef
-    }
-    changed = true
-    return {
-      ...ref,
-      file_asset_uid: firstSnapshotText(latest.file_asset_uid, latest.fileAssetUid) ?? ref.file_asset_uid ?? '',
-      upload: latestUpload,
-    }
-  })
-  if (!changed) return originalPayload
-  return {
-    ...originalPayload,
-    media_refs: reconciled,
-  }
+  return creationBackgroundReconciliation(originalPayload, latestPayload).payload
 }
 
 /** Background availability is a media fact; waveform samples alone never manufacture it. */
 export function arkmeSnapshotBackgroundSoundState(
   values: Record<string, unknown>,
 ): ArkmeMessageSnapshotDetail['backgroundSound'] {
+  // Partial multi-segment readiness stays playable rather than hiding ready audio behind another pending/failed segment.
+  if (snapshotBackgroundHasReadyMedia(values)) return 'available'
   const uploadInfo = snapshotBackgroundUploadInfo(values)
   if (uploadInfo !== undefined) return uploadInfo.state
-  const hasBackgroundMedia = snapshotBackgroundMedia(values)
-    .some(file => snapshotMediaIdentity(file) !== undefined && isSnapshotBackgroundMedia(file))
-  if (hasBackgroundMedia) return 'available'
   return values.background_sound_enabled === false || values.backgroundSoundEnabled === false
     ? 'disabled'
     : 'not-recorded'
@@ -746,7 +785,7 @@ function snapshotDetailFromChatRaw(raw: Record<string, unknown>, fallback: { ite
   const altitudeMeters = [location.altitude, location.alt, position.altitude, position.alt].map(finiteNumberValue).find(value => value !== undefined)
   const movement = snapshotMovement({ ...values, ...location, ...position })
   const backgroundSound = arkmeSnapshotBackgroundSoundState(values)
-  const backgroundUploadInfo = snapshotBackgroundUploadInfo(values)
+  const backgroundUploadInfo = backgroundSound === 'failed' ? snapshotBackgroundUploadInfo(values) : undefined
   const backgroundSoundFailureCode = backgroundUploadInfo?.state === 'failed' ? backgroundUploadInfo.failureCode : undefined
   const status = numberValue(values.status)
   const syncState = status === 2 ? 'syncing' as const : status < 0 ? 'failed' as const : syncedAtMillis !== undefined || status === 1 ? 'synced' as const : 'not-synced' as const
@@ -7756,16 +7795,18 @@ nextPublic = next
       },
     }
     let environmentRevisionUid: string | undefined
+    let lostCreationBackgroundSlotUids: string[] = []
     const needsOriginal = recordCore.has_manual_edit === true || recordCore.has_manual_edit === undefined && numberValue(recordCore.version) > 1
     if (!options.includeAttachments && needsOriginal) {
       const original = await this.recordCreationSnapshot(reference.recordUid,session,options.signal)
       environmentRevisionUid = typeof original?.revision_uid === 'string' ? original.revision_uid : undefined
       // Latest text stays visible. Only creation properties come from version 1;
       // an absent original never inherits the latest edit's device or location.
-      const reconciledCreationPayload = arkmeReconcileCreationBackgroundPayload(
+      const creationReconciled = creationBackgroundReconciliation(
         objectValue(original?.content_payload),
         detailPayload,
       )
+      lostCreationBackgroundSlotUids = creationReconciled.lostPendingSlotUids
       raw = {record:{record_uid:reference.recordUid,text_content:recordCore.text_content,
         text_format:recordCore.text_format,status:recordCore.status,
         record_started_at:recordCore.record_started_at,send_at:recordCore.send_at,
@@ -7773,7 +7814,7 @@ nextPublic = next
         edit_duration_millis:recordCore.edit_duration_millis,create_at:recordCore.create_at,
         view_times:recordCore.view_times,share_times:recordCore.share_times,
         capture_context:objectValue(original?.edit_capture_context),
-        content_payload:reconciledCreationPayload,extra:objectValue(original?.template_extra)},
+        content_payload:creationReconciled.payload,extra:objectValue(original?.template_extra)},
         location:objectValue(objectValue(original?.edit_capture_context).automatic_location ?? listValue(original?.edit_locations)[0])}
     }
     // Flutter obtains weather and resolved place context from this record
@@ -7838,8 +7879,37 @@ nextPublic = next
       return detail
     }
     if (options.locationOnly) return detail
-    if (detail.backgroundSound === 'uploading' || detail.backgroundSound === 'failed') return detail
     const backgroundValues = snapshotBackgroundValuesFromChatRaw(raw)
+    if (detail.backgroundSound === 'failed') return detail
+    if (detail.backgroundSound === 'uploading') {
+      if (lostCreationBackgroundSlotUids.length === 0) return detail
+      let recovered: Awaited<ReturnType<MediaService['issueCreationBackgroundAudioMedia']>>
+      try {
+        recovered = await this.media.issueCreationBackgroundAudioMedia(
+          reference.recordUid,
+          lostCreationBackgroundSlotUids,
+          options.signal,
+        )
+      } catch (error) {
+        if (options.signal?.aborted === true) throw error
+        return detail
+      }
+      if (recovered.length === 0) return detail
+      const issuedDurationSeconds = recovered.every(item => item.durationSeconds !== undefined)
+        ? recovered.reduce((total, item) => total + (item.durationSeconds ?? 0), 0)
+        : undefined
+      const durationSeconds = issuedDurationSeconds
+        ?? (detail.recordDurationMillis === undefined ? undefined : detail.recordDurationMillis / 1_000)
+      return {
+        ...detail,
+        backgroundSound: 'available',
+        backgroundSoundPlayback: {
+          mediaRefs: recovered.map(item => item.mediaRef),
+          amplitudes: snapshotBackgroundAmplitudes(backgroundValues),
+          ...(durationSeconds === undefined || durationSeconds <= 0 ? {} : { durationSeconds }),
+        },
+      }
+    }
     const backgroundAssets = snapshotBackgroundMediaAssets(backgroundValues)
     if (backgroundAssets.length === 0) return detail
     let issued: Awaited<ReturnType<MediaService['issueSearchAudioMedia']>>

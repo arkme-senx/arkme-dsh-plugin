@@ -172,6 +172,45 @@ describe('ChatService background-sound payload owner', () => {
     })).toBe('available')
   })
 
+  it('keeps partial multi-segment background audio playable when at least one segment is ready', () => {
+    expect(arkmeSnapshotBackgroundSoundState({
+      media_refs: [
+        {
+          file_asset_uid: 'srv-bg-ready',
+          content_file_role: 4,
+          binding_type: 4,
+          sort_order: 0,
+          upload: { attachment_uid: 'pa-bg-1', generation: 1, kind: 2, state: 'ready', size: 10_000 },
+        },
+        {
+          file_asset_uid: '',
+          content_file_role: 4,
+          binding_type: 4,
+          sort_order: 1,
+          upload: { attachment_uid: 'pa-bg-2', generation: 1, kind: 2, state: 'pending', size: 10_000 },
+        },
+      ],
+    })).toBe('available')
+    expect(arkmeSnapshotBackgroundSoundState({
+      media_refs: [
+        {
+          file_asset_uid: 'srv-bg-ready',
+          content_file_role: 4,
+          binding_type: 4,
+          sort_order: 0,
+          upload: { attachment_uid: 'pa-bg-1', generation: 1, kind: 2, state: 'ready', size: 10_000 },
+        },
+        {
+          file_asset_uid: '',
+          content_file_role: 4,
+          binding_type: 4,
+          sort_order: 1,
+          upload: { attachment_uid: 'pa-bg-2', generation: 1, kind: 2, state: 'failed', failure_code: 'upload_expired', size: 10_000 },
+        },
+      ],
+    })).toBe('available')
+  })
+
   it('reconciles creation v1 pending background slots against latest owner payload without mixing later audio', () => {
     const v1 = {
       media_refs: [{
@@ -204,6 +243,192 @@ describe('ChatService background-sound payload owner', () => {
     expect(arkmeSnapshotBackgroundSoundState(reconciled)).toBe('available')
     expect((reconciled.media_refs as unknown[]).length).toBe(1)
     expect((reconciled.media_refs as Record<string, unknown>[])[0]!.file_asset_uid).toBe('srv-bg-v1')
+  })
+
+  it('clears camelCase mediaRefs and rejects invalid size/generation/empty-ready-asset during creation reconcile', () => {
+    const camelV1 = {
+      mediaRefs: [{
+        fileAssetUid: '',
+        contentFileRole: 4,
+        bindingType: 4,
+        upload: { attachmentUid: 'pa-camel-1', generation: 1, kind: 2, state: 'pending', size: 8_192 },
+      }],
+    }
+    const latestReady = {
+      media_refs: [{
+        file_asset_uid: 'srv-camel-1',
+        content_file_role: 4,
+        binding_type: 4,
+        upload: { attachment_uid: 'pa-camel-1', generation: 2, kind: 2, state: 'ready', size: 8_192 },
+      }],
+    }
+    const reconciled = arkmeReconcileCreationBackgroundPayload(camelV1, latestReady)
+    expect(reconciled.mediaRefs).toBeUndefined()
+    expect(arkmeSnapshotBackgroundSoundState(reconciled)).toBe('available')
+
+    // Missing/zero size, regressed generation, or ready with empty file_asset_uid must not promote v1.
+    for (const badLatest of [
+      { media_refs: [{ file_asset_uid: 'srv-x', content_file_role: 4, upload: { attachment_uid: 'pa-1', generation: 1, kind: 2, state: 'ready', size: 0 } }] },
+      { media_refs: [{ file_asset_uid: 'srv-x', content_file_role: 4, upload: { attachment_uid: 'pa-1', generation: 1, kind: 2, state: 'ready', size: 2_048 } }] },
+      { media_refs: [{ file_asset_uid: '', content_file_role: 4, upload: { attachment_uid: 'pa-1', generation: 2, kind: 2, state: 'ready', size: 1_024 } }] },
+    ]) {
+      const orig = {
+        media_refs: [{
+          file_asset_uid: '',
+          content_file_role: 4,
+          upload: { attachment_uid: 'pa-1', generation: 2, kind: 2, state: 'pending', size: 1_024 },
+        }],
+      }
+      expect(arkmeSnapshotBackgroundSoundState(arkmeReconcileCreationBackgroundPayload(orig, badLatest))).toBe('uploading')
+    }
+  })
+
+  it('short-circuits media reads for uploading/failed snapshots and recovers legacy edited creation slots via creation_attachment_uid', async () => {
+    const authenticatedPost = vi.fn()
+    const issueSearchAudioMedia = vi.fn(async () => new Map([
+      ['rec-partial\0srv-ready-1', { mediaRef: 'media-ref-ready-1', durationSeconds: 4.5 }],
+    ]))
+    const issueCreationBackgroundAudioMedia = vi.fn(async () => [
+      { mediaRef: 'media-ref-legacy-1', durationSeconds: 3.2 },
+    ])
+    const runtime = {
+      config: { richMediaSendEnabled: true, maxTextLength: 20_000 },
+      requireSession: vi.fn(async () => ({ userId: 42, accessToken: 'access', refreshToken: 'refresh' })),
+      authenticatedPost,
+      authenticatedChatPost: vi.fn(),
+    }
+    const source = {
+      openSourceRef: vi.fn(async () => ({ kind: 'send_to_self', ownerRef: 'self' })),
+    }
+    const media = {
+      issueSearchAudioMedia,
+      issueCreationBackgroundAudioMedia,
+    }
+    const chat = new ChatService(
+      runtime as never, source as never, {} as never, media as never, {} as never,
+      {} as never, {} as never, {} as never,
+      { scheduleChatSessionProjection() {} } as never,
+    )
+    vi.spyOn(chat as never, 'openMessageActionRef' as never).mockImplementation(async (actionRef: unknown) => ({
+      recordUid: String(actionRef),
+      senderUserId: 42,
+      recordOwnerUserId: 42,
+      sourceKind: 'record',
+      chatSessionUid: '',
+      relationUid: '',
+      sourceSequence: 0,
+      sendAtMillis: 1_786_000_000_000,
+      textContent: '测试',
+      title: '',
+    }))
+
+    // 1. Pending slot short-circuits media issuance.
+    authenticatedPost.mockImplementation(async (path: string) => {
+      if (path === '/api/v1/records/detail') {
+        return {
+          record_core: {
+            record_uid: 'rec-uploading',
+            owner_user_id: 42,
+            status: 1,
+            version: 1,
+            text_content: '测试',
+            content_payload: {
+              media_refs: [{
+                file_asset_uid: '',
+                content_file_role: 4,
+                binding_type: 4,
+                upload: { attachment_uid: 'pa-up-1', generation: 1, kind: 2, state: 'pending', size: 12_000 },
+              }],
+            },
+          },
+        }
+      }
+      return {}
+    })
+    const uploadingDetail = await chat.messageSnapshotDetail('self-ref', 'rec-uploading')
+    expect(uploadingDetail.backgroundSound).toBe('uploading')
+    expect(uploadingDetail.backgroundSoundPlayback).toBeUndefined()
+    expect(issueSearchAudioMedia).not.toHaveBeenCalled()
+    expect(issueCreationBackgroundAudioMedia).not.toHaveBeenCalled()
+
+    // 2. Partial multi-segment readiness issues only ready assets and omits failure code.
+    authenticatedPost.mockImplementation(async (path: string) => {
+      if (path === '/api/v1/records/detail') {
+        return {
+          record_core: {
+            record_uid: 'rec-partial',
+            owner_user_id: 42,
+            status: 1,
+            version: 1,
+            text_content: '测试',
+            content_payload: {
+              media_refs: [
+                {
+                  file_asset_uid: 'srv-ready-1',
+                  content_file_role: 4,
+                  binding_type: 4,
+                  sort_order: 0,
+                  upload: { attachment_uid: 'pa-p-1', generation: 1, kind: 2, state: 'ready', size: 12_000 },
+                },
+                {
+                  file_asset_uid: '',
+                  content_file_role: 4,
+                  binding_type: 4,
+                  sort_order: 1,
+                  upload: { attachment_uid: 'pa-p-2', generation: 1, kind: 2, state: 'failed', failure_code: 'upload_expired', size: 12_000 },
+                },
+              ],
+            },
+          },
+        }
+      }
+      return {}
+    })
+    const partialDetail = await chat.messageSnapshotDetail('self-ref', 'rec-partial')
+    expect(partialDetail.backgroundSound).toBe('available')
+    expect(partialDetail.backgroundSoundFailureCode).toBeUndefined()
+    expect(partialDetail.backgroundSoundPlayback?.mediaRefs).toEqual(['media-ref-ready-1'])
+    expect(issueSearchAudioMedia).toHaveBeenCalledWith([{ recordUid: 'rec-partial', fileAssetUid: 'srv-ready-1' }], undefined)
+
+    // 3. Legacy edit dropped latest upload descriptor: recover via creation_attachment_uid.
+    authenticatedPost.mockImplementation(async (path: string) => {
+      if (path === '/api/v1/records/detail') {
+        return {
+          record_core: {
+            record_uid: 'rec-legacy-edit',
+            owner_user_id: 42,
+            status: 1,
+            version: 3,
+            has_manual_edit: true,
+            text_content: '已编辑',
+            content_payload: { media_refs: [] },
+          },
+        }
+      }
+      if (path === '/api/v1/records/revisions/query') {
+        return {
+          record_uid: 'rec-legacy-edit',
+          items: [{
+            record_uid: 'rec-legacy-edit',
+            revision_uid: 'rev-1',
+            version: 1,
+            content_payload: {
+              media_refs: [{
+                file_asset_uid: '',
+                content_file_role: 4,
+                binding_type: 4,
+                upload: { attachment_uid: 'pa-legacy-1', generation: 1, kind: 2, state: 'pending', size: 9_600 },
+              }],
+            },
+          }],
+        }
+      }
+      return {}
+    })
+    const recoveredDetail = await chat.messageSnapshotDetail('self-ref', 'rec-legacy-edit')
+    expect(recoveredDetail.backgroundSound).toBe('available')
+    expect(recoveredDetail.backgroundSoundPlayback?.mediaRefs).toEqual(['media-ref-legacy-1'])
+    expect(issueCreationBackgroundAudioMedia).toHaveBeenCalledWith('rec-legacy-edit', ['pa-legacy-1'], undefined)
   })
 })
 

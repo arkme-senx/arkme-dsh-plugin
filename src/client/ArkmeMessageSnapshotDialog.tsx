@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/background-sound-progressive-status.md@v1
 import { formatArkmeDateTime } from './display-time-zone.js'
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
 import { ArkmeRichText } from './ArkmeRichText.js'
@@ -149,9 +150,9 @@ export function ArkmeMessageSnapshotDialogContent({ item, detail, previewText, m
         visualization={<SnapshotBackgroundWaveform amplitudes={backgroundSoundPlayback.amplitudes} />}
       /></div>
       : backgroundSoundUploading
-        ? <span role="status" style={styles.backgroundStatus} data-arkme-snapshot-bg-status="uploading">{tr('背景音上传中...')}</span>
+        ? <span role="status" style={styles.backgroundStatus} title={tr('背景音上传中...')} data-arkme-snapshot-bg-status="uploading">{tr('背景音上传中...')}</span>
         : backgroundSoundFailed
-          ? <span role="status" style={styles.backgroundStatus} data-arkme-snapshot-bg-status="failed">{backgroundSoundFailedText}</span>
+          ? <span role="status" style={styles.backgroundStatus} title={backgroundSoundFailedText} data-arkme-snapshot-bg-status="failed">{backgroundSoundFailedText}</span>
           : backgroundSoundAvailable ? '背景音暂不可播放'
             : historical ? detail?.backgroundSound === 'disabled' ? '未开启背景音' : detail?.backgroundSound === 'not-recorded' ? '未录制背景音' : '未记录'
               : !backgroundSoundSupported ? '当前运行环境不支持背景音'

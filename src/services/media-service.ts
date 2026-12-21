@@ -1879,6 +1879,32 @@ export class MediaService {
     return displayItemsByRecordUid
   }
 
+  private issueAudioDisplayItem(
+    recordUid: string,
+    fileAssetUid: string,
+    rawItem: unknown,
+    session: ArkmeSessionCredentials,
+  ): ArkmeIssuedAudioMedia | undefined {
+    const item = objectValue(rawItem)
+    const remoteUrl = safeHttpsUrl(item.download_url ?? item.preview_url)
+    if (remoteUrl === undefined) return undefined
+    const parsedUrl = new URL(remoteUrl)
+    const mimeType = stringValue(item.mime_type).trim() || 'audio/mpeg'
+    if (!allowedSignedRecordAudioHost(this.runtime.config.environment, parsedUrl.hostname) || !mimeType.startsWith('audio/')) return undefined
+    const key = `${recordUid}\0${fileAssetUid}`
+    const durationSeconds = numberValue(item.duration_sec ?? item.durationSec ?? item.duration)
+      || numberValue(item.duration_millis ?? item.durationMillis ?? item.duration_ms) / 1_000
+    return {
+      mediaRef: this.issueMediaRef(session.userId, {
+        remoteUrl,
+        mimeType,
+        fileName: stringValue(item.file_name).trim() || '语音',
+        size: Math.max(0, numberValue(item.size)),
+      }, `search-audio\0${key}`),
+      ...(durationSeconds > 0 && Number.isFinite(durationSeconds) ? { durationSeconds } : {}),
+    }
+  }
+
   async issueSearchAudioMedia(
     requests: Array<{ recordUid: string; fileAssetUid: string }>,
     signal?: AbortSignal,
@@ -1900,26 +1926,41 @@ export class MediaService {
       const rawItem = (displayItemsByRecordUid.get(request.recordUid) ?? []).find(raw => {
         return stringValue(objectValue(raw).file_asset_uid).trim() === request.fileAssetUid
       })
-      const item = objectValue(rawItem)
-      const remoteUrl = safeHttpsUrl(item.download_url ?? item.preview_url)
-      if (remoteUrl === undefined) continue
-      const parsedUrl = new URL(remoteUrl)
-      const mimeType = stringValue(item.mime_type).trim() || 'audio/mpeg'
-      if (!allowedSignedRecordAudioHost(this.runtime.config.environment, parsedUrl.hostname) || !mimeType.startsWith('audio/')) continue
-      const key = `${request.recordUid}\0${request.fileAssetUid}`
-      const durationSeconds = numberValue(item.duration_sec ?? item.durationSec ?? item.duration)
-        || numberValue(item.duration_millis ?? item.durationMillis ?? item.duration_ms) / 1_000
-      media.set(key, {
-        mediaRef: this.issueMediaRef(session.userId, {
-          remoteUrl,
-          mimeType,
-          fileName: stringValue(item.file_name).trim() || '语音',
-          size: Math.max(0, numberValue(item.size)),
-        }, `search-audio\0${key}`),
-        ...(durationSeconds > 0 && Number.isFinite(durationSeconds) ? { durationSeconds } : {}),
-      })
+      const issued = this.issueAudioDisplayItem(request.recordUid, request.fileAssetUid, rawItem, session)
+      if (issued !== undefined) media.set(`${request.recordUid}\0${request.fileAssetUid}`, issued)
     }
     return media
+  }
+
+  /** Recovers finalized creation-time role=4 background audio via `creation_attachment_uid` when legacy edits dropped `upload` descriptors. */
+  async issueCreationBackgroundAudioMedia(
+    recordUid: string,
+    creationAttachmentUids: readonly string[],
+    signal?: AbortSignal,
+  ): Promise<ArkmeIssuedAudioMedia[]> {
+    const trimmedRecordUid = recordUid.trim()
+    const orderedUids = [...new Set(creationAttachmentUids.map(value => value.trim()).filter(value => value !== ''))].slice(0, 20)
+    if (trimmedRecordUid === '' || orderedUids.length === 0 || this.runtime.config.richMediaRenderEnabled === false) return []
+    const session = await this.runtime.requireSession()
+    const displayItemsByRecordUid = await this.queryRecordMediaDisplayItems([trimmedRecordUid], session, signal)
+    const rows = displayItemsByRecordUid.get(trimmedRecordUid) ?? []
+    const out: ArkmeIssuedAudioMedia[] = []
+    for (const creationUid of orderedUids) {
+      const rawItem = rows.find(raw => {
+        const item = objectValue(raw)
+        const role = Math.trunc(numberValue(item.content_file_role ?? item.contentFileRole))
+        const binding = Math.trunc(numberValue(item.binding_type ?? item.bindingType))
+        const delivery = Math.trunc(numberValue(item.delivery_state ?? item.deliveryState))
+        const itemCreationUid = stringValue(item.creation_attachment_uid ?? item.creationAttachmentUid).trim()
+        return itemCreationUid === creationUid && (role === RECORD_CONTENT_FILE_ROLE_BACKGROUND_SOUND || binding === 4) && delivery === 1
+      })
+      if (rawItem === undefined) continue
+      const fileAssetUid = stringValue(objectValue(rawItem).file_asset_uid).trim()
+      if (fileAssetUid === '') continue
+      const issued = this.issueAudioDisplayItem(trimmedRecordUid, fileAssetUid, rawItem, session)
+      if (issued !== undefined) out.push(issued)
+    }
+    return out
   }
 
   async issueSearchAudioMediaRefs(

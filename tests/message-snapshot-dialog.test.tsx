@@ -80,12 +80,16 @@ describe('message snapshot dialog', () => {
       itemUid: item.itemUid, textContent: item.textContent, backgroundSound: 'uploading',
     }} />)
     expect(uploading).toContain('背景音上传中...')
+    expect(uploading).toContain('data-arkme-snapshot-bg-status="uploading"')
+    expect(uploading).toContain('title="背景音上传中..."')
     expect(uploading).not.toContain('去开启')
 
     const failedDefault = renderToStaticMarkup(<ArkmeMessageSnapshotDialogContent item={item} detail={{
       itemUid: item.itemUid, textContent: item.textContent, backgroundSound: 'failed', backgroundSoundFailureCode: 'upload_expired',
     }} />)
     expect(failedDefault).toContain('背景音上传失败')
+    expect(failedDefault).toContain('data-arkme-snapshot-bg-status="failed"')
+    expect(failedDefault).toContain('title="背景音上传失败"')
     expect(failedDefault).not.toContain('去开启')
 
     const failedMissing = renderToStaticMarkup(<ArkmeMessageSnapshotDialogContent item={item} detail={{

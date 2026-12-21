@@ -702,3 +702,64 @@ it('proxies favorite clips with fresh authorization, Range and no-store, rejecti
   await expect(media.fetchMedia(ref, 'bytes=0-2')).rejects.toThrow()
   expect(fetchImpl).toHaveBeenCalledOnce()
 })
+
+it('recovers finalized role=4 creation background audio by creation_attachment_uid while rejecting ordinary or undelivered items', async () => {
+  const authenticatedPost = vi.fn(async () => ({
+    items: [{
+      record_uid: 'rec-bg-1',
+      items: [
+        // Ordinary body audio with matching creation_attachment_uid must be ignored.
+        {
+          file_asset_uid: 'asset-body',
+          creation_attachment_uid: 'pa-bg-1',
+          content_file_role: 1,
+          binding_type: 1,
+          delivery_state: 1,
+          mime_type: 'audio/mp4',
+          download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/body.m4a',
+        },
+        // Undelivered role=4 item must be ignored.
+        {
+          file_asset_uid: 'asset-bg-pending',
+          creation_attachment_uid: 'pa-bg-1',
+          content_file_role: 4,
+          binding_type: 4,
+          delivery_state: 0,
+          mime_type: 'audio/mp4',
+          download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/pending.m4a',
+        },
+        // Untrusted host must be rejected.
+        {
+          file_asset_uid: 'asset-bg-evil',
+          creation_attachment_uid: 'pa-bg-evil',
+          content_file_role: 4,
+          binding_type: 4,
+          delivery_state: 1,
+          mime_type: 'audio/mp4',
+          download_url: 'https://evil.test/bg.m4a',
+        },
+        // Legitimate finalized role=4 creation background sound.
+        {
+          file_asset_uid: 'asset-bg-ok',
+          creation_attachment_uid: 'pa-bg-1',
+          content_file_role: 4,
+          binding_type: 4,
+          delivery_state: 1,
+          mime_type: 'audio/mp4',
+          duration_sec: 5,
+          download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/bg.m4a',
+        },
+      ],
+    }],
+  }))
+  const runtime = {
+    config: { ...config, environment: 'test', richMediaRenderEnabled: true },
+    requireSession: vi.fn(async () => ({ userId: 42, accessToken: 'fixture', refreshToken: 'fixture' })),
+    authenticatedPost,
+  } as unknown as ServiceRuntime
+  const media = new MediaService(runtime, {} as never, {} as never, {} as never)
+  const issued = await media.issueCreationBackgroundAudioMedia('rec-bg-1', ['pa-bg-1', 'pa-bg-evil', 'pa-bg-missing'])
+  expect(issued).toHaveLength(1)
+  expect(issued[0]!.mediaRef).toMatch(/^arkme-media-v1\./)
+  expect(issued[0]!.durationSeconds).toBe(5)
+})

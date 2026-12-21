@@ -2219,6 +2219,10 @@ ICP备案号|ICP registration
 当前 Arkme Host 不支持文字背景音，请升级后重试|This Arkme Host does not support background audio. Update and retry.
 正在确认当前账号的背景音会员权益…|Checking background audio benefits…
 免费版暂不支持背景音|Background audio is not included in the free plan
+背景音上传中...|Uploading background audio...
+背景音上传失败|Background audio upload failed
+背景音上传失败（原文件缺失）|Background audio upload failed (source file missing)
+背景音上传已取消|Background audio upload cancelled
 暂时无法确认会员权益|Membership benefits unavailable
 已开启，输入时自动记录环境背景音并随本条快记保存|Enabled. Ambient audio is captured while typing and saved with this note.
 已开启；输入时检测到麦克风权限已拒绝，请在浏览器站点设置中允许|Enabled, but microphone permission was denied. Allow it in your browser's site settings.
