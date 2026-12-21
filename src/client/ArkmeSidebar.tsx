@@ -9636,18 +9636,7 @@ export function ArkmeSurface({
         setSnapshot(current => {
           if (current === undefined || snapshotActionRef === undefined || current.actionRef !== snapshotActionRef) return current
           const { loadError: _loadError, ...rest } = current
-          // Preserve currently playing ready audio when a transient media-issuance error on silent refresh
-          // still marks the progressive snapshot unresolved (explicit access denial clears unresolved & playback).
-          const preservedPlayback = detail.backgroundSound === 'available'
-            && detail.backgroundSoundUnresolved === true
-            && detail.backgroundSoundPlayback === undefined
-            && current.detail?.itemUid === detail.itemUid
-            ? current.detail.backgroundSoundPlayback
-            : undefined
-          const nextDetail = preservedPlayback === undefined
-            ? detail
-            : { ...detail, backgroundSoundPlayback: preservedPlayback }
-          return { ...rest, detail: nextDetail, loading: false }
+          return { ...rest, detail, loading: false }
         })
       },
     })

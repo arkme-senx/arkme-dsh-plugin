@@ -7760,17 +7760,28 @@ nextPublic = next
     // such as location, weather, device context and lifecycle timestamps.
     // Deliberately do not swallow this failure: showing a plausible but empty
     // snapshot is worse than telling the user that the full detail failed.
-    const recordData = await this.runtime.authenticatedPost<Record<string, unknown>>(
-      '/api/v1/records/detail',
-      { record_uid: reference.recordUid },
-      session,
-      options.signal,
-      {
-        lane: 'interactive-read',
-        key: `message-snapshot-record-core:${reference.recordUid}`,
-        failureCooldownMs: 1_000,
-      },
-    )
+    let recordData: Record<string, unknown>
+    try {
+      recordData = await this.runtime.authenticatedPost<Record<string, unknown>>(
+        '/api/v1/records/detail',
+        { record_uid: reference.recordUid },
+        session,
+        options.signal,
+        {
+          lane: 'interactive-read',
+          key: `message-snapshot-record-core:${reference.recordUid}`,
+          failureCooldownMs: 1_000,
+        },
+      )
+    } catch (error) {
+      if (error instanceof ArkmePluginError
+        && (error.httpStatus === 401 || error.httpStatus === 403 || error.httpStatus === 404
+          || error.upstreamStatus === 401 || error.upstreamStatus === 403 || error.upstreamStatus === 404)
+        && typeof this.media.revokeRecordAudioMediaRefs === 'function') {
+        this.media.revokeRecordAudioMediaRefs(session.userId, reference.recordUid)
+      }
+      throw error
+    }
     const recordRaw = objectValue(recordData)
     const chatRecord = objectValue(chatRaw.record)
     // Flutter treats a flat response as the record core when older services do
@@ -7831,7 +7842,8 @@ nextPublic = next
     }
     let environmentRevisionUid: string | undefined
     let lostCreationBackgroundSlotUids: string[] = []
-    const needsOriginal = recordCore.has_manual_edit === true || recordCore.has_manual_edit === undefined && numberValue(recordCore.version) > 1
+    const recordAccessRestricted = arkmePrivacyLockedRecord(recordRaw) || (recordCore.status !== undefined && numberValue(recordCore.status) !== 1)
+    const needsOriginal = !recordAccessRestricted && (recordCore.has_manual_edit === true || recordCore.has_manual_edit === undefined && numberValue(recordCore.version) > 1)
     if (!options.includeAttachments && needsOriginal) {
       const original = await this.recordCreationSnapshot(reference.recordUid,session,options.signal)
       environmentRevisionUid = typeof original?.revision_uid === 'string' ? original.revision_uid : undefined
@@ -7914,6 +7926,27 @@ nextPublic = next
       return detail
     }
     if (options.locationOnly) return detail
+    const stripProtectedBackground = (): ArkmeMessageSnapshotDetail => {
+      if (typeof this.media.revokeRecordAudioMediaRefs === 'function') {
+        this.media.revokeRecordAudioMediaRefs(session.userId, reference.recordUid)
+      }
+      const {
+        backgroundSoundPlayback: _clearProtectedPlayback,
+        backgroundSoundFailureCode: _clearProtectedFailureCode,
+        backgroundSoundUnresolved: _clearProtectedUnresolved,
+        backgroundSoundMediaIncomplete: _clearProtectedIncomplete,
+        ...cleanDetail
+      } = detail
+      return {
+        ...cleanDetail,
+        ...(cleanDetail.backgroundSound === 'uploading' || cleanDetail.backgroundSound === 'failed'
+          ? { backgroundSound: 'unknown' as const }
+          : {}),
+      }
+    }
+    if (recordAccessRestricted) {
+      return stripProtectedBackground()
+    }
     const backgroundValues = snapshotBackgroundValuesFromChatRaw(raw)
     const lostSlotSet = new Set(lostCreationBackgroundSlotUids)
     const orderedSlots = snapshotBackgroundOrderedSlots(backgroundValues, lostSlotSet)
@@ -7924,50 +7957,66 @@ nextPublic = next
     // Pure non-progressive multi-segment records keep the strict all-or-nothing completeness rule.
     const hasProgressiveOrRecoverySlots = orderedSlots.some(slot => slot.kind !== 'asset' || slot.progressive)
     const recordVersion = Math.trunc(numberValue(recordCore.version))
-    const versionKeySuffix = recordVersion > 0 ? `v${String(recordVersion)}` : undefined
     const isAccessDeniedError = (error: unknown) => error instanceof ArkmePluginError
       && (error.httpStatus === 401 || error.httpStatus === 403 || error.upstreamStatus === 401 || error.upstreamStatus === 403)
-    let accessDenied = false
+    let accessProtected = false
     let transientMediaError = false
 
-    let issuedAssets: Awaited<ReturnType<MediaService['issueSearchAudioMedia']>> = new Map()
+    let issuedByAssetUid = new Map<string, ArkmeIssuedAudioMedia>()
     if (readyAssetSlots.length > 0) {
       try {
-        const assetRequests = readyAssetSlots.map(asset => ({ recordUid: reference.recordUid, fileAssetUid: asset.fileAssetUid }))
-        issuedAssets = hasProgressiveOrRecoverySlots
-          ? await this.media.issueSearchAudioMedia(
-            assetRequests,
+        if (typeof this.media.issueSnapshotBackgroundAudioMedia === 'function') {
+          const lookup = await this.media.issueSnapshotBackgroundAudioMedia(
+            reference.recordUid,
+            readyAssetSlots.map(asset => asset.fileAssetUid),
             options.signal,
             {
-              ...(versionKeySuffix === undefined ? {} : { cacheKeySuffix: versionKeySuffix }),
+              ...(recordVersion > 0 ? { recordVersion } : {}),
               // Progressive snapshots must not serve a 1-second stale batch-list cache after the last segment settles.
-              bypassCache: true,
+              ...(hasProgressiveOrRecoverySlots ? { bypassCache: true } : {}),
             },
           )
-          : await this.media.issueSearchAudioMedia(assetRequests, options.signal)
+          if (lookup.access === 'protected') accessProtected = true
+          else issuedByAssetUid = lookup.mediaByAssetUid
+        } else {
+          const legacyIssued = await this.media.issueSearchAudioMedia(
+            readyAssetSlots.map(asset => ({ recordUid: reference.recordUid, fileAssetUid: asset.fileAssetUid })),
+            options.signal,
+          )
+          for (const asset of readyAssetSlots) {
+            const media = legacyIssued.get(`${reference.recordUid}\0${asset.fileAssetUid}`)
+            if (media !== undefined) issuedByAssetUid.set(asset.fileAssetUid, media)
+          }
+        }
       } catch (error) {
         // Media playback is an optional snapshot enrichment, but caller
         // cancellation still owns the entire interactive read.
         if (options.signal?.aborted === true) throw error
-        if (isAccessDeniedError(error)) accessDenied = true
+        if (isAccessDeniedError(error)) accessProtected = true
         else transientMediaError = true
       }
     }
 
-    let recoveredCreationAssets: Awaited<ReturnType<MediaService['issueCreationBackgroundAudioMedia']>> = new Map()
-    if (creationRecoverySlots.length > 0 && !accessDenied) {
+    let recoveredBySlotUid = new Map<string, { fileAssetUid: string; media: ArkmeIssuedAudioMedia }>()
+    if (creationRecoverySlots.length > 0 && !accessProtected) {
       try {
-        recoveredCreationAssets = await this.media.issueCreationBackgroundAudioMedia(
+        const lookup = await this.media.issueCreationBackgroundAudioMedia(
           reference.recordUid,
           creationRecoverySlots.map(slot => slot.creationAttachmentUid),
           options.signal,
           ...(recordVersion > 0 ? [{ recordVersion }] : []),
         )
+        if (lookup.access === 'protected') accessProtected = true
+        else recoveredBySlotUid = lookup.recoveredBySlotUid
       } catch (error) {
         if (options.signal?.aborted === true) throw error
-        if (isAccessDeniedError(error)) accessDenied = true
+        if (isAccessDeniedError(error)) accessProtected = true
         else transientMediaError = true
       }
+    }
+
+    if (accessProtected) {
+      return stripProtectedBackground()
     }
 
     const resolvedMedia: ArkmeIssuedAudioMedia[] = []
@@ -7976,7 +8025,7 @@ nextPublic = next
     let unrecoveredCreationSlotCount = 0
     for (const slot of orderedSlots) {
       if (slot.kind === 'asset') {
-        const media = issuedAssets.get(`${reference.recordUid}\0${slot.fileAssetUid}`)
+        const media = issuedByAssetUid.get(slot.fileAssetUid)
         if (media === undefined) {
           missingReadyAssetCount += 1
           continue
@@ -7985,7 +8034,7 @@ nextPublic = next
         seenResolvedAssets.add(slot.fileAssetUid)
         resolvedMedia.push(media)
       } else if (slot.kind === 'creation_slot') {
-        const recovered = recoveredCreationAssets.get(slot.creationAttachmentUid)
+        const recovered = recoveredBySlotUid.get(slot.creationAttachmentUid)
         if (recovered === undefined) {
           unrecoveredCreationSlotCount += 1
           continue
@@ -7996,19 +8045,16 @@ nextPublic = next
       }
     }
 
-    if (accessDenied) {
-      const { backgroundSoundUnresolved: _clearDeniedUnresolved, ...cleanDetail } = detail
-      return cleanDetail
-    }
-
-    const mediaDeliveryIncomplete = hasProgressiveOrRecoverySlots && (missingReadyAssetCount > 0 || transientMediaError)
-    const stillHasUnresolvedSlots = orderedSlots.some(slot => slot.kind === 'unresolved')
-      || unrecoveredCreationSlotCount > 0
-      || mediaDeliveryIncomplete
+    const mediaIncomplete = hasProgressiveOrRecoverySlots && (missingReadyAssetCount > 0 || transientMediaError)
+    const slotsUnresolved = orderedSlots.some(slot => slot.kind === 'unresolved') || unrecoveredCreationSlotCount > 0
 
     if (resolvedMedia.length === 0 || (!hasProgressiveOrRecoverySlots && missingReadyAssetCount > 0)) {
-      if (stillHasUnresolvedSlots && detail.backgroundSoundUnresolved !== true) {
-        return { ...detail, backgroundSoundUnresolved: true }
+      if (mediaIncomplete) {
+        return {
+          ...detail,
+          ...(slotsUnresolved ? { backgroundSoundUnresolved: true } : {}),
+          backgroundSoundMediaIncomplete: true,
+        }
       }
       return detail
     }
@@ -8023,12 +8069,14 @@ nextPublic = next
     const {
       backgroundSoundFailureCode: _clearedFailureCode,
       backgroundSoundUnresolved: _previousUnresolved,
+      backgroundSoundMediaIncomplete: _previousIncomplete,
       ...baseDetail
     } = detail
     return {
       ...baseDetail,
       backgroundSound: 'available',
-      ...(stillHasUnresolvedSlots ? { backgroundSoundUnresolved: true } : {}),
+      ...(slotsUnresolved ? { backgroundSoundUnresolved: true } : {}),
+      ...(mediaIncomplete ? { backgroundSoundMediaIncomplete: true } : {}),
       backgroundSoundPlayback: {
         mediaRefs: resolvedMedia.map(item => item.mediaRef),
         amplitudes: snapshotBackgroundAmplitudes(backgroundValues),

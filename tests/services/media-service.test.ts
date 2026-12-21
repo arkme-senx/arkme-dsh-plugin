@@ -785,11 +785,113 @@ it('recovers finalized role=4 creation background audio via single-record /media
   } as unknown as ServiceRuntime
   const media = new MediaService(runtime, {} as never, {} as never, {} as never)
   const issued = await media.issueCreationBackgroundAudioMedia('rec-bg-1', ['pa-bg-1', 'pa-bg-evil', 'pa-bg-missing'])
-  expect([...issued.keys()]).toEqual(['pa-bg-1'])
-  expect(issued.get('pa-bg-1')!.fileAssetUid).toBe('asset-bg-ok')
-  expect(issued.get('pa-bg-1')!.media.mediaRef).toMatch(/^arkme-media-v1\./)
-  expect(issued.get('pa-bg-1')!.media.durationSeconds).toBe(5)
+  expect(issued.access).toBe('available')
+  expect([...issued.recoveredBySlotUid.keys()]).toEqual(['pa-bg-1'])
+  expect(issued.recoveredBySlotUid.get('pa-bg-1')!.fileAssetUid).toBe('asset-bg-ok')
+  expect(issued.recoveredBySlotUid.get('pa-bg-1')!.media.mediaRef).toMatch(/^arkme-media-v1\./)
+  expect(issued.recoveredBySlotUid.get('pa-bg-1')!.media.durationSeconds).toBe(5)
 
   const locked = await media.issueCreationBackgroundAudioMedia('rec-bg-locked', ['pa-bg-1'])
-  expect(locked.size).toBe(0)
+  expect(locked.access).toBe('protected')
+  expect(locked.recoveredBySlotUid.size).toBe(0)
+})
+
+it('preserves content_access_state on snapshot background lookups and revokes previously issued mediaRefs when locked or omitted', async () => {
+  const sessions: ArkmeSessionStore = {
+    async read() { return { userId: 42, accessToken: 'fixture', refreshToken: 'fixture' } },
+    async write() {}, async delete() {},
+  }
+  let batchMode: 'available' | 'locked' | 'omitted' = 'available'
+  let listMode: 'available' | 'locked' = 'available'
+  const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input))
+    if (url.pathname === '/api/v1/records/media/batch-list') {
+      if (batchMode === 'omitted') return new Response(JSON.stringify({ code: 0, data: { items: [] } }), { status: 200 })
+      if (batchMode === 'locked') {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: { items: [{ record_uid: 'rec-lock-1', content_access_state: 2, items: [] }] },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({
+        code: 0,
+        data: {
+          items: [{
+            record_uid: 'rec-lock-1',
+            content_access_state: 1,
+            items: [{
+              file_asset_uid: 'asset-a',
+              content_file_role: 4,
+              delivery_state: 1,
+              mime_type: 'audio/mp4',
+              duration_sec: 4,
+              download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/lock-a.m4a',
+            }],
+          }],
+        },
+      }), { status: 200 })
+    }
+    if (url.pathname === '/api/v1/records/media/list') {
+      if (listMode === 'locked') {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: { record_uid: 'rec-lock-2', content_access_state: 2, items: [] },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({
+        code: 0,
+        data: {
+          record_uid: 'rec-lock-2',
+          content_access_state: 1,
+          items: [{
+            file_asset_uid: 'asset-b',
+            creation_attachment_uid: 'pa-b',
+            content_file_role: 4,
+            binding_type: 4,
+            delivery_state: 1,
+            mime_type: 'audio/mp4',
+            duration_sec: 3,
+            download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/lock-b.m4a',
+          }],
+        },
+      }), { status: 200 })
+    }
+    return new Response('audio-bytes', { status: 200, headers: { 'content-type': 'audio/mp4' } })
+  }) as typeof fetch
+
+  const runtime = new ServiceRuntime(config, sessions, {} as StateStore, fetchImpl)
+  const media = new MediaService(runtime, new ProfileService(runtime), {} as never, {} as never)
+
+  // Batch lookup: available -> fetchMedia works; then content_access_state=2 immediately revokes issued ref.
+  const batchOk = await media.issueSnapshotBackgroundAudioMedia('rec-lock-1', ['asset-a'], undefined, { bypassCache: true })
+  expect(batchOk.access).toBe('available')
+  const refA = batchOk.mediaByAssetUid.get('asset-a')!.mediaRef
+  await expect((await media.fetchMedia(refA)).response.text()).resolves.toBe('audio-bytes')
+
+  batchMode = 'locked'
+  const batchLocked = await media.issueSnapshotBackgroundAudioMedia('rec-lock-1', ['asset-a'], undefined, { bypassCache: true })
+  expect(batchLocked.access).toBe('protected')
+  expect(batchLocked.mediaByAssetUid.size).toBe(0)
+  await expect(media.fetchMedia(refA)).rejects.toMatchObject({ code: 'media-ref-invalid' })
+
+  // Omitted record from batch-list (deleted / non-owned) also reports protected and revokes refs.
+  batchMode = 'available'
+  const reissued = await media.issueSnapshotBackgroundAudioMedia('rec-lock-1', ['asset-a'], undefined, { bypassCache: true })
+  const refA2 = reissued.mediaByAssetUid.get('asset-a')!.mediaRef
+  batchMode = 'omitted'
+  const batchOmitted = await media.issueSnapshotBackgroundAudioMedia('rec-lock-1', ['asset-a'], undefined, { bypassCache: true })
+  expect(batchOmitted.access).toBe('protected')
+  await expect(media.fetchMedia(refA2)).rejects.toMatchObject({ code: 'media-ref-invalid' })
+
+  // Single-record /media/list creation recovery: available -> fetchMedia works; then content_access_state=2 revokes ref.
+  const listOk = await media.issueCreationBackgroundAudioMedia('rec-lock-2', ['pa-b'])
+  expect(listOk.access).toBe('available')
+  const refB = listOk.recoveredBySlotUid.get('pa-b')!.media.mediaRef
+  await expect((await media.fetchMedia(refB)).response.text()).resolves.toBe('audio-bytes')
+
+  listMode = 'locked'
+  const listLocked = await media.issueCreationBackgroundAudioMedia('rec-lock-2', ['pa-b'])
+  expect(listLocked.access).toBe('protected')
+  expect(listLocked.recoveredBySlotUid.size).toBe(0)
+  await expect(media.fetchMedia(refB)).rejects.toMatchObject({ code: 'media-ref-invalid' })
 })

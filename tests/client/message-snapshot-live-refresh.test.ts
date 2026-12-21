@@ -459,7 +459,7 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
     const controller = new ArkmeMessageSnapshotRefreshController({
       maxBroadRefreshes: 1,
       maxTargetRefreshes: 5,
-      retryDelaysMs: [1_500],
+      retryDelaysMs: [1_500, 3_000],
       scheduleTimer: callback => {
         const id = nextTimerId++
         timers.set(id, callback)
@@ -471,7 +471,7 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
       .mockResolvedValueOnce(makeDetail('uploading'))
       .mockResolvedValueOnce(makeDetail('uploading')) // consumes the 1 broad refresh
       .mockRejectedValueOnce(new Error('transient target 502')) // target completion attempt #1 fails
-      .mockResolvedValueOnce(makeDetail('available', { backgroundSoundUnresolved: true })) // media delivery temporarily incomplete
+      .mockResolvedValueOnce(makeDetail('available', { backgroundSoundMediaIncomplete: true })) // media delivery temporarily incomplete
       .mockResolvedValueOnce(makeDetail('available', { backgroundSoundPlayback: { mediaRefs: ['a', 'b'], amplitudes: [0.5] } }))
     const received: ArkmeMessageSnapshotDetail[] = []
 
@@ -537,7 +537,8 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
     await Promise.resolve()
     await Promise.resolve()
     expect(fetchDetail).toHaveBeenCalledTimes(4)
-    expect(received.at(-1)?.backgroundSoundUnresolved).toBe(true)
+    expect(received.at(-1)?.backgroundSoundMediaIncomplete).toBe(true)
+    expect(timers.size).toBe(1)
 
     // A new target signal supersedes any pending retry immediately and settles to complete playback.
     controller.observe({
@@ -611,5 +612,266 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
     }
     expect(fetchDetail).toHaveBeenCalledTimes(7)
     expect(received.at(-1)?.backgroundSound).toBe('available')
+  })
+
+  it('preserves active playback during confirmed-available transient media incompleteness while immediately clearing playback on explicit protected response (R3-001/R3-002)', async () => {
+    const timers = new Map<number, () => void>()
+    let nextTimerId = 1
+    const controller = new ArkmeMessageSnapshotRefreshController({
+      maxTargetRefreshes: 2,
+      retryDelaysMs: [1_500],
+      scheduleTimer: callback => {
+        const id = nextTimerId++
+        timers.set(id, callback)
+        return id
+      },
+      clearTimer: handle => { timers.delete(handle as number) },
+    })
+
+    const initialPlaying = makeDetail('available', {
+      backgroundSoundUnresolved: true,
+      backgroundSoundPlayback: { mediaRefs: ['seg-a'], amplitudes: [0.5] },
+    })
+    const degradedIncomplete = makeDetail('available', {
+      backgroundSoundMediaIncomplete: true,
+      // Simulates transient media 502 wiping playback on a confirmed-available record.
+    })
+    const recoveredFull = makeDetail('available', {
+      backgroundSoundPlayback: { mediaRefs: ['seg-a', 'seg-b'], amplitudes: [0.5, 0.8] },
+    })
+    const fetchDetail = vi.fn()
+      .mockResolvedValueOnce(initialPlaying)
+      .mockResolvedValueOnce(degradedIncomplete)
+      .mockResolvedValueOnce(recoveredFull)
+    const committed: ArkmeMessageSnapshotDetail[] = []
+
+    controller.open({
+      sourceRef: 'src-1',
+      actionRef: 'action-media-guard',
+      liveSignal: sig('chat-target:v1'),
+      fetchDetail,
+      isActive: () => true,
+      onDetail: detail => { committed.push(detail) },
+      onError: vi.fn(),
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(committed.at(-1)?.backgroundSoundPlayback?.mediaRefs).toEqual(['seg-a'])
+
+    // Transient media error returns backgroundSoundMediaIncomplete=true with empty playback:
+    // MUST NOT unmount the active player while bounded retry remains, and schedules retry without burning target budget.
+    controller.observe({
+      active: true,
+      sourceRef: 'src-1',
+      actionRef: 'action-media-guard',
+      liveSignal: sig('chat-target:v2'),
+      hasUnresolvedBackground: true,
+      fetchDetail,
+      isActive: () => true,
+      onDetail: detail => { committed.push(detail) },
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(committed).toHaveLength(1)
+    expect(committed.at(-1)?.backgroundSoundPlayback?.mediaRefs).toEqual(['seg-a'])
+    expect(timers.size).toBe(1)
+
+    // Backoff retry recovers [seg-a, seg-b] seamlessly.
+    const retry = [...timers.values()][0]!
+    timers.clear()
+    retry()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(committed.at(-1)?.backgroundSoundPlayback?.mediaRefs).toEqual(['seg-a', 'seg-b'])
+    expect(timers.size).toBe(0)
+
+    // Now test explicit privacy lock / protected response: NO backgroundSoundMediaIncomplete, NO backgroundSoundPlayback ->
+    // MUST commit IMMEDIATELY and unmount player with zero retries!
+    const protectedCleared = makeDetail('available', {
+      // Locked record clears playback, unresolved, and mediaIncomplete.
+    })
+    const fetchProtected = vi.fn()
+      .mockResolvedValueOnce(initialPlaying)
+      .mockResolvedValueOnce(protectedCleared)
+    const committedProtected: ArkmeMessageSnapshotDetail[] = []
+    controller.open({
+      sourceRef: 'src-1',
+      actionRef: 'action-locked',
+      liveSignal: sig('chat-target:l1'),
+      fetchDetail: fetchProtected,
+      isActive: () => true,
+      onDetail: detail => { committedProtected.push(detail) },
+      onError: vi.fn(),
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(committedProtected.at(-1)?.backgroundSoundPlayback?.mediaRefs).toEqual(['seg-a'])
+
+    controller.observe({
+      active: true,
+      sourceRef: 'src-1',
+      actionRef: 'action-locked',
+      liveSignal: sig('chat-target:l2'),
+      hasUnresolvedBackground: true,
+      fetchDetail: fetchProtected,
+      isActive: () => true,
+      onDetail: detail => { committedProtected.push(detail) },
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(committedProtected).toHaveLength(2)
+    expect(committedProtected.at(-1)?.backgroundSoundPlayback).toBeUndefined()
+    expect(timers.size).toBe(0)
+  })
+
+  it('never polls with backoff timers while partial background segments are normally uploading (R3-003)', async () => {
+    const timers = new Map<number, () => void>()
+    let nextTimerId = 1
+    const controller = new ArkmeMessageSnapshotRefreshController({
+      maxTargetRefreshes: 10,
+      retryDelaysMs: [1_500, 3_000],
+      scheduleTimer: callback => {
+        const id = nextTimerId++
+        timers.set(id, callback)
+        return id
+      },
+      clearTimer: handle => { timers.delete(handle as number) },
+    })
+    const partialStillUploading = makeDetail('available', {
+      backgroundSoundUnresolved: true,
+      backgroundSoundPlayback: { mediaRefs: ['seg-a'], amplitudes: [0.4] },
+    })
+    const finalComplete = makeDetail('available', {
+      backgroundSoundPlayback: { mediaRefs: ['seg-a', 'seg-b'], amplitudes: [0.4, 0.7] },
+    })
+    let calls = 0
+    const fetchDetail = vi.fn(async () => {
+      calls += 1
+      return calls >= 8 ? finalComplete : partialStillUploading
+    })
+    const received: ArkmeMessageSnapshotDetail[] = []
+
+    controller.open({
+      sourceRef: 'src-1',
+      actionRef: 'action-no-poll',
+      liveSignal: sig('chat-target:p0'),
+      fetchDetail,
+      isActive: () => true,
+      onDetail: detail => { received.push(detail) },
+      onError: vi.fn(),
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(timers.size).toBe(0)
+
+    // 6 intermediate events arrive while segment B is still legitimately uploading -> ZERO retry timers scheduled!
+    for (let i = 1; i <= 6; i += 1) {
+      controller.observe({
+        active: true,
+        sourceRef: 'src-1',
+        actionRef: 'action-no-poll',
+        liveSignal: sig(`chat-target:p${String(i)}`),
+        hasUnresolvedBackground: true,
+        fetchDetail,
+        isActive: () => true,
+        onDetail: detail => { received.push(detail) },
+      })
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(timers.size).toBe(0)
+    }
+
+    // 7th event delivers segment B completion within the intact target budget.
+    controller.observe({
+      active: true,
+      sourceRef: 'src-1',
+      actionRef: 'action-no-poll',
+      liveSignal: sig('chat-target:p7'),
+      hasUnresolvedBackground: true,
+      fetchDetail,
+      isActive: () => true,
+      onDetail: detail => { received.push(detail) },
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(fetchDetail).toHaveBeenCalledTimes(8)
+    expect(received.at(-1)?.backgroundSoundPlayback?.mediaRefs).toEqual(['seg-a', 'seg-b'])
+    expect(timers.size).toBe(0)
+  })
+
+  it('retains target retry ownership even when an intervening broad read consumes the last broad budget slot and fails (R3-004)', async () => {
+    const timers = new Map<number, () => void>()
+    let nextTimerId = 1
+    const controller = new ArkmeMessageSnapshotRefreshController({
+      maxBroadRefreshes: 1,
+      maxTargetRefreshes: 5,
+      retryDelaysMs: [1_500, 3_000],
+      scheduleTimer: callback => {
+        const id = nextTimerId++
+        timers.set(id, callback)
+        return id
+      },
+      clearTimer: handle => { timers.delete(handle as number) },
+    })
+    const fetchDetail = vi.fn()
+      .mockResolvedValueOnce(makeDetail('uploading'))
+      .mockRejectedValueOnce(new Error('target v2 attempt 1 transient 502'))
+      .mockRejectedValueOnce(new Error('intervening broad attempt transient 502'))
+      .mockResolvedValueOnce(makeDetail('available', { backgroundSoundPlayback: { mediaRefs: ['seg-a'], amplitudes: [0.5] } }))
+    const received: ArkmeMessageSnapshotDetail[] = []
+
+    controller.open({
+      sourceRef: 'src-1',
+      actionRef: 'action-r3-004',
+      liveSignal: sig('chat-target:v1', 'chat-broad:0||0'),
+      fetchDetail,
+      isActive: () => true,
+      onDetail: detail => { received.push(detail) },
+      onError: vi.fn(),
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // Target completion v2 arrives and transiently fails -> schedules target backoff timer #1.
+    controller.observe({
+      active: true,
+      sourceRef: 'src-1',
+      actionRef: 'action-r3-004',
+      liveSignal: sig('chat-target:v2', 'chat-broad:0||0'),
+      hasUnresolvedBackground: true,
+      fetchDetail,
+      isActive: () => true,
+      onDetail: detail => { received.push(detail) },
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(timers.size).toBe(1)
+
+    // Broad event arrives while broad budget still has 1 slot left -> executes immediately (exhausting broad budget) and ALSO fails.
+    // Because target v2 is still unacknowledged, controller MUST reschedule retry on the target channel instead of dropping it!
+    controller.observe({
+      active: true,
+      sourceRef: 'src-1',
+      actionRef: 'action-r3-004',
+      liveSignal: sig('chat-target:v2', 'chat-broad:0||1'),
+      hasUnresolvedBackground: true,
+      fetchDetail,
+      isActive: () => true,
+      onDetail: detail => { received.push(detail) },
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(fetchDetail).toHaveBeenCalledTimes(3)
+    expect(timers.size).toBe(1)
+
+    // Firing the rescheduled target retry converges v2 cleanly even though broad budget is 0.
+    const retry = [...timers.values()][0]!
+    timers.clear()
+    retry()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(fetchDetail).toHaveBeenCalledTimes(4)
+    expect(received.at(-1)?.backgroundSoundPlayback?.mediaRefs).toEqual(['seg-a'])
+    expect(timers.size).toBe(0)
   })
 })

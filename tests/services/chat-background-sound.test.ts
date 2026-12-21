@@ -298,12 +298,18 @@ describe('ChatService background-sound payload owner', () => {
 
   it('short-circuits media reads for uploading/failed snapshots, marks partial readiness unresolved, queries v1 directly via cursor_version=2, and merges ordered direct + creation-recovered slots', async () => {
     const authenticatedPost = vi.fn()
-    const issueSearchAudioMedia = vi.fn(async (requests: Array<{ recordUid: string; fileAssetUid: string }>) => new Map(
-      requests.map(req => [`${req.recordUid}\0${req.fileAssetUid}`, { mediaRef: `media-ref-${req.fileAssetUid}`, durationSeconds: 4.5 }]),
-    ))
-    const issueCreationBackgroundAudioMedia = vi.fn(async (_recordUid: string, slotUids: readonly string[]) => new Map(
-      slotUids.map(uid => [uid, { fileAssetUid: `srv-recovered-${uid}`, media: { mediaRef: `media-ref-recovered-${uid}`, durationSeconds: 3.2 } }]),
-    ))
+    const issueSnapshotBackgroundAudioMedia = vi.fn(async (_recordUid: string, assetUids: readonly string[]) => ({
+      access: 'available' as const,
+      mediaByAssetUid: new Map(
+        assetUids.map(uid => [uid, { mediaRef: `media-ref-${uid}`, durationSeconds: 4.5 }]),
+      ),
+    }))
+    const issueCreationBackgroundAudioMedia = vi.fn(async (_recordUid: string, slotUids: readonly string[]) => ({
+      access: 'available' as const,
+      recoveredBySlotUid: new Map(
+        slotUids.map(uid => [uid, { fileAssetUid: `srv-recovered-${uid}`, media: { mediaRef: `media-ref-recovered-${uid}`, durationSeconds: 3.2 } }]),
+      ),
+    }))
     const runtime = {
       config: { richMediaSendEnabled: true, maxTextLength: 20_000 },
       requireSession: vi.fn(async () => ({ userId: 42, accessToken: 'access', refreshToken: 'refresh' })),
@@ -314,7 +320,7 @@ describe('ChatService background-sound payload owner', () => {
       openSourceRef: vi.fn(async () => ({ kind: 'send_to_self', ownerRef: 'self' })),
     }
     const media = {
-      issueSearchAudioMedia,
+      issueSnapshotBackgroundAudioMedia,
       issueCreationBackgroundAudioMedia,
     }
     const chat = new ChatService(
@@ -361,8 +367,9 @@ describe('ChatService background-sound payload owner', () => {
     const uploadingDetail = await chat.messageSnapshotDetail('self-ref', 'rec-uploading')
     expect(uploadingDetail.backgroundSound).toBe('uploading')
     expect(uploadingDetail.backgroundSoundUnresolved).toBe(true)
+    expect(uploadingDetail.backgroundSoundMediaIncomplete).toBeUndefined()
     expect(uploadingDetail.backgroundSoundPlayback).toBeUndefined()
-    expect(issueSearchAudioMedia).not.toHaveBeenCalled()
+    expect(issueSnapshotBackgroundAudioMedia).not.toHaveBeenCalled()
     expect(issueCreationBackgroundAudioMedia).not.toHaveBeenCalled()
 
     // 2. Partial multi-segment readiness issues only ready assets, omits failure code, and preserves backgroundSoundUnresolved=true.
@@ -402,17 +409,19 @@ describe('ChatService background-sound payload owner', () => {
     expect(partialDetail.backgroundSound).toBe('available')
     expect(partialDetail.backgroundSoundFailureCode).toBeUndefined()
     expect(partialDetail.backgroundSoundUnresolved).toBe(true)
+    expect(partialDetail.backgroundSoundMediaIncomplete).toBeUndefined()
     expect(partialDetail.backgroundSoundPlayback?.mediaRefs).toEqual(['media-ref-srv-ready-1'])
-    expect(issueSearchAudioMedia).toHaveBeenCalledWith(
-      [{ recordUid: 'rec-partial', fileAssetUid: 'srv-ready-1' }],
+    expect(issueSnapshotBackgroundAudioMedia).toHaveBeenCalledWith(
+      'rec-partial',
+      ['srv-ready-1'],
       undefined,
-      { cacheKeySuffix: 'v1', bypassCache: true },
+      { recordVersion: 1, bypassCache: true },
     )
 
     // 3. Mixed edited creation record: B (sort_order=0) needs creation_attachment_uid recovery,
     //    A (sort_order=1) resolves directly via latest payload, C is later-added same-size audio (must be excluded),
     //    and revision lookup uses indexed cursor_version=2, limit=1 directly.
-    issueSearchAudioMedia.mockClear()
+    issueSnapshotBackgroundAudioMedia.mockClear()
     issueCreationBackgroundAudioMedia.mockClear()
     const revisionBodies: Record<string, unknown>[] = []
     authenticatedPost.mockImplementation(async (path: string, body: Record<string, unknown>) => {
@@ -481,14 +490,16 @@ describe('ChatService background-sound payload owner', () => {
     expect(revisionBodies).toEqual([{ record_uid: 'rec-mixed-edit', limit: 1, cursor_version: 2 }])
     expect(mixedDetail.backgroundSound).toBe('available')
     expect(mixedDetail.backgroundSoundUnresolved).toBeUndefined()
+    expect(mixedDetail.backgroundSoundMediaIncomplete).toBeUndefined()
     expect(mixedDetail.backgroundSoundPlayback?.mediaRefs).toEqual([
       'media-ref-recovered-pa-b-lost',
       'media-ref-srv-a',
     ])
-    expect(issueSearchAudioMedia).toHaveBeenCalledWith(
-      [{ recordUid: 'rec-mixed-edit', fileAssetUid: 'srv-a' }],
+    expect(issueSnapshotBackgroundAudioMedia).toHaveBeenCalledWith(
+      'rec-mixed-edit',
+      ['srv-a'],
       undefined,
-      { cacheKeySuffix: 'v60', bypassCache: true },
+      { recordVersion: 60, bypassCache: true },
     )
     expect(issueCreationBackgroundAudioMedia).toHaveBeenCalledWith('rec-mixed-edit', ['pa-b-lost'], undefined, { recordVersion: 60 })
   })
@@ -645,26 +656,180 @@ describe('ChatService background-sound payload owner', () => {
     expect(mixed.backgroundSoundPlayback?.mediaRefs).toHaveLength(2)
     expect(mixed.backgroundSoundPlayback?.durationSeconds).toBe(7)
 
-    // R2-001: partial v1 -> settled v2 within <1s MUST bypass stale batch-list cache and deliver [A, B].
+    // R2-001 + R3-003: partial v1 sets backgroundSoundUnresolved=true (event-driven only, NOT mediaIncomplete).
     stage = 'partial-v1'
     const partial = await chat.messageSnapshotDetail('self-ref', 'rec-real-2')
     expect(partial.backgroundSound).toBe('available')
     expect(partial.backgroundSoundUnresolved).toBe(true)
+    expect(partial.backgroundSoundMediaIncomplete).toBeUndefined()
     expect(partial.backgroundSoundPlayback?.mediaRefs).toHaveLength(1)
 
-    // Transient 502 on media read during v2 keeps backgroundSoundUnresolved=true so controller retries instead of stopping.
+    // Transient 502 on confirmed-available media read sets backgroundSoundMediaIncomplete=true (triggers bounded retry).
     stage = 'settled-v2-transient-media-fail'
     const transientFail = await chat.messageSnapshotDetail('self-ref', 'rec-real-2')
     expect(transientFail.backgroundSound).toBe('available')
-    expect(transientFail.backgroundSoundUnresolved).toBe(true)
+    expect(transientFail.backgroundSoundUnresolved).toBeUndefined()
+    expect(transientFail.backgroundSoundMediaIncomplete).toBe(true)
 
-    // Next immediate read succeeds with both segments [A, B] and clears unresolved.
+    // Next immediate read succeeds with both segments [A, B] and clears both flags.
     stage = 'settled-v2'
     const settled = await chat.messageSnapshotDetail('self-ref', 'rec-real-2')
     expect(settled.backgroundSound).toBe('available')
     expect(settled.backgroundSoundUnresolved).toBeUndefined()
+    expect(settled.backgroundSoundMediaIncomplete).toBeUndefined()
     expect(settled.backgroundSoundPlayback?.mediaRefs).toHaveLength(2)
     expect(settled.backgroundSoundPlayback?.durationSeconds).toBe(9)
+  })
+
+  it('clears playback, disables retry flags, and revokes cached mediaRefs immediately when privacy lock engages on /media/batch-list, /media/list, or /records/detail (R3-001/R3-002)', async () => {
+    const sessions: ArkmeSessionStore = {
+      async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+      async write() {}, async delete() {},
+    }
+    let mode: 'unlocked' | 'locked-batch' | 'locked-list' | 'locked-detail' = 'unlocked'
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input))
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {}
+      if (url.pathname === '/api/v1/records/detail') {
+        const recordUid = String(body.record_uid)
+        if (mode === 'locked-detail') {
+          return new Response(JSON.stringify({
+            code: 0,
+            data: {
+              record_core: {
+                record_uid: recordUid, owner_user_id: 42, status: 1, version: 2, content_access_state: 2, text_content: '已上锁',
+                content_payload: {
+                  media_refs: [{ file_asset_uid: 'srv-seg-a', content_file_role: 4, binding_type: 4, sort_order: 0, upload: { attachment_uid: 'pa-a', generation: 1, kind: 2, state: 'ready', size: 1000 } }],
+                },
+              },
+            },
+          }), { status: 200 })
+        }
+        if (recordUid === 'rec-lock-edit') {
+          return new Response(JSON.stringify({
+            code: 0,
+            data: {
+              record_core: {
+                record_uid: 'rec-lock-edit', owner_user_id: 42, status: 1, version: 4, has_manual_edit: true, content_access_state: 1, text_content: '编辑锁测试',
+                content_payload: { media_refs: [{ file_asset_uid: 'srv-edit-bg', content_file_role: 4, binding_type: 4, sort_order: 0 }] },
+              },
+            },
+          }), { status: 200 })
+        }
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            record_core: {
+              record_uid: 'rec-lock-batch', owner_user_id: 42, status: 1, version: 1, content_access_state: 1, text_content: '批读锁测试',
+              content_payload: {
+                media_refs: [
+                  { file_asset_uid: 'srv-seg-a', content_file_role: 4, binding_type: 4, sort_order: 0, upload: { attachment_uid: 'pa-a', generation: 1, kind: 2, state: 'ready', size: 1000 } },
+                  { file_asset_uid: '', content_file_role: 4, binding_type: 4, sort_order: 1, upload: { attachment_uid: 'pa-b', generation: 1, kind: 2, state: 'pending', size: 1000 } },
+                ],
+              },
+            },
+          },
+        }), { status: 200 })
+      }
+      if (url.pathname === '/api/v1/records/revisions/query') {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            record_uid: 'rec-lock-edit',
+            items: [{
+              record_uid: 'rec-lock-edit', revision_uid: 'rev-1', version: 1,
+              content_payload: {
+                media_refs: [{ file_asset_uid: '', content_file_role: 4, binding_type: 4, sort_order: 0, upload: { attachment_uid: 'pa-lost', generation: 1, kind: 2, state: 'pending', size: 1000 } }],
+              },
+            }],
+          },
+        }), { status: 200 })
+      }
+      if (url.pathname === '/api/v1/records/media/batch-list') {
+        if (mode === 'locked-batch') {
+          return new Response(JSON.stringify({
+            code: 0,
+            data: { items: [{ record_uid: 'rec-lock-batch', content_access_state: 2, items: [] }] },
+          }), { status: 200 })
+        }
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            items: [{
+              record_uid: 'rec-lock-batch',
+              content_access_state: 1,
+              items: [{ file_asset_uid: 'srv-seg-a', content_file_role: 4, binding_type: 4, delivery_state: 1, mime_type: 'audio/mp4', duration_sec: 4, download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/seg-a.m4a' }],
+            }],
+          },
+        }), { status: 200 })
+      }
+      if (url.pathname === '/api/v1/records/media/list') {
+        if (mode === 'locked-list') {
+          return new Response(JSON.stringify({
+            code: 0,
+            data: { record_uid: 'rec-lock-edit', content_access_state: 2, items: [] },
+          }), { status: 200 })
+        }
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            record_uid: 'rec-lock-edit',
+            content_access_state: 1,
+            items: [{ file_asset_uid: 'srv-edit-bg', creation_attachment_uid: 'pa-lost', content_file_role: 4, binding_type: 4, delivery_state: 1, mime_type: 'audio/mp4', duration_sec: 3, download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/edit-bg.m4a' }],
+          },
+        }), { status: 200 })
+      }
+      return new Response('audio-stream', { status: 200, headers: { 'content-type': 'audio/mp4' } })
+    }) as typeof fetch
+
+    const runtime = new ServiceRuntime(testRuntimeConfig, sessions, {} as StateStore, fetchImpl)
+    const media = new MediaService(runtime, new ProfileService(runtime), {} as never, {} as never)
+    const source = { openSourceRef: vi.fn(async () => ({ kind: 'send_to_self', ownerRef: 'self' })) }
+    const chat = new ChatService(
+      runtime, source as never, {} as never, media, {} as never,
+      {} as never, {} as never, {} as never,
+      { scheduleChatSessionProjection() {} } as never,
+    )
+    vi.spyOn(chat as never, 'openMessageActionRef' as never).mockImplementation(async (actionRef: unknown) => ({
+      recordUid: String(actionRef), senderUserId: 42, recordOwnerUserId: 42, sourceKind: 'record',
+      chatSessionUid: '', relationUid: '', sourceSequence: 0, sendAtMillis: 1_786_000_000_000, textContent: '测试', title: '',
+    }))
+
+    // 1. Unlocked batch record issues playable refA; subsequent /media/batch-list content_access_state=2 clears playback and revokes refA.
+    const unlockedBatch = await chat.messageSnapshotDetail('self-ref', 'rec-lock-batch')
+    const refA = unlockedBatch.backgroundSoundPlayback!.mediaRefs[0]!
+    await expect((await media.fetchMedia(refA)).response.text()).resolves.toBe('audio-stream')
+
+    mode = 'locked-batch'
+    const lockedBatch = await chat.messageSnapshotDetail('self-ref', 'rec-lock-batch')
+    expect(lockedBatch.backgroundSoundPlayback).toBeUndefined()
+    expect(lockedBatch.backgroundSoundUnresolved).toBeUndefined()
+    expect(lockedBatch.backgroundSoundMediaIncomplete).toBeUndefined()
+    await expect(media.fetchMedia(refA)).rejects.toMatchObject({ code: 'media-ref-invalid' })
+
+    // 2. Unlocked edited creation record issues refB via /media/list; subsequent content_access_state=2 clears playback and revokes refB.
+    mode = 'unlocked'
+    const unlockedEdit = await chat.messageSnapshotDetail('self-ref', 'rec-lock-edit')
+    const refB = unlockedEdit.backgroundSoundPlayback!.mediaRefs[0]!
+    await expect((await media.fetchMedia(refB)).response.text()).resolves.toBe('audio-stream')
+
+    mode = 'locked-list'
+    const lockedEdit = await chat.messageSnapshotDetail('self-ref', 'rec-lock-edit')
+    expect(lockedEdit.backgroundSoundPlayback).toBeUndefined()
+    expect(lockedEdit.backgroundSoundUnresolved).toBeUndefined()
+    expect(lockedEdit.backgroundSoundMediaIncomplete).toBeUndefined()
+    await expect(media.fetchMedia(refB)).rejects.toMatchObject({ code: 'media-ref-invalid' })
+
+    // 3. /records/detail itself returning content_access_state=2 also revokes previously issued refs and returns no playback or retry flags.
+    mode = 'unlocked'
+    const unlockedAgain = await chat.messageSnapshotDetail('self-ref', 'rec-lock-batch')
+    const refA2 = unlockedAgain.backgroundSoundPlayback!.mediaRefs[0]!
+    mode = 'locked-detail'
+    const lockedDetail = await chat.messageSnapshotDetail('self-ref', 'rec-lock-batch')
+    expect(lockedDetail.backgroundSoundPlayback).toBeUndefined()
+    expect(lockedDetail.backgroundSoundUnresolved).toBeUndefined()
+    expect(lockedDetail.backgroundSoundMediaIncomplete).toBeUndefined()
+    await expect(media.fetchMedia(refA2)).rejects.toMatchObject({ code: 'media-ref-invalid' })
   })
 })
 

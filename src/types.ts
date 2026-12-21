@@ -2331,8 +2331,10 @@ export interface ArkmeMessageSnapshotDetail {
   captureContext?: ArkmeRecordCaptureContext
   backgroundSound: 'available' | 'uploading' | 'failed' | 'not-recorded' | 'disabled' | 'unknown'
   backgroundSoundFailureCode?: string
-  /** True when at least one progressive role=4 background slot is still pending/failed (even if another segment is already playable). */
+  /** True when at least one progressive role=4 background slot is still pending/failed (waits for push events, no polling). */
   backgroundSoundUnresolved?: boolean
+  /** True only when record access is confirmed available, yet ready background media delivery is transiently incomplete. */
+  backgroundSoundMediaIncomplete?: boolean
   backgroundSoundPlayback?: ArkmeMessageSnapshotBackgroundSoundPlayback
   locationCapture?: ArkmeRecordLocationCapture
   locationLabel?: string

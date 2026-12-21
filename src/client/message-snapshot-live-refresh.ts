@@ -1,5 +1,9 @@
 // PARITY_SPEC: docs/feature-parity/background-sound-progressive-status.md@v1
-import type { ArkmeMessageSnapshotDetail, ArkmeTimelineItem } from '../types.js'
+import type {
+  ArkmeMessageSnapshotBackgroundSoundPlayback,
+  ArkmeMessageSnapshotDetail,
+  ArkmeTimelineItem,
+} from '../types.js'
 import type { ArkmeChatTimelineSourceDeltaSnapshot } from './chat-directory-store.js'
 
 export const DEFAULT_MAX_SNAPSHOT_TARGET_REFRESHES = 20
@@ -20,7 +24,7 @@ export interface ArkmeMessageSnapshotLiveSignalInput {
  * conversation/account invalidations so broad churn can never starve target updates.
  */
 export interface ArkmeMessageSnapshotLiveSignal {
-  /** Monotonic target-message signal (P2.2 syncChanges + target timeline-changed). */
+  /** Monotonic target-message signal (P2.2 syncChanges + target timeline-changed, or personal record revision). */
   targetSignal: string
   /**
    * Present only while the target message is currently in `chatDelta.items`.
@@ -63,12 +67,25 @@ export function arkmeMessageSnapshotLiveSignal(input: ArkmeMessageSnapshotLiveSi
 }
 
 export function arkmeSnapshotHasUnresolvedBackground(
-  detail: Pick<ArkmeMessageSnapshotDetail, 'backgroundSound' | 'backgroundSoundUnresolved'> | undefined,
+  detail: Pick<ArkmeMessageSnapshotDetail, 'backgroundSound' | 'backgroundSoundUnresolved' | 'backgroundSoundMediaIncomplete'> | undefined,
 ): boolean {
   if (detail === undefined) return false
   return detail.backgroundSound === 'uploading'
     || detail.backgroundSound === 'failed'
     || detail.backgroundSoundUnresolved === true
+    || detail.backgroundSoundMediaIncomplete === true
+}
+
+function playbackPreservesCommittedPrefix(
+  previous: ArkmeMessageSnapshotBackgroundSoundPlayback | undefined,
+  next: ArkmeMessageSnapshotBackgroundSoundPlayback | undefined,
+): boolean {
+  if (previous === undefined || previous.mediaRefs.length === 0) return true
+  if (next === undefined || next.mediaRefs.length < previous.mediaRefs.length) return false
+  for (let index = 0; index < previous.mediaRefs.length; index += 1) {
+    if (previous.mediaRefs[index] !== next.mediaRefs[index]) return false
+  }
+  return true
 }
 
 export type ArkmeSnapshotDetailFetcher = (
@@ -113,10 +130,10 @@ interface RefreshControllerOptions {
  * - Strictly monotonic generations discard stale responses across reopen/close/switch.
  * - Separates target-message refresh budget from broad account/window refresh budget so
  *   unrelated record invalidations or window focus events can never starve a target update.
- * - Ignores target absence from rolling `chatDelta.items` windows when unrelated messages publish.
- * - Captures initial signals at `open()` start to close the open-in-flight race.
- * - Coalesces burst signals single-flight without aborting an in-flight read and retries a
- *   transiently failed terminal signal with bounded backoff, cancelling timers on close/supersede.
+ * - Keeps waiting-for-upload (`backgroundSoundUnresolved`) strictly event-driven (zero polling)
+ *   while giving confirmed-available transient media incompleteness (`backgroundSoundMediaIncomplete`)
+ *   bounded backoff retries that never replace an active player with a degraded incomplete list
+ *   and never override an explicit `protected` / denied response.
  */
 export class ArkmeMessageSnapshotRefreshController {
   private readonly maxTargetRefreshes: number
@@ -129,6 +146,9 @@ export class ArkmeMessageSnapshotRefreshController {
   private activeRequest: { controller: AbortController; kind: 'open' | 'silent'; channel?: RefreshChannel } | undefined
   private activeTarget: { sourceRef: string; actionRef: string } | undefined
   private hasUnresolvedBackground: boolean | undefined
+  private mediaIncompleteActive = false
+  private lastCommittedItemUid: string | undefined
+  private lastCommittedPlayback: ArkmeMessageSnapshotBackgroundSoundPlayback | undefined
 
   private latestTargetToken = ''
   private lastSucceededTargetToken = ''
@@ -166,6 +186,9 @@ export class ArkmeMessageSnapshotRefreshController {
     this.activeTarget = { sourceRef: params.sourceRef, actionRef: params.actionRef }
     this.activeRequest = { controller, kind: 'open' }
     this.hasUnresolvedBackground = undefined
+    this.mediaIncompleteActive = false
+    this.lastCommittedItemUid = undefined
+    this.lastCommittedPlayback = undefined
     this.lastObservedTargetItemSig = params.liveSignal.observedTargetItemSig
     this.targetItemChangeCount = 0
     const initialTarget = this.composeTargetToken(params.liveSignal.targetSignal)
@@ -187,13 +210,21 @@ export class ArkmeMessageSnapshotRefreshController {
     void params.fetchDetail(params.sourceRef, params.actionRef, controller.signal).then(detail => {
       if (this.generation !== generation || controller.signal.aborted || !params.isActive()) return
       if (this.activeRequest?.controller === controller) this.activeRequest = undefined
+      this.mediaIncompleteActive = detail.backgroundSoundMediaIncomplete === true
       this.hasUnresolvedBackground = arkmeSnapshotHasUnresolvedBackground(detail)
-      params.onDetail(detail)
+      this.commitDetail(detail, params.onDetail)
       if (!this.hasUnresolvedBackground) {
         this.cancelRetryTimer()
         return
       }
-      this.maybeTriggerNextRefresh(generation)
+      const newerChannel = this.selectPendingChannel()
+      if (newerChannel !== undefined) {
+        this.startSilentRefresh(generation, newerChannel, true)
+        return
+      }
+      if (detail.backgroundSoundMediaIncomplete === true) {
+        this.scheduleSameSignalRetry(generation, 'target', false)
+      }
     }).catch(caught => {
       if (this.generation !== generation || controller.signal.aborted || !params.isActive()) return
       if (this.activeRequest?.controller === controller) this.activeRequest = undefined
@@ -236,7 +267,6 @@ export class ArkmeMessageSnapshotRefreshController {
       this.sameSignalRetryAttempt = 0
       this.cancelRetryTimer()
     } else if (broadAdvanced && this.retryChannel !== 'target' && this.hasBudget('broad')) {
-      // Never let an exhausted broad-channel event cancel an already scheduled target-channel retry.
       this.sameSignalRetryAttempt = 0
       this.cancelRetryTimer()
     }
@@ -251,6 +281,9 @@ export class ArkmeMessageSnapshotRefreshController {
     this.activeRequest = undefined
     this.activeTarget = undefined
     this.hasUnresolvedBackground = undefined
+    this.mediaIncompleteActive = false
+    this.lastCommittedItemUid = undefined
+    this.lastCommittedPlayback = undefined
     this.latestTargetToken = ''
     this.lastSucceededTargetToken = ''
     this.lastAttemptedTargetToken = ''
@@ -263,6 +296,12 @@ export class ArkmeMessageSnapshotRefreshController {
     this.broadRefreshCount = 0
     this.sameSignalRetryAttempt = 0
     this.latestCallbacks = undefined
+  }
+
+  private commitDetail(detail: ArkmeMessageSnapshotDetail, onDetail: (detail: ArkmeMessageSnapshotDetail) => void): void {
+    this.lastCommittedItemUid = detail.itemUid
+    this.lastCommittedPlayback = detail.backgroundSoundPlayback
+    onDetail(detail)
   }
 
   private composeTargetToken(targetSignal: string): string {
@@ -297,20 +336,22 @@ export class ArkmeMessageSnapshotRefreshController {
     if (this.generation !== generation || this.activeRequest !== undefined || this.hasUnresolvedBackground !== true) return
     const channel = this.selectPendingChannel()
     if (channel === undefined) return
-    this.startSilentRefresh(generation, channel)
+    this.startSilentRefresh(generation, channel, true)
   }
 
-  private startSilentRefresh(generation: number, channel: RefreshChannel): void {
+  private startSilentRefresh(generation: number, channel: RefreshChannel, consumeEventBudget: boolean): void {
     if (this.generation !== generation || this.activeTarget === undefined || this.latestCallbacks === undefined) return
     if (this.hasUnresolvedBackground !== true || this.activeRequest !== undefined) return
-    if (!this.hasBudget(channel)) return
+    if (consumeEventBudget && !this.hasBudget(channel)) return
     const { sourceRef, actionRef } = this.activeTarget
     const callbacks = this.latestCallbacks
     if (!callbacks.isActive()) return
 
     this.cancelRetryTimer()
-    if (channel === 'target') this.targetRefreshCount += 1
-    else this.broadRefreshCount += 1
+    if (consumeEventBudget) {
+      if (channel === 'target') this.targetRefreshCount += 1
+      else this.broadRefreshCount += 1
+    }
 
     const attemptedTarget = this.latestTargetToken
     const attemptedBroad = this.latestBroadToken
@@ -323,52 +364,75 @@ export class ArkmeMessageSnapshotRefreshController {
     void callbacks.fetchDetail(sourceRef, actionRef, controller.signal).then(detail => {
       if (this.generation !== generation || controller.signal.aborted || !callbacks.isActive()) return
       if (this.activeRequest?.controller === controller) this.activeRequest = undefined
+      this.mediaIncompleteActive = detail.backgroundSoundMediaIncomplete === true
       this.hasUnresolvedBackground = arkmeSnapshotHasUnresolvedBackground(detail)
-      callbacks.onDetail(detail)
+
+      // Confirmed-available transient media incompleteness (`backgroundSoundMediaIncomplete === true`):
+      // never interrupt an already playing audio prefix with a degraded incomplete list while retries remain.
+      // Explicit privacy lock / access denial clears `backgroundSoundMediaIncomplete` and commits immediately.
+      if (detail.backgroundSoundMediaIncomplete === true) {
+        const effectiveChannel: RefreshChannel = this.latestTargetToken !== this.lastSucceededTargetToken
+          ? 'target'
+          : channel
+        const newerChannel = this.selectPendingChannel()
+        const retryAvailable = this.retryDelaysMs[this.sameSignalRetryAttempt] !== undefined
+        const sameItem = this.lastCommittedItemUid === detail.itemUid
+        const degradesActivePlayback = sameItem
+          && this.lastCommittedPlayback !== undefined
+          && !playbackPreservesCommittedPrefix(this.lastCommittedPlayback, detail.backgroundSoundPlayback)
+        if (!degradesActivePlayback || (newerChannel === undefined && !retryAvailable)) {
+          this.commitDetail(detail, callbacks.onDetail)
+        }
+        if (newerChannel !== undefined) {
+          this.sameSignalRetryAttempt = 0
+          this.startSilentRefresh(generation, newerChannel, true)
+          return
+        }
+        if (retryAvailable) {
+          // Bounded backoff retry for confirmed-available media lag does not burn the main event budget.
+          this.scheduleSameSignalRetry(generation, effectiveChannel, false)
+        } else {
+          this.lastSucceededTargetToken = attemptedTarget
+          this.lastSucceededBroadToken = attemptedBroad
+          this.sameSignalRetryAttempt = 0
+        }
+        return
+      }
+
+      // Normal settled or normal waiting-for-upload (`backgroundSoundUnresolved` without media incompleteness):
+      // commit immediately (including protected/denied empty playback!) and wait purely for the next event.
+      this.commitDetail(detail, callbacks.onDetail)
+      this.lastSucceededTargetToken = attemptedTarget
+      this.lastSucceededBroadToken = attemptedBroad
+      this.sameSignalRetryAttempt = 0
       if (!this.hasUnresolvedBackground) {
-        this.lastSucceededTargetToken = attemptedTarget
-        this.lastSucceededBroadToken = attemptedBroad
-        this.sameSignalRetryAttempt = 0
         this.cancelRetryTimer()
         return
       }
-      // If the record itself already transitioned to `available` but media delivery is still incomplete
-      // (transient media issuance error or replication lag), schedule bounded backoff retry on the same signal.
-      const incompleteReadyMedia = detail.backgroundSound === 'available' && detail.backgroundSoundUnresolved === true
-      if (!incompleteReadyMedia) {
-        this.lastSucceededTargetToken = attemptedTarget
-        this.lastSucceededBroadToken = attemptedBroad
-        this.sameSignalRetryAttempt = 0
-        this.maybeTriggerNextRefresh(generation)
-        return
-      }
-      const newerChannel = this.selectPendingChannel()
-      if (newerChannel !== undefined) {
-        this.sameSignalRetryAttempt = 0
-        this.startSilentRefresh(generation, newerChannel)
-        return
-      }
-      this.scheduleSameSignalRetry(generation, channel)
+      this.maybeTriggerNextRefresh(generation)
     }).catch(() => {
       if (this.generation !== generation || controller.signal.aborted) return
       if (this.activeRequest?.controller === controller) this.activeRequest = undefined
       if (this.hasUnresolvedBackground !== true) return
-      // If a newer signal already arrived while in flight, supersede immediately without waiting for backoff.
       const newerChannel = this.selectPendingChannel()
       if (newerChannel !== undefined) {
         this.sameSignalRetryAttempt = 0
-        this.startSilentRefresh(generation, newerChannel)
+        this.startSilentRefresh(generation, newerChannel, true)
         return
       }
-      this.scheduleSameSignalRetry(generation, channel)
+      // Preserve target ownership if a target signal is still unacknowledged or confirmed-available media recovery is active.
+      const targetUnacked = this.latestTargetToken !== this.lastSucceededTargetToken
+      const effectiveChannel: RefreshChannel = targetUnacked || this.mediaIncompleteActive
+        ? 'target'
+        : channel
+      this.scheduleSameSignalRetry(generation, effectiveChannel, !this.mediaIncompleteActive)
     })
   }
 
-  private scheduleSameSignalRetry(generation: number, channel: RefreshChannel): void {
-    // Keep the existing UI visible and schedule a bounded backoff retry for the same unacknowledged
-    // signal so a lone transient detail/media error never strands the final completion event.
+  private scheduleSameSignalRetry(generation: number, channel: RefreshChannel, consumeEventBudget: boolean): void {
     const delayMs = this.retryDelaysMs[this.sameSignalRetryAttempt]
-    if (delayMs === undefined || !this.hasBudget(channel)) return
+    if (delayMs === undefined) return
+    if (consumeEventBudget && !this.hasBudget(channel)) return
     this.sameSignalRetryAttempt += 1
     this.retryChannel = channel
     this.retryTimer = this.scheduleTimer(() => {
@@ -378,14 +442,15 @@ export class ArkmeMessageSnapshotRefreshController {
       const superseded = this.selectPendingChannel()
       if (superseded !== undefined) {
         this.sameSignalRetryAttempt = 0
-        this.startSilentRefresh(generation, superseded)
+        this.startSilentRefresh(generation, superseded, true)
         return
       }
-      const stillUnacked = channel === 'target'
-        ? this.latestTargetToken !== this.lastSucceededTargetToken
-        : this.latestBroadToken !== this.lastSucceededBroadToken
-      if (stillUnacked && this.hasBudget(channel)) {
-        this.startSilentRefresh(generation, channel)
+      const stillNeedsRetry = !consumeEventBudget
+        || (channel === 'target'
+          ? this.latestTargetToken !== this.lastSucceededTargetToken
+          : this.latestBroadToken !== this.lastSucceededBroadToken)
+      if (stillNeedsRetry && (!consumeEventBudget || this.hasBudget(channel))) {
+        this.startSilentRefresh(generation, channel, consumeEventBudget)
       }
     }, delayMs)
   }
