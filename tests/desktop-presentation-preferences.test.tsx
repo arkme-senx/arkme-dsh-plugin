@@ -26,10 +26,56 @@ it('retains browser-profile storage for older hosts and Web', async () => {
 })
 
 it('reads the native owner after another window changes settings and browser storage is cleared', async () => {
-  let value = { locale: 'en' as 'en' | 'zh-CN', displayTimeZone: 'Asia/Shanghai' }
-  Object.assign(window, { arkmeDesktop: { presentationPreferences: { version: 1, current: value, read: () => ({ ok: true, value }), set: vi.fn() } } })
+  let value = { locale: 'en' as 'en' | 'zh-CN', displayTimeZone: 'Asia/Shanghai', theme: 'dark' as 'light' | 'dark' | 'system' }
+  Object.assign(window, {
+    arkmeDesktop: {
+      presentationPreferences: {
+        version: 1,
+        supportedKeys: ['locale', 'displayTimeZone', 'theme'],
+        current: value,
+        read: () => ({ ok: true, value }),
+        set: vi.fn(),
+      },
+    },
+  })
   const prefs = await import('../src/client/desktop-presentation-preferences.js')
-  expect(prefs.readDesktopPresentationPreference().locale).toBe('en')
-  value = { locale: 'zh-CN', displayTimeZone: 'system' }; localStorage.clear()
   expect(prefs.readDesktopPresentationPreference()).toEqual(value)
+  value = { locale: 'zh-CN', displayTimeZone: 'system', theme: 'light' }; localStorage.clear()
+  expect(prefs.readDesktopPresentationPreference()).toEqual(value)
+})
+
+it('skips native theme IPC writes on older hosts without theme capability while preserving locale and time zone writes', async () => {
+  const set = vi.fn((patch: Record<string, unknown>) => {
+    if ('theme' in patch) return { ok: false, error: 'Invalid patch' }
+    return { ok: true, value: patch }
+  })
+  Object.assign(window, { arkmeDesktop: { presentationPreferences: { version: 1, current: { locale: 'zh-CN' }, set } } })
+  const prefs = await import('../src/client/desktop-presentation-preferences.js')
+  expect(prefs.supportsDesktopPresentationPreferenceKey('locale')).toBe(true)
+  expect(prefs.supportsDesktopPresentationPreferenceKey('displayTimeZone')).toBe(true)
+  expect(prefs.supportsDesktopPresentationPreferenceKey('theme')).toBe(false)
+  expect(prefs.saveDesktopPresentationPreference({ theme: 'dark' })).toBe(true)
+  expect(set).not.toHaveBeenCalled()
+  expect(prefs.saveDesktopPresentationPreference({ locale: 'en', theme: 'dark' })).toBe(true)
+  expect(set).toHaveBeenCalledWith({ locale: 'en' })
+})
+
+it('persists theme through native desktop storage when advertised in supportedKeys and rejects failures', async () => {
+  const set = vi.fn().mockReturnValue({ ok: true, value: { theme: 'dark' } })
+  Object.assign(window, {
+    arkmeDesktop: {
+      presentationPreferences: {
+        version: 1,
+        supportedKeys: ['locale', 'displayTimeZone', 'theme'],
+        current: { theme: 'light' },
+        set,
+      },
+    },
+  })
+  const prefs = await import('../src/client/desktop-presentation-preferences.js')
+  expect(prefs.supportsDesktopPresentationPreferenceKey('theme')).toBe(true)
+  expect(prefs.saveDesktopPresentationPreference({ theme: 'dark' })).toBe(true)
+  expect(set).toHaveBeenCalledWith({ theme: 'dark' })
+  set.mockReturnValueOnce({ ok: false, error: 'disk full' })
+  expect(prefs.saveDesktopPresentationPreference({ theme: 'light' })).toBe(false)
 })
