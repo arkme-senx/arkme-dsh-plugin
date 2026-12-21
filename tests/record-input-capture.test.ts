@@ -7,6 +7,7 @@ import {
   ArkmeRecordInputCaptureOwner,
   applyArkmeBackgroundSoundOwnerSnapshot,
   arkmeBackgroundSoundCaptureEnabled,
+  arkmeMicrophoneCapturePermissionState,
   arkmeMicrophoneCaptureReady,
   arkmeMicrophonePermissionState,
   arkmeSourceSupportsRecordInputCapture,
@@ -15,6 +16,7 @@ import {
   setArkmeBackgroundSoundCaptureEnabled,
   setArkmeBackgroundSoundFromSettings,
   subscribeArkmeBackgroundSoundCapturePreference,
+  subscribeArkmeMicrophonePermission,
   type ArkmeBackgroundSoundRecorder,
   type ArkmeBackgroundSoundRecorderSegment,
 } from '../src/client/record-input-capture.js'
@@ -406,6 +408,72 @@ describe('record input capture preference and permission', () => {
     expect(arkmeMicrophoneCaptureReady(grantScope)).toBe(false)
     await expect(requestArkmeBackgroundSoundPermission(source, grantScope)).resolves.toBe('granted')
     expect(getUserMedia).toHaveBeenCalledTimes(2)
+  })
+
+  it('notifies subscribers on permission changes and ignores stale permission queries after explicit grant', async () => {
+    const grantScope = { sessionStorage: new MemoryStorage() }
+    let resolveQuery!: (value: { state: PermissionState }) => void
+    const query = vi.fn(() => new Promise<{ state: PermissionState }>(resolve => { resolveQuery = resolve }))
+    const getUserMedia = vi.fn(async () => ({ getTracks: () => [] } as unknown as MediaStream))
+    const source = { mediaDevices: { getUserMedia }, permissions: { query } }
+    const listener = vi.fn()
+    const unsubscribe = subscribeArkmeMicrophonePermission(listener)
+    try {
+      await arkmeMicrophonePermissionState({
+        mediaDevices: { getUserMedia },
+        permissions: { query: vi.fn(async () => ({ state: 'prompt' as PermissionState })) },
+      }, grantScope)
+      listener.mockClear()
+      expect(arkmeMicrophoneCapturePermissionState(grantScope)).toBe('prompt')
+
+      // Start an async permission query that resolves AFTER explicit grant succeeds.
+      const staleQuery = arkmeMicrophonePermissionState(source, grantScope)
+      await expect(requestArkmeBackgroundSoundPermission(source, grantScope)).resolves.toBe('granted')
+      expect(arkmeMicrophoneCapturePermissionState(grantScope)).toBe('granted')
+      expect(listener).toHaveBeenCalledTimes(1)
+
+      resolveQuery({ state: 'prompt' })
+      await staleQuery
+      // Stale 'prompt' query MUST NOT clobber the newer explicit grant.
+      expect(arkmeMicrophoneCapturePermissionState(grantScope)).toBe('granted')
+      expect(arkmeMicrophoneCaptureReady(grantScope)).toBe(true)
+      expect(listener).toHaveBeenCalledTimes(1)
+
+      // Subsequent denial transitions state and notifies subscribers.
+      await arkmeMicrophonePermissionState({
+        mediaDevices: { getUserMedia },
+        permissions: { query: vi.fn(async () => ({ state: 'denied' as PermissionState })) },
+      }, grantScope)
+      expect(arkmeMicrophoneCapturePermissionState(grantScope)).toBe('denied')
+      expect(listener).toHaveBeenCalledTimes(2)
+    } finally {
+      unsubscribe()
+    }
+  })
+
+  it('deduplicates concurrent default browser permission requests', async () => {
+    const sessionStorage = new MemoryStorage()
+    let resolveStream!: (stream: MediaStream) => void
+    const stopTrack = vi.fn()
+    const getUserMedia = vi.fn(() => new Promise<MediaStream>(resolve => { resolveStream = resolve }))
+    vi.stubGlobal('window', { sessionStorage })
+    vi.stubGlobal('navigator', {
+      mediaDevices: { getUserMedia },
+      permissions: { query: vi.fn(async () => ({ state: 'prompt' as PermissionState })) },
+    })
+    try {
+      await arkmeMicrophonePermissionState()
+      expect(arkmeMicrophoneCapturePermissionState()).toBe('prompt')
+      const first = requestArkmeBackgroundSoundPermission()
+      const second = requestArkmeBackgroundSoundPermission()
+      expect(getUserMedia).toHaveBeenCalledTimes(1)
+      resolveStream({ getTracks: () => [{ stop: stopTrack }] } as unknown as MediaStream)
+      await expect(Promise.all([first, second])).resolves.toEqual(['granted', 'granted'])
+      expect(stopTrack).toHaveBeenCalledOnce()
+      expect(arkmeMicrophoneCapturePermissionState()).toBe('granted')
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })
 

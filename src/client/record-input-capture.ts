@@ -163,8 +163,11 @@ const EMPTY_WAVEFORM_SNAPSHOT: ArkmeRecordInputWaveformSnapshot = Object.freeze(
 
 const preferenceListeners = new Map<string, Set<() => void>>()
 const preferenceOverrides = new Map<string, boolean>()
+const microphonePermissionListeners = new Set<() => void>()
 let fallbackCaptureSequence = 0
 let lastMicrophonePermission: ArkmeMicrophonePermissionState = 'prompt'
+let microphonePermissionGeneration = 0
+let pendingDefaultMicrophonePermissionRequest: Promise<'granted'> | undefined
 
 export interface ArkmeBackgroundSoundServerPreferenceToken {
   readonly accountKey: string
@@ -356,6 +359,27 @@ function microphonePermissionAfterError(error: unknown): ArkmeMicrophonePermissi
   return 'prompt'
 }
 
+function notifyMicrophonePermissionChange(): void {
+  for (const listener of microphonePermissionListeners) {
+    try { listener() } catch { /* one listener must not block permission updates */ }
+  }
+}
+
+function updateMicrophonePermission(
+  next: ArkmeMicrophonePermissionState,
+  scope: ArkmeMicrophoneGrantScope,
+  explicitGrant?: boolean,
+): void {
+  const previousPermission = lastMicrophonePermission
+  const previousReady = arkmeMicrophoneCaptureReady(scope)
+  microphonePermissionGeneration += 1
+  lastMicrophonePermission = next
+  if (explicitGrant !== undefined) setStoredExplicitMicrophoneGrant(scope, explicitGrant)
+  if (lastMicrophonePermission !== previousPermission || arkmeMicrophoneCaptureReady(scope) !== previousReady) {
+    notifyMicrophonePermissionChange()
+  }
+}
+
 export function arkmeMicrophoneCaptureReady(
   scope: ArkmeMicrophoneGrantScope = browserMicrophoneGrantScope(),
 ): boolean {
@@ -363,60 +387,91 @@ export function arkmeMicrophoneCaptureReady(
     || lastMicrophonePermission === 'prompt' && storedExplicitMicrophoneGrant(scope)
 }
 
+export function arkmeMicrophoneCapturePermissionState(
+  scope: ArkmeMicrophoneGrantScope = browserMicrophoneGrantScope(),
+): ArkmeMicrophonePermissionState {
+  return arkmeMicrophoneCaptureReady(scope) ? 'granted' : lastMicrophonePermission
+}
+
+export function subscribeArkmeMicrophonePermission(listener: () => void): () => void {
+  microphonePermissionListeners.add(listener)
+  return () => { microphonePermissionListeners.delete(listener) }
+}
+
 export async function arkmeMicrophonePermissionState(
   source: ArkmeNavigatorCaptureSource | undefined = browserNavigator(),
   grantScope: ArkmeMicrophoneGrantScope = browserMicrophoneGrantScope(),
 ): Promise<ArkmeMicrophonePermissionState> {
   if (source?.mediaDevices?.getUserMedia === undefined) {
-    lastMicrophonePermission = 'unavailable'
-    setStoredExplicitMicrophoneGrant(grantScope, false)
+    updateMicrophonePermission('unavailable', grantScope, false)
     return lastMicrophonePermission
   }
   if (source.permissions?.query === undefined) {
     return arkmeMicrophoneCaptureReady(grantScope) ? 'granted' : 'prompt'
   }
+  const generation = microphonePermissionGeneration
   try {
     const result = await source.permissions.query({ name: 'microphone' as PermissionName })
+    if (generation !== microphonePermissionGeneration) {
+      return arkmeMicrophoneCapturePermissionState(grantScope)
+    }
     // Electron's browser grant can precede OS consent; only explicit capture confirms device access.
-    lastMicrophonePermission = result.state === 'granted' && !arkmeMicrophoneCaptureReady(grantScope)
+    const next = result.state === 'granted' && !arkmeMicrophoneCaptureReady(grantScope)
       ? 'prompt' : result.state
-    if (result.state !== 'granted') setStoredExplicitMicrophoneGrant(grantScope, false)
+    updateMicrophonePermission(next, grantScope, result.state !== 'granted' ? false : undefined)
     return result.state
   } catch {
     return arkmeMicrophoneCaptureReady(grantScope) ? 'granted' : 'prompt'
   }
 }
 
-/** Explicit settings authorization; ordinary typing never requests permission. */
+/** Explicit user authorization; ordinary typing never requests permission. */
 export async function requestArkmeBackgroundSoundPermission(
-  source: ArkmeNavigatorCaptureSource | undefined = browserNavigator(),
-  grantScope: ArkmeMicrophoneGrantScope = browserMicrophoneGrantScope(),
+  source?: ArkmeNavigatorCaptureSource | undefined,
+  grantScope?: ArkmeMicrophoneGrantScope,
 ): Promise<'granted'> {
-  if (arkmeMicrophoneCaptureReady(grantScope)) {
-    setStoredExplicitMicrophoneGrant(grantScope, true)
+  const usesDefaultEnvironment = source === undefined && grantScope === undefined
+  const resolvedSource = source ?? browserNavigator()
+  const resolvedGrantScope = grantScope ?? browserMicrophoneGrantScope()
+  if (arkmeMicrophoneCaptureReady(resolvedGrantScope)) {
+    const hadExplicitGrant = storedExplicitMicrophoneGrant(resolvedGrantScope)
+    setStoredExplicitMicrophoneGrant(resolvedGrantScope, true)
+    if (!hadExplicitGrant) notifyMicrophonePermissionChange()
     return 'granted'
+  }
+  if (usesDefaultEnvironment && pendingDefaultMicrophonePermissionRequest !== undefined) {
+    return await pendingDefaultMicrophonePermissionRequest
   }
   if (lastMicrophonePermission === 'denied') throw new Error('你未允许浏览器使用麦克风')
   if (lastMicrophonePermission === 'unavailable') throw new Error('当前浏览器不支持麦克风录音')
-  if (source?.mediaDevices?.getUserMedia === undefined) {
-    lastMicrophonePermission = 'unavailable'
-    setStoredExplicitMicrophoneGrant(grantScope, false)
+  if (resolvedSource?.mediaDevices?.getUserMedia === undefined) {
+    updateMicrophonePermission('unavailable', resolvedGrantScope, false)
     throw new Error('当前浏览器不支持麦克风录音')
   }
-  let stream: MediaStream
+  const request = (async (): Promise<'granted'> => {
+    let stream: MediaStream
+    try {
+      stream = await resolvedSource.mediaDevices!.getUserMedia({ audio: true, video: false })
+    } catch (error) {
+      const next = microphonePermissionAfterError(error)
+      updateMicrophonePermission(next, resolvedGrantScope, next !== 'prompt' ? false : undefined)
+      throw microphoneError(error)
+    }
+    for (const track of stream.getTracks()) {
+      try { track.stop() } catch { /* best-effort permission probe cleanup */ }
+    }
+    updateMicrophonePermission('granted', resolvedGrantScope, true)
+    return 'granted'
+  })()
+  if (!usesDefaultEnvironment) return await request
+  pendingDefaultMicrophonePermissionRequest = request
   try {
-    stream = await source.mediaDevices.getUserMedia({ audio: true, video: false })
-  } catch (error) {
-    lastMicrophonePermission = microphonePermissionAfterError(error)
-    if (lastMicrophonePermission !== 'prompt') setStoredExplicitMicrophoneGrant(grantScope, false)
-    throw microphoneError(error)
+    return await request
+  } finally {
+    if (pendingDefaultMicrophonePermissionRequest === request) {
+      pendingDefaultMicrophonePermissionRequest = undefined
+    }
   }
-  for (const track of stream.getTracks()) {
-    try { track.stop() } catch { /* best-effort permission probe cleanup */ }
-  }
-  lastMicrophonePermission = 'granted'
-  setStoredExplicitMicrophoneGrant(grantScope, true)
-  return 'granted'
 }
 
 export async function setArkmeBackgroundSoundFromSettings(
@@ -641,10 +696,8 @@ export class BrowserArkmeBackgroundSoundRecorder implements ArkmeBackgroundSound
     try {
       stream = await getUserMedia({ audio: { channelCount: 1 }, video: false })
     } catch (error) {
-      lastMicrophonePermission = microphonePermissionAfterError(error)
-      if (lastMicrophonePermission !== 'prompt') {
-        setStoredExplicitMicrophoneGrant(browserMicrophoneGrantScope(), false)
-      }
+      const next = microphonePermissionAfterError(error)
+      updateMicrophonePermission(next, browserMicrophoneGrantScope(), next !== 'prompt' ? false : undefined)
       throw microphoneError(error)
     }
     if (generation !== this.generation) {
@@ -954,6 +1007,7 @@ export class ArkmeRecordInputCaptureOwner {
   private readonly waveformListeners = new Map<string, Set<() => void>>()
   private unsubscribeDictation: () => void = () => undefined
   private unsubscribePreference: () => void = () => undefined
+  private unsubscribeMicrophonePermission: () => void = () => undefined
   private unsubscribeRecorderFailure: () => void = () => undefined
   private activeDraftKey: string | undefined
   private recordingSession: DraftCaptureState | undefined
@@ -1006,6 +1060,7 @@ export class ArkmeRecordInputCaptureOwner {
       this.handleRecorderFailure(failure)
     }) ?? (() => undefined)
     if (this.readsBrowserMicrophonePermission) {
+      this.unsubscribeMicrophonePermission = subscribeArkmeMicrophonePermission(() => { this.reconcileCaptureGate() })
       void arkmeMicrophonePermissionState().then(() => { this.reconcileCaptureGate() })
     }
   }
@@ -1016,6 +1071,8 @@ export class ArkmeRecordInputCaptureOwner {
     this.unsubscribeDictation()
     this.unsubscribePreference()
     this.unsubscribePreference = () => undefined
+    this.unsubscribeMicrophonePermission()
+    this.unsubscribeMicrophonePermission = () => undefined
     this.unsubscribeRecorderFailure()
     this.unsubscribeRecorderFailure = () => undefined
     const revision = ++this.activationRevision
@@ -1268,6 +1325,8 @@ export class ArkmeRecordInputCaptureOwner {
     this.activated = false
     this.unsubscribeDictation()
     this.unsubscribePreference()
+    this.unsubscribeMicrophonePermission()
+    this.unsubscribeMicrophonePermission = () => undefined
     this.unsubscribeRecorderFailure()
     for (const state of this.sessions.values()) {
       this.pauseMetadata(state)

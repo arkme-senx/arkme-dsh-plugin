@@ -3,7 +3,7 @@ import type {ArkmeProviderCapabilities,ArkmeBackgroundSoundEligibilityReason,Ark
 import {callArkme} from './api.js'
 import {arkmeAuthStore} from './auth-store.js'
 import {retryArkmeRead} from './read-retry.js'
-import {applyArkmeBackgroundSoundOwnerSnapshot,arkmeBackgroundSoundCaptureEnabled,arkmeBackgroundSoundServerPreferenceRuntime,subscribeArkmeBackgroundSoundCapturePreference} from './record-input-capture.js'
+import {applyArkmeBackgroundSoundOwnerSnapshot,arkmeBackgroundSoundCaptureEnabled,arkmeBackgroundSoundServerPreferenceRuntime,arkmeMicrophoneCapturePermissionState,subscribeArkmeBackgroundSoundCapturePreference,subscribeArkmeMicrophonePermission} from './record-input-capture.js'
 
 /** One capability/preference gate for ordinary and Team Record input. */
 export function useArkmeRecordInputPolicy(authenticatedAccountKey: string|undefined, authenticatedUserId: number|undefined, activeConversation: boolean) {
@@ -72,5 +72,10 @@ export function useArkmeRecordInputPolicy(authenticatedAccountKey: string|undefi
   const backgroundSoundCaptureEnabled = useSyncExternalStore(
     useCallback((listener: () => void) => subscribeArkmeBackgroundSoundCapturePreference(authenticatedAccountKey, listener), [authenticatedAccountKey]),
     useCallback(() => arkmeBackgroundSoundCaptureEnabled(authenticatedAccountKey), [authenticatedAccountKey]), () => false)
-  return { markdownQuickNotesEnabled, backgroundSoundSupported, backgroundSoundCapabilityKnown, backgroundSoundEligibilityReason, backgroundSoundCaptureEnabled }
+  const backgroundSoundMicrophonePermission = useSyncExternalStore(
+    subscribeArkmeMicrophonePermission,
+    () => arkmeMicrophoneCapturePermissionState(),
+    () => 'prompt' as const,
+  )
+  return { markdownQuickNotesEnabled, backgroundSoundSupported, backgroundSoundCapabilityKnown, backgroundSoundEligibilityReason, backgroundSoundCaptureEnabled, backgroundSoundMicrophonePermission }
 }

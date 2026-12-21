@@ -475,6 +475,15 @@ import { ArkmeConversationDetailDismiss } from './ArkmeDetailShell.js'
 import { ArkmeTimelineDetailDrawer, ForwardRecordsDetail, arkmeTimelineDetailSenderText } from './ArkmeNoteDetails.js'
 import { usePersonalExtensionParents } from './use-personal-extension-parents.js'
 import { ArkmeMessageSnapshotDialog, arkmeCanOpenMessageSnapshot } from './ArkmeMessageSnapshotDialog.js'
+import {
+  ArkmeMessageSnapshotRefreshController,
+  applyArkmeMessageSnapshotDetail,
+  applyArkmeMessageSnapshotError,
+  arkmeMessageSnapshotLiveSignal,
+  arkmeSnapshotHasUnresolvedBackground,
+  beginArkmeMessageSnapshotLoad,
+  type ArkmeMessageSnapshotDialogState,
+} from './message-snapshot-live-refresh.js'
 import { ArkmeMessageReportDialog, arkmeCanReportTimelineMessage } from './ArkmeMessageReportDialog.js'
 import {
   arkmeSourceSupportsLocationCapture,
@@ -486,8 +495,10 @@ import {
   applyArkmeBackgroundSoundOwnerSnapshot,
   arkmeBackgroundSoundCaptureEnabled,
   arkmeBackgroundSoundServerPreferenceRuntime,
-  arkmeMicrophoneCaptureReady,
+  arkmeMicrophoneCapturePermissionState,
+  arkmeMicrophonePermissionState,
   arkmeSourceSupportsRecordInputCapture,
+  requestArkmeBackgroundSoundPermission,
   subscribeArkmeBackgroundSoundCapturePreference,
   type ArkmeBackgroundSoundRecorder,
   type ArkmeRecordInputCaptureResult,
@@ -2047,7 +2058,7 @@ export function ArkmeSurface({
   const activeConversationRef = useRef(activeConversation)
   activeConversationRef.current = activeConversation
   const { markdownQuickNotesEnabled, backgroundSoundSupported, backgroundSoundCapabilityKnown,
-    backgroundSoundEligibilityReason, backgroundSoundCaptureEnabled } =
+    backgroundSoundEligibilityReason, backgroundSoundCaptureEnabled, backgroundSoundMicrophonePermission } =
       useArkmeRecordInputPolicy(authenticatedAccountKey, authenticatedUserId, activeConversation)
   const conversationOverlayKey = `${activeConversation ? 'active' : 'inactive'}:${conversationKey}:notification-${String(notificationActivationRevision)}`
   const conversationOverlayScopeRef = useRef({ key: conversationOverlayKey, generation: 0 })
@@ -2770,7 +2781,10 @@ export function ArkmeSurface({
     recoveryTaskRef?: string
   }>()
   const [retryingFileTasks, setRetryingFileTasks] = useState<ReadonlySet<string>>(() => new Set())
-  const [snapshot, setSnapshot] = useState<{ item: ArkmeTimelineItem; actionRef: string; detail?: ArkmeMessageSnapshotDetail; loading: boolean; loadError?: string }>()
+  const [snapshot, setSnapshot] = useState<ArkmeMessageSnapshotDialogState>()
+  const snapshotSessionSeqRef = useRef(0)
+  const activeSnapshotSessionRef = useRef(0)
+  if (!activeConversation || snapshot === undefined) activeSnapshotSessionRef.current = 0
   const [messageReportTarget, setMessageReportTarget] = useState<{item:ArkmeTimelineItem;sourceRef:string}>()
   const [messageWithdrawalTarget, setMessageWithdrawalTarget] = useState<{
     item: ArkmeTimelineItem; sourceRef: string; notice?: ChatRecallNotice | undefined
@@ -3365,7 +3379,11 @@ export function ArkmeSurface({
   const momentRelatedRequestRef = useRef<AbortController>()
   const momentRelatedDetailRequestRef = useRef<AbortController>()
   const momentRelatedGenerationRef = useRef(0)
-  const snapshotRequestRef = useRef<AbortController>()
+  const snapshotRefreshControllerRef = useRef<ArkmeMessageSnapshotRefreshController>()
+  const snapshotRefreshController = () => {
+    snapshotRefreshControllerRef.current ??= new ArkmeMessageSnapshotRefreshController()
+    return snapshotRefreshControllerRef.current
+  }
   const copyLinkDetailRequestRef = useRef<AbortController>()
   const copyLinkDetailScopeRef = useRef({ sending: false })
   const forwardPickerScopeRef = useRef<AbortController>()
@@ -3416,8 +3434,7 @@ export function ArkmeSurface({
     relatedPageAbortRef.current?.abort()
     relatedPageAbortRef.current = undefined
     for (const controller of stageControllers.current) controller.abort()
-    snapshotRequestRef.current?.abort()
-    snapshotRequestRef.current = undefined
+    snapshotRefreshControllerRef.current?.close()
     copyLinkDetailRequestRef.current?.abort()
     copyLinkDetailRequestRef.current = undefined
     copyLinkDetailScopeRef.current = { sending: false }
@@ -5920,8 +5937,7 @@ export function ArkmeSurface({
     relatedGenerationRef.current += 1
     relatedPageAbortRef.current?.abort()
     relatedPageAbortRef.current = undefined
-    snapshotRequestRef.current?.abort()
-    snapshotRequestRef.current = undefined
+    snapshotRefreshControllerRef.current?.close()
     copyLinkDetailRequestRef.current?.abort()
     copyLinkDetailRequestRef.current = undefined
     copyLinkDetailScopeRef.current = { sending: false }
@@ -9538,47 +9554,110 @@ export function ArkmeSurface({
     }
   }, [authenticatedAccountKey, closeMessageMenu, composerDraftKey, persistRecordReeditBeforeContextExit, findRecordReeditCandidate, showMessageActionStatus, source, reeditSubmissions.jobs, updateRecordReeditCandidate, items])
   const closeMessageSnapshot = useCallback(() => {
-    snapshotRequestRef.current?.abort()
-    snapshotRequestRef.current = undefined
+    activeSnapshotSessionRef.current = 0
+    snapshotRefreshControllerRef.current?.close()
     setSnapshot(undefined)
   }, [])
-  const openMessageSnapshot = useCallback((item: ArkmeTimelineItem) => {
+  useEffect(() => () => {
+    activeSnapshotSessionRef.current = 0
+    snapshotRefreshControllerRef.current?.close()
+  }, [])
+  const fetchMessageSnapshotDetail = useCallback((
+    sourceRef: string,
+    actionRef: string,
+    signal: AbortSignal,
+  ) => callArkme<ArkmeMessageSnapshotDetail>('source.message-snapshot.detail', {
+    sourceRef,
+    actionRef,
+  }, signal), [])
+  const openMessageSnapshot = useCallback((item: ArkmeTimelineItem, options?: { redacted?: boolean }) => {
     if (!activeConversationRef.current) return
     closeMessageMenu()
-    snapshotRequestRef.current?.abort()
-    snapshotRequestRef.current = undefined
+    snapshotRefreshControllerRef.current?.close()
+    activeSnapshotSessionRef.current = ++snapshotSessionSeqRef.current
+    void arkmeMicrophonePermissionState()
     const actionRef = arkmeTimelineMessageActionRef(item)
-    const {captureContext: _context, locationCapture: _location, ...preview} = item
-    setSnapshot({ item: preview, actionRef, loading: true })
+    const initialState = beginArkmeMessageSnapshotLoad(item, actionRef, options?.redacted === true)
+    setSnapshot(initialState)
     if (source === undefined) {
-      setSnapshot(current => current?.actionRef === actionRef
-        ? { ...current, loading: false, loadError: '当前对话不可用，请刷新后重试' }
-        : current)
+      setSnapshot(current => applyArkmeMessageSnapshotError(current, actionRef, undefined, '当前对话不可用，请刷新后重试'))
       return
     }
     if (actionRef === '') {
-      setSnapshot(current => current?.actionRef === actionRef
-        ? { ...current, loading: false, loadError: '快记详情引用无效，请刷新后重试' }
-        : current)
+      setSnapshot(current => applyArkmeMessageSnapshotError(current, actionRef, undefined, '快记详情引用无效，请刷新后重试'))
       return
     }
-    const controller = new AbortController()
-    snapshotRequestRef.current = controller
-    void callArkme<ArkmeMessageSnapshotDetail>('source.message-snapshot.detail', {
+    const openedLiveSignal = arkmeMessageSnapshotLiveSignal({
+      sourceIsChat,
+      item: initialState.item,
+      chatDelta: sourceIsChat ? arkmeChatTimelineDelta.getSnapshotForSource(conversationKey) : chatDelta,
+      itemChangeVersion: sourceIsChat
+        ? arkmeChatTimelineDelta.getItemChangeVersion(conversationKey, initialState.item.timelineItemKey ?? '')
+        : 0,
+      chatUiRevision: sourceIsChat ? arkmeUi.getRecordRevision() + arkmeUi.getChatRevision() : 0,
+      sourceProjectionRevision: !sourceIsChat ? arkmeUi.getRecordRevision() + arkmeUi.getSelfPrivacyRevision() : 0,
+    })
+    snapshotRefreshController().open({
       sourceRef: source.sourceRef,
       actionRef,
-    }, controller.signal).then(detail => {
-      if (controller.signal.aborted || snapshotRequestRef.current !== controller || !activeConversationRef.current) return
-      setSnapshot(current => current?.actionRef === actionRef ? { ...current, detail, loading: false } : current)
-    }).catch(caught => {
-      if (controller.signal.aborted || snapshotRequestRef.current !== controller || !activeConversationRef.current) return
-      setSnapshot(current => current?.actionRef === actionRef
-        ? { ...current, loading: false, loadError: errorMessage(caught) || '请稍后重试' }
-        : current)
-    }).finally(() => {
-      if (snapshotRequestRef.current === controller) snapshotRequestRef.current = undefined
+      liveSignal: openedLiveSignal,
+      fetchDetail: fetchMessageSnapshotDetail,
+      isActive: () => activeConversationRef.current,
+      onDetail: detail => {
+        setSnapshot(current => applyArkmeMessageSnapshotDetail(current, actionRef, detail))
+      },
+      onError: caught => {
+        setSnapshot(current => applyArkmeMessageSnapshotError(current, actionRef, caught, errorMessage(caught) || '请稍后重试'))
+      },
+      onTargetDeleted: closeMessageSnapshot,
     })
-  }, [closeMessageMenu, source])
+  }, [chatDelta, closeMessageMenu, closeMessageSnapshot, conversationKey, fetchMessageSnapshotDetail, source, sourceIsChat])
+  const snapshotActionRef = snapshot?.actionRef
+  const snapshotHasUnresolvedBackground = snapshot?.detail === undefined
+    ? undefined
+    : arkmeSnapshotHasUnresolvedBackground(snapshot.detail)
+  const snapshotItemChangeVersion = sourceIsChat && snapshot !== undefined
+    ? arkmeChatTimelineDelta.getItemChangeVersion(conversationKey, snapshot.item.timelineItemKey ?? '')
+    : 0
+  const snapshotLiveSignal = arkmeMessageSnapshotLiveSignal({
+    sourceIsChat,
+    item: snapshot?.item,
+    chatDelta,
+    itemChangeVersion: snapshotItemChangeVersion,
+    chatUiRevision: conversationArrangementRevision,
+    sourceProjectionRevision,
+  })
+  useEffect(() => {
+    snapshotRefreshControllerRef.current?.observe({
+      active: activeConversation,
+      sourceRef: source?.sourceRef,
+      actionRef: snapshotActionRef,
+      liveSignal: snapshotLiveSignal,
+      hasUnresolvedBackground: snapshotHasUnresolvedBackground,
+      fetchDetail: fetchMessageSnapshotDetail,
+      isActive: () => activeConversationRef.current,
+      onDetail: detail => {
+        if (snapshotActionRef === undefined) return
+        setSnapshot(current => applyArkmeMessageSnapshotDetail(current, snapshotActionRef, detail))
+      },
+      onError: caught => {
+        if (snapshotActionRef === undefined) return
+        setSnapshot(current => applyArkmeMessageSnapshotError(current, snapshotActionRef, caught, errorMessage(caught) || '请稍后重试'))
+      },
+      onTargetDeleted: closeMessageSnapshot,
+    })
+  }, [
+    activeConversation,
+    closeMessageSnapshot,
+    fetchMessageSnapshotDetail,
+    snapshotActionRef,
+    snapshotHasUnresolvedBackground,
+    snapshotLiveSignal.broadSignal,
+    snapshotLiveSignal.observedTargetItemSig,
+    snapshotLiveSignal.targetDeleted,
+    snapshotLiveSignal.targetSignal,
+    source?.sourceRef,
+  ])
   const openMessageReport = useCallback((item: ArkmeTimelineItem) => {
     if (!activeConversationRef.current) return
     closeMessageMenu()
@@ -12443,18 +12522,44 @@ export function ArkmeSurface({
           }}
         />}
         {activeConversation && snapshot !== undefined && <ArkmeMessageSnapshotDialog
-          item={snapshot.item}
+          {...(snapshot.redactPreview ? {} : { item: snapshot.item })}
           {...(snapshot.detail === undefined ? {} : { detail: snapshot.detail })}
           loading={snapshot.loading}
           {...(snapshot.loadError === undefined ? {} : { loadError: snapshot.loadError })}
           backgroundSoundEnabled={backgroundSoundSupported && backgroundSoundEligibilityReason === 'eligible'
-            && backgroundSoundCaptureEnabled && arkmeMicrophoneCaptureReady()}
+            && backgroundSoundCaptureEnabled}
+          backgroundSoundMicrophonePermission={backgroundSoundMicrophonePermission}
           backgroundSoundSupported={backgroundSoundCapabilityKnown ? backgroundSoundSupported : true}
           backgroundSoundEligibilityReason={backgroundSoundEligibilityReason}
           onEnableBackgroundSound={() => {
             closeMessageSnapshot()
-            arkmeUi.openDshSettings()
+            arkmeUi.openDshSettings('general')
           }}
+          onAuthorizeBackgroundSound={() => {
+            const openedSession = activeSnapshotSessionRef.current
+            const targetAccountKey = authenticatedAccountKey
+            const targetConversationKey = conversationKey
+            const sameOpenedSnapshot = () => {
+              const currentAuth = arkmeAuthStore.getSnapshot().auth
+              const currentAccountKey = currentAuth?.status === 'authenticated'
+                ? `${currentAuth.environment}:${String(currentAuth.userId)}`
+                : undefined
+              return openedSession !== 0
+                && activeSnapshotSessionRef.current === openedSession
+                && currentAccountKey === targetAccountKey
+                && activeConversationRef.current
+                && activeSourceKeyRef.current === targetConversationKey
+            }
+            void requestArkmeBackgroundSoundPermission().then(() => {
+              if (sameOpenedSnapshot()) showMessageActionStatus(tr('背景音麦克风已授权，后续输入时自动记录'))
+            }).catch(() => {
+              if (sameOpenedSnapshot() && arkmeMicrophoneCapturePermissionState() === 'prompt') {
+                closeMessageSnapshot()
+                arkmeUi.openDshSettings('general')
+              }
+            })
+          }}
+          onRetry={() => { openMessageSnapshot(snapshot.item, { redacted: snapshot.redactPreview === true }) }}
           onClose={closeMessageSnapshot}
         />}
         {activeConversation && source !== undefined && memberMenu !== undefined && visibleMemberMenu !== undefined && <ArkmeMemberActionMenu

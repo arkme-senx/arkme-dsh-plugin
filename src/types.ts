@@ -2329,7 +2329,10 @@ export interface ArkmeMessageSnapshotDetail {
   viewTimes?: number
   shareTimes?: number
   captureContext?: ArkmeRecordCaptureContext
-  backgroundSound: 'available' | 'not-recorded' | 'disabled' | 'unknown'
+  backgroundSound: 'available' | 'uploading' | 'failed' | 'not-recorded' | 'disabled' | 'unknown'
+  backgroundSoundFailureCode?: string
+  /** True when at least one progressive role=4 background slot is still pending/failed (waits for push events, no polling). */
+  backgroundSoundUnresolved?: boolean
   backgroundSoundPlayback?: ArkmeMessageSnapshotBackgroundSoundPlayback
   locationCapture?: ArkmeRecordLocationCapture
   locationLabel?: string
