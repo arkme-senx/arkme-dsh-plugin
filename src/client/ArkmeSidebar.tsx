@@ -495,8 +495,10 @@ import {
   applyArkmeBackgroundSoundOwnerSnapshot,
   arkmeBackgroundSoundCaptureEnabled,
   arkmeBackgroundSoundServerPreferenceRuntime,
-  arkmeMicrophoneCaptureReady,
+  arkmeMicrophoneCapturePermissionState,
+  arkmeMicrophonePermissionState,
   arkmeSourceSupportsRecordInputCapture,
+  requestArkmeBackgroundSoundPermission,
   subscribeArkmeBackgroundSoundCapturePreference,
   type ArkmeBackgroundSoundRecorder,
   type ArkmeRecordInputCaptureResult,
@@ -2056,7 +2058,7 @@ export function ArkmeSurface({
   const activeConversationRef = useRef(activeConversation)
   activeConversationRef.current = activeConversation
   const { markdownQuickNotesEnabled, backgroundSoundSupported, backgroundSoundCapabilityKnown,
-    backgroundSoundEligibilityReason, backgroundSoundCaptureEnabled } =
+    backgroundSoundEligibilityReason, backgroundSoundCaptureEnabled, backgroundSoundMicrophonePermission } =
       useArkmeRecordInputPolicy(authenticatedAccountKey, authenticatedUserId, activeConversation)
   const conversationOverlayKey = `${activeConversation ? 'active' : 'inactive'}:${conversationKey}:notification-${String(notificationActivationRevision)}`
   const conversationOverlayScopeRef = useRef({ key: conversationOverlayKey, generation: 0 })
@@ -2780,6 +2782,8 @@ export function ArkmeSurface({
   }>()
   const [retryingFileTasks, setRetryingFileTasks] = useState<ReadonlySet<string>>(() => new Set())
   const [snapshot, setSnapshot] = useState<ArkmeMessageSnapshotDialogState>()
+  const snapshotOpenRef = useRef(false)
+  snapshotOpenRef.current = activeConversation && snapshot !== undefined
   const [messageReportTarget, setMessageReportTarget] = useState<{item:ArkmeTimelineItem;sourceRef:string}>()
   const [messageWithdrawalTarget, setMessageWithdrawalTarget] = useState<{
     item: ArkmeTimelineItem; sourceRef: string; notice?: ChatRecallNotice | undefined
@@ -9567,6 +9571,7 @@ export function ArkmeSurface({
     if (!activeConversationRef.current) return
     closeMessageMenu()
     snapshotRefreshControllerRef.current?.close()
+    void arkmeMicrophonePermissionState()
     const actionRef = arkmeTimelineMessageActionRef(item)
     const initialState = beginArkmeMessageSnapshotLoad(item, actionRef, options?.redacted === true)
     setSnapshot(initialState)
@@ -12518,12 +12523,34 @@ export function ArkmeSurface({
           loading={snapshot.loading}
           {...(snapshot.loadError === undefined ? {} : { loadError: snapshot.loadError })}
           backgroundSoundEnabled={backgroundSoundSupported && backgroundSoundEligibilityReason === 'eligible'
-            && backgroundSoundCaptureEnabled && arkmeMicrophoneCaptureReady()}
+            && backgroundSoundCaptureEnabled}
+          backgroundSoundMicrophonePermission={backgroundSoundMicrophonePermission}
           backgroundSoundSupported={backgroundSoundCapabilityKnown ? backgroundSoundSupported : true}
           backgroundSoundEligibilityReason={backgroundSoundEligibilityReason}
           onEnableBackgroundSound={() => {
             closeMessageSnapshot()
-            arkmeUi.openDshSettings()
+            arkmeUi.openDshSettings('general')
+          }}
+          onAuthorizeBackgroundSound={() => {
+            const targetAccountKey = authenticatedAccountKey
+            const targetConversationKey = conversationKey
+            const sameContext = () => {
+              const currentAuth = arkmeAuthStore.getSnapshot().auth
+              const currentAccountKey = currentAuth?.status === 'authenticated'
+                ? `${currentAuth.environment}:${String(currentAuth.userId)}`
+                : undefined
+              return currentAccountKey === targetAccountKey
+                && activeConversationRef.current
+                && activeSourceKeyRef.current === targetConversationKey
+            }
+            void requestArkmeBackgroundSoundPermission().then(() => {
+              if (sameContext()) showMessageActionStatus(tr('背景音麦克风已授权，后续输入时自动记录'))
+            }).catch(() => {
+              if (sameContext() && snapshotOpenRef.current && arkmeMicrophoneCapturePermissionState() === 'prompt') {
+                closeMessageSnapshot()
+                arkmeUi.openDshSettings('general')
+              }
+            })
           }}
           onRetry={() => { openMessageSnapshot(snapshot.item, { redacted: snapshot.redactPreview === true }) }}
           onClose={closeMessageSnapshot}

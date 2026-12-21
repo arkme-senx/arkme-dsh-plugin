@@ -39,6 +39,8 @@ it('opens account/data directly, keeps the sidebar mounted, and closes on an acc
   expect(document.querySelector('[data-page="models"]')?.getAttribute('data-tab')).toBe('hub')
   await act(async () => arkmeUi.openDshSettings('arkme-usage'))
   expect(document.querySelector('[data-page="usage"]')).not.toBeNull()
+  await act(async () => arkmeUi.openDshSettings('general'))
+  expect(document.querySelector('[data-page="general"]')).not.toBeNull()
   await act(async () => arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'prod', userId: 42 }))
   expect(document.querySelector('[role="dialog"]')).toBeNull()
   expect(sidebar.isConnected).toBe(true)

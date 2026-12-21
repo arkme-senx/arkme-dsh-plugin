@@ -16,7 +16,7 @@ import { TeamEntryRemovalList } from './TeamEntryRemovalFeedback.js'
 import {boundedArkmeBackgroundTransfer,arkmeBackgroundSoundCaptureFailureFeedback} from './record-input-transfer.js'
 import type {ArkmeRecordInputCaptureResult} from './record-input-capture.js'
 import {useArkmeRecordInputPolicy} from './use-record-input-policy.js'
-import {ArkmeRecordInputCaptureOwner,arkmeBackgroundSoundCaptureEnabled,arkmeMicrophoneCaptureReady} from './record-input-capture.js'
+import {ArkmeRecordInputCaptureOwner,arkmeBackgroundSoundCaptureEnabled,arkmeMicrophoneCapturePermissionState,arkmeMicrophonePermissionState,requestArkmeBackgroundSoundPermission} from './record-input-capture.js'
 import {ArkmeBackgroundSoundWaveform} from './ArkmeBackgroundSoundWaveform.js'
 import { TeamSourceReadScope } from './TeamSourceReadScope.js'
 import { formatTeamConversationPreview } from '../message-preview.js'
@@ -1107,7 +1107,9 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
     if(target){setEditing({message:target,text:pending.content.text_content,...(pending.content.mentions?{mentions:pending.content.mentions}:{})});setError(tr('上次编辑的结果待确认，请点击保存核对。'))}
   },[timeline?.messages,editing,busy])
   const snapshot = displayedMessages.find(message => message.key === snapshotKey && message.own && message.state === 'published' && message.contentStatus === 'available')
+  const snapshotOpenRef = useRef(false); snapshotOpenRef.current = snapshot !== undefined
   useEffect(() => { if (snapshotKey && !snapshot) setSnapshotKey(undefined) }, [snapshotKey, !!snapshot])
+  useEffect(() => { if (snapshot !== undefined) void arkmeMicrophonePermissionState() }, [snapshot?.key])
   const snapshotState=useTeamMessageSnapshot(accountKey,conversation.ref,snapshot,closeSnapshot)
   const detail = displayedMessages.find(message => message.key === detailKey && (message.state === 'recalled' || message.state === 'published' && ['available','revalidating'].includes(message.contentStatus)))
   useEffect(() => { if (detailKey && !detail) setDetailKey(undefined) }, [detailKey, !!detail])
@@ -1472,10 +1474,27 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
       onConfirm={() => { void selection.remove() }} onClose={selection.closeConfirm} />}
     {snapshot && <ArkmeMessageSnapshotDialog item={teamMessagePresentation(snapshot)}
       {...(snapshotState.value ? {detail:snapshotState.value.detail} : {})} loading={snapshotState.loading} {...(snapshotState.error?{loadError:snapshotState.error}:{})} onRetry={snapshotState.retry}
-      backgroundSoundEnabled={recordPolicy.backgroundSoundCaptureEnabled && arkmeMicrophoneCaptureReady()}
+      backgroundSoundEnabled={recordPolicy.backgroundSoundSupported && recordPolicy.backgroundSoundEligibilityReason === 'eligible' && recordPolicy.backgroundSoundCaptureEnabled}
+      backgroundSoundMicrophonePermission={recordPolicy.backgroundSoundMicrophonePermission}
       backgroundSoundSupported={recordPolicy.backgroundSoundCapabilityKnown ? recordPolicy.backgroundSoundSupported : true}
       backgroundSoundEligibilityReason={recordPolicy.backgroundSoundEligibilityReason}
-      onEnableBackgroundSound={() => {closeSnapshot();arkmeUi.openDshSettings()}} onClose={closeSnapshot} />}
+      onEnableBackgroundSound={() => { closeSnapshot(); arkmeUi.openDshSettings('general') }}
+      onAuthorizeBackgroundSound={() => {
+        const sameContext = () => {
+          const auth = arkmeAuthStore.getSnapshot().auth
+          return !ctrl.current.signal.aborted
+            && auth?.status === 'authenticated'
+            && `${auth.environment}:${String(auth.userId)}` === accountKey
+        }
+        void requestArkmeBackgroundSoundPermission().then(() => {
+          if (sameContext()) setCaptureNotice(tr('背景音麦克风已授权，后续输入时自动记录'))
+        }).catch(() => {
+          if (sameContext() && snapshotOpenRef.current && arkmeMicrophoneCapturePermissionState() === 'prompt') {
+            closeSnapshot()
+            arkmeUi.openDshSettings('general')
+          }
+        })
+      }} onClose={closeSnapshot} />}
     {detail && <ArkmeConversationDetailDismiss onClose={() => setDetailKey(undefined)} />}
     {detail && (detail.key === forwardDetailKey ? <TeamForwardDetail key={detail.key} message={detail} conversationRef={conversation.ref} conversationKey={conversation.key}
       sourceBadge={<ArkmeDetailConversationBadge name={current.side === 'team' ? current.visitor?.nickname ?? current.channel.name : current.channel.name}

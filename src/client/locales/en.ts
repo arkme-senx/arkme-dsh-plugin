@@ -1234,6 +1234,14 @@ AI智能体|AI agent
 次|times
 正在补全记忆快照…|Loading memory snapshot…
 去开启›|Enable ›
+未开启背景音|Background sound off
+未录制背景音|No background sound recorded
+未授权麦克风|Microphone not authorized
+去授权›|Authorize ›
+麦克风权限已拒绝|Microphone permission denied
+去设置›|Settings ›
+当前环境不支持麦克风录音|Microphone recording unsupported
+背景音麦克风已授权，后续输入时自动记录|Background sound microphone authorized; future notes will record automatically
 ‹ 返回模型列表|‹ Back to models
 思考强度|Reasoning effort
 正在加载模型…|Loading models…

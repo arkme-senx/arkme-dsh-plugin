@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import TestRenderer, { act } from 'react-test-renderer'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { ArkmeMessageSnapshotDialogContent, arkmeCanOpenMessageSnapshot, arkmeMessageSnapshotWaveformHeights } from '../src/client/ArkmeMessageSnapshotDialog.js'
 import { ArkmeVoiceContent } from '../src/client/ArkmeVoiceContent.js'
 import type { ArkmeTimelineItem } from '../src/types.js'
@@ -125,6 +125,103 @@ describe('message snapshot dialog', () => {
       itemUid: item.itemUid, textContent: item.textContent, backgroundSound: 'failed', backgroundSoundFailureCode: 'upload_cancelled',
     }} />)
     expect(failedCancelled).toContain('背景音上传已取消')
+  })
+
+  it('distinguishes microphone authorization states when background sound is enabled and routes actions cleanly', () => {
+    const onEnable = vi.fn()
+    const onAuthorize = vi.fn()
+    let renderer!: TestRenderer.ReactTestRenderer
+
+    act(() => {
+      renderer = TestRenderer.create(<ArkmeMessageSnapshotDialogContent
+        item={item}
+        backgroundSoundEnabled
+        backgroundSoundMicrophonePermission="prompt"
+        onEnableBackgroundSound={onEnable}
+        onAuthorizeBackgroundSound={onAuthorize}
+        detail={{ itemUid: item.itemUid, textContent: item.textContent, backgroundSound: 'not-recorded' }}
+      />)
+    })
+    const promptButtons = renderer.root.findAllByType('button')
+    expect(promptButtons.map(node => node.children.join(''))).toEqual(['去授权›'])
+    expect(renderToStaticMarkup(<ArkmeMessageSnapshotDialogContent
+      item={item}
+      backgroundSoundEnabled
+      backgroundSoundMicrophonePermission="prompt"
+      onEnableBackgroundSound={onEnable}
+      onAuthorizeBackgroundSound={onAuthorize}
+      detail={{ itemUid: item.itemUid, textContent: item.textContent, backgroundSound: 'not-recorded' }}
+    />)).toContain('未授权麦克风')
+    act(() => { promptButtons[0]!.props.onClick() })
+    expect(onAuthorize).toHaveBeenCalledTimes(1)
+    expect(onEnable).not.toHaveBeenCalled()
+
+    // Falls back to settings callback when onAuthorizeBackgroundSound is omitted.
+    act(() => {
+      renderer.update(<ArkmeMessageSnapshotDialogContent
+        item={item}
+        backgroundSoundEnabled
+        backgroundSoundMicrophonePermission="prompt"
+        onEnableBackgroundSound={onEnable}
+        detail={{ itemUid: item.itemUid, textContent: item.textContent, backgroundSound: 'not-recorded' }}
+      />)
+    })
+    act(() => { renderer.root.findAllByType('button')[0]!.props.onClick() })
+    expect(onEnable).toHaveBeenCalledTimes(1)
+
+    // Denied permission points user to settings instead of pretending background sound is off.
+    act(() => {
+      renderer.update(<ArkmeMessageSnapshotDialogContent
+        item={item}
+        backgroundSoundEnabled
+        backgroundSoundMicrophonePermission="denied"
+        onEnableBackgroundSound={onEnable}
+        onAuthorizeBackgroundSound={onAuthorize}
+        detail={{ itemUid: item.itemUid, textContent: item.textContent, backgroundSound: 'not-recorded' }}
+      />)
+    })
+    const deniedButtons = renderer.root.findAllByType('button')
+    expect(deniedButtons.map(node => node.children.join(''))).toEqual(['去设置›'])
+    act(() => { deniedButtons[0]!.props.onClick() })
+    expect(onEnable).toHaveBeenCalledTimes(2)
+    expect(onAuthorize).toHaveBeenCalledTimes(1)
+    act(() => { renderer.unmount() })
+
+    const deniedMarkup = renderToStaticMarkup(<ArkmeMessageSnapshotDialogContent
+      item={item}
+      backgroundSoundEnabled
+      backgroundSoundMicrophonePermission="denied"
+      onEnableBackgroundSound={onEnable}
+      detail={{ itemUid: item.itemUid, textContent: item.textContent, backgroundSound: 'not-recorded' }}
+    />)
+    expect(deniedMarkup).toContain('麦克风权限已拒绝')
+    expect(deniedMarkup).toContain('去设置›')
+    expect(deniedMarkup).not.toContain('未开启背景音')
+
+    const unavailableMarkup = renderToStaticMarkup(<ArkmeMessageSnapshotDialogContent
+      item={item}
+      backgroundSoundEnabled
+      backgroundSoundMicrophonePermission="unavailable"
+      onEnableBackgroundSound={onEnable}
+      detail={{ itemUid: item.itemUid, textContent: item.textContent, backgroundSound: 'not-recorded' }}
+    />)
+    expect(unavailableMarkup).toContain('当前环境不支持麦克风录音')
+    expect(unavailableMarkup).not.toContain('去开启')
+    expect(unavailableMarkup).not.toContain('去授权')
+    expect(unavailableMarkup).not.toContain('去设置')
+
+    // Mobile-recorded progressive states still take priority over local microphone permission state.
+    const uploadingWhileUnauth = renderToStaticMarkup(<ArkmeMessageSnapshotDialogContent
+      item={item}
+      backgroundSoundEnabled
+      backgroundSoundMicrophonePermission="prompt"
+      onEnableBackgroundSound={onEnable}
+      onAuthorizeBackgroundSound={onAuthorize}
+      detail={{ itemUid: item.itemUid, textContent: item.textContent, backgroundSound: 'uploading' }}
+    />)
+    expect(uploadingWhileUnauth).toContain('背景音上传中...')
+    expect(uploadingWhileUnauth).not.toContain('未授权麦克风')
+    expect(uploadingWhileUnauth).not.toContain('去授权')
   })
 
   it('renders a playable background waveform with no more than 30 bars', () => {
