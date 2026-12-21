@@ -6,12 +6,26 @@ import { CloudArrowUpIcon as CloudArrowUp } from '@phosphor-icons/react/dist/csr
 import { ClockIcon as Clock } from '@phosphor-icons/react/dist/csr/Clock'
 import { StackIcon as Stack } from '@phosphor-icons/react/dist/csr/Stack'
 import { CheckCircleIcon as CheckCircle } from '@phosphor-icons/react/dist/csr/CheckCircle'
+import { FileAudioIcon as FileAudio } from '@phosphor-icons/react/dist/csr/FileAudio'
+import { BatteryHighIcon as BatteryHigh } from '@phosphor-icons/react/dist/csr/BatteryHigh'
+import { HardDriveIcon as HardDrive } from '@phosphor-icons/react/dist/csr/HardDrive'
+import { FlagCheckeredIcon as FlagCheckered } from '@phosphor-icons/react/dist/csr/FlagCheckered'
+import { WaveformIcon as Waveform } from '@phosphor-icons/react/dist/csr/Waveform'
+import { BluetoothIcon as Bluetooth } from '@phosphor-icons/react/dist/csr/Bluetooth'
 import { RecordingDetailRow } from './RecordingDetailRow.js'
 import { OriginKindIcon } from './RecordingOriginBadge.js'
 import mapCss from '../location-quick-view.css?inline'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { recordingDeviceLabel, type RecordingSnapshot, type RecordingUploadLocation } from '../../recording-snapshot.js'
+import {
+  captureEndStatusLabelKey,
+  formatCaptureBatteryText,
+  formatRecordingByteSize,
+  recordingDeviceLabel,
+  type RecordingContinuousSummary,
+  type RecordingSnapshot,
+  type RecordingUploadLocation,
+} from '../../recording-snapshot.js'
 import { distinctOriginSourceTag, localizedOriginDisplayName, originProvenanceLabel, originUploadChannelLabel } from './recording-origin-presentation.js'
 import { recordingFileStatusLabel, type RecordingFile } from './recording-day-files.js'
 import { recordingDisplayName } from './recording-display-name.js'
@@ -100,17 +114,74 @@ export function RecordingSnapshotDialog({ file, accountKey, onClose }: { file: R
     sourceParts.push(source)
   }
   const sourceDetail = sourceParts.join(' · ')
-  const rows = [
-    [tr('上传地点'), validPoint ? location?.address || `${latitude.toFixed(6)}, ${longitude.toFixed(6)}` : tr(recordingLocationStatus(location))],
-    [tr(isCaptureDevice ? '录音设备' : '录音来源'), deviceLabel],
-    [tr('录音开始时间'), instant(startAt)],
-    [tr('录音结束时间'), instant(endAt)],
-    [tr('完成上传'), instant(data?.upload_completed_at)],
-    [tr('时长'), duration === undefined ? tr('未记录') : recordingAudioDurationLabel(duration)],
-    [tr('来源'), sourceDetail],
-    [tr('上传状态'), uploadStatus],
+  const formatContinuousSummary = (summary: RecordingContinuousSummary): string => {
+    const locale = arkmeIntlLocale()
+    const startDate = new Date(summary.start_at)
+    const endDate = new Date(summary.end_at)
+    const dayFmt = new Intl.DateTimeFormat(locale, { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' })
+    const sameDay = dayFmt.format(startDate) === dayFmt.format(endDate)
+    const timeFmt = new Intl.DateTimeFormat(
+      locale,
+      sameDay
+        ? { timeZone, hour: '2-digit', minute: '2-digit' }
+        : { timeZone, month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' },
+    )
+    const durationText = recordingAudioDurationLabel(summary.total_duration_ms)
+    const batteryText = formatCaptureBatteryText(
+      { start_battery_pct: summary.start_battery_pct, end_battery_pct: summary.end_battery_pct },
+      tr,
+    )
+    const firstLine = `${timeFmt.format(startDate)} – ${timeFmt.format(endDate)}（${durationText}）`
+    return batteryText ? `${firstLine}\n${batteryText}` : firstLine
+  }
+  const telemetry = data?.capture_telemetry
+  const isMobileBleSlice = Boolean(
+    data && (
+      telemetry?.is_window_slice === true
+      || origin?.uploadChannel === 'mobile_ble'
+      || data.recording_device?.upload_channel === 'mobile_ble'
+    ),
+  )
+  const detailRows: Array<{ label: string; value: string; icon: ReactNode }> = [
+    { label: tr('上传地点'), value: validPoint ? location?.address || `${latitude.toFixed(6)}, ${longitude.toFixed(6)}` : tr(recordingLocationStatus(location)), icon: <MapPin size={22} weight="regular" /> },
+    { label: tr(isCaptureDevice ? '录音设备' : '录音来源'), value: deviceLabel, icon: originRowIcon },
+    { label: tr('录音开始时间'), value: instant(startAt), icon: <Play size={22} weight="regular" /> },
+    { label: tr('录音结束时间'), value: instant(endAt), icon: <Stop size={22} weight="regular" /> },
+    { label: tr('完成上传'), value: instant(data?.upload_completed_at), icon: <CloudArrowUp size={22} weight="regular" /> },
+    { label: tr('时长'), value: duration === undefined ? tr('未记录') : recordingAudioDurationLabel(duration), icon: <Clock size={22} weight="regular" /> },
   ]
-  const rowIcons = [MapPin, Microphone, Play, Stop, CloudArrowUp, Clock, Stack, CheckCircle]
+  if (typeof data?.audio_bytes === 'number') {
+    detailRows.push({ label: tr('音频大小'), value: formatRecordingByteSize(data.audio_bytes), icon: <FileAudio size={22} weight="regular" /> })
+  }
+  if (isMobileBleSlice) {
+    detailRows.push({
+      label: tr('手机蓝牙同步片段'),
+      value: tr('该片段通过手机蓝牙同步，不含完整设备电量与剩余空间记录。'),
+      icon: <Bluetooth size={22} weight="regular" />,
+    })
+  } else if (telemetry && !telemetry.is_window_slice) {
+    const batteryText = formatCaptureBatteryText(telemetry, tr)
+    if (batteryText) {
+      detailRows.push({ label: tr('录音电量'), value: batteryText, icon: <BatteryHigh size={22} weight="regular" /> })
+    }
+    if (typeof telemetry.remaining_storage_bytes === 'number') {
+      detailRows.push({ label: tr('录音结束剩余空间'), value: formatRecordingByteSize(telemetry.remaining_storage_bytes), icon: <HardDrive size={22} weight="regular" /> })
+    }
+    if (telemetry.end_status) {
+      detailRows.push({ label: tr('录音结束状态'), value: tr(captureEndStatusLabelKey(telemetry.end_status)), icon: <FlagCheckered size={22} weight="regular" /> })
+    }
+    if (telemetry.continuous_recording) {
+      detailRows.push({
+        label: tr(telemetry.continuous_recording.is_final ? '本次连续录音' : '截至本段连续录音'),
+        value: formatContinuousSummary(telemetry.continuous_recording),
+        icon: <Waveform size={22} weight="regular" />,
+      })
+    }
+  }
+  detailRows.push(
+    { label: tr('来源'), value: sourceDetail, icon: <Stack size={22} weight="regular" /> },
+    { label: tr('上传状态'), value: uploadStatus, icon: <CheckCircle size={22} weight="regular" /> },
+  )
   return createPortal(<dialog ref={dialog} aria-label={tr('录音详情')} onCancel={event => { event.preventDefault(); onClose() }} style={{ width: 'min(560px, calc(100vw - 32px))', maxHeight: 'calc(100vh - 48px)', boxSizing: 'border-box', overflow: 'auto', padding: 16, borderRadius: 14, border: '0.5px solid #e5e5ea', background: '#ffffff', color: '#1c1c1e', boxShadow: 'none' }}>
     <style>{mapCss}</style>
     <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 16 }}><h2 style={{ margin: 0, fontSize: 18 }}>{tr('录音详情')}</h2><button type="button" autoFocus aria-label={tr('关闭录音详情')} onClick={onClose} style={{ color: '#1c1c1e', background: 'transparent', border: 0, cursor: 'pointer', fontSize: 24 }}>×</button></header>
@@ -122,11 +193,9 @@ export function RecordingSnapshotDialog({ file, accountKey, onClose }: { file: R
         : <span style={{ color: '#8e8e93' }}>{tr(data ? recordingLocationStatus(location) : error ? '未记录' : '正在读取…')}</span>}
     </div>
     {error && <p role="alert" style={{ color: theme.danger }}>{error} <button type="button" onClick={() => setAttempt(value => value + 1)}>{tr('重试')}</button></p>}
-    <dl style={{ margin: '16px 0 0' }}>{rows.map(([label, value], index) => {
-      const Icon = rowIcons[index]!
-      const iconNode = index === 1 ? originRowIcon : <Icon size={22} weight="regular" />
-      return <RecordingDetailRow key={label} icon={iconNode} label={label!} value={value!} />
-    })}</dl>
+    <dl style={{ margin: '16px 0 0' }}>{detailRows.map(item => (
+      <RecordingDetailRow key={item.label} icon={item.icon} label={item.label} value={item.value} />
+    ))}</dl>
     <p style={{ marginBottom: 0, color: '#8e8e93', fontSize: 12 }}>{tr('时区：{timeZone}', { timeZone: timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone })}</p>
   </dialog>, document.body)
 }

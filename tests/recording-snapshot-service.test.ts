@@ -175,3 +175,131 @@ it('enforces strict plain-object field whitelist on inbound/outbound recording_d
     { bypassCache: true },
   )
 })
+
+it('projects whitelisted audio_bytes, capture_telemetry, and mobile_ble origin while stripping raw/unknown fields', async () => {
+  const f = fixture()
+  vi.spyOn(f.service as any, 'recordingOriginRefKey').mockResolvedValue(Buffer.alloc(32, 7))
+  f.post.mockResolvedValueOnce({
+    status: 'uploaded',
+    start_at: 1_791_936_000_000,
+    end_at: 1_791_937_800_000,
+    duration: 1_800_000,
+    audio_bytes: 7_340_032,
+    recorder_id: 'RAW_SECRET_SHOULD_DROP',
+    capture_snapshot: { start_battery_mv: 4120, boot_id: '1122334455667788' },
+    unexpected_internal: 'must-not-pass',
+    origin: {
+      origin_key: 'pendant:4B7578E2542101B4',
+      origin_kind: 'pendant',
+      display_name: '吊坠 01B4',
+      recorder_serial: '4B7578E2542101B4',
+      upload_channel: 'case_wifi',
+      provenance: 'verified_hardware',
+    },
+    capture_telemetry: {
+      start_battery_pct: 94,
+      end_battery_pct: 86,
+      remaining_storage_bytes: 0,
+      end_status: 'storage_full',
+      start_battery_mv: 4120,
+      boot_id: '1122334455667788',
+      continuous_recording: {
+        start_at: 1_791_934_200_000,
+        end_at: 1_791_937_800_000,
+        total_duration_ms: 3_600_000,
+        start_battery_pct: 98,
+        end_battery_pct: 86,
+        is_final: true,
+        segment_index: 2,
+      },
+    },
+  } as any)
+
+  const snapshot = await f.service.recordingSnapshot({ accountKey: 'test:42', sessionRef: 'owned' }, false)
+  expect(snapshot.audio_bytes).toBe(7_340_032)
+  expect(snapshot.origin?.uploadChannel).toBe('case_wifi')
+  expect(snapshot.capture_telemetry).toEqual({
+    start_battery_pct: 94,
+    end_battery_pct: 86,
+    remaining_storage_bytes: 0,
+    end_status: 'storage_full',
+    continuous_recording: {
+      start_at: 1_791_934_200_000,
+      end_at: 1_791_937_800_000,
+      total_duration_ms: 3_600_000,
+      start_battery_pct: 98,
+      end_battery_pct: 86,
+      is_final: true,
+    },
+  })
+  const serialized = JSON.stringify(snapshot)
+  expect(serialized).not.toContain('RAW_SECRET_SHOULD_DROP')
+  expect(serialized).not.toContain('must-not-pass')
+  expect(serialized).not.toContain('start_battery_mv')
+  expect(serialized).not.toContain('boot_id')
+  expect(serialized).not.toContain('segment_index')
+
+  // mobile_ble pendant clip MUST strip battery/storage even if full telemetry arrives
+  f.post.mockResolvedValueOnce({
+    status: 'uploaded',
+    audio_bytes: 2_097_152,
+    origin: {
+      origin_key: 'pendant:4B7578E2542101B4',
+      origin_kind: 'pendant',
+      display_name: '吊坠 01B4',
+      recorder_serial: '4B7578E2542101B4',
+      upload_channel: 'mobile_ble',
+      provenance: 'verified_hardware',
+    },
+    capture_telemetry: {
+      start_battery_pct: 94,
+      end_battery_pct: 86,
+      remaining_storage_bytes: 4096,
+      end_status: 'docked',
+    },
+  } as any)
+  const bleSnapshot = await f.service.recordingSnapshot({ accountKey: 'test:42', sessionRef: 'owned-ble' }, false)
+  expect(bleSnapshot.origin?.uploadChannel).toBe('mobile_ble')
+  expect(bleSnapshot.capture_telemetry).toEqual({ is_window_slice: true })
+
+  // Unconditional mobile_ble isolation even when origin metadata is incomplete or legacy_hardware
+  f.post.mockResolvedValueOnce({
+    status: 'uploaded',
+    audio_bytes: 1_048_576,
+    origin: {
+      origin_kind: 'legacy_hardware',
+      upload_channel: 'mobile_ble',
+    },
+    capture_telemetry: {
+      start_battery_pct: 88,
+      end_battery_pct: 75,
+      remaining_storage_bytes: 8192,
+      end_status: 'docked',
+    },
+  } as any)
+  const incompleteBleSnapshot = await f.service.recordingSnapshot({ accountKey: 'test:42', sessionRef: 'owned-ble-legacy' }, false)
+  expect(incompleteBleSnapshot.capture_telemetry).toEqual({ is_window_slice: true })
+
+  // Window slice strips battery/storage and non-whitelisted end_status is dropped
+  f.post.mockResolvedValueOnce({
+    status: 'uploaded',
+    capture_telemetry: {
+      is_window_slice: true,
+      start_battery_pct: 90,
+      remaining_storage_bytes: 4096,
+      end_status: 'docked',
+    },
+  } as any)
+  const sliceSnap = await f.service.recordingSnapshot({ accountKey: 'test:42', sessionRef: 'owned' }, false)
+  expect(sliceSnap.capture_telemetry).toEqual({ is_window_slice: true })
+
+  f.post.mockResolvedValueOnce({
+    status: 'uploaded',
+    capture_telemetry: {
+      start_battery_pct: 80,
+      end_status: 'segment_rotate',
+    },
+  } as any)
+  const rotatedSnap = await f.service.recordingSnapshot({ accountKey: 'test:42', sessionRef: 'owned' }, false)
+  expect(rotatedSnap.capture_telemetry).toEqual({ start_battery_pct: 80 })
+})

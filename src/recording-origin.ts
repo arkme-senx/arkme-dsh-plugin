@@ -63,7 +63,7 @@ const ORIGIN_KINDS = new Set<ArkmeRecordingOriginKind>([
   'pendant', 'legacy_hardware', 'desktop_mic', 'mobile_mic', 'manual_import', 'legacy_unknown',
 ])
 const UPLOAD_CHANNELS = new Set<ArkmeRecordingUploadChannel>([
-  'case_wifi', 'pc_import', 'pc_direct', 'mobile_direct', 'mobile_import', 'unknown',
+  'case_wifi', 'mobile_ble', 'pc_import', 'pc_direct', 'mobile_direct', 'mobile_import', 'unknown',
 ])
 const PROVENANCES = new Set<ArkmeRecordingOriginProvenance>([
   'verified_hardware', 'client_declared', 'inferred_legacy',

@@ -910,4 +910,83 @@ describe('recording origin UI components', () => {
     const filteredLongRow = host.querySelector<HTMLLIElement>('[data-recording-file-key="pendant-long"]')!
     expect(filteredLongRow.querySelector('[data-recording-file-origin]')).toBeNull()
   })
+
+  it('renders Track-A audio size, battery, explicit 0 B remaining space, 4-state end status, continuous recording, and mobile BLE slice notice in RecordingSnapshotDialog', async () => {
+    const baseFile = {
+      sessionRef: 's-case-1',
+      fileName: 'long.wav',
+      startAtMillis: 1_791_936_000_000,
+      endAtMillis: 1_791_937_800_000,
+      durationMillis: 1_800_000,
+      status: 'uploaded' as const,
+      origin: pendantA,
+    }
+    mock.call.mockResolvedValueOnce({
+      status: 'uploaded',
+      start_at: 1_791_936_000_000,
+      end_at: 1_791_937_800_000,
+      duration: 1_800_000,
+      audio_bytes: 5 * 1024 * 1024,
+      origin: pendantA,
+      capture_telemetry: {
+        start_battery_pct: 94,
+        end_battery_pct: 0,
+        end_battery_low_voltage: true,
+        remaining_storage_bytes: 0,
+        end_status: 'storage_full',
+        continuous_recording: {
+          start_at: 1_791_934_200_000,
+          end_at: 1_791_937_800_000,
+          total_duration_ms: 3_600_000,
+          start_battery_pct: 98,
+          end_battery_pct: 0,
+          is_final: true,
+        },
+      },
+    })
+
+    await act(async () => {
+      root.render(<RecordingSnapshotDialog file={baseFile} accountKey="test:42" onClose={() => {}} />)
+    })
+    const dlg = document.body.querySelector('dialog')!
+    expect(dlg.textContent).toContain('音频大小')
+    expect(dlg.textContent).toContain('5.0 MB')
+    expect(dlg.textContent).toContain('录音电量')
+    expect(dlg.textContent).toContain('94% → 0%（低电量）')
+    expect(dlg.textContent).toContain('录音结束剩余空间')
+    expect(dlg.textContent).toContain('0 B')
+    expect(dlg.textContent).toContain('录音结束状态')
+    expect(dlg.textContent).toContain('存储已满自动结束')
+    expect(dlg.textContent).toContain('本次连续录音')
+    expect(dlg.textContent).not.toContain('手机蓝牙同步片段')
+
+    // Mobile BLE clip shows clear notice and hides battery/storage EVEN if full telemetry arrives
+    const bleOrigin: ArkmeRecordingOriginSummary = {
+      ...pendantA,
+      uploadChannel: 'mobile_ble',
+    }
+    mock.call.mockResolvedValueOnce({
+      status: 'uploaded',
+      start_at: 1_791_936_000_000,
+      end_at: 1_791_936_600_000,
+      duration: 600_000,
+      audio_bytes: 2 * 1024 * 1024,
+      origin: bleOrigin,
+      capture_telemetry: {
+        start_battery_pct: 94,
+        end_battery_pct: 86,
+        remaining_storage_bytes: 4096,
+        end_status: 'docked',
+      },
+    })
+    await act(async () => {
+      root.render(<RecordingSnapshotDialog file={{ ...baseFile, sessionRef: 's-ble-1', origin: bleOrigin }} accountKey="test:42" onClose={() => {}} />)
+    })
+    const bleDlg = document.body.querySelector('dialog')!
+    expect(bleDlg.textContent).toContain('手机蓝牙同步片段')
+    expect(bleDlg.textContent).toContain('该片段通过手机蓝牙同步，不含完整设备电量与剩余空间记录。')
+    expect(bleDlg.textContent).toContain('手机蓝牙同步')
+    expect(bleDlg.textContent).not.toContain('录音电量')
+    expect(bleDlg.textContent).not.toContain('录音结束剩余空间')
+  })
 })
