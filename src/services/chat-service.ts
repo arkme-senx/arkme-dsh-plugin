@@ -133,7 +133,7 @@ import { ARKME_MESSAGE_READ_RECEIPT_MAX_ITEMS } from '../types.js'
 import { ArkoService } from './arko-service.js'
 import { BotService } from './bot-service.js'
 import { GroupAiPolishService } from './group-ai-polish-service.js'
-import { MediaService, type ArkmeIssuedAudioMedia, type ArkmeMediaDescriptor, type ArkmeChatMediaSource } from './media-service.js'
+import { MediaService, type ArkmeIssuedAudioMedia, type ArkmeMediaDescriptor, type ArkmeChatMediaSource, isArkmeRecordAccessDeniedError } from './media-service.js'
 import { MessageActionService } from './message-action-service.js'
 import { ProfileService } from './profile-service.js'
 import { ArkmePrivacyVisibilityService, arkmePrivacyLockedRecord, arkmePrivacyLockedTopic } from './privacy-visibility.js'
@@ -7561,23 +7561,39 @@ nextPublic = next
     if (!isChatSource || reference.relationUid === '') {
       throw new ArkmePluginError('message-snapshot-record-invalid', '快记记录身份无效，请刷新后重试', false, 400)
     }
-    const data = await this.sourceChatPost<Record<string, unknown>>(source,
-      '/api/v1/chats/records/detail',
-      {
-        chat_session_uid: reference.chatSessionUid,
-        record_uid: reference.recordUid,
-        record_owner_user_id: recordOwnerUserId,
-        rel_uid: reference.relationUid,
-        ...(reference.sourceSequence <= 0 ? {} : { seq: reference.sourceSequence }),
-      },
-      session,
-      options.signal,
-      {
-        lane: 'interactive-read',
-        key: `message-snapshot-detail:${reference.chatSessionUid}:${reference.relationUid}:${reference.recordUid}:${String(reference.sourceSequence)}`,
-        failureCooldownMs: 1_000,
-      },
-    )
+    let data: Record<string, unknown>
+    try {
+      data = await this.sourceChatPost<Record<string, unknown>>(source,
+        '/api/v1/chats/records/detail',
+        {
+          chat_session_uid: reference.chatSessionUid,
+          record_uid: reference.recordUid,
+          record_owner_user_id: recordOwnerUserId,
+          rel_uid: reference.relationUid,
+          ...(reference.sourceSequence <= 0 ? {} : { seq: reference.sourceSequence }),
+        },
+        session,
+        options.signal,
+        {
+          lane: 'interactive-read',
+          key: `message-snapshot-detail:${reference.chatSessionUid}:${reference.relationUid}:${reference.recordUid}:${String(reference.sourceSequence)}`,
+          failureCooldownMs: 1_000,
+        },
+      )
+    } catch (error) {
+      if (options.signal?.aborted !== true && isArkmeRecordAccessDeniedError(error, 'chat')) {
+        if (typeof this.media.revokeRecordAudioMediaRefs === 'function') {
+          this.media.revokeRecordAudioMediaRefs(session.userId, reference.recordUid)
+        }
+        throw new ArkmePluginError(
+          'message-snapshot-access-revoked',
+          error instanceof Error && error.message.trim() !== '' ? error.message : '当前消息详情暂不可访问',
+          false,
+          403,
+        )
+      }
+      throw error
+    }
     // This is the same mounted-record response used by the Flutter client.
     // It establishes the chat relation identity before the owner-record
     // hydration below supplies the full memory snapshot fields.
@@ -7774,11 +7790,16 @@ nextPublic = next
         },
       )
     } catch (error) {
-      if (error instanceof ArkmePluginError
-        && (error.httpStatus === 401 || error.httpStatus === 403 || error.httpStatus === 404
-          || error.upstreamStatus === 401 || error.upstreamStatus === 403 || error.upstreamStatus === 404)
-        && typeof this.media.revokeRecordAudioMediaRefs === 'function') {
-        this.media.revokeRecordAudioMediaRefs(session.userId, reference.recordUid)
+      if (options.signal?.aborted !== true && isArkmeRecordAccessDeniedError(error, 'record')) {
+        if (typeof this.media.revokeRecordAudioMediaRefs === 'function') {
+          this.media.revokeRecordAudioMediaRefs(session.userId, reference.recordUid)
+        }
+        throw new ArkmePluginError(
+          'message-snapshot-access-revoked',
+          error instanceof Error && error.message.trim() !== '' ? error.message : '当前快记详情暂不可访问',
+          false,
+          403,
+        )
       }
       throw error
     }
@@ -7843,26 +7864,45 @@ nextPublic = next
     let environmentRevisionUid: string | undefined
     let lostCreationBackgroundSlotUids: string[] = []
     const recordAccessRestricted = arkmePrivacyLockedRecord(recordRaw) || (recordCore.status !== undefined && numberValue(recordCore.status) !== 1)
+    if (recordAccessRestricted && typeof this.media.revokeRecordAudioMediaRefs === 'function') {
+      this.media.revokeRecordAudioMediaRefs(session.userId, reference.recordUid)
+    }
+    let revisionAccessProtected = false
     const needsOriginal = !recordAccessRestricted && (recordCore.has_manual_edit === true || recordCore.has_manual_edit === undefined && numberValue(recordCore.version) > 1)
     if (!options.includeAttachments && needsOriginal) {
-      const original = await this.recordCreationSnapshot(reference.recordUid,session,options.signal)
-      environmentRevisionUid = typeof original?.revision_uid === 'string' ? original.revision_uid : undefined
-      // Latest text stays visible. Only creation properties come from version 1;
-      // an absent original never inherits the latest edit's device or location.
-      const creationReconciled = creationBackgroundReconciliation(
-        objectValue(original?.content_payload),
-        detailPayload,
-      )
-      lostCreationBackgroundSlotUids = creationReconciled.lostPendingSlotUids
-      raw = {record:{record_uid:reference.recordUid,text_content:recordCore.text_content,
-        text_format:recordCore.text_format,status:recordCore.status,
-        record_started_at:recordCore.record_started_at,send_at:recordCore.send_at,
-        server_synced_at:recordCore.server_synced_at,record_duration_millis:recordCore.record_duration_millis,
-        edit_duration_millis:recordCore.edit_duration_millis,create_at:recordCore.create_at,
-        view_times:recordCore.view_times,share_times:recordCore.share_times,
-        capture_context:objectValue(original?.edit_capture_context),
-        content_payload:creationReconciled.payload,extra:objectValue(original?.template_extra)},
-        location:objectValue(objectValue(original?.edit_capture_context).automatic_location ?? listValue(original?.edit_locations)[0])}
+      let original: Record<string, unknown> | undefined
+      try {
+        original = await this.recordCreationSnapshot(reference.recordUid,session,options.signal)
+      } catch (error) {
+        if (options.signal?.aborted === true) throw error
+        if (isArkmeRecordAccessDeniedError(error, 'record')) {
+          if (typeof this.media.revokeRecordAudioMediaRefs === 'function') {
+            this.media.revokeRecordAudioMediaRefs(session.userId, reference.recordUid)
+          }
+          revisionAccessProtected = true
+        } else {
+          throw error
+        }
+      }
+      if (!revisionAccessProtected) {
+        environmentRevisionUid = typeof original?.revision_uid === 'string' ? original.revision_uid : undefined
+        // Latest text stays visible. Only creation properties come from version 1;
+        // an absent original never inherits the latest edit's device or location.
+        const creationReconciled = creationBackgroundReconciliation(
+          objectValue(original?.content_payload),
+          detailPayload,
+        )
+        lostCreationBackgroundSlotUids = creationReconciled.lostPendingSlotUids
+        raw = {record:{record_uid:reference.recordUid,text_content:recordCore.text_content,
+          text_format:recordCore.text_format,status:recordCore.status,
+          record_started_at:recordCore.record_started_at,send_at:recordCore.send_at,
+          server_synced_at:recordCore.server_synced_at,record_duration_millis:recordCore.record_duration_millis,
+          edit_duration_millis:recordCore.edit_duration_millis,create_at:recordCore.create_at,
+          view_times:recordCore.view_times,share_times:recordCore.share_times,
+          capture_context:objectValue(original?.edit_capture_context),
+          content_payload:creationReconciled.payload,extra:objectValue(original?.template_extra)},
+          location:objectValue(objectValue(original?.edit_capture_context).automatic_location ?? listValue(original?.edit_locations)[0])}
+      }
     }
     // Flutter obtains weather and resolved place context from this record
     // service endpoint after the core record has been read. `records/detail`
@@ -7870,7 +7910,7 @@ nextPublic = next
     // desktop detail dialog shows. This enrichment is optional for legacy
     // records: an unavailable context must not hide the otherwise complete
     // snapshot.
-    const locationContext = options.includeAttachments || needsOriginal && !environmentRevisionUid ? undefined : await this.runtime.authenticatedPost<Record<string, unknown>>(
+    const locationContext = options.includeAttachments || recordAccessRestricted || revisionAccessProtected || needsOriginal && !environmentRevisionUid ? undefined : await this.runtime.authenticatedPost<Record<string, unknown>>(
       '/api/v1/records/location/context/get',
       { record_uid: reference.recordUid, ...(environmentRevisionUid ? {revision_uid:environmentRevisionUid} : {}) },
       session,
@@ -7944,7 +7984,7 @@ nextPublic = next
           : {}),
       }
     }
-    if (recordAccessRestricted) {
+    if (recordAccessRestricted || revisionAccessProtected) {
       return stripProtectedBackground()
     }
     const backgroundValues = snapshotBackgroundValuesFromChatRaw(raw)
@@ -7957,8 +7997,6 @@ nextPublic = next
     // Pure non-progressive multi-segment records keep the strict all-or-nothing completeness rule.
     const hasProgressiveOrRecoverySlots = orderedSlots.some(slot => slot.kind !== 'asset' || slot.progressive)
     const recordVersion = Math.trunc(numberValue(recordCore.version))
-    const isAccessDeniedError = (error: unknown) => error instanceof ArkmePluginError
-      && (error.httpStatus === 401 || error.httpStatus === 403 || error.upstreamStatus === 401 || error.upstreamStatus === 403)
     let accessProtected = false
     let transientMediaError = false
 
@@ -7992,7 +8030,7 @@ nextPublic = next
         // Media playback is an optional snapshot enrichment, but caller
         // cancellation still owns the entire interactive read.
         if (options.signal?.aborted === true) throw error
-        if (isAccessDeniedError(error)) accessProtected = true
+        if (isArkmeRecordAccessDeniedError(error, 'record')) accessProtected = true
         else transientMediaError = true
       }
     }
@@ -8010,7 +8048,7 @@ nextPublic = next
         else recoveredBySlotUid = lookup.recoveredBySlotUid
       } catch (error) {
         if (options.signal?.aborted === true) throw error
-        if (isAccessDeniedError(error)) accessProtected = true
+        if (isArkmeRecordAccessDeniedError(error, 'record')) accessProtected = true
         else transientMediaError = true
       }
     }

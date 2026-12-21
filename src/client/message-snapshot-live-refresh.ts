@@ -88,6 +88,31 @@ function playbackPreservesCommittedPrefix(
   return true
 }
 
+function isSnapshotAccessRevokedError(error: unknown): boolean {
+  if (error === null || typeof error !== 'object') return false
+  const record = error as Record<string, unknown>
+  const body = record.body !== null && typeof record.body === 'object'
+    ? record.body as Record<string, unknown>
+    : undefined
+  const code = typeof body?.code === 'string'
+    ? body.code
+    : typeof record.code === 'string'
+      ? record.code
+      : ''
+  if (code === 'message-snapshot-access-revoked'
+    || code === 'message-snapshot-not-owned'
+    || code === 'arkme-code-1000'
+    || code === 'arkme-code-2001') {
+    return true
+  }
+  const status = typeof record.httpStatus === 'number'
+    ? record.httpStatus
+    : typeof record.status === 'number'
+      ? record.status
+      : undefined
+  return status === 401 || status === 403 || status === 404
+}
+
 export type ArkmeSnapshotDetailFetcher = (
   sourceRef: string,
   actionRef: string,
@@ -147,8 +172,7 @@ export class ArkmeMessageSnapshotRefreshController {
   private activeTarget: { sourceRef: string; actionRef: string } | undefined
   private hasUnresolvedBackground: boolean | undefined
   private mediaIncompleteActive = false
-  private lastCommittedItemUid: string | undefined
-  private lastCommittedPlayback: ArkmeMessageSnapshotBackgroundSoundPlayback | undefined
+  private lastCommittedDetail: ArkmeMessageSnapshotDetail | undefined
 
   private latestTargetToken = ''
   private lastSucceededTargetToken = ''
@@ -187,8 +211,7 @@ export class ArkmeMessageSnapshotRefreshController {
     this.activeRequest = { controller, kind: 'open' }
     this.hasUnresolvedBackground = undefined
     this.mediaIncompleteActive = false
-    this.lastCommittedItemUid = undefined
-    this.lastCommittedPlayback = undefined
+    this.lastCommittedDetail = undefined
     this.lastObservedTargetItemSig = params.liveSignal.observedTargetItemSig
     this.targetItemChangeCount = 0
     const initialTarget = this.composeTargetToken(params.liveSignal.targetSignal)
@@ -282,8 +305,7 @@ export class ArkmeMessageSnapshotRefreshController {
     this.activeTarget = undefined
     this.hasUnresolvedBackground = undefined
     this.mediaIncompleteActive = false
-    this.lastCommittedItemUid = undefined
-    this.lastCommittedPlayback = undefined
+    this.lastCommittedDetail = undefined
     this.latestTargetToken = ''
     this.lastSucceededTargetToken = ''
     this.lastAttemptedTargetToken = ''
@@ -299,8 +321,7 @@ export class ArkmeMessageSnapshotRefreshController {
   }
 
   private commitDetail(detail: ArkmeMessageSnapshotDetail, onDetail: (detail: ArkmeMessageSnapshotDetail) => void): void {
-    this.lastCommittedItemUid = detail.itemUid
-    this.lastCommittedPlayback = detail.backgroundSoundPlayback
+    this.lastCommittedDetail = detail
     onDetail(detail)
   }
 
@@ -364,22 +385,26 @@ export class ArkmeMessageSnapshotRefreshController {
     void callbacks.fetchDetail(sourceRef, actionRef, controller.signal).then(detail => {
       if (this.generation !== generation || controller.signal.aborted || !callbacks.isActive()) return
       if (this.activeRequest?.controller === controller) this.activeRequest = undefined
-      this.mediaIncompleteActive = detail.backgroundSoundMediaIncomplete === true
       this.hasUnresolvedBackground = arkmeSnapshotHasUnresolvedBackground(detail)
 
-      // Confirmed-available transient media incompleteness (`backgroundSoundMediaIncomplete === true`):
-      // never interrupt an already playing audio prefix with a degraded incomplete list while retries remain.
-      // Explicit privacy lock / access denial clears `backgroundSoundMediaIncomplete` and commits immediately.
-      if (detail.backgroundSoundMediaIncomplete === true) {
+      const sameItem = this.lastCommittedDetail?.itemUid === detail.itemUid
+      const degradesActivePlayback = sameItem
+        && this.lastCommittedDetail?.backgroundSoundPlayback !== undefined
+        && !playbackPreservesCommittedPrefix(this.lastCommittedDetail.backgroundSoundPlayback, detail.backgroundSoundPlayback)
+      // Confirmed-available transient media incompleteness OR a previously verified playing prefix transiently
+      // dropping from an still-unlocked/unresolved creation-recovery response:
+      // never interrupt an active player while bounded retries remain, while never polling on normal pending slots
+      // and never overriding an explicit protected/denied response (which clears both flags).
+      const needsMediaRecovery = detail.backgroundSoundMediaIncomplete === true
+        || (degradesActivePlayback && detail.backgroundSoundUnresolved === true)
+      this.mediaIncompleteActive = needsMediaRecovery
+
+      if (needsMediaRecovery) {
         const effectiveChannel: RefreshChannel = this.latestTargetToken !== this.lastSucceededTargetToken
           ? 'target'
           : channel
         const newerChannel = this.selectPendingChannel()
         const retryAvailable = this.retryDelaysMs[this.sameSignalRetryAttempt] !== undefined
-        const sameItem = this.lastCommittedItemUid === detail.itemUid
-        const degradesActivePlayback = sameItem
-          && this.lastCommittedPlayback !== undefined
-          && !playbackPreservesCommittedPrefix(this.lastCommittedPlayback, detail.backgroundSoundPlayback)
         if (!degradesActivePlayback || (newerChannel === undefined && !retryAvailable)) {
           this.commitDetail(detail, callbacks.onDetail)
         }
@@ -399,7 +424,7 @@ export class ArkmeMessageSnapshotRefreshController {
         return
       }
 
-      // Normal settled or normal waiting-for-upload (`backgroundSoundUnresolved` without media incompleteness):
+      // Normal settled or normal waiting-for-upload (`backgroundSoundUnresolved` without media regression):
       // commit immediately (including protected/denied empty playback!) and wait purely for the next event.
       this.commitDetail(detail, callbacks.onDetail)
       this.lastSucceededTargetToken = attemptedTarget
@@ -410,9 +435,31 @@ export class ArkmeMessageSnapshotRefreshController {
         return
       }
       this.maybeTriggerNextRefresh(generation)
-    }).catch(() => {
+    }).catch(caught => {
       if (this.generation !== generation || controller.signal.aborted) return
       if (this.activeRequest?.controller === controller) this.activeRequest = undefined
+      if (isSnapshotAccessRevokedError(caught)) {
+        this.hasUnresolvedBackground = false
+        this.mediaIncompleteActive = false
+        this.sameSignalRetryAttempt = 0
+        this.cancelRetryTimer()
+        if (this.lastCommittedDetail !== undefined && callbacks.isActive()) {
+          const {
+            backgroundSoundPlayback: _clearedPlayback,
+            backgroundSoundFailureCode: _clearedFailureCode,
+            backgroundSoundUnresolved: _clearedUnresolved,
+            backgroundSoundMediaIncomplete: _clearedIncomplete,
+            ...cleanDetail
+          } = this.lastCommittedDetail
+          this.commitDetail({
+            ...cleanDetail,
+            ...(cleanDetail.backgroundSound === 'uploading' || cleanDetail.backgroundSound === 'failed'
+              ? { backgroundSound: 'unknown' as const }
+              : {}),
+          }, callbacks.onDetail)
+        }
+        return
+      }
       if (this.hasUnresolvedBackground !== true) return
       const newerChannel = this.selectPendingChannel()
       if (newerChannel !== undefined) {

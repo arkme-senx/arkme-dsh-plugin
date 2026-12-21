@@ -874,4 +874,162 @@ describe('arkmeMessageSnapshotLiveSignal & ArkmeMessageSnapshotRefreshController
     expect(received.at(-1)?.backgroundSoundPlayback?.mediaRefs).toEqual(['seg-a'])
     expect(timers.size).toBe(0)
   })
+
+  it('preserves a previously playing creation-recovered prefix when /media/list transiently omits it while B arrives, without polling on never-ready slots (R4-001)', async () => {
+    const timers = new Map<number, () => void>()
+    let nextTimerId = 1
+    const controller = new ArkmeMessageSnapshotRefreshController({
+      maxTargetRefreshes: 5,
+      retryDelaysMs: [1_500],
+      scheduleTimer: callback => {
+        const id = nextTimerId++
+        timers.set(id, callback)
+        return id
+      },
+      clearTimer: handle => { timers.delete(handle as number) },
+    })
+
+    // 1. A (recovered via /media/list) is already playing; B finishes and /media/list transiently omits A's creation_attachment_uid ->
+    //    ChatService returns non-empty [seg-b] with backgroundSoundUnresolved=true (no backgroundSoundMediaIncomplete).
+    const playingA = makeDetail('available', {
+      backgroundSoundUnresolved: true,
+      backgroundSoundPlayback: { mediaRefs: ['seg-a'], amplitudes: [0.4] },
+    })
+    const transientOnlyB = makeDetail('available', {
+      backgroundSoundUnresolved: true,
+      backgroundSoundPlayback: { mediaRefs: ['seg-b'], amplitudes: [0.7] },
+    })
+    const fullAB = makeDetail('available', {
+      backgroundSoundPlayback: { mediaRefs: ['seg-a', 'seg-b'], amplitudes: [0.4, 0.7] },
+    })
+    const fetchDetail = vi.fn()
+      .mockResolvedValueOnce(playingA)
+      .mockResolvedValueOnce(transientOnlyB)
+      .mockResolvedValueOnce(fullAB)
+    const committed: ArkmeMessageSnapshotDetail[] = []
+
+    controller.open({
+      sourceRef: 'src-1',
+      actionRef: 'action-r4-001',
+      liveSignal: sig('chat-target:v1'),
+      fetchDetail,
+      isActive: () => true,
+      onDetail: detail => { committed.push(detail) },
+      onError: vi.fn(),
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(committed.at(-1)?.backgroundSoundPlayback?.mediaRefs).toEqual(['seg-a'])
+
+    controller.observe({
+      active: true,
+      sourceRef: 'src-1',
+      actionRef: 'action-r4-001',
+      liveSignal: sig('chat-target:v2'),
+      hasUnresolvedBackground: true,
+      fetchDetail,
+      isActive: () => true,
+      onDetail: detail => { committed.push(detail) },
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    // MUST preserve [seg-a] uninterrupted while retry timer is scheduled.
+    expect(committed).toHaveLength(1)
+    expect(committed.at(-1)?.backgroundSoundPlayback?.mediaRefs).toEqual(['seg-a'])
+    expect(timers.size).toBe(1)
+
+    const retry = [...timers.values()][0]!
+    timers.clear()
+    retry()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(committed.at(-1)?.backgroundSoundPlayback?.mediaRefs).toEqual(['seg-a', 'seg-b'])
+    expect(timers.size).toBe(0)
+
+    // 2. When A was NEVER ready before, receiving [seg-b] + backgroundSoundUnresolved=true commits immediately with 0 timers (no polling).
+    const neverReadyOpen = makeDetail('uploading', { backgroundSoundUnresolved: true })
+    const fetchNeverReady = vi.fn()
+      .mockResolvedValueOnce(neverReadyOpen)
+      .mockResolvedValueOnce(transientOnlyB)
+    const committedNeverReady: ArkmeMessageSnapshotDetail[] = []
+    controller.open({
+      sourceRef: 'src-1',
+      actionRef: 'action-r4-001-never-ready',
+      liveSignal: sig('chat-target:n1'),
+      fetchDetail: fetchNeverReady,
+      isActive: () => true,
+      onDetail: detail => { committedNeverReady.push(detail) },
+      onError: vi.fn(),
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    controller.observe({
+      active: true,
+      sourceRef: 'src-1',
+      actionRef: 'action-r4-001-never-ready',
+      liveSignal: sig('chat-target:n2'),
+      hasUnresolvedBackground: true,
+      fetchDetail: fetchNeverReady,
+      isActive: () => true,
+      onDetail: detail => { committedNeverReady.push(detail) },
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(committedNeverReady.at(-1)?.backgroundSoundPlayback?.mediaRefs).toEqual(['seg-b'])
+    expect(timers.size).toBe(0)
+  })
+
+  it('immediately clears active playback and cancels retries when silent refresh fails with an explicit access-revoked error (R4-002/R4-003)', async () => {
+    const timers = new Map<number, () => void>()
+    let nextTimerId = 1
+    const controller = new ArkmeMessageSnapshotRefreshController({
+      retryDelaysMs: [1_500, 3_000],
+      scheduleTimer: callback => {
+        const id = nextTimerId++
+        timers.set(id, callback)
+        return id
+      },
+      clearTimer: handle => { timers.delete(handle as number) },
+    })
+    const initialPlaying = makeDetail('available', {
+      backgroundSoundUnresolved: true,
+      backgroundSoundPlayback: { mediaRefs: ['seg-a'], amplitudes: [0.5] },
+    })
+    const fetchDetail = vi.fn()
+      .mockResolvedValueOnce(initialPlaying)
+      .mockRejectedValueOnce(Object.assign(new Error('资源不存在'), {
+        body: { code: 'message-snapshot-access-revoked', message: '资源不存在', retryable: false },
+      }))
+    const committed: ArkmeMessageSnapshotDetail[] = []
+
+    controller.open({
+      sourceRef: 'src-1',
+      actionRef: 'action-r4-revoked',
+      liveSignal: sig('chat-target:r1'),
+      fetchDetail,
+      isActive: () => true,
+      onDetail: detail => { committed.push(detail) },
+      onError: vi.fn(),
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(committed.at(-1)?.backgroundSoundPlayback?.mediaRefs).toEqual(['seg-a'])
+
+    controller.observe({
+      active: true,
+      sourceRef: 'src-1',
+      actionRef: 'action-r4-revoked',
+      liveSignal: sig('chat-target:r2'),
+      hasUnresolvedBackground: true,
+      fetchDetail,
+      isActive: () => true,
+      onDetail: detail => { committed.push(detail) },
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(committed).toHaveLength(2)
+    expect(committed.at(-1)?.backgroundSoundPlayback).toBeUndefined()
+    expect(committed.at(-1)?.backgroundSoundUnresolved).toBeUndefined()
+    expect(timers.size).toBe(0)
+  })
 })

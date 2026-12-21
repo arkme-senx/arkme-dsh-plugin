@@ -895,3 +895,102 @@ it('preserves content_access_state on snapshot background lookups and revokes pr
   expect(listLocked.recoveredBySlotUid.size).toBe(0)
   await expect(media.fetchMedia(refB)).rejects.toMatchObject({ code: 'media-ref-invalid' })
 })
+
+it('blocks stale pre-revocation media responses from re-issuing refs after concurrent revocation and allows recovery on a post-unlock read (R4-004)', async () => {
+  const sessions: ArkmeSessionStore = {
+    async read() { return { userId: 42, accessToken: 'fixture', refreshToken: 'fixture' } },
+    async write() {}, async delete() {},
+  }
+  let resolveSlowBatch!: (response: Response) => void
+  let batchCallCount = 0
+  let listMode: 'locked' | 'not-found' | 'generic-invalid' = 'locked'
+  const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input))
+    if (url.pathname === '/api/v1/records/media/batch-list') {
+      batchCallCount += 1
+      if (batchCallCount === 1) {
+        return await new Promise<Response>(resolve => { resolveSlowBatch = resolve })
+      }
+      return new Response(JSON.stringify({
+        code: 0,
+        data: {
+          items: [{
+            record_uid: 'rec-race',
+            content_access_state: 1,
+            items: [{
+              file_asset_uid: 'asset-race',
+              content_file_role: 4,
+              delivery_state: 1,
+              mime_type: 'audio/mp4',
+              duration_sec: 4,
+              download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/race-unlocked.m4a',
+            }],
+          }],
+        },
+      }), { status: 200 })
+    }
+    if (url.pathname === '/api/v1/records/media/list') {
+      if (listMode === 'locked') {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: { record_uid: 'rec-race', content_access_state: 2, items: [] },
+        }), { status: 200 })
+      }
+      if (listMode === 'not-found') {
+        return new Response(JSON.stringify({ code: 40001, message: 'record is not found', data: null }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ code: 40001, message: 'limit must be positive', data: null }), { status: 200 })
+    }
+    return new Response('race-audio', { status: 200, headers: { 'content-type': 'audio/mp4' } })
+  }) as typeof fetch
+
+  const runtime = new ServiceRuntime(config, sessions, {} as StateStore, fetchImpl)
+  const media = new MediaService(runtime, new ProfileService(runtime), {} as never, {} as never)
+
+  // Start batch read BEFORE lock, then let concurrent /media/list return content_access_state=2 first.
+  const slowBatchPromise = media.issueSnapshotBackgroundAudioMedia('rec-race', ['asset-race'])
+  await Promise.resolve()
+  await Promise.resolve()
+
+  const locked = await media.issueCreationBackgroundAudioMedia('rec-race', ['pa-race'])
+  expect(locked.access).toBe('protected')
+
+  // Now the pre-revocation batch response resolves late with content_access_state=1 -> MUST NOT issue a ref!
+  resolveSlowBatch(new Response(JSON.stringify({
+    code: 0,
+    data: {
+      items: [{
+        record_uid: 'rec-race',
+        content_access_state: 1,
+        items: [{
+          file_asset_uid: 'asset-race',
+          content_file_role: 4,
+          delivery_state: 1,
+          mime_type: 'audio/mp4',
+          duration_sec: 4,
+          download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/race-stale.m4a',
+        }],
+      }],
+    },
+  }), { status: 200 }))
+  const lateResult = await slowBatchPromise
+  expect(lateResult.access).toBe('protected')
+  expect(lateResult.mediaByAssetUid.size).toBe(0)
+
+  // A fresh read started AFTER unlock uses the new access epoch and bypasses pre-revocation cache.
+  const unlocked = await media.issueSnapshotBackgroundAudioMedia('rec-race', ['asset-race'])
+  expect(unlocked.access).toBe('available')
+  const freshRef = unlocked.mediaByAssetUid.get('asset-race')!.mediaRef
+  await expect((await media.fetchMedia(freshRef)).response.text()).resolves.toBe('race-audio')
+
+  // HTTP 200 code 40001 with "record is not found" classifies as protected and revokes freshRef,
+  // whereas a generic 40001 validation error still rejects instead of falsely revoking access.
+  listMode = 'generic-invalid'
+  await expect(media.issueCreationBackgroundAudioMedia('rec-race', ['pa-race'])).rejects.toMatchObject({ code: 'arkme-code-40001' })
+  await expect((await media.fetchMedia(freshRef)).response.text()).resolves.toBe('race-audio')
+
+  listMode = 'not-found'
+  const notFound = await media.issueCreationBackgroundAudioMedia('rec-race', ['pa-race'])
+  expect(notFound.access).toBe('protected')
+  await expect(media.fetchMedia(freshRef)).rejects.toMatchObject({ code: 'media-ref-invalid' })
+})

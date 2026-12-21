@@ -831,6 +831,148 @@ describe('ChatService background-sound payload owner', () => {
     expect(lockedDetail.backgroundSoundMediaIncomplete).toBeUndefined()
     await expect(media.fetchMedia(refA2)).rejects.toMatchObject({ code: 'media-ref-invalid' })
   })
+
+  it('revokes cached refs and clears playback on HTTP-200 business denial responses from revisions/query, media/list, records/detail, and chats/records/detail (R4-002/R4-003)', async () => {
+    const sessions: ArkmeSessionStore = {
+      async read() { return { userId: 42, accessToken: 'access', refreshToken: 'refresh' } },
+      async write() {}, async delete() {},
+    }
+    type Scenario = 'unlocked' | 'revision-protected' | 'revision-generic-40001' | 'media-list-not-found' | 'detail-not-found' | 'chat-not-found'
+    let scenario: Scenario = 'unlocked'
+    const calledPaths: string[] = []
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input))
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {}
+      const reqRecordUid = typeof body.record_uid === 'string' && body.record_uid !== '' ? body.record_uid : 'rec-biz-1'
+      calledPaths.push(url.pathname)
+      if (url.pathname === '/api/v1/chats/records/detail') {
+        if (scenario === 'chat-not-found') {
+          return new Response(JSON.stringify({ code: 2001, message: '资源不存在', data: null }), { status: 200 })
+        }
+        return new Response(JSON.stringify({
+          code: 200,
+          data: {
+            item: {
+              relation: { rel_uid: String(body.rel_uid ?? 'rel-biz-1'), record_uid: reqRecordUid, record_owner_user_id: 42, seq: 9 },
+              record: { record_uid: reqRecordUid, payload: { text_content: '业务错误测试' } },
+            },
+          },
+        }), { status: 200 })
+      }
+      if (url.pathname === '/api/v1/records/detail') {
+        if (scenario === 'detail-not-found') {
+          return new Response(JSON.stringify({ code: 40001, message: 'record is not found', data: null }), { status: 200 })
+        }
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            record_core: {
+              record_uid: reqRecordUid, owner_user_id: 42, status: 1, version: 4, has_manual_edit: true, content_access_state: 1, text_content: '业务错误测试',
+              content_payload: { media_refs: [{ file_asset_uid: 'srv-biz-bg', content_file_role: 4, binding_type: 4, sort_order: 0 }] },
+            },
+          },
+        }), { status: 200 })
+      }
+      if (url.pathname === '/api/v1/records/revisions/query') {
+        if (scenario === 'revision-protected') {
+          return new Response(JSON.stringify({ code: 40001, message: 'record revision query target is protected', data: null }), { status: 200 })
+        }
+        if (scenario === 'revision-generic-40001') {
+          return new Response(JSON.stringify({ code: 40001, message: 'cursor_version must be positive', data: null }), { status: 200 })
+        }
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            record_uid: reqRecordUid,
+            items: [{
+              record_uid: reqRecordUid, revision_uid: 'rev-1', version: 1,
+              content_payload: {
+                media_refs: [{ file_asset_uid: '', content_file_role: 4, binding_type: 4, sort_order: 0, upload: { attachment_uid: 'pa-biz-lost', generation: 1, kind: 2, state: 'pending', size: 1000 } }],
+              },
+            }],
+          },
+        }), { status: 200 })
+      }
+      if (url.pathname === '/api/v1/records/media/list') {
+        if (scenario === 'media-list-not-found') {
+          return new Response(JSON.stringify({ code: 40001, message: 'record is not found', data: null }), { status: 200 })
+        }
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            record_uid: reqRecordUid,
+            content_access_state: 1,
+            items: [{ file_asset_uid: 'srv-biz-bg', creation_attachment_uid: 'pa-biz-lost', content_file_role: 4, binding_type: 4, delivery_state: 1, mime_type: 'audio/mp4', duration_sec: 4, download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/biz-bg.m4a' }],
+          },
+        }), { status: 200 })
+      }
+      if (url.pathname === '/api/v1/records/location/context/get') {
+        return new Response(JSON.stringify({ code: 0, data: { record_uid: reqRecordUid } }), { status: 200 })
+      }
+      return new Response('biz-audio', { status: 200, headers: { 'content-type': 'audio/mp4' } })
+    }) as typeof fetch
+
+    const runtime = new ServiceRuntime(testRuntimeConfig, sessions, {} as StateStore, fetchImpl)
+    const media = new MediaService(runtime, new ProfileService(runtime), {} as never, {} as never)
+    const source = { openSourceRef: vi.fn(async () => ({ kind: 'private_chat', ownerRef: 'chat-1' })) }
+    const chat = new ChatService(
+      runtime, source as never, {} as never, media, {} as never,
+      {} as never, {} as never, {} as never,
+      { scheduleChatSessionProjection() {} } as never,
+    )
+    vi.spyOn(chat as never, 'openMessageActionRef' as never).mockImplementation(async () => ({
+      recordUid: 'rec-biz-1', senderUserId: 42, recordOwnerUserId: 42, sourceKind: 'chat_relation',
+      chatSessionUid: 'chat-1', relationUid: 'rel-biz-1', sourceSequence: 9, sendAtMillis: 1_786_000_000_000, textContent: '业务错误测试', title: '',
+    }))
+
+    // 1. Initial unlocked read issues playable ref.
+    const initial = await chat.messageSnapshotDetail('chat-ref', 'act-biz')
+    const ref1 = initial.backgroundSoundPlayback!.mediaRefs[0]!
+    await expect((await media.fetchMedia(ref1)).response.text()).resolves.toBe('biz-audio')
+
+    // 2. Generic 40001 on revisions/query does NOT falsely revoke ref1 and still throws upstream error.
+    scenario = 'revision-generic-40001'
+    await expect(chat.messageSnapshotDetail('chat-ref', 'act-biz')).rejects.toMatchObject({ code: 'arkme-code-40001' })
+    await expect((await media.fetchMedia(ref1)).response.text()).resolves.toBe('biz-audio')
+
+    // 3. Protected 40001 on revisions/query immediately clears playback, skips location context, and revokes ref1.
+    calledPaths.length = 0
+    scenario = 'revision-protected'
+    const revProtected = await chat.messageSnapshotDetail('chat-ref', 'act-biz')
+    expect(revProtected.backgroundSoundPlayback).toBeUndefined()
+    expect(revProtected.backgroundSoundUnresolved).toBeUndefined()
+    expect(revProtected.backgroundSoundMediaIncomplete).toBeUndefined()
+    expect(calledPaths).not.toContain('/api/v1/records/location/context/get')
+    await expect(media.fetchMedia(ref1)).rejects.toMatchObject({ code: 'media-ref-invalid' })
+
+    // 4. Re-issue unlocked ref2, then /media/list returning HTTP 200 code 40001 "record is not found" clears playback & revokes ref2.
+    scenario = 'unlocked'
+    const ref2 = (await chat.messageSnapshotDetail('chat-ref', 'act-biz')).backgroundSoundPlayback!.mediaRefs[0]!
+    scenario = 'media-list-not-found'
+    const listNotFound = await chat.messageSnapshotDetail('chat-ref', 'act-biz')
+    expect(listNotFound.backgroundSoundPlayback).toBeUndefined()
+    expect(listNotFound.backgroundSoundUnresolved).toBeUndefined()
+    expect(listNotFound.backgroundSoundMediaIncomplete).toBeUndefined()
+    await expect(media.fetchMedia(ref2)).rejects.toMatchObject({ code: 'media-ref-invalid' })
+
+    // 5. Re-issue unlocked ref3, then /records/detail returning HTTP 200 code 40001 "record is not found" revokes ref3 & throws message-snapshot-access-revoked.
+    scenario = 'unlocked'
+    const ref3 = (await chat.messageSnapshotDetail('chat-ref', 'act-biz')).backgroundSoundPlayback!.mediaRefs[0]!
+    scenario = 'detail-not-found'
+    await expect(chat.messageSnapshotDetail('chat-ref', 'act-biz')).rejects.toMatchObject({ code: 'message-snapshot-access-revoked', httpStatus: 403, retryable: false })
+    await expect(media.fetchMedia(ref3)).rejects.toMatchObject({ code: 'media-ref-invalid' })
+
+    // 6. Test /chats/records/detail returning HTTP 200 code 2001 on a fresh relation revokes its ref & throws message-snapshot-access-revoked.
+    scenario = 'unlocked'
+    vi.spyOn(chat as never, 'openMessageActionRef' as never).mockImplementation(async () => ({
+      recordUid: 'rec-biz-2', senderUserId: 42, recordOwnerUserId: 42, sourceKind: 'chat_relation',
+      chatSessionUid: 'chat-2', relationUid: 'rel-biz-2', sourceSequence: 10, sendAtMillis: 1_786_000_000_000, textContent: '业务错误测试', title: '',
+    }))
+    const ref4 = (await chat.messageSnapshotDetail('chat-ref', 'act-biz-2')).backgroundSoundPlayback!.mediaRefs[0]!
+    scenario = 'chat-not-found'
+    await expect(chat.messageSnapshotDetail('chat-ref', 'act-biz-2')).rejects.toMatchObject({ code: 'message-snapshot-access-revoked', httpStatus: 403, retryable: false })
+    await expect(media.fetchMedia(ref4)).rejects.toMatchObject({ code: 'media-ref-invalid' })
+  })
 })
 
 it('sends metadata-first image/video/file slots in the same content payload without fake asset IDs', async () => {
