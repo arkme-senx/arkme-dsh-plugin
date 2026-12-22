@@ -18,6 +18,7 @@ import { ArkmeArkoRow, ArkmeNavigation, DeepSeekHarnessRow } from '../src/client
 import { arkmeAuthStore } from '../src/client/auth-store.js'
 import { arkmeChatDirectory } from '../src/client/chat-directory-store.js'
 import { arkmeUi } from '../src/client/ui-controller.js'
+import { reactionNotifications } from '../src/client/reaction-notifications.js'
 
 const source: ArkmeSourceItem = {
   sourceRef: 'chat-ref', sourceKey: 'chat-key', kind: 'private_chat', displayName: '置顶目标',
@@ -792,4 +793,37 @@ it('formats timestamps only for mounted directory rows, including an offscreen s
   expect(renderer!.root.findAllByProps({ 'data-arkme-directory-row': 'source' })).toHaveLength(40)
   expect(renderer!.root.findAllByProps({ role: 'treeitem' }).some(row => row.props['aria-label'] === 'Large 801')).toBe(true)
   expect(format.mock.calls.length).toBeLessThan(200)
+})
+
+it('shows reaction dismiss action in conversation context menu only when unread reactions exist and marks them read', async () => {
+  await openMenu()
+  expect(renderer!.root.findAllByProps({ role: 'menuitem' }).some(node => String(node.props['aria-label']).includes('表态'))).toBe(false)
+
+  const unreadReaction = {
+    id: 'a'.repeat(64),
+    revision: 2,
+    actorUserId: 9,
+    actorName: '同事',
+    sourceKey: source.sourceKey!,
+    itemUid: 'msg-1',
+    recordOwnerUserId: 1,
+    sendAtMillis: 100,
+    text: '原消息',
+    selections: [{ key: 'b'.repeat(64), expression: { text: '收到' }, at: 200 }],
+  }
+  const forSource = vi.spyOn(reactionNotifications, 'forSource').mockImplementation((_scope, key) => key === source.sourceKey ? [unreadReaction] : [])
+  const hasMore = vi.spyOn(reactionNotifications, 'hasMoreForScope').mockReturnValue(false)
+  const seen = vi.spyOn(reactionNotifications, 'seen').mockResolvedValue({ acknowledged: 1, failed: 0 })
+  try {
+    await openMenu()
+    const clearItem = renderer!.root.findAllByProps({ role: 'menuitem' }).find(node => node.props['aria-label'] === '表态全部已读（1）')
+    expect(clearItem).toBeDefined()
+    await act(async () => { clearItem!.props.onClick() })
+    expect(seen).toHaveBeenCalledWith('test:7001', [unreadReaction])
+    expect(renderer!.root.findByProps({ role: 'status' }).children).toEqual(['已将当前会话表态标为已读'])
+  } finally {
+    forSource.mockRestore()
+    hasMore.mockRestore()
+    seen.mockRestore()
+  }
 })

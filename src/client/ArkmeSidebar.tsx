@@ -103,7 +103,7 @@ import { requirePhoneForSocialAction, isSocialBindingRequired } from './social-a
 import { confirmPhoneBinding } from './social-access-store.js'
 import { conversationWindowRequested, navigateConversationWindow } from './conversation-window.js'
 import { ArkmeCommonGroupsPanel } from './ArkmeCommonGroupsPanel.js'
-import { afterReactionLayout, afterMessageVisible } from './reaction-locate-layout.js'
+import { watchReactionLayoutCorrection, afterMessageVisible } from './reaction-locate-layout.js'
 import { reactionNotifications } from './reaction-notifications.js'
 import { ArkmeReactionPreview, ReactionAddIcon, ArkmeReactionSelections } from './ArkmeReactionPreview.js'
 import { reactionPreview } from './reaction-preview-store.js'
@@ -2700,6 +2700,8 @@ export function ArkmeSurface({
   const conversationTargetPagingRef = useRef({ revision: 0, generation: 0, pages: 0, aroundRequested: false })
   const conversationTargetLocatedRevisionRef = useRef(0)
   const conversationTargetAbortRef = useRef<AbortController>()
+  const targetReactionAbortRef = useRef<AbortController>()
+  const reactionLayoutCorrectionRef = useRef<(() => void) | undefined>()
   const [error, setError] = useState(initialAuth?.status === 'binding-required' ? t('error.binding.required') : '')
   const [timelineError, setTimelineError] = useState('')
   const conversationError = error || timelineError
@@ -3326,6 +3328,10 @@ export function ArkmeSurface({
       for (const request of timelineRequestsRef.current.values()) request.controller.abort()
       timelineRequestsRef.current.clear()
       conversationTargetAbortRef.current?.abort()
+      targetReactionAbortRef.current?.abort()
+      targetReactionAbortRef.current = undefined
+      reactionLayoutCorrectionRef.current?.()
+      reactionLayoutCorrectionRef.current = undefined
     }
   }, [timelineRefreshScheduler, authenticatedAccountKey, conversationKey, activeConversation, notificationActivationRevision])
   const pendingViewportRestoreRef = useRef<ArkmeConversationViewportRestore>()
@@ -3416,6 +3422,10 @@ export function ArkmeSurface({
     timelineRequestsRef.current.clear()
     conversationTargetAbortRef.current?.abort()
     conversationTargetAbortRef.current = undefined
+    targetReactionAbortRef.current?.abort()
+    targetReactionAbortRef.current = undefined
+    reactionLayoutCorrectionRef.current?.()
+    reactionLayoutCorrectionRef.current = undefined
     conversationTargetPagingRef.current = {
       revision: 0,
       generation: timelineGenerationRef.current,
@@ -3986,6 +3996,10 @@ export function ArkmeSurface({
       if (arkmeUi.getSnapshot().conversationTarget?.revision !== revision) return
       conversationTargetAbortRef.current?.abort()
       conversationTargetAbortRef.current = undefined
+      targetReactionAbortRef.current?.abort()
+      targetReactionAbortRef.current = undefined
+      reactionLayoutCorrectionRef.current?.()
+      reactionLayoutCorrectionRef.current = undefined
       timelineRequestsRef.current.get('older')?.controller.abort()
       timelineRequestsRef.current.delete('older')
       pendingConversationTargetLocateRef.current = undefined
@@ -3995,12 +4009,16 @@ export function ArkmeSurface({
   })
   const { finish: finishCalendarNavigation, owns: ownsCalendarNavigation } = calendarNavigation
 
-  const prepareTimelineReactions = useCallback(async (pageItems: ArkmeTimelineItem[], signal: AbortSignal) => {
+  const prepareTimelineReactions = useCallback(async (
+    pageItems: ArkmeTimelineItem[],
+    signal: AbortSignal,
+    options?: { interactive?: boolean },
+  ) => {
     if (!authenticatedAccountKey || !source) return
     await reactionPreview.prepare(authenticatedAccountKey, pageItems.filter(item => !!item.messageActionRef).map(item => ({
       id: `${conversationKey}:${arkmeTimelineOccurrenceKey(item)}`, sourceRef: source.sourceRef, sourceKey: source.sourceKey, itemUid: item.itemUid,
       messageActionRef: item.messageActionRef!, source: source.displayName, text: item.textContent ?? '',
-    })), signal)
+    })), signal, false, options)
   }, [authenticatedAccountKey, conversationKey, source])
 
   const pendingHistoryTiming = useRef<{ sample: HistoryPageTiming; window: typeof rawUnifiedWindow; rows: Set<string> } | undefined>(undefined)
@@ -4110,6 +4128,10 @@ export function ArkmeSurface({
       if (intent === 'return-to-latest') {
         conversationTargetAbortRef.current?.abort()
         conversationTargetAbortRef.current = undefined
+        targetReactionAbortRef.current?.abort()
+        targetReactionAbortRef.current = undefined
+        reactionLayoutCorrectionRef.current?.()
+        reactionLayoutCorrectionRef.current = undefined
         pendingConversationTargetLocateRef.current = undefined
         const target = arkmeUi.getSnapshot().conversationTarget
         if (target !== undefined) arkmeUi.consumeConversationTarget(target.revision)
@@ -5168,6 +5190,10 @@ export function ArkmeSurface({
         timelineRequestsRef.current.clear()
         conversationTargetAbortRef.current?.abort()
         conversationTargetAbortRef.current = undefined
+        targetReactionAbortRef.current?.abort()
+        targetReactionAbortRef.current = undefined
+        reactionLayoutCorrectionRef.current?.()
+        reactionLayoutCorrectionRef.current = undefined
         conversationTargetPagingRef.current = {
           revision: 0,
           generation: reloadGeneration,
@@ -5377,6 +5403,10 @@ export function ArkmeSurface({
       }
       conversationTargetAbortRef.current?.abort()
       conversationTargetAbortRef.current = undefined
+      targetReactionAbortRef.current?.abort()
+      targetReactionAbortRef.current = undefined
+      reactionLayoutCorrectionRef.current?.()
+      reactionLayoutCorrectionRef.current = undefined
       conversationTargetPagingRef.current = {
         revision: target.revision,
         generation: timelineGenerationRef.current,
@@ -5409,7 +5439,6 @@ export function ArkmeSurface({
       if (pendingConversationTargetLocateRef.current?.revision === target.revision) return
       let animationFrame = 0
       let remainingRenderAttempts = 3
-      let cancelReactionLayout: (() => void) | undefined
       const reactionLocateController = new AbortController()
       const locateRenderedTarget = () => {
         const body = bodyRef.current
@@ -5457,17 +5486,27 @@ export function ArkmeSurface({
             finish()
           } else scrollConversationTo(body, top, finish)
         }
+        // Scroll and highlight immediately; hydrate only the target message's reactions
+        // at interactive priority and perform a bounded one-shot layout correction if needed.
+        locate()
         if (target.transientHighlight) {
-          const settle = () => { if (!reactionLocateController.signal.aborted) cancelReactionLayout = afterReactionLayout(row, locate) }
           const item = findConversationRecord(items, target, item => item)
           if (item && row.querySelector('[data-arkme-reaction-ready="false"]')) {
-            void prepareTimelineReactions([item], reactionLocateController.signal).then(settle, settle)
-          } else settle()
+            targetReactionAbortRef.current?.abort()
+            const reactionController = new AbortController()
+            targetReactionAbortRef.current = reactionController
+            void prepareTimelineReactions([item], reactionController.signal, { interactive: true }).catch(() => undefined)
+            const calendarLocate = ownsCalendarNavigation(target.revision)
+            reactionLayoutCorrectionRef.current?.()
+            reactionLayoutCorrectionRef.current = watchReactionLayoutCorrection(body, row, () => {
+              if (bodyRef.current !== body) return
+              body.scrollTo({ top: arkmeConversationTargetScrollTop(body, row, calendarLocate || target.firstUnread ? 'start' : 'center'), behavior: 'auto' })
+            })
+          }
         }
-        else locate()
       }
       locateRenderedTarget()
-      return () => { reactionLocateController.abort(); cancelReactionLayout?.(); if (animationFrame !== 0) cancelAnimationFrame(animationFrame) }
+      return () => { reactionLocateController.abort(); if (animationFrame !== 0) cancelAnimationFrame(animationFrame) }
     }
     if (arkmeChatTimelineDelta.getSnapshotForSource(conversationKey).syncReset?.access === 'restricted') return
     if ((source.kind === 'private_chat' || source.kind === 'group_chat')
@@ -5484,6 +5523,10 @@ export function ArkmeSurface({
       const controller = new AbortController()
       conversationTargetAbortRef.current?.abort()
       conversationTargetAbortRef.current = controller
+      targetReactionAbortRef.current?.abort()
+      targetReactionAbortRef.current = undefined
+      reactionLayoutCorrectionRef.current?.()
+      reactionLayoutCorrectionRef.current = undefined
       const finishScheduledRead = timelineRefreshScheduler.begin(false)
       const fallbackThrough = target.unreadLocate?.through ?? getConversationReadSource()?.readSequence
       const remainingBudgetMs = target.firstUnread
@@ -5541,8 +5584,7 @@ export function ArkmeSurface({
           afterLimit: 20,
           deferBotProfiles: true,
         }, signal)
-      }, { signal }), aroundSignal).then(async page => {
-        if (target.transientHighlight) await prepareTimelineReactions(page.items, aroundSignal)
+      }, { signal }), aroundSignal).then(page => {
         if (controller.signal.aborted || generation !== timelineGenerationRef.current
           || windowRevision !== timelineWindowRevisionRef.current
           || cacheAccountKeyRef.current !== authenticatedAccountKey
@@ -5586,6 +5628,13 @@ export function ArkmeSurface({
               && (!source || recordMutations.project(locatedRecord, source, selfSources) !== undefined))
           : locatedRecord !== undefined
         if (!locatedTarget) throw new Error(target.systemRef ? '该系统通知已不可用，请刷新后重试' : target.contextRef ? '该线下交流已不可用，请刷新后重试' : '未找到要定位的快记')
+        // Commit messages immediately; only elevate the single anchor target's reaction read.
+        if (target.transientHighlight && locatedRecord?.messageActionRef) {
+          targetReactionAbortRef.current?.abort()
+          const reactionController = new AbortController()
+          targetReactionAbortRef.current = reactionController
+          void prepareTimelineReactions([locatedRecord], reactionController.signal, { interactive: true }).catch(() => undefined)
+        }
         timelineRequestsRef.current.get('initial')?.controller.abort()
         timelineRequestsRef.current.delete('initial')
         timelineWindowRevisionRef.current += 1
@@ -5782,6 +5831,10 @@ export function ArkmeSurface({
     timelineRequestsRef.current.clear()
     conversationTargetAbortRef.current?.abort()
     conversationTargetAbortRef.current = undefined
+    targetReactionAbortRef.current?.abort()
+    targetReactionAbortRef.current = undefined
+    reactionLayoutCorrectionRef.current?.()
+    reactionLayoutCorrectionRef.current = undefined
     conversationTargetPagingRef.current = {
       revision: 0,
       generation: timelineGenerationRef.current,
@@ -9036,6 +9089,13 @@ export function ArkmeSurface({
     conversationTargetLocatedRevisionRef.current = pending.revision
     const calendarFinished = finishCalendarNavigation(pending.revision)
     if (!pending.firstUnread) highlightLocatedMessage(body, row, highlightUid, pending.transientHighlight === true, calendarFinished || pending.transientHighlight === true)
+    if (pending.transientHighlight === true) {
+      reactionLayoutCorrectionRef.current?.()
+      reactionLayoutCorrectionRef.current = watchReactionLayoutCorrection(body, row, () => {
+        if (bodyRef.current !== body) return
+        body.scrollTo({ top: arkmeConversationTargetScrollTop(body, row, calendarLocate ? 'start' : 'center'), behavior: 'auto' })
+      })
+    }
     if (arkmeUi.getSnapshot().conversationTarget?.openDetail === true) openLocatedDetail(pending, pending.revision)
     arkmeUi.consumeConversationTarget(pending.revision)
   }, [displayRows, timelineStateKey, timelineView.commitRevision, hideSyncWindow, visibleUnreadLocateKey, clearUnreadFallbackGuard, activateUnreadFallbackGuard, getConversationReadSource, loadTimeline, finishCalendarNavigation, ownsCalendarNavigation, openLocatedDetail])

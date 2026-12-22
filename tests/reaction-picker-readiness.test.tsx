@@ -87,3 +87,44 @@ it.each(['success', 'failure'] as const)('shows pending emoji submission before 
     expect(view!.root.findByProps({ 'aria-label': arkmeDefaultEmojis[0]!.label }).props.disabled).toBe(false)
   }
 })
+
+it('dispatches interactive prepared target ahead of background targets in its own readPriority batch', async () => {
+  const calls: Array<{ ids: string[]; readPriority?: string }> = []
+  const store = new ReactionPreviewStore(async input => {
+    if (input.action === 'query') {
+      calls.push({
+        ids: input.targets.map(target => target.id),
+        ...(input.readPriority ? { readPriority: input.readPriority } : {}),
+      })
+      return {
+        items: input.targets.map(target => ({
+          target_id: target.id,
+          mine: { revision: 1, selections: [] },
+          groups: [],
+          has_more: false,
+          actors_visible: true,
+          private: false,
+        })),
+      }
+    }
+    return { ok: true }
+  })
+  scopes.push(store)
+  store.setScope('test:1')
+  const bg1 = { id: 'bg-1', source: '测试', text: '1', sourceRef: 's', messageActionRef: 'm1' }
+  const bg2 = { id: 'bg-2', source: '测试', text: '2', sourceRef: 's', messageActionRef: 'm2' }
+  const anchor = { id: 'anchor', source: '测试', text: '3', sourceRef: 's', messageActionRef: 'm3' }
+  const releaseBg1 = store.watch('test:1', bg1, false)
+  const releaseBg2 = store.watch('test:1', bg2, false)
+  try {
+    const controller = new AbortController()
+    await store.prepare('test:1', [anchor], controller.signal, false, { interactive: true })
+    expect(calls).toEqual([
+      { ids: ['anchor'], readPriority: 'interactive' },
+      { ids: ['bg-1', 'bg-2'] },
+    ])
+  } finally {
+    releaseBg1()
+    releaseBg2()
+  }
+})

@@ -1,11 +1,12 @@
-# 跨端功能契约与避坑索引 v77
+# 跨端功能契约与避坑索引 v78
 
-> 最新编辑时间：2026-12-22 17:56 (UTC+08:00)
+> 最新编辑时间：2026-12-22 18:01 (UTC+08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| **桌面端会话列表表态角标防误触、就地分批已读与极速跳转** | 🟠 专项单测、产物构建、Chromium 10/10 E2E 与全量测试验证中，准备提 PR 合入 `dev`（`codex/c20261222-reaction-notice-ux-perf`） | v1 | [reaction-notice-ux-and-fast-jump.md](./reaction-notice-ux-and-fast-jump.md) | `src/client/ArkmeReactionNotification.tsx`, `src/client/reaction-notifications.ts`, `src/client/ArkmeVirtualWorkspace.tsx`, `src/client/reaction-preview-store.ts`, `src/client/reaction-locate-layout.ts`, `src/client/ArkmeSidebar.tsx` | 2026-12-22 18:01 |
 | **群聊入群时间线（`member_join`）昵称防「群成员」退化、有界后台 cache fill 与名录回退** | 🟠 77/77 专项单测 + typecheck + build 全绿（`codex/c20261222-member-join-display-name`，待合入 `dev`） | v1 | [member-join-display-name.md](./member-join-display-name.md) | `src/services/chat-service.ts`, `src/client/ArkmeSidebar.tsx` | 2026-12-22 17:56 |
 | **桌面端记忆快照渐进背景音上传中/失败态展示与精准静默刷新** | 🔵 薄切片减法收口与 L2 审查中（`feat/c20261218-bg-sound-status`） | v1 | [background-sound-progressive-status.md](./background-sound-progressive-status.md) | `src/services/chat-service.ts`, `src/services/media-service.ts`, `src/client/message-snapshot-live-refresh.ts`, `src/client/ArkmeMessageSnapshotDialog.tsx`, `src/client/chat-directory-store.ts`, `src/client/ArkmeSidebar.tsx` | 2026-12-21 |
 | **吊坠录音回放自动增益（自然均衡档：85Hz HPF + 底噪追踪人声 AGC + -2 dBFS 软限幅，仅 `pendant`/`legacy_hardware` 生效）** | 🧪 开发验证与跨模型评审中（`feat/pendant-playback-loudness-20261217`） | v1 | [pendant-playback-loudness.md](./pendant-playback-loudness.md) | `src/recording-origin-shared.ts`, `src/services/{media-service,recording-service,recording-strategy-service}.ts`, `src/client/recordings/{pendant-playback-dsp,pendant-playback-enhancer,useRecordingPlayback,useRecordingStrategyPlayback}.ts`, `src/client/offline-context/OfflineContextConnected.tsx` | 2026-12-17 12:38 |
