@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/desktop-directory-sync-resilience.md (跨端对齐必读：桌面端目录同步恢复与负面反馈剥离边界)
 import { ArkmeRequestCoordinator } from '../request-coordinator.js'
 
 const key = Symbol.for('arkme.browser-loopback-admission.v1')
@@ -14,6 +15,20 @@ const criticalOperations = new Set([
   'team.app.send.retry-task',
   'team.app.send.tasks',
 ])
+/** Local SQLite / in-memory Host operations that never perform remote I/O. */
+const localFastOperations = new Set([
+  'directory.preferences.read',
+  'directory.preferences.set',
+  'directory.preferences.migrate',
+  'conversation.viewport.read',
+  'conversation.viewport.write',
+  'provider.instance',
+  'emoji.recent.list',
+  'emoji.recent.record',
+  'recordings.cache.read',
+  'recordings.cache.calendar',
+  'recordings.cache.surface-state',
+])
 function limit(concurrency: number) {
   return { maxConcurrent: concurrency, maxQueued: 256, ratePerSecond: Number.MAX_SAFE_INTEGER, burst: Number.MAX_SAFE_INTEGER }
 }
@@ -22,7 +37,7 @@ function pool() {
     laneLimits: { write: limit(2), image: limit(4) }, defaultServiceLimit: limit(5) })
 }
 
-/** Keep four ordinary slots, reserve one for delivery, and leave one for Harness SSE. */
+/** Keep four ordinary slots, reserve one for delivery/local-fast ops, and leave one for Harness SSE. */
 export async function runArkmeBrowserRequest<T>(operation: string, signal: AbortSignal | undefined, work: (signal?: AbortSignal) => Promise<T>): Promise<T> {
   if (typeof window === 'undefined' || !['http:', 'https:'].includes(window.location?.protocol ?? '')) return await work(signal)
   let owner: Window = window
@@ -32,7 +47,7 @@ export async function runArkmeBrowserRequest<T>(operation: string, signal: Abort
   const shared = owner as unknown as { [key: symbol]: ArkmeRequestCoordinator | undefined }
   const selected = shared[key] ??= pool()
   // Local priority lanes only: no request key, caching, replay or upstream pacing.
-  const lane = criticalOperations.has(operation) || operation.startsWith('auth.') ? 'write' : 'image'
+  const lane = criticalOperations.has(operation) || localFastOperations.has(operation) || operation.startsWith('auth.') ? 'write' : 'image'
   return await selected.run({ scope: 'loopback', service: 'other', lane,
     ...(signal ? { signal } : {}), operation: async requestSignal => await work(requestSignal) })
 }
