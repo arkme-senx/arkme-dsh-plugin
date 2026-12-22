@@ -2962,4 +2962,17 @@ PC 手动上传|PC Manual Upload
 今日活跃|Alerts on
 可收通知|Alerts on
 今日活跃 · 可收通知|Active today · Alerts on
+标为已读|Mark as read
+将{actor}的表态标为已读|Mark reaction from {actor} as read
+已读当前 {count} 条|Mark {count} loaded as read
+清空所有会话表态（共 {count} 条）|Clear all chat reactions ({count})
+清空已加载的全部表态（{count} 条）|Clear all loaded reactions ({count})
+确认清空 {sources} 个会话的 {count} 条表态？|Clear {count} reactions across {sources} chats?
+确认清空|Clear all
+已清空 {count} 条表态提醒|Cleared {count} reaction reminders
+已将当前会话表态标为已读|Marked reactions in this chat as read
+表态全部已读（{count}）|Mark all reactions as read ({count})
+表态标为已读（当前 {count} 条）|Mark {count} loaded reactions as read
+表态标记已读失败，请重试|Failed to mark reactions as read. Please try again.
+已读 {done} 条，另有 {failed} 条标记失败，请重试|Marked {done} as read; {failed} failed. Please try again.
 `.trim().split('\n').map(line => { const index = line.indexOf('|'); return [line.slice(0, index), line.slice(index + 1)] }))

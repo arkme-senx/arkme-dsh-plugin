@@ -699,6 +699,33 @@ describe('conversation send directory projection', () => {
     } finally { pending.resolve(); prepare.mockRestore() }
   })
 
+  it.each([target, group])('renders reaction-jump $kind window immediately and elevates only the anchor target to interactive reaction read', async selected => {
+    activeSource = selected
+    arkmeUi.selectSource(selected)
+    const neighbor = { itemUid: 'neighbor-body', messageActionRef: 'neighbor-ref', recordOwnerUserId: 7,
+      sequence: 11, senderName: '同事A', isMe: false, sendAtMillis: 11, textContent: '邻近消息', status: 1 }
+    const anchor = { itemUid: 'reaction-anchor-body', messageActionRef: 'anchor-ref', recordOwnerUserId: 7,
+      sequence: 12, senderName: '同事B', isMe: false, sendAtMillis: 12, textContent: '被表态的原消息', status: 1 }
+    const pending = deferred<void>()
+    const prepare = vi.spyOn(reactionPreview, 'prepare').mockReturnValue(pending.promise)
+    const base = mocks.callArkme.getMockImplementation()!
+    mocks.callArkme.mockImplementation((operation, params, signal) => operation === 'source.timeline-around'
+      ? Promise.resolve({ ...unifiedFixture(selected, [neighbor, anchor]), anchorItemUid: anchor.itemUid,
+        anchorIndex: 1, anchorSequence: 12, olderHasMore: false, newerHasMore: false })
+      : base(operation, params, signal))
+    try {
+      await act(async () => { renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />) })
+      await act(async () => { arkmeUi.showConversationTarget(selected, anchor.itemUid, 12, 7, undefined, true) })
+      // Message must be rendered immediately even while reaction preparation is still pending.
+      expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': anchor.itemUid })).toHaveLength(1)
+      expect(prepare).toHaveBeenCalledTimes(1)
+      const [, preparedTargets, , force, options] = prepare.mock.calls[0]!
+      expect(preparedTargets.map(item => item.itemUid)).toEqual([anchor.itemUid])
+      expect(force).toBe(false)
+      expect(options).toEqual({ interactive: true })
+    } finally { pending.resolve(); prepare.mockRestore() }
+  })
+
   it.each([target, group])('renders $kind text before a pending reaction read and fills reactions later', async selected => {
     vi.useFakeTimers()
     reactionPreview.setScope(undefined)

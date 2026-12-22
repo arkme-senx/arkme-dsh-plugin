@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest'
-import { cancelConversationFollow, followConversationBottom, isConversationFollowing, scrollConversationTo } from '../src/client/conversation-bottom-follow.js'
+import { cancelConversationFollow, followConversationBottom, isConversationFollowing, retargetConversationScroll, scrollConversationTo } from '../src/client/conversation-bottom-follow.js'
 import { arkmeConversationViewport } from '../src/client/conversation-viewport.js'
 import { observeConversationResize } from '../src/client/conversation-resize-anchor.js'
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
@@ -294,4 +294,31 @@ it.each(['same', 'reduced', 'hidden', 'cancelled'] as const)('finishes and clean
   expect(finished).toHaveBeenCalledOnce()
   cancelConversationFollow(f.body)
   expect(finished).toHaveBeenCalledOnce()
+})
+
+it('retargets an active scrollConversationTo animation while preserving its finished callback', () => {
+  const f = fixture(), finished = vi.fn()
+  f.body.scrollTop = 0
+  scrollConversationTo(f.body, 200, finished)
+  f.frame()
+  expect(finished).not.toHaveBeenCalled()
+  // Simulated async reaction hydration shifts the anchor row down before the initial scroll finishes.
+  expect(retargetConversationScroll(f.body, 260)).toBe(true)
+  expect(finished).not.toHaveBeenCalled()
+  let frameCount = 0
+  while (f.frames.size && frameCount < 60) { f.frame(); frameCount++ }
+  expect(f.body.scrollTop).toBe(260)
+  expect(finished).toHaveBeenCalledOnce()
+  // Once finished, retargeting is a no-op returning false.
+  expect(retargetConversationScroll(f.body, 300)).toBe(false)
+})
+
+it('does not retarget an active bottom-follow animation', () => {
+  const f = fixture()
+  f.grow()
+  followConversationBottom(f.body, false, 'animated')
+  expect(isConversationFollowing(f.body)).toBe(true)
+  expect(retargetConversationScroll(f.body, 120)).toBe(false)
+  expect(isConversationFollowing(f.body)).toBe(true)
+  cancelConversationFollow(f.body)
 })

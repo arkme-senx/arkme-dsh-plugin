@@ -1133,6 +1133,17 @@ export function ArkmeNavigation({
     ? `${auth.environment}:${String(auth.userId)}`
     : undefined
   const { feedback: directoryActionFeedback, notify: setDirectoryActionFeedback } = useConversationActionFeedback(currentAccountKey, active)
+  const contextMenuReactions = useCallback(async (items: readonly import('../reaction-contract.js').ReactionNotification[]) => {
+    if (currentAccountKey === undefined || items.length === 0) return
+    const result = await reactionNotifications.seen(currentAccountKey, items)
+    if (result.failed > 0) {
+      setDirectoryActionFeedback(result.acknowledged > 0
+        ? tr('已读 {done} 条，另有 {failed} 条标记失败，请重试', { done: result.acknowledged, failed: result.failed })
+        : result.error || tr('表态标记已读失败，请重试'))
+      return
+    }
+    if (result.acknowledged > 0) setDirectoryActionFeedback(tr('已将当前会话表态标为已读'))
+  }, [currentAccountKey, setDirectoryActionFeedback])
   const codexEntryVisible = useCodexEntryAvailability(currentAccountKey,authenticated ? auth.userId : undefined,
     active && showHarnessEntry && !lockedDirectory)
   const harnessActivity = useHarnessActivity(currentAccountKey)
@@ -1314,6 +1325,11 @@ export function ArkmeNavigation({
   useEffect(() => {
     if (directoryContextTarget !== undefined && directoryContextMenu === undefined) setDirectoryContextMenu(undefined)
   }, [directoryContextMenu, directoryContextTarget])
+  const [, setContextMenuReactionVersion] = useState(0)
+  useEffect(() => {
+    if (directoryContextMenu?.kind !== 'source') return
+    return reactionNotifications.subscribe(() => setContextMenuReactionVersion(value => value + 1))
+  }, [directoryContextMenu?.kind])
   const effectiveSelfSource = sendToSelfSource ?? chatDirectory.projection?.sendToSelf
   const sendToSelfPresentation = arkmeSendToSelfDirectoryPresentation(effectiveSelfSource)
   const selfDraft = useSelfConversationDraftPreview(effectiveSelfSource)
@@ -2580,25 +2596,44 @@ export function ArkmeNavigation({
         setChatPreview(undefined)
       }}
     />}
-    {active && directoryContextMenu !== undefined && <ArkmeActionMenu
-      label={tr("{v0}的会话操作", { v0: directoryContextMenuName ?? '会话' })}
-      point={{ x: directoryContextMenu.x, y: directoryContextMenu.y }}
-      onClose={() => setDirectoryContextMenu(undefined)}
-      actions={[
-        directoryContextMenu.kind === 'source' && arkmeCanPreviewChat(directoryContextMenu.source) && {
-          id: 'preview', label: '预览', disabled: directoryMutation !== undefined, onSelect: () => {
-            if (currentAccountKey === undefined || directoryContextMenu.kind !== 'source' || !arkmeCanPreviewChat(directoryContextMenu.source)) return
-            setChatPreview({ accountKey: currentAccountKey, sourceKey: arkmeSourceIdentityKey(directoryContextMenu.source) })
-            setDirectoryContextMenu(undefined)
+    {active && directoryContextMenu !== undefined && (() => {
+      const unreadReactions = directoryContextMenu.kind === 'source'
+        ? reactionNotifications.forSource(currentAccountKey, directoryContextMenu.source.sourceKey).filter(item => item.unread !== false && item.selections.length > 0)
+        : []
+      const reactionsHasMore = typeof reactionNotifications.hasMoreForScope === 'function'
+        ? reactionNotifications.hasMoreForScope(currentAccountKey)
+        : Boolean(reactionNotifications.hasMore)
+      return <ArkmeActionMenu
+        label={tr("{v0}的会话操作", { v0: directoryContextMenuName ?? '会话' })}
+        point={{ x: directoryContextMenu.x, y: directoryContextMenu.y }}
+        onClose={() => setDirectoryContextMenu(undefined)}
+        actions={[
+          directoryContextMenu.kind === 'source' && arkmeCanPreviewChat(directoryContextMenu.source) && {
+            id: 'preview', label: '预览', disabled: directoryMutation !== undefined, onSelect: () => {
+              if (currentAccountKey === undefined || directoryContextMenu.kind !== 'source' || !arkmeCanPreviewChat(directoryContextMenu.source)) return
+              setChatPreview({ accountKey: currentAccountKey, sourceKey: arkmeSourceIdentityKey(directoryContextMenu.source) })
+              setDirectoryContextMenu(undefined)
+            },
           },
-        },
-        { id: 'pin', label: directoryContextMenuPinned ? '取消置顶' : '置顶对话', disabled: directoryMutation !== undefined,
-          onSelect: () => { void updateConversationDirectoryPin(directoryContextMenu, !directoryContextMenuPinned) } },
-        { type: 'separator', id: 'remove-divider' },
-        { id: 'remove', label: '移除', danger: true, disabled: directoryMutation !== undefined,
-          onSelect: () => { void dismissConversationDirectoryEntry(directoryContextMenu) } },
-      ]}
-    />}
+          unreadReactions.length > 0 && {
+            id: 'clear-reactions',
+            label: reactionsHasMore
+              ? tr('表态标为已读（当前 {count} 条）', { count: unreadReactions.length })
+              : tr('表态全部已读（{count}）', { count: unreadReactions.length }),
+            disabled: directoryMutation !== undefined,
+            onSelect: () => {
+              setDirectoryContextMenu(undefined)
+              void contextMenuReactions(unreadReactions)
+            },
+          },
+          { id: 'pin', label: directoryContextMenuPinned ? '取消置顶' : '置顶对话', disabled: directoryMutation !== undefined,
+            onSelect: () => { void updateConversationDirectoryPin(directoryContextMenu, !directoryContextMenuPinned) } },
+          { type: 'separator', id: 'remove-divider' },
+          { id: 'remove', label: '移除', danger: true, disabled: directoryMutation !== undefined,
+            onSelect: () => { void dismissConversationDirectoryEntry(directoryContextMenu) } },
+        ]}
+      />
+    })()}
     {directoryActionFeedback}
   </section></TeamEntryRemovalContext.Provider></ConversationActionFeedbackContext.Provider>
 }
