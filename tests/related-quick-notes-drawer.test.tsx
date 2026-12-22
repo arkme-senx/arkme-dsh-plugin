@@ -421,7 +421,7 @@ describe('normal timeline related quick note drawer', () => {
     act(() => view.unmount())
   })
 
-  it.each(['send_to_self', 'default_category', 'topic'] as const)('uses the current account avatar in %s while retaining the recorded nickname', async sourceKind => {
+  it.each(['send_to_self', 'default_category', 'topic'] as const)('preserves historical avatar snapshot in %s while falling back to current account avatar when snapshot is missing', async sourceKind => {
     mocks.callArkme.mockImplementation(async (operation: string) => operation === 'source.message-extension.context'
       ? { parentRecordUid: 'record-source', extensionCount: 0, extensions: [] }
       : { total: 0, items: [], recallMode: 'embedding', retryable: false, retryAfterMillis: 1500 })
@@ -446,20 +446,26 @@ describe('normal timeline related quick note drawer', () => {
     header = view.root.findByProps({ 'data-arkme-detail-author': true })
     expect(JSON.stringify(view.toJSON())).toContain('当时的昵称')
     expect(JSON.stringify(view.toJSON())).not.toContain('当前资料')
-    expect(header.findByType(ArkmeUserAvatar).props.avatarRef).toBe('current-avatar-ref')
+    expect(header.findByType(ArkmeUserAvatar).props.avatarRef).toBe('old-avatar-ref')
     act(() => view.unmount())
   })
 
-  it('updates a self detail without snapshot flags when the current profile arrives', async () => {
+  it('keeps an existing historical avatar ref and only fills from current profile when snapshot is missing', async () => {
     mocks.callArkme.mockImplementation(async (operation: string) => operation === 'source.message-extension.context'
       ? { parentRecordUid: 'record-source', extensionCount: 0, extensions: [] } : { total: 0, items: [], recallMode: 'embedding', retryable: false, retryAfterMillis: 1500 })
-    const props = { item: { ...timelineItem, isMe: true, avatarRef: 'other-device-avatar' },
+    const withSnapshotProps = { item: { ...timelineItem, isMe: true, avatarRef: 'other-device-avatar' },
       sourceRef: 'source-a', sourceKind: 'send_to_self' as const, showOriginal: false, onClose: () => {}, onToggleOriginal: () => {} }
     let view!: ReactTestRenderer
-    await act(async () => { view = create(<ArkmeTimelineDetailDrawer {...props} />) })
+    await act(async () => { view = create(<ArkmeTimelineDetailDrawer {...withSnapshotProps} />) })
     const currentSelfProfile = { userId: 42, displayName: '当前账号', nickname: '当前账号', avatarRef: 'current-account-avatar',
       arkmeId: 'sample', accountType: 1, createdAt: 1, bindings: { apple: false, wechat: false, google: false }, contact: {} }
-    await act(async () => view.update(<ArkmeTimelineDetailDrawer {...props} currentSelfProfile={currentSelfProfile} />))
+    await act(async () => view.update(<ArkmeTimelineDetailDrawer {...withSnapshotProps} currentSelfProfile={currentSelfProfile} />))
+    expect(view.root.findByProps({ 'data-arkme-detail-author': true }).findByType(ArkmeUserAvatar).props.avatarRef).toBe('other-device-avatar')
+    await act(async () => view.update(<ArkmeTimelineDetailDrawer
+      {...withSnapshotProps}
+      item={{ ...timelineItem, isMe: true }}
+      currentSelfProfile={currentSelfProfile}
+    />))
     expect(view.root.findByProps({ 'data-arkme-detail-author': true }).findByType(ArkmeUserAvatar).props.avatarRef).toBe('current-account-avatar')
     act(() => view.unmount())
   })
@@ -532,7 +538,7 @@ describe('normal timeline related quick note drawer', () => {
       const serialized = JSON.stringify(view.toJSON())
       expect(serialized).toContain(historical ? '当时的昵称' : '现在的昵称')
       expect(serialized).not.toContain('当前资料')
-      expect(row.findByType(ArkmeUserAvatar).props.avatarRef).toBe('current-avatar-ref')
+      expect(row.findByType(ArkmeUserAvatar).props.avatarRef).toBe(historical ? 'old-avatar-ref' : 'current-avatar-ref')
       act(() => view.unmount())
     }
   })
@@ -1021,7 +1027,7 @@ describe('normal timeline related quick note drawer', () => {
     expect(rows.map(row => row.props['data-arkme-note-extension-item'])).toEqual(['extension-newer', 'extension-older'])
   })
 
-  it('renders a group reply with the current group member name and avatar, not the stored snapshot', async () => {
+  it('renders a group reply with the current group member name while preserving the historical sender avatar snapshot', async () => {
     mocks.callArkme.mockImplementation(async (operation: string) => operation === 'source.message-extension.context'
       ? { parentRecordUid: 'record-source', extensionCount: 1, extensions: [{
         recordUid: 'group-reply', parentRecordUid: 'record-source', level: 2, sourceKind: 'record_extension',
@@ -1041,7 +1047,7 @@ describe('normal timeline related quick note drawer', () => {
     const row = view.root.findByProps({ 'data-arkme-note-extension-item': 'group-reply' })
     expect(row.findAll(node => node.children.includes('群内昵称'))).not.toHaveLength(0)
     expect(row.findAll(node => node.children.includes('旧昵称'))).toHaveLength(0)
-    expect(row.findByType(ArkmeUserAvatar).props.avatarRef).toBe('group-current-avatar')
+    expect(row.findByType(ArkmeUserAvatar).props.avatarRef).toBe('old-avatar')
     act(() => view.unmount())
   })
 
