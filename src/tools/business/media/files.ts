@@ -45,15 +45,17 @@ function safeFileSendTask(task: ArkmeFileSendTask) {
   return {
     ...safe,
     content,
-    files: files.map(entry => {
-      const { inlinePhotoPreview: _preview, ...rest } = entry
-      return {
-        ...safeToolLocalFile(entry),
-        progress: rest.progress,
-        ...(rest.asset === undefined ? {} : { asset: rest.asset }),
-        ...(rest.attachmentUid === undefined ? {} : { attachmentUid: rest.attachmentUid }),
-      }
-    }),
+    ...(Array.isArray(files) ? {
+      files: files.map(entry => {
+        const { inlinePhotoPreview: _preview, ...rest } = entry
+        return {
+          ...safeToolLocalFile(entry),
+          progress: rest.progress,
+          ...(rest.asset === undefined ? {} : { asset: rest.asset }),
+          ...(rest.attachmentUid === undefined ? {} : { attachmentUid: rest.attachmentUid }),
+        }
+      }),
+    } : {}),
   }
 }
 

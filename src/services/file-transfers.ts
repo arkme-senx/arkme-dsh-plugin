@@ -222,6 +222,11 @@ export class FileTransfers {
   private closed = false
   private readonly scheduled = new Map<string, Promise<void>>()
   private readonly retryAfterReceipt = new WeakSet<StoredSendTask>()
+  private readonly pendingTaskTransactions = new WeakMap<StoredSendTask, {
+    replaceTarget: StoredSendTask
+    project: (current: StoredSendTask) => StoredSendTask
+    applyCommitted: () => void
+  }>()
   private readonly reconciling = new Map<string, Promise<ArkmeFileSendTask>>()
 
   constructor(
@@ -536,34 +541,45 @@ export class FileTransfers {
     return this.writeState(userId, 'text-sends.json', () => ({ version: 1, tasks: state.textTasks }))
   }
   private saveTask(userId: number, state: FileState, task: StoredSendTask): Promise<void> {
+    const transaction = this.pendingTaskTransactions.get(task)
+    if (transaction !== undefined) {
+      this.pendingTaskTransactions.delete(task)
+      const key = taskListKey(transaction.replaceTarget)
+      if (key === 'textTasks') {
+        return this.writeState(
+          userId,
+          'text-sends.json',
+          () => ({ version: 1, tasks: state.textTasks.map(item => (item === transaction.replaceTarget ? transaction.project(item) : item)) }),
+          { onCommitted: transaction.applyCommitted },
+        )
+      }
+      return this.writeState(
+        userId,
+        'state.json',
+        () => {
+          const { textTasks: _text, ...file } = state
+          return { ...file, tasks: file.tasks.map(item => (item === transaction.replaceTarget ? transaction.project(item) : item)) }
+        },
+        { onCommitted: transaction.applyCommitted },
+      )
+    }
     task.revision = (task.revision ?? 0) + 1
     return taskListKey(task) === 'textTasks' ? this.saveText(userId, state) : this.save(userId, state)
   }
-  private commitTaskMutation(
+  private async commitTaskMutation(
     userId: number,
     state: FileState,
     task: StoredSendTask,
     project: (current: StoredSendTask) => StoredSendTask,
     applyCommitted: () => void,
   ): Promise<void> {
-    const key = taskListKey(task)
-    if (key === 'textTasks') {
-      return this.writeState(
-        userId,
-        'text-sends.json',
-        () => ({ version: 1, tasks: state.textTasks.map(item => (item === task ? project(item) : item)) }),
-        { onCommitted: applyCommitted },
-      )
+    const candidate = project(task)
+    this.pendingTaskTransactions.set(candidate, { replaceTarget: task, project, applyCommitted })
+    try {
+      await this.saveTask(userId, state, candidate)
+    } finally {
+      this.pendingTaskTransactions.delete(candidate)
     }
-    return this.writeState(
-      userId,
-      'state.json',
-      () => {
-        const { textTasks: _text, ...file } = state
-        return { ...file, tasks: file.tasks.map(item => (item === task ? project(item) : item)) }
-      },
-      { onCommitted: applyCommitted },
-    )
   }
   private writeState(
     userId: number,
