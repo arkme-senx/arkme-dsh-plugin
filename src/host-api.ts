@@ -2951,6 +2951,78 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       requestSignal,
       backgroundSoundExpectedUserIdParam(params),
     )
+    case 'wechat.query': {
+      const op = stringParam(params, 'op')
+      const cursor = params.cursor === undefined ? undefined : stringParam(params, 'cursor')
+      const limit = params.limit === undefined ? undefined : numberParam(params, 'limit', Number.NaN)
+      if (limit !== undefined && (!Number.isFinite(limit) || limit <= 0)) {
+        throw new ArkmePluginError('invalid-params', '分页条数参数无效', false, 400)
+      }
+      switch (op) {
+        case 'conversations': {
+          if (params.includeBound !== undefined && typeof params.includeBound !== 'boolean') {
+            throw new ArkmePluginError('invalid-params', 'includeBound 参数无效', false, 400)
+          }
+          return await service.wechatQuery({
+            op: 'conversations',
+            ...(limit === undefined ? {} : { limit }),
+            ...(cursor === undefined ? {} : { cursor }),
+            ...(params.includeBound === undefined ? {} : { includeBound: params.includeBound }),
+          }, requestSignal)
+        }
+        case 'messages': {
+          const messageType = params.messageType === undefined ? undefined : stringParam(params, 'messageType')
+          const callType = params.callType === undefined ? undefined : stringParam(params, 'callType')
+          const allowedMessageTypes = new Set(['all', 'image', 'voice', 'video', 'emoji', 'location', 'location_share', 'call', 'chat_record', 'reply'])
+          const allowedCallTypes = new Set(['all', 'audio', 'video'])
+          if (messageType !== undefined && !allowedMessageTypes.has(messageType)) {
+            throw new ArkmePluginError('invalid-params', '消息类型筛选参数无效', false, 400)
+          }
+          if (callType !== undefined && !allowedCallTypes.has(callType)) {
+            throw new ArkmePluginError('invalid-params', '通话类型筛选参数无效', false, 400)
+          }
+          return await service.wechatQuery({
+            op: 'messages',
+            conversationRef: stringParam(params, 'conversationRef'),
+            ...(limit === undefined ? {} : { limit }),
+            ...(cursor === undefined ? {} : { cursor }),
+            ...(messageType === undefined ? {} : { messageType: messageType as import('./types.js').ArkmeWechatMessageFilter }),
+            ...(callType === undefined ? {} : { callType: callType as import('./types.js').ArkmeWechatCallFilter }),
+          }, requestSignal)
+        }
+        case 'detail':
+          return await service.wechatQuery({
+            op: 'detail',
+            conversationRef: stringParam(params, 'conversationRef'),
+          }, requestSignal)
+        case 'groupMembers':
+          return await service.wechatQuery({
+            op: 'groupMembers',
+            conversationRef: stringParam(params, 'conversationRef'),
+            ...(limit === undefined ? {} : { limit }),
+            ...(cursor === undefined ? {} : { cursor }),
+          }, requestSignal)
+        case 'phones':
+          return await service.wechatQuery({
+            op: 'phones',
+            ...(limit === undefined ? {} : { limit }),
+            ...(cursor === undefined ? {} : { cursor }),
+          }, requestSignal)
+        case 'commonGroups':
+          return await service.wechatQuery({
+            op: 'commonGroups',
+            ...(limit === undefined ? {} : { limit }),
+            ...(cursor === undefined ? {} : { cursor }),
+          }, requestSignal)
+        case 'openBoundChat':
+          return await service.wechatQuery({
+            op: 'openBoundChat',
+            conversationRef: stringParam(params, 'conversationRef'),
+          }, requestSignal)
+        default:
+          throw new ArkmePluginError('invalid-params', '不支持的微信导入查询操作', false, 400)
+      }
+    }
     case 'user.arkme-id.check': return await service.checkArkmeIdAvailability(stringParam(params, 'arkmeId'))
     case 'user.arkme-id.set': return await service.setArkmeIdOnce(stringParam(params, 'arkmeId'))
     case 'image.read': {

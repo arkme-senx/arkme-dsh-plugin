@@ -951,7 +951,18 @@ export class ArkmeService {
     this.aiVideo = new AiVideoService(this.runtime)
     this.aiLetter = new AiLetterService(this.runtime)
     this.arrangement = new ArrangementService(this.runtime)
-    this.wechat = new WechatService(this.runtime)
+    this.wechat = new WechatService(
+      this.runtime,
+      () => this.media,
+      () => ({
+        resolveBoundChatSource: async (chatSessionUid, signal) => {
+          const trimmed = chatSessionUid.trim()
+          if (trimmed === '') return undefined
+          const resolved = await this.source.chatSourcesBySessionUids([trimmed], signal)
+          return resolved.get(trimmed)
+        },
+      }),
+    )
     this.profile = new ProfileService(this.runtime)
     this.selfRoleAvatars = new SelfRoleAvatarStore(join(config.fileStateDirectory ?? join(homedir(), '.arkme'), 'self-role-avatars'))
     this.teamApp = new TeamAppService(this.runtime, this.profile, {
@@ -4980,6 +4991,13 @@ recordingAnalysisV1: true,
     options: { limit?: number; cursor?: string; signal?: AbortSignal } = {},
   ): Promise<ArkmeWechatLocationPage> {
     return await this.wechat.listWechatLocations(options)
+  }
+
+  async wechatQuery(
+    input: import('./wechat-import-contract.js').ArkmeWechatQueryInput,
+    signal?: AbortSignal,
+  ): Promise<import('./wechat-import-contract.js').ArkmeWechatQueryResult> {
+    return await this.wechat.queryUi(input, signal)
   }
 
   /** Resolve and download one Provider-authorized Arkme image without exposing OSS credentials or signed URLs. */

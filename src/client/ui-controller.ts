@@ -10,6 +10,8 @@ import { arkmeSourceIdentityKey } from './source-identity.js'
 import { arkmeContactsTab } from './redesign/contacts/contacts-tab-store.js'
 import type { ArkmeExtensionShareAction } from './extension-share-deeplink.js'
 import type { CodexConversationTarget } from './redesign/contacts/codex-conversation-target.js'
+import type { ArkmeWechatImportTarget } from './ArkmeWechatImportSurface.js'
+import { wechatImportDirectoryStore } from './wechat-import-store.js'
 import type {
   UnifiedMarketCategory,
   UnifiedMarketHighlightTarget,
@@ -21,6 +23,21 @@ export function conversationTargetIdentity(item: { recordOwnerUserId?: RecordOwn
   return item.sequence && Number.isSafeInteger(item.sequence) && item.sequence > 0
     ? { recordOwnerUserId: item.recordOwnerUserId, sequence: item.sequence }
     : item.recordOwnerUserId
+}
+
+function sameWechatImportTarget(
+  left: ArkmeWechatImportTarget | undefined,
+  right: ArkmeWechatImportTarget | undefined,
+): boolean {
+  if (left === undefined || right === undefined) return left === right
+  if (left.kind !== right.kind) return false
+  if (left.kind === 'conversation' && right.kind === 'conversation') {
+    return left.conversation.conversationRef === right.conversation.conversationRef
+      && left.conversation.name === right.conversation.name
+      && left.conversation.isBound === right.conversation.isBound
+      && left.conversation.hasBoundChat === right.conversation.hasBoundChat
+  }
+  return true
 }
 
 function sameSelectedSource(left: ArkmeSourceItem | undefined, right: ArkmeSourceItem | undefined): boolean {
@@ -79,13 +96,15 @@ export interface ArkmeUiState {
   arkoSplitWorkroom?: ArkmeArkoSplitWorkroom
   arkoSwitcherPinned?: boolean
   arkoDirectoryOpen?: boolean
+  wechatImportDirectoryOpen?: boolean
+  wechatImportTarget?: ArkmeWechatImportTarget
   composerFocusRevision?: number
   authRevision: number
   chatRevision: number
   recordRevision: number
   topicDirectoryRevision: number
   mode: 'login' | 'source' | 'bot' | 'calls' | 'recordings' | 'recording-favorites' | 'arrangements' | 'recognized-speakers' | 'world' | 'search' | 'extensions' | 'notifications' | 'voiceprint' | 'contact-add' | 'arko' | 'arko-home'
-    | 'harness' | 'codex' | 'team' | 'explore' | 'statistics'
+    | 'harness' | 'codex' | 'team' | 'explore' | 'statistics' | 'wechat-import'
   statisticsMonth?: string
   calendarInitialDate?: string
   exploreModule?: ExploreModule
@@ -198,11 +217,11 @@ type ArkmeConversationDestination =
   | { kind: 'bot'; bot: ArkmeBotSummary }
 
 const CONVERSATION_TAB_MODES = new Set<ArkmeUiState['mode']>([
-  'arko-home', 'arko', 'harness', 'source', 'bot', 'team', 'notifications', 'codex',
+  'arko-home', 'arko', 'harness', 'source', 'bot', 'team', 'notifications', 'codex', 'wechat-import',
 ])
 
 const ESCAPABLE_TO_ARKO_HOME_MODES = new Set<ArkmeUiState['mode']>([
-  'source', 'bot', 'team', 'notifications', 'codex', 'harness', 'arko',
+  'source', 'bot', 'team', 'notifications', 'codex', 'harness', 'arko', 'wechat-import',
 ])
 
 function sameWorldTarget(left: ArkmeWorldViewTarget | undefined, right: ArkmeWorldViewTarget | undefined): boolean {
@@ -313,7 +332,10 @@ export class ArkmeUiController {
 
   authChanged(authenticated = false, resetSelection = false): void {
     this.leaveContacts()
-    if (!authenticated || resetSelection) this.closeLocation()
+    if (!authenticated || resetSelection) {
+      this.closeLocation()
+      wechatImportDirectoryStore.invalidate()
+    }
     if (authenticated) {
       if (resetSelection) {
         this.lastConversationDestination = undefined
@@ -321,11 +343,11 @@ export class ArkmeUiController {
         this.lastSelfSource = undefined
         this.lastTeamConversations.clear(); this.teamDirectoryScroll.clear()
       }
-      const { codexTarget: _codexTarget, selectedSource: _selectedSource, selectedBot: _selectedBot, conversationTarget: _conversationTarget, searchTarget: _searchTarget, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, webLoginDialogOpen: _dialogFromSelection, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, arkoSplitWorkroom: _arkoSplitWorkroom, arkoPrefillDraft: _arkoPrefillDraft, extensionMarketplaceIntent: _extensionMarketplaceIntent, miniAppLaunchRequest: _miniAppLaunchRequest, ...stateWithoutSelection } = this.state
+      const { codexTarget: _codexTarget, selectedSource: _selectedSource, selectedBot: _selectedBot, conversationTarget: _conversationTarget, searchTarget: _searchTarget, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, webLoginDialogOpen: _dialogFromSelection, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, arkoSplitWorkroom: _arkoSplitWorkroom, arkoPrefillDraft: _arkoPrefillDraft, extensionMarketplaceIntent: _extensionMarketplaceIntent, miniAppLaunchRequest: _miniAppLaunchRequest, wechatImportDirectoryOpen: _wechatDirFromSelection, wechatImportTarget: _wechatTargetFromSelection, ...stateWithoutSelection } = this.state
       const { calendarOpen: _activeCalendar, productMode: _activeProductMode, webLoginDialogOpen: _dialogFromCalendar, ...stateWithoutCalendar } = this.state
       const state = resetSelection ? stateWithoutSelection : stateWithoutCalendar
       const startsClientConversation = state.mode === 'login'
-      const resetToArkoHome = startsClientConversation || (resetSelection && (state.mode === 'team' || state.mode === 'bot'))
+      const resetToArkoHome = startsClientConversation || (resetSelection && (state.mode === 'team' || state.mode === 'bot' || state.mode === 'wechat-import'))
       if (startsClientConversation) this.lastConversationDestination = { kind: 'arko-home' }
       this.publish({
         ...state,
@@ -341,7 +363,7 @@ export class ArkmeUiController {
     this.lastCloudArko = undefined
     this.lastSelfSource = undefined
     this.lastTeamConversations.clear(); this.teamDirectoryScroll.clear()
-    const { codexTarget: _codexTarget, selectedSource: _selectedSource, selectedBot: _selectedBot, conversationTarget: _conversationTarget, searchTarget: _searchTarget, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, webLoginDialogOpen: _webLoginDialogOpen, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, arkoSplitWorkroom: _arkoSplitWorkroom, arkoSwitcherPinned: _arkoSwitcherPinned, arkoPrefillDraft: _arkoPrefillDraft, extensionMarketplaceIntent: _extensionMarketplaceIntent, miniAppLaunchRequest: _miniAppLaunchRequest, ...rest } = this.state
+    const { codexTarget: _codexTarget, selectedSource: _selectedSource, selectedBot: _selectedBot, conversationTarget: _conversationTarget, searchTarget: _searchTarget, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, webLoginDialogOpen: _webLoginDialogOpen, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, arkoSplitWorkroom: _arkoSplitWorkroom, arkoSwitcherPinned: _arkoSwitcherPinned, arkoPrefillDraft: _arkoPrefillDraft, extensionMarketplaceIntent: _extensionMarketplaceIntent, miniAppLaunchRequest: _miniAppLaunchRequest, wechatImportDirectoryOpen: _wechatDirLogout, wechatImportTarget: _wechatTargetLogout, ...rest } = this.state
     this.publish({
       ...rest,
       mode: 'login',
@@ -676,7 +698,7 @@ export class ArkmeUiController {
       this.lastTeamConversations.set(c.channel.jotmoId, c)
     } else if (intent.kind === 'inbox' && intent.side === 'team') folder = {}
     this.lastConversationDestination = { kind: 'team', intent }
-    const { selectedSource: _source, selectedBot: _bot, calendarOpen: _calendar, productMode: _productMode, teamDirectory: _folder, ...rest } = this.state
+    const { selectedSource: _source, selectedBot: _bot, calendarOpen: _calendar, productMode: _productMode, teamDirectory: _folder, wechatImportDirectoryOpen: _wechatDir, ...rest } = this.state
     this.publish({ ...rest, mode: 'team', teamIntent: intent, ...(folder ? {teamDirectory:folder} : {}) })
   }
 
@@ -948,7 +970,7 @@ export class ArkmeUiController {
 
   openArkoDirectory(): void {
     if (this.state.arkoDirectoryOpen === true) return
-    const { teamDirectory: _teamDir, ...rest } = this.state
+    const { teamDirectory: _teamDir, wechatImportDirectoryOpen: _wechatDir, ...rest } = this.state
     this.publish({ ...rest, arkoDirectoryOpen: true })
   }
 
@@ -956,6 +978,30 @@ export class ArkmeUiController {
     if (!this.state.arkoDirectoryOpen) return
     const { arkoDirectoryOpen: _arkoDir, ...rest } = this.state
     this.publish(rest)
+  }
+
+  openWechatImportDirectory(): void {
+    if (this.state.wechatImportDirectoryOpen === true) return
+    const { teamDirectory: _teamDir, arkoDirectoryOpen: _arkoDir, ...rest } = this.state
+    this.publish({ ...rest, wechatImportDirectoryOpen: true })
+  }
+
+  closeWechatImportDirectory(): void {
+    if (!this.state.wechatImportDirectoryOpen) return
+    const { wechatImportDirectoryOpen: _wechatDir, ...rest } = this.state
+    this.publish(rest)
+  }
+
+  showWechatImport(target: ArkmeWechatImportTarget): void {
+    this.leaveContacts()
+    const { selectedSource: _selectedSource, selectedBot: _selectedBot, conversationTarget: _conversationTarget,
+      calendarOpen: _calendarOpen, productMode: _productMode, teamDirectory: _teamDir, arkoDirectoryOpen: _arkoDir, ...rest } = this.state
+    this.publish({
+      ...rest,
+      mode: 'wechat-import',
+      wechatImportDirectoryOpen: true,
+      wechatImportTarget: target,
+    })
   }
 
   showHarness(): void {
@@ -1143,6 +1189,8 @@ export class ArkmeUiController {
       && next.arkoSplitWorkroom?.title === this.state.arkoSplitWorkroom?.title
       && next.arkoSwitcherPinned === this.state.arkoSwitcherPinned
       && next.arkoDirectoryOpen === this.state.arkoDirectoryOpen
+      && next.wechatImportDirectoryOpen === this.state.wechatImportDirectoryOpen
+      && sameWechatImportTarget(next.wechatImportTarget, this.state.wechatImportTarget)
       && next.statisticsMonth === this.state.statisticsMonth
       && next.calendarInitialDate === this.state.calendarInitialDate
       && next.exploreModule === this.state.exploreModule
