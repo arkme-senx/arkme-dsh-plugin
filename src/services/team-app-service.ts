@@ -1,4 +1,6 @@
+// PARITY_SPEC: docs/feature-parity/chat-world-update-card.md
 import { ConversationRecallOwner, recallUnavailableError } from './conversation-recall-service.js'
+import { TimelineTokenCodec } from './timeline-token.js'
 import { isBackendRouteUnavailable } from './service-error.js'
 // PARITY_SPEC: docs/feature-parity/team-group-owner.md (跨端对齐必读：团队管理员设置、外部团队邀请、团队群待处理邀请与能力判定)
 import {TeamMemberAddition} from './team-member-addition.js'
@@ -23,7 +25,7 @@ import { recordOwnerId, stringifyOwnerJson } from '../record-owner-id.js'
 import type { TeamMemberAvatarPort } from './team-service.js'
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
 import type { ArkmeTeam, ArkmeTeamRole, ArkmeDirectoryPage } from '../types.js'
-import type { TeamAvatarDescriptor, TeamChannel, TeamConversation, TeamConversationPreview, TeamIdentity, TeamMessage, TeamSide, TeamTimeline, TeamAppOperation, TeamMembers } from '../team-app-contract.js'
+import type { TeamAvatarDescriptor, TeamChannel, TeamConversation, TeamConversationPreview, TeamIdentity, TeamMessage, TeamPeerTeam, TeamSide, TeamTimeline, TeamWorldPost, TeamAppOperation, TeamMembers } from '../team-app-contract.js'
 import { TEAM_AVATAR_CACHE_BATCH_SIZE, type TeamAvatarCacheHit } from '../team-app-contract.js'
 import { validTeamOutboundRecipient } from '../team-outbound-contract.js'
 import type { TeamGroupContext, TeamGroupPending, TeamGroupJoinContext, TeamGroupCommandResult, TeamPublicCard } from '../team-group-contract.js'
@@ -583,7 +585,24 @@ export class TeamAppService {
     const projectedRecalledPreview = Object.keys(recalledPreview).length > 0
       ? projectTeamConversationPreview({ status: 'recalled', ...recalledPreview }, side, actor)
       : undefined
+    const channelKind = str(v.channel_kind ?? v.channelKind)
+    const rawPeerTeam = v.peer_team ?? v.peerTeam
+    const peerTeamObj = rawPeerTeam && typeof rawPeerTeam === 'object' ? obj(rawPeerTeam) : undefined
+    const peerTeamId = peerTeamObj ? String(recordOwnerId(peerTeamObj.team_id ?? peerTeamObj.teamId) ?? '') : ''
+    const peerAvatarUrl = peerTeamObj ? str(peerTeamObj.avatar_url ?? peerTeamObj.avatarUrl).trim() : ''
+    const peerAvatar = peerTeamId && peerAvatarUrl ? await this.identity({ avatar_url: peerAvatarUrl }, actor) : undefined
+    const peerTeam: TeamPeerTeam | undefined = peerTeamObj && peerTeamId
+      ? {
+        teamId: peerTeamId,
+        name: str(peerTeamObj.name).trim() || '即我团队',
+        ...(str(peerTeamObj.jotmo_id ?? peerTeamObj.jotmoId).trim() ? { jotmoId: str(peerTeamObj.jotmo_id ?? peerTeamObj.jotmoId).trim() } : {}),
+        ...(peerAvatarUrl ? { avatarUrl: peerAvatarUrl } : {}),
+        ...(peerAvatar?.imageRef ? { imageRef: peerAvatar.imageRef, imageKey: peerAvatar.imageKey } : {}),
+      }
+      : undefined
     return { ...(v.source_only===true?{sourceOnly:true}:{}),entryKey: teamEntryCloudKey(actor,'conversation',uid,side), ref: await this.ref('conversation', { conversation_uid: uid, side }, actor), key: legacyKey,
+      ...(channelKind ? { channelKind } : {}),
+      ...(peerTeam ? { peerTeam } : {}),
       channel: await this.channel(v.channel, actor), ...(v.visitor ? { visitor: await this.identity({ ...visitor, member_type: availablePerson ? visitor.member_type : 'unknown' }, actor, availablePerson ? { id: v.external_user_id, context: { conversation_uid: uid, side } } : undefined) } : {}), side,
       lastSeq: num(v.last_seq), latestTeamReplySeq: num(v.latest_team_reply_seq), myReadSeq: num(v.my_read_seq), unread: num(v.unread),
       ...(side === 'team' && v.member_initiated === true ? { memberInitiated: true } : {}),
@@ -1053,7 +1072,25 @@ export class TeamAppService {
       return [{source,snapshot}]
     })
     try {
-      const values=await this.contacts.groupDirectoryAvatars(rows,actor,signal)
+      signal?.throwIfAborted()
+      const timeout = new AbortController()
+      const onParentAbort = () => timeout.abort(signal?.reason)
+      signal?.addEventListener('abort', onParentAbort, { once: true })
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const values = await Promise.race([
+        this.contacts.groupDirectoryAvatars(rows, actor, timeout.signal).catch(error => {
+          if (timeout.signal.aborted && !signal?.aborted) return undefined
+          throw error
+        }),
+        new Promise<undefined>(resolve => {
+          timer = setTimeout(() => { timeout.abort(); resolve(undefined) }, 1_200)
+        }),
+      ]).finally(() => {
+        if (timer !== undefined) clearTimeout(timer)
+        signal?.removeEventListener('abort', onParentAbort)
+      })
+      signal?.throwIfAborted()
+      if (!values) return sources
       const byKey=new Map(values.map(source=>[source.sourceKey,source]))
       return sources.map(source=>byKey.get(source.sourceKey)??source)
     } catch(error) {
@@ -1764,8 +1801,43 @@ export class TeamAppService {
             : list(obj(obj(obj(row.record).content_payload).mention_metadata).human_mentions).some(m => String(m.user_id) === String(person.user_id))))
         }
         const current = await this.conversation(data.conversation, actor)
-        return { conversation: current, messages: await Promise.all(rows.map(v => this.message(v, actor, context))),
-          hasMore: data.has_more === true, beforeSeq: num(data.before_seq) } satisfies TeamTimeline
+        const rawWorldPosts = list(data.world_posts ?? data.worldPosts)
+        let worldPosts: TeamWorldPost[] | undefined
+        if (rawWorldPosts.length > 0) {
+          const worldCodec = new TimelineTokenCodec(
+            await this.runtime.stateStore.uniqueCode(),
+            JSON.stringify([this.runtime.config.environment, actor]),
+          )
+          const mapped: TeamWorldPost[] = []
+          for (const rawPost of rawWorldPosts) {
+            const recordUid = str(rawPost.record_uid ?? rawPost.recordUid).trim()
+            if (!recordUid) continue
+            const authorKind: 'person' | 'team' = str(rawPost.author_kind ?? rawPost.authorKind) === 'team' ? 'team' : 'person'
+            const rawAuthorName = str(rawPost.author_name ?? rawPost.authorName).trim()
+            const authorName = rawAuthorName && rawAuthorName !== 'Arkme用户'
+              ? rawAuthorName
+              : authorKind === 'team' ? '即我团队' : '即我用户'
+            mapped.push({
+              recordRef: worldCodec.seal(recordUid, 'world-record'),
+              authorKind,
+              authorName,
+              publishedAt: num(rawPost.published_at ?? rawPost.publishedAt),
+              previewText: str(rawPost.preview_text ?? rawPost.previewText),
+              alertSeq: num(rawPost.alert_seq ?? rawPost.alertSeq),
+            })
+          }
+          if (mapped.length > 0) worldPosts = mapped
+        }
+        const hasExplicitReadOnly = typeof data.read_only === 'boolean' || typeof data.readOnly === 'boolean'
+        const readOnly = data.read_only === true || data.readOnly === true
+        return {
+          conversation: current,
+          messages: await Promise.all(rows.map(v => this.message(v, actor, context))),
+          ...(worldPosts ? { worldPosts } : {}),
+          ...(hasExplicitReadOnly ? { readOnly } : {}),
+          hasMore: data.has_more === true,
+          beforeSeq: num(data.before_seq),
+        } satisfies TeamTimeline
       }
       case 'team.app.person.world-target':
       case 'team.app.person.private.open':

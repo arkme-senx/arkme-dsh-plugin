@@ -1,5 +1,6 @@
 import { openTeamEntryMessages } from '../../team-entry-navigation.js'
-import {TeamExternalChats} from '../../TeamExternalChats.js'
+import { TeamExternalChats } from '../../TeamExternalChats.js'
+import { WorldSubscriptionManager } from '../../WorldSubscriptions.js'
 import {ArkmeTeamAvatar} from '../../ArkmeTeamAvatar.js'
 import {TeamProfileEditor} from './TeamProfileEditor.js'
 import {TeamFeatureLinks} from './TeamFeatureLinks.js'
@@ -74,6 +75,7 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView }: { accountKey
   const [internalGroupOpen, setInternalGroupOpen] = useState(false)
   const [memberAdditionRef, setMemberAdditionRef] = useState<string>()
   const [externalChatsOpen,setExternalChatsOpen]=useState(false)
+  const [teamFollowingOpen,setTeamFollowingOpen]=useState(false)
   const [aiBoardFallbackUrl, setAiBoardFallbackUrl] = useState<string>()
   const [codexBusy, setCodexBusy] = useState(false)
   const navigationRef = useRef<AbortController>()
@@ -367,6 +369,7 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView }: { accountKey
       </div>
     </header>
     {externalChatsOpen && <TeamExternalChats teamRef={page.team.teamRef} teamKey={page.team.key} teamName={page.team.name} onClose={()=>setExternalChatsOpen(false)}/>}
+    {teamFollowingOpen && <WorldSubscriptionManager account={accountKey} initialTeam={page.team.jotmoId} initialTab="team-following" onClose={()=>setTeamFollowingOpen(false)}/>}
     <section className="arkme-team-features" aria-label={tr('团队功能')}>
       <TeamFeatureLinks accountKey={accountKey} teamRef={page.team.teamRef}>
           <button type="button" className="arkme-team-feature" aria-haspopup="dialog" aria-expanded={!!syncTeam} disabled={codexBusy} onClick={() => { void openCodex() }}>
@@ -392,6 +395,10 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView }: { accountKey
           <button type="button" className="arkme-team-feature" onClick={() => arkmeUi.showTeamWorld({ name: page.team.name, jotmoId: page.team.jotmoId, avatar: page.team.avatar, returnTeamRef: teamRef })}>
             <span className="arkme-team-feature-icon" aria-hidden="true"><Globe size={22} /></span>
             <span>{tr('团队的世界')}</span><span className="arkme-team-feature-arrow" aria-hidden="true">›</span>
+          </button>
+          <button type="button" className="arkme-team-feature" aria-haspopup="dialog" aria-expanded={teamFollowingOpen} onClick={() => setTeamFollowingOpen(true)}>
+            <span className="arkme-team-feature-icon" aria-hidden="true"><Globe size={22} /></span>
+            <span>{tr('团队订阅')}</span><span className="arkme-team-feature-arrow" aria-hidden="true">›</span>
           </button>
           <button type="button" className="arkme-team-feature" aria-haspopup="dialog" aria-expanded={externalChatsOpen} onClick={()=>setExternalChatsOpen(true)}>
             <span className="arkme-team-feature-icon" aria-hidden="true"><ChatCircle size={22}/></span>

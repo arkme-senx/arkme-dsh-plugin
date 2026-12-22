@@ -2707,7 +2707,7 @@ export class SourceService {
     const session = await this.runtime.requireSession()
     if (session.userId !== viewerUserId) throw new ArkmePluginError('team-account-changed', '登录账号已变化，请重新打开团队消息', false, 409)
     const ids = [...new Set(items.flatMap(item => item.snapshot.memberIds))]
-    const profiles = await this.profile.publicProfileSummariesByUserIds(ids, session, signal)
+    const profiles = await this.profile.publicProfileSummariesByUserIds(ids, session, signal, undefined, 'interactive-read')
     const result = await Promise.all(items.map(async ({source, snapshot}) => {
       const groupAvatar = await this.groupAvatarPresentation(snapshot, profiles, viewerUserId)
       return {...source, groupAvatar, avatarRefs: groupAvatar.slots.flatMap(slot => slot.avatarRef === undefined ? [] : [slot.avatarRef])}

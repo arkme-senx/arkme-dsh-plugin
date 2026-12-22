@@ -14,6 +14,7 @@ import { createArkmeSdk } from '../sdk/index.js'
 import { ArkmeUserAvatar, phoneDefaultAvatarBackground } from './ArkmeAvatar.js'
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
 import { isWorldStickerPackPublication, WorldCard } from './ArkmeWorldSurface.js'
+import { arkmeUi } from './ui-controller.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { arkmeConversationMessageLayout } from './conversation-message-presentation.js'
@@ -59,6 +60,8 @@ export interface ArkmeTimelinePublicNoteProps {
   accountKey?: string
   selected?: boolean
   store?: TimelineWorldCardStore
+  fallbackPreviewText?: string
+  onOpenAuthor?: () => void
   onOpenDetail?: (item: ArkmeWorldFeedItem, timelineRecordRef: string) => void
 }
 
@@ -359,6 +362,8 @@ export function ArkmeTimelinePublicNote({
   accountKey,
   selected = false,
   store = timelineWorldCardStore,
+  fallbackPreviewText,
+  onOpenAuthor,
   onOpenDetail,
 }: ArkmeTimelinePublicNoteProps) {
   useArkmeLocale()
@@ -506,6 +511,7 @@ export function ArkmeTimelinePublicNote({
       </div>
     )
   } else if (entry.status === 'error') {
+    const fallbackBody = (fallbackPreviewText ?? '').replace(/^\[世界动态\]\s*/u, '').trim()
     cardNode = (
       <div
         ref={cardRef as React.RefObject<HTMLDivElement>}
@@ -515,6 +521,7 @@ export function ArkmeTimelinePublicNote({
         style={cardSurfaceStyle}
       >
         {header}
+        {fallbackBody !== '' && <div style={{ ...styles.bodyText, WebkitLineClamp: 4 }}>{fallbackBody}</div>}
         <div style={styles.errorRow}>
           <span style={styles.unavailableText}>{entry.errorMessage || tr('公开快记暂不可用')}</span>
           <button
@@ -560,7 +567,19 @@ export function ArkmeTimelinePublicNote({
       }}>
         {showAvatar && (
           <div style={arkmeConversationMessageLayout.messageAvatar}>
-            <WorldTimelineAvatar item={loadedItem} fallbackAvatarRef={avatarRef} label={resolvedAuthorName} />
+            {onOpenAuthor ? (
+              <button
+                type="button"
+                aria-label={tr('进入 {v0} 的世界', { v0: resolvedAuthorName })}
+                title={tr('进入 {v0} 的世界', { v0: resolvedAuthorName })}
+                onClick={event => { event.stopPropagation(); onOpenAuthor() }}
+                style={{ padding: 0, border: 0, background: 'transparent', borderRadius: 999, cursor: 'pointer', display: 'inline-flex' }}
+              >
+                <WorldTimelineAvatar item={loadedItem} fallbackAvatarRef={avatarRef} label={resolvedAuthorName} />
+              </button>
+            ) : (
+              <WorldTimelineAvatar item={loadedItem} fallbackAvatarRef={avatarRef} label={resolvedAuthorName} />
+            )}
           </div>
         )}
         <div style={{
@@ -579,6 +598,7 @@ export function ArkmeTimelinePublicNote({
         key={recordRef}
         recordRef={recordRef}
         {...(loadedItem === undefined ? {} : { initialItem: loadedItem })}
+        {...(onOpenAuthor ? { onOpenAuthor: () => { setFallbackOpen(false); onOpenAuthor() } } : {})}
         onUnavailable={() => {
           store.markUnavailable(resolvedAccountKey, recordRef)
           setFallbackOpen(false)
@@ -643,9 +663,10 @@ function WorldTimelineMediaTile({ item, single, overflowCount }: {
   )
 }
 
-function PublicNoteDialog({ recordRef, initialItem, onUnavailable, onRevalidated, onClose }: {
+function PublicNoteDialog({ recordRef, initialItem, onOpenAuthor, onUnavailable, onRevalidated, onClose }: {
   recordRef: string
   initialItem?: ArkmeWorldFeedItem
+  onOpenAuthor?: () => void
   onUnavailable?: () => void
   onRevalidated?: (item: ArkmeWorldFeedItem) => void
   onClose(): void
@@ -713,6 +734,11 @@ function PublicNoteDialog({ recordRef, initialItem, onUnavailable, onRevalidated
           : <>
             <WorldStructuredDetailFallback item={item} style={{ padding: '16px 24px 0', marginBottom: 0 }} />
             <WorldCard item={detailCard(item)} playable={false} voiceprintActive={false} voiceprintLoading={false} interactionsOpen={comments}
+              {...(onOpenAuthor
+                ? { onOpenAuthor: () => { onOpenAuthor() } }
+                : item.teamAuthor
+                  ? { onOpenAuthor: () => { onClose(); arkmeUi.showTeamWorld({ jotmoId: item.teamAuthor!.jotmoId, name: item.teamAuthor!.name }) } }
+                  : {})}
               onOpenInteractions={() => setComments(value => !value)} onInteractionCreated={() => {}} onToggleVoiceprint={() => {}} />
           </>}
     </div>
