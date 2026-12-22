@@ -52,6 +52,7 @@ const CORE_CONFIRMATION_TOOLS = new Set([
   'arkme_disable_automatic_ai',
   'arkme_account_model_preference', 'arkme_account_model_disable',
   'arkme_file_prepare',
+  'arkme_file_stage',
   'arkme_files_send',
   'arkme_file_task',
   'arkme_recording_import',
@@ -410,7 +411,9 @@ export function registerArkmeTools(
   for (const definition of createArkmeCoreToolDefinitions(ports, profile)) {
     ctx.tools.register(withCoreConversationalConfirmation(definition, coreConversation))
   }
-  for (const definition of createArkmeContextToolDefinitions(ctx, ports, profile, 'host')) ctx.tools.register(definition)
+  for (const definition of createArkmeContextToolDefinitions(ctx, ports, profile, 'host')) {
+    ctx.tools.register(withCoreConversationalConfirmation(definition, coreConversation))
+  }
   if (arkmeToolCatalog.modulesFor(profile, 'attachments').length === 0) return
   ctx.inject(['attachments'], imageCtx => {
     for (const definition of createArkmeContextToolDefinitions(imageCtx, ports, profile, 'attachments')) {

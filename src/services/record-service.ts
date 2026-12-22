@@ -1748,18 +1748,28 @@ export class RecordService {
   async createText(
     recordUid: string,
     textContent: string,
-    options: { expectedUserId?: number; recordDurationMillis?: number; captureContext?: ArkmeRecordCaptureContext; excerpt?:RecordExcerpt; sendAtMillis?:number; signal?:AbortSignal } = {},
+    options: { expectedUserId?: number; recordDurationMillis?: number; captureContext?: ArkmeRecordCaptureContext; excerpt?:RecordExcerpt; sendAtMillis?:number; signal?:AbortSignal; textFormat?: 'plain' | 'markdown' } = {},
   ): Promise<ArkmeCreateTextResult> {
+    if (options.textFormat !== undefined && options.textFormat !== 'plain' && options.textFormat !== 'markdown') {
+      throw new ArkmePluginError('text-format-invalid', '正文格式无效', false, 400)
+    }
+    if (options.textFormat === 'markdown' && this.runtime.config.markdownQuickNotesEnabled !== true) {
+      throw new ArkmePluginError('markdown-send-disabled', 'Markdown 发送尚未开放，请稍后重试', false, 403)
+    }
+    if (options.textFormat === 'markdown' && options.excerpt !== undefined) {
+      throw new ArkmePluginError('self-note-invalid', '摘录暂不支持 Markdown 格式', false, 400)
+    }
     const session = await this.runtime.requireSession()
     if (options.expectedUserId !== undefined && options.expectedUserId !== session.userId) {
       throw new ArkmePluginError('file-account-changed', '账号已切换，本次发送已取消', false, 409)
     }
     const normalizedUid = recordUid.trim()
-    const normalizedText = options.excerpt ? textContent : textContent.trim()
+    const textFormat = options.textFormat === 'markdown' ? 'markdown' as const : undefined
+    const normalizedText = options.excerpt || textFormat === 'markdown' ? textContent : textContent.trim()
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(normalizedUid)) {
       throw new ArkmePluginError('record-uid-invalid', '写入标识无效，请重试', false)
     }
-    if (normalizedText === '') {
+    if (normalizedText.trim() === '') {
       throw new ArkmePluginError('record-text-empty', '请输入要发给自己的内容', false)
     }
     if (normalizedText.length > this.runtime.config.maxTextLength) {
@@ -1776,7 +1786,7 @@ export class RecordService {
     if(previous){
       const changedExcerptTime = excerpt !== undefined && options.sendAtMillis !== undefined
         && previous.sendAtMillis !== options.sendAtMillis
-      if(previous.textContent!==normalizedText || JSON.stringify(previous.excerpt)!==JSON.stringify(excerpt) || changedExcerptTime) {
+      if(previous.textContent!==normalizedText || (previous.textFormat ?? 'plain') !== (textFormat ?? 'plain') || JSON.stringify(previous.excerpt)!==JSON.stringify(excerpt) || changedExcerptTime) {
         throw new ArkmePluginError('record-intent-conflict','发送内容已冻结，请核对原请求',false,409)
       }
       return await this.sendPending(session, previous, {
@@ -1791,6 +1801,7 @@ export class RecordService {
     const pending: ArkmePendingWrite = {
       recordUid: normalizedUid,
       textContent: normalizedText,
+      ...(textFormat === undefined ? {} : { textFormat }),
       ...(excerpt?{excerpt}:{}),
       createdAtMillis: now,
       sendAtMillis: now,
@@ -1805,7 +1816,7 @@ export class RecordService {
   async createTextForConversation(
     recordUid: string,
     textContent: string,
-    options: { expectedUserId?: number; recordDurationMillis?: number; captureContext?: ArkmeRecordCaptureContext; excerpt?:RecordExcerpt; sendAtMillis?:number; signal?:AbortSignal } = {},
+    options: { expectedUserId?: number; recordDurationMillis?: number; captureContext?: ArkmeRecordCaptureContext; excerpt?:RecordExcerpt; sendAtMillis?:number; signal?:AbortSignal; textFormat?: 'plain' | 'markdown' } = {},
   ): Promise<ArkmeConversationWriteResult> {
     try {
       const result = await this.createText(recordUid, textContent, options)
@@ -2072,7 +2083,10 @@ export class RecordService {
         : arkmeRecordCaptureContextPayload(pending.captureContext)
       const noteStart=pending.excerpt?.note_start??0
       const ownText=pending.textContent.slice(noteStart)
-      const hashTags = arkmeHashTagPayload(ownText).map(tag=>({...tag,start_index:tag.start_index+noteStart}))
+      const textFormat = pending.textFormat === 'markdown' ? 'markdown' as const : 'plain' as const
+      const hashTags = textFormat === 'markdown'
+        ? arkmeMarkdownHashTagRanges(ownText).map(tag => ({ tag: tag.tag, start_index: tag.startIndex + noteStart, length: tag.length }))
+        : arkmeHashTagPayload(ownText).map(tag=>({...tag,start_index:tag.start_index+noteStart}))
       const senderSnapshot = await this.currentSenderSnapshot?.(session)
       const createBody = (sendAt: number) => ({
         record_uid: pending.recordUid,
@@ -2086,7 +2100,7 @@ export class RecordService {
         ...(captureContext === undefined || Object.keys(captureContext).length === 0
           ? {}
           : { capture_context: captureContext }),
-        ...(hashTags.length===0 && !pending.excerpt ? {} : {content_payload:{payload_kind:1,schema_version:1,text_state:1,text_format:'plain',...(hashTags.length?{hash_tags:hashTags}:{}),...(pending.excerpt?{excerpt:pending.excerpt}:{})}}),
+        ...(textFormat !== 'markdown' && hashTags.length===0 && !pending.excerpt ? {} : {content_payload:{payload_kind:1,schema_version:1,text_state:1,text_format:textFormat,...(hashTags.length?{hash_tags:hashTags}:{}),...(pending.excerpt?{excerpt:pending.excerpt}:{})}}),
         send_at: sendAt,
       })
       const discardStalePending = async (currentPending: ArkmePendingWrite): Promise<void> => {
@@ -2103,7 +2117,7 @@ export class RecordService {
       ): Promise<ArkmeCreateTextResult> => {
         const activeV1 = isAuthoritativeActiveV1Record(outcome.status, outcome.version)
         if (activeV1) {
-          await this.syncCreatedRecordTags(outcome.recordUid, ownText, session.userId, options?.signal, undefined, noteStart)
+          await this.syncCreatedRecordTags(outcome.recordUid, ownText, session.userId, options?.signal, pending.textFormat, noteStart)
           await this.runtime.stateStore.markSynced(session.userId, currentPending.recordUid, outcome.status, outcome.sendAtMillis)
         } else {
           // Server record has been edited (v2+) or deleted/purged: remove the stale v0 pending

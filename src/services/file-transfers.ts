@@ -3,10 +3,22 @@ import type { ArkmeUploadCompletion, ArkmeUploadCompletionRecovery } from './med
 import type { TeamSendTask } from '../team-send-contract.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { constants, createReadStream } from 'node:fs'
-import { chmod, copyFile, lstat, mkdir, open, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, lstat, mkdir, open, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { CustomSource, Input, MATROSKA, MP4, QTFF, WEBM } from 'mediabunny'
-import { arkmeNormalizedFileMimeType, arkmePickedFileKind, type ArkmeFileOpenResult, type ArkmeFilePolicy, type ArkmeFileProgress, type ArkmeFileReception, type ArkmeFileSendInput, type ArkmeFileSendTask, type ArkmeLocalFile } from '../file-transfer-contract.js'
+import {
+  arkmeNormalizedFileMimeType,
+  arkmePickedFileKind,
+  type ArkmeFileOpenResult,
+  type ArkmeFilePolicy,
+  type ArkmeFileProgress,
+  type ArkmeFileReception,
+  type ArkmeFileSendInput,
+  type ArkmeFileSendTask,
+  type ArkmeLocalFile,
+  type ArkmeToolStagePreparedBatch,
+  type ArkmeToolStageSnapshotCreated,
+} from '../file-transfer-contract.js'
 import type { ArkmeUploadedAsset, ArkmeSourceSendResult } from '../types.js'
 import { ArkmePluginError } from './service.js'
 import { inspectImageBytes, loadOptionalSharp, requestDesktopImageBridge } from './sharp-loader.js'
@@ -170,6 +182,11 @@ export class FileTransfers {
   private static readonly MAX_CONCURRENT_RECEPTIONS = 4
   private static readonly MAX_QUEUED_RECEPTIONS = 16
   private static readonly RECEIVED_ACCESS_TOUCH_INTERVAL_MS = 60 * 60_000
+  private static readonly TOOL_STAGING_TTL_MS = 15 * 60_000
+  private static readonly TOOL_STAGING_MAX_BATCHES_PER_USER = 16
+  private static readonly TOOL_STAGING_MAX_BYTES_PER_USER = 512 * 1024 * 1024
+  private static readonly TOOL_STAGING_HEAD_BYTES = 4096
+  private readonly activeToolStagingBatches = new Map<string, { userId: number; batchId: string }>()
   private readonly jobs = new Set<Promise<void>>()
   private readonly controllers = new Set<AbortController>()
   private readonly receptions = new Map<string, ArkmeFileReception>()
@@ -197,7 +214,14 @@ export class FileTransfers {
     for (const waiter of this.receptionWaiters.splice(0)) waiter.cancel()
     this.receptions.clear()
   }
-  dispose(): void { this.closed = true; this.cancelActive() }
+  dispose(): void {
+    this.closed = true
+    this.cancelActive()
+    for (const entry of [...this.activeToolStagingBatches.values()]) {
+      this.activeToolStagingBatches.delete(`${entry.userId}:${entry.batchId}`)
+      void rm(this.toolStagingBatchDirectory(entry.userId, entry.batchId), { recursive: true, force: true }).catch(() => {})
+    }
+  }
   async settled(): Promise<void> { await this.recovering; await Promise.allSettled(this.reconciling.values()); await Promise.all(this.scheduled.values()); await this.legacyFileQueue; await this.uploadQueue; await this.photoThumbnailQueue; await this.directUploads.catch(() => {}); await Promise.all(this.jobs); await Promise.all([this.writes, this.textWrites]) }
 
   async resume(): Promise<void> {
@@ -367,6 +391,17 @@ export class FileTransfers {
   private openDirectory(userId: number, ref: string): string {
     if (!REF.test(ref)) throw fail('file-ref-invalid', '文件引用无效或不属于当前账号')
     return join(this.root(userId), '.open', ref)
+  }
+  private toolStagingUserRoot(userId: number): string {
+    return join(this.directory, '.tool-staging', String(userId))
+  }
+  private toolStagingBatchDirectory(userId: number, batchId: string): string {
+    if (!UUID.test(batchId)) throw fail('file-stage-batch-invalid', '暂存快照批次标识无效')
+    return join(this.toolStagingUserRoot(userId), batchId)
+  }
+  private toolStagingSnapshotPath(userId: number, batchId: string, snapshotId: string): string {
+    if (!UUID.test(snapshotId)) throw fail('file-stage-snapshot-invalid', '暂存快照标识无效')
+    return join(this.toolStagingBatchDirectory(userId, batchId), `${snapshotId}.snap`)
   }
   private async nativeOpenPath(userId: number, ref: string, file: ArkmeLocalFile): Promise<string> {
     const source = this.path(userId, ref)
@@ -601,6 +636,7 @@ export class FileTransfers {
       await unlink(this.path(userId, file.fileRef)).catch(() => {})
       await rm(this.openDirectory(userId, file.fileRef), { recursive: true, force: true })
     }
+    await this.pruneToolStagingSnapshots(userId).catch(() => {})
   }
   /** Validate new references and persist their owner without a cleanup/removal gap. Local I/O only. */
   async withReferences<T>(refs: readonly string[], userId: number, persist: () => Promise<T>): Promise<T> {
@@ -733,6 +769,202 @@ export class FileTransfers {
       await writeFile(temporary, data, { mode: 0o600, flag: 'wx' }); await this.assertUser(userId)
       return await this.stage(temporary, { ...metadata, size: data.length }, userId)
     } finally { await unlink(temporary).catch(() => {}) }
+  }
+  async createToolStagingSnapshot(
+    expectedUserId: number,
+    batchId: string,
+    source: Uint8Array | AsyncIterable<Uint8Array>,
+    options: { maxBytes: number; signal?: AbortSignal },
+  ): Promise<ArkmeToolStageSnapshotCreated> {
+    if (!Number.isSafeInteger(expectedUserId) || expectedUserId <= 0) throw fail('file-expected-user-invalid', '文件暂存的预期账号无效')
+    await this.assertUser(expectedUserId, options.signal)
+    if (!Number.isSafeInteger(options.maxBytes) || options.maxBytes <= 0) throw fail('file-input-invalid', '文件大小限制无效')
+    const batchDir = this.toolStagingBatchDirectory(expectedUserId, batchId)
+    await this.pruneToolStagingSnapshots(expectedUserId)
+    const usage = await this.measureToolStagingUsage(expectedUserId, batchId)
+    if (!usage.hasCurrentBatch && usage.batchCount >= FileTransfers.TOOL_STAGING_MAX_BATCHES_PER_USER) {
+      throw fail('file-stage-busy', '等待确认的文件暂存批次过多，请先确认或稍后重试')
+    }
+    const remainingBudget = FileTransfers.TOOL_STAGING_MAX_BYTES_PER_USER - usage.totalBytes
+    const effectiveMaxBytes = Math.min(options.maxBytes, remainingBudget)
+    if (effectiveMaxBytes <= 0) {
+      throw fail('file-cache-full', '待确认暂存空间不足，请先处理或等待过期后重试')
+    }
+    await mkdir(this.toolStagingUserRoot(expectedUserId), { recursive: true, mode: 0o700 })
+    await mkdir(batchDir, { recursive: true, mode: 0o700 })
+    const snapshotId = randomUUID()
+    const snapshotPath = this.toolStagingSnapshotPath(expectedUserId, batchId, snapshotId)
+    this.activeToolStagingBatches.set(`${expectedUserId}:${batchId}`, { userId: expectedUserId, batchId })
+    const hash = createHash('sha256')
+    const headChunks: Uint8Array[] = []
+    let headBytes = 0
+    let size = 0
+    const handle = await open(snapshotPath, 'wx', 0o600)
+    try {
+      const appendChunk = async (chunk: Uint8Array) => {
+        options.signal?.throwIfAborted()
+        if (chunk.byteLength === 0) return
+        size += chunk.byteLength
+        if (size > effectiveMaxBytes) {
+          throw fail('file-input-invalid', size > options.maxBytes
+            ? `文件超出大小限制（${Math.floor(options.maxBytes / 1024 / 1024)} MiB）`
+            : '待确认暂存空间不足，请先处理或等待过期后重试')
+        }
+        hash.update(chunk)
+        if (headBytes < FileTransfers.TOOL_STAGING_HEAD_BYTES) {
+          const take = Math.min(chunk.byteLength, FileTransfers.TOOL_STAGING_HEAD_BYTES - headBytes)
+          headChunks.push(Uint8Array.from(chunk.subarray(0, take)))
+          headBytes += take
+        }
+        await handle.write(chunk)
+      }
+      if (source instanceof Uint8Array) {
+        await appendChunk(source)
+      } else {
+        for await (const chunk of source) {
+          await appendChunk(chunk)
+        }
+      }
+      if (size <= 0) throw fail('file-input-invalid', '文件为空，无法暂存')
+      await this.assertUser(expectedUserId, options.signal)
+      return {
+        snapshotId,
+        size,
+        sha256: hash.digest('hex'),
+        head: headChunks.length === 1 ? headChunks[0]! : new Uint8Array(Buffer.concat(headChunks)),
+      }
+    } catch (error) {
+      await handle.close().catch(() => {})
+      await unlink(snapshotPath).catch(() => {})
+      throw error
+    } finally {
+      await handle.close().catch(() => {})
+    }
+  }
+  async commitToolStagingSnapshot(
+    batch: ArkmeToolStagePreparedBatch,
+    signal?: AbortSignal,
+  ): Promise<ArkmeLocalFile[]> {
+    const batchDir = this.toolStagingBatchDirectory(batch.expectedUserId, batch.batchId)
+    try {
+      signal?.throwIfAborted()
+      if (batch.version !== 1 || !Number.isSafeInteger(batch.expectedUserId) || batch.expectedUserId <= 0) {
+        throw fail('file-stage-batch-invalid', '暂存确认上下文无效，请重新发起')
+      }
+      if (Date.now() > batch.expiresAtMillis) {
+        throw fail('file-stage-expired', '文件暂存确认已过期，请重新发起')
+      }
+      await this.assertUser(batch.expectedUserId, signal)
+      if (!Array.isArray(batch.items) || batch.items.length === 0 || batch.items.length > this.policy.maxAttachments) {
+        throw fail('file-stage-batch-invalid', `单次最多暂存 1 至 ${String(this.policy.maxAttachments)} 个文件`)
+      }
+      const verifiedItems: Array<{ path: string; metadata: Metadata; sha256: string }> = []
+      let batchSize = 0
+      const seenSnapshotIds = new Set<string>()
+      for (const item of batch.items) {
+        signal?.throwIfAborted()
+        if (seenSnapshotIds.has(item.snapshotId)) throw fail('file-stage-snapshot-invalid', '暂存快照标识重复')
+        seenSnapshotIds.add(item.snapshotId)
+        const snapshotPath = this.toolStagingSnapshotPath(batch.expectedUserId, batch.batchId, item.snapshotId)
+        const normalizedMetadata: Metadata = {
+          fileName: item.fileName,
+          mimeType: arkmeNormalizedFileMimeType(item.mimeType, item.fileName),
+          size: item.size,
+        }
+        this.validateMetadata(normalizedMetadata, false)
+        const info = await lstat(snapshotPath).catch(() => {
+          throw fail('file-stage-snapshot-missing', '已确认的临时文件快照已失效或被清理，请重新发起')
+        })
+        if (info.isSymbolicLink() || !info.isFile() || info.size !== item.size) {
+          throw fail('file-stage-snapshot-corrupt', '已确认的临时文件快照大小校验失败，请重新发起')
+        }
+        const hash = createHash('sha256')
+        for await (const chunk of createReadStream(snapshotPath)) {
+          signal?.throwIfAborted()
+          hash.update(chunk)
+        }
+        if (hash.digest('hex') !== item.sha256) {
+          throw fail('file-stage-snapshot-corrupt', '已确认的临时文件快照指纹不一致，请重新发起')
+        }
+        batchSize += item.size
+        verifiedItems.push({ path: snapshotPath, metadata: normalizedMetadata, sha256: item.sha256 })
+      }
+      await this.assertUser(batch.expectedUserId, signal)
+      const currentState = await this.state(batch.expectedUserId)
+      const used = Object.values(currentState.files).filter(file => file.longArticle !== true).reduce((sum, file) => sum + file.size, 0)
+      if (used + batchSize > Math.max(this.policy.maxFileBytes, 1024 * 1024 * 1024)) {
+        throw fail('file-cache-full', '本地附件空间不足，请移除不再需要的草稿或失败任务')
+      }
+      const staged: ArkmeLocalFile[] = []
+      try {
+        for (const entry of verifiedItems) {
+          staged.push(await this.stageLocal(entry.path, entry.metadata, batch.expectedUserId, undefined, false, 'local', {
+            precomputedSha256: entry.sha256,
+            moveSource: true,
+            ...(signal === undefined ? {} : { signal }),
+          }))
+        }
+        return staged
+      } catch (error) {
+        for (const file of staged) {
+          await this.remove(file.fileRef).catch(() => {})
+        }
+        throw error
+      }
+    } finally {
+      this.activeToolStagingBatches.delete(`${batch.expectedUserId}:${batch.batchId}`)
+      await rm(batchDir, { recursive: true, force: true }).catch(() => {})
+    }
+  }
+  async discardToolStagingBatch(expectedUserId: number, batchId: string): Promise<void> {
+    if (!Number.isSafeInteger(expectedUserId) || expectedUserId <= 0 || !UUID.test(batchId)) return
+    this.activeToolStagingBatches.delete(`${expectedUserId}:${batchId}`)
+    await rm(this.toolStagingBatchDirectory(expectedUserId, batchId), { recursive: true, force: true }).catch(() => {})
+  }
+  async clearToolStagingSnapshotsForUser(userId: number): Promise<void> {
+    if (!Number.isSafeInteger(userId) || userId <= 0) return
+    for (const [key, entry] of this.activeToolStagingBatches) {
+      if (entry.userId === userId) this.activeToolStagingBatches.delete(key)
+    }
+    await rm(this.toolStagingUserRoot(userId), { recursive: true, force: true }).catch(() => {})
+  }
+  private async pruneToolStagingSnapshots(userId: number): Promise<void> {
+    const userRoot = this.toolStagingUserRoot(userId)
+    const entries = await readdir(userRoot, { withFileTypes: true }).catch(() => [])
+    const cutoff = Date.now() - FileTransfers.TOOL_STAGING_TTL_MS
+    for (const entry of entries) {
+      const fullPath = join(userRoot, entry.name)
+      const info = await lstat(fullPath).catch(() => undefined)
+      if (info === undefined) continue
+      if (info.mtimeMs <= cutoff || !entry.isDirectory()) {
+        this.activeToolStagingBatches.delete(`${userId}:${entry.name}`)
+        await rm(fullPath, { recursive: true, force: true }).catch(() => {})
+      }
+    }
+  }
+  private async measureToolStagingUsage(userId: number, currentBatchId: string): Promise<{
+    batchCount: number
+    totalBytes: number
+    hasCurrentBatch: boolean
+  }> {
+    const userRoot = this.toolStagingUserRoot(userId)
+    const entries = await readdir(userRoot, { withFileTypes: true }).catch(() => [])
+    let batchCount = 0
+    let totalBytes = 0
+    let hasCurrentBatch = false
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue
+      batchCount += 1
+      if (entry.name === currentBatchId) hasCurrentBatch = true
+      const batchPath = join(userRoot, entry.name)
+      const files = await readdir(batchPath, { withFileTypes: true }).catch(() => [])
+      for (const file of files) {
+        if (!file.isFile()) continue
+        const info = await lstat(join(batchPath, file.name)).catch(() => undefined)
+        if (info?.isFile()) totalBytes += info.size
+      }
+    }
+    return { batchCount, totalBytes, hasCurrentBatch }
   }
   async discard(taskRef: string): Promise<void> {
     const userId = await this.ports.currentUser()

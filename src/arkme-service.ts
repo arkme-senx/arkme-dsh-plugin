@@ -1368,6 +1368,17 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
     return await this.filesOwner().stageLongArticleImage(path, metadata, expectedUserId)
   }
   async fileStage(path: string, metadata: Pick<ArkmeLocalFile, 'fileName' | 'mimeType' | 'size'>, expectedUserId?: number, retention?: 'references') { return await this.filesOwner().stage(path, metadata, expectedUserId, retention) }
+  async fileStageSnapshotCreate(
+    expectedUserId: number,
+    batchId: string,
+    source: Uint8Array | AsyncIterable<Uint8Array>,
+    options: { maxBytes: number; signal?: AbortSignal },
+  ) { return await this.filesOwner().createToolStagingSnapshot(expectedUserId, batchId, source, options) }
+  async fileStageSnapshotCommit(
+    batch: import('./file-transfer-contract.js').ArkmeToolStagePreparedBatch,
+    signal?: AbortSignal,
+  ) { return await this.filesOwner().commitToolStagingSnapshot(batch, signal) }
+  async fileStageSnapshotDiscard(expectedUserId: number, batchId: string) { await this.filesOwner().discardToolStagingBatch(expectedUserId, batchId) }
   async fileList() { return await this.filesOwner().files() }
   async fileReadLocal(ref: string) { return ref.startsWith(`${RECORD_EXPORT_PREFIX}.`) ? await this.recordExport.read(ref) : ref.startsWith(`${GENERATED_ARTIFACT_PREFIX}.`) ? await this.arko.readGeneratedFile(ref) : await this.filesOwner().readLocal(ref) }
   attachLocalFileOpener(openPath: (path: string, signal: AbortSignal) => Promise<void>) { this.localFileOpener = openPath }
@@ -1473,6 +1484,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
       this.lastHydratedSelfSidebarKey?.delete(`${this.config.environment}:${String(userId)}`)
       this.pendingHydratedSelfSidebarKey?.delete(`${this.config.environment}:${String(userId)}`)
       this.stateStore.selfFeed?.invalidate(this.config.environment, userId)
+      void this.fileTransfers?.clearToolStagingSnapshotsForUser(userId)
     }
     this.teamDelivery.pause()
     this.fileTransfers?.cancelActive()
@@ -4506,6 +4518,7 @@ recordingAnalysisV1: true,
       expectedUserId?: number
       signal?: AbortSignal
       representation?: TeamRepresentationSelection; sendAtMillis?: number; agentAuthored?: boolean
+      textFormat?: 'plain' | 'markdown'
     } = {},
   ): Promise<ArkmeSourceSendResult> {
     return await this.chat.sendSourceText(sourceRef, textContent, options)
@@ -5480,8 +5493,14 @@ recordingAnalysisV1: true,
   async publishWorldText(input: ArkmeWorldPublishTextInput): Promise<ArkmeWorldPublishResult> { return await this.world.publishWorldText(input) }
   async publishWorldFileAssets(input: ArkmeWorldPublishFileAssetsInput): Promise<ArkmeWorldPublishResult> { return await this.world.publishWorldFileAssets(input) }
 
-  async createText(recordUid: string, textContent: string): Promise<ArkmeCreateTextResult> {
-    const result = await this.record.createText(recordUid, textContent)
+  async createText(
+    recordUid: string,
+    textContent: string,
+    options?: { textFormat?: 'plain' | 'markdown' },
+  ): Promise<ArkmeCreateTextResult> {
+    const result = options === undefined
+      ? await this.record.createText(recordUid, textContent)
+      : await this.record.createText(recordUid, textContent, options)
     await this.realtime.invalidateRecordProjection({ contentOnly: true }); return result
   }
 
@@ -5492,8 +5511,11 @@ recordingAnalysisV1: true,
   async createTextForConversation(
     recordUid: string,
     textContent: string,
+    options?: { textFormat?: 'plain' | 'markdown' },
   ): Promise<ArkmeConversationWriteResult> {
-    const result = await this.record.createTextForConversation(recordUid, textContent)
+    const result = options === undefined
+      ? await this.record.createTextForConversation(recordUid, textContent)
+      : await this.record.createTextForConversation(recordUid, textContent, options)
     if (result.localState !== 'failed') await this.realtime.invalidateRecordProjection({ contentOnly: true }); return result
   }
 

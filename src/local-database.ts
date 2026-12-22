@@ -923,6 +923,7 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
       return {
         recordUid: row.record_uid,
         ...this.excerptFields(row.content_payload_json,row.text_content),
+        ...this.textFormatField(row.content_payload_json),
         textContent: row.text_content,
         createdAtMillis: row.created_at_millis,
         sendAtMillis: row.send_at_millis,
@@ -1236,6 +1237,7 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
   private recordFromRow(row: RecordRow): ArkmeSelfRecordItem {
     return {
       ...this.excerptFields(row.content_payload_json,row.text_content),
+      ...this.textFormatField(row.content_payload_json),
       ...(row.sender_avatar_ref ? { avatarRef: row.sender_avatar_ref } : {}),
       ...(row.sender_name ? { senderName: row.sender_name } : {}),
       recordUid: row.record_uid,
@@ -1269,16 +1271,34 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
     }
   }
 
+  private contentPayloadJson(excerpt: RecordExcerpt | undefined, textFormat: 'plain' | 'markdown' | undefined): string | null {
+    if (!excerpt && textFormat !== 'markdown') return null
+    return JSON.stringify({
+      ...(excerpt ? { excerpt } : {}),
+      ...(textFormat === 'markdown' ? { text_format: 'markdown' } : {}),
+    })
+  }
+
+  private textFormatField(raw: string | null | undefined): { textFormat?: 'markdown' } {
+    if (!raw) return {}
+    try {
+      const payload = JSON.parse(raw) as { text_format?: unknown }
+      return payload.text_format === 'markdown' ? { textFormat: 'markdown' } : {}
+    } catch {
+      return {}
+    }
+  }
+
   private insertPending(userId: number, pending: ArkmePendingWrite): void {
     const now = Date.now()
     const recordDurationMillis = Math.max(0, Math.trunc(pending.recordDurationMillis ?? 0))
     const captureContextJson = pending.captureContext === undefined ? null : JSON.stringify(pending.captureContext)
-    const contentPayloadJson = pending.excerpt ? JSON.stringify({excerpt:pending.excerpt}) : null
+    const contentPayloadJson = this.contentPayloadJson(pending.excerpt, pending.textFormat)
     if (pending.excerpt && !readRecordExcerpt(pending.excerpt,pending.textContent)) throw new Error('摘录待发送数据无效')
     const existing = this.database.prepare('SELECT text_content,content_payload_json,sync_state,send_at_millis FROM record_cache WHERE user_id=? AND record_uid=?').get(userId,pending.recordUid)
     // A receipt retry must leave a confirmed cache projection intact.
     if (existing?.sync_state === 'synced' && pending.excerpt?.kind === 'forward') return
-    if (existing && existing.sync_state !== 'synced' && (pending.excerpt || existing.content_payload_json)) {
+    if (existing && existing.sync_state !== 'synced' && (pending.excerpt || pending.textFormat === 'markdown' || existing.content_payload_json)) {
       if (existing.text_content !== pending.textContent || existing.content_payload_json !== contentPayloadJson
         || (pending.excerpt?.kind === 'forward' && existing.send_at_millis !== pending.sendAtMillis)) {
         throw new Error('发送内容已冻结，请使用原内容重试')
@@ -1364,7 +1384,7 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
         updated_at_millis = excluded.updated_at_millis
     `).run(
       userId, item.recordUid, item.sendAtMillis, item.title, item.textContent,
-      item.templateKind, item.status, item.version, item.sendAtMillis || now, now, item.avatarRef ?? null, item.senderName ?? null, item.excerpt ? JSON.stringify({excerpt:item.excerpt}) : null,
+      item.templateKind, item.status, item.version, item.sendAtMillis || now, now, item.avatarRef ?? null, item.senderName ?? null, this.contentPayloadJson(item.excerpt, item.textFormat),
     )
   }
 

@@ -2917,11 +2917,15 @@ export class ArkmeSdk {
       botMentions?: readonly ArkmeBotMentionInput[]
       botRefs?: readonly string[]
       expectedUserId?: number
+      textFormat?: 'plain' | 'markdown'
       signal?: AbortSignal
     } = {},
   ): Promise<ArkmeSourceSendResult> {
     if (sourceRef.trim() === '' || textContent.trim() === '') {
       throw new TypeError('Arkme source reference and text must not be empty')
+    }
+    if (options.textFormat !== undefined && options.textFormat !== 'plain' && options.textFormat !== 'markdown') {
+      throw new TypeError('Invalid Arkme textFormat')
     }
     return await this.call<ArkmeSourceSendResult>('source.send-text', {
       sourceRef,
@@ -2935,6 +2939,7 @@ export class ArkmeSdk {
       ...(options.humanMentions === undefined ? {} : { humanMentions: options.humanMentions }),
       ...(options.botMentions === undefined ? {} : { botMentions: options.botMentions }),
       ...(options.botRefs === undefined ? {} : { botRefs: options.botRefs }),
+      ...(options.textFormat === undefined ? {} : { textFormat: options.textFormat }),
       ...expectedUserIdParam(options.expectedUserId),
     }, options.signal)
   }
@@ -3892,11 +3897,15 @@ export class ArkmeSdk {
 
   async createText(
     textContent: string,
-    options: { recordUid?: string; signal?: AbortSignal } = {},
+    options: { recordUid?: string; textFormat?: 'plain' | 'markdown'; signal?: AbortSignal } = {},
   ): Promise<ArkmeCreateTextResult> {
+    if (options.textFormat !== undefined && options.textFormat !== 'plain' && options.textFormat !== 'markdown') {
+      throw new TypeError('Invalid Arkme textFormat')
+    }
     return await this.call<ArkmeCreateTextResult>('records.create', {
       recordUid: options.recordUid ?? crypto.randomUUID(),
       textContent,
+      ...(options.textFormat === undefined ? {} : { textFormat: options.textFormat }),
     }, options.signal)
   }
 
