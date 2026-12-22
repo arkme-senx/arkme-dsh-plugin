@@ -1,4 +1,4 @@
-// PARITY_SPEC: docs/feature-parity/background-sound-progressive-status.md@v1
+// PARITY_SPEC: docs/feature-parity/background-sound-progressive-status.md@v1 | docs/feature-parity/member-join-display-name.md@v1
 import { ChatReadRecovery } from '../chat-read-recovery.js'
 import {
   buildStickerMetaWire,
@@ -1407,6 +1407,7 @@ function memberJoinSource(extra: Record<string, unknown>) {
     'inviter_user_id', 'inviter_id', 'invite_from_user_id', 'creator_user_id', 'creator',
   ]) || firstInteger(nested, ['user_id', 'owner_id', 'sid', 'id', 'creator_user_id'])
   const displayName = firstJoinDisplayName(extra, [
+    ...(['direct_add', 'invite_accept'].includes(canonicalSource) ? ['join_actor_display_name'] : []),
     'inviter_display_name', 'inviter_name', 'invite_from_display_name', 'creator_display_name', 'creator_name',
   ]) || firstJoinDisplayName(nested, ['display_name', 'nick_name', 'nickname', 'name'])
   const sourceType = canonicalSource || firstJoinDisplayName(extra, ['join_source_type', 'join_action', 'source_type', 'action']).toLowerCase()
@@ -8101,12 +8102,13 @@ nextPublic = next
     profileBudgetMillis = 400, onProfileTimeout?: () => void,
   ): Promise<(ArkmeTimelineMemberJoinEvent | undefined)[]> {
     signal?.throwIfAborted()
+    const MEMBER_JOIN_PROFILE_BACKFILL_TIMEOUT_MS = 10_000
     // Only the current page is hydrated. ProfileService owns caching and 50-user batches.
     const rows = payloads.map(payload => {
       const userId = integerLikeValue(payload.user_id)
       const extra = parsedObject(payload.extra_json)
       const displayName = firstUsableChatMemberName([
-        payload.group_display_name, payload.display_name_snapshot,
+        payload.group_display_name, payload.display_name, payload.display_name_snapshot,
         extra.invitee_display_name, extra.joined_display_name, extra.join_display_name,
       ], userId)
       return { payload, userId, displayName, inviter: memberJoinSource(extra) }
@@ -8117,18 +8119,73 @@ nextPublic = next
     }
     const missingIds = [...new Set(rows.flatMap(row => [row.userId, row.inviter.userId]).filter(id => id > 0 && !names.has(id)))]
     if (missingIds.length) {
-      const budget = AbortSignal.timeout(profileBudgetMillis)
-      const lookupSignal = signal ? AbortSignal.any([signal, budget]) : budget
+      const backfillController = new AbortController()
+      const backfillTimeoutMs = Math.max(profileBudgetMillis, MEMBER_JOIN_PROFILE_BACKFILL_TIMEOUT_MS)
+      const backfillTimer = setTimeout(() => {
+        backfillController.abort(new DOMException('TimeoutError', 'TimeoutError'))
+      }, backfillTimeoutMs)
+      backfillTimer.unref?.()
+      const onCallerAbort = () => {
+        backfillController.abort(signal?.reason)
+      }
+      if (signal?.aborted) {
+        clearTimeout(backfillTimer)
+        signal.throwIfAborted()
+      }
+      signal?.addEventListener('abort', onCallerAbort, { once: true })
+
       let lookupFailed = false
-      const profiles = await this.profile.publicProfileSummariesByUserIds(missingIds, session, lookupSignal).catch(() => {
-        lookupFailed = true
-        return new Map()
+      let rawLookup: ReturnType<ProfileService['publicProfileSummariesByUserIds']>
+      try {
+        rawLookup = this.profile.publicProfileSummariesByUserIds(missingIds, session, backfillController.signal)
+      } catch (err) {
+        clearTimeout(backfillTimer)
+        signal?.removeEventListener('abort', onCallerAbort)
+        rawLookup = Promise.reject(err)
+      }
+      const lookupPromise = rawLookup
+        .catch(() => {
+          lookupFailed = true
+          return new Map<number, { displayName?: string }>()
+        })
+        .finally(() => {
+          clearTimeout(backfillTimer)
+          signal?.removeEventListener('abort', onCallerAbort)
+        })
+
+      let budgetTimedOut = false
+      const profiles = await new Promise<ReadonlyMap<number, { displayName?: string }>>(resolve => {
+        let settled = false
+        const finish = (value: ReadonlyMap<number, { displayName?: string }>, timedOut: boolean) => {
+          if (settled) return
+          settled = true
+          clearTimeout(budgetTimer)
+          signal?.removeEventListener('abort', onWaitAbort)
+          if (timedOut) {
+            budgetTimedOut = true
+            // Detach per-request abort once we return early so response teardown does not
+            // kill the bounded background cache fill needed by the next compensation refresh.
+            signal?.removeEventListener('abort', onCallerAbort)
+          }
+          resolve(value)
+        }
+        const budgetTimer = setTimeout(() => {
+          finish(new Map(), true)
+        }, profileBudgetMillis)
+        const onWaitAbort = () => {
+          finish(new Map(), false)
+        }
+        signal?.addEventListener('abort', onWaitAbort, { once: true })
+        void lookupPromise.then(result => {
+          finish(result, false)
+        })
       })
+
       for (const [id, profile] of profiles) {
         const name = firstUsableChatMemberName([profile.displayName], id)
         if (name) names.set(id, name)
       }
-      if ((lookupFailed || budget.aborted) && !signal?.aborted && missingIds.some(id => !names.has(id))) onProfileTimeout?.()
+      if ((lookupFailed || budgetTimedOut) && !signal?.aborted && missingIds.some(id => !names.has(id))) onProfileTimeout?.()
     }
     signal?.throwIfAborted()
     const signingKey = await this.runtime.stateStore.uniqueCode()

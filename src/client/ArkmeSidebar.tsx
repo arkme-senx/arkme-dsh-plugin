@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/member-join-display-name.md@v1 (跨端对齐必读：群聊入群提示防「群成员」退化与名录回退)
 import { arkmeTimelineConversationPreview, combineMediaPreviewPrefix, formatContentBlocksMediaMarker, normalizePreviewDisplayText } from '../message-preview.js'
 import { findConversationRecord, matchesConversationRecord, type ConversationRecordTarget } from '../timeline-record-target.js'
 import { ArkmeRecallDetail, ArkmeRecallPolicyCard, ArkmeRecallPolicyPanel, ArkmeRecalledMessage,
@@ -1483,8 +1484,15 @@ export function ArkmeMemberJoinNotice(props: {
   const visibleInvitees = arkmeVisibleMemberJoinInvitees(props.event)
   const inviteeMaxCount = visibleInvitees.length > 1 ? 10 : 14
   const renderPerson = (person: ArkmeConversationMemberJoinPerson, maxCount: number, key: string) => {
-    const label = arkmeMemberJoinDisplayName(person, maxCount)
     const member = person.memberRef === undefined ? undefined : props.membersByRef.get(person.memberRef)
+    const rawName = (person.displayName ?? '').trim()
+    const memberName = (member?.displayName ?? '').trim()
+    const resolvedPerson = !person.isSelf
+      && (rawName === '' || rawName === '群成员' || rawName === '成员')
+      && memberName !== '' && memberName !== '群成员' && memberName !== '成员'
+      ? { ...person, displayName: memberName }
+      : person
+    const label = arkmeMemberJoinDisplayName(resolvedPerson, maxCount)
     return member === undefined
       ? <span key={key} style={{ color: arkmeTheme.info, fontWeight: 500 }}>{label}</span>
       : <button key={key} type="button" style={styles.memberJoinLink}
