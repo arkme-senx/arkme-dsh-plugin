@@ -156,7 +156,7 @@ const expectedPublicMethods = [
   'markSourceRead', 'listWechatConversations', 'readWechatMessages', 'getWechatConversationDetail',
   'reportMessagePreparing', 'cancelMessagePreparing',
   'listWechatGroupMembers', 'listWechatPhones', 'listWechatCommonGroups', 'listWechatMoneyFlows',
-  'listWechatLocations', 'readImage', 'readCachedImages', 'beginJiwoLogin', 'pollJiwoLogin', 'cancelJiwoLogin',
+  'listWechatLocations', 'wechatQuery', 'readImage', 'readCachedImages', 'beginJiwoLogin', 'pollJiwoLogin', 'cancelJiwoLogin',
   'beginWechatLogin', 'pollWechatLogin', 'testLogin',
   'sendEmailBindCode', 'bindEmail', 'sendPhoneCode', 'verifyPhoneCode', 'checkPhoneUnbindEligibility', 'sendPhoneUnbindCode', 'transcribeDictation', 'realtimeDictationCommand', 'unbindPhone', 'previewCancellation', 'submitCancellation', 'resolveCancellationLogin', 'logout', 'logoutFailureFeedback', 'cachedSnapshot', 'queryCached', 'refreshLatest',
   'refreshSnapshot', 'searchRecords', 'searchRemote', 'searchHistory', 'createSearchHistory', 'searchImages', 'searchLocations',

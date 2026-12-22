@@ -353,6 +353,7 @@ import {
   downloadArkmeConversationMarkdown,
 } from './conversation-export.js'
 import { ArkmeVoiceprintSurface } from './ArkmeVoiceprintSurface.js'
+import { ArkmeWechatImportSurface } from './ArkmeWechatImportSurface.js'
 import { ArkmeNotificationCenter } from './ArkmeNotificationCenter.js'
 import { ArkmeNavigation, type ArkmeNavigationProps } from './ArkmeVirtualWorkspace.js'
 import { arkmeAuthStore } from './auth-store.js'
@@ -10878,13 +10879,14 @@ export function ArkmeSurface({
     : ui.mode === 'extensions' ? '市集'
     : ui.mode === 'notifications' ? '通知'
     : ui.mode === 'voiceprint' ? '声纹管理'
+    : ui.mode === 'wechat-import' ? '微信导入'
     : ui.mode === 'arko' || ui.mode === 'arko-home' ? 'Arko'
     : conversationBackdropVisible ? arkmeSourceDestinationLabel(selectedSource)
     : 'Arkme'
   const arkoContentVisible = authView === 'content' && (ui.mode === 'arko' || ui.mode === 'arko-home')
   const utilityContentVisible = authView === 'content'
     && (ui.mode === 'statistics' || ui.mode === 'explore' || ui.mode === 'recordings' || ui.mode === 'recording-favorites' || ui.mode === 'arrangements' || ui.mode === 'recognized-speakers' || ui.mode === 'world' || ui.mode === 'search' || ui.mode === 'extensions' || ui.mode === 'notifications'
-      || ui.mode === 'voiceprint' || ui.mode === 'calls')
+      || ui.mode === 'voiceprint' || ui.mode === 'calls' || ui.mode === 'wechat-import')
   const composerPlaceholder = arkmeComposerPlaceholderText(
     arkmeComposerPlaceholderTargetForSource(selectedSource, conversationMemberSnapshot.complete && conversationMemberSnapshot.error === undefined ? conversationMembers.length : 0),
   ) + (selectedTeamIdentity ? ` · ${tr('我 · {v0}团队', { v0: selectedTeamIdentity.team.name })}` : '')
@@ -12186,6 +12188,18 @@ export function ArkmeSurface({
             onPrivateChatOpened={activateSource}
           />
           : ui.mode === 'voiceprint' ? <ArkmeVoiceprintSurface onBack={() => { arkmeUi.showRecordings() }} />
+          : ui.mode === 'wechat-import' ? <ArkmeWechatImportSurface
+            accountScope={`${auth?.environment ?? 'unknown'}:${String(auth?.userId ?? 0)}`}
+            target={ui.wechatImportTarget}
+            onOpenBoundSource={source => {
+              arkmeUi.closeWechatImportDirectory()
+              activateSource(source)
+            }}
+            onSelectConversationRef={conversation => {
+              arkmeUi.showWechatImport({ kind: 'conversation', conversation })
+            }}
+            onBackToDirectory={() => { arkmeUi.openWechatImportDirectory() }}
+          />
           : ui.mode === 'arko' && ui.arkoThreadSessionId !== undefined ? <ArkmeArkoThreadPane
             key={`${arkmeArkoSurfaceKey(auth)}:thread:${ui.arkoThreadSessionId}`}
             sessionId={ui.arkoThreadSessionId}

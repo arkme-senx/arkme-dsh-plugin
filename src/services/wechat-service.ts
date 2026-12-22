@@ -1,5 +1,7 @@
-import { createHmac, timingSafeEqual } from 'node:crypto'
+// PARITY_SPEC: docs/feature-parity/wechat-import-sidebar-entry.md (跨端对齐必读：微信导入只读 UI 查询、不透明媒体代理与 AI Tool 隔离)
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 import type {
+  ArkmeSourceItem,
   ArkmeWechatCallFilter,
   ArkmeWechatCommonGroupPage,
   ArkmeWechatConversationDetail,
@@ -15,7 +17,33 @@ import type {
   ArkmeWechatMoneyFlowPage,
   ArkmeWechatPhonePage,
 } from '../types.js'
+import type {
+  ArkmeWechatOpenBoundChatResult,
+  ArkmeWechatQueryInput,
+  ArkmeWechatQueryResult,
+  ArkmeWechatUiCommonGroupFriend,
+  ArkmeWechatUiCommonGroupPage,
+  ArkmeWechatUiConversation,
+  ArkmeWechatUiConversationDetail,
+  ArkmeWechatUiConversationPage,
+  ArkmeWechatUiGroupMember,
+  ArkmeWechatUiGroupMemberPage,
+  ArkmeWechatUiMessage,
+  ArkmeWechatUiMessagePage,
+} from '../wechat-import-contract.js'
 import { ArkmePluginError, ServiceRuntime, clippedText, objectValue, stringValue } from './service.js'
+
+export interface WechatImportMediaRefPort {
+  issueWechatImportAvatarRef(viewerUserId: number, raw: string): string | undefined
+  issueWechatImportMediaRef(
+    viewerUserId: number,
+    input: { ossKey: string; mimeType?: string; fileName?: string; size?: number },
+  ): string | undefined
+}
+
+export interface WechatImportBoundChatResolver {
+  resolveBoundChatSource(chatSessionUid: string, signal?: AbortSignal): Promise<ArkmeSourceItem | undefined>
+}
 
 interface ArkmeWechatConversationRefPayload {
   version: 1
@@ -62,6 +90,48 @@ function optionalString(value: unknown): string | undefined {
   return text === '' ? undefined : text
 }
 
+/** Defensively normalize Unix timestamps (seconds or milliseconds) to milliseconds. */
+export function normalizeWechatTimestampMillis(value: unknown): number {
+  const num = numberValue(value)
+  if (num <= 0) return 0
+  return num < 1_000_000_000_000 ? Math.trunc(num * 1000) : Math.trunc(num)
+}
+
+function optionalNormalizedTimestampMillis(value: unknown): number | undefined {
+  const ms = normalizeWechatTimestampMillis(value)
+  return ms > 0 ? ms : undefined
+}
+
+function isWxidPlaceholder(value: string): boolean {
+  const normalized = value.trim().toLowerCase()
+  return normalized.startsWith('wxid_') || normalized.endsWith('@chatroom')
+}
+
+export function resolveWechatDisplayName(
+  candidates: readonly (string | undefined)[],
+  fallback: string,
+): string {
+  for (const candidate of candidates) {
+    const trimmed = candidate?.trim() ?? ''
+    if (trimmed !== '' && !isWxidPlaceholder(trimmed)) return trimmed
+  }
+  for (const candidate of candidates) {
+    const trimmed = candidate?.trim() ?? ''
+    if (trimmed !== '') return trimmed
+  }
+  return fallback
+}
+
+function defaultWechatMediaMimeType(msgType: number, rawMime?: string): string {
+  const trimmed = rawMime?.trim()
+  if (trimmed) return trimmed
+  if (msgType === 1) return 'image/jpeg'
+  if (msgType === 5) return 'image/gif'
+  if (msgType === 2) return 'audio/mpeg'
+  if (msgType === 3) return 'video/mp4'
+  return 'application/octet-stream'
+}
+
 function encodeOpaqueJson(value: unknown): string {
   return Buffer.from(JSON.stringify(value), 'utf8').toString('base64url')
 }
@@ -70,8 +140,429 @@ function decodeOpaqueJson(value: string): unknown {
   return JSON.parse(Buffer.from(value, 'base64url').toString('utf8'))
 }
 
+const GROUP_MEMBER_CACHE_TTL_MS = 60_000
+const GROUP_MEMBER_CACHE_MAX_ENTRIES = 16
+
 export class WechatService {
-  constructor(private readonly runtime: ServiceRuntime) {}
+  private readonly uiGroupMembersCache = new Map<string, { expiresAtMillis: number; members: readonly ArkmeWechatUiGroupMember[] }>()
+
+  constructor(
+    private readonly runtime: ServiceRuntime,
+    private readonly mediaPort?: () => WechatImportMediaRefPort | undefined,
+    private readonly boundChatResolver?: () => WechatImportBoundChatResolver | undefined,
+  ) {}
+
+  async queryUi(input: ArkmeWechatQueryInput, signal?: AbortSignal): Promise<ArkmeWechatQueryResult> {
+    switch (input.op) {
+      case 'conversations':
+        return await this.listWechatUiConversations({
+          ...(input.limit === undefined ? {} : { limit: input.limit }),
+          ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
+          ...(input.includeBound === undefined ? {} : { includeBound: input.includeBound }),
+          ...(signal === undefined ? {} : { signal }),
+        })
+      case 'messages':
+        return await this.readWechatUiMessages(input.conversationRef, {
+          ...(input.limit === undefined ? {} : { limit: input.limit }),
+          ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
+          ...(input.messageType === undefined ? {} : { messageType: input.messageType }),
+          ...(input.callType === undefined ? {} : { callType: input.callType }),
+          ...(signal === undefined ? {} : { signal }),
+        })
+      case 'detail':
+        return await this.getWechatUiConversationDetail(input.conversationRef, signal)
+      case 'groupMembers':
+        return await this.listWechatUiGroupMembers(input.conversationRef, {
+          ...(input.limit === undefined ? {} : { limit: input.limit }),
+          ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
+          ...(signal === undefined ? {} : { signal }),
+        })
+      case 'phones':
+        return await this.listWechatPhones({
+          ...(input.limit === undefined ? {} : { limit: input.limit }),
+          ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
+          ...(signal === undefined ? {} : { signal }),
+        })
+      case 'commonGroups':
+        return await this.listWechatUiCommonGroups({
+          ...(input.limit === undefined ? {} : { limit: input.limit }),
+          ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
+          ...(signal === undefined ? {} : { signal }),
+        })
+      case 'openBoundChat':
+        return await this.openBoundChat(input.conversationRef, signal)
+    }
+  }
+
+  private issueAvatarRef(userId: number, raw: unknown): string | undefined {
+    const value = stringValue(raw).trim()
+    if (value === '') return undefined
+    return this.mediaPort?.()?.issueWechatImportAvatarRef(userId, value)
+  }
+
+  private async listWechatUiConversations(
+    options: { limit?: number; cursor?: string; includeBound?: boolean; signal?: AbortSignal } = {},
+  ): Promise<ArkmeWechatUiConversationPage> {
+    const session = await this.runtime.requireSession()
+    const limit = Math.min(200, Math.max(1, Math.trunc(options.limit ?? 200)))
+    const includeBound = options.includeBound !== false
+    const scope = `ui-conversations:${includeBound ? 'all' : 'unbound'}`
+    const offset = await this.wechatOffset(options.cursor, session.userId, scope)
+    const data = await this.runtime.authenticatedRelationPost<Record<string, unknown>>(
+      '/api/v1/entity/wechat-import-conversations/list',
+      { limit, offset, include_bound: includeBound },
+      session,
+      options.signal,
+    )
+    const rawItems = listValue(data.conversations)
+    const conversations: ArkmeWechatUiConversation[] = []
+    for (const raw of rawItems) {
+      const item = objectValue(raw)
+      const importSessionKey = stringValue(item.import_session_key).trim()
+      if (importSessionKey === '') continue
+      const isGroup = booleanValue(item.ext_is_group)
+      const remark = optionalString(item.remark)
+      const nickname = optionalString(item.nickname)
+      const rawName = optionalString(item.name)
+      const name = resolveWechatDisplayName([remark, nickname, rawName], isGroup ? '未命名群聊' : '未命名私聊')
+      const avatarRef = this.issueAvatarRef(session.userId, item.avatar)
+      const boundChatSessionUid = stringValue(item.bound_chat_session_uid).trim()
+      const boundRmSubjectId = numberValue(item.bound_rm_subject_id)
+      conversations.push({
+        conversationRef: await this.sealWechatConversationRef(session.userId, importSessionKey),
+        name,
+        ...(remark === undefined ? {} : { remark }),
+        ...(nickname === undefined ? {} : { nickname }),
+        ...(avatarRef === undefined ? {} : { avatarRef }),
+        isGroup,
+        messageCount: numberValue(item.message_count),
+        lastSendAtMillis: normalizeWechatTimestampMillis(item.last_send_at),
+        isBound: boundRmSubjectId > 0 || boundChatSessionUid !== '',
+        hasBoundChat: boundChatSessionUid !== '',
+      })
+    }
+    const rawNextOffset = numberValue(data.next_offset)
+    const nextOffset = rawNextOffset > offset ? rawNextOffset : offset + rawItems.length
+    const hasMore = data.has_more === true && nextOffset > offset && rawItems.length > 0
+    return {
+      conversations,
+      total: numberValue(data.total),
+      hasMore,
+      ...(hasMore ? { nextCursor: await this.sealWechatCursor(session.userId, scope, nextOffset) } : {}),
+    }
+  }
+
+  private async readWechatUiMessages(
+    conversationRef: string,
+    options: {
+      limit?: number
+      cursor?: string
+      messageType?: ArkmeWechatMessageFilter
+      callType?: ArkmeWechatCallFilter
+      signal?: AbortSignal
+    } = {},
+  ): Promise<ArkmeWechatUiMessagePage> {
+    const session = await this.runtime.requireSession()
+    const conversation = await this.openWechatConversationRef(conversationRef, session.userId)
+    const limit = Math.min(100, Math.max(1, Math.trunc(options.limit ?? 50)))
+    const messageType = options.messageType ?? 'all'
+    const callType = options.callType ?? 'all'
+    if (callType !== 'all' && messageType !== 'call') {
+      throw new ArkmePluginError('wechat-call-filter-invalid', '微信通话类型只能与通话消息筛选一起使用', false)
+    }
+    const scope = `ui-messages:${conversation.importSessionKey}:${messageType}:${callType}`
+    const offset = await this.wechatOffset(options.cursor, session.userId, scope)
+    const msgType = messageType === 'all' ? undefined : WECHAT_FILTER_TYPES[messageType]
+    const data = await this.runtime.authenticatedRelationPost<Record<string, unknown>>(
+      '/api/v1/entity/wechat-import-conversation-records/list',
+      {
+        import_session_key: conversation.importSessionKey,
+        limit,
+        offset,
+        ...(msgType === undefined ? {} : { msg_type: msgType }),
+        ...(callType === 'all' ? {} : { call_type: callType }),
+      },
+      session,
+      options.signal,
+    )
+    const rawAvatarMap = objectValue(data.avatar_map)
+    const avatarRefBySender = new Map<string, string>()
+    for (const [senderKey, avatarRaw] of Object.entries(rawAvatarMap)) {
+      const ref = this.issueAvatarRef(session.userId, avatarRaw)
+      if (ref !== undefined) avatarRefBySender.set(senderKey.trim(), ref)
+    }
+    const rawRecords = listValue(data.records)
+    const mediaPort = this.mediaPort?.()
+    const messages: ArkmeWechatUiMessage[] = rawRecords.map((raw, index) => {
+      const item = objectValue(raw)
+      const msgTypeCode = numberValue(item.msg_type)
+      const isMe = booleanValue(item.sender_is_self)
+      const sentAtMillis = normalizeWechatTimestampMillis(item.send_at ?? item.created_at)
+      const senderId = stringValue(item.sender_id).trim()
+      const senderAvatarRef = senderId !== '' ? avatarRefBySender.get(senderId) : undefined
+      const importRecordId = stringValue(item.import_record_id).trim()
+      const recordUid = stringValue(item.record_uid).trim()
+      const fallbackHash = createHash('sha256')
+        .update(`${String(session.userId)}:${conversation.importSessionKey}:${String(offset + index)}:${String(sentAtMillis)}:${String(msgTypeCode)}`)
+        .digest('hex')
+        .slice(0, 24)
+      const recordId = importRecordId || recordUid || `wechat-rec-${fallbackHash}`
+      const ossKey = stringValue(item.oss_key).trim()
+      const mediaPath = stringValue(item.media_path).trim()
+      const rawMime = optionalString(item.mime_type)
+      const mediaDuration = optionalPositiveNumber(item.media_duration)
+      const mediaSize = optionalPositiveNumber(item.media_size)
+      let mediaRef: string | undefined
+      let imageRef: string | undefined
+      if (ossKey !== '' && mediaPort !== undefined && (msgTypeCode === 1 || msgTypeCode === 2 || msgTypeCode === 3 || msgTypeCode === 5)) {
+        const mimeType = defaultWechatMediaMimeType(msgTypeCode, rawMime)
+        const issued = mediaPort.issueWechatImportMediaRef(session.userId, {
+          ossKey,
+          mimeType,
+          fileName: mediaPath.split('/').pop() || '微信导入媒体',
+          ...(mediaSize === undefined ? {} : { size: mediaSize }),
+        })
+        if (issued !== undefined) {
+          mediaRef = issued
+          if (msgTypeCode === 1 || msgTypeCode === 5) imageRef = issued
+        }
+      }
+      return {
+        recordId,
+        content: clippedText(item.content, 8_000),
+        senderName: optionalString(item.sender_display_name) ?? (isMe ? '我' : '未知发送者'),
+        ...(senderAvatarRef === undefined ? {} : { senderAvatarRef }),
+        isMe,
+        sentAtMillis,
+        messageType: WECHAT_MESSAGE_TYPES[msgTypeCode] ?? `other_${String(msgTypeCode)}`,
+        msgTypeCode,
+        hasMedia: ossKey !== '' || mediaPath !== '',
+        ...(imageRef === undefined ? {} : { imageRef }),
+        ...(mediaRef === undefined ? {} : { mediaRef }),
+        ...(mediaDuration === undefined ? {} : { mediaDuration }),
+        ...(mediaSize === undefined ? {} : { mediaSize }),
+        ...(rawMime === undefined ? {} : { mimeType: rawMime }),
+      }
+    })
+    const rawNextOffset = numberValue(data.next_offset)
+    const nextOffset = rawNextOffset > offset ? rawNextOffset : offset + rawRecords.length
+    const hasMore = data.has_more === true && nextOffset > offset && rawRecords.length > 0
+    return {
+      conversationRef,
+      messages,
+      total: numberValue(data.total),
+      hasMore,
+      ...(hasMore ? { nextCursor: await this.sealWechatCursor(session.userId, scope, nextOffset) } : {}),
+    }
+  }
+
+  private async getWechatUiConversationDetail(
+    conversationRef: string,
+    signal?: AbortSignal,
+  ): Promise<ArkmeWechatUiConversationDetail> {
+    const session = await this.runtime.requireSession()
+    const conversation = await this.openWechatConversationRef(conversationRef, session.userId)
+    const [data, bindStatus] = await Promise.all([
+      this.runtime.authenticatedRelationPost<Record<string, unknown>>(
+        '/api/v1/entity/wechat-import-conversation-detail',
+        { import_session_key: conversation.importSessionKey },
+        session,
+        signal,
+      ),
+      this.runtime.authenticatedRelationPost<Record<string, unknown>>(
+        '/api/v1/entity/wechat-private-chat-bind-status',
+        { import_session_key: conversation.importSessionKey },
+        session,
+        signal,
+      ).catch(() => ({} as Record<string, unknown>)),
+    ])
+    const isGroup = booleanValue(data.ext_is_group)
+    const remark = optionalString(data.remark)
+    const nickname = optionalString(data.nickname)
+    const rawName = optionalString(data.name)
+    const avatarRef = this.issueAvatarRef(session.userId, data.avatar)
+    const wechatAlias = optionalString(data.wechat_alias)
+    const wechatId = optionalString(data.wechat_id)
+    const groupOwnerName = optionalString(data.group_owner_name)
+    const firstSendAtMillis = optionalNormalizedTimestampMillis(data.first_send_at)
+    const lastSendAtMillis = optionalNormalizedTimestampMillis(data.last_send_at)
+    const importedAtMillis = optionalNormalizedTimestampMillis(data.imported_at)
+    const commonGroupCount = optionalPositiveNumber(data.common_group_count)
+    const groupMemberCount = optionalPositiveNumber(data.group_member_count)
+    const groupCommonFriendCount = optionalPositiveNumber(data.group_common_friend_count)
+    const boundChatUid = stringValue(bindStatus.bound_chat_session_uid).trim()
+    const boundSubjectId = numberValue(bindStatus.bound_rm_subject_id)
+    const statusText = stringValue(bindStatus.status).trim().toLowerCase()
+    const isBound = (statusText === '' || statusText === 'success') && (boundSubjectId > 0 || boundChatUid !== '')
+    const hasBoundChat = (statusText === '' || statusText === 'success') && boundChatUid !== ''
+    return {
+      conversationRef,
+      name: resolveWechatDisplayName([remark, nickname, rawName], isGroup ? '未命名群聊' : '未命名私聊'),
+      ...(remark === undefined ? {} : { remark }),
+      ...(nickname === undefined ? {} : { nickname }),
+      ...(avatarRef === undefined ? {} : { avatarRef }),
+      isGroup,
+      ...(wechatAlias === undefined ? {} : { wechatAlias }),
+      ...(wechatId === undefined ? {} : { wechatId }),
+      messageCount: numberValue(data.message_count),
+      voiceCount: numberValue(data.voice_count),
+      imageCount: numberValue(data.image_count),
+      emojiCount: numberValue(data.emoji_count),
+      videoCount: numberValue(data.video_count),
+      ...(firstSendAtMillis === undefined ? {} : { firstSendAtMillis }),
+      ...(lastSendAtMillis === undefined ? {} : { lastSendAtMillis }),
+      ...(importedAtMillis === undefined ? {} : { importedAtMillis }),
+      ...(commonGroupCount === undefined ? {} : { commonGroupCount }),
+      ...(groupOwnerName === undefined ? {} : { groupOwnerName }),
+      ...(groupMemberCount === undefined ? {} : { groupMemberCount }),
+      ...(groupCommonFriendCount === undefined ? {} : { groupCommonFriendCount }),
+      isBound,
+      hasBoundChat,
+    }
+  }
+
+  private async listWechatUiGroupMembers(
+    conversationRef: string,
+    options: { limit?: number; cursor?: string; signal?: AbortSignal } = {},
+  ): Promise<ArkmeWechatUiGroupMemberPage> {
+    const session = await this.runtime.requireSession()
+    const conversation = await this.openWechatConversationRef(conversationRef, session.userId)
+    const limit = Math.min(100, Math.max(1, Math.trunc(options.limit ?? 50)))
+    const scope = `ui-group-members:${conversation.importSessionKey}`
+    const offset = await this.wechatOffset(options.cursor, session.userId, scope)
+    const cacheKey = `${String(session.userId)}:${conversation.importSessionKey}`
+    const now = Date.now()
+    const cached = offset > 0 ? this.uiGroupMembersCache.get(cacheKey) : undefined
+    let combined: readonly ArkmeWechatUiGroupMember[]
+    if (cached !== undefined && cached.expiresAtMillis > now) {
+      combined = cached.members
+    } else {
+      const data = await this.runtime.authenticatedRelationPost<Record<string, unknown>>(
+        '/api/v1/entity/wechat-import-group-members/list',
+        { import_session_key: conversation.importSessionKey },
+        session,
+        options.signal,
+      )
+      const mapMember = (raw: unknown, defaultIsInGroup: boolean): ArkmeWechatUiGroupMember => {
+        const item = objectValue(raw)
+        const lastSendAtMillis = optionalNormalizedTimestampMillis(item.last_send_at)
+        const avatarRef = this.issueAvatarRef(session.userId, item.avatar)
+        return {
+          name: resolveWechatDisplayName([optionalString(item.name)], '未命名群成员'),
+          ...(avatarRef === undefined ? {} : { avatarRef }),
+          messageCount: numberValue(item.message_count),
+          ...(lastSendAtMillis === undefined ? {} : { lastSendAtMillis }),
+          isOwner: booleanValue(item.is_owner),
+          isFriend: booleanValue(item.is_friend),
+          isMe: booleanValue(item.is_self),
+          isInGroup: item.is_in_group === undefined ? defaultIsInGroup : booleanValue(item.is_in_group),
+        }
+      }
+      combined = [
+        ...listValue(data.members).map(raw => mapMember(raw, true)),
+        ...listValue(data.inactive_speakers).map(raw => mapMember(raw, false)),
+      ]
+      this.uiGroupMembersCache.delete(cacheKey)
+      this.uiGroupMembersCache.set(cacheKey, {
+        expiresAtMillis: Date.now() + GROUP_MEMBER_CACHE_TTL_MS,
+        members: combined,
+      })
+      while (this.uiGroupMembersCache.size > GROUP_MEMBER_CACHE_MAX_ENTRIES) {
+        const oldest = this.uiGroupMembersCache.keys().next().value as string | undefined
+        if (oldest === undefined) break
+        this.uiGroupMembersCache.delete(oldest)
+      }
+    }
+    const page = combined.slice(offset, offset + limit)
+    const nextOffset = offset + page.length
+    const hasMore = nextOffset < combined.length
+    return {
+      conversationRef,
+      members: page,
+      total: combined.length,
+      hasMore,
+      ...(hasMore ? { nextCursor: await this.sealWechatCursor(session.userId, scope, nextOffset) } : {}),
+    }
+  }
+
+  private async listWechatUiCommonGroups(
+    options: { limit?: number; cursor?: string; signal?: AbortSignal } = {},
+  ): Promise<ArkmeWechatUiCommonGroupPage> {
+    const session = await this.runtime.requireSession()
+    const limit = Math.min(100, Math.max(1, Math.trunc(options.limit ?? 30)))
+    const scope = 'ui-common-groups'
+    const offset = await this.wechatOffset(options.cursor, session.userId, scope)
+    const data = await this.runtime.authenticatedRelationPost<Record<string, unknown>>(
+      '/api/v1/entity/wechat-import-common-groups/list',
+      { limit, offset },
+      session,
+      options.signal,
+    )
+    const rawFriends = listValue(data.friends)
+    const friends: ArkmeWechatUiCommonGroupFriend[] = []
+    for (const raw of rawFriends) {
+      const item = objectValue(raw)
+      const rawKeys = listValue(item.sample_group_keys)
+      const rawNames = listValue(item.sample_group_names)
+      const pairedKeys: string[] = []
+      const sampleGroupNames: string[] = []
+      for (let idx = 0; idx < rawKeys.length; idx += 1) {
+        const key = stringValue(rawKeys[idx]).trim()
+        if (key === '') continue
+        const name = stringValue(rawNames[idx]).trim() || `微信群聊 ${String(pairedKeys.length + 1)}`
+        pairedKeys.push(key)
+        sampleGroupNames.push(name)
+      }
+      const sampleConversationRefs = await Promise.all(pairedKeys.map(key => this.sealWechatConversationRef(session.userId, key)))
+      const lastSendAtMillis = optionalNormalizedTimestampMillis(item.last_send_at)
+      const avatarRef = this.issueAvatarRef(session.userId, item.avatar)
+      friends.push({
+        name: resolveWechatDisplayName([optionalString(item.name)], '未命名微信联系人'),
+        ...(avatarRef === undefined ? {} : { avatarRef }),
+        commonGroupCount: numberValue(item.common_group_count),
+        ...(lastSendAtMillis === undefined ? {} : { lastSendAtMillis }),
+        sampleGroupNames,
+        sampleConversationRefs,
+      })
+    }
+    const rawNextOffset = numberValue(data.next_offset)
+    const nextOffset = rawNextOffset > offset ? rawNextOffset : offset + rawFriends.length
+    const hasMore = data.has_more === true && nextOffset > offset && rawFriends.length > 0
+    return {
+      friends,
+      total: numberValue(data.total),
+      hasMore,
+      ...(hasMore ? { nextCursor: await this.sealWechatCursor(session.userId, scope, nextOffset) } : {}),
+    }
+  }
+
+  private async openBoundChat(
+    conversationRef: string,
+    signal?: AbortSignal,
+  ): Promise<ArkmeWechatOpenBoundChatResult> {
+    const session = await this.runtime.requireSession()
+    const conversation = await this.openWechatConversationRef(conversationRef, session.userId)
+    const bindStatus = await this.runtime.authenticatedRelationPost<Record<string, unknown>>(
+      '/api/v1/entity/wechat-private-chat-bind-status',
+      { import_session_key: conversation.importSessionKey },
+      session,
+      signal,
+    )
+    const statusText = stringValue(bindStatus.status).trim().toLowerCase()
+    const boundChatSessionUid = stringValue(bindStatus.bound_chat_session_uid).trim()
+    if ((statusText !== '' && statusText !== 'success') || boundChatSessionUid === '') {
+      return { available: false, reason: '该微信导入会话尚未绑定可用的即我私聊' }
+    }
+    const resolver = this.boundChatResolver?.()
+    if (resolver === undefined) {
+      return { available: false, reason: '当前客户端暂不支持直接跳转已绑定会话' }
+    }
+    const source = await resolver.resolveBoundChatSource(boundChatSessionUid, signal)
+    if (source === undefined) {
+      return { available: false, reason: '关联的即我会话已不可用或已移出会话列表' }
+    }
+    return { available: true, source }
+  }
 
   async listWechatConversations(
     options: { limit?: number; cursor?: string; signal?: AbortSignal } = {},
