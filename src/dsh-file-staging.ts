@@ -853,14 +853,16 @@ function formatByteSize(bytes: number): string {
   return `${String(bytes)} B`
 }
 
-const REPLY_REJECT_PATTERN = /(?:取消|算了|不用|不要|别(?:暂存|导入|保存|执行|传|发|弄|做)?|拒绝|停止|放弃|不行|不可以|不对|不需要|不暂存|不导入|不确认|不同意|先不|暂不|撤回|停下|\b(?:no|nope|nah|cancel|cancelled|canceled|stop|abort|deny|denied|reject|rejected|decline|skip|never\s*mind|nevermind|don't|do\s+not)\b)/iu
+const REPLY_REJECT_PATTERN = /(?:取消|算了|不用|不要|不想|不打算|先别|别(?:暂存|导入|保存|执行|传|发|弄|做)?|拒绝|停止|放弃|不行|不可以|不对|不需要|不暂存|不导入|不确认|不同意|先不|暂不|撤回|停下|\b(?:no|nope|nah|cancel|cancelled|canceled|stop|abort|deny|denied|reject|rejected|decline|skip|never\s*mind|nevermind|don't|do\s+not)\b)/iu
 const REPLY_QUESTION_PATTERN = /(?:[?？]|吗|么|什么|哪个|为什么|多大|多少|能否|是不是|\b(?:what|why|which|how|when|where)\b)/iu
-const REPLY_APPROVE_EXACT_ZH = /^(?:(?:嗯+|好(?:的|吧|呀|的呀|嘞)?|行(?:吧|呀)?|可以(?:的|呀)?|没问题|是(?:的)?|对(?:的)?|确认|同意|批准|允许|继续|执行|暂存|导入|就按这个(?:来|办)?)(?:[，,、\s]*(?:确认|同意|批准|允许|暂存|导入|继续|执行|处理|吧|呀|谢谢|感谢|请继续|请暂存|请导入|暂存吧|导入吧|继续吧|执行吧|就按这个来?)){0,3})$/u
-const REPLY_APPROVE_EXACT_EN = /^(?:(?:yes|yep|yeah|ok|okay|sure|confirm|confirmed|approve|approved|allow|proceed|go\s+ahead|do\s+it|stage\s+it|looks\s+good|lgtm)(?:[\s,]*(?:please|thanks|thank\s+you|confirm|approve|proceed|go\s+ahead|do\s+it|stage(?:\s+(?:it|them|the\s+files?))?|staging)){0,2})$/iu
+const REPLY_APPROVE_ACTION_ZH = /^(?:(?:嗯|好(?:的|吧)?|行|可以|没问题|是(?:的)?|对(?:的)?|请|直接)[，,、\s]*)?(?:(?:确认|同意|批准|允许)[，,、\s]*(?:暂存|导入)(?:[，,、\s]*(?:吧|呀|到本地|到即我|这些文件|这些图片|文件|图片|它们|谢谢))?|(?:暂存|导入)(?:吧|到本地|到即我|这些文件|这些图片|文件|图片|它们|一下)(?:[，,、\s]*(?:吧|谢谢))?)$/u
+const REPLY_APPROVE_ACTION_EN = /^(?:(?:yes|yep|yeah|ok|okay|sure|please)[,\s]+)?(?:(?:confirm|confirmed|approve|approved|allow)\s+(?:staging|stage|importing|import)(?:\s+(?:it|them|this|these|the\s+(?:file|files|image|images)))?|(?:stage|import)\s+(?:it|them|this|these|the\s+(?:file|files|image|images))(?:\s+(?:locally|now|to\s+arkme))?)(?:[,\s]+(?:please|thanks|thank\s+you))?$/iu
 
 /**
  * Host-side verification of direct human messages sent after a file-staging confirmation prompt.
- * Any explicit refusal cancels the batch; unrelated chat or questions never grant staging approval.
+ * Generic affirmatives ("是的"/"好"/"yes"/"ok") are never treated as staging authorization so replies
+ * to another topic or question cannot commit a pending batch; only a single immediate reply that
+ * explicitly approves staging/importing grants execution.
  */
 export function classifyDshFileStageUserReply(
   messages: readonly { text: string }[],
@@ -870,11 +872,12 @@ export function classifyDshFileStageUserReply(
     const trimmed = message.text.trim()
     if (trimmed !== '' && REPLY_REJECT_PATTERN.test(trimmed)) return 'rejected'
   }
-  const latest = messages[messages.length - 1]!.text.trim()
-  if (latest === '' || latest.length > 48 || REPLY_QUESTION_PATTERN.test(latest)) return 'unrelated'
-  const stripped = latest.replace(/^[\s"'`“”‘’【】[\]()（）!！。.,，~～]+|[\s"'`“”‘’【】[\]()（）!！。.,，~～]+$/gu, '')
+  if (messages.length !== 1) return 'unrelated'
+  const single = messages[0]!.text.trim()
+  if (single === '' || single.length > 64 || /[\r\n]/u.test(single) || REPLY_QUESTION_PATTERN.test(single)) return 'unrelated'
+  const stripped = single.replace(/^[\s"'`“”‘’【】[\]()（）!！。.,，~～]+|[\s"'`“”‘’【】[\]()（）!！。.,，~～]+$/gu, '')
   if (stripped === '') return 'unrelated'
-  if (REPLY_APPROVE_EXACT_ZH.test(stripped) || REPLY_APPROVE_EXACT_EN.test(stripped)) return 'approved'
+  if (REPLY_APPROVE_ACTION_ZH.test(stripped) || REPLY_APPROVE_ACTION_EN.test(stripped)) return 'approved'
   return 'unrelated'
 }
 
@@ -885,7 +888,7 @@ export function formatDshFileStageConfirmationQuestion(batch: ArkmeToolStagePrep
       : `工作区：${item.displayLabel}`
     return `${String(index + 1)}. ${item.fileName}（${origin}，${formatByteSize(item.size)}）`
   })
-  return `是否确认将以下 ${String(batch.items.length)} 个文件（共 ${formatByteSize(batch.totalBytes)}）暂存到当前即我账号本地？\n${lines.join('\n')}\n这一步只暂存到本地，不会上传或发送。`
+  return `是否确认将以下 ${String(batch.items.length)} 个文件（共 ${formatByteSize(batch.totalBytes)}）暂存到当前即我账号本地？\n${lines.join('\n')}\n这一步只暂存到本地，不会上传或发送。请回复「确认暂存」或「同意导入」以继续，或回复「取消」放弃。`
 }
 
 export async function prepareDshFileStaging(input: {

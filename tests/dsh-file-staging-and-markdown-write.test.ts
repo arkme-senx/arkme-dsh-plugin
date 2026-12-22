@@ -16,8 +16,8 @@ import type {
   StoredImageAttachment,
 } from '@deepseek-ai/dsh-attachment'
 import { LocalAttachmentStore } from '@deepseek-ai/dsh-attachment-local'
-import { ToolCallId as CallId } from '@deepseek-ai/dsh-llm'
-import { SessionId } from '@deepseek-ai/dsh-session'
+import { ToolCallId as CallId, createToolResultMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
+import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import sharp from 'sharp'
@@ -672,7 +672,7 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
       await writeFile(join(outside, 'swapped.png'), swappedPng)
       await symlink(join(outside, 'swapped.png'), targetFile)
 
-      events.push({ type: 'user/message', data: { id: 'u2', source: { kind: 'user' }, content: [{ type: 'text', text: '确认' }] } })
+      events.push({ type: 'user/message', data: { id: 'u2', source: { kind: 'user' }, content: [{ type: 'text', text: '确认暂存' }] } })
       const committed = await run('confirm-valid', ['assets/photo.png', 'assets/safe.svg'])
       expect(committed.isError).toBe(false)
 
@@ -690,7 +690,7 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
       const prepAccount = await run('prep-acct', ['assets/photo.png'])
       expect(String(prepAccount.isError ? '' : prepAccount.value)).toContain('confirmation_required')
       userIdRef.current = 99
-      events.push({ type: 'user/message', data: { id: 'u4', source: { kind: 'user' }, content: [{ type: 'text', text: '确认' }] } })
+      events.push({ type: 'user/message', data: { id: 'u4', source: { kind: 'user' }, content: [{ type: 'text', text: '确认暂存' }] } })
       const switched = await run('confirm-acct', ['assets/photo.png'])
       expect(switched.isError).toBe(true)
       expect(await readdir(join(root, 'files', '.tool-staging', '7')).catch(() => [])).toEqual([])
@@ -1029,6 +1029,402 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
         expect(discarded).toEqual(['interrupted-batch', 'expired-batch'])
       } finally {
         confirmation.dispose()
+      }
+    } finally {
+      owner.dispose()
+      await owner.settled()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects generic affirmatives ("是的"/"好") from another topic Q&A, proactively destroys snapshots on refusal/topic-switch via session/event, and commits explicit staging approval exactly once (R3-001)', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'arkme r3-001 confirm '))
+    const userIdRef = { current: 88 }
+    const workspaceDir = join(root, 'workspace')
+    await mkdir(workspaceDir, { recursive: true })
+    await writeFile(join(workspaceDir, 'chart.png'), await makeRealThumbnailPng(48))
+
+    const ctx = new Context()
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(ToolRuntime)
+    await ctx.plugin(SessionStore)
+
+    const owner = new FileTransfers(join(root, 'files'), {
+      currentUser: async () => userIdRef.current,
+      retainedFileRefs: async () => [],
+      validateSource: async () => 'send_to_self:self',
+      upload: async () => { throw new Error('unused') },
+      send: async () => { throw new Error('unused') },
+      fetchMedia: async () => { throw new Error('unused') },
+    }, 100 * 1024 * 1024)
+
+    const ports = {
+      fileCapabilities: owner.capabilities.bind(owner),
+      fileSessionUser: async () => userIdRef.current,
+      fileList: owner.files.bind(owner),
+      fileSendTasks: owner.tasks.bind(owner),
+      fileStageBytes: owner.stageBytes.bind(owner),
+      fileStageSnapshotCreate: owner.createToolStagingSnapshot.bind(owner),
+      fileStageSnapshotCommit: owner.commitToolStagingSnapshot.bind(owner),
+      fileStageSnapshotDiscard: owner.discardToolStagingBatch.bind(owner),
+      fileRemove: owner.remove.bind(owner),
+      fileSend: owner.enqueue.bind(owner),
+      fileSendRetry: owner.retry.bind(owner),
+      fileSendDiscard: owner.discard.bind(owner),
+      fileSendReconcile: owner.reconcile.bind(owner),
+      fileOpenLocal: owner.openLocal.bind(owner),
+      fileReceive: owner.reception.bind(owner),
+      fileSearch: async () => ({ items: [], hasMore: false }),
+    } as unknown as ArkmeToolPorts
+
+    const mounted = await ctx.plugin(Object.assign(
+      (toolCtx: Context) => { registerArkmeTools(toolCtx, ports, 'business') },
+      { inject: ['tools', 'systemPrompt'] },
+    ))
+
+    const signal = new AbortController().signal
+    const stagingDir = join(root, 'files', '.tool-staging', '88')
+    const stageArgs = { workspace_paths: ['chart.png'] }
+    let seqCall = 0
+    const invokeOnSession = async (session: ReturnType<SessionStore['create']>, agent: Agent) => {
+      const callId = CallId(`stage-live-${String(++seqCall)}`)
+      const call = session.append('tool/call', { turn: 1, step: seqCall, callId, name: 'arkme_file_stage', arguments: JSON.stringify(stageArgs) })
+      const result = await ctx.tools.execute({ callId, name: 'arkme_file_stage', arguments: stageArgs, agent, signal })
+      session.append('tool/result', {
+        turn: 1,
+        step: seqCall,
+        message: createToolResultMessage({ callId, content: result.content, isError: result.isError }),
+      }, { surfaceOp: 'append', sourceEventSeqs: [call.seq] })
+      return result
+    }
+
+    try {
+      // A. Detached/multi-turn sidetrack Q&A: pending staging -> unrelated weather Q&A -> user replies "是的" or "好".
+      for (const replyText of ['是的', '好', 'ok', '确认'] as const) {
+        const events = sessionEvents([
+          { type: 'user/message', data: { id: `u-init-${replyText}`, source: { kind: 'user' }, content: [{ type: 'text', text: '把 chart.png 暂存到即我' }] } },
+        ])
+        const detachedAgent = {
+          id: SessionId(`sidetrack-${replyText}`),
+          session: { header: { cwd: workspaceDir }, get events() { return events } },
+        } as unknown as Agent
+
+        const prep = await ctx.tools.execute({
+          callId: CallId(`prep-${replyText}`),
+          name: 'arkme_file_stage',
+          arguments: stageArgs,
+          agent: detachedAgent,
+          signal,
+        })
+        expect(prep.isError).toBe(false)
+        expect(String(prep.isError ? '' : prep.value)).toContain('confirmation_required')
+        events.push({
+          type: 'tool/result',
+          surfaceOp: 'append',
+          data: {
+            turn: 1,
+            step: 1,
+            message: createToolResultMessage({ callId: CallId(`prep-${replyText}`), content: prep.content, isError: false }),
+          },
+        })
+        expect(await readdir(stagingDir)).toHaveLength(1)
+
+        // Insert another topic Q&A: user switches to weather, assistant asks follow-up, user says "是的"/"好"/"ok"/"确认".
+        events.push({ type: 'user/message', data: { id: `u-weather-${replyText}`, source: { kind: 'user' }, content: [{ type: 'text', text: '顺便查一下今天天气' }] } })
+        events.push({ type: 'assistant/message', data: { turn: 2, step: 1, message: { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: '要查北京的天气吗？' }] } } })
+        events.push({ type: 'user/message', data: { id: `u-yes-${replyText}`, source: { kind: 'user' }, content: [{ type: 'text', text: replyText }] } })
+
+        const erroneousRetry = await ctx.tools.execute({
+          callId: CallId(`err-${replyText}`),
+          name: 'arkme_file_stage',
+          arguments: stageArgs,
+          agent: detachedAgent,
+          signal,
+        })
+        expect(erroneousRetry.isError).toBe(true)
+        expect(await owner.files()).toHaveLength(0)
+        expect(await readdir(stagingDir).catch(() => [])).toEqual([])
+      }
+
+      // B. Single-turn bare "是的" / "好" without explicit staging action also must NEVER commit.
+      const liveSession = ctx.sessions.create(SessionId('live-session-stage'), { meta: { cwd: workspaceDir } })
+      const liveAgent = { id: liveSession.id, session: liveSession } as unknown as Agent
+      liveSession.append('user/message', createUserMessage({ content: [{ type: 'text', text: '暂存 chart.png' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+
+      const prep1 = await invokeOnSession(liveSession, liveAgent)
+      expect(prep1.isError).toBe(false)
+      expect(String(prep1.isError ? '' : prep1.value)).toContain('confirmation_required')
+      expect(await readdir(stagingDir)).toHaveLength(1)
+
+      liveSession.append('user/message', createUserMessage({ content: [{ type: 'text', text: '是的' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+      const bareYes = await invokeOnSession(liveSession, liveAgent)
+      expect(bareYes.isError).toBe(false)
+      expect(String(bareYes.isError ? '' : bareYes.value)).toContain('confirmation_required')
+      expect(await owner.files()).toHaveLength(0)
+
+      // C. Live session/event proactive refusal cleanup: user says "不要，取消暂存" and model stops WITHOUT calling the tool again!
+      liveSession.append('user/message', createUserMessage({ content: [{ type: 'text', text: '不要，取消暂存' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+      await new Promise(resolve => setTimeout(resolve, 40))
+      expect(await readdir(stagingDir).catch(() => [])).toEqual([])
+      // Even if a stubborn model still calls arkme_file_stage in the same turn, it gets rejected without re-staging files.
+      const stubbornAfterRefuse = await invokeOnSession(liveSession, liveAgent)
+      expect(stubbornAfterRefuse.isError).toBe(true)
+      expect(await readdir(stagingDir).catch(() => [])).toEqual([])
+      expect(await owner.files()).toHaveLength(0)
+      liveSession.append('turn/end', { turn: 2, reason: { kind: 'completed' } })
+
+      // D. Live session/event proactive topic-switch cleanup: user asks about weather and turn ends -> snapshot cleared immediately without TTL!
+      liveSession.append('user/message', createUserMessage({ content: [{ type: 'text', text: '还是暂存 chart.png 吧' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+      const prep2 = await invokeOnSession(liveSession, liveAgent)
+      expect(prep2.isError).toBe(false)
+      expect(await readdir(stagingDir)).toHaveLength(1)
+      liveSession.append('turn/end', { turn: 3, reason: { kind: 'completed' } })
+      // Ending the prepare turn before any user reply keeps the batch alive.
+      expect(await readdir(stagingDir)).toHaveLength(1)
+
+      liveSession.append('user/message', createUserMessage({ content: [{ type: 'text', text: '先帮我查一下北京天气' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+      liveSession.append('turn/end', { turn: 4, reason: { kind: 'completed' } })
+      await new Promise(resolve => setTimeout(resolve, 40))
+      expect(await readdir(stagingDir).catch(() => [])).toEqual([])
+      expect(await owner.files()).toHaveLength(0)
+
+      // E. Fresh confirmation + explicit "确认暂存" commits exactly once; a subsequent call starts fresh rather than replaying.
+      liveSession.append('user/message', createUserMessage({ content: [{ type: 'text', text: '把 chart.png 暂存到本地' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+      const prep3 = await invokeOnSession(liveSession, liveAgent)
+      expect(prep3.isError).toBe(false)
+      expect(String(prep3.isError ? '' : prep3.value)).toContain('confirmation_required')
+      liveSession.append('turn/end', { turn: 5, reason: { kind: 'completed' } })
+
+      liveSession.append('user/message', createUserMessage({ content: [{ type: 'text', text: '确认暂存' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+      const committed = await invokeOnSession(liveSession, liveAgent)
+      expect(committed.isError).toBe(false)
+      expect(String(committed.isError ? '' : committed.value)).toContain('arkme-file-v1.')
+      expect(await owner.files()).toHaveLength(1)
+      expect(await readdir(stagingDir).catch(() => [])).toEqual([])
+
+      // Re-invoking with the same args must NOT replay the committed batch; it asks for fresh confirmation.
+      const replayAttempt = await invokeOnSession(liveSession, liveAgent)
+      expect(replayAttempt.isError).toBe(false)
+      expect(String(replayAttempt.isError ? '' : replayAttempt.value)).toContain('confirmation_required')
+      expect(await owner.files()).toHaveLength(1)
+    } finally {
+      await mounted.dispose()
+      owner.dispose()
+      await owner.settled()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('preserves both committed staged files and interleaved background task state updates on disk, rolls back failed index saves cleanly, and guards manifest/concurrent/account-switch edges (R3-002)', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'arkme r3-002 persist '))
+    const userIdRef = { current: 77 }
+    let releaseUpload!: () => void
+    let uploadStarted!: () => void
+    const uploadStartedPromise = new Promise<void>(resolve => { uploadStarted = resolve })
+    const uploadGate = new Promise<void>(resolve => { releaseUpload = resolve })
+
+    const makePorts = () => ({
+      currentUser: async () => userIdRef.current,
+      retainedFileRefs: async () => [],
+      validateSource: async () => 'send_to_self:self',
+      upload: async (_path: string, file: { fileName: string; mimeType: string; size: number; fileKind: 1 | 2 | 3 | 4 }) => {
+        uploadStarted()
+        await uploadGate
+        return { ...file, fileAssetUid: 'asset-bg-task-1' }
+      },
+      send: async (task: { sourceRef: string; recordUid: string }) => ({
+        kind: 'owner_accepted' as const,
+        result: { sourceRef: task.sourceRef, itemUid: task.recordUid, status: 1, localState: 'synced' as const },
+      }),
+      fetchMedia: async () => { throw new Error('unused') },
+    })
+
+    const owner = new FileTransfers(join(root, 'files'), makePorts(), 100 * 1024 * 1024)
+    try {
+      // 1. Seed one existing file and enqueue a background send task that will call save(userId, state) outside exclusive().
+      const existingFile = await owner.stageBytes(Buffer.from('existing-payload').toString('base64'), {
+        fileName: 'existing.txt',
+        mimeType: 'text/plain',
+      })
+      const sendTask = await owner.enqueue({
+        sourceRef: 'self:1',
+        fileRefs: [existingFile.fileRef],
+        content: { title: '', textContent: 'bg send', displayKind: 0 },
+        recordUid: '11111111-1111-4111-8111-111111111111',
+        relationUid: '22222222-2222-4222-8222-222222222222',
+      })
+      await uploadStartedPromise
+
+      // Prepare a new tool-staging batch while the background upload is active.
+      const batchId = '88888888-8888-4888-8888-888888888881'
+      const pngBytes = makeLargePngBytes(12 * 1024, 0x5c)
+      const snap = await owner.createToolStagingSnapshot(77, batchId, pngBytes, {
+        maxBytes: 1024 * 1024,
+        expectedBytes: pngBytes.byteLength,
+      })
+      const batch = {
+        version: 1 as const,
+        expectedUserId: 77,
+        batchId,
+        expiresAtMillis: Date.now() + 60_000,
+        totalBytes: snap.size,
+        items: [{
+          snapshotId: snap.snapshotId,
+          sourceKind: 'workspace_path' as const,
+          displayLabel: 'concurrent.png',
+          fileName: 'concurrent.png',
+          mimeType: 'image/png',
+          size: snap.size,
+          sha256: snap.sha256,
+        }],
+      }
+
+      // Release the background upload right alongside commitToolStagingSnapshot AND fire a duplicate concurrent commit call.
+      releaseUpload()
+      const [commitA, commitB] = await Promise.allSettled([
+        owner.commitToolStagingSnapshot(batch),
+        owner.commitToolStagingSnapshot(batch),
+      ])
+      const fulfilled = [commitA, commitB].filter((r): r is PromiseFulfilledResult<Awaited<ReturnType<FileTransfers['commitToolStagingSnapshot']>>> => r.status === 'fulfilled')
+      const rejected = [commitA, commitB].filter((r): r is PromiseRejectedResult => r.status === 'rejected')
+      expect(fulfilled).toHaveLength(1)
+      expect(rejected).toHaveLength(1)
+      expect(rejected[0]!.reason).toMatchObject({ code: 'file-stage-batch-consumed' })
+      const committedRef = fulfilled[0]!.value[0]!.fileRef
+
+      await owner.settled()
+
+      // Re-open from disk with a brand-new FileTransfers instance: BOTH the newly staged file AND the sent task MUST be present!
+      const reloaded = new FileTransfers(join(root, 'files'), makePorts(), 100 * 1024 * 1024)
+      try {
+        const diskFiles = await reloaded.files()
+        expect(diskFiles.map(f => f.fileRef)).toContain(existingFile.fileRef)
+        expect(diskFiles.map(f => f.fileRef)).toContain(committedRef)
+        const diskTasks = await reloaded.tasks()
+        const savedTask = diskTasks.find(t => t.taskRef === sendTask.taskRef)
+        expect(savedTask?.state).toBe('sent')
+        expect(savedTask?.files[0]?.asset?.fileAssetUid).toBe('asset-bg-task-1')
+      } finally {
+        reloaded.dispose()
+        await reloaded.settled()
+      }
+
+      // 2. Late account switch right before state.json persistence rolls back renamed target files & never updates state.json.
+      let userChecks = 0
+      const switchingOwner = new FileTransfers(join(root, 'files-switch'), {
+        currentUser: async () => {
+          userChecks += 1
+          // Trigger account switch on the 4th assertUser right after file rename and before writeState.
+          return userChecks >= 4 ? 99 : 77
+        },
+        retainedFileRefs: async () => [],
+        validateSource: async () => 'send_to_self:self',
+        upload: async () => { throw new Error('unused') },
+        send: async () => { throw new Error('unused') },
+        fetchMedia: async () => { throw new Error('unused') },
+      }, 100 * 1024 * 1024)
+      try {
+        const switchBatchId = '88888888-8888-4888-8888-888888888882'
+        const switchSnap = await switchingOwner.createToolStagingSnapshot(77, switchBatchId, pngBytes, {
+          maxBytes: 1024 * 1024,
+          expectedBytes: pngBytes.byteLength,
+        })
+        userChecks = 0
+        await expect(switchingOwner.commitToolStagingSnapshot({
+          version: 1,
+          expectedUserId: 77,
+          batchId: switchBatchId,
+          expiresAtMillis: Date.now() + 60_000,
+          totalBytes: switchSnap.size,
+          items: [{
+            snapshotId: switchSnap.snapshotId,
+            sourceKind: 'workspace_path',
+            displayLabel: 'late-switch.png',
+            fileName: 'late-switch.png',
+            mimeType: 'image/png',
+            size: switchSnap.size,
+            sha256: switchSnap.sha256,
+          }],
+        })).rejects.toMatchObject({ code: 'file-account-changed' })
+
+        // Verify zero orphaned arkme-file-v1.* files remain in user 77 directory and state.json has no uncommitted refs.
+        const user77Entries = await readdir(join(root, 'files-switch', '77')).catch(() => [])
+        expect(user77Entries.filter(name => name.startsWith('arkme-file-v1.'))).toEqual([])
+      } finally {
+        switchingOwner.dispose()
+        await switchingOwner.settled()
+      }
+
+      // 3. Index persistence failure rolls back published targets and leaves memory & disk clean.
+      const rollbackRoot = join(root, 'files-fail-save')
+      const failOwner = new FileTransfers(rollbackRoot, makePorts(), 100 * 1024 * 1024)
+      try {
+        expect(await failOwner.files()).toEqual([])
+        const failBatchId = '88888888-8888-4888-8888-888888888884'
+        const failSnap = await failOwner.createToolStagingSnapshot(77, failBatchId, pngBytes, {
+          maxBytes: 1024 * 1024,
+          expectedBytes: pngBytes.byteLength,
+        })
+        // Block rename(temporary, state.json) by placing a non-empty directory at state.json.
+        await mkdir(join(rollbackRoot, '77', 'state.json', 'blocker'), { recursive: true })
+        await expect(failOwner.commitToolStagingSnapshot({
+          version: 1,
+          expectedUserId: 77,
+          batchId: failBatchId,
+          expiresAtMillis: Date.now() + 60_000,
+          totalBytes: failSnap.size,
+          items: [{
+            snapshotId: failSnap.snapshotId,
+            sourceKind: 'workspace_path' as const,
+            displayLabel: 'fail-save.png',
+            fileName: 'fail-save.png',
+            mimeType: 'image/png',
+            size: failSnap.size,
+            sha256: failSnap.sha256,
+          }],
+        })).rejects.toMatchObject({ code: 'file-stage-io-failed' })
+        expect(await failOwner.files()).toEqual([])
+        const entriesAfterFail = await readdir(join(rollbackRoot, '77'))
+        expect(entriesAfterFail.filter(name => name.startsWith('arkme-file-v1.'))).toEqual([])
+      } finally {
+        failOwner.dispose()
+        await failOwner.settled().catch(() => {})
+      }
+
+      // 4. recoverAbortedCommitManifest preserves commit-refs.json when state.json is temporarily unreadable, then cleans once healthy.
+      const manifestRoot = join(root, 'files-manifest-retry')
+      const orphanRef = 'arkme-file-v1.11111111-2222-4333-8444-555555555555'
+      const manifestBatchDir = join(manifestRoot, '.tool-staging', '77', '88888888-8888-4888-8888-888888888885')
+      await mkdir(join(manifestRoot, '77'), { recursive: true })
+      await mkdir(manifestBatchDir, { recursive: true })
+      await writeFile(join(manifestRoot, '77', orphanRef), Buffer.from('orphan-data'))
+      await writeFile(join(manifestBatchDir, 'commit-refs.json'), JSON.stringify({ version: 1, refs: [orphanRef] }))
+      // Corrupt state.json first so state(77) fails during first prune attempt.
+      await writeFile(join(manifestRoot, '77', 'state.json'), '{broken-json')
+      const brokenReader = new FileTransfers(manifestRoot, makePorts(), 100 * 1024 * 1024)
+      try {
+        await brokenReader.createToolStagingSnapshot(77, '88888888-8888-4888-8888-888888888886', new Uint8Array([1, 2, 3]), {
+          maxBytes: 1024,
+          expectedBytes: 3,
+        })
+        // Manifest MUST still exist because state.json could not be loaded!
+        expect(await readdir(manifestBatchDir)).toContain('commit-refs.json')
+        expect(await readdir(join(manifestRoot, '77'))).toContain(orphanRef)
+      } finally {
+        brokenReader.dispose()
+        await brokenReader.settled()
+      }
+      // Restore valid empty state.json and run resume() on a healthy instance -> orphan AND manifest are now cleaned!
+      await writeFile(join(manifestRoot, '77', 'state.json'), JSON.stringify({ version: 1, files: {}, tasks: [], originals: {} }))
+      const healthyReader = new FileTransfers(manifestRoot, makePorts(), 100 * 1024 * 1024)
+      try {
+        await healthyReader.resume()
+        await new Promise(resolve => setTimeout(resolve, 40))
+        expect(await readdir(join(manifestRoot, '77'))).not.toContain(orphanRef)
+        expect(await readdir(manifestBatchDir).catch(() => [])).toEqual([])
+      } finally {
+        healthyReader.dispose()
+        await healthyReader.settled()
       }
     } finally {
       owner.dispose()

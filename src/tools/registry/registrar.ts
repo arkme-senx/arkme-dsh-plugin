@@ -412,6 +412,17 @@ export function registerArkmeTools(
   if (typeof ctx.effect === 'function') {
     ctx.effect(() => () => { coreConversation.dispose() })
   }
+  if (typeof ctx.on === 'function') {
+    ctx.on('session/event', (session, event) => {
+      coreConversation.observeSessionEvent(session, event)
+    }, { global: true })
+    ctx.on('agent/disposed', ({ agent }) => {
+      coreConversation.discardAgent(String(agent.id))
+    }, { global: true })
+    ctx.on('session/disposed', session => {
+      coreConversation.discardAgent(String(session.id))
+    }, { global: true })
+  }
   registerGroupGovernanceConfirmation(ctx, coreConversation, presentation)
   for (const definition of createArkmeCoreToolDefinitions(ports, profile)) {
     ctx.tools.register(withCoreConversationalConfirmation(definition, coreConversation))

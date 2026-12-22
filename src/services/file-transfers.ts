@@ -247,7 +247,11 @@ export class FileTransfers {
     this.closed = true
     this.cancelActive()
     for (const entry of [...this.toolStagingBatches.values()]) {
-      if (entry.timer !== undefined) clearTimeout(entry.timer)
+      if (entry.timer !== undefined) {
+        clearTimeout(entry.timer)
+        entry.timer = undefined
+      }
+      if (entry.inFlightOps > 0) continue
       this.toolStagingBatches.delete(this.toolStagingBatchKey(entry.userId, entry.batchId))
       void rm(this.toolStagingBatchDirectory(entry.userId, entry.batchId), { recursive: true, force: true }).catch(() => {})
     }
@@ -513,26 +517,35 @@ export class FileTransfers {
     }
     return loaded
   }
-  private save(userId: number, { textTasks: _text, ...file }: FileState): Promise<void> {
-    return this.writeState(userId, 'state.json', file)
+  private save(userId: number, state: FileState): Promise<void> {
+    return this.writeState(userId, 'state.json', () => {
+      const { textTasks: _text, ...file } = state
+      return file
+    })
   }
   private saveText(userId: number, state: FileState): Promise<void> {
-    return this.writeState(userId, 'text-sends.json', { version: 1, tasks: state.textTasks })
+    return this.writeState(userId, 'text-sends.json', () => ({ version: 1, tasks: state.textTasks }))
   }
   private saveTask(userId: number, state: FileState, task: StoredSendTask): Promise<void> {
     task.revision = (task.revision ?? 0) + 1
     return taskListKey(task) === 'textTasks' ? this.saveText(userId, state) : this.save(userId, state)
   }
-  private writeState(userId: number, name: 'state.json' | 'text-sends.json', value: object): Promise<void> {
+  private writeState(
+    userId: number,
+    name: 'state.json' | 'text-sends.json',
+    snapshot: () => object,
+    onCommitted?: () => void,
+  ): Promise<void> {
     const lane = name === 'text-sends.json' ? 'textWrites' : 'writes'
-    const data = JSON.stringify(value)
     const write = this[lane].catch(() => {}).then(async () => {
+      const data = JSON.stringify(snapshot())
       const target = join(this.root(userId), name)
       const temporary = `${target}.${randomUUID()}.tmp`
       try { await writeFile(temporary, data, { mode: 0o600 }); await rename(temporary, target) }
       finally {
         await unlink(temporary).catch(() => {})
       }
+      onCommitted?.()
     })
     this[lane] = write
     return write
@@ -991,6 +1004,8 @@ export class FileTransfers {
     const batchKey = this.toolStagingBatchKey(batch.expectedUserId, batch.batchId)
     const publishedTargetPaths: string[] = []
     let batchCommitted = false
+    let rollbackClean = true
+    let rejectedAsConsumed = false
     let ledgerEntry: ToolStagingBatchLedger | undefined
 
     try {
@@ -1008,6 +1023,7 @@ export class FileTransfers {
 
       ledgerEntry = await this.withToolStagingQuotaLock(batch.expectedUserId, async () => {
         if (this.consumedToolStagingBatches.has(batchKey)) {
+          rejectedAsConsumed = true
           throw fail('file-stage-batch-consumed', '该文件暂存批次已被消费，请勿重复提交')
         }
         let entry = this.toolStagingBatches.get(batchKey)
@@ -1196,15 +1212,24 @@ export class FileTransfers {
           }
           publishedTargetPaths.push(entry.targetPath)
         }
+        await this.assertUser(batch.expectedUserId, signal)
         const addedFiles: Record<string, StoredFile> = {}
         for (const entry of preparedFiles) addedFiles[entry.file.fileRef] = entry.file
-        const nextState: FileState = { ...state, files: { ...state.files, ...addedFiles } }
         try {
-          await this.save(batch.expectedUserId, nextState)
+          await this.writeState(
+            batch.expectedUserId,
+            'state.json',
+            () => {
+              const { textTasks: _text, ...file } = state
+              return { ...file, files: { ...file.files, ...addedFiles } }
+            },
+            () => {
+              Object.assign(state.files, addedFiles)
+            },
+          )
         } catch (error) {
           throw this.mapToolStagingFsError(error, '保存本地附件索引失败，请重试')
         }
-        Object.assign(state.files, addedFiles)
         return preparedFiles.map(entry => publicFile(entry.file))
       })
       batchCommitted = true
@@ -1212,20 +1237,32 @@ export class FileTransfers {
     } catch (error) {
       if (!batchCommitted) {
         for (const targetPath of publishedTargetPaths) {
-          await unlink(targetPath).catch(() => {})
+          try {
+            await unlink(targetPath)
+          } catch (unlinkError) {
+            if ((unlinkError as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') {
+              rollbackClean = false
+            }
+          }
         }
       }
       throw this.mapToolStagingFsError(error, '提交本地暂存文件失败，请重试')
     } finally {
-      await this.withToolStagingQuotaLock(batch.expectedUserId, async () => {
-        const entry = this.toolStagingBatches.get(batchKey)
-        if (entry !== undefined) {
-          if (ledgerEntry === entry) entry.inFlightOps = Math.max(0, entry.inFlightOps - 1)
-          if (entry.timer !== undefined) clearTimeout(entry.timer)
-          this.toolStagingBatches.delete(batchKey)
-        }
-        await rm(batchDir, { recursive: true, force: true }).catch(() => {})
-      }).catch(() => {})
+      if (!rejectedAsConsumed) {
+        await this.withToolStagingQuotaLock(batch.expectedUserId, async () => {
+          const entry = this.toolStagingBatches.get(batchKey)
+          if (entry !== undefined && (ledgerEntry === undefined || entry === ledgerEntry)) {
+            if (ledgerEntry === entry) entry.inFlightOps = Math.max(0, entry.inFlightOps - 1)
+            if (entry.inFlightOps === 0) {
+              if (entry.timer !== undefined) clearTimeout(entry.timer)
+              this.toolStagingBatches.delete(batchKey)
+            }
+          }
+          if ((batchCommitted || rollbackClean) && (this.toolStagingBatches.get(batchKey)?.inFlightOps ?? 0) === 0) {
+            await rm(batchDir, { recursive: true, force: true }).catch(() => {})
+          }
+        }).catch(() => {})
+      }
     }
   }
 
@@ -1280,13 +1317,20 @@ export class FileTransfers {
     }
     if (refs.length > 0) {
       const state = await this.state(userId).catch(() => undefined)
-      if (state !== undefined) {
-        for (const ref of refs) {
-          if (state.files[ref] === undefined) {
-            await unlink(this.path(userId, ref)).catch(() => {})
+      if (state === undefined) return true
+      let allCleaned = true
+      for (const ref of refs) {
+        if (state.files[ref] === undefined) {
+          try {
+            await unlink(this.path(userId, ref))
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') {
+              allCleaned = false
+            }
           }
         }
       }
+      if (!allCleaned) return true
     }
     await rm(batchPath, { recursive: true, force: true }).catch(() => {})
     return true
