@@ -25,10 +25,13 @@ interface PendingConfirmation {
   expiresAtMillis: number
   preparedContext: unknown
   preparedContextFingerprint: string
+  verifyPresentedPrompt?: ((assistantTexts: readonly string[], preparedContext: unknown) => boolean) | undefined
   verifyUserReply?: ((messages: readonly ArkmeDirectUserMessage[], preparedContext: unknown) => ArkmeConfirmationReplyDecision) | undefined
+  ptcPreparedSucceeded?: boolean | undefined
   publishedSeq?: number | undefined
   firstDirectUserSeq?: number | undefined
   rejectedAtSeq?: number | undefined
+  supersededAtSeq?: number | undefined
   discardPromise?: Promise<void> | undefined
   onDiscard?: ((preparedContext: unknown) => void | Promise<void>) | undefined
   expiryTimer?: ReturnType<typeof setTimeout> | undefined
@@ -44,9 +47,10 @@ export interface ArkmeDirectUserMessage {
   messageId: string
   seq: number
   text: string
+  hasAttachments: boolean
 }
 
-export type ArkmeConfirmationReplyDecision = 'approved' | 'rejected' | 'unrelated'
+export type ArkmeConfirmationReplyDecision = 'approved' | 'rejected' | 'superseded' | 'unrelated'
 
 export interface ArkmeConfirmationContextHooks<PreparedContext = unknown> {
   /** Keep invocation intent separate from the business scope requiring approval. */
@@ -54,6 +58,8 @@ export interface ArkmeConfirmationContextHooks<PreparedContext = unknown> {
   prepare(args: ToolArguments, exec: ToolExecution): PreparedContext | Promise<PreparedContext>
   /** A read-only preparation may finish immediately when it contains no writes. */
   question?(args: ToolArguments, preparedContext: PreparedContext): string | undefined
+  /** Optional Host-side check that the assistant visibly presented this exact confirmation prompt to the human before their reply. */
+  verifyPresentedPrompt?(assistantTexts: readonly string[], preparedContext: PreparedContext): boolean
   /** Optional Host-side semantic check over direct human replies published after the confirmation question. */
   verifyUserReply?(messages: readonly ArkmeDirectUserMessage[], preparedContext: PreparedContext): ArkmeConfirmationReplyDecision
   /** Release Host-held resources when a prepared confirmation is superseded, rejected, expired, or disposed. */
@@ -107,6 +113,7 @@ export class ArkmeConversationalConfirmation {
     forcePrepare?: boolean
     question: string | ((preparedContext: PreparedContext | undefined) => string | undefined)
     prepare?: () => PreparedContext | Promise<PreparedContext>
+    verifyPresentedPrompt?: ((assistantTexts: readonly string[], preparedContext: PreparedContext | undefined) => boolean) | undefined
     verifyUserReply?: ((messages: readonly ArkmeDirectUserMessage[], preparedContext: PreparedContext | undefined) => ArkmeConfirmationReplyDecision) | undefined
     onDiscard?: ((preparedContext: PreparedContext | undefined) => void | Promise<void>) | undefined
     execute(preparedContext: PreparedContext | undefined): Promise<Result>
@@ -120,6 +127,10 @@ export class ArkmeConversationalConfirmation {
     this.clearExpired()
     const argumentsFingerprint = fingerprintArguments(operationKey, input.arguments)
     let existing = this.pending.get(agentId)
+    const verifyPresentedPromptUntyped = input.verifyPresentedPrompt === undefined
+      ? undefined
+      : (assistantTexts: readonly string[], context: unknown) =>
+        input.verifyPresentedPrompt!(assistantTexts, context as PreparedContext | undefined)
     const verifyUserReplyUntyped = input.verifyUserReply === undefined
       ? undefined
       : (messages: readonly ArkmeDirectUserMessage[], context: unknown) =>
@@ -159,7 +170,7 @@ export class ArkmeConversationalConfirmation {
         return await this.prepare(
           agentId, input.agent, input.callId, input.rootCallId,
           operationKey, argumentsFingerprint, question.trim(), preparedContext,
-          verifyUserReplyUntyped, onDiscardUntyped,
+          verifyPresentedPromptUntyped, verifyUserReplyUntyped, onDiscardUntyped,
         )
       } finally {
         this.running.delete(runningKey)
@@ -176,6 +187,17 @@ export class ArkmeConversationalConfirmation {
       await existing.discardPromise
       existing = undefined
     }
+    if (existing !== undefined && existing.supersededAtSeq !== undefined) {
+      const sameSupersededOperation = existing.operationKey === operationKey
+        && existing.argumentsFingerprint === argumentsFingerprint
+      if (sameSupersededOperation && !hasLaterDirectUserMessage(input.agent, existing.supersededAtSeq)) {
+        await existing.discardPromise
+        throw new ArkmePluginError('confirmation-superseded', '用户发送了新附件，原待确认暂存批次已自动失效并清理，请针对最新目标重新发起确认', false, 409)
+      }
+      this.pending.delete(agentId)
+      await existing.discardPromise
+      existing = undefined
+    }
     if (existing === undefined) {
       return await prepare()
     }
@@ -187,10 +209,11 @@ export class ArkmeConversationalConfirmation {
       return await prepare()
     }
     if (input.forcePrepare === true) return await prepare()
-    const published = confirmationResult(input.agent, existing)
+    const events = readSessionEvents(input.agent.session)
+    const published = confirmationResultFromEvents(events, existing)
     if (published?.isError === true) return await prepare()
     if (published === undefined && input.rootCallId !== existing.preparedRootCallId) return await prepare()
-    if (published === undefined || !hasLaterDirectUserMessage(input.agent, published.seq)) {
+    if (published === undefined || directUserMessagesFromEvents(events, published.seq).length === 0) {
       return {
         status: 'confirmation_required',
         question: existing.question,
@@ -198,7 +221,7 @@ export class ArkmeConversationalConfirmation {
       }
     }
     if (input.verifyUserReply !== undefined) {
-      const laterMessages = directUserMessagesAfter(input.agent, published.seq)
+      const laterMessages = directUserMessagesFromEvents(events, published.seq)
       if (laterMessages.length === 0) {
         return {
           status: 'confirmation_required',
@@ -207,17 +230,31 @@ export class ArkmeConversationalConfirmation {
         }
       }
       for (const message of laterMessages) {
-        if (input.verifyUserReply([message], existing.preparedContext as PreparedContext | undefined) === 'rejected') {
+        const msgDecision = input.verifyUserReply([message], existing.preparedContext as PreparedContext | undefined)
+        if (msgDecision === 'rejected') {
           this.pending.delete(agentId)
           await this.discardPendingEntryAsync(existing)
           throw new ArkmePluginError('confirmation-rejected', '用户已拒绝或取消该操作，已清理待确认暂存批次', false, 409)
         }
+        if (msgDecision === 'superseded') {
+          this.pending.delete(agentId)
+          await this.discardPendingEntryAsync(existing)
+          throw new ArkmePluginError('confirmation-superseded', '用户发送了新附件，原待确认暂存批次已自动失效并清理，请针对最新目标重新发起确认', false, 409)
+        }
       }
       const firstReply = laterMessages[0]!
-      if (laterMessages.length > 1 || hasSessionMovedPastReply(input.agent, firstReply.seq, operationKey, input.callId, input.rootCallId)) {
+      if (laterMessages.length > 1 || hasSessionMovedPastReply(events, firstReply.seq, operationKey, input.callId, input.rootCallId)) {
         this.pending.delete(agentId)
         await this.discardPendingEntryAsync(existing)
         throw new ArkmePluginError('confirmation-stale', '原待确认暂存批次已因对话切换失效并清理，如需暂存请先向用户重新确认', false, 409)
+      }
+      if (input.verifyPresentedPrompt !== undefined) {
+        const presentedTexts = assistantTextsBetween(events, published.seq, firstReply.seq)
+        if (!input.verifyPresentedPrompt(presentedTexts, existing.preparedContext as PreparedContext | undefined)) {
+          this.pending.delete(agentId)
+          await this.discardPendingEntryAsync(existing)
+          throw new ArkmePluginError('confirmation-not-presented', '尚未向用户完整展示本批次文件的确认问题，已清理待确认批次，请先向用户展示确认问题后再等待明确确认', false, 409)
+        }
       }
       const decision = input.verifyUserReply([firstReply], existing.preparedContext as PreparedContext | undefined)
       if (decision === 'rejected') {
@@ -225,10 +262,16 @@ export class ArkmeConversationalConfirmation {
         await this.discardPendingEntryAsync(existing)
         throw new ArkmePluginError('confirmation-rejected', '用户已拒绝或取消该操作，已清理待确认暂存批次', false, 409)
       }
+      if (decision === 'superseded') {
+        this.pending.delete(agentId)
+        await this.discardPendingEntryAsync(existing)
+        throw new ArkmePluginError('confirmation-superseded', '用户发送了新附件，原待确认暂存批次已自动失效并清理，请针对最新目标重新发起确认', false, 409)
+      }
       if (decision === 'unrelated') {
         existing.preparedAfterSeq = lastSessionSeq(input.agent)
         existing.preparedCallId = input.callId
         existing.preparedRootCallId = input.rootCallId
+        existing.ptcPreparedSucceeded = input.callId === input.rootCallId
         existing.publishedSeq = undefined
         existing.firstDirectUserSeq = undefined
         return {
@@ -267,55 +310,41 @@ export class ArkmeConversationalConfirmation {
     if (this.running.has(JSON.stringify([agentId, pending.operationKey]))) return
     if (event.seq <= pending.preparedAfterSeq) return
 
-    let events: readonly SessionEvent[]
-    try {
-      events = readSessionEvents(session)
-    } catch {
-      return
-    }
+    // Filter by event type BEFORE ever reading the session log so streaming/step events stay O(1).
+    const eventType = event.type as string
     if (pending.publishedSeq === undefined) {
-      const published = confirmationResultFromEvents(events, pending)
-      if (published === undefined || published.isError) return
-      pending.publishedSeq = published.seq
+      if (eventType === 'tool/code-dispatch' || eventType === 'tool/ptc-dispatch') {
+        const dispatch = event.data as { rootCallId: CallId; subCallId: CallId; isError: boolean; content: readonly { type: string; text?: string }[] }
+        if (dispatch.rootCallId === pending.preparedRootCallId && dispatch.subCallId === pending.preparedCallId) {
+          if (!dispatch.isError || isPreparedConfirmation(dispatch.content, pending)) {
+            pending.ptcPreparedSucceeded = true
+          }
+        }
+        return
+      }
+      if (eventType === 'tool/result') {
+        const resolved = matchConfirmationToolResult(event, pending, pending.ptcPreparedSucceeded === true)
+        if (resolved !== undefined && !resolved.isError) pending.publishedSeq = resolved.seq
+        return
+      }
+      return
     }
     if (event.seq <= pending.publishedSeq) return
 
-    if (event.type === 'user/message' && event.data.source.kind === 'user') {
-      const laterMessages = directUserMessagesFromEvents(events, pending.publishedSeq)
-      const current = laterMessages.find(message => message.messageId === event.data.id && message.seq <= event.seq)
-        ?? laterMessages.find(message => message.seq === event.seq)
-      if (current === undefined) return
-      if (pending.rejectedAtSeq !== undefined) {
-        if (current.seq > pending.rejectedAtSeq) this.pending.delete(agentId)
-        return
-      }
-      const decision = pending.verifyUserReply([current], pending.preparedContext)
-      if (decision === 'rejected') {
-        pending.discardPromise = this.discardPendingEntryAsync(pending)
-        pending.preparedContext = undefined
-        pending.rejectedAtSeq = current.seq
-        return
-      }
-      if (pending.firstDirectUserSeq !== undefined && current.seq > pending.firstDirectUserSeq) {
-        this.pending.delete(agentId)
-        this.discardPendingEntry(pending)
-        return
-      }
-      pending.firstDirectUserSeq = current.seq
-      return
-    }
-
-    if (event.type === 'tool/call' && pending.firstDirectUserSeq !== undefined && pending.rejectedAtSeq === undefined) {
-      if (event.data.name !== pending.operationKey && event.data.name !== 'run_code'
-        && event.data.callId !== pending.preparedCallId && event.data.callId !== pending.preparedRootCallId) {
-        this.pending.delete(agentId)
-        this.discardPendingEntry(pending)
+    if (eventType === 'tool/call') {
+      if (pending.firstDirectUserSeq !== undefined && pending.rejectedAtSeq === undefined && pending.supersededAtSeq === undefined) {
+        const call = (event as SessionEvent<'tool/call'>).data
+        if (call.name !== pending.operationKey && call.name !== 'run_code'
+          && call.callId !== pending.preparedCallId && call.callId !== pending.preparedRootCallId) {
+          this.pending.delete(agentId)
+          this.discardPendingEntry(pending)
+        }
       }
       return
     }
 
-    if (event.type === 'turn/end') {
-      if (pending.rejectedAtSeq !== undefined) {
+    if (eventType === 'turn/end') {
+      if (pending.rejectedAtSeq !== undefined || pending.supersededAtSeq !== undefined) {
         this.pending.delete(agentId)
         return
       }
@@ -323,7 +352,50 @@ export class ArkmeConversationalConfirmation {
         this.pending.delete(agentId)
         this.discardPendingEntry(pending)
       }
+      return
     }
+
+    if (eventType !== 'user/message') return
+    const userEvent = event as SessionEvent<'user/message'>
+    if (userEvent.data.source.kind !== 'user') return
+
+    let events: readonly SessionEvent[]
+    try {
+      events = readSessionEvents(session)
+    } catch {
+      return
+    }
+    const laterMessages = directUserMessagesFromEvents(events, pending.publishedSeq)
+    const current = laterMessages.find(message => message.messageId === userEvent.data.id && message.seq <= userEvent.seq)
+      ?? laterMessages.find(message => message.seq === userEvent.seq)
+    if (current === undefined) return
+    if (pending.rejectedAtSeq !== undefined) {
+      if (current.seq > pending.rejectedAtSeq) this.pending.delete(agentId)
+      return
+    }
+    if (pending.supersededAtSeq !== undefined) {
+      if (current.seq > pending.supersededAtSeq) this.pending.delete(agentId)
+      return
+    }
+    const decision = pending.verifyUserReply([current], pending.preparedContext)
+    if (decision === 'rejected') {
+      pending.discardPromise = this.discardPendingEntryAsync(pending)
+      pending.preparedContext = undefined
+      pending.rejectedAtSeq = current.seq
+      return
+    }
+    if (decision === 'superseded') {
+      pending.discardPromise = this.discardPendingEntryAsync(pending)
+      pending.preparedContext = undefined
+      pending.supersededAtSeq = current.seq
+      return
+    }
+    if (pending.firstDirectUserSeq !== undefined && current.seq > pending.firstDirectUserSeq) {
+      this.pending.delete(agentId)
+      this.discardPendingEntry(pending)
+      return
+    }
+    pending.firstDirectUserSeq = current.seq
   }
 
   discardAgent(agentId: string): void {
@@ -399,6 +471,7 @@ export class ArkmeConversationalConfirmation {
     argumentsFingerprint: string,
     question: string,
     preparedContext: unknown,
+    verifyPresentedPrompt?: (assistantTexts: readonly string[], preparedContext: unknown) => boolean,
     verifyUserReply?: (messages: readonly ArkmeDirectUserMessage[], preparedContext: unknown) => ArkmeConfirmationReplyDecision,
     onDiscard?: (preparedContext: unknown) => void | Promise<void>,
   ): Promise<ArkmeConversationalConfirmationRequired> {
@@ -425,10 +498,12 @@ export class ArkmeConversationalConfirmation {
       preparedAfterSeq: lastSessionSeq(agent),
       preparedCallId: callId,
       preparedRootCallId: rootCallId,
+      ptcPreparedSucceeded: callId === rootCallId,
       question,
       expiresAtMillis,
       preparedContext: capturedContext,
       preparedContextFingerprint: fingerprintPreparedContext(operationKey, capturedContext),
+      ...(verifyPresentedPrompt === undefined ? {} : { verifyPresentedPrompt }),
       ...(verifyUserReply === undefined ? {} : { verifyUserReply }),
       ...(onDiscard === undefined ? {} : { onDiscard }),
     }
@@ -482,7 +557,9 @@ function directUserMessagesFromEvents(
       .map(block => block.text)
       .join('\n')
       .trim()
-    collected.push({ messageId: typeof event.data.id === 'string' ? event.data.id : '', seq: effectiveSeq, text })
+    const hasAttachments = event.data.content.some(block =>
+      block !== null && typeof block === 'object' && (block as { type?: unknown }).type !== 'text')
+    collected.push({ messageId: typeof event.data.id === 'string' ? event.data.id : '', seq: effectiveSeq, text, hasAttachments })
   }
   return collected
 }
@@ -491,14 +568,38 @@ export function directUserMessagesAfter(agent: Agent, preparedAfterSeq: number):
   return directUserMessagesFromEvents(readSessionEvents(agent.session), preparedAfterSeq)
 }
 
+function assistantTextsBetween(
+  events: readonly SessionEvent[],
+  afterSeq: number,
+  beforeSeq: number,
+): string[] {
+  const texts: string[] = []
+  for (const event of events) {
+    if (event.seq <= afterSeq) continue
+    if (event.seq >= beforeSeq) break
+    if (event.type !== 'assistant/message') continue
+    if (event.data.interrupted === true) continue
+    const content = event.data.message?.content
+    if (!Array.isArray(content)) continue
+    const text = content
+      .filter((block): block is { type: 'text'; text: string } =>
+        block !== null && typeof block === 'object' && block.type === 'text' && typeof (block as { text?: unknown }).text === 'string')
+      .map(block => block.text)
+      .join('\n')
+      .trim()
+    if (text !== '') texts.push(text)
+  }
+  return texts
+}
+
 function hasSessionMovedPastReply(
-  agent: Agent,
+  events: readonly SessionEvent[],
   replySeq: number,
   operationKey: string,
   currentCallId: CallId,
   currentRootCallId: CallId,
 ): boolean {
-  for (const event of readSessionEvents(agent.session)) {
+  for (const event of events) {
     if (event.seq <= replySeq) continue
     if (event.type === 'turn/end') return true
     if (event.type === 'tool/call'
@@ -525,8 +626,41 @@ function hasLaterDirectUserInput(agent: Agent, afterSeq: number): boolean {
   })
 }
 
-function confirmationResult(agent: Agent, pending: PendingConfirmation): { seq: number; isError: boolean } | undefined {
-  return confirmationResultFromEvents(readSessionEvents(agent.session), pending)
+function matchConfirmationToolResult(
+  event: SessionEvent,
+  pending: PendingConfirmation,
+  preparedSucceeded: boolean,
+): { seq: number; isError: boolean } | undefined {
+  if (event.type !== 'tool/result' || (event.surfaceOp !== undefined && event.surfaceOp !== 'append')) return undefined
+  const message = event.data.message
+  const legacy = message.content[0] as unknown as {
+    type?: string; toolCallId?: string; content?: readonly { type: string; text?: string }[]; isError?: boolean
+  } | undefined
+  const result = message.role === 'tool' ? message
+    : legacy?.type === 'tool-result' && legacy.content !== undefined ? legacy : undefined
+  if (result === undefined || result.content === undefined
+    || message.source.callId !== pending.preparedRootCallId || result.toolCallId !== pending.preparedRootCallId) {
+    return undefined
+  }
+  // MCP output schemas describe owner results, so its local confirmation is
+  // a non-execution error. Only this exact, already prepared result
+  // establishes publication; arbitrary failures still require preparation.
+  const isDirectCall = pending.preparedCallId === pending.preparedRootCallId
+  const publishedConfirmation = isDirectCall && isPreparedConfirmation(result.content, pending)
+  if (!isDirectCall && pending.verifyPresentedPrompt !== undefined) {
+    // In PTC mode, a run_code script that swallows confirmation_required and returns unrelated output
+    // must never establish publication for a strict Host-verified confirmation.
+    const rootText = result.content
+      .filter((block): block is { type: 'text'; text: string } => block.type === 'text' && typeof block.text === 'string')
+      .map(block => block.text)
+      .join('\n')
+    const rootPublishedQuestion = rootText.includes(pending.question)
+      || rootText.includes(JSON.stringify(pending.question))
+    if (!rootPublishedQuestion) {
+      return { seq: event.seq, isError: true }
+    }
+  }
+  return { seq: event.seq, isError: (result.isError === true && !publishedConfirmation) || !preparedSucceeded }
 }
 
 function confirmationResultFromEvents(events: readonly SessionEvent[], pending: PendingConfirmation): { seq: number; isError: boolean } | undefined {
@@ -543,22 +677,8 @@ function confirmationResultFromEvents(events: readonly SessionEvent[], pending: 
       if (event.data.isError && !isPreparedConfirmation(event.data.content, pending)) return { seq: event.seq, isError: true }
       preparedSucceeded = true
     }
-    if (event.type !== 'tool/result' || (event.surfaceOp !== undefined && event.surfaceOp !== 'append')) continue
-    const message = event.data.message
-    const legacy = message.content[0] as unknown as {
-      type?: string; toolCallId?: string; content?: readonly { type: string; text?: string }[]; isError?: boolean
-    } | undefined
-    const result = message.role === 'tool' ? message
-      : legacy?.type === 'tool-result' && legacy.content !== undefined ? legacy : undefined
-    if (result !== undefined && result.content !== undefined
-      && message.source.callId === pending.preparedRootCallId && result.toolCallId === pending.preparedRootCallId) {
-      // MCP output schemas describe owner results, so its local confirmation is
-      // a non-execution error. Only this exact, already prepared result
-      // establishes publication; arbitrary failures still require preparation.
-      const publishedConfirmation = pending.preparedCallId === pending.preparedRootCallId
-        && isPreparedConfirmation(result.content, pending)
-      return { seq: event.seq, isError: (result.isError === true && !publishedConfirmation) || !preparedSucceeded }
-    }
+    const matched = matchConfirmationToolResult(event as SessionEvent, pending, preparedSucceeded)
+    if (matched !== undefined) return matched
   }
   return undefined
 }

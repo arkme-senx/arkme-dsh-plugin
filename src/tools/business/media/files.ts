@@ -6,6 +6,7 @@ import {
   formatDshFileStageConfirmationQuestion,
   listSessionDirectUserAttachments,
   prepareDshFileStaging,
+  verifyDshFileStagePresentedPrompt,
   type DshAttachmentStageSelection,
 } from '../../../dsh-file-staging.js'
 import {
@@ -199,6 +200,7 @@ export const fileToolModules = [
         })
       },
       question: (_args, prepared) => formatDshFileStageConfirmationQuestion(prepared),
+      verifyPresentedPrompt: (assistantTexts, prepared) => verifyDshFileStagePresentedPrompt(assistantTexts, prepared),
       verifyUserReply: messages => classifyDshFileStageUserReply(messages),
       onDiscard: prepared => ports.fileStageSnapshotDiscard(prepared.expectedUserId, prepared.batchId),
       execute: async (_args, exec, prepared) => {

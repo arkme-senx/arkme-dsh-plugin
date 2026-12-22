@@ -855,29 +855,48 @@ function formatByteSize(bytes: number): string {
 
 const REPLY_REJECT_PATTERN = /(?:取消|算了|不用|不要|不想|不打算|先别|别(?:暂存|导入|保存|执行|传|发|弄|做)?|拒绝|停止|放弃|不行|不可以|不对|不需要|不暂存|不导入|不确认|不同意|先不|暂不|撤回|停下|\b(?:no|nope|nah|cancel|cancelled|canceled|stop|abort|deny|denied|reject|rejected|decline|skip|never\s*mind|nevermind|don't|do\s+not)\b)/iu
 const REPLY_QUESTION_PATTERN = /(?:[?？]|吗|么|什么|哪个|为什么|多大|多少|能否|是不是|\b(?:what|why|which|how|when|where)\b)/iu
-const REPLY_APPROVE_ACTION_ZH = /^(?:(?:嗯|好(?:的|吧)?|行|可以|没问题|是(?:的)?|对(?:的)?|请|直接)[，,、\s]*)?(?:(?:确认|同意|批准|允许)[，,、\s]*(?:暂存|导入)(?:[，,、\s]*(?:吧|呀|到本地|到即我|这些文件|这些图片|文件|图片|它们|谢谢))?|(?:暂存|导入)(?:吧|到本地|到即我|这些文件|这些图片|文件|图片|它们|一下)(?:[，,、\s]*(?:吧|谢谢))?)$/u
-const REPLY_APPROVE_ACTION_EN = /^(?:(?:yes|yep|yeah|ok|okay|sure|please)[,\s]+)?(?:(?:confirm|confirmed|approve|approved|allow)\s+(?:staging|stage|importing|import)(?:\s+(?:it|them|this|these|the\s+(?:file|files|image|images)))?|(?:stage|import)\s+(?:it|them|this|these|the\s+(?:file|files|image|images))(?:\s+(?:locally|now|to\s+arkme))?)(?:[,\s]+(?:please|thanks|thank\s+you))?$/iu
+const REPLY_CONFIRM_ACTION_ZH = /^(?:(?:嗯|好(?:的|吧)?|行|可以|没问题|是(?:的)?|对(?:的)?|请)[，,、\s]*)?(?:确认|同意|批准|允许)[，,、\s]*(?:暂存|导入)(?:[，,、\s]*(?:吧|呀|到本地|到即我|这些文件|这些图片|文件|图片|它们|谢谢))?$/u
+const REPLY_CONFIRM_ACTION_EN = /^(?:(?:yes|yep|yeah|ok|okay|sure|please)[,\s]+)?(?:confirm|confirmed|approve|approved|allow)\s+(?:staging|stage|importing|import)(?:\s+(?:it|them|this|these|the\s+(?:file|files|image|images)))?(?:[,\s]+(?:please|thanks|thank\s+you))?$/iu
+const PRESENTED_PROMPT_ACTION_PATTERN = /(?:暂存|导入|\b(?:stage|staging|import|importing)\b)/iu
+
+/**
+ * Verify that the assistant visibly presented this exact staging batch to the human
+ * (naming every staged file and the staging/import action) before the human replied.
+ */
+export function verifyDshFileStagePresentedPrompt(
+  assistantTexts: readonly string[],
+  batch: ArkmeToolStagePreparedBatch,
+): boolean {
+  if (assistantTexts.length === 0 || batch.items.length === 0) return false
+  const combined = assistantTexts.join('\n')
+  if (!PRESENTED_PROMPT_ACTION_PATTERN.test(combined)) return false
+  return batch.items.every(item => combined.includes(item.fileName))
+}
 
 /**
  * Host-side verification of direct human messages sent after a file-staging confirmation prompt.
- * Generic affirmatives ("是的"/"好"/"yes"/"ok") are never treated as staging authorization so replies
- * to another topic or question cannot commit a pending batch; only a single immediate reply that
- * explicitly approves staging/importing grants execution.
+ * - Any explicit refusal cancels the batch ('rejected').
+ * - Any new attachment block (e.g. attaching file B while saying "导入这些文件") supersedes the
+ *   pending batch ('superseded') so old batch A can never be committed.
+ * - Bare generic affirmatives ("是的"/"好"/"yes"/"ok") and imperative new-file requests
+ *   ("导入这些文件"/"stage these files") are never treated as confirmation; only a single
+ *   text-only reply with an explicit confirmation verb + staging/import action approves execution.
  */
 export function classifyDshFileStageUserReply(
-  messages: readonly { text: string }[],
-): 'approved' | 'rejected' | 'unrelated' {
+  messages: readonly { text: string; hasAttachments?: boolean }[],
+): 'approved' | 'rejected' | 'superseded' | 'unrelated' {
   if (messages.length === 0) return 'unrelated'
   for (const message of messages) {
     const trimmed = message.text.trim()
     if (trimmed !== '' && REPLY_REJECT_PATTERN.test(trimmed)) return 'rejected'
   }
+  if (messages.some(message => message.hasAttachments === true)) return 'superseded'
   if (messages.length !== 1) return 'unrelated'
   const single = messages[0]!.text.trim()
   if (single === '' || single.length > 64 || /[\r\n]/u.test(single) || REPLY_QUESTION_PATTERN.test(single)) return 'unrelated'
   const stripped = single.replace(/^[\s"'`“”‘’【】[\]()（）!！。.,，~～]+|[\s"'`“”‘’【】[\]()（）!！。.,，~～]+$/gu, '')
   if (stripped === '') return 'unrelated'
-  if (REPLY_APPROVE_ACTION_ZH.test(stripped) || REPLY_APPROVE_ACTION_EN.test(stripped)) return 'approved'
+  if (REPLY_CONFIRM_ACTION_ZH.test(stripped) || REPLY_CONFIRM_ACTION_EN.test(stripped)) return 'approved'
   return 'unrelated'
 }
 

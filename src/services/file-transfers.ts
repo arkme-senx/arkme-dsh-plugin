@@ -302,32 +302,38 @@ export class FileTransfers {
   /** A reconnect changes only retry metadata. Keep the admission lock for at most two atomic writes. */
   private async wakeLedger(user: number, state: FileState, key: 'tasks' | 'textTasks'): Promise<void> {
     const now = Date.now()
-    const previous = []
+    const updates = new Map<StoredSendTask, { retryAttempts: number; nextRetryAtMillis: number; revision: number }>()
     for (const task of state[key]) {
       if (task.retryAttempts === undefined || task.retryAfterMillis !== undefined
         || task.retryable === false || !['failed', 'uncertain'].includes(task.state)) continue
       if (task.nextRetryAtMillis === undefined) {
         if (task.retryAttempts < 6 || !['arkme-network-error', 'arkme-timeout'].includes(task.errorCode ?? '')) continue
       } else if (task.nextRetryAtMillis <= now) continue
-      previous.push({ task, attempts: task.retryAttempts, deadline: task.nextRetryAtMillis, revision: task.revision })
-      if (task.nextRetryAtMillis === undefined) task.retryAttempts = 0
-      task.nextRetryAtMillis = now
-      task.revision = (task.revision ?? 0) + 1
+      updates.set(task, {
+        retryAttempts: task.nextRetryAtMillis === undefined ? 0 : task.retryAttempts,
+        nextRetryAtMillis: now,
+        revision: (task.revision ?? 0) + 1,
+      })
     }
-    if (!previous.length) return
-    try {
-      if (key === 'textTasks') await this.saveText(user, state)
-      else await this.save(user, state)
-    } catch (error) {
-      for (const { task, attempts, deadline, revision } of previous) {
-        if (task.revision !== (revision ?? 0) + 1) continue
-        task.retryAttempts = attempts
-        if (deadline === undefined) delete task.nextRetryAtMillis
-        else task.nextRetryAtMillis = deadline
-        if (revision === undefined) delete task.revision
-        else task.revision = revision
+    if (updates.size === 0) return
+    const applyTo = (tasks: StoredSendTask[]) => tasks.map(task => {
+      const patch = updates.get(task)
+      return patch === undefined ? task : { ...task, ...patch }
+    })
+    const commitInMemory = () => {
+      for (const [task, patch] of updates) {
+        task.retryAttempts = patch.retryAttempts
+        task.nextRetryAtMillis = patch.nextRetryAtMillis
+        task.revision = patch.revision
       }
-      throw error
+    }
+    if (key === 'textTasks') {
+      await this.writeState(user, 'text-sends.json', () => ({ version: 1, tasks: applyTo(state.textTasks) }), { onCommitted: commitInMemory })
+    } else {
+      await this.writeState(user, 'state.json', () => {
+        const { textTasks: _text, ...file } = state
+        return { ...file, tasks: applyTo(file.tasks) }
+      }, { onCommitted: commitInMemory })
     }
   }
 
@@ -379,15 +385,18 @@ export class FileTransfers {
           }
           // Persist the receipt-check budget before any remote I/O. If the disk
           // is unavailable this attempt has not started and must not count.
-          const revision = task.revision
-          task.retryAttempts = previousAttempts + 1
-          try { await this.saveTask(user, state, task) }
-          catch (error) {
-            task.retryAttempts = previousAttempts
-            if (revision === undefined) delete task.revision
-            else task.revision = revision
-            throw error
-          }
+          const nextAttempts = previousAttempts + 1
+          const nextRevision = (task.revision ?? 0) + 1
+          await this.commitTaskMutation(
+            user,
+            state,
+            task,
+            current => ({ ...current, retryAttempts: nextAttempts, revision: nextRevision }),
+            () => {
+              task.retryAttempts = nextAttempts
+              task.revision = nextRevision
+            },
+          )
           return true
         })
         if (!checkReceipt) continue
@@ -530,14 +539,41 @@ export class FileTransfers {
     task.revision = (task.revision ?? 0) + 1
     return taskListKey(task) === 'textTasks' ? this.saveText(userId, state) : this.save(userId, state)
   }
+  private commitTaskMutation(
+    userId: number,
+    state: FileState,
+    task: StoredSendTask,
+    project: (current: StoredSendTask) => StoredSendTask,
+    applyCommitted: () => void,
+  ): Promise<void> {
+    const key = taskListKey(task)
+    if (key === 'textTasks') {
+      return this.writeState(
+        userId,
+        'text-sends.json',
+        () => ({ version: 1, tasks: state.textTasks.map(item => (item === task ? project(item) : item)) }),
+        { onCommitted: applyCommitted },
+      )
+    }
+    return this.writeState(
+      userId,
+      'state.json',
+      () => {
+        const { textTasks: _text, ...file } = state
+        return { ...file, tasks: file.tasks.map(item => (item === task ? project(item) : item)) }
+      },
+      { onCommitted: applyCommitted },
+    )
+  }
   private writeState(
     userId: number,
     name: 'state.json' | 'text-sends.json',
     snapshot: () => object,
-    onCommitted?: () => void,
+    options?: { beforeWrite?: () => Promise<void>; onCommitted?: () => void },
   ): Promise<void> {
     const lane = name === 'text-sends.json' ? 'textWrites' : 'writes'
     const write = this[lane].catch(() => {}).then(async () => {
+      if (options?.beforeWrite !== undefined) await options.beforeWrite()
       const data = JSON.stringify(snapshot())
       const target = join(this.root(userId), name)
       const temporary = `${target}.${randomUUID()}.tmp`
@@ -545,7 +581,7 @@ export class FileTransfers {
       finally {
         await unlink(temporary).catch(() => {})
       }
-      onCommitted?.()
+      options?.onCommitted?.()
     })
     this[lane] = write
     return write
@@ -624,19 +660,30 @@ export class FileTransfers {
       } else {
         await copyFile(temporaryPath, targetPath)
       }
-      const previousOriginal = options?.originalMediaRef === undefined ? undefined : state.originals[options.originalMediaRef]
       try {
         await chmod(targetPath, 0o600)
-        state.files[ref] = file
-        if (options?.originalMediaRef !== undefined) state.originals[options.originalMediaRef] = ref
-        await this.save(userId, state)
+        await this.writeState(
+          userId,
+          'state.json',
+          () => {
+            const { textTasks: _text, ...current } = state
+            return {
+              ...current,
+              files: { ...current.files, [ref]: file },
+              ...(options?.originalMediaRef === undefined
+                ? {}
+                : { originals: { ...current.originals, [options.originalMediaRef]: ref } }),
+            }
+          },
+          {
+            onCommitted: () => {
+              state.files[ref] = file
+              if (options?.originalMediaRef !== undefined) state.originals[options.originalMediaRef] = ref
+            },
+          },
+        )
       }
       catch (error) {
-        delete state.files[ref]
-        if (options?.originalMediaRef !== undefined) {
-          if (previousOriginal === undefined) delete state.originals[options.originalMediaRef]
-          else state.originals[options.originalMediaRef] = previousOriginal
-        }
         await unlink(targetPath).catch(() => {})
         throw error
       }
@@ -672,13 +719,30 @@ export class FileTransfers {
       await this.pruneToolStagingSnapshots(userId).catch(() => {})
       return
     }
-    const previous = { files: state.files, tasks: state.tasks, teamSends: state.teamSends, originals: state.originals }
-    state.files = Object.fromEntries(Object.entries(state.files).filter(([ref]) => !expiredRefs.has(ref)))
-    state.originals = Object.fromEntries(originalsEntries)
-    state.tasks = tasks
-    if (teamSends) state.teamSends = teamSends
-    try { await this.save(userId, state) }
-    catch (error) { Object.assign(state, previous); throw error }
+    const nextFiles = Object.fromEntries(Object.entries(state.files).filter(([ref]) => !expiredRefs.has(ref)))
+    const nextOriginals = Object.fromEntries(originalsEntries)
+    await this.writeState(
+      userId,
+      'state.json',
+      () => {
+        const { textTasks: _text, ...current } = state
+        return {
+          ...current,
+          files: nextFiles,
+          originals: nextOriginals,
+          tasks,
+          ...(teamSends ? { teamSends } : {}),
+        }
+      },
+      {
+        onCommitted: () => {
+          state.files = nextFiles
+          state.originals = nextOriginals
+          state.tasks = tasks
+          if (teamSends) state.teamSends = teamSends
+        },
+      },
+    )
     for (const file of expired) {
       await unlink(this.path(userId, file.fileRef)).catch(() => {})
       await rm(this.openDirectory(userId, file.fileRef), { recursive: true, force: true })
@@ -759,7 +823,17 @@ export class FileTransfers {
       if (this.uploadingRefs.has(`${userId}:${ref}`)) throw fail('file-in-use', '文件正在上传，请稍后移除')
       if ((await this.ports.retainedFileRefs?.(userId))?.includes(ref)) throw fail('file-in-use', '文件仍被重新编辑草稿引用，请先从草稿移除')
       if (!state.files[ref]) return
-      delete state.files[ref]; await this.save(userId, state)
+      await this.writeState(
+        userId,
+        'state.json',
+        () => {
+          const { textTasks: _text, ...current } = state
+          const nextFiles = { ...current.files }
+          delete nextFiles[ref]
+          return { ...current, files: nextFiles }
+        },
+        { onCommitted: () => { delete state.files[ref] } },
+      )
       await unlink(this.path(userId, ref)).catch(() => {})
       await rm(this.openDirectory(userId, ref), { recursive: true, force: true })
     })
@@ -800,9 +874,15 @@ export class FileTransfers {
       for (const task of next) if (!['sent', 'cancelled'].includes(task.state)) {
         for (const ref of task.fileRefs) if (!previous?.find(old => old.taskRef === task.taskRef)?.fileRefs.includes(ref) && !state.files[ref]) throw fail('file-local-missing', '本地附件已不存在')
       }
-      state.teamSends = next
-      try { await this.save(userId, state) }
-      catch (error) { if (previous) state.teamSends = previous; else delete state.teamSends; throw error }
+      await this.writeState(
+        userId,
+        'state.json',
+        () => {
+          const { textTasks: _text, ...current } = state
+          return { ...current, teamSends: next }
+        },
+        { onCommitted: () => { state.teamSends = next } },
+      )
       return clone(next)
     })
   }
@@ -1212,7 +1292,6 @@ export class FileTransfers {
           }
           publishedTargetPaths.push(entry.targetPath)
         }
-        await this.assertUser(batch.expectedUserId, signal)
         const addedFiles: Record<string, StoredFile> = {}
         for (const entry of preparedFiles) addedFiles[entry.file.fileRef] = entry.file
         try {
@@ -1223,8 +1302,11 @@ export class FileTransfers {
               const { textTasks: _text, ...file } = state
               return { ...file, files: { ...file.files, ...addedFiles } }
             },
-            () => {
-              Object.assign(state.files, addedFiles)
+            {
+              beforeWrite: () => this.assertUser(batch.expectedUserId, signal),
+              onCommitted: () => {
+                Object.assign(state.files, addedFiles)
+              },
             },
           )
         } catch (error) {
@@ -1432,10 +1514,24 @@ export class FileTransfers {
       if (['queued', 'uploading', 'sending'].includes(task.state)) throw fail('file-task-active', '任务仍在进行中，不能移除')
       // Removing a local task never deletes a remote record, or files still used by drafts.
       const key = taskListKey(task)
-      const previousTasks = state[key]
-      state[key] = previousTasks.filter(value => value !== task)
-      try { await this.saveTask(userId, state, task) }
-      catch (error) { state[key] = previousTasks; throw error }
+      if (key === 'textTasks') {
+        await this.writeState(
+          userId,
+          'text-sends.json',
+          () => ({ version: 1, tasks: state.textTasks.filter(value => value !== task) }),
+          { onCommitted: () => { state.textTasks = state.textTasks.filter(value => value !== task) } },
+        )
+      } else {
+        await this.writeState(
+          userId,
+          'state.json',
+          () => {
+            const { textTasks: _text, ...file } = state
+            return { ...file, tasks: file.tasks.filter(value => value !== task) }
+          },
+          { onCommitted: () => { state.tasks = state.tasks.filter(value => value !== task) } },
+        )
+      }
     })
     this.drainBodies()
   }
@@ -1561,10 +1657,29 @@ export class FileTransfers {
         this.compactTextReceipt(task)
       }
       const key = taskListKey(task)
-      const previousTasks = state[key]
-      const expired = key === 'textTasks' ? new Set(previousTasks.filter(task => task.state === 'sent').slice(0, -99)) : undefined
-      state[key] = [...(expired ? previousTasks.filter(task => !expired.has(task)) : previousTasks), task]
-      try { await this.saveTask(userId, state, task) } catch (error) { state[key] = previousTasks; throw error }
+      task.revision = (task.revision ?? 0) + 1
+      const buildNextTasks = (current: StoredSendTask[]) => {
+        const expired = key === 'textTasks' ? new Set(current.filter(item => item.state === 'sent').slice(0, -99)) : undefined
+        return [...(expired ? current.filter(item => !expired.has(item)) : current), task]
+      }
+      if (key === 'textTasks') {
+        await this.writeState(
+          userId,
+          'text-sends.json',
+          () => ({ version: 1, tasks: buildNextTasks(state.textTasks) }),
+          { onCommitted: () => { state.textTasks = buildNextTasks(state.textTasks) } },
+        )
+      } else {
+        await this.writeState(
+          userId,
+          'state.json',
+          () => {
+            const { textTasks: _text, ...file } = state
+            return { ...file, tasks: buildNextTasks(file.tasks) }
+          },
+          { onCommitted: () => { state.tasks = buildNextTasks(state.tasks) } },
+        )
+      }
       this.activateRecovery(userId, state)
       if (!existingReceipt) this.schedule(userId, state, task)
       return this.publicTask(task)
@@ -1691,19 +1806,35 @@ export class FileTransfers {
     })
   }
   private async queueRetry(userId: number, state: FileState, task: StoredSendTask, retryAttempts = 0): Promise<ArkmeFileSendTask> {
-    const previous = { ...task }
-    task.state = 'queued'; delete task.error; delete task.errorCode
-    task.retryAttempts = retryAttempts; delete task.nextRetryAtMillis; delete task.retryAfterMillis
-    task.files = task.files.map(file => file.asset ? file : {
-      ...file, progress: { phase: 'preparing', sentBytes: 0, totalBytes: file.size },
+    const nextRevision = (task.revision ?? 0) + 1
+    const nextFiles = task.files.map(file => file.asset ? file : {
+      ...file, progress: { phase: 'preparing' as const, sentBytes: 0, totalBytes: file.size },
     })
-    try {
-      await this.saveTask(userId, state, task)
-    } catch (error) {
-      delete task.retryAttempts; delete task.revision
-      Object.assign(task, previous)
-      throw error
-    }
+    await this.commitTaskMutation(
+      userId,
+      state,
+      task,
+      current => {
+        const candidate: StoredSendTask = {
+          ...current,
+          state: 'queued',
+          retryAttempts,
+          revision: nextRevision,
+          files: nextFiles,
+        }
+        delete candidate.error
+        delete candidate.errorCode
+        delete candidate.nextRetryAtMillis
+        delete candidate.retryAfterMillis
+        return candidate
+      },
+      () => {
+        task.state = 'queued'; delete task.error; delete task.errorCode
+        task.retryAttempts = retryAttempts; task.revision = nextRevision
+        delete task.nextRetryAtMillis; delete task.retryAfterMillis
+        task.files = nextFiles
+      },
+    )
     this.schedule(userId, state, task)
     this.activateRecovery(userId, state); this.armRecovery(userId, state)
     return this.publicTask(task)
