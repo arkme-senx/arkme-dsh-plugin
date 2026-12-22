@@ -28,6 +28,7 @@ export function isPresignedAvatarUrl(ref: string): boolean {
     || query.includes('x-oss-credential=')
     || query.includes('x-oss-expires=')
     || query.includes('expires=')
+    || query.includes('auth_key=')
 }
 
 function looksLikeClassicAvatarFileId(fileId: string): boolean {
@@ -37,12 +38,23 @@ function looksLikeClassicAvatarFileId(fileId: string): boolean {
 }
 
 const FILE_ASSET_AVATAR_REF_PATTERN = /^file_asset:\/\/[A-Za-z0-9_-]{8,128}$/
+const DISALLOWED_AVATAR_SCHEME_PATTERN = /^(?:javascript|data|vbscript|file):/i
 
 /** Normalize a persistent creation-time avatar snapshot reference, rejecting dynamic tokens, local role refs, malformed file_asset refs, and expiring presigned URLs. */
 export function normalizeHistoricalAvatarSnapshotRef(raw: unknown): string {
   if (typeof raw !== 'string') return ''
   const trimmed = raw.trim()
-  if (trimmed === '' || isDynamicProfileImageToken(trimmed) || isLocalSelfRoleImageRef(trimmed) || isPresignedAvatarUrl(trimmed)) {
+  const lower = trimmed.toLowerCase()
+  if (
+    trimmed === ''
+    || lower === 'null'
+    || lower === 'undefined'
+    || isDynamicProfileImageToken(trimmed)
+    || isLocalSelfRoleImageRef(trimmed)
+    || isPresignedAvatarUrl(trimmed)
+    || DISALLOWED_AVATAR_SCHEME_PATTERN.test(trimmed)
+    || /[\s\u0000-\u001f\u007f]/.test(trimmed)
+  ) {
     return ''
   }
   if (trimmed.startsWith('file_asset://')) {
@@ -57,11 +69,12 @@ export function normalizeHistoricalAvatarSnapshotRef(raw: unknown): string {
   ) {
     return trimmed
   }
+  if (trimmed.includes('..')) return ''
   const segments = trimmed.split('/').filter(segment => segment !== '')
   if (segments.length === 3 && looksLikeClassicAvatarFileId(segments[2]!)) {
     return segments[2]!.trim()
   }
-  return looksLikeClassicAvatarFileId(trimmed) ? trimmed : ''
+  return trimmed
 }
 
 /** Keep the recorded actor, never resolve a historical record through today's profile. */
