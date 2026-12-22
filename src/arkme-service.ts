@@ -1961,6 +1961,7 @@ recordingAnalysisV1: true,
         extensionPreviews: true,
         worldFeed: true,
         worldRecordRead: true,
+        worldRecordPreviews: true,
         worldInteractions: true,
         worldPublish: true,
         worldVoiceprintPlayback: true,
@@ -3452,6 +3453,7 @@ recordingAnalysisV1: true,
   }
 
   async readWorldRecord(recordRef: string, signal?: AbortSignal) { return await this.world.readWorldRecord(recordRef, signal) }
+  async readWorldRecordPreviews(recordRefs: readonly string[], signal?: AbortSignal) { return await this.world.readWorldRecordPreviews(recordRefs, signal) }
   async shareWorldRecord(recordRef: string, expectedUserId: number, signal?: AbortSignal) { return this.world.shareWorldRecord(recordRef, expectedUserId, signal) }
   async worldExternalIndexSetting(expectedUserId?: number, signal?: AbortSignal): Promise<ArkmeWorldExternalIndexSetting> {
     return await this.world.getExternalIndexSetting({

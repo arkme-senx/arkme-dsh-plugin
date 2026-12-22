@@ -2028,6 +2028,14 @@ export class ArkmeSdk {
     return await this.call<ArkmeWorldFeedItem>('world.record.read', { recordRef }, signal)
   }
 
+  /** Batch-preview up to 12 opaque World record references in one request, returning `null` for unavailable entries. */
+  async readWorldRecordPreviews(recordRefs: readonly string[], signal?: AbortSignal): Promise<(ArkmeWorldFeedItem | null)[]> {
+    if (recordRefs.length === 0) return []
+    const capabilities = await this.capabilities(signal)
+    if (!capabilities.features.worldRecordPreviews) throw new Error('当前 Host 不支持批量公开快记预览')
+    return await this.call<(ArkmeWorldFeedItem | null)[]>('world.record.previews', { recordRefs: [...recordRefs] }, signal)
+  }
+
   /** Read the public World feed through the authenticated Provider boundary. */
   async worldFeed(
     options: { limit?: number; cursor?: string; signal?: AbortSignal } = {},
