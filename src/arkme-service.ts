@@ -218,6 +218,17 @@ import { BotConversationService } from './services/bot-conversation-service.js'
 import { CalendarService } from './services/calendar-service.js'
 import { TranscriptViewService } from './services/transcript-view-service.js'
 import { CallHistoryService } from './services/call-history-service.js'
+import { DingTalkArchiveService } from './services/dingtalk-archive-service.js'
+import type {
+  ArkmeDingTalkArchiveChat,
+  ArkmeDingTalkArchiveChatsParams,
+  ArkmeDingTalkArchiveContextParams,
+  ArkmeDingTalkArchiveDownloadChunkResult,
+  ArkmeDingTalkArchiveMessage,
+  ArkmeDingTalkArchiveMessagesParams,
+  ArkmeDingTalkArchivePage,
+  ArkmeDingTalkArchiveSummary,
+} from './dingtalk-archive-contract.js'
 import { ChatRealtimeService } from './services/chat-realtime-service.js'
 import { ChatService } from './services/chat-service.js'
 import { ConversationDirectoryVisibilityService } from './services/conversation-directory-visibility-service.js'
@@ -658,6 +669,7 @@ export class ArkmeService {
   private readonly arrangement: ArrangementService
   private readonly calendar: CalendarService
   private readonly callHistory: CallHistoryService
+  private readonly dingTalkArchive: DingTalkArchiveService
   private readonly wechat: WechatService
   private readonly personalKeywords: PersonalKeywordService
   private readonly statistics: StatisticsService
@@ -1001,6 +1013,7 @@ export class ArkmeService {
     }, {
       privateRemarksByUserIds: (userIds, options) => this.source.privateRemarksByUserIds(userIds, options),
     })
+    this.dingTalkArchive = new DingTalkArchiveService(this.runtime)
     this.extensionReview = new ExtensionReviewService(this.runtime, this.profile, {
       createTextForConversation: async (recordUid, textContent) => {
         return await this.createTextForConversation(recordUid, textContent)
@@ -2014,6 +2027,11 @@ recordingAnalysisV1: true,
   async callShareLink(callRef: string, signal?: AbortSignal) { return await this.callHistory.shareLink(callRef, signal) }
   async callShareViewers(callRef: string, cursor = '', signal?: AbortSignal) { return await this.callHistory.shareViewers(callRef, cursor, signal) }
   async retryCallSummary(callRef: string, signal?: AbortSignal): Promise<ArkmeCallSummaryRetryResult> { return await this.callHistory.retryCallSummary(callRef, signal) }
+  async dingTalkArchiveSummary(signal?: AbortSignal): Promise<ArkmeDingTalkArchiveSummary> { return await this.dingTalkArchive.summary(signal) }
+  async dingTalkArchiveChats(params: ArkmeDingTalkArchiveChatsParams = {}, signal?: AbortSignal): Promise<ArkmeDingTalkArchivePage<ArkmeDingTalkArchiveChat>> { return await this.dingTalkArchive.chats(params, signal) }
+  async dingTalkArchiveMessages(params: ArkmeDingTalkArchiveMessagesParams = {}, signal?: AbortSignal): Promise<ArkmeDingTalkArchivePage<ArkmeDingTalkArchiveMessage>> { return await this.dingTalkArchive.messages(params, signal) }
+  async dingTalkArchiveContext(params: ArkmeDingTalkArchiveContextParams, signal?: AbortSignal): Promise<ArkmeDingTalkArchiveMessage[]> { return await this.dingTalkArchive.context(params, signal) }
+  async dingTalkArchiveDownloadChunk(sha256: string, offset: number, signal?: AbortSignal): Promise<ArkmeDingTalkArchiveDownloadChunkResult> { return await this.dingTalkArchive.downloadChunk(sha256, offset, signal) }
   dispose(): void {
     this.selfFeedReads?.clear()
     this.selfFeedReadSeqs?.clear()
