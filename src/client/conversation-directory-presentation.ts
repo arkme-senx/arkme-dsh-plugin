@@ -32,7 +32,11 @@ export const conversationDirectoryStyles = {
     position: 'absolute', top: -2, right: -2, minWidth: 17, height: 17, padding: '0 5px',
     boxSizing: 'border-box', borderRadius: 999, display: 'inline-flex', alignItems: 'center',
     justifyContent: 'center', background: '#20c66a', color: arkmeTheme.foreground,
-    border: '2px solid #fff', fontSize: 10, lineHeight: '13px', fontWeight: 700,
+    border: `2px solid ${arkmeTheme.sidebar}`, fontSize: 10, lineHeight: '13px', fontWeight: 700,
+  },
+  mutedUnreadDot: {
+    position: 'absolute', top: -1, right: -1, width: 10, height: 10, boxSizing: 'border-box',
+    borderRadius: 999, background: arkmeTheme.danger, border: `2px solid ${arkmeTheme.sidebar}`,
   },
 } satisfies Record<string, CSSProperties>
 

@@ -628,14 +628,33 @@ export class SourceService {
     return (await this.chatSourcesBySessionUids([ownerRef], signal)).get(ownerRef)
   }
 
+  private teamGroupSearcher?: (
+    keyword: string,
+    signal?: AbortSignal,
+  ) => Promise<Array<{ sourceUid: string; title: string; targetSource: ArkmeSourceItem; isOwnerTeam?: boolean; teamName?: string }>>
+
+  setTeamGroupSearcher(
+    searcher: (
+      keyword: string,
+      signal?: AbortSignal,
+    ) => Promise<Array<{ sourceUid: string; title: string; targetSource: ArkmeSourceItem; isOwnerTeam?: boolean; teamName?: string }>>,
+  ): void {
+    this.teamGroupSearcher = searcher
+  }
+
   /** Search one canonical directory page, including names with no matching messages. */
   async searchConversationNames(options: { query: string; cursor?: string; signal?: AbortSignal }): Promise<ArkmeConversationNameSearchResult> {
     const keyword = options.query.trim().normalize('NFKC').toLocaleLowerCase()
     if (keyword === '') throw new ArkmePluginError('conversation-query-empty', '搜索关键词不能为空', false)
     const session = await this.runtime.requireSession()
-    const page = await this.listSources('root', { limit: 50, firstPaint: true,
-      ...(options.cursor === undefined ? {} : { cursor: options.cursor }),
-      ...(options.signal === undefined ? {} : { signal: options.signal }) })
+    const [page, teamMatches] = await Promise.all([
+      this.listSources('root', { limit: 50, firstPaint: true,
+        ...(options.cursor === undefined ? {} : { cursor: options.cursor }),
+        ...(options.signal === undefined ? {} : { signal: options.signal }) }),
+      options.cursor === undefined && this.teamGroupSearcher
+        ? this.teamGroupSearcher(keyword, options.signal).catch(() => [])
+        : Promise.resolve([]),
+    ])
     options.signal?.throwIfAborted()
     if (page.hasMore && (!page.nextCursor || page.nextCursor === options.cursor)) {
       throw new ArkmePluginError('conversation-search-incomplete', '会话名称查找未完成，请重试', true)
@@ -645,15 +664,46 @@ export class SourceService {
     const peerIds = page.items.flatMap(item => item.kind === 'private_chat' && item.peerUserId !== undefined ? [item.peerUserId] : [])
     const profiles = peerIds.length === 0 ? new Map<number, ArkmePublicProfile>()
       : await this.profile.publicProfileSummariesByUserIds(peerIds, session, options.signal)
+    const teamOwnedByUid = new Map<string, { sourceUid: string; title: string; targetSource: ArkmeSourceItem; isOwnerTeam?: boolean; teamName?: string }>()
+    for (const match of teamMatches) {
+      if (match.isOwnerTeam && !teamOwnedByUid.has(match.sourceUid)) {
+        teamOwnedByUid.set(match.sourceUid, match)
+      }
+    }
     const items: ArkmeConversationNameSearchResult['items'] = []
+    const seenUids = new Set<string>()
     for (const directorySource of page.items) {
       const nickname = profiles.get(directorySource.peerUserId ?? 0)?.nickname.trim() || directorySource.privateNickname
       const targetSource = nickname ? { ...directorySource, privateNickname: nickname } : directorySource
       if (targetSource.kind !== 'private_chat' && targetSource.kind !== 'group_chat') continue
       if (![targetSource.displayName, targetSource.privateNickname ?? ''].some(name => name.normalize('NFKC').toLocaleLowerCase().includes(keyword))) continue
       const ref = await this.openSourceRef(targetSource.sourceRef, session.userId)
+      if (seenUids.has(ref.ownerRef)) continue
+      seenUids.add(ref.ownerRef)
+      const ownedTeamMatch = targetSource.kind === 'group_chat' ? teamOwnedByUid.get(ref.ownerRef) : undefined
+      if (ownedTeamMatch) {
+        items.push({
+          sourceKind: 3,
+          sourceUid: ownedTeamMatch.sourceUid,
+          title: ownedTeamMatch.title || targetSource.displayName,
+          targetSource: ownedTeamMatch.targetSource,
+          ...(ownedTeamMatch.teamName ? { nickname: ownedTeamMatch.teamName } : {}),
+        })
+        continue
+      }
       items.push({ sourceKind: 3, sourceUid: ref.ownerRef, title: targetSource.displayName, targetSource,
         ...(targetSource.privateNickname ? { nickname: targetSource.privateNickname } : {}) })
+    }
+    for (const match of teamMatches) {
+      if (seenUids.has(match.sourceUid)) continue
+      seenUids.add(match.sourceUid)
+      items.push({
+        sourceKind: 3,
+        sourceUid: match.sourceUid,
+        title: match.title,
+        targetSource: match.targetSource,
+        ...(match.teamName ? { nickname: match.teamName } : {}),
+      })
     }
     options.signal?.throwIfAborted()
     return { items, hasMore: page.hasMore, ...(page.nextCursor === undefined ? {} : { nextCursor: page.nextCursor }) }

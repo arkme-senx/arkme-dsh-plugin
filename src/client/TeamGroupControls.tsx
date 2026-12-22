@@ -195,8 +195,17 @@ function ScopedIdentityPicker({ accountKey, sourceRef, selfAvatarRef, disabled =
   }, [context.retry])
   useEffect(() => { if (disabled) close() }, [disabled, close])
   const fixed=context.value?.fixedIdentity
+  const defaultIdentity=context.value?.defaultIdentity
+  const canSpeakPersonal=context.value?.canSpeakPersonal===true
   const selectRef=useRef(onSelect);selectRef.current=onSelect
+  const defaultAppliedRef=useRef(false)
   useEffect(()=>{if(fixed)selectRef.current?.(fixed)},[fixed])
+  useEffect(()=>{
+    if(!fixed && defaultIdentity && !defaultAppliedRef.current){
+      defaultAppliedRef.current=true
+      if(!value)selectRef.current?.(defaultIdentity)
+    }
+  },[fixed,defaultIdentity,value])
   if (!value && !canChooseTeamGroupIdentity(context.value) && !context.error) return null
   const retry = context.error && <span role="status" style={styles.hint}>{tr('团队身份暂不可用')}
     <button type="button" style={styles.link} title={context.error} onClick={context.retry}>{tr('重试')}</button></span>
@@ -206,7 +215,7 @@ function ScopedIdentityPicker({ accountKey, sourceRef, selfAvatarRef, disabled =
   const avatar = <span style={{ position: 'relative', display: 'inline-flex' }}><ArkmeUserAvatar avatarRef={selfAvatarRef} size={20} label={tr('我的头像')} />
     {displayedIdentity && <span style={styles.teamBadge}><Users size={10} weight="fill" /></span>}
   </span>
-  if(fixed||value?.selection.groupMembershipUid)return <><span aria-label={tr('群聊发言身份：{v0}', { v0: selectedLabel })}
+  if(fixed||(value?.selection.groupMembershipUid&&!canSpeakPersonal))return <><span aria-label={tr('群聊发言身份：{v0}', { v0: selectedLabel })}
     title={`${selectedLabel} · ${tr('从团队工作区参与群聊，固定代表该团队发言')}`} style={styles.trigger}>{avatar}<span>{tr('我')}</span></span>{retry}</>
   const actions: SelfRoleMenuAction[] = [
     { id: 'personal', label: tr('我'), description: tr('个人身份'), icon: <ArkmeUserAvatar avatarRef={selfAvatarRef} size={28} label={tr('我的头像')} />, onSelect: () => { onSelect?.(undefined); close() } },

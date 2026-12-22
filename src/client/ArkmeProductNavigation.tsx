@@ -35,6 +35,8 @@ import { ArkmePersonalDayCalendar } from './ArkmePersonalDayCalendar.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { arkmeAppUpdateStore, hasPendingDesktopUpdate } from './app-update-store.js'
 import { arkmeChatDirectory } from './chat-directory-store.js'
+import { arkmeSourceIdentityKey } from './source-identity.js'
+import { computeDelegatedTeamGroupBadgeCount, readTeamDirectory, subscribeTeamDirectory } from './team-conversation-directory.js'
 import { arkmeUi } from './ui-controller.js'
 import { openDocsTarget } from './docs-open.js'
 import { ARKME_NAVIGATION_WIDTH, ARKME_PROFILE_AVATAR_SIZE } from './arkme-layout.js'
@@ -262,12 +264,22 @@ export function ArkmeProductNavigation({
   // Utility pages also highlight Conversations, but hide its directory/header.
   // Only relinquish the native fallback when the adapted conversation UI is active.
   const conversationDragActive = !hidden && !locked && activeId === 'conversations'
-    && (ui.mode === 'source' || ui.mode === 'bot' || ui.mode === 'arko' || ui.mode === 'arko-home' || ui.mode === 'harness' || ui.mode === 'codex')
+    && (ui.mode === 'source' || ui.mode === 'bot' || ui.mode === 'arko' || ui.mode === 'arko-home' || ui.mode === 'harness' || ui.mode === 'codex' || ui.mode === 'dingtalk-archive')
   const windowDragMode = conversationDragActive ? 'conversation'
     : !hidden && !locked && activeId === 'extensions' ? 'marketplace' : 'fallback'
-  const conversationUnreadCount = authState.auth?.status === 'authenticated'
-    && directory.accountScope === `${authState.auth.environment}:${String(authState.auth.userId)}`
-    ? directory.badgeCount
+  const authenticatedAccountScope = authState.auth?.status === 'authenticated'
+    ? `${authState.auth.environment}:${String(authState.auth.userId)}`
+    : ''
+  const teamDirectory = useSyncExternalStore(
+    subscribeTeamDirectory,
+    () => readTeamDirectory(authenticatedAccountScope),
+    () => readTeamDirectory(authenticatedAccountScope),
+  )
+  const conversationUnreadCount = authenticatedAccountScope !== '' && directory.accountScope === authenticatedAccountScope
+    ? directory.badgeCount + computeDelegatedTeamGroupBadgeCount(
+      teamDirectory.workspaceFolders,
+      new Set(arkmeChatDirectory.getSnapshot().sources.map(arkmeSourceIdentityKey)),
+    )
     : 0
   const conversationUnreadLabel = conversationUnreadCount > 99 ? '99+' : String(conversationUnreadCount)
   const navigationItems = items.map(item => ({ ...item, label: tr(item.label) }))

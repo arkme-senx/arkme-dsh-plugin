@@ -61,6 +61,7 @@ import type {ArkmeTeamProfile,ArkmeTeamProfileUpdate,ArkmeTeamProfileResult} fro
 import { ChatMessageSyncService } from './services/chat-message-sync-service.js'
 import type { RecallCommand, RecallPolicyEvent, RecallPolicyState, RecallSnapshot, RecallSnapshotTarget, RecallTarget } from './conversation-recall.js'
 import { UnifiedChatTimelineService } from './services/unified-chat-timeline-service.js'
+import type { TimelineCachePort } from './timeline-cache-port.js'
 import { sendSelectedTextForward } from './services/selected-text-forward.js'
 import { readExcerptOriginal, matchExcerptOriginal } from './services/excerpt-original.js'
 import { sendSelectedTextSelfNote } from './services/selected-text-self-note.js'
@@ -218,6 +219,17 @@ import { BotConversationService } from './services/bot-conversation-service.js'
 import { CalendarService } from './services/calendar-service.js'
 import { TranscriptViewService } from './services/transcript-view-service.js'
 import { CallHistoryService } from './services/call-history-service.js'
+import { DingTalkArchiveService } from './services/dingtalk-archive-service.js'
+import type {
+  ArkmeDingTalkArchiveChat,
+  ArkmeDingTalkArchiveChatsParams,
+  ArkmeDingTalkArchiveContextParams,
+  ArkmeDingTalkArchiveDownloadChunkResult,
+  ArkmeDingTalkArchiveMessage,
+  ArkmeDingTalkArchiveMessagesParams,
+  ArkmeDingTalkArchivePage,
+  ArkmeDingTalkArchiveSummary,
+} from './dingtalk-archive-contract.js'
 import { ChatRealtimeService } from './services/chat-realtime-service.js'
 import { ChatService } from './services/chat-service.js'
 import { ConversationDirectoryVisibilityService } from './services/conversation-directory-visibility-service.js'
@@ -658,6 +670,7 @@ export class ArkmeService {
   private readonly arrangement: ArrangementService
   private readonly calendar: CalendarService
   private readonly callHistory: CallHistoryService
+  private readonly dingTalkArchive: DingTalkArchiveService
   private readonly wechat: WechatService
   private readonly personalKeywords: PersonalKeywordService
   private readonly statistics: StatisticsService
@@ -939,6 +952,7 @@ export class ArkmeService {
     linkDocumentReader?: ArkmeLinkDocumentReader,
     localDshQuery?: () => unknown,
     dayRecapFactory?: (assertAccount: (scope: string) => Promise<void>) => { generate(value: unknown, callerSignal?: AbortSignal): Promise<DayRecapResult> },
+    createTimelineCache?: (directory: string) => TimelineCachePort,
   ) {
     this.dayRecapFactory = dayRecapFactory
     this.accountScope = createArkmeAccountSessionOwner(sessionStore, fetchImpl)
@@ -951,7 +965,18 @@ export class ArkmeService {
     this.aiVideo = new AiVideoService(this.runtime)
     this.aiLetter = new AiLetterService(this.runtime)
     this.arrangement = new ArrangementService(this.runtime)
-    this.wechat = new WechatService(this.runtime)
+    this.wechat = new WechatService(
+      this.runtime,
+      () => this.media,
+      () => ({
+        resolveBoundChatSource: async (chatSessionUid, signal) => {
+          const trimmed = chatSessionUid.trim()
+          if (trimmed === '') return undefined
+          const resolved = await this.source.chatSourcesBySessionUids([trimmed], signal)
+          return resolved.get(trimmed)
+        },
+      }),
+    )
     this.profile = new ProfileService(this.runtime)
     this.selfRoleAvatars = new SelfRoleAvatarStore(join(config.fileStateDirectory ?? join(homedir(), '.arkme'), 'self-role-avatars'))
     this.teamApp = new TeamAppService(this.runtime, this.profile, {
@@ -1001,6 +1026,7 @@ export class ArkmeService {
     }, {
       privateRemarksByUserIds: (userIds, options) => this.source.privateRemarksByUserIds(userIds, options),
     })
+    this.dingTalkArchive = new DingTalkArchiveService(this.runtime)
     this.extensionReview = new ExtensionReviewService(this.runtime, this.profile, {
       createTextForConversation: async (recordUid, textContent) => {
         return await this.createTextForConversation(recordUid, textContent)
@@ -1021,6 +1047,7 @@ export class ArkmeService {
       isDSHAgentInput: raw => this.record.isDSHAgentInput(raw),
       isPrivacyLocked: raw => this.record.isPrivacyLocked(raw),
     }, this.privacy)
+    this.source.setTeamGroupSearcher(async (keyword, signal) => await this.teamApp.searchWorkspaceGroupSources(keyword, signal))
     this.offlineContexts = new OfflineContextService(this.runtime,this.source,this.media, async userId => await this.realtime.invalidateOfflineContextProjection(userId))
     this.recordingFavoriteService = new RecordingFavoriteService(this.runtime, this.media)
     this.recordingWorkflowService = new RecordingWorkflowService(this.runtime)
@@ -1127,7 +1154,25 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
       stateFilePath: join(config.fileStateDirectory ?? join(homedir(), '.arkme'), 'activity-ledger',
         `${config.environment}-${createHash('sha256').update(config.memoryCoreBaseUrl ?? config.environment).digest('hex').slice(0, 16)}.json`),
     })
-    this.commonGroups = new CommonGroupService(this.runtime, this.source)
+    this.commonGroups = new CommonGroupService(this.runtime, this.source, {
+      directory: {
+        privatePeerUserId: (userId, chatSessionUid) => this.directory.privatePeerUserId(userId, chatSessionUid),
+        groupAvatars: (userId, chatSessionUids) => this.directory.groupAvatars(userId, chatSessionUids),
+      },
+      onAvatarsUpdated: (userId, peerChatSessionUid) => {
+        void Promise.all([
+          this.runtime.accountScopedSession(),
+          this.source.chatDirectorySourceKey(userId, peerChatSessionUid),
+        ]).then(([current, sourceKey]) => {
+          if (current?.userId !== userId) return
+          this.realtime.emitChatClientEvent({
+            type: 'common-groups-avatars-updated',
+            revision: this.realtime.nextChatClientRevision(),
+            sourceKey,
+          })
+        }).catch(() => undefined)
+      },
+    })
     this.group = new GroupService(this.runtime, this.source, this.profile, {
       sendPrivateText: async (sourceRef, chatSessionUid, text, recordUid, relationUid, session, signal) => {
         await this.chat.sendChatSourceTextRaw(
@@ -1169,7 +1214,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
     this.conversationDirectoryVisibility = new ConversationDirectoryVisibilityService(new ConversationListPreferenceService(this.runtime), this.source, this.bot, this.realtime)
     this.directory = new ConversationDirectoryService(this.runtime, this.source, this.conversationDirectoryVisibility,
       async signal => await this.botConversation.directory({ signal }),
-      async (ref, signal) => await this.media.readImage(ref, { signal, refresh: true }),
+      async (ref, signal) => await this.media.warmAvatarImage(ref, signal),
       page => {
         this.realtime.emitChatClientEvent({ type: 'directory-update', revision: this.realtime.nextChatClientRevision(), page })
         void this.realtime.refreshAttentionSummary()
@@ -1194,7 +1239,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
       this.selfPrivacyUnverified?.delete(userId)
       this.lastSelfPrivacyHardInvalidationEpoch?.delete(userId)
     }
-    this.realtime.subscribeChatRealtime(event => { if (event.type !== 'message-sync-progress' && event.type !== 'directory-update' && event.type !== 'file-send-progress') void this.directory.accept(event).catch(() => undefined) })
+    this.realtime.subscribeChatRealtime(event => { if (event.type !== 'message-sync-progress' && event.type !== 'directory-update' && event.type !== 'file-send-progress' && event.type !== 'common-groups-avatars-updated') void this.directory.accept(event).catch(() => undefined) })
     this.chat = new ChatService(
       this.runtime,
       this.source,
@@ -1217,7 +1262,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
       hydrateArchivedTopicRecords: input => this.chat.hydrateArchivedTopicRecords(input),
     }
     this.stickerPacks = new StickerPackService(this.runtime)
-    this.unifiedTimeline = new UnifiedChatTimelineService(this.runtime, this.source, this.chat, this.interwoven, undefined, this.offlineContexts)
+    this.unifiedTimeline = new UnifiedChatTimelineService(this.runtime, this.source, this.chat, this.interwoven, createTimelineCache, this.offlineContexts)
     this.realtime.audienceSourceAliases=key=>this.unifiedTimeline.audienceAliases(key)
     this.messageSync = new ChatMessageSyncService(this.runtime, this.unifiedTimeline, this.source, this.chat, (progress, sourceKeys, projections, interactionSourceKeys) => {
       const event = { type: 'message-sync-progress' as const, revision: this.realtime.nextChatClientRevision(), progress,
@@ -1228,9 +1273,10 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
     }, (session, previews, signal) => this.directory.refreshSyncedUnread(session, previews, signal),
     (userId, peers) => this.directory.interactionSourceKeys(userId, peers))
     this.unifiedTimeline.onTimelineAccess = (userId, sourceKey, access, restored) => this.messageSync.publishTimelineAccess(userId, sourceKey, access, restored)
+    this.unifiedTimeline.onGroupAccessDenied = (userId, groupSessionUid) => { this.commonGroups.removeGroup(userId, groupSessionUid) }
     this.directory.onChatPageAvailable = () => this.messageSync.resumeTransport()
     this.realtime.subscribeChatRealtime(event => {
-      this.messageSync.accept(event)
+      if (event.type !== 'common-groups-avatars-updated') this.messageSync.accept(event)
       if (event.type === 'reconcile' && event.connected) {
         this.chat.readRecovery?.reconnect()
         void this.fileTransfers?.resumeAfterReconnect().catch(() => undefined)
@@ -1887,6 +1933,7 @@ recordingAnalysisV1: true,
         userBanManagement: true,
         selfRoles: true,
         imageCacheRead: true,
+        imageCacheBatch: true,
         directMessageAdmission: true,
         publicSocialV1: true,
         messageTextAnchorsV1: true,
@@ -1926,6 +1973,7 @@ recordingAnalysisV1: true,
         extensionPreviews: true,
         worldFeed: true,
         worldRecordRead: true,
+        worldRecordPreviews: true,
         worldInteractions: true,
         worldPublish: true,
         worldVoiceprintPlayback: true,
@@ -2014,6 +2062,11 @@ recordingAnalysisV1: true,
   async callShareLink(callRef: string, signal?: AbortSignal) { return await this.callHistory.shareLink(callRef, signal) }
   async callShareViewers(callRef: string, cursor = '', signal?: AbortSignal) { return await this.callHistory.shareViewers(callRef, cursor, signal) }
   async retryCallSummary(callRef: string, signal?: AbortSignal): Promise<ArkmeCallSummaryRetryResult> { return await this.callHistory.retryCallSummary(callRef, signal) }
+  async dingTalkArchiveSummary(signal?: AbortSignal): Promise<ArkmeDingTalkArchiveSummary> { return await this.dingTalkArchive.summary(signal) }
+  async dingTalkArchiveChats(params: ArkmeDingTalkArchiveChatsParams = {}, signal?: AbortSignal): Promise<ArkmeDingTalkArchivePage<ArkmeDingTalkArchiveChat>> { return await this.dingTalkArchive.chats(params, signal) }
+  async dingTalkArchiveMessages(params: ArkmeDingTalkArchiveMessagesParams = {}, signal?: AbortSignal): Promise<ArkmeDingTalkArchivePage<ArkmeDingTalkArchiveMessage>> { return await this.dingTalkArchive.messages(params, signal) }
+  async dingTalkArchiveContext(params: ArkmeDingTalkArchiveContextParams, signal?: AbortSignal): Promise<ArkmeDingTalkArchiveMessage[]> { return await this.dingTalkArchive.context(params, signal) }
+  async dingTalkArchiveDownloadChunk(sha256: string, offset: number, signal?: AbortSignal): Promise<ArkmeDingTalkArchiveDownloadChunkResult> { return await this.dingTalkArchive.downloadChunk(sha256, offset, signal) }
   dispose(): void {
     this.selfFeedReads?.clear()
     this.selfFeedReadSeqs?.clear()
@@ -2121,7 +2174,7 @@ recordingAnalysisV1: true,
   async updateDirectoryContactRemark(contactRef: string, remark: string, signal?: AbortSignal): Promise<ArkmeDirectoryContactProfile> { return await this.contactDirectory.updateContactRemark(contactRef, remark, signal) }
   async directoryContactWorld(contactRef: string, options: { limit?: number; offset?: number; signal?: AbortSignal } = {}): Promise<ArkmeWorldFeedPage> { return await this.contactDirectory.contactWorld(contactRef, options) }
   async openDirectoryContactChat(contactRef: string, signal?: AbortSignal): Promise<ArkmeOpenPrivateChatResult> { const result = await this.contactDirectory.openContactChat(contactRef, signal); void this.conversationDirectoryVisibility.restoreSource(result.source).catch(() => undefined); return result }
-  async openDirectoryGroupChat(sourceRef: string, signal?: AbortSignal): Promise<ArkmeSourceItem> { const source = await this.contactDirectory.openGroupChat(sourceRef, signal); void this.conversationDirectoryVisibility.restoreSource(source).catch(() => undefined); return source }
+  async openDirectoryGroupChat(sourceRef: string, signal?: AbortSignal): Promise<ArkmeSourceItem> { this.commonGroups.cancelAvatarHydrations(); const source = await this.contactDirectory.openGroupChat(sourceRef, signal); void this.conversationDirectoryVisibility.restoreSource(source).catch(() => undefined); return source }
   async unmarkedSpeakerOptions(candidateRef: string, signal?: AbortSignal): Promise<ArkmeUnmarkedSpeakerOptions> { return await this.unmarkedSpeaker.markOptions(candidateRef, signal) }
   async retryUnmarkedSpeakerInference(candidateRef: string, signal?: AbortSignal): Promise<ArkmeUnmarkedSpeakerInferenceRetry> { return await this.unmarkedSpeaker.retryInference(candidateRef, signal) }
   async unmarkedSpeakerSegments(candidateRef: string, options: { cursor?: string; limit?: number; signal?: AbortSignal } = {}): Promise<ArkmeUnmarkedSpeakerSegmentPage> { return await this.unmarkedSpeaker.segments(candidateRef, options) }
@@ -2831,10 +2884,13 @@ recordingAnalysisV1: true,
 
   async listSources(
     directory: ArkmeSourceDirectory,
-    options: { limit?: number; cursor?: string; signal?: AbortSignal; refresh?: boolean; localFirst?: boolean } = {},
+    options: { limit?: number; cursor?: string; signal?: AbortSignal; refresh?: boolean; localFirst?: boolean; cacheOnly?: boolean } = {},
   ): Promise<ArkmeSourceList> {
     if (options.localFirst === true) {
       if (directory !== "root") throw new ArkmePluginError("source-directory-invalid", "本地目录仅支持会话列表", false)
+      if (options.cacheOnly === true) {
+        return (await this.directory.readCachedOnly(options.signal)) ?? { directory: 'root', items: [], hasMore: false }
+      }
       return await this.directory.read(options.refresh === true, options.signal)
     }
     const { userId } = await this.runtime.requireSession()
@@ -3236,7 +3292,12 @@ recordingAnalysisV1: true,
     input: import('./team-group-contract.js').GroupOwnerTransferInput,
     signal?: AbortSignal,
   ): Promise<import('./team-group-contract.js').GroupOwnerTransferResult> {
-    return await this.group.transferGroupOwner(sourceRef, input, signal)
+    const { userId } = await this.runtime.requireSession()
+    const result = await this.group.transferGroupOwner(sourceRef, input, signal)
+    if (input.targetOwnerKind === 'team' && input.keepPersonalMember === false) {
+      await this.directory.forgetSource(sourceRef, userId).catch(() => undefined)
+    }
+    return result
   }
 
   async setTeamMemberRole(
@@ -3409,6 +3470,7 @@ recordingAnalysisV1: true,
   }
 
   async readWorldRecord(recordRef: string, signal?: AbortSignal) { return await this.world.readWorldRecord(recordRef, signal) }
+  async readWorldRecordPreviews(recordRefs: readonly string[], signal?: AbortSignal) { return await this.world.readWorldRecordPreviews(recordRefs, signal) }
   async shareWorldRecord(recordRef: string, expectedUserId: number, signal?: AbortSignal) { return this.world.shareWorldRecord(recordRef, expectedUserId, signal) }
   async worldExternalIndexSetting(expectedUserId?: number, signal?: AbortSignal): Promise<ArkmeWorldExternalIndexSetting> {
     return await this.world.getExternalIndexSetting({
@@ -4507,7 +4569,7 @@ recordingAnalysisV1: true,
       botMentions?: readonly ArkmeBotMentionInput[]
       expectedUserId?: number
       signal?: AbortSignal
-      representation?: TeamRepresentationSelection; sendAtMillis?: number; agentAuthored?: boolean
+      representation?: TeamRepresentationSelection; speakAsPersonal?: boolean; sendAtMillis?: number; agentAuthored?: boolean
     } = {},
   ): Promise<ArkmeSourceSendResult> {
     return await this.chat.sendSourceText(sourceRef, textContent, options)
@@ -4984,13 +5046,28 @@ recordingAnalysisV1: true,
     return await this.wechat.listWechatLocations(options)
   }
 
+  async wechatQuery(
+    input: import('./wechat-import-contract.js').ArkmeWechatQueryInput,
+    signal?: AbortSignal,
+  ): Promise<import('./wechat-import-contract.js').ArkmeWechatQueryResult> {
+    return await this.wechat.queryUi(input, signal)
+  }
+
   /** Resolve and download one Provider-authorized Arkme image without exposing OSS credentials or signed URLs. */
   async readImage(
     imageRef: string,
-    options: { maxBytes?: number; signal?: AbortSignal; cacheOnly?: boolean } = {},
+    options: { maxBytes?: number; signal?: AbortSignal; refresh?: boolean; cacheOnly?: boolean; thumbnail?: boolean } = {},
   ): Promise<ArkmeImageBytes> {
     if (imageRef.trim().startsWith('team-world-image.')) return await this.teamWorldOwner.readImage(imageRef, options)
     return await this.media.readImage(imageRef, options)
+  }
+
+  /** Batch-probe locally cached current-account avatars without starting upstream downloads. */
+  async readCachedImages(
+    imageRefs: readonly string[],
+    options: { thumbnail?: boolean; maxBytes?: number; signal?: AbortSignal } = {},
+  ): Promise<Array<ArkmeImageBytes | null>> {
+    return await this.media.readCachedImagesBatch(imageRefs, options)
   }
 
   async beginWechatLogin(): Promise<ArkmeAuthSnapshot> { return await this.auth.beginWechatLogin() }

@@ -6,6 +6,20 @@ import type { RecordOwnerId } from './record-owner-id.js'
 import type { ArkmeRecordingOriginKind } from './recording-origin-shared.js'
 export type { ArkmeLinkMetadata } from './link-metadata.js'
 export type {
+  ArkmeDingTalkArchiveAttachment,
+  ArkmeDingTalkArchiveBatch,
+  ArkmeDingTalkArchiveChat,
+  ArkmeDingTalkArchiveChatsParams,
+  ArkmeDingTalkArchiveContextParams,
+  ArkmeDingTalkArchiveDownloadChunkResult,
+  ArkmeDingTalkArchiveMessage,
+  ArkmeDingTalkArchiveMessagesParams,
+  ArkmeDingTalkArchivePage,
+  ArkmeDingTalkArchiveState,
+  ArkmeDingTalkArchiveSummary,
+  ArkmeDingTalkChatKind,
+} from './dingtalk-archive-contract.js'
+export type {
   ArkmeDocsLinkPreview,
   ArkmeDocsLinkTarget,
   ArkmeDocsNotification,
@@ -1833,6 +1847,7 @@ recordingAnalysisV1?: true
     /** Employee-only, source-bound private-chat user ban inspection and mutation are available. */
     userBanManagement?: true
     imageCacheRead?: true
+    imageCacheBatch?: true
     selfRoles?: true
     directMessageAdmission?: true
     publicSocialV1?: true
@@ -1900,6 +1915,7 @@ recordingAnalysisV1?: true
     /** Optional additive capability so older Providers remain detectable by consumer plugins. */
     worldFeed?: true
     worldRecordRead?: true
+    worldRecordPreviews?: true
     /** Optional additive capability for reading and writing World comments and replies. */
     worldInteractions?: true
     /** Optional additive capability for publishing text and file-asset World records. */
@@ -2207,6 +2223,9 @@ export interface ArkmeConversationDirectoryVisibility {
 }
 
 /** Account-scoped directory progress. Cache availability never proves remote completeness. */
+export type ArkmeDirectoryDegradedStage = 'source-visibility' | 'bot-visibility' | 'absent-verification'
+export type ArkmeDirectorySyncFailureScope = 'core' | 'secondary'
+
 export interface ArkmeDirectoryProjection {
   removedSourceKeys?: string[]
   removedBotRefs?: string[]
@@ -2222,6 +2241,12 @@ export interface ArkmeDirectoryProjection {
   visibility: ArkmeConversationDirectoryVisibilityItem[]
   bots: ArkmeBotSummary[]
   error?: string
+  /** Optional scope distinguishing core directory fetch failure from secondary background reconciliation. */
+  failureScope?: ArkmeDirectorySyncFailureScope
+  /** Optional stages currently degraded and awaiting targeted background recovery. */
+  degradedStages?: ArkmeDirectoryDegradedStage[]
+  /** Timestamp of the latest successful core directory baseline scan (ms). */
+  lastCoreSyncAtMillis?: number
 }
 
 export interface ArkmeSourceList {
@@ -4965,6 +4990,10 @@ export type ArkmeChatClientEvent = {
   sourceKey: string
   eventId: string
   occurredAtMillis: number
+} | {
+  type: 'common-groups-avatars-updated'
+  revision: number
+  sourceKey: string
 })
 
 export type ArkmePluginOperation =
@@ -5011,6 +5040,7 @@ export type ArkmePluginOperation =
   | 'relations.list' | 'relations.records'
   | 'people.list' | 'people.open-chat' | 'people.identities'
   | 'explore.list' | 'explore.detail' | 'explore.enrich' | 'explore.mutate' | 'explore.source' | 'explore.record-entities'
+  | 'wechat.query'
   | 'recordings.entities.start'
   | 'recordings.entities'
   | 'recordings.entities.occurrences'
@@ -5299,11 +5329,13 @@ export type ArkmePluginOperation =
   | 'user.arkme-id.check'
   | 'user.arkme-id.set'
   | 'image.read'
+  | 'image.cache.batch'
   | 'images.list'
   | 'world.publications'
   | 'world.sound-excerpts'
   | 'world.suggestions'
   | 'world.record.read'
+  | 'world.record.previews'
   | 'world.share'
   | 'world.forward'
   | 'world.external-index-setting.get'
@@ -5537,6 +5569,11 @@ export type ArkmePluginOperation =
   | 'calls.share.ensure'
   | 'calls.share.viewers'
   | 'calls.history.summary.retry'
+  | 'dingtalk.archive.summary'
+  | 'dingtalk.archive.chats'
+  | 'dingtalk.archive.messages'
+  | 'dingtalk.archive.context'
+  | 'dingtalk.archive.download-chunk'
   | 'extensions.mine.list'
   | 'extensions.mine.publish'
   | 'extensions.publish.list'

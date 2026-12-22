@@ -1,5 +1,7 @@
+// PARITY_SPEC: docs/feature-parity/desktop-common-groups-perf.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import type { DatabaseSync } from 'node:sqlite'
 import { COMMON_GROUP_PAGE_SIZE, type CommonGroupCheckpoint, type CommonGroupRow, type CommonGroupStore } from './common-groups.js'
+import type { ArkmeGroupAvatarPresentation } from './types.js'
 
 /** Uses the existing private SQLite database and transaction owner. */
 export class CommonGroupDatabase implements CommonGroupStore {
@@ -54,8 +56,10 @@ export class CommonGroupDatabase implements CommonGroupStore {
         revision=excluded.revision,phase=excluded.phase,after_uid=excluded.after_uid,synced_at=excluded.synced_at`)
         .run(scope, peer, current.revision + 1, changes.phase, changes.after, changes.phase === 'complete' ? Date.now() : current.syncedAtMillis)
       const upsert = this.db.prepare(`INSERT INTO common_group_relation VALUES (?,?,?,?,?,?) ON CONFLICT(scope,peer,group_uid)
-        DO UPDATE SET title=excluded.title,member_count=excluded.member_count,avatar=excluded.avatar
-        WHERE title IS NOT excluded.title OR member_count IS NOT excluded.member_count OR avatar IS NOT excluded.avatar`)
+        DO UPDATE SET title=excluded.title,member_count=excluded.member_count,
+          avatar=COALESCE(excluded.avatar,common_group_relation.avatar)
+        WHERE title IS NOT excluded.title OR member_count IS NOT excluded.member_count
+          OR (excluded.avatar IS NOT NULL AND avatar IS NOT excluded.avatar)`)
       for (const row of changes.items) upsert.run(scope, peer, row.uid, row.title, row.memberCount, row.groupAvatar ? JSON.stringify(row.groupAvatar) : null)
       const remove = this.db.prepare('DELETE FROM common_group_relation WHERE scope=? AND peer=? AND group_uid=?')
       for (const uid of changes.removed) remove.run(scope, peer, uid)
@@ -67,5 +71,41 @@ export class CommonGroupDatabase implements CommonGroupStore {
       applied = true
     })
     return applied
+  }
+
+  updateAvatars(scope: string, _peer: string, avatars: readonly { uid: string; groupAvatar: ArkmeGroupAvatarPresentation }[]): number {
+    if (avatars.length > COMMON_GROUP_PAGE_SIZE) throw new Error('Invalid common group avatar batch')
+    if (!avatars.length) return 0
+    const encodedEntries: Array<{ uid: string; encoded: string }> = []
+    for (const entry of avatars) {
+      if (!entry.uid || entry.uid.length > 128 || !Array.isArray(entry.groupAvatar?.slots) || entry.groupAvatar.slots.length > 5) {
+        throw new Error('Invalid common group avatar batch')
+      }
+      const encoded = JSON.stringify(entry.groupAvatar)
+      if (encoded.length > 16_384) throw new Error('Invalid common group avatar batch')
+      encodedEntries.push({ uid: entry.uid, encoded })
+    }
+    let updated = 0
+    this.transaction(() => {
+      // Group avatars belong to the group identity; propagate across peers in the same account scope
+      // without mutating common_group_sync.revision or resurrecting deleted rows.
+      const stmt = this.db.prepare(`UPDATE common_group_relation SET avatar=?
+        WHERE scope=? AND group_uid=? AND avatar IS NOT ?`)
+      for (const entry of encodedEntries) {
+        const result = stmt.run(entry.encoded, scope, entry.uid, entry.encoded)
+        updated += Number(result.changes ?? 0)
+      }
+    })
+    return updated
+  }
+
+  removeGroup(scope: string, groupUid: string): number {
+    if (!groupUid || groupUid.length > 128) return 0
+    let deleted = 0
+    this.transaction(() => {
+      const result = this.db.prepare('DELETE FROM common_group_relation WHERE scope=? AND group_uid=?').run(scope, groupUid)
+      deleted = Number(result.changes ?? 0)
+    })
+    return deleted
   }
 }

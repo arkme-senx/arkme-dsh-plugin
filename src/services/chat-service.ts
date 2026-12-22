@@ -1675,10 +1675,40 @@ export class ChatService {
     return this.runtime.authenticatedChatPost<T>(path,body,session,signal,...(request===undefined?[]:[request]))
   }
 
-  private sourceMessageCreation<T>(source:Pick<ArkmeSourceRefPayload,'groupDelegation'>,path:Parameters<typeof postChatMessageCreation>[1],body:Record<string,unknown>,session?:ArkmeSessionCredentials,signal?:AbortSignal,options?:ArkmeRemoteRequestOptions) {
-    const representation=bindGroupSourceRepresentation(source,body.representation===undefined?undefined:objectValue(body.representation))
-    const request=source.groupDelegation?{...options,chatAccessRef:source.groupDelegation.accessRef,trackWriteOutcome:true}:options
-    const send = () => postChatMessageCreation<T>(this.runtime,path,source.groupDelegation?{...body,representation}:body,session,signal,request)
+  private resolveDelegatedSendMode(
+    source: Pick<ArkmeSourceRefPayload, 'groupDelegation'>,
+    rawRep: Record<string, unknown> | undefined,
+    speakAsPersonalFlag?: boolean,
+  ): { useDelegation: boolean; speakAsPersonal: boolean; speakAsOtherTeam: boolean } {
+    const delegation = source.groupDelegation
+    if (!delegation) return { useDelegation: false, speakAsPersonal: false, speakAsOtherTeam: false }
+    const speakAsPersonal = speakAsPersonalFlag === true && rawRep === undefined
+    // Only personal-membership-backed secondary team representations (group_join_at > 0, no independent group_membership_uid)
+    // may bypass the entered delegation's chatAccessRef; any forged/cross-team delegated representation stays bound and throws.
+    const speakAsOtherTeam = rawRep !== undefined
+      && stringValue(rawRep.team_id) !== ''
+      && stringValue(rawRep.team_id) !== delegation.teamId
+      && rawRep.group_membership_uid === undefined
+      && rawRep.group_membership_revision === undefined
+      && Number.isSafeInteger(rawRep.group_join_at)
+      && Number(rawRep.group_join_at) > 0
+    return {
+      useDelegation: !speakAsPersonal && !speakAsOtherTeam,
+      speakAsPersonal,
+      speakAsOtherTeam,
+    }
+  }
+
+  private sourceMessageCreation<T>(source:Pick<ArkmeSourceRefPayload,'groupDelegation'>,path:Parameters<typeof postChatMessageCreation>[1],body:Record<string,unknown>,session?:ArkmeSessionCredentials,signal?:AbortSignal,options?:ArkmeRemoteRequestOptions & {speakAsPersonal?:boolean}) {
+    const rawRep=body.representation===undefined?undefined:objectValue(body.representation)
+    const { useDelegation } = this.resolveDelegatedSendMode(source, rawRep, options?.speakAsPersonal)
+    const representation=useDelegation?bindGroupSourceRepresentation(source,rawRep):rawRep
+    const baseOptions=options===undefined?undefined:(()=>{const {speakAsPersonal:_ignore,...rest}=options;return rest})()
+    const request=source.groupDelegation
+      ? { ...baseOptions, ...(useDelegation ? { chatAccessRef: source.groupDelegation.accessRef } : {}), trackWriteOutcome: true }
+      : baseOptions
+    const payload=useDelegation?{...body,representation}:body
+    const send = () => postChatMessageCreation<T>(this.runtime,path,payload,session,signal,request)
     if (!groupInteractionTraceEnabled()) return send()
     const mentions = listValue(objectValue(objectValue(body.content_payload).mention_metadata).human_mentions)
     if (!mentions.some(mention => integerLikeValue(objectValue(mention).user_id) > 0)) return send()
@@ -4827,7 +4857,7 @@ nextPublic = next
     textContent: string,
     recordUid: string,
     assets: readonly ArkmeUploadedAsset[] = [],
-    options: { relationUid?: string; parentRecordUid?: string; thoughtReplyRef?: string; privateThoughtReplyRef?: string; quote?: ArkmeMessageQuote; signal?: AbortSignal } & Pick<ArkmeRichSendInput, 'textFormat' | 'humanMentions' | 'botMentions' | 'teamMentions' | 'representation' | 'sendAtMillis'> = {},
+    options: { relationUid?: string; parentRecordUid?: string; thoughtReplyRef?: string; privateThoughtReplyRef?: string; quote?: ArkmeMessageQuote; signal?: AbortSignal } & Pick<ArkmeRichSendInput, 'textFormat' | 'humanMentions' | 'botMentions' | 'teamMentions' | 'representation' | 'speakAsPersonal' | 'sendAtMillis'> = {},
   ): Promise<ArkmeSourceMessageExtendResult> {
     requireFrozenTeamSendTime(options)
     if (options.textFormat === 'markdown' && this.runtime.config.markdownQuickNotesEnabled !== true) throw new ArkmePluginError('markdown-send-disabled', 'Markdown 发送尚未开放，请稍后重试', false, 403)
@@ -4932,9 +4962,9 @@ nextPublic = next
         ...(contentPayload === undefined ? {} : { content_payload: contentPayload }),
         create_at: sendAtMillis,
       }
-      const createOptions = options.quote === undefined && options.representation === undefined && !options.thoughtReplyRef && !options.privateThoughtReplyRef
+      const createOptions = options.quote === undefined && options.representation === undefined && !options.thoughtReplyRef && !options.privateThoughtReplyRef && options.speakAsPersonal !== true
         ? undefined
-        : { trackWriteOutcome: true }
+        : { trackWriteOutcome: true, ...(options.speakAsPersonal === true ? { speakAsPersonal: true } : {}) }
       let data: Record<string, unknown>
       try {
         data = await this.withParentAuditPendingRetry(
@@ -5370,7 +5400,7 @@ nextPublic = next
   async forwardSourceMessages(
       sourceRef: string,
       actionRefs: readonly string[],
-      options: { representation?:TeamRepresentationSelection; targetSourceRef?: string; targetConversationRef?: string; recordUid?: string; relationUid?: string; commentText?: string; expectedUserId?: number; sendAtMillis?: number; signal?: AbortSignal } = {},
+      options: { representation?:TeamRepresentationSelection; speakAsPersonal?: boolean; targetSourceRef?: string; targetConversationRef?: string; recordUid?: string; relationUid?: string; commentText?: string; expectedUserId?: number; sendAtMillis?: number; signal?: AbortSignal } = {},
     ): Promise<ArkmeSourceSendResult> {
     requireFrozenTeamSendTime(options)
       const session = await this.runtime.requireSession()
@@ -5443,6 +5473,7 @@ nextPublic = next
           },
           session,
           options.signal,
+          options.speakAsPersonal === true ? { speakAsPersonal: true } : undefined,
         )
         const sequence = numberValue(data.seq ?? data.sequence)
         if (!targetSource.groupDelegation) this.realtime.scheduleChatSessionProjection(targetSource.ownerRef, sequence)
@@ -5559,7 +5590,7 @@ nextPublic = next
         botMentions?: readonly ArkmeBotMentionInput[]
         expectedUserId?: number
         signal?: AbortSignal
-        representation?: TeamRepresentationSelection; sendAtMillis?: number; agentAuthored?: boolean
+        representation?: TeamRepresentationSelection; speakAsPersonal?: boolean; sendAtMillis?: number; agentAuthored?: boolean
       } = {},
     ): Promise<ArkmeSourceSendResult> {
     requireFrozenTeamSendTime(options)
@@ -5954,7 +5985,7 @@ nextPublic = next
       relationUid: string,
       session: ArkmeSessionCredentials,
       signal?: AbortSignal,
-      options: { representation?: TeamRepresentationSelection; sendAtMillis?: number; agentAuthored?: boolean; recordDurationMillis?: number; captureContext?: ArkmeRecordCaptureContext } = {},
+      options: { representation?: TeamRepresentationSelection; speakAsPersonal?: boolean; sendAtMillis?: number; agentAuthored?: boolean; recordDurationMillis?: number; captureContext?: ArkmeRecordCaptureContext } = {},
     ): Promise<ArkmeSourceSendResult> {
       const normalizedRefs = botRefs.map(ref => {
         const normalized = ref.trim()
@@ -6037,7 +6068,7 @@ nextPublic = next
       initialAiPolish?: Record<string, unknown>,
       contentPayload?: Record<string, unknown>,
       signal?: AbortSignal,
-      options: { representation?: TeamRepresentationSelection; sendAtMillis?: number; agentAuthored?: boolean; recordDurationMillis?: number; captureContext?: ArkmeRecordCaptureContext } = {},
+      options: { representation?: TeamRepresentationSelection; speakAsPersonal?: boolean; sendAtMillis?: number; agentAuthored?: boolean; recordDurationMillis?: number; captureContext?: ArkmeRecordCaptureContext } = {},
     ): Promise<ArkmeSourceSendResult> {
       const source=await this.source.openSourceRef(sourceRef,session.userId)
       if(source.ownerRef!==chatSessionUid)throw new ArkmePluginError('source-ref-invalid','发送来源与目的群不一致',false,409)
@@ -6090,7 +6121,7 @@ nextPublic = next
     session: ArkmeSessionCredentials,
     signal?: AbortSignal,
     options: {
-      representation?: TeamRepresentationSelection; sendAtMillis?: number; agentAuthored?: boolean
+      representation?: TeamRepresentationSelection; speakAsPersonal?: boolean; sendAtMillis?: number; agentAuthored?: boolean
       recordDurationMillis?: number
       captureContext?: ArkmeRecordCaptureContext
       initialAiPolish?: Record<string, unknown>
@@ -6117,6 +6148,7 @@ nextPublic = next
       },
       session,
       signal,
+      options.speakAsPersonal === true ? { speakAsPersonal: true } : undefined,
     )
   }
   async sendSourceRich(
@@ -6257,7 +6289,7 @@ nextPublic = next
         { chat_session_uid: source.ownerRef, rel_uid: relationUid, ...commonBody, ...(input.representation===undefined?{}:{representation:await new GroupRepresentationCodec(this.runtime).selection(input.representation,session.userId)}) },
         session,
         options.signal,
-        { trackWriteOutcome: true },
+        { trackWriteOutcome: true, ...(input.speakAsPersonal === true ? { speakAsPersonal: true } : {}) },
       )
       const sequence = numberValue(result.seq)
       const auditStatus = result.audit_status === undefined || result.audit_status === null ? undefined : numberValue(result.audit_status)
@@ -6465,7 +6497,7 @@ nextPublic = next
         },
         ...(options.representation===undefined?{}:{representation:await new GroupRepresentationCodec(this.runtime).selection(options.representation,session.userId)}),
         send_at: options.sendAtMillis ?? Date.now(),
-      }, session, options.signal,
+      }, session, options.signal, options.speakAsPersonal === true ? { speakAsPersonal: true } : undefined,
     )
     const representation = await new GroupRepresentationCodec(this.runtime).snapshot(result.representation, session.userId)
     const auditStatus = result.audit_status === undefined || result.audit_status === null ? undefined : numberValue(result.audit_status)
@@ -6534,7 +6566,7 @@ nextPublic = next
         },
         ...(input.representation === undefined ? {} : { representation: await new GroupRepresentationCodec(this.runtime).selection(input.representation, session.userId) }),
         send_at: input.sendAtMillis ?? Date.now(),
-      }, session, signal,
+      }, session, signal, input.speakAsPersonal === true ? { speakAsPersonal: true } : undefined,
     )
     const representation = await new GroupRepresentationCodec(this.runtime).snapshot(result.representation, session.userId)
     const auditStatus = result.audit_status === undefined || result.audit_status === null ? undefined : numberValue(result.audit_status)
@@ -6608,7 +6640,9 @@ nextPublic = next
     const result=await this.sourceChatPost<Record<string,unknown>>(source,'/api/v1/chats/records/receipt/get',{chat_session_uid:source.ownerRef,record_uid:input.recordUid,rel_uid:input.relationUid},session,signal,{lane:'interactive-read',bypassCache:true})
     if(result.accepted===false)return false
     if(result.accepted!==true)return undefined
-    const expected=bindGroupSourceRepresentation(source,await new GroupRepresentationCodec(this.runtime).selection(input.content.representation,session.userId))
+    const rawExpectedRep=await new GroupRepresentationCodec(this.runtime).selection(input.content.representation,session.userId)
+    const { useDelegation } = this.resolveDelegatedSendMode(source, rawExpectedRep, input.content.speakAsPersonal)
+    const expected=useDelegation?bindGroupSourceRepresentation(source,rawExpectedRep):rawExpectedRep
     const actual=objectValue(result.representation)
     if(expected?Object.entries(expected).some(([key,value])=>actual[key]!==value):result.representation!==undefined&&result.representation!==null)throw new ArkmePluginError('team-identity-receipt-conflict','该发送标识已接受另一身份，请核对原消息',false,409)
     const representation=await new GroupRepresentationCodec(this.runtime).snapshot(result.representation,session.userId)
@@ -6622,7 +6656,11 @@ nextPublic = next
     if (source.kind !== 'private_chat' && source.kind !== 'group_chat') return { sourceRef, itemUid: input.recordUid, status: 1, localState: 'synced' }
     const confirmed = await this.confirmSourceSend({
       sourceRef, recordUid: input.recordUid, relationUid: input.relationUid, fileRefs: [],
-      content: {textContent: input.textContent, ...(input.representation === undefined ? {} : {representation: input.representation})},
+      content: {
+        textContent: input.textContent,
+        ...(input.representation === undefined ? {} : { representation: input.representation }),
+        ...(input.speakAsPersonal === true ? { speakAsPersonal: true } : {}),
+      },
     }, signal)
     if (!confirmed) throw new ArkmePluginError('long-article-outcome-unknown', '长文已保存，聊天发送结果待确认，草稿已保留', false, 409)
     return confirmed

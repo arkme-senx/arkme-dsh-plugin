@@ -1,11 +1,12 @@
 // PARITY_SPEC: docs/feature-parity/group-unread-mention.md (跨端对齐必读：群聊未读提及优先级与旧接口兼容)
+// PARITY_SPEC: docs/feature-parity/desktop-directory-sync-resilience.md (跨端对齐必读：桌面端目录同步恢复与负面反馈剥离边界)
 import { groupInteractionTrace, groupInteractionTraceKey, groupInteractionTraceEnabled } from '../group-interaction-diagnostics.js'
 import { ConversationActionFeedbackContext, useConversationActionFeedback } from './use-conversation-action-feedback.js'
 import { TeamEntryRemovalContext, teamRemovalActions, teamRemovalEvidence, teamRemovalKey } from './TeamEntryRemovalFeedback.js'
 import { type TeamEntryTarget } from './team-directory-preferences.js'
 import { openTeamEntryMessages } from './team-entry-navigation.js'
-import { teamDirectoryPreferences, useTeamDirectoryPreferenceError } from './team-directory-preferences.js'
-import { localDirectoryPreferences, useDirectoryPreferenceError } from './local-directory-preferences.js'
+import { teamDirectoryPreferences } from './team-directory-preferences.js'
+import { resolveDirectorySyncPresentation } from './directory-sync-presentation.js'
 import { ArkmeMessageSyncBanner } from './ArkmeMessageSyncBanner.js'
 import { ArkmeDraftPreviewText, useSelfConversationDraftPreview, useConversationDraftPresentation } from './ArkmeConversationDraftPreview.js'
 import { arkmeComposerDraftStore } from './composer-draft-store.js'
@@ -43,6 +44,8 @@ import { codexActivityAtMillis, type CodexActivitySnapshot } from './redesign/co
 import { watchHarnessSessionHover } from './harness-session-hover.js'
 import { nextArkmeUnreadConversation } from '../conversation-attention.js'
 import { ArkmeDirectoryWindow } from './ArkmeDirectoryWindow.js'
+import { ArkmeDingTalkArchiveSidebarEntry } from './ArkmeDingTalkArchiveSidebarEntry.js'
+import { useDingTalkArchiveSummary } from './dingtalk-archive-store.js'
 import { ArkmeConversationRemovalFeedback, ArkmeConversationRemovalStyles, conversationRemovalRowStyle } from './ArkmeConversationRemovalFeedback.js'
 import { useConversationRemovalFeedback } from './use-conversation-removal-feedback.js'
 import { ArkmeOverlayScrollArea } from './ArkmeOverlayScrollArea.js'
@@ -72,6 +75,15 @@ import { ArkmeMark } from './ArkmeFooterAction.js'
 import { ArkmeMuteIcon } from './ArkmeMuteIcon.js'
 import { ArkmeNotificationPermissionBanner } from './ArkmeNotificationPermissionBanner.js'
 import { ArkmeSendToSelfIcon } from './ArkmeSendToSelfIcon.js'
+import { ArkmeWechatImportIcon } from './ArkmeWechatImportIcon.js'
+import { ArkmeWechatImportDirectory } from './ArkmeWechatImportDirectory.js'
+import {
+  useWechatImportDirectory,
+  useWechatImportDirectoryPin,
+  wechatImportDirectoryStore,
+  wechatImportPinPreferences,
+  wechatImportSidebarSubtitle,
+} from './wechat-import-store.js'
 import { ArkmeDSHBetaCommunityEntry, ArkmeDSHBetaCommunityEntryContent } from './ArkmeDSHBetaCommunityEntry.js'
 import { ARKME_EXTENSION_BRAND_GREEN } from './ArkmeMarketplace.js'
 import { ArkmeTopicTagBadge } from './ArkmeTopicTagBadge.js'
@@ -947,37 +959,6 @@ export function ArkmeTopicCreateFooter({ onCreate }: { onCreate: () => void }) {
   </div>
 }
 
-type DirectorySyncFailure = { id: string; name: string; retry: () => void; retrying?: boolean }
-
-function ArkmeDirectorySyncStatus({ failures, immediate }: { failures: DirectorySyncFailure[]; immediate: boolean }) {
-  const [visible, setVisible] = useState(false)
-  const [open, setOpen] = useState(false)
-  useEffect(() => {
-    // Short failures can be resolved by the directory owner's existing retry.
-    const timer = setTimeout(() => setVisible(true), 4000)
-    return () => clearTimeout(timer)
-  }, [])
-  if (!visible && !immediate) return null
-  const label = tr('同步失败')
-  return <div data-arkme-directory-sync-row>
-    <ArkmeActionMenu label={label} open={open} onClose={() => setOpen(false)} align="start" autoFocus
-      anchor={<button data-arkme-feedback="neutral" type="button" aria-label={label}
-        aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(value => !value)}>
-        {label}<span aria-hidden>{tr('查看详情')} ›</span>
-      </button>}
-      actions={[
-        { type: 'label', id: 'sync-status', text: label },
-        ...failures.map(({ id, name, retry, retrying }) => ({
-          id, label: <span className="arkme-directory-sync-item"><span>{name}</span>{' '}
-            <span>{retrying ? tr('重试中') : tr('重试')}</span>
-          </span>,
-          disabled: retrying === true,
-          onSelect: () => { setOpen(false); retry() },
-        })),
-      ]} />
-  </div>
-}
-
 const arkmeSourceSortOptions: ReadonlyArray<{ value: ArkmeSourceSort, label: string }> = [
   { value: 'latest', get label() { return tr("最新") } },
   { value: 'most', get label() { return tr("最多") } },
@@ -1052,8 +1033,16 @@ export function ArkmeNavigation({
   )
   const [initialCache] = useState(readLastNavigationCache)
   const cacheRef = useRef<ArkmeNavigationCache | undefined>(initialCache)
-  const authenticatedUserIdRef = useRef<number | undefined>(initialCache?.userId)
-  const [directoryAccountKey, setDirectoryAccountKey] = useState<string>()
+  const authenticatedUserIdRef = useRef<number | undefined>(
+    authState.auth?.status === 'authenticated' && authState.auth.userId !== undefined
+      ? authState.auth.userId
+      : initialCache?.userId,
+  )
+  const [directoryAccountKey, setDirectoryAccountKey] = useState<string | undefined>(() => (
+    authState.auth?.status === 'authenticated' && authState.auth.userId !== undefined
+      ? `${authState.auth.environment}:${String(authState.auth.userId)}`
+      : undefined
+  ))
   const directoryRequestAbortRef = useRef<AbortController>()
   const topicCreateRequestRef = useRef(false)
   const rootRowElementsRef = useRef(new Map<string, HTMLElement>())
@@ -1123,7 +1112,7 @@ export function ArkmeNavigation({
   }, [reactionAccount, chatDirectory.baselineReady, chatDirectory.sources])
   const [directory, setDirectory] = useState<ArkmeSourceDirectory>('root')
   const [sources, setSources] = useState<ArkmeSourceItem[]>(
-    [],
+    () => arkmeChatDirectory.getSnapshot().sources,
   )
   const botPinMigration = useRef<Promise<void> | undefined>(undefined)
   const lastSelectedBotProjectionRef = useRef<ArkmeBotSummary>()
@@ -1200,12 +1189,19 @@ export function ArkmeNavigation({
   // One existing metadata reader supplies the preview, timestamp and directory order.
   const codexActivity = useCodexActivity(currentAccountKey, authenticated ? auth.userId : undefined,
     active && showHarnessEntry && !lockedDirectory && codexEntryVisible)
+  const { summary: dingTalkArchiveSummary } = useDingTalkArchiveSummary(
+    currentAccountKey,
+    authenticated && !lockedDirectory,
+    active && directory === 'root',
+  )
   const teamDirectory = useSyncExternalStore(subscribeTeamDirectory, () => readTeamDirectory(currentAccountKey ?? ''), () => readTeamDirectory(currentAccountKey ?? ''))
-  const cloudPreferenceError = useTeamDirectoryPreferenceError(currentAccountKey ?? '')
-  const localPreferenceError = useDirectoryPreferenceError(currentAccountKey ?? '')
   const teamPreferences = useTeamDirectoryPreferences(currentAccountKey ?? '')
   const officialMembership = useSyncExternalStore(subscribeOfficialTeamMembership, () => readOfficialTeamMembership(currentAccountKey ?? ''), () => readOfficialTeamMembership(currentAccountKey ?? ''))
   const notificationPinned = useNotificationDirectoryPin(currentAccountKey ?? '')
+  const wechatImportPinned = useWechatImportDirectoryPin(currentAccountKey ?? '')
+  const wechatImportDirectory = useWechatImportDirectory(currentAccountKey, active && authenticated)
+  const [wechatContextMenu, setWechatContextMenu] = useState<{ account: string; x: number; y: number } | undefined>(undefined)
+  useEffect(() => { setWechatContextMenu(undefined) }, [currentAccountKey, active])
   const builtinPinSnapshot = useBuiltinDirectoryPins(currentAccountKey ?? '')
   const builtinPins = parseBuiltinPins(builtinPinSnapshot)
   const visibleTeamDirectory = authenticated && (ui.mode === 'team' || ui.mode === 'source' && ui.selectedSource?.accessKind === 'team_delegation') && currentAccountKey
@@ -1798,9 +1794,39 @@ export function ArkmeNavigation({
     if (!active || !authenticated || revision === 0 || revision === unreadJumpHandledRef.current) return
     if (directory !== 'root') { void loadDirectory('root'); return }
     unreadJumpHandledRef.current = revision
-    const target = nextArkmeUnreadConversation(rootConversationRows.map(row => row.kind === 'source'
-      ? { ...row.source, key: arkmeSourceIdentityKey(row.source), refKey: row.source.sourceRef }
-      : { ...row.bot, key: conversationBotVisibilityKey(row.bot), refKey: `bot:${row.bot.botRef}` }), unreadJumpCursorRef.current)
+    type UnreadJumpCandidate = { key: string; refKey: string; unreadCount?: number; badgeUnreadCount?: number; isMuted?: boolean; notificationAllowed?: boolean }
+    const candidates: UnreadJumpCandidate[] = []
+    for (const row of mergedConversationRows) {
+      if (row.kind === 'source') {
+        candidates.push({
+          key: arkmeSourceIdentityKey(row.source),
+          refKey: row.source.sourceRef,
+          ...(row.source.unreadCount === undefined ? {} : { unreadCount: row.source.unreadCount }),
+          ...(row.source.badgeUnreadCount === undefined ? {} : { badgeUnreadCount: row.source.badgeUnreadCount }),
+          ...(row.source.isMuted === undefined ? {} : { isMuted: row.source.isMuted }),
+          ...(row.source.notificationAllowed === undefined ? {} : { notificationAllowed: row.source.notificationAllowed }),
+        })
+      } else if (row.kind === 'bot') {
+        candidates.push({
+          key: conversationBotVisibilityKey(row.bot),
+          refKey: `bot:${row.bot.botRef}`,
+          ...(row.bot.unreadCount === undefined ? {} : { unreadCount: row.bot.unreadCount }),
+          ...(row.bot.badgeUnreadCount === undefined ? {} : { badgeUnreadCount: row.bot.badgeUnreadCount }),
+          ...(row.bot.isMuted === undefined ? {} : { isMuted: row.bot.isMuted }),
+          ...(row.bot.notificationAllowed === undefined ? {} : { notificationAllowed: row.bot.notificationAllowed }),
+        })
+      } else if (row.kind === 'team-folder') {
+        const refKey = `team-folder:${row.group.key}`
+        candidates.push({
+          key: refKey,
+          refKey,
+          unreadCount: row.group.unread,
+          badgeUnreadCount: row.group.attentionUnread,
+          isMuted: row.group.attentionUnread === 0 && (row.group.unread > 0 || row.group.hasMutedUnread === true),
+        })
+      }
+    }
+    const target = nextArkmeUnreadConversation(candidates, unreadJumpCursorRef.current)
     if (target === undefined) return
     if ('top' in target) {
       unreadJumpCursorRef.current = undefined
@@ -1809,7 +1835,7 @@ export function ArkmeNavigation({
       unreadJumpCursorRef.current = target.key
       setUnreadJumpTarget({ key: target.key, refKey: target.refKey, revision })
     }
-  }, [active, authenticated, directory, loadDirectory, rootConversationRows, ui.conversationUnreadJumpRevision])
+  }, [active, authenticated, directory, loadDirectory, mergedConversationRows, ui.conversationUnreadJumpRevision])
 
   useLayoutEffect(() => {
     if (!active || directory !== 'root' || unreadJumpTarget === undefined) return
@@ -2232,8 +2258,13 @@ export function ArkmeNavigation({
           />
           if (row.kind === 'team-folder') {
             const group = row.group
+            const folderRefKey = `team-folder:${group.key}`
             const selected = ui.mode === 'team' && ui.teamIntent?.kind === 'conversation' && ui.teamIntent.conversation.side === 'team' && ui.teamIntent.conversation.channel.jotmoId === group.key
-            return <TeamConversationGroupRow key={`team-folder:${group.key}`} accountKey={currentAccountKey ?? ''} group={group} selected={selected}
+            return <TeamConversationGroupRow key={folderRefKey} accountKey={currentAccountKey ?? ''} group={group} selected={selected}
+              buttonRef={node => {
+                if (node === null) rootRowElementsRef.current.delete(folderRefKey)
+                else rootRowElementsRef.current.set(folderRefKey, node)
+              }}
               onClick={() => { activateNativeEntry(); openTeamMessages({kind:'team',teamRef:group.channel.teamRef,channel:group.channel}); onActivateSurface?.() }} />
           }
           if (row.kind === 'team') {
@@ -2360,6 +2391,7 @@ export function ArkmeNavigation({
 
   }
   const activeConversationKey = ui.mode === 'notifications' ? 'notifications'
+    : ui.mode === 'wechat-import' ? 'wechat-import'
     : embeddedProductShell && (ui.mode === 'arko' || ui.mode === 'harness') ? 'builtin:arko'
     : !embeddedProductShell && (ui.mode === 'harness' || ui.mode === 'arko') ? `builtin:${ui.mode}`
     : ui.mode === 'codex' ? 'codex'
@@ -2373,48 +2405,77 @@ export function ArkmeNavigation({
     arko: Math.max(arkoLatestAtMillis ?? 0, arkoDraft.activityAtMillis),
     self: Math.max(effectiveSelfSource?.activeAtMillis ?? 0, selfDraft?.activityAtMillis ?? 0),
   }
-  const rootSyncFailed = active && authenticated && !lockedDirectory && directory === 'root'
-    && currentAccountKey !== undefined && directoryAccountKey === currentAccountKey
-    && (rootDirectoryState === 'error' || chatDirectory.projection?.phase === 'failed')
   const hasUsableDirectory = rootDirectoryRows.length > 0 || effectiveSelfSource !== undefined || !!arkoLatestPreview
     || showHarnessEntry && (builtinActivity.harness > 0 || codexEntryVisible && codexActivityAtMillis(codexActivity) > 0)
   const retryRootSync = () => {
     if (!arkmeChatDirectory.getSnapshot().isRefreshing) void arkmeChatDirectory.refreshRoot({ force: true }).catch(() => undefined)
   }
-  const syncFailures: DirectorySyncFailure[] = []
-  if (active && authenticated && !lockedDirectory && currentAccountKey) {
-    if (directory === 'root') {
-      if (rootSyncFailed) syncFailures.push({
-        id: 'conversations', name: tr('会话列表'), retry: retryRootSync, retrying: chatDirectory.isRefreshing,
-      })
-      if (teamDirectory.error || teamDirectory.foldersError) syncFailures.push({
-        id: 'team-directory',
-        name: teamDirectory.foldersError
-          ? teamDirectory.error ? tr('团队会话和文件夹') : tr('团队文件夹')
-          : tr('团队会话'),
-        retrying: teamDirectory.loading,
-        retry: () => { void refreshTeamDirectory(currentAccountKey) },
-      })
-      if (cloudPreferenceError && (teamDirectory.items.length > 0 || Object.keys(teamPreferences).length > 0)) syncFailures.push({
-        id: 'team-preferences', name: tr('团队入口设置'), retry: () => {
-          teamDirectoryPreferences.acknowledgeNotice(currentAccountKey)
-          void teamDirectoryPreferences.hydrate(currentAccountKey, true).catch(() => {})
-        },
-      })
-      if (privateInteractionDirectory.error) syncFailures.push({
-        id: 'group-interactions', name: tr('群互动'), retry: privateInteractionDirectory.retry,
-      })
-    }
-    if (localPreferenceError) syncFailures.push({
-      id: 'local-preferences', name: tr('本机会话设置'),
-      retry: () => { void localDirectoryPreferences.hydrate(currentAccountKey, true).catch(() => {}) },
-    })
-  }
+  const directorySyncPresentation = resolveDirectorySyncPresentation({
+    active,
+    authenticated,
+    lockedDirectory,
+    directory,
+    accountScopeMatches: currentAccountKey !== undefined && directoryAccountKey === currentAccountKey,
+    hasUsableDirectory,
+    rootDirectoryState,
+    projection: chatDirectory.projection,
+    isRefreshing: chatDirectory.isRefreshing,
+  })
   const builtinDirectoryEntries: readonly BuiltinConversation[] = embeddedProductShell
     ? ['self']
     : (['harness', 'arko', 'self'] as const).filter(entry => entry !== 'harness' || showHarnessEntry)
+  const renderWechatImportEntry = () => {
+    const selected = activeDirectoryEntryId === undefined && ui.mode === 'wechat-import'
+    const subtitle = wechatImportSidebarSubtitle(wechatImportDirectory)
+    return (
+      <button
+        key="wechat-import"
+        type="button"
+        role="treeitem"
+        aria-label={tr('微信导入')}
+        data-arkme-wechat-import-entry="true"
+        aria-haspopup="tree"
+        aria-expanded={ui.wechatImportDirectoryOpen === true}
+        aria-selected={selected}
+        style={{ ...styles.chatRow, ...(selected ? styles.chatRowActive : {}) }}
+        onContextMenu={event => {
+          event.preventDefault()
+          event.stopPropagation()
+          if (!currentAccountKey || !active) return
+          const rect = event.currentTarget.getBoundingClientRect()
+          setWechatContextMenu({ account: currentAccountKey, x: event.clientX || rect.left + 20, y: event.clientY || rect.top + 20 })
+        }}
+        onClick={() => {
+          activateNativeEntry()
+          if (currentAccountKey) {
+            wechatImportDirectoryStore.markActivated(currentAccountKey)
+            void wechatImportDirectoryStore.ensureLoaded(currentAccountKey)
+          }
+          arkmeUi.openWechatImportDirectory()
+        }}
+      >
+        {wechatImportPinned && <ArkmePinnedCorner />}
+        <ArkmeWechatImportIcon size={38} />
+        <span data-arkme-conversation-content style={styles.chatContent}>
+          <span style={styles.chatTop}>
+            <span style={styles.entryName}>{tr('微信导入')}</span>
+            <span aria-hidden style={{ flex: 1 }} />
+          </span>
+          <span style={styles.chatBottom}>
+            <span style={styles.preview}>{subtitle || tr('查看微信导入对话')}</span>
+          </span>
+        </span>
+      </button>
+    )
+  }
+  const showWechatImportEntry = authenticated && currentAccountKey !== undefined && wechatImportDirectory.total > 0
   const orderedDirectoryRows = orderConversationDirectoryRows([
     ...rootDirectoryRows.map(row => ({ activeAtMillis: row.activeAtMillis, pinned: row.pinned, node: renderConversationDirectoryRow(row) })),
+    ...(showWechatImportEntry && wechatImportPinned ? [{
+      activeAtMillis: wechatImportDirectory.lastActivatedAtMillis,
+      pinned: true,
+      node: renderWechatImportEntry(),
+    }] : []),
     ...builtinDirectoryEntries.map(entry => ({
       activeAtMillis: builtinActivity[entry], pinned: !!builtinPins[entry],
       node: <div key={`builtin:${entry}`} role="none" style={{ display: 'contents' }}>{renderBuiltinEntry(entry)}</div>,
@@ -2425,7 +2486,11 @@ export function ArkmeNavigation({
     }] : []),
   ])
   const pinnedDirectoryRows = orderedDirectoryRows.filter(row => row.pinned).map(row => row.node)
-  const ordinaryDirectoryRows = orderedDirectoryRows.filter(row => !row.pinned).map(row => row.node)
+  // Match Flutter _isTimelineLeadingShellEntry (priority 0): unpinned WeChat import card leads ordinary chats.
+  const ordinaryDirectoryRows = [
+    ...(showWechatImportEntry && !wechatImportPinned ? [renderWechatImportEntry()] : []),
+    ...orderedDirectoryRows.filter(row => !row.pinned).map(row => row.node),
+  ]
 
   if (!wide) {
     return <div style={styles.rail}><button data-arkme-feedback="neutral"
@@ -2446,6 +2511,28 @@ export function ArkmeNavigation({
     activeMain={ui.mode === 'arko' && ui.arkoThreadSessionId === undefined}
     activeThreadSessionId={ui.mode === 'arko' ? ui.arkoThreadSessionId : undefined}
     onActivateSurface={onActivateSurface}
+  />
+
+  if (ui.wechatImportDirectoryOpen && currentAccountKey && authenticated) return <ArkmeWechatImportDirectory
+    accountKey={currentAccountKey}
+    activeConversationRef={ui.mode === 'wechat-import' && ui.wechatImportTarget?.kind === 'conversation' ? ui.wechatImportTarget.conversation.conversationRef : undefined}
+    activeToolView={ui.mode === 'wechat-import' && (ui.wechatImportTarget?.kind === 'phones' || ui.wechatImportTarget?.kind === 'common-groups') ? ui.wechatImportTarget.kind : undefined}
+    onBack={() => { arkmeUi.closeWechatImportDirectory() }}
+    onSelectConversation={conversation => {
+      activateNativeEntry()
+      arkmeUi.showWechatImport({ kind: 'conversation', conversation })
+      onActivateSurface?.()
+    }}
+    onOpenPhones={() => {
+      activateNativeEntry()
+      arkmeUi.showWechatImport({ kind: 'phones' })
+      onActivateSurface?.()
+    }}
+    onOpenCommonGroups={() => {
+      activateNativeEntry()
+      arkmeUi.showWechatImport({ kind: 'common-groups' })
+      onActivateSurface?.()
+    }}
   />
 
   return <ConversationActionFeedbackContext.Provider value={setDirectoryActionFeedback}><TeamEntryRemovalContext.Provider value={teamRemovals}><section
@@ -2505,8 +2592,6 @@ export function ArkmeNavigation({
       {lockedDirectory && <button data-arkme-feedback="neutral" type="button" style={styles.createTaskButton} aria-label={tr("添加联系人、群聊或 Bot")} onClick={showLogin}><Plus size={19} /></button>}
       {onCreateTask !== undefined && <button data-arkme-feedback="neutral" type="button" style={styles.createTaskButton} aria-label={tr("新任务")} onClick={onCreateTask}><Plus size={19} /></button>}
     </div>}
-    {syncFailures.length > 0 && <ArkmeDirectorySyncStatus key={currentAccountKey}
-      failures={syncFailures} immediate={rootSyncFailed && !hasUsableDirectory} />}
     {lockedDirectory ? <>
       <ArkmeOverlayScrollArea style={{ ...styles.list, ...styles.conversationList }} role="tree" aria-label={tr("Arkme 会话")}>
         {showHarnessEntry && <DeepSeekHarnessRow
@@ -2563,6 +2648,11 @@ export function ArkmeNavigation({
           pinned
           onClick={showArko}
         />}
+        {authenticated && !lockedDirectory && <ArkmeDingTalkArchiveSidebarEntry
+          summary={dingTalkArchiveSummary}
+          selected={activeDirectoryEntryId === undefined && ui.mode === 'dingtalk-archive'}
+          onClick={() => { activateNativeEntry(); arkmeUi.showDingTalkArchive(); onActivateSurface?.() }}
+        />}
         <ArkmeDirectoryWindow activeKey={activeConversationKey} revealKey={unreadJumpTarget?.key}>{pinnedDirectoryRows}</ArkmeDirectoryWindow>
         {authenticated && <ArkmeDSHBetaCommunityEntry onJoined={joinedDSHBetaCommunity} />}
         {authenticated && shouldShowOfficialContact(officialMembership, teamDirectory.items, teamPreferences) && <ArkmeOfficialAuthorRow
@@ -2580,6 +2670,13 @@ export function ArkmeNavigation({
         })}
         <ArkmeConversationRemovalStyles />
         <ArkmeDirectoryWindow revealKey={unreadJumpTarget?.key} activeKey={activeConversationKey}>{ordinaryDirectoryRows}</ArkmeDirectoryWindow>
+        {directorySyncPresentation.kind === 'empty-retry' && <div data-arkme-directory-empty-retry>
+          <div style={styles.status}>{tr('暂时无法加载会话列表')}</div>
+          <button data-arkme-feedback="neutral" type="button" style={styles.rootDirectoryRetry}
+            disabled={directorySyncPresentation.retrying} onClick={retryRootSync}>
+            {directorySyncPresentation.retrying ? tr('重试中') : tr('重试')}
+          </button>
+        </div>}
         {teamDirectory.hasMore && currentAccountKey && <button type="button" disabled={teamDirectory.loading} style={styles.rootDirectoryRetry} onClick={() => { void refreshTeamDirectory(currentAccountKey, true) }}>{tr("加载更多团队对话")}</button>}
       </>}
 
@@ -2650,6 +2747,24 @@ export function ArkmeNavigation({
       onClose={closeGlobalSearch}
     />, document.body)}
     {builtinActions.overlays}
+    {active && wechatContextMenu !== undefined && wechatContextMenu.account === currentAccountKey && <ArkmeActionMenu
+      label={tr('微信导入的会话操作')}
+      point={{ x: wechatContextMenu.x, y: wechatContextMenu.y }}
+      onClose={() => setWechatContextMenu(undefined)}
+      actions={[
+        {
+          id: 'pin',
+          label: wechatImportPinned ? tr('取消置顶') : tr('置顶对话'),
+          onSelect: () => {
+            setWechatContextMenu(undefined)
+            if (!currentAccountKey) return
+            void Promise.resolve(wechatImportPinPreferences.pin(currentAccountKey, !wechatImportPinned))
+              .then(() => setDirectoryActionFeedback(wechatImportPinned ? '已取消置顶' : '已置顶对话'))
+              .catch(caught => setDirectoryActionFeedback(caught instanceof Error ? caught.message : '操作失败，请重试'))
+          },
+        },
+      ]}
+    />}
     {active && chatPreview !== undefined && previewSource !== undefined && <ArkmeChatPreviewDialog
       key={`${chatPreview.accountKey}:${chatPreview.sourceKey}`}
       source={previewSource}

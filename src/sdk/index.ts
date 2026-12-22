@@ -1998,6 +1998,24 @@ export class ArkmeSdk {
     }
   }
 
+  /** Batch-probe locally cached avatars without starting upstream requests. */
+  async readCachedImages(
+    imageRefs: readonly string[],
+    options: { thumbnail?: boolean; maxBytes?: number; signal?: AbortSignal } = {},
+  ): Promise<Array<ArkmeImagePayload | undefined>> {
+    if (!Array.isArray(imageRefs)) throw new TypeError('Arkme image references must be an array')
+    if (imageRefs.length === 0) return []
+    if ((await this.capabilities(options.signal)).features.imageCacheBatch !== true) {
+      throw new Error('当前 Arkme Provider 不支持批量本地头像探测，请升级')
+    }
+    const items = await this.call<Array<ArkmeImagePayload | null>>('image.cache.batch', {
+      imageRefs: [...imageRefs],
+      ...(options.thumbnail === true ? { thumbnail: true } : {}),
+      ...(options.maxBytes === undefined ? {} : { maxBytes: options.maxBytes }),
+    }, options.signal)
+    return Array.isArray(items) ? items.map(item => item ?? undefined) : imageRefs.map(() => undefined)
+  }
+
   /** Convert a Provider image payload into a browser-renderable data URL. */
   imageDataUrl(image: ArkmeImagePayload): string {
     return `data:${image.mediaType};base64,${image.dataBase64}`
@@ -2008,6 +2026,14 @@ export class ArkmeSdk {
     const capabilities = await this.capabilities(signal)
     if (!capabilities.features.worldRecordRead) throw new Error('当前 Host 不支持公开快记详情')
     return await this.call<ArkmeWorldFeedItem>('world.record.read', { recordRef }, signal)
+  }
+
+  /** Batch-preview up to 12 opaque World record references in one request, returning `null` for unavailable entries. */
+  async readWorldRecordPreviews(recordRefs: readonly string[], signal?: AbortSignal): Promise<(ArkmeWorldFeedItem | null)[]> {
+    if (recordRefs.length === 0) return []
+    const capabilities = await this.capabilities(signal)
+    if (!capabilities.features.worldRecordPreviews) throw new Error('当前 Host 不支持批量公开快记预览')
+    return await this.call<(ArkmeWorldFeedItem | null)[]>('world.record.previews', { recordRefs: [...recordRefs] }, signal)
   }
 
   /** Read the public World feed through the authenticated Provider boundary. */

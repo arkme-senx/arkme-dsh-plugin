@@ -91,6 +91,36 @@ export class ArkmeAuthStore {
     return false
   }
 
+  /** Hydrate initial auth + config from desktop startup bootstrap without overwriting newer live auth state. */
+  hydrateBootstrap(auth: ArkmeAuthSnapshot, config?: ArkmeClientConfig): boolean {
+    if (this.state.checked || this.state.auth !== undefined || this.inFlight !== undefined) return false
+    const responseInstanceId = auth.providerInstanceId?.trim() || undefined
+    if (responseInstanceId !== undefined) {
+      if (arkmeSelfPrivacyAuthority.isRetiredProviderInstance(responseInstanceId)) return false
+      const observed = arkmeSelfPrivacyAuthority.observeProviderInstance(responseInstanceId)
+      if (observed.stale) return false
+    }
+    if (auth.status === 'logged-out' || auth.status === 'expired') {
+      resetSelfPrivacyForAuthLogout()
+    } else if (auth.status === 'authenticated' && auth.selfPrivacy !== undefined && auth.userId !== undefined) {
+      const expectedScope = `${auth.environment}:${String(auth.userId)}`
+      if (auth.selfPrivacy.accountScope === expectedScope) {
+        reconcileSelfPrivacyHostState(auth.selfPrivacy, { userId: auth.userId })
+      }
+    }
+    this.authGeneration += 1
+    this.publish({
+      ...this.state,
+      auth,
+      ...(config === undefined ? {} : { config }),
+      checked: true,
+      busy: false,
+      error: '',
+      revision: nextRevision(this.state),
+    })
+    return true
+  }
+
   /** Restore only a broker-validated same-account display session; Host APIs still authorize every action. */
   restoreWindowSession(auth: ArkmeAuthSnapshot, config?: ArkmeClientConfig): void {
     if (!this.setAuth(auth)) return

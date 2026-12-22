@@ -353,6 +353,7 @@ import {
   downloadArkmeConversationMarkdown,
 } from './conversation-export.js'
 import { ArkmeVoiceprintSurface } from './ArkmeVoiceprintSurface.js'
+import { ArkmeWechatImportSurface } from './ArkmeWechatImportSurface.js'
 import { ArkmeNotificationCenter } from './ArkmeNotificationCenter.js'
 import { ArkmeNavigation, type ArkmeNavigationProps } from './ArkmeVirtualWorkspace.js'
 import { arkmeAuthStore } from './auth-store.js'
@@ -2135,10 +2136,11 @@ export function ArkmeSurface({
     () => activeConversation && !sourceIsChat ? arkmeUi.getRecordRevision() + arkmeUi.getSelfPrivacyRevision() : 0,
     () => 0,
   )
-  const teamIdentityScope=JSON.stringify([authenticatedAccountKey,conversationKey])
-  const [teamIdentityState,setTeamIdentityState]=useState<{scope:string;value?:TeamGroupIdentity}>({scope:''})
+  const teamIdentityScope=JSON.stringify([authenticatedAccountKey,conversationKey,source?.sourceRef??''])
+  const [teamIdentityState,setTeamIdentityState]=useState<{scope:string;value?:TeamGroupIdentity;explicitPersonal?:boolean}>({scope:''})
   const selectedTeamIdentity=source?.kind==='group_chat'&&teamIdentityState.scope===teamIdentityScope?teamIdentityState.value:undefined
-  const selectTeamIdentity=(value:TeamGroupIdentity|undefined)=>setTeamIdentityState({scope:teamIdentityScope,...(value?{value}:{})})
+  const speakAsPersonalInDelegatedGroup=source?.kind==='group_chat'&&source.accessKind==='team_delegation'&&teamIdentityState.scope===teamIdentityScope&&teamIdentityState.explicitPersonal===true&&teamIdentityState.value===undefined
+  const selectTeamIdentity=(value:TeamGroupIdentity|undefined)=>setTeamIdentityState({scope:teamIdentityScope,...(value?{value}:{explicitPersonal:true})})
   const selectedTeamComposition = selectedTeamIdentity ? {
     draftScope: selectedTeamIdentity.team.key ?? selectedTeamIdentity.team.jotmoId,
     representation: selectedTeamIdentity.selection,
@@ -7259,6 +7261,7 @@ export function ArkmeSurface({
     const sendStartedAt = Date.now()
     const scope = captureComposerAsyncScope()
     const representationAtSendStart = selectedTeamIdentity?.selection
+    const speakAsPersonalAtSendStart = speakAsPersonalInDelegatedGroup
     const roleAtSendStart = source !== undefined && isArkmeSelfWorkspaceSource(source) ? selectedSelfRole : undefined
     const checkSocialAccess = async () => {
       if (isSocialSource(source)) {
@@ -7276,12 +7279,12 @@ export function ArkmeSurface({
       // Prompt before acquiring the shared sending state; recheck after draft sync.
       if (!await checkSocialAccess()) return
       await withConversationSend(composerDraftKey, async consumed => {
-        if (await checkSocialAccess()) await sendCore(consumed, sendStartedAt, roleAtSendStart, representationAtSendStart)
+        if (await checkSocialAccess()) await sendCore(consumed, sendStartedAt, roleAtSendStart, representationAtSendStart, speakAsPersonalAtSendStart)
       })
     }
     catch (caught) { if (!isSocialBindingRequired(caught)) setError(errorMessage(caught)) }
   }
-  const sendCore = async (consumed: () => Promise<void>, sendStartedAt: number, roleAtSendStart?: ArkmeSelfRole, representation?: TeamRepresentationSelection) => {
+  const sendCore = async (consumed: () => Promise<void>, sendStartedAt: number, roleAtSendStart?: ArkmeSelfRole, representation?: TeamRepresentationSelection, speakAsPersonal = false) => {
     if (activeRecordReeditComposer === undefined && directAdmission.blocked) return
     if (activeRecordReeditComposer !== undefined) {
       await commitRecordReedit()
@@ -7293,7 +7296,7 @@ export function ArkmeSurface({
       const auth = arkmeAuthStore.getSnapshot().auth
       if (!sameComposerAsyncScope(scope) || auth?.status !== 'authenticated') return
       messagePreparing.stop()
-      const result = await composerArticleStore.send(articleDraftKey, source.sourceRef, authenticatedUserId, auth.environment, consumed, representation)
+      const result = await composerArticleStore.send(articleDraftKey, source.sourceRef, authenticatedUserId, auth.environment, consumed, representation, speakAsPersonal)
       if (!result || !sameComposerAsyncScope(scope)) return
       // Read the canonical forwarded/published card; do not synthesize article text as a normal message.
       const page = await callArkme<ArkmeTimelinePage>('source.timeline', { sourceRef: source.sourceRef, limit: 50 }).catch(() => undefined)
@@ -7549,7 +7552,7 @@ export function ArkmeSurface({
         providerWriteStarted = true
         const result = await callArkme<ArkmeSourceMessageExtendResult>('source.message-extension.extend', {
           sourceRef: targetSource.sourceRef,
-          ...(representation?{representation}:{}), sendAtMillis:now,
+          ...(representation?{representation}:{}), ...(speakAsPersonal?{speakAsPersonal:true}:{}), sendAtMillis:now,
           messageActionRef: arkmeTimelineMessageActionRef(extensionTarget.item),
           ...(extensionTarget.quote === undefined ? {} : { quote: extensionTarget.quote }),
           textContent,
@@ -7710,7 +7713,7 @@ export function ArkmeSurface({
         const locationCapture = await locationCapturePromise
         if (!sameTargetAccount()) throw new Error('账号已切换，本次位置采集结果已丢弃')
         const fileSendParams = {
-          ...(representation?{representation}:{}), sendAtMillis:now,
+          ...(representation?{representation}:{}), ...(speakAsPersonal?{speakAsPersonal:true}:{}), sendAtMillis:now,
           sourceRef: targetSource.sourceRef, recordUid, relationUid, fileRefs: allFileRefs, ...(pendingAssets.length ? { assets: pendingAssets, attachmentOrder: pendingAttachments.map(attachment => attachment.localFile?.fileRef ?? attachment.asset!.fileAssetUid) } : {}), title: '', textContent: rawTextContent, textFormat, displayKind: 0,
           expectedUserId: targetUserId,
           ...(recordDurationMillis === 0 ? {} : { recordDurationMillis }),
@@ -7784,7 +7787,7 @@ export function ArkmeSurface({
       if (mentionTrace) groupInteractionTrace('submit-to-host', { message: mentionTrace, route: 'direct' })
       const result = textFormat === 'markdown' || pendingAssets.length > 0 || backgroundSoundAssets.length > 0 || (isArkmeSelfWorkspaceSource(targetSource) && pendingBotMentions.length > 0)
         ? await callArkme<ArkmeSourceSendResult>('source.send-rich', {
-          ...(representation?{representation}:{}), sendAtMillis:now,
+          ...(representation?{representation}:{}), ...(speakAsPersonal?{speakAsPersonal:true}:{}), sendAtMillis:now,
           sourceRef: targetSource.sourceRef, title: '', textContent: rawTextContent, textFormat, displayKind: 0,
           assets: pendingAssets, recordUid, relationUid, expectedUserId: targetUserId,
           ...(recordDurationMillis === 0 ? {} : { recordDurationMillis }),
@@ -7797,7 +7800,7 @@ export function ArkmeSurface({
           ...(pendingBotMentions.length === 0 ? {} : { botMentions: pendingBotMentions }),
         })
         : await callArkme<ArkmeSourceSendResult>('source.send-text', {
-          ...(representation?{representation}:{}), sendAtMillis:now,
+          ...(representation?{representation}:{}), ...(speakAsPersonal?{speakAsPersonal:true}:{}), sendAtMillis:now,
           sourceRef: targetSource.sourceRef, textContent: rawTextContent, textFormat, recordUid, relationUid, expectedUserId: targetUserId,
           ...(recordDurationMillis === 0 ? {} : { recordDurationMillis }),
           captureContext,
@@ -8011,6 +8014,7 @@ export function ArkmeSurface({
     const sentQuery = targetDraftKey === undefined ? draft : arkmeComposerDraftStore.get(targetDraftKey).text
     const targetSourceRef = source.sourceRef
     const targetRepresentation = selectedTeamIdentity?.selection
+    const targetSpeakAsPersonal = speakAsPersonalInDelegatedGroup
     const caption = suggestion.sticker.caption?.trim() ?? ''
     stickerSuggestSendingRef.current = true
     setStickerSuggestSending(true)
@@ -8031,6 +8035,7 @@ export function ArkmeSurface({
         relationUid: crypto.randomUUID(),
         sendAtMillis: Date.now(),
         ...(targetRepresentation === undefined ? {} : { representation: targetRepresentation }),
+        ...(targetSpeakAsPersonal ? { speakAsPersonal: true } : {}),
       })
       if (
         targetDraftKey !== undefined
@@ -10874,13 +10879,14 @@ export function ArkmeSurface({
     : ui.mode === 'extensions' ? '市集'
     : ui.mode === 'notifications' ? '通知'
     : ui.mode === 'voiceprint' ? '声纹管理'
+    : ui.mode === 'wechat-import' ? '微信导入'
     : ui.mode === 'arko' || ui.mode === 'arko-home' ? 'Arko'
     : conversationBackdropVisible ? arkmeSourceDestinationLabel(selectedSource)
     : 'Arkme'
   const arkoContentVisible = authView === 'content' && (ui.mode === 'arko' || ui.mode === 'arko-home')
   const utilityContentVisible = authView === 'content'
     && (ui.mode === 'statistics' || ui.mode === 'explore' || ui.mode === 'recordings' || ui.mode === 'recording-favorites' || ui.mode === 'arrangements' || ui.mode === 'recognized-speakers' || ui.mode === 'world' || ui.mode === 'search' || ui.mode === 'extensions' || ui.mode === 'notifications'
-      || ui.mode === 'voiceprint' || ui.mode === 'calls')
+      || ui.mode === 'voiceprint' || ui.mode === 'calls' || ui.mode === 'wechat-import')
   const composerPlaceholder = arkmeComposerPlaceholderText(
     arkmeComposerPlaceholderTargetForSource(selectedSource, conversationMemberSnapshot.complete && conversationMemberSnapshot.error === undefined ? conversationMembers.length : 0),
   ) + (selectedTeamIdentity ? ` · ${tr('我 · {v0}团队', { v0: selectedTeamIdentity.team.name })}` : '')
@@ -12200,6 +12206,18 @@ export function ArkmeSurface({
             onPrivateChatOpened={activateSource}
           />
           : ui.mode === 'voiceprint' ? <ArkmeVoiceprintSurface onBack={() => { arkmeUi.showRecordings() }} />
+          : ui.mode === 'wechat-import' ? <ArkmeWechatImportSurface
+            accountScope={`${auth?.environment ?? 'unknown'}:${String(auth?.userId ?? 0)}`}
+            target={ui.wechatImportTarget}
+            onOpenBoundSource={source => {
+              arkmeUi.closeWechatImportDirectory()
+              activateSource(source)
+            }}
+            onSelectConversationRef={conversation => {
+              arkmeUi.showWechatImport({ kind: 'conversation', conversation })
+            }}
+            onBackToDirectory={() => { arkmeUi.openWechatImportDirectory() }}
+          />
           : ui.mode === 'arko' && ui.arkoThreadSessionId !== undefined ? <ArkmeArkoThreadPane
             key={`${arkmeArkoSurfaceKey(auth)}:thread:${ui.arkoThreadSessionId}`}
             sessionId={ui.arkoThreadSessionId}
@@ -12709,6 +12727,7 @@ export function ArkmeSurface({
             </div>
             <div data-arkme-composer-footer="tools" style={styles.tools}><div style={styles.toolGroup}><ArkmeComposerToolButton ref={addMenuTriggerRef} onPointerDown={event => event.stopPropagation()} aria-label={tr("添加内容")} aria-haspopup="menu" aria-expanded={addMenuOpen} disabled={composerFileAddingDisabled} onClick={() => { setAddMenuOpen(value => !value) }}>{activeRecordReeditComposer !== undefined && preparingReeditFiles ? <ArkmeFilePreparingIndicator /> : <ArkmeComposerPlusIcon />}</ArkmeComposerToolButton><ArkmeEmojiPicker
               representation={selectedTeamIdentity?.selection}
+              speakAsPersonal={speakAsPersonalInDelegatedGroup}
               key={`emoji-picker:${authenticatedAccountKey}:${conversationOverlayKey}`}
               accountKey={authenticatedAccountKey}
               disabled={activeSelectMode !== undefined || directAdmission.blocked || activeRecordReeditComposer !== undefined}
@@ -13286,6 +13305,7 @@ export function ArkmeSurface({
           sourceRef={source.sourceRef}
           draftScope={selectedTeamComposition?.draftScope}
           representation={selectedTeamComposition?.representation}
+          speakAsPersonal={speakAsPersonalInDelegatedGroup}
           sendOnConfirm
           onClose={() => { setLongArticleCreating(false) }}
           onCreated={item => {

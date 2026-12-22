@@ -1,5 +1,6 @@
+// PARITY_SPEC: docs/feature-parity/desktop-common-groups-perf.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
-import type { ArkmeCommonGroupPage } from '../common-groups.js'
+import { COMMON_GROUPS_AVATARS_UPDATED_EVENT, type ArkmeCommonGroupPage } from '../common-groups.js'
 import type { ArkmeSourceItem } from '../types.js'
 import { ArkmeDirectoryWindow } from './ArkmeDirectoryWindow.js'
 import { ArkmeDetailShell } from './ArkmeDetailShell.js'
@@ -7,6 +8,13 @@ import { ArkmeDirectorySourceAvatar } from './ArkmeAvatar.js'
 import { callArkme } from './api.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { tr, useArkmeLocale } from './locale.js'
+
+function deduplicatePage(result: ArkmeCommonGroupPage, items = result.items): ArkmeCommonGroupPage {
+  return {
+    ...result,
+    items: [...new Map(items.map(item => [item.source.sourceKey ?? item.source.sourceRef, item])).values()],
+  }
+}
 
 export function ArkmeCommonGroupsPanel({ source, onClose, onOpen, returnFocusRef }: {
   source: ArkmeSourceItem; onClose(): void; onOpen(source: ArkmeSourceItem): void; returnFocusRef: RefObject<HTMLButtonElement>
@@ -21,10 +29,23 @@ export function ArkmeCommonGroupsPanel({ source, onClose, onOpen, returnFocusRef
   const pendingRead = useRef<Promise<void>>()
   const currentPage = useRef<ArkmeCommonGroupPage>()
   const sentinel = useRef<HTMLDivElement>(null)
-  const [opening, setOpening] = useState(false)
+  const [openingKey, setOpeningKey] = useState<string>()
+  const openingRef = useRef(false)
   const [refresh, setRefresh] = useState(0)
-  const lifetime = useRef<AbortController>()
+  const panelLifetime = useRef<AbortController>()
+  const syncLifetime = useRef<AbortController>()
   const body = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    const controller = new AbortController()
+    panelLifetime.current = controller
+    openingRef.current = false
+    return () => {
+      openingRef.current = false
+      controller.abort()
+    }
+  }, [source.sourceRef])
+
   const read = useCallback((signal: AbortSignal, append = false): Promise<void> => {
     if (pendingRead.current) return pendingRead.current
     const previous = currentPage.current
@@ -43,7 +64,7 @@ export function ArkmeCommonGroupsPanel({ source, onClose, onOpen, returnFocusRef
         cursor = result.nextCursor
       } while (result.hasMore && items.length < targetCount)
       // Rebuild the loaded prefix after reconciliation so removed groups disappear.
-      const next = { ...result, items: [...new Map(items.map(item => [item.source.sourceKey ?? item.source.sourceRef, item])).values()] }
+      const next = deduplicatePage(result, items)
       currentPage.current = next
       setPage(next)
     })().finally(() => {
@@ -53,9 +74,10 @@ export function ArkmeCommonGroupsPanel({ source, onClose, onOpen, returnFocusRef
     pendingRead.current = work
     return work
   }, [source.sourceRef])
+
   useEffect(() => {
     const controller = new AbortController()
-    lifetime.current = controller
+    syncLifetime.current = controller
     setSyncing(true); setError(''); setPagingFailed(false)
     void (async () => {
       await pendingRead.current?.catch(() => {})
@@ -66,9 +88,23 @@ export function ArkmeCommonGroupsPanel({ source, onClose, onOpen, returnFocusRef
       // from the checkpoint committed with the last SQLite batch.
       for (let batch = 0; batch < 2002; batch++) {
         const result = await callArkme<ArkmeCommonGroupPage>('group.common.sync', { sourceRef: source.sourceRef }, controller.signal)
-        if (batch === 0 || !result.syncHasMore) {
-          await pendingRead.current
-          if (controller.signal.aborted) return
+        if (controller.signal.aborted) return
+        await pendingRead.current?.catch(() => {})
+        if (controller.signal.aborted) return
+        const previous = currentPage.current
+        const loadedCount = previous?.items.length ?? 0
+        if (loadedCount <= 20) {
+          // sync() already returns the updated first local page; apply it directly
+          // instead of issuing a redundant group.common.list round-trip.
+          if (batch === 0 || !result.syncHasMore
+            || result.totalCached !== previous?.totalCached
+            || result.hasMore !== previous?.hasMore
+            || result.revision !== previous?.revision) {
+            const next = deduplicatePage(result)
+            currentPage.current = next
+            setPage(next)
+          }
+        } else if (batch === 0 || !result.syncHasMore) {
           await read(controller.signal)
         }
         if (!result.syncHasMore) return
@@ -89,8 +125,28 @@ export function ArkmeCommonGroupsPanel({ source, onClose, onOpen, returnFocusRef
     return () => controller.abort()
   }, [source.sourceRef, read, refresh])
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const handleAvatarsUpdated = (event: Event) => {
+      const detail = (event as CustomEvent<{ sourceKey?: string }>).detail
+      if (detail?.sourceKey && source.sourceKey && detail.sourceKey !== source.sourceKey) return
+      const triggerRead = () => {
+        const signal = syncLifetime.current?.signal
+        if (!signal || signal.aborted || openingRef.current || pendingRead.current || !currentPage.current?.items.length) return
+        void read(signal).catch(() => {})
+      }
+      if (pendingRead.current) {
+        void pendingRead.current.catch(() => {}).then(triggerRead)
+        return
+      }
+      triggerRead()
+    }
+    window.addEventListener(COMMON_GROUPS_AVATARS_UPDATED_EVENT, handleAvatarsUpdated)
+    return () => window.removeEventListener(COMMON_GROUPS_AVATARS_UPDATED_EVENT, handleAvatarsUpdated)
+  }, [source.sourceKey, read])
+
   const loadMore = useCallback(() => {
-    const signal = lifetime.current?.signal
+    const signal = syncLifetime.current?.signal
     if (!signal || signal.aborted || pendingRead.current || !currentPage.current?.hasMore) return
     void read(signal, true).catch(() => {
       if (!signal.aborted) { setPagingFailed(true); setError(tr('暂时无法读取共同群聊，请重试')) }
@@ -112,16 +168,32 @@ export function ArkmeCommonGroupsPanel({ source, onClose, onOpen, returnFocusRef
     return () => clearTimeout(timer)
   }, [loading])
   const open = async (item: ArkmeSourceItem) => {
-    const signal = lifetime.current?.signal
-    if (!signal || signal.aborted || opening) return
-    setOpening(true); setError('')
+    const signal = panelLifetime.current?.signal
+    if (!signal || signal.aborted || openingRef.current) return
+    const itemKey = item.sourceKey ?? item.sourceRef
+    openingRef.current = true
+    setOpeningKey(itemKey)
+    setError('')
+    // Preempt in-flight background common-group sync so switching into the target
+    // group does not contend for loopback or chat transport capacity.
+    syncLifetime.current?.abort()
+    setSyncing(false)
     try {
-      // A cached source reference does not prove current membership.
-      await callArkme('group.settings', { sourceRef: item.sourceRef }, signal)
       const target = await callArkme<ArkmeSourceItem>('directory.group.open-chat', { sourceRef: item.sourceRef }, signal)
-      if (!signal.aborted) onOpen(target)
+      if (signal.aborted) return
+      const nextTarget: ArkmeSourceItem = {
+        ...target,
+        ...(target.groupAvatar === undefined && item.groupAvatar !== undefined ? { groupAvatar: item.groupAvatar } : {}),
+        ...(target.avatarRefs === undefined && item.avatarRefs !== undefined ? { avatarRefs: item.avatarRefs } : {}),
+      }
+      onOpen(nextTarget)
     } catch { if (!signal.aborted) setError(tr('暂时无法打开群聊，请重试')) }
-    finally { if (!signal.aborted) setOpening(false) }
+    finally {
+      if (!signal.aborted) {
+        openingRef.current = false
+        setOpeningKey(undefined)
+      }
+    }
   }
   return <ArkmeDetailShell title={tr('共同群聊')} label={tr('共同群聊')}
     onClose={onClose} returnFocusRef={returnFocusRef} bodyRef={body} resizeLabel={tr('调整共同群聊宽度')}>
@@ -131,13 +203,19 @@ export function ArkmeCommonGroupsPanel({ source, onClose, onOpen, returnFocusRef
     {page !== undefined && <>
       {page.items.length === 0 && !waitingForFirstResult && !error && <p>{tr('暂无共同群聊')}</p>}
       <ArkmeDirectoryWindow scrollRootRef={body}>
-      {page.items.map(item => <button key={item.source.sourceKey ?? item.source.sourceRef} type="button" data-arkme-feedback="neutral" disabled={opening}
-        onClick={() => { void open(item.source) }} style={{ width: '100%', display: 'flex', gap: 12, alignItems: 'center', padding: '14px 0', border: 0,
-          borderBottom: `1px solid ${arkmeTheme.borderSoft}`, background: 'transparent', color: arkmeTheme.text, textAlign: 'left', font: 'inherit' }}>
-        <ArkmeDirectorySourceAvatar source={item.source} size={36} />
-        <span style={{ minWidth: 0, flex: 1, overflowWrap: 'anywhere' }}>{item.source.displayName}</span>
-        <span aria-hidden>›</span>
-      </button>)}
+      {page.items.map(item => {
+        const itemKey = item.source.sourceKey ?? item.source.sourceRef
+        const isOpening = openingKey === itemKey
+        return <button key={itemKey} type="button" data-arkme-feedback="neutral" disabled={openingKey !== undefined}
+          aria-busy={isOpening || undefined}
+          onClick={() => { void open(item.source) }} style={{ width: '100%', display: 'flex', gap: 12, alignItems: 'center', padding: '14px 0', border: 0,
+            borderBottom: `1px solid ${arkmeTheme.borderSoft}`, background: 'transparent', color: arkmeTheme.text, textAlign: 'left', font: 'inherit',
+            opacity: isOpening ? 0.65 : 1 }}>
+          <ArkmeDirectorySourceAvatar source={item.source} size={36} />
+          <span style={{ minWidth: 0, flex: 1, overflowWrap: 'anywhere' }}>{item.source.displayName}</span>
+          <span aria-hidden>{isOpening ? '…' : '›'}</span>
+        </button>
+      })}
       </ArkmeDirectoryWindow>
     </>}
     <div ref={sentinel} data-arkme-common-groups-more style={{ minHeight: 1 }}>
