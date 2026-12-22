@@ -18,6 +18,7 @@ vi.mock('../src/client/api.js', () => ({
 import {
   clearDingTalkArchiveSummaryCache,
   getCachedDingTalkArchiveSummary,
+  isDingTalkImportStalled,
   refreshDingTalkArchiveSummary,
   registerDingTalkArchivePollConsumer,
 } from '../src/client/dingtalk-archive-store.js'
@@ -379,6 +380,94 @@ describe('ArkmeDingTalkArchiveSidebarEntry', () => {
     expect(textOf(readyWrapper)).toContain('私密')
     expect(textOf(readyWrapper)).toContain('2 批（500+ 条）')
     act(() => { renderer.unmount() })
+  })
+
+  it('handles malformed summary payloads safely, preserves active progress on transient corruption, and recovers after idle window', async () => {
+    vi.useFakeTimers()
+    const env = createFakeDomEnv()
+    try {
+      callArkmeMock.mockReset()
+      clearDingTalkArchiveSummaryCache()
+      const unregister = registerDingTalkArchivePollConsumer('prod:999')
+
+      // 1) Empty {} from older host/mock -> degrades safely without timer spam.
+      callArkmeMock.mockResolvedValueOnce({} as unknown as ArkmeDingTalkArchiveSummary)
+      const first = await refreshDingTalkArchiveSummary('prod:999', { force: true })
+      expect(first).toBeUndefined()
+      expect(getCachedDingTalkArchiveSummary('prod:999')).toBeUndefined()
+
+      // Within 60s idle window, non-forced refresh short-circuits and focus does not spam RPC.
+      const second = await refreshDingTalkArchiveSummary('prod:999')
+      expect(second).toBeUndefined()
+      await vi.advanceTimersByTimeAsync(20_000)
+      env.emitFocus()
+      await flushMicrotasks()
+      expect(callArkmeMock).toHaveBeenCalledTimes(1)
+
+      // 2) Semi-malformed payload with activeBatches:[null] is rejected by store and does not crash stalled check or sidebar entry.
+      callArkmeMock.mockResolvedValueOnce({
+        ...makeSummary({ state: 'importing' }),
+        activeBatches: [null],
+      } as unknown as ArkmeDingTalkArchiveSummary)
+      await vi.advanceTimersByTimeAsync(45_000)
+      env.emitFocus()
+      await flushMicrotasks()
+      expect(callArkmeMock).toHaveBeenCalledTimes(2)
+      expect(getCachedDingTalkArchiveSummary('prod:999')).toBeUndefined()
+
+      // 3) After 60s, if the focus recovery probe hits a transient network error, backoff retry still runs and recovers.
+      const validImporting = makeSummary({ state: 'importing', uploadingReceived: 450, uploadingTotal: 1000 })
+      callArkmeMock.mockRejectedValueOnce(new Error('network timeout'))
+      callArkmeMock.mockResolvedValueOnce(validImporting)
+      await vi.advanceTimersByTimeAsync(61_000)
+      env.emitFocus()
+      await flushMicrotasks()
+      expect(getCachedDingTalkArchiveSummary('prod:999')).toBeUndefined()
+      await vi.advanceTimersByTimeAsync(15_000)
+      await flushMicrotasks()
+      expect(getCachedDingTalkArchiveSummary('prod:999')).toEqual(validImporting)
+
+      // 4) Subsequent transient malformed payload during active importing preserves last valid summary instead of wiping it.
+      callArkmeMock.mockResolvedValueOnce({} as unknown as ArkmeDingTalkArchiveSummary)
+      await vi.advanceTimersByTimeAsync(12_000)
+      await flushMicrotasks()
+      expect(getCachedDingTalkArchiveSummary('prod:999')).toEqual(validImporting)
+
+      unregister()
+
+      // 5) Direct defensive guards on isDingTalkImportStalled and ArkmeDingTalkArchiveSidebarEntry.
+      expect(isDingTalkImportStalled({
+        ...makeSummary({ state: 'importing' }),
+        activeBatches: [null as never],
+      })).toBe(false)
+
+      let renderer!: ReactTestRenderer
+      act(() => {
+        renderer = create(
+          <ArkmeDingTalkArchiveSidebarEntry
+            summary={{} as unknown as ArkmeDingTalkArchiveSummary}
+            selected={false}
+            onClick={() => undefined}
+          />,
+        )
+      })
+      expect(renderer.toJSON()).toBeNull()
+      act(() => {
+        renderer.update(
+          <ArkmeDingTalkArchiveSidebarEntry
+            summary={{ state: 'ready', activeBatches: [null] } as unknown as ArkmeDingTalkArchiveSummary}
+            selected={false}
+            onClick={() => undefined}
+          />,
+        )
+      })
+      expect(textOf(renderer.root)).toContain('已归档 0 批')
+      act(() => { renderer.unmount() })
+    } finally {
+      clearDingTalkArchiveSummaryCache()
+      vi.useRealTimers()
+      vi.unstubAllGlobals()
+    }
   })
 })
 
