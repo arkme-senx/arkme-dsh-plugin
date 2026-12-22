@@ -474,4 +474,27 @@ describe('chat member action menu placement', () => {
     expect(html).toContain('padding-top:8px')
     expect(html).toContain('640px')
   })
+
+  it('replaces placeholder member names with loaded roster displayName while preserving self label', () => {
+    const inviteeMember = { ...member, memberRef: 'member-44684', displayName: '清露' }
+    const inviterMember = { ...member, memberRef: 'member-11', displayName: 'Tison' }
+    const html = renderToStaticMarkup(createElement(ArkmeMemberJoinNotice, {
+      rowId: 'fallback-roster',
+      event: {
+        eventId: 'fallback-roster',
+        action: 'invite',
+        occurredAtMillis: 1000,
+        inviter: { memberRef: 'member-11', displayName: '群成员', isSelf: true },
+        invitees: [{ memberRef: 'member-44684', displayName: '群成员', isSelf: false }],
+      },
+      membersByRef: new Map([
+        ['member-11', inviterMember],
+        ['member-44684', inviteeMember],
+      ]),
+      onOpenMember() {},
+    }))
+    expect(html).toContain('>你</button>')
+    expect(html).toContain('>清露</button>')
+    expect(html).not.toContain('群成员')
+  })
 })
