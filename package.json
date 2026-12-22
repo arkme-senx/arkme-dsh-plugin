@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.129",
+  "version": "3.0.130",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.129 更新",
-      "summary": "release: merge dev into master (WeChat import sidebar entry & viewer)",
-      "publishedAt": "2026-12-22T13:57:52.690Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.129"
+      "title": "Arkme 插件 3.0.130 更新",
+      "summary": "chore(release): 团队通道世界动态卡片、加载提速、全入口直达世界与团队订阅管理",
+      "publishedAt": "2026-12-22T14:36:24.867Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.130"
     },
     "localHistory": {
       "version": 1
