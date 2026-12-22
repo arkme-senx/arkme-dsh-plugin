@@ -20,6 +20,7 @@ import { recordingUploadedByViewer } from '../recording-coverage.js'
 import { addRecordingStorageMetrics, projectRecordingDailyMetrics, recordingTextCount, type RecordingStorageMetrics } from '../recording-daily-metrics.js'
 import { addRecordingAsrInputMetrics, type RecordingAsrInputMetrics } from '../recording-asr-input-metrics.js'
 import { localRecordingDevice } from '../recording-device.js'
+import { projectWhitelistedRecordingSnapshot } from '../recording-snapshot.js'
 import {
   createRecordingOriginSealer,
   normalizeRecordingSourceTag,
@@ -541,7 +542,6 @@ export class RecordingService {
       ? projectRecordingOriginSummary(rawOrigin, this.recordingOriginBinding(session.userId), await this.recordingOriginRefKey())
       : undefined
     if ((await this.runtime.requireSession()).userId !== session.userId) throw new ArkmePluginError('account-changed', '账号已切换，请重新查看录音', false, 409)
-    const { projectWhitelistedRecordingSnapshot } = await import('../recording-snapshot.js')
     return projectWhitelistedRecordingSnapshot(rawObj, sanitizedDevice, origin)
   }
 

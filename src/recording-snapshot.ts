@@ -76,6 +76,8 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null
 }
 
+const MAX_VALID_DATE_MS = 8_640_000_000_000_000
+
 function finiteNonNegativeInt(value: unknown): number | undefined {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > Number.MAX_SAFE_INTEGER) {
     return undefined
@@ -144,7 +146,15 @@ export function sanitizeRecordingCaptureTelemetry(value: unknown): RecordingCapt
     const startAt = finiteNonNegativeInt(c.start_at)
     const endAt = finiteNonNegativeInt(c.end_at)
     const totalMs = finiteNonNegativeInt(c.total_duration_ms)
-    if (startAt !== undefined && startAt > 0 && endAt !== undefined && endAt >= startAt && totalMs !== undefined && totalMs > 0) {
+    if (
+      startAt !== undefined
+      && startAt > 0
+      && endAt !== undefined
+      && endAt >= startAt
+      && endAt <= MAX_VALID_DATE_MS
+      && totalMs !== undefined
+      && totalMs > 0
+    ) {
       const cStartPct = validBatteryPct(c.start_battery_pct)
       const cEndPct = validBatteryPct(c.end_battery_pct)
       continuous = {

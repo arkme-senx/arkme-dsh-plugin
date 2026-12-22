@@ -988,5 +988,20 @@ describe('recording origin UI components', () => {
     expect(bleDlg.textContent).toContain('手机蓝牙同步')
     expect(bleDlg.textContent).not.toContain('录音电量')
     expect(bleDlg.textContent).not.toContain('录音结束剩余空间')
+
+    // Same pendant with both charging_case and mobile_ble clips on the same day keeps per-file tooltip channel
+    const visuals = buildOriginVisualMap([pendantA])
+    await act(async () => {
+      root.render(
+        <div>
+          <FileOriginChip visual={visuals.byKey.get(pendantA.originKey)} fallbackOrigin={pendantA} />
+          <FileOriginChip visual={visuals.byKey.get(pendantA.originKey)} fallbackOrigin={bleOrigin} />
+        </div>,
+      )
+    })
+    const chips = document.body.querySelectorAll('[data-recording-file-origin]')
+    expect(chips).toHaveLength(2)
+    expect(chips[0].getAttribute('title')).toContain('充电盒 Wi-Fi 自动同步')
+    expect(chips[1].getAttribute('title')).toContain('手机蓝牙同步')
   })
 })

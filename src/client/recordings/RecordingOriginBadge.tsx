@@ -382,9 +382,18 @@ export const FileOriginChip = memo(function FileOriginChip({ visual, fallbackOri
   const origin = visual?.origin ?? fallbackOrigin
   if (!origin) return null
   const label = visual?.pillLabel ?? localizedOriginDisplayName(origin)
+  // Prefer the file's own origin for tooltip so a pendant that synced clips via both
+  // charging_case and mobile_ble on the same day shows each row's exact sync channel.
+  const tooltipOrigin = fallbackOrigin
+    ? {
+        ...origin,
+        uploadChannel: fallbackOrigin.uploadChannel ?? origin.uploadChannel,
+        provenance: fallbackOrigin.provenance ?? origin.provenance,
+      }
+    : origin
   return <span
     data-recording-file-origin={visual?.slot ?? origin.originKind}
-    title={formatOriginTooltip(origin)}
+    title={formatOriginTooltip(tooltipOrigin)}
     style={{
       display: 'inline-flex',
       alignItems: 'center',

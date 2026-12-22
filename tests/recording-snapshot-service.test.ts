@@ -232,6 +232,28 @@ it('projects whitelisted audio_bytes, capture_telemetry, and mobile_ble origin w
       is_final: true,
     },
   })
+
+  // Out-of-Date-range continuous_recording timestamps (> 8.64e15 ms) drop only the continuous summary
+  f.post.mockResolvedValueOnce({
+    status: 'uploaded',
+    capture_telemetry: {
+      start_battery_pct: 80,
+      end_battery_pct: 75,
+      end_status: 'docked',
+      continuous_recording: {
+        start_at: 1_791_934_200_000,
+        end_at: 8_700_000_000_000_000,
+        total_duration_ms: 3_600_000,
+        is_final: true,
+      },
+    },
+  } as any)
+  const outOfRange = await f.service.recordingSnapshot({ accountKey: 'test:42', sessionRef: 'owned-oor' }, false)
+  expect(outOfRange.capture_telemetry).toEqual({
+    start_battery_pct: 80,
+    end_battery_pct: 75,
+    end_status: 'docked',
+  })
   const serialized = JSON.stringify(snapshot)
   expect(serialized).not.toContain('RAW_SECRET_SHOULD_DROP')
   expect(serialized).not.toContain('must-not-pass')
