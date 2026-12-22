@@ -52,7 +52,7 @@ import {
   parseArkmeCounterpartPresence,
 } from '../presence.js'
 import { arkmeBotDirectoryKey } from '../bot-directory-key.js'
-import { arkmeRecordTextFormat, arkmeMarkdownHashTagRanges, arkmeMarkdownPlainText, arkmeMarkdownTextRanges } from '../markdown.js'
+import { arkmeEscapeMarkdownText, arkmeRecordTextFormat, arkmeMarkdownHashTagRanges, arkmeMarkdownPlainText, arkmeMarkdownTextRanges } from '../markdown.js'
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
 import { arkmeEmojiTokenSafePrefix } from '../arkme-emoji-text.js'
 import { MemberEventService } from './member-event-service.js'
@@ -5997,38 +5997,47 @@ nextPublic = next
         throw new ArkmePluginError('bot-mention-ref-invalid', 'Bot mention 引用重复', false)
       }
       const mentions: Array<{ bot_uid: string; display_name_snapshot: string; start_index: number; length: number }> = []
+      const isMarkdown = options.textFormat === 'markdown'
+      const formatBotMention = (name: string) => isMarkdown ? arkmeEscapeMarkdownText(`@${name}`) : `@${name}`
       let visibleText = ''
-      if (requestedById.size > 0) {
-        const groupBots = await this.bot.listMentionableGroupBots(source, session, signal)
-        for (const { botId, name } of groupBots) {
-          if (!requestedById.has(botId)) continue
-          const display = `@${name}`
+      const appendBotMention = (botUid: string, name: string) => {
+        const display = formatBotMention(name)
+        if (isMarkdown) {
+          if (visibleText !== '') visibleText += ' '
           const startIndex = visibleText.length
-          visibleText += `${display} `
+          visibleText += display
           mentions.push({
-            bot_uid: botId,
+            bot_uid: botUid,
             display_name_snapshot: name,
             start_index: startIndex,
             length: display.length,
           })
-          requestedById.delete(botId)
+          return
         }
-      }
-      if (requestedReservedAsen) {
-        const display = `@${RESERVED_ASEN_DISPLAY_NAME}`
         const startIndex = visibleText.length
         visibleText += `${display} `
         mentions.push({
-          bot_uid: RESERVED_ASEN_BOT_UID,
-          display_name_snapshot: RESERVED_ASEN_DISPLAY_NAME,
+          bot_uid: botUid,
+          display_name_snapshot: name,
           start_index: startIndex,
           length: display.length,
         })
       }
       if (requestedById.size > 0) {
+        const groupBots = await this.bot.listMentionableGroupBots(source, session, signal)
+        for (const { botId, name } of groupBots) {
+          if (!requestedById.has(botId)) continue
+          appendBotMention(botId, name)
+          requestedById.delete(botId)
+        }
+      }
+      if (requestedReservedAsen) {
+        appendBotMention(RESERVED_ASEN_BOT_UID, RESERVED_ASEN_DISPLAY_NAME)
+      }
+      if (requestedById.size > 0) {
         throw new ArkmePluginError('bot-mention-not-installed', '所选 Bot 未安装到该群聊', false, 409)
       }
-      visibleText += text
+      visibleText += isMarkdown && visibleText !== '' ? `\n\n${text}` : text
       if (visibleText.length > this.runtime.config.maxTextLength) {
         throw new ArkmePluginError('source-text-invalid', '发送内容超过长度限制', false)
       }

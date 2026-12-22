@@ -1372,7 +1372,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
     expectedUserId: number,
     batchId: string,
     source: Uint8Array | AsyncIterable<Uint8Array>,
-    options: { maxBytes: number; signal?: AbortSignal },
+    options: { maxBytes: number; expectedBytes?: number; signal?: AbortSignal },
   ) { return await this.filesOwner().createToolStagingSnapshot(expectedUserId, batchId, source, options) }
   async fileStageSnapshotCommit(
     batch: import('./file-transfer-contract.js').ArkmeToolStagePreparedBatch,
@@ -1914,7 +1914,9 @@ recordingAnalysisV1: true,
         worldSoundExcerptsV1: true,
         worldSuggestionsV1: true,
         groupOwnerGovernance: true,
-        ...(this.config.markdownQuickNotesEnabled === true ? { markdownQuickNotes: true as const } : {}),
+        ...(this.config.markdownQuickNotesEnabled === true
+          ? { markdownQuickNotes: true as const, markdownTextSendV1: true as const }
+          : {}),
         ...(this.config.markdownLongArticlesEnabled === true ? { markdownLongArticles: true as const } : {}),
         richContentRead: this.config.richMediaRenderEnabled !== false,
         richContentSend: this.config.richMediaSendEnabled !== false,

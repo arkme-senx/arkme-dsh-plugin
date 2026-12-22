@@ -19,7 +19,7 @@ export interface ArkmeFileToolPort {
     expectedUserId: number,
     batchId: string,
     source: Uint8Array | AsyncIterable<Uint8Array>,
-    options: { maxBytes: number; signal?: AbortSignal },
+    options: { maxBytes: number; expectedBytes?: number; signal?: AbortSignal },
   ): Promise<ArkmeToolStageSnapshotCreated>
   fileStageSnapshotCommit(batch: ArkmeToolStagePreparedBatch, signal?: AbortSignal): Promise<ArkmeLocalFile[]>
   fileStageSnapshotDiscard(expectedUserId: number, batchId: string): Promise<void>

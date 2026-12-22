@@ -1822,14 +1822,19 @@ export class RecordService {
       const result = await this.createText(recordUid, textContent, options)
       return { ...result, localState: 'synced' }
     } catch (error) {
-      if (options.excerpt && error instanceof ArkmePluginError && error.code === 'record-intent-conflict') throw error
+      if (error instanceof ArkmePluginError && error.code === 'record-intent-conflict') throw error
       const session = await this.runtime.requireSession()
       if (options.expectedUserId !== undefined && options.expectedUserId !== session.userId) throw error
+      const normalizedUid = recordUid.trim()
+      const textFormat = options.textFormat === 'markdown' ? 'markdown' as const : undefined
+      const normalizedText = options.excerpt || textFormat === 'markdown' ? textContent : textContent.trim()
       const pending = (await this.runtime.stateStore.listPending(session.userId))
-        .find(item => item.recordUid === recordUid)
-      if (pending === undefined) throw error
+        .find(item => item.recordUid === normalizedUid)
+      if (pending === undefined
+        || pending.textContent !== normalizedText
+        || (pending.textFormat ?? 'plain') !== (textFormat ?? 'plain')) throw error
       return {
-        recordUid,
+        recordUid: normalizedUid,
         status: 0,
         localState: 'failed',
         error: pending.lastError ?? safeFailureMessage(error),

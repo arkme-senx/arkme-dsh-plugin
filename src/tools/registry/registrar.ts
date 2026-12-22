@@ -367,7 +367,7 @@ function withCoreConversationalConfirmation(
       if (exec.agent === undefined) throw new Error('该 Arkme 操作必须在一个真实 DSH Agent 会话中执行')
       const hooks = arkmeConfirmationContextHooks(definition)
       const request = hooks?.confirmationRequest?.(args)
-      const result = await conversation.prepareOrExecute({
+      const result = await conversation.prepareOrExecute<unknown, unknown>({
         agent: exec.agent as Agent,
         callId: exec.callId, rootCallId: exec.rootCallId,
         operationKey: definition.name,
@@ -378,6 +378,7 @@ function withCoreConversationalConfirmation(
           typeof args === 'object' && args !== null ? args as Record<string, unknown> : {},
         ) : prepared => hooks.question!(args, prepared),
         ...(hooks === undefined ? {} : { prepare: async () => await hooks.prepare(args, exec) }),
+        ...(hooks?.onDiscard === undefined ? {} : { onDiscard: preparedContext => hooks.onDiscard!(preparedContext) }),
         execute: async preparedContext => hooks === undefined
           ? await definition.execute(args, exec)
           : await hooks.execute(args, exec, preparedContext),
@@ -407,6 +408,9 @@ export function registerArkmeTools(
     })
   }
   const coreConversation = new ArkmeConversationalConfirmation()
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => () => { coreConversation.dispose() })
+  }
   registerGroupGovernanceConfirmation(ctx, coreConversation, presentation)
   for (const definition of createArkmeCoreToolDefinitions(ports, profile)) {
     ctx.tools.register(withCoreConversationalConfirmation(definition, coreConversation))

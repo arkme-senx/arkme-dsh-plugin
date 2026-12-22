@@ -1,10 +1,17 @@
 // PARITY_SPEC: docs/feature-parity/dsh-file-staging-and-markdown-write.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { constants as fsConstants } from 'node:fs'
-import { lstat, open, realpath, stat, type FileHandle } from 'node:fs/promises'
+import { lstat, open, readlink, realpath, stat, type FileHandle } from 'node:fs/promises'
 import { isAbsolute, join, relative, sep, win32 } from 'node:path'
+import { promisify } from 'node:util'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { AttachmentStore, ImageAttachmentRef, ImageMediaType } from '@deepseek-ai/dsh-attachment'
+import type {
+  AttachmentStore,
+  FileAttachmentRef,
+  ImageAttachmentRef,
+  ImageMediaType,
+} from '@deepseek-ai/dsh-attachment'
 import { readSessionEvents } from './dsh-session-events.js'
 import {
   arkmeNormalizedFileMimeType,
@@ -15,11 +22,17 @@ import {
 } from './file-transfer-contract.js'
 import { ArkmePluginError } from './services/service.js'
 
+const execFileAsync = promisify(execFile)
+
 export const DSH_FILE_STAGE_CONFIRMATION_TTL_MS = 10 * 60_000
 export const DSH_FILE_STAGE_MAX_BATCH_BYTES = 500 * 1024 * 1024
 const MAX_SESSION_ATTACHMENT_LIST = 50
 const MAX_WORKSPACE_PATH_LENGTH = 1024
 const READ_CHUNK_BYTES = 64 * 1024
+const MAX_SAFE_SVG_BYTES = 2 * 1024 * 1024
+const DARWIN_LSOF_PATH = '/usr/sbin/lsof'
+const DARWIN_LSOF_TIMEOUT_MS = 5_000
+const DARWIN_LSOF_MAX_BUFFER_BYTES = 512 * 1024
 
 const SUPPORTED_DSH_IMAGE_MEDIA_TYPES = new Set<string>(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 
@@ -47,6 +60,7 @@ const SENSITIVE_FILE_NAME_PATTERNS: readonly RegExp[] = [
 ]
 
 export interface DshSessionImageAttachmentSummary {
+  kind: 'image'
   messageId: string
   attachmentId: string
   position: number
@@ -56,6 +70,17 @@ export interface DshSessionImageAttachmentSummary {
   height: number
   name?: string
 }
+
+export interface DshSessionFileAttachmentSummary {
+  kind: 'file'
+  messageId: string
+  attachmentId: string
+  position: number
+  bytes: number
+  name: string
+}
+
+export type DshSessionAttachmentSummary = DshSessionImageAttachmentSummary | DshSessionFileAttachmentSummary
 
 export interface DshAttachmentStageSelection {
   messageId: string
@@ -70,13 +95,43 @@ export interface DshFileStageSnapshotPort {
     expectedUserId: number,
     batchId: string,
     source: Uint8Array | AsyncIterable<Uint8Array>,
-    options: { maxBytes: number; signal?: AbortSignal },
+    options: { maxBytes: number; expectedBytes?: number; signal?: AbortSignal },
   ): Promise<ArkmeToolStageSnapshotCreated>
   fileStageSnapshotDiscard(expectedUserId: number, batchId: string): Promise<void>
 }
 
+export interface WorkspaceOpenTestHooks {
+  platform?: NodeJS.Platform
+  lsofPath?: string
+  beforeFinalOpen?: () => void | Promise<void>
+  afterFinalOpen?: () => void | Promise<void>
+}
+
+export interface OpenedSafeWorkspaceFile {
+  handle: FileHandle
+  size: number
+  fileName: string
+  normalizedPath: string
+  verifyStillContained(signal?: AbortSignal): Promise<void>
+  close(): Promise<void>
+}
+
+type ResolvedSessionAttachment =
+  | { kind: 'image'; messageId: string; ref: ImageAttachmentRef; position: number }
+  | { kind: 'file'; messageId: string; ref: FileAttachmentRef; position: number }
+
 function stagingError(code: string, message: string, httpStatus = 400): ArkmePluginError {
   return new ArkmePluginError(code, message, false, httpStatus)
+}
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === 'AbortError'
+}
+
+function sanitizeDisplayLabel(raw: string | undefined): string {
+  return typeof raw === 'string'
+    ? raw.trim().replace(/[\u0000-\u001F\u007F/\\]/gu, '_').slice(0, 200)
+    : ''
 }
 
 function parseImageAttachmentRef(value: unknown): ImageAttachmentRef | undefined {
@@ -90,6 +145,25 @@ function parseImageAttachmentRef(value: unknown): ImageAttachmentRef | undefined
     || !Number.isSafeInteger(ref.width) || Number(ref.width) <= 0
     || !Number.isSafeInteger(ref.height) || Number(ref.height) <= 0) return undefined
   return ref as ImageAttachmentRef
+}
+
+function parseFileAttachmentRef(value: unknown): FileAttachmentRef | undefined {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const block = value as { type?: unknown; attachment?: unknown }
+  if (block.type !== 'file' || block.attachment === null || typeof block.attachment !== 'object') return undefined
+  const ref = block.attachment as Partial<FileAttachmentRef>
+  if (typeof ref.attachmentId !== 'string' || ref.attachmentId.trim() === ''
+    || typeof ref.name !== 'string' || ref.name.trim() === ''
+    || !Number.isSafeInteger(ref.bytes) || Number(ref.bytes) <= 0) return undefined
+  return ref as FileAttachmentRef
+}
+
+function parseSessionAttachmentBlock(value: unknown): { kind: 'image'; ref: ImageAttachmentRef } | { kind: 'file'; ref: FileAttachmentRef } | undefined {
+  const image = parseImageAttachmentRef(value)
+  if (image !== undefined) return { kind: 'image', ref: image }
+  const file = parseFileAttachmentRef(value)
+  if (file !== undefined) return { kind: 'file', ref: file }
+  return undefined
 }
 
 function extensionOf(fileName: string): string | undefined {
@@ -115,48 +189,62 @@ export function sanitizeStageDisplayFileName(rawName: string | undefined, fallba
   return candidate
 }
 
-/** List direct-user image attachments from the current DSH session without exposing host paths. */
-export function listSessionDirectUserImageAttachments(
+/** List direct-user image and file attachments from the current DSH session without exposing host paths. */
+export function listSessionDirectUserAttachments(
   agent: Agent,
   maxItems = MAX_SESSION_ATTACHMENT_LIST,
-): DshSessionImageAttachmentSummary[] {
+): DshSessionAttachmentSummary[] {
   const limit = Math.max(1, Math.min(MAX_SESSION_ATTACHMENT_LIST, Math.trunc(maxItems)))
-  const collected: DshSessionImageAttachmentSummary[] = []
+  const collected: DshSessionAttachmentSummary[] = []
   const events = readSessionEvents(agent.session)
   for (let eventIndex = events.length - 1; eventIndex >= 0 && collected.length < limit; eventIndex -= 1) {
     const event = events[eventIndex]!
     if (event.type !== 'user/message' || event.data.source.kind !== 'user') continue
     const messageId = typeof event.data.id === 'string' ? event.data.id.trim() : ''
     if (messageId === '') continue
-    const refs = event.data.content
-      .map(parseImageAttachmentRef)
-      .filter((ref): ref is ImageAttachmentRef => ref !== undefined)
-    for (let position = refs.length; position >= 1 && collected.length < limit; position -= 1) {
-      const ref = refs[position - 1]!
-      const cleanName = typeof ref.name === 'string'
-        ? ref.name.trim().replace(/[\u0000-\u001F\u007F/\\]/gu, '_')
-        : ''
-      collected.push({
-        messageId,
-        attachmentId: String(ref.attachmentId),
-        position,
-        mediaType: ref.mediaType,
-        bytes: ref.bytes,
-        width: ref.width,
-        height: ref.height,
-        ...(cleanName === '' ? {} : { name: cleanName.slice(0, 200) }),
-      })
+    const entries = event.data.content
+      .map(parseSessionAttachmentBlock)
+      .filter((entry): entry is NonNullable<ReturnType<typeof parseSessionAttachmentBlock>> => entry !== undefined)
+    for (let position = entries.length; position >= 1 && collected.length < limit; position -= 1) {
+      const entry = entries[position - 1]!
+      if (entry.kind === 'image') {
+        const cleanName = sanitizeDisplayLabel(entry.ref.name)
+        collected.push({
+          kind: 'image',
+          messageId,
+          attachmentId: String(entry.ref.attachmentId),
+          position,
+          mediaType: entry.ref.mediaType,
+          bytes: entry.ref.bytes,
+          width: entry.ref.width,
+          height: entry.ref.height,
+          ...(cleanName === '' ? {} : { name: cleanName }),
+        })
+      } else {
+        const cleanName = sanitizeDisplayLabel(entry.ref.name) || `dsh-file-${String(position)}`
+        collected.push({
+          kind: 'file',
+          messageId,
+          attachmentId: String(entry.ref.attachmentId),
+          position,
+          bytes: entry.ref.bytes,
+          name: cleanName,
+        })
+      }
     }
   }
   return collected
 }
 
-/** Resolve one exact direct-user image attachment by (messageId, attachmentId); never fall back to latest message. */
-export function findSessionDirectUserImageAttachment(
+/** Backwards-compatible alias listing direct-user image and file attachments. */
+export const listSessionDirectUserImageAttachments = listSessionDirectUserAttachments
+
+/** Resolve one exact direct-user image or file attachment by (messageId, attachmentId); never fall back to latest message. */
+export function findSessionDirectUserAttachment(
   agent: Agent,
   messageId: string,
   attachmentId: string,
-): { messageId: string; ref: ImageAttachmentRef; position: number } {
+): ResolvedSessionAttachment {
   const normalizedMessageId = messageId.trim()
   const normalizedAttachmentId = attachmentId.trim()
   if (normalizedMessageId === '' || normalizedAttachmentId === '') {
@@ -167,17 +255,19 @@ export function findSessionDirectUserImageAttachment(
     if (event.data.id !== normalizedMessageId) continue
     let position = 0
     for (const block of event.data.content) {
-      const ref = parseImageAttachmentRef(block)
-      if (ref === undefined) continue
+      const parsed = parseSessionAttachmentBlock(block)
+      if (parsed === undefined) continue
       position += 1
-      if (String(ref.attachmentId) === normalizedAttachmentId) {
-        return { messageId: normalizedMessageId, ref, position }
+      if (String(parsed.ref.attachmentId) === normalizedAttachmentId) {
+        return parsed.kind === 'image'
+          ? { kind: 'image', messageId: normalizedMessageId, ref: parsed.ref, position }
+          : { kind: 'file', messageId: normalizedMessageId, ref: parsed.ref, position }
       }
     }
   }
   throw stagingError(
     'file-stage-attachment-not-found',
-    '未在当前会话的直接用户消息中找到指定图片附件，请先调用 arkme_files_list(include_session_attachments=true) 获取准确引用',
+    '未在当前会话的直接用户消息中找到指定附件，请先调用 arkme_files_list(include_session_attachments=true) 获取准确引用',
     404,
   )
 }
@@ -214,6 +304,138 @@ function pathIsStrictlyInside(root: string, candidate: string): boolean {
   return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
 }
 
+function segmentMatchesExpected(actual: string, expected: string, platform: NodeJS.Platform): boolean {
+  if (actual === expected) return true
+  if (platform === 'darwin') {
+    return actual.normalize('NFC').toLowerCase() === expected.normalize('NFC').toLowerCase()
+  }
+  return false
+}
+
+function assertKernelResolvedPathMatches(
+  rootKernelPath: string,
+  expectedRootRealPath: string,
+  candidateKernelPath: string,
+  expectedSegments: readonly string[],
+  displayRelativePath: string,
+  platform: NodeJS.Platform,
+  validateLeafAsFile: boolean,
+): void {
+  if (!isAbsolute(rootKernelPath) || !isAbsolute(candidateKernelPath)) {
+    throw stagingError('file-stage-path-forbidden', `无法核验工作区文件句柄边界：${displayRelativePath}`, 403)
+  }
+  if (rootKernelPath !== expectedRootRealPath) {
+    throw stagingError('file-stage-file-changed', `工作区根目录在读取期间发生变化，请重试：${displayRelativePath}`, 409)
+  }
+  if (!pathIsStrictlyInside(rootKernelPath, candidateKernelPath)) {
+    throw stagingError('file-stage-path-forbidden', `文件路径超出当前工作区范围：${displayRelativePath}`, 403)
+  }
+  const actualRelative = relative(rootKernelPath, candidateKernelPath)
+  const actualSegments = actualRelative.split(sep)
+  if (actualSegments.length !== expectedSegments.length
+    || actualSegments.some((segment, index) => !segmentMatchesExpected(segment, expectedSegments[index]!, platform))) {
+    throw stagingError('file-stage-path-forbidden', `文件句柄路径与授权工作区相对路径不一致：${displayRelativePath}`, 403)
+  }
+  if (validateLeafAsFile) {
+    validateRelativeWorkspaceFilePath(actualSegments.join('/'))
+  } else if (actualSegments.some(segment => SENSITIVE_PATH_SEGMENTS.has(segment.toLowerCase()))) {
+    throw stagingError('file-stage-path-forbidden', '为保护本机凭据安全，禁止暂存敏感目录中的文件', 403)
+  }
+}
+
+interface DarwinFdKernelInfo {
+  fd: number
+  type: string
+  path: string
+}
+
+function parseDarwinLsofFftn0(stdout: string): Map<number, DarwinFdKernelInfo> {
+  const result = new Map<number, DarwinFdKernelInfo>()
+  let currentFd: number | undefined
+  let currentType = ''
+  let currentPath = ''
+  const flush = () => {
+    if (currentFd !== undefined && currentPath !== '') {
+      result.set(currentFd, { fd: currentFd, type: currentType, path: currentPath })
+    }
+    currentFd = undefined
+    currentType = ''
+    currentPath = ''
+  }
+  for (const token of stdout.split('\0')) {
+    const cleaned = token.replace(/^\r?\n/u, '')
+    if (cleaned === '') continue
+    const field = cleaned[0]
+    const value = cleaned.slice(1)
+    if (field === 'f') {
+      flush()
+      if (/^\d+$/u.test(value)) currentFd = Number(value)
+    } else if (field === 't') {
+      currentType = value
+    } else if (field === 'n') {
+      currentPath = value
+    }
+  }
+  flush()
+  return result
+}
+
+async function queryDarwinKernelFdPaths(
+  fds: readonly number[],
+  signal: AbortSignal | undefined,
+  lsofPath: string,
+): Promise<Map<number, DarwinFdKernelInfo>> {
+  signal?.throwIfAborted()
+  let stdout: string
+  try {
+    const executed = await execFileAsync(
+      lsofPath,
+      ['-nP', '-a', '-p', String(process.pid), '-d', fds.join(','), '-Fftn0'],
+      {
+        encoding: 'utf8',
+        timeout: DARWIN_LSOF_TIMEOUT_MS,
+        maxBuffer: DARWIN_LSOF_MAX_BUFFER_BYTES,
+        ...(signal === undefined ? {} : { signal }),
+      },
+    )
+    stdout = executed.stdout
+  } catch (error) {
+    if (isAbortError(error)) throw error
+    throw stagingError('file-stage-workspace-unsupported', '当前运行环境无法完成工作区文件句柄安全校验，请改用对话附件上传', 501)
+  }
+  return parseDarwinLsofFftn0(stdout)
+}
+
+async function readLinuxProcFdPath(fd: number, displayRelativePath: string): Promise<string> {
+  try {
+    return await readlink(`/proc/self/fd/${String(fd)}`)
+  } catch {
+    throw stagingError('file-stage-workspace-unsupported', `当前运行环境无法完成工作区文件句柄安全校验：${displayRelativePath}`, 501)
+  }
+}
+
+function mapWorkspaceOpenErrno(error: unknown, normalizedPath: string, expectDirectory: boolean): ArkmePluginError {
+  if (error instanceof ArkmePluginError) return error
+  if (isAbortError(error)) throw error
+  const code = (error as NodeJS.ErrnoException | undefined)?.code
+  if (code === 'ELOOP') {
+    return stagingError('file-stage-symlink-forbidden', `安全策略禁止通过符号链接读取文件：${normalizedPath}`, 403)
+  }
+  if (code === 'ENOTDIR') {
+    return stagingError('file-stage-path-invalid', `路径中间段不是目录：${normalizedPath}`)
+  }
+  if (code === 'EISDIR') {
+    return stagingError('file-stage-path-invalid', `只能暂存普通文件：${normalizedPath}`)
+  }
+  if (code === 'ENOENT') {
+    return stagingError('file-stage-file-missing', `工作区文件不存在：${normalizedPath}`, 404)
+  }
+  if (code === 'EACCES' || code === 'EPERM') {
+    return stagingError('file-stage-file-unreadable', `没有权限读取工作区${expectDirectory ? '目录' : '文件'}：${normalizedPath}`, 403)
+  }
+  return stagingError('file-stage-file-unreadable', `无法安全读取工作区文件：${normalizedPath}`, 400)
+}
+
 async function resolveWorkspaceRoot(agent: Agent, signal?: AbortSignal): Promise<string> {
   signal?.throwIfAborted()
   const cwd = agent.session.header?.cwd
@@ -230,51 +452,123 @@ async function resolveWorkspaceRoot(agent: Agent, signal?: AbortSignal): Promise
   return rootRealPath
 }
 
-/** Open a workspace regular file while rejecting symlinks at every path segment and guarding against path escapes. */
+/**
+ * Open a workspace regular file while binding every traversal step and the final
+ * open FileHandle to kernel-verified workspace containment (rejecting symlinks,
+ * ancestor directory swaps / ABA races, and unsupported platforms).
+ */
 export async function openSafeWorkspaceFile(
   agent: Agent,
   rawPath: string,
   signal?: AbortSignal,
-): Promise<{ handle: FileHandle; size: number; fileName: string; normalizedPath: string }> {
+  hooks?: WorkspaceOpenTestHooks,
+): Promise<OpenedSafeWorkspaceFile> {
   const validated = validateRelativeWorkspaceFilePath(rawPath)
+  const platform = hooks?.platform ?? process.platform
+  const noFollowFlag = fsConstants.O_NOFOLLOW
+  const directoryFlag = fsConstants.O_DIRECTORY
+  const nonBlockFlag = typeof fsConstants.O_NONBLOCK === 'number' ? fsConstants.O_NONBLOCK : 0
+  if ((platform !== 'darwin' && platform !== 'linux')
+    || typeof noFollowFlag !== 'number'
+    || typeof directoryFlag !== 'number') {
+    throw stagingError(
+      'file-stage-workspace-unsupported',
+      '当前运行平台暂不支持安全读取工作区文件，请改用对话附件上传',
+      501,
+    )
+  }
+
   const rootRealPath = await resolveWorkspaceRoot(agent, signal)
-  let current = rootRealPath
-  let finalLstat: Awaited<ReturnType<typeof lstat>> | undefined
-  for (let index = 0; index < validated.segments.length; index += 1) {
+  const dirOpenFlags = fsConstants.O_RDONLY | directoryFlag | noFollowFlag
+  const fileOpenFlags = fsConstants.O_RDONLY | noFollowFlag | nonBlockFlag
+
+  let rootHandle: FileHandle | undefined
+  const ancestorHandles: FileHandle[] = []
+  let fileHandle: FileHandle | undefined
+
+  const closeAll = async () => {
+    await fileHandle?.close().catch(() => {})
+    for (const handle of ancestorHandles.splice(0).reverse()) {
+      await handle.close().catch(() => {})
+    }
+    await rootHandle?.close().catch(() => {})
+  }
+
+  try {
     signal?.throwIfAborted()
-    const segment = validated.segments[index]!
-    const isLast = index === validated.segments.length - 1
-    current = join(current, segment)
-    const info = await lstat(current).catch(() => {
-      throw stagingError('file-stage-file-missing', `工作区文件不存在：${validated.normalizedPath}`, 404)
+    try {
+      rootHandle = await open(rootRealPath, dirOpenFlags)
+    } catch (error) {
+      throw mapWorkspaceOpenErrno(error, validated.normalizedPath, true)
+    }
+    const rootStat = await rootHandle.stat().catch(error => {
+      throw mapWorkspaceOpenErrno(error, validated.normalizedPath, true)
     })
-    if (info.isSymbolicLink()) {
-      throw stagingError('file-stage-symlink-forbidden', `安全策略禁止通过符号链接读取文件：${validated.normalizedPath}`, 403)
+    if (!rootStat.isDirectory()) {
+      throw stagingError('file-stage-workspace-missing', '当前工作区路径不是有效目录')
     }
-    if (!isLast && !info.isDirectory()) {
-      throw stagingError('file-stage-path-invalid', `路径中间段不是目录：${validated.normalizedPath}`)
-    }
-    if (isLast) {
-      if (!info.isFile()) {
+
+    const dirSegments = validated.segments.slice(0, -1)
+    let finalLstat: Awaited<ReturnType<typeof lstat>> | undefined
+
+    if (platform === 'linux') {
+      let parentHandle = rootHandle
+      for (const segment of dirSegments) {
+        signal?.throwIfAborted()
+        try {
+          const nextDir = await open(`/proc/self/fd/${String(parentHandle.fd)}/${segment}`, dirOpenFlags)
+          ancestorHandles.push(nextDir)
+          parentHandle = nextDir
+        } catch (error) {
+          throw mapWorkspaceOpenErrno(error, validated.normalizedPath, true)
+        }
+      }
+      await hooks?.beforeFinalOpen?.()
+      signal?.throwIfAborted()
+      try {
+        fileHandle = await open(`/proc/self/fd/${String(parentHandle.fd)}/${validated.fileName}`, fileOpenFlags)
+      } catch (error) {
+        throw mapWorkspaceOpenErrno(error, validated.normalizedPath, false)
+      }
+      await hooks?.afterFinalOpen?.()
+    } else {
+      let currentPath = rootRealPath
+      for (const segment of dirSegments) {
+        signal?.throwIfAborted()
+        currentPath = join(currentPath, segment)
+        try {
+          const nextDir = await open(currentPath, dirOpenFlags)
+          ancestorHandles.push(nextDir)
+        } catch (error) {
+          throw mapWorkspaceOpenErrno(error, validated.normalizedPath, true)
+        }
+      }
+      const finalPath = join(currentPath, validated.fileName)
+      finalLstat = await lstat(finalPath).catch(error => {
+        throw mapWorkspaceOpenErrno(error, validated.normalizedPath, false)
+      })
+      if (finalLstat.isSymbolicLink()) {
+        throw stagingError('file-stage-symlink-forbidden', `安全策略禁止通过符号链接读取文件：${validated.normalizedPath}`, 403)
+      }
+      if (!finalLstat.isFile()) {
         throw stagingError('file-stage-path-invalid', `只能暂存普通文件：${validated.normalizedPath}`)
       }
-      finalLstat = info
+      await hooks?.beforeFinalOpen?.()
+      signal?.throwIfAborted()
+      try {
+        fileHandle = await open(finalPath, fileOpenFlags)
+      } catch (error) {
+        throw mapWorkspaceOpenErrno(error, validated.normalizedPath, false)
+      }
+      await hooks?.afterFinalOpen?.()
     }
-  }
-  const openFlags = fsConstants.O_RDONLY | (typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0)
-  let handle: FileHandle
-  try {
-    handle = await open(current, openFlags)
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code
-    if (code === 'ELOOP') {
-      throw stagingError('file-stage-symlink-forbidden', `安全策略禁止通过符号链接读取文件：${validated.normalizedPath}`, 403)
-    }
-    throw stagingError('file-stage-file-missing', `无法读取工作区文件：${validated.normalizedPath}`, 404)
-  }
-  try {
+
     signal?.throwIfAborted()
-    const handleStat = await handle.stat()
+    const openedHandle = fileHandle
+    const openedRoot = rootHandle
+    const handleStat = await openedHandle.stat().catch(error => {
+      throw mapWorkspaceOpenErrno(error, validated.normalizedPath, false)
+    })
     if (!handleStat.isFile()) {
       throw stagingError('file-stage-path-invalid', `只能暂存普通文件：${validated.normalizedPath}`)
     }
@@ -282,22 +576,97 @@ export async function openSafeWorkspaceFile(
       && (handleStat.dev !== finalLstat.dev || handleStat.ino !== finalLstat.ino)) {
       throw stagingError('file-stage-file-changed', `文件在读取期间发生变化，请重试：${validated.normalizedPath}`, 409)
     }
-    const resolvedFinal = await realpath(current)
-    if (!pathIsStrictlyInside(rootRealPath, resolvedFinal)) {
-      throw stagingError('file-stage-path-forbidden', `文件路径超出当前工作区范围：${validated.normalizedPath}`, 403)
-    }
     if (handleStat.size <= 0) {
       throw stagingError('file-stage-file-empty', `不能暂存空文件：${validated.normalizedPath}`)
     }
+
+    const expectedDev = handleStat.dev
+    const expectedIno = handleStat.ino
+    const expectedSize = handleStat.size
+    const lsofPath = hooks?.lsofPath ?? DARWIN_LSOF_PATH
+
+    const verifyKernelContainment = async (verifySignal?: AbortSignal): Promise<void> => {
+      verifySignal?.throwIfAborted()
+      const currentStat = await openedHandle.stat().catch(error => {
+        throw mapWorkspaceOpenErrno(error, validated.normalizedPath, false)
+      })
+      if (!currentStat.isFile() || currentStat.size !== expectedSize
+        || (expectedIno !== 0 && currentStat.ino !== 0 && (currentStat.dev !== expectedDev || currentStat.ino !== expectedIno))) {
+        throw stagingError('file-stage-file-changed', `文件在读取期间发生变化，请重试：${validated.normalizedPath}`, 409)
+      }
+      if (platform === 'linux') {
+        const rootKernelPath = await readLinuxProcFdPath(openedRoot.fd, validated.normalizedPath)
+        const fileKernelPath = await readLinuxProcFdPath(openedHandle.fd, validated.normalizedPath)
+        assertKernelResolvedPathMatches(
+          rootKernelPath,
+          rootRealPath,
+          fileKernelPath,
+          validated.segments,
+          validated.normalizedPath,
+          platform,
+          true,
+        )
+        for (let index = 0; index < ancestorHandles.length; index += 1) {
+          const dirKernelPath = await readLinuxProcFdPath(ancestorHandles[index]!.fd, validated.normalizedPath)
+          assertKernelResolvedPathMatches(
+            rootKernelPath,
+            rootRealPath,
+            dirKernelPath,
+            validated.segments.slice(0, index + 1),
+            validated.normalizedPath,
+            platform,
+            false,
+          )
+        }
+        return
+      }
+      const queryFds = [openedRoot.fd, ...ancestorHandles.map(item => item.fd), openedHandle.fd]
+      const fdMap = await queryDarwinKernelFdPaths(queryFds, verifySignal, lsofPath)
+      const rootInfo = fdMap.get(openedRoot.fd)
+      const fileInfo = fdMap.get(openedHandle.fd)
+      if (rootInfo === undefined || rootInfo.type !== 'DIR' || fileInfo === undefined || fileInfo.type !== 'REG') {
+        throw stagingError('file-stage-file-changed', `工作区文件句柄核验失败，请重试：${validated.normalizedPath}`, 409)
+      }
+      assertKernelResolvedPathMatches(
+        rootInfo.path,
+        rootRealPath,
+        fileInfo.path,
+        validated.segments,
+        validated.normalizedPath,
+        platform,
+        true,
+      )
+      for (let index = 0; index < ancestorHandles.length; index += 1) {
+        const dirInfo = fdMap.get(ancestorHandles[index]!.fd)
+        if (dirInfo === undefined || dirInfo.type !== 'DIR') {
+          throw stagingError('file-stage-file-changed', `工作区目录在读取期间发生变化，请重试：${validated.normalizedPath}`, 409)
+        }
+        assertKernelResolvedPathMatches(
+          rootInfo.path,
+          rootRealPath,
+          dirInfo.path,
+          validated.segments.slice(0, index + 1),
+          validated.normalizedPath,
+          platform,
+          false,
+        )
+      }
+    }
+
+    await verifyKernelContainment(signal)
+
     return {
-      handle,
-      size: handleStat.size,
+      handle: openedHandle,
+      size: expectedSize,
       fileName: validated.fileName,
       normalizedPath: validated.normalizedPath,
+      verifyStillContained: verifyKernelContainment,
+      close: closeAll,
     }
   } catch (error) {
-    await handle.close().catch(() => {})
-    throw error
+    await closeAll()
+    if (error instanceof ArkmePluginError || isAbortError(error)) throw error
+    throw stagingError('file-stage-file-unreadable', `无法安全读取工作区文件：${validated.normalizedPath}`, 400)
   }
 }
 
@@ -406,16 +775,72 @@ export function resolveVerifiedWorkspaceMimeType(
   return { mimeType: byExt, isImage: byExt.startsWith('image/') }
 }
 
-async function* readFileHandleChunks(handle: FileHandle, signal?: AbortSignal): AsyncGenerator<Uint8Array> {
+async function* readFileHandleChunks(
+  handle: FileHandle,
+  displayRelativePath: string,
+  signal?: AbortSignal,
+): AsyncGenerator<Uint8Array> {
   const buffer = Buffer.allocUnsafe(READ_CHUNK_BYTES)
   let position = 0
   for (;;) {
     signal?.throwIfAborted()
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, position)
+    let bytesRead: number
+    try {
+      ;({ bytesRead } = await handle.read(buffer, 0, buffer.length, position))
+    } catch (error) {
+      if (isAbortError(error)) throw error
+      throw stagingError('file-stage-file-unreadable', `读取工作区文件失败：${displayRelativePath}`, 500)
+    }
     if (bytesRead <= 0) break
     position += bytesRead
     yield new Uint8Array(buffer.subarray(0, bytesRead))
   }
+}
+
+async function* sanitizeAttachmentFileStream(
+  stream: AsyncIterable<Uint8Array>,
+  fileName: string,
+  signal?: AbortSignal,
+): AsyncGenerator<Uint8Array> {
+  try {
+    for await (const chunk of stream) {
+      signal?.throwIfAborted()
+      yield chunk
+    }
+  } catch (error) {
+    if (error instanceof ArkmePluginError || isAbortError(error)) throw error
+    const code = (error as { code?: unknown } | undefined)?.code
+    if (code === 'ATTACHMENT_FILES_UNSUPPORTED') {
+      throw stagingError('file-stage-attachments-unavailable', '当前 DSH 运行环境不支持读取普通对话文件附件', 503)
+    }
+    if (code === 'ATTACHMENT_NOT_FOUND') {
+      throw stagingError('file-stage-attachment-not-found', `对话文件附件已不存在：${fileName}`, 404)
+    }
+    if (code === 'ATTACHMENT_CORRUPT' || code === 'INVALID_ATTACHMENT_REF') {
+      throw stagingError('file-stage-attachment-corrupt', `对话文件附件完整性校验失败，请重新发送文件：${fileName}`)
+    }
+    throw stagingError('file-stage-attachment-read-failed', `读取对话文件附件失败：${fileName}`, 500)
+  }
+}
+
+async function collectBoundedBytes(
+  stream: AsyncIterable<Uint8Array>,
+  maxBytes: number,
+  fileName: string,
+  signal?: AbortSignal,
+): Promise<Uint8Array> {
+  const chunks: Uint8Array[] = []
+  let total = 0
+  for await (const chunk of stream) {
+    signal?.throwIfAborted()
+    if (chunk.byteLength === 0) continue
+    total += chunk.byteLength
+    if (total > maxBytes) {
+      throw stagingError('file-stage-unsafe-svg', `SVG 文件过大或无法安全校验：${fileName}`)
+    }
+    chunks.push(Uint8Array.from(chunk))
+  }
+  return chunks.length === 1 ? chunks[0]! : new Uint8Array(Buffer.concat(chunks))
 }
 
 function formatByteSize(bytes: number): string {
@@ -427,14 +852,12 @@ function formatByteSize(bytes: number): string {
 export function formatDshFileStageConfirmationQuestion(batch: ArkmeToolStagePreparedBatch): string {
   const lines = batch.items.map((item, index) => {
     const origin = item.sourceKind === 'dsh_attachment'
-      ? '对话图片附件'
+      ? (item.displayLabel.startsWith('消息文件') ? '对话文件附件' : '对话图片附件')
       : `工作区：${item.displayLabel}`
     return `${String(index + 1)}. ${item.fileName}（${origin}，${formatByteSize(item.size)}）`
   })
   return `是否确认将以下 ${String(batch.items.length)} 个文件（共 ${formatByteSize(batch.totalBytes)}）暂存到当前即我账号本地？\n${lines.join('\n')}\n这一步只暂存到本地，不会上传或发送。`
 }
-
-const MAX_SAFE_SVG_BYTES = 2 * 1024 * 1024
 
 export async function prepareDshFileStaging(input: {
   agent: Agent
@@ -444,6 +867,7 @@ export async function prepareDshFileStaging(input: {
   workspacePaths?: readonly string[]
   now?: () => number
   signal?: AbortSignal
+  workspaceOpenHooks?: WorkspaceOpenTestHooks
 }): Promise<ArkmeToolStagePreparedBatch> {
   const now = input.now ?? Date.now
   const hasDsh = input.dshAttachments !== undefined
@@ -465,53 +889,137 @@ export async function prepareDshFileStaging(input: {
         throw stagingError('file-stage-batch-invalid', `单次最多暂存 1 至 ${String(maxBatchCount)} 个文件`)
       }
       if (input.attachments === undefined) {
-        throw stagingError('file-stage-attachments-unavailable', '当前 DSH 运行环境未挂载图片附件服务，无法读取对话图片附件', 503)
+        throw stagingError('file-stage-attachments-unavailable', '当前 DSH 运行环境未挂载附件服务，无法读取对话附件', 503)
       }
       const seenKeys = new Set<string>()
       for (const selection of input.dshAttachments) {
         input.signal?.throwIfAborted()
-        const resolved = findSessionDirectUserImageAttachment(input.agent, selection.messageId, selection.attachmentId)
+        const resolved = findSessionDirectUserAttachment(input.agent, selection.messageId, selection.attachmentId)
         const dedupeKey = `${resolved.messageId}:${String(resolved.ref.attachmentId)}`
         if (seenKeys.has(dedupeKey)) {
-          throw stagingError('file-stage-duplicate', '同一图片附件不能在单次暂存中重复指定')
+          throw stagingError('file-stage-duplicate', '同一对话附件不能在单次暂存中重复指定')
         }
         seenKeys.add(dedupeKey)
-        if (resolved.ref.bytes > policy.maxImageBytes) {
-          throw stagingError('file-input-invalid', `图片超出单图上限（${Math.floor(policy.maxImageBytes / 1024 / 1024)} MiB）`)
+
+        if (resolved.kind === 'image') {
+          if (resolved.ref.bytes > policy.maxImageBytes) {
+            throw stagingError('file-input-invalid', `图片超出单图上限（${Math.floor(policy.maxImageBytes / 1024 / 1024)} MiB）`)
+          }
+          let stored: Awaited<ReturnType<AttachmentStore['readImage']>>
+          try {
+            stored = await input.attachments.readImage(resolved.ref, input.signal)
+          } catch (error) {
+            if (error instanceof ArkmePluginError || isAbortError(error)) throw error
+            const code = (error as { code?: unknown } | undefined)?.code
+            if (code === 'ATTACHMENT_NOT_FOUND') {
+              throw stagingError('file-stage-attachment-not-found', '对话图片附件已不存在，请重新发送图片', 404)
+            }
+            throw stagingError('file-stage-attachment-corrupt', '对话图片附件读取或完整性校验失败，请重新发送图片')
+          }
+          if (String(stored.ref.attachmentId) !== String(resolved.ref.attachmentId)
+            || stored.data.byteLength !== stored.ref.bytes
+            || stored.data.byteLength <= 0
+            || stored.data.byteLength > policy.maxImageBytes) {
+            throw stagingError('file-stage-attachment-corrupt', '对话图片附件完整性校验失败，请重新发送图片')
+          }
+          const sniffed = sniffMagicMimeType(stored.data, stored.ref.name ?? '')
+          if (sniffed !== stored.ref.mediaType) {
+            throw stagingError('file-stage-mime-mismatch', '对话图片附件格式校验失败')
+          }
+          if (totalBytes + stored.data.byteLength > maxBatchBytes) {
+            throw stagingError('file-stage-batch-too-large', `单批暂存总大小不能超过 ${Math.floor(maxBatchBytes / 1024 / 1024)} MiB`)
+          }
+          const fallbackName = `dsh-image-${String(resolved.position)}.${extensionForImageMime(stored.ref.mediaType)}`
+          const preferredName = selection.fileName ?? stored.ref.name
+          const fileName = sanitizeStageDisplayFileName(preferredName, fallbackName)
+          const snapshot = await input.ports.fileStageSnapshotCreate(expectedUserId, batchId, stored.data, {
+            maxBytes: policy.maxImageBytes,
+            expectedBytes: stored.data.byteLength,
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
+          })
+          totalBytes += snapshot.size
+          items.push({
+            snapshotId: snapshot.snapshotId,
+            sourceKind: 'dsh_attachment',
+            displayLabel: `消息图片 #${String(resolved.position)}`,
+            fileName,
+            mimeType: stored.ref.mediaType,
+            size: snapshot.size,
+            sha256: snapshot.sha256,
+            messageId: resolved.messageId,
+            attachmentId: String(stored.ref.attachmentId),
+          })
+        } else {
+          const fallbackName = `dsh-file-${String(resolved.position)}`
+          const preferredName = selection.fileName ?? resolved.ref.name
+          const fileName = sanitizeStageDisplayFileName(preferredName, fallbackName)
+          const ext = extensionOf(fileName)
+          const preliminaryIsImage = ext !== undefined && (RASTER_IMAGE_EXTENSIONS.has(ext) || ext === 'svg')
+          const initialCap = ext === 'svg'
+            ? Math.min(policy.maxImageBytes, MAX_SAFE_SVG_BYTES)
+            : preliminaryIsImage ? policy.maxImageBytes : policy.maxFileBytes
+          if (resolved.ref.bytes > initialCap) {
+            throw stagingError('file-input-invalid', `文件 ${fileName} 超出大小上限（${Math.floor(initialCap / 1024 / 1024)} MiB）`)
+          }
+          const remainingBatchBudget = maxBatchBytes - totalBytes
+          const streamMaxBytes = Math.min(initialCap, remainingBatchBudget)
+          if (streamMaxBytes <= 0 || resolved.ref.bytes > streamMaxBytes) {
+            throw stagingError('file-stage-batch-too-large', `单批暂存总大小不能超过 ${Math.floor(maxBatchBytes / 1024 / 1024)} MiB`)
+          }
+          if (typeof input.attachments.readFileStream !== 'function') {
+            throw stagingError('file-stage-attachments-unavailable', '当前 DSH 运行环境不支持读取普通对话文件附件', 503)
+          }
+          let fileStream: AsyncIterable<Uint8Array>
+          try {
+            fileStream = input.attachments.readFileStream(resolved.ref, input.signal)
+          } catch (error) {
+            if (error instanceof ArkmePluginError || isAbortError(error)) throw error
+            throw stagingError('file-stage-attachments-unavailable', '当前 DSH 运行环境不支持读取普通对话文件附件', 503)
+          }
+          const safeStream = sanitizeAttachmentFileStream(fileStream, fileName, input.signal)
+          let fullSvgBytes: Uint8Array | undefined
+          let snapshot: ArkmeToolStageSnapshotCreated
+          if (ext === 'svg') {
+            fullSvgBytes = await collectBoundedBytes(safeStream, streamMaxBytes, fileName, input.signal)
+            if (fullSvgBytes.byteLength !== resolved.ref.bytes) {
+              throw stagingError('file-stage-attachment-corrupt', `对话文件附件完整性校验失败，请重新发送文件：${fileName}`)
+            }
+            snapshot = await input.ports.fileStageSnapshotCreate(expectedUserId, batchId, fullSvgBytes, {
+              maxBytes: streamMaxBytes,
+              expectedBytes: fullSvgBytes.byteLength,
+              ...(input.signal === undefined ? {} : { signal: input.signal }),
+            })
+          } else {
+            snapshot = await input.ports.fileStageSnapshotCreate(expectedUserId, batchId, safeStream, {
+              maxBytes: streamMaxBytes,
+              expectedBytes: resolved.ref.bytes,
+              ...(input.signal === undefined ? {} : { signal: input.signal }),
+            })
+          }
+          if (snapshot.size !== resolved.ref.bytes) {
+            throw stagingError('file-stage-attachment-corrupt', `对话文件附件完整性校验失败，请重新发送文件：${fileName}`)
+          }
+          const verified = resolveVerifiedWorkspaceMimeType(snapshot.head, fileName, fullSvgBytes)
+          const effectiveLimit = verified.isImage ? policy.maxImageBytes : policy.maxFileBytes
+          if (snapshot.size > effectiveLimit) {
+            throw stagingError('file-input-invalid', `文件 ${fileName} 超出大小上限（${Math.floor(effectiveLimit / 1024 / 1024)} MiB）`)
+          }
+          totalBytes += snapshot.size
+          if (totalBytes > maxBatchBytes) {
+            throw stagingError('file-stage-batch-too-large', `单批暂存总大小不能超过 ${Math.floor(maxBatchBytes / 1024 / 1024)} MiB`)
+          }
+          items.push({
+            snapshotId: snapshot.snapshotId,
+            sourceKind: 'dsh_attachment',
+            displayLabel: `消息文件 #${String(resolved.position)}`,
+            fileName,
+            mimeType: verified.mimeType,
+            size: snapshot.size,
+            sha256: snapshot.sha256,
+            messageId: resolved.messageId,
+            attachmentId: String(resolved.ref.attachmentId),
+          })
         }
-        const stored = await input.attachments.readImage(resolved.ref, input.signal)
-        if (String(stored.ref.attachmentId) !== String(resolved.ref.attachmentId)
-          || stored.data.byteLength !== stored.ref.bytes
-          || stored.data.byteLength <= 0
-          || stored.data.byteLength > policy.maxImageBytes) {
-          throw stagingError('file-stage-attachment-corrupt', '对话图片附件完整性校验失败，请重新发送图片')
-        }
-        const sniffed = sniffMagicMimeType(stored.data, stored.ref.name ?? '')
-        if (sniffed !== stored.ref.mediaType) {
-          throw stagingError('file-stage-mime-mismatch', '对话图片附件格式校验失败')
-        }
-        totalBytes += stored.data.byteLength
-        if (totalBytes > maxBatchBytes) {
-          throw stagingError('file-stage-batch-too-large', `单批暂存总大小不能超过 ${Math.floor(maxBatchBytes / 1024 / 1024)} MiB`)
-        }
-        const fallbackName = `dsh-image-${String(resolved.position)}.${extensionForImageMime(stored.ref.mediaType)}`
-        const preferredName = selection.fileName ?? stored.ref.name
-        const fileName = sanitizeStageDisplayFileName(preferredName, fallbackName)
-        const snapshot = await input.ports.fileStageSnapshotCreate(expectedUserId, batchId, stored.data, {
-          maxBytes: policy.maxImageBytes,
-          ...(input.signal === undefined ? {} : { signal: input.signal }),
-        })
-        items.push({
-          snapshotId: snapshot.snapshotId,
-          sourceKind: 'dsh_attachment',
-          displayLabel: `消息图片 #${String(resolved.position)}`,
-          fileName,
-          mimeType: stored.ref.mediaType,
-          size: snapshot.size,
-          sha256: snapshot.sha256,
-          messageId: resolved.messageId,
-          attachmentId: String(stored.ref.attachmentId),
-        })
       }
     } else if (input.workspacePaths !== undefined) {
       if (input.workspacePaths.length === 0 || input.workspacePaths.length > maxBatchCount) {
@@ -520,7 +1028,7 @@ export async function prepareDshFileStaging(input: {
       const seenNormalized = new Set<string>()
       for (const rawPath of input.workspacePaths) {
         input.signal?.throwIfAborted()
-        const opened = await openSafeWorkspaceFile(input.agent, rawPath, input.signal)
+        const opened = await openSafeWorkspaceFile(input.agent, rawPath, input.signal, input.workspaceOpenHooks)
         try {
           if (seenNormalized.has(opened.normalizedPath)) {
             throw stagingError('file-stage-duplicate', `工作区文件重复：${opened.normalizedPath}`)
@@ -546,7 +1054,13 @@ export async function prepareDshFileStaging(input: {
             let offset = 0
             while (offset < opened.size) {
               input.signal?.throwIfAborted()
-              const { bytesRead } = await opened.handle.read(svgBuffer, offset, opened.size - offset, offset)
+              let bytesRead: number
+              try {
+                ;({ bytesRead } = await opened.handle.read(svgBuffer, offset, opened.size - offset, offset))
+              } catch (error) {
+                if (isAbortError(error)) throw error
+                throw stagingError('file-stage-file-unreadable', `读取工作区文件失败：${opened.normalizedPath}`, 500)
+              }
               if (bytesRead <= 0) break
               offset += bytesRead
             }
@@ -556,15 +1070,17 @@ export async function prepareDshFileStaging(input: {
             fullSvgBytes = new Uint8Array(svgBuffer)
             snapshot = await input.ports.fileStageSnapshotCreate(expectedUserId, batchId, fullSvgBytes, {
               maxBytes: streamMaxBytes,
+              expectedBytes: fullSvgBytes.byteLength,
               ...(input.signal === undefined ? {} : { signal: input.signal }),
             })
           } else {
             snapshot = await input.ports.fileStageSnapshotCreate(
               expectedUserId,
               batchId,
-              readFileHandleChunks(opened.handle, input.signal),
+              readFileHandleChunks(opened.handle, opened.normalizedPath, input.signal),
               {
                 maxBytes: streamMaxBytes,
+                expectedBytes: opened.size,
                 ...(input.signal === undefined ? {} : { signal: input.signal }),
               },
             )
@@ -572,6 +1088,8 @@ export async function prepareDshFileStaging(input: {
           if (snapshot.size !== opened.size) {
             throw stagingError('file-stage-file-changed', `文件在读取期间发生变化，请重试：${opened.normalizedPath}`, 409)
           }
+          // Re-verify the open handle's kernel containment and identity after reading all bytes.
+          await opened.verifyStillContained(input.signal)
           const verified = resolveVerifiedWorkspaceMimeType(snapshot.head, opened.fileName, fullSvgBytes)
           const effectiveLimit = verified.isImage ? policy.maxImageBytes : policy.maxFileBytes
           if (snapshot.size > effectiveLimit) {
@@ -592,7 +1110,7 @@ export async function prepareDshFileStaging(input: {
             workspaceRelativePath: opened.normalizedPath,
           })
         } finally {
-          await opened.handle.close().catch(() => {})
+          await opened.close().catch(() => {})
         }
       }
     }
@@ -607,6 +1125,7 @@ export async function prepareDshFileStaging(input: {
     }
   } catch (error) {
     await input.ports.fileStageSnapshotDiscard(expectedUserId, batchId).catch(() => {})
-    throw error
+    if (error instanceof ArkmePluginError || isAbortError(error)) throw error
+    throw stagingError('file-stage-failed', '暂存文件失败，请重试', 500)
   }
 }

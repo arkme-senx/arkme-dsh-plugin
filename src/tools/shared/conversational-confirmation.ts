@@ -24,6 +24,8 @@ interface PendingConfirmation {
   expiresAtMillis: number
   preparedContext: unknown
   preparedContextFingerprint: string
+  onDiscard?: ((preparedContext: unknown) => void | Promise<void>) | undefined
+  expiryTimer?: ReturnType<typeof setTimeout> | undefined
 }
 
 type ToolArguments = Parameters<ToolDefinition['execute']>[0]
@@ -38,6 +40,8 @@ export interface ArkmeConfirmationContextHooks<PreparedContext = unknown> {
   prepare(args: ToolArguments, exec: ToolExecution): PreparedContext | Promise<PreparedContext>
   /** A read-only preparation may finish immediately when it contains no writes. */
   question?(args: ToolArguments, preparedContext: PreparedContext): string | undefined
+  /** Release Host-held resources when a prepared confirmation is superseded, rejected, expired, or disposed. */
+  onDiscard?(preparedContext: PreparedContext): void | Promise<void>
   execute(args: ToolArguments, exec: ToolExecution, preparedContext: PreparedContext): ToolExecutionResult
 }
 
@@ -87,6 +91,7 @@ export class ArkmeConversationalConfirmation {
     forcePrepare?: boolean
     question: string | ((preparedContext: PreparedContext | undefined) => string | undefined)
     prepare?: () => PreparedContext | Promise<PreparedContext>
+    onDiscard?: ((preparedContext: PreparedContext | undefined) => void | Promise<void>) | undefined
     execute(preparedContext: PreparedContext | undefined): Promise<Result>
   }): Promise<ArkmeConversationalConfirmationRequired | Result> {
     const agentId = requiredAgentId(input.agent)
@@ -98,21 +103,41 @@ export class ArkmeConversationalConfirmation {
     this.clearExpired()
     const argumentsFingerprint = fingerprintArguments(operationKey, input.arguments)
     const existing = this.pending.get(agentId)
+    const onDiscardUntyped = input.onDiscard === undefined
+      ? undefined
+      : (context: unknown) => input.onDiscard!(context as PreparedContext | undefined)
     const prepare = async () => {
       const startedAfterSeq = lastSessionSeq(input.agent)
       this.running.add(runningKey)
       try {
         const preparedContext = input.prepare === undefined ? undefined : await input.prepare()
         if (this.pending.get(agentId) !== existing || hasLaterDirectUserInput(input.agent, startedAfterSeq)) {
+          this.discardContext(onDiscardUntyped, preparedContext)
           throw new Error('准备期间对话操作已变化，请重新发起确认')
         }
-        const question = typeof input.question === 'function' ? input.question(preparedContext) : input.question
+        let question: string | undefined
+        try {
+          question = typeof input.question === 'function' ? input.question(preparedContext) : input.question
+        } catch (error) {
+          this.discardContext(onDiscardUntyped, preparedContext)
+          throw error
+        }
         if (question === undefined) {
-          this.pending.delete(agentId)
+          const prior = this.pending.get(agentId)
+          if (prior !== undefined) {
+            this.pending.delete(agentId)
+            this.discardPendingEntry(prior)
+          }
           return await input.execute(preparedContext)
         }
-        if (question.trim() === '') throw new Error('对话确认缺少有效操作或问题')
-        return this.prepare(agentId, input.agent, input.callId, input.rootCallId, operationKey, argumentsFingerprint, question.trim(), preparedContext)
+        if (question.trim() === '') {
+          this.discardContext(onDiscardUntyped, preparedContext)
+          throw new Error('对话确认缺少有效操作或问题')
+        }
+        return this.prepare(
+          agentId, input.agent, input.callId, input.rootCallId,
+          operationKey, argumentsFingerprint, question.trim(), preparedContext, onDiscardUntyped,
+        )
       } finally {
         this.running.delete(runningKey)
       }
@@ -140,15 +165,52 @@ export class ArkmeConversationalConfirmation {
     }
 
     this.pending.delete(agentId)
+    if (existing.expiryTimer !== undefined) {
+      clearTimeout(existing.expiryTimer)
+      existing.expiryTimer = undefined
+    }
     this.running.add(runningKey)
     try {
       if (fingerprintPreparedContext(operationKey, existing.preparedContext) !== existing.preparedContextFingerprint) {
+        this.discardPendingEntry(existing)
         throw new Error('已确认操作的 Host 上下文已变化，请重新发起')
       }
       return await input.execute(existing.preparedContext as PreparedContext | undefined)
     } finally {
       this.running.delete(runningKey)
     }
+  }
+
+  dispose(): void {
+    for (const [agentId, entry] of [...this.pending.entries()]) {
+      this.pending.delete(agentId)
+      this.discardPendingEntry(entry)
+    }
+  }
+
+  private discardContext(
+    onDiscard: ((preparedContext: unknown) => void | Promise<void>) | undefined,
+    preparedContext: unknown,
+  ): void {
+    if (onDiscard === undefined) return
+    try {
+      const maybePromise = onDiscard(preparedContext)
+      if (maybePromise !== undefined && typeof (maybePromise as Promise<void>).catch === 'function') {
+        void (maybePromise as Promise<void>).catch(() => {})
+      }
+    } catch {
+      // Cleanup failures must never mask the primary confirmation outcome.
+    }
+  }
+
+  private discardPendingEntry(entry: PendingConfirmation): void {
+    if (entry.expiryTimer !== undefined) {
+      clearTimeout(entry.expiryTimer)
+      entry.expiryTimer = undefined
+    }
+    const onDiscard = entry.onDiscard
+    entry.onDiscard = undefined
+    this.discardContext(onDiscard, entry.preparedContext)
   }
 
   private prepare(
@@ -160,13 +222,26 @@ export class ArkmeConversationalConfirmation {
     argumentsFingerprint: string,
     question: string,
     preparedContext: unknown,
+    onDiscard?: (preparedContext: unknown) => void | Promise<void>,
   ): ArkmeConversationalConfirmationRequired {
     if (!this.pending.has(agentId) && this.pending.size >= MAX_PENDING_CONFIRMATIONS) {
+      this.discardContext(onDiscard, preparedContext)
       throw new Error('等待确认的操作过多，请稍后重试')
     }
     const expiresAtMillis = this.now() + this.confirmationTtlMillis
-    const capturedContext = structuredClone(preparedContext)
-    this.pending.set(agentId, {
+    let capturedContext: unknown
+    try {
+      capturedContext = structuredClone(preparedContext)
+    } catch (error) {
+      this.discardContext(onDiscard, preparedContext)
+      throw error
+    }
+    const previous = this.pending.get(agentId)
+    if (previous !== undefined) {
+      this.pending.delete(agentId)
+      this.discardPendingEntry(previous)
+    }
+    const entry: PendingConfirmation = {
       operationKey,
       argumentsFingerprint,
       preparedAfterSeq: lastSessionSeq(agent),
@@ -176,14 +251,30 @@ export class ArkmeConversationalConfirmation {
       expiresAtMillis,
       preparedContext: capturedContext,
       preparedContextFingerprint: fingerprintPreparedContext(operationKey, capturedContext),
-    })
+      ...(onDiscard === undefined ? {} : { onDiscard }),
+    }
+    if (onDiscard !== undefined) {
+      const delayMs = Math.min(2_147_483_647, Math.max(1, expiresAtMillis - this.now()))
+      entry.expiryTimer = setTimeout(() => {
+        entry.expiryTimer = undefined
+        if (this.pending.get(agentId) !== entry) return
+        if (this.running.has(JSON.stringify([agentId, entry.operationKey]))) return
+        this.pending.delete(agentId)
+        this.discardPendingEntry(entry)
+      }, delayMs)
+      entry.expiryTimer.unref?.()
+    }
+    this.pending.set(agentId, entry)
     return { status: 'confirmation_required', question, expiresAtMillis }
   }
 
   private clearExpired(): void {
     const now = this.now()
-    for (const [agentId, pending] of this.pending) {
-      if (pending.expiresAtMillis <= now && !this.running.has(JSON.stringify([agentId, pending.operationKey]))) this.pending.delete(agentId)
+    for (const [agentId, pending] of [...this.pending.entries()]) {
+      if (pending.expiresAtMillis <= now && !this.running.has(JSON.stringify([agentId, pending.operationKey]))) {
+        this.pending.delete(agentId)
+        this.discardPendingEntry(pending)
+      }
     }
   }
 }

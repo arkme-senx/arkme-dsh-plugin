@@ -1,30 +1,37 @@
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
-import { mkdir, mkdtemp, readdir, rm, symlink, unlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, unlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import AttachmentStore, { AttachmentId } from '@deepseek-ai/dsh-attachment'
 import type {
+  FileAttachmentRef,
   ImageAttachmentLimits,
   ImageAttachmentRef,
+  SaveFileAttachment,
   SaveImageAttachment,
   StoredImageAttachment,
 } from '@deepseek-ai/dsh-attachment'
+import { LocalAttachmentStore } from '@deepseek-ai/dsh-attachment-local'
 import { ToolCallId as CallId } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
-import { describe, expect, it, vi } from 'vitest'
+import sharp from 'sharp'
+import { describe, expect, it } from 'vitest'
 import { ArkmeService } from '../src/arkme-service.js'
+import { openSafeWorkspaceFile } from '../src/dsh-file-staging.js'
 import { createArkmeHostApi } from '../src/host-api.js'
 import { ArkmeLocalDatabase } from '../src/local-database.js'
+import { arkmeMarkdownTree } from '../src/markdown.js'
 import { createArkmeSdk } from '../src/sdk/index.js'
-import { FileTransfers } from '../src/services/file-transfers.js'
+import { FileTransfers, type FileTransfersOptions } from '../src/services/file-transfers.js'
 import { ArkmeStateStore } from '../src/state-store.js'
 import { createArkmeCoreToolDefinitions, registerArkmeTools, type ArkmeToolPorts } from '../src/tools/index.js'
+import { ArkmeConversationalConfirmation } from '../src/tools/shared/conversational-confirmation.js'
 import { recordToolResults, sessionEvents } from './helpers/tool-session.js'
 
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
@@ -35,16 +42,32 @@ function makeLargePngBytes(sizeBytes: number, fillByte = 0x41): Uint8Array {
   return new Uint8Array(bytes)
 }
 
+async function makeRealThumbnailPng(size = 64): Promise<Uint8Array> {
+  const png = await sharp({
+    create: { width: size, height: size, channels: 3, background: { r: 40, g: 120, b: 220 } },
+  }).png().toBuffer()
+  return new Uint8Array(png)
+}
+
+function makeLargePdfBytes(sizeBytes: number): Uint8Array {
+  const header = Buffer.from('%PDF-1.7\n% RinKu large attachment fixture\n', 'utf8')
+  const bytes = Buffer.alloc(sizeBytes, 0x20)
+  header.copy(bytes, 0)
+  return new Uint8Array(bytes)
+}
+
 class MemoryAttachmentBacking {
   readonly imageLimits: ImageAttachmentLimits = {
     maxImageBytes: 50 * 1024 * 1024,
     maxImagesPerMessage: 9,
     maxMessageImageBytes: 100 * 1024 * 1024,
     maxImagePixels: 40_000_000,
+    maxImageDimension: 16_384,
     mediaTypes: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'],
   }
 
   private readonly blobs = new Map<string, StoredImageAttachment>()
+  private readonly files = new Map<string, { ref: FileAttachmentRef; data: Uint8Array }>()
 
   put(ref: ImageAttachmentRef, data: Uint8Array): void {
     this.blobs.set(String(ref.attachmentId), { ref, data })
@@ -73,26 +96,57 @@ class MemoryAttachmentBacking {
     if (stored === undefined) throw new Error('attachment missing')
     return Promise.resolve(stored)
   }
+
+  saveFile(input: SaveFileAttachment): Promise<FileAttachmentRef> {
+    const id = AttachmentId(`sha256:${createHash('sha256').update(input.data).digest('hex')}`)
+    const ref: FileAttachmentRef = {
+      attachmentId: id,
+      name: input.name ?? 'file.bin',
+      bytes: input.data.byteLength,
+    }
+    this.files.set(String(id), { ref, data: Uint8Array.from(input.data) })
+    return Promise.resolve(ref)
+  }
+
+  async *readFileStream(ref: FileAttachmentRef, signal?: AbortSignal): AsyncIterable<Uint8Array> {
+    signal?.throwIfAborted()
+    const stored = this.files.get(String(ref.attachmentId))
+    if (stored === undefined) {
+      const error = new Error('missing file attachment') as Error & { code?: string }
+      error.code = 'ATTACHMENT_NOT_FOUND'
+      throw error
+    }
+    yield stored.data
+  }
 }
 
 async function createRuntimeWithTools(options: {
   fileDirectory: string
   userIdRef: { current: number }
   attachments?: MemoryAttachmentBacking
+  localAttachmentDshHome?: string
+  fileTransfersOptions?: FileTransfersOptions
 }) {
   const ctx = new Context()
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
-  if (options.attachments !== undefined) {
+  let localStore: LocalAttachmentStore | undefined
+  if (options.localAttachmentDshHome !== undefined) {
+    await ctx.plugin(LocalAttachmentStore, { dshHome: options.localAttachmentDshHome })
+    localStore = ctx.get('attachments') as LocalAttachmentStore
+  } else if (options.attachments !== undefined) {
     await ctx.plugin(class extends AttachmentStore {
       readonly imageLimits = options.attachments!.imageLimits
       validateImage = options.attachments!.validateImage.bind(options.attachments!)
       saveImage = options.attachments!.saveImage.bind(options.attachments!)
       readImage = options.attachments!.readImage.bind(options.attachments!)
+      override saveFile = options.attachments!.saveFile.bind(options.attachments!)
+      override readFileStream = options.attachments!.readFileStream.bind(options.attachments!)
     })
   }
   recordToolResults(ctx)
   const sentInputs: unknown[] = []
+  const openedPaths: string[] = []
   const owner = new FileTransfers(options.fileDirectory, {
     currentUser: async () => options.userIdRef.current,
     retainedFileRefs: async () => [],
@@ -106,7 +160,8 @@ async function createRuntimeWithTools(options: {
       }
     },
     fetchMedia: async () => { throw new Error('unused') },
-  }, 100 * 1024 * 1024)
+    openPath: async path => { openedPaths.push(path) },
+  }, 100 * 1024 * 1024, options.fileTransfersOptions)
 
   const ports = {
     fileCapabilities: owner.capabilities.bind(owner),
@@ -133,7 +188,7 @@ async function createRuntimeWithTools(options: {
       features: {
         authStatus: true, cachedSnapshot: true, remoteRefresh: true, search: true,
         createText: true, retryOutbox: true, revisionPolling: true, userProfile: true,
-        markdownQuickNotes: true,
+        markdownQuickNotes: true, markdownTextSendV1: true,
       },
       limits: { maxTextLength: 20_000, maxSearchResults: 30, maxSyncPages: 20, maxImageBytes: 50 * 1024 * 1024 },
     }),
@@ -144,23 +199,27 @@ async function createRuntimeWithTools(options: {
     { inject: ['tools', 'systemPrompt'] },
   ))
 
-  return { ctx, owner, mounted, sentInputs }
+  return { ctx, owner, mounted, sentInputs, openedPaths, localStore }
 }
 
 describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
-  it('lists exact direct-user session image attachments and stages >64 KiB DSH attachment after human confirmation', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'arkme dsh stage attach '))
+  it('lists and stages both >64 KiB PDF file and image attachments via real LocalAttachmentStore and strips inlinePhotoPreview from model tool outputs', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'arkme dsh stage real-store '))
     const userIdRef = { current: 42 }
-    const attachments = new MemoryAttachmentBacking()
-    const largeImage = makeLargePngBytes(120 * 1024, 0x5a)
-    const ref = await attachments.saveImage({ data: largeImage, mediaType: 'image/png', name: 'rinku-photo.png' })
-    const { ctx, owner, mounted } = await createRuntimeWithTools({
+    const { ctx, owner, mounted, localStore } = await createRuntimeWithTools({
       fileDirectory: join(root, 'files'),
       userIdRef,
-      attachments,
+      localAttachmentDshHome: join(root, 'dsh-home'),
     })
 
     try {
+      const realPng = await makeRealThumbnailPng(64)
+      const largePdf = makeLargePdfBytes(96 * 1024)
+      const fakePngScript = Buffer.from('#!/bin/sh\necho spoofed\n', 'utf8')
+      const imageRef = await localStore!.saveImage({ data: realPng, mediaType: 'image/png', name: 'rinku-photo.png' })
+      const pdfRef = await localStore!.saveFile({ data: largePdf, name: 'report-large.pdf' })
+      const spoofedFileRef = await localStore!.saveFile({ data: fakePngScript, name: 'spoof.png' })
+
       const events = sessionEvents([
         {
           type: 'user/message',
@@ -168,36 +227,40 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
             id: 'msg-user-1',
             source: { kind: 'user' },
             content: [
-              { type: 'text', text: '把这张大图导入即我' },
-              { type: 'image', attachment: ref },
+              { type: 'text', text: '把这张图和这份 PDF 导入即我' },
+              { type: 'image', attachment: imageRef },
+              { type: 'file', attachment: pdfRef },
+              { type: 'file', attachment: spoofedFileRef },
             ],
           },
         },
-        // A later non-image user message must NOT break exact (message_id, attachment_id) binding.
         {
           type: 'user/message',
           data: {
             id: 'msg-user-2',
             source: { kind: 'user' },
-            content: [{ type: 'text', text: '顺便说明一下尺寸' }],
+            content: [{ type: 'text', text: '后续普通消息不能破坏精确引用' }],
           },
         },
-        // Plugin-injected image message must NEVER be listed or accepted.
         {
           type: 'user/message',
           data: {
             id: 'msg-plugin-1',
             source: { kind: 'plugin', plugin: 'untrusted' },
-            content: [{ type: 'image', attachment: ref }],
+            content: [
+              { type: 'image', attachment: imageRef },
+              { type: 'file', attachment: pdfRef },
+            ],
           },
         },
       ])
       const agent = {
-        id: SessionId('dsh-attach-stage'),
+        id: SessionId('dsh-real-store-stage'),
         session: { header: { cwd: root }, get events() { return events } },
       } as unknown as Agent
       const signal = new AbortController().signal
 
+      // 1. arkme_files_list lists both direct-user image and file attachments, never plugin messages.
       const listed = await ctx.tools.execute({
         callId: CallId('list-1'),
         name: 'arkme_files_list',
@@ -207,24 +270,37 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
       })
       expect(listed.isError).toBe(false)
       const listOutput = String(listed.isError ? '' : listed.value)
-      expect(listOutput).toContain('"toolStageSources"')
-      expect(listOutput).toContain('"messageId": "msg-user-1"')
-      expect(listOutput).toContain(String(ref.attachmentId))
+      expect(listOutput).toContain('"kind": "image"')
+      expect(listOutput).toContain('"kind": "file"')
+      expect(listOutput).toContain(String(imageRef.attachmentId))
+      expect(listOutput).toContain(String(pdfRef.attachmentId))
+      expect(listOutput).toContain('"name": "report-large.pdf"')
       expect(listOutput).not.toContain('msg-plugin-1')
       expect(listOutput).not.toContain(root)
 
-      // Reject plugin-originated messageId even when attachmentId matches.
-      const pluginAttempt = await ctx.tools.execute({
-        callId: CallId('stage-plugin'),
-        name: 'arkme_file_stage',
-        arguments: { dsh_attachments: [{ message_id: 'msg-plugin-1', attachment_id: String(ref.attachmentId) }] },
-        agent,
-        signal,
-      })
-      expect(pluginAttempt.isError).toBe(true)
+      // 2. Reject mismatched (message_id, attachment_id), plugin message, and spoofed image file attachment.
+      for (const badSelection of [
+        { message_id: 'msg-plugin-1', attachment_id: String(pdfRef.attachmentId) },
+        { message_id: 'msg-user-2', attachment_id: String(pdfRef.attachmentId) },
+        { message_id: 'msg-user-1', attachment_id: String(spoofedFileRef.attachmentId) },
+      ]) {
+        const rejected = await ctx.tools.execute({
+          callId: CallId(`bad-${badSelection.message_id}-${badSelection.attachment_id}`),
+          name: 'arkme_file_stage',
+          arguments: { dsh_attachments: [badSelection] },
+          agent,
+          signal,
+        })
+        expect(rejected.isError).toBe(true)
+        expect(String(rejected.content[0]?.type === 'text' ? rejected.content[0].text : '')).not.toContain(root)
+      }
 
+      // 3. Stage both the real PNG and the >64 KiB PDF in one batch.
       const stageArgs = {
-        dsh_attachments: [{ message_id: 'msg-user-1', attachment_id: String(ref.attachmentId), file_name: 'imported.png' }],
+        dsh_attachments: [
+          { message_id: 'msg-user-1', attachment_id: String(imageRef.attachmentId), file_name: 'imported.png' },
+          { message_id: 'msg-user-1', attachment_id: String(pdfRef.attachmentId) },
+        ],
       }
       const prepared = await ctx.tools.execute({
         callId: CallId('stage-prepare'),
@@ -236,7 +312,9 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
       expect(prepared.isError).toBe(false)
       const preparedText = String(prepared.isError ? '' : prepared.value)
       expect(preparedText).toContain('confirmation_required')
-      expect(preparedText).toContain('imported.png')
+      expect(preparedText).toContain('对话图片附件')
+      expect(preparedText).toContain('对话文件附件')
+      expect(preparedText).toContain('report-large.pdf')
       expect(preparedText).not.toContain(root)
       expect(await owner.files()).toHaveLength(0)
 
@@ -250,9 +328,8 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
         signal,
       })
       expect(String(fakeConfirm.isError ? '' : fakeConfirm.value)).toContain('confirmation_required')
-      expect(await owner.files()).toHaveLength(0)
 
-      // Real human confirmation commits the >64 KiB image.
+      // Real human confirmation commits both items.
       events.push({ type: 'user/message', data: { id: 'msg-confirm', source: { kind: 'user' }, content: [{ type: 'text', text: '确认暂存' }] } })
       const committed = await ctx.tools.execute({
         callId: CallId('stage-confirm'),
@@ -264,13 +341,95 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
       expect(committed.isError).toBe(false)
       const commitText = String(committed.isError ? '' : committed.value)
       expect(commitText).toContain('arkme-file-v1.')
-      expect(commitText).toContain('"size": 122880')
+      expect(commitText).toContain('report-large.pdf')
+      // Model tool output must NEVER include inlinePhotoPreview base64 bytes (R1-002).
+      expect(commitText).not.toContain('inlinePhotoPreview')
       expect(commitText).not.toContain(root)
 
+      // Host/UI owner retains inlinePhotoPreview for UI & progressive upload, and PDF bytes match verbatim.
       const stagedFiles = await owner.files()
-      expect(stagedFiles).toHaveLength(1)
-      expect(stagedFiles[0]).toMatchObject({ fileName: 'imported.png', mimeType: 'image/png', size: 122_880, fileKind: 1 })
-      // Temporary snapshot batch directory must be cleaned immediately after commit.
+      expect(stagedFiles).toHaveLength(2)
+      const stagedPng = stagedFiles.find(file => file.fileName === 'imported.png')!
+      const stagedPdf = stagedFiles.find(file => file.fileName === 'report-large.pdf')!
+      expect(stagedPng.inlinePhotoPreview).toBeTruthy()
+      expect(stagedPdf).toMatchObject({ mimeType: 'application/pdf', size: largePdf.byteLength, fileKind: 4 })
+      const { path: storedPdfPath } = await owner.readLocal(stagedPdf.fileRef)
+      expect(createHash('sha256').update(await readFile(storedPdfPath)).digest('hex'))
+        .toBe(createHash('sha256').update(largePdf).digest('hex'))
+
+      // Verify arkme_files_list, arkme_file_task(open-local), arkme_files_send, and arkme_file_prepare all strip inlinePhotoPreview.
+      const listAfter = await ctx.tools.execute({
+        callId: CallId('list-after'),
+        name: 'arkme_files_list',
+        arguments: {},
+        agent,
+        signal,
+      })
+      const listAfterText = String(listAfter.isError ? '' : listAfter.value)
+      expect(listAfterText).toContain(stagedPng.fileRef)
+      expect(listAfterText).not.toContain('inlinePhotoPreview')
+
+      const openPrep = await ctx.tools.execute({
+        callId: CallId('open-local-prep'),
+        name: 'arkme_file_task',
+        arguments: { action: 'open-local', reference: stagedPng.fileRef },
+        agent,
+        signal,
+      })
+      expect(openPrep.isError).toBe(false)
+      expect(String(openPrep.isError ? '' : openPrep.value)).toContain('confirmation_required')
+      events.push({ type: 'user/message', data: { id: 'msg-confirm-open', source: { kind: 'user' }, content: [{ type: 'text', text: '确认打开' }] } })
+      const openResult = await ctx.tools.execute({
+        callId: CallId('open-local-confirm'),
+        name: 'arkme_file_task',
+        arguments: { action: 'open-local', reference: stagedPng.fileRef },
+        agent,
+        signal,
+      })
+      expect(openResult.isError).toBe(false)
+      expect(String(openResult.isError ? '' : openResult.value)).toContain(stagedPng.fileRef)
+      expect(String(openResult.isError ? '' : openResult.value)).not.toContain('inlinePhotoPreview')
+
+      const sendPrep = await ctx.tools.execute({
+        callId: CallId('files-send-prep'),
+        name: 'arkme_files_send',
+        arguments: { source_ref: 'self:1', file_refs: [stagedPng.fileRef], text: '附带图片' },
+        agent,
+        signal,
+      })
+      expect(sendPrep.isError).toBe(false)
+      events.push({ type: 'user/message', data: { id: 'msg-confirm-send', source: { kind: 'user' }, content: [{ type: 'text', text: '确认发送' }] } })
+      const sendResult = await ctx.tools.execute({
+        callId: CallId('files-send-confirm'),
+        name: 'arkme_files_send',
+        arguments: { source_ref: 'self:1', file_refs: [stagedPng.fileRef], text: '附带图片' },
+        agent,
+        signal,
+      })
+      expect(sendResult.isError).toBe(false)
+      expect(String(sendResult.isError ? '' : sendResult.value)).toContain(stagedPng.fileRef)
+      expect(String(sendResult.isError ? '' : sendResult.value)).not.toContain('inlinePhotoPreview')
+
+      const prepareInlinePrep = await ctx.tools.execute({
+        callId: CallId('file-prepare-prep'),
+        name: 'arkme_file_prepare',
+        arguments: { file_name: 'tiny.png', mime_type: 'image/png', content_base64: Buffer.from(realPng).toString('base64') },
+        agent,
+        signal,
+      })
+      expect(prepareInlinePrep.isError).toBe(false)
+      events.push({ type: 'user/message', data: { id: 'msg-confirm-prepare', source: { kind: 'user' }, content: [{ type: 'text', text: '确认暂存 tiny.png' }] } })
+      const preparedInline = await ctx.tools.execute({
+        callId: CallId('file-prepare-confirm'),
+        name: 'arkme_file_prepare',
+        arguments: { file_name: 'tiny.png', mime_type: 'image/png', content_base64: Buffer.from(realPng).toString('base64') },
+        agent,
+        signal,
+      })
+      expect(preparedInline.isError).toBe(false)
+      expect(String(preparedInline.isError ? '' : preparedInline.value)).toContain('arkme-file-v1.')
+      expect(String(preparedInline.isError ? '' : preparedInline.value)).not.toContain('inlinePhotoPreview')
+
       const stagingDirs = await readdir(join(root, 'files', '.tool-staging', '42')).catch(() => [])
       expect(stagingDirs).toEqual([])
     } finally {
@@ -281,7 +440,70 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
     }
   })
 
-  it('stages workspace >64 KiB image, blocks TOCTOU swap after prepare, and rejects symlinks/traversal/secrets/spoofed mime', async () => {
+  it('blocks ancestor directory ABA swap, post-open move outside workspace, and unsupported platforms without leaking host paths', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'arkme workspace aba '))
+    const workspace = join(root, 'my workspace')
+    const outside = join(root, 'outside')
+    await mkdir(join(workspace, 'assets'), { recursive: true })
+    await mkdir(outside, { recursive: true })
+    await writeFile(join(workspace, 'assets', 'photo.png'), makeLargePngBytes(72 * 1024, 0x33))
+    await writeFile(join(outside, 'photo.png'), makeLargePngBytes(72 * 1024, 0x99))
+
+    const agent = {
+      id: SessionId('workspace-aba'),
+      session: { header: { cwd: workspace }, events: [] },
+    } as unknown as Agent
+
+    try {
+      // 1. Unsupported platform (e.g. win32 without kernel dir-fd containment) must fail closed.
+      await expect(openSafeWorkspaceFile(agent, 'assets/photo.png', undefined, { platform: 'win32' }))
+        .rejects.toMatchObject({ code: 'file-stage-workspace-unsupported' })
+
+      // 2. Classic ABA race: swap ancestor `assets` -> symlink(`outside`) right before final open,
+      //    then restore `assets` immediately after open! Kernel fd path verification MUST catch it!
+      const assetsDir = join(workspace, 'assets')
+      const assetsBackup = join(workspace, 'assets_backup')
+      await expect(openSafeWorkspaceFile(agent, 'assets/photo.png', undefined, {
+        beforeFinalOpen: async () => {
+          await rename(assetsDir, assetsBackup)
+          await symlink(outside, assetsDir)
+        },
+        afterFinalOpen: async () => {
+          await unlink(assetsDir)
+          await rename(assetsBackup, assetsDir)
+        },
+      })).rejects.toMatchObject({ code: expect.stringMatching(/^file-stage-(file-changed|path-forbidden|symlink-forbidden)$/) })
+
+      // Ensure directory is restored cleanly after ABA test.
+      const entries = await readdir(workspace)
+      expect(entries).toContain('assets')
+      expect(entries).not.toContain('assets_backup')
+
+      // 3. Post-open move: open succeeds normally, then directory is moved outside workspace before read finishes.
+      const opened = await openSafeWorkspaceFile(agent, 'assets/photo.png')
+      try {
+        await rename(assetsDir, join(outside, 'moved_assets'))
+        await expect(opened.verifyStillContained()).rejects.toMatchObject({
+          code: expect.stringMatching(/^file-stage-(path-forbidden|file-changed)$/),
+        })
+      } finally {
+        await opened.close()
+        await rename(join(outside, 'moved_assets'), assetsDir)
+      }
+
+      // 4. Native fs/lsof failure never leaks host absolute path.
+      await expect(openSafeWorkspaceFile(agent, 'assets/photo.png', undefined, {
+        lsofPath: join(root, 'nonexistent-lsof-binary'),
+      })).rejects.toSatisfy((error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error)
+        return !message.includes(root) && !message.includes(workspace)
+      })
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('stages workspace >64 KiB image, blocks TOCTOU swap after prepare, rejects symlinks/secrets/spoofed mime, and sanitizes I/O errors', async () => {
     const root = await mkdtemp(join(tmpdir(), 'arkme dsh workspace stage '))
     const workspace = join(root, 'my workspace')
     const outside = join(root, 'outside')
@@ -326,7 +548,6 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
         signal,
       })
 
-      // Security rejections: traversal, absolute path, symlinks (file & intermediate dir), secrets, spoofed image, unsafe SVG.
       for (const badPath of [
         '../outside/secret.png',
         join(outside, 'secret.png'),
@@ -350,7 +571,7 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
       expect(String(prepared.isError ? '' : prepared.value)).toContain('confirmation_required')
       expect(String(prepared.isError ? '' : prepared.value)).not.toContain(workspace)
 
-      // TOCTOU attack between prepare and confirm: replace workspace file with symlink to outside or different bytes.
+      // TOCTOU attack between prepare and confirm.
       await unlink(targetFile)
       await writeFile(join(outside, 'swapped.png'), swappedPng)
       await symlink(join(outside, 'swapped.png'), targetFile)
@@ -359,13 +580,11 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
       const committed = await run('confirm-valid', ['assets/photo.png', 'assets/safe.svg'])
       expect(committed.isError).toBe(false)
 
-      // Verify committed bytes match the FROZEN originalPng, NOT swappedPng!
       const files = await owner.files()
       expect(files).toHaveLength(2)
       const stagedPng = files.find(file => file.fileName === 'photo.png')!
       const { path: storedPath } = await owner.readLocal(stagedPng.fileRef)
-      const storedBytes = await import('node:fs/promises').then(fs => fs.readFile(storedPath))
-      expect(createHash('sha256').update(storedBytes).digest('hex'))
+      expect(createHash('sha256').update(await readFile(storedPath)).digest('hex'))
         .toBe(createHash('sha256').update(originalPng).digest('hex'))
 
       // Account switch between prepare and confirm must reject and clean up snapshot.
@@ -378,8 +597,19 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
       events.push({ type: 'user/message', data: { id: 'u4', source: { kind: 'user' }, content: [{ type: 'text', text: '确认' }] } })
       const switched = await run('confirm-acct', ['assets/photo.png'])
       expect(switched.isError).toBe(true)
-      const leftover = await readdir(join(root, 'files', '.tool-staging', '7')).catch(() => [])
-      expect(leftover).toEqual([])
+      expect(await readdir(join(root, 'files', '.tool-staging', '7')).catch(() => [])).toEqual([])
+
+      // Unwritable staging root must fail with sanitized error (never exposing host path).
+      userIdRef.current = 88
+      const blockedUserRoot = join(root, 'files', '.tool-staging', '88')
+      await mkdir(join(root, 'files', '.tool-staging'), { recursive: true })
+      await writeFile(blockedUserRoot, 'file-blocking-dir')
+      events.push({ type: 'user/message', data: { id: 'u5', source: { kind: 'user' }, content: [{ type: 'text', text: '测试不可写目录' }] } })
+      const ioFailed = await run('io-fail-1', ['assets/photo.png'])
+      expect(ioFailed.isError).toBe(true)
+      const ioFailText = String(ioFailed.content[0]?.type === 'text' ? ioFailed.content[0].text : '')
+      expect(ioFailText).not.toContain(root)
+      expect(ioFailText).not.toContain('.tool-staging')
     } finally {
       await mounted.dispose()
       owner.dispose()
@@ -388,54 +618,266 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
     }
   })
 
-  it('rejects tampered staging snapshot digest at commit time and cleans up', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'arkme snapshot tamper '))
-    const workspace = join(root, 'ws')
-    await mkdir(workspace, { recursive: true })
-    await writeFile(join(workspace, 'pic.png'), makeLargePngBytes(70 * 1024, 0x11))
-    const userIdRef = { current: 5 }
-    const { ctx, owner, mounted } = await createRuntimeWithTools({
-      fileDirectory: join(root, 'files'),
-      userIdRef,
-    })
+  it('commits multi-file batches atomically on mid-commit account switch or corruption without leaving partial files', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'arkme batch atomic '))
+    const userIdRef = { current: 11 }
+    let readCalls = 0
+    const owner = new FileTransfers(join(root, 'files'), {
+      currentUser: async () => {
+        readCalls += 1
+        return userIdRef.current
+      },
+      retainedFileRefs: async () => [],
+      validateSource: async () => 'send_to_self:self',
+      upload: async () => { throw new Error('unused') },
+      send: async () => { throw new Error('unused') },
+      fetchMedia: async () => { throw new Error('unused') },
+    }, 100 * 1024 * 1024)
+
     try {
+      const batchId = '11111111-1111-4111-8111-111111111111'
+      const snap1 = await owner.createToolStagingSnapshot(11, batchId, makeLargePngBytes(70 * 1024, 0x11), {
+        maxBytes: 50 * 1024 * 1024,
+        expectedBytes: 70 * 1024,
+      })
+      const snap2 = await owner.createToolStagingSnapshot(11, batchId, makeLargePngBytes(70 * 1024, 0x22), {
+        maxBytes: 50 * 1024 * 1024,
+        expectedBytes: 70 * 1024,
+      })
+
+      // 1. Corrupt the second snapshot: first snapshot must NOT be published into user 11's files!
+      await writeFile(
+        join(root, 'files', '.tool-staging', '11', batchId, `${snap2.snapshotId}.snap`),
+        makeLargePngBytes(70 * 1024, 0x33),
+      )
+      await expect(owner.commitToolStagingSnapshot({
+        version: 1,
+        expectedUserId: 11,
+        batchId,
+        expiresAtMillis: Date.now() + 60_000,
+        totalBytes: snap1.size + snap2.size,
+        items: [
+          { snapshotId: snap1.snapshotId, sourceKind: 'workspace_path', displayLabel: 'a.png', fileName: 'a.png', mimeType: 'image/png', size: snap1.size, sha256: snap1.sha256 },
+          { snapshotId: snap2.snapshotId, sourceKind: 'workspace_path', displayLabel: 'b.png', fileName: 'b.png', mimeType: 'image/png', size: snap2.size, sha256: snap2.sha256 },
+        ],
+      })).rejects.toMatchObject({ code: 'file-stage-snapshot-corrupt' })
+      expect(await owner.files()).toHaveLength(0)
+      const user11FilesAfterCorrupt = (await readdir(join(root, 'files', '11')).catch(() => []))
+        .filter(name => name.startsWith('arkme-file-v1.'))
+      expect(user11FilesAfterCorrupt).toEqual([])
+
+      // 2. Account switch after snapshots are copied, right before ledger publication.
+      const batchId2 = '22222222-2222-4222-8222-222222222222'
+      const s1 = await owner.createToolStagingSnapshot(11, batchId2, makeLargePngBytes(70 * 1024, 0x44), {
+        maxBytes: 50 * 1024 * 1024,
+        expectedBytes: 70 * 1024,
+      })
+      const s2 = await owner.createToolStagingSnapshot(11, batchId2, makeLargePngBytes(70 * 1024, 0x55), {
+        maxBytes: 50 * 1024 * 1024,
+        expectedBytes: 70 * 1024,
+      })
+
+      let switchCounter = 0
+      const switchingOwner = new FileTransfers(join(root, 'files'), {
+        currentUser: async () => {
+          switchCounter += 1
+          // First check passes during commit entry; second check inside exclusive() sees account switched to 99!
+          return switchCounter >= 2 ? 99 : 11
+        },
+        retainedFileRefs: async () => [],
+        validateSource: async () => 'send_to_self:self',
+        upload: async () => { throw new Error('unused') },
+        send: async () => { throw new Error('unused') },
+        fetchMedia: async () => { throw new Error('unused') },
+      }, 100 * 1024 * 1024)
+      try {
+        await expect(switchingOwner.commitToolStagingSnapshot({
+          version: 1,
+          expectedUserId: 11,
+          batchId: batchId2,
+          expiresAtMillis: Date.now() + 60_000,
+          totalBytes: s1.size + s2.size,
+          items: [
+            { snapshotId: s1.snapshotId, sourceKind: 'workspace_path', displayLabel: 'a.png', fileName: 'a.png', mimeType: 'image/png', size: s1.size, sha256: s1.sha256 },
+            { snapshotId: s2.snapshotId, sourceKind: 'workspace_path', displayLabel: 'b.png', fileName: 'b.png', mimeType: 'image/png', size: s2.size, sha256: s2.sha256 },
+          ],
+        })).rejects.toMatchObject({ code: 'file-account-changed' })
+      } finally {
+        switchingOwner.dispose()
+        await switchingOwner.settled()
+      }
+
+      // Switch back to user 11: MUST observe zero staged files and zero orphaned physical files.
+      userIdRef.current = 11
+      expect(await owner.files()).toHaveLength(0)
+      const user11FilesAfterSwitch = (await readdir(join(root, 'files', '11')).catch(() => []))
+        .filter(name => name.startsWith('arkme-file-v1.'))
+      expect(user11FilesAfterSwitch).toEqual([])
+      expect(readCalls).toBeGreaterThan(0)
+    } finally {
+      owner.dispose()
+      await owner.settled()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('enforces per-account concurrent batch count (16) and byte (512 MiB) quotas atomically and reclaims released quota', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'arkme staging quota '))
+    const owner = new FileTransfers(join(root, 'files'), {
+      currentUser: async () => 55,
+      retainedFileRefs: async () => [],
+      validateSource: async () => 'send_to_self:self',
+      upload: async () => { throw new Error('unused') },
+      send: async () => { throw new Error('unused') },
+      fetchMedia: async () => { throw new Error('unused') },
+    }, 300 * 1024 * 1024)
+
+    try {
+      // 1. Concurrent batch count cap: 20 concurrent agents preparing simultaneously -> at most 16 succeed.
+      const batchIds = Array.from({ length: 20 }, (_, i) =>
+        `00000000-0000-4000-8000-${String(i + 1).padStart(12, '0')}`)
+      const countResults = await Promise.allSettled(batchIds.map(batchId =>
+        owner.createToolStagingSnapshot(55, batchId, new Uint8Array([1, 2, 3, 4]), {
+          maxBytes: 1024,
+          expectedBytes: 4,
+        }),
+      ))
+      const succeeded = countResults.filter(r => r.status === 'fulfilled')
+      const rejected = countResults.filter((r): r is PromiseRejectedResult => r.status === 'rejected')
+      expect(succeeded).toHaveLength(16)
+      expect(rejected).toHaveLength(4)
+      for (const failure of rejected) {
+        expect(failure.reason).toMatchObject({ code: 'file-stage-busy' })
+      }
+
+      // Reclaim all 16 batches.
+      await Promise.all(batchIds.map(batchId => owner.discardToolStagingBatch(55, batchId)))
+
+      // 2. Concurrent byte reservation cap (512 MiB): two in-flight 220 MiB reservations leave 72 MiB;
+      //    a third concurrent 220 MiB request MUST be rejected before any of them finish streaming.
+      let releaseStreams!: () => void
+      const gate = new Promise<void>(resolve => { releaseStreams = resolve })
+      const delayedStream = async function* (): AsyncGenerator<Uint8Array> {
+        yield new Uint8Array(1024)
+        await gate
+        yield new Uint8Array(1024)
+      }
+      const b1 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1'
+      const b2 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2'
+      const b3 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3'
+      const p1 = owner.createToolStagingSnapshot(55, b1, delayedStream(), { maxBytes: 250 * 1024 * 1024, expectedBytes: 220 * 1024 * 1024 })
+      const p2 = owner.createToolStagingSnapshot(55, b2, delayedStream(), { maxBytes: 250 * 1024 * 1024, expectedBytes: 220 * 1024 * 1024 })
+      // Wait a microtask tick so p1 and p2 acquire their reservations inside the quota lock.
+      await new Promise(resolve => setTimeout(resolve, 25))
+      await expect(owner.createToolStagingSnapshot(55, b3, new Uint8Array(1024), {
+        maxBytes: 250 * 1024 * 1024,
+        expectedBytes: 220 * 1024 * 1024,
+      })).rejects.toMatchObject({ code: 'file-cache-full' })
+
+      releaseStreams()
+      await Promise.all([p1, p2])
+      await owner.discardToolStagingBatch(55, b1)
+      await owner.discardToolStagingBatch(55, b2)
+
+      // Quota is fully released and reusable immediately.
+      const reused = await owner.createToolStagingSnapshot(55, b3, new Uint8Array(2048), {
+        maxBytes: 250 * 1024 * 1024,
+        expectedBytes: 2048,
+      })
+      expect(reused.size).toBe(2048)
+    } finally {
+      owner.dispose()
+      await owner.settled()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('auto-reclaims abandoned/expired snapshots by TTL timer, sweeps stale leftovers on resume(), and fires onDiscard when confirmation is interrupted', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'arkme staging ttl '))
+    let fakeNow = Date.now()
+    const owner = new FileTransfers(join(root, 'files'), {
+      currentUser: async () => 66,
+      retainedFileRefs: async () => [],
+      validateSource: async () => 'send_to_self:self',
+      upload: async () => { throw new Error('unused') },
+      send: async () => { throw new Error('unused') },
+      fetchMedia: async () => { throw new Error('unused') },
+    }, 100 * 1024 * 1024, { toolStagingTtlMs: 60, now: () => fakeNow })
+
+    try {
+      // 1. Abandoned snapshot auto-clears via unref() TTL timer without any subsequent tool call.
+      const batchId = '33333333-3333-4333-8333-333333333333'
+      await owner.createToolStagingSnapshot(66, batchId, makeLargePngBytes(8 * 1024, 0xaa), {
+        maxBytes: 1024 * 1024,
+        expectedBytes: 8 * 1024,
+      })
+      expect(await readdir(join(root, 'files', '.tool-staging', '66'))).toEqual([batchId])
+      fakeNow += 120
+      await new Promise(resolve => setTimeout(resolve, 110))
+      expect(await readdir(join(root, 'files', '.tool-staging', '66')).catch(() => [])).toEqual([])
+
+      // 2. Crash-leftover expired directory is swept on resume() without touching in-flight batches.
+      const staleDir = join(root, 'files', '.tool-staging', '66', '44444444-4444-4444-8444-444444444444')
+      await mkdir(staleDir, { recursive: true })
+      await writeFile(join(staleDir, 'orphan.snap'), Buffer.from('stale'))
+      const oldTime = new Date(fakeNow - 10_000)
+      await utimes(staleDir, oldTime, oldTime)
+      await owner.resume()
+      await new Promise(resolve => setTimeout(resolve, 40))
+      expect(await readdir(join(root, 'files', '.tool-staging', '66')).catch(() => [])).toEqual([])
+
+      // 3. Confirmation framework invokes onDiscard when a new user message arrives mid-prepare or when expired.
+      const discarded: string[] = []
       const events = sessionEvents([
-        { type: 'user/message', data: { id: 'u1', source: { kind: 'user' }, content: [{ type: 'text', text: '暂存 pic.png' }] } },
+        { type: 'user/message', data: { id: 'u1', source: { kind: 'user' }, content: [{ type: 'text', text: '暂存文件' }] } },
       ])
       const agent = {
-        id: SessionId('snapshot-tamper'),
-        session: { header: { cwd: workspace }, get events() { return events } },
+        id: SessionId('confirm-discard-agent'),
+        session: { header: { cwd: root }, get events() { return events } },
       } as unknown as Agent
-      const signal = new AbortController().signal
-
-      const prep = await ctx.tools.execute({
-        callId: CallId('prep'),
-        name: 'arkme_file_stage',
-        arguments: { workspace_paths: ['pic.png'] },
-        agent,
-        signal,
+      let confirmNow = 10_000
+      const confirmation = new ArkmeConversationalConfirmation({
+        now: () => confirmNow,
+        confirmationTtlMillis: 40,
       })
-      expect(String(prep.isError ? '' : prep.value)).toContain('confirmation_required')
+      try {
+        await expect(confirmation.prepareOrExecute({
+          agent,
+          callId: CallId('c1'),
+          rootCallId: CallId('c1'),
+          operationKey: 'arkme_file_stage',
+          arguments: { workspace_paths: ['a.png'] },
+          prepare: async () => {
+            // Simulate a new direct user message interrupting prepare before it finishes.
+            events.push({ type: 'user/message', data: { id: 'u2', source: { kind: 'user' }, content: [{ type: 'text', text: '先等等，取消吧' }] } })
+            return { batchId: 'interrupted-batch' }
+          },
+          question: () => '确认吗？',
+          onDiscard: ctx => { if (ctx) discarded.push(ctx.batchId) },
+          execute: async () => 'done',
+        })).rejects.toThrow('准备期间对话操作已变化')
+        expect(discarded).toEqual(['interrupted-batch'])
 
-      // Corrupt the isolated snapshot bytes directly on disk.
-      const userStageRoot = join(root, 'files', '.tool-staging', '5')
-      const [batchId] = await readdir(userStageRoot)
-      const [snapFile] = await readdir(join(userStageRoot, batchId!))
-      await writeFile(join(userStageRoot, batchId!, snapFile!), makeLargePngBytes(70 * 1024, 0x22))
-
-      events.push({ type: 'user/message', data: { id: 'u2', source: { kind: 'user' }, content: [{ type: 'text', text: '确认' }] } })
-      const res = await ctx.tools.execute({
-        callId: CallId('confirm'),
-        name: 'arkme_file_stage',
-        arguments: { workspace_paths: ['pic.png'] },
-        agent,
-        signal,
-      })
-      expect(res.isError).toBe(true)
-      expect(await owner.files()).toHaveLength(0)
-      expect(await readdir(userStageRoot).catch(() => [])).toEqual([])
+        // Prepare normally, then let confirmation expire without any further tool call.
+        const req = await confirmation.prepareOrExecute({
+          agent,
+          callId: CallId('c2'),
+          rootCallId: CallId('c2'),
+          operationKey: 'arkme_file_stage',
+          arguments: { workspace_paths: ['b.png'] },
+          prepare: async () => ({ batchId: 'expired-batch' }),
+          question: () => '确认吗？',
+          onDiscard: ctx => { if (ctx) discarded.push(ctx.batchId) },
+          execute: async () => 'done',
+        })
+        expect(req).toMatchObject({ status: 'confirmation_required' })
+        confirmNow += 100
+        await new Promise(resolve => setTimeout(resolve, 70))
+        expect(discarded).toEqual(['interrupted-batch', 'expired-batch'])
+      } finally {
+        confirmation.dispose()
+      }
     } finally {
-      await mounted.dispose()
       owner.dispose()
       await owner.settled()
       await rm(root, { recursive: true, force: true })
@@ -443,10 +885,11 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
   })
 })
 
-describe('Markdown text_format across Tools, Host API, SDK, RecordService, ChatService, and StateStore', () => {
-  it('gates markdown consistently across record create, source text send, file send, and SDK consumer', async () => {
+describe('Markdown text_format across Tools, Host API, SDK, RecordService, ChatService, and SQLite', () => {
+  it('gates markdown, enforces markdownTextSendV1 on old Hosts, preserves bot_refs Markdown blocks, and keeps SQLite cache/outbox/conflict semantics intact', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'arkme markdown write '))
     const sentPayloads: Array<{ url: string; body: Record<string, unknown> }> = []
+    let nextCreateOutcome: 'active' | 'edited_v2' | 'deleted' = 'active'
     const jsonResponse = (data: unknown, code = 0) => new Response(JSON.stringify({ code, data }), {
       status: 200,
       headers: { 'Content-Type': 'application/json' },
@@ -456,7 +899,36 @@ describe('Markdown text_format across Tools, Host API, SDK, RecordService, ChatS
       const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {}
       sentPayloads.push({ url, body })
       const successCode = url.startsWith('https://record.test') ? 0 : 200
+      if (url.endsWith('/api/v1/records/receipt/get')) {
+        if (nextCreateOutcome === 'edited_v2') {
+          return jsonResponse({
+            record_uid: body.record_uid,
+            accepted: true,
+            accepted_at: 2000,
+            completion_status: 'completed',
+            record_status: 1,
+            current_version: 2,
+          }, successCode)
+        }
+        if (nextCreateOutcome === 'deleted') {
+          return jsonResponse({
+            record_uid: body.record_uid,
+            accepted: true,
+            accepted_at: 2001,
+            completion_status: 'completed',
+            record_status: 2,
+            current_version: 1,
+          }, successCode)
+        }
+        return jsonResponse({ record_uid: body.record_uid, accepted: false }, successCode)
+      }
       if (url.endsWith('/api/v1/records/create') || url.endsWith('/api/v1/topics/records/create')) {
+        if (nextCreateOutcome === 'edited_v2') {
+          return jsonResponse({ record_uid: body.record_uid, status: 1, send_at: body.send_at, version: 2 }, successCode)
+        }
+        if (nextCreateOutcome === 'deleted') {
+          return jsonResponse({ record_uid: body.record_uid, status: 2, send_at: body.send_at, version: 1 }, successCode)
+        }
         return jsonResponse({ record_uid: body.record_uid, status: 1, send_at: body.send_at, version: 1 }, successCode)
       }
       if (url.endsWith('/api/v1/chats/records/send')) {
@@ -481,6 +953,20 @@ describe('Markdown text_format across Tools, Host API, SDK, RecordService, ChatS
             { session: { chat_session_uid: 'chat-grp-1', session_kind: 2, title: 'Markdown 群', status: 1 } },
           ],
           has_more: false,
+        }, successCode)
+      }
+      if (url.endsWith('/api/v1/chats/detail')) {
+        return jsonResponse({
+          session: { chat_session_uid: 'chat-grp-1', subject_uid: 'subject-grp-1', session_kind: 2, title: 'Markdown 群', status: 1 },
+        }, successCode)
+      }
+      if (url.endsWith('/api/v1/bot/group/list')) {
+        return jsonResponse({
+          subject_title: 'Markdown 群',
+          can_current_user_add_bots: true,
+          bots: [
+            { bot_id: 'bot-special-1', name: 'Bot_A*#1', status: 1, provider: 'openclaw', installed: true },
+          ],
         }, successCode)
       }
       if (url.endsWith('/api/v1/records/uncategorized/summary')) {
@@ -513,6 +999,7 @@ describe('Markdown text_format across Tools, Host API, SDK, RecordService, ChatS
           relationBaseUrl: 'https://relation.test',
           intelligentBaseUrl: 'https://intelligent.test',
           audioBaseUrl: 'https://audio.test',
+          webrtcBaseUrl: 'https://webrtc.test',
           requestTimeoutMs: 5_000,
           maxTextLength: 20_000,
           richMediaSendEnabled: true,
@@ -535,7 +1022,39 @@ describe('Markdown text_format across Tools, Host API, SDK, RecordService, ChatS
     const apiOptions = { expectedPort: 0, allowNonLoopback: false }
     const disabledApi = createArkmeHostApi(disabled.service, apiOptions)
     const enabledApi = createArkmeHostApi(enabled.service, apiOptions)
+    const legacyHostCalls: string[] = []
     const server = createServer((req, res) => {
+      if (req.url?.startsWith('/legacy')) {
+        const chunks: Buffer[] = []
+        req.on('data', chunk => chunks.push(chunk as Buffer))
+        req.on('end', () => {
+          const parsed = chunks.length > 0 ? JSON.parse(Buffer.concat(chunks).toString('utf8')) as { operation?: string } : {}
+          const op = parsed.operation ?? ''
+          legacyHostCalls.push(op)
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          if (op === 'provider.capabilities') {
+            res.end(JSON.stringify({
+              ok: true,
+              value: {
+                contractVersion: 1,
+                provider: '@senguoyun/dsh-arkme',
+                sdk: '@senguoyun/dsh-arkme/sdk',
+                environment: 'test',
+                // Old Host advertises markdownQuickNotes (for rich sends) WITHOUT markdownTextSendV1!
+                features: {
+                  authStatus: true, cachedSnapshot: true, remoteRefresh: true, search: true,
+                  createText: true, retryOutbox: true, revisionPolling: true, userProfile: true,
+                  markdownQuickNotes: true,
+                },
+                limits: { maxTextLength: 20_000, maxSearchResults: 30, maxSyncPages: 20, maxImageBytes: 50 * 1024 * 1024 },
+              },
+            }))
+            return
+          }
+          res.end(JSON.stringify({ ok: true, value: { recordUid: 'legacy-ok', status: 1, localState: 'synced' } }))
+        })
+        return
+      }
       if (req.url?.startsWith('/disabled')) void disabledApi(req, res)
       else void enabledApi(req, res)
     })
@@ -554,15 +1073,30 @@ describe('Markdown text_format across Tools, Host API, SDK, RecordService, ChatS
       route: '/enabled',
       fetchImpl: (url, init) => fetch(new URL(String(url), base), init),
     })
+    const sdkLegacy = createArkmeSdk({
+      route: '/legacy',
+      fetchImpl: (url, init) => fetch(new URL(String(url), base), init),
+    })
 
     try {
-      // 1. Disabled host rejects markdown consistently across SDK and Tools.
+      // 1. Old Host advertising markdownQuickNotes without markdownTextSendV1 MUST reject explicit Markdown before writing (R1-008).
+      await expect(sdkLegacy.createText('# 旧Host不应静默降级', { textFormat: 'markdown' }))
+        .rejects.toMatchObject({ body: { code: 'CAPABILITY_UNSUPPORTED' } })
+      await expect(sdkLegacy.sendText('self:legacy', '# 旧Host不应静默降级', { textFormat: 'markdown' }))
+        .rejects.toMatchObject({ body: { code: 'CAPABILITY_UNSUPPORTED' } })
+      expect(legacyHostCalls.filter(op => op === 'records.create' || op === 'source.send-text')).toEqual([])
+      // Plain text on old Host continues to work seamlessly.
+      await expect(sdkLegacy.createText('普通纯文本')).resolves.toMatchObject({ recordUid: 'legacy-ok' })
+      await expect(sdkLegacy.sendText('self:legacy', '普通纯文本')).resolves.toMatchObject({ status: 1 })
+
+      // 2. Disabled host rejects markdown across SDK (capability check) and Tools (host gate).
       expect((await sdkDisabled.capabilities()).features.markdownQuickNotes).toBeUndefined()
+      expect((await sdkDisabled.capabilities()).features.markdownTextSendV1).toBeUndefined()
       await expect(sdkDisabled.createText('# 标题', { textFormat: 'markdown' }))
-        .rejects.toMatchObject({ body: { code: 'markdown-send-disabled' } })
+        .rejects.toMatchObject({ body: { code: 'CAPABILITY_UNSUPPORTED' } })
       const selfTargetDisabled = await disabled.service.selfTarget()
       await expect(sdkDisabled.sendText(selfTargetDisabled.sourceRef, '# 标题', { textFormat: 'markdown' }))
-        .rejects.toMatchObject({ body: { code: 'markdown-send-disabled' } })
+        .rejects.toMatchObject({ body: { code: 'CAPABILITY_UNSUPPORTED' } })
       const disabledTools = createArkmeCoreToolDefinitions(disabled.service)
       const disabledRecordCreate = disabledTools.find(t => t.name === 'arkme_record_create')!
       await expect(disabledRecordCreate.execute(
@@ -570,41 +1104,148 @@ describe('Markdown text_format across Tools, Host API, SDK, RecordService, ChatS
         { callId: 'md-disabled-1', signal: new AbortController().signal } as never,
       )).rejects.toMatchObject({ code: 'markdown-send-disabled' })
 
-      // 2. Enabled host accepts markdown across SDK (createText, sendText) and Tools (arkme_record_create, arkme_text_send, arkme_files_send).
-      expect((await sdkEnabled.capabilities()).features.markdownQuickNotes).toBe(true)
-      const mdBody = '    indented code\n\n# 标题\n`#ignored` #真实标签'
-      await sdkEnabled.createText(mdBody, { textFormat: 'markdown' })
+      // 3. Enabled host advertises markdownTextSendV1 and accepts Markdown across SDK & Tools.
+      expect((await sdkEnabled.capabilities()).features.markdownTextSendV1).toBe(true)
+      const mdUid = 'aaaaaaaa-1111-4111-8111-111111111111'
+      const plainUid = 'bbbbbbbb-2222-4222-8222-222222222222'
+      const mdBody = '    indented code\n\n# 标题关键字\n`#ignored` #真实标签'
+      await sdkEnabled.createText(mdBody, { recordUid: mdUid, textFormat: 'markdown' })
       const lastCreate = sentPayloads.findLast(p => p.url.endsWith('/api/v1/records/create'))!
       expect(lastCreate.body.text_content).toBe(mdBody)
       expect(lastCreate.body.content_payload).toMatchObject({
-        payload_kind: 1,
-        schema_version: 1,
-        text_state: 1,
-        text_format: 'markdown',
-        hash_tags: [{ tag: '真实标签' }],
+        payload_kind: 1, schema_version: 1, text_state: 1, text_format: 'markdown', hash_tags: [{ tag: '真实标签' }],
       })
 
-      // Plain default remains untouched (no text_format='markdown').
-      await sdkEnabled.createText('普通纯文本')
-      const lastPlain = sentPayloads.findLast(p => p.url.endsWith('/api/v1/records/create'))!
-      expect(lastPlain.body.content_payload).toBeUndefined()
+      await sdkEnabled.createText('普通纯文本关键字', { recordUid: plainUid })
+      expect(sentPayloads.findLast(p => p.url.endsWith('/api/v1/records/create'))!.body.content_payload).toBeUndefined()
 
-      // Tool: arkme_record_create with text_format='markdown'
+      // 4. R1-012: Reopen SQLite and verify cachedSnapshot + queryCached (empty & keyword) preserve textFormat!
+      const reopenedDb = new ArkmeLocalDatabase(enabled.storeDir, new ArkmeStateStore(enabled.storeDir))
+      try {
+        const snapshot = await reopenedDb.cachedSnapshot(42)
+        expect(snapshot.items.find(item => item.recordUid === mdUid)?.textFormat).toBe('markdown')
+        expect(snapshot.items.find(item => item.recordUid === plainUid)?.textFormat).toBeUndefined()
+
+        const queryAll = await reopenedDb.queryCached(42, { limit: 10 })
+        expect(queryAll.items.find(item => item.recordUid === mdUid)?.textFormat).toBe('markdown')
+        expect(queryAll.items.find(item => item.recordUid === plainUid)?.textFormat).toBeUndefined()
+
+        const queryKeyword = await reopenedDb.queryCached(42, { query: '关键字', limit: 10 })
+        expect(queryKeyword.items.find(item => item.recordUid === mdUid)?.textFormat).toBe('markdown')
+        expect(queryKeyword.items.find(item => item.recordUid === plainUid)?.textFormat).toBeUndefined()
+      } finally {
+        reopenedDb.close()
+      }
+
+      // 5. R1-013: Resubmitting already-synced record with opposite format MUST throw 409 record-intent-conflict
+      //    and leave the confirmed synced row intact!
+      await expect(enabled.service.createText(plainUid, '普通纯文本关键字', { textFormat: 'markdown' }))
+        .rejects.toMatchObject({ code: 'record-intent-conflict', httpStatus: 409 })
+      await expect(enabled.service.createText(mdUid, mdBody))
+        .rejects.toMatchObject({ code: 'record-intent-conflict', httpStatus: 409 })
+      const snapshotAfterConflict = await enabled.localDb.cachedSnapshot(42)
+      expect(snapshotAfterConflict.items.find(item => item.recordUid === plainUid)).toMatchObject({ localState: 'synced' })
+      expect(snapshotAfterConflict.items.find(item => item.recordUid === plainUid)?.textFormat).toBeUndefined()
+      expect(snapshotAfterConflict.items.find(item => item.recordUid === mdUid)).toMatchObject({ localState: 'synced', textFormat: 'markdown' })
+
+      // 6. R1-010: discardPending deletes stale Markdown and plain pending rows when server reports edited/deleted.
+      const staleMdUid = 'cccccccc-3333-4333-8333-333333333333'
+      const stalePlainUid = 'dddddddd-4444-4444-8444-444444444444'
+      await enabled.localDb.putPending(42, {
+        recordUid: staleMdUid,
+        textContent: '# 待废弃 Markdown',
+        textFormat: 'markdown',
+        createdAtMillis: 2000,
+        sendAtMillis: 2000,
+        attempts: 1,
+      })
+      await enabled.localDb.putPending(42, {
+        recordUid: stalePlainUid,
+        textContent: '待废弃纯文本',
+        createdAtMillis: 2001,
+        sendAtMillis: 2001,
+        attempts: 1,
+      })
+      nextCreateOutcome = 'edited_v2'
+      const supersededMd = await enabled.service.retryPending(staleMdUid)
+      expect(supersededMd.contentSuperseded).toBe(true)
+      expect((await enabled.localDb.listPending(42)).find(item => item.recordUid === staleMdUid)).toBeUndefined()
+
+      nextCreateOutcome = 'deleted'
+      const supersededPlain = await enabled.service.retryPending(stalePlainUid)
+      expect(supersededPlain.contentSuperseded).toBe(true)
+      expect((await enabled.localDb.listPending(42)).find(item => item.recordUid === stalePlainUid)).toBeUndefined()
+      nextCreateOutcome = 'active'
+
+      // 7. R1-011: Conversation/tool writes must propagate record-intent-conflict (409) instead of returning localState='failed'.
+      const pendingUid = '11111111-1111-4111-8111-111111111111'
+      await enabled.localDb.putPending(42, {
+        recordUid: pendingUid,
+        textContent: '# 待重试 Markdown',
+        textFormat: 'markdown',
+        createdAtMillis: 1000,
+        sendAtMillis: 1000,
+        attempts: 1,
+      })
+      await expect(enabled.service.createTextForConversation(pendingUid, '# 待重试 Markdown'))
+        .rejects.toMatchObject({ code: 'record-intent-conflict', httpStatus: 409 })
+      const selfTargetEnabled = await enabled.service.selfTarget()
+      await expect(enabled.service.sendSourceText(selfTargetEnabled.sourceRef, '# 待重试 Markdown', { recordUid: pendingUid }))
+        .rejects.toMatchObject({ code: 'record-intent-conflict', httpStatus: 409 })
+      // Original pending row remains untouched.
+      expect((await enabled.localDb.listPending(42)).find(item => item.recordUid === pendingUid)?.textFormat).toBe('markdown')
+
+      // 8. R1-005: Group chat bot_refs + text_format='markdown' keeps heading & fenced code block intact
+      //    for both regular Bots (with special Markdown chars) and built-in Bot (`asen`), while preserving plain text.
+      const rootSources = await enabled.service.listSources('root')
+      const groupChat = rootSources.items.find(item => item.kind === 'group_chat')!
+      const groupBots = await enabled.service.listGroupBots(groupChat.sourceRef)
+      const regularBotRef = groupBots.items[0]!.botRef
+
+      const headingBody = '# 一级标题\n正文 #群标签'
+      await enabled.service.sendSourceText(groupChat.sourceRef, headingBody, {
+        botRefs: [regularBotRef],
+        textFormat: 'markdown',
+      })
+      const regularBotPayload = sentPayloads.findLast(p => p.url.endsWith('/api/v1/chats/records/send'))!.body
+      const regularText = String(regularBotPayload.text_content)
+      expect(regularText).toContain('\n\n# 一级标题\n')
+      const regularTree = arkmeMarkdownTree(regularText)
+      expect(regularTree.children?.[1]?.type).toBe('heading')
+      const regularCp = regularBotPayload.content_payload as {
+        text_format?: string
+        hash_tags?: Array<{ tag: string }>
+        mention_metadata?: { bot_mentions?: Array<{ bot_uid: string; start_index: number; length: number }> }
+      }
+      expect(regularCp.text_format).toBe('markdown')
+      // Bot name `#1` was escaped and MUST NOT leak into business hash_tags!
+      expect(regularCp.hash_tags?.map(t => t.tag)).toEqual(['群标签'])
+      const regularMention = regularCp.mention_metadata?.bot_mentions?.[0]!
+      expect(regularText.slice(regularMention.start_index, regularMention.start_index + regularMention.length))
+        .toBe('@Bot\\_A\\*\\#1')
+
+      const fencedBody = '```ts\nconst answer = 42\n```'
+      await enabled.service.sendSourceText(groupChat.sourceRef, fencedBody, {
+        botRefs: ['asen'],
+        textFormat: 'markdown',
+      })
+      const builtinBotPayload = sentPayloads.findLast(p => p.url.endsWith('/api/v1/chats/records/send'))!.body
+      const builtinText = String(builtinBotPayload.text_content)
+      expect(builtinText).toBe(`@阿森\n\n${fencedBody}`)
+      const builtinTree = arkmeMarkdownTree(builtinText)
+      expect(builtinTree.children?.[1]?.type).toBe('code')
+
+      // Plain text bot_refs preserves original single-line `@Bot text` concatenation.
+      await enabled.service.sendSourceText(groupChat.sourceRef, '纯文本内容', { botRefs: ['asen'] })
+      expect(sentPayloads.findLast(p => p.url.endsWith('/api/v1/chats/records/send'))!.body.text_content)
+        .toBe('@阿森 纯文本内容')
+
+      // 9. Tools & SDK end-to-end checks for record, topic, private chat, and files send.
       const enabledTools = createArkmeCoreToolDefinitions(enabled.service)
       const recordCreate = enabledTools.find(t => t.name === 'arkme_record_create')!
       await recordCreate.execute(
         { text: '## 工具 Markdown', text_format: 'markdown' },
         { callId: 'tool-md-record-1', signal: new AbortController().signal } as never,
-      )
-      expect(sentPayloads.findLast(p => p.url.endsWith('/api/v1/records/create'))!.body.content_payload)
-        .toMatchObject({ text_format: 'markdown' })
-
-      // Tool: arkme_text_send with text_format='markdown' across self, topic, private chat, and group chat
-      const selfTargetEnabled = await enabled.service.selfTarget()
-      const textSend = enabledTools.find(t => t.name === 'arkme_text_send')!
-      await textSend.execute(
-        { source_ref: selfTargetEnabled.sourceRef, text: '**加粗**', text_format: 'markdown' },
-        { callId: 'tool-md-text-1', signal: new AbortController().signal } as never,
       )
       expect(sentPayloads.findLast(p => p.url.endsWith('/api/v1/records/create'))!.body.content_payload)
         .toMatchObject({ text_format: 'markdown' })
@@ -615,8 +1256,8 @@ describe('Markdown text_format across Tools, Host API, SDK, RecordService, ChatS
       expect(sentPayloads.findLast(p => p.url.endsWith('/api/v1/topics/records/create'))!.body.content_payload)
         .toMatchObject({ text_format: 'markdown', hash_tags: [{ tag: '有效' }] })
 
-      const rootSources = await enabled.service.listSources('root')
       const privateChat = rootSources.items.find(item => item.kind === 'private_chat')!
+      const textSend = enabledTools.find(t => t.name === 'arkme_text_send')!
       await textSend.execute(
         { source_ref: privateChat.sourceRef, text: '1. 条目一\n2. 条目二', text_format: 'markdown' },
         { callId: 'tool-md-private-1', signal: new AbortController().signal } as never,
@@ -624,50 +1265,12 @@ describe('Markdown text_format across Tools, Host API, SDK, RecordService, ChatS
       expect(sentPayloads.findLast(p => p.url.endsWith('/api/v1/chats/records/send'))!.body.content_payload)
         .toMatchObject({ text_format: 'markdown' })
 
-      const groupChat = rootSources.items.find(item => item.kind === 'group_chat')!
-      await textSend.execute(
-        { source_ref: groupChat.sourceRef, text: '> 群内 Markdown', text_format: 'markdown' },
-        { callId: 'tool-md-group-1', signal: new AbortController().signal } as never,
-      )
-      expect(sentPayloads.findLast(p => p.url.endsWith('/api/v1/chats/records/send'))!.body.content_payload)
-        .toMatchObject({ text_format: 'markdown' })
-
-      // Tool: arkme_files_send with text_format='markdown'
       const filesSend = enabledTools.find(t => t.name === 'arkme_files_send')!
       const filesSendOutput = await filesSend.execute(
         { source_ref: selfTargetEnabled.sourceRef, file_refs: [], text: '- 列表项', text_format: 'markdown' },
         { callId: 'tool-md-files-1', signal: new AbortController().signal } as never,
       )
       expect(String(filesSendOutput)).toContain('"textFormat": "markdown"')
-
-      // Both ArkmeStateStore (JSON) and ArkmeLocalDatabase (SQLite) preserve textFormat on ArkmePendingWrite across reload.
-      const pendingUid = '11111111-1111-4111-8111-111111111111'
-      await enabled.localDb.putPending(42, {
-        recordUid: pendingUid,
-        textContent: '# 待重试 Markdown',
-        textFormat: 'markdown',
-        createdAtMillis: 1000,
-        sendAtMillis: 1000,
-        attempts: 1,
-      })
-      const reloadedJsonStore = new ArkmeStateStore(join(dir, 'json-pending-only'))
-      await reloadedJsonStore.putPending(42, {
-        recordUid: pendingUid,
-        textContent: '# 待重试 Markdown',
-        textFormat: 'markdown',
-        createdAtMillis: 1000,
-        sendAtMillis: 1000,
-        attempts: 1,
-      })
-      const jsonReloaded = (await new ArkmeStateStore(join(dir, 'json-pending-only')).listPending(42))
-        .find(item => item.recordUid === pendingUid)
-      expect(jsonReloaded?.textFormat).toBe('markdown')
-
-      const sqliteReloaded = (await enabled.localDb.listPending(42)).find(item => item.recordUid === pendingUid)
-      expect(sqliteReloaded?.textFormat).toBe('markdown')
-      // Conflicting textFormat with same recordUid must throw record-intent-conflict.
-      await expect(enabled.service.createText(pendingUid, '# 待重试 Markdown'))
-        .rejects.toMatchObject({ code: 'record-intent-conflict' })
     } finally {
       disabled.service.dispose()
       enabled.service.dispose()

@@ -2927,6 +2927,18 @@ export class ArkmeSdk {
     if (options.textFormat !== undefined && options.textFormat !== 'plain' && options.textFormat !== 'markdown') {
       throw new TypeError('Invalid Arkme textFormat')
     }
+    if (options.textFormat === 'markdown') {
+      const scoped = AbortSignal.any([this.requestLifetime.signal, ...(options.signal ? [options.signal] : [])])
+      scoped.throwIfAborted()
+      if ((await this.capabilities(scoped)).features.markdownTextSendV1 !== true) {
+        throw new ArkmeClientError({
+          code: 'CAPABILITY_UNSUPPORTED',
+          message: '当前 Provider 不支持 Markdown 文本发送，请升级或开启 Markdown 能力',
+          retryable: false,
+        })
+      }
+      scoped.throwIfAborted()
+    }
     return await this.call<ArkmeSourceSendResult>('source.send-text', {
       sourceRef,
       textContent,
@@ -3901,6 +3913,18 @@ export class ArkmeSdk {
   ): Promise<ArkmeCreateTextResult> {
     if (options.textFormat !== undefined && options.textFormat !== 'plain' && options.textFormat !== 'markdown') {
       throw new TypeError('Invalid Arkme textFormat')
+    }
+    if (options.textFormat === 'markdown') {
+      const scoped = AbortSignal.any([this.requestLifetime.signal, ...(options.signal ? [options.signal] : [])])
+      scoped.throwIfAborted()
+      if ((await this.capabilities(scoped)).features.markdownTextSendV1 !== true) {
+        throw new ArkmeClientError({
+          code: 'CAPABILITY_UNSUPPORTED',
+          message: '当前 Provider 不支持 Markdown 快记写入，请升级或开启 Markdown 能力',
+          retryable: false,
+        })
+      }
+      scoped.throwIfAborted()
     }
     return await this.call<ArkmeCreateTextResult>('records.create', {
       recordUid: options.recordUid ?? crypto.randomUUID(),
