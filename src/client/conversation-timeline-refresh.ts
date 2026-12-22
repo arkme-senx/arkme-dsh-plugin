@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/desktop-chat-instant-cache-open.md (跨端对齐必读：桌面端本地缓存秒出、未读非阻塞定位与受控预热契约)
 import { isUnifiedTimelineWindowLimitError, refreshUnifiedTimelineWindow } from './unified-timeline-window.js'
 import { unifiedTimelineEventMatchesAnchorId } from '../unified-chat-timeline.js'
 import type { ArkmeTimelineCursor, ArkmeTimelineItem, ArkmeTimelinePage } from '../types.js'
@@ -41,6 +42,97 @@ export function isTimelineTransportFailure(error: unknown): boolean {
       || ['arkme-network-error', 'arkme-timeout'].includes(error.body.code)
       || error.body.retryable && ['arkme-http-error', 'arkme-code-1002'].includes(error.body.code))
     : isArkmeTransientReadFailure(error)
+}
+
+export interface InitialCacheRaceHandle<T> {
+  readonly fastResult: Promise<T | undefined>
+  readonly lateResult: Promise<T | undefined>
+  cancel(): void
+}
+
+/**
+ * Give local SQLite a short head-start without aborting it when the head-start window expires.
+ * If the disk read takes slightly longer than `budgetMillis` while network is still pending,
+ * `lateResult` still paints local cached messages and dismisses the skeleton early.
+ */
+export function raceInitialConversationCache<T>(
+  read: (signal: AbortSignal) => Promise<T>,
+  signal: AbortSignal,
+  offline: boolean,
+  budgetMillis = INITIAL_CACHE_BUDGET_MS,
+): InitialCacheRaceHandle<T> {
+  if (offline) {
+    return {
+      fastResult: withArkmeReadDeadline(read, signal),
+      lateResult: Promise.resolve(undefined),
+      cancel() {},
+    }
+  }
+  const localController = new AbortController()
+  const localSignal = AbortSignal.any([signal, localController.signal])
+  let fastSettled = false
+  let lateResolve!: (value: T | undefined) => void
+  const lateResult = new Promise<T | undefined>(resolve => { lateResolve = resolve })
+  const readPromise = withArkmeReadDeadline(read, localSignal)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let cleanupParentAbort: (() => void) | undefined
+  const fastResult = new Promise<T | undefined>((resolve, reject) => {
+    const onParentAbort = () => {
+      if (timer !== undefined) { clearTimeout(timer); timer = undefined }
+      if (!fastSettled) {
+        fastSettled = true
+        reject(signal.reason)
+      }
+      lateResolve(undefined)
+    }
+    if (signal.aborted) {
+      onParentAbort()
+      return
+    }
+    signal.addEventListener('abort', onParentAbort, { once: true })
+    cleanupParentAbort = () => signal.removeEventListener('abort', onParentAbort)
+    timer = setTimeout(() => {
+      timer = undefined
+      if (!fastSettled) {
+        fastSettled = true
+        resolve(undefined)
+      }
+    }, budgetMillis)
+    void readPromise.then(
+      value => {
+        if (timer !== undefined) { clearTimeout(timer); timer = undefined }
+        cleanupParentAbort?.()
+        if (!fastSettled) {
+          fastSettled = true
+          resolve(value)
+          lateResolve(undefined)
+        } else if (!localSignal.aborted) {
+          lateResolve(value)
+        } else {
+          lateResolve(undefined)
+        }
+      },
+      error => {
+        if (timer !== undefined) { clearTimeout(timer); timer = undefined }
+        cleanupParentAbort?.()
+        if (!fastSettled) {
+          fastSettled = true
+          reject(error)
+        }
+        lateResolve(undefined)
+      },
+    )
+  })
+  return {
+    fastResult,
+    lateResult,
+    cancel() {
+      if (timer !== undefined) { clearTimeout(timer); timer = undefined }
+      cleanupParentAbort?.()
+      if (!localController.signal.aborted) localController.abort()
+      lateResolve(undefined)
+    },
+  }
 }
 
 /** An optional local read must not postpone the only foreground network read. */

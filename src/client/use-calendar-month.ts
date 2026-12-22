@@ -3,7 +3,7 @@ import { CalendarMonthCache, arkmeCalendarMonths, type CalendarMonthQuery } from
 import { arkmeCalendarInvalidations } from './calendar-invalidation-store.js'
 
 /** Both calendar entry points observe the same per-account month resource. */
-export function useCalendarMonth(query: CalendarMonthQuery, enabled = true, account?: string) {
+export function useCalendarMonth(query: CalendarMonthQuery, enabled = true, account?: string, background = false) {
   const [local] = useState(() => { const cache = new CalendarMonthCache(undefined, () => undefined); cache.activateAccount('local'); return cache })
   const cache = account ? arkmeCalendarMonths : local
   const owner = account ?? 'local'
@@ -15,7 +15,7 @@ export function useCalendarMonth(query: CalendarMonthQuery, enabled = true, acco
     if (cache !== local) return
     return arkmeCalendarInvalidations.subscribe(event => { cache.invalidate(event) })
   }, [cache, local])
-  useEffect(() => { if (enabled) void cache.ensure(owner, stable) }, [cache, owner, stable, enabled])
+  useEffect(() => { if (enabled) void cache.ensure(owner, stable, background) }, [cache, owner, stable, enabled, background])
   // One previous month, only after the visible month succeeds and the UI is idle.
   useEffect(() => {
     if (!account || !enabled || stable.timezoneOffsetMillis !== undefined || snapshot.loading || !snapshot.value || snapshot.error) return

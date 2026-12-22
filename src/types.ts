@@ -856,6 +856,32 @@ export interface ArkmeWorldExtensionPublication {
   publishedAtMillis: number
 }
 
+export interface ArkmeWorldVideoPreview {
+  previewRef?: string
+  durationSeconds: number
+}
+
+export interface ArkmeWorldMusicPublication {
+  title: string
+  description: string
+  lyricPreview: string
+  coverRef?: string
+  durationSeconds?: number
+}
+
+export interface ArkmeWorldThemePublication {
+  name: string
+  shareUrl?: string
+}
+
+export interface ArkmeWorldVideoPublication {
+  title: string
+  description: string
+  coverRef?: string
+  durationSeconds?: number
+  aigcLabeled?: boolean
+}
+
 export interface ArkmeWorldFeedItem {
   teamAuthor?: { jotmoId: string; name: string }
   publisher?: { name: string; avatarRef?: string }
@@ -884,12 +910,17 @@ export interface ArkmeWorldFeedItem {
   imageRefs: string[]
   imageCount: number
   videoCount: number
+  videoPreviews?: ArkmeWorldVideoPreview[]
   voiceCount: number
+  voiceDurations?: number[]
   extendCount: number
-  recordType?: 'extension_publication' | 'sound_excerpt'
+  recordType?: 'extension_publication' | 'sound_excerpt' | 'music_publication' | 'theme_publication' | 'video_publication'
   soundExcerpt?: import('./world-sound-contract.js').WorldSoundExcerpt
   soundStatus?: 'pending'|'published'|'rejected'|'withdrawn'
   extensionPublication?: ArkmeWorldExtensionPublication
+  musicPublication?: ArkmeWorldMusicPublication
+  themePublication?: ArkmeWorldThemePublication
+  videoPublication?: ArkmeWorldVideoPublication
 }
 
 export type ArkmeWorldExternalIndexPolicy = 'inherit' | 'allow' | 'deny'

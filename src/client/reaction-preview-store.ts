@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/reaction-notice-ux-and-fast-jump.md (跨端对齐必读：表态点击展开、就地分批已读、跳转非阻塞与自适应轮询)
 import { callReaction, traceReactionApplied } from './reaction-transport.js'
 import type { ArkmeSourceKind } from '../types.js'
 import type { ReactionHistoryContext, ReactionRequest, ReactionSnapshot, ReactionSetResult, ReactionExpression, ReactionActorPage, ReactionGroupPage, ReactionTargetRef, ReactionActor } from '../reaction-contract.js'
@@ -85,11 +86,12 @@ export class ReactionPreviewStore {
       this.inactive.delete(oldest); this.states.delete(oldest); this.actorRefreshAt.delete(oldest); this.knownTargets.delete(oldest); this.failures.delete(oldest)
     }
   }
-  async prepare(scope: string, targets: ReactionPreviewTarget[], signal: AbortSignal, force = false): Promise<void> {
+  async prepare(scope: string, targets: ReactionPreviewTarget[], signal: AbortSignal, force = false, options?: { interactive?: boolean }): Promise<void> {
     if (scope !== this.scope || signal.aborted) return
     const missing = targets.filter(target => force || !this.states.has(target.id)).slice(0, 200)
     if (!missing.length) return
-    const releases = missing.map(target => this.watch(scope, target, false))
+    const interactive = options?.interactive === true
+    const releases = missing.map(target => this.watch(scope, target, interactive))
     let active = true
     let timer: ReturnType<typeof setTimeout> | undefined
     let finish!: () => void
@@ -153,12 +155,23 @@ export class ReactionPreviewStore {
     const signal = AbortSignal.any([this.controller.signal, controller.signal])
     const operation = (async () => {
       let failed = false
-      const targets = [...entries.values()].map(item => item.target)
-      for (let offset = 0; offset < targets.length; offset += 50) {
-        const batch = targets.slice(offset, offset + 50)
+      const interactiveTargets: ReactionPreviewTarget[] = []
+      const backgroundTargets: ReactionPreviewTarget[] = []
+      for (const item of entries.values()) {
+        if (item.interactive > 0) interactiveTargets.push(item.target)
+        else backgroundTargets.push(item.target)
+      }
+      const batches: { targets: ReactionPreviewTarget[]; interactive: boolean }[] = []
+      for (let offset = 0; offset < interactiveTargets.length; offset += 50) {
+        batches.push({ targets: interactiveTargets.slice(offset, offset + 50), interactive: true })
+      }
+      for (let offset = 0; offset < backgroundTargets.length; offset += 50) {
+        batches.push({ targets: backgroundTargets.slice(offset, offset + 50), interactive: false })
+      }
+      for (const { targets: batch, interactive: batchInteractive } of batches) {
         const before = JSON.stringify(batch.map(t => [this.states.get(t.id), this.failures.get(t.id)]))
         reading.batch = batch
-        reading.interactive = batch.some(target => (entries.get(target.id)?.interactive ?? 0) > 0)
+        reading.interactive = batchInteractive || batch.some(target => (entries.get(target.id)?.interactive ?? 0) > 0)
         try {
           const page = await this.transport({ action: 'query', accountKey: scope, targets: batch, actorPresentation: 'deferred',
             ...(reading.interactive ? { readPriority: 'interactive' as const } : {}) }, signal) as { items: ReactionSnapshot[] }

@@ -77,7 +77,10 @@ it('requests team_membership v2, formats owner transfer notices, and skips unrec
   const service=new UnifiedChatTimelineService(runtime as never,source,{projectChatTimelineItems:async()=>[]} as never,{} as never)
   try {
     const page=await service.read(groupRef)
-    expect(seenHeaders[0]).toEqual({'X-Jotmo-Team-Membership-Version':'2'})
+    expect(seenHeaders[0]).toEqual({
+      'X-Jotmo-Team-Membership-Version': '2',
+      'X-Jotmo-Self-Public-Records': '1',
+    })
     expect(page.unified!.events.map(e=>e.kind==='notice'?e.text:'')).toEqual([
       '群主已变更为「即我产品」团队',
       '群主已由「即我产品」团队变更为 张三',

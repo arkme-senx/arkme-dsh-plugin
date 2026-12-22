@@ -1,6 +1,7 @@
+// PARITY_SPEC: docs/feature-parity/chat-world-update-card.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { WorldPublicationActions } from './WorldPublicationControls.js'
 import {WorldSoundPublicationAction} from './WorldSoundPublicationAction.js'
-import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react'
 import type { ArkmeWorldAuthorLabel, ArkmeWorldFeedItem } from '../types.js'
 import { ArkmeDetailShell } from './ArkmeDetailShell.js'
 import { ArkmeMessageDetailAuthor } from './ArkmeMessageDetailAuthor.js'
@@ -9,16 +10,22 @@ import { WorldPublisherAttribution } from './ArkmeWorldSurface.js'
 import { WorldTeamBadge } from './WorldTeamBadge.js'
 import { callArkme } from './api.js'
 import { invalidateWorldImages } from './world-image-cache.js'
+import { collectWorldItemMediaRefs, isWorldRecordUnavailableError } from './timeline-world-card-store.js'
 import { worldReactionContexts } from './world-reactions.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { arkmeTheme as c } from './arkme-theme.js'
 import { tr, useArkmeLocale } from './locale.js'
 
 /** A public projection only: never open the author's underlying private Record. */
-export function ArkmeWorldRecordDetail({ item: seed, onClose, onOpenAuthor, renderContent, renderAvatar }: {
+export function ArkmeWorldRecordDetail({ item: seed, readRecordRef, onClose, onOpenAuthor, onUnavailable, onRevalidated, shellStyle, renderContent, renderAvatar }: {
   item: ArkmeWorldFeedItem
+  /** Durable timeline token (e.g. `atw1.*`) used for `world.record.read` so detail revalidation works after the 15-minute memory ref expires. */
+  readRecordRef?: string
   onClose(): void
   onOpenAuthor?(item: ArkmeWorldFeedItem): void
+  onUnavailable?(): void
+  onRevalidated?(item: ArkmeWorldFeedItem): void
+  shellStyle?: CSSProperties
   renderContent(item: ArkmeWorldFeedItem): ReactNode
   renderAvatar(item: ArkmeWorldFeedItem): ReactNode
 }) {
@@ -26,10 +33,15 @@ export function ArkmeWorldRecordDetail({ item: seed, onClose, onOpenAuthor, rend
   const auth = useSyncExternalStore(arkmeAuthStore.subscribe, arkmeAuthStore.getSnapshot, arkmeAuthStore.getSnapshot).auth
   const account = auth?.status === 'authenticated' ? `${auth.environment}:${auth.userId}` : ''
   const owner = useRef(account)
+  const readRef = readRecordRef ?? seed.recordRef
   const latestSeedRef = useRef(seed)
   latestSeedRef.current = seed
+  const onUnavailableRef = useRef(onUnavailable)
+  onUnavailableRef.current = onUnavailable
+  const onRevalidatedRef = useRef(onRevalidated)
+  onRevalidatedRef.current = onRevalidated
   const [attempt, setAttempt] = useState(0)
-  const [state, setState] = useState<{ ref: string; item: ArkmeWorldFeedItem; loading: boolean; error?: string }>({ ref: seed.recordRef, item: seed, loading: true })
+  const [state, setState] = useState<{ ref: string; item: ArkmeWorldFeedItem; loading: boolean; error?: string }>({ ref: readRef, item: seed, loading: true })
   useEffect(() => {
     if (account !== owner.current) return
     let labelsController: AbortController | undefined
@@ -43,12 +55,16 @@ export function ArkmeWorldRecordDetail({ item: seed, onClose, onOpenAuthor, rend
       const controller = new AbortController()
       active = controller
       labelsController?.abort()
-      const fail = (message: string) => {
-        invalidateWorldImages([...latestSeedRef.current.imageRefs, ...currentItem.imageRefs])
+      const fail = (message: string, unavailable = false) => {
+        invalidateWorldImages([...collectWorldItemMediaRefs(latestSeedRef.current), ...collectWorldItemMediaRefs(currentItem)])
         // Reuse the shared authority owner so mounted feed cards also discard
         // withdrawn bodies, comment previews and reaction actors. A transport
         // error alone is not treated as a confirmed revocation.
-        worldReactionContexts.retry(account, seed.recordRef)
+        worldReactionContexts.retry(account, currentItem.recordRef)
+        if (latestSeedRef.current.recordRef !== currentItem.recordRef) {
+          worldReactionContexts.retry(account, latestSeedRef.current.recordRef)
+        }
+        if (unavailable) onUnavailableRef.current?.()
         setState(current => ({ ...current, loading: false, error: message }))
       }
       timer = setTimeout(() => {
@@ -56,14 +72,15 @@ export function ArkmeWorldRecordDetail({ item: seed, onClose, onOpenAuthor, rend
         active = undefined
         fail(tr('读取超时，请重试'))
       }, 15_000)
-      void callArkme<ArkmeWorldFeedItem>('world.record.read', { recordRef: seed.recordRef }, controller.signal)
+      void callArkme<ArkmeWorldFeedItem>('world.record.read', { recordRef: readRef }, controller.signal)
         .then(item => {
           if (controller.signal.aborted || disposed) return
           const latestSeed = latestSeedRef.current
           currentItem = item
+          onRevalidatedRef.current?.(item)
           // Keep the selected capability and composer mounted while refreshing.
           setState(current => {
-            const previousItem = current.ref === seed.recordRef ? current.item : latestSeed
+            const previousItem = current.ref === readRef ? current.item : latestSeed
             const resolvedPolicy = item.externalIndexPolicy
               ?? previousItem.externalIndexPolicy
               ?? latestSeed.externalIndexPolicy
@@ -71,10 +88,10 @@ export function ArkmeWorldRecordDetail({ item: seed, onClose, onOpenAuthor, rend
               ?? previousItem.accountAllowExternalIndex
               ?? latestSeed.accountAllowExternalIndex
             return {
-              ref: seed.recordRef,
+              ref: readRef,
               item: {
                 ...item,
-                recordRef: seed.recordRef,
+                recordRef: readRecordRef === undefined ? latestSeed.recordRef : item.recordRef,
                 authorName: item.teamAuthor ? item.authorName : latestSeed.authorName,
                 ...(resolvedPolicy === undefined ? {} : { externalIndexPolicy: resolvedPolicy }),
                 ...(resolvedAccountAllow === undefined ? {} : { accountAllowExternalIndex: resolvedAccountAllow }),
@@ -93,13 +110,18 @@ export function ArkmeWorldRecordDetail({ item: seed, onClose, onOpenAuthor, rend
           }
         })
         .catch(error => {
-          if (!controller.signal.aborted) fail(error instanceof Error ? error.message : tr('暂时无法读取这条公开内容'))
+          if (!controller.signal.aborted) {
+            fail(
+              error instanceof Error ? error.message : tr('暂时无法读取这条公开内容'),
+              isWorldRecordUnavailableError(error),
+            )
+          }
         })
         .finally(() => {
           if (active === controller) { clearTimeout(timer); active = undefined }
         })
     }
-    setState(current => current.ref === seed.recordRef ? { ...current, loading: true } : { ref: seed.recordRef, item: latestSeedRef.current, loading: true })
+    setState(current => current.ref === readRef ? { ...current, loading: true } : { ref: readRef, item: latestSeedRef.current, loading: true })
     revalidate()
     window.addEventListener('focus', revalidate)
     window.addEventListener('arkme-reaction-policy-changed', revalidate)
@@ -111,16 +133,16 @@ export function ArkmeWorldRecordDetail({ item: seed, onClose, onOpenAuthor, rend
       active?.abort()
       labelsController?.abort()
     }
-  }, [seed.recordRef, account, attempt])
+  }, [readRef, account, attempt])
   useEffect(() => {
     if (seed.memberType === undefined || seed.teamAuthor) return
-    setState(current => current.ref === seed.recordRef ? { ...current, item: { ...current.item, memberType: seed.memberType } } : current)
-  }, [seed.recordRef, seed.memberType])
+    setState(current => current.ref === readRef ? { ...current, item: { ...current.item, memberType: seed.memberType } } : current)
+  }, [readRef, seed.memberType, seed.teamAuthor])
   useEffect(() => {
     const policy = seed.externalIndexPolicy
     const accountAllow = seed.accountAllowExternalIndex
     if (policy === undefined && accountAllow === undefined) return
-    setState(current => current.ref === seed.recordRef
+    setState(current => current.ref === readRef
       ? {
           ...current,
           item: {
@@ -130,16 +152,16 @@ export function ArkmeWorldRecordDetail({ item: seed, onClose, onOpenAuthor, rend
           },
         }
       : current)
-  }, [seed.recordRef, seed.externalIndexPolicy, seed.accountAllowExternalIndex])
+  }, [readRef, seed.externalIndexPolicy, seed.accountAllowExternalIndex])
   if (account !== owner.current) return null
-  const view = state.ref === seed.recordRef ? state : { item: seed, loading: true, error: undefined }
+  const view = state.ref === readRef ? state : { item: seed, loading: true, error: undefined }
   const item = { ...view.item, memberType: view.item.teamAuthor ? undefined : view.item.memberType }
   const authorAction = (item.authorRef || item.teamAuthor) && onOpenAuthor ? () => onOpenAuthor(item) : undefined
   const authorButton = { padding: 0, border: 0, background: 'transparent', color: 'inherit', font: 'inherit', textAlign: 'left' as const, cursor: 'pointer' }
   const avatar = renderAvatar(item)
   return <ArkmeDetailShell title="" label={tr('世界动态详情')} closeLabel={tr('关闭动态详情')} resizeLabel={tr('调整动态详情宽度')}
-    style={{ top: 0 }} widthPreferenceKey="arkme:world-detail-width:v1" onClose={onClose}
-    headerActions={seed.soundExcerpt?<WorldSoundPublicationAction recordRef={seed.recordRef} onWithdrawn={onClose}/>:<WorldPublicationActions target={{recordRef:seed.recordRef}} onUnpublished={onClose}/>}
+    style={shellStyle ?? { top: 0 }} widthPreferenceKey="arkme:world-detail-width:v1" onClose={onClose}
+    headerActions={item.soundExcerpt?<WorldSoundPublicationAction recordRef={item.recordRef} onWithdrawn={onClose}/>:<WorldPublicationActions target={{recordRef:item.recordRef}} onUnpublished={onClose}/>}
     headerContent={<ArkmeMessageDetailAuthor
       avatar={authorAction ? <button type="button" style={authorButton} aria-label={tr('查看{v0}的用户卡片', { v0: item.authorName })} onClick={authorAction}>{avatar}</button> : avatar}
       name={<span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>{authorAction ? <button type="button" style={authorButton} onClick={authorAction}>{item.authorName}</button> : item.authorName}{item.teamAuthor ? <WorldTeamBadge /> : <ArkmeMembershipBadge memberType={item.memberType} />}</span>}

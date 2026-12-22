@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest'
-import { afterReactionLayout, afterMessageVisible } from '../src/client/reaction-locate-layout.js'
+import { afterReactionLayout, watchReactionLayoutCorrection, afterMessageVisible } from '../src/client/reaction-locate-layout.js'
 let ready=false, changed:()=>void
 beforeEach(()=>{vi.useFakeTimers();ready=false;vi.stubGlobal('requestAnimationFrame',(fn:()=>void)=>setTimeout(fn,16));vi.stubGlobal('cancelAnimationFrame',clearTimeout);vi.stubGlobal('MutationObserver',class{constructor(fn:()=>void){changed=fn}observe(){}disconnect(){}})})
 afterEach(()=>{vi.useRealTimers();vi.unstubAllGlobals()})
@@ -77,6 +77,57 @@ describe('original message highlight after reaction cancellation', () => {
   stop(); viewport.dispatchEvent(new Event('scroll'))
   vi.advanceTimersByTime(5000)
   expect(highlight).not.toHaveBeenCalled()
+  expect(vi.getTimerCount()).toBe(0)
+ })
+})
+
+describe('watchReactionLayoutCorrection (non-blocking post-scroll anchor correction)', () => {
+ it('does nothing when reaction layout is already ready', () => {
+  ready = true
+  const viewport = new EventTarget() as unknown as HTMLElement
+  const recenter = vi.fn()
+  const stop = watchReactionLayoutCorrection(viewport, row(), recenter)
+  vi.advanceTimersByTime(5000)
+  expect(recenter).not.toHaveBeenCalled()
+  stop()
+ })
+
+ it('recenters once in rAF when reaction strip resolves after initial scroll', () => {
+  const viewport = new EventTarget() as unknown as HTMLElement
+  const recenter = vi.fn()
+  const stop = watchReactionLayoutCorrection(viewport, row(), recenter)
+  ready = true; changed()
+  expect(recenter).not.toHaveBeenCalled()
+  vi.advanceTimersByTime(16)
+  expect(recenter).toHaveBeenCalledTimes(1)
+  // Second mutation does not recenter again.
+  changed()
+  vi.advanceTimersByTime(100)
+  expect(recenter).toHaveBeenCalledTimes(1)
+  expect(vi.getTimerCount()).toBe(0)
+  stop()
+ })
+
+ it.each(['wheel', 'pointerdown', 'touchstart'] as const)('yields immediately when user triggers %s before reaction finishes loading', eventName => {
+  const viewport = new EventTarget() as unknown as HTMLElement
+  const recenter = vi.fn()
+  const stop = watchReactionLayoutCorrection(viewport, row(), recenter)
+  viewport.dispatchEvent(new Event(eventName))
+  ready = true; changed()
+  vi.advanceTimersByTime(5000)
+  expect(recenter).not.toHaveBeenCalled()
+  expect(vi.getTimerCount()).toBe(0)
+  stop()
+ })
+
+ it('cleans up timers on timeout without stealing scroll', () => {
+  const viewport = new EventTarget() as unknown as HTMLElement
+  const recenter = vi.fn()
+  watchReactionLayoutCorrection(viewport, row(), recenter, 4000)
+  vi.advanceTimersByTime(4000)
+  ready = true; changed()
+  vi.advanceTimersByTime(100)
+  expect(recenter).not.toHaveBeenCalled()
   expect(vi.getTimerCount()).toBe(0)
  })
 })

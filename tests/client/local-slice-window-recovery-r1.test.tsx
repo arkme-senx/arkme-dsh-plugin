@@ -981,7 +981,7 @@ describe('Local-only slice deterministic window recovery integration', () => {
       await new Promise(resolve => setTimeout(resolve, 80))
     })
     expect(aroundCalls).toBe(2)
-    expect(renderedText(renderer!.toJSON())).toContain('对方发布了一条新的公开快记')
+    expect(renderedText(renderer!.toJSON())).toContain('发到了世界')
     expect(renderedText(renderer!.toJSON())).not.toContain('私聊更早历史消息0')
     expect(body.scrollTop).toBe(200)
 
@@ -994,7 +994,7 @@ describe('Local-only slice deterministic window recovery integration', () => {
     })
 
     expect(aroundCalls).toBe(4)
-    expect(renderedText(renderer!.toJSON())).not.toContain('对方发布了一条新的公开快记')
+    expect(renderedText(renderer!.toJSON())).not.toContain('发到了世界')
     expect(renderedText(renderer!.toJSON())).toContain('私聊更早历史消息0')
     expect(renderedText(renderer!.toJSON())).toContain('私聊相邻存活消息2')
     expect(body.scrollTop).toBe(220)

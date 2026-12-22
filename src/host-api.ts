@@ -3380,6 +3380,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         beforeLimit: numberParam(params, 'beforeLimit', 20),
         afterLimit: numberParam(params, 'afterLimit', 20),
         ...(params?.deferBotProfiles === true ? { deferBotProfiles: true } : {}),
+        ...(params?.firstPaint === true ? { firstPaint: true } : {}),
         ...(requestSignal === undefined ? {} : { signal: requestSignal }),
       },
     )

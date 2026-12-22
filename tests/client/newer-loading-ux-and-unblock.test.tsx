@@ -1804,7 +1804,7 @@ describe('ArkmeSurface bottom newer-loading UX and refresh unblocking', () => {
       renderer = mountSurface(body)
       await new Promise(resolve => setTimeout(resolve, 40))
     })
-    expect(renderedText(renderer!.toJSON())).toContain('对方发布了一条新的公开快记')
+    expect(renderedText(renderer!.toJSON())).toContain('发到了世界')
 
     // User has world-private-100 at top=40 and neighbor msg-101 at top=180 in view when newer paging hits window-invalid.
     body.querySelectorAll = () => [worldRow, neighborRow] as any
@@ -1827,7 +1827,7 @@ describe('ArkmeSurface bottom newer-loading UX and refresh unblocking', () => {
       await new Promise(resolve => setTimeout(resolve, 60))
     })
     expect(renderedText(renderer!.toJSON())).toContain('rebuilt-102')
-    expect(renderedText(renderer!.toJSON())).not.toContain('对方发布了一条新的公开快记')
+    expect(renderedText(renderer!.toJSON())).not.toContain('发到了世界')
     // Viewport restore ran for the rebuilt window using neighbor msg-101's pre-rebuild offset (180 -> 60 => 780).
     expect(body.scrollTop).toBe(780)
 
@@ -2273,7 +2273,7 @@ describe('ArkmeSurface bottom newer-loading UX and refresh unblocking', () => {
       renderer = mountSurface(body)
       await new Promise(resolve => setTimeout(resolve, 40))
     })
-    expect(renderedText(renderer!.toJSON())).toContain('对方发布了一条新的公开快记')
+    expect(renderedText(renderer!.toJSON())).toContain('发到了世界')
 
     body.querySelectorAll = () => [{
       dataset: { arkmeConversationRow: 'world-gap-100' },
@@ -2284,7 +2284,7 @@ describe('ArkmeSurface bottom newer-loading UX and refresh unblocking', () => {
       await new Promise(resolve => setTimeout(resolve, 60))
     })
     // Existing visible world card MUST be preserved when world_public was only a transient gap.
-    expect(renderedText(renderer!.toJSON())).toContain('对方发布了一条新的公开快记')
+    expect(renderedText(renderer!.toJSON())).toContain('发到了世界')
     expect(renderedText(renderer!.toJSON())).not.toContain('gap-rebuilt-102')
   })
 

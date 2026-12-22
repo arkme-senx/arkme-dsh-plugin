@@ -8591,6 +8591,16 @@ nextPublic = next
     }
   }
 
+  /** Deterministic opaque memberRef for timeline rows in the same session, zero network I/O. */
+  async timelineMemberRef(
+    viewerUserId: number,
+    chatSessionUid: string,
+    targetUserId: RecordOwnerId,
+    signingKey?: string,
+  ): Promise<string> {
+    return await this.sealChatMemberRef(viewerUserId, chatSessionUid, targetUserId, signingKey)
+  }
+
   private async sealChatMemberRef(
     viewerUserId: number,
     chatSessionUid: string,
