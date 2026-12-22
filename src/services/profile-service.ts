@@ -3,7 +3,7 @@ import { measureReaction } from '../reaction-host-diagnostics.js'
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { imagePresentationIdentity } from './profile-image.js'
 import { logArkmeAvatarDiagnostic } from '../avatar-diagnostics.js'
-import { currentProfileRecordSnapshot } from '../record-sender-snapshot.js'
+import { currentProfileRecordSnapshot, normalizeHistoricalAvatarSnapshotRef } from '../record-sender-snapshot.js'
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
 import type {
   ArkmeEnvironment,
@@ -32,6 +32,16 @@ export interface ArkmeProfileImageRefPayload {
   targetUserId: number
   imageVersion?: string
 }
+
+export interface ArkmeHistoricalAvatarRefPayload {
+  version: 1
+  viewerUserId: number
+  ownerUserId: number
+  avatarRef: string
+}
+
+const HISTORICAL_AVATAR_URL_CACHE_TTL_MS = 240_000
+const HISTORICAL_AVATAR_URL_CACHE_MAX_ENTRIES = 512
 
 interface CacheEntry<T> {
   fetchedAtMillis?: number
@@ -192,6 +202,8 @@ export class ProfileService {
   private readonly publicProfileCache = new Map<string, CacheEntry<ArkmePublicProfile | null>>()
   private readonly publicProfileAvatarCache = new Map<string, { avatarUrl: string; expiresAtMillis: number }>()
   private readonly timelineAvatarBatches = new Map<string, Promise<void>>()
+  private readonly historicalAvatarUrlCache = new Map<string, { url: string; expiresAtMillis: number }>()
+  private readonly historicalAvatarBatches = new Map<string, Promise<void>>()
   private readonly avatarRevisions = new Map<number, number>()
   private readonly mutations = new Set<number>()
 
@@ -206,6 +218,8 @@ export class ProfileService {
       this.publicProfileCache.clear()
       this.publicProfileAvatarCache.clear()
       this.timelineAvatarBatches.clear()
+      this.historicalAvatarUrlCache.clear()
+      this.historicalAvatarBatches.clear()
       return
     }
     void this.runtime.stateStore?.clearPublicPeople?.(this.runtime.config.environment, userId).catch(() => undefined)
@@ -215,6 +229,8 @@ export class ProfileService {
     for (const key of this.publicProfileCache.keys()) if (key.startsWith(prefix)) this.publicProfileCache.delete(key)
     for (const key of this.publicProfileAvatarCache.keys()) if (key.startsWith(prefix)) this.publicProfileAvatarCache.delete(key)
     for (const key of this.timelineAvatarBatches.keys()) if (key.startsWith(prefix)) this.timelineAvatarBatches.delete(key)
+    for (const key of this.historicalAvatarUrlCache.keys()) if (key.startsWith(prefix)) this.historicalAvatarUrlCache.delete(key)
+    for (const key of this.historicalAvatarBatches.keys()) if (key.startsWith(prefix)) this.historicalAvatarBatches.delete(key)
   }
 
   prefetchTimelineAvatars(userIds: Iterable<number>, session: ArkmeSessionCredentials): void {
@@ -957,6 +973,244 @@ export class ProfileService {
       throw new ArkmePluginError('image-ref-invalid', 'Arkme头像引用与当前账号不匹配', false, 403)
     }
     return result
+  }
+
+  /** Seal an immutable creation-time avatar snapshot reference scoped to the signed-in viewer.
+   * Identical (viewerUserId, ownerUserId, canonicalAvatarRef) tuples always produce the exact
+   * same deterministic token so disk/memory caches remain valid permanently across profile updates.
+   */
+  async sealHistoricalAvatarRef(
+    viewerUserId: number,
+    ownerUserId: number,
+    rawAvatarRef: string | undefined,
+  ): Promise<string | undefined> {
+    if (!Number.isSafeInteger(viewerUserId) || viewerUserId <= 0) return undefined
+    if (!Number.isSafeInteger(ownerUserId) || ownerUserId <= 0) return undefined
+    const normalized = normalizeHistoricalAvatarSnapshotRef(rawAvatarRef)
+    if (normalized === '' || normalized.startsWith('phone_avatar://')) return undefined
+    if (normalized.startsWith('arkme-avatar-snapshot-v1.')) return normalized
+    if (normalized.startsWith('http://') || normalized.startsWith('https://') || normalized.startsWith('//')) {
+      try {
+        trustedSignedImageUrl(this.runtime.config.environment, normalized)
+      } catch {
+        return undefined
+      }
+    }
+    const secret = await this.runtime.stateStore.uniqueCode()
+    const payload = encodeOpaqueJson({
+      version: 1,
+      viewerUserId,
+      ownerUserId,
+      avatarRef: normalized,
+    })
+    const signature = createHmac('sha256', secret).update(payload).digest('base64url')
+    return `arkme-avatar-snapshot-v1.${payload}.${signature}`
+  }
+
+  async openHistoricalAvatarRef(
+    imageRef: string,
+    expectedViewerUserId: number,
+  ): Promise<ArkmeHistoricalAvatarRefPayload> {
+    const parts = imageRef.trim().split('.')
+    if (parts.length !== 3 || parts[0] !== 'arkme-avatar-snapshot-v1') {
+      throw new ArkmePluginError('image-ref-invalid', 'Arkme历史头像引用无效', false)
+    }
+    const payload = parts[1] ?? ''
+    const supplied = Buffer.from(parts[2] ?? '', 'base64url')
+    const expected = createHmac('sha256', await this.runtime.stateStore.uniqueCode()).update(payload).digest()
+    if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
+      throw new ArkmePluginError('image-ref-invalid', 'Arkme历史头像引用无效', false)
+    }
+    let parsed: Record<string, unknown>
+    try { parsed = objectValue(decodeOpaqueJson(payload)) }
+    catch (error) {
+      throw new ArkmePluginError('image-ref-invalid', 'Arkme历史头像引用无效', false, 400, { cause: error })
+    }
+    const result: ArkmeHistoricalAvatarRefPayload = {
+      version: 1,
+      viewerUserId: numberValue(parsed.viewerUserId),
+      ownerUserId: numberValue(parsed.ownerUserId),
+      avatarRef: stringValue(parsed.avatarRef).trim(),
+    }
+    if (
+      parsed.version !== 1
+      || result.viewerUserId !== expectedViewerUserId
+      || !Number.isSafeInteger(result.ownerUserId)
+      || result.ownerUserId <= 0
+      || result.avatarRef === ''
+    ) {
+      throw new ArkmePluginError('image-ref-invalid', 'Arkme历史头像引用与当前账号不匹配', false, 403)
+    }
+    return result
+  }
+
+  private historicalAvatarCacheKey(viewerUserId: number, ownerUserId: number, avatarRef: string): string {
+    return `${String(viewerUserId)}:${String(ownerUserId)}:${avatarRef.trim()}`
+  }
+
+  cachedHistoricalAvatarUrl(viewerUserId: number, ownerUserId: number, avatarRef: string): string | undefined {
+    const key = this.historicalAvatarCacheKey(viewerUserId, ownerUserId, avatarRef)
+    const entry = this.historicalAvatarUrlCache.get(key)
+    if (entry === undefined) return undefined
+    if (entry.expiresAtMillis > Date.now()) return entry.url
+    this.historicalAvatarUrlCache.delete(key)
+    return undefined
+  }
+
+  prefetchHistoricalAvatars(
+    items: Iterable<{ ownerUserId: number; avatarRef: string }>,
+    session: ArkmeSessionCredentials,
+  ): void {
+    const viewer = session.userId
+    const pendingItems: Array<{ ownerUserId: number; avatarRef: string; key: string }> = []
+    const seen = new Set<string>()
+    for (const entry of items) {
+      const normalized = normalizeHistoricalAvatarSnapshotRef(entry.avatarRef)
+      if (!Number.isSafeInteger(entry.ownerUserId) || entry.ownerUserId <= 0 || normalized === '') continue
+      if (normalized.startsWith('http://') || normalized.startsWith('https://') || normalized.startsWith('phone_avatar://')) continue
+      const key = this.historicalAvatarCacheKey(viewer, entry.ownerUserId, normalized)
+      if (seen.has(key) || this.historicalAvatarBatches.has(key) || this.cachedHistoricalAvatarUrl(viewer, entry.ownerUserId, normalized) !== undefined) continue
+      seen.add(key)
+      pendingItems.push({ ownerUserId: entry.ownerUserId, avatarRef: normalized, key })
+      if (pendingItems.length >= 100) break
+    }
+    if (pendingItems.length === 0) return
+    const budget = AbortSignal.timeout(3_000)
+    const pending = new Promise<void>(resolve => {
+      const done = () => { budget.removeEventListener('abort', done); resolve() }
+      budget.addEventListener('abort', done, { once: true })
+      void this.resolveHistoricalAvatarUrls(pendingItems, session, budget).then(done, done)
+    })
+    for (const item of pendingItems) this.historicalAvatarBatches.set(item.key, pending)
+    void pending.then(() => {
+      for (const item of pendingItems) {
+        if (this.historicalAvatarBatches.get(item.key) === pending) this.historicalAvatarBatches.delete(item.key)
+      }
+    })
+  }
+
+  async waitForHistoricalAvatar(viewerUserId: number, ownerUserId: number, avatarRef: string, signal?: AbortSignal): Promise<void> {
+    const key = this.historicalAvatarCacheKey(viewerUserId, ownerUserId, avatarRef)
+    const pending = this.historicalAvatarBatches.get(key)
+    if (!pending || !signal) return await pending
+    signal.throwIfAborted()
+    await new Promise<void>((resolve, reject) => {
+      let settled = false
+      const abort = () => {
+        if (settled) return
+        settled = true
+        reject(signal.reason)
+      }
+      signal.addEventListener('abort', abort, { once: true })
+      void pending.then(() => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener('abort', abort)
+        resolve()
+      })
+    })
+  }
+
+  async resolveHistoricalAvatarUrls(
+    items: readonly { ownerUserId: number; avatarRef: string }[],
+    session: ArkmeSessionCredentials,
+    signal?: AbortSignal,
+    forceRefresh = false,
+  ): Promise<Map<string, string>> {
+    const resolved = new Map<string, string>()
+    const toFetch = new Map<string, { owner_user_id: number; avatar_ref: string }>()
+    for (const entry of items) {
+      const normalized = normalizeHistoricalAvatarSnapshotRef(entry.avatarRef)
+      if (!Number.isSafeInteger(entry.ownerUserId) || entry.ownerUserId <= 0 || normalized === '') continue
+      const key = this.historicalAvatarCacheKey(session.userId, entry.ownerUserId, normalized)
+      if (normalized.startsWith('https://') || normalized.startsWith('http://')) {
+        try {
+          trustedSignedImageUrl(this.runtime.config.environment, normalized)
+          resolved.set(key, normalized)
+        } catch {
+          // Reject untrusted external hosts to prevent SSRF / tracking pixels.
+        }
+        continue
+      }
+      if (!forceRefresh) {
+        const cached = this.cachedHistoricalAvatarUrl(session.userId, entry.ownerUserId, normalized)
+        if (cached !== undefined) {
+          resolved.set(key, cached)
+          continue
+        }
+      }
+      if (!toFetch.has(key)) {
+        toFetch.set(key, { owner_user_id: entry.ownerUserId, avatar_ref: normalized })
+      }
+    }
+    const fetchList = [...toFetch.values()]
+    for (const batch of chunksOf(fetchList, 50)) {
+      signal?.throwIfAborted()
+      const requestedKeys = new Set(
+        batch.map(entry => this.historicalAvatarCacheKey(session.userId, entry.owner_user_id, entry.avatar_ref)),
+      )
+      const data = await this.runtime.authenticatedAuthPost<Record<string, unknown>>(
+        '/api/v1/auth/resolve-avatar-refs',
+        { items: batch },
+        session,
+        signal,
+        { lane: 'interactive-read' },
+      )
+      for (const raw of listValue(data.items)) {
+        const row = objectValue(raw)
+        const ownerUserId = Math.trunc(numberValue(row.owner_user_id))
+        const avatarRef = stringValue(row.avatar_ref).trim()
+        const url = stringValue(row.url ?? row.avatar_url).trim()
+        if (ownerUserId <= 0 || avatarRef === '' || url === '') continue
+        const key = this.historicalAvatarCacheKey(session.userId, ownerUserId, avatarRef)
+        if (!requestedKeys.has(key)) continue
+        try {
+          trustedSignedImageUrl(this.runtime.config.environment, url)
+        } catch {
+          continue
+        }
+        resolved.set(key, url)
+        this.historicalAvatarUrlCache.delete(key)
+        this.historicalAvatarUrlCache.set(key, {
+          url,
+          expiresAtMillis: Date.now() + HISTORICAL_AVATAR_URL_CACHE_TTL_MS,
+        })
+        while (this.historicalAvatarUrlCache.size > HISTORICAL_AVATAR_URL_CACHE_MAX_ENTRIES) {
+          this.historicalAvatarUrlCache.delete(this.historicalAvatarUrlCache.keys().next().value!)
+        }
+      }
+    }
+    return resolved
+  }
+
+  async resolveHistoricalAvatarUrl(
+    ownerUserId: number,
+    avatarRef: string,
+    session: ArkmeSessionCredentials,
+    signal?: AbortSignal,
+    forceRefresh = false,
+  ): Promise<string | undefined> {
+    const normalized = normalizeHistoricalAvatarSnapshotRef(avatarRef)
+    if (normalized === '') return undefined
+    if (normalized.startsWith('https://') || normalized.startsWith('http://')) {
+      try {
+        trustedSignedImageUrl(this.runtime.config.environment, normalized)
+        return normalized
+      } catch {
+        return undefined
+      }
+    }
+    if (!forceRefresh) {
+      const cached = this.cachedHistoricalAvatarUrl(session.userId, ownerUserId, normalized)
+      if (cached !== undefined) return cached
+      await this.waitForHistoricalAvatar(session.userId, ownerUserId, normalized, signal)
+      signal?.throwIfAborted()
+      const afterWait = this.cachedHistoricalAvatarUrl(session.userId, ownerUserId, normalized)
+      if (afterWait !== undefined) return afterWait
+    }
+    const key = this.historicalAvatarCacheKey(session.userId, ownerUserId, normalized)
+    const map = await this.resolveHistoricalAvatarUrls([{ ownerUserId, avatarRef: normalized }], session, signal, forceRefresh)
+    return map.get(key)
   }
 
   async remoteArkmeIdAvailability(

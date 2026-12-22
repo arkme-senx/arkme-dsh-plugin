@@ -37,6 +37,7 @@ export function isImmutableAvatarRef(ref: string): boolean {
   return /^team_avatar_asset:\/\/[A-Fa-f0-9]{64}$/.test(ref)
     || /^file_asset:\/\/[A-Za-z0-9_-]{8,128}$/.test(ref)
     || /^arkme-self-role-image-v1\.[A-Za-z0-9_-]+$/.test(ref)
+    || ref.startsWith('arkme-avatar-snapshot-v1.')
 }
 
 interface AvatarImageEntry {

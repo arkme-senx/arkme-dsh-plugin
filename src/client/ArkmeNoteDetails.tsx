@@ -63,6 +63,7 @@ import { ArkmeUserAvatar } from './ArkmeAvatar.js'
 import { teamAvatarImages } from './team-avatar-image-runtime.js'
 import { ArkmeSelfRolePicker } from './ArkmeSelfRolePicker.js'
 import { arkmePersonalAvatarRef, arkmeSelfRoleAvatarFallback, arkmeSelfRoleForPresentation } from './self-role-presentation.js'
+import { isPresignedAvatarUrl } from '../record-sender-snapshot.js'
 import { ArkmeTopicSourceIcon, arkmeDetailSourceBadgeStyle } from './ArkmeDetailSourceBadgeVisuals.js'
 import { ArkmeForwardArticleContent, ArkmeMediaPreview, ArkmeMessageContent } from './ArkmeRichContent.js'
 import { ArkmeRichText } from './ArkmeRichText.js'
@@ -702,14 +703,22 @@ function detailExtensionAuthor(
   const member = item.senderMemberRef === undefined ? undefined
     : conversationMembers.find(candidate => candidate.memberRef === item.senderMemberRef)
   const memberName = member?.displayName.trim()
+  const historicalAvatar = item.senderAvatarUrl?.trim()
+  const usableHistoricalAvatar = historicalAvatar !== undefined && historicalAvatar !== ''
+    && !historicalAvatar.startsWith('arkme-profile-image-')
+    && !historicalAvatar.startsWith('arkme-self-role-image-')
+    && !isPresignedAvatarUrl(historicalAvatar)
+    ? historicalAvatar
+    : undefined
   return {
     name: privateOwn || currentNameFallback
       ? profile?.nickname.trim() || profile?.displayName.trim() || detailExtensionSenderName(item)
       : memberName && memberName !== '群成员' ? memberName : detailExtensionSenderName(item),
-    avatar: privateOwn ? profile?.avatarRef.trim() || member?.avatarRef?.trim() || item.senderAvatarUrl || ''
-      : member?.avatarRef?.trim() || arkmePersonalAvatarRef({ isMe: ownRecord,
-      ...(item.senderAvatarUrl === undefined ? {} : { avatarRef: item.senderAvatarUrl }),
-    }, profile) || '',
+    avatar: usableHistoricalAvatar
+      || (privateOwn ? profile?.avatarRef.trim() || member?.avatarRef?.trim() || ''
+        : member?.avatarRef?.trim() || arkmePersonalAvatarRef({ isMe: ownRecord,
+          ...(item.senderAvatarUrl === undefined ? {} : { avatarRef: item.senderAvatarUrl }),
+        }, profile) || ''),
   }
 }
 
