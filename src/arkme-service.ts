@@ -1142,7 +1142,25 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
       stateFilePath: join(config.fileStateDirectory ?? join(homedir(), '.arkme'), 'activity-ledger',
         `${config.environment}-${createHash('sha256').update(config.memoryCoreBaseUrl ?? config.environment).digest('hex').slice(0, 16)}.json`),
     })
-    this.commonGroups = new CommonGroupService(this.runtime, this.source)
+    this.commonGroups = new CommonGroupService(this.runtime, this.source, {
+      directory: {
+        privatePeerUserId: (userId, chatSessionUid) => this.directory.privatePeerUserId(userId, chatSessionUid),
+        groupAvatars: (userId, chatSessionUids) => this.directory.groupAvatars(userId, chatSessionUids),
+      },
+      onAvatarsUpdated: (userId, peerChatSessionUid) => {
+        void Promise.all([
+          this.runtime.accountScopedSession(),
+          this.source.chatDirectorySourceKey(userId, peerChatSessionUid),
+        ]).then(([current, sourceKey]) => {
+          if (current?.userId !== userId) return
+          this.realtime.emitChatClientEvent({
+            type: 'common-groups-avatars-updated',
+            revision: this.realtime.nextChatClientRevision(),
+            sourceKey,
+          })
+        }).catch(() => undefined)
+      },
+    })
     this.group = new GroupService(this.runtime, this.source, this.profile, {
       sendPrivateText: async (sourceRef, chatSessionUid, text, recordUid, relationUid, session, signal) => {
         await this.chat.sendChatSourceTextRaw(
@@ -1209,7 +1227,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
       this.selfPrivacyUnverified?.delete(userId)
       this.lastSelfPrivacyHardInvalidationEpoch?.delete(userId)
     }
-    this.realtime.subscribeChatRealtime(event => { if (event.type !== 'message-sync-progress' && event.type !== 'directory-update' && event.type !== 'file-send-progress') void this.directory.accept(event).catch(() => undefined) })
+    this.realtime.subscribeChatRealtime(event => { if (event.type !== 'message-sync-progress' && event.type !== 'directory-update' && event.type !== 'file-send-progress' && event.type !== 'common-groups-avatars-updated') void this.directory.accept(event).catch(() => undefined) })
     this.chat = new ChatService(
       this.runtime,
       this.source,
@@ -1243,9 +1261,10 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
     }, (session, previews, signal) => this.directory.refreshSyncedUnread(session, previews, signal),
     (userId, peers) => this.directory.interactionSourceKeys(userId, peers))
     this.unifiedTimeline.onTimelineAccess = (userId, sourceKey, access, restored) => this.messageSync.publishTimelineAccess(userId, sourceKey, access, restored)
+    this.unifiedTimeline.onGroupAccessDenied = (userId, groupSessionUid) => { this.commonGroups.removeGroup(userId, groupSessionUid) }
     this.directory.onChatPageAvailable = () => this.messageSync.resumeTransport()
     this.realtime.subscribeChatRealtime(event => {
-      this.messageSync.accept(event)
+      if (event.type !== 'common-groups-avatars-updated') this.messageSync.accept(event)
       if (event.type === 'reconcile' && event.connected) {
         this.chat.readRecovery?.reconnect()
         void this.fileTransfers?.resumeAfterReconnect().catch(() => undefined)
@@ -2142,7 +2161,7 @@ recordingAnalysisV1: true,
   async updateDirectoryContactRemark(contactRef: string, remark: string, signal?: AbortSignal): Promise<ArkmeDirectoryContactProfile> { return await this.contactDirectory.updateContactRemark(contactRef, remark, signal) }
   async directoryContactWorld(contactRef: string, options: { limit?: number; offset?: number; signal?: AbortSignal } = {}): Promise<ArkmeWorldFeedPage> { return await this.contactDirectory.contactWorld(contactRef, options) }
   async openDirectoryContactChat(contactRef: string, signal?: AbortSignal): Promise<ArkmeOpenPrivateChatResult> { const result = await this.contactDirectory.openContactChat(contactRef, signal); void this.conversationDirectoryVisibility.restoreSource(result.source).catch(() => undefined); return result }
-  async openDirectoryGroupChat(sourceRef: string, signal?: AbortSignal): Promise<ArkmeSourceItem> { const source = await this.contactDirectory.openGroupChat(sourceRef, signal); void this.conversationDirectoryVisibility.restoreSource(source).catch(() => undefined); return source }
+  async openDirectoryGroupChat(sourceRef: string, signal?: AbortSignal): Promise<ArkmeSourceItem> { this.commonGroups.cancelAvatarHydrations(); const source = await this.contactDirectory.openGroupChat(sourceRef, signal); void this.conversationDirectoryVisibility.restoreSource(source).catch(() => undefined); return source }
   async unmarkedSpeakerOptions(candidateRef: string, signal?: AbortSignal): Promise<ArkmeUnmarkedSpeakerOptions> { return await this.unmarkedSpeaker.markOptions(candidateRef, signal) }
   async retryUnmarkedSpeakerInference(candidateRef: string, signal?: AbortSignal): Promise<ArkmeUnmarkedSpeakerInferenceRetry> { return await this.unmarkedSpeaker.retryInference(candidateRef, signal) }
   async unmarkedSpeakerSegments(candidateRef: string, options: { cursor?: string; limit?: number; signal?: AbortSignal } = {}): Promise<ArkmeUnmarkedSpeakerSegmentPage> { return await this.unmarkedSpeaker.segments(candidateRef, options) }

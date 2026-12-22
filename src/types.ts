@@ -2222,6 +2222,9 @@ export interface ArkmeConversationDirectoryVisibility {
 }
 
 /** Account-scoped directory progress. Cache availability never proves remote completeness. */
+export type ArkmeDirectoryDegradedStage = 'source-visibility' | 'bot-visibility' | 'absent-verification'
+export type ArkmeDirectorySyncFailureScope = 'core' | 'secondary'
+
 export interface ArkmeDirectoryProjection {
   removedSourceKeys?: string[]
   removedBotRefs?: string[]
@@ -2237,6 +2240,12 @@ export interface ArkmeDirectoryProjection {
   visibility: ArkmeConversationDirectoryVisibilityItem[]
   bots: ArkmeBotSummary[]
   error?: string
+  /** Optional scope distinguishing core directory fetch failure from secondary background reconciliation. */
+  failureScope?: ArkmeDirectorySyncFailureScope
+  /** Optional stages currently degraded and awaiting targeted background recovery. */
+  degradedStages?: ArkmeDirectoryDegradedStage[]
+  /** Timestamp of the latest successful core directory baseline scan (ms). */
+  lastCoreSyncAtMillis?: number
 }
 
 export interface ArkmeSourceList {
@@ -4980,6 +4989,10 @@ export type ArkmeChatClientEvent = {
   sourceKey: string
   eventId: string
   occurredAtMillis: number
+} | {
+  type: 'common-groups-avatars-updated'
+  revision: number
+  sourceKey: string
 })
 
 export type ArkmePluginOperation =
