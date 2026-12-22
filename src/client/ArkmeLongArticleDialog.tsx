@@ -55,6 +55,7 @@ function errorMessage(error: unknown): string {
 export interface ArkmeLongArticleDialogProps {
   draftScope?:string | undefined
   representation?:import('../team-group-contract.js').TeamRepresentationSelection | undefined
+  speakAsPersonal?: boolean | undefined
   sourceRef: string
   windowMode?: {
     displayName: string
@@ -128,7 +129,7 @@ export function ArkmeLongArticleDialog(props: ArkmeLongArticleDialogProps) {
       {...props} sourceRef={selection.sourceRef} item={selection.item} onClose={onClose} onUpdated={onUpdated} windowMode={windowMode} workspace={workspace} />} />
 }
 
-function ArkmeLongArticleContent({ sourceRef, item, draftScope, representation, overlayZIndex, onClose, onCreated, onUpdated, onDeleted, onPrepared, sendOnConfirm, windowMode, workspace, returnToLibrary }: ArkmeLongArticleDialogProps & { workspace?: ArticleWorkspaceFrame }) {
+function ArkmeLongArticleContent({ sourceRef, item, draftScope, representation, speakAsPersonal, overlayZIndex, onClose, onCreated, onUpdated, onDeleted, onPrepared, sendOnConfirm, windowMode, workspace, returnToLibrary }: ArkmeLongArticleDialogProps & { workspace?: ArticleWorkspaceFrame }) {
   useArkmeLocale()
   const { notice: imageNotice, showNotice: showImageNotice } = useArkmeFileActionNotice(5000)
   const messageActionRef = useRef(item?.messageActionRef)
@@ -494,7 +495,7 @@ function ArkmeLongArticleContent({ sourceRef, item, draftScope, representation, 
       let updated: ArkmeLongArticleDetail
       if (firstPublish) {
         const result = await callArkme<ArkmeSourceSendResult>(value ? 'source.long-article.publish' : 'source.send-rich', {
-          ...(representation?{representation}:{}),sendAtMillis:publicationTime.current,
+          ...(representation?{representation}:{}), ...(speakAsPersonal === true && representation === undefined ? { speakAsPersonal: true } : {}), sendAtMillis:publicationTime.current,
           sourceRef, title: normalizedTitle, textContent: normalizedText, displayKind: 1,
           thinkingDurationMillis: duration, assets: [], ...getIds(), expectedUserId: authAtOpen.current?.userId,
           ...(value ? { textFormat: format, images: value.images, recordDurationMillis: duration } : {}),

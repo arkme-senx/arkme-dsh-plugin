@@ -380,7 +380,7 @@ export function buildDesktopAppearanceThemeCss(
 ${lightVars}
   --arkme-layout-comfort: ${comfortGap};
 }
-body[data-ds-dark-theme="dark"] {
+body[data-ds-dark-theme] {
 ${darkVars}
   --arkme-layout-comfort: ${comfortGap};
 }

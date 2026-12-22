@@ -18,6 +18,7 @@ export class ConversationViewportPersistence {
   private epoch = 0
   private hydration: Promise<void> | undefined
   private hydrationController: AbortController | undefined
+  private hydrated = false
   private readonly touched = new Set<string>()
   private readonly durablePending = new Map<string, { account: string; surface: string; entries: ConversationViewportEntries; fingerprint: string }>()
   private readonly durableSaved = new Map<string, string>()
@@ -29,7 +30,7 @@ export class ConversationViewportPersistence {
     if (this.account === account && this.key === key) return
     this.flush(); this.values.clear(); this.account = account; this.key = key
     this.epoch++; this.hydrationController?.abort(); this.hydrationController = undefined
-    this.hydration = undefined; this.touched.clear()
+    this.hydration = undefined; this.hydrated = false; this.touched.clear()
     if (!account) return
     try {
       const storage = this.storage()
@@ -49,6 +50,7 @@ export class ConversationViewportPersistence {
     } catch { /* Private mode or corrupt geometry cannot prevent opening a conversation. */ }
   }
   getViewport(source: string): ArkmeConversationViewportSnapshot | undefined { return this.values.get(source) }
+  isHydrated(): boolean { return this.hydrated || !this.durable }
   /** Host storage survives ephemeral Harness ports; hydrate before choosing the cache anchor. */
   async hydrate(signal?: AbortSignal): Promise<void> {
     if (!this.durable || !this.account || signal?.aborted) return
@@ -61,6 +63,7 @@ export class ConversationViewportPersistence {
     this.hydration = this.durable.read(account, surface, readSignal).then(value => {
       if (epoch !== this.epoch) return
       readSignal.throwIfAborted()
+      this.hydrated = true
       // Durable geometry wins over stale origins; a new user scroll wins over a late restore.
       const local = new Map(this.values)
       const restored = normalizeConversationViewports(value)

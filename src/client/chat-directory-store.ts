@@ -700,6 +700,19 @@ export class ArkmeChatDirectoryStore {
     if (this.snapshot.sources.length > 0 || this.snapshot.baselineReady || this.snapshot.isRefreshing || this.snapshot.rootReadError !== undefined || hadLocalMetadata) this.commit([])
   }
 
+  /** Hydrate pre-fetched desktop startup directory snapshot without blocking background incremental sync. */
+  hydrateBootstrapPage(accountScope: string, page: ArkmeSourceList): boolean {
+    const normalizedScope = clientAccountScopeKey(accountScope)
+    if (normalizedScope === undefined || page.projection === undefined) return false
+    if (this.accountScopeKey !== undefined && this.accountScopeKey !== normalizedScope) return false
+    if (this.snapshot.sources.length > 0 || this.baselineReady) return false
+    if (this.accountScopeKey !== normalizedScope) this.activateAccount(normalizedScope)
+    const readPrivacyInstance = arkmeSelfPrivacyAuthority.currentToken().instanceGeneration
+    this.applyHostPage(page, readPrivacyInstance)
+    // Keep refreshedAtMillis at 0 so the first background refreshRoot() still triggers Host incremental scan.
+    return this.snapshot.sources.length > 0 || this.baselineReady
+  }
+
   /** Every first read/push in an account generation waits for the same instance check. */
   async prepareRoot(): Promise<void> {
     if (this.prepareLoad === undefined) return
@@ -1442,7 +1455,7 @@ export class ArkmeChatDirectoryStore {
 }
 
 export const arkmeChatDirectory = new ArkmeChatDirectoryStore({
-  prepareLoad: async () => { await reconcileArkmeProviderInstance() },
+  prepareLoad: async () => { await reconcileArkmeProviderInstance({ allowSeeded: true }) },
 })
 
 let lastDirectorySelfPrivacyRevision = typeof arkmeUi.getSelfPrivacyRevision === 'function' ? arkmeUi.getSelfPrivacyRevision() : 0
@@ -1471,6 +1484,8 @@ export interface ArkmeChatTimelineSourceDeltaSnapshot {
   items: import('../types.js').ArkmeTimelineItem[]
   removedItemKeys: string[]
   invalidationRevision: number
+  /** Incremented only on whole-conversation invalidation/reset/overflow (not per-item timeline changes). */
+  fullInvalidationRevision?: number
   windowMutationRevision: number
   latestSequence?: number
 }
@@ -1546,6 +1561,14 @@ export class ArkmeChatTimelineDeltaStore {
     this.listeners.add(listener)
     return () => { this.listeners.delete(listener) }
   }
+  getItemChangeVersion(sourceKey: string, timelineItemKey: string): number {
+    const normalizedSource = sourceKey.trim()
+    const normalizedItem = timelineItemKey.trim()
+    if (normalizedSource === '' || normalizedItem === '') return 0
+    const cursor = this.changeCursorsBySource.get(normalizedSource)?.get(normalizedItem)
+    if (cursor === undefined || cursor.changeKind === 'deleted') return 0
+    return cursor.changeVersion
+  }
   activateAccount(scope: ArkmeClientAccountScope): void {
     const normalized = clientAccountScopeKey(scope)
     if (normalized === this.accountScopeKey) return
@@ -1562,7 +1585,13 @@ export class ArkmeChatTimelineDeltaStore {
     for (const sourceKey of new Set([...this.sourceSnapshots.keys(), ...sourceKeys])) {
       if (!sourceKey) continue
       const previous = this.getSnapshotForSource(sourceKey)
-      this.sourceSnapshots.set(sourceKey, { ...previous, revision: previous.revision + 1, invalidationRevision: previous.invalidationRevision + 1, windowMutationRevision: previous.windowMutationRevision + 1 })
+      this.sourceSnapshots.set(sourceKey, {
+        ...previous,
+        revision: previous.revision + 1,
+        invalidationRevision: previous.invalidationRevision + 1,
+        fullInvalidationRevision: (previous.fullInvalidationRevision ?? 0) + 1,
+        windowMutationRevision: previous.windowMutationRevision + 1,
+      })
     }
     retainNewestMapEntries(this.sourceSnapshots)
     this.snapshot = { ...this.snapshot, revision: this.snapshot.revision + 1 }
@@ -1622,6 +1651,9 @@ export class ArkmeChatTimelineDeltaStore {
           ? {
             revision: previous.revision + 1,
             invalidationRevision: previous.invalidationRevision + 1,
+            ...(reset === 'recheck' || reset === 'restricted'
+              ? { fullInvalidationRevision: (previous.fullInvalidationRevision ?? 0) + 1 }
+              : {}),
             windowMutationRevision: previous.windowMutationRevision + 1,
           }
           : {}),
@@ -1639,8 +1671,14 @@ export class ArkmeChatTimelineDeltaStore {
       if (bytes <= MAX_COMMITTED_SYNC_BYTES) break
       if (!source.syncChangeBytes || !source.syncChanges) continue
       const tombstones = new Map([...source.syncChanges].filter(([, change]) => !change.item))
-      this.sourceSnapshots.set(key, { ...source, syncChanges: tombstones, syncChangeBytes: 0,
-        revision: source.revision + 1, invalidationRevision: source.invalidationRevision + 1, windowMutationRevision: source.windowMutationRevision + 1 })
+      this.sourceSnapshots.set(key, {
+        ...source,
+        syncChanges: tombstones,
+        syncChangeBytes: 0,
+        revision: source.revision + 1,
+        invalidationRevision: source.invalidationRevision + 1,
+        windowMutationRevision: source.windowMutationRevision + 1,
+      })
       bytes -= source.syncChangeBytes
     }
     this.retainChangeCursorsForKnownSources()
@@ -1687,6 +1725,7 @@ export class ArkmeChatTimelineDeltaStore {
         items: [...visibleItems],
         removedItemKeys,
         invalidationRevision: previous?.invalidationRevision ?? 0,
+        ...(previous?.fullInvalidationRevision ? { fullInvalidationRevision: previous.fullInvalidationRevision } : {}),
         windowMutationRevision: previous?.windowMutationRevision ?? 0,
         ...(update.source.latestSequence === undefined ? {} : { latestSequence: update.source.latestSequence }),
       })

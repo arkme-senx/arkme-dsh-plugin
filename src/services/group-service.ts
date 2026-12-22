@@ -623,7 +623,10 @@ export class GroupService {
       { chat_session_uid: source.ownerRef },
       session,
       signal,
-      ...(source.groupDelegation?[{chatAccessRef:source.groupDelegation.accessRef,bypassCache:true,cacheMs:0}] as const:[] as const),
+      {
+        lane: 'interactive-read',
+        ...(source.groupDelegation ? { chatAccessRef: source.groupDelegation.accessRef, bypassCache: true, cacheMs: 0 } : {}),
+      },
     )
     if(source.groupDelegation)await this.source.authorizeGroupDelegation(source,session,signal)
     const chatSession = objectValue(data.session)

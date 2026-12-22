@@ -699,6 +699,33 @@ describe('conversation send directory projection', () => {
     } finally { pending.resolve(); prepare.mockRestore() }
   })
 
+  it.each([target, group])('renders reaction-jump $kind window immediately and elevates only the anchor target to interactive reaction read', async selected => {
+    activeSource = selected
+    arkmeUi.selectSource(selected)
+    const neighbor = { itemUid: 'neighbor-body', messageActionRef: 'neighbor-ref', recordOwnerUserId: 7,
+      sequence: 11, senderName: '同事A', isMe: false, sendAtMillis: 11, textContent: '邻近消息', status: 1 }
+    const anchor = { itemUid: 'reaction-anchor-body', messageActionRef: 'anchor-ref', recordOwnerUserId: 7,
+      sequence: 12, senderName: '同事B', isMe: false, sendAtMillis: 12, textContent: '被表态的原消息', status: 1 }
+    const pending = deferred<void>()
+    const prepare = vi.spyOn(reactionPreview, 'prepare').mockReturnValue(pending.promise)
+    const base = mocks.callArkme.getMockImplementation()!
+    mocks.callArkme.mockImplementation((operation, params, signal) => operation === 'source.timeline-around'
+      ? Promise.resolve({ ...unifiedFixture(selected, [neighbor, anchor]), anchorItemUid: anchor.itemUid,
+        anchorIndex: 1, anchorSequence: 12, olderHasMore: false, newerHasMore: false })
+      : base(operation, params, signal))
+    try {
+      await act(async () => { renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />) })
+      await act(async () => { arkmeUi.showConversationTarget(selected, anchor.itemUid, 12, 7, undefined, true) })
+      // Message must be rendered immediately even while reaction preparation is still pending.
+      expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': anchor.itemUid })).toHaveLength(1)
+      expect(prepare).toHaveBeenCalledTimes(1)
+      const [, preparedTargets, , force, options] = prepare.mock.calls[0]!
+      expect(preparedTargets.map(item => item.itemUid)).toEqual([anchor.itemUid])
+      expect(force).toBe(false)
+      expect(options).toEqual({ interactive: true })
+    } finally { pending.resolve(); prepare.mockRestore() }
+  })
+
   it.each([target, group])('renders $kind text before a pending reaction read and fills reactions later', async selected => {
     vi.useFakeTimers()
     reactionPreview.setScope(undefined)
@@ -6471,6 +6498,109 @@ describe('conversation send directory projection', () => {
     })
     expect(timelineCalls).toBe(3)
     expect(renderer!.root.findByProps({ 'data-arkme-message-content-line': 'record-new' })).toBeDefined()
+  })
+
+  it('ignores a stale microphone authorization failure after closing snapshot A and opening snapshot B', async () => {
+    vi.stubGlobal('HTMLElement', class { focus() {} })
+    vi.stubGlobal('document', {
+      activeElement: null,
+      body: {},
+      visibilityState: 'visible',
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    })
+    const itemA: ArkmeTimelineItem = {
+      itemUid: 'record-mic-a', messageActionRef: 'opaque-mic-a',
+      senderName: '狗才', isMe: true, sendAtMillis: 48, title: '', textContent: '快照A', status: 1,
+    }
+    const itemB: ArkmeTimelineItem = {
+      itemUid: 'record-mic-b', messageActionRef: 'opaque-mic-b',
+      senderName: '狗才', isMe: true, sendAtMillis: 49, title: '', textContent: '快照B', status: 1,
+    }
+    let rejectMic!: (error: unknown) => void
+    const getUserMedia = vi.fn(() => new Promise<MediaStream>((_resolve, reject) => { rejectMic = reject }))
+    const originalMediaDevices = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices')
+    const originalPermissions = Object.getOwnPropertyDescriptor(navigator, 'permissions')
+    Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia } })
+    Object.defineProperty(navigator, 'permissions', { configurable: true, value: { query: vi.fn(async () => ({ state: 'prompt' as PermissionState })) } })
+    const openSettings = vi.spyOn(arkmeUi, 'openDshSettings').mockImplementation(() => {})
+    const baseImplementation = mocks.callArkme.getMockImplementation()!
+    mocks.callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>, signal?: AbortSignal) => {
+      if (operation === 'provider.capabilities') return {
+        contractVersion: 1, provider: '@senguoyun/dsh-arkme', sdk: '@senguoyun/dsh-arkme/sdk',
+        environment: 'test', features: { backgroundSound: true }, limits: {},
+      }
+      if (operation === 'settings.background-sound.get') return {
+        userId: 42, found: true, enabled: true, eligible: true, memberType: 2,
+        eligibilityReason: 'eligible',
+      }
+      if (operation === 'source.timeline') return { source: target, items: [itemA, itemB], hasMore: false }
+      if (operation === 'source.message-snapshot.detail') return {
+        itemUid: params?.actionRef === 'opaque-mic-b' ? 'record-mic-b' : 'record-mic-a',
+        textContent: params?.actionRef === 'opaque-mic-b' ? '快照B' : '快照A',
+        backgroundSound: 'not-recorded',
+        syncState: 'synced',
+      }
+      return await baseImplementation(operation, params, signal)
+    })
+    try {
+      await act(async () => {
+        renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+          createNodeMock: element => element.props.className === 'arkme-conversation-panel'
+            ? { getBoundingClientRect: () => ({ left: 0, top: 0, width: 960, height: 720 }) }
+            : null,
+        })
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      const openSnapshotFor = async (uid: string) => {
+        const line = renderer!.root.findByProps({ 'data-arkme-message-content-line': uid })
+        await act(async () => {
+          line.findByProps({ 'aria-label': '打开快记详情' }).props.onContextMenu({
+            preventDefault: vi.fn(), stopPropagation: vi.fn(), clientX: 120, clientY: 180,
+          })
+          await Promise.resolve()
+        })
+        const menu = renderer!.root.findByProps({ 'aria-label': '消息操作' })
+        const detailButton = menu.findAllByProps({ role: 'menuitem' }).find(button => button.findAllByType('span')
+          .some(span => span.children.includes('详情')))!
+        await act(async () => {
+          detailButton.props.onClick()
+          await Promise.resolve()
+          await Promise.resolve()
+        })
+      }
+      await openSnapshotFor('record-mic-a')
+      const authButton = renderer!.root.findAll(node => node.type === 'button'
+        && node.children.includes('去授权›'))[0]!
+      expect(authButton).toBeDefined()
+      await act(async () => { authButton.props.onClick() })
+      expect(getUserMedia).toHaveBeenCalledTimes(1)
+
+      // Close snapshot A and open snapshot B while A's microphone request is still pending.
+      await act(async () => {
+        renderer!.root.findByProps({ 'aria-label': '关闭快记详情' }).props.onClick()
+        await Promise.resolve()
+      })
+      await openSnapshotFor('record-mic-b')
+      expect(renderer!.root.findByProps({ 'aria-label': '快记详情' })).toBeDefined()
+
+      // Reject A's microphone request with a transient error mapped back to 'prompt'.
+      await act(async () => {
+        rejectMic(Object.assign(new Error('busy'), { name: 'NotReadableError' }))
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      expect(openSettings).not.toHaveBeenCalled()
+      const dialog = renderer!.root.findByProps({ 'aria-label': '快记详情' })
+      expect(dialog.findAll(node => node.children.includes('快照B')).length).toBeGreaterThan(0)
+    } finally {
+      openSettings.mockRestore()
+      if (originalMediaDevices) Object.defineProperty(navigator, 'mediaDevices', originalMediaDevices)
+      else delete (navigator as unknown as Record<string, unknown>).mediaDevices
+      if (originalPermissions) Object.defineProperty(navigator, 'permissions', originalPermissions)
+      else delete (navigator as unknown as Record<string, unknown>).permissions
+    }
   })
 
   it('replaces the native editor when the selected draft identity changes', async () => {

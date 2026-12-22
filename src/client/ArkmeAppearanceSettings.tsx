@@ -316,7 +316,7 @@ export function ArkmeAppearanceSettings({
     : (chatTargets[0]?.chatUid ?? '')
 
   const [previewMode, setPreviewMode] = useState<'light' | 'dark'>(() =>
-    typeof document !== 'undefined' && document.body?.getAttribute('data-ds-dark-theme') === 'dark' ? 'dark' : 'light',
+    typeof document !== 'undefined' && document.body?.hasAttribute('data-ds-dark-theme') ? 'dark' : 'light',
   )
   const [draftTheme, setDraftTheme] = useState<AppearanceTheme>(() => storeSnap.pendingCustomizeTheme ?? storeSnap.theme)
   const [draftLayout, setDraftLayout] = useState<MessageCardLayout>(() => storeSnap.cardLayout)

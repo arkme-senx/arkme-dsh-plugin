@@ -104,7 +104,7 @@ export interface ArkmeUiState {
   recordRevision: number
   topicDirectoryRevision: number
   mode: 'login' | 'source' | 'bot' | 'calls' | 'recordings' | 'recording-favorites' | 'arrangements' | 'recognized-speakers' | 'world' | 'search' | 'extensions' | 'notifications' | 'voiceprint' | 'contact-add' | 'arko' | 'arko-home'
-    | 'harness' | 'codex' | 'team' | 'explore' | 'statistics' | 'wechat-import'
+    | 'harness' | 'codex' | 'dingtalk-archive' | 'team' | 'explore' | 'statistics' | 'wechat-import'
   statisticsMonth?: string
   calendarInitialDate?: string
   exploreModule?: ExploreModule
@@ -209,6 +209,7 @@ type ArkmeConversationDestination =
   | { kind: 'team'; intent: TeamMessageIntent }
   | { kind: 'harness' }
   | { kind: 'codex' }
+  | { kind: 'dingtalk-archive' }
   | { kind: 'notifications' }
   | { kind: 'arko-home' }
   | { kind: 'arko'; threadSessionId?: number; threadTitle?: string }
@@ -217,11 +218,11 @@ type ArkmeConversationDestination =
   | { kind: 'bot'; bot: ArkmeBotSummary }
 
 const CONVERSATION_TAB_MODES = new Set<ArkmeUiState['mode']>([
-  'arko-home', 'arko', 'harness', 'source', 'bot', 'team', 'notifications', 'codex', 'wechat-import',
+  'arko-home', 'arko', 'harness', 'source', 'bot', 'team', 'notifications', 'codex', 'dingtalk-archive', 'wechat-import',
 ])
 
 const ESCAPABLE_TO_ARKO_HOME_MODES = new Set<ArkmeUiState['mode']>([
-  'source', 'bot', 'team', 'notifications', 'codex', 'harness', 'arko', 'wechat-import',
+  'source', 'bot', 'team', 'notifications', 'codex', 'dingtalk-archive', 'harness', 'arko', 'wechat-import',
 ])
 
 function sameWorldTarget(left: ArkmeWorldViewTarget | undefined, right: ArkmeWorldViewTarget | undefined): boolean {
@@ -347,7 +348,7 @@ export class ArkmeUiController {
       const { calendarOpen: _activeCalendar, productMode: _activeProductMode, webLoginDialogOpen: _dialogFromCalendar, ...stateWithoutCalendar } = this.state
       const state = resetSelection ? stateWithoutSelection : stateWithoutCalendar
       const startsClientConversation = state.mode === 'login'
-      const resetToArkoHome = startsClientConversation || (resetSelection && (state.mode === 'team' || state.mode === 'bot' || state.mode === 'wechat-import'))
+      const resetToArkoHome = startsClientConversation || (resetSelection && (state.mode === 'team' || state.mode === 'bot' || state.mode === 'dingtalk-archive' || state.mode === 'wechat-import'))
       if (startsClientConversation) this.lastConversationDestination = { kind: 'arko-home' }
       this.publish({
         ...state,
@@ -1020,6 +1021,13 @@ export class ArkmeUiController {
     this.publish({ ...withoutTarget, mode: 'codex', ...(nextTarget ? { codexTarget: nextTarget } : {}) })
   }
 
+  showDingTalkArchive(): void {
+    this.leaveContacts()
+    this.lastConversationDestination = { kind: 'dingtalk-archive' }
+    const { selectedSource: _source, selectedBot: _bot, calendarOpen: _calendar, productMode: _product, ...rest } = this.state
+    this.publish({ ...rest, mode: 'dingtalk-archive' })
+  }
+
   openExtensionShare(shareRef: string, action?: ArkmeExtensionShareAction): void {
     this.leaveContacts()
     const { selectedSource: _selectedSource, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, ...rest } = this.state
@@ -1247,4 +1255,4 @@ export class ArkmeUiController {
 }
 
 export const arkmeUi = new ArkmeUiController()
-export type ArkmeSettingsSection = 'arkme-account' | 'arkme-appearance' | 'arkme-models' | 'arkme-usage' | 'arkme-data'
+export type ArkmeSettingsSection = 'arkme-account' | 'arkme-appearance' | 'arkme-models' | 'arkme-usage' | 'arkme-data' | 'general'

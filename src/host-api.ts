@@ -595,6 +595,22 @@ function stringListParam(params: Record<string, unknown>, key: string): string[]
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []
 }
 
+function worldRecordPreviewRefsParam(params: Record<string, unknown>): string[] {
+  const raw = params.recordRefs
+  if (!Array.isArray(raw)) {
+    throw new ArkmePluginError('world-preview-invalid', '批量预览参数无效', false, 400)
+  }
+  if (raw.length > 12) {
+    throw new ArkmePluginError('world-preview-invalid', '批量预览数量过多', false, 400)
+  }
+  for (const item of raw) {
+    if (typeof item !== 'string') {
+      throw new ArkmePluginError('world-preview-invalid', '批量预览参数无效', false, 400)
+    }
+  }
+  return raw as string[]
+}
+
 function messageActionRefsParam(params: Record<string, unknown>): string[] {
   const values = stringListParam(params, 'actionRefs')
   if (values.some(value => value.length > MAX_MESSAGE_ACTION_REF_CHARS)) {
@@ -872,6 +888,7 @@ function richSendParam(params: Record<string, unknown>): ArkmeRichSendInput {
   const backgroundSound = richBackgroundSoundParam(params)
   return {
     ...(params.representation===undefined?{}:{representation:readTeamRepresentationSelection(params.representation)!}),
+    ...(booleanParam(params, 'speakAsPersonal') ? { speakAsPersonal: true } : {}),
     ...(params.sendAtMillis===undefined?{}:{sendAtMillis:numberParam(params,'sendAtMillis',0)}),
     title: stringParam(params, 'title'),
     textContent: stringParam(params, 'textContent'),
@@ -3026,14 +3043,35 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     case 'user.arkme-id.check': return await service.checkArkmeIdAvailability(stringParam(params, 'arkmeId'))
     case 'user.arkme-id.set': return await service.setArkmeIdOnce(stringParam(params, 'arkmeId'))
     case 'image.read': {
+      const thumbnail = params.thumbnail === true
       const image = params.cacheOnly === true
-        ? await service.readImage(stringParam(params, 'imageRef'), { cacheOnly: true, ...(requestSignal ? { signal: requestSignal } : {}) })
-        : await service.readImage(stringParam(params, 'imageRef'), { ...(params.refresh === true ? { refresh: true } : {}), ...(requestSignal ? { signal: requestSignal } : {}) })
+        ? await service.readImage(stringParam(params, 'imageRef'), { cacheOnly: true, ...(thumbnail ? { thumbnail: true } : {}), ...(requestSignal ? { signal: requestSignal } : {}) })
+        : await service.readImage(stringParam(params, 'imageRef'), { ...(params.refresh === true ? { refresh: true } : {}), ...(thumbnail ? { thumbnail: true } : {}), ...(requestSignal ? { signal: requestSignal } : {}) })
       return {
         mediaType: image.mediaType,
         bytes: image.bytes,
         dataBase64: Buffer.from(image.data).toString('base64'),
       }
+    }
+    case 'image.cache.batch': {
+      if (!Array.isArray(params.imageRefs)) {
+        throw new ArkmePluginError('image-batch-invalid', '批量读取本地头像参数无效', false, 400)
+      }
+      const imageRefs = params.imageRefs.map(item => typeof item === 'string' ? item : '')
+      const thumbnail = params.thumbnail === true
+      const rawMaxBytes = typeof params.maxBytes === 'number' && Number.isFinite(params.maxBytes) && params.maxBytes > 0
+        ? Math.trunc(params.maxBytes)
+        : undefined
+      const images = await service.readCachedImages(imageRefs, {
+        ...(thumbnail ? { thumbnail: true } : {}),
+        ...(rawMaxBytes === undefined ? {} : { maxBytes: rawMaxBytes }),
+        ...(requestSignal ? { signal: requestSignal } : {}),
+      })
+      return images.map(image => image === null ? null : {
+        mediaType: image.mediaType,
+        bytes: image.bytes,
+        dataBase64: Buffer.from(image.data).toString('base64'),
+      })
     }
     case 'arrangements.occurrences.events':
     case 'arrangements.occurrences.reviews.summary':
@@ -3165,6 +3203,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     case 'world.subscriptions': return await service.worldSubscriptions(params as unknown as import('./world-subscription-contract.js').WorldSubscriptionRequest, requestSignal)
     case 'world.publications': return await service.worldPublications(params as unknown as import('./world-publication-contract.js').WorldPublicationRequest, requestSignal)
     case 'world.record.read': return await service.readWorldRecord(stringParam(params, 'recordRef'), requestSignal)
+    case 'world.record.previews': return await service.readWorldRecordPreviews(worldRecordPreviewRefsParam(params), requestSignal)
     case 'world.share': return await service.shareWorldRecord(stringParam(params, 'recordRef'), numberParam(params, 'expectedUserId', 0), requestSignal)
     case 'world.external-index-setting.get': {
       const expectedUserId = numberParam(params, 'expectedUserId', 0)
@@ -3442,6 +3481,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         beforeLimit: numberParam(params, 'beforeLimit', 20),
         afterLimit: numberParam(params, 'afterLimit', 20),
         ...(params?.deferBotProfiles === true ? { deferBotProfiles: true } : {}),
+        ...(params?.firstPaint === true ? { firstPaint: true } : {}),
         ...(requestSignal === undefined ? {} : { signal: requestSignal }),
       },
     )
@@ -3706,6 +3746,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       messageActionRefsParam(params),
       {
         ...(params.representation===undefined?{}:{representation:readTeamRepresentationSelection(params.representation)!}),
+        ...(booleanParam(params, 'speakAsPersonal') ? { speakAsPersonal: true } : {}),
         ...(stringParam(params, 'targetSourceRef') === '' ? {} : { targetSourceRef: stringParam(params, 'targetSourceRef') }),
         ...(params.targetConversationRef === undefined ? {} : { targetConversationRef: params.targetConversationRef as string }),
         ...(stringParam(params, 'recordUid') === '' ? {} : { recordUid: stringParam(params, 'recordUid') }),
@@ -3779,6 +3820,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         stringParam(params, 'textContent'),
         {
           ...(params.representation===undefined?{}:{representation:readTeamRepresentationSelection(params.representation)!}),
+          ...(booleanParam(params, 'speakAsPersonal') ? { speakAsPersonal: true } : {}),
           ...(params.sendAtMillis===undefined?{}:{sendAtMillis:numberParam(params,'sendAtMillis',0)}),
           ...(stringParam(params, 'recordUid') === '' ? {} : { recordUid: stringParam(params, 'recordUid') }),
           ...(stringParam(params, 'relationUid') === '' ? {} : { relationUid: stringParam(params, 'relationUid') }),
@@ -4089,6 +4131,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       stringParam(params, 'fileAssetUid'),
       {
         ...(params.representation===undefined?{}:{representation:readTeamRepresentationSelection(params.representation)!}),
+        ...(booleanParam(params, 'speakAsPersonal') ? { speakAsPersonal: true } : {}),
         ...(params.sendAtMillis===undefined?{}:{sendAtMillis:numberParam(params,'sendAtMillis',0)}),
         ...(stringParam(params, 'recordUid') === '' ? {} : { recordUid: stringParam(params, 'recordUid') }),
         ...(stringParam(params, 'relationUid') === '' ? {} : { relationUid: stringParam(params, 'relationUid') }),
@@ -4187,6 +4230,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
           }
           : {}),
         ...(params.representation === undefined ? {} : { representation: readTeamRepresentationSelection(params.representation)! }),
+        ...(booleanParam(params, 'speakAsPersonal') ? { speakAsPersonal: true } : {}),
         ...(params.sendAtMillis === undefined ? {} : { sendAtMillis: numberParam(params, 'sendAtMillis', 0) }),
         ...(stringParam(params, 'recordUid') === '' ? {} : { recordUid: stringParam(params, 'recordUid') }),
         ...(stringParam(params, 'relationUid') === '' ? {} : { relationUid: stringParam(params, 'relationUid') }),
@@ -4195,6 +4239,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     case 'source.long-article.own': return await service.ownLongArticle(stringParam(params, 'itemUid'), numberParam(params, 'expectedUserId', 0), requestSignal)
     case 'source.long-article.publish': return await service.publishLongArticle(stringParam(params, 'sourceRef'), {
       ...(params.representation===undefined?{}:{representation:readTeamRepresentationSelection(params.representation)!}),
+      ...(booleanParam(params, 'speakAsPersonal') ? { speakAsPersonal: true } : {}),
       ...(params.sendAtMillis===undefined?{}:{sendAtMillis:numberParam(params,'sendAtMillis',0)}),
       ...(params.expectedUserId === undefined ? {} : { expectedUserId: numberParam(params, 'expectedUserId', 0) }),
       title: stringParam(params, 'title'), textContent: stringParam(params, 'textContent'),
@@ -4358,6 +4403,50 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       ...(stringParam(params, 'cursor').trim() === '' ? {} : { cursor: stringParam(params, 'cursor').trim() }),
       includeRecentContacts: params.includeRecentContacts !== false,
     })
+    case 'dingtalk.archive.summary': return await service.dingTalkArchiveSummary(requestSignal)
+    case 'dingtalk.archive.chats': {
+      const kindRaw = stringParam(params, 'kind').trim()
+      const kind = kindRaw === 'direct' || kindRaw === 'group' || kindRaw === 'unknown' ? kindRaw : undefined
+      const q = stringParam(params, 'q').trim()
+      const cursor = stringParam(params, 'cursor').trim()
+      return await service.dingTalkArchiveChats({
+        ...(kind ? { kind } : {}),
+        ...(q ? { q } : {}),
+        ...(cursor ? { cursor } : {}),
+        includeUploading: params.includeUploading !== false,
+      }, requestSignal)
+    }
+    case 'dingtalk.archive.messages': {
+      const scope = stringParam(params, 'scope').trim()
+      const cid = stringParam(params, 'cid').trim()
+      const q = stringParam(params, 'q').trim()
+      const sender = stringParam(params, 'sender').trim()
+      const cursor = stringParam(params, 'cursor').trim()
+      const from = typeof params.from === 'number' && Number.isSafeInteger(params.from) && params.from > 0 ? params.from : undefined
+      const to = typeof params.to === 'number' && Number.isSafeInteger(params.to) && params.to > 0 ? params.to : undefined
+      return await service.dingTalkArchiveMessages({
+        ...(scope ? { scope } : {}),
+        ...(cid ? { cid } : {}),
+        ...(q ? { q } : {}),
+        ...(sender ? { sender } : {}),
+        ...(from !== undefined ? { from } : {}),
+        ...(to !== undefined ? { to } : {}),
+        hideNotifications: params.hideNotifications === true,
+        includeUploading: params.includeUploading !== false,
+        ...(cursor ? { cursor } : {}),
+      }, requestSignal)
+    }
+    case 'dingtalk.archive.context': return await service.dingTalkArchiveContext({
+      scope: stringParam(params, 'scope').trim(),
+      cid: stringParam(params, 'cid').trim(),
+      around: stringParam(params, 'around').trim(),
+      includeUploading: params.includeUploading !== false,
+    }, requestSignal)
+    case 'dingtalk.archive.download-chunk': return await service.dingTalkArchiveDownloadChunk(
+      stringParam(params, 'sha256').trim(),
+      typeof params.offset === 'number' && Number.isSafeInteger(params.offset) ? params.offset : -1,
+      requestSignal,
+    )
     case 'calls.history.detail': return await service.callDetail(
       requiredCallParam(params, 'callRef', 'call-ref-invalid', 4096),
     )

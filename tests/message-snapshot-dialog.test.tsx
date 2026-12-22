@@ -1,6 +1,8 @@
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
+import TestRenderer, { act } from 'react-test-renderer'
+import { describe, expect, it, vi } from 'vitest'
 import { ArkmeMessageSnapshotDialogContent, arkmeCanOpenMessageSnapshot, arkmeMessageSnapshotWaveformHeights } from '../src/client/ArkmeMessageSnapshotDialog.js'
+import { ArkmeVoiceContent } from '../src/client/ArkmeVoiceContent.js'
 import type { ArkmeTimelineItem } from '../src/types.js'
 
 const item: ArkmeTimelineItem = {
@@ -33,6 +35,28 @@ describe('message snapshot dialog', () => {
     expect(markup).toContain('role="alert"')
     expect(markup).not.toContain('aria-label="快记统计"')
     expect(markup).not.toContain('aria-label="记忆快照"')
+  })
+
+  it('redacts cached message preview text, title, location, and player during revoked error and redacted retry loading without item', () => {
+    const errorMarkup = renderToStaticMarkup(<ArkmeMessageSnapshotDialogContent
+      loadError="隐私锁快记不能在 Arkme 插件中查看"
+      onRetry={() => {}}
+    />)
+
+    expect(errorMarkup).toContain('快记详情未加载成功：隐私锁快记不能在 Arkme 插件中查看')
+    expect(errorMarkup).toContain('role="alert"')
+    expect(errorMarkup).toContain('重试')
+    expect(errorMarkup).not.toContain('这是一条快记')
+    expect(errorMarkup).not.toContain('aria-label="快记统计"')
+    expect(errorMarkup).not.toContain('aria-label="记忆快照"')
+    expect(errorMarkup).not.toContain('data-arkme-snapshot-waveform')
+    expect(errorMarkup).not.toContain('<audio')
+
+    const retryLoadingMarkup = renderToStaticMarkup(<ArkmeMessageSnapshotDialogContent loading />)
+    expect(retryLoadingMarkup).toContain('正在读取快记')
+    expect(retryLoadingMarkup).not.toContain('这是一条快记')
+    expect(retryLoadingMarkup).not.toContain('aria-label="快记统计"')
+    expect(retryLoadingMarkup).not.toContain('<audio')
   })
 
   it('only exposes the detail action when a current message carries a signed reference', () => {
@@ -75,6 +99,146 @@ describe('message snapshot dialog', () => {
     expect(enabled).toContain('未录制背景音')
     expect(disabled).toContain('未开启背景音')
     expect(disabled).toContain('去开启')
+
+    const uploading = renderToStaticMarkup(<ArkmeMessageSnapshotDialogContent item={item} onEnableBackgroundSound={() => {}} detail={{
+      itemUid: item.itemUid, textContent: item.textContent, backgroundSound: 'uploading',
+    }} />)
+    expect(uploading).toContain('背景音上传中...')
+    expect(uploading).toContain('data-arkme-snapshot-bg-status="uploading"')
+    expect(uploading).toContain('title="背景音上传中..."')
+    expect(uploading).not.toContain('去开启')
+
+    const failedDefault = renderToStaticMarkup(<ArkmeMessageSnapshotDialogContent item={item} detail={{
+      itemUid: item.itemUid, textContent: item.textContent, backgroundSound: 'failed', backgroundSoundFailureCode: 'upload_expired',
+    }} />)
+    expect(failedDefault).toContain('背景音上传失败')
+    expect(failedDefault).toContain('data-arkme-snapshot-bg-status="failed"')
+    expect(failedDefault).toContain('title="背景音上传失败"')
+    expect(failedDefault).not.toContain('去开启')
+
+    const failedMissing = renderToStaticMarkup(<ArkmeMessageSnapshotDialogContent item={item} detail={{
+      itemUid: item.itemUid, textContent: item.textContent, backgroundSound: 'failed', backgroundSoundFailureCode: 'source_missing',
+    }} />)
+    expect(failedMissing).toContain('背景音上传失败（原文件缺失）')
+
+    const failedCancelled = renderToStaticMarkup(<ArkmeMessageSnapshotDialogContent item={item} detail={{
+      itemUid: item.itemUid, textContent: item.textContent, backgroundSound: 'failed', backgroundSoundFailureCode: 'upload_cancelled',
+    }} />)
+    expect(failedCancelled).toContain('背景音上传已取消')
+  })
+
+  it('distinguishes microphone authorization states when background sound is enabled and routes actions cleanly', () => {
+    const onEnable = vi.fn()
+    const onAuthorize = vi.fn()
+    let renderer!: TestRenderer.ReactTestRenderer
+
+    act(() => {
+      renderer = TestRenderer.create(<ArkmeMessageSnapshotDialogContent
+        item={item}
+        backgroundSoundEnabled
+        backgroundSoundMicrophonePermission="prompt"
+        onEnableBackgroundSound={onEnable}
+        onAuthorizeBackgroundSound={onAuthorize}
+        detail={{ itemUid: item.itemUid, textContent: item.textContent, backgroundSound: 'not-recorded' }}
+      />)
+    })
+    const promptButtons = renderer.root.findAllByType('button')
+    expect(promptButtons.map(node => node.children.join(''))).toEqual(['去授权›'])
+    expect(renderToStaticMarkup(<ArkmeMessageSnapshotDialogContent
+      item={item}
+      backgroundSoundEnabled
+      backgroundSoundMicrophonePermission="prompt"
+      onEnableBackgroundSound={onEnable}
+      onAuthorizeBackgroundSound={onAuthorize}
+      detail={{ itemUid: item.itemUid, textContent: item.textContent, backgroundSound: 'not-recorded' }}
+    />)).toContain('未授权麦克风')
+    act(() => { promptButtons[0]!.props.onClick() })
+    expect(onAuthorize).toHaveBeenCalledTimes(1)
+    expect(onEnable).not.toHaveBeenCalled()
+
+    // Falls back to settings callback when onAuthorizeBackgroundSound is omitted.
+    act(() => {
+      renderer.update(<ArkmeMessageSnapshotDialogContent
+        item={item}
+        backgroundSoundEnabled
+        backgroundSoundMicrophonePermission="prompt"
+        onEnableBackgroundSound={onEnable}
+        detail={{ itemUid: item.itemUid, textContent: item.textContent, backgroundSound: 'not-recorded' }}
+      />)
+    })
+    act(() => { renderer.root.findAllByType('button')[0]!.props.onClick() })
+    expect(onEnable).toHaveBeenCalledTimes(1)
+
+    // Denied permission points user to settings instead of pretending background sound is off.
+    act(() => {
+      renderer.update(<ArkmeMessageSnapshotDialogContent
+        item={item}
+        backgroundSoundEnabled
+        backgroundSoundMicrophonePermission="denied"
+        onEnableBackgroundSound={onEnable}
+        onAuthorizeBackgroundSound={onAuthorize}
+        detail={{ itemUid: item.itemUid, textContent: item.textContent, backgroundSound: 'not-recorded' }}
+      />)
+    })
+    const deniedButtons = renderer.root.findAllByType('button')
+    expect(deniedButtons.map(node => node.children.join(''))).toEqual(['去设置›'])
+    act(() => { deniedButtons[0]!.props.onClick() })
+    expect(onEnable).toHaveBeenCalledTimes(2)
+    expect(onAuthorize).toHaveBeenCalledTimes(1)
+    act(() => { renderer.unmount() })
+
+    const deniedMarkup = renderToStaticMarkup(<ArkmeMessageSnapshotDialogContent
+      item={item}
+      backgroundSoundEnabled
+      backgroundSoundMicrophonePermission="denied"
+      onEnableBackgroundSound={onEnable}
+      detail={{ itemUid: item.itemUid, textContent: item.textContent, backgroundSound: 'not-recorded' }}
+    />)
+    expect(deniedMarkup).toContain('麦克风权限已拒绝')
+    expect(deniedMarkup).toContain('去设置›')
+    expect(deniedMarkup).not.toContain('未开启背景音')
+
+    const unavailableMarkup = renderToStaticMarkup(<ArkmeMessageSnapshotDialogContent
+      item={item}
+      backgroundSoundEnabled
+      backgroundSoundMicrophonePermission="unavailable"
+      onEnableBackgroundSound={onEnable}
+      detail={{ itemUid: item.itemUid, textContent: item.textContent, backgroundSound: 'not-recorded' }}
+    />)
+    expect(unavailableMarkup).toContain('当前环境不支持麦克风录音')
+    expect(unavailableMarkup).not.toContain('去开启')
+    expect(unavailableMarkup).not.toContain('去授权')
+    expect(unavailableMarkup).not.toContain('去设置')
+
+    // Mobile-recorded progressive states still take priority over local microphone permission state.
+    const uploadingWhileUnauth = renderToStaticMarkup(<ArkmeMessageSnapshotDialogContent
+      item={item}
+      backgroundSoundEnabled
+      backgroundSoundMicrophonePermission="prompt"
+      onEnableBackgroundSound={onEnable}
+      onAuthorizeBackgroundSound={onAuthorize}
+      detail={{ itemUid: item.itemUid, textContent: item.textContent, backgroundSound: 'uploading' }}
+    />)
+    expect(uploadingWhileUnauth).toContain('背景音上传中...')
+    expect(uploadingWhileUnauth).not.toContain('未授权麦克风')
+    expect(uploadingWhileUnauth).not.toContain('去授权')
+
+    // Available-but-unplayable media exposes an inline retry action when onRetry is provided.
+    const onRetry = vi.fn()
+    let retryRenderer!: TestRenderer.ReactTestRenderer
+    act(() => {
+      retryRenderer = TestRenderer.create(<ArkmeMessageSnapshotDialogContent
+        item={item}
+        backgroundSoundEnabled
+        onRetry={onRetry}
+        detail={{ itemUid: item.itemUid, textContent: item.textContent, backgroundSound: 'available', backgroundSoundUnresolved: true }}
+      />)
+    })
+    const retryButtons = retryRenderer.root.findAllByType('button')
+    expect(retryButtons.map(node => node.children.join(''))).toEqual(['重试'])
+    act(() => { retryButtons[0]!.props.onClick() })
+    expect(onRetry).toHaveBeenCalledTimes(1)
+    act(() => { retryRenderer.unmount() })
   })
 
   it('renders a playable background waveform with no more than 30 bars', () => {
@@ -93,6 +257,41 @@ describe('message snapshot dialog', () => {
     expect(markup.match(/data-arkme-snapshot-waveform-bar="true"/g)).toHaveLength(30)
     expect(markup).toContain('/arkme-self/api/media?ref=opaque%20segment%2F1')
     expect(arkmeMessageSnapshotWaveformHeights(amplitudes)).toHaveLength(30)
+  })
+
+  it('preserves the mounted ArkmeVoiceContent audio instance when progressive background segments append to the playlist', () => {
+    let renderer!: TestRenderer.ReactTestRenderer
+    act(() => {
+      renderer = TestRenderer.create(<ArkmeVoiceContent
+        sourceKey="snapshot-background:rec-multi"
+        playlist={['/arkme-self/api/media?ref=seg-1']}
+        durationSeconds={4}
+        contentLabel="背景音"
+      />)
+    })
+    const initialAudio = renderer.root.findByType('audio')
+    act(() => {
+      renderer.update(<ArkmeVoiceContent
+        sourceKey="snapshot-background:rec-multi"
+        playlist={['/arkme-self/api/media?ref=seg-1', '/arkme-self/api/media?ref=seg-2']}
+        durationSeconds={9}
+        contentLabel="背景音"
+      />)
+    })
+    // Prefix extension MUST keep the exact same mounted audio fiber instead of interrupting playback.
+    expect(renderer.root.findByType('audio')).toBe(initialAudio)
+
+    // Replacing segment 0 MUST remount cleanly.
+    act(() => {
+      renderer.update(<ArkmeVoiceContent
+        sourceKey="snapshot-background:rec-multi"
+        playlist={['/arkme-self/api/media?ref=seg-other']}
+        durationSeconds={5}
+        contentLabel="背景音"
+      />)
+    })
+    expect(renderer.root.findByType('audio')).not.toBe(initialAudio)
+    act(() => { renderer.unmount() })
   })
 
   it('does not offer microphone enablement to free or unresolved memberships', () => {

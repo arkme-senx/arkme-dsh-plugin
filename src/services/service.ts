@@ -775,6 +775,7 @@ export class ServiceRuntime {
       '/api/v1/topics/display/list', '/api/v1/topics/hierarchy/relations/list',
       '/api/v1/records/uncategorized/query', '/api/v1/records/uncategorized/summary',
     ].includes(path)) return true
+    if (baseUrl === this.config.worldBaseUrl && path === '/api/public/v1/world/previews') return true
     return baseUrl === this.config.botBaseUrl && path === '/api/v1/bot/group/list'
   }
 

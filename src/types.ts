@@ -6,6 +6,20 @@ import type { RecordOwnerId } from './record-owner-id.js'
 import type { ArkmeRecordingOriginKind } from './recording-origin-shared.js'
 export type { ArkmeLinkMetadata } from './link-metadata.js'
 export type {
+  ArkmeDingTalkArchiveAttachment,
+  ArkmeDingTalkArchiveBatch,
+  ArkmeDingTalkArchiveChat,
+  ArkmeDingTalkArchiveChatsParams,
+  ArkmeDingTalkArchiveContextParams,
+  ArkmeDingTalkArchiveDownloadChunkResult,
+  ArkmeDingTalkArchiveMessage,
+  ArkmeDingTalkArchiveMessagesParams,
+  ArkmeDingTalkArchivePage,
+  ArkmeDingTalkArchiveState,
+  ArkmeDingTalkArchiveSummary,
+  ArkmeDingTalkChatKind,
+} from './dingtalk-archive-contract.js'
+export type {
   ArkmeDocsLinkPreview,
   ArkmeDocsLinkTarget,
   ArkmeDocsNotification,
@@ -856,6 +870,32 @@ export interface ArkmeWorldExtensionPublication {
   publishedAtMillis: number
 }
 
+export interface ArkmeWorldVideoPreview {
+  previewRef?: string
+  durationSeconds: number
+}
+
+export interface ArkmeWorldMusicPublication {
+  title: string
+  description: string
+  lyricPreview: string
+  coverRef?: string
+  durationSeconds?: number
+}
+
+export interface ArkmeWorldThemePublication {
+  name: string
+  shareUrl?: string
+}
+
+export interface ArkmeWorldVideoPublication {
+  title: string
+  description: string
+  coverRef?: string
+  durationSeconds?: number
+  aigcLabeled?: boolean
+}
+
 export interface ArkmeWorldFeedItem {
   teamAuthor?: { jotmoId: string; name: string }
   publisher?: { name: string; avatarRef?: string }
@@ -884,12 +924,17 @@ export interface ArkmeWorldFeedItem {
   imageRefs: string[]
   imageCount: number
   videoCount: number
+  videoPreviews?: ArkmeWorldVideoPreview[]
   voiceCount: number
+  voiceDurations?: number[]
   extendCount: number
-  recordType?: 'extension_publication' | 'sound_excerpt'
+  recordType?: 'extension_publication' | 'sound_excerpt' | 'music_publication' | 'theme_publication' | 'video_publication'
   soundExcerpt?: import('./world-sound-contract.js').WorldSoundExcerpt
   soundStatus?: 'pending'|'published'|'rejected'|'withdrawn'
   extensionPublication?: ArkmeWorldExtensionPublication
+  musicPublication?: ArkmeWorldMusicPublication
+  themePublication?: ArkmeWorldThemePublication
+  videoPublication?: ArkmeWorldVideoPublication
 }
 
 export type ArkmeWorldExternalIndexPolicy = 'inherit' | 'allow' | 'deny'
@@ -1802,6 +1847,7 @@ recordingAnalysisV1?: true
     /** Employee-only, source-bound private-chat user ban inspection and mutation are available. */
     userBanManagement?: true
     imageCacheRead?: true
+    imageCacheBatch?: true
     selfRoles?: true
     directMessageAdmission?: true
     publicSocialV1?: true
@@ -1869,6 +1915,7 @@ recordingAnalysisV1?: true
     /** Optional additive capability so older Providers remain detectable by consumer plugins. */
     worldFeed?: true
     worldRecordRead?: true
+    worldRecordPreviews?: true
     /** Optional additive capability for reading and writing World comments and replies. */
     worldInteractions?: true
     /** Optional additive capability for publishing text and file-asset World records. */
@@ -2176,6 +2223,9 @@ export interface ArkmeConversationDirectoryVisibility {
 }
 
 /** Account-scoped directory progress. Cache availability never proves remote completeness. */
+export type ArkmeDirectoryDegradedStage = 'source-visibility' | 'bot-visibility' | 'absent-verification'
+export type ArkmeDirectorySyncFailureScope = 'core' | 'secondary'
+
 export interface ArkmeDirectoryProjection {
   removedSourceKeys?: string[]
   removedBotRefs?: string[]
@@ -2191,6 +2241,12 @@ export interface ArkmeDirectoryProjection {
   visibility: ArkmeConversationDirectoryVisibilityItem[]
   bots: ArkmeBotSummary[]
   error?: string
+  /** Optional scope distinguishing core directory fetch failure from secondary background reconciliation. */
+  failureScope?: ArkmeDirectorySyncFailureScope
+  /** Optional stages currently degraded and awaiting targeted background recovery. */
+  degradedStages?: ArkmeDirectoryDegradedStage[]
+  /** Timestamp of the latest successful core directory baseline scan (ms). */
+  lastCoreSyncAtMillis?: number
 }
 
 export interface ArkmeSourceList {
@@ -2329,7 +2385,10 @@ export interface ArkmeMessageSnapshotDetail {
   viewTimes?: number
   shareTimes?: number
   captureContext?: ArkmeRecordCaptureContext
-  backgroundSound: 'available' | 'not-recorded' | 'disabled' | 'unknown'
+  backgroundSound: 'available' | 'uploading' | 'failed' | 'not-recorded' | 'disabled' | 'unknown'
+  backgroundSoundFailureCode?: string
+  /** True when at least one progressive role=4 background slot is still pending/failed (waits for push events, no polling). */
+  backgroundSoundUnresolved?: boolean
   backgroundSoundPlayback?: ArkmeMessageSnapshotBackgroundSoundPlayback
   locationCapture?: ArkmeRecordLocationCapture
   locationLabel?: string
@@ -4931,6 +4990,10 @@ export type ArkmeChatClientEvent = {
   sourceKey: string
   eventId: string
   occurredAtMillis: number
+} | {
+  type: 'common-groups-avatars-updated'
+  revision: number
+  sourceKey: string
 })
 
 export type ArkmePluginOperation =
@@ -5266,11 +5329,13 @@ export type ArkmePluginOperation =
   | 'user.arkme-id.check'
   | 'user.arkme-id.set'
   | 'image.read'
+  | 'image.cache.batch'
   | 'images.list'
   | 'world.publications'
   | 'world.sound-excerpts'
   | 'world.suggestions'
   | 'world.record.read'
+  | 'world.record.previews'
   | 'world.share'
   | 'world.forward'
   | 'world.external-index-setting.get'
@@ -5504,6 +5569,11 @@ export type ArkmePluginOperation =
   | 'calls.share.ensure'
   | 'calls.share.viewers'
   | 'calls.history.summary.retry'
+  | 'dingtalk.archive.summary'
+  | 'dingtalk.archive.chats'
+  | 'dingtalk.archive.messages'
+  | 'dingtalk.archive.context'
+  | 'dingtalk.archive.download-chunk'
   | 'extensions.mine.list'
   | 'extensions.mine.publish'
   | 'extensions.publish.list'

@@ -23,4 +23,9 @@ describe('Arkme persistent sidebar', () => {
     expect(persistentShellSource).toContain("const webLockedHarness = !startupAuthGateEnabled() && authState.auth?.status !== 'authenticated'")
     expect(persistentShellSource).toContain("const harnessVisible = ui.mode === 'harness' || webLockedHarness")
   })
+
+  it('mounts ArkmeDingTalkArchiveSurface only while dingtalk-archive mode is visible', () => {
+    expect(persistentShellSource).toContain('{contactsAccountKey && authenticatedUserId !== undefined && dingtalkArchiveVisible &&')
+    expect(persistentShellSource).not.toContain('hidden={!dingtalkArchiveVisible}')
+  })
 })

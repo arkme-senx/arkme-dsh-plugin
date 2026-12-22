@@ -257,3 +257,139 @@ it('uses durable desktop preferences after a fresh renderer origin and refuses f
   expect(localStorage.getItem('dsh:locale')).toBeNull()
   restarted.dispose(); delete (window as unknown as { arkmeDesktop?: unknown }).arkmeDesktop
 })
+
+it('persists desktop theme across fresh renderer origins, refuses failed saves, degrades safely on old hosts, and syncs open windows via storage events', () => {
+  localStorage.clear()
+  document.body.removeAttribute('data-ds-dark-theme')
+  let saved: { locale?: 'en' | 'zh-CN'; displayTimeZone?: string; theme?: 'light' | 'dark' | 'system' } = {
+    locale: 'zh-CN',
+    theme: 'light',
+  }
+  const set = vi.fn((patch: Partial<typeof saved>) => { saved = { ...saved, ...patch }; return { ok: true, value: saved } })
+  const read = vi.fn(() => ({ ok: true, value: saved }))
+  Object.assign(window, {
+    arkmeDesktop: {
+      presentationPreferences: {
+        version: 1,
+        supportedKeys: ['locale', 'displayTimeZone', 'theme'],
+        current: saved,
+        read,
+        set,
+      },
+    },
+  })
+
+  const first = createStandalonePreferences()
+  expect(first.preferences.theme.getTheme().preference).toBe('light')
+  expect(document.body.hasAttribute('data-ds-dark-theme')).toBe(false)
+  first.preferences.theme.setTheme('dark')
+  expect(saved.theme).toBe('dark')
+  expect(document.body.hasAttribute('data-ds-dark-theme')).toBe(true)
+  expect(document.documentElement.getAttribute('data-arkme-boot-theme')).toBe('dark')
+  first.dispose()
+
+  // Simulate full desktop restart on a new ephemeral localhost port (empty localStorage).
+  localStorage.clear()
+  document.body.removeAttribute('data-ds-dark-theme')
+  Object.assign(window, {
+    arkmeDesktop: {
+      presentationPreferences: {
+        version: 1,
+        supportedKeys: ['locale', 'displayTimeZone', 'theme'],
+        current: saved,
+        read,
+        set,
+      },
+    },
+  })
+  const restarted = createStandalonePreferences()
+  expect(restarted.preferences.theme.getTheme().preference).toBe('dark')
+  expect(document.body.hasAttribute('data-ds-dark-theme')).toBe(true)
+
+  // Failed durable write keeps prior theme and does not mutate localStorage or DOM.
+  set.mockReturnValueOnce({ ok: false } as ReturnType<typeof set>)
+  restarted.preferences.theme.setTheme('light')
+  expect(restarted.preferences.theme.getTheme().preference).toBe('dark')
+  expect(localStorage.getItem('dsh:theme')).toBeNull()
+  expect(document.body.hasAttribute('data-ds-dark-theme')).toBe(true)
+
+  // Cross-window storage event updates open auxiliary windows.
+  const themeListener = vi.fn()
+  const stopTheme = restarted.preferences.on('theme/change', themeListener)
+  saved = { ...saved, theme: 'light' }
+  localStorage.setItem('dsh:theme', 'light')
+  window.dispatchEvent(new StorageEvent('storage', { key: 'dsh:theme', newValue: 'light' }))
+  expect(restarted.preferences.theme.getTheme().preference).toBe('light')
+  expect(document.body.hasAttribute('data-ds-dark-theme')).toBe(false)
+  expect(themeListener).toHaveBeenCalledWith({ preference: 'light', resolved: 'light' })
+  stopTheme()
+  restarted.dispose()
+
+  // Cross-window authoritative host broadcast syncs open auxiliary windows even when
+  // localStorage already contains the target value (stale preload race) or throws QuotaExceededError.
+  saved = { ...saved, theme: 'dark' }
+  const hostListeners = new Set<(value: { locale?: 'en' | 'zh-CN'; theme?: 'light' | 'dark' | 'system' }) => void>()
+  const onChanged = vi.fn((listener: (value: { locale?: 'en' | 'zh-CN'; theme?: 'light' | 'dark' | 'system' }) => void) => {
+    hostListeners.add(listener)
+    return () => { hostListeners.delete(listener) }
+  })
+  localStorage.setItem('dsh:theme', 'dark')
+  Object.assign(window, {
+    arkmeDesktop: {
+      presentationPreferences: {
+        version: 1,
+        supportedKeys: ['locale', 'displayTimeZone', 'theme'],
+        current: { locale: 'zh-CN', theme: 'dark' },
+        read: () => ({ ok: true, value: saved }),
+        set,
+        onChanged,
+      },
+    },
+  })
+  const aux = createStandalonePreferences()
+  expect(aux.preferences.theme.getTheme().preference).toBe('dark')
+  expect(document.body.hasAttribute('data-ds-dark-theme')).toBe(true)
+  const auxListener = vi.fn()
+  const stopAux = aux.preferences.on('theme/change', auxListener)
+  const setItemSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+    throw new DOMException('QuotaExceededError', 'QuotaExceededError')
+  })
+  try {
+    saved = { ...saved, theme: 'light' }
+    for (const listener of hostListeners) listener({ locale: 'zh-CN', theme: 'light' })
+    expect(aux.preferences.theme.getTheme().preference).toBe('light')
+    expect(document.body.hasAttribute('data-ds-dark-theme')).toBe(false)
+    expect(auxListener).toHaveBeenLastCalledWith({ preference: 'light', resolved: 'light' })
+
+    // Even though localStorage still holds stale 'dark' (no storage event possible),
+    // switching back to 'dark' still updates the auxiliary window via host IPC broadcast.
+    saved = { ...saved, theme: 'dark' }
+    for (const listener of hostListeners) listener({ locale: 'zh-CN', theme: 'dark' })
+    expect(aux.preferences.theme.getTheme().preference).toBe('dark')
+    expect(document.body.hasAttribute('data-ds-dark-theme')).toBe(true)
+    expect(auxListener).toHaveBeenLastCalledWith({ preference: 'dark', resolved: 'dark' })
+  } finally {
+    setItemSpy.mockRestore()
+    stopAux()
+    aux.dispose()
+  }
+  expect(hostListeners.size).toBe(0)
+
+  // Older host (3.0.48 without supportedKeys) must not fail when switching theme locally.
+  localStorage.clear()
+  const legacySet = vi.fn(() => ({ ok: false, error: 'Invalid patch' }))
+  Object.assign(window, {
+    arkmeDesktop: {
+      presentationPreferences: { version: 1, current: { locale: 'zh-CN' }, set: legacySet },
+    },
+  })
+  const legacy = createStandalonePreferences()
+  legacy.preferences.theme.setTheme('dark')
+  expect(legacySet).not.toHaveBeenCalled()
+  expect(legacy.preferences.theme.getTheme().preference).toBe('dark')
+  expect(localStorage.getItem('dsh:theme')).toBe('dark')
+  expect(document.body.hasAttribute('data-ds-dark-theme')).toBe(true)
+  legacy.dispose()
+  delete (window as unknown as { arkmeDesktop?: unknown }).arkmeDesktop
+  document.body.removeAttribute('data-ds-dark-theme')
+})

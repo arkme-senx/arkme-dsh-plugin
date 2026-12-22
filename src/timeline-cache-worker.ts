@@ -17,6 +17,8 @@ parentPort!.on('message', ({ id, command, sent }: { id: number; command: Timelin
       case 'confirm-access': value = store.confirmAccess(command.scope, command.ticket); break
       case 'invalidate-all': store.invalidateAll(); break
       case 'read': value = store.read(command.scope, command.request, command.anchorId, command.latest); break
+      case 'read-local': value = store.readLocal(command.scope, command.request, command.anchorId, command.latest, command.sync); break
+      case 'refresh-hints': store.batchRefreshHints(command.items); break
       case 'write': {
         const access = { restored: false }
         const accepted = store.write(command.scope, command.request, command.page, command.options, access)

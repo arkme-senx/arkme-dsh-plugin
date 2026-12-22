@@ -1,4 +1,7 @@
+import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
+import { DEFAULT_APPEARANCE_THEME, messageCardLayoutFromPreset } from '../src/appearance-theme.js'
+import { buildDesktopAppearanceThemeCss } from '../src/client/appearance-theme-store.js'
 import { arkmeTheme } from '../src/client/arkme-theme.js'
 
 describe('Arkme theme contract', () => {
@@ -31,5 +34,18 @@ describe('Arkme theme contract', () => {
   it('uses the client-compatible DSH bubble color for received messages', () => {
     expect(arkmeTheme.messageOther).toContain('--dsw-specific-bubble')
     expect(arkmeTheme.messageOther).not.toContain('--dsw-alias-bg-subtle')
+  })
+
+  it('matches boolean data-ds-dark-theme attributes used by both DSH and Standalone shells', () => {
+    const baseCss = readFileSync(new URL('../src/client/arkme-base-theme.css', import.meta.url), 'utf8')
+    const appearanceCss = buildDesktopAppearanceThemeCss(
+      DEFAULT_APPEARANCE_THEME,
+      messageCardLayoutFromPreset('classic'),
+      { fontScale: 'standard', layoutComfort: 'standard' },
+    )
+    expect(baseCss).toContain('body[data-ds-dark-theme] {')
+    expect(baseCss).not.toContain('data-ds-dark-theme="dark"')
+    expect(appearanceCss).toContain('body[data-ds-dark-theme] {')
+    expect(appearanceCss).not.toContain('data-ds-dark-theme="dark"')
   })
 })

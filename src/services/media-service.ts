@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/desktop-restart-instant-restore.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { OriginalFileStore, originalFileKey } from './original-file-store.js'
 import { inspectImageBytes, loadOptionalSharp, requestDesktopImageBridge } from './sharp-loader.js'
 import { recordingPlaybackPath, recordingPlaybackRef, recordingPlaybackLocator, sameRecordingPlaybackLocation, type RecordingPlaybackLocator, type RecordingPlaybackRef } from '../recording-playback-ref.js'
@@ -155,12 +156,60 @@ interface PendingAvatarAsset {
 }
 
 export const MAX_ARKME_IMAGE_BYTES = 2 * 1024 * 1024
+export const AVATAR_CACHE_BATCH_MAX_REFS = 64
+export const AVATAR_CACHE_BATCH_DEFAULT_BUDGET_BYTES = 2 * 1024 * 1024
 const MAX_ARKME_PROFILE_IMAGE_BYTES = 8 * 1024 * 1024
+const AVATAR_THUMBNAIL_PREFIX = 'thumb128:'
+const AVATAR_THUMBNAIL_MAX_SIDE = 128
+const AVATAR_THUMBNAIL_QUALITY = 80
+const AVATAR_THUMBNAIL_SOURCE_THRESHOLD_BYTES = 24 * 1024
+const AVATAR_THUMBNAIL_MAX_BYTES = 48 * 1024
 const IMAGE_CACHE_TTL_MS = 5 * 60_000
 const IMAGE_CACHE_MAX_BYTES = 32 * 1024 * 1024
 const IMAGE_CACHE_MAX_ENTRIES = 64
 const IMAGE_DOWNLOAD_CONCURRENCY = 4
 const RECORD_CONTENT_FILE_ROLE_BACKGROUND_SOUND = 4
+
+function avatarThumbnailStorageKey(imageRef: string): string {
+  return `${AVATAR_THUMBNAIL_PREFIX}${imageRef}`
+}
+
+async function createAvatarThumbnail(image: ArkmeImageBytes): Promise<ArkmeImageBytes | undefined> {
+  if (image.bytes <= AVATAR_THUMBNAIL_SOURCE_THRESHOLD_BYTES || image.mediaType === 'image/gif') return undefined
+  try {
+    const sharp = await loadOptionalSharp()
+    if (sharp !== undefined) {
+      const output = await sharp(image.data, { limitInputPixels: 40_000_000, animated: false, failOn: 'none' })
+        .rotate()
+        .resize(AVATAR_THUMBNAIL_MAX_SIDE, AVATAR_THUMBNAIL_MAX_SIDE, { fit: 'cover', withoutEnlargement: true })
+        .webp({ quality: AVATAR_THUMBNAIL_QUALITY })
+        .toBuffer()
+      if (output.byteLength > 0 && output.byteLength < image.bytes && output.byteLength <= AVATAR_THUMBNAIL_MAX_BYTES) {
+        return { mediaType: 'image/webp', bytes: output.byteLength, data: Uint8Array.from(output) }
+      }
+      return undefined
+    }
+    if (image.mediaType === 'image/png' || image.mediaType === 'image/jpeg') {
+      const raw = Buffer.isBuffer(image.data)
+        ? image.data
+        : Buffer.from(image.data.buffer, image.data.byteOffset, image.data.byteLength)
+      const bridged = await requestDesktopImageBridge('image.thumbnail', {
+        contentBase64: raw.toString('base64'),
+        maxSide: AVATAR_THUMBNAIL_MAX_SIDE,
+        quality: AVATAR_THUMBNAIL_QUALITY,
+        maxBytes: AVATAR_THUMBNAIL_MAX_BYTES,
+      }, 5_000).catch(() => undefined)
+      if (typeof bridged?.thumbnailBase64 === 'string' && bridged.thumbnailBase64 !== '') {
+        const output = Buffer.from(bridged.thumbnailBase64, 'base64')
+        const mediaType = imageMediaType(output) ?? 'image/jpeg'
+        if (output.byteLength > 0 && output.byteLength < image.bytes && output.byteLength <= AVATAR_THUMBNAIL_MAX_BYTES) {
+          return { mediaType, bytes: output.byteLength, data: Uint8Array.from(output) }
+        }
+      }
+    }
+  } catch { /* Thumbnail generation is purely a local acceleration; callers retain original bytes. */ }
+  return undefined
+}
 
 function numberValue(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : 0
@@ -1529,34 +1578,64 @@ export class MediaService {
 
   async readImage(
     imageRef: string,
-    options: { maxBytes?: number; signal?: AbortSignal; refresh?: boolean; cacheOnly?: boolean } = {},
+    options: { maxBytes?: number; signal?: AbortSignal; refresh?: boolean; cacheOnly?: boolean; thumbnail?: boolean } = {},
   ): Promise<ArkmeImageBytes> {
     options.signal?.throwIfAborted()
     const generation = this.imageGeneration
     const session = await this.runtime.requireSession()
-    const assetMatch = /^file_asset:\/\/([A-Za-z0-9_-]{8,128})$/.exec(imageRef.trim())
+    const trimmedRef = imageRef.trim()
+    const assetMatch = /^file_asset:\/\/([A-Za-z0-9_-]{8,128})$/.exec(trimmedRef)
     if (assetMatch !== null) return await this.readFileAssetImage(session, assetMatch[1]!, options, generation)
-    const isProfileImage = imageRef.trim().startsWith('arkme-profile-image-v1.')
-    if (options.cacheOnly && !isProfileImage) throw new ArkmePluginError('image-cache-miss', '本地没有可用的头像', false, 404)
-    const isBotImage = imageRef.trim().startsWith('arkme-bot-image-v1.')
-    const isSelfRoleImage = imageRef.trim().startsWith('arkme-self-role-image-v1.')
+    const isProfileImage = trimmedRef.startsWith('arkme-profile-image-v1.')
+    const isBotImage = trimmedRef.startsWith('arkme-bot-image-v1.')
+    const isSelfRoleImage = trimmedRef.startsWith('arkme-self-role-image-v1.')
     const isAvatar = isProfileImage || isBotImage
+    if (options.cacheOnly && !isAvatar) throw new ArkmePluginError('image-cache-miss', '本地没有可用的头像', false, 404)
     const maximumBytes = isProfileImage ? MAX_ARKME_PROFILE_IMAGE_BYTES
       : isSelfRoleImage ? MAX_SELF_ROLE_AVATAR_BYTES : MAX_ARKME_IMAGE_BYTES
     const byteLimit = Math.min(maximumBytes, Math.max(1, Math.trunc(options.maxBytes ?? maximumBytes)))
-    const cacheKey = `${String(session.userId)}:${String(byteLimit)}:${imageRef.trim()}`
-    if (isProfileImage) await this.profile.openProfileImageRef(imageRef, session.userId)
-    const persisted = isAvatar ? await this.runtime.stateStore.readAvatarCache?.(session.userId, imageRef, isProfileImage ? 24 * 60 * 60_000 : undefined).catch(() => undefined) : undefined
-    if (persisted !== undefined && options.refresh !== true && persisted.bytes <= byteLimit) {
-      if (isProfileImage) await this.assertImageAccount(session, generation)
-      if (!options.cacheOnly) this.cacheImage(cacheKey, persisted)
-      return cloneImageBytes(persisted)
+    const wantThumbnail = options.thumbnail === true && isAvatar
+    const cacheKey = `${String(session.userId)}:${String(byteLimit)}:${trimmedRef}`
+    const thumbCacheKey = wantThumbnail ? `${String(session.userId)}:thumb128:${String(byteLimit)}:${trimmedRef}` : undefined
+    const profileRef = isProfileImage ? await this.profile.openProfileImageRef(trimmedRef, session.userId) : undefined
+    // Versioned profile refs embed an HMAC of the presentation URL identity, so bytes stay valid until the version changes.
+    // Legacy versionless profile refs keep the 24h TTL to bound staleness.
+    const avatarMaxAgeMillis = isProfileImage && profileRef?.imageVersion === undefined ? 24 * 60 * 60_000 : undefined
+    if (wantThumbnail && options.refresh !== true) {
+      const memThumb = this.cachedImage(thumbCacheKey!)
+      if (memThumb !== undefined) return memThumb
+      const diskThumbKey = avatarThumbnailStorageKey(trimmedRef)
+      const persistedThumb = await this.runtime.stateStore.readAvatarCache?.(session.userId, diskThumbKey, avatarMaxAgeMillis).catch(() => undefined)
+      if (persistedThumb !== undefined && persistedThumb.bytes <= byteLimit) {
+        await this.assertImageAccount(session, generation)
+        this.cacheImage(thumbCacheKey!, persistedThumb)
+        return cloneImageBytes(persistedThumb)
+      }
+    }
+    const persisted = isAvatar ? await this.runtime.stateStore.readAvatarCache?.(session.userId, trimmedRef, avatarMaxAgeMillis).catch(() => undefined) : undefined
+    if (persisted !== undefined && options.refresh !== true) {
+      if (wantThumbnail && persisted.bytes <= maximumBytes && persisted.bytes > AVATAR_THUMBNAIL_SOURCE_THRESHOLD_BYTES) {
+        await this.assertImageAccount(session, generation)
+        const thumb = await createAvatarThumbnail(persisted)
+        options.signal?.throwIfAborted()
+        await this.assertImageAccount(session, generation)
+        if (thumb !== undefined && thumb.bytes <= byteLimit) {
+          this.cacheImage(thumbCacheKey!, thumb)
+          void this.runtime.stateStore.writeAvatarCache?.(session.userId, avatarThumbnailStorageKey(trimmedRef), thumb).catch(() => undefined)
+          return cloneImageBytes(thumb)
+        }
+      }
+      if (persisted.bytes <= byteLimit) {
+        await this.assertImageAccount(session, generation)
+        if (!options.cacheOnly) this.cacheImage(cacheKey, persisted)
+        return cloneImageBytes(persisted)
+      }
     }
     if (options.cacheOnly) throw new ArkmePluginError('image-cache-miss', '本地没有可用的头像', false, 404)
     if (isBotImage) {
       try {
         if (this.botImages === undefined) throw new ArkmePluginError('bot-image-ref-invalid', 'Bot 头像引用不可用', false, 403)
-        await this.botImages.openBotImageRef(imageRef, session.userId)
+        await this.botImages.openBotImageRef(trimmedRef, session.userId)
       } catch (error) {
         // The account-scoped DB row authorizes historical local bytes, never an expired upstream URL.
         if (persisted !== undefined && persisted.bytes <= byteLimit) return cloneImageBytes(persisted)
@@ -1567,29 +1646,57 @@ export class MediaService {
     if (cached !== undefined) return cached
     const existing = this.imageInFlight.get(cacheKey)
     if (existing !== undefined) return cloneImageBytes(await existing)
-    const expiredProfile = isProfileImage && persisted === undefined
-      ? await this.runtime.stateStore.readAvatarCache?.(session.userId, imageRef, Infinity).catch(() => undefined)
+    const expiredProfile = isProfileImage && persisted === undefined && avatarMaxAgeMillis !== undefined
+      ? await this.runtime.stateStore.readAvatarCache?.(session.userId, trimmedRef, Infinity).catch(() => undefined)
       : undefined
     const inFlight = this.imageInFlight.get(cacheKey)
     if (inFlight !== undefined) return cloneImageBytes(await inFlight)
     const startedAtMillis = Date.now()
     const pending = this.withImageDownloadPermit(
-      async () => await this.readImageUncached(session, imageRef, byteLimit, options.signal, isProfileImage && (options.refresh === true || expiredProfile !== undefined)),
+      async () => await this.readImageUncached(session, trimmedRef, byteLimit, options.signal, isProfileImage && (options.refresh === true || expiredProfile !== undefined)),
       options.signal,
     )
     this.imageInFlight.set(cacheKey, pending)
     try {
       const value = await pending
-      if (isProfileImage) await this.assertImageAccount(session, generation)
+      if (isAvatar) await this.assertImageAccount(session, generation)
       this.cacheImage(cacheKey, value)
-      if (isAvatar) await this.runtime.stateStore.writeAvatarCache?.(session.userId, imageRef, value).catch(() => { console.warn('dsh-arkme: avatar_cache_write_failed') })
+      if (isAvatar) {
+        await this.runtime.stateStore.writeAvatarCache?.(session.userId, trimmedRef, value).catch(() => { console.warn('dsh-arkme: avatar_cache_write_failed') })
+        const diskThumbKey = avatarThumbnailStorageKey(trimmedRef)
+        const memThumbSuffix = `:${trimmedRef}`
+        const memThumbPrefix = `${String(session.userId)}:thumb128:`
+        for (const [existingKey, existingEntry] of this.imageCache) {
+          if (existingKey.startsWith(memThumbPrefix) && existingKey.endsWith(memThumbSuffix)) {
+            this.imageCache.delete(existingKey)
+            this.imageCacheBytes -= existingEntry.value.bytes
+          }
+        }
+        if (value.bytes > AVATAR_THUMBNAIL_SOURCE_THRESHOLD_BYTES) {
+          const thumb = await createAvatarThumbnail(value)
+          await this.assertImageAccount(session, generation)
+          if (thumb !== undefined) {
+            if (thumbCacheKey !== undefined) this.cacheImage(thumbCacheKey, thumb)
+            void this.runtime.stateStore.writeAvatarCache?.(session.userId, diskThumbKey, thumb).catch(() => undefined)
+            if (wantThumbnail && thumb.bytes <= byteLimit) return cloneImageBytes(thumb)
+          } else {
+            void this.runtime.stateStore.deleteAvatarCache?.(session.userId, diskThumbKey).catch(() => undefined)
+          }
+        } else {
+          void this.runtime.stateStore.deleteAvatarCache?.(session.userId, diskThumbKey).catch(() => undefined)
+        }
+      }
       return cloneImageBytes(value)
     } catch (error) {
       options.signal?.throwIfAborted()
       if (isProfileImage && error instanceof ArkmePluginError && ['image-ref-unavailable', 'image-ref-invalid'].includes(error.code)) {
         const previous = this.imageCache.get(cacheKey)
         if (previous && this.imageCache.delete(cacheKey)) this.imageCacheBytes -= previous.value.bytes
-        await this.runtime.stateStore.deleteAvatarCache?.(session.userId, imageRef).catch(() => undefined)
+        if (thumbCacheKey !== undefined) {
+          const prevThumb = this.imageCache.get(thumbCacheKey)
+          if (prevThumb && this.imageCache.delete(thumbCacheKey)) this.imageCacheBytes -= prevThumb.value.bytes
+        }
+        await this.runtime.stateStore.deleteAvatarCache?.(session.userId, trimmedRef).catch(() => undefined)
         throw error
       }
       if (isProfileImage) await this.assertImageAccount(session, generation)
@@ -1598,12 +1705,94 @@ export class MediaService {
       if (fallback !== undefined && fallback.bytes <= byteLimit && (!isProfileImage || transient)) return cloneImageBytes(fallback)
       if (isProfileImage) logArkmeAvatarDiagnostic('image_read_failed', {
         environment: this.runtime.config.environment, viewerUserId: session.userId,
-        ...avatarReferenceDiagnostic(imageRef), durationMillis: Math.max(0, Date.now() - startedAtMillis),
+        ...avatarReferenceDiagnostic(trimmedRef), durationMillis: Math.max(0, Date.now() - startedAtMillis),
       }, error)
       throw error
     } finally {
       if (this.imageInFlight.get(cacheKey) === pending) this.imageInFlight.delete(cacheKey)
     }
+  }
+
+  /**
+   * Cache-first background avatar warming for directory scans.
+   * Never forces an upstream re-download when valid bytes are already persisted locally;
+   * ensures a compact 128px thumbnail exists on disk for fast subsequent restarts.
+   */
+  async warmAvatarImage(imageRef: string, signal?: AbortSignal): Promise<'cached' | 'updated'> {
+    signal?.throwIfAborted()
+    const trimmedRef = imageRef.trim()
+    if (trimmedRef === '') return 'cached'
+    try {
+      await this.readImage(trimmedRef, { cacheOnly: true, thumbnail: true, ...(signal ? { signal } : {}) })
+      return 'cached'
+    } catch (error) {
+      if (signal?.aborted) throw error
+      if (!(error instanceof ArkmePluginError) || error.code !== 'image-cache-miss') throw error
+    }
+    await this.readImage(trimmedRef, { ...(signal ? { signal } : {}) })
+    return 'updated'
+  }
+
+  /** Bounded, account-scoped batch probe of locally cached avatars (0 upstream network calls). */
+  async readCachedImagesBatch(
+    imageRefs: readonly string[],
+    options: { thumbnail?: boolean; maxBytes?: number; signal?: AbortSignal } = {},
+  ): Promise<Array<ArkmeImageBytes | null>> {
+    options.signal?.throwIfAborted()
+    if (!Array.isArray(imageRefs) || imageRefs.length > AVATAR_CACHE_BATCH_MAX_REFS) {
+      throw new ArkmePluginError('image-batch-invalid', '批量读取本地头像数量超出限制', false, 400)
+    }
+    if (imageRefs.length === 0) return []
+    const generation = this.imageGeneration
+    const session = await this.runtime.requireSession()
+    let remainingBudget = Math.min(
+      AVATAR_CACHE_BATCH_DEFAULT_BUDGET_BYTES,
+      Math.max(1, Math.trunc(options.maxBytes ?? AVATAR_CACHE_BATCH_DEFAULT_BUDGET_BYTES)),
+    )
+    const thumbnail = options.thumbnail === true
+    const resolvedByRef = new Map<string, ArkmeImageBytes | null>()
+    const results: Array<ArkmeImageBytes | null> = []
+    for (const rawRef of imageRefs) {
+      options.signal?.throwIfAborted()
+      const ref = typeof rawRef === 'string' ? rawRef.trim() : ''
+      if (ref === '' || ref.length > 16_384) {
+        results.push(null)
+        continue
+      }
+      if (resolvedByRef.has(ref)) {
+        const reused = resolvedByRef.get(ref) ?? null
+        results.push(reused === null ? null : cloneImageBytes(reused))
+        continue
+      }
+      if (remainingBudget <= 0) {
+        results.push(null)
+        continue
+      }
+      let hit: ArkmeImageBytes | null = null
+      try {
+        const candidate = await this.readImage(ref, {
+          cacheOnly: true,
+          thumbnail,
+          maxBytes: Math.min(MAX_ARKME_PROFILE_IMAGE_BYTES, remainingBudget),
+          ...(options.signal ? { signal: options.signal } : {}),
+        })
+        if (candidate.bytes <= remainingBudget) {
+          hit = candidate
+          remainingBudget -= candidate.bytes
+        }
+      } catch (error) {
+        if (options.signal?.aborted) throw error
+        if (error instanceof ArkmePluginError && ['auth-required', 'image-account-changed'].includes(error.code)) {
+          throw error
+        }
+        hit = null
+      }
+      resolvedByRef.set(ref, hit)
+      results.push(hit === null ? null : cloneImageBytes(hit))
+    }
+    options.signal?.throwIfAborted()
+    await this.assertImageAccount(session, generation)
+    return results
   }
 
   /** Immutable asset bytes survive URL expiry and Host restarts in the existing avatar store. */
@@ -2062,10 +2251,12 @@ export class MediaService {
     recordUids: string[],
     session: ArkmeSessionCredentials,
     signal?: AbortSignal,
+    options?: { cacheKeySuffix?: string; bypassCache?: boolean; rejectOnProtected?: boolean },
   ): Promise<Map<string, unknown[]>> {
     const expectedRecordUids = [...new Set(recordUids.map(value => value.trim()).filter(value => value !== ''))]
     const displayItemsByRecordUid = new Map<string, unknown[]>()
     if (expectedRecordUids.length === 0) return displayItemsByRecordUid
+    const suffix = options?.cacheKeySuffix?.trim() ? `:${options.cacheKeySuffix.trim()}` : ''
     const data = await this.runtime.authenticatedPost<Record<string, unknown>>(
       '/api/v1/records/media/batch-list',
       { record_uids: expectedRecordUids },
@@ -2074,8 +2265,8 @@ export class MediaService {
       {
         lane: 'interactive-read',
         scope: 'record-media-page',
-        key: expectedRecordUids.join(','),
-        cacheMs: 1_000,
+        key: `record-media-batch:${expectedRecordUids.join(',')}${suffix}`,
+        ...(options?.bypassCache === true ? {} : { cacheMs: 1_000 }),
       },
     )
     // The deployed Record owner names the per-record projection array `items`.
@@ -2084,7 +2275,22 @@ export class MediaService {
       const result = objectValue(rawResult)
       const recordUid = stringValue(result.record_uid).trim()
       if (recordUid === '' || !expectedRecordUids.includes(recordUid)) continue
+      const accessState = Math.trunc(numberValue(result.content_access_state ?? result.contentAccessState))
+      if (accessState === 2) {
+        if (options?.rejectOnProtected === true) {
+          throw new ArkmePluginError('record-privacy-locked', '隐私锁快记不能在 Arkme 插件中查看', false, 403)
+        }
+        displayItemsByRecordUid.set(recordUid, [])
+        continue
+      }
       displayItemsByRecordUid.set(recordUid, listValue(result.items))
+    }
+    if (options?.rejectOnProtected === true) {
+      for (const expectedUid of expectedRecordUids) {
+        if (!displayItemsByRecordUid.has(expectedUid)) {
+          throw new ArkmePluginError('record-unavailable', '当前快记不可访问', false, 404)
+        }
+      }
     }
     return displayItemsByRecordUid
   }
@@ -2092,6 +2298,7 @@ export class MediaService {
   async issueSearchAudioMedia(
     requests: Array<{ recordUid: string; fileAssetUid: string }>,
     signal?: AbortSignal,
+    options?: { cacheKeySuffix?: string; bypassCache?: boolean; rejectOnProtected?: boolean },
   ): Promise<Map<string, ArkmeIssuedAudioMedia>> {
     const normalized = [...new Map(requests.map(request => {
       const recordUid = request.recordUid.trim()
@@ -2105,6 +2312,7 @@ export class MediaService {
       normalized.map(request => request.recordUid),
       session,
       signal,
+      options,
     )
     for (const request of normalized) {
       const rawItem = (displayItemsByRecordUid.get(request.recordUid) ?? []).find(raw => {
@@ -2130,6 +2338,22 @@ export class MediaService {
       })
     }
     return media
+  }
+
+  /**
+   * Snapshot-scoped background audio lookup: always bypasses the 1s batch cache and
+   * rejects with a non-retryable access error when the record is privacy-locked or omitted.
+   */
+  async issueSnapshotAudioMedia(
+    requests: Array<{ recordUid: string; fileAssetUid: string }>,
+    signal?: AbortSignal,
+    options?: { cacheKeySuffix?: string },
+  ): Promise<Map<string, ArkmeIssuedAudioMedia>> {
+    return this.issueSearchAudioMedia(requests, signal, {
+      ...options,
+      bypassCache: true,
+      rejectOnProtected: true,
+    })
   }
 
   async issueSearchAudioMediaRefs(

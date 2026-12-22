@@ -48,8 +48,41 @@ interface VoiceLease { cancel(): void }
 // Short-voice UI ownership only. No persistent media cache or account data.
 let activeVoice: VoiceLease | undefined
 
+function isSameOrPlaylistPrefixExtension(previous: readonly string[], next: readonly string[]): boolean {
+  if (previous.length === 0 && next.length === 0) return true
+  if (previous.length === 0 || next.length < previous.length) return false
+  for (let index = 0; index < previous.length; index += 1) {
+    if (previous[index] !== next[index]) return false
+  }
+  return true
+}
+
 export function ArkmeVoiceContent(props: ArkmeVoiceContentProps) {
-  return <VoiceContent key={JSON.stringify([props.sourceKey, props.src ?? '', props.playlist ?? []])} {...props} />
+  const normalizedPlaylist = props.playlist?.filter(value => value.trim() !== '') ?? []
+  const identityRef = useRef<{
+    sourceKey: string
+    src: string
+    playlist: string[]
+    generation: number
+  }>()
+  let current = identityRef.current
+  if (current === undefined
+    || current.sourceKey !== props.sourceKey
+    || current.src !== (props.src ?? '')
+    || !isSameOrPlaylistPrefixExtension(current.playlist, normalizedPlaylist)) {
+    const nextGeneration = current === undefined ? 0 : current.generation + 1
+    current = {
+      sourceKey: props.sourceKey,
+      src: props.src ?? '',
+      playlist: normalizedPlaylist,
+      generation: nextGeneration,
+    }
+    identityRef.current = current
+  } else if (normalizedPlaylist.length > current.playlist.length) {
+    // Progressive background sound appended a newly ready segment: preserve the mounted audio element.
+    current.playlist = normalizedPlaylist
+  }
+  return <VoiceContent key={`${props.sourceKey}\0${props.src ?? ''}\0${String(current.generation)}`} {...props} />
 }
 
 function VoiceContent({ src = '', playlist, durationSeconds, resolveSrc, visualization, contentLabel = '语音', children, collapsible = false, maxLines = 5, downloadName }: ArkmeVoiceContentProps) {

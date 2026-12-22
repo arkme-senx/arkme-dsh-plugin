@@ -1,5 +1,9 @@
 // PARITY_SPEC: docs/feature-parity/desktop-preferences-and-upload-directory.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
-import { readDesktopPresentationPreference, saveDesktopPresentationPreference } from './desktop-presentation-preferences.js'
+import {
+  readDesktopPresentationPreference,
+  saveDesktopPresentationPreference,
+  subscribeDesktopPresentationPreferences,
+} from './desktop-presentation-preferences.js'
 // PARITY_SPEC: docs/feature-parity/shared-overlay-theme.md
 import arkmeBaseThemeCss from './arkme-base-theme.css?inline'
 import { lazy, Suspense, useEffect, useMemo, useSyncExternalStore, type CSSProperties } from 'react'
@@ -17,6 +21,7 @@ import {
 } from './app-update-store.js'
 import { checkAnyPendingLocalMicrophoneRecordings } from './recordings/direct-recording-journal.js'
 import { arkmeAuthStore, startArkmeAuthRevalidation } from './auth-store.js'
+import { claimDesktopStandaloneBootstrapPromise } from './standalone-bootstrap.js'
 import { isArkmeWebRuntimeMode } from './desktop-engine-store.js'
 import { DesktopHarnessReadinessCommit } from './desktop-harness-readiness.js'
 import { connectArkmeLocale, useArkmeLocale } from './locale.js'
@@ -272,7 +277,7 @@ export function createStandalonePreferences(): {
 
   const readStoredTheme = (): ThemePreference => {
     try {
-      const saved = window.localStorage.getItem(STANDALONE_THEME_STORAGE_KEY)
+      const saved = readDesktopPresentationPreference().theme ?? window.localStorage.getItem(STANDALONE_THEME_STORAGE_KEY)
       if (saved === 'light' || saved === 'dark' || saved === 'system') return saved
     } catch { /* ignore */ }
     return 'system'
@@ -323,17 +328,47 @@ export function createStandalonePreferences(): {
     },
   }
 
-  const onLocaleStorage = (event: StorageEvent) => {
-    if (event.key !== STANDALONE_LOCALE_STORAGE_KEY && event.key !== null) return
-    activeLocale = readStoredLocale()
-    localeSnapshot = { active: activeLocale, locales }
-    for (const listener of localeListeners) listener()
+  const onPreferenceStorage = (event: StorageEvent) => {
+    if (event.key === STANDALONE_LOCALE_STORAGE_KEY || event.key === null) {
+      activeLocale = readStoredLocale()
+      localeSnapshot = { active: activeLocale, locales }
+      for (const listener of localeListeners) listener()
+    }
+    if (event.key === STANDALONE_THEME_STORAGE_KEY || event.key === null) {
+      const nextTheme = readStoredTheme()
+      const nextResolved = resolveTheme(nextTheme)
+      if (nextTheme !== preference || nextResolved !== themeSnapshot.resolved) {
+        preference = nextTheme
+        notifyTheme()
+      }
+    }
   }
-  window.addEventListener?.('storage', onLocaleStorage)
+  window.addEventListener?.('storage', onPreferenceStorage)
+
+  const syncFromDesktopPreferences = (updated: { locale?: 'zh-CN' | 'en'; theme?: ThemePreference }) => {
+    if (updated.locale && updated.locale !== activeLocale) {
+      activeLocale = updated.locale
+      localeSnapshot = { active: activeLocale, locales }
+      for (const listener of localeListeners) listener()
+    }
+    if (updated.theme) {
+      const nextResolved = resolveTheme(updated.theme)
+      if (updated.theme !== preference || nextResolved !== themeSnapshot.resolved) {
+        preference = updated.theme
+        notifyTheme()
+      }
+    }
+  }
+
+  const unsubscribeDesktopPreferences = subscribeDesktopPresentationPreferences(syncFromDesktopPreferences)
+  // Subscribe-then-read closes the window between preload/initial read and IPC subscription.
+  syncFromDesktopPreferences(readDesktopPresentationPreference())
 
   const themePort = {
     getTheme: () => themeSnapshot,
     setTheme: (next: ThemePreference) => {
+      if (next !== 'light' && next !== 'dark' && next !== 'system') return
+      if (!saveDesktopPresentationPreference({ theme: next })) return
       preference = next
       try { window.localStorage.setItem(STANDALONE_THEME_STORAGE_KEY, next) } catch { /* ignore */ }
       notifyTheme()
@@ -355,7 +390,8 @@ export function createStandalonePreferences(): {
     localePort,
     dispose: () => {
       media?.removeEventListener?.('change', onMediaChange)
-      window.removeEventListener?.('storage', onLocaleStorage)
+      window.removeEventListener?.('storage', onPreferenceStorage)
+      unsubscribeDesktopPreferences()
     },
   }
 }
@@ -563,12 +599,32 @@ function mountStandaloneShell(): void {
     directRecordingBusy: false,
     pendingLocalRecordings: false,
   })
-  root.render(
-    <StandaloneChunkErrorBoundary locale={initialLocale}>
-      <StandaloneApp preferences={preferences} localePort={localePort} />
-    </StandaloneChunkErrorBoundary>,
-  )
-  bootCleanup?.()
+  const renderApp = () => {
+    root.render(
+      <StandaloneChunkErrorBoundary locale={initialLocale}>
+        <StandaloneApp preferences={preferences} localePort={localePort} />
+      </StandaloneChunkErrorBoundary>,
+    )
+    bootCleanup?.()
+  }
+  const bootstrapPending = isArkmeWebRuntimeMode() ? undefined : claimDesktopStandaloneBootstrapPromise()
+  if (bootstrapPending === undefined) {
+    renderApp()
+    return
+  }
+  // Warm the authenticated workspace chunk in parallel with bootstrap hydration so Frame 1 skips Suspense fallback too.
+  void loadAuthenticatedWorkspace().catch(() => undefined)
+  // If the HTML early-prefetch already settled (or settles within 120ms), render directly with hydrated
+  // auth + conversation list + top avatars on Frame 1; otherwise mount immediately and hydrate reactively.
+  let rendered = false
+  const renderOnce = () => {
+    if (rendered) return
+    rendered = true
+    window.clearTimeout(fallbackTimer)
+    renderApp()
+  }
+  const fallbackTimer = window.setTimeout(renderOnce, 120)
+  void bootstrapPending.finally(renderOnce)
 }
 
 if (typeof document !== 'undefined' && !(globalThis as { __ARKME_SKIP_STANDALONE_AUTO_MOUNT__?: boolean }).__ARKME_SKIP_STANDALONE_AUTO_MOUNT__) {

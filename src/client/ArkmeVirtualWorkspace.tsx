@@ -1,11 +1,12 @@
 // PARITY_SPEC: docs/feature-parity/group-unread-mention.md (跨端对齐必读：群聊未读提及优先级与旧接口兼容)
+// PARITY_SPEC: docs/feature-parity/desktop-directory-sync-resilience.md (跨端对齐必读：桌面端目录同步恢复与负面反馈剥离边界)
 import { groupInteractionTrace, groupInteractionTraceKey, groupInteractionTraceEnabled } from '../group-interaction-diagnostics.js'
 import { ConversationActionFeedbackContext, useConversationActionFeedback } from './use-conversation-action-feedback.js'
 import { TeamEntryRemovalContext, teamRemovalActions, teamRemovalEvidence, teamRemovalKey } from './TeamEntryRemovalFeedback.js'
 import { type TeamEntryTarget } from './team-directory-preferences.js'
 import { openTeamEntryMessages } from './team-entry-navigation.js'
-import { teamDirectoryPreferences, useTeamDirectoryPreferenceError } from './team-directory-preferences.js'
-import { localDirectoryPreferences, useDirectoryPreferenceError } from './local-directory-preferences.js'
+import { teamDirectoryPreferences } from './team-directory-preferences.js'
+import { resolveDirectorySyncPresentation } from './directory-sync-presentation.js'
 import { ArkmeMessageSyncBanner } from './ArkmeMessageSyncBanner.js'
 import { ArkmeDraftPreviewText, useSelfConversationDraftPreview, useConversationDraftPresentation } from './ArkmeConversationDraftPreview.js'
 import { arkmeComposerDraftStore } from './composer-draft-store.js'
@@ -43,6 +44,8 @@ import { codexActivityAtMillis, type CodexActivitySnapshot } from './redesign/co
 import { watchHarnessSessionHover } from './harness-session-hover.js'
 import { nextArkmeUnreadConversation } from '../conversation-attention.js'
 import { ArkmeDirectoryWindow } from './ArkmeDirectoryWindow.js'
+import { ArkmeDingTalkArchiveSidebarEntry } from './ArkmeDingTalkArchiveSidebarEntry.js'
+import { useDingTalkArchiveSummary } from './dingtalk-archive-store.js'
 import { ArkmeConversationRemovalFeedback, ArkmeConversationRemovalStyles, conversationRemovalRowStyle } from './ArkmeConversationRemovalFeedback.js'
 import { useConversationRemovalFeedback } from './use-conversation-removal-feedback.js'
 import { ArkmeOverlayScrollArea } from './ArkmeOverlayScrollArea.js'
@@ -105,6 +108,7 @@ import {
 } from './navigation-cache.js'
 import { arkmeUi } from './ui-controller.js'
 import { arkmeChatDirectory } from './chat-directory-store.js'
+import { ConversationCachePrewarmer } from './conversation-cache-prewarm.js'
 import { mergePrivateInteractionSources } from './private-interaction-directory.js'
 import { usePrivateInteractionDirectory } from './use-private-interaction-directory.js'
 import { arkmeNotificationActivation } from './notification-activation-store.js'
@@ -955,37 +959,6 @@ export function ArkmeTopicCreateFooter({ onCreate }: { onCreate: () => void }) {
   </div>
 }
 
-type DirectorySyncFailure = { id: string; name: string; retry: () => void; retrying?: boolean }
-
-function ArkmeDirectorySyncStatus({ failures, immediate }: { failures: DirectorySyncFailure[]; immediate: boolean }) {
-  const [visible, setVisible] = useState(false)
-  const [open, setOpen] = useState(false)
-  useEffect(() => {
-    // Short failures can be resolved by the directory owner's existing retry.
-    const timer = setTimeout(() => setVisible(true), 4000)
-    return () => clearTimeout(timer)
-  }, [])
-  if (!visible && !immediate) return null
-  const label = tr('同步失败')
-  return <div data-arkme-directory-sync-row>
-    <ArkmeActionMenu label={label} open={open} onClose={() => setOpen(false)} align="start" autoFocus
-      anchor={<button data-arkme-feedback="neutral" type="button" aria-label={label}
-        aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(value => !value)}>
-        {label}<span aria-hidden>{tr('查看详情')} ›</span>
-      </button>}
-      actions={[
-        { type: 'label', id: 'sync-status', text: label },
-        ...failures.map(({ id, name, retry, retrying }) => ({
-          id, label: <span className="arkme-directory-sync-item"><span>{name}</span>{' '}
-            <span>{retrying ? tr('重试中') : tr('重试')}</span>
-          </span>,
-          disabled: retrying === true,
-          onSelect: () => { setOpen(false); retry() },
-        })),
-      ]} />
-  </div>
-}
-
 const arkmeSourceSortOptions: ReadonlyArray<{ value: ArkmeSourceSort, label: string }> = [
   { value: 'latest', get label() { return tr("最新") } },
   { value: 'most', get label() { return tr("最多") } },
@@ -1060,8 +1033,16 @@ export function ArkmeNavigation({
   )
   const [initialCache] = useState(readLastNavigationCache)
   const cacheRef = useRef<ArkmeNavigationCache | undefined>(initialCache)
-  const authenticatedUserIdRef = useRef<number | undefined>(initialCache?.userId)
-  const [directoryAccountKey, setDirectoryAccountKey] = useState<string>()
+  const authenticatedUserIdRef = useRef<number | undefined>(
+    authState.auth?.status === 'authenticated' && authState.auth.userId !== undefined
+      ? authState.auth.userId
+      : initialCache?.userId,
+  )
+  const [directoryAccountKey, setDirectoryAccountKey] = useState<string | undefined>(() => (
+    authState.auth?.status === 'authenticated' && authState.auth.userId !== undefined
+      ? `${authState.auth.environment}:${String(authState.auth.userId)}`
+      : undefined
+  ))
   const directoryRequestAbortRef = useRef<AbortController>()
   const topicCreateRequestRef = useRef(false)
   const rootRowElementsRef = useRef(new Map<string, HTMLElement>())
@@ -1080,9 +1061,58 @@ export function ArkmeNavigation({
   const auth = authState.auth
   const reactionAccount = auth?.status === 'authenticated' ? `${auth.environment}:${auth.userId}` : undefined
   useEffect(() => reactionAccount ? reactionNotifications.acquire(reactionAccount) : undefined, [reactionAccount])
+  const cachePrewarmerRef = useRef<ConversationCachePrewarmer>()
+  useEffect(() => {
+    const prewarmer = new ConversationCachePrewarmer()
+    cachePrewarmerRef.current = prewarmer
+    const onEnvChange = () => { prewarmer.noteEnvironmentChange() }
+    const navSignature = () => {
+      const snap = arkmeUi.getSnapshot()
+      const selectedKey = snap.selectedSource ? arkmeSourceIdentityKey(snap.selectedSource) : ''
+      return {
+        selectedKey,
+        sig: `${snap.mode}|${selectedKey}|${snap.conversationTarget?.revision ?? ''}|${snap.conversationUnreadSelection ?? ''}`,
+      }
+    }
+    let lastNav = navSignature()
+    const unsubscribeUi = arkmeUi.subscribe(() => {
+      const nextNav = navSignature()
+      if (nextNav.sig === lastNav.sig) return
+      lastNav = nextNav
+      prewarmer.noteForegroundActivity(nextNav.selectedKey)
+    })
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', onEnvChange)
+      window.addEventListener('offline', onEnvChange)
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onEnvChange)
+    }
+    return () => {
+      unsubscribeUi()
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', onEnvChange)
+        window.removeEventListener('offline', onEnvChange)
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onEnvChange)
+      }
+      prewarmer.dispose()
+      if (cachePrewarmerRef.current === prewarmer) cachePrewarmerRef.current = undefined
+    }
+  }, [])
+  useEffect(() => {
+    cachePrewarmerRef.current?.setAccount(reactionAccount)
+    const selected = arkmeUi.getSnapshot().selectedSource
+    cachePrewarmerRef.current?.noteForegroundActivity(selected ? arkmeSourceIdentityKey(selected) : '')
+  }, [reactionAccount])
+  useEffect(() => {
+    if (!reactionAccount || !chatDirectory.baselineReady || chatDirectory.sources.length === 0) return
+    cachePrewarmerRef.current?.setSources(chatDirectory.sources)
+  }, [reactionAccount, chatDirectory.baselineReady, chatDirectory.sources])
   const [directory, setDirectory] = useState<ArkmeSourceDirectory>('root')
   const [sources, setSources] = useState<ArkmeSourceItem[]>(
-    [],
+    () => arkmeChatDirectory.getSnapshot().sources,
   )
   const botPinMigration = useRef<Promise<void> | undefined>(undefined)
   const lastSelectedBotProjectionRef = useRef<ArkmeBotSummary>()
@@ -1142,15 +1172,29 @@ export function ArkmeNavigation({
     ? `${auth.environment}:${String(auth.userId)}`
     : undefined
   const { feedback: directoryActionFeedback, notify: setDirectoryActionFeedback } = useConversationActionFeedback(currentAccountKey, active)
+  const contextMenuReactions = useCallback(async (items: readonly import('../reaction-contract.js').ReactionNotification[]) => {
+    if (currentAccountKey === undefined || items.length === 0) return
+    const result = await reactionNotifications.seen(currentAccountKey, items)
+    if (result.failed > 0) {
+      setDirectoryActionFeedback(result.acknowledged > 0
+        ? tr('已读 {done} 条，另有 {failed} 条标记失败，请重试', { done: result.acknowledged, failed: result.failed })
+        : result.error || tr('表态标记已读失败，请重试'))
+      return
+    }
+    if (result.acknowledged > 0) setDirectoryActionFeedback(tr('已将当前会话表态标为已读'))
+  }, [currentAccountKey, setDirectoryActionFeedback])
   const codexEntryVisible = useCodexEntryAvailability(currentAccountKey,authenticated ? auth.userId : undefined,
     active && showHarnessEntry && !lockedDirectory)
   const harnessActivity = useHarnessActivity(currentAccountKey)
   // One existing metadata reader supplies the preview, timestamp and directory order.
   const codexActivity = useCodexActivity(currentAccountKey, authenticated ? auth.userId : undefined,
     active && showHarnessEntry && !lockedDirectory && codexEntryVisible)
+  const { summary: dingTalkArchiveSummary } = useDingTalkArchiveSummary(
+    currentAccountKey,
+    authenticated && !lockedDirectory,
+    active && directory === 'root',
+  )
   const teamDirectory = useSyncExternalStore(subscribeTeamDirectory, () => readTeamDirectory(currentAccountKey ?? ''), () => readTeamDirectory(currentAccountKey ?? ''))
-  const cloudPreferenceError = useTeamDirectoryPreferenceError(currentAccountKey ?? '')
-  const localPreferenceError = useDirectoryPreferenceError(currentAccountKey ?? '')
   const teamPreferences = useTeamDirectoryPreferences(currentAccountKey ?? '')
   const officialMembership = useSyncExternalStore(subscribeOfficialTeamMembership, () => readOfficialTeamMembership(currentAccountKey ?? ''), () => readOfficialTeamMembership(currentAccountKey ?? ''))
   const notificationPinned = useNotificationDirectoryPin(currentAccountKey ?? '')
@@ -1327,6 +1371,11 @@ export function ArkmeNavigation({
   useEffect(() => {
     if (directoryContextTarget !== undefined && directoryContextMenu === undefined) setDirectoryContextMenu(undefined)
   }, [directoryContextMenu, directoryContextTarget])
+  const [, setContextMenuReactionVersion] = useState(0)
+  useEffect(() => {
+    if (directoryContextMenu?.kind !== 'source') return
+    return reactionNotifications.subscribe(() => setContextMenuReactionVersion(value => value + 1))
+  }, [directoryContextMenu?.kind])
   const effectiveSelfSource = sendToSelfSource ?? chatDirectory.projection?.sendToSelf
   const sendToSelfPresentation = arkmeSendToSelfDirectoryPresentation(effectiveSelfSource)
   const selfDraft = useSelfConversationDraftPreview(effectiveSelfSource)
@@ -1745,9 +1794,39 @@ export function ArkmeNavigation({
     if (!active || !authenticated || revision === 0 || revision === unreadJumpHandledRef.current) return
     if (directory !== 'root') { void loadDirectory('root'); return }
     unreadJumpHandledRef.current = revision
-    const target = nextArkmeUnreadConversation(rootConversationRows.map(row => row.kind === 'source'
-      ? { ...row.source, key: arkmeSourceIdentityKey(row.source), refKey: row.source.sourceRef }
-      : { ...row.bot, key: conversationBotVisibilityKey(row.bot), refKey: `bot:${row.bot.botRef}` }), unreadJumpCursorRef.current)
+    type UnreadJumpCandidate = { key: string; refKey: string; unreadCount?: number; badgeUnreadCount?: number; isMuted?: boolean; notificationAllowed?: boolean }
+    const candidates: UnreadJumpCandidate[] = []
+    for (const row of mergedConversationRows) {
+      if (row.kind === 'source') {
+        candidates.push({
+          key: arkmeSourceIdentityKey(row.source),
+          refKey: row.source.sourceRef,
+          ...(row.source.unreadCount === undefined ? {} : { unreadCount: row.source.unreadCount }),
+          ...(row.source.badgeUnreadCount === undefined ? {} : { badgeUnreadCount: row.source.badgeUnreadCount }),
+          ...(row.source.isMuted === undefined ? {} : { isMuted: row.source.isMuted }),
+          ...(row.source.notificationAllowed === undefined ? {} : { notificationAllowed: row.source.notificationAllowed }),
+        })
+      } else if (row.kind === 'bot') {
+        candidates.push({
+          key: conversationBotVisibilityKey(row.bot),
+          refKey: `bot:${row.bot.botRef}`,
+          ...(row.bot.unreadCount === undefined ? {} : { unreadCount: row.bot.unreadCount }),
+          ...(row.bot.badgeUnreadCount === undefined ? {} : { badgeUnreadCount: row.bot.badgeUnreadCount }),
+          ...(row.bot.isMuted === undefined ? {} : { isMuted: row.bot.isMuted }),
+          ...(row.bot.notificationAllowed === undefined ? {} : { notificationAllowed: row.bot.notificationAllowed }),
+        })
+      } else if (row.kind === 'team-folder') {
+        const refKey = `team-folder:${row.group.key}`
+        candidates.push({
+          key: refKey,
+          refKey,
+          unreadCount: row.group.unread,
+          badgeUnreadCount: row.group.attentionUnread,
+          isMuted: row.group.attentionUnread === 0 && (row.group.unread > 0 || row.group.hasMutedUnread === true),
+        })
+      }
+    }
+    const target = nextArkmeUnreadConversation(candidates, unreadJumpCursorRef.current)
     if (target === undefined) return
     if ('top' in target) {
       unreadJumpCursorRef.current = undefined
@@ -1756,7 +1835,7 @@ export function ArkmeNavigation({
       unreadJumpCursorRef.current = target.key
       setUnreadJumpTarget({ key: target.key, refKey: target.refKey, revision })
     }
-  }, [active, authenticated, directory, loadDirectory, rootConversationRows, ui.conversationUnreadJumpRevision])
+  }, [active, authenticated, directory, loadDirectory, mergedConversationRows, ui.conversationUnreadJumpRevision])
 
   useLayoutEffect(() => {
     if (!active || directory !== 'root' || unreadJumpTarget === undefined) return
@@ -1870,7 +1949,19 @@ export function ArkmeNavigation({
   }
   const selectSource = (source: ArkmeSourceItem) => {
     activateNativeEntry()
-    const seekUnread = source.unreadCount > 0 && (source.kind === 'private_chat' || source.kind === 'group_chat')
+    const isChat = source.kind === 'private_chat' || source.kind === 'group_chat'
+    const unreadSequenceSpan = source.latestSequence !== undefined && source.readSequence !== undefined
+      ? source.latestSequence - source.readSequence
+      : undefined
+    const alreadySelected = arkmeUi.getSnapshot().selectedSource?.sourceKey === source.sourceKey
+    const smallUnreadSpan = unreadSequenceSpan !== undefined
+      && unreadSequenceSpan >= 0
+      && unreadSequenceSpan <= 20
+      && source.unreadCount <= 20
+    // Small unread spans (<= 20) always fit inside the standard 40-item latest page; skipping
+    // unread-selection interception avoids serial remote locate+around stalls and lets local cache
+    // render immediately. Re-clicking the already-selected chat keeps explicit jump-to-unread.
+    const seekUnread = isChat && source.unreadCount > 0 && (alreadySelected || !smallUnreadSpan)
     arkmeUi.selectSource(source, false, { seekUnread })
     persistCache({ directory, selectedSourceRef: source.sourceRef })
     onActivateSurface?.()
@@ -2167,8 +2258,13 @@ export function ArkmeNavigation({
           />
           if (row.kind === 'team-folder') {
             const group = row.group
+            const folderRefKey = `team-folder:${group.key}`
             const selected = ui.mode === 'team' && ui.teamIntent?.kind === 'conversation' && ui.teamIntent.conversation.side === 'team' && ui.teamIntent.conversation.channel.jotmoId === group.key
-            return <TeamConversationGroupRow key={`team-folder:${group.key}`} accountKey={currentAccountKey ?? ''} group={group} selected={selected}
+            return <TeamConversationGroupRow key={folderRefKey} accountKey={currentAccountKey ?? ''} group={group} selected={selected}
+              buttonRef={node => {
+                if (node === null) rootRowElementsRef.current.delete(folderRefKey)
+                else rootRowElementsRef.current.set(folderRefKey, node)
+              }}
               onClick={() => { activateNativeEntry(); openTeamMessages({kind:'team',teamRef:group.channel.teamRef,channel:group.channel}); onActivateSurface?.() }} />
           }
           if (row.kind === 'team') {
@@ -2309,43 +2405,22 @@ export function ArkmeNavigation({
     arko: Math.max(arkoLatestAtMillis ?? 0, arkoDraft.activityAtMillis),
     self: Math.max(effectiveSelfSource?.activeAtMillis ?? 0, selfDraft?.activityAtMillis ?? 0),
   }
-  const rootSyncFailed = active && authenticated && !lockedDirectory && directory === 'root'
-    && currentAccountKey !== undefined && directoryAccountKey === currentAccountKey
-    && (rootDirectoryState === 'error' || chatDirectory.projection?.phase === 'failed')
   const hasUsableDirectory = rootDirectoryRows.length > 0 || effectiveSelfSource !== undefined || !!arkoLatestPreview
     || showHarnessEntry && (builtinActivity.harness > 0 || codexEntryVisible && codexActivityAtMillis(codexActivity) > 0)
   const retryRootSync = () => {
     if (!arkmeChatDirectory.getSnapshot().isRefreshing) void arkmeChatDirectory.refreshRoot({ force: true }).catch(() => undefined)
   }
-  const syncFailures: DirectorySyncFailure[] = []
-  if (active && authenticated && !lockedDirectory && currentAccountKey) {
-    if (directory === 'root') {
-      if (rootSyncFailed) syncFailures.push({
-        id: 'conversations', name: tr('会话列表'), retry: retryRootSync, retrying: chatDirectory.isRefreshing,
-      })
-      if (teamDirectory.error || teamDirectory.foldersError) syncFailures.push({
-        id: 'team-directory',
-        name: teamDirectory.foldersError
-          ? teamDirectory.error ? tr('团队会话和文件夹') : tr('团队文件夹')
-          : tr('团队会话'),
-        retrying: teamDirectory.loading,
-        retry: () => { void refreshTeamDirectory(currentAccountKey) },
-      })
-      if (cloudPreferenceError && (teamDirectory.items.length > 0 || Object.keys(teamPreferences).length > 0)) syncFailures.push({
-        id: 'team-preferences', name: tr('团队入口设置'), retry: () => {
-          teamDirectoryPreferences.acknowledgeNotice(currentAccountKey)
-          void teamDirectoryPreferences.hydrate(currentAccountKey, true).catch(() => {})
-        },
-      })
-      if (privateInteractionDirectory.error) syncFailures.push({
-        id: 'group-interactions', name: tr('群互动'), retry: privateInteractionDirectory.retry,
-      })
-    }
-    if (localPreferenceError) syncFailures.push({
-      id: 'local-preferences', name: tr('本机会话设置'),
-      retry: () => { void localDirectoryPreferences.hydrate(currentAccountKey, true).catch(() => {}) },
-    })
-  }
+  const directorySyncPresentation = resolveDirectorySyncPresentation({
+    active,
+    authenticated,
+    lockedDirectory,
+    directory,
+    accountScopeMatches: currentAccountKey !== undefined && directoryAccountKey === currentAccountKey,
+    hasUsableDirectory,
+    rootDirectoryState,
+    projection: chatDirectory.projection,
+    isRefreshing: chatDirectory.isRefreshing,
+  })
   const builtinDirectoryEntries: readonly BuiltinConversation[] = embeddedProductShell
     ? ['self']
     : (['harness', 'arko', 'self'] as const).filter(entry => entry !== 'harness' || showHarnessEntry)
@@ -2517,8 +2592,6 @@ export function ArkmeNavigation({
       {lockedDirectory && <button data-arkme-feedback="neutral" type="button" style={styles.createTaskButton} aria-label={tr("添加联系人、群聊或 Bot")} onClick={showLogin}><Plus size={19} /></button>}
       {onCreateTask !== undefined && <button data-arkme-feedback="neutral" type="button" style={styles.createTaskButton} aria-label={tr("新任务")} onClick={onCreateTask}><Plus size={19} /></button>}
     </div>}
-    {syncFailures.length > 0 && <ArkmeDirectorySyncStatus key={currentAccountKey}
-      failures={syncFailures} immediate={rootSyncFailed && !hasUsableDirectory} />}
     {lockedDirectory ? <>
       <ArkmeOverlayScrollArea style={{ ...styles.list, ...styles.conversationList }} role="tree" aria-label={tr("Arkme 会话")}>
         {showHarnessEntry && <DeepSeekHarnessRow
@@ -2575,6 +2648,11 @@ export function ArkmeNavigation({
           pinned
           onClick={showArko}
         />}
+        {authenticated && !lockedDirectory && <ArkmeDingTalkArchiveSidebarEntry
+          summary={dingTalkArchiveSummary}
+          selected={activeDirectoryEntryId === undefined && ui.mode === 'dingtalk-archive'}
+          onClick={() => { activateNativeEntry(); arkmeUi.showDingTalkArchive(); onActivateSurface?.() }}
+        />}
         <ArkmeDirectoryWindow activeKey={activeConversationKey} revealKey={unreadJumpTarget?.key}>{pinnedDirectoryRows}</ArkmeDirectoryWindow>
         {authenticated && <ArkmeDSHBetaCommunityEntry onJoined={joinedDSHBetaCommunity} />}
         {authenticated && shouldShowOfficialContact(officialMembership, teamDirectory.items, teamPreferences) && <ArkmeOfficialAuthorRow
@@ -2592,6 +2670,13 @@ export function ArkmeNavigation({
         })}
         <ArkmeConversationRemovalStyles />
         <ArkmeDirectoryWindow revealKey={unreadJumpTarget?.key} activeKey={activeConversationKey}>{ordinaryDirectoryRows}</ArkmeDirectoryWindow>
+        {directorySyncPresentation.kind === 'empty-retry' && <div data-arkme-directory-empty-retry>
+          <div style={styles.status}>{tr('暂时无法加载会话列表')}</div>
+          <button data-arkme-feedback="neutral" type="button" style={styles.rootDirectoryRetry}
+            disabled={directorySyncPresentation.retrying} onClick={retryRootSync}>
+            {directorySyncPresentation.retrying ? tr('重试中') : tr('重试')}
+          </button>
+        </div>}
         {teamDirectory.hasMore && currentAccountKey && <button type="button" disabled={teamDirectory.loading} style={styles.rootDirectoryRetry} onClick={() => { void refreshTeamDirectory(currentAccountKey, true) }}>{tr("加载更多团队对话")}</button>}
       </>}
 
@@ -2688,25 +2773,44 @@ export function ArkmeNavigation({
         setChatPreview(undefined)
       }}
     />}
-    {active && directoryContextMenu !== undefined && <ArkmeActionMenu
-      label={tr("{v0}的会话操作", { v0: directoryContextMenuName ?? '会话' })}
-      point={{ x: directoryContextMenu.x, y: directoryContextMenu.y }}
-      onClose={() => setDirectoryContextMenu(undefined)}
-      actions={[
-        directoryContextMenu.kind === 'source' && arkmeCanPreviewChat(directoryContextMenu.source) && {
-          id: 'preview', label: '预览', disabled: directoryMutation !== undefined, onSelect: () => {
-            if (currentAccountKey === undefined || directoryContextMenu.kind !== 'source' || !arkmeCanPreviewChat(directoryContextMenu.source)) return
-            setChatPreview({ accountKey: currentAccountKey, sourceKey: arkmeSourceIdentityKey(directoryContextMenu.source) })
-            setDirectoryContextMenu(undefined)
+    {active && directoryContextMenu !== undefined && (() => {
+      const unreadReactions = directoryContextMenu.kind === 'source'
+        ? reactionNotifications.forSource(currentAccountKey, directoryContextMenu.source.sourceKey).filter(item => item.unread !== false && item.selections.length > 0)
+        : []
+      const reactionsHasMore = typeof reactionNotifications.hasMoreForScope === 'function'
+        ? reactionNotifications.hasMoreForScope(currentAccountKey)
+        : Boolean(reactionNotifications.hasMore)
+      return <ArkmeActionMenu
+        label={tr("{v0}的会话操作", { v0: directoryContextMenuName ?? '会话' })}
+        point={{ x: directoryContextMenu.x, y: directoryContextMenu.y }}
+        onClose={() => setDirectoryContextMenu(undefined)}
+        actions={[
+          directoryContextMenu.kind === 'source' && arkmeCanPreviewChat(directoryContextMenu.source) && {
+            id: 'preview', label: '预览', disabled: directoryMutation !== undefined, onSelect: () => {
+              if (currentAccountKey === undefined || directoryContextMenu.kind !== 'source' || !arkmeCanPreviewChat(directoryContextMenu.source)) return
+              setChatPreview({ accountKey: currentAccountKey, sourceKey: arkmeSourceIdentityKey(directoryContextMenu.source) })
+              setDirectoryContextMenu(undefined)
+            },
           },
-        },
-        { id: 'pin', label: directoryContextMenuPinned ? '取消置顶' : '置顶对话', disabled: directoryMutation !== undefined,
-          onSelect: () => { void updateConversationDirectoryPin(directoryContextMenu, !directoryContextMenuPinned) } },
-        { type: 'separator', id: 'remove-divider' },
-        { id: 'remove', label: '移除', danger: true, disabled: directoryMutation !== undefined,
-          onSelect: () => { void dismissConversationDirectoryEntry(directoryContextMenu) } },
-      ]}
-    />}
+          unreadReactions.length > 0 && {
+            id: 'clear-reactions',
+            label: reactionsHasMore
+              ? tr('表态标为已读（当前 {count} 条）', { count: unreadReactions.length })
+              : tr('表态全部已读（{count}）', { count: unreadReactions.length }),
+            disabled: directoryMutation !== undefined,
+            onSelect: () => {
+              setDirectoryContextMenu(undefined)
+              void contextMenuReactions(unreadReactions)
+            },
+          },
+          { id: 'pin', label: directoryContextMenuPinned ? '取消置顶' : '置顶对话', disabled: directoryMutation !== undefined,
+            onSelect: () => { void updateConversationDirectoryPin(directoryContextMenu, !directoryContextMenuPinned) } },
+          { type: 'separator', id: 'remove-divider' },
+          { id: 'remove', label: '移除', danger: true, disabled: directoryMutation !== undefined,
+            onSelect: () => { void dismissConversationDirectoryEntry(directoryContextMenu) } },
+        ]}
+      />
+    })()}
     {directoryActionFeedback}
   </section></TeamEntryRemovalContext.Provider></ConversationActionFeedbackContext.Provider>
 }
