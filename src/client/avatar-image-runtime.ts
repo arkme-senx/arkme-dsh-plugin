@@ -19,7 +19,9 @@ let batchFlushScheduled = false
 let batchCacheUnsupported = false
 
 function isBatchCacheableAvatarRef(imageRef: string): boolean {
-  return imageRef.startsWith('arkme-profile-image-v1.') || imageRef.startsWith('arkme-bot-image-v1.')
+  return imageRef.startsWith('arkme-profile-image-v1.')
+    || imageRef.startsWith('arkme-bot-image-v1.')
+    || imageRef.startsWith('arkme-avatar-snapshot-v1.')
 }
 
 async function readSingleCachedAvatar(imageRef: string): Promise<ArkmeImagePayload | undefined> {

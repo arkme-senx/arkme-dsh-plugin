@@ -6,18 +6,26 @@ const role = { roleId: 'role-1', name: '另一个我', avatarRef: 'file_asset://
 describe('local self-role presentation', () => {
   const profile = { avatarRef: 'current-account-avatar' }
 
-  it.each([undefined, '', 'file_asset://old_avatar_42', 'https://example.com/expired-avatar', 'arkme-self-role-image-v1.other-device'])
-    ('uses the account avatar without a local role even when the record has %s', avatarRef => {
+  it('preserves historical recorded avatars on personal records without a self-role', () => {
+    for (const avatarRef of ['file_asset://old_avatar_42', 'https://example.com/static-avatar', 'arkme-avatar-snapshot-v1.payload.sig']) {
+      const item = Object.freeze({ isMe: true, avatarRef })
+      expect(arkmePersonalAvatarRef(item, profile)).toBe(avatarRef)
+      expect(item.avatarRef).toBe(avatarRef)
+    }
+  })
+
+  it.each([undefined, '', 'arkme-self-role-image-v1.other-device', 'arkme-profile-image-v1.dynamic.token'])
+    ('falls back to the account avatar when no usable historical avatar exists (%s)', avatarRef => {
       const item = Object.freeze({ isMe: true, ...(avatarRef === undefined ? {} : { avatarRef }) })
       expect(arkmePersonalAvatarRef(item, profile)).toBe(profile.avatarRef)
       expect(item.avatarRef).toBe(avatarRef)
     })
 
-  it('preserves device A role snapshots while device B falls back to the account avatar', () => {
-    const record = { isMe: true, avatarRef: 'historical-avatar' }
+  it('preserves device A role snapshots while device B keeps the historical avatar snapshot', () => {
+    const record = { isMe: true, avatarRef: 'file_asset://historical-avatar' }
     const local = Object.freeze({ ...record, selfRole: Object.freeze({ ...role }) })
     expect(arkmePersonalAvatarRef(local, profile)).toBe(role.avatarRef)
-    expect(arkmePersonalAvatarRef(record, profile)).toBe(profile.avatarRef)
+    expect(arkmePersonalAvatarRef(record, profile)).toBe('file_asset://historical-avatar')
     expect(local.selfRole).toEqual(role)
   })
 
@@ -30,12 +38,18 @@ describe('local self-role presentation', () => {
     expect(arkmePersonalAvatarRef({ isMe: false }, profile)).toBeUndefined()
   })
 
-  it('keeps the recorded avatar while the profile is loading and follows refreshed account avatars', () => {
-    const record = { isMe: true, avatarRef: 'historical-avatar' }
+  it('keeps the historical recorded avatar stable even after the current account avatar changes', () => {
+    const record = { isMe: true, avatarRef: 'file_asset://historical-avatar' }
     expect(arkmePersonalAvatarRef(record)).toBe(record.avatarRef)
     expect(arkmePersonalAvatarRef(record, { avatarRef: '' })).toBe(record.avatarRef)
-    expect(arkmePersonalAvatarRef(record, profile)).toBe(profile.avatarRef)
-    expect(arkmePersonalAvatarRef(record, { avatarRef: 'updated-account-avatar' })).toBe('updated-account-avatar')
+    expect(arkmePersonalAvatarRef(record, profile)).toBe(record.avatarRef)
+    expect(arkmePersonalAvatarRef(record, { avatarRef: 'updated-account-avatar' })).toBe(record.avatarRef)
+  })
+
+  it('falls back to the current account avatar only when a historical record has no avatar snapshot', () => {
+    const emptyRecord = { isMe: true }
+    expect(arkmePersonalAvatarRef(emptyRecord, profile)).toBe(profile.avatarRef)
+    expect(arkmePersonalAvatarRef(emptyRecord, { avatarRef: 'updated-account-avatar' })).toBe('updated-account-avatar')
   })
 
   it("uses the role only for the owner's personal views", () => {

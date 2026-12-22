@@ -1588,10 +1588,11 @@ export class MediaService {
     if (assetMatch !== null) return await this.readFileAssetImage(session, assetMatch[1]!, options, generation)
     const isProfileImage = trimmedRef.startsWith('arkme-profile-image-v1.')
     const isBotImage = trimmedRef.startsWith('arkme-bot-image-v1.')
+    const isHistoricalAvatar = trimmedRef.startsWith('arkme-avatar-snapshot-v1.')
     const isSelfRoleImage = trimmedRef.startsWith('arkme-self-role-image-v1.')
-    const isAvatar = isProfileImage || isBotImage
+    const isAvatar = isProfileImage || isBotImage || isHistoricalAvatar
     if (options.cacheOnly && !isAvatar) throw new ArkmePluginError('image-cache-miss', '本地没有可用的头像', false, 404)
-    const maximumBytes = isProfileImage ? MAX_ARKME_PROFILE_IMAGE_BYTES
+    const maximumBytes = (isProfileImage || isHistoricalAvatar) ? MAX_ARKME_PROFILE_IMAGE_BYTES
       : isSelfRoleImage ? MAX_SELF_ROLE_AVATAR_BYTES : MAX_ARKME_IMAGE_BYTES
     const byteLimit = Math.min(maximumBytes, Math.max(1, Math.trunc(options.maxBytes ?? maximumBytes)))
     const wantThumbnail = options.thumbnail === true && isAvatar
@@ -2053,6 +2054,48 @@ export class MediaService {
         throw new ArkmePluginError('image-type-unsupported', '该媒体引用不是图片', false, 415)
       }
       return await this.imageBytesFromResponse(response, byteLimit)
+    }
+    if (imageRef.trim().startsWith('arkme-avatar-snapshot-v1.')) {
+      const reference = await this.profile.openHistoricalAvatarRef(imageRef, session.userId)
+      const signedUrl = await this.profile.resolveHistoricalAvatarUrl(
+        reference.ownerUserId,
+        reference.avatarRef,
+        session,
+        signal,
+        refreshProfile,
+      )
+      if (signedUrl === undefined || signedUrl === '') {
+        throw new ArkmePluginError('image-ref-unavailable', '历史头像快照当前不可用', false, 404)
+      }
+      try {
+        return await this.downloadSignedImage(
+          trustedSignedImageUrl(this.runtime.config.environment, signedUrl),
+          byteLimit,
+          signal,
+          this.runtime.requestScope(session.userId),
+        )
+      } catch (error) {
+        signal?.throwIfAborted()
+        if (refreshProfile || !(error instanceof ArkmePluginError) || !['image-download-failed', 'image-download-timeout'].includes(error.code)) {
+          throw error
+        }
+        const refreshedUrl = await this.profile.resolveHistoricalAvatarUrl(
+          reference.ownerUserId,
+          reference.avatarRef,
+          session,
+          signal,
+          true,
+        )
+        if (refreshedUrl === undefined || refreshedUrl === '') {
+          throw new ArkmePluginError('image-ref-unavailable', '历史头像快照当前不可用', false, 404)
+        }
+        return await this.downloadSignedImage(
+          trustedSignedImageUrl(this.runtime.config.environment, refreshedUrl),
+          byteLimit,
+          signal,
+          this.runtime.requestScope(session.userId),
+        )
+      }
     }
     if (imageRef.trim().startsWith('arkme-profile-image-v1.')) {
       const reference = await this.profile.openProfileImageRef(imageRef, session.userId)
