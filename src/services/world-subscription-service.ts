@@ -1,4 +1,4 @@
-import type { WorldSubscriptionIncoming, WorldSubscriptionList, WorldSubscriptionNotice, WorldSubscriptionNoticePage, WorldSubscriptionRequest, WorldSubscriptionSubject, WorldSubscriptionTarget } from '../world-subscription-contract.js'
+import type { WorldSubscriptionFollowingItem, WorldSubscriptionFollowingList, WorldSubscriptionIncoming, WorldSubscriptionList, WorldSubscriptionNotice, WorldSubscriptionNoticePage, WorldSubscriptionRequest, WorldSubscriptionSubject, WorldSubscriptionTarget } from '../world-subscription-contract.js'
 import { recordOwnerId } from '../record-owner-id.js'
 import type { ArkmeTeam, ArkmeWorldFeedItem } from '../types.js'
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
@@ -30,7 +30,7 @@ export class WorldSubscriptionService {
       try { return obj(await this.runtime.authenticatedWorldPost(`/api/v1/world/subscriptions/${path}`, body, session, signal, { bypassCache: true, cacheMs: 0, lane: 'interactive-read' })) }
       catch (error) {
         if (error instanceof ArkmePluginError && [404, 501, 503].includes(error.upstreamStatus ?? error.httpStatus)) {
-          throw new ArkmePluginError('world-subscription-unavailable', path === 'set' || path === 'notifications/read' ? '暂未确认订阅操作结果，请重试核对本次操作' : '订阅服务尚未接通，请稍后再试', true, 503, { cause: error })
+          throw new ArkmePluginError('world-subscription-unavailable', path === 'set' || path === 'batch-set' || path === 'notifications/read' ? '暂未确认订阅操作结果，请重试核对本次操作' : '订阅服务尚未接通，请稍后再试', true, 503, { cause: error })
         }
         throw error
       }
@@ -82,6 +82,60 @@ export class WorldSubscriptionService {
         result = { items, hasMore: data.has_more, ...(data.has_more ? { nextCursor: codec.seal(JSON.stringify({ scope, after: data.after_id }), 'world-subscriptions-page') } : {}) } satisfies WorldSubscriptionList
         break
       }
+      case 'following': {
+        let subscriber: Principal | undefined
+        if (input.subscriber?.kind === 'self') subscriber = { kind: 'person', id: String(session.userId) }
+        else if (input.subscriber?.kind === 'team') subscriber = { kind: 'team', id: String(await this.ports.teamID(input.subscriber.teamRef, session.userId)) }
+        else if (input.subscriber !== undefined) throw invalid()
+        const filter = input.filter ?? 'all'
+        if (!['all', 'person', 'team'].includes(filter)) throw invalid()
+        const scope = subscriber ? `${key(subscriber)}:${filter}` : `self:${filter}`
+        const cursor = input.cursor ? obj(JSON.parse(codec.open(input.cursor, 'world-subscriptions-following'))) : {}
+        if (input.cursor && cursor.scope !== scope) throw invalid()
+        const data = await post('following', {
+          ...(subscriber ? { subscriber } : {}),
+          filter,
+          cursor: typeof cursor.after === 'string' ? cursor.after : '',
+          limit: 30,
+        })
+        const rows = list(data.items, 50)
+        const items: WorldSubscriptionFollowingItem[] = rows.map(r => {
+          const target = this.subjectView(r.target)
+          let subscribedBy: WorldSubscriptionSubject | undefined
+          if (r.subscribed_by && typeof r.subscribed_by === 'object') {
+            try { subscribedBy = this.subjectView(r.subscribed_by) } catch { subscribedBy = undefined }
+          }
+          return {
+            target,
+            subscribedAt: Number(r.subscribed_at) || 0,
+            ...(subscribedBy ? { subscribedBy } : {}),
+          }
+        })
+        if (typeof data.has_more !== 'boolean') throw invalid()
+        const hasMore = data.has_more
+        const nextCursorRaw = typeof data.next_cursor === 'string' ? data.next_cursor.trim() : ''
+        if (hasMore && (!items.length || !nextCursorRaw || nextCursorRaw.length > 256 || /[\s\r\n]/.test(nextCursorRaw) || nextCursorRaw === cursor.after)) throw invalid()
+        result = {
+          items,
+          totalCount: Number(data.total_count) || items.length,
+          hasMore,
+          ...(hasMore ? { nextCursor: codec.seal(JSON.stringify({ scope, after: nextCursorRaw }), 'world-subscriptions-following') } : {}),
+        } satisfies WorldSubscriptionFollowingList
+        break
+      }
+      case 'batch-set': {
+        if (!Array.isArray(input.identities) || input.identities.length === 0 || input.identities.length > 32 || !/^[A-Za-z0-9_-]{16,128}$/.test(input.requestUid)) throw invalid()
+        const target = await resolve(input.target)
+        const identities = await Promise.all(input.identities.map(async item => {
+          if (typeof item.active !== 'boolean') throw invalid()
+          if (item.kind === 'person') return { kind: 'person' as const, id: String(session.userId), active: item.active }
+          if (item.kind === 'team') return { kind: 'team' as const, id: String(await this.ports.teamID(item.teamRef, session.userId)), active: item.active }
+          throw invalid()
+        }))
+        const data = await post('batch-set', { request_uid: input.requestUid, target, identities })
+        result = { ok: true, personalSubscribed: data.personal_subscribed === true, subscribedCount: Number(data.subscribed_count) || 0 }
+        break
+      }
       case 'notifications': {
         const teams = (await this.ports.teams(signal)).filter(t => t.currentUserRole === 'owner' || t.currentUserRole === 'admin')
         if (teams.length > 50) throw new ArkmePluginError('world-subscription-team-limit', '管理的团队过多，暂时无法合并订阅通知', false, 400)
@@ -128,6 +182,23 @@ export class WorldSubscriptionService {
     if (values.length > 100) throw invalid()
     const rows = await this.profiles.publicProfileSummariesByUserIds(values, session, signal)
     return new Map([...rows].map(([id, p]) => [id, p.displayName || '即我用户']))
+  }
+  private subjectView(raw: unknown): WorldSubscriptionSubject {
+    const v = obj(raw)
+    const p = principal({ kind: v.kind, id: v.id })
+    const rawName = typeof v.name === 'string' ? v.name.trim() : ''
+    const fallback = p.kind === 'team' ? '即我团队' : '即我用户'
+    const name = rawName && rawName !== 'Arkme用户' ? rawName : fallback
+    const jotmoId = typeof v.jotmo_id === 'string' && v.jotmo_id.trim() ? v.jotmo_id.trim() : undefined
+    const numericId = Number(p.id)
+    const userId = p.kind === 'person' && Number.isSafeInteger(numericId) && numericId > 0 ? numericId : undefined
+    return {
+      ...p,
+      name,
+      available: v.available !== false,
+      ...(userId !== undefined ? { userId } : {}),
+      ...(jotmoId !== undefined ? { jotmoId } : {}),
+    }
   }
   private subject(p: Principal, teams: Record<string, unknown>[], people: Map<number, string>): WorldSubscriptionSubject {
     if (p.kind === 'person') { const userId = positive(Number(p.id)); return { ...p, userId, name: people.get(userId) ?? '即我用户', available: people.has(userId) } }

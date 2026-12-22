@@ -4,7 +4,7 @@ import {teamChangeAffectsConversationPreview} from './team-source-read.js'
 import { mergeTeamNotificationPolicy } from '../team-notification-contract.js'
 import { callArkme } from './api.js'
 import { subscribeTeamMessageChanges,subscribeTeamWorkspaceChanges } from './team-messaging-events.js'
-import type { TeamChannel, TeamConversation, TeamPage, TeamSide, TeamConversationReadState } from '../team-app-contract.js'
+import { hasTeamDirectEntry, type TeamChannel, type TeamConversation, type TeamPage, type TeamSide, type TeamConversationReadState } from '../team-app-contract.js'
 import { teamDirectoryPreferences, teamEntryHidden, teamEntryPinned, type TeamDirectoryPreferences } from './team-directory-preferences.js'
 import { openedTeamConversations, mergeOpenedTeamConversation } from './team-opened-conversations.js'
 import { TeamPreviewRetryScheduler } from './team-preview-retry.js'
@@ -247,7 +247,7 @@ export function startTeamDirectory(key: string): () => void {
           }))
           // A pin does not activate a preview. Only publication or a validated
           // member-initiated contact can appear outside the ordinary page.
-          extra.push(...batch.flat().filter(c => c.lastSeq > 0 || c.side === 'team' && c.memberInitiated === true))
+          extra.push(...batch.flat().filter(hasTeamDirectEntry))
         }
         if (!preferencesCurrent()) return
         for (const c of extra) if (!pins.has(c.key) && allowed(c)) pins.set(c.key, c)
@@ -322,7 +322,7 @@ export function groupTeamConversations(conversations: readonly TeamConversation[
     const rows = [...group.values()].sort((a,b)=>b.updatedAt-a.updatedAt || a.key.localeCompare(b.key)), latest = rows[0]!
     const unread = rows.reduce((count,c)=>count+Math.max(0,c.unread),0)
     const attentionUnread = rows.reduce((count,c)=>count+(c.notificationPolicy?.muted?0:Math.max(0,c.unread)),0)
-    return {key,channel:latest.channel,conversations:rows,latest,activeAt:latest.updatedAt,hasPublished:rows.some(c=>c.lastSeq>0),groupCount:0,unread,attentionUnread,hasMutedUnread:rows.some(c=>c.notificationPolicy?.muted===true&&c.unread>0),unreadExact:complete}
+    return {key,channel:latest.channel,conversations:rows,latest,activeAt:latest.updatedAt,hasPublished:rows.some(hasTeamDirectEntry),groupCount:0,unread,attentionUnread,hasMutedUnread:rows.some(c=>c.notificationPolicy?.muted===true&&c.unread>0),unreadExact:complete}
   })
   for(const folder of workspaceFolders) {
     const folderAttention = folder.effectiveUnread !== undefined ? Math.min(folder.unread, Math.max(0, folder.effectiveUnread)) : folder.unread

@@ -59,11 +59,29 @@ export interface TeamConversationPreview {
   recallOwn?: boolean
   recallSenderName?: string
 }
+export interface TeamPeerTeam {
+  teamId: string
+  name: string
+  jotmoId?: string
+  avatarUrl?: string
+  imageRef?: string
+  imageKey?: string
+}
+export interface TeamWorldPost {
+  recordRef: string
+  authorKind: 'person' | 'team'
+  authorName: string
+  publishedAt: number
+  previewText: string
+  alertSeq: number
+}
 export interface TeamConversation {
   sourceOnly?:boolean
   hasGroupSources?:boolean
 	/** Backend-confirmed member contact, independent of first publication. */
 	memberInitiated?: boolean
+  channelKind?: string
+  peerTeam?: TeamPeerTeam
   entryKey?: string
   ref: string; key: string; channel: TeamChannel; visitor?: TeamIdentity; side: TeamSide
   lastSeq: number; latestTeamReplySeq: number; myReadSeq: number; unread: number; needsReply: boolean
@@ -77,7 +95,11 @@ export interface TeamConversation {
   worldAlertUnread?: number
 }
 export function hasTeamDirectEntry(conversation: TeamConversation): boolean {
-  return conversation.lastSeq > 0 || conversation.side === 'team' && conversation.memberInitiated === true
+  return conversation.lastSeq > 0
+    || conversation.side === 'team' && conversation.memberInitiated === true
+    || (conversation.worldAlertAt ?? 0) > 0
+    || Boolean(conversation.worldAlertPreview)
+    || conversation.channelKind === 'team_subscription'
 }
 export interface TeamMention { personRef: string; displayName: string; startIndex: number; length: number }
 export interface TeamContent { mentions?: TeamMention[]; text_content: string; title?: string; template_kind: number; display_kind?: number; content_payload?: Record<string, unknown> }
@@ -100,7 +122,7 @@ export interface TeamMessage {
   localMarkRef?: string
 }
 export interface TeamPage<T> { items: T[]; hasMore: boolean; nextCursor?: string }
-export interface TeamTimeline { conversation: TeamConversation; messages: TeamMessage[]; hasMore: boolean; beforeSeq: number }
+export interface TeamTimeline { conversation: TeamConversation; messages: TeamMessage[]; worldPosts?: TeamWorldPost[]; readOnly?: boolean; hasMore: boolean; beforeSeq: number }
 export interface TeamOpen { channel: TeamChannel; openInbox: boolean; conversation?: TeamConversation }
 export interface TeamSendResult { message?: TeamMessage; reason?: string }
 export interface TeamReceiptMember extends TeamIdentity { key?: string; isMe?: boolean; read?: boolean; readAt?: number }

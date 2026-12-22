@@ -1,7 +1,9 @@
 // PARITY_SPEC: docs/feature-parity/team-group-owner.md (跨端对齐必读：团队工作区群聊首屏置顶状态提示与群主标签)
 import {useCallback,useEffect,useLayoutEffect,useRef,useState,useSyncExternalStore} from 'react'
 import {ArrowLeft} from '@phosphor-icons/react/dist/icons/ArrowLeft'
+import {GlobeHemisphereEast} from '@phosphor-icons/react/dist/icons/GlobeHemisphereEast'
 import {UserPlus} from '@phosphor-icons/react/dist/icons/UserPlus'
+import {WorldSubscriptionManager} from './WorldSubscriptions.js'
 import {TeamEntryRemovalList} from './TeamEntryRemovalFeedback.js'
 import {useTeamConversationEntryActions} from './TeamConversationEntryActions.js'
 import {ArkmePinnedCorner} from './ArkmePinnedCorner.js'
@@ -33,7 +35,7 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
   const initialCached=useRef<TeamWorkspaceCacheEntry|null|undefined>(undefined)
   if(initialCached.current===undefined)initialCached.current=readTeamWorkspaceCache(accountKey,initialChannel?.jotmoId,teamRef)??null
   const [channel,setChannel]=useState(initialChannel),[rows,setRows]=useState<TeamWorkspaceEntry[]>(()=>initialCached.current?.rows??[]),[page,setPage]=useState<TeamWorkspacePage|undefined>(()=>initialCached.current?.page),[loading,setLoading]=useState(false),[error,setError]=useState(''),[pinRows,setPinRows]=useState<TeamWorkspaceEntry[]>(()=>initialCached.current?.pinRows??[]),[showRemoved,setShowRemoved]=useState(false)
-  const [invites,setInvites]=useState<TeamGroupInvite[]>(()=>initialCached.current?.invites??[]),[inviteBusy,setInviteBusy]=useState('')
+  const [invites,setInvites]=useState<TeamGroupInvite[]>(()=>initialCached.current?.invites??[]),[inviteBusy,setInviteBusy]=useState(''),[subscriptionsOpen,setSubscriptionsOpen]=useState(false)
   const controller=useRef<AbortController>(),lifecycle=useRef<AbortController>(),refreshPending=useRef(false),latest=useRef<TeamWorkspacePage|undefined>(initialCached.current?.page),rowsRef=useRef<TeamWorkspaceEntry[]>(initialCached.current?.rows??[]),syncedAtRef=useRef<number>(initialCached.current?.fetchedAt??0),channelRef=useRef<TeamChannel|undefined>(initialChannel),scroll=useRef<HTMLDivElement>(null),sentinel=useRef<HTMLDivElement>(null),restored=useRef(false)
   channelRef.current=channel
   const previewRetry=useRef<TeamPreviewRetryScheduler>()
@@ -176,6 +178,13 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
     const cached=readTeamWorkspaceCache(accountKey,channelRef.current?.jotmoId,teamRef)
     if(!isTeamWorkspaceCacheFresh(cached,teamRef)) {
       void load()
+    } else if (channelRef.current?.jotmoId && cached) {
+      const teamConvs = readTeamDirectory(accountKey).items.filter(c => c.side === 'team' && c.channel.jotmoId === channelRef.current!.jotmoId)
+      const hasNewerConv = teamConvs.some(c => Math.max(c.updatedAt, c.worldAlertAt ?? 0) > cached.fetchedAt)
+      if (hasNewerConv) {
+        markTeamWorkspaceCacheDirty(accountKey)
+        void load()
+      }
     }
     void loadInvites(life.signal)
     const stop=subscribeTeamMessageChanges(account=>{if(account===accountKey){markTeamWorkspaceCacheDirty(accountKey);void load();void loadInvites(life.signal)}})
@@ -206,7 +215,8 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
     <header data-arkme-window-drag-region="conversation" style={{minHeight:64,flex:'none',display:'flex',alignItems:'center',gap:8,padding:'0 16px',boxSizing:'border-box'}}>
       <button type="button" data-arkme-feedback="neutral" aria-label={tr('返回 Arkme 会话列表')} onClick={onBack} style={{width:30,height:30,display:'grid',placeItems:'center',padding:0,border:0,borderRadius:8,background:'transparent',color:'inherit',cursor:'pointer'}}><ArrowLeft size={20}/></button>
       <h2 style={{fontSize:15,lineHeight:'24px',fontWeight:500,margin:0,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{channel?.name??tr('团队对话')}</h2>
-      <button type="button" data-arkme-feedback="neutral" aria-label={tr('联系用户')} disabled={!channel} style={{marginLeft:'auto',width:32,height:32,display:'grid',placeItems:'center',padding:0,border:0,borderRadius:8,background:'transparent',color:'inherit',cursor:'pointer'}} onClick={()=>openTeamOutbound({accountKey,teamJotmoId:channel?.jotmoId})}><UserPlus size={20}/></button>
+      <button type="button" data-arkme-feedback="neutral" aria-label={tr('团队订阅')} title={tr('团队订阅')} disabled={!channel} style={{marginLeft:'auto',width:32,height:32,display:'grid',placeItems:'center',padding:0,border:0,borderRadius:8,background:'transparent',color:'inherit',cursor:'pointer'}} onClick={()=>setSubscriptionsOpen(true)}><GlobeHemisphereEast size={20}/></button>
+      <button type="button" data-arkme-feedback="neutral" aria-label={tr('联系用户')} disabled={!channel} style={{width:32,height:32,display:'grid',placeItems:'center',padding:0,border:0,borderRadius:8,background:'transparent',color:'inherit',cursor:'pointer'}} onClick={()=>openTeamOutbound({accountKey,teamJotmoId:channel?.jotmoId})}><UserPlus size={20}/></button>
     </header>
     <ArkmeOverlayScrollArea ref={scroll} aria-label={tr('团队会话列表')} style={{padding:'0 6px 8px'}} onScroll={e=>{if(restored.current)arkmeUi.rememberTeamDirectoryScroll(scope,e.currentTarget.scrollTop)}}>
       {(!page&&loading&&visibleRows.length>0)&&<div role="status" style={{display:'flex',alignItems:'center',justifyContent:'space-between',gap:8,margin:'2px 6px 6px',padding:'6px 10px',borderRadius:8,background:arkmeTheme.subtle,color:arkmeTheme.secondary,fontSize:12}}>{tr('正在同步团队群聊…')}</div>}
@@ -232,6 +242,7 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
       {page?.complete&&!visibleRows.length&&!page.hasMore&&!error&&<p className="team-empty">{tr('还没有团队对话')}</p>}
       {page?.hasMore&&page.complete&&<div ref={sentinel} style={{minHeight:28,textAlign:'center',fontSize:12,color:arkmeTheme.secondary}}><button type="button" disabled={loading} onClick={()=>{void load(true)}}>{tr(loading?'正在加载更多…':'加载更多')}</button></div>}
     </ArkmeOverlayScrollArea>
+    {subscriptionsOpen&&channel&&<WorldSubscriptionManager account={accountKey} initialTeam={channel.jotmoId} initialTab="team-following" onClose={()=>setSubscriptionsOpen(false)}/>}
   </section>
 }
 

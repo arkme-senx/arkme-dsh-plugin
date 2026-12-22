@@ -9,9 +9,10 @@ import { arkmeUi } from './ui-controller.js'
 import { tr } from './locale.js'
 
 /** All people use the same card/menu; identity is bound to the authorized conversation. */
-export function useTeamVisitorActions({ conversation, accountKey, onRecords, onOpen, resolveIdentity, onMention }: {
+export function useTeamVisitorActions({ conversation, accountKey, onRecords, onOpen, resolveIdentity, onMention, onError }: {
   conversation: TeamConversation; accountKey: string; onRecords(person?: TeamIdentity, mode?: 'owner' | 'mentioned'): void; onMention?(person: TeamIdentity): void; onOpen(): void
   resolveIdentity?(identity: TeamIdentity): TeamIdentity
+  onError?(message: string): void
 }) {
   const [selected, setSelected] = useState<{ identity: TeamIdentity; visitor: boolean }>()
   const [profile, setProfile] = useState(false), [menu, setMenu] = useState<{ x: number; y: number }>()
@@ -41,6 +42,33 @@ export function useTeamVisitorActions({ conversation, accountKey, onRecords, onO
       if (request.current === controller) { request.current = undefined; setBusy(false) }
     }
   }
+  const openWorld = async () => {
+    if (request.current) return
+    const controller = new AbortController(); request.current = controller
+    setBusy(true); setError('')
+    try {
+      const internal = selected?.visitor === false
+      const result = await callArkme<{ userId: number | string }>(internal ? 'team.app.person.world-target' : 'team.app.visitor.world-target', {
+        conversationRef: conversation.ref, expectedAccountKey: accountKey,
+        ...(internal ? { personRef: visitor?.personRef } : {}),
+      }, controller.signal)
+      if (!controller.signal.aborted) {
+        const uid = Number(result.userId)
+        if (!Number.isSafeInteger(uid) || uid <= 0) throw new Error(tr('当前世界接口暂不支持此用户标识'))
+        setProfile(false)
+        arkmeUi.showUserWorld({ userId: uid, displayName: name, ...(visitor?.imageRef ? { avatarRef: visitor.imageRef } : {}) })
+      }
+    } catch (caught) {
+      if (!controller.signal.aborted) {
+        const message = caught instanceof Error ? caught.message : tr('暂时无法打开TA的世界')
+        setError(message)
+        if (onError) onError(message)
+        else setProfile(true)
+      }
+    } finally {
+      if (request.current === controller) { request.current = undefined; setBusy(false) }
+    }
+  }
   const openProfile = (identity?: TeamIdentity) => {
     if (conversation.side !== 'team' || identity && !identity.personRef) return
     document.getSelection()?.removeAllRanges()
@@ -60,7 +88,7 @@ export function useTeamVisitorActions({ conversation, accountKey, onRecords, onO
     layer: conversation.side !== 'team' ? null : <>
       {menu && <div style={{ position: 'fixed', width: 0, height: 0 }}><ArkmeActionMenu
         label={tr('{v0} 的成员操作', { v0: name })} point={menu} autoFocus onClose={() => setMenu(undefined)}
-        actions={[...(visitor?.personRef && !visitor.isMe && onMention ? [{id:'mention',label:`@${name}`,onSelect:()=>{setMenu(undefined);onMention(visitor)}}] : []), ...(visitor?.personRef ? [{id:'mentioned-records',label:tr(visitor.isMe ? '@我的快记' : '@TA的快记'),onSelect:()=>{setMenu(undefined);onRecords(visitor,'mentioned')}}] : []), { id: 'owner-records', label: tr(visitor?.isMe ? '看我的快记' : '看TA的快记'), onSelect: () => { setMenu(undefined); onRecords(selected?.visitor === false ? visitor : undefined) } }]} /></div>}
+        actions={[...(visitor?.personRef && !visitor.isMe && onMention ? [{id:'mention',label:`@${name}`,onSelect:()=>{setMenu(undefined);onMention(visitor)}}] : []), ...(visitor?.personRef ? [{id:'mentioned-records',label:tr(visitor.isMe ? '@我的快记' : '@TA的快记'),onSelect:()=>{setMenu(undefined);onRecords(visitor,'mentioned')}}] : []), { id: 'owner-records', label: tr(visitor?.isMe ? '看我的快记' : '看TA的快记'), onSelect: () => { setMenu(undefined); onRecords(selected?.visitor === false ? visitor : undefined) } }, ...(!visitor?.isMe && (selected?.visitor !== false || visitor?.personRef) ? [{ id: 'world', label: tr('TA的世界'), onSelect: () => { setMenu(undefined); void openWorld() } }] : [])]} /></div>}
       {profile && <ArkmeMemberProfileCard copyLinkTarget={{ kind: 'team-person', conversationRef: conversation.ref, ...(selected?.visitor === false && visitor?.personRef ? { personRef: visitor.personRef } : {}) }} member={{ displayName: name, ...(visitor?.imageRef ? { avatarRef: visitor.imageRef } : {}) }}
         imagePort={teamAvatarImages} imageKey={visitor?.imageKey} hideSend={visitor?.isMe === true} busy={busy} closeWhileBusy error={error} onClose={close} onSend={() => { void openPrivate() }} />}
     </>,

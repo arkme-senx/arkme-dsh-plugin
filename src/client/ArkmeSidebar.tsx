@@ -8397,7 +8397,7 @@ export function ArkmeSurface({
   }, [groupSelfRole, source])
   const openMemberProfile = useCallback((member: MemberActionTarget) => {
     setMemberContactError('')
-    if (source?.kind !== 'group_chat') return
+    if (source?.kind !== 'group_chat' && (source?.kind !== 'private_chat' || member.isSelf)) return
     setMemberMenu(undefined)
     setBotMenu(undefined)
     setMemberEventProfile(undefined)
@@ -11215,6 +11215,13 @@ export function ArkmeSurface({
                         showAvatar={showMessageAvatars}
                         accountKey={authenticatedAccountKey ?? ''}
                         selected={worldDetail?.timelineRecordRef === row.recordRef}
+                        {...(source?.kind === 'private_chat' && row.isOwn !== true && source.peerUserId !== undefined && source.peerUserId > 0 ? {
+                          onOpenAuthor: () => arkmeUi.showUserWorld({
+                            userId: source.peerUserId!,
+                            displayName: source.displayName || row.authorName || tr('即我用户'),
+                            ...(source.avatarRef ? { avatarRef: source.avatarRef } : {}),
+                          }),
+                        } : {})}
                         onOpenDetail={(item, timelineRef) => timelineActions.current.openWorldDetail(item, timelineRef)}
                       />
                     </li>
@@ -11239,7 +11246,7 @@ export function ArkmeSurface({
                         header={source?.kind === 'group_chat' && !row.recall.own ? <ArkmeTimelineMessageHeader item={presentation} /> : undefined}
                         avatar={showMessageAvatars ? <MessageAvatar label={sender}
                           {...(avatarRef ? { avatarRef } : {})} {...(memberTarget ? { member: memberTarget } : {})}
-                          profileEnabled={source?.kind === 'group_chat'}
+                          profileEnabled={source?.kind === 'group_chat' || (source?.kind === 'private_chat' && memberTarget?.isSelf === false)}
                           hoverEnabled={source?.kind === 'group_chat' || (source?.kind === 'private_chat' && memberTarget?.isSelf === false)}
                           onOpen={(...args) => timelineActions.current.openMemberProfile(...args)}
                           onContextMenu={(...args) => timelineActions.current.openMemberMenu(...args)}
@@ -11312,7 +11319,7 @@ export function ArkmeSurface({
                       ...(item.senderBotDirectoryKey === undefined ? {} : { directoryKey: item.senderBotDirectoryKey }),
                       ...(avatarRef === undefined ? {} : { avatarRef }),
                     } })}
-                    profileEnabled={source?.kind === 'group_chat'}
+                    profileEnabled={source?.kind === 'group_chat' || (source?.kind === 'private_chat' && messageMember?.isSelf === false)}
                     hoverEnabled={source.kind === 'group_chat' || (source.kind === 'private_chat' && messageMember?.isSelf === false)}
                     onOpen={(...args) => timelineActions.current.openMemberProfile(...args)}
                     onContextMenu={(...args) => timelineActions.current.openMemberMenu(...args)}
@@ -11881,6 +11888,17 @@ export function ArkmeSurface({
                   <h2 style={styles.title}>{surfaceTitle}</h2>
                   {authenticated && conversationBackdropVisible && source?.kind === 'private_chat'
                     && <ArkmeMembershipBadge memberType={source.peerMemberType} />}
+                  {authenticated && conversationBackdropVisible && source?.kind === 'private_chat' && source.peerUserId !== undefined && source.peerUserId > 0 && <button
+                    type="button"
+                    data-private-open-world="true"
+                    aria-label={tr('进入 TA 的世界')}
+                    onClick={() => arkmeUi.showUserWorld({
+                      userId: source.peerUserId!,
+                      displayName: source.displayName || tr('即我用户'),
+                      ...(source.avatarRef ? { avatarRef: source.avatarRef } : {}),
+                    })}
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 4, border: `1px solid ${arkmeTheme.borderSoft}`, borderRadius: 999, padding: '2px 9px', background: arkmeTheme.subtle, color: arkmeTheme.accent, font: 'inherit', fontSize: 12, lineHeight: '18px', cursor: 'pointer', flexShrink: 0 }}
+                  ><Globe size={13} aria-hidden /><span>{tr('TA的世界')}</span></button>}
                   {isArkmeOfficialAuthor(source) && <ArkmeTopicTagBadge label={tr("官方")} />}
                   {source?.isMuted === true && <span style={styles.titleMuteIcon}><ArkmeMuteIcon size={16} /></span>}
                 </span>
@@ -12030,7 +12048,7 @@ export function ArkmeSurface({
           }}>
             {sharePrivateChatOpen && source && <SharePrivateChat key={source.sourceRef} sourceRef={source.sourceRef} name={source.displayName} onClose={()=>setSharePrivateChatOpen(false)}/>}
             {source?.kind === 'private_chat' && source.peerUserId !== undefined && source.peerUserId > 0 && <ArkmeConversationHeaderIconButton label={tr('发起群聊')} hasPopup="dialog" expanded={privateGroupCreateOpen} onClick={() => { setRelatedMenuOpen(false); setPrivateGroupCreateOpen(true) }}><UserPlus size={22} aria-hidden /></ArkmeConversationHeaderIconButton>}
-            <ConversationActionsMenu items={[conversationRecognitionAction, ...(canOpenRecallPolicy ? [recallPolicyMenuItem(() => setRecallPolicyOpen(true))] : []), ...(source?.kind === 'private_chat' && authenticatedAccountKey ? [{ id: 'copy-person-link', label: tr('复制对方链接'), icon: <span aria-hidden>↗</span>, invoke: () => { void copyIdentityShareLink(authenticatedAccountKey, { kind: 'source', sourceRef: source.sourceRef }).then(() => showMessageActionStatus(tr('链接已复制'))).catch(error => showMessageActionStatus(errorMessage(error))) } }] : []), { id: 'location', label: tr('位置'), icon: <MapPin size={20} aria-hidden />, invoke: () => { setConversationLocationOpen(true) } }, { id: 'offline-context', label: tr('线下交流'), icon: <Waveform size={20} aria-hidden />, invoke: () => { setOfflineContextOpen(true) } }, {id:'team-external-share',label:'共享为对外私聊',icon:<span>↗</span>,invoke:()=>setSharePrivateChatOpen(true)},...(privateMessageDnd ? [privateMessageDnd] : []), ...privateChatActionItems(privateActions, directAdmission, openRelatedPanel, {
+            <ConversationActionsMenu items={[...(source?.kind === 'private_chat' && source.peerUserId !== undefined && source.peerUserId > 0 ? [{ id: 'open-peer-world', label: tr('进入 TA 的世界'), icon: <Globe size={20} aria-hidden />, invoke: () => { arkmeUi.showUserWorld({ userId: source.peerUserId!, displayName: source.displayName || tr('即我用户'), ...(source.avatarRef ? { avatarRef: source.avatarRef } : {}) }) } }] : []), conversationRecognitionAction, ...(canOpenRecallPolicy ? [recallPolicyMenuItem(() => setRecallPolicyOpen(true))] : []), ...(source?.kind === 'private_chat' && authenticatedAccountKey ? [{ id: 'copy-person-link', label: tr('复制对方链接'), icon: <span aria-hidden>↗</span>, invoke: () => { void copyIdentityShareLink(authenticatedAccountKey, { kind: 'source', sourceRef: source.sourceRef }).then(() => showMessageActionStatus(tr('链接已复制'))).catch(error => showMessageActionStatus(errorMessage(error))) } }] : []), { id: 'location', label: tr('位置'), icon: <MapPin size={20} aria-hidden />, invoke: () => { setConversationLocationOpen(true) } }, { id: 'offline-context', label: tr('线下交流'), icon: <Waveform size={20} aria-hidden />, invoke: () => { setOfflineContextOpen(true) } }, {id:'team-external-share',label:'共享为对外私聊',icon:<span>↗</span>,invoke:()=>setSharePrivateChatOpen(true)},...(privateMessageDnd ? [privateMessageDnd] : []), ...privateChatActionItems(privateActions, directAdmission, openRelatedPanel, {
               busy: conversationExport?.status === 'downloading',
               processed: conversationExport?.processed ?? 0,
               invoke: () => { startConversationExport(source) },
@@ -13004,9 +13022,10 @@ export function ArkmeSurface({
           }}
         />}
         {activeConversation && visibleMemberProfile !== undefined && <ArkmeMemberProfileCard
-          copyLinkTarget={visibleMemberProfile.isSelf ? { kind: 'self' } : source ? { kind: 'member', sourceRef: source.sourceRef, memberRef: visibleMemberProfile.memberRef } : undefined}
+          copyLinkTarget={visibleMemberProfile.isSelf ? { kind: 'self' } : source?.kind === 'private_chat' ? { kind: 'source', sourceRef: source.sourceRef } : source ? { kind: 'member', sourceRef: source.sourceRef, memberRef: visibleMemberProfile.memberRef } : undefined}
           member={visibleMemberProfile}
           showTopicNickname={source?.kind === 'group_chat'}
+          hideSend={source?.kind === 'private_chat' && !visibleMemberProfile.isSelf}
           busy={privateChatBusy}
           error={memberContactError || undefined}
           closeWhileBusy

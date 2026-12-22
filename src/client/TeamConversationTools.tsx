@@ -8,6 +8,7 @@ import { CalendarBlank } from '@phosphor-icons/react/dist/icons/CalendarBlank'
 import { MagnifyingGlass } from '@phosphor-icons/react/dist/icons/MagnifyingGlass'
 import { ChartBar } from '@phosphor-icons/react/dist/icons/ChartBar'
 import { BellSlash } from '@phosphor-icons/react/dist/icons/BellSlash'
+import { GlobeHemisphereEast } from '@phosphor-icons/react/dist/icons/GlobeHemisphereEast'
 import type { TeamConversation, TeamIdentity, TeamMessage } from '../team-app-contract.js'
 import type { ArkmeOpenPrivateChatResult } from '../types.js'
 import { callArkme } from './api.js'
@@ -33,9 +34,11 @@ const button: CSSProperties = { border: 0, background: 'transparent', color: ark
 const errorText = (e: unknown) => e instanceof Error ? e.message : tr('操作失败，请重试')
 
 /** Team history reads share the server-authorized owner with Tools and SDK. */
-export function TeamConversationTools({ conversation, accountKey, host, onOpenPanel, onLocate, resolveIdentity, getReadingDate, overlayOpen, onRecallPolicy }: {
+export function TeamConversationTools({ conversation, accountKey, host, onOpenPanel, onLocate, resolveIdentity, getReadingDate, overlayOpen, onRecallPolicy, onOpenWorld, worldLabel }: {
   conversation: TeamConversation; accountKey: string; overlayOpen: boolean; host: RefObject<HTMLElement>
   onRecallPolicy?: (() => void) | undefined
+  onOpenWorld?: (() => void) | undefined
+  worldLabel?: string | undefined
   onOpenPanel(): void; onLocate(message: TeamMessage, signal: AbortSignal): Promise<void>
   resolveIdentity(identity: TeamIdentity): TeamIdentity; getReadingDate(): string | undefined
 }) {
@@ -158,6 +161,10 @@ export function TeamConversationTools({ conversation, accountKey, host, onOpenPa
     <ArkmeConversationHeaderIconButton label={tr('对话分析')} buttonRef={analysis} hasPopup="dialog" expanded={open === 'analysis'} onClick={() => toggle('analysis')}><ChartBar size={22}/></ArkmeConversationHeaderIconButton>
     <ArkmePrivateCallMenu displayName={title} personalIdentity busy={privateBusy} onStart={mediaType => void openPrivate(mediaType)}/>
     <ConversationActionsMenu anchor={menu} label={tr('更多团队对话操作')} trigger={{ open: open === 'menu', onOpenChange: value => value ? toggle('menu') : setOpen(undefined) }} onClose={() => setOpen(undefined)} items={[
+      ...(onOpenWorld ? [{
+        id: 'open-world', label: worldLabel ?? tr('进入 TA 的世界'), icon: <GlobeHemisphereEast size={20} aria-hidden />,
+        invoke: () => { setOpen(undefined); onOpenWorld() },
+      }] : []),
       recognitionAction,
       {
         id: 'message-dnd', label: tr('消息免打扰'), icon: <BellSlash size={20} aria-hidden />,
