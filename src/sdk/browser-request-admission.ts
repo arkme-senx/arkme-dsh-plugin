@@ -29,12 +29,25 @@ const localFastOperations = new Set([
   'recordings.cache.calendar',
   'recordings.cache.surface-state',
 ])
+const imageOperations = new Set([
+  'codex.image.read',
+  'image.read',
+  'team.codex.image',
+  'world.image.read',
+])
 function limit(concurrency: number) {
   return { maxConcurrent: concurrency, maxQueued: 256, ratePerSecond: Number.MAX_SAFE_INTEGER, burst: Number.MAX_SAFE_INTEGER }
 }
 function pool() {
-  return new ArkmeRequestCoordinator({ maxConcurrent: 5, maxQueued: 256,
-    laneLimits: { write: limit(2), image: limit(4) }, defaultServiceLimit: limit(5) })
+  return new ArkmeRequestCoordinator({
+    maxConcurrent: 5,
+    maxQueued: 256,
+    // Keep 4 ordinary non-write slots under service 'oss' (reserving slot 5 for write and socket 6 for Harness SSE),
+    // while capping image/avatar reads at 2 so slow avatars in large groups cannot starve interactive RPCs (e.g. world.record.previews).
+    laneLimits: { write: limit(2), 'interactive-read': limit(4), image: limit(2) },
+    serviceLimits: { oss: limit(4) },
+    defaultServiceLimit: limit(5),
+  })
 }
 
 /** Keep four ordinary slots, reserve one for delivery/local-fast ops, and leave one for Harness SSE. */
@@ -47,7 +60,12 @@ export async function runArkmeBrowserRequest<T>(operation: string, signal: Abort
   const shared = owner as unknown as { [key: symbol]: ArkmeRequestCoordinator | undefined }
   const selected = shared[key] ??= pool()
   // Local priority lanes only: no request key, caching, replay or upstream pacing.
-  const lane = criticalOperations.has(operation) || localFastOperations.has(operation) || operation.startsWith('auth.') ? 'write' : 'image'
-  return await selected.run({ scope: 'loopback', service: 'other', lane,
+  const lane = criticalOperations.has(operation) || localFastOperations.has(operation) || operation.startsWith('auth.')
+    ? 'write'
+    : imageOperations.has(operation)
+      ? 'image'
+      : 'interactive-read'
+  const service = lane === 'write' ? 'other' : 'oss'
+  return await selected.run({ scope: 'loopback', service, lane,
     ...(signal ? { signal } : {}), operation: async requestSignal => await work(requestSignal) })
 }

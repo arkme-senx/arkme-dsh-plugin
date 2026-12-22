@@ -595,6 +595,22 @@ function stringListParam(params: Record<string, unknown>, key: string): string[]
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []
 }
 
+function worldRecordPreviewRefsParam(params: Record<string, unknown>): string[] {
+  const raw = params.recordRefs
+  if (!Array.isArray(raw)) {
+    throw new ArkmePluginError('world-preview-invalid', '批量预览参数无效', false, 400)
+  }
+  if (raw.length > 12) {
+    throw new ArkmePluginError('world-preview-invalid', '批量预览数量过多', false, 400)
+  }
+  for (const item of raw) {
+    if (typeof item !== 'string') {
+      throw new ArkmePluginError('world-preview-invalid', '批量预览参数无效', false, 400)
+    }
+  }
+  return raw as string[]
+}
+
 function messageActionRefsParam(params: Record<string, unknown>): string[] {
   const values = stringListParam(params, 'actionRefs')
   if (values.some(value => value.length > MAX_MESSAGE_ACTION_REF_CHARS)) {
@@ -3114,6 +3130,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     case 'world.subscriptions': return await service.worldSubscriptions(params as unknown as import('./world-subscription-contract.js').WorldSubscriptionRequest, requestSignal)
     case 'world.publications': return await service.worldPublications(params as unknown as import('./world-publication-contract.js').WorldPublicationRequest, requestSignal)
     case 'world.record.read': return await service.readWorldRecord(stringParam(params, 'recordRef'), requestSignal)
+    case 'world.record.previews': return await service.readWorldRecordPreviews(worldRecordPreviewRefsParam(params), requestSignal)
     case 'world.share': return await service.shareWorldRecord(stringParam(params, 'recordRef'), numberParam(params, 'expectedUserId', 0), requestSignal)
     case 'world.external-index-setting.get': {
       const expectedUserId = numberParam(params, 'expectedUserId', 0)

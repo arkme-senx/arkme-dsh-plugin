@@ -102,3 +102,32 @@ it('routes local SQLite/metadata fast operations to the reserved write lane with
   await Promise.all([...slowImages, queuedOrdinary])
   expect(entered.at(-1)).toBe('queued-read')
 })
+it('caps image reads at 2 slots so slow avatars cannot starve interactive world previews or writes', async () => {
+  browser()
+  const releases: Array<() => void> = [], entered: string[] = []
+  const work = (label: string) => async () => { entered.push(label); await new Promise<void>(r => releases.push(r)); return label }
+  const images = Array.from({ length: 5 }, (_, i) => run('image.read', undefined, work(`img-${i}`)))
+  await vi.waitFor(() => expect(entered).toEqual(['img-0', 'img-1']))
+
+  const previews = [
+    run('world.record.previews', undefined, work('preview-0')),
+    run('world.record.previews', undefined, work('preview-1')),
+    run('world.record.previews', undefined, work('preview-2')),
+  ]
+  await vi.waitFor(() => expect(entered).toEqual(['img-0', 'img-1', 'preview-0', 'preview-1']))
+
+  const writeOp = run('files.send', undefined, async () => { entered.push('send'); return 'sent' })
+  await expect(writeOp).resolves.toBe('sent')
+  expect(entered).toEqual(['img-0', 'img-1', 'preview-0', 'preview-1', 'send'])
+
+  // Releasing one slot must admit queued interactive preview-2 ahead of queued img-2..img-4.
+  releases.shift()!()
+  await vi.waitFor(() => expect(entered.at(-1)).toBe('preview-2'))
+
+  await vi.waitFor(() => {
+    while (releases.length > 0) releases.shift()!()
+    expect(entered).toHaveLength(9)
+  })
+  while (releases.length > 0) releases.shift()!()
+  await Promise.all([...images, ...previews])
+})

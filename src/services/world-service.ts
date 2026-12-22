@@ -480,7 +480,7 @@ export class WorldService {
     const epoch = this.epoch, session = await this.runtime.requireSession()
     const data = await this.runtime.post<Record<string, unknown>>(this.runtime.config.worldBaseUrl, '/api/public/v1/world/previews', {
       items: refs.map(ref => ({ record_uid: ref.recordUID, ancestor_uid: ref.ancestorUID })),
-    }, undefined, [200], signal)
+    }, undefined, [200], signal, false, { lane: 'interactive-read' })
     if (!Array.isArray(data.items) || data.items.length !== refs.length) throw new ArkmePluginError('world-preview-invalid', '预览返回异常', false, 502)
     const raw = data.items.map((value, i) => {
       if (value === null) return undefined
@@ -489,10 +489,86 @@ export class WorldService {
       return item
     })
     const avatars = await this.resolveWorldAvatarUrls(raw.filter((v): v is Record<string, unknown> => !!v), session, signal)
-    const out = await Promise.all(raw.map(value => value ? this.worldFeedItem(value, session.userId, avatars, signal) : undefined))
+    const out = await Promise.all(raw.map(value => value ? this.worldFeedItem(value, session.userId, avatars, signal, { extensionShareLane: 'interactive-read' }) : undefined))
     signal?.throwIfAborted()
     if (epoch !== this.epoch || (await this.runtime.requireSession()).userId !== session.userId) throw new ArkmePluginError('world-account-changed', '账号状态已变化', false, 409)
     return out.map(item => item ?? undefined)
+  }
+
+  /**
+   * Batch-hydrate opaque chat timeline World card refs (`atw1.*` or live `arkme-world-record-v1.*`)
+   * via the existing `/api/public/v1/world/previews` endpoint in one interactive-read round-trip.
+   * Returns a 1:1 array matching `recordRefs`, with `null` for withdrawn/unavailable/invalid entries.
+   */
+  async readWorldRecordPreviews(recordRefs: readonly string[], signal?: AbortSignal): Promise<(ArkmeWorldFeedItem | null)[]> {
+    if (recordRefs.length > 12) throw new ArkmePluginError('world-preview-invalid', '批量预览数量过多', false, 400)
+    if (recordRefs.length === 0) return []
+    const epoch = this.epoch
+    const session = await this.runtime.requireSession()
+    const needsCodec = recordRefs.some(ref => ref.trim().startsWith('atw1.'))
+    const codec = needsCodec
+      ? new TimelineTokenCodec(await this.runtime.stateStore.uniqueCode(), JSON.stringify([this.runtime.config.environment, session.userId]))
+      : undefined
+    const uidByIndex: Array<string | undefined> = new Array(recordRefs.length).fill(undefined)
+    const uniqueUids: string[] = []
+    const uniqueIndexByUid = new Map<string, number>()
+    for (let i = 0; i < recordRefs.length; i++) {
+      const normalized = recordRefs[i]!.trim()
+      if (normalized === '') continue
+      let uid = ''
+      try {
+        uid = normalized.startsWith('atw1.')
+          ? codec!.open(normalized, 'world-record').trim()
+          : this.openWorldRecordRef(normalized, session.userId).recordUid.trim()
+      } catch {
+        // Isolate invalid/expired refs to their own slot without failing valid siblings in the batch.
+        continue
+      }
+      if (uid === '') continue
+      uidByIndex[i] = uid
+      if (!uniqueIndexByUid.has(uid)) {
+        uniqueIndexByUid.set(uid, uniqueUids.length)
+        uniqueUids.push(uid)
+      }
+    }
+    if (uniqueUids.length === 0) return recordRefs.map(() => null)
+    signal?.throwIfAborted()
+    const data = await this.runtime.post<Record<string, unknown>>(
+      this.runtime.config.worldBaseUrl,
+      '/api/public/v1/world/previews',
+      { items: uniqueUids.map(record_uid => ({ record_uid, ancestor_uid: '' })) },
+      undefined,
+      [200],
+      signal,
+      false,
+      { lane: 'interactive-read' },
+    )
+    if (!Array.isArray(data.items) || data.items.length !== uniqueUids.length) {
+      throw new ArkmePluginError('world-preview-invalid', '预览返回异常', false, 502)
+    }
+    const rawByUniqueIndex = data.items.map((value, i) => {
+      if (value === null || value === undefined) return undefined
+      const item = this.mixedItem(objectValue(value))
+      if (stringValue(item.record_uid) !== uniqueUids[i]!) {
+        throw new ArkmePluginError('world-preview-invalid', '预览内容不匹配', false, 502)
+      }
+      return item
+    })
+    const validRaw = rawByUniqueIndex.filter((v): v is Record<string, unknown> => v !== undefined)
+    const avatars = validRaw.length > 0 ? await this.resolveWorldAvatarUrls(validRaw, session, signal) : new Map<string, string>()
+    if (epoch !== this.epoch) throw new ArkmePluginError('world-account-changed', '账号状态已变化', false, 409)
+    const projectedUnique = await Promise.all(
+      rawByUniqueIndex.map(value => value ? this.worldFeedItem(value, session.userId, avatars, signal, { extensionShareLane: 'interactive-read' }) : undefined),
+    )
+    signal?.throwIfAborted()
+    if (epoch !== this.epoch || (await this.runtime.requireSession()).userId !== session.userId) {
+      throw new ArkmePluginError('world-account-changed', '账号状态已变化', false, 409)
+    }
+    return uidByIndex.map(uid => {
+      if (uid === undefined) return null
+      const idx = uniqueIndexByUid.get(uid)
+      return idx === undefined ? null : (projectedUnique[idx] ?? null)
+    })
   }
 
   /** Project already visibility-checked public DTOs without duplicating identifiers. */
