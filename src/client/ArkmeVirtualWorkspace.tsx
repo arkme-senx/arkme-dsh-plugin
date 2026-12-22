@@ -1054,8 +1054,16 @@ export function ArkmeNavigation({
   )
   const [initialCache] = useState(readLastNavigationCache)
   const cacheRef = useRef<ArkmeNavigationCache | undefined>(initialCache)
-  const authenticatedUserIdRef = useRef<number | undefined>(initialCache?.userId)
-  const [directoryAccountKey, setDirectoryAccountKey] = useState<string>()
+  const authenticatedUserIdRef = useRef<number | undefined>(
+    authState.auth?.status === 'authenticated' && authState.auth.userId !== undefined
+      ? authState.auth.userId
+      : initialCache?.userId,
+  )
+  const [directoryAccountKey, setDirectoryAccountKey] = useState<string | undefined>(() => (
+    authState.auth?.status === 'authenticated' && authState.auth.userId !== undefined
+      ? `${authState.auth.environment}:${String(authState.auth.userId)}`
+      : undefined
+  ))
   const directoryRequestAbortRef = useRef<AbortController>()
   const topicCreateRequestRef = useRef(false)
   const rootRowElementsRef = useRef(new Map<string, HTMLElement>())
@@ -1125,7 +1133,7 @@ export function ArkmeNavigation({
   }, [reactionAccount, chatDirectory.baselineReady, chatDirectory.sources])
   const [directory, setDirectory] = useState<ArkmeSourceDirectory>('root')
   const [sources, setSources] = useState<ArkmeSourceItem[]>(
-    [],
+    () => arkmeChatDirectory.getSnapshot().sources,
   )
   const botPinMigration = useRef<Promise<void> | undefined>(undefined)
   const lastSelectedBotProjectionRef = useRef<ArkmeBotSummary>()

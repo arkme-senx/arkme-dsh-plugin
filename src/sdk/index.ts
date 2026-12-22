@@ -1998,6 +1998,24 @@ export class ArkmeSdk {
     }
   }
 
+  /** Batch-probe locally cached avatars without starting upstream requests. */
+  async readCachedImages(
+    imageRefs: readonly string[],
+    options: { thumbnail?: boolean; maxBytes?: number; signal?: AbortSignal } = {},
+  ): Promise<Array<ArkmeImagePayload | undefined>> {
+    if (!Array.isArray(imageRefs)) throw new TypeError('Arkme image references must be an array')
+    if (imageRefs.length === 0) return []
+    if ((await this.capabilities(options.signal)).features.imageCacheBatch !== true) {
+      throw new Error('当前 Arkme Provider 不支持批量本地头像探测，请升级')
+    }
+    const items = await this.call<Array<ArkmeImagePayload | null>>('image.cache.batch', {
+      imageRefs: [...imageRefs],
+      ...(options.thumbnail === true ? { thumbnail: true } : {}),
+      ...(options.maxBytes === undefined ? {} : { maxBytes: options.maxBytes }),
+    }, options.signal)
+    return Array.isArray(items) ? items.map(item => item ?? undefined) : imageRefs.map(() => undefined)
+  }
+
   /** Convert a Provider image payload into a browser-renderable data URL. */
   imageDataUrl(image: ArkmeImagePayload): string {
     return `data:${image.mediaType};base64,${image.dataBase64}`

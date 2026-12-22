@@ -633,6 +633,22 @@ export class ConversationDirectoryService {
     })
   }
 
+  /** Pure local SQLite restore (with access verification) without starting an upstream scan. */
+  async readCachedOnly(signal?: AbortSignal): Promise<ArkmeSourceList | undefined> {
+    signal?.throwIfAborted()
+    const pending = (async () => {
+      await this.activate()
+      const hasCache = this.cachedDirectoryRestored || this.sourceRemovals.size > 0 || this.sources.size > 0 || this.bots.length > 0
+      return hasCache ? structuredClone(this.snapshot()) : undefined
+    })()
+    if (signal === undefined) return await pending
+    return await new Promise<ArkmeSourceList | undefined>((resolve, reject) => {
+      const abort = () => { reject(signal.reason) }
+      signal.addEventListener('abort', abort, { once: true })
+      void pending.then(resolve, reject).finally(() => { signal.removeEventListener('abort', abort) })
+    })
+  }
+
   private async recoverLocalPreviews(items: ArkmeSourceItem[], signal: AbortSignal): Promise<ArkmeSourceItem[]> {
     const read = this.readLocalTimeline
     if (!read) return items
@@ -1025,11 +1041,11 @@ export class ConversationDirectoryService {
           return updated
         }), [], this.revision, true)
         const refs = new Set(hydrated.flatMap(item => [item.avatarRef, ...(item.avatarRefs ?? [])]).filter((ref): ref is string => ref !== undefined && ref.trim() !== ''))
-        await this.warmAvatarsBounded(refs, signal)
-        if (refs.size > 0 && generation === this.generation) {
+        const updatedRefs = await this.warmAvatarsBounded(refs, signal)
+        if (updatedRefs.length > 0 && generation === this.generation) {
           this.revision++
           const page = this.snapshot([], [])
-          this.emit({ ...page, projection: { ...page.projection!, avatarRefs: [...refs] } })
+          this.emit({ ...page, projection: { ...page.projection!, avatarRefs: updatedRefs } })
         }
       }
     })().catch(() => { /* Decorations keep their last good snapshot and retry on the next directory sync. */ })
@@ -1037,18 +1053,21 @@ export class ConversationDirectoryService {
     this.avatarWork = pending
   }
 
-  private async warmAvatarsBounded(refs: ReadonlySet<string>, signal: AbortSignal): Promise<void> {
-    if (refs.size === 0) return
+  private async warmAvatarsBounded(refs: ReadonlySet<string>, signal: AbortSignal): Promise<string[]> {
+    if (refs.size === 0) return []
     const list = [...refs]
+    const updatedRefs: string[] = []
     let nextIndex = 0
     const workerCount = Math.min(AVATAR_WARM_CONCURRENCY, list.length)
     await Promise.all(Array.from({ length: workerCount }, async () => {
       while (nextIndex < list.length) {
         signal.throwIfAborted()
         const ref = list[nextIndex++]!
-        await this.warmAvatar(ref, signal).catch(() => undefined)
+        const outcome = await this.warmAvatar(ref, signal).catch(() => 'failed' as const)
+        if (outcome !== 'cached' && outcome !== 'failed') updatedRefs.push(ref)
       }
     }))
+    return updatedRefs
   }
 
   async rememberBots(items: ArkmeBotSummary[], expectedUserId: number): Promise<void> {

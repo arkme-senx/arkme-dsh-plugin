@@ -2954,14 +2954,35 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     case 'user.arkme-id.check': return await service.checkArkmeIdAvailability(stringParam(params, 'arkmeId'))
     case 'user.arkme-id.set': return await service.setArkmeIdOnce(stringParam(params, 'arkmeId'))
     case 'image.read': {
+      const thumbnail = params.thumbnail === true
       const image = params.cacheOnly === true
-        ? await service.readImage(stringParam(params, 'imageRef'), { cacheOnly: true, ...(requestSignal ? { signal: requestSignal } : {}) })
-        : await service.readImage(stringParam(params, 'imageRef'), { ...(params.refresh === true ? { refresh: true } : {}), ...(requestSignal ? { signal: requestSignal } : {}) })
+        ? await service.readImage(stringParam(params, 'imageRef'), { cacheOnly: true, ...(thumbnail ? { thumbnail: true } : {}), ...(requestSignal ? { signal: requestSignal } : {}) })
+        : await service.readImage(stringParam(params, 'imageRef'), { ...(params.refresh === true ? { refresh: true } : {}), ...(thumbnail ? { thumbnail: true } : {}), ...(requestSignal ? { signal: requestSignal } : {}) })
       return {
         mediaType: image.mediaType,
         bytes: image.bytes,
         dataBase64: Buffer.from(image.data).toString('base64'),
       }
+    }
+    case 'image.cache.batch': {
+      if (!Array.isArray(params.imageRefs)) {
+        throw new ArkmePluginError('image-batch-invalid', '批量读取本地头像参数无效', false, 400)
+      }
+      const imageRefs = params.imageRefs.map(item => typeof item === 'string' ? item : '')
+      const thumbnail = params.thumbnail === true
+      const rawMaxBytes = typeof params.maxBytes === 'number' && Number.isFinite(params.maxBytes) && params.maxBytes > 0
+        ? Math.trunc(params.maxBytes)
+        : undefined
+      const images = await service.readCachedImages(imageRefs, {
+        ...(thumbnail ? { thumbnail: true } : {}),
+        ...(rawMaxBytes === undefined ? {} : { maxBytes: rawMaxBytes }),
+        ...(requestSignal ? { signal: requestSignal } : {}),
+      })
+      return images.map(image => image === null ? null : {
+        mediaType: image.mediaType,
+        bytes: image.bytes,
+        dataBase64: Buffer.from(image.data).toString('base64'),
+      })
     }
     case 'arrangements.occurrences.events':
     case 'arrangements.occurrences.reviews.summary':
