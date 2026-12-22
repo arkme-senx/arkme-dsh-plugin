@@ -4,6 +4,7 @@ import type { ToolCallId as CallId } from '@deepseek-ai/dsh-llm'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { readSessionEvents } from '../../dsh-session-events.js'
+import { ArkmePluginError } from '../../services/service-error.js'
 
 const DEFAULT_CONFIRMATION_TTL_MILLIS = 10 * 60_000
 const MAX_PENDING_CONFIRMATIONS = 1024
@@ -34,12 +35,22 @@ type ToolExecutionResult = ReturnType<ToolDefinition['execute']>
 
 const ARKME_CONFIRMATION_CONTEXT_HOOKS = Symbol('arkme-confirmation-context-hooks')
 
+export interface ArkmeDirectUserMessage {
+  messageId: string
+  seq: number
+  text: string
+}
+
+export type ArkmeConfirmationReplyDecision = 'approved' | 'rejected' | 'unrelated'
+
 export interface ArkmeConfirmationContextHooks<PreparedContext = unknown> {
   /** Keep invocation intent separate from the business scope requiring approval. */
   confirmationRequest?(args: ToolArguments): { arguments: unknown; forcePrepare: boolean }
   prepare(args: ToolArguments, exec: ToolExecution): PreparedContext | Promise<PreparedContext>
   /** A read-only preparation may finish immediately when it contains no writes. */
   question?(args: ToolArguments, preparedContext: PreparedContext): string | undefined
+  /** Optional Host-side semantic check over direct human replies published after the confirmation question. */
+  verifyUserReply?(messages: readonly ArkmeDirectUserMessage[], preparedContext: PreparedContext): ArkmeConfirmationReplyDecision
   /** Release Host-held resources when a prepared confirmation is superseded, rejected, expired, or disposed. */
   onDiscard?(preparedContext: PreparedContext): void | Promise<void>
   execute(args: ToolArguments, exec: ToolExecution, preparedContext: PreparedContext): ToolExecutionResult
@@ -91,6 +102,7 @@ export class ArkmeConversationalConfirmation {
     forcePrepare?: boolean
     question: string | ((preparedContext: PreparedContext | undefined) => string | undefined)
     prepare?: () => PreparedContext | Promise<PreparedContext>
+    verifyUserReply?: ((messages: readonly ArkmeDirectUserMessage[], preparedContext: PreparedContext | undefined) => ArkmeConfirmationReplyDecision) | undefined
     onDiscard?: ((preparedContext: PreparedContext | undefined) => void | Promise<void>) | undefined
     execute(preparedContext: PreparedContext | undefined): Promise<Result>
   }): Promise<ArkmeConversationalConfirmationRequired | Result> {
@@ -112,26 +124,26 @@ export class ArkmeConversationalConfirmation {
       try {
         const preparedContext = input.prepare === undefined ? undefined : await input.prepare()
         if (this.pending.get(agentId) !== existing || hasLaterDirectUserInput(input.agent, startedAfterSeq)) {
-          this.discardContext(onDiscardUntyped, preparedContext)
+          await this.discardContextAsync(onDiscardUntyped, preparedContext)
           throw new Error('准备期间对话操作已变化，请重新发起确认')
         }
         let question: string | undefined
         try {
           question = typeof input.question === 'function' ? input.question(preparedContext) : input.question
         } catch (error) {
-          this.discardContext(onDiscardUntyped, preparedContext)
+          await this.discardContextAsync(onDiscardUntyped, preparedContext)
           throw error
         }
         if (question === undefined) {
           const prior = this.pending.get(agentId)
           if (prior !== undefined) {
             this.pending.delete(agentId)
-            this.discardPendingEntry(prior)
+            await this.discardPendingEntryAsync(prior)
           }
           return await input.execute(preparedContext)
         }
         if (question.trim() === '') {
-          this.discardContext(onDiscardUntyped, preparedContext)
+          await this.discardContextAsync(onDiscardUntyped, preparedContext)
           throw new Error('对话确认缺少有效操作或问题')
         }
         return this.prepare(
@@ -163,6 +175,29 @@ export class ArkmeConversationalConfirmation {
         expiresAtMillis: existing.expiresAtMillis,
       }
     }
+    if (input.verifyUserReply !== undefined) {
+      const laterMessages = directUserMessagesAfter(input.agent, published.seq)
+      if (laterMessages.length === 0) {
+        return {
+          status: 'confirmation_required',
+          question: existing.question,
+          expiresAtMillis: existing.expiresAtMillis,
+        }
+      }
+      const decision = input.verifyUserReply(laterMessages, existing.preparedContext as PreparedContext | undefined)
+      if (decision === 'rejected') {
+        this.pending.delete(agentId)
+        await this.discardPendingEntryAsync(existing)
+        throw new ArkmePluginError('confirmation-rejected', '用户已拒绝或取消该操作，已清理待确认暂存批次', false, 409)
+      }
+      if (decision === 'unrelated') {
+        return {
+          status: 'confirmation_required',
+          question: existing.question,
+          expiresAtMillis: existing.expiresAtMillis,
+        }
+      }
+    }
 
     this.pending.delete(agentId)
     if (existing.expiryTimer !== undefined) {
@@ -186,6 +221,28 @@ export class ArkmeConversationalConfirmation {
       this.pending.delete(agentId)
       this.discardPendingEntry(entry)
     }
+  }
+
+  private async discardContextAsync(
+    onDiscard: ((preparedContext: unknown) => void | Promise<void>) | undefined,
+    preparedContext: unknown,
+  ): Promise<void> {
+    if (onDiscard === undefined) return
+    try {
+      await onDiscard(preparedContext)
+    } catch {
+      // Cleanup failures must never mask the primary confirmation outcome.
+    }
+  }
+
+  private async discardPendingEntryAsync(entry: PendingConfirmation): Promise<void> {
+    if (entry.expiryTimer !== undefined) {
+      clearTimeout(entry.expiryTimer)
+      entry.expiryTimer = undefined
+    }
+    const onDiscard = entry.onDiscard
+    entry.onDiscard = undefined
+    await this.discardContextAsync(onDiscard, entry.preparedContext)
   }
 
   private discardContext(
@@ -279,8 +336,9 @@ export class ArkmeConversationalConfirmation {
   }
 }
 
-export function hasLaterDirectUserMessage(agent: Agent, preparedAfterSeq: number): boolean {
+export function directUserMessagesAfter(agent: Agent, preparedAfterSeq: number): ArkmeDirectUserMessage[] {
   const arrivalByMessageId = new Map<string, number>()
+  const collected: ArkmeDirectUserMessage[] = []
   for (const event of readSessionEvents(agent.session)) {
     if (event.type === 'agent/inbox/spliced') {
       for (const message of event.data.inserted) {
@@ -291,9 +349,21 @@ export function hasLaterDirectUserMessage(agent: Agent, preparedAfterSeq: number
       continue
     }
     if (event.type !== 'user/message' || event.data.source.kind !== 'user') continue
-    if ((arrivalByMessageId.get(event.data.id) ?? event.seq) > preparedAfterSeq) return true
+    const effectiveSeq = arrivalByMessageId.get(event.data.id) ?? event.seq
+    if (effectiveSeq <= preparedAfterSeq) continue
+    const text = event.data.content
+      .filter((block): block is { type: 'text'; text: string } =>
+        block !== null && typeof block === 'object' && block.type === 'text' && typeof (block as { text?: unknown }).text === 'string')
+      .map(block => block.text)
+      .join('\n')
+      .trim()
+    collected.push({ messageId: typeof event.data.id === 'string' ? event.data.id : '', seq: effectiveSeq, text })
   }
-  return false
+  return collected
+}
+
+export function hasLaterDirectUserMessage(agent: Agent, preparedAfterSeq: number): boolean {
+  return directUserMessagesAfter(agent, preparedAfterSeq).length > 0
 }
 
 function hasLaterDirectUserInput(agent: Agent, afterSeq: number): boolean {

@@ -2,6 +2,7 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import {
+  classifyDshFileStageUserReply,
   formatDshFileStageConfirmationQuestion,
   listSessionDirectUserAttachments,
   prepareDshFileStaging,
@@ -198,6 +199,7 @@ export const fileToolModules = [
         })
       },
       question: (_args, prepared) => formatDshFileStageConfirmationQuestion(prepared),
+      verifyUserReply: messages => classifyDshFileStageUserReply(messages),
       onDiscard: prepared => ports.fileStageSnapshotDiscard(prepared.expectedUserId, prepared.batchId),
       execute: async (_args, exec, prepared) => {
         const files = await ports.fileStageSnapshotCommit(prepared, exec.signal)

@@ -388,11 +388,15 @@ async function queryDarwinKernelFdPaths(
   signal?.throwIfAborted()
   let stdout: string
   try {
+    // Force a UTF-8 locale on macOS so lsof never octal/hex-escapes non-ASCII workspace paths when LC_ALL=C or unset.
+    const lsofEnv: NodeJS.ProcessEnv = { ...process.env, LC_CTYPE: 'UTF-8', LANG: 'en_US.UTF-8' }
+    delete lsofEnv.LC_ALL
     const executed = await execFileAsync(
       lsofPath,
       ['-nP', '-a', '-p', String(process.pid), '-d', fds.join(','), '-Fftn0'],
       {
         encoding: 'utf8',
+        env: lsofEnv,
         timeout: DARWIN_LSOF_TIMEOUT_MS,
         maxBuffer: DARWIN_LSOF_MAX_BUFFER_BYTES,
         ...(signal === undefined ? {} : { signal }),
@@ -847,6 +851,31 @@ function formatByteSize(bytes: number): string {
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`
   if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`
   return `${String(bytes)} B`
+}
+
+const REPLY_REJECT_PATTERN = /(?:取消|算了|不用|不要|别(?:暂存|导入|保存|执行|传|发|弄|做)?|拒绝|停止|放弃|不行|不可以|不对|不需要|不暂存|不导入|不确认|不同意|先不|暂不|撤回|停下|\b(?:no|nope|nah|cancel|cancelled|canceled|stop|abort|deny|denied|reject|rejected|decline|skip|never\s*mind|nevermind|don't|do\s+not)\b)/iu
+const REPLY_QUESTION_PATTERN = /(?:[?？]|吗|么|什么|哪个|为什么|多大|多少|能否|是不是|\b(?:what|why|which|how|when|where)\b)/iu
+const REPLY_APPROVE_EXACT_ZH = /^(?:(?:嗯+|好(?:的|吧|呀|的呀|嘞)?|行(?:吧|呀)?|可以(?:的|呀)?|没问题|是(?:的)?|对(?:的)?|确认|同意|批准|允许|继续|执行|暂存|导入|就按这个(?:来|办)?)(?:[，,、\s]*(?:确认|同意|批准|允许|暂存|导入|继续|执行|处理|吧|呀|谢谢|感谢|请继续|请暂存|请导入|暂存吧|导入吧|继续吧|执行吧|就按这个来?)){0,3})$/u
+const REPLY_APPROVE_EXACT_EN = /^(?:(?:yes|yep|yeah|ok|okay|sure|confirm|confirmed|approve|approved|allow|proceed|go\s+ahead|do\s+it|stage\s+it|looks\s+good|lgtm)(?:[\s,]*(?:please|thanks|thank\s+you|confirm|approve|proceed|go\s+ahead|do\s+it|stage(?:\s+(?:it|them|the\s+files?))?|staging)){0,2})$/iu
+
+/**
+ * Host-side verification of direct human messages sent after a file-staging confirmation prompt.
+ * Any explicit refusal cancels the batch; unrelated chat or questions never grant staging approval.
+ */
+export function classifyDshFileStageUserReply(
+  messages: readonly { text: string }[],
+): 'approved' | 'rejected' | 'unrelated' {
+  if (messages.length === 0) return 'unrelated'
+  for (const message of messages) {
+    const trimmed = message.text.trim()
+    if (trimmed !== '' && REPLY_REJECT_PATTERN.test(trimmed)) return 'rejected'
+  }
+  const latest = messages[messages.length - 1]!.text.trim()
+  if (latest === '' || latest.length > 48 || REPLY_QUESTION_PATTERN.test(latest)) return 'unrelated'
+  const stripped = latest.replace(/^[\s"'`“”‘’【】[\]()（）!！。.,，~～]+|[\s"'`“”‘’【】[\]()（）!！。.,，~～]+$/gu, '')
+  if (stripped === '') return 'unrelated'
+  if (REPLY_APPROVE_EXACT_ZH.test(stripped) || REPLY_APPROVE_EXACT_EN.test(stripped)) return 'approved'
+  return 'unrelated'
 }
 
 export function formatDshFileStageConfirmationQuestion(batch: ArkmeToolStagePreparedBatch): string {

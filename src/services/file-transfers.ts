@@ -202,7 +202,10 @@ export class FileTransfers {
   private static readonly TOOL_STAGING_MAX_BYTES_PER_USER = 512 * 1024 * 1024
   private static readonly TOOL_STAGING_HEAD_BYTES = 4096
   private static readonly TOOL_STAGING_PRUNE_SCAN_LIMIT = 256
+  private static readonly TOOL_STAGING_CONSUMED_HISTORY_LIMIT = 1024
+  private static readonly TOOL_STAGING_COMMIT_REFS_FILE = 'commit-refs.json'
   private readonly toolStagingBatches = new Map<string, ToolStagingBatchLedger>()
+  private readonly consumedToolStagingBatches = new Set<string>()
   private readonly toolStagingQuotaLocks = new Map<number, Promise<unknown>>()
   private readonly toolStagingTtlMs: number
   private readonly now: () => number
@@ -972,13 +975,21 @@ export class FileTransfers {
     }
   }
 
+  private recordConsumedToolStagingBatch(batchKey: string): void {
+    this.consumedToolStagingBatches.add(batchKey)
+    if (this.consumedToolStagingBatches.size > FileTransfers.TOOL_STAGING_CONSUMED_HISTORY_LIMIT) {
+      const oldest = this.consumedToolStagingBatches.values().next().value
+      if (oldest !== undefined) this.consumedToolStagingBatches.delete(oldest)
+    }
+  }
+
   async commitToolStagingSnapshot(
     batch: ArkmeToolStagePreparedBatch,
     signal?: AbortSignal,
   ): Promise<ArkmeLocalFile[]> {
     const batchDir = this.toolStagingBatchDirectory(batch.expectedUserId, batch.batchId)
     const batchKey = this.toolStagingBatchKey(batch.expectedUserId, batch.batchId)
-    const createdTargetPaths: string[] = []
+    const publishedTargetPaths: string[] = []
     let batchCommitted = false
     let ledgerEntry: ToolStagingBatchLedger | undefined
 
@@ -996,6 +1007,9 @@ export class FileTransfers {
       }
 
       ledgerEntry = await this.withToolStagingQuotaLock(batch.expectedUserId, async () => {
+        if (this.consumedToolStagingBatches.has(batchKey)) {
+          throw fail('file-stage-batch-consumed', '该文件暂存批次已被消费，请勿重复提交')
+        }
         let entry = this.toolStagingBatches.get(batchKey)
         if (entry === undefined) {
           entry = {
@@ -1013,6 +1027,7 @@ export class FileTransfers {
           entry.timer = undefined
         }
         entry.inFlightOps += 1
+        this.recordConsumedToolStagingBatch(batchKey)
         return entry
       })
 
@@ -1022,7 +1037,7 @@ export class FileTransfers {
         throw this.mapToolStagingFsError(error, '无法准备当前账号本地附件目录')
       }
 
-      const preparedFiles: StoredFile[] = []
+      const preparedFiles: Array<{ file: StoredFile; stagedPath: string; targetPath: string }> = []
       const seenSnapshotIds = new Set<string>()
       let batchSize = 0
       const openFlags = constants.O_RDONLY
@@ -1042,9 +1057,10 @@ export class FileTransfers {
         this.validateMetadata(normalizedMetadata, false)
 
         const ref = `arkme-file-v1.${randomUUID()}`
+        const stagedPath = join(batchDir, `${ref}.commit`)
         const targetPath = this.path(batch.expectedUserId, ref)
         let snapHandle: Awaited<ReturnType<typeof open>> | undefined
-        let targetHandle: Awaited<ReturnType<typeof open>> | undefined
+        let stagedHandle: Awaited<ReturnType<typeof open>> | undefined
         try {
           try {
             snapHandle = await open(snapshotPath, openFlags)
@@ -1065,11 +1081,10 @@ export class FileTransfers {
             throw fail('file-stage-snapshot-corrupt', '已确认的临时文件快照大小校验失败，请重新发起')
           }
           try {
-            targetHandle = await open(targetPath, 'wx', 0o600)
+            stagedHandle = await open(stagedPath, 'wx', 0o600)
           } catch (error) {
             throw this.mapToolStagingFsError(error, '无法写入本地附件文件，请检查磁盘空间后重试')
           }
-          createdTargetPaths.push(targetPath)
 
           const hash = createHash('sha256')
           const buffer = Buffer.allocUnsafe(64 * 1024)
@@ -1094,7 +1109,7 @@ export class FileTransfers {
               signal?.throwIfAborted()
               let bytesWritten: number
               try {
-                ;({ bytesWritten } = await targetHandle.write(buffer, written, bytesRead - written))
+                ;({ bytesWritten } = await stagedHandle.write(buffer, written, bytesRead - written))
               } catch (error) {
                 throw this.mapToolStagingFsError(error, '写入本地附件文件失败，请检查磁盘空间后重试')
               }
@@ -1102,8 +1117,8 @@ export class FileTransfers {
               written += bytesWritten
             }
           }
-          await targetHandle.close()
-          targetHandle = undefined
+          await stagedHandle.close()
+          stagedHandle = undefined
           await snapHandle.close()
           snapHandle = undefined
 
@@ -1115,27 +1130,31 @@ export class FileTransfers {
             throw fail('file-stage-snapshot-corrupt', '已确认的临时文件快照指纹不一致，请重新发起')
           }
           try {
-            await chmod(targetPath, 0o600)
+            await chmod(stagedPath, 0o600)
           } catch (error) {
             throw this.mapToolStagingFsError(error, '设置本地附件权限失败，请重试')
           }
 
           const fileKind = arkmePickedFileKind(normalizedMetadata.mimeType, normalizedMetadata.fileName)
-          const photoPresentation = fileKind === 1 ? await readPhotoPresentation(targetPath) : {}
-          const videoMetadata = fileKind === 3 ? await readVideoDurationSec(targetPath) : {}
+          const photoPresentation = fileKind === 1 ? await readPhotoPresentation(stagedPath) : {}
+          const videoMetadata = fileKind === 3 ? await readVideoDurationSec(stagedPath) : {}
           batchSize += item.size
           preparedFiles.push({
-            ...normalizedMetadata,
-            origin: 'local',
-            fileRef: ref,
-            fileKind,
-            ...photoPresentation,
-            ...videoMetadata,
-            sha256: digest,
-            createdAtMillis: this.now(),
+            stagedPath,
+            targetPath,
+            file: {
+              ...normalizedMetadata,
+              origin: 'local',
+              fileRef: ref,
+              fileKind,
+              ...photoPresentation,
+              ...videoMetadata,
+              sha256: digest,
+              createdAtMillis: this.now(),
+            },
           })
         } finally {
-          await targetHandle?.close().catch(() => {})
+          await stagedHandle?.close().catch(() => {})
           await snapHandle?.close().catch(() => {})
         }
       }
@@ -1151,20 +1170,48 @@ export class FileTransfers {
           throw fail('file-cache-full', '本地附件空间不足，请移除不再需要的草稿或失败任务')
         }
         await this.assertUser(batch.expectedUserId, signal)
-        for (const file of preparedFiles) state.files[file.fileRef] = file
+        const commitManifestPath = join(batchDir, FileTransfers.TOOL_STAGING_COMMIT_REFS_FILE)
         try {
-          await this.save(batch.expectedUserId, state)
+          await writeFile(
+            commitManifestPath,
+            JSON.stringify({ version: 1, refs: preparedFiles.map(entry => entry.file.fileRef) }),
+            { mode: 0o600 },
+          )
         } catch (error) {
-          for (const file of preparedFiles) delete state.files[file.fileRef]
+          throw this.mapToolStagingFsError(error, '无法写入批次提交恢复清单，请重试')
+        }
+        for (const entry of preparedFiles) {
+          try {
+            await rename(entry.stagedPath, entry.targetPath)
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException | undefined)?.code !== 'EXDEV') {
+              throw this.mapToolStagingFsError(error, '发布本地附件文件失败，请重试')
+            }
+            try {
+              await copyFile(entry.stagedPath, entry.targetPath)
+              await chmod(entry.targetPath, 0o600)
+            } catch (copyError) {
+              throw this.mapToolStagingFsError(copyError, '发布本地附件文件失败，请重试')
+            }
+          }
+          publishedTargetPaths.push(entry.targetPath)
+        }
+        const addedFiles: Record<string, StoredFile> = {}
+        for (const entry of preparedFiles) addedFiles[entry.file.fileRef] = entry.file
+        const nextState: FileState = { ...state, files: { ...state.files, ...addedFiles } }
+        try {
+          await this.save(batch.expectedUserId, nextState)
+        } catch (error) {
           throw this.mapToolStagingFsError(error, '保存本地附件索引失败，请重试')
         }
-        return preparedFiles.map(publicFile)
+        Object.assign(state.files, addedFiles)
+        return preparedFiles.map(entry => publicFile(entry.file))
       })
       batchCommitted = true
       return published
     } catch (error) {
       if (!batchCommitted) {
-        for (const targetPath of createdTargetPaths) {
+        for (const targetPath of publishedTargetPaths) {
           await unlink(targetPath).catch(() => {})
         }
       }
@@ -1214,6 +1261,37 @@ export class FileTransfers {
     })
   }
 
+  private async recoverAbortedCommitManifest(userId: number, batchPath: string): Promise<boolean> {
+    const manifestPath = join(batchPath, FileTransfers.TOOL_STAGING_COMMIT_REFS_FILE)
+    let raw: string
+    try {
+      raw = await readFile(manifestPath, 'utf8')
+    } catch {
+      return false
+    }
+    let refs: string[] = []
+    try {
+      const parsed = JSON.parse(raw) as { refs?: unknown }
+      if (Array.isArray(parsed.refs)) {
+        refs = parsed.refs.filter((value): value is string => typeof value === 'string' && REF.test(value))
+      }
+    } catch {
+      // Invalid manifest still means this batch directory belongs to an aborted commit.
+    }
+    if (refs.length > 0) {
+      const state = await this.state(userId).catch(() => undefined)
+      if (state !== undefined) {
+        for (const ref of refs) {
+          if (state.files[ref] === undefined) {
+            await unlink(this.path(userId, ref)).catch(() => {})
+          }
+        }
+      }
+    }
+    await rm(batchPath, { recursive: true, force: true }).catch(() => {})
+    return true
+  }
+
   private async pruneToolStagingSnapshotsUnlocked(userId: number): Promise<void> {
     const cutoff = this.now() - this.toolStagingTtlMs
     for (const [key, entry] of [...this.toolStagingBatches.entries()]) {
@@ -1235,12 +1313,36 @@ export class FileTransfers {
       const fullPath = join(userRoot, entry.name)
       const info = await lstat(fullPath).catch(() => undefined)
       if (info === undefined) continue
+      if (tracked === undefined && entry.isDirectory() && await this.recoverAbortedCommitManifest(userId, fullPath)) {
+        continue
+      }
       const expiredByLedger = tracked !== undefined && tracked.createdAtMillis <= cutoff
       const expiredByDisk = tracked === undefined && info.mtimeMs <= cutoff
       if (expiredByLedger || expiredByDisk || !entry.isDirectory()) {
         if (tracked?.timer !== undefined) clearTimeout(tracked.timer)
         this.toolStagingBatches.delete(key)
         await rm(fullPath, { recursive: true, force: true }).catch(() => {})
+        continue
+      }
+      // Track unexpired crash-leftover batch directories so their TTL timer reclaims them without future tool calls.
+      if (tracked === undefined && UUID.test(entry.name)) {
+        let dirBytes = 0
+        const files = await readdir(fullPath, { withFileTypes: true }).catch(() => [])
+        for (const file of files) {
+          if (!file.isFile()) continue
+          const fileInfo = await lstat(join(fullPath, file.name)).catch(() => undefined)
+          if (fileInfo?.isFile()) dirBytes += fileInfo.size
+        }
+        const orphan: ToolStagingBatchLedger = {
+          userId,
+          batchId: entry.name,
+          committedBytes: dirBytes,
+          reservedBytes: 0,
+          inFlightOps: 0,
+          createdAtMillis: Math.min(info.mtimeMs, this.now()),
+        }
+        this.toolStagingBatches.set(key, orphan)
+        this.armToolStagingBatchTimer(orphan)
       }
     }
   }

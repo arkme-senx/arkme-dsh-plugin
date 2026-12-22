@@ -328,8 +328,45 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
         signal,
       })
       expect(String(fakeConfirm.isError ? '' : fakeConfirm.value)).toContain('confirmation_required')
+      expect(await owner.files()).toHaveLength(0)
 
-      // Real human confirmation commits both items.
+      // Direct human unrelated reply MUST keep pending confirmation without committing (R2-001).
+      events.push({ type: 'user/message', data: { id: 'msg-unrelated', source: { kind: 'user' }, content: [{ type: 'text', text: '顺便问一下今天天气怎么样？' }] } })
+      const unrelatedReply = await ctx.tools.execute({
+        callId: CallId('stage-unrelated-reply'),
+        name: 'arkme_file_stage',
+        arguments: stageArgs,
+        agent,
+        signal,
+      })
+      expect(unrelatedReply.isError).toBe(false)
+      expect(String(unrelatedReply.isError ? '' : unrelatedReply.value)).toContain('confirmation_required')
+      expect(await owner.files()).toHaveLength(0)
+
+      // Direct human refusal MUST reject and immediately destroy the staged snapshot batch on disk (R2-001).
+      events.push({ type: 'user/message', data: { id: 'msg-refuse', source: { kind: 'user' }, content: [{ type: 'text', text: '不要，取消暂存' }] } })
+      const refused = await ctx.tools.execute({
+        callId: CallId('stage-refused'),
+        name: 'arkme_file_stage',
+        arguments: stageArgs,
+        agent,
+        signal,
+      })
+      expect(refused.isError).toBe(true)
+      expect(await owner.files()).toHaveLength(0)
+      expect(await readdir(join(root, 'files', '.tool-staging', '42')).catch(() => [])).toEqual([])
+
+      // Re-prepare a fresh batch, then approve explicitly; batch commits exactly once and cannot be replayed.
+      const rePrepared = await ctx.tools.execute({
+        callId: CallId('stage-reprepare'),
+        name: 'arkme_file_stage',
+        arguments: stageArgs,
+        agent,
+        signal,
+      })
+      expect(rePrepared.isError).toBe(false)
+      expect(String(rePrepared.isError ? '' : rePrepared.value)).toContain('confirmation_required')
+
       events.push({ type: 'user/message', data: { id: 'msg-confirm', source: { kind: 'user' }, content: [{ type: 'text', text: '确认暂存' }] } })
       const committed = await ctx.tools.execute({
         callId: CallId('stage-confirm'),
@@ -460,19 +497,53 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
         .rejects.toMatchObject({ code: 'file-stage-workspace-unsupported' })
 
       // 2. Classic ABA race: swap ancestor `assets` -> symlink(`outside`) right before final open,
-      //    then restore `assets` immediately after open! Kernel fd path verification MUST catch it!
+      //    then restore `assets` immediately after open!
+      //    - On macOS: kernel fd path proof (lsof F_GETPATH) MUST reject the escaped handle.
+      //    - On Linux: /proc/self/fd traversal stays anchored to the original directory fd, so even during
+      //      the swap it MUST NEVER read outside bytes (0x99); if open succeeds after restore, bytes are original 0x33!
       const assetsDir = join(workspace, 'assets')
       const assetsBackup = join(workspace, 'assets_backup')
-      await expect(openSafeWorkspaceFile(agent, 'assets/photo.png', undefined, {
-        beforeFinalOpen: async () => {
-          await rename(assetsDir, assetsBackup)
-          await symlink(outside, assetsDir)
-        },
-        afterFinalOpen: async () => {
-          await unlink(assetsDir)
-          await rename(assetsBackup, assetsDir)
-        },
-      })).rejects.toMatchObject({ code: expect.stringMatching(/^file-stage-(file-changed|path-forbidden|symlink-forbidden)$/) })
+      if (process.platform === 'linux') {
+        // Without restoring `assets`, kernel fd containment must reject because the opened directory moved.
+        await expect(openSafeWorkspaceFile(agent, 'assets/photo.png', undefined, {
+          beforeFinalOpen: async () => {
+            await rename(assetsDir, assetsBackup)
+            await symlink(outside, assetsDir)
+          },
+        })).rejects.toMatchObject({ code: expect.stringMatching(/^file-stage-(file-changed|path-forbidden|symlink-forbidden)$/) })
+        await unlink(assetsDir)
+        await rename(assetsBackup, assetsDir)
+
+        // With immediate ABA restore, Linux directory-fd open must strictly keep the original workspace bytes (0x33, never 0x99).
+        const linuxOpened = await openSafeWorkspaceFile(agent, 'assets/photo.png', undefined, {
+          beforeFinalOpen: async () => {
+            await rename(assetsDir, assetsBackup)
+            await symlink(outside, assetsDir)
+          },
+          afterFinalOpen: async () => {
+            await unlink(assetsDir)
+            await rename(assetsBackup, assetsDir)
+          },
+        })
+        try {
+          const sample = Buffer.alloc(16)
+          await linuxOpened.handle.read(sample, 0, 16, 8)
+          expect(sample.every(byte => byte === 0x33)).toBe(true)
+        } finally {
+          await linuxOpened.close()
+        }
+      } else {
+        await expect(openSafeWorkspaceFile(agent, 'assets/photo.png', undefined, {
+          beforeFinalOpen: async () => {
+            await rename(assetsDir, assetsBackup)
+            await symlink(outside, assetsDir)
+          },
+          afterFinalOpen: async () => {
+            await unlink(assetsDir)
+            await rename(assetsBackup, assetsDir)
+          },
+        })).rejects.toMatchObject({ code: expect.stringMatching(/^file-stage-(file-changed|path-forbidden|symlink-forbidden)$/) })
+      }
 
       // Ensure directory is restored cleanly after ABA test.
       const entries = await readdir(workspace)
@@ -491,13 +562,38 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
         await rename(join(outside, 'moved_assets'), assetsDir)
       }
 
-      // 4. Native fs/lsof failure never leaks host absolute path.
-      await expect(openSafeWorkspaceFile(agent, 'assets/photo.png', undefined, {
-        lsofPath: join(root, 'nonexistent-lsof-binary'),
-      })).rejects.toSatisfy((error: unknown) => {
-        const message = error instanceof Error ? error.message : String(error)
-        return !message.includes(root) && !message.includes(workspace)
-      })
+      // 4. macOS-specific lsof assertions: UTF-8 Chinese workspace path under LC_ALL=C / empty locale (R2-004)
+      //    and lsof failure sanitization (R2-002).
+      if (process.platform === 'darwin') {
+        const chineseDir = join(workspace, '中文目录')
+        await mkdir(chineseDir, { recursive: true })
+        await writeFile(join(chineseDir, '中文图片.png'), makeLargePngBytes(16 * 1024, 0x55))
+        const prevLcAll = process.env.LC_ALL
+        const prevLcCtype = process.env.LC_CTYPE
+        const prevLang = process.env.LANG
+        try {
+          process.env.LC_ALL = 'C'
+          delete process.env.LC_CTYPE
+          delete process.env.LANG
+          const zhUnderC = await openSafeWorkspaceFile(agent, '中文目录/中文图片.png')
+          await zhUnderC.close()
+
+          delete process.env.LC_ALL
+          const zhUnderEmpty = await openSafeWorkspaceFile(agent, '中文目录/中文图片.png')
+          await zhUnderEmpty.close()
+        } finally {
+          if (prevLcAll === undefined) delete process.env.LC_ALL; else process.env.LC_ALL = prevLcAll
+          if (prevLcCtype === undefined) delete process.env.LC_CTYPE; else process.env.LC_CTYPE = prevLcCtype
+          if (prevLang === undefined) delete process.env.LANG; else process.env.LANG = prevLang
+        }
+
+        await expect(openSafeWorkspaceFile(agent, 'assets/photo.png', undefined, {
+          lsofPath: join(root, 'nonexistent-lsof-binary'),
+        })).rejects.toSatisfy((error: unknown) => {
+          const message = error instanceof Error ? error.message : String(error)
+          return !message.includes(root) && !message.includes(workspace)
+        })
+      }
     } finally {
       await rm(root, { recursive: true, force: true })
     }
@@ -816,15 +912,72 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
       await new Promise(resolve => setTimeout(resolve, 110))
       expect(await readdir(join(root, 'files', '.tool-staging', '66')).catch(() => [])).toEqual([])
 
-      // 2. Crash-leftover expired directory is swept on resume() without touching in-flight batches.
+      // 2. Crash-leftover expired directory is swept on resume(), AND unexpired crash-leftover directories
+      //    schedule a TTL timer so they auto-reclaim without any subsequent tool call (R2-003), AND aborted
+      //    commit-refs.json manifests reclaim unindexed copies while keeping indexed files intact (R2-005).
       const staleDir = join(root, 'files', '.tool-staging', '66', '44444444-4444-4444-8444-444444444444')
       await mkdir(staleDir, { recursive: true })
       await writeFile(join(staleDir, 'orphan.snap'), Buffer.from('stale'))
       const oldTime = new Date(fakeNow - 10_000)
       await utimes(staleDir, oldTime, oldTime)
+
+      const freshOrphanId = '55555555-5555-4555-8555-555555555555'
+      const freshOrphanDir = join(root, 'files', '.tool-staging', '66', freshOrphanId)
+      await mkdir(freshOrphanDir, { recursive: true })
+      await writeFile(join(freshOrphanDir, 'fresh.snap'), Buffer.from('unexpired-before-restart'))
+      const freshTime = new Date(fakeNow)
+      await utimes(freshOrphanDir, freshTime, freshTime)
+
+      // Simulate an aborted commit crash: one file already in state.json (committed) and one orphaned on disk (unindexed).
+      const committedFile = await owner.stageBytes(Buffer.from('keep-me').toString('base64'), {
+        fileName: 'kept.txt', mimeType: 'text/plain',
+      })
+      const unindexedRef = 'arkme-file-v1.99999999-9999-4999-8999-999999999999'
+      await writeFile(join(root, 'files', '66', unindexedRef), Buffer.from('unindexed-orphan'))
+      const abortedCommitDir = join(root, 'files', '.tool-staging', '66', '66666666-6666-4666-8666-666666666666')
+      await mkdir(abortedCommitDir, { recursive: true })
+      await writeFile(
+        join(abortedCommitDir, 'commit-refs.json'),
+        JSON.stringify({ version: 1, refs: [committedFile.fileRef, unindexedRef] }),
+      )
+
       await owner.resume()
       await new Promise(resolve => setTimeout(resolve, 40))
+      // Expired dir and aborted commit dir + unindexed orphan are cleaned immediately; committed file stays intact!
+      const officialFilesAfterRestart = await readdir(join(root, 'files', '66'))
+      expect(officialFilesAfterRestart).toContain(committedFile.fileRef)
+      expect(officialFilesAfterRestart).not.toContain(unindexedRef)
+      expect(await readdir(join(root, 'files', '.tool-staging', '66')).catch(() => [])).toEqual([freshOrphanId])
+
+      // Advance clock past TTL with zero tool calls -> unexpired crash-leftover dir auto-reclaims!
+      fakeNow += 120
+      await new Promise(resolve => setTimeout(resolve, 110))
       expect(await readdir(join(root, 'files', '.tool-staging', '66')).catch(() => [])).toEqual([])
+
+      // Single-use batch consumption: replaying an already-committed batchId must be rejected (R2-001).
+      const replayBatchId = '77777777-7777-4777-8777-777777777777'
+      const replaySnap = await owner.createToolStagingSnapshot(66, replayBatchId, makeLargePngBytes(8 * 1024, 0xbb), {
+        maxBytes: 1024 * 1024,
+        expectedBytes: 8 * 1024,
+      })
+      const replayBatch = {
+        version: 1 as const,
+        expectedUserId: 66,
+        batchId: replayBatchId,
+        expiresAtMillis: fakeNow + 60_000,
+        totalBytes: replaySnap.size,
+        items: [{
+          snapshotId: replaySnap.snapshotId,
+          sourceKind: 'workspace_path' as const,
+          displayLabel: 'once.png',
+          fileName: 'once.png',
+          mimeType: 'image/png',
+          size: replaySnap.size,
+          sha256: replaySnap.sha256,
+        }],
+      }
+      await expect(owner.commitToolStagingSnapshot(replayBatch)).resolves.toHaveLength(1)
+      await expect(owner.commitToolStagingSnapshot(replayBatch)).rejects.toMatchObject({ code: 'file-stage-batch-consumed' })
 
       // 3. Confirmation framework invokes onDiscard when a new user message arrives mid-prepare or when expired.
       const discarded: string[] = []

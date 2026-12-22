@@ -378,6 +378,7 @@ function withCoreConversationalConfirmation(
           typeof args === 'object' && args !== null ? args as Record<string, unknown> : {},
         ) : prepared => hooks.question!(args, prepared),
         ...(hooks === undefined ? {} : { prepare: async () => await hooks.prepare(args, exec) }),
+        ...(hooks?.verifyUserReply === undefined ? {} : { verifyUserReply: (messages, preparedContext) => hooks.verifyUserReply!(messages, preparedContext) }),
         ...(hooks?.onDiscard === undefined ? {} : { onDiscard: preparedContext => hooks.onDiscard!(preparedContext) }),
         execute: async preparedContext => hooks === undefined
           ? await definition.execute(args, exec)
