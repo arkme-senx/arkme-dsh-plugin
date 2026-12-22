@@ -1036,6 +1036,7 @@ export class ArkmeService {
       isDSHAgentInput: raw => this.record.isDSHAgentInput(raw),
       isPrivacyLocked: raw => this.record.isPrivacyLocked(raw),
     }, this.privacy)
+    this.source.setTeamGroupSearcher(async (keyword, signal) => await this.teamApp.searchWorkspaceGroupSources(keyword, signal))
     this.offlineContexts = new OfflineContextService(this.runtime,this.source,this.media, async userId => await this.realtime.invalidateOfflineContextProjection(userId))
     this.recordingFavoriteService = new RecordingFavoriteService(this.runtime, this.media)
     this.recordingWorkflowService = new RecordingWorkflowService(this.runtime)
@@ -3280,7 +3281,12 @@ recordingAnalysisV1: true,
     input: import('./team-group-contract.js').GroupOwnerTransferInput,
     signal?: AbortSignal,
   ): Promise<import('./team-group-contract.js').GroupOwnerTransferResult> {
-    return await this.group.transferGroupOwner(sourceRef, input, signal)
+    const { userId } = await this.runtime.requireSession()
+    const result = await this.group.transferGroupOwner(sourceRef, input, signal)
+    if (input.targetOwnerKind === 'team' && input.keepPersonalMember === false) {
+      await this.directory.forgetSource(sourceRef, userId).catch(() => undefined)
+    }
+    return result
   }
 
   async setTeamMemberRole(
@@ -4552,7 +4558,7 @@ recordingAnalysisV1: true,
       botMentions?: readonly ArkmeBotMentionInput[]
       expectedUserId?: number
       signal?: AbortSignal
-      representation?: TeamRepresentationSelection; sendAtMillis?: number; agentAuthored?: boolean
+      representation?: TeamRepresentationSelection; speakAsPersonal?: boolean; sendAtMillis?: number; agentAuthored?: boolean
     } = {},
   ): Promise<ArkmeSourceSendResult> {
     return await this.chat.sendSourceText(sourceRef, textContent, options)

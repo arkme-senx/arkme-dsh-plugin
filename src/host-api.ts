@@ -888,6 +888,7 @@ function richSendParam(params: Record<string, unknown>): ArkmeRichSendInput {
   const backgroundSound = richBackgroundSoundParam(params)
   return {
     ...(params.representation===undefined?{}:{representation:readTeamRepresentationSelection(params.representation)!}),
+    ...(booleanParam(params, 'speakAsPersonal') ? { speakAsPersonal: true } : {}),
     ...(params.sendAtMillis===undefined?{}:{sendAtMillis:numberParam(params,'sendAtMillis',0)}),
     title: stringParam(params, 'title'),
     textContent: stringParam(params, 'textContent'),
@@ -3673,6 +3674,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       messageActionRefsParam(params),
       {
         ...(params.representation===undefined?{}:{representation:readTeamRepresentationSelection(params.representation)!}),
+        ...(booleanParam(params, 'speakAsPersonal') ? { speakAsPersonal: true } : {}),
         ...(stringParam(params, 'targetSourceRef') === '' ? {} : { targetSourceRef: stringParam(params, 'targetSourceRef') }),
         ...(params.targetConversationRef === undefined ? {} : { targetConversationRef: params.targetConversationRef as string }),
         ...(stringParam(params, 'recordUid') === '' ? {} : { recordUid: stringParam(params, 'recordUid') }),
@@ -3746,6 +3748,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         stringParam(params, 'textContent'),
         {
           ...(params.representation===undefined?{}:{representation:readTeamRepresentationSelection(params.representation)!}),
+          ...(booleanParam(params, 'speakAsPersonal') ? { speakAsPersonal: true } : {}),
           ...(params.sendAtMillis===undefined?{}:{sendAtMillis:numberParam(params,'sendAtMillis',0)}),
           ...(stringParam(params, 'recordUid') === '' ? {} : { recordUid: stringParam(params, 'recordUid') }),
           ...(stringParam(params, 'relationUid') === '' ? {} : { relationUid: stringParam(params, 'relationUid') }),
@@ -4056,6 +4059,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       stringParam(params, 'fileAssetUid'),
       {
         ...(params.representation===undefined?{}:{representation:readTeamRepresentationSelection(params.representation)!}),
+        ...(booleanParam(params, 'speakAsPersonal') ? { speakAsPersonal: true } : {}),
         ...(params.sendAtMillis===undefined?{}:{sendAtMillis:numberParam(params,'sendAtMillis',0)}),
         ...(stringParam(params, 'recordUid') === '' ? {} : { recordUid: stringParam(params, 'recordUid') }),
         ...(stringParam(params, 'relationUid') === '' ? {} : { relationUid: stringParam(params, 'relationUid') }),
@@ -4154,6 +4158,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
           }
           : {}),
         ...(params.representation === undefined ? {} : { representation: readTeamRepresentationSelection(params.representation)! }),
+        ...(booleanParam(params, 'speakAsPersonal') ? { speakAsPersonal: true } : {}),
         ...(params.sendAtMillis === undefined ? {} : { sendAtMillis: numberParam(params, 'sendAtMillis', 0) }),
         ...(stringParam(params, 'recordUid') === '' ? {} : { recordUid: stringParam(params, 'recordUid') }),
         ...(stringParam(params, 'relationUid') === '' ? {} : { relationUid: stringParam(params, 'relationUid') }),
@@ -4162,6 +4167,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     case 'source.long-article.own': return await service.ownLongArticle(stringParam(params, 'itemUid'), numberParam(params, 'expectedUserId', 0), requestSignal)
     case 'source.long-article.publish': return await service.publishLongArticle(stringParam(params, 'sourceRef'), {
       ...(params.representation===undefined?{}:{representation:readTeamRepresentationSelection(params.representation)!}),
+      ...(booleanParam(params, 'speakAsPersonal') ? { speakAsPersonal: true } : {}),
       ...(params.sendAtMillis===undefined?{}:{sendAtMillis:numberParam(params,'sendAtMillis',0)}),
       ...(params.expectedUserId === undefined ? {} : { expectedUserId: numberParam(params, 'expectedUserId', 0) }),
       title: stringParam(params, 'title'), textContent: stringParam(params, 'textContent'),
