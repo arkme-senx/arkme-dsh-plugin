@@ -1932,13 +1932,18 @@ export class ConversationDirectoryService {
           throw new ArkmePluginError('directory-recovery-scan-failed', '会话列表状态同步失败，等待重试', this.lastRefreshErrorRetryable, 503)
         }
       }
+      const runBackgroundVisibility = <T>(op: () => Promise<T>): Promise<T> => (
+        typeof this.runtime.runWithReadPriority === 'function'
+          ? this.runtime.runWithReadPriority('background-read', op)
+          : op()
+      )
       while (this.pendingVisibilitySourceRefs.size > 0) {
         stage = 'source-visibility-recovery'
         signal.throwIfAborted()
         const batchRefs = this.takeLivePendingVisibilityBatch()
         if (batchRefs.length === 0) break
         const atRevision = this.revision
-        const result = await this.preferences.query(batchRefs, [], signal)
+        const result = await runBackgroundVisibility(() => this.preferences.query(batchRefs, [], signal))
         if (generation !== this.generation) return
         this.apply([], result.items, atRevision)
         for (const ref of batchRefs) this.pendingVisibilitySourceRefs.delete(ref)
@@ -1952,7 +1957,7 @@ export class ConversationDirectoryService {
         const botRefs = this.bots.filter(bot => !this.deletedBotRefs.has(bot.botRef)).map(bot => bot.botRef)
         const atRevision = this.revision
         if (botRefs.length > 0) {
-          const result = await this.preferences.query([], botRefs, signal)
+          const result = await runBackgroundVisibility(() => this.preferences.query([], botRefs, signal))
           if (generation !== this.generation) return
           this.apply([], result.items.filter(item => !this.deletedBotRefs.has(item.entryRef)), atRevision)
         }
@@ -2254,10 +2259,14 @@ export class ConversationDirectoryService {
         // New activity cannot hide an already visible row. Preference hints and
         // reconnect scans own that change; hidden/unknown or unsettled rows must
         // still query so dismissal recovery and concurrent preference CAS win.
-        const unsettled = this.hasPendingRecoveryWork()
+        const unsettled = this.recoveryScan || this.pendingChanges.size > 0
         const retained: ArkmeConversationDirectoryVisibilityItem[] = []
         const refs = sources.filter(item => {
           const previous = this.sources.get(keyOf(item))
+          if (previous !== undefined && previous.sourceRef !== item.sourceRef
+            && this.pendingVisibilitySourceRefs.delete(previous.sourceRef)) {
+            this.enqueuePendingVisibilityRefs([item.sourceRef])
+          }
           if (unsettled || previous === undefined || !this.visibilityMutations.has(`source:${previous.sourceRef}`)
             || this.visibility.get(`source:${previous.sourceRef}`)?.hidden !== false) return true
           // Fence a slow directory page's dismissal against this newer activity,
