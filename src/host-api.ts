@@ -4286,6 +4286,50 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       ...(stringParam(params, 'cursor').trim() === '' ? {} : { cursor: stringParam(params, 'cursor').trim() }),
       includeRecentContacts: params.includeRecentContacts !== false,
     })
+    case 'dingtalk.archive.summary': return await service.dingTalkArchiveSummary(requestSignal)
+    case 'dingtalk.archive.chats': {
+      const kindRaw = stringParam(params, 'kind').trim()
+      const kind = kindRaw === 'direct' || kindRaw === 'group' || kindRaw === 'unknown' ? kindRaw : undefined
+      const q = stringParam(params, 'q').trim()
+      const cursor = stringParam(params, 'cursor').trim()
+      return await service.dingTalkArchiveChats({
+        ...(kind ? { kind } : {}),
+        ...(q ? { q } : {}),
+        ...(cursor ? { cursor } : {}),
+        includeUploading: params.includeUploading !== false,
+      }, requestSignal)
+    }
+    case 'dingtalk.archive.messages': {
+      const scope = stringParam(params, 'scope').trim()
+      const cid = stringParam(params, 'cid').trim()
+      const q = stringParam(params, 'q').trim()
+      const sender = stringParam(params, 'sender').trim()
+      const cursor = stringParam(params, 'cursor').trim()
+      const from = typeof params.from === 'number' && Number.isSafeInteger(params.from) && params.from > 0 ? params.from : undefined
+      const to = typeof params.to === 'number' && Number.isSafeInteger(params.to) && params.to > 0 ? params.to : undefined
+      return await service.dingTalkArchiveMessages({
+        ...(scope ? { scope } : {}),
+        ...(cid ? { cid } : {}),
+        ...(q ? { q } : {}),
+        ...(sender ? { sender } : {}),
+        ...(from !== undefined ? { from } : {}),
+        ...(to !== undefined ? { to } : {}),
+        hideNotifications: params.hideNotifications === true,
+        includeUploading: params.includeUploading !== false,
+        ...(cursor ? { cursor } : {}),
+      }, requestSignal)
+    }
+    case 'dingtalk.archive.context': return await service.dingTalkArchiveContext({
+      scope: stringParam(params, 'scope').trim(),
+      cid: stringParam(params, 'cid').trim(),
+      around: stringParam(params, 'around').trim(),
+      includeUploading: params.includeUploading !== false,
+    }, requestSignal)
+    case 'dingtalk.archive.download-chunk': return await service.dingTalkArchiveDownloadChunk(
+      stringParam(params, 'sha256').trim(),
+      typeof params.offset === 'number' && Number.isSafeInteger(params.offset) ? params.offset : -1,
+      requestSignal,
+    )
     case 'calls.history.detail': return await service.callDetail(
       requiredCallParam(params, 'callRef', 'call-ref-invalid', 4096),
     )

@@ -43,6 +43,8 @@ import { codexActivityAtMillis, type CodexActivitySnapshot } from './redesign/co
 import { watchHarnessSessionHover } from './harness-session-hover.js'
 import { nextArkmeUnreadConversation } from '../conversation-attention.js'
 import { ArkmeDirectoryWindow } from './ArkmeDirectoryWindow.js'
+import { ArkmeDingTalkArchiveSidebarEntry } from './ArkmeDingTalkArchiveSidebarEntry.js'
+import { useDingTalkArchiveSummary } from './dingtalk-archive-store.js'
 import { ArkmeConversationRemovalFeedback, ArkmeConversationRemovalStyles, conversationRemovalRowStyle } from './ArkmeConversationRemovalFeedback.js'
 import { useConversationRemovalFeedback } from './use-conversation-removal-feedback.js'
 import { ArkmeOverlayScrollArea } from './ArkmeOverlayScrollArea.js'
@@ -1139,6 +1141,11 @@ export function ArkmeNavigation({
   // One existing metadata reader supplies the preview, timestamp and directory order.
   const codexActivity = useCodexActivity(currentAccountKey, authenticated ? auth.userId : undefined,
     active && showHarnessEntry && !lockedDirectory && codexEntryVisible)
+  const { summary: dingTalkArchiveSummary } = useDingTalkArchiveSummary(
+    currentAccountKey,
+    authenticated && !lockedDirectory,
+    active && directory === 'root',
+  )
   const teamDirectory = useSyncExternalStore(subscribeTeamDirectory, () => readTeamDirectory(currentAccountKey ?? ''), () => readTeamDirectory(currentAccountKey ?? ''))
   const cloudPreferenceError = useTeamDirectoryPreferenceError(currentAccountKey ?? '')
   const localPreferenceError = useDirectoryPreferenceError(currentAccountKey ?? '')
@@ -2484,6 +2491,11 @@ export function ArkmeNavigation({
           {...(arkoLatestAtMillis === undefined ? {} : { latestAtMillis: arkoLatestAtMillis })}
           pinned
           onClick={showArko}
+        />}
+        {authenticated && !lockedDirectory && <ArkmeDingTalkArchiveSidebarEntry
+          summary={dingTalkArchiveSummary}
+          selected={activeDirectoryEntryId === undefined && ui.mode === 'dingtalk-archive'}
+          onClick={() => { activateNativeEntry(); arkmeUi.showDingTalkArchive(); onActivateSurface?.() }}
         />}
         <ArkmeDirectoryWindow activeKey={activeConversationKey} revealKey={unreadJumpTarget?.key}>{pinnedDirectoryRows}</ArkmeDirectoryWindow>
         {authenticated && <ArkmeDSHBetaCommunityEntry onJoined={joinedDSHBetaCommunity} />}

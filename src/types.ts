@@ -6,6 +6,20 @@ import type { RecordOwnerId } from './record-owner-id.js'
 import type { ArkmeRecordingOriginKind } from './recording-origin-shared.js'
 export type { ArkmeLinkMetadata } from './link-metadata.js'
 export type {
+  ArkmeDingTalkArchiveAttachment,
+  ArkmeDingTalkArchiveBatch,
+  ArkmeDingTalkArchiveChat,
+  ArkmeDingTalkArchiveChatsParams,
+  ArkmeDingTalkArchiveContextParams,
+  ArkmeDingTalkArchiveDownloadChunkResult,
+  ArkmeDingTalkArchiveMessage,
+  ArkmeDingTalkArchiveMessagesParams,
+  ArkmeDingTalkArchivePage,
+  ArkmeDingTalkArchiveState,
+  ArkmeDingTalkArchiveSummary,
+  ArkmeDingTalkChatKind,
+} from './dingtalk-archive-contract.js'
+export type {
   ArkmeDocsLinkPreview,
   ArkmeDocsLinkTarget,
   ArkmeDocsNotification,
@@ -5506,6 +5520,11 @@ export type ArkmePluginOperation =
   | 'calls.share.ensure'
   | 'calls.share.viewers'
   | 'calls.history.summary.retry'
+  | 'dingtalk.archive.summary'
+  | 'dingtalk.archive.chats'
+  | 'dingtalk.archive.messages'
+  | 'dingtalk.archive.context'
+  | 'dingtalk.archive.download-chunk'
   | 'extensions.mine.list'
   | 'extensions.mine.publish'
   | 'extensions.publish.list'

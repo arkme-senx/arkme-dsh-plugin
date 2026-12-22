@@ -1,11 +1,12 @@
-# 跨端功能契约与避坑索引 v76
+# 跨端功能契约与避坑索引 v77
 
-> 最新编辑时间：2026-12-17 12:38 (UTC+08:00)
+> 最新编辑时间：2026-12-22 00:46 (UTC-08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| **桌面端钉钉聊天私人归档侧边栏进度与原生阅读器** | 🧪 开发与自测中（`feat/c20261222-dingtalk-progressive-archive`） | v1 | [dingtalk-chat-archive.md](./dingtalk-chat-archive.md) | `src/dingtalk-archive-contract.ts`, `src/services/dingtalk-archive-service.ts`, `src/client/dingtalk-archive-store.ts`, `src/client/ArkmeDingTalkArchiveSidebarEntry.tsx`, `src/client/ArkmeDingTalkArchiveSurface.tsx`, `src/client/ArkmePersistentShell.tsx`, `src/client/ArkmeVirtualWorkspace.tsx` | 2026-12-22 |
 | **桌面端记忆快照渐进背景音上传中/失败态展示与精准静默刷新** | 🔵 薄切片减法收口与 L2 审查中（`feat/c20261218-bg-sound-status`） | v1 | [background-sound-progressive-status.md](./background-sound-progressive-status.md) | `src/services/chat-service.ts`, `src/services/media-service.ts`, `src/client/message-snapshot-live-refresh.ts`, `src/client/ArkmeMessageSnapshotDialog.tsx`, `src/client/chat-directory-store.ts`, `src/client/ArkmeSidebar.tsx` | 2026-12-21 |
 | **吊坠录音回放自动增益（自然均衡档：85Hz HPF + 底噪追踪人声 AGC + -2 dBFS 软限幅，仅 `pendant`/`legacy_hardware` 生效）** | 🧪 开发验证与跨模型评审中（`feat/pendant-playback-loudness-20261217`） | v1 | [pendant-playback-loudness.md](./pendant-playback-loudness.md) | `src/recording-origin-shared.ts`, `src/services/{media-service,recording-service,recording-strategy-service}.ts`, `src/client/recordings/{pendant-playback-dsp,pendant-playback-enhancer,useRecordingPlayback,useRecordingStrategyPlayback}.ts`, `src/client/offline-context/OfflineContextConnected.tsx` | 2026-12-17 12:38 |
 | **团队群主、团队加群、群主转让单行提示、团队工作区首屏防丢群、群主标签与三层持久 SWR 缓存** | 🔵 本地实现与 110/110 单测及构建通过（`feat/c20261216-team-workspace-swr-cache`） | v4 | [team-group-owner.md](./team-group-owner.md) | `src/team-group-contract.ts`, `src/services/{group-representation,unified-chat-timeline-service,team-app-service,group-service}.ts`, `src/client/{team-workspace-cache,team-conversation-directory,navigation-cache}.ts`, `src/client/{TeamRepresentationBadge,TeamConversationDirectory,TeamWorkspaceDirectory,ArkmeSidebar}.tsx` | 2026-12-16 16:00 |

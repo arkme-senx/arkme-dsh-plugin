@@ -1,0 +1,435 @@
+// PARITY_SPEC: docs/feature-parity/dingtalk-chat-archive.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+
+import type {
+  ArkmeDingTalkArchiveAttachment,
+  ArkmeDingTalkArchiveBatch,
+  ArkmeDingTalkArchiveChat,
+  ArkmeDingTalkArchiveChatsParams,
+  ArkmeDingTalkArchiveContextParams,
+  ArkmeDingTalkArchiveDownloadChunkResult,
+  ArkmeDingTalkArchiveMessage,
+  ArkmeDingTalkArchiveMessagesParams,
+  ArkmeDingTalkArchivePage,
+  ArkmeDingTalkArchiveSummary,
+  ArkmeDingTalkChatKind,
+} from '../dingtalk-archive-contract.js'
+import {
+  ArkmePluginError,
+  ArkmeUpstreamResponseError,
+  ServiceRuntime,
+  objectValue,
+  stringValue,
+} from './service.js'
+import { isBackendRouteUnavailable } from './service-error.js'
+
+const HEX_SHA256 = /^[0-9a-f]{64}$/
+const CHUNK_SIZE = 512 * 1024
+
+function intValue(value: unknown, fallback = 0): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : fallback
+}
+
+function optionalInt(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined
+}
+
+function normalizeKind(value: unknown): ArkmeDingTalkChatKind {
+  return value === 'direct' || value === 'group' || value === 'unknown' ? value : 'unknown'
+}
+
+function normalizeBatch(raw: unknown): ArkmeDingTalkArchiveBatch | undefined {
+  const row = objectValue(raw)
+  const batchId = stringValue(row.batch_id).trim()
+  const status = row.status
+  if (batchId === '' || (status !== 'uploading' && status !== 'completed' && status !== 'deleting')) {
+    return undefined
+  }
+  const updatedAt = optionalInt(row.updated_at)
+  const verified = optionalInt(row.verified)
+  const verifiedFiles = optionalInt(row.verified_files)
+  return {
+    batchId,
+    status,
+    digest: stringValue(row.digest),
+    scope: stringValue(row.scope),
+    cutoff: stringValue(row.cutoff),
+    gaps: intValue(row.gaps),
+    includeFiles: row.include_files === true,
+    total: intValue(row.total),
+    partCount: intValue(row.part_count),
+    createdAt: intValue(row.created_at),
+    ...(updatedAt !== undefined && updatedAt > 0 ? { updatedAt } : {}),
+    received: intValue(row.received),
+    added: intValue(row.added),
+    existing: intValue(row.existing),
+    placeholders: intValue(row.placeholders),
+    files: intValue(row.files),
+    bytes: intValue(row.bytes),
+    ...(verified !== undefined ? { verified } : {}),
+    ...(verifiedFiles !== undefined ? { verifiedFiles } : {}),
+  }
+}
+
+function normalizeMessage(raw: unknown): ArkmeDingTalkArchiveMessage | undefined {
+  const row = objectValue(raw)
+  const scope = stringValue(row.scope)
+  const cid = stringValue(row.cid)
+  const mid = stringValue(row.mid)
+  if (!HEX_SHA256.test(scope) || !HEX_SHA256.test(cid) || !HEX_SHA256.test(mid)) {
+    return undefined
+  }
+  const filesAvailable = row.files_available === true
+  const filesPending = !filesAvailable && row.files_pending === true
+  const rawAssets = Array.isArray(row.assets) ? row.assets : []
+  const attachments: ArkmeDingTalkArchiveAttachment[] = rawAssets.map(entry => {
+    const item = objectValue(entry)
+    const sha256 = stringValue(item.sha256)
+    const gap = stringValue(item.gap)
+    const available = filesAvailable && gap === '' && HEX_SHA256.test(sha256)
+    const pending = !available && filesPending && gap === '' && HEX_SHA256.test(sha256)
+    const reason = gap !== ''
+      ? '来源未提供可用原件'
+      : pending
+        ? '原件待核验完成后可下载'
+        : !available
+          ? '该批次未包含原件'
+          : undefined
+    return {
+      sha256,
+      size: intValue(item.size),
+      name: stringValue(item.name) || '附件',
+      gap,
+      available,
+      pending,
+      ...(reason !== undefined ? { reason } : {}),
+    }
+  })
+  const display = row.display === 'placeholder' || row.display === 'media' ? row.display : 'text'
+  const senderKey = stringValue(row.sender_key).trim()
+  const replyTo = stringValue(row.reply_to).trim()
+  const thread = stringValue(row.thread).trim()
+  const forwardCount = optionalInt(row.forward_count)
+  return {
+    scope,
+    cid,
+    mid,
+    chat: stringValue(row.chat),
+    kind: normalizeKind(row.kind),
+    sentAt: intValue(row.sent_at),
+    typ: stringValue(row.typ) || 'text',
+    sender: stringValue(row.sender),
+    ...(senderKey !== '' ? { senderKey } : {}),
+    text: stringValue(row.text),
+    display,
+    ...(replyTo !== '' ? { replyTo } : {}),
+    ...(thread !== '' ? { thread } : {}),
+    ...(forwardCount !== undefined && forwardCount > 0 ? { forwardCount } : {}),
+    filesAvailable,
+    filesPending,
+    attachments,
+  }
+}
+
+function extractArchiveErrorCode(error: unknown): string {
+  if (error instanceof ArkmeUpstreamResponseError) {
+    const data = objectValue(error.responseData)
+    const code = stringValue(data.error_code || data.reason).trim()
+    if (code !== '') return code
+  }
+  return ''
+}
+
+function disabledSummary(): ArkmeDingTalkArchiveSummary {
+  return {
+    state: 'disabled',
+    hasArchive: false,
+    serverTime: Date.now(),
+    activeBatches: [],
+    completedBatches: 0,
+    deletingBatches: 0,
+    completedMessages: 0,
+    completedMessagesExact: true,
+    uploadingReceived: 0,
+    uploadingTotal: 0,
+    uploadingAdded: 0,
+    canReadProgressive: false,
+  }
+}
+
+export class DingTalkArchiveService {
+  constructor(private readonly runtime: ServiceRuntime) {}
+
+  async summary(signal?: AbortSignal): Promise<ArkmeDingTalkArchiveSummary> {
+    const session = await this.runtime.requireSession()
+    try {
+      const raw = await this.runtime.authenticatedDataPost<Record<string, unknown>>(
+        '/api/v1/import/dingtalk/summary',
+        { owner_id: session.userId },
+        session,
+        signal,
+        {
+          scope: this.runtime.requestScope(session.userId),
+          lane: 'interactive-read',
+          service: 'data',
+          key: 'dingtalk-archive-summary',
+          cacheMs: 2_000,
+          failureCooldownMs: 2_000,
+          requestTimeoutMs: 8_000,
+        },
+      )
+      const state = raw.state === 'importing' || raw.state === 'ready' || raw.state === 'empty'
+        ? raw.state
+        : 'empty'
+      const activeBatches = (Array.isArray(raw.active_batches) ? raw.active_batches : [])
+        .map(normalizeBatch)
+        .filter((item): item is ArkmeDingTalkArchiveBatch => item !== undefined)
+      const latestCompletedAt = optionalInt(raw.latest_completed_at)
+      const latestCutoff = stringValue(raw.latest_cutoff).trim()
+      return {
+        state,
+        hasArchive: raw.has_archive === true,
+        serverTime: intValue(raw.server_time, Date.now()),
+        activeBatches,
+        completedBatches: intValue(raw.completed_batches),
+        deletingBatches: intValue(raw.deleting_batches),
+        ...(latestCompletedAt !== undefined && latestCompletedAt > 0 ? { latestCompletedAt } : {}),
+        ...(latestCutoff !== '' ? { latestCutoff } : {}),
+        completedMessages: intValue(raw.completed_messages),
+        completedMessagesExact: raw.completed_messages_exact !== false,
+        uploadingReceived: intValue(raw.uploading_received),
+        uploadingTotal: intValue(raw.uploading_total),
+        uploadingAdded: intValue(raw.uploading_added),
+        canReadProgressive: raw.can_read_progressive === true,
+      }
+    } catch (error) {
+      const code = extractArchiveErrorCode(error)
+      if (code === 'archive_disabled') {
+        return disabledSummary()
+      }
+      // Graceful downgrade if backend has not yet rolled out /summary.
+      if ((error instanceof ArkmePluginError && error.code === 'data-service-disabled') || isBackendRouteUnavailable(error)) {
+        return disabledSummary()
+      }
+      throw this.sanitizeError(error)
+    }
+  }
+
+  async chats(
+    params: ArkmeDingTalkArchiveChatsParams = {},
+    signal?: AbortSignal,
+  ): Promise<ArkmeDingTalkArchivePage<ArkmeDingTalkArchiveChat>> {
+    const session = await this.runtime.requireSession()
+    const body: Record<string, unknown> = {
+      owner_id: session.userId,
+      include_uploading: params.includeUploading !== false,
+    }
+    const q = params.q?.trim() ?? ''
+    if (q !== '') body.q = q.slice(0, 200)
+    if (params.kind === 'direct' || params.kind === 'group' || params.kind === 'unknown') {
+      body.kind = params.kind
+    }
+    const cursor = params.cursor?.trim() ?? ''
+    if (cursor !== '') body.cursor = cursor.slice(0, 1024)
+    try {
+      const raw = await this.runtime.authenticatedDataPost<Record<string, unknown>>(
+        '/api/v1/import/dingtalk/chats',
+        body,
+        session,
+        signal,
+        {
+          scope: this.runtime.requestScope(session.userId),
+          lane: 'interactive-read',
+          service: 'data',
+          bypassCache: true,
+          requestTimeoutMs: 18_000,
+        },
+      )
+      const items: ArkmeDingTalkArchiveChat[] = (Array.isArray(raw.items) ? raw.items : [])
+        .map(entry => {
+          const item = objectValue(entry)
+          const scope = stringValue(item.scope)
+          const cid = stringValue(item.cid)
+          if (!HEX_SHA256.test(scope) || !HEX_SHA256.test(cid)) return undefined
+          return {
+            scope,
+            cid,
+            kind: normalizeKind(item.kind),
+            chat: stringValue(item.chat),
+            count: intValue(item.count),
+            lastAt: intValue(item.last_at),
+          } satisfies ArkmeDingTalkArchiveChat
+        })
+        .filter((item): item is ArkmeDingTalkArchiveChat => item !== undefined)
+      const nextCursor = stringValue(raw.cursor).trim()
+      if (nextCursor !== '' && nextCursor === cursor) {
+        throw new ArkmePluginError('dingtalk-archive-cursor-invalid', '结果分页异常，请刷新重试', true, 502)
+      }
+      return { items, ...(nextCursor !== '' ? { cursor: nextCursor } : {}) }
+    } catch (error) {
+      throw this.sanitizeError(error)
+    }
+  }
+
+  async messages(
+    params: ArkmeDingTalkArchiveMessagesParams = {},
+    signal?: AbortSignal,
+  ): Promise<ArkmeDingTalkArchivePage<ArkmeDingTalkArchiveMessage>> {
+    const session = await this.runtime.requireSession()
+    const body: Record<string, unknown> = {
+      owner_id: session.userId,
+      include_uploading: params.includeUploading !== false,
+    }
+    const scope = params.scope?.trim() ?? ''
+    const cid = params.cid?.trim() ?? ''
+    if (cid !== '' && !HEX_SHA256.test(scope)) {
+      throw new ArkmePluginError('dingtalk-archive-invalid-param', '请选择会话所属的钉钉来源', false, 400)
+    }
+    if (scope !== '') {
+      if (!HEX_SHA256.test(scope)) throw new ArkmePluginError('dingtalk-archive-invalid-param', '来源标识无效', false, 400)
+      body.scope = scope
+    }
+    if (cid !== '') {
+      if (!HEX_SHA256.test(cid)) throw new ArkmePluginError('dingtalk-archive-invalid-param', '会话标识无效', false, 400)
+      body.cid = cid
+    }
+    const q = params.q?.trim() ?? ''
+    if (q !== '') body.q = q.slice(0, 200)
+    const sender = params.sender?.trim() ?? ''
+    if (sender !== '') body.sender = sender.slice(0, 200)
+    if (params.from !== undefined && Number.isSafeInteger(params.from) && params.from > 0) body.from = params.from
+    if (params.to !== undefined && Number.isSafeInteger(params.to) && params.to > 0) body.to = params.to
+    if (params.hideNotifications === true) body.hide_notifications = true
+    const cursor = params.cursor?.trim() ?? ''
+    if (cursor !== '') body.cursor = cursor.slice(0, 1024)
+    try {
+      const raw = await this.runtime.authenticatedDataPost<Record<string, unknown>>(
+        '/api/v1/import/dingtalk/messages',
+        body,
+        session,
+        signal,
+        {
+          scope: this.runtime.requestScope(session.userId),
+          lane: 'interactive-read',
+          service: 'data',
+          bypassCache: true,
+          requestTimeoutMs: 18_000,
+        },
+      )
+      const items = (Array.isArray(raw.items) ? raw.items : [])
+        .map(normalizeMessage)
+        .filter((item): item is ArkmeDingTalkArchiveMessage => item !== undefined)
+      const nextCursor = stringValue(raw.cursor).trim()
+      if (nextCursor !== '' && nextCursor === cursor) {
+        throw new ArkmePluginError('dingtalk-archive-cursor-invalid', '结果分页异常，请刷新重试', true, 502)
+      }
+      return { items, ...(nextCursor !== '' ? { cursor: nextCursor } : {}) }
+    } catch (error) {
+      throw this.sanitizeError(error)
+    }
+  }
+
+  async context(
+    params: ArkmeDingTalkArchiveContextParams,
+    signal?: AbortSignal,
+  ): Promise<ArkmeDingTalkArchiveMessage[]> {
+    const session = await this.runtime.requireSession()
+    const scope = params.scope.trim()
+    const cid = params.cid.trim()
+    const around = params.around.trim()
+    if (!HEX_SHA256.test(scope) || !HEX_SHA256.test(cid) || !HEX_SHA256.test(around)) {
+      throw new ArkmePluginError('dingtalk-archive-invalid-param', '上下文定位参数无效', false, 400)
+    }
+    try {
+      const raw = await this.runtime.authenticatedDataPost<Record<string, unknown>>(
+        '/api/v1/import/dingtalk/messages',
+        {
+          owner_id: session.userId,
+          scope,
+          cid,
+          around,
+          include_uploading: params.includeUploading !== false,
+        },
+        session,
+        signal,
+        {
+          scope: this.runtime.requestScope(session.userId),
+          lane: 'interactive-read',
+          service: 'data',
+          bypassCache: true,
+          requestTimeoutMs: 18_000,
+        },
+      )
+      return (Array.isArray(raw.items) ? raw.items : [])
+        .map(normalizeMessage)
+        .filter((item): item is ArkmeDingTalkArchiveMessage => item !== undefined && item.scope === scope && item.cid === cid)
+    } catch (error) {
+      throw this.sanitizeError(error)
+    }
+  }
+
+  async downloadChunk(
+    sha256: string,
+    offset: number,
+    signal?: AbortSignal,
+  ): Promise<ArkmeDingTalkArchiveDownloadChunkResult> {
+    const session = await this.runtime.requireSession()
+    const hash = sha256.trim()
+    if (!HEX_SHA256.test(hash) || !Number.isSafeInteger(offset) || offset < 0 || offset % CHUNK_SIZE !== 0) {
+      throw new ArkmePluginError('dingtalk-archive-invalid-param', '附件下载参数无效', false, 400)
+    }
+    try {
+      const raw = await this.runtime.authenticatedDataPost<Record<string, unknown>>(
+        '/api/v1/import/dingtalk/download',
+        { owner_id: session.userId, sha256: hash, offset },
+        session,
+        signal,
+        {
+          scope: this.runtime.requestScope(session.userId),
+          lane: 'interactive-read',
+          service: 'data',
+          bypassCache: true,
+          requestTimeoutMs: 30_000,
+        },
+      )
+      const nextOffset = intValue(raw.offset)
+      const data = stringValue(raw.data)
+      if (nextOffset <= offset || data === '') {
+        throw new ArkmePluginError('dingtalk-archive-download-invalid', '附件数据不完整，未保存', true, 502)
+      }
+      return { offset: nextOffset, data }
+    } catch (error) {
+      throw this.sanitizeError(error)
+    }
+  }
+
+  private sanitizeError(error: unknown): Error {
+    if (error instanceof Error && error.name === 'AbortError') return error
+    const code = extractArchiveErrorCode(error)
+    switch (code) {
+      case 'archive_disabled':
+        return new ArkmePluginError('dingtalk-archive-disabled', '钉钉私人归档暂未开放', false, 403)
+      case 'archive_busy':
+        return new ArkmePluginError('dingtalk-archive-busy', '归档正在处理中，请稍后重试', true, 503)
+      case 'stale_preview':
+        return new ArkmePluginError('dingtalk-archive-stale', '归档列表已变化，请从头刷新后继续查阅', true, 409)
+      case 'key_mismatch':
+        return new ArkmePluginError('dingtalk-archive-key-mismatch', '归档服务密钥已变更，请联系管理员恢复原密钥', false, 500)
+      case 'unavailable':
+        return new ArkmePluginError('dingtalk-archive-unavailable', '所选记录或原件已不可用，请刷新', false, 404)
+      case 'invalid_request':
+        return new ArkmePluginError('dingtalk-archive-invalid-param', '查询条件不符合要求，请重新核对', false, 400)
+    }
+    if (error instanceof ArkmePluginError) {
+      if (error.code === 'read-account-changed' || error.code === 'login-context-changed' || error.code === 'not-authenticated') {
+        return error
+      }
+      return new ArkmePluginError(
+        error.code.startsWith('dingtalk-archive-') ? error.code : 'dingtalk-archive-request-failed',
+        error.code.startsWith('dingtalk-archive-') ? error.message : '暂时无法加载钉钉归档，请稍后重试',
+        error.retryable,
+        error.httpStatus,
+      )
+    }
+    return new ArkmePluginError('dingtalk-archive-request-failed', '暂时无法加载钉钉归档，请稍后重试', true, 502)
+  }
+}
