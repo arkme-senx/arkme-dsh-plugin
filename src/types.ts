@@ -5040,6 +5040,7 @@ export type ArkmePluginOperation =
   | 'relations.list' | 'relations.records'
   | 'people.list' | 'people.open-chat' | 'people.identities'
   | 'explore.list' | 'explore.detail' | 'explore.enrich' | 'explore.mutate' | 'explore.source' | 'explore.record-entities'
+  | 'wechat.query'
   | 'recordings.entities.start'
   | 'recordings.entities'
   | 'recordings.entities.occurrences'

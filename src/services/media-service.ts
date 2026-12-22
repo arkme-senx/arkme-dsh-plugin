@@ -98,7 +98,13 @@ export type ArkmeMediaRefreshContext =
     }
 type VideoVariantTag = 'h264' | 'hevc' | 'poster'
 type MediaRefreshTarget = ArkmeMediaRefreshContext & { fileAssetUid: string; preferPreview: boolean; videoVariant?: VideoVariantTag }
-type MediaSource = { chatRecordingPath: string; remoteUrl?: never; worldSound?: never; recordingClip?: never; chatSource?: never } | { remoteUrl: string; worldSound?: true; recordingClip?: never;chatSource?:never } | { recordingClip: RecordingPlaybackRef; remoteUrl?: never;worldSound?:never;chatSource?:never } | {chatSource:Record<string,unknown>;remoteUrl?:never;worldSound?:never;recordingClip?:never}
+type WechatImportMediaSource = { kind: 'oss'; ossKey: string } | { kind: 'avatar_url'; url: string }
+type MediaSource =
+  | { chatRecordingPath: string; remoteUrl?: never; worldSound?: never; recordingClip?: never; chatSource?: never; wechatImport?: never }
+  | { remoteUrl: string; worldSound?: true; recordingClip?: never; chatSource?: never; wechatImport?: never }
+  | { recordingClip: RecordingPlaybackRef; remoteUrl?: never; worldSound?: never; chatSource?: never; wechatImport?: never }
+  | { chatSource: Record<string, unknown>; remoteUrl?: never; worldSound?: never; recordingClip?: never; wechatImport?: never }
+  | { wechatImport: WechatImportMediaSource; remoteUrl?: never; worldSound?: never; recordingClip?: never; chatSource?: never; chatRecordingPath?: never }
 
 type StoredMediaDescriptor = ArkmeMediaDescriptor & MediaSource & { chatRecordingPath?: string; refreshTarget?: MediaRefreshTarget }
 type IssuableMediaDescriptor = Omit<ArkmeMediaDescriptor, 'viewerUserId' | 'expiresAtMillis' | 'stableKey'> & MediaSource & { refreshTarget?: MediaRefreshTarget }
@@ -282,9 +288,79 @@ function stripPrivateMediaDescriptor(descriptor: StoredMediaDescriptor): ArkmeMe
     remoteUrl: _remoteUrl,
     worldSound: _worldSound,
     recordingClip: _recordingClip,
+    wechatImport: _wechatImport,
     ...presentation
   } = descriptor
   return presentation
+}
+
+const WECHAT_AVATAR_CDN_HOSTS: ReadonlySet<string> = new Set([
+  'wx.qlogo.cn',
+  'thirdwx.qlogo.cn',
+  'mmsns.qpic.cn',
+  'mmbiz.qpic.cn',
+])
+
+function wechatImportBucketName(environment: 'test' | 'prod'): string {
+  return environment === 'prod' ? 'jotmo-import' : 'jotmo-import-test'
+}
+
+function allowedWechatImportBucketHost(environment: 'test' | 'prod', hostname: string): boolean {
+  return hostname.toLowerCase() === `${wechatImportBucketName(environment)}.oss-cn-hangzhou.aliyuncs.com`
+}
+
+function allowedWechatAvatarHost(hostname: string): boolean {
+  return WECHAT_AVATAR_CDN_HOSTS.has(hostname.toLowerCase())
+}
+
+export function normalizeWechatAvatarUrl(raw: string): string | undefined {
+  const trimmed = raw.trim()
+  if (trimmed === '' || trimmed.length > 2048 || /[\u0000-\u001f\u007f]/.test(trimmed)) return undefined
+  const candidate = trimmed.startsWith('//') ? `https:${trimmed}` : trimmed
+  let parsed: URL
+  try { parsed = new URL(candidate) } catch { return undefined }
+  if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:')
+    || parsed.username !== '' || parsed.password !== '' || parsed.port !== '' || parsed.hash !== ''
+    || !allowedWechatAvatarHost(parsed.hostname) || parsed.pathname.replace(/^\/+/, '') === '') {
+    return undefined
+  }
+  parsed.protocol = 'https:'
+  return parsed.toString()
+}
+
+export function normalizeWechatImportOssKey(
+  viewerUserId: number,
+  raw: string,
+  environment: 'test' | 'prod',
+): string | undefined {
+  if (!Number.isSafeInteger(viewerUserId) || viewerUserId <= 0) return undefined
+  const trimmed = raw.trim()
+  if (trimmed === '' || trimmed.length > 1024 || /[\u0000-\u001f\u007f\\]/.test(trimmed)) return undefined
+  if (/%(?:2e|2f|5c|00)/i.test(trimmed)) return undefined
+  let objectKey = trimmed
+  if (objectKey.startsWith('//')) objectKey = `https:${objectKey}`
+  if (/^https?:\/\//i.test(objectKey)) {
+    let parsed: URL
+    try { parsed = new URL(objectKey) } catch { return undefined }
+    if (parsed.username !== '' || parsed.password !== '' || parsed.port !== '' || parsed.hash !== ''
+      || !allowedWechatImportBucketHost(environment, parsed.hostname)) {
+      return undefined
+    }
+    try {
+      objectKey = decodeURIComponent(parsed.pathname).replace(/^\/+/, '')
+    } catch {
+      return undefined
+    }
+  } else {
+    if (objectKey.includes('://')) return undefined
+    objectKey = objectKey.replace(/^\/+/, '')
+  }
+  const userPrefix = `${String(viewerUserId)}/`
+  if (!objectKey.startsWith(userPrefix) || objectKey.length <= userPrefix.length) return undefined
+  if (/[\u0000-\u001f\u007f\\]/.test(objectKey)) return undefined
+  const segments = objectKey.split('/')
+  if (segments.some(segment => segment === '' || segment === '.' || segment === '..')) return undefined
+  return objectKey
 }
 
 function md5Text(value: string): string {
@@ -537,7 +613,7 @@ export class MediaService {
   private readonly stableMediaRefs = new Map<string, string>()
   private readonly mediaRefreshInFlight = new Map<string, Promise<Map<string, Record<string, unknown>>>>()
   private readonly cdnRedirectCache = new Map<string, { target: URL; expiresAtMillis: number }>()
-  private readonly ossCredentialCache = new Map<string, { credentials: ArkmeOssCredentials; expiresAtMillis: number; client?: OssDefault }>()
+  private readonly ossCredentialCache = new Map<string, { credentials: ArkmeOssCredentials; expiresAtMillis: number; client?: OssDefault; wechatImportClient?: OssDefault }>()
   private readonly ossCredentialInFlight = new Map<string, Promise<ArkmeOssCredentials>>()
   private readonly imageCache = new Map<string, CacheEntry<ArkmeImageBytes>>()
   private readonly imageInFlight = new Map<string, Promise<ArkmeImageBytes>>()
@@ -569,6 +645,10 @@ export class MediaService {
     this.stableMediaRefs.clear()
     this.mediaRefreshInFlight.clear()
     this.cdnRedirectCache.clear()
+    for (const entry of this.ossCredentialCache.values()) {
+      const agent = (entry.wechatImportClient as unknown as { agent?: { destroy?: () => void } } | undefined)?.agent
+      agent?.destroy?.()
+    }
     this.ossCredentialCache.clear()
     this.ossCredentialInFlight.clear()
     this.imageCache.clear()
@@ -1104,6 +1184,98 @@ export class MediaService {
       })
       return { response, descriptor: stripPrivateMediaDescriptor(descriptor) }
     }
+    if (descriptor.wechatImport !== undefined) {
+      const presentation = stripPrivateMediaDescriptor(descriptor)
+      if (descriptor.wechatImport.kind === 'avatar_url') {
+        const safeAvatarUrl = normalizeWechatAvatarUrl(descriptor.wechatImport.url)
+        if (safeAvatarUrl === undefined) {
+          throw new ArkmePluginError('media-host-rejected', '微信头像来源不受信任', false, 403)
+        }
+        const response = await this.runtime.fetchImpl(new URL(safeAvatarUrl), {
+          ...(method === 'GET' ? {} : { method }),
+          redirect: 'error',
+          ...(signal === undefined ? {} : { signal }),
+        })
+        if (!response.ok) {
+          throw new ArkmePluginError('media-fetch-failed', `微信头像读取失败（${String(response.status)}）`, true, 502)
+        }
+        return { response, descriptor: presentation }
+      }
+      const objectKey = normalizeWechatImportOssKey(session.userId, descriptor.wechatImport.ossKey, this.runtime.config.environment)
+      if (objectKey === undefined) {
+        throw new ArkmePluginError('media-host-rejected', '微信导入媒体路径不受信任', false, 403)
+      }
+      const credentials = await this.ossCredentials(session, signal)
+      const bucket = wechatImportBucketName(this.runtime.config.environment)
+      const credCacheKey = `${String(session.userId)}:${session.refreshToken}`
+      let signedUrlText: string
+      try {
+        const cachedEntry = this.ossCredentialCache.get(credCacheKey)
+        let client = cachedEntry?.wechatImportClient
+        let ephemeralClient = false
+        if (client === undefined) {
+          const OSS = await loadOssConstructor()
+          const latestEntry = this.ossCredentialCache.get(credCacheKey)
+          if (latestEntry?.wechatImportClient !== undefined) {
+            client = latestEntry.wechatImportClient
+          } else {
+            client = new OSS({
+              region: 'oss-cn-hangzhou',
+              bucket,
+              secure: true,
+              accessKeyId: credentials.accessKeyId,
+              accessKeySecret: credentials.accessKeySecret,
+              stsToken: credentials.stsToken,
+            })
+            if (latestEntry !== undefined && latestEntry.wechatImportClient === undefined) {
+              latestEntry.wechatImportClient = client
+            } else {
+              ephemeralClient = true
+            }
+          }
+        }
+        try {
+          // @types/ali-oss narrows HTTPMethods without 'HEAD', though ali-oss runtime signs any HTTP verb.
+          signedUrlText = client.signatureUrl(objectKey, { method: method as unknown as 'GET', expires: 120 })
+        } finally {
+          if (ephemeralClient) {
+            const agent = (client as unknown as { agent?: { destroy?: () => void } }).agent
+            agent?.destroy?.()
+          }
+        }
+      } catch (error) {
+        throw new ArkmePluginError('wechat-media-sign-failed', '微信导入媒体授权失败', true, 502, { cause: error })
+      }
+      let signedUrl: URL
+      try {
+        signedUrl = new URL(signedUrlText)
+      } catch (error) {
+        throw new ArkmePluginError('wechat-media-sign-invalid', '微信导入媒体授权响应无效', true, 502, { cause: error })
+      }
+      let signedPath: string
+      try {
+        signedPath = decodeURIComponent(signedUrl.pathname).replace(/^\/+/, '')
+      } catch (error) {
+        throw new ArkmePluginError('wechat-media-sign-invalid', '微信导入媒体授权路径无效', true, 502, { cause: error })
+      }
+      const hasSignature = (signedUrl.searchParams.get('Signature') ?? signedUrl.searchParams.get('x-oss-signature') ?? '').trim() !== ''
+      if (signedUrl.protocol !== 'https:' || signedUrl.username !== '' || signedUrl.password !== ''
+        || signedUrl.port !== '' || signedUrl.hash !== '' || !hasSignature
+        || !allowedWechatImportBucketHost(this.runtime.config.environment, signedUrl.hostname)
+        || signedPath !== objectKey) {
+        throw new ArkmePluginError('wechat-media-sign-rejected', '微信导入媒体授权目标不受信任', false, 502)
+      }
+      const response = await this.runtime.fetchImpl(signedUrl, {
+        ...(method === 'GET' ? {} : { method }),
+        headers: range === undefined ? {} : { Range: range },
+        redirect: 'error',
+        ...(signal === undefined ? {} : { signal }),
+      })
+      if (!response.ok && response.status !== 206) {
+        throw new ArkmePluginError('media-fetch-failed', `微信导入媒体读取失败（${String(response.status)}）`, true, 502)
+      }
+      return { response, descriptor: presentation }
+    }
     if (!descriptor.remoteUrl) throw new ArkmePluginError('media-host-rejected', '媒体来源不受信任', false, 403)
     const presentation = stripPrivateMediaDescriptor(descriptor)
     let activeRemoteUrl = descriptor.remoteUrl
@@ -1170,6 +1342,44 @@ export class MediaService {
     const safe = safeHttpsUrl(raw)
     if (!safe || !allowedSignedImageHost(this.runtime.config.environment, new URL(safe).hostname)) return undefined
     return this.issueImageMediaRef(viewerUserId, { remoteUrl: safe, mimeType: 'image/jpeg', fileName: '头像', size: 0 }, `public-avatar:${safe}`)
+  }
+
+  issueWechatImportAvatarRef(viewerUserId: number, raw: string): string | undefined {
+    const trimmed = raw.trim()
+    if (trimmed === '') return undefined
+    const safeUrl = normalizeWechatAvatarUrl(trimmed)
+    if (safeUrl !== undefined) {
+      return this.issueImageMediaRef(
+        viewerUserId,
+        { wechatImport: { kind: 'avatar_url', url: safeUrl }, mimeType: 'image/jpeg', fileName: '微信头像', size: 0 },
+        `wechat-avatar-url:${safeUrl}`,
+      )
+    }
+    const ossKey = normalizeWechatImportOssKey(viewerUserId, trimmed, this.runtime.config.environment)
+    if (ossKey !== undefined) {
+      return this.issueImageMediaRef(
+        viewerUserId,
+        { wechatImport: { kind: 'oss', ossKey }, mimeType: 'image/jpeg', fileName: '微信头像', size: 0 },
+        `wechat-avatar-oss:${ossKey}`,
+      )
+    }
+    return undefined
+  }
+
+  issueWechatImportMediaRef(
+    viewerUserId: number,
+    input: { ossKey: string; mimeType?: string; fileName?: string; size?: number },
+  ): string | undefined {
+    const ossKey = normalizeWechatImportOssKey(viewerUserId, input.ossKey, this.runtime.config.environment)
+    if (ossKey === undefined) return undefined
+    const mimeType = input.mimeType?.trim() || 'application/octet-stream'
+    const fileName = input.fileName?.trim() || '微信导入媒体'
+    const size = typeof input.size === 'number' && Number.isFinite(input.size) && input.size > 0 ? Math.trunc(input.size) : 0
+    return this.issueMediaRef(
+      viewerUserId,
+      { wechatImport: { kind: 'oss', ossKey }, mimeType, fileName, size },
+      `wechat-media-oss:${ossKey}`,
+    )
   }
 
   issueWorldVoiceprintMediaRef(viewerUserId: number, input: { remoteUrl: string; mimeType: string }): string {
