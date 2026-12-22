@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/desktop-chat-instant-cache-open.md (跨端对齐必读：桌面端本地缓存秒出、未读非阻塞定位与受控预热契约)
 import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
@@ -18,13 +19,14 @@ const MAX_SYNC_OCCUPIED_BYTES = 288 * 1024 * 1024
 // not bound SQLite size. Leave 32 MiB below the 128 MiB file cap for one bounded
 // window, its indexes and transaction work; every committed write restores it.
 const MAX_OCCUPIED_BYTES = 96 * 1024 * 1024
-export interface TimelineCacheCommit { ticket?: number; confirmAccess?: boolean; latest?: boolean; refreshTokens?: string[]; generation?: string }
+export interface TimelineCacheCommit { ticket?: number; confirmAccess?: boolean; latest?: boolean; refreshTokens?: string[]; generation?: string; onlyIfMissing?: boolean }
 type PageRow = { request: string; metadata: string; ticket: number }
 
 /** Single-writer store. In production every call runs on the dedicated storage worker. */
 export class UnifiedTimelineCache {
   private readonly db: DatabaseSync
   private readonly statements = new Map<string, StatementSync>()
+  private readonly deferredTouches = new Map<string, { scope: string; request: string }>()
   private readonly messageSync: ChatMessageSyncStore
   constructor(directory: string) {
     mkdirSync(directory, { recursive: true, mode: 0o700 })
@@ -160,8 +162,81 @@ export class UnifiedTimelineCache {
       stale: pendingSources.size > 0 || Math.max(fence, refreshTicket) > row.ticket,
       ...(windowGeneration ? { windowGeneration } : {}),
     }
-    this.prepare('UPDATE pages SET touched=? WHERE scope=? AND request=?').run(this.reserve(), scope, row.request)
+    this.noteTouched(scope, row.request)
     return page
+  }
+  private noteTouched(scope: string, request: string): void {
+    const key = `${scope}\0${request}`
+    this.deferredTouches.delete(key)
+    this.deferredTouches.set(key, { scope, request })
+    while (this.deferredTouches.size > MAX_CACHED_WINDOWS) {
+      const oldest = this.deferredTouches.keys().next().value
+      if (oldest === undefined) break
+      this.deferredTouches.delete(oldest)
+    }
+  }
+  private applyDeferredTouches(): Array<{ scope: string; request: string }> {
+    if (!this.deferredTouches.size) return []
+    const touched = [...this.deferredTouches.values()]
+    const update = this.prepare('UPDATE pages SET touched=? WHERE scope=? AND request=?')
+    for (const entry of touched) update.run(this.reserve(), entry.scope, entry.request)
+    return touched
+  }
+  readLocal(
+    scope: string,
+    request: string,
+    anchorId?: string,
+    latest = false,
+    syncQuery?: import('./timeline-cache-port.js').TimelineReadLocalSyncQuery,
+  ): import('./timeline-cache-port.js').TimelineReadLocalResult {
+    const cached = this.read(scope, request, anchorId, latest)
+    if (!syncQuery) return { ...(cached ? { cached } : {}) }
+    const retiredMessages = cached?.unified?.sources.some(source => source.source === 'messages' && source.status === 'not_applicable')
+    if (syncQuery.bookmarkRevision !== undefined && (!cached?.unified?.events.length || cached.cache?.revision !== syncQuery.bookmarkRevision || retiredMessages)) {
+      return { ...(cached ? { cached } : {}) }
+    }
+    const needSync = !cached || (syncQuery.latestLocal === true || syncQuery.bookmarkRevision !== undefined) && !retiredMessages
+    if (!needSync) return { ...(cached ? { cached } : {}) }
+    const windowRevision = (syncQuery.bookmarkRevision !== undefined || syncQuery.latestLocal === true) && cached?.unified?.events.length
+      ? cached.cache?.revision
+      : undefined
+    try {
+      const local = this.messageSync.command({
+        action: 'read',
+        scope,
+        limit: syncQuery.limit,
+        ...(syncQuery.anchorId === undefined ? {} : { anchorId: syncQuery.anchorId }),
+        ...(syncQuery.before === undefined ? {} : { before: syncQuery.before }),
+        ...(syncQuery.displayBefore === undefined ? {} : { displayBefore: syncQuery.displayBefore }),
+        ...(windowRevision === undefined ? {} : { excludeWindowRevision: windowRevision }),
+      }) as import('./chat-message-sync.js').ChatSyncLocalPage | undefined
+      return { ...(cached ? { cached } : {}), ...(local ? { local } : {}) }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : ''
+      const syncError = /^message-sync-[a-z-]+$/.test(message) ? message : 'message-sync-read-failed'
+      return { ...(cached ? { cached } : {}), syncError }
+    }
+  }
+  batchRefreshHints(items: ReadonlyArray<{ scope?: string; sourceKey?: string }>): void {
+    if (!items.length) return
+    const ticket = this.reserve()
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const lookupBySource = this.prepare("SELECT DISTINCT scope FROM pages WHERE json_extract(metadata,'$.source.sourceKey')=? UNION SELECT scope FROM message_sync_sessions WHERE source_key=?")
+      const insertHint = this.prepare('INSERT OR REPLACE INTO refresh_hints VALUES (?,?)')
+      const scopes = new Set<string>()
+      for (const item of items) {
+        if (item.scope) { scopes.add(item.scope); continue }
+        if (item.sourceKey) {
+          for (const row of lookupBySource.all(item.sourceKey, item.sourceKey)) scopes.add(String(row.scope))
+        }
+      }
+      for (const scope of scopes) insertHint.run(scope, ticket)
+      if (scopes.size) {
+        this.prepare('DELETE FROM refresh_hints WHERE scope IN (SELECT scope FROM refresh_hints ORDER BY ticket DESC LIMIT -1 OFFSET 1024)').run()
+      }
+      this.db.exec('COMMIT')
+    } catch (error) { this.db.exec('ROLLBACK'); throw error }
   }
   write(scope: string, request: string, page: ArkmeTimelinePage, options: TimelineCacheCommit = {}, access?: { restored: boolean }): boolean {
     if (!page.unified || page.unified.events.length > MAX_TIMELINE_WINDOW_EVENTS || page.unified.windowTokens.length > 500) throw new Error('Invalid timeline cache window')
@@ -192,6 +267,9 @@ export class UnifiedTimelineCache {
       const fence = Math.max(Number(this.prepare('SELECT fence FROM scopes WHERE scope=?').get(scope)?.fence ?? 0),
         Number(this.prepare('SELECT fence FROM cache_recovery WHERE id=1').get()!.fence))
       const existing = Number(this.prepare('SELECT ticket FROM pages WHERE scope=? AND request=?').get(scope, request)?.ticket ?? 0)
+      if (options.onlyIfMissing && (existing > 0 || (options.latest && this.prepare('SELECT 1 FROM pages WHERE scope=? AND latest=1 LIMIT 1').get(scope) !== undefined))) {
+        this.db.exec('ROLLBACK'); return false
+      }
       const retiredGeneration = options.generation !== undefined
         && this.prepare('SELECT 1 FROM retired_generations WHERE scope=? AND generation=?').get(scope, options.generation) !== undefined
       if (ticket < fence || ticket < existing || retiredGeneration) { this.db.exec('ROLLBACK'); return false }
@@ -233,15 +311,20 @@ export class UnifiedTimelineCache {
         const contents = this.prepare('SELECT c.payload FROM entries e JOIN contents c ON c.scope=e.scope AND c.event_id=e.event_id WHERE e.scope=? AND e.request=? ORDER BY e.ordinal').all(scope, request)
         if (contents.length === payloads.length && contents.every((row, index) => row.payload === payloads[index])) {
           this.prepare('UPDATE contents SET ticket=max(ticket,?) WHERE scope=? AND event_id IN (SELECT event_id FROM entries WHERE scope=? AND request=?)').run(ticket, scope, scope, request)
-          this.prepare('UPDATE pages SET ticket=?,touched=?,latest=? WHERE scope=? AND request=?').run(ticket, ticket, options.latest ? 1 : 0, scope, request)
+          const flushed = this.applyDeferredTouches()
+          const writeTouched = flushed.length ? this.reserve() : ticket
+          this.prepare('UPDATE pages SET ticket=?,touched=?,latest=? WHERE scope=? AND request=?').run(ticket, writeTouched, options.latest ? 1 : 0, scope, request)
           if (options.generation) this.prepare('INSERT OR REPLACE INTO page_generations VALUES (?,?,?)').run(scope, request, options.generation)
           this.collect(scope)
           this.db.exec('COMMIT')
+          for (const item of flushed) this.deferredTouches.delete(`${item.scope}\0${item.request}`)
           return true
         }
       }
+      const flushed = this.applyDeferredTouches()
+      const writeTouched = flushed.length ? this.reserve() : ticket
       this.remove(scope, request)
-      this.prepare('INSERT INTO pages VALUES (?,?,?,?,?,?)').run(scope, request, metadata, ticket, ticket, options.latest ? 1 : 0)
+      this.prepare('INSERT INTO pages VALUES (?,?,?,?,?,?)').run(scope, request, metadata, writeTouched, ticket, options.latest ? 1 : 0)
       if (options.generation) this.prepare('INSERT OR REPLACE INTO page_generations VALUES (?,?,?)').run(scope, request, options.generation)
       const content = this.prepare(`INSERT INTO contents(scope,event_id,source,payload,version,ticket) VALUES (?,?,?,?,?,?) ON CONFLICT(scope,event_id) DO UPDATE SET payload=excluded.payload,version=excluded.version,ticket=max(contents.ticket,excluded.ticket)
         WHERE (excluded.ticket>=contents.ticket OR json_extract(contents.payload,'$.contentStatus')<>'unavailable')
@@ -267,6 +350,7 @@ export class UnifiedTimelineCache {
       this.prepare('DELETE FROM sources WHERE NOT EXISTS (SELECT 1 FROM pages WHERE pages.scope=sources.scope)').run()
       this.pruneScopeFences()
       this.db.exec('COMMIT')
+      for (const item of flushed) this.deferredTouches.delete(`${item.scope}\0${item.request}`)
       try { this.db.exec('PRAGMA incremental_vacuum(32)') } catch { /* Maintenance cannot roll back an already committed window. */ }
       return true
     } catch (error) { this.db.exec('ROLLBACK'); throw error }
@@ -337,6 +421,7 @@ export class UnifiedTimelineCache {
     } catch (error) { this.db.exec('ROLLBACK'); throw error }
   }
   private clearDeniedScope(scope: string, ticket = this.reserve(), identity?: { account: string; sourceKey: string }): void {
+    for (const [key, entry] of this.deferredTouches) if (entry.scope === scope) this.deferredTouches.delete(key)
     this.prepare('INSERT INTO scopes VALUES (?,?) ON CONFLICT(scope) DO UPDATE SET fence=max(scopes.fence,excluded.fence)').run(scope, ticket)
     this.prepare('DELETE FROM entries WHERE scope=?').run(scope)
     this.prepare('DELETE FROM pages WHERE scope=?').run(scope)
@@ -360,6 +445,7 @@ export class UnifiedTimelineCache {
         UPDATE message_sync_work SET pending=1,stored_revision=-1,retry_at=0
         WHERE scope IN (SELECT scope FROM message_sync_sessions WHERE accessible=1);`)
       this.db.exec('COMMIT')
+      this.deferredTouches.clear()
     } catch (error) { this.db.exec('ROLLBACK'); throw error }
   }
   invalidateSource(sourceKey: string, timelineItemKey?: string, terminal = false, refreshOnly = false): void {
@@ -409,9 +495,22 @@ export class UnifiedTimelineCache {
     }
   }
   private remove(scope: string, request: string): void {
+    this.deferredTouches.delete(`${scope}\0${request}`)
     this.prepare('DELETE FROM entries WHERE scope=? AND request=?').run(scope, request)
     this.prepare('DELETE FROM pages WHERE scope=? AND request=?').run(scope, request)
     this.prepare('DELETE FROM page_generations WHERE scope=? AND request=?').run(scope, request)
   }
-  close(): void { this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); this.statements.clear(); this.db.close() }
+  close(): void {
+    if (this.deferredTouches.size) {
+      try {
+        this.db.exec('BEGIN IMMEDIATE')
+        try {
+          this.applyDeferredTouches()
+          this.db.exec('COMMIT')
+          this.deferredTouches.clear()
+        } catch { this.db.exec('ROLLBACK') }
+      } catch { /* Closing must not fail on optional LRU flush. */ }
+    }
+    this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); this.statements.clear(); this.db.close()
+  }
 }

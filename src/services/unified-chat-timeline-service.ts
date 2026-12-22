@@ -1,8 +1,9 @@
 // PARITY_SPEC: docs/feature-parity/chat-world-update-card.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+// PARITY_SPEC: docs/feature-parity/desktop-chat-instant-cache-open.md (跨端对齐必读：桌面端本地缓存秒出、未读非阻塞定位与受控预热契约)
 import { measureConversationReadPhase, noteConversationRead } from '../conversation-read-diagnostics.js'
 import { isSystemTimelineAnchorSource, systemTimelineAnchorCodec } from './system-timeline-anchor.js'
 import type { OfflineContextService } from './offline-context-service.js'
-import { TimelineCacheWorker, type TimelineCachePort, type TimelineCacheCommand } from '../timeline-cache-port.js'
+import { TimelineCacheWorker, type TimelineCachePort, type TimelineCacheCommand, type TimelineReadLocalResult } from '../timeline-cache-port.js'
 import { reconcileUnifiedTimeline } from '../unified-timeline-reconcile.js'
 import { join } from 'node:path'
 import { mergeLocalTimelinePage, type LocalWindowBookmark } from './local-timeline-window.js'
@@ -67,10 +68,12 @@ export class UnifiedChatTimelineService {
   private readOrder = 0
   private readonly knownSources = new Map<string, { scope: string; canonical?:string; userId: number; revision: number; refreshRevision: number; grantedAt: number; deniedAt: number }>()
   private readonly pendingInvalidations = new Map<string, { command: TimelineCacheCommand; order?: number; settle?: (accepted: boolean, provisional?: boolean) => void | Promise<void> }>()
+  private readonly pendingRefreshHints = new Map<string, { scope?: string; sourceKey: string; command: TimelineCacheCommand }>()
   private readonly retiredGenerations = new Set<string>()
   private invalidating: Promise<void> | undefined
+  private refreshingHints: Promise<void> | undefined
   private readonly unsubscribe: (() => void) | undefined
-  dispose(): void { this.disposed = true; this.epoch++; this.knownSources.clear(); this.pendingInvalidations.clear(); this.retiredGenerations.clear(); this.unsubscribe?.(); this.cache?.close(); this.cache = undefined }
+  dispose(): void { this.disposed = true; this.epoch++; this.knownSources.clear(); this.pendingInvalidations.clear(); this.pendingRefreshHints.clear(); this.retiredGenerations.clear(); this.unsubscribe?.(); this.cache?.close(); this.cache = undefined }
   reset(): void { this.epoch++; this.knownSources.clear() }
   constructor(private readonly runtime: ServiceRuntime, private readonly source: SourceService,
     private readonly chat: ChatService, private readonly interwoven: InterwovenService,
@@ -178,6 +181,42 @@ export class UnifiedChatTimelineService {
     await this.queueInvalidation(sourceKey, timelineItemKey, terminal, false)
   }
 
+  private hasPendingRefreshHint(scope: string, sourceKey: string): boolean {
+    for (const entry of this.pendingRefreshHints.values()) {
+      if (entry.scope === scope || entry.sourceKey === sourceKey) return true
+    }
+    return false
+  }
+
+  private async drainRefreshHints(): Promise<void> {
+    if (!this.pendingRefreshHints.size) return
+    this.refreshingHints ??= Promise.resolve().then(async () => {
+      try {
+        while (this.pendingRefreshHints.size && !this.disposed) {
+          if (this.invalidating) await this.invalidating
+          const cache = this.storage()
+          if (!cache) return
+          if (cache.supportsBatchRefreshHints) {
+            const batch = [...this.pendingRefreshHints.entries()]
+            const items = batch.map(([, entry]) => entry.scope ? { scope: entry.scope } : { sourceKey: entry.sourceKey })
+            await this.callStorage(cache, { kind: 'refresh-hints', items })
+            for (const [id, entry] of batch) {
+              if (this.pendingRefreshHints.get(id) === entry) this.pendingRefreshHints.delete(id)
+            }
+          } else {
+            const [id, entry] = this.pendingRefreshHints.entries().next().value!
+            await this.callStorage(cache, entry.command)
+            if (this.pendingRefreshHints.get(id) === entry) this.pendingRefreshHints.delete(id)
+          }
+        }
+      } catch { /* callStorage owns failure/replacement of the exact worker. */ }
+      finally {
+        this.refreshingHints = undefined
+      }
+    })
+    await this.refreshingHints
+  }
+
   private async queueInvalidation(sourceKey: string, timelineItemKey: string | undefined, terminal: boolean, refreshOnly: boolean,
     denial?: { scope: string; userId: number; order: number; ticket: number | undefined; settle: (accepted: boolean, provisional?: boolean) => void | Promise<void> },
     retireWindow?: { scope: string; ticket: number | undefined; generation?: string }): Promise<void> {
@@ -188,23 +227,29 @@ export class UnifiedChatTimelineService {
       if (!retireWindow) known.refreshRevision++
       this.runtime.invalidateKey?.(this.runtime.requestScope(known.userId), 'unified-timeline:')
     }
+    // Arrival-only refresh hints only affect `stale` freshness, never access security.
+    // Keep them out of `pendingInvalidations` so foreground `cacheOnly` reads never
+    // wait behind a directory/sessions-delta hint burst.
+    if (refreshOnly && !terminal && !timelineItemKey && !denial && !retireWindow) {
+      const hintKey = known ? `scope:${known.scope}` : `source:${sourceKey}`
+      if (!this.pendingRefreshHints.has(hintKey) && this.pendingRefreshHints.size >= 512) return
+      const command: TimelineCacheCommand = known
+        ? { kind: 'invalidate', scope: known.scope, terminal: false, refreshOnly: true }
+        : { kind: 'invalidate-source', sourceKey, terminal: false, refreshOnly: true }
+      this.pendingRefreshHints.set(hintKey, { ...(known ? { scope: known.scope } : {}), sourceKey, command })
+      await this.drainRefreshHints()
+      return
+    }
     const key = retireWindow !== undefined
       ? JSON.stringify(['retire-windows', retireWindow.scope, retireWindow.generation ?? null])
       : JSON.stringify([sourceKey, timelineItemKey ?? '', terminal, refreshOnly, denial?.scope])
     if (!this.pendingInvalidations.has(key) && this.pendingInvalidations.size >= 512) {
-      // Arrival hints can be coalesced away; they must not erase durable bodies
-      // during a large directory burst. Revocations always take precedence.
-      if (refreshOnly) return
-      const hint = [...this.pendingInvalidations].find(([, { command }]) => 'refreshOnly' in command && command.refreshOnly)
-      if (hint) this.pendingInvalidations.delete(hint[0])
-      else {
-        // Never serve potentially revoked data when revocations alone overflow.
-        // A global projection reset cannot replace an authoritative membership denial.
-        for (const [id, { command }] of this.pendingInvalidations) {
-          if (command.kind !== 'deny-scope') this.pendingInvalidations.delete(id)
-        }
-        this.invalidateAll++; this.epoch++
+      // Never serve potentially revoked data when revocations alone overflow.
+      // A global projection reset cannot replace an authoritative membership denial.
+      for (const [id, { command }] of this.pendingInvalidations) {
+        if (command.kind !== 'deny-scope') this.pendingInvalidations.delete(id)
       }
+      this.invalidateAll++; this.epoch++
     }
     let command: TimelineCacheCommand
     if (denial) {
@@ -394,46 +439,83 @@ export class UnifiedChatTimelineService {
       if (mode === 'older' && query.cursor) {
         try { bookmark = JSON.parse(codec.open(query.cursor, 'local-window')) as LocalWindowBookmark } catch { /* Single-source or remote cursor. */ }
       }
+      const latestLocal = mode === 'initial' && !query.anchorId && !query.cursor
+      const canUseSyncFallback = ['initial', 'around', 'older'].includes(mode)
+      const normalizedAnchor = query.anchorId?.replace(/^(message|moment|notice|external|world-public):/, '')
+      let syncCursorBefore: number | undefined
+      let syncDisplayBefore: true | false | ChatSyncDisplayEdge | undefined = bookmark?.bodyBefore ?? (latestLocal || (query.anchorId ?? (mode === 'around' ? query.itemUid : undefined)) ? true : undefined)
+      let syncCursorInvalid = false
+      if (canUseSyncFallback && query.cursor && !bookmark) {
+        try {
+          const value = codec.open(query.cursor, 'local-message')
+          if (value.startsWith('[')) syncDisplayBefore = JSON.parse(value) as ChatSyncDisplayEdge
+          else syncCursorBefore = Number(value) // Previously issued sequence cursor.
+        } catch { syncCursorInvalid = true }
+      }
+      if (syncCursorBefore !== undefined && (!Number.isSafeInteger(syncCursorBefore) || syncCursorBefore <= 0)) throw invalid()
       let cached: ArkmeTimelinePage | undefined
-      try { cached = cache ? await measureConversationReadPhase('projection', () => this.callStorage<ArkmeTimelinePage | undefined>(cache, { kind: 'read', scope, request: requestKey,
-        ...(query.anchorId ? { anchorId: query.anchorId.replace(/^(message|moment|notice|external|world-public):/, '') } : {}),
-        latest: Boolean(bookmark) || mode === 'initial' && !query.anchorId })) : undefined
-        noteConversationRead('cache-result', !cache ? 'storage-unavailable' : !cached ? 'window-missing' : cached.cache?.stale ? 'window-stale' : 'window-found')
-      } catch { noteConversationRead('cache-result', 'storage-error') }
+      let local: ChatSyncLocalPage | undefined
+      let combinedReadUsed = false
+      if (cache?.supportsCombinedLocalRead && canUseSyncFallback && !syncCursorInvalid) {
+        combinedReadUsed = true
+        const syncAnchor = (query.anchorId ?? (mode === 'around' ? query.itemUid : undefined))?.replace(/^(message|moment|notice|external|world-public):/, '')
+        let combined: TimelineReadLocalResult | undefined
+        try {
+          combined = await measureConversationReadPhase('projection', () => this.callStorage<TimelineReadLocalResult>(cache, {
+            kind: 'read-local',
+            scope,
+            request: requestKey,
+            ...(normalizedAnchor ? { anchorId: normalizedAnchor } : {}),
+            latest: Boolean(bookmark) || latestLocal,
+            ...(syncDisplayBefore === false ? {} : {
+              sync: {
+                limit: query.limit ?? 40,
+                ...(syncAnchor === undefined ? {} : { anchorId: syncAnchor }),
+                ...(syncCursorBefore === undefined ? {} : { before: syncCursorBefore }),
+                ...(syncDisplayBefore ? { displayBefore: syncDisplayBefore } : {}),
+                ...(latestLocal ? { latestLocal: true } : {}),
+                ...(bookmark ? { bookmarkRevision: bookmark.windowRevision } : {}),
+              },
+            }),
+          }))
+          cached = combined?.cached
+          local = combined?.local
+          noteConversationRead('cache-result', !cached ? 'window-missing' : cached.cache?.stale ? 'window-stale' : 'window-found')
+        } catch { noteConversationRead('cache-result', 'storage-error') }
+        if (bookmark && combined?.syncError) throw new Error(combined.syncError)
+      } else {
+        try { cached = cache ? await measureConversationReadPhase('projection', () => this.callStorage<ArkmeTimelinePage | undefined>(cache, { kind: 'read', scope, request: requestKey,
+          ...(normalizedAnchor ? { anchorId: normalizedAnchor } : {}),
+          latest: Boolean(bookmark) || mode === 'initial' && !query.anchorId })) : undefined
+          noteConversationRead('cache-result', !cache ? 'storage-unavailable' : !cached ? 'window-missing' : cached.cache?.stale ? 'window-stale' : 'window-found')
+        } catch { noteConversationRead('cache-result', 'storage-error') }
+      }
       // Window coverage and synced bodies have independent commit clocks. An old
       // latest window must not hide a newer, already durable local message tail.
-      const latestLocal = mode === 'initial' && !query.anchorId && !query.cursor
       const retiredMessages = cached?.unified?.sources.some(source => source.source === 'messages' && source.status === 'not_applicable')
       if (bookmark && (!cached?.unified?.events.length || cached.cache?.revision !== bookmark.windowRevision || retiredMessages)) throw cacheMiss()
       if (!cached || (latestLocal || bookmark) && !retiredMessages) {
-        if (!['initial', 'around', 'older'].includes(mode)) throw cacheMiss()
-        const anchor = query.anchorId ?? (mode === 'around' ? query.itemUid : undefined)
-        let before: number | undefined
-        let displayBefore: true | false | ChatSyncDisplayEdge | undefined = bookmark?.bodyBefore ?? (latestLocal || anchor ? true : undefined)
-        if (query.cursor && !bookmark) {
-          try {
-            const value = codec.open(query.cursor, 'local-message')
-            if (value.startsWith('[')) displayBefore = JSON.parse(value) as ChatSyncDisplayEdge
-            else before = Number(value) // Previously issued sequence cursor.
-          } catch { throw cacheMiss() } // A missing remote window must not become a local tail.
-        }
-        if (before !== undefined && (!Number.isSafeInteger(before) || before <= 0)) throw invalid()
+        if (!canUseSyncFallback || syncCursorInvalid) throw cacheMiss()
         const windowRevision = (bookmark || latestLocal) && cached?.unified?.events.length ? cached.cache?.revision : undefined
-        const local = displayBefore === false ? undefined : await measureConversationReadPhase('message-bodies', () => this.sync<ChatSyncLocalPage | undefined>({
-          action: 'read', scope, limit: query.limit ?? 40, ...(anchor === undefined ? {} : { anchorId: anchor.replace(/^(message|moment|notice|external|world-public):/, '') }),
-          ...(before ? { before } : {}), ...(displayBefore ? { displayBefore } : {}), ...(windowRevision === undefined ? {} : { excludeWindowRevision: windowRevision }),
-        })).catch(error => { if (bookmark) throw error; return undefined })
+        if (!combinedReadUsed) {
+          const anchor = query.anchorId ?? (mode === 'around' ? query.itemUid : undefined)
+          local = syncDisplayBefore === false ? undefined : await measureConversationReadPhase('message-bodies', () => this.sync<ChatSyncLocalPage | undefined>({
+            action: 'read', scope, limit: query.limit ?? 40, ...(anchor === undefined ? {} : { anchorId: anchor.replace(/^(message|moment|notice|external|world-public):/, '') }),
+            ...(syncCursorBefore ? { before: syncCursorBefore } : {}), ...(syncDisplayBefore ? { displayBefore: syncDisplayBefore } : {}), ...(windowRevision === undefined ? {} : { excludeWindowRevision: windowRevision }),
+          })).catch(error => { if (bookmark) throw error; return undefined })
+        }
         if (windowRevision !== undefined && cached?.unified && (bookmark || local?.events.length)) {
           cached = mergeLocalTimelinePage(cached, local, query.limit ?? 40,
             bookmark ?? { windowRevision, bodyBefore: true },
             next => codec.seal(JSON.stringify(next), 'local-window'))
         } else if (local?.events.length) {
-          const oldest = local.events[0]!
-          const edge = displayBefore ? JSON.stringify([oldest.occurredAtMillis, oldest.orderTie, oldest.eventId]) : String(local.before)
+          const localEvents = local.events
+          const oldest = localEvents[0]!
+          const edge = syncDisplayBefore ? JSON.stringify([oldest.occurredAtMillis, oldest.orderTie, oldest.eventId]) : String(local.before)
           const cursor = local.before !== undefined ? codec.seal(edge, 'local-message') : undefined
-          cached = { source: sourceItem, items: local.events.flatMap(e => e.kind === 'message' ? [e.item] : []),
+          cached = { source: sourceItem, items: localEvents.flatMap(e => e.kind === 'message' ? [e.item] : []),
             cache: { origin: 'local', persistence: 'committed', revision: local.revision, stale: true },
-            unified: { protocolVersion: 2, events: local.events, sources: CHAT_TIMELINE_SOURCES.map(source => ({ source, status: 'gap', itemCount: source === 'messages' ? local.events.length : 0 })),
+            unified: { protocolVersion: 2, events: localEvents, sources: CHAT_TIMELINE_SOURCES.map(source => ({ source, status: 'gap', itemCount: source === 'messages' ? localEvents.length : 0 })),
               complete: false, windowTokens: [], olderHasMore: Boolean(cursor), newerHasMore: false, hasMore: Boolean(cursor), ...(cursor ? { olderCursor: cursor, nextCursor: cursor } : {}) },
             hasMore: Boolean(cursor), ...(cursor ? { nextCursor: { unified: { mode: 'older', cacheOnly: true, cursor } } } : {}) }
         }
@@ -442,10 +524,11 @@ export class UnifiedChatTimelineService {
       await measureConversationReadPhase('access', assertCurrent)
       const cachedGeneration = cached.cache?.windowGeneration
       const hydrated = cachedGeneration ? rewritePageTokens(cached, cachedGeneration) : cached
+      const hasPendingRefresh = this.hasPendingRefreshHint(scope, sourceKey)
       const publicCache = hydrated.cache
         ? (() => {
           const { windowGeneration: _ignoredGeneration, ...rest } = hydrated.cache
-          return { ...rest, stale: rest.stale === true || state.refreshRevision !== refreshRevision }
+          return { ...rest, stale: rest.stale === true || hasPendingRefresh || state.refreshRevision !== refreshRevision || hydrated.unified?.complete === false }
         })()
         : undefined
       return { ...hydrated, source: sourceItem, ...(publicCache ? { cache: publicCache } : {}) }
@@ -796,6 +879,38 @@ export class UnifiedChatTimelineService {
         const persistedGeneration = persisted.cache?.windowGeneration
         result = persistedGeneration ? rewritePageTokens(persisted, persistedGeneration) : persisted
       }
+    } else if (durable && joinProfileTimedOut && mode === 'initial' && cache && ticket !== undefined
+      && result.unified && result.unified.events.some(event => event.source !== 'group_metadata')) {
+      // Never commit generic fallback join names, and never overwrite an existing committed window,
+      // but seed the non-join messages on cold groups so subsequent opens still render locally.
+      const seedEvents = result.unified.events.filter(event => event.source !== 'group_metadata')
+      const seedPage = rewritePageTokens({
+        ...result,
+        items: seedEvents.flatMap(event => event.kind === 'message' ? [event.item] : []),
+        unified: {
+          ...result.unified,
+          events: seedEvents,
+          sources: result.unified.sources.map(entry => entry.source === 'group_metadata'
+            ? { ...entry, status: 'gap' as const, itemCount: 0 }
+            : entry),
+          complete: false,
+        },
+      }, undefined)
+      try {
+        await measureConversationReadPhase('cache-commit', () => this.callStorage<boolean>(cache, {
+          kind: 'write',
+          scope,
+          request: requestKey,
+          page: seedPage,
+          options: {
+            ticket,
+            confirmAccess: false,
+            latest: !result.unified!.newerHasMore,
+            generation: windowGeneration,
+            onlyIfMissing: true,
+          },
+        }))
+      } catch { /* Best-effort cold seed; response remains deferred with memberProfilesPending. */ }
     }
     await assertCurrent()
     if (confirmsAccess) {
