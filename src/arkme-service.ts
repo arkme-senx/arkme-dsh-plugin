@@ -3688,7 +3688,9 @@ recordingAnalysisV1: true,
     }
     if (!options.background && !options.cursor?.unified?.cacheOnly && (!options.cursor || options.cursor.unified?.mode === 'initial') && !options.signal?.aborted) {
       const memberChat = (source.kind === 'private_chat' || source.kind === 'group_chat') && !source.groupDelegation
-      this.messageSync.preferConversation(session.userId, memberChat ? source.ownerRef : undefined)
+      // For member chats, wait until the foreground timeline read completes (below) before waking
+      // background messageSync so session-diff does not compete for the same 4-slot coordinator.
+      if (!memberChat) this.messageSync.preferConversation(session.userId, undefined)
     }
     if (source.kind === 'private_chat' || source.kind === 'group_chat') {
       if (options.cursor?.afterSequence !== undefined && !options.cursor.unified) {
@@ -4195,10 +4197,10 @@ recordingAnalysisV1: true,
         if (pending.get(accountKey) === dedupeKey) pending.delete(accountKey)
       })
   }
-  async readSourceAround(sourceRef: string, itemUid: string, recordOwnerUserId: RecordOwnerId, options: { beforeLimit?: number; afterLimit?: number; signal?: AbortSignal; deferBotProfiles?: boolean } = {}): Promise<ArkmeTimelineAroundPage> {
+  async readSourceAround(sourceRef: string, itemUid: string, recordOwnerUserId: RecordOwnerId, options: { beforeLimit?: number; afterLimit?: number; signal?: AbortSignal; deferBotProfiles?: boolean; firstPaint?: boolean } = {}): Promise<ArkmeTimelineAroundPage> {
     const session = await this.runtime.requireSession()
     const page = await this.unifiedTimeline.read(sourceRef, { mode: 'around', itemUid, recordOwnerUserId,
-      limit: Math.min(100, (options.beforeLimit ?? 20) + (options.afterLimit ?? 20) + 1) }, options.signal, false, false, options.deferBotProfiles === true)
+      limit: Math.min(100, (options.beforeLimit ?? 20) + (options.afterLimit ?? 20) + 1) }, options.signal, false, options.firstPaint === true, options.deferBotProfiles === true)
     const window = page.unified!
     const anchor = findConversationRecord(page.items, { itemUid, recordOwnerUserId }, item => item)
     const anchorIndex = anchor ? page.items.indexOf(anchor) : -1

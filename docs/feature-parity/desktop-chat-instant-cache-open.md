@@ -1,0 +1,50 @@
+# 桌面端对话秒开本地缓存、未读非阻塞定位与受控空闲预热契约 v2
+
+> 最新编辑时间：2026-12-22 18:10 (UTC+08:00)
+
+本契约沉淀桌面端（`arkme-dsh-plugin`）彻底消除「打开已有本地缓存对话仍白屏骨架等待数秒」的端到端架构边界、产品拍板与实测避坑项，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
+
+## 1. 产品拍板与明确禁止项（DO NOTs）
+
+- **严禁在大未读（`> 20` 条）或小未读（`≤ 20` 条）打开会话时用串行远端 `firstUnread` + `timeline-around` 阻塞本地缓存首帧**：
+  - `unreadCount ≤ 20` 且 `0 ≤ latestSequence - readSequence ≤ 20` 时（非重点当前已选会话），直接跳过 `seekUnread` 拦截，走本地 SQLite `cacheOnly` 秒出 + 后台增量拉新；
+  - `unreadCount > 20`（或跨度未知）时，必须先做本地 `cacheOnly` 预览秒出并展示顶部轻提示 `正在定位未读消息…`，**严禁清空或跳过自动已读锁**（定位期间锁定 `source.mark-read` 防误消深层未读）。
+- **严禁在用户已手动滚动后强制把视口拉回首条未读**：在 `正在定位未读消息…` 期间一旦检测到 `onWheel` / `onTouchStart` / `onPointerDown`，远端定位完成后必须切换为可点击提示 `已定位到首条未读 · 点击跳转`，由用户显式点击后再跳。
+- **严禁在 `120ms` 本地预算超时时 `abort()` 在途 `cacheOnly` 读取**：`120ms` 仅作为触发前台网络请求的 head-start 门限；本地与网络并发竞速，网络未返回前迟到的本地数据仍必须立即渲染并消掉骨架屏。
+- **严禁在 `UnifiedTimelineCache.read()` / `readLocal()` 中执行同步 SQLite 写操作**（`UPDATE clock` / `UPDATE pages SET touched=?`）：读取路径必须保持纯只读，LRU `touched` 缓冲在内存中并于下一次 `write()` / `close()` 刷盘。
+- **严禁让到新消息 `refreshOnly` 提示阻塞 `cacheOnly` 首屏读取，但绝对禁止绕过安全/结构失效屏障**：`deny-scope`、`invalidate`（含撤回/隐私/删除）、`retire-windows`、`invalidateAll` 必须继续强阻塞 `cacheOnly` 与读请求；仅 arrival-only `refreshOnly` 走独立队列、批量 `refresh-hints` 刷盘，且 `cacheOnly` 跳过未落盘队列时必须在内存中把返回页标为 `cache.stale = true`。
+- **严禁在 `joinProfileTimedOut` 时把兜底占位名 `'群成员'` 持久化到 SQLite**：冷启 `initial` 仅允许以 `onlyIfMissing: true` 写入剔除 `group_metadata` 后的消息窗口（且返回给前端的 `cache` 仍必须保持 `persistence: 'deferred', stale: true, memberProfilesPending: true`）。
+- **严禁全量扫描 500+ 会话做后台预热**：空闲预热严格限定 Top-10 最近活跃非委派聊天、单并发串行（`concurrency = 1`）、先探测 `cacheOnly`（已缓存 0 网络请求）、前台切换/切后台/离线立即 `abort()` 让路且失败不重试。
+
+## 2. 关键交互与并发调度口径
+
+1. **未读打开与防跳动（`ArkmeVirtualWorkspace.tsx` + `ArkmeSidebar.tsx`）**：
+   - 小未读（`unreadCount <= 20 && 0 <= latestSequence - readSequence <= 20` 且非重点当前会话）走常规缓存秒出通道。
+   - 大未读冷/热进入先通过 `hydrateUnreadLocalPreview` 读 SQLite 秒出已有消息，展示 `data-arkme-unread-locate-banner="locating"`（`正在定位未读消息…`），同时锁定 `activateUnreadFallbackGuard` 与 `visibleReadScope`；若用户未手动滚动则平滑跳转首条未读，若已滚动则切换为 `data-arkme-unread-locate-banner="ready"`（`已定位到首条未读` + `点击跳转`）。
+   - `return-to-latest` 回退在冷态下允许 `cacheOnly` + `firstPaint: true`；`source.timeline-around` 在无缓存冷态下允许透传 `firstPaint: true`。
+2. **历史阅读位预览不丢锚点（`ArkmeSidebar.tsx`）**：
+   - 当已持久化的 `savedViewport` 为 `stickToBottom === false` 且 `anchorId` 本地缓存未命中（在线态）时，先预览本地最新页并展示 `data-arkme-viewport-restore-banner="true"`（`正在恢复上次阅读位置…`），同时锁定 `visibleReadScope` 且不覆写 `initialSavedViewport` / `conversationCacheRef`，待远端历史锚点恢复后自动清除提示。
+3. **Host Worker 优先级与配额预留（`timeline-cache-port.ts` + `unified-timeline-cache.ts` + `unified-chat-timeline-service.ts`）**：
+   - 新增单次往返命令 `read-local`（合并 `read` + `sync('read')`）与批量 `refresh-hints`，通过 `supportsCombinedLocalRead` / `supportsBatchRefreshHints` 向后兼容旧/Mock Port。
+   - `TimelineCacheWorker` 维护独立读/写队列（`inFlight = 1`）：纯读命令（`read`、`read-local`、`sync:read`、`sync:restricted-sources`、`sync:directory-access`）优先于排队的后台 P2.2 `sync` 写与 `refresh-hints`，但绝不越过更早入队的 `deny-scope`/`invalidate`/`write`/`retire-windows`/`close` 屏障；后台 `sync` 写入在 `24/32` 处截流，为前台读硬预留 `8` 个准入槽位。
+   - `ArkmeService.readSource` 对普通成员聊天将 `messageSync.preferConversation` 延后至前台 `unifiedTimeline.read()` 完成后再触发。
+4. **辅助请求错峰与受控空闲预热（`ArkmeChatCalendar.tsx` + `use-calendar-month.ts` + `conversation-cache-prewarm.ts`）**：
+   - `ArkmeChatCalendar` 在首帧完成前通过 `deferPrefetch` 延迟拉取 `calendar.chat-statistics`，首帧后以 `background: true` 静默预取且在 `backgroundPrefetch` 下关闭头部转圈（弹窗打开时仍正常展示加载态）。
+   - `sticker-packs` 预热延后至 `timelineStateKey === conversationKey && timelineLoadingKey !== conversationKey` 后触发。
+   - `ConversationCachePrewarmer` 在 `8s` 空闲后以 `400ms` 步进串行检查 Top-10 最近活跃聊天。
+
+## 3. 实测与评审已踩坑清单（Gotchas）
+
+- **React `finally` 块中 `setState` 顺序竞态（`R7-003`）**：在 `loadTimeline` 的 `finally` 块内，**必须先执行 `timelineRequestsRef.current.delete(direction)` 与 `finishScheduledRead()`，之后才能按需调用 `setRestoringSavedViewportKey`**；否则在 `act`/同步调度下 `setState` 会同步刷出已排队的 `interwovenRefreshRevision` 副作用，导致新刷新看到旧请求仍在 `timelineRequestsRef` 中而被误判为 `covered` 丢弃。
+- **`browser-request-admission.ts` 车道契约不可改**：不要将 `source.timeline` 移出 `'image'` 车道（`tests/client/member-profile-retry-budget.test.tsx` 显式灌满 `'image'` 车道测试队列溢出），应通过错峰辅助请求释放槽位。
+- **`sticker-packs.subscriptions.list` 3 参契约不可改**：不要追加第 4 参（`tests/sticker-keyword-suggest-composer.test.tsx` 精确断言 3 参调用）。
+- **`deferredTouches` 刷盘 LRU 顺序**：在 `UnifiedTimelineCache.write()` 刷新 `deferredTouches` 时，如果刷出了延后触达项，当前写入页的 `pages.touched` 必须使用重新分配的 `writeTouched = this.reserve()`（保留原 `ticket` 作为版本/fence），避免刚写入的新页比旧读页更早被淘汰。
+- **`viewportPersistence.hydrate()` 跳过条件与 `return-to-latest` 边界**：常规冷启仅根据 `viewportPersistence.isHydrated()` 判断是否跳过，严禁因 `localStorage` 已有旧值就跳过首次 durable hydrate（会破坏 `saved=durable-bottom` 语义）；但 `intent === 'return-to-latest'` 显式表示回到底部，**绝不可**等待 `viewportPersistence.hydrate()`（否则会与 `syncReset` 的 `return-to-latest` 抢占竞态并触发历史 `around` 请求）。
+- **大未读手动滚动防误消守卫**：`locateFirstUnread` 检测到用户已手动滚动、将顶部提示从 `'locating'` 切换为 `'ready'`（`已定位到首条未读 · 点击跳转`）并提前返回时，必须同步调用 `activateUnreadFallbackGuard(visibleUnreadLocateKey, after)`，防止热内存缓存会话在 `'locating'` 锁解除后于尾部滚动误发 `source.mark-read` 消掉深层未读。
+
+## 4. 跨端验收检查项
+
+- [ ] 打开有 `1–20` 条未读且本地已有缓存的会话：首帧秒出本地消息，无白屏骨架，无远端 `firstUnread` + `timeline-around` 串行阻塞，切走/停留正常推进已读。
+- [ ] 打开有 `> 20` 条未读且本地已有缓存的会话：先秒出本地缓存 + 顶部 `正在定位未读消息…`，定位期间不误发 `source.mark-read`；未滚动时自动定位首条未读，手动滚动后切换为可点击 `已定位到首条未读 · 点击跳转` 不强拉视口。
+- [ ] 刚打开会话时顶栏日历图标不再反复转圈，`calendar.chat-statistics` 与 `sticker-packs` 均延后至首帧后以低优先级/错峰执行。
+- [ ] `UnifiedTimelineCache.read()` / `readLocal()` 零 SQLite 写入；500 会话 `refreshHint` 突发不阻塞前台 `cacheOnly`；后台 P2.2 同步写入满载时前台 `read-local` 仍能越队抢占预留槽位秒出。

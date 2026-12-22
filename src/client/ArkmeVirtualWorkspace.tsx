@@ -96,6 +96,7 @@ import {
 } from './navigation-cache.js'
 import { arkmeUi } from './ui-controller.js'
 import { arkmeChatDirectory } from './chat-directory-store.js'
+import { ConversationCachePrewarmer } from './conversation-cache-prewarm.js'
 import { mergePrivateInteractionSources } from './private-interaction-directory.js'
 import { usePrivateInteractionDirectory } from './use-private-interaction-directory.js'
 import { arkmeNotificationActivation } from './notification-activation-store.js'
@@ -1071,6 +1072,55 @@ export function ArkmeNavigation({
   const auth = authState.auth
   const reactionAccount = auth?.status === 'authenticated' ? `${auth.environment}:${auth.userId}` : undefined
   useEffect(() => reactionAccount ? reactionNotifications.acquire(reactionAccount) : undefined, [reactionAccount])
+  const cachePrewarmerRef = useRef<ConversationCachePrewarmer>()
+  useEffect(() => {
+    const prewarmer = new ConversationCachePrewarmer()
+    cachePrewarmerRef.current = prewarmer
+    const onEnvChange = () => { prewarmer.noteEnvironmentChange() }
+    const navSignature = () => {
+      const snap = arkmeUi.getSnapshot()
+      const selectedKey = snap.selectedSource ? arkmeSourceIdentityKey(snap.selectedSource) : ''
+      return {
+        selectedKey,
+        sig: `${snap.mode}|${selectedKey}|${snap.conversationTarget?.revision ?? ''}|${snap.conversationUnreadSelection ?? ''}`,
+      }
+    }
+    let lastNav = navSignature()
+    const unsubscribeUi = arkmeUi.subscribe(() => {
+      const nextNav = navSignature()
+      if (nextNav.sig === lastNav.sig) return
+      lastNav = nextNav
+      prewarmer.noteForegroundActivity(nextNav.selectedKey)
+    })
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', onEnvChange)
+      window.addEventListener('offline', onEnvChange)
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onEnvChange)
+    }
+    return () => {
+      unsubscribeUi()
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', onEnvChange)
+        window.removeEventListener('offline', onEnvChange)
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onEnvChange)
+      }
+      prewarmer.dispose()
+      if (cachePrewarmerRef.current === prewarmer) cachePrewarmerRef.current = undefined
+    }
+  }, [])
+  useEffect(() => {
+    cachePrewarmerRef.current?.setAccount(reactionAccount)
+    const selected = arkmeUi.getSnapshot().selectedSource
+    cachePrewarmerRef.current?.noteForegroundActivity(selected ? arkmeSourceIdentityKey(selected) : '')
+  }, [reactionAccount])
+  useEffect(() => {
+    if (!reactionAccount || !chatDirectory.baselineReady || chatDirectory.sources.length === 0) return
+    cachePrewarmerRef.current?.setSources(chatDirectory.sources)
+  }, [reactionAccount, chatDirectory.baselineReady, chatDirectory.sources])
   const [directory, setDirectory] = useState<ArkmeSourceDirectory>('root')
   const [sources, setSources] = useState<ArkmeSourceItem[]>(
     [],
@@ -1873,7 +1923,19 @@ export function ArkmeNavigation({
   }
   const selectSource = (source: ArkmeSourceItem) => {
     activateNativeEntry()
-    const seekUnread = source.unreadCount > 0 && (source.kind === 'private_chat' || source.kind === 'group_chat')
+    const isChat = source.kind === 'private_chat' || source.kind === 'group_chat'
+    const unreadSequenceSpan = source.latestSequence !== undefined && source.readSequence !== undefined
+      ? source.latestSequence - source.readSequence
+      : undefined
+    const alreadySelected = arkmeUi.getSnapshot().selectedSource?.sourceKey === source.sourceKey
+    const smallUnreadSpan = unreadSequenceSpan !== undefined
+      && unreadSequenceSpan >= 0
+      && unreadSequenceSpan <= 20
+      && source.unreadCount <= 20
+    // Small unread spans (<= 20) always fit inside the standard 40-item latest page; skipping
+    // unread-selection interception avoids serial remote locate+around stalls and lets local cache
+    // render immediately. Re-clicking the already-selected chat keeps explicit jump-to-unread.
+    const seekUnread = isChat && source.unreadCount > 0 && (alreadySelected || !smallUnreadSpan)
     arkmeUi.selectSource(source, false, { seekUnread })
     persistCache({ directory, selectedSourceRef: source.sourceRef })
     onActivateSurface?.()
