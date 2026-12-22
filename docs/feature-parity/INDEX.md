@@ -1,11 +1,12 @@
-# 跨端功能契约与避坑索引 v79
+# 跨端功能契约与避坑索引 v80
 
-> 最新编辑时间：2026-12-22 18:15 (UTC+08:00)
+> 最新编辑时间：2026-12-22 18:32 (UTC+08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| **桌面端聊天时间线世界更新内容卡片（群聊/私聊消息流卡片 + 内存水合 Store + 右侧世界详情抽屉）** | 🚀 PR `#1692`（`codex/c20261222-chat-world-card` → `dev` → `master`），359 条关联单测 + 真实 PROD 预览 E2E + 3 轮评审收敛 | v1 | [chat-world-update-card.md](./chat-world-update-card.md) | `src/services/{unified-chat-timeline-service,world-service}.ts`, `src/client/{timeline-world-card-store.ts,ArkmeTimelinePublicNote.tsx,ArkmeWorldRecordDetail.tsx,ArkmeSidebar.tsx,ArkmeChatPreviewDialog.tsx}` | 2026-12-22 18:32 |
 | **桌面端会话列表表态角标防误触、就地分批已读与极速跳转** | 🟠 PR `#1689`（`codex/c20261222-reaction-notice-ux-perf` -> `dev`，含 Codex P2 `retargetConversationScroll` 动画防竞争修复） | v2 | [reaction-notice-ux-and-fast-jump.md](./reaction-notice-ux-and-fast-jump.md) | `src/client/ArkmeReactionNotification.tsx`, `src/client/reaction-notifications.ts`, `src/client/ArkmeVirtualWorkspace.tsx`, `src/client/reaction-preview-store.ts`, `src/client/reaction-locate-layout.ts`, `src/client/conversation-bottom-follow.ts`, `src/client/ArkmeSidebar.tsx` | 2026-12-22 18:15 |
 | **群聊入群时间线（`member_join`）昵称防「群成员」退化、有界后台 cache fill 与名录回退** | 🟠 77/77 专项单测 + typecheck + build 全绿（`codex/c20261222-member-join-display-name`，待合入 `dev`） | v1 | [member-join-display-name.md](./member-join-display-name.md) | `src/services/chat-service.ts`, `src/client/ArkmeSidebar.tsx` | 2026-12-22 17:56 |
 | **桌面端记忆快照渐进背景音上传中/失败态展示与精准静默刷新** | 🔵 薄切片减法收口与 L2 审查中（`feat/c20261218-bg-sound-status`） | v1 | [background-sound-progressive-status.md](./background-sound-progressive-status.md) | `src/services/chat-service.ts`, `src/services/media-service.ts`, `src/client/message-snapshot-live-refresh.ts`, `src/client/ArkmeMessageSnapshotDialog.tsx`, `src/client/chat-directory-store.ts`, `src/client/ArkmeSidebar.tsx` | 2026-12-21 |
