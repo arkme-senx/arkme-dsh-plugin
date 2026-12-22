@@ -32,7 +32,7 @@
   --dsw-specific-bubble-highlight: #e5e9f2;
   --dsw-shadow-lv2: 0 4px 16px rgba(0, 0, 0, 0.12);
 }
-body[data-ds-dark-theme="dark"] {
+body[data-ds-dark-theme] {
   color-scheme: dark;
   --dsw-alias-bg-base: #15171b;
   --dsw-alias-bg-layer-1: #1b1e24;
@@ -87,6 +87,6 @@ body[data-ds-dark-theme="dark"] {
   --ds-transition-duration: 150ms;
   --ds-ease-in-out: ease-in-out;
 }
-body[data-ds-dark-theme="dark"] {
+body[data-ds-dark-theme] {
   --dsw-alias-bg-mask-1: rgba(0, 0, 0, .56);
 }

@@ -1852,10 +1852,12 @@ export class MediaService {
     recordUids: string[],
     session: ArkmeSessionCredentials,
     signal?: AbortSignal,
+    options?: { cacheKeySuffix?: string; bypassCache?: boolean; rejectOnProtected?: boolean },
   ): Promise<Map<string, unknown[]>> {
     const expectedRecordUids = [...new Set(recordUids.map(value => value.trim()).filter(value => value !== ''))]
     const displayItemsByRecordUid = new Map<string, unknown[]>()
     if (expectedRecordUids.length === 0) return displayItemsByRecordUid
+    const suffix = options?.cacheKeySuffix?.trim() ? `:${options.cacheKeySuffix.trim()}` : ''
     const data = await this.runtime.authenticatedPost<Record<string, unknown>>(
       '/api/v1/records/media/batch-list',
       { record_uids: expectedRecordUids },
@@ -1864,8 +1866,8 @@ export class MediaService {
       {
         lane: 'interactive-read',
         scope: 'record-media-page',
-        key: expectedRecordUids.join(','),
-        cacheMs: 1_000,
+        key: `record-media-batch:${expectedRecordUids.join(',')}${suffix}`,
+        ...(options?.bypassCache === true ? {} : { cacheMs: 1_000 }),
       },
     )
     // The deployed Record owner names the per-record projection array `items`.
@@ -1874,7 +1876,22 @@ export class MediaService {
       const result = objectValue(rawResult)
       const recordUid = stringValue(result.record_uid).trim()
       if (recordUid === '' || !expectedRecordUids.includes(recordUid)) continue
+      const accessState = Math.trunc(numberValue(result.content_access_state ?? result.contentAccessState))
+      if (accessState === 2) {
+        if (options?.rejectOnProtected === true) {
+          throw new ArkmePluginError('record-privacy-locked', '隐私锁快记不能在 Arkme 插件中查看', false, 403)
+        }
+        displayItemsByRecordUid.set(recordUid, [])
+        continue
+      }
       displayItemsByRecordUid.set(recordUid, listValue(result.items))
+    }
+    if (options?.rejectOnProtected === true) {
+      for (const expectedUid of expectedRecordUids) {
+        if (!displayItemsByRecordUid.has(expectedUid)) {
+          throw new ArkmePluginError('record-unavailable', '当前快记不可访问', false, 404)
+        }
+      }
     }
     return displayItemsByRecordUid
   }
@@ -1882,6 +1899,7 @@ export class MediaService {
   async issueSearchAudioMedia(
     requests: Array<{ recordUid: string; fileAssetUid: string }>,
     signal?: AbortSignal,
+    options?: { cacheKeySuffix?: string; bypassCache?: boolean; rejectOnProtected?: boolean },
   ): Promise<Map<string, ArkmeIssuedAudioMedia>> {
     const normalized = [...new Map(requests.map(request => {
       const recordUid = request.recordUid.trim()
@@ -1895,6 +1913,7 @@ export class MediaService {
       normalized.map(request => request.recordUid),
       session,
       signal,
+      options,
     )
     for (const request of normalized) {
       const rawItem = (displayItemsByRecordUid.get(request.recordUid) ?? []).find(raw => {
@@ -1920,6 +1939,22 @@ export class MediaService {
       })
     }
     return media
+  }
+
+  /**
+   * Snapshot-scoped background audio lookup: always bypasses the 1s batch cache and
+   * rejects with a non-retryable access error when the record is privacy-locked or omitted.
+   */
+  async issueSnapshotAudioMedia(
+    requests: Array<{ recordUid: string; fileAssetUid: string }>,
+    signal?: AbortSignal,
+    options?: { cacheKeySuffix?: string },
+  ): Promise<Map<string, ArkmeIssuedAudioMedia>> {
+    return this.issueSearchAudioMedia(requests, signal, {
+      ...options,
+      bypassCache: true,
+      rejectOnProtected: true,
+    })
   }
 
   async issueSearchAudioMediaRefs(

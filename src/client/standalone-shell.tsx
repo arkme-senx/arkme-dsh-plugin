@@ -1,5 +1,9 @@
 // PARITY_SPEC: docs/feature-parity/desktop-preferences-and-upload-directory.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
-import { readDesktopPresentationPreference, saveDesktopPresentationPreference } from './desktop-presentation-preferences.js'
+import {
+  readDesktopPresentationPreference,
+  saveDesktopPresentationPreference,
+  subscribeDesktopPresentationPreferences,
+} from './desktop-presentation-preferences.js'
 // PARITY_SPEC: docs/feature-parity/shared-overlay-theme.md
 import arkmeBaseThemeCss from './arkme-base-theme.css?inline'
 import { lazy, Suspense, useEffect, useMemo, useSyncExternalStore, type CSSProperties } from 'react'
@@ -272,7 +276,7 @@ export function createStandalonePreferences(): {
 
   const readStoredTheme = (): ThemePreference => {
     try {
-      const saved = window.localStorage.getItem(STANDALONE_THEME_STORAGE_KEY)
+      const saved = readDesktopPresentationPreference().theme ?? window.localStorage.getItem(STANDALONE_THEME_STORAGE_KEY)
       if (saved === 'light' || saved === 'dark' || saved === 'system') return saved
     } catch { /* ignore */ }
     return 'system'
@@ -323,17 +327,47 @@ export function createStandalonePreferences(): {
     },
   }
 
-  const onLocaleStorage = (event: StorageEvent) => {
-    if (event.key !== STANDALONE_LOCALE_STORAGE_KEY && event.key !== null) return
-    activeLocale = readStoredLocale()
-    localeSnapshot = { active: activeLocale, locales }
-    for (const listener of localeListeners) listener()
+  const onPreferenceStorage = (event: StorageEvent) => {
+    if (event.key === STANDALONE_LOCALE_STORAGE_KEY || event.key === null) {
+      activeLocale = readStoredLocale()
+      localeSnapshot = { active: activeLocale, locales }
+      for (const listener of localeListeners) listener()
+    }
+    if (event.key === STANDALONE_THEME_STORAGE_KEY || event.key === null) {
+      const nextTheme = readStoredTheme()
+      const nextResolved = resolveTheme(nextTheme)
+      if (nextTheme !== preference || nextResolved !== themeSnapshot.resolved) {
+        preference = nextTheme
+        notifyTheme()
+      }
+    }
   }
-  window.addEventListener?.('storage', onLocaleStorage)
+  window.addEventListener?.('storage', onPreferenceStorage)
+
+  const syncFromDesktopPreferences = (updated: { locale?: 'zh-CN' | 'en'; theme?: ThemePreference }) => {
+    if (updated.locale && updated.locale !== activeLocale) {
+      activeLocale = updated.locale
+      localeSnapshot = { active: activeLocale, locales }
+      for (const listener of localeListeners) listener()
+    }
+    if (updated.theme) {
+      const nextResolved = resolveTheme(updated.theme)
+      if (updated.theme !== preference || nextResolved !== themeSnapshot.resolved) {
+        preference = updated.theme
+        notifyTheme()
+      }
+    }
+  }
+
+  const unsubscribeDesktopPreferences = subscribeDesktopPresentationPreferences(syncFromDesktopPreferences)
+  // Subscribe-then-read closes the window between preload/initial read and IPC subscription.
+  syncFromDesktopPreferences(readDesktopPresentationPreference())
 
   const themePort = {
     getTheme: () => themeSnapshot,
     setTheme: (next: ThemePreference) => {
+      if (next !== 'light' && next !== 'dark' && next !== 'system') return
+      if (!saveDesktopPresentationPreference({ theme: next })) return
       preference = next
       try { window.localStorage.setItem(STANDALONE_THEME_STORAGE_KEY, next) } catch { /* ignore */ }
       notifyTheme()
@@ -355,7 +389,8 @@ export function createStandalonePreferences(): {
     localePort,
     dispose: () => {
       media?.removeEventListener?.('change', onMediaChange)
-      window.removeEventListener?.('storage', onLocaleStorage)
+      window.removeEventListener?.('storage', onPreferenceStorage)
+      unsubscribeDesktopPreferences()
     },
   }
 }

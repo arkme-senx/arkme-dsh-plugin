@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/background-sound-progressive-status.md@v1
 import { formatArkmeDateTime } from './display-time-zone.js'
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
 import { ArkmeRichText } from './ArkmeRichText.js'
@@ -17,6 +18,7 @@ import { MountainsIcon as Mountains } from '@phosphor-icons/react/dist/csr/Mount
 import { PersonSimpleWalkIcon as PersonSimpleWalk } from '@phosphor-icons/react/dist/csr/PersonSimpleWalk'
 import { XIcon as X } from '@phosphor-icons/react/dist/csr/X'
 import type { ArkmeBackgroundSoundEligibilityReason, ArkmeMessageSnapshotDetail, ArkmeTimelineItem } from '../types.js'
+import type { ArkmeMicrophonePermissionState } from './record-input-capture.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { ArkmeVoiceContent, arkmeVoiceMediaUrl } from './ArkmeVoiceContent.js'
 
@@ -42,6 +44,7 @@ const styles = {
   error: { marginTop: 18, padding: '12px 14px', borderRadius: 12, background: arkmeTheme.dangerSoft, color: arkmeTheme.danger, fontSize: 14, lineHeight: '21px' },
   backgroundAction: { marginLeft: 8, padding: 0, border: 0, background: 'transparent', color: arkmeTheme.success, cursor: 'pointer', font: 'inherit', fontSize: 14, lineHeight: '20px' },
   backgroundPlayer: { minWidth: 0, display: 'flex', justifyContent: 'flex-end', color: arkmeTheme.text },
+  backgroundStatus: { display: 'inline-flex', alignItems: 'center', gap: 6, color: arkmeTheme.secondary },
   backgroundWaveform: { height: 20, display: 'inline-flex', alignItems: 'center', gap: 3, color: arkmeTheme.secondary, verticalAlign: 'middle' },
   backgroundWaveformBar: { width: 2, minWidth: 2, borderRadius: 2, background: 'currentColor' },
 } as const
@@ -104,13 +107,16 @@ type SnapshotContentProps = {
   backgroundSoundEnabled?: boolean
   backgroundSoundSupported?: boolean
   backgroundSoundEligibilityReason?: ArkmeBackgroundSoundEligibilityReason
+  backgroundSoundMicrophonePermission?: ArkmeMicrophonePermissionState
   onEnableBackgroundSound?: () => void
+  onAuthorizeBackgroundSound?: () => void
   onRetry?: () => void
 }
 
 export function ArkmeMessageSnapshotDialogContent({ item, detail, previewText, metadataUnavailable, createdAtMillis, recalledAtMillis,
   historical = false, loading = false, loadError, backgroundSoundEnabled = false, backgroundSoundSupported = true,
-  backgroundSoundEligibilityReason = 'eligible', onEnableBackgroundSound, onRetry }: SnapshotContentProps) {
+  backgroundSoundEligibilityReason = 'eligible', backgroundSoundMicrophonePermission = 'granted',
+  onEnableBackgroundSound, onAuthorizeBackgroundSound, onRetry }: SnapshotContentProps) {
   const recordedText = detail?.textContent.trim() || item?.textContent.trim() || item?.title.trim() || ''
   const text = recordedText || tr('暂无内容')
   const error = loadError?.trim()
@@ -126,30 +132,59 @@ export function ArkmeMessageSnapshotDialogContent({ item, detail, previewText, m
   const locationCapture = detail?.locationCapture ?? item.locationCapture
   const locationText = detail?.locationLabel?.trim() || locationDetailLabel(locationCapture)
   const backgroundSoundAvailable = detail?.backgroundSound === 'available'
+  const backgroundSoundUploading = detail?.backgroundSound === 'uploading'
+  const backgroundSoundFailed = detail?.backgroundSound === 'failed'
   const backgroundSoundPlayback = detail?.backgroundSoundPlayback
   const backgroundSoundPlaylist = backgroundSoundPlayback?.mediaUrls ?? backgroundSoundPlayback?.mediaRefs
     .filter(value => value.trim() !== '')
     .map(arkmeVoiceMediaUrl) ?? []
   const backgroundSoundCanEnable = !historical && !metadataUnavailable && backgroundSoundSupported && backgroundSoundEligibilityReason === 'eligible'
-  const backgroundSoundValue = (metadataUnavailable || historical && detail?.backgroundSound === 'unknown') && !backgroundSoundAvailable ? '未记录' : backgroundSoundPlaylist.length > 0 && backgroundSoundPlayback !== undefined
-    ? <div style={styles.backgroundPlayer}><ArkmeVoiceContent
-      sourceKey={`snapshot-background:${item.itemUid}`}
-      playlist={backgroundSoundPlaylist}
-      durationSeconds={backgroundSoundPlayback.durationSeconds}
-      contentLabel="背景音"
-      visualization={<SnapshotBackgroundWaveform amplitudes={backgroundSoundPlayback.amplitudes} />}
-    /></div>
-    : backgroundSoundAvailable ? '背景音暂不可播放'
-      : historical ? detail?.backgroundSound === 'disabled' ? '未开启背景音' : detail?.backgroundSound === 'not-recorded' ? '未录制背景音' : '未记录'
-      : !backgroundSoundSupported ? '当前运行环境不支持背景音'
-        : backgroundSoundEligibilityReason === 'membership-required' ? '免费版暂不支持背景音'
-          : backgroundSoundEligibilityReason === 'membership-unavailable' ? '暂时无法确认会员权益'
-            : backgroundSoundEnabled ? '未录制背景音' : '未开启背景音'
+  const backgroundSoundFailedText = detail?.backgroundSoundFailureCode === 'source_missing'
+    ? tr('背景音上传失败（原文件缺失）')
+    : detail?.backgroundSoundFailureCode === 'upload_cancelled'
+      ? tr('背景音上传已取消')
+      : tr('背景音上传失败')
+  const backgroundSoundValue = (metadataUnavailable || historical && detail?.backgroundSound === 'unknown') && !backgroundSoundAvailable && !backgroundSoundUploading && !backgroundSoundFailed ? '未记录'
+    : backgroundSoundPlaylist.length > 0 && backgroundSoundPlayback !== undefined
+      ? <div style={styles.backgroundPlayer}><ArkmeVoiceContent
+        sourceKey={`snapshot-background:${item.itemUid}`}
+        playlist={backgroundSoundPlaylist}
+        durationSeconds={backgroundSoundPlayback.durationSeconds}
+        contentLabel="背景音"
+        visualization={<SnapshotBackgroundWaveform amplitudes={backgroundSoundPlayback.amplitudes} />}
+      /></div>
+      : backgroundSoundUploading
+        ? <span role="status" style={styles.backgroundStatus} title={tr('背景音上传中...')} data-arkme-snapshot-bg-status="uploading">{tr('背景音上传中...')}</span>
+        : backgroundSoundFailed
+          ? <span role="status" style={styles.backgroundStatus} title={backgroundSoundFailedText} data-arkme-snapshot-bg-status="failed">{backgroundSoundFailedText}</span>
+          : backgroundSoundAvailable ? '背景音暂不可播放'
+            : historical ? detail?.backgroundSound === 'disabled' ? '未开启背景音' : detail?.backgroundSound === 'not-recorded' ? '未录制背景音' : '未记录'
+              : !backgroundSoundSupported ? '当前运行环境不支持背景音'
+                : backgroundSoundEligibilityReason === 'membership-required' ? '免费版暂不支持背景音'
+                  : backgroundSoundEligibilityReason === 'membership-unavailable' ? '暂时无法确认会员权益'
+                  : !backgroundSoundEnabled ? tr('未开启背景音')
+                    : backgroundSoundMicrophonePermission === 'prompt' ? tr('未授权麦克风')
+                      : backgroundSoundMicrophonePermission === 'denied' ? tr('麦克风权限已拒绝')
+                        : backgroundSoundMicrophonePermission === 'unavailable' ? tr('当前环境不支持麦克风录音')
+                          : tr('未录制背景音')
+  const backgroundSoundAction = backgroundSoundAvailable && backgroundSoundPlaylist.length === 0
+    ? !historical && !metadataUnavailable && onRetry !== undefined
+      ? { label: tr('重试'), onClick: onRetry }
+      : undefined
+    : !backgroundSoundCanEnable || backgroundSoundAvailable || backgroundSoundUploading || backgroundSoundFailed
+      ? undefined
+      : !backgroundSoundEnabled
+        ? { label: tr('去开启›'), onClick: onEnableBackgroundSound }
+        : backgroundSoundMicrophonePermission === 'prompt'
+          ? { label: tr('去授权›'), onClick: onAuthorizeBackgroundSound ?? onEnableBackgroundSound }
+          : backgroundSoundMicrophonePermission === 'denied'
+            ? { label: tr('去设置›'), onClick: onEnableBackgroundSound }
+            : undefined
   const recordedNumber = (v: number | undefined): v is number => v !== undefined && Number.isFinite(v) && v >= 0
   const recordedTime = (v: number | undefined) => recordedNumber(v) && v > 0
   const rows = [
-    { icon: <Ear size={19} weight="light" />, label: '背景音', value: backgroundSoundValue, action: backgroundSoundCanEnable && !backgroundSoundAvailable && !backgroundSoundEnabled,
-      visible: backgroundSoundAvailable || !metadataUnavailable && backgroundSoundSupported && (detail?.backgroundSound !== undefined && detail.backgroundSound !== 'unknown' || backgroundSoundEnabled || onEnableBackgroundSound !== undefined) },
+    { icon: <Ear size={19} weight="light" />, label: '背景音', value: backgroundSoundValue, action: backgroundSoundAction,
+      visible: backgroundSoundAvailable || backgroundSoundUploading || backgroundSoundFailed || !metadataUnavailable && backgroundSoundSupported && (detail?.backgroundSound !== undefined && detail.backgroundSound !== 'unknown' || backgroundSoundEnabled || onEnableBackgroundSound !== undefined || onAuthorizeBackgroundSound !== undefined) },
     { icon: <Cloud size={19} weight="light" />, label: '天气', value: detail?.weather, visible: !!detail?.weather?.trim() },
     { icon: <Mountains size={19} weight="light" />, label: '海拔', value: numberLabel(detail?.altitudeMeters, 'm'), visible: detail?.altitudeMeters !== undefined && Number.isFinite(detail.altitudeMeters) },
     { icon: <PersonSimpleWalk size={19} weight="light" />, label: '移动状态', value: detail?.movement, visible: !!detail?.movement?.trim() },
@@ -180,7 +215,7 @@ export function ArkmeMessageSnapshotDialogContent({ item, detail, previewText, m
     {metadataUnavailable && <p style={styles.loading} role="status">{metadataUnavailable}</p>}
     {loading ? <p style={styles.loading}>{tr("正在补全记忆快照…")}</p> : null}
     {rows.length > 0 && <div style={styles.rows} aria-label={tr("记忆快照")}>
-      {rows.map(row => <div key={row.label} style={styles.row}><SnapshotGlyph>{row.icon}</SnapshotGlyph><span style={styles.rowLabel}>{row.label}</span><div title={typeof row.value === 'string' ? row.value : undefined} style={styles.rowValue}>{row.value ?? tr('未记录')}{row.action ? <button data-arkme-feedback="neutral" type="button" style={styles.backgroundAction} onClick={onEnableBackgroundSound} disabled={onEnableBackgroundSound === undefined}>{tr("去开启›")}</button> : null}</div></div>)}
+      {rows.map(row => <div key={row.label} style={styles.row}><SnapshotGlyph>{row.icon}</SnapshotGlyph><span style={styles.rowLabel}>{row.label}</span><div title={typeof row.value === 'string' ? row.value : undefined} style={styles.rowValue}>{row.value ?? tr('未记录')}{row.action ? <button data-arkme-feedback="neutral" type="button" style={styles.backgroundAction} onClick={row.action.onClick} disabled={row.action.onClick === undefined}>{row.action.label}</button> : null}</div></div>)}
     </div>}
   </>
 }

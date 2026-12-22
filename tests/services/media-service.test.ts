@@ -702,3 +702,115 @@ it('proxies favorite clips with fresh authorization, Range and no-store, rejecti
   await expect(media.fetchMedia(ref, 'bytes=0-2')).rejects.toThrow()
   expect(fetchImpl).toHaveBeenCalledOnce()
 })
+
+it('skips locked rows on search audio while issueSnapshotAudioMedia bypasses 1s cache and rejects locked or omitted records', async () => {
+  const sessions: ArkmeSessionStore = {
+    async read() { return { userId: 42, accessToken: 'fixture', refreshToken: 'fixture' } },
+    async write() {}, async delete() {},
+  }
+  let stage: 'v1' | 'v2' | 'locked' | 'omitted' = 'v1'
+  const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input))
+    if (url.pathname === '/api/v1/records/media/batch-list') {
+      if (stage === 'omitted') {
+        return new Response(JSON.stringify({ code: 0, data: { items: [] } }), { status: 200 })
+      }
+      if (stage === 'locked') {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            items: [{
+              record_uid: 'rec-prog',
+              content_access_state: 2,
+              items: [{
+                file_asset_uid: 'asset-a',
+                content_file_role: 4,
+                delivery_state: 1,
+                mime_type: 'audio/mp4',
+                download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/locked.m4a',
+              }],
+            }],
+          },
+        }), { status: 200 })
+      }
+      const items = stage === 'v1'
+        ? [{
+          file_asset_uid: 'asset-a',
+          content_file_role: 4,
+          delivery_state: 1,
+          mime_type: 'audio/mp4',
+          duration_sec: 4,
+          download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/a.m4a',
+        }]
+        : [
+          {
+            file_asset_uid: 'asset-a',
+            content_file_role: 4,
+            delivery_state: 1,
+            mime_type: 'audio/mp4',
+            duration_sec: 4,
+            download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/a.m4a',
+          },
+          {
+            file_asset_uid: 'asset-b',
+            content_file_role: 4,
+            delivery_state: 1,
+            mime_type: 'audio/mp4',
+            duration_sec: 5,
+            download_url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/b.m4a',
+          },
+        ]
+      return new Response(JSON.stringify({
+        code: 0,
+        data: { items: [{ record_uid: 'rec-prog', content_access_state: 1, items }] },
+      }), { status: 200 })
+    }
+    return new Response('audio-bytes', { status: 200, headers: { 'content-type': 'audio/mp4' } })
+  }) as typeof fetch
+
+  const runtime = new ServiceRuntime(config, sessions, {} as StateStore, fetchImpl)
+  const media = new MediaService(runtime, new ProfileService(runtime), {} as never, {} as never)
+
+  const v1 = await media.issueSnapshotAudioMedia(
+    [{ recordUid: 'rec-prog', fileAssetUid: 'asset-a' }],
+    undefined,
+    { cacheKeySuffix: 'v1' },
+  )
+  expect(v1.get('rec-prog\0asset-a')?.mediaRef).toMatch(/^arkme-media-v1\./)
+
+  stage = 'v2'
+  const v2 = await media.issueSnapshotAudioMedia(
+    [
+      { recordUid: 'rec-prog', fileAssetUid: 'asset-a' },
+      { recordUid: 'rec-prog', fileAssetUid: 'asset-b' },
+    ],
+    undefined,
+    { cacheKeySuffix: 'v2' },
+  )
+  expect(v2.get('rec-prog\0asset-a')?.mediaRef).toMatch(/^arkme-media-v1\./)
+  expect(v2.get('rec-prog\0asset-b')?.mediaRef).toMatch(/^arkme-media-v1\./)
+
+  stage = 'locked'
+  // Search callers silently skip protected records.
+  const lockedSearch = await media.issueSearchAudioMedia(
+    [{ recordUid: 'rec-prog', fileAssetUid: 'asset-a' }],
+    undefined,
+    { cacheKeySuffix: 'v3', bypassCache: true },
+  )
+  expect(lockedSearch.size).toBe(0)
+
+  // Snapshot callers propagate explicit non-retryable access errors.
+  await expect(media.issueSnapshotAudioMedia(
+    [{ recordUid: 'rec-prog', fileAssetUid: 'asset-a' }],
+    undefined,
+    { cacheKeySuffix: 'v3' },
+  )).rejects.toMatchObject({ code: 'record-privacy-locked', httpStatus: 403, retryable: false })
+
+  stage = 'omitted'
+  await expect(media.issueSnapshotAudioMedia(
+    [{ recordUid: 'rec-prog', fileAssetUid: 'asset-a' }],
+    undefined,
+    { cacheKeySuffix: 'v4' },
+  )).rejects.toMatchObject({ code: 'record-unavailable', httpStatus: 404, retryable: false })
+  expect(fetchImpl).toHaveBeenCalledTimes(5)
+})

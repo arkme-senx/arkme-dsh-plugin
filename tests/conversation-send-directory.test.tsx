@@ -6473,6 +6473,109 @@ describe('conversation send directory projection', () => {
     expect(renderer!.root.findByProps({ 'data-arkme-message-content-line': 'record-new' })).toBeDefined()
   })
 
+  it('ignores a stale microphone authorization failure after closing snapshot A and opening snapshot B', async () => {
+    vi.stubGlobal('HTMLElement', class { focus() {} })
+    vi.stubGlobal('document', {
+      activeElement: null,
+      body: {},
+      visibilityState: 'visible',
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    })
+    const itemA: ArkmeTimelineItem = {
+      itemUid: 'record-mic-a', messageActionRef: 'opaque-mic-a',
+      senderName: '狗才', isMe: true, sendAtMillis: 48, title: '', textContent: '快照A', status: 1,
+    }
+    const itemB: ArkmeTimelineItem = {
+      itemUid: 'record-mic-b', messageActionRef: 'opaque-mic-b',
+      senderName: '狗才', isMe: true, sendAtMillis: 49, title: '', textContent: '快照B', status: 1,
+    }
+    let rejectMic!: (error: unknown) => void
+    const getUserMedia = vi.fn(() => new Promise<MediaStream>((_resolve, reject) => { rejectMic = reject }))
+    const originalMediaDevices = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices')
+    const originalPermissions = Object.getOwnPropertyDescriptor(navigator, 'permissions')
+    Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia } })
+    Object.defineProperty(navigator, 'permissions', { configurable: true, value: { query: vi.fn(async () => ({ state: 'prompt' as PermissionState })) } })
+    const openSettings = vi.spyOn(arkmeUi, 'openDshSettings').mockImplementation(() => {})
+    const baseImplementation = mocks.callArkme.getMockImplementation()!
+    mocks.callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>, signal?: AbortSignal) => {
+      if (operation === 'provider.capabilities') return {
+        contractVersion: 1, provider: '@senguoyun/dsh-arkme', sdk: '@senguoyun/dsh-arkme/sdk',
+        environment: 'test', features: { backgroundSound: true }, limits: {},
+      }
+      if (operation === 'settings.background-sound.get') return {
+        userId: 42, found: true, enabled: true, eligible: true, memberType: 2,
+        eligibilityReason: 'eligible',
+      }
+      if (operation === 'source.timeline') return { source: target, items: [itemA, itemB], hasMore: false }
+      if (operation === 'source.message-snapshot.detail') return {
+        itemUid: params?.actionRef === 'opaque-mic-b' ? 'record-mic-b' : 'record-mic-a',
+        textContent: params?.actionRef === 'opaque-mic-b' ? '快照B' : '快照A',
+        backgroundSound: 'not-recorded',
+        syncState: 'synced',
+      }
+      return await baseImplementation(operation, params, signal)
+    })
+    try {
+      await act(async () => {
+        renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+          createNodeMock: element => element.props.className === 'arkme-conversation-panel'
+            ? { getBoundingClientRect: () => ({ left: 0, top: 0, width: 960, height: 720 }) }
+            : null,
+        })
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      const openSnapshotFor = async (uid: string) => {
+        const line = renderer!.root.findByProps({ 'data-arkme-message-content-line': uid })
+        await act(async () => {
+          line.findByProps({ 'aria-label': '打开快记详情' }).props.onContextMenu({
+            preventDefault: vi.fn(), stopPropagation: vi.fn(), clientX: 120, clientY: 180,
+          })
+          await Promise.resolve()
+        })
+        const menu = renderer!.root.findByProps({ 'aria-label': '消息操作' })
+        const detailButton = menu.findAllByProps({ role: 'menuitem' }).find(button => button.findAllByType('span')
+          .some(span => span.children.includes('详情')))!
+        await act(async () => {
+          detailButton.props.onClick()
+          await Promise.resolve()
+          await Promise.resolve()
+        })
+      }
+      await openSnapshotFor('record-mic-a')
+      const authButton = renderer!.root.findAll(node => node.type === 'button'
+        && node.children.includes('去授权›'))[0]!
+      expect(authButton).toBeDefined()
+      await act(async () => { authButton.props.onClick() })
+      expect(getUserMedia).toHaveBeenCalledTimes(1)
+
+      // Close snapshot A and open snapshot B while A's microphone request is still pending.
+      await act(async () => {
+        renderer!.root.findByProps({ 'aria-label': '关闭快记详情' }).props.onClick()
+        await Promise.resolve()
+      })
+      await openSnapshotFor('record-mic-b')
+      expect(renderer!.root.findByProps({ 'aria-label': '快记详情' })).toBeDefined()
+
+      // Reject A's microphone request with a transient error mapped back to 'prompt'.
+      await act(async () => {
+        rejectMic(Object.assign(new Error('busy'), { name: 'NotReadableError' }))
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      expect(openSettings).not.toHaveBeenCalled()
+      const dialog = renderer!.root.findByProps({ 'aria-label': '快记详情' })
+      expect(dialog.findAll(node => node.children.includes('快照B')).length).toBeGreaterThan(0)
+    } finally {
+      openSettings.mockRestore()
+      if (originalMediaDevices) Object.defineProperty(navigator, 'mediaDevices', originalMediaDevices)
+      else delete (navigator as unknown as Record<string, unknown>).mediaDevices
+      if (originalPermissions) Object.defineProperty(navigator, 'permissions', originalPermissions)
+      else delete (navigator as unknown as Record<string, unknown>).permissions
+    }
+  })
+
   it('replaces the native editor when the selected draft identity changes', async () => {
     await act(async () => {
       renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />)

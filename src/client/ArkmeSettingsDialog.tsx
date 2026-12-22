@@ -27,7 +27,7 @@ import { callArkme } from './api.js'
 import { WORKBUDDY_AUTHORIZATION_OPEN, type WorkBuddyGrantTarget } from './workbuddy-authorization.js'
 import settingsCss from './settings-dialog.css?inline'
 
-type Section = ArkmeSettingsSection | 'general' | 'about'
+type Section = ArkmeSettingsSection | 'about'
 const sections = [
   { id: 'arkme-account', label: '我的账户', Icon: UserCircle },
   { id: 'arkme-appearance', label: '外观与主题', Icon: Palette },
