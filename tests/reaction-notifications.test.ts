@@ -230,3 +230,152 @@ it('does not resurrect read markers from an in-flight history scan after more th
   expect(store.forHistory('test:1').every(row => row.unread === false)).toBe(true)
  } finally { resume?.(); release() }
 })
+
+it('chunks bulk acknowledgements into 50-item batches, hides optimistically, and rolls back only failed batches', async () => {
+ const rows = Array.from({ length: 125 }, (_, i) => ({
+  ...item,
+  id: (i + 1).toString(16).padStart(64, '0'),
+  itemUid: `m-${i}`,
+ }))
+ const readSizes: number[] = []
+ let failBatchIndex = -1
+ let batchCall = 0
+ const transport = vi.fn(async (request: any) => {
+  if (request.action === 'notifications') {
+   const offset = request.after_id ? rows.findIndex(row => row.id === request.after_id) + 1 : 0
+   const slice = rows.slice(offset, offset + 50)
+   return { items: slice, has_more: offset + 50 < rows.length, after_id: offset + 50 < rows.length ? slice.at(-1)!.id : '' }
+  }
+  readSizes.push(request.items.length)
+  if (batchCall++ === failBatchIndex) throw new Error('batch-2-failed')
+  return { ok: true }
+ })
+ const store = new ReactionNotifications(transport)
+ const release = store.acquire('test:1')
+ try {
+  await store.refresh()
+  expect(store.forAccount('test:1')).toHaveLength(125)
+  failBatchIndex = 1
+  const pending = store.seen('test:1', rows)
+  // Optimistically hidden before transport settles.
+  expect(store.forAccount('test:1')).toHaveLength(0)
+  const partial = await pending
+  expect(readSizes).toEqual([50, 50])
+  expect(partial).toEqual({ acknowledged: 50, failed: 75, error: 'batch-2-failed' })
+  // First 50 stay cleared; remaining 75 roll back cleanly.
+  expect(store.forAccount('test:1')).toHaveLength(75)
+  expect(store.forAccount('test:1')[0]?.id).toBe(rows[50]!.id)
+
+  failBatchIndex = -1
+  const retry = await store.seen('test:1', store.forAccount('test:1'))
+  expect(readSizes).toEqual([50, 50, 50, 25])
+  expect(retry).toEqual({ acknowledged: 75, failed: 0 })
+  expect(store.forAccount('test:1')).toHaveLength(0)
+ } finally { release() }
+})
+
+it('triggers one coalesced refresh after bulk ack when hasMore is true so remaining reminders enter', async () => {
+ let serverRows = Array.from({ length: 210 }, (_, i) => ({
+  ...item,
+  id: (i + 1).toString(16).padStart(64, '0'),
+  itemUid: `more-${i}`,
+ }))
+ const transport = vi.fn(async (request: any) => {
+  if (request.action === 'notifications') {
+   const offset = request.after_id ? serverRows.findIndex(row => row.id === request.after_id) + 1 : 0
+   const slice = serverRows.slice(offset, offset + 50)
+   return { items: slice, has_more: offset + 50 < serverRows.length, after_id: offset + 50 < serverRows.length ? slice.at(-1)!.id : '' }
+  }
+  const ackIds = new Set(request.items.map((x: { id: string }) => x.id))
+  serverRows = serverRows.filter(row => !ackIds.has(row.id))
+  return { ok: true }
+ })
+ const store = new ReactionNotifications(transport)
+ const release = store.acquire('test:1')
+ try {
+  await store.refresh()
+  expect(store.forAccount('test:1')).toHaveLength(200)
+  expect(store.hasMoreForScope('test:1')).toBe(true)
+  const result = await store.seen('test:1', store.forAccount('test:1'))
+  expect(result).toEqual({ acknowledged: 200, failed: 0 })
+  await Promise.resolve(); await Promise.resolve(); await Promise.resolve()
+  expect(store.forAccount('test:1')).toHaveLength(10)
+  expect(store.hasMoreForScope('test:1')).toBe(false)
+ } finally { release() }
+})
+
+it('backs off unchanged foreground polls (2s -> 5s -> 15s -> 30s) and resets on visibility restore', async () => {
+ vi.useFakeTimers()
+ const doc = Object.assign(new EventTarget(), { hidden: false })
+ vi.stubGlobal('document', doc)
+ const transport = vi.fn(async () => page([item]))
+ const store = new ReactionNotifications(transport)
+ const release = store.acquire('test:1')
+ try {
+  // Initial visibility-triggered refresh runs immediately (changed: [] -> [item], stays at 2s).
+  await vi.advanceTimersByTimeAsync(0)
+  expect(transport).toHaveBeenCalledTimes(1)
+
+  // 2s later: poll #2 unchanged -> steps to 5s.
+  await vi.advanceTimersByTimeAsync(2_000)
+  expect(transport).toHaveBeenCalledTimes(2)
+
+  // 4.9s later: must not poll yet; at 5s poll #3 unchanged -> steps to 15s.
+  await vi.advanceTimersByTimeAsync(4_999)
+  expect(transport).toHaveBeenCalledTimes(2)
+  await vi.advanceTimersByTimeAsync(1)
+  expect(transport).toHaveBeenCalledTimes(3)
+
+  // 14.9s later: no poll; at 15s poll #4 unchanged -> steps to 30s.
+  await vi.advanceTimersByTimeAsync(14_999)
+  expect(transport).toHaveBeenCalledTimes(3)
+  await vi.advanceTimersByTimeAsync(1)
+  expect(transport).toHaveBeenCalledTimes(4)
+
+  // 29.9s later: no poll; at 30s poll #5 runs.
+  await vi.advanceTimersByTimeAsync(29_999)
+  expect(transport).toHaveBeenCalledTimes(4)
+  await vi.advanceTimersByTimeAsync(1)
+  expect(transport).toHaveBeenCalledTimes(5)
+
+  // Hidden pauses polling completely.
+  doc.hidden = true
+  doc.dispatchEvent(new Event('visibilitychange'))
+  await vi.advanceTimersByTimeAsync(120_000)
+  expect(transport).toHaveBeenCalledTimes(5)
+
+  // Becoming visible polls immediately and resets cadence back to 2s.
+  doc.hidden = false
+  doc.dispatchEvent(new Event('visibilitychange'))
+  await vi.advanceTimersByTimeAsync(0)
+  expect(transport).toHaveBeenCalledTimes(6)
+ } finally {
+  release()
+  vi.unstubAllGlobals()
+  vi.useRealTimers()
+ }
+})
+
+it('restores an optimistically hidden item immediately on ack failure even if refresh completed while ack was in flight', async () => {
+ let rejectAck!: (error: Error) => void
+ const transport = vi.fn(async (request: any) => {
+  if (request.action === 'notifications') return page([item])
+  return await new Promise((_resolve, reject) => { rejectAck = reject })
+ })
+ const store = new ReactionNotifications(transport)
+ const release = store.acquire('test:1')
+ try {
+  await store.refresh()
+  expect(store.forSource('test:1', 'chat')).toEqual([item])
+  const pendingAck = store.seen('test:1', [item])
+  expect(store.forSource('test:1', 'chat')).toEqual([])
+  // A foreground refresh arrives while notifications-read is still in flight.
+  await store.refresh()
+  expect(store.forSource('test:1', 'chat')).toEqual([])
+  // When notifications-read fails, the item must reappear immediately without waiting for the next poll.
+  rejectAck(new Error('timeout'))
+  const result = await pendingAck
+  expect(result).toEqual({ acknowledged: 0, failed: 1, error: 'timeout' })
+  expect(store.forSource('test:1', 'chat')).toEqual([item])
+ } finally { release() }
+})

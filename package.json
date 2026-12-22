@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.124",
+  "version": "3.0.126",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.124 更新",
-      "summary": "release: 优化聊天时间线加载与窗口恢复、P2.2 双轨同步、离线重发对账、隐私收敛与吊坠播放均衡",
-      "publishedAt": "2026-12-21T04:12:53.021Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.124"
+      "title": "Arkme 插件 3.0.126 更新",
+      "summary": "release: 优化会话列表表态角标为点击展开、新增单条/会话/全量就地已读、极速定位跳转与自适应轮询",
+      "publishedAt": "2026-12-22T10:43:35.035Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.126"
     },
     "localHistory": {
       "version": 1

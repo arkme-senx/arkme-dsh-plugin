@@ -1,11 +1,35 @@
 [data-arkme-reaction-notice]:focus-visible,
-.arkme-conversation-reaction-item:focus-visible {
+.arkme-conversation-reaction-item:focus-visible,
+.arkme-conversation-reaction-dismiss:focus-visible,
+.arkme-conversation-reaction-action:focus-visible,
+.arkme-conversation-reaction-confirm:focus-visible {
   outline: 1px solid var(--dsw-alias-state-business-primary, #8295e8);
   outline-offset: -1px;
 }
-.arkme-conversation-reaction-item:hover,
-.arkme-conversation-reaction-item:focus-visible {
-  background: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, 0.06)) !important;
+[data-arkme-reaction-notice]:hover:not(:disabled) {
+  filter: brightness(0.95);
+}
+.arkme-conversation-reaction-row:hover,
+.arkme-conversation-reaction-row:has(:focus-visible) {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, 0.06));
+}
+.arkme-conversation-reaction-dismiss {
+  opacity: 0.55;
+  transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+.arkme-conversation-reaction-row:hover .arkme-conversation-reaction-dismiss,
+.arkme-conversation-reaction-row:has(:focus-visible) .arkme-conversation-reaction-dismiss,
+.arkme-conversation-reaction-dismiss:hover,
+.arkme-conversation-reaction-dismiss:focus-visible {
+  opacity: 1;
+}
+.arkme-conversation-reaction-dismiss:hover:not(:disabled),
+.arkme-conversation-reaction-action:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, 0.08)) !important;
+  color: var(--dsw-alias-text-primary, inherit) !important;
+}
+.arkme-conversation-reaction-confirm:hover:not(:disabled) {
+  filter: brightness(0.94);
 }
 
 [data-arkme-reaction-preview] .arkme-reaction-hover-trigger {

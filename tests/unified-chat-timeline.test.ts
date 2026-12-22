@@ -182,14 +182,44 @@ describe('unified timeline owner contract', () => {
     finally { service.dispose() }
   })
   it('projects public publications as compact, restart-safe references without copying their full text', async () => {
-    const raw = { ...response(), timeline_items: [{ event_id: 'world', kind: 'world_public', source: 'world_public', occurred_at: 10, order_tie: 'world', content_status: 'available', payload: { record_uid: 'private-locator', nick_name: '小明', text_content: 'very long public body' } }] }
-    const service = new UnifiedChatTimelineService({ requireSession: async () => ({ userId: 1 }), config: { environment: 'test' }, stateStore: { uniqueCode: async () => 'key' }, authenticatedChatPost: async () => raw } as never,
-      { openSourceRef: async () => ({ kind: 'private_chat', ownerRef: 'chat' }), sourceItem: async () => ({ kind: 'private_chat' }) } as never,
-      { projectChatTimelineItems: async () => [] } as never, {} as never)
+    const raw = { ...response(), timeline_items: [{ event_id: 'world', kind: 'world_public', source: 'world_public', occurred_at: 10, order_tie: 'world', content_status: 'available', payload: { record_uid: 'private-locator', user_id: 42, nick_name: '小明', text_content: 'very long public body' } }] }
+    const post = vi.fn(async () => raw)
+    const timelineMemberRef = vi.fn(async () => 'acmr1.opaque-member-ref')
+    const service = new UnifiedChatTimelineService({ requireSession: async () => ({ userId: 1 }), config: { environment: 'test' }, stateStore: { uniqueCode: async () => 'key' }, authenticatedChatPost: post } as never,
+      { openSourceRef: async () => ({ kind: 'group_chat', ownerRef: 'chat', displayName: '产品研发群' }), sourceItem: async () => ({ kind: 'group_chat' }) } as never,
+      { projectChatTimelineItems: async () => [], timelineMemberRef } as never, {} as never)
     const result = await service.read('ref')
-    expect(result.unified?.events[0]).toMatchObject({ kind: 'world-public', authorName: '小明', recordRef: expect.stringMatching(/^atw1\./) })
+    expect(result.unified?.events[0]).toMatchObject({ kind: 'world-public', authorName: '小明', recordRef: expect.stringMatching(/^atw1\./), memberRef: 'acmr1.opaque-member-ref' })
+    expect((result.unified?.events[0] as { isOwn?: boolean }).isOwn).toBeUndefined()
+    expect(post.mock.calls[0]?.[4]).toMatchObject({ extraHeaders: { 'X-Jotmo-Team-Membership-Version': '2', 'X-Jotmo-Self-Public-Records': '1' } })
     expect(JSON.stringify(result)).not.toContain('very long public body')
     expect(JSON.stringify(result)).not.toContain('private-locator')
+    expect(JSON.stringify(result)).not.toContain('"user_id"')
+  })
+  it('marks own world-public publications and avoids group title fallback when nick_name is absent', async () => {
+    const raw = {
+      ...response(),
+      timeline_items: [
+        { event_id: 'world-own', kind: 'world_public', source: 'world_public', occurred_at: 20, order_tie: 'world-own', content_status: 'available', payload: { record_uid: 'rec-own', user_id: 1, nick_name: '' } },
+        { event_id: 'world-other', kind: 'world_public', source: 'world_public', occurred_at: 10, order_tie: 'world-other', content_status: 'available', payload: { record_uid: 'rec-other', user_id: 9, nick_name: '' } },
+      ],
+    }
+    const service = new UnifiedChatTimelineService({ requireSession: async () => ({ userId: 1 }), config: { environment: 'test' }, stateStore: { uniqueCode: async () => 'key' }, authenticatedChatPost: async () => raw } as never,
+      { openSourceRef: async () => ({ kind: 'group_chat', ownerRef: 'chat', displayName: '产品研发群' }), sourceItem: async () => ({ kind: 'group_chat' }) } as never,
+      { projectChatTimelineItems: async () => [] } as never, {} as never)
+    const result = await service.read('ref')
+    const other = result.unified?.events.find(e => e.kind === 'world-public' && !e.isOwn)
+    const own = result.unified?.events.find(e => e.kind === 'world-public' && e.isOwn)
+    expect(other).toMatchObject({ kind: 'world-public', authorName: '即我用户' })
+    expect(own).toMatchObject({ kind: 'world-public', authorName: '我', isOwn: true })
+  })
+  it('does not send X-Jotmo-Self-Public-Records on delegated team group timeline reads', async () => {
+    const post = vi.fn(async () => response())
+    const service = new UnifiedChatTimelineService({ requireSession: async () => ({ userId: 1 }), config: { environment: 'test' }, stateStore: { uniqueCode: async () => 'key' }, authenticatedChatPost: post } as never,
+      { openSourceRef: async () => ({ kind: 'group_chat', ownerRef: 'chat', groupDelegation: { accessRef: 'deleg-1', teamId: 9 } }), sourceItem: async () => ({ kind: 'group_chat', sourceKey: 'deleg:chat' }), chatDirectorySourceKey: () => 'deleg:chat', authorizeGroupDelegation: async () => undefined } as never,
+      { projectChatTimelineItems: async () => [] } as never, {} as never)
+    await service.read('ref')
+    expect(post.mock.calls[0]?.[4]?.extraHeaders).toEqual({ 'X-Jotmo-Team-Membership-Version': '2' })
   })
   it('classifies only the precise owner recovery reason and never invokes legacy reads', async () => {
     const post = vi.fn().mockRejectedValue(new ArkmeUpstreamResponseError('arkme-code-2002', 'bad', false, 502, { reason: 'chat_timeline_window_invalid' }))
@@ -268,6 +298,20 @@ describe('unified member join names', () => {
     expect(lookup).toHaveBeenCalledTimes(1)
     expect(lookup.mock.calls[0]?.[0]).toEqual([7])
   })
+  it('uses backend-hydrated display_name and join_actor_display_name without extra profile lookups', async () => {
+    const { service, lookup } = setup([{
+      user_id: 44684, display_name: '清露', display_name_snapshot: '', group_display_name: '',
+      extra_json: { join_source: 'invite_accept', join_actor_user_id: 22, join_actor_display_name: '群管理员' },
+    }])
+    const page = await service.read('ref')
+    expect(page.unified?.events[0]).toMatchObject({ kind: 'member-join', item: {
+      action: 'invite',
+      inviter: { displayName: '群管理员', isSelf: false },
+      invitees: [{ displayName: '清露', isSelf: false }],
+    } })
+    expect(lookup).not.toHaveBeenCalled()
+    expect(page.cache?.stale).toBe(false)
+  })
   it('keeps the timeline readable on profile failure without showing raw IDs', async () => {
     const lookup = vi.fn().mockRejectedValue(new Error('unavailable'))
     const { service } = setup([{ user_id: 7, extra_json: {} }], lookup)
@@ -281,7 +325,45 @@ describe('unified member join names', () => {
     await expect(service.read('ref', {}, controller.signal)).rejects.toMatchObject({ name: 'AbortError' })
   })
 
-  it('falls back to default member name when join profile lookup exceeds the 400ms budget', async () => {
+  it('falls back to default member name when join profile lookup exceeds the 400ms budget while allowing background cache fill up to 10s', async () => {
+    vi.useFakeTimers()
+    try {
+      let lookupSignal: AbortSignal | undefined
+      const cache = new Map<number, { displayName: string }>()
+      const lookup = vi.fn((ids: number[], _session: unknown, signal?: AbortSignal) => {
+        lookupSignal = signal
+        if (ids.every(id => cache.has(id))) {
+          return Promise.resolve(new Map(ids.map(id => [id, cache.get(id)!])))
+        }
+        return new Promise<Map<number, { displayName: string }>>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            const loaded = new Map([[7, { displayName: '清露' }]])
+            for (const [id, profile] of loaded) cache.set(id, profile)
+            resolve(loaded)
+          }, 1200)
+          signal?.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason) }, { once: true })
+        })
+      })
+      const { service } = setup([{ user_id: 7, extra_json: {} }], lookup)
+      const pending = service.read('ref')
+      await vi.advanceTimersByTimeAsync(400)
+      const page = await pending
+      // Budget expiry returns promptly for first paint without prematurely aborting the background cache fill.
+      expect(lookupSignal?.aborted).toBe(false)
+      expect(page.unified?.events[0]).toMatchObject({ kind: 'member-join', item: { invitees: [{ displayName: '群成员' }] } })
+      expect(page.cache).toMatchObject({ persistence: 'deferred', stale: true, memberProfilesPending: true })
+      // Once the slow background lookup completes at 1200ms, the compensation refresh hydrates immediately from cache.
+      await vi.advanceTimersByTimeAsync(850)
+      const refreshed = await service.read('ref', { mode: 'refresh', windowTokens: page.unified!.windowTokens })
+      expect(refreshed.unified?.events[0]).toMatchObject({ kind: 'member-join', item: { invitees: [{ displayName: '清露' }] } })
+      expect(refreshed.cache?.stale).toBe(false)
+      service.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('aborts hung background join profile backfill at the bounded 10s deadline', async () => {
     vi.useFakeTimers()
     try {
       let lookupSignal: AbortSignal | undefined
@@ -295,15 +377,17 @@ describe('unified member join names', () => {
       const pending = service.read('ref')
       await vi.advanceTimersByTimeAsync(400)
       const page = await pending
+      expect(lookupSignal?.aborted).toBe(false)
+      expect(page.cache).toMatchObject({ persistence: 'deferred', stale: true, memberProfilesPending: true })
+      await vi.advanceTimersByTimeAsync(9600)
       expect(lookupSignal?.aborted).toBe(true)
-      expect(page.unified?.events[0]).toMatchObject({ kind: 'member-join', item: { invitees: [{ displayName: '群成员' }] } })
       service.dispose()
     } finally {
       vi.useRealTimers()
     }
   })
 
-  it('uses a tighter 30ms profile budget for newer pagination member joins', async () => {
+  it('uses a tighter 30ms profile budget for newer pagination member joins without aborting in-flight backfill', async () => {
     vi.useFakeTimers()
     try {
       let lookupSignal: AbortSignal | undefined
@@ -331,7 +415,7 @@ describe('unified member join names', () => {
         const newerPending = service.read('ref', { mode: 'newer', cursor: initial.unified!.newerCursor! })
         await vi.advanceTimersByTimeAsync(30)
         const page = await newerPending
-        expect(lookupSignal?.aborted).toBe(true)
+        expect(lookupSignal?.aborted).toBe(false)
         expect(page.unified?.events[0]).toMatchObject({ kind: 'member-join', item: { invitees: [{ displayName: '群成员' }] } })
         expect(page.cache).toMatchObject({ persistence: 'deferred', stale: true, memberProfilesPending: true })
         // A 400ms compensation refresh that ALSO times out keeps memberProfilesPending=true and never commits generic names.

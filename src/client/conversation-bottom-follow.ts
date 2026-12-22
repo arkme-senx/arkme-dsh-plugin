@@ -2,7 +2,7 @@
 interface ConversationFollow {
   readonly latest: boolean
   cancel(): void
-  retarget(rebased?: boolean, motion?: 'animated' | 'instant', targetTop?: number, finished?: () => void): void
+  retarget(rebased?: boolean, motion?: 'animated' | 'instant', targetTop?: number, finished?: () => void, preserveFinished?: boolean): void
 }
 const followers = new WeakMap<HTMLElement, ConversationFollow>()
 const FOLLOW_MILLIS = 180
@@ -19,6 +19,17 @@ export function followConversationBottom(body: HTMLElement, rebased = false, mot
 
 export function scrollConversationTo(body: HTMLElement, top: number, finished?: () => void): void {
   moveConversation(body, false, 'animated', top, finished)
+}
+
+export function retargetConversationScroll(body: HTMLElement, top: number): boolean {
+  const current = followers.get(body)
+  if (!current || current.latest) return false
+  if (!conversationWindowActive(body)) {
+    current.cancel()
+    return false
+  }
+  current.retarget(false, 'animated', top, undefined, true)
+  return true
 }
 
 function moveConversation(body: HTMLElement, rebased: boolean, motion?: 'animated' | 'instant', targetTop?: number, finished?: () => void): void {
@@ -83,8 +94,8 @@ function moveConversation(body: HTMLElement, rebased: boolean, motion?: 'animate
     if (progress < 1) frame = view.requestAnimationFrame(tick)
     else if (!latest) cancel()
   }
-  const retarget = (rebased = false, motion?: 'animated' | 'instant', targetTop?: number, finished?: () => void) => {
-    onFinished = finished
+  const retarget = (rebased = false, motion?: 'animated' | 'instant', targetTop?: number, finished?: () => void, preserveFinished = false) => {
+    if (!preserveFinished) onFinished = finished
     latest = targetTop === undefined
     if (motion !== undefined) currentMotion = motion
     const next = Math.max(0, Math.min(Math.max(0, body.scrollHeight - body.clientHeight), targetTop ?? Infinity))
