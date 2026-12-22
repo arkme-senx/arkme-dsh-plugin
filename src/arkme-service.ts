@@ -61,6 +61,7 @@ import type {ArkmeTeamProfile,ArkmeTeamProfileUpdate,ArkmeTeamProfileResult} fro
 import { ChatMessageSyncService } from './services/chat-message-sync-service.js'
 import type { RecallCommand, RecallPolicyEvent, RecallPolicyState, RecallSnapshot, RecallSnapshotTarget, RecallTarget } from './conversation-recall.js'
 import { UnifiedChatTimelineService } from './services/unified-chat-timeline-service.js'
+import type { TimelineCachePort } from './timeline-cache-port.js'
 import { sendSelectedTextForward } from './services/selected-text-forward.js'
 import { readExcerptOriginal, matchExcerptOriginal } from './services/excerpt-original.js'
 import { sendSelectedTextSelfNote } from './services/selected-text-self-note.js'
@@ -951,6 +952,7 @@ export class ArkmeService {
     linkDocumentReader?: ArkmeLinkDocumentReader,
     localDshQuery?: () => unknown,
     dayRecapFactory?: (assertAccount: (scope: string) => Promise<void>) => { generate(value: unknown, callerSignal?: AbortSignal): Promise<DayRecapResult> },
+    createTimelineCache?: (directory: string) => TimelineCachePort,
   ) {
     this.dayRecapFactory = dayRecapFactory
     this.accountScope = createArkmeAccountSessionOwner(sessionStore, fetchImpl)
@@ -1182,7 +1184,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
     this.conversationDirectoryVisibility = new ConversationDirectoryVisibilityService(new ConversationListPreferenceService(this.runtime), this.source, this.bot, this.realtime)
     this.directory = new ConversationDirectoryService(this.runtime, this.source, this.conversationDirectoryVisibility,
       async signal => await this.botConversation.directory({ signal }),
-      async (ref, signal) => await this.media.readImage(ref, { signal, refresh: true }),
+      async (ref, signal) => await this.media.warmAvatarImage(ref, signal),
       page => {
         this.realtime.emitChatClientEvent({ type: 'directory-update', revision: this.realtime.nextChatClientRevision(), page })
         void this.realtime.refreshAttentionSummary()
@@ -1230,7 +1232,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
       hydrateArchivedTopicRecords: input => this.chat.hydrateArchivedTopicRecords(input),
     }
     this.stickerPacks = new StickerPackService(this.runtime)
-    this.unifiedTimeline = new UnifiedChatTimelineService(this.runtime, this.source, this.chat, this.interwoven, undefined, this.offlineContexts)
+    this.unifiedTimeline = new UnifiedChatTimelineService(this.runtime, this.source, this.chat, this.interwoven, createTimelineCache, this.offlineContexts)
     this.realtime.audienceSourceAliases=key=>this.unifiedTimeline.audienceAliases(key)
     this.messageSync = new ChatMessageSyncService(this.runtime, this.unifiedTimeline, this.source, this.chat, (progress, sourceKeys, projections, interactionSourceKeys) => {
       const event = { type: 'message-sync-progress' as const, revision: this.realtime.nextChatClientRevision(), progress,
@@ -1900,6 +1902,7 @@ recordingAnalysisV1: true,
         userBanManagement: true,
         selfRoles: true,
         imageCacheRead: true,
+        imageCacheBatch: true,
         directMessageAdmission: true,
         publicSocialV1: true,
         messageTextAnchorsV1: true,
@@ -2849,10 +2852,13 @@ recordingAnalysisV1: true,
 
   async listSources(
     directory: ArkmeSourceDirectory,
-    options: { limit?: number; cursor?: string; signal?: AbortSignal; refresh?: boolean; localFirst?: boolean } = {},
+    options: { limit?: number; cursor?: string; signal?: AbortSignal; refresh?: boolean; localFirst?: boolean; cacheOnly?: boolean } = {},
   ): Promise<ArkmeSourceList> {
     if (options.localFirst === true) {
       if (directory !== "root") throw new ArkmePluginError("source-directory-invalid", "本地目录仅支持会话列表", false)
+      if (options.cacheOnly === true) {
+        return (await this.directory.readCachedOnly(options.signal)) ?? { directory: 'root', items: [], hasMore: false }
+      }
       return await this.directory.read(options.refresh === true, options.signal)
     }
     const { userId } = await this.runtime.requireSession()
@@ -5005,10 +5011,18 @@ recordingAnalysisV1: true,
   /** Resolve and download one Provider-authorized Arkme image without exposing OSS credentials or signed URLs. */
   async readImage(
     imageRef: string,
-    options: { maxBytes?: number; signal?: AbortSignal; cacheOnly?: boolean } = {},
+    options: { maxBytes?: number; signal?: AbortSignal; refresh?: boolean; cacheOnly?: boolean; thumbnail?: boolean } = {},
   ): Promise<ArkmeImageBytes> {
     if (imageRef.trim().startsWith('team-world-image.')) return await this.teamWorldOwner.readImage(imageRef, options)
     return await this.media.readImage(imageRef, options)
+  }
+
+  /** Batch-probe locally cached current-account avatars without starting upstream downloads. */
+  async readCachedImages(
+    imageRefs: readonly string[],
+    options: { thumbnail?: boolean; maxBytes?: number; signal?: AbortSignal } = {},
+  ): Promise<Array<ArkmeImageBytes | null>> {
+    return await this.media.readCachedImagesBatch(imageRefs, options)
   }
 
   async beginWechatLogin(): Promise<ArkmeAuthSnapshot> { return await this.auth.beginWechatLogin() }

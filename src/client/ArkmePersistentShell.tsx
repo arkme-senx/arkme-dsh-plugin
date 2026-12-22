@@ -936,7 +936,7 @@ export function ArkmePersistentWorkspace({
     {contactsAccountKey && authenticatedUserId !== undefined && <div hidden={!codexVisible} style={{...styles.contactsLayer, display:codexVisible ? 'flex' : 'none'}}>
       <CodexConversationSurface key={contactsAccountKey} accountKey={contactsAccountKey} userId={authenticatedUserId} active={codexVisible}/>
     </div>}
-    {contactsAccountKey && authenticatedUserId !== undefined && <div hidden={!dingtalkArchiveVisible} style={{...styles.contactsLayer, display: dingtalkArchiveVisible ? 'flex' : 'none'}}>
+    {contactsAccountKey && authenticatedUserId !== undefined && dingtalkArchiveVisible && <div style={{ ...styles.contactsLayer, display: 'flex' }}>
       <ArkmeDingTalkArchiveSurface key={contactsAccountKey} accountKey={contactsAccountKey} active={dingtalkArchiveVisible}/>
     </div>}
     {!webLockedHarness && <div

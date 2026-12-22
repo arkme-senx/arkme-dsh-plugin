@@ -9,6 +9,7 @@ interface AccountSummaryCache {
   summary?: ArkmeDingTalkArchiveSummary
   fetchedAt: number
   disabled?: boolean
+  malformed?: boolean
   retryAttempts: number
 }
 
@@ -24,6 +25,45 @@ let activeFetchPromise: Promise<ArkmeDingTalkArchiveSummary | undefined> | undef
 let activeFetchController: AbortController | undefined
 let pollTimer: ReturnType<typeof setTimeout> | undefined
 let globalListenersAttached = false
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value)
+}
+
+function isValidActiveBatch(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null) return false
+  const batch = value as Record<string, unknown>
+  if (!isFiniteNumber(batch.createdAt)) return false
+  if (batch.updatedAt !== undefined && !isFiniteNumber(batch.updatedAt)) return false
+  return true
+}
+
+function isValidDingTalkArchiveSummary(value: unknown): value is ArkmeDingTalkArchiveSummary {
+  if (typeof value !== 'object' || value === null) return false
+  const record = value as Record<string, unknown>
+  if (
+    record.state !== 'disabled'
+    && record.state !== 'empty'
+    && record.state !== 'importing'
+    && record.state !== 'ready'
+  ) {
+    return false
+  }
+  return (
+    typeof record.hasArchive === 'boolean'
+    && isFiniteNumber(record.serverTime)
+    && Array.isArray(record.activeBatches)
+    && record.activeBatches.every(isValidActiveBatch)
+    && isFiniteNumber(record.completedBatches)
+    && isFiniteNumber(record.deletingBatches)
+    && isFiniteNumber(record.completedMessages)
+    && typeof record.completedMessagesExact === 'boolean'
+    && isFiniteNumber(record.uploadingReceived)
+    && isFiniteNumber(record.uploadingTotal)
+    && isFiniteNumber(record.uploadingAdded)
+    && typeof record.canReadProgressive === 'boolean'
+  )
+}
 
 function notify(): void {
   for (const listener of subscribers) listener()
@@ -52,7 +92,7 @@ function scheduleModulePoll(): void {
   clearPollTimer()
   const accountKey = activePollAccountKey()
   if (!accountKey || currentCache?.accountKey !== accountKey) return
-  if (currentCache.disabled) return
+  if (currentCache.disabled || currentCache.malformed) return
   if (isDocumentHidden()) return
   let delayMs: number | undefined
   if (currentCache.summary?.state === 'importing') {
@@ -92,9 +132,11 @@ function handleGlobalActivity(): void {
     return
   }
   if (state === 'empty' || state === 'ready' || state === undefined) {
-    if (Date.now() - currentCache.fetchedAt >= IDLE_RECHECK_MS || state === undefined) {
+    const canRecheckUndefined = state === undefined
+      && (!currentCache.malformed || Date.now() - currentCache.fetchedAt >= IDLE_RECHECK_MS)
+    if (Date.now() - currentCache.fetchedAt >= IDLE_RECHECK_MS || canRecheckUndefined) {
       if (state === undefined) {
-        currentCache = { ...currentCache, retryAttempts: 0 }
+        currentCache = { ...currentCache, malformed: false, retryAttempts: 0 }
       }
       void refreshDingTalkArchiveSummary(accountKey, { force: true }).finally(() => {
         scheduleModulePoll()
@@ -154,6 +196,9 @@ export async function refreshDingTalkArchiveSummary(
   if (!currentCache || currentCache.accountKey !== accountKey) return undefined
   if (!options.force) {
     if (currentCache.disabled) return currentCache.summary
+    if (currentCache.malformed && Date.now() - currentCache.fetchedAt < IDLE_RECHECK_MS) {
+      return undefined
+    }
     const state = currentCache.summary?.state
     if ((state === 'empty' || state === 'ready') && Date.now() - currentCache.fetchedAt < IDLE_RECHECK_MS) {
       return currentCache.summary
@@ -167,13 +212,30 @@ export async function refreshDingTalkArchiveSummary(
   activeFetchAccountKey = accountKey
   const request = (async () => {
     try {
-      const next = await callArkme<ArkmeDingTalkArchiveSummary>('dingtalk.archive.summary', {}, controller.signal)
+      const next = await callArkme<unknown>('dingtalk.archive.summary', {}, controller.signal)
       if (controller.signal.aborted || currentCache?.accountKey !== accountKey) return undefined
+      if (!isValidDingTalkArchiveSummary(next)) {
+        if (currentCache.summary !== undefined) {
+          // Preserve last known valid summary on transient malformed responses; keep importing poll alive.
+          scheduleModulePoll()
+          return currentCache.summary
+        }
+        clearPollTimer()
+        currentCache = {
+          accountKey,
+          fetchedAt: Date.now(),
+          malformed: true,
+          retryAttempts: 0,
+        }
+        notify()
+        return undefined
+      }
       currentCache = {
         accountKey,
         summary: next,
         fetchedAt: Date.now(),
         disabled: next.state === 'disabled',
+        malformed: false,
         retryAttempts: 0,
       }
       notify()
@@ -217,12 +279,26 @@ export function registerDingTalkArchivePollConsumer(accountKey: string): () => v
 }
 
 export function dingTalkImportingPercent(summary: ArkmeDingTalkArchiveSummary): number {
-  if (summary.uploadingTotal <= 0) return 0
-  return Math.min(99, Math.floor((summary.uploadingReceived / summary.uploadingTotal) * 100))
+  const total = typeof summary.uploadingTotal === 'number' && Number.isFinite(summary.uploadingTotal) ? summary.uploadingTotal : 0
+  const received = typeof summary.uploadingReceived === 'number' && Number.isFinite(summary.uploadingReceived) ? summary.uploadingReceived : 0
+  if (total <= 0) return 0
+  return Math.min(99, Math.max(0, Math.floor((received / total) * 100)))
 }
 
 export function isDingTalkImportStalled(summary: ArkmeDingTalkArchiveSummary): boolean {
-  const latestUpdate = summary.activeBatches.reduce((max, item) => Math.max(max, (item.updatedAt && item.updatedAt > 0) ? item.updatedAt : item.createdAt), 0)
+  if (!Array.isArray(summary.activeBatches) || typeof summary.serverTime !== 'number' || !Number.isFinite(summary.serverTime)) {
+    return false
+  }
+  const latestUpdate = summary.activeBatches.reduce((max, item) => {
+    if (typeof item !== 'object' || item === null) return max
+    const updated = typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) && item.updatedAt > 0
+      ? item.updatedAt
+      : 0
+    const created = typeof item.createdAt === 'number' && Number.isFinite(item.createdAt) && item.createdAt > 0
+      ? item.createdAt
+      : 0
+    return Math.max(max, updated > 0 ? updated : created)
+  }, 0)
   return latestUpdate > 0 && summary.serverTime - latestUpdate >= 90_000
 }
 

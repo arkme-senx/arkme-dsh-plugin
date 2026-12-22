@@ -4,18 +4,22 @@ import React from 'react'
 import type { ArkmeDingTalkArchiveSummary } from '../dingtalk-archive-contract.js'
 import { dingTalkImportingPercent, isDingTalkImportStalled } from './dingtalk-archive-store.js'
 
-function formatCount(value: number): string {
-  return value.toLocaleString('zh-CN')
+function safeCount(value: number | undefined): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0
 }
 
-function completedSubtitle(summary: ArkmeDingTalkArchiveSummary): string {
-  if (summary.completedMessages <= 0) {
-    return `仅本人可见 · 已归档 ${formatCount(summary.completedBatches)} 批 · 只读`
+function formatCount(value: number | undefined): string {
+  return safeCount(value).toLocaleString('zh-CN')
+}
+
+function completedSubtitle(completedBatches: number, completedMessages: number, exact: boolean): string {
+  if (completedMessages <= 0) {
+    return `仅本人可见 · 已归档 ${formatCount(completedBatches)} 批 · 只读`
   }
-  if (summary.completedMessagesExact) {
-    return `仅本人可见 · 已归档 ${formatCount(summary.completedMessages)} 条 · 只读`
+  if (exact) {
+    return `仅本人可见 · 已归档 ${formatCount(completedMessages)} 条 · 只读`
   }
-  return `仅本人可见 · ${formatCount(summary.completedBatches)} 批（${formatCount(summary.completedMessages)}+ 条）· 只读`
+  return `仅本人可见 · ${formatCount(completedBatches)} 批（${formatCount(completedMessages)}+ 条）· 只读`
 }
 
 export function ArkmeDingTalkArchiveSidebarEntry({
@@ -27,15 +31,19 @@ export function ArkmeDingTalkArchiveSidebarEntry({
   selected: boolean
   onClick(): void
 }) {
-  if (!summary || summary.state === 'disabled' || summary.state === 'empty') {
+  if (!summary || (summary.state !== 'importing' && summary.state !== 'ready')) {
     return null
   }
   const importing = summary.state === 'importing'
+  const uploadingReceived = safeCount(summary.uploadingReceived)
+  const uploadingTotal = safeCount(summary.uploadingTotal)
+  const completedBatches = safeCount(summary.completedBatches)
+  const completedMessages = safeCount(summary.completedMessages)
   const pct = importing ? dingTalkImportingPercent(summary) : 100
   const stalled = importing && isDingTalkImportStalled(summary)
-  const receivedLabel = summary.uploadingTotal > 0
-    ? `${formatCount(summary.uploadingReceived)} / ${formatCount(summary.uploadingTotal)} 条`
-    : `已入库 ${formatCount(summary.uploadingReceived)} 条`
+  const receivedLabel = uploadingTotal > 0
+    ? `${formatCount(uploadingReceived)} / ${formatCount(uploadingTotal)} 条`
+    : `已入库 ${formatCount(uploadingReceived)} 条`
 
   return (
     <div
@@ -112,7 +120,7 @@ export function ArkmeDingTalkArchiveSidebarEntry({
                     fontVariantNumeric: 'tabular-nums',
                   }}
                 >
-                  {summary.uploadingTotal > 0 ? `导入中 ${pct}%` : '导入中'}
+                  {uploadingTotal > 0 ? `导入中 ${pct}%` : '导入中'}
                 </span>
               ) : (
                 <span
@@ -143,7 +151,7 @@ export function ArkmeDingTalkArchiveSidebarEntry({
             >
               {importing
                 ? `${receivedLabel}${stalled ? ' · 暂未新增' : summary.hasArchive ? ' · 已入库可看' : ' · 准备中'}`
-                : completedSubtitle(summary)}
+                : completedSubtitle(completedBatches, completedMessages, Boolean(summary.completedMessagesExact))}
             </div>
           </div>
         </div>
@@ -161,7 +169,7 @@ export function ArkmeDingTalkArchiveSidebarEntry({
             <div
               style={{
                 height: '100%',
-                width: `${Math.max(summary.uploadingReceived > 0 ? 3 : 0, pct)}%`,
+                width: `${Math.max(uploadingReceived > 0 ? 3 : 0, pct)}%`,
                 background: stalled ? '#f59e0b' : '#1684fc',
                 borderRadius: 999,
                 transition: 'width 260ms ease',
