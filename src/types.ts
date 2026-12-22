@@ -4980,6 +4980,10 @@ export type ArkmeChatClientEvent = {
   sourceKey: string
   eventId: string
   occurredAtMillis: number
+} | {
+  type: 'common-groups-avatars-updated'
+  revision: number
+  sourceKey: string
 })
 
 export type ArkmePluginOperation =
