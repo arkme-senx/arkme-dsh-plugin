@@ -56,6 +56,10 @@ export interface TeamGroupContext {
   groupJoinAt?: number
   membershipPolicy?: 'independent' | 'team_roster' | 'unknown'
   fixedIdentity?: TeamGroupIdentity
+  /** Default team identity when entering from a team channel with active personal membership (allows switching to personal). */
+  defaultIdentity?: TeamGroupIdentity
+  /** True when the viewer holds active personal membership and may switch to personal speaking identity inside a delegated view. */
+  canSpeakPersonal?: boolean
 }
 export interface TeamGroupPending { state: 'backend_pending' }
 export const TEAM_GROUP_PENDING_TEXT = '后端接口开发中，开发完成后此功能完整可用。'
@@ -79,7 +83,7 @@ export interface TeamRepresentationSelection {teamRef:string;membershipKind:'own
 export interface TeamRepresentationDisplay {name:string;jotmoId:string;avatarUrl?:string}
 export interface TeamRepresentationSnapshot extends TeamRepresentationSelection, TeamRepresentationDisplay {}
 export interface TeamGroupIdentity {team:ArkmeTeam;selection:TeamRepresentationSelection}
-export interface TeamRepresentationSendOptions {representation?:TeamRepresentationSelection;sendAtMillis?:number}
+export interface TeamRepresentationSendOptions {representation?:TeamRepresentationSelection;speakAsPersonal?:boolean;sendAtMillis?:number}
 
 export interface TeamGroupJoinContext {
   state:'ready' | 'backend_pending'
@@ -122,10 +126,19 @@ export interface TeamWorkspacePage extends TeamGroupPage<TeamWorkspaceEntry> {
 }
 export interface TeamGroupOccurrence {ref:string;key:string;sequence:number;occurredAt:number}
 export interface TeamGroupOccurrencePage extends TeamGroupPage<TeamGroupOccurrence> {source:ArkmeSourceItem}
+export interface TeamWorkspaceFolderGroup {
+ sourceKey:string;unread:number;lastSeq:number
+ title?:string;activityAt?:number;muted?:boolean;privacyLocked?:boolean
+ effectiveUnread?:number;hasPersonalMembership?:boolean
+ ownerKind?:GroupOwnerKind;membershipRole?:'owner'|'member'
+ /** True when this folder's team is the canonical group owner. */
+ isOwnerTeam?:boolean
+}
 export interface TeamWorkspaceFolder {
  channel:import('./team-app-contract.js').TeamChannel
- activityAt:number;preview:string;unread:number;groupCount:number;hasPublished:boolean
- groups:Array<{sourceKey:string;unread:number;lastSeq:number}>
+ activityAt:number;preview?:string;unread:number;groupCount:number;hasPublished:boolean
+ effectiveUnread?:number;hasMutedUnread?:boolean
+ groups:TeamWorkspaceFolderGroup[]
 }
 export type TeamWorkspaceRequest =
   | {operation:'folders';teamRef?:string}

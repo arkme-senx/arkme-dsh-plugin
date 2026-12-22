@@ -23,8 +23,8 @@ import { ArkmePinnedCorner } from './ArkmePinnedCorner.js'
 import { useTeamConversationEntryActions } from './TeamConversationEntryActions.js'
 import { teamEntryHidden, teamEntryPinned, useTeamDirectoryPreferences } from './team-directory-preferences.js'
 
-export function TeamConversationGroupRow({ group, accountKey, selected = false, onClick }: {
-  group: TeamConversationGroup; accountKey?: string; selected?: boolean; onClick(): void
+export function TeamConversationGroupRow({ group, accountKey, selected = false, onClick, buttonRef }: {
+  group: TeamConversationGroup; accountKey?: string; selected?: boolean; onClick(): void; buttonRef?: (node: HTMLButtonElement | null) => void
 }) {
   const actions = useTeamConversationEntryActions(accountKey, { kind: 'folder', group })
   const { latest, channel } = group
@@ -35,20 +35,22 @@ export function TeamConversationGroupRow({ group, accountKey, selected = false, 
   const previewText = group.preview !== undefined
     ? group.preview || tr('团队群聊')
     : latestPreviewText === ''
-      ? ''
+      ? (group.groupCount > 0 ? tr('团队群聊') : '')
       : latestPreviewMuted
         ? latestPreviewText
         : `${latest?.visitor?.nickname ?? tr('用户')}：${latestPreviewText}`
   const previewMuted = group.preview !== undefined
     ? group.preview === '' || isArkmeMutedPreviewText(group.preview)
     : latestPreviewMuted
-  return <><button type="button" role="treeitem" aria-selected={selected} data-team-folder={channel.jotmoId}
+  return <><button ref={buttonRef} type="button" role="treeitem" aria-selected={selected} data-team-folder={channel.jotmoId}
     className="team-conversation-row" data-arkme-removal-phase={actions.phase} aria-disabled={!!actions.phase} tabIndex={actions.phase ? -1 : undefined} data-arkme-feedback="neutral" onContextMenu={actions.onContextMenu} onClick={() => actions.open(onClick)}
     style={{ ...styles.chatRow, ...(selected ? { background: arkmeTheme.active } : {}), ...actions.rowStyle }}>
     {actions.pinned && <ArkmePinnedCorner />}
     <span style={styles.sourceAvatarWrap}>
       <ArkmeTeamChannelAvatar size={styles.sourceAvatarWrap.width} channel={channel} lazy />
-      {unread > 0 && <span style={styles.mentionUnread}>{unread > 99 ? '99+' : `${unread}${group.unreadExact ? '' : '+'}`}</span>}
+      {unread > 0
+        ? <span style={styles.mentionUnread}>{unread > 99 ? '99+' : `${unread}${group.unreadExact ? '' : '+'}`}</span>
+        : (group.unread > 0 || group.hasMutedUnread) && <span aria-label={tr('有静音未读消息')} style={styles.mutedUnreadDot} />}
     </span>
     <span data-arkme-conversation-content style={styles.chatContent}>
       <span style={styles.chatTop}>

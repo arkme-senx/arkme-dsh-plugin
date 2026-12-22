@@ -1,6 +1,6 @@
-# 团队群主与团队加群（DSH Plugin 跨端契约）v4
+# 团队群主与团队加群（DSH Plugin 跨端契约）v5
 
-> 最新编辑时间：2026-12-16 16:00 (UTC+08:00)
+> 最新编辑时间：2026-12-22 19:35 (UTC+08:00)
 
 ## 1. 产品拍板与明确禁止项（DO NOTs）
 
@@ -19,6 +19,12 @@
   - `src/client/team-workspace-cache.ts` 维护 L1 账户级常驻内存（30s 新鲜期，按 `channel.jotmoId` 稳定键索引，含请求代际围栏）+ L2 脱敏 `localStorage` 首页快照（`dsh-arkme:team-workspace:v1:<accountKey>`，剥离 `nextCursor`、邀请与隐私锁正文，24h 过期，随 `clearLastNavigationCache` 与 `reconcileNavigationProviderInstance` 联动清空）+ 启动延迟 800ms 后台预热 Top-3 含群团队；
   - `TeamWorkspaceDirectory` 同步读取缓存初值，返回主列表再重进 0ms 首帧直出且**不再显示「正在同步团队群聊…」**，仅首次无快照时显示同步提示；后台刷新遇瞬时 `groups` 缺口时保留已授权群聊行并展示顶部重试条；遇 `resetRequired` 或权限撤销错误立即驱逐 L1+L2；
   - `team-conversation-directory.ts` 收到 `subscribeTeamWorkspaceChanges` 时不再清空 `workspaceFolders: []`，仅标脏并静默后台刷新。
+- **团队群主唯一入口收口、角标/搜索补齐与双重身份发言切换（2026-12-22）**：
+  - `TeamAppService` 解析 `jotmo-team` 无损透传的 `effective_unread_count`、`has_muted_unread`、`has_personal_membership`、`owner_kind`、`owner_team_id`、`membership_role`、`muted`、`privacy_locked` 并在 Host 侧计算不透明布尔 `isOwnerTeam`（严禁将原始 `owner_team_id` 暴露给浏览器）；
+  - `mergeTeamDirectoryRows` 仅折叠 `isOwnerTeam === true` 的外部群行至对应群主团队文件夹（团队普通参群保留外部入口，folders 拉取失败时 fail-open 恢复外部入口）；同步将脱敏文件夹摘要持久化到 `dsh-arkme:team-folders:v1:<accountKey>`（剥离 `preview`）实现冷启动 0 闪现；
+  - 团队文件夹行按 `effectiveUnread` 区分未静音数字角标与静音红点；Dock 与「对话」Tab 总角标补入去重后的纯团队未读 `computeDelegatedTeamGroupBadgeCount`（不重不漏）；`SourceService.searchConversationNames` 合并授权团队群并按群 UID 去重；
+  - 从团队通道进入且持有活跃个人身份（`has_personal_membership == true`）时，`team.app.group.context` 下发 `defaultIdentity` + `canSpeakPersonal: true`（默认代表团队发言、可一键切个人身份发送 `speakAsPersonal: true` 绕过 `X-Chat-Access-Ref`；纯团队成员仍严格锁定 `fixedIdentity`）；
+  - 转让弹窗保持 `keepPersonalMember` 默认 `true` 并明确说明推送与个人发言影响，拆分 `keepPersonalMember` / `keepOldTeamMember` 独立状态；关闭保留个人身份时立即 `forgetSource` 并刷新团队工作区，且 `team.group.changed` SSE 触发目录对账刷新。
 
 ## 2. Host + Tools + SDK + UI 能力矩阵
 

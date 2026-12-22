@@ -185,6 +185,15 @@ export function useArkmeRealtimeClientEvents(
     const reconcileReceipts = () => { arkmeMessageReadReceipts.reconcile() }
     const browserDocument = typeof document === 'undefined' ? undefined : document
     const browserWindow = typeof window === 'undefined' ? undefined : window
+    let teamGroupRootRefreshTimer: ReturnType<typeof setTimeout> | undefined
+    const scheduleTeamGroupRootRefresh = () => {
+      if (stopped || teamGroupRootRefreshTimer !== undefined) return
+      teamGroupRootRefreshTimer = setTimeout(() => {
+        teamGroupRootRefreshTimer = undefined
+        if (stopped) return
+        void arkmeChatDirectory.refreshRoot({ force: true, silent: true }).catch(() => undefined)
+      }, 300)
+    }
     const refreshUnread = async (force = false) => {
       await arkmeChatDirectory.refreshRoot({ force })
     }
@@ -316,7 +325,12 @@ export function useArkmeRealtimeClientEvents(
           }
           return
         }
-        if(update.type==='team-invalidated'&&(update.change?.kind==='team.group.changed'||update.change?.kind==='team.group.source.changed'||update.change?.kind==='team.group.timeline.changed')) {invalidateTeamWorkspace(authenticatedAccountScope,update.change.canonicalChatSourceKey);if(update.change.canonicalChatSourceKey)arkmeInterwovenInvalidation.invalidate(update.change.canonicalChatSourceKey, undefined, false, 'team-group-event');return}
+        if(update.type==='team-invalidated'&&(update.change?.kind==='team.group.changed'||update.change?.kind==='team.group.source.changed'||update.change?.kind==='team.group.timeline.changed')) {
+          invalidateTeamWorkspace(authenticatedAccountScope,update.change.canonicalChatSourceKey)
+          if(update.change.canonicalChatSourceKey)arkmeInterwovenInvalidation.invalidate(update.change.canonicalChatSourceKey, undefined, false, 'team-group-event')
+          if(update.change.kind==='team.group.changed'){scheduleTeamGroupRootRefresh()}
+          return
+        }
         // A subscription snapshot is not an upstream reconnect. Only a gap
         // or the Host's explicit reconcile invalidates already authorized Team content.
         const teamReconcile = update.type === 'reconcile' && (!update.resumed || localReconnectGap) && (update.refresh !== 'if-stale' || localReconnectGap)
@@ -642,6 +656,7 @@ export function useArkmeRealtimeClientEvents(
       : undefined
     return () => {
       stopped = true
+      if (teamGroupRootRefreshTimer !== undefined) { clearTimeout(teamGroupRootRefreshTimer); teamGroupRootRefreshTimer = undefined }
       if (presenceRefreshTimer !== undefined) clearInterval(presenceRefreshTimer)
       if (presencePruneTimer !== undefined) clearInterval(presencePruneTimer)
       recoveryController?.abort()
