@@ -1555,19 +1555,49 @@ export class FileTransfers {
           if (!state[taskListKey(task)].includes(task)) throw fail('file-task-missing', '发送任务不存在')
           if (task.state !== 'uncertain') return this.publicTask(task)
           if (result) {
-            task.result = result
-            task.state = task.delivery === 'progressive' ? 'queued' : 'sent'
-            if (task.state === 'sent') this.compactTextReceipt(task)
-            delete task.location; delete task.error; delete task.errorCode; delete task.nextRetryAtMillis
-            await this.saveTask(userId, state, task)
+            const nextState = task.delivery === 'progressive' ? 'queued' : 'sent'
+            const nextRevision = (task.revision ?? 0) + 1
+            await this.commitTaskMutation(
+              userId,
+              state,
+              task,
+              current => {
+                const candidate: StoredSendTask = { ...current, result, state: nextState, revision: nextRevision }
+                if (candidate.state === 'sent') this.compactTextReceipt(candidate)
+                delete candidate.location; delete candidate.error; delete candidate.errorCode; delete candidate.nextRetryAtMillis
+                return candidate
+              },
+              () => {
+                task.result = result
+                task.state = nextState
+                task.revision = nextRevision
+                if (task.state === 'sent') this.compactTextReceipt(task)
+                delete task.location; delete task.error; delete task.errorCode; delete task.nextRetryAtMillis
+              },
+            )
             if (task.delivery === 'progressive') this.schedule(userId, state, task)
           } else if (result === null) {
             // A manual retry may join an existing receipt read. Claim an exact
             // negative inside the same mutation before releasing later writes.
             if (this.retryAfterReceipt.has(task)) return await this.queueRetry(userId, state, task)
-            task.state = 'failed'; task.retryable = true
-            task.error = '原发送尚未受理，可以重试'
-            await this.saveTask(userId, state, task)
+            const nextRevision = (task.revision ?? 0) + 1
+            await this.commitTaskMutation(
+              userId,
+              state,
+              task,
+              current => ({
+                ...current,
+                state: 'failed',
+                retryable: true,
+                error: '原发送尚未受理，可以重试',
+                revision: nextRevision,
+              }),
+              () => {
+                task.state = 'failed'; task.retryable = true
+                task.error = '原发送尚未受理，可以重试'
+                task.revision = nextRevision
+              },
+            )
           }
           // Absence from a recent page is not proof that the send was rejected.
           return this.publicTask(task)
@@ -1662,12 +1692,16 @@ export class FileTransfers {
         const expired = key === 'textTasks' ? new Set(current.filter(item => item.state === 'sent').slice(0, -99)) : undefined
         return [...(expired ? current.filter(item => !expired.has(item)) : current), task]
       }
+      let committedTasks: StoredSendTask[] | undefined
       if (key === 'textTasks') {
         await this.writeState(
           userId,
           'text-sends.json',
-          () => ({ version: 1, tasks: buildNextTasks(state.textTasks) }),
-          { onCommitted: () => { state.textTasks = buildNextTasks(state.textTasks) } },
+          () => {
+            committedTasks = buildNextTasks(state.textTasks)
+            return { version: 1, tasks: committedTasks }
+          },
+          { onCommitted: () => { if (committedTasks !== undefined) state.textTasks = committedTasks } },
         )
       } else {
         await this.writeState(
@@ -1675,9 +1709,10 @@ export class FileTransfers {
           'state.json',
           () => {
             const { textTasks: _text, ...file } = state
-            return { ...file, tasks: buildNextTasks(file.tasks) }
+            committedTasks = buildNextTasks(file.tasks)
+            return { ...file, tasks: committedTasks }
           },
-          { onCommitted: () => { state.tasks = buildNextTasks(state.tasks) } },
+          { onCommitted: () => { if (committedTasks !== undefined) state.tasks = committedTasks } },
         )
       }
       this.activateRecovery(userId, state)

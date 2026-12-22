@@ -222,14 +222,8 @@ export class ArkmeConversationalConfirmation {
     }
     if (input.verifyUserReply !== undefined) {
       const laterMessages = directUserMessagesFromEvents(events, published.seq)
-      if (laterMessages.length === 0) {
-        return {
-          status: 'confirmation_required',
-          question: existing.question,
-          expiresAtMillis: existing.expiresAtMillis,
-        }
-      }
-      for (const message of laterMessages) {
+      const unconsumedInboxMessages = unconsumedInboxDirectUserMessagesAfter(events, published.seq)
+      for (const message of [...laterMessages, ...unconsumedInboxMessages]) {
         const msgDecision = input.verifyUserReply([message], existing.preparedContext as PreparedContext | undefined)
         if (msgDecision === 'rejected') {
           this.pending.delete(agentId)
@@ -242,14 +236,23 @@ export class ArkmeConversationalConfirmation {
           throw new ArkmePluginError('confirmation-superseded', '用户发送了新附件，原待确认暂存批次已自动失效并清理，请针对最新目标重新发起确认', false, 409)
         }
       }
+      if (laterMessages.length === 0) {
+        return {
+          status: 'confirmation_required',
+          question: existing.question,
+          expiresAtMillis: existing.expiresAtMillis,
+        }
+      }
       const firstReply = laterMessages[0]!
-      if (laterMessages.length > 1 || hasSessionMovedPastReply(events, firstReply.seq, operationKey, input.callId, input.rootCallId)) {
+      const hasLaterSteeredInput = unconsumedInboxMessages.some(message => message.seq > firstReply.seq)
+      if (laterMessages.length > 1 || hasLaterSteeredInput || hasSessionMovedPastReply(events, firstReply.seq, operationKey, input.callId, input.rootCallId)) {
         this.pending.delete(agentId)
         await this.discardPendingEntryAsync(existing)
         throw new ArkmePluginError('confirmation-stale', '原待确认暂存批次已因对话切换失效并清理，如需暂存请先向用户重新确认', false, 409)
       }
       if (input.verifyPresentedPrompt !== undefined) {
-        const presentedTexts = assistantTextsBetween(events, published.seq, firstReply.seq)
+        const lastVisiblePrompt = lastVisibleAssistantMessageBetween(events, published.seq, firstReply.seq)
+        const presentedTexts = lastVisiblePrompt === undefined ? [] : [lastVisiblePrompt]
         if (!input.verifyPresentedPrompt(presentedTexts, existing.preparedContext as PreparedContext | undefined)) {
           this.pending.delete(agentId)
           await this.discardPendingEntryAsync(existing)
@@ -351,6 +354,42 @@ export class ArkmeConversationalConfirmation {
       if (pending.firstDirectUserSeq !== undefined) {
         this.pending.delete(agentId)
         this.discardPendingEntry(pending)
+      }
+      return
+    }
+
+    if (eventType === 'agent/inbox/spliced') {
+      const spliced = (event as SessionEvent<'agent/inbox/spliced'>).data
+      if (spliced.outcome === 'canceled' || !Array.isArray(spliced.inserted) || spliced.inserted.length === 0) return
+      for (const inserted of spliced.inserted) {
+        const direct = extractDirectUserMessage(inserted, event.seq)
+        if (direct === undefined) continue
+        if (pending.rejectedAtSeq !== undefined) {
+          if (direct.seq > pending.rejectedAtSeq) this.pending.delete(agentId)
+          continue
+        }
+        if (pending.supersededAtSeq !== undefined) {
+          if (direct.seq > pending.supersededAtSeq) this.pending.delete(agentId)
+          continue
+        }
+        const decision = pending.verifyUserReply([direct], pending.preparedContext)
+        if (decision === 'rejected') {
+          pending.discardPromise = this.discardPendingEntryAsync(pending)
+          pending.preparedContext = undefined
+          pending.rejectedAtSeq = direct.seq
+          return
+        }
+        if (decision === 'superseded') {
+          pending.discardPromise = this.discardPendingEntryAsync(pending)
+          pending.preparedContext = undefined
+          pending.supersededAtSeq = direct.seq
+          return
+        }
+        if (pending.firstDirectUserSeq !== undefined && direct.seq > pending.firstDirectUserSeq) {
+          this.pending.delete(agentId)
+          this.discardPendingEntry(pending)
+          return
+        }
       }
       return
     }
@@ -533,6 +572,22 @@ export class ArkmeConversationalConfirmation {
   }
 }
 
+function extractDirectUserMessage(
+  message: { id?: unknown; source?: { kind?: unknown }; content?: readonly unknown[] },
+  seq: number,
+): ArkmeDirectUserMessage | undefined {
+  if (message.source?.kind !== 'user' || !Array.isArray(message.content)) return undefined
+  const text = message.content
+    .filter((block): block is { type: 'text'; text: string } =>
+      block !== null && typeof block === 'object' && (block as { type?: unknown }).type === 'text' && typeof (block as { text?: unknown }).text === 'string')
+    .map(block => block.text)
+    .join('\n')
+    .trim()
+  const hasAttachments = message.content.some(block =>
+    block !== null && typeof block === 'object' && (block as { type?: unknown }).type !== 'text')
+  return { messageId: typeof message.id === 'string' ? message.id : '', seq, text, hasAttachments }
+}
+
 function directUserMessagesFromEvents(
   events: readonly SessionEvent[],
   preparedAfterSeq: number,
@@ -551,33 +606,67 @@ function directUserMessagesFromEvents(
     if (event.type !== 'user/message' || event.data.source.kind !== 'user') continue
     const effectiveSeq = arrivalByMessageId.get(event.data.id) ?? event.seq
     if (effectiveSeq <= preparedAfterSeq) continue
-    const text = event.data.content
-      .filter((block): block is { type: 'text'; text: string } =>
-        block !== null && typeof block === 'object' && block.type === 'text' && typeof (block as { text?: unknown }).text === 'string')
-      .map(block => block.text)
-      .join('\n')
-      .trim()
-    const hasAttachments = event.data.content.some(block =>
-      block !== null && typeof block === 'object' && (block as { type?: unknown }).type !== 'text')
-    collected.push({ messageId: typeof event.data.id === 'string' ? event.data.id : '', seq: effectiveSeq, text, hasAttachments })
+    const extracted = extractDirectUserMessage(event.data, effectiveSeq)
+    if (extracted !== undefined) collected.push(extracted)
   }
   return collected
+}
+
+/**
+ * Collect direct human messages spliced into the live inbox strictly after `afterSeq`
+ * that have not yet been claimed into a `user/message` event (e.g. DSH steering input
+ * carrying new attachments or a cancellation while a confirmation turn is still running).
+ */
+function unconsumedInboxDirectUserMessagesAfter(
+  events: readonly SessionEvent[],
+  afterSeq: number,
+): ArkmeDirectUserMessage[] {
+  const consumedIds = new Set<string>()
+  const pendingByLane: Record<'next-turn' | 'next-step', Array<{ id: string; direct: ArkmeDirectUserMessage | undefined }>> = {
+    'next-turn': [],
+    'next-step': [],
+  }
+  for (const event of events) {
+    if (event.type === 'user/message' && event.data.source.kind === 'user') {
+      if (typeof event.data.id === 'string' && event.data.id !== '') consumedIds.add(event.data.id)
+      continue
+    }
+    if (event.type !== 'agent/inbox/spliced') continue
+    const lane = pendingByLane[event.data.target]
+    if (lane === undefined) continue
+    const inserted = event.data.outcome === 'canceled'
+      ? []
+      : event.data.inserted.map(message => ({
+        id: typeof message.id === 'string' ? message.id : '',
+        direct: event.seq > afterSeq ? extractDirectUserMessage(message, event.seq) : undefined,
+      }))
+    lane.splice(event.data.start, event.data.removedCount ?? 0, ...inserted)
+  }
+  const result: ArkmeDirectUserMessage[] = []
+  for (const item of [...pendingByLane['next-step'], ...pendingByLane['next-turn']]) {
+    if (item.direct === undefined) continue
+    if (item.id !== '' && consumedIds.has(item.id)) continue
+    result.push(item.direct)
+  }
+  return result.sort((a, b) => a.seq - b.seq)
 }
 
 export function directUserMessagesAfter(agent: Agent, preparedAfterSeq: number): ArkmeDirectUserMessage[] {
   return directUserMessagesFromEvents(readSessionEvents(agent.session), preparedAfterSeq)
 }
 
-function assistantTextsBetween(
+function lastVisibleAssistantMessageBetween(
   events: readonly SessionEvent[],
   afterSeq: number,
   beforeSeq: number,
-): string[] {
-  const texts: string[] = []
+): string | undefined {
+  let latest: string | undefined
   for (const event of events) {
     if (event.seq <= afterSeq) continue
     if (event.seq >= beforeSeq) break
     if (event.type !== 'assistant/message') continue
+    // Only client-visible appended assistant messages count; compaction/replacement events are not live prompts.
+    if (event.surfaceOp !== 'append') continue
     if (event.data.interrupted === true) continue
     const content = event.data.message?.content
     if (!Array.isArray(content)) continue
@@ -587,9 +676,9 @@ function assistantTextsBetween(
       .map(block => block.text)
       .join('\n')
       .trim()
-    if (text !== '') texts.push(text)
+    if (text !== '') latest = text
   }
-  return texts
+  return latest
 }
 
 function hasSessionMovedPastReply(
@@ -654,8 +743,11 @@ function matchConfirmationToolResult(
       .filter((block): block is { type: 'text'; text: string } => block.type === 'text' && typeof block.text === 'string')
       .map(block => block.text)
       .join('\n')
+    const jsonEncoded = JSON.stringify(pending.question)
+    const doubleJsonEncoded = JSON.stringify(jsonEncoded).slice(1, -1)
     const rootPublishedQuestion = rootText.includes(pending.question)
-      || rootText.includes(JSON.stringify(pending.question))
+      || rootText.includes(jsonEncoded)
+      || rootText.includes(doubleJsonEncoded)
     if (!rootPublishedQuestion) {
       return { seq: event.seq, isError: true }
     }

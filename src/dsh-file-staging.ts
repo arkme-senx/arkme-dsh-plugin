@@ -857,20 +857,36 @@ const REPLY_REJECT_PATTERN = /(?:取消|算了|不用|不要|不想|不打算|�
 const REPLY_QUESTION_PATTERN = /(?:[?？]|吗|么|什么|哪个|为什么|多大|多少|能否|是不是|\b(?:what|why|which|how|when|where)\b)/iu
 const REPLY_CONFIRM_ACTION_ZH = /^(?:(?:嗯|好(?:的|吧)?|行|可以|没问题|是(?:的)?|对(?:的)?|请)[，,、\s]*)?(?:确认|同意|批准|允许)[，,、\s]*(?:暂存|导入)(?:[，,、\s]*(?:吧|呀|到本地|到即我|这些文件|这些图片|文件|图片|它们|谢谢))?$/u
 const REPLY_CONFIRM_ACTION_EN = /^(?:(?:yes|yep|yeah|ok|okay|sure|please)[,\s]+)?(?:confirm|confirmed|approve|approved|allow)\s+(?:staging|stage|importing|import)(?:\s+(?:it|them|this|these|the\s+(?:file|files|image|images)))?(?:[,\s]+(?:please|thanks|thank\s+you))?$/iu
-const PRESENTED_PROMPT_ACTION_PATTERN = /(?:暂存|导入|\b(?:stage|staging|import|importing)\b)/iu
+const PRESENTED_SURROUNDING_OVERRIDE_PATTERN = /(?:排除|跳过|不暂存|不导入|不要|改为|改成|换成|替换为|除了|仅暂存|只暂存|[\\/]|(?:\b(?:instead|exclude|excluded|skip|skipped|except|replace|only\s+stage|not\s+stage)\b)|(?:[A-Za-z0-9_-]+\.[A-Za-z0-9]{1,8}))/iu
+
+function normalizeConfirmationText(raw: string): string {
+  return raw
+    .replace(/\r\n?/gu, '\n')
+    .split('\n')
+    .map(line => line.trimEnd())
+    .join('\n')
+    .trim()
+}
 
 /**
- * Verify that the assistant visibly presented this exact staging batch to the human
- * (naming every staged file and the staging/import action) before the human replied.
+ * Verify that the single latest client-visible assistant message directly preceding the user's reply
+ * presented the exact Host-generated confirmation block for this batch (including full workspace
+ * relative paths or attachment origins, exact file names, count, and byte sizes), without surrounding
+ * exclusion/override wording or substitute file targets.
  */
 export function verifyDshFileStagePresentedPrompt(
   assistantTexts: readonly string[],
   batch: ArkmeToolStagePreparedBatch,
 ): boolean {
-  if (assistantTexts.length === 0 || batch.items.length === 0) return false
-  const combined = assistantTexts.join('\n')
-  if (!PRESENTED_PROMPT_ACTION_PATTERN.test(combined)) return false
-  return batch.items.every(item => combined.includes(item.fileName))
+  if (assistantTexts.length !== 1 || batch.items.length === 0) return false
+  const actual = normalizeConfirmationText(assistantTexts[0]!)
+  const expected = normalizeConfirmationText(formatDshFileStageConfirmationQuestion(batch))
+  if (actual === '' || expected === '') return false
+  const index = actual.indexOf(expected)
+  if (index === -1) return false
+  const surrounding = `${actual.slice(0, index)}\n${actual.slice(index + expected.length)}`.trim()
+  if (surrounding !== '' && PRESENTED_SURROUNDING_OVERRIDE_PATTERN.test(surrounding)) return false
+  return true
 }
 
 /**

@@ -33,6 +33,7 @@ import { ArkmeStateStore } from '../src/state-store.js'
 import { createArkmeCoreToolDefinitions, registerArkmeTools, type ArkmeToolPorts } from '../src/tools/index.js'
 import { ArkmeConversationalConfirmation } from '../src/tools/shared/conversational-confirmation.js'
 import { recordToolResults, sessionEvents } from './helpers/tool-session.js'
+import { createSessionInput } from './helpers/session-input.js'
 
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
 
@@ -319,6 +320,7 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
       expect(await owner.files()).toHaveLength(0)
       events.push({
         type: 'assistant/message',
+        surfaceOp: 'append',
         data: {
           turn: 1,
           step: 1,
@@ -378,6 +380,7 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
       const rePreparedQuestion = (JSON.parse(rePreparedText) as { question: string }).question
       events.push({
         type: 'assistant/message',
+        surfaceOp: 'append',
         data: { turn: 2, step: 1, message: { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: rePreparedQuestion }] } },
       })
 
@@ -683,6 +686,7 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
       expect(preparedWorkspaceText).not.toContain(workspace)
       events.push({
         type: 'assistant/message',
+        surfaceOp: 'append',
         data: {
           turn: 1,
           step: 1,
@@ -715,6 +719,7 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
       expect(prepAccountText).toContain('confirmation_required')
       events.push({
         type: 'assistant/message',
+        surfaceOp: 'append',
         data: {
           turn: 2,
           step: 1,
@@ -1333,6 +1338,196 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
       expect(hiddenCommit.isError).toBe(true)
       expect(await owner.files()).toHaveLength(0)
 
+      // G2. R5-001: Same-basename different workspace path (drafts/report.pdf vs exports/report.pdf), replacement surfaceOp,
+      //     and unconsumed inbox steering with new attachment B (both live SessionStore & detached session) MUST NEVER commit!
+      await mkdir(join(workspaceDir, 'drafts'), { recursive: true })
+      await mkdir(join(workspaceDir, 'exports'), { recursive: true })
+      const draftPdfBytes = makeLargePdfBytes(8 * 1024)
+      await writeFile(join(workspaceDir, 'drafts', 'report.pdf'), draftPdfBytes)
+      await writeFile(join(workspaceDir, 'exports', 'report.pdf'), makeLargePdfBytes(8 * 1024))
+      const draftStageArgs = { workspace_paths: ['drafts/report.pdf'] }
+      const invokeDraftOnSession = async (session: ReturnType<SessionStore['create']>, agent: Agent) => {
+        const callId = CallId(`stage-draft-${String(++seqCall)}`)
+        const call = session.append('tool/call', { turn: 1, step: seqCall, callId, name: 'arkme_file_stage', arguments: JSON.stringify(draftStageArgs) })
+        const result = await ctx.tools.execute({ callId, name: 'arkme_file_stage', arguments: draftStageArgs, agent, signal })
+        session.append('tool/result', {
+          turn: 1,
+          step: seqCall,
+          message: createToolResultMessage({ callId, content: result.content, isError: result.isError }),
+        }, { surfaceOp: 'append', sourceEventSeqs: [call.seq] })
+        return result
+      }
+
+      // G2-1: Same basename different path ("exports/report.pdf" shown instead of "drafts/report.pdf") -> MUST reject!
+      const sameNameSession = ctx.sessions.create(SessionId('same-basename-stage'), { meta: { cwd: workspaceDir } })
+      const sameNameAgent = { id: sameNameSession.id, session: sameNameSession } as unknown as Agent
+      sameNameSession.append('user/message', createUserMessage({ content: [{ type: 'text', text: '暂存 drafts/report.pdf' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+      const prepDraft = await invokeDraftOnSession(sameNameSession, sameNameAgent)
+      expect(prepDraft.isError).toBe(false)
+      const draftQuestion = (JSON.parse(String(prepDraft.isError ? '' : prepDraft.value)) as { question: string }).question
+      sameNameSession.append('assistant/message', {
+        turn: 1,
+        step: 1,
+        message: { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: draftQuestion.replace('drafts/report.pdf', 'exports/report.pdf') }] } as never,
+        stream: [],
+      }, { surfaceOp: 'append' })
+      sameNameSession.append('user/message', createUserMessage({ content: [{ type: 'text', text: '确认暂存' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+      const sameNameCommit = await invokeDraftOnSession(sameNameSession, sameNameAgent)
+      expect(sameNameCommit.isError).toBe(true)
+      expect(await owner.files()).toHaveLength(0)
+
+      // G2-2: Replacement surfaceOp event (not client-visible append) containing the prompt AND stitched multi-message assistant text -> MUST reject!
+      const replaceEvents = sessionEvents([
+        { type: 'user/message', data: { id: 'rep-u1', source: { kind: 'user' }, content: [{ type: 'text', text: '暂存 drafts/report.pdf' }] } },
+      ])
+      const replacePromptAgent = {
+        id: SessionId('replace-prompt-stage'),
+        session: { header: { cwd: workspaceDir }, get events() { return replaceEvents } },
+      } as unknown as Agent
+      const prepReplace = await ctx.tools.execute({
+        callId: CallId('rep-prep'),
+        name: 'arkme_file_stage',
+        arguments: draftStageArgs,
+        agent: replacePromptAgent,
+        signal,
+      })
+      expect(prepReplace.isError).toBe(false)
+      const replaceQuestion = (JSON.parse(String(prepReplace.isError ? '' : prepReplace.value)) as { question: string }).question
+      replaceEvents.push({
+        type: 'tool/result',
+        surfaceOp: 'append',
+        data: { turn: 1, step: 1, message: createToolResultMessage({ callId: CallId('rep-prep'), content: prepReplace.content, isError: false }) },
+      })
+      replaceEvents.push({
+        type: 'assistant/message',
+        surfaceOp: { op: 'replace', startSeq: 0, endSeq: 0 },
+        data: { turn: 1, step: 1, message: { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: replaceQuestion }] } },
+      })
+      replaceEvents.push({ type: 'user/message', data: { id: 'rep-u2', source: { kind: 'user' }, content: [{ type: 'text', text: '确认暂存' }] } })
+      const replaceCommit = await ctx.tools.execute({
+        callId: CallId('rep-commit'),
+        name: 'arkme_file_stage',
+        arguments: draftStageArgs,
+        agent: replacePromptAgent,
+        signal,
+      })
+      expect(replaceCommit.isError).toBe(true)
+      expect(await owner.files()).toHaveLength(0)
+
+      // G2-2b: Multi-message stitch attack (earlier assistant message had the prompt, but latest assistant message moved to another topic) -> MUST reject!
+      const stitchedSession = ctx.sessions.create(SessionId('stitched-prompt-stage'), { meta: { cwd: workspaceDir } })
+      const stitchedAgent = { id: stitchedSession.id, session: stitchedSession } as unknown as Agent
+      stitchedSession.append('user/message', createUserMessage({ content: [{ type: 'text', text: '暂存 drafts/report.pdf' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+      const prepStitched = await invokeDraftOnSession(stitchedSession, stitchedAgent)
+      expect(prepStitched.isError).toBe(false)
+      const stitchedQuestion = (JSON.parse(String(prepStitched.isError ? '' : prepStitched.value)) as { question: string }).question
+      stitchedSession.append('assistant/message', {
+        turn: 1,
+        step: 1,
+        message: { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: stitchedQuestion }] } as never,
+        stream: [],
+      }, { surfaceOp: 'append' })
+      stitchedSession.append('assistant/message', {
+        turn: 1,
+        step: 2,
+        message: { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: '另外，你还需要导入 exports/other.pdf 吗？' }] } as never,
+        stream: [],
+      }, { surfaceOp: 'append' })
+      stitchedSession.append('user/message', createUserMessage({ content: [{ type: 'text', text: '确认暂存' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+      const stitchedCommit = await invokeDraftOnSession(stitchedSession, stitchedAgent)
+      expect(stitchedCommit.isError).toBe(true)
+      expect(await owner.files()).toHaveLength(0)
+
+      // G2-3: Unconsumed DSH steering inbox message carrying new attachment B (before becoming user/message) MUST invalidate old batch!
+      const steerSession = ctx.sessions.create(SessionId('steer-inbox-stage'), { meta: { cwd: workspaceDir } })
+      const steerInbox = createSessionInput(steerSession)
+      const steerAgent = { id: steerSession.id, session: steerSession, inbox: steerInbox } as unknown as Agent
+      steerSession.append('user/message', createUserMessage({ content: [{ type: 'text', text: '暂存 drafts/report.pdf' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+      const prepSteer = await invokeDraftOnSession(steerSession, steerAgent)
+      expect(prepSteer.isError).toBe(false)
+      const steerQuestion = (JSON.parse(String(prepSteer.isError ? '' : prepSteer.value)) as { question: string }).question
+      steerSession.append('assistant/message', {
+        turn: 1,
+        step: 1,
+        message: { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: steerQuestion }] } as never,
+        stream: [],
+      }, { surfaceOp: 'append' })
+      steerSession.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+      // User starts confirmation turn with "确认暂存", then steers a new attachment into inbox BEFORE tool commits!
+      steerInbox.append('next-step', createUserMessage({ content: [{ type: 'text', text: '确认暂存' }], source: { kind: 'user' } }))
+      for (const claimed of steerInbox.claim('next-step', 2)) {
+        steerSession.append('user/message', claimed, { surfaceOp: 'append' })
+      }
+      steerInbox.append('next-step', createUserMessage({
+        content: [
+          { type: 'text', text: '改传这份新附件' },
+          { type: 'file', attachment: { attachmentId: AttachmentId('att-steered-b'), name: 'steered-b.pdf', bytes: 4096 } },
+        ],
+        source: { kind: 'user' },
+      }))
+      await new Promise(resolve => setTimeout(resolve, 40))
+      expect(await readdir(stagingDir).catch(() => [])).toEqual([])
+      const steerCommit = await invokeDraftOnSession(steerSession, steerAgent)
+      expect(steerCommit.isError).toBe(true)
+      expect(await owner.files()).toHaveLength(0)
+
+      // G2-4: Same unconsumed inbox steering check on a detached session (without live session/event listener).
+      const detachedSteerEvents = sessionEvents([
+        { type: 'user/message', data: { id: 'ds-u1', source: { kind: 'user' }, content: [{ type: 'text', text: '暂存 drafts/report.pdf' }] } },
+      ])
+      const detachedSteerAgent = {
+        id: SessionId('detached-steer-stage'),
+        session: { header: { cwd: workspaceDir }, get events() { return detachedSteerEvents } },
+      } as unknown as Agent
+      const dsPrep = await ctx.tools.execute({
+        callId: CallId('ds-prep'),
+        name: 'arkme_file_stage',
+        arguments: draftStageArgs,
+        agent: detachedSteerAgent,
+        signal,
+      })
+      expect(dsPrep.isError).toBe(false)
+      const dsQuestion = (JSON.parse(String(dsPrep.isError ? '' : dsPrep.value)) as { question: string }).question
+      detachedSteerEvents.push({
+        type: 'tool/result',
+        surfaceOp: 'append',
+        data: { turn: 1, step: 1, message: createToolResultMessage({ callId: CallId('ds-prep'), content: dsPrep.content, isError: false }) },
+      })
+      detachedSteerEvents.push({
+        type: 'assistant/message',
+        surfaceOp: 'append',
+        data: { turn: 1, step: 1, message: { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: dsQuestion }] } },
+      })
+      detachedSteerEvents.push({ type: 'user/message', data: { id: 'ds-u2', source: { kind: 'user' }, content: [{ type: 'text', text: '确认暂存' }] } })
+      // Unconsumed steering attachment enters inbox before commit executes.
+      detachedSteerEvents.push({
+        type: 'agent/inbox/spliced',
+        data: {
+          target: 'next-step',
+          start: 0,
+          removedCount: 0,
+          inserted: [{
+            id: 'ds-steer-msg',
+            role: 'user',
+            source: { kind: 'user' },
+            content: [
+              { type: 'text', text: '新附件' },
+              { type: 'file', attachment: { attachmentId: AttachmentId('att-detached-steer'), name: 'new.pdf', bytes: 1024 } },
+            ],
+          }],
+        },
+      })
+      const dsCommit = await ctx.tools.execute({
+        callId: CallId('ds-commit'),
+        name: 'arkme_file_stage',
+        arguments: draftStageArgs,
+        agent: detachedSteerAgent,
+        signal,
+      })
+      expect(dsCommit.isError).toBe(true)
+      expect(await owner.files()).toHaveLength(0)
+      expect(await readdir(stagingDir).catch(() => [])).toEqual([])
+
       // H. Fresh confirmation visibly presented via assistant/message + explicit "确认暂存" commits exactly once; replay asks fresh confirmation.
       liveSession.append('user/message', createUserMessage({ content: [{ type: 'text', text: '把 chart.png 暂存到本地' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
       const prep3 = await invokeOnSession(liveSession, liveAgent)
@@ -1674,6 +1869,62 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
         await expect(failingStage).rejects.toThrow()
         expect(diskStateBeforeFailedStage).not.toContain('dangling.txt')
         expect((await interleaveOwner.files()).map(file => file.fileName)).toEqual(['seed.txt'])
+
+        // R5-002: reconcile() positive/negative receipt interleaved with prior background save must NOT persist on write failure.
+        await rm(stateJsonPath, { recursive: true, force: true })
+        await writeFile(stateJsonPath, diskStateWrittenByBgSave, { mode: 0o600 })
+        const reconcileRoot = join(root, 'files-r5-002')
+        let reconcileResult: { sourceRef: string; itemUid: string; status: 1; localState: 'synced' } | null = null
+        const reconcileOwner = new FileTransfers(reconcileRoot, {
+          ...makePorts(),
+          upload: async (_path, file) => ({ ...file, fileAssetUid: 'asset-reconcile-1' }),
+          send: async () => ({ kind: 'owner_outcome_unknown' as const }),
+          reconcile: async () => reconcileResult,
+        }, 100 * 1024 * 1024)
+        try {
+          const recSeed = await reconcileOwner.stageBytes(Buffer.from('rec-seed').toString('base64'), {
+            fileName: 'rec.txt',
+            mimeType: 'text/plain',
+          })
+          const uncertainTask = await reconcileOwner.enqueue({
+            sourceRef: 'self:1',
+            fileRefs: [recSeed.fileRef],
+            content: { title: '', textContent: 'uncertain msg', displayKind: 0 },
+            recordUid: '55555555-5555-4555-8555-555555555555',
+            relationUid: '66666666-6666-4666-8666-666666666666',
+          })
+          await reconcileOwner.settled()
+          expect((await reconcileOwner.tasks()).find(t => t.taskRef === uncertainTask.taskRef)?.state).toBe('uncertain')
+
+          const recInternals = reconcileOwner as unknown as {
+            writes: Promise<void>
+            state(uid: number): Promise<unknown>
+            save(uid: number, state: unknown): Promise<void>
+          }
+          const recState = await recInternals.state(77)
+          const recStatePath = join(reconcileRoot, '77', 'state.json')
+          reconcileResult = { sourceRef: 'self:1', itemUid: '55555555-5555-4555-8555-555555555555', status: 1, localState: 'synced' }
+          let releaseRecGate!: () => void
+          const recGate = new Promise<void>(resolve => { releaseRecGate = resolve })
+          recInternals.writes = recInternals.writes.then(() => recGate)
+          const bgRecSave = recInternals.save(77, recState)
+          let recDiskSnapshot = ''
+          recInternals.writes = recInternals.writes.then(async () => {
+            recDiskSnapshot = await readFile(recStatePath, 'utf8')
+            await unlink(recStatePath)
+            await mkdir(join(recStatePath, 'blocker'), { recursive: true })
+          })
+          const failingReconcile = reconcileOwner.reconcile(uncertainTask.taskRef)
+          await new Promise(resolve => setTimeout(resolve, 25))
+          releaseRecGate()
+          await bgRecSave
+          await expect(failingReconcile).rejects.toThrow()
+          expect(JSON.parse(recDiskSnapshot).tasks[0]?.state).toBe('uncertain')
+          expect((await reconcileOwner.tasks()).find(t => t.taskRef === uncertainTask.taskRef)?.state).toBe('uncertain')
+        } finally {
+          reconcileOwner.dispose()
+          await reconcileOwner.settled().catch(() => {})
+        }
       } finally {
         interleaveOwner.dispose()
         await interleaveOwner.settled().catch(() => {})
