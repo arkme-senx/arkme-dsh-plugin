@@ -71,6 +71,7 @@ beforeEach(async () => {
     if (operation === 'sources.list') return { directory: 'root', items: [source], hasMore: false }
     if (operation === 'bots.private-chat.directory') return { items: [] }
     if (operation === 'private-interaction.directory') return { items: [], version: 'test', hasMore: false }
+    if (operation === 'dingtalk.archive.summary') return { state: 'empty' }
     if (operation === 'source.directory.policy.set') {
       return await new Promise((resolve, reject) => { resolvePin = resolve; rejectPin = reject })
     }
@@ -123,16 +124,15 @@ describe('conversation pin interaction', () => {
     expect(reads[2]!.signal.aborted).toBe(true)
   })
 
-  it('keeps cached conversations visible with a retry action when refreshing fails', async () => {
+  it('keeps cached conversations visible silently without showing a top-left sync failure banner when refreshing fails', async () => {
     await act(async () => { renderer!.unmount() })
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     arkmeChatDirectory.activateAccount(undefined)
     arkmeChatDirectory.activateAccount('test:7001')
     arkmeChatDirectory.publish([source])
     const original = mocks.callArkme.getMockImplementation()!
-    let unavailable = true
     mocks.callArkme.mockImplementation(async (operation, ...args) => {
-      if (operation === 'sources.list' && unavailable) throw new Error('service unavailable')
+      if (operation === 'sources.list') throw new Error('service unavailable')
       return original(operation, ...args)
     })
     await act(async () => { renderer = create(<ArkmeNavigation embeddedProductShell />) })
@@ -141,41 +141,36 @@ describe('conversation pin interaction', () => {
     const initialRender = JSON.stringify(renderer!.toJSON())
     expect(renderer!.root.findAllByProps({ role: 'alert' })).toHaveLength(0)
     expect(renderer!.root.findAllByProps({ 'aria-label': '同步失败' })).toHaveLength(0)
-    await act(async () => { await vi.advanceTimersByTimeAsync(4000) })
-    const status = renderer!.root.findAllByType('button').find(node => node.props['aria-label'] === '同步失败')
-    expect(status).toBeDefined()
-    await act(async () => { status!.props.onClick() })
-    const retry = renderer!.root.findByProps({ role: 'menuitem' })
-    unavailable = false
-    await act(async () => { retry!.props.onClick() })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-directory-empty-retry': true })).toHaveLength(0)
+    // Even well past the old 4s debounce window, cached conversations stay completely calm without a global banner.
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000) })
     expect(row()).toBe(cachedRow)
     expect(renderer!.root.findAllByProps({ 'aria-label': '同步失败' })).toHaveLength(0)
     expect(renderer!.root.findAllByProps({ role: 'alert' })).toHaveLength(0)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-directory-empty-retry': true })).toHaveLength(0)
     expect(JSON.stringify(renderer!.toJSON())).not.toContain('service unavailable')
     expect(initialRender).not.toContain('service unavailable')
-    expect(mocks.callArkme).toHaveBeenCalledWith('sources.list', expect.objectContaining({ refresh: true }))
+    expect(mocks.callArkme).toHaveBeenCalledWith('sources.list', expect.objectContaining({ directory: 'root', localFirst: true }))
   })
 
-  it('shows a group interaction failure above the list and retries that item', async () => {
+  it('does not surface a top-left sync failure banner when auxiliary group interactions or local preferences fail', async () => {
     await act(async () => { renderer!.unmount() })
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     const original = mocks.callArkme.getMockImplementation()!
-    let failed = true
     mocks.callArkme.mockImplementation(async (operation, ...args) => {
-      if (operation === 'private-interaction.directory' && failed) throw new Error('offline')
+      if (operation === 'private-interaction.directory' || operation === 'directory.preferences.read') {
+        throw new Error('offline')
+      }
       return original(operation, ...args)
     })
     await act(async () => { renderer = create(<ArkmeNavigation embeddedProductShell />) })
-    await act(async () => { await vi.advanceTimersByTimeAsync(4000) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000) })
     const list = renderer!.root.findByProps({ role: 'tree', 'aria-label': 'Arkme 会话' })
     expect(list.findAllByType('button').some(button => button.props.children === '群互动同步暂未完成，点击重试')).toBe(false)
-    const status = renderer!.root.findByProps({ 'aria-label': '同步失败', 'aria-haspopup': 'menu' })
-    await act(async () => { status.props.onClick() })
-    const retry = renderer!.root.findByProps({ role: 'menuitem' })
-    expect(retry.findAllByType('span').some(span => span.props.children === '群互动')).toBe(true)
-    failed = false
-    await act(async () => { retry.props.onClick() })
     expect(renderer!.root.findAllByProps({ 'aria-label': '同步失败' })).toHaveLength(0)
+    expect(renderer!.root.findAllByProps({ role: 'alert' })).toHaveLength(0)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-directory-empty-retry': true })).toHaveLength(0)
+    expect(JSON.stringify(renderer!.toJSON())).not.toContain('同步失败')
   })
 
   it('does not show Codex for a logged-in new user and shows it after confirmed enrollment',async()=>{
@@ -660,42 +655,58 @@ it('restores cached Bots on the first mount instead of clearing them in the acco
   expect(renderer!.root.findAllByProps({ role: 'treeitem' }).some(node => node.props['aria-label'] === 'Cached Bot')).toBe(true)
 })
 
-it('keeps background failures out of cached chat and personal-record rows, and exposes a cold retry', async () => {
+it('keeps background failures out of cached chat and personal-record rows, and shows a calm empty-state retry only on core cold failure', async () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
-  const failed = { revision: 101, phase: 'failed' as const, cachedAtMillis: 1, bots: [], visibility: [], error: 'offline' }
-  await act(async () => { arkmeChatDirectory.applyHostPage({ directory: 'root', items: [source], hasMore: true, projection: failed }) })
+  const coreFailed = { revision: 101, phase: 'failed' as const, failureScope: 'core' as const, cachedAtMillis: 1, bots: [], visibility: [], error: 'offline' }
+  const secondaryFailed = { revision: 102, phase: 'failed' as const, failureScope: 'secondary' as const, degradedStages: ['source-visibility' as const], cachedAtMillis: 1, bots: [], visibility: [], error: 'visibility timeout' }
+  await act(async () => { arkmeChatDirectory.applyHostPage({ directory: 'root', items: [source], hasMore: true, projection: coreFailed }) })
   expect(row()).toBeDefined()
   expect(renderer!.root.findAllByProps({ role: 'alert' })).toHaveLength(0)
-  const complete = { ...failed, revision: 102, phase: 'complete' as const }
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(3999)
-    arkmeChatDirectory.applyHostPage({ directory: 'root', items: [source], hasMore: false, projection: complete })
-  })
-  await act(async () => { await vi.advanceTimersByTimeAsync(1) })
   expect(renderer!.root.findAllByProps({ 'aria-label': '同步失败' })).toHaveLength(0)
+  expect(renderer!.root.findAllByProps({ 'data-arkme-directory-empty-retry': true })).toHaveLength(0)
+  await act(async () => { await vi.advanceTimersByTimeAsync(10_000) })
+  expect(renderer!.root.findAllByProps({ 'aria-label': '同步失败' })).toHaveLength(0)
+  expect(renderer!.root.findAllByProps({ 'data-arkme-directory-empty-retry': true })).toHaveLength(0)
+
+  // Secondary failure even on an empty directory MUST NOT show an empty-state retry.
   await act(async () => {
     arkmeChatDirectory.clear()
-    arkmeChatDirectory.applyHostPage({ directory: 'root', items: [], hasMore: true, projection: failed })
+    arkmeChatDirectory.applyHostPage({ directory: 'root', items: [], hasMore: false, projection: secondaryFailed })
   })
-  expect(renderer!.root.findByProps({ 'aria-label': '同步失败', 'aria-haspopup': 'menu' })).toBeDefined()
+  expect(renderer!.root.findAllByProps({ 'data-arkme-directory-empty-retry': true })).toHaveLength(0)
+
+  // Core failure with truly empty directory renders the calm empty-state retry immediately.
+  await act(async () => {
+    arkmeChatDirectory.applyHostPage({ directory: 'root', items: [], hasMore: true, projection: { ...coreFailed, revision: 103 } })
+  })
+  expect(renderer!.root.findByProps({ 'data-arkme-directory-empty-retry': true })).toBeDefined()
+  expect(JSON.stringify(renderer!.toJSON())).toContain('暂时无法加载会话列表')
+  expect(renderer!.root.findAllByProps({ 'aria-label': '同步失败' })).toHaveLength(0)
+
+  // Once a cached personal record (sendToSelfSource) makes the directory usable, even a core failure stays silent.
   await act(async () => { renderer!.update(<ArkmeNavigation embeddedProductShell sendToSelfSource={{ ...source, kind: 'send_to_self', latestPreview: 'cached personal record' }} />) })
-  await act(async () => { await vi.advanceTimersByTimeAsync(4000) })
+  await act(async () => { await vi.advanceTimersByTimeAsync(10_000) })
   expect(JSON.stringify(renderer!.toJSON())).toContain('cached personal record')
   expect(renderer!.root.findAllByProps({ role: 'alert' })).toHaveLength(0)
-  expect(renderer!.root.findAllByType('button').some(node => node.props['aria-label'] === '同步失败')).toBe(true)
-  await act(async () => { arkmeChatDirectory.applyHostPage({ directory: 'root', items: [], hasMore: false, projection: complete }) })
   expect(renderer!.root.findAllByProps({ 'aria-label': '同步失败' })).toHaveLength(0)
+  expect(renderer!.root.findAllByProps({ 'data-arkme-directory-empty-retry': true })).toHaveLength(0)
+
+  // Back to truly empty directory + core failure: clicking the calm retry button recovers and removes the prompt.
+  const complete = { ...coreFailed, revision: 105, phase: 'complete' as const, failureScope: undefined }
   await act(async () => {
     renderer!.update(<ArkmeNavigation embeddedProductShell />)
-    arkmeChatDirectory.applyHostPage({ directory: 'root', items: [], hasMore: true, projection: { ...failed, revision: 103 } })
+    arkmeChatDirectory.applyHostPage({ directory: 'root', items: [], hasMore: true, projection: { ...coreFailed, revision: 104 } })
   })
   const fallback = mocks.callArkme.getMockImplementation()!
   mocks.callArkme.mockImplementation(async (op, params) => op === 'sources.list' && params.refresh
-    ? { directory: 'root', items: [source], hasMore: false, projection: { ...complete, revision: 104 } }
+    ? { directory: 'root', items: [source], hasMore: false, projection: complete }
     : fallback(op, params))
-  await act(async () => { renderer!.root.findByProps({ 'aria-label': '同步失败', 'aria-haspopup': 'menu' }).props.onClick() })
-  await act(async () => { renderer!.root.findByProps({ role: 'menuitem' }).props.onClick() })
+  const retryContainer = renderer!.root.findByProps({ 'data-arkme-directory-empty-retry': true })
+  const retryButton = retryContainer.findByType('button')
+  await act(async () => { retryButton.props.onClick() })
   expect(row()).toBeDefined()
+  expect(renderer!.root.findAllByProps({ 'data-arkme-directory-empty-retry': true })).toHaveLength(0)
+  expect(renderer!.root.findAllByProps({ 'aria-label': '同步失败' })).toHaveLength(0)
   expect(renderer!.root.findAllByProps({ role: 'alert' })).toHaveLength(0)
 })
 

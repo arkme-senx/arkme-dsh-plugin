@@ -1,11 +1,12 @@
 // PARITY_SPEC: docs/feature-parity/group-unread-mention.md (跨端对齐必读：群聊未读提及优先级与旧接口兼容)
+// PARITY_SPEC: docs/feature-parity/desktop-directory-sync-resilience.md (跨端对齐必读：桌面端目录同步恢复与负面反馈剥离边界)
 import { groupInteractionTrace, groupInteractionTraceKey, groupInteractionTraceEnabled } from '../group-interaction-diagnostics.js'
 import { ConversationActionFeedbackContext, useConversationActionFeedback } from './use-conversation-action-feedback.js'
 import { TeamEntryRemovalContext, teamRemovalActions, teamRemovalEvidence, teamRemovalKey } from './TeamEntryRemovalFeedback.js'
 import { type TeamEntryTarget } from './team-directory-preferences.js'
 import { openTeamEntryMessages } from './team-entry-navigation.js'
-import { teamDirectoryPreferences, useTeamDirectoryPreferenceError } from './team-directory-preferences.js'
-import { localDirectoryPreferences, useDirectoryPreferenceError } from './local-directory-preferences.js'
+import { teamDirectoryPreferences } from './team-directory-preferences.js'
+import { resolveDirectorySyncPresentation } from './directory-sync-presentation.js'
 import { ArkmeMessageSyncBanner } from './ArkmeMessageSyncBanner.js'
 import { ArkmeDraftPreviewText, useSelfConversationDraftPreview, useConversationDraftPresentation } from './ArkmeConversationDraftPreview.js'
 import { arkmeComposerDraftStore } from './composer-draft-store.js'
@@ -949,37 +950,6 @@ export function ArkmeTopicCreateFooter({ onCreate }: { onCreate: () => void }) {
   </div>
 }
 
-type DirectorySyncFailure = { id: string; name: string; retry: () => void; retrying?: boolean }
-
-function ArkmeDirectorySyncStatus({ failures, immediate }: { failures: DirectorySyncFailure[]; immediate: boolean }) {
-  const [visible, setVisible] = useState(false)
-  const [open, setOpen] = useState(false)
-  useEffect(() => {
-    // Short failures can be resolved by the directory owner's existing retry.
-    const timer = setTimeout(() => setVisible(true), 4000)
-    return () => clearTimeout(timer)
-  }, [])
-  if (!visible && !immediate) return null
-  const label = tr('同步失败')
-  return <div data-arkme-directory-sync-row>
-    <ArkmeActionMenu label={label} open={open} onClose={() => setOpen(false)} align="start" autoFocus
-      anchor={<button data-arkme-feedback="neutral" type="button" aria-label={label}
-        aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(value => !value)}>
-        {label}<span aria-hidden>{tr('查看详情')} ›</span>
-      </button>}
-      actions={[
-        { type: 'label', id: 'sync-status', text: label },
-        ...failures.map(({ id, name, retry, retrying }) => ({
-          id, label: <span className="arkme-directory-sync-item"><span>{name}</span>{' '}
-            <span>{retrying ? tr('重试中') : tr('重试')}</span>
-          </span>,
-          disabled: retrying === true,
-          onSelect: () => { setOpen(false); retry() },
-        })),
-      ]} />
-  </div>
-}
-
 const arkmeSourceSortOptions: ReadonlyArray<{ value: ArkmeSourceSort, label: string }> = [
   { value: 'latest', get label() { return tr("最新") } },
   { value: 'most', get label() { return tr("最多") } },
@@ -1216,8 +1186,6 @@ export function ArkmeNavigation({
     active && directory === 'root',
   )
   const teamDirectory = useSyncExternalStore(subscribeTeamDirectory, () => readTeamDirectory(currentAccountKey ?? ''), () => readTeamDirectory(currentAccountKey ?? ''))
-  const cloudPreferenceError = useTeamDirectoryPreferenceError(currentAccountKey ?? '')
-  const localPreferenceError = useDirectoryPreferenceError(currentAccountKey ?? '')
   const teamPreferences = useTeamDirectoryPreferences(currentAccountKey ?? '')
   const officialMembership = useSyncExternalStore(subscribeOfficialTeamMembership, () => readOfficialTeamMembership(currentAccountKey ?? ''), () => readOfficialTeamMembership(currentAccountKey ?? ''))
   const notificationPinned = useNotificationDirectoryPin(currentAccountKey ?? '')
@@ -2388,43 +2356,22 @@ export function ArkmeNavigation({
     arko: Math.max(arkoLatestAtMillis ?? 0, arkoDraft.activityAtMillis),
     self: Math.max(effectiveSelfSource?.activeAtMillis ?? 0, selfDraft?.activityAtMillis ?? 0),
   }
-  const rootSyncFailed = active && authenticated && !lockedDirectory && directory === 'root'
-    && currentAccountKey !== undefined && directoryAccountKey === currentAccountKey
-    && (rootDirectoryState === 'error' || chatDirectory.projection?.phase === 'failed')
   const hasUsableDirectory = rootDirectoryRows.length > 0 || effectiveSelfSource !== undefined || !!arkoLatestPreview
     || showHarnessEntry && (builtinActivity.harness > 0 || codexEntryVisible && codexActivityAtMillis(codexActivity) > 0)
   const retryRootSync = () => {
     if (!arkmeChatDirectory.getSnapshot().isRefreshing) void arkmeChatDirectory.refreshRoot({ force: true }).catch(() => undefined)
   }
-  const syncFailures: DirectorySyncFailure[] = []
-  if (active && authenticated && !lockedDirectory && currentAccountKey) {
-    if (directory === 'root') {
-      if (rootSyncFailed) syncFailures.push({
-        id: 'conversations', name: tr('会话列表'), retry: retryRootSync, retrying: chatDirectory.isRefreshing,
-      })
-      if (teamDirectory.error || teamDirectory.foldersError) syncFailures.push({
-        id: 'team-directory',
-        name: teamDirectory.foldersError
-          ? teamDirectory.error ? tr('团队会话和文件夹') : tr('团队文件夹')
-          : tr('团队会话'),
-        retrying: teamDirectory.loading,
-        retry: () => { void refreshTeamDirectory(currentAccountKey) },
-      })
-      if (cloudPreferenceError && (teamDirectory.items.length > 0 || Object.keys(teamPreferences).length > 0)) syncFailures.push({
-        id: 'team-preferences', name: tr('团队入口设置'), retry: () => {
-          teamDirectoryPreferences.acknowledgeNotice(currentAccountKey)
-          void teamDirectoryPreferences.hydrate(currentAccountKey, true).catch(() => {})
-        },
-      })
-      if (privateInteractionDirectory.error) syncFailures.push({
-        id: 'group-interactions', name: tr('群互动'), retry: privateInteractionDirectory.retry,
-      })
-    }
-    if (localPreferenceError) syncFailures.push({
-      id: 'local-preferences', name: tr('本机会话设置'),
-      retry: () => { void localDirectoryPreferences.hydrate(currentAccountKey, true).catch(() => {}) },
-    })
-  }
+  const directorySyncPresentation = resolveDirectorySyncPresentation({
+    active,
+    authenticated,
+    lockedDirectory,
+    directory,
+    accountScopeMatches: currentAccountKey !== undefined && directoryAccountKey === currentAccountKey,
+    hasUsableDirectory,
+    rootDirectoryState,
+    projection: chatDirectory.projection,
+    isRefreshing: chatDirectory.isRefreshing,
+  })
   const builtinDirectoryEntries: readonly BuiltinConversation[] = embeddedProductShell
     ? ['self']
     : (['harness', 'arko', 'self'] as const).filter(entry => entry !== 'harness' || showHarnessEntry)
@@ -2520,8 +2467,6 @@ export function ArkmeNavigation({
       {lockedDirectory && <button data-arkme-feedback="neutral" type="button" style={styles.createTaskButton} aria-label={tr("添加联系人、群聊或 Bot")} onClick={showLogin}><Plus size={19} /></button>}
       {onCreateTask !== undefined && <button data-arkme-feedback="neutral" type="button" style={styles.createTaskButton} aria-label={tr("新任务")} onClick={onCreateTask}><Plus size={19} /></button>}
     </div>}
-    {syncFailures.length > 0 && <ArkmeDirectorySyncStatus key={currentAccountKey}
-      failures={syncFailures} immediate={rootSyncFailed && !hasUsableDirectory} />}
     {lockedDirectory ? <>
       <ArkmeOverlayScrollArea style={{ ...styles.list, ...styles.conversationList }} role="tree" aria-label={tr("Arkme 会话")}>
         {showHarnessEntry && <DeepSeekHarnessRow
@@ -2600,6 +2545,13 @@ export function ArkmeNavigation({
         })}
         <ArkmeConversationRemovalStyles />
         <ArkmeDirectoryWindow revealKey={unreadJumpTarget?.key} activeKey={activeConversationKey}>{ordinaryDirectoryRows}</ArkmeDirectoryWindow>
+        {directorySyncPresentation.kind === 'empty-retry' && <div data-arkme-directory-empty-retry>
+          <div style={styles.status}>{tr('暂时无法加载会话列表')}</div>
+          <button data-arkme-feedback="neutral" type="button" style={styles.rootDirectoryRetry}
+            disabled={directorySyncPresentation.retrying} onClick={retryRootSync}>
+            {directorySyncPresentation.retrying ? tr('重试中') : tr('重试')}
+          </button>
+        </div>}
         {teamDirectory.hasMore && currentAccountKey && <button type="button" disabled={teamDirectory.loading} style={styles.rootDirectoryRetry} onClick={() => { void refreshTeamDirectory(currentAccountKey, true) }}>{tr("加载更多团队对话")}</button>}
       </>}
 
