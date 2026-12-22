@@ -184,10 +184,17 @@ function buildRawOriginCatalog(facts: readonly RecordingOwnerFact[]): RawAudioRe
       if (entry.origin.origin_kind === 'manual_import'
         && fact.origin.upload_channel
         && entry.origin.upload_channel !== fact.origin.upload_channel) {
-        // Match backend recordingorigin/catalog.go:59-68: mixing channels under one source_tag
+        // Match backend recordingorigin/catalog.go:67-73: mixing channels under one source_tag
         // normalizes upload_channel to "unknown" and clears platform.
         entry.origin.upload_channel = 'unknown'
         delete entry.origin.platform
+      } else if (entry.origin.origin_kind === 'pendant'
+        && fact.origin.upload_channel
+        && entry.origin.upload_channel !== fact.origin.upload_channel) {
+        // Match backend recordingorigin/catalog.go:79-85: when the same pendant uploads sessions
+        // via different carriers (e.g. case_wifi and mobile_ble) on the same day, normalize the
+        // day-level bucket channel so device identity never pins one clip's transport channel.
+        entry.origin.upload_channel = 'unknown'
       }
     }
     entry.count++

@@ -165,16 +165,22 @@ export function mergeRecordingOriginSummaries(
       const displayName = item.hasCustomAlias === true && existing.hasCustomAlias !== true
         ? item.displayName
         : existing.displayName
-      byKey.set(item.originKey, {
+      const mixedChannel = existing.uploadChannel !== item.uploadChannel
+      const merged: ArkmeRecordingOriginSummary = {
         ...existing,
         displayName,
+        uploadChannel: mixedChannel ? 'unknown' : existing.uploadChannel,
         ...(hasCustomAlias ? { hasCustomAlias: true } : {}),
         ...(shortSuffix ? { shortSuffix } : {}),
         ...(files.size > 0 ? { fileNames: [...files].sort().slice(0, MAX_RECORDING_ORIGIN_FILES) } : {}),
         ...(Math.max(existing.sessionCount ?? 0, item.sessionCount ?? 0) > 0
           ? { sessionCount: Math.max(existing.sessionCount ?? 0, item.sessionCount ?? 0) }
           : {}),
-      })
+      }
+      if (mixedChannel && merged.originKind === 'manual_import') {
+        delete merged.platform
+      }
+      byKey.set(item.originKey, merged)
     }
   }
   ingest(left)
