@@ -1,11 +1,12 @@
-# 跨端功能契约与避坑索引 v89
+# 跨端功能契约与避坑索引 v90
 
-> 最新编辑时间：2026-12-22 06:18 (UTC-08:00)
+> 最新编辑时间：2026-12-23 00:10 (UTC+08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| **桌面端历史消息与快记发送时刻头像快照恢复与防写入污染（`arkme-avatar-snapshot-v1.`）** | 🧪 本地单测与 `tsc` 通过，评审发布中（`feat/c20261222-historical-sender-avatar`） | v1 | [historical-sender-avatar.md](./historical-sender-avatar.md) | `src/record-sender-snapshot.ts`, `src/client/{self-role-presentation,avatar-image-store,avatar-image-runtime}.ts`, `src/client/ArkmeNoteDetails.tsx`, `src/services/{profile-service,media-service,chat-service}.ts` | 2026-12-23 00:10 |
 | **侧边栏「微信导入」历史对话入口、二级会话目录、只读时间线与不透明媒体代理（零后端改动）** | 🚀 395 项单测 + Chromium 亮/暗视觉 E2E + 3 轮跨模型评审 APPROVE（`feat/c20261222-wechat-import-sidebar` → `dev` → `master`） | v1 | [wechat-import-sidebar-entry.md](./wechat-import-sidebar-entry.md) | `src/wechat-import-contract.ts`, `src/services/{wechat-service,media-service}.ts`, `src/client/{wechat-import-store,wechat-import-text}.ts`, `src/client/{ArkmeWechatImportDirectory,ArkmeWechatImportSurface}.tsx` | 2026-12-22 05:19 |
 | **桌面端会话列表与本机设置同步根因修复与非阻塞全局负面提示剥离** | 🚀 618/618 专项与扩展回归 + `typecheck`/`build`/`.tgz` 全绿 + R1 评审收敛 + 真实 `prod:11` 504 故障注入与 Chromium 可视化 E2E 全通（`codex/c20261222-sync-failure-cleanup` → `dev` → `master`） | v1 | [desktop-directory-sync-resilience.md](./desktop-directory-sync-resilience.md) | `src/sdk/browser-request-admission.ts`, `src/client/local-directory-preferences.ts`, `src/services/conversation-directory-service.ts`, `src/client/directory-sync-presentation.ts`, `src/client/ArkmeVirtualWorkspace.tsx` | 2026-12-22 20:50 |
 | **桌面端私聊「共同群聊」首屏提速、后台头像解耦与点击秒切群聊** | 🚀 2 轮跨模型评审收敛 + `prod:11` 与真实 Chromium 浏览器 E2E 全通（`codex/c20261222-common-groups-perf` → `dev` → `master`） | v2 | [desktop-common-groups-perf.md](./desktop-common-groups-perf.md) | `src/services/common-group-service.ts`, `src/common-group-database.ts`, `src/client/ArkmeCommonGroupsPanel.tsx`, `src/services/conversation-directory-service.ts`, `src/services/group-service.ts` | 2026-12-22 20:38 |
