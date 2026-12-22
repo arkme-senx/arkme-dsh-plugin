@@ -35,7 +35,8 @@ describe('Arkme conversation directory load state', () => {
     expect(workspaceSource).not.toContain('ArkmeDirectoryRefreshIcon')
     expect(workspaceSource).not.toContain("rootDirectorySkeleton")
     expect(workspaceSource).not.toContain("正在加载会话")
-    expect(workspaceSource).toContain("resolveDirectorySyncPresentation({")
+    expect(workspaceSource).toContain('resolveDirectorySyncPresentation(')
+    expect(workspaceSource).toContain("directorySyncPresentation.kind === 'empty-retry'")
   })
 
   it('opens the existing global-search dialog for controller tag targets', () => {
