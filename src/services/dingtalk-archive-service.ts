@@ -250,6 +250,13 @@ export class DingTalkArchiveService {
           const scope = stringValue(item.scope)
           const cid = stringValue(item.cid)
           if (!HEX_SHA256.test(scope) || !HEX_SHA256.test(cid)) return undefined
+          const lastSender = stringValue(item.last_sender).trim()
+          const lastSenderKey = stringValue(item.last_sender_key).trim()
+          const lastText = stringValue(item.last_text)
+          const lastTyp = stringValue(item.last_typ).trim()
+          const lastDisplay = item.last_display === 'placeholder' || item.last_display === 'media' || item.last_display === 'text'
+            ? item.last_display
+            : undefined
           return {
             scope,
             cid,
@@ -257,14 +264,30 @@ export class DingTalkArchiveService {
             chat: stringValue(item.chat),
             count: intValue(item.count),
             lastAt: intValue(item.last_at),
+            ...(lastSender !== '' ? { lastSender } : {}),
+            ...(lastSenderKey !== '' && HEX_SHA256.test(lastSenderKey) ? { lastSenderKey } : {}),
+            ...(lastText !== '' ? { lastText } : {}),
+            ...(lastTyp !== '' ? { lastTyp } : {}),
+            ...(lastDisplay !== undefined ? { lastDisplay } : {}),
           } satisfies ArkmeDingTalkArchiveChat
         })
         .filter((item): item is ArkmeDingTalkArchiveChat => item !== undefined)
+      const selfSenderByScope: Record<string, string> = {}
+      const rawSelfMap = objectValue(raw.self_sender_by_scope)
+      for (const [scopeKey, senderKey] of Object.entries(rawSelfMap)) {
+        if (HEX_SHA256.test(scopeKey) && typeof senderKey === 'string' && HEX_SHA256.test(senderKey)) {
+          selfSenderByScope[scopeKey] = senderKey
+        }
+      }
       const nextCursor = stringValue(raw.cursor).trim()
       if (nextCursor !== '' && nextCursor === cursor) {
         throw new ArkmePluginError('dingtalk-archive-cursor-invalid', '结果分页异常，请刷新重试', true, 502)
       }
-      return { items, ...(nextCursor !== '' ? { cursor: nextCursor } : {}) }
+      return {
+        items,
+        ...(nextCursor !== '' ? { cursor: nextCursor } : {}),
+        ...(Object.keys(selfSenderByScope).length > 0 ? { selfSenderByScope } : {}),
+      }
     } catch (error) {
       throw this.sanitizeError(error)
     }

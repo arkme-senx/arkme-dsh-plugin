@@ -70,8 +70,24 @@ describe('DingTalkArchiveService', () => {
         can_read_progressive: true,
       })
       .mockResolvedValueOnce({
-        items: [{ scope: HEX_SCOPE, cid: HEX_CID, kind: 'group', chat: '研发群', count: 12, last_at: 1766300000000 }],
+        items: [{
+          scope: HEX_SCOPE,
+          cid: HEX_CID,
+          kind: 'group',
+          chat: '研发群',
+          count: 12,
+          last_at: 1766300000000,
+          last_sender: '张三',
+          last_sender_key: HEX_MID,
+          last_text: '请查收最新排期',
+          last_typ: 'text',
+          last_display: 'text',
+        }],
         cursor: 'c1',
+        self_sender_by_scope: {
+          [HEX_SCOPE]: HEX_SHA,
+          'not-a-hex-scope': HEX_MID,
+        },
       })
       .mockResolvedValueOnce({
         items: [{
@@ -101,6 +117,14 @@ describe('DingTalkArchiveService', () => {
     const chats = await service.chats({ kind: 'group', q: '研发' })
     expect(post.mock.calls[1]![1]).toEqual({ owner_id: 11, include_uploading: true, kind: 'group', q: '研发' })
     expect(chats.items).toHaveLength(1)
+    expect(chats.items[0]).toMatchObject({
+      lastSender: '张三',
+      lastSenderKey: HEX_MID,
+      lastText: '请查收最新排期',
+      lastTyp: 'text',
+      lastDisplay: 'text',
+    })
+    expect(chats.selfSenderByScope).toEqual({ [HEX_SCOPE]: HEX_SHA })
     expect(chats.cursor).toBe('c1')
 
     const msgs = await service.messages({ scope: HEX_SCOPE, cid: HEX_CID })

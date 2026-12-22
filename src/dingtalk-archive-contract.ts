@@ -50,6 +50,11 @@ export interface ArkmeDingTalkArchiveChat {
   chat: string
   count: number
   lastAt: number
+  lastSender?: string
+  lastSenderKey?: string
+  lastText?: string
+  lastTyp?: string
+  lastDisplay?: 'text' | 'placeholder' | 'media'
 }
 
 export interface ArkmeDingTalkArchiveAttachment {
@@ -85,6 +90,7 @@ export interface ArkmeDingTalkArchiveMessage {
 export interface ArkmeDingTalkArchivePage<T> {
   items: T[]
   cursor?: string
+  selfSenderByScope?: Record<string, string>
 }
 
 export interface ArkmeDingTalkArchiveChatsParams {

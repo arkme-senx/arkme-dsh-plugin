@@ -22,13 +22,15 @@ import {
   registerDingTalkArchivePollConsumer,
 } from '../src/client/dingtalk-archive-store.js'
 import { ArkmeDingTalkArchiveSidebarEntry } from '../src/client/ArkmeDingTalkArchiveSidebarEntry.js'
-import { ArkmeDingTalkArchiveSurface } from '../src/client/ArkmeDingTalkArchiveSurface.js'
+import { ArkmeDingTalkArchiveSurface, inferDirectSelfSenderKey } from '../src/client/ArkmeDingTalkArchiveSurface.js'
 
 const HEX_SCOPE = 'a'.repeat(64)
 const HEX_CID_1 = 'b'.repeat(64)
 const HEX_CID_2 = 'c'.repeat(64)
 const HEX_MID_1 = 'd'.repeat(64)
 const HEX_MID_2 = 'e'.repeat(64)
+const HEX_SELF_KEY = 'f'.repeat(64)
+const HEX_PEER_KEY = '1'.repeat(64)
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -76,7 +78,12 @@ function makeSummary(overrides: Partial<ArkmeDingTalkArchiveSummary> = {}): Arkm
   }
 }
 
-function makeChat(cid: string, name: string, count = 5): ArkmeDingTalkArchiveChat {
+function makeChat(
+  cid: string,
+  name: string,
+  count = 5,
+  overrides: Partial<ArkmeDingTalkArchiveChat> = {},
+): ArkmeDingTalkArchiveChat {
   return {
     scope: HEX_SCOPE,
     cid,
@@ -84,6 +91,11 @@ function makeChat(cid: string, name: string, count = 5): ArkmeDingTalkArchiveCha
     chat: name,
     count,
     lastAt: 1_766_300_000_000,
+    lastSender: '张三',
+    lastText: '最新一条讨论',
+    lastTyp: 'text',
+    lastDisplay: 'text',
+    ...overrides,
   }
 }
 
@@ -382,7 +394,7 @@ describe('ArkmeDingTalkArchiveSurface', () => {
     vi.unstubAllGlobals()
   })
 
-  it('defers fetch until active, clears stale items on fresh query, retries failedCursor vs stale_preview, deduplicates pages, and refreshes active context', async () => {
+  it('defers fetch until active, auto-selects latest chat, renders chronological left/right bubbles, handles top pagination retry & stale_preview, and refreshes active context', async () => {
     const delayedMessages = deferred<{ items: ArkmeDingTalkArchiveMessage[]; cursor?: string }>()
     let messageCallCount = 0
     let contextCallCount = 0
@@ -396,10 +408,11 @@ describe('ArkmeDingTalkArchiveSurface', () => {
           return Promise.resolve({
             items: [makeChat(HEX_CID_1, '研发群', 10)],
             cursor: 'chat-c1',
+            selfSenderByScope: { [HEX_SCOPE]: HEX_SELF_KEY },
           })
         }
         return Promise.resolve({
-          items: [makeChat(HEX_CID_1, '研发群', 10), makeChat(HEX_CID_2, '产品群', 3)],
+          items: [makeChat(HEX_CID_1, '研发群', 10), makeChat(HEX_CID_2, '产品群', 3, { kind: 'direct', lastSender: '产品群', lastText: '单聊预览' })],
           cursor: undefined,
         })
       }
@@ -407,7 +420,14 @@ describe('ArkmeDingTalkArchiveSurface', () => {
         messageCallCount += 1
         if (messageCallCount === 1) {
           return Promise.resolve({
-            items: [makeMessage(HEX_MID_1, '首批已入库消息')],
+            items: [
+              makeMessage(HEX_MID_1, '首批已入库消息（最新）', {
+                sentAt: 1_766_300_060_000,
+                sender: '我',
+                senderKey: HEX_SELF_KEY,
+                replyTo: HEX_MID_2,
+              }),
+            ],
             cursor: 'msg-c1',
           })
         }
@@ -416,9 +436,21 @@ describe('ArkmeDingTalkArchiveSurface', () => {
           return Promise.reject(new Error('临时网络超时'))
         }
         if (messageCallCount === 3) {
-          // Retry with msg-c1 -> returns overlapping HEX_MID_1 + new HEX_MID_2
+          // Retry with msg-c1 -> returns overlapping HEX_MID_1 + older HEX_MID_2
           return Promise.resolve({
-            items: [makeMessage(HEX_MID_1, '首批已入库消息'), makeMessage(HEX_MID_2, '第二页消息')],
+            items: [
+              makeMessage(HEX_MID_1, '首批已入库消息（最新）', {
+                sentAt: 1_766_300_060_000,
+                sender: '我',
+                senderKey: HEX_SELF_KEY,
+                replyTo: HEX_MID_2,
+              }),
+              makeMessage(HEX_MID_2, '更早一条对方消息', {
+                sentAt: 1_766_300_000_000,
+                sender: '张三',
+                senderKey: HEX_PEER_KEY,
+              }),
+            ],
             cursor: 'msg-c2',
           })
         }
@@ -434,7 +466,7 @@ describe('ArkmeDingTalkArchiveSurface', () => {
       }
       if (op === 'dingtalk.archive.context') {
         contextCallCount += 1
-        return Promise.resolve([makeMessage(HEX_MID_1, `上下文版本 ${contextCallCount}`)])
+        return Promise.resolve([makeMessage(HEX_MID_1, `上下文版本 ${contextCallCount}`, { senderKey: HEX_SELF_KEY })])
       }
       return Promise.reject(new Error(`Unexpected op: ${op}`))
     })
@@ -446,7 +478,7 @@ describe('ArkmeDingTalkArchiveSurface', () => {
     await flushMicrotasks()
     expect(callArkmeMock).not.toHaveBeenCalled()
 
-    // Activate surface -> loads summary, chats, and messages with includeUploading: true.
+    // Activate surface -> loads summary, chats, auto-selects chats[0], and loads its messages with includeUploading: true.
     act(() => {
       renderer.update(<ArkmeDingTalkArchiveSurface accountKey="prod:11" active={true} />)
     })
@@ -455,6 +487,7 @@ describe('ArkmeDingTalkArchiveSurface', () => {
     const root = renderer.root.findByProps({ 'data-arkme-dingtalk-archive-surface': 'true' })
     expect(root.props['data-sensitive']).toBe('true')
     expect(root.props['data-sentry-block']).toBe('true')
+    expect(textOf(root)).toContain('张三: 最新一条讨论')
     expect(callArkmeMock).toHaveBeenCalledWith(
       'dingtalk.archive.chats',
       expect.objectContaining({ includeUploading: true }),
@@ -462,21 +495,22 @@ describe('ArkmeDingTalkArchiveSurface', () => {
     )
     expect(callArkmeMock).toHaveBeenCalledWith(
       'dingtalk.archive.messages',
-      expect.objectContaining({ includeUploading: true }),
+      expect.objectContaining({ includeUploading: true, scope: HEX_SCOPE, cid: HEX_CID_1 }),
       expect.any(AbortSignal),
     )
 
     // Load more chats -> deduplicates overlapping HEX_CID_1.
     await act(async () => {
-      findButtonByText(renderer, '加载更多会话').props.onClick()
+      findButtonByText(renderer, '加载更多对话').props.onClick()
     })
     await flushMicrotasks()
-    expect(renderer.root.findAllByType('button').filter(btn => textOf(btn).includes('研发群'))).toHaveLength(1)
-    expect(renderer.root.findAllByType('button').filter(btn => textOf(btn).includes('产品群'))).toHaveLength(1)
+    expect(renderer.root.findAllByProps({ 'data-arkme-dingtalk-chat-row': `${HEX_SCOPE}:${HEX_CID_1}` })).toHaveLength(1)
+    expect(renderer.root.findAllByProps({ 'data-arkme-dingtalk-chat-row': `${HEX_SCOPE}:${HEX_CID_2}` })).toHaveLength(1)
 
-    // Load more messages -> transient failure -> retry passes msg-c1 -> deduplicates HEX_MID_1.
+    // Load older messages from top -> transient failure -> retry passes msg-c1 -> deduplicates HEX_MID_1
+    // and renders oldest (HEX_MID_2, other) ABOVE newest (HEX_MID_1, self).
     await act(async () => {
-      findButtonByText(renderer, '加载更多').props.onClick()
+      findButtonByText(renderer, '加载更早消息').props.onClick()
     })
     await flushMicrotasks()
     await act(async () => {
@@ -488,28 +522,32 @@ describe('ArkmeDingTalkArchiveSurface', () => {
       expect.objectContaining({ cursor: 'msg-c1' }),
       expect.any(AbortSignal),
     )
-    expect(renderer.root.findAllByProps({ 'data-arkme-dingtalk-message': HEX_MID_1 })).toHaveLength(1)
-    expect(renderer.root.findAllByProps({ 'data-arkme-dingtalk-message': HEX_MID_2 })).toHaveLength(1)
+    const bubbles = renderer.root.findAll(node => typeof node.props?.['data-arkme-dingtalk-bubble-side'] === 'string')
+    expect(bubbles.map(b => b.props['data-arkme-dingtalk-message'])).toEqual([HEX_MID_2, HEX_MID_1])
+    expect(bubbles.map(b => b.props['data-arkme-dingtalk-bubble-side'])).toEqual(['other', 'self'])
 
     // Next page hits stale_preview -> clicking 从头刷新 clears stale items immediately and sends no cursor.
     await act(async () => {
-      findButtonByText(renderer, '加载更多').props.onClick()
+      findButtonByText(renderer, '加载更早消息').props.onClick()
     })
     await flushMicrotasks()
     await act(async () => {
       findButtonByText(renderer, '从头刷新').props.onClick()
     })
-    expect(renderer.root.findAllByType('article')).toHaveLength(0)
+    expect(renderer.root.findAll(node => typeof node.props?.['data-arkme-dingtalk-bubble-side'] === 'string')).toHaveLength(0)
     const freshCallArgs = callArkmeMock.mock.calls.at(-1)!
     expect(freshCallArgs[0]).toBe('dingtalk.archive.messages')
     expect(freshCallArgs[1]).not.toHaveProperty('cursor')
 
-    delayedMessages.resolve({ items: [makeMessage(HEX_MID_1, '最新消息')], cursor: undefined })
+    delayedMessages.resolve({
+      items: [makeMessage(HEX_MID_1, '最新消息', { senderKey: HEX_SELF_KEY, replyTo: HEX_MID_2 })],
+      cursor: undefined,
+    })
     await flushMicrotasks()
 
-    // Jump into context view -> clicking 刷新 refreshes context instead of dropping back to list.
+    // Jump into context view via 查看引用 -> clicking 刷新 refreshes context instead of dropping back to list.
     await act(async () => {
-      findButtonByText(renderer, '查看上下文').props.onClick()
+      findButtonByText(renderer, '查看引用').props.onClick()
     })
     await flushMicrotasks()
     expect(textOf(root)).toContain('上下文版本 1')
@@ -519,6 +557,168 @@ describe('ArkmeDingTalkArchiveSurface', () => {
     })
     await flushMicrotasks()
     expect(textOf(root)).toContain('上下文版本 2')
+
+    act(() => { renderer.unmount() })
+  })
+
+  it('infers self bubble side in direct chats only from matching scope/cid, resists group->direct stale pollution, keeps message list untouched on chat-search typing, and supports in-chat filtered context jump', async () => {
+    const directChat = makeChat(HEX_CID_2, '张三', 2, { kind: 'direct' })
+    const groupChat = makeChat(HEX_CID_1, '研发群', 2, { kind: 'group' })
+    const thirdKey = '2'.repeat(64)
+
+    // Pure function ignores messages from another cid even when names match.
+    expect(inferDirectSelfSenderKey(directChat, [
+      makeMessage(HEX_MID_1, '群消息1', { cid: HEX_CID_1, kind: 'group', chat: '研发群', sender: '张三', senderKey: HEX_PEER_KEY }),
+      makeMessage(HEX_MID_2, '群消息2', { cid: HEX_CID_1, kind: 'group', chat: '研发群', sender: '李四', senderKey: thirdKey }),
+    ])).toBeUndefined()
+    expect(inferDirectSelfSenderKey(directChat, [
+      makeMessage(HEX_MID_1, '你好', { cid: HEX_CID_2, kind: 'direct', chat: '张三', sender: '张三', senderKey: HEX_PEER_KEY }),
+      makeMessage(HEX_MID_2, '收到', { cid: HEX_CID_2, kind: 'direct', chat: '张三', sender: '测试成员甲', senderKey: HEX_SELF_KEY }),
+    ])).toBe(HEX_SELF_KEY)
+
+    let messageCalls = 0
+    callArkmeMock.mockImplementation((op: string, params: Record<string, unknown> = {}) => {
+      if (op === 'dingtalk.archive.summary') return Promise.resolve(makeSummary({ state: 'ready', activeBatches: [] }))
+      if (op === 'dingtalk.archive.chats') return Promise.resolve({ items: [groupChat, directChat], cursor: undefined })
+      if (op === 'dingtalk.archive.messages') {
+        messageCalls += 1
+        if (params.cid === HEX_CID_1) {
+          return Promise.resolve({
+            items: [
+              makeMessage(HEX_MID_1, '群里发言1', { cid: HEX_CID_1, kind: 'group', chat: '研发群', sender: '张三', senderKey: HEX_PEER_KEY }),
+              makeMessage(HEX_MID_2, '群里发言2', { cid: HEX_CID_1, kind: 'group', chat: '研发群', sender: '李四', senderKey: thirdKey }),
+            ],
+            cursor: undefined,
+          })
+        }
+        return Promise.resolve({
+          items: [
+            makeMessage(HEX_MID_2, '单聊本人消息', { cid: HEX_CID_2, kind: 'direct', chat: '张三', sender: '测试本人', senderKey: HEX_SELF_KEY, sentAt: 1_766_300_060_000 }),
+            makeMessage(HEX_MID_1, '单聊对方消息', { cid: HEX_CID_2, kind: 'direct', chat: '张三', sender: '张三', senderKey: HEX_PEER_KEY, sentAt: 1_766_300_000_000 }),
+          ],
+          cursor: undefined,
+        })
+      }
+      if (op === 'dingtalk.archive.context') {
+        return Promise.resolve([
+          makeMessage(HEX_MID_2, '单聊本人上下文', { cid: HEX_CID_2, kind: 'direct', chat: '张三', sender: '测试本人', senderKey: HEX_SELF_KEY }),
+        ])
+      }
+      return Promise.reject(new Error(`Unexpected op: ${op}`))
+    })
+
+    let renderer!: ReactTestRenderer
+    act(() => {
+      renderer = create(<ArkmeDingTalkArchiveSurface accountKey="prod:11" active={true} />)
+    })
+    await flushMicrotasks()
+    expect(messageCalls).toBe(1)
+
+    // Typing in left-column chat search box must NOT re-fetch right-column messages.
+    const leftSearchInput = renderer.root.findByProps({ 'aria-label': '搜索对话或消息' })
+    await act(async () => {
+      leftSearchInput.props.onChange({ target: { value: '张' } })
+    })
+    await flushMicrotasks()
+    expect(messageCalls).toBe(1)
+
+    // Switch from 2-speaker group (张三+李四) to direct chat (张三) -> 李四 must NOT pollute selfSenderByScope.
+    await act(async () => {
+      renderer.root.findByProps({ 'data-arkme-dingtalk-chat-row': `${HEX_SCOPE}:${HEX_CID_2}` }).props.onClick()
+    })
+    await flushMicrotasks()
+    const directBubbles = renderer.root.findAll(node => typeof node.props?.['data-arkme-dingtalk-bubble-side'] === 'string')
+    expect(directBubbles.map(b => b.props['data-arkme-dingtalk-bubble-side'])).toEqual(['other', 'self'])
+
+    // In-chat filter exposes 查看上下文 on ordinary matching bubbles without replyTo.
+    await act(async () => {
+      findButtonByText(renderer, '查找记录').props.onClick()
+    })
+    const chatSearchInput = renderer.root.findByProps({ 'aria-label': '查找本对话关键词' })
+    await act(async () => {
+      chatSearchInput.props.onChange({ target: { value: '本人' } })
+    })
+    await act(async () => {
+      const forms = renderer.root.findAllByType('form')
+      forms[1]!.props.onSubmit({ preventDefault: () => {} })
+    })
+    await flushMicrotasks()
+    const ctxButtons = renderer.root.findAllByType('button').filter(b => textOf(b).trim() === '查看上下文')
+    expect(ctxButtons.length).toBeGreaterThan(0)
+    await act(async () => {
+      ctxButtons[0]!.props.onClick()
+    })
+    await flushMicrotasks()
+    expect(textOf(renderer.root)).toContain('单聊本人上下文')
+
+    act(() => { renderer.unmount() })
+  })
+
+  it('keeps global search context intact when delayed initial chats arrive and restores scoped chat view cleanly', async () => {
+    const delayedChats = deferred<{ items: ArkmeDingTalkArchiveChat[]; cursor?: string }>()
+    const groupChat = makeChat(HEX_CID_1, '研发群', 3, { kind: 'group' })
+    const directHit = makeMessage(HEX_MID_2, '全局命中跨对话消息', {
+      cid: HEX_CID_2,
+      chat: '李四',
+      kind: 'direct',
+      sender: '李四',
+      senderKey: HEX_PEER_KEY,
+    })
+
+    callArkmeMock.mockImplementation((op: string, params: Record<string, unknown> = {}) => {
+      if (op === 'dingtalk.archive.summary') return Promise.resolve(makeSummary({ state: 'ready', activeBatches: [] }))
+      if (op === 'dingtalk.archive.chats') return delayedChats.promise
+      if (op === 'dingtalk.archive.messages') {
+        if (!params.cid) {
+          return Promise.resolve({ items: [directHit], cursor: undefined })
+        }
+        return Promise.resolve({ items: [makeMessage(HEX_MID_1, '研发群消息')], cursor: undefined })
+      }
+      if (op === 'dingtalk.archive.context') {
+        return Promise.resolve([directHit])
+      }
+      return Promise.reject(new Error(`Unexpected op: ${op}`))
+    })
+
+    let renderer!: ReactTestRenderer
+    act(() => {
+      renderer = create(<ArkmeDingTalkArchiveSurface accountKey="prod:11" active={true} />)
+    })
+    await flushMicrotasks()
+
+    // Submit global search before delayed chats resolve.
+    const leftSearchInput = renderer.root.findByProps({ 'aria-label': '搜索对话或消息' })
+    await act(async () => {
+      leftSearchInput.props.onChange({ target: { value: '跨对话' } })
+    })
+    await act(async () => {
+      findButtonByText(renderer, '搜全部消息').props.onClick()
+    })
+    await flushMicrotasks()
+    const globalReq = callArkmeMock.mock.calls.find(([op, params]) => op === 'dingtalk.archive.messages' && (params as Record<string, unknown>)?.q === '跨对话')
+    expect(globalReq).toBeDefined()
+    expect(globalReq![1]).not.toHaveProperty('cid')
+
+    // Click global search hit to open context view.
+    await act(async () => {
+      renderer.root.findByProps({ 'data-arkme-dingtalk-message': HEX_MID_2 }).props.onClick()
+    })
+    await flushMicrotasks()
+    const root = renderer.root.findByProps({ 'data-arkme-dingtalk-archive-surface': 'true' })
+    expect(textOf(root)).toContain('李四 · 上下文')
+
+    // Now delayed initial chats arrive -> must NOT close the open context view!
+    delayedChats.resolve({ items: [groupChat], cursor: undefined })
+    await flushMicrotasks()
+    expect(textOf(root)).toContain('李四 · 上下文')
+
+    // Clicking the conversation row exits global search and loads scoped messages for groupChat.
+    await act(async () => {
+      renderer.root.findByProps({ 'data-arkme-dingtalk-chat-row': `${HEX_SCOPE}:${HEX_CID_1}` }).props.onClick()
+    })
+    await flushMicrotasks()
+    expect(textOf(root)).toContain('研发群消息')
+    expect(textOf(root)).not.toContain('李四 · 上下文')
 
     act(() => { renderer.unmount() })
   })
@@ -541,7 +741,7 @@ describe('ArkmeDingTalkArchiveSurface', () => {
 
     callArkmeMock.mockImplementation((op: string) => {
       if (op === 'dingtalk.archive.summary') return Promise.resolve(makeSummary({ state: 'ready', activeBatches: [] }))
-      if (op === 'dingtalk.archive.chats') return Promise.resolve({ items: [], cursor: undefined })
+      if (op === 'dingtalk.archive.chats') return Promise.resolve({ items: [makeChat(HEX_CID_1, '研发群', 1)], cursor: undefined })
       if (op === 'dingtalk.archive.messages') {
         return Promise.resolve({
           items: [
@@ -590,15 +790,15 @@ describe('ArkmeDingTalkArchiveSurface', () => {
   it('clears previous context body when jumping to a different target that fails', async () => {
     callArkmeMock.mockImplementation((op: string, params: Record<string, unknown> = {}) => {
       if (op === 'dingtalk.archive.summary') return Promise.resolve(makeSummary({ state: 'ready', activeBatches: [] }))
-      if (op === 'dingtalk.archive.chats') return Promise.resolve({ items: [], cursor: undefined })
+      if (op === 'dingtalk.archive.chats') return Promise.resolve({ items: [makeChat(HEX_CID_1, '研发群', 2)], cursor: undefined })
       if (op === 'dingtalk.archive.messages') {
-        return Promise.resolve({ items: [makeMessage(HEX_MID_1, '消息 A')], cursor: undefined })
+        return Promise.resolve({ items: [makeMessage(HEX_MID_1, '消息 A', { replyTo: HEX_MID_1 })], cursor: undefined })
       }
       if (op === 'dingtalk.archive.context') {
         if (params.around === HEX_MID_1) {
           return Promise.resolve([
             makeMessage(HEX_MID_1, '上下文 A 正文'),
-            makeMessage(HEX_MID_2, '邻居消息 B'),
+            makeMessage(HEX_MID_2, '邻居消息 B', { replyTo: HEX_MID_2 }),
           ])
         }
         return Promise.reject(new Error('上下文 B 读取失败'))
@@ -613,7 +813,7 @@ describe('ArkmeDingTalkArchiveSurface', () => {
     await flushMicrotasks()
 
     await act(async () => {
-      findButtonByText(renderer, '查看上下文').props.onClick()
+      findButtonByText(renderer, '查看引用').props.onClick()
     })
     await flushMicrotasks()
     const root = renderer.root.findByProps({ 'data-arkme-dingtalk-archive-surface': 'true' })
@@ -621,7 +821,7 @@ describe('ArkmeDingTalkArchiveSurface', () => {
 
     // Jump to message B's context, which fails -> old context A body must be cleared.
     await act(async () => {
-      findButtonByText(renderer, '查看上下文').props.onClick()
+      findButtonByText(renderer, '查看引用').props.onClick()
     })
     await flushMicrotasks()
     expect(textOf(root)).not.toContain('上下文 A 正文')
