@@ -324,7 +324,13 @@ export function useArkmeRealtimeClientEvents(
         if (update.type === 'team-invalidated') return
         if (update.type === 'directory-update') {
           void arkmeChatDirectory.receiveHostPage(update.page).catch(() => undefined)
-          if (update.page.projection?.avatarRefs !== undefined) void arkmeAvatarImages.revalidateActive(update.page.projection.avatarRefs)
+          if (update.page.projection?.avatarRefs !== undefined && update.page.projection.avatarRefs.length > 0) {
+            if (arkmeAvatarImages.syncActiveFromCache !== undefined) {
+              void arkmeAvatarImages.syncActiveFromCache(update.page.projection.avatarRefs)
+            } else {
+              void arkmeAvatarImages.revalidateActive(update.page.projection.avatarRefs)
+            }
+          }
           return
         }
         if (update.type === 'members-invalidated') {

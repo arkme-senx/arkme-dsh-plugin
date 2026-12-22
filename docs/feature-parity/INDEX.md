@@ -1,11 +1,12 @@
-# 跨端功能契约与避坑索引 v82
+# 跨端功能契约与避坑索引 v83
 
-> 最新编辑时间：2026-12-22 04:15 (UTC-08:00)
+> 最新编辑时间：2026-12-22 20:34 (UTC+08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| **桌面端更新插件与重启后对话列表及左侧头像秒级恢复（消除双重强刷、128px 缩略图微批、Host 启动预热与单次无 PII 握手）** | 🚀 691/691 受影响单测 + 真实 `user_id=11` 冷重启与 Chromium 首帧实测通过，合入 `dev` → `master` 发布中（`codex/c20261222-instant-restart-restore`） | v2 | [desktop-restart-instant-restore.md](./desktop-restart-instant-restore.md) | `src/standalone-core.ts`, `src/services/media-service.ts`, `src/services/conversation-directory-service.ts`, `src/local-database.ts`, `src/client/standalone-bootstrap.ts`, `src/client/avatar-image-runtime.ts`, `src/client/avatar-image-store.ts` | 2026-12-22 20:34 |
 | **桌面端钉钉聊天私人归档侧边栏进度与原生阅读器** | 🚀 PR `#1687`（`feat/c20261222-dingtalk-progressive-archive` → `dev` → `master`），61/61 单测 + 3 轮评审 APPROVE + 独立宿主 `TEST` 实测通过 | v2 | [dingtalk-chat-archive.md](./dingtalk-chat-archive.md) | `src/dingtalk-archive-contract.ts`, `src/services/dingtalk-archive-service.ts`, `src/client/dingtalk-archive-store.ts`, `src/client/ArkmeDingTalkArchiveSidebarEntry.tsx`, `src/client/ArkmeDingTalkArchiveSurface.tsx`, `src/client/ArkmePersistentShell.tsx`, `src/client/ArkmeVirtualWorkspace.tsx` | 2026-12-22 |
 | **桌面端对话秒开本地缓存、未读非阻塞定位与受控空闲预热** | 🚀 专项/全量回归 0 回归 + 2 轮跨模型评审 APPROVE + 真实浏览器 E2E 全通（`codex/c20261222-chat-open-skeleton` → `dev` → `master`） | v2 | [desktop-chat-instant-cache-open.md](./desktop-chat-instant-cache-open.md) | `src/timeline-cache-port.ts`, `src/unified-timeline-cache.ts`, `src/services/unified-chat-timeline-service.ts`, `src/client/conversation-timeline-refresh.ts`, `src/client/conversation-cache-prewarm.ts`, `src/client/ArkmeSidebar.tsx`, `src/client/ArkmeVirtualWorkspace.tsx` | 2026-12-22 18:40 |
 | **桌面端聊天时间线世界更新内容卡片（群聊/私聊消息流卡片 + 内存水合 Store + 右侧世界详情抽屉）** | 🚀 PR `#1692`（`codex/c20261222-chat-world-card` → `dev` → `master`），359 条关联单测 + 真实 PROD 预览 E2E + 3 轮评审收敛 | v1 | [chat-world-update-card.md](./chat-world-update-card.md) | `src/services/{unified-chat-timeline-service,world-service}.ts`, `src/client/{timeline-world-card-store.ts,ArkmeTimelinePublicNote.tsx,ArkmeWorldRecordDetail.tsx,ArkmeSidebar.tsx,ArkmeChatPreviewDialog.tsx}` | 2026-12-22 18:32 |

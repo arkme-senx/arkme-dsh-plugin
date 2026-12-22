@@ -1847,6 +1847,7 @@ recordingAnalysisV1?: true
     /** Employee-only, source-bound private-chat user ban inspection and mutation are available. */
     userBanManagement?: true
     imageCacheRead?: true
+    imageCacheBatch?: true
     selfRoles?: true
     directMessageAdmission?: true
     publicSocialV1?: true
@@ -5313,6 +5314,7 @@ export type ArkmePluginOperation =
   | 'user.arkme-id.check'
   | 'user.arkme-id.set'
   | 'image.read'
+  | 'image.cache.batch'
   | 'images.list'
   | 'world.publications'
   | 'world.sound-excerpts'
