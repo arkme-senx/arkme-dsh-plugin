@@ -977,6 +977,27 @@ export class ConversationDirectoryService {
     return remaining.size === 0 || this.phase === 'complete' && !this.recoveryScan ? keys : undefined
   }
 
+  async privatePeerUserId(userId: number, chatSessionUid: string): Promise<number | undefined> {
+    if (this.userId !== userId || !chatSessionUid) return undefined
+    const key = await this.source.chatDirectorySourceKey(userId, chatSessionUid)
+    if (this.userId !== userId) return undefined
+    const item = this.sources.get(key)
+    if (item?.kind !== 'private_chat' || item.peerUserId === undefined || item.peerUserId <= 0 || item.peerUserId === userId) return undefined
+    return item.peerUserId
+  }
+
+  async groupAvatars(userId: number, chatSessionUids: readonly string[]): Promise<ReadonlyMap<string, NonNullable<ArkmeSourceItem['groupAvatar']>>> {
+    const avatars = new Map<string, NonNullable<ArkmeSourceItem['groupAvatar']>>()
+    if (this.userId !== userId || chatSessionUids.length === 0) return avatars
+    const keys = await Promise.all(chatSessionUids.map(async uid => [uid, await this.source.chatDirectorySourceKey(userId, uid)] as const))
+    if (this.userId !== userId) return avatars
+    for (const [uid, key] of keys) {
+      const item = this.sources.get(key)
+      if (item?.kind === 'group_chat' && item.groupAvatar !== undefined) avatars.set(uid, item.groupAvatar)
+    }
+    return avatars
+  }
+
   private snapshot(items = [...this.sources.values()], visibility = [...this.visibility.values()]): ArkmeSourceList {
     return { directory: 'root', items, hasMore: this.phase !== 'complete', projection: {
       ...this.special, removedSourceKeys: [...this.sourceRemovals.keys()], removedBotRefs: [...this.deletedBotRefs], botPinnedKeys: [...this.botPinnedKeys], revision: this.revision, phase: this.refreshError !== undefined ? 'failed' : this.recoveryScan || this.pendingChanges.size > 0 ? 'syncing' : this.phase, cachedAtMillis: this.cachedAtMillis, visibility, bots: this.bots,

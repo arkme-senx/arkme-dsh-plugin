@@ -2,6 +2,7 @@ import { favoriteChanges } from './recording-favorite-client.js'
 import { groupInteractionTrace, groupInteractionTraceKey, groupInteractionTraceEnabled } from '../group-interaction-diagnostics.js'
 import { wakeArkmeFileTask } from './file-send-tasks.js'
 import { publishThoughtInvalidation } from './thought-invalidations.js'
+import { COMMON_GROUPS_AVATARS_UPDATED_EVENT } from '../common-groups.js'
 import { createTeamMessageNotificationPresenter } from './team-message-notifications.js'
 import { invalidateMessageQuoteSources } from './message-quote-invalidations.js'
 import { invalidateMessageMarks } from './message-mark-invalidations.js'
@@ -343,6 +344,12 @@ export function useArkmeRealtimeClientEvents(
           arkmeConversationMembers.invalidate(authenticatedAccountScope, { sourceKey: update.sourceKey, sourceRef: '' })
           publishMemberEventHint({ account:authenticatedAccountScope, sourceKey:update.sourceKey,
             eventId:update.eventId, occurredAtMillis:update.occurredAtMillis })
+          return
+        }
+        if (update.type === 'common-groups-avatars-updated') {
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent(COMMON_GROUPS_AVATARS_UPDATED_EVENT, { detail: { sourceKey: update.sourceKey } }))
+          }
           return
         }
         if (update.type === 'message-preparing') {

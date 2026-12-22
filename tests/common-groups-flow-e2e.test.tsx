@@ -110,7 +110,8 @@ it.skipIf(!endpoint)('walks menu, drawer, durable paging, offline restart and se
     await act(async () => group.click())
     await settle(() => expect(opened).toHaveBeenCalledOnce())
     expect(opened.mock.calls[0]![0]).toMatchObject({ kind: 'group_chat', displayName: '改名后的共同群' })
-    expect(api.mock.calls.slice(-2).map(call => call[0])).toEqual(['group.settings', 'directory.group.open-chat'])
+    expect(api.mock.calls.some(call => call[0] === 'group.settings')).toBe(false)
+    expect(api.mock.calls.at(-1)?.[0]).toBe('directory.group.open-chat')
   } finally {
     await act(async () => root.unmount()); host.remove(); local.close(); vi.unstubAllGlobals(); await rm(path, { recursive: true, force: true })
   }

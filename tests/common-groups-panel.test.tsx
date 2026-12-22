@@ -87,22 +87,41 @@ it('appends 20-row pages at the bottom, retaining offline content without anothe
   expect(api.mock.calls).toHaveLength(count)
   expect(api.mock.calls.filter(c => c[0].endsWith('.sync'))).toHaveLength(1)
 })
-it('validates current access before opening and never joins a group', async () => {
-  const opened = vi.fn(); let denied = true
-  api.mockImplementation(async (operation: string) => {
-    if (operation === 'group.settings') { if (denied) throw Error('membership removed'); return {} }
-    if (operation === 'directory.group.open-chat') return page().items[0]!.source
-    return page()
+it('opens clicked group immediately via directory.group.open-chat without blocking group.settings, aborts sync, preserves avatar, and never joins', async () => {
+  const opened = vi.fn()
+  let syncSignal: AbortSignal | undefined
+  let resolveOpen!: (value: ArkmeSourceItem) => void
+  let failOpen = true
+  const avatar = { memberCount: 3, strategy: 'test', computedAtMillis: 1, slots: [{ fallback: { kind: 'default' as const } }] }
+  const firstPage: ArkmeCommonGroupPage = {
+    ...page(),
+    items: page().items.map((entry, idx) => idx === 0 ? { ...entry, source: { ...entry.source, groupAvatar: avatar } } : entry),
+  }
+  api.mockImplementation(async (operation: string, _params: unknown, signal: AbortSignal) => {
+    if (operation === 'group.common.sync') { syncSignal = signal; return await new Promise(() => {}) }
+    if (operation === 'directory.group.open-chat') {
+      if (failOpen) throw Error('open failed')
+      return await new Promise<ArkmeSourceItem>(resolve => { resolveOpen = resolve })
+    }
+    return firstPage
   })
   await mount(opened)
   const group = () => [...host.querySelectorAll('button')].find(b => b.textContent?.startsWith('群1'))!
   await act(async () => group().click())
+  expect(syncSignal?.aborted).toBe(true)
   expect(opened).not.toHaveBeenCalled()
-  expect(api.mock.calls.some(c => c[0] === 'directory.group.open-chat')).toBe(false)
-  denied = false
-  await act(async () => group().click())
-  expect(opened).toHaveBeenCalledWith(page().items[0]!.source)
-  expect(api.mock.calls.slice(-2).map(c => c[0])).toEqual(['group.settings', 'directory.group.open-chat'])
+  expect(api.mock.calls.some(c => c[0] === 'group.settings')).toBe(false)
+  expect(button('重试').disabled).toBe(false)
+
+  failOpen = false
+  let clickDone!: Promise<void>
+  await act(async () => { clickDone = Promise.resolve(group().click()) })
+  expect(group().getAttribute('aria-busy')).toBe('true')
+  expect(group().textContent).toContain('…')
+  await act(async () => { resolveOpen({ kind: 'group_chat', sourceRef: 'group-1', displayName: '群1' } as ArkmeSourceItem); await clickDone })
+  expect(opened).toHaveBeenCalledWith(expect.objectContaining({ kind: 'group_chat', sourceRef: 'group-1', displayName: '群1', groupAvatar: avatar }))
+  expect(api.mock.calls.some(c => c[0] === 'group.settings')).toBe(false)
+  expect(api.mock.calls.at(-1)?.[0]).toBe('directory.group.open-chat')
 })
 it('allows retry when the local read itself failed', async () => {
   api.mockRejectedValue(Error('storage failed'))
@@ -216,16 +235,45 @@ it('shows a previously synced empty cache without waiting for the server', async
   expect(host.querySelector('[role="status"]')).toBeNull()
 })
 
-it('keeps cached rows without a loading label during a slow background reread', async () => {
+it('applies first sync page directly without a redundant list call and refreshes silently on avatar update events', async () => {
+  const sourceWithKey = { ...source, sourceKey: 'peer-key-1' } as ArkmeSourceItem
+  let reads = 0
+  const avatar = { memberCount: 3, strategy: 'bg', computedAtMillis: 9, slots: [{ fallback: { kind: 'default' as const } }] }
+  api.mockImplementation(async (operation: string) => {
+    if (operation === 'group.common.sync') return { ...page(), revision: 2 }
+    reads += 1
+    if (reads === 1) return { ...page(1, 0), totalCached: 0, hasMore: false, syncedAtMillis: 0, revision: 0 }
+    return { ...page(), revision: 2, items: page().items.map((item, idx) => idx === 0 ? { ...item, source: { ...item.source, groupAvatar: avatar } } : item) }
+  })
+  const ref = createRef<HTMLButtonElement>(); ref.current = trigger
+  await act(async () => root.render(<ArkmeCommonGroupsPanel source={sourceWithKey} onClose={() => root.render(null)} onOpen={vi.fn()} returnFocusRef={ref} />))
+  // Cold open: 1 initial list + 1 sync (no redundant second list!).
+  expect(reads).toBe(1)
+  expect(host.textContent).toContain('群1')
+  // Unrelated peer event is ignored.
+  await act(async () => { window.dispatchEvent(new CustomEvent('arkme-common-groups-avatars-updated', { detail: { sourceKey: 'other-peer' } })) })
+  expect(reads).toBe(1)
+  // Matching peer avatar update triggers a silent local reread.
+  await act(async () => { window.dispatchEvent(new CustomEvent('arkme-common-groups-avatars-updated', { detail: { sourceKey: 'peer-key-1' } })) })
+  expect(reads).toBe(2)
+  expect(host.querySelector('[role="status"]')).toBeNull()
+})
+
+it('keeps cached rows without a loading label during a slow background reread of scrolled pages', async () => {
   vi.useFakeTimers()
   try {
+    let finishSync!: (value: ArkmeCommonGroupPage) => void
     let reads = 0
-    api.mockImplementation(async (operation: string) => {
-      if (operation.endsWith('.sync')) return page()
-      if (++reads === 1) return page()
+    api.mockImplementation(async (operation: string, params: { cursor?: string }) => {
+      if (operation.endsWith('.sync')) return await new Promise<ArkmeCommonGroupPage>(r => { finishSync = r })
+      if (params.cursor) return page(21, 1)
+      reads += 1
+      if (reads === 1) return page()
       return new Promise(() => {})
     })
     await mount()
+    await scrollBottom()
+    await act(async () => { finishSync({ ...page(), syncHasMore: false }) })
     await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
     expect(reads).toBe(2)
     expect(host.textContent).toContain('群1')
