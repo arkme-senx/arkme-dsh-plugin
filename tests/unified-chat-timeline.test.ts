@@ -182,14 +182,44 @@ describe('unified timeline owner contract', () => {
     finally { service.dispose() }
   })
   it('projects public publications as compact, restart-safe references without copying their full text', async () => {
-    const raw = { ...response(), timeline_items: [{ event_id: 'world', kind: 'world_public', source: 'world_public', occurred_at: 10, order_tie: 'world', content_status: 'available', payload: { record_uid: 'private-locator', nick_name: '小明', text_content: 'very long public body' } }] }
-    const service = new UnifiedChatTimelineService({ requireSession: async () => ({ userId: 1 }), config: { environment: 'test' }, stateStore: { uniqueCode: async () => 'key' }, authenticatedChatPost: async () => raw } as never,
-      { openSourceRef: async () => ({ kind: 'private_chat', ownerRef: 'chat' }), sourceItem: async () => ({ kind: 'private_chat' }) } as never,
-      { projectChatTimelineItems: async () => [] } as never, {} as never)
+    const raw = { ...response(), timeline_items: [{ event_id: 'world', kind: 'world_public', source: 'world_public', occurred_at: 10, order_tie: 'world', content_status: 'available', payload: { record_uid: 'private-locator', user_id: 42, nick_name: '小明', text_content: 'very long public body' } }] }
+    const post = vi.fn(async () => raw)
+    const timelineMemberRef = vi.fn(async () => 'acmr1.opaque-member-ref')
+    const service = new UnifiedChatTimelineService({ requireSession: async () => ({ userId: 1 }), config: { environment: 'test' }, stateStore: { uniqueCode: async () => 'key' }, authenticatedChatPost: post } as never,
+      { openSourceRef: async () => ({ kind: 'group_chat', ownerRef: 'chat', displayName: '产品研发群' }), sourceItem: async () => ({ kind: 'group_chat' }) } as never,
+      { projectChatTimelineItems: async () => [], timelineMemberRef } as never, {} as never)
     const result = await service.read('ref')
-    expect(result.unified?.events[0]).toMatchObject({ kind: 'world-public', authorName: '小明', recordRef: expect.stringMatching(/^atw1\./) })
+    expect(result.unified?.events[0]).toMatchObject({ kind: 'world-public', authorName: '小明', recordRef: expect.stringMatching(/^atw1\./), memberRef: 'acmr1.opaque-member-ref' })
+    expect((result.unified?.events[0] as { isOwn?: boolean }).isOwn).toBeUndefined()
+    expect(post.mock.calls[0]?.[4]).toMatchObject({ extraHeaders: { 'X-Jotmo-Team-Membership-Version': '2', 'X-Jotmo-Self-Public-Records': '1' } })
     expect(JSON.stringify(result)).not.toContain('very long public body')
     expect(JSON.stringify(result)).not.toContain('private-locator')
+    expect(JSON.stringify(result)).not.toContain('"user_id"')
+  })
+  it('marks own world-public publications and avoids group title fallback when nick_name is absent', async () => {
+    const raw = {
+      ...response(),
+      timeline_items: [
+        { event_id: 'world-own', kind: 'world_public', source: 'world_public', occurred_at: 20, order_tie: 'world-own', content_status: 'available', payload: { record_uid: 'rec-own', user_id: 1, nick_name: '' } },
+        { event_id: 'world-other', kind: 'world_public', source: 'world_public', occurred_at: 10, order_tie: 'world-other', content_status: 'available', payload: { record_uid: 'rec-other', user_id: 9, nick_name: '' } },
+      ],
+    }
+    const service = new UnifiedChatTimelineService({ requireSession: async () => ({ userId: 1 }), config: { environment: 'test' }, stateStore: { uniqueCode: async () => 'key' }, authenticatedChatPost: async () => raw } as never,
+      { openSourceRef: async () => ({ kind: 'group_chat', ownerRef: 'chat', displayName: '产品研发群' }), sourceItem: async () => ({ kind: 'group_chat' }) } as never,
+      { projectChatTimelineItems: async () => [] } as never, {} as never)
+    const result = await service.read('ref')
+    const other = result.unified?.events.find(e => e.kind === 'world-public' && !e.isOwn)
+    const own = result.unified?.events.find(e => e.kind === 'world-public' && e.isOwn)
+    expect(other).toMatchObject({ kind: 'world-public', authorName: '即我用户' })
+    expect(own).toMatchObject({ kind: 'world-public', authorName: '我', isOwn: true })
+  })
+  it('does not send X-Jotmo-Self-Public-Records on delegated team group timeline reads', async () => {
+    const post = vi.fn(async () => response())
+    const service = new UnifiedChatTimelineService({ requireSession: async () => ({ userId: 1 }), config: { environment: 'test' }, stateStore: { uniqueCode: async () => 'key' }, authenticatedChatPost: post } as never,
+      { openSourceRef: async () => ({ kind: 'group_chat', ownerRef: 'chat', groupDelegation: { accessRef: 'deleg-1', teamId: 9 } }), sourceItem: async () => ({ kind: 'group_chat', sourceKey: 'deleg:chat' }), chatDirectorySourceKey: () => 'deleg:chat', authorizeGroupDelegation: async () => undefined } as never,
+      { projectChatTimelineItems: async () => [] } as never, {} as never)
+    await service.read('ref')
+    expect(post.mock.calls[0]?.[4]?.extraHeaders).toEqual({ 'X-Jotmo-Team-Membership-Version': '2' })
   })
   it('classifies only the precise owner recovery reason and never invokes legacy reads', async () => {
     const post = vi.fn().mockRejectedValue(new ArkmeUpstreamResponseError('arkme-code-2002', 'bad', false, 502, { reason: 'chat_timeline_window_invalid' }))

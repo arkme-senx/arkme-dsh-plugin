@@ -4,6 +4,7 @@ import { MediaService } from '../../src/services/media-service.js'
 import { ProfileService } from '../../src/services/profile-service.js'
 import { RecordService } from '../../src/services/record-service.js'
 import { ServiceRuntime, type ArkmeServiceConfig, type StateStore } from '../../src/services/service.js'
+import { TimelineTokenCodec } from '../../src/services/timeline-token.js'
 import { WorldService } from '../../src/services/world-service.js'
 
 const config: ArkmeServiceConfig = {
@@ -638,4 +639,135 @@ it('retains opaque public image capabilities in replies without per-comment read
  expect(page.items[0]?.imageRefs?.[0]).not.toContain('https://')
  expect(paths).toEqual(['/api/public/v1/world/query'])
  runtime.dispose()
+})
+
+it('parses structured music, theme, video previews/durations, and voice durations without dropping empty-text publications or sealing raw mp4 URLs', async () => {
+  const versionHex = 'a'.repeat(64)
+  const controlledPreview = (uid: string, idx: number) => `https://world.test/api/public/v1/public-record/media?record_uid=${uid}&kind=preview&index=${idx}&version=${versionHex}`
+  const fetchImpl = vi.fn(async input => {
+    const path = new URL(String(input)).pathname
+    if (!path.endsWith('/world/query')) throw new Error(`unexpected ${path}`)
+    return new Response(JSON.stringify({
+      code: 200,
+      data: {
+        items: [
+          {
+            record_uid: 'music-only',
+            principal: { kind: 'person', user_id: 7, name: '小乐' },
+            text_content: '',
+            headline: '',
+            record_type: 'music_publication',
+            music_publication: {
+              work_id: 'mw-1',
+              title: '夜航船',
+              description: '',
+              lyric_preview: '江风吹过孤舟',
+              cover_url: controlledPreview('music-only', 0),
+              duration_ms: 184_000,
+            },
+            images: [],
+            videos: [],
+            voices: ['https://world.test/api/public/v1/public-record/media?record_uid=music-only&kind=file&index=0&version=' + versionHex],
+            voice_durations: [32_000],
+          },
+          {
+            record_uid: 'video-and-theme',
+            principal: { kind: 'person', user_id: 8, name: '小影' },
+            text_content: '',
+            headline: '',
+            record_type: 'video_publication',
+            videos: [
+              'https://cdn.invalid/raw-1.mp4',
+              'https://cdn.invalid/raw-2.mp4',
+            ],
+            video_previews: [
+              controlledPreview('video-and-theme', 0),
+              '',
+            ],
+            video_variants: [
+              {},
+              { h264_url: 'https://cdn.invalid/raw-2.mp4', poster_url: controlledPreview('video-and-theme', 1) },
+            ],
+            video_durations: [18, 45_000],
+            video_publication: {
+              work_id: 'vw-1',
+              title: '落日云海',
+              description: '延时航拍',
+              aigc_labeled: true,
+              duration_ms: 18_000,
+            },
+          },
+          {
+            record_uid: 'video-no-poster',
+            principal: { kind: 'person', user_id: 9, name: '无封面' },
+            text_content: '只有视频源',
+            videos: ['https://cdn.invalid/only.mp4'],
+            video_previews: [],
+            video_durations: [9],
+          },
+        ],
+        has_more: false,
+      },
+    }))
+  }) as typeof fetch
+  const sessions = { read: async () => ({ userId: 42, accessToken: 'access', refreshToken: 'refresh' }), write: async () => {}, delete: async () => {} }
+  const runtime = new ServiceRuntime(config, sessions, { uniqueCode: async () => 'unique-code' } as StateStore, fetchImpl)
+  const world = new WorldService(runtime, {} as never, {} as never, {} as never)
+  try {
+    const page = await world.listWorldFeed()
+    expect(page.items).toHaveLength(3)
+    expect(page.items[0]).toMatchObject({
+      recordType: 'music_publication',
+      musicPublication: { title: '夜航船', lyricPreview: '江风吹过孤舟', durationSeconds: 184 },
+      voiceDurations: [32],
+    })
+    expect(page.items[0]?.musicPublication?.coverRef).toBeTruthy()
+    expect(page.items[1]).toMatchObject({
+      recordType: 'video_publication',
+      videoCount: 2,
+      videoPublication: { title: '落日云海', description: '延时航拍', aigcLabeled: true, durationSeconds: 18 },
+    })
+    expect(page.items[1]?.videoPreviews).toHaveLength(2)
+    expect(page.items[1]?.videoPreviews?.[0]?.previewRef).toBeTruthy()
+    expect(page.items[1]?.videoPreviews?.[0]?.durationSeconds).toBe(18)
+    expect(page.items[1]?.videoPreviews?.[1]?.previewRef).toBeTruthy()
+    expect(page.items[1]?.videoPreviews?.[1]?.durationSeconds).toBe(45)
+    // Raw MP4 video URL must never be sealed as an image preview ref.
+    expect(page.items[2]?.videoPreviews).toEqual([{ durationSeconds: 9 }])
+    expect(JSON.stringify(page)).not.toContain('only.mp4')
+  } finally {
+    world.dispose()
+    runtime.dispose()
+  }
+})
+
+it('readWorldRecord normalizes upstream HTTP 404 and envelope 10004 to world-record-unavailable', async () => {
+  let mode: 'http-404' | 'code-10004' = 'http-404'
+  const fetchImpl = (async () => {
+    if (mode === 'http-404') {
+      return new Response('not found', { status: 404 })
+    }
+    return new Response(JSON.stringify({ code: 10004, message: 'record not found' }), { status: 200 })
+  }) as typeof fetch
+  const sessions = { read: async () => ({ userId: 42, accessToken: 'access', refreshToken: 'refresh' }), write: async () => {}, delete: async () => {} }
+  const runtime = new ServiceRuntime(config, sessions, { uniqueCode: async () => 'unique-code' } as StateStore, fetchImpl)
+  const world = new WorldService(runtime, {} as never, {} as never, {} as never)
+  try {
+    const codec = new TimelineTokenCodec('unique-code', JSON.stringify([config.environment, 42]))
+    const durableRef = codec.seal('pub-withdrawn-1', 'world-record')
+
+    await expect(world.readWorldRecord(durableRef)).rejects.toMatchObject({
+      code: 'world-record-unavailable',
+      httpStatus: 404,
+    })
+
+    mode = 'code-10004'
+    await expect(world.readWorldRecord(durableRef)).rejects.toMatchObject({
+      code: 'world-record-unavailable',
+      httpStatus: 404,
+    })
+  } finally {
+    world.dispose()
+    runtime.dispose()
+  }
 })

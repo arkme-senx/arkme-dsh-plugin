@@ -57,7 +57,7 @@ export type ArkmeUnifiedTimelineEvent = ArkmeTimelineEventOrder & (
   | { kind: 'notice'; text: string; retryable?: true; hidden?: true; recallSender?: Pick<ArkmeTimelineItem, 'senderName' | 'memberRef' | 'isMe'>
     recall?: RecalledTimelineMessage; recallPolicy?: import('./conversation-recall.js').RecallPolicyEvent }
   | { kind: 'external'; title: string; text: string }
-  | { kind: 'world-public'; recordRef: string; authorName: string }
+  | { kind: 'world-public'; recordRef: string; authorName: string; isOwn?: boolean; memberRef?: string }
   | { kind: 'offline-context'; entryRef: string; revision: string; title: string; summary: string }
 )
 export interface ArkmeUnifiedTimelineWindow {
