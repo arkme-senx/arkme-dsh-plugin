@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/chat-world-update-card.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { measureConversationReadPhase, noteConversationRead } from '../conversation-read-diagnostics.js'
 import { isSystemTimelineAnchorSource, systemTimelineAnchorCodec } from './system-timeline-anchor.js'
 import type { OfflineContextService } from './offline-context-service.js'
@@ -514,7 +515,12 @@ export class UnifiedChatTimelineService {
     const post = () => measureConversationReadPhase('upstream', () => this.runtime.authenticatedChatPost(route(protocol),
       protocol === 3 && !source.groupDelegation ? { ...body, recall_policy_cards: true } : body, session, signal, {
       ...(source.groupDelegation ? { chatAccessRef: source.groupDelegation.accessRef } : {}),
-      ...(protocol === 3 ? { extraHeaders: { 'X-Jotmo-Team-Membership-Version': '2' } } : {}),
+      ...(protocol === 3 ? {
+        extraHeaders: {
+          'X-Jotmo-Team-Membership-Version': '2',
+          ...(source.groupDelegation ? {} : { 'X-Jotmo-Self-Public-Records': '1' }),
+        },
+      } : {}),
       chatMessageActionsV2: true,
       lane: background || mode === 'refresh' ? 'background-read' : 'interactive-read',
       key: `unified-timeline:v${protocol}:${JSON.stringify(body)}`, cancelWhenUnobserved: true,
@@ -729,8 +735,22 @@ export class UnifiedChatTimelineService {
         const recordUid = stringValue(payload.record_uid)
         if (!recordUid) throw invalid()
         const worldCodec = new TimelineTokenCodec(key, JSON.stringify([this.runtime.config.environment, session.userId]))
-        projected.push({ ...order, kind: 'world-public', recordRef: worldCodec.seal(recordUid, 'world-record'),
-          authorName: stringValue(payload.nick_name) || source.displayName || '对方' })
+        const authorUserId = recordOwnerId(payload.user_id)
+        const isOwn = !source.groupDelegation && typeof authorUserId === 'number' && authorUserId > 0 && authorUserId === session.userId
+        const memberRef = typeof authorUserId === 'number' && authorUserId > 0 && typeof this.chat.timelineMemberRef === 'function'
+          ? await this.chat.timelineMemberRef(session.userId, source.ownerRef, authorUserId, key)
+          : undefined
+        const authorName = stringValue(payload.nick_name).trim()
+          || (source.kind === 'private_chat' ? source.displayName : '')
+          || (isOwn ? '我' : '即我用户')
+        projected.push({
+          ...order,
+          kind: 'world-public',
+          recordRef: worldCodec.seal(recordUid, 'world-record'),
+          authorName,
+          ...(isOwn ? { isOwn: true } : {}),
+          ...(memberRef ? { memberRef } : {}),
+        })
       } else {
         projected.push({ ...order, kind: 'external', title: event.source === 'world_public' ? '公开快记' : '微信导入',
           text: (stringValue(payload.text_content) || stringValue(payload.content) || stringValue(payload.headline)).slice(0, 20000) })

@@ -78,7 +78,11 @@ import { projectChatRecall, projectCommittedChatMessage, projectCommittedChatWin
 import { ConversationReadAckQueue } from './conversation-read-ack-queue.js'
 import { WindowedTimelineRows } from './WindowedTimelineRows.js'
 import { ConversationViewportPersistence } from './conversation-viewport-persistence.js'
-import { ArkmeTimelinePublicNote } from './ArkmeTimelinePublicNote.js'
+import { ArkmeTimelinePublicNote, WorldStructuredDetailFallback } from './ArkmeTimelinePublicNote.js'
+import { ArkmeWorldRecordDetail } from './ArkmeWorldRecordDetail.js'
+import { WorldAuthorAvatar, WorldCard } from './ArkmeWorldSurface.js'
+import { timelineWorldCardStore } from './timeline-world-card-store.js'
+import type { ArkmeWorldFeedItem } from '../types.js'
 import { mergeUnifiedTimelineWindow, unifiedTimelineEventRowId, type ArkmeTimelineMemberJoinEvent } from '../unified-chat-timeline.js'
 import { MAX_ACTIVE_TIMELINE_EVENTS, MAX_ACTIVE_TIMELINE_TOKENS, recoverLocalOnlyOlderWindow } from './unified-timeline-window.js'
 import { arkmeClipboardFiles, arkmeClipboardImageFiles } from './clipboard-files.js'
@@ -2731,6 +2735,7 @@ export function ArkmeSurface({
   const groupSelfRole = conversationMemberSnapshot.selfRole
   const [recallPolicyOpen, setRecallPolicyOpen] = useState(false)
   const [recallDetail, setRecallDetail] = useState<{ scope: string; target: RecallSnapshotTarget }>()
+  const [worldDetail, setWorldDetail] = useState<{ timelineRecordRef: string; item: ArkmeWorldFeedItem }>()
   const recallScope = JSON.stringify([authenticatedAccountKey, conversationKey])
   const canOpenRecallPolicy = source?.accessKind !== 'team_delegation' && (source?.kind === 'group_chat'
     || source?.kind === 'private_chat' && unifiedWindow?.recallPolicyV1 === true)
@@ -2738,7 +2743,7 @@ export function ArkmeSurface({
     ? unifiedWindow?.events.findLast(event => event.kind === 'notice' && event.recallPolicy) : undefined
   const recallPolicyRevision = latestRecallPolicy?.kind === 'notice' && latestRecallPolicy.recallPolicy
     ? [latestRecallPolicy.eventId, latestRecallPolicy.recallPolicy.status, latestRecallPolicy.recallPolicy.version].join(':') : undefined
-  useEffect(() => { setRecallPolicyOpen(false); setRecallDetail(undefined) }, [conversationKey, authenticatedAccountKey, activeConversation, hideSyncWindow])
+  useEffect(() => { setRecallPolicyOpen(false); setRecallDetail(undefined); setWorldDetail(undefined) }, [conversationKey, authenticatedAccountKey, activeConversation, hideSyncWindow])
   // Member reads own their feedback in the member panel; they must not insert
   // an unrelated banner into the message viewport or overwrite send failures.
   const [mentionTrigger, setMentionTrigger] = useState<ArkmeComposerMentionTrigger>()
@@ -3818,9 +3823,10 @@ export function ArkmeSurface({
     return next
   }, [])
 
-  function activateContextPanel(kind: 'note' | 'members' | 'records' | 'moment' | 'related' | 'common-groups') {
+  function activateContextPanel(kind: 'note' | 'members' | 'records' | 'moment' | 'related' | 'common-groups' | 'world') {
     setCommonGroupsOpen(kind === 'common-groups')
     if (kind !== 'note') setDrawer(undefined)
+    if (kind !== 'world') setWorldDetail(undefined)
     setGroupMembersOpen(kind === 'members')
     if (kind !== 'records') setMemberRecords(undefined)
     if (kind !== 'records') setBotRecords(undefined)
@@ -8903,7 +8909,7 @@ export function ArkmeSurface({
     kind: 'member-join'; id: string; occurredAtMillis: number; item: ArkmeTimelineMemberJoinEvent; systemRef?: string | undefined
   } | {
     kind:'member-event-gap'; id:string; occurredAtMillis:number; gapId:string
-  } | { kind: 'world-public'; id: string; occurredAtMillis: number; recordRef: string; authorName: string }
+  } | { kind: 'world-public'; id: string; occurredAtMillis: number; recordRef: string; authorName: string; isOwn?: boolean; memberRef?: string }
     | { kind: 'offline-context'; id: string; occurredAtMillis: number; entryRef: string; revision: string; title: string; summary: string }>>(
     () => {
       if (hideSyncWindow) return []
@@ -10874,9 +10880,14 @@ export function ArkmeSurface({
     />
     : null
 
+  const openWorldDetail = (item: ArkmeWorldFeedItem, timelineRecordRef: string) => {
+    activateContextPanel('world')
+    setWorldDetail({ timelineRecordRef, item })
+  }
+
   // Draft updates must not rebuild every loaded message. Event handlers read the
   // latest committed actions; render dependencies below contain only timeline facts.
-  const timelineActionValues = { activateSelfSource, openChatMessage, openMemberEventProfile, openMemberHover, openMemberMenu, openMemberProfile, openBotHover, openBotMenu, openBotProfile, openMentionMemberProfile, openMessageCopyLinkDetail, openMessageMenu, openFileRecoveryMenu, openMomentDetail, openNoteDetail, openRecordReedit, retryAiPolish, toggleSelectedMessage, updateComposerText,
+  const timelineActionValues = { activateSelfSource, openChatMessage, openMemberEventProfile, openMemberHover, openMemberMenu, openMemberProfile, openBotHover, openBotMenu, openBotProfile, openMentionMemberProfile, openMessageCopyLinkDetail, openMessageMenu, openFileRecoveryMenu, openMomentDetail, openNoteDetail, openWorldDetail, openRecordReedit, retryAiPolish, toggleSelectedMessage, updateComposerText,
     openTimelineExtensionParent, refreshReedits: reeditSubmissions.refresh }
   const timelineActions = useRef(timelineActionValues)
   useLayoutEffect(() => { timelineActions.current = timelineActionValues })
@@ -10949,10 +10960,32 @@ export function ArkmeSurface({
                   {startsDay && <li style={styles.date}><ArkmeConversationDate at={row.occurredAtMillis} /></li>}
                   <li data-arkme-conversation-row={row.id} data-offline-context-ref={row.entryRef} style={{ listStyle: 'none' }}><OfflineContextConnected entryRef={row.entryRef} revision={row.revision} title={row.title} source={source} relinkOptions={offlineRelinkOptions(displayItemsRef.current)} onChanged={() => { void loadTimeline(undefined, true, 40, 'refresh').catch(() => {}) }} /></li>
                 </Fragment>
-                if (row.kind === 'world-public') return <Fragment key={row.id}>
-                  {startsDay && <li style={styles.date}><ArkmeConversationDate at={row.occurredAtMillis} /></li>}
-                  <li data-arkme-conversation-row={row.id} style={{ listStyle: 'none' }}><ArkmeTimelinePublicNote recordRef={row.recordRef} authorName={row.authorName} isGroup={source?.kind === 'group_chat'} /></li>
-                </Fragment>
+                if (row.kind === 'world-public') {
+                  const worldMember = row.memberRef !== undefined
+                    ? conversationMemberByRef.get(row.memberRef)
+                    : row.isOwn === true ? selfConversationMember : undefined
+                  const worldAvatarRef = row.isOwn === true
+                    ? selfProfile?.avatarRef
+                    : worldMember?.avatarRef || (source?.kind === 'private_chat' ? source.avatarRef : undefined)
+                  return <Fragment key={row.id}>
+                    {startsDay && <li style={styles.date}><ArkmeConversationDate at={row.occurredAtMillis} /></li>}
+                    <li data-arkme-conversation-row={row.id} style={{ listStyle: 'none' }}>
+                      <ArkmeTimelinePublicNote
+                        recordRef={row.recordRef}
+                        authorName={row.authorName}
+                        occurredAtMillis={row.occurredAtMillis}
+                        isGroup={source?.kind === 'group_chat'}
+                        isOwn={row.isOwn === true}
+                        {...(worldMember?.displayName ? { memberName: worldMember.displayName } : {})}
+                        {...(worldAvatarRef === undefined ? {} : { avatarRef: worldAvatarRef })}
+                        showAvatar={showMessageAvatars}
+                        accountKey={authenticatedAccountKey ?? ''}
+                        selected={worldDetail?.timelineRecordRef === row.recordRef}
+                        onOpenDetail={(item, timelineRef) => timelineActions.current.openWorldDetail(item, timelineRef)}
+                      />
+                    </li>
+                  </Fragment>
+                }
                 if (row.kind === 'notice' && row.recall) {
                   const detailRef = row.recall.snapshotRef
                   const memberRef = row.recallSender?.memberRef
@@ -11355,7 +11388,7 @@ export function ArkmeSurface({
     activeSelectMode, archiveReadOnly, authenticatedAccountKey, composerDraftKey, composerFilesDisabled,
     timelineReediting, conversationKey, conversationOverlayKey, timelineFileTasksByItem, retryingFileTasks, sendPlaceholders,
     highlightedTargetUid, mentionOpensMemberProfile, messageActionBusy, recordReeditHighlightUid,
-    reeditItems, timelineReeditJobs, shareWebsite, showMessageAvatars, locale, displayTimeZone, reactionMenuRequest, extensionSendTasks, timelineBotPresentations])
+    reeditItems, timelineReeditJobs, shareWebsite, showMessageAvatars, locale, displayTimeZone, reactionMenuRequest, extensionSendTasks, timelineBotPresentations, worldDetail?.timelineRecordRef])
   const unwindowedMessageRows = useMemo(() => source && !unifiedWindow
     ? displayRows.map((_, index) => renderMessageRow(index)) : null,
   [source, unifiedWindow, displayRows, renderMessageRow])
@@ -12742,6 +12775,38 @@ export function ArkmeSurface({
           mode={botRecords.mode}
           items={loadedBotRecords}
           onClose={() => { setBotRecords(undefined) }}
+        />}
+        {activeConversation && worldDetail !== undefined && <ArkmeWorldRecordDetail
+          key={worldDetail.timelineRecordRef}
+          item={worldDetail.item}
+          readRecordRef={worldDetail.timelineRecordRef}
+          shellStyle={{}}
+          onClose={() => setWorldDetail(undefined)}
+          onUnavailable={() => {
+            if (authenticatedAccountKey) {
+              timelineWorldCardStore.markUnavailable(authenticatedAccountKey, worldDetail.timelineRecordRef)
+            }
+          }}
+          onRevalidated={updated => {
+            if (authenticatedAccountKey) {
+              timelineWorldCardStore.recordLoaded(authenticatedAccountKey, worldDetail.timelineRecordRef, updated)
+            }
+          }}
+          renderAvatar={item => <WorldAuthorAvatar item={item} />}
+          renderContent={item => <>
+            <WorldStructuredDetailFallback item={item} />
+            <WorldCard
+              item={item}
+              detail
+              playable={false}
+              voiceprintActive={false}
+              voiceprintLoading={false}
+              interactionsOpen
+              onOpenInteractions={() => {}}
+              onInteractionCreated={() => {}}
+              onToggleVoiceprint={() => {}}
+            />
+          </>}
         />}
         {activeConversation && drawer === 'detail' && detailItem !== undefined && <>
           <ArkmeConversationDetailDismiss onClose={() => setDrawer(undefined)} />

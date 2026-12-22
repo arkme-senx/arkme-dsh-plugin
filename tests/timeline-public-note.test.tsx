@@ -1,44 +1,383 @@
 // @vitest-environment jsdom
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { ArkmeTimelinePublicNote } from '../src/client/ArkmeTimelinePublicNote.js'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { ArkmeWorldFeedItem } from '../src/types.js'
+import {
+  ArkmeTimelinePublicNote,
+  WorldStructuredDetailFallback,
+  formatWorldMediaClock,
+  worldPostRelativeTime,
+  worldTimelineCardLinkChip,
+  worldTimelineCardMediaItems,
+  worldTimelineCardVisibleText,
+} from '../src/client/ArkmeTimelinePublicNote.js'
+import { ArkmeWorldRecordDetail } from '../src/client/ArkmeWorldRecordDetail.js'
+import { TimelineWorldCardStore } from '../src/client/timeline-world-card-store.js'
+import { ArkmeClientError } from '../src/sdk/index.js'
 import { callArkme } from '../src/client/api.js'
+
 const mocks = vi.hoisted(() => ({ read: vi.fn() }))
-vi.mock('../src/sdk/index.js', () => ({ createArkmeSdk: () => ({ readWorldRecord: mocks.read }) }))
-vi.mock('../src/client/api.js', () => ({ callArkme: vi.fn(), ArkmeClientError: class extends Error {} }))
-let host: HTMLDivElement, root: Root
-const note = { recordRef: 'world-ref', authorName: '小明', headline: '', textContent: '世界中的完整正文', tags: [], templateKind: 1, createdAtMillis: 10, publishedAtMillis: 20, imageRefs: [], imageCount: 0, videoCount: 0, voiceCount: 0, extendCount: 0 }
-const click = async (label: string) => { const button = document.querySelector(`[aria-label="${label}"]`) as HTMLElement; await act(async () => button.click()) }
-beforeEach(() => {
-  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
-  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
-  mocks.read.mockReset().mockResolvedValue(note)
-  vi.mocked(callArkme).mockReset().mockResolvedValue({ items: [], total: 0, hasMore: false } as never)
+vi.mock('../src/sdk/index.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/sdk/index.js')>()
+  return {
+    ...actual,
+    createArkmeSdk: () => ({ readWorldRecord: mocks.read }),
+  }
 })
-afterEach(async () => { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals() })
-it('renders the mobile publication entry and opens the shared World content and comments without navigating away', async () => {
-  await act(async () => root.render(<ArkmeTimelinePublicNote recordRef="opaque-timeline-ref" authorName="小明" />))
-  expect(document.body.textContent).toContain('对方发布了一条新的公开快记')
-  expect(document.body.textContent).not.toContain('世界中的完整正文')
-  expect(mocks.read).not.toHaveBeenCalled()
-  const opener = document.querySelector('button')!; opener.focus()
-  await click('查看小明的公开快记')
-  expect(mocks.read).toHaveBeenCalledWith('opaque-timeline-ref', expect.any(AbortSignal))
-  expect(document.querySelector('[data-world-record-ref="world-ref"]')).not.toBeNull()
-  expect(document.body.textContent).toContain('世界中的完整正文')
-  expect(callArkme).toHaveBeenCalledWith('world.replies', expect.objectContaining({ recordRef: 'world-ref' }), expect.any(AbortSignal))
-  await click('关闭公开快记详情')
-  expect(document.querySelector('[aria-label="公开快记详情"]')).toBeNull()
-  expect(document.activeElement).toBe(opener)
-  expect(mocks.read.mock.calls[0][1].aborted).toBe(true)
+vi.mock('../src/client/api.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/client/api.js')>()
+  return {
+    ...actual,
+    callArkme: vi.fn(),
+  }
 })
-it('keeps withdrawn or failed content out of the detail and offers retry', async () => {
-  mocks.read.mockRejectedValueOnce(new Error('这条快记已取消公开'))
-  await act(async () => root.render(<ArkmeTimelinePublicNote recordRef="ref" authorName="小明" />))
-  await click('查看小明的公开快记')
-  expect(document.querySelector('[role="alert"]')?.textContent).toContain('已取消公开')
-  expect(document.querySelector('[data-world-record-ref]')).toBeNull()
-  await act(async () => (document.querySelector('[role="alert"] button') as HTMLElement).click())
-  expect(document.body.textContent).toContain('世界中的完整正文')
+vi.mock('../src/client/world-image-cache.js', () => ({
+  cachedWorldImageDataUrl: (ref: string) => `data:image/png;base64,${ref}`,
+  loadWorldImageDataUrl: vi.fn(async (ref: string) => `data:image/png;base64,${ref}`),
+  subscribeWorldImageInvalidation: vi.fn(() => () => {}),
+  invalidateWorldImages: vi.fn(),
+}))
+
+function makeNote(overrides: Partial<ArkmeWorldFeedItem> = {}): ArkmeWorldFeedItem {
+  return {
+    recordRef: 'world-ref',
+    authorName: '小明',
+    headline: '周末徒步记录',
+    textContent: '世界中的完整正文',
+    tags: [],
+    templateKind: 1,
+    createdAtMillis: 1000,
+    publishedAtMillis: Date.now() - 120_000,
+    imageRefs: [],
+    imageCount: 0,
+    videoCount: 0,
+    voiceCount: 0,
+    extendCount: 3,
+    ...overrides,
+  }
+}
+
+describe('ArkmeTimelinePublicNote', () => {
+  let host: HTMLDivElement
+  let root: Root
+  let store: TimelineWorldCardStore
+
+  beforeEach(() => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    host = document.createElement('div')
+    document.body.append(host)
+    root = createRoot(host)
+    mocks.read.mockReset().mockResolvedValue(makeNote())
+    vi.mocked(callArkme).mockReset().mockResolvedValue({ items: [], total: 0, hasMore: false } as never)
+    store = new TimelineWorldCardStore({
+      readRecord: (ref, signal) => mocks.read(ref, signal),
+      debounceMillis: 0,
+      bindGlobals: false,
+    })
+  })
+
+  afterEach(async () => {
+    await act(async () => root.unmount())
+    store.dispose()
+    host.remove()
+    vi.unstubAllGlobals()
+  })
+
+  it('hydrates inline World content card in group chat with sender name, header, body, footer, and invokes onOpenDetail', async () => {
+    const onOpenDetail = vi.fn()
+    await act(async () => {
+      root.render(
+        <ArkmeTimelinePublicNote
+          recordRef="opaque-timeline-ref"
+          authorName="小明"
+          memberName="研发-小明"
+          isGroup
+          accountKey="prod:11"
+          store={store}
+          onOpenDetail={onOpenDetail}
+        />,
+      )
+    })
+
+    expect(mocks.read).toHaveBeenCalledWith('opaque-timeline-ref', expect.any(AbortSignal))
+    const card = document.querySelector<HTMLButtonElement>('[data-arkme-world-timeline-card="loaded"]')
+    expect(card).not.toBeNull()
+    expect(card?.getAttribute('data-world-record-ref')).toBe('world-ref')
+    expect(card?.hasAttribute('data-world-detail-content')).toBe(false)
+    expect(document.body.textContent).toContain('研发-小明')
+    expect(document.body.textContent).toContain('发到了世界')
+    expect(document.body.textContent).toContain('周末徒步记录')
+    expect(document.body.textContent).toContain('世界中的完整正文')
+    expect(document.body.textContent).toContain('回应 3')
+    expect(document.body.textContent).toContain('查看')
+
+    await act(async () => card!.click())
+    expect(onOpenDetail).toHaveBeenCalledWith(expect.objectContaining({ recordRef: 'world-ref', authorName: '研发-小明' }), 'opaque-timeline-ref')
+  })
+
+  it('omits top sender name for private chat and right-aligned own posts, and sanitizes legacy Arkme用户 fallback', async () => {
+    mocks.read.mockResolvedValueOnce(makeNote({ isSelf: true, authorName: '我' }))
+    await act(async () => {
+      root.render(
+        <ArkmeTimelinePublicNote
+          recordRef="own-ref"
+          authorName="我"
+          memberName="我自己"
+          isGroup
+          isOwn
+          accountKey="prod:11"
+          store={store}
+        />,
+      )
+    })
+    expect(document.body.textContent).not.toContain('我自己')
+    const ownRow = host.firstElementChild as HTMLElement
+    expect(ownRow.style.justifyContent).toBe('flex-end')
+
+    mocks.read.mockResolvedValueOnce(makeNote({ authorName: 'Arkme用户', textContent: '私聊世界卡片' }))
+    await act(async () => {
+      root.render(
+        <ArkmeTimelinePublicNote
+          recordRef="dm-ref"
+          authorName="Arkme用户"
+          isGroup={false}
+          accountKey="prod:11"
+          store={store}
+        />,
+      )
+    })
+    expect(document.body.textContent).toContain('私聊世界卡片')
+    expect(document.body.textContent).not.toContain('Arkme用户')
+  })
+
+  it('opens seeded fallback dialog when onOpenDetail is omitted and restores focus on close', async () => {
+    await act(async () => {
+      root.render(
+        <ArkmeTimelinePublicNote
+          recordRef="opaque-timeline-ref"
+          authorName="小明"
+          accountKey="prod:11"
+          store={store}
+        />,
+      )
+    })
+    const card = document.querySelector<HTMLButtonElement>('[data-arkme-world-timeline-card="loaded"]')!
+    card.focus()
+    await act(async () => card.click())
+    expect(document.querySelector('[aria-label="公开快记详情"]')).not.toBeNull()
+    expect(document.body.textContent).toContain('世界中的完整正文')
+
+    const closeBtn = document.querySelector<HTMLButtonElement>('[aria-label="关闭公开快记详情"]')!
+    await act(async () => closeBtn.click())
+    expect(document.querySelector('[aria-label="公开快记详情"]')).toBeNull()
+    expect(document.activeElement).toBe(card)
+  })
+
+  it('renders non-clickable unavailable state on authoritative 404/10004 withdrawal without exposing content', async () => {
+    mocks.read.mockRejectedValueOnce(new ArkmeClientError({ code: 'arkme-code-10004', message: '已取消公开', retryable: false }))
+    await act(async () => {
+      root.render(
+        <ArkmeTimelinePublicNote
+          recordRef="withdrawn-ref"
+          authorName="小明"
+          isGroup
+          accountKey="prod:11"
+          store={store}
+        />,
+      )
+    })
+    const card = document.querySelector('[data-arkme-world-timeline-card="unavailable"]')
+    expect(card).not.toBeNull()
+    expect(card?.tagName).toBe('DIV')
+    expect(document.body.textContent).toContain('这条内容已不可查看')
+    expect(document.body.textContent).not.toContain('世界中的完整正文')
+  })
+
+  it('renders retryable error state on transient network failure and recovers on retry click', async () => {
+    mocks.read
+      .mockRejectedValueOnce(new Error('网络波动'))
+      .mockResolvedValueOnce(makeNote({ textContent: '重试后成功加载' }))
+    await act(async () => {
+      root.render(
+        <ArkmeTimelinePublicNote
+          recordRef="flaky-ref"
+          authorName="小明"
+          isGroup
+          accountKey="prod:11"
+          store={store}
+        />,
+      )
+    })
+    const alert = document.querySelector('[data-arkme-world-timeline-card="error"]')
+    expect(alert).not.toBeNull()
+    expect(alert?.textContent).toContain('网络波动')
+
+    const retryBtn = alert!.querySelector('button')!
+    await act(async () => retryBtn.click())
+    expect(document.querySelector('[data-arkme-world-timeline-card="loaded"]')).not.toBeNull()
+    expect(document.body.textContent).toContain('重试后成功加载')
+  })
+
+  it('renders multi-image +N overflow, video duration badge, voice pill, music/theme/sticker chips, and empty fallback', async () => {
+    mocks.read.mockResolvedValueOnce(makeNote({
+      headline: '',
+      textContent: '一起听歌',
+      imageRefs: ['img-1', 'img-2'],
+      imageCount: 2,
+      videoCount: 2,
+      videoPreviews: [
+        { previewRef: 'vid-1', durationSeconds: 18 },
+        { previewRef: 'vid-2', durationSeconds: 65 },
+      ],
+      voiceCount: 1,
+      voiceDurations: [32],
+      musicPublication: { title: '晚风', description: '傍晚的散步曲', lyricPreview: '微风吹过' },
+    }))
+    await act(async () => {
+      root.render(
+        <ArkmeTimelinePublicNote
+          recordRef="rich-ref"
+          authorName="小明"
+          isGroup
+          accountKey="prod:11"
+          store={store}
+        />,
+      )
+    })
+    expect(document.body.textContent).toContain('傍晚的散步曲')
+    expect(document.body.textContent).toContain('AI 音乐「晚风」')
+    expect(document.body.textContent).toContain('+1')
+    expect(document.body.textContent).toContain('语音 0:32')
+
+    mocks.read.mockResolvedValueOnce(makeNote({
+      headline: '',
+      textContent: '',
+      extendCount: 0,
+    }))
+    await act(async () => {
+      root.render(
+        <ArkmeTimelinePublicNote
+          recordRef="empty-ref"
+          authorName="小明"
+          isGroup
+          accountKey="prod:11"
+          store={store}
+        />,
+      )
+    })
+    expect(document.body.textContent).toContain('发布了一条内容')
+  })
+
+  it('computes helper text stripping, chips, media merging, clock, and relative time accurately', () => {
+    expect(formatWorldMediaClock(0)).toBe('0:00')
+    expect(formatWorldMediaClock(65)).toBe('1:05')
+    expect(worldPostRelativeTime(10_000, 30_000)).toBe('刚刚')
+    expect(worldPostRelativeTime(0, 600_000)).toBe('')
+    expect(worldPostRelativeTime(100_000, 100_000 + 5 * 60_000)).toBe('5分钟前')
+    expect(worldPostRelativeTime(100_000, 100_000 + 2 * 3600_000)).toBe('2小时前')
+    expect(worldPostRelativeTime(100_000, 100_000 + 3 * 86400_000)).toBe('3天前')
+
+    const themeNote = makeNote({
+      textContent: '换了个新配色\nhttps://jiwo.cc/s/abc123#theme',
+      themePublication: { name: '午夜蓝', shareUrl: 'https://jiwo.cc/s/abc123#theme' },
+    })
+    expect(worldTimelineCardVisibleText(themeNote)).toBe('换了个新配色')
+    expect(worldTimelineCardLinkChip(themeNote)).toEqual({ kind: 'theme', label: '聊天主题「午夜蓝」' })
+
+    const musicLyricNote = makeNote({
+      textContent: '发布了 AI 音乐《No Dawn》\n点击链接收听完整音乐与歌词：\nhttps://jiwo.cc/app/share/music/musshare_123',
+      musicPublication: { title: 'No Dawn', description: '', lyricPreview: '' },
+    })
+    expect(worldTimelineCardVisibleText(musicLyricNote)).toBe('发布了 AI 音乐《No Dawn》')
+    expect(worldTimelineCardLinkChip(musicLyricNote)).toEqual({ kind: 'music', label: 'AI 音乐「No Dawn」' })
+
+    const musicWithLyric = makeNote({
+      textContent: '',
+      musicPublication: { title: '星河', description: '', lyricPreview: '抬头看见银河' },
+    })
+    expect(worldTimelineCardVisibleText(musicWithLyric)).toBe('「抬头看见银河」')
+    expect(worldTimelineCardLinkChip(musicWithLyric)).toEqual({ kind: 'music', label: 'AI 音乐「星河」' })
+
+    const aiVideoNote = makeNote({
+      textContent: '🎬 发布了 AI 视频《测试图片生成视频效果》 · 电影纪实\n点击链接观看完整视频：\nhttps://jiwo.cc/app/share/video/vidshare_123',
+      videoPublication: { title: '测试图片生成视频效果', description: '', aigcLabeled: true },
+    })
+    expect(worldTimelineCardVisibleText(aiVideoNote)).toBe('🎬 发布了 AI 视频《测试图片生成视频效果》 · 电影纪实')
+    expect(worldTimelineCardLinkChip(aiVideoNote)).toEqual({ kind: 'video', label: 'AI 视频「测试图片生成视频效果」' })
+
+    const media = worldTimelineCardMediaItems(makeNote({
+      imageRefs: ['img-a'],
+      imageCount: 1,
+      videoCount: 2,
+      videoPreviews: [{ previewRef: 'vid-a', durationSeconds: 15 }],
+    }))
+    expect(media).toEqual([
+      { previewRef: 'img-a', isVideo: false, durationSeconds: 0 },
+      { previewRef: 'vid-a', isVideo: true, durationSeconds: 15 },
+      { isVideo: true, durationSeconds: 0 },
+    ])
+  })
+
+  it('renders WorldStructuredDetailFallback only for pure structured publications with empty text', async () => {
+    await act(async () => {
+      root.render(
+        <WorldStructuredDetailFallback
+          item={makeNote({
+            headline: '',
+            textContent: '',
+            imageRefs: [],
+            musicPublication: { title: '星海', description: '', lyricPreview: '银河垂落窗台', coverRef: 'music-cover' },
+          })}
+        />,
+      )
+    })
+    expect(host.querySelector('[data-arkme-world-structured-detail-fallback="true"]')).not.toBeNull()
+    expect(host.textContent).toContain('AI 音乐「星海」')
+    expect(host.textContent).toContain('「银河垂落窗台」')
+    expect(host.querySelector('img')?.getAttribute('src')).toBe('data:image/png;base64,music-cover')
+
+    await act(async () => {
+      root.render(
+        <WorldStructuredDetailFallback
+          item={makeNote({
+            textContent: '已有正文',
+            musicPublication: { title: '星海', description: '', lyricPreview: '银河垂落窗台' },
+          })}
+        />,
+      )
+    })
+    expect(host.querySelector('[data-arkme-world-structured-detail-fallback="true"]')).toBeNull()
+  })
+
+  it('uses durable readRecordRef in ArkmeWorldRecordDetail and adopts refreshed live item.recordRef', async () => {
+    const renderedRefs: string[] = []
+    vi.mocked(callArkme).mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'world.record.read') {
+        expect(params).toEqual({ recordRef: 'atw1.durable-token' })
+        return makeNote({ recordRef: 'arkme-world-record-v1.fresh-live-ref', textContent: '重验成功' })
+      }
+      return []
+    })
+
+    await act(async () => {
+      root.render(
+        <ArkmeWorldRecordDetail
+          item={makeNote({ recordRef: 'arkme-world-record-v1.expired-15m-ref', textContent: '缓存内容' })}
+          readRecordRef="atw1.durable-token"
+          onClose={() => {}}
+          renderAvatar={() => null}
+          renderContent={item => {
+            renderedRefs.push(item.recordRef)
+            return <div data-rendered-ref={item.recordRef}>{item.textContent}</div>
+          }}
+        />,
+      )
+    })
+    await act(async () => { await Promise.resolve(); await Promise.resolve() })
+
+    expect(renderedRefs).toContain('arkme-world-record-v1.fresh-live-ref')
+    expect(host.querySelector('[data-rendered-ref]')?.getAttribute('data-rendered-ref')).toBe('arkme-world-record-v1.fresh-live-ref')
+    expect(host.textContent).toContain('重验成功')
+  })
 })

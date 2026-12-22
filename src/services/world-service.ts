@@ -1,4 +1,5 @@
 // PARITY_SPEC: docs/feature-parity/world-notification-fast-jump-and-identity.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+// PARITY_SPEC: docs/feature-parity/chat-world-update-card.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { recordOwnerId, type RecordOwnerId } from '../record-owner-id.js'
 import {worldSoundProjection} from './world-sound-service.js'
 import { TimelineTokenCodec } from './timeline-token.js'
@@ -515,7 +516,12 @@ export class WorldService {
     const raw = await this.runtime.post<Record<string, unknown>>(
       this.runtime.config.worldBaseUrl, '/api/public/v1/world/read',
       { record_uid: recordUid }, undefined, [200], signal, false, { lane: 'interactive-read' },
-    )
+    ).catch(error => {
+      if (error instanceof ArkmePluginError && (error.code === 'arkme-code-404' || error.code === 'arkme-code-10004' || error.upstreamStatus === 404)) {
+        throw new ArkmePluginError('world-record-unavailable', '这条公开快记已不可用', false, 404)
+      }
+      throw error
+    })
     const mixed = this.mixedItem(raw)
     const isOwnRoot = !mixed.team_author && Math.trunc(numberValue(mixed.user_id)) === session.userId && isTopLevelWorldRecord(mixed) && isPublicRecordUid(recordUid)
     const ownPoliciesPromise = isOwnRoot
@@ -1867,9 +1873,52 @@ export class WorldService {
       extensionShare = await this.extensionPublicationShare(extensionId, signal, options.extensionShareLane)
     }
     const rawImages = listValue(item.images).map(stringValue).map(value => value.trim()).filter(value => value !== '')
-    const videoCount = listValue(item.videos).length
+    const rawVideos = listValue(item.videos).map(stringValue).map(value => value.trim())
+    const rawVideoPreviews = listValue(item.video_previews).map(stringValue).map(value => value.trim())
+    const rawVideoVariants = listValue(item.video_variants).map(objectValue)
+    const rawVideoDurations = listValue(item.video_durations)
+    const rawVoiceDurations = listValue(item.voice_durations)
+    const normalizeDurationSeconds = (value: unknown): number => {
+      const parsed = typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value.trim()) : Number.NaN
+      if (!Number.isFinite(parsed) || parsed <= 0) return 0
+      return parsed > 10_000 ? Math.round(parsed / 1000) : Math.trunc(parsed)
+    }
+    const rawMusicPublication = objectValue(item.music_publication)
+    const musicTitle = stringValue(rawMusicPublication.title).trim()
+    const musicDescription = stringValue(rawMusicPublication.description).trim()
+    const musicLyricPreview = stringValue(rawMusicPublication.lyric_preview).trim()
+    const musicCoverUrl = stringValue(rawMusicPublication.cover_url).trim()
+    const musicDurationMs = numberValue(rawMusicPublication.duration_ms)
+    const musicDurationSeconds = Number.isFinite(musicDurationMs) && musicDurationMs > 0 ? Math.round(musicDurationMs / 1000) : undefined
+    const hasMusicPublication = recordType === 'music_publication'
+      || stringValue(rawMusicPublication.work_id).trim() !== ''
+      || musicTitle !== '' || musicDescription !== '' || musicLyricPreview !== ''
+    const rawThemePublication = objectValue(item.theme_publication)
+    const themeName = stringValue(rawThemePublication.name).trim()
+    const themeShareUrl = stringValue(rawThemePublication.share_url).trim()
+    const hasThemePublication = recordType === 'theme_publication'
+      || stringValue(rawThemePublication.share_sid).trim() !== ''
+      || themeName !== ''
+    const rawVideoPublication = objectValue(item.video_publication)
+    const videoPubTitle = stringValue(rawVideoPublication.title).trim()
+    const videoPubDescription = stringValue(rawVideoPublication.description).trim()
+    const videoPubCoverUrl = stringValue(rawVideoPublication.cover_url).trim()
+    const videoPubDurationMs = numberValue(rawVideoPublication.duration_ms)
+    const videoPubDurationSeconds = Number.isFinite(videoPubDurationMs) && videoPubDurationMs > 0 ? Math.round(videoPubDurationMs / 1000) : undefined
+    const hasVideoPublication = recordType === 'video_publication'
+      || stringValue(rawVideoPublication.work_id).trim() !== ''
+    const isSoundExcerpt = recordType === 'sound_excerpt' && Object.keys(objectValue(item.sound_excerpt)).length > 0
+    const hasTrustedVideoPubCover = hasVideoPublication && videoPubCoverUrl !== '' && this.isTrustedWorldImageUrl(videoPubCoverUrl, true)
+    const videoSlotCount = Math.max(
+      rawVideos.length,
+      rawVideoPreviews.length,
+      rawVideoVariants.length,
+      hasTrustedVideoPubCover ? 1 : 0,
+    )
+    const videoCount = Math.max(listValue(item.videos).length, videoSlotCount)
     const voiceCount = listValue(item.voices).length
-    if (recordUid === '' || (!isExtensionPublication && textContent === '' && headline === '' && rawImages.length + videoCount + voiceCount === 0)) {
+    const hasStructuredPublication = isExtensionPublication || isSoundExcerpt || hasMusicPublication || hasThemePublication || hasVideoPublication
+    if (recordUid === '' || (!hasStructuredPublication && textContent === '' && headline === '' && rawImages.length + videoCount + voiceCount === 0)) {
       return undefined
     }
     const ownerUserId = Math.trunc(numberValue(item.user_id))
@@ -1879,6 +1928,36 @@ export class WorldService {
       : rawAvatar
     const avatarFallback = worldPhoneDefaultAvatar(rawAvatar)
     const imageRefs = await this.publicImageRefs(rawImages, viewerUserId, recordUid)
+    const videoPreviews: import('../types.js').ArkmeWorldVideoPreview[] = []
+    for (let index = 0; index < videoSlotCount; index++) {
+      const explicitPreview = rawVideoPreviews[index] ?? ''
+      const variant = rawVideoVariants[index]
+      const variantPoster = variant ? stringValue(variant.poster_url).trim() : ''
+      const fallbackPubCover = index === 0 ? videoPubCoverUrl : ''
+      // Never fall back preview to raw video URL; only seal image/poster cover URLs.
+      const previewUrl = explicitPreview || variantPoster || fallbackPubCover
+      const hasVideoSource = Boolean(
+        (rawVideos[index] ?? '') !== ''
+        || (variant && (stringValue(variant.h264_url).trim() !== '' || stringValue(variant.hevc_url).trim() !== '' || variantPoster !== ''))
+        || (index === 0 && hasVideoPublication && (stringValue(rawVideoPublication.video_url).trim() !== '' || videoPubCoverUrl !== '')),
+      )
+      if (!hasVideoSource && previewUrl === '') continue
+      const previewRef = previewUrl !== '' && this.isTrustedWorldImageUrl(previewUrl, true)
+        ? await this.sealWorldImageRef(viewerUserId, previewUrl, `record:${recordUid}:video-preview:${String(index)}:${worldImageAssetIdentity(previewUrl)}`)
+        : undefined
+      const durationSeconds = normalizeDurationSeconds(rawVideoDurations[index]) || (index === 0 ? (videoPubDurationSeconds ?? 0) : 0)
+      videoPreviews.push({
+        ...(previewRef === undefined ? {} : { previewRef }),
+        durationSeconds,
+      })
+    }
+    const voiceDurations = rawVoiceDurations.map(normalizeDurationSeconds)
+    const musicCoverRef = hasMusicPublication && musicCoverUrl !== '' && this.isTrustedWorldImageUrl(musicCoverUrl, true)
+      ? await this.sealWorldImageRef(viewerUserId, musicCoverUrl, `record:${recordUid}:music-cover:${worldImageAssetIdentity(musicCoverUrl)}`)
+      : undefined
+    const videoPubCoverRef = hasVideoPublication && videoPubCoverUrl !== '' && this.isTrustedWorldImageUrl(videoPubCoverUrl, true)
+      ? await this.sealWorldImageRef(viewerUserId, videoPubCoverUrl, `record:${recordUid}:video-pub-cover:${worldImageAssetIdentity(videoPubCoverUrl)}`)
+      : undefined
     const avatarRef = this.isTrustedWorldImageUrl(avatarUrl)
       ? await this.sealWorldImageRef(
         viewerUserId,
@@ -1894,7 +1973,7 @@ export class WorldService {
         videoCount,
         voiceCount,
         ...(() => {
-          const textPreview = optionalTrimmedText(headline || textContent, 80)
+          const textPreview = optionalTrimmedText(headline || textContent || musicTitle || themeName || videoPubTitle, 80)
           return textPreview === undefined ? {} : { textPreview }
         })(),
       })
@@ -1905,12 +1984,24 @@ export class WorldService {
     const accountAllowExternalIndex = isSelf && typeof options.accountAllowExternalIndex === 'boolean'
       ? options.accountAllowExternalIndex
       : undefined
+    const normalizedRecordType = isExtensionPublication
+      ? 'extension_publication' as const
+      : isSoundExcerpt
+        ? 'sound_excerpt' as const
+        : hasMusicPublication
+          ? 'music_publication' as const
+          : hasThemePublication
+            ? 'theme_publication' as const
+            : hasVideoPublication
+              ? 'video_publication' as const
+              : undefined
     return {
       recordRef,
       ...(isSelf ? { isSelf: true } : {}),
       ...(externalIndexPolicy === undefined ? {} : { externalIndexPolicy }),
       ...(accountAllowExternalIndex === undefined ? {} : { accountAllowExternalIndex }),
-      ...(recordType==='sound_excerpt'?{recordType:'sound_excerpt' as const,soundExcerpt:this.soundExcerpt(item.sound_excerpt,viewerUserId,recordUid),soundStatus:item.is_public===false?'withdrawn' as const:[2,3].includes(Number(item.check_status))?'published' as const:Number(item.check_status)===4?'rejected' as const:'pending' as const}:{}),
+      ...(normalizedRecordType === undefined ? {} : { recordType: normalizedRecordType }),
+      ...(isSoundExcerpt?{soundExcerpt:this.soundExcerpt(item.sound_excerpt,viewerUserId,recordUid),soundStatus:item.is_public===false?'withdrawn' as const:[2,3].includes(Number(item.check_status))?'published' as const:Number(item.check_status)===4?'rejected' as const:'pending' as const}:{}),
       ...(item.team_author ? { publisher: await this.publicPublisher(item, viewerUserId, resolvedAvatars) } : {}),
       ...(item.team_author ? { teamAuthor: objectValue(item.team_author) as { jotmoId: string; name: string } } : {}),
       localReactionTarget: await localWorldReactionTarget(this.runtime, viewerUserId, recordUid, createHash('sha256').update(JSON.stringify({ headline, textContent, templateKind: item.template_kind,
@@ -1933,10 +2024,35 @@ export class WorldService {
       imageRefs,
       imageCount: rawImages.length,
       videoCount,
+      ...(videoPreviews.length > 0 ? { videoPreviews } : {}),
       voiceCount,
+      ...(voiceDurations.length > 0 ? { voiceDurations } : {}),
       extendCount: Math.max(0, Math.trunc(numberValue(item.extend_count))),
+      ...(hasMusicPublication ? {
+        musicPublication: {
+          title: musicTitle,
+          description: musicDescription,
+          lyricPreview: musicLyricPreview,
+          ...(musicCoverRef === undefined ? {} : { coverRef: musicCoverRef }),
+          ...(musicDurationSeconds === undefined ? {} : { durationSeconds: musicDurationSeconds }),
+        },
+      } : {}),
+      ...(hasThemePublication ? {
+        themePublication: {
+          name: themeName,
+          ...(themeShareUrl === '' ? {} : { shareUrl: themeShareUrl }),
+        },
+      } : {}),
+      ...(hasVideoPublication ? {
+        videoPublication: {
+          title: videoPubTitle,
+          description: videoPubDescription,
+          ...(videoPubCoverRef === undefined ? {} : { coverRef: videoPubCoverRef }),
+          ...(videoPubDurationSeconds === undefined ? {} : { durationSeconds: videoPubDurationSeconds }),
+          ...(rawVideoPublication.aigc_labeled === true ? { aigcLabeled: true } : {}),
+        },
+      } : {}),
       ...(isExtensionPublication ? {
-        recordType: 'extension_publication' as const,
         extensionPublication: {
           extensionId,
           version: stringValue(rawExtensionPublication.version).trim(),
