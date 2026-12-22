@@ -43,7 +43,7 @@ import { useWorldPublishHost } from './WorldPublishHost.js'
 import { openWorldPublish } from './world-publish-entry.js'
 import { registerLocalSnapshotForward, type LocalForwardPreview } from './local-snapshot-forward.js'
 import {SharePrivateChat} from './TeamExternalChats.js'
-import { cancelConversationFollow, followConversationBottom, scrollConversationTo } from './conversation-bottom-follow.js'
+import { cancelConversationFollow, followConversationBottom, isConversationFollowing, retargetConversationScroll, scrollConversationTo } from './conversation-bottom-follow.js'
 import { usePrivateMessageDnd } from './private-message-dnd.js'
 import { CopyLinkSnapshotContent } from './CopyLinkSnapshotContent.js'
 import { recordingShareTitle } from '../recording-forward-presentation.js'
@@ -5465,6 +5465,10 @@ export function ArkmeSurface({
           // Match the around-message path even when the target was already cached.
           pendingViewportRestoreRef.current = undefined
           viewportRestoreIntentRef.current = false
+          targetReactionAbortRef.current?.abort()
+          targetReactionAbortRef.current = undefined
+          reactionLayoutCorrectionRef.current?.()
+          reactionLayoutCorrectionRef.current = undefined
           const calendarLocate = ownsCalendarNavigation(target.revision)
           cancelConversationFollow(body)
           const top = arkmeConversationTargetScrollTop(body, row, calendarLocate || target.firstUnread ? 'start' : 'center')
@@ -5499,8 +5503,11 @@ export function ArkmeSurface({
             const calendarLocate = ownsCalendarNavigation(target.revision)
             reactionLayoutCorrectionRef.current?.()
             reactionLayoutCorrectionRef.current = watchReactionLayoutCorrection(body, row, () => {
-              if (bodyRef.current !== body) return
-              body.scrollTo({ top: arkmeConversationTargetScrollTop(body, row, calendarLocate || target.firstUnread ? 'start' : 'center'), behavior: 'auto' })
+              if (bodyRef.current !== body || isConversationFollowing(body)) return
+              const correctedTop = arkmeConversationTargetScrollTop(body, row, calendarLocate || target.firstUnread ? 'start' : 'center')
+              if (retargetConversationScroll(body, correctedTop)) return
+              cancelConversationFollow(body)
+              body.scrollTo({ top: correctedTop, behavior: 'auto' })
             })
           }
         }

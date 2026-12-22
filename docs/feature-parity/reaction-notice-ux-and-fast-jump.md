@@ -1,6 +1,6 @@
-# 桌面端会话列表表态角标防误触、就地分批已读与极速跳转 v1
+# 桌面端会话列表表态角标防误触、就地分批已读与极速跳转 v2
 
-> 最新编辑时间：2026-12-22 17:15 (UTC+08:00)
+> 最新编辑时间：2026-12-22 18:15 (UTC+08:00)
 
 本契约沉淀桌面端（`arkme-dsh-plugin`）对会话列表右下角「表态」角标与副框体验、批量消除与点击跳转性能的统一口径与避坑清单，供后续跨端对齐先读后改。
 
@@ -51,6 +51,7 @@
 1. **单条 `✓` 消除时的 `onBlur` 误关浮窗**：单条乐观移除会导致按钮卸载、`relatedTarget === null`，因此浮窗 `onBlur` 仅在 `event.relatedTarget !== null && !inside(event.relatedTarget)` 时关闭，外部点击由 `document` `pointerdown` 处理。
 2. **跳转 `consumeConversationTarget` 误杀异步表态预热**：消息定位完成会立刻清理 `ui.conversationTarget`，因此单目标交互表态 `AbortController` 与 `watchReactionLayoutCorrection` 清理函数必须挂在组件级 ref（随切会话/新导航/卸载释放），绝不可绑在 `conversationTarget` effect 的局部清理中。
 3. **无 `hasMore` 时不额外补刷**：`hasMore === false` 时 `seen()` 已本地同步剔除确认项，不再多发一次冗余 `notifications` 查询。
+4. **表态异步校正不得与 180ms `scrollConversationTo` 动画竞争**：跳转已加载消息若在 `scrollConversationTo` 180ms 补间动画期间完成表态水合，直接调用 `body.scrollTo()` 会被后续动画帧覆盖回旧坐标；校正时必须优先通过 `retargetConversationScroll(body, correctedTop)` 重定向在途补间并保留原 `finished` 回调（仅在无在途非跟底补间时回退到 `cancelConversationFollow` + `body.scrollTo`），同时避免干扰 `followConversationBottom`。
 
 ## 5. 跨端验收检查项
 
