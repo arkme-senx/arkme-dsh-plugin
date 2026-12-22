@@ -145,6 +145,16 @@ export function getCachedDingTalkArchiveSummary(accountKey: string | undefined):
   return currentCache.summary
 }
 
+function isValidDingTalkArchiveSummary(value: unknown): value is ArkmeDingTalkArchiveSummary {
+  if (!value || typeof value !== 'object') return false
+  const record = value as Partial<ArkmeDingTalkArchiveSummary>
+  return (record.state === 'importing' || record.state === 'ready' || record.state === 'empty' || record.state === 'disabled')
+    && typeof record.completedBatches === 'number'
+    && typeof record.completedMessages === 'number'
+    && typeof record.uploadingReceived === 'number'
+    && typeof record.uploadingTotal === 'number'
+}
+
 export async function refreshDingTalkArchiveSummary(
   accountKey: string | undefined,
   options: { force?: boolean } = {},
@@ -169,6 +179,7 @@ export async function refreshDingTalkArchiveSummary(
     try {
       const next = await callArkme<ArkmeDingTalkArchiveSummary>('dingtalk.archive.summary', {}, controller.signal)
       if (controller.signal.aborted || currentCache?.accountKey !== accountKey) return undefined
+      if (!isValidDingTalkArchiveSummary(next)) return undefined
       currentCache = {
         accountKey,
         summary: next,

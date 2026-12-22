@@ -5,7 +5,7 @@ import type { ArkmeDingTalkArchiveSummary } from '../dingtalk-archive-contract.j
 import { dingTalkImportingPercent, isDingTalkImportStalled } from './dingtalk-archive-store.js'
 
 function formatCount(value: number): string {
-  return value.toLocaleString('zh-CN')
+  return Number.isFinite(value) ? value.toLocaleString('zh-CN') : '0'
 }
 
 function completedSubtitle(summary: ArkmeDingTalkArchiveSummary): string {
@@ -27,7 +27,7 @@ export function ArkmeDingTalkArchiveSidebarEntry({
   selected: boolean
   onClick(): void
 }) {
-  if (!summary || summary.state === 'disabled' || summary.state === 'empty') {
+  if (!summary || (summary.state !== 'importing' && summary.state !== 'ready')) {
     return null
   }
   const importing = summary.state === 'importing'

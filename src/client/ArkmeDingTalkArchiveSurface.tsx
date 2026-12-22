@@ -856,6 +856,8 @@ export function ArkmeDingTalkArchiveSurface({
   const pct = summary ? dingTalkImportingPercent(summary) : 0
   const stalled = summary ? isDingTalkImportStalled(summary) : false
 
+  if (!active && !hasLoadedOnce) return null
+
   return (
     <section
       data-sensitive="true"
