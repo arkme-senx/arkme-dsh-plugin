@@ -5,6 +5,7 @@ import type { TeamGroupInvite, TeamWorkspaceEntry, TeamWorkspacePage, TeamWorksp
 export const TEAM_WORKSPACE_FRESH_MS = 30_000
 export const TEAM_WORKSPACE_PERSIST_TTL_MS = 24 * 60 * 60 * 1000
 export const TEAM_WORKSPACE_CACHE_PREFIX = 'dsh-arkme:team-workspace:v1:'
+export const TEAM_FOLDERS_CACHE_PREFIX = 'dsh-arkme:team-folders:v1:'
 
 const MAX_ACCOUNTS = 8
 const MAX_TEAMS_PER_ACCOUNT = 20
@@ -415,6 +416,7 @@ export function clearTeamWorkspaceCache(
   if (options?.clearPersisted) {
     const target = storageOrUndefined(options.storage)
     try { target?.removeItem(`${TEAM_WORKSPACE_CACHE_PREFIX}${accountKey}`) } catch { /* optional */ }
+    try { target?.removeItem(`${TEAM_FOLDERS_CACHE_PREFIX}${accountKey}`) } catch { /* optional */ }
   }
 }
 
@@ -431,11 +433,133 @@ export function resetTeamWorkspaceCache(
       const staleKeys: string[] = []
       for (let i = 0; i < target.length; i += 1) {
         const key = target.key(i)
-        if (key?.startsWith(TEAM_WORKSPACE_CACHE_PREFIX) === true) staleKeys.push(key)
+        if (key?.startsWith(TEAM_WORKSPACE_CACHE_PREFIX) === true || key?.startsWith(TEAM_FOLDERS_CACHE_PREFIX) === true) staleKeys.push(key)
       }
       for (const key of staleKeys) target.removeItem(key)
     } catch { /* optional */ }
   }
+}
+
+interface PersistedWorkspaceFoldersPayload {
+  version: 1
+  accountKey: string
+  savedAt: number
+  folders: TeamWorkspaceFolder[]
+}
+
+function isValidPersistedFolderGroup(raw: unknown): raw is TeamWorkspaceFolder['groups'][number] {
+  if (!raw || typeof raw !== 'object') return false
+  const g = raw as Record<string, unknown>
+  if (typeof g.sourceKey !== 'string' || g.sourceKey === '') return false
+  if (typeof g.unread !== 'number' || !Number.isFinite(g.unread) || g.unread < 0) return false
+  if (typeof g.lastSeq !== 'number' || !Number.isFinite(g.lastSeq) || g.lastSeq < 0) return false
+  if (g.muted !== undefined && typeof g.muted !== 'boolean') return false
+  if (g.privacyLocked !== undefined && typeof g.privacyLocked !== 'boolean') return false
+  if (g.effectiveUnread !== undefined && (typeof g.effectiveUnread !== 'number' || !Number.isFinite(g.effectiveUnread) || g.effectiveUnread < 0)) return false
+  if (g.hasPersonalMembership !== undefined && typeof g.hasPersonalMembership !== 'boolean') return false
+  if (g.ownerKind !== undefined && g.ownerKind !== 'user' && g.ownerKind !== 'team') return false
+  if (g.membershipRole !== undefined && g.membershipRole !== 'owner' && g.membershipRole !== 'member') return false
+  if (g.isOwnerTeam !== undefined && typeof g.isOwnerTeam !== 'boolean') return false
+  return true
+}
+
+function isValidPersistedFolder(raw: unknown): raw is TeamWorkspaceFolder {
+  if (!raw || typeof raw !== 'object') return false
+  const f = raw as Record<string, unknown>
+  const ch = f.channel as Record<string, unknown> | undefined
+  if (!ch || typeof ch !== 'object' || typeof ch.jotmoId !== 'string' || ch.jotmoId === '' || typeof ch.name !== 'string') return false
+  if (typeof f.activityAt !== 'number' || !Number.isFinite(f.activityAt)) return false
+  if (typeof f.unread !== 'number' || !Number.isFinite(f.unread) || f.unread < 0) return false
+  if (typeof f.groupCount !== 'number' || !Number.isFinite(f.groupCount) || f.groupCount < 0) return false
+  if (typeof f.hasPublished !== 'boolean') return false
+  if (f.preview !== undefined && typeof f.preview !== 'string') return false
+  if (f.effectiveUnread !== undefined && (typeof f.effectiveUnread !== 'number' || !Number.isFinite(f.effectiveUnread) || f.effectiveUnread < 0)) return false
+  if (f.hasMutedUnread !== undefined && typeof f.hasMutedUnread !== 'boolean') return false
+  if (!Array.isArray(f.groups) || !f.groups.every(isValidPersistedFolderGroup)) return false
+  return true
+}
+
+/**
+ * Cold-start L2 persistence for sanitized TeamWorkspaceFolder summaries (omits plaintext
+ * previews so privacy-locked text never lands in localStorage, while preserving owned-team
+ * `sourceKey`s so frame-0 sidebar folding has zero flicker).
+ */
+export function readCachedTeamWorkspaceFolders(
+  accountKey: string,
+  storage?: Storage,
+): TeamWorkspaceFolder[] | undefined {
+  if (!accountKey) return undefined
+  const target = storageOrUndefined(storage)
+  if (!target) return undefined
+  const cacheKey = `${TEAM_FOLDERS_CACHE_PREFIX}${accountKey}`
+  try {
+    const raw = target.getItem(cacheKey)
+    if (!raw) return undefined
+    const parsed = JSON.parse(raw) as Partial<PersistedWorkspaceFoldersPayload>
+    if (parsed?.version !== 1 || parsed.accountKey !== accountKey || !Array.isArray(parsed.folders)) {
+      target.removeItem(cacheKey)
+      return undefined
+    }
+    if (typeof parsed.savedAt !== 'number' || Date.now() - parsed.savedAt > TEAM_WORKSPACE_PERSIST_TTL_MS) {
+      target.removeItem(cacheKey)
+      return undefined
+    }
+    if (!parsed.folders.every(isValidPersistedFolder)) {
+      target.removeItem(cacheKey)
+      return undefined
+    }
+    return parsed.folders
+  } catch {
+    try { target.removeItem(cacheKey) } catch { /* optional */ }
+    return undefined
+  }
+}
+
+export function writeCachedTeamWorkspaceFolders(
+  accountKey: string,
+  folders: readonly TeamWorkspaceFolder[],
+  storage?: Storage,
+): void {
+  if (!accountKey) return
+  const target = storageOrUndefined(storage)
+  if (!target) return
+  try {
+    if (folders.length === 0) {
+      target.removeItem(`${TEAM_FOLDERS_CACHE_PREFIX}${accountKey}`)
+      return
+    }
+    const sanitized: TeamWorkspaceFolder[] = folders.slice(0, MAX_TEAMS_PER_ACCOUNT).map(folder => ({
+      channel: folder.channel,
+      activityAt: folder.activityAt,
+      unread: folder.unread,
+      ...(folder.effectiveUnread !== undefined ? { effectiveUnread: folder.effectiveUnread } : {}),
+      ...(folder.hasMutedUnread !== undefined ? { hasMutedUnread: folder.hasMutedUnread } : {}),
+      groupCount: folder.groupCount,
+      hasPublished: folder.hasPublished,
+      groups: folder.groups.map(group => ({
+        sourceKey: group.sourceKey,
+        unread: group.unread,
+        lastSeq: group.lastSeq,
+        ...(group.muted !== undefined ? { muted: group.muted } : {}),
+        ...(group.privacyLocked !== undefined ? { privacyLocked: group.privacyLocked } : {}),
+        ...(group.effectiveUnread !== undefined ? { effectiveUnread: group.effectiveUnread } : {}),
+        ...(group.hasPersonalMembership !== undefined ? { hasPersonalMembership: group.hasPersonalMembership } : {}),
+        ...(group.ownerKind !== undefined ? { ownerKind: group.ownerKind } : {}),
+        ...(group.membershipRole !== undefined ? { membershipRole: group.membershipRole } : {}),
+        ...(group.isOwnerTeam !== undefined ? { isOwnerTeam: group.isOwnerTeam } : {}),
+      })),
+    }))
+    const payload: PersistedWorkspaceFoldersPayload = {
+      version: 1,
+      accountKey,
+      savedAt: Date.now(),
+      folders: sanitized,
+    }
+    const serialized = JSON.stringify(payload)
+    if (serialized.length <= MAX_PERSISTED_BYTES) {
+      target.setItem(`${TEAM_FOLDERS_CACHE_PREFIX}${accountKey}`, serialized)
+    }
+  } catch { /* optional */ }
 }
 
 /** Lazily prewarms up to Top-3 active teams that have group chats so even the first click opens in 0ms. */

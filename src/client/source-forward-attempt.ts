@@ -8,6 +8,7 @@ export interface SourceForwardCommand {
   targetSourceRef?: string; targetConversationRef?: string;
   recordUid: string; relationUid: string; sendAtMillis: number; commentText?: string;
   representation?: TeamGroupIdentity['selection'];
+  speakAsPersonal?: boolean;
 }
 /** Freeze the source, comment, identity and representation before the first send. */
 export class SourceForwardAttempt {
@@ -20,7 +21,7 @@ export class SourceForwardAttempt {
   }
   get commentText() { return this.frozenComment }
   hasAttempt(key: string) { return this.deliveries.has(key) }
-  async send(target: ForwardTarget, comment: string, signal: AbortSignal, representation?: TeamGroupIdentity) {
+  async send(target: ForwardTarget, comment: string, signal: AbortSignal, representation?: TeamGroupIdentity, speakAsPersonal?: boolean) {
     signal.throwIfAborted()
     this.frozenComment ??= comment.trim()
     const key = forwardTargetKey(target)
@@ -31,6 +32,7 @@ export class SourceForwardAttempt {
         recordUid: crypto.randomUUID(), relationUid: crypto.randomUUID(), sendAtMillis: Date.now(),
         ...(this.frozenComment ? { commentText: this.frozenComment } : {}),
         ...(representation && target.kind === 'source' ? { representation: structuredClone(representation.selection) } : {}),
+        ...(speakAsPersonal && !representation && target.kind === 'source' ? { speakAsPersonal: true } : {}),
       } }
       this.deliveries.set(key, delivery)
     }

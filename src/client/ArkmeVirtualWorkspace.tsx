@@ -1781,9 +1781,39 @@ export function ArkmeNavigation({
     if (!active || !authenticated || revision === 0 || revision === unreadJumpHandledRef.current) return
     if (directory !== 'root') { void loadDirectory('root'); return }
     unreadJumpHandledRef.current = revision
-    const target = nextArkmeUnreadConversation(rootConversationRows.map(row => row.kind === 'source'
-      ? { ...row.source, key: arkmeSourceIdentityKey(row.source), refKey: row.source.sourceRef }
-      : { ...row.bot, key: conversationBotVisibilityKey(row.bot), refKey: `bot:${row.bot.botRef}` }), unreadJumpCursorRef.current)
+    type UnreadJumpCandidate = { key: string; refKey: string; unreadCount?: number; badgeUnreadCount?: number; isMuted?: boolean; notificationAllowed?: boolean }
+    const candidates: UnreadJumpCandidate[] = []
+    for (const row of mergedConversationRows) {
+      if (row.kind === 'source') {
+        candidates.push({
+          key: arkmeSourceIdentityKey(row.source),
+          refKey: row.source.sourceRef,
+          ...(row.source.unreadCount === undefined ? {} : { unreadCount: row.source.unreadCount }),
+          ...(row.source.badgeUnreadCount === undefined ? {} : { badgeUnreadCount: row.source.badgeUnreadCount }),
+          ...(row.source.isMuted === undefined ? {} : { isMuted: row.source.isMuted }),
+          ...(row.source.notificationAllowed === undefined ? {} : { notificationAllowed: row.source.notificationAllowed }),
+        })
+      } else if (row.kind === 'bot') {
+        candidates.push({
+          key: conversationBotVisibilityKey(row.bot),
+          refKey: `bot:${row.bot.botRef}`,
+          ...(row.bot.unreadCount === undefined ? {} : { unreadCount: row.bot.unreadCount }),
+          ...(row.bot.badgeUnreadCount === undefined ? {} : { badgeUnreadCount: row.bot.badgeUnreadCount }),
+          ...(row.bot.isMuted === undefined ? {} : { isMuted: row.bot.isMuted }),
+          ...(row.bot.notificationAllowed === undefined ? {} : { notificationAllowed: row.bot.notificationAllowed }),
+        })
+      } else if (row.kind === 'team-folder') {
+        const refKey = `team-folder:${row.group.key}`
+        candidates.push({
+          key: refKey,
+          refKey,
+          unreadCount: row.group.unread,
+          badgeUnreadCount: row.group.attentionUnread,
+          isMuted: row.group.attentionUnread === 0 && (row.group.unread > 0 || row.group.hasMutedUnread === true),
+        })
+      }
+    }
+    const target = nextArkmeUnreadConversation(candidates, unreadJumpCursorRef.current)
     if (target === undefined) return
     if ('top' in target) {
       unreadJumpCursorRef.current = undefined
@@ -1792,7 +1822,7 @@ export function ArkmeNavigation({
       unreadJumpCursorRef.current = target.key
       setUnreadJumpTarget({ key: target.key, refKey: target.refKey, revision })
     }
-  }, [active, authenticated, directory, loadDirectory, rootConversationRows, ui.conversationUnreadJumpRevision])
+  }, [active, authenticated, directory, loadDirectory, mergedConversationRows, ui.conversationUnreadJumpRevision])
 
   useLayoutEffect(() => {
     if (!active || directory !== 'root' || unreadJumpTarget === undefined) return
@@ -2215,8 +2245,13 @@ export function ArkmeNavigation({
           />
           if (row.kind === 'team-folder') {
             const group = row.group
+            const folderRefKey = `team-folder:${group.key}`
             const selected = ui.mode === 'team' && ui.teamIntent?.kind === 'conversation' && ui.teamIntent.conversation.side === 'team' && ui.teamIntent.conversation.channel.jotmoId === group.key
-            return <TeamConversationGroupRow key={`team-folder:${group.key}`} accountKey={currentAccountKey ?? ''} group={group} selected={selected}
+            return <TeamConversationGroupRow key={folderRefKey} accountKey={currentAccountKey ?? ''} group={group} selected={selected}
+              buttonRef={node => {
+                if (node === null) rootRowElementsRef.current.delete(folderRefKey)
+                else rootRowElementsRef.current.set(folderRefKey, node)
+              }}
               onClick={() => { activateNativeEntry(); openTeamMessages({kind:'team',teamRef:group.channel.teamRef,channel:group.channel}); onActivateSurface?.() }} />
           }
           if (row.kind === 'team') {

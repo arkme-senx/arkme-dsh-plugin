@@ -581,6 +581,7 @@ export interface StickerPackSendInput {
   relationUid?: string
   sendAtMillis?: number
   representation?: TeamRepresentationSelection
+  speakAsPersonal?: boolean
 }
 
 export type StickerWorkshopAuthorEditChipId =
