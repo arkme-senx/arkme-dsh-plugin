@@ -380,4 +380,39 @@ describe('ArkmeTimelinePublicNote', () => {
     expect(host.querySelector('[data-rendered-ref]')?.getAttribute('data-rendered-ref')).toBe('arkme-world-record-v1.fresh-live-ref')
     expect(host.textContent).toContain('重验成功')
   })
+
+  it('defers store hydration until card enters IntersectionObserver viewport margin', async () => {
+    const callbacks: Array<(entries: Array<{ isIntersecting: boolean }>) => void> = []
+    class FakeIntersectionObserver {
+      constructor(cb: (entries: Array<{ isIntersecting: boolean }>) => void) { callbacks.push(cb) }
+      observe() {}
+      disconnect() {}
+    }
+    vi.stubGlobal('IntersectionObserver', FakeIntersectionObserver)
+
+    await act(async () => {
+      root.render(
+        <ArkmeTimelinePublicNote
+          recordRef="viewport-gated-ref"
+          authorName="小八"
+          avatarRef="member-avatar-offscreen"
+          accountKey="prod:11"
+          store={store}
+        />,
+      )
+    })
+    await act(async () => { await Promise.resolve(); await Promise.resolve() })
+    // Offscreen card must not fire world.record.read OR fallback avatar image.read before intersecting.
+    expect(mocks.read).not.toHaveBeenCalled()
+    expect(vi.mocked(callArkme)).not.toHaveBeenCalledWith('image.read', expect.anything(), expect.anything(), expect.anything())
+    expect(host.querySelector('[data-arkme-world-timeline-card="loading"]')).not.toBeNull()
+
+    await act(async () => {
+      for (const cb of [...callbacks]) cb([{ isIntersecting: true }])
+      await Promise.resolve(); await Promise.resolve()
+    })
+    expect(mocks.read).toHaveBeenCalledTimes(1)
+    expect(mocks.read).toHaveBeenCalledWith('viewport-gated-ref', expect.any(AbortSignal))
+    expect(host.querySelector('[data-arkme-world-timeline-card="loaded"]')).not.toBeNull()
+  })
 })

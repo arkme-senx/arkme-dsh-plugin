@@ -1100,5 +1100,6 @@ export const actionEnglish: Record<string,string> = {
   "语音": "Voice",
   "表情包": "Sticker Pack",
   "插件": "Plugin",
-  "即我用户": "Arkme User"
+  "即我用户": "Arkme User",
+  "加载超时，请重试": "Load timed out. Please retry"
 }

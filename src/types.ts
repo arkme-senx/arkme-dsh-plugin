@@ -1915,6 +1915,7 @@ recordingAnalysisV1?: true
     /** Optional additive capability so older Providers remain detectable by consumer plugins. */
     worldFeed?: true
     worldRecordRead?: true
+    worldRecordPreviews?: true
     /** Optional additive capability for reading and writing World comments and replies. */
     worldInteractions?: true
     /** Optional additive capability for publishing text and file-asset World records. */
@@ -5333,6 +5334,7 @@ export type ArkmePluginOperation =
   | 'world.sound-excerpts'
   | 'world.suggestions'
   | 'world.record.read'
+  | 'world.record.previews'
   | 'world.share'
   | 'world.forward'
   | 'world.external-index-setting.get'

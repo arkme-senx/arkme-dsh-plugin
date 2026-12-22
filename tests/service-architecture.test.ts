@@ -63,7 +63,7 @@ const expectedPublicMethods = [
   'listTeamNotificationConversations', 'getTeamNotificationPolicy', 'setTeamNotificationPolicy',
   'teamMemberManagement', 'setTeamMemberRole', 'transferGroupOwner',
   'getTeamProfile','updateTeamProfile','uploadTeamAvatar','uploadTeamAvatarFile','abortTeamAvatar',
-  'readWorldRecord',
+  'readWorldRecord', 'readWorldRecordPreviews',
   'listOfficialNotifications', 'offlineContext', 'officialNotificationSummary', 'officialNotificationDetail', 'readOfficialNotifications',
   'listMiniAppNotifications', 'miniAppNotificationSummary', 'markMiniAppNotificationsRead', 'listMiniAppNotificationRules', 'toggleMiniAppNotificationRule', 'deleteMiniAppNotificationRule',
   'prepareDocsOpen', 'completeDocsSsoHandoff', 'previewDocsLink', 'docsNotificationSummary', 'listDocsNotifications', 'markDocsNotificationsRead',
