@@ -857,7 +857,6 @@ const REPLY_REJECT_PATTERN = /(?:取消|算了|不用|不要|不想|不打算|�
 const REPLY_QUESTION_PATTERN = /(?:[?？]|吗|么|什么|哪个|为什么|多大|多少|能否|是不是|\b(?:what|why|which|how|when|where)\b)/iu
 const REPLY_CONFIRM_ACTION_ZH = /^(?:(?:嗯|好(?:的|吧)?|行|可以|没问题|是(?:的)?|对(?:的)?|请)[，,、\s]*)?(?:确认|同意|批准|允许)[，,、\s]*(?:暂存|导入)(?:[，,、\s]*(?:吧|呀|到本地|到即我|这些文件|这些图片|文件|图片|它们|谢谢))?$/u
 const REPLY_CONFIRM_ACTION_EN = /^(?:(?:yes|yep|yeah|ok|okay|sure|please)[,\s]+)?(?:confirm|confirmed|approve|approved|allow)\s+(?:staging|stage|importing|import)(?:\s+(?:it|them|this|these|the\s+(?:file|files|image|images)))?(?:[,\s]+(?:please|thanks|thank\s+you))?$/iu
-const PRESENTED_SURROUNDING_OVERRIDE_PATTERN = /(?:排除|跳过|不暂存|不导入|不要|改为|改成|换成|替换为|除了|仅暂存|只暂存|[\\/]|(?:\b(?:instead|exclude|excluded|skip|skipped|except|replace|only\s+stage|not\s+stage)\b)|(?:[A-Za-z0-9_-]+\.[A-Za-z0-9]{1,8}))/iu
 
 function normalizeConfirmationText(raw: string): string {
   return raw
@@ -869,10 +868,10 @@ function normalizeConfirmationText(raw: string): string {
 }
 
 /**
- * Verify that the single latest client-visible assistant message directly preceding the user's reply
- * presented the exact Host-generated confirmation block for this batch (including full workspace
- * relative paths or attachment origins, exact file names, count, and byte sizes), without surrounding
- * exclusion/override wording or substitute file targets.
+ * Verify that the single latest client-visible appended assistant message directly preceding
+ * the human's reply is verbatim identical to the Host-generated confirmation block for this
+ * exact batch (which binds messageId/attachmentId or workspace relative path, exact byte sizes,
+ * and SHA-256 prefixes). No surrounding text is permitted, eliminating substitute-target framing.
  */
 export function verifyDshFileStagePresentedPrompt(
   assistantTexts: readonly string[],
@@ -881,12 +880,7 @@ export function verifyDshFileStagePresentedPrompt(
   if (assistantTexts.length !== 1 || batch.items.length === 0) return false
   const actual = normalizeConfirmationText(assistantTexts[0]!)
   const expected = normalizeConfirmationText(formatDshFileStageConfirmationQuestion(batch))
-  if (actual === '' || expected === '') return false
-  const index = actual.indexOf(expected)
-  if (index === -1) return false
-  const surrounding = `${actual.slice(0, index)}\n${actual.slice(index + expected.length)}`.trim()
-  if (surrounding !== '' && PRESENTED_SURROUNDING_OVERRIDE_PATTERN.test(surrounding)) return false
-  return true
+  return actual !== '' && actual === expected
 }
 
 /**
@@ -919,11 +913,11 @@ export function classifyDshFileStageUserReply(
 export function formatDshFileStageConfirmationQuestion(batch: ArkmeToolStagePreparedBatch): string {
   const lines = batch.items.map((item, index) => {
     const origin = item.sourceKind === 'dsh_attachment'
-      ? (item.displayLabel.startsWith('消息文件') ? '对话文件附件' : '对话图片附件')
-      : `工作区：${item.displayLabel}`
-    return `${String(index + 1)}. ${item.fileName}（${origin}，${formatByteSize(item.size)}）`
+      ? `${item.displayLabel.startsWith('消息文件') ? '对话文件附件' : '对话图片附件'}（消息 ${item.messageId ?? '-'} / 附件 ${item.attachmentId ?? '-'}）`
+      : `工作区：${item.workspaceRelativePath ?? item.displayLabel}`
+    return `${String(index + 1)}. ${item.fileName}（${origin}，${String(item.size)} 字节 / ${formatByteSize(item.size)}，SHA-256:${item.sha256.slice(0, 12)}）`
   })
-  return `是否确认将以下 ${String(batch.items.length)} 个文件（共 ${formatByteSize(batch.totalBytes)}）暂存到当前即我账号本地？\n${lines.join('\n')}\n这一步只暂存到本地，不会上传或发送。请回复「确认暂存」或「同意导入」以继续，或回复「取消」放弃。`
+  return `是否确认将以下 ${String(batch.items.length)} 个文件（共 ${String(batch.totalBytes)} 字节 / ${formatByteSize(batch.totalBytes)}）暂存到当前即我账号本地？\n${lines.join('\n')}\n这一步只暂存到本地，不会上传或发送。请回复「确认暂存」或「同意导入」以继续，或回复「取消」放弃。`
 }
 
 export async function prepareDshFileStaging(input: {

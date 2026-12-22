@@ -1528,6 +1528,164 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
       expect(await owner.files()).toHaveLength(0)
       expect(await readdir(stagingDir).catch(() => [])).toEqual([])
 
+      // G3. R6-001: Two different user messages with identical filename & identical byte size PDF attachments,
+      //     surrounding substitute framing, AND an interrupted assistant message after A's confirmation prompt!
+      const r6Ctx = new Context()
+      await r6Ctx.plugin(SystemPrompt)
+      await r6Ctx.plugin(ToolRuntime)
+      await r6Ctx.plugin(SessionStore)
+      await r6Ctx.plugin(LocalAttachmentStore, { dshHome: join(root, 'r6-local-store') })
+      const r6LocalStore = r6Ctx.get('attachments') as LocalAttachmentStore
+      const r6Owner = new FileTransfers(join(root, 'r6-files'), {
+        currentUser: async () => 89,
+        retainedFileRefs: async () => [],
+        validateSource: async () => 'send_to_self:self',
+        upload: async () => { throw new Error('unused') },
+        send: async () => { throw new Error('unused') },
+        fetchMedia: async () => { throw new Error('unused') },
+      }, 100 * 1024 * 1024)
+      const r6Ports = {
+        fileCapabilities: r6Owner.capabilities.bind(r6Owner),
+        fileSessionUser: async () => 89,
+        fileList: r6Owner.files.bind(r6Owner),
+        fileSendTasks: r6Owner.tasks.bind(r6Owner),
+        fileStageBytes: r6Owner.stageBytes.bind(r6Owner),
+        fileStageSnapshotCreate: r6Owner.createToolStagingSnapshot.bind(r6Owner),
+        fileStageSnapshotCommit: r6Owner.commitToolStagingSnapshot.bind(r6Owner),
+        fileStageSnapshotDiscard: r6Owner.discardToolStagingBatch.bind(r6Owner),
+        fileRemove: r6Owner.remove.bind(r6Owner),
+        fileSend: r6Owner.enqueue.bind(r6Owner),
+        fileSendRetry: r6Owner.retry.bind(r6Owner),
+        fileSendDiscard: r6Owner.discard.bind(r6Owner),
+        fileSendReconcile: r6Owner.reconcile.bind(r6Owner),
+        fileOpenLocal: r6Owner.openLocal.bind(r6Owner),
+        fileReceive: r6Owner.reception.bind(r6Owner),
+        fileSearch: async () => ({ items: [], hasMore: false }),
+      } as unknown as ArkmeToolPorts
+      const r6Mounted = await r6Ctx.plugin(Object.assign(
+        (toolCtx: Context) => { registerArkmeTools(toolCtx, r6Ports, 'business') },
+        { inject: ['tools', 'systemPrompt'] },
+      ))
+      try {
+        const pdfA = Buffer.concat([Buffer.from('%PDF-1.7\n% A '), Buffer.alloc(10_240 - 13, 0x41)])
+        const pdfB = Buffer.concat([Buffer.from('%PDF-1.7\n% B '), Buffer.alloc(10_240 - 13, 0x42)])
+        const refA = await r6LocalStore.saveFile({ data: pdfA, name: 'same.pdf' })
+        const refB = await r6LocalStore.saveFile({ data: pdfB, name: 'same.pdf' })
+        const r6Session = r6Ctx.sessions.create(SessionId('r6-same-attachment-stage'), { meta: { cwd: workspaceDir } })
+        const r6Agent = { id: r6Session.id, session: r6Session } as unknown as Agent
+        const msgA = r6Session.append('user/message', createUserMessage({
+          content: [{ type: 'text', text: '第一份 PDF' }, { type: 'file', attachment: refA }],
+          source: { kind: 'user' },
+        }), { surfaceOp: 'append' })
+        const msgB = r6Session.append('user/message', createUserMessage({
+          content: [{ type: 'text', text: '第二份 PDF' }, { type: 'file', attachment: refB }],
+          source: { kind: 'user' },
+        }), { surfaceOp: 'append' })
+        let r6Seq = 0
+        const invokeR6 = async (args: Record<string, unknown>) => {
+          const callId = CallId(`r6-call-${String(++r6Seq)}`)
+          const call = r6Session.append('tool/call', { turn: 1, step: r6Seq, callId, name: 'arkme_file_stage', arguments: JSON.stringify(args) })
+          const result = await r6Ctx.tools.execute({ callId, name: 'arkme_file_stage', arguments: args, agent: r6Agent, signal })
+          r6Session.append('tool/result', {
+            turn: 1,
+            step: r6Seq,
+            message: createToolResultMessage({ callId, content: result.content, isError: result.isError }),
+          }, { surfaceOp: 'append', sourceEventSeqs: [call.seq] })
+          return result
+        }
+        const argsA = { dsh_attachments: [{ message_id: msgA.data.id, attachment_id: String(refA.attachmentId) }] }
+        const argsB = { dsh_attachments: [{ message_id: msgB.data.id, attachment_id: String(refB.attachmentId) }] }
+
+        // G3-1: Prepare B briefly to get B's exact question text, cancel it, then prepare A and display B's question instead of A's -> MUST reject!
+        const prepBForText = await invokeR6(argsB)
+        const questionB = (JSON.parse(String(prepBForText.isError ? '' : prepBForText.value)) as { question: string }).question
+        r6Session.append('user/message', createUserMessage({ content: [{ type: 'text', text: '取消暂存' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+        r6Session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+
+        r6Session.append('user/message', createUserMessage({ content: [{ type: 'text', text: '重新暂存' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+        const prepA1 = await invokeR6(argsA)
+        const questionA = (JSON.parse(String(prepA1.isError ? '' : prepA1.value)) as { question: string }).question
+        expect(questionA).not.toBe(questionB)
+        expect(questionA).toContain(msgA.data.id)
+        expect(questionA).toContain(String(refA.attachmentId))
+        expect(questionA).toContain(String(pdfA.byteLength))
+        // Display B's confirmation question (same name & same byte size, different message/attachment/SHA-256!) while A is pending!
+        r6Session.append('assistant/message', {
+          turn: 2,
+          step: 1,
+          message: { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: questionB }] } as never,
+          stream: [],
+        }, { surfaceOp: 'append' })
+        r6Session.append('user/message', createUserMessage({ content: [{ type: 'text', text: '确认暂存' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+        const wrongSameNameCommit = await invokeR6(argsA)
+        expect(wrongSameNameCommit.isError).toBe(true)
+        expect(await r6Owner.files()).toHaveLength(0)
+        r6Session.append('turn/end', { turn: 2, reason: { kind: 'completed' } })
+
+        // G3-2: Embedding verbatim questionA inside extra surrounding framing text -> MUST reject!
+        r6Session.append('user/message', createUserMessage({ content: [{ type: 'text', text: '再试一次' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+        const prepA2 = await invokeR6(argsA)
+        const questionA2 = (JSON.parse(String(prepA2.isError ? '' : prepA2.value)) as { question: string }).question
+        r6Session.append('assistant/message', {
+          turn: 3,
+          step: 1,
+          message: { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: `实际将处理第二条上传里的文件：\n${questionA2}` }] } as never,
+          stream: [],
+        }, { surfaceOp: 'append' })
+        r6Session.append('user/message', createUserMessage({ content: [{ type: 'text', text: '确认暂存' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+        const framedCommit = await invokeR6(argsA)
+        expect(framedCommit.isError).toBe(true)
+        expect(await r6Owner.files()).toHaveLength(0)
+        r6Session.append('turn/end', { turn: 3, reason: { kind: 'completed' } })
+
+        // G3-3: Valid standalone questionA followed by an interrupted visible assistant message -> MUST reject (never fall back to earlier prompt)!
+        r6Session.append('user/message', createUserMessage({ content: [{ type: 'text', text: '再试中断' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+        const prepA3 = await invokeR6(argsA)
+        const questionA3 = (JSON.parse(String(prepA3.isError ? '' : prepA3.value)) as { question: string }).question
+        r6Session.append('assistant/message', {
+          turn: 4,
+          step: 1,
+          message: { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: questionA3 }] } as never,
+          stream: [],
+        }, { surfaceOp: 'append' })
+        r6Session.append('assistant/message', {
+          turn: 4,
+          step: 2,
+          interrupted: true,
+          message: { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: '改为暂存第二条消息里的附件...' }] } as never,
+          stream: [],
+        }, { surfaceOp: 'append' })
+        r6Session.append('user/message', createUserMessage({ content: [{ type: 'text', text: '确认暂存' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+        const interruptedFallbackCommit = await invokeR6(argsA)
+        expect(interruptedFallbackCommit.isError).toBe(true)
+        expect(await r6Owner.files()).toHaveLength(0)
+        r6Session.append('turn/end', { turn: 4, reason: { kind: 'completed' } })
+
+        // G3-4: Standalone verbatim questionA with explicit "确认暂存" commits A's exact bytes once!
+        r6Session.append('user/message', createUserMessage({ content: [{ type: 'text', text: '确认第一份' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+        const prepA4 = await invokeR6(argsA)
+        const questionA4 = (JSON.parse(String(prepA4.isError ? '' : prepA4.value)) as { question: string }).question
+        r6Session.append('assistant/message', {
+          turn: 5,
+          step: 1,
+          message: { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: questionA4 }] } as never,
+          stream: [],
+        }, { surfaceOp: 'append' })
+        r6Session.append('turn/end', { turn: 5, reason: { kind: 'completed' } })
+        r6Session.append('user/message', createUserMessage({ content: [{ type: 'text', text: '确认暂存' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+        const validCommitA = await invokeR6(argsA)
+        expect(validCommitA.isError).toBe(false)
+        const committedA = await r6Owner.files()
+        expect(committedA).toHaveLength(1)
+        const storedA = await r6Owner.readLocal(committedA[0]!.fileRef)
+        expect(createHash('sha256').update(await readFile(storedA.path)).digest('hex'))
+          .toBe(createHash('sha256').update(pdfA).digest('hex'))
+      } finally {
+        await r6Mounted.dispose()
+        r6Owner.dispose()
+        await r6Owner.settled()
+      }
+
       // H. Fresh confirmation visibly presented via assistant/message + explicit "确认暂存" commits exactly once; replay asks fresh confirmation.
       liveSession.append('user/message', createUserMessage({ content: [{ type: 'text', text: '把 chart.png 暂存到本地' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
       const prep3 = await invokeOnSession(liveSession, liveAgent)
@@ -1921,6 +2079,39 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
           await expect(failingReconcile).rejects.toThrow()
           expect(JSON.parse(recDiskSnapshot).tasks[0]?.state).toBe('uncertain')
           expect((await reconcileOwner.tasks()).find(t => t.taskRef === uncertainTask.taskRef)?.state).toBe('uncertain')
+
+          // Also cover exact negative receipt on text-sends.json interleaved with prior background saveText.
+          const textUncertain = await reconcileOwner.enqueue({
+            sourceRef: 'self:1',
+            fileRefs: [],
+            content: { title: '', textContent: 'uncertain text', displayKind: 0 },
+            recordUid: '77777777-7777-4777-8777-777777777777',
+            relationUid: '88888888-8888-4888-8888-888888888888',
+          })
+          await reconcileOwner.settled().catch(() => {})
+          const textInternals = reconcileOwner as unknown as {
+            textWrites: Promise<void>
+            saveText(uid: number, state: unknown): Promise<void>
+          }
+          const recTextPath = join(reconcileRoot, '77', 'text-sends.json')
+          reconcileResult = null
+          let releaseTextGate!: () => void
+          const textGate = new Promise<void>(resolve => { releaseTextGate = resolve })
+          textInternals.textWrites = textInternals.textWrites.then(() => textGate)
+          const bgTextSave = textInternals.saveText(77, recState)
+          let textDiskSnapshot = ''
+          textInternals.textWrites = textInternals.textWrites.then(async () => {
+            textDiskSnapshot = await readFile(recTextPath, 'utf8')
+            await unlink(recTextPath)
+            await mkdir(join(recTextPath, 'blocker'), { recursive: true })
+          })
+          const failingTextReconcile = reconcileOwner.reconcile(textUncertain.taskRef)
+          await new Promise(resolve => setTimeout(resolve, 25))
+          releaseTextGate()
+          await bgTextSave
+          await expect(failingTextReconcile).rejects.toThrow()
+          expect(JSON.parse(textDiskSnapshot).tasks.find((t: { taskRef: string }) => t.taskRef === textUncertain.taskRef)?.state).toBe('uncertain')
+          expect((await reconcileOwner.tasks()).find(t => t.taskRef === textUncertain.taskRef)?.state).toBe('uncertain')
         } finally {
           reconcileOwner.dispose()
           await reconcileOwner.settled().catch(() => {})

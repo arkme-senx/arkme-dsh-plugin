@@ -667,7 +667,11 @@ function lastVisibleAssistantMessageBetween(
     if (event.type !== 'assistant/message') continue
     // Only client-visible appended assistant messages count; compaction/replacement events are not live prompts.
     if (event.surfaceOp !== 'append') continue
-    if (event.data.interrupted === true) continue
+    // An interrupted appended assistant message is still rendered to the client and invalidates any earlier prompt.
+    if (event.data.interrupted === true) {
+      latest = undefined
+      continue
+    }
     const content = event.data.message?.content
     if (!Array.isArray(content)) continue
     const text = content
