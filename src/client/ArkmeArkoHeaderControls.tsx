@@ -384,6 +384,7 @@ interface CloudConversationListProps {
   onSelectHome(): void
   onSelectMain(): void
   onCreateCloudThread(): void
+  onOpenLocalWorkbench?: (() => void) | undefined
   onSelectCloudThread(conv: ArkmeArkoConversation): void
   onRenameCloudThread(sessionId: number, title: string): Promise<void>
   onDeleteCloudThread(sessionId: number): Promise<void>
@@ -407,6 +408,7 @@ function ArkoCloudConversationRows({
   onSelectHome,
   onSelectMain,
   onCreateCloudThread,
+  onOpenLocalWorkbench,
   onSelectCloudThread,
   onRenameCloudThread,
   onDeleteCloudThread,
@@ -463,6 +465,17 @@ function ArkoCloudConversationRows({
           <span style={styles.rowTitle}>{tr('新建云端分支对话')}</span>
         </button>
       </div>
+      {onOpenLocalWorkbench !== undefined && <div style={styles.rowWrap}>
+        <button
+          type="button"
+          data-arkme-switcher-local-workbench="true"
+          style={styles.rowBtn}
+          onClick={() => { onOpenLocalWorkbench(); onAfterSelect?.() }}
+        >
+          <Laptop size={14} aria-hidden />
+          <span style={styles.rowTitle}>{tr('打开本机工作台')}</span>
+        </button>
+      </div>}
     </div>
 
     <div style={scrollListSelf ? styles.listScroll : { ...styles.listScroll, overflowY: 'visible', flex: 'none' }}>
@@ -814,6 +827,7 @@ export function ArkoTopCenterSessionDropdown({
   onSelectHome,
   onSelectMain,
   onCreateCloudThread,
+  onOpenLocalWorkbench,
   onSelectCloudThread,
   onRenameCloudThread,
   onDeleteCloudThread,
@@ -832,6 +846,7 @@ export function ArkoTopCenterSessionDropdown({
       activeThreadSessionId={activeThreadSessionId} cloudItems={cloudItems} loading={loading}
       hasMore={hasMore} error={error} actionError={actionError} searchQuery={searchQuery}
       onSelectHome={onSelectHome} onSelectMain={onSelectMain} onCreateCloudThread={onCreateCloudThread}
+      onOpenLocalWorkbench={onOpenLocalWorkbench}
       onSelectCloudThread={onSelectCloudThread} onRenameCloudThread={onRenameCloudThread}
       onDeleteCloudThread={onDeleteCloudThread} onLoadMore={onLoadMore} onRefresh={onRefresh} onAfterSelect={close}
     />}
@@ -853,6 +868,7 @@ export function ArkoConversationDirectory({
   onSelectHome,
   onSelectMain,
   onCreateCloudThread,
+  onOpenLocalWorkbench,
   onSelectCloudThread,
   onRenameCloudThread,
   onDeleteCloudThread,
@@ -947,6 +963,7 @@ export function ArkoConversationDirectory({
         onSelectHome={onSelectHome}
         onSelectMain={onSelectMain}
         onCreateCloudThread={onCreateCloudThread}
+        onOpenLocalWorkbench={onOpenLocalWorkbench}
         onSelectCloudThread={onSelectCloudThread}
         onRenameCloudThread={onRenameCloudThread}
         onDeleteCloudThread={onDeleteCloudThread}

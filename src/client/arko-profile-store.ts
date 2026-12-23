@@ -43,7 +43,15 @@ export class ArkmeArkoProfileStore {
   setProfile(userId: number, profile: ArkmeArkoProfile): void {
     if (!Number.isSafeInteger(userId) || userId <= 0 || this.snapshot.userId !== userId) return
     const current = this.snapshot.profile
-    if (current !== undefined && profile.version <= current.version) return
+    if (current !== undefined && profile.version < current.version) return
+    if (
+      current !== undefined
+      && profile.version === current.version
+      && profile.displayName === current.displayName
+      && profile.thinkingMode === current.thinkingMode
+    ) {
+      return
+    }
     this.publish({
       revision: this.snapshot.revision + 1,
       userId,

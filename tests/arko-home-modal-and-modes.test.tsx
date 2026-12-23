@@ -1,0 +1,523 @@
+// @vitest-environment jsdom
+import { act } from 'react'
+import { createRoot } from 'react-dom/client'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { ArkmeArkoAskResult, ArkmeArkoModelCatalog, ArkmeArkoProfile, ArkmeArkoRunStatus } from '../src/types.js'
+import { callArkme } from '../src/client/api.js'
+import { ArkmeArkoSurface } from '../src/client/ArkmeArkoSurface.js'
+import {
+  arkoExecutionPreferencesStore,
+  arkoThinkingModeController,
+  resolveEffectiveArkoExecutionMode,
+} from '../src/client/arko-execution-preferences.js'
+import {
+  createHomeArkoSheetWindow,
+  evaluateHomeArkoRoundPhase,
+  extendHomeArkoSheetWindow,
+  homeArkoSheetWindowContainsMessage,
+  startRecoveringCurrentTurnWindow,
+} from '../src/client/arko-home-sheet-window.js'
+import { arkoModelCache } from '../src/client/arko-model-cache.js'
+import { arkmeArkoProfileStore } from '../src/client/arko-profile-store.js'
+import { arkoTimelineMemory } from '../src/client/arko-timeline-memory.js'
+import { arkoWorkroomsStore } from '../src/client/arko-workrooms-store.js'
+import { arkmeAuthStore } from '../src/client/auth-store.js'
+import { arkmeArkoComposerDraftKey, arkmeComposerDraftStore } from '../src/client/composer-draft-store.js'
+import { ArkoService, arkoModelCatalogFromData, arkoProfileFromData } from '../src/services/arko-service.js'
+import { arkmeUi } from '../src/client/ui-controller.js'
+
+vi.mock('../src/client/api.js', async original => ({
+  ...await original<typeof import('../src/client/api.js')>(),
+  callArkme: vi.fn(),
+}))
+
+vi.mock('../src/client/ArkmeMessageTextSelection.js', async original => ({
+  ...await original<typeof import('../src/client/ArkmeMessageTextSelection.js')>(),
+  ArkmeMessageTextSelectionToolbar: () => null,
+}))
+
+vi.mock('../src/client/ArkmeMessageUnderlines.js', () => ({
+  useMessageUnderlines: () => ({ mark: undefined, getMarks: undefined, remove: undefined, layer: null }),
+}))
+
+describe('HomeArkoSheetWindow baseline & clock-skew immunity (iOS v20 parity)', () => {
+  it('excludes pre-send baseline history even under severe clock skew and retains new turns across local -> server ID transitions', () => {
+    const baselineHistory = [
+      { id: 'history:101', messageId: 101, role: 'user' as const, status: 'done' as const },
+      { id: 'history:102', messageId: 102, role: 'assistant' as const, status: 'done' as const },
+    ]
+    const win = createHomeArkoSheetWindow(baselineHistory, {
+      clientTurnUid: 'turn-1',
+      localUserMessageId: 'local-u-1',
+      localAssistantMessageId: 'local-a-1',
+    })
+
+    // Pre-send messages stay excluded.
+    expect(homeArkoSheetWindowContainsMessage(win, baselineHistory[0]!)).toBe(false)
+    expect(homeArkoSheetWindowContainsMessage(win, baselineHistory[1]!)).toBe(false)
+
+    // Optimistic local IDs are included before server ID assignment.
+    expect(homeArkoSheetWindowContainsMessage(win, { id: 'local-u-1', role: 'user', status: 'done' })).toBe(true)
+    expect(homeArkoSheetWindowContainsMessage(win, { id: 'local-a-1', role: 'assistant', status: 'sending' })).toBe(true)
+
+    // Server-assigned message IDs > baselineMaxServerMessageId (102) stay included regardless of timestamps.
+    expect(homeArkoSheetWindowContainsMessage(win, { id: 'history:103', messageId: 103, role: 'user', status: 'done' })).toBe(true)
+    expect(homeArkoSheetWindowContainsMessage(win, { id: 'history:104', messageId: 104, role: 'assistant', status: 'done' })).toBe(true)
+
+    // Follow-up turn inside the open modal extends local IDs without resetting baseline.
+    const extended = extendHomeArkoSheetWindow(win, [], {
+      clientTurnUid: 'turn-2',
+      localUserMessageId: 'local-u-2',
+      localAssistantMessageId: 'local-a-2',
+    })
+    expect(homeArkoSheetWindowContainsMessage(extended, { id: 'history:102', messageId: 102, role: 'assistant', status: 'done' })).toBe(false)
+    expect(homeArkoSheetWindowContainsMessage(extended, { id: 'history:104', messageId: 104, role: 'assistant', status: 'done' })).toBe(true)
+    expect(homeArkoSheetWindowContainsMessage(extended, { id: 'local-u-2', role: 'user', status: 'done' })).toBe(true)
+  })
+
+  it('startRecoveringCurrentTurnWindow excludes the active assistant turn and preceding user question from baseline', () => {
+    const messages = [
+      { id: 'history:10', messageId: 10, role: 'user' as const, status: 'done' as const },
+      { id: 'history:11', messageId: 11, role: 'assistant' as const, status: 'done' as const },
+      { id: 'history:12', messageId: 12, role: 'user' as const, status: 'done' as const },
+      { id: 'history:13', messageId: 13, role: 'assistant' as const, status: 'sending' as const, runUid: 'run-active' },
+    ]
+    const recovered = startRecoveringCurrentTurnWindow(messages, 13, 'run-active')
+    expect(homeArkoSheetWindowContainsMessage(recovered, messages[0]!)).toBe(false)
+    expect(homeArkoSheetWindowContainsMessage(recovered, messages[1]!)).toBe(false)
+    expect(homeArkoSheetWindowContainsMessage(recovered, messages[2]!)).toBe(true)
+    expect(homeArkoSheetWindowContainsMessage(recovered, messages[3]!)).toBe(true)
+  })
+
+  it('evaluates round phases accurately across in_flight, awaiting_confirmation, interrupted, and completed', () => {
+    expect(evaluateHomeArkoRoundPhase({
+      windowMessages: [],
+      sending: false,
+      activeRun: false,
+      hasPendingTurn: false,
+      awaitingClientConfirmation: false,
+    })).toBe('idle')
+
+    expect(evaluateHomeArkoRoundPhase({
+      windowMessages: [{ id: 'a1', role: 'assistant', status: 'sending' }],
+      sending: true,
+      activeRun: true,
+      hasPendingTurn: false,
+      awaitingClientConfirmation: false,
+    })).toBe('in_flight')
+
+    expect(evaluateHomeArkoRoundPhase({
+      windowMessages: [{ id: 'a1', role: 'assistant', status: 'sending' }],
+      sending: true,
+      activeRun: true,
+      hasPendingTurn: false,
+      awaitingClientConfirmation: true,
+    })).toBe('awaiting_confirmation')
+
+    expect(evaluateHomeArkoRoundPhase({
+      windowMessages: [{ id: 'a1', role: 'assistant', status: 'error', runStatus: 'failed' }],
+      sending: false,
+      activeRun: false,
+      hasPendingTurn: false,
+      awaitingClientConfirmation: false,
+    })).toBe('interrupted')
+
+    expect(evaluateHomeArkoRoundPhase({
+      windowMessages: [{ id: 'a1', role: 'assistant', status: 'done', runStatus: 'completed' }],
+      sending: false,
+      activeRun: false,
+      hasPendingTurn: false,
+      awaitingClientConfirmation: false,
+    })).toBe('completed')
+  })
+})
+
+describe('4-Mode Execution Preferences & 3-Tier Thinking Controller + Service Wire Contract', () => {
+  beforeEach(() => {
+    window.localStorage.clear()
+    arkoExecutionPreferencesStore.clearMemoryForTests()
+    arkoThinkingModeController.resetForTests()
+    arkmeArkoProfileStore.activateUser(undefined)
+    arkmeArkoProfileStore.activateUser(10001)
+  })
+
+  it('persists execution mode per account on device and safely clamps unsupported local/cloud_workspace modes to auto', () => {
+    expect(arkoExecutionPreferencesStore.getMode('test:10001')).toBe('auto')
+    arkoExecutionPreferencesStore.setMode('test:10001', 'local')
+    expect(arkoExecutionPreferencesStore.getMode('test:10001')).toBe('local')
+    expect(arkoExecutionPreferencesStore.getMode('test:10002')).toBe('auto')
+
+    expect(resolveEffectiveArkoExecutionMode('local', { isWebMode: true })).toBe('auto')
+    expect(resolveEffectiveArkoExecutionMode('local', { isWebMode: false })).toBe('local')
+    expect(resolveEffectiveArkoExecutionMode('cloud_workspace', { cloudWorkspaceSupported: false })).toBe('auto')
+    expect(resolveEffectiveArkoExecutionMode('cloud_workspace', { cloudWorkspaceSupported: true })).toBe('cloud_workspace')
+  })
+
+  it('protects thinking_mode optimistic updates with monotonic sequence against stale responses and rolls back on latest failure', async () => {
+    arkmeArkoProfileStore.setProfile(10001, { displayName: 'Arko', version: 1, thinkingMode: 'auto' })
+
+    let resolveFirst!: (value: ArkmeArkoProfile) => void
+    let rejectSecond!: (reason: unknown) => void
+    const firstPromise = new Promise<ArkmeArkoProfile>(resolve => { resolveFirst = resolve })
+    const secondPromise = new Promise<ArkmeArkoProfile>((_, reject) => { rejectSecond = reject })
+
+    const p1 = arkoThinkingModeController.selectMode('test:10001', 10001, 'fast', () => firstPromise)
+    expect(arkoThinkingModeController.resolveEffectiveMode('test:10001', arkmeArkoProfileStore.getSnapshot().profile)).toBe('fast')
+
+    const p2 = arkoThinkingModeController.selectMode('test:10001', 10001, 'deep', () => secondPromise)
+    expect(arkoThinkingModeController.resolveEffectiveMode('test:10001', arkmeArkoProfileStore.getSnapshot().profile)).toBe('deep')
+
+    // Stale first mutation resolves AFTER user already picked 'deep' — must not overwrite 'deep',
+    // AND records 'fast' (v2) as the server-committed floor so if 'deep' subsequently fails, rollback lands on 'fast'!
+    resolveFirst({ displayName: 'Arko', version: 2, thinkingMode: 'fast' })
+    await p1
+    expect(arkoThinkingModeController.resolveEffectiveMode('test:10001', arkmeArkoProfileStore.getSnapshot().profile)).toBe('deep')
+
+    // Latest mutation ('deep') fails — controller rolls back optimistic override to the committed floor ('fast', v2) and surfaces error.
+    rejectSecond(new Error('网络波动保存失败'))
+    const ok2 = await p2
+    expect(ok2).toBe(false)
+    expect(arkoThinkingModeController.resolveEffectiveMode('test:10001', arkmeArkoProfileStore.getSnapshot().profile)).toBe('fast')
+    expect(arkoThinkingModeController.getEntry('test:10001')?.error).toContain('网络波动保存失败')
+
+    // Furthermore, a stale same-version background profile refresh carrying 'auto' (v2) cannot bounce the confirmed 'fast' (v2)!
+    arkmeArkoProfileStore.setProfile(10001, { displayName: 'Arko', version: 2, thinkingMode: 'auto' })
+    expect(arkoThinkingModeController.resolveEffectiveMode('test:10001', arkmeArkoProfileStore.getSnapshot().profile)).toBe('fast')
+    // A newer version (v3) from another device takes over cleanly.
+    arkmeArkoProfileStore.setProfile(10001, { displayName: 'Arko', version: 3, thinkingMode: 'deep' })
+    expect(arkoThinkingModeController.resolveEffectiveMode('test:10001', arkmeArkoProfileStore.getSnapshot().profile)).toBe('deep')
+
+    // Out-of-order late arrival AFTER a newer selection already succeeded must NEVER overwrite the newer confirmed choice!
+    let resolveSlowOlder!: (value: ArkmeArkoProfile) => void
+    const slowOlderPromise = new Promise<ArkmeArkoProfile>(resolve => { resolveSlowOlder = resolve })
+    const p3 = arkoThinkingModeController.selectMode('test:10001', 10001, 'fast', () => slowOlderPromise)
+    const p4 = arkoThinkingModeController.selectMode('test:10001', 10001, 'auto', async () => ({
+      displayName: 'Arko',
+      version: 4,
+      thinkingMode: 'auto',
+    }))
+    await p4
+    expect(arkoThinkingModeController.resolveEffectiveMode('test:10001', arkmeArkoProfileStore.getSnapshot().profile)).toBe('auto')
+    resolveSlowOlder({ displayName: 'Arko', version: 4, thinkingMode: 'fast' })
+    await p3
+    expect(arkoThinkingModeController.resolveEffectiveMode('test:10001', arkmeArkoProfileStore.getSnapshot().profile)).toBe('auto')
+  })
+
+  it('parses catalog capability flags and gates execution_mode + client_context.{self_runtime_ref,local_engine_state} strictly on executionModesSupported', async () => {
+    const profile = arkoProfileFromData({ display_name: '小即', version: 3, thinking_mode: 'deep' })
+    expect(profile.thinkingMode).toBe('deep')
+
+    const modernCatalog = arkoModelCatalogFromData({
+      selection_source: 'default',
+      default_route_key: 'managed-ai/qwen-max',
+      effective_route_key: 'managed-ai/qwen-max',
+      cloud_workspace_supported: true,
+      execution_modes_supported: true,
+      items: [{
+        route_key: 'managed-ai/qwen-max',
+        display_name: 'Qwen Max',
+        provider: 'managed-ai',
+        description: '通用旗舰模型',
+        selected: true,
+        recommended: true,
+      }],
+    })
+    expect(modernCatalog.cloudWorkspaceSupported).toBe(true)
+    expect(modernCatalog.executionModesSupported).toBe(true)
+
+    const seenCalls: Array<{ path: string; body: Record<string, unknown> }> = []
+    const fakeSession = { userId: 10001, accessToken: 'tok', refreshToken: 'ref', expiresAtMillis: Date.now() + 60_000 }
+    const fakeRuntime = {
+      config: { environment: 'test', fileStateDirectory: '/tmp/arkme-test-arko-modes' },
+      stateStore: {
+        uniqueCode: async () => 'test-secret-code-1234567890',
+        arkoTurn: async () => undefined,
+        prepareArkoTurn: async () => undefined,
+        acknowledgeArkoTurn: async () => undefined,
+        arkoPendingTurns: async () => [],
+      },
+      requireSession: async () => fakeSession,
+      authenticatedIntelligentPost: vi.fn(async (path: string, body: unknown) => {
+        seenCalls.push({ path, body: (body ?? {}) as Record<string, unknown> })
+        if (path === '/api/v1/agent/profile/update') {
+          return { display_name: '小即', version: 4, thinking_mode: 'fast' }
+        }
+        return {
+          session_id: 88,
+          user_msg_id: 501,
+          assistant_msg_id: 502,
+          run_uid: 'run-wire-1',
+        }
+      }),
+    }
+    const arkoService = new ArkoService(fakeRuntime as never, {} as never)
+    ;(arkoService as unknown as {
+      authenticatedIntelligentSseEvents: () => Promise<{ events: string[]; timedOut: boolean }>
+    }).authenticatedIntelligentSseEvents = async () => ({
+      events: ['data: {"status":"completed","reply":"收到"}'],
+      timedOut: false,
+    })
+
+    const updated = await arkoService.arkoUpdateThinkingMode('fast')
+    expect(updated.thinkingMode).toBe('fast')
+    expect(seenCalls[0]).toEqual({
+      path: '/api/v1/agent/profile/update',
+      body: { thinking_mode: 'fast' },
+    })
+
+    // Legacy server (executionModesSupported !== true): sends thinking_mode, omits execution_mode and new client_context fields!
+    await arkoService.arkoAsk('测试旧服务端兼容', {
+      sessionId: 88,
+      thinkingMode: 'fast',
+      executionMode: 'cloud',
+      selfRuntimeRef: 'rt_mac_studio',
+      localEngineState: 'ready',
+      executionModesSupported: false,
+    })
+    const legacyCall = seenCalls.find(c => c.path === '/api/v1/qa/new-msg-v2')!
+    expect(legacyCall).toBeDefined()
+    const legacyBody = legacyCall.body
+    expect(legacyBody.thinking_mode).toBe('fast')
+    expect(legacyBody).not.toHaveProperty('execution_mode')
+    expect(legacyBody.client_context).toMatchObject({
+      runtime_flavor: 'desktop_dsh',
+      form_factor: 'desktop',
+    })
+    expect(legacyBody.client_context).not.toHaveProperty('self_runtime_ref')
+    expect(legacyBody.client_context).not.toHaveProperty('local_engine_state')
+
+    // Modern server (executionModesSupported === true): transmits execution_mode and self_runtime_ref + local_engine_state!
+    await arkoService.arkoAsk('帮我看看当前电脑桌面目录', {
+      sessionId: 88,
+      thinkingMode: 'deep',
+      executionMode: 'auto',
+      selfRuntimeRef: 'rt_mac_studio',
+      localEngineState: 'ready',
+      executionModesSupported: true,
+    })
+    const modernBody = seenCalls.filter(c => c.path === '/api/v1/qa/new-msg-v2').at(-1)!.body
+    expect(modernBody.thinking_mode).toBe('deep')
+    expect(modernBody.execution_mode).toBe('auto')
+    expect(modernBody.client_context).toMatchObject({
+      runtime_flavor: 'desktop_dsh',
+      form_factor: 'desktop',
+      self_runtime_ref: 'rt_mac_studio',
+      local_engine_state: 'ready',
+    })
+  })
+})
+
+describe('Desktop Home Modal Conversation Flow (ArkmeArkoSurface homeMode)', () => {
+  beforeEach(() => {
+    window.localStorage.clear()
+    arkoTimelineMemory.clear()
+    arkoWorkroomsStore.reset('')
+    arkoModelCache.clear()
+    arkoExecutionPreferencesStore.clearMemoryForTests()
+    arkoThinkingModeController.resetForTests()
+    arkmeArkoProfileStore.activateUser(undefined)
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    vi.stubGlobal('IntersectionObserver', class { observe() {} disconnect() {} })
+    vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => { cb(0); return 0 })
+    vi.stubGlobal('cancelAnimationFrame', vi.fn())
+    arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'test', userId: 10001 })
+    arkmeUi.authChanged(true)
+    arkmeUi.showArkoHome()
+  })
+
+  afterEach(() => {
+    arkoTimelineMemory.clear()
+    arkoModelCache.clear()
+    arkmeComposerDraftStore.clear(arkmeArkoComposerDraftKey(10001))
+    vi.unstubAllGlobals()
+    vi.clearAllMocks()
+  })
+
+  it('stays on arko-home when sending, opens Home Modal over Home, minimizes to live task strip while in_flight, and closes cleanly with 0 residue once completed', async () => {
+    vi.useFakeTimers()
+    let currentRunStatus: ArkmeArkoRunStatus = {
+      sessionId: 88,
+      runUid: 'run-modal-1',
+      status: 'running',
+      surfaceAssistantMsgId: 902,
+    }
+    const askCalls: Array<Record<string, unknown>> = []
+
+    vi.mocked(callArkme).mockImplementation(async (method, params) => {
+      const p = (params ?? {}) as Record<string, unknown>
+      if (method === 'arko.timeline.cache') return undefined as never
+      if (method === 'arko.session') return { sessionId: 88, name: 'Arko', created: false } as never
+      if (method === 'arko.models') {
+        return {
+          selectionSource: 'system_default',
+          effectiveRouteKey: 'qwen-max',
+          cloudWorkspaceSupported: true,
+          executionModesSupported: true,
+          options: [{ routeKey: 'qwen-max', displayName: 'Qwen Max', available: true }],
+        } satisfies ArkmeArkoModelCatalog as never
+      }
+      if (method === 'arko.messages') {
+        const isDone = currentRunStatus.status === 'completed'
+        return {
+          items: [
+            { messageId: 100, sessionId: 88, role: 'assistant', text: '昨天的旧历史消息', reasoning: '', createdAtMillis: 1000, orderAtMillis: 1000, status: 1, createdRecordUids: [] },
+            ...(askCalls.length > 0 ? [
+              { messageId: 901, sessionId: 88, role: 'user', text: '今天帮我总结一下重点', reasoning: '', createdAtMillis: 5000, orderAtMillis: 5000, status: 1, createdRecordUids: [] },
+              {
+                messageId: 902,
+                sessionId: 88,
+                role: 'assistant',
+                text: isDone ? '这是弹窗内的即时总结回复' : '',
+                reasoning: '',
+                createdAtMillis: 5001,
+                orderAtMillis: 5001,
+                status: isDone ? 1 : 2,
+                runUid: 'run-modal-1',
+                runStatus: currentRunStatus.status,
+                createdRecordUids: [],
+              },
+            ] : []),
+          ],
+          hasMore: false,
+          scanned: 1,
+          consistency: 'live',
+        } as never
+      }
+      if (method === 'arko.interactions') return { accountScope: 'test:10001', items: [], removedKeys: [], hasMore: false } as never
+      if (method === 'arko.profile') return { displayName: 'Arko', version: 2, thinkingMode: 'auto' } as never
+      if (method === 'arko.profile.thinking-mode') {
+        return { displayName: 'Arko', version: 3, thinkingMode: p.thinkingMode } as never
+      }
+      if (method === 'user.profile') return { profile: { userId: 10001, nickname: '铁森' } } as never
+      if (method === 'arko.conversations.list') return { items: [], hasMore: false } as never
+      if (method === 'remote.sessions.list') return { items: [], hasMore: false } as never
+      if (method === 'remote.desktops.list') return { items: [] } as never
+      if (method === 'arko.ask') {
+        askCalls.push(p)
+        return {
+          sessionId: 88,
+          userMsgId: 901,
+          assistantMsgId: 902,
+          text: '',
+          reasoning: '',
+          createdRecordUids: [],
+          status: 'running',
+          runUid: 'run-modal-1',
+          run: { runUid: 'run-modal-1', status: 'running' },
+        } satisfies ArkmeArkoAskResult as never
+      }
+      if (method === 'arko.run.status') {
+        return currentRunStatus as never
+      }
+      return undefined as never
+    })
+
+    const host = document.createElement('div')
+    document.body.append(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => { root.render(<ArkmeArkoSurface homeMode visitRevision={1} />) })
+      await act(async () => { await Promise.resolve(); await Promise.resolve() })
+
+      // 1. Default Home state: single-line inline composer, no modal open, Home Hero & Deck present.
+      expect(arkmeUi.getViewSnapshot().mode).toBe('arko-home')
+      expect(host.querySelector('[data-arkme-arko-home-hero="true"]')).not.toBeNull()
+      expect(host.querySelector('[data-arkme-arko-home-deck="true"]')).not.toBeNull()
+      expect(host.querySelector('[data-arkme-home-inline-composer="true"]')).not.toBeNull()
+      expect(host.querySelector('[data-arkme-home-arko-modal="true"]')).toBeNull()
+
+      // Switch execution mode to 'cloud_workspace' and thinking mode to 'deep' via pills.
+      const execPill = host.querySelector<HTMLButtonElement>('[data-arkme-arko-execution-pill="auto"]')!
+      await act(async () => { execPill.click() })
+      const cloudPcOption = document.querySelector<HTMLButtonElement>('[data-arkme-arko-execution-option="cloud_workspace"]')!
+      await act(async () => { cloudPcOption.click() })
+      expect(host.querySelector('[data-arkme-arko-execution-pill="cloud_workspace"]')).not.toBeNull()
+
+      const thinkPill = host.querySelector<HTMLButtonElement>('[data-arkme-arko-thinking-pill="auto"]')!
+      await act(async () => { thinkPill.click() })
+      const deepOption = document.querySelector<HTMLButtonElement>('[data-arkme-arko-thinking-option="deep"]')!
+      await act(async () => { deepOption.click() })
+      expect(host.querySelector('[data-arkme-arko-thinking-pill="deep"]')).not.toBeNull()
+
+      // 2. Populate draft and send from Home.
+      const draftKey = arkmeArkoComposerDraftKey(10001)
+      await act(async () => {
+        arkmeComposerDraftStore.setRichText(draftKey, '今天帮我总结一下重点', [])
+      })
+      // Merely having draft text before sending still keeps the user on Home without opening an empty modal.
+      expect(host.querySelector('[data-arkme-home-arko-modal="true"]')).toBeNull()
+
+      const sendBtn = host.querySelector<HTMLButtonElement>('[data-arkme-composer-send]')
+        ?? [...host.querySelectorAll('button')].find(b => b.getAttribute('aria-label') === '发送')!
+      await act(async () => { sendBtn.click() })
+
+      // Verify: still on 'arko-home', Home Hero & Deck STILL rendered underneath, and Home Modal is open!
+      expect(arkmeUi.getViewSnapshot().mode).toBe('arko-home')
+      expect(host.querySelector('[data-arkme-arko-home-hero="true"]')).not.toBeNull()
+      expect(host.querySelector('[data-arkme-arko-home-deck="true"]')).not.toBeNull()
+      const modal = host.querySelector<HTMLElement>('[data-arkme-home-arko-modal="true"]')
+      expect(modal).not.toBeNull()
+      expect(modal!.getAttribute('role')).toBe('dialog')
+      expect(modal!.getAttribute('aria-modal')).toBe('true')
+      expect(modal!.hasAttribute('data-arkme-drag-safe-floating')).toBe(false)
+
+      // Baseline history ('昨天的旧历史消息') is excluded from the Home Modal; current turn is displayed!
+      expect(modal!.textContent).toContain('今天帮我总结一下重点')
+      expect(modal!.textContent).not.toContain('昨天的旧历史消息')
+
+      // Verify ask payload carried executionMode='cloud_workspace', thinkingMode='deep', executionModesSupported=true!
+      expect(askCalls[0]).toMatchObject({
+        text: '今天帮我总结一下重点',
+        sessionId: 88,
+        executionMode: 'cloud_workspace',
+        thinkingMode: 'deep',
+        executionModesSupported: true,
+      })
+
+      // 3. Close modal while turn is still in_flight via Escape -> stays on Home and shows live task strip!
+      await act(async () => {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+      })
+      expect(arkmeUi.getViewSnapshot().mode).toBe('arko-home')
+      expect(host.querySelector('[data-arkme-home-arko-modal="true"]')).toBeNull()
+      const stripInFlight = host.querySelector<HTMLElement>('[data-arkme-home-arko-task-strip="true"]')
+      expect(stripInFlight).not.toBeNull()
+      expect(stripInFlight!.getAttribute('data-arkme-home-round-phase')).toBe('in_flight')
+
+      // 4. Advance background polling to terminal completion while minimized -> strip updates to completed, then reopens cleanly!
+      currentRunStatus = {
+        sessionId: 88,
+        runUid: 'run-modal-1',
+        status: 'completed',
+        surfaceAssistantMsgId: 902,
+      }
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_500)
+      })
+
+      const stripCompleted = host.querySelector<HTMLElement>('[data-arkme-home-arko-task-strip="true"]')
+      expect(stripCompleted).not.toBeNull()
+      expect(stripCompleted!.getAttribute('data-arkme-home-round-phase')).toBe('completed')
+      expect(stripCompleted!.textContent).toContain('已回复')
+
+      // Click strip to reopen modal and view completed reply.
+      const reopenBtn = host.querySelector<HTMLButtonElement>('[data-arkme-home-task-strip-reopen="true"]')!
+      await act(async () => { reopenBtn.click() })
+      const reopenedModal = host.querySelector<HTMLElement>('[data-arkme-home-arko-modal="true"]')
+      expect(reopenedModal).not.toBeNull()
+      expect(reopenedModal!.textContent).toContain('这是弹窗内的即时总结回复')
+
+      // 5. Close modal AFTER completion -> returns to 100% clean Home with ZERO residual task strip!
+      const closeBtn = host.querySelector<HTMLButtonElement>('[data-arkme-home-modal-close="true"]')!
+      await act(async () => { closeBtn.click() })
+      expect(arkmeUi.getViewSnapshot().mode).toBe('arko-home')
+      expect(host.querySelector('[data-arkme-home-arko-modal="true"]')).toBeNull()
+      expect(host.querySelector('[data-arkme-home-arko-task-strip="true"]')).toBeNull()
+    } finally {
+      vi.useRealTimers()
+      await act(async () => { root.unmount() })
+      host.remove()
+    }
+  })
+})

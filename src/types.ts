@@ -4488,9 +4488,23 @@ export interface ArkmeFileAssetDisplayItem {
   status: string
 }
 
+export type ArkmeArkoThinkingMode = 'auto' | 'fast' | 'deep'
+
+export type ArkmeArkoExecutionMode = 'auto' | 'cloud' | 'local' | 'cloud_workspace'
+
+export type ArkmeArkoLocalEngineState =
+  | 'ready'
+  | 'idle'
+  | 'starting'
+  | 'not_installed'
+  | 'downloading'
+  | 'installing'
+  | 'failed'
+
 export interface ArkmeArkoProfile {
   displayName: string
   version: number
+  thinkingMode?: ArkmeArkoThinkingMode
 }
 
 /** The Arko profile with the cloud-rendered identity and 「Arko 偏好」 text for the local agent. */
@@ -4530,6 +4544,8 @@ export interface ArkmeArkoModelCatalog {
   defaultRouteKey: string
   effectiveRouteKey: string
   selectionSource: 'default' | 'personal' | 'unavailable'
+  cloudWorkspaceSupported?: boolean
+  executionModesSupported?: boolean
   options: ArkmeArkoModelOption[]
 }
 
@@ -5045,6 +5061,7 @@ export type ArkmePluginOperation =
   | 'articles.list'
   | 'native-chat.annotations'
   | 'arko.models'
+  | 'arko.profile.thinking-mode'
   | 'arko.ask'
   | 'arko.companion.eligibility'
   | 'arko.task.session'
@@ -5779,6 +5796,7 @@ export type ArkmeHostOperation = ArkmePluginOperation
   | 'topic.dissolve.status'
   | 'topic.dissolve.active'
   | 'arko.profile'
+  | 'arko.profile.thinking-mode'
   | 'arko.local-mark.capabilities'
   | 'arko.local-mark.list'
   | 'arko.local-mark.change'

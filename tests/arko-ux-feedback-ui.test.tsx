@@ -51,12 +51,15 @@ describe('v3.0.81 Codex P1 UI regression tests', () => {
     vi.clearAllMocks()
   })
 
-  it('F1: clicking Local tab in Arko surface and thread pane dispatches account-scoped HARNESS_NATIVE_OPEN clearing remote session', async () => {
+  it('F1: opening Local workbench from Arko surface and thread pane session dropdown dispatches account-scoped HARNESS_NATIVE_OPEN clearing remote session', async () => {
     vi.mocked(callArkme).mockImplementation(async (method) => {
       if (method === 'arko.session') return { sessionId: 88, name: 'Arko', created: false } as never
       if (method === 'arko.messages') return { items: [], hasMore: false, scanned: 0, consistency: 'live' } as never
       if (method === 'arko.interactions') return { accountScope: 'test:10001', items: [], removedKeys: [], hasMore: false } as never
       if (method === 'arko.profile') return { displayName: 'Agent', version: 2 } as never
+      if (method === 'arko.conversations.list') return { items: [], hasMore: false } as never
+      if (method === 'remote.sessions.list') return { items: [], hasMore: false } as never
+      if (method === 'remote.desktops.list') return { items: [] } as never
       return new Promise(() => {}) as never
     })
 
@@ -72,9 +75,13 @@ describe('v3.0.81 Codex P1 UI regression tests', () => {
     try {
       arkmeUi.showArko()
       await act(async () => { root.render(<ArkmeArkoSurface homeMode={false} />) })
-      const localTab = host.querySelector<HTMLButtonElement>('[data-arkme-arko-mode-tab="local"]')
-      expect(localTab).not.toBeNull()
-      await act(async () => { localTab!.click() })
+      expect(host.querySelector('[data-arkme-arko-mode-tab]')).toBeNull()
+      const dropdown = host.querySelector<HTMLButtonElement>('[data-arkme-arko-session-dropdown="true"]')
+      expect(dropdown).not.toBeNull()
+      await act(async () => { dropdown!.click() })
+      const localWorkbenchBtn = document.querySelector<HTMLButtonElement>('[data-arkme-switcher-local-workbench="true"]')
+      expect(localWorkbenchBtn).not.toBeNull()
+      await act(async () => { localWorkbenchBtn!.click() })
       expect(received).toContainEqual({
         runtimeRef: '',
         sessionRef: '',
@@ -86,9 +93,13 @@ describe('v3.0.81 Codex P1 UI regression tests', () => {
       received.length = 0
       arkmeUi.showArkoThread(99, '分支测试')
       await act(async () => { root.render(<ArkmeArkoThreadPane sessionId={99} title="分支测试" />) })
-      const threadLocalTab = host.querySelector<HTMLButtonElement>('[data-arkme-arko-mode-tab="local"]')
-      expect(threadLocalTab).not.toBeNull()
-      await act(async () => { threadLocalTab!.click() })
+      expect(host.querySelector('[data-arkme-arko-mode-tab]')).toBeNull()
+      const threadDropdown = host.querySelector<HTMLButtonElement>('[data-arkme-arko-session-dropdown="true"]')
+      expect(threadDropdown).not.toBeNull()
+      await act(async () => { threadDropdown!.click() })
+      const threadLocalBtn = document.querySelector<HTMLButtonElement>('[data-arkme-switcher-local-workbench="true"]')
+      expect(threadLocalBtn).not.toBeNull()
+      await act(async () => { threadLocalBtn!.click() })
       expect(received).toContainEqual({
         runtimeRef: '',
         sessionRef: '',

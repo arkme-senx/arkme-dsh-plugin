@@ -1,4 +1,4 @@
-import type { ArkmeEnvironment } from './types.js'
+import type { ArkmeArkoLocalEngineState, ArkmeEnvironment } from './types.js'
 
 export interface ArkmeDesktopClientContext {
   platform: 'macos' | 'windows'
@@ -8,6 +8,8 @@ export interface ArkmeDesktopClientContext {
   host_version?: string
   build_number?: number
   channel?: 'prod' | 'testflight' | 'beta' | 'internal' | 'debug'
+  self_runtime_ref?: string
+  local_engine_state?: ArkmeArkoLocalEngineState
 }
 
 export type ArkmeProductGuideMode = 'toc' | 'lookup' | 'whats_new'
@@ -50,12 +52,25 @@ function parseBuildNumber(raw: number | string | undefined): number | undefined 
   return undefined
 }
 
+const RUNTIME_REF_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/
+const VALID_LOCAL_ENGINE_STATES = new Set<ArkmeArkoLocalEngineState>([
+  'ready',
+  'idle',
+  'starting',
+  'not_installed',
+  'downloading',
+  'installing',
+  'failed',
+])
+
 export function buildDesktopClientContext(options: {
   platform: NodeJS.Platform | string
   pluginVersion?: string | undefined
   hostVersion?: string | undefined
   buildNumber?: number | string | undefined
   environment?: ArkmeEnvironment | undefined
+  selfRuntimeRef?: string | undefined
+  localEngineState?: string | undefined
 }): ArkmeDesktopClientContext | undefined {
   const mappedPlatform = options.platform === 'darwin'
     ? 'macos'
@@ -67,6 +82,13 @@ export function buildDesktopClientContext(options: {
   const hostVersion = sanitizeVersion(options.hostVersion)
   const buildNumber = parseBuildNumber(options.buildNumber)
   const channel = options.environment === 'test' ? 'internal' : 'prod'
+  const rawSelfRef = options.selfRuntimeRef?.trim() ?? ''
+  const selfRuntimeRef = RUNTIME_REF_PATTERN.test(rawSelfRef) ? rawSelfRef : undefined
+  const rawEngineState = options.localEngineState?.trim().toLowerCase() ?? ''
+  const normalizedEngineState = rawEngineState === 'not-installed' ? 'not_installed' : rawEngineState
+  const localEngineState = VALID_LOCAL_ENGINE_STATES.has(normalizedEngineState as ArkmeArkoLocalEngineState)
+    ? (normalizedEngineState as ArkmeArkoLocalEngineState)
+    : undefined
   return {
     platform: mappedPlatform,
     form_factor: 'desktop',
@@ -75,6 +97,8 @@ export function buildDesktopClientContext(options: {
     ...(hostVersion === undefined ? {} : { host_version: hostVersion }),
     ...(buildNumber === undefined ? {} : { build_number: buildNumber }),
     channel,
+    ...(selfRuntimeRef === undefined ? {} : { self_runtime_ref: selfRuntimeRef }),
+    ...(localEngineState === undefined ? {} : { local_engine_state: localEngineState }),
   }
 }
 
