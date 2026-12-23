@@ -2,6 +2,7 @@
 import type { TeamConversation, TeamMessageChangeHint, TeamTimeline } from '../team-app-contract.js'
 import { withoutTeamConversationMaterial } from '../team-message-projection.js'
 import type { ArkmeConversationViewportSnapshot } from './conversation-memory-cache.js'
+import * as authStoreModule from './auth-store.js'
 import * as teamMessagingEvents from './team-messaging-events.js'
 import { invalidateTeamMessageRead, teamChangeAffectsConversationPreview, teamChangeInConversation } from './team-source-read.js'
 
@@ -34,19 +35,53 @@ interface AccountBucket {
 const accounts = new Map<string, AccountBucket>()
 let globalGeneration = 1
 let subscribedToTeamChanges = false
+let subscribedToAuthStore = false
+let observedAuthScope: string | undefined
+
+function currentAuthScope(authStore: { getSnapshot?: () => { auth?: { status?: string; environment?: string; userId?: number } } }): string | undefined {
+  const auth = authStore.getSnapshot?.().auth
+  return auth?.status === 'authenticated' && typeof auth.environment === 'string' && typeof auth.userId === 'number'
+    ? `${auth.environment}:${auth.userId}`
+    : undefined
+}
 
 function ensureTeamMessageChangeSubscription(): void {
-  if (subscribedToTeamChanges) return
-  try {
-    const subscribe = (teamMessagingEvents as { subscribeTeamMessageChanges?: unknown }).subscribeTeamMessageChanges
-    if (typeof subscribe !== 'function') return
-    subscribedToTeamChanges = true
-    ;(subscribe as (listener: (account: string, receiptOnly: boolean, change?: TeamMessageChangeHint) => void) => () => void)((account, receiptOnly, change) => {
-      if (receiptOnly) return
-      patchTeamTimelineCacheForChange(account, change)
-    })
-  } catch {
-    // Partial test mocks of team-messaging-events may omit subscribeTeamMessageChanges.
+  if (!subscribedToTeamChanges) {
+    try {
+      const subscribe = (teamMessagingEvents as { subscribeTeamMessageChanges?: unknown }).subscribeTeamMessageChanges
+      if (typeof subscribe === 'function') {
+        subscribedToTeamChanges = true
+        ;(subscribe as (listener: (account: string, receiptOnly: boolean, change?: TeamMessageChangeHint) => void) => () => void)((account, receiptOnly, change) => {
+          if (receiptOnly) return
+          patchTeamTimelineCacheForChange(account, change)
+        })
+      }
+    } catch {
+      // Partial test mocks of team-messaging-events may omit subscribeTeamMessageChanges.
+    }
+  }
+  if (!subscribedToAuthStore) {
+    try {
+      const authStore = (authStoreModule as {
+        arkmeAuthStore?: {
+          subscribe?: (listener: () => void) => () => void
+          getSnapshot?: () => { auth?: { status?: string; environment?: string; userId?: number } }
+        }
+      }).arkmeAuthStore
+      if (authStore && typeof authStore.subscribe === 'function') {
+        subscribedToAuthStore = true
+        observedAuthScope = currentAuthScope(authStore)
+        authStore.subscribe(() => {
+          const nextScope = currentAuthScope(authStore)
+          if (nextScope !== observedAuthScope) {
+            observedAuthScope = nextScope
+            resetTeamTimelineCache()
+          }
+        })
+      }
+    } catch {
+      // Partial test mocks of auth-store may omit arkmeAuthStore.
+    }
   }
 }
 
