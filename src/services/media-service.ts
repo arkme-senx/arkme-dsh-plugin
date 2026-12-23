@@ -125,6 +125,7 @@ interface ArkmePreparedUpload {
   upload_url?: unknown
   upload_headers?: unknown
   upload_mode?: unknown
+  allow_until?: unknown
   multipart_part_size?: unknown
   multipart_part_count?: unknown
   multipart_parts?: unknown
@@ -565,13 +566,23 @@ export class MediaService {
   async uploadLocalFile(
     filePath: string,
     metadata: { size: number; sha256: string; mimeType: string; fileName: string; fileKind: 1 | 2 | 3 | 4 },
-    options: { onProgress?: (progress: ArkmeFileProgress) => void; expectedUserId?: number; signal?: AbortSignal; completionRecovery?: ArkmeUploadCompletionRecovery; progressiveTarget?: import('./progressive-attachments.js').ProgressiveTarget } = {},
+    options: {
+      onProgress?: (progress: ArkmeFileProgress) => void
+      expectedUserId?: number
+      signal?: AbortSignal
+      completionRecovery?: ArkmeUploadCompletionRecovery
+      progressiveTarget?: import('./progressive-attachments.js').ProgressiveTarget
+      now?: () => number
+      partTimeoutMs?: number
+    } = {},
   ): Promise<ArkmeUploadedAsset> {
     if (this.runtime.config.richMediaSendEnabled === false) {
       throw new ArkmePluginError('rich-content-disabled', '文件上传已被插件配置关闭', false, 403)
     }
     const maxBytes = this.runtime.config.maxUploadBytes ?? 500 * 1024 * 1024
-    if (!Number.isSafeInteger(metadata.size) || metadata.size <= 0 || metadata.size > maxBytes
+    const isImage = metadata.fileKind === 1 || metadata.mimeType.trim().toLowerCase().startsWith('image/')
+    const effectiveMaxBytes = isImage ? Math.min(maxBytes, 50 * 1024 * 1024) : maxBytes
+    if (!Number.isSafeInteger(metadata.size) || metadata.size <= 0 || metadata.size > effectiveMaxBytes
       || !/^[a-f0-9]{64}$/.test(metadata.sha256) || metadata.fileName.trim() === '') {
       throw new ArkmePluginError('upload-metadata-invalid', '文件为空、过大或元数据无效', false, 400)
     }
@@ -652,7 +663,10 @@ export class MediaService {
             || (declaredPartCount !== 0 && declaredPartCount !== expectedPartCount)) {
             throw new ArkmePluginError('upload-parts-missing', '分片上传参数缺失', true, 502)
           }
-          type SignedPart = { uploadUrl: string; headers: Record<string, string> }
+          type SignedPart = { uploadUrl: string; headers: Record<string, string>; allowUntil: number }
+          const nowFn = options.now ?? Date.now
+          const sessionAllowUntil = Math.trunc(numberValue(prepared!.allow_until))
+          const partTimeoutMs = options.partTimeoutMs ?? Math.max(this.runtime.config.requestTimeoutMs ?? 30_000, 120_000)
           const signedParts = new Map<number, SignedPart>()
           const recordSignedParts = (rawParts: unknown): Set<number> => {
             const recorded = new Set<number>()
@@ -664,20 +678,28 @@ export class MediaService {
                 throw new ArkmePluginError('upload-part-invalid', '分片上传参数无效', true, 502)
               }
               const headers = Object.fromEntries(Object.entries(objectValue(part.upload_headers)).map(([key, value]) => [key, stringValue(value)]))
-              signedParts.set(partNumber, { uploadUrl, headers })
+              const allowUntil = Math.trunc(numberValue(part.allow_until))
+              signedParts.set(partNumber, { uploadUrl, headers, allowUntil })
               recorded.add(partNumber)
             }
             return recorded
           }
           recordSignedParts(prepared!.multipart_parts)
+          const assertSessionNotExpired = () => {
+            if (sessionAllowUntil > 0 && nowFn() >= sessionAllowUntil) {
+              throw new ArkmePluginError('upload-session-expired', '上传会话已过期，请重试', true, 410)
+            }
+          }
           const signParts = async (partNumbers: number[], activeSignal?: AbortSignal): Promise<void> => {
             if (partNumbers.length === 0) return
+            assertSessionNotExpired()
             const activeSession = await this.runtime.requireSession()
             if (options.expectedUserId !== undefined && activeSession.userId !== options.expectedUserId) {
               throw new ArkmePluginError('file-account-changed', '账号已切换，本次上传已取消', false, 409)
             }
             for (let index = 0; index < partNumbers.length; index += 200) {
               activeSignal?.throwIfAborted()
+              assertSessionNotExpired()
               const batch = partNumbers.slice(index, index + 200)
               const signed = await this.runtime.authenticatedPost<Record<string, unknown>>(
                 '/api/v1/files/multipart/parts/sign',
@@ -722,27 +744,57 @@ export class MediaService {
                 if (read.bytesRead <= 0) throw new ArkmePluginError('upload-part-read-failed', '读取上传分片失败', true, 500)
                 bytesReadTotal += read.bytesRead
               }
-              let resigned = false
+              let proactiveResigned = false
+              let reactiveResigned = false
               while (true) {
                 partAbort.signal.throwIfAborted()
-                const signed = signedParts.get(partNumber)
+                assertSessionNotExpired()
+                let signed = signedParts.get(partNumber)
                 if (signed === undefined) throw new ArkmePluginError('upload-part-invalid', '分片上传参数无效', true, 502)
-                const response = await this.runtime.fetchImpl(signed.uploadUrl, {
-                  method: 'PUT',
-                  headers: signed.headers,
-                  body: buffer,
-                  redirect: 'error',
-                  signal: partAbort.signal,
-                })
-                await response.body?.cancel().catch(() => undefined)
+                if (!proactiveResigned && signed.allowUntil > 0 && nowFn() + 30_000 >= signed.allowUntil) {
+                  proactiveResigned = true
+                  await signParts([partNumber], partAbort.signal)
+                  signed = signedParts.get(partNumber)
+                  if (signed === undefined) throw new ArkmePluginError('upload-part-invalid', '分片上传参数无效', true, 502)
+                }
+                const attemptAbort = new AbortController()
+                const onPartAbort = () => attemptAbort.abort(partAbort.signal.reason)
+                if (partAbort.signal.aborted) attemptAbort.abort(partAbort.signal.reason)
+                else partAbort.signal.addEventListener('abort', onPartAbort, { once: true })
+                let timedOut = false
+                const timer = setTimeout(() => {
+                  timedOut = true
+                  attemptAbort.abort(new ArkmePluginError('upload-part-timeout', '对象存储分片上传超时，请重试', true, 504))
+                }, partTimeoutMs)
+                timer.unref?.()
+                let response: Response
+                try {
+                  response = await this.runtime.fetchImpl(signed.uploadUrl, {
+                    method: 'PUT',
+                    headers: signed.headers,
+                    body: buffer,
+                    redirect: 'error',
+                    signal: attemptAbort.signal,
+                  })
+                  await response.body?.cancel().catch(() => undefined)
+                } catch (error) {
+                  if (timedOut) {
+                    throw new ArkmePluginError('upload-part-timeout', '对象存储分片上传超时，请重试', true, 504)
+                  }
+                  throw error
+                } finally {
+                  clearTimeout(timer)
+                  partAbort.signal.removeEventListener('abort', onPartAbort)
+                }
                 if (response.ok) {
                   partResults[partNumber - 1] = { part_number: partNumber, etag: response.headers.get('etag') ?? '' }
                   uploadedBytes += length
                   progress('uploading', Math.min(metadata.size, uploadedBytes))
                   return
                 }
-                if (response.status === 403 && !resigned) {
-                  resigned = true
+                if (response.status === 403 && !reactiveResigned) {
+                  assertSessionNotExpired()
+                  reactiveResigned = true
                   await signParts([partNumber], partAbort.signal)
                   continue
                 }

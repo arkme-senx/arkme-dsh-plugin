@@ -1852,7 +1852,21 @@ export class FileTransfers {
       await this.assertUser(userId)
       if (task.state === 'uncertain') throw fail('file-send-uncertain', '发送结果待确认，请先核对原会话，不能自动重复发送')
       if (task.state !== 'failed') return this.publicTask(task)
-      if (task.retryable === false) throw fail(task.errorCode ?? 'file-send-rejected', task.error ?? '该发送已被拒绝，不能重试')
+      if (task.retryable === false) {
+        const recoverableByPolicy = task.errorCode === 'upload-metadata-invalid'
+          && task.files.length > 0
+          && task.files.every(file => {
+            const stored = state.files[file.fileRef]
+            if (!stored) return false
+            const limit = stored.mimeType.toLowerCase().startsWith('image/')
+              ? this.policy.maxImageBytes
+              : this.policy.maxFileBytes
+            return stored.size > 0 && stored.size <= limit
+          })
+        if (!recoverableByPolicy) {
+          throw fail(task.errorCode ?? 'file-send-rejected', task.error ?? '该发送已被拒绝，不能重试')
+        }
+      }
       return await this.queueRetry(userId, state, task)
     })
   }
@@ -1875,12 +1889,13 @@ export class FileTransfers {
         }
         delete candidate.error
         delete candidate.errorCode
+        delete candidate.retryable
         delete candidate.nextRetryAtMillis
         delete candidate.retryAfterMillis
         return candidate
       },
       () => {
-        task.state = 'queued'; delete task.error; delete task.errorCode
+        task.state = 'queued'; delete task.error; delete task.errorCode; delete task.retryable
         task.retryAttempts = retryAttempts; task.revision = nextRevision
         delete task.nextRetryAtMillis; delete task.retryAfterMillis
         task.files = nextFiles

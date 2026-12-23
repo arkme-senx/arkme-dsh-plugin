@@ -1085,6 +1085,197 @@ it('preserves root multipart upload error when sibling workers abort and rejects
     } finally {
       runtime2.dispose()
     }
+
+    // Case 3: Image direct upload still enforces 50 MiB maxImageBytes even when maxUploadBytes is 500 MiB (R1-002).
+    const runtime3 = new ServiceRuntime({ ...config, richMediaSendEnabled: true }, sessions, {} as StateStore, vi.fn() as typeof fetch)
+    try {
+      const media = new MediaService(runtime3, new ProfileService(runtime3), {} as never, {} as never)
+      await expect(media.uploadLocalFile(
+        filePath,
+        { size: 50 * 1024 * 1024 + 1, sha256: 'b'.repeat(64), mimeType: 'image/jpeg', fileName: 'huge.jpg', fileKind: 1 },
+        { expectedUserId: 42 },
+      )).rejects.toMatchObject({ code: 'upload-metadata-invalid' })
+    } finally {
+      runtime3.dispose()
+    }
+
+    // Case 4: Hung multipart PUT times out cleanly via partTimeoutMs and aborts sibling workers (R1-003).
+    let siblingAborted = false
+    const fetchHung = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/api/v1/files/prepare-upload')) {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            upload_session_uid: 'sess-hung',
+            upload_mode: 2,
+            multipart_part_size: partSize,
+            multipart_part_count: 3,
+            multipart_parts: [1, 2, 3].map(n => ({ part_number: n, upload_url: `https://oss.test/hung/${n}`, upload_headers: {} })),
+          },
+        }), { status: 200 })
+      }
+      if (url === 'https://oss.test/hung/1') {
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('timeout', 'AbortError')), { once: true })
+        })
+      }
+      if (url === 'https://oss.test/hung/2') {
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            siblingAborted = true
+            reject(new DOMException('aborted', 'AbortError'))
+          }, { once: true })
+        })
+      }
+      if (url === 'https://oss.test/hung/3') {
+        return new Response('', { status: 200, headers: { etag: '"h3"' } })
+      }
+      if (url.endsWith('/api/v1/files/abort-upload')) {
+        return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 })
+      }
+      throw new Error(`unexpected url: ${url}`)
+    }) as typeof fetch
+    const runtime4 = new ServiceRuntime({ ...config, richMediaSendEnabled: true }, sessions, {} as StateStore, fetchHung)
+    try {
+      const media = new MediaService(runtime4, new ProfileService(runtime4), {} as never, {} as never)
+      await expect(media.uploadLocalFile(
+        filePath,
+        { size: fileSize, sha256: 'b'.repeat(64), mimeType: 'video/mp4', fileName: 'hung.mp4', fileKind: 3 },
+        { expectedUserId: 42, partTimeoutMs: 40 },
+      )).rejects.toMatchObject({ code: 'upload-part-timeout' })
+      expect(siblingAborted).toBe(true)
+    } finally {
+      runtime4.dispose()
+    }
+
+    // Case 5: Record-faithful clock: 2h multipart session vs 10m part URL TTL.
+    // Advancing clock past 10m proactively re-signs remaining part without re-uploading completed parts;
+    // advancing clock past 2h terminates cleanly with upload-session-expired (R1-001).
+    let virtualNow = 1_800_000_000_000
+    const sessionAllowUntil = virtualNow + 2 * 60 * 60_000
+    const uploadedParts = new Map<number, number>()
+    const clockSignCalls: number[][] = []
+    const fetchClock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/api/v1/files/prepare-upload')) {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            upload_session_uid: 'sess-clock',
+            upload_mode: 2,
+            allow_until: sessionAllowUntil,
+            multipart_part_size: partSize,
+            multipart_part_count: 3,
+            multipart_parts: [1, 2, 3].map(n => ({
+              part_number: n,
+              upload_url: `https://oss.test/clk/${n}?exp=${virtualNow + 600_000}`,
+              upload_headers: {},
+              allow_until: virtualNow + 600_000,
+            })),
+          },
+        }), { status: 200 })
+      }
+      if (url.endsWith('/api/v1/files/multipart/parts/sign')) {
+        const body = JSON.parse(String(init?.body)) as { part_numbers: number[] }
+        clockSignCalls.push(body.part_numbers)
+        if (virtualNow >= sessionAllowUntil) {
+          return new Response(JSON.stringify({ code: 40001, message: 'upload session expired' }), { status: 200 })
+        }
+        const newExp = Math.min(virtualNow + 600_000, sessionAllowUntil)
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            allow_until: sessionAllowUntil,
+            parts: body.part_numbers.map(n => ({
+              part_number: n,
+              upload_url: `https://oss.test/clk/${n}?exp=${newExp}`,
+              upload_headers: {},
+              allow_until: newExp,
+            })),
+          },
+        }), { status: 200 })
+      }
+      if (url.startsWith('https://oss.test/clk/')) {
+        const match = /\/clk\/(\d+)\?exp=(\d+)/.exec(url)
+        const partNum = Number(match?.[1] ?? 0)
+        const exp = Number(match?.[2] ?? 0)
+        if (virtualNow >= exp) return new Response('Expired', { status: 403 })
+        uploadedParts.set(partNum, (uploadedParts.get(partNum) ?? 0) + 1)
+        if (partNum === 1) {
+          // Simulate slow broadband: 11 minutes elapse after part 1 finishes (past 10m URL TTL, inside 2h session).
+          virtualNow += 11 * 60_000
+        }
+        return new Response('', { status: 200, headers: { etag: `"clk-${partNum}"` } })
+      }
+      if (url.endsWith('/api/v1/files/complete-upload')) {
+        if (virtualNow >= sessionAllowUntil) {
+          return new Response(JSON.stringify({ code: 40001, message: 'upload session expired' }), { status: 200 })
+        }
+        return new Response(JSON.stringify({ code: 0, data: { file_asset_uid: 'asset-clk-ok', mime_type: 'video/mp4', size: fileSize } }), { status: 200 })
+      }
+      if (url.endsWith('/api/v1/files/abort-upload')) {
+        return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 })
+      }
+      throw new Error(`unexpected url: ${url}`)
+    }) as typeof fetch
+    const runtime5 = new ServiceRuntime({ ...config, richMediaSendEnabled: true }, sessions, {} as StateStore, fetchClock)
+    try {
+      const media = new MediaService(runtime5, new ProfileService(runtime5), {} as never, {} as never)
+      const ok = await media.uploadLocalFile(
+        filePath,
+        { size: fileSize, sha256: 'b'.repeat(64), mimeType: 'video/mp4', fileName: 'slow.mp4', fileKind: 3 },
+        { expectedUserId: 42, now: () => virtualNow },
+      )
+      expect(ok.fileAssetUid).toBe('asset-clk-ok')
+      expect(uploadedParts.get(1)).toBe(1) // Part 1 was never re-uploaded.
+      expect(clockSignCalls.length).toBeGreaterThanOrEqual(1)
+
+      // Now advance past 2h session allow_until -> terminates cleanly with upload-session-expired.
+      let expiredClock = 1_800_000_000_000
+      const fetchExpiredSession = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.endsWith('/api/v1/files/prepare-upload')) {
+          return new Response(JSON.stringify({
+            code: 0,
+            data: {
+              upload_session_uid: 'sess-expired',
+              upload_mode: 2,
+              allow_until: expiredClock + 2 * 60 * 60_000,
+              multipart_part_size: partSize,
+              multipart_part_count: 3,
+              multipart_parts: [1, 2, 3].map(n => ({
+                part_number: n,
+                upload_url: `https://oss.test/exp/${n}`,
+                upload_headers: {},
+                allow_until: expiredClock + 600_000,
+              })),
+            },
+          }), { status: 200 })
+        }
+        if (url.startsWith('https://oss.test/exp/')) {
+          expiredClock += 3 * 60 * 60_000 // jump past 2h session TTL
+          return new Response('Expired', { status: 403 })
+        }
+        if (url.endsWith('/api/v1/files/abort-upload')) {
+          return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 })
+        }
+        throw new Error(`unexpected url: ${url}`)
+      }) as typeof fetch
+      const runtime6 = new ServiceRuntime({ ...config, richMediaSendEnabled: true }, sessions, {} as StateStore, fetchExpiredSession)
+      try {
+        const media6 = new MediaService(runtime6, new ProfileService(runtime6), {} as never, {} as never)
+        await expect(media6.uploadLocalFile(
+          filePath,
+          { size: fileSize, sha256: 'b'.repeat(64), mimeType: 'video/mp4', fileName: 'expired.mp4', fileKind: 3 },
+          { expectedUserId: 42, now: () => expiredClock },
+        )).rejects.toMatchObject({ code: 'upload-session-expired' })
+      } finally {
+        runtime6.dispose()
+      }
+    } finally {
+      runtime5.dispose()
+    }
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
