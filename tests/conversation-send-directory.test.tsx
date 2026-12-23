@@ -12954,6 +12954,7 @@ describe('conversation send directory projection', () => {
   })
 
   it('restores original team identity atomically across rotating teamRef values in normal group and refuses if revoked', async () => {
+    vi.stubGlobal('document', { visibilityState: 'visible', body: {}, activeElement: null, addEventListener: vi.fn(), removeEventListener: vi.fn() })
     let seq = 1
     vi.stubGlobal('crypto', {
       randomUUID: vi.fn(() => `00000000-0000-4000-8000-${String(seq++).padStart(12, '0')}`),
@@ -13151,6 +13152,7 @@ describe('conversation send directory projection', () => {
   })
 
   it('keeps uncertain team snapshot unconsumed while group identity context is loading, failed, or backend_pending', async () => {
+    vi.stubGlobal('document', { visibilityState: 'visible', body: {}, activeElement: null, addEventListener: vi.fn(), removeEventListener: vi.fn() })
     let seq = 200
     vi.stubGlobal('crypto', {
       randomUUID: vi.fn(() => `00000000-0000-4000-8000-${String(seq++).padStart(12, '0')}`),
