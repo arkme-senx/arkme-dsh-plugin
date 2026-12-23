@@ -5363,6 +5363,7 @@ export type ArkmePluginOperation =
   | 'chat.official-author.private.open'
   | 'world.voiceprint.availability'
   | 'team.world'
+  | 'team.memory'
   | 'world.reactions.versions'
   | 'world.reactions.archive'
   | 'world.reactions.from-note'
