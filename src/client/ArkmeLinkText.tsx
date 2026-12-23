@@ -1,14 +1,16 @@
 // PARITY_SPEC: docs/feature-parity/miniapp-page-deeplink.md (跨端对齐必读：桌面端 Bot 与聊天文本链接直达小程序)
-import { Fragment, useEffect, useState, type CSSProperties, type ReactNode } from 'react'
+import { Fragment, useEffect, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react'
 import { LinkIcon } from '@phosphor-icons/react/dist/csr/Link'
 import { arkmeIsGenericLinkMetadataTitle } from '../link-metadata.js'
 import { arkmeTheme } from './arkme-theme.js'
+import { arkmeAuthStore } from './auth-store.js'
 import {
   arkmeLinkMetadataResolver,
   arkmeShouldResolveLinkMetadata,
   type ArkmeLinkMetadataResolver,
 } from './link-metadata-client.js'
 import {
+  miniAppDeepLinkAuthScopeSnapshot,
   miniAppDeepLinkDisplayLabel,
   resolveMiniAppDeepLinkForCurrentAccount,
   tryInterceptMiniAppDeepLinkClick,
@@ -55,6 +57,7 @@ export function ArkmeTextLink({ href, text, linkLabelMode = 'resolved', fallback
   fallbackLabel?: string
   metadataResolver?: ArkmeLinkMetadataResolver
 }) {
+  useSyncExternalStore(arkmeAuthStore.subscribe, miniAppDeepLinkAuthScopeSnapshot, miniAppDeepLinkAuthScopeSnapshot)
   const [title, setTitle] = useState('')
   const miniAppTarget = resolveMiniAppDeepLinkForCurrentAccount(href)
   const effectiveFallbackLabel = miniAppTarget && fallbackLabel === ARKME_LINK_FALLBACK_LABEL
@@ -91,7 +94,7 @@ export function ArkmeTextLink({ href, text, linkLabelMode = 'resolved', fallback
     {...(miniAppTarget ? {
       'data-arkme-miniapp-deeplink': miniAppTarget.intent.extensionId,
       onClick: event => {
-        tryInterceptMiniAppDeepLinkClick(href, event.nativeEvent)
+        tryInterceptMiniAppDeepLinkClick(href, event)
       },
     } : {})}
   >

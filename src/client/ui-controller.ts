@@ -278,6 +278,7 @@ export class ArkmeUiController {
   private recordingTargetRevision = 0
   private extensionMarketplaceIntentRevision = 0
   private miniAppLaunchRevision = 0
+  private miniAppHostMountCount = 0
   private arkoPrefillRevision = 0
   private arkoOriginAnchorRevision = 0
 
@@ -301,6 +302,20 @@ export class ArkmeUiController {
 
   openDshSettings(section?: ArkmeSettingsSection): void {
     this.settingsOpener?.(section)
+  }
+
+  registerMiniAppHost(): () => void {
+    this.miniAppHostMountCount += 1
+    let active = true
+    return () => {
+      if (!active) return
+      active = false
+      this.miniAppHostMountCount = Math.max(0, this.miniAppHostMountCount - 1)
+    }
+  }
+
+  hasMiniAppHost(): boolean {
+    return this.miniAppHostMountCount > 0
   }
 
   openMiniApp(request: ArkmeMiniAppOpenRequest): void {

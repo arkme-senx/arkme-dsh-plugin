@@ -95,6 +95,7 @@ const RESERVED_URL_PARAM_KEYS = new Set([
 export interface MiniAppLaunchTeamHint {
   readonly teamId?: number
   readonly teamJotmoId?: string
+  readonly expectedEnvironment?: TeamAiMiniAppEnvironment
 }
 
 export interface MiniAppLinkIntent {
@@ -342,6 +343,17 @@ export function parseMiniAppPageDeepLink(
     }
   }
 
+  const isTeamAi = kind === 'team_ai_alias' || isTeamAiExtensionId(extensionId)
+  if (isTeamAi) {
+    // Team invite acceptance is owned by the Web app (Official Team AI MiniApp v1.3.3 has no invite flow).
+    const inviteVal =
+      pairs.get('invite')?.value ||
+      pairs.get('invite_code')?.value ||
+      pairs.get('invitecode')?.value ||
+      ''
+    if (inviteVal !== '') return undefined
+  }
+
   // Enforce environment isolation when caller supplies current account scope.
   if (options.accountKey && expectedEnv !== undefined) {
     const currentEnv = teamAiMiniAppEnvironment(options.accountKey)
@@ -393,13 +405,25 @@ export function parseMiniAppPageDeepLink(
     // Legacy Team AI alias parameter normalizations (1:1 parity with iOS & team-ai-miniapp).
     if (lowerKey === 'teamjotmoid' || lowerKey === 'team_jotmo_id') {
       targetKey = 'team_jotmo_id'
+    } else if (isTeamAi && (lowerKey === 'ticketuid' || lowerKey === 'ticket_uid')) {
+      targetKey = 'ticket_uid'
+    } else if (isTeamAi && (lowerKey === 'taskid' || lowerKey === 'task_id')) {
+      targetKey = 'task_id'
+    } else if (isTeamAi && (lowerKey === 'turnid' || lowerKey === 'turn_id')) {
+      targetKey = 'turn_id'
+    } else if (isTeamAi && (lowerKey === 'userid' || lowerKey === 'user_id')) {
+      const parsedUid = parsePositiveTeamId(targetVal)
+      if (parsedUid === undefined) return undefined
+      targetKey = 'user_id'
+      targetVal = String(parsedUid)
     } else if (lowerKey === 'invite_code' || lowerKey === 'invitecode') {
       targetKey = 'invite'
-    } else if (lowerKey === 'tab' && targetVal.toLowerCase() === 'activity') {
+    } else if (isTeamAi && lowerKey === 'tab' && targetVal.toLowerCase() === 'activity') {
       targetKey = 'tab'
       targetVal = 'realtime'
     }
 
+    if (targetKey in launchParams && launchParams[targetKey] !== targetVal) return undefined
     if (!setParam(targetKey, targetVal)) return undefined
   }
 
@@ -408,9 +432,15 @@ export function parseMiniAppPageDeepLink(
     if (!setParam('team_jotmo_id', teamCheck.hint.teamJotmoId)) return undefined
   }
 
-  const isTeamAi = kind === 'team_ai_alias' || isTeamAiExtensionId(extensionId)
+  const launchTeamHint: MiniAppLaunchTeamHint | undefined = teamCheck.hint === undefined
+    ? undefined
+    : {
+        ...teamCheck.hint,
+        ...(expectedEnv === undefined ? {} : { expectedEnvironment: expectedEnv }),
+      }
+
   const fallbackWebUrl = isTeamAi
-    ? buildControlledTeamAiFallbackUrl(options.accountKey, expectedEnv, teamCheck.hint, launchParams)
+    ? buildControlledTeamAiFallbackUrl(options.accountKey, expectedEnv, launchTeamHint, launchParams)
     : `https://${expectedEnv === 'test' ? 'jotmo-app.senguo.me' : 'app.jiwo.cc'}/app/miniapp/${encodeURIComponent(extensionId)}`
 
   return {
@@ -420,7 +450,7 @@ export function parseMiniAppPageDeepLink(
     ...(versionRaw ? { version: versionRaw } : {}),
     ...(page === undefined ? {} : { page }),
     launchParams,
-    ...(teamCheck.hint === undefined ? {} : { launchTeamHint: teamCheck.hint }),
+    ...(launchTeamHint === undefined ? {} : { launchTeamHint }),
     launchSource: kind === 'team_ai_alias' ? 'team_ai_deeplink' : 'miniapp_deeplink',
     ...(expectedEnv === undefined ? {} : { expectedEnv }),
     fallbackWebUrl,

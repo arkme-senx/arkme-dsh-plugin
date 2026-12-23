@@ -165,7 +165,9 @@ export function ArkmeMiniAppPlayerHost() {
   }, [authScope])
 
   useEffect(() => {
+    const unregisterHost = arkmeUi.registerMiniAppHost()
     return () => {
+      unregisterHost()
       abortRef.current?.abort()
       abortRef.current = null
     }

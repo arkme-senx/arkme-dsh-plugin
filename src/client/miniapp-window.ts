@@ -189,20 +189,27 @@ export function canonicalMiniAppLaunchParamsKey(launchParams?: Record<string, un
 }
 
 function canonicalTeamScopeKey(
+  launchParams?: Record<string, unknown>,
   teamHint?: MiniAppLaunchTeamHint,
   teamRef?: string,
 ): string {
-  const parts: string[] = []
+  const paramJotmoId = typeof launchParams?.team_jotmo_id === 'string'
+    ? launchParams.team_jotmo_id.trim().toLowerCase()
+    : ''
+  if (paramJotmoId !== '') {
+    return `jotmo:${paramJotmoId}`
+  }
+  const hintJotmoId = teamHint?.teamJotmoId?.trim().toLowerCase() ?? ''
+  if (hintJotmoId !== '') {
+    return `jotmo:${hintJotmoId}`
+  }
   if (teamHint?.teamId !== undefined && Number.isSafeInteger(teamHint.teamId) && teamHint.teamId > 0) {
-    parts.push(`id:${String(teamHint.teamId)}`)
+    return `id:${String(teamHint.teamId)}`
   }
-  if (teamHint?.teamJotmoId && teamHint.teamJotmoId.trim() !== '') {
-    parts.push(`jotmo:${teamHint.teamJotmoId.trim().toLowerCase()}`)
+  if (teamRef && teamRef.trim() !== '') {
+    return `ref:${fnv1aHex64(teamRef.trim())}`
   }
-  if (parts.length === 0 && teamRef && teamRef.trim() !== '') {
-    parts.push(`ref:${fnv1aHex64(teamRef.trim())}`)
-  }
-  return parts.join('|')
+  return ''
 }
 
 export function buildMiniAppWindowKey(
@@ -223,7 +230,7 @@ export function buildMiniAppWindowKey(
     return `local:${acct}:${ext}`.slice(0, 512)
   }
   const paramsKey = canonicalMiniAppLaunchParamsKey(input.launchParams)
-  const teamScope = canonicalTeamScopeKey(input.launchTeamHint, input.launchTeamRef)
+  const teamScope = canonicalTeamScopeKey(input.launchParams, input.launchTeamHint, input.launchTeamRef)
   const suffix = teamScope === '' ? paramsKey : `${teamScope}|${paramsKey}`
   return `cloud:${acct}:${ext}:${suffix}`.slice(0, 512)
 }

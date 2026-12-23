@@ -84,4 +84,12 @@ describe('independent conversation startup', () => {
   expect(view!.root.findAllByType('p')).toHaveLength(0)
   expect(callArkme).not.toHaveBeenCalled()
  })
+ it('mounts ArkmeMiniAppPlayerHost so MiniApp deep links launch cleanly from popped-out conversation windows', async () => {
+  expect(arkmeUi.hasMiniAppHost()).toBe(false)
+  vi.mocked(callArkme).mockImplementation(async method => method === 'auth.status' ? auth : {environment:'prod'})
+  await act(async()=>{view=create(<ArkmeConversationWindow/>)}); await flush()
+  expect(arkmeUi.hasMiniAppHost()).toBe(true)
+  await act(async()=>{view?.unmount()}); view=undefined
+  expect(arkmeUi.hasMiniAppHost()).toBe(false)
+ })
 })
