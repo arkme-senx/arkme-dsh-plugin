@@ -81,6 +81,7 @@ interface GroupAuthorityRecord {
 
 interface TeamAuthorityState {
   teamRevokedSeq: number
+  lastForegroundSeq: number
   groups: Map<string, GroupAuthorityRecord>
 }
 
@@ -155,7 +156,7 @@ function getOrCreateTeamAuthority(accountKey: string, jotmoId: string | undefine
   const { key } = stableTeamWorkspaceKey(jotmoId, teamRef)
   let auth = bucket.authorityByTeam.get(key)
   if (!auth) {
-    auth = { teamRevokedSeq: 0, groups: new Map() }
+    auth = { teamRevokedSeq: 0, lastForegroundSeq: 0, groups: new Map() }
     bucket.authorityByTeam.set(key, auth)
     if (bucket.authorityByTeam.size > MAX_TEAMS_PER_ACCOUNT * 2) {
       const oldest = bucket.authorityByTeam.keys().next().value
@@ -198,6 +199,38 @@ function matchesWorkspaceGroup(
   const canonicalKey = matcher.canonicalKey?.trim()
   if (canonicalKey && teamGroupCanonicalKey(row.source) === canonicalKey) return true
   return false
+}
+
+function collectAvatarBaselineRows(
+  accountKey: string,
+  jotmoId: string | undefined,
+  teamRef: string,
+  currentRows?: readonly TeamWorkspaceEntry[],
+  currentPinRows?: readonly TeamWorkspaceEntry[],
+): TeamWorkspaceEntry[] {
+  const { key } = stableTeamWorkspaceKey(jotmoId, teamRef)
+  const cached = accounts.get(accountKey)?.entries.get(key)
+  const baseline: TeamWorkspaceEntry[] = []
+  if (cached) {
+    baseline.push(...cached.rows, ...cached.pinRows)
+  }
+  if (currentRows && currentRows.length > 0) baseline.push(...currentRows)
+  if (currentPinRows && currentPinRows.length > 0) baseline.push(...currentPinRows)
+  return baseline
+}
+
+function preserveGroupAvatarsForEntries(
+  accountKey: string,
+  jotmoId: string | undefined,
+  teamRef: string,
+  incoming: readonly TeamWorkspaceEntry[],
+  currentRows?: readonly TeamWorkspaceEntry[],
+  currentPinRows?: readonly TeamWorkspaceEntry[],
+): TeamWorkspaceEntry[] {
+  if (incoming.length === 0) return []
+  const baseline = collectAvatarBaselineRows(accountKey, jotmoId, teamRef, currentRows, currentPinRows)
+  if (baseline.length === 0) return [...incoming]
+  return mergeTeamWorkspaceGroupAvatars(baseline, incoming)
 }
 
 function filterAndRecordGroupEntries(
@@ -257,7 +290,10 @@ export function commitTeamWorkspacePageAuthority(input: {
   if (token.reqSeq < auth.teamRevokedSeq) {
     return { accepted: false, teamRevoked: true, rows: [], page, cacheWritten: false }
   }
-  if (input.supersededByNewerInvalidation || (source === 'prewarm' && token.startGen !== teamWorkspaceCacheGeneration(accountKey))) {
+  if (
+    input.supersededByNewerInvalidation
+    || (source === 'prewarm' && (token.startGen !== teamWorkspaceCacheGeneration(accountKey) || token.reqSeq < auth.lastForegroundSeq))
+  ) {
     return { accepted: false, teamRevoked: false, rows: [...(input.existingRows ?? [])], page, cacheWritten: false }
   }
   if (page.resetRequired) {
@@ -267,13 +303,7 @@ export function commitTeamWorkspacePageAuthority(input: {
     return { accepted: true, teamRevoked: true, rows: [], page: { ...page, items: [] }, cacheWritten: false }
   }
 
-  const { key: cacheKey } = stableTeamWorkspaceKey(jotmoId, teamRef)
-  const avatarBaselineRows = (input.existingRows && input.existingRows.length > 0)
-    ? input.existingRows
-    : (accounts.get(accountKey)?.entries.get(cacheKey)?.rows ?? [])
-  const avatarMergedItems = avatarBaselineRows.length > 0
-    ? mergeTeamWorkspaceGroupAvatars(avatarBaselineRows, page.items)
-    : page.items
+  const avatarMergedItems = preserveGroupAvatarsForEntries(accountKey, jotmoId, teamRef, page.items, input.existingRows)
   const incoming = filterAndRecordGroupEntries(auth, token.reqSeq, avatarMergedItems)
   const baseExisting = input.mergeWithExisting
     ? (input.existingRows ?? [])
@@ -301,6 +331,10 @@ export function commitTeamWorkspacePageAuthority(input: {
   // Reconcile ONLY authority-passing incoming entries into the read SSOT (never stale/revoked rows).
   if (page.complete && incoming.acceptedForReadReconcile.length > 0) {
     reconcileTeamWorkspaceEntriesAuthoritative(accountKey, jotmoId, incoming.acceptedForReadReconcile, token.startReadRevision)
+  }
+
+  if (source === 'foreground') {
+    auth.lastForegroundSeq = Math.max(auth.lastForegroundSeq, token.reqSeq)
   }
 
   let cacheWritten = false
@@ -383,7 +417,15 @@ export function commitTeamWorkspacePinsAuthority(input: {
     updateTeamWorkspaceCachePins(accountKey, jotmoId, teamRef, redacted)
     return { accepted: true, teamRevoked: false, pinRows: redacted }
   }
-  const { entries: filteredPins, acceptedForReadReconcile } = filterAndRecordGroupEntries(auth, token.reqSeq, outcome.entries)
+  const avatarPreservedPins = preserveGroupAvatarsForEntries(
+    accountKey,
+    jotmoId,
+    teamRef,
+    outcome.entries,
+    input.currentRows,
+    currentPinRows,
+  )
+  const { entries: filteredPins, acceptedForReadReconcile } = filterAndRecordGroupEntries(auth, token.reqSeq, avatarPreservedPins)
   const returnedEntryKeys = new Set<string>()
   for (const row of outcome.entries) {
     if (row.kind === 'group') returnedEntryKeys.add(groupAuthorityKey(row))
@@ -478,9 +520,16 @@ export function commitTeamWorkspaceSingleGroupAuthority(input: {
     auth.groups.set(authKey, { seq: token.reqSeq, state: 'revoked' })
   } else if (outcome.kind === 'resolved' && outcome.entry !== undefined) {
     effectiveAction = 'replace'
-    replacementEntry = outcome.entry
-    auth.groups.set(authKey, { seq: token.reqSeq, state: 'active', entry: outcome.entry })
-    reconcileTeamWorkspaceEntriesAuthoritative(accountKey, jotmoId, [outcome.entry], token.startReadRevision)
+    replacementEntry = preserveGroupAvatarsForEntries(
+      accountKey,
+      jotmoId,
+      teamRef,
+      [outcome.entry],
+      currentRows,
+      currentPinRows,
+    )[0] ?? outcome.entry
+    auth.groups.set(authKey, { seq: token.reqSeq, state: 'active', entry: replacementEntry })
+    reconcileTeamWorkspaceEntriesAuthoritative(accountKey, jotmoId, [replacementEntry], token.startReadRevision)
   } else {
     effectiveAction = 'redact'
     const existing = currentRows.find(r => matchesWorkspaceGroup(r, matcher))
@@ -989,9 +1038,10 @@ export function evictTeamWorkspaceCacheEntry(
   const revokeSeq = ++globalAuthoritySeq
   if (auth) {
     auth.teamRevokedSeq = Math.max(auth.teamRevokedSeq, revokeSeq)
+    auth.lastForegroundSeq = Math.max(auth.lastForegroundSeq, revokeSeq)
     auth.groups.clear()
   } else {
-    bucket.authorityByTeam.set(key, { teamRevokedSeq: revokeSeq, groups: new Map() })
+    bucket.authorityByTeam.set(key, { teamRevokedSeq: revokeSeq, lastForegroundSeq: revokeSeq, groups: new Map() })
   }
   prewarmInFlight.delete(listenerScopeKey(accountKey, key))
   if (stable) {

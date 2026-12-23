@@ -556,12 +556,12 @@ export function reconcileTeamGroupFoldersAuthoritative(
           ? 0
           : serverUnread
         const resolvedEffective = resolvedUnread <= 0 ? 0 : serverEffectiveUnread
-        // Only pair `existing.readSequence` when folders started AFTER that cursor committed (or when unread is 0).
-        const nextScopeReadSeq = resolvedUnread <= 0
-          ? Math.max(existingScope.readSequence, existing.readSequence, serverLastSeq)
-          : postCursorAuthoritative
-            ? Math.max(existingScope.readSequence, existing.readSequence)
-            : existingScope.readSequence
+        // Never synthesize `serverLastSeq` into confirmed `readSequence` when folders report `unread === 0`:
+        // backend excludes self-sent / hidden / pending-moderation messages from unread_count, so unread=0
+        // proves 0 currently-visible unread at `serverLastSeq` without proving server read_seq === serverLastSeq.
+        const nextScopeReadSeq = (resolvedUnread <= 0 || postCursorAuthoritative)
+          ? Math.max(existingScope.readSequence, existing.readSequence)
+          : existingScope.readSequence
         // Keep `needsRevalidate` true when folders predated the newer cursor or when an active mention may have been cleared.
         const nextNeedsRevalidate = resolvedUnread > 0 && (
           !postCursorAuthoritative
@@ -600,11 +600,9 @@ export function reconcileTeamGroupFoldersAuthoritative(
         targetState.revision = nextRev
         const resolvedUnread = serverLastSeq > 0 && existing.readSequence >= serverLastSeq && !postCursorAuthoritative ? 0 : serverUnread
         const resolvedEffective = resolvedUnread <= 0 ? 0 : serverEffectiveUnread
-        const nextScopeReadSeq = resolvedUnread <= 0
-          ? Math.max(existing.readSequence, serverLastSeq)
-          : postCursorAuthoritative
-            ? existing.readSequence
-            : 0
+        const nextScopeReadSeq = (resolvedUnread <= 0 || postCursorAuthoritative)
+          ? existing.readSequence
+          : 0
         const nextNeedsRevalidate = resolvedUnread > 0 && !postCursorAuthoritative
         existing.byScope.set(scopeKey, {
           readSequence: nextScopeReadSeq,

@@ -1198,4 +1198,210 @@ describe('end-to-end team group read sync across folders, L1/L2 workspace cache,
     expect(getTeamGroupReadRevision(account13)).toBe(revBefore)
     expect(readTeamWorkspaceCache(account13, ch13.jotmoId, ch13.teamRef)).toBeUndefined()
   })
+
+  it('keeps truthful readSequence on folder unread=0, preserves group avatars across single-group/pin revalidation, and blocks stale equal-length prewarm after readOnly dirty', async () => {
+    const {
+      beginTeamWorkspaceAuthorityRead,
+      commitTeamWorkspacePageAuthority,
+      commitTeamWorkspacePinsAuthority,
+      commitTeamWorkspaceSingleGroupAuthority,
+      markTeamWorkspaceCacheDirty,
+    } = await import('../src/client/team-workspace-cache.js')
+    const {
+      getTeamGroupReadRevision,
+      reconcileTeamGroupFoldersAuthoritative,
+    } = await import('../src/client/team-group-read-sync.js')
+
+    // 1) R1-001: Folder unread=0 at lastSeq=15 when true server readSequence=10 (e.g. self-sent / pending moderation messages)
+    // MUST show unread=0 WITHOUT fabricating readSequence=15 in memory or L2 persistence!
+    const acc1 = 'test:merge-r1-001-folder-zero'
+    const ch1 = teamChannel('team-m1', '零未读游标保真团队')
+    recordTeamGroupReadConfirmed(acc1, 'arkme-chat-v1.m1-group', {
+      readSequence: 10,
+      latestSequence: 10,
+      unreadCount: 0,
+      scopeKey: `team:${ch1.jotmoId}`,
+    })
+    const folderReqRev = getTeamGroupReadRevision(acc1)
+    reconcileTeamGroupFoldersAuthoritative(acc1, [{
+      channel: ch1,
+      unread: 0,
+      effectiveUnread: 0,
+      hasUnreadMention: false,
+      activityAt: 2_000,
+      groups: [{
+        sourceKey: 'arkme-chat-v1.m1-group',
+        displayName: '测试群',
+        unread: 0,
+        effectiveUnread: 0,
+        lastSeq: 15,
+        activityAt: 2_000,
+      }],
+    }], folderReqRev)
+    const baseSource = delegatedGroupSource({
+      canonicalChatSourceKey: 'arkme-chat-v1.m1-group',
+      teamWorkspace: { ref: ch1.teamRef, jotmoId: ch1.jotmoId },
+      readSequence: 10,
+      latestSequence: 15,
+      unreadCount: 0,
+    })
+    const projected = projectDelegatedSourceRead(acc1, baseSource, { includeOptimistic: false })
+    expect(projected.unreadCount).toBe(0)
+    expect(projected.readSequence).toBe(10)
+    expect(shouldAdvanceConversationRead({
+      readSequence: 15,
+      accessKind: 'team_delegation',
+      confirmedReadSequence: projected.readSequence,
+      unreadCount: 1,
+      hasOptimisticRead: false,
+      knownLatestSequence: projected.latestSequence,
+    })).toBe(true)
+
+    // 2) R1-002: Single-group and sparse-pin resolve-entries returning bare group source MUST preserve resolved groupAvatar/avatarRefs
+    // across UI, L1, and L2 persistence, while revocation still deletes the group row.
+    const acc2 = 'test:merge-r1-002-avatar-keep'
+    const ch2 = teamChannel('team-m2', '头像保活团队')
+    const resolvedAvatar = {
+      slots: [{ slotIndex: 0, memberRef: 'm-1', avatarRef: 'av-1' }],
+      version: 'v1',
+    } as NonNullable<ArkmeSourceItem['groupAvatar']>
+    const withAvatarEntry: TeamWorkspaceEntry = {
+      kind: 'group',
+      key: 'w-m2',
+      activityAt: 3_000,
+      entryKey: 'ek-m2',
+      entryRef: 'er-m2',
+      source: delegatedGroupSource({
+        canonicalChatSourceKey: 'arkme-chat-v1.m2-group',
+        teamWorkspace: { ref: ch2.teamRef, jotmoId: ch2.jotmoId },
+        groupAvatar: resolvedAvatar,
+        avatarRefs: ['av-1'],
+        readSequence: 4,
+        latestSequence: 10,
+        unreadCount: 6,
+      }),
+    }
+    const pageToken = beginTeamWorkspaceAuthorityRead(acc2)
+    commitTeamWorkspacePageAuthority({
+      accountKey: acc2,
+      jotmoId: ch2.jotmoId,
+      teamRef: ch2.teamRef,
+      token: pageToken,
+      page: { items: [withAvatarEntry], hasMore: false, complete: true, resetRequired: false, unavailableSources: [] },
+      source: 'foreground',
+    })
+    const bareEntry: TeamWorkspaceEntry = {
+      ...withAvatarEntry,
+      source: {
+        ...withAvatarEntry.source,
+        groupAvatar: undefined,
+        avatarRefs: undefined,
+        readSequence: 7,
+        unreadCount: 3,
+      },
+    }
+    const singleToken = beginTeamWorkspaceAuthorityRead(acc2)
+    const singleCommit = commitTeamWorkspaceSingleGroupAuthority({
+      accountKey: acc2,
+      jotmoId: ch2.jotmoId,
+      teamRef: ch2.teamRef,
+      groupEntryKey: 'ek-m2',
+      canonicalGroupKey: 'arkme-chat-v1.m2-group',
+      token: singleToken,
+      currentRows: [withAvatarEntry],
+      currentPinRows: [withAvatarEntry],
+      outcome: { kind: 'resolved', entry: bareEntry },
+    })
+    expect(singleCommit.accepted).toBe(true)
+    const updatedRow = singleCommit.rows[0] as Extract<TeamWorkspaceEntry, { kind: 'group' }>
+    expect(updatedRow.source.groupAvatar).toEqual(resolvedAvatar)
+    expect(updatedRow.source.avatarRefs).toEqual(['av-1'])
+    expect(updatedRow.source.readSequence).toBe(7)
+    // Verify L2 persistence preserved avatar too
+    resetTeamWorkspaceCache({ clearPersisted: false })
+    const rehydrated2 = readTeamWorkspaceCache(acc2, ch2.jotmoId, ch2.teamRef)
+    const rehydratedRow2 = rehydrated2?.rows[0] as Extract<TeamWorkspaceEntry, { kind: 'group' }> | undefined
+    expect(rehydratedRow2?.source.groupAvatar).toEqual(resolvedAvatar)
+
+    // Batch pin revalidation also preserves avatar on resolved entries and still deletes on revocation.
+    const pinToken = beginTeamWorkspaceAuthorityRead(acc2)
+    const pinCommit = commitTeamWorkspacePinsAuthority({
+      accountKey: acc2,
+      jotmoId: ch2.jotmoId,
+      teamRef: ch2.teamRef,
+      token: pinToken,
+      currentPinRows: [withAvatarEntry],
+      currentRows: [withAvatarEntry],
+      requestedGroupEntryKeys: ['ek-m2'],
+      outcome: { kind: 'resolved', entries: [bareEntry] },
+    })
+    expect((pinCommit.pinRows[0] as Extract<TeamWorkspaceEntry, { kind: 'group' }>).source.groupAvatar).toEqual(resolvedAvatar)
+
+    const revokeToken = beginTeamWorkspaceAuthorityRead(acc2)
+    const revokeCommit = commitTeamWorkspaceSingleGroupAuthority({
+      accountKey: acc2,
+      jotmoId: ch2.jotmoId,
+      teamRef: ch2.teamRef,
+      groupEntryKey: 'ek-m2',
+      canonicalGroupKey: 'arkme-chat-v1.m2-group',
+      token: revokeToken,
+      currentRows: [withAvatarEntry],
+      currentPinRows: [withAvatarEntry],
+      outcome: { kind: 'revoked' },
+    })
+    expect(revokeCommit.rows).toHaveLength(0)
+    expect(revokeCommit.pinRows).toHaveLength(0)
+
+    // 3) R1-004: Stale equal-length prewarm started BEFORE a newer foreground commit MUST NOT overwrite L1/L2
+    // even after a readOnly dirty mark preserves structural generation.
+    const acc4 = 'test:merge-r1-004-prewarm-seq'
+    const ch4 = teamChannel('team-m4', '预热序号围栏团队')
+    const stalePrewarmToken = beginTeamWorkspaceAuthorityRead(acc4)
+    const fgToken = beginTeamWorkspaceAuthorityRead(acc4)
+    const fgRow: TeamWorkspaceEntry = {
+      kind: 'group',
+      key: 'w-m4-new',
+      activityAt: 5_000,
+      entryKey: 'ek-m4-new',
+      entryRef: 'er-m4-new',
+      source: delegatedGroupSource({
+        canonicalChatSourceKey: 'arkme-chat-v1.m4-new',
+        teamWorkspace: { ref: ch4.teamRef, jotmoId: ch4.jotmoId },
+      }),
+    }
+    const oldPrewarmRow: TeamWorkspaceEntry = {
+      kind: 'group',
+      key: 'w-m4-old',
+      activityAt: 1_000,
+      entryKey: 'ek-m4-old',
+      entryRef: 'er-m4-old',
+      source: delegatedGroupSource({
+        canonicalChatSourceKey: 'arkme-chat-v1.m4-old',
+        teamWorkspace: { ref: ch4.teamRef, jotmoId: ch4.jotmoId },
+      }),
+    }
+    const fgCommit = commitTeamWorkspacePageAuthority({
+      accountKey: acc4,
+      jotmoId: ch4.jotmoId,
+      teamRef: ch4.teamRef,
+      token: fgToken,
+      page: { items: [fgRow], hasMore: true, nextCursor: 'cursor-new', complete: true, resetRequired: false, unavailableSources: [] },
+      source: 'foreground',
+    })
+    expect(fgCommit.accepted).toBe(true)
+    markTeamWorkspaceCacheDirty(acc4, 'arkme-chat-v1.m4-new', { readOnly: true })
+    const latePrewarm = commitTeamWorkspacePageAuthority({
+      accountKey: acc4,
+      jotmoId: ch4.jotmoId,
+      teamRef: ch4.teamRef,
+      token: stalePrewarmToken,
+      page: { items: [oldPrewarmRow], hasMore: true, nextCursor: 'cursor-old', complete: true, resetRequired: false, unavailableSources: [] },
+      source: 'prewarm',
+    })
+    expect(latePrewarm.accepted).toBe(false)
+    expect(latePrewarm.cacheWritten).toBe(false)
+    const cached4 = readTeamWorkspaceCache(acc4, ch4.jotmoId, ch4.teamRef)
+    expect(cached4?.rows[0]?.key).toBe('w-m4-new')
+    expect(cached4?.page.nextCursor).toBe('cursor-new')
+  })
 })
