@@ -57,7 +57,6 @@ function page(teamRef: string, name: string, overrides: Partial<TeamMembers> = {
       identityState: 'ready',
       role: 'owner',
       joinedAtMillis: 1,
-      codexSync: { state: 'enabled', hasConversations: true, canViewConversations: true },
     }],
     membershipRevision: 1, canAddMembers:false,
     totalCount: 1,
@@ -89,14 +88,12 @@ describe('TeamDetailPane', () => {
   let renderer: ReactTestRenderer | undefined
   let avatarScope = 0
 
-  function mockCodex() {
+  function mockTeamDetail() {
     mocks.callArkme.mockImplementation(async (operation, params) => {
       const team = page(params?.teamRef ?? teamRefA, params?.teamRef === teamRefB ? '团队 B' : '团队 A')
       if (operation === 'team.app.members') return team
-      if (operation === 'team.resolve') return [{ candidates: [{ ...team.team, teamRef: 'team_v1_' + 'c'.repeat(32) }] }]
-      if (operation === 'team.members.list') return { ...team, team: { ...team.team, teamRef: params.teamRef } }
       if (operation === 'team.app.channel') return { canManage: false }
-      return { self: null, localOnly: true, installations: [], tasks: [] }
+      return {}
     })
   }
 
@@ -298,122 +295,15 @@ describe('TeamDetailPane', () => {
       .toEqual(['avatar-member-one', undefined])
   })
 
-  it('routes a member to the shared reader with an opaque identity, not their display name', async () => {
-    const data=page(teamRefA,'团队 A')
-    mockCodex()
-    await act(async()=>{renderer=create(<TeamDetailPane accountKey="account-a" teamRef={teamRefA}/>);await tick()})
-    await act(async()=>{button(renderer!,'查看对话 ›').props.onClick();await tick()})
-    expect(arkmeUi.getSnapshot().codexTarget).toMatchObject({accountKey:'account-a',team:{ ...data.team, teamRef:'team_v1_'+'c'.repeat(32) },member:data.items[0]!.userRef,memberName:data.items[0]!.displayName,returnView:'members'})
-    expect(mocks.callArkme).toHaveBeenCalledWith('team.resolve', expect.anything(), expect.any(AbortSignal))
-  })
-
-  it('shows only explicitly available conversation entries and distinguishes missing from negative evidence', async () => {
-    const data = page(teamRefA, '团队 A')
-    const states: Array<TeamMembers['items'][number]['codexSync']> = [
-      undefined, { state: 'not_connected', hasConversations: false, canViewConversations: false },
-      { state: 'enabled', hasConversations: false, canViewConversations: true },
-      { state: 'paused', hasConversations: true, canViewConversations: true },
-      { state: 'enabled', hasConversations: true, canViewConversations: false },
-    ]
-    const { codexSync: _sync, ...member } = data.items[0]!
-    data.items = states.map((sync, index) => ({ ...member, key: `member-${index}`, displayName: `成员${index}`,
-      ...(sync ? { codexSync: sync } : {}),
-    }))
-    mocks.callArkme.mockResolvedValue(data)
-    await act(async () => { renderer = create(<TeamDetailPane accountKey="account-a" teamRef={teamRefA} />); await tick() })
-    expect(text(renderer!.root)).toContain('同步状态暂不可用')
-    expect(text(renderer!.root)).toContain('未开通同步')
-    expect(text(renderer!.root)).toContain('已开通·暂无对话')
-    expect(text(renderer!.root)).toContain('已暂停同步')
-    expect(text(renderer!.root)).toContain('暂无对话查看权限')
-    expect(renderer!.root.findAllByProps({ className: 'arkme-team-member-conversations' }).map(b => b.props['aria-label']))
-      .toEqual(['查看 成员2 的 Codex 对话', '查看 成员3 的 Codex 对话'])
-    expect(mocks.callArkme).toHaveBeenCalledTimes(1)
-  })
-
-  it('retries a later member page in place without dropping previously loaded members', async () => {
-    const first = page(teamRefA, '团队 A', { hasMore: true, nextPageCursor: 'next', totalCount: 2 })
-    const second = page(teamRefA, '团队 A')
-    second.items[0] = { ...second.items[0]!, key: 'second', displayName: '第二位成员', codexSync: { state: 'unavailable', reason: 'failed' } }
-    const recovery = deferred<TeamMembers>()
-    let reads = 0
-    mocks.callArkme.mockImplementation(async (_operation, params) => !params.pageCursor ? first : ++reads === 1 ? second : recovery.promise)
-    await act(async () => { renderer = create(<TeamDetailPane accountKey="account-a" teamRef={teamRefA} />); await tick() })
-    await act(async () => { button(renderer!, '加载更多成员').props.onClick(); await tick() })
-    const list = renderer!.root.findByProps({ className: 'arkme-team-member-list' })
-    await act(async () => { button(renderer!, '重试').props.onClick(); await tick() })
-    expect(text(renderer!.root)).toContain('正在获取同步状态…')
-    expect(mocks.callArkme).toHaveBeenLastCalledWith('team.app.members', { teamRef: teamRefA, limit: 50, avatarMode: 'deferred', pageCursor: 'next' }, expect.any(AbortSignal))
-    await act(async () => {
-      recovery.resolve({ ...second, items: [{ ...second.items[0]!, codexSync: { state: 'enabled', hasConversations: false, canViewConversations: true } }] }); await tick()
-    })
-    expect(renderer!.root.findByProps({ className: 'arkme-team-member-list' })).toBe(list)
-    expect(renderer!.root.findAllByProps({ role: 'listitem' })).toHaveLength(2)
-    expect(text(renderer!.root)).toContain('已开通·暂无对话')
-    expect(text(renderer!.root)).not.toContain('状态获取失败')
-  })
-
-  it('does not apply an in-flight sync retry to a different account', async () => {
-    const data = page(teamRefA, '团队 A'), later = deferred<TeamMembers>()
-    data.items[0]!.codexSync = { state: 'unavailable', reason: 'failed' }
-    let reads = 0
-    mocks.callArkme.mockImplementation(async () => ++reads === 2 ? later.promise : data)
-    await act(async () => { renderer = create(<TeamDetailPane accountKey="account-a" teamRef={teamRefA} />); await tick() })
-    await act(async () => { button(renderer!, '重试').props.onClick(); await tick() })
-    const signal = mocks.callArkme.mock.calls[1]![2] as AbortSignal
-    await act(async () => { renderer!.update(<TeamDetailPane accountKey="account-b" teamRef={teamRefA} />); await tick() })
-    await act(async () => { later.resolve(page(teamRefA, '团队 A')); await tick() })
-    expect(signal.aborted).toBe(true)
-    expect(renderer!.root.findAllByProps({ 'aria-label': '查看 团队 A成员 的 Codex 对话' })).toHaveLength(0)
-    expect(text(renderer!.root)).toContain('状态获取失败')
-  })
-
-  it('opens the legacy management route as a dialog above the retained member list', async () => {
-    mockCodex()
-    await act(async()=>{renderer=create(<TeamDetailPane accountKey="account-a" teamRef={teamRefA} initialView="activity"/>);await tick()})
-    expect(text(renderer!.root)).toContain('Codex 同步')
-    expect(text(renderer!.root)).toContain('团队 A成员')
-    expect(renderer!.root.findByProps({ role: 'dialog' })).toBeDefined()
-    expect(renderer!.root.findAllByProps({ className: 'arkme-team-tabs' })).toHaveLength(0)
-    expect(text(renderer!.root)).not.toContain('把正在做的事留在团队里')
-    expect(renderer!.root.findAllByProps({className:'arkme-codex-task-sidebar'})).toHaveLength(0)
-    expect(renderer!.root.findAllByProps({className:'arkme-codex-conversation'})).toHaveLength(0)
-    expect(mocks.callArkme.mock.calls.every(call=>['team.app.members','team.app.channel','team.resolve','team.members.list','team.codex.state'].includes(call[0]))).toBe(true)
-    await act(async()=>{button(renderer!,'查看团队对话 ›').props.onClick();await tick()})
-    expect(arkmeUi.getSnapshot().codexTarget).toMatchObject({member:'',returnView:'activity',accountKey:'account-a'})
+  it('omits retired Codex sync feature button and member sync rows while keeping AI Warroom entry', async () => {
+    mockTeamDetail()
+    await act(async () => { renderer = create(<TeamDetailPane accountKey="account-a" teamRef={teamRefA} initialView="activity" />); await tick() })
+    expect(text(renderer!.root)).not.toContain('Codex 同步')
+    expect(text(renderer!.root)).not.toContain('同步状态暂不可用')
+    expect(text(renderer!.root)).not.toContain('未开通同步')
+    expect(text(renderer!.root)).toContain('AI 作战看板')
     expect(renderer!.root.findAllByProps({ role: 'dialog' })).toHaveLength(0)
-  })
-
-  it('loads sync only on opening its feature and keeps the member list mounted on close', async () => {
-    mockCodex()
-    await act(async () => { renderer = create(<TeamDetailPane accountKey="account-a" teamRef={teamRefA} />); await tick() })
-    expect(text(renderer!.root)).toContain('团队功能')
-    expect(renderer!.root.findAllByProps({ role:'dialog' })).toHaveLength(0)
     expect(mocks.callArkme.mock.calls.map(call => call[0])).toEqual(['team.app.members'])
-    const members = renderer!.root.findByProps({ className:'arkme-team-member-list' })
-    await act(async () => { button(renderer!, 'Codex 同步›').props.onClick(); await tick() })
-    expect(renderer!.root.findByProps({ role:'dialog' })).toBeDefined()
-    await act(async () => { renderer!.root.findByProps({ 'aria-label':'关闭' }).props.onClick(); await tick() })
-    expect(renderer!.root.findAllByProps({ role:'dialog' })).toHaveLength(0)
-    expect(renderer!.root.findByProps({ className:'arkme-team-member-list' })).toBe(members)
-    expect(mocks.callArkme.mock.calls.filter(call => call[0] === 'team.app.members')).toHaveLength(1)
-    expect(mocks.callArkme.mock.calls.every(call => ['team.app.members','team.app.channel','team.resolve','team.members.list','team.codex.state'].includes(call[0]))).toBe(true)
-  })
-
-  it.each(['account', 'team'])('closes the old sync dialog when the %s changes', async scope => {
-    const pendingSync = deferred<unknown>()
-    mockCodex()
-    const standard = mocks.callArkme.getMockImplementation()!
-    mocks.callArkme.mockImplementation(async (operation, params, signal) => operation === 'team.codex.state' ? pendingSync.promise : standard(operation, params, signal))
-    await act(async () => { renderer = create(<TeamDetailPane accountKey="account-a" teamRef={teamRefA} />); await tick() })
-    await act(async () => { button(renderer!, 'Codex 同步›').props.onClick(); await tick() })
-    const syncSignal = mocks.callArkme.mock.calls.find(call => call[0] === 'team.codex.state')?.[2] as AbortSignal
-    await act(async () => { renderer!.update(<TeamDetailPane accountKey={scope === 'account' ? 'account-b' : 'account-a'} teamRef={scope === 'team' ? teamRefB : teamRefA} />); await tick() })
-    expect(renderer!.root.findAllByProps({ role:'dialog' })).toHaveLength(0)
-    expect(syncSignal.aborted).toBe(true)
-    pendingSync.resolve({ self:null, localOnly:true, installations:[], tasks:[] })
-    await act(async () => { await tick() })
-    expect(renderer!.root.findAllByProps({ role:'dialog' })).toHaveLength(0)
   })
 
   it('opens internal group creation for this team only on demand', async () => {
@@ -432,12 +322,12 @@ describe('TeamDetailPane', () => {
       .toMatchObject({ mode: 'create', teamRef: teamRefA, expectedAccountKey: 'account-a' })
   })
 
-  it('collects the channel actions under the feature to the right of Codex, loading only on demand', async () => {
-    mockCodex()
+  it('collects the channel actions under the feature list, loading only on demand', async () => {
+    mockTeamDetail()
     await act(async()=>{renderer=create(<TeamDetailPane accountKey="account-a" teamRef={teamRefA}/>);await tick()})
     const members=renderer!.root.findByProps({className:'arkme-team-member-list'})
     const features=renderer!.root.findByProps({className:'arkme-team-feature-list'})
-    expect(features.findAllByType('button').map(text)).toEqual(['Codex 同步›','团队消息通道›','团队内部群›','团队的世界›','团队订阅›','对外私聊›','AI 作战看板›','团队需求中枢›','团队文档›'])
+    expect(features.findAllByType('button').map(text)).toEqual(['团队消息通道›','团队内部群›','团队的世界›','团队订阅›','对外私聊›','AI 作战看板›','团队需求中枢›','团队文档›'])
     expect(text(renderer!.root)).not.toContain('查看团队对话')
     expect(text(renderer!.root)).not.toContain('接收外部消息')
     expect(mocks.callArkme.mock.calls.map(call=>call[0])).toEqual(['team.app.members'])
@@ -457,7 +347,7 @@ describe('TeamDetailPane', () => {
   })
 
   it.each(['account','team'])('closes the channel and cancels old settings on a %s change', async scope=>{
-    mockCodex()
+    mockTeamDetail()
     await act(async()=>{renderer=create(<TeamDetailPane accountKey="account-a" teamRef={teamRefA}/>);await tick()})
     await act(async()=>{button(renderer!,'团队消息通道›').props.onClick();await tick()})
     const signal=mocks.callArkme.mock.calls.find(call=>call[0]==='team.app.channel')?.[2] as AbortSignal

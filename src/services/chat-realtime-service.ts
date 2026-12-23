@@ -454,10 +454,6 @@ export class ChatRealtimeService {
       void this.invalidateRecordProjection({ reconnect: true })
       return
     }
-    if(notice.cause==='projection-invalidation'&&notice.projectionInvalidation?.projection==='team_codex'){
-      void this.runtime.accountScopedSession().then(session=>{if(!this.disposed&&!notice.connectionSignal?.aborted&&session?.userId===notice.connectionUserId)this.emitChatClientEvent({type:'projection-invalidated',projection:'team_codex',revision:this.nextChatClientRevision()})}).catch(()=>undefined)
-      return
-    }
     if (notice.cause === 'projection-invalidation' && notice.projectionInvalidation?.projection === 'chat_extensions') {
       void this.runtime.accountScopedSession().then(session => {
         if (!this.disposed && session?.userId === notice.connectionUserId && !notice.connectionSignal?.aborted)

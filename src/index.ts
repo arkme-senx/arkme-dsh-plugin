@@ -79,7 +79,7 @@ import {
 } from './plugin-update.js'
 import { ArkmeRealtimeEvents } from './realtime-events.js'
 import { ArkmePluginError, ArkmeService } from './arkme-service.js'
-import { TeamCodexService } from './team-codex-service.js'
+import { runLegacyTeamCodexCleanup } from './legacy-team-codex-cleanup.js'
 import { ArkmeExtensionInstallStore } from './extensions/install-store.js'
 import { ArkmeDesktopExtensionQuarantine } from './extensions/desktop-quarantine.js'
 import { ArkmeExtensionInstallTasks, type ArkmeAgentRegistryLike } from './extensions/install-tasks.js'
@@ -392,28 +392,12 @@ export function apply(ctx: Context, config: Config): void {
     service,
     service.ownerReads,
   )
-  const teamCodex = new TeamCodexService({
-    directory: join(stateDirectory, 'team-codex'),
-    currentUserId: async () => {
-      await service.accountScope.start()
-      return (await service.accountScope.scopedSession())?.userId
-    },
-    profile: () => service.cachedProfile(),
-    teams: teamService,
-    cloud: {
-      post: <T>(owner: number, path: string, body: Record<string, unknown>, signal: AbortSignal) => service.teamCodexPost<T>(owner, path, body, signal),
-      bytes:(owner,path,body,headers,signal)=>service.teamCodexBytes(owner,path,body,headers,signal),
-      selectedTeam: async (teamRef: string, signal: AbortSignal) => (await teamService.listMembers(teamRef, { limit: 1, signal })).team,
-      memberAvatars: (userIds, signal) => service.publicAvatarPresentationsByUserIds(userIds, signal),
-    },
-  })
-  service.setCodexWorkRecords(teamCodex)
-  if (process.env.ARKME_DSH_ENGINE_ONLY !== '1') {
-    ctx.effect(() => {
-      const stop = teamCodex.start()
-      const unsubscribe = service.accountScope.subscribe(() => { teamCodex.fence() })
-      return () => { unsubscribe(); stop() }
-    }, 'dsh-arkme: local Codex team activity')
+  if (process.env.ARKME_DSH_ENGINE_ONLY !== '1' && !process.env.VITEST) {
+    try {
+      runLegacyTeamCodexCleanup({ stateDirectory })
+    } catch {
+      // Best-effort startup cleanup must never block plugin initialization.
+    }
   }
   ctx.provide('arkmeDirectory', { list: (section, options) => readDirectoryPage(service, teamService, section, options) })
   sessionStore.attach(openApiMcpController)
@@ -996,7 +980,6 @@ export function apply(ctx: Context, config: Config): void {
     desktopQuarantine,
     openApiMcpController,
     teamService,
-    teamCodex,
     openDocsExternalUrl: launchSystemBrowserUrl,
   })
   const gameAssetHandler = createGameAssetHandler(`${config.routePath}/game`)

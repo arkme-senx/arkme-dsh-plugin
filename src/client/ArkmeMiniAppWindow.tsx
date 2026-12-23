@@ -4,6 +4,7 @@ import { ArkmeMiniAppPlayerModal } from './ArkmeMiniAppPlayerModal.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { arkmeTheme as theme } from './arkme-theme.js'
 import { tr, useArkmeLocale } from './locale.js'
+import { installModalInteractions } from './modal-interactions.js'
 import {
   computeMiniAppWindowBoundsFromGeometry,
   miniAppAccountKey,
@@ -27,6 +28,13 @@ export function ArkmeMiniAppWindow() {
   const [isFullScreen, setIsFullScreen] = useState(false)
   const [windowCommand, setWindowCommand] = useState<{ seq: number; command: MiniAppWindowCommand }>()
   const commandSeqRef = useRef(0)
+
+  useEffect(() => {
+    const removeModalInteractions = typeof document !== 'undefined' ? installModalInteractions(document) : undefined
+    return () => {
+      removeModalInteractions?.()
+    }
+  }, [])
 
   useEffect(() => {
     if (!bridge) {

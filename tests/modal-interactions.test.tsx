@@ -58,6 +58,7 @@ it('installs native drag exclusions independently for the main and embedded docu
   expect(style.textContent).toContain('-webkit-app-region: no-drag !important')
   expect(style.textContent).toContain('[data-arkme-window-drag-region]')
   expect(style.textContent).toContain('#arkme-mac-window-drag-region')
+  expect(style.textContent).toContain(':not([data-arkme-drag-safe-floating="true"])')
   expect(embedded.window.document.head.querySelector('style')?.textContent).toBe(style.textContent)
   repeated(); expect(style.isConnected).toBe(true)
   stopFrame(); expect(embedded.window.document.head.querySelector('style')).toBeNull()

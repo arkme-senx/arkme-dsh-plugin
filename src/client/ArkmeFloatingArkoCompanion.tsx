@@ -2,6 +2,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -11,6 +12,8 @@ import {
   type DragEvent as ReactDragEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react'
+
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
 import { ARKO_IMAGE_DRAFT_LIMIT, ARKO_IMAGE_DRAFT_MAX_BYTES, ARKO_IMAGE_MIME_TYPES } from '../arko-image-contract.js'
 import { ARKO_INPUT_FILE_MAX_BYTES, isAllowedArkoInputFileMime } from '../arko-turn-contract.js'
 import { ArkmeClientError, createArkmeSdk } from '../sdk/index.js'
@@ -23,6 +26,7 @@ import { arkmeAuthStore } from './auth-store.js'
 import { arkmeClipboardFiles } from './clipboard-files.js'
 import { isArkmeWebRuntimeMode } from './desktop-engine-store.js'
 import { tr, useArkmeLocale } from './locale.js'
+import { installModalInteractions } from './modal-interactions.js'
 import { ArkmeMarkdownBody, arkmeMarkdownStyles } from './ArkmeMarkdownBody.js'
 import { arkmeUi } from './ui-controller.js'
 import {
@@ -356,6 +360,126 @@ function normalizePastedFileName(file: File, mime: string): string {
   }
   const ext = mime === 'image/jpeg' ? 'jpg' : mime === 'image/webp' ? 'webp' : mime === 'image/gif' ? 'gif' : 'png'
   return `screenshot-${Date.now()}.${ext}`
+}
+
+export const ARKO_MAIN_WINDOW_TOP_DRAG_SAFE_INSET_PX = 84
+export const ARKO_MINIAPP_TOP_DRAG_SAFE_INSET_PX = 48
+export const ARKO_COMPOSER_MIN_HEIGHT_PX = 34
+export const ARKO_COMPOSER_MAX_HEIGHT_PX = 112
+export const ARKO_DRAWER_DRAG_THRESHOLD_PX = 4
+
+export const QUICK_WINDOW_ROOT_STYLE: CSSProperties = {
+  position: 'fixed',
+  inset: 0,
+  width: '100%',
+  height: '100%',
+  overflow: 'hidden',
+}
+
+export interface FloatingDrawerRect {
+  left: number
+  top: number
+  width: number
+  height: number
+}
+
+export function computeComposerTextareaLayout(
+  scrollHeight: number,
+  hasValue: boolean,
+  minHeight = ARKO_COMPOSER_MIN_HEIGHT_PX,
+  maxHeight = ARKO_COMPOSER_MAX_HEIGHT_PX,
+): { height: number; overflowY: 'hidden' | 'auto' } {
+  if (!hasValue) {
+    return { height: minHeight, overflowY: 'hidden' }
+  }
+  const raw = Number.isFinite(scrollHeight) ? Math.ceil(scrollHeight) : minHeight
+  const height = Math.max(minHeight, Math.min(maxHeight, raw))
+  return {
+    height,
+    overflowY: raw > maxHeight ? 'auto' : 'hidden',
+  }
+}
+
+const FLOATING_DRAG_EXCLUSION_SELECTOR =
+  'button, a, input, textarea, select, label, summary, [role="button"], [role="menuitem"], [role="tab"], [contenteditable]:not([contenteditable="false"]), [data-arko-resize-handle], [data-arko-no-drag]'
+
+export function isInteractiveDragExclusionTarget(target: EventTarget | null): boolean {
+  if (!target || typeof target !== 'object') return false
+  const el = target as { closest?: (selector: string) => Element | null }
+  if (typeof el.closest !== 'function') return false
+  return el.closest(FLOATING_DRAG_EXCLUSION_SELECTOR) !== null
+}
+
+export function clampFloatingDrawerRect(input: {
+  left: number
+  top: number
+  width: number
+  height: number
+  surface: 'main' | 'miniapp'
+  availW: number
+  availH: number
+}): FloatingDrawerRect {
+  const isMiniApp = input.surface === 'miniapp'
+  const marginX = 12
+  const bottomMargin = 16
+  const topSafeInset = isMiniApp ? ARKO_MINIAPP_TOP_DRAG_SAFE_INSET_PX : ARKO_MAIN_WINDOW_TOP_DRAG_SAFE_INSET_PX
+  const safeAvailW = Number.isFinite(input.availW) && input.availW > 0 ? input.availW : (isMiniApp ? 430 : 1280)
+  const safeAvailH = Number.isFinite(input.availH) && input.availH > 0 ? input.availH : (isMiniApp ? 720 : 800)
+
+  const minW = isMiniApp ? 300 : 320
+  const maxWCap = isMiniApp ? 780 : 960
+  const availMaxW = Math.max(240, Math.min(maxWCap, safeAvailW - marginX * 2))
+  const effMinW = Math.min(minW, availMaxW)
+  const width = Math.round(Math.max(effMinW, Math.min(availMaxW, input.width)))
+
+  const minH = isMiniApp ? 340 : 380
+  const availMaxH = Math.max(180, safeAvailH - topSafeInset - bottomMargin)
+  const effMinH = Math.min(minH, availMaxH)
+  const height = Math.round(Math.max(effMinH, Math.min(availMaxH, input.height)))
+
+  const maxLeft = Math.max(marginX, safeAvailW - width - marginX)
+  const left = Math.round(Math.max(marginX, Math.min(maxLeft, input.left)))
+
+  const maxTop = Math.max(topSafeInset, safeAvailH - height - bottomMargin)
+  const top = Math.round(Math.max(topSafeInset, Math.min(maxTop, input.top)))
+
+  return { left, top, width, height }
+}
+
+export function resolveFloatingDrawerGeometry(input: {
+  surface: 'main' | 'miniapp'
+  orbRight: boolean
+  availW: number
+  availH: number
+  drawerSize: { width: number; height: number } | null
+  drawerPos: { left: number; top: number } | null
+}): FloatingDrawerRect {
+  const isMiniApp = input.surface === 'miniapp'
+  const topSafeInset = isMiniApp ? ARKO_MINIAPP_TOP_DRAG_SAFE_INSET_PX : ARKO_MAIN_WINDOW_TOP_DRAG_SAFE_INSET_PX
+  const defaultW = isMiniApp ? Math.min(370, Math.max(240, input.availW - 24)) : 410
+  const defaultH = isMiniApp ? Math.min(520, Math.max(180, input.availH - topSafeInset - 16)) : 580
+  const requestedW = input.drawerSize ? input.drawerSize.width : defaultW
+  const requestedH = input.drawerSize ? input.drawerSize.height : defaultH
+  const initialClamped = clampFloatingDrawerRect({
+    left: 16,
+    top: topSafeInset,
+    width: requestedW,
+    height: requestedH,
+    surface: input.surface,
+    availW: input.availW,
+    availH: input.availH,
+  })
+  const defaultLeft = input.orbRight ? input.availW - initialClamped.width - 16 : 16
+  const defaultTop = input.availH - initialClamped.height - 16
+  return clampFloatingDrawerRect({
+    left: input.drawerPos ? input.drawerPos.left : defaultLeft,
+    top: input.drawerPos ? input.drawerPos.top : defaultTop,
+    width: initialClamped.width,
+    height: initialClamped.height,
+    surface: input.surface,
+    availW: input.availW,
+    availH: input.availH,
+  })
 }
 
 function loadStoredDrawerSize(surface: 'main' | 'miniapp' | 'quick-window'): { width: number; height: number } | null {
@@ -715,6 +839,7 @@ export interface DesktopScreenshotCardProps {
   currentPageTitle: string
   expectedUserId?: number | undefined
   onCaptureVisibilityChange?: ((hidden: boolean) => void) | undefined
+  onLightboxOpenChange?: ((open: boolean) => void) | undefined
   onResolved: (summary: string) => void
 }
 
@@ -822,6 +947,7 @@ export function DesktopScreenshotConfirmCard({
   currentPageTitle,
   expectedUserId,
   onCaptureVisibilityChange,
+  onLightboxOpenChange,
   onResolved,
 }: DesktopScreenshotCardProps) {
   const hasNativeBridge = typeof window !== 'undefined' && Boolean(window.arkmeArkoFloat?.captureWindowPage)
@@ -887,6 +1013,17 @@ export function DesktopScreenshotConfirmCard({
       void window.arkmeArkoFloat.abortLongPage(cid)
     }
   }, [])
+
+  const lightboxVisible = zoomOpen && Boolean(capture)
+  useEffect(() => {
+    onLightboxOpenChange?.(lightboxVisible)
+  }, [lightboxVisible, onLightboxOpenChange])
+
+  useEffect(() => {
+    return () => {
+      onLightboxOpenChange?.(false)
+    }
+  }, [onLightboxOpenChange])
 
   useEffect(() => {
     mountedRef.current = true
@@ -2049,6 +2186,7 @@ export function ArkmeFloatingArkoCompanion({
   const [panelOpen, setPanelOpen] = useState(surface === 'quick-window')
   const [userHidden, setUserHidden] = useState(false)
   const [captureHiding, setCaptureHiding] = useState(false)
+  const [lightboxOpen, setLightboxOpen] = useState(false)
   const [draft, setDraft] = useState('')
   const [sending, setSending] = useState(false)
   const [turns, setTurns] = useState<FloatingChatTurn[]>([])
@@ -2057,8 +2195,11 @@ export function ArkmeFloatingArkoCompanion({
   const [dragPos, setDragPos] = useState<{ x: number; y: number } | null>(null)
   const [shortcutLabel, setShortcutLabel] = useState<string>('')
   const [drawerSize, setDrawerSize] = useState<{ width: number; height: number } | null>(() => loadStoredDrawerSize(surface))
+  const [drawerPos, setDrawerPos] = useState<{ left: number; top: number } | null>(null)
+  const [drawerDragging, setDrawerDragging] = useState(false)
   const [resizing, setResizing] = useState(false)
   const [viewportTick, setViewportTick] = useState(0)
+  const [miniAppContainerSize, setMiniAppContainerSize] = useState<{ width: number; height: number } | null>(null)
   const [attachments, setAttachments] = useState<FloatingAttachmentItem[]>([])
   const [attachmentNotice, setAttachmentNotice] = useState<string | null>(null)
   const [dragHovering, setDragHovering] = useState(false)
@@ -2101,14 +2242,30 @@ export function ArkmeFloatingArkoCompanion({
   const activeRunAbortRef = useRef<AbortController | null>(null)
   const latestDrawerSizeRef = useRef<{ width: number; height: number } | null>(drawerSize)
   latestDrawerSizeRef.current = drawerSize
+  const interactionModeRef = useRef<'idle' | 'pending-drag' | 'dragging' | 'resizing'>('idle')
+  const dragRafRef = useRef<number | null>(null)
+  const pendingDragPosRef = useRef<{ left: number; top: number } | null>(null)
+  const windowDragCleanupRef = useRef<(() => void) | null>(null)
+  const drawerDragStateRef = useRef<{
+    id: number
+    startX: number
+    startY: number
+    startLeft: number
+    startTop: number
+    width: number
+    height: number
+  } | null>(null)
   const pointerRef = useRef<{ id: number; x: number; y: number; moved: boolean } | null>(null)
   const resizeStateRef = useRef<{
     id: number
     edges: { horizontal: 'left' | 'right' | null; top: boolean }
     startX: number
     startY: number
+    startLeft: number
+    startTop: number
     startW: number
     startH: number
+    hadCustomPos: boolean
   } | null>(null)
 
   const clearAttachments = useCallback((preservedUrls?: ReadonlySet<string>) => {
@@ -2129,9 +2286,19 @@ export function ArkmeFloatingArkoCompanion({
     setAttachmentNotice(null)
   }, [])
 
-  // Revoke any retained object URLs and abort active run polling on unmount
+  // Revoke any retained object URLs, cancel pending drag rAF, and abort active run polling on unmount
   useEffect(() => {
     return () => {
+      windowDragCleanupRef.current?.()
+      windowDragCleanupRef.current = null
+      if (dragRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(dragRafRef.current)
+        dragRafRef.current = null
+      }
+      pendingDragPosRef.current = null
+      drawerDragStateRef.current = null
+      resizeStateRef.current = null
+      interactionModeRef.current = 'idle'
       activeRunAbortRef.current?.abort()
       if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
         attachmentsRef.current.forEach(item => { if (item.previewUrl) URL.revokeObjectURL(item.previewUrl) })
@@ -2140,21 +2307,89 @@ export function ArkmeFloatingArkoCompanion({
     }
   }, [])
 
-  // Reset resize state if panel closes
-  useEffect(() => {
-    if (!panelOpen) {
-      resizeStateRef.current = null
-      setResizing(false)
-    }
-  }, [panelOpen])
+  const isCompanionMounted = isAuthenticated && !suppressed && eligible
 
-  // Keep custom drawer size within viewport bounds when window resizes
+  // Reset active drag/resize gestures & transient lightbox flag when panel closes or companion temporarily unmounts
+  useEffect(() => {
+    if (!panelOpen || !isCompanionMounted) {
+      windowDragCleanupRef.current?.()
+      windowDragCleanupRef.current = null
+      if (dragRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(dragRafRef.current)
+        dragRafRef.current = null
+      }
+      pendingDragPosRef.current = null
+      drawerDragStateRef.current = null
+      resizeStateRef.current = null
+      interactionModeRef.current = 'idle'
+      setDrawerDragging(false)
+      setResizing(false)
+      setLightboxOpen(false)
+    }
+  }, [panelOpen, isCompanionMounted])
+
+  // Synchronously measure miniapp container on open/restore/resize so Frame 1 never inherits outer viewport dimensions
+  useIsomorphicLayoutEffect(() => {
+    if (surface !== 'miniapp' || !panelOpen || !isCompanionMounted) return
+    const parentEl = drawerRef.current?.offsetParent as HTMLElement | null
+    if (!parentEl) return
+    const syncParentSize = () => {
+      const w = parentEl.clientWidth
+      const h = parentEl.clientHeight
+      if (w > 0 && h > 0) {
+        setMiniAppContainerSize(prev => (prev && prev.width === w && prev.height === h ? prev : { width: w, height: h }))
+      }
+    }
+    syncParentSize()
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(syncParentSize)
+    ro.observe(parentEl)
+    return () => ro.disconnect()
+  }, [surface, panelOpen, isCompanionMounted])
+
+  // Keep custom drawer size & position within viewport bounds when window resizes
   useEffect(() => {
     if (surface === 'quick-window' || typeof window === 'undefined') return
     const onResize = () => setViewportTick(t => t + 1)
     window.addEventListener('resize', onResize)
-    return () => window.removeEventListener('resize', onResize)
+    return () => {
+      window.removeEventListener('resize', onResize)
+    }
   }, [surface])
+
+  // Auto-size composer textarea cleanly across draft updates, visibility restores, width resizes, and attachment changes
+  const syncComposerTextareaHeight = useCallback(() => {
+    const el = inputRef.current
+    if (!el) return
+    const hasValue = el.value.length > 0
+    if (!hasValue) {
+      const layout = computeComposerTextareaLayout(ARKO_COMPOSER_MIN_HEIGHT_PX, false)
+      el.style.height = `${layout.height}px`
+      el.style.overflowY = layout.overflowY
+      return
+    }
+    el.style.height = '0px'
+    const borderVertical = Math.max(0, el.offsetHeight - el.clientHeight)
+    const layout = computeComposerTextareaLayout(el.scrollHeight + borderVertical, true)
+    el.style.height = `${layout.height}px`
+    el.style.overflowY = layout.overflowY
+  }, [])
+
+  useIsomorphicLayoutEffect(() => {
+    if (!panelOpen || !isCompanionMounted) return
+    syncComposerTextareaHeight()
+  }, [draft, panelOpen, taskPhase, attachments.length, isCompanionMounted, syncComposerTextareaHeight])
+
+  useEffect(() => {
+    if (!panelOpen || !isCompanionMounted) return
+    const el = inputRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(() => {
+      syncComposerTextareaHeight()
+    })
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [panelOpen, isCompanionMounted, syncComposerTextareaHeight])
 
   // Immediately clear turns, staged attachments & task mount on account change or logout
   useEffect(() => {
@@ -2184,6 +2419,8 @@ export function ArkmeFloatingArkoCompanion({
       setTaskSubmitting(false)
       setTaskSubmitResult(null)
       setPendingLinkPreview(null)
+      setDrawerPos(null)
+      setLightboxOpen(false)
       if (surface !== 'quick-window') setPanelOpen(false)
     }
   }, [accountKey, clearAttachments, surface])
@@ -3188,9 +3425,9 @@ export function ArkmeFloatingArkoCompanion({
       return (
         <div
           data-arko-companion="true"
+          data-arko-surface="quick-window"
           style={{
-            position: 'fixed',
-            inset: 0,
+            ...QUICK_WINDOW_ROOT_STYLE,
             background: arkmeTheme.base,
             color: arkmeTheme.text,
             display: 'flex',
@@ -3198,8 +3435,12 @@ export function ArkmeFloatingArkoCompanion({
             alignItems: 'center',
             justifyContent: 'center',
             padding: 24,
+            boxSizing: 'border-box',
             textAlign: 'center',
             gap: 12,
+            userSelect: 'none',
+            WebkitUserSelect: 'none',
+            ...({ WebkitAppRegion: 'drag' } as CSSProperties),
           }}
         >
           <div style={{
@@ -3217,7 +3458,7 @@ export function ArkmeFloatingArkoCompanion({
           <div style={{ fontSize: 13, color: arkmeTheme.secondary, maxWidth: 320, lineHeight: 1.6 }}>
             {tr('请先在即我主窗口登录你的账号，即可随时随地呼出专属于你的 Arko，并同步个人记忆与对话。')}
           </div>
-          <div style={{ display: 'flex', gap: 10, marginTop: 4 }}>
+          <div style={{ display: 'flex', gap: 10, marginTop: 4, ...({ WebkitAppRegion: 'no-drag' } as CSSProperties) }}>
             <button
               type="button"
               onClick={() => {
@@ -3237,6 +3478,7 @@ export function ArkmeFloatingArkoCompanion({
                 fontSize: 13,
                 fontWeight: 600,
                 cursor: 'pointer',
+                ...({ WebkitAppRegion: 'no-drag' } as CSSProperties),
               }}
             >
               {(typeof window !== 'undefined' && window.arkmeArkoFloat?.hideQuickWindow) ? tr('返回主窗口登录') : tr('前往即我登录')}
@@ -3270,7 +3512,11 @@ export function ArkmeFloatingArkoCompanion({
     if (st.moved) {
       const vw = window.innerWidth || 1280
       const vh = window.innerHeight || 800
-      setOrbRight(e.clientX >= vw / 2)
+      const nextRight = e.clientX >= vw / 2
+      if (nextRight !== orbRight) {
+        setDrawerPos(null)
+      }
+      setOrbRight(nextRight)
       setOrbRatio(Math.min(0.88, Math.max(0.14, e.clientY / vh)))
       setDragPos(null)
       return
@@ -3288,70 +3534,265 @@ export function ArkmeFloatingArkoCompanion({
   const viewportWidth = typeof window !== 'undefined' ? (window.innerWidth || 1280) : 1280
   const viewportHeight = typeof window !== 'undefined' ? (window.innerHeight || 800) : 800
 
-  const clampDrawerSize = (width: number, height: number): { width: number; height: number } => {
-    const parentEl = isMiniApp ? (drawerRef.current?.offsetParent as HTMLElement | null) : null
-    const availW = parentEl ? parentEl.clientWidth : viewportWidth
-    const availH = parentEl ? parentEl.clientHeight : viewportHeight
-    const minW = isMiniApp ? 300 : 320
-    const maxW = Math.max(minW, Math.min(isMiniApp ? 780 : 960, availW - 24))
-    const minH = isMiniApp ? 340 : 380
-    const maxH = Math.max(minH, availH - (isMiniApp ? 44 : 32))
-    return {
-      width: Math.round(Math.max(minW, Math.min(maxW, width))),
-      height: Math.round(Math.max(minH, Math.min(maxH, height))),
+  const getAvailableBounds = (): { availW: number; availH: number } => {
+    if (isMiniApp) {
+      const parentEl = drawerRef.current?.offsetParent as HTMLElement | null
+      if (parentEl && parentEl.clientWidth > 0 && parentEl.clientHeight > 0) {
+        return { availW: parentEl.clientWidth, availH: parentEl.clientHeight }
+      }
+      if (miniAppContainerSize) {
+        return { availW: miniAppContainerSize.width, availH: miniAppContainerSize.height }
+      }
     }
+    const liveW = typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : viewportWidth
+    const liveH = typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : viewportHeight
+    return { availW: liveW, availH: liveH }
   }
+
+  const floatingSurface: 'main' | 'miniapp' = isMiniApp ? 'miniapp' : 'main'
+  const availBounds = getAvailableBounds()
+  const hasMeasuredMiniAppBounds = !isMiniApp || miniAppContainerSize !== null || Boolean(
+    drawerRef.current?.offsetParent && (drawerRef.current.offsetParent as HTMLElement).clientWidth > 0,
+  )
+  const effectiveGeometry = !isQuickWindow
+    ? resolveFloatingDrawerGeometry({
+        surface: floatingSurface,
+        orbRight,
+        availW: availBounds.availW,
+        availH: availBounds.availH,
+        drawerSize,
+        drawerPos,
+      })
+    : null
 
   const handleResizePointerDown = (
     edges: { horizontal: 'left' | 'right' | null; top: boolean },
   ) => (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || interactionModeRef.current !== 'idle' || !effectiveGeometry) return
     e.preventDefault()
     e.stopPropagation()
-    const rect = drawerRef.current?.getBoundingClientRect()
-    const startW = rect?.width ?? drawerSize?.width ?? (isMiniApp ? 370 : 410)
-    const startH = rect?.height ?? drawerSize?.height ?? (isMiniApp ? 520 : 580)
-    e.currentTarget.setPointerCapture(e.pointerId)
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId)
+    } catch {
+      // ignore synthetic pointer events in tests
+    }
+    interactionModeRef.current = 'resizing'
     resizeStateRef.current = {
       id: e.pointerId,
       edges,
       startX: e.clientX,
       startY: e.clientY,
-      startW,
-      startH,
+      startLeft: effectiveGeometry.left,
+      startTop: effectiveGeometry.top,
+      startW: effectiveGeometry.width,
+      startH: effectiveGeometry.height,
+      hadCustomPos: drawerPos !== null,
     }
     setResizing(true)
   }
 
   const handleResizePointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
     const st = resizeStateRef.current
-    if (!st || st.id !== e.pointerId) return
+    if (!st || st.id !== e.pointerId || interactionModeRef.current !== 'resizing') return
     const dx = e.clientX - st.startX
     const dy = e.clientY - st.startY
+    const { availW, availH } = getAvailableBounds()
+    const topSafeInset = isMiniApp ? ARKO_MINIAPP_TOP_DRAG_SAFE_INSET_PX : ARKO_MAIN_WINDOW_TOP_DRAG_SAFE_INSET_PX
+    const rightEdge = st.startLeft + st.startW
+    const bottomEdge = st.startTop + st.startH
+
     let nextW = st.startW
     let nextH = st.startH
-    if (st.edges.horizontal === 'left') nextW = st.startW - dx
-    else if (st.edges.horizontal === 'right') nextW = st.startW + dx
-    if (st.edges.top) nextH = st.startH - dy
-    const clamped = clampDrawerSize(nextW, nextH)
-    latestDrawerSizeRef.current = clamped
-    setDrawerSize(clamped)
+    if (st.edges.horizontal === 'left') {
+      const maxLeftW = Math.max(240, rightEdge - 12)
+      nextW = Math.min(maxLeftW, st.startW - dx)
+    } else if (st.edges.horizontal === 'right') {
+      const maxRightW = Math.max(240, availW - 12 - st.startLeft)
+      nextW = Math.min(maxRightW, st.startW + dx)
+    }
+    if (st.edges.top) {
+      const maxTopH = Math.max(180, bottomEdge - topSafeInset)
+      nextH = Math.min(maxTopH, st.startH - dy)
+    }
+
+    const clampedSize = clampFloatingDrawerRect({
+      left: st.startLeft,
+      top: st.startTop,
+      width: nextW,
+      height: nextH,
+      surface: floatingSurface,
+      availW,
+      availH,
+    })
+
+    const nextLeft = st.edges.horizontal === 'left' ? rightEdge - clampedSize.width : st.startLeft
+    const nextTop = st.edges.top ? bottomEdge - clampedSize.height : st.startTop
+    const clampedRect = clampFloatingDrawerRect({
+      left: nextLeft,
+      top: nextTop,
+      width: clampedSize.width,
+      height: clampedSize.height,
+      surface: floatingSurface,
+      availW,
+      availH,
+    })
+
+    latestDrawerSizeRef.current = { width: clampedRect.width, height: clampedRect.height }
+    setDrawerSize({ width: clampedRect.width, height: clampedRect.height })
+    if (st.hadCustomPos) {
+      setDrawerPos({ left: clampedRect.left, top: clampedRect.top })
+    }
   }
 
   const handleResizePointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
     const st = resizeStateRef.current
     if (!st || st.id !== e.pointerId) return
     resizeStateRef.current = null
+    interactionModeRef.current = 'idle'
+    try {
+      if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId)
+      }
+    } catch {
+      // ignore
+    }
     setResizing(false)
     if (latestDrawerSizeRef.current) saveStoredDrawerSize(surface, latestDrawerSizeRef.current)
   }
 
-  const resetDrawerSize = () => {
+  const flushPendingDragPosition = () => {
+    if (dragRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(dragRafRef.current)
+      dragRafRef.current = null
+    }
+    const next = pendingDragPosRef.current
+    pendingDragPosRef.current = null
+    if (next) {
+      setDrawerPos(next)
+    }
+  }
+
+  const handleDrawerDragMovePoint = (
+    pointerId: number,
+    clientX: number,
+    clientY: number,
+    captureHost?: HTMLElement | null,
+    buttons?: number,
+    pointerType?: string,
+  ) => {
+    const st = drawerDragStateRef.current
+    if (!st || st.id !== pointerId) return
+    // If the primary mouse button was released outside our document (e.g. inside a sandboxed iframe), finalize immediately.
+    if ((pointerType === undefined || pointerType === '' || pointerType === 'mouse') && typeof buttons === 'number' && (buttons & 1) === 0) {
+      finalizeDrawerDrag(pointerId, captureHost)
+      return
+    }
+    const dx = clientX - st.startX
+    const dy = clientY - st.startY
+    if (interactionModeRef.current === 'pending-drag') {
+      if (Math.hypot(dx, dy) < ARKO_DRAWER_DRAG_THRESHOLD_PX) return
+      interactionModeRef.current = 'dragging'
+      setDrawerDragging(true)
+    }
+    if (interactionModeRef.current !== 'dragging') return
+    const { availW, availH } = getAvailableBounds()
+    const clamped = clampFloatingDrawerRect({
+      left: st.startLeft + dx,
+      top: st.startTop + dy,
+      width: st.width,
+      height: st.height,
+      surface: floatingSurface,
+      availW,
+      availH,
+    })
+    const nextPos = { left: clamped.left, top: clamped.top }
+    pendingDragPosRef.current = nextPos
+    if (typeof requestAnimationFrame === 'function') {
+      if (dragRafRef.current === null) {
+        dragRafRef.current = requestAnimationFrame(() => {
+          dragRafRef.current = null
+          const queued = pendingDragPosRef.current
+          pendingDragPosRef.current = null
+          if (queued) setDrawerPos(queued)
+        })
+      }
+    } else {
+      pendingDragPosRef.current = null
+      setDrawerPos(nextPos)
+    }
+  }
+
+  const finalizeDrawerDrag = (pointerId: number, captureHost?: HTMLElement | null) => {
+    const st = drawerDragStateRef.current
+    if (!st || st.id !== pointerId) return
+    windowDragCleanupRef.current?.()
+    windowDragCleanupRef.current = null
+    flushPendingDragPosition()
+    drawerDragStateRef.current = null
+    interactionModeRef.current = 'idle'
+    if (captureHost) {
+      try {
+        if (captureHost.hasPointerCapture?.(pointerId)) {
+          captureHost.releasePointerCapture(pointerId)
+        }
+      } catch {
+        // ignore
+      }
+    }
+    setDrawerDragging(false)
+  }
+
+  const handleDrawerDragPointerDown = (e: ReactPointerEvent<HTMLElement>) => {
+    if (isQuickWindow || e.button !== 0 || interactionModeRef.current !== 'idle' || !effectiveGeometry) return
+    if (isInteractiveDragExclusionTarget(e.target)) return
+    const hostEl = e.currentTarget
+    const pointerId = e.pointerId
+    // Capture immediately on pointerdown (after interactive exclusions) so fast flicks into sandboxed iframes never strand pending-drag.
+    try {
+      hostEl.setPointerCapture(pointerId)
+    } catch {
+      // ignore synthetic pointer events in tests
+    }
+    interactionModeRef.current = 'pending-drag'
+    drawerDragStateRef.current = {
+      id: pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      startLeft: effectiveGeometry.left,
+      startTop: effectiveGeometry.top,
+      width: effectiveGeometry.width,
+      height: effectiveGeometry.height,
+    }
+    if (typeof window !== 'undefined') {
+      windowDragCleanupRef.current?.()
+      const onWinMove = (ev: PointerEvent) => handleDrawerDragMovePoint(ev.pointerId, ev.clientX, ev.clientY, hostEl, ev.buttons, ev.pointerType)
+      const onWinEnd = (ev: PointerEvent) => finalizeDrawerDrag(ev.pointerId, hostEl)
+      const onWinBlur = () => finalizeDrawerDrag(pointerId, hostEl)
+      window.addEventListener('pointermove', onWinMove)
+      window.addEventListener('pointerup', onWinEnd)
+      window.addEventListener('pointercancel', onWinEnd)
+      window.addEventListener('blur', onWinBlur)
+      windowDragCleanupRef.current = () => {
+        window.removeEventListener('pointermove', onWinMove)
+        window.removeEventListener('pointerup', onWinEnd)
+        window.removeEventListener('pointercancel', onWinEnd)
+        window.removeEventListener('blur', onWinBlur)
+      }
+    }
+  }
+
+  const handleDrawerDragPointerLostCapture = (e: ReactPointerEvent<HTMLElement>) => {
+    finalizeDrawerDrag(e.pointerId, e.currentTarget)
+  }
+
+  const resetDrawerLayout = () => {
     latestDrawerSizeRef.current = null
     setDrawerSize(null)
+    setDrawerPos(null)
     saveStoredDrawerSize(surface, null)
   }
 
-  const effectiveSize = drawerSize ? clampDrawerSize(drawerSize.width, drawerSize.height) : null
+  const resetDrawerSize = resetDrawerLayout
 
   const orbStyle: CSSProperties = dragPos && !isMiniApp
     ? {
@@ -3371,6 +3812,9 @@ export function ArkmeFloatingArkoCompanion({
     ? {
         width: '100%',
         height: '100%',
+        minHeight: 0,
+        boxSizing: 'border-box',
+        overflow: 'hidden',
         display: 'flex',
         flexDirection: 'column',
         background: arkmeTheme.layer1,
@@ -3378,12 +3822,25 @@ export function ArkmeFloatingArkoCompanion({
       }
     : {
         position: posMode,
-        ...(orbRight ? { right: 16 } : { left: 16 }),
-        bottom: 16,
-        width: effectiveSize ? effectiveSize.width : (isMiniApp ? 'min(370px, calc(100% - 24px))' : 410),
+        ...(drawerPos !== null || hasMeasuredMiniAppBounds
+          ? {
+              left: effectiveGeometry ? effectiveGeometry.left : undefined,
+              top: effectiveGeometry ? effectiveGeometry.top : undefined,
+            }
+          : {
+              ...(orbRight ? { right: 16 } : { left: 16 }),
+              bottom: 16,
+            }),
+        width: effectiveGeometry && (drawerPos !== null || hasMeasuredMiniAppBounds)
+          ? effectiveGeometry.width
+          : (isMiniApp ? 'min(370px, calc(100% - 24px))' : 410),
         maxWidth: 'calc(100% - 24px)',
-        height: effectiveSize ? effectiveSize.height : (isMiniApp ? 'min(520px, calc(100% - 76px))' : 580),
-        maxHeight: isMiniApp ? 'calc(100% - 32px)' : 'calc(100vh - 28px)',
+        height: effectiveGeometry && (drawerPos !== null || hasMeasuredMiniAppBounds)
+          ? effectiveGeometry.height
+          : (isMiniApp ? 'min(520px, calc(100% - 64px))' : 580),
+        maxHeight: isMiniApp
+          ? `calc(100% - ${ARKO_MINIAPP_TOP_DRAG_SAFE_INSET_PX + 16}px)`
+          : `calc(100vh - ${ARKO_MAIN_WINDOW_TOP_DRAG_SAFE_INSET_PX + 16}px)`,
         zIndex: isMiniApp ? 55 : 190,
         borderRadius: 18,
         border: dragHovering ? `2px dashed ${arkmeTheme.accent}` : `1px solid ${arkmeTheme.borderSoft}`,
@@ -3393,7 +3850,7 @@ export function ArkmeFloatingArkoCompanion({
         display: 'flex',
         flexDirection: 'column',
         overflow: 'hidden',
-        userSelect: resizing ? 'none' : undefined,
+        userSelect: resizing || drawerDragging ? 'none' : undefined,
       }
 
   const hasPendingScreenshot = turns.some(t => Boolean(t.pendingScreenshot && !t.screenshotResolved))
@@ -3402,10 +3859,18 @@ export function ArkmeFloatingArkoCompanion({
   const hasFailedAttachments = attachments.some(a => a.state === 'failed')
   const canSubmit = !sending && !hasPreparingAttachments && !hasFailedAttachments && (Boolean(draft.trim()) || hasReadyAttachments)
 
+  const rootStyle: CSSProperties | undefined = isQuickWindow || captureHiding
+    ? {
+        ...(isQuickWindow ? QUICK_WINDOW_ROOT_STYLE : {}),
+        ...(captureHiding ? { visibility: 'hidden', opacity: 0, pointerEvents: 'none' } : {}),
+      }
+    : undefined
+
   return (
     <div
       data-arko-companion="true"
-      style={captureHiding ? { visibility: 'hidden', opacity: 0, pointerEvents: 'none' } : undefined}
+      data-arko-surface={surface}
+      style={rootStyle}
     >
       {(panelOpen || hasPendingScreenshot) && <style>{arkmeMarkdownStyles}</style>}
       {!isQuickWindow && userHidden && !panelOpen && (
@@ -3483,8 +3948,10 @@ export function ArkmeFloatingArkoCompanion({
       {(panelOpen || hasPendingScreenshot) && (
         <section
           ref={drawerRef}
-          role="dialog"
+          role={isQuickWindow ? 'region' : 'dialog'}
           aria-label={tr('Arko 随身助手')}
+          data-arko-floating-panel="true"
+          {...(!isQuickWindow ? { 'data-arkme-drag-safe-floating': 'true' } : {})}
           onDragOver={handleDrawerDragOver}
           onDragLeave={handleDrawerDragLeave}
           onDrop={handleDrawerDrop}
@@ -3562,15 +4029,36 @@ export function ArkmeFloatingArkoCompanion({
               </div>
             </>
           )}
-          <header style={{
-            padding: isQuickWindow ? '14px 16px 10px' : '10px 12px',
-            borderBottom: `1px solid ${arkmeTheme.borderSoft}`,
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 8,
-            ...(isQuickWindow ? { WebkitAppRegion: 'drag' } as CSSProperties : {}),
-          }}>
+          <header
+            data-arko-floating-header="true"
+            {...(isQuickWindow ? {
+              'data-arkme-window-drag-region': 'quick-window',
+              'data-arko-quick-drag-active': lightboxOpen ? 'false' : 'true',
+            } : {
+              'data-arko-drag-handle': 'true',
+              title: tr('按住拖动移动浮窗（双击还原默认位置与尺寸）'),
+              onPointerDown: handleDrawerDragPointerDown,
+              onLostPointerCapture: handleDrawerDragPointerLostCapture,
+              onDoubleClick: e => {
+                if (!isInteractiveDragExclusionTarget(e.target)) resetDrawerLayout()
+              },
+            })}
+            style={{
+              flexShrink: 0,
+              minHeight: isQuickWindow ? 44 : 40,
+              boxSizing: 'border-box',
+              padding: isQuickWindow ? '10px 14px' : '10px 12px',
+              borderBottom: `1px solid ${arkmeTheme.borderSoft}`,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+              userSelect: 'none',
+              WebkitUserSelect: 'none',
+              ...(!isQuickWindow ? { cursor: drawerDragging ? 'grabbing' : 'grab', touchAction: 'none' } : {}),
+              ...(isQuickWindow ? { WebkitAppRegion: lightboxOpen ? 'no-drag' : 'drag' } as CSSProperties : {}),
+            }}
+          >
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
               <div style={{
                 width: 26,
@@ -3617,12 +4105,15 @@ export function ArkmeFloatingArkoCompanion({
               </div>
             </div>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, ...(isQuickWindow ? { WebkitAppRegion: 'no-drag' } as CSSProperties : {}) }}>
-              {!isQuickWindow && drawerSize && (
+            <div
+              data-arko-no-drag="true"
+              style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0, ...(isQuickWindow ? { WebkitAppRegion: 'no-drag' } as CSSProperties : {}) }}
+            >
+              {!isQuickWindow && (drawerSize || drawerPos) && (
                 <button
                   type="button"
-                  title={tr('还原默认窗口大小')}
-                  onClick={resetDrawerSize}
+                  title={tr('还原默认窗口位置与大小')}
+                  onClick={resetDrawerLayout}
                   style={{ padding: '4px 6px', borderRadius: 8, border: 'none', background: arkmeTheme.layer2, color: arkmeTheme.secondary, fontSize: 11, cursor: 'pointer' }}
                 >
                   ↺
@@ -3638,7 +4129,7 @@ export function ArkmeFloatingArkoCompanion({
                     arkmeUi.showArkoHome()
                   }
                 }}
-                style={{ padding: '4px 8px', borderRadius: 8, border: 'none', background: arkmeTheme.layer2, color: arkmeTheme.text, fontSize: 11, cursor: 'pointer' }}
+                style={{ padding: '4px 8px', borderRadius: 8, border: 'none', background: arkmeTheme.layer2, color: arkmeTheme.text, fontSize: 11, cursor: 'pointer', ...(isQuickWindow ? { WebkitAppRegion: 'no-drag' } as CSSProperties : {}) }}
               >
                 {tr('完整对话 ↗')}
               </button>
@@ -3659,14 +4150,17 @@ export function ArkmeFloatingArkoCompanion({
                   if (isQuickWindow) void window.arkmeArkoFloat?.hideQuickWindow?.()
                   else setPanelOpen(false)
                 }}
-                style={{ width: 24, height: 24, borderRadius: 8, border: 'none', background: arkmeTheme.layer2, color: arkmeTheme.text, fontSize: 14, cursor: 'pointer' }}
+                style={{ width: 24, height: 24, borderRadius: 8, border: 'none', background: arkmeTheme.layer2, color: arkmeTheme.text, fontSize: 14, cursor: 'pointer', ...(isQuickWindow ? { WebkitAppRegion: 'no-drag' } as CSSProperties : {}) }}
               >
                 ×
               </button>
             </div>
           </header>
 
-          <div style={{ flex: 1, overflowY: 'auto', padding: '12px', display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div
+            data-arko-messages-scroll="true"
+            style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '12px', display: 'flex', flexDirection: 'column', gap: 10 }}
+          >
             {taskNotice && (
               <div style={{ padding: '6px 10px', borderRadius: 8, background: arkmeTheme.layer2, color: arkmeTheme.secondary, fontSize: 11, textAlign: 'center' }}>
                 {taskNotice}
@@ -3985,7 +4479,9 @@ export function ArkmeFloatingArkoCompanion({
                       currentPageTitle={String(screenContext.title || '')}
                       expectedUserId={userId}
                       onCaptureVisibilityChange={setCaptureHiding}
+                      onLightboxOpenChange={setLightboxOpen}
                       onResolved={summary => {
+                        setLightboxOpen(false)
                         setTurns(prev => prev.map(t => t.id === turn.id ? { ...t, status: 'completed', screenshotResolved: summary } : t))
                       }}
                     />
@@ -4073,7 +4569,7 @@ export function ArkmeFloatingArkoCompanion({
             const isTerm = ['COMPLETED', 'PENDING_REVIEW', 'REJECTED', 'ABORTED', 'EXPIRED'].includes(taskState.instance.status)
             const isExiting = taskPhase === 'exiting'
             return (
-              <div style={{ borderTop: '1px solid rgba(16,185,129,0.25)', background: 'rgba(16,185,129,0.08)', padding: '7px 10px' }}>
+              <div style={{ flexShrink: 0, borderTop: '1px solid rgba(16,185,129,0.25)', background: 'rgba(16,185,129,0.08)', padding: '7px 10px' }}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
                   <button
                     type="button"
@@ -4128,8 +4624,10 @@ export function ArkmeFloatingArkoCompanion({
             const composerDisabled = taskPhase === 'loading' || taskPhase === 'exiting' || isDesktopTaskTerminal
             return (
           <form
+            data-arko-composer-form="true"
             onSubmit={e => { e.preventDefault(); if (!composerDisabled) void handleSend() }}
             style={{
+              flexShrink: 0,
               padding: '8px 12px 10px',
               borderTop: `1px solid ${arkmeTheme.borderSoft}`,
               display: 'flex',
@@ -4308,13 +4806,15 @@ export function ArkmeFloatingArkoCompanion({
                         : taskPhase === 'mounted' && taskState
                           ? tr(`正在填写「${taskState.definition.title}」，直接说明内容…`)
                           : isQuickWindow
-                            ? tr('问 Arko 任何事，支持粘贴表单链接或截图，回车发送…')
-                            : tr('问 Arko，支持粘贴表单链接、截图或拖入文件…')
+                            ? tr('问 Arko，支持粘贴链接或截图')
+                            : tr('问 Arko，支持粘贴链接、截图或文件')
                 }
                 style={{
                   flex: 1,
-                  minHeight: 34,
-                  maxHeight: 112,
+                  height: ARKO_COMPOSER_MIN_HEIGHT_PX,
+                  minHeight: ARKO_COMPOSER_MIN_HEIGHT_PX,
+                  maxHeight: ARKO_COMPOSER_MAX_HEIGHT_PX,
+                  overflowY: 'hidden',
                   resize: 'none',
                   padding: '7px 10px',
                   borderRadius: 10,
@@ -4381,7 +4881,11 @@ export function ArkmeFloatingArkoCompanion({
 
 export function ArkmeQuickArkoWindow() {
   useEffect(() => {
+    const removeModalInteractions = typeof document !== 'undefined' ? installModalInteractions(document) : undefined
     void arkmeAuthStore.refresh().catch(() => undefined)
+    return () => {
+      removeModalInteractions?.()
+    }
   }, [])
   return <ArkmeFloatingArkoCompanion surface="quick-window" />
 }
