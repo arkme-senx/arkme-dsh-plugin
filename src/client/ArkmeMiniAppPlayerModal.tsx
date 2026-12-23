@@ -1646,6 +1646,10 @@ export function ArkmeMiniAppPlayerModal({
           return
         }
         if (method === 'mp.ui.openEvidence') {
+          if (!activeSessionRef.current.grantsConfirmed && activeSessionRef.current.permissions.length > 0) {
+            replyErr('permission_denied', '请先完成小程序权限确认后再打开原文证据')
+            return
+          }
           const kind = typeof params.kind === 'string' ? params.kind.trim() : ''
           const uid = typeof params.uid === 'string' ? params.uid.trim() : ''
           const subAnchor = (params.sub_anchor && typeof params.sub_anchor === 'object' && !Array.isArray(params.sub_anchor)
@@ -1655,7 +1659,14 @@ export function ArkmeMiniAppPlayerModal({
             replyErr('invalid_request', 'mp.ui.openEvidence 需要非空 kind 与 uid')
             return
           }
+          const currentGrants = activeSessionRef.current.grantedPermissions
+          const hasRecordAll = currentGrants.some((g) => g.scope === 'record:read' && g.range === 'all')
+          const hasDayReviewRead = currentGrants.some((g) => g.scope === 'day_review:read' && g.range === 'all')
           if (kind === 'location_day') {
+            if (!hasRecordAll) {
+              replyErr('permission_denied', '当前小程序未获授权查看全部位置足迹（record:read all）')
+              return
+            }
             const tz = typeof subAnchor.timezone === 'string' && subAnchor.timezone.trim() !== ''
               ? subAnchor.timezone.trim()
               : (Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai')
@@ -1672,10 +1683,11 @@ export function ArkmeMiniAppPlayerModal({
             return
           }
           if (kind === 'record') {
-            const currentGrants = activeSessionRef.current.grantedPermissions
             const recordGrant = currentGrants.find((g) => g.scope === 'record:read')
-            const dayReviewGrant = currentGrants.find((g) => g.scope === 'day_review:read')
-            if (!recordGrant && !dayReviewGrant) {
+            const hasEventOrEntityAll = currentGrants.some(
+              (g) => (g.scope === 'event:read' || g.scope === 'entity:read') && g.range === 'all',
+            )
+            if (!recordGrant && !hasDayReviewRead && !hasEventOrEntityAll) {
               replyErr('permission_denied', '当前小程序未获授权查看记录详情')
               return
             }
@@ -1688,7 +1700,7 @@ export function ArkmeMiniAppPlayerModal({
             const controller = new AbortController()
             evidenceRecordAbortRef.current = controller
             setEvidenceRecord({ loading: true, showOriginal: false })
-            const needsDelegatedScopeCheck = !dayReviewGrant && recordGrant?.range !== 'all'
+            const needsDelegatedScopeCheck = !hasDayReviewRead && !hasEventOrEntityAll && recordGrant?.range !== 'all'
             void (async () => {
               try {
                 if (needsDelegatedScopeCheck) {
@@ -1738,17 +1750,31 @@ export function ArkmeMiniAppPlayerModal({
             return
           }
           if (kind === 'call') {
+            const hasCallGrant = currentGrants.some((g) => g.scope === 'call:read') || hasDayReviewRead
+            if (!hasCallGrant) {
+              replyErr('permission_denied', '当前小程序未获授权查看通话详情')
+              return
+            }
             setEvidenceCallRef(uid)
             replyOk({ opened: true, kind, uid })
             return
           }
           if (kind === 'statistics' && !isWindow) {
+            if (!hasRecordAll) {
+              replyErr('permission_denied', '当前小程序未获授权查看统计详情（record:read all）')
+              return
+            }
             arkmeUi.showStatistics(uid)
             onClose()
             replyOk({ opened: true, kind, uid })
             return
           }
           if (kind === 'recording' && !isWindow) {
+            const hasRecordingGrant = currentGrants.some((g) => g.scope === 'recording:read') || hasDayReviewRead
+            if (!hasRecordingGrant) {
+              replyErr('permission_denied', '当前小程序未获授权查看录音详情')
+              return
+            }
             const dateStamp = typeof subAnchor.date_stamp === 'number' && Number.isFinite(subAnchor.date_stamp)
               ? Math.trunc(subAnchor.date_stamp)
               : Number(uid.replaceAll('-', ''))
@@ -1764,7 +1790,7 @@ export function ArkmeMiniAppPlayerModal({
             replyOk({ opened: true, kind, uid })
             return
           }
-          replyErr('not_supported', `桌面端当前窗口不支持直接跳转 ${kind}，请使用内置原文查看器`)
+          replyErr('bridge_unsupported', `桌面端当前窗口不支持直接跳转 ${kind}，请使用内置原文查看器`)
           return
         }
         replyErr('method_not_found', `Unsupported UI bridge request: ${method}`)

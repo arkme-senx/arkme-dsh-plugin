@@ -2256,7 +2256,10 @@ export function buildDesktopBridgeScript(
       return;
     }
 
-    if (envelope && envelope.type === 'request' && (method === 'mp.ui.openEvidence' || method === 'mp.ui.askArko')) {
+    if (envelope && envelope.type === 'request' && (
+      method === 'mp.ui.askArko' ||
+      (method === 'mp.ui.openEvidence' && !(envelope.params && typeof envelope.params.kind === 'string' && envelope.params.kind.trim() === 'chat_session'))
+    )) {
       notifyParent({
         __arkme_miniapp_ui_req__: true,
         sessionId: SESSION_ID,
@@ -5544,14 +5547,6 @@ export class ArkmeDesktopMiniAppRuntime {
         return errReply('invalid_request', 'orientation 仅支持 portrait、landscape 或 auto')
       }
       return okReply({ orientation: rawOrient, applied: true })
-    }
-    if (method === 'mp.ui.openEvidence') {
-      const kind = typeof params.kind === 'string' ? params.kind.trim() : ''
-      const uid = typeof params.uid === 'string' ? params.uid.trim() : ''
-      if (!kind || !uid) {
-        return errReply('invalid_request', 'mp.ui.openEvidence 需要非空 kind 与 uid')
-      }
-      return okReply({ opened: true, kind, uid })
     }
     if (method === 'mp.ui.askArko') {
       const prompt = typeof params.prompt === 'string' ? params.prompt.trim() : ''
