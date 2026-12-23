@@ -6,6 +6,7 @@ export {
   ARKME_TOOL_SURFACE_META_TOOLS,
   buildCompactArkmeToolPrompt,
   buildCompactDisabledMcpPrompt,
+  buildCompactSubagentToolPrompt,
   classifyArkmeToolDomain,
   classifyArkmeToolSecondaryDomains,
   getArkmeDomainGuidance,
@@ -21,5 +22,6 @@ export {
 export {
   ArkmeToolSurface,
   isArkmeManagedToolName,
+  isArkmeSubagentScope,
   type ArkmeToolSurfaceOptions,
 } from './tool-surface.js'

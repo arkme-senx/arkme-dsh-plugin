@@ -15,10 +15,20 @@ function payload(block) {
     try {
       const value = JSON.parse(item.text)
       const result = value.structuredContent ?? value
-      if (result.items || result.utterances || result.content_state) return result
+      if (result.items || result.utterances || result.content_state || Array.isArray(result.tools)) return result
     } catch { /* Non-JSON presentation is not the domain payload. */ }
   }
   assert.fail('the model did not receive the complete structured domain result')
+}
+
+function resolveLogicalCall(call) {
+  if (!call) return undefined
+  if (call.name !== 'arkme_tool_invoke') return { name: call.name, viaInvoke: false }
+  try {
+    const parsed = JSON.parse(call.arguments)
+    if (typeof parsed?.tool_name === 'string') return { name: parsed.tool_name, viaInvoke: true }
+  } catch { /* ignore malformed args */ }
+  return { name: call.name, viaInvoke: false }
 }
 
 export function apply(ctx) {
@@ -39,20 +49,54 @@ export function apply(ctx) {
       const blocks = options.messages.flatMap(message => message.content)
       assert(blocks.some(block => block.type === 'text' && block.text.includes('录音链路验收')), 'start this test from the browser composer')
       const promptText = options.system ?? ''
-      assert(promptText.includes('recording_uid and exact complete utterances'), 'installed shared prompt must match the public tool inputs')
       assert(!promptText.includes('Pass exact session_id and segment selectors'), 'retired selector guidance reached the Agent')
       assert(!/Recording capability discovery|text_mode=full|\b(query_recordings|query_recording_transcript|query_recording_summaries|read_recording_summary)\b/.test(promptText), 'plugin must not duplicate platform recording guidance')
-      const transcriptSchema = options.tools.find(tool => tool.name === prefix + 'query_recording_transcript')
-      assert(transcriptSchema, 'platform transcript schema must reach the Agent through generic discovery')
-      assert(transcriptSchema.parameters.properties.text_mode.enum.includes('full'))
-      assert(transcriptSchema.parameters.properties.start_at && transcriptSchema.parameters.properties.end_at)
-      assert(transcriptSchema.description.length > 0, 'platform tool description must reach the Agent')
+
       const names = new Set(options.tools.map(tool => tool.name))
+      const isCompact = !names.has(prefix + 'query_recording_transcript')
+        && names.has('arkme_tools_search')
+        && names.has('arkme_tool_invoke')
       for (const retired of ['arkme_recording_days_list', 'arkme_recording_read']) assert(!names.has(retired))
-      for (const retained of ['arkme_recording_import', 'arkme_recording_import_folder']) assert(names.has(retained), `lost independent import tool: ${retained}`)
+
       const calls = new Map(blocks.filter(block => block.type === 'tool-call').map(block => [block.id, block]))
-      const results = blocks.filter(block => block.type === 'tool-result').map(block => ({ call: calls.get(block.toolCallId), data: payload(block) }))
-      const pages = name => results.filter(result => result.call?.name === prefix + name).map(result => result.data)
+      const results = blocks.filter(block => block.type === 'tool-result').map(block => {
+        const call = calls.get(block.toolCallId)
+        return { call, logical: resolveLogicalCall(call), data: payload(block) }
+      })
+
+      if (isCompact) {
+        const searchResults = results.filter(result => result.call?.name === 'arkme_tools_search')
+        if (!searchResults.length) {
+          const id = randomUUID()
+          const argumentsJSON = JSON.stringify({ domain: 'recordings', include_schema: true, include_guidance: true, limit: 30 })
+          yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+          yield { type: 'tool-call-delta', index: 0, id, name: 'arkme_tools_search', argumentsDelta: argumentsJSON }
+          yield { type: 'block-end', index: 0, block: { type: 'tool-call', id, name: 'arkme_tools_search', arguments: argumentsJSON } }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
+        const catalogTools = searchResults[0].data.tools ?? []
+        const catalogByName = new Map(catalogTools.map(tool => [tool.name, tool]))
+        const transcriptSchema = catalogByName.get(prefix + 'query_recording_transcript')
+        assert(transcriptSchema, 'platform transcript schema must reach the Agent through compact arkme_tools_search discovery')
+        assert(transcriptSchema.parameters?.properties?.text_mode?.enum?.includes('full'))
+        assert(transcriptSchema.parameters?.properties?.start_at && transcriptSchema.parameters?.properties?.end_at)
+        assert(transcriptSchema.description.length > 0, 'platform tool description must reach the Agent')
+        for (const retired of ['arkme_recording_days_list', 'arkme_recording_read']) assert(!catalogByName.has(retired))
+        for (const retained of ['arkme_recording_import', 'arkme_recording_import_folder']) {
+          assert(catalogByName.has(retained), `lost independent import tool in compact catalog: ${retained}`)
+        }
+      } else {
+        assert(promptText.includes('recording_uid and exact complete utterances'), 'installed shared prompt must match the public tool inputs')
+        const transcriptSchema = options.tools.find(tool => tool.name === prefix + 'query_recording_transcript')
+        assert(transcriptSchema, 'platform transcript schema must reach the Agent through generic discovery')
+        assert(transcriptSchema.parameters.properties.text_mode.enum.includes('full'))
+        assert(transcriptSchema.parameters.properties.start_at && transcriptSchema.parameters.properties.end_at)
+        assert(transcriptSchema.description.length > 0, 'platform tool description must reach the Agent')
+        for (const retained of ['arkme_recording_import', 'arkme_recording_import_folder']) assert(names.has(retained), `lost independent import tool: ${retained}`)
+      }
+
+      const pages = name => results.filter(result => result.logical?.name === prefix + name).map(result => result.data)
       let tool, args
       if (!pages('query_recordings').length) {
         tool = 'query_recordings'; args = { start_at: 1000, end_at: 2000 }
@@ -74,11 +118,16 @@ export function apply(ctx) {
         }
       }
       if (tool) {
-        const name = prefix + tool, id = randomUUID(), argumentsJSON = JSON.stringify(args)
-        assert(names.has(name), `missing discovered tool: ${name}`)
+        const targetName = prefix + tool
+        const id = randomUUID()
+        const wireName = isCompact ? 'arkme_tool_invoke' : targetName
+        const argumentsJSON = isCompact
+          ? JSON.stringify({ tool_name: targetName, arguments: args })
+          : JSON.stringify(args)
+        assert(names.has(wireName), `missing discovered tool: ${wireName}`)
         yield { type: 'block-start', index: 0, blockType: 'tool-call' }
-        yield { type: 'tool-call-delta', index: 0, id, name, argumentsDelta: argumentsJSON }
-        yield { type: 'block-end', index: 0, block: { type: 'tool-call', id, name, arguments: argumentsJSON } }
+        yield { type: 'tool-call-delta', index: 0, id, name: wireName, argumentsDelta: argumentsJSON }
+        yield { type: 'block-end', index: 0, block: { type: 'tool-call', id, name: wireName, arguments: argumentsJSON } }
         yield { type: 'finish', reason: { kind: 'tool-calls' } }
         return
       }

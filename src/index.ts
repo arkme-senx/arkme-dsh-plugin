@@ -231,7 +231,7 @@ export const Config: Schema<Config> = Schema.object({
   requestTimeoutMs: Schema.number().min(1000).max(120000).default(30000),
   maxTextLength: Schema.number().min(1).max(100000).default(20000),
   toolProfile: Schema.union(['business', 'atomic', 'hybrid', 'disabled']).default('business'),
-  toolSurfaceMode: Schema.union(['compact', 'legacy']).default('legacy'),
+  toolSurfaceMode: Schema.union(['compact', 'legacy']).default('compact'),
   relatedRecordingsEnabled: Schema.boolean().default(true),
   baiduMapBrowserAk: Schema.string().default(''),
   geetestCaptchaId: Schema.string().default('ec81315ab8b0f18a7bfa13602d01e307'),
@@ -385,7 +385,7 @@ export function apply(ctx: Context, config: Config): void {
   service.attachExportDirectoryPicker(signal => pickDshHostDirectory(ctx, signal))
   const toolSurface = new ArkmeToolSurface({
     ctx,
-    mode: config.toolSurfaceMode ?? 'legacy',
+    mode: config.toolSurfaceMode ?? 'compact',
     profile: config.toolProfile,
     openApiMcpEnabled: config.openApiMcpEnabled,
   })

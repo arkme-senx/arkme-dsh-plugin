@@ -12,6 +12,9 @@ import {
   type ToolExecutionResult,
   type ToolRunContext,
 } from '@deepseek-ai/dsh-tools'
+import { ARKO_IDENTITY_SECTION } from '../../arko-identity.js'
+import { ARKO_MEMORY_SECTION } from '../../arko-memory-context.js'
+import { MODEL_HUB_CAPABILITIES_SECTION } from '../../model-hub-tools.js'
 import type { ManagedOpenApiMcpController } from '../../openapi-mcp/controller.js'
 import type { ArkmeToolProfile } from '../contract/module.js'
 import { ARKME_EXTENSION_AUTHORING_PREFLIGHT_PROMPT } from '../extensions/index.js'
@@ -23,7 +26,9 @@ import {
   ARKME_TOOL_INVOKE_NAME,
   ARKME_TOOL_SEARCH_NAME,
   ARKME_TOOL_SURFACE_META_TOOLS,
+  buildCompactAllowlistedToolPrompt,
   buildCompactDisabledMcpPrompt,
+  buildCompactSubagentToolPrompt,
   classifyArkmeToolDomain,
   classifyArkmeToolSecondaryDomains,
   getArkmeDomainGuidance,
@@ -45,11 +50,36 @@ const DEFERRED_PROMPT_SECTION_NAMES: ReadonlySet<string> = new Set([
   'tool:arkme-miniapp-authoring',
   'tool:arkme-extension-authoring',
 ])
+const ARKME_TOOL_PROMPT_SECTION_NAMES: ReadonlySet<string> = new Set([
+  'tool:arkme',
+  'tool:arkme-conversational-confirmation',
+  'tool:arkme-openapi-mcp-compact',
+  'tool:arkme-miniapp-authoring',
+  'tool:arkme-extension-authoring',
+  MODEL_HUB_CAPABILITIES_SECTION,
+])
+const ARKME_NON_ARKME_SUBAGENT_PRUNED_SECTIONS: ReadonlySet<string> = new Set([
+  ...ARKME_TOOL_PROMPT_SECTION_NAMES,
+  ARKO_IDENTITY_SECTION,
+  ARKO_MEMORY_SECTION,
+])
 const GROUP_GOVERNANCE_WRITE_TOOLS: ReadonlySet<string> = new Set([
   'mcp__arkme__withdraw_group_messages',
   'mcp__arkme__remove_group_members',
   'mcp__arkme__set_group_join_restrictions',
 ])
+
+/**
+ * Public DSH subagent scope detector using only durable SessionHeader fields
+ * (`origin === 'subagent'` or `delegationDepth > 0`).
+ */
+export function isArkmeSubagentScope(scope: unknown): boolean {
+  if (scope === undefined || scope === null || typeof scope !== 'object') return false
+  const header = (scope as { session?: { header?: { origin?: unknown; delegationDepth?: unknown } } }).session?.header
+  if (header === undefined || header === null || typeof header !== 'object') return false
+  return header.origin === 'subagent'
+    || (typeof header.delegationDepth === 'number' && Number.isFinite(header.delegationDepth) && header.delegationDepth > 0)
+}
 
 export interface ArkmeToolSurfaceOptions {
   readonly ctx: Context
@@ -125,9 +155,9 @@ function scoreEntryMatch(
   }
   if (matchedTokens === 0) return 0
   if (matchedTokens === tokens.length) score += 40
-  // Prefer builtin Arkme tools over redundant MCP wrappers unless MCP is batch-preferred or unique.
+  // Rank builtin Arkme tools above partially overlapping MCP tools while keeping all MCP capabilities discoverable.
   if (entry.source === 'builtin') score += 5
-  else if (entry.overlap?.preference === 'prefer_builtin') score -= 12
+  else if (entry.overlap?.preference === 'partial_overlap') score -= 4
   return score
 }
 
@@ -179,10 +209,11 @@ export class ArkmeToolSurface {
   }
 
   /** Whether a registered tool name is hidden from the compact wire surface and invoked via `arkme_tool_invoke`. */
-  isDeferredToolName(name: string): boolean {
+  isDeferredToolName(name: string, scope?: Agent): boolean {
     if (this.mode !== 'compact') return false
     if (!isArkmeManagedToolName(name)) return false
     if (ARKME_TOOL_SURFACE_META_TOOLS.has(name)) return false
+    if (isArkmeSubagentScope(scope)) return true
     if (ARKME_COMPACT_DIRECT_TOOLS.has(name)) return false
     return true
   }
@@ -229,32 +260,80 @@ export class ArkmeToolSurface {
       })
       disposers.push(() => { disposeErrorPassthrough() })
 
-      // Official DSH prompt/tool-schema assembly waterfall: compact model-facing tools[] and deferred
-      // long authoring sections while preserving native ToolRuntime scoping and KV Cache stability.
+      // Official DSH prompt/tool-schema assembly waterfall: compact model-facing tools[], prune unused
+      // Arkme sections in non-Arkme/scoped subagents, and keep native ToolRuntime scoping & KV Cache intact.
       const disposeAssemble = this.ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
         const assembled = await next()
         const scope = context.scope as Agent | undefined
-        // If a scoped agent (e.g. persisted subagent toolFilter) restricted away arkme_tool_invoke,
-        // keep its exact allowlisted tools visible on the wire instead of hiding them.
-        if (this.ctx.tools.get(ARKME_TOOL_INVOKE_NAME, scope) === undefined) {
-          return assembled
+        const subagent = isArkmeSubagentScope(scope)
+        const scopedSchemas = this.ctx.tools.schemas(scope)
+        const scopedToolNames = new Set(scopedSchemas.map(schema => schema.name))
+        const hasAnyArkmeTool = scopedSchemas.some(schema => isArkmeManagedToolName(schema.name))
+
+        // Branch A: Scope has ZERO Arkme tools (e.g. non-Arkme delegated coding/research subagent).
+        // Prune Arkme tool/confirmation/model-hub prompt sections (plus identity/memory on subagents).
+        if (!hasAnyArkmeTool) {
+          const prunedSet = subagent ? ARKME_NON_ARKME_SUBAGENT_PRUNED_SECTIONS : ARKME_TOOL_PROMPT_SECTION_NAMES
+          const prunedSections = assembled.sections.filter(section => !prunedSet.has(section.name))
+          return prunedSections.length === assembled.sections.length
+            ? assembled
+            : { ...assembled, sections: prunedSections }
         }
 
-        const compactTools = assembled.tools.filter(tool => !this.isDeferredToolName(tool.name))
+        // Branch B: Compact discovery requires BOTH arkme_tools_search AND arkme_tool_invoke in scope.
+        // If either meta-tool is restricted away (e.g. explicit allowlisted subagent), keep every
+        // allowlisted Arkme tool visible on the wire, rewrite tool:arkme to direct-only allowlist guidance
+        // (never mentioning unavailable meta-tools), and prune unrelated long authoring sections.
+        const canUseCompactDiscovery = scopedToolNames.has(ARKME_TOOL_SEARCH_NAME)
+          && scopedToolNames.has(ARKME_TOOL_INVOKE_NAME)
+        if (!canUseCompactDiscovery) {
+          const scopedArkmeToolNames = scopedSchemas
+            .filter(schema => isArkmeManagedToolName(schema.name))
+            .map(schema => schema.name)
+            .sort()
+          const hasMiniapp = scopedArkmeToolNames.some(name => name.startsWith('arkme_miniapp_'))
+          const hasExtension = scopedArkmeToolNames.some(name => name.startsWith('arkme_extension_'))
+          const hasModelHub = scopedArkmeToolNames.some(name => classifyArkmeToolDomain(name) === 'model_hub')
+          const allowlistedPrompt = buildCompactAllowlistedToolPrompt(scopedArkmeToolNames)
+          const filteredSections = assembled.sections
+            .filter(section => {
+              if (section.name === 'tool:arkme-openapi-mcp-compact') return false
+              if (section.name === 'tool:arkme-miniapp-authoring' && !hasMiniapp) return false
+              if (section.name === 'tool:arkme-extension-authoring' && !hasExtension) return false
+              if (section.name === MODEL_HUB_CAPABILITIES_SECTION && !hasModelHub) return false
+              return true
+            })
+            .map(section => (section.name === 'tool:arkme' ? { ...section, text: allowlistedPrompt } : section))
+          return { ...assembled, sections: filteredSections }
+        }
+
+        // Branch C: Compact projection (top-level keeps ~20 core direct + 2 meta; delegated subagents keep
+        // only the 2 meta-tools on the wire and discover/invoke any authorized Arkme tool on demand).
+        const compactTools = assembled.tools.filter(tool => !this.isDeferredToolName(tool.name, scope))
         const ptcRuntime = this.ctx.get('ptcRuntime') as {
           language?: string
           programFormat?: 'function-body' | 'repl'
         } | undefined
         const compactSections = assembled.sections
-          .filter(section => !DEFERRED_PROMPT_SECTION_NAMES.has(section.name))
+          .filter(section => {
+            if (DEFERRED_PROMPT_SECTION_NAMES.has(section.name)) return false
+            if (subagent && section.name === MODEL_HUB_CAPABILITIES_SECTION) return false
+            return true
+          })
           .map(section => {
+            if (subagent && section.name === 'tool:arkme') {
+              return { ...section, text: buildCompactSubagentToolPrompt() }
+            }
             if (section.name !== 'tools:sdk') {
               return section
             }
+            // Preserve DSH's native-presentation empty tools:sdk semantics (never inject PTC SDK into native scopes).
+            if (section.text.trim() === '') {
+              return section
+            }
             // Build compact SDK schemas purely via public ToolRuntime methods (`schemas` + `get`), never touching private fields.
-            const compactSdk = this.ctx.tools
-              .schemas(scope)
-              .filter(schema => schema.name !== 'run_code' && !this.isDeferredToolName(schema.name))
+            const compactSdk = scopedSchemas
+              .filter(schema => schema.name !== 'run_code' && !this.isDeferredToolName(schema.name, scope))
               .flatMap(schema => {
                 const def = this.ctx.tools.get(schema.name, scope)
                 return def === undefined ? [] : [{ ...schema, output: structuredClone(def.output.schema) }]
@@ -303,7 +382,7 @@ export class ArkmeToolSurface {
   private buildScopedCatalog(agent: Agent | undefined): CatalogEntry[] {
     const visibleSchemas = this.ctx.tools.schemas(agent)
     const visibleNames = new Set(visibleSchemas.map(schema => schema.name))
-    const canInvokeDeferred = visibleNames.has(ARKME_TOOL_INVOKE_NAME)
+    const canInvokeDeferred = visibleNames.has(ARKME_TOOL_INVOKE_NAME) && visibleNames.has(ARKME_TOOL_SEARCH_NAME)
 
     const entries: CatalogEntry[] = []
     for (const schema of visibleSchemas) {
@@ -317,7 +396,7 @@ export class ArkmeToolSurface {
       const overlap = rawOverlap !== undefined && (rawOverlap.builtinTool === undefined || visibleNames.has(rawOverlap.builtinTool))
         ? rawOverlap
         : undefined
-      const availability: 'direct' | 'invoke' = canInvokeDeferred && this.isDeferredToolName(schema.name)
+      const availability: 'direct' | 'invoke' = canInvokeDeferred && this.isDeferredToolName(schema.name, agent)
         ? 'invoke'
         : 'direct'
       entries.push({ schema, source, domain, secondaryDomains, availability, overlap })
@@ -415,7 +494,6 @@ export class ArkmeToolSurface {
         if (exactNameSet.size > 0) {
           candidates = candidates.filter(entry => exactNameSet.has(entry.schema.name))
         }
-
         const rawQueryLower = rawQuery.toLowerCase()
         const scored = candidates
           .map(entry => ({
@@ -526,7 +604,8 @@ export class ArkmeToolSurface {
         'Execute one deferred Arkme builtin (arkme_*) or managed OpenAPI MCP (mcp__arkme__*) tool discovered via '
         + `${ARKME_TOOL_SEARCH_NAME}. Dispatches directly through DSH ToolRuntime with identical agent scope, `
         + 'pre/post policies, conversational confirmation, group-governance confirmation, and OpenAPI MCP account '
-        + 'execution fence. Direct core tools must be called directly by name.',
+        + `execution fence. Always follow the callVia field returned by ${ARKME_TOOL_SEARCH_NAME}: call tools marked `
+        + `callVia="direct" directly by name, and call tools marked callVia="${ARKME_TOOL_INVOKE_NAME}" via this tool.`,
       parameters: {
         type: 'object',
         properties: {
@@ -553,7 +632,11 @@ export class ArkmeToolSurface {
         const toolName = typeof (rawInput as { tool_name?: unknown }).tool_name === 'string'
           ? (rawInput as { tool_name: string }).tool_name.trim()
           : ''
-        if (!this.isDeferredToolName(toolName) || GROUP_GOVERNANCE_WRITE_TOOLS.has(toolName)) {
+        if (
+          !isArkmeManagedToolName(toolName)
+          || ARKME_TOOL_SURFACE_META_TOOLS.has(toolName)
+          || GROUP_GOVERNANCE_WRITE_TOOLS.has(toolName)
+        ) {
           return false
         }
         const targetDef = this.ctx.tools.get(toolName)
@@ -576,10 +659,11 @@ export class ArkmeToolSurface {
           return false
         }
       },
-      projectContent: (exec) => {
+      projectContent: (exec, result) => {
         const blocks = projectedContents.get(exec)
         if (blocks === undefined) return undefined
         projectedContents.delete(exec)
+        if (result.isError) return undefined
         return blocks
       },
       execute: async (rawInput: unknown, exec: ToolRunContext): Promise<unknown> => {
@@ -596,11 +680,10 @@ export class ArkmeToolSurface {
         if (!isArkmeManagedToolName(toolName)) {
           throw new Error(`"${toolName}" is not an Arkme tool — call host tools directly`)
         }
-        if (!this.isDeferredToolName(toolName)) {
+        const agent = exec.agent as Agent | undefined
+        if (!this.isDeferredToolName(toolName, agent)) {
           throw new Error(`tool "${toolName}" is already registered directly — call "${toolName}" directly instead of ${ARKME_TOOL_INVOKE_NAME}`)
         }
-
-        const agent = exec.agent as Agent | undefined
         if (
           toolName.startsWith(MANAGED_MCP_PREFIX)
           && this.ctx.tools.get(toolName, agent) === undefined
@@ -634,7 +717,18 @@ export class ArkmeToolSurface {
           return null
         }
 
+        const innerHasImageContent = inner.content.some(block => block.type === 'image')
         for (const extraContext of inner.additionalContexts ?? []) {
+          // For direct Native tool invocations (`exec.parent === undefined`), `projectedContents` already
+          // delivers `inner.content` (including image blocks) in the tool result; skip redundant image-bearing
+          // deferred contexts emitted for nested PTC callers, while preserving non-image contexts and PTC images!
+          if (
+            exec.parent === undefined
+            && innerHasImageContent
+            && extraContext.content.some(block => block.type === 'image')
+          ) {
+            continue
+          }
           exec.deferContext(extraContext)
         }
         if (inner.concludesTurn) {
