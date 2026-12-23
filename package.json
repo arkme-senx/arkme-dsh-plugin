@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.132",
+  "version": "3.0.133",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.132 更新",
-      "summary": "release: 修复跨端修改头像后消息头像延迟同步、支持大文件暂存与 Markdown 写入并优化团队动态展示",
-      "publishedAt": "2026-12-23T03:32:03.556Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.132"
+      "title": "Arkme 插件 3.0.133 更新",
+      "summary": "release: 修复团队消息通道列表灰头像并升级多级持久化头像缓存",
+      "publishedAt": "2026-12-23T04:48:27.323Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.133"
     },
     "localHistory": {
       "version": 1
