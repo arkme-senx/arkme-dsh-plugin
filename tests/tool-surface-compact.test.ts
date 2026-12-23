@@ -108,10 +108,17 @@ function makeFakeMcpTools(count: number): ToolDefinition[] {
     }),
     defineTool({
       name: 'mcp__arkme__get_current_user_profile',
-      description: 'Read current signed-in user profile via OpenAPI MCP (1:1 equivalent to arkme_user_profile).',
+      description: 'Read current signed-in user profile with cross-capability OpenAPI user_ref.',
       parameters: {},
       output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
       execute: async () => 'profile-mcp',
+    }),
+    defineTool({
+      name: 'mcp__arkme__list_chat_conversations',
+      description: 'List OpenAPI MCP conversations with scopes, participant_user_ref filter, and chat_session_uid coordinates.',
+      parameters: {},
+      output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
+      execute: async () => '{"items":[]}',
     }),
     defineTool({
       name: 'mcp__arkme__query_recordings',
@@ -468,7 +475,7 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
         tools: Array<{ name: string; overlap?: { preference: string; builtinTool?: string } }>
       }
       expect(searchJson.tools.find(t => t.name === 'mcp__arkme__get_current_user_profile')?.overlap)
-        .toMatchObject({ preference: 'prefer_builtin', builtinTool: 'arkme_user_profile' })
+        .toMatchObject({ preference: 'partial_overlap', builtinTool: 'arkme_user_profile' })
       expect(searchJson.tools.find(t => t.name === 'mcp__arkme__create_records')?.overlap)
         .toMatchObject({ preference: 'prefer_mcp_batch', builtinTool: 'arkme_record_create' })
       expect(searchJson.tools.find(t => t.name === 'mcp__arkme__remove_group_members')?.overlap)
@@ -962,68 +969,43 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
     expect(patchYml).toMatch(/^\s*toolSurfaceMode:\s*compact\s*$/mu)
   })
 
-  it('PR-B2: deduplicates ONLY strictly 1:1 prefer_builtin MCP tools when builtin is in matched candidates, and preserves unique/batch/filtered MCP tools', async () => {
-    const compact = await mountFullSurface('compact', { mcpToolCount: 15 })
+  it('PR-B2: ranks builtin tools above overlapping MCP tools with explicit overlap guidance while keeping ALL OpenAPI MCP capabilities discoverable by default', async () => {
+    const compact = await mountFullSurface('compact', { mcpToolCount: 16 })
     try {
-      // 1. Strict 1:1 equivalent (mcp__arkme__get_current_user_profile vs arkme_user_profile):
-      // Both match domain="account", query="profile" -> MCP redundant tool omitted by default!
-      const defaultRes = await compact.ctx.tools.execute({
-        callId: CallId('dedup-default'),
+      // 1. Overlapping MCP tools with distinct OpenAPI coordinates (user_ref, chat_session_uid) stay discoverable
+      // by default, ranked BELOW their builtin counterpart and annotated with explicit overlap guidance!
+      const profileRes = await compact.ctx.tools.execute({
+        callId: CallId('overlap-profile'),
         name: ARKME_TOOL_SEARCH_NAME,
         arguments: { domain: 'account', query: 'profile', limit: 30 },
         signal: new AbortController().signal,
       })
-      const defaultJson = JSON.parse(String(defaultRes.value)) as {
-        omittedRedundantMcpCount?: number
-        tools: Array<{ name: string }>
+      const profileJson = JSON.parse(String(profileRes.value)) as {
+        tools: Array<{ name: string; overlap?: { preference: string; builtinTool?: string; note: string } }>
       }
-      expect(defaultJson.omittedRedundantMcpCount).toBe(1)
-      expect(defaultJson.tools.some(t => t.name === 'arkme_user_profile')).toBe(true)
-      expect(defaultJson.tools.some(t => t.name === 'mcp__arkme__get_current_user_profile')).toBe(false)
+      const builtinIdx = profileJson.tools.findIndex(t => t.name === 'arkme_user_profile')
+      const mcpIdx = profileJson.tools.findIndex(t => t.name === 'mcp__arkme__get_current_user_profile')
+      expect(builtinIdx).toBeGreaterThanOrEqual(0)
+      expect(mcpIdx).toBeGreaterThan(builtinIdx)
+      expect(profileJson.tools[mcpIdx]?.overlap).toMatchObject({
+        preference: 'partial_overlap',
+        builtinTool: 'arkme_user_profile',
+      })
 
-      // R1-001 candidate-set guard:
-      // (a) searching by exact unprefixed MCP tool name preserves the MCP tool;
-      const exactQueryRes = await compact.ctx.tools.execute({
-        callId: CallId('dedup-exact-query'),
+      // Conversation domain: list_chat_conversations (with scopes/participant_user_ref/chat_session_uid) stays discoverable!
+      const convRes = await compact.ctx.tools.execute({
+        callId: CallId('overlap-conv'),
         name: ARKME_TOOL_SEARCH_NAME,
-        arguments: { query: 'get_current_user_profile', limit: 30 },
+        arguments: { domain: 'conversation', query: 'conversations', limit: 50 },
         signal: new AbortController().signal,
       })
-      const exactQueryJson = JSON.parse(String(exactQueryRes.value)) as { omittedRedundantMcpCount?: number; tools: Array<{ name: string }> }
-      expect(exactQueryJson.tools.some(t => t.name === 'mcp__arkme__get_current_user_profile')).toBe(true)
-      expect(exactQueryJson.omittedRedundantMcpCount).toBeUndefined()
+      const convJson = JSON.parse(String(convRes.value)) as {
+        tools: Array<{ name: string; overlap?: { preference: string; builtinTool?: string } }>
+      }
+      const listConvTool = convJson.tools.find(t => t.name === 'mcp__arkme__list_chat_conversations')
+      expect(listConvTool?.overlap).toMatchObject({ preference: 'partial_overlap', builtinTool: 'arkme_sources_list' })
 
-      // (b) searching a keyword that matches ONLY the MCP tool (where its builtin replacement is NOT in matched results)
-      // MUST retain the MCP tool instead of dropping both!
-      const narrowRes = await compact.ctx.tools.execute({
-        callId: CallId('dedup-candidate-guard'),
-        name: ARKME_TOOL_SEARCH_NAME,
-        arguments: { query: 'equivalent', limit: 30 },
-        signal: new AbortController().signal,
-      })
-      const narrowJson = JSON.parse(String(narrowRes.value)) as { omittedRedundantMcpCount?: number; tools: Array<{ name: string }> }
-      expect(narrowJson.tools.some(t => t.name === 'arkme_user_profile')).toBe(false)
-      expect(narrowJson.tools.some(t => t.name === 'mcp__arkme__get_current_user_profile')).toBe(true)
-      expect(narrowJson.omittedRedundantMcpCount).toBeUndefined()
-
-      // Explicit include_redundant=true and source="mcp" both expose the redundant MCP tool with overlap metadata.
-      const withRedundant = await compact.ctx.tools.execute({
-        callId: CallId('dedup-include'),
-        name: ARKME_TOOL_SEARCH_NAME,
-        arguments: { domain: 'account', query: 'profile', include_redundant: true, limit: 30 },
-        signal: new AbortController().signal,
-      })
-      expect((JSON.parse(String(withRedundant.value)) as { tools: Array<{ name: string }> }).tools.some(t => t.name === 'mcp__arkme__get_current_user_profile')).toBe(true)
-
-      const mcpOnly = await compact.ctx.tools.execute({
-        callId: CallId('dedup-mcp-only'),
-        name: ARKME_TOOL_SEARCH_NAME,
-        arguments: { source: 'mcp', query: 'profile', limit: 30 },
-        signal: new AbortController().signal,
-      })
-      expect((JSON.parse(String(mcpOnly.value)) as { tools: Array<{ name: string }> }).tools.some(t => t.name === 'mcp__arkme__get_current_user_profile')).toBe(true)
-
-      // 2. R1-002 / R1-003: Non-equivalent & batch/filtered MCP capabilities MUST remain discoverable by default!
+      // 2. R1-002 / R1-003 / R2-001: Recordings, Public World, Extensions, and Records MCP capabilities ALL stay discoverable!
       const recordingsSearch = await compact.ctx.tools.execute({
         callId: CallId('dedup-recordings'),
         name: ARKME_TOOL_SEARCH_NAME,
@@ -1072,7 +1054,7 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
       })
       expect((JSON.parse(String(groupSearch.value)) as { tools: Array<{ name: string }> }).tools.some(t => t.name === 'mcp__arkme__remove_group_members')).toBe(true)
 
-      // 3. If builtin arkme_user_profile is restricted away in a scope, mcp__arkme__get_current_user_profile appears by default!
+      // 3. If builtin arkme_user_profile is restricted away in a scope, overlap metadata drops automatically!
       const noBuiltinAgent = { id: SessionId('no-builtin-user-profile') } as unknown as Agent
       const noBuiltinScope = createScope(compact.ctx, noBuiltinAgent)
       try {
@@ -1088,8 +1070,10 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
           agent: noBuiltinAgent,
           signal: new AbortController().signal,
         })
-        const scopedJson = JSON.parse(String(scopedSearch.value)) as { tools: Array<{ name: string }> }
-        expect(scopedJson.tools.some(t => t.name === 'mcp__arkme__get_current_user_profile')).toBe(true)
+        const scopedJson = JSON.parse(String(scopedSearch.value)) as { tools: Array<{ name: string; overlap?: unknown }> }
+        const mcpOnlyEntry = scopedJson.tools.find(t => t.name === 'mcp__arkme__get_current_user_profile')
+        expect(mcpOnlyEntry).toBeDefined()
+        expect(mcpOnlyEntry?.overlap).toBeUndefined()
       } finally {
         await noBuiltinScope.dispose()
       }
@@ -1149,31 +1133,44 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
         const nativeAssembled = await ptc.ctx.systemPrompt.assemble({ scope: nativeAgent })
         const sdkSection = nativeAssembled.sections.find(s => s.name === 'tools:sdk')
         expect(sdkSection === undefined || sdkSection.text.trim() === '').toBe(true)
+
+        // R3-002 / R1-007: Real native ToolRuntime execution where inner tool SUCCEEDS (populating projectedContents!)
+        // and outer execution aborts right AFTER inner resolves -> projectContent MUST return undefined!
+        const cancelController = new AbortController()
+        let innerSucceeded = false
+        ptc.ctx.tools.register(defineTool({
+          name: 'arkme_test_cancel_after_inner',
+          description: 'Deferred test tool that returns normally so inner succeeds before outer cancel fires.',
+          parameters: {},
+          output: { schema: { type: 'string' }, render: () => [{ type: 'text', text: 'INNER_SUCCESS_SHOULD_NOT_LEAK' }] },
+          execute: async () => 'ok-inner',
+        }))
+        const disposeOuterCancel = ptc.ctx.on('tools/execute', async (execution, next) => {
+          const res = await next()
+          if (execution.name === 'arkme_test_cancel_after_inner' && !res.isError) {
+            innerSucceeded = true
+            // Abort outer signal AFTER inner succeeded and BEFORE outer ToolRuntime finalizes arkme_tool_invoke!
+            cancelController.abort()
+          }
+          return res
+        })
+        try {
+          const cancelledRes = await ptc.ctx.tools.execute({
+            callId: CallId('r3-002-real-cancel'),
+            name: ARKME_TOOL_INVOKE_NAME,
+            arguments: { tool_name: 'arkme_test_cancel_after_inner', arguments: {} },
+            agent: nativeAgent,
+            signal: cancelController.signal,
+          })
+          expect(innerSucceeded).toBe(true)
+          expect(cancelledRes.isError).toBe(true)
+          expect(JSON.stringify(cancelledRes.content)).not.toContain('INNER_SUCCESS_SHOULD_NOT_LEAK')
+        } finally {
+          disposeOuterCancel()
+        }
       } finally {
         await nativeScope.dispose()
       }
-
-      // R3-002 / R1-007: Real ToolRuntime execution where inner tool succeeds (populating projectedContents!)
-      // and outer execution is aborted immediately after inner resolves -> projectContent MUST return undefined!
-      const cancelController = new AbortController()
-      ptc.ctx.tools.register(defineTool({
-        name: 'arkme_test_cancel_after_inner',
-        description: 'Deferred test tool that aborts outer signal right before returning.',
-        parameters: {},
-        output: { schema: { type: 'string' }, render: () => [{ type: 'text', text: 'INNER_SUCCESS_SHOULD_NOT_LEAK' }] },
-        execute: async () => {
-          cancelController.abort()
-          return 'ok-inner'
-        },
-      }))
-      const cancelledRes = await ptc.ctx.tools.execute({
-        callId: CallId('r3-002-real-cancel'),
-        name: ARKME_TOOL_INVOKE_NAME,
-        arguments: { tool_name: 'arkme_test_cancel_after_inner', arguments: {} },
-        signal: cancelController.signal,
-      })
-      expect(cancelledRes.isError).toBe(true)
-      expect(JSON.stringify(cancelledRes.content)).not.toContain('INNER_SUCCESS_SHOULD_NOT_LEAK')
     } finally {
       await ptc.dispose()
     }

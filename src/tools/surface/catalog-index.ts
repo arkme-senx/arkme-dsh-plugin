@@ -306,16 +306,15 @@ const DOMAIN_BY_ID: ReadonlyMap<ArkmeToolDomainId, ArkmeDomainMetadata> = new Ma
 export interface ArkmeMcpOverlapInfo {
   readonly builtinTool?: string
   /**
-   * - `prefer_builtin`: strictly 1:1 semantically equivalent to `builtinTool` (same input scope,
-   *   output facts, and side-effect lifecycle); omitted from default `arkme_tools_search` ONLY when
-   *   `builtinTool` is ALSO present in the current matched search candidates.
-   * - `prefer_mcp_batch`: MCP supports multi-target batch operations while `builtinTool` handles single-item calls;
-   *   always remains discoverable by default.
-   * - `partial_overlap`: MCP offers distinct filters, coordinates, or read scope not covered by `builtinTool`;
-   *   always remains discoverable by default with an advisory note.
+   * All OpenAPI MCP tools stay discoverable by default in `arkme_tools_search` (since Host opaque refs
+   * and OpenAPI MCP coordinates such as `user_ref`/`chat_session_uid`/`roster_state` are distinct
+   * contract universes and MCP tools already consume zero wire tokens when deferred).
+   * - `prefer_mcp_batch`: MCP supports multi-target batch operations while `builtinTool` handles single-item calls.
+   * - `partial_overlap`: MCP offers distinct filters, coordinates (`user_ref`/`chat_session_uid`), or lifecycle semantics
+   *   alongside a related builtin tool; ranked below the builtin tool with an explicit advisory note.
    * - `mcp_only`: no builtin overlap.
    */
-  readonly preference: 'prefer_builtin' | 'prefer_mcp_batch' | 'partial_overlap' | 'mcp_only'
+  readonly preference: 'prefer_mcp_batch' | 'partial_overlap' | 'mcp_only'
   readonly note: string
 }
 
@@ -336,11 +335,11 @@ const MCP_OVERLAP_TABLE: Readonly<Record<string, ArkmeMcpOverlapInfo>> = {
     preference: 'prefer_mcp_batch',
     note: 'Use for explicit multi-target batch join restriction updates; for a single user use builtin arkme_group_join_restriction_set.',
   },
-  // Account & profile (strict 1:1 equivalence)
+  // Account & profile
   mcp__arkme__get_current_user_profile: {
     builtinTool: 'arkme_user_profile',
-    preference: 'prefer_builtin',
-    note: 'Direct core tool arkme_user_profile returns the same signed-in user profile.',
+    preference: 'partial_overlap',
+    note: 'Returns cross-capability OpenAPI user_ref for MCP workflows; for normal profile reads prefer builtin arkme_user_profile.',
   },
   // Records (partial/batch overlaps remain discoverable by default)
   mcp__arkme__create_records: {
@@ -376,8 +375,8 @@ const MCP_OVERLAP_TABLE: Readonly<Record<string, ArkmeMcpOverlapInfo>> = {
   },
   mcp__arkme__list_chat_conversations: {
     builtinTool: 'arkme_sources_list',
-    preference: 'prefer_builtin',
-    note: 'Direct core tool arkme_sources_list lists conversations with account-bound source_ref.',
+    preference: 'partial_overlap',
+    note: 'Supports MCP scopes, participant_user_ref filters, and chat_session_uid coordinates; for Host source_ref listing prefer arkme_sources_list.',
   },
   mcp__arkme__query_chat_conversations: {
     builtinTool: 'arkme_sources_list',
@@ -406,8 +405,8 @@ const MCP_OVERLAP_TABLE: Readonly<Record<string, ArkmeMcpOverlapInfo>> = {
   },
   mcp__arkme__list_chat_members: {
     builtinTool: 'arkme_source_members',
-    preference: 'prefer_builtin',
-    note: 'Builtin arkme_source_members returns active group members with account-bound member_ref.',
+    preference: 'partial_overlap',
+    note: 'Returns reusable OpenAPI user_ref and server pagination for MCP workflows; for Host member_ref prefer builtin arkme_source_members.',
   },
   mcp__arkme__batch_get_group_members: {
     builtinTool: 'arkme_source_members',
@@ -416,8 +415,8 @@ const MCP_OVERLAP_TABLE: Readonly<Record<string, ArkmeMcpOverlapInfo>> = {
   },
   mcp__arkme__list_group_join_restrictions: {
     builtinTool: 'arkme_group_join_restrictions',
-    preference: 'prefer_builtin',
-    note: 'Builtin arkme_group_join_restrictions reads the same group join restrictions.',
+    preference: 'partial_overlap',
+    note: 'Returns public OpenAPI user_ref coordinates for MCP governance workflows; for Host member_ref prefer builtin arkme_group_join_restrictions.',
   },
   mcp__arkme__create_private_chats: {
     builtinTool: 'arkme_contact_private_chat_open',
@@ -495,8 +494,8 @@ const MCP_OVERLAP_TABLE: Readonly<Record<string, ArkmeMcpOverlapInfo>> = {
   },
   mcp__arkme__list_wechat_group_members: {
     builtinTool: 'arkme_wechat_group_members',
-    preference: 'prefer_builtin',
-    note: 'Builtin arkme_wechat_group_members reads the same imported WeChat group members.',
+    preference: 'partial_overlap',
+    note: 'Returns snapshot roster_state via OpenAPI MCP; for Host imported WeChat browsing (incl. historical speakers) prefer builtin arkme_wechat_group_members.',
   },
   // Public World (search_public_world, publish_world_records, query_world_replies, get_world_interaction_summary are distinct MCP capabilities!)
   mcp__arkme__query_world_records: {
@@ -543,18 +542,18 @@ const MCP_OVERLAP_TABLE: Readonly<Record<string, ArkmeMcpOverlapInfo>> = {
   },
   mcp__arkme__get_extension_publish_status: {
     builtinTool: 'arkme_extension_publish_status',
-    preference: 'prefer_builtin',
-    note: 'Builtin arkme_extension_publish_status checks the same extension publish status.',
+    preference: 'partial_overlap',
+    note: 'Queries MCP publish session status directly; for Host-managed extension publishing prefer builtin arkme_extension_publish_status.',
   },
   mcp__arkme__resume_extension_publish_session: {
     builtinTool: 'arkme_extension_publish_resume',
-    preference: 'prefer_builtin',
-    note: 'Builtin arkme_extension_publish_resume resumes the same extension publish session.',
+    preference: 'partial_overlap',
+    note: 'Resumes MCP publish session directly without Host confirmation flow; for interactive Desktop publishing prefer builtin arkme_extension_publish_resume.',
   },
   mcp__arkme__get_miniapp_detail: {
     builtinTool: 'arkme_miniapp_detail',
-    preference: 'prefer_builtin',
-    note: 'Builtin arkme_miniapp_detail returns the same MiniApp detail.',
+    preference: 'partial_overlap',
+    note: 'Returns OpenAPI author_user_ref and found status; for Host MiniApp workflows prefer builtin arkme_miniapp_detail.',
   },
 }
 

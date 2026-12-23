@@ -155,9 +155,9 @@ function scoreEntryMatch(
   }
   if (matchedTokens === 0) return 0
   if (matchedTokens === tokens.length) score += 40
-  // Prefer builtin Arkme tools over redundant MCP wrappers unless MCP is batch-preferred or unique.
+  // Rank builtin Arkme tools above partially overlapping MCP tools while keeping all MCP capabilities discoverable.
   if (entry.source === 'builtin') score += 5
-  else if (entry.overlap?.preference === 'prefer_builtin') score -= 12
+  else if (entry.overlap?.preference === 'partial_overlap') score -= 4
   return score
 }
 
@@ -430,10 +430,6 @@ export class ArkmeToolSurface {
           enum: ['all', 'builtin', 'mcp'],
           description: 'Filter by tool source (default "all").',
         },
-        include_redundant: {
-          type: 'boolean',
-          description: 'Include MCP tools that are redundant with an already-visible builtin arkme_* tool (default false for source="all"; automatically true when source="mcp" or names is provided).',
-        },
         include_schema: {
           type: 'boolean',
           description: 'Include full JSON parameters schema for matched tools (default true when names is provided, else false).',
@@ -486,9 +482,6 @@ export class ArkmeToolSurface {
           Math.min(MAX_GUIDANCE_LIMIT, Math.trunc(rawArgs.guidance_limit ?? DEFAULT_GUIDANCE_LIMIT)),
         )
         const includeSchema = rawArgs.include_schema ?? (exactNameSet.size > 0)
-        const includeRedundant = rawArgs.include_redundant === true
-          || sourceFilter === 'mcp'
-          || exactNameSet.size > 0
 
         const scopedEntries = this.buildScopedCatalog(exec.agent as Agent | undefined)
         let candidates = scopedEntries
@@ -502,48 +495,15 @@ export class ArkmeToolSurface {
           candidates = candidates.filter(entry => exactNameSet.has(entry.schema.name))
         }
         const rawQueryLower = rawQuery.toLowerCase()
-        const allScored = candidates
+        const scored = candidates
           .map(entry => ({
             entry,
             score: exactNameSet.size > 0 ? 1000 : scoreEntryMatch(entry, queryTokens, rawQueryLower),
           }))
           .filter(item => item.score > 0)
-
-        let omittedRedundantMcpCount = 0
-        let scored = allScored
-        if (!includeRedundant) {
-          // Only omit a strictly 1:1 `prefer_builtin` MCP tool when its exact builtin replacement
-          // is ALSO present in the current matched result set (never drop both MCP and builtin!).
-          const matchedBuiltinNames = new Set(
-            allScored
-              .filter(item => item.entry.source === 'builtin')
-              .map(item => item.entry.schema.name),
-          )
-          const deduplicated: typeof allScored = []
-          for (const item of allScored) {
-            const { entry } = item
-            const exactQueryHit = rawQueryLower !== '' && (
-              entry.schema.name.toLowerCase() === rawQueryLower
-              || (entry.source === 'mcp' && entry.schema.name.slice(MANAGED_MCP_PREFIX.length).toLowerCase() === rawQueryLower)
-            )
-            if (
-              !exactQueryHit
-              && entry.source === 'mcp'
-              && entry.overlap?.preference === 'prefer_builtin'
-              && entry.overlap.builtinTool !== undefined
-              && matchedBuiltinNames.has(entry.overlap.builtinTool)
-            ) {
-              omittedRedundantMcpCount += 1
-              continue
-            }
-            deduplicated.push(item)
-          }
-          scored = deduplicated
-        }
-
-        scored = scored.sort((a, b) => (b.score !== a.score
-          ? b.score - a.score
-          : a.entry.schema.name.localeCompare(b.entry.schema.name)))
+          .sort((a, b) => (b.score !== a.score
+            ? b.score - a.score
+            : a.entry.schema.name.localeCompare(b.entry.schema.name)))
 
         const pageItems = scored.slice(offset, offset + limit)
         const hasMore = offset + pageItems.length < scored.length
@@ -601,7 +561,6 @@ export class ArkmeToolSurface {
           matchedCount: scored.length,
           offset,
           returnedCount: pageItems.length,
-          ...(omittedRedundantMcpCount > 0 ? { omittedRedundantMcpCount } : {}),
           ...(hasMore ? { hasMore: true, nextOffset: offset + pageItems.length } : {}),
           ...(domainFilter === undefined && rawQuery === '' && exactNameSet.size === 0
             ? { domains: ARKME_TOOL_DOMAINS.map(d => ({ id: d.id, summary: d.summary })) }
