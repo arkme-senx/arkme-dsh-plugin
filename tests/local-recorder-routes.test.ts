@@ -55,4 +55,36 @@ describe('local recorder HTTP boundary', () => {
     expect(response.status).toBe(200); expect(await response.json()).toEqual({ ok: true, value: { supported: true, devices: [] } })
     expect(snapshot).toHaveBeenCalledTimes(1)
   })
+
+  it('merges charging case snapshots and routes case refresh, upgrade, and diagnostics through the same local-origin boundary', async () => {
+    const recOwner = {
+      snapshot: vi.fn(async () => ({ supported: true, devices: [] })),
+      discover: vi.fn(async () => ({ supported: true, devices: [] })),
+    } as unknown as LocalRecorderOwner
+    const caseStub = { id: 'case_e83dc1e3f37c', shortId: 'F37C', name: '充电盒 F37C', connected: true }
+    const caseOwner = {
+      snapshot: vi.fn(async () => ({ supported: true, cases: [caseStub] })),
+      discover: vi.fn(async () => ({ supported: true, cases: [caseStub], discovered: 1 })),
+      refresh: vi.fn(async () => ({ supported: true, cases: [caseStub] })),
+      startUpgrade: vi.fn(async () => ({ supported: true, cases: [caseStub] })),
+      exportDiagnostics: vi.fn(async () => ({ caseId: 'case_e83dc1e3f37c', exportedAtIso: '2026-12-23T00:00:00Z' })),
+    } as unknown as import('../src/local-case/owner.js').LocalCaseOwner
+
+    const options = { expectedPort: 0, allowNonLoopback: true, localRecorder: recOwner, localCase: caseOwner }
+    const handler = createArkmeHostApi({} as never, options)
+    const port = await listen((req, res) => handler(req, res)); options.expectedPort = port
+    const base = `http://127.0.0.1:${port}`
+
+    const snapResp = await fetch(base, { method: 'POST', headers: { origin: base }, body: JSON.stringify({ operation: 'recorders.local.snapshot' }) })
+    expect(snapResp.status).toBe(200)
+    expect(await snapResp.json()).toEqual({ ok: true, value: { supported: true, devices: [], cases: [caseStub] } })
+
+    const upgResp = await fetch(base, { method: 'POST', headers: { origin: base }, body: JSON.stringify({ operation: 'recorders.local.case.upgrade', params: { caseId: 'case_e83dc1e3f37c' } }) })
+    expect(upgResp.status).toBe(200)
+    expect(caseOwner.startUpgrade).toHaveBeenCalledWith('case_e83dc1e3f37c')
+
+    const diagResp = await fetch(base, { method: 'POST', headers: { origin: base }, body: JSON.stringify({ operation: 'recorders.local.case.diagnostics', params: { caseId: 'case_e83dc1e3f37c' } }) })
+    expect(diagResp.status).toBe(200)
+    expect(await diagResp.json()).toEqual({ ok: true, value: { caseId: 'case_e83dc1e3f37c', exportedAtIso: '2026-12-23T00:00:00Z' } })
+  })
 })

@@ -1,6 +1,7 @@
 import { createGameAssetHandler } from './game-assets.js'
 import { resolveExtensionTrustedSigningKeys } from './extensions/trusted-signing-keys.js'
 import { LocalRecorderOwner } from './local-recorder/owner.js'
+import { LocalCaseOwner } from './local-case/owner.js'
 import { createLocalRecorderMediaHandler } from './local-recorder/routes.js'
 import { AccountModelConnector } from './account-model-connector.js'
 import { registerAccountModelAdapter,registerAccountModelDefault } from './account-model-adapter.js'
@@ -79,7 +80,10 @@ import {
 } from './plugin-update.js'
 import { ArkmeRealtimeEvents } from './realtime-events.js'
 import { ArkmePluginError, ArkmeService } from './arkme-service.js'
-import { runLegacyTeamCodexCleanup } from './legacy-team-codex-cleanup.js'
+import {
+  runLegacyTeamCodexCleanup,
+  shouldRunLegacyTeamCodexCleanupOnStartup,
+} from './legacy-team-codex-cleanup.js'
 import { ArkmeExtensionInstallStore } from './extensions/install-store.js'
 import { ArkmeDesktopExtensionQuarantine } from './extensions/desktop-quarantine.js'
 import { ArkmeExtensionInstallTasks, type ArkmeAgentRegistryLike } from './extensions/install-tasks.js'
@@ -145,6 +149,7 @@ export interface Config {
   intelligentBaseUrl: string
   memoryCoreBaseUrl?: string
   audioBaseUrl: string
+  deviceBaseUrl?: string
   openApiBaseUrl: string
   openApiMcpEnabled: boolean
   extensionPublishBaseUrl: string
@@ -211,6 +216,7 @@ export const Config: Schema<Config> = Schema.object({
   intelligentBaseUrl: Schema.string().default('https://jotmo-intelligent.senguo.me'),
   memoryCoreBaseUrl: Schema.string().default(''),
   audioBaseUrl: Schema.string().default('https://jotmo-audio.senguo.me'),
+  deviceBaseUrl: Schema.string().default(''),
   openApiBaseUrl: Schema.string().default(''),
   openApiMcpEnabled: Schema.boolean().default(true),
   docsBaseUrl: Schema.string().default(''),
@@ -392,7 +398,7 @@ export function apply(ctx: Context, config: Config): void {
     service,
     service.ownerReads,
   )
-  if (process.env.ARKME_DSH_ENGINE_ONLY !== '1' && !process.env.VITEST) {
+  if (process.env.ARKME_DSH_ENGINE_ONLY !== '1' && shouldRunLegacyTeamCodexCleanupOnStartup(process.env)) {
     try {
       runLegacyTeamCodexCleanup({ stateDirectory })
     } catch {
@@ -952,9 +958,11 @@ export function apply(ctx: Context, config: Config): void {
     ), new DshNativeTransport(apiCtx.get('typertGateway') as DshGatewayLike, connection, peer))
   })
   const localRecorder = new LocalRecorderOwner(join(stateDirectory, 'local-recorders'), service, undefined, undefined, `${config.environment}:${config.audioBaseUrl}`)
-  ctx.effect(() => service.accountScope.subscribe(() => localRecorder.cancelActive()), 'dsh-arkme: recorder account lifetime')
+  const localCase = new LocalCaseOwner(join(stateDirectory, 'local-cases'), service, undefined, undefined, `${config.environment}:${config.deviceBaseUrl ?? ''}`)
+  ctx.effect(() => service.accountScope.subscribe(() => { localRecorder.cancelActive(); localCase.cancelActive() }), 'dsh-arkme: recorder account lifetime')
   const handler = createArkmeHostApi(service, {
     localRecorder,
+    localCase,
     expectedPort: webPort,
     allowNonLoopback: config.allowNonLoopback,
     updateManager,
@@ -1137,6 +1145,7 @@ export function apply(ctx: Context, config: Config): void {
     await miniAppDesktopRuntime.close().catch(() => undefined)
     await service.activityLedger.persistPending()
     await localRecorder.dispose()
+    await localCase.close()
     service.dispose()
     ownedPooledFetch?.dispose()
     localDatabase.close()
@@ -1293,6 +1302,9 @@ export function resolveArkmeConfig(ctx: Context, config: Config): Config {
     dataBaseUrl: config.dataBaseUrl.trim() === ''
       ? config.environment === 'prod' ? 'https://data.jotmo.cc' : 'https://jotmo-data.senguo.me'
       : config.dataBaseUrl,
+    deviceBaseUrl: ((config.deviceBaseUrl ?? '').trim() === ''
+      ? config.environment === 'prod' ? 'https://device.jotmo.cc' : 'https://jotmo-device.senguo.me'
+      : config.deviceBaseUrl!.trim()).replace(/\/+$/, ''),
     openApiBaseUrl: (config.openApiBaseUrl.trim() === ''
       ? config.environment === 'prod' ? 'https://openapi.jotmo.cc' : 'https://jotmo-openapi.senguo.me'
       : config.openApiBaseUrl).replace(/\/+$/, ''),
@@ -1330,6 +1342,7 @@ function validateConfig(ctx: Context, config: Config): void {
       config.intelligentBaseUrl,
       ...(config.memoryCoreBaseUrl ? [config.memoryCoreBaseUrl] : []),
       config.audioBaseUrl,
+      ...(config.deviceBaseUrl ? [config.deviceBaseUrl] : []),
       config.openApiBaseUrl,
       ...(config.docsBaseUrl ? [config.docsBaseUrl] : []),
       ...(config.docsApiBaseUrl ? [config.docsApiBaseUrl] : []),
@@ -1372,6 +1385,7 @@ function validateConfig(ctx: Context, config: Config): void {
     ['intelligentBaseUrl', config.intelligentBaseUrl],
     ...(config.memoryCoreBaseUrl ? [['memoryCoreBaseUrl', config.memoryCoreBaseUrl] as const] : []),
     ['audioBaseUrl', config.audioBaseUrl],
+    ...(config.deviceBaseUrl ? [['deviceBaseUrl', config.deviceBaseUrl] as const] : []),
     ['openApiBaseUrl', config.openApiBaseUrl],
     ...(config.docsBaseUrl ? [['docsBaseUrl', config.docsBaseUrl] as const] : []),
     ...(config.docsApiBaseUrl ? [['docsApiBaseUrl', config.docsApiBaseUrl] as const] : []),
@@ -1382,7 +1396,7 @@ function validateConfig(ctx: Context, config: Config): void {
   ] as const) {
     const url = new URL(raw)
     if (url.protocol !== 'https:' || url.username !== '' || url.password !== '' || url.pathname !== '/'
-      || label === 'openApiBaseUrl' && (url.search !== '' || url.hash !== '')) {
+      || (label === 'openApiBaseUrl' || label === 'deviceBaseUrl') && (url.search !== '' || url.hash !== '')) {
       throw new Error(`dsh-arkme: ${label} must be an HTTPS origin without credentials or path`)
     }
   }
