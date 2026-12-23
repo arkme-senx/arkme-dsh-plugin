@@ -33,6 +33,14 @@ import { TEAM_AVATAR_CACHE_BATCH_SIZE, TEAM_AVATAR_MANIFEST_LIMIT, type TeamAvat
 import { validTeamOutboundRecipient } from '../team-outbound-contract.js'
 import type { TeamGroupContext, TeamGroupPending, TeamGroupJoinContext, TeamGroupCommandResult, TeamPublicCard } from '../team-group-contract.js'
 import { ArkmePluginError, ArkmeUpstreamResponseError, objectValue, stringValue, type ServiceRuntime } from './service.js'
+import { invalidatesMemberSnapshot } from '../member-directory.js'
+import {
+  ARKME_GROUP_MEMBER_PRESENCE_MAX_TARGETS,
+  ARKME_PRESENCE_BATCH_CHUNK_SIZE,
+  isArkmePresenceDisplayModeActive,
+  parseArkmeCounterpartPresence,
+} from '../presence.js'
+import type { ArkmeGroupMemberPresenceBatch } from '../types.js'
 import { quoteSourceContent, quoteCanonicalText, quoteMatchesCanonical, readMessageQuote } from '../message-quote.js'
 import { readTeamUnderlineSnapshot, underlineId, type MessageUnderlineChange } from '../message-annotations.js'
 import { arkmePeerMemberType } from '../peer-membership.js'
@@ -335,9 +343,13 @@ export class TeamAppService {
    * to a default team, and never leaks numeric team IDs back to the renderer).
    */
   async resolveMiniAppDeepLinkTeamHint(
-    hint: { teamId?: number; teamJotmoId?: string },
+    hint: { teamId?: number; teamJotmoId?: string; expectedEnvironment?: 'prod' | 'test' },
     signal?: AbortSignal,
   ): Promise<{ teamId: number; teamJotmoId?: string }> {
+    const runtimeEnv: 'prod' | 'test' = this.runtime.config.environment === 'prod' ? 'prod' : 'test'
+    if (hint.expectedEnvironment !== undefined && hint.expectedEnvironment !== runtimeEnv) {
+      throw new ArkmePluginError('miniapp-deeplink-env-mismatch', '该链接所属环境与当前登录账号不一致，请改用网页版打开。', false, 400)
+    }
     const wantId = typeof hint.teamId === 'number' && Number.isSafeInteger(hint.teamId) && hint.teamId > 0
       ? hint.teamId
       : undefined
@@ -350,24 +362,32 @@ export class TeamAppService {
     signal?.throwIfAborted()
     const session = await this.runtime.requireSession()
     const actor = session.userId
-    const data = obj(await this.runtime.authenticatedTeamPost('/api/v1/team/list-mine', {}, session, signal, true))
-    let matched: { teamId: number; teamJotmoId?: string } | undefined
-    for (const rawTeam of list(data.teams)) {
-      const id = recordOwnerId(rawTeam.team_id)
-      if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0) continue
-      const handleRaw = str(rawTeam.jotmo_id) || str(rawTeam.team_jotmo_id)
-      const handleLower = handleRaw.trim().toLowerCase()
-      const idMatches = wantId === undefined || id === wantId
-      const handleMatches = wantHandle === undefined || (handleLower !== '' && handleLower === wantHandle)
-      if (idMatches && handleMatches) {
-        matched = { teamId: id, ...(handleRaw.trim() === '' ? {} : { teamJotmoId: handleRaw.trim() }) }
-        break
+
+    const lookupMatch = async (): Promise<{ teamId: number; teamJotmoId?: string } | undefined> => {
+      const data = obj(await this.runtime.authenticatedTeamPost('/api/v1/team/list-mine', {}, session, signal, true))
+      signal?.throwIfAborted()
+      const current = await this.runtime.accountScopedSession()
+      if (!current || current.userId !== actor || current.refreshToken !== session.refreshToken) {
+        throw new ArkmePluginError('team-account-changed', '登录账号已变化，请重新打开链接', false, 409)
       }
+      for (const rawTeam of list(data.teams)) {
+        const id = recordOwnerId(rawTeam.team_id)
+        if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0) continue
+        const handleRaw = str(rawTeam.jotmo_id) || str(rawTeam.team_jotmo_id)
+        const handleLower = handleRaw.trim().toLowerCase()
+        const idMatches = wantId === undefined || id === wantId
+        const handleMatches = wantHandle === undefined || (handleLower !== '' && handleLower === wantHandle)
+        if (idMatches && handleMatches) {
+          return { teamId: id, ...(handleRaw.trim() === '' ? {} : { teamJotmoId: handleRaw.trim() }) }
+        }
+      }
+      return undefined
     }
-    signal?.throwIfAborted()
-    const current = await this.runtime.accountScopedSession()
-    if (!current || current.userId !== actor || current.refreshToken !== session.refreshToken) {
-      throw new ArkmePluginError('team-account-changed', '登录账号已变化，请重新打开链接', false, 409)
+
+    let matched = await lookupMatch()
+    if (!matched) {
+      // Retry once in case the user just joined this team on another device.
+      matched = await lookupMatch()
     }
     if (!matched) {
       throw new ArkmePluginError('miniapp-deeplink-team-forbidden', '你当前不是该团队成员或无权访问该链接指定的团队', false, 403)
@@ -480,7 +500,11 @@ export class TeamAppService {
     if (obj(data.conversation).conversation_uid !== uid || obj(data.conversation).side !== side || !raw || raw.state !== 'published' || obj(raw.record).status !== 'available' || obj(raw.record).version !== version) {
       throw new ArkmePluginError('arrangement-source-unavailable','原团队消息已变化或当前无权查看',false,404)
     }
-    const result = {conversation:await this.conversation(data.conversation,actor),message:await this.message(raw,actor,{conversation_uid:uid,side})}
+    const locatedTeamId = recordOwnerId(obj(obj(data.conversation).channel).team_id)
+    const result = {
+      conversation: await this.conversation(data.conversation, actor),
+      message: await this.message(raw, actor, { conversation_uid: uid, side, ...(locatedTeamId !== undefined ? { team_id: locatedTeamId } : {}) }),
+    }
     signal?.throwIfAborted()
     const current = await this.runtime.requireSession()
     if (current.userId !== actor || current.refreshToken !== session.refreshToken) throw invalid()
@@ -574,17 +598,24 @@ export class TeamAppService {
   private async key(value: string, actor: number): Promise<string> {
     return createHmac('sha256', await this.runtime.stateStore.uniqueCode()).update(`team:${actor}:${value}`).digest('hex')
   }
-  private async identity(raw: unknown, actor: number, person?: { id: unknown; context: Record<string, unknown> }): Promise<TeamIdentity> {
+  private async identity(raw: unknown, actor: number, person?: { id: unknown; context: Record<string, unknown>; presenceTeamId?: unknown }): Promise<TeamIdentity> {
     const v = obj(raw), rawUrl = str(v.avatar_url).trim()
     const rawFallback = str(v.avatar_fallback).trim()
     const isPhoneMarker = rawUrl.startsWith('phone_avatar://')
     const url = isPhoneMarker ? '' : rawUrl
     const avatarFallback = parseTeamPhoneAvatarFallback(rawFallback || (isPhoneMarker ? rawUrl : ''))
     const id = recordOwnerId(person?.id)
+    const presenceTeamId = recordOwnerId(person?.presenceTeamId)
     const actionable = person?.context.side === 'team' && !!id && (typeof id === 'number' || v.kind === 'person') && (v.kind === undefined || v.kind === 'person') && v.account_state !== 'cancelled'
     return { nickname: str(v.nickname) || '用户', memberType: arkmePeerMemberType(v.member_type),
       ...(actionable ? { personKey: await this.key(`person:${id}`, actor), isMe: String(id) === String(actor),
-        personRef: await this.ref('person', { conversation_uid: person!.context.conversation_uid, side: 'team', user_id: id }, actor) } : {}),
+        ...(presenceTeamId ? { presenceEligible: true } : {}),
+        personRef: await this.ref('person', {
+          conversation_uid: person!.context.conversation_uid,
+          side: 'team',
+          user_id: id,
+          ...(presenceTeamId ? { team_id: presenceTeamId, presence_eligible: true } : {}),
+        }, actor) } : {}),
       ...(url ? { imageRef: await this.ref('image', { url }, actor), imageKey: await this.key(`image:${imagePresentationIdentity(url)}`, actor) } : {}),
       ...(!url && avatarFallback ? { avatarFallback } : {}) }
   }
@@ -627,12 +658,13 @@ export class TeamAppService {
   private async channel(raw: unknown, actor: number): Promise<TeamChannel> {
     const v = obj(raw)
     const entryKey = teamEntryCloudKey(actor, 'folder', String(v.team_id))
-    if (recordOwnerId(v.team_id)) this.entryPreferences.register(actor, {entry_kind:'team_folder',team_id:recordOwnerId(v.team_id)}, JSON.stringify(['folder', str(v.jotmo_id)]))
+    const teamOwnerId = recordOwnerId(v.team_id)
+    if (teamOwnerId) this.entryPreferences.register(actor, {entry_kind:'team_folder',team_id:teamOwnerId}, JSON.stringify(['folder', str(v.jotmo_id)]))
     const identity = await this.identity({ nickname: v.name, avatar_url: v.avatar_url }, actor)
     const publicRef = str(v.public_ref)
     const link = new URL('/team-message', this.runtime.config.shareWebsite || 'https://www.jotmo.cc')
     link.searchParams.set('channel', publicRef)
-    return { entryKey, teamRef: await this.ref('team', { team_id: recordOwnerId(v.team_id) }, actor), name: str(v.name), jotmoId: str(v.jotmo_id),
+    return { entryKey, ...(teamOwnerId ? { teamKey: await this.key(`team:${String(teamOwnerId)}`, actor) } : {}), teamRef: await this.ref('team', { team_id: teamOwnerId }, actor), name: str(v.name), jotmoId: str(v.jotmo_id),
       avatar: await this.avatar(v,actor,publicRef),
       ...(identity.imageRef ? { imageRef: identity.imageRef, imageKey: identity.imageKey } : {}), publicRef, link: publicRef ? link.toString() : '',
       enabled: v.enabled === true, revision: num(v.revision), canManage: v.can_manage === true,
@@ -677,7 +709,8 @@ export class TeamAppService {
         ...(peerAvatar?.imageRef ? { imageRef: peerAvatar.imageRef, imageKey: peerAvatar.imageKey } : {}),
       }
       : undefined
-    return { ...(v.source_only===true?{sourceOnly:true}:{}),entryKey: teamEntryCloudKey(actor,'conversation',uid,side), ref: await this.ref('conversation', { conversation_uid: uid, side }, actor), key: legacyKey,
+    const channelTeamId = recordOwnerId(obj(v.channel).team_id)
+    return { ...(v.source_only===true?{sourceOnly:true}:{}),entryKey: teamEntryCloudKey(actor,'conversation',uid,side), ref: await this.ref('conversation', { conversation_uid: uid, side, ...(channelTeamId ? { team_id: channelTeamId } : {}) }, actor), key: legacyKey,
       ...(channelKind ? { channelKind } : {}),
       ...(peerTeam ? { peerTeam } : {}),
       channel: await this.channel(v.channel, actor), ...(v.visitor ? { visitor: await this.identity({ ...visitor, member_type: availablePerson ? visitor.member_type : 'unknown' }, actor, availablePerson ? { id: v.external_user_id, context: { conversation_uid: uid, side } } : undefined) } : {}), side,
@@ -702,7 +735,8 @@ export class TeamAppService {
   }
   private async message(raw: unknown, actor: number, context: Record<string, unknown>): Promise<TeamMessage> {
     const v = obj(raw), content = v.state === 'recalled' ? {} : obj(v.record), uid = str(v.message_uid)
-    const locator = { conversation_uid: context.conversation_uid, side: context.side, message_uid: uid, message_side: v.side, sender_user_id: recordOwnerId(v.actor_user_id), ...(obj(content.content_payload).mention_metadata ? { has_mentions: true } : {}) }
+    const messageTeamId = recordOwnerId(context.team_id)
+    const locator = { conversation_uid: context.conversation_uid, side: context.side, message_uid: uid, message_side: v.side, sender_user_id: recordOwnerId(v.actor_user_id), ...(messageTeamId ? { team_id: messageTeamId } : {}), ...(obj(content.content_payload).mention_metadata ? { has_mentions: true } : {}) }
     const mentions = []
     if (context.side === 'team') {
       for (const m of list(obj(obj(content.content_payload).mention_metadata).human_mentions).slice(0, 100)) {
@@ -751,7 +785,7 @@ export class TeamAppService {
     return teamMessageProjection({ ...(v.own===true&&typeof v.metadata_saved==='boolean'?{metadataSaved:v.metadata_saved}:{}), ref: await this.ref('message', locator, actor), key: await this.key(uid, actor), seq: num(v.seq), revision: num(v.revision),
       ...(markable ? { localMarkRef: await this.ref('local-mark', { ...locator, record_version: num(content.version),
         digest: createHash('sha256').update(quoteSourceContent(markContent)).digest('hex'), canonicalDigest: createHash('sha256').update(quoteCanonicalText(markContent)).digest('hex') }, actor) } : {}),
-      side: v.side === 'team' ? 'team' : 'external', sender: await this.identity(v.sender, actor, { id: v.actor_user_id, context }), own: v.own === true,
+      side: v.side === 'team' ? 'team' : 'external', sender: await this.identity(v.sender, actor, { id: v.actor_user_id, context, ...(context.side === 'team' && v.side === 'team' && messageTeamId ? { presenceTeamId: messageTeamId } : {}) }), own: v.own === true,
       canRecall: v.can_recall === true, ...(v.state === 'recalled' ? {recalledAt:num(v.recalled_at)} : {}),
       state: str(v.state), createdAt: num(v.created_at), canEdit: v.can_edit === true, canDelete: v.can_delete === true,
       ...(typeof v.recipient_read === 'boolean' ? { recipientRead: v.recipient_read } : {}),
@@ -1408,9 +1442,19 @@ export class TeamAppService {
       const v = await this.open('conversation', p.conversationRef, actor)
       return { conversation_uid: v.conversation_uid, side: v.side }
     }
+    const conversationProjection = async () => {
+      const v = await this.open('conversation', p.conversationRef, actor)
+      const teamId = recordOwnerId(v.team_id)
+      return { conversation_uid: v.conversation_uid, side: v.side, ...(teamId !== undefined ? { team_id: teamId } : {}) }
+    }
     const message = async () => {
       const v = await this.open('message', p.messageRef, actor)
       return { conversation_uid: v.conversation_uid, message_uid: v.message_uid, side: v.side }
+    }
+    const messageProjection = async () => {
+      const v = await this.open('message', p.messageRef, actor)
+      const teamId = recordOwnerId(v.team_id)
+      return { conversation_uid: v.conversation_uid, message_uid: v.message_uid, side: v.side, ...(teamId !== undefined ? { team_id: teamId } : {}) }
     }
     if (operation === 'team.app.history' || operation === 'team.app.history.chunk') {
       let context: {conversation_uid:string;side:TeamSide}
@@ -1723,19 +1767,176 @@ export class TeamAppService {
         }
         return { ...(visitor ? {visitor} : {}), team: await this.team(selected, actor), totalCount: num(data.member_count), membershipRevision:num(data.membership_revision), canAddMembers:data.can_add_members===true, hasMore: data.has_more === true, avatarState,
           ...(data.next_cursor ? { nextPageCursor: await this.ref('member-cursor', { cursor: data.next_cursor, ...(context ? {team_id: id, conversation_uid: context.conversation_uid} : {}) }, actor) } : {}),
-          items: await Promise.all(members.map(async v => ({
-            ...(context && recordOwnerId(v.user_id) ? {
-              personKey: await this.key(`person:${recordOwnerId(v.user_id)}`, actor),
-              personRef: await this.ref('person', {conversation_uid: context.conversation_uid, side: 'team', user_id: recordOwnerId(v.user_id)}, actor),
-              isMe: String(v.user_id) === String(actor),
-            } : {}),
-            key: await this.key(`member:${String(id)}:${recordOwnerId(v.user_id)}`, actor),
-            userRef: await this.ref('member', { team_id: id, user_id: recordOwnerId(v.user_id) }, actor), displayName: str(v.display_name) || '用户',
-            ...(v.jotmo_id ? { jotmoId: str(v.jotmo_id), ...presentations.get(str(v.jotmo_id)) } : {}),
-            identityState: v.identity_state === 'ready' ? 'ready' as const : v.identity_state === 'unavailable' ? 'unavailable' as const : 'incomplete' as const,
-            role: role(v.role), joinedAtMillis: num(v.joined_at), canRemove: v.can_remove === true, canSetRole: v.can_set_role === true,
-          }))),
+          items: await Promise.all(members.map(async v => {
+            const memberOwnerId = recordOwnerId(v.user_id)
+            return {
+              ...(memberOwnerId ? {
+                personKey: await this.key(`person:${memberOwnerId}`, actor),
+                isMe: String(memberOwnerId) === String(actor),
+              } : {}),
+              ...(context && memberOwnerId ? {
+                personRef: await this.ref('person', {conversation_uid: context.conversation_uid, side: 'team', user_id: memberOwnerId, team_id: id, presence_eligible: true}, actor),
+              } : {}),
+              key: await this.key(`member:${String(id)}:${memberOwnerId}`, actor),
+              userRef: await this.ref('member', { team_id: id, user_id: memberOwnerId }, actor), displayName: str(v.display_name) || '用户',
+              ...(v.jotmo_id ? { jotmoId: str(v.jotmo_id), ...presentations.get(str(v.jotmo_id)) } : {}),
+              identityState: v.identity_state === 'ready' ? 'ready' as const : v.identity_state === 'unavailable' ? 'unavailable' as const : 'incomplete' as const,
+              role: role(v.role), joinedAtMillis: num(v.joined_at), canRemove: v.can_remove === true, canSetRole: v.can_set_role === true,
+            }
+          })),
         } satisfies TeamMembers
+      }
+      case 'team.app.presence': {
+        signal?.throwIfAborted()
+        const teamPayload = await this.open('team', p.teamRef, actor)
+        if (teamPayload.environment !== this.runtime.config.environment) throw invalid()
+        const rawTeamId = recordOwnerId(teamPayload.team_id)
+        const parsedTeamId: number | string | undefined = typeof rawTeamId === 'number'
+          ? (Number.isSafeInteger(rawTeamId) && rawTeamId > 0 ? rawTeamId : undefined)
+          : (typeof rawTeamId === 'string' && /^[1-9]\d*$/.test(rawTeamId.trim()) ? rawTeamId.trim() : undefined)
+        if (parsedTeamId === undefined) throw invalid()
+        let conversationContext: Record<string, unknown> | undefined
+        if (p.conversationRef !== undefined) {
+          conversationContext = await this.open('conversation', p.conversationRef, actor)
+          if (conversationContext.environment !== this.runtime.config.environment) throw invalid()
+          if (conversationContext.side !== 'team') {
+            return { displayMode: 'full', items: {}, failedMemberRefs: [] } satisfies ArkmeGroupMemberPresenceBatch
+          }
+          const convTeamId = recordOwnerId(conversationContext.team_id)
+          if (convTeamId === undefined || String(convTeamId) !== String(rawTeamId)) {
+            throw invalid()
+          }
+        }
+        const rawRefs = p.targetRefs
+        if (!Array.isArray(rawRefs) || rawRefs.length < 1 || rawRefs.length > ARKME_GROUP_MEMBER_PRESENCE_MAX_TARGETS) {
+          throw new ArkmePluginError(
+            'member-presence-invalid',
+            `每次需要 1 至 ${String(ARKME_GROUP_MEMBER_PRESENCE_MAX_TARGETS)} 个成员引用`,
+            false,
+            400,
+          )
+        }
+        const uniqueRefs: string[] = []
+        const seenRefs = new Set<string>()
+        for (const ref of rawRefs) {
+          if (typeof ref !== 'string' || ref.trim() === '') {
+            throw new ArkmePluginError('member-presence-invalid', '成员引用必须为非空字符串', false, 400)
+          }
+          if (!seenRefs.has(ref)) {
+            seenRefs.add(ref)
+            uniqueRefs.push(ref)
+          }
+        }
+        const refsByUserId = new Map<number, string[]>()
+        const orderedUserIds: number[] = []
+        for (const ref of uniqueRefs) {
+          signal?.throwIfAborted()
+          let targetIdRaw: unknown
+          if (conversationContext !== undefined) {
+            const person = await this.open('person', ref, actor)
+            if (person.environment !== this.runtime.config.environment) throw invalid()
+            const personTeamId = recordOwnerId(person.team_id)
+            if (
+              person.side !== 'team'
+              || person.conversation_uid !== conversationContext.conversation_uid
+              || person.presence_eligible !== true
+              || personTeamId === undefined
+              || String(personTeamId) !== String(rawTeamId)
+            ) {
+              throw invalid()
+            }
+            targetIdRaw = person.user_id
+          } else {
+            const member = await this.open('member', ref, actor)
+            if (member.environment !== this.runtime.config.environment) throw invalid()
+            if (String(member.team_id) !== String(rawTeamId)) throw invalid()
+            targetIdRaw = member.user_id
+          }
+          const targetUserId = recordOwnerId(targetIdRaw)
+          if (typeof targetUserId !== 'number' || !Number.isSafeInteger(targetUserId) || targetUserId <= 0) continue
+          if (targetUserId === actor) continue
+          const existing = refsByUserId.get(targetUserId)
+          if (existing === undefined) {
+            refsByUserId.set(targetUserId, [ref])
+            orderedUserIds.push(targetUserId)
+          } else {
+            existing.push(ref)
+          }
+        }
+        if (orderedUserIds.length === 0) {
+          return { displayMode: 'full', items: {}, failedMemberRefs: [] } satisfies ArkmeGroupMemberPresenceBatch
+        }
+        const items: ArkmeGroupMemberPresenceBatch['items'] = {}
+        const failedMemberRefs: string[] = []
+        let resolvedDisplayMode = 'full'
+        let succeededChunks = 0
+        let firstError: unknown
+        for (let offset = 0; offset < orderedUserIds.length; offset += ARKME_PRESENCE_BATCH_CHUNK_SIZE) {
+          signal?.throwIfAborted()
+          const chunkUserIds = orderedUserIds.slice(offset, offset + ARKME_PRESENCE_BATCH_CHUNK_SIZE)
+          const chunkRefs = chunkUserIds.flatMap(uid => refsByUserId.get(uid) ?? [])
+          try {
+            const data = await this.runtime.authenticatedChatPost<Record<string, unknown>>(
+              '/api/v1/chats/presence/batch-get',
+              { user_ids: chunkUserIds, team_id: parsedTeamId },
+              session,
+              signal,
+              {
+                lane: 'background-read',
+                key: `team:presence:${String(parsedTeamId)}:${String(offset)}`,
+                failureCooldownMs: 2_000,
+                bypassCache: true,
+                bypassInFlight: true,
+              },
+            )
+            signal?.throwIfAborted()
+            succeededChunks += 1
+            const displayMode = stringValue(data.display_mode).trim() || 'full'
+            resolvedDisplayMode = displayMode
+            if (data.scope_revoked === true) {
+              return { displayMode, scopeRevoked: true, items: {}, failedMemberRefs: [] } satisfies ArkmeGroupMemberPresenceBatch
+            }
+            if (!isArkmePresenceDisplayModeActive(displayMode)) {
+              return { displayMode, items: {}, failedMemberRefs: [] } satisfies ArkmeGroupMemberPresenceBatch
+            }
+            for (const rawItem of list(data.items)) {
+              const entry = objectValue(rawItem)
+              const uid = recordOwnerId(entry.user_id)
+              if (typeof uid !== 'number') continue
+              const parsed = parseArkmeCounterpartPresence(entry)
+              if (parsed === undefined) continue
+              for (const ref of refsByUserId.get(uid) ?? []) {
+                items[ref] = parsed
+              }
+            }
+          } catch (error) {
+            if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) throw error
+            if (
+              invalidatesMemberSnapshot(error)
+              || (
+                error instanceof ArkmePluginError
+                && (
+                  error.httpStatus === 401
+                  || error.httpStatus === 403
+                  || error.upstreamStatus === 401
+                  || error.upstreamStatus === 403
+                  || error.code === 'auth-http-401'
+                  || error.code === 'auth-http-403'
+                  || error.code === 'auth-required'
+                  || error.code === 'arkme-code-401'
+                  || error.code === 'arkme-code-403'
+                  || error.code === 'arkme-code-1001'
+                )
+              )
+            ) {
+              throw error
+            }
+            if (firstError === undefined) firstError = error
+            failedMemberRefs.push(...chunkRefs)
+          }
+        }
+        if (succeededChunks === 0 && firstError !== undefined) throw firstError
+        return { displayMode: resolvedDisplayMode, items, failedMemberRefs } satisfies ArkmeGroupMemberPresenceBatch
       }
       case 'team.app.member.remove': {
         const ref = await this.open('member', p.userRef, actor)
@@ -2000,12 +2201,12 @@ export class TeamAppService {
         return {sid:str(result.sid),url:str(result.url)}
       }
       case 'team.app.preflight': {
-        const context=await conversation()
+        const context=await conversation(), projection=await conversationProjection()
         const sources=await this.resolveMessageSelection(str(p.conversationRef),p.selections,actor)
         const selected=sources.map(source=>({message_uid:source.message_uid,expected_record_version:source.expected_record_version}))
         const data=await post('conversations/messages/batch-get',{...context,items:selected},true),rows=list(data.messages)
         if(rows.length!==selected.length||rows.some((row,index)=>row.message_uid!==selected[index]!.message_uid||obj(row.record).version!==selected[index]!.expected_record_version||obj(row.record).status!=='available'))throw invalid()
-        return await Promise.all(rows.map(row=>this.message(row,actor,context)))
+        return await Promise.all(rows.map(row=>this.message(row,actor,projection)))
       }
       case 'team.app.mark.capabilities': {const context=await conversation();if(!['team','conversation'].includes(str(p.audience))||p.audience==='team'&&context.side!=='team')throw invalid();return {supported:true,maxLength:2000,storage:'cloud',maxBatchSize:4}}
       case 'team.app.mark.list':
@@ -2031,10 +2232,10 @@ export class TeamAppService {
         return readTeamUnderlineSnapshot(data)
       }
       case 'team.app.extensions': {
-        const context=await conversation(),target=await this.open('message',p.messageRef,actor)
+        const context=await conversation(), projection=await conversationProjection(), target=await this.open('message',p.messageRef,actor)
         if(target.conversation_uid!==context.conversation_uid||target.side!==context.side)throw invalid()
         const data=await post('conversations/messages/extensions',{...context,message_uid:target.message_uid,after_seq:num(p.afterSeq),through_seq:num(p.throughSeq),limit:num(p.limit)||30},true)
-        return {message:await this.message(data.message,actor,context),items:await Promise.all(list(data.items).map(row=>this.message(row,actor,context))),
+        return {message:await this.message(data.message,actor,projection),items:await Promise.all(list(data.items).map(row=>this.message(row,actor,projection))),
           totalCount:num(data.total_count),hasMore:data.has_more===true,nextSeq:num(data.next_seq),throughSeq:num(data.through_seq)} satisfies import('../team-app-contract.js').TeamExtensionPage
       }
       case 'team.app.locate':
@@ -2133,9 +2334,11 @@ export class TeamAppService {
         }
         const hasExplicitReadOnly = typeof data.read_only === 'boolean' || typeof data.readOnly === 'boolean'
         const readOnly = data.read_only === true || data.readOnly === true
+        const timelineTeamId = recordOwnerId(obj(obj(data.conversation).channel).team_id)
+        const messageContext = timelineTeamId ? { ...context, team_id: timelineTeamId } : context
         const result: TeamTimeline = {
           conversation: current,
-          messages: await Promise.all(rows.map(v => this.message(v, actor, context))),
+          messages: await Promise.all(rows.map(v => this.message(v, actor, messageContext))),
           ...(worldPosts ? { worldPosts } : {}),
           ...(hasExplicitReadOnly ? { readOnly } : {}),
           hasMore: data.has_more === true,
@@ -2200,7 +2403,7 @@ export class TeamAppService {
         })
       }
       case 'team.app.send': {
-        const context = await conversation()
+        const context = await conversation(), projection = await conversationProjection()
         const reply = p.replyToRef ? await this.open('message',p.replyToRef,actor) : undefined
         if (reply && (reply.conversation_uid !== context.conversation_uid || reply.side !== context.side)) throw invalid()
         const quote = p.quote === undefined ? undefined : readMessageQuote(p.quote)
@@ -2211,17 +2414,17 @@ export class TeamAppService {
             ...(reply ? {reply_to:reply.message_uid,...(num(p.replyRecordVersion)>0 ? {reply_record_version:num(p.replyRecordVersion)} : {}),...(quote ? {quote} : {})} : {}) })
           requireFrozenMetadataSaved(data, !!p.metadataRef)
           try { this.runtime.stateStore.teamTimeline?.invalidate(this.runtime.config.environment, actor, str(context.conversation_uid), context.side === 'external' ? 'external' : 'team', 'stale') } catch {}
-          return { message: await this.message(data, actor, context) }
+          return { message: await this.message(data, actor, projection) }
         } catch (error) {
           if (!(error instanceof ArkmeUpstreamResponseError)) throw error
           const data = obj(error.responseData), pending = obj(data.operation)
           if (!pending.message_uid) throw error
           requireFrozenMetadataSaved(pending, !!p.metadataRef)
-          return { reason: str(data.reason), message: await this.message(pending, actor, context) }
+          return { reason: str(data.reason), message: await this.message(pending, actor, projection) }
         }
       }
       case 'team.app.send.status': {
-        const m = await message()
+        const m = await messageProjection()
         const data = await post('conversations/messages/send-status', { message_uid: m.message_uid, side: m.side })
         return { message: await this.message(data, actor, m) }
       }
@@ -2243,9 +2446,9 @@ export class TeamAppService {
       }
       case 'team.app.cancel': {
         if (p.conversationRef !== undefined) {
-          const context = await conversation()
+          const context = await conversation(), projection = await conversationProjection()
           const data = await post('conversations/messages/cancel', { ...context, client_message_uid: str(p.clientUid) })
-          return { message: await this.message(data, actor, context) }
+          return { message: await this.message(data, actor, projection) }
         }
         const m = await message()
         return await post('conversations/messages/cancel', { message_uid: m.message_uid, side: m.side })
@@ -2266,12 +2469,12 @@ export class TeamAppService {
         return owner.snapshot(str(target.message_uid))
       }
       case 'team.app.recall': {
-        const context=await conversation(), m=await message()
+        const context=await conversation(), projection=await conversationProjection(), m=await message()
         if (m.conversation_uid!==context.conversation_uid || m.side!==context.side) throw invalid()
         try {
           const data=await post('conversations/messages/recall',{...context,message_uid:m.message_uid})
           try { this.runtime.stateStore.teamTimeline?.invalidate(this.runtime.config.environment, actor, str(context.conversation_uid), context.side === 'external' ? 'external' : 'team', 'evict') } catch {}
-          return {message:await this.message(data.message,actor,context),changed:data.changed===true}
+          return {message:await this.message(data.message,actor,projection),changed:data.changed===true}
         } catch (error) {
           const unavailable = recallUnavailableError(error)
           if (unavailable) throw unavailable
@@ -2279,7 +2482,7 @@ export class TeamAppService {
           const current=await post('conversations/messages/send-status',{message_uid:m.message_uid,side:m.side})
           if (current.state !== 'recalled') throw error
           try { this.runtime.stateStore.teamTimeline?.invalidate(this.runtime.config.environment, actor, str(context.conversation_uid), context.side === 'external' ? 'external' : 'team', 'evict') } catch {}
-          return {message:await this.message(current,actor,context),changed:false}
+          return {message:await this.message(current,actor,projection),changed:false}
         }
       }
       case 'team.app.delete': {
@@ -2376,7 +2579,8 @@ export class TeamAppService {
           const id = recordOwnerId(v.user_id)
           if (id && (String(id) === String(senderId) || seen.has(String(id)))) continue
           if (id) seen.add(String(id))
-          members.push({ ...await this.identity(v.identity, actor, { id, context }),
+          const receiptTeamId = internal ? recordOwnerId(context.team_id) : undefined
+          members.push({ ...await this.identity(v.identity, actor, { id, context, ...(receiptTeamId ? { presenceTeamId: receiptTeamId } : {}) }),
             ...(id ? { key: await this.key(`receipt-member:${id}`, actor), isMe: String(id) === String(actor) } : {}),
             ...(typeof v.read === 'boolean' ? { read: v.read } : {}),
             ...(num(v.read_at) > 0 ? { readAt: num(v.read_at) } : {}) })

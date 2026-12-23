@@ -1,5 +1,35 @@
 import type { ArkmeLocalFile } from './file-transfer-contract.js';
 import { ARKO_IMAGE_MIME_TYPES, ARKO_IMAGE_DRAFT_LIMIT } from './arko-image-contract.js';
+import type { ArkmeArkoExecutionMode, ArkmeArkoLocalEngineState, ArkmeArkoThinkingMode } from './types.js';
+
+export const ARKO_THINKING_MODES: readonly ArkmeArkoThinkingMode[] = ['auto', 'fast', 'deep'] as const;
+export const ARKO_EXECUTION_MODES: readonly ArkmeArkoExecutionMode[] = ['auto', 'cloud', 'local', 'cloud_workspace'] as const;
+export const ARKO_LOCAL_ENGINE_STATES: readonly ArkmeArkoLocalEngineState[] = [
+    'ready',
+    'idle',
+    'starting',
+    'not_installed',
+    'downloading',
+    'installing',
+    'failed',
+] as const;
+const RUNTIME_REF_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+
+export function isValidArkoThinkingMode(value: unknown): value is ArkmeArkoThinkingMode {
+    return typeof value === 'string' && (ARKO_THINKING_MODES as readonly string[]).includes(value);
+}
+
+export function isValidArkoExecutionMode(value: unknown): value is ArkmeArkoExecutionMode {
+    return typeof value === 'string' && (ARKO_EXECUTION_MODES as readonly string[]).includes(value);
+}
+
+export function isValidArkoLocalEngineState(value: unknown): value is ArkmeArkoLocalEngineState {
+    return typeof value === 'string' && (ARKO_LOCAL_ENGINE_STATES as readonly string[]).includes(value);
+}
+
+export function isValidArkoRuntimeRef(value: unknown): value is string {
+    return typeof value === 'string' && value.trim() === value && RUNTIME_REF_PATTERN.test(value);
+}
 
 export const ARKO_INPUT_FILE_MAX_BYTES = 100 * 1024 * 1024;
 export const ARKO_INPUT_FILE_ALLOWED_MIME_TYPES = [
@@ -38,6 +68,11 @@ export interface ArkmeArkoPendingTurn {
     localUserMessageId: string;
     localAssistantMessageId: string;
     modelRouteKey?: string;
+    thinkingMode?: ArkmeArkoThinkingMode;
+    executionMode?: ArkmeArkoExecutionMode;
+    selfRuntimeRef?: string;
+    localEngineState?: ArkmeArkoLocalEngineState;
+    executionModesSupported?: boolean;
     replyToRunUid?: string;
     replyToAssistantMsgId?: number;
 }
@@ -73,6 +108,11 @@ export function isValidArkoPendingTurn(value: unknown, expectedUserId?: number):
         && optionalTrimmedString(turn.localUserMessageId) !== undefined
         && optionalTrimmedString(turn.localAssistantMessageId) !== undefined
         && (turn.modelRouteKey === undefined || optionalTrimmedString(turn.modelRouteKey) !== undefined)
+        && (turn.thinkingMode === undefined || isValidArkoThinkingMode(turn.thinkingMode))
+        && (turn.executionMode === undefined || isValidArkoExecutionMode(turn.executionMode))
+        && (turn.selfRuntimeRef === undefined || isValidArkoRuntimeRef(turn.selfRuntimeRef))
+        && (turn.localEngineState === undefined || isValidArkoLocalEngineState(turn.localEngineState))
+        && (turn.executionModesSupported === undefined || typeof turn.executionModesSupported === 'boolean')
         && hasContinuationRun === hasContinuationMessage
         && (!hasContinuationRun || turn.modelRouteKey === undefined);
 }
@@ -93,6 +133,11 @@ export interface ArkmeArkoAskOptions {
     clientTurnUid?: string;
     waitSeconds?: number;
     modelRouteKey?: string;
+    thinkingMode?: ArkmeArkoThinkingMode;
+    executionMode?: ArkmeArkoExecutionMode;
+    selfRuntimeRef?: string;
+    localEngineState?: ArkmeArkoLocalEngineState;
+    executionModesSupported?: boolean;
     replyToRunUid?: string;
     replyToAssistantMsgId?: number;
     imageFileRefs?: readonly string[];
@@ -100,6 +145,21 @@ export interface ArkmeArkoAskOptions {
     expectedUserId?: number;
 }
 export function sameArkoTurnIntent(left: ArkmeArkoPendingTurn, right: ArkmeArkoPendingTurn): boolean {
-    const identity = (turn: ArkmeArkoPendingTurn) => [turn.userId, turn.sessionId, turn.clientTurnUid, turn.text, turn.images?.map(file => file.fileRef) ?? [], turn.inputFile?.fileRef ?? '', turn.modelRouteKey, turn.replyToRunUid, turn.replyToAssistantMsgId];
+    const identity = (turn: ArkmeArkoPendingTurn) => [
+        turn.userId,
+        turn.sessionId,
+        turn.clientTurnUid,
+        turn.text,
+        turn.images?.map(file => file.fileRef) ?? [],
+        turn.inputFile?.fileRef ?? '',
+        turn.modelRouteKey,
+        turn.thinkingMode,
+        turn.executionMode,
+        turn.selfRuntimeRef ?? '',
+        turn.localEngineState ?? '',
+        turn.executionModesSupported === true,
+        turn.replyToRunUid,
+        turn.replyToAssistantMsgId,
+    ];
     return JSON.stringify(identity(left)) === JSON.stringify(identity(right));
 }

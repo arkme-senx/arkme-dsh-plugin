@@ -189,27 +189,35 @@ export function canonicalMiniAppLaunchParamsKey(launchParams?: Record<string, un
 }
 
 function canonicalTeamScopeKey(
+  launchParams?: Record<string, unknown>,
   teamHint?: MiniAppLaunchTeamHint,
   teamRef?: string,
 ): string {
-  const parts: string[] = []
+  const paramJotmoId = typeof launchParams?.team_jotmo_id === 'string'
+    ? launchParams.team_jotmo_id.trim().toLowerCase()
+    : ''
+  if (paramJotmoId !== '') {
+    return `jotmo:${paramJotmoId}`
+  }
+  const hintJotmoId = teamHint?.teamJotmoId?.trim().toLowerCase() ?? ''
+  if (hintJotmoId !== '') {
+    return `jotmo:${hintJotmoId}`
+  }
   if (teamHint?.teamId !== undefined && Number.isSafeInteger(teamHint.teamId) && teamHint.teamId > 0) {
-    parts.push(`id:${String(teamHint.teamId)}`)
+    return `id:${String(teamHint.teamId)}`
   }
-  if (teamHint?.teamJotmoId && teamHint.teamJotmoId.trim() !== '') {
-    parts.push(`jotmo:${teamHint.teamJotmoId.trim().toLowerCase()}`)
+  if (teamRef && teamRef.trim() !== '') {
+    return `ref:${fnv1aHex64(teamRef.trim())}`
   }
-  if (parts.length === 0 && teamRef && teamRef.trim() !== '') {
-    parts.push(`ref:${fnv1aHex64(teamRef.trim())}`)
-  }
-  return parts.join('|')
+  return ''
 }
 
 export function buildMiniAppWindowKey(
   accountKey: string,
   input: {
     sourceKind?: 'local' | 'cloud'
-    extensionId: string
+    extensionId?: string
+    systemSlug?: string
     launchParams?: Record<string, unknown>
     launchTeamHint?: MiniAppLaunchTeamHint
     launchTeamRef?: string
@@ -217,12 +225,13 @@ export function buildMiniAppWindowKey(
   },
 ): string {
   const acct = accountKey.trim() || 'default'
-  const ext = input.extensionId.trim()
+  const slug = input.systemSlug?.trim() ?? ''
+  const ext = slug !== '' ? `system:${slug}` : (input.extensionId?.trim() ?? '')
   if (input.sourceKind === 'local') {
     return `local:${acct}:${ext}`.slice(0, 512)
   }
   const paramsKey = input.singleInstance === true ? '' : canonicalMiniAppLaunchParamsKey(input.launchParams)
-  const teamScope = canonicalTeamScopeKey(input.launchTeamHint, input.launchTeamRef)
+  const teamScope = canonicalTeamScopeKey(input.launchParams, input.launchTeamHint, input.launchTeamRef)
   const suffix = teamScope === '' ? paramsKey : `${teamScope}|${paramsKey}`
   return `cloud:${acct}:${ext}:${suffix}`.slice(0, 512)
 }
@@ -302,7 +311,8 @@ export type OpenMiniAppExperienceResult =
   | { mode: 'modal'; reused: false; session: DesktopMiniAppSessionSummary }
 
 export async function openMiniAppInWindowOrFallback(input: {
-  extensionId: string
+  extensionId?: string
+  systemSlug?: string
   launchSource?: string
   launchTeamRef?: string
   launchTeamHint?: MiniAppLaunchTeamHint
@@ -316,7 +326,8 @@ export async function openMiniAppInWindowOrFallback(input: {
   signal?: AbortSignal
 }): Promise<OpenMiniAppExperienceResult> {
   const openParams = {
-    extensionId: input.extensionId,
+    ...(input.extensionId === undefined ? {} : { extensionId: input.extensionId }),
+    ...(input.systemSlug === undefined ? {} : { systemSlug: input.systemSlug }),
     ...(input.launchSource === undefined ? {} : { launchSource: input.launchSource }),
     ...(input.launchTeamRef === undefined ? {} : { launchTeamRef: input.launchTeamRef }),
     ...(input.launchTeamHint === undefined ? {} : { launchTeamHint: input.launchTeamHint }),
@@ -349,7 +360,8 @@ export async function openMiniAppInWindowOrFallback(input: {
 
   const initialWindowKey = buildMiniAppWindowKey(acct, {
     sourceKind: 'cloud',
-    extensionId: input.extensionId,
+    ...(input.extensionId === undefined ? {} : { extensionId: input.extensionId }),
+    ...(input.systemSlug === undefined ? {} : { systemSlug: input.systemSlug }),
     ...(input.launchParams === undefined ? {} : { launchParams: input.launchParams }),
     ...(input.launchTeamHint === undefined ? {} : { launchTeamHint: input.launchTeamHint }),
     ...(input.launchTeamRef === undefined ? {} : { launchTeamRef: input.launchTeamRef }),
@@ -395,6 +407,7 @@ export async function openMiniAppInWindowOrFallback(input: {
     const finalWindowKey = buildMiniAppWindowKey(acct, {
       sourceKind: session.sourceKind,
       extensionId: session.extensionId,
+      ...(session.systemSlug ? { systemSlug: session.systemSlug } : input.systemSlug ? { systemSlug: input.systemSlug } : {}),
       ...((session.launchParams ?? input.launchParams) === undefined
         ? {}
         : { launchParams: session.launchParams ?? input.launchParams }),

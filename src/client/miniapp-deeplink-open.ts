@@ -10,8 +10,13 @@ import { arkmeUi } from './ui-controller.js'
 
 function currentAuthenticatedAccountKey(): string | undefined {
   const auth = arkmeAuthStore.getSnapshot().auth
-  if (!auth || auth.status !== 'authenticated') return undefined
+  if (!auth || auth.status !== 'authenticated' || auth.userId === undefined) return undefined
   return `${auth.environment}:${String(auth.userId)}`
+}
+
+/** Primitive auth-scope snapshot safe for `useSyncExternalStore` without unrelated re-renders. */
+export function miniAppDeepLinkAuthScopeSnapshot(): string {
+  return currentAuthenticatedAccountKey() ?? ''
 }
 
 export function resolveMiniAppDeepLinkForCurrentAccount(rawUrl: string): {
@@ -61,15 +66,50 @@ export function isPlainPrimaryLinkClick(event: Pick<MouseEvent, 'button' | 'meta
   return event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey
 }
 
+export interface MiniAppDeepLinkClickEvent {
+  readonly button: number
+  readonly metaKey: boolean
+  readonly ctrlKey: boolean
+  readonly shiftKey: boolean
+  readonly altKey: boolean
+  readonly defaultPrevented?: boolean
+  readonly currentTarget?: EventTarget | null
+  readonly target?: EventTarget | null
+  preventDefault(): void
+  stopPropagation(): void
+}
+
+function isInsideMessageSelectionMode(event: Pick<MiniAppDeepLinkClickEvent, 'currentTarget' | 'target'>): boolean {
+  const candidates = [event.currentTarget, event.target]
+  for (const candidate of candidates) {
+    if (
+      candidate !== null &&
+      candidate !== undefined &&
+      typeof candidate === 'object' &&
+      'closest' in candidate &&
+      typeof (candidate as Element).closest === 'function' &&
+      (candidate as Element).closest('[data-arkme-message-selecting="true"]') !== null
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
 /**
  * Attempts to handle a plain click on a conversation link by opening the target MiniApp page
- * inside the desktop app. Preserves Cmd/Ctrl/Shift/Alt clicks, right-click copy, and normal external URLs.
+ * inside the desktop app. Preserves Cmd/Ctrl/Shift/Alt clicks, right-click copy, message
+ * multi-select mode, non-opener detached windows (without a mounted MiniApp player host),
+ * and normal external URLs.
  */
 export function tryInterceptMiniAppDeepLinkClick(
   href: string,
-  event: Pick<MouseEvent, 'button' | 'metaKey' | 'ctrlKey' | 'shiftKey' | 'altKey' | 'preventDefault' | 'stopPropagation'>,
+  event: MiniAppDeepLinkClickEvent,
 ): boolean {
+  if (event.defaultPrevented) return false
   if (!isPlainPrimaryLinkClick(event)) return false
+  if (isInsideMessageSelectionMode(event)) return false
+  if (!arkmeUi.hasMiniAppHost()) return false
   const resolved = resolveMiniAppDeepLinkForCurrentAccount(href)
   if (!resolved) return false
   event.preventDefault()

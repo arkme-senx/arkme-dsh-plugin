@@ -324,3 +324,44 @@ it('only re-renders changed and appended rows and incrementally observes new chu
     host.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers()
   }
 })
+
+it('reports discrete visible chunks before forced tail chunk without merging unmounted middle rows', async () => {
+  vi.useFakeTimers()
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  let notify!: IntersectionObserverCallback
+  vi.stubGlobal('IntersectionObserver', class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+    constructor(callback: IntersectionObserverCallback) { notify = callback }
+  })
+  vi.stubGlobal('ResizeObserver', class { observe() {}; disconnect() {} })
+
+  const rows = Array.from({ length: 400 }, (_, index) => ({ id: `row-${index}` }))
+  let latestRanges: ReadonlyArray<{ start: number; end: number }> = []
+  function Fixture() {
+    const body = useRef<HTMLDivElement>(null)
+    return <div ref={body}><ul><WindowedTimelineRows rowIds={rows} scrollport={body}
+      onMountedRangeChange={ranges => { latestRanges = ranges }}
+      renderRow={index => <li key={rows[index]!.id}>{rows[index]!.id}</li>} /></ul></div>
+  }
+
+  const host = document.createElement('div'); document.body.append(host); const root = createRoot(host)
+  try {
+    await act(async () => root.render(<Fixture />))
+    const chunks = [...host.querySelectorAll('[data-arkme-timeline-chunk]')]
+    expect(chunks.length).toBe(10)
+    // Scroll to earliest chunk [0, 40) while tail chunk [360, 400) remains forced-mounted.
+    await act(async () => {
+      notify([{ target: chunks[0]!, isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
+      await vi.advanceTimersByTimeAsync(20)
+    })
+    expect(latestRanges).toEqual([
+      { start: 0, end: 40 },
+      { start: 360, end: 400 },
+    ])
+  } finally {
+    await act(async () => root.unmount())
+    host.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers()
+  }
+})

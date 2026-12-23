@@ -2101,6 +2101,7 @@ export interface ArkmeCounterpartPresence {
 
 export interface ArkmeGroupMemberPresenceBatch {
   displayMode: string
+  scopeRevoked?: boolean
   items: Record<string, ArkmeCounterpartPresence>
   failedMemberRefs: string[]
 }
@@ -2531,6 +2532,8 @@ export interface ArkmeTimelineItem {
   forwardRecords?: ArkmeForwardRecordsPreview
   /** Browser-safe shared recording snapshot. It is present only for explicit `render_kind=shared_recording_memory` payloads. */
   sharedRecording?: ArkmeSharedRecordingPreview
+  /** Server-owned `dingtalk_chat_bound` / `dingtalk_chat_bind_rejected` private chat notice card. */
+  dingTalkBindNotice?: ArkmeDingTalkBindNotice
   /** Record uid of the message this chat extension continues. */
   extensionParentRecordUid?: string
   /** Browser-safe desktop-style preview rendered above an extension child message. */
@@ -4486,9 +4489,23 @@ export interface ArkmeFileAssetDisplayItem {
   status: string
 }
 
+export type ArkmeArkoThinkingMode = 'auto' | 'fast' | 'deep'
+
+export type ArkmeArkoExecutionMode = 'auto' | 'cloud' | 'local' | 'cloud_workspace'
+
+export type ArkmeArkoLocalEngineState =
+  | 'ready'
+  | 'idle'
+  | 'starting'
+  | 'not_installed'
+  | 'downloading'
+  | 'installing'
+  | 'failed'
+
 export interface ArkmeArkoProfile {
   displayName: string
   version: number
+  thinkingMode?: ArkmeArkoThinkingMode
 }
 
 /** The Arko profile with the cloud-rendered identity and 「Arko 偏好」 text for the local agent. */
@@ -4528,6 +4545,8 @@ export interface ArkmeArkoModelCatalog {
   defaultRouteKey: string
   effectiveRouteKey: string
   selectionSource: 'default' | 'personal' | 'unavailable'
+  cloudWorkspaceSupported?: boolean
+  executionModesSupported?: boolean
   options: ArkmeArkoModelOption[]
 }
 
@@ -5043,6 +5062,7 @@ export type ArkmePluginOperation =
   | 'articles.list'
   | 'native-chat.annotations'
   | 'arko.models'
+  | 'arko.profile.thinking-mode'
   | 'arko.ask'
   | 'arko.companion.eligibility'
   | 'arko.task.session'
@@ -5135,6 +5155,7 @@ export type ArkmePluginOperation =
   | 'auth.cancellation.submit'
   | 'auth.cancellation.login.resolve'
   | 'account.devices'
+  | 'account.devices.summary'
   | 'device.lock.status' | 'device.lock.lock' | 'device.lock.unlock'
   | 'auth.logout'
   | 'auth.logout.feedback'
@@ -5363,6 +5384,7 @@ export type ArkmePluginOperation =
   | 'chat.official-author.private.open'
   | 'world.voiceprint.availability'
   | 'team.world'
+  | 'team.memory'
   | 'world.reactions.versions'
   | 'world.reactions.archive'
   | 'world.reactions.from-note'
@@ -5587,6 +5609,13 @@ export type ArkmePluginOperation =
   | 'dingtalk.archive.messages'
   | 'dingtalk.archive.context'
   | 'dingtalk.archive.download-chunk'
+  | 'dingtalk.bound.status'
+  | 'dingtalk.bound.list-by-session'
+  | 'dingtalk.bound.list-by-speaker'
+  | 'dingtalk.bound.messages'
+  | 'dingtalk.bound.peer-action'
+  | 'dingtalk.bound.upgrade'
+  | 'dingtalk.bound.unbind'
   | 'extensions.mine.list'
   | 'extensions.mine.publish'
   | 'extensions.publish.list'
@@ -5768,6 +5797,7 @@ export type ArkmeHostOperation = ArkmePluginOperation
   | 'topic.dissolve.status'
   | 'topic.dissolve.active'
   | 'arko.profile'
+  | 'arko.profile.thinking-mode'
   | 'arko.local-mark.capabilities'
   | 'arko.local-mark.list'
   | 'arko.local-mark.change'
@@ -5836,6 +5866,9 @@ export type ArkmeHostOperation = ArkmePluginOperation
   | 'miniapps.recent.list'
   | 'miniapps.recent.touch'
   | 'miniapps.desktop.open'
+  | 'miniapps.desktop.open-system'
+  | 'miniapps.desktop.destroy-session'
+  | 'miniapps.desktop.resolve-contacts-target'
   | 'miniapps.desktop.visit-open'
   | 'miniapps.desktop.close'
   | 'miniapps.desktop.latest'
@@ -5939,4 +5972,72 @@ export interface ArkmePrivateInteractionQueryOptions {
   cursor?: string
   expectedVersion?: string
   signal?: AbortSignal
+}
+
+export interface ArkmeDingTalkBindNotice {
+  kind: 'bound' | 'rejected'
+  bindingId: string
+  authVersion: number
+  ownerUserId: number
+  counterpartUserId: number
+  messageCount: number
+  earliestAt: number
+  latestAt: number
+  miniAppPath: string
+  reason: string
+}
+
+export type ArkmeDingTalkPeerAction = 'hide' | 'unhide' | 'report_wrong_person'
+
+export interface ArkmeDingTalkBoundStatusItem {
+  bindingId: string
+  targetKind: 'private_chat' | 'manual_speaker'
+  status: string
+  isActive: boolean
+  peerHidden: boolean
+  canView: boolean
+  isOwner: boolean
+  ownerUserId: number
+  counterpartUserId: number
+  targetDisplayName: string
+  dingtalkChatName: string
+  authVersion: number
+  messageCount: number
+  earliestAt: number
+  latestAt: number
+  noticeState: string
+  upgradeReady: boolean
+  upgradeCounterpartUserId: number
+  upgradeCounterpartName: string
+}
+
+export interface ArkmeDingTalkBoundAttachment {
+  sha256: string
+  size: number
+  name: string
+  gap: string
+  available: boolean
+  pending: boolean
+  reason?: string
+}
+
+export interface ArkmeDingTalkBoundMessageItem {
+  mid: string
+  sentAt: number
+  typ: string
+  sender: string
+  senderSide: 'self' | 'peer' | 'neutral'
+  text: string
+  display: string
+  replyTo?: string
+  forwardCount: number
+  filesAvailable: boolean
+  filesPending: boolean
+  attachments: ArkmeDingTalkBoundAttachment[]
+}
+
+export interface ArkmeDingTalkBoundMessagesPage {
+  binding?: ArkmeDingTalkBoundStatusItem
+  items: ArkmeDingTalkBoundMessageItem[]
+  cursor?: string
 }

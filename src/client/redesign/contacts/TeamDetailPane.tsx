@@ -17,15 +17,18 @@ import { arkmeContactsTab } from './contacts-tab-store.js'
 import { discardTeamDirectory, readTeamDirectory } from '../../team-conversation-directory.js'
 import type { TeamMembers } from '../../../team-app-contract.js'
 import { TeamMessageChannelDialog } from './TeamMessageChannelDialog.js'
+import { TeamMemoryDialog } from './TeamMemoryDialog.js'
 import { invalidateTeamMessages, subscribeTeamMessageChanges } from '../../team-messaging-events.js'
 import { useArkmeLocale } from '../../locale.js'
 import { teamText as tr } from '../../team-messaging-i18n.js'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { appTeamReference } from './team-reference-navigation.js'
 import type { ArkmeTeamMember, ArkmeTeamRole } from '../../../types.js'
 import { callArkme } from '../../api.js'
 import { ArkmeUserAvatar } from '../../ArkmeAvatar.js'
+import { ArkmeTeamMemberPresenceDot } from '../../ArkmePresenceDot.js'
+import { arkmeTeamMemberPresence, useTeamPresenceDemand, type TeamPresenceTarget } from '../../team-member-presence-store.js'
 import { arkmeUi } from '../../ui-controller.js'
 import { openDocsTarget } from '../../docs-open.js'
 import {
@@ -70,6 +73,7 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
   const [editing,setEditing]=useState<ArkmeTeamProfile>()
   const [profileBusy,setProfileBusy]=useState(false)
   const [messageChannelOpen, setMessageChannelOpen] = useState(false)
+  const [teamMemoryOpen, setTeamMemoryOpen] = useState(false)
   const [internalGroupOpen, setInternalGroupOpen] = useState(false)
   const [memberAdditionRef, setMemberAdditionRef] = useState<string>()
   const [externalChatsOpen,setExternalChatsOpen]=useState(false)
@@ -254,10 +258,15 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
   const removeMember = async () => {
     if (!confirmRemoval || removing) return
     const member = confirmRemoval, controller = controllerRef.current
+    const removedPersonKey = state.page?.items.find(item => item.userRef === member.userRef)?.personKey
+    const currentTeamKey = state.page?.team.key
     setRemoving(member.userRef)
     try {
       await callArkme('team.app.member.remove', { userRef: member.userRef }, controller?.signal)
       if (controller?.signal.aborted) return
+      if (currentTeamKey && removedPersonKey) {
+        arkmeTeamMemberPresence.removeMember(accountKey, currentTeamKey, removedPersonKey)
+      }
       setConfirmRemoval(undefined); setRemoving(''); await load()
     } catch (error) {
       if (!controller?.signal.aborted) setState(current => ({ ...current, message: loadErrorMessage(error) }))
@@ -267,10 +276,12 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
   const leaveTeam = async () => {
     if (removing) return
     const controller = controllerRef.current
+    const currentTeamKey = state.page?.team.key
     setRemoving('leave')
     try {
       await callArkme('team.app.leave', { teamRef: state.page!.team.teamRef }, controller?.signal)
       if (controller?.signal.aborted) return
+      if (currentTeamKey) arkmeTeamMemberPresence.clear(accountKey, currentTeamKey)
       const conversation = readTeamDirectory(accountKey).items.find(c => c.side === 'team' && c.channel.jotmoId === state.page!.team.jotmoId)
       if (conversation) discardTeamDirectory(accountKey, conversation)
       arkmeContactsTab.invalidateDirectoryCache()
@@ -280,6 +291,25 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
       if (!controller?.signal.aborted) setState(current => ({ ...current, message: loadErrorMessage(error) }))
     } finally { if (!controller?.signal.aborted) setRemoving('') }
   }
+
+  const teamPresenceTargets = useMemo<TeamPresenceTarget[]>(() => {
+    const currentPage = state.page
+    if (state.status !== 'ready' || currentPage === undefined) return []
+    const targets: TeamPresenceTarget[] = []
+    for (const item of currentPage.items) {
+      if (item.isMe || !item.personKey || !item.userRef) continue
+      targets.push({ personKey: item.personKey, targetRef: item.userRef, teamRef: currentPage.team.teamRef })
+    }
+    return targets
+  }, [state.page, state.status])
+  useTeamPresenceDemand(
+    accountKey,
+    state.page?.team.key,
+    `team-detail:${teamRef}`,
+    teamPresenceTargets,
+    state.status === 'ready' && state.page !== undefined && teamPresenceTargets.length > 0,
+    { priority: 3, debounceMs: 0 },
+  )
 
   if (state.status === 'loading') {
     return <div className="arkme-team-detail-status" role="status">{tr("正在加载团队成员…")}</div>
@@ -378,6 +408,22 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
             <span className="arkme-team-feature-icon" aria-hidden="true"><FileText size={22} /></span>
             <span>{tr('团队文档')}</span><span className="arkme-team-feature-arrow" aria-hidden="true">›</span>
           </button>
+          <button
+            type="button"
+            className="arkme-team-feature"
+            data-team-feature="team-memory"
+            aria-haspopup="dialog"
+            aria-expanded={teamMemoryOpen}
+            onClick={() => setTeamMemoryOpen(true)}
+          >
+            <span className="arkme-team-feature-icon" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M9.5 3a3.5 3.5 0 0 0-3.3 4.65A3.5 3.5 0 0 0 4 11a3.5 3.5 0 0 0 1.4 2.8A3.5 3.5 0 0 0 8.5 19H11V3h-1.5Z" />
+                <path d="M14.5 3a3.5 3.5 0 0 1 3.3 4.65A3.5 3.5 0 0 1 20 11a3.5 3.5 0 0 1-1.4 2.8A3.5 3.5 0 0 1 15.5 19H13V3h1.5Z" />
+              </svg>
+            </span>
+            <span>{tr('团队记忆')}</span><span className="arkme-team-feature-arrow" aria-hidden="true">›</span>
+          </button>
       </TeamFeatureLinks>
       {aiBoardFallbackUrl && (
         <div className="arkme-team-features-container">
@@ -398,13 +444,23 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
           {confirmRemoval && <div className="team-confirm" role="alert"><p>{tr('确认移除 {v0}？', { v0: confirmRemoval.name })}</p>
             <button disabled={!!removing} onClick={() => { void removeMember() }}>{tr('确认')}</button><button disabled={!!removing} onClick={() => { setConfirmRemoval(undefined) }}>{tr('取消')}</button></div>}
           {page.items.map(member => <div className="arkme-team-member-row" role="listitem" key={member.key}>
-            <span className="arkme-team-member-avatar">
-              <ArkmeUserAvatar
-                {...(member.avatarRef === undefined ? {} : { avatarRef: member.avatarRef })}
-                {...(member.avatarFallback === undefined ? {} : { fallback: member.avatarFallback })}
-                size={40}
-                label={tr("{v0}的头像", { v0: member.displayName })}
-              />
+            <span className="arkme-team-member-avatar-wrap">
+              <span className="arkme-team-member-avatar">
+                <ArkmeUserAvatar
+                  {...(member.avatarRef === undefined ? {} : { avatarRef: member.avatarRef })}
+                  {...(member.avatarFallback === undefined ? {} : { fallback: member.avatarFallback })}
+                  size={40}
+                  label={tr("{v0}的头像", { v0: member.displayName })}
+                />
+              </span>
+              {!member.isMe && member.personKey && <ArkmeTeamMemberPresenceDot
+                account={accountKey}
+                teamKey={page.team.key}
+                personKey={member.personKey}
+                enabled={!member.isMe}
+                size={10}
+                ringColor="var(--dsw-alias-bg-layer-1, #fff)"
+              />}
             </span>
             <span className="arkme-team-member-copy">
               <strong>{member.displayName}</strong>
@@ -433,6 +489,8 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
     {messageChannelOpen && <TeamMessageChannelDialog accountKey={accountKey} teamRef={page.team.teamRef} teamName={page.team.name}
       onClose={() => setMessageChannelOpen(false)} onChanged={() => { void load(undefined, true) }}
       onViewConversations={() => { setMessageChannelOpen(false); openTeamEntryMessages({kind:'team',teamRef:page.team.teamRef}) }} />}
+    {teamMemoryOpen && <TeamMemoryDialog accountKey={accountKey} teamRef={page.team.teamRef} teamName={page.team.name}
+      onClose={() => setTeamMemoryOpen(false)} />}
 
     {internalGroupOpen && <TeamInternalGroupDialog accountKey={accountKey} target={{ mode: 'create', teamJotmoId: page.team.jotmoId }} onClose={() => setInternalGroupOpen(false)} />}
     {/* A fresh directory read may reseal the same team. Keep this open command scoped to its original reference. */}

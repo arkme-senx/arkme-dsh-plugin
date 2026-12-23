@@ -1,12 +1,14 @@
 // PARITY_SPEC: docs/feature-parity/online-presence.md
-import type { CSSProperties } from 'react'
+import { memo, type CSSProperties } from 'react'
 import {
   ARKME_PRESENCE_DOT_COLORS,
   arkmePresenceDotLabel,
   isArkmePresenceDotVisible,
 } from '../presence.js'
-import type { ArkmeCounterpartPresence } from '../types.js'
+import type { ArkmeCounterpartPresence, ArkmeSourceItem } from '../types.js'
 import { arkmeTheme } from './arkme-theme.js'
+import { useGroupMemberPresenceDot } from './group-member-presence-store.js'
+import { useTeamMemberPresenceDot } from './team-member-presence-store.js'
 import { tr, useArkmeLocale } from './locale.js'
 
 export interface ArkmePresenceDotProps {
@@ -50,3 +52,56 @@ export function ArkmePresenceDot({
     }}
   />
 }
+
+type GroupPresenceSource = Pick<ArkmeSourceItem, 'sourceRef' | 'sourceKey' | 'kind' | 'accessKind'>
+
+/**
+ * Fine-grained leaf subscription for one group member's online status dot.
+ * Keeps WindowedTimelineRows / TimelineRowSlot React.memo completely isolated from presence ticks.
+ */
+export const ArkmeGroupMemberPresenceDot = memo(function ArkmeGroupMemberPresenceDot({
+  account,
+  source,
+  memberRef,
+  enabled = true,
+  size = 9,
+  ringColor = arkmeTheme.base,
+  style,
+}: {
+  account: string | undefined
+  source: GroupPresenceSource | undefined
+  memberRef: string | undefined
+  enabled?: boolean
+  size?: number
+  ringColor?: string
+  style?: CSSProperties
+}) {
+  const presence = useGroupMemberPresenceDot(account, source, memberRef, enabled)
+  return <ArkmePresenceDot presence={presence} size={size} ringColor={ringColor} {...(style === undefined ? {} : { style })} />
+})
+
+/**
+ * Fine-grained leaf subscription for one internal team member's online status dot.
+ * Always requires explicit enabled === true (side === 'team', non-self, non-visitor) so external views
+ * can never read cached team presence.
+ */
+export const ArkmeTeamMemberPresenceDot = memo(function ArkmeTeamMemberPresenceDot({
+  account,
+  teamKey,
+  personKey,
+  enabled,
+  size = 9,
+  ringColor = arkmeTheme.base,
+  style,
+}: {
+  account: string | undefined
+  teamKey: string | undefined
+  personKey: string | undefined
+  enabled: boolean
+  size?: number
+  ringColor?: string
+  style?: CSSProperties
+}) {
+  const presence = useTeamMemberPresenceDot(account, teamKey, personKey, enabled)
+  return <ArkmePresenceDot presence={presence} size={size} ringColor={ringColor} {...(style === undefined ? {} : { style })} />
+})

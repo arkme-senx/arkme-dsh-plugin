@@ -3,6 +3,9 @@
 export const ARKME_MINIAPP_FORMAT = 'arkme-miniapp' as const
 export const ARKME_MINIAPP_FORMAT_VERSION = 1 as const
 export const ARKME_MINIAPP_SCHEME = 'arkme-mp' as const
+export const DESKTOP_MINIAPP_BRIDGE_VERSION = '2.5.0' as const
+
+export type MiniAppPrivacyTier = 'standard' | 'strict_isolated'
 
 export const ARKME_MINIAPP_LIMITS = {
   maxArchiveBytes: 4 * 1024 * 1024,
@@ -79,12 +82,17 @@ export type MiniAppPermissionScope =
   | 'anniversary:manage'
   | 'day_review:read'
   | 'day_review:write'
+  | 'entity:read'
+  | 'entity:write'
+  | 'entity:manage'
   | 'team_agent:read'
   | 'team_agent:write'
   | 'team_agent:manage'
   | 'team_intake:read'
   | 'team_intake:write'
   | 'team_intake:manage'
+  | 'dingtalk_archive:bind'
+  | 'dingtalk_archive:bound_read'
   | 'recording:read'
   | 'call:read'
   | 'chat:read'
@@ -94,6 +102,13 @@ export type MiniAppPermissionScope =
   | 'conversation:state'
   | 'notification:send'
   | 'activity:write'
+  | 'system:contacts'
+  | 'wechat_import:read'
+  | 'wechat_import:manage'
+  | 'dingtalk_archive:read'
+  | 'dingtalk_archive:manage'
+
+export type MiniAppTrustTier = 'community' | 'official' | 'system'
 
 export type MiniAppPermissionRange =
   | 'created_by_app'
@@ -164,12 +179,22 @@ const ALL_ONLY_SCOPES = new Set<MiniAppPermissionScope>([
   'anniversary:manage',
   'day_review:read',
   'day_review:write',
+  'entity:read',
+  'entity:write',
+  'entity:manage',
   'ai:embed',
   'ai:multimodal',
   'ai:media_gen',
   'pipeline:run',
   'notification:send',
   'activity:write',
+  'system:contacts',
+  'dingtalk_archive:bind',
+  'dingtalk_archive:bound_read',
+  'wechat_import:read',
+  'wechat_import:manage',
+  'dingtalk_archive:read',
+  'dingtalk_archive:manage',
 ])
 
 const TEAM_SCOPES = new Set<MiniAppPermissionScope>([
@@ -404,6 +429,7 @@ export interface MiniAppManifestV0 {
   entry: 'index.html'
   icon: string
   age_rating?: '4+' | '9+' | '12+' | '17+'
+  privacy_tier?: MiniAppPrivacyTier
   pages?: MiniAppPageDeclaration[]
   display?: MiniAppDisplayDeclaration
   storage?: {

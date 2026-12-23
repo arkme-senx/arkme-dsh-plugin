@@ -68,8 +68,11 @@ export interface MiniAppSelfHealResult {
 const HIGH_RISK_SCOPES = new Set<MiniAppPermissionScope>([
   'arrangement:delete',
   'event:manage',
+  'entity:manage',
   'team_agent:manage',
   'team_intake:manage',
+  'dingtalk_archive:bind',
+  'dingtalk_archive:bound_read',
   'ai:complete',
   'ai:multimodal',
   'ai:media_gen',
@@ -107,12 +110,17 @@ const DEFAULT_PERMISSION_REASONS: Record<MiniAppPermissionScope, string> = {
   'anniversary:manage': '管理纪念日分析模型与重跑分析任务',
   'day_review:read': '读取每日全数据日回顾、时间轴与原文依据',
   'day_review:write': '触发或续跑每日全数据日回顾生成任务',
+  'entity:read': '读取已识别的人物、组织、地点、项目等实体目录、AI 总结、别名及关联快记',
+  'entity:write': '编辑实体名称、分类、一句话说明、别名热词以及删除或拉黑实体',
+  'entity:manage': '启动历史实体体检、执行可撤销整理、撤销整理批次及不可撤销归并（高敏）',
   'team_agent:read': '读取团队 AI 作战看板数据',
   'team_agent:write': '处置团队安全告警、修改团队昵称与设备启停',
   'team_agent:manage': '管理团队 AI 规范策略、邀请与费用校准（高敏）',
   'team_intake:read': '读取团队需求与知识库',
   'team_intake:write': '协作处理团队需求',
   'team_intake:manage': '管理团队需求项目与知识库',
+  'dingtalk_archive:bind': '识别并关联钉钉联系人到即我私聊与手动说话人（高敏）',
+  'dingtalk_archive:bound_read': '只读查阅已关联的钉钉历史聊天记录与管理可见性',
   'recording:read': '只读查询已授权范围内的录音与转写',
   'call:read': '只读查询已授权范围内的通话与转写',
   'chat:read': '只读查询已授权范围内的聊天记录与统计',
@@ -122,6 +130,11 @@ const DEFAULT_PERMISSION_REASONS: Record<MiniAppPermissionScope, string> = {
   'conversation:state': '在当前对话协作空间内读写同步共享记录',
   'notification:send': '向即我「通知」对话发送提醒与系统推送',
   'activity:write': '记录你在小程序内的操作过程与结果（仅本人与私密 Arko 可见）',
+  'system:contacts': '管理联系人、群聊、团队与说话人目录',
+  'wechat_import:read': '浏览与检索本账号已导入的微信聊天记录',
+  'wechat_import:manage': '在电脑端导入与管理微信聊天记录批次',
+  'dingtalk_archive:read': '只读浏览本账号已导入的钉钉聊天记录档案',
+  'dingtalk_archive:manage': '在电脑端导入、核对与撤回钉钉聊天记录批次',
 }
 
 function withOptionalPath(issue: MiniAppValidationIssue): { path?: string } {
@@ -296,7 +309,7 @@ export function applyDeterministicManifestFixes(
     }
     const defaultRange = defaultMiniAppGrantRangeForScope(scope)
     if (
-      (scope === 'person:read' || scope === 'event:read' || scope === 'event:write' || scope === 'event:manage' || scope === 'anniversary:read' || scope === 'anniversary:write' || scope === 'anniversary:manage' || scope === 'day_review:read' || scope === 'day_review:write' || scope === 'recording:read' || scope === 'call:read' || scope === 'notification:send' || scope === 'activity:write' || scope === 'room:session' || scope === 'room:state' || scope === 'conversation:mount' || scope === 'conversation:state') &&
+      (scope === 'person:read' || scope === 'event:read' || scope === 'event:write' || scope === 'event:manage' || scope === 'anniversary:read' || scope === 'anniversary:write' || scope === 'anniversary:manage' || scope === 'day_review:read' || scope === 'day_review:write' || scope === 'entity:read' || scope === 'entity:write' || scope === 'entity:manage' || scope === 'recording:read' || scope === 'call:read' || scope === 'notification:send' || scope === 'activity:write' || scope === 'room:session' || scope === 'room:state' || scope === 'conversation:mount' || scope === 'conversation:state') &&
       perm.default_range !== defaultRange
     ) {
       perm.default_range = defaultRange

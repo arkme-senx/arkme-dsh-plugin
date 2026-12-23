@@ -164,3 +164,74 @@
   font-size: 12px;
   font-weight: 500;
 }
+
+
+/* Phase 2A Team Public Memory Dialog */
+.arkme-team-memory-dialog { width: min(760px, 94vw); max-height: 86vh; }
+.arkme-team-memory-dialog .tm-shell { padding: 16px 20px 20px; display: grid; gap: 14px; min-width: 0; }
+.arkme-team-memory-dialog .tm-visibility-banner { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 12px; border-radius: 10px; background: var(--dsw-alias-bg-layer-1, #f5f7fb); border: 1px solid var(--dsw-alias-border-l1, #e6e8ec); font-size: 12px; line-height: 1.5; color: var(--dsw-alias-label-secondary, #626b77); }
+.arkme-team-memory-dialog .tm-visibility-badge { font-weight: 600; color: var(--dsw-alias-state-business-primary, #5368cd); background: rgba(83, 104, 205, 0.12); padding: 2px 8px; border-radius: 999px; }
+.arkme-team-memory-dialog .tm-tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--dsw-alias-border-l1, #e6e8ec); padding-bottom: 8px; }
+.arkme-team-memory-dialog .tm-tab { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 8px; border: 1px solid transparent; background: transparent; color: var(--dsw-alias-label-secondary, #626b77); font: inherit; font-size: 13px; cursor: pointer; }
+.arkme-team-memory-dialog .tm-tab.is-active { background: var(--dsw-alias-bg-layer-1, #f1f3f9); color: var(--dsw-alias-label-primary, #222); font-weight: 600; border-color: var(--dsw-alias-border-l1, #dfe3eb); }
+.arkme-team-memory-dialog .tm-badge-count { padding: 0 6px; border-radius: 999px; background: #e05252; color: #fff; font-size: 11px; line-height: 18px; font-weight: 600; }
+.arkme-team-memory-dialog .tm-banner { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border-radius: 8px; font-size: 13px; }
+.arkme-team-memory-dialog .tm-banner.is-ok { background: #eef8f1; color: #1f6b3a; border: 1px solid #cce9d5; }
+.arkme-team-memory-dialog .tm-banner.is-error { background: #fdf1f1; color: #b52c2c; border: 1px solid #f5cccc; }
+.arkme-team-memory-dialog .tm-banner button { border: 0; background: transparent; color: inherit; cursor: pointer; font-size: 12px; text-decoration: underline; }
+.arkme-team-memory-dialog .tm-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
+.arkme-team-memory-dialog .tm-search-form { display: flex; flex: 1 1 240px; gap: 6px; }
+.arkme-team-memory-dialog .tm-input, .arkme-team-memory-dialog .tm-select, .arkme-team-memory-dialog .tm-textarea { flex: 1 1 auto; min-width: 0; padding: 7px 10px; border-radius: 8px; border: 1px solid var(--dsw-alias-border-l1, #dcdfe6); background: var(--dsw-alias-bg-base, #fff); color: var(--dsw-alias-label-primary, #222); font: inherit; font-size: 13px; box-sizing: border-box; }
+.arkme-team-memory-dialog .tm-textarea { width: 100%; resize: vertical; }
+.arkme-team-memory-dialog .tm-btn { padding: 7px 12px; border-radius: 8px; border: 1px solid var(--dsw-alias-border-l1, #dcdfe6); background: var(--dsw-alias-bg-base, #fff); color: var(--dsw-alias-label-primary, #222); font: inherit; font-size: 12px; cursor: pointer; white-space: nowrap; }
+.arkme-team-memory-dialog .tm-btn.is-primary { background: var(--dsw-alias-state-business-primary, #5368cd); color: #fff; border-color: transparent; font-weight: 600; }
+.arkme-team-memory-dialog .tm-btn.is-danger { color: #c03434; border-color: #f0c9c9; }
+.arkme-team-memory-dialog .tm-btn:disabled { opacity: 0.5; cursor: default; }
+.arkme-team-memory-dialog .tm-create-card, .arkme-team-memory-dialog .tm-source-section { display: grid; gap: 10px; padding: 12px; border-radius: 10px; border: 1px solid var(--dsw-alias-border-l1, #e6e8ec); background: var(--dsw-alias-bg-layer-1, #fafbfd); }
+.arkme-team-memory-dialog .tm-source-section h3 { margin: 0; font-size: 14px; font-weight: 600; }
+.arkme-team-memory-dialog .tm-subcopy { margin: 4px 0 0; font-size: 12px; line-height: 1.5; color: var(--dsw-alias-label-secondary, #68707c); }
+.arkme-team-memory-dialog .tm-form-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.arkme-team-memory-dialog .tm-form-row label { display: grid; gap: 4px; flex: 1 1 180px; font-size: 12px; color: var(--dsw-alias-label-secondary, #68707c); }
+.arkme-team-memory-dialog .tm-checkbox { display: inline-flex !important; flex: 0 0 auto !important; align-items: center; gap: 6px; font-size: 12px; color: var(--dsw-alias-label-primary, #222); cursor: pointer; }
+.arkme-team-memory-dialog .tm-dim-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+.arkme-team-memory-dialog .tm-pill { padding: 4px 10px; border-radius: 999px; border: 1px solid var(--dsw-alias-border-l1, #dcdfe6); background: transparent; color: var(--dsw-alias-label-secondary, #626b77); font: inherit; font-size: 12px; cursor: pointer; }
+.arkme-team-memory-dialog .tm-pill.is-active { background: rgba(83, 104, 205, 0.12); color: var(--dsw-alias-state-business-primary, #5368cd); border-color: rgba(83, 104, 205, 0.35); font-weight: 600; }
+.arkme-team-memory-dialog .tm-fact-list { display: grid; gap: 10px; }
+.arkme-team-memory-dialog .tm-fact-card { display: grid; gap: 8px; padding: 12px; border-radius: 10px; border: 1px solid var(--dsw-alias-border-l1, #e6e8ec); background: var(--dsw-alias-bg-base, #fff); }
+.arkme-team-memory-dialog .tm-fact-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.arkme-team-memory-dialog .tm-tag { padding: 2px 7px; border-radius: 6px; font-size: 11px; font-weight: 600; }
+.arkme-team-memory-dialog .tm-tag.is-dim { background: rgba(83, 104, 205, 0.12); color: #4357b8; }
+.arkme-team-memory-dialog .tm-tag.is-ratified { background: #e8f6ed; color: #1e6e3c; }
+.arkme-team-memory-dialog .tm-tag.is-proposed { background: #fff5e5; color: #9c5b00; }
+.arkme-team-memory-dialog .tm-tag.is-warn { background: #fdecec; color: #b52c2c; }
+.arkme-team-memory-dialog .tm-meta { font-size: 12px; color: var(--dsw-alias-label-secondary, #717780); }
+.arkme-team-memory-dialog .tm-meta-right { margin-left: auto; }
+.arkme-team-memory-dialog .tm-fact-text { margin: 0; font-size: 14px; line-height: 1.55; color: var(--dsw-alias-label-primary, #222); white-space: pre-wrap; word-break: break-word; }
+.arkme-team-memory-dialog .tm-fact-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.arkme-team-memory-dialog .tm-source-chip { font-size: 12px; color: var(--dsw-alias-label-secondary, #68707c); }
+.arkme-team-memory-dialog .tm-fact-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.arkme-team-memory-dialog .tm-edit-box { display: grid; gap: 8px; }
+.arkme-team-memory-dialog .tm-empty { padding: 28px 16px; text-align: center; font-size: 13px; color: var(--dsw-alias-label-secondary, #68707c); display: grid; gap: 10px; justify-items: center; }
+.arkme-team-memory-dialog .tm-empty.is-error { color: #b52c2c; }
+.arkme-team-memory-dialog .tm-sources-pane { display: grid; gap: 12px; }
+.arkme-team-memory-dialog .tm-scene-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+.arkme-team-memory-dialog .tm-scene-card { text-align: left; display: grid; gap: 4px; padding: 10px; border-radius: 9px; border: 1px solid var(--dsw-alias-border-l1, #dcdfe6); background: var(--dsw-alias-bg-base, #fff); cursor: pointer; font: inherit; }
+.arkme-team-memory-dialog .tm-scene-card strong { font-size: 13px; color: var(--dsw-alias-label-primary, #222); }
+.arkme-team-memory-dialog .tm-scene-card span { font-size: 11px; line-height: 1.4; color: var(--dsw-alias-label-secondary, #68707c); }
+.arkme-team-memory-dialog .tm-scene-card.is-active { border-color: var(--dsw-alias-state-business-primary, #5368cd); background: rgba(83, 104, 205, 0.06); }
+.arkme-team-memory-dialog .tm-source-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.arkme-team-memory-dialog .tm-source-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.arkme-team-memory-dialog .tm-group-list { display: grid; gap: 6px; }
+.arkme-team-memory-dialog .tm-group-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 10px; border-radius: 8px; background: var(--dsw-alias-bg-base, #fff); border: 1px solid var(--dsw-alias-border-l1, #e6e8ec); }
+.arkme-team-memory-dialog .tm-group-row strong { display: block; font-size: 13px; }
+.arkme-team-memory-dialog .tm-group-row small { font-size: 11px; color: var(--dsw-alias-label-secondary, #717780); }
+.arkme-team-memory-dialog button.team-channel-switch { flex: none; width: 40px; height: 24px; min-height: 24px; padding: 3px; margin: 0; border: 0; border-radius: 20px; background: var(--dsw-alias-border-l2, #c9ccd2); cursor: pointer; position: relative; }
+.arkme-team-memory-dialog button.team-channel-switch::after { content: ''; display: block; width: 18px; height: 18px; border-radius: 50%; background: #fff; transition: transform 0.15s ease; }
+.arkme-team-memory-dialog button.team-channel-switch[aria-checked="true"] { background: var(--dsw-alias-state-business-primary, #5368cd); }
+.arkme-team-memory-dialog button.team-channel-switch[aria-checked="true"]::after { transform: translateX(16px); }
+.arkme-team-memory-dialog .tm-audio-preview { display: grid; gap: 8px; padding: 10px; border-radius: 8px; background: var(--dsw-alias-bg-base, #fff); border: 1px solid var(--dsw-alias-border-l1, #e6e8ec); }
+.arkme-team-memory-dialog .tm-audio-preview-head { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 6px; font-size: 12px; color: var(--dsw-alias-label-secondary, #626b77); }
+.arkme-team-memory-dialog .tm-audio-lines { display: grid; gap: 4px; max-height: 200px; overflow-y: auto; }
+.arkme-team-memory-dialog .tm-audio-line { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; text-align: left; padding: 6px 8px; border-radius: 6px; border: 1px solid transparent; background: var(--dsw-alias-bg-layer-1, #f7f8fa); cursor: pointer; font: inherit; font-size: 12px; }
+.arkme-team-memory-dialog .tm-audio-line.is-redacted { opacity: 0.55; text-decoration: line-through; background: #fdf3f3; border-color: #f3d2d2; }
+.arkme-team-memory-dialog .tm-audio-speaker { font-weight: 600; color: var(--dsw-alias-label-secondary, #555); }

@@ -36,6 +36,8 @@ import { DirectoryDetailPane } from './redesign/contacts/DirectoryDetailPane.js'
 import { UnmarkedSpeakerDetail } from './redesign/contacts/UnmarkedSpeakerDetail.js'
 import { arkmeContactsTab } from './redesign/contacts/contacts-tab-store.js'
 import { ArkmeDingTalkArchiveSurface } from './ArkmeDingTalkArchiveSurface.js'
+import { ArkmeContactsMiniAppWorkspace } from './ArkmeContactsMiniAppWorkspace.js'
+import { arkmeContactsMiniAppPref } from './contacts-miniapp-pref.js'
 import { callArkme } from './api.js'
 import { DeepSeekHarnessSurface } from './DeepSeekHarnessSurface.js'
 import { HARNESS_HOME_SESSION_STARTED } from '../harness-embed-contract.js'
@@ -382,6 +384,12 @@ export function ArkmePersistentSidebar({
   const scopedContacts = arkmeContactsTab.getSnapshotForAccount(contactsAccountKey)
   const contactsDirectoryCache = arkmeContactsTab.getDirectoryCache(contactsAccountKey)
   const contactsMode = ui.mode === 'source' && ui.productMode === 'contacts'
+  const contactsMiniAppEnabled = useSyncExternalStore(
+    arkmeContactsMiniAppPref.subscribe,
+    () => arkmeContactsMiniAppPref.isEnabled(contactsAccountKey),
+    () => false,
+  )
+  const contactsNativeMode = contactsMode && !contactsMiniAppEnabled
   const contactsContextRef = useRef({ accountKey: contactsAccountKey, contactsMode })
   contactsContextRef.current = { accountKey: contactsAccountKey, contactsMode }
   const [contactAddSession, setContactAddSession] = useState<{ accountKey: string | undefined }>()
@@ -403,6 +411,7 @@ export function ArkmePersistentSidebar({
     attempt: number
   }>({ userId: authenticatedUserId, recordRevision, attempt: 0 })
   const directoryVisible = !loginMode && ui.calendarOpen !== true
+    && !(contactsMode && contactsMiniAppEnabled)
     && (ui.mode === 'source' || ui.mode === 'bot' || ui.mode === 'arko' || ui.mode === 'notifications' || ui.mode === 'team' || harnessMode || ui.mode === 'dingtalk-archive' || ui.mode === 'wechat-import' || ui.mode === 'arko-home')
   const [preferredSidebarWidth, setPreferredSidebarWidth] = useState<number | undefined>(() => readPersistentSidebarWidth())
   const sidebarRef = useRef<HTMLElement>(null)
@@ -679,14 +688,32 @@ export function ArkmePersistentSidebar({
       taskExpanded
       currentSessionId={currentHarnessSession(sessionState)}
     />
-    <PersistentDirectoryPanel key={`${contactsAccountKey}:contacts`} active={directoryVisible && contactsMode} mode="contacts">
-      <ContactDirectorySurface active={directoryVisible && contactsMode}
+    <PersistentDirectoryPanel key={`${contactsAccountKey}:contacts`} active={directoryVisible && contactsNativeMode} mode="contacts">
+      <ContactDirectorySurface active={directoryVisible && contactsNativeMode}
         accountKey={contactsAccountKey ?? ''} selection={scopedContacts.selection}
         contactsAddedRevision={contactsAddedRevision}
         cacheFresh={contactsDirectoryCache?.fresh ?? false}
         expandedSections={scopedContacts.expandedSections}
         contactProfiles={scopedContacts.contactProfiles}
-        toolbarActions={<ArkmeQuickAddButton
+        toolbarActions={<span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+          {contactsAccountKey !== undefined && <button
+            type="button"
+            data-arkme-contacts-miniapp-try
+            title={tr('切换到云端热更新版联系人小程序，可随时一键切回原版')}
+            onClick={() => { arkmeContactsMiniAppPref.setEnabled(contactsAccountKey, true) }}
+            style={{
+              border: '1px solid var(--arkme-border, #e5e7eb)',
+              borderRadius: 999,
+              background: 'var(--arkme-surface, #fff)',
+              color: '#5b6fe6',
+              padding: '3px 8px',
+              fontSize: 11,
+              fontWeight: 500,
+              cursor: 'pointer',
+              whiteSpace: 'nowrap',
+            }}
+          >{tr('体验新版')}</button>}
+          <ArkmeQuickAddButton
           accountScope={contactsAccountKey}
           notificationActivationRevision={ui.notificationActivationRevision ?? 0}
           onContactAdd={() => { setContactAddSession({ accountKey: contactsAccountKey }) }}
@@ -703,7 +730,7 @@ export function ArkmePersistentSidebar({
             arkmeContactsTab.invalidateDirectoryCache()
             arkmeUi.openBotConversation(bot)
           }}
-        />}
+        /></span>}
         {...(contactsDirectoryCache === undefined ? {} : {
           initialState: contactsDirectoryCache.state,
         })}
@@ -800,9 +827,22 @@ export function ArkmePersistentWorkspace({
   const contactsAccountKey = authState.auth?.status === 'authenticated' ? `${authState.auth.environment}:${String(authState.auth.userId)}` : undefined
   const scopedContacts = arkmeContactsTab.getSnapshotForAccount(contactsAccountKey)
   const contactsMode = ui.mode === 'source' && ui.productMode === 'contacts'
+  const contactsMiniAppEnabled = useSyncExternalStore(
+    arkmeContactsMiniAppPref.subscribe,
+    () => arkmeContactsMiniAppPref.isEnabled(contactsAccountKey),
+    () => false,
+  )
+  const [contactsMiniAppMountedKey, setContactsMiniAppMountedKey] = useState<string>()
+  useEffect(() => {
+    if (!contactsAccountKey || !contactsMiniAppEnabled) {
+      setContactsMiniAppMountedKey(undefined)
+    } else if (contactsMode) {
+      setContactsMiniAppMountedKey(contactsAccountKey)
+    }
+  }, [contactsAccountKey, contactsMiniAppEnabled, contactsMode])
   const webLockedHarness = !startupAuthGateEnabled() && authState.auth?.status !== 'authenticated'
   const harnessVisible = ui.mode === 'harness' || webLockedHarness
-  const nativeHome = ui.mode === 'arko-home' && ui.arkoHomeExecutionMode === 'local' && !webLockedHarness
+  const nativeHome = false
   useEffect(() => {
     if (typeof document === 'undefined') return
     const started = (event: Event) => {
@@ -929,7 +969,7 @@ export function ArkmePersistentWorkspace({
     }}>
       {harnessVisible && !webLockedHarness && <ArkmeHarnessHeaderBar
         accountScope={contactsAccountKey}
-        onReturnHome={() => { arkmeUi.setArkoHomeExecutionMode('local'); arkmeUi.showArkoHome({ resetVisit: true }) }}
+        onReturnHome={() => { arkmeUi.showArkoHome({ resetVisit: true }) }}
         onOpenFullArko={() => { arkmeUi.resumeCloudArko() }}
         onOpenCloudThread={(sessionId, title) => { arkmeUi.showArkoThread(sessionId, title) }}
         onOpenDshSession={targetId => {
@@ -1047,7 +1087,24 @@ export function ArkmePersistentWorkspace({
     {globalLauncherOpen && !conversationActive && (
       <ArkmeGlobalSearchDialog onClose={() => setGlobalLauncherOpen(false)} />
     )}
-    {contactsMode && <div className="arkme-directory-detail-pane" data-arkme-contacts-workspace style={styles.contactsLayer}>
+    {contactsAccountKey && contactsMiniAppEnabled && contactsMiniAppMountedKey === contactsAccountKey && <div
+      data-arkme-contacts-miniapp-layer
+      style={{
+        ...styles.contactsLayer,
+        display: 'flex',
+        visibility: contactsMode ? 'visible' : 'hidden',
+        pointerEvents: contactsMode ? 'auto' : 'none',
+        zIndex: contactsMode ? undefined : 0,
+      }}
+      aria-hidden={contactsMode ? undefined : true}
+    >
+      <ArkmeContactsMiniAppWorkspace
+        key={contactsAccountKey}
+        accountKey={contactsAccountKey}
+        active={contactsMode}
+      />
+    </div>}
+    {contactsMode && !contactsMiniAppEnabled && <div className="arkme-directory-detail-pane" data-arkme-contacts-workspace style={styles.contactsLayer}>
       {scopedContacts.selection.kind !== 'none' && <button type="button" className="arkme-directory-mobile-back" onClick={() => { arkmeContactsTab.clear() }}>{tr("返回联系人目录")}</button>}
       <DirectoryDetailPane
         onBotActivated={bot => {

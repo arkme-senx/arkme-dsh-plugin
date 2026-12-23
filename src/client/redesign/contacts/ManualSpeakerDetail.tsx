@@ -6,6 +6,7 @@ import { arkmeIntlLocale, tr, useArkmeLocale } from '../../locale.js'
 import { arkmeUi } from '../../ui-controller.js'
 import { ManualSpeakerAvatar } from './ManualSpeakerAvatar.js'
 import { UnmarkedSpeakerTokenAvatar } from './UnmarkedSpeakerVisuals.js'
+import { ArkmeSpeakerDingTalkBoundSection } from '../../ArkmeDingTalkBoundViews.js'
 
 type Speaker = Extract<ArkmeDirectoryItem, { kind: 'manual-speaker' }>
 export type ManualSpeakerMembersLoader = (speakerRef: string, signal: AbortSignal) => Promise<ArkmeRecordingSpeakerMembers>
@@ -51,6 +52,7 @@ function SpeakerDetail({ speaker, load, onOpenRecording }: {
           <span className="arkme-manual-speaker-muted">{tr('手动说话人')}</span>
         </div>
       </header>
+      <ArkmeSpeakerDingTalkBoundSection speakerRef={speaker.speakerRef} speakerName={speaker.displayName} />
       <section className="arkme-contact-profile-section">
         <h2 className="arkme-contact-profile-section-title">{tr('录音出现记录')}</h2>
         {loading && <p role="status" className="arkme-manual-speaker-muted">{tr(value ? '正在更新…' : '正在读取录音出现记录…')}</p>}

@@ -813,6 +813,28 @@ export interface ArkmeMiniAppSDK {
       /** High-sensitivity Team Intake administration mutations such as projects, knowledge docs, intake specs, form bindings, and connector tokens (requires team_intake:manage + team_intake:read, range=selected_teams|all; team admins only). */
       manage(params: { action: string; payload?: Record<string, unknown> }): Promise<Record<string, unknown>>
     }
+    contacts: {
+      /** Official system Contacts read-only queries (requires trust_tier="system", system_slug="contacts", scope="system:contacts", range="all"). */
+      query(params: { action: string; payload?: Record<string, unknown> }): Promise<Record<string, unknown>>
+      /** Official system Contacts mutations (requires trust_tier="system", system_slug="contacts", scope="system:contacts", range="all"). */
+      mutate(params: { action: string; payload?: Record<string, unknown> }): Promise<Record<string, unknown>>
+    }
+    wechatImport: {
+      /** Read-only queries against the signed-in account's imported WeChat archive (requires wechat_import:read, range=all). */
+      query(params: { action: string; params?: Record<string, unknown> }): Promise<Record<string, unknown>>
+      /** Management operations for imported WeChat archive batches (requires wechat_import:manage + wechat_import:read, range=all). */
+      manage(params: { action: string; params?: Record<string, unknown> }): Promise<Record<string, unknown>>
+    }
+    dingtalkArchive: {
+      /** Read-only queries against the signed-in account's strict_isolated DingTalk archive (requires dingtalk_archive:read, range=all). */
+      query(params: { action: string; params?: Record<string, unknown> }): Promise<Record<string, unknown>>
+      /** Management operations such as two-step rollback preview/execute on DingTalk archive batches (requires dingtalk_archive:manage + dingtalk_archive:read, range=all). */
+      manage(params: { action: string; params?: Record<string, unknown> }): Promise<Record<string, unknown>>
+    }
+  }
+  host?: {
+    getSupportedActions(): Promise<{ actions: string[] }>
+    dispatchAction(params: { action: string; payload?: Record<string, unknown>; dismiss?: boolean }): Promise<{ status: string; invalidated_scopes?: string[] }>
   }
   room: {
     getContext(): Promise<MiniAppRoomContext>
@@ -943,7 +965,71 @@ export interface ArkmeMiniAppSDK {
     /** End an activity and flush its summary and action chunks (optional activity:write; gracefully returns ok=false when denied/paused). */
     end(params: MiniAppActivityEndInput): Promise<MiniAppActivityEndResult>
   }
-  onEvent(event: 'data.changed' | 'theme.changed' | 'layout.changed' | 'storage.migration_required' | 'lifecycle.foreground' | 'lifecycle.background' | 'ai.stream.chunk' | 'pipeline.progress' | 'room.changed' | 'room.realtime' | 'nav.back' | 'ui.pullRefresh', listener: (payload: unknown) => void): () => void
+  conversation?: {
+    getContext(): Promise<{
+      mounted_in_conversation: boolean
+      conversation_kind?: 'direct' | 'group' | 'quick_note' | (string & {})
+      space_id?: string
+      title_hint?: string
+      self?: {
+        member_token: string
+        display_name: string
+        avatar_url?: string
+        role?: string
+        is_group_owner?: boolean
+        is_self?: boolean
+      } | null
+    }>
+    getMountSettings(): Promise<Record<string, unknown>>
+    openMountPicker(): Promise<Record<string, unknown>>
+    pickContext(params?: { kind?: 'direct' | 'group' | 'quick_note' | (string & {}) }): Promise<{ selected: boolean; cancelled?: boolean; conversation_kind?: string; space_id?: string; title_hint?: string }>
+    listSpaces(params?: { kind?: string; limit?: number }): Promise<{ items: Array<Record<string, unknown>> }>
+    listMembers(params?: { space_id?: string; cursor?: string; limit?: number }): Promise<{ items: Array<Record<string, unknown>>; next_cursor?: string; has_more?: boolean; total_count?: number }>
+    collection: {
+      query(params: {
+        collection: string
+        space_id?: string
+        tags?: string[]
+        sort_start?: string
+        sort_end?: string
+        order?: 'asc' | 'desc'
+        limit?: number
+        cursor?: string
+      }): Promise<{ items: Array<Record<string, unknown>>; latest_seq: number; has_more: boolean; next_cursor?: string }>
+      upsert(params: {
+        collection: string
+        doc_id: string
+        payload: Record<string, unknown>
+        space_id?: string
+        sort_key?: string
+        tags?: string[]
+        expected_version?: number
+        idempotency_key?: string
+        search?: Record<string, unknown>
+        chat_card?: Record<string, unknown>
+        member_notification?: Record<string, unknown>
+      }): Promise<Record<string, unknown>>
+      delete(params: {
+        collection: string
+        doc_id: string
+        space_id?: string
+        expected_version?: number
+        idempotency_key?: string
+      }): Promise<Record<string, unknown>>
+      sync(params: {
+        since_seq: number
+        collection?: string
+        space_id?: string
+        limit?: number
+      }): Promise<{ changes: Array<Record<string, unknown>>; latest_seq: number; full_resync_required?: boolean }>
+      resync(params: {
+        collection: string
+        space_id?: string
+        limit?: number
+      }): Promise<{ items: Array<Record<string, unknown>>; latest_seq: number }>
+    }
+  }
+  onEvent(event: 'data.changed' | 'theme.changed' | 'layout.changed' | 'storage.migration_required' | 'lifecycle.foreground' | 'lifecycle.background' | 'ai.stream.chunk' | 'pipeline.progress' | 'room.changed' | 'room.realtime' | 'conversation.changed' | 'nav.back' | 'ui.pullRefresh', listener: (payload: unknown) => void): () => void
 }
 
 export type ArkmeMiniAppUI = Pick<ArkmeMiniAppSDK['ui'], 'confirm' | 'actionSheet' | 'pickTime' | 'pickDate' | 'pickOption' | 'setBackButton' | 'stopPullRefresh'> & {

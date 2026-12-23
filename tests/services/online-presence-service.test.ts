@@ -17,7 +17,8 @@ import { ContactDirectoryService } from '../../src/services/contact-directory-se
 import { mergeDirectorySource } from '../../src/services/conversation-directory-service.js'
 import { ArkmePluginError, type ServiceRuntime } from '../../src/services/service.js'
 import { SourceService } from '../../src/services/source-service.js'
-import type { ArkmeSourceItem, ArkmeSourceList } from '../../src/types.js'
+import { TeamAppService } from '../../src/services/team-app-service.js'
+import type { ArkmeGroupMemberPresenceBatch, ArkmeSourceItem, ArkmeSourceList } from '../../src/types.js'
 
 const tempDirs: string[] = []
 
@@ -33,6 +34,7 @@ function makeRuntime(overrides: Partial<ServiceRuntime> = {}): ServiceRuntime {
     config: { environment: 'test', chatMemberJoinEventsEnabled: false },
     stateStore: { uniqueCode: vi.fn(async () => 'test-secret-signing-key') },
     requireSession: vi.fn(async () => session),
+    accountScopedSession: vi.fn(async () => session),
     requestScope: vi.fn((userId: number) => `test:${String(userId)}`),
     readRevision: vi.fn(() => 1),
     authenticatedChatPost: vi.fn(async () => ({ items: [] })),
@@ -419,6 +421,254 @@ describe('ChatService.sourceMembersPresence', () => {
     const teamMemberRef = await seal(100, 'grp-team', 3002)
     const delegatedRes = await chatService.sourceMembersPresence(delegatedGroup, [teamMemberRef])
     expect(delegatedRes).toEqual({ displayMode: 'full', items: {}, failedMemberRefs: [] })
+    expect(post).not.toHaveBeenCalled()
+  })
+})
+
+describe('TeamAppService team.app.presence fail-closed contract', () => {
+  function setupTeamAppService(authenticatedChatPost: ReturnType<typeof vi.fn>) {
+    const runtime = makeRuntime({ authenticatedChatPost })
+    const service = new TeamAppService(runtime, {
+      publicAvatarPresentationsByArkmeIds: vi.fn(async () => new Map()),
+    })
+    const seal = (kind: string, value: Record<string, unknown>, actor = 100) =>
+      (service as unknown as { ref(k: string, v: Record<string, unknown>, a: number): Promise<string> }).ref(kind, value, actor)
+    return { runtime, service, seal }
+  }
+
+  it('queries team_id presence for team-side conversation personRefs, skips self, and rejects external side fail-closed', async () => {
+    const calls: Array<{ user_ids: number[]; team_id?: number | string; chat_session_uid?: string }> = []
+    const post = vi.fn(async (_path: string, body: unknown) => {
+      const payload = body as { user_ids: number[]; team_id?: number | string; chat_session_uid?: string }
+      calls.push(payload)
+      return {
+        display_mode: 'full',
+        items: [{ user_id: 201, tier: 'online', activity_bucket: 'now' }],
+      }
+    })
+    const { service, seal } = setupTeamAppService(post)
+    const teamRef = await seal('team', { team_id: 88 })
+    const otherTeamRef = await seal('team', { team_id: 99 })
+    const teamConvRef = await seal('conversation', { conversation_uid: 'conv-1', side: 'team', team_id: 88 })
+    const extConvRef = await seal('conversation', { conversation_uid: 'conv-1', side: 'external', team_id: 88 })
+    const selfRef = await seal('person', { conversation_uid: 'conv-1', side: 'team', team_id: 88, presence_eligible: true, user_id: 100 })
+    const peerRef = await seal('person', { conversation_uid: 'conv-1', side: 'team', team_id: 88, presence_eligible: true, user_id: 201 })
+    const visitorRef = await seal('person', { conversation_uid: 'conv-1', side: 'team', user_id: 301 })
+    const crossTeamPersonRef = await seal('person', { conversation_uid: 'conv-1', side: 'team', team_id: 99, presence_eligible: true, user_id: 203 })
+    const otherConvRef = await seal('person', { conversation_uid: 'conv-2', side: 'team', team_id: 88, presence_eligible: true, user_id: 202 })
+
+    const res = await service.execute('team.app.presence', {
+      teamRef,
+      conversationRef: teamConvRef,
+      targetRefs: [selfRef, peerRef],
+    }) as ArkmeGroupMemberPresenceBatch
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toEqual({ user_ids: [201], team_id: 88 })
+    expect(calls[0]!.chat_session_uid).toBeUndefined()
+    expect(res.items[peerRef]).toEqual({ tier: 'online', activityBucket: 'now' })
+    expect(res.items[selfRef]).toBeUndefined()
+
+    // External side fails closed without hitting backend.
+    const extRes = await service.execute('team.app.presence', {
+      teamRef,
+      conversationRef: extConvRef,
+      targetRefs: [peerRef],
+    }) as ArkmeGroupMemberPresenceBatch
+    expect(extRes).toEqual({ displayMode: 'full', items: {}, failedMemberRefs: [] })
+    expect(calls).toHaveLength(1)
+
+    // Cross-conversation personRef is rejected before hitting backend.
+    await expect(service.execute('team.app.presence', {
+      teamRef,
+      conversationRef: teamConvRef,
+      targetRefs: [otherConvRef],
+    })).rejects.toThrow()
+
+    // External visitor personRef (missing presence_eligible) is rejected fail-closed without hitting backend.
+    await expect(service.execute('team.app.presence', {
+      teamRef,
+      conversationRef: teamConvRef,
+      targetRefs: [visitorRef],
+    })).rejects.toThrow()
+
+    // Cross-team conversationRef / teamRef mismatch is rejected before hitting backend.
+    await expect(service.execute('team.app.presence', {
+      teamRef: otherTeamRef,
+      conversationRef: teamConvRef,
+      targetRefs: [peerRef],
+    })).rejects.toThrow()
+
+    // Cross-team personRef is rejected before hitting backend.
+    await expect(service.execute('team.app.presence', {
+      teamRef,
+      conversationRef: teamConvRef,
+      targetRefs: [crossTeamPersonRef],
+    })).rejects.toThrow()
+
+    expect(calls).toHaveLength(1)
+  })
+
+  it('aborts multi-chunk fetch immediately on auth-http-401 and auth-http-403', async () => {
+    for (const [code, status] of [['auth-http-401', 401], ['auth-http-403', 403]] as const) {
+      let calls = 0
+      const post = vi.fn(async (_path: string, body: unknown) => {
+        calls += 1
+        if (calls === 2) throw new ArkmePluginError(code, 'unauthorized', false, status)
+        const payload = body as { user_ids: number[] }
+        return { display_mode: 'full', items: [{ user_id: payload.user_ids[0], tier: 'online', activity_bucket: 'now' }] }
+      })
+      const { service, seal } = setupTeamAppService(post)
+      const teamRef = await seal('team', { team_id: 91 })
+      const refs: string[] = []
+      for (let uid = 6001; uid <= 6250; uid++) {
+        refs.push(await seal('member', { team_id: 91, user_id: uid }))
+      }
+      await expect(service.execute('team.app.presence', { teamRef, targetRefs: refs })).rejects.toThrow('unauthorized')
+      expect(calls).toBe(2)
+    }
+  })
+
+  it('aborts remaining chunks and discards prior items on scope_revoked, rethrows 1001, and preserves partial failures on 1002', async () => {
+    let chunk = 0
+    const post = vi.fn(async (_path: string, body: unknown) => {
+      chunk += 1
+      const payload = body as { user_ids: number[] }
+      if (chunk === 1) {
+        return { display_mode: 'full', items: [{ user_id: payload.user_ids[0], tier: 'online', activity_bucket: 'now' }] }
+      }
+      return { display_mode: 'full', scope_revoked: true, items: [] }
+    })
+    const { service, seal } = setupTeamAppService(post)
+    const teamRef = await seal('team', { team_id: 99 })
+    const refs: string[] = []
+    for (let uid = 3001; uid <= 3250; uid++) {
+      refs.push(await seal('member', { team_id: 99, user_id: uid }))
+    }
+
+    const revokedRes = await service.execute('team.app.presence', { teamRef, targetRefs: refs }) as ArkmeGroupMemberPresenceBatch
+    expect(post).toHaveBeenCalledTimes(2)
+    expect(revokedRes).toEqual({ displayMode: 'full', scopeRevoked: true, items: {}, failedMemberRefs: [] })
+
+    // 1001 InvalidParam must throw authoritatively without retrying without team_id.
+    const post1001 = vi.fn(async () => { throw new ArkmePluginError('arkme-code-1001', 'invalid param', false, 400) })
+    const h1001 = setupTeamAppService(post1001)
+    const tRef1 = await h1001.seal('team', { team_id: 77 })
+    const mRef1 = await h1001.seal('member', { team_id: 77, user_id: 4001 })
+    await expect(h1001.service.execute('team.app.presence', { teamRef: tRef1, targetRefs: [mRef1] })).rejects.toThrow('invalid param')
+    expect(post1001).toHaveBeenCalledTimes(1)
+
+    // Partial chunk 1002 ServerBusy reports failedMemberRefs while preserving chunk 1 items.
+    let part = 0
+    const post1002 = vi.fn(async (_path: string, body: unknown) => {
+      part += 1
+      const payload = body as { user_ids: number[] }
+      if (part === 2) throw new ArkmePluginError('arkme-code-1002', 'busy', true, 503)
+      return { display_mode: 'full', items: [{ user_id: payload.user_ids[0], tier: 'push_reachable', activity_bucket: 'today' }] }
+    })
+    const h1002 = setupTeamAppService(post1002)
+    const tRef2 = await h1002.seal('team', { team_id: 78 })
+    const mRefs2: string[] = []
+    for (let uid = 5001; uid <= 5150; uid++) mRefs2.push(await h1002.seal('member', { team_id: 78, user_id: uid }))
+    const partialRes = await h1002.service.execute('team.app.presence', { teamRef: tRef2, targetRefs: mRefs2 }) as ArkmeGroupMemberPresenceBatch
+    expect(Object.keys(partialRes.items)).toHaveLength(1)
+    expect(partialRes.failedMemberRefs).toHaveLength(50)
+  })
+
+  it('preserves team_id across team.app.send -> team.app.receipts -> team.app.presence without leaking team_id upstream', async () => {
+    const teamPosts: Array<{ path: string; body: Record<string, unknown> }> = []
+    const chatPosts: Array<{ path: string; body: Record<string, unknown> }> = []
+    const runtime = makeRuntime({
+      authenticatedTeamPost: vi.fn(async (path: string, body: unknown) => {
+        const record = body as Record<string, unknown>
+        teamPosts.push({ path, body: record })
+        if (path.endsWith('/conversations/messages/send')) {
+          return {
+            message_uid: 'msg-sent-1',
+            seq: 12,
+            revision: 1,
+            side: 'team',
+            own: true,
+            state: 'published',
+            created_at: 1_700_000_000_000,
+            actor_user_id: 100,
+            sender: { user_id: 100, nickname: '我', side: 'team' },
+            record: { status: 'available', version: 1, text_content: 'hello', template_kind: 1 },
+          }
+        }
+        if (path.endsWith('/conversations/read-receipts/query')) {
+          return {
+            summary: { read_count: 1, unread_count: 1, recipient_count: 2 },
+            visitor_read: false,
+            has_more: false,
+            sender_excluded: true,
+            members: [
+              { user_id: 201, identity: { nickname: '同事甲' }, read: false },
+            ],
+          }
+        }
+        return {}
+      }),
+      authenticatedChatPost: vi.fn(async (path: string, body: unknown) => {
+        chatPosts.push({ path, body: body as Record<string, unknown> })
+        return {
+          display_mode: 'full',
+          items: [{ user_id: 201, tier: 'online', activity_bucket: 'now' }],
+        }
+      }),
+    })
+    const service = new TeamAppService(runtime, {
+      publicAvatarPresentationsByArkmeIds: vi.fn(async () => new Map()),
+    })
+    const seal = (kind: string, value: Record<string, unknown>, actor = 100) =>
+      (service as unknown as { ref(k: string, v: Record<string, unknown>, a: number): Promise<string> }).ref(kind, value, actor)
+    const teamRef = await seal('team', { team_id: 88 })
+    const convRef = await seal('conversation', { conversation_uid: 'conv-send-1', side: 'team', team_id: 88 })
+
+    const sent = await service.execute('team.app.send', {
+      conversationRef: convRef,
+      clientUid: 'client-1',
+      expectedReplySeq: 11,
+      content: { text_content: 'hello', template_kind: 1 },
+    }) as { message: { ref: string } }
+    // Upstream send payload must NOT include sealed team_id.
+    expect(teamPosts[0]!.body.team_id).toBeUndefined()
+
+    const receipts = await service.execute('team.app.receipts', {
+      messageRef: sent.message.ref,
+    }) as { members: Array<{ personRef?: string; presenceEligible?: boolean }> }
+    const memberRef = receipts.members[0]?.personRef
+    expect(receipts.members[0]?.presenceEligible).toBe(true)
+    expect(memberRef).toBeTruthy()
+
+    const presence = await service.execute('team.app.presence', {
+      teamRef,
+      conversationRef: convRef,
+      targetRefs: [memberRef!],
+    }) as ArkmeGroupMemberPresenceBatch
+    expect(chatPosts).toHaveLength(1)
+    expect(chatPosts[0]!.body).toEqual({ user_ids: [201], team_id: 88 })
+    expect(presence.items[memberRef!]).toEqual({ tier: 'online', activityBucket: 'now' })
+  })
+
+  it('rejects cross-environment team, conversation, person, and member refs before hitting upstream', async () => {
+    const post = vi.fn(async () => ({ display_mode: 'full', items: [] }))
+    const { service, seal } = setupTeamAppService(post)
+    // Seal valid 'test' refs and cross-environment 'prod' refs for the SAME viewer ID (100).
+    const testTeamRef = await seal('team', { team_id: 88 })
+    const testConvRef = await seal('conversation', { conversation_uid: 'conv-1', side: 'team', team_id: 88 })
+    const testPersonRef = await seal('person', { conversation_uid: 'conv-1', side: 'team', team_id: 88, presence_eligible: true, user_id: 201 })
+    const testMemberRef = await seal('member', { team_id: 88, user_id: 201 })
+
+    const codec = (service as unknown as { codec: { seal(k: string, v: Record<string, unknown>): Promise<string> } }).codec
+    const prodTeamRef = await codec.seal('team-app-team', { team_id: 88, viewer: 100, environment: 'prod' })
+    const prodConvRef = await codec.seal('team-app-conversation', { conversation_uid: 'conv-1', side: 'team', team_id: 88, viewer: 100, environment: 'prod' })
+    const prodPersonRef = await codec.seal('team-app-person', { conversation_uid: 'conv-1', side: 'team', team_id: 88, presence_eligible: true, user_id: 201, viewer: 100, environment: 'prod' })
+    const prodMemberRef = await codec.seal('team-app-member', { team_id: 88, user_id: 201, viewer: 100, environment: 'prod' })
+
+    await expect(service.execute('team.app.presence', { teamRef: prodTeamRef, targetRefs: [testMemberRef] })).rejects.toThrow()
+    await expect(service.execute('team.app.presence', { teamRef: testTeamRef, conversationRef: prodConvRef, targetRefs: [testPersonRef] })).rejects.toThrow()
+    await expect(service.execute('team.app.presence', { teamRef: testTeamRef, conversationRef: testConvRef, targetRefs: [prodPersonRef] })).rejects.toThrow()
+    await expect(service.execute('team.app.presence', { teamRef: testTeamRef, targetRefs: [prodMemberRef] })).rejects.toThrow()
     expect(post).not.toHaveBeenCalled()
   })
 })

@@ -24,6 +24,7 @@ export type TeamAppOperation = `team.app.${
   | 'internal-group.prepare'
   | 'public-card' | 'member-candidates' | 'members.add' | 'members.add-recover' | 'members.add-retry' | 'members.add-ack'
   | 'world.view'
+  | 'presence'
   | 'local-mark.capabilities' | 'local-mark.list' | 'local-mark.change'
 }`
 export type TeamSide = 'team' | 'external'
@@ -37,13 +38,14 @@ export interface TeamIdentity {
   nickname: string; imageRef?: string; imageKey?: string
   avatarFallback?: import('./types.js').ArkmeGroupAvatarFallback
   /** Viewer-scoped identity; never a display-name match or a public account id. */
-  personKey?: string; personRef?: string; isMe?: boolean
+  personKey?: string; personRef?: string; isMe?: boolean; presenceEligible?: boolean
   publicNickname?: string
   /** Current entitlement from the identity's member_type, never inferred from missing data. */
   memberType?: 'free' | 'vip' | 'svip' | 'unknown'
 }
 export interface TeamChannel {
   entryKey?: string
+  teamKey?: string
   avatar?: ArkmeTeamAvatar
   teamRef: string; name: string; jotmoId: string; imageRef?: string; imageKey?: string; publicRef: string
   link: string; enabled: boolean; revision: number; canManage: boolean

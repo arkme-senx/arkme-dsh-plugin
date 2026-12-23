@@ -60,12 +60,17 @@ const VALID_SCOPES = new Set<MiniAppPermissionScope>([
   'anniversary:manage',
   'day_review:read',
   'day_review:write',
+  'entity:read',
+  'entity:write',
+  'entity:manage',
   'team_agent:read',
   'team_agent:write',
   'team_agent:manage',
   'team_intake:read',
   'team_intake:write',
   'team_intake:manage',
+  'dingtalk_archive:bind',
+  'dingtalk_archive:bound_read',
   'recording:read',
   'call:read',
   'chat:read',
@@ -75,6 +80,37 @@ const VALID_SCOPES = new Set<MiniAppPermissionScope>([
   'conversation:state',
   'notification:send',
   'activity:write',
+  'wechat_import:read',
+  'wechat_import:manage',
+  'dingtalk_archive:read',
+  'dingtalk_archive:manage',
+])
+
+const STRICT_ISOLATED_FORBIDDEN_SCOPES = new Set<string>([
+  'activity:write',
+  'ai:complete',
+  'ai:embed',
+  'ai:multimodal',
+  'ai:media_gen',
+  'pipeline:run',
+  'notification:send',
+  'room:session',
+  'room:state',
+  'conversation:mount',
+  'conversation:state',
+  'storage:team',
+  'hardware:team',
+  'hardware:control',
+  'team_agent:read',
+  'team_agent:write',
+  'team_agent:manage',
+  'team_intake:read',
+  'team_intake:write',
+  'team_intake:manage',
+])
+
+const SYSTEM_ONLY_SCOPES = new Set<MiniAppPermissionScope>([
+  'system:contacts',
 ])
 
 const ROOM_SCOPES = new Set<string>(['room:session', 'room:state'])
@@ -286,7 +322,10 @@ export function isValidMiniAppExtensionID(extensionId: string): boolean {
   return extensionId.length >= 2 && extensionId.length <= 63 && RFC1123_LABEL_RE.test(extensionId)
 }
 
-export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManifestV0; errors: MiniAppValidationIssue[] } {
+export function validateMiniAppManifest(
+  raw: unknown,
+  options?: { allowSystemScopes?: boolean },
+): { manifest?: MiniAppManifestV0; errors: MiniAppValidationIssue[] } {
   const errors: MiniAppValidationIssue[] = []
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { errors: [{ severity: 'error', code: 'manifest_invalid', path: 'manifest.json', message: 'manifest.json 必须是 JSON 对象' }] }
@@ -354,7 +393,10 @@ export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManif
         errors.push({ severity: 'error', code: 'manifest_permission_item', path: `manifest.json#permissions[${i}]`, message: '权限项必须为对象' })
         continue
       }
-      const validScope = typeof p.scope === 'string' && VALID_SCOPES.has(p.scope as MiniAppPermissionScope)
+      const validScope = typeof p.scope === 'string' && (
+        VALID_SCOPES.has(p.scope as MiniAppPermissionScope) ||
+        (options?.allowSystemScopes === true && SYSTEM_ONLY_SCOPES.has(p.scope as MiniAppPermissionScope))
+      )
       if (!validScope) {
         errors.push({ severity: 'error', code: 'manifest_permission_scope', path: `manifest.json#permissions[${i}]`, message: `未知权限 scope: ${String(p.scope)}` })
       } else if (declaredScopes.has(p.scope as string)) {
@@ -401,6 +443,102 @@ export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManif
         code: 'manifest_team_intake_permission_missing',
         path: 'manifest.json#permissions',
         message: '当 team_intake:write 或 team_intake:manage 声明为必需（required: true）时，team_intake:read 也必须声明为必需（required: true）',
+      })
+    }
+
+    const rawPrivacyTier = obj.privacy_tier
+    if (rawPrivacyTier !== undefined && rawPrivacyTier !== 'standard' && rawPrivacyTier !== 'strict_isolated') {
+      errors.push({
+        severity: 'error',
+        code: 'manifest_privacy_tier_invalid',
+        path: 'manifest.json#privacy_tier',
+        message: 'privacy_tier 仅支持 standard 或 strict_isolated',
+      })
+    }
+    const isStrictIsolated = rawPrivacyTier === 'strict_isolated'
+    if (isStrictIsolated) {
+      if (typeof obj.min_bridge_version !== 'string' || !semver.valid(obj.min_bridge_version) || semver.lt(obj.min_bridge_version, '2.5.0')) {
+        errors.push({
+          severity: 'error',
+          code: 'manifest_strict_isolated_min_bridge_too_low',
+          path: 'manifest.json#min_bridge_version',
+          message: '声明 privacy_tier="strict_isolated" 的小程序要求 min_bridge_version >= 2.5.0',
+        })
+      }
+      for (const s of seen) {
+        if (STRICT_ISOLATED_FORBIDDEN_SCOPES.has(s)) {
+          errors.push({
+            severity: 'error',
+            code: 'manifest_strict_isolated_scope_forbidden',
+            path: 'manifest.json#permissions',
+            message: `privacy_tier="strict_isolated" 禁止声明权限: ${s}`,
+          })
+        }
+      }
+      if (obj.activity_spec !== undefined || obj.ai !== undefined || obj.pipelines !== undefined || obj.room !== undefined || obj.conversation !== undefined) {
+        errors.push({
+          severity: 'error',
+          code: 'manifest_strict_isolated_decl_forbidden',
+          path: 'manifest.json',
+          message: 'privacy_tier="strict_isolated" 禁止配置 activity_spec、ai、pipelines、room 或 conversation',
+        })
+      }
+    }
+
+    const hasWechatImport = seen.has('wechat_import:read') || seen.has('wechat_import:manage')
+    const hasDingtalkArchive = seen.has('dingtalk_archive:read') || seen.has('dingtalk_archive:manage')
+    if (hasWechatImport && hasDingtalkArchive) {
+      errors.push({
+        severity: 'error',
+        code: 'manifest_chat_import_sources_mutually_exclusive',
+        path: 'manifest.json#permissions',
+        message: '单个小程序禁止同时声明 wechat_import:* 与 dingtalk_archive:* 权限',
+      })
+    }
+    if (seen.has('wechat_import:manage') && !seen.has('wechat_import:read')) {
+      errors.push({
+        severity: 'error',
+        code: 'manifest_chat_import_permission_missing',
+        path: 'manifest.json#permissions',
+        message: '声明 wechat_import:manage 权限时必须同时声明 wechat_import:read',
+      })
+    } else if (requiredByScope.get('wechat_import:manage') === true && requiredByScope.get('wechat_import:read') !== true) {
+      errors.push({
+        severity: 'error',
+        code: 'manifest_chat_import_permission_missing',
+        path: 'manifest.json#permissions',
+        message: '当 wechat_import:manage 为必需权限时，wechat_import:read 也必须为必需权限',
+      })
+    }
+    if (seen.has('dingtalk_archive:manage') && !seen.has('dingtalk_archive:read')) {
+      errors.push({
+        severity: 'error',
+        code: 'manifest_chat_import_permission_missing',
+        path: 'manifest.json#permissions',
+        message: '声明 dingtalk_archive:manage 权限时必须同时声明 dingtalk_archive:read',
+      })
+    } else if (requiredByScope.get('dingtalk_archive:manage') === true && requiredByScope.get('dingtalk_archive:read') !== true) {
+      errors.push({
+        severity: 'error',
+        code: 'manifest_chat_import_permission_missing',
+        path: 'manifest.json#permissions',
+        message: '当 dingtalk_archive:manage 为必需权限时，dingtalk_archive:read 也必须为必需权限',
+      })
+    }
+    if (hasDingtalkArchive && !isStrictIsolated) {
+      errors.push({
+        severity: 'error',
+        code: 'manifest_dingtalk_archive_requires_strict_isolated',
+        path: 'manifest.json#privacy_tier',
+        message: '声明 dingtalk_archive:* 权限的小程序必须同时声明 privacy_tier="strict_isolated"',
+      })
+    }
+    if ((hasWechatImport || hasDingtalkArchive) && (typeof obj.min_bridge_version !== 'string' || !semver.valid(obj.min_bridge_version) || semver.lt(obj.min_bridge_version, '2.5.0'))) {
+      errors.push({
+        severity: 'error',
+        code: 'manifest_chat_import_min_bridge_too_low',
+        path: 'manifest.json#min_bridge_version',
+        message: '声明微信或钉钉聊天记录导入权限的小程序要求 min_bridge_version >= 2.5.0',
       })
     }
 
@@ -1337,12 +1475,22 @@ export function extractMiniAppScopesFromCode(source: string): MiniAppPermissionS
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})anniversary(?:${dot})(?:analysis(?:${dot})(?:refresh|stop)|model(?:${dot})activate)\b|['"]mp\.data\.anniversary\.(?:analysis\.(?:refresh|stop)|model\.activate)['"]`, 'g'), 'anniversary:manage'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})dayReview(?:${dot})(?:capabilities|monthStatus|state|result|models|prompts|source|evidence)\b|['"]mp\.data\.dayReview\.(?:capabilities|monthStatus|state|result|models|prompts|source|evidence)['"]`, 'g'), 'day_review:read'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})dayReview(?:${dot})(?:create|resume)\b|['"]mp\.data\.dayReview\.(?:create|resume)['"]`, 'g'), 'day_review:write'],
+    [new RegExp(String.raw`\bmp(?:${dot})(?:data(?:${dot})entity(?:${dot})(?:home(?:${dot})page|detail(?:${dot})get|records(?:${dot})list|cleanup(?:${dot})(?:overview|scanStatus|items))|ui(?:${dot})openRelationshipDossier)\b|['"]mp\.(?:data\.entity\.(?:home\.page|detail\.get|records\.list|cleanup\.(?:overview|scanStatus|items))|ui\.openRelationshipDossier)['"]`, 'g'), 'entity:read'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})entity(?:${dot})(?:update|delete)\b|['"]mp\.data\.entity\.(?:update|delete)['"]`, 'g'), 'entity:write'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})entity(?:${dot})cleanup(?:${dot})(?:scanStart|applyReversible|mergeDuplicates|rollback)\b|['"]mp\.data\.entity\.cleanup\.(?:scanStart|applyReversible|mergeDuplicates|rollback)['"]`, 'g'), 'entity:manage'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})teamAgent(?:${dot})query\b|['"]mp\.data\.teamAgent\.query['"]`, 'g'), 'team_agent:read'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})teamAgent(?:${dot})mutate\b|['"]mp\.data\.teamAgent\.mutate['"]`, 'g'), 'team_agent:write'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})teamAgent(?:${dot})manage\b|['"]mp\.data\.teamAgent\.manage['"]`, 'g'), 'team_agent:manage'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})teamIntake(?:${dot})query\b|['"]mp\.data\.teamIntake\.query['"]`, 'g'), 'team_intake:read'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})teamIntake(?:${dot})mutate\b|['"]mp\.data\.teamIntake\.mutate['"]`, 'g'), 'team_intake:write'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})teamIntake(?:${dot})manage\b|['"]mp\.data\.teamIntake\.manage['"]`, 'g'), 'team_intake:manage'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})contacts(?:${dot})(?:query|mutate)\b|['"]mp\.data\.contacts\.(?:query|mutate)['"]`, 'g'), 'system:contacts'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})dingtalkArchive(?:${dot})(?:bindQuery|bindMutate)\b|['"]mp\.data\.dingtalkArchive\.(?:bindQuery|bindMutate)['"]`, 'g'), 'dingtalk_archive:bind'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})dingtalkArchive(?:${dot})(?:boundQuery|boundMutate)\b|['"]mp\.data\.dingtalkArchive\.(?:boundQuery|boundMutate)['"]`, 'g'), 'dingtalk_archive:bound_read'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})wechatImport(?:${dot})query\b|['"]mp\.data\.wechatImport\.query['"]`, 'g'), 'wechat_import:read'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})wechatImport(?:${dot})manage\b|['"]mp\.data\.wechatImport\.manage['"]`, 'g'), 'wechat_import:manage'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})dingtalkArchive(?:${dot})query\b|['"]mp\.data\.dingtalkArchive\.query['"]`, 'g'), 'dingtalk_archive:read'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})dingtalkArchive(?:${dot})manage\b|['"]mp\.data\.dingtalkArchive\.manage['"]`, 'g'), 'dingtalk_archive:manage'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})recording(?:${dot})(?:query|batchGet|transcript|summaries|summaryRead|resolveSpeakers)\b|['"]mp\.data\.recording\.(?:query|batchGet|transcript|summaries|summaryRead|resolveSpeakers)['"]`, 'g'), 'recording:read'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})call(?:${dot})(?:query|batchGet|transcript)\b|['"]mp\.data\.call\.(?:query|batchGet|transcript)['"]`, 'g'), 'call:read'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})chat(?:${dot})(?:listConversations|queryConversations|resolveConversations|queryMessages|searchMessages|batchGetMessages|readContext|listMembers|listMessageSources|readMessageChanges|readMessageContent|stats)\b|['"]mp\.data\.chat\.(?:listConversations|queryConversations|resolveConversations|queryMessages|searchMessages|batchGetMessages|readContext|listMembers|listMessageSources|readMessageChanges|readMessageContent|stats)['"]`, 'g'), 'chat:read'],
@@ -1633,7 +1781,10 @@ function scanCSSMobileUXWarnings(
   return { smallInputFont, fixedWideBody, hardcodedThemeColors, usesArkmeThemeToken }
 }
 
-export function verifyMiniAppDirectory(distDir: string, options?: { archiveBytes?: number }): MiniAppVerificationReport {
+export function verifyMiniAppDirectory(
+  distDir: string,
+  options?: { archiveBytes?: number; allowSystemScopes?: boolean },
+): MiniAppVerificationReport {
   const errors: MiniAppValidationIssue[] = []
   const warnings: MiniAppValidationIssue[] = []
   let fileCount = 0
@@ -1703,7 +1854,7 @@ export function verifyMiniAppDirectory(distDir: string, options?: { archiveBytes
   } else {
     try {
       const parsed = JSON.parse(readFileSync(path.join(distDir, 'manifest.json'), 'utf8'))
-      const res = validateMiniAppManifest(parsed)
+      const res = validateMiniAppManifest(parsed, options?.allowSystemScopes ? { allowSystemScopes: true } : undefined)
       errors.push(...res.errors)
       manifest = res.manifest
     } catch (err) {

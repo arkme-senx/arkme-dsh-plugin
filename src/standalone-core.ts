@@ -19,8 +19,12 @@ import { createArkmeExtensionPreviewReadHandler } from './extensions/preview-rou
 import {
   ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS,
   resolveExtensionTrustedSigningKeys,
+  resolveOfficialTrustedSigningKeys,
+  resolveSystemTrustedSigningKeys,
 } from './extensions/trusted-signing-keys.js'
 import { ArkmeDesktopMiniAppRuntime, launchSystemBrowserUrl, openTrustedTaskFormExternalUrl } from './miniapps/desktop-runtime.js'
+import { createDesktopChatArchiveBridge } from './miniapps/chat-import-host-bridge.js'
+import { createDesktopSystemAccountBridge } from './miniapps/system-account-host-bridge.js'
 import { createArkmeDocsSsoCompleteHandler } from './docs-sso-routes.js'
 import { createDefaultDshRemoteSocket } from './dsh-remote/default-socket-factory.js'
 import { ArkmeRemoteRealtimeTransport } from './dsh-remote/realtime-transport.js'
@@ -427,6 +431,7 @@ function defaultCoreConfig(
     intelligentBaseUrl: isProd ? 'https://intelligent.jotmo.cc' : 'https://jotmo-intelligent.senguo.me',
     audioBaseUrl: isProd ? 'https://audio.jotmo.cc' : 'https://jotmo-audio.senguo.me',
     deviceBaseUrl: isProd ? 'https://device.jotmo.cc' : 'https://jotmo-device.senguo.me',
+    pushBaseUrl: isProd ? 'https://push.jotmo.cc' : 'https://jotmo-push.senguo.me',
     teamBaseUrl: isProd ? 'https://team.jotmo.cc' : 'https://jotmo-team.senguo.me',
     memoryCoreBaseUrl: isProd ? 'https://memory-core.jotmo.cc' : 'https://jotmo-memory-core.senguo.me',
     openApiBaseUrl: isProd ? 'https://openapi.jotmo.cc' : 'https://jotmo-openapi.senguo.me',
@@ -1385,9 +1390,16 @@ function createArkmeCoreRuntime(params: {
         environment,
         openExternalUrl: params.openExternalUrl ?? ((url) => openTrustedTaskFormExternalUrl(url)),
         trustedSigningKeys: resolveExtensionTrustedSigningKeys(environment, ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS),
+        systemTrustedSigningKeys: resolveSystemTrustedSigningKeys(environment),
+        officialTrustedSigningKeys: resolveOfficialTrustedSigningKeys(environment),
         cacheDirectory: join(stateDirectory, 'miniapp-desktop-preview'),
         fetchImpl: fetchImpl as typeof fetch,
         activityLedger: service.activityLedger,
+        chatArchiveBridge: createDesktopChatArchiveBridge(service),
+        systemAccountBridge: createDesktopSystemAccountBridge(service),
+      })
+      service.accountScope.subscribe(() => {
+        ownedStandaloneMiniAppRuntime?.purgeSessionsForAccountSwitch()
       })
     }
     return ownedStandaloneMiniAppRuntime

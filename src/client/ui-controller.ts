@@ -200,7 +200,8 @@ export interface ArkmeArkoPrefillDraft {
 }
 
 export interface ArkmeMiniAppOpenRequest {
-  extensionId: string
+  extensionId?: string
+  systemSlug?: string
   launchParams?: Record<string, string>
   singleInstance?: boolean
   launchTeamRef?: string
@@ -278,6 +279,7 @@ export class ArkmeUiController {
   private recordingTargetRevision = 0
   private extensionMarketplaceIntentRevision = 0
   private miniAppLaunchRevision = 0
+  private miniAppHostMountCount = 0
   private arkoPrefillRevision = 0
   private arkoOriginAnchorRevision = 0
 
@@ -303,9 +305,24 @@ export class ArkmeUiController {
     this.settingsOpener?.(section)
   }
 
+  registerMiniAppHost(): () => void {
+    this.miniAppHostMountCount += 1
+    let active = true
+    return () => {
+      if (!active) return
+      active = false
+      this.miniAppHostMountCount = Math.max(0, this.miniAppHostMountCount - 1)
+    }
+  }
+
+  hasMiniAppHost(): boolean {
+    return this.miniAppHostMountCount > 0
+  }
+
   openMiniApp(request: ArkmeMiniAppOpenRequest): void {
-    const extensionId = request.extensionId.trim()
-    if (extensionId === '') throw new TypeError('小程序 ID 不能为空')
+    const extensionId = request.extensionId?.trim() ?? ''
+    const systemSlug = request.systemSlug?.trim() ?? ''
+    if (extensionId === '' && systemSlug === '') throw new TypeError('小程序 ID 或系统组件标识不能为空')
     const launchTeamRef = request.launchTeamRef?.trim()
     const launchTeamHint = request.launchTeamHint
     const launchSource = request.launchSource?.trim()
@@ -320,7 +337,8 @@ export class ArkmeUiController {
       ...this.state,
       miniAppLaunchRequest: {
         revision: ++this.miniAppLaunchRevision,
-        extensionId,
+        ...(extensionId ? { extensionId } : {}),
+        ...(systemSlug ? { systemSlug } : {}),
         ...(request.launchParams === undefined ? {} : { launchParams: { ...request.launchParams } }),
         ...(request.singleInstance === true ? { singleInstance: true } : {}),
         ...(launchTeamRef ? { launchTeamRef } : {}),

@@ -155,9 +155,14 @@ it('orders readers by their latest time, dims unread members with a dot, and kee
   expect(text).toContain('14:11')
   expect(text).toContain('状态待同步')
   expect(value.members.map(m => m.key)).toEqual(sourceOrder)
-  const dots = host.querySelectorAll('[aria-label="未读"]')
-  expect(dots).toHaveLength(2)
-  for (const dot of dots) expect((dot.previousElementSibling as HTMLElement).style.opacity).toBe('0.5')
+  const unreadLabels = host.querySelectorAll('[aria-label="未读"]')
+  expect(unreadLabels).toHaveLength(2)
+  for (const label of unreadLabels) {
+    expect(label.textContent).toBe('未读')
+    const row = label.parentElement as HTMLElement
+    expect((row.querySelector('[data-arkme-read-receipt-avatar-dim="true"]') as HTMLElement).style.opacity).toBe('0.5')
+    expect((row.querySelector('[data-arkme-read-receipt-name-dim="true"]') as HTMLElement).style.opacity).toBe('0.5')
+  }
   expect(host.querySelectorAll('.team-receipt-heading')).toHaveLength(2)
 })
 
@@ -168,4 +173,60 @@ it.each([true, false])('uses authoritative totals for outgoing circles while det
   expect(indicator()?.getAttribute('data-arkme-read-receipt-indicator')).toBe('count')
   expect(indicator()?.textContent).toBe('2')
   expect(host.querySelector('[aria-label="查看阅读状态：对方未读 · 团队已读 2/3"]')).not.toBeNull()
+})
+
+it('renders un-dimmed presence dots on unread internal members, excludes external visitor and self, and opens member on full-row click', async () => {
+  const onOpenMember = vi.fn()
+  const onOpenVisitor = vi.fn()
+  const value: TeamReceipts = {
+    hasMore: false,
+    senderExcluded: false,
+    visitorRead: false,
+    members: [
+      { key: 'u-unread', personRef: 'person-u', nickname: '未读在线甲', read: false },
+      { key: 'r-read', personRef: 'person-r', nickname: '已读在线乙', read: true, readAt: Date.now() },
+      { key: 'me', personRef: 'person-me', nickname: '我自己', isMe: true, read: true },
+    ],
+  }
+  await act(async () => root.render(<TeamReceiptDetails
+    message={{ ...message, side: 'team' }}
+    visitor={{ nickname: '外部访客', personRef: 'visitor-ref' }}
+    state={{ value, loading: false, at: 1 }}
+    onRetry={() => {}}
+    onMore={() => {}}
+    renderAvatar={() => <span className="test-avatar" />}
+    renderPresenceDot={member => <span data-presence-dot={member.key} />}
+    onOpenMember={onOpenMember}
+    onOpenVisitor={onOpenVisitor}
+  />))
+
+  // Visitor and self must never receive presence dots.
+  expect(host.querySelector('[data-presence-dot="me"]')).toBeNull()
+  expect(host.querySelectorAll('[data-presence-dot]')).toHaveLength(2)
+
+  // Unread internal member dot must NOT be wrapped inside the 0.5-opacity dimmed avatar container.
+  const unreadDot = host.querySelector<HTMLElement>('[data-presence-dot="u-unread"]')!
+  expect(unreadDot).not.toBeNull()
+  expect(unreadDot.closest('[data-arkme-read-receipt-avatar-dim="true"]')).toBeNull()
+  const unreadRow = unreadDot.closest('button[data-arkme-read-receipt-member="true"]') as HTMLButtonElement
+  expect(unreadRow).not.toBeNull()
+  expect((unreadRow.querySelector('[data-arkme-read-receipt-avatar-dim="true"]') as HTMLElement).style.opacity).toBe('0.5')
+  expect((unreadRow.querySelector('[data-arkme-read-receipt-name-dim="true"]') as HTMLElement).style.opacity).toBe('0.5')
+  const unreadLabel = unreadRow.querySelector<HTMLElement>('[aria-label="未读"]')!
+  expect(unreadLabel.textContent).toBe('未读')
+
+  // Clicking the member's name or right-side 未读 status triggers full-row onOpenMember.
+  const nameEl = unreadRow.querySelector<HTMLElement>('[data-arkme-read-receipt-name-dim="true"]')!
+  await act(async () => { nameEl.click() })
+  expect(onOpenMember).toHaveBeenCalledTimes(1)
+  expect(onOpenMember).toHaveBeenLastCalledWith(expect.objectContaining({ key: 'u-unread', personRef: 'person-u' }))
+
+  await act(async () => { unreadLabel.click() })
+  expect(onOpenMember).toHaveBeenCalledTimes(2)
+
+  // Clicking external visitor row opens visitor profile (without showing presence dot).
+  const visitorButton = host.querySelector<HTMLButtonElement>('button[aria-label="外部访客 的用户卡片"]')!
+  expect(visitorButton.querySelector('[data-presence-dot]')).toBeNull()
+  await act(async () => { visitorButton.click() })
+  expect(onOpenVisitor).toHaveBeenCalledTimes(1)
 })
