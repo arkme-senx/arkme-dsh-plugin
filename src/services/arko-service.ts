@@ -142,8 +142,10 @@ export function arkoProfileFromData(data: Record<string, unknown>): ArkmeArkoPro
   if (displayName === '' || !Number.isSafeInteger(version) || version < 0) {
     throw new ArkmePluginError('arko-profile-contract-invalid', 'Arko 资料响应不完整', true, 502)
   }
-  const thinkingMode = normalizeArkoThinkingModeFromWire(data.thinking_mode)
-  return { displayName, version, thinkingMode }
+  const hasThinkingMode = typeof data.thinking_mode === 'string' && data.thinking_mode.trim() !== ''
+  return hasThinkingMode
+    ? { displayName, version, thinkingMode: normalizeArkoThinkingModeFromWire(data.thinking_mode) }
+    : { displayName, version }
 }
 
 function arkoModelRouteKey(value: unknown): string {
