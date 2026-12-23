@@ -1,0 +1,25 @@
+export {
+  ARKME_COMPACT_DIRECT_TOOLS,
+  ARKME_TOOL_DOMAINS,
+  ARKME_TOOL_INVOKE_NAME,
+  ARKME_TOOL_SEARCH_NAME,
+  ARKME_TOOL_SURFACE_META_TOOLS,
+  buildCompactArkmeToolPrompt,
+  buildCompactDisabledMcpPrompt,
+  classifyArkmeToolDomain,
+  classifyArkmeToolSecondaryDomains,
+  getArkmeDomainGuidance,
+  getArkmeDomainMetadata,
+  isArkmeToolDomainId,
+  listArkmeMcpOverlapEntries,
+  resolveArkmeMcpOverlap,
+  type ArkmeDomainMetadata,
+  type ArkmeMcpOverlapInfo,
+  type ArkmeToolDomainId,
+  type ArkmeToolSurfaceMode,
+} from './catalog-index.js'
+export {
+  ArkmeToolSurface,
+  isArkmeManagedToolName,
+  type ArkmeToolSurfaceOptions,
+} from './tool-surface.js'

@@ -12,6 +12,7 @@ import {
 } from '../shared/conversational-confirmation.js'
 import { registerGroupGovernanceConfirmation, type GroupGovernancePresentation } from './group-governance-confirmation.js'
 import { arkmeToolCatalog } from './catalog.js'
+import { buildCompactArkmeToolPrompt, type ArkmeToolSurface } from '../surface/index.js'
 
 const CORE_CONFIRMATION_TOOLS = new Set([
   'arkme_recording_favorites_change',
@@ -392,13 +393,20 @@ export function registerArkmeTools(
   ports: ArkmeToolPorts,
   profile: ArkmeToolProfile = 'business',
   presentation?: GroupGovernancePresentation,
+  surface?: ArkmeToolSurface,
 ): void {
+  const isCompact = surface?.mode === 'compact'
   const prompt = promptForArkmeToolProfile(profile)
   if (prompt !== '') {
     ctx.systemPrompt.section({
       name: 'tool:arkme',
       order: 116,
-      text: () => promptForArkmeToolProfile(profile, { attachments: ctx.get('attachments') !== undefined }),
+      text: () => {
+        const attachments = ctx.get('attachments') !== undefined
+        return isCompact
+          ? buildCompactArkmeToolPrompt({ attachments })
+          : promptForArkmeToolProfile(profile, { attachments })
+      },
     })
     ctx.systemPrompt.section({
       name: 'tool:arkme-conversational-confirmation',
@@ -422,16 +430,19 @@ export function registerArkmeTools(
     }, { global: true })
   }
   registerGroupGovernanceConfirmation(ctx, coreConversation, presentation)
+  const registerDefinition = (targetCtx: Context, definition: ToolDefinition) => {
+    targetCtx.tools.register(withCoreConversationalConfirmation(definition, coreConversation))
+  }
   for (const definition of createArkmeCoreToolDefinitions(ports, profile)) {
-    ctx.tools.register(withCoreConversationalConfirmation(definition, coreConversation))
+    registerDefinition(ctx, definition)
   }
   for (const definition of createArkmeContextToolDefinitions(ctx, ports, profile, 'host')) {
-    ctx.tools.register(withCoreConversationalConfirmation(definition, coreConversation))
+    registerDefinition(ctx, definition)
   }
   if (arkmeToolCatalog.modulesFor(profile, 'attachments').length === 0) return
   ctx.inject(['attachments'], imageCtx => {
     for (const definition of createArkmeContextToolDefinitions(imageCtx, ports, profile, 'attachments')) {
-      imageCtx.tools.register(withCoreConversationalConfirmation(definition,coreConversation))
+      registerDefinition(imageCtx, definition)
     }
   })
 }

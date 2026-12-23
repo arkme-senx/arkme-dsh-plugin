@@ -115,8 +115,8 @@ import {
 } from './miniapps/desktop-runtime.js'
 import { createArkmeDocsSsoCompleteHandler } from './docs-sso-routes.js'
 import { ensureDshProcessPathHydrated } from './login-shell-path.js'
-import { registerArkmeTools } from './tools/index.js'
-import type { ArkmeToolProfile } from './tools/index.js'
+import { ArkmeToolSurface, registerArkmeTools } from './tools/index.js'
+import type { ArkmeToolProfile, ArkmeToolSurfaceMode } from './tools/index.js'
 import type { ArkmeEnvironment } from './types.js'
 import { createDshGatewayApi, type DshGatewayLike } from './dsh-remote/gateway-api.js'
 import { DshApiProxyAdapter, type DshPublicApiProxyLike } from './dsh-remote/api-proxy-adapter.js'
@@ -163,6 +163,7 @@ export interface Config {
   requestTimeoutMs: number
   maxTextLength: number
   toolProfile: ArkmeToolProfile
+  toolSurfaceMode: ArkmeToolSurfaceMode
   relatedRecordingsEnabled: boolean
   geetestCaptchaId: string
   /** Public browser AK; enable JavaScript API and restrict allowed web origins in Baidu. */
@@ -230,6 +231,7 @@ export const Config: Schema<Config> = Schema.object({
   requestTimeoutMs: Schema.number().min(1000).max(120000).default(30000),
   maxTextLength: Schema.number().min(1).max(100000).default(20000),
   toolProfile: Schema.union(['business', 'atomic', 'hybrid', 'disabled']).default('business'),
+  toolSurfaceMode: Schema.union(['compact', 'legacy']).default('legacy'),
   relatedRecordingsEnabled: Schema.boolean().default(true),
   baiduMapBrowserAk: Schema.string().default(''),
   geetestCaptchaId: Schema.string().default('ec81315ab8b0f18a7bfa13602d01e307'),
@@ -381,6 +383,12 @@ export function apply(ctx: Context, config: Config): void {
     }),
   )
   service.attachExportDirectoryPicker(signal => pickDshHostDirectory(ctx, signal))
+  const toolSurface = new ArkmeToolSurface({
+    ctx,
+    mode: config.toolSurfaceMode ?? 'legacy',
+    profile: config.toolProfile,
+    openApiMcpEnabled: config.openApiMcpEnabled,
+  })
   const openApiMcpCredentialNamespace = `${config.keychainServicePrefix}.${config.environment}.openapi-mcp`
   const openApiMcpController = new ManagedOpenApiMcpController({
     mountMcp: config.openApiMcpEnabled,
@@ -393,6 +401,7 @@ export function apply(ctx: Context, config: Config): void {
     reconcileLock: new FileOpenApiMcpReconcileLock(managedOpenApiMcpReconcileLockPath(openApiMcpCredentialNamespace)),
     logger: ctx.logger,
   })
+  toolSurface.attachOpenApiMcpController(openApiMcpController)
   const teamService = new TeamService(
     new HttpOpenApiCapabilityGateway(config.openApiBaseUrl, openApiMcpController, fetch),
     service,
@@ -581,7 +590,7 @@ export function apply(ctx: Context, config: Config): void {
   registerArkmeTools(ctx, service, config.toolProfile, {
     currentAccount: async () => (await sessionStore.read())?.userId,
     withGroupMemberInvalidation: (groups, execute) => service.withGroupMemberInvalidation(groups, execute),
-  })
+  }, toolSurface)
   registerModelHubTools(ctx, service, config.toolProfile)
   registerModelHubCapabilitiesContext(ctx as never, {
     currentUserId: currentAccountUserId,
@@ -629,6 +638,7 @@ export function apply(ctx: Context, config: Config): void {
   )
   if (config.openApiMcpEnabled) registerOpenApiMcpLifecycleTools(ctx, openApiMcpController)
   registerExternalAiGrantTool(ctx, service)
+  toolSurface.mount()
   ctx.inject(['dynamicCordisRunner', 'agents'], dynamicCtx => {
     const runner = (dynamicCtx as Context & { dynamicCordisRunner: DynamicCordisRunnerLike }).dynamicCordisRunner
     const agents = (dynamicCtx as Context & { agents: ArkmeAgentRegistryLike }).agents
@@ -676,7 +686,13 @@ export function apply(ctx: Context, config: Config): void {
       agents,
     )
     extensionInstallTasks = tasks
-    registerArkmeExtensionTools(dynamicCtx, manager, inventory, service, config.toolProfile)
+    registerArkmeExtensionTools(
+      dynamicCtx,
+      manager,
+      inventory,
+      service,
+      config.toolProfile,
+    )
     dynamicCtx.on('tools/result', (exec, result) => {
       if (exec.name !== 'cordis_define' || result.isError || exec.agent === undefined
         || result.value === null || typeof result.value !== 'object' || Array.isArray(result.value)) return
