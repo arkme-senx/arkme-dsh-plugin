@@ -1,4 +1,4 @@
-import { useEffect, useRef, useSyncExternalStore, type ReactNode } from 'react'
+import { useEffect, useRef, useSyncExternalStore, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
 import type { TeamIdentity, TeamMessage, TeamReceiptMember } from '../team-app-contract.js'
 import { ArkmeReadReceiptMember, ArkmeReadReceiptStatus, readReceiptStyles } from './ArkmeReadReceiptPanel.js'
 import { ArkmeReadReceiptControl } from './ArkmeReadReceiptControl.js'
@@ -46,19 +46,84 @@ export function TeamReceiptBadge({ message, store, onClick }: {
     onClick={() => { if (node.current) onClick(node.current) }} />
 }
 
-function Member({ member, renderAvatar }: { member: TeamReceiptMember; renderAvatar(identity: TeamIdentity): ReactNode }) {
+function Member({
+  member,
+  renderAvatar,
+  presenceDot,
+  onClick,
+  onContextMenu,
+}: {
+  member: TeamReceiptMember
+  renderAvatar(identity: TeamIdentity): ReactNode
+  presenceDot?: ReactNode
+  onClick?: (() => void) | undefined
+  onContextMenu?: ((event: ReactMouseEvent<HTMLElement>) => void) | undefined
+}) {
   const name = member.isMe ? tr('你') : member.nickname || tr('用户')
-  if (typeof member.read === 'boolean') return <ArkmeReadReceiptMember name={name} avatar={renderAvatar(member)} read={member.read} readAt={member.readAt} />
-  return <div style={readReceiptStyles.member}>
-    <span style={readReceiptStyles.memberIdentity}>{renderAvatar(member)}<span style={readReceiptStyles.memberName}>{name}</span></span>
+  if (typeof member.read === 'boolean') {
+    return <ArkmeReadReceiptMember
+      name={name}
+      avatar={renderAvatar(member)}
+      presenceDot={presenceDot}
+      read={member.read}
+      readAt={member.readAt}
+      onClick={onClick}
+      onContextMenu={onContextMenu}
+    />
+  }
+  const content = <>
+    <span style={readReceiptStyles.memberIdentity}>
+      <span style={readReceiptStyles.memberAvatarWrap}>
+        <span style={{ display: 'inline-flex' }}>{renderAvatar(member)}</span>
+        {presenceDot}
+      </span>
+      <span style={readReceiptStyles.memberName}>{name}</span>
+    </span>
     <span style={readReceiptStyles.memberStatus}>{tr('状态待同步')}</span>
-  </div>
+  </>
+  if (onClick !== undefined) {
+    return <button
+      type="button"
+      data-arkme-feedback="neutral"
+      data-arkme-read-receipt-member="true"
+      aria-label={tr('查看 {v0}', { v0: name })}
+      style={readReceiptStyles.memberButton}
+      onClick={event => {
+        event.stopPropagation()
+        onClick()
+      }}
+      {...(onContextMenu === undefined ? {} : { onContextMenu })}
+    >{content}</button>
+  }
+  return <div style={readReceiptStyles.member} {...(onContextMenu === undefined ? {} : { onContextMenu })}>{content}</div>
 }
 
-export function TeamReceiptDetails({ message, state, visitor, onRetry, onMore, renderAvatar, renderVisitorAvatar }: {
-  message: TeamMessage; state: TeamReceiptState; visitor?: TeamIdentity | undefined
-  onRetry(): void; onMore(): void; renderAvatar(identity: TeamIdentity): ReactNode
+export function TeamReceiptDetails({
+  message,
+  state,
+  visitor,
+  onRetry,
+  onMore,
+  renderAvatar,
+  renderVisitorAvatar,
+  renderPresenceDot,
+  onOpenMember,
+  onMemberContextMenu,
+  onOpenVisitor,
+  onVisitorContextMenu,
+}: {
+  message: TeamMessage
+  state: TeamReceiptState
+  visitor?: TeamIdentity | undefined
+  onRetry(): void
+  onMore(): void
+  renderAvatar(identity: TeamIdentity): ReactNode
   renderVisitorAvatar?(identity: TeamIdentity): ReactNode
+  renderPresenceDot?(identity: TeamIdentity): ReactNode
+  onOpenMember?(identity: TeamIdentity): void
+  onMemberContextMenu?(identity: TeamIdentity, event: ReactMouseEvent<HTMLElement>): void
+  onOpenVisitor?(): void
+  onVisitorContextMenu?(event: ReactMouseEvent<HTMLElement>): void
 }) {
   const value = state.value, counts = teamReceiptCounts(value)
   // Keep source order for ties and unknown states; known readers are newest first.
@@ -68,14 +133,26 @@ export function TeamReceiptDetails({ message, state, visitor, onRetry, onMore, r
   return <>
     {message.side === 'team' && <>
       <div className="team-receipt-heading">{tr('外部联系人')}</div>
-      <Member member={{ nickname: visitor?.nickname || tr('用户'), ...visitor,
-        ...(typeof visitorRead === 'boolean' ? {read: visitorRead} : {}) }} renderAvatar={renderVisitorAvatar ?? renderAvatar} />
+      <Member
+        member={{ nickname: visitor?.nickname || tr('用户'), ...visitor,
+          ...(typeof visitorRead === 'boolean' ? {read: visitorRead} : {}) }}
+        renderAvatar={renderVisitorAvatar ?? renderAvatar}
+        onClick={onOpenVisitor}
+        onContextMenu={onVisitorContextMenu}
+      />
     </>}
     <div className="team-receipt-heading">{tr('团队成员')}<span>{counts ? tr('已读 {v0}/{v1}', {v0:counts.read, v1:counts.total})
       : value?.hasMore ? tr('已加载 {v0} 人', {v0:value.members.length}) : value ? tr('人数暂不可用') : ''}</span></div>
     {state.error && <ArkmeReadReceiptStatus onClick={onRetry}>{tr('更新失败，点击重试')}</ArkmeReadReceiptStatus>}
     {!value && !state.error && <ArkmeReadReceiptStatus>{tr('加载中...')}</ArkmeReadReceiptStatus>}
-    {members.map((member, i) => <Member key={member.key ?? `unknown-${i}`} member={member} renderAvatar={renderAvatar} />)}
+    {members.map((member, i) => <Member
+      key={member.key ?? `unknown-${i}`}
+      member={member}
+      renderAvatar={renderAvatar}
+      presenceDot={!member.isMe ? renderPresenceDot?.(member) : undefined}
+      onClick={member.personRef && onOpenMember ? () => onOpenMember(member) : undefined}
+      onContextMenu={member.personRef && onMemberContextMenu ? event => onMemberContextMenu(member, event) : undefined}
+    />)}
     {value && !members.length && <ArkmeReadReceiptStatus>{tr('暂无其他成员')}</ArkmeReadReceiptStatus>}
     {value?.hasMore && <ArkmeReadReceiptStatus {...(!state.loading ? {onClick:onMore} : {})}>{tr(state.loading ? '加载中...' : '更多成员')}</ArkmeReadReceiptStatus>}
   </>

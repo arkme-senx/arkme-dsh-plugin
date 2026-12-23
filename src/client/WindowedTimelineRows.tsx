@@ -14,8 +14,9 @@ function sameArrayItems<T>(left: readonly T[] | undefined, right: readonly T[] |
 }
 
 /** Variable-height chunks share one observer. Off-screen media/reaction subtrees are unmounted. */
-export const WindowedTimelineRows = memo(function WindowedTimelineRows({ children, renderRow, rowIds, scrollport, anchorId }: {
+export const WindowedTimelineRows = memo(function WindowedTimelineRows({ children, renderRow, rowIds, scrollport, anchorId, onMountedRangeChange }: {
   rowIds: readonly { id: string; renderKey?: string }[]; scrollport: RefObject<HTMLDivElement>; anchorId?: string | undefined
+  onMountedRangeChange?: ((ranges: ReadonlyArray<{ start: number; end: number }>) => void) | undefined
 } & ({ children: ReactNode[]; renderRow?: never } | { renderRow: (index: number) => ReactNode; children?: never })) {
   const previousChunks = useRef<TimelineRowChunk[]>([])
   const chunks = useMemo(() => {
@@ -137,6 +138,30 @@ export const WindowedTimelineRows = memo(function WindowedTimelineRows({ childre
   // Keep the explicit restore target mounted until the observer catches up.
   const forced = chunks[target >= 0 ? target : chunks.length - 1]?.id
   const totalCount = children?.length ?? rowIds.length
+  const mountedRanges = useMemo<ReadonlyArray<{ start: number; end: number }>>(() => {
+    if (totalCount <= 3 * CHUNK_SIZE) return totalCount > 0 ? [{ start: 0, end: totalCount }] : []
+    const visibleRanges: Array<{ start: number; end: number }> = []
+    const forcedRanges: Array<{ start: number; end: number }> = []
+    for (const chunk of chunks) {
+      if (visible.has(chunk.id)) {
+        visibleRanges.push({ start: chunk.start, end: chunk.end })
+      } else if (chunk.id === forced) {
+        forcedRanges.push({ start: chunk.start, end: chunk.end })
+      }
+    }
+    // Keep genuinely visible chunks ahead of the forced anchor/tail chunk so scrolling deep into
+    // history never lets unmounted middle rows or the bottom tail crowd out visible senders.
+    if (visibleRanges.length > 0 || forcedRanges.length > 0) {
+      return [...visibleRanges, ...forcedRanges]
+    }
+    return totalCount > 0 ? [{ start: 0, end: totalCount }] : []
+  }, [chunks, totalCount, visible, forced])
+  const mountedRangesSignature = mountedRanges.map(range => `${String(range.start)}:${String(range.end)}`).join(',')
+  const onMountedRangeChangeRef = useRef(onMountedRangeChange)
+  onMountedRangeChangeRef.current = onMountedRangeChange
+  useEffect(() => {
+    onMountedRangeChangeRef.current?.(mountedRanges)
+  }, [mountedRangesSignature])
   return <>{chunks.map(chunk => <TimelineChunk key={chunk.id} id={chunk.id}
     mounted={totalCount <= 3 * CHUNK_SIZE || visible.has(chunk.id) || chunk.id === forced}
     estimate={heights.current.get(chunk.id) ?? chunk.rowIds.length * 100}

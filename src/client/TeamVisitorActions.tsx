@@ -74,8 +74,13 @@ export function useTeamVisitorActions({ conversation, accountKey, onRecords, onO
     document.getSelection()?.removeAllRanges()
     close(); onOpen(); setSelected({ identity: identity ?? conversation.visitor ?? { nickname: tr('用户') }, visitor: !identity }); setError(''); setProfile(true)
   }
+  const openMenu = (point: { x: number; y: number }, identity?: TeamIdentity) => {
+    if (conversation.side !== 'team' || identity && !identity.personRef) return
+    document.getSelection()?.removeAllRanges()
+    close(); onOpen(); setSelected({ identity: identity ?? conversation.visitor ?? { nickname: tr('用户') }, visitor: !identity }); setProfile(false); setMenu(point)
+  }
   return {
-    close, openProfile,
+    close, openProfile, openMenu,
     avatar: (image: ReactNode, identity?: TeamIdentity) => conversation.side !== 'team' || identity && !identity.personRef ? image : <button type="button"
       aria-label={tr('{v0} 的用户卡片', { v0: identity?.nickname ?? conversation.visitor?.nickname ?? tr('用户') })}
       style={{ display: 'inline-flex', flex: 'none', padding: 0, border: 0, background: 'transparent', borderRadius: '50%', cursor: 'pointer' }}

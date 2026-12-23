@@ -16,6 +16,9 @@ import { arkmeAuthStore } from './auth-store.js'
 import { conversationMessageAuditDisposition, isConversationMessagePubliclyVisible } from './conversation-message-merge.js'
 import { useConversationMembers } from './use-conversation-members.js'
 import { ArkmeUserAvatar } from './ArkmeAvatar.js'
+import { ArkmeGroupMemberPresenceDot } from './ArkmePresenceDot.js'
+import { useGroupPresenceDemand } from './group-member-presence-store.js'
+import type { MemberActionTarget } from './member-interaction.js'
 import { ArkmeMentionReadProvider } from './mention-read-status.js'
 import { ArkmeReadReceiptControl, readReceiptLineStyle } from './ArkmeReadReceiptControl.js'
 import {
@@ -35,6 +38,7 @@ type MemberReceiptPanelProps = {
   anchor: HTMLButtonElement | null
   target: ArkmeMessageReadReceiptTarget
   source: ArkmeSourceItem
+  onOpenMember?: ((member: MemberActionTarget) => void) | undefined
   onClose: () => void
 }
 
@@ -76,6 +80,27 @@ function MemberReceiptPanelContent(props: MemberReceiptPanelProps & { account: s
     load()
     return () => { requestRevision.current += 1; release() }
   }, [load, props.target])
+
+  const receiptPresenceRefs = useMemo(() => {
+    if (props.source.kind !== 'group_chat' || props.source.accessKind === 'team_delegation') return []
+    const refs: string[] = []
+    for (const receipt of state.detail?.items ?? []) {
+      const known = membersByRef.get(receipt.memberRef)
+      if (known?.isSelf) continue
+      if (known !== undefined && known.status !== 'active') continue
+      if (receipt.memberRef) refs.push(receipt.memberRef)
+    }
+    return refs
+  }, [membersByRef, props.source.accessKind, props.source.kind, state.detail?.items])
+  useGroupPresenceDemand(
+    props.account,
+    props.source,
+    `receipt:${props.target.itemUid}:${String(props.target.sequence)}`,
+    receiptPresenceRefs,
+    props.source.kind === 'group_chat' && props.source.accessKind !== 'team_delegation' && receiptPresenceRefs.length > 0,
+    { priority: 1, debounceMs: 0 },
+  )
+
   return <ArkmeReadReceiptPanel anchor={props.anchor} label={tr('群消息已读详情')} onClose={props.onClose}>
         {state.status === 'loading' && state.detail === undefined && <div role="status" style={styles.panelState}>{tr("加载中...")}</div>}
         {state.status === 'error' && <button
@@ -90,10 +115,41 @@ function MemberReceiptPanelContent(props: MemberReceiptPanelProps & { account: s
             displayName: knownMember?.displayName ?? receipt.displayName,
             avatarRef: knownMember === undefined ? receipt.avatarRef : knownMember.avatarRef,
           }
-          return <ArkmeReadReceiptMember key={member.memberRef} name={member.displayName}
-            read={member.readStatus === 'read'} readAt={member.readAtMillis}
+          const showPresence = props.source.kind === 'group_chat'
+            && props.source.accessKind !== 'team_delegation'
+            && !knownMember?.isSelf
+            && (knownMember === undefined || knownMember.status === 'active')
+          const onOpenMember = props.onOpenMember
+          const memberTarget: MemberActionTarget = knownMember ?? {
+            memberRef: member.memberRef,
+            displayName: member.displayName,
+            isSelf: false,
+            ...(member.avatarRef === undefined ? {} : { avatarRef: member.avatarRef }),
+            statsKnown: false,
+          }
+          return <ArkmeReadReceiptMember
+            key={member.memberRef}
+            name={member.displayName}
+            read={member.readStatus === 'read'}
+            readAt={member.readAtMillis}
             avatar={<ArkmeUserAvatar lazy {...(member.avatarRef === undefined ? {} : { avatarRef: member.avatarRef })}
-              size={20} label={tr('{v0} 的头像', { v0: member.displayName })} />} />
+              size={24} label={tr('{v0} 的头像', { v0: member.displayName })} />}
+            presenceDot={showPresence
+              ? <ArkmeGroupMemberPresenceDot
+                  account={props.account}
+                  source={props.source}
+                  memberRef={member.memberRef}
+                  size={8}
+                  ringColor={arkmeTheme.base}
+                />
+              : undefined}
+            {...(onOpenMember === undefined ? {} : {
+              onClick: () => {
+                props.onClose()
+                onOpenMember(memberTarget)
+              },
+            })}
+          />
         })}
   </ArkmeReadReceiptPanel>
 }
@@ -102,6 +158,7 @@ export function ArkmeMessageReadReceipt(props: {
   source: ArkmeSourceItem
   item: ArkmeTimelineItem
   defaultUnread?: boolean
+  onOpenMember?: ((member: MemberActionTarget) => void) | undefined
 }) {
   useArkmeLocale()
   const hostRef = useRef<HTMLSpanElement>(null)
@@ -189,7 +246,9 @@ export function ArkmeMessageReadReceipt(props: {
     } } : {})}
     {...(detailOpen ? { onEscape: () => setDetailOpen(false) } : {})}>
     {detailOpen && canOpen && target !== undefined && <ArkmeMessageReadReceiptDetailPanel
-      anchor={buttonRef.current} target={target} source={props.source} onClose={() => setDetailOpen(false)} />}
+      anchor={buttonRef.current} target={target} source={props.source}
+      {...(props.onOpenMember === undefined ? {} : { onOpenMember: props.onOpenMember })}
+      onClose={() => setDetailOpen(false)} />}
   </ArkmeReadReceiptControl>
 }
 
@@ -200,6 +259,7 @@ export function ArkmeMessageReadReceiptLine(props: {
   sendingLabel?: string
   hideReceipt?: boolean
   wide?: boolean
+  onOpenMember?: ((member: MemberActionTarget) => void) | undefined
   children: ReactNode
 }) {
   useArkmeLocale()
@@ -217,7 +277,7 @@ export function ArkmeMessageReadReceiptLine(props: {
   >
     {props.item.isMe && (props.sendingLabel
       ? <ArkmeReadReceiptControl state="sending" label={props.sendingLabel} />
-      : !props.hideReceipt && <ArkmeMessageReadReceipt source={props.source} item={props.item} defaultUnread={props.defaultUnread === true} />)}
+      : !props.hideReceipt && <ArkmeMessageReadReceipt source={props.source} item={props.item} defaultUnread={props.defaultUnread === true} {...(props.onOpenMember === undefined ? {} : { onOpenMember: props.onOpenMember })} />)}
     {props.children}
   </div>
   return props.source.accessKind === 'team_delegation' ? line
