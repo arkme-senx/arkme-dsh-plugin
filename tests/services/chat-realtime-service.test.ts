@@ -1008,6 +1008,55 @@ it('deduplicates local cursor echoes across response ordering and recovers uncer
   } finally { service.dispose() }
 })
 
+it('emits team.group.read.changed and skips retries when display-snapshots omits a pure team group on cross-device read cursor advance', async () => {
+  const session = { userId: 10001, accessToken: 'access', refreshToken: 'refresh' }
+  const post = vi.fn(async () => ({ items: [] }))
+  const runtime = {
+    config,
+    sessionStore: { read: async () => session },
+    requireSession: async () => session,
+    authenticatedChatPost: post,
+  }
+  const source = {
+    cachedChatSourceByKey: vi.fn(() => undefined),
+    chatDirectorySourceKey: vi.fn(async (_uid: number, chatUid: string) => `arkme-chat-v1.${chatUid}`),
+  }
+  const service = new ChatRealtimeService(runtime as never, source as never, { chatTimelineItems: async () => [] } as never)
+  const emitted: unknown[] = []
+  const stopEvents = service.subscribeChatRealtime(event => emitted.push(event))
+  ;(service as any).activateAttentionOwner(session.userId)
+  try {
+    service.handleChatRealtimeNotice({
+      cause: 'chat-hint',
+      state: { revision: 1, connected: true, connectionGeneration: 1 },
+      readCursorAdvanced: {
+        eventUid: 'pure-team-read-1',
+        chatSessionUid: 'pure-team-group',
+        readerUserId: session.userId,
+        readSequence: 15,
+        readAtMillis: 100,
+        eventAtMillis: 101,
+      },
+    })
+    await vi.waitFor(() => {
+      expect(emitted).toContainEqual(expect.objectContaining({
+        type: 'team-invalidated',
+        receiptOnly: true,
+        change: {
+          kind: 'team.group.read.changed',
+          canonicalChatSourceKey: 'arkme-chat-v1.pure-team-group',
+          sequence: 15,
+        },
+      }))
+    })
+    expect(post).toHaveBeenCalledTimes(1)
+    expect((service as any).pendingChatProjections.size).toBe(0)
+  } finally {
+    stopEvents()
+    service.dispose()
+  }
+})
+
 function projectionScheduler() {
   const session = { userId: 10001, accessToken: 'access', refreshToken: 'refresh' }
   const runtime = new ServiceRuntime(config, { read: async () => session } as ArkmeSessionStore, {} as StateStore)

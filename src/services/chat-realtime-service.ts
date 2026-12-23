@@ -1629,7 +1629,36 @@ export class ChatRealtimeService {
         latestSequence: number
       }> = []
         const bundle = previewBundle ?? bundles?.get(uid)
-        if (projection.refreshSource !== false && bundle === undefined) return [[uid, projection] as [string, PendingChatProjection]]
+        if (projection.refreshSource !== false && bundle === undefined) {
+          // Pure team-delegated groups are absent from personal /chats/display-snapshots;
+          // once display-snapshots succeeds without a personal bundle for a read-cursor-only hint,
+          // emit a targeted team.group.read.changed event instead of retrying 3 times.
+          if (
+            bundles !== undefined
+            && projection.refreshPreview !== true
+            && projection.refreshTimeline === false
+            && projection.interactionReadCursorChanged === true
+            && projection.notificationHints.length === 0
+          ) {
+            if (typeof this.source.chatDirectorySourceKey === 'function') {
+              const canonicalChatSourceKey = await this.source.chatDirectorySourceKey(session.userId, uid)
+              if (!this.disposed && ownerGeneration === this.attentionOwnerGeneration) {
+                this.emitChatClientEvent({
+                  type: 'team-invalidated',
+                  revision: this.nextChatClientRevision(),
+                  receiptOnly: true,
+                  change: {
+                    kind: 'team.group.read.changed',
+                    canonicalChatSourceKey,
+                    sequence: projection.latestSequence,
+                  },
+                })
+              }
+            }
+            return []
+          }
+          return [[uid, projection] as [string, PendingChatProjection]]
+        }
         const cacheKey = `${String(session.userId)}:${uid}`
         const timelineItems = timelineProjection?.items ?? []
         try {

@@ -13,7 +13,8 @@ import type { ArkmeMessageSyncProgress } from '../chat-message-sync.js'
 import { officialNotifications } from './official-notification-store.js'
 import { miniAppNotifications } from './miniapp-notification-store.js'
 import { docsNotifications } from './docs-notification-store.js'
-import { invalidateTeamMessages,invalidateTeamWorkspace } from './team-messaging-events.js'
+import { invalidateTeamMessages, invalidateTeamWorkspace } from './team-messaging-events.js'
+import { applyTeamGroupReadAck, hasTeamWorkspaceGroup } from './team-conversation-directory.js'
 import { arkmeAvatarImages } from './avatar-image-runtime.js'
 import { homeTourDiagnostic } from './home-tour-diagnostics.js'
 import { arkmeConversationMembers } from './conversation-members-store.js'
@@ -325,8 +326,20 @@ export function useArkmeRealtimeClientEvents(
           }
           return
         }
+        if (update.type === 'team-invalidated' && update.change?.kind === 'team.group.read.changed') {
+          const canonicalKey = update.change.canonicalChatSourceKey
+          if (canonicalKey && hasTeamWorkspaceGroup(authenticatedAccountScope, canonicalKey)) {
+            invalidateTeamWorkspace(authenticatedAccountScope, canonicalKey, 'read')
+          }
+          return
+        }
         if(update.type==='team-invalidated'&&(update.change?.kind==='team.group.changed'||update.change?.kind==='team.group.source.changed'||update.change?.kind==='team.group.timeline.changed')) {
-          invalidateTeamWorkspace(authenticatedAccountScope,update.change.canonicalChatSourceKey)
+          const changeKind = update.change.kind === 'team.group.changed'
+            ? 'membership'
+            : update.change.kind === 'team.group.source.changed'
+              ? 'source'
+              : 'timeline'
+          invalidateTeamWorkspace(authenticatedAccountScope,update.change.canonicalChatSourceKey,changeKind)
           if(update.change.canonicalChatSourceKey)arkmeInterwovenInvalidation.invalidate(update.change.canonicalChatSourceKey, undefined, false, 'team-group-event')
           if(update.change.kind==='team.group.changed'){scheduleTeamGroupRootRefresh()}
           return
@@ -424,7 +437,16 @@ export function useArkmeRealtimeClientEvents(
             update.unreadCount,
             update.latestSequence,
             update.mention,
+            { delegated: update.delegated },
           )
+          if ((update.sourceKind === 'group_chat' || update.delegated === true) && update.sourceKey) {
+            applyTeamGroupReadAck(authenticatedAccountScope, update.sourceKey, {
+              effectiveReadSequence: update.effectiveReadSequence,
+              unreadCount: update.unreadCount,
+              latestSequence: update.latestSequence,
+              mention: update.mention,
+            }, { forceRefreshFolders: update.delegated === true })
+          }
           return
         }
         if (update.type === 'attention-summary') {
@@ -577,6 +599,16 @@ export function useArkmeRealtimeClientEvents(
           }
           arkmeInterwovenInvalidation.invalidate(sourceKey, peers, false,
             peers === undefined && item.source.kind === 'group_chat' ? 'group-session-delta-unscoped' : 'session-delta-unscoped')
+          if (item.source.kind === 'group_chat' && item.source.readSequence !== undefined && hasTeamWorkspaceGroup(authenticatedAccountScope, sourceKey)) {
+            applyTeamGroupReadAck(authenticatedAccountScope, sourceKey, {
+              effectiveReadSequence: item.source.readSequence,
+              unreadCount: item.source.unreadCount,
+              latestSequence: item.source.latestSequence,
+              ...(item.source.hasUnreadMention !== undefined
+                ? { mention: { hasUnreadMention: item.source.hasUnreadMention, unreadMentionKind: item.source.unreadMentionKind } }
+                : {}),
+            })
+          }
           if (item.reconcileInteractionRead) arkmeInterwovenInvalidation.refreshDirectory('group-read-cursor')
         }
       } catch { /* Ignore malformed local frames; transport keeps the channel alive. */ }

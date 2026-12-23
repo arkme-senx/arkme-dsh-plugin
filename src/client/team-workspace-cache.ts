@@ -1,6 +1,7 @@
 // PARITY_SPEC: docs/feature-parity/team-group-owner.md (跨端对齐必读：桌面端团队工作区三层持久 SWR 缓存与安全清理围栏)
 import { stripPrivacyLockedChatPreview } from '../chat-policy-projection.js'
 import type { TeamGroupInvite, TeamWorkspaceEntry, TeamWorkspacePage, TeamWorkspaceFolder } from '../team-group-contract.js'
+import { applyTeamGroupReadToWorkspaceEntry, teamGroupCanonicalKey, type TeamGroupReadUpdate } from './team-group-read-sync.js'
 
 export const TEAM_WORKSPACE_FRESH_MS = 30_000
 export const TEAM_WORKSPACE_PERSIST_TTL_MS = 24 * 60 * 60 * 1000
@@ -20,6 +21,7 @@ export interface TeamWorkspaceCacheEntry {
   invites: TeamGroupInvite[]
   teamRef: string
   fetchedAt: number
+  revision: number
   dirty: boolean
   fromPersisted: boolean
   source: 'foreground' | 'prewarm'
@@ -58,6 +60,7 @@ const accounts = new Map<string, AccountBucket>()
 const prewarmInFlight = new Set<string>()
 const listeners = new Map<string, Set<() => void>>()
 let globalGeneration = 1
+let globalCacheRevision = 1
 
 function storageOrUndefined(storage?: Storage): Storage | undefined {
   if (storage !== undefined) return storage
@@ -241,6 +244,7 @@ export function readTeamWorkspaceCache(
     invites: [],
     teamRef: persisted.teamRef,
     fetchedAt: persisted.savedAt,
+    revision: ++globalCacheRevision,
     dirty: true,
     fromPersisted: true,
     source: 'foreground',
@@ -302,6 +306,7 @@ export function writeTeamWorkspaceCache(
     invites: data.invites ?? previous?.invites ?? [],
     teamRef,
     fetchedAt: now,
+    revision: ++globalCacheRevision,
     dirty: false,
     fromPersisted: false,
     source,
@@ -352,6 +357,129 @@ export function updateTeamWorkspaceCacheInvites(
   const entry = accounts.get(accountKey)?.entries.get(key)
   if (!entry) return
   entry.invites = invites
+}
+
+export function hasCachedTeamWorkspaceGroup(
+  accountKey: string,
+  canonicalGroupKey: string | undefined,
+): boolean {
+  const key = canonicalGroupKey?.trim()
+  if (!accountKey || !key) return false
+  const bucket = accounts.get(accountKey)
+  if (!bucket) return false
+  for (const entry of bucket.entries.values()) {
+    if (entry.rows.some(row => row.kind === 'group' && teamGroupCanonicalKey(row.source) === key)) return true
+    if (entry.pinRows.some(row => row.kind === 'group' && teamGroupCanonicalKey(row.source) === key)) return true
+  }
+  return false
+}
+
+/**
+ * In-place read-state patch across all L1 cached team workspaces containing this group.
+ * Bumps account generation and marks matched teams dirty so pre-read in-flight fetches
+ * cannot overwrite the cleared badge, and returns a rollback closure for failed optimistic reads.
+ */
+export function patchTeamWorkspaceGroupRead(
+  accountKey: string,
+  canonicalGroupKey: string | undefined,
+  update: TeamGroupReadUpdate,
+  storage?: Storage,
+): () => void {
+  const key = canonicalGroupKey?.trim()
+  if (!accountKey || !key) return () => {}
+  const bucket = accounts.get(accountKey)
+  if (!bucket) return () => {}
+
+  const backups: Array<{
+    teamKey: string
+    expectedRevision: number
+    rows: TeamWorkspaceEntry[]
+    page: TeamWorkspacePage
+    pinRows: TeamWorkspaceEntry[]
+  }> = []
+  const persistedUpdates: Array<{ teamKey: string; entry: TeamWorkspaceCacheEntry }> = []
+
+  for (const [teamKey, entry] of bucket.entries) {
+    let rowsChanged = false
+    const nextRows = entry.rows.map(row => {
+      const next = applyTeamGroupReadToWorkspaceEntry(row, key, update)
+      if (next !== row) rowsChanged = true
+      return next
+    })
+    let pinsChanged = false
+    const nextPins = entry.pinRows.map(row => {
+      const next = applyTeamGroupReadToWorkspaceEntry(row, key, update)
+      if (next !== row) pinsChanged = true
+      return next
+    })
+    if (!rowsChanged && !pinsChanged) continue
+
+    const previousRows = entry.rows
+    const previousPage = entry.page
+    const previousPins = entry.pinRows
+    const nextRevision = ++globalCacheRevision
+    const nextPage: TeamWorkspacePage = rowsChanged ? { ...entry.page, items: nextRows } : entry.page
+
+    entry.rows = rowsChanged ? nextRows : entry.rows
+    entry.page = nextPage
+    entry.pinRows = pinsChanged ? nextPins : entry.pinRows
+    entry.revision = nextRevision
+    entry.dirty = true
+
+    backups.push({
+      teamKey,
+      expectedRevision: nextRevision,
+      rows: previousRows,
+      page: previousPage,
+      pinRows: previousPins,
+    })
+    if (update.optimistic !== true && teamKey.startsWith('jotmo:') && nextPage.complete && !nextPage.resetRequired) {
+      persistedUpdates.push({ teamKey, entry })
+    }
+  }
+
+  if (backups.length === 0) return () => {}
+
+  globalGeneration += 1
+  bucket.generation = globalGeneration
+
+  if (persistedUpdates.length > 0) {
+    const persisted = readPersistedAccount(accountKey, storage)
+    let persistedChanged = false
+    for (const { teamKey, entry } of persistedUpdates) {
+      if (!(teamKey in persisted)) continue
+      persisted[teamKey] = {
+        rows: entry.rows.slice(0, MAX_PERSISTED_ITEMS_PER_TEAM)
+          .map(sanitizeRowForPersistence)
+          .filter((item): item is TeamWorkspaceEntry => item !== undefined),
+        complete: true,
+        unavailableSources: [],
+        teamRef: entry.teamRef,
+        savedAt: entry.fetchedAt,
+      }
+      persistedChanged = true
+    }
+    if (persistedChanged) writePersistedAccount(accountKey, persisted, storage)
+  }
+
+  for (const backup of backups) {
+    notify(accountKey, backup.teamKey)
+  }
+
+  return () => {
+    const currentBucket = accounts.get(accountKey)
+    if (!currentBucket) return
+    for (const backup of backups) {
+      const entry = currentBucket.entries.get(backup.teamKey)
+      if (!entry || entry.revision !== backup.expectedRevision) continue
+      entry.rows = backup.rows
+      entry.page = backup.page
+      entry.pinRows = backup.pinRows
+      entry.revision = ++globalCacheRevision
+      entry.dirty = true
+      notify(accountKey, backup.teamKey)
+    }
+  }
 }
 
 export function markTeamWorkspaceCacheDirty(accountKey: string, _canonicalGroupKey?: string): void {

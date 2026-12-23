@@ -344,7 +344,8 @@ import {
   ArkmeTopicDirectoryPopover, type ArkmeSelfSourcesResolution, type ArkmeTopicCreateOpener,
 } from './ArkmeTopicDirectoryPopover.js'
 import {subscribeTeamWorkspaceChanges} from './team-messaging-events.js'
-import {refreshTeamDirectory} from './team-conversation-directory.js'
+import {applyTeamGroupReadAck, markTeamGroupReadOptimistic} from './team-conversation-directory.js'
+import {shouldAdvanceConversationRead, teamGroupCanonicalKey} from './team-group-read-sync.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { ArkmeProductNavigation } from './ArkmeProductNavigation.js'
 import {
@@ -3429,6 +3430,15 @@ export function ArkmeSurface({
   const forwardSubmissionScopeRef = useRef({ sending: false, commands:new Map<string,{fingerprint:string;recordUid:string;relationUid:string;sendAtMillis:number}>() })
   const copyLinkRefreshTimerRef = useRef<number>()
   const lastReadAckRef = useRef<{ queue: ConversationReadAckQueue; sequence: number; failed: boolean }>()
+  const delegatedConfirmedReadRef = useRef<{ key: string; sequence: number }>({ key: '', sequence: 0 })
+  if (delegatedConfirmedReadRef.current.key !== conversationKey) {
+    delegatedConfirmedReadRef.current = {
+      key: conversationKey,
+      sequence: source?.accessKind === 'team_delegation' ? (source.readSequence ?? 0) : 0,
+    }
+  } else if (source?.accessKind === 'team_delegation' && (source.readSequence ?? 0) > delegatedConfirmedReadRef.current.sequence) {
+    delegatedConfirmedReadRef.current = { key: conversationKey, sequence: source.readSequence ?? 0 }
+  }
   const bindingNotifiedUserIdRef = useRef<number | undefined>()
   const ignoreStaleBindingAuthRef = useRef(false)
   useEffect(() => {
@@ -3964,16 +3974,33 @@ export function ArkmeSurface({
         return
       }
     }
+    const isDelegated = source.accessKind === 'team_delegation'
+    const canonicalKey = teamGroupCanonicalKey(source)
+    const confirmedReadSeq = isDelegated
+      ? Math.max(current.readSequence ?? 0, delegatedConfirmedReadRef.current.key === conversationKey ? delegatedConfirmedReadRef.current.sequence : 0)
+      : (current.readSequence ?? 0)
     if (current.unreadCount > 0 && current.readSequence !== undefined
       && unreadEntryAttempt.current !== visibleUnreadLocateKey) return
-    if (readSequence <= (current.readSequence ?? 0)) return
     const previous = lastReadAckRef.current
-    if (previous?.queue === readAckQueue && previous.sequence >= readSequence) return
-    if (current.unreadCount <= 0 && current.hasUnreadMention !== true && !arkmeChatDirectory.hasOptimisticRead(source.sourceRef, source.sourceKey, readSequence)) return
+    const lastSubmittedSequence = previous?.queue === readAckQueue && !previous.failed ? previous.sequence : undefined
+    const hasOptimistic = !isDelegated && arkmeChatDirectory.hasOptimisticRead(source.sourceRef, source.sourceKey, readSequence)
+    if (!shouldAdvanceConversationRead({
+      readSequence,
+      accessKind: source.accessKind,
+      confirmedReadSequence: confirmedReadSeq,
+      lastSubmittedSequence,
+      unreadCount: current.unreadCount,
+      hasUnreadMention: current.hasUnreadMention,
+      hasOptimisticRead: hasOptimistic,
+      knownLatestSequence: current.latestSequence,
+    })) return
     const ack = { queue: readAckQueue, sequence: readSequence, failed: false }
     lastReadAckRef.current = ack
     const newlyRead = coverage && coverage.through === current.readSequence
       ? coverage.counts[readSequence - coverage.from] : undefined
+    const rollbackTeamGroupRead = source.kind === 'group_chat'
+      ? markTeamGroupReadOptimistic(authenticatedAccountKey, canonicalKey, readSequence, current.latestSequence)
+      : undefined
     arkmeChatDirectory.markReadOptimistic(current, source.sourceKey, readSequence, [], newlyRead)
     void readAckQueue.enqueue(readSequence, async () => {
       if (cacheAccountKeyRef.current !== authenticatedAccountKey) return
@@ -3983,8 +4010,19 @@ export function ArkmeSurface({
           readSequence,
         })
         if (cacheAccountKeyRef.current !== authenticatedAccountKey) return
-        arkmeChatDirectory.updateReadAck(source.sourceRef, source.sourceKey, result.effectiveReadSequence, result.unreadCount, result.latestSequence, result.mention)
-        if (source.kind === 'group_chat') void refreshTeamDirectory(authenticatedAccountKey, false, true)
+        if (isDelegated) {
+          if (delegatedConfirmedReadRef.current.key === conversationKey) {
+            delegatedConfirmedReadRef.current = {
+              key: conversationKey,
+              sequence: Math.max(delegatedConfirmedReadRef.current.sequence, result.effectiveReadSequence),
+            }
+          }
+          arkmeChatDirectory.updateReadAck(source.sourceRef, source.canonicalChatSourceKey, result.effectiveReadSequence, result.unreadCount, result.latestSequence, result.mention, { delegated: true })
+          applyTeamGroupReadAck(authenticatedAccountKey, canonicalKey, result, { forceRefreshFolders: true })
+        } else {
+          arkmeChatDirectory.updateReadAck(source.sourceRef, source.sourceKey, result.effectiveReadSequence, result.unreadCount, result.latestSequence, result.mention)
+          if (source.kind === 'group_chat') applyTeamGroupReadAck(authenticatedAccountKey, canonicalKey, result)
+        }
       } catch (caught) {
         if (cacheAccountKeyRef.current !== authenticatedAccountKey) return
         if (caught instanceof ArkmeClientError && caught.body.code === 'source-read-pending') {
@@ -3995,8 +4033,15 @@ export function ArkmeSurface({
           return
         }
         ack.failed = true
-        arkmeChatDirectory.rejectOptimisticRead(source.sourceRef, source.sourceKey, readSequence)
-        void arkmeChatDirectory.refreshRoot({ force: true }).catch(() => undefined)
+        rollbackTeamGroupRead?.()
+        if (isDelegated) {
+          if (source.canonicalChatSourceKey) {
+            arkmeChatDirectory.rejectOptimisticRead(source.sourceRef, source.canonicalChatSourceKey, readSequence)
+          }
+        } else {
+          arkmeChatDirectory.rejectOptimisticRead(source.sourceRef, source.sourceKey, readSequence)
+          void arkmeChatDirectory.refreshRoot({ force: true }).catch(() => undefined)
+        }
       }
     })
   }

@@ -4956,6 +4956,7 @@ export type ArkmeChatClientEvent = {
   sourceRef: string
   sourceKind?: 'private_chat' | 'group_chat'
   sourceKey?: string
+  delegated?: boolean
   effectiveReadSequence: number
   unreadCount: number
   mention?: NonNullable<ArkmeSourceReadResult['mention']>

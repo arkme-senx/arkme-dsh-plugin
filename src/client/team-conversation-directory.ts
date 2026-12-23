@@ -3,12 +3,20 @@ import { withoutTeamConversationMaterial } from '../team-message-projection.js'
 import {teamChangeAffectsConversationPreview} from './team-source-read.js'
 import { mergeTeamNotificationPolicy } from '../team-notification-contract.js'
 import { callArkme } from './api.js'
-import { subscribeTeamMessageChanges,subscribeTeamWorkspaceChanges } from './team-messaging-events.js'
+import { invalidateTeamWorkspace, subscribeTeamMessageChanges, subscribeTeamWorkspaceChanges } from './team-messaging-events.js'
 import { hasTeamDirectEntry, type TeamChannel, type TeamConversation, type TeamPage, type TeamSide, type TeamConversationReadState } from '../team-app-contract.js'
 import { teamDirectoryPreferences, teamEntryHidden, teamEntryPinned, type TeamDirectoryPreferences } from './team-directory-preferences.js'
 import { openedTeamConversations, mergeOpenedTeamConversation } from './team-opened-conversations.js'
 import { TeamPreviewRetryScheduler } from './team-preview-retry.js'
-import { clearTeamWorkspaceCache, markTeamWorkspaceCacheDirty, prewarmTeamWorkspacePages, readCachedTeamWorkspaceFolders, writeCachedTeamWorkspaceFolders } from './team-workspace-cache.js'
+import { clearTeamWorkspaceCache, hasCachedTeamWorkspaceGroup, markTeamWorkspaceCacheDirty, patchTeamWorkspaceGroupRead, prewarmTeamWorkspacePages, readCachedTeamWorkspaceFolders, writeCachedTeamWorkspaceFolders } from './team-workspace-cache.js'
+import {
+  applyTeamGroupReadToFolders,
+  isTeamWorkspaceAccessRevokedCode,
+  isTeamWorkspaceUnsupportedCode,
+  redactWorkspaceFoldersOnTransientFailure,
+  workspaceFoldersContainGroup,
+  type TeamGroupReadUpdate,
+} from './team-group-read-sync.js'
 import { arkmeSourceIdentityKey } from './source-identity.js'
 import type { ArkmeSourceItem } from '../types.js'
 
@@ -16,10 +24,116 @@ type Snapshot = { workspaceSupported?:boolean; workspaceFolders:TeamWorkspaceFol
 const empty: Snapshot = Object.freeze({ workspaceFolders:[], items: [], hasMore: false, loading: false, hasLoaded: false })
 const listeners = new Set<() => void>()
 let account = '', snapshot = empty, request: ((more?: boolean, readStateOnly?: boolean) => Promise<void>) | undefined
+let refreshFoldersRequest: ((background?: boolean) => Promise<void>) | undefined
 let discard: ((conversation: TeamConversation) => void) | undefined
+const lastAckedTeamGroupReads = new Map<string, { sequence: number; unreadCount: number; latestSequence: number }>()
+let folderMutationRevision = 0
 export const subscribeTeamDirectory = (listener: () => void): (() => void) => { listeners.add(listener); return () => { listeners.delete(listener) } }
 export const readTeamDirectory = (key: string): Snapshot => key === account ? projectedSnapshot : empty
 export const refreshTeamDirectory = (key: string, more = false, readStateOnly = false): Promise<void> => key === account ? request?.(more, readStateOnly) ?? Promise.resolve() : Promise.resolve()
+export const refreshTeamFolders = (key: string, background = true): Promise<void> => key === account ? refreshFoldersRequest?.(background) ?? Promise.resolve() : Promise.resolve()
+export function hasTeamWorkspaceGroup(accountKey: string, canonicalSourceKey: string | undefined): boolean {
+  if (!accountKey || !canonicalSourceKey?.trim()) return false
+  if (accountKey === account && workspaceFoldersContainGroup(snapshot.workspaceFolders, canonicalSourceKey)) return true
+  return hasCachedTeamWorkspaceGroup(accountKey, canonicalSourceKey)
+}
+
+/**
+ * Optimistically clear covered unread badges for a team group across both workspaceFolders
+ * (main list folder badge + global Dock badge) and L1 workspace cache (second-column row badge).
+ */
+export function markTeamGroupReadOptimistic(
+  accountKey: string,
+  canonicalSourceKey: string | undefined,
+  readSequence: number,
+  latestSequence?: number,
+): () => void {
+  const key = canonicalSourceKey?.trim()
+  if (!accountKey || !key) return () => {}
+  const update: TeamGroupReadUpdate = {
+    readSequence,
+    unreadCount: 0,
+    ...(latestSequence === undefined ? {} : { latestSequence }),
+    optimistic: true,
+  }
+  const rollbackCache = patchTeamWorkspaceGroupRead(accountKey, key, update)
+  let rollbackFolders: (() => void) | undefined
+  if (accountKey === account) {
+    const owner = request
+    const previousFolders = snapshot.workspaceFolders
+    const nextFolders = applyTeamGroupReadToFolders(previousFolders, key, update)
+    if (nextFolders !== previousFolders) {
+      const expectedMutation = ++folderMutationRevision
+      snapshot = { ...snapshot, workspaceFolders: nextFolders }
+      emit()
+      rollbackFolders = () => {
+        if (request !== owner || folderMutationRevision !== expectedMutation) return
+        folderMutationRevision += 1
+        snapshot = { ...snapshot, workspaceFolders: previousFolders }
+        emit()
+      }
+    }
+  }
+  return () => {
+    rollbackFolders?.()
+    rollbackCache()
+  }
+}
+
+/**
+ * Apply a server-confirmed group read ACK to workspaceFolders + L1/L2 workspace cache,
+ * and trigger lightweight folder/workspace revalidation when the group belongs to any team workspace.
+ */
+export function applyTeamGroupReadAck(
+  accountKey: string,
+  canonicalSourceKey: string | undefined,
+  ack: {
+    effectiveReadSequence: number
+    unreadCount: number
+    latestSequence?: number | undefined
+    mention?: import('../types.js').ArkmeSourceReadResult['mention'] | undefined
+  },
+  options?: { forceRefreshFolders?: boolean | undefined },
+): void {
+  const key = canonicalSourceKey?.trim()
+  if (!accountKey || !key) return
+  const dedupeKey = `${accountKey}\u0000${key}`
+  const latestSeq = ack.latestSequence ?? ack.effectiveReadSequence
+  const previousAck = lastAckedTeamGroupReads.get(dedupeKey)
+  const duplicateAck = previousAck !== undefined
+    && previousAck.sequence >= ack.effectiveReadSequence
+    && previousAck.latestSequence >= latestSeq
+    && previousAck.unreadCount === ack.unreadCount
+  const update: TeamGroupReadUpdate = {
+    readSequence: ack.effectiveReadSequence,
+    unreadCount: ack.unreadCount,
+    ...(ack.latestSequence === undefined ? {} : { latestSequence: ack.latestSequence }),
+    ...(ack.mention === undefined ? {} : { mention: ack.mention }),
+  }
+  const knownInWorkspace = hasTeamWorkspaceGroup(accountKey, key)
+  if (accountKey === account) {
+    const nextFolders = applyTeamGroupReadToFolders(snapshot.workspaceFolders, key, update)
+    if (nextFolders !== snapshot.workspaceFolders) {
+      folderMutationRevision += 1
+      snapshot = { ...snapshot, workspaceFolders: nextFolders }
+      writeCachedTeamWorkspaceFolders(accountKey, nextFolders)
+      emit()
+    }
+  }
+  patchTeamWorkspaceGroupRead(accountKey, key, update)
+  if (!duplicateAck && (knownInWorkspace || options?.forceRefreshFolders === true)) {
+    lastAckedTeamGroupReads.set(dedupeKey, {
+      sequence: ack.effectiveReadSequence,
+      unreadCount: ack.unreadCount,
+      latestSequence: latestSeq,
+    })
+    if (lastAckedTeamGroupReads.size > 256) {
+      const oldest = lastAckedTeamGroupReads.keys().next().value
+      if (oldest !== undefined) lastAckedTeamGroupReads.delete(oldest)
+    }
+    invalidateTeamWorkspace(accountKey, key, 'read')
+  }
+}
 const pendingReads = new Map<string, number>()
 // The read-state endpoint can learn a newer message before the directory preview changes.
 const readStateFrontiers = new Map<string, number>()
@@ -98,7 +212,7 @@ export function startTeamDirectory(key: string): () => void {
     }, 800)
   }
   const previewRetry = new TeamPreviewRetryScheduler()
-  pendingReads.clear(); readStateFrontiers.clear()
+  pendingReads.clear(); readStateFrontiers.clear(); lastAckedTeamGroupReads.clear()
   const cachedFolders = readCachedTeamWorkspaceFolders(key) ?? []
   account = key; openedTeamConversations.activate(key); snapshot = { ...empty, workspaceFolders: cachedFolders, items: itemsNow() }; emit()
   const stopOpened = openedTeamConversations.subscribe(changed => {
@@ -106,6 +220,53 @@ export function startTeamDirectory(key: string): () => void {
     ++revision
     snapshot = { ...snapshot, items: itemsNow() }; emit()
   })
+  const fetchFolders = (token: number, background: boolean): Promise<void> => {
+    const priority = background ? { background: true } : {}
+    const transport = background ? { priority: 'background' as const } : undefined
+    // Folder IO stays optional, but a newer head owns its result and error.
+    folderRequest?.abort()
+    const folders = new AbortController()
+    folderRequest = folders
+    const promise = (async () => {
+      try {
+        const value = await callArkme<TeamWorkspaceFolder[]>('team.app.workspace.request', { expectedAccountKey: key, ...priority, request: { operation: 'folders' } }, folders.signal, transport)
+        if (!Array.isArray(value)) throw new Error('团队群文件夹暂时无法刷新')
+        if (!folders.signal.aborted && account === key && token === revision) {
+          folderMutationRevision += 1
+          const { foldersError: _, ...current } = snapshot
+          snapshot = { ...current, workspaceSupported: true, workspaceFolders: value }
+          writeCachedTeamWorkspaceFolders(key, value)
+          teamDirectoryPreferences.setWorkspaceAvailable(key, true)
+          scheduleWorkspacePrewarm(value)
+        }
+      } catch (e) {
+        if (!folders.signal.aborted && account === key && token === revision) {
+          const code = (e as { body?: { code?: string } })?.body?.code
+          folderMutationRevision += 1
+          if (isTeamWorkspaceUnsupportedCode(code)) {
+            const { foldersError: _, ...current } = snapshot
+            snapshot = { ...current, workspaceSupported: false, workspaceFolders: [] }
+            writeCachedTeamWorkspaceFolders(key, [])
+            teamDirectoryPreferences.setWorkspaceAvailable(key, false)
+          } else if (isTeamWorkspaceAccessRevokedCode(code)) {
+            snapshot = { ...snapshot, workspaceFolders: [], foldersError: e instanceof Error ? e.message : '团队群文件夹暂时无法刷新' }
+            writeCachedTeamWorkspaceFolders(key, [])
+          } else {
+            // Transient network/5xx error: strip unverified previews while keeping folder structure & folding keys intact.
+            const redacted = redactWorkspaceFoldersOnTransientFailure(snapshot.workspaceFolders)
+            snapshot = { ...snapshot, workspaceFolders: redacted, foldersError: e instanceof Error ? e.message : '团队群文件夹暂时无法刷新' }
+          }
+        }
+      } finally {
+        if (folderRequest === folders) folderRequest = undefined
+        if (!folders.signal.aborted && account === key && token === revision && snapshot.hasLoaded) {
+          emit()
+        }
+      }
+    })()
+    foldersReady = promise
+    return promise
+  }
   const refresh = async (more = false, readStateOnly = false, background = false) => {
     if (controller.signal.aborted || account !== key) return
     if (running) {
@@ -124,30 +285,7 @@ export function startTeamDirectory(key: string): () => void {
     const transport = background ? { priority: 'background' as const } : undefined
     if (!readStateOnly) { snapshot = { ...snapshot, loading: true }; emit() }
     let failure: string | undefined, accessLost = false
-    if (!more && !readStateOnly) foldersReady = (async () => {
-      // Folder IO stays optional, but a newer head owns its result and error.
-      folderRequest?.abort()
-      const folders=new AbortController();folderRequest=folders
-      try {
-        const value=await callArkme<TeamWorkspaceFolder[]>('team.app.workspace.request',{expectedAccountKey:key,...priority,request:{operation:'folders'}},folders.signal,transport)
-        if(!Array.isArray(value))throw new Error('团队群文件夹暂时无法刷新')
-        if(!folders.signal.aborted&&account===key&&token===revision){const {foldersError:_,...current}=snapshot;snapshot={...current,workspaceSupported:true,workspaceFolders:value};writeCachedTeamWorkspaceFolders(key,value);teamDirectoryPreferences.setWorkspaceAvailable(key,true);scheduleWorkspacePrewarm(value)}
-      } catch(e) {
-        if(!folders.signal.aborted&&account===key&&token===revision) {
-          if ((e as {body?:{code?:string}})?.body?.code === 'team-workspace-unsupported') {
-            const {foldersError:_,...current}=snapshot
-            snapshot={...current,workspaceSupported:false,workspaceFolders:[]}
-            writeCachedTeamWorkspaceFolders(key,[])
-            teamDirectoryPreferences.setWorkspaceAvailable(key,false)
-          } else snapshot={...snapshot,workspaceFolders:[],foldersError:e instanceof Error?e.message:'团队群文件夹暂时无法刷新'}
-        }
-      } finally {
-        if(folderRequest===folders)folderRequest=undefined
-        if(!folders.signal.aborted&&account===key&&token===revision&&snapshot.hasLoaded) {
-          emit()
-        }
-      }
-    })()
+    if (!more && !readStateOnly) void fetchFolders(token, background)
     const preferenceToken = readStateOnly ? preferenceRefresh : ++preferenceRefresh
     const preferencesCurrent = () => !controller.signal.aborted && account === key && token === revision && preferenceToken === preferenceRefresh
     await Promise.all((['team', 'external'] as const).map(async side => {
@@ -271,6 +409,10 @@ export function startTeamDirectory(key: string): () => void {
     }
   }
   request = refresh
+  refreshFoldersRequest = (background = true) => {
+    if (controller.signal.aborted || account !== key || snapshot.workspaceSupported === false) return Promise.resolve()
+    return fetchFolders(revision, background)
+  }
   discard = conversation => {
     ++revision
     for (const [id, c] of pins) if (c.side === conversation.side && c.channel.jotmoId === conversation.channel.jotmoId) pins.delete(id)
@@ -293,7 +435,15 @@ export function startTeamDirectory(key: string): () => void {
     }
     void refresh(false, receiptOnly === true, true)
   })
-  const stopWorkspace=subscribeTeamWorkspaceChanges((changed,canonicalGroupKey)=>{if(changed===key){++revision;markTeamWorkspaceCacheDirty(key,canonicalGroupKey);void refresh(false, false, true)}})
+  const stopWorkspace=subscribeTeamWorkspaceChanges((changed,canonicalGroupKey,changeKind)=>{
+    if(changed!==key)return
+    if(changeKind==='read'){
+      markTeamWorkspaceCacheDirty(key,canonicalGroupKey)
+      void refreshFoldersRequest?.(true)
+      return
+    }
+    ++revision;markTeamWorkspaceCacheDirty(key,canonicalGroupKey);void refresh(false, false, true)
+  })
   const focus = () => { void refresh(false, false, true) }
   const timer = setInterval(() => { if (document.visibilityState === 'visible') focus() }, 60_000)
   window.addEventListener('focus', focus)
@@ -302,7 +452,7 @@ export function startTeamDirectory(key: string): () => void {
   return () => {
     if (prewarmTimer !== undefined) { clearTimeout(prewarmTimer); prewarmTimer = undefined }
     controller.abort(); folderRequest?.abort(); previewRetry.reset(); stop(); stopOpened(); stopWorkspace(); clearInterval(timer); window.removeEventListener('focus', focus); window.removeEventListener('online', focus)
-    if (request === refresh) { pendingReads.clear(); readStateFrontiers.clear(); account = ''; request = undefined; discard = undefined; snapshot = empty; openedTeamConversations.reset(key); clearTeamWorkspaceCache(key, { clearPersisted: false }); emit() }
+    if (request === refresh) { pendingReads.clear(); readStateFrontiers.clear(); lastAckedTeamGroupReads.clear(); account = ''; request = undefined; refreshFoldersRequest = undefined; discard = undefined; snapshot = empty; openedTeamConversations.reset(key); clearTeamWorkspaceCache(key, { clearPersisted: false }); emit() }
   }
 }
 
@@ -381,7 +531,25 @@ function ordinaryGroupSourceKey(item: unknown): string | undefined {
   if (!item || typeof item !== 'object') return undefined
   const candidate = item as { kind?: unknown; source?: ArkmeSourceItem }
   if (candidate.kind !== 'source' || candidate.source?.kind !== 'group_chat') return undefined
-  return arkmeSourceIdentityKey(candidate.source)
+  return candidate.source.canonicalChatSourceKey?.trim() || arkmeSourceIdentityKey(candidate.source)
+}
+
+function stableTeamDirectoryRowKey(item: unknown): string | undefined {
+  if (!item || typeof item !== 'object') return undefined
+  const candidate = item as {
+    kind?: unknown
+    sortKey?: unknown
+    source?: ArkmeSourceItem
+    bot?: { directoryKey?: string; botRef?: string }
+    group?: { key?: string }
+    conversation?: { key?: string }
+  }
+  if (typeof candidate.sortKey === 'string' && candidate.sortKey) return candidate.sortKey
+  if (candidate.kind === 'team-folder' && candidate.group?.key) return `team-folder:${candidate.group.key}`
+  if (candidate.kind === 'team' && candidate.conversation?.key) return `team:${candidate.conversation.key}`
+  if (candidate.kind === 'source' && candidate.source) return `source:${arkmeSourceIdentityKey(candidate.source)}`
+  if (candidate.kind === 'bot' && candidate.bot) return `bot:${candidate.bot.directoryKey || candidate.bot.botRef || ''}`
+  return undefined
 }
 
 type TeamDirectoryRow = { kind:'team'; conversation:TeamConversation; activeAtMillis:number; pinned:boolean }
@@ -405,8 +573,16 @@ export function mergeTeamDirectoryRows<T extends { activeAtMillis: number; pinne
     ...visibleFolderGroups.map(group=>({kind:'team-folder' as const,group,activeAtMillis:group.activeAt,pinned:teamEntryPinned(preferences,{kind:'folder',group})})),
     ...teams.filter(c=>c.side==='external' && !teamEntryHidden(preferences,{kind:'conversation',conversation:c})).map(conversation=>({kind:'team' as const,conversation,activeAtMillis:conversation.updatedAt,pinned:teamEntryPinned(preferences,{kind:'conversation',conversation})})),
   ]
-  for (const row of teamRows.sort((a,b)=>b.activeAtMillis-a.activeAtMillis)) {
-    const index=result.findIndex(item=>Number(row.pinned)>Number(item.pinned) || row.pinned===item.pinned && item.activeAtMillis<row.activeAtMillis)
+  for (const row of teamRows.sort((a,b)=>b.activeAtMillis-a.activeAtMillis || (stableTeamDirectoryRowKey(a) ?? '').localeCompare(stableTeamDirectoryRowKey(b) ?? ''))) {
+    const rowKey = stableTeamDirectoryRowKey(row)
+    const index=result.findIndex(item=>{
+      if (Number(row.pinned) > Number(item.pinned)) return true
+      if (row.pinned !== item.pinned) return false
+      if (item.activeAtMillis < row.activeAtMillis) return true
+      if (item.activeAtMillis > row.activeAtMillis) return false
+      const itemKey = stableTeamDirectoryRowKey(item)
+      return rowKey !== undefined && itemKey !== undefined && rowKey.localeCompare(itemKey) < 0
+    })
     result.splice(index<0?result.length:index,0,row)
   }
   return result

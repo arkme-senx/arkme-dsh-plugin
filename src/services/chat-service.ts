@@ -7026,9 +7026,10 @@ nextPublic = next
         this.realtime.emitChatClientEvent({
           type: 'read-ack',
           revision: this.realtime.nextChatClientRevision(),
-          sourceRef,
+          sourceRef: source.groupDelegation && cached?.sourceRef ? cached.sourceRef : sourceRef,
           ...(source.kind === 'private_chat' || source.kind === 'group_chat' ? { sourceKind: source.kind } : {}),
           sourceKey,
+          ...(source.groupDelegation ? { delegated: true } : {}),
           effectiveReadSequence,
           unreadCount,
           latestSequence: sessionLastSequence,

@@ -330,3 +330,82 @@ it('fences in-flight prewarm writes across eviction, protects paginated foregrou
  expect(workspaceCalls).toBe(1)
  expect(host.textContent).toContain('客户群')
 })
+
+it('does not yank scroll position on background refresh, preserves pinRows on transient resolve-entries error, filters unrelated team events, and applies in-place read patch without stale revert',async()=>{
+ const { patchTeamWorkspaceGroupRead } = await import('../src/client/team-workspace-cache.js')
+ const unreadGroup = { ...group, canonicalChatSourceKey: 'arkme-chat-v1.group-1', unreadCount: 4, badgeUnreadCount: 4, readSequence: 6, latestSequence: 10 }
+ const unreadPage: TeamWorkspacePage = {
+  items: [
+   { kind: 'group', key: 'group', activityAt: 300, source: unreadGroup, entryKey: 'group-pref', entryRef: 'group-pref-ref' },
+   { kind: 'customer', key: 'customer-b', activityAt: 100, conversation: customer('ordinary', 100) },
+  ],
+  hasMore: false,
+  complete: true,
+  resetRequired: false,
+  unavailableSources: [],
+ }
+ const pinnedGroup = { ...group, sourceKey: 'pinned-scope', canonicalChatSourceKey: 'arkme-chat-v1.pinned', displayName: '置顶远端群', unreadCount: 0 }
+ const pinnedEntry = { kind: 'group' as const, key: 'pinned-group', activityAt: 50, source: pinnedGroup, entryKey: 'pinned-pref', entryRef: 'pinned-pref-ref' }
+ prefs['pinned-pref'] = { pinned: true, dismissed: false }
+ vi.spyOn(teamDirectoryPreferences, 'workspacePins').mockReturnValue([{ kind: 'group', ref: 'pinned-pref-ref' } as never])
+
+ let resolveEntriesShouldFail = false
+ let workspaceCalls = 0
+ let releaseStaleRefresh: ((p: TeamWorkspacePage) => void) | undefined
+ call.mockImplementation(async (op, params) => {
+  if (op === 'team.app.workspace') {
+   workspaceCalls += 1
+   if (workspaceCalls === 2) return new Promise<TeamWorkspacePage>(resolve => { releaseStaleRefresh = resolve })
+   if (workspaceCalls >= 3) return { ...unreadPage, items: [{ ...unreadPage.items[0]!, source: { ...unreadGroup, unreadCount: 0, badgeUnreadCount: 0, readSequence: 10 } } as never, unreadPage.items[1]!] }
+   return unreadPage
+  }
+  if (op === 'team.app.workspace.request' && (params as { request?: { operation?: string } })?.request?.operation === 'resolve-entries') {
+   if (resolveEntriesShouldFail) throw new Error('transient network failure')
+   return { items: [pinnedEntry], hasMore: false, complete: true, resetRequired: false, unavailableSources: [] }
+  }
+  return { schemaVersion: 2, items: [], hasMore: false }
+ })
+
+ teamDirectoryPreferences.setWorkspaceAvailable('test:90', true)
+ await act(async () => root.render(<TeamWorkspaceDirectory accountKey="test:90" teamRef={channel.teamRef} channel={channel} selectedKey={unreadGroup.sourceKey} onBack={() => {}} />))
+ expect(host.textContent).toContain('置顶远端群')
+ expect(host.textContent).toContain('4')
+
+ // 1) Unrelated team group timeline event must NOT trigger workspace reload.
+ const callsBeforeUnrelated = workspaceCalls
+ await act(async () => { invalidateTeamWorkspace('test:90', 'arkme-chat-v1.other-team-group', 'timeline') })
+ expect(workspaceCalls).toBe(callsBeforeUnrelated)
+
+ // 2) Scroll position manually moved by user must NOT be yanked back when a background refresh completes.
+ const scrollArea = host.querySelector('[aria-label="团队会话列表"] [data-arkme-scroll-viewport], [role="tree"]')?.parentElement as HTMLElement | null
+ if (scrollArea) {
+  scrollArea.scrollTop = 240
+  vi.spyOn(scrollArea, 'getBoundingClientRect').mockReturnValue({ top: 100, bottom: 300, left: 0, right: 300, width: 300, height: 200, x: 0, y: 100, toJSON: () => ({}) })
+ }
+ const selectedRow = host.querySelector<HTMLElement>(`[data-team-group-source-key="${unreadGroup.sourceKey}"]`)
+ if (selectedRow) {
+  vi.spyOn(selectedRow, 'getBoundingClientRect').mockReturnValue({ top: 0, bottom: 40, left: 0, right: 300, width: 300, height: 40, x: 0, y: 0, toJSON: () => ({}) })
+ }
+
+ // 3) Start background refresh #2 (stale unread=4 in flight), then patch read in-place AND emit read invalidation,
+ // and simulate transient resolve-entries failure.
+ resolveEntriesShouldFail = true
+ await act(async () => { window.dispatchEvent(new Event('focus')) })
+ expect(workspaceCalls).toBe(2)
+
+ await act(async () => {
+  patchTeamWorkspaceGroupRead('test:90', 'arkme-chat-v1.group-1', { readSequence: 10, unreadCount: 0, latestSequence: 10 })
+  invalidateTeamWorkspace('test:90', 'arkme-chat-v1.group-1', 'read')
+ })
+ // Green badge clears immediately (0ms) even while stale request #2 is still in flight.
+ expect(selectedRow?.textContent).not.toContain('4')
+
+ // When stale request #2 resolves with old unread=4, it must NOT flash 4 back before fresh request #3 completes.
+ await act(async () => { releaseStaleRefresh?.(unreadPage); await Promise.resolve() })
+ expect(workspaceCalls).toBe(3)
+ expect(selectedRow?.textContent).not.toContain('4')
+ // Pinned row survived transient resolve-entries failure.
+ expect(host.textContent).toContain('置顶远端群')
+ // User scroll position was NOT yanked back by background refresh.
+ if (scrollArea) expect(scrollArea.scrollTop).toBe(240)
+})
