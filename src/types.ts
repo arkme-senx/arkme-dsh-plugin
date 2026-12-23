@@ -5137,6 +5137,7 @@ export type ArkmePluginOperation =
   | 'auth.cancellation.submit'
   | 'auth.cancellation.login.resolve'
   | 'account.devices'
+  | 'account.devices.summary'
   | 'device.lock.status' | 'device.lock.lock' | 'device.lock.unlock'
   | 'auth.logout'
   | 'auth.logout.feedback'
