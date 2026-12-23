@@ -12,7 +12,7 @@ const backgroundReadOperations = new Set([
   'miniapps.notifications.summary', 'miniapps.notifications.list', 'miniapps.notifications.rules.list',
   'docs.notifications.summary', 'docs.notifications.list',
   'private-interaction.directory', 'private-interaction.summary', 'image.read', 'team.app.image', 'team.app.attention',
-  'provider.capabilities', 'settings.background-sound.get', 'team.app.snapshot.capabilities',
+  'provider.capabilities', 'records.import-manifest.capabilities', 'settings.background-sound.get', 'team.app.snapshot.capabilities',
   'calendar.buckets', 'calendar.chat-statistics', 'group.bots', 'bots.list',
   'team.app.conversations', 'team.app.read-states', 'team.app.official.membership',
   'team.app.receipt-summaries', 'team.app.people.remarks', 'user.profile', 'user.profile.refresh',

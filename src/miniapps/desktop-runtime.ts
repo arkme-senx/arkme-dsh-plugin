@@ -49,6 +49,7 @@ export type {
 import {
   ARKME_MINIAPP_FORMAT,
   ARKME_MINIAPP_LIMITS,
+  DESKTOP_MINIAPP_BRIDGE_VERSION,
   classifyMiniAppViewportSizeClass,
   MINIAPP_VIEWPORT_BREAKPOINTS,
   type MiniAppDisplayDeclaration,
@@ -56,12 +57,37 @@ import {
   type MiniAppNotificationRecord,
   type MiniAppNotificationRule,
   type MiniAppNotificationScheduleSpec,
+  type MiniAppPrivacyTier,
 } from './types.js'
+import type { DesktopMiniAppChatArchiveBridge } from './chat-import-host-bridge.js'
 import type { MiniAppAuthedPost } from './publisher.js'
 
 const MINIAPP_ID_RE = /^mp-[0-9a-f]{32}$/
 const SESSION_ID_RE = /^[a-f0-9]{24,64}$/
 const SHA256_RE = /^[a-f0-9]{64}$/
+const PROXIED_ARCHIVE_MEDIA_PATH_RE = /^_media\/(archive_[a-f0-9]{16,64})$/
+const STRICT_ISOLATED_FORBIDDEN_SCOPES = new Set([
+  'activity:write',
+  'ai:complete',
+  'ai:embed',
+  'ai:multimodal',
+  'ai:media_gen',
+  'pipeline:run',
+  'notification:send',
+  'room:session',
+  'room:state',
+  'conversation:mount',
+  'conversation:state',
+  'storage:team',
+  'hardware:team',
+  'hardware:control',
+  'team_agent:read',
+  'team_agent:write',
+  'team_agent:manage',
+  'team_intake:read',
+  'team_intake:write',
+  'team_intake:manage',
+])
 export const MINIAPP_TASK_FORM_CODE_RE = /^[A-Za-z0-9_-]{4,64}$/
 export const MINIAPP_TASK_FORM_PROD_ORIGIN = 'https://app.jotmo.cc'
 export const MINIAPP_TASK_FORM_TEST_ORIGIN = 'https://jotmo-app.senguo.me'
@@ -195,6 +221,7 @@ export interface DesktopMiniAppSessionSummary {
   version: string
   entry: string
   previewUrl: string
+  privacyTier?: MiniAppPrivacyTier
   display?: MiniAppDisplayDeclaration
   storageSchemaVersion: number
   grantsConfirmed: boolean
@@ -368,6 +395,9 @@ interface DesktopMiniAppSessionInternal extends DesktopMiniAppSessionSummary {
   proxiedAvatarHandles: Map<string, string>
   failedAvatarAt: Map<string, number>
   inFlightAvatars: Map<string, Promise<{ data: Buffer; mimeType: string } | null>>
+  archiveMediaRefs: Map<string, { opaqueRef: string; filename?: string }>
+  archiveMediaRefToToken: Map<string, string>
+  archiveMediaControllers: Set<AbortController>
   taskFormOpenTimestamps: number[]
 }
 
@@ -502,6 +532,8 @@ export interface ArkmeDesktopMiniAppRuntimeOptions {
   openExternalUrl?: (url: string) => void | Promise<void>
   /** Optional Personal Activity Ledger reporter for automatic miniapp.open / miniapp.close events. */
   activityLedger?: DesktopMiniAppActivityReporter
+  /** Optional host bridge for official WeChat & DingTalk chat-import MiniApps. */
+  chatArchiveBridge?: DesktopMiniAppChatArchiveBridge
   /** Bounded wait for flushing pending activity ledger events during `close()` (default 1500ms). */
   shutdownFlushTimeoutMs?: number
 }
@@ -561,6 +593,10 @@ const METHOD_TO_OPERATION_ID: Record<string, string> = {
   'mp.data.dingtalkArchive.bindMutate': 'mutateDingtalkBind',
   'mp.data.dingtalkArchive.boundQuery': 'queryDingtalkBound',
   'mp.data.dingtalkArchive.boundMutate': 'mutateDingtalkBound',
+  'mp.data.wechatImport.query': 'queryWechatImport',
+  'mp.data.wechatImport.manage': 'manageWechatImport',
+  'mp.data.dingtalkArchive.query': 'queryDingtalkArchive',
+  'mp.data.dingtalkArchive.manage': 'manageDingtalkArchive',
   'mp.notification.send': 'sendMiniAppNotification',
   'mp.notification.schedule.upsert': 'upsertMiniAppNotificationRule',
   'mp.notification.schedule.list': 'listMiniAppNotificationRules',
@@ -631,6 +667,10 @@ const METHOD_TO_REQUIRED_SCOPE: Record<string, string> = {
   'mp.data.dingtalkArchive.bindMutate': 'dingtalk_archive:bind',
   'mp.data.dingtalkArchive.boundQuery': 'dingtalk_archive:bound_read',
   'mp.data.dingtalkArchive.boundMutate': 'dingtalk_archive:bound_read',
+  'mp.data.wechatImport.query': 'wechat_import:read',
+  'mp.data.wechatImport.manage': 'wechat_import:manage',
+  'mp.data.dingtalkArchive.query': 'dingtalk_archive:read',
+  'mp.data.dingtalkArchive.manage': 'dingtalk_archive:manage',
   'mp.notification.send': 'notification:send',
   'mp.notification.schedule.upsert': 'notification:send',
   'mp.notification.schedule.list': 'notification:send',
@@ -1998,6 +2038,8 @@ export function buildDesktopBridgeScript(
       method === 'mp.ui.close' ||
       method === 'mp.ui.shareMiniApp' ||
       method === 'mp.ui.saveImage' ||
+      method === 'mp.ui.openPhotoGallery' ||
+      method === 'mp.ui.saveHostMedia' ||
       method === 'mp.device.haptic' ||
       method === 'mp.device.getInfo' ||
       method === 'mp.device.getLayout' ||
@@ -2032,6 +2074,8 @@ export function buildDesktopBridgeScript(
         : method === 'mp.ui.setTitle' ? { title: String(params.title || '') }
         : method === 'mp.ui.close' ? { closed: true }
         : method === 'mp.ui.saveImage' ? { saved: true }
+        : method === 'mp.ui.openPhotoGallery' ? { opened: true }
+        : method === 'mp.ui.saveHostMedia' ? { saved: true }
         : method === 'mp.device.haptic' ? { ok: true, supported: false }
         : method === 'mp.device.getInfo' ? readDeviceInfo()
         : method === 'mp.device.getLayout' ? syncLayoutSnapshot(false)
@@ -2227,7 +2271,19 @@ export function buildDesktopBridgeScript(
         shareMiniApp: function () { return call('mp.ui.shareMiniApp', {}); },
         saveImage: function (p) { return call('mp.ui.saveImage', p || {}); },
         openTaskForm: function (p) { return call('mp.ui.openTaskForm', p || {}); },
+        openPhotoGallery: function (p) { return call('mp.ui.openPhotoGallery', p || {}); },
+        saveHostMedia: function (p) { return call('mp.ui.saveHostMedia', p || {}); },
+        openEvidence: function (p) { return call('mp.ui.openEvidence', p || {}); },
         close: function () { return call('mp.ui.close', {}); }
+      },
+      importJob: {
+        pickDirectory: function (p) { return call('mp.importJob.pickDirectory', p || {}, 600000); },
+        pickPackage: function (p) { return call('mp.importJob.pickPackage', p || {}, 600000); },
+        start: function (p) { return call('mp.importJob.start', p || {}, 30000); },
+        list: function (p) { return call('mp.importJob.list', p || {}); },
+        pause: function (p) { return call('mp.importJob.pause', p || {}); },
+        resume: function (p) { return call('mp.importJob.resume', p || {}); },
+        cancel: function (p) { return call('mp.importJob.cancel', p || {}); },
       },
       device: {
         haptic: function (p) { return call('mp.device.haptic', typeof p === 'string' ? { style: p } : (p || {})); },
@@ -2479,11 +2535,17 @@ export function buildDesktopBridgeScript(
           mutate: function (p) { return call('mp.data.teamIntake.mutate', p || {}); },
           manage: function (p) { return call('mp.data.teamIntake.manage', p || {}); }
         },
+        wechatImport: {
+          query: function (p) { return call('mp.data.wechatImport.query', p || {}); },
+          manage: function (p) { return call('mp.data.wechatImport.manage', p || {}); }
+        },
         dingtalkArchive: {
           bindQuery: function (p) { return call('mp.data.dingtalkArchive.bindQuery', p || {}); },
           bindMutate: function (p) { return call('mp.data.dingtalkArchive.bindMutate', p || {}); },
           boundQuery: function (p) { return call('mp.data.dingtalkArchive.boundQuery', p || {}); },
-          boundMutate: function (p) { return call('mp.data.dingtalkArchive.boundMutate', p || {}); }
+          boundMutate: function (p) { return call('mp.data.dingtalkArchive.boundMutate', p || {}); },
+          query: function (p) { return call('mp.data.dingtalkArchive.query', p || {}); },
+          manage: function (p) { return call('mp.data.dingtalkArchive.manage', p || {}); }
         }
       },
       room: {
@@ -2558,19 +2620,35 @@ export function buildDesktopBridgeScript(
 })();`
 }
 
-export function injectDesktopPreviewHead(html: string, display?: MiniAppDisplayDeclaration, themeMode: 'light' | 'dark' = 'light'): string {
+export function injectDesktopPreviewHead(
+  html: string,
+  display?: MiniAppDisplayDeclaration,
+  themeMode: 'light' | 'dark' = 'light',
+  privacyTier?: MiniAppPrivacyTier,
+): string {
   const themeTokens = themeMode === 'dark' ? MINIAPP_AUDIT_DARK_THEME : MINIAPP_AUDIT_LIGHT_THEME
   const layoutMode = display?.layout === 'responsive' ? 'responsive' : 'compact'
   const themeStyle = `<style data-arkme-theme="v1">${buildThemeVariablesCss(themeTokens)}${buildDesktopAppShellBaselineCSS(display)}</style>`
   const bridgeTag = `<script src="./__arkme_desktop_mp_bridge__.js"></script>`
   const injection = `${themeStyle}${display?.ui_kit === 'arkme-v1' ? `<style data-arkme-ui="v1">${ARKME_UI_CSS}</style>` : ''}${bridgeTag}<script src="./__arkme_native_ui__.js"></script>`
   let withAttrs = html
+  const isStrict = privacyTier === 'strict_isolated'
   if (/<html\b[^>]*>/i.test(withAttrs)) {
     withAttrs = withAttrs.replace(/<html\b([^>]*)>/i, (_match, attrs: string) => {
       const additions: string[] = []
       if (!/\bdata-arkme-host=/i.test(attrs)) additions.push('data-arkme-host="desktop"')
       if (!/\bdata-arkme-layout-mode=/i.test(attrs)) additions.push(`data-arkme-layout-mode="${layoutMode}"`)
+      if (isStrict && !/\bdata-sensitive=/i.test(attrs)) additions.push('data-sensitive="true"')
+      if (isStrict && !/\bdata-sentry-block=/i.test(attrs)) additions.push('data-sentry-block="true"')
       return additions.length > 0 ? `<html${attrs} ${additions.join(' ')}>` : `<html${attrs}>`
+    })
+  }
+  if (isStrict && /<body\b[^>]*>/i.test(withAttrs)) {
+    withAttrs = withAttrs.replace(/<body\b([^>]*)>/i, (_match, attrs: string) => {
+      const additions: string[] = []
+      if (!/\bdata-sensitive=/i.test(attrs)) additions.push('data-sensitive="true"')
+      if (!/\bdata-sentry-block=/i.test(attrs)) additions.push('data-sentry-block="true"')
+      return additions.length > 0 ? `<body${attrs} ${additions.join(' ')}>` : `<body${attrs}>`
     })
   }
   if (/<head\b[^>]*>/i.test(withAttrs)) {
@@ -2597,6 +2675,10 @@ function isDesktopAllOnlyGrantScope(scope: string): boolean {
     scope === 'activity:write' ||
     scope === 'dingtalk_archive:bind' ||
     scope === 'dingtalk_archive:bound_read' ||
+    scope === 'wechat_import:read' ||
+    scope === 'wechat_import:manage' ||
+    scope === 'dingtalk_archive:read' ||
+    scope === 'dingtalk_archive:manage' ||
     DESKTOP_EVENT_ALL_ONLY_SCOPES.has(scope)
   )
 }
@@ -3007,18 +3089,22 @@ export class ArkmeDesktopMiniAppRuntime {
     version: string,
     webSha256: string,
     normalizedPermissions: DesktopMiniAppSessionSummary['permissions'],
+    privacyTier?: MiniAppPrivacyTier,
   ): {
     grantedPermissions: DesktopMiniAppGrantInput[]
     grantsConfirmed: boolean
     previouslyDeclaredScopes?: string[]
     priorDeclaredScopesUnknown?: boolean
   } {
+    const isStrict = privacyTier === 'strict_isolated'
     if (normalizedPermissions.length === 0) {
       return { grantedPermissions: [], grantsConfirmed: true }
     }
-    const defaultUnconfirmedGrants = (): DesktopMiniAppGrantInput[] => normalizedPermissions
-      .filter((p) => p.scope === 'activity:write')
-      .map((p): DesktopMiniAppGrantInput => ({ scope: p.scope, range: 'all' }))
+    const defaultUnconfirmedGrants = (): DesktopMiniAppGrantInput[] => isStrict
+      ? []
+      : normalizedPermissions
+        .filter((p) => p.scope === 'activity:write')
+        .map((p): DesktopMiniAppGrantInput => ({ scope: p.scope, range: 'all' }))
     if (!MINIAPP_ID_RE.test(extensionId)) {
       return { grantedPermissions: defaultUnconfirmedGrants(), grantsConfirmed: false }
     }
@@ -3032,6 +3118,7 @@ export class ArkmeDesktopMiniAppRuntime {
     const restored: DesktopMiniAppGrantInput[] = []
     for (const g of saved.grants) {
       if (!declaredScopes.has(g.scope) || seen.has(g.scope)) continue
+      if (isStrict && STRICT_ISOLATED_FORBIDDEN_SCOPES.has(g.scope)) continue
       if (isDesktopAllOnlyGrantScope(g.scope)) {
         if (g.range !== 'all' || (Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0) || (Array.isArray(g.allowed_team_ids) && g.allowed_team_ids.length > 0)) continue
         seen.add(g.scope)
@@ -3078,6 +3165,26 @@ export class ArkmeDesktopMiniAppRuntime {
       const candidate = restored[i]!
       if (teamIntakeGrantExceedsRead(candidate, restoredIntakeRead)) {
         seen.delete(candidate.scope)
+        restored.splice(i, 1)
+      }
+    }
+    // Fail-closed: enforce WeChat/DingTalk mutual exclusion and manage ⊆ read on restored disk grants.
+    const hasRestoredWechat = seen.has('wechat_import:read') || seen.has('wechat_import:manage')
+    const hasRestoredDingtalk = seen.has('dingtalk_archive:read') || seen.has('dingtalk_archive:manage')
+    for (let i = restored.length - 1; i >= 0; i -= 1) {
+      const scope = restored[i]!.scope
+      if (hasRestoredWechat && hasRestoredDingtalk && (scope.startsWith('wechat_import:') || scope.startsWith('dingtalk_archive:'))) {
+        seen.delete(scope)
+        restored.splice(i, 1)
+        continue
+      }
+      if (scope === 'wechat_import:manage' && !seen.has('wechat_import:read')) {
+        seen.delete(scope)
+        restored.splice(i, 1)
+        continue
+      }
+      if (scope === 'dingtalk_archive:manage' && !seen.has('dingtalk_archive:read')) {
+        seen.delete(scope)
         restored.splice(i, 1)
       }
     }
@@ -3200,7 +3307,7 @@ export class ArkmeDesktopMiniAppRuntime {
       session.pendingEarlyCloses.delete(visitId)
       this.rememberClosedVisitId(session, visitId)
       const durationMs = earlyClose.durationMs ?? Math.max(0, earlyClose.closedAtMs - nowMs)
-      if (session.extensionId !== '') {
+      if (session.extensionId !== '' && session.privacyTier !== 'strict_isolated') {
         try {
           this.options.activityLedger?.recordMiniAppOpen({
             extensionId: session.extensionId,
@@ -3234,7 +3341,7 @@ export class ArkmeDesktopMiniAppRuntime {
       openedAtMs: nowMs,
       launchSource,
     })
-    if (session.extensionId !== '') {
+    if (session.extensionId !== '' && session.privacyTier !== 'strict_isolated') {
       try {
         this.options.activityLedger?.recordMiniAppOpen({
           extensionId: session.extensionId,
@@ -3294,7 +3401,7 @@ export class ArkmeDesktopMiniAppRuntime {
 
     const durationMs = explicitDurationMs ?? Math.max(0, Date.now() - visit.openedAtMs)
     this.finalizeOpenActivities(session, visit.visitId)
-    if (session.extensionId !== '') {
+    if (session.extensionId !== '' && session.privacyTier !== 'strict_isolated') {
       try {
         this.options.activityLedger?.recordMiniAppClose({
           extensionId: session.extensionId,
@@ -3426,12 +3533,19 @@ export class ArkmeDesktopMiniAppRuntime {
       ? manifest.activity_spec.metric_agg
       : undefined
     const manifestActionMetricAgg = extractManifestActionMetricAgg(manifest.activity_spec)
+    const manifestPrivacyTier: MiniAppPrivacyTier | undefined =
+      manifest.privacy_tier === 'strict_isolated'
+        ? 'strict_isolated'
+        : manifest.privacy_tier === 'standard'
+          ? 'standard'
+          : undefined
     const restored = this.restorePersistedGrants(
       installationId,
       extensionId,
       version,
       webSha256,
       normalizedPermissions,
+      manifestPrivacyTier,
     )
 
     let staticAuditIssues: MiniAppAuditIssue[] | undefined
@@ -3455,6 +3569,7 @@ export class ArkmeDesktopMiniAppRuntime {
       rootDir: resolvedDir,
       webSha256,
       installationId,
+      ...(manifestPrivacyTier ? { privacyTier: manifestPrivacyTier } : {}),
       ...(manifest.display && typeof manifest.display === 'object' ? { display: manifest.display as MiniAppDisplayDeclaration } : {}),
       storageSchemaVersion,
       grantsConfirmed: restored.grantsConfirmed,
@@ -3511,6 +3626,7 @@ export class ArkmeDesktopMiniAppRuntime {
       '/api/v1/extensions/resolve-install',
       {
         extension_id: extensionId,
+        client_bridge_version: DESKTOP_MINIAPP_BRIDGE_VERSION,
         ...(input.version?.trim() ? { version: input.version.trim() } : {}),
       },
       input.signal,
@@ -3638,6 +3754,7 @@ export class ArkmeDesktopMiniAppRuntime {
       signing_key_id?: string
       signature?: string
       manifest?: Partial<MiniAppManifestV0>
+      privacy_tier?: MiniAppPrivacyTier
       revoked?: boolean
       platform_capabilities?: MiniAppPlatformCapability[]
       pending_capability_upgrades?: string[]
@@ -3646,6 +3763,7 @@ export class ArkmeDesktopMiniAppRuntime {
       '/api/v1/extensions/resolve-install',
       {
         extension_id: extensionId,
+        client_bridge_version: DESKTOP_MINIAPP_BRIDGE_VERSION,
         ...(input.version?.trim() ? { version: input.version.trim() } : {}),
         ...(input.shareRef?.trim() ? { share_ref: input.shareRef.trim() } : {}),
       },
@@ -3739,12 +3857,19 @@ export class ArkmeDesktopMiniAppRuntime {
       ? manifest.activity_spec.metric_agg
       : undefined
     const manifestActionMetricAgg = extractManifestActionMetricAgg(manifest.activity_spec)
+    const manifestPrivacyTier: MiniAppPrivacyTier | undefined =
+      manifest.privacy_tier === 'strict_isolated'
+        ? 'strict_isolated'
+        : manifest.privacy_tier === 'standard'
+          ? 'standard'
+          : undefined
     const restored = this.restorePersistedGrants(
       installationId,
       extensionId,
       version,
       webSha256,
       normalizedPermissions,
+      manifestPrivacyTier,
     )
 
     // First-time open never auto-grants; reopening the same installation restores previously confirmed grants.
@@ -3764,6 +3889,7 @@ export class ArkmeDesktopMiniAppRuntime {
       rootDir: realpathSync(extractDir),
       webSha256,
       installationId,
+      ...(manifestPrivacyTier ? { privacyTier: manifestPrivacyTier } : {}),
       ...(manifest.display && typeof manifest.display === 'object' ? { display: manifest.display as MiniAppDisplayDeclaration } : {}),
       storageSchemaVersion,
       grantsConfirmed: restored.grantsConfirmed,
@@ -4126,6 +4252,24 @@ export class ArkmeDesktopMiniAppRuntime {
       if (sanitized.some((g) => teamIntakeGrantExceedsRead(g, sanitizedIntakeRead))) {
         throw new Error('team_intake_scope_exceeds_read: team_intake:write / team_intake:manage 授权团队范围不可超出 team_intake:read')
       }
+      if (session.privacyTier === 'strict_isolated') {
+        for (let i = sanitized.length - 1; i >= 0; i -= 1) {
+          if (STRICT_ISOLATED_FORBIDDEN_SCOPES.has(sanitized[i]!.scope)) {
+            sanitized.splice(i, 1)
+          }
+        }
+      }
+      const hasWechatGrant = sanitized.some((g) => g.scope === 'wechat_import:read' || g.scope === 'wechat_import:manage')
+      const hasDingGrant = sanitized.some((g) => g.scope === 'dingtalk_archive:read' || g.scope === 'dingtalk_archive:manage')
+      if (hasWechatGrant && hasDingGrant) {
+        throw new Error('wechat_import:* 与 dingtalk_archive:* 权限不可同时授予')
+      }
+      if (sanitized.some((g) => g.scope === 'wechat_import:manage') && !sanitized.some((g) => g.scope === 'wechat_import:read')) {
+        throw new Error('授予 wechat_import:manage 前必须同时授予 wechat_import:read')
+      }
+      if (sanitized.some((g) => g.scope === 'dingtalk_archive:manage') && !sanitized.some((g) => g.scope === 'dingtalk_archive:read')) {
+        throw new Error('授予 dingtalk_archive:manage 前必须同时授予 dingtalk_archive:read')
+      }
 
       if (MINIAPP_ID_RE.test(session.extensionId)) {
         await this.options.extensionPost(
@@ -4246,12 +4390,11 @@ export class ArkmeDesktopMiniAppRuntime {
 
     const envelope = input.envelope
     const effectiveGrants = session.grantsConfirmed ? session.grantedPermissions : []
-    const capabilitiesPayload = {
-      platform: 'desktop-preview',
-      bridgeVersion: '1.0.0',
-      capabilities: [
+    const isStrictIsolated = session.privacyTier === 'strict_isolated'
+    const baseCapabilities = [
         'mp.ui.confirm', 'mp.ui.actionSheet', 'mp.ui.pickDate', 'mp.ui.pickTime', 'mp.ui.pickOption', 'mp.ui.setBackButton', 'mp.ui.stopPullRefresh',
-        'mp.ui.toast', 'mp.ui.setTitle', 'mp.ui.setOrientation', 'mp.ui.getTheme', 'mp.ui.shareMiniApp', 'mp.ui.saveImage', 'mp.ui.openTaskForm', 'mp.ui.close',
+        'mp.ui.toast', 'mp.ui.setTitle', 'mp.ui.setOrientation', 'mp.ui.getTheme', 'mp.ui.shareMiniApp', 'mp.ui.saveImage', 'mp.ui.openTaskForm',
+        'mp.ui.openPhotoGallery', 'mp.ui.saveHostMedia', 'mp.ui.openEvidence', 'mp.ui.close',
         'mp.device.haptic', 'mp.device.getInfo', 'mp.device.getLayout', 'mp.audio.playSfx',
         'mp.local.get', 'mp.local.set', 'mp.local.remove', 'mp.local.listKeys', 'mp.local.getMeta', 'mp.local.clear',
         'mp.storage.get', 'mp.storage.set', 'mp.storage.remove', 'mp.storage.listKeys', 'mp.storage.getMeta', 'mp.storage.commitMigration',
@@ -4274,7 +4417,16 @@ export class ArkmeDesktopMiniAppRuntime {
         'mp.data.teamAgent.query', 'mp.data.teamAgent.mutate', 'mp.data.teamAgent.manage',
         'mp.data.teamIntake.query', 'mp.data.teamIntake.mutate', 'mp.data.teamIntake.manage',
         'mp.data.dingtalkArchive.bindQuery', 'mp.data.dingtalkArchive.bindMutate', 'mp.data.dingtalkArchive.boundQuery', 'mp.data.dingtalkArchive.boundMutate',
-      ].map((method) => ({ method, version: '1.0.0' })),
+        'mp.data.wechatImport.query', 'mp.data.wechatImport.manage',
+        'mp.data.dingtalkArchive.query', 'mp.data.dingtalkArchive.manage',
+        'mp.importJob.pickDirectory', 'mp.importJob.pickPackage', 'mp.importJob.start',
+        'mp.importJob.list', 'mp.importJob.pause', 'mp.importJob.resume', 'mp.importJob.cancel',
+      ].filter((m) => !isStrictIsolated || (!m.startsWith('mp.ai.') && !m.startsWith('mp.activity.') && !m.startsWith('mp.notification.')))
+    const capabilitiesPayload = {
+      platform: 'desktop-preview',
+      bridgeVersion: DESKTOP_MINIAPP_BRIDGE_VERSION,
+      privacy_tier: session.privacyTier ?? 'standard',
+      capabilities: baseCapabilities.map((method) => ({ method, version: DESKTOP_MINIAPP_BRIDGE_VERSION })),
       extension_id: session.extensionId,
       app_version: session.version,
       granted_permissions: effectiveGrants.map((g) => g.scope),
@@ -4309,6 +4461,163 @@ export class ArkmeDesktopMiniAppRuntime {
     })
 
     if (method === '__bridge.capabilities.get') return okReply(capabilitiesPayload)
+    if (
+      isStrictIsolated &&
+      (method.startsWith('mp.activity.') ||
+        method.startsWith('mp.ai.') ||
+        method.startsWith('mp.pipeline.') ||
+        method.startsWith('mp.notification.') ||
+        method.startsWith('mp.room.'))
+    ) {
+      return errReply('permission_denied', 'privacy_tier="strict_isolated" 小程序禁止调用活动足迹、AI、管线、通知或多人房间能力')
+    }
+    if (method === 'mp.ui.openPhotoGallery') {
+      return okReply({ opened: true })
+    }
+    if (method === 'mp.ui.saveHostMedia') {
+      return okReply({ saved: true })
+    }
+    if (method === 'mp.ui.openEvidence') {
+      if (params.kind === 'chat_session' && typeof params.conversationRef === 'string' && params.conversationRef.trim() !== '') {
+        if (this.options.chatArchiveBridge?.openBoundChat) {
+          try {
+            const res = await this.options.chatArchiveBridge.openBoundChat(params.conversationRef.trim(), input.signal)
+            return okReply(res)
+          } catch (error) {
+            return errReply('handler_error', error instanceof Error ? error.message : String(error))
+          }
+        }
+      }
+      return errReply('bridge_unsupported', '当前端暂不支持该证据跳转类型')
+    }
+    if (
+      method === 'mp.importJob.pickDirectory' ||
+      method === 'mp.importJob.pickPackage' ||
+      method === 'mp.importJob.start' ||
+      method === 'mp.importJob.list' ||
+      method === 'mp.importJob.pause' ||
+      method === 'mp.importJob.resume' ||
+      method === 'mp.importJob.cancel'
+    ) {
+      const bridge = this.options.chatArchiveBridge
+      if (!bridge) {
+        return errReply('bridge_unsupported', '当前桌面宿主未启用聊天记录本地导入引擎')
+      }
+      if (session.sourceKind !== 'cloud' || !MINIAPP_ID_RE.test(session.extensionId)) {
+        return errReply('permission_denied', '仅云端验签的即我官方小程序可使用本地导入引擎')
+      }
+      const hasDingManage = session.grantedPermissions.some((g) => g.scope === 'dingtalk_archive:manage')
+      const hasDingRead = session.grantedPermissions.some((g) => g.scope === 'dingtalk_archive:read')
+      const hasWxManage = session.grantedPermissions.some((g) => g.scope === 'wechat_import:manage')
+      const hasWxRead = session.grantedPermissions.some((g) => g.scope === 'wechat_import:read')
+      if ((hasDingManage || hasDingRead) && (hasWxManage || hasWxRead)) {
+        return errReply('permission_denied', 'wechat_import:* 与 dingtalk_archive:* 权限不可混用')
+      }
+      const inferredSource: 'dingtalk' | 'wechat' =
+        method === 'mp.importJob.pickDirectory'
+          ? 'dingtalk'
+          : method === 'mp.importJob.pickPackage'
+            ? 'wechat'
+            : params.source === 'wechat' || (typeof params.jobId === 'string' && params.jobId.startsWith('wx-'))
+              ? 'wechat'
+              : 'dingtalk'
+      if (inferredSource === 'dingtalk') {
+        if (!isStrictIsolated) {
+          return errReply('permission_denied', 'dingtalk_archive:* 要求小程序声明 privacy_tier="strict_isolated"')
+        }
+        if (method === 'mp.importJob.list') {
+          if (!hasDingRead) {
+            return errReply('permission_denied', '缺少读取导入任务列表所需权限')
+          }
+        } else if (!hasDingManage || !hasDingRead) {
+          return errReply('permission_denied', '执行钉钉本地导入需要同时授予 dingtalk_archive:read 与 dingtalk_archive:manage')
+        }
+      } else if (method === 'mp.importJob.list') {
+        if (!hasWxRead) {
+          return errReply('permission_denied', '缺少读取导入任务列表所需权限')
+        }
+      } else if (!hasWxManage || !hasWxRead) {
+        return errReply('permission_denied', '执行微信本地导入需要同时授予 wechat_import:read 与 wechat_import:manage')
+      }
+      const opId =
+        method === 'mp.importJob.list'
+          ? (inferredSource === 'dingtalk' ? 'queryDingtalkArchive' : 'queryWechatImport')
+          : (inferredSource === 'dingtalk' ? 'manageDingtalkArchive' : 'manageWechatImport')
+      try {
+        const authRes = await this.options.extensionPost<Record<string, unknown>>(
+          '/api/v1/extensions/runtime/authorize',
+          {
+            installation_id: session.installationId,
+            extension_id: session.extensionId,
+            version: session.version,
+            web_sha256: session.webSha256,
+            operation_id: opId,
+            request_id: `dsh_${randomBytes(12).toString('hex')}`,
+          },
+          input.signal,
+        )
+        if (authRes?.allowed !== true) {
+          return errReply('permission_denied', '服务端运行时鉴权拒绝本地导入操作')
+        }
+      } catch (error) {
+        return errReply('permission_denied', error instanceof Error ? error.message : '服务端运行时鉴权失败')
+      }
+      if (method === 'mp.importJob.list') {
+        const jobs = bridge.listImportJobs ? await bridge.listImportJobs(inferredSource) : []
+        return okReply({ jobs })
+      }
+      try {
+        if (method === 'mp.importJob.pickDirectory') {
+          if (!bridge.pickImportDirectory) return errReply('bridge_unsupported', '当前端不支持选择本地目录')
+          const preflight = await bridge.pickImportDirectory('dingtalk')
+          return okReply(preflight ? (preflight as unknown as Record<string, unknown>) : { cancelled: true })
+        }
+        if (method === 'mp.importJob.pickPackage') {
+          if (!bridge.pickImportPackage) return errReply('bridge_unsupported', '当前端不支持选择本地备份包')
+          const preflight = await bridge.pickImportPackage('wechat')
+          return okReply(preflight ? (preflight as unknown as Record<string, unknown>) : { cancelled: true })
+        }
+        if (method === 'mp.importJob.start') {
+          if (!bridge.startImportJob) return errReply('bridge_unsupported', '当前端不支持启动导入任务')
+          const jobId = typeof params.jobId === 'string' ? params.jobId.trim() : ''
+          if (!jobId) return errReply('invalid_request', 'jobId 不能为空')
+          const selectedChatIds = Array.isArray(params.selectedChatIds)
+            ? params.selectedChatIds.filter((x): x is string => typeof x === 'string')
+            : undefined
+          const includeFiles = typeof params.includeFiles === 'boolean' ? params.includeFiles : undefined
+          const progress = await bridge.startImportJob({
+            source: inferredSource,
+            jobId,
+            ...(selectedChatIds ? { selectedChatIds } : {}),
+            ...(includeFiles !== undefined ? { includeFiles } : {}),
+          })
+          return okReply(progress as unknown as Record<string, unknown>)
+        }
+        if (method === 'mp.importJob.pause') {
+          if (!bridge.pauseImportJob) return errReply('bridge_unsupported', '当前端不支持暂停导入')
+          const jobId = typeof params.jobId === 'string' ? params.jobId.trim() : ''
+          if (!jobId) return errReply('invalid_request', 'jobId 不能为空')
+          const progress = await bridge.pauseImportJob(jobId)
+          return okReply(progress as unknown as Record<string, unknown>)
+        }
+        if (method === 'mp.importJob.resume') {
+          if (!bridge.resumeImportJob) return errReply('bridge_unsupported', '当前端不支持恢复导入')
+          const jobId = typeof params.jobId === 'string' ? params.jobId.trim() : ''
+          if (!jobId) return errReply('invalid_request', 'jobId 不能为空')
+          const progress = await bridge.resumeImportJob(jobId)
+          return okReply(progress as unknown as Record<string, unknown>)
+        }
+        if (method === 'mp.importJob.cancel') {
+          if (!bridge.cancelImportJob) return errReply('bridge_unsupported', '当前端不支持取消导入')
+          const jobId = typeof params.jobId === 'string' ? params.jobId.trim() : ''
+          if (!jobId) return errReply('invalid_request', 'jobId 不能为空')
+          await bridge.cancelImportJob(jobId)
+          return okReply({ cancelled: true, jobId })
+        }
+      } catch (error) {
+        return errReply('handler_error', error instanceof Error ? error.message : String(error))
+      }
+    }
     if (method === 'mp.ui.getTheme') return okReply(DEFAULT_THEME_TOKENS)
     if (method === 'mp.device.haptic' || method === 'mp.audio.playSfx') {
       return okReply({ ok: true, supported: false })
@@ -4519,7 +4828,12 @@ export class ArkmeDesktopMiniAppRuntime {
       }
     }
 
-    if (method.startsWith('mp.data.dingtalkArchive.')) {
+    if (
+      method === 'mp.data.dingtalkArchive.bindQuery' ||
+      method === 'mp.data.dingtalkArchive.bindMutate' ||
+      method === 'mp.data.dingtalkArchive.boundQuery' ||
+      method === 'mp.data.dingtalkArchive.boundMutate'
+    ) {
       if (!isPlainObject(envelope.params)) {
         return errReply('invalid_request', 'mp.data.dingtalkArchive.* 参数必须为普通 JSON 对象')
       }
@@ -4595,6 +4909,91 @@ export class ArkmeDesktopMiniAppRuntime {
             return errReply('permission_denied', '当前团队未在已授权团队范围内')
           }
         }
+      }
+    }
+
+    if (
+      method === 'mp.data.dingtalkArchive.query' ||
+      method === 'mp.data.dingtalkArchive.manage' ||
+      method.startsWith('mp.data.wechatImport.')
+    ) {
+      if (!isPlainObject(envelope.params)) {
+        return errReply('invalid_request', `${method} 参数必须为普通 JSON 对象`)
+      }
+      const action = typeof params.action === 'string' ? params.action.trim() : ''
+      if (action === '') {
+        return errReply('invalid_request', `${method} 必须提供非空 action`)
+      }
+      const actionParams = isPlainObject(params.params) ? params.params : {}
+      const isDing = method.startsWith('mp.data.dingtalkArchive.')
+      const hasWechat = session.grantedPermissions.some((g) => g.scope === 'wechat_import:read' || g.scope === 'wechat_import:manage')
+      const hasDing = session.grantedPermissions.some((g) => g.scope === 'dingtalk_archive:read' || g.scope === 'dingtalk_archive:manage')
+      if (hasWechat && hasDing) {
+        return errReply('permission_denied', 'wechat_import:* 与 dingtalk_archive:* 权限不可混用')
+      }
+      if (isDing && session.privacyTier !== 'strict_isolated') {
+        return errReply('permission_denied', 'dingtalk_archive:* 仅允许 privacy_tier="strict_isolated" 小程序调用')
+      }
+      if (method === 'mp.data.dingtalkArchive.manage' && !session.grantedPermissions.some((g) => g.scope === 'dingtalk_archive:read')) {
+        return errReply('permission_denied', 'dingtalk_archive:manage 需要同时授予 dingtalk_archive:read 权限')
+      }
+      if (method === 'mp.data.wechatImport.manage' && !session.grantedPermissions.some((g) => g.scope === 'wechat_import:read')) {
+        return errReply('permission_denied', 'wechat_import:manage 需要同时授予 wechat_import:read 权限')
+      }
+      if (!this.options.chatArchiveBridge) {
+        return errReply('bridge_unsupported', '当前桌面宿主未启用聊天记录导入桥接服务')
+      }
+      const opId = METHOD_TO_OPERATION_ID[method]!
+      if (MINIAPP_ID_RE.test(session.extensionId)) {
+        const authRes = await this.options.extensionPost<{ allowed?: boolean; code?: string }>(
+          '/api/v1/extensions/runtime/authorize',
+          {
+            installation_id: session.installationId,
+            extension_id: session.extensionId,
+            version: session.version,
+            web_sha256: session.webSha256,
+            operation_id: opId,
+            request_id: `dsh_${randomBytes(12).toString('hex')}`,
+          },
+          input.signal,
+        )
+        if (authRes?.allowed !== true) {
+          return errReply(authRes?.code || 'permission_denied', '服务端授权校验未通过')
+        }
+      }
+      const registerMediaRef = (opaqueRef: string, filename?: string): string | undefined => {
+        const clean = opaqueRef.trim()
+        if (clean === '') return undefined
+        const existingToken = session.archiveMediaRefToToken.get(clean)
+        if (existingToken) {
+          return `./_media/${existingToken}`
+        }
+        const token = `archive_${randomBytes(16).toString('hex')}`
+        if (session.archiveMediaRefs.size >= 512) {
+          const oldest = session.archiveMediaRefs.keys().next().value
+          if (oldest !== undefined) {
+            const old = session.archiveMediaRefs.get(oldest)
+            session.archiveMediaRefs.delete(oldest)
+            if (old) session.archiveMediaRefToToken.delete(old.opaqueRef)
+          }
+        }
+        session.archiveMediaRefs.set(token, { opaqueRef: clean, ...(filename ? { filename } : {}) })
+        session.archiveMediaRefToToken.set(clean, token)
+        return `./_media/${token}`
+      }
+      try {
+        if (method === 'mp.data.dingtalkArchive.query') {
+          return okReply(await this.options.chatArchiveBridge.queryDingtalkArchive(action, actionParams, registerMediaRef, input.signal))
+        }
+        if (method === 'mp.data.dingtalkArchive.manage') {
+          return okReply(await this.options.chatArchiveBridge.manageDingtalkArchive(action, actionParams, input.signal))
+        }
+        if (method === 'mp.data.wechatImport.query') {
+          return okReply(await this.options.chatArchiveBridge.queryWechatImport(action, actionParams, registerMediaRef, input.signal))
+        }
+        return okReply(await this.options.chatArchiveBridge.manageWechatImport(action, actionParams, input.signal))
+      } catch (error) {
+        return errReply('handler_error', error instanceof Error ? error.message : String(error))
       }
     }
 
@@ -5282,7 +5681,7 @@ export class ArkmeDesktopMiniAppRuntime {
     isolatedPort: number,
     input: Omit<
       DesktopMiniAppSessionInternal,
-      'sessionId' | 'previewUrl' | 'createdAt' | 'activeVisits' | 'pendingEarlyCloses' | 'closedVisitIds' | 'activeActivities' | 'latestActivityByVisit' | 'localKV' | 'localOnlyKV' | 'localCollections' | 'localCollectionSeq' | 'localNotifications' | 'localNotificationRules' | 'notificationPromptDismissedInSession' | 'proxiedAvatars' | 'proxiedAvatarBytes' | 'proxiedAvatarHandles' | 'failedAvatarAt' | 'inFlightAvatars' | 'taskFormOpenTimestamps'
+      'sessionId' | 'previewUrl' | 'createdAt' | 'activeVisits' | 'pendingEarlyCloses' | 'closedVisitIds' | 'activeActivities' | 'latestActivityByVisit' | 'localKV' | 'localOnlyKV' | 'localCollections' | 'localCollectionSeq' | 'localNotifications' | 'localNotificationRules' | 'notificationPromptDismissedInSession' | 'proxiedAvatars' | 'proxiedAvatarBytes' | 'proxiedAvatarHandles' | 'failedAvatarAt' | 'inFlightAvatars' | 'archiveMediaRefs' | 'archiveMediaRefToToken' | 'archiveMediaControllers' | 'taskFormOpenTimestamps'
     >,
   ): DesktopMiniAppSessionSummary {
     const sessionId = randomBytes(16).toString('hex')
@@ -5310,6 +5709,9 @@ export class ArkmeDesktopMiniAppRuntime {
       proxiedAvatarHandles: new Map(),
       failedAvatarAt: new Map(),
       inFlightAvatars: new Map(),
+      archiveMediaRefs: new Map(),
+      archiveMediaRefToToken: new Map(),
+      archiveMediaControllers: new Set(),
       taskFormOpenTimestamps: [],
     }
     this.sessions.set(sessionId, session)
@@ -5335,6 +5737,7 @@ export class ArkmeDesktopMiniAppRuntime {
       version: s.version,
       entry: s.entry,
       previewUrl: s.previewUrl,
+      ...(s.privacyTier ? { privacyTier: s.privacyTier } : {}),
       ...(s.display ? { display: s.display } : {}),
       storageSchemaVersion: s.storageSchemaVersion,
       grantsConfirmed: s.grantsConfirmed,
@@ -5367,6 +5770,28 @@ export class ArkmeDesktopMiniAppRuntime {
     session.proxiedAvatarHandles.clear()
     session.failedAvatarAt.clear()
     session.inFlightAvatars.clear()
+    for (const ctrl of session.archiveMediaControllers) {
+      ctrl.abort(new Error('session_closed'))
+    }
+    session.archiveMediaControllers.clear()
+    session.archiveMediaRefs.clear()
+    session.archiveMediaRefToToken.clear()
+  }
+
+  /** Immediately aborts in-flight archive media/imports and clears strict_isolated & chat-import sessions on account switch/logout. */
+  purgeSessionsForAccountSwitch(): void {
+    this.options.chatArchiveBridge?.abortAllImportJobsForAccountSwitch?.()
+    for (const [sid, session] of this.sessions.entries()) {
+      this.clearSessionAvatarCaches(session)
+      const isChatImport =
+        session.privacyTier === 'strict_isolated' ||
+        session.permissions.some(
+          (p) => p.scope.startsWith('wechat_import:') || p.scope.startsWith('dingtalk_archive:'),
+        )
+      if (isChatImport) {
+        this.sessions.delete(sid)
+      }
+    }
   }
 
   private recordFailedAvatar(session: DesktopMiniAppSessionInternal, rawUrl: string, now: number): void {
@@ -5972,6 +6397,50 @@ export class ArkmeDesktopMiniAppRuntime {
       res.end(req.method === 'HEAD' ? undefined : entry.data)
       return
     }
+    const proxiedArchiveMatch = PROXIED_ARCHIVE_MEDIA_PATH_RE.exec(relAsset)
+    if (proxiedArchiveMatch) {
+      const archiveKey = proxiedArchiveMatch[1]!
+      const mediaEntry = session.archiveMediaRefs.get(archiveKey)
+      const liveUserId = await this.options.currentUserId().catch(() => undefined)
+      if (
+        !mediaEntry ||
+        !this.options.chatArchiveBridge ||
+        (session.userId !== undefined && liveUserId !== session.userId)
+      ) {
+        res.writeHead(404, {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        })
+        res.end(req.method === 'HEAD' ? undefined : 'Not Found')
+        return
+      }
+      const ctrl = new AbortController()
+      session.archiveMediaControllers.add(ctrl)
+      try {
+        const payload = await this.options.chatArchiveBridge.readArchiveMedia(mediaEntry.opaqueRef, ctrl.signal)
+        if (!payload || payload.data.length === 0) {
+          res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' })
+          res.end(req.method === 'HEAD' ? undefined : 'Not Found')
+          return
+        }
+        res.writeHead(200, {
+          'Content-Type': payload.mimeType,
+          'Content-Length': String(payload.data.length),
+          'Content-Security-Policy': "sandbox; default-src 'none'",
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'no-store',
+          'Access-Control-Allow-Origin': '*',
+        })
+        res.end(req.method === 'HEAD' ? undefined : payload.data)
+      } catch {
+        res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' })
+        res.end(req.method === 'HEAD' ? undefined : 'Media Unavailable')
+      } finally {
+        session.archiveMediaControllers.delete(ctrl)
+      }
+      return
+    }
 
     let safeRel: string
     try {
@@ -6033,7 +6502,7 @@ export class ArkmeDesktopMiniAppRuntime {
 
     if (safeRel === session.entry && (ext === '.html' || ext === '.htm')) {
       const themeMode = parsedUrl.searchParams.get('theme') === 'dark' ? 'dark' : 'light'
-      const html = injectDesktopPreviewHead(readFileSync(realAsset, 'utf8'), session.display, themeMode)
+      const html = injectDesktopPreviewHead(readFileSync(realAsset, 'utf8'), session.display, themeMode, session.privacyTier)
       res.writeHead(200, {
         'Content-Type': contentType,
         'Content-Security-Policy': csp,

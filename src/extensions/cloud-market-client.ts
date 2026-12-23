@@ -246,6 +246,31 @@ export class ArkmeCloudMarketClient {
     return await this.client.myList({ limit: 50 }, signal)
   }
 
+  async listTeamMiniApps(input: {
+    team_id: number
+    include_public?: boolean
+    limit?: number
+    cursor?: string
+  }, signal?: AbortSignal): Promise<{ items?: unknown[]; total?: number; has_more?: boolean; next_cursor?: string }> {
+    return await this.client.listTeamMiniApps(input, signal)
+  }
+
+  async listRecentMiniApps(input: {
+    limit?: number
+    team_id?: number
+  } = {}, signal?: AbortSignal): Promise<{ items?: unknown[] }> {
+    return await this.client.listRecentMiniApps(input, signal)
+  }
+
+  async touchRecentMiniApp(input: {
+    extension_id: string
+    source?: string
+    last_team_id?: number
+    last_page?: string
+  }, signal?: AbortSignal): Promise<{ extension_id?: string; last_opened_at?: number; recorded?: boolean }> {
+    return await this.client.touchRecentMiniApp(input, signal)
+  }
+
   async listOwnedCloud(signal?: AbortSignal): Promise<ArkmeMyExtensionPage> {
     const items: ArkmeExtensionCatalogItem[] = []
     const seen = new Set<string>()

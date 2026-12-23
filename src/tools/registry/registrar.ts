@@ -19,6 +19,7 @@ const CORE_CONFIRMATION_TOOLS = new Set([
   'arkme_transcript_view_change',
   'arkme_thought_reply',
   'arkme_records_export',
+  'arkme_records_import_manifest',
   'arkme_selected_text_forward',
   'arkme_recording_strategy_start',
   'arkme_realtime_dictation',
@@ -352,6 +353,11 @@ function withCoreConversationalConfirmation(
       if (violations.length > 0) throw new ToolArgsError(violations)
       if (definition.name === 'arkme_recording_import'
         && typeof args === 'object' && args !== null && 'action' in args && args.action === 'status') {
+        return await definition.execute(args, exec)
+      }
+      if (definition.name === 'arkme_records_import_manifest'
+        && typeof args === 'object' && args !== null && 'action' in args
+        && (args.action === 'status' || args.action === 'cancel')) {
         return await definition.execute(args, exec)
       }
       if (definition.name === 'arkme_topic_home_visibility' && (args as Record<string, unknown>).show_in_home === undefined) {

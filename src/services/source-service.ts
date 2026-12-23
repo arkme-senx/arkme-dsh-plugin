@@ -1553,6 +1553,67 @@ export class SourceService {
     }
   }
 
+  /**
+   * Verify referenced topic_uids still exist, are active, unlocked, and user-writable for this account.
+   * Uses lightweight per-topic metadata reads with bounded concurrency (<=4) instead of scanning full topic lists.
+   */
+  async verifyWritableTopicUids(
+    topicUids: ReadonlySet<string>,
+    session: ArkmeSessionCredentials,
+    signal?: AbortSignal,
+  ): Promise<Map<string, { displayName: string }>> {
+    const verified = new Map<string, { displayName: string }>()
+    const uids = [...topicUids]
+    if (uids.length === 0) return verified
+    const concurrency = Math.min(4, uids.length)
+    let cursor = 0
+    const worker = async (): Promise<void> => {
+      for (;;) {
+        signal?.throwIfAborted()
+        const index = cursor
+        if (index >= uids.length) return
+        cursor += 1
+        const topicUid = uids[index]!
+        let data: Record<string, unknown>
+        try {
+          data = await this.runtime.authenticatedPost<Record<string, unknown>>(
+            '/api/v1/topics/display/metadata',
+            { topic_uid: topicUid },
+            session,
+            signal,
+            { lane: 'interactive-read', bypassCache: true, cacheMs: 0 },
+          )
+        } catch (error) {
+          signal?.throwIfAborted()
+          if (error instanceof ArkmePluginError) {
+            if (error.code === 'login-required' || error.code === 'login-expired' || error.code === 'account-unavailable'
+              || error.httpStatus === 401) {
+              throw error
+            }
+            // Record service uses business code 2001 (NotFound) wrapped by ServiceRuntime as httpStatus=502/retryable=true.
+            if (error.code === 'arkme-code-2001' || error.code === 'arkme-code-403' || error.code === 'arkme-code-404'
+              || error.code === 'arkme-code-40004'
+              || !error.retryable || error.httpStatus === 403 || error.httpStatus === 404) {
+              continue
+            }
+          }
+          throw error
+        }
+        signal?.throwIfAborted()
+        const core = objectValue(data.topic_core)
+        if (stringValue(core.topic_uid).trim() !== topicUid) continue
+        if (core.status !== undefined && core.status !== 1) continue
+        if (core.privacy_state !== 1) continue
+        const topicKind = typeof core.kind === 'number' && Number.isSafeInteger(core.kind) && core.kind > 0 ? core.kind : 0
+        if (topicKind <= 0 || !arkmeSourceAllowsUserWrite({ kind: 'topic', topicKind })) continue
+        const title = stringValue(core.title).trim()
+        verified.set(topicUid, { displayName: title })
+      }
+    }
+    await Promise.all(Array.from({ length: concurrency }, () => worker()))
+    return verified
+  }
+
   async listSources(
     directory: ArkmeSourceDirectory,
     options: {

@@ -20,9 +20,20 @@ import{readSelectedTextNoteQuote}from'./selected-text-note.js'
 import { ConversationArrangementService } from "./services/conversation-arrangement-service.js"
 import { prepareComposerDocument, type ComposerDocumentInput } from './services/composer-document.js'
 import { RecordExportService, RECORD_EXPORT_PREFIX } from './services/record-export-service.js'
+import { RecordManifestImportOwner } from './services/record-manifest-import.js'
+import type {
+  RecordManifestImportCancelResult,
+  RecordManifestImportCapabilities,
+  RecordManifestImportPreparedPlan,
+  RecordManifestImportRunResult,
+  RecordManifestImportStatus,
+  RecordManifestPrepareStreamInput,
+  RecordManifestPrepareTextInput,
+} from './record-manifest-import-contract.js'
 import { RecordDirectoryExportService } from './services/record-directory-export-service.js'
 import type {TeamRepresentationSelection} from './team-group-contract.js'
 import { TeamWorldService } from './services/team-world-service.js'
+import { TeamMemoryService } from './services/team-memory-service.js'
 import type { ArkmeRecordingTranscriptPageOptions } from './types.js'
 import { RealtimeDictationService } from './services/realtime-dictation-service.js'
 import type { RealtimeDictationRequest } from './realtime-dictation-contract.js'
@@ -221,6 +232,7 @@ import { TranscriptViewService } from './services/transcript-view-service.js'
 import { CallHistoryService } from './services/call-history-service.js'
 import { DingTalkArchiveService } from './services/dingtalk-archive-service.js'
 import type {
+  ArkmeDingTalkArchiveBatch,
   ArkmeDingTalkArchiveChat,
   ArkmeDingTalkArchiveChatsParams,
   ArkmeDingTalkArchiveContextParams,
@@ -267,7 +279,7 @@ import {
 } from './services/message-action-infrastructure.js'
 import { OutgoingCallService } from './services/outgoing-call-service.js'
 import { ProfileService, type ArkmePublicAvatarPresentation } from './services/profile-service.js'
-import { RecordService } from './services/record-service.js'
+import { readPersonalRecordWriteReceipt, RecordService } from './services/record-service.js'
 import { RelatedQuickNoteService } from './services/related-quick-note-service.js'
 import { parseSelfFeedBoundary, selfFeedLocalCursor } from './self-feed-cursor.js'
 import { SharedReadGroup } from './shared-read-group.js'
@@ -712,6 +724,7 @@ export class ArkmeService {
   private readonly worldSuggestionsOwner: WorldSuggestionsService
   private readonly directoryExport: RecordDirectoryExportService
   private readonly recordExport: RecordExportService
+  private readonly recordManifestImport: RecordManifestImportOwner | undefined
   private readonly arkoTimeline: ArkoTimelineService
   private readonly arko: ArkoService
   private readonly memory: MemoryService
@@ -726,6 +739,7 @@ export class ArkmeService {
   private readonly teamNotifications: TeamMessageNotificationService
   private readonly teamDelivery: TeamSendQueue
   private readonly teamWorldOwner: TeamWorldService
+  private readonly teamMemoryOwner: TeamMemoryService
   private readonly teamApp: TeamAppService
   private readonly teamForward:TeamMessageForwardService
   async externalChats(operation: import('./team-external-chat-contract.js').ExternalChatOperation, params: Record<string,unknown>, signal?: AbortSignal): Promise<unknown> {
@@ -851,6 +865,7 @@ export class ArkmeService {
   }
   async worldPublications(input: import('./world-publication-contract.js').WorldPublicationRequest, signal?: AbortSignal) { return new WorldPublicationService(this.runtime, this.record, this.chat, this.world, this.teamWorldOwner, (origin, account, requestSignal) => this.worldSuggestionsOwner.resolve(account, origin, requestSignal)).execute(input, signal) }
   async teamWorld(input: import('./team-world-contract.js').TeamWorldRequest, signal?: AbortSignal) { return this.teamWorldOwner.execute(input, signal) }
+  async teamMemory(input: import('./team-memory-contract.js').TeamMemoryRequest, signal?: AbortSignal) { return this.teamMemoryOwner.execute(input, signal) }
   async executeTeamApp(operation: TeamAppOperation, params: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
     if (operation === 'team.app.world.view') {
       signal?.throwIfAborted()
@@ -1158,6 +1173,9 @@ export class ArkmeService {
         return { kind: 'record', record_uid: source.itemUid, version: source.version }
       },
     })
+    this.teamMemoryOwner = new TeamMemoryService(this.runtime, {
+      teamID: (ref, actor) => this.teamApp.worldTeamID(ref, actor),
+    })
     this.arkoTimeline = new ArkoTimelineService(this.runtime, this.source)
     this.arko = new ArkoService(this.runtime, this.profile, this.messageActions, {
       read: async ref => { const file=(await this.filesOwner().files()).find(file=>file.fileRef===ref);if (!file) throw new ArkmePluginError('file-ref-invalid','图片引用无效或不属于当前账号',false);return {file} },
@@ -1403,6 +1421,32 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
         await this.localFileOpener(path, signal)
       },
     })
+    this.recordManifestImport = config.recordManifestImportEnabled === true
+      ? new RecordManifestImportOwner({
+          environment: config.environment,
+          stateDirectory: join(config.fileStateDirectory ?? join(homedir(), '.arkme'), 'record-manifest-imports'),
+          maxTextLength: config.maxTextLength,
+          markdownQuickNotesEnabled: () => this.config.markdownQuickNotesEnabled === true,
+          richMediaSendEnabled: () => this.config.richMediaSendEnabled !== false,
+          maxUploadBytes: () => this.config.maxUploadBytes ?? 500 * 1024 * 1024,
+          requireSession: () => this.runtime.requireSession(),
+          openSourceRef: (ref, userId) => this.source.openSourceRef(ref, userId),
+          verifyWritableTopics: (topicUids, session, signal) => this.source.verifyWritableTopicUids(topicUids, session, signal),
+          currentSenderSnapshot: session => this.profile.recordSenderSnapshot(session),
+          uploadLocalFile: (filePath, metadata, options) => this.media.uploadLocalFile(filePath, metadata, options),
+          releaseUploadSession: (uploadSessionUid, session, signal) => this.media.releaseUploadSession(uploadSessionUid, session, signal),
+          checkStorageUsage: (scope, signal) => new AccountUsageService(this.runtime).recordUploadQuota(scope, signal),
+          createPersonalRecord: (path, body, session, signal, options) =>
+            this.record.createPersonalRecord(path, body, session, signal, options),
+          readWriteReceipt: (session, recordUid, signal) =>
+            readPersonalRecordWriteReceipt(this.runtime, session, recordUid, signal),
+          syncCreatedRecordTags: (recordUid, textContent, expectedUserId, signal, textFormat) =>
+            this.record.syncCreatedRecordTags(recordUid, textContent, expectedUserId, signal, textFormat),
+          invalidateRecordProjection: async () => {
+            await this.realtime.invalidateRecordProjection({ contentOnly: true })
+          },
+        })
+      : undefined
     if (this.chat.readRecovery) {
       this.stopChatReadScope = this.runtime.subscribeAccountScope(() => {
         this.chat.readRecovery!.reset([])
@@ -1441,6 +1485,58 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
     signal?: AbortSignal,
   ) { return await this.filesOwner().commitToolStagingSnapshot(batch, signal) }
   async fileStageSnapshotDiscard(expectedUserId: number, batchId: string) { await this.filesOwner().discardToolStagingBatch(expectedUserId, batchId) }
+  private recordManifestImportOwner(): RecordManifestImportOwner {
+    if (this.recordManifestImport === undefined) {
+      throw new ArkmePluginError(
+        'record-manifest-import-unsupported',
+        '当前宿主不支持批量清单导入（仅桌面端即我 DSH 本地宿主支持断点持久化）',
+        false,
+        501,
+      )
+    }
+    return this.recordManifestImport
+  }
+  recordManifestImportCapabilities(): RecordManifestImportCapabilities | undefined {
+    return this.recordManifestImport?.capabilities()
+  }
+  async prepareRecordManifestImportFromStream(
+    input: RecordManifestPrepareStreamInput,
+  ): Promise<RecordManifestImportPreparedPlan> {
+    return await this.recordManifestImportOwner().prepareFromStream(input)
+  }
+  async prepareRecordManifestImportText(
+    input: RecordManifestPrepareTextInput,
+    signal?: AbortSignal,
+  ): Promise<RecordManifestImportPreparedPlan> {
+    return await this.recordManifestImportOwner().prepareFromText(input, signal)
+  }
+  async runPreparedRecordManifestImport(input: {
+    planRef: string
+    expectedUserId: number
+    attachmentSource?: import('./record-manifest-import-contract.js').RecordManifestAttachmentSource
+    verifyBeforeRun?: (expectedSha256: string, signal?: AbortSignal) => Promise<void>
+    signal?: AbortSignal
+  }): Promise<RecordManifestImportRunResult> {
+    return await this.recordManifestImportOwner().runPrepared(input)
+  }
+  async recordManifestImportStatus(
+    importBatchId: string,
+    signal?: AbortSignal,
+  ): Promise<RecordManifestImportStatus> {
+    return await this.recordManifestImportOwner().status(importBatchId, signal)
+  }
+  async cancelRecordManifestImport(
+    importBatchId: string,
+    signal?: AbortSignal,
+  ): Promise<RecordManifestImportCancelResult> {
+    return await this.recordManifestImportOwner().cancel(importBatchId, signal)
+  }
+  async discardRecordManifestImportPlan(
+    expectedUserId: number,
+    planRef: string,
+  ): Promise<boolean> {
+    return await this.recordManifestImportOwner().discardPlan(expectedUserId, planRef)
+  }
   async fileList() { return await this.filesOwner().files() }
   async fileReadLocal(ref: string) { return ref.startsWith(`${RECORD_EXPORT_PREFIX}.`) ? await this.recordExport.read(ref) : ref.startsWith(`${GENERATED_ARTIFACT_PREFIX}.`) ? await this.arko.readGeneratedFile(ref) : await this.filesOwner().readLocal(ref) }
   attachLocalFileOpener(openPath: (path: string, signal: AbortSignal) => Promise<void>) { this.localFileOpener = openPath }
@@ -1547,6 +1643,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
       this.pendingHydratedSelfSidebarKey?.delete(`${this.config.environment}:${String(userId)}`)
       this.stateStore.selfFeed?.invalidate(this.config.environment, userId)
       void this.fileTransfers?.clearToolStagingSnapshotsForUser(userId)
+      this.recordManifestImport?.clearUser(userId)
     }
     this.teamDelivery.pause()
     this.fileTransfers?.cancelActive()
@@ -1976,6 +2073,9 @@ recordingAnalysisV1: true,
         ...(this.config.markdownQuickNotesEnabled === true
           ? { markdownQuickNotes: true as const, markdownTextSendV1: true as const }
           : {}),
+        ...(this.recordManifestImport !== undefined
+          ? { recordManifestImport: this.recordManifestImport.capabilities() }
+          : {}),
         ...(this.config.markdownLongArticlesEnabled === true ? { markdownLongArticles: true as const } : {}),
         richContentRead: this.config.richMediaRenderEnabled !== false,
         richContentSend: this.config.richMediaSendEnabled !== false,
@@ -2117,6 +2217,10 @@ recordingAnalysisV1: true,
   async dingTalkBoundUnbind(bindingId: string, signal?: AbortSignal) {
     return await this.dingTalkArchive.boundUnbind(bindingId, signal)
   }
+  async dingTalkArchiveHistory(params: { cursor?: string } = {}, signal?: AbortSignal): Promise<ArkmeDingTalkArchivePage<ArkmeDingTalkArchiveBatch>> { return await this.dingTalkArchive.history(params, signal) }
+  async dingTalkArchiveRollbackPreview(batchId: string, signal?: AbortSignal): Promise<Record<string, unknown>> { return await this.dingTalkArchive.rollbackPreview(batchId, signal) }
+  async dingTalkArchiveRollbackExecute(batchId: string, token: string, signal?: AbortSignal): Promise<Record<string, unknown>> { return await this.dingTalkArchive.rollbackExecute(batchId, token, signal) }
+  async chatImportDataPost<T>(pathName: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<T> { return await this.dingTalkArchive.postImportEndpoint<T>(pathName, body, signal) }
   dispose(): void {
     this.selfFeedReads?.clear()
     this.selfFeedReadSeqs?.clear()
@@ -2147,6 +2251,7 @@ recordingAnalysisV1: true,
     this.desktopScreenshot.cancel()
     this.directory.dispose()
     this.record.dispose()
+    this.recordManifestImport?.dispose()
     this.realtime.resetAttentionSummary()
     this.fileTransfers?.dispose()
     this.contact.dispose()
@@ -5071,6 +5176,14 @@ recordingAnalysisV1: true,
     signal?: AbortSignal,
   ): Promise<import('./wechat-import-contract.js').ArkmeWechatQueryResult> {
     return await this.wechat.queryUi(input, signal)
+  }
+
+  async wechatImportBatches(signal?: AbortSignal): Promise<Record<string, unknown>> {
+    return await this.wechat.listImportBatches(signal)
+  }
+
+  async wechatDeleteImportBatch(batchId: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    return await this.wechat.deleteImportBatch(batchId, signal)
   }
 
   /** Resolve and download one Provider-authorized Arkme image without exposing OSS credentials or signed URLs. */

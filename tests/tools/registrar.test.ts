@@ -537,6 +537,7 @@ describe('registerArkmeTools', () => {
       'arkme_text_ai_video',
       'arkme_files_list', 'arkme_files_search', 'arkme_file_prepare', 'arkme_files_send', 'arkme_file_task', 'arkme_file_receive',
       'arkme_directory_list',
+      'arkme_records_import_manifest',
       'arkme_recording_transcript_versions', 'arkme_recording_delete_prepare',
       'arkme_file_stage',
     ])

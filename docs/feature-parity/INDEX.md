@@ -1,11 +1,13 @@
-# 跨端功能契约与避坑索引 v101
+# 跨端功能契约与避坑索引 v103
 
-> 最新编辑时间：2026-12-23 03:08 (UTC-08:00)
+> 最新编辑时间：2026-12-23 05:05 (UTC-08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| **桌面端微信/钉钉聊天记录导入官方小程序宿主底座（`strict_isolated` + `bridge 2.5.0` + `_media/archive_*`）与 Phase 2 后台本地导入引擎（`mp.importJob.*`）** | 🚀 3 轮跨模型评审收敛 + 68/68 专项单测全绿 + PROD 官方双小程序上架（`feat/c20261223-chat-import-miniapp` → `dev` → `master`） | v1 | [miniapp-chat-import-privacy.md](./miniapp-chat-import-privacy.md) | `src/miniapps/{types,validator,desktop-runtime,chat-import-host-bridge,desktop-import-job-manager}.ts`, `src/client/{ArkmeMiniAppPlayerModal,chat-import-miniapp-config}.ts(x)` | 2026-12-23 04:28 |
+| **泛群体团队 Phase 1（三段式左栏、统一团队空间、36px 独立窗团队标识、Cmd+K 启动器、对话筛选与 0 团队样板橱窗）** | 🚀 3 轮跨模型评审收敛 + 40/40 专项单测全绿（`feat/c20261223-team-phase1` → `dev` → `master`） | v1 | [team-scene-templates-and-shortcuts.md](./team-scene-templates-and-shortcuts.md) | `src/team-phase1-contract.ts`, `src/client/team-phase1/*`, `src/client/{ArkmeProductNavigation,ArkmeVirtualWorkspace,ArkmeSearchSurface,ArkmePersistentShell,TeamWorkspaceDirectory,ArkmeMiniAppWindowHeader}.tsx` | 2026-12-23 02:57 |
 | **桌面端旧版「Codex 同步（`team-codex`）」下线、本机 Hook 安全幂等清理与团队 AI 作战看板入口收敛** | 🚀 4 轮跨模型交叉评审 19/19 全量加固 + 插件单测/打包 + `jotmo-team` PROD `#116`（`user_id=11` 验证零 `codex_sync`）全绿（`codex/c20261223-deprecate-team-codex` → `dev` → `master`） | v2 | [team-codex-deprecation.md](./team-codex-deprecation.md) | `src/legacy-team-codex-cleanup.ts`, `src/standalone-core.ts`, `src/index.ts`, `src/client/redesign/contacts/TeamDetailPane.tsx`, `src/client/ArkmeVirtualWorkspace.tsx`, `src/services/excerpt-original.ts` | 2026-12-23 16:05 |
 | **录音设备状态快照详情展示、出站白名单防泄漏与 `mobile_ble` 同步通道补齐（Phase 1）** | 🟢 最终跨模型独立复审 PASS + 双 `typecheck` / 104 项单测全绿（`agy/c20261221-recording-device-snapshot` → `dev`） | v1 | [recording-device-snapshot.md](./recording-device-snapshot.md) | `src/recording-snapshot.ts`, `src/recording-origin-shared.ts`, `src/recording-origin.ts`, `src/services/recording-service.ts`, `src/client/recordings/RecordingSnapshotDialog.tsx` | 2026-12-23 15:02 |
 | **通用小程序特定页面深链基建与桌面端对话直达（`/app/miniapp/<id>?page=...` + `/team/ai-activity` 兼容 + 宿主团队核权 + 全对话面拦截）** | 🚀 专项单测 + `service-architecture` / `rich-content-ui` + `typecheck` / `build` 全绿（`codex/c20261223-miniapp-page-deeplink`） | v1 | [miniapp-page-deeplink.md](./miniapp-page-deeplink.md) | `src/miniapp-deeplink.ts`, `src/client/{miniapp-deeplink-open,ArkmeLinkText,ArkmeMarkdownBody,DeepSeekHarnessSurface,ArkmeMiniAppPlayerHost,miniapp-window,ui-controller}.ts(x)`, `src/services/team-app-service.ts`, `src/host-api.ts` | 2026-12-23 12:50 |
@@ -65,3 +67,4 @@
 - 小程序原生体验 Phase 2 v3（已合并，npm/Runtime 发版进行中）：[miniapp-native-ui.md](miniapp-native-ui.md)；七项 UI 桥、可选组件、旧宿主降级、六场景、Linux 隔离凭据与独立 CLI 发布边界。
 
 - Web 与桌面共用浮层主题 v1（本地实现，未发布）：[shared-overlay-theme.md](shared-overlay-theme.md)；菜单、Tooltip、HoverCard 与 Modal，共用入口及浅深色独立文档验证。
+- 泛群体团队记忆 Phase 2A v1（开发验证中）：[team-memory-phase2a.md](team-memory-phase2a.md)；`team.memory` RPC、`TeamMemoryService` 与 `TeamMemoryDialog` 全员公共记忆管理/收件箱/来源设置/录音脱敏归档。

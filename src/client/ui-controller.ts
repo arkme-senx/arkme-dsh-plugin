@@ -126,7 +126,8 @@ export interface ArkmeUiState {
   recordRevision: number
   topicDirectoryRevision: number
   mode: 'login' | 'source' | 'bot' | 'calls' | 'recordings' | 'recording-favorites' | 'arrangements' | 'recognized-speakers' | 'world' | 'search' | 'extensions' | 'notifications' | 'voiceprint' | 'contact-add' | 'arko' | 'arko-home'
-    | 'harness' | 'dingtalk-archive' | 'team' | 'explore' | 'statistics' | 'wechat-import'
+    | 'harness' | 'dingtalk-archive' | 'team' | 'team-hub' | 'explore' | 'statistics' | 'wechat-import'
+  teamHub?: { tab?: 'space' | 'showcase' | 'manage'; teamJotmoId?: string }
   statisticsMonth?: string
   calendarInitialDate?: string
   exploreModule?: ExploreModule
@@ -208,6 +209,9 @@ export interface ArkmeMiniAppOpenRequest {
   shareUrl?: string
   fallbackWebUrl?: string
   fallbackLabel?: string
+  teamLabel?: string
+  teamScene?: string
+  teamAccentColor?: string
 }
 
 export interface ArkmeMiniAppLaunchRequest extends ArkmeMiniAppOpenRequest {
@@ -308,6 +312,9 @@ export class ArkmeUiController {
     const shareUrl = request.shareUrl?.trim()
     const fallbackWebUrl = request.fallbackWebUrl?.trim()
     const fallbackLabel = request.fallbackLabel?.trim()
+    const teamLabel = request.teamLabel?.trim()
+    const teamScene = request.teamScene?.trim()
+    const teamAccentColor = request.teamAccentColor?.trim()
     this.publish({
       ...this.state,
       miniAppLaunchRequest: {
@@ -321,6 +328,9 @@ export class ArkmeUiController {
         ...(shareUrl ? { shareUrl } : {}),
         ...(fallbackWebUrl ? { fallbackWebUrl } : {}),
         ...(fallbackLabel ? { fallbackLabel } : {}),
+        ...(teamLabel ? { teamLabel } : {}),
+        ...(teamScene ? { teamScene } : {}),
+        ...(teamAccentColor ? { teamAccentColor } : {}),
       },
     })
   }
@@ -479,6 +489,19 @@ export class ArkmeUiController {
     this.publish(rest)
   }
 
+  showTeamHub(opts: { tab?: 'space' | 'showcase' | 'manage'; teamJotmoId?: string } = {}): void {
+    this.leaveContacts()
+    const { selectedSource: _selectedSource, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, ...rest } = this.state
+    this.publish({
+      ...rest,
+      mode: 'team-hub',
+      teamHub: {
+        ...(opts.tab ? { tab: opts.tab } : {}),
+        ...(opts.teamJotmoId ? { teamJotmoId: opts.teamJotmoId } : {}),
+      },
+    })
+  }
+
   showWorld(scope: 'all' | 'mine' = 'all'): void {
     this.leaveContacts()
     const { selectedSource: _selectedSource, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, worldTarget: _worldTarget, worldTeamTarget: _team, worldInteractionRef: _worldInteractionRef, productMode: _productMode, ...rest } = this.state
@@ -616,6 +639,13 @@ export class ArkmeUiController {
     this.publish({
       ...this.state,
       searchTarget: { revision: ++this.searchTargetRevision, query: `#${normalized}` },
+    })
+  }
+
+  openQuickLauncher(initialQuery = ''): void {
+    this.publish({
+      ...this.state,
+      searchTarget: { revision: ++this.searchTargetRevision, query: initialQuery },
     })
   }
 

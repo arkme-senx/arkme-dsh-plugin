@@ -687,6 +687,34 @@ export function manageTeamIntake(
   return client.request('mp.data.teamIntake.manage', params)
 }
 
+export function queryWechatImport(
+  client: MiniAppBridgeClient,
+  params: { action: string; params?: Record<string, unknown> },
+): Promise<Record<string, unknown>> {
+  return client.request('mp.data.wechatImport.query', params)
+}
+
+export function manageWechatImport(
+  client: MiniAppBridgeClient,
+  params: { action: string; params?: Record<string, unknown> },
+): Promise<Record<string, unknown>> {
+  return client.request('mp.data.wechatImport.manage', params)
+}
+
+export function queryDingtalkArchive(
+  client: MiniAppBridgeClient,
+  params: { action: string; params?: Record<string, unknown> },
+): Promise<Record<string, unknown>> {
+  return client.request('mp.data.dingtalkArchive.query', params)
+}
+
+export function manageDingtalkArchive(
+  client: MiniAppBridgeClient,
+  params: { action: string; params?: Record<string, unknown> },
+): Promise<Record<string, unknown>> {
+  return client.request('mp.data.dingtalkArchive.manage', params)
+}
+
 /**
  * Convenience Node/test adapter connecting `MockMiniAppBridge` to `MiniAppBridgeClient`.
  */
@@ -848,11 +876,17 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
         mutate: (params: { action: string; payload?: Record<string, unknown> }) => mutateTeamIntake(client, params),
         manage: (params: { action: string; payload?: Record<string, unknown> }) => manageTeamIntake(client, params),
       },
+      wechatImport: {
+        query: (params: { action: string; params?: Record<string, unknown> }) => queryWechatImport(client, params),
+        manage: (params: { action: string; params?: Record<string, unknown> }) => manageWechatImport(client, params),
+      },
       dingtalkArchive: {
         bindQuery: (params: { action: string; payload?: Record<string, unknown> }) => queryDingtalkBind(client, params),
         bindMutate: (params: { action: string; payload?: Record<string, unknown> }) => mutateDingtalkBind(client, params),
         boundQuery: (params: { action: string; payload?: Record<string, unknown> }) => queryDingtalkBound(client, params),
         boundMutate: (params: { action: string; payload?: Record<string, unknown> }) => mutateDingtalkBound(client, params),
+        query: (params: { action: string; params?: Record<string, unknown> }) => queryDingtalkArchive(client, params),
+        manage: (params: { action: string; params?: Record<string, unknown> }) => manageDingtalkArchive(client, params),
       },
     },
     room: {

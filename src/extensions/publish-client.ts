@@ -415,6 +415,31 @@ export class ExtensionPublishClient {
     return await this.post('/api/public/v1/extensions/list', input, signal)
   }
 
+  async listTeamMiniApps(input: {
+    team_id: number
+    include_public?: boolean
+    limit?: number
+    cursor?: string
+  }, signal?: AbortSignal): Promise<{ items?: unknown[]; total?: number; has_more?: boolean; next_cursor?: string }> {
+    return await this.post('/api/v1/miniapps/team/list', input, signal)
+  }
+
+  async listRecentMiniApps(input: {
+    limit?: number
+    team_id?: number
+  } = {}, signal?: AbortSignal): Promise<{ items?: unknown[] }> {
+    return await this.post('/api/v1/miniapps/recent/list', input, signal)
+  }
+
+  async touchRecentMiniApp(input: {
+    extension_id: string
+    source?: string
+    last_team_id?: number
+    last_page?: string
+  }, signal?: AbortSignal): Promise<{ extension_id?: string; last_opened_at?: number; recorded?: boolean }> {
+    return await this.post('/api/v1/miniapps/recent/touch', input, signal)
+  }
+
   async classificationTree(limit = 30, signal?: AbortSignal): Promise<ArkmeExtensionClassificationTree> {
     return await this.post('/api/public/v1/extensions/classification/tree', { limit }, signal)
   }
@@ -865,6 +890,7 @@ export class ExtensionPublishClient {
   async resolveInstall(extensionId: string, version?: string, signal?: AbortSignal): Promise<ArkmeExtensionInstallResolution> {
     return await this.post('/api/v1/extensions/resolve-install', {
       extension_id: extensionId,
+      client_bridge_version: '2.5.0',
       ...(version === undefined || version.trim() === '' ? {} : { version: version.trim() }),
     }, signal)
   }

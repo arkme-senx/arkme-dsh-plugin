@@ -29,6 +29,30 @@ import { recordingStorageSessionRefs, type RecordingFileStoragePage } from '../r
 export type { RecordingFileStorage, RecordingFileStoragePage } from '../recording-file-storage.js'
 import type { ArkmeRecordExportOptions, ArkmeRecordExport, ArkmeRecordExportProgress, ArkmeExportPreflight, ArkmeExportSelection, ArkmeRangeExportPreview } from '../data-management.js'
 export type * from '../data-management.js'
+import type {
+  RecordManifestImportCancelResult,
+  RecordManifestImportCapabilities,
+  RecordManifestImportPreparedPlan,
+  RecordManifestImportRunResult,
+  RecordManifestImportStatus,
+  RecordManifestPrepareTextInput,
+  RecordManifestRunSdkInput,
+} from '../record-manifest-import-contract.js'
+export type {
+  RecordManifestBatchStatus,
+  RecordManifestImportCancelResult,
+  RecordManifestImportCapabilities,
+  RecordManifestImportCounts,
+  RecordManifestImportErrorSample,
+  RecordManifestImportItemInput,
+  RecordManifestImportPreparedPlan,
+  RecordManifestImportRunResult,
+  RecordManifestImportStatus,
+  RecordManifestImportTargetSummary,
+  RecordManifestPrepareTextInput,
+  RecordManifestRunSdkInput,
+  RecordManifestStopReason,
+} from '../record-manifest-import-contract.js'
 export type { ArkmeRecordingPlayback, ArkmeRecordingTranscriptVersionPage } from '../types.js'
 export type { RecordingEvidenceSelection, RecordingEvidenceQuery, RecordingEvidenceResult, RecordingEvidenceGroup } from '../recording-evidence-contract.js'
 import type { RecallCommand, RecallPolicyEvent, RecallPolicyState, RecallSnapshot, RecallSnapshotTarget, RecallTarget } from '../conversation-recall.js'
@@ -3936,6 +3960,109 @@ export class ArkmeSdk {
       textContent,
       ...(options.textFormat === undefined ? {} : { textFormat: options.textFormat }),
     }, options.signal)
+  }
+
+  async recordManifestImportCapabilities(signal?: AbortSignal): Promise<RecordManifestImportCapabilities | null> {
+    const isCapabilities = (value: unknown): value is RecordManifestImportCapabilities =>
+      value !== null
+      && typeof value === 'object'
+      && !Array.isArray(value)
+      && typeof (value as Record<string, unknown>).version === 'number'
+      && typeof (value as Record<string, unknown>).maxItems === 'number'
+    const caps = await this.capabilities(signal)
+    if (isCapabilities(caps.features.recordManifestImport)) {
+      return caps.features.recordManifestImport
+    }
+    try {
+      const probed = await this.call<unknown>('records.import-manifest.capabilities', undefined, signal)
+      return isCapabilities(probed) ? probed : null
+    } catch (error) {
+      if (error instanceof ArkmeClientError) {
+        const code = error.body?.code
+        if (code === 'operation-unknown' || code === 'unsupported-operation' || code === 'record-manifest-import-unsupported') {
+          return null
+        }
+      }
+      throw error
+    }
+  }
+
+  async prepareRecordManifestImport(
+    input: RecordManifestPrepareTextInput,
+    signal?: AbortSignal,
+  ): Promise<RecordManifestImportPreparedPlan> {
+    const caps = await this.recordManifestImportCapabilities(signal)
+    if (caps === null || caps.version !== 1) {
+      throw new ArkmeClientError({
+        code: 'record-manifest-import-unsupported',
+        message: '当前 Arkme 宿主版本不支持批量清单导入，请升级插件',
+        retryable: false,
+      })
+    }
+    const params: Record<string, unknown> = {
+      importBatchId: input.importBatchId,
+      ...(input.manifestJsonl === undefined ? {} : { manifestJsonl: input.manifestJsonl }),
+      ...(input.items === undefined ? {} : { items: input.items }),
+      ...(input.manifestLabel === undefined ? {} : { manifestLabel: input.manifestLabel }),
+      ...(input.defaultTargetSourceRef === undefined ? {} : { defaultTargetSourceRef: input.defaultTargetSourceRef }),
+      ...(input.expectedAccountScope === undefined ? {} : { expectedAccountScope: input.expectedAccountScope }),
+    }
+    const maxHttpRequestBytes = caps.maxHttpRequestBytes ?? 16 * 1024 * 1024
+    const encodedBytes = new TextEncoder().encode(JSON.stringify({
+      operation: 'records.import-manifest.prepare',
+      params,
+    })).byteLength
+    if (encodedBytes > maxHttpRequestBytes) {
+      throw new ArkmeClientError({
+        code: 'record-manifest-http-request-too-large',
+        message: `SDK 请求体（${String(encodedBytes)} 字节）超出 Host HTTP 单次上限（${String(maxHttpRequestBytes)} 字节），请拆分批次后重试`,
+        retryable: false,
+      })
+    }
+    return await this.call<RecordManifestImportPreparedPlan>('records.import-manifest.prepare', params, signal)
+  }
+
+  async runRecordManifestImport(
+    input: RecordManifestRunSdkInput,
+    signal?: AbortSignal,
+  ): Promise<RecordManifestImportRunResult> {
+    if (input.confirmed !== true) {
+      throw new ArkmeClientError({
+        code: 'confirmation-required',
+        message: '批量导入需要显式确认（confirmed=true）',
+        retryable: false,
+      })
+    }
+    return await this.call<RecordManifestImportRunResult>('records.import-manifest.run', {
+      planRef: input.planRef,
+      expectedAccountScope: input.expectedAccountScope,
+      confirmed: true,
+    }, signal)
+  }
+
+  async recordManifestImportStatus(
+    importBatchId: string,
+    signal?: AbortSignal,
+  ): Promise<RecordManifestImportStatus> {
+    return await this.call<RecordManifestImportStatus>('records.import-manifest.status', { importBatchId }, signal)
+  }
+
+  async cancelRecordManifestImport(
+    importBatchId: string,
+    signal?: AbortSignal,
+  ): Promise<RecordManifestImportCancelResult> {
+    return await this.call<RecordManifestImportCancelResult>('records.import-manifest.cancel', { importBatchId }, signal)
+  }
+
+  async discardRecordManifestImportPlan(
+    planRef: string,
+    expectedAccountScope: string,
+    signal?: AbortSignal,
+  ): Promise<{ discarded: boolean }> {
+    return await this.call<{ discarded: boolean }>('records.import-manifest.discard', {
+      planRef,
+      expectedAccountScope,
+    }, signal)
   }
 
   async tags(options: { limit?: number; query?: string; cursor?: string; signal?: AbortSignal } = {}): Promise<ArkmeRecordTagList> {

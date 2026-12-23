@@ -168,4 +168,25 @@ export class AccountUsageService {
     await this.session(expectedScope)
     return parseStorageUsage(member, usage, expectedScope)
   }
+
+  /**
+   * Read the authoritative Record file upload quota ledger (`POST /api/v1/files/quota/usage`)
+   * paired with the effective member quota (`POST /api/v1/premium/get/member`), matching
+   * jotmo-record `prepare-upload` enforcement (including unreleased upload reservations).
+   */
+  async recordUploadQuota(expectedScope: string, signal?: AbortSignal): Promise<{ usedBytes: number; totalBytes: number }> {
+    const session = await this.session(expectedScope)
+    const [member, recordQuota] = await Promise.all([
+      this.runtime.authenticatedAuthReadPost<Record<string, unknown>>('/api/v1/premium/get/member', {}, session, signal),
+      this.runtime.authenticatedPost<Record<string, unknown>>('/api/v1/files/quota/usage', {}, session, signal),
+    ])
+    await this.session(expectedScope)
+    const totalBytes = typeof member.file_size === 'number' && Number.isSafeInteger(member.file_size) && member.file_size > 0
+      ? member.file_size
+      : member.file_size_mb !== undefined
+        ? integer(integer(member.file_size_mb) * 1024 * 1024)
+        : integer(member.file_size)
+    const usedBytes = integer(recordQuota.used_bytes)
+    return { usedBytes, totalBytes }
+  }
 }

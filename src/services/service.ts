@@ -207,6 +207,7 @@ export interface ArkmeServiceConfig {
   maxUploadBytes?: number
   recordingImportDirectory?: string
   fileStateDirectory?: string
+  recordManifestImportEnabled?: boolean
 }
 
 export type FetchLike = typeof fetch

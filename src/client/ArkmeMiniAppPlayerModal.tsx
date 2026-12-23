@@ -277,6 +277,9 @@ export interface ArkmeMiniAppPlayerModalProps {
   session: DesktopMiniAppSessionSummary
   accountKey?: string
   shareUrl?: string
+  teamLabel?: string | undefined
+  teamScene?: string | undefined
+  teamAccentColor?: string | undefined
   onClose: () => void
   presentation?: 'modal' | 'window'
   windowChrome?: MiniAppWindowResolvedChrome | undefined
@@ -723,6 +726,9 @@ export function ArkmeMiniAppPlayerModal({
   session,
   accountKey,
   shareUrl,
+  teamLabel,
+  teamScene,
+  teamAccentColor,
   onClose,
   presentation = 'modal',
   windowChrome,
@@ -1379,6 +1385,31 @@ export function ArkmeMiniAppPlayerModal({
           a.download = typeof params.filename === 'string' && params.filename.trim() !== '' ? params.filename : 'miniapp-image.png'
           a.click()
           showToast('已保存图片到下载目录')
+        } else if (method === 'mp.ui.saveHostMedia' && typeof params.handle === 'string') {
+          const handle = params.handle.trim()
+          const match = /\/_media\/(archive_[a-f0-9]+)$/.exec(handle)
+          const previewBase = activeSession.previewUrl.replace(/\/[^/]*$/, '')
+          if (match) {
+            const downloadUrl = `${previewBase}/_media/${match[1]}`
+            const a = document.createElement('a')
+            a.href = downloadUrl
+            a.download = typeof params.filename === 'string' && params.filename.trim() !== '' ? params.filename.trim() : 'archive-media.bin'
+            a.click()
+            showToast('已开始下载受管原件')
+          } else {
+            showToast('无效的受管媒体句柄')
+          }
+        } else if (method === 'mp.ui.openPhotoGallery' && Array.isArray(params.items)) {
+          const idx = typeof params.initialIndex === 'number' && Number.isFinite(params.initialIndex) ? Math.max(0, Math.trunc(params.initialIndex)) : 0
+          const target = params.items[idx] as { url?: unknown; handle?: unknown } | undefined
+          const rawRef = typeof target?.url === 'string' ? target.url : typeof target?.handle === 'string' ? target.handle : ''
+          const match = /\/_media\/(archive_[a-f0-9]+)$/.exec(rawRef.trim())
+          if (match) {
+            const previewBase = activeSession.previewUrl.replace(/\/[^/]*$/, '')
+            window.open(`${previewBase}/_media/${match[1]}`, '_blank', 'noopener,noreferrer')
+          } else {
+            showToast('正在使用当前窗口浏览原图')
+          }
         }
         return
       }
@@ -2570,6 +2601,9 @@ export function ArkmeMiniAppPlayerModal({
             containerWidthPx={shellWidthPx}
             title={title}
             scopeBadgeLabel={scopeBadgeLabel}
+            teamLabel={teamLabel}
+            teamScene={teamScene}
+            teamAccentColor={teamAccentColor}
             version={activeSession.version}
             sourceKind={activeSession.sourceKind}
             geometry={geometry}
@@ -2617,6 +2651,19 @@ export function ArkmeMiniAppPlayerModal({
             <div style={styles.titleRow}>
               {backVisible && <button type="button" aria-label={tr('返回')} disabled={nativeModalBusy} style={{ ...styles.actionBtn, minWidth: 44, minHeight: 44 }} onClick={() => postReplyToIframe({ v: 1, type: 'event', source: 'host', target: 'web', event: 'nav.back', payload: { source: 'button' } }, activeSessionIdRef.current)}>‹ {tr('返回')}</button>}
               <h3 style={styles.title}>{title}</h3>
+              {teamLabel && (
+                <span
+                  data-miniapp-team-badge="true"
+                  data-miniapp-team-scene={teamScene || undefined}
+                  style={{
+                    ...styles.scopePill,
+                    border: `1px solid ${teamAccentColor ?? arkmeTheme.borderSoft}`,
+                  }}
+                >
+                  <span aria-hidden="true" style={{ display: 'inline-block', width: 6, height: 6, borderRadius: '50%', background: teamAccentColor ?? '#2563EB', marginRight: 4, verticalAlign: 'middle' }} />
+                  {teamLabel}
+                </span>
+              )}
               <span style={styles.scopePill}>{scopeBadgeLabel}</span>
             </div>
             <div style={styles.subMeta}>
@@ -3139,11 +3186,18 @@ export function ArkmeMiniAppPlayerModal({
                 </div>
               </div>
             )}
-            <div style={isWindow && devPreviewOpen && geometry.resolvedMode === 'compact'
-              ? { ...styles.viewportWrap, display: 'flex', justifyContent: 'center', background: arkmeTheme.base }
-              : styles.viewportWrap}
+            <div
+              {...(activeSession.privacyTier === 'strict_isolated'
+                ? { 'data-sensitive': 'true', 'data-sentry-block': 'true' }
+                : {})}
+              style={isWindow && devPreviewOpen && geometry.resolvedMode === 'compact'
+                ? { ...styles.viewportWrap, display: 'flex', justifyContent: 'center', background: arkmeTheme.base }
+                : styles.viewportWrap}
             >
               <iframe
+                {...(activeSession.privacyTier === 'strict_isolated'
+                  ? { 'data-sensitive': 'true', 'data-sentry-block': 'true' }
+                  : {})}
                 ref={iframeRef}
                 key={`${activeSession.sessionId}-${reloadSeq}`}
                 src={iframeSrc}

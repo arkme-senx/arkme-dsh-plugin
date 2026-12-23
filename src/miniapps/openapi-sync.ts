@@ -961,6 +961,18 @@ export interface ArkmeMiniAppSDK {
       /** High-sensitivity Team Intake administration mutations such as projects, knowledge docs, intake specs, form bindings, and connector tokens (requires team_intake:manage + team_intake:read, range=selected_teams|all; team admins only). */
       manage(params: { action: string; payload?: Record<string, unknown> }): Promise<Record<string, unknown>>
     }
+    wechatImport: {
+      /** Read-only queries against the signed-in account's imported WeChat archive (requires wechat_import:read, range=all). */
+      query(params: { action: string; params?: Record<string, unknown> }): Promise<Record<string, unknown>>
+      /** Management operations for imported WeChat archive batches (requires wechat_import:manage + wechat_import:read, range=all). */
+      manage(params: { action: string; params?: Record<string, unknown> }): Promise<Record<string, unknown>>
+    }
+    dingtalkArchive: {
+      /** Read-only queries against the signed-in account's strict_isolated DingTalk archive (requires dingtalk_archive:read, range=all). */
+      query(params: { action: string; params?: Record<string, unknown> }): Promise<Record<string, unknown>>
+      /** Management operations such as two-step rollback preview/execute on DingTalk archive batches (requires dingtalk_archive:manage + dingtalk_archive:read, range=all). */
+      manage(params: { action: string; params?: Record<string, unknown> }): Promise<Record<string, unknown>>
+    }
   }
   room: {
     getContext(): Promise<MiniAppRoomContext>
