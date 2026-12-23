@@ -469,3 +469,94 @@ it('does not yank scroll position on background refresh, redacts pinRows preview
  // User scroll position was NOT yanked back by background refresh.
  if (scrollArea) expect(scrollArea.scrollTop).toBe(240)
 })
+
+it('preserves concurrent page-2 pagination across read invalidation (R2-001), re-validates sparse pins on same-membership authority refresh (R2-002), and passes non-optimistic base source on navigation (R2-003)', async () => {
+ const { recordTeamGroupReadConfirmed, recordTeamGroupReadOptimistic, projectDelegatedSourceRead } = await import('../src/client/team-group-read-sync.js')
+ const { markTeamWorkspaceCacheDirty, resetTeamWorkspaceCache } = await import('../src/client/team-workspace-cache.js')
+ resetTeamWorkspaceCache({ clearPersisted: true })
+
+ const group1 = { ...group, canonicalChatSourceKey: 'arkme-chat-v1.r2-p1', teamWorkspace: { ref: channel.teamRef, jotmoId: channel.jotmoId }, displayName: '首屏群', unreadCount: 4, badgeUnreadCount: 4, readSequence: 6, latestSequence: 10 }
+ const group2 = { ...group, sourceKey: 'p2-scope', canonicalChatSourceKey: 'arkme-chat-v1.r2-p2', teamWorkspace: { ref: channel.teamRef, jotmoId: channel.jotmoId }, displayName: '分页二群', unreadCount: 1, badgeUnreadCount: 1, readSequence: 4, latestSequence: 5 }
+ const pinnedBase = { ...group, sourceKey: 'pin-r2-scope', canonicalChatSourceKey: 'arkme-chat-v1.r2-pin', teamWorkspace: { ref: channel.teamRef, jotmoId: channel.jotmoId }, displayName: '置顶群', latestPreview: '旧置顶预览', unreadCount: 0 }
+ const pinnedEntry = { kind: 'group' as const, key: 'r2-pin', activityAt: 500, source: pinnedBase, entryKey: 'r2-pin-pref', entryRef: 'r2-pin-ref' }
+ const page1: TeamWorkspacePage = {
+  items: [{ kind: 'group', key: 'r2-g1', activityAt: 300, source: group1, entryKey: 'r2-g1-pref', entryRef: 'r2-g1-ref' }],
+  hasMore: true, nextCursor: 'r2-cursor-2', complete: true, resetRequired: false, unavailableSources: [],
+ }
+ const page2: TeamWorkspacePage = {
+  items: [{ kind: 'group', key: 'r2-g2', activityAt: 100, source: group2, entryKey: 'r2-g2-pref', entryRef: 'r2-g2-ref' }],
+  hasMore: false, complete: true, resetRequired: false, unavailableSources: [],
+ }
+ prefs['r2-pin-pref'] = { pinned: true, dismissed: false }
+ vi.spyOn(teamDirectoryPreferences, 'workspacePins').mockReturnValue([{ kind: 'group', ref: 'r2-pin-ref' } as never])
+
+ let releasePage2: ((p: TeamWorkspacePage) => void) | undefined
+ let releaseSingleRevalidate: ((p: TeamWorkspacePage) => void) | undefined
+ let pinResolveCount = 0
+ let pinPreview = '旧置顶预览'
+ call.mockImplementation(async (op, params) => {
+  if (op === 'team.app.workspace') {
+   const cursor = (params as { cursor?: string })?.cursor
+   if (cursor === 'r2-cursor-2') return new Promise<TeamWorkspacePage>(resolve => { releasePage2 = resolve })
+   return page1
+  }
+  if (op === 'team.app.workspace.request' && (params as { request?: { operation?: string; entries?: Array<{ ref: string }> } })?.request?.operation === 'resolve-entries') {
+   const refs = ((params as { request?: { entries?: Array<{ ref: string }> } })?.request?.entries ?? []).map(e => e.ref)
+   if (refs.includes('r2-g1-ref')) {
+    return new Promise<TeamWorkspacePage>(resolve => { releaseSingleRevalidate = resolve })
+   }
+   pinResolveCount += 1
+   return { items: [{ ...pinnedEntry, source: { ...pinnedBase, latestPreview: pinPreview } }], hasMore: false, complete: true, resetRequired: false, unavailableSources: [] }
+  }
+  return { schemaVersion: 2, items: [], hasMore: false }
+ })
+
+ teamDirectoryPreferences.setWorkspaceAvailable('test:90', true)
+ await act(async () => root.render(<TeamWorkspaceDirectory accountKey="test:90" teamRef={channel.teamRef} channel={channel} onBack={() => {}} />))
+ expect(host.textContent).toContain('旧置顶预览')
+ expect(pinResolveCount).toBe(1)
+
+ // R2-003: While an optimistic read is in flight, clicking the row MUST pass authoritative (non-optimistic) base source
+ // to arkmeUi.selectSource so rollback restores unread=4 cleanly in the active conversation.
+ const selectSpy = vi.spyOn(arkmeUi, 'selectSource')
+ let rollbackOpt!: () => void
+ await act(async () => {
+  rollbackOpt = recordTeamGroupReadOptimistic('test:90', 'arkme-chat-v1.r2-p1', { readSequence: 10, scopeKey: `team:${channel.jotmoId}` })
+ })
+ const g1Row = host.querySelector<HTMLButtonElement>(`[data-team-group-source-key="${group1.sourceKey}"]`)!
+ expect(g1Row.textContent).not.toContain('4')
+ await act(async () => { g1Row.click() })
+ const selectedArg = selectSpy.mock.calls.at(-1)?.[0] as typeof group1
+ expect(selectedArg.unreadCount).toBe(4)
+ // Active sidebar projects optimistic 0 while in-flight, and restores 4 upon rollback!
+ expect(projectDelegatedSourceRead('test:90', selectedArg, { includeOptimistic: true }).unreadCount).toBe(0)
+ await act(async () => { rollbackOpt() })
+ expect(projectDelegatedSourceRead('test:90', selectedArg, { includeOptimistic: true }).unreadCount).toBe(4)
+
+ // R2-001: Start loading page 2, trigger read-only cache dirty + single-group revalidation concurrently,
+ // let page 2 finish first, then single-group revalidation finish -> page 2 MUST NOT be dropped!
+ const loadMoreBtn = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('加载更多'))!
+ await act(async () => { loadMoreBtn.click() })
+ await act(async () => {
+  markTeamWorkspaceCacheDirty('test:90', 'arkme-chat-v1.r2-p1', { readOnly: true })
+  recordTeamGroupReadConfirmed('test:90', 'arkme-chat-v1.r2-p1', { readSequence: 7, scopeKey: 'personal' })
+  invalidateTeamWorkspace('test:90', 'arkme-chat-v1.r2-p1', 'read')
+ })
+ await act(async () => { releasePage2?.(page2); await Promise.resolve() })
+ expect(host.textContent).toContain('分页二群')
+ await act(async () => {
+  releaseSingleRevalidate?.({
+   items: [{ kind: 'group', key: 'r2-g1', activityAt: 300, source: { ...group1, readSequence: 7, unreadCount: 3, badgeUnreadCount: 3 }, entryKey: 'r2-g1-pref', entryRef: 'r2-g1-ref' }],
+   hasMore: false, complete: true, resetRequired: false, unavailableSources: [],
+  })
+  await Promise.resolve()
+ })
+ expect(host.textContent).toContain('分页二群')
+
+ // R2-002: Authoritative focus refresh returning the SAME page-1 membership signature MUST still re-run sparse pin resolve-entries!
+ pinPreview = '撤回后的权威新预览'
+ await act(async () => { window.dispatchEvent(new Event('focus')); await Promise.resolve() })
+ expect(pinResolveCount).toBeGreaterThanOrEqual(2)
+ expect(host.textContent).toContain('撤回后的权威新预览')
+ expect(host.textContent).not.toContain('旧置顶预览')
+})

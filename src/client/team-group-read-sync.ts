@@ -168,6 +168,8 @@ interface ScopeConfirmedRead {
   readSequence: number
   latestSequence: number
   unreadCount: number
+  /** Server-authoritative effective unread count (preserves muted-group mention alerts from folders/query). */
+  effectiveUnread?: number | undefined
   mention?: ArkmeSourceReadResult['mention'] | undefined
   /** Revision of the read store when this scope snapshot was recorded. */
   updatedRevision: number
@@ -379,10 +381,16 @@ export function recordTeamGroupReadConfirmed(
         || !sameMention(prevScope.mention, resolvedMention)
         || prevScope.needsRevalidate !== false
       if (scopeChanged) {
+        const nextEffectiveUnread = resolvedUnread <= 0
+          ? 0
+          : input.mention !== undefined
+            ? undefined
+            : (prevScope?.effectiveUnread !== undefined ? Math.min(resolvedUnread, prevScope.effectiveUnread) : undefined)
         byScope.set(rawScope, {
           readSequence: resolvedReadSeq,
           latestSequence: effectiveLatest,
           unreadCount: resolvedUnread,
+          ...(nextEffectiveUnread !== undefined ? { effectiveUnread: nextEffectiveUnread } : {}),
           ...(resolvedMention ? { mention: resolvedMention } : {}),
           updatedRevision: nextRevision,
           needsRevalidate: false,
@@ -395,7 +403,7 @@ export function recordTeamGroupReadConfirmed(
       byScope.set(rawScope, {
         ...prevScope,
         readSequence: nextReadSeq,
-        ...(coveredAll ? { unreadCount: 0, mention: { hasUnreadMention: false }, needsRevalidate: false } : {}),
+        ...(coveredAll ? { unreadCount: 0, effectiveUnread: 0, mention: { hasUnreadMention: false }, needsRevalidate: false } : {}),
         updatedRevision: nextRevision,
       })
       changed = true
@@ -408,11 +416,12 @@ export function recordTeamGroupReadConfirmed(
     if (nextReadSeq > other.readSequence) {
       const otherCoveredAll = other.latestSequence > 0 && nextReadSeq >= other.latestSequence
       if (otherCoveredAll) {
-        if (other.unreadCount !== 0 || other.mention?.hasUnreadMention === true || other.readSequence !== nextReadSeq || other.needsRevalidate) {
+        if (other.unreadCount !== 0 || other.effectiveUnread !== 0 || other.mention?.hasUnreadMention === true || other.readSequence !== nextReadSeq || other.needsRevalidate) {
           byScope.set(otherScope, {
             ...other,
             readSequence: nextReadSeq,
             unreadCount: 0,
+            effectiveUnread: 0,
             mention: { hasUnreadMention: false },
             updatedRevision: nextRevision,
             needsRevalidate: false,
@@ -499,6 +508,9 @@ export function reconcileTeamGroupFoldersAuthoritative(
       if (!key) continue
       const serverLastSeq = normalizedSeq(group.lastSeq)
       const serverUnread = normalizedUnread(group.unread)
+      const serverEffectiveUnread = group.effectiveUnread !== undefined
+        ? Math.min(serverUnread, normalizedUnread(group.effectiveUnread))
+        : undefined
       const existing = targetState.confirmed.get(key)
       const existingScope = existing?.byScope.get(scopeKey)
 
@@ -514,6 +526,7 @@ export function reconcileTeamGroupFoldersAuthoritative(
         if (
           existingScope.latestSequence === serverLastSeq
           && existingScope.unreadCount === serverUnread
+          && existingScope.effectiveUnread === serverEffectiveUnread
           && !existingScope.needsRevalidate
         ) {
           continue
@@ -523,10 +536,12 @@ export function reconcileTeamGroupFoldersAuthoritative(
         const resolvedUnread = existing.readSequence >= serverLastSeq && serverLastSeq > 0 && requestStartRevision < existing.cursorUpdatedRevision
           ? 0
           : serverUnread
+        const resolvedEffective = resolvedUnread <= 0 ? 0 : serverEffectiveUnread
         existing.byScope.set(scopeKey, {
           readSequence: Math.max(existingScope.readSequence, existing.readSequence),
           latestSequence: Math.max(existingScope.latestSequence, serverLastSeq),
           unreadCount: resolvedUnread,
+          ...(resolvedEffective !== undefined ? { effectiveUnread: resolvedEffective } : {}),
           ...(resolvedUnread <= 0 ? { mention: { hasUnreadMention: false } } : existingScope.mention ? { mention: existingScope.mention } : {}),
           updatedRevision: nextRev,
           needsRevalidate: false,
@@ -542,10 +557,12 @@ export function reconcileTeamGroupFoldersAuthoritative(
         const nextRev = targetState.revision + 1
         targetState.revision = nextRev
         const resolvedUnread = serverLastSeq > 0 && existing.readSequence >= serverLastSeq && requestStartRevision < existing.cursorUpdatedRevision ? 0 : serverUnread
+        const resolvedEffective = resolvedUnread <= 0 ? 0 : serverEffectiveUnread
         existing.byScope.set(scopeKey, {
           readSequence: existing.readSequence,
           latestSequence: Math.max(serverLastSeq, existing.readSequence),
           unreadCount: resolvedUnread,
+          ...(resolvedEffective !== undefined ? { effectiveUnread: resolvedEffective } : {}),
           ...(resolvedUnread <= 0 ? { mention: { hasUnreadMention: false } } : {}),
           updatedRevision: nextRev,
           needsRevalidate: false,
@@ -664,6 +681,7 @@ function projectGroupUnreadForScope(input: {
   latestSequence: number
   unreadCount: number
   mention?: ArkmeSourceReadResult['mention'] | undefined
+  usedScopeConfirmed: boolean
 } {
   const { baseReadSeq, baseLatestSeq, baseUnread, baseMention, scopeKey, confirmed, optimistic, includeOptimistic } = input
   const scopeConfirmed = scopeKey && scopeKey !== 'personal' ? confirmed?.byScope.get(scopeKey) : undefined
@@ -671,18 +689,21 @@ function projectGroupUnreadForScope(input: {
   let latestSequence = Math.max(baseLatestSeq, scopeConfirmed?.latestSequence ?? 0, readSequence)
   let unreadCount = baseUnread
   let mention = baseMention
+  let usedScopeConfirmed = false
 
   if (scopeConfirmed !== undefined && scopeConfirmed.latestSequence >= baseLatestSeq) {
-    // Same or newer frontier for this exact scope: trust scope-exact confirmed counts if cursor is at least as fresh.
-    if (
-      scopeConfirmed.latestSequence > baseLatestSeq
-      || scopeConfirmed.readSequence > baseReadSeq
-      || scopeConfirmed.unreadCount < baseUnread
-      || !scopeConfirmed.needsRevalidate
-    ) {
+    // Strict lexicographic freshness check on (latestSequence, readSequence):
+    // NEVER let a stale scopeConfirmed overwrite a base snapshot that has a strictly newer cursor at the same frontier.
+    const scopeNewerFrontier = scopeConfirmed.latestSequence > baseLatestSeq
+    const sameFrontier = scopeConfirmed.latestSequence === baseLatestSeq
+    const baseStrictlyNewerCursor = sameFrontier && baseReadSeq > scopeConfirmed.readSequence
+    const scopeStrictlyNewerCursor = sameFrontier && scopeConfirmed.readSequence > baseReadSeq
+    const folderBaseWithoutCursor = sameFrontier && baseReadSeq === 0 && scopeConfirmed.readSequence > 0 && scopeConfirmed.unreadCount < baseUnread
+    if (!baseStrictlyNewerCursor && (scopeNewerFrontier || scopeStrictlyNewerCursor || folderBaseWithoutCursor)) {
       latestSequence = Math.max(latestSequence, scopeConfirmed.latestSequence)
       unreadCount = scopeConfirmed.unreadCount
       if (scopeConfirmed.mention !== undefined) mention = scopeConfirmed.mention
+      usedScopeConfirmed = true
     }
   }
 
@@ -712,7 +733,7 @@ function projectGroupUnreadForScope(input: {
     mention = { hasUnreadMention: false }
   }
 
-  return { readSequence, latestSequence, unreadCount, mention }
+  return { readSequence, latestSequence, unreadCount, mention, usedScopeConfirmed }
 }
 
 /**
@@ -739,23 +760,42 @@ export function projectTeamWorkspaceFolders(
       const confirmed = state.confirmed.get(group.sourceKey)
       const optimistic = includeOptimistic ? state.optimistic.get(group.sourceKey) : undefined
       if (!confirmed && !optimistic) return group
+      const scopeConfirmed = scopeKey ? confirmed?.byScope.get(scopeKey) : undefined
+      const baseUnread = normalizedUnread(group.unread)
+      const baseLastSeq = normalizedSeq(group.lastSeq)
+      const baseEffective = group.effectiveUnread !== undefined
+        ? Math.min(baseUnread, normalizedUnread(group.effectiveUnread))
+        : (group.privacyLocked === true || group.muted === true ? 0 : baseUnread)
       const projected = projectGroupUnreadForScope({
         baseReadSeq: 0,
-        baseLatestSeq: normalizedSeq(group.lastSeq),
-        baseUnread: normalizedUnread(group.unread),
+        baseLatestSeq: baseLastSeq,
+        baseUnread,
         scopeKey,
         confirmed,
         optimistic,
         includeOptimistic,
       })
-      const hasMention = projected.unreadCount > 0 && projected.mention?.hasUnreadMention === true
-      const nextEffective = projected.unreadCount === 0
-        ? 0
-        : group.privacyLocked === true
-          ? 0
-          : group.muted === true && !hasMention
-            ? 0
-            : projected.unreadCount
+      let nextEffective: number
+      if (projected.unreadCount === 0 || group.privacyLocked === true) {
+        nextEffective = 0
+      } else if (projected.usedScopeConfirmed && scopeConfirmed?.effectiveUnread !== undefined && projected.unreadCount === scopeConfirmed.unreadCount) {
+        // Preserve server-authoritative effective_unread_count recorded from folders/query.
+        nextEffective = Math.min(projected.unreadCount, scopeConfirmed.effectiveUnread)
+      } else if (group.muted === true) {
+        // For muted groups, NEVER zero out server-authoritative effectiveUnread (e.g. unread @mention alert)
+        // when mention metadata is absent; only zero when an explicit fresher ACK confirms hasUnreadMention=false.
+        if (projected.usedScopeConfirmed && projected.mention !== undefined) {
+          nextEffective = projected.mention.hasUnreadMention
+            ? Math.min(projected.unreadCount, baseEffective > 0 ? baseEffective : projected.unreadCount)
+            : 0
+        } else if (projected.unreadCount === baseUnread && projected.latestSequence === baseLastSeq) {
+          nextEffective = baseEffective
+        } else {
+          nextEffective = Math.min(projected.unreadCount, baseEffective)
+        }
+      } else {
+        nextEffective = projected.unreadCount
+      }
       if (
         group.unread === projected.unreadCount
         && group.lastSeq === projected.latestSequence

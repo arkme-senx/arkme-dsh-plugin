@@ -682,6 +682,104 @@ describe('end-to-end team group read sync across folders, L1/L2 workspace cache,
     expect(folderCalls).toBe(callsBeforeBurst + 2)
   })
 
+  it('never lets stale scopeConfirmed overwrite fresher base cursor (R2-004), reconciles prewarm authority (R2-003), and preserves muted effectiveUnread mentions (R2-005)', async () => {
+    const account = 'test:r2-monotonic-and-muted'
+    resetTeamWorkspaceCache({ clearPersisted: true })
+    const ch = teamChannel('team-m', '静音团队')
+
+    // 1) R2-004: Record older scopeConfirmed (readSeq=5, latestSeq=10, unread=5), then project a fresher
+    // authoritative source at the SAME frontier (readSeq=8, latestSeq=10, unread=2) -> fresher base MUST win.
+    recordTeamGroupReadConfirmed(account, 'arkme-chat-v1.r2-g1', {
+      readSequence: 5,
+      latestSequence: 10,
+      unreadCount: 5,
+      mention: { hasUnreadMention: true, unreadMentionKind: 'direct' },
+      scopeKey: 'team:team-m',
+    })
+    const fresherBase = delegatedGroupSource({
+      canonicalChatSourceKey: 'arkme-chat-v1.r2-g1',
+      teamWorkspace: { ref: ch.teamRef, jotmoId: ch.jotmoId },
+      readSequence: 8,
+      latestSequence: 10,
+      unreadCount: 2,
+      hasUnreadMention: false,
+    })
+    expect(projectDelegatedSourceRead(account, fresherBase, { includeOptimistic: false })).toMatchObject({
+      readSequence: 8,
+      latestSequence: 10,
+      unreadCount: 2,
+      hasUnreadMention: false,
+    })
+
+    // Prewarm reconciles authoritative entries into SSOT so persisted & sidebar snapshots use the fresher facts.
+    const { prewarmTeamWorkspacePages } = await import('../src/client/team-workspace-cache.js')
+    const controller = new AbortController()
+    await prewarmTeamWorkspacePages(account, [{
+      channel: ch,
+      activityAt: 2000,
+      unread: 2,
+      groupCount: 1,
+      hasPublished: true,
+      groups: [{ sourceKey: 'arkme-chat-v1.r2-g1', unread: 2, lastSeq: 10 }],
+    }], controller.signal, async () => ({
+      items: [{ kind: 'group', key: 'w-r2-g1', activityAt: 2000, source: fresherBase, entryKey: 'ek-r2', entryRef: 'er-r2' }],
+      hasMore: false,
+      complete: true,
+      resetRequired: false,
+      unavailableSources: [],
+    }))
+    // Re-projecting even an older snapshot now reflects the prewarm-reconciled readSeq=8, unread=2!
+    const olderBase = delegatedGroupSource({
+      canonicalChatSourceKey: 'arkme-chat-v1.r2-g1',
+      teamWorkspace: { ref: ch.teamRef, jotmoId: ch.jotmoId },
+      readSequence: 5,
+      latestSequence: 10,
+      unreadCount: 5,
+    })
+    expect(projectDelegatedSourceRead(account, olderBase, { includeOptimistic: false })).toMatchObject({
+      readSequence: 8,
+      unreadCount: 2,
+    })
+
+    // 2) R2-005: Muted group with server-authoritative effectiveUnread=1 (@mention) MUST NOT be zeroed by projection
+    // when folders/query returns unread=2, effectiveUnread=1 without explicit mention field; only clears when mention is read or unread=0.
+    const mutedFolder = (unread: number, effectiveUnread: number): TeamWorkspaceFolder => ({
+      channel: ch,
+      activityAt: 3000,
+      unread,
+      effectiveUnread,
+      hasMutedUnread: unread > effectiveUnread,
+      groupCount: 1,
+      hasPublished: true,
+      groups: [{
+        sourceKey: 'arkme-chat-v1.muted-mention',
+        unread,
+        effectiveUnread,
+        lastSeq: 20,
+        muted: true,
+      }],
+    })
+    // Track partial read cursor without explicit mention metadata (e.g. cross-device cursor advance to 18 < 20).
+    recordTeamGroupReadConfirmed(account, 'arkme-chat-v1.muted-mention', { readSequence: 18 })
+    const { projectTeamWorkspaceFolders, reconcileTeamGroupFoldersAuthoritative, getTeamGroupReadRevision } = await import('../src/client/team-group-read-sync.js')
+    reconcileTeamGroupFoldersAuthoritative(account, [mutedFolder(2, 1)], getTeamGroupReadRevision(account))
+    const projectedMuted = projectTeamWorkspaceFolders(account, [mutedFolder(2, 1)], { includeOptimistic: true })
+    expect(projectedMuted[0]?.groups[0]).toMatchObject({ unread: 2, effectiveUnread: 1 })
+    expect(projectedMuted[0]?.effectiveUnread).toBe(1)
+
+    // Once user reads past the @mention (scope ACK confirms hasUnreadMention=false, unread=1), effectiveUnread clears to 0.
+    recordTeamGroupReadConfirmed(account, 'arkme-chat-v1.muted-mention', {
+      readSequence: 19,
+      latestSequence: 20,
+      unreadCount: 1,
+      mention: { hasUnreadMention: false },
+      scopeKey: 'team:team-m',
+    })
+    const projectedClearedMention = projectTeamWorkspaceFolders(account, [mutedFolder(2, 1)], { includeOptimistic: true })
+    expect(projectedClearedMention[0]?.groups[0]).toMatchObject({ unread: 1, effectiveUnread: 0 })
+    expect(projectedClearedMention[0]?.effectiveUnread).toBe(0)
+  })
+
   it('folds owned team groups by canonicalChatSourceKey and produces deterministic tie ordering', () => {
     const folderA: TeamWorkspaceFolder = {
       channel: teamChannel('team-a', 'A团队'),

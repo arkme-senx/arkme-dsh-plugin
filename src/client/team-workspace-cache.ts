@@ -1,7 +1,7 @@
 // PARITY_SPEC: docs/feature-parity/team-group-owner.md (跨端对齐必读：桌面端团队工作区三层持久 SWR 缓存与安全清理围栏)
 import { stripPrivacyLockedChatPreview } from '../chat-policy-projection.js'
 import type { TeamGroupInvite, TeamWorkspaceEntry, TeamWorkspacePage, TeamWorkspaceFolder } from '../team-group-contract.js'
-import { clearTeamGroupReadState, projectTeamWorkspaceEntry, teamGroupCanonicalKey } from './team-group-read-sync.js'
+import { clearTeamGroupReadState, getTeamGroupReadRevision, projectTeamWorkspaceEntry, reconcileTeamWorkspaceEntriesAuthoritative, teamGroupCanonicalKey } from './team-group-read-sync.js'
 
 export const TEAM_WORKSPACE_FRESH_MS = 30_000
 export const TEAM_WORKSPACE_PERSIST_TTL_MS = 24 * 60 * 60 * 1000
@@ -387,13 +387,13 @@ export function updateSingleTeamWorkspaceCacheGroup(
   teamRef: string,
   canonicalGroupKey: string | undefined,
   replacement: TeamWorkspaceEntry | undefined,
-  storage?: Storage,
-): boolean {
+  options?: { silent?: boolean | undefined; storage?: Storage | undefined },
+): number | undefined {
   const groupKey = canonicalGroupKey?.trim()
-  if (!accountKey || !groupKey) return false
+  if (!accountKey || !groupKey) return undefined
   const { key, stable } = stableTeamWorkspaceKey(jotmoId, teamRef)
   const entry = accounts.get(accountKey)?.entries.get(key)
-  if (!entry) return false
+  if (!entry) return undefined
 
   let rowsChanged = false
   const nextRows: TeamWorkspaceEntry[] = []
@@ -417,7 +417,7 @@ export function updateSingleTeamWorkspaceCacheGroup(
     }
   }
 
-  if (!rowsChanged && !pinsChanged) return false
+  if (!rowsChanged && !pinsChanged) return undefined
   if (rowsChanged) {
     entry.rows = nextRows
     entry.page = { ...entry.page, items: nextRows }
@@ -428,7 +428,7 @@ export function updateSingleTeamWorkspaceCacheGroup(
   entry.revision = ++globalCacheRevision
 
   if (stable && rowsChanged && entry.page.complete && !entry.page.resetRequired) {
-    const persisted = readPersistedAccount(accountKey, storage)
+    const persisted = readPersistedAccount(accountKey, options?.storage)
     if (key in persisted) {
       persisted[key] = {
         rows: entry.rows.slice(0, MAX_PERSISTED_ITEMS_PER_TEAM)
@@ -440,12 +440,12 @@ export function updateSingleTeamWorkspaceCacheGroup(
         teamRef: entry.teamRef,
         savedAt: entry.fetchedAt,
       }
-      writePersistedAccount(accountKey, persisted, storage)
+      writePersistedAccount(accountKey, persisted, options?.storage)
     }
   }
 
-  notify(accountKey, key)
-  return true
+  if (options?.silent !== true) notify(accountKey, key)
+  return entry.revision
 }
 
 /**
@@ -493,18 +493,14 @@ export function markTeamWorkspaceCacheDirty(
   const key = canonicalGroupKey?.trim()
   if (options?.readOnly === true && key) {
     if (!bucket) return
-    let anyMatched = false
+    // Read-only invalidation marks matching teams dirty for background freshness without bumping
+    // structural account generation so concurrent multi-page loads are never fenced out of L1 cache.
     for (const entry of bucket.entries.values()) {
       const hasGroup = entry.rows.some(row => row.kind === 'group' && teamGroupCanonicalKey(row.source) === key)
         || entry.pinRows.some(row => row.kind === 'group' && teamGroupCanonicalKey(row.source) === key)
       if (hasGroup) {
         entry.dirty = true
-        anyMatched = true
       }
-    }
-    if (anyMatched) {
-      globalGeneration += 1
-      bucket.generation = globalGeneration
     }
     return
   }
@@ -738,6 +734,7 @@ export async function prewarmTeamWorkspacePages(
     const existing = readTeamWorkspaceCache(accountKey, jotmoId, teamRef)
     if (isTeamWorkspaceCacheFresh(existing, teamRef)) continue
     const startGen = teamWorkspaceCacheGeneration(accountKey)
+    const startReadRevision = getTeamGroupReadRevision(accountKey)
     prewarmInFlight.add(flightKey)
     try {
       const next = await fetchPage(teamRef, signal)
@@ -745,6 +742,7 @@ export async function prewarmTeamWorkspacePages(
       if (!isValidTeamWorkspacePage(next)) continue
       if (next.complete && !next.resetRequired) {
         const deduped = [...new Map(next.items.map(row => [row.key, row])).values()]
+        reconcileTeamWorkspaceEntriesAuthoritative(accountKey, jotmoId, deduped, startReadRevision)
         writeTeamWorkspaceCache(accountKey, jotmoId, teamRef, { rows: deduped, page: next, source: 'prewarm' }, startGen)
       }
     } catch {
