@@ -1040,7 +1040,7 @@ export class ArkmeService {
     }, {
       privateRemarksByUserIds: (userIds, options) => this.source.privateRemarksByUserIds(userIds, options),
     })
-    this.dingTalkArchive = new DingTalkArchiveService(this.runtime)
+    this.dingTalkArchive = new DingTalkArchiveService(this.runtime, () => this.media)
     this.extensionReview = new ExtensionReviewService(this.runtime, this.profile, {
       createTextForConversation: async (recordUid, textContent) => {
         return await this.createTextForConversation(recordUid, textContent)
@@ -1052,6 +1052,7 @@ export class ArkmeService {
       { openWorldImageRef: async (imageRef, viewerUserId) => await this.openWorldImageRef(imageRef, viewerUserId) },
       { recordUid: raw => this.recordUid(raw) }, { openBotImageRef: async (imageRef, viewerUserId) => await this.bot.openBotImageRef(imageRef, viewerUserId) },
       this.selfRoleAvatars,
+      { downloadChunk: (sha256, offset, signal) => this.dingTalkArchive.downloadChunk(sha256, offset, signal) },
     )
     const roleLocal = this.stateStore as StateStore & Partial<ArkmeLocalDatabase>
     this.selfRoles = new SelfRoleService(this.runtime, roleLocal.selfRoleSync === undefined ? undefined : roleLocal as ArkmeLocalDatabase, this.selfRoleAvatars, this.media)

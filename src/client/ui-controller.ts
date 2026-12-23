@@ -11,7 +11,9 @@ import { arkmeContactsTab } from './redesign/contacts/contacts-tab-store.js'
 import type { ArkmeExtensionShareAction } from './extension-share-deeplink.js'
 import type { CodexConversationTarget } from './redesign/contacts/codex-conversation-target.js'
 import type { ArkmeWechatImportTarget } from './ArkmeWechatImportSurface.js'
+import type { ArkmeDingTalkArchiveTarget } from '../dingtalk-archive-contract.js'
 import { wechatImportDirectoryStore } from './wechat-import-store.js'
+import { clearDingTalkArchiveSummaryCache, dingTalkArchiveDirectoryStore } from './dingtalk-archive-store.js'
 import type {
   UnifiedMarketCategory,
   UnifiedMarketHighlightTarget,
@@ -36,6 +38,24 @@ function sameWechatImportTarget(
       && left.conversation.name === right.conversation.name
       && left.conversation.isBound === right.conversation.isBound
       && left.conversation.hasBoundChat === right.conversation.hasBoundChat
+  }
+  return true
+}
+
+function sameDingTalkArchiveTarget(
+  left: ArkmeDingTalkArchiveTarget | undefined,
+  right: ArkmeDingTalkArchiveTarget | undefined,
+): boolean {
+  if (left === undefined || right === undefined) return left === right
+  if (left.kind !== right.kind) return false
+  if (left.kind === 'chat' && right.kind === 'chat') {
+    return left.chat.scope === right.chat.scope
+      && left.chat.cid === right.chat.cid
+      && left.chat.chat === right.chat.chat
+      && left.contextAround === right.contextAround
+  }
+  if (left.kind === 'global-search' && right.kind === 'global-search') {
+    return left.query === right.query
   }
   return true
 }
@@ -98,6 +118,8 @@ export interface ArkmeUiState {
   arkoDirectoryOpen?: boolean
   wechatImportDirectoryOpen?: boolean
   wechatImportTarget?: ArkmeWechatImportTarget
+  dingtalkArchiveDirectoryOpen?: boolean
+  dingtalkArchiveTarget?: ArkmeDingTalkArchiveTarget
   composerFocusRevision?: number
   authRevision: number
   chatRevision: number
@@ -336,6 +358,8 @@ export class ArkmeUiController {
     if (!authenticated || resetSelection) {
       this.closeLocation()
       wechatImportDirectoryStore.invalidate()
+      dingTalkArchiveDirectoryStore.invalidate()
+      clearDingTalkArchiveSummaryCache()
     }
     if (authenticated) {
       if (resetSelection) {
@@ -344,7 +368,7 @@ export class ArkmeUiController {
         this.lastSelfSource = undefined
         this.lastTeamConversations.clear(); this.teamDirectoryScroll.clear()
       }
-      const { codexTarget: _codexTarget, selectedSource: _selectedSource, selectedBot: _selectedBot, conversationTarget: _conversationTarget, searchTarget: _searchTarget, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, webLoginDialogOpen: _dialogFromSelection, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, arkoSplitWorkroom: _arkoSplitWorkroom, arkoPrefillDraft: _arkoPrefillDraft, extensionMarketplaceIntent: _extensionMarketplaceIntent, miniAppLaunchRequest: _miniAppLaunchRequest, wechatImportDirectoryOpen: _wechatDirFromSelection, wechatImportTarget: _wechatTargetFromSelection, ...stateWithoutSelection } = this.state
+      const { codexTarget: _codexTarget, selectedSource: _selectedSource, selectedBot: _selectedBot, conversationTarget: _conversationTarget, searchTarget: _searchTarget, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, webLoginDialogOpen: _dialogFromSelection, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, arkoSplitWorkroom: _arkoSplitWorkroom, arkoPrefillDraft: _arkoPrefillDraft, extensionMarketplaceIntent: _extensionMarketplaceIntent, miniAppLaunchRequest: _miniAppLaunchRequest, wechatImportDirectoryOpen: _wechatDirFromSelection, wechatImportTarget: _wechatTargetFromSelection, dingtalkArchiveDirectoryOpen: _dingtalkDirFromSelection, dingtalkArchiveTarget: _dingtalkTargetFromSelection, ...stateWithoutSelection } = this.state
       const { calendarOpen: _activeCalendar, productMode: _activeProductMode, webLoginDialogOpen: _dialogFromCalendar, ...stateWithoutCalendar } = this.state
       const state = resetSelection ? stateWithoutSelection : stateWithoutCalendar
       const startsClientConversation = state.mode === 'login'
@@ -364,7 +388,7 @@ export class ArkmeUiController {
     this.lastCloudArko = undefined
     this.lastSelfSource = undefined
     this.lastTeamConversations.clear(); this.teamDirectoryScroll.clear()
-    const { codexTarget: _codexTarget, selectedSource: _selectedSource, selectedBot: _selectedBot, conversationTarget: _conversationTarget, searchTarget: _searchTarget, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, webLoginDialogOpen: _webLoginDialogOpen, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, arkoSplitWorkroom: _arkoSplitWorkroom, arkoSwitcherPinned: _arkoSwitcherPinned, arkoPrefillDraft: _arkoPrefillDraft, extensionMarketplaceIntent: _extensionMarketplaceIntent, miniAppLaunchRequest: _miniAppLaunchRequest, wechatImportDirectoryOpen: _wechatDirLogout, wechatImportTarget: _wechatTargetLogout, ...rest } = this.state
+    const { codexTarget: _codexTarget, selectedSource: _selectedSource, selectedBot: _selectedBot, conversationTarget: _conversationTarget, searchTarget: _searchTarget, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, webLoginDialogOpen: _webLoginDialogOpen, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, arkoSplitWorkroom: _arkoSplitWorkroom, arkoSwitcherPinned: _arkoSwitcherPinned, arkoPrefillDraft: _arkoPrefillDraft, extensionMarketplaceIntent: _extensionMarketplaceIntent, miniAppLaunchRequest: _miniAppLaunchRequest, wechatImportDirectoryOpen: _wechatDirLogout, wechatImportTarget: _wechatTargetLogout, dingtalkArchiveDirectoryOpen: _dingtalkDirLogout, dingtalkArchiveTarget: _dingtalkTargetLogout, ...rest } = this.state
     this.publish({
       ...rest,
       mode: 'login',
@@ -971,7 +995,7 @@ export class ArkmeUiController {
 
   openArkoDirectory(): void {
     if (this.state.arkoDirectoryOpen === true) return
-    const { teamDirectory: _teamDir, wechatImportDirectoryOpen: _wechatDir, ...rest } = this.state
+    const { teamDirectory: _teamDir, wechatImportDirectoryOpen: _wechatDir, dingtalkArchiveDirectoryOpen: _dingtalkDir, ...rest } = this.state
     this.publish({ ...rest, arkoDirectoryOpen: true })
   }
 
@@ -983,7 +1007,7 @@ export class ArkmeUiController {
 
   openWechatImportDirectory(): void {
     if (this.state.wechatImportDirectoryOpen === true) return
-    const { teamDirectory: _teamDir, arkoDirectoryOpen: _arkoDir, ...rest } = this.state
+    const { teamDirectory: _teamDir, arkoDirectoryOpen: _arkoDir, dingtalkArchiveDirectoryOpen: _dingtalkDir, ...rest } = this.state
     this.publish({ ...rest, wechatImportDirectoryOpen: true })
   }
 
@@ -996,13 +1020,25 @@ export class ArkmeUiController {
   showWechatImport(target: ArkmeWechatImportTarget): void {
     this.leaveContacts()
     const { selectedSource: _selectedSource, selectedBot: _selectedBot, conversationTarget: _conversationTarget,
-      calendarOpen: _calendarOpen, productMode: _productMode, teamDirectory: _teamDir, arkoDirectoryOpen: _arkoDir, ...rest } = this.state
+      calendarOpen: _calendarOpen, productMode: _productMode, teamDirectory: _teamDir, arkoDirectoryOpen: _arkoDir, dingtalkArchiveDirectoryOpen: _dingtalkDir, ...rest } = this.state
     this.publish({
       ...rest,
       mode: 'wechat-import',
       wechatImportDirectoryOpen: true,
       wechatImportTarget: target,
     })
+  }
+
+  openDingTalkArchiveDirectory(): void {
+    if (this.state.dingtalkArchiveDirectoryOpen === true) return
+    const { teamDirectory: _teamDir, arkoDirectoryOpen: _arkoDir, wechatImportDirectoryOpen: _wechatDir, ...rest } = this.state
+    this.publish({ ...rest, dingtalkArchiveDirectoryOpen: true })
+  }
+
+  closeDingTalkArchiveDirectory(): void {
+    if (!this.state.dingtalkArchiveDirectoryOpen) return
+    const { dingtalkArchiveDirectoryOpen: _dingtalkDir, ...rest } = this.state
+    this.publish(rest)
   }
 
   showHarness(): void {
@@ -1021,11 +1057,16 @@ export class ArkmeUiController {
     this.publish({ ...withoutTarget, mode: 'codex', ...(nextTarget ? { codexTarget: nextTarget } : {}) })
   }
 
-  showDingTalkArchive(): void {
+  showDingTalkArchive(target?: ArkmeDingTalkArchiveTarget): void {
     this.leaveContacts()
     this.lastConversationDestination = { kind: 'dingtalk-archive' }
-    const { selectedSource: _source, selectedBot: _bot, calendarOpen: _calendar, productMode: _product, ...rest } = this.state
-    this.publish({ ...rest, mode: 'dingtalk-archive' })
+    const { selectedSource: _source, selectedBot: _bot, calendarOpen: _calendar, productMode: _product, teamDirectory: _teamDir, arkoDirectoryOpen: _arkoDir, wechatImportDirectoryOpen: _wechatDir, ...rest } = this.state
+    this.publish({
+      ...rest,
+      mode: 'dingtalk-archive',
+      dingtalkArchiveDirectoryOpen: true,
+      ...(target !== undefined ? { dingtalkArchiveTarget: target } : {}),
+    })
   }
 
   openExtensionShare(shareRef: string, action?: ArkmeExtensionShareAction): void {
@@ -1199,6 +1240,8 @@ export class ArkmeUiController {
       && next.arkoDirectoryOpen === this.state.arkoDirectoryOpen
       && next.wechatImportDirectoryOpen === this.state.wechatImportDirectoryOpen
       && sameWechatImportTarget(next.wechatImportTarget, this.state.wechatImportTarget)
+      && next.dingtalkArchiveDirectoryOpen === this.state.dingtalkArchiveDirectoryOpen
+      && sameDingTalkArchiveTarget(next.dingtalkArchiveTarget, this.state.dingtalkArchiveTarget)
       && next.statisticsMonth === this.state.statisticsMonth
       && next.calendarInitialDate === this.state.calendarInitialDate
       && next.exploreModule === this.state.exploreModule
