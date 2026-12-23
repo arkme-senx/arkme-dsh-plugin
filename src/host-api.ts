@@ -863,8 +863,16 @@ function botRefsParam(params: Record<string, unknown>): string[] {
   return values.map(value => String(value).trim())
 }
 
+function optionalTextFormatParam(params: Record<string, unknown>): 'plain' | 'markdown' | undefined {
+  if (params.textFormat === undefined) return undefined
+  if (params.textFormat !== 'plain' && params.textFormat !== 'markdown') {
+    throw new ArkmePluginError('text-format-invalid', '正文格式无效', false, 400)
+  }
+  return params.textFormat
+}
+
 function richSendParam(params: Record<string, unknown>): ArkmeRichSendInput {
-  if (params.textFormat !== undefined && params.textFormat !== 'plain' && params.textFormat !== 'markdown') throw new ArkmePluginError('text-format-invalid', '正文格式无效', false, 400)
+  const textFormat = optionalTextFormatParam(params)
   const rawAssets = Array.isArray(params.assets) ? params.assets : []
   const thinkingDurationMillis = Math.max(0, Math.trunc(numberParam(params, 'thinkingDurationMillis', 0)))
   const recordDurationMillis = Math.max(0, Math.trunc(numberParam(params, 'recordDurationMillis', 0)))
@@ -2948,10 +2956,12 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         ...(requestSignal === undefined ? {} : { signal: requestSignal }),
       })
     }
-    case 'records.create': return await service.createText(
-      stringParam(params, 'recordUid'),
-      stringParam(params, 'textContent'),
-    )
+    case 'records.create': {
+      const textFormat = optionalTextFormatParam(params)
+      return textFormat === undefined
+        ? await service.createText(stringParam(params, 'recordUid'), stringParam(params, 'textContent'))
+        : await service.createText(stringParam(params, 'recordUid'), stringParam(params, 'textContent'), { textFormat })
+    }
     case 'records.outbox': return await service.pendingWrites()
     case 'records.retry': return await service.retryPending(stringParam(params, 'recordUid'))
     case 'user.profile': return await service.cachedProfile()
@@ -3030,6 +3040,16 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
             op: 'commonGroups',
             ...(limit === undefined ? {} : { limit }),
             ...(cursor === undefined ? {} : { cursor }),
+          }, requestSignal)
+        case 'conversationPhones':
+          return await service.wechatQuery({
+            op: 'conversationPhones',
+            conversationRef: stringParam(params, 'conversationRef'),
+          }, requestSignal)
+        case 'conversationCommonGroups':
+          return await service.wechatQuery({
+            op: 'conversationCommonGroups',
+            conversationRef: stringParam(params, 'conversationRef'),
           }, requestSignal)
         case 'openBoundChat':
           return await service.wechatQuery({
@@ -3815,6 +3835,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       const botMentions = botMentionsParam(params)
       const captureContext = captureContextParam(params)
       const expectedUserId = fileExpectedUserIdParam(params)
+      const textFormat = optionalTextFormatParam(params)
       return await service.sendSourceText(
         stringParam(params, 'sourceRef'),
         stringParam(params, 'textContent'),
@@ -3832,6 +3853,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     ...(humanMentions.length === 0 ? {} : { humanMentions }),
           ...(botMentions.length === 0 ? {} : { botMentions }),
           ...(expectedUserId === undefined ? {} : { expectedUserId }),
+          ...(textFormat === undefined ? {} : { textFormat }),
         },
       )
     }
@@ -4791,6 +4813,9 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       const shareRef = stringParam(params, 'shareRef').trim()
       const launchSource = stringParam(params, 'launchSource').trim()
       const launchTeamRef = stringParam(params, 'launchTeamRef').trim()
+      const rawTeamHint = params.launchTeamHint && typeof params.launchTeamHint === 'object' && !Array.isArray(params.launchTeamHint)
+        ? params.launchTeamHint as Record<string, unknown>
+        : undefined
       const rawLaunchParams = params.launchParams && typeof params.launchParams === 'object' && !Array.isArray(params.launchParams)
         ? params.launchParams as Record<string, unknown>
         : undefined
@@ -4799,6 +4824,14 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         const filtered: Record<string, unknown> = {}
         for (const [key, value] of Object.entries(rawLaunchParams)) {
           if (isSensitiveTeamIdLaunchParamKey(key)) continue
+          const lowerKey = key.trim().toLowerCase()
+          if (
+            rawTeamHint !== undefined &&
+            launchTeamRef === '' &&
+            (lowerKey === 'team_jotmo_id' || lowerKey === 'teamjotmoid')
+          ) {
+            continue
+          }
           filtered[key] = value
         }
         if (Object.keys(filtered).length > 0) launchParams = filtered
@@ -4819,6 +4852,29 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
               err instanceof Error ? err.message : String(err),
             )
           }
+        }
+      } else if (rawTeamHint !== undefined) {
+        const rawTeamId = rawTeamHint.teamId
+        const rawTeamJotmoId = typeof rawTeamHint.teamJotmoId === 'string' ? rawTeamHint.teamJotmoId.trim() : ''
+        const teamId = typeof rawTeamId === 'number' && Number.isSafeInteger(rawTeamId) && rawTeamId > 0 ? rawTeamId : undefined
+        const teamJotmoId = rawTeamJotmoId !== '' && /^[a-zA-Z0-9._-]{1,64}$/.test(rawTeamJotmoId) ? rawTeamJotmoId : undefined
+        if (teamId === undefined && teamJotmoId === undefined) {
+          throw new ArkmePluginError('miniapp-deeplink-team-invalid', '链接中的团队标识无效', false, 400)
+        }
+        if (typeof service.resolveMiniAppDeepLinkTeamHint !== 'function') {
+          throw new ArkmePluginError('miniapp-deeplink-team-unavailable', '当前桌面服务暂不支持核验深链团队权限', true, 503)
+        }
+        const resolvedHint = await service.resolveMiniAppDeepLinkTeamHint(
+          {
+            ...(teamId === undefined ? {} : { teamId }),
+            ...(teamJotmoId === undefined ? {} : { teamJotmoId }),
+          },
+          requestSignal,
+        )
+        launchParams = {
+          ...(launchParams ?? {}),
+          team_id: String(resolvedHint.teamId),
+          ...(resolvedHint.teamJotmoId ? { team_jotmo_id: resolvedHint.teamJotmoId } : {}),
         }
       }
       if (extensionId === '') {

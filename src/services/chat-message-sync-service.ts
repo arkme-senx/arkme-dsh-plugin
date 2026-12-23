@@ -892,7 +892,15 @@ export class ChatMessageSyncService {
       const raw = (page.bodies.get(entry.uid) ?? []).filter(body => body.state === 'available')
       if (!raw.length) continue
       // Reuse the same body projection as the live tail. No directory scan or read ACK.
-      const project = () => this.chat.chatTimelineItems({ items: raw }, session, entry.uid, entry.kind === 2 ? 'group_chat' : 'private_chat', undefined, signal)
+      const project = () => this.chat.chatTimelineItems(
+        { items: raw },
+        session,
+        entry.uid,
+        entry.kind === 2 ? 'group_chat' : 'private_chat',
+        undefined,
+        signal,
+        { prefetchHistoricalAvatars: false },
+      )
       const items = await this.runtime.runBackgroundMessageProjection(project)
       const byKey = new Map(items.map(item => [item.timelineItemKey, item]))
       for (const work of entry.work) {

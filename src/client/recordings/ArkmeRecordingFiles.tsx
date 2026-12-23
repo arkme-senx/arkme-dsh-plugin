@@ -68,6 +68,11 @@ interface FileRead {
   currentReading: boolean
   resumeCurrent: boolean
   revision: number
+  hasCurrentSnapshot: boolean
+  pendingRescan: boolean
+  settledHoldKeys: Set<string>
+  multiPageHeldKeys: Set<string>
+  activeScanHeldKeys: Set<string>
   items: RecordingFile[]
   seen: Set<string>
 }
@@ -92,6 +97,8 @@ function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, r
   const effectiveTimeZone = useArkmeEffectiveTimeZone()
   const [comparison, setComparison] = useState<{sessionRef: string; fileName: string}>()
   const [current, setCurrent] = useState<RecordingFile[]>([])
+  const currentRef = useRef<RecordingFile[]>(current)
+  currentRef.current = current
   const [history, setHistory] = useState<RecordingFile[]>([])
   const [currentWarning, setCurrentWarning] = useState('')
   const [currentReadFailed, setCurrentReadFailed] = useState(false)
@@ -131,9 +138,31 @@ function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, r
     }
   })
 
+  const scheduleHistoryRescan = (context: FileRead) => {
+    context.pendingRescan = true
+    context.complete = false
+    context.revision += 1
+    if (context.loading || deleting.current) {
+      context.resume = true
+      return
+    }
+    void loadHistory(context)
+  }
+
   const loadHistory = async (context: NonNullable<typeof request.current>) => {
     if (context.loading || context.controller.signal.aborted) return
     if (deleting.current) { context.resume = true; return }
+    if (context.pendingRescan) {
+      context.pendingRescan = false
+      context.toMillis = Date.now()
+      context.offset = 0
+      context.items = []
+      context.seen = new Set()
+      context.complete = false
+      context.activeScanHeldKeys = new Set(context.settledHoldKeys)
+    } else if (context.offset === 0) {
+      context.activeScanHeldKeys = new Set(context.settledHoldKeys)
+    }
     context.loading = true; setLoading(true); setHistoryError('')
     try {
       while (!context.controller.signal.aborted) {
@@ -142,9 +171,9 @@ function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, r
           toMillis: context.toMillis, limit: PAGE_SIZE, offset: context.offset, includeLongRecordings: true,
         }, signal), context.controller.signal)
         if (context.controller.signal.aborted) return
-        // A deletion can shift offset pagination while this page is in flight.
-        // Discard that page and continue from the adjusted cursor.
-        if (deleting.current || readRevision !== context.revision) { context.resume = true; return }
+        // A deletion or newly settled active task can shift offset pagination while this page is in flight.
+        // Discard that page and resume/rescan cleanly from the adjusted cursor.
+        if (deleting.current || readRevision !== context.revision || context.pendingRescan) { context.resume = true; return }
         if (page.hasMore && !(page.nextOffset !== undefined && page.nextOffset > context.offset) && !page.items.some(file => !context.seen.has(recordingFileKey(file)))) throw new Error(tr('文件列表未能继续加载，请重试'))
         context.offset = page.nextOffset ?? context.offset + page.items.length
         const pageItems = withoutDeleted(page.items)
@@ -157,7 +186,28 @@ function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, r
         context.complete = !page.hasMore
         if (context.complete) context.completedAt = Date.now()
         setHasMore(page.hasMore)
-        if (!page.hasMore) break
+        if (!page.hasMore) {
+          if (context.activeScanHeldKeys.size > 0 && request.current === context) {
+            const releasedKeys = context.activeScanHeldKeys
+            context.activeScanHeldKeys = new Set()
+            // Only drop held rows confirmed present in completed history (or not absent due to
+            // a multi-page active offset shift). Unconfirmed multi-page rows stay visible for re-check.
+            const dropKeys = new Set<string>()
+            for (const key of releasedKeys) {
+              if (context.seen.has(key) || !context.multiPageHeldKeys.has(key)) {
+                context.settledHoldKeys.delete(key)
+                context.multiPageHeldKeys.delete(key)
+                dropKeys.add(key)
+              }
+            }
+            if (dropKeys.size > 0) {
+              const reconciled = currentRef.current.filter(file => !dropKeys.has(recordingFileKey(file)))
+              currentRef.current = reconciled
+              setCurrent(reconciled)
+            }
+          }
+          break
+        }
       }
     } catch (error) {
       if (!context.controller.signal.aborted) setHistoryError(error instanceof Error ? error.message : tr('音频文件加载失败'))
@@ -170,16 +220,19 @@ function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, r
     }
   }
 
-  const loadCurrent = async (context: FileRead) => {
+  const loadCurrent = async (context: FileRead, backgroundPoll = false) => {
     if (context.currentReading || context.controller.signal.aborted) return
     if (deleting.current) { context.resumeCurrent = true; return }
     context.currentReading = true
-    setCurrentLoading(true)
+    if (!backgroundPoll) setCurrentLoading(true)
     const items: RecordingFile[] = []
     let offset = 0
+    let spannedMultiplePages = false
     const toMillis = Date.now()
+    let newlySettledKeys: string[] = []
     try {
       while (!context.controller.signal.aborted) {
+        if (offset > 0) spannedMultiplePages = true
         const readRevision = context.revision
         const snapshot = await withArkmeReadDeadline(signal => callArkme<PublicRecordingImportCurrentSnapshot>('recordings.import.list', {
           toMillis, limit: PAGE_SIZE, offset, includeLongRecordings: true,
@@ -187,20 +240,62 @@ function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, r
         if (context.controller.signal.aborted) return
         if (deleting.current || readRevision !== context.revision) { context.resumeCurrent = true; return }
         items.push(...snapshot.items)
-        setCurrent(previous => withoutDeleted(mergeRecordingFiles(
-          snapshot.owner.state === 'unavailable' || snapshot.owner.hasMore ? previous : [], items,
-        )))
+        const previousSnapshot = currentRef.current
+        let nextCurrent = withoutDeleted(mergeRecordingFiles(
+          snapshot.owner.state === 'unavailable' || snapshot.owner.hasMore ? previousSnapshot : [], items,
+        ))
+        if (snapshot.owner.state !== 'unavailable' && !snapshot.owner.hasMore) {
+          const nextKeys = new Set(nextCurrent.map(recordingFileKey))
+          // Any key reappearing in the live active list cancels any stale release eligibility.
+          for (const key of nextKeys) {
+            context.settledHoldKeys.delete(key)
+            context.multiPageHeldKeys.delete(key)
+            context.activeScanHeldKeys.delete(key)
+          }
+          const heldRows: RecordingFile[] = []
+          for (const file of previousSnapshot) {
+            const key = recordingFileKey(file)
+            if (nextKeys.has(key) || deleted.current.has(key)) continue
+            if (context.settledHoldKeys.has(key)) {
+              if (!spannedMultiplePages && context.multiPageHeldKeys.delete(key)) {
+                newlySettledKeys.push(key)
+              }
+              heldRows.push(file)
+            } else if (context.hasCurrentSnapshot) {
+              // Account-wide exit detection after any complete snapshot (including delete-resumed reads):
+              // reconcile completed history even if the settled task belongs to another date.
+              heldRows.push(file)
+              newlySettledKeys.push(key)
+              if (spannedMultiplePages) context.multiPageHeldKeys.add(key)
+            }
+          }
+          if (newlySettledKeys.length > 0) {
+            for (const key of newlySettledKeys) context.settledHoldKeys.add(key)
+          }
+          if (heldRows.length > 0) {
+            nextCurrent = mergeRecordingFiles(heldRows, nextCurrent)
+          }
+        }
+        currentRef.current = nextCurrent
+        setCurrent(nextCurrent)
         if (snapshot.owner.state === 'unavailable') throw new Error(tr('部分未完成文件暂未同步，请重试'))
         if (!snapshot.owner.hasMore) {
           // Older plugin hosts do not expose active-task pagination metadata.
           if (snapshot.owner.hasMore === undefined && snapshot.items.length >= 20) {
             throw new Error(tr('未完成文件较多，当前仅显示最近任务'))
           }
+          setCurrentReadFailed(false)
+          setCurrentWarning('')
+          context.hasCurrentSnapshot = true
           break
         }
         const next = snapshot.owner.nextOffset
         if (!Number.isSafeInteger(next) || next! <= offset) throw new Error(tr('文件列表未能继续加载，请重试'))
         offset = next!
+      }
+      if (newlySettledKeys.length > 0 && !context.controller.signal.aborted && request.current === context) {
+        // Reconcile completed history serially without calling onChanged() (never stops playback).
+        scheduleHistoryRescan(context)
       }
     } catch (error) {
       if (!context.controller.signal.aborted) {
@@ -227,11 +322,16 @@ function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, r
       controller: new AbortController(), toMillis: previous?.toMillis ?? Date.now(),
       offset: previous?.offset ?? 0, items: previous?.items ?? [], seen: new Set(previous?.seen),
       loading: false, resume: false, currentReading: false, resumeCurrent: false, revision: previous?.revision ?? 0,
+      hasCurrentSnapshot: previous?.hasCurrentSnapshot ?? false,
+      pendingRescan: previous?.pendingRescan ?? false,
+      settledHoldKeys: new Set(previous?.settledHoldKeys),
+      multiPageHeldKeys: new Set(previous?.multiPageHeldKeys),
+      activeScanHeldKeys: new Set(previous?.activeScanHeldKeys),
     }
     request.current = context
     setCurrentWarning(''); setCurrentReadFailed(false); setCurrentLoading(true); setHasMore(!context.complete)
     void loadCurrent(context)
-    if (!context.complete) void loadHistory(context)
+    if (!context.complete || context.pendingRescan) void loadHistory(context)
     else setLoading(false)
     return () => { context.controller.abort() }
   }, [active, revision, refreshRevision])
@@ -281,6 +381,27 @@ function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, r
     })
   }, [files, selectedOriginSet, originVisualsByKey])
   const hiddenByOriginCount = files.length - displayedFiles.length
+  const hasLiveVisibleTasks = useMemo(() => {
+    const currentKeys = new Set(current.map(recordingFileKey))
+    const heldKeys = request.current?.settledHoldKeys
+    const multiPageKeys = request.current?.multiPageHeldKeys
+    return displayedFiles.some(file => {
+      const key = recordingFileKey(file)
+      return currentKeys.has(key)
+        && (!heldKeys?.has(key) || multiPageKeys?.has(key) === true)
+        && !['completed', 'failed', 'cancelled', 'incomplete', 'paused'].includes(file.status)
+    })
+  }, [displayedFiles, current])
+  useEffect(() => {
+    if (!active || !hasLiveVisibleTasks) return
+    const timer = setInterval(() => {
+      const ctx = request.current
+      if (ctx && !ctx.controller.signal.aborted && !ctx.currentReading && !deleting.current) {
+        void loadCurrent(ctx, true)
+      }
+    }, 3_000)
+    return () => { clearInterval(timer) }
+  }, [active, hasLiveVisibleTasks])
   const openAction = (file: RecordingFile, kind: Action['kind']) => {
     setMenu(undefined)
     setStart(recordingImportLocalInputValue(new Date(file.startAtMillis), effectiveTimeZone))
@@ -329,6 +450,9 @@ function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, r
         const context = request.current
         if (context) {
           context.revision += 1
+          context.settledHoldKeys.delete(key)
+          context.multiPageHeldKeys.delete(key)
+          context.activeScanHeldKeys.delete(key)
           if (context.seen.delete(key)) context.offset = Math.max(0, context.offset - 1)
           context.items = withoutDeleted(context.items)
         }
@@ -400,7 +524,7 @@ function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, r
             </div>
             <div style={{ ...note, flex: '0 1 auto', minWidth: 0, maxWidth: '100%', display: 'flex', flexWrap: 'wrap', columnGap: 6 }}>
               {!useTimeTitle && <span title={crossDay ? tr('跨日文件，显示完整录音范围') : undefined}>{timeRange}</span>}
-              <span>{useTimeTitle ? durationLabel : `· ${durationLabel}`}</span><span>· {size(recordingFileExpectedBytes(file))}</span>{'sessionRef' in file && storage.observations[file.sessionRef] && <span>· <RecordingFileStorageLabel value={storage.observations[file.sessionRef]} /></span>}<span>· {tr(file.ownership === 'self' ? '我的' : '他人')}</span>
+              <span>{useTimeTitle ? durationLabel : `· ${durationLabel}`}</span><span>· {size(recordingFileExpectedBytes(file))}</span>{'sessionRef' in file && storage.observations[recordingFileKey(file)] && <span>· <RecordingFileStorageLabel value={storage.observations[recordingFileKey(file)]} /></span>}<span>· {tr(file.ownership === 'self' ? '我的' : '他人')}</span>
             </div>
           </div>
           {file.status !== 'completed' && <span title={tr(recordingTaskStatusLabel(file))} style={{ flex: 'none', alignSelf: 'flex-start', marginTop: 3, padding: '1px 6px', borderRadius: 5, fontSize: 11, lineHeight: '20px', color: statusColor, background: statusBackground }}>{tr(recordingFileStatusLabel(file))}</span>}

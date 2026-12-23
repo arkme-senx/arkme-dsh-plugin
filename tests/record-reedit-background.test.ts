@@ -36,7 +36,6 @@ describe('background re-edit preparation', () => {
     expect(run).not.toHaveBeenCalled()
     expect(queue.views('test:43', 'topic')).toEqual([])
     expect(queue.views('test:42', 'another')).toEqual([])
-    expect(queue.start({ accountKey: 'test:42', sourceKey: 'all', view, run, failed })).toBe(false)
     await flush()
     const accepted = { ...view, submissionId: 'host-1' }
     finish(accepted); await flush()
@@ -45,6 +44,97 @@ describe('background re-edit preparation', () => {
     queue.observe('test:42', 'topic', [accepted])
     expect(queue.views('test:42', 'topic')).toEqual([])
     expect(failed).not.toHaveBeenCalled()
+  })
+  it('allows a newer edit to supersede an in-flight background edit and ignores stale callbacks', async () => {
+    const queue = new RecordReeditBackgroundQueue()
+    let finishFirst!: (value: ArkmeRecordReeditSubmissionView) => void
+    let failFirst!: (error: unknown) => void
+    let finishSecond!: (value: ArkmeRecordReeditSubmissionView) => void
+    const failedFirst = vi.fn(), failedSecond = vi.fn(), acceptedFirst = vi.fn(), acceptedSecond = vi.fn()
+    expect(queue.start({ accountKey: 'test:42', sourceKey: 'topic', view: { ...view, textContent: '第一版' },
+      run: () => new Promise<ArkmeRecordReeditSubmissionView>((resolve, reject) => { finishFirst = resolve; failFirst = reject }), accepted: acceptedFirst, failed: failedFirst })).toBe(true)
+    await flush()
+    const secondView = { ...view, submissionId: 'local-2', textContent: '第二版' }
+    expect(queue.start({ accountKey: 'test:42', sourceKey: 'topic', view: secondView,
+      run: () => new Promise<ArkmeRecordReeditSubmissionView>(resolve => { finishSecond = resolve }), accepted: acceptedSecond, failed: failedSecond })).toBe(true)
+    expect(queue.latest('test:42', 'A')?.textContent).toBe('第二版')
+    await flush()
+    failFirst(new Error('stale failure')); finishFirst({ ...view, submissionId: 'host-1', textContent: '第一版' }); await flush()
+    expect(failedFirst).not.toHaveBeenCalled()
+    expect(acceptedFirst).not.toHaveBeenCalled()
+    expect(queue.latest('test:42', 'A')?.textContent).toBe('第二版')
+    const acceptedSecondView = { ...secondView, submissionId: 'host-2' }
+    finishSecond(acceptedSecondView); await flush()
+    expect(queue.views('test:42', 'topic')).toEqual([acceptedSecondView])
+    expect(acceptedSecond).toHaveBeenCalledWith(acceptedSecondView)
+    expect(failedSecond).not.toHaveBeenCalled()
+  })
+  it('keeps an accepted entry in accepted state even if the accepted UI callback throws', async () => {
+    const queue = new RecordReeditBackgroundQueue()
+    const failed = vi.fn()
+    queue.start({
+      accountKey: 'test:42', sourceKey: 'topic', view,
+      run: async () => ({ ...view, submissionId: 'host-ok' }),
+      accepted: () => { throw new Error('UI callback boom') },
+      failed,
+    })
+    await flush()
+    expect(queue.views('test:42', 'topic')).toEqual([{ ...view, submissionId: 'host-ok' }])
+    expect(queue.recovery('test:42', 'A')).toBeUndefined()
+    expect(failed).not.toHaveBeenCalled()
+  })
+  it('passes an isCurrent guard to run() so a superseded slow preparation stops before issuing writes', async () => {
+    const queue = new RecordReeditBackgroundQueue()
+    let resumeFirst!: () => void
+    let firstSawCurrentAfterResume = true
+    const writes: string[] = []
+    queue.start({
+      accountKey: 'test:42', sourceKey: 'topic', view: { ...view, textContent: '慢第一版' },
+      run: async isCurrent => {
+        await new Promise<void>(resolve => { resumeFirst = resolve })
+        firstSawCurrentAfterResume = isCurrent()
+        if (!isCurrent()) throw new Error('superseded')
+        writes.push('first')
+        return { ...view, submissionId: 'host-1', textContent: '慢第一版' }
+      },
+      failed: vi.fn(),
+    })
+    await flush()
+    queue.start({
+      accountKey: 'test:42', sourceKey: 'topic', view: { ...view, submissionId: 'local-2', textContent: '快第二版' },
+      run: async isCurrent => {
+        if (isCurrent()) writes.push('second')
+        return { ...view, submissionId: 'host-2', textContent: '快第二版' }
+      },
+      failed: vi.fn(),
+    })
+    await flush()
+    resumeFirst()
+    await flush()
+    expect(firstSawCurrentAfterResume).toBe(false)
+    expect(writes).toEqual(['second'])
+  })
+  it('evicts an accepted orphan once settled or absent across consecutive fresh Host reads without evicting on stale reads', async () => {
+    const queue = new RecordReeditBackgroundQueue()
+    let finish!: (value: ArkmeRecordReeditSubmissionView) => void
+    const staleEpoch = queue.currentEpoch()
+    queue.start({ accountKey: 'test:42', sourceKey: 'topic', view,
+      run: () => new Promise<ArkmeRecordReeditSubmissionView>(resolve => { finish = resolve }), failed: vi.fn() })
+    await flush()
+    finish({ ...view, submissionId: 'host-orphan' }); await flush()
+    queue.observe('test:42', 'topic', [], false, staleEpoch)
+    queue.observe('test:42', 'topic', [], false, staleEpoch)
+    expect(queue.views('test:42', 'topic')).toHaveLength(1)
+    const freshEpoch = queue.currentEpoch()
+    queue.observe('test:42', 'topic', [], false, freshEpoch)
+    expect(queue.views('test:42', 'topic')).toHaveLength(1)
+    queue.observe('test:42', 'topic', [], false, freshEpoch)
+    expect(queue.views('test:42', 'topic')).toEqual([])
+    queue.start({ accountKey: 'test:42', sourceKey: 'topic', view,
+      run: async () => ({ ...view, submissionId: 'host-settled' }), failed: vi.fn() })
+    await flush()
+    queue.observe('test:42', 'topic', [], false, queue.currentEpoch(), new Set(['A']))
+    expect(queue.views('test:42', 'topic')).toEqual([])
   })
   it('preserves failures and reload recovery without automatically resubmitting', async () => {
     const journal = storage()

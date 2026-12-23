@@ -435,3 +435,40 @@ it.each([400, 401, 403, 409, 429, 500])('does not downgrade monthly metric autho
   await expect(f.owner.calendarDayMetrics(window, session)).rejects.toBe(error)
   expect(post.mock.calls.some(([path]) => path.endsWith('/transcript/query'))).toBe(false)
 })
+
+it.each([
+  ['case_wifi', 'mobile_ble'] as const,
+  ['mobile_ble', 'case_wifi'] as const,
+])('normalizes day-level pendant origin upload_channel to unknown when same pendant uses %s and %s on one day', async (firstChannel, secondChannel) => {
+  const f = fixture([rows(2), rows(2, 1)])
+  const post = vi.mocked(f.runtime.authenticatedAudioPost), original = post.getMockImplementation()!
+  post.mockImplementation(async (path, body, ...rest) => {
+    const raw = await original(path, body, ...rest) as Record<string, unknown>
+    if (path.endsWith('/recordings/query')) {
+      const items = raw.items as Array<Record<string, unknown>>
+      items[0]!.origin = {
+        origin_key: 'pendant:4B7578E2542101B4',
+        origin_kind: 'pendant',
+        display_name: '吊坠 01B4',
+        upload_channel: firstChannel,
+        provenance: 'verified_hardware',
+      }
+      items[1]!.origin = {
+        origin_key: 'pendant:4B7578E2542101B4',
+        origin_kind: 'pendant',
+        display_name: '吊坠 01B4',
+        upload_channel: secondChannel,
+        provenance: 'verified_hardware',
+      }
+    }
+    return raw
+  })
+  const page = await f.owner.dayPage(window, 'primary', session)
+  expect(page.origins).toHaveLength(1)
+  expect(page.origins![0]).toMatchObject({
+    origin_key: 'pendant:4B7578E2542101B4',
+    origin_kind: 'pendant',
+    upload_channel: 'unknown',
+    session_count: 2,
+  })
+})

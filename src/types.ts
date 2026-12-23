@@ -1866,6 +1866,8 @@ recordingAnalysisV1?: true
     /** Group owners can withdraw peer messages, remove members, and manage future join restrictions. */
     groupOwnerGovernance?: true
     markdownQuickNotes?: true
+    /** Plain-text record creation and source text sends honor textFormat='markdown'. */
+    markdownTextSendV1?: true
     markdownLongArticles?: true
     richContentRead: boolean
     richContentSend: boolean
@@ -3763,6 +3765,8 @@ export interface ArkmeRecordingTranscriptItem {
   speakerLabel: string
   /** Opaque image reference for a speaker already associated with an Arkme user. */
   speakerAvatarRef?: string
+  /** True while local diarization tracks await cross-recording speaker clustering/matching. */
+  speakerProvisional?: boolean
   isSelf: boolean
   isBackground: boolean
   text: string
@@ -3804,6 +3808,8 @@ export interface ArkmeRecordingWorkbenchItem {
   speakerColorIndex: number
   speakerLabel: string
   speakerAvatarRef?: string
+  /** True while local diarization tracks await cross-recording speaker clustering/matching. */
+  speakerProvisional?: boolean
   canBindSpeaker: boolean
   isSelf: boolean
   /** Explicit recording attribution, independent of isSelf (speaker identity). Optional for legacy payloads. */
@@ -4180,7 +4186,7 @@ export interface ArkmeRecordingSurfaceState {
 }
 
 export type ArkmeRecordingOverviewItem = Pick<ArkmeRecordingWorkbenchItem,
-  'itemId' | 'itemRef' | 'originKey' | 'startAtMillis' | 'endAtMillis' | 'speakerKey' | 'speakerLabel' | 'speakerColorIndex' | 'speakerAvatarRef' | 'isBackground' | 'recordingBelongsToViewer' | 'playable' | 'activeRanges' | 'activeRangesComplete'> & {
+  'itemId' | 'itemRef' | 'originKey' | 'startAtMillis' | 'endAtMillis' | 'speakerKey' | 'speakerLabel' | 'speakerColorIndex' | 'speakerAvatarRef' | 'speakerProvisional' | 'isBackground' | 'recordingBelongsToViewer' | 'playable' | 'activeRanges' | 'activeRangesComplete'> & {
     textPreview?: string
     textCount?: number
   }
@@ -4832,6 +4838,11 @@ export type ArkmeChatClientEvent = {
   revision: number
   change?: import('./team-app-contract.js').TeamMessageChangeHint
   receiptOnly?: boolean
+} | {
+  type: 'self-profile-updated'
+  revision: number
+  accountScope: string
+  snapshot: ArkmeUserProfileSnapshot
 } | {
   type: 'directory-update'
   revision: number

@@ -246,7 +246,7 @@ export const Config: Schema<Config> = Schema.object({
   markdownQuickNotesEnabled: Schema.boolean().default(false),
   markdownLongArticlesEnabled: Schema.boolean().default(true),
   richMediaSendEnabled: Schema.boolean().default(true),
-  maxUploadBytes: Schema.number().min(1024).max(1024 * 1024 * 1024).default(100 * 1024 * 1024),
+  maxUploadBytes: Schema.number().min(1024).max(1024 * 1024 * 1024).default(500 * 1024 * 1024),
   openclawProfile: Schema.string().default('dev'),
   shareWebsite: Schema.string().default(''),
   dshRemoteFeatureEnabled: Schema.boolean().default(false),

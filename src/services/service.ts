@@ -52,6 +52,7 @@ export interface StateStore extends RecentEmojiStore {
   teamMemberAddition?(scope: string, teamId: string, change?: {put: import('../team-member-add-contract.js').TeamMemberAdditionAttempt} | {ack: string}): Promise<import('../team-member-add-contract.js').TeamMemberAdditionAttempt | undefined>
   teamEntryPreferenceState?(accountKey: string, value?: unknown): Promise<unknown>
   teamAvatarManifest?(accountKey: string, side: import('../team-app-contract.js').TeamSide, images?: readonly import('../team-app-contract.js').TeamAvatarDescriptor[]): Promise<readonly import('../team-app-contract.js').TeamAvatarDescriptor[]>
+  teamAvatarValidators?(accountKey: string, value?: Record<string, { validatedAt: number; etag?: string; lastModified?: string }>): Promise<Record<string, { validatedAt: number; etag?: string; lastModified?: string }>>
   readonly selfNoteQuotes?: import('../local-self-note-quotes.js').LocalSelfNoteQuotes
   readonly worldReactions?: import('../local-world-reactions.js').LocalWorldReactions
   localTranscriptEntries?(account: string, scope: string, ids: string[]): Promise<Record<string, import('../local-transcript-state.js').LocalTranscriptEntry>>
@@ -76,11 +77,13 @@ arkoFileRefs(userId:number):Promise<string[]>
   readonly personImpact?: import('../local-person-impact.js').LocalPersonImpactStore
   readonly selfFeed?: import('../self-feed-cache.js').SelfFeedCache
   readonly commonGroups?: import('../common-groups.js').CommonGroupStore
+  readonly teamTimeline?: import('../team-timeline-cache.js').TeamTimelineCache
   readRecordingSpeakerCache?(scope: string, userId: number): Promise<import('../types.js').ArkmeRecordingSpeakerCandidate[] | undefined>
   writeRecordingSpeakerCache?(scope: string, userId: number, candidates: import('../types.js').ArkmeRecordingSpeakerCandidate[]): Promise<void>
   clearRecordingSpeakerCache?(scope: string, userId: number): Promise<void>
   readDirectoryCache?(userId: number): Promise<import('../types.js').ArkmeSourceList | undefined>
   writeDirectoryCache?(userId: number, page: import('../types.js').ArkmeSourceList): Promise<void>
+  readAvatarCacheEntry?(userId: number, imageRef: string, maxAgeMillis?: number): Promise<{ image: import('../types.js').ArkmeImageBytes; touchedAt: number } | undefined>
   readAvatarCache?(userId: number, imageRef: string, maxAgeMillis?: number): Promise<import('../types.js').ArkmeImageBytes | undefined>
   deleteAvatarCache?(userId: number, imageRef: string): Promise<void>
   writeAvatarCache?(userId: number, imageRef: string, image: import('../types.js').ArkmeImageBytes): Promise<void>

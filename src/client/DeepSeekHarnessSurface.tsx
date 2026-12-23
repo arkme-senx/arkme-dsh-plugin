@@ -8,6 +8,7 @@ import { watchHarnessWindowDrag } from './harness-window-drag.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { watchHarnessDocument } from './harness-document.js'
 import { useHarnessConversationName } from './conversation-header-layout.js'
+import { enhanceHarnessMiniAppLinks } from './miniapp-deeplink-open.js'
 import { enhanceHarnessOriginLinks } from './workroom-origin-link.js'
 import { arkmeUi } from './ui-controller.js'
 
@@ -89,6 +90,7 @@ function NativeSurface({ visible = true, presentation = 'conversation', nativeSe
     if (!frame) return
     let observer: MutationObserver | undefined
     let stopOriginLinks: (() => void) | undefined
+    let stopMiniAppLinks: (() => void) | undefined
     let finished = false
     // One deadline per document, never polling and never reloading on its own.
     const deadline = window.setTimeout(() => { if (!finished) setBoot('stalled') }, 15_000)
@@ -98,6 +100,8 @@ function NativeSurface({ visible = true, presentation = 'conversation', nativeSe
       observer?.disconnect()
       stopOriginLinks?.()
       stopOriginLinks = undefined
+      stopMiniAppLinks?.()
+      stopMiniAppLinks = undefined
       if (native.URL === 'about:blank') return
       setDocumentStarted(true)
       stopOriginLinks = enhanceHarnessOriginLinks(native, origin => {
@@ -105,6 +109,7 @@ function NativeSurface({ visible = true, presentation = 'conversation', nativeSe
           arkmeUi.showArkoOrigin(origin)
         }
       })
+      stopMiniAppLinks = enhanceHarnessMiniAppLinks(native)
       const check = () => {
         if (finished) return
         if (native.querySelector('[data-arkme-session-frame], [data-rightbar-col], [role="textbox"][contenteditable="true"], textarea')) {
@@ -122,7 +127,7 @@ function NativeSurface({ visible = true, presentation = 'conversation', nativeSe
         attributeFilter: ['data-arkme-session-frame', 'data-rightbar-col', 'role', 'contenteditable'] })
       check()
     })
-    return () => { finished = true; window.clearTimeout(deadline); observer?.disconnect(); stopOriginLinks?.(); stop(); frame.removeEventListener('error', failed) }
+    return () => { finished = true; window.clearTimeout(deadline); observer?.disconnect(); stopOriginLinks?.(); stopMiniAppLinks?.(); stop(); frame.removeEventListener('error', failed) }
   }, [attempt])
   const retry = () => {
     setDocumentStarted(false)

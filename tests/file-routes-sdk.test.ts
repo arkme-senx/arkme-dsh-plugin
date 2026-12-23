@@ -76,8 +76,28 @@ describe('file Host and external SDK transport contract', () => {
       expect(directUpload).toHaveBeenCalledWith(
         expect.any(String),
         expect.objectContaining({ fileName: 'picked.mp3', mimeType: 'audio/mpeg', fileKind: 2 }),
-        { expectedUserId: 42 },
+        expect.objectContaining({ expectedUserId: 42, signal: expect.any(AbortSignal) }),
       )
+      // Images via direct /media/upload remain capped at 50 MiB even when maxUploadBytes is 500 MiB (R1-002).
+      const { request: httpRequest } = await import('node:http')
+      const oversizedImageStatus = await new Promise<number>((resolveStatus, rejectStatus) => {
+        const req = httpRequest(`${base}/media/upload`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'image/jpeg',
+            'content-length': String(50 * 1024 * 1024 + 1),
+            'x-arkme-file-name': encodeURIComponent('huge.jpg'),
+            'x-arkme-expected-user-id': '42',
+          },
+        }, res => {
+          res.resume()
+          resolveStatus(res.statusCode ?? 0)
+        })
+        req.on('error', rejectStatus)
+        req.end()
+      })
+      expect(oversizedImageStatus).toBe(400)
+      expect(directUpload).toHaveBeenCalledTimes(1)
       const range = await fetch(new URL(sdk.localFileUrl(file.fileRef), base), { headers: { Range: 'bytes=2-5' } })
       expect(range.status).toBe(206); expect(await range.text()).toBe('cdef')
       expect(range.headers.get('content-range')).toBe('bytes 2-5/10')

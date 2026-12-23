@@ -11,7 +11,7 @@ import {tr,useArkmeLocale} from './locale.js'
 import {subscribeTeamWorkspaceChanges} from './team-messaging-events.js'
 
 /** Cards navigate or reply to their exact original source. They create no DM. */
-export function TeamGroupSourceCards({accountKey,conversation}:{accountKey:string;conversation:TeamConversation}) {
+export function TeamGroupSourceCards({accountKey,conversation,defer=false}:{accountKey:string;conversation:TeamConversation;defer?:boolean}) {
   useArkmeLocale()
   const [page,setPage]=useState<TeamGroupPage<TeamGroupSourceCard>>(),[error,setError]=useState(''),[busy,setBusy]=useState(false)
   const request=useRef<AbortController>(),lifecycle=useRef<AbortController>(),refreshPending=useRef(false),latest=useRef(page)
@@ -22,7 +22,7 @@ export function TeamGroupSourceCards({accountKey,conversation}:{accountKey:strin
     if(more&&!latest.current?.hasMore)return
     const controller=new AbortController();request.current=controller;refreshPending.current=false;setBusy(true);setError('')
     try {
-      const next=await callArkme<TeamGroupPage<TeamGroupSourceCard>>('team.app.sources.cards',{expectedAccountKey:accountKey,conversationRef:conversation.ref,...(more?{cursor:latest.current?.nextCursor}:{})},controller.signal)
+      const next=await callArkme<TeamGroupPage<TeamGroupSourceCard>>('team.app.sources.cards',{expectedAccountKey:accountKey,conversationRef:conversation.ref,...(more?{cursor:latest.current?.nextCursor}:{})},controller.signal,{priority:'background'})
       if(controller.signal.aborted)return
       if(!Array.isArray(next.items)||typeof next.hasMore!=='boolean'||next.hasMore&&!next.nextCursor)throw new Error(tr('来源群返回异常，请重试'))
       const value={...next,items:[...new Map([...(more?latest.current?.items??[]:[]),...next.items].map(card=>[card.key,card])).values()]}
@@ -36,6 +36,7 @@ export function TeamGroupSourceCards({accountKey,conversation}:{accountKey:strin
     }
   },[accountKey,conversation.ref])
   useEffect(()=>{
+    if(defer)return
     // The parent key owns account/conversation state; rotating sealed refs only refresh cards.
     const life=new AbortController();lifecycle.current=life;refreshPending.current=false
     void load()
@@ -43,7 +44,7 @@ export function TeamGroupSourceCards({accountKey,conversation}:{accountKey:strin
     const focus=()=>{void load()},timer=setInterval(()=>{if(document.visibilityState==='visible')void load()},60_000)
     window.addEventListener('focus',focus)
     return()=>{life.abort();request.current?.abort();request.current=undefined;refreshPending.current=false;stop();clearInterval(timer);window.removeEventListener('focus',focus)}
-  },[accountKey,load])
+  },[accountKey,defer,load])
   const reply=async(card:TeamGroupSourceCard)=>{
     const life=lifecycle.current
     if(!life||life.signal.aborted||request.current)return

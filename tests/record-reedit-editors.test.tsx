@@ -93,6 +93,23 @@ describe('record re-edit input owner', () => {
     act(() => editors.activateScope(a, 3))
     expect(editors.composer?.item.itemUid).toBe('B')
   })
+
+  it('isolates a freshly reopened editor from a detached exclusive in-flight submission so stale callbacks never delete new input', () => {
+    mount()
+    const first = candidate()
+    first.persisted.exclusive = true
+    act(() => { editors.setComposer(first); editors.detachCandidate(first) })
+    const found = editors.findCandidate(first, 'A')
+    expect(found?.persisted.exclusive).toBe(true)
+    // Reopening ignores exclusive detached candidate and mounts a fresh persisted identity.
+    const reopened = { ...candidate(), generation: 2, textContent: '二次编辑新输入' }
+    act(() => editors.setComposer(reopened))
+    expect(editors.composer?.persisted.exclusive).toBeUndefined()
+    // Late accepted/failed callback from first submission must NOT clear reopened editor.
+    act(() => editors.updateCandidate(first, () => undefined))
+    expect(editors.composer).toBe(reopened)
+    expect(editors.composer?.textContent).toBe('二次编辑新输入')
+  })
 })
 
 describe('late re-edit hydration', () => {

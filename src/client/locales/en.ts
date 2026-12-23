@@ -2881,6 +2881,22 @@ AI 额度读取失败，请点击刷新重试|Failed to load AI quota. Click Ref
 一键综合录音、通话、快记、对话与跨端操作足迹，生成当天的日总结和时间轴。|Generate a unified daily summary and timeline from recordings, calls, notes, chats, and cross-app activity in one click.
 每条内容都可以打开原始出处，也可以直接追问 Arko 或转为安排。|Every item links back to its original source, and can be sent to Arko or turned into an arrangement.
 充电盒 Wi-Fi 自动同步|Case Wi-Fi auto-sync
+手机蓝牙同步|Phone Bluetooth sync
+音频大小|Audio size
+录音电量|Recording battery
+录音结束剩余空间|Free space at end
+录音结束状态|Recording end status
+本次连续录音|Continuous recording
+截至本段连续录音|Continuous recording (so far)
+开始 {pct}%|Start {pct}%
+结束 {pct}%|End {pct}%
+低电量|Low battery
+放回充电盒结束|Ended on dock
+已暂停结束|Paused
+低电量自动结束|Stopped (low battery)
+存储已满自动结束|Stopped (storage full)
+手机蓝牙同步片段|Bluetooth sync clip
+该片段通过手机蓝牙同步，不含完整设备电量与剩余空间记录。|Synced via Bluetooth; full battery and storage snapshots are available via charging-case sync.
 PC 端手动导入|PC manual import
 PC 端麦克风直录|PC direct mic recording
 手机端麦克风直录|Mobile direct mic recording
@@ -2891,6 +2907,7 @@ PC 端麦克风直录|PC direct mic recording
 历史记录推断|Inferred from legacy record
 录音来源|Recording source
 来源：{v0} · {v1}|Source: {v0} · {v1}
+来源：{v0}|Source: {v0}
 备注：{v0}|Note: {v0}
 文件：{v0}|File: {v0}
 包含文件：{v0}{v1}|Includes files: {v0}{v1}
@@ -2976,4 +2993,11 @@ PC 手动上传|PC Manual Upload
 表态标为已读（当前 {count} 条）|Mark {count} loaded reactions as read
 表态标记已读失败，请重试|Failed to mark reactions as read. Please try again.
 已读 {done} 条，另有 {failed} 条标记失败，请重试|Marked {done} as read; {failed} failed. Please try again.
+待识别|Pending
+额度不足已暂停|Paused (quota exhausted)
+同步中|Syncing
+处理中 · {v0}%|Processing · {v0}%
+处理进度 {v0}%|Processing {v0}%
+转写持续更新中，正在同步最新内容…|Transcript is still updating, syncing latest…
+转写持续更新中，请稍后刷新|Transcript is still updating. Refresh in a moment.
 `.trim().split('\n').map(line => { const index = line.indexOf('|'); return [line.slice(0, index), line.slice(index + 1)] }))

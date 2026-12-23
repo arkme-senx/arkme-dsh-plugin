@@ -1,4 +1,6 @@
 // PARITY_SPEC: docs/feature-parity/miniapp-desktop-window.md
+// PARITY_SPEC: docs/feature-parity/miniapp-page-deeplink.md (跨端对齐必读：桌面端小程序窗口键隔离与深链团队上下文透传)
+import type { MiniAppLaunchTeamHint } from '../miniapp-deeplink.js'
 import type { DesktopMiniAppSessionSummary } from '../miniapps/desktop-runtime.js'
 import { callArkme } from './api.js'
 import { arkmeAuthStore } from './auth-store.js'
@@ -183,12 +185,31 @@ export function canonicalMiniAppLaunchParamsKey(launchParams?: Record<string, un
   return `${serialized.slice(0, MAX_INLINE_PARAMS_KEY_LEN - 17)}#${fnv1aHex64(serialized)}`
 }
 
+function canonicalTeamScopeKey(
+  teamHint?: MiniAppLaunchTeamHint,
+  teamRef?: string,
+): string {
+  const parts: string[] = []
+  if (teamHint?.teamId !== undefined && Number.isSafeInteger(teamHint.teamId) && teamHint.teamId > 0) {
+    parts.push(`id:${String(teamHint.teamId)}`)
+  }
+  if (teamHint?.teamJotmoId && teamHint.teamJotmoId.trim() !== '') {
+    parts.push(`jotmo:${teamHint.teamJotmoId.trim().toLowerCase()}`)
+  }
+  if (parts.length === 0 && teamRef && teamRef.trim() !== '') {
+    parts.push(`ref:${fnv1aHex64(teamRef.trim())}`)
+  }
+  return parts.join('|')
+}
+
 export function buildMiniAppWindowKey(
   accountKey: string,
   input: {
     sourceKind?: 'local' | 'cloud'
     extensionId: string
     launchParams?: Record<string, unknown>
+    launchTeamHint?: MiniAppLaunchTeamHint
+    launchTeamRef?: string
   },
 ): string {
   const acct = accountKey.trim() || 'default'
@@ -197,7 +218,9 @@ export function buildMiniAppWindowKey(
     return `local:${acct}:${ext}`.slice(0, 512)
   }
   const paramsKey = canonicalMiniAppLaunchParamsKey(input.launchParams)
-  return `cloud:${acct}:${ext}:${paramsKey}`.slice(0, 512)
+  const teamScope = canonicalTeamScopeKey(input.launchTeamHint, input.launchTeamRef)
+  const suffix = teamScope === '' ? paramsKey : `${teamScope}|${paramsKey}`
+  return `cloud:${acct}:${ext}:${suffix}`.slice(0, 512)
 }
 
 export function computeMiniAppWindowBoundsFromGeometry(
@@ -278,6 +301,7 @@ export async function openMiniAppInWindowOrFallback(input: {
   extensionId: string
   launchSource?: string
   launchTeamRef?: string
+  launchTeamHint?: MiniAppLaunchTeamHint
   launchParams?: Record<string, unknown>
   accountKey?: string
   shareUrl?: string
@@ -287,6 +311,7 @@ export async function openMiniAppInWindowOrFallback(input: {
     extensionId: input.extensionId,
     ...(input.launchSource === undefined ? {} : { launchSource: input.launchSource }),
     ...(input.launchTeamRef === undefined ? {} : { launchTeamRef: input.launchTeamRef }),
+    ...(input.launchTeamHint === undefined ? {} : { launchTeamHint: input.launchTeamHint }),
     ...(input.launchParams === undefined ? {} : { launchParams: input.launchParams }),
   }
   const invokeOpen = () => (
@@ -315,6 +340,8 @@ export async function openMiniAppInWindowOrFallback(input: {
     sourceKind: 'cloud',
     extensionId: input.extensionId,
     ...(input.launchParams === undefined ? {} : { launchParams: input.launchParams }),
+    ...(input.launchTeamHint === undefined ? {} : { launchTeamHint: input.launchTeamHint }),
+    ...(input.launchTeamRef === undefined ? {} : { launchTeamRef: input.launchTeamRef }),
   })
 
   return await runSerializedByWindowKey(initialWindowKey, input.signal, async () => {
@@ -357,6 +384,8 @@ export async function openMiniAppInWindowOrFallback(input: {
       ...((session.launchParams ?? input.launchParams) === undefined
         ? {}
         : { launchParams: session.launchParams ?? input.launchParams }),
+      ...(input.launchTeamHint === undefined ? {} : { launchTeamHint: input.launchTeamHint }),
+      ...(input.launchTeamRef === undefined ? {} : { launchTeamRef: input.launchTeamRef }),
     })
 
     if (finalWindowKey !== initialWindowKey) {

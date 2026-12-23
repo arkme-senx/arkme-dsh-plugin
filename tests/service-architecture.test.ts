@@ -90,7 +90,7 @@ const expectedPublicMethods = [
   'withGroupMemberInvalidation', // composition-only MCP presentation seam; no SDK/Host route
   'directMessageAdmission', 'setDirectMessageRefusal', 'assignRecordTopic', 'listTopicCandidates', 'deleteSourceRecords', 'deleteTeamMessage', 'changeChatMessage', 'selfTarget',
   'recallPolicy', 'changeRecallPolicy', 'recallSnapshot',
-  'fileCapabilities', 'fileSearch', 'fileSessionUser', 'fileStage', 'fileList', 'fileReadLocal', 'attachLocalFileOpener', 'fileOpenLocal', 'fileOpenLocalFolder', 'fileRemove', 'fileSend',
+  'fileCapabilities', 'fileSearch', 'fileSessionUser', 'fileStage', 'fileStageSnapshotCreate', 'fileStageSnapshotCommit', 'fileStageSnapshotDiscard', 'fileList', 'fileReadLocal', 'attachLocalFileOpener', 'fileOpenLocal', 'fileOpenLocalFolder', 'fileRemove', 'fileSend',
   'fileSendTasks', 'fileSendRetry', 'fileStageBytes', 'fileSendDiscard', 'fileSendReconcile', 'fileReceive',
   'startChatRealtime', 'chatRealtimeState', 'subscribeChatRealtime', 'chatRealtimeInitialEvent',
   'attachOpenClawProvisioner', 'connectOpenClawBot', 'listBots', 'createBot', 'createBotSummary', 'revealBotSecret',
@@ -156,7 +156,7 @@ const expectedPublicMethods = [
   'markSourceRead', 'listWechatConversations', 'readWechatMessages', 'getWechatConversationDetail',
   'reportMessagePreparing', 'cancelMessagePreparing',
   'listWechatGroupMembers', 'listWechatPhones', 'listWechatCommonGroups', 'listWechatMoneyFlows',
-  'listWechatLocations', 'wechatQuery', 'readImage', 'readCachedImages', 'beginJiwoLogin', 'pollJiwoLogin', 'cancelJiwoLogin',
+  'listWechatLocations', 'wechatQuery', 'readImage', 'readCachedImages', 'readCachedTeamBootstrapAvatars', 'beginJiwoLogin', 'pollJiwoLogin', 'cancelJiwoLogin',
   'beginWechatLogin', 'pollWechatLogin', 'testLogin',
   'sendEmailBindCode', 'bindEmail', 'sendPhoneCode', 'verifyPhoneCode', 'checkPhoneUnbindEligibility', 'sendPhoneUnbindCode', 'transcribeDictation', 'realtimeDictationCommand', 'unbindPhone', 'previewCancellation', 'submitCancellation', 'resolveCancellationLogin', 'logout', 'logoutFailureFeedback', 'cachedSnapshot', 'queryCached', 'refreshLatest',
   'refreshSnapshot', 'searchRecords', 'searchRemote', 'searchHistory', 'createSearchHistory', 'searchImages', 'searchLocations',
@@ -177,6 +177,7 @@ const expectedPublicMethods = [
   'saveSelfRoleAvatar', 'listSelfRoles', 'createSelfRole', 'updateSelfRole', 'deleteSelfRole',
   'bindSelfRole', 'unbindSelfRole', 'rebindSelfRole',
   'retryPending', 'extensionPost', 'extensionRuntimeInvoke', 'memoryContext', 'recordingSnapshot',
+  'resolveMiniAppDeepLinkTeamHint',
 ].sort()
 
 const expectedServiceFiles = [
@@ -231,7 +232,7 @@ const expectedServiceFiles = [
   'mention-metadata-codec.ts',
   'record-reedit-submissions.ts',
 
-  'service.ts', 'http-transport.ts', 'auth-service.ts', 'profile-service.ts', 'bot-service.ts', 'bot-conversation-service.ts', 'source-service.ts',
+  'service.ts', 'http-transport.ts', 'auth-service.ts', 'avatar-url-policy.ts', 'profile-service.ts', 'bot-service.ts', 'bot-conversation-service.ts', 'source-service.ts',
   'conversation-directory-service.ts', 'conversation-list-preference-service.ts', 'conversation-directory-visibility-service.ts',
   'chat-sender-display-reader.ts', 'chat-service.ts', 'chat-realtime-service.ts', 'group-service.ts', 'group-ai-polish-service.ts', 'group-team-mention.ts', 'group-representation.ts',
   'member-event-service.ts', 'official-notification-service.ts', 'miniapp-notification-service.ts', 'docs-service.ts', 'creation-context-service.ts', 'offline-context-service.ts',

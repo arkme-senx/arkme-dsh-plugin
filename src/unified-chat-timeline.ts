@@ -5,6 +5,13 @@ export type ArkmeTimelineSource = typeof CHAT_TIMELINE_SOURCES[number]
 export type ArkmeTimelineMode = 'initial' | 'older' | 'newer' | 'around' | 'refresh'
 export interface ArkmeUnifiedTimelineQuery {
   cacheOnly?: boolean
+  /**
+   * Online foreground SWR preview only: allows `team_delegation` `cacheOnly` reads to
+   * return confirmed local SQLite windows immediately after local session/denial checks
+   * while Host enforces single-flight async delegation revalidation and revokes/clears
+   * immediately on failure. Always marks returned cache as `stale: true`.
+   */
+  optimisticDelegationPreview?: boolean
   /** Read a committed window containing this opaque event/row identity; cacheOnly only. */
   anchorId?: string
   /** Host completes all refresh pages before committing. Bounded by 2000 events / 4 MiB. */

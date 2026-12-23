@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/non-blocking-record-reedit.md
 import type { ArkmeRecordReeditSubmissionView } from '../record-reedit-contract.js'
 
 export type RecordReeditPresentationView = ArkmeRecordReeditSubmissionView & {
@@ -10,6 +11,8 @@ interface BackgroundEdit {
   sourceKey: string
   view: RecordReeditPresentationView
   phase: 'preparing' | 'accepted' | 'failed' | 'uncertain'
+  acceptedEpoch?: number
+  missingHostReads?: number
 }
 
 export class RecordReeditAcceptanceUnknown extends Error {}
@@ -19,6 +22,7 @@ export class RecordReeditBackgroundQueue {
   private entries = new Map<string, BackgroundEdit>()
   private listeners = new Set<() => void>()
   private revision = 0
+  private epoch = 0
   private readonly storageKey = 'arkme.record-reedit.pending.v1'
   constructor(private readonly storage?: Pick<Storage, 'getItem' | 'setItem'>) {
     try {
@@ -37,6 +41,7 @@ export class RecordReeditBackgroundQueue {
   }
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
   getRevision = () => this.revision
+  currentEpoch = () => this.epoch
   private key(accountKey: string, itemUid: string) { return JSON.stringify([accountKey, itemUid]) }
   private publish() { this.revision++; for (const listener of this.listeners) listener() }
   private persist() {
@@ -46,6 +51,9 @@ export class RecordReeditBackgroundQueue {
     const entry = this.entries.get(this.key(accountKey, itemUid))
     return entry?.phase === 'failed' ? entry.view : undefined
   }
+  latest(accountKey: string, itemUid: string) {
+    return this.entries.get(this.key(accountKey, itemUid))?.view
+  }
   views(accountKey: string | undefined, sourceKey: string) {
     return [...this.entries.values()].filter(entry => entry.accountKey === accountKey && entry.sourceKey === sourceKey).map(entry => entry.view)
   }
@@ -54,19 +62,27 @@ export class RecordReeditBackgroundQueue {
     return view && ['pending', 'committing', 'uncertain'].includes(view.state)
   }
   start(input: { accountKey: string; sourceKey: string; view: RecordReeditPresentationView;
-    run(): Promise<ArkmeRecordReeditSubmissionView>; failed(error: unknown): void }) {
+    run(isCurrent: () => boolean): Promise<ArkmeRecordReeditSubmissionView>; accepted?(view: RecordReeditPresentationView): void; failed(error: unknown): void }) {
     const key = this.key(input.accountKey, input.view.itemUid)
-    if (this.pending(input.accountKey, input.view.itemUid)) return false
     const entry: BackgroundEdit = { accountKey: input.accountKey, sourceKey: input.sourceKey, view: input.view, phase: 'preparing' }
+    const isCurrent = () => this.entries.get(key) === entry
     this.entries.set(key, entry)
     this.publish()
-    void Promise.resolve().then(() => { this.persist(); return input.run() }).then(view => {
-      if (this.entries.get(key) !== entry) return
+    void Promise.resolve().then(() => {
+      if (!isCurrent()) return undefined
+      this.persist()
+      return input.run(isCurrent)
+    }).then(view => {
+      if (view === undefined || !isCurrent()) return
       entry.view = { ...view, ...(entry.view.projectionBaseVersion === undefined ? {} : { projectionBaseVersion: entry.view.projectionBaseVersion }) }
-      entry.phase = 'accepted'; this.publish()
+      entry.phase = 'accepted'
+      entry.acceptedEpoch = ++this.epoch
+      entry.missingHostReads = 0
+      this.publish()
       try { this.persist() } catch { /* Host already owns a durable receipt. */ }
+      try { input.accepted?.(entry.view) } catch { /* Host already owns a durable receipt; never downgrade accepted to failed. */ }
     }).catch(error => {
-      if (this.entries.get(key) !== entry) return
+      if (!isCurrent()) return
       const unknown = error instanceof RecordReeditAcceptanceUnknown
       entry.view = { ...entry.view, state: unknown ? 'uncertain' : 'failed', error: error instanceof Error ? error.message : '保存失败，请恢复编辑后重试' }
       entry.phase = unknown ? 'uncertain' : 'failed'; this.publish()
@@ -75,14 +91,23 @@ export class RecordReeditBackgroundQueue {
     })
     return true
   }
-  observe(accountKey: string | undefined, sourceKey: string, receipts: readonly ArkmeRecordReeditSubmissionView[], reconciled = false) {
+  observe(accountKey: string | undefined, sourceKey: string, receipts: readonly ArkmeRecordReeditSubmissionView[], reconciled = false, hostReadEpoch?: number, settledItemUids?: ReadonlySet<string>) {
     let changed = false
     for (const [key, entry] of this.entries) {
       if (entry.accountKey !== accountKey || entry.sourceKey !== sourceKey) continue
       const matching = receipts.some(receipt => entry.phase === 'accepted' ? receipt.submissionId === entry.view.submissionId
         : entry.phase === 'uncertain' && receipt.itemUid === entry.view.itemUid && receipt.baseVersion === entry.view.baseVersion
           && receipt.textContent === entry.view.textContent && receipt.title === entry.view.title)
-      if (matching) {
+      let settledOnHost = false
+      if (entry.phase === 'accepted' && !matching) {
+        if (settledItemUids?.has(entry.view.itemUid)) {
+          settledOnHost = true
+        } else if (hostReadEpoch !== undefined && entry.acceptedEpoch !== undefined && hostReadEpoch >= entry.acceptedEpoch) {
+          entry.missingHostReads = (entry.missingHostReads ?? 0) + 1
+          settledOnHost = entry.missingHostReads >= 2
+        }
+      }
+      if (matching || settledOnHost) {
         this.entries.delete(key); changed = true
       } else if (reconciled && entry.phase === 'uncertain' && !receipts.some(receipt => receipt.itemUid === entry.view.itemUid)) {
         entry.phase = 'failed'

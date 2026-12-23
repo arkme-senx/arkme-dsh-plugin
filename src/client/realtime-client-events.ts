@@ -52,6 +52,7 @@ import { arkmeChatSourceIdentityKey } from './source-identity.js'
 import { arkmeUi } from './ui-controller.js'
 import { connectArkmeRealtime } from './realtime-connection.js'
 import { publishLoginDeviceChange } from './login-device-events.js'
+import { publishProfileChange } from './profile-change-store.js'
 
 export function arkmeSelectedBotAffectedByChatDelta(
   selectedBot: ArkmeBotSummary | undefined,
@@ -351,6 +352,10 @@ export function useArkmeRealtimeClientEvents(
         if(teamReconcile||update.type==='team-invalidated'&&!update.change&&!update.receiptOnly)invalidateTeamWorkspace(authenticatedAccountScope)
         if (update.type === 'team-invalidated' || teamReconcile) invalidateTeamMessages(authenticatedAccountScope, update.type === 'team-invalidated' && update.receiptOnly === true,update.type==='team-invalidated'?update.change:undefined)
         if (update.type === 'team-invalidated') return
+        if (update.type === 'self-profile-updated') {
+          if (update.accountScope === authenticatedAccountScope) publishProfileChange(update.snapshot)
+          return
+        }
         if (update.type === 'directory-update') {
           void arkmeChatDirectory.receiveHostPage(update.page).catch(() => undefined)
           if (update.page.projection?.avatarRefs !== undefined && update.page.projection.avatarRefs.length > 0) {

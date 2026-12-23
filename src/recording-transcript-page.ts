@@ -81,9 +81,18 @@ export async function restoreRecordingTranscriptPrefix(previous: ArkmeRecordingT
   if (previous.dateStamp !== first.dateStamp || previous.transcriptSource !== first.transcriptSource) invalid()
   let restored = force ? first : refreshRecordingTranscriptPage(previous, first)
   if (!force && restored.viewRef === previous.viewRef && restored.presentationRef === previous.presentationRef) return restored
-  const boundary = previous.items.at(-1)?.startAtMillis
+  const boundaryItem = previous.items.at(-1)
+  const boundary = boundaryItem?.startAtMillis
+  const sameSnapshot = restored.viewRef !== '' && restored.viewRef === previous.viewRef
   const cursors = new Set<string>()
-  while (boundary !== undefined && restored.nextCursor !== '' && (restored.items.at(-1)?.startAtMillis ?? -Infinity) <= boundary) {
+  const reachedBoundary = () => {
+    if (boundaryItem === undefined) return true
+    const tail = restored.items.at(-1)
+    if (tail === undefined) return false
+    if (tail.startAtMillis > boundaryItem.startAtMillis) return true
+    return sameSnapshot && restored.items.some(item => item.itemId === boundaryItem.itemId && item.textEndOffset >= boundaryItem.textEndOffset)
+  }
+  while (boundary !== undefined && restored.nextCursor !== '' && !reachedBoundary()) {
     signal.throwIfAborted()
     if (cursors.has(restored.nextCursor)) invalid('录音分页未前进')
     cursors.add(restored.nextCursor)

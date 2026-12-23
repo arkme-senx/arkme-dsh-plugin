@@ -2943,11 +2943,27 @@ export class ArkmeSdk {
       botMentions?: readonly ArkmeBotMentionInput[]
       botRefs?: readonly string[]
       expectedUserId?: number
+      textFormat?: 'plain' | 'markdown'
       signal?: AbortSignal
     } = {},
   ): Promise<ArkmeSourceSendResult> {
     if (sourceRef.trim() === '' || textContent.trim() === '') {
       throw new TypeError('Arkme source reference and text must not be empty')
+    }
+    if (options.textFormat !== undefined && options.textFormat !== 'plain' && options.textFormat !== 'markdown') {
+      throw new TypeError('Invalid Arkme textFormat')
+    }
+    if (options.textFormat === 'markdown') {
+      const scoped = AbortSignal.any([this.requestLifetime.signal, ...(options.signal ? [options.signal] : [])])
+      scoped.throwIfAborted()
+      if ((await this.capabilities(scoped)).features.markdownTextSendV1 !== true) {
+        throw new ArkmeClientError({
+          code: 'CAPABILITY_UNSUPPORTED',
+          message: '当前 Provider 不支持 Markdown 文本发送，请升级或开启 Markdown 能力',
+          retryable: false,
+        })
+      }
+      scoped.throwIfAborted()
     }
     return await this.call<ArkmeSourceSendResult>('source.send-text', {
       sourceRef,
@@ -2961,6 +2977,7 @@ export class ArkmeSdk {
       ...(options.humanMentions === undefined ? {} : { humanMentions: options.humanMentions }),
       ...(options.botMentions === undefined ? {} : { botMentions: options.botMentions }),
       ...(options.botRefs === undefined ? {} : { botRefs: options.botRefs }),
+      ...(options.textFormat === undefined ? {} : { textFormat: options.textFormat }),
       ...expectedUserIdParam(options.expectedUserId),
     }, options.signal)
   }
@@ -3918,11 +3935,27 @@ export class ArkmeSdk {
 
   async createText(
     textContent: string,
-    options: { recordUid?: string; signal?: AbortSignal } = {},
+    options: { recordUid?: string; textFormat?: 'plain' | 'markdown'; signal?: AbortSignal } = {},
   ): Promise<ArkmeCreateTextResult> {
+    if (options.textFormat !== undefined && options.textFormat !== 'plain' && options.textFormat !== 'markdown') {
+      throw new TypeError('Invalid Arkme textFormat')
+    }
+    if (options.textFormat === 'markdown') {
+      const scoped = AbortSignal.any([this.requestLifetime.signal, ...(options.signal ? [options.signal] : [])])
+      scoped.throwIfAborted()
+      if ((await this.capabilities(scoped)).features.markdownTextSendV1 !== true) {
+        throw new ArkmeClientError({
+          code: 'CAPABILITY_UNSUPPORTED',
+          message: '当前 Provider 不支持 Markdown 快记写入，请升级或开启 Markdown 能力',
+          retryable: false,
+        })
+      }
+      scoped.throwIfAborted()
+    }
     return await this.call<ArkmeCreateTextResult>('records.create', {
       recordUid: options.recordUid ?? crypto.randomUUID(),
       textContent,
+      ...(options.textFormat === undefined ? {} : { textFormat: options.textFormat }),
     }, options.signal)
   }
 
@@ -4062,6 +4095,14 @@ export class ArkmeSdk {
     const trace = transport?.historyTrace
     const route = trace ? `${this.route}?historyTrace=${encodeURIComponent(trace.id)}` : this.route
     transport?.transportLifecycle?.onQueueEnter?.()
+    const unifiedCursor = params?.cursor && typeof params.cursor === 'object'
+      ? (params.cursor as { unified?: { cacheOnly?: unknown } }).unified
+      : undefined
+    const isForegroundLocalCacheRead = transport?.readPriority !== 'background'
+      && transport?.priority !== 'low'
+      && params?.background !== true
+      && (((operation as string) === 'team.app.timeline' && params?.cacheOnly === true)
+        || (operation === 'source.timeline' && unifiedCursor?.cacheOnly === true))
     return await runArkmeBrowserRequest(operation, signal, async requestSignal => {
       if (!requestSignal?.aborted) transport?.transportLifecycle?.onTransportStart?.()
       const response = await this.fetchImpl(route, {
@@ -4084,7 +4125,7 @@ export class ArkmeSdk {
       }
       if (!body.ok) throw new ArkmeClientError(body.error)
       return body.value
-    })
+    }, isForegroundLocalCacheRead ? { localFast: true } : undefined)
   }
 }
 
