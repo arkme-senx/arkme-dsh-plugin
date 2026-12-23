@@ -189,7 +189,7 @@ describe('Desktop Phase 1 safe-escape and unified Arko UI', () => {
     expect(arkoMarkup).toMatch(/data-arkme-builtin-entry="arko"[^>]*aria-selected="true"/)
   })
 
-  it('keeps home mode controls near the composer and exposes conversation switching only inside a conversation', () => {
+  it('keeps home mode controls inside the single-line composer and exposes conversation switching only inside a conversation', () => {
     arkmeUi.showArkoHome()
     arkmeUi.setArkoSwitcherPinned(true)
     const homeMarkup = renderToStaticMarkup(<ArkmeArkoSurface homeMode visitRevision={1} />)
@@ -199,25 +199,29 @@ describe('Desktop Phase 1 safe-escape and unified Arko UI', () => {
     expect(homeMarkup).not.toContain('data-arkme-arko-destination=')
     expect(homeMarkup).toContain('data-arkme-arko-home-deck="true"')
     expect(homeMarkup).toContain('本机 dsh')
-    // Home has execution tabs near its composer and no conversation picker.
-    expect(homeMarkup).toContain('data-arkme-arko-mode-tab="cloud"')
-    expect(homeMarkup).toContain('data-arkme-arko-mode-tab="local"')
+    // Home retires top-level [云端 | 本机] tabs in favor of 4-state execution & 3-state thinking pills inside the single-line composer.
+    expect(homeMarkup).toContain('data-arkme-home-inline-composer="true"')
+    expect(homeMarkup).toContain('data-arkme-arko-execution-pill="auto"')
+    expect(homeMarkup).toContain('data-arkme-arko-thinking-pill="auto"')
+    expect(homeMarkup).not.toContain('data-arkme-arko-mode-tab=')
+    expect(homeMarkup).not.toContain('data-arkme-arko-home-mode-tabs')
+    expect(homeMarkup).not.toContain('data-arkme-home-arko-modal=')
     expect(homeMarkup).not.toContain('data-arkme-arko-session-dropdown')
-    expect(homeMarkup).toContain('data-arkme-arko-home-mode-tabs')
     expect(homeMarkup).not.toContain('data-arkme-owned="arko-unified-switcher"')
 
-    // Conversation mode retains the top tabs and conversation picker, without a second execution picker.
+    // Full conversation mode also retires top-level [云端 | 本机] tabs, exposing session dropdown + composer pills.
     arkmeUi.showArko()
     const chatMarkup = renderToStaticMarkup(<ArkmeArkoSurface homeMode={false} visitRevision={1} />)
-    expect(chatMarkup).toContain('data-arkme-arko-mode-tab="cloud"')
-    expect(chatMarkup).toContain('data-arkme-arko-mode-tab="local"')
+    expect(chatMarkup).not.toContain('data-arkme-arko-mode-tab=')
+    expect(chatMarkup).toContain('data-arkme-arko-execution-pill="auto"')
+    expect(chatMarkup).toContain('data-arkme-arko-thinking-pill="auto"')
     expect(chatMarkup).toContain('data-arkme-arko-session-dropdown="true"')
     expect(chatMarkup).not.toContain('data-arkme-return-arko-home="true"')
     expect(chatMarkup).not.toContain('data-arkme-arko-destination=')
     arkmeUi.setArkoSwitcherPinned(false)
   })
 
-  it('renders the unified local header with the native sidebar control in the top row', () => {
+  it('renders the unified local header with return-home action and native sidebar control in the top row without mode tabs', () => {
     const onReturnHome = vi.fn()
     const markup = renderToStaticMarkup(<ArkmeHarnessHeaderBar
       accountScope="prod:10001"
@@ -227,11 +231,10 @@ describe('Desktop Phase 1 safe-escape and unified Arko UI', () => {
       onNewDshSession={vi.fn()}
     />)
     expect(markup).toContain('data-arkme-owned="arko-harness-header"')
-    expect(markup).not.toContain('data-arkme-return-arko-home="true"')
+    expect(markup).toContain('data-arkme-harness-return-home="true"')
+    expect(markup).toContain('回到首页')
     expect(markup).toContain('data-arkme-native-sidebar-toggle-seat')
-    expect(markup).toContain('data-arkme-arko-mode-tab="cloud"')
-    expect(markup).toContain('data-arkme-arko-mode-tab="local"')
-    expect(markup).toContain('Arko')
-    expect(markup).toContain('本机')
+    expect(markup).not.toContain('data-arkme-arko-mode-tab=')
+    expect(markup).toContain('本机工作台')
   })
 })
