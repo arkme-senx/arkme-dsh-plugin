@@ -1,7 +1,8 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { ToolArgsError, validateJsonSchemaValue, type ToolExecutionResult } from '@deepseek-ai/dsh-tools'
-import { ArkmeConversationalConfirmation } from '../shared/conversational-confirmation.js'
+import { ToolArgsError, validateJsonSchemaValue, type ToolDefinition, type ToolExecutionResult } from '@deepseek-ai/dsh-tools'
+import type { ToolCallId as CallId } from '@deepseek-ai/dsh-llm'
+import { ArkmeConversationalConfirmation, type ArkmeConversationalConfirmationRequired } from '../shared/conversational-confirmation.js'
 
 const WITHDRAW = 'mcp__arkme__withdraw_group_messages'
 const REMOVE = 'mcp__arkme__remove_group_members'
@@ -13,27 +14,64 @@ export interface GroupGovernancePresentation {
   withGroupMemberInvalidation<T>(groups: string[], execute: () => Promise<T>): Promise<T>
 }
 
+export function isGroupGovernanceWriteTool(name: string): boolean {
+  return writes.has(name)
+}
+
+/**
+ * Single authoritative conversational confirmation + account binding + group-member cache invalidation
+ * wrapper shared by legacy direct MCP dispatch (`tools/execute`) and compact deferred `arkme_tool_invoke`.
+ */
+export async function executeGroupGovernanceConfirmed<T>(input: {
+  name: string
+  definition: ToolDefinition
+  arguments: unknown
+  agent: Agent | undefined
+  callId: CallId
+  rootCallId: CallId
+  conversation: ArkmeConversationalConfirmation
+  presentation?: GroupGovernancePresentation | undefined
+  execute: () => Promise<T>
+}): Promise<ArkmeConversationalConfirmationRequired | T> {
+  const violations = validateJsonSchemaValue(input.definition.parameters, input.arguments, '')
+  if (violations.length > 0) throw new ToolArgsError(violations)
+  if (input.agent === undefined) throw new Error('群治理操作必须在一个真实 DSH Agent 会话中确认')
+  const account = await input.presentation?.currentAccount()
+  if (input.presentation !== undefined && account === undefined) throw new Error('群治理操作需要当前登录账号')
+  return await input.conversation.prepareOrExecute({
+    agent: input.agent,
+    callId: input.callId,
+    rootCallId: input.rootCallId,
+    operationKey: input.name,
+    arguments: { account, input: input.arguments },
+    question: groupGovernanceQuestion(input.name, input.arguments),
+    execute: () => input.name === REMOVE && input.presentation !== undefined
+      ? input.presentation.withGroupMemberInvalidation(
+          [...new Set((input.arguments as { items: { chat_session_uid: string }[] }).items.map(item => item.chat_session_uid))],
+          input.execute,
+        )
+      : input.execute(),
+  })
+}
+
 /** Keep the existing conversational safeguard around official MCP dispatch, without copying tools. */
 export function registerGroupGovernanceConfirmation(ctx: Context, conversation: ArkmeConversationalConfirmation, presentation?: GroupGovernancePresentation): void {
   ctx.on('tools/execute', async (execution, next): Promise<ToolExecutionResult> => {
     if (!writes.has(execution.name)) return await next()
     const definition = ctx.tools.get(execution.name)
     if (definition === undefined) return await next()
-    const violations = validateJsonSchemaValue(definition.parameters, execution.arguments, '')
-    if (violations.length > 0) throw new ToolArgsError(violations)
-    if (execution.agent === undefined) throw new Error('群治理操作必须在一个真实 DSH Agent 会话中确认')
-    const account = await presentation?.currentAccount()
-    if (presentation !== undefined && account === undefined) throw new Error('群治理操作需要当前登录账号')
-    const result = await conversation.prepareOrExecute({
-      agent: execution.agent as Agent,
-      callId: execution.callId, rootCallId: execution.rootCallId,
-      operationKey: execution.name, arguments: { account, input: execution.arguments },
-      question: groupGovernanceQuestion(execution.name, execution.arguments),
-      execute: () => execution.name === REMOVE && presentation !== undefined
-        ? presentation.withGroupMemberInvalidation([...new Set((execution.arguments as { items: { chat_session_uid: string }[] }).items.map(item => item.chat_session_uid))], next)
-        : next(),
+    const result = await executeGroupGovernanceConfirmed({
+      name: execution.name,
+      definition,
+      arguments: execution.arguments,
+      agent: execution.agent as Agent | undefined,
+      callId: execution.callId,
+      rootCallId: execution.rootCallId,
+      conversation,
+      presentation,
+      execute: next,
     })
-    if ('isError' in result) return result
+    if (result !== null && typeof result === 'object' && 'isError' in result) return result as ToolExecutionResult
     const text = JSON.stringify(result)
     // This is a local non-execution, not an owner result. MCP success values
     // must keep the server's output schema; never forge a successful empty batch.

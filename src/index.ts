@@ -115,8 +115,8 @@ import {
 } from './miniapps/desktop-runtime.js'
 import { createArkmeDocsSsoCompleteHandler } from './docs-sso-routes.js'
 import { ensureDshProcessPathHydrated } from './login-shell-path.js'
-import { registerArkmeTools } from './tools/index.js'
-import type { ArkmeToolProfile } from './tools/index.js'
+import { ArkmeToolSurface, registerArkmeTools } from './tools/index.js'
+import type { ArkmeToolProfile, ArkmeToolSurfaceMode } from './tools/index.js'
 import type { ArkmeEnvironment } from './types.js'
 import { createDshGatewayApi, type DshGatewayLike } from './dsh-remote/gateway-api.js'
 import { DshApiProxyAdapter, type DshPublicApiProxyLike } from './dsh-remote/api-proxy-adapter.js'
@@ -163,6 +163,7 @@ export interface Config {
   requestTimeoutMs: number
   maxTextLength: number
   toolProfile: ArkmeToolProfile
+  toolSurfaceMode: ArkmeToolSurfaceMode
   relatedRecordingsEnabled: boolean
   geetestCaptchaId: string
   /** Public browser AK; enable JavaScript API and restrict allowed web origins in Baidu. */
@@ -230,6 +231,7 @@ export const Config: Schema<Config> = Schema.object({
   requestTimeoutMs: Schema.number().min(1000).max(120000).default(30000),
   maxTextLength: Schema.number().min(1).max(100000).default(20000),
   toolProfile: Schema.union(['business', 'atomic', 'hybrid', 'disabled']).default('business'),
+  toolSurfaceMode: Schema.union(['compact', 'legacy']).default('legacy'),
   relatedRecordingsEnabled: Schema.boolean().default(true),
   baiduMapBrowserAk: Schema.string().default(''),
   geetestCaptchaId: Schema.string().default('ec81315ab8b0f18a7bfa13602d01e307'),
@@ -381,6 +383,17 @@ export function apply(ctx: Context, config: Config): void {
     }),
   )
   service.attachExportDirectoryPicker(signal => pickDshHostDirectory(ctx, signal))
+  const toolSurface = new ArkmeToolSurface({
+    ctx,
+    mode: config.toolSurfaceMode ?? 'legacy',
+    profile: config.toolProfile,
+  })
+  const isolatedMcpToolSink = toolSurface.mode === 'compact'
+    ? toolSurface.createIsolatedMcpToolSink()
+    : undefined
+  if (isolatedMcpToolSink !== undefined) {
+    ctx.effect(() => () => isolatedMcpToolSink.dispose(), 'dsh-arkme: isolated OpenAPI MCP tool sink')
+  }
   const openApiMcpCredentialNamespace = `${config.keychainServicePrefix}.${config.environment}.openapi-mcp`
   const openApiMcpController = new ManagedOpenApiMcpController({
     mountMcp: config.openApiMcpEnabled,
@@ -389,10 +402,11 @@ export function apply(ctx: Context, config: Config): void {
     controlPlane: new HttpManagedOpenApiControlPlane(config.openApiBaseUrl, fetch, config.requestTimeoutMs),
     manifestSource: new HttpOpenApiMcpManifestSource(config.openApiBaseUrl, fetch, config.requestTimeoutMs),
     credentialStore: new SecureManagedOpenApiCredentialStore(createArkmeSecureValueStore(openApiMcpCredentialNamespace)),
-    runtime: new CordisOpenApiMcpRuntime(ctx, config.openApiBaseUrl, config.requestTimeoutMs),
+    runtime: new CordisOpenApiMcpRuntime(ctx, config.openApiBaseUrl, config.requestTimeoutMs, isolatedMcpToolSink),
     reconcileLock: new FileOpenApiMcpReconcileLock(managedOpenApiMcpReconcileLockPath(openApiMcpCredentialNamespace)),
     logger: ctx.logger,
   })
+  toolSurface.attachOpenApiMcpController(openApiMcpController)
   const teamService = new TeamService(
     new HttpOpenApiCapabilityGateway(config.openApiBaseUrl, openApiMcpController, fetch),
     service,
@@ -581,8 +595,12 @@ export function apply(ctx: Context, config: Config): void {
   registerArkmeTools(ctx, service, config.toolProfile, {
     currentAccount: async () => (await sessionStore.read())?.userId,
     withGroupMemberInvalidation: (groups, execute) => service.withGroupMemberInvalidation(groups, execute),
-  })
-  registerModelHubTools(ctx, service, config.toolProfile)
+  }, toolSurface)
+  registerModelHubTools(
+    toolSurface.createRegistrationContext(ctx, { domain: 'model_hub' }),
+    service,
+    config.toolProfile,
+  )
   registerModelHubCapabilitiesContext(ctx as never, {
     currentUserId: currentAccountUserId,
     readCapabilities: signal => service.modelHubArkoCapabilities(undefined, signal),
@@ -619,7 +637,7 @@ export function apply(ctx: Context, config: Config): void {
     activityLedger: service.activityLedger,
   })
   registerArkmeMiniAppTools(
-    ctx,
+    toolSurface.createRegistrationContext(ctx, { domain: 'miniapps', deferPromptDomain: 'miniapps' }),
     async <T>(path: string, body: Record<string, unknown>, signal?: AbortSignal) => await service.extensionPost<T>(path, body, signal),
     config.toolProfile,
     fetch,
@@ -627,8 +645,10 @@ export function apply(ctx: Context, config: Config): void {
     (req, signal) => service.extractCreationContext(req, signal),
     service,
   )
-  if (config.openApiMcpEnabled) registerOpenApiMcpLifecycleTools(ctx, openApiMcpController)
-  registerExternalAiGrantTool(ctx, service)
+  const openApiStatusCtx = toolSurface.createRegistrationContext(ctx, { domain: 'openapi_mcp' })
+  if (config.openApiMcpEnabled) registerOpenApiMcpLifecycleTools(openApiStatusCtx, openApiMcpController)
+  registerExternalAiGrantTool(openApiStatusCtx, service)
+  toolSurface.mountMetaTools()
   ctx.inject(['dynamicCordisRunner', 'agents'], dynamicCtx => {
     const runner = (dynamicCtx as Context & { dynamicCordisRunner: DynamicCordisRunnerLike }).dynamicCordisRunner
     const agents = (dynamicCtx as Context & { agents: ArkmeAgentRegistryLike }).agents
@@ -676,7 +696,13 @@ export function apply(ctx: Context, config: Config): void {
       agents,
     )
     extensionInstallTasks = tasks
-    registerArkmeExtensionTools(dynamicCtx, manager, inventory, service, config.toolProfile)
+    registerArkmeExtensionTools(
+      toolSurface.createRegistrationContext(dynamicCtx, { domain: 'extensions', deferPromptDomain: 'extensions' }),
+      manager,
+      inventory,
+      service,
+      config.toolProfile,
+    )
     dynamicCtx.on('tools/result', (exec, result) => {
       if (exec.name !== 'cordis_define' || result.isError || exec.agent === undefined
         || result.value === null || typeof result.value !== 'object' || Array.isArray(result.value)) return
@@ -909,8 +935,9 @@ export function apply(ctx: Context, config: Config): void {
     }, 'arkme: DSH cloud images')
 
     if (config.toolProfile !== 'disabled') {
-      apiCtx.effect(() => apiCtx.tools.register(currentDesktopSessionTool(host)), 'arkme: current DSH session read tool')
-      for (const tool of accountSessionTools(directory)) apiCtx.effect(() => apiCtx.tools.register(tool), `arkme: ${tool.name}`)
+      const remoteToolsCtx = toolSurface.createRegistrationContext(apiCtx, { domain: 'dsh_remote' })
+      apiCtx.effect(() => remoteToolsCtx.tools.register(currentDesktopSessionTool(host)), 'arkme: current DSH session read tool')
+      for (const tool of accountSessionTools(directory)) apiCtx.effect(() => remoteToolsCtx.tools.register(tool), `arkme: ${tool.name}`)
     }
     apiCtx.effect(async () => {
       let lifecycleTail: Promise<void> = Promise.resolve()
