@@ -21,17 +21,21 @@ import type { SourceService } from './source-service.js'
 import { ArkmePluginError, ArkmeUpstreamResponseError, objectValue, stringValue, type ServiceRuntime } from './service.js'
 
 import { isBackendRouteUnavailable } from './service-error.js'
-type WireProtocol = 2 | 3
+type WireProtocol = 2 | 3 | 4
 const route = (version: WireProtocol) => `/api/v1/chat/timeline/unified/v${version}`
 function invalid(): ArkmePluginError { return new ArkmePluginError('chat-timeline-contract-invalid', '时间线响应不完整，请重试', true, 502) }
 
-export function parseUnifiedTimelineResponse(raw: unknown, sessionUid: string, protocol: WireProtocol = 3) {
+export function parseUnifiedTimelineResponse(raw: unknown, sessionUid: string, protocol: WireProtocol = 4) {
   const data = objectValue(raw)
   if (data.protocol_version !== protocol || data.chat_session_uid !== sessionUid || !Array.isArray(data.timeline_items)
     || data.timeline_items.length > 100 || !Array.isArray(data.sources) || typeof data.complete !== 'boolean'
     || typeof data.has_more !== 'boolean' || typeof data.older_has_more !== 'boolean' || typeof data.newer_has_more !== 'boolean'
     || typeof data.window_token !== 'string' || !data.window_token) throw invalid()
-  const expectedSources = CHAT_TIMELINE_SOURCES.filter(source => protocol === 3 || source !== 'team_membership')
+  const expectedSources = CHAT_TIMELINE_SOURCES.filter(source => {
+    if (source === 'team_membership') return protocol >= 3
+    if (source === 'dingtalk_import') return protocol >= 4
+    return true
+  })
   const sources: ArkmeTimelineSourceStatus[] = data.sources.map(rawSource => {
     const source = objectValue(rawSource)
     if (!expectedSources.includes(source.source as never) || !['ready', 'not_applicable', 'gap'].includes(String(source.status))
@@ -379,7 +383,7 @@ export class UnifiedChatTimelineService {
     const accessState = () => this.knownSources.get(sourceKey) ?? state
     const revision = state.revision
     const refreshRevision = state.refreshRevision
-    const requestKey = createHmac('sha256', key).update('projection:7\0').update(JSON.stringify({ ...query, cacheOnly: undefined, optimisticDelegationPreview: undefined, anchorId: undefined })).digest('hex')
+    const requestKey = createHmac('sha256', key).update('projection:8\0').update(JSON.stringify({ ...query, cacheOnly: undefined, optimisticDelegationPreview: undefined, anchorId: undefined })).digest('hex')
     const invalidating = this.invalidating
     if (invalidating) await new Promise<void>((resolve, reject) => {
       const abort = () => { signal.removeEventListener('abort', abort); reject(signal.reason) }
@@ -489,7 +493,7 @@ export class UnifiedChatTimelineService {
         try { parsed = JSON.parse(value) } catch { return token }
         if (!Array.isArray(parsed) || parsed[0] !== 'wire'
           || (parsed.length !== 3 && parsed.length !== 4)
-          || ![2, 3].includes(parsed[1])
+          || ![2, 3, 4].includes(parsed[1])
           || typeof parsed[2] !== 'string' || !parsed[2]) {
           return token
         }
@@ -653,7 +657,7 @@ export class UnifiedChatTimelineService {
       try { parsed = JSON.parse(value) } catch { /* Opaque published v2 token. */ }
       if (Array.isArray(parsed) && parsed[0] === 'wire') {
         if ((parsed.length !== 3 && parsed.length !== 4)
-          || ![2, 3].includes(parsed[1])
+          || ![2, 3, 4].includes(parsed[1])
           || typeof parsed[2] !== 'string' || !parsed[2]
           || (parsed.length === 4 && (typeof parsed[3] !== 'string' || !parsed[3] || parsed[3].length > 64))) {
           throw invalid()
@@ -690,7 +694,7 @@ export class UnifiedChatTimelineService {
       || pageGenerations.size === 1 && !pageGenerations.has(windowGeneration)) {
       throw new ArkmePluginError('chat-timeline-window-invalid', '当前时间线窗口需要重新加载', false, 409)
     }
-    let protocol: WireProtocol = cursor?.protocol ?? windows?.[0]?.protocol ?? 3
+    let protocol: WireProtocol = cursor?.protocol ?? windows?.[0]?.protocol ?? (source.groupDelegation ? 3 : 4)
     const body = { chat_session_uid: source.ownerRef, mode, limit: pageQuery.limit ?? 40,
       ...(cursor ? { cursor: cursor.token } : {}),
       ...(windows ? { window_tokens: windows.map(w => w.token) } : {}),
@@ -699,9 +703,9 @@ export class UnifiedChatTimelineService {
       ...(mode === 'around' && pageQuery.messageRef ? await this.offlineContexts?.messageAnchor(pageQuery.messageRef, source.ownerRef) : {}),
       ...(mode === 'around' && !pageQuery.systemRef && !pageQuery.contextRef && !pageQuery.messageRef ? { record_uid: pageQuery.itemUid, record_owner_user_id: recordOwnerId(pageQuery.recordOwnerUserId) } : {}) }
     const post = () => measureConversationReadPhase('upstream', () => this.runtime.authenticatedChatPost(route(protocol),
-      protocol === 3 && !source.groupDelegation ? { ...body, recall_policy_cards: true } : body, session, networkSignal, {
+      protocol >= 3 && !source.groupDelegation ? { ...body, recall_policy_cards: true } : body, session, networkSignal, {
       ...(source.groupDelegation ? { chatAccessRef: source.groupDelegation.accessRef } : {}),
-      ...(protocol === 3 ? {
+      ...(protocol >= 3 ? {
         extraHeaders: {
           'X-Jotmo-Team-Membership-Version': '2',
           ...(source.groupDelegation ? {} : { 'X-Jotmo-Self-Public-Records': '1' }),
@@ -716,8 +720,18 @@ export class UnifiedChatTimelineService {
       try { raw = await post() }
       catch (error) {
         if (source.groupDelegation || protocols.size || !['initial', 'around'].includes(mode) || !isBackendRouteUnavailable(error)) throw error
-        protocol = 2
-        raw = await post()
+        if (protocol === 4) {
+          protocol = 3
+          try { raw = await post() }
+          catch (err3) {
+            if (!isBackendRouteUnavailable(err3)) throw err3
+            protocol = 2
+            raw = await post()
+          }
+        } else {
+          protocol = 2
+          raw = await post()
+        }
       }
     } catch (error) {
       const upstreamReason = error instanceof ArkmeUpstreamResponseError
@@ -851,6 +865,10 @@ export class UnifiedChatTimelineService {
         if (recallCodec) projected.push({ ...order, kind: 'notice', text: '',
           recallPolicy: recallPolicyEvent(payload, recallScope, session.userId, recallCodec) })
       } else if (order.contentStatus === 'unavailable') {
+        if (event.source === 'dingtalk_import') {
+          projected.push({ ...order, kind: 'external', title: '来自钉钉历史', text: '历史内容暂不可用' })
+          continue
+        }
         const relation = objectValue(payload.relation)
         const uid = stringValue(relation.record_uid)
         const status = objectValue(payload.record).status
@@ -939,6 +957,23 @@ export class UnifiedChatTimelineService {
           authorName,
           ...(isOwn ? { isOwn: true } : {}),
           ...(memberRef ? { memberRef } : {}),
+        })
+      } else if (event.source === 'dingtalk_import') {
+        const bindingId = stringValue(payload.binding_id).trim()
+        const mid = stringValue(payload.mid).trim()
+        const senderName = stringValue(payload.sender).trim()
+        const rawSide = stringValue(payload.sender_side).trim()
+        const senderSide = rawSide === 'self' || rawSide === 'peer' ? rawSide : 'neutral'
+        const attachmentCount = typeof payload.attachment_count === 'number' && Number.isSafeInteger(payload.attachment_count) && payload.attachment_count > 0 ? payload.attachment_count : 0
+        const dingtalkChatName = stringValue(payload.dingtalk_chat_name).trim()
+        const text = (stringValue(payload.text) || (attachmentCount > 0 ? `[${stringValue(payload.typ) || '附件'} · ${attachmentCount} 个附件]` : `[${stringValue(payload.typ) || '消息'}]`))
+          .slice(0, 20000)
+        projected.push({
+          ...order,
+          kind: 'external',
+          title: senderName ? `来自钉钉历史 · ${senderName}` : '来自钉钉历史',
+          text,
+          ...(bindingId && mid ? { dingtalk: { bindingId, mid, senderName, senderSide, attachmentCount, dingtalkChatName } } : {}),
         })
       } else {
         projected.push({ ...order, kind: 'external', title: event.source === 'world_public' ? '公开快记' : '微信导入',

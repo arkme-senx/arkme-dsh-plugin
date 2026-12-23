@@ -33,6 +33,7 @@ import type {
 import { RecordDirectoryExportService } from './services/record-directory-export-service.js'
 import type {TeamRepresentationSelection} from './team-group-contract.js'
 import { TeamWorldService } from './services/team-world-service.js'
+import { TeamMemoryService } from './services/team-memory-service.js'
 import type { ArkmeRecordingTranscriptPageOptions } from './types.js'
 import { RealtimeDictationService } from './services/realtime-dictation-service.js'
 import type { RealtimeDictationRequest } from './realtime-dictation-contract.js'
@@ -231,6 +232,7 @@ import { TranscriptViewService } from './services/transcript-view-service.js'
 import { CallHistoryService } from './services/call-history-service.js'
 import { DingTalkArchiveService } from './services/dingtalk-archive-service.js'
 import type {
+  ArkmeDingTalkArchiveBatch,
   ArkmeDingTalkArchiveChat,
   ArkmeDingTalkArchiveChatsParams,
   ArkmeDingTalkArchiveContextParams,
@@ -737,6 +739,7 @@ export class ArkmeService {
   private readonly teamNotifications: TeamMessageNotificationService
   private readonly teamDelivery: TeamSendQueue
   private readonly teamWorldOwner: TeamWorldService
+  private readonly teamMemoryOwner: TeamMemoryService
   private readonly teamApp: TeamAppService
   private readonly teamForward:TeamMessageForwardService
   async externalChats(operation: import('./team-external-chat-contract.js').ExternalChatOperation, params: Record<string,unknown>, signal?: AbortSignal): Promise<unknown> {
@@ -851,7 +854,7 @@ export class ArkmeService {
     return await this.teamApp.readCachedBootstrapAvatars(session, signal, maxBytes)
   }
   async resolveMiniAppTeamGrantRefs(teamRefs: readonly string[], signal?: AbortSignal) { return await this.teamApp.resolveMiniAppTeamRefs(teamRefs, signal) }
-  async resolveMiniAppDeepLinkTeamHint(hint: { teamId?: number; teamJotmoId?: string }, signal?: AbortSignal) { return await this.teamApp.resolveMiniAppDeepLinkTeamHint(hint, signal) }
+  async resolveMiniAppDeepLinkTeamHint(hint: { teamId?: number; teamJotmoId?: string; expectedEnvironment?: 'prod' | 'test' }, signal?: AbortSignal) { return await this.teamApp.resolveMiniAppDeepLinkTeamHint(hint, signal) }
   async resolveMiniAppTeamGrantRefGroups(groups: readonly (readonly string[])[], signal?: AbortSignal) { return await this.teamApp.resolveMiniAppTeamRefGroups(groups, signal) }
   async projectMiniAppGrantedTeamRefs(input: { grantsByScope: ReadonlyMap<string, readonly number[]>; candidateTeamRefs?: readonly string[] }, signal?: AbortSignal) { return await this.teamApp.projectMiniAppGrantedTeamRefs(input, signal) }
   async worldSuggestions(input: import('./world-suggestions-contract.js').WorldSuggestionsRequest, signal?: AbortSignal) { return this.worldSuggestionsOwner.execute(input, signal) }
@@ -862,6 +865,7 @@ export class ArkmeService {
   }
   async worldPublications(input: import('./world-publication-contract.js').WorldPublicationRequest, signal?: AbortSignal) { return new WorldPublicationService(this.runtime, this.record, this.chat, this.world, this.teamWorldOwner, (origin, account, requestSignal) => this.worldSuggestionsOwner.resolve(account, origin, requestSignal)).execute(input, signal) }
   async teamWorld(input: import('./team-world-contract.js').TeamWorldRequest, signal?: AbortSignal) { return this.teamWorldOwner.execute(input, signal) }
+  async teamMemory(input: import('./team-memory-contract.js').TeamMemoryRequest, signal?: AbortSignal) { return this.teamMemoryOwner.execute(input, signal) }
   async executeTeamApp(operation: TeamAppOperation, params: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
     if (operation === 'team.app.world.view') {
       signal?.throwIfAborted()
@@ -1168,6 +1172,9 @@ export class ArkmeService {
         if (source.version !== version) throw new ArkmePluginError('world-source-changed', '原内容已变化，请重新打开发布窗口', false, 409)
         return { kind: 'record', record_uid: source.itemUid, version: source.version }
       },
+    })
+    this.teamMemoryOwner = new TeamMemoryService(this.runtime, {
+      teamID: (ref, actor) => this.teamApp.worldTeamID(ref, actor),
     })
     this.arkoTimeline = new ArkoTimelineService(this.runtime, this.source)
     this.arko = new ArkoService(this.runtime, this.profile, this.messageActions, {
@@ -1861,6 +1868,16 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
   }
 
   async loginDevices(request: LoginDeviceRequest, signal?: AbortSignal) { return this.loginDeviceService.execute(request, signal) }
+  async systemAccountTransport(
+    request: import('./services/login-devices-service.js').SystemAccountTransportRequest,
+    signal?: AbortSignal,
+  ) {
+    return await this.loginDeviceService.systemAccountTransport(
+      request,
+      (userId) => this.deviceLock.currentSessionId(userId),
+      signal,
+    )
+  }
 
   async deviceLockStatus() { return await this.deviceLock.refresh() }
   async lockDevice() { return await this.deviceLock.lock() }
@@ -2186,6 +2203,34 @@ recordingAnalysisV1: true,
   async dingTalkArchiveMessages(params: ArkmeDingTalkArchiveMessagesParams = {}, signal?: AbortSignal): Promise<ArkmeDingTalkArchivePage<ArkmeDingTalkArchiveMessage>> { return await this.dingTalkArchive.messages(params, signal) }
   async dingTalkArchiveContext(params: ArkmeDingTalkArchiveContextParams, signal?: AbortSignal): Promise<ArkmeDingTalkArchiveMessage[]> { return await this.dingTalkArchive.context(params, signal) }
   async dingTalkArchiveDownloadChunk(sha256: string, offset: number, signal?: AbortSignal): Promise<ArkmeDingTalkArchiveDownloadChunkResult> { return await this.dingTalkArchive.downloadChunk(sha256, offset, signal) }
+  async dingTalkBoundStatus(bindingIds: string[], signal?: AbortSignal) { return await this.dingTalkArchive.boundStatus(bindingIds, signal) }
+  async dingTalkBoundListBySession(sourceRef: string, signal?: AbortSignal) {
+    const session = await this.runtime.requireSession()
+    const source = await this.source.openSourceRef(sourceRef, session.userId)
+    if (source.kind !== 'private_chat') return []
+    return await this.dingTalkArchive.boundListBySession(source.ownerRef, signal)
+  }
+  async dingTalkBoundListBySpeaker(speakerRef: string, signal?: AbortSignal) {
+    const session = await this.runtime.requireSession()
+    const speakerId = await this.recording.resolveSpeakerIdForViewer(speakerRef, session.userId)
+    return await this.dingTalkArchive.boundListBySpeaker(speakerId, signal)
+  }
+  async dingTalkBoundMessages(params: { bindingId: string; q?: string; from?: number; to?: number; cursor?: string; limit?: number }, signal?: AbortSignal) {
+    return await this.dingTalkArchive.boundMessages(params, signal)
+  }
+  async dingTalkBoundPeerAction(bindingId: string, action: import('./types.js').ArkmeDingTalkPeerAction, signal?: AbortSignal) {
+    return await this.dingTalkArchive.boundPeerAction(bindingId, action, signal)
+  }
+  async dingTalkBoundUpgrade(bindingId: string, counterpartUserId: number, signal?: AbortSignal) {
+    return await this.dingTalkArchive.boundUpgrade(bindingId, counterpartUserId, signal)
+  }
+  async dingTalkBoundUnbind(bindingId: string, signal?: AbortSignal) {
+    return await this.dingTalkArchive.boundUnbind(bindingId, signal)
+  }
+  async dingTalkArchiveHistory(params: { cursor?: string } = {}, signal?: AbortSignal): Promise<ArkmeDingTalkArchivePage<ArkmeDingTalkArchiveBatch>> { return await this.dingTalkArchive.history(params, signal) }
+  async dingTalkArchiveRollbackPreview(batchId: string, signal?: AbortSignal): Promise<Record<string, unknown>> { return await this.dingTalkArchive.rollbackPreview(batchId, signal) }
+  async dingTalkArchiveRollbackExecute(batchId: string, token: string, signal?: AbortSignal): Promise<Record<string, unknown>> { return await this.dingTalkArchive.rollbackExecute(batchId, token, signal) }
+  async chatImportDataPost<T>(pathName: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<T> { return await this.dingTalkArchive.postImportEndpoint<T>(pathName, body, signal) }
   dispose(): void {
     this.selfFeedReads?.clear()
     this.selfFeedReadSeqs?.clear()
@@ -5220,6 +5265,14 @@ recordingAnalysisV1: true,
     signal?: AbortSignal,
   ): Promise<import('./wechat-import-contract.js').ArkmeWechatQueryResult> {
     return await this.wechat.queryUi(input, signal)
+  }
+
+  async wechatImportBatches(signal?: AbortSignal): Promise<Record<string, unknown>> {
+    return await this.wechat.listImportBatches(signal)
+  }
+
+  async wechatDeleteImportBatch(batchId: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    return await this.wechat.deleteImportBatch(batchId, signal)
   }
 
   /** Resolve and download one Provider-authorized Arkme image without exposing OSS credentials or signed URLs. */

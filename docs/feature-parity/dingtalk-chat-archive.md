@@ -1,27 +1,28 @@
-> 最新编辑时间：2026-12-22 19:42 (UTC-08:00)
+> 最新编辑时间：2026-12-23 03:06 (UTC-08:00)
 
-# 桌面端钉钉聊天私人归档侧边栏进度与原生对话阅读器 v3
+# 桌面端钉钉聊天私人归档、私聊/说话人绑定通知与小程序桥接 v4
 
 ## 1. DO NOTs 与隐私红线
-- 仅本人可见，严禁将钉钉聊天记录混入即时通讯会话列表、未读计数、通知中心、团队空间、联系人自动合并或 AI 记忆管道。
+- 仅本人可见的私有归档绝不混入未确认的即时通讯会话列表、未读计数、通知中心、团队空间、联系人自动合并或 AI 记忆管道；只有导入方显式确认绑定后的「已确认批次交集」才允许向对应即我私聊的对端只读开放。
+- 私聊受控通知卡（`dingtalk_chat_bound` / `dingtalk_chat_bind_rejected`）与会话列表摘要（`message-preview.ts`）严格脱敏为 `[钉钉历史聊天记录]` / `[钉钉记录关联已取消]`，严禁透出原始 `text_content`、文件名或检索词。
+- 桌面端浏览器层继续遵守不透明引用边界：`dingtalk.bound.list-by-session` 仅收 `sourceRef`（由 `ArkmeService` 解封 `chat_session_uid`），`dingtalk.bound.list-by-speaker` 仅收 `speakerRef`（由 `RecordingService.resolveSpeakerIdForViewer` 解封 `speaker_id`）。
+- 手动说话人详情页（`ManualSpeakerDetail`）中挂载的 `ArkmeSpeakerDingTalkBoundSection` 明确标示「仅自己可见」，并在 `upgradeReady` 时仅通过显式二次确认弹窗触发 `dingtalk.bound.upgrade`，严禁静默升级通知。
+- MiniApp 桥接注册高敏权限 `dingtalk_archive:bind` 与 `dingtalk_archive:bound_read`（`range == "all"`），按方法名强制校验允许的 `action` 白名单（`boundMutate` 仅放行 `peer-action`）。
 - 未开放（`archive_disabled`）或无归档且无活动导入批次（`empty`）时，侧边栏**完全不渲染**任何入口，非试点账号会话期负缓存零持续轮询。
 - 侧边栏入口、二级会话目录与主工作区阅读器统一标注 `data-sensitive="true"` 与 `data-sentry-block="true"`，确保被 `arko-long-screenshot.ts` 与上下文采集自动排除。
 - 账号切换（`accountKey` 变更）立即重置内存缓存、清空预览原图缓存、重挂载阅读器并中止所有在途请求；消息正文仅纯文本渲染，禁止 HTML 注入或自动展开外链。
 - 钉钉图片预览必须经 Host `MediaService` 签发绑定 `viewerUserId` 的不透明 `arkme-media-v1.*` 引用，执行 512 KiB 分块拉取、全量 SHA-256 校验、魔数嗅探（严格白名单 JPEG/PNG/GIF/WebP/BMP，严禁 SVG/HTML/XML）与 `X-Content-Type-Options: nosniff`，且强制 `≤2` 并发与引用计数取消；失败自动降级回原件下载卡。
 
-## 2. 交互与原生对话体验（v3 改版）
-- **侧边栏统一入口卡片（对齐正常对话行与「微信导入」卡片）**：置于对话目录侧边栏（`ArkmeNavigation`）统一对话行样式（32px 圆形图标、单行标题、副标题与右侧时间/置顶标识，支持右键置顶/取消置顶）。导入中行内展示进度角标与 2px 细进度条（12s 前台轮询、后台暂停）；完成后收拢为「已归档 N 批 · 点击查看」。
-- **左侧二级会话目录（互斥钻取，取消右侧嵌套列表）**：点击「钉钉归档」卡片后，左侧边栏直接切入 `ArkmeDingTalkArchiveDirectory` 二级目录（顶栏：返回 + `钉钉归档` + 刷新，与主列表/微信导入/搜索互斥），单聊与群聊按 `lastAt` 降序混合呈现，支持「找对话 / 搜全部消息」切换与分页去重；点击单条会话时左侧二级目录保持不变，仅右侧主工作区切换为该会话。
-- **右栏原生聊天气泡窗口 + 图片直接预览**：
-  - 时间顺序严格为**旧消息在上 → 新消息在下**（首次打开锚定到底部最新消息，顶部「加载更早消息」保持锚点不跳动）。
-  - 左右不对称聊天气泡（`self_sender_by_scope` + 单聊 2 人兜底推断 `inferDirectSelfSenderKey`），右上角按需展开「查找记录」，底部固定只读栏「🔒 钉钉私人归档 · 仅本人可见 · 只读查看」。
-  - **图片附件直接预览与原生大图查看**：`available && size <= 25 MiB` 的安全图片附件直接行内渲染缩略图（受限 `≤2` 并发、内存 LRU + 共享取消），点击与正常对话一致直接调用 `openSessionAttachmentPreview` 打开原生图片查看器（支持同对话多图左右切换）；非图片或加载失败自动保留/降级为「下载原件」（512 KiB 分块 + SHA-256 校验，超 128 MiB 引导至 Web 流式保存）。
+## 2. 交互与原生对话体验（v4 新增私聊/说话人绑定闭环）
+- **私聊受控通知卡与顶栏常驻入口**：`ArkmeRichContent` 渲染 `ArkmeDingTalkBindNoticeCard`（自动回拉 `dingtalk.bound.status` 刷新实时态，对端提供隐藏/恢复显示/不是我立即撤销），1v1 私聊顶栏（`ArkmeSidebar`）挂载 `ArkmeChatDingTalkHeaderEntry` 紧凑「钉钉历史」入口，点击打开独立 `ArkmeDingTalkBoundReaderModal`（按服务端 `senderSide` 翻转气泡、支持搜索、分页与空页游标续查）。
+- **手动说话人详情页入口**：`ManualSpeakerDetail` 挂载 `ArkmeSpeakerDingTalkBoundSection`，仅展示当前账号已绑定的钉钉记录并支持 `upgradeReady` 二次确认升级同步到私聊。
+- **侧边栏私有归档（继承 v3）**：统一入口卡片、左侧二级会话目录、右栏原生气泡窗口与图片直接预览保持不变。
 
 ## 3. 核心源码锚点
-- 契约与服务：`src/dingtalk-archive-contract.ts`、`src/services/dingtalk-archive-service.ts`、`src/services/media-service.ts`、`src/arkme-service.ts`、`src/host-api.ts`、`src/local-directory-preferences.ts`
-- 状态与 UI：`src/client/dingtalk-archive-store.ts`、`src/client/ArkmeDingTalkArchiveSidebarEntry.tsx`、`src/client/ArkmeDingTalkArchiveDirectory.tsx`、`src/client/ArkmeDingTalkArchiveSurface.tsx`、`src/client/ui-controller.ts`、`src/client/ArkmePersistentShell.tsx`、`src/client/ArkmeVirtualWorkspace.tsx`
+- 契约与服务：`src/types.ts`、`src/message-preview.ts`、`src/services/dingtalk-archive-service.ts`、`src/services/chat-service.ts`、`src/services/recording-service.ts`、`src/arkme-service.ts`、`src/host-api.ts`
+- 小程序桥接：`src/miniapps/{types,validator,self-heal,template,sdk-runtime,audit,desktop-runtime}.ts`
+- 状态与 UI：`src/client/ArkmeDingTalkBoundViews.tsx`、`src/client/ArkmeRichContent.tsx`、`src/client/ArkmeSidebar.tsx`、`src/client/redesign/contacts/ManualSpeakerDetail.tsx`
 
 ## 4. 验收项
-- [x] `tests/service-architecture.test.ts`、`tests/dingtalk-archive.test.ts`、`tests/dingtalk-archive-client.test.tsx`、`tests/arkme-persistent-sidebar.test.tsx` 全绿，`tsc` 与完整 bundle 构建无报错。
-- [x] 侧边栏入口卡片与正常对话行样式一致，点击后左侧切入二级会话列表而非右侧嵌套列表，选中对话在右侧原生气泡区呈现。
-- [x] 图片附件行内预览并点击直接打开原生图片查看器；非图片保留下载原件，切号立即清零并中止在途下载。
+- [ ] `tests/dingtalk-bound.test.ts` 与 `tests/service-architecture.test.ts`（`arkme-gh preflight`）全绿。
+- [ ] `codex-review-loop` 跨模型评审收敛。

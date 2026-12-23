@@ -1286,6 +1286,63 @@ export class WechatService {
     }
   }
 
+  async listImportBatches(signal?: AbortSignal): Promise<Record<string, unknown>> {
+    const session = await this.runtime.requireSession()
+    const raw = await this.runtime.authenticatedDataPost<Record<string, unknown>>(
+      '/api/v1/import/history',
+      { user_id: session.userId, page: 1, page_size: 50 },
+      session,
+      signal,
+    )
+    const list = Array.isArray(raw.items) ? raw.items : Array.isArray(raw.list) ? raw.list : []
+    return { items: list }
+  }
+
+  async deleteImportBatch(batchId: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    const session = await this.runtime.requireSession()
+    const id = batchId.trim()
+    if (id === '' || id.length > 128) {
+      throw new ArkmePluginError('wechat-import-invalid-param', '批次标识无效', false, 400)
+    }
+    const extractToken = (raw: Record<string, unknown>): string => {
+      const direct = stringValue(raw.confirm_token).trim()
+      if (direct !== '') return direct
+      const result = objectValue(raw.result)
+      return stringValue(result.confirm_token).trim()
+    }
+    const preview = await this.runtime.authenticatedDataPost<Record<string, unknown>>(
+      '/api/v1/import/history/delete/preview',
+      { batch_id: id },
+      session,
+      signal,
+    )
+    let confirmToken = extractToken(preview)
+    for (let attempt = 0; confirmToken === '' && attempt < 15; attempt += 1) {
+      signal?.throwIfAborted()
+      await new Promise(resolve => setTimeout(resolve, 500))
+      const status = await this.runtime.authenticatedDataPost<Record<string, unknown>>(
+        '/api/v1/import/history/delete/preview/status',
+        { batch_id: id },
+        session,
+        signal,
+      )
+      confirmToken = extractToken(status)
+      const taskStatus = stringValue(status.task_status).toLowerCase()
+      if (confirmToken === '' && (taskStatus === 'failed' || taskStatus === 'canceled')) {
+        throw new ArkmePluginError('wechat-import-delete-preview-failed', '删除预检失败，请稍后重试', true, 502)
+      }
+    }
+    if (confirmToken === '') {
+      throw new ArkmePluginError('wechat-import-delete-preview-timeout', '删除预检超时，请稍后重试', true, 504)
+    }
+    return await this.runtime.authenticatedDataPost<Record<string, unknown>>(
+      '/api/v1/import/history/delete/execute',
+      { batch_id: id, confirm_token: confirmToken, extra_confirm: true },
+      session,
+      signal,
+    )
+  }
+
   private wechatMessage(raw: unknown): ArkmeWechatMessage {
     const item = objectValue(raw)
     const msgType = numberValue(item.msg_type)

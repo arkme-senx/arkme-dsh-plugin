@@ -134,6 +134,30 @@ describe('Host-side MiniApp deep-link team verification & open boundary', () => 
       httpStatus: 409,
     })
     expect(calls).toBe(1)
+
+    // Cross-environment expectedEnvironment mismatch -> 400 fail-closed
+    await expect(
+      fixture.teamApp.resolveMiniAppDeepLinkTeamHint({ teamId: 2, expectedEnvironment: 'prod' }),
+    ).rejects.toMatchObject({
+      code: 'miniapp-deeplink-env-mismatch',
+      httpStatus: 400,
+    })
+
+    // Transient list-mine miss recovers on single retry (freshly joined team)
+    let fetchCount = 0
+    const retryFixture = createTeamAppFixture(() => {
+      fetchCount += 1
+      return fetchCount === 1
+        ? [{ team_id: 1, name: '旧团队', jotmo_id: 'old_team', role: 3 }]
+        : [
+            { team_id: 1, name: '旧团队', jotmo_id: 'old_team', role: 3 },
+            { team_id: 2, name: '新加入团队', jotmo_id: 'arkme_cn', role: 1 },
+          ]
+    }, 11)
+    await expect(
+      retryFixture.teamApp.resolveMiniAppDeepLinkTeamHint({ teamId: 2, expectedEnvironment: 'test' }),
+    ).resolves.toEqual({ teamId: 2, teamJotmoId: 'arkme_cn' })
+    expect(fetchCount).toBe(2)
   })
 
   it('injects host-verified team_id into sandbox openCloud only, strips renderer team_id/team_jotmo_id smuggling, and fails closed 403 on unauthorized team', async () => {
@@ -255,6 +279,18 @@ describe('Host-side MiniApp deep-link team verification & open boundary', () => 
       expect(deniedRes.status).toBe(403)
       expect(deniedRes.json.ok).toBe(false)
       expect(deniedRes.json.error?.code).toBe('miniapp-deeplink-team-forbidden')
+      expect(openCloudCalls).toHaveLength(1)
+
+      // 3. Cross-environment expectedEnvironment mismatch on Host -> HTTP 400 without calling openCloud.
+      const envMismatchRes = await postApi('miniapps.desktop.open', {
+        extensionId: 'mp-f1e222aeeeed4138ad0c95f732c518c7',
+        launchSource: 'team_ai_deeplink',
+        launchTeamHint: { teamId: 2, expectedEnvironment: 'prod' },
+        launchParams: { ticket_uid: 'tk_env_mismatch' },
+      })
+      expect(envMismatchRes.status).toBe(400)
+      expect(envMismatchRes.json.ok).toBe(false)
+      expect(envMismatchRes.json.error?.code).toBe('miniapp-deeplink-env-mismatch')
       expect(openCloudCalls).toHaveLength(1)
     } finally {
       server.close()

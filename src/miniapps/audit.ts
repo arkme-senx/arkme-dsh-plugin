@@ -433,29 +433,39 @@ function runExtendedStaticAudit(params: {
     })
   }
 
+  const isStrictIsolated = manifest?.privacy_tier === 'strict_isolated'
   const hasSemanticActivity = manifest?.activity_spec?.mode === 'semantic' && declaredScopes.has('activity:write')
-  capabilityHints.push({
-    capabilityId: 'activity_semantic_v1',
-    title: '应用内活动足迹（activity_semantic_v1）',
-    status: hasSemanticActivity ? 'supported' : 'unadapted',
-    reason: hasSemanticActivity
-      ? '已声明可选 activity:write 与 semantic activity_spec 语义上报'
-      : '尚未接入应用内操作语义上报，Arko 仅能看到打开/关闭与停留时长，无法复盘具体打卡/对局/学习成果',
-    ...(hasSemanticActivity ? {} : {
-      upgradePrompt: `请为「${manifest?.name ?? '该小程序'}」接入 activity_semantic_v1：在 manifest.json 添加可选权限 activity:write (required: false, default_range: "all") 与 activity_spec (mode: "semantic")，并在关键用户动作处上报不含敏感信息的语义事件与数值指标。`,
-    }),
-  })
-  const isInteractiveApp = declaredScopes.has('storage:private') || declaredScopes.has('storage:team') || declaredScopes.has('room:session') || declaredScopes.has('conversation:state') || /<button\b|<canvas\b/i.test(combinedHtml)
-  if (!hasSemanticActivity && manifest?.activity_spec?.mode !== 'lifecycle_only' && isInteractiveApp) {
-    issues.push({
-      severity: 'info',
-      domain: 'activity',
-      code: 'upgrade_activity_semantic_v1',
-      source: 'static',
-      path: 'manifest.json',
-      message: '尚未接入 activity_semantic_v1 行为账本（可选能力），接入后可让本人与私密 Arko 复盘具体使用轨迹与成果',
-      suggestion: '在 manifest.json 增加可选权限 activity:write (required: false) 与 activity_spec，并在关键操作调用 mp.activity.begin/emit/end',
+  if (isStrictIsolated) {
+    capabilityHints.push({
+      capabilityId: 'strict_isolated_v1',
+      title: '严格隐私隔离模式（strict_isolated_v1）',
+      status: 'supported',
+      reason: '已声明 privacy_tier="strict_isolated"，自动屏蔽活动足迹、AI 代理与最近使用记录',
     })
+  } else {
+    capabilityHints.push({
+      capabilityId: 'activity_semantic_v1',
+      title: '应用内活动足迹（activity_semantic_v1）',
+      status: hasSemanticActivity ? 'supported' : 'unadapted',
+      reason: hasSemanticActivity
+        ? '已声明可选 activity:write 与 semantic activity_spec 语义上报'
+        : '尚未接入应用内操作语义上报，Arko 仅能看到打开/关闭与停留时长，无法复盘具体打卡/对局/学习成果',
+      ...(hasSemanticActivity ? {} : {
+        upgradePrompt: `请为「${manifest?.name ?? '该小程序'}」接入 activity_semantic_v1：在 manifest.json 添加可选权限 activity:write (required: false, default_range: "all") 与 activity_spec (mode: "semantic")，并在关键用户动作处上报不含敏感信息的语义事件与数值指标。`,
+      }),
+    })
+    const isInteractiveApp = declaredScopes.has('storage:private') || declaredScopes.has('storage:team') || declaredScopes.has('room:session') || declaredScopes.has('conversation:state') || /<button\b|<canvas\b/i.test(combinedHtml)
+    if (!hasSemanticActivity && manifest?.activity_spec?.mode !== 'lifecycle_only' && isInteractiveApp) {
+      issues.push({
+        severity: 'info',
+        domain: 'activity',
+        code: 'upgrade_activity_semantic_v1',
+        source: 'static',
+        path: 'manifest.json',
+        message: '尚未接入 activity_semantic_v1 行为账本（可选能力），接入后可让本人与私密 Arko 复盘具体使用轨迹与成果',
+        suggestion: '在 manifest.json 增加可选权限 activity:write (required: false) 与 activity_spec，并在关键操作调用 mp.activity.begin/emit/end',
+      })
+    }
   }
 
   // 4. Domain: conversation (Conversation-Mounted Collaborative Spaces)
@@ -1408,6 +1418,12 @@ export function buildAuditMockBridgeScript(params: {
       },
       semantic: {
         search: function () { return okCall('mp.data.semantic.search', { items: [] }); }
+      },
+      dingtalkArchive: {
+        bindQuery: function () { var d = requireScope('mp.data.dingtalkArchive.bindQuery', 'dingtalk_archive:bind'); return d || okCall('mp.data.dingtalkArchive.bindQuery', { items: [], jotmo_candidates: [], warnings: [] }); },
+        bindMutate: function () { var d = requireScope('mp.data.dingtalkArchive.bindMutate', 'dingtalk_archive:bind'); return d || okCall('mp.data.dingtalkArchive.bindMutate', { ok: true }); },
+        boundQuery: function () { var d = requireScope('mp.data.dingtalkArchive.boundQuery', 'dingtalk_archive:bound_read'); return d || okCall('mp.data.dingtalkArchive.boundQuery', { items: [] }); },
+        boundMutate: function () { var d = requireScope('mp.data.dingtalkArchive.boundMutate', 'dingtalk_archive:bound_read'); return d || okCall('mp.data.dingtalkArchive.boundMutate', { ok: true }); }
       },
       teamAgent: {
         query: function (p) {

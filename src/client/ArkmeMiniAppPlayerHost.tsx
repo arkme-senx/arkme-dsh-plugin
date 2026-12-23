@@ -6,6 +6,7 @@ import { ArkmeCloseButton } from './ArkmeCloseButton.js'
 import { ArkmeMiniAppPlayerModal } from './ArkmeMiniAppPlayerModal.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { arkmeAuthStore } from './auth-store.js'
+import { resolveDingTalkImportMiniAppExtensionId } from './chat-import-miniapp-config.js'
 import { tr, useArkmeLocale } from './locale.js'
 import { miniAppWindowBridge, openMiniAppInWindowOrFallback } from './miniapp-window.js'
 import { arkmeUi } from './ui-controller.js'
@@ -164,7 +165,9 @@ export function ArkmeMiniAppPlayerHost() {
   }, [authScope])
 
   useEffect(() => {
+    const unregisterHost = arkmeUi.registerMiniAppHost()
     return () => {
+      unregisterHost()
       abortRef.current?.abort()
       abortRef.current = null
     }
@@ -188,10 +191,11 @@ export function ArkmeMiniAppPlayerHost() {
     setLoading(true)
     setOpenError(undefined)
 
-    const { revision, extensionId, launchParams, launchTeamRef, launchTeamHint, launchSource, accountKey, shareUrl, fallbackWebUrl, fallbackLabel, teamLabel, teamScene, teamAccentColor } = launchRequest
+    const { revision, extensionId, systemSlug, launchParams, launchTeamRef, launchTeamHint, launchSource, accountKey, shareUrl, fallbackWebUrl, fallbackLabel, teamLabel, teamScene, teamAccentColor } = launchRequest
     const resolvedLaunchAccountKey = accountKey ?? authScope
     void openMiniAppInWindowOrFallback({
-      extensionId,
+      ...(extensionId === undefined ? {} : { extensionId }),
+      ...(systemSlug === undefined ? {} : { systemSlug }),
       ...(launchSource === undefined ? {} : { launchSource }),
       ...(launchTeamRef === undefined ? {} : { launchTeamRef }),
       ...(launchTeamHint === undefined ? {} : { launchTeamHint }),
@@ -207,13 +211,21 @@ export function ArkmeMiniAppPlayerHost() {
       abortRef.current = null
       setLoading(false)
       // Best-effort recent touch only after opening succeeds so failed/aborted opens don't pollute recents.
-      if (resolvedLaunchAccountKey) {
+      // Never emit recent.touch for strict_isolated MiniApps (e.g. DingTalk archive).
+      const openedSession = 'session' in result ? result.session : undefined
+      const resolvedExtensionId = openedSession?.extensionId ?? extensionId ?? ''
+      const isStrictIsolatedOpen =
+        openedSession?.privacyTier === 'strict_isolated' ||
+        (resolvedLaunchAccountKey !== undefined &&
+          resolvedExtensionId !== '' &&
+          resolveDingTalkImportMiniAppExtensionId(resolvedLaunchAccountKey) === resolvedExtensionId)
+      if (resolvedLaunchAccountKey && resolvedExtensionId !== '' && !isStrictIsolatedOpen) {
         const lastPage = typeof launchParams?.page === 'string' ? launchParams.page.trim() : ''
         const directTeamId = launchTeamHint?.teamId
         const teamJotmoId = launchTeamHint?.teamJotmoId?.trim() ?? ''
         void callArkme('miniapps.recent.touch', {
           expectedAccountKey: resolvedLaunchAccountKey,
-          extensionId,
+          extensionId: resolvedExtensionId,
           ...(launchSource ? { source: launchSource } : { source: 'desktop' }),
           ...(launchTeamRef ? { launchTeamRef } : {}),
           ...(directTeamId && directTeamId > 0 ? { lastTeamId: directTeamId } : {}),

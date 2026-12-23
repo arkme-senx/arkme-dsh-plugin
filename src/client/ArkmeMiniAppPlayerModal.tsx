@@ -4,24 +4,31 @@
 // PARITY_SPEC: docs/feature-parity/miniapp-notifications.md (跨端对齐必读：桌面端小程序可选通知授权、按需弹窗与规则设置面板)
 // PARITY_SPEC: docs/feature-parity/miniapp-capability-compat.md (跨端对齐必读：未适配 activity:write 只读态与平台能力支持清单)
 // PARITY_SPEC: docs/feature-parity/miniapp-auto-audit.md (跨端对齐必读：桌面端播放器实时体验体检面板、视口/深浅色切换与一键让 Arko 修复)
+// PARITY_SPEC: docs/feature-parity/device-security-system-miniapp.md (跨端对齐必读：system:account.devices 官方专属权限说明、实时事件转发与表面刷新)
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
 import { ArkmeFloatingArkoCompanion, trackDesktopMiniAppOverlayMount } from './ArkmeFloatingArkoCompanion.js'
 import { ArkmeMiniAppWindowHeader } from './ArkmeMiniAppWindowHeader.js'
+import { ArkmeTimelineDetailDrawer } from './ArkmeNoteDetails.js'
+import { withArkmeReadDeadline } from './read-deadline.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { callArkme } from './api.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { arkmeArkoComposerDraftKey, arkmeComposerDraftStore } from './composer-draft-store.js'
 import { formatArkmeDateTime } from './display-time-zone.js'
 import { arkmeIntlLocale, tr } from './locale.js'
+import {
+  publishLoginDeviceSurfaceRefresh,
+  subscribeLoginDeviceChanges,
+} from './login-device-events.js'
 import { miniAppNotifications } from './miniapp-notification-store.js'
 import { arkmeUi } from './ui-controller.js'
 import type {
   ArkmeMiniAppNotificationRule,
   ArkmeMiniAppNotificationRulesResult,
 } from '../miniapp-notification-contract.js'
-import type { ArkmeTeam } from '../types.js'
+import type { ArkmeSourceItem, ArkmeTeam, ArkmeTimelineItem } from '../types.js'
 import {
   computeMiniAppAuditScore,
   sanitizeLiveDomAuditSnapshot,
@@ -306,7 +313,12 @@ function createMiniAppVisitId(sessionId: string): string {
   return `${sessionId.slice(0, 48)}:${rand}`
 }
 
-const SCOPE_LABELS: Record<string, { title: string; highRisk?: boolean; disclosure?: string }> = {
+const SCOPE_LABELS: Record<string, { title: string; highRisk?: boolean; officialExclusive?: boolean; disclosure?: string }> = {
+  'system:account.devices': {
+    title: '账号登录设备、远程控电脑与授权审计',
+    officialExclusive: true,
+    disclosure: '仅对即我官方团队签名小程序开放：查看全平台登录设备与 30 天隐形授权调用记录，并经宿主弹窗二次确认后执行远程控电脑、下线设备或撤销外部授权。',
+  },
   'storage:private': { title: '小程序私有存储' },
   'storage:team': {
     title: '读写团队共享集合数据',
@@ -326,6 +338,13 @@ const SCOPE_LABELS: Record<string, { title: string; highRisk?: boolean; disclosu
     title: '管理事件识别渠道、模型与校准（高敏）',
     highRisk: true,
     disclosure: '允许此小程序修改事件识别数据渠道、切换或启停事件分析模型以及触发历史校准（操作可能消耗 AI 额度）。',
+  },
+  'entity:read': { title: '读取已识别实体、详情与相关快记' },
+  'entity:write': { title: '编辑实体分类别名热词及删除拉黑实体' },
+  'entity:manage': {
+    title: '整理历史实体、执行智能归并与撤销（高敏感）',
+    highRisk: true,
+    disclosure: '允许此小程序启动历史实体 AI 深度体检、执行可撤销批量整理、撤销整理批次以及执行不可撤销的重复实体归并（高危操作前均需二次确认）。',
   },
   'team_agent:read': { title: '读取团队 AI 作战看板数据' },
   'team_agent:write': { title: '处置团队安全告警、修改团队昵称与设备启停' },
@@ -401,7 +420,10 @@ function isAllOnlyGrantScope(scope: string): boolean {
     scope === 'activity:write' ||
     scope === 'event:read' ||
     scope === 'event:write' ||
-    scope === 'event:manage'
+    scope === 'event:manage' ||
+    scope === 'entity:read' ||
+    scope === 'entity:write' ||
+    scope === 'entity:manage'
   )
 }
 
@@ -815,6 +837,40 @@ export function ArkmeMiniAppPlayerModal({
   const pendingConfirmRef = useRef<PendingConfirmState | undefined>(undefined)
   const [confirmBusy, setConfirmBusy] = useState(false)
   const [pendingTaskMount, setPendingTaskMount] = useState<{ shareCode: string; nonce: number; fallbackUrl?: string } | undefined>(undefined)
+  const [evidenceDetail, setEvidenceDetail] = useState<{ recordUid: string; value?: ArkmeTimelineItem; error?: string } | undefined>(undefined)
+  const [evidenceShowOriginal, setEvidenceShowOriginal] = useState(false)
+  const evidenceAbortRef = useRef<AbortController | undefined>(undefined)
+  const openEvidenceRecord = useCallback(async (recordUid: string) => {
+    evidenceAbortRef.current?.abort()
+    const controller = new AbortController()
+    evidenceAbortRef.current = controller
+    setEvidenceDetail({ recordUid })
+    setEvidenceShowOriginal(false)
+    try {
+      const value = await withArkmeReadDeadline(
+        (signal) => callArkme<ArkmeTimelineItem>('record.app.detail', { recordUid }, signal),
+        controller.signal,
+      )
+      if (!controller.signal.aborted) {
+        setEvidenceDetail({ recordUid, value })
+      }
+    } catch (reason) {
+      if (!controller.signal.aborted) {
+        setEvidenceDetail({
+          recordUid,
+          error: reason instanceof Error ? reason.message : tr('读取快记详情失败，请重试'),
+        })
+      }
+    }
+  }, [])
+  const closeEvidenceDetail = useCallback(() => {
+    evidenceAbortRef.current?.abort()
+    setEvidenceDetail(undefined)
+    setEvidenceShowOriginal(false)
+  }, [])
+  useEffect(() => () => {
+    evidenceAbortRef.current?.abort()
+  }, [])
   const floatingArkoEligibleRef = useRef<boolean>(false)
   const taskMountNonceRef = useRef<number>(0)
   const pendingTaskMountReplyRef = useRef<Map<number, { reply: Record<string, unknown>; envelopeId: string; method: string; callSessionId: string; startedAt: number }>>(new Map())
@@ -875,6 +931,7 @@ export function ArkmeMiniAppPlayerModal({
       setGrantBusy(false)
       setSettingsOpen(false)
       setWindowMenuOpen(false)
+      closeEvidenceDetail()
       rulesRequestSeqRef.current += 1
       rulesAbortRef.current?.abort()
       rulesAbortRef.current = null
@@ -1129,6 +1186,34 @@ export function ArkmeMiniAppPlayerModal({
     postReplyToIframe({ v: 1, type: 'event', source: 'host', target: 'web', event: 'ui.hostModalBusy', payload: { busy: pendingConfirm !== undefined || settingsOpen } })
   }, [pendingConfirm, settingsOpen, activeSession.sessionId, reloadSeq])
 
+  // Forward single-connection DeviceControlRealtime changes into verified account-devices MiniApp (debounced).
+  useEffect(() => {
+    if (activeSession.trustTier !== 'system' || activeSession.systemSlug !== 'account-devices') return
+    const auth = arkmeAuthStore.getSnapshot().auth
+    const scope = accountKey?.trim() || (auth?.status === 'authenticated' && auth.userId !== undefined ? `${auth.environment}:${auth.userId}` : '')
+    if (!scope) return
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const unsubscribe = subscribeLoginDeviceChanges(scope, () => {
+      if (timer !== undefined) clearTimeout(timer)
+      timer = setTimeout(() => {
+        timer = undefined
+        if (!iframeReadyRef.current) return
+        postReplyToIframe({
+          v: 1,
+          type: 'event',
+          source: 'host',
+          target: 'web',
+          event: 'device_control.changed',
+          payload: {},
+        }, activeSessionIdRef.current)
+      }, 500)
+    })
+    return () => {
+      unsubscribe()
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }, [activeSession.trustTier, activeSession.systemSlug, activeSession.sessionId, accountKey])
+
   const deliverCollectionChanged = (
     targetSessionId: string,
     collections: string[],
@@ -1251,6 +1336,8 @@ export function ArkmeMiniAppPlayerModal({
             ...(typeof res.openUrl === 'string' ? { fallbackUrl: res.openUrl } : {}),
           })
           return
+        } else if (ok && typeof res.openEvidenceRecordUid === 'string' && res.openEvidenceRecordUid.trim() !== '') {
+          void openEvidenceRecord(res.openEvidenceRecordUid.trim())
         } else if (ok && typeof res.openUrl === 'string') {
           if (!TRUSTED_TASK_FORM_URL_RE.test(res.openUrl)) {
             const msg = '拒绝打开非受信任的收集表单链接'
@@ -1284,6 +1371,58 @@ export function ArkmeMiniAppPlayerModal({
             return
           }
         }
+        if (ok && res.openFileTransfer === true) {
+          if (isWindow) {
+            const msg = '请在主窗口「发给自己」对话中发送文件'
+            pushDiag({ method, ok: false, code: 'not_supported', message: msg, durationMs: Math.max(0, Date.now() - startedAt) })
+            postReplyToIframe({
+              v: 1,
+              type: 'response',
+              id: typeof envelope.id === 'string' ? envelope.id : '',
+              source: 'host',
+              target: 'web',
+              method,
+              result: { ok: false, data: null, error: { code: 'not_supported', message: msg }, meta: {} },
+            }, callSessionId)
+            return
+          }
+          try {
+            const target = await callArkme<ArkmeSourceItem>('sources.self-target', {}, signal)
+            if (bridgeGenRef.current !== callGen || activeSessionIdRef.current !== callSessionId) return
+            if (target?.kind === 'send_to_self' && target.sourceRef) {
+              arkmeUi.selectSource(target, true)
+              pushDiag({ method, ok: true, durationMs: Math.max(0, Date.now() - startedAt) })
+              postReplyToIframe(res.reply, callSessionId)
+              onClose()
+              return
+            }
+            const msg = '暂时无法打开「发给自己」对话，请重试'
+            pushDiag({ method, ok: false, code: 'handler_error', message: msg, durationMs: Math.max(0, Date.now() - startedAt) })
+            postReplyToIframe({
+              v: 1,
+              type: 'response',
+              id: typeof envelope.id === 'string' ? envelope.id : '',
+              source: 'host',
+              target: 'web',
+              method,
+              result: { ok: false, data: null, error: { code: 'handler_error', message: msg }, meta: {} },
+            }, callSessionId)
+            return
+          } catch (openErr) {
+            const msg = openErr instanceof Error ? openErr.message : '暂时无法打开「发给自己」对话'
+            pushDiag({ method, ok: false, code: 'handler_error', message: msg, durationMs: Math.max(0, Date.now() - startedAt) })
+            postReplyToIframe({
+              v: 1,
+              type: 'response',
+              id: typeof envelope.id === 'string' ? envelope.id : '',
+              source: 'host',
+              target: 'web',
+              method,
+              result: { ok: false, data: null, error: { code: 'handler_error', message: msg }, meta: {} },
+            }, callSessionId)
+            return
+          }
+        }
         pushDiag({
           method,
           ok,
@@ -1292,6 +1431,19 @@ export function ArkmeMiniAppPlayerModal({
           durationMs: Math.max(0, Date.now() - startedAt),
         })
         postReplyToIframe(res.reply, callSessionId)
+        if (ok && res.refreshSurfaces === true) {
+          const auth = arkmeAuthStore.getSnapshot().auth
+          const scope = accountKey?.trim() || (auth?.status === 'authenticated' && auth.userId !== undefined ? `${auth.environment}:${auth.userId}` : '')
+          if (scope) publishLoginDeviceSurfaceRefresh(scope)
+        }
+        const replyData = (res.reply?.result as { data?: Record<string, unknown> } | undefined)?.data
+        if (ok && (method === 'mp.systemAccount.logoutDevice' || method === 'mp.systemAccount.controlDesktop') && replyData?.is_current === true) {
+          void arkmeAuthStore.refresh().catch(() => undefined)
+          const isSelfLogout = method === 'mp.systemAccount.logoutDevice' || (method === 'mp.systemAccount.controlDesktop' && (envelope.params as Record<string, unknown> | undefined)?.kind === 'logout')
+          if (isSelfLogout) {
+            onClose()
+          }
+        }
         if (ok && method === 'mp.notification.send' && PUBLISHED_MINIAPP_ID_RE.test(activeSession.extensionId)) {
           const auth = arkmeAuthStore.getSnapshot().auth
           if (auth?.status === 'authenticated') {
@@ -1385,6 +1537,31 @@ export function ArkmeMiniAppPlayerModal({
           a.download = typeof params.filename === 'string' && params.filename.trim() !== '' ? params.filename : 'miniapp-image.png'
           a.click()
           showToast('已保存图片到下载目录')
+        } else if (method === 'mp.ui.saveHostMedia' && typeof params.handle === 'string') {
+          const handle = params.handle.trim()
+          const match = /\/_media\/(archive_[a-f0-9]+)$/.exec(handle)
+          const previewBase = activeSession.previewUrl.replace(/\/[^/]*$/, '')
+          if (match) {
+            const downloadUrl = `${previewBase}/_media/${match[1]}`
+            const a = document.createElement('a')
+            a.href = downloadUrl
+            a.download = typeof params.filename === 'string' && params.filename.trim() !== '' ? params.filename.trim() : 'archive-media.bin'
+            a.click()
+            showToast('已开始下载受管原件')
+          } else {
+            showToast('无效的受管媒体句柄')
+          }
+        } else if (method === 'mp.ui.openPhotoGallery' && Array.isArray(params.items)) {
+          const idx = typeof params.initialIndex === 'number' && Number.isFinite(params.initialIndex) ? Math.max(0, Math.trunc(params.initialIndex)) : 0
+          const target = params.items[idx] as { url?: unknown; handle?: unknown } | undefined
+          const rawRef = typeof target?.url === 'string' ? target.url : typeof target?.handle === 'string' ? target.handle : ''
+          const match = /\/_media\/(archive_[a-f0-9]+)$/.exec(rawRef.trim())
+          if (match) {
+            const previewBase = activeSession.previewUrl.replace(/\/[^/]*$/, '')
+            window.open(`${previewBase}/_media/${match[1]}`, '_blank', 'noopener,noreferrer')
+          } else {
+            showToast('正在使用当前窗口浏览原图')
+          }
         }
         return
       }
@@ -1480,6 +1657,10 @@ export function ArkmeMiniAppPlayerModal({
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        if (evidenceDetail) {
+          closeEvidenceDetail()
+          return
+        }
         if (isWindow && windowMenuOpen) {
           setWindowMenuOpen(false)
           return
@@ -1566,7 +1747,7 @@ export function ArkmeMiniAppPlayerModal({
       if (toastTimerRef.current !== undefined) window.clearTimeout(toastTimerRef.current)
       if (copiedTimerRef.current !== undefined) window.clearTimeout(copiedTimerRef.current)
     }
-  }, [activeSession.grantsConfirmed, activeSession.permissions.length, activeSession.sessionId, applySizeMode, confirmBusy, devPreviewOpen, diagOpen, geometry.hostSizeMode, geometry.isDeclaredResponsive, geometry.isTryingWideOnCompact, isWindow, nativeModalBusy, onClose, pendingConfirm, scheduleLiveAudit, settingsOpen, shareUrl, windowMenuOpen])
+  }, [activeSession.grantsConfirmed, activeSession.permissions.length, activeSession.sessionId, applySizeMode, closeEvidenceDetail, confirmBusy, devPreviewOpen, diagOpen, evidenceDetail, geometry.hostSizeMode, geometry.isDeclaredResponsive, geometry.isTryingWideOnCompact, isWindow, nativeModalBusy, onClose, pendingConfirm, scheduleLiveAudit, settingsOpen, shareUrl, windowMenuOpen])
 
   useEffect(() => {
     if (!isWindow || !windowCommand) return
@@ -3161,11 +3342,18 @@ export function ArkmeMiniAppPlayerModal({
                 </div>
               </div>
             )}
-            <div style={isWindow && devPreviewOpen && geometry.resolvedMode === 'compact'
-              ? { ...styles.viewportWrap, display: 'flex', justifyContent: 'center', background: arkmeTheme.base }
-              : styles.viewportWrap}
+            <div
+              {...(activeSession.privacyTier === 'strict_isolated'
+                ? { 'data-sensitive': 'true', 'data-sentry-block': 'true' }
+                : {})}
+              style={isWindow && devPreviewOpen && geometry.resolvedMode === 'compact'
+                ? { ...styles.viewportWrap, display: 'flex', justifyContent: 'center', background: arkmeTheme.base }
+                : styles.viewportWrap}
             >
               <iframe
+                {...(activeSession.privacyTier === 'strict_isolated'
+                  ? { 'data-sensitive': 'true', 'data-sentry-block': 'true' }
+                  : {})}
                 ref={iframeRef}
                 key={`${activeSession.sessionId}-${reloadSeq}`}
                 src={iframeSrc}
@@ -3255,7 +3443,23 @@ export function ArkmeMiniAppPlayerModal({
                               disabled={perm.required || grantBusy}
                               onChange={(e) => { void handleTogglePermissionInSettings(perm.scope, e.target.checked) }}
                             />
-                            <span>{info.title}</span>
+                            <span>{tr(info.title)}</span>
+                            {info.officialExclusive && (
+                              <span
+                                data-miniapp-official-scope-badge="true"
+                                style={{
+                                  fontSize: 10,
+                                  fontWeight: 600,
+                                  padding: '1px 6px',
+                                  borderRadius: 999,
+                                  background: 'rgba(37, 99, 235, 0.12)',
+                                  color: '#2563EB',
+                                  whiteSpace: 'nowrap',
+                                }}
+                              >
+                                {tr('官方专属')}
+                              </span>
+                            )}
                           </label>
                           <span style={{ fontSize: 11, color: checked ? '#16A34A' : arkmeTheme.caption }}>
                             {perm.required ? tr('必需') : checked ? tr('已开启') : tr('已关闭')}
@@ -3690,6 +3894,63 @@ export function ArkmeMiniAppPlayerModal({
               )}
             </footer>}
           </>
+        )}
+        {evidenceDetail && (
+          <div
+            style={{
+              position: 'absolute',
+              inset: 0,
+              zIndex: 42,
+              background: 'rgba(0,0,0,0.34)',
+              display: 'flex',
+              justifyContent: 'flex-end',
+            }}
+            onMouseDown={(event) => {
+              if (event.target === event.currentTarget) closeEvidenceDetail()
+            }}
+          >
+            <div
+              style={{
+                width: 'min(540px, 100%)',
+                height: '100%',
+                background: arkmeTheme.base,
+                color: arkmeTheme.text,
+                boxShadow: '-12px 0 32px rgba(0,0,0,0.18)',
+                display: 'flex',
+                flexDirection: 'column',
+                overflow: 'hidden',
+              }}
+            >
+              {evidenceDetail.value ? (
+                <ArkmeTimelineDetailDrawer
+                  item={evidenceDetail.value}
+                  canExtend={false}
+                  showOriginal={evidenceShowOriginal}
+                  onToggleOriginal={() => setEvidenceShowOriginal((v) => !v)}
+                  onClose={closeEvidenceDetail}
+                />
+              ) : (
+                <div style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <strong>{tr('快记详情')}</strong>
+                    <ArkmeCloseButton type="button" onClick={closeEvidenceDetail} aria-label={tr('关闭快记详情')} />
+                  </div>
+                  <p role={evidenceDetail.error ? 'alert' : 'status'} style={{ margin: 0, fontSize: 13 }}>
+                    {evidenceDetail.error || tr('加载快记详情中…')}
+                  </p>
+                  {evidenceDetail.error && (
+                    <button
+                      type="button"
+                      onClick={() => void openEvidenceRecord(evidenceDetail.recordUid)}
+                      style={{ alignSelf: 'flex-start', padding: '6px 14px', borderRadius: 8, cursor: 'pointer' }}
+                    >
+                      {tr('重试')}
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
         )}
         <ArkmeFloatingArkoCompanion
           surface="miniapp"

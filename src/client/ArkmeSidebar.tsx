@@ -43,6 +43,7 @@ import { useWorldPublishHost } from './WorldPublishHost.js'
 import { openWorldPublish } from './world-publish-entry.js'
 import { registerLocalSnapshotForward, type LocalForwardPreview } from './local-snapshot-forward.js'
 import {SharePrivateChat} from './TeamExternalChats.js'
+import { ArkmeChatDingTalkHeaderEntry } from './ArkmeDingTalkBoundViews.js'
 import { cancelConversationFollow, followConversationBottom, isConversationFollowing, retargetConversationScroll, scrollConversationTo } from './conversation-bottom-follow.js'
 import { usePrivateMessageDnd } from './private-message-dnd.js'
 import { CopyLinkSnapshotContent } from './CopyLinkSnapshotContent.js'
@@ -12398,6 +12399,13 @@ export function ArkmeSurface({
                     })}
                     style={{ display: 'inline-flex', alignItems: 'center', gap: 4, border: `1px solid ${arkmeTheme.borderSoft}`, borderRadius: 999, padding: '2px 9px', background: arkmeTheme.subtle, color: arkmeTheme.accent, font: 'inherit', fontSize: 12, lineHeight: '18px', cursor: 'pointer', flexShrink: 0 }}
                   ><Globe size={13} aria-hidden /><span>{tr('TA的世界')}</span></button>}
+                  {authenticated && conversationBackdropVisible && source?.kind === 'private_chat' && (
+                    <ArkmeChatDingTalkHeaderEntry
+                      key={`dt-bound-hdr:${conversationOverlayKey}`}
+                      sourceRef={source.sourceRef}
+                      {...(auth?.userId !== undefined ? { currentUserId: auth.userId } : {})}
+                    />
+                  )}
                   {isArkmeOfficialAuthor(source) && <ArkmeTopicTagBadge label={tr("官方")} />}
                   {source?.isMuted === true && <span style={styles.titleMuteIcon}><ArkmeMuteIcon size={16} /></span>}
                 </span>

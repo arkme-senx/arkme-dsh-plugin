@@ -1,13 +1,15 @@
 /** Production Ed25519 signing keys for `jotmo-extension-publish` PROD. */
 export const ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS = '{"prod-ed25519-20260819-1":"m1MKKU16hyu1b1KKIXMG+zKEr/GmhmvyUEreJzthTxs="}'
 
-/** Dedicated PROD Ed25519 official MiniApp public keys (`prod-off-ed25519-*`), matching iOS `MiniAppSignatureVerifier`. */
-export const ARKME_PRODUCTION_OFFICIAL_SIGNING_KEYS: Readonly<Record<string, string>> = {
+/** Dedicated production Ed25519 official MiniApp signing keys (`trust_tier="official"`). */
+export const ARKME_PRODUCTION_OFFICIAL_TRUSTED_SIGNING_KEYS: Readonly<Record<string, string>> = {
   'prod-off-ed25519-20261212-1': 'naPJFp6f+T2vYNv9MNcAy5K6bcmLyw/OfaBSpdKRm+I=',
 }
+export const ARKME_PRODUCTION_OFFICIAL_SIGNING_KEYS = ARKME_PRODUCTION_OFFICIAL_TRUSTED_SIGNING_KEYS
 
-/** Dedicated PROD Ed25519 system MiniApp public keys (`prod-sys-ed25519-*`), matching iOS `MiniAppSignatureVerifier`. */
-export const ARKME_PRODUCTION_SYSTEM_SIGNING_KEYS: Readonly<Record<string, string>> = {}
+/** Dedicated production Ed25519 system MiniApp signing keys (`trust_tier="system"`). */
+export const ARKME_PRODUCTION_SYSTEM_TRUSTED_SIGNING_KEYS: Readonly<Record<string, string>> = {}
+export const ARKME_PRODUCTION_SYSTEM_SIGNING_KEYS = ARKME_PRODUCTION_SYSTEM_TRUSTED_SIGNING_KEYS
 
 /** Dedicated TEST-environment signing keys (`jotmo-extension-publish` TEST signs with `test-ed25519-*`). */
 export const ARKME_TEST_TRUSTED_SIGNING_KEYS: Readonly<Record<string, string>> = {
@@ -15,22 +17,23 @@ export const ARKME_TEST_TRUSTED_SIGNING_KEYS: Readonly<Record<string, string>> =
   'test-ed25519-20261123-1': '5MYS19ADrwvJ8miuDUowxSaZQ24b2pgGxHglLpgnQfo=',
 }
 
-/** Dedicated TEST Ed25519 official MiniApp public keys (`test-off-ed25519-*`). Never trusted in prod. */
-export const ARKME_TEST_OFFICIAL_SIGNING_KEYS: Readonly<Record<string, string>> = {
+/** Dedicated TEST-environment official MiniApp signing keys (`test-off-ed25519-*`). Never trusted on PROD. */
+export const ARKME_TEST_OFFICIAL_TRUSTED_SIGNING_KEYS: Readonly<Record<string, string>> = {
   'test-off-ed25519-20261212-1': 'aAQdVSBVwuLNDiqFnmiXasGQFSbZ1GenQ+Ei5AL7rDg=',
 }
+export const ARKME_TEST_OFFICIAL_SIGNING_KEYS = ARKME_TEST_OFFICIAL_TRUSTED_SIGNING_KEYS
 
-/** Dedicated TEST Ed25519 system MiniApp public keys (`test-sys-ed25519-*`). Never trusted in prod. */
-export const ARKME_TEST_SYSTEM_SIGNING_KEYS: Readonly<Record<string, string>> = {
+/** Dedicated TEST-environment system MiniApp signing keys (`test-sys-ed25519-*`). Never trusted on PROD. */
+export const ARKME_TEST_SYSTEM_TRUSTED_SIGNING_KEYS: Readonly<Record<string, string>> = {
   'test-sys-ed25519-20261204-1': '0o7QKeWTJ1GWu9txLmiA10cdw+Gw58bmvRigoa4dPXQ=',
 }
+export const ARKME_TEST_SYSTEM_SIGNING_KEYS = ARKME_TEST_SYSTEM_TRUSTED_SIGNING_KEYS
 
 export interface MiniAppTrustedSigningRings {
   publicKeys: ReadonlyMap<string, string>
   officialKeys: ReadonlyMap<string, string>
   systemKeys: ReadonlyMap<string, string>
 }
-
 /**
  * `environment: test` additionally trusts the dedicated TEST key so TEST never needs the PROD private key.
  * `prod` returns the configured value untouched. Invalid JSON is passed through so the extension manager
@@ -73,11 +76,11 @@ export function resolveMiniAppTrustedSigningRings(
     }
   }
 
-  for (const [k, v] of Object.entries(ARKME_PRODUCTION_OFFICIAL_SIGNING_KEYS)) officialKeys.set(k, v)
-  for (const [k, v] of Object.entries(ARKME_PRODUCTION_SYSTEM_SIGNING_KEYS)) systemKeys.set(k, v)
+  for (const [k, v] of Object.entries(ARKME_PRODUCTION_OFFICIAL_TRUSTED_SIGNING_KEYS)) officialKeys.set(k, v)
+  for (const [k, v] of Object.entries(ARKME_PRODUCTION_SYSTEM_TRUSTED_SIGNING_KEYS)) systemKeys.set(k, v)
   if (environment === 'test') {
-    for (const [k, v] of Object.entries(ARKME_TEST_OFFICIAL_SIGNING_KEYS)) officialKeys.set(k, v)
-    for (const [k, v] of Object.entries(ARKME_TEST_SYSTEM_SIGNING_KEYS)) systemKeys.set(k, v)
+    for (const [k, v] of Object.entries(ARKME_TEST_OFFICIAL_TRUSTED_SIGNING_KEYS)) officialKeys.set(k, v)
+    for (const [k, v] of Object.entries(ARKME_TEST_SYSTEM_TRUSTED_SIGNING_KEYS)) systemKeys.set(k, v)
   }
 
   if (typeof configured === 'string') {
@@ -100,4 +103,26 @@ export function resolveMiniAppTrustedSigningRings(
   }
 
   return { publicKeys, officialKeys, systemKeys }
+}
+
+/**
+ * Dedicated system-tier signing keys for `trust_tier="system"` MiniApps (parity with iOS
+ * `MiniAppSignatureVerifier.systemPublicKeysByID`). PROD never trusts TEST system keys.
+ */
+export function resolveSystemTrustedSigningKeys(environment: string): Readonly<Record<string, string>> {
+  if (environment === 'test') {
+    return { ...ARKME_PRODUCTION_SYSTEM_TRUSTED_SIGNING_KEYS, ...ARKME_TEST_SYSTEM_TRUSTED_SIGNING_KEYS }
+  }
+  return { ...ARKME_PRODUCTION_SYSTEM_TRUSTED_SIGNING_KEYS }
+}
+
+/**
+ * Dedicated official-tier signing keys for `trust_tier="official"` MiniApps (parity with iOS
+ * `MiniAppSignatureVerifier.officialPublicKeysByID`). PROD never trusts TEST official keys.
+ */
+export function resolveOfficialTrustedSigningKeys(environment: string): Readonly<Record<string, string>> {
+  if (environment === 'test') {
+    return { ...ARKME_PRODUCTION_OFFICIAL_TRUSTED_SIGNING_KEYS, ...ARKME_TEST_OFFICIAL_TRUSTED_SIGNING_KEYS }
+  }
+  return { ...ARKME_PRODUCTION_OFFICIAL_TRUSTED_SIGNING_KEYS }
 }

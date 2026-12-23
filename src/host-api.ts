@@ -85,6 +85,7 @@ import type {
   DesktopMiniAppGrantInput,
   DesktopMiniAppSessionSummary,
 } from './miniapps/desktop-runtime.js'
+import { createDesktopSystemAccountBridge } from './miniapps/system-account-host-bridge.js'
 
 function isSensitiveTeamIdLaunchParamKey(key: string): boolean {
   return key.trim().toLowerCase() === 'team_id'
@@ -1143,7 +1144,7 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
       if (request.operation === 'recordings.device.get' && (!isLoopback(req.socket.remoteAddress) || origin === undefined || new URL(origin).host !== req.headers.host)) {
         throw new ArkmePluginError('local-desktop-required', '录音设备信息仅允许当前本机页面读取', false, 403)
       }
-      if (request.operation === 'account.devices' && (!isLoopback(req.socket.remoteAddress) || origin === undefined || new URL(origin).host !== req.headers.host)) {
+      if ((request.operation === 'account.devices' || request.operation === 'account.devices.summary') && (!isLoopback(req.socket.remoteAddress) || origin === undefined || new URL(origin).host !== req.headers.host)) {
         throw new ArkmePluginError('origin-required', '设备管理必须从当前本机页面或受信任 SDK 发起', false, 403)
       }
       if (request.operation.startsWith('device.lock.') && !isLoopback(req.socket.remoteAddress)) throw new ArkmePluginError('loopback-required', '电脑锁定仅允许本机访问', false, 403)
@@ -1506,6 +1507,19 @@ export async function dispatchArkmeHostOperation(
       return await requireUpdateManager(updateManager).acknowledge(snoozeHours)
     }
     case 'account.devices': return service.loginDevices(params as unknown as import('./login-devices-contract.js').LoginDeviceRequest, requestSignal)
+    case 'account.devices.summary': {
+      const accountScope = stringParam(params, 'accountScope').trim()
+      const expectedUserId = accountScope.includes(':') ? Number(accountScope.split(':')[1]) : undefined
+      const bridge = createDesktopSystemAccountBridge(service)
+      const summary = await bridge.getSummary(
+        typeof expectedUserId === 'number' && Number.isSafeInteger(expectedUserId) && expectedUserId > 0 ? expectedUserId : undefined,
+        requestSignal,
+      )
+      return {
+        ...(accountScope !== '' ? { accountScope } : {}),
+        ...summary,
+      }
+    }
     case 'device.lock.status': return await service.deviceLockStatus()
     case 'device.lock.lock': return await service.lockDevice()
     case 'device.lock.unlock': return await service.requestDeviceUnlock()
@@ -4152,6 +4166,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     case 'favorite-stickers.list': return await service.favoriteStickers()
     case 'reactions': return await service.reactions(params as unknown as import('./reaction-contract.js').ReactionRequest, requestSignal)
     case 'team.world': return await service.teamWorld(params as unknown as import('./team-world-contract.js').TeamWorldRequest, requestSignal)
+    case 'team.memory': return await service.teamMemory(params as unknown as import('./team-memory-contract.js').TeamMemoryRequest, requestSignal)
     case 'world.reactions.versions': return await service.worldReactionVersions(params as unknown as import('./world-reaction-contract.js').WorldReactionVersionsRequest, requestSignal)
     case 'world.reactions.archive': return await service.worldReactionArchive(params as unknown as import('./world-reaction-contract.js').WorldReactionArchiveRequest, requestSignal)
     case 'world.reactions': return await service.worldReactions(params as unknown as import('./reaction-contract.js').ReactionRequest, requestSignal)
@@ -4480,6 +4495,49 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       typeof params.offset === 'number' && Number.isSafeInteger(params.offset) ? params.offset : -1,
       requestSignal,
     )
+    case 'dingtalk.bound.status': return await service.dingTalkBoundStatus(
+      Array.isArray(params.bindingIds) ? params.bindingIds.filter((x): x is string => typeof x === 'string') : [],
+      requestSignal,
+    )
+    case 'dingtalk.bound.list-by-session': return await service.dingTalkBoundListBySession(
+      stringParam(params, 'sourceRef').trim(),
+      requestSignal,
+    )
+    case 'dingtalk.bound.list-by-speaker': return await service.dingTalkBoundListBySpeaker(
+      stringParam(params, 'speakerRef').trim(),
+      requestSignal,
+    )
+    case 'dingtalk.bound.messages': {
+      const q = stringParam(params, 'q').trim()
+      const cursor = stringParam(params, 'cursor').trim()
+      const from = typeof params.from === 'number' && Number.isSafeInteger(params.from) && params.from > 0 ? params.from : undefined
+      const to = typeof params.to === 'number' && Number.isSafeInteger(params.to) && params.to > 0 ? params.to : undefined
+      const limit = typeof params.limit === 'number' && Number.isSafeInteger(params.limit) ? params.limit : 50
+      return await service.dingTalkBoundMessages({
+        bindingId: stringParam(params, 'bindingId').trim(),
+        ...(q ? { q } : {}),
+        ...(from !== undefined ? { from } : {}),
+        ...(to !== undefined ? { to } : {}),
+        ...(cursor ? { cursor } : {}),
+        limit,
+      }, requestSignal)
+    }
+    case 'dingtalk.bound.peer-action': {
+      const rawAction = stringParam(params, 'action').trim()
+      if (rawAction !== 'hide' && rawAction !== 'unhide' && rawAction !== 'report_wrong_person') {
+        throw new ArkmePluginError('dingtalk-archive-invalid-param', '操作参数无效', false, 400)
+      }
+      return await service.dingTalkBoundPeerAction(stringParam(params, 'bindingId').trim(), rawAction, requestSignal)
+    }
+    case 'dingtalk.bound.upgrade': return await service.dingTalkBoundUpgrade(
+      stringParam(params, 'bindingId').trim(),
+      typeof params.counterpartUserId === 'number' && Number.isSafeInteger(params.counterpartUserId) ? params.counterpartUserId : 0,
+      requestSignal,
+    )
+    case 'dingtalk.bound.unbind': {
+      await service.dingTalkBoundUnbind(stringParam(params, 'bindingId').trim(), requestSignal)
+      return { ok: true }
+    }
     case 'calls.history.detail': return await service.callDetail(
       requiredCallParam(params, 'callRef', 'call-ref-invalid', 4096),
     )
@@ -4901,6 +4959,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         throw new ArkmePluginError('miniapp-runtime-unavailable', '桌面端小程序体验运行时暂不可用', true, 503)
       }
       const extensionId = stringParam(params, 'extensionId').trim()
+      const systemSlug = stringParam(params, 'systemSlug').trim()
       const shareRef = stringParam(params, 'shareRef').trim()
       const launchSource = stringParam(params, 'launchSource').trim()
       const launchTeamRef = stringParam(params, 'launchTeamRef').trim()
@@ -4947,6 +5006,11 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       } else if (rawTeamHint !== undefined) {
         const rawTeamId = rawTeamHint.teamId
         const rawTeamJotmoId = typeof rawTeamHint.teamJotmoId === 'string' ? rawTeamHint.teamJotmoId.trim() : ''
+        const rawExpectedEnv = rawTeamHint.expectedEnvironment
+        if (rawExpectedEnv !== undefined && rawExpectedEnv !== 'prod' && rawExpectedEnv !== 'test') {
+          throw new ArkmePluginError('miniapp-deeplink-env-mismatch', '该链接所属环境与当前登录账号不一致，请改用网页版打开。', false, 400)
+        }
+        const expectedEnvironment = rawExpectedEnv
         const teamId = typeof rawTeamId === 'number' && Number.isSafeInteger(rawTeamId) && rawTeamId > 0 ? rawTeamId : undefined
         const teamJotmoId = rawTeamJotmoId !== '' && /^[a-zA-Z0-9._-]{1,64}$/.test(rawTeamJotmoId) ? rawTeamJotmoId : undefined
         if (teamId === undefined && teamJotmoId === undefined) {
@@ -4959,6 +5023,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
           {
             ...(teamId === undefined ? {} : { teamId }),
             ...(teamJotmoId === undefined ? {} : { teamJotmoId }),
+            ...(expectedEnvironment === undefined ? {} : { expectedEnvironment }),
           },
           requestSignal,
         )
@@ -4968,12 +5033,13 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
           ...(resolvedHint.teamJotmoId ? { team_jotmo_id: resolvedHint.teamJotmoId } : {}),
         }
       }
-      if (extensionId === '') {
-        throw new ArkmePluginError('miniapp-extension-id-required', '请指定要体验的小程序 ID', false, 400)
+      if (extensionId === '' && systemSlug === '') {
+        throw new ArkmePluginError('miniapp-extension-id-required', '请指定要体验的小程序 ID 或系统组件标识', false, 400)
       }
       try {
         const opened = await miniAppDesktopRuntime.openCloud({
-          extensionId,
+          ...(extensionId === '' ? {} : { extensionId }),
+          ...(systemSlug === '' ? {} : { systemSlug }),
           ...(shareRef === '' ? {} : { shareRef }),
           ...(launchSource === '' ? {} : { launchSource }),
           ...(launchParams === undefined ? {} : { launchParams }),

@@ -58,6 +58,8 @@ import { createArkmeTeamHistoryExportHandler, createArkmeTeamMediaHandler, creat
 import { createArkmeRecordingImportHandler, scavengeRecordingImportTemporaryFiles } from './recording-import-routes.js'
 import { createArkmeVoiceprintEnrollmentHandler } from './voiceprint-routes.js'
 import { createArkmeSecureValueStore, createArkmeSessionStore } from './keychain-store.js'
+import { createDesktopChatArchiveBridge } from './miniapps/chat-import-host-bridge.js'
+import { createDesktopSystemAccountBridge } from './miniapps/system-account-host-bridge.js'
 import { HttpManagedOpenApiControlPlane } from './openapi-mcp/control-plane.js'
 import { ManagedOpenApiMcpController } from './openapi-mcp/controller.js'
 import { SecureManagedOpenApiCredentialStore } from './openapi-mcp/credential-store.js'
@@ -150,6 +152,7 @@ export interface Config {
   memoryCoreBaseUrl?: string
   audioBaseUrl: string
   deviceBaseUrl?: string
+  pushBaseUrl?: string
   openApiBaseUrl: string
   openApiMcpEnabled: boolean
   extensionPublishBaseUrl: string
@@ -200,7 +203,11 @@ export {
   ARKME_TEST_TRUSTED_SIGNING_KEYS,
   resolveExtensionTrustedSigningKeys,
 } from './extensions/trusted-signing-keys.js'
-import { ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS } from './extensions/trusted-signing-keys.js'
+import {
+  ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS,
+  resolveOfficialTrustedSigningKeys,
+  resolveSystemTrustedSigningKeys,
+} from './extensions/trusted-signing-keys.js'
 export const Config: Schema<Config> = Schema.object({
   environment: Schema.union(['test', 'prod']).default('test'),
   authBaseUrl: Schema.string().default('https://jotmo.senguo.me'),
@@ -218,6 +225,7 @@ export const Config: Schema<Config> = Schema.object({
   memoryCoreBaseUrl: Schema.string().default(''),
   audioBaseUrl: Schema.string().default('https://jotmo-audio.senguo.me'),
   deviceBaseUrl: Schema.string().default(''),
+  pushBaseUrl: Schema.string().default(''),
   openApiBaseUrl: Schema.string().default(''),
   openApiMcpEnabled: Schema.boolean().default(true),
   docsBaseUrl: Schema.string().default(''),
@@ -630,8 +638,15 @@ export function apply(ctx: Context, config: Config): void {
     environment: config.environment,
     openExternalUrl: (url) => openTrustedTaskFormExternalUrl(url),
     trustedSigningKeys: resolveExtensionTrustedSigningKeys(config.environment, config.extensionTrustedSigningKeys),
+    systemTrustedSigningKeys: resolveSystemTrustedSigningKeys(config.environment),
+    officialTrustedSigningKeys: resolveOfficialTrustedSigningKeys(config.environment),
     cacheDirectory: join(stateDirectory, 'miniapp-desktop-preview'),
     activityLedger: service.activityLedger,
+    chatArchiveBridge: createDesktopChatArchiveBridge(service),
+    systemAccountBridge: createDesktopSystemAccountBridge(service),
+  })
+  service.accountScope.subscribe(() => {
+    miniAppDesktopRuntime.purgeSessionsForAccountSwitch()
   })
   registerArkmeMiniAppTools(
     ctx,
@@ -1327,6 +1342,9 @@ export function resolveArkmeConfig(ctx: Context, config: Config): Config {
     deviceBaseUrl: ((config.deviceBaseUrl ?? '').trim() === ''
       ? config.environment === 'prod' ? 'https://device.jotmo.cc' : 'https://jotmo-device.senguo.me'
       : config.deviceBaseUrl!.trim()).replace(/\/+$/, ''),
+    pushBaseUrl: ((config.pushBaseUrl ?? '').trim() === ''
+      ? config.environment === 'prod' ? 'https://push.jotmo.cc' : 'https://jotmo-push.senguo.me'
+      : config.pushBaseUrl!.trim()).replace(/\/+$/, ''),
     openApiBaseUrl: (config.openApiBaseUrl.trim() === ''
       ? config.environment === 'prod' ? 'https://openapi.jotmo.cc' : 'https://jotmo-openapi.senguo.me'
       : config.openApiBaseUrl).replace(/\/+$/, ''),
@@ -1365,6 +1383,7 @@ function validateConfig(ctx: Context, config: Config): void {
       ...(config.memoryCoreBaseUrl ? [config.memoryCoreBaseUrl] : []),
       config.audioBaseUrl,
       ...(config.deviceBaseUrl ? [config.deviceBaseUrl] : []),
+      ...(config.pushBaseUrl ? [config.pushBaseUrl] : []),
       config.openApiBaseUrl,
       ...(config.docsBaseUrl ? [config.docsBaseUrl] : []),
       ...(config.docsApiBaseUrl ? [config.docsApiBaseUrl] : []),
@@ -1408,6 +1427,7 @@ function validateConfig(ctx: Context, config: Config): void {
     ...(config.memoryCoreBaseUrl ? [['memoryCoreBaseUrl', config.memoryCoreBaseUrl] as const] : []),
     ['audioBaseUrl', config.audioBaseUrl],
     ...(config.deviceBaseUrl ? [['deviceBaseUrl', config.deviceBaseUrl] as const] : []),
+    ...(config.pushBaseUrl ? [['pushBaseUrl', config.pushBaseUrl] as const] : []),
     ['openApiBaseUrl', config.openApiBaseUrl],
     ...(config.docsBaseUrl ? [['docsBaseUrl', config.docsBaseUrl] as const] : []),
     ...(config.docsApiBaseUrl ? [['docsApiBaseUrl', config.docsApiBaseUrl] as const] : []),

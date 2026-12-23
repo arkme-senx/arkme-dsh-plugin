@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.138",
+  "version": "3.0.140",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.138 更新",
-      "summary": "release: fix Phase 1 CI test regressions (nav rail, search launcher, team create form)",
-      "publishedAt": "2026-12-23T11:46:12.287Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.138"
+      "title": "Arkme 插件 3.0.140 更新",
+      "summary": "release: Phase 2A team public memory (exactOptionalPropertyTypes fix)",
+      "publishedAt": "2026-12-23T13:59:17.328Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.140"
     },
     "localHistory": {
       "version": 1

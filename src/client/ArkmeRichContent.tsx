@@ -22,6 +22,7 @@ import { ArkmeMarkdownBody } from './ArkmeMarkdownBody.js'
 import { ArkmeShareLinkPreview } from './ArkmeShareLinkPreview.js'
 import { parseShareLink } from '../share-link-preview.js'
 import { ArkmeDocsLinkCard } from './ArkmeDocsLinkCard.js'
+import { ArkmeDingTalkBindNoticeCard } from './ArkmeDingTalkBoundViews.js'
 import { collectDocsLinkTargets } from '../docs-contract.js'
 import { useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import { ArkmeAttachmentTooltip } from './ArkmeAttachmentTooltip.js'
@@ -1500,6 +1501,7 @@ export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachme
     setRetryVersions(new Map())
   }, [mediaRevision])
   if (item.callRecord !== undefined) return <ArkmeCallRecordContent call={item.callRecord} revision={version} onOpenDetail={onCallDetailOpen} />
+  if (item.dingTalkBindNotice !== undefined) return <div ref={contentRef}><ArkmeDingTalkBindNoticeCard notice={item.dingTalkBindNotice} own={item.isMe} /></div>
   const selfQuote = selectedTextNotePresentation(item.textContent, item.localSelfQuote)
   if (selfQuote && item.status === 1 && item.textFormat !== 'markdown') return <div data-arkme-message-content="message" data-arkme-content-presentation={presentation}>
     <SelectedTextSelfNoteContent contentRef={contentRef} value={selfQuote} detail={presentation === 'detail'} recordUid={item.itemUid} {...(sourceRef&&item.messageActionRef?{sourceRef,messageActionRef:item.messageActionRef}:{})} />
