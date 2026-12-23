@@ -209,14 +209,16 @@ export function buildMiniAppWindowKey(
   accountKey: string,
   input: {
     sourceKind?: 'local' | 'cloud'
-    extensionId: string
+    extensionId?: string
+    systemSlug?: string
     launchParams?: Record<string, unknown>
     launchTeamHint?: MiniAppLaunchTeamHint
     launchTeamRef?: string
   },
 ): string {
   const acct = accountKey.trim() || 'default'
-  const ext = input.extensionId.trim()
+  const slug = input.systemSlug?.trim() ?? ''
+  const ext = slug !== '' ? `system:${slug}` : (input.extensionId?.trim() ?? '')
   if (input.sourceKind === 'local') {
     return `local:${acct}:${ext}`.slice(0, 512)
   }
@@ -301,7 +303,8 @@ export type OpenMiniAppExperienceResult =
   | { mode: 'modal'; reused: false; session: DesktopMiniAppSessionSummary }
 
 export async function openMiniAppInWindowOrFallback(input: {
-  extensionId: string
+  extensionId?: string
+  systemSlug?: string
   launchSource?: string
   launchTeamRef?: string
   launchTeamHint?: MiniAppLaunchTeamHint
@@ -314,7 +317,8 @@ export async function openMiniAppInWindowOrFallback(input: {
   signal?: AbortSignal
 }): Promise<OpenMiniAppExperienceResult> {
   const openParams = {
-    extensionId: input.extensionId,
+    ...(input.extensionId === undefined ? {} : { extensionId: input.extensionId }),
+    ...(input.systemSlug === undefined ? {} : { systemSlug: input.systemSlug }),
     ...(input.launchSource === undefined ? {} : { launchSource: input.launchSource }),
     ...(input.launchTeamRef === undefined ? {} : { launchTeamRef: input.launchTeamRef }),
     ...(input.launchTeamHint === undefined ? {} : { launchTeamHint: input.launchTeamHint }),
@@ -344,7 +348,8 @@ export async function openMiniAppInWindowOrFallback(input: {
 
   const initialWindowKey = buildMiniAppWindowKey(acct, {
     sourceKind: 'cloud',
-    extensionId: input.extensionId,
+    ...(input.extensionId === undefined ? {} : { extensionId: input.extensionId }),
+    ...(input.systemSlug === undefined ? {} : { systemSlug: input.systemSlug }),
     ...(input.launchParams === undefined ? {} : { launchParams: input.launchParams }),
     ...(input.launchTeamHint === undefined ? {} : { launchTeamHint: input.launchTeamHint }),
     ...(input.launchTeamRef === undefined ? {} : { launchTeamRef: input.launchTeamRef }),
@@ -387,6 +392,7 @@ export async function openMiniAppInWindowOrFallback(input: {
     const finalWindowKey = buildMiniAppWindowKey(acct, {
       sourceKind: session.sourceKind,
       extensionId: session.extensionId,
+      ...(session.systemSlug ? { systemSlug: session.systemSlug } : input.systemSlug ? { systemSlug: input.systemSlug } : {}),
       ...((session.launchParams ?? input.launchParams) === undefined
         ? {}
         : { launchParams: session.launchParams ?? input.launchParams }),

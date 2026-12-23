@@ -1,10 +1,12 @@
-# 登录设备管理
+# 登录设备管理 v2
 
-头像入口打开设备管理弹窗，展示已登录设备、常用设备和登录日志。保持已确认的信息层级，不增加常见问题、状态解释或平台副标题。无法识别名称和平台的历史记录不展示；缺少在线状态时显示“未知”，不将其解释为离线。
+> 最新编辑时间：2026-12-23 05:18 (UTC-08:00)
+
+左下角头像入口已升级为调用云端官方系统小程序 `account-devices`（`登录设备与授权`），与移动端共用同一套页面与安全口径，详见 [docs/feature-parity/device-security-system-miniapp.md](./feature-parity/device-security-system-miniapp.md)。桌面端不再内嵌自绘设备管理弹窗和专用样式。
 
 ## 权限与操作
 
-UI、Tools 和 SDK 共用 `LoginDevicesService`。Host 操作 `account.devices` 只接受本机且 Origin 与当前 Host 一致的请求。SDK 从公开入口 `@senguoyun/dsh-arkme/sdk` 导入 `createArkmeSdk`，握手确认 `loginDevicesV1` 后调用 `loginDevices`。Node 消费者须提供指向已验证本机 Origin 的 fetch 适配器，不将接口代理到公网。
+SDK（`@senguoyun/dsh-arkme/sdk`）与 Tools 继续共用 `LoginDevicesService` 与 Host 操作 `account.devices`；轻量入口摘要使用同源守卫的 `account.devices.summary`。Host 操作 `account.devices` 与 `account.devices.summary` 只接受本机且 Origin 与当前 Host 一致的请求。SDK 握手确认 `loginDevicesV1` 后调用 `loginDevices`。Node 消费者须提供指向已验证本机 Origin 的 fetch 适配器，不将接口代理到公网。
 
 查询 action：`list`、`trusted`、`events`、`notifications`。退出和移除先用 `prepare` 获取短效 ticket，用户确认后调用 `confirm`；结果不明时使用同一 ticket 调用 `operation`。通知写入使用 `set-notifications`，携带原 revision 和稳定 requestId。Tools 写入口依赖宿主真人确认上下文，不接受模型提交的 confirmed 标记。
 

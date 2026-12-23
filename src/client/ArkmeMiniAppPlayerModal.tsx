@@ -4,6 +4,7 @@
 // PARITY_SPEC: docs/feature-parity/miniapp-notifications.md (跨端对齐必读：桌面端小程序可选通知授权、按需弹窗与规则设置面板)
 // PARITY_SPEC: docs/feature-parity/miniapp-capability-compat.md (跨端对齐必读：未适配 activity:write 只读态与平台能力支持清单)
 // PARITY_SPEC: docs/feature-parity/miniapp-auto-audit.md (跨端对齐必读：桌面端播放器实时体验体检面板、视口/深浅色切换与一键让 Arko 修复)
+// PARITY_SPEC: docs/feature-parity/device-security-system-miniapp.md (跨端对齐必读：system:account.devices 官方专属权限说明、实时事件转发与表面刷新)
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
@@ -15,13 +16,17 @@ import { arkmeAuthStore } from './auth-store.js'
 import { arkmeArkoComposerDraftKey, arkmeComposerDraftStore } from './composer-draft-store.js'
 import { formatArkmeDateTime } from './display-time-zone.js'
 import { arkmeIntlLocale, tr } from './locale.js'
+import {
+  publishLoginDeviceSurfaceRefresh,
+  subscribeLoginDeviceChanges,
+} from './login-device-events.js'
 import { miniAppNotifications } from './miniapp-notification-store.js'
 import { arkmeUi } from './ui-controller.js'
 import type {
   ArkmeMiniAppNotificationRule,
   ArkmeMiniAppNotificationRulesResult,
 } from '../miniapp-notification-contract.js'
-import type { ArkmeTeam } from '../types.js'
+import type { ArkmeSourceItem, ArkmeTeam } from '../types.js'
 import {
   computeMiniAppAuditScore,
   sanitizeLiveDomAuditSnapshot,
@@ -306,7 +311,12 @@ function createMiniAppVisitId(sessionId: string): string {
   return `${sessionId.slice(0, 48)}:${rand}`
 }
 
-const SCOPE_LABELS: Record<string, { title: string; highRisk?: boolean; disclosure?: string }> = {
+const SCOPE_LABELS: Record<string, { title: string; highRisk?: boolean; officialExclusive?: boolean; disclosure?: string }> = {
+  'system:account.devices': {
+    title: '账号登录设备、远程控电脑与授权审计',
+    officialExclusive: true,
+    disclosure: '仅对即我官方团队签名小程序开放：查看全平台登录设备与 30 天隐形授权调用记录，并经宿主弹窗二次确认后执行远程控电脑、下线设备或撤销外部授权。',
+  },
   'storage:private': { title: '小程序私有存储' },
   'storage:team': {
     title: '读写团队共享集合数据',
@@ -1129,6 +1139,34 @@ export function ArkmeMiniAppPlayerModal({
     postReplyToIframe({ v: 1, type: 'event', source: 'host', target: 'web', event: 'ui.hostModalBusy', payload: { busy: pendingConfirm !== undefined || settingsOpen } })
   }, [pendingConfirm, settingsOpen, activeSession.sessionId, reloadSeq])
 
+  // Forward single-connection DeviceControlRealtime changes into verified account-devices MiniApp (debounced).
+  useEffect(() => {
+    if (activeSession.trustTier !== 'system' || activeSession.systemSlug !== 'account-devices') return
+    const auth = arkmeAuthStore.getSnapshot().auth
+    const scope = accountKey?.trim() || (auth?.status === 'authenticated' && auth.userId !== undefined ? `${auth.environment}:${auth.userId}` : '')
+    if (!scope) return
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const unsubscribe = subscribeLoginDeviceChanges(scope, () => {
+      if (timer !== undefined) clearTimeout(timer)
+      timer = setTimeout(() => {
+        timer = undefined
+        if (!iframeReadyRef.current) return
+        postReplyToIframe({
+          v: 1,
+          type: 'event',
+          source: 'host',
+          target: 'web',
+          event: 'device_control.changed',
+          payload: {},
+        }, activeSessionIdRef.current)
+      }, 500)
+    })
+    return () => {
+      unsubscribe()
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }, [activeSession.trustTier, activeSession.systemSlug, activeSession.sessionId, accountKey])
+
   const deliverCollectionChanged = (
     targetSessionId: string,
     collections: string[],
@@ -1284,6 +1322,58 @@ export function ArkmeMiniAppPlayerModal({
             return
           }
         }
+        if (ok && res.openFileTransfer === true) {
+          if (isWindow) {
+            const msg = '请在主窗口「发给自己」对话中发送文件'
+            pushDiag({ method, ok: false, code: 'not_supported', message: msg, durationMs: Math.max(0, Date.now() - startedAt) })
+            postReplyToIframe({
+              v: 1,
+              type: 'response',
+              id: typeof envelope.id === 'string' ? envelope.id : '',
+              source: 'host',
+              target: 'web',
+              method,
+              result: { ok: false, data: null, error: { code: 'not_supported', message: msg }, meta: {} },
+            }, callSessionId)
+            return
+          }
+          try {
+            const target = await callArkme<ArkmeSourceItem>('sources.self-target', {}, signal)
+            if (bridgeGenRef.current !== callGen || activeSessionIdRef.current !== callSessionId) return
+            if (target?.kind === 'send_to_self' && target.sourceRef) {
+              arkmeUi.selectSource(target, true)
+              pushDiag({ method, ok: true, durationMs: Math.max(0, Date.now() - startedAt) })
+              postReplyToIframe(res.reply, callSessionId)
+              onClose()
+              return
+            }
+            const msg = '暂时无法打开「发给自己」对话，请重试'
+            pushDiag({ method, ok: false, code: 'handler_error', message: msg, durationMs: Math.max(0, Date.now() - startedAt) })
+            postReplyToIframe({
+              v: 1,
+              type: 'response',
+              id: typeof envelope.id === 'string' ? envelope.id : '',
+              source: 'host',
+              target: 'web',
+              method,
+              result: { ok: false, data: null, error: { code: 'handler_error', message: msg }, meta: {} },
+            }, callSessionId)
+            return
+          } catch (openErr) {
+            const msg = openErr instanceof Error ? openErr.message : '暂时无法打开「发给自己」对话'
+            pushDiag({ method, ok: false, code: 'handler_error', message: msg, durationMs: Math.max(0, Date.now() - startedAt) })
+            postReplyToIframe({
+              v: 1,
+              type: 'response',
+              id: typeof envelope.id === 'string' ? envelope.id : '',
+              source: 'host',
+              target: 'web',
+              method,
+              result: { ok: false, data: null, error: { code: 'handler_error', message: msg }, meta: {} },
+            }, callSessionId)
+            return
+          }
+        }
         pushDiag({
           method,
           ok,
@@ -1292,6 +1382,19 @@ export function ArkmeMiniAppPlayerModal({
           durationMs: Math.max(0, Date.now() - startedAt),
         })
         postReplyToIframe(res.reply, callSessionId)
+        if (ok && res.refreshSurfaces === true) {
+          const auth = arkmeAuthStore.getSnapshot().auth
+          const scope = accountKey?.trim() || (auth?.status === 'authenticated' && auth.userId !== undefined ? `${auth.environment}:${auth.userId}` : '')
+          if (scope) publishLoginDeviceSurfaceRefresh(scope)
+        }
+        const replyData = (res.reply?.result as { data?: Record<string, unknown> } | undefined)?.data
+        if (ok && (method === 'mp.systemAccount.logoutDevice' || method === 'mp.systemAccount.controlDesktop') && replyData?.is_current === true) {
+          void arkmeAuthStore.refresh().catch(() => undefined)
+          const isSelfLogout = method === 'mp.systemAccount.logoutDevice' || (method === 'mp.systemAccount.controlDesktop' && (envelope.params as Record<string, unknown> | undefined)?.kind === 'logout')
+          if (isSelfLogout) {
+            onClose()
+          }
+        }
         if (ok && method === 'mp.notification.send' && PUBLISHED_MINIAPP_ID_RE.test(activeSession.extensionId)) {
           const auth = arkmeAuthStore.getSnapshot().auth
           if (auth?.status === 'authenticated') {
@@ -3287,7 +3390,23 @@ export function ArkmeMiniAppPlayerModal({
                               disabled={perm.required || grantBusy}
                               onChange={(e) => { void handleTogglePermissionInSettings(perm.scope, e.target.checked) }}
                             />
-                            <span>{info.title}</span>
+                            <span>{tr(info.title)}</span>
+                            {info.officialExclusive && (
+                              <span
+                                data-miniapp-official-scope-badge="true"
+                                style={{
+                                  fontSize: 10,
+                                  fontWeight: 600,
+                                  padding: '1px 6px',
+                                  borderRadius: 999,
+                                  background: 'rgba(37, 99, 235, 0.12)',
+                                  color: '#2563EB',
+                                  whiteSpace: 'nowrap',
+                                }}
+                              >
+                                {tr('官方专属')}
+                              </span>
+                            )}
                           </label>
                           <span style={{ fontSize: 11, color: checked ? '#16A34A' : arkmeTheme.caption }}>
                             {perm.required ? tr('必需') : checked ? tr('已开启') : tr('已关闭')}
