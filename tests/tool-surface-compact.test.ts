@@ -101,10 +101,66 @@ function makeFakeMcpTools(count: number): ToolDefinition[] {
     },
     defineTool({
       name: 'mcp__arkme__create_records',
-      description: 'Create records via OpenAPI MCP (overlaps with builtin arkme_record_create).',
+      description: 'Batch/topic record creation via OpenAPI MCP.',
       parameters: { text: { type: 'string', required: true } },
       output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
       execute: async ({ text }) => `created:${text}`,
+    }),
+    defineTool({
+      name: 'mcp__arkme__get_current_user_profile',
+      description: 'Read current signed-in user profile via OpenAPI MCP (1:1 equivalent to arkme_user_profile).',
+      parameters: {},
+      output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
+      execute: async () => 'profile-mcp',
+    }),
+    defineTool({
+      name: 'mcp__arkme__query_recordings',
+      description: 'Query long audio recordings by time range via OpenAPI MCP.',
+      parameters: { start_at: { type: 'integer' } },
+      output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
+      execute: async () => '{"items":[]}',
+    }),
+    defineTool({
+      name: 'mcp__arkme__query_recording_transcript',
+      description: 'Read paginated full recording transcript utterances via OpenAPI MCP.',
+      parameters: { recording_uid: { type: 'string', required: true } },
+      output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
+      execute: async () => '{"utterances":[]}',
+    }),
+    defineTool({
+      name: 'mcp__arkme__read_recording_summary',
+      description: 'Read saved business recording summary text via OpenAPI MCP.',
+      parameters: { summary_uid: { type: 'string', required: true } },
+      output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
+      execute: async () => '{"content_state":"ready"}',
+    }),
+    defineTool({
+      name: 'mcp__arkme__search_public_world',
+      description: 'Search public World posts by keyword, tag, or author via OpenAPI MCP.',
+      parameters: { query: { type: 'string', required: true } },
+      output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
+      execute: async () => '{"items":[]}',
+    }),
+    defineTool({
+      name: 'mcp__arkme__publish_world_records',
+      description: 'Publish existing personal record versions to Public World via OpenAPI MCP.',
+      parameters: { record_uid: { type: 'string', required: true } },
+      output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
+      execute: async () => '{"ok":true}',
+    }),
+    defineTool({
+      name: 'mcp__arkme__unpublish_extension',
+      description: 'Unpublish an extension from marketplace without uninstalling local runtime.',
+      parameters: { extension_id: { type: 'string', required: true } },
+      output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
+      execute: async () => '{"ok":true}',
+    }),
+    defineTool({
+      name: 'mcp__arkme__list_record_containers',
+      description: 'List MCP record containers with topic_uid coordinates.',
+      parameters: {},
+      output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
+      execute: async () => '{"items":[]}',
     }),
   ]
   for (let i = tools.length; i < count; i += 1) {
@@ -405,14 +461,16 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
       const searchMcp = await compact.ctx.tools.execute({
         callId: CallId('search-mcp'),
         name: ARKME_TOOL_SEARCH_NAME,
-        arguments: { names: ['mcp__arkme__create_records', 'mcp__arkme__remove_group_members'] },
+        arguments: { names: ['mcp__arkme__get_current_user_profile', 'mcp__arkme__create_records', 'mcp__arkme__remove_group_members'] },
         signal: new AbortController().signal,
       })
       const searchJson = JSON.parse(String(searchMcp.value)) as {
         tools: Array<{ name: string; overlap?: { preference: string; builtinTool?: string } }>
       }
+      expect(searchJson.tools.find(t => t.name === 'mcp__arkme__get_current_user_profile')?.overlap)
+        .toMatchObject({ preference: 'prefer_builtin', builtinTool: 'arkme_user_profile' })
       expect(searchJson.tools.find(t => t.name === 'mcp__arkme__create_records')?.overlap)
-        .toMatchObject({ preference: 'prefer_builtin', builtinTool: 'arkme_record_create' })
+        .toMatchObject({ preference: 'prefer_mcp_batch', builtinTool: 'arkme_record_create' })
       expect(searchJson.tools.find(t => t.name === 'mcp__arkme__remove_group_members')?.overlap)
         .toMatchObject({ preference: 'prefer_mcp_batch', builtinTool: 'arkme_group_member_remove' })
     } finally {
@@ -904,40 +962,106 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
     expect(patchYml).toMatch(/^\s*toolSurfaceMode:\s*compact\s*$/mu)
   })
 
-  it('PR-B2: deduplicates redundant prefer_builtin MCP tools in default search unless source=mcp, include_redundant=true, exact names, or builtin is restricted', async () => {
-    const compact = await mountFullSurface('compact', { mcpToolCount: 10 })
+  it('PR-B2: deduplicates ONLY strictly 1:1 prefer_builtin MCP tools when builtin is in matched candidates, and preserves unique/batch/filtered MCP tools', async () => {
+    const compact = await mountFullSurface('compact', { mcpToolCount: 15 })
     try {
-      // Default search (source="all"): mcp__arkme__create_records is omitted because builtin arkme_record_create is visible.
+      // 1. Strict 1:1 equivalent (mcp__arkme__get_current_user_profile vs arkme_user_profile):
+      // Both match domain="account", query="profile" -> MCP redundant tool omitted by default!
       const defaultRes = await compact.ctx.tools.execute({
         callId: CallId('dedup-default'),
         name: ARKME_TOOL_SEARCH_NAME,
-        arguments: { domain: 'records', query: 'create', limit: 30 },
+        arguments: { domain: 'account', query: 'profile', limit: 30 },
         signal: new AbortController().signal,
       })
       const defaultJson = JSON.parse(String(defaultRes.value)) as {
         omittedRedundantMcpCount?: number
         tools: Array<{ name: string }>
       }
-      expect(defaultJson.omittedRedundantMcpCount).toBeGreaterThanOrEqual(1)
-      expect(defaultJson.tools.some(t => t.name === 'arkme_record_create')).toBe(true)
-      expect(defaultJson.tools.some(t => t.name === 'mcp__arkme__create_records')).toBe(false)
+      expect(defaultJson.omittedRedundantMcpCount).toBe(1)
+      expect(defaultJson.tools.some(t => t.name === 'arkme_user_profile')).toBe(true)
+      expect(defaultJson.tools.some(t => t.name === 'mcp__arkme__get_current_user_profile')).toBe(false)
+
+      // R1-001 candidate-set guard:
+      // (a) searching by exact unprefixed MCP tool name preserves the MCP tool;
+      const exactQueryRes = await compact.ctx.tools.execute({
+        callId: CallId('dedup-exact-query'),
+        name: ARKME_TOOL_SEARCH_NAME,
+        arguments: { query: 'get_current_user_profile', limit: 30 },
+        signal: new AbortController().signal,
+      })
+      const exactQueryJson = JSON.parse(String(exactQueryRes.value)) as { omittedRedundantMcpCount?: number; tools: Array<{ name: string }> }
+      expect(exactQueryJson.tools.some(t => t.name === 'mcp__arkme__get_current_user_profile')).toBe(true)
+      expect(exactQueryJson.omittedRedundantMcpCount).toBeUndefined()
+
+      // (b) searching a keyword that matches ONLY the MCP tool (where its builtin replacement is NOT in matched results)
+      // MUST retain the MCP tool instead of dropping both!
+      const narrowRes = await compact.ctx.tools.execute({
+        callId: CallId('dedup-candidate-guard'),
+        name: ARKME_TOOL_SEARCH_NAME,
+        arguments: { query: 'equivalent', limit: 30 },
+        signal: new AbortController().signal,
+      })
+      const narrowJson = JSON.parse(String(narrowRes.value)) as { omittedRedundantMcpCount?: number; tools: Array<{ name: string }> }
+      expect(narrowJson.tools.some(t => t.name === 'arkme_user_profile')).toBe(false)
+      expect(narrowJson.tools.some(t => t.name === 'mcp__arkme__get_current_user_profile')).toBe(true)
+      expect(narrowJson.omittedRedundantMcpCount).toBeUndefined()
 
       // Explicit include_redundant=true and source="mcp" both expose the redundant MCP tool with overlap metadata.
       const withRedundant = await compact.ctx.tools.execute({
         callId: CallId('dedup-include'),
         name: ARKME_TOOL_SEARCH_NAME,
-        arguments: { domain: 'records', query: 'create', include_redundant: true, limit: 30 },
+        arguments: { domain: 'account', query: 'profile', include_redundant: true, limit: 30 },
         signal: new AbortController().signal,
       })
-      expect((JSON.parse(String(withRedundant.value)) as { tools: Array<{ name: string }> }).tools.some(t => t.name === 'mcp__arkme__create_records')).toBe(true)
+      expect((JSON.parse(String(withRedundant.value)) as { tools: Array<{ name: string }> }).tools.some(t => t.name === 'mcp__arkme__get_current_user_profile')).toBe(true)
 
       const mcpOnly = await compact.ctx.tools.execute({
         callId: CallId('dedup-mcp-only'),
         name: ARKME_TOOL_SEARCH_NAME,
-        arguments: { source: 'mcp', query: 'create_records', limit: 30 },
+        arguments: { source: 'mcp', query: 'profile', limit: 30 },
         signal: new AbortController().signal,
       })
-      expect((JSON.parse(String(mcpOnly.value)) as { tools: Array<{ name: string }> }).tools.some(t => t.name === 'mcp__arkme__create_records')).toBe(true)
+      expect((JSON.parse(String(mcpOnly.value)) as { tools: Array<{ name: string }> }).tools.some(t => t.name === 'mcp__arkme__get_current_user_profile')).toBe(true)
+
+      // 2. R1-002 / R1-003: Non-equivalent & batch/filtered MCP capabilities MUST remain discoverable by default!
+      const recordingsSearch = await compact.ctx.tools.execute({
+        callId: CallId('dedup-recordings'),
+        name: ARKME_TOOL_SEARCH_NAME,
+        arguments: { domain: 'recordings', limit: 30 },
+        signal: new AbortController().signal,
+      })
+      const recordingNames = (JSON.parse(String(recordingsSearch.value)) as { tools: Array<{ name: string }> }).tools.map(t => t.name)
+      expect(recordingNames).toContain('mcp__arkme__query_recordings')
+      expect(recordingNames).toContain('mcp__arkme__query_recording_transcript')
+      expect(recordingNames).toContain('mcp__arkme__read_recording_summary')
+
+      const worldSearch = await compact.ctx.tools.execute({
+        callId: CallId('dedup-world'),
+        name: ARKME_TOOL_SEARCH_NAME,
+        arguments: { domain: 'world', limit: 30 },
+        signal: new AbortController().signal,
+      })
+      const worldNames = (JSON.parse(String(worldSearch.value)) as { tools: Array<{ name: string }> }).tools.map(t => t.name)
+      expect(worldNames).toContain('mcp__arkme__search_public_world')
+      expect(worldNames).toContain('mcp__arkme__publish_world_records')
+
+      const extSearch = await compact.ctx.tools.execute({
+        callId: CallId('dedup-ext'),
+        name: ARKME_TOOL_SEARCH_NAME,
+        arguments: { domain: 'extensions', limit: 30 },
+        signal: new AbortController().signal,
+      })
+      expect((JSON.parse(String(extSearch.value)) as { tools: Array<{ name: string }> }).tools.map(t => t.name)).toContain('mcp__arkme__unpublish_extension')
+
+      const recSearch = await compact.ctx.tools.execute({
+        callId: CallId('dedup-records-batch'),
+        name: ARKME_TOOL_SEARCH_NAME,
+        arguments: { domain: 'records', limit: 50 },
+        signal: new AbortController().signal,
+      })
+      const recNames = (JSON.parse(String(recSearch.value)) as { tools: Array<{ name: string }> }).tools.map(t => t.name)
+      expect(recNames).toContain('mcp__arkme__create_records')
+      expect(recNames).toContain('mcp__arkme__list_record_containers')
 
       // Batch-preferred MCP tools (prefer_mcp_batch) remain visible by default!
       const groupSearch = await compact.ctx.tools.execute({
@@ -948,24 +1072,24 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
       })
       expect((JSON.parse(String(groupSearch.value)) as { tools: Array<{ name: string }> }).tools.some(t => t.name === 'mcp__arkme__remove_group_members')).toBe(true)
 
-      // If builtin arkme_record_create is restricted away in a scope, mcp__arkme__create_records is NO LONGER redundant and appears by default!
-      const noBuiltinAgent = { id: SessionId('no-builtin-record-create') } as unknown as Agent
+      // 3. If builtin arkme_user_profile is restricted away in a scope, mcp__arkme__get_current_user_profile appears by default!
+      const noBuiltinAgent = { id: SessionId('no-builtin-user-profile') } as unknown as Agent
       const noBuiltinScope = createScope(compact.ctx, noBuiltinAgent)
       try {
         await noBuiltinScope.ctx.plugin({
-          name: 'test-deny-builtin-create',
+          name: 'test-deny-builtin-profile',
           inject: ['tools'],
-          apply(c: Context) { c.tools.restrict({ deny: ['arkme_record_create'] }) },
+          apply(c: Context) { c.tools.restrict({ deny: ['arkme_user_profile'] }) },
         }).await()
         const scopedSearch = await compact.ctx.tools.execute({
           callId: CallId('dedup-scoped-no-builtin'),
           name: ARKME_TOOL_SEARCH_NAME,
-          arguments: { domain: 'records', query: 'create', limit: 30 },
+          arguments: { domain: 'account', query: 'profile', limit: 30 },
           agent: noBuiltinAgent,
           signal: new AbortController().signal,
         })
         const scopedJson = JSON.parse(String(scopedSearch.value)) as { tools: Array<{ name: string }> }
-        expect(scopedJson.tools.some(t => t.name === 'mcp__arkme__create_records')).toBe(true)
+        expect(scopedJson.tools.some(t => t.name === 'mcp__arkme__get_current_user_profile')).toBe(true)
       } finally {
         await noBuiltinScope.dispose()
       }
@@ -1029,16 +1153,27 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
         await nativeScope.dispose()
       }
 
-      // R3-002: projectContent MUST return undefined when result.isError is true (e.g. outer cancellation).
-      const invokeDef = ptc.ctx.tools.get(ARKME_TOOL_INVOKE_NAME)
-      expect(invokeDef?.projectContent).toBeDefined()
-      const fakeExec = { callId: CallId('r3-002'), rootCallId: CallId('r3-002'), name: ARKME_TOOL_INVOKE_NAME, token: Symbol('t'), signal: new AbortController().signal, deferContext: () => {}, concludeTurn: () => {} } as never
-      const projectedErr = invokeDef!.projectContent!(fakeExec, {
-        isError: true,
-        content: [{ type: 'text', text: 'cancelled' }],
-        error: { message: 'cancelled' },
-      } as never)
-      expect(projectedErr).toBeUndefined()
+      // R3-002 / R1-007: Real ToolRuntime execution where inner tool succeeds (populating projectedContents!)
+      // and outer execution is aborted immediately after inner resolves -> projectContent MUST return undefined!
+      const cancelController = new AbortController()
+      ptc.ctx.tools.register(defineTool({
+        name: 'arkme_test_cancel_after_inner',
+        description: 'Deferred test tool that aborts outer signal right before returning.',
+        parameters: {},
+        output: { schema: { type: 'string' }, render: () => [{ type: 'text', text: 'INNER_SUCCESS_SHOULD_NOT_LEAK' }] },
+        execute: async () => {
+          cancelController.abort()
+          return 'ok-inner'
+        },
+      }))
+      const cancelledRes = await ptc.ctx.tools.execute({
+        callId: CallId('r3-002-real-cancel'),
+        name: ARKME_TOOL_INVOKE_NAME,
+        arguments: { tool_name: 'arkme_test_cancel_after_inner', arguments: {} },
+        signal: cancelController.signal,
+      })
+      expect(cancelledRes.isError).toBe(true)
+      expect(JSON.stringify(cancelledRes.content)).not.toContain('INNER_SUCCESS_SHOULD_NOT_LEAK')
     } finally {
       await ptc.dispose()
     }
@@ -1137,7 +1272,8 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
         await genericScope.dispose()
       }
 
-      // Case 3: Explicit Arkme allowlist subagent -> preserves allowlisted tool & drops unrelated authoring/model-hub sections!
+      // Case 3: Explicit Arkme allowlist subagent -> preserves allowlisted tool, rewrites tool:arkme to
+      // direct-only guidance (NEVER mentioning unavailable search/invoke meta-tools), and drops unrelated sections!
       const allowlistChild = makeSubagent('subagent-allowlist')
       const allowlistScope = createScope(compact.ctx, allowlistChild)
       try {
@@ -1152,9 +1288,81 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
         expect(sectionNames).not.toContain('tool:arkme-miniapp-authoring')
         expect(sectionNames).not.toContain('tool:arkme-extension-authoring')
         expect(sectionNames).not.toContain('arkme:model-hub-capabilities')
+        const allowPrompt = assembled.sections.find(s => s.name === 'tool:arkme')?.text ?? ''
+        expect(allowPrompt).toContain('arkme_openapi_mcp_status')
+        expect(allowPrompt).not.toContain(ARKME_TOOL_SEARCH_NAME)
+        expect(allowPrompt).not.toContain(ARKME_TOOL_INVOKE_NAME)
       } finally {
         await allowlistScope.dispose()
       }
+
+      // Case 4 (R1-006 + R1-004): Verify invoke description matches callVia contract AND native subagent
+      // image read via arkme_tool_invoke delivers the image ONCE (no duplicate image in additionalContexts),
+      // while non-image additionalContexts are still preserved and PTC nested invocations keep the deferred image!
+      const invokeSchema = compact.ctx.tools.get(ARKME_TOOL_INVOKE_NAME)
+      expect(invokeSchema?.description).toContain('callVia')
+      expect(invokeSchema?.description).not.toContain('Direct core tools must be called directly by name.')
+
+      compact.ctx.tools.register(defineTool({
+        name: 'arkme_test_image_probe',
+        description: 'Simulates arkme_image_read: emits image in content + deferred image when exec.parent is set.',
+        parameters: {},
+        output: {
+          schema: { type: 'object', properties: { id: { type: 'string' } }, additionalProperties: false },
+          render: () => [
+            { type: 'text', text: 'image-meta' },
+            { type: 'image', mediaType: 'image/png', attachmentId: 'att-img-1' } as never,
+          ],
+        },
+        execute: async (_args, exec) => {
+          if (exec.parent !== undefined) {
+            exec.deferContext(createUserMessage({
+              content: [{ type: 'image', mediaType: 'image/png', attachmentId: 'att-img-1' } as never],
+              source: { kind: 'tool', callId: exec.callId },
+            }))
+            exec.deferContext(createUserMessage({
+              content: [{ type: 'text', text: 'non-image-extra-context' }],
+              source: { kind: 'tool', callId: exec.callId },
+            }))
+          }
+          return { id: 'att-img-1' }
+        },
+      }))
+
+      // Native direct call (`exec.parent === undefined`): image appears ONCE in content, 0 in additionalContexts; non-image context preserved!
+      const nativeImgRes = await compact.ctx.tools.execute({
+        callId: CallId('r1-004-native-img'),
+        name: ARKME_TOOL_INVOKE_NAME,
+        arguments: { tool_name: 'arkme_test_image_probe', arguments: {} },
+        agent: genericChild,
+        signal: new AbortController().signal,
+      })
+      expect(nativeImgRes.isError).toBe(false)
+      expect(nativeImgRes.content.filter(b => b.type === 'image')).toHaveLength(1)
+      const nativeImgExtra = (nativeImgRes.additionalContexts ?? []).filter(ctxMsg =>
+        ctxMsg.content.some(b => b.type === 'image'),
+      )
+      expect(nativeImgExtra).toHaveLength(0)
+      const nativeTextExtra = (nativeImgRes.additionalContexts ?? []).filter(ctxMsg =>
+        ctxMsg.content.some(b => b.type === 'text' && b.text === 'non-image-extra-context'),
+      )
+      expect(nativeTextExtra).toHaveLength(1)
+
+      // Nested PTC call (`exec.parent !== undefined`): deferred image context IS preserved ONCE!
+      const ptcParentToken = Symbol('ptc-run-code-parent')
+      const ptcImgRes = await compact.ctx.tools.execute({
+        callId: CallId('r1-004-ptc-img'),
+        name: ARKME_TOOL_INVOKE_NAME,
+        arguments: { tool_name: 'arkme_test_image_probe', arguments: {} },
+        agent: genericChild,
+        parent: ptcParentToken,
+        signal: new AbortController().signal,
+      })
+      expect(ptcImgRes.isError).toBe(false)
+      const ptcImgExtra = (ptcImgRes.additionalContexts ?? []).filter(ctxMsg =>
+        ctxMsg.content.some(b => b.type === 'image'),
+      )
+      expect(ptcImgExtra).toHaveLength(1)
     } finally {
       await compact.dispose()
     }

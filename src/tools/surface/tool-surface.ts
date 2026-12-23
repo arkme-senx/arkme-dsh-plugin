@@ -26,6 +26,7 @@ import {
   ARKME_TOOL_INVOKE_NAME,
   ARKME_TOOL_SEARCH_NAME,
   ARKME_TOOL_SURFACE_META_TOOLS,
+  buildCompactAllowlistedToolPrompt,
   buildCompactDisabledMcpPrompt,
   buildCompactSubagentToolPrompt,
   classifyArkmeToolDomain,
@@ -281,22 +282,29 @@ export class ArkmeToolSurface {
 
         // Branch B: Compact discovery requires BOTH arkme_tools_search AND arkme_tool_invoke in scope.
         // If either meta-tool is restricted away (e.g. explicit allowlisted subagent), keep every
-        // allowlisted Arkme tool visible on the wire and only prune unrelated long authoring sections.
+        // allowlisted Arkme tool visible on the wire, rewrite tool:arkme to direct-only allowlist guidance
+        // (never mentioning unavailable meta-tools), and prune unrelated long authoring sections.
         const canUseCompactDiscovery = scopedToolNames.has(ARKME_TOOL_SEARCH_NAME)
           && scopedToolNames.has(ARKME_TOOL_INVOKE_NAME)
         if (!canUseCompactDiscovery) {
-          const hasMiniapp = scopedSchemas.some(schema => schema.name.startsWith('arkme_miniapp_'))
-          const hasExtension = scopedSchemas.some(schema => schema.name.startsWith('arkme_extension_'))
-          const hasModelHub = scopedSchemas.some(schema => classifyArkmeToolDomain(schema.name) === 'model_hub')
-          const filteredSections = assembled.sections.filter(section => {
-            if (section.name === 'tool:arkme-miniapp-authoring' && !hasMiniapp) return false
-            if (section.name === 'tool:arkme-extension-authoring' && !hasExtension) return false
-            if (section.name === MODEL_HUB_CAPABILITIES_SECTION && !hasModelHub) return false
-            return true
-          })
-          return filteredSections.length === assembled.sections.length
-            ? assembled
-            : { ...assembled, sections: filteredSections }
+          const scopedArkmeToolNames = scopedSchemas
+            .filter(schema => isArkmeManagedToolName(schema.name))
+            .map(schema => schema.name)
+            .sort()
+          const hasMiniapp = scopedArkmeToolNames.some(name => name.startsWith('arkme_miniapp_'))
+          const hasExtension = scopedArkmeToolNames.some(name => name.startsWith('arkme_extension_'))
+          const hasModelHub = scopedArkmeToolNames.some(name => classifyArkmeToolDomain(name) === 'model_hub')
+          const allowlistedPrompt = buildCompactAllowlistedToolPrompt(scopedArkmeToolNames)
+          const filteredSections = assembled.sections
+            .filter(section => {
+              if (section.name === 'tool:arkme-openapi-mcp-compact') return false
+              if (section.name === 'tool:arkme-miniapp-authoring' && !hasMiniapp) return false
+              if (section.name === 'tool:arkme-extension-authoring' && !hasExtension) return false
+              if (section.name === MODEL_HUB_CAPABILITIES_SECTION && !hasModelHub) return false
+              return true
+            })
+            .map(section => (section.name === 'tool:arkme' ? { ...section, text: allowlistedPrompt } : section))
+          return { ...assembled, sections: filteredSections }
         }
 
         // Branch C: Compact projection (top-level keeps ~20 core direct + 2 meta; delegated subagents keep
@@ -493,29 +501,49 @@ export class ArkmeToolSurface {
         if (exactNameSet.size > 0) {
           candidates = candidates.filter(entry => exactNameSet.has(entry.schema.name))
         }
-        let omittedRedundantMcpCount = 0
-        if (!includeRedundant) {
-          const deduplicated: CatalogEntry[] = []
-          for (const entry of candidates) {
-            if (entry.source === 'mcp' && entry.overlap?.preference === 'prefer_builtin') {
-              omittedRedundantMcpCount += 1
-              continue
-            }
-            deduplicated.push(entry)
-          }
-          candidates = deduplicated
-        }
-
         const rawQueryLower = rawQuery.toLowerCase()
-        const scored = candidates
+        const allScored = candidates
           .map(entry => ({
             entry,
             score: exactNameSet.size > 0 ? 1000 : scoreEntryMatch(entry, queryTokens, rawQueryLower),
           }))
           .filter(item => item.score > 0)
-          .sort((a, b) => (b.score !== a.score
-            ? b.score - a.score
-            : a.entry.schema.name.localeCompare(b.entry.schema.name)))
+
+        let omittedRedundantMcpCount = 0
+        let scored = allScored
+        if (!includeRedundant) {
+          // Only omit a strictly 1:1 `prefer_builtin` MCP tool when its exact builtin replacement
+          // is ALSO present in the current matched result set (never drop both MCP and builtin!).
+          const matchedBuiltinNames = new Set(
+            allScored
+              .filter(item => item.entry.source === 'builtin')
+              .map(item => item.entry.schema.name),
+          )
+          const deduplicated: typeof allScored = []
+          for (const item of allScored) {
+            const { entry } = item
+            const exactQueryHit = rawQueryLower !== '' && (
+              entry.schema.name.toLowerCase() === rawQueryLower
+              || (entry.source === 'mcp' && entry.schema.name.slice(MANAGED_MCP_PREFIX.length).toLowerCase() === rawQueryLower)
+            )
+            if (
+              !exactQueryHit
+              && entry.source === 'mcp'
+              && entry.overlap?.preference === 'prefer_builtin'
+              && entry.overlap.builtinTool !== undefined
+              && matchedBuiltinNames.has(entry.overlap.builtinTool)
+            ) {
+              omittedRedundantMcpCount += 1
+              continue
+            }
+            deduplicated.push(item)
+          }
+          scored = deduplicated
+        }
+
+        scored = scored.sort((a, b) => (b.score !== a.score
+          ? b.score - a.score
+          : a.entry.schema.name.localeCompare(b.entry.schema.name)))
 
         const pageItems = scored.slice(offset, offset + limit)
         const hasMore = offset + pageItems.length < scored.length
@@ -617,7 +645,8 @@ export class ArkmeToolSurface {
         'Execute one deferred Arkme builtin (arkme_*) or managed OpenAPI MCP (mcp__arkme__*) tool discovered via '
         + `${ARKME_TOOL_SEARCH_NAME}. Dispatches directly through DSH ToolRuntime with identical agent scope, `
         + 'pre/post policies, conversational confirmation, group-governance confirmation, and OpenAPI MCP account '
-        + 'execution fence. Direct core tools must be called directly by name.',
+        + `execution fence. Always follow the callVia field returned by ${ARKME_TOOL_SEARCH_NAME}: call tools marked `
+        + `callVia="direct" directly by name, and call tools marked callVia="${ARKME_TOOL_INVOKE_NAME}" via this tool.`,
       parameters: {
         type: 'object',
         properties: {
@@ -729,7 +758,18 @@ export class ArkmeToolSurface {
           return null
         }
 
+        const innerHasImageContent = inner.content.some(block => block.type === 'image')
         for (const extraContext of inner.additionalContexts ?? []) {
+          // For direct Native tool invocations (`exec.parent === undefined`), `projectedContents` already
+          // delivers `inner.content` (including image blocks) in the tool result; skip redundant image-bearing
+          // deferred contexts emitted for nested PTC callers, while preserving non-image contexts and PTC images!
+          if (
+            exec.parent === undefined
+            && innerHasImageContent
+            && extraContext.content.some(block => block.type === 'image')
+          ) {
+            continue
+          }
           exec.deferContext(extraContext)
         }
         if (inner.concludesTurn) {
