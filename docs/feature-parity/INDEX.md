@@ -1,11 +1,12 @@
-# 跨端功能契约与避坑索引 v100
+# 跨端功能契约与避坑索引 v101
 
-> 最新编辑时间：2026-12-23 17:05 (UTC+08:00)
+> 最新编辑时间：2026-12-23 03:05 (UTC-08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| **桌面端微信/钉钉聊天记录导入官方小程序宿主底座（`strict_isolated` + `bridge 2.5.0` + `_media/archive_*`）与 Phase 2 后台本地导入引擎（`mp.importJob.*`）** | 🧪 Phase 0/2 实现、单测与跨模型评审收敛中（`feat/c20261223-chat-import-miniapp`） | v1 | [miniapp-chat-import-privacy.md](./miniapp-chat-import-privacy.md) | `src/miniapps/{types,validator,desktop-runtime,chat-import-host-bridge,desktop-import-job-manager}.ts`, `src/client/{ArkmeMiniAppPlayerModal,chat-import-miniapp-config}.ts(x)` | 2026-12-23 03:05 |
 | **桌面端旧版「Codex 同步（`team-codex`）」下线、本机 Hook 安全幂等清理与团队 AI 作战看板入口收敛** | 🚀 4 轮跨模型交叉评审 19/19 全量加固 + 插件单测/打包 + `jotmo-team` PROD `#116`（`user_id=11` 验证零 `codex_sync`）全绿（`codex/c20261223-deprecate-team-codex` → `dev` → `master`） | v2 | [team-codex-deprecation.md](./team-codex-deprecation.md) | `src/legacy-team-codex-cleanup.ts`, `src/standalone-core.ts`, `src/index.ts`, `src/client/redesign/contacts/TeamDetailPane.tsx`, `src/client/ArkmeVirtualWorkspace.tsx`, `src/services/excerpt-original.ts` | 2026-12-23 16:05 |
 | **录音设备状态快照详情展示、出站白名单防泄漏与 `mobile_ble` 同步通道补齐（Phase 1）** | 🟢 最终跨模型独立复审 PASS + 双 `typecheck` / 104 项单测全绿（`agy/c20261221-recording-device-snapshot` → `dev`） | v1 | [recording-device-snapshot.md](./recording-device-snapshot.md) | `src/recording-snapshot.ts`, `src/recording-origin-shared.ts`, `src/recording-origin.ts`, `src/services/recording-service.ts`, `src/client/recordings/RecordingSnapshotDialog.tsx` | 2026-12-23 15:02 |
 | **通用小程序特定页面深链基建与桌面端对话直达（`/app/miniapp/<id>?page=...` + `/team/ai-activity` 兼容 + 宿主团队核权 + 全对话面拦截）** | 🚀 专项单测 + `service-architecture` / `rich-content-ui` + `typecheck` / `build` 全绿（`codex/c20261223-miniapp-page-deeplink`） | v1 | [miniapp-page-deeplink.md](./miniapp-page-deeplink.md) | `src/miniapp-deeplink.ts`, `src/client/{miniapp-deeplink-open,ArkmeLinkText,ArkmeMarkdownBody,DeepSeekHarnessSurface,ArkmeMiniAppPlayerHost,miniapp-window,ui-controller}.ts(x)`, `src/services/team-app-service.ts`, `src/host-api.ts` | 2026-12-23 12:50 |

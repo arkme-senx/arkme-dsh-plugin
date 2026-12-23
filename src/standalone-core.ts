@@ -21,6 +21,7 @@ import {
   resolveExtensionTrustedSigningKeys,
 } from './extensions/trusted-signing-keys.js'
 import { ArkmeDesktopMiniAppRuntime, launchSystemBrowserUrl, openTrustedTaskFormExternalUrl } from './miniapps/desktop-runtime.js'
+import { createDesktopChatArchiveBridge } from './miniapps/chat-import-host-bridge.js'
 import { createArkmeDocsSsoCompleteHandler } from './docs-sso-routes.js'
 import { createDefaultDshRemoteSocket } from './dsh-remote/default-socket-factory.js'
 import { ArkmeRemoteRealtimeTransport } from './dsh-remote/realtime-transport.js'
@@ -1381,6 +1382,10 @@ function createArkmeCoreRuntime(params: {
         cacheDirectory: join(stateDirectory, 'miniapp-desktop-preview'),
         fetchImpl: fetchImpl as typeof fetch,
         activityLedger: service.activityLedger,
+        chatArchiveBridge: createDesktopChatArchiveBridge(service),
+      })
+      service.accountScope.subscribe(() => {
+        ownedStandaloneMiniAppRuntime?.purgeSessionsForAccountSwitch()
       })
     }
     return ownedStandaloneMiniAppRuntime

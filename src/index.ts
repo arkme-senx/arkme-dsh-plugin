@@ -58,6 +58,7 @@ import { createArkmeTeamHistoryExportHandler, createArkmeTeamMediaHandler, creat
 import { createArkmeRecordingImportHandler, scavengeRecordingImportTemporaryFiles } from './recording-import-routes.js'
 import { createArkmeVoiceprintEnrollmentHandler } from './voiceprint-routes.js'
 import { createArkmeSecureValueStore, createArkmeSessionStore } from './keychain-store.js'
+import { createDesktopChatArchiveBridge } from './miniapps/chat-import-host-bridge.js'
 import { HttpManagedOpenApiControlPlane } from './openapi-mcp/control-plane.js'
 import { ManagedOpenApiMcpController } from './openapi-mcp/controller.js'
 import { SecureManagedOpenApiCredentialStore } from './openapi-mcp/credential-store.js'
@@ -626,6 +627,10 @@ export function apply(ctx: Context, config: Config): void {
     trustedSigningKeys: resolveExtensionTrustedSigningKeys(config.environment, config.extensionTrustedSigningKeys),
     cacheDirectory: join(stateDirectory, 'miniapp-desktop-preview'),
     activityLedger: service.activityLedger,
+    chatArchiveBridge: createDesktopChatArchiveBridge(service),
+  })
+  service.accountScope.subscribe(() => {
+    miniAppDesktopRuntime.purgeSessionsForAccountSwitch()
   })
   registerArkmeMiniAppTools(
     ctx,

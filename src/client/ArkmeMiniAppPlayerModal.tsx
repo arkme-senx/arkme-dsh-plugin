@@ -1379,6 +1379,31 @@ export function ArkmeMiniAppPlayerModal({
           a.download = typeof params.filename === 'string' && params.filename.trim() !== '' ? params.filename : 'miniapp-image.png'
           a.click()
           showToast('已保存图片到下载目录')
+        } else if (method === 'mp.ui.saveHostMedia' && typeof params.handle === 'string') {
+          const handle = params.handle.trim()
+          const match = /\/_media\/(archive_[a-f0-9]+)$/.exec(handle)
+          const previewBase = activeSession.previewUrl.replace(/\/[^/]*$/, '')
+          if (match) {
+            const downloadUrl = `${previewBase}/_media/${match[1]}`
+            const a = document.createElement('a')
+            a.href = downloadUrl
+            a.download = typeof params.filename === 'string' && params.filename.trim() !== '' ? params.filename.trim() : 'archive-media.bin'
+            a.click()
+            showToast('已开始下载受管原件')
+          } else {
+            showToast('无效的受管媒体句柄')
+          }
+        } else if (method === 'mp.ui.openPhotoGallery' && Array.isArray(params.items)) {
+          const idx = typeof params.initialIndex === 'number' && Number.isFinite(params.initialIndex) ? Math.max(0, Math.trunc(params.initialIndex)) : 0
+          const target = params.items[idx] as { url?: unknown; handle?: unknown } | undefined
+          const rawRef = typeof target?.url === 'string' ? target.url : typeof target?.handle === 'string' ? target.handle : ''
+          const match = /\/_media\/(archive_[a-f0-9]+)$/.exec(rawRef.trim())
+          if (match) {
+            const previewBase = activeSession.previewUrl.replace(/\/[^/]*$/, '')
+            window.open(`${previewBase}/_media/${match[1]}`, '_blank', 'noopener,noreferrer')
+          } else {
+            showToast('正在使用当前窗口浏览原图')
+          }
         }
         return
       }
@@ -3139,11 +3164,18 @@ export function ArkmeMiniAppPlayerModal({
                 </div>
               </div>
             )}
-            <div style={isWindow && devPreviewOpen && geometry.resolvedMode === 'compact'
-              ? { ...styles.viewportWrap, display: 'flex', justifyContent: 'center', background: arkmeTheme.base }
-              : styles.viewportWrap}
+            <div
+              {...(activeSession.privacyTier === 'strict_isolated'
+                ? { 'data-sensitive': 'true', 'data-sentry-block': 'true' }
+                : {})}
+              style={isWindow && devPreviewOpen && geometry.resolvedMode === 'compact'
+                ? { ...styles.viewportWrap, display: 'flex', justifyContent: 'center', background: arkmeTheme.base }
+                : styles.viewportWrap}
             >
               <iframe
+                {...(activeSession.privacyTier === 'strict_isolated'
+                  ? { 'data-sensitive': 'true', 'data-sentry-block': 'true' }
+                  : {})}
                 ref={iframeRef}
                 key={`${activeSession.sessionId}-${reloadSeq}`}
                 src={iframeSrc}
