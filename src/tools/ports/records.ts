@@ -10,7 +10,9 @@ import type {
   ArkmeRecordReeditPreparedContext,
 } from '../../record-reedit-contract.js'
 
-export interface ArkmeRecordToolPort {
+import type { RecordManifestImportPort } from '../../record-manifest-import-contract.js'
+
+export interface ArkmeRecordToolPort extends RecordManifestImportPort {
   recordEditHistoryPage(sourceRef: string, messageActionRef: string, cursorVersion?: number, signal?: AbortSignal): Promise<import('../../record-edit-history.js').ArkmeRecordEditHistoryPage>
   recordRevisionSnapshot(sourceRef: string, messageActionRef: string, revisionUid: string, signal?: AbortSignal): Promise<import('../../record-edit-history.js').ArkmeRecordRevisionSnapshot>
   refreshLatest(): Promise<void>

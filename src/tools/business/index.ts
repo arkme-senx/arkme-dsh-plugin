@@ -64,6 +64,7 @@ import { readImageToolModule } from './media/read-image.js'
 import { fileToolModules } from './media/files.js'
 import { recordingToolModules } from './recordings/index.js'
 import { createRecordToolModule } from './records/create.js'
+import { recordManifestImportToolModule } from './records/import-manifest.js'
 import { reeditRecordToolModule } from './records/reedit.js'
 import { listImagesToolModule } from './records/images.js'
 import { recentRecordsToolModule } from './records/recent.js'
@@ -113,6 +114,7 @@ export const businessToolModules: readonly ArkmeToolModule[] = [
   ...arrangementToolModules,
   listImagesToolModule,
   createRecordToolModule,
+  recordManifestImportToolModule,
   reeditRecordToolModule,
   recordHistoryToolModule,
   ...botToolModules,
