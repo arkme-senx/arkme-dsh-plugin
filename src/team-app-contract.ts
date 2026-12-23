@@ -26,13 +26,15 @@ export type TeamAppOperation = `team.app.${
   | 'local-mark.capabilities' | 'local-mark.list' | 'local-mark.change'
 }`
 export type TeamSide = 'team' | 'external'
-export const TEAM_AVATAR_CACHE_BATCH_SIZE = 8
+export const TEAM_AVATAR_CACHE_BATCH_SIZE = 32
+export const TEAM_AVATAR_MANIFEST_LIMIT = 48
 export interface TeamAvatarCacheHit { base64: string; mimeType: string; imageKey: string }
 export interface TeamAvatarDescriptor { ref: string; key: string }
 /** Presentation-only status; current membership is resolved against the official target by the Host. */
 export interface TeamOfficialMembership { jotmoId: string; isMember: boolean }
 export interface TeamIdentity {
   nickname: string; imageRef?: string; imageKey?: string
+  avatarFallback?: import('./types.js').ArkmeGroupAvatarFallback
   /** Viewer-scoped identity; never a display-name match or a public account id. */
   personKey?: string; personRef?: string; isMe?: boolean
   publicNickname?: string

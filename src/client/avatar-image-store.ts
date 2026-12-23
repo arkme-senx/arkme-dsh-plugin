@@ -30,6 +30,7 @@ export interface ArkmeAvatarImagePort {
 export interface ArkmeAvatarPersistentCache {
   read(scope: string, imageRef: string): Promise<ArkmeAvatarImagePayload | undefined>
   write(scope: string, imageRef: string, payload: ArkmeAvatarImagePayload): Promise<void>
+  clearScope?(scope: string): Promise<void>
 }
 
 /** These references identify immutable bytes, unlike mutable profile references. */
@@ -63,6 +64,7 @@ interface InMemoryArkmeAvatarImageStoreOptions {
   cacheProbeConcurrency?: number
   warmReader?: (imageRef: string, cacheKey: string) => Promise<ArkmeAvatarImagePayload | undefined>
   persistentCache?: ArkmeAvatarPersistentCache
+  canPersistCacheKey?: (cacheKey: string, imageRef: string) => boolean
   now?: () => number
   ttlMillis?: number
   jitterMillis?: number | (() => number)
@@ -252,14 +254,38 @@ export class InMemoryArkmeAvatarImageStore implements ArkmeAvatarImagePort {
       if (generation !== this.generation) throw new Error(AVATAR_IMAGE_SCOPE_CHANGED)
       return refresh && !immutable ? await this.options.reader(entry.reference, true) : await this.options.reader(entry.reference)
     })
-    const persistent = scopeKey !== undefined && isImmutableAvatarRef(imageRef) ? this.options.persistentCache : undefined
+    const canPersist = this.options.canPersistCacheKey
+      ? this.options.canPersistCacheKey(imageRef, entry.reference)
+      : immutable
+    const persistent = scopeKey !== undefined && canPersist ? this.options.persistentCache : undefined
     // Disk hits must not wait for remote readers to release the shared permits.
     const probe = !refresh && (this.options.canProbeCache?.(entry.reference) ?? immutable)
       ? this.options.cachedReader : undefined
     const read = persistent === undefined && probe === undefined ? readRemote() : (async () => {
       const cached = await persistent?.read(scopeKey!, imageRef).catch(() => undefined)
       if (generation !== this.generation) throw new Error(AVATAR_IMAGE_SCOPE_CHANGED)
-      if (cached !== undefined) return cached
+      if (cached !== undefined) {
+        if (!immutable && probe !== undefined && scopeKey !== undefined) {
+          // Non-immutable browser-cached avatars still ping Host local cache in the background
+          // so silent SWR refreshes propagate into RAM and CacheStorage without blocking frame 0.
+          void this.schedule('warm', async () => {
+            if (generation !== this.generation) return undefined
+            return await probe(entry.reference, imageRef)
+          }).then(local => {
+            if (!local || generation !== this.generation) return
+            if (local.dataBase64 === cached.dataBase64 && local.mediaType === cached.mediaType) return
+            const updatedValue = `data:${local.mediaType};base64,${local.dataBase64}`
+            const current = this.entries.get(imageRef)
+            if (current && current.value !== updatedValue) {
+              current.value = updatedValue
+              current.expiresAtMillis = this.now() + this.ttlMillis + Math.max(0, this.jitterMillis())
+              this.notify(imageRef, updatedValue)
+            }
+            void persistent?.write(scopeKey, imageRef, local).catch(() => undefined)
+          }).catch(() => undefined)
+        }
+        return cached
+      }
       const local = probe === undefined ? undefined : await this.schedule('probe', async () => {
         if (generation !== this.generation) throw new Error(AVATAR_IMAGE_SCOPE_CHANGED)
         return await probe(entry.reference, imageRef)

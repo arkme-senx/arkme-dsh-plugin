@@ -33,6 +33,7 @@ import type {
   ArkmeUploadedAsset,
 } from '../types.js'
 import { ProfileService } from './profile-service.js'
+import { trustedAvatarImageUrl } from './avatar-url-policy.js'
 import { SelfRoleAvatarStore, MAX_SELF_ROLE_AVATAR_BYTES } from '../self-role-avatar-store.js'
 import { isRecordDynamicPhotoMotion, recordDynamicPhotoGroups } from './dynamic-photo.js'
 import { normalizeStickerMeta } from '../sticker-pack-contract.js'
@@ -172,11 +173,11 @@ const IMAGE_CACHE_MAX_ENTRIES = 64
 const IMAGE_DOWNLOAD_CONCURRENCY = 4
 const RECORD_CONTENT_FILE_ROLE_BACKGROUND_SOUND = 4
 
-function avatarThumbnailStorageKey(imageRef: string): string {
+export function avatarThumbnailStorageKey(imageRef: string): string {
   return `${AVATAR_THUMBNAIL_PREFIX}${imageRef}`
 }
 
-async function createAvatarThumbnail(image: ArkmeImageBytes): Promise<ArkmeImageBytes | undefined> {
+export async function createAvatarThumbnail(image: ArkmeImageBytes): Promise<ArkmeImageBytes | undefined> {
   if (image.bytes <= AVATAR_THUMBNAIL_SOURCE_THRESHOLD_BYTES || image.mediaType === 'image/gif') return undefined
   try {
     const sharp = await loadOptionalSharp()
@@ -456,19 +457,7 @@ function audioObjectPathPart(value: string): string | undefined {
 }
 
 function trustedSignedImageUrl(environment: 'test' | 'prod', raw: string): URL {
-  let parsed: URL
-  try { parsed = new URL(raw.trim()) }
-  catch (error) {
-    throw new ArkmePluginError('image-ref-invalid', 'Arkme头像授权地址无效', false, 400, { cause: error })
-  }
-  const signature = parsed.searchParams.get('x-oss-signature')?.trim() ?? ''
-  const cdnAuthKey = allowedCdnMediaHost(environment, parsed.hostname) ? (parsed.searchParams.get('auth_key')?.trim() ?? '') : ''
-  if (parsed.protocol !== 'https:' || parsed.username !== '' || parsed.password !== '' || parsed.hash !== ''
-    || !allowedSignedImageHost(environment, parsed.hostname) || parsed.pathname.replace(/^\/+/, '') === ''
-    || (signature === '' && cdnAuthKey === '')) {
-    throw new ArkmePluginError('image-sign-target-rejected', 'Arkme头像授权目标不受信任', false, 502)
-  }
-  return parsed
+  return trustedAvatarImageUrl(environment, raw, { requireStorageSignature: true })
 }
 
 function trustedCdnRedirectTarget(environment: 'test' | 'prod', rawLocation: string, baseUrl: URL): URL {

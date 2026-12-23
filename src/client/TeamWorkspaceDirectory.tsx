@@ -28,7 +28,8 @@ import {readTeamDirectory,subscribeTeamDirectory} from './team-conversation-dire
 import {openedTeamConversations} from './team-opened-conversations.js'
 import {mergeTeamWorkspaceRows,teamWorkspaceTarget} from './team-workspace-rows.js'
 import {TeamPreviewRetryScheduler} from './team-preview-retry.js'
-import {evictTeamWorkspaceCacheEntry,isTeamWorkspaceCacheFresh,isValidTeamWorkspacePage,markTeamWorkspaceCacheDirty,readTeamWorkspaceCache,subscribeTeamWorkspaceCache,teamWorkspaceCacheGeneration,updateTeamWorkspaceCacheInvites,updateTeamWorkspaceCachePins,writeTeamWorkspaceCache,type TeamWorkspaceCacheEntry} from './team-workspace-cache.js'
+import {warmTeamWorkspaceAvatars} from './team-avatar-image-runtime.js'
+import {evictTeamWorkspaceCacheEntry,hasResolvedGroupAvatar,isTeamWorkspaceCacheFresh,isValidTeamWorkspacePage,markTeamWorkspaceCacheDirty,mergeTeamWorkspaceGroupAvatars,readTeamWorkspaceCache,subscribeTeamWorkspaceCache,teamWorkspaceCacheGeneration,updateTeamWorkspaceCacheInvites,updateTeamWorkspaceCachePins,writeTeamWorkspaceCache,type TeamWorkspaceCacheEntry} from './team-workspace-cache.js'
 import {TeamChannelPrewarmer} from './team-channel-prewarm.js'
 
 /** One server cursor owns the mixed stream. Client rows are presentation only. */
@@ -38,7 +39,7 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
   if(initialCached.current===undefined)initialCached.current=readTeamWorkspaceCache(accountKey,initialChannel?.jotmoId,teamRef)??null
   const [channel,setChannel]=useState(initialChannel),[rows,setRows]=useState<TeamWorkspaceEntry[]>(()=>initialCached.current?.rows??[]),[page,setPage]=useState<TeamWorkspacePage|undefined>(()=>initialCached.current?.page),[loading,setLoading]=useState(false),[error,setError]=useState(''),[pinRows,setPinRows]=useState<TeamWorkspaceEntry[]>(()=>initialCached.current?.pinRows??[]),[showRemoved,setShowRemoved]=useState(false)
   const [invites,setInvites]=useState<TeamGroupInvite[]>(()=>initialCached.current?.invites??[]),[inviteBusy,setInviteBusy]=useState(''),[subscriptionsOpen,setSubscriptionsOpen]=useState(false)
-  const controller=useRef<AbortController>(),lifecycle=useRef<AbortController>(),refreshPending=useRef(false),latest=useRef<TeamWorkspacePage|undefined>(initialCached.current?.page),rowsRef=useRef<TeamWorkspaceEntry[]>(initialCached.current?.rows??[]),syncedAtRef=useRef<number>(initialCached.current?.fetchedAt??0),channelRef=useRef<TeamChannel|undefined>(initialChannel),scroll=useRef<HTMLDivElement>(null),sentinel=useRef<HTMLDivElement>(null),restored=useRef(false)
+  const controller=useRef<AbortController>(),lifecycle=useRef<AbortController>(),refreshPending=useRef(false),latest=useRef<TeamWorkspacePage|undefined>(initialCached.current?.page),rowsRef=useRef<TeamWorkspaceEntry[]>(initialCached.current?.rows??[]),syncedAtRef=useRef<number>(initialCached.current?.fetchedAt??0),channelRef=useRef<TeamChannel|undefined>(initialChannel),scroll=useRef<HTMLDivElement>(null),sentinel=useRef<HTMLDivElement>(null),restored=useRef(false),groupAvatarRetryTimer=useRef<ReturnType<typeof setTimeout>>(),groupAvatarRetryAttempted=useRef(false)
   channelRef.current=channel
   const previewRetry=useRef<TeamPreviewRetryScheduler>()
   if(!previewRetry.current)previewRetry.current=new TeamPreviewRetryScheduler()
@@ -102,11 +103,13 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
       // where the groups source is transiently unavailable (keep them visible alongside the alert/retry strip).
       const preserveCachedGroups=!more&&!next.complete&&!next.resetRequired&&Array.isArray(next.unavailableSources)&&next.unavailableSources.includes('groups')
       const preservedGroups=preserveCachedGroups?rowsRef.current.filter(row=>row.kind==='group'):[]
-      const mergedRows=[...new Map([...(more&&!next.resetRequired?rowsRef.current:preservedGroups),...next.items].map(row=>[row.key,row])).values()]
+      const incomingItems=next.resetRequired?next.items:mergeTeamWorkspaceGroupAvatars(rowsRef.current,next.items)
+      const mergedRows=[...new Map([...(more&&!next.resetRequired?rowsRef.current:preservedGroups),...incomingItems].map(row=>[row.key,row])).values()]
       const normalizedPage:TeamWorkspacePage={...next,items:mergedRows}
       latest.current=normalizedPage;setPage(normalizedPage)
       rowsRef.current=mergedRows
       setRows(mergedRows)
+      warmTeamWorkspaceAvatars(accountKey,mergedRows)
       if(next.resetRequired) {
         evictTeamWorkspaceCacheEntry(accountKey,channelRef.current?.jotmoId,teamRef)
       } else if(next.complete) {
@@ -117,6 +120,17 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
       if(!more){
         const customerConversations=mergedRows.filter((row):row is Extract<TeamWorkspaceEntry,{kind:'customer'}>=>row.kind==='customer').map(row=>row.conversation)
         previewRetry.current?.reconcile(customerConversations,()=>{void load(false)})
+        const missingGroupAvatar=!next.resetRequired&&next.complete&&mergedRows.some(row=>row.kind==='group'&&!hasResolvedGroupAvatar(row.source))
+        if(missingGroupAvatar&&!groupAvatarRetryAttempted.current&&groupAvatarRetryTimer.current===undefined){
+          groupAvatarRetryAttempted.current=true
+          groupAvatarRetryTimer.current=setTimeout(()=>{
+            groupAvatarRetryTimer.current=undefined
+            if(!lifecycle.current?.signal.aborted)void load(false)
+          },3_000)
+        } else if(!missingGroupAvatar&&groupAvatarRetryTimer.current!==undefined){
+          clearTimeout(groupAvatarRetryTimer.current)
+          groupAvatarRetryTimer.current=undefined
+        }
       }
     } catch(e) {
       if(request.signal.aborted)return
@@ -163,6 +177,9 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
     const cached=readTeamWorkspaceCache(accountKey,channel?.jotmoId,teamRef)
     if(cached&&!latest.current){
       latest.current=cached.page;rowsRef.current=cached.rows;syncedAtRef.current=cached.fetchedAt;setPage(cached.page);setRows(cached.rows);setPinRows(cached.pinRows);setInvites(cached.invites)
+      warmTeamWorkspaceAvatars(accountKey,cached.rows)
+    } else if (rowsRef.current.length > 0) {
+      warmTeamWorkspaceAvatars(accountKey,rowsRef.current)
     }
     const stopCache=subscribeTeamWorkspaceCache(accountKey,channel?.jotmoId,teamRef,()=>{
       if(disposed||controller.current)return
@@ -178,7 +195,8 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
   },[accountKey,teamRef,channel?.jotmoId])
   useEffect(()=>{
     // The parent key owns account/team state; rotating sealed refs only refresh rows.
-    const life=new AbortController();lifecycle.current=life;refreshPending.current=false
+    const life=new AbortController();lifecycle.current=life;refreshPending.current=false;groupAvatarRetryAttempted.current=false
+    if(groupAvatarRetryTimer.current!==undefined){clearTimeout(groupAvatarRetryTimer.current);groupAvatarRetryTimer.current=undefined}
     const nextMountKey=`${accountKey}\u0000${teamRef}`
     if(mountedKeyRef.current!==nextMountKey){
       mountedKeyRef.current=nextMountKey
@@ -209,7 +227,7 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
     const stopWorkspace=subscribeTeamWorkspaceChanges((account,canonicalGroupKey)=>{if(account===accountKey){markTeamWorkspaceCacheDirty(accountKey,canonicalGroupKey);void load();void loadInvites(life.signal)}})
     const focus=()=>{void load();void loadInvites(life.signal)},timer=setInterval(()=>{if(document.visibilityState==='visible')void load()},60_000)
     window.addEventListener('focus',focus)
-    return()=>{life.abort();controller.current?.abort();controller.current=undefined;refreshPending.current=false;previewRetry.current?.reset();stop();stopWorkspace();clearInterval(timer);window.removeEventListener('focus',focus)}
+    return()=>{life.abort();controller.current?.abort();controller.current=undefined;refreshPending.current=false;if(groupAvatarRetryTimer.current!==undefined){clearTimeout(groupAvatarRetryTimer.current);groupAvatarRetryTimer.current=undefined};previewRetry.current?.reset();stop();stopWorkspace();clearInterval(timer);window.removeEventListener('focus',focus)}
   },[accountKey,teamRef,load,loadInvites])
   useLayoutEffect(()=>{
     if((!page&&!allRows.length)||!channel||restored.current||!scroll.current)return
