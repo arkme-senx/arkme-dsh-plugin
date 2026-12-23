@@ -1,4 +1,4 @@
-// PARITY_SPEC: docs/feature-parity/desktop-dsh-login-path-and-miniapp-ux.md, docs/feature-parity/runtime-inplace-refresh.md, docs/feature-parity/desktop-restart-instant-restore.md, docs/feature-parity/team-codex-deprecation.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+// PARITY_SPEC: docs/feature-parity/desktop-dsh-login-path-and-miniapp-ux.md, docs/feature-parity/desktop-proxy-im-latency.md, docs/feature-parity/runtime-inplace-refresh.md, docs/feature-parity/desktop-restart-instant-restore.md, docs/feature-parity/team-codex-deprecation.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { createHash, randomBytes } from 'node:crypto'
 import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib'
 import { validateSessionEventData, validateSurfaceMetadata } from '@deepseek-ai/dsh-session/surface'
 import { ArkmePluginError, ArkmeService } from './arkme-service.js'
-import { createArkmePooledFetch, tryConfigureIpv4FirstDns } from './services/http-transport.js'
+import { createArkmePooledFetch, isArkmePooledFetch, tryConfigureIpv4FirstDns, type ArkmePooledFetch } from './services/http-transport.js'
 import { setHarnessNodeModulesPath } from './services/sharp-loader.js'
 import { AppMigrationManager, migrationStateRoot } from './app-migration.js'
 import { DshAccountSessions } from './dsh-remote/account-sessions.js'
@@ -127,6 +127,8 @@ export interface StandaloneCoreOptions {
   webRealtimePauseIdleMs?: number
   /** Optional custom fetch implementation (primarily for deterministic testing). */
   fetchImpl?: FetchLike
+  /** Optional pooled transport factory for lifecycle observability in tests (defaults to createArkmePooledFetch). */
+  createPooledFetch?: () => ArkmePooledFetch
   /** Optional custom session store for desktop mode (primarily for cross-platform testing). */
   sessionStore?: ArkmeSessionStore
   /** Optional custom pending-binding session store for desktop mode testing. */
@@ -154,6 +156,7 @@ export interface StandaloneCoreHandle {
   readonly url: string
   readonly controlToken: string
   readonly webMode: boolean
+  readonly transportMode: 'pooled' | 'injected' | 'global'
   setDshEngineTarget(target: DshEngineProxyTarget | undefined): void
   getDshEngineTarget(): DshEngineProxyTarget | undefined
   close(): Promise<void>
@@ -808,7 +811,7 @@ function createArkmeCoreRuntime(params: {
   cookieSecret?: string | Buffer
   secureCookies: boolean
   screenshotEditor?: Buffer
-  fetchImpl: FetchLike
+  fetchImpl?: FetchLike
   sessionStore?: ArkmeSessionStore
   pendingSessionStore?: ArkmeSessionStore
   openLocalPath?: (path: string, signal: AbortSignal) => Promise<void>
@@ -842,7 +845,7 @@ function createArkmeCoreRuntime(params: {
   tryConfigureIpv4FirstDns()
   const fetchMocked = typeof fetch === 'function' && 'mock' in fetch
   const ownedPooledFetch = providedFetchImpl === undefined && !fetchMocked ? createArkmePooledFetch() : undefined
-  const fetchImpl = providedFetchImpl ?? ownedPooledFetch
+  const fetchImpl: FetchLike = providedFetchImpl ?? ownedPooledFetch ?? fetch
 
   const stateStore = new ArkmeStateStore(stateDirectory)
   const localDatabase = new ArkmeLocalDatabase(stateDirectory, stateStore)
@@ -1577,7 +1580,23 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
   const keychainPrefix = hostPolicy.credentialServicePrefix ?? 'com.senqisi.dsh-arkme'
   const routePath = '/arkme-self/api'
   const controlToken = options.controlToken ?? (process.env.ARKME_CORE_CONTROL_TOKEN?.trim() || `core-${Date.now()}-${Math.random().toString(16).slice(2)}`)
-  const fetchImpl: FetchLike = options.fetchImpl ?? fetch
+  tryConfigureIpv4FirstDns()
+  const fetchMocked = typeof fetch === 'function' && 'mock' in fetch
+  const createPool = options.createPooledFetch ?? createArkmePooledFetch
+  const sharedPooledFetch = options.fetchImpl === undefined && !fetchMocked ? createPool() : undefined
+  const runtimeFetchImpl: FetchLike | undefined = options.fetchImpl ?? sharedPooledFetch
+  const transportMode: 'pooled' | 'injected' | 'global' = options.fetchImpl !== undefined
+    ? 'injected'
+    : sharedPooledFetch !== undefined
+      ? 'pooled'
+      : 'global'
+  console.info('dsh-arkme: standalone_core_transport', {
+    environment,
+    webMode,
+    transport: transportMode,
+    pooled: isArkmePooledFetch(runtimeFetchImpl),
+    envProxyEnabled: process.env.NODE_USE_ENV_PROXY === '1',
+  })
   const cookieSecret = webMode
     ? (options.cookieSecret ?? (process.env.ARKME_WEB_COOKIE_SECRET?.trim() || randomBytes(32)))
     : undefined
@@ -1793,7 +1812,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
       cookieSecret: cookieSecret!,
       secureCookies,
       ...(screenshotEditor ? { screenshotEditor } : {}),
-      fetchImpl,
+      ...(runtimeFetchImpl === undefined ? {} : { fetchImpl: runtimeFetchImpl }),
     })
     const entry: WebSessionEntry = { sid, runtime, lastActiveAt: Date.now(), inFlightRequests: 0 }
     webRuntimes.set(sid, entry)
@@ -2407,53 +2426,64 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
     server!.listen(targetPort, host)
   })
 
-  if (options.port !== undefined) {
-    boundPort = await listenOnPort(options.port)
-  } else if (
-    options.preferredPort !== undefined
-    && Number.isSafeInteger(options.preferredPort)
-    && options.preferredPort > 0
-    && options.preferredPort <= 65_535
-  ) {
-    try {
-      boundPort = await listenOnPort(options.preferredPort)
-    } catch (error) {
-      const code = error !== null && typeof error === 'object' && 'code' in error
-        ? (error as NodeJS.ErrnoException).code
-        : undefined
-      if (code === 'EADDRINUSE' || code === 'EACCES') {
-        boundPort = await listenOnPort(0)
-      } else {
-        throw error
+  try {
+    if (options.port !== undefined) {
+      boundPort = await listenOnPort(options.port)
+    } else if (
+      options.preferredPort !== undefined
+      && Number.isSafeInteger(options.preferredPort)
+      && options.preferredPort > 0
+      && options.preferredPort <= 65_535
+    ) {
+      try {
+        boundPort = await listenOnPort(options.preferredPort)
+      } catch (error) {
+        const code = error !== null && typeof error === 'object' && 'code' in error
+          ? (error as NodeJS.ErrnoException).code
+          : undefined
+        if (code === 'EADDRINUSE' || code === 'EACCES') {
+          boundPort = await listenOnPort(0)
+        } else {
+          throw error
+        }
       }
+    } else {
+      boundPort = await listenOnPort(0)
     }
-  } else {
-    boundPort = await listenOnPort(0)
-  }
 
-  if (!webMode) {
-    desktopRuntime = createArkmeCoreRuntime({
-      ...(options.miniAppDesktopRuntime ? { miniAppDesktopRuntime: options.miniAppDesktopRuntime } : {}),
-      environment,
-      stateDirectory,
-      dshHome,
-      ...(appVersion ? { appVersion } : {}),
-      keychainPrefix,
-      routePath,
-      boundPort,
-      allowNonLoopback,
-      ...(allowedOrigins ? { allowedOrigins } : {}),
-      webMode: false,
-      secureCookies: false,
-      ...(screenshotEditor ? { screenshotEditor } : {}),
-      ...(options.sessionStore ? { sessionStore: options.sessionStore } : {}),
-      ...(options.pendingSessionStore ? { pendingSessionStore: options.pendingSessionStore } : {}),
-      ...(options.openLocalPath ? { openLocalPath: options.openLocalPath } : {}),
-      ...(options.openExternalUrl ? { openExternalUrl: options.openExternalUrl } : {}),
-      ...(options.createTimelineCache ? { createTimelineCache: options.createTimelineCache } : {}),
-      ...(options.legacyTeamCodexCleanup ? { legacyTeamCodexCleanup: options.legacyTeamCodexCleanup } : {}),
-      fetchImpl,
-    })
+    if (!webMode) {
+      desktopRuntime = createArkmeCoreRuntime({
+        ...(options.miniAppDesktopRuntime ? { miniAppDesktopRuntime: options.miniAppDesktopRuntime } : {}),
+        environment,
+        stateDirectory,
+        dshHome,
+        ...(appVersion ? { appVersion } : {}),
+        keychainPrefix,
+        routePath,
+        boundPort,
+        allowNonLoopback,
+        ...(allowedOrigins ? { allowedOrigins } : {}),
+        webMode: false,
+        secureCookies: false,
+        ...(screenshotEditor ? { screenshotEditor } : {}),
+        ...(options.sessionStore ? { sessionStore: options.sessionStore } : {}),
+        ...(options.pendingSessionStore ? { pendingSessionStore: options.pendingSessionStore } : {}),
+        ...(options.openLocalPath ? { openLocalPath: options.openLocalPath } : {}),
+        ...(options.openExternalUrl ? { openExternalUrl: options.openExternalUrl } : {}),
+        ...(options.createTimelineCache ? { createTimelineCache: options.createTimelineCache } : {}),
+        ...(options.legacyTeamCodexCleanup ? { legacyTeamCodexCleanup: options.legacyTeamCodexCleanup } : {}),
+        ...(runtimeFetchImpl === undefined ? {} : { fetchImpl: runtimeFetchImpl }),
+      })
+    }
+  } catch (error) {
+    sharedPooledFetch?.dispose()
+    if (server.listening) {
+      await new Promise<void>(resolve => {
+        server.close(() => { resolve() })
+        server.closeAllConnections?.()
+      })
+    }
+    throw error
   }
 
   const webSweepTimer = webMode
@@ -2548,6 +2578,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
       const entries = [...webRuntimes.values()]
       webRuntimes.clear()
       await Promise.all(entries.map(entry => entry.runtime.close().catch(() => undefined)))
+      sharedPooledFetch?.dispose()
       await new Promise<void>(resolve => {
         server!.close(() => { resolve() })
         server!.closeAllConnections?.()
@@ -2561,6 +2592,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
     url: `http://${host}:${String(boundPort)}/`,
     controlToken,
     webMode,
+    transportMode,
     setDshEngineTarget(target) {
       if (webMode) return
       dshTarget = target

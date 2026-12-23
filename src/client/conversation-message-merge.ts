@@ -232,6 +232,52 @@ export class ArkmeConversationMessageMergeOwner extends ConfirmedSendRetentionOw
     if (this.submissions.get(key)?.pending) this.submissions.delete(key)
   }
 
+  /** Read-only check for whether a live canonical delta has already confirmed a pending submission. */
+  confirmedSubmission(
+    sourceKey: string,
+    originalUid: string,
+    relationUid?: string,
+  ): ArkmeTimelineItem | undefined {
+    const entry = this.submissions.get(`${sourceKey}\0${originalUid}`)
+    if (entry === undefined || entry.removed) return undefined
+    const relationMatches = !relationUid || !entry.item.timelineOrderTie || entry.item.timelineOrderTie === relationUid
+    return entry.item.status === 1 && entry.item.timelineEventId !== undefined && relationMatches
+      ? entry.item
+      : undefined
+  }
+
+  /** Settle a definitely-not-written send without erasing a canonical live delta that arrived first. */
+  settleNotWritten(
+    sourceKey: string,
+    originalUid: string,
+    relationUid?: string,
+  ): { confirmed: boolean; item?: ArkmeTimelineItem } {
+    const key = `${sourceKey}\0${originalUid}`
+    const entry = this.submissions.get(key)
+    if (entry === undefined || entry.removed) {
+      this.submissions.delete(key)
+      return { confirmed: false }
+    }
+    const relationMatches = !relationUid || !entry.item.timelineOrderTie || entry.item.timelineOrderTie === relationUid
+    if (entry.item.status === 1 && entry.item.timelineEventId !== undefined && relationMatches) {
+      entry.pending = false
+      entry.expiresAtMillis = Date.now() + ARKME_CONVERSATION_TIMELINE_FRESH_MILLIS * 4
+      return { confirmed: true, item: entry.item }
+    }
+    this.submissions.delete(key)
+    return { confirmed: false }
+  }
+
+  /** Discard only a local failed/uncertain submission without touching confirmed rows or other relations. */
+  discardFailedSubmission(sourceKey: string, originalUid: string, relationUid?: string): boolean {
+    const key = `${sourceKey}\0${originalUid}`
+    const entry = this.submissions.get(key)
+    if (entry === undefined || entry.pending || conversationMessageSendFailure(entry.item) === undefined) return false
+    if (relationUid !== undefined && entry.relationUid !== undefined && entry.relationUid !== relationUid) return false
+    this.submissions.delete(key)
+    return true
+  }
+
   fail(sourceKey: string, originalUid: string, message: string, uncertain: boolean, current: ArkmeTimelineItem[]): ArkmeTimelineItem[] {
     const entry = this.submissions.get(`${sourceKey}\0${originalUid}`)
     if (!entry || entry.removed) { this.releasePending(sourceKey, originalUid); return current }

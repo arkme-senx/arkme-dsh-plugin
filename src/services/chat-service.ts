@@ -1,4 +1,4 @@
-// PARITY_SPEC: docs/feature-parity/background-sound-progressive-status.md@v1 | docs/feature-parity/member-join-display-name.md@v1 | docs/feature-parity/historical-sender-avatar.md@v2
+// PARITY_SPEC: docs/feature-parity/background-sound-progressive-status.md@v1 | docs/feature-parity/member-join-display-name.md@v1 | docs/feature-parity/historical-sender-avatar.md@v2 | docs/feature-parity/desktop-proxy-im-latency.md@v3
 import { currentProfileRecordSnapshot, firstHistoricalAvatarSnapshotRef } from '../record-sender-snapshot.js'
 import { ChatReadRecovery } from '../chat-read-recovery.js'
 import {
@@ -9,7 +9,7 @@ import {
 import { ConversationRecallOwner, recallChatCodec, recallUnavailableError } from './conversation-recall-service.js'
 import type { RecallCommand } from '../conversation-recall.js'
 import { projectRecordingShare } from './recording-share.js'
-import { isBackendRouteUnavailable } from './service-error.js'
+import { isBackendRouteUnavailable, withNotWrittenOutcome } from './service-error.js'
 import { groupInteractionTrace, groupInteractionTraceKey, groupInteractionTraceEnabled } from '../group-interaction-diagnostics.js'
 import { readExtensionSummaryBatch } from '../message-extension-summary.js'
 import type { PendingAttachment } from './progressive-attachments.js'
@@ -18,7 +18,7 @@ import { recordExcerptPresentation, type RecordExcerpt } from '../record-excerpt
 import { snapshotDateLabel, snapshotMovement, snapshotWeatherText, snapshotPositionLabel } from '../record-snapshot-presentation.js'
 import {requireFrozenTeamSendTime} from './group-representation.js'
 import {GroupRepresentationCodec, readTeamRepresentationDisplay,bindGroupSourceRepresentation} from './group-representation.js'
-import type {TeamRepresentationSelection} from '../team-group-contract.js'
+import type { TeamRepresentationSelection, TeamRepresentationSnapshot } from '../team-group-contract.js'
 
 import { commonGroupChanges } from './common-group-service.js'
 import { sealPersonSourcesCursor, openPersonSourcesCursor, type PersonRecordSourcesPage, type PersonSourcesCursor } from '../person-records.js'
@@ -4863,6 +4863,123 @@ nextPublic = next
     }
   }
 
+  private async cachedExtensionSenderProfile(session: ArkmeSessionCredentials): Promise<{
+    displayName: string
+    avatarRef: string
+    stableAvatar: string | undefined
+    senderSnapshot: { avatar?: string; nickname?: string } | undefined
+  }> {
+    if (typeof this.profile.cachedProfileForSend === 'function') {
+      const cached = await this.profile.cachedProfileForSend(session.userId)
+      const senderSnapshot = currentProfileRecordSnapshot(cached)
+      const stableAvatar = senderSnapshot?.avatar
+      return {
+        displayName: cached?.nickname.trim() || cached?.displayName.trim() || '我',
+        avatarRef: cached?.avatarRef.trim() ?? '',
+        stableAvatar: stableAvatar && stableAvatar !== '' ? stableAvatar : undefined,
+        senderSnapshot,
+      }
+    }
+    const profileSnapshot = await this.profile.refreshProfile()
+    const profile = profileSnapshot.profile
+    if (profile === null) throw new ArkmePluginError('profile-unavailable', '无法读取当前 Arkme 账号资料', true, 400, { writeOutcome: 'not_written' })
+    const senderSnapshot = currentProfileRecordSnapshot(profile)
+    const stableAvatar = senderSnapshot?.avatar
+    return {
+      displayName: profile.nickname.trim() || profile.displayName.trim() || '我',
+      avatarRef: profile.avatarRef.trim(),
+      stableAvatar: stableAvatar && stableAvatar !== '' ? stableAvatar : undefined,
+      senderSnapshot,
+    }
+  }
+
+  private async reconcileUncertainChatExtensionCreate(
+    source: ArkmeSourceRefPayload,
+    chatSessionUid: string,
+    parentRecordUid: string,
+    recordUid: string,
+    relationUid: string,
+    selectedRepresentation: Record<string, unknown> | undefined,
+    options: {
+      speakAsPersonal?: boolean
+      thoughtReplyRef?: string
+      privateThoughtReplyRef?: string
+      signal?: AbortSignal
+    },
+    session: ArkmeSessionCredentials,
+    originalError: ArkmePluginError,
+  ): Promise<Record<string, unknown> | undefined> {
+    if (options.signal?.aborted) return undefined
+    const receiptTimeout = AbortSignal.timeout(5_000)
+    const receiptSignal = options.signal ? AbortSignal.any([options.signal, receiptTimeout]) : receiptTimeout
+    const { useDelegation } = this.resolveDelegatedSendMode(source, selectedRepresentation, options.speakAsPersonal)
+    const receiptOptions: ArkmeRemoteRequestOptions & { refreshOnUnauthorized?: boolean } = {
+      lane: 'interactive-read',
+      bypassCache: true,
+      cacheMs: 0,
+      requestTimeoutMs: 5_000,
+      refreshOnUnauthorized: false,
+      ...(useDelegation && source.groupDelegation ? { chatAccessRef: source.groupDelegation.accessRef } : {}),
+    }
+    let receipt: Record<string, unknown>
+    try {
+      receipt = await this.runtime.authenticatedChatPost<Record<string, unknown>>(
+        '/api/v1/chats/records/receipt/get',
+        { chat_session_uid: chatSessionUid, record_uid: recordUid, rel_uid: relationUid },
+        session,
+        receiptSignal,
+        receiptOptions,
+      )
+    } catch {
+      return undefined
+    }
+    const receiptSessionUid = stringValue(receipt.chat_session_uid).trim()
+    const receiptRecordUid = stringValue(receipt.record_uid).trim()
+    const receiptRelationUid = stringValue(receipt.rel_uid).trim()
+    if (receiptSessionUid !== chatSessionUid || receiptRecordUid !== recordUid || receiptRelationUid !== relationUid) {
+      return undefined
+    }
+    if (receipt.accepted === false) {
+      throw new ArkmePluginError(
+        originalError.code,
+        originalError.message,
+        originalError.retryable,
+        originalError.httpStatus,
+        {
+          cause: originalError,
+          writeOutcome: 'not_written',
+          ...(originalError.upstreamStatus === undefined ? {} : { upstreamStatus: originalError.upstreamStatus }),
+          ...(originalError.retryAfterMillis === undefined ? {} : { retryAfterMillis: originalError.retryAfterMillis }),
+        },
+      )
+    }
+    if (receipt.accepted !== true) return undefined
+    if (options.thoughtReplyRef || options.privateThoughtReplyRef) return undefined
+    const sequence = numberValue(receipt.seq)
+    if (sequence <= 0) return undefined
+    const edge = objectValue(receipt.extension_edge)
+    const confirmedParentUid = stringValue(edge.parent_record_uid).trim()
+    if (confirmedParentUid === '' || confirmedParentUid !== parentRecordUid) return undefined
+    const expected = useDelegation ? bindGroupSourceRepresentation(source, selectedRepresentation) : selectedRepresentation
+    const actual = objectValue(receipt.representation)
+    const repMatches = expected
+      ? Object.entries(expected).every(([key, value]) => actual[key] === value)
+      : receipt.representation === undefined || receipt.representation === null
+    if (!repMatches) return undefined
+    try {
+      await new GroupRepresentationCodec(this.runtime).snapshot(receipt.representation, session.userId)
+    } catch {
+      return undefined
+    }
+    return {
+      child_record_uid: recordUid,
+      seq: sequence,
+      accepted: true,
+      representation: receipt.representation,
+      reply_to_record_uid: confirmedParentUid,
+    }
+  }
+
   async extendSourceMessage(
     sourceRef: string,
     messageActionRef: string,
@@ -4884,32 +5001,43 @@ nextPublic = next
     if (normalizedText.length > this.runtime.config.maxTextLength || assets.length > 9) {
       throw new ArkmePluginError('record-file-assets-invalid', '延展内容过长或附件数量超限', false)
     }
-    const session = await this.runtime.requireSession()
+    const session = await this.runtime.requireSession().catch(error => {
+      throw withNotWrittenOutcome(error)
+    })
     const source = await this.source.openSourceRef(sourceRef.trim(), session.userId)
     const rootReference = await this.openMessageActionRef(messageActionRef, session.userId, source)
     if (options.privateThoughtReplyRef && source.kind !== 'private_chat' && source.kind !== 'group_chat') throw new ArkmePluginError('thought-reply-target-invalid','私密回复目标与当前对话不匹配',false,400)
     if (options.quote !== undefined) {
       if (options.parentRecordUid && options.parentRecordUid !== rootReference.recordUid) throw new ArkmePluginError('message-quote-target-invalid', '请直接选择要回复的原消息', false)
-      await this.validateQuoteReply(sourceRef, messageActionRef, options.quote, options.signal)
+      try {
+        await this.validateQuoteReply(sourceRef, messageActionRef, options.quote, options.signal)
+      } catch (error) {
+        throw withNotWrittenOutcome(error)
+      }
     }
     if (options.thoughtReplyRef || options.privateThoughtReplyRef) {
  if (options.quote || (options.thoughtReplyRef && options.privateThoughtReplyRef) || (options.thoughtReplyRef?.length ?? 0)>4096 || (options.privateThoughtReplyRef?.length ?? 0)>4096) throw new ArkmePluginError('thought-reply-target-invalid','回复目标无效，请重新选择',false,400)
- await this.requireThoughtReplyCapability(sourceRef, options.signal)
+      try {
+        await this.requireThoughtReplyCapability(sourceRef, options.signal)
+      } catch (error) {
+        throw withNotWrittenOutcome(error)
+      }
  }
  const requestedParentRecordUid = options.thoughtReplyRef || options.privateThoughtReplyRef ? '' : options.parentRecordUid?.trim() ?? ''
     let reference = rootReference
     let extensionLevel = 2
     if (requestedParentRecordUid !== '' && requestedParentRecordUid !== rootReference.recordUid) {
-      const rootContext = source.kind === 'private_chat' || source.kind === 'group_chat'
-        ? await this.loadChatMessageExtensions(source, rootReference, session, options.signal, { parentRecordUid: requestedParentRecordUid })
-        : await this.loadOwnedRecordExtensions(rootReference.recordUid, session, options.signal)
+      const rootContext = await (source.kind === 'private_chat' || source.kind === 'group_chat'
+        ? this.loadChatMessageExtensions(source, rootReference, session, options.signal, { parentRecordUid: requestedParentRecordUid })
+        : this.loadOwnedRecordExtensions(rootReference.recordUid, session, options.signal)
+      ).catch(error => { throw withNotWrittenOutcome(error) })
       const target = rootContext?.extensions.find(extension => extension.recordUid === requestedParentRecordUid)
       if (target === undefined) {
-        throw new ArkmePluginError('source-message-extension-target-invalid', '延展目标已变化，请刷新后重试', true, 409)
+        throw new ArkmePluginError('source-message-extension-target-invalid', '延展目标已变化，请刷新后重试', true, 409, { writeOutcome: 'not_written' })
       }
       const recordOwnerUserId = recordOwnerId(target.recordOwnerUserId)
       if (recordOwnerUserId === 0) {
-        throw new ArkmePluginError('source-message-extension-target-owner-missing', '无法确认延展目标作者，请刷新后重试', true, 409)
+        throw new ArkmePluginError('source-message-extension-target-owner-missing', '无法确认延展目标作者，请刷新后重试', true, 409, { writeOutcome: 'not_written' })
       }
       reference = {
         ...rootReference,
@@ -4930,9 +5058,9 @@ nextPublic = next
       if (!RECORD_UID_PATTERN.test(relationUid)) {
         throw new ArkmePluginError('relation-uid-invalid', '发送关系标识无效，请重试', false)
       }
-      const profileSnapshot = await this.profile.refreshProfile()
-      const profile = profileSnapshot.profile
-      if (profile === null) throw new ArkmePluginError('profile-unavailable', '无法读取当前 Arkme 账号资料', true)
+      const senderProfile = await this.cachedExtensionSenderProfile(session).catch(error => {
+        throw withNotWrittenOutcome(error)
+      })
       const sendAtMillis = options.sendAtMillis ?? Date.now()
       const hashTags = options.textFormat === 'markdown' ? arkmeMarkdownHashTagRanges(normalizedText).map(tag => ({ tag: tag.tag, start_index: tag.startIndex, length: tag.length })) : arkmeHashTagPayload(normalizedText)
       const contentPayload = options.textFormat === undefined && assets.length === 0 && hashTags.length === 0 && !(options.humanMentions?.length || options.botMentions?.length || options.teamMentions?.length) ? undefined : {
@@ -4955,9 +5083,18 @@ nextPublic = next
         }),
       }
       if (contentPayload !== undefined && (options.humanMentions?.length || options.botMentions?.length || options.teamMentions?.length)) {
-        const evidence = await this.mentionContentPayload(source, textContent, normalizedText, options.humanMentions ?? [], options.botMentions ?? [], session, options.signal, options.textFormat,options.teamMentions)
-        Object.assign(contentPayload, { mention_metadata: evidence.mention_metadata })
+        try {
+          const evidence = await this.mentionContentPayload(source, textContent, normalizedText, options.humanMentions ?? [], options.botMentions ?? [], session, options.signal, options.textFormat,options.teamMentions)
+          Object.assign(contentPayload, { mention_metadata: evidence.mention_metadata })
+        } catch (error) {
+          throw withNotWrittenOutcome(error)
+        }
       }
+      const selectedRepresentation = options.representation === undefined
+        ? undefined
+        : await new GroupRepresentationCodec(this.runtime).selection(options.representation, session.userId).catch(error => {
+          throw withNotWrittenOutcome(error)
+        })
       const createBody: Record<string, unknown> = {
         chat_session_uid: reference.chatSessionUid,
         parent_record_owner_user_id: reference.recordOwnerUserId,
@@ -4965,21 +5102,16 @@ nextPublic = next
  ...(options.thoughtReplyRef ? { thought_reply_ref: options.thoughtReplyRef } : {}),
  ...(options.privateThoughtReplyRef ? { private_thought_reply_ref: options.privateThoughtReplyRef } : {}),
         ...(options.quote === undefined ? {} : { quote_reply: options.quote, quote_reply_source: { relation_uid: reference.relationUid, sequence: reference.sourceSequence } }),
-        ...(options.representation===undefined?{}:{representation:await new GroupRepresentationCodec(this.runtime).selection(options.representation,session.userId)}),
+        ...(selectedRepresentation === undefined ? {} : { representation: selectedRepresentation }),
         child_record_uid: normalizedUid,
         child_rel_uid: relationUid,
         template_kind: assets.length === 0 ? 1 : 2,
-        ...(() => {
-          const stableAvatar = currentProfileRecordSnapshot(profile)?.avatar
-          return stableAvatar ? { sender_avatar_url: stableAvatar } : {}
-        })(),
+        ...(senderProfile.stableAvatar ? { sender_avatar_url: senderProfile.stableAvatar } : {}),
         text_content: normalizedText,
         ...(contentPayload === undefined ? {} : { content_payload: contentPayload }),
         create_at: sendAtMillis,
       }
-      const createOptions = options.quote === undefined && options.representation === undefined && !options.thoughtReplyRef && !options.privateThoughtReplyRef && options.speakAsPersonal !== true
-        ? undefined
-        : { trackWriteOutcome: true, ...(options.speakAsPersonal === true ? { speakAsPersonal: true } : {}) }
+      const createOptions = { trackWriteOutcome: true, ...(options.speakAsPersonal === true ? { speakAsPersonal: true } : {}) }
       let data: Record<string, unknown>
       try {
         data = await this.withParentAuditPendingRetry(
@@ -4998,7 +5130,26 @@ nextPublic = next
         if (isChatExtensionParentNotFoundError(error)) {
           throw new ArkmePluginError('source-message-extension-target-invalid', '延展目标已变化，请刷新后重试', false, 409)
         }
-        throw error
+        if (error instanceof ArkmePluginError && error.writeOutcomeUnknown === true && !options.signal?.aborted) {
+          const confirmed = await this.reconcileUncertainChatExtensionCreate(
+            source,
+            reference.chatSessionUid,
+            reference.recordUid,
+            normalizedUid,
+            relationUid,
+            selectedRepresentation,
+            options,
+            session,
+            error,
+          )
+          if (confirmed !== undefined) {
+            data = confirmed
+          } else {
+            throw error
+          }
+        } else {
+          throw error
+        }
       }
       const createdRecordUid = stringValue(data.child_record_uid).trim() || normalizedUid
       const sequence = numberValue(data.seq)
@@ -5006,7 +5157,18 @@ nextPublic = next
       if ((options.quote !== undefined || options.representation !== undefined || options.thoughtReplyRef || options.privateThoughtReplyRef) && data.accepted !== true) {
         throw new ArkmePluginError('message-quote-receipt-missing', '消息提交结果需要核对：服务端没有确认引用内容，请刷新查看，勿重复发送', true, 502, { writeOutcomeUnknown: true })
       }
-      const representation = await new GroupRepresentationCodec(this.runtime).snapshot(data.representation, session.userId)
+      let representation: TeamRepresentationSnapshot | undefined
+      try {
+        representation = await new GroupRepresentationCodec(this.runtime).snapshot(data.representation, session.userId)
+      } catch (error) {
+        throw new ArkmePluginError(
+          'message-representation-receipt-invalid',
+          '消息提交结果需要核对：团队身份回执格式异常，请刷新查看，勿重复发送',
+          true,
+          502,
+          { cause: error, writeOutcomeUnknown: true },
+        )
+      }
       const extension = await this.hydrateUploadedExtension({
         ...(thoughtReplyFromWire(data.thought_reply) ? { thoughtReply:thoughtReplyFromWire(data.thought_reply)! } : {}),
  ...(data.visibility==='user' && typeof data.private_reply_ref==='string' ? {privateThoughtReply:true,privateThoughtReplyRef:data.private_reply_ref} : {}),
@@ -5016,8 +5178,8 @@ nextPublic = next
         recordOwnerUserId: session.userId,
         level: extensionLevel,
         sourceKind: 'record_extension',
-        senderDisplayName: profile.nickname.trim() || profile.displayName.trim() || '我',
-        ...(profile.avatarRef.trim() === '' ? {} : { senderAvatarUrl: profile.avatarRef.trim() }),
+        senderDisplayName: senderProfile.displayName,
+        ...(senderProfile.avatarRef === '' ? {} : { senderAvatarUrl: senderProfile.avatarRef }),
         title: '',
         textContent: normalizedText,
         textFormat: options.textFormat ?? 'plain',
@@ -5041,10 +5203,10 @@ nextPublic = next
       }
     }
     if (source.kind === 'topic') {
-      const profileSnapshot = await this.profile.refreshProfile()
-      const profile = profileSnapshot.profile
-      if (profile === null) throw new ArkmePluginError('profile-unavailable', '无法读取当前 Arkme 账号资料', true)
-      const senderSnapshot = await this.profile.recordSenderSnapshot?.(session)
+      const senderProfile = await this.cachedExtensionSenderProfile(session).catch(error => {
+        throw withNotWrittenOutcome(error)
+      })
+      const senderSnapshot = senderProfile.senderSnapshot
       const sendAtMillis = Date.now()
       const hashTags = options.textFormat === 'markdown' ? arkmeMarkdownHashTagRanges(normalizedText).map(tag => ({ tag: tag.tag, start_index: tag.startIndex, length: tag.length })) : arkmeHashTagPayload(normalizedText)
       const contentPayload = options.textFormat === undefined && assets.length === 0 && hashTags.length === 0 && !(options.humanMentions?.length || options.botMentions?.length || options.teamMentions?.length) ? undefined : {
@@ -5067,8 +5229,12 @@ nextPublic = next
         }),
       }
       if (contentPayload !== undefined && (options.humanMentions?.length || options.botMentions?.length || options.teamMentions?.length)) {
-        const evidence = await this.mentionContentPayload(source, textContent, normalizedText, options.humanMentions ?? [], options.botMentions ?? [], session, options.signal, options.textFormat,options.teamMentions)
-        Object.assign(contentPayload, { mention_metadata: evidence.mention_metadata })
+        try {
+          const evidence = await this.mentionContentPayload(source, textContent, normalizedText, options.humanMentions ?? [], options.botMentions ?? [], session, options.signal, options.textFormat,options.teamMentions)
+          Object.assign(contentPayload, { mention_metadata: evidence.mention_metadata })
+        } catch (error) {
+          throw withNotWrittenOutcome(error)
+        }
       }
       const data = await this.record.createPersonalRecord<Record<string, unknown>>(
         options.thoughtReplyRef ? '/api/v1/topics/records/extensions/thought-replies/create' : '/api/v1/topics/records/extensions/create',
@@ -5088,7 +5254,7 @@ nextPublic = next
         },
         session,
         options.signal,
-        ...(options.quote === undefined && options.representation === undefined && !options.thoughtReplyRef && !options.privateThoughtReplyRef ? [] : [{ trackWriteOutcome: true }]),
+        { trackWriteOutcome: true },
       )
       if ((options.quote !== undefined || options.representation !== undefined || options.thoughtReplyRef || options.privateThoughtReplyRef) && data.accepted !== true) {
         throw new ArkmePluginError('message-quote-receipt-missing', '延展提交结果需要核对，请刷新查看，勿重复发送', true, 502, { writeOutcomeUnknown: true })
@@ -5117,8 +5283,8 @@ nextPublic = next
         recordOwnerUserId: session.userId,
         level: extensionLevel,
         sourceKind: 'record_extension',
-        senderDisplayName: profile.nickname.trim() || profile.displayName.trim() || '我',
-        ...(profile.avatarRef.trim() === '' ? {} : { senderAvatarUrl: profile.avatarRef.trim() }),
+        senderDisplayName: senderProfile.displayName,
+        ...(senderProfile.avatarRef === '' ? {} : { senderAvatarUrl: senderProfile.avatarRef }),
         title: '',
         textContent: normalizedText,
         textFormat: options.textFormat ?? 'plain',
@@ -5140,11 +5306,18 @@ nextPublic = next
       }
     }
     if (source.kind === 'send_to_self' || source.kind === 'default_category') {
-      const profileSnapshot = await this.profile.refreshProfile()
-      const profile = profileSnapshot.profile
-      if (profile === null) throw new ArkmePluginError('profile-unavailable', '无法读取当前 Arkme 账号资料', true)
+      const senderProfile = await this.cachedExtensionSenderProfile(session).catch(error => {
+        throw withNotWrittenOutcome(error)
+      })
       const sendAtMillis = Date.now()
-      const evidence = options.botMentions?.length || options.teamMentions?.length ? await this.mentionContentPayload(source, textContent, normalizedText, [], options.botMentions??[], session, options.signal, options.textFormat,options.teamMentions) : undefined
+      let evidence: Record<string, unknown> | undefined
+      if (options.botMentions?.length || options.teamMentions?.length) {
+        try {
+          evidence = await this.mentionContentPayload(source, textContent, normalizedText, [], options.botMentions??[], session, options.signal, options.textFormat,options.teamMentions)
+        } catch (error) {
+          throw withNotWrittenOutcome(error)
+        }
+      }
       const create = this.record.createExtensionForConversation.bind(this.record)
       const args = [reference.recordUid, normalizedUid, normalizedText, assets, options.textFormat, options.quote] as const
       const recordResult = options.thoughtReplyRef
@@ -5164,8 +5337,8 @@ nextPublic = next
         recordOwnerUserId: session.userId,
         level: extensionLevel,
         sourceKind: 'record_extension',
-        senderDisplayName: profile.nickname.trim() || profile.displayName.trim() || '我',
-        ...(profile.avatarRef.trim() === '' ? {} : { senderAvatarUrl: profile.avatarRef.trim() }),
+        senderDisplayName: senderProfile.displayName,
+        ...(senderProfile.avatarRef === '' ? {} : { senderAvatarUrl: senderProfile.avatarRef }),
         title: '',
         textContent: normalizedText,
         textFormat: options.textFormat ?? 'plain',
@@ -5720,7 +5893,9 @@ nextPublic = next
         } else if ((options.humanMentions?.length ?? 0) > 0 || (options.botMentions?.length ?? 0) > 0 || (options.teamMentions?.length ?? 0)>0) {
           const contentPayload = await this.mentionContentPayload(
             source, textContent, text, options.humanMentions ?? [], options.botMentions ?? [], session, options.signal, textFormat ?? 'plain', options.teamMentions,
-          )
+          ).catch(error => {
+            throw withNotWrittenOutcome(error)
+          })
           sent = await this.sendChatSourceTextRaw(
             sourceRef, source.ownerRef, text, recordUid, relationUid, session, undefined, contentPayload,
             options.signal, {
@@ -5757,7 +5932,9 @@ nextPublic = next
       } else if ((options.botMentions?.length ?? 0) > 0 || (options.teamMentions?.length ?? 0)>0) {
         const contentPayload = await this.mentionContentPayload(
           source, textContent, text, [], options.botMentions ?? [], session, options.signal, textFormat ?? 'plain',
-        )
+        ).catch(error => {
+          throw withNotWrittenOutcome(error)
+        })
         sent = await this.sendChatSourceTextRaw(
           sourceRef, source.ownerRef, text, recordUid, relationUid, session, undefined, contentPayload, options.signal,
           {
@@ -6070,7 +6247,9 @@ nextPublic = next
         })
       }
       if (requestedById.size > 0) {
-        const groupBots = await this.bot.listMentionableGroupBots(source, session, signal)
+        const groupBots = await this.bot.listMentionableGroupBots(source, session, signal).catch(error => {
+          throw withNotWrittenOutcome(error)
+        })
         for (const { botId, name } of groupBots) {
           if (!requestedById.has(botId)) continue
           appendBotMention(botId, name)
@@ -6185,11 +6364,16 @@ nextPublic = next
   ): Promise<Record<string, unknown>> {
     const source=options.source??{}
     const senderAvatarUrl = await this.stableChatSenderAvatarHint(session)
+    const selectedRepresentation = options.representation === undefined
+      ? undefined
+      : await new GroupRepresentationCodec(this.runtime).selection(options.representation, session.userId).catch(error => {
+        throw withNotWrittenOutcome(error)
+      })
     return await this.sourceMessageCreation<Record<string, unknown>>(source,
       '/api/v1/chats/records/send',
       {
         chat_session_uid: chatSessionUid,
-        ...(options.representation===undefined?{}:{representation:await new GroupRepresentationCodec(this.runtime).selection(options.representation,session.userId)}),
+        ...(selectedRepresentation === undefined ? {} : { representation: selectedRepresentation }),
         record_uid: recordUid,
         rel_uid: relationUid,
         template_kind: 1,
@@ -6204,7 +6388,7 @@ nextPublic = next
       },
       session,
       signal,
-      options.speakAsPersonal === true ? { speakAsPersonal: true } : undefined,
+      { trackWriteOutcome: true, ...(options.speakAsPersonal === true ? { speakAsPersonal: true } : {}) },
     )
   }
   async sendSourceRich(
@@ -6274,10 +6458,14 @@ nextPublic = next
           throw new ArkmePluginError('mention-chat-required', 'Bot mention 只能发送到聊天', false)
         }
         if (longArticle) throw new ArkmePluginError('mention-rich-invalid', '长文暂不支持 mention', false)
-        mentionPayload = await this.mentionContentPayload(
-          source, input.textContent ?? '', textContent, input.humanMentions ?? [], input.botMentions ?? [], session,
-          options.signal, input.textFormat,input.teamMentions,
-        )
+        try {
+          mentionPayload = await this.mentionContentPayload(
+            source, input.textContent ?? '', textContent, input.humanMentions ?? [], input.botMentions ?? [], session,
+            options.signal, input.textFormat,input.teamMentions,
+          )
+        } catch (error) {
+          throw withNotWrittenOutcome(error)
+        }
       }
       let contentPayload = arkmeRichContentPayload(
         { ...input, assets, ...(backgroundSound === undefined ? {} : { backgroundSound }) },
@@ -6341,9 +6529,14 @@ nextPublic = next
       }
       const commonBody = buildCommonBody(sendAtMillis)
       const chatSenderAvatarUrl = await this.stableChatSenderAvatarHint(session)
+      const selectedRichRep = input.representation === undefined
+        ? undefined
+        : await new GroupRepresentationCodec(this.runtime).selection(input.representation, session.userId).catch(error => {
+          throw withNotWrittenOutcome(error)
+        })
       const result = await this.sourceMessageCreation<Record<string, unknown>>(source,
         '/api/v1/chats/records/send',
-        { chat_session_uid: source.ownerRef, rel_uid: relationUid, ...commonBody, ...(chatSenderAvatarUrl === undefined ? {} : { sender_avatar_url: chatSenderAvatarUrl }), ...(input.representation===undefined?{}:{representation:await new GroupRepresentationCodec(this.runtime).selection(input.representation,session.userId)}) },
+        { chat_session_uid: source.ownerRef, rel_uid: relationUid, ...commonBody, ...(chatSenderAvatarUrl === undefined ? {} : { sender_avatar_url: chatSenderAvatarUrl }), ...(selectedRichRep === undefined ? {} : { representation: selectedRichRep }) },
         session,
         options.signal,
         { trackWriteOutcome: true, ...(input.speakAsPersonal === true ? { speakAsPersonal: true } : {}) },

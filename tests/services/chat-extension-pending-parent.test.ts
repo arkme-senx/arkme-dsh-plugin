@@ -580,4 +580,76 @@ describe('chat extension pending parent short-backoff retry', () => {
       await new Promise<void>(resolve => server.close(() => resolve()))
     }
   })
+
+  it('marks ArkmeService pre-write context and upload timeouts as writeOutcome=not_written across Host API', async () => {
+    const service = new ArkmeService(
+      config as never,
+      { read: async () => undefined, write: async () => undefined, delete: async () => undefined } as never,
+      { uniqueCode: async () => 'pending-parent-test-key' } as never,
+    )
+    const sourceMessageExtensionContext = vi.fn()
+      .mockRejectedValueOnce(new ArkmePluginError('arkme-timeout', 'Arkme 服务请求超时', true, 504))
+      .mockResolvedValueOnce({ parentRecordUid: 'record-root', extensionCount: 0, extensions: [] })
+    const extendSourceMessage = vi.fn()
+    const uploadRefs = vi.fn().mockRejectedValueOnce(
+      new ArkmePluginError('arkme-timeout', '附件上传超时', true, 504, { writeOutcomeUnknown: true }),
+    )
+    Object.assign(service as unknown as Record<string, unknown>, {
+      chat: { sourceMessageExtensionContext, extendSourceMessage },
+      fileTransfers: { uploadRefs, cancelActive: vi.fn(), dispose: vi.fn() },
+    })
+
+    const options = { expectedPort: 0, allowNonLoopback: false }
+    const server = createServer(createArkmeHostApi(service, options))
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('missing loopback server address')
+    options.expectedPort = address.port
+    const url = `http://127.0.0.1:${address.port}/arkme-self/api`
+    try {
+      const ctxRes = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          operation: 'source.message-extension.extend',
+          params: {
+            sourceRef: 'opaque-source',
+            messageActionRef: 'signed-action',
+            textContent: '上下文读取超时',
+            recordUid: '11111111-1111-4111-8111-111111111122',
+            fileRefs: [],
+          },
+        }),
+      })
+      expect(ctxRes.status).toBe(504)
+      const ctxBody = await ctxRes.json() as { ok: boolean; error: Record<string, unknown> }
+      expect(ctxBody).toMatchObject({ ok: false, error: { code: 'arkme-timeout', writeOutcome: 'not_written' } })
+      expect(ctxBody.error.writeOutcomeUnknown).toBeUndefined()
+
+      const uploadRes = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          operation: 'source.message-extension.extend',
+          params: {
+            sourceRef: 'opaque-source',
+            messageActionRef: 'signed-action',
+            textContent: '附件上传超时',
+            recordUid: '11111111-1111-4111-8111-111111111123',
+            fileRefs: ['arkme-file-v1.11111111-1111-4111-8111-111111111124'],
+          },
+        }),
+      })
+      expect(uploadRes.status).toBe(504)
+      const uploadBody = await uploadRes.json() as { ok: boolean; error: Record<string, unknown> }
+      expect(uploadBody).toMatchObject({ ok: false, error: { code: 'arkme-timeout', writeOutcome: 'not_written' } })
+      expect(uploadBody.error.writeOutcomeUnknown).toBeUndefined()
+      expect(extendSourceMessage).not.toHaveBeenCalled()
+    } finally {
+      server.closeAllConnections()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+      service.dispose()
+    }
+  })
 })
