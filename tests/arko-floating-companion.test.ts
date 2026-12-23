@@ -3,15 +3,24 @@ import { isAllowedArkoInputFileMime, isValidArkoPendingTurn, sameArkoTurnIntent 
 import { ArkmeClientError } from '../src/sdk/index.js'
 import { sanitizeDesktopCompanionScreenContext } from '../src/services/arko-service.js'
 import {
+  ARKO_COMPOSER_MAX_HEIGHT_PX,
+  ARKO_COMPOSER_MIN_HEIGHT_PX,
+  ARKO_MAIN_WINDOW_TOP_DRAG_SAFE_INSET_PX,
+  ARKO_MINIAPP_TOP_DRAG_SAFE_INSET_PX,
   buildDesktopCompanionScreenContext,
   buildDesktopScreenshotClientResult,
+  clampFloatingDrawerRect,
   clearStaleRetryPayloads,
+  computeComposerTextareaLayout,
   extractChatTargetsFromSourcePage,
   formatFloatingArkoError,
   generateScreenshotUuid,
   isComposerMatchingSnapshot,
+  isInteractiveDragExclusionTarget,
   parseDesktopScreenshotAction,
   parseDesktopScreenshotActionFromRaw,
+  QUICK_WINDOW_ROOT_STYLE,
+  resolveFloatingDrawerGeometry,
   shouldRestoreComposerAfterFailedSend,
   shouldRevokeAttachmentPreviewUrl,
   waitForFileSendDelivery,
@@ -430,5 +439,70 @@ describe('desktop & miniapp floating Arko companion', () => {
     expect(cleared[0]?.retryPayload).toBeUndefined()
     expect(cleared[0]?.draftRestored).toBeUndefined()
     expect(cleared[1]?.retryPayload).toBeUndefined()
+  })
+
+  it('enforces quick-window full-height root contract, composer auto-height, and floating drawer top safe-band clamping', () => {
+    expect(QUICK_WINDOW_ROOT_STYLE).toEqual({
+      position: 'fixed',
+      inset: 0,
+      width: '100%',
+      height: '100%',
+      overflow: 'hidden',
+    })
+
+    // Empty composer stays single-line with overflow hidden (no clipped 2nd-line scrollbar)
+    expect(computeComposerTextareaLayout(72, false)).toEqual({
+      height: ARKO_COMPOSER_MIN_HEIGHT_PX,
+      overflowY: 'hidden',
+    })
+    expect(computeComposerTextareaLayout(58, true)).toEqual({
+      height: 58,
+      overflowY: 'hidden',
+    })
+    expect(computeComposerTextareaLayout(160, true)).toEqual({
+      height: ARKO_COMPOSER_MAX_HEIGHT_PX,
+      overflowY: 'auto',
+    })
+
+    // Main-window expanded drawer can NEVER enter the top macOS native drag safe band
+    const draggedHigh = clampFloatingDrawerRect({
+      left: 500,
+      top: 0,
+      width: 410,
+      height: 580,
+      surface: 'main',
+      availW: 1280,
+      availH: 820,
+    })
+    expect(draggedHigh.top).toBe(ARKO_MAIN_WINDOW_TOP_DRAG_SAFE_INSET_PX)
+
+    // Small main window shrinks drawer height gracefully while preserving top safe band
+    const tightMain = resolveFloatingDrawerGeometry({
+      surface: 'main',
+      orbRight: true,
+      availW: 800,
+      availH: 480,
+      drawerSize: null,
+      drawerPos: null,
+    })
+    expect(tightMain.top).toBeGreaterThanOrEqual(ARKO_MAIN_WINDOW_TOP_DRAG_SAFE_INSET_PX)
+    expect(tightMain.top + tightMain.height).toBeLessThanOrEqual(480 - 16)
+
+    // Miniapp drawer respects its own top header safe band
+    const miniAppTop = clampFloatingDrawerRect({
+      left: -20,
+      top: 4,
+      width: 370,
+      height: 520,
+      surface: 'miniapp',
+      availW: 430,
+      availH: 720,
+    })
+    expect(miniAppTop.left).toBe(12)
+    expect(miniAppTop.top).toBe(ARKO_MINIAPP_TOP_DRAG_SAFE_INSET_PX)
+
+    // Interactive exclusion helper safely handles null / non-elements
+    expect(isInteractiveDragExclusionTarget(null)).toBe(false)
+    expect(isInteractiveDragExclusionTarget({} as EventTarget)).toBe(false)
   })
 })
