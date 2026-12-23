@@ -487,11 +487,11 @@ function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, r
     let discoveryPageSucceeded = false
     try {
       for (let pageIndex = 0; pageIndex < maxPages && (runDiscoveryPageOnly || remaining.size > 0); pageIndex += 1) {
-        if (context.controller.signal.aborted || deleting.current || request.current !== context) return
+        if (context.controller.signal.aborted || deleting.current || request.current !== context || deliveryWakeScopeRef.current !== wakeScope) return
         const page = await withArkmeReadDeadline(signal => callArkme<PublicRecordingImportHistoryPage>('recordings.import.history', {
           toMillis: scanToMillis, limit: PAGE_SIZE, offset, includeLongRecordings: true,
         }, signal), context.controller.signal)
-        if (context.controller.signal.aborted || deleting.current || request.current !== context) return
+        if (context.controller.signal.aborted || deleting.current || request.current !== context || deliveryWakeScopeRef.current !== wakeScope) return
         if (pageIndex === 0 && (runDiscoveryPageOnly || startOffset === 0)) discoveryPageSucceeded = true
         const pageItems = withoutDeleted(page.items)
         if (pageItems.length > 0) {
@@ -506,10 +506,8 @@ function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, r
               if (startMatches && statusMatches) {
                 remaining.delete(key)
                 allPending.delete(key)
-                if (deliveryWakeScopeRef.current === wakeScope) {
-                  reconciledWatchVersionsRef.current.set(key, target.baseToken)
-                  reconcileBackoffRef.current.delete(key)
-                }
+                reconciledWatchVersionsRef.current.set(key, target.baseToken)
+                reconcileBackoffRef.current.delete(key)
               }
             }
           }
@@ -534,7 +532,6 @@ function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, r
         }
         offset = nextOffset
       }
-      if (deliveryWakeScopeRef.current !== wakeScope) return
       const discoveryOffsetMatchesMode = discoveryWake !== undefined && (
         discoveryWake.mode === 'deep-step'
           ? startOffset > 0 && startOffset === wm.cursorOffset
@@ -722,7 +719,7 @@ function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, r
     let discoveryPageSucceeded = false
     try {
       for (let pageIndex = 0; pageIndex < maxPages && (runDiscoveryPageOnly || remaining.size > 0); pageIndex += 1) {
-        if (context.controller.signal.aborted || deleting.current || request.current !== context) return
+        if (context.controller.signal.aborted || deleting.current || request.current !== context || deliveryWakeScopeRef.current !== wakeScope) return
         const page = await withArkmeReadDeadline(signal => callArkme<RecordingDeliveryPage>('recordings.delivery.page', {
           scope: 'active',
           toMillis: scanToMillis,
@@ -730,7 +727,7 @@ function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, r
           offset,
           includeLongRecordings: true,
         }, signal), context.controller.signal)
-        if (context.controller.signal.aborted || deleting.current || request.current !== context) return
+        if (context.controller.signal.aborted || deleting.current || request.current !== context || deliveryWakeScopeRef.current !== wakeScope) return
         if (pageIndex === 0 && (runDiscoveryPageOnly || startOffset === 0)) discoveryPageSucceeded = true
         const latestLocalOwnerKeys = new Set(
           currentRef.current.flatMap(file => ('importRef' in file && file.ownerTaskKey ? [file.ownerTaskKey] : [])),
@@ -763,16 +760,14 @@ function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, r
             if (item.startAtMillis === target.item.startAtMillis) {
               remaining.delete(key)
               allPending.delete(key)
-              if (deliveryWakeScopeRef.current === wakeScope) {
-                reconciledWatchVersionsRef.current.set(key, target.baseToken)
-                reconcileBackoffRef.current.delete(key)
-                if (target.deliveryWake) {
-                  const prevWake = reconciledDeliveryWakeRef.current.get(key)
-                  reconciledDeliveryWakeRef.current.set(key, {
-                    sseWakeRevision: Math.max(prevWake?.sseWakeRevision ?? 0, target.deliveryWake.sseWakeRevision),
-                    fallbackAt: Math.max(prevWake?.fallbackAt ?? 0, target.deliveryWake.fallbackAt),
-                  })
-                }
+              reconciledWatchVersionsRef.current.set(key, target.baseToken)
+              reconcileBackoffRef.current.delete(key)
+              if (target.deliveryWake) {
+                const prevWake = reconciledDeliveryWakeRef.current.get(key)
+                reconciledDeliveryWakeRef.current.set(key, {
+                  sseWakeRevision: Math.max(prevWake?.sseWakeRevision ?? 0, target.deliveryWake.sseWakeRevision),
+                  fallbackAt: Math.max(prevWake?.fallbackAt ?? 0, target.deliveryWake.fallbackAt),
+                })
               }
             }
           } else if (discoverCrossDay && recordingFileMatchesDay(item, dateStamp, 'recorded', dayWindow)) {
@@ -800,7 +795,6 @@ function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, r
         }
         offset = nextOffset
       }
-      if (deliveryWakeScopeRef.current !== wakeScope) return
       const discoveryOffsetMatchesMode = discoveryWake !== undefined && (
         discoveryWake.mode === 'deep-step'
           ? startOffset > 0 && startOffset === wm.cursorOffset
@@ -1195,7 +1189,7 @@ function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, r
       scheduleHistoryRescan(context)
       if (!context.currentReading) void loadActiveCloudDelivery(context)
     }
-  }, [dateStamp, active])
+  }, [dateStamp, dayWindow?.dateStamp, dayWindow?.endStamp, active])
   useEffect(() => {
     if (!action) return
     dialog.current?.showModal()
@@ -1481,6 +1475,9 @@ function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, r
     for (const key of reconcileBackoffRef.current.keys()) {
       if (!liveTaskKeys.has(key)) reconcileBackoffRef.current.delete(key)
     }
+    for (const key of reconciledWatchVersionsRef.current.keys()) {
+      if (!liveTaskKeys.has(key)) reconciledWatchVersionsRef.current.delete(key)
+    }
     for (const key of reconciledDeliveryWakeRef.current.keys()) {
       if (!liveTaskKeys.has(key)) reconciledDeliveryWakeRef.current.delete(key)
     }
@@ -1639,6 +1636,7 @@ function RecordingFiles({ accountKey, mediaPath, dateStamp, dayWindow, active, r
         }
         restorePosition.current = { scroll, focus }
         deleted.current.add(key)
+        reconciledWatchVersionsRef.current.delete(key)
         reconciledDeliveryWakeRef.current.delete(key)
         setDeletedRevision(value => value + 1)
         const context = request.current

@@ -7426,4 +7426,379 @@ describe('ArkmeRecordingSurface live discovery, in-place refresh, Files tab & pe
     expect(host.querySelector('[data-recording-file-key="cross-midnight-rec"]')?.textContent).toContain('6分35秒')
     expect(host.querySelector('[data-recording-file-key="day2-fresh-rec"]')?.textContent).toContain('2分15秒')
   })
+
+  it('keeps legacy 15s unsealed delivery fallback active when switching from today notification window back to local window on the same date', async () => {
+    const todayLocalEnd = new Date(2026, 11, 24, 0, 0, 0).getTime()
+    const todayLocalWindow = {
+      date: '2026-12-23',
+      timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+      dateStamp: DAY_STAMP,
+      endStamp: todayLocalEnd,
+    }
+    let sealed = false
+    const buildRow = () => ({
+      taskKey: 'notif-legacy-rec',
+      sessionRef: 'sref-notif-legacy-rec',
+      ownership: 'self' as const,
+      fileName: '通知切回老后端未封口.m4a',
+      fileSize: sealed ? 2 * 1024 * 1024 : 0,
+      parsedSize: sealed ? 2 * 1024 * 1024 : 512 * 1024,
+      durationMillis: sealed ? 145_000 : 0,
+      startAtMillis: DAY_STAMP + 9 * 3_600_000,
+      endAtMillis: DAY_STAMP + 9 * 3_600_000 + 300_000,
+      progress: 0.35,
+      status: 'uploading' as const,
+      statusDetail: '同步中',
+      createdAtMillis: DAY_STAMP + 9 * 3_600_000,
+      updatedAtMillis: DAY_STAMP + 9 * 3_600_000 + 10_000,
+      delivery: {
+        registeredSources: 1,
+        receivedSources: sealed ? 1 : 0,
+        receivedBytes: sealed ? 2 * 1024 * 1024 : 512 * 1024,
+        expectedSources: sealed ? 1 : null,
+        expectedBytes: sealed ? 2 * 1024 * 1024 : null,
+        endReceived: sealed,
+        intakeClosed: sealed,
+        coverage: sealed ? 'complete' as const : 'partial' as const,
+        captureStartAt: DAY_STAMP + 9 * 3_600_000,
+        captureEndAt: sealed ? DAY_STAMP + 9 * 3_600_000 + 145_000 : null,
+        displayEndAt: sealed ? DAY_STAMP + 9 * 3_600_000 + 145_000 : null,
+        audioDurationMs: sealed ? 145_000 : null,
+        durationFinal: sealed,
+      },
+    })
+    const watchRow = makeWatchItem({
+      taskKey: 'notif-legacy-rec',
+      sessionKey: 'sk-notif-legacy-rec',
+      sessionRef: 'sref-notif-legacy-rec',
+      fileName: '通知切回老后端未封口.m4a',
+      startAtMillis: DAY_STAMP + 9 * 3_600_000,
+      endAtMillis: DAY_STAMP + 9 * 3_600_000 + 300_000,
+      durationMillis: 300_000,
+      status: 'uploading',
+      statusDetail: '同步中',
+      progress: 0.35,
+      pending: true,
+      readable: false,
+    })
+
+    // Legacy backend: realtimeInvalidation === false, SSE disconnected.
+    mocks.call.mockImplementation(async (op: string, params: Record<string, unknown>) => {
+      if (op === 'recordings.calendar') return { days: [] }
+      if (op === 'recordings.cache.read' || op === 'recordings.cache.calendar' || op === 'recordings.cache.surface-state') return null
+      if (op === 'recordings.summary-model-config') return { options: [] }
+      if (op === 'recordings.import.list') return { items: [buildRow()], owner: { state: 'available', hasMore: false } }
+      if (op === 'recordings.import.history') return { items: [], hasMore: false, offset: 0 }
+      if (op === 'recordings.files.storage') return { items: [] }
+      if (op === 'recordings.delivery.page') return { items: [buildRow()], offset: 0, hasMore: false }
+      if (op === 'recordings.watch') {
+        return { items: [watchRow], headCount: 1, nextCursor: '', realtimeInvalidation: false } satisfies RecordingWatchPage
+      }
+      if (op === 'recordings.day') {
+        const day = makeDayResponse([], 'v-notif-legacy')
+        const part = params.part as keyof ArkmeRecordingDay | undefined
+        return part ? { dateStamp: day.dateStamp, totalDurationMillis: day.totalDurationMillis, [part]: day[part] } : day
+      }
+      if (op === 'recordings.day.overview') return { viewRef: 'v-notif-legacy', items: [] }
+      if (op === 'recordings.transcript.versions') return { versions: [] }
+      if (op === 'recordings.entities') return { entities: [], pollable: false, version: 'v1' }
+      return {}
+    })
+
+    await act(async () => {
+      arkmeUi.showRecordingTarget(DAY_STAMP, DAY_STAMP, undefined, todayLocalWindow)
+      root.render(<ArkmeRecordingSurface onOpenRecordingImport={() => {}} recordingRefreshRevision={0} />)
+      await vi.advanceTimersByTimeAsync(200)
+    })
+    const filesTab = [...host.querySelectorAll('button')].find(btn => btn.textContent?.includes('音频文件'))!
+    await act(async () => { filesTab.click(); await vi.advanceTimersByTimeAsync(200) })
+    expect(host.querySelector('[data-recording-file-key="notif-legacy-rec"]')).not.toBeNull()
+    expect(host.querySelector('[data-recording-file-key="notif-legacy-rec"]')?.textContent).not.toContain('2分25秒')
+
+    // Click today's calendar cell (23): clears ui.recordingTarget so dayWindow changes from
+    // todayLocalWindow -> undefined while dateStamp === DAY_STAMP and active === true stay unchanged!
+    const day23Btn = [...host.querySelectorAll<HTMLButtonElement>('button')].find(b => b.querySelector('strong')?.textContent === '23')!
+    await act(async () => { day23Btn.click(); await vi.advanceTimersByTimeAsync(200) })
+    expect(arkmeUi.getSnapshot().recordingTarget).toBeUndefined()
+
+    // Seal recording on legacy server (same baseToken) and advance past 15s fallback interval:
+    // reconciledWatchVersionsRef reset symmetrically with dayWindow -> 15s fallback MUST fire and render 2分25秒!
+    sealed = true
+    await act(async () => { await vi.advanceTimersByTimeAsync(16_000) })
+    expect(host.querySelector('[data-recording-file-key="notif-legacy-rec"]')?.textContent).toContain('2分25秒')
+  })
+
+  it('resets cross-day discovery SSE wake watermark when switching from today notification window back to local window so the first SSE wake discovers cross-midnight captures', async () => {
+    const todayLocalEnd = new Date(2026, 11, 24, 0, 0, 0).getTime()
+    const todayLocalWindow = {
+      date: '2026-12-23',
+      timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+      dateStamp: DAY_STAMP,
+      endStamp: todayLocalEnd,
+    }
+    const baseWatch = makeWatchItem({
+      taskKey: 'notif-sse-base',
+      sessionKey: 'sk-notif-sse-base',
+      sessionRef: 'sref-notif-sse-base',
+      fileName: '今日基线.m4a',
+      startAtMillis: DAY_STAMP + 8 * 3_600_000,
+      endAtMillis: DAY_STAMP + 8 * 3_600_000 + 60_000,
+    })
+    const crossMidnightActive = {
+      taskKey: 'cross-after-window-switch',
+      sessionRef: 'sref-cross-after-window-switch',
+      ownership: 'self' as const,
+      fileName: '切窗后跨午夜捕获.m4a',
+      fileSize: 2048,
+      parsedSize: 2048,
+      durationMillis: 90_000,
+      startAtMillis: DAY_STAMP - 600_000,
+      endAtMillis: DAY_STAMP + 900_000,
+      progress: 0.6,
+      status: 'processing' as const,
+      statusDetail: '处理中 · 60%',
+      createdAtMillis: DAY_STAMP - 600_000,
+      updatedAtMillis: DAY_STAMP + 900_000,
+      delivery: {
+        registeredSources: 1,
+        receivedSources: 1,
+        receivedBytes: 2048,
+        expectedSources: 1,
+        expectedBytes: 2048,
+        endReceived: true,
+        intakeClosed: true,
+        coverage: 'complete' as const,
+        captureStartAt: DAY_STAMP - 600_000,
+        captureEndAt: DAY_STAMP + 900_000,
+        displayEndAt: DAY_STAMP + 900_000,
+        audioDurationMs: 90_000,
+        durationFinal: true,
+      },
+    }
+    let showCrossAfterSwitch = false
+    let deliveryCalls = 0
+    let historyCalls = 0
+
+    recordingRealtimeSignals.setConnected(ACCOUNT, true)
+    mocks.call.mockImplementation(async (op: string, params: Record<string, unknown>) => {
+      if (op === 'recordings.calendar') return { days: [] }
+      if (op === 'recordings.cache.read' || op === 'recordings.cache.calendar' || op === 'recordings.cache.surface-state') return null
+      if (op === 'recordings.summary-model-config') return { options: [] }
+      if (op === 'recordings.import.list') return { items: [], owner: { state: 'available', hasMore: false } }
+      if (op === 'recordings.import.history') {
+        historyCalls += 1
+        return { items: [], hasMore: false, offset: 0 }
+      }
+      if (op === 'recordings.files.storage') return { items: [] }
+      if (op === 'recordings.delivery.page') {
+        deliveryCalls += 1
+        return { items: showCrossAfterSwitch ? [crossMidnightActive] : [], offset: 0, hasMore: false }
+      }
+      if (op === 'recordings.watch') {
+        const refs = (params.pendingSessionRefs as string[] | undefined) ?? []
+        if (showCrossAfterSwitch && refs.includes('sref-cross-after-window-switch')) {
+          return {
+            items: [
+              baseWatch,
+              makeWatchItem({
+                taskKey: 'cross-after-window-switch',
+                sessionKey: 'sk-cross-after-window-switch',
+                sessionRef: 'sref-cross-after-window-switch',
+                fileName: '切窗后跨午夜捕获.m4a',
+                startAtMillis: crossMidnightActive.startAtMillis,
+                endAtMillis: crossMidnightActive.endAtMillis,
+                status: 'processing',
+                pending: true,
+                readable: false,
+              }),
+            ],
+            headCount: 1,
+            nextCursor: '',
+            realtimeInvalidation: true,
+          } satisfies RecordingWatchPage
+        }
+        return { items: [baseWatch], headCount: 1, nextCursor: '', realtimeInvalidation: true } satisfies RecordingWatchPage
+      }
+      if (op === 'recordings.day') {
+        const day = makeDayResponse([makeTranscriptItem('u-notif-base', 'sk-notif-sse-base', '今日基线文本', 8 * 3_600_000)], 'v-notif-sse')
+        const part = params.part as keyof ArkmeRecordingDay | undefined
+        return part ? { dateStamp: day.dateStamp, totalDurationMillis: day.totalDurationMillis, [part]: day[part] } : day
+      }
+      if (op === 'recordings.day.overview') return { viewRef: 'v-notif-sse', items: [] }
+      if (op === 'recordings.transcript.versions') return { versions: [] }
+      if (op === 'recordings.entities') return { entities: [], pollable: false, version: 'v1' }
+      return {}
+    })
+
+    await act(async () => {
+      arkmeUi.showRecordingTarget(DAY_STAMP, DAY_STAMP, undefined, todayLocalWindow)
+      root.render(<ArkmeRecordingSurface onOpenRecordingImport={() => {}} recordingRefreshRevision={0} />)
+      await vi.advanceTimersByTimeAsync(200)
+    })
+    const filesTab = [...host.querySelectorAll('button')].find(btn => btn.textContent?.includes('音频文件'))!
+    await act(async () => { filesTab.click(); await vi.advanceTimersByTimeAsync(200) })
+
+    // Drive 3 SSE wakes on the notification window so lastActiveDiscoveryRef & lastCompletedDiscoveryRef reach sseWakeRevision = 3.
+    for (let i = 0; i < 3; i += 1) {
+      await act(async () => {
+        recordingRealtimeSignals.wake(ACCOUNT, 'recording_day_changed')
+        await vi.advanceTimersByTimeAsync(350)
+      })
+    }
+
+    // Clear notification window back to local window (dayWindow: todayLocalWindow -> undefined, same dateStamp & active=true).
+    const day23Btn = [...host.querySelectorAll<HTMLButtonElement>('button')].find(b => b.querySelector('strong')?.textContent === '23')!
+    await act(async () => { day23Btn.click(); await vi.advanceTimersByTimeAsync(200) })
+
+    // First SSE wake under local window (watch.sseWakeRevision = 1 < 3) MUST trigger both active & history cross-day discovery!
+    showCrossAfterSwitch = true
+    const deliveryBeforeWake = deliveryCalls
+    const historyBeforeWake = historyCalls
+    await act(async () => {
+      recordingRealtimeSignals.wake(ACCOUNT, 'recording_day_changed')
+      await vi.advanceTimersByTimeAsync(400)
+    })
+    expect(deliveryCalls).toBeGreaterThan(deliveryBeforeWake)
+    expect(historyCalls).toBeGreaterThan(historyBeforeWake)
+    expect(host.querySelector('[data-recording-file-key="cross-after-window-switch"]')).not.toBeNull()
+  })
+
+  it('does not leak Day 1 cloud candidates into Day 2 watch when an in-flight delivery or history reconciliation resolves after midnight rollover', async () => {
+    const DAY1_START = new Date(2026, 11, 23, 0, 0, 0).getTime()
+    const DAY2_START = new Date(2026, 11, 24, 0, 0, 0).getTime()
+    vi.setSystemTime(new Date(2026, 11, 23, 23, 59, 55))
+
+    const day1OnlyActive = {
+      taskKey: 'day1-only-active',
+      sessionRef: 'sref-day1-only-active',
+      ownership: 'self' as const,
+      fileName: '前一日活动录音.m4a',
+      fileSize: 2048,
+      parsedSize: 2048,
+      durationMillis: 60_000,
+      startAtMillis: DAY1_START + 10 * 3_600_000,
+      endAtMillis: DAY1_START + 10 * 3_600_000 + 60_000,
+      progress: 0.5,
+      status: 'processing' as const,
+      statusDetail: '处理中 · 50%',
+      createdAtMillis: DAY1_START + 10 * 3_600_000,
+      updatedAtMillis: DAY1_START + 10 * 3_600_000 + 10_000,
+    }
+    const day1OnlyHistory = {
+      taskKey: 'day1-only-hist',
+      sessionRef: 'sref-day1-only-hist',
+      ownership: 'self' as const,
+      fileName: '前一日历史录音.m4a',
+      fileSize: 4096,
+      parsedSize: 4096,
+      durationMillis: 60_000,
+      startAtMillis: DAY1_START + 11 * 3_600_000,
+      endAtMillis: DAY1_START + 11 * 3_600_000 + 60_000,
+      progress: null,
+      status: 'completed' as const,
+      statusDetail: '已完成',
+      createdAtMillis: DAY1_START + 11 * 3_600_000,
+      updatedAtMillis: DAY1_START + 11 * 3_600_000 + 60_000,
+    }
+    const day2WatchRow = makeWatchItem({
+      taskKey: 'day2-normal',
+      sessionKey: 'sk-day2-normal',
+      sessionRef: 'sref-day2-normal',
+      fileName: '次日正常录音.m4a',
+      startAtMillis: DAY2_START + 1_000,
+      endAtMillis: DAY2_START + 61_000,
+    })
+
+    let pauseDay1Wake = false
+    let releaseDay1Delivery: (() => void) | undefined
+    let releaseDay1History: (() => void) | undefined
+    const day2WatchPendingRefs: string[][] = []
+    let day2DayCalls = 0
+
+    recordingRealtimeSignals.setConnected(ACCOUNT, true)
+    mocks.call.mockImplementation(async (op: string, params: Record<string, unknown>) => {
+      if (op === 'recordings.calendar') return { days: [] }
+      if (op === 'recordings.cache.read' || op === 'recordings.cache.calendar' || op === 'recordings.cache.surface-state') return null
+      if (op === 'recordings.summary-model-config') return { options: [] }
+      if (op === 'recordings.import.list') return { items: [], owner: { state: 'available', hasMore: false } }
+      if (op === 'recordings.files.storage') return { items: [] }
+      if (op === 'recordings.delivery.page') {
+        if (pauseDay1Wake && !releaseDay1Delivery) {
+          await new Promise<void>(resolve => { releaseDay1Delivery = resolve })
+          return { items: [day1OnlyActive], offset: 0, hasMore: false }
+        }
+        return { items: [], offset: 0, hasMore: false }
+      }
+      if (op === 'recordings.import.history') {
+        if (pauseDay1Wake && !releaseDay1History) {
+          await new Promise<void>(resolve => { releaseDay1History = resolve })
+          return { items: [day1OnlyHistory], offset: 0, hasMore: false }
+        }
+        return { items: [], offset: 0, hasMore: false }
+      }
+      if (op === 'recordings.watch') {
+        const reqDateStamp = Number(params.dateStamp ?? DAY1_START)
+        const pendingRefs = (params.pendingSessionRefs as string[] | undefined) ?? []
+        if (reqDateStamp >= DAY2_START) {
+          if (pendingRefs.length > 0) day2WatchPendingRefs.push([...pendingRefs])
+          const unavailableTaskKeys = pendingRefs
+            .filter(ref => ref !== day2WatchRow.sessionRef)
+            .map(ref => ref.replace(/^sref-/, ''))
+          return {
+            items: [day2WatchRow],
+            headCount: 1,
+            nextCursor: '',
+            realtimeInvalidation: true,
+            ...(unavailableTaskKeys.length > 0 ? { unavailableTaskKeys } : {}),
+          } satisfies RecordingWatchPage
+        }
+        return { items: [], headCount: 0, nextCursor: '', realtimeInvalidation: true } satisfies RecordingWatchPage
+      }
+      if (op === 'recordings.day') {
+        const reqDateStamp = Number(params.dateStamp ?? DAY1_START)
+        if (reqDateStamp >= DAY2_START) day2DayCalls += 1
+        const day = { ...makeDayResponse([], reqDateStamp >= DAY2_START ? 'v-leak-d2' : 'v-leak-d1'), dateStamp: reqDateStamp }
+        day.transcript.dateStamp = reqDateStamp
+        const part = params.part as keyof ArkmeRecordingDay | undefined
+        return part ? { dateStamp: day.dateStamp, totalDurationMillis: day.totalDurationMillis, [part]: day[part] } : day
+      }
+      if (op === 'recordings.day.overview') return { viewRef: 'v-leak', items: [] }
+      if (op === 'recordings.transcript.versions') return { versions: [] }
+      if (op === 'recordings.entities') return { entities: [], pollable: false, version: 'v1' }
+      return {}
+    })
+
+    await act(async () => {
+      root.render(<ArkmeRecordingSurface onOpenRecordingImport={() => {}} recordingRefreshRevision={0} />)
+      await vi.advanceTimersByTimeAsync(150)
+    })
+    const filesTab = [...host.querySelectorAll('button')].find(btn => btn.textContent?.includes('音频文件'))!
+    await act(async () => { filesTab.click(); await vi.advanceTimersByTimeAsync(150) })
+
+    // Trigger a Day 1 SSE wake so BOTH delivery.page and import.history are in flight under Day 1's closure.
+    pauseDay1Wake = true
+    await act(async () => {
+      recordingRealtimeSignals.wake(ACCOUNT, 'recording_day_changed')
+      await vi.advanceTimersByTimeAsync(350)
+    })
+    expect(releaseDay1Delivery).toBeDefined()
+    expect(releaseDay1History).toBeDefined()
+
+    // Cross midnight into Day 2 while Day 1's delivery & history requests remain in flight.
+    pauseDay1Wake = false
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000) })
+    const day2CallsBeforeResolve = day2DayCalls
+    day2WatchPendingRefs.length = 0
+
+    // Resolve Day 1's stale in-flight delivery & history responses containing Day-1-only recordings:
+    // MUST NOT report Day 1 candidates into Day 2's watch or trigger spurious Day 2 reloads!
+    await act(async () => {
+      releaseDay1Delivery?.()
+      releaseDay1History?.()
+      await vi.advanceTimersByTimeAsync(400)
+    })
+    expect(day2WatchPendingRefs.flat()).not.toContain('sref-day1-only-active')
+    expect(day2WatchPendingRefs.flat()).not.toContain('sref-day1-only-hist')
+    expect(day2DayCalls).toBe(day2CallsBeforeResolve)
+  })
 })
