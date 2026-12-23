@@ -6,6 +6,7 @@ import { recordingDeliveryQuery } from './recording-delivery.js'
 import { readPriorityHeader, supportsBackgroundRead } from './read-scheduling.js'
 import { directoryTraceHeader, directoryTraceSignals, groupInteractionTrace, groupInteractionTraceEnabled, isDirectoryTraceId } from './group-interaction-diagnostics.js'
 import type { LocalRecorderOwner } from './local-recorder/owner.js'
+import type { LocalCaseOwner } from './local-case/owner.js'
 import { callLocalRecorder } from './local-recorder/routes.js'
 import {readTeamMentionInputs} from './services/group-team-mention.js'
 import { ARRANGEMENT_OCCURRENCE_ACTIONS } from './arrangement-occurrence.js'
@@ -1029,6 +1030,7 @@ export interface ArkmeExtensionRuntimeInvoker {
 
 export interface ArkmeHostApiOptions {
   localRecorder?: LocalRecorderOwner
+  localCase?: LocalCaseOwner
   expectedPort: number
   allowNonLoopback: boolean
   allowedOrigins?: readonly string[]
@@ -1235,7 +1237,7 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
           throw new ArkmePluginError('origin-required', '本地设备只能从当前本机页面操作', false, 403)
         }
         if (!options.localRecorder) throw new ArkmePluginError('local-recorder-unavailable', '请升级桌面端以使用本地设备', false, 501)
-        writeJson(res, 200, { ok: true, value: await callLocalRecorder(options.localRecorder, request.operation, params, controller.signal) }, started)
+        writeJson(res, 200, { ok: true, value: await callLocalRecorder(options.localRecorder, request.operation, params, controller.signal, options.localCase) }, started)
         return
       }
 

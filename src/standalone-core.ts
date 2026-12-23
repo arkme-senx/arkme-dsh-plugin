@@ -33,6 +33,7 @@ import { createStandaloneLocalFileOpener } from './standalone-local-file-opener.
 import { resolveHostPolicy } from './host-policy.js'
 import { createArkmeSessionStore, type ArkmeSessionCredentials, type ArkmeSessionStore } from './keychain-store.js'
 import { ArkmeLocalDatabase } from './local-database.js'
+import { LocalCaseOwner } from './local-case/owner.js'
 import { LocalRecorderOwner } from './local-recorder/owner.js'
 import { createLocalRecorderMediaHandler } from './local-recorder/routes.js'
 import { createOutgoingCallAssetHandler } from './outgoing-call-assets.js'
@@ -83,7 +84,7 @@ export interface DshEngineProxyTarget {
   cookieHeader?: string
 }
 
-export type StandaloneCoreBusyReason = 'recording-sync' | 'recording-import' | 'realtime-dictation' | 'active-request'
+export type StandaloneCoreBusyReason = 'recording-sync' | 'recording-import' | 'realtime-dictation' | 'device-firmware-upgrade' | 'active-request'
 
 export interface StandaloneCoreBusyStatus {
   readonly busy: boolean
@@ -412,6 +413,7 @@ function defaultCoreConfig(environment: 'prod' | 'test', stateDirectory: string,
     relationBaseUrl: isProd ? 'https://relation.jotmo.cc' : 'https://jotmo-relation.senguo.me',
     intelligentBaseUrl: isProd ? 'https://intelligent.jotmo.cc' : 'https://jotmo-intelligent.senguo.me',
     audioBaseUrl: isProd ? 'https://audio.jotmo.cc' : 'https://jotmo-audio.senguo.me',
+    deviceBaseUrl: isProd ? 'https://device.jotmo.cc' : 'https://jotmo-device.senguo.me',
     teamBaseUrl: isProd ? 'https://team.jotmo.cc' : 'https://jotmo-team.senguo.me',
     memoryCoreBaseUrl: isProd ? 'https://memory-core.jotmo.cc' : 'https://jotmo-memory-core.senguo.me',
     openApiBaseUrl: isProd ? 'https://openapi.jotmo.cc' : 'https://jotmo-openapi.senguo.me',
@@ -1010,7 +1012,21 @@ function createArkmeCoreRuntime(params: {
       undefined,
       `${environment}:${config.audioBaseUrl}`,
     )
-  const stopRecorderScope = localRecorder ? service.accountScope.subscribe(() => { localRecorder.cancelActive() }) : () => undefined
+  const localCase = webMode
+    ? undefined
+    : new LocalCaseOwner(
+      join(stateDirectory, 'local-cases'),
+      service,
+      undefined,
+      undefined,
+      `${environment}:${config.deviceBaseUrl ?? ''}`,
+    )
+  const stopRecorderScope = (localRecorder || localCase)
+    ? service.accountScope.subscribe(() => {
+      localRecorder?.cancelActive()
+      localCase?.cancelActive()
+    })
+    : () => undefined
   const startupAbort = new AbortController()
   const runtimeStartedAtMillis = Date.now()
   let bootstrapEpoch = 0
@@ -1365,6 +1381,7 @@ function createArkmeCoreRuntime(params: {
     ...(!webMode ? { miniAppDesktopRuntime: getStandaloneMiniAppRuntime } : {}),
     cloudMarketClient: () => cloudMarketClient,
     ...(localRecorder ? { localRecorder } : {}),
+    ...(localCase ? { localCase } : {}),
     expectedPort: boundPort,
     allowNonLoopback,
     ...(allowedOrigins ? { allowedOrigins } : {}),
@@ -1486,6 +1503,7 @@ function createArkmeCoreRuntime(params: {
     migrationManager.dispose()
     if (ownedStandaloneMiniAppRuntime) await ownedStandaloneMiniAppRuntime.close().catch(() => undefined)
     if (localRecorder) await localRecorder.dispose().catch(() => undefined)
+    if (localCase) await localCase.close().catch(() => undefined)
     await service.activityLedger.persistPending()
     service.dispose()
     ownedPooledFetch?.dispose()
@@ -1528,6 +1546,7 @@ function createArkmeCoreRuntime(params: {
     busyStatus(): StandaloneCoreBusyStatus {
       const reasons: StandaloneCoreBusyReason[] = []
       if (localRecorder?.hasActiveWork()) reasons.push('recording-sync')
+      if (localCase?.hasActiveWork()) reasons.push('device-firmware-upgrade')
       if (activeRecordingUploadRequests > 0 || service.hasActiveRecordingImports()) reasons.push('recording-import')
       if (dictationSocket?.hasActiveSessions()) reasons.push('realtime-dictation')
       return { busy: reasons.length > 0, reasons }

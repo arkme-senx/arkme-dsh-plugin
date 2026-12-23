@@ -3,19 +3,92 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { pipeline } from 'node:stream/promises'
 import { ArkmePluginError } from '../services/service.js'
 import type { LocalRecorderOwner } from './owner.js'
+import type { LocalCaseOwner } from '../local-case/owner.js'
+import type { LocalRecorderSnapshot } from './contract.js'
 
-export async function callLocalRecorder(owner: LocalRecorderOwner, operation: string, params: Record<string, unknown>, signal: AbortSignal): Promise<unknown> {
+function mergeCaseSnapshot(
+  rec: LocalRecorderSnapshot,
+  caseSnap: { supported: boolean; cases: NonNullable<LocalRecorderSnapshot['cases']>; casePortsPresent?: boolean },
+): LocalRecorderSnapshot {
+  return {
+    ...rec,
+    supported: rec.supported || caseSnap.supported,
+    cases: caseSnap.cases,
+    ...(caseSnap.casePortsPresent !== undefined ? { casePortsPresent: caseSnap.casePortsPresent } : {}),
+  }
+}
+
+export async function callLocalRecorder(
+  owner: LocalRecorderOwner,
+  operation: string,
+  params: Record<string, unknown>,
+  signal: AbortSignal,
+  caseOwner?: LocalCaseOwner,
+): Promise<unknown> {
   const id = typeof params.deviceId === 'string' ? params.deviceId : ''
+  const caseId = typeof params.caseId === 'string' ? params.caseId : ''
   const recording = typeof params.recordingId === 'string' ? params.recordingId : ''
   try {
     switch (operation) {
-      case 'recorders.local.snapshot': return await owner.snapshot()
-      case 'recorders.local.discover': return await owner.discover(signal)
+      case 'recorders.local.snapshot': {
+        const rec = await owner.snapshot()
+        if (!caseOwner) return rec
+        return mergeCaseSnapshot(rec, await caseOwner.snapshot())
+      }
+      case 'recorders.local.discover': {
+        if (!caseOwner) return await owner.discover(signal)
+        let rec: LocalRecorderSnapshot | undefined
+        let recErr: unknown
+        try {
+          rec = await owner.discover(signal)
+        } catch (err) {
+          recErr = err
+        }
+        let caseResult: Awaited<ReturnType<LocalCaseOwner['discover']>> | undefined
+        let caseErr: unknown
+        try {
+          caseResult = await caseOwner.discover(signal)
+        } catch (err) {
+          caseErr = err
+        }
+        if (rec && caseResult) {
+          const hasConnectedRecorder = rec.devices.some(d => d.connected)
+          if (caseResult.unavailableError && caseResult.discovered === 0 && !hasConnectedRecorder) {
+            throw new ArkmePluginError('local-case-unavailable', caseResult.unavailableError, true, 409)
+          }
+          return mergeCaseSnapshot(rec, caseResult)
+        }
+        if (caseResult && caseResult.discovered > 0) {
+          const recSnap = await owner.snapshot().catch(() => ({ supported: caseResult.supported, devices: [] }))
+          return mergeCaseSnapshot(recSnap, caseResult)
+        }
+        if (rec && rec.devices.some(d => d.connected)) {
+          const caseSnap = await caseOwner.snapshot().catch(() => ({ supported: rec.supported, cases: [] }))
+          return mergeCaseSnapshot(rec, caseSnap)
+        }
+        throw recErr ?? caseErr
+      }
       case 'recorders.local.sync': return await owner.sync(id)
       case 'recorders.local.stop': return await owner.stop(id)
       case 'recorders.local.recordings': return await owner.recordings(id, Number(params.offset), Number(params.revision))
       case 'recorders.local.prepare': return await owner.prepare(id, recording)
       case 'recorders.local.import': return await owner.importAudio(id, recording, Number(params.startAtMillis), String(params.ownership), params.timeZone === undefined ? undefined : String(params.timeZone))
+      case 'recorders.local.case.refresh': {
+        if (!caseOwner) throw new ArkmePluginError('local-case-unavailable', '请升级桌面端以支持充电盒设备', false, 501)
+        const caseSnap = await caseOwner.refresh(caseId, signal)
+        const recSnap = await owner.snapshot()
+        return mergeCaseSnapshot(recSnap, caseSnap)
+      }
+      case 'recorders.local.case.upgrade': {
+        if (!caseOwner) throw new ArkmePluginError('local-case-unavailable', '请升级桌面端以支持充电盒设备', false, 501)
+        const caseSnap = await caseOwner.startUpgrade(caseId)
+        const recSnap = await owner.snapshot()
+        return mergeCaseSnapshot(recSnap, caseSnap)
+      }
+      case 'recorders.local.case.diagnostics': {
+        if (!caseOwner) throw new ArkmePluginError('local-case-unavailable', '请升级桌面端以支持充电盒设备', false, 501)
+        return await caseOwner.exportDiagnostics(caseId)
+      }
       default: throw new ArkmePluginError('invalid-operation', '未知本地设备操作', false, 400)
     }
   } catch (error) {

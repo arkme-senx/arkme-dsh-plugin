@@ -146,4 +146,22 @@ describe('plugin environment validation', () => {
       dshRemoteRealtimeBaseUrl: 'https://jotmo-realtime.senguo.me',
     })).not.toThrow()
   })
+
+  it('resolves environment-aware default deviceBaseUrl and blocks test leakage in production', () => {
+    expect(resolveArkmeConfig({ webServer: { host: '127.0.0.1' } } as never, {
+      ...productionConfig(), deviceBaseUrl: '',
+    }).deviceBaseUrl).toBe('https://device.jotmo.cc')
+
+    expect(resolveArkmeConfig({ webServer: { host: '127.0.0.1' } } as never, {
+      ...productionConfig(), environment: 'test' as const, deviceBaseUrl: '',
+    }).deviceBaseUrl).toBe('https://jotmo-device.senguo.me')
+
+    expect(() => resolveArkmeConfig({ webServer: { host: '127.0.0.1' } } as never, {
+      ...productionConfig(), deviceBaseUrl: 'https://jotmo-device.senguo.me',
+    })).toThrow(/production environment must explicitly configure every service origin/)
+
+    expect(() => resolveArkmeConfig({ webServer: { host: '127.0.0.1' } } as never, {
+      ...productionConfig(), environment: 'test' as const, deviceBaseUrl: 'https://device.example.com?env=prod',
+    })).toThrow(/deviceBaseUrl must be an HTTPS origin/)
+  })
 })

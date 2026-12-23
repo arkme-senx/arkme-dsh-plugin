@@ -7,6 +7,7 @@ export type ArkmeRequestService =
   | 'record'
   | 'data'
   | 'audio'
+  | 'device'
   | 'world'
   | 'relation'
   | 'intelligent'
@@ -247,7 +248,7 @@ export class ArkmeRequestCoordinator {
       this.laneLimits.set(lane, resolveLimit(DEFAULT_LANE_LIMITS[lane], options.laneLimits?.[lane], now))
     }
     for (const service of [
-      'auth', 'chat', 'team', 'record', 'data', 'audio', 'world', 'relation', 'intelligent', 'webrtc', 'extension', 'oss', 'other',
+      'auth', 'chat', 'team', 'record', 'data', 'audio', 'device', 'world', 'relation', 'intelligent', 'webrtc', 'extension', 'oss', 'other',
     ] as ArkmeRequestService[]) {
       const base = {
         maxConcurrent: positiveInteger(options.defaultServiceLimit?.maxConcurrent, DEFAULT_SERVICE_LIMIT.maxConcurrent),
