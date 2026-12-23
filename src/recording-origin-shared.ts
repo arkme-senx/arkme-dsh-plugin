@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/recording-device-snapshot.md (跨端对齐必读：录音设备状态快照与无感工程诊断 Phase 1 契约)
 export type ArkmeRecordingOriginKind =
   | 'pendant'
   | 'legacy_hardware'

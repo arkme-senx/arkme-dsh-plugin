@@ -1,5 +1,6 @@
 // PARITY_SPEC: docs/feature-parity/recording-import-time.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 // PARITY_SPEC: docs/feature-parity/recording-fast-load-cache.md (跨端对齐必读：录音持久缓存、单次概览与横轴秒跳)
+// PARITY_SPEC: docs/feature-parity/recording-device-snapshot.md (跨端对齐必读：录音设备状态快照与无感工程诊断 Phase 1 契约)
 import { RecordingCacheStore, recordingCalendarCacheKey, recordingDayCacheKey } from '../recording-cache-store.js'
 import { recordingTimeZone } from '../recording-import-time.js'
 import { ImportTaskOutbox, type ImportTask } from '../recording-import-task-outbox.js'

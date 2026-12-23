@@ -936,8 +936,8 @@ describe('recording origin UI components', () => {
         end_status: 'storage_full',
         continuous_recording: {
           start_at: 1_791_934_200_000,
-          end_at: 1_791_937_800_000,
-          total_duration_ms: 3_600_000,
+          end_at: 1_791_946_200_000,
+          total_duration_ms: 12_000_000,
           start_battery_pct: 98,
           end_battery_pct: 0,
           is_final: true,
@@ -958,7 +958,38 @@ describe('recording origin UI components', () => {
     expect(dlg.textContent).toContain('录音结束状态')
     expect(dlg.textContent).toContain('存储已满自动结束')
     expect(dlg.textContent).toContain('本次连续录音')
+    expect(dlg.textContent).toContain('3小时20分')
+    expect(dlg.textContent).not.toContain('200分钟')
     expect(dlg.textContent).not.toContain('手机蓝牙同步片段')
+
+    // Verified hardware pendant with mixed day-level channels (uploadChannel: 'unknown')
+    // MUST NOT show contradictory "历史同步通道 · 硬件身份已校验" anywhere (pill, popover, dialog),
+    // while true inferred_legacy unknown origins retain "历史同步通道 · 历史记录推断".
+    const mixedDayPendant: ArkmeRecordingOriginSummary = {
+      ...pendantA,
+      uploadChannel: 'unknown',
+      provenance: 'verified_hardware',
+    }
+    const legacyUnknown: ArkmeRecordingOriginSummary = {
+      originKey: 'arkme-recording-origin-v1.legacy',
+      originKind: 'legacy_unknown',
+      displayName: '历史录音',
+      uploadChannel: 'unknown',
+      provenance: 'inferred_legacy',
+    }
+    await act(async () => {
+      root.render(
+        <div>
+          <SingleOriginHeaderPill origin={mixedDayPendant} />
+          <SingleOriginHeaderPill origin={legacyUnknown} />
+        </div>,
+      )
+    })
+    const pills = host.querySelectorAll<HTMLElement>('[data-recording-single-origin]')
+    expect(pills).toHaveLength(2)
+    expect(pills[0].title).toContain('来源：硬件身份已校验')
+    expect(pills[0].title).not.toContain('历史同步通道')
+    expect(pills[1].title).toContain('来源：历史同步通道 · 历史记录推断')
 
     // Mobile BLE clip shows clear notice and hides battery/storage EVEN if full telemetry arrives
     const bleOrigin: ArkmeRecordingOriginSummary = {

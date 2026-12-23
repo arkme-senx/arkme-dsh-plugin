@@ -1,4 +1,5 @@
 // PARITY_SPEC: docs/feature-parity/audio-source-traceability.md (跨端对齐必读：录音来源追溯 Host 加密令牌、脱敏与展示契约)
+// PARITY_SPEC: docs/feature-parity/recording-device-snapshot.md (跨端对齐必读：录音设备状态快照与无感工程诊断 Phase 1 契约)
 import { createCipheriv, createDecipheriv, createHmac } from 'node:crypto'
 import {
   clippedSerialSuffix,

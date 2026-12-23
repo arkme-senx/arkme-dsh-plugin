@@ -99,6 +99,23 @@ export function originUploadChannelLabel(channel: ArkmeRecordingUploadChannel): 
   }
 }
 
+export function originUploadChannelLabelForOrigin(
+  origin: Pick<ArkmeRecordingOriginSummary, 'uploadChannel' | 'provenance'>,
+): string | undefined {
+  if (origin.uploadChannel === 'unknown' && origin.provenance !== 'inferred_legacy') {
+    return undefined
+  }
+  return originUploadChannelLabel(origin.uploadChannel)
+}
+
+export function formatOriginChannelAndProvenance(
+  origin: Pick<ArkmeRecordingOriginSummary, 'uploadChannel' | 'provenance'>,
+): string {
+  const channel = originUploadChannelLabelForOrigin(origin)
+  const provenance = originProvenanceLabel(origin.provenance)
+  return channel ? `${channel} · ${provenance}` : provenance
+}
+
 export function originProvenanceLabel(provenance: ArkmeRecordingOriginProvenance): string {
   switch (provenance) {
     case 'verified_hardware': return tr('硬件身份已校验')
@@ -389,10 +406,14 @@ export function formatOriginTooltip(
 ): string {
   const lines: string[] = []
   lines.push(localizedOriginDisplayName(origin))
-  lines.push(tr('来源：{v0} · {v1}', {
-    v0: originUploadChannelLabel(origin.uploadChannel),
-    v1: originProvenanceLabel(origin.provenance),
-  }))
+  const channelLabel = originUploadChannelLabelForOrigin(origin)
+  const provenanceLabel = originProvenanceLabel(origin.provenance)
+  lines.push(channelLabel
+    ? tr('来源：{v0} · {v1}', {
+        v0: channelLabel,
+        v1: provenanceLabel,
+      })
+    : tr('来源：{v0}', { v0: provenanceLabel }))
   const extraTag = distinctOriginSourceTag(origin)
   if (extraTag) lines.push(tr('备注：{v0}', { v0: extraTag }))
   if (itemFileName) {

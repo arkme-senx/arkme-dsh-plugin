@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/recording-device-snapshot.md (跨端对齐必读：录音设备状态快照与无感工程诊断 Phase 1 契约)
 import type { ArkmeRecordingOriginSummary, ArkmeRecordingUploadChannel } from './recording-origin-shared.js'
 
 /** Immutable facts captured once; absent historical facts remain unknown. */
@@ -215,7 +216,6 @@ export function projectWhitelistedRecordingSnapshot(
     ? rawObj.recording_device.upload_channel.trim().toLowerCase()
     : undefined
   const isMobileBleChannel = origin?.uploadChannel === 'mobile_ble'
-    || sanitizedDevice?.upload_channel === 'mobile_ble'
     || rawOriginChannel === 'mobile_ble'
     || rawDeviceChannel === 'mobile_ble'
   const captureTelemetry = isMobileBleChannel
@@ -259,6 +259,10 @@ export function captureEndStatusLabelKey(status: RecordingCaptureEndStatus): str
   }
 }
 
+export function formatParentheticalSuffix(content: string): string {
+  return /[\u3040-\u30ff\u4e00-\u9fff]/.test(content) ? `（${content}）` : ` (${content})`
+}
+
 export function formatCaptureBatteryText(
   telemetry: {
     start_battery_pct?: number | undefined
@@ -270,7 +274,7 @@ export function formatCaptureBatteryText(
 ): string | undefined {
   const s = telemetry.start_battery_pct
   const e = telemetry.end_battery_pct
-  const lowSuffix = telemetry.end_battery_low_voltage ? `（${translate('低电量')}）` : ''
+  const lowSuffix = telemetry.end_battery_low_voltage ? formatParentheticalSuffix(translate('低电量')) : ''
   if (s !== undefined && e !== undefined) return `${s}% → ${e}%${lowSuffix}`
   if (s !== undefined) return translate('开始 {pct}%', { pct: s })
   if (e !== undefined) return `${translate('结束 {pct}%', { pct: e })}${lowSuffix}`

@@ -5,9 +5,9 @@ import { arkmeTheme } from '../arkme-theme.js'
 import { tr } from '../locale.js'
 import {
   distinctOriginSourceTag,
+  formatOriginChannelAndProvenance,
   formatOriginTooltip,
   localizedOriginDisplayName,
-  originProvenanceLabel,
   originUploadChannelLabel,
   type RecordingOriginVisual,
 } from './recording-origin-presentation.js'
@@ -349,7 +349,7 @@ export function TranscriptOriginPopover({
           <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{localizedOriginDisplayName(visual.origin)}</span>
         </div>
         <div style={{ fontSize: 11, color: arkmeTheme.secondary }}>
-          {originUploadChannelLabel(visual.origin.uploadChannel)} · {originProvenanceLabel(visual.origin.provenance)}
+          {formatOriginChannelAndProvenance(visual.origin)}
         </div>
         {extraTag && <div style={{ fontSize: 11, color: arkmeTheme.secondary }}>{tr('备注：{v0}', { v0: extraTag })}</div>}
         {fileName && <div title={fileName} style={{ fontSize: 11, color: arkmeTheme.secondary, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{tr('文件：{v0}', { v0: fileName })}</div>}

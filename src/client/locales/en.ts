@@ -2907,6 +2907,7 @@ PC 端麦克风直录|PC direct mic recording
 历史记录推断|Inferred from legacy record
 录音来源|Recording source
 来源：{v0} · {v1}|Source: {v0} · {v1}
+来源：{v0}|Source: {v0}
 备注：{v0}|Note: {v0}
 文件：{v0}|File: {v0}
 包含文件：{v0}{v1}|Includes files: {v0}{v1}

@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/recording-device-snapshot.md (跨端对齐必读：录音设备状态快照与无感工程诊断 Phase 1 契约)
 import { MapPinIcon as MapPin } from '@phosphor-icons/react/dist/csr/MapPin'
 import { MicrophoneIcon as Microphone } from '@phosphor-icons/react/dist/csr/Microphone'
 import { PlayIcon as Play } from '@phosphor-icons/react/dist/csr/Play'
@@ -20,14 +21,15 @@ import { createPortal } from 'react-dom'
 import {
   captureEndStatusLabelKey,
   formatCaptureBatteryText,
+  formatParentheticalSuffix,
   formatRecordingByteSize,
   recordingDeviceLabel,
   type RecordingContinuousSummary,
   type RecordingSnapshot,
   type RecordingUploadLocation,
 } from '../../recording-snapshot.js'
-import { distinctOriginSourceTag, localizedOriginDisplayName, originProvenanceLabel, originUploadChannelLabel } from './recording-origin-presentation.js'
-import { recordingFileStatusLabel, type RecordingFile } from './recording-day-files.js'
+import { distinctOriginSourceTag, formatOriginChannelAndProvenance, localizedOriginDisplayName } from './recording-origin-presentation.js'
+import { recordingFileDurationLabel, recordingFileStatusLabel, type RecordingFile } from './recording-day-files.js'
 import { recordingDisplayName } from './recording-display-name.js'
 import { recordingAudioDurationLabel } from './recording-audio-duration.js'
 import { callArkme, localRecordingSnapshot } from '../api.js'
@@ -103,7 +105,7 @@ export function RecordingSnapshotDialog({ file, accountKey, onClose }: { file: R
           : recordingDeviceLabel(data?.recording_device, tr('未记录'))
   const sourceParts: string[] = []
   if (origin) {
-    sourceParts.push(`${originUploadChannelLabel(origin.uploadChannel)} · ${originProvenanceLabel(origin.provenance)}`)
+    sourceParts.push(formatOriginChannelAndProvenance(origin))
     // Legacy/old-client FileUpload sessions defaulted recording_kind=2 for billing;
     // never append contradictory "全天候录音" alongside a manual_import origin.
     const isContradictoryDefaultAllDay = origin.originKind === 'manual_import' && data?.recording_kind === 2
@@ -126,12 +128,12 @@ export function RecordingSnapshotDialog({ file, accountKey, onClose }: { file: R
         ? { timeZone, hour: '2-digit', minute: '2-digit' }
         : { timeZone, month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' },
     )
-    const durationText = recordingAudioDurationLabel(summary.total_duration_ms)
+    const durationText = recordingFileDurationLabel(summary.total_duration_ms)
     const batteryText = formatCaptureBatteryText(
       { start_battery_pct: summary.start_battery_pct, end_battery_pct: summary.end_battery_pct },
       tr,
     )
-    const firstLine = `${timeFmt.format(startDate)} – ${timeFmt.format(endDate)}（${durationText}）`
+    const firstLine = `${timeFmt.format(startDate)} – ${timeFmt.format(endDate)}${formatParentheticalSuffix(durationText)}`
     return batteryText ? `${firstLine}\n${batteryText}` : firstLine
   }
   const telemetry = data?.capture_telemetry
@@ -159,7 +161,7 @@ export function RecordingSnapshotDialog({ file, accountKey, onClose }: { file: R
       value: tr('该片段通过手机蓝牙同步，不含完整设备电量与剩余空间记录。'),
       icon: <Bluetooth size={22} weight="regular" />,
     })
-  } else if (telemetry && !telemetry.is_window_slice) {
+  } else if (telemetry) {
     const batteryText = formatCaptureBatteryText(telemetry, tr)
     if (batteryText) {
       detailRows.push({ label: tr('录音电量'), value: batteryText, icon: <BatteryHigh size={22} weight="regular" /> })
