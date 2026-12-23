@@ -5149,7 +5149,12 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       const chatSessionUid = stringParam(params, 'chatSessionUid').trim()
       const displayName = stringParam(params, 'displayName').trim()
       const rawUserId = typeof params.userId === 'number' && Number.isSafeInteger(params.userId) && params.userId > 0 ? params.userId : undefined
-      const rawBotId = typeof params.botId === 'number' && Number.isSafeInteger(params.botId) && params.botId > 0 ? params.botId : undefined
+      const rawBotId =
+        typeof params.botId === 'number' && Number.isSafeInteger(params.botId) && params.botId > 0
+          ? String(params.botId)
+          : typeof params.botId === 'string' && params.botId.trim() !== ''
+            ? params.botId.trim()
+            : undefined
       return await service.resolveContactsMiniAppTarget(
         {
           targetKind: rawKind,

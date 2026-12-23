@@ -2346,7 +2346,7 @@ recordingAnalysisV1: true,
       targetKind: 'direct' | 'group' | 'bot' | 'contact_world'
       chatSessionUid?: string
       userId?: number
-      botId?: number
+      botId?: string | number
       displayName?: string
     },
     signal?: AbortSignal,
@@ -2370,14 +2370,19 @@ recordingAnalysisV1: true,
       return { kind: 'source', source }
     }
     if (input.targetKind === 'bot') {
-      const targetBotId = typeof input.botId === 'number' && Number.isSafeInteger(input.botId) ? input.botId : 0
+      const targetBotId =
+        typeof input.botId === 'number' && Number.isSafeInteger(input.botId) && input.botId > 0
+          ? String(input.botId)
+          : typeof input.botId === 'string'
+            ? input.botId.trim()
+            : ''
       const bots = await this.bot.listBots(signal === undefined ? {} : { signal })
       let matched: ArkmeBotSummary | undefined
-      if (targetBotId > 0) {
+      if (targetBotId !== '') {
         for (const item of bots.items) {
           try {
             const opened = await this.bot.openBotRef(item.botRef, session.userId)
-            if (opened.botId === String(targetBotId)) {
+            if (opened.botId === targetBotId) {
               matched = item
               break
             }
