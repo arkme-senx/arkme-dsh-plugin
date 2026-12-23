@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/miniapp-entity-platform.md
 // PARITY_SPEC: docs/feature-parity/miniapp-desktop-responsive.md (跨端对齐必读：桌面端单一真相源布局适配器、mp.device.getInfo/getLayout/layout.changed 与宽屏注入)
 // PARITY_SPEC: docs/feature-parity/miniapp-native-ui.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 // PARITY_SPEC: docs/feature-parity/arko-desktop-delegation.md (跨端对齐必读：手机端主对话智能调度桌面端 Arko 与 arkme_miniapp_pull 契约)
@@ -218,6 +219,8 @@ export interface DesktopMiniAppBridgeCallResult {
   refreshSurfaces?: true
   /** Signals the renderer host to navigate to the user's self file-transfer conversation. */
   openFileTransfer?: true
+  /** Validated record UID when host handles mp.ui.openEvidence({ kind: 'record', uid }) via Desktop record detail drawer. */
+  openEvidenceRecordUid?: string
 }
 
 export interface DesktopMiniAppPullResult {
@@ -617,6 +620,18 @@ const METHOD_TO_OPERATION_ID: Record<string, string> = {
   'mp.data.event.model.mutate': 'mutateEventModel',
   'mp.data.event.process.trigger': 'triggerEventProcess',
   'mp.data.event.process.recalibrate': 'recalibrateEvents',
+  'mp.data.entity.home.page': 'queryEntityHomePage',
+  'mp.data.entity.detail.get': 'getEntityDetail',
+  'mp.data.entity.records.list': 'listEntityRecords',
+  'mp.data.entity.cleanup.overview': 'getEntityCleanupOverview',
+  'mp.data.entity.cleanup.scanStatus': 'getEntityCleanupScanStatus',
+  'mp.data.entity.cleanup.items': 'listEntityCleanupItems',
+  'mp.data.entity.update': 'updateEntity',
+  'mp.data.entity.delete': 'deleteEntity',
+  'mp.data.entity.cleanup.scanStart': 'startEntityCleanupScan',
+  'mp.data.entity.cleanup.applyReversible': 'applyEntityCleanupReversible',
+  'mp.data.entity.cleanup.mergeDuplicates': 'mergeEntityDuplicates',
+  'mp.data.entity.cleanup.rollback': 'rollbackEntityCleanup',
   'mp.data.teamAgent.query': 'queryTeamAgent',
   'mp.data.teamAgent.mutate': 'mutateTeamAgent',
   'mp.data.teamAgent.manage': 'manageTeamAgent',
@@ -691,6 +706,18 @@ const METHOD_TO_REQUIRED_SCOPE: Record<string, string> = {
   'mp.data.event.model.mutate': 'event:manage',
   'mp.data.event.process.trigger': 'event:manage',
   'mp.data.event.process.recalibrate': 'event:manage',
+  'mp.data.entity.home.page': 'entity:read',
+  'mp.data.entity.detail.get': 'entity:read',
+  'mp.data.entity.records.list': 'entity:read',
+  'mp.data.entity.cleanup.overview': 'entity:read',
+  'mp.data.entity.cleanup.scanStatus': 'entity:read',
+  'mp.data.entity.cleanup.items': 'entity:read',
+  'mp.data.entity.update': 'entity:write',
+  'mp.data.entity.delete': 'entity:write',
+  'mp.data.entity.cleanup.scanStart': 'entity:manage',
+  'mp.data.entity.cleanup.applyReversible': 'entity:manage',
+  'mp.data.entity.cleanup.mergeDuplicates': 'entity:manage',
+  'mp.data.entity.cleanup.rollback': 'entity:manage',
   'mp.data.teamAgent.query': 'team_agent:read',
   'mp.data.teamAgent.mutate': 'team_agent:write',
   'mp.data.teamAgent.manage': 'team_agent:manage',
@@ -2198,7 +2225,11 @@ export function buildDesktopBridgeScript(
       method === 'mp.data.record.create' ||
       method === 'mp.data.event.rule.confirm' ||
       method === 'mp.data.event.rule.delete' ||
-      method === 'mp.data.event.process.recalibrate'
+      method === 'mp.data.event.process.recalibrate' ||
+      method === 'mp.data.entity.delete' ||
+      method === 'mp.data.entity.cleanup.applyReversible' ||
+      method === 'mp.data.entity.cleanup.mergeDuplicates' ||
+      method === 'mp.data.entity.cleanup.rollback'
     ) return MODAL_TIMEOUT_MS;
     return DEFAULT_TIMEOUT_MS;
   }
@@ -2355,6 +2386,7 @@ export function buildDesktopBridgeScript(
         openPhotoGallery: function (p) { return call('mp.ui.openPhotoGallery', p || {}); },
         saveHostMedia: function (p) { return call('mp.ui.saveHostMedia', p || {}); },
         openEvidence: function (p) { return call('mp.ui.openEvidence', p || {}); },
+        openRelationshipDossier: function (p) { return call('mp.ui.openRelationshipDossier', p || {}); },
         close: function () { return call('mp.ui.close', {}); }
       },
       importJob: {
@@ -2606,6 +2638,28 @@ export function buildDesktopBridgeScript(
             recalibrate: function (p) { return call('mp.data.event.process.recalibrate', p || {}); }
           }
         },
+        entity: {
+          home: {
+            page: function (p) { return call('mp.data.entity.home.page', p || {}); }
+          },
+          detail: {
+            get: function (p) { return call('mp.data.entity.detail.get', p || {}); }
+          },
+          records: {
+            list: function (p) { return call('mp.data.entity.records.list', p || {}); }
+          },
+          update: function (p) { return call('mp.data.entity.update', p || {}); },
+          delete: function (p) { return call('mp.data.entity.delete', p || {}); },
+          cleanup: {
+            overview: function () { return call('mp.data.entity.cleanup.overview', {}); },
+            scanStart: function (p) { return call('mp.data.entity.cleanup.scanStart', p || {}); },
+            scanStatus: function (p) { return call('mp.data.entity.cleanup.scanStatus', p || {}); },
+            items: function (p) { return call('mp.data.entity.cleanup.items', p || {}); },
+            applyReversible: function (p) { return call('mp.data.entity.cleanup.applyReversible', p || {}); },
+            mergeDuplicates: function (p) { return call('mp.data.entity.cleanup.mergeDuplicates', p || {}); },
+            rollback: function (p) { return call('mp.data.entity.cleanup.rollback', p || {}); }
+          }
+        },
         teamAgent: {
           query: function (p) { return call('mp.data.teamAgent.query', p || {}); },
           mutate: function (p) { return call('mp.data.teamAgent.mutate', p || {}); },
@@ -2770,7 +2824,14 @@ export function injectDesktopPreviewHead(
   return `${injection}${withAttrs}`
 }
 
-const DESKTOP_EVENT_ALL_ONLY_SCOPES = new Set(['event:read', 'event:write', 'event:manage'])
+const DESKTOP_EVENT_ALL_ONLY_SCOPES = new Set([
+  'event:read',
+  'event:write',
+  'event:manage',
+  'entity:read',
+  'entity:write',
+  'entity:manage',
+])
 const DESKTOP_TEAM_RANGE_SCOPES = new Set([
   'storage:team',
   'team_agent:read',
@@ -2946,6 +3007,26 @@ function validateEventBridgeParams(method: string, params: Record<string, unknow
       }
       return undefined
     }
+    case 'mp.data.entity.home.page':
+      if (params.section !== undefined && params.section !== '' && params.section !== 'entities') {
+        return 'entity.home.page 仅允许 section=entities'
+      }
+      return undefined
+    case 'mp.data.entity.detail.get':
+    case 'mp.data.entity.records.list':
+    case 'mp.data.entity.update':
+    case 'mp.data.entity.delete':
+      return nonEmptyString(params.entity_id) ? undefined : `${method} 需要非空 entity_id`
+    case 'mp.data.entity.cleanup.overview':
+      return Object.keys(params).length === 0 ? undefined : 'getEntityCleanupOverview 不接受额外参数'
+    case 'mp.data.entity.cleanup.items':
+      return nonEmptyString(params.bucket) ? undefined : 'entity.cleanup.items 需要非空 bucket'
+    case 'mp.data.entity.cleanup.applyReversible':
+      return Array.isArray(params.buckets) && params.buckets.length > 0 ? undefined : 'entity.cleanup.applyReversible 需要非空 buckets'
+    case 'mp.data.entity.cleanup.mergeDuplicates':
+      return Array.isArray(params.merge_groups) && params.merge_groups.length > 0 ? undefined : 'entity.cleanup.mergeDuplicates 需要非空 merge_groups'
+    case 'mp.data.entity.cleanup.rollback':
+      return nonEmptyString(params.batch_id) ? undefined : 'entity.cleanup.rollback 需要非空 batch_id'
     default:
       return undefined
   }
@@ -3010,6 +3091,47 @@ function highRiskConfirmationInfo(method: string, params: Record<string, unknown
     return {
       title: '确认重新校准事件记录',
       summary: `小程序「${appName}」请求使用当前活跃模型非破坏性重新校准${rangeLabel}的事件记录（不会覆盖你手动编辑或驳回的结果），是否继续？`,
+      itemCount: 1,
+      isDestructive: false,
+    }
+  }
+  if (method === 'mp.data.entity.delete') {
+    const blockFuture = params.block_future === true
+    const rawName = typeof params.display_name === 'string' ? params.display_name.trim().slice(0, 80) : ''
+    const targetLabel = rawName ? `「${rawName}」` : '该实体'
+    return {
+      title: blockFuture ? '确认不是实体并拉黑' : '确认删除实体',
+      summary: blockFuture
+        ? `小程序「${appName}」请求将实体${targetLabel}标记为非实体并拉黑（后续自动识别不再提取），是否继续？`
+        : `小程序「${appName}」请求删除实体${targetLabel}（将从实体列表中移除），是否继续？`,
+      itemCount: 1,
+      isDestructive: true,
+    }
+  }
+  if (method === 'mp.data.entity.cleanup.applyReversible') {
+    const buckets = Array.isArray(params.buckets) ? params.buckets : []
+    const count = Math.max(1, buckets.length)
+    return {
+      title: '确认执行可撤销整理',
+      summary: `小程序「${appName}」请求对 ${count} 个分桶执行历史实体整理（支持 7 天内一键撤销），是否继续？`,
+      itemCount: count,
+      isDestructive: false,
+    }
+  }
+  if (method === 'mp.data.entity.cleanup.mergeDuplicates') {
+    const groups = Array.isArray(params.merge_groups) ? params.merge_groups : []
+    const count = Math.max(1, groups.length)
+    return {
+      title: '不可撤销：确认归并重复实体',
+      summary: `小程序「${appName}」请求将 ${count} 组重复实体永久合并，此操作不可撤销，请确认已核对分组后再继续。`,
+      itemCount: count,
+      isDestructive: true,
+    }
+  }
+  if (method === 'mp.data.entity.cleanup.rollback') {
+    return {
+      title: '确认撤销整理批次',
+      summary: `小程序「${appName}」请求撤销历史实体整理批次，恢复被收起、改类或关联的实体，是否继续？`,
       itemCount: 1,
       isDestructive: false,
     }
@@ -4600,7 +4722,7 @@ export class ArkmeDesktopMiniAppRuntime {
     const baseCapabilities = [
         'mp.ui.confirm', 'mp.ui.actionSheet', 'mp.ui.pickDate', 'mp.ui.pickTime', 'mp.ui.pickOption', 'mp.ui.setBackButton', 'mp.ui.stopPullRefresh',
         'mp.ui.toast', 'mp.ui.setTitle', 'mp.ui.setOrientation', 'mp.ui.getTheme', 'mp.ui.shareMiniApp', 'mp.ui.saveImage', 'mp.ui.openTaskForm',
-        'mp.ui.openPhotoGallery', 'mp.ui.saveHostMedia', 'mp.ui.openEvidence', 'mp.ui.close',
+        'mp.ui.openPhotoGallery', 'mp.ui.saveHostMedia', 'mp.ui.openEvidence', 'mp.ui.openRelationshipDossier', 'mp.ui.close',
         'mp.device.haptic', 'mp.device.getInfo', 'mp.device.getLayout', 'mp.audio.playSfx',
         'mp.local.get', 'mp.local.set', 'mp.local.remove', 'mp.local.listKeys', 'mp.local.getMeta', 'mp.local.clear',
         'mp.storage.get', 'mp.storage.set', 'mp.storage.remove', 'mp.storage.listKeys', 'mp.storage.getMeta', 'mp.storage.commitMigration',
@@ -4620,6 +4742,11 @@ export class ArkmeDesktopMiniAppRuntime {
         'mp.data.event.settings.getSourceScope', 'mp.data.event.settings.setSourceScope',
         'mp.data.event.model.list', 'mp.data.event.model.mutate',
         'mp.data.event.process.trigger', 'mp.data.event.process.recalibrate',
+        'mp.data.entity.home.page', 'mp.data.entity.detail.get', 'mp.data.entity.records.list',
+        'mp.data.entity.update', 'mp.data.entity.delete',
+        'mp.data.entity.cleanup.overview', 'mp.data.entity.cleanup.scanStart', 'mp.data.entity.cleanup.scanStatus',
+        'mp.data.entity.cleanup.items', 'mp.data.entity.cleanup.applyReversible',
+        'mp.data.entity.cleanup.mergeDuplicates', 'mp.data.entity.cleanup.rollback',
         'mp.data.teamAgent.query', 'mp.data.teamAgent.mutate', 'mp.data.teamAgent.manage',
         'mp.data.teamIntake.query', 'mp.data.teamIntake.mutate', 'mp.data.teamIntake.manage',
         'mp.data.dingtalkArchive.bindQuery', 'mp.data.dingtalkArchive.bindMutate', 'mp.data.dingtalkArchive.boundQuery', 'mp.data.dingtalkArchive.boundMutate',
@@ -4711,19 +4838,6 @@ export class ArkmeDesktopMiniAppRuntime {
       }
       this.lastSurfaceRefreshAtBySession.set(session.sessionId, nowMs)
       return { ...okReply({ ok: true }), refreshSurfaces: true }
-    }
-    if (method === 'mp.ui.openEvidence') {
-      if (params.kind === 'chat_session' && typeof params.conversationRef === 'string' && params.conversationRef.trim() !== '') {
-        if (this.options.chatArchiveBridge?.openBoundChat) {
-          try {
-            const res = await this.options.chatArchiveBridge.openBoundChat(params.conversationRef.trim(), input.signal)
-            return okReply(res)
-          } catch (error) {
-            return errReply('handler_error', error instanceof Error ? error.message : String(error))
-          }
-        }
-      }
-      return errReply('bridge_unsupported', '当前端暂不支持该证据跳转类型')
     }
     if (
       method === 'mp.importJob.pickDirectory' ||
@@ -4945,6 +5059,60 @@ export class ArkmeDesktopMiniAppRuntime {
         openUrl: url,
       }
     }
+    if (method === 'mp.ui.openEvidence') {
+      const kind = typeof params.kind === 'string' ? params.kind.trim() : ''
+      if (kind === 'chat_session') {
+        if (typeof params.conversationRef === 'string' && params.conversationRef.trim() !== '' && this.options.chatArchiveBridge?.openBoundChat) {
+          try {
+            const res = await this.options.chatArchiveBridge.openBoundChat(params.conversationRef.trim(), input.signal)
+            return okReply(res)
+          } catch (error) {
+            return errReply('handler_error', error instanceof Error ? error.message : String(error))
+          }
+        }
+        return errReply('bridge_unsupported', '当前端暂不支持该证据跳转类型')
+      }
+      if (!session.grantsConfirmed && session.permissions.length > 0) {
+        return errReply('permission_denied', '请先完成小程序权限确认后再打开原文证据')
+      }
+      const uid = typeof params.uid === 'string' ? params.uid.trim() : ''
+      if (!kind || !uid) {
+        return errReply('invalid_request', 'openEvidence 需要非空 kind 与 uid')
+      }
+      if (kind !== 'record') {
+        return errReply('bridge_unsupported', `当前端暂不支持该证据跳转类型：${kind}`)
+      }
+      // Host opens record.app.detail with the user's own session in a native read-only drawer
+      // (zero record content returns to the MiniApp), so record:read grants of any range may navigate,
+      // while event:read and entity:read strictly enforce range === 'all'.
+      const hasRecordEvidenceGrant = session.grantedPermissions.some(
+        (g) =>
+          g.scope === 'record:read' ||
+          (g.scope === 'event:read' && g.range === 'all') ||
+          (g.scope === 'entity:read' && g.range === 'all'),
+      )
+      if (!hasRecordEvidenceGrant) {
+        return errReply('permission_denied', '未获得读取快记或实体原文权限（record:read / event:read / entity:read）')
+      }
+      return {
+        ...okReply({ opened: true, kind: 'record', uid }),
+        openEvidenceRecordUid: uid,
+      }
+    }
+    if (method === 'mp.ui.openRelationshipDossier') {
+      if (!session.grantsConfirmed && session.permissions.length > 0) {
+        return errReply('permission_denied', '请先完成小程序权限确认')
+      }
+      const hasEntityReadAll = session.grantedPermissions.some((g) => g.scope === 'entity:read' && g.range === 'all')
+      if (!hasEntityReadAll) {
+        return errReply('permission_denied', '未获得 entity:read 权限')
+      }
+      const entityId = typeof params.entity_id === 'string' ? params.entity_id.trim() : ''
+      if (!entityId) {
+        return errReply('invalid_request', 'openRelationshipDossier 需要非空 entity_id')
+      }
+      return okReply({ opened: false, supported: false, reason: 'desktop_use_my_memory', entity_id: entityId })
+    }
     if (method.startsWith('mp.local.')) {
       const localRes = this.handleLocalStoreMethod(session, method, params)
       return localRes.ok ? okReply(localRes.data) : errReply(localRes.code, localRes.message)
@@ -5053,9 +5221,9 @@ export class ArkmeDesktopMiniAppRuntime {
       }
     }
 
-    if (method.startsWith('mp.data.event.')) {
+    if (method.startsWith('mp.data.event.') || method.startsWith('mp.data.entity.')) {
       if (envelope.params !== undefined && envelope.params !== null && (typeof envelope.params !== 'object' || Array.isArray(envelope.params))) {
-        return errReply('invalid_request', 'mp.data.event.* 参数必须为 JSON 对象')
+        return errReply('invalid_request', `${method} 参数必须为 JSON 对象`)
       }
       const validationError = validateEventBridgeParams(method, params)
       if (validationError) {
@@ -5546,7 +5714,25 @@ export class ArkmeDesktopMiniAppRuntime {
               action: (params.action as string).trim(),
               ...(params.payload === undefined ? {} : { payload: params.payload }),
             }
-          : params
+          : method === 'mp.data.entity.home.page'
+            ? { ...params, section: 'entities' }
+            : method === 'mp.data.entity.delete'
+              ? {
+                  entity_id: (params.entity_id as string).trim(),
+                  ...(params.block_future === true ? { block_future: true } : {}),
+                }
+              : method === 'mp.data.entity.cleanup.applyReversible'
+                ? {
+                    buckets: params.buckets,
+                    ...(typeof params.job_id === 'string' && params.job_id.trim() !== '' ? { job_id: params.job_id.trim() } : {}),
+                  }
+                : method === 'mp.data.entity.cleanup.mergeDuplicates'
+                  ? {
+                      merge_groups: params.merge_groups,
+                      confirm_irreversible_merge: true,
+                      ...(typeof params.job_id === 'string' && params.job_id.trim() !== '' ? { job_id: params.job_id.trim() } : {}),
+                    }
+                  : params
       if (!MINIAPP_ID_RE.test(session.extensionId)) {
         if (method.startsWith('mp.notification.')) {
           return this.handleLocalNotificationMethod(session, id, method, normalizedParams)
@@ -5569,7 +5755,13 @@ export class ArkmeDesktopMiniAppRuntime {
         input.signal,
       )
       if (invokeRes.ok) {
-        if (method === 'mp.data.teamAgent.query' || method === 'mp.data.teamIntake.query') {
+        if (
+          method === 'mp.data.teamAgent.query' ||
+          method === 'mp.data.teamIntake.query' ||
+          method === 'mp.data.entity.home.page' ||
+          method === 'mp.data.entity.detail.get' ||
+          method === 'mp.data.entity.records.list'
+        ) {
           const proxiedResult = await this.proxyTeamAgentResponseAvatars(session, invokeRes.result, input.signal)
           return okReply(proxiedResult)
         }
@@ -6558,20 +6750,23 @@ export class ArkmeDesktopMiniAppRuntime {
           continue
         }
         if (!isTraversableJsonObject(node)) continue
-        const rawAvatar = node.avatar_url
-        if (typeof rawAvatar === 'string') {
-          foundAnyAvatarField = true
-          const trimmed = rawAvatar.trim()
-          if (
-            trimmed !== '' &&
-            !(sessionBase !== '' && trimmed.startsWith(sessionBase)) &&
-            !SAFE_RASTER_DATA_IMAGE_RE.test(trimmed)
-          ) {
-            const stableUrl = stableAvatarCacheIdentity(trimmed)
-            const token = computeTeamAgentAvatarToken(node, trimmed)
-            const cacheKey = `${token}|${stableUrl}`
-            if (!candidates.has(cacheKey)) {
-              candidates.set(cacheKey, { cacheKey, stableUrl, token, rawUrl: trimmed })
+        for (const avatarKey of ['avatar_url', 'linked_avatar', 'avatar', 'sender_avatar_url'] as const) {
+          const rawAvatar = node[avatarKey]
+          if (typeof rawAvatar === 'string') {
+            foundAnyAvatarField = true
+            const trimmed = rawAvatar.trim()
+            if (
+              trimmed !== '' &&
+              !trimmed.startsWith('phone_avatar://') &&
+              !(sessionBase !== '' && trimmed.startsWith(sessionBase)) &&
+              !SAFE_RASTER_DATA_IMAGE_RE.test(trimmed)
+            ) {
+              const stableUrl = stableAvatarCacheIdentity(trimmed)
+              const token = computeTeamAgentAvatarToken(node, trimmed)
+              const cacheKey = `${token}|${stableUrl}`
+              if (!candidates.has(cacheKey)) {
+                candidates.set(cacheKey, { cacheKey, stableUrl, token, rawUrl: trimmed })
+              }
             }
           }
         }
@@ -6653,8 +6848,8 @@ export class ArkmeDesktopMiniAppRuntime {
           const srcRec = frame.src as Record<string, unknown>
           const dstRec = frame.dst as Record<string, unknown>
           for (const [k, v] of Object.entries(srcRec)) {
-            if (k === 'avatar_url' && typeof v === 'string') {
-              dstRec[k] = resolveRewrittenAvatarUrl(srcRec, v)
+            if ((k === 'avatar_url' || k === 'linked_avatar' || k === 'avatar' || k === 'sender_avatar_url') && typeof v === 'string') {
+              dstRec[k] = v.trim().startsWith('phone_avatar://') ? '' : resolveRewrittenAvatarUrl(srcRec, v)
             } else if (v !== null && typeof v === 'object') {
               const childOut = makeShell(v)
               dstRec[k] = childOut
