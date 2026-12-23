@@ -4488,20 +4488,15 @@ export class ArkmeDesktopMiniAppRuntime {
       if (!bridge) {
         return errReply('bridge_unsupported', '当前桌面宿主未启用聊天记录本地导入引擎')
       }
-      if (session.trustTier !== 'official' && session.trustTier !== 'system') {
-        return errReply('permission_denied', '仅即我官方签名小程序可使用本地导入引擎')
+      if (session.sourceKind !== 'cloud' || !MINIAPP_ID_RE.test(session.extensionId)) {
+        return errReply('permission_denied', '仅云端验签的即我官方小程序可使用本地导入引擎')
       }
       const hasDingManage = session.grantedPermissions.some((g) => g.scope === 'dingtalk_archive:manage')
       const hasDingRead = session.grantedPermissions.some((g) => g.scope === 'dingtalk_archive:read')
       const hasWxManage = session.grantedPermissions.some((g) => g.scope === 'wechat_import:manage')
       const hasWxRead = session.grantedPermissions.some((g) => g.scope === 'wechat_import:read')
-      if (method === 'mp.importJob.list') {
-        const src = params.source === 'wechat' ? 'wechat' : 'dingtalk'
-        if ((src === 'dingtalk' && !hasDingRead) || (src === 'wechat' && !hasWxRead)) {
-          return errReply('permission_denied', '缺少读取导入任务列表所需权限')
-        }
-        const jobs = bridge.listImportJobs ? await bridge.listImportJobs(src) : []
-        return okReply({ jobs })
+      if ((hasDingManage || hasDingRead) && (hasWxManage || hasWxRead)) {
+        return errReply('permission_denied', 'wechat_import:* 与 dingtalk_archive:* 权限不可混用')
       }
       const inferredSource: 'dingtalk' | 'wechat' =
         method === 'mp.importJob.pickDirectory'
@@ -4515,13 +4510,24 @@ export class ArkmeDesktopMiniAppRuntime {
         if (!isStrictIsolated) {
           return errReply('permission_denied', 'dingtalk_archive:* 要求小程序声明 privacy_tier="strict_isolated"')
         }
-        if (!hasDingManage || !hasDingRead) {
+        if (method === 'mp.importJob.list') {
+          if (!hasDingRead) {
+            return errReply('permission_denied', '缺少读取导入任务列表所需权限')
+          }
+        } else if (!hasDingManage || !hasDingRead) {
           return errReply('permission_denied', '执行钉钉本地导入需要同时授予 dingtalk_archive:read 与 dingtalk_archive:manage')
+        }
+      } else if (method === 'mp.importJob.list') {
+        if (!hasWxRead) {
+          return errReply('permission_denied', '缺少读取导入任务列表所需权限')
         }
       } else if (!hasWxManage || !hasWxRead) {
         return errReply('permission_denied', '执行微信本地导入需要同时授予 wechat_import:read 与 wechat_import:manage')
       }
-      const opId = inferredSource === 'dingtalk' ? 'manageDingtalkArchive' : 'manageWechatImport'
+      const opId =
+        method === 'mp.importJob.list'
+          ? (inferredSource === 'dingtalk' ? 'queryDingtalkArchive' : 'queryWechatImport')
+          : (inferredSource === 'dingtalk' ? 'manageDingtalkArchive' : 'manageWechatImport')
       try {
         const authRes = await this.options.extensionPost<Record<string, unknown>>(
           '/api/v1/extensions/runtime/authorize',
@@ -4531,6 +4537,7 @@ export class ArkmeDesktopMiniAppRuntime {
             version: session.version,
             web_sha256: session.webSha256,
             operation_id: opId,
+            request_id: `dsh_${randomBytes(12).toString('hex')}`,
           },
           input.signal,
         )
@@ -4539,6 +4546,10 @@ export class ArkmeDesktopMiniAppRuntime {
         }
       } catch (error) {
         return errReply('permission_denied', error instanceof Error ? error.message : '服务端运行时鉴权失败')
+      }
+      if (method === 'mp.importJob.list') {
+        const jobs = bridge.listImportJobs ? await bridge.listImportJobs(inferredSource) : []
+        return okReply({ jobs })
       }
       try {
         if (method === 'mp.importJob.pickDirectory') {

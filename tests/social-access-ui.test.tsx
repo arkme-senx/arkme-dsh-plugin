@@ -1,6 +1,10 @@
 // @vitest-environment jsdom
 import { act, create, type ReactTestRenderer } from 'react-test-renderer'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+vi.mock('react-dom', async importOriginal => ({
+  ...await importOriginal<typeof import('react-dom')>(),
+  createPortal: (children: unknown) => children,
+}))
 import { ArkmeSettingsSurface } from '../src/client/ArkmeSettingsSurface.js'
 import { ArkmeProductNavigation } from '../src/client/ArkmeProductNavigation.js'
 import { arkmeAuthStore } from '../src/client/auth-store.js'
@@ -28,8 +32,13 @@ afterEach(() => {
 })
 const labels = () => renderer!.root.findAllByType('button').map(button => button.props['data-arkme-home-tour-target']).filter(Boolean)
 const expectSocial = (visible: boolean) => {
-  for (const name of ['contacts', 'calls']) expect(labels().includes(name)).toBe(visible)
+  expect(labels().includes('contacts')).toBe(visible)
+  const moreTrigger = renderer!.root.findByProps({ 'data-arkme-nav-more': 'true' })
+  const wasExpanded = Boolean(moreTrigger.props['aria-expanded'])
+  if (!wasExpanded) act(() => { moreTrigger.props.onClick() })
+  expect(labels().includes('calls')).toBe(visible)
   expect(renderer!.root.findAllByType('button').some(button => button.props['aria-label'] === '探索')).toBe(visible)
+  if (!wasExpanded) act(() => { renderer!.root.findByProps({ 'data-arkme-nav-more': 'true' }).props.onClick() })
 }
 const mount = async () => {
   arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'test', userId: 42 })

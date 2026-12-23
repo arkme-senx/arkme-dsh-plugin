@@ -1087,6 +1087,42 @@ export class MediaService {
     }
   }
 
+  /**
+   * Authoritative server-side CAS check via `POST /api/v1/files/abort-upload`: returns `{ released: true }`
+   * ONLY when jotmo-record confirms the session was NOT accepted for completion and is terminally released
+   * (status=3 aborted / status=4 expired with release ledger) or does not exist (`upload session is not found`).
+   * Accepted/completed sessions or transient/conflict errors return `{ released: false }` so callers preserve recovery evidence.
+   */
+  async releaseUploadSession(
+    uploadSessionUid: string,
+    session: ArkmeSessionCredentials,
+    signal?: AbortSignal,
+  ): Promise<{ released: boolean }> {
+    const normalizedUid = uploadSessionUid.trim()
+    if (normalizedUid === '') return { released: false }
+    try {
+      const raw = await this.runtime.authenticatedPost<Record<string, unknown>>(
+        '/api/v1/files/abort-upload',
+        { upload_session_uid: normalizedUid },
+        session,
+        signal,
+      )
+      const status = Number(raw.status)
+      return { released: status === 3 || status === 4 }
+    } catch (error) {
+      if (error instanceof ArkmePluginError
+        && (error.code === 'login-required' || error.code === 'login-expired' || error.httpStatus === 401)) {
+        throw error
+      }
+      if (error instanceof ArkmePluginError
+        && (error.code === 'arkme-code-40001' || error.httpStatus === 404)
+        && /upload session is not found/iu.test(error.message)) {
+        return { released: true }
+      }
+      return { released: false }
+    }
+  }
+
   private sourceThumbnailResponse(descriptor: StoredMediaDescriptor, image: ArkmeImageBytes) {
     const { chatSource: _private, ...presentation } = descriptor
     return {

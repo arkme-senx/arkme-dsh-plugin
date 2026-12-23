@@ -1155,6 +1155,7 @@ export function ArkmeNavigation({
     void openConversationWindow(source).catch(caught => setError(caught instanceof Error ? caught.message : '会话窗口打开失败'))
   }
   const [globalSearchOpen, setGlobalSearchOpen] = useState(false)
+  const [chatFilter, setChatFilter] = useState<'all' | 'unread' | 'team' | 'personal'>('all')
   const [quickAddBlockingOpen, setQuickAddBlockingOpen] = useState(false)
   const [activeDirectoryEntryId, setActiveDirectoryEntryId] = useState<string>()
   const activateDirectoryEntry = useCallback((entryId?: string) => { setActiveDirectoryEntryId(entryId) }, [])
@@ -2495,6 +2496,19 @@ export function ArkmeNavigation({
       />
     )
   }
+  const hasAnyTeam = teamDirectory.workspaceFolders.length > 0 || teamDirectory.items.length > 0
+  const effectiveChatFilter = hasAnyTeam ? chatFilter : 'all'
+  const rowMatchesChatFilter = (row: (typeof rootDirectoryRows)[number]): boolean => {
+    if (effectiveChatFilter === 'all') return true
+    if (effectiveChatFilter === 'team') return row.kind === 'team-folder' || row.kind === 'team'
+    if (effectiveChatFilter === 'personal') return row.kind === 'source' || row.kind === 'bot' || row.kind === 'notifications'
+    // unread
+    if (row.kind === 'team-folder') return (row.group.attentionUnread ?? 0) > 0 || (row.group.unread ?? 0) > 0
+    if (row.kind === 'team') return (row.conversation.attentionUnread ?? row.conversation.unread ?? 0) > 0
+    if (row.kind === 'source') return arkmeBadgeUnreadCount(row.source) > 0
+    if (row.kind === 'bot') return (row.bot.unreadCount ?? 0) > 0
+    return false
+  }
   const rootDirectoryRowSortKey = (row: (typeof rootDirectoryRows)[number]): string => {
     if (row.kind === 'notifications') return 'notifications'
     if (row.kind === 'source') return `source:${arkmeSourceIdentityKey(row.source)}`
@@ -2502,8 +2516,9 @@ export function ArkmeNavigation({
     if (row.kind === 'team-folder') return `team-folder:${row.group.key}`
     return `team:${row.conversation.key}`
   }
+  const rootDirectoryItems = rootDirectoryRows.map(row => ({ activeAtMillis: row.activeAtMillis, pinned: row.pinned, sortKey: rootDirectoryRowSortKey(row), node: renderConversationDirectoryRow(row) }))
   const orderedDirectoryRows = orderConversationDirectoryRows([
-    ...rootDirectoryRows.map(row => ({ activeAtMillis: row.activeAtMillis, pinned: row.pinned, sortKey: rootDirectoryRowSortKey(row), node: renderConversationDirectoryRow(row) })),
+    ...rootDirectoryItems.filter((_, index) => rowMatchesChatFilter(rootDirectoryRows[index]!)),
     ...(showWechatImportEntry && wechatImportPinned ? [{
       activeAtMillis: wechatImportDirectory.lastActivatedAtMillis,
       pinned: true,
@@ -2646,6 +2661,57 @@ export function ArkmeNavigation({
       {lockedDirectory && <button data-arkme-feedback="neutral" type="button" style={styles.createTaskButton} aria-label={tr("添加联系人、群聊或 Bot")} onClick={showLogin}><Plus size={19} /></button>}
       {onCreateTask !== undefined && <button data-arkme-feedback="neutral" type="button" style={styles.createTaskButton} aria-label={tr("新任务")} onClick={onCreateTask}><Plus size={19} /></button>}
     </div>}
+    {directory === 'root' && embeddedProductShell && authenticated && hasAnyTeam && (
+      <div
+        role="tablist"
+        aria-label={tr('对话筛选')}
+        data-arkme-conversation-filter-pills="true"
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: 4,
+          padding: '0 14px 8px',
+          flexWrap: 'nowrap',
+          overflowX: 'auto',
+          scrollbarWidth: 'none',
+          flex: 'none',
+        }}
+      >
+        {([
+          ['all', tr('全部')],
+          ['unread', tr('未读')],
+          ['team', tr('团队')],
+          ['personal', tr('个人')],
+        ] as const).map(([key, label]) => {
+          const active = effectiveChatFilter === key
+          return (
+            <button
+              key={key}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              data-arkme-chat-filter={key}
+              onClick={() => setChatFilter(key)}
+              style={{
+                flex: 'none',
+                height: 22,
+                padding: '0 8px',
+                borderRadius: 999,
+                border: active ? `1px solid ${arkmeTheme.border}` : `1px solid transparent`,
+                background: active ? arkmeTheme.active : 'transparent',
+                color: active ? arkmeTheme.text : arkmeTheme.secondary,
+                fontSize: 11.5,
+                fontWeight: active ? 600 : 500,
+                cursor: 'pointer',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {label}
+            </button>
+          )
+        })}
+      </div>
+    )}
     {lockedDirectory ? <>
       <ArkmeOverlayScrollArea style={{ ...styles.list, ...styles.conversationList }} role="tree" aria-label={tr("Arkme 会话")}>
         {showHarnessEntry && <DeepSeekHarnessRow

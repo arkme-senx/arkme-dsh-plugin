@@ -20,6 +20,12 @@ import { DownloadSimple } from '@phosphor-icons/react/dist/icons/DownloadSimple'
 import { GlobeHemisphereWest } from '@phosphor-icons/react/dist/icons/GlobeHemisphereWest'
 import { AddressBook } from '@phosphor-icons/react/dist/icons/AddressBook'
 import { FileText } from '@phosphor-icons/react/dist/icons/FileText'
+import { DotsThree } from '@phosphor-icons/react/dist/icons/DotsThree'
+import { UsersThree } from '@phosphor-icons/react/dist/icons/UsersThree'
+import { PushPin } from '@phosphor-icons/react/dist/icons/PushPin'
+import { resolveSceneThemeTokens, type UserShortcutPin } from '../team-phase1-contract.js'
+import { hydrateShortcutPins, isShortcutPinned, openShortcutPinTarget, readShortcutPinsState, removeShortcutPinById, subscribeShortcutPins, toggleShortcutPin } from './team-phase1/team-shortcut-pins-store.js'
+import type { ArkmeTeam } from '../types.js'
 import type { Icon } from '@phosphor-icons/react/lib'
 import type { ArkmeUserProfile, ArkmeUserProfileSnapshot } from '../types.js'
 import pluginManifest from '../../package.json' with { type: 'json' }
@@ -75,6 +81,9 @@ const items: NavigationItem[] = [
   { id: 'docs', get label() { return tr("文档") }, icon: FileText },
   { id: 'extensions', get label() { return tr("市集") }, icon: PuzzlePiece },
 ]
+
+const CORE_IDS = new Set<NavigationItem['id']>(['conversations', 'contacts', 'recordings', 'calendar', 'docs'])
+const MORE_ITEMS = items.filter(item => !CORE_IDS.has(item.id))
 
 const styles: Record<string, CSSProperties> = {
   rail: {
@@ -166,6 +175,10 @@ export function ArkmeProductNavigation({
     arkmeChatDirectory.getConversationSnapshot,
   )
   const [profileOpen, setProfileOpen] = useState(false)
+  const [moreOpen, setMoreOpen] = useState(false)
+  const moreTriggerRef = useRef<HTMLButtonElement>(null)
+  const morePopoverRef = useRef<HTMLDivElement>(null)
+  const [railTeams, setRailTeams] = useState<ArkmeTeam[]>([])
   const lockAvailable = typeof window !== 'undefined'
     && (window as Window & { arkmeDesktop?: { deviceLock?: { version?: number } } }).arkmeDesktop?.deviceLock?.version === 1
   const [lockBusy, setLockBusy] = useState(false)
@@ -253,6 +266,7 @@ export function ArkmeProductNavigation({
   }, [ui.notificationActivationRevision])
   const activeId = locked ? 'conversations'
     : ui.mode === 'login' ? undefined
+    : ui.mode === 'team-hub' ? 'team'
     : ui.calendarOpen === true ? 'calendar'
     : ui.mode === 'arrangements' ? 'arrangements'
     : ui.mode === 'extensions' ? 'extensions'
@@ -275,6 +289,61 @@ export function ArkmeProductNavigation({
     () => readTeamDirectory(authenticatedAccountScope),
     () => readTeamDirectory(authenticatedAccountScope),
   )
+  const shortcutPins = useSyncExternalStore(
+    subscribeShortcutPins,
+    () => readShortcutPinsState(authenticatedAccountScope),
+    () => readShortcutPinsState(authenticatedAccountScope),
+  )
+  useEffect(() => {
+    setRailTeams([])
+    if (!authenticatedAccountScope || locked) return
+    void hydrateShortcutPins(authenticatedAccountScope)
+    const controller = new AbortController()
+    const loadTeams = () => {
+      void callArkme<ArkmeTeam[]>('team.app.teams', { expectedAccountKey: authenticatedAccountScope }, controller.signal)
+        .then(list => { if (!controller.signal.aborted && Array.isArray(list)) setRailTeams(list) })
+        .catch(() => undefined)
+    }
+    loadTeams()
+    const onMembershipChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ accountKey?: string; teams?: ArkmeTeam[] }>).detail
+      if (detail?.accountKey !== authenticatedAccountScope) return
+      if (Array.isArray(detail.teams)) {
+        setRailTeams(detail.teams)
+      } else {
+        loadTeams()
+      }
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('arkme:team-membership-changed', onMembershipChanged)
+    }
+    return () => {
+      controller.abort()
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('arkme:team-membership-changed', onMembershipChanged)
+      }
+    }
+  }, [authenticatedAccountScope, locked])
+  useEffect(() => {
+    if (!moreOpen || typeof document === 'undefined') return
+    const dismiss = (event: PointerEvent) => {
+      if (!(event.target instanceof Node)) return
+      if (moreTriggerRef.current?.contains(event.target) || morePopoverRef.current?.contains(event.target)) return
+      setMoreOpen(false)
+    }
+    const dismissEsc = (event: KeyboardEvent) => { if (event.key === 'Escape') setMoreOpen(false) }
+    document.addEventListener('pointerdown', dismiss, true)
+    document.addEventListener('keydown', dismissEsc)
+    return () => {
+      document.removeEventListener('pointerdown', dismiss, true)
+      document.removeEventListener('keydown', dismissEsc)
+    }
+  }, [moreOpen])
+  const visibleCoreItems = (compact || locked)
+    ? items.map(item => ({ ...item, label: tr(item.label) }))
+    : items.filter(item => CORE_IDS.has(item.id)).map(item => ({ ...item, label: tr(item.label) }))
+  const topFrequentTeams = railTeams.slice(0, 2)
+  const pinnedDockItems: UserShortcutPin[] = shortcutPins.items
   const conversationUnreadCount = authenticatedAccountScope !== '' && directory.accountScope === authenticatedAccountScope
     ? directory.badgeCount + computeDelegatedTeamGroupBadgeCount(
       teamDirectory.workspaceFolders,
@@ -282,7 +351,7 @@ export function ArkmeProductNavigation({
     )
     : 0
   const conversationUnreadLabel = conversationUnreadCount > 99 ? '99+' : String(conversationUnreadCount)
-  const navigationItems = items.map(item => ({ ...item, label: tr(item.label) }))
+  const navigationItems = visibleCoreItems
   const productVersion = formatProductVersion(pluginManifest.version, currentClientVersionCode())
   const profileHint = `${tr("个人资料")} · ${membershipLabel(membership.state)}\n${membershipDescription(membership.state)}`
   useEffect(() => { navigationHint.hide() }, [navigationHint.hide, memberScope, activeId, isRecording, profileOpen, locked])
@@ -437,6 +506,224 @@ export function ArkmeProductNavigation({
           {compact && <span style={styles.label}>{showsRecording ? tr("录音中") : item.label}</span>}
         </button>
       })}
+      {!compact && !locked && (
+        <button
+          ref={moreTriggerRef}
+          type="button"
+          data-arkme-nav-more="true"
+          data-arkme-hover="button"
+          aria-label={tr('更多功能')}
+          aria-expanded={moreOpen}
+          aria-current={!moreOpen && MORE_ITEMS.some(m => m.id === activeId) ? 'page' : undefined}
+          style={{
+            ...styles.button,
+            ...(MORE_ITEMS.some(m => m.id === activeId) ? styles.activeButton : {}),
+          }}
+          onMouseEnter={e => navigationHint.show(e.currentTarget, 'more', tr('更多功能'))}
+          onMouseLeave={navigationHint.hide}
+          onClick={() => { navigationHint.hide(); setMoreOpen(v => !v) }}
+        >
+          <DotsThree size={20} weight="bold" aria-hidden />
+        </button>
+      )}
+      {/* Zone 2: All-member visible primary Team entry (0 teams -> showcase, >=1 -> space + top 1-2 avatars) */}
+      <div
+        data-arkme-nav-zone="team"
+        style={compact
+          ? { display: 'flex', alignItems: 'center', gap: 4 }
+          : { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6, width: '100%', paddingTop: 6, marginTop: 2, borderTop: `1px solid ${theme.borderSoft}` }}
+      >
+        <button
+          type="button"
+          data-arkme-nav-team="true"
+          data-arkme-hover="button"
+          aria-label={railTeams.length > 0 ? tr('团队空间') : tr('团队 — 体验家庭/工作样板')}
+          aria-current={activeId === 'team' ? 'page' : undefined}
+          style={{
+            ...styles.button,
+            ...(compact ? styles.compactButton : {}),
+            ...(activeId === 'team' ? styles.activeButton : {}),
+          }}
+          onMouseEnter={e => navigationHint.show(e.currentTarget, 'team', railTeams.length > 0 ? tr('团队空间') : tr('团队（点进体验样板橱窗）'))}
+          onMouseLeave={navigationHint.hide}
+          onClick={() => {
+            navigationHint.hide()
+            if (locked) { arkmeUi.openWebLoginDialog(); return }
+            arkmeUi.showTeamHub({ tab: railTeams.length > 0 ? 'space' : 'showcase' })
+          }}
+        >
+          <UsersThree size={20} weight={activeId === 'team' ? 'fill' : 'regular'} aria-hidden />
+          {compact && <span style={styles.label}>{tr('团队')}</span>}
+        </button>
+        {!compact && !locked && topFrequentTeams.map(team => {
+          const tokens = resolveSceneThemeTokens(team.scene)
+          const selectedTeam = ui.mode === 'team-hub' && ui.teamHub?.teamJotmoId === team.jotmoId
+          return (
+            <button
+              key={team.teamRef}
+              type="button"
+              data-arkme-nav-team-avatar={team.jotmoId}
+              aria-label={team.name}
+              title={team.name}
+              onMouseEnter={e => navigationHint.show(e.currentTarget, `team:${team.jotmoId}`, `${team.name} · ${tokens.label}`)}
+              onMouseLeave={navigationHint.hide}
+              onClick={() => {
+                navigationHint.hide()
+                arkmeUi.showTeamHub({ tab: 'space', teamJotmoId: team.jotmoId })
+              }}
+              style={{
+                width: 30,
+                height: 30,
+                padding: 0,
+                borderRadius: 9,
+                border: `1.5px solid ${selectedTeam ? tokens.accentHex : tokens.borderHex}`,
+                background: tokens.surfaceHex,
+                color: tokens.badgeText,
+                fontSize: 12,
+                fontWeight: 700,
+                cursor: 'pointer',
+                display: 'grid',
+                placeItems: 'center',
+                flexShrink: 0,
+              }}
+            >
+              {Array.from(team.name.trim())[0] ?? '团'}
+            </button>
+          )
+        })}
+      </div>
+      {/* Zone 3: Personal autonomous shortcut pin dock (768px zero-overflow scrollable) */}
+      {!compact && !locked && pinnedDockItems.length > 0 && (
+        <div
+          data-arkme-nav-zone="pins"
+          aria-label={tr('个人快捷钉选')}
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            gap: 5,
+            width: '100%',
+            paddingTop: 6,
+            marginTop: 2,
+            borderTop: `1px solid ${theme.borderSoft}`,
+            maxHeight: 220,
+            overflowY: 'auto',
+            scrollbarWidth: 'none',
+          }}
+        >
+          {pinnedDockItems.map(pin => {
+            const isTeamPin = Boolean(pin.team_jotmo_id || pin.team_id)
+            const tokens = resolveSceneThemeTokens(pin.team_scene)
+            return (
+              <button
+                key={pin.id}
+                type="button"
+                data-arkme-nav-pin={pin.id}
+                aria-label={pin.team_name ? `${pin.title}（${pin.team_name}）` : pin.title}
+                onMouseEnter={e => navigationHint.show(e.currentTarget, `pin:${pin.id}`, `${pin.title}${pin.team_name ? ` · ${pin.team_name}` : ''}\n${tr('右键取消钉选')}`)}
+                onMouseLeave={navigationHint.hide}
+                onClick={() => { navigationHint.hide(); openShortcutPinTarget(pin, authenticatedAccountScope) }}
+                onContextMenu={e => { e.preventDefault(); void removeShortcutPinById(authenticatedAccountScope, pin.id) }}
+                style={{
+                  position: 'relative',
+                  width: 32,
+                  height: 32,
+                  flexShrink: 0,
+                  padding: 0,
+                  borderRadius: 9,
+                  border: `1px solid ${isTeamPin ? tokens.borderHex : theme.borderSoft}`,
+                  background: isTeamPin ? tokens.surfaceHex : theme.layer1,
+                  color: isTeamPin ? tokens.badgeText : theme.text,
+                  fontSize: 12,
+                  fontWeight: 650,
+                  cursor: 'pointer',
+                  display: 'grid',
+                  placeItems: 'center',
+                }}
+              >
+                <span>{Array.from(pin.title.trim())[0] ?? '•'}</span>
+                {isTeamPin && (
+                  <span
+                    aria-hidden="true"
+                    style={{
+                      position: 'absolute', right: -2, bottom: -2, width: 8, height: 8, borderRadius: '50%',
+                      background: tokens.accentHex, boxShadow: `0 0 0 1.5px ${theme.sidebar}`,
+                    }}
+                  />
+                )}
+              </button>
+            )
+          })}
+        </div>
+      )}
+      {moreOpen && !compact && !locked && (() => {
+        const morePopoverNode = (
+        <div
+          ref={morePopoverRef}
+          role="dialog"
+          aria-label={tr('更多模块')}
+          data-arkme-nav-more-popover="true"
+          style={{
+            position: 'fixed',
+            left: 68,
+            top: 120,
+            zIndex: 10000,
+            width: 210,
+            padding: 8,
+            borderRadius: 12,
+            border: `1px solid ${theme.borderSoft}`,
+            background: theme.layer1,
+            boxShadow: '0 12px 32px rgba(15, 23, 42, 0.16)',
+            display: 'grid',
+            gap: 3,
+          }}
+        >
+          {MORE_ITEMS.map(item => {
+            const ItemIcon = item.icon
+            const pinned = isShortcutPinned(authenticatedAccountScope, { kind: 'system_module', target: item.id })
+            return (
+              <div key={item.id} style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                <button
+                  type="button"
+                  data-arkme-home-tour-target={item.id}
+                  aria-label={tr(item.label)}
+                  aria-current={item.id === activeId ? 'page' : undefined}
+                  onClick={() => { setMoreOpen(false); activate(item.id) }}
+                  style={{
+                    flex: 1, height: 32, padding: '0 8px', borderRadius: 8, border: 0,
+                    background: item.id === activeId ? theme.active : 'transparent',
+                    color: theme.text, display: 'flex', alignItems: 'center', gap: 8,
+                    font: 'inherit', fontSize: 13, cursor: 'pointer', textAlign: 'left',
+                  }}
+                >
+                  <ItemIcon size={17} aria-hidden />
+                  <span>{tr(item.label)}</span>
+                </button>
+                <button
+                  type="button"
+                  title={pinned ? tr('从左栏取消钉选') : tr('钉回左栏')}
+                  aria-label={pinned ? tr('取消钉选 {v0}', { v0: tr(item.label) }) : tr('钉回左栏 {v0}', { v0: tr(item.label) })}
+                  onClick={() => {
+                    void toggleShortcutPin(authenticatedAccountScope, {
+                      kind: 'system_module', title: tr(item.label), target: item.id,
+                    })
+                  }}
+                  style={{
+                    width: 26, height: 26, borderRadius: 6, border: 0,
+                    background: pinned ? theme.active : 'transparent',
+                    color: pinned ? theme.accent : theme.secondary,
+                    display: 'grid', placeItems: 'center', cursor: 'pointer',
+                  }}
+                >
+                  <PushPin size={13} weight={pinned ? 'fill' : 'regular'} aria-hidden />
+                </button>
+              </div>
+            )
+          })}
+        </div>
+        )
+        return typeof document !== 'undefined' ? createPortal(morePopoverNode, document.body) : morePopoverNode
+      })()}
       </div>
       {navigationHint.tooltip}
       {docsOpenError && !hidden && !locked && (

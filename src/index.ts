@@ -361,7 +361,13 @@ export function apply(ctx: Context, config: Config): void {
   const fetchMocked = typeof fetch === 'function' && 'mock' in fetch
   const ownedPooledFetch = !fetchMocked ? createArkmePooledFetch() : undefined
   const service: ArkmeService = new ArkmeService(
-    { ...config, ...(appVersion === undefined ? {} : { appVersion }), fileStateDirectory: join(stateDirectory, 'files'), recordingImportDirectory: join(stateDirectory, 'recording-imports') },
+    {
+      ...config,
+      ...(appVersion === undefined ? {} : { appVersion }),
+      fileStateDirectory: join(stateDirectory, 'files'),
+      recordingImportDirectory: join(stateDirectory, 'recording-imports'),
+      recordManifestImportEnabled: true,
+    },
     sessionStore,
     localDatabase,
     ownedPooledFetch ?? fetch,

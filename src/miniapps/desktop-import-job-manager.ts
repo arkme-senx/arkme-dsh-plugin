@@ -85,20 +85,20 @@ interface WechatPreparedRecord {
 interface InternalJobState {
   ownerUserId: number
   progress: DesktopMiniAppImportJobProgress
-  abortController?: AbortController
+  abortController?: AbortController | undefined
   runGeneration: number
   selectedChatIds: string[]
   includeFiles: boolean
-  appliedSelectionKey?: string
+  appliedSelectionKey?: string | undefined
   // DingTalk staging
-  dingtalkDir?: string
-  dingtalkManifest?: DingTalkManifestFile
-  dingtalkParts?: DingTalkLocalPartInfo[]
-  dingtalkAssets?: Map<string, { absPath: string; size: number }>
+  dingtalkDir?: string | undefined
+  dingtalkManifest?: DingTalkManifestFile | undefined
+  dingtalkParts?: DingTalkLocalPartInfo[] | undefined
+  dingtalkAssets?: Map<string, { absPath: string; size: number }> | undefined
   // WeChat staging
-  wechatFileName?: string
-  wechatRecordsByChat?: Map<string, WechatPreparedRecord[]>
-  wechatUploadedBatchIndices?: Set<number>
+  wechatFileName?: string | undefined
+  wechatRecordsByChat?: Map<string, WechatPreparedRecord[]> | undefined
+  wechatUploadedBatchIndices?: Set<number> | undefined
 }
 
 export interface DesktopImportJobHostPorts {

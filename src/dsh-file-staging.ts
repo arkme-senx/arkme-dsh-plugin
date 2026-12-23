@@ -779,7 +779,7 @@ export function resolveVerifiedWorkspaceMimeType(
   return { mimeType: byExt, isImage: byExt.startsWith('image/') }
 }
 
-async function* readFileHandleChunks(
+export async function* readFileHandleChunks(
   handle: FileHandle,
   displayRelativePath: string,
   signal?: AbortSignal,

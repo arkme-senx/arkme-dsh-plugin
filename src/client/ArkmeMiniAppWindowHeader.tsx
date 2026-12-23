@@ -124,6 +124,9 @@ export interface ArkmeMiniAppWindowHeaderProps {
   containerWidthPx: number
   title: string
   scopeBadgeLabel: string
+  teamLabel?: string | undefined
+  teamScene?: string | undefined
+  teamAccentColor?: string | undefined
   version: string
   sourceKind: 'local' | 'cloud'
   geometry: MiniAppPlayerShellGeometry
@@ -155,6 +158,9 @@ export function ArkmeMiniAppWindowHeader({
   containerWidthPx,
   title,
   scopeBadgeLabel,
+  teamLabel,
+  teamScene,
+  teamAccentColor,
   version,
   sourceKind,
   geometry,
@@ -444,6 +450,43 @@ export function ArkmeMiniAppWindowHeader({
           >
             {title}
           </h3>
+          {teamLabel && (
+            <span
+              data-miniapp-team-badge="true"
+              data-miniapp-team-scene={teamScene || undefined}
+              title={teamLabel}
+              style={{
+                flex: 'none',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                maxWidth: 112,
+                height: 18,
+                padding: '0 6px',
+                borderRadius: 999,
+                background: arkmeTheme.layer2,
+                border: `1px solid ${teamAccentColor ?? arkmeTheme.borderSoft}`,
+                color: arkmeTheme.text,
+                fontSize: 10.5,
+                fontWeight: 600,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              <span
+                aria-hidden="true"
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: '50%',
+                  flex: 'none',
+                  background: teamAccentColor ?? '#2563EB',
+                }}
+              />
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{teamLabel}</span>
+            </span>
+          )}
           {sourceKind === 'local' && (
             <span
               data-miniapp-dev-badge="true"

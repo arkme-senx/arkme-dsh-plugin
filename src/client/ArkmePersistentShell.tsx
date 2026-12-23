@@ -16,6 +16,7 @@ import type {} from './slots-contract.js'
 import type { ArkmeAuthSnapshot, ArkmeSourceItem, ArkmeSourceList, ArkmeUserProfileSnapshot } from '../types.js'
 import { ArkmeOutgoingCallHost } from './ArkmeOutgoingCallHost.js'
 import { ArkmeMiniAppPlayerHost } from './ArkmeMiniAppPlayerHost.js'
+import { TeamHubWorkspace } from './team-phase1/TeamHubWorkspace.js'
 import { ArkmeFloatingArkoCompanion, useDesktopMiniAppOverlayOpen } from './ArkmeFloatingArkoCompanion.js'
 import { ArkmeHomeTour } from './ArkmeHomeTour.js'
 import { startArkmeDirectoryBadge } from './directory-badge-runtime.js'
@@ -24,7 +25,7 @@ import { ArkmeQuickAddButton } from './ArkmeQuickAdd.js'
 import { arkmePrependSourceByIdentity } from './source-identity.js'
 import { ArkmeSurface } from './ArkmeSidebar.js'
 import { ArkmeNavigation } from './ArkmeVirtualWorkspace.js'
-import type { ArkmeDshMessageSearchResult } from './ArkmeSearchSurface.js'
+import { ArkmeGlobalSearchDialog, type ArkmeDshMessageSearchResult } from './ArkmeSearchSurface.js'
 import { ARKME_DEFAULT_SHARE_WEBSITE } from '../types.js'
 import { selfFeedAuthorityChanged } from '../self-feed-cursor.js'
 import { arkmeSelfPrivacyAuthority } from './self-privacy-authority.js'
@@ -826,6 +827,7 @@ export function ArkmePersistentWorkspace({
   }, [activeChatUid])
   const [activeRemoteSession, setActiveRemoteSession] = useState<{ runtimeRef: string; sessionRef: string } | undefined>(undefined)
   const [pendingMenuAction, setPendingMenuAction] = useState<'choose-workspace' | undefined>(undefined)
+  const [globalLauncherOpen, setGlobalLauncherOpen] = useState(false)
   const pendingScreenshot = useSyncExternalStore(
     pendingScreenshotAskDshStore.subscribe,
     pendingScreenshotAskDshStore.getSnapshot,
@@ -877,7 +879,8 @@ export function ArkmePersistentWorkspace({
   }, [needsLocalDshEngine, desktopEngine.upright, desktopEngine.status, desktopEngine.runtimeMode, desktopEngine])
   const dingtalkArchiveVisible = ui.mode === 'dingtalk-archive' && ui.calendarOpen !== true && !webLockedHarness
   const teamVisible = ui.mode === 'team' && contactsAccountKey !== undefined && ui.teamIntent !== undefined
-  const conversationHidden = harnessVisible || contactsMode || teamVisible || ui.mode === 'dingtalk-archive' && ui.calendarOpen !== true
+  const teamHubVisible = ui.mode === 'team-hub' && contactsAccountKey !== undefined && !webLockedHarness
+  const conversationHidden = harnessVisible || contactsMode || teamVisible || teamHubVisible || ui.mode === 'dingtalk-archive' && ui.calendarOpen !== true
   const conversationActive = !conversationHidden && ui.calendarOpen !== true
   const contactsContextRef = useRef({ accountKey: contactsAccountKey, contactsMode })
   contactsContextRef.current = { accountKey: contactsAccountKey, contactsMode }
@@ -886,11 +889,22 @@ export function ArkmePersistentWorkspace({
     arkmeContactsTab.activateAccount(contactsAccountKey)
   }, [contactsAccountKey])
   useEffect(() => {
+    if (conversationActive) setGlobalLauncherOpen(false)
+  }, [conversationActive])
+  useEffect(() => {
     if (typeof window === 'undefined' || webLockedHarness || ui.mode === 'login' || ui.calendarOpen === true) return
-    const onKeyDown = (event: KeyboardEvent) => { handleWorkspaceEscapeToArkoHome(event, document) }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'k') {
+        event.preventDefault()
+        if (conversationActive) arkmeUi.openQuickLauncher('')
+        else setGlobalLauncherOpen(v => !v)
+        return
+      }
+      handleWorkspaceEscapeToArkoHome(event, document)
+    }
     window.addEventListener('keydown', onKeyDown)
     return () => { window.removeEventListener('keydown', onKeyDown) }
-  }, [webLockedHarness, ui.mode, ui.calendarOpen])
+  }, [webLockedHarness, ui.mode, ui.calendarOpen, conversationActive])
   return <main
     data-arkme-owned="persistent-workspace"
     data-arkme-workspace
@@ -1022,6 +1036,17 @@ export function ArkmePersistentWorkspace({
     {teamVisible && <div data-arkme-owned="team-conversation-layer" style={styles.conversationLayer}>
       <TeamMessagingPanel key={contactsAccountKey} accountKey={contactsAccountKey!} intent={ui.teamIntent!} />
     </div>}
+    {teamHubVisible && <div data-arkme-owned="team-hub-layer" style={styles.contactsLayer}>
+      <TeamHubWorkspace
+        key={contactsAccountKey}
+        accountKey={contactsAccountKey!}
+        initialTab={ui.teamHub?.tab}
+        initialTeamJotmoId={ui.teamHub?.teamJotmoId}
+      />
+    </div>}
+    {globalLauncherOpen && !conversationActive && (
+      <ArkmeGlobalSearchDialog onClose={() => setGlobalLauncherOpen(false)} />
+    )}
     {contactsMode && <div className="arkme-directory-detail-pane" data-arkme-contacts-workspace style={styles.contactsLayer}>
       {scopedContacts.selection.kind !== 'none' && <button type="button" className="arkme-directory-mobile-back" onClick={() => { arkmeContactsTab.clear() }}>{tr("返回联系人目录")}</button>}
       <DirectoryDetailPane

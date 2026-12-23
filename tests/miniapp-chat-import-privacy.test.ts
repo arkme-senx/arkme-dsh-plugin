@@ -166,6 +166,14 @@ test('Desktop runtime enforces strict_isolated activity suppression, AI block, _
     expect(aiRes.reply?.result?.ok).toBe(false)
     expect(aiRes.reply?.result?.error?.code).toBe('permission_denied')
 
+    // Unsigned local sessions must fail closed on mp.importJob.* (only signed cloud official MiniApps permitted).
+    const localImportRes = await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      envelope: { v: 1, type: 'request', id: 'r1b', method: 'mp.importJob.list', params: { source: 'dingtalk' } },
+    })
+    expect(localImportRes.reply?.result?.ok).toBe(false)
+    expect(localImportRes.reply?.result?.error?.code).toBe('permission_denied')
+
     const msgRes = await runtime.handleBridgeCall({
       sessionId: session.sessionId,
       envelope: { v: 1, type: 'request', id: 'r2', method: 'mp.data.dingtalkArchive.query', params: { action: 'messages', params: {} } },

@@ -103,7 +103,10 @@ export interface DesktopChatArchiveServicePorts {
   wechatDeleteImportBatch(batchId: string, signal?: AbortSignal): Promise<Record<string, unknown>>
   readImage(imageRef: string, options?: { maxBytes?: number; signal?: AbortSignal }): Promise<{ data: Uint8Array; mediaType: string }>
   chatImportDataPost?<T>(pathName: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<T>
-  accountScope?: { current(): string | undefined }
+  accountScope?: {
+    readyAccountUserId?: () => number | undefined
+    current?: () => string | undefined
+  }
 }
 
 function asStr(v: unknown): string {
@@ -166,7 +169,9 @@ export function createDesktopChatArchiveBridge(
 ): DesktopMiniAppChatArchiveBridge {
   const resolveUserId = (): number | undefined => {
     if (options.currentUserId) return options.currentUserId()
-    const raw = ports.accountScope?.current()
+    const readyUid = ports.accountScope?.readyAccountUserId?.()
+    if (typeof readyUid === 'number' && Number.isSafeInteger(readyUid) && readyUid > 0) return readyUid
+    const raw = ports.accountScope?.current?.()
     if (!raw) return undefined
     const colon = raw.lastIndexOf(':')
     const parsed = Number(colon >= 0 ? raw.slice(colon + 1) : raw)
