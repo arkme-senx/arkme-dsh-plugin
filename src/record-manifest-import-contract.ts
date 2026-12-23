@@ -12,6 +12,7 @@ export const RECORD_MANIFEST_IMPORT_MAX_TITLE_LENGTH = 200
 export const RECORD_MANIFEST_IMPORT_MAX_BATCH_ID_LENGTH = 128
 export const RECORD_MANIFEST_IMPORT_MAX_ITEM_KEY_LENGTH = 128
 export const RECORD_MANIFEST_IMPORT_MAX_CONCURRENT_WRITES = 4
+export const RECORD_MANIFEST_IMPORT_MAX_CONCURRENT_UPLOADS = 3
 export const RECORD_MANIFEST_IMPORT_PLAN_TTL_MS = 10 * 60_000
 export const RECORD_MANIFEST_IMPORT_MAX_ERROR_SAMPLES = 10
 export const RECORD_MANIFEST_IMPORT_FUTURE_SKEW_MS = 5 * 60_000
@@ -27,7 +28,10 @@ export interface RecordManifestImportCapabilities {
   maxManifestBytes: number
   maxHttpRequestBytes: number
   maxAttachmentsPerItem: number
+  /** Whether HTTP/SDK manifest prepare accepts attachments (currently false; use DSH workspace tool). */
   supportsAttachments: boolean
+  /** Whether DSH Agent workspace manifest tool supports local media attachments. */
+  supportsWorkspaceAttachments?: boolean
 }
 
 export interface RecordManifestImportItemInput {
@@ -64,6 +68,33 @@ export interface RecordManifestImportErrorSample {
   code: string
 }
 
+export interface RecordManifestResolvedAttachment {
+  relativePath: string
+  fileName: string
+  mimeType: string
+  size: number
+  sha256: string
+  fileKind: 1 | 2 | 3 | 4
+}
+
+export interface RecordManifestAttachmentInspectLimits {
+  maxUploadBytes: number
+  maxImageBytes: number
+}
+
+export interface RecordManifestAttachmentSource {
+  inspect(
+    relativePath: string,
+    signal?: AbortSignal,
+    limits?: RecordManifestAttachmentInspectLimits,
+  ): Promise<RecordManifestResolvedAttachment>
+  withVerifiedUploadFile<T>(
+    attachment: RecordManifestResolvedAttachment,
+    run: (filePath: string) => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T>
+}
+
 export interface RecordManifestImportPreparedPlan {
   contractVersion: 1
   planRef: string
@@ -82,6 +113,10 @@ export interface RecordManifestImportPreparedPlan {
   conflictCount: number
   invalidCount: number
   markdownItemCount: number
+  attachmentRefCount?: number
+  uniqueAttachmentCount?: number
+  uniqueAttachmentBytes?: number
+  pendingUploadBytes?: number
   targets: RecordManifestImportTargetSummary[]
   errorCodeCounts: Record<string, number>
   errorSamples: RecordManifestImportErrorSample[]
@@ -153,6 +188,7 @@ export interface RecordManifestPrepareStreamInput {
   manifestLabel: string
   defaultTargetSourceRef?: string
   expectedAccountScope?: string
+  attachmentSource?: RecordManifestAttachmentSource
   verifySourceAfterRead?: (signal?: AbortSignal) => Promise<void>
   signal?: AbortSignal
 }
@@ -178,6 +214,7 @@ export interface RecordManifestImportPort {
   runPreparedRecordManifestImport(input: {
     planRef: string
     expectedUserId: number
+    attachmentSource?: RecordManifestAttachmentSource
     verifyBeforeRun?: (expectedSha256: string, signal?: AbortSignal) => Promise<void>
     signal?: AbortSignal
   }): Promise<RecordManifestImportRunResult>
@@ -215,6 +252,13 @@ export interface RecordManifestCheckpointItem {
   uploadedAssets?: Record<string, RecordManifestUploadedAssetRecord>
 }
 
+export interface RecordManifestPendingUploadCompletion {
+  upload_session_uid: string
+  uploaded_size: number
+  storage_etag: string
+  multipart_parts: Array<{ part_number: number; etag: string }>
+}
+
 export interface RecordManifestCheckpoint {
   schemaVersion: 1
   environment: ArkmeEnvironment
@@ -228,6 +272,7 @@ export interface RecordManifestCheckpoint {
   /** Active manifest item keys for the latest run; historical keys stay in `items` for idempotency/conflict protection. */
   currentItemKeys?: string[]
   uploadedAssetsBySha256: Record<string, RecordManifestUploadedAssetRecord>
+  pendingUploadCompletions?: Record<string, RecordManifestPendingUploadCompletion>
   items: Record<string, RecordManifestCheckpointItem>
 }
 
@@ -475,6 +520,13 @@ const REPLY_QUESTION_PATTERN = /(?:[?？]|吗|么|什么|哪个|为什么|多大
 const REPLY_CONFIRM_IMPORT_ZH = /^(?:(?:嗯|好(?:的|吧)?|行|可以|没问题|是(?:的)?|对(?:的)?|请)[，,、\s]*)?(?:确认|同意|批准|允许|开始)[，,、\s]*(?:批量)?导入(?:[，,、\s]*(?:吧|呀|到即我|这些记录|这些快记|这些日记|这批记录|这批数据|清单|它们|谢谢))?$/u
 const REPLY_CONFIRM_IMPORT_EN = /^(?:(?:yes|yep|yeah|ok|okay|sure|please)[,\s]+)?(?:confirm|confirmed|approve|approved|allow|start)\s+(?:bulk\s+)?(?:importing|import)(?:\s+(?:it|them|this|these|the\s+(?:manifest|records|batch)))?(?:[,\s]+(?:please|thanks|thank\s+you))?$/iu
 
+function formatManifestBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`
+  return `${String(bytes)} B`
+}
+
 export function formatRecordManifestConfirmationQuestion(plan: RecordManifestImportPreparedPlan): string {
   const actionable = plan.pendingImportCount + plan.uncertainCount
   const targetSummary = plan.targets
@@ -486,11 +538,16 @@ export function formatRecordManifestConfirmationQuestion(plan: RecordManifestImp
   const formatNote = plan.markdownItemCount > 0
     ? `，其中 Markdown ${String(plan.markdownItemCount)} 条`
     : ''
+  const uniqueAttachments = plan.uniqueAttachmentCount ?? 0
+  const attachmentLine = uniqueAttachments > 0
+    ? `- 媒体附件：共引用 ${String(plan.attachmentRefCount ?? uniqueAttachments)} 次，去重文件 ${String(uniqueAttachments)} 个（总计 ${formatManifestBytes(plan.uniqueAttachmentBytes ?? 0)}，本次待上传 ${formatManifestBytes(plan.pendingUploadBytes ?? 0)}）`
+    : undefined
   return [
     `是否确认执行即我批量导入任务？`,
     `- 批次 ID：${plan.importBatchId}`,
     `- 清单来源：${plan.manifestLabel}（${String(plan.manifestBytes)} 字节，SHA-256:${plan.manifestSha256.slice(0, 12)}）`,
     `- 写入规模：共 ${String(plan.totalItems)} 条，本次将写入 ${String(actionable)} 条${resumeSuffix}${formatNote}`,
+    ...(attachmentLine === undefined ? [] : [attachmentLine]),
     `- 目标位置：${targetSummary || '默认分类'}`,
     `- 账号作用域：${plan.expectedAccountScope}`,
     `确认后将由插件宿主直接写入即我（不经过大模型转写，按确定性幂等标识防止重复）。请回复「确认导入」或「同意导入」继续，或回复「取消」放弃。`,

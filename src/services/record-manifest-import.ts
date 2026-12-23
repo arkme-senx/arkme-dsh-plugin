@@ -8,6 +8,7 @@ import {
   parseManifestItemLine,
   RECORD_MANIFEST_IMPORT_CONTRACT_VERSION,
   RECORD_MANIFEST_IMPORT_MAX_ATTACHMENTS,
+  RECORD_MANIFEST_IMPORT_MAX_CONCURRENT_UPLOADS,
   RECORD_MANIFEST_IMPORT_MAX_CONCURRENT_WRITES,
   RECORD_MANIFEST_IMPORT_MAX_ERROR_SAMPLES,
   RECORD_MANIFEST_IMPORT_MAX_HTTP_REQUEST_BYTES,
@@ -19,6 +20,7 @@ import {
   sanitizeManifestErrorCode,
   sanitizeManifestLabel,
   validateImportBatchId,
+  type RecordManifestAttachmentSource,
   type RecordManifestBatchStatus,
   type RecordManifestCheckpoint,
   type RecordManifestCheckpointItem,
@@ -32,13 +34,16 @@ import {
   type RecordManifestImportStatus,
   type RecordManifestImportTargetSummary,
   type RecordManifestNormalizedItem,
+  type RecordManifestPendingUploadCompletion,
   type RecordManifestPrepareStreamInput,
   type RecordManifestPrepareTextInput,
+  type RecordManifestResolvedAttachment,
   type RecordManifestStopReason,
   type RecordManifestUploadedAssetRecord,
 } from '../record-manifest-import-contract.js'
 import { arkmeRichContentPayload } from './chat-service.js'
 import { arkmeHashTagContentPayload } from '../hashtag.js'
+import type { ArkmeUploadCompletionRecovery } from './media-service.js'
 import { isRecordCreateRejection, type PersonalRecordWriteReceipt } from './record-service.js'
 import type { ArkmeSourceRefPayload } from './source-service.js'
 import { ArkmePluginError, ArkmeUpstreamResponseError } from './service.js'
@@ -51,6 +56,81 @@ const DEFAULT_MAX_ITEM_RETRIES = 3
 const MAX_RETRY_BACKOFF_MS = 8_000
 const SNAPSHOT_READ_CHUNK_BYTES = 64 * 1024
 const TOPIC_REVERIFY_TTL_MS = 60_000
+const DEFAULT_TOPIC_FAILURE_COOLDOWN_MS = 10_000
+const DEFAULT_UPLOAD_FAILURE_COOLDOWN_MS = 10_000
+const DEFAULT_MAX_UPLOAD_FAILURES_PER_ASSET = 3
+const MAX_IMAGE_ATTACHMENT_BYTES = 50 * 1024 * 1024
+const DEFAULT_MAX_UPLOAD_BYTES = 500 * 1024 * 1024
+const ASSET_KEY_PATTERN = /^[a-f0-9]{64}:[1-4]$/u
+
+/**
+ * Returns true ONLY for explicit client-rejection responses from complete-upload (`arkme-code-40001` or HTTP 4xx
+ * excluding 408/429). Never trusts message text alone to clear recovery credentials: callers MUST confirm
+ * terminal session release via jotmo-record's atomic `POST /api/v1/files/abort-upload` CAS oracle first.
+ */
+function isUploadCompleteClientRejection(error: unknown): boolean {
+  if (!(error instanceof ArkmePluginError)) return false
+  return error.code === 'arkme-code-40001'
+    || (error.httpStatus >= 400 && error.httpStatus < 500 && error.httpStatus !== 408 && error.httpStatus !== 429)
+}
+
+function attachmentAssetKey(sha256: string, fileKind: 1 | 2 | 3 | 4): string {
+  return `${sha256}:${String(fileKind)}`
+}
+
+function formatAttachmentContentFingerprint(attachment: RecordManifestResolvedAttachment): string {
+  return `${attachment.sha256}:${String(attachment.fileKind)}:${attachment.fileName}`
+}
+
+function isValidUploadedAssetRecord(value: unknown): value is RecordManifestUploadedAssetRecord {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
+  const a = value as Partial<RecordManifestUploadedAssetRecord>
+  return typeof a.fileAssetUid === 'string' && a.fileAssetUid !== ''
+    && typeof a.fileName === 'string'
+    && typeof a.mimeType === 'string'
+    && typeof a.size === 'number' && Number.isSafeInteger(a.size) && a.size > 0
+    && (a.fileKind === 1 || a.fileKind === 2 || a.fileKind === 3 || a.fileKind === 4)
+}
+
+function isValidPendingUploadCompletion(value: unknown): value is RecordManifestPendingUploadCompletion {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
+  const c = value as Partial<RecordManifestPendingUploadCompletion>
+  if (typeof c.upload_session_uid !== 'string' || c.upload_session_uid.trim() === '') return false
+  if (typeof c.uploaded_size !== 'number' || !Number.isSafeInteger(c.uploaded_size) || c.uploaded_size <= 0) return false
+  if (typeof c.storage_etag !== 'string') return false
+  if (!Array.isArray(c.multipart_parts)) return false
+  for (const part of c.multipart_parts) {
+    if (part === null || typeof part !== 'object' || Array.isArray(part)) return false
+    const p = part as { part_number?: unknown; etag?: unknown }
+    if (typeof p.part_number !== 'number' || !Number.isSafeInteger(p.part_number) || p.part_number <= 0) return false
+    if (typeof p.etag !== 'string') return false
+  }
+  return true
+}
+
+function lookupCachedUploadedAsset(
+  dict: Record<string, RecordManifestUploadedAssetRecord> | undefined,
+  sha256: string,
+  fileKind: 1 | 2 | 3 | 4,
+  size: number,
+): RecordManifestUploadedAssetRecord | undefined {
+  const direct = dictGet(dict, attachmentAssetKey(sha256, fileKind))
+  if (direct !== undefined && direct.fileKind === fileKind && direct.size === size) return direct
+  const legacy = dictGet(dict, sha256)
+  if (legacy !== undefined && legacy.fileKind === fileKind && legacy.size === size) return legacy
+  return undefined
+}
+
+function lookupPendingUploadCompletion(
+  dict: Record<string, RecordManifestPendingUploadCompletion> | undefined,
+  sha256: string,
+  fileKind: 1 | 2 | 3 | 4,
+  size: number,
+): RecordManifestPendingUploadCompletion | undefined {
+  const completion = dictGet(dict, attachmentAssetKey(sha256, fileKind))
+  if (completion !== undefined && completion.uploaded_size === size) return completion
+  return undefined
+}
 
 const AMBIGUOUS_RECORD_ENVELOPE_CODES = new Set([
   'arkme-code-50001',
@@ -69,6 +149,7 @@ interface CompactIdentityRecord {
   updatedAtMillis: number
   totalItems?: number
   currentItemKeys?: string[]
+  uploadedAssets?: Record<string, RecordManifestUploadedAssetRecord>
   /** Compact tuple per synced itemKey: [recordUid, contentHash, targetKind, targetOwnerRef, sendAtMillis] */
   items: Record<string, [string, string, 'default' | 'topic', string, number]>
 }
@@ -104,7 +185,37 @@ function toNullDict<T>(raw: Record<string, T> | undefined): Record<string, T> {
 
 function normalizeCheckpoint(raw: RecordManifestCheckpoint): RecordManifestCheckpoint {
   const items = toNullDict<RecordManifestCheckpointItem>(raw.items)
-  const uploadedAssetsBySha256 = toNullDict<RecordManifestUploadedAssetRecord>(raw.uploadedAssetsBySha256)
+  const uploadedAssetsBySha256 = createNullDict<RecordManifestUploadedAssetRecord>()
+  if (raw.uploadedAssetsBySha256 !== undefined && raw.uploadedAssetsBySha256 !== null && typeof raw.uploadedAssetsBySha256 === 'object') {
+    for (const key of Object.keys(raw.uploadedAssetsBySha256)) {
+      if (!Object.hasOwn(raw.uploadedAssetsBySha256, key)) continue
+      const asset = raw.uploadedAssetsBySha256[key]
+      if (isValidUploadedAssetRecord(asset)) {
+        dictSet(uploadedAssetsBySha256, key, {
+          fileAssetUid: asset.fileAssetUid,
+          fileName: asset.fileName,
+          mimeType: asset.mimeType,
+          size: asset.size,
+          fileKind: asset.fileKind,
+        })
+      }
+    }
+  }
+  const pendingUploadCompletions = createNullDict<RecordManifestPendingUploadCompletion>()
+  if (raw.pendingUploadCompletions !== undefined && raw.pendingUploadCompletions !== null && typeof raw.pendingUploadCompletions === 'object') {
+    for (const key of Object.keys(raw.pendingUploadCompletions)) {
+      if (!Object.hasOwn(raw.pendingUploadCompletions, key) || !ASSET_KEY_PATTERN.test(key)) continue
+      const completion = raw.pendingUploadCompletions[key]
+      if (isValidPendingUploadCompletion(completion)) {
+        dictSet(pendingUploadCompletions, key, {
+          upload_session_uid: completion.upload_session_uid,
+          uploaded_size: completion.uploaded_size,
+          storage_etag: completion.storage_etag,
+          multipart_parts: completion.multipart_parts.map(p => ({ part_number: p.part_number, etag: p.etag })),
+        })
+      }
+    }
+  }
   const currentItemKeys = Array.isArray(raw.currentItemKeys)
     ? raw.currentItemKeys.filter((key): key is string => typeof key === 'string')
     : undefined
@@ -112,6 +223,7 @@ function normalizeCheckpoint(raw: RecordManifestCheckpoint): RecordManifestCheck
     ...raw,
     ...(currentItemKeys === undefined ? {} : { currentItemKeys }),
     uploadedAssetsBySha256,
+    pendingUploadCompletions,
     items,
   }
 }
@@ -129,6 +241,8 @@ interface InternalPreparedPlan {
   noopCompleted: boolean
   defaultTargetSourceRef?: string
   resolvedTargetsByRef: Map<string, ResolvedTarget>
+  frozenAttachmentsByPath: Map<string, RecordManifestResolvedAttachment>
+  hasAttachments: boolean
   currentItemKeys: string[]
   claimed: boolean
   expiryTimer?: ReturnType<typeof setTimeout> | undefined
@@ -149,6 +263,9 @@ export interface RecordManifestImportDependencies {
   stateDirectory: string
   maxTextLength: number
   markdownQuickNotesEnabled: () => boolean
+  richMediaSendEnabled?: () => boolean
+  maxUploadBytes?: () => number
+  maxImageAttachmentBytes?: () => number
   requireSession: () => Promise<ArkmeSessionCredentials>
   openSourceRef: (sourceRef: string, expectedUserId: number) => Promise<ArkmeSourceRefPayload>
   verifyWritableTopics: (
@@ -159,6 +276,26 @@ export interface RecordManifestImportDependencies {
   currentSenderSnapshot?: (
     session: ArkmeSessionCredentials,
   ) => Promise<{ avatar?: string; nickname?: string } | undefined>
+  uploadLocalFile?: (
+    filePath: string,
+    metadata: { size: number; sha256: string; mimeType: string; fileName: string; fileKind: 1 | 2 | 3 | 4 },
+    options: {
+      expectedUserId: number
+      signal?: AbortSignal
+      completionRecovery?: ArkmeUploadCompletionRecovery
+    },
+  ) => Promise<RecordManifestUploadedAssetRecord>
+  /**
+   * Authoritative server-side CAS check (`POST /api/v1/files/abort-upload`): returns `released: true` ONLY when
+   * jotmo-record atomically confirms the upload session was NOT accepted for completion and is terminally released
+   * (or not found). Accepted/in-flight sessions (`CompleteCompletionPending` / `Completed`) MUST return `released: false`.
+   */
+  releaseUploadSession?: (
+    uploadSessionUid: string,
+    session: ArkmeSessionCredentials,
+    signal?: AbortSignal,
+  ) => Promise<{ released: boolean }>
+  checkStorageUsage?: (expectedAccountScope: string, signal?: AbortSignal) => Promise<{ usedBytes: number; totalBytes: number }>
   createPersonalRecord: <T>(
     path: '/api/v1/records/create' | '/api/v1/topics/records/create',
     body: Record<string, unknown>,
@@ -182,9 +319,13 @@ export interface RecordManifestImportDependencies {
   now?: () => number
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>
   concurrency?: number
+  uploadConcurrency?: number
   maxItemRetries?: number
   planTtlMs?: number
   topicReverifyTtlMs?: number
+  topicFailureCooldownMs?: number
+  uploadFailureCooldownMs?: number
+  maxUploadFailuresPerAsset?: number
   maxRetainedBatches?: number
   /** Test-only hook invoked right before appending WAL lines. */
   beforeWalAppend?: () => Promise<void> | void
@@ -212,7 +353,11 @@ function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
 
 function accountStopReasonFromError(error: unknown): 'account_changed' | 'authentication_required' | undefined {
   if (error instanceof ArkmePluginError) {
-    if (error.code === 'record-manifest-account-mismatch') return 'account_changed'
+    if (error.code === 'record-manifest-account-mismatch'
+      || error.code === 'account-usage-account-changed'
+      || error.code === 'file-account-changed') {
+      return 'account_changed'
+    }
     if (error.code === 'login-required' || error.code === 'login-expired' || error.code === 'account-unavailable'
       || error.httpStatus === 401) {
       return 'authentication_required'
@@ -492,6 +637,10 @@ function isCheckpointFullySettled(candidate: unknown): candidate is RecordManife
   if (candidate === null || typeof candidate !== 'object' || Array.isArray(candidate)) return false
   const cp = candidate as Partial<RecordManifestCheckpoint>
   if (cp.status !== 'completed' || cp.items === null || typeof cp.items !== 'object' || Array.isArray(cp.items)) return false
+  if (cp.pendingUploadCompletions !== undefined && cp.pendingUploadCompletions !== null
+    && typeof cp.pendingUploadCompletions === 'object' && Object.keys(cp.pendingUploadCompletions).length > 0) {
+    return false
+  }
   for (const key of Object.keys(cp.items)) {
     const item = dictGet(cp.items, key)
     if (item === undefined || item.writeState !== 'synced') return false
@@ -512,6 +661,23 @@ function toCompactIdentityRecord(cp: RecordManifestCheckpoint): CompactIdentityR
       item.sendAtMillis,
     ])
   }
+  const uploadedAssets = createNullDict<RecordManifestUploadedAssetRecord>()
+  let uploadedAssetCount = 0
+  if (cp.uploadedAssetsBySha256 !== undefined) {
+    for (const key of Object.keys(cp.uploadedAssetsBySha256)) {
+      const asset = dictGet(cp.uploadedAssetsBySha256, key)
+      if (isValidUploadedAssetRecord(asset)) {
+        dictSet(uploadedAssets, key, {
+          fileAssetUid: asset.fileAssetUid,
+          fileName: asset.fileName,
+          mimeType: asset.mimeType,
+          size: asset.size,
+          fileKind: asset.fileKind,
+        })
+        uploadedAssetCount += 1
+      }
+    }
+  }
   return {
     schemaVersion: 1,
     environment: cp.environment,
@@ -521,6 +687,7 @@ function toCompactIdentityRecord(cp: RecordManifestCheckpoint): CompactIdentityR
     updatedAtMillis: cp.updatedAtMillis,
     totalItems: cp.totalItems,
     ...(cp.currentItemKeys === undefined ? {} : { currentItemKeys: [...cp.currentItemKeys] }),
+    ...(uploadedAssetCount === 0 ? {} : { uploadedAssets }),
     items: compactItems,
   }
 }
@@ -546,6 +713,22 @@ function checkpointFromCompactIdentity(identity: CompactIdentityRecord): RecordM
     })
     itemKeys.push(key)
   }
+  const uploadedAssetsBySha256 = createNullDict<RecordManifestUploadedAssetRecord>()
+  if (identity.uploadedAssets !== undefined && identity.uploadedAssets !== null && typeof identity.uploadedAssets === 'object') {
+    for (const key of Object.keys(identity.uploadedAssets)) {
+      if (!Object.hasOwn(identity.uploadedAssets, key)) continue
+      const asset = identity.uploadedAssets[key]
+      if (isValidUploadedAssetRecord(asset)) {
+        dictSet(uploadedAssetsBySha256, key, {
+          fileAssetUid: asset.fileAssetUid,
+          fileName: asset.fileName,
+          mimeType: asset.mimeType,
+          size: asset.size,
+          fileKind: asset.fileKind,
+        })
+      }
+    }
+  }
   const activeItemKeys = Array.isArray(identity.currentItemKeys)
     ? identity.currentItemKeys.filter((k): k is string => typeof k === 'string')
     : itemKeys
@@ -563,7 +746,8 @@ function checkpointFromCompactIdentity(identity: CompactIdentityRecord): RecordM
     updatedAtMillis: identity.updatedAtMillis,
     totalItems,
     currentItemKeys: activeItemKeys,
-    uploadedAssetsBySha256: createNullDict<RecordManifestUploadedAssetRecord>(),
+    uploadedAssetsBySha256,
+    pendingUploadCompletions: createNullDict<RecordManifestPendingUploadCompletion>(),
     items,
   }
 }
@@ -576,9 +760,13 @@ export class RecordManifestImportOwner {
   private readonly now: () => number
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>
   private readonly concurrency: number
+  private readonly uploadConcurrency: number
   private readonly maxItemRetries: number
   private readonly planTtlMs: number
   private readonly topicReverifyTtlMs: number
+  private readonly topicFailureCooldownMs: number
+  private readonly uploadFailureCooldownMs: number
+  private readonly maxUploadFailuresPerAsset: number
   private readonly maxRetainedBatches: number
   private inFlightPrepares = 0
   private disposed = false
@@ -590,10 +778,21 @@ export class RecordManifestImportOwner {
       RECORD_MANIFEST_IMPORT_MAX_CONCURRENT_WRITES,
       Math.trunc(deps.concurrency ?? RECORD_MANIFEST_IMPORT_MAX_CONCURRENT_WRITES),
     ))
+    this.uploadConcurrency = Math.max(1, Math.min(
+      RECORD_MANIFEST_IMPORT_MAX_CONCURRENT_UPLOADS,
+      Math.trunc(deps.uploadConcurrency ?? RECORD_MANIFEST_IMPORT_MAX_CONCURRENT_UPLOADS),
+    ))
     this.maxItemRetries = Math.max(0, Math.min(5, Math.trunc(deps.maxItemRetries ?? DEFAULT_MAX_ITEM_RETRIES)))
     this.planTtlMs = Math.max(1_000, Math.trunc(deps.planTtlMs ?? RECORD_MANIFEST_IMPORT_PLAN_TTL_MS))
     this.topicReverifyTtlMs = Math.max(1_000, Math.trunc(deps.topicReverifyTtlMs ?? TOPIC_REVERIFY_TTL_MS))
+    this.topicFailureCooldownMs = Math.max(100, Math.trunc(deps.topicFailureCooldownMs ?? DEFAULT_TOPIC_FAILURE_COOLDOWN_MS))
+    this.uploadFailureCooldownMs = Math.max(100, Math.trunc(deps.uploadFailureCooldownMs ?? DEFAULT_UPLOAD_FAILURE_COOLDOWN_MS))
+    this.maxUploadFailuresPerAsset = Math.max(1, Math.min(10, Math.trunc(deps.maxUploadFailuresPerAsset ?? DEFAULT_MAX_UPLOAD_FAILURES_PER_ASSET)))
     this.maxRetainedBatches = Math.max(1, Math.trunc(deps.maxRetainedBatches ?? MAX_RETAINED_BATCHES_PER_USER))
+  }
+
+  private attachmentsEnabled(): boolean {
+    return this.deps.uploadLocalFile !== undefined && (this.deps.richMediaSendEnabled?.() ?? true)
   }
 
   capabilities(): RecordManifestImportCapabilities {
@@ -605,6 +804,7 @@ export class RecordManifestImportOwner {
       maxHttpRequestBytes: RECORD_MANIFEST_IMPORT_MAX_HTTP_REQUEST_BYTES,
       maxAttachmentsPerItem: RECORD_MANIFEST_IMPORT_MAX_ATTACHMENTS,
       supportsAttachments: false,
+      supportsWorkspaceAttachments: this.attachmentsEnabled(),
     }
   }
 
@@ -711,6 +911,57 @@ export class RecordManifestImportOwner {
         continue
       }
       if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) continue
+      const typedWal = parsed as {
+        __walKind?: unknown
+        assetKey?: unknown
+        sha256?: unknown
+        asset?: unknown
+        completion?: unknown
+      }
+      if (typedWal.__walKind === 'upload_completion') {
+        const assetKey = typeof typedWal.assetKey === 'string' ? typedWal.assetKey : ''
+        if (ASSET_KEY_PATTERN.test(assetKey) && isValidPendingUploadCompletion(typedWal.completion)) {
+          checkpoint.pendingUploadCompletions ??= createNullDict<RecordManifestPendingUploadCompletion>()
+          dictSet(checkpoint.pendingUploadCompletions, assetKey, {
+            upload_session_uid: typedWal.completion.upload_session_uid,
+            uploaded_size: typedWal.completion.uploaded_size,
+            storage_etag: typedWal.completion.storage_etag,
+            multipart_parts: typedWal.completion.multipart_parts.map(p => ({ part_number: p.part_number, etag: p.etag })),
+          })
+        }
+        continue
+      }
+      if (typedWal.__walKind === 'upload_completion_clear') {
+        const assetKey = typeof typedWal.assetKey === 'string' ? typedWal.assetKey : ''
+        if (ASSET_KEY_PATTERN.test(assetKey)
+          && checkpoint.pendingUploadCompletions !== undefined
+          && Object.hasOwn(checkpoint.pendingUploadCompletions, assetKey)) {
+          delete checkpoint.pendingUploadCompletions[assetKey]
+        }
+        continue
+      }
+      if (typedWal.__walKind === 'asset') {
+        const sha = typeof typedWal.sha256 === 'string' ? typedWal.sha256 : ''
+        const a = typedWal.asset
+        if (isValidUploadedAssetRecord(a)) {
+          const explicitKey = typeof typedWal.assetKey === 'string' && ASSET_KEY_PATTERN.test(typedWal.assetKey)
+            ? typedWal.assetKey
+            : (/^[a-f0-9]{64}$/u.test(sha) ? attachmentAssetKey(sha, a.fileKind) : '')
+          if (explicitKey !== '') {
+            dictSet(checkpoint.uploadedAssetsBySha256, explicitKey, {
+              fileAssetUid: a.fileAssetUid,
+              fileName: a.fileName,
+              mimeType: a.mimeType,
+              size: a.size,
+              fileKind: a.fileKind,
+            })
+            if (checkpoint.pendingUploadCompletions !== undefined && Object.hasOwn(checkpoint.pendingUploadCompletions, explicitKey)) {
+              delete checkpoint.pendingUploadCompletions[explicitKey]
+            }
+          }
+        }
+        continue
+      }
       const rec = parsed as Partial<RecordManifestCheckpointItem> & { op?: string }
       if (typeof rec.itemKey !== 'string' || rec.itemKey === '' || typeof rec.recordUid !== 'string' || typeof rec.contentHash !== 'string') continue
       const nextEntry: RecordManifestCheckpointItem = {
@@ -979,6 +1230,10 @@ export class RecordManifestImportOwner {
       const seenItemKeys = new Set<string>()
       const orderedItemKeys: string[] = []
       const resolvedTargetsByRef = new Map<string, ResolvedTarget>()
+      const frozenAttachmentsByPath = new Map<string, RecordManifestResolvedAttachment>()
+      const failedAttachmentsByPath = new Map<string, string>()
+      const uniqueAttachmentsByKey = new Map<string, RecordManifestResolvedAttachment>()
+      const pendingUploadAttachmentsByKey = new Map<string, RecordManifestResolvedAttachment>()
       const targetCounts = new Map<string, {
         kind: 'default' | 'topic'
         ownerRef: string
@@ -998,6 +1253,54 @@ export class RecordManifestImportOwner {
       let conflictCount = 0
       let invalidCount = 0
       let markdownItemCount = 0
+      let attachmentRefCount = 0
+
+      const attachmentsEnabled = this.attachmentsEnabled()
+      const configuredMaxUploadBytes = Math.max(1, Math.trunc(this.deps.maxUploadBytes?.() ?? DEFAULT_MAX_UPLOAD_BYTES))
+      const configuredMaxImageBytes = Math.max(1, Math.trunc(this.deps.maxImageAttachmentBytes?.() ?? MAX_IMAGE_ATTACHMENT_BYTES))
+      const inspectLimits = {
+        maxUploadBytes: configuredMaxUploadBytes,
+        maxImageBytes: Math.min(configuredMaxUploadBytes, configuredMaxImageBytes),
+      }
+
+      const resolveAttachment = async (rawPath: string): Promise<{ ok: true; attachment: RecordManifestResolvedAttachment } | { ok: false; code: string }> => {
+        const cached = frozenAttachmentsByPath.get(rawPath)
+        if (cached !== undefined) return { ok: true, attachment: cached }
+        const cachedErr = failedAttachmentsByPath.get(rawPath)
+        if (cachedErr !== undefined) return { ok: false, code: cachedErr }
+        if (!attachmentsEnabled) {
+          return { ok: false, code: this.deps.richMediaSendEnabled?.() === false ? 'rich-content-disabled' : 'record-manifest-attachments-unsupported' }
+        }
+        if (input.attachmentSource === undefined) {
+          return { ok: false, code: 'record-manifest-attachments-require-workspace' }
+        }
+        try {
+          const inspected = await input.attachmentSource.inspect(rawPath, input.signal, inspectLimits)
+          const isImage = inspected.fileKind === 1 || inspected.mimeType.trim().toLowerCase().startsWith('image/')
+          const effectiveLimit = isImage ? inspectLimits.maxImageBytes : inspectLimits.maxUploadBytes
+          if (!Number.isSafeInteger(inspected.size) || inspected.size <= 0) {
+            failedAttachmentsByPath.set(rawPath, 'record-manifest-attachment-empty')
+            return { ok: false, code: 'record-manifest-attachment-empty' }
+          }
+          if (inspected.size > effectiveLimit) {
+            failedAttachmentsByPath.set(rawPath, 'record-manifest-attachment-too-large')
+            return { ok: false, code: 'record-manifest-attachment-too-large' }
+          }
+          if (!/^[a-f0-9]{64}$/u.test(inspected.sha256) || inspected.fileName.trim() === '') {
+            failedAttachmentsByPath.set(rawPath, 'record-manifest-attachment-invalid')
+            return { ok: false, code: 'record-manifest-attachment-invalid' }
+          }
+          frozenAttachmentsByPath.set(rawPath, inspected)
+          return { ok: true, attachment: inspected }
+        } catch (error) {
+          if (accountStopReasonFromError(error) !== undefined || isAbortError(error)) throw error
+          const code = error instanceof ArkmePluginError
+            ? sanitizeManifestErrorCode(error.code, 'record-manifest-attachment-invalid')
+            : 'record-manifest-attachment-invalid'
+          failedAttachmentsByPath.set(rawPath, code)
+          return { ok: false, code }
+        }
+      }
 
       const resolveTarget = async (rawSourceRef: string | undefined): Promise<ResolvedTarget | undefined> => {
         if (rawSourceRef === undefined) {
@@ -1064,7 +1367,7 @@ export class RecordManifestImportOwner {
         const parsed = parseManifestItemLine(text, lineNumber, {
           maxTextLength: this.deps.maxTextLength,
           markdownEnabled,
-          supportsAttachments: false,
+          supportsAttachments: attachmentsEnabled && input.attachmentSource !== undefined,
           nowMillis,
           ...(normalizedDefaultTarget === undefined ? {} : { defaultTargetSourceRef: normalizedDefaultTarget }),
         })
@@ -1102,6 +1405,28 @@ export class RecordManifestImportOwner {
           continue
         }
 
+        let itemAttachmentErrorCode: string | undefined
+        const resolvedItemAttachments: RecordManifestResolvedAttachment[] = []
+        if (item.attachments.length > 0) {
+          for (const rawAttachmentPath of item.attachments) {
+            const inspected = await resolveAttachment(rawAttachmentPath)
+            if (!inspected.ok) {
+              itemAttachmentErrorCode = inspected.code
+              break
+            }
+            resolvedItemAttachments.push(inspected.attachment)
+          }
+        }
+        if (itemAttachmentErrorCode !== undefined) {
+          invalidCount += 1
+          recordErrorSample(errorCodeCounts, errorSamples, {
+            line: item.lineNumber,
+            itemKey: item.itemKey,
+            code: itemAttachmentErrorCode,
+          })
+          continue
+        }
+
         if (item.textFormat === 'markdown') markdownItemCount += 1
 
         const targetBucketKey = target.kind === 'default' ? 'default' : `topic:${target.ownerRef}`
@@ -1121,6 +1446,9 @@ export class RecordManifestImportOwner {
           targetBucket.itemCount += 1
         }
 
+        const attachmentHashes = resolvedItemAttachments.length > 0
+          ? resolvedItemAttachments.map(formatAttachmentContentFingerprint)
+          : undefined
         const contentHash = computeManifestItemContentHash({
           targetKind: target.kind,
           targetOwnerRef: target.ownerRef,
@@ -1128,7 +1456,36 @@ export class RecordManifestImportOwner {
           textContent: item.textContent,
           textFormat: item.textFormat,
           sendAtMillis: item.sendAtMillis,
+          ...(attachmentHashes === undefined ? {} : { attachmentHashes }),
         })
+
+        const trackAttachmentCounts = (needsUploadCheck: boolean) => {
+          if (resolvedItemAttachments.length === 0) return
+          attachmentRefCount += resolvedItemAttachments.length
+          for (const attachment of resolvedItemAttachments) {
+            const assetKey = attachmentAssetKey(attachment.sha256, attachment.fileKind)
+            if (!uniqueAttachmentsByKey.has(assetKey)) {
+              uniqueAttachmentsByKey.set(assetKey, attachment)
+            }
+            if (needsUploadCheck) {
+              const reusable = lookupCachedUploadedAsset(
+                existingCheckpoint?.uploadedAssetsBySha256,
+                attachment.sha256,
+                attachment.fileKind,
+                attachment.size,
+              ) !== undefined
+              const alreadyReservedCompletion = lookupPendingUploadCompletion(
+                existingCheckpoint?.pendingUploadCompletions,
+                attachment.sha256,
+                attachment.fileKind,
+                attachment.size,
+              ) !== undefined
+              if (!reusable && !alreadyReservedCompletion && !pendingUploadAttachmentsByKey.has(assetKey)) {
+                pendingUploadAttachmentsByKey.set(assetKey, attachment)
+              }
+            }
+          }
+        }
 
         const previous = dictGet(existingCheckpoint?.items, item.itemKey)
         if (previous !== undefined) {
@@ -1141,16 +1498,20 @@ export class RecordManifestImportOwner {
             })
           } else if (previous.writeState === 'synced') {
             alreadySyncedCount += 1
+            trackAttachmentCounts(false)
           } else if (previous.writeState === 'uncertain') {
             uncertainCount += 1
             targetBucket.uncertainCount += 1
+            trackAttachmentCounts(true)
           } else {
             pendingImportCount += 1
             targetBucket.pendingCount += 1
+            trackAttachmentCounts(true)
           }
         } else {
           pendingImportCount += 1
           targetBucket.pendingCount += 1
+          trackAttachmentCounts(true)
         }
       }
 
@@ -1206,6 +1567,37 @@ export class RecordManifestImportOwner {
         }
       }
 
+      // Check deduplicated pending media upload size against the authoritative Record upload quota ledger before confirmation.
+      let uniqueAttachmentBytes = 0
+      for (const att of uniqueAttachmentsByKey.values()) uniqueAttachmentBytes += att.size
+      let pendingUploadBytes = 0
+      for (const att of pendingUploadAttachmentsByKey.values()) pendingUploadBytes += att.size
+      if (pendingUploadBytes > 0 && this.deps.checkStorageUsage !== undefined) {
+        try {
+          const storage = await this.deps.checkStorageUsage(expectedAccountScope, input.signal)
+          if (!Number.isSafeInteger(storage.totalBytes) || storage.totalBytes <= 0
+            || !Number.isSafeInteger(storage.usedBytes) || storage.usedBytes < 0) {
+            invalidCount += 1
+            recordErrorSample(errorCodeCounts, errorSamples, {
+              code: 'record-manifest-storage-quota-unavailable',
+            })
+          } else if (pendingUploadBytes > storage.totalBytes || storage.usedBytes > storage.totalBytes - pendingUploadBytes) {
+            invalidCount += 1
+            recordErrorSample(errorCodeCounts, errorSamples, {
+              code: 'record-manifest-storage-quota-exceeded',
+            })
+          }
+        } catch (storageError) {
+          if (accountStopReasonFromError(storageError) !== undefined || isAbortError(storageError)) {
+            throw storageError
+          }
+          invalidCount += 1
+          recordErrorSample(errorCodeCounts, errorSamples, {
+            code: 'record-manifest-storage-quota-unavailable',
+          })
+        }
+      }
+
       await this.requireScopedSession(expectedAccountScope, expectedUserId)
 
       const manifestSha256 = hash.digest('hex')
@@ -1238,6 +1630,12 @@ export class RecordManifestImportOwner {
         conflictCount,
         invalidCount,
         markdownItemCount,
+        ...(uniqueAttachmentsByKey.size > 0 ? {
+          attachmentRefCount,
+          uniqueAttachmentCount: uniqueAttachmentsByKey.size,
+          uniqueAttachmentBytes,
+          pendingUploadBytes,
+        } : {}),
         targets,
         errorCodeCounts: plainErrorCodeCounts(errorCodeCounts),
         errorSamples,
@@ -1256,6 +1654,8 @@ export class RecordManifestImportOwner {
           noopCompleted,
           ...(normalizedDefaultTarget === undefined ? {} : { defaultTargetSourceRef: normalizedDefaultTarget }),
           resolvedTargetsByRef,
+          frozenAttachmentsByPath,
+          hasAttachments: uniqueAttachmentsByKey.size > 0,
           currentItemKeys: orderedItemKeys,
           claimed: false,
         }
@@ -1304,6 +1704,7 @@ export class RecordManifestImportOwner {
   async runPrepared(input: {
     planRef: string
     expectedUserId: number
+    attachmentSource?: RecordManifestAttachmentSource
     verifyBeforeRun?: (expectedSha256: string, signal?: AbortSignal) => Promise<void>
     signal?: AbortSignal
   }): Promise<RecordManifestImportRunResult> {
@@ -1420,21 +1821,37 @@ export class RecordManifestImportOwner {
       await this.requireScopedSession(plan.expectedAccountScope, session.userId)
 
       // 4. Lazily re-verify each topic per topicUid right before dispatching NEW writes (single-flight
-      // + TTL-cached), so pure alreadySynced/uncertain receipt reconciliation NEVER touches live topic
-      // metadata and a transient metadata error on one topic never blocks other topics (R4-005).
+      // + TTL-cached + bounded failure cooldown R5-004), so pure alreadySynced/uncertain receipt
+      // reconciliation NEVER touches live topic metadata and sustained metadata failures never storm.
       const writableTopicUids = new Set<string>()
       const topicVerifiedAt = new Map<string, number>()
+      const topicFailedUntil = new Map<string, number>()
       const pendingTopicVerifies = new Map<string, Promise<void>>()
       const ensureTopicFresh = async (topicUid: string, activeSession: ArkmeSessionCredentials): Promise<void> => {
+        const now = this.now()
+        const failedUntil = topicFailedUntil.get(topicUid)
+        if (failedUntil !== undefined && now < failedUntil) {
+          writableTopicUids.delete(topicUid)
+          return
+        }
         const lastVerified = topicVerifiedAt.get(topicUid)
-        if (lastVerified !== undefined && this.now() - lastVerified < this.topicReverifyTtlMs) return
+        if (lastVerified !== undefined && now - lastVerified < this.topicReverifyTtlMs) return
         let inFlight = pendingTopicVerifies.get(topicUid)
         if (inFlight === undefined) {
           inFlight = (async () => {
-            const verified = await this.deps.verifyWritableTopics(new Set<string>([topicUid]), activeSession, input.signal)
-            topicVerifiedAt.set(topicUid, this.now())
-            if (verified.has(topicUid)) writableTopicUids.add(topicUid)
-            else writableTopicUids.delete(topicUid)
+            try {
+              const verified = await this.deps.verifyWritableTopics(new Set<string>([topicUid]), activeSession, input.signal)
+              topicVerifiedAt.set(topicUid, this.now())
+              topicFailedUntil.delete(topicUid)
+              if (verified.has(topicUid)) writableTopicUids.add(topicUid)
+              else writableTopicUids.delete(topicUid)
+            } catch (error) {
+              if (accountStopReasonFromError(error) === undefined) {
+                topicFailedUntil.set(topicUid, this.now() + this.topicFailureCooldownMs)
+                writableTopicUids.delete(topicUid)
+              }
+              throw error
+            }
           })().finally(() => {
             if (pendingTopicVerifies.get(topicUid) === inFlight) pendingTopicVerifies.delete(topicUid)
           })
@@ -1467,6 +1884,7 @@ export class RecordManifestImportOwner {
             totalItems: plan.totalItems,
             currentItemKeys: [...entry.currentItemKeys],
             uploadedAssetsBySha256: createNullDict<RecordManifestUploadedAssetRecord>(),
+            pendingUploadCompletions: createNullDict<RecordManifestPendingUploadCompletion>(),
             items: createNullDict<RecordManifestCheckpointItem>(),
           }
       activeRun.latestCheckpoint = checkpoint
@@ -1502,10 +1920,9 @@ export class RecordManifestImportOwner {
         return attempt
       }
 
-      /** Append one O(1) WAL transition record (coalesced within the same microtask tick across workers). */
-      const appendItemWal = (itemEntry: RecordManifestCheckpointItem, immediate = true): Promise<boolean> => {
+      const flushWalRecord = (line: string, immediate: boolean): Promise<boolean> => {
         if (persistenceError !== undefined) return Promise.resolve(false)
-        walBuffer.push(`${JSON.stringify(itemEntry)}\n`)
+        walBuffer.push(`${line}\n`)
         eventsSinceCompact += 1
         if (eventsSinceCompact >= CHECKPOINT_COMPACT_EVERY_N) {
           return compactCheckpointAtomic()
@@ -1540,6 +1957,29 @@ export class RecordManifestImportOwner {
         walFlushWaiter = waiter
         return waiter
       }
+
+      /** Append one O(1) WAL transition record (coalesced within the same microtask tick across workers). */
+      const appendItemWal = (itemEntry: RecordManifestCheckpointItem, immediate = true): Promise<boolean> =>
+        flushWalRecord(JSON.stringify(itemEntry), immediate)
+
+      /** Append one pending upload completion record BEFORE calling complete-upload so lost responses never re-bill quota. */
+      const appendUploadCompletionWal = (
+        assetKey: string,
+        completion: RecordManifestPendingUploadCompletion,
+      ): Promise<boolean> =>
+        flushWalRecord(JSON.stringify({ __walKind: 'upload_completion', assetKey, completion }), true)
+
+      /** Durably clear a terminal unaccepted (expired/aborted/not-found) upload completion so recovery never wedges. */
+      const appendUploadCompletionClearWal = (assetKey: string): Promise<boolean> =>
+        flushWalRecord(JSON.stringify({ __walKind: 'upload_completion_clear', assetKey }), true)
+
+      /** Append one uploaded media asset record to WAL so crash/cancel resumes never re-upload the same asset identity. */
+      const appendAssetWal = (
+        assetKey: string,
+        sha256: string,
+        asset: RecordManifestUploadedAssetRecord,
+      ): Promise<boolean> =>
+        flushWalRecord(JSON.stringify({ __walKind: 'asset', assetKey, sha256, asset }), true)
 
       // Persist base checkpoint metadata once before starting workers (clears any stale WAL already merged).
       const initialFlushed = await compactCheckpointAtomic()
@@ -1591,7 +2031,7 @@ export class RecordManifestImportOwner {
           const parsed = parseManifestItemLine(text, lineNumber, {
             maxTextLength: owner.deps.maxTextLength,
             markdownEnabled,
-            supportsAttachments: false,
+            supportsAttachments: entry.hasAttachments,
             nowMillis: lineNowMillis,
             ...(entry.defaultTargetSourceRef === undefined ? {} : { defaultTargetSourceRef: entry.defaultTargetSourceRef }),
           })
@@ -1604,6 +2044,347 @@ export class RecordManifestImportOwner {
 
       const shouldStopDispatch = (): boolean =>
         activeRun.cancelRequested || stopReason !== undefined || persistenceError !== undefined
+
+      // Bounded media upload semaphore (<=3 concurrent uploads) + unified (sha256, fileKind) single-flight dedupe
+      // + deterministic local failure cache + bounded remote failure cooldown + completionRecovery WAL persistence.
+      let activeUploads = 0
+      const uploadWaitQueue: Array<() => void> = []
+      const acquireUploadSlot = async (): Promise<void> => {
+        if (shouldStopDispatch()) {
+          throw recordManifestError('record-manifest-upload-cancelled', '批量导入已停止，跳过后续附件上传', false, 409)
+        }
+        if (activeUploads < this.uploadConcurrency) {
+          activeUploads += 1
+          return
+        }
+        await new Promise<void>((resolve, reject) => {
+          const onAbort = () => {
+            const idx = uploadWaitQueue.indexOf(grant)
+            if (idx >= 0) uploadWaitQueue.splice(idx, 1)
+            reject(recordManifestError('record-manifest-upload-cancelled', '批量导入已停止，跳过后续附件上传', false, 409))
+          }
+          const grant = () => {
+            activeRun.sleepAbortController.signal.removeEventListener('abort', onAbort)
+            activeUploads += 1
+            resolve()
+          }
+          activeRun.sleepAbortController.signal.addEventListener('abort', onAbort, { once: true })
+          uploadWaitQueue.push(grant)
+        })
+      }
+      const releaseUploadSlot = (): void => {
+        activeUploads = Math.max(0, activeUploads - 1)
+        const next = uploadWaitQueue.shift()
+        next?.()
+      }
+      const localAttachmentErrors = new WeakSet<object>()
+      const failedLocalAttachmentCodes = new Map<string, string>()
+      const uploadFailureState = new Map<string, { attempts: number; cooldownUntil: number; lastCode: string }>()
+      const inFlightUploads = new Map<string, { relativePath: string; promise: Promise<RecordManifestUploadedAssetRecord> }>()
+      const ensureAttachmentUploaded = async (
+        frozen: RecordManifestResolvedAttachment,
+      ): Promise<RecordManifestUploadedAssetRecord> => {
+        const assetKey = attachmentAssetKey(frozen.sha256, frozen.fileKind)
+        const localKey = `${frozen.relativePath}\0${frozen.sha256}\0${String(frozen.size)}`
+        const seenFailedFlightPaths = new Set<string>()
+
+        for (;;) {
+          const cached = lookupCachedUploadedAsset(
+            checkpoint.uploadedAssetsBySha256,
+            frozen.sha256,
+            frozen.fileKind,
+            frozen.size,
+          )
+          if (cached !== undefined) {
+            return { ...cached, fileName: frozen.fileName }
+          }
+
+          const existingFlight = inFlightUploads.get(assetKey)
+          if (existingFlight !== undefined) {
+            try {
+              const settled = await existingFlight.promise
+              return { ...settled, fileName: frozen.fileName }
+            } catch (flightError) {
+              // R2-003: If another path with identical bytes failed local TOCTOU/read verification,
+              // keep trying until THIS record's intact path gets to verify and upload (bounded per distinct path).
+              if (existingFlight.relativePath !== frozen.relativePath
+                && !seenFailedFlightPaths.has(existingFlight.relativePath)
+                && flightError !== null && typeof flightError === 'object' && localAttachmentErrors.has(flightError)) {
+                seenFailedFlightPaths.add(existingFlight.relativePath)
+                continue
+              }
+              throw flightError
+            }
+          }
+
+          const hasPendingCompletionNow = lookupPendingUploadCompletion(
+            checkpoint.pendingUploadCompletions,
+            frozen.sha256,
+            frozen.fileKind,
+            frozen.size,
+          ) !== undefined
+          if (!hasPendingCompletionNow) {
+            const cachedLocalErr = failedLocalAttachmentCodes.get(localKey)
+            if (cachedLocalErr !== undefined) {
+              throw recordManifestError(cachedLocalErr, '附件本地校验已失败，跳过重复读取', false, 409)
+            }
+          }
+          const remoteFailure = uploadFailureState.get(assetKey)
+          if (remoteFailure !== undefined
+            && (remoteFailure.attempts >= this.maxUploadFailuresPerAsset || this.now() < remoteFailure.cooldownUntil)) {
+            throw recordManifestError(remoteFailure.lastCode, '共享附件上传处于失败冷却或已达重试上限，跳过重复上传', true, 503)
+          }
+
+          const flightRecord = {
+            relativePath: frozen.relativePath,
+            promise: undefined as unknown as Promise<RecordManifestUploadedAssetRecord>,
+          }
+          const task = (async (): Promise<RecordManifestUploadedAssetRecord> => {
+            await acquireUploadSlot()
+            let enteredRemoteUpload = false
+            try {
+              const rechecked = lookupCachedUploadedAsset(
+                checkpoint.uploadedAssetsBySha256,
+                frozen.sha256,
+                frozen.fileKind,
+                frozen.size,
+              )
+              if (rechecked !== undefined) {
+                return rechecked
+              }
+              if (shouldStopDispatch()) {
+                throw recordManifestError('record-manifest-upload-cancelled', '批量导入已停止，跳过后续附件上传', false, 409)
+              }
+              await this.requireScopedSession(plan.expectedAccountScope, session.userId)
+              const uploader = this.deps.uploadLocalFile
+              const source = input.attachmentSource
+              if (uploader === undefined || source === undefined) {
+                throw recordManifestError('record-manifest-attachments-require-workspace', '当前运行环境不支持工作区附件上传', false, 400)
+              }
+
+              const pendingCompletion = lookupPendingUploadCompletion(
+                checkpoint.pendingUploadCompletions,
+                frozen.sha256,
+                frozen.fileKind,
+                frozen.size,
+              )
+              if (pendingCompletion === undefined) {
+                const cachedLocalErr = failedLocalAttachmentCodes.get(localKey)
+                if (cachedLocalErr !== undefined) {
+                  const err = recordManifestError(cachedLocalErr, '附件本地校验已失败，跳过重复读取', false, 409)
+                  localAttachmentErrors.add(err)
+                  throw err
+                }
+              }
+              const currentRemoteFailure = uploadFailureState.get(assetKey)
+              if (currentRemoteFailure !== undefined
+                && (currentRemoteFailure.attempts >= this.maxUploadFailuresPerAsset || this.now() < currentRemoteFailure.cooldownUntil)) {
+                throw recordManifestError(currentRemoteFailure.lastCode, '共享附件上传处于失败冷却或已达重试上限，跳过重复上传', true, 503)
+              }
+
+              const completionRecovery: ArkmeUploadCompletionRecovery = {
+                read: () => lookupPendingUploadCompletion(
+                  checkpoint.pendingUploadCompletions,
+                  frozen.sha256,
+                  frozen.fileKind,
+                  frozen.size,
+                ),
+                save: async completion => {
+                  const normalizedCompletion: RecordManifestPendingUploadCompletion = {
+                    upload_session_uid: completion.upload_session_uid,
+                    uploaded_size: completion.uploaded_size,
+                    storage_etag: completion.storage_etag,
+                    multipart_parts: completion.multipart_parts.map(p => ({ part_number: p.part_number, etag: p.etag })),
+                  }
+                  checkpoint.pendingUploadCompletions ??= createNullDict<RecordManifestPendingUploadCompletion>()
+                  const prevCompletion = dictGet(checkpoint.pendingUploadCompletions, assetKey)
+                  dictSet(checkpoint.pendingUploadCompletions, assetKey, normalizedCompletion)
+                  const persisted = await appendUploadCompletionWal(assetKey, normalizedCompletion)
+                  if (!persisted) {
+                    if (prevCompletion === undefined) {
+                      delete checkpoint.pendingUploadCompletions[assetKey]
+                    } else {
+                      dictSet(checkpoint.pendingUploadCompletions, assetKey, prevCompletion)
+                    }
+                    throw recordManifestError('record-manifest-checkpoint-write-failed', '持久化上传完成凭证失败，已中止确认上传', true, 500)
+                  }
+                },
+              }
+
+              const invokeRemoteUpload = async (verifiedFilePath: string): Promise<RecordManifestUploadedAssetRecord> => {
+                // Re-check stop & account fence RIGHT AFTER local copy and BEFORE dispatching any remote upload request.
+                if (shouldStopDispatch()) {
+                  throw recordManifestError('record-manifest-upload-cancelled', '批量导入已停止，跳过后续附件上传', false, 409)
+                }
+                await this.requireScopedSession(plan.expectedAccountScope, session.userId)
+                if (shouldStopDispatch()) {
+                  throw recordManifestError('record-manifest-upload-cancelled', '批量导入已停止，跳过后续附件上传', false, 409)
+                }
+                enteredRemoteUpload = true
+                // Do NOT pass cancel abort signal into already-dispatched remote upload and NEVER delete uploaded cloud assets;
+                // completionRecovery + asset WAL make resume idempotent without double-billing logical quota.
+                return await uploader(
+                  verifiedFilePath,
+                  {
+                    size: frozen.size,
+                    sha256: frozen.sha256,
+                    mimeType: frozen.mimeType,
+                    fileName: frozen.fileName,
+                    fileKind: frozen.fileKind,
+                  },
+                  { expectedUserId: session.userId, completionRecovery },
+                )
+              }
+
+              const clearStalePendingCompletion = async (): Promise<void> => {
+                const prevPending = dictGet(checkpoint.pendingUploadCompletions, assetKey)
+                if (prevPending === undefined) return
+                if (checkpoint.pendingUploadCompletions !== undefined && Object.hasOwn(checkpoint.pendingUploadCompletions, assetKey)) {
+                  delete checkpoint.pendingUploadCompletions[assetKey]
+                }
+                const cleared = await appendUploadCompletionClearWal(assetKey)
+                if (!cleared) {
+                  checkpoint.pendingUploadCompletions ??= createNullDict<RecordManifestPendingUploadCompletion>()
+                  dictSet(checkpoint.pendingUploadCompletions, assetKey, prevPending)
+                  throw recordManifestError('record-manifest-checkpoint-write-failed', '清除过期上传凭证失败，已中止导入', true, 500)
+                }
+              }
+
+              const verifyQuotaBeforeFreshFallback = async (): Promise<void> => {
+                if (this.deps.checkStorageUsage === undefined) return
+                let storage: { usedBytes: number; totalBytes: number }
+                try {
+                  storage = await this.deps.checkStorageUsage(plan.expectedAccountScope)
+                } catch (storageError) {
+                  if (accountStopReasonFromError(storageError) !== undefined || isAbortError(storageError)) {
+                    throw storageError
+                  }
+                  throw recordManifestError('record-manifest-storage-quota-unavailable', '上传会话过期后无法重新确认账号存储额度，请稍后重试', true, 503)
+                }
+                if (!Number.isSafeInteger(storage.totalBytes) || storage.totalBytes <= 0
+                  || !Number.isSafeInteger(storage.usedBytes) || storage.usedBytes < 0) {
+                  throw recordManifestError('record-manifest-storage-quota-unavailable', '上传会话过期后无法重新确认账号存储额度，请稍后重试', true, 503)
+                }
+                if (frozen.size > storage.totalBytes || storage.usedBytes > storage.totalBytes - frozen.size) {
+                  throw recordManifestError('record-manifest-storage-quota-exceeded', '上传会话过期后账号剩余存储空间不足，无法重新上传附件', false, 400)
+                }
+              }
+
+              let uploaded: RecordManifestUploadedAssetRecord
+              if (pendingCompletion !== undefined) {
+                try {
+                  uploaded = await invokeRemoteUpload('')
+                } catch (replayError) {
+                  if (!isUploadCompleteClientRejection(replayError) || this.deps.releaseUploadSession === undefined) {
+                    throw replayError
+                  }
+                  // R3-001/R3-002: NEVER guess terminal session state from error strings alone (object_not_found
+                  // and confirm_mismatch can occur AFTER CompleteCompletionPending was accepted!).
+                  // Delegate strictly to jotmo-record's atomic `POST /api/v1/files/abort-upload` CAS oracle:
+                  // it refuses accepted/completed sessions and releases expired/unaccepted sessions atomically.
+                  const releaseSession = await this.requireScopedSession(plan.expectedAccountScope, session.userId)
+                  const releaseCheck = await this.deps.releaseUploadSession(pendingCompletion.upload_session_uid, releaseSession)
+                  if (!releaseCheck.released) {
+                    throw replayError
+                  }
+                  await clearStalePendingCompletion()
+                  if (shouldStopDispatch()) {
+                    throw recordManifestError('record-manifest-upload-cancelled', '批量导入已停止，跳过后续附件上传', false, 409)
+                  }
+                  await this.requireScopedSession(plan.expectedAccountScope, session.userId)
+                  await verifyQuotaBeforeFreshFallback()
+                  const cachedLocalErrAfterClear = failedLocalAttachmentCodes.get(localKey)
+                  if (cachedLocalErrAfterClear !== undefined) {
+                    const err = recordManifestError(cachedLocalErrAfterClear, '附件本地校验已失败，跳过重复读取', false, 409)
+                    localAttachmentErrors.add(err)
+                    enteredRemoteUpload = false
+                    throw err
+                  }
+                  enteredRemoteUpload = false
+                  uploaded = await source.withVerifiedUploadFile(
+                    frozen,
+                    invokeRemoteUpload,
+                    activeRun.sleepAbortController.signal,
+                  )
+                }
+              } else {
+                uploaded = await source.withVerifiedUploadFile(
+                  frozen,
+                  invokeRemoteUpload,
+                  activeRun.sleepAbortController.signal,
+                )
+              }
+
+              uploadFailureState.delete(assetKey)
+              const normalizedAsset: RecordManifestUploadedAssetRecord = {
+                fileAssetUid: uploaded.fileAssetUid,
+                fileName: frozen.fileName,
+                mimeType: uploaded.mimeType || frozen.mimeType,
+                size: frozen.size,
+                fileKind: frozen.fileKind,
+              }
+              const prevAsset = dictGet(checkpoint.uploadedAssetsBySha256, assetKey)
+              const prevPending = dictGet(checkpoint.pendingUploadCompletions, assetKey)
+              dictSet(checkpoint.uploadedAssetsBySha256, assetKey, normalizedAsset)
+              if (checkpoint.pendingUploadCompletions !== undefined && Object.hasOwn(checkpoint.pendingUploadCompletions, assetKey)) {
+                delete checkpoint.pendingUploadCompletions[assetKey]
+              }
+              const assetPersisted = await appendAssetWal(assetKey, frozen.sha256, normalizedAsset)
+              if (!assetPersisted) {
+                if (prevAsset === undefined) {
+                  delete checkpoint.uploadedAssetsBySha256[assetKey]
+                } else {
+                  dictSet(checkpoint.uploadedAssetsBySha256, assetKey, prevAsset)
+                }
+                if (prevPending !== undefined) {
+                  checkpoint.pendingUploadCompletions ??= createNullDict<RecordManifestPendingUploadCompletion>()
+                  dictSet(checkpoint.pendingUploadCompletions, assetKey, prevPending)
+                }
+                throw recordManifestError('record-manifest-checkpoint-write-failed', '写入已上传资产断点失败，已保留恢复凭证并中止导入', true, 500)
+              }
+              return normalizedAsset
+            } catch (uploadError) {
+              if (persistenceError !== undefined || accountStopReasonFromError(uploadError) !== undefined) {
+                throw uploadError
+              }
+              if (uploadError instanceof ArkmePluginError && uploadError.code === 'record-manifest-upload-cancelled') {
+                throw uploadError
+              }
+              if (isAbortError(uploadError) && shouldStopDispatch()) {
+                throw recordManifestError('record-manifest-upload-cancelled', '批量导入已停止，跳过后续附件上传', false, 409)
+              }
+              const code = uploadError instanceof ArkmePluginError
+                ? sanitizeManifestErrorCode(uploadError.code, 'record-manifest-attachment-upload-failed')
+                : 'record-manifest-attachment-upload-failed'
+              if (!enteredRemoteUpload) {
+                failedLocalAttachmentCodes.set(localKey, code)
+                if (uploadError !== null && typeof uploadError === 'object') {
+                  localAttachmentErrors.add(uploadError)
+                }
+                throw uploadError
+              }
+              const prev = uploadFailureState.get(assetKey)
+              const nonRetryable = uploadError instanceof ArkmePluginError && !uploadError.retryable
+              uploadFailureState.set(assetKey, {
+                attempts: nonRetryable ? this.maxUploadFailuresPerAsset : (prev?.attempts ?? 0) + 1,
+                cooldownUntil: this.now() + this.uploadFailureCooldownMs,
+                lastCode: code,
+              })
+              throw uploadError
+            } finally {
+              releaseUploadSlot()
+            }
+          })().finally(() => {
+            if (inFlightUploads.get(assetKey) === flightRecord) {
+              inFlightUploads.delete(assetKey)
+            }
+          })
+          flightRecord.promise = task
+          inFlightUploads.set(assetKey, flightRecord)
+          const result = await task
+          return { ...result, fileName: frozen.fileName }
+        }
+      }
 
       // Serialize pulls from the single async iterator across bounded workers (max `concurrency` items in RAM!).
       let nextPullLock: Promise<IteratorResult<RecordManifestNormalizedItem>> = Promise.resolve({
@@ -1637,6 +2418,17 @@ export class RecordManifestImportOwner {
           ? { kind: 'default', ownerRef: '', displayName: '默认分类' }
           : (entry.resolvedTargetsByRef.get(item.targetSourceRef) ?? { kind: 'default', ownerRef: '', displayName: '默认分类' })
 
+        const frozenAttachments: RecordManifestResolvedAttachment[] = []
+        if (item.attachments.length > 0) {
+          for (const rawPath of item.attachments) {
+            const frozen = entry.frozenAttachmentsByPath.get(rawPath)
+            if (frozen === undefined) {
+              throw recordManifestError('record-manifest-snapshot-tampered', '冻结附件清单缺失，已中止导入', false, 409)
+            }
+            frozenAttachments.push(frozen)
+          }
+        }
+
         const recordUid = deriveManifestRecordUid(session.userId, plan.importBatchId, item.itemKey)
         const contentHash = computeManifestItemContentHash({
           targetKind: resolvedTarget.kind,
@@ -1645,6 +2437,7 @@ export class RecordManifestImportOwner {
           textContent: item.textContent,
           textFormat: item.textFormat,
           sendAtMillis: item.sendAtMillis,
+          ...(frozenAttachments.length > 0 ? { attachmentHashes: frozenAttachments.map(formatAttachmentContentFingerprint) } : {}),
         })
 
         const prior = dictGet(checkpoint.items, item.itemKey)
@@ -1777,23 +2570,24 @@ export class RecordManifestImportOwner {
           if (shouldStopDispatch()) return
         }
 
-        // Enforce live topic writability ONLY for items that actually need a new create (or v1 completion retry).
-        if (resolvedTarget.kind === 'topic') {
+        // Enforce live topic writability ONLY for items that actually need a new create (or v1 completion retry),
+        // re-verifying via TTL cache before uploads, right after long uploads, and before retry dispatches (R1-010).
+        const ensureTopicWritableForItem = async (): Promise<boolean> => {
+          if (resolvedTarget.kind !== 'topic') return true
           try {
             await ensureTopicFresh(resolvedTarget.ownerRef, currentSession)
           } catch (topicErr) {
             const stop = accountStopReasonFromError(topicErr)
             if (stop !== undefined) {
               stopReason = stop
-              return
+              return false
             }
             writableTopicUids.delete(resolvedTarget.ownerRef)
           }
           if (!writableTopicUids.has(resolvedTarget.ownerRef)) {
             if (everOutcomeUnknown) {
-              // Preserve uncertain state for accepted-pending-v1 records when topic is currently unavailable.
               await markUncertain('record-manifest-completion-pending')
-              return
+              return false
             }
             checkpointEntry.writeState = 'failed'
             checkpointEntry.lastErrorCode = 'record-manifest-topic-unavailable'
@@ -1806,6 +2600,61 @@ export class RecordManifestImportOwner {
               code: 'record-manifest-topic-unavailable',
             })
             await appendItemWal(checkpointEntry, true)
+            return false
+          }
+          return true
+        }
+
+        if (!(await ensureTopicWritableForItem())) {
+          return
+        }
+
+        // Upload media attachments (<=3 concurrent, unified single-flight dedupe, TOCTOU verified, checkpoint-cached)
+        // BEFORE recording WAL write intent and sending createPersonalRecord.
+        const uploadedAssets: RecordManifestUploadedAssetRecord[] = []
+        if (frozenAttachments.length > 0) {
+          if (shouldStopDispatch()) return
+          for (const frozen of frozenAttachments) {
+            if (shouldStopDispatch()) return
+            try {
+              const asset = await ensureAttachmentUploaded(frozen)
+              uploadedAssets.push(asset)
+            } catch (uploadError) {
+              const accountStop = accountStopReasonFromError(uploadError)
+              if (accountStop !== undefined) {
+                stopReason = accountStop
+                return
+              }
+              if (persistenceError !== undefined) {
+                return
+              }
+              if (uploadError instanceof ArkmePluginError && uploadError.code === 'record-manifest-upload-cancelled') {
+                return
+              }
+              const code = uploadError instanceof ArkmePluginError
+                ? sanitizeManifestErrorCode(uploadError.code, 'record-manifest-attachment-upload-failed')
+                : 'record-manifest-attachment-upload-failed'
+              if (everOutcomeUnknown) {
+                await markUncertain(code)
+                return
+              }
+              checkpointEntry.writeState = 'failed'
+              checkpointEntry.lastErrorCode = code
+              checkpointEntry.updatedAtMillis = this.now()
+              runFailedCount += 1
+              processedCount += 1
+              recordErrorSample(runErrorCodeCounts, runErrorSamples, {
+                line: item.lineNumber,
+                itemKey: item.itemKey,
+                code,
+              })
+              await appendItemWal(checkpointEntry, true)
+              return
+            }
+          }
+          if (shouldStopDispatch()) return
+          // Re-check topic writability after potentially long media uploads before recording write-intent / creating record.
+          if (!(await ensureTopicWritableForItem())) {
             return
           }
         }
@@ -1855,16 +2704,25 @@ export class RecordManifestImportOwner {
           return true
         }
 
-        const contentPayload = item.textFormat === 'markdown'
-          ? arkmeRichContentPayload({ textFormat: 'markdown' }, item.textContent)
-          : arkmeHashTagContentPayload(item.textContent)
+        const hasMedia = uploadedAssets.length > 0
+        const contentPayload = hasMedia
+          ? arkmeRichContentPayload(
+              {
+                assets: uploadedAssets,
+                ...(item.textFormat === 'markdown' ? { textFormat: 'markdown' as const } : {}),
+              },
+              item.textContent,
+            )
+          : item.textFormat === 'markdown'
+            ? arkmeRichContentPayload({ textFormat: 'markdown' }, item.textContent)
+            : arkmeHashTagContentPayload(item.textContent)
 
         const createPath: '/api/v1/records/create' | '/api/v1/topics/records/create' =
           resolvedTarget.kind === 'topic' ? '/api/v1/topics/records/create' : '/api/v1/records/create'
         const requestBody: Record<string, unknown> = {
           ...(resolvedTarget.kind === 'topic' ? { topic_uid: resolvedTarget.ownerRef } : {}),
           record_uid: recordUid,
-          template_kind: 1,
+          template_kind: hasMedia ? 2 : 1,
           display_kind: 0,
           title: item.title,
           text_content: item.textContent,
@@ -1908,6 +2766,11 @@ export class RecordManifestImportOwner {
             }
           }
 
+          // R2-004: Re-verify topic writability BEFORE the final pre-dispatch cancel/account fence,
+          // so cancel or account switch arriving while topic metadata is in flight ALWAYS stops dispatch!
+          if (attempt > 0 && !(await ensureTopicWritableForItem())) {
+            return
+          }
           if (!(await checkPreDispatchFence(attempt > 0 && everOutcomeUnknown, lastErrorCode))) {
             return
           }

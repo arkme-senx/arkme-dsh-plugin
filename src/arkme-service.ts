@@ -1420,10 +1420,15 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
           stateDirectory: join(config.fileStateDirectory ?? join(homedir(), '.arkme'), 'record-manifest-imports'),
           maxTextLength: config.maxTextLength,
           markdownQuickNotesEnabled: () => this.config.markdownQuickNotesEnabled === true,
+          richMediaSendEnabled: () => this.config.richMediaSendEnabled !== false,
+          maxUploadBytes: () => this.config.maxUploadBytes ?? 500 * 1024 * 1024,
           requireSession: () => this.runtime.requireSession(),
           openSourceRef: (ref, userId) => this.source.openSourceRef(ref, userId),
           verifyWritableTopics: (topicUids, session, signal) => this.source.verifyWritableTopicUids(topicUids, session, signal),
           currentSenderSnapshot: session => this.profile.recordSenderSnapshot(session),
+          uploadLocalFile: (filePath, metadata, options) => this.media.uploadLocalFile(filePath, metadata, options),
+          releaseUploadSession: (uploadSessionUid, session, signal) => this.media.releaseUploadSession(uploadSessionUid, session, signal),
+          checkStorageUsage: (scope, signal) => new AccountUsageService(this.runtime).recordUploadQuota(scope, signal),
           createPersonalRecord: (path, body, session, signal, options) =>
             this.record.createPersonalRecord(path, body, session, signal, options),
           readWriteReceipt: (session, recordUid, signal) =>
@@ -1501,6 +1506,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
   async runPreparedRecordManifestImport(input: {
     planRef: string
     expectedUserId: number
+    attachmentSource?: import('./record-manifest-import-contract.js').RecordManifestAttachmentSource
     verifyBeforeRun?: (expectedSha256: string, signal?: AbortSignal) => Promise<void>
     signal?: AbortSignal
   }): Promise<RecordManifestImportRunResult> {
