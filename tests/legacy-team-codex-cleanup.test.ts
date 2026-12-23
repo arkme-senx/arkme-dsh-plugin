@@ -7,6 +7,7 @@ import { apply, Config as ConfigSchema } from '../src/index.js'
 import {
   isLegacyTeamCodexHookCommand,
   runLegacyTeamCodexCleanup,
+  shouldRunLegacyTeamCodexCleanupOnStartup,
   splitHookCommandTokens,
 } from '../src/legacy-team-codex-cleanup.js'
 import { startArkmeStandaloneCore, type StandaloneCoreHandle } from '../src/standalone-core.js'
@@ -906,19 +907,27 @@ describe('legacy team-codex cleanup migration', () => {
     expect(readFileSync(hooksPath, 'utf8')).toBe(initialHooks)
     expect(existsSync(bridgePath)).toBe(true)
 
-    // 2. Plugin apply() entrypoint MUST NOT touch inherited CODEX_HOME under Vitest
-    const sentinel = new Error('stop-after-startup-guard')
-    const mockCtx = {
-      webServer: { host: '127.0.0.1', port: 3000 },
-      baseDir: root,
-      logger: { info() {}, warn() {}, error() {}, debug() {} },
-      get: () => undefined,
-      provide: () => { throw sentinel },
+    // 2. Startup guard helper MUST disable cleanup under Vitest even when CODEX_HOME is inherited (all platforms)
+    expect(shouldRunLegacyTeamCodexCleanupOnStartup({ VITEST: 'true', CODEX_HOME: codexDir })).toBe(false)
+    expect(shouldRunLegacyTeamCodexCleanupOnStartup({ CODEX_HOME: codexDir })).toBe(true)
+    expect(shouldRunLegacyTeamCodexCleanupOnStartup({ VITEST: 'true', CODEX_HOME: codexDir }, true)).toBe(true)
+    expect(shouldRunLegacyTeamCodexCleanupOnStartup({}, false)).toBe(false)
+
+    // On macOS/Windows (where OS keychain session store is available), also verify plugin apply() directly
+    if (process.platform === 'darwin' || process.platform === 'win32') {
+      const sentinel = new Error('stop-after-startup-guard')
+      const mockCtx = {
+        webServer: { host: '127.0.0.1', port: 3000 },
+        baseDir: root,
+        logger: { info() {}, warn() {}, error() {}, debug() {} },
+        get: () => undefined,
+        provide: () => { throw sentinel },
+      }
+      const pluginConfig = ConfigSchema({ environment: 'test', stateDirectory: stateDir })
+      expect(() => apply(mockCtx as never, pluginConfig)).toThrow(sentinel)
+      expect(readFileSync(hooksPath, 'utf8')).toBe(initialHooks)
+      expect(existsSync(bridgePath)).toBe(true)
     }
-    const pluginConfig = ConfigSchema({ environment: 'test', stateDirectory: stateDir })
-    expect(() => apply(mockCtx as never, pluginConfig)).toThrow(sentinel)
-    expect(readFileSync(hooksPath, 'utf8')).toBe(initialHooks)
-    expect(existsSync(bridgePath)).toBe(true)
 
     // 3. Explicit test opt-in on standalone core executes cleanup deterministically
     activeCore = await startArkmeStandaloneCore({

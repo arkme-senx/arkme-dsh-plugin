@@ -52,7 +52,10 @@ import {
 import { createScreenshotEditorRoutes } from './screenshot-editor-route.js'
 import { TeamService } from './services/team-service.js'
 import { ArkmeStateStore } from './state-store.js'
-import { runLegacyTeamCodexCleanup } from './legacy-team-codex-cleanup.js'
+import {
+  runLegacyTeamCodexCleanup,
+  shouldRunLegacyTeamCodexCleanupOnStartup,
+} from './legacy-team-codex-cleanup.js'
 import { createArkmeVoiceprintEnrollmentHandler } from './voiceprint-routes.js'
 import {
   ArkmeWebCookieSessionStore,
@@ -986,7 +989,10 @@ function createArkmeCoreRuntime(params: {
     service,
     service.ownerReads,
   )
-  const legacyCodexCleanupEnabled = params.legacyTeamCodexCleanup?.enabled ?? !process.env.VITEST
+  const legacyCodexCleanupEnabled = shouldRunLegacyTeamCodexCleanupOnStartup(
+    process.env,
+    params.legacyTeamCodexCleanup?.enabled,
+  )
   if (!webMode && legacyCodexCleanupEnabled) {
     try {
       runLegacyTeamCodexCleanup({

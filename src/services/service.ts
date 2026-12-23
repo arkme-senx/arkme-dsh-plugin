@@ -1650,6 +1650,18 @@ export class ServiceRuntime {
     }
   }
 
+  async requestDeviceUsbFirmwarePlan(
+    body: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<import('../local-case/contract.js').CaseUsbPlanResponse> {
+    return await this.authenticatedDevicePost<import('../local-case/contract.js').CaseUsbPlanResponse>(
+      '/api/v1/device/firmware/usb-plan',
+      body,
+      undefined,
+      signal,
+    )
+  }
+
   async downloadVerifiedFirmwareBinary(
     downloadToken: string,
     expectedSize: number,

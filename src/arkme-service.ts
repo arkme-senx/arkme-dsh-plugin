@@ -5635,12 +5635,7 @@ recordingAnalysisV1: true,
     body: Record<string, unknown>,
     signal?: AbortSignal,
   ): Promise<import('./local-case/contract.js').CaseUsbPlanResponse> {
-    return await this.runtime.authenticatedDevicePost<import('./local-case/contract.js').CaseUsbPlanResponse>(
-      '/api/v1/device/firmware/usb-plan',
-      body,
-      undefined,
-      signal,
-    )
+    return await this.runtime.requestDeviceUsbFirmwarePlan(body, signal)
   }
 
   /** Download and cryptographically verify an official firmware binary via short-lived opaque download token. */
