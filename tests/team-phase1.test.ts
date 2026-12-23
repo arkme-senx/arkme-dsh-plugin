@@ -57,8 +57,24 @@ describe('team-phase1-contract', () => {
       launchParams: { page: 'overview' },
     })
     expect(keyA).not.toBe(keyB)
-    expect(keyA).toContain('id:101')
-    expect(keyB).toContain('id:202')
+    expect(keyA).toContain('jotmo:home_family')
+    expect(keyB).toContain('jotmo:senguoyun')
+
+    const keyIdOnlyA = buildMiniAppWindowKey('prod:11', {
+      sourceKind: 'cloud',
+      extensionId: ext,
+      launchTeamHint: { teamId: 101 },
+      launchParams: { page: 'overview' },
+    })
+    const keyIdOnlyB = buildMiniAppWindowKey('prod:11', {
+      sourceKind: 'cloud',
+      extensionId: ext,
+      launchTeamHint: { teamId: 202 },
+      launchParams: { page: 'overview' },
+    })
+    expect(keyIdOnlyA).not.toBe(keyIdOnlyB)
+    expect(keyIdOnlyA).toContain('id:101')
+    expect(keyIdOnlyB).toContain('id:202')
 
     const keyByJotmo = buildMiniAppWindowKey('prod:11', {
       sourceKind: 'cloud',
