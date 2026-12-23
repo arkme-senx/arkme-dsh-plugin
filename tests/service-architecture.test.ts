@@ -178,6 +178,7 @@ const expectedPublicMethods = [
   'bindSelfRole', 'unbindSelfRole', 'rebindSelfRole',
   'retryPending', 'extensionPost', 'extensionRuntimeInvoke', 'memoryContext', 'recordingSnapshot',
   'resolveMiniAppDeepLinkTeamHint',
+  'deviceEnvironment', 'requestDeviceUsbFirmwarePlan', 'downloadDeviceFirmwareBinary',
 ].sort()
 
 const expectedServiceFiles = [

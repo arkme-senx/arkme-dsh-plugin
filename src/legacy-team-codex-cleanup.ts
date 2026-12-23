@@ -985,6 +985,14 @@ function verifyHooksSnapshotMatches(
  * - Symlinked/inaccessible/corrupted/oversized `hooks.json` or `codexDir` (including trailing-slash symlinks)
  * - Uncovered `CODEX_HOME` bindings recorded in v2 `claim.json.homeKey` or unverified v1 `claim.json`
  */
+export function shouldRunLegacyTeamCodexCleanupOnStartup(
+  env: NodeJS.ProcessEnv = process.env,
+  explicitEnabled?: boolean,
+): boolean {
+  if (explicitEnabled !== undefined) return explicitEnabled
+  return !env.VITEST
+}
+
 export function runLegacyTeamCodexCleanup(options: LegacyTeamCodexCleanupOptions): LegacyTeamCodexCleanupReport {
   const now = options.now ?? Date.now
   const legacyDir = stripTrailingSeparators(join(options.stateDirectory, 'team-codex'))

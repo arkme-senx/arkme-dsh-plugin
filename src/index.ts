@@ -80,7 +80,10 @@ import {
 } from './plugin-update.js'
 import { ArkmeRealtimeEvents } from './realtime-events.js'
 import { ArkmePluginError, ArkmeService } from './arkme-service.js'
-import { runLegacyTeamCodexCleanup } from './legacy-team-codex-cleanup.js'
+import {
+  runLegacyTeamCodexCleanup,
+  shouldRunLegacyTeamCodexCleanupOnStartup,
+} from './legacy-team-codex-cleanup.js'
 import { ArkmeExtensionInstallStore } from './extensions/install-store.js'
 import { ArkmeDesktopExtensionQuarantine } from './extensions/desktop-quarantine.js'
 import { ArkmeExtensionInstallTasks, type ArkmeAgentRegistryLike } from './extensions/install-tasks.js'
@@ -395,7 +398,7 @@ export function apply(ctx: Context, config: Config): void {
     service,
     service.ownerReads,
   )
-  if (process.env.ARKME_DSH_ENGINE_ONLY !== '1' && !process.env.VITEST) {
+  if (process.env.ARKME_DSH_ENGINE_ONLY !== '1' && shouldRunLegacyTeamCodexCleanupOnStartup(process.env)) {
     try {
       runLegacyTeamCodexCleanup({ stateDirectory })
     } catch {
