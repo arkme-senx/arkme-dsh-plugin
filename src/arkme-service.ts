@@ -33,6 +33,7 @@ import type {
 import { RecordDirectoryExportService } from './services/record-directory-export-service.js'
 import type {TeamRepresentationSelection} from './team-group-contract.js'
 import { TeamWorldService } from './services/team-world-service.js'
+import { TeamMemoryService } from './services/team-memory-service.js'
 import type { ArkmeRecordingTranscriptPageOptions } from './types.js'
 import { RealtimeDictationService } from './services/realtime-dictation-service.js'
 import type { RealtimeDictationRequest } from './realtime-dictation-contract.js'
@@ -738,6 +739,7 @@ export class ArkmeService {
   private readonly teamNotifications: TeamMessageNotificationService
   private readonly teamDelivery: TeamSendQueue
   private readonly teamWorldOwner: TeamWorldService
+  private readonly teamMemoryOwner: TeamMemoryService
   private readonly teamApp: TeamAppService
   private readonly teamForward:TeamMessageForwardService
   async externalChats(operation: import('./team-external-chat-contract.js').ExternalChatOperation, params: Record<string,unknown>, signal?: AbortSignal): Promise<unknown> {
@@ -863,6 +865,7 @@ export class ArkmeService {
   }
   async worldPublications(input: import('./world-publication-contract.js').WorldPublicationRequest, signal?: AbortSignal) { return new WorldPublicationService(this.runtime, this.record, this.chat, this.world, this.teamWorldOwner, (origin, account, requestSignal) => this.worldSuggestionsOwner.resolve(account, origin, requestSignal)).execute(input, signal) }
   async teamWorld(input: import('./team-world-contract.js').TeamWorldRequest, signal?: AbortSignal) { return this.teamWorldOwner.execute(input, signal) }
+  async teamMemory(input: import('./team-memory-contract.js').TeamMemoryRequest, signal?: AbortSignal) { return this.teamMemoryOwner.execute(input, signal) }
   async executeTeamApp(operation: TeamAppOperation, params: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
     if (operation === 'team.app.world.view') {
       signal?.throwIfAborted()
@@ -1169,6 +1172,9 @@ export class ArkmeService {
         if (source.version !== version) throw new ArkmePluginError('world-source-changed', '原内容已变化，请重新打开发布窗口', false, 409)
         return { kind: 'record', record_uid: source.itemUid, version: source.version }
       },
+    })
+    this.teamMemoryOwner = new TeamMemoryService(this.runtime, {
+      teamID: (ref, actor) => this.teamApp.worldTeamID(ref, actor),
     })
     this.arkoTimeline = new ArkoTimelineService(this.runtime, this.source)
     this.arko = new ArkoService(this.runtime, this.profile, this.messageActions, {
