@@ -237,6 +237,22 @@ it('shows the team publisher beside the time in both list and detail', async()=>
  call.mockImplementation(async(op,input,...rest)=>op==='world.record.read'?personal:base(op,input,...rest))
  await mount(<ArkmeWorldRecordDetail key="personal" item={personal} onClose={()=>{}} renderAvatar={()=>null} renderContent={()=>null}/>)
  expect(document.querySelector('[data-arkme-detail-author]')?.textContent).not.toContain(' 发布')
+ for (const [key, hidden] of [
+  ['team-no-publisher', { ...post, publisher: undefined }],
+  ['team-blank-publisher', { ...post, publisher: { name: '   ' } }],
+ ] as const) {
+  await mount(<WorldCard key={key} item={hidden} playable={false} voiceprintActive={false} voiceprintLoading={false} interactionsOpen={false} onOpenInteractions={()=>{}} onInteractionCreated={()=>{}} onToggleVoiceprint={()=>{}}/>)
+  const metaText = document.querySelector('header time')?.parentElement?.textContent ?? ''
+  expect(metaText).not.toContain(' · ')
+  expect(metaText).not.toContain('发布')
+  expect(metaText).not.toContain('原发布人')
+  call.mockImplementation(async(op,input,...rest)=>op==='world.record.read'?hidden:base(op,input,...rest))
+  await mount(<ArkmeWorldRecordDetail key={`detail-${key}`} item={hidden} onClose={()=>{}} renderAvatar={()=>null} renderContent={()=>null}/>)
+  const detailAuthorText = document.querySelector('[data-arkme-detail-author]')?.textContent ?? ''
+  expect(detailAuthorText).not.toContain(' · ')
+  expect(detailAuthorText).not.toContain('发布')
+  expect(detailAuthorText).not.toContain('原发布人')
+ }
 })
 
 it('switches the three More views without stacking side panels', async()=>{

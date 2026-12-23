@@ -166,7 +166,7 @@ export function ArkmeWorldRecordDetail({ item: seed, readRecordRef, onClose, onO
       avatar={authorAction ? <button type="button" style={authorButton} aria-label={tr('查看{v0}的用户卡片', { v0: item.authorName })} onClick={authorAction}>{avatar}</button> : avatar}
       name={<span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>{authorAction ? <button type="button" style={authorButton} onClick={authorAction}>{item.authorName}</button> : item.authorName}{item.teamAuthor ? <WorldTeamBadge /> : <ArkmeMembershipBadge memberType={item.memberType} />}</span>}
       at={item.publishedAtMillis || item.createdAtMillis}
-      timeSuffix={item.teamAuthor && item.publisher?.name ? <WorldPublisherAttribution item={item} /> : undefined} />}
+      timeSuffix={item.teamAuthor && item.publisher?.name.trim() ? <WorldPublisherAttribution item={item} /> : undefined} />}
     onPointerDownOutside={event => {
       if (!(event.target instanceof Element)) return
       // Card clicks switch this panel. Portaled menus, previews and author cards

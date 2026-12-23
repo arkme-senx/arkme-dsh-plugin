@@ -863,8 +863,16 @@ function botRefsParam(params: Record<string, unknown>): string[] {
   return values.map(value => String(value).trim())
 }
 
+function optionalTextFormatParam(params: Record<string, unknown>): 'plain' | 'markdown' | undefined {
+  if (params.textFormat === undefined) return undefined
+  if (params.textFormat !== 'plain' && params.textFormat !== 'markdown') {
+    throw new ArkmePluginError('text-format-invalid', '正文格式无效', false, 400)
+  }
+  return params.textFormat
+}
+
 function richSendParam(params: Record<string, unknown>): ArkmeRichSendInput {
-  if (params.textFormat !== undefined && params.textFormat !== 'plain' && params.textFormat !== 'markdown') throw new ArkmePluginError('text-format-invalid', '正文格式无效', false, 400)
+  const textFormat = optionalTextFormatParam(params)
   const rawAssets = Array.isArray(params.assets) ? params.assets : []
   const thinkingDurationMillis = Math.max(0, Math.trunc(numberParam(params, 'thinkingDurationMillis', 0)))
   const recordDurationMillis = Math.max(0, Math.trunc(numberParam(params, 'recordDurationMillis', 0)))
@@ -2948,10 +2956,12 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         ...(requestSignal === undefined ? {} : { signal: requestSignal }),
       })
     }
-    case 'records.create': return await service.createText(
-      stringParam(params, 'recordUid'),
-      stringParam(params, 'textContent'),
-    )
+    case 'records.create': {
+      const textFormat = optionalTextFormatParam(params)
+      return textFormat === undefined
+        ? await service.createText(stringParam(params, 'recordUid'), stringParam(params, 'textContent'))
+        : await service.createText(stringParam(params, 'recordUid'), stringParam(params, 'textContent'), { textFormat })
+    }
     case 'records.outbox': return await service.pendingWrites()
     case 'records.retry': return await service.retryPending(stringParam(params, 'recordUid'))
     case 'user.profile': return await service.cachedProfile()
@@ -3815,6 +3825,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       const botMentions = botMentionsParam(params)
       const captureContext = captureContextParam(params)
       const expectedUserId = fileExpectedUserIdParam(params)
+      const textFormat = optionalTextFormatParam(params)
       return await service.sendSourceText(
         stringParam(params, 'sourceRef'),
         stringParam(params, 'textContent'),
@@ -3832,6 +3843,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     ...(humanMentions.length === 0 ? {} : { humanMentions }),
           ...(botMentions.length === 0 ? {} : { botMentions }),
           ...(expectedUserId === undefined ? {} : { expectedUserId }),
+          ...(textFormat === undefined ? {} : { textFormat }),
         },
       )
     }

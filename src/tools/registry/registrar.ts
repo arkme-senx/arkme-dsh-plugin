@@ -52,6 +52,7 @@ const CORE_CONFIRMATION_TOOLS = new Set([
   'arkme_disable_automatic_ai',
   'arkme_account_model_preference', 'arkme_account_model_disable',
   'arkme_file_prepare',
+  'arkme_file_stage',
   'arkme_files_send',
   'arkme_file_task',
   'arkme_recording_import',
@@ -366,7 +367,7 @@ function withCoreConversationalConfirmation(
       if (exec.agent === undefined) throw new Error('该 Arkme 操作必须在一个真实 DSH Agent 会话中执行')
       const hooks = arkmeConfirmationContextHooks(definition)
       const request = hooks?.confirmationRequest?.(args)
-      const result = await conversation.prepareOrExecute({
+      const result = await conversation.prepareOrExecute<unknown, unknown>({
         agent: exec.agent as Agent,
         callId: exec.callId, rootCallId: exec.rootCallId,
         operationKey: definition.name,
@@ -377,6 +378,9 @@ function withCoreConversationalConfirmation(
           typeof args === 'object' && args !== null ? args as Record<string, unknown> : {},
         ) : prepared => hooks.question!(args, prepared),
         ...(hooks === undefined ? {} : { prepare: async () => await hooks.prepare(args, exec) }),
+        ...(hooks?.verifyPresentedPrompt === undefined ? {} : { verifyPresentedPrompt: (assistantTexts, preparedContext) => hooks.verifyPresentedPrompt!(assistantTexts, preparedContext) }),
+        ...(hooks?.verifyUserReply === undefined ? {} : { verifyUserReply: (messages, preparedContext) => hooks.verifyUserReply!(messages, preparedContext) }),
+        ...(hooks?.onDiscard === undefined ? {} : { onDiscard: preparedContext => hooks.onDiscard!(preparedContext) }),
         execute: async preparedContext => hooks === undefined
           ? await definition.execute(args, exec)
           : await hooks.execute(args, exec, preparedContext),
@@ -406,11 +410,27 @@ export function registerArkmeTools(
     })
   }
   const coreConversation = new ArkmeConversationalConfirmation()
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => () => { coreConversation.dispose() })
+  }
+  if (typeof ctx.on === 'function') {
+    ctx.on('session/event', (session, event) => {
+      coreConversation.observeSessionEvent(session, event)
+    }, { global: true })
+    ctx.on('agent/disposed', ({ agent }) => {
+      coreConversation.discardAgent(String(agent.id))
+    }, { global: true })
+    ctx.on('session/disposed', session => {
+      coreConversation.discardAgent(String(session.id))
+    }, { global: true })
+  }
   registerGroupGovernanceConfirmation(ctx, coreConversation, presentation)
   for (const definition of createArkmeCoreToolDefinitions(ports, profile)) {
     ctx.tools.register(withCoreConversationalConfirmation(definition, coreConversation))
   }
-  for (const definition of createArkmeContextToolDefinitions(ctx, ports, profile, 'host')) ctx.tools.register(definition)
+  for (const definition of createArkmeContextToolDefinitions(ctx, ports, profile, 'host')) {
+    ctx.tools.register(withCoreConversationalConfirmation(definition, coreConversation))
+  }
   if (arkmeToolCatalog.modulesFor(profile, 'attachments').length === 0) return
   ctx.inject(['attachments'], imageCtx => {
     for (const definition of createArkmeContextToolDefinitions(imageCtx, ports, profile, 'attachments')) {

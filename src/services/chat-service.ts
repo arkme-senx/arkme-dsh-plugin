@@ -1,5 +1,5 @@
-// PARITY_SPEC: docs/feature-parity/background-sound-progressive-status.md@v1 | docs/feature-parity/member-join-display-name.md@v1
-import { currentProfileRecordSnapshot, normalizeHistoricalAvatarSnapshotRef } from '../record-sender-snapshot.js'
+// PARITY_SPEC: docs/feature-parity/background-sound-progressive-status.md@v1 | docs/feature-parity/member-join-display-name.md@v1 | docs/feature-parity/historical-sender-avatar.md@v2
+import { currentProfileRecordSnapshot, firstHistoricalAvatarSnapshotRef } from '../record-sender-snapshot.js'
 import { ChatReadRecovery } from '../chat-read-recovery.js'
 import {
   buildStickerMetaWire,
@@ -53,7 +53,7 @@ import {
   parseArkmeCounterpartPresence,
 } from '../presence.js'
 import { arkmeBotDirectoryKey } from '../bot-directory-key.js'
-import { arkmeRecordTextFormat, arkmeMarkdownHashTagRanges, arkmeMarkdownPlainText, arkmeMarkdownTextRanges } from '../markdown.js'
+import { arkmeEscapeMarkdownText, arkmeRecordTextFormat, arkmeMarkdownHashTagRanges, arkmeMarkdownPlainText, arkmeMarkdownTextRanges } from '../markdown.js'
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
 import { arkmeEmojiTokenSafePrefix } from '../arkme-emoji-text.js'
 import { MemberEventService } from './member-event-service.js'
@@ -4284,10 +4284,10 @@ nextPublic = next
       const humanSender = senderUserId > 0 && !timelineSenderIsBot(relation)
       const senderMemberRef = humanSender
         ? await this.sealChatMemberRef(session.userId, chatSessionUid, senderUserId) : undefined
-      const rawExtensionAvatarSnapshot = normalizeHistoricalAvatarSnapshotRef(
-        extension.senderAvatarUrl
-        || stringValue(objectValue(payload.sender_snapshot).avatar)
-        || stringValue(payload.avatar),
+      const rawExtensionAvatarSnapshot = firstHistoricalAvatarSnapshotRef(
+        extension.senderAvatarUrl,
+        objectValue(payload.sender_snapshot).avatar,
+        payload.avatar,
       )
       const extensionAvatarRef = humanSender
         ? (
@@ -5231,7 +5231,7 @@ nextPublic = next
       original_topic_id: 0,
       created_at: sendAtMillis,
       nick_name: profile.nickname || profile.displayName,
-      avatar: profile.avatarRef,
+      avatar: currentProfileRecordSnapshot(profile)?.avatar ?? '',
       template_kind: assets.length === 0 ? 1 : 2,
       parent_record_uid: reference.recordUid,
  ...(options.thoughtReplyRef ? { thought_reply_ref: options.thoughtReplyRef } : {}),
@@ -5378,7 +5378,7 @@ nextPublic = next
           original_topic_id: 0,
           created_at: sendAtMillis,
           nick_name: profile.nickname || profile.displayName,
-          avatar: profile.avatarRef,
+          avatar: currentProfileRecordSnapshot(profile)?.avatar ?? '',
           template_kind: 1,
           parent_record_uid: parentRecordUid,
         },
@@ -5606,26 +5606,40 @@ nextPublic = next
         expectedUserId?: number
         signal?: AbortSignal
         representation?: TeamRepresentationSelection; speakAsPersonal?: boolean; sendAtMillis?: number; agentAuthored?: boolean
+        textFormat?: 'plain' | 'markdown'
       } = {},
     ): Promise<ArkmeSourceSendResult> {
     requireFrozenTeamSendTime(options)
+      if (options.textFormat !== undefined && options.textFormat !== 'plain' && options.textFormat !== 'markdown') {
+        throw new ArkmePluginError('text-format-invalid', '正文格式无效', false, 400)
+      }
+      if (options.textFormat === 'markdown' && this.runtime.config.markdownQuickNotesEnabled !== true) {
+        throw new ArkmePluginError('markdown-send-disabled', 'Markdown 发送尚未开放，请稍后重试', false, 403)
+      }
       const session = await this.runtime.requireSession()
       if (options.expectedUserId !== undefined && options.expectedUserId !== session.userId) {
         throw new ArkmePluginError('file-account-changed', '账号已切换，本次发送已取消', false, 409)
       }
       const source = await this.source.openSourceRef(sourceRef, session.userId)
       if(options.representation!==undefined&&source.kind!=='group_chat')throw new ArkmePluginError('team-identity-target-invalid','团队身份仅用于普通群',false,409)
-      if(options.excerpt)return this.sendSourceExcerpt(sourceRef,textContent,options.excerpt,{recordUid:options.recordUid??randomUUID(),expectedUserId:session.userId,...(options.relationUid?{relationUid:options.relationUid}:{}),...(options.signal?{signal:options.signal}:{})})
-      const text = textContent.trim()
-      if (text === '' || text.length > this.runtime.config.maxTextLength) {
+      if(options.excerpt){
+        if (options.textFormat === 'markdown') throw new ArkmePluginError('self-note-invalid', '摘录暂不支持 Markdown 格式', false, 400)
+        return this.sendSourceExcerpt(sourceRef,textContent,options.excerpt,{recordUid:options.recordUid??randomUUID(),expectedUserId:session.userId,...(options.relationUid?{relationUid:options.relationUid}:{}),...(options.signal?{signal:options.signal}:{})})
+      }
+      const textFormat = options.textFormat === 'markdown' ? 'markdown' as const : undefined
+      const text = textFormat === 'markdown' ? textContent : textContent.trim()
+      if (text.trim() === '' || text.length > this.runtime.config.maxTextLength) {
         throw new ArkmePluginError('source-text-invalid', '发送内容为空或超过长度限制', false)
       }
       const recordUid = options.recordUid?.trim() || randomUUID()
-      const hashTagContentPayload = arkmeHashTagContentPayload(text)
+      const hashTagContentPayload = textFormat === 'markdown'
+        ? arkmeRichContentPayload({ textFormat: 'markdown' }, text)
+        : arkmeHashTagContentPayload(text)
       if (source.kind === 'send_to_self' || source.kind === 'default_category') {
         const sendAtMillis = Date.now()
         const result = await this.record.createTextForConversation(recordUid, text, {
           expectedUserId: session.userId,
+          ...(textFormat === undefined ? {} : { textFormat }),
           ...(options.excerpt?{excerpt:options.excerpt}:{}),
           ...(options.recordDurationMillis === undefined ? {} : { recordDurationMillis: options.recordDurationMillis }),
           ...(options.captureContext === undefined ? {} : { captureContext: options.captureContext }),
@@ -5647,6 +5661,7 @@ nextPublic = next
           recordUid: result.recordUid,
           title: '',
           textContent: text,
+          ...(textFormat === undefined ? {} : { textFormat }),
           sendAtMillis: confirmedSendAt,
           templateKind: 1,
           displayKind: 0,
@@ -5677,7 +5692,7 @@ nextPublic = next
           canReconcileCreateRejection: false,
           title: '',
           textContent: text,
-          textFormat: 'plain',
+          textFormat: textFormat ?? 'plain',
           templateKind: 1,
           displayKind: 0,
           ...(options.signal === undefined ? {} : { signal: options.signal }),
@@ -5697,19 +5712,21 @@ nextPublic = next
             {
               ...options,
               agentAuthored,
+              ...(textFormat === undefined ? {} : { textFormat }),
               ...(options.recordDurationMillis === undefined ? {} : { recordDurationMillis: options.recordDurationMillis }),
               ...(options.captureContext === undefined ? {} : { captureContext: options.captureContext }),
             },
           )
         } else if ((options.humanMentions?.length ?? 0) > 0 || (options.botMentions?.length ?? 0) > 0 || (options.teamMentions?.length ?? 0)>0) {
           const contentPayload = await this.mentionContentPayload(
-            source, textContent, text, options.humanMentions ?? [], options.botMentions ?? [], session, options.signal,undefined,options.teamMentions,
+            source, textContent, text, options.humanMentions ?? [], options.botMentions ?? [], session, options.signal, textFormat ?? 'plain', options.teamMentions,
           )
           sent = await this.sendChatSourceTextRaw(
             sourceRef, source.ownerRef, text, recordUid, relationUid, session, undefined, contentPayload,
             options.signal, {
               ...options,
               agentAuthored,
+              ...(textFormat === undefined ? {} : { textFormat }),
               ...(options.recordDurationMillis === undefined ? {} : { recordDurationMillis: options.recordDurationMillis }),
               ...(options.captureContext === undefined ? {} : { captureContext: options.captureContext }),
             },
@@ -5725,6 +5742,7 @@ nextPublic = next
             {
               ...options,
               agentAuthored,
+              ...(textFormat === undefined ? {} : { textFormat }),
               ...(options.recordDurationMillis === undefined ? {} : { recordDurationMillis: options.recordDurationMillis }),
               ...(options.captureContext === undefined ? {} : { captureContext: options.captureContext }),
               ...(hashTagContentPayload === undefined ? {} : { contentPayload: hashTagContentPayload }),
@@ -5738,12 +5756,13 @@ nextPublic = next
         throw new ArkmePluginError('mention-group-required', 'bot_refs 只能发送到群聊', false)
       } else if ((options.botMentions?.length ?? 0) > 0 || (options.teamMentions?.length ?? 0)>0) {
         const contentPayload = await this.mentionContentPayload(
-          source, textContent, text, [], options.botMentions ?? [], session, options.signal,
+          source, textContent, text, [], options.botMentions ?? [], session, options.signal, textFormat ?? 'plain',
         )
         sent = await this.sendChatSourceTextRaw(
           sourceRef, source.ownerRef, text, recordUid, relationUid, session, undefined, contentPayload, options.signal,
           {
             agentAuthored,
+            ...(textFormat === undefined ? {} : { textFormat }),
             ...(options.recordDurationMillis === undefined ? {} : { recordDurationMillis: options.recordDurationMillis }),
             ...(options.captureContext === undefined ? {} : { captureContext: options.captureContext }),
           },
@@ -5753,6 +5772,7 @@ nextPublic = next
           sourceRef, source.ownerRef, text, recordUid, relationUid, session, undefined, hashTagContentPayload, options.signal,
           {
             agentAuthored,
+            ...(textFormat === undefined ? {} : { textFormat }),
             ...(options.recordDurationMillis === undefined ? {} : { recordDurationMillis: options.recordDurationMillis }),
             ...(options.captureContext === undefined ? {} : { captureContext: options.captureContext }),
           },
@@ -5773,13 +5793,15 @@ nextPublic = next
     teamInputs:readonly ArkmeTeamMentionInput[]=[],
   ): Promise<Record<string, unknown>> {
     const mentions = await this.resolveMentions(source, rawText, normalizedText, humanInputs, botInputs, session, signal, textFormat,teamInputs)
+    const hashTags = textFormat === 'markdown'
+      ? arkmeMarkdownHashTagRanges(normalizedText).map(tag => ({ tag: tag.tag, start_index: tag.startIndex, length: tag.length }))
+      : arkmeHashTagPayload(normalizedText)
     return {
       payload_kind: 1,
       schema_version: 1,
       text_state: 1,
-      ...(arkmeHashTagPayload(normalizedText).length === 0
-        ? {}
-        : { hash_tags: arkmeHashTagPayload(normalizedText) }),
+      ...(textFormat === 'markdown' ? { text_format: 'markdown' } : {}),
+      ...(hashTags.length === 0 ? {} : { hash_tags: hashTags }),
       mention_metadata: encodeMentionMetadata(normalizedText, mentions),
     }
   }
@@ -6000,7 +6022,7 @@ nextPublic = next
       relationUid: string,
       session: ArkmeSessionCredentials,
       signal?: AbortSignal,
-      options: { representation?: TeamRepresentationSelection; speakAsPersonal?: boolean; sendAtMillis?: number; agentAuthored?: boolean; recordDurationMillis?: number; captureContext?: ArkmeRecordCaptureContext } = {},
+      options: { representation?: TeamRepresentationSelection; speakAsPersonal?: boolean; sendAtMillis?: number; agentAuthored?: boolean; recordDurationMillis?: number; captureContext?: ArkmeRecordCaptureContext; textFormat?: 'plain' | 'markdown' } = {},
     ): Promise<ArkmeSourceSendResult> {
       const normalizedRefs = botRefs.map(ref => {
         const normalized = ref.trim()
@@ -6021,48 +6043,59 @@ nextPublic = next
         throw new ArkmePluginError('bot-mention-ref-invalid', 'Bot mention 引用重复', false)
       }
       const mentions: Array<{ bot_uid: string; display_name_snapshot: string; start_index: number; length: number }> = []
+      const isMarkdown = options.textFormat === 'markdown'
+      const formatBotMention = (name: string) => isMarkdown ? arkmeEscapeMarkdownText(`@${name}`) : `@${name}`
       let visibleText = ''
-      if (requestedById.size > 0) {
-        const groupBots = await this.bot.listMentionableGroupBots(source, session, signal)
-        for (const { botId, name } of groupBots) {
-          if (!requestedById.has(botId)) continue
-          const display = `@${name}`
+      const appendBotMention = (botUid: string, name: string) => {
+        const display = formatBotMention(name)
+        if (isMarkdown) {
+          if (visibleText !== '') visibleText += ' '
           const startIndex = visibleText.length
-          visibleText += `${display} `
+          visibleText += display
           mentions.push({
-            bot_uid: botId,
+            bot_uid: botUid,
             display_name_snapshot: name,
             start_index: startIndex,
             length: display.length,
           })
-          requestedById.delete(botId)
+          return
         }
-      }
-      if (requestedReservedAsen) {
-        const display = `@${RESERVED_ASEN_DISPLAY_NAME}`
         const startIndex = visibleText.length
         visibleText += `${display} `
         mentions.push({
-          bot_uid: RESERVED_ASEN_BOT_UID,
-          display_name_snapshot: RESERVED_ASEN_DISPLAY_NAME,
+          bot_uid: botUid,
+          display_name_snapshot: name,
           start_index: startIndex,
           length: display.length,
         })
       }
       if (requestedById.size > 0) {
+        const groupBots = await this.bot.listMentionableGroupBots(source, session, signal)
+        for (const { botId, name } of groupBots) {
+          if (!requestedById.has(botId)) continue
+          appendBotMention(botId, name)
+          requestedById.delete(botId)
+        }
+      }
+      if (requestedReservedAsen) {
+        appendBotMention(RESERVED_ASEN_BOT_UID, RESERVED_ASEN_DISPLAY_NAME)
+      }
+      if (requestedById.size > 0) {
         throw new ArkmePluginError('bot-mention-not-installed', '所选 Bot 未安装到该群聊', false, 409)
       }
-      visibleText += text
+      visibleText += isMarkdown && visibleText !== '' ? `\n\n${text}` : text
       if (visibleText.length > this.runtime.config.maxTextLength) {
         throw new ArkmePluginError('source-text-invalid', '发送内容超过长度限制', false)
       }
+      const hashTags = options.textFormat === 'markdown'
+        ? arkmeMarkdownHashTagRanges(visibleText).map(tag => ({ tag: tag.tag, start_index: tag.startIndex, length: tag.length }))
+        : arkmeHashTagPayload(visibleText)
       const contentPayload = {
         payload_kind: 1,
         schema_version: 1,
         text_state: 1,
-        ...(arkmeHashTagPayload(visibleText).length === 0
-          ? {}
-          : { hash_tags: arkmeHashTagPayload(visibleText) }),
+        ...(options.textFormat === 'markdown' ? { text_format: 'markdown' } : {}),
+        ...(hashTags.length === 0 ? {} : { hash_tags: hashTags }),
         mention_metadata: {
           ...encodeMentionMetadata(visibleText, { humans: [], bots: mentions }),
           bot_mentions: mentions,
@@ -6083,7 +6116,7 @@ nextPublic = next
       initialAiPolish?: Record<string, unknown>,
       contentPayload?: Record<string, unknown>,
       signal?: AbortSignal,
-      options: { representation?: TeamRepresentationSelection; speakAsPersonal?: boolean; sendAtMillis?: number; agentAuthored?: boolean; recordDurationMillis?: number; captureContext?: ArkmeRecordCaptureContext } = {},
+      options: { representation?: TeamRepresentationSelection; speakAsPersonal?: boolean; sendAtMillis?: number; agentAuthored?: boolean; recordDurationMillis?: number; captureContext?: ArkmeRecordCaptureContext; textFormat?: 'plain' | 'markdown' } = {},
     ): Promise<ArkmeSourceSendResult> {
       const source=await this.source.openSourceRef(sourceRef,session.userId)
       if(source.ownerRef!==chatSessionUid)throw new ArkmePluginError('source-ref-invalid','发送来源与目的群不一致',false,409)
@@ -6121,11 +6154,17 @@ nextPublic = next
         relationUid: stringValue(result.rel_uid ?? result.relUid).trim() || relationUid,
         title: '',
         textContent: text,
+        ...(options.textFormat === undefined ? {} : { textFormat: options.textFormat }),
         sendAtMillis,
         templateKind: 1,
         displayKind: 0,
       })
     }
+
+  private async stableChatSenderAvatarHint(session: ArkmeSessionCredentials): Promise<string | undefined> {
+    if (typeof this.profile.cachedStableAvatarRef !== 'function') return undefined
+    return await this.profile.cachedStableAvatarRef(session.userId).catch(() => undefined)
+  }
 
   private async postChatTextRecord(
     chatSessionUid: string,
@@ -6145,6 +6184,7 @@ nextPublic = next
     } = {},
   ): Promise<Record<string, unknown>> {
     const source=options.source??{}
+    const senderAvatarUrl = await this.stableChatSenderAvatarHint(session)
     return await this.sourceMessageCreation<Record<string, unknown>>(source,
       '/api/v1/chats/records/send',
       {
@@ -6153,6 +6193,7 @@ nextPublic = next
         record_uid: recordUid,
         rel_uid: relationUid,
         template_kind: 1,
+        ...(senderAvatarUrl === undefined ? {} : { sender_avatar_url: senderAvatarUrl }),
         text_content: text,
         ...(Math.max(0, Math.trunc(options.recordDurationMillis ?? 0)) === 0 ? {} : { record_duration_millis: Math.max(0, Math.trunc(options.recordDurationMillis ?? 0)) }),
         ...(options.captureContext === undefined ? {} : { capture_context: arkmeRecordCaptureContextPayload(options.captureContext) }),
@@ -6299,9 +6340,10 @@ nextPublic = next
         })
       }
       const commonBody = buildCommonBody(sendAtMillis)
+      const chatSenderAvatarUrl = await this.stableChatSenderAvatarHint(session)
       const result = await this.sourceMessageCreation<Record<string, unknown>>(source,
         '/api/v1/chats/records/send',
-        { chat_session_uid: source.ownerRef, rel_uid: relationUid, ...commonBody, ...(input.representation===undefined?{}:{representation:await new GroupRepresentationCodec(this.runtime).selection(input.representation,session.userId)}) },
+        { chat_session_uid: source.ownerRef, rel_uid: relationUid, ...commonBody, ...(chatSenderAvatarUrl === undefined ? {} : { sender_avatar_url: chatSenderAvatarUrl }), ...(input.representation===undefined?{}:{representation:await new GroupRepresentationCodec(this.runtime).selection(input.representation,session.userId)}) },
         session,
         options.signal,
         { trackWriteOutcome: true, ...(input.speakAsPersonal === true ? { speakAsPersonal: true } : {}) },
@@ -6486,12 +6528,14 @@ nextPublic = next
         throw new ArkmePluginError('favorite-sticker-invalid', error instanceof Error ? error.message : '表情包溯源元数据无效', false, 400)
       }
     }
+    const favoriteSenderAvatarUrl = await this.stableChatSenderAvatarHint(session)
     const result = await this.sourceMessageCreation<Record<string, unknown>>(source,
       '/api/v1/chats/records/send', {
         chat_session_uid: source.ownerRef,
         record_uid: recordUid,
         rel_uid: relationUid,
         template_kind: 2,
+        ...(favoriteSenderAvatarUrl === undefined ? {} : { sender_avatar_url: favoriteSenderAvatarUrl }),
         text_content: '',
         content_payload: {
           payload_kind: 2,
@@ -6556,12 +6600,14 @@ nextPublic = next
     const relationUid = input.relationUid?.trim() || randomUUID()
     const mimeType = input.mimeType?.trim().toLowerCase() || 'image/webp'
     const fileName = input.fileName?.trim() || (stickerMetaWire?.sticker_id ? `${stickerMetaWire.sticker_id}.webp` : 'sticker.webp')
+    const packSenderAvatarUrl = await this.stableChatSenderAvatarHint(session)
     const result = await this.sourceMessageCreation<Record<string, unknown>>(source,
       '/api/v1/chats/records/send', {
         chat_session_uid: source.ownerRef,
         record_uid: recordUid,
         rel_uid: relationUid,
         template_kind: 2,
+        ...(packSenderAvatarUrl === undefined ? {} : { sender_avatar_url: packSenderAvatarUrl }),
         text_content: '',
         content_payload: {
           payload_kind: 2,
@@ -7095,6 +7141,32 @@ nextPublic = next
     return targets.length === 0 ? undefined : targets
   }
 
+  private async resolveTimelineHumanAvatarSnapshot(
+    session: ArkmeSessionCredentials,
+    senderUserId: number,
+    relation: Record<string, unknown>,
+    payload: Record<string, unknown>,
+    sendAtMillis: number,
+    historicalAvatarsToPrefetch: Array<{ ownerUserId: number; avatarRef: string }>,
+  ): Promise<{ avatarRef: string; avatarSnapshot: true } | undefined> {
+    const rawSnapshotAvatar = firstHistoricalAvatarSnapshotRef(
+      relation.sender_avatar_url,
+      objectValue(relation.extra).sender_avatar_url,
+      objectValue(payload.sender_snapshot).avatar,
+      payload.avatar,
+    )
+    if (rawSnapshotAvatar === '') return undefined
+    if (senderUserId === session.userId) {
+      this.profile.observeSelfMessageAvatarSnapshot?.(session, rawSnapshotAvatar, sendAtMillis)
+    }
+    const sealedHistorical = typeof this.profile.sealHistoricalAvatarRef === 'function'
+      ? await this.profile.sealHistoricalAvatarRef(session.userId, senderUserId, rawSnapshotAvatar).catch(() => undefined)
+      : undefined
+    if (sealedHistorical === undefined) return undefined
+    historicalAvatarsToPrefetch.push({ ownerUserId: senderUserId, avatarRef: rawSnapshotAvatar })
+    return { avatarRef: sealedHistorical, avatarSnapshot: true }
+  }
+
   async chatTimelineItems(
       data: Record<string, unknown>,
       session: ArkmeSessionCredentials,
@@ -7102,8 +7174,10 @@ nextPublic = next
       projectedSourceKind?: 'private_chat' | 'group_chat',
       bundle?: Record<string, unknown>,
       signal?: AbortSignal,
+      options: { prefetchHistoricalAvatars?: boolean } = {},
     ): Promise<ArkmeTimelineItem[]> {
       const items: ArkmeTimelineItem[] = []
+      const historicalAvatarsToPrefetch: Array<{ ownerUserId: number; avatarRef: string }> = []
       const botProfiles = await this.timelineBotDisplayProfiles(listValue(data.items), session, chatSessionUid, projectedSourceKind, signal, bundle)
       const signingKey = await this.runtime.stateStore.uniqueCode()
       const sourceKind = projectedSourceKind
@@ -7149,6 +7223,14 @@ nextPublic = next
         const mentions = await this.timelineMentionTargets(record, payload, session.userId, chatSessionUid)
         const mentionsViewer = !isMe
           && arkmeMentionMetadataMentionsViewer(record, payload, session.userId)
+        const humanAvatar = !isBot && senderUserId > 0
+          ? (
+            await this.resolveTimelineHumanAvatarSnapshot(
+              session, senderUserId, relation, payload, sendAtMillis, historicalAvatarsToPrefetch,
+            )
+            ?? { avatarRef: await this.profile.sealProfileImageRef(session.userId, senderUserId) }
+          )
+          : undefined
         items.push({
           ...(numberValue(record.status) === 1 ? recordDeletionCapability({ userId: session.userId, sourceKind: sourceKind ?? '', sourceOwnerRef: chatSessionUid,
             recordUid: uid, recordVersion: numberValue(payload.version), recordOwnerUserId: numberValue(payload.owner_user_id),
@@ -7196,7 +7278,7 @@ nextPublic = next
             senderBotDirectoryKey: arkmeBotDirectoryKey(session.userId, timelineSenderBotUid(relation), signingKey),
           } : {}),
           ...(isBot ? this.timelineBotAvatar(relation, botProfiles, session.userId)
-            : senderUserId > 0 ? { avatarRef: await this.profile.sealProfileImageRef(session.userId, senderUserId) } : {}),
+            : humanAvatar ?? {}),
           isMe,
           ...(isBot && senderUserId === session.userId ? { isIncomingForRead: false } : {}),
           ...(callRecord === undefined ? {} : { callRecord }),
@@ -7222,6 +7304,9 @@ nextPublic = next
           ...(this.media.recordMediaUnavailable(item, contentBlocks) ? { mediaUnavailable: true } : {}),
           ...(this.media.recordMediaUnavailable(item, contentBlocks, true) ? { attachmentSnapshotUnavailable: true } : {}),
         })
+      }
+      if (historicalAvatarsToPrefetch.length > 0 && options.prefetchHistoricalAvatars !== false) {
+        this.profile.prefetchHistoricalAvatars?.(historicalAvatarsToPrefetch, session)
       }
       this.hydrateTimelineExtensionParents(items)
       return items
@@ -8433,28 +8518,19 @@ nextPublic = next
         ...(extensionProjection === undefined ? {} : extensionProjection),
       }) - 1
       if (!isBot && senderUserId > 0) {
-        const rawSnapshotAvatar = normalizeHistoricalAvatarSnapshotRef(
-          stringValue(relation.sender_avatar_url)
-          || stringValue(objectValue(relation.extra).sender_avatar_url)
-          || stringValue(objectValue(payload.sender_snapshot).avatar)
-          || stringValue(payload.avatar),
+        const snapshotAvatar = await this.resolveTimelineHumanAvatarSnapshot(
+          session, senderUserId, relation, payload, sendAtMillis, historicalAvatarsToPrefetch,
         )
-        if (rawSnapshotAvatar !== '') {
-          const sealedHistorical = await this.profile.sealHistoricalAvatarRef(session.userId, senderUserId, rawSnapshotAvatar).catch(() => undefined)
-          if (sealedHistorical !== undefined) {
-            items[itemIndex]!.avatarRef = sealedHistorical
-            items[itemIndex]!.avatarSnapshot = true
-            historicalAvatarsToPrefetch.push({ ownerUserId: senderUserId, avatarRef: rawSnapshotAvatar })
-          } else {
-            senderUserIdByIndex.set(itemIndex, senderUserId)
-          }
+        if (snapshotAvatar !== undefined) {
+          items[itemIndex]!.avatarRef = snapshotAvatar.avatarRef
+          items[itemIndex]!.avatarSnapshot = true
         } else {
           senderUserIdByIndex.set(itemIndex, senderUserId)
         }
       }
     }
     if (historicalAvatarsToPrefetch.length > 0 && !options.basicPresentation) {
-      this.profile.prefetchHistoricalAvatars(historicalAvatarsToPrefetch, session)
+      this.profile.prefetchHistoricalAvatars?.(historicalAvatarsToPrefetch, session)
     }
     if (options.deferHumanAvatars) {
       const refs = new Map<number, string>()
@@ -8471,8 +8547,9 @@ nextPublic = next
     } else if (!options.basicPresentation) try {
       const profiles = await this.profile.publicProfilesByUserIds([...new Set(senderUserIdByIndex.values())], session, signal)
       for (const [index, senderUserId] of senderUserIdByIndex) {
-        if (!profiles.has(senderUserId) || items[index] === undefined) continue
-        items[index].avatarRef = await this.profile.sealProfileImageRef(session.userId, senderUserId)
+        const publicProfile = profiles.get(senderUserId)
+        if (publicProfile === undefined || items[index] === undefined) continue
+        items[index].avatarRef = await this.profile.sealProfileImageRef(session.userId, senderUserId, publicProfile.avatarUrl)
       }
     } catch {
       // Avatar decoration is optional; member references and record content remain usable.

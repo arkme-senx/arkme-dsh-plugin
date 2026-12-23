@@ -1866,6 +1866,8 @@ recordingAnalysisV1?: true
     /** Group owners can withdraw peer messages, remove members, and manage future join restrictions. */
     groupOwnerGovernance?: true
     markdownQuickNotes?: true
+    /** Plain-text record creation and source text sends honor textFormat='markdown'. */
+    markdownTextSendV1?: true
     markdownLongArticles?: true
     richContentRead: boolean
     richContentSend: boolean
@@ -4832,6 +4834,11 @@ export type ArkmeChatClientEvent = {
   revision: number
   change?: import('./team-app-contract.js').TeamMessageChangeHint
   receiptOnly?: boolean
+} | {
+  type: 'self-profile-updated'
+  revision: number
+  accountScope: string
+  snapshot: ArkmeUserProfileSnapshot
 } | {
   type: 'directory-update'
   revision: number

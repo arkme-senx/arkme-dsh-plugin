@@ -90,6 +90,31 @@ export class UnifiedTimelineCache {
           SELECT scope,account,source_key FROM message_sync_sessions WHERE accessible=0;
           PRAGMA user_version=2;`)
       }
+      if (version < 3) {
+        // Older releases and pre-fix realtime/background sync wrote versionless dynamic profile tokens
+        // (arkme-profile-image-*) onto human messages instead of immutable historical avatar snapshots.
+        // Evict only affected cached windows and mark only affected synced bodies for clean re-projection.
+        const staleCondition = (alias: string) =>
+          `${alias}source='messages' AND json_extract(${alias}payload,'$.item.avatarRef') LIKE 'arkme-profile-image-%' AND COALESCE(json_extract(${alias}payload,'$.item.avatarSnapshot'), 0) != 1`
+        const stalePages = this.prepare(`SELECT DISTINCT e.scope, e.request
+          FROM entries e
+          JOIN contents c ON c.scope=e.scope AND c.event_id=e.event_id
+          WHERE ${staleCondition('c.')}`).all() as Array<{ scope: string; request: string }>
+        for (const row of stalePages) this.remove(String(row.scope), String(row.request))
+        this.db.exec(`UPDATE message_sync_work
+          SET stored_revision=-1, stored_version=-1, state='pending', pending=1, done=0, retry_at=0
+          WHERE state='available'
+            AND scope IN (SELECT scope FROM message_sync_sessions WHERE accessible=1)
+            AND EXISTS (
+              SELECT 1 FROM contents c
+              WHERE c.scope=message_sync_work.scope AND c.event_id=message_sync_work.event_id AND ${staleCondition('c.')}
+            );
+          DELETE FROM contents WHERE ${staleCondition('')};
+          DELETE FROM contents WHERE refs=0 AND NOT EXISTS (
+            SELECT 1 FROM message_sync_work w WHERE w.scope=contents.scope AND w.event_id=contents.event_id
+          );
+          PRAGMA user_version=3;`)
+      }
       this.trimPhysicalPages(); this.db.exec('COMMIT')
     }
     catch (error) { this.db.exec('ROLLBACK'); this.db.close(); throw error }

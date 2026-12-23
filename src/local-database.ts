@@ -43,6 +43,11 @@ import type {
 import type { ArkmeExtensionReviewOperation } from './extensions/types.js'
 import type { RecordingImportJob } from './recording-import-contract.js'
 import { securePrivateDirectorySync, securePrivateFileSync } from './private-filesystem.js'
+import { ArkmePluginError } from './services/service-error.js'
+
+const RECORD_CACHE_SELECT_COLUMNS = `record_uid, send_at_millis, title, text_content, template_kind,
+             status, version, sync_state, attempts, last_error, created_at_millis, sender_avatar_ref, sender_name,
+             content_payload_json`
 
 type CacheState = 'synced' | 'pending' | 'failed'
 
@@ -82,6 +87,7 @@ interface ProfileRow {
   display_name: string
   nickname: string
   avatar_ref: string
+  avatar_asset_ref: string | null
   avatar_url: string | null
   arkme_id: string
   can_update_arkme_id: number | null
@@ -267,6 +273,7 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
         display_name TEXT NOT NULL,
         nickname TEXT NOT NULL,
         avatar_ref TEXT NOT NULL,
+        avatar_asset_ref TEXT,
         avatar_url TEXT,
         arkme_id TEXT NOT NULL,
         can_update_arkme_id INTEGER,
@@ -338,6 +345,9 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
     const profileColumns = this.database.prepare('PRAGMA table_info(user_profile_cache)').all() as unknown as Array<{ name: string }>
     if (!profileColumns.some(column => column.name === 'can_update_arkme_id')) {
       this.database.exec('ALTER TABLE user_profile_cache ADD COLUMN can_update_arkme_id INTEGER')
+    }
+    if (!profileColumns.some(column => column.name === 'avatar_asset_ref')) {
+      this.database.exec('ALTER TABLE user_profile_cache ADD COLUMN avatar_asset_ref TEXT')
     }
     this.secureDatabaseFiles()
   }
@@ -650,8 +660,7 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
   async cachedSnapshot(userId: number): Promise<ArkmeCachedSnapshot> {
     await this.ensureMigrated(userId)
     const rows = this.database.prepare(`
-      SELECT record_uid, send_at_millis, title, text_content, template_kind,
-             status, version, sync_state, attempts, last_error, created_at_millis, sender_avatar_ref, sender_name
+      SELECT ${RECORD_CACHE_SELECT_COLUMNS}
       FROM record_cache
       WHERE user_id = ?
       ORDER BY send_at_millis DESC, record_uid DESC
@@ -688,16 +697,14 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
     const beforeMillis = options.beforeMillis ?? Number.MAX_SAFE_INTEGER
     const rows = (query === ''
       ? this.database.prepare(`
-          SELECT record_uid, send_at_millis, title, text_content, template_kind,
-                 status, version, sync_state, attempts, last_error, created_at_millis, sender_avatar_ref, sender_name
+          SELECT ${RECORD_CACHE_SELECT_COLUMNS}
           FROM record_cache
           WHERE user_id = ? AND send_at_millis < ?
           ORDER BY send_at_millis DESC, record_uid DESC
           LIMIT ?
         `).all(userId, beforeMillis, limit)
       : this.database.prepare(`
-          SELECT record_uid, send_at_millis, title, text_content, template_kind,
-                 status, version, sync_state, attempts, last_error, created_at_millis, sender_avatar_ref, sender_name
+          SELECT ${RECORD_CACHE_SELECT_COLUMNS}
           FROM record_cache
           WHERE user_id = ? AND send_at_millis < ?
             AND (text_content LIKE ? ESCAPE '\\' COLLATE NOCASE OR title LIKE ? ESCAPE '\\' COLLATE NOCASE)
@@ -726,7 +733,7 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
   async cachedProfile(userId: number): Promise<ArkmeUserProfileSnapshot> {
     await this.ensureMigrated(userId)
     const row = this.database.prepare(`
-      SELECT user_id, display_name, nickname, avatar_ref, avatar_url, arkme_id,
+      SELECT user_id, display_name, nickname, avatar_ref, avatar_asset_ref, avatar_url, arkme_id,
              can_update_arkme_id, account_type, created_at, bind_apple, bind_wechat, bind_google,
              phone_masked, email_masked, updated_at_millis
       FROM user_profile_cache WHERE user_id = ?
@@ -854,14 +861,15 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
     this.transaction(() => {
       this.database.prepare(`
         INSERT INTO user_profile_cache (
-          user_id, display_name, nickname, avatar_ref, avatar_url, arkme_id,
+          user_id, display_name, nickname, avatar_ref, avatar_asset_ref, avatar_url, arkme_id,
           can_update_arkme_id, account_type, created_at, bind_apple, bind_wechat, bind_google,
           phone_masked, email_masked, updated_at_millis
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(user_id) DO UPDATE SET
           display_name = excluded.display_name,
           nickname = excluded.nickname,
           avatar_ref = excluded.avatar_ref,
+          avatar_asset_ref = excluded.avatar_asset_ref,
           avatar_url = excluded.avatar_url,
           arkme_id = excluded.arkme_id,
           can_update_arkme_id = excluded.can_update_arkme_id,
@@ -875,7 +883,7 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
           updated_at_millis = excluded.updated_at_millis
       `).run(
         userId, profile.displayName, profile.nickname, profile.avatarRef,
-        profile.avatarUrl ?? null, profile.arkmeId,
+        profile.avatarAssetRef ?? null, profile.avatarUrl ?? null, profile.arkmeId,
         profile.canUpdateArkmeId === undefined ? null : profile.canUpdateArkmeId ? 1 : 0,
         profile.accountType, profile.createdAt,
         profile.bindings.apple ? 1 : 0, profile.bindings.wechat ? 1 : 0, profile.bindings.google ? 1 : 0,
@@ -952,6 +960,7 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
       return {
         recordUid: row.record_uid,
         ...this.excerptFields(row.content_payload_json,row.text_content),
+        ...this.textFormatField(row.content_payload_json),
         textContent: row.text_content,
         createdAtMillis: row.created_at_millis,
         sendAtMillis: row.send_at_millis,
@@ -1011,7 +1020,7 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
       WHERE user_id = ? AND record_uid = ? AND sync_state IN ('pending', 'failed')
         AND send_at_millis = ? AND text_content = ? AND content_payload_json IS ?
     `).run(userId, pending.recordUid, pending.sendAtMillis, pending.textContent,
-      pending.excerpt ? JSON.stringify({excerpt: pending.excerpt}) : null)
+      this.contentPayloadJson(pending.excerpt, pending.textFormat))
     if (Number(result.changes) > 0) this.bumpRevision(userId)
     this.secureDatabaseFiles()
   }
@@ -1270,6 +1279,7 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
   private recordFromRow(row: RecordRow): ArkmeSelfRecordItem {
     return {
       ...this.excerptFields(row.content_payload_json,row.text_content),
+      ...this.textFormatField(row.content_payload_json),
       ...(row.sender_avatar_ref ? { avatarRef: row.sender_avatar_ref } : {}),
       ...(row.sender_name ? { senderName: row.sender_name } : {}),
       recordUid: row.record_uid,
@@ -1290,6 +1300,7 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
       displayName: row.display_name,
       nickname: row.nickname,
       avatarRef: row.avatar_ref,
+      ...(row.avatar_asset_ref == null || row.avatar_asset_ref === '' ? {} : { avatarAssetRef: row.avatar_asset_ref }),
       ...(row.avatar_url == null || row.avatar_url === '' ? {} : { avatarUrl: row.avatar_url }),
       arkmeId: row.arkme_id,
       ...(row.can_update_arkme_id == null ? {} : { canUpdateArkmeId: row.can_update_arkme_id === 1 }),
@@ -1303,19 +1314,49 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
     }
   }
 
+  private contentPayloadJson(excerpt: RecordExcerpt | undefined, textFormat: 'plain' | 'markdown' | undefined): string | null {
+    if (!excerpt && textFormat !== 'markdown') return null
+    return JSON.stringify({
+      ...(excerpt ? { excerpt } : {}),
+      ...(textFormat === 'markdown' ? { text_format: 'markdown' } : {}),
+    })
+  }
+
+  private textFormatField(raw: string | null | undefined): { textFormat?: 'markdown' } {
+    if (!raw) return {}
+    try {
+      const payload = JSON.parse(raw) as { text_format?: unknown }
+      return payload.text_format === 'markdown' ? { textFormat: 'markdown' } : {}
+    } catch {
+      return {}
+    }
+  }
+
   private insertPending(userId: number, pending: ArkmePendingWrite): void {
     const now = Date.now()
     const recordDurationMillis = Math.max(0, Math.trunc(pending.recordDurationMillis ?? 0))
     const captureContextJson = pending.captureContext === undefined ? null : JSON.stringify(pending.captureContext)
-    const contentPayloadJson = pending.excerpt ? JSON.stringify({excerpt:pending.excerpt}) : null
+    const contentPayloadJson = this.contentPayloadJson(pending.excerpt, pending.textFormat)
     if (pending.excerpt && !readRecordExcerpt(pending.excerpt,pending.textContent)) throw new Error('摘录待发送数据无效')
-    const existing = this.database.prepare('SELECT text_content,content_payload_json,sync_state,send_at_millis FROM record_cache WHERE user_id=? AND record_uid=?').get(userId,pending.recordUid)
-    // A receipt retry must leave a confirmed cache projection intact.
-    if (existing?.sync_state === 'synced' && pending.excerpt?.kind === 'forward') return
-    if (existing && existing.sync_state !== 'synced' && (pending.excerpt || existing.content_payload_json)) {
+    const existing = this.database.prepare('SELECT text_content,content_payload_json,sync_state,send_at_millis FROM record_cache WHERE user_id=? AND record_uid=?').get(userId, pending.recordUid) as {
+      text_content: string
+      content_payload_json: string | null
+      sync_state: CacheState
+      send_at_millis: number
+    } | undefined
+    if (existing?.sync_state === 'synced') {
+      const existingFormat = this.textFormatField(existing.content_payload_json).textFormat ?? 'plain'
+      const nextFormat = pending.textFormat ?? 'plain'
+      if (existingFormat !== nextFormat) {
+        throw new ArkmePluginError('record-intent-conflict', '发送内容已冻结，请核对原请求', false, 409)
+      }
+      // A receipt retry must leave a confirmed cache projection intact.
+      if (pending.excerpt?.kind === 'forward') return
+    }
+    if (existing && existing.sync_state !== 'synced' && (pending.excerpt || pending.textFormat === 'markdown' || existing.content_payload_json)) {
       if (existing.text_content !== pending.textContent || existing.content_payload_json !== contentPayloadJson
         || (pending.excerpt?.kind === 'forward' && existing.send_at_millis !== pending.sendAtMillis)) {
-        throw new Error('发送内容已冻结，请使用原内容重试')
+        throw new ArkmePluginError('record-intent-conflict', '发送内容已冻结，请使用原内容重试', false, 409)
       }
       return
     }
@@ -1398,7 +1439,7 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
         updated_at_millis = excluded.updated_at_millis
     `).run(
       userId, item.recordUid, item.sendAtMillis, item.title, item.textContent,
-      item.templateKind, item.status, item.version, item.sendAtMillis || now, now, item.avatarRef ?? null, item.senderName ?? null, item.excerpt ? JSON.stringify({excerpt:item.excerpt}) : null,
+      item.templateKind, item.status, item.version, item.sendAtMillis || now, now, item.avatarRef ?? null, item.senderName ?? null, this.contentPayloadJson(item.excerpt, item.textFormat),
     )
   }
 

@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/historical-sender-avatar.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { PUBLIC_PERSON_FRESH_MS, publicPersonSnapshot, type ArkmePublicProfile, type PublicPersonSnapshot } from '../public-person-cache.js'
 import { measureReaction } from '../reaction-host-diagnostics.js'
 import { createHmac, timingSafeEqual } from 'node:crypto'
@@ -50,6 +51,7 @@ interface CacheEntry<T> {
 }
 
 const PROFILE_CACHE_TTL_MS = 60_000
+const SELF_AVATAR_DRIFT_REFRESH_COOLDOWN_MS = 10_000
 const PUBLIC_PROFILE_CACHE_TTL_MS = PUBLIC_PERSON_FRESH_MS
 const PUBLIC_PROFILE_NEGATIVE_CACHE_TTL_MS = 10 * 60 * 1000
 const PUBLIC_PROFILE_CACHE_MAX_ENTRIES = 4_096
@@ -205,9 +207,16 @@ export class ProfileService {
   private readonly historicalAvatarUrlCache = new Map<string, { url: string; expiresAtMillis: number }>()
   private readonly historicalAvatarBatches = new Map<string, Promise<void>>()
   private readonly avatarRevisions = new Map<number, number>()
+  private readonly selfDriftRefreshAt = new Map<number, number>()
+  private readonly selfDriftInFlight = new Set<number>()
   private readonly mutations = new Set<number>()
 
-  constructor(private readonly runtime: ServiceRuntime) {}
+  constructor(
+    private readonly runtime: ServiceRuntime,
+    private readonly hooks: {
+      onSelfProfileUpdated?: (accountScope: string, snapshot: ArkmeUserProfileSnapshot) => void
+    } = {},
+  ) {}
 
   invalidate(userId?: number): void {
     for (const viewer of userId === undefined ? new Set([...this.activePublicReads].map(read => read.viewer)) : [userId]) this.detachPublicRequests(viewer)
@@ -215,6 +224,8 @@ export class ProfileService {
     if (userId === undefined) {
       this.profileCache.clear()
       this.profileInFlight.clear()
+      this.selfDriftRefreshAt.clear()
+      this.selfDriftInFlight.clear()
       this.publicProfileCache.clear()
       this.publicProfileAvatarCache.clear()
       this.timelineAvatarBatches.clear()
@@ -225,6 +236,8 @@ export class ProfileService {
     void this.runtime.stateStore?.clearPublicPeople?.(this.runtime.config.environment, userId).catch(() => undefined)
     this.profileCache.delete(userId)
     this.profileInFlight.delete(userId)
+    this.selfDriftRefreshAt.delete(userId)
+    this.selfDriftInFlight.delete(userId)
     const prefix = `${String(userId)}:`
     for (const key of this.publicProfileCache.keys()) if (key.startsWith(prefix)) this.publicProfileCache.delete(key)
     for (const key of this.publicProfileAvatarCache.keys()) if (key.startsWith(prefix)) this.publicProfileAvatarCache.delete(key)
@@ -514,10 +527,60 @@ export class ProfileService {
     return currentProfileRecordSnapshot(profile)
   }
 
+  /** Fast local-only lookup of a stable sender avatar hint for chat sends (zero network latency on hot path). */
+  async cachedStableAvatarRef(userId: number): Promise<string | undefined> {
+    const cachedProfile = this.profileCache.get(userId)?.value.profile
+      ?? (await this.runtime.stateStore?.cachedProfile?.(userId).catch(() => undefined))?.profile
+    const stable = currentProfileRecordSnapshot(cachedProfile)?.avatar
+    return stable && stable !== '' ? stable : undefined
+  }
+
+  /** Trigger a single-flight debounced self-profile refresh when a newly sent own message carries
+   * a fresher avatar snapshot than the local cached profile (e.g. avatar changed on iOS).
+   */
+  observeSelfMessageAvatarSnapshot(
+    session: ArkmeSessionCredentials,
+    rawSnapshotAvatar: string,
+    sendAtMillis?: number,
+  ): void {
+    const normalized = normalizeHistoricalAvatarSnapshotRef(rawSnapshotAvatar)
+    if (normalized === '' || normalized.startsWith('phone_avatar://')) return
+    if (typeof sendAtMillis !== 'number' || !Number.isFinite(sendAtMillis) || sendAtMillis <= 0) return
+    if (this.profileInFlight.has(session.userId) || this.selfDriftInFlight.has(session.userId)) return
+    const now = Date.now()
+    if (now - (this.selfDriftRefreshAt.get(session.userId) ?? 0) < SELF_AVATAR_DRIFT_REFRESH_COOLDOWN_MS) return
+    this.selfDriftInFlight.add(session.userId)
+    void (async () => {
+      try {
+        if (typeof this.runtime.accountScopedSession === 'function') {
+          const activeSession = await this.runtime.accountScopedSession().catch(() => undefined)
+          if (activeSession !== undefined && activeSession.userId !== session.userId) return
+        }
+        const cached = this.profileCache.get(session.userId)?.value
+          ?? await this.runtime.stateStore?.cachedProfile?.(session.userId).catch(() => undefined)
+        if (!cached || cached.profile?.userId !== session.userId) return
+        if (cached.cachedAtMillis <= 0 || sendAtMillis <= cached.cachedAtMillis) return
+        const cachedStable = currentProfileRecordSnapshot(cached.profile)?.avatar ?? ''
+        if (cachedStable !== '' && cachedStable === normalized) return
+        if (this.profileInFlight.has(session.userId)) return
+        const currentNow = Date.now()
+        if (currentNow - (this.selfDriftRefreshAt.get(session.userId) ?? 0) < SELF_AVATAR_DRIFT_REFRESH_COOLDOWN_MS) return
+        this.selfDriftRefreshAt.set(session.userId, currentNow)
+        this.runtime.requestCoordinator?.invalidateKey?.(this.runtime.requestScope(session.userId), 'profile:self')
+        await this.refreshProfileForSession(session)
+      } finally {
+        this.selfDriftInFlight.delete(session.userId)
+      }
+    })().catch(() => undefined)
+  }
+
   async refreshProfileForSession(session: ArkmeSessionCredentials): Promise<ArkmeUserProfileSnapshot> {
     const existing = this.profileInFlight.get(session.userId)
     if (existing !== undefined) return await existing
     const pending = (async () => {
+      const previousProfile = this.profileCache.get(session.userId)?.value.profile
+        ?? (await this.runtime.stateStore?.cachedProfile?.(session.userId).catch(() => undefined))?.profile
+        ?? null
       const data = await this.runtime.authenticatedAuthGet<Record<string, unknown>>(
         '/api/v1/auth/get-user-info',
         session,
@@ -537,16 +600,30 @@ export class ProfileService {
         || 'Arkme用户'
       const rawAvatarRef = stringValue(data.head_img).trim()
       const avatarAssetRef = fileAssetAvatarRef(rawAvatarRef)
+      const previousAssetRef = previousProfile?.avatarAssetRef?.trim() || undefined
+      const previousUrlIdentity = previousProfile?.avatarUrl ? imagePresentationIdentity(previousProfile.avatarUrl) : undefined
+      const rawHttpIdentity = /^https?:\/\//i.test(rawAvatarRef) ? imagePresentationIdentity(rawAvatarRef) : undefined
+      const avatarSourceChanged = this.avatarRevisions.has(session.userId)
+        || (avatarAssetRef !== undefined && previousAssetRef !== undefined && avatarAssetRef !== previousAssetRef)
+        || (avatarAssetRef === undefined && previousAssetRef !== undefined)
+        || (previousProfile !== null && previousAssetRef === undefined && avatarAssetRef !== undefined)
+        || (rawHttpIdentity !== undefined && previousUrlIdentity !== undefined && rawHttpIdentity !== previousUrlIdentity)
+      if (avatarSourceChanged) {
+        await this.invalidatePublicProfile(session.userId, session.userId)
+      }
       // The public-profile endpoint is the production-proven avatar path used for every other member.
       // Prefer it for the signed-in user too; get-user-info may instead expose an internal file_asset reference.
-      const publicAvatarUrl = await this.publicProfilesByUserIds([session.userId], session)
+      const publicAvatarUrl = await (avatarSourceChanged
+        ? this.publicProfileSummariesByUserIds([session.userId], session, undefined, 0)
+        : this.publicProfilesByUserIds([session.userId], session))
         .then(profiles => profiles.get(session.userId)?.avatarUrl)
         .catch(() => undefined)
       const avatarUrl = this.avatarRevisions.has(session.userId)
         ? (/^https?:\/\//i.test(rawAvatarRef) ? rawAvatarRef : undefined)
         : publicAvatarUrl ?? (/^https?:\/\//i.test(rawAvatarRef) ? rawAvatarRef : undefined)
-      const avatarRef = avatarUrl !== undefined || avatarAssetRef !== undefined
-        ? await this.sealProfileImageRef(session.userId, session.userId)
+      const selfAvatarVersionSource = avatarUrl ?? avatarAssetRef
+      const avatarRef = selfAvatarVersionSource !== undefined
+        ? await this.sealProfileImageRef(session.userId, session.userId, selfAvatarVersionSource)
         : rawAvatarRef
       const phone = maskedPhone(stringValue(data.phone))
       const email = maskedEmail(stringValue(data.email))
@@ -593,6 +670,15 @@ export class ProfileService {
         ? persisted
         : { ...persisted, profile: { ...persisted.profile, phoneBindingRequired } }
       this.profileCache.set(userId, { value: snapshot, expiresAtMillis: Date.now() + PROFILE_CACHE_TTL_MS })
+      const profileChanged = previousProfile !== null && snapshot.profile !== null && (
+        previousProfile.avatarRef !== snapshot.profile.avatarRef
+        || previousProfile.avatarAssetRef !== snapshot.profile.avatarAssetRef
+        || previousProfile.nickname !== snapshot.profile.nickname
+        || previousProfile.displayName !== snapshot.profile.displayName
+      )
+      if (profileChanged) {
+        this.hooks.onSelfProfileUpdated?.(`${this.runtime.config.environment}:${String(userId)}`, snapshot)
+      }
       return snapshot
     })()
     this.profileInFlight.set(session.userId, pending)
@@ -935,6 +1021,15 @@ export class ProfileService {
 
   private profileImageVersion(url: string, secret: string): string {
     return createHmac('sha256', secret).update(imagePresentationIdentity(url)).digest('base64url')
+  }
+
+  async matchesProfileImageVersion(reference: ArkmeProfileImageRefPayload, urlOrRef: string): Promise<boolean> {
+    if (!reference.imageVersion) return true
+    try {
+      return reference.imageVersion === this.profileImageVersion(urlOrRef, await this.runtime.stateStore.uniqueCode())
+    } catch {
+      return false
+    }
   }
 
   async assertProfileImageVersion(reference: ArkmeProfileImageRefPayload, url: string): Promise<void> {
