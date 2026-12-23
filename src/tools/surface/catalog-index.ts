@@ -362,11 +362,6 @@ const MCP_OVERLAP_TABLE: Readonly<Record<string, ArkmeMcpOverlapInfo>> = {
     preference: 'prefer_builtin',
     note: 'Direct core tool arkme_arrangement_create is already available and preferred.',
   },
-  mcp__arkme__query_recordings: {
-    builtinTool: 'arkme_recordings_search',
-    preference: 'prefer_builtin',
-    note: 'Prefer builtin recording tools (domain="recordings") for standard recording reads.',
-  },
   mcp__arkme__query_calls: {
     builtinTool: 'arkme_call_history',
     preference: 'prefer_builtin',
@@ -387,6 +382,23 @@ const MCP_OVERLAP_TABLE: Readonly<Record<string, ArkmeMcpOverlapInfo>> = {
 export function resolveArkmeMcpOverlap(toolName: string): ArkmeMcpOverlapInfo | undefined {
   if (!toolName.startsWith('mcp__arkme__')) return undefined
   return MCP_OVERLAP_TABLE[toolName]
+}
+
+export function listArkmeMcpOverlapEntries(): ReadonlyArray<readonly [string, ArkmeMcpOverlapInfo]> {
+  return Object.entries(MCP_OVERLAP_TABLE)
+}
+
+export function classifyArkmeToolSecondaryDomains(toolName: string): readonly ArkmeToolDomainId[] {
+  if (
+    toolName === 'arkme_source_members'
+    || toolName === 'arkme_source_members_page'
+    || toolName === 'arkme_source_members_presentation'
+    || toolName === 'arkme_source_members_cached'
+    || toolName === 'arkme_message_withdraw'
+  ) {
+    return ['groups']
+  }
+  return []
 }
 
 export function classifyArkmeToolDomain(toolName: string): ArkmeToolDomainId {
@@ -435,9 +447,10 @@ export function classifyArkmeToolDomain(toolName: string): ArkmeToolDomainId {
   if (toolName.startsWith('arkme_voiceprint_')) return 'voiceprint'
   if (toolName.startsWith('arkme_wechat_')) return 'wechat'
   if (toolName.startsWith('arkme_bot_') || toolName.startsWith('arkme_bots_') || toolName.startsWith('arkme_group_bot')) return 'bots'
-  if (toolName.startsWith('arkme_group_') || toolName.startsWith('arkme_social_')) return 'groups'
+  if (toolName.startsWith('arkme_group_') || toolName.startsWith('arkme_social_')
+    || toolName === 'arkme_common_groups') return 'groups'
   if (toolName.startsWith('arkme_contact_') || toolName.startsWith('arkme_relation_')
-    || toolName === 'arkme_directory_read' || toolName.startsWith('arkme_user_ban')) return 'contacts'
+    || toolName === 'arkme_directory_list' || toolName.startsWith('arkme_user_ban')) return 'contacts'
   if (toolName.startsWith('arkme_file') || toolName === 'arkme_image_read' || toolName === 'arkme_images_list'
     || toolName === 'arkme_ai_video' || toolName === 'arkme_text_ai_video') return 'media'
   if (toolName.startsWith('arkme_record') || toolName === 'arkme_articles' || toolName.startsWith('arkme_self_role')) return 'records'
@@ -500,4 +513,9 @@ export function buildCompactArkmeToolPrompt(availability: { attachments: boolean
     `4. On-demand catalog (${ARKME_TOOL_SEARCH_NAME} + ${ARKME_TOOL_INVOKE_NAME}): Specialized Arkme and managed OpenAPI MCP (mcp__arkme__*) tools are indexed on demand to keep the tool surface compact. Before acting in any specialized domain, call ${ARKME_TOOL_SEARCH_NAME}(domain=..., query=..., include_schema=true) to read that domain's exact rules and parameter schemas, then execute via ${ARKME_TOOL_INVOKE_NAME}(tool_name, arguments). Available domains: ${domainSummary}.`,
   ]
   return lines.join('\n')
+}
+
+export function buildCompactDisabledMcpPrompt(): string {
+  return `Arkme OpenAPI MCP & external AI tools are indexed on demand via ${ARKME_TOOL_SEARCH_NAME} and ${ARKME_TOOL_INVOKE_NAME}. `
+    + `Call ${ARKME_TOOL_SEARCH_NAME}(domain="openapi_mcp", query=..., include_schema=true) to discover available tools (including arkme_openapi_mcp_status, arkme_openapi_mcp_retry, arkme_external_ai_connections, and mcp__arkme__*), then execute via ${ARKME_TOOL_INVOKE_NAME}.`
 }

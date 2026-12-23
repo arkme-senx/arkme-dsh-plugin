@@ -61,7 +61,7 @@ import { createArkmeSecureValueStore, createArkmeSessionStore } from './keychain
 import { HttpManagedOpenApiControlPlane } from './openapi-mcp/control-plane.js'
 import { ManagedOpenApiMcpController } from './openapi-mcp/controller.js'
 import { SecureManagedOpenApiCredentialStore } from './openapi-mcp/credential-store.js'
-import { registerManagedOpenApiMcpExecutionFence } from './openapi-mcp/execution-fence.js'
+import { registerManagedOpenApiMcpExecutionFence, resolveManagedMcpToolName } from './openapi-mcp/execution-fence.js'
 import { HttpOpenApiMcpManifestSource } from './openapi-mcp/manifest-source.js'
 import { CordisOpenApiMcpRuntime } from './openapi-mcp/mcp-runtime.js'
 import { HttpOpenApiCapabilityGateway } from './openapi-capability-gateway.js'
@@ -387,6 +387,7 @@ export function apply(ctx: Context, config: Config): void {
     ctx,
     mode: config.toolSurfaceMode ?? 'legacy',
     profile: config.toolProfile,
+    openApiMcpEnabled: config.openApiMcpEnabled,
   })
   const isolatedMcpToolSink = toolSurface.mode === 'compact'
     ? toolSurface.createIsolatedMcpToolSink()
@@ -422,7 +423,7 @@ export function apply(ctx: Context, config: Config): void {
   ctx.provide('arkmeDirectory', { list: (section, options) => readDirectoryPage(service, teamService, section, options) })
   sessionStore.attach(openApiMcpController)
   ctx.effect(
-    () => ctx.tools.guard(execution => openApiMcpController.guardToolExecution(execution.name)),
+    () => ctx.tools.guard(execution => openApiMcpController.guardToolExecution(resolveManagedMcpToolName(execution.name, execution.arguments))),
     'dsh-arkme: managed OpenAPI MCP account guard',
   )
   ctx.effect(
@@ -645,7 +646,10 @@ export function apply(ctx: Context, config: Config): void {
     (req, signal) => service.extractCreationContext(req, signal),
     service,
   )
-  const openApiStatusCtx = toolSurface.createRegistrationContext(ctx, { domain: 'openapi_mcp' })
+  const openApiStatusCtx = toolSurface.createRegistrationContext(ctx, {
+    domain: 'openapi_mcp',
+    ...(config.toolProfile === 'disabled' && !config.openApiMcpEnabled ? { forceDirect: true } : {}),
+  })
   if (config.openApiMcpEnabled) registerOpenApiMcpLifecycleTools(openApiStatusCtx, openApiMcpController)
   registerExternalAiGrantTool(openApiStatusCtx, service)
   toolSurface.mountMetaTools()

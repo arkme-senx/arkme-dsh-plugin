@@ -5,10 +5,13 @@ export {
   ARKME_TOOL_SEARCH_NAME,
   ARKME_TOOL_SURFACE_META_TOOLS,
   buildCompactArkmeToolPrompt,
+  buildCompactDisabledMcpPrompt,
   classifyArkmeToolDomain,
+  classifyArkmeToolSecondaryDomains,
   getArkmeDomainGuidance,
   getArkmeDomainMetadata,
   isArkmeToolDomainId,
+  listArkmeMcpOverlapEntries,
   resolveArkmeMcpOverlap,
   type ArkmeDomainMetadata,
   type ArkmeMcpOverlapInfo,
@@ -17,6 +20,7 @@ export {
 } from './catalog-index.js'
 export {
   ArkmeToolSurface,
+  type ArkmeDeferredToolFilter,
   type ArkmeToolSurfaceOptions,
   type ArkmeToolSurfaceRegisterOptions,
   type ArkmeToolSurfaceScopedContextOptions,

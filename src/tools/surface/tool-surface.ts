@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ContentBlock, ToolSchema } from '@deepseek-ai/dsh-llm'
 import {
+  assertSupportedJsonSchema,
   defineTool,
   ToolArgsError,
   validateJsonSchemaValue,
@@ -10,14 +11,23 @@ import {
   type ToolRunContext,
 } from '@deepseek-ai/dsh-tools'
 import type { ManagedOpenApiMcpController } from '../../openapi-mcp/controller.js'
+import {
+  isManagedMcpExecutionFenced,
+  markManagedMcpExecutionFenced,
+  resolveManagedMcpToolName,
+  supersededResult,
+} from '../../openapi-mcp/execution-fence.js'
 import { ManagedOpenApiMcpExecutionSupersededError } from '../../openapi-mcp/types.js'
 import type { ArkmeToolProfile } from '../contract/module.js'
 import {
   executeGroupGovernanceConfirmed,
+  groupGovernanceConfirmationRequiredResult,
+  isGroupGovernanceExecutionHandled,
   isGroupGovernanceWriteTool,
+  markGroupGovernanceExecutionHandled,
   type GroupGovernancePresentation,
 } from '../registry/group-governance-confirmation.js'
-import type { ArkmeConversationalConfirmation } from '../shared/conversational-confirmation.js'
+import type { ArkmeConversationalConfirmation, ArkmeConversationalConfirmationRequired } from '../shared/conversational-confirmation.js'
 import { TEXT_OUTPUT } from '../shared/output.js'
 import {
   ARKME_COMPACT_DIRECT_TOOLS,
@@ -25,7 +35,9 @@ import {
   ARKME_TOOL_INVOKE_NAME,
   ARKME_TOOL_SEARCH_NAME,
   ARKME_TOOL_SURFACE_META_TOOLS,
+  buildCompactDisabledMcpPrompt,
   classifyArkmeToolDomain,
+  classifyArkmeToolSecondaryDomains,
   getArkmeDomainGuidance,
   getArkmeDomainMetadata,
   isArkmeToolDomainId,
@@ -38,15 +50,27 @@ import {
 const MAX_SEARCH_LIMIT = 30
 const DEFAULT_SEARCH_LIMIT = 12
 const MAX_SUMMARY_DESC_CHARS = 180
-const MAX_GUIDANCE_CHARS = 12_000
+const DEFAULT_GUIDANCE_LIMIT = 12_000
+const MAX_GUIDANCE_LIMIT = 32_000
 const MANAGED_MCP_PREFIX = 'mcp__arkme__'
 
 interface RegisteredSurfaceEntry {
   readonly definition: ToolDefinition
   readonly source: 'builtin' | 'mcp'
   readonly domain: ArkmeToolDomainId
+  readonly secondaryDomains: readonly ArkmeToolDomainId[]
   readonly availability: 'direct' | 'invoke'
   readonly overlap?: ArkmeMcpOverlapInfo | undefined
+}
+
+export interface ArkmeDeferredToolFilter {
+  readonly allow?: readonly string[]
+  readonly deny?: readonly string[]
+}
+
+interface CompiledDeferredFilter {
+  readonly allow?: ReadonlySet<string>
+  readonly deny?: ReadonlySet<string>
 }
 
 export interface ArkmeToolSurfaceRegisterOptions {
@@ -75,11 +99,38 @@ export interface ArkmeToolSurfaceOptions {
   readonly ctx: Context
   readonly mode: ArkmeToolSurfaceMode
   readonly profile: ArkmeToolProfile
+  readonly openApiMcpEnabled?: boolean | undefined
   readonly openApiMcpController?: Pick<ManagedOpenApiMcpController, 'guardToolExecution' | 'executeManagedTool' | 'status'> | undefined
   readonly groupGovernance?: {
     readonly conversation: ArkmeConversationalConfirmation
     readonly presentation?: GroupGovernancePresentation | undefined
   } | undefined
+}
+
+function isSupportedJsonSchema(schema: Record<string, unknown>): boolean {
+  try {
+    assertSupportedJsonSchema(schema)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function bindCleanupToContext(targetCtx: Context, cleanup: () => void, label: string): () => void {
+  let cleaned = false
+  const runOnce = () => {
+    if (cleaned) return
+    cleaned = true
+    cleanup()
+  }
+  if (typeof targetCtx.effect === 'function') {
+    const disposeEffect = targetCtx.effect(() => runOnce, label)
+    return () => {
+      disposeEffect()
+      runOnce()
+    }
+  }
+  return runOnce
 }
 
 function summarizeDescription(description: string): string {
@@ -100,12 +151,15 @@ function scoreEntryMatch(
   entry: RegisteredSurfaceEntry,
   tokens: readonly string[],
   rawQueryLower: string,
+  overlapActive: boolean,
 ): number {
   if (tokens.length === 0) return 1
   const nameLower = entry.definition.name.toLowerCase()
   const descLower = entry.definition.description.toLowerCase()
   const domainMeta = getArkmeDomainMetadata(entry.domain)
-  const keywordsLower = (domainMeta?.keywords ?? []).join(' ').toLowerCase()
+  const secondaryKeywords = entry.secondaryDomains
+    .flatMap(id => getArkmeDomainMetadata(id)?.keywords ?? [])
+  const keywordsLower = [...(domainMeta?.keywords ?? []), ...secondaryKeywords].join(' ').toLowerCase()
 
   let score = 0
   if (nameLower === rawQueryLower) score += 200
@@ -115,7 +169,7 @@ function scoreEntryMatch(
   for (const token of tokens) {
     let tokenScore = 0
     if (nameLower.includes(token)) tokenScore += 30
-    if (entry.domain === token) tokenScore += 25
+    if (entry.domain === token || entry.secondaryDomains.includes(token as ArkmeToolDomainId)) tokenScore += 25
     if (keywordsLower.includes(token)) tokenScore += 15
     if (descLower.includes(token)) tokenScore += 10
     if (tokenScore > 0) {
@@ -127,7 +181,7 @@ function scoreEntryMatch(
   if (matchedTokens === tokens.length) score += 40
   // Prefer builtin Arkme tools over redundant MCP wrappers unless MCP is batch-preferred or unique.
   if (entry.source === 'builtin') score += 5
-  else if (entry.overlap?.preference === 'prefer_builtin') score -= 12
+  else if (overlapActive && entry.overlap?.preference === 'prefer_builtin') score -= 12
   return score
 }
 
@@ -137,12 +191,6 @@ function parseInvokeArguments(raw: unknown): Record<string, unknown> {
     throw new ToolArgsError(['arguments must be a JSON object'])
   }
   return raw as Record<string, unknown>
-}
-
-function extractTextFromBlocks(blocks: readonly ContentBlock[]): string {
-  return blocks
-    .map(block => block.type === 'text' ? block.text : `[${block.type}]`)
-    .join('\n')
 }
 
 const PASSTHROUGH_CONTENT_OUTPUT = {
@@ -167,17 +215,20 @@ const PASSTHROUGH_CONTENT_OUTPUT = {
  * - Only a fixed core set (~20 daily tools) + 2 stable meta-tools (`arkme_tools_search`, `arkme_tool_invoke`)
  *   are registered on the global `ctx.tools` registry, keeping `tools[]` immutable for KV Cache stability.
  * - Long-tail builtin tools AND all managed OpenAPI MCP (`mcp__arkme__*`) tools are indexed in the deferred
- *   catalog without ever mutating global `ctx.tools`.
- * - `arkme_tool_invoke` dispatches through the exact same wrapped `ToolDefinition`, schema validation,
- *   conversational confirmation, group-governance confirmation, and OpenAPI MCP account execution fence.
+ *   catalog with Cordis effect lifecycle binding without ever mutating global `ctx.tools`.
+ * - `arkme_tool_invoke` dispatches through the exact same wrapped `ToolDefinition`, `projectContent`/
+ *   `finalizeContent`, `isConcurrencySafe`, conversational confirmation, group-governance confirmation,
+ *   and outer OpenAPI MCP account execution fence.
  */
 export class ArkmeToolSurface {
   readonly mode: ArkmeToolSurfaceMode
   readonly profile: ArkmeToolProfile
+  private readonly openApiMcpEnabled: boolean
   private readonly ctx: Context
   private readonly directTools = new Map<string, RegisteredSurfaceEntry>()
   private readonly deferredTools = new Map<string, RegisteredSurfaceEntry>()
   private readonly deferredPrompts = new Map<ArkmeToolDomainId, Array<() => string>>()
+  private readonly agentDeferredFilters = new WeakMap<Agent, CompiledDeferredFilter[]>()
   private readonly catalogListeners = new Set<() => void>()
   private openApiMcpController?: Pick<ManagedOpenApiMcpController, 'guardToolExecution' | 'executeManagedTool' | 'status'> | undefined
   private groupGovernance?: {
@@ -190,6 +241,7 @@ export class ArkmeToolSurface {
     this.ctx = options.ctx
     this.mode = options.mode
     this.profile = options.profile
+    this.openApiMcpEnabled = options.openApiMcpEnabled === true
     this.openApiMcpController = options.openApiMcpController
     this.groupGovernance = options.groupGovernance
   }
@@ -230,23 +282,74 @@ export class ArkmeToolSurface {
     return this.deferredTools.get(name)?.definition
   }
 
-  registerDeferredPrompt(domain: ArkmeToolDomainId, provider: () => string): () => void {
+  /** Restrict deferred tools visible/callable through `arkme_tools_search` / `arkme_tool_invoke` for one Agent scope. */
+  restrictDeferredForAgent(agentCtx: Context, agent: Agent, filter: ArkmeDeferredToolFilter): () => void {
+    const compiled: CompiledDeferredFilter = {
+      ...(filter.allow === undefined ? {} : { allow: new Set(filter.allow) }),
+      ...(filter.deny === undefined ? {} : { deny: new Set(filter.deny) }),
+    }
+    let list = this.agentDeferredFilters.get(agent)
+    if (list === undefined) {
+      list = []
+      this.agentDeferredFilters.set(agent, list)
+    }
+    list.push(compiled)
+    return bindCleanupToContext(agentCtx, () => {
+      const current = this.agentDeferredFilters.get(agent)
+      if (current === undefined) return
+      const index = current.indexOf(compiled)
+      if (index >= 0) current.splice(index, 1)
+      if (current.length === 0) this.agentDeferredFilters.delete(agent)
+    }, 'dsh-arkme: deferred tool agent restriction')
+  }
+
+  private isDeferredAllowedForAgent(toolName: string, agent: Agent | undefined): boolean {
+    if (agent === undefined) return true
+    if (typeof this.ctx.tools?.get === 'function' && this.ctx.tools.get(ARKME_TOOL_INVOKE_NAME, agent) === undefined) {
+      return false
+    }
+    const filters = this.agentDeferredFilters.get(agent)
+    if (filters === undefined || filters.length === 0) return true
+    for (const filter of filters) {
+      if (filter.allow !== undefined && !filter.allow.has(toolName)) return false
+      if (filter.deny !== undefined && filter.deny.has(toolName)) return false
+    }
+    return true
+  }
+
+  private isDirectVisibleForAgent(toolName: string, agent: Agent | undefined): boolean {
+    if (agent === undefined) return true
+    if (typeof this.ctx.tools?.get !== 'function') return true
+    return this.ctx.tools.get(toolName, agent) !== undefined
+  }
+
+  private resolveEffectiveOverlap(entry: RegisteredSurfaceEntry): ArkmeMcpOverlapInfo | undefined {
+    if (entry.overlap === undefined) return undefined
+    if (entry.overlap.builtinTool !== undefined) {
+      const exists = this.directTools.has(entry.overlap.builtinTool) || this.deferredTools.has(entry.overlap.builtinTool)
+      if (!exists) return undefined
+    }
+    return entry.overlap
+  }
+
+  registerDeferredPrompt(
+    domain: ArkmeToolDomainId,
+    provider: () => string,
+    targetCtx: Context = this.ctx,
+  ): () => void {
     let list = this.deferredPrompts.get(domain)
     if (list === undefined) {
       list = []
       this.deferredPrompts.set(domain, list)
     }
     list.push(provider)
-    let disposed = false
-    return () => {
-      if (disposed) return
-      disposed = true
+    return bindCleanupToContext(targetCtx, () => {
       const current = this.deferredPrompts.get(domain)
       if (current === undefined) return
       const index = current.indexOf(provider)
       if (index >= 0) current.splice(index, 1)
       if (current.length === 0) this.deferredPrompts.delete(domain)
-    }
+    }, `dsh-arkme: deferred prompt (${domain})`)
   }
 
   registerTool(
@@ -256,6 +359,7 @@ export class ArkmeToolSurface {
   ): () => void {
     const source = options.source ?? (definition.name.startsWith(MANAGED_MCP_PREFIX) ? 'mcp' : 'builtin')
     const domain = options.domain ?? classifyArkmeToolDomain(definition.name)
+    const secondaryDomains = classifyArkmeToolSecondaryDomains(definition.name)
     const overlap = source === 'mcp' ? resolveArkmeMcpOverlap(definition.name) : undefined
     const shouldDirect = this.mode === 'legacy'
       || options.forceDirect === true
@@ -267,21 +371,19 @@ export class ArkmeToolSurface {
         definition,
         source,
         domain,
+        secondaryDomains,
         availability: 'direct',
         overlap,
       }
       this.directTools.set(definition.name, entry)
       this.notifyCatalogChange()
-      let disposed = false
-      return () => {
-        if (disposed) return
-        disposed = true
+      return bindCleanupToContext(targetCtx, () => {
         if (this.directTools.get(definition.name) === entry) {
           this.directTools.delete(definition.name)
         }
         disposeGlobal()
         this.notifyCatalogChange()
-      }
+      }, `dsh-arkme: direct tool (${definition.name})`)
     }
 
     if (this.deferredTools.has(definition.name) || this.directTools.has(definition.name)
@@ -293,26 +395,24 @@ export class ArkmeToolSurface {
       definition,
       source,
       domain,
+      secondaryDomains,
       availability: 'invoke',
       overlap,
     }
     this.deferredTools.set(definition.name, entry)
     this.notifyCatalogChange()
-    let disposed = false
-    return () => {
-      if (disposed) return
-      disposed = true
+    return bindCleanupToContext(targetCtx, () => {
       if (this.deferredTools.get(definition.name) === entry) {
         this.deferredTools.delete(definition.name)
         this.notifyCatalogChange()
       }
-    }
+    }, `dsh-arkme: deferred tool (${definition.name})`)
   }
 
   /**
    * Returns a thin context proxy for existing tool registration modules (`registerArkmeExtensionTools`,
    * `registerArkmeMiniAppTools`, `registerModelHubTools`, etc.) so they automatically participate in
-   * `compact` mode without duplicating business logic or security wrappers.
+   * `compact` mode while preserving full Cordis fiber effect lifecycle cleanup.
    */
   createRegistrationContext(
     targetCtx: Context = this.ctx,
@@ -341,7 +441,7 @@ export class ArkmeToolSurface {
             get(promptTarget, promptProp, promptReceiver) {
               if (promptProp === 'section') {
                 return (section: { name: string; order: number; text: () => string }) =>
-                  surface.registerDeferredPrompt(deferDomain, section.text)
+                  surface.registerDeferredPrompt(deferDomain, section.text, target)
               }
               const value = Reflect.get(promptTarget, promptProp, promptReceiver)
               return typeof value === 'function' ? value.bind(promptTarget) : value
@@ -370,9 +470,16 @@ export class ArkmeToolSurface {
   createIsolatedMcpToolSink(): IsolatedMcpToolSink {
     const isolatedCtx = this.ctx.isolate('tools')
     const surface = this
+    const activeDisposers = new Set<() => void>()
     const isolatedToolsService = {
       register(definition: ToolDefinition): () => void {
-        return surface.registerTool(definition, { source: 'mcp' })
+        const dispose = surface.registerTool(definition, { source: 'mcp' }, isolatedCtx)
+        const trackedDispose = () => {
+          activeDisposers.delete(trackedDispose)
+          dispose()
+        }
+        activeDisposers.add(trackedDispose)
+        return trackedDispose
       },
       get(name: string): ToolDefinition | undefined {
         const entry = surface.deferredTools.get(name)
@@ -395,6 +502,10 @@ export class ArkmeToolSurface {
       name: 'dsh-arkme:isolated-mcp-tools',
       apply(providerCtx: Context) {
         providerCtx.provide('tools', isolatedToolsService as never)
+        providerCtx.effect(() => () => {
+          for (const dispose of [...activeDisposers]) dispose()
+          activeDisposers.clear()
+        }, 'dsh-arkme: isolated MCP tool cleanup')
       },
     }
     const providerFiber = isolatedCtx.plugin(providerPlugin)
@@ -412,21 +523,134 @@ export class ArkmeToolSurface {
       },
       onToolsChange: listener => surface.onCatalogChange(listener),
       dispose: async () => {
+        for (const dispose of [...activeDisposers]) dispose()
+        activeDisposers.clear()
         await providerFiber.dispose()
       },
     }
   }
 
-  /** Register the two fixed meta-tools (`arkme_tools_search` + `arkme_tool_invoke`) once in compact mode. */
+  /**
+   * Register the two fixed meta-tools (`arkme_tools_search` + `arkme_tool_invoke`) once in compact mode,
+   * together with lifecycle-bound guard and outer MCP/group-governance fallback middleware.
+   *
+   * Also mounts under `profile === 'disabled'` whenever OpenAPI MCP or deferred standalone tools exist,
+   * preserving exact capability parity with `legacy` mode.
+   */
   mountMetaTools(): void {
-    if (this.mode !== 'compact' || this.profile === 'disabled' || this.metaMounted) return
+    if (this.mode !== 'compact' || this.metaMounted) return
+    const hasDeferredCapabilities = this.profile !== 'disabled'
+      || this.openApiMcpEnabled
+      || this.deferredTools.size > 0
+    if (!hasDeferredCapabilities) return
     this.metaMounted = true
-    this.ctx.tools.register(this.createSearchToolDefinition())
-    this.ctx.tools.register(this.createInvokeToolDefinition())
+
+    const disposers: Array<() => void> = []
+    disposers.push(this.ctx.tools.register(this.createSearchToolDefinition()))
+    disposers.push(this.ctx.tools.register(this.createInvokeToolDefinition()))
+
+    if (this.profile === 'disabled' && typeof this.ctx.systemPrompt?.section === 'function') {
+      const disposePrompt = this.ctx.systemPrompt.section({
+        name: 'tool:arkme-openapi-mcp-compact',
+        order: 116,
+        text: () => buildCompactDisabledMcpPrompt(),
+      })
+      if (typeof disposePrompt === 'function') disposers.push(disposePrompt)
+    }
+
+    if (typeof this.ctx.tools.guard === 'function') {
+      disposers.push(this.ctx.tools.guard(execution => {
+        if (execution.name !== ARKME_TOOL_INVOKE_NAME || this.openApiMcpController === undefined) return undefined
+        const targetName = resolveManagedMcpToolName(execution.name, execution.arguments)
+        return this.openApiMcpController.guardToolExecution(targetName)
+      }))
+    }
+
+    if (typeof this.ctx.on === 'function') {
+      const disposeMiddleware = this.ctx.on('tools/execute', async (execution, next): Promise<ToolExecutionResult> => {
+        if (execution.name !== ARKME_TOOL_INVOKE_NAME) return await next()
+        const targetName = resolveManagedMcpToolName(execution.name, execution.arguments)
+        const targetArgs = execution.arguments !== null
+          && typeof execution.arguments === 'object'
+          && !Array.isArray(execution.arguments)
+          ? ((execution.arguments as { arguments?: unknown }).arguments ?? {})
+          : {}
+
+        const runWithGroupGovernance = async (): Promise<ToolExecutionResult> => {
+          if (!isGroupGovernanceWriteTool(targetName) || isGroupGovernanceExecutionHandled(execution)) {
+            return await next()
+          }
+          const liveEntry = this.deferredTools.get(targetName)
+          if (liveEntry === undefined) return await next()
+          if (this.groupGovernance === undefined) {
+            throw new Error('群治理操作确认上下文未就绪，禁止执行')
+          }
+          markGroupGovernanceExecutionHandled(execution)
+          const confirmed = await executeGroupGovernanceConfirmed({
+            name: targetName,
+            definition: liveEntry.definition,
+            arguments: targetArgs,
+            agent: execution.agent as Agent | undefined,
+            callId: execution.callId,
+            rootCallId: execution.rootCallId,
+            conversation: this.groupGovernance.conversation,
+            presentation: this.groupGovernance.presentation,
+            execute: next,
+          })
+          if (confirmed !== null && typeof confirmed === 'object' && 'isError' in confirmed) {
+            return confirmed as ToolExecutionResult
+          }
+          return groupGovernanceConfirmationRequiredResult(confirmed as ArkmeConversationalConfirmationRequired)
+        }
+
+        if (
+          targetName.startsWith(MANAGED_MCP_PREFIX)
+          && this.openApiMcpController !== undefined
+          && !isManagedMcpExecutionFenced(execution)
+        ) {
+          markManagedMcpExecutionFenced(execution)
+          const upstream = execution.signal
+          try {
+            return await this.openApiMcpController.executeManagedTool(
+              targetName,
+              upstream,
+              async fencedSignal => {
+                execution.signal = fencedSignal
+                try {
+                  return await runWithGroupGovernance()
+                } finally {
+                  execution.signal = upstream
+                }
+              },
+            )
+          } catch (error) {
+            if (!(error instanceof ManagedOpenApiMcpExecutionSupersededError)) throw error
+            return supersededResult(error)
+          }
+        }
+
+        return await runWithGroupGovernance()
+      })
+      disposers.push(() => { disposeMiddleware() })
+    }
+
+    bindCleanupToContext(this.ctx, () => {
+      this.metaMounted = false
+      for (const dispose of disposers.reverse()) {
+        try { dispose() } catch { /* Teardown isolation. */ }
+      }
+    }, 'dsh-arkme: compact tool-surface meta-tools')
   }
 
-  private allEntries(): RegisteredSurfaceEntry[] {
-    return [...this.directTools.values(), ...this.deferredTools.values()]
+  private visibleEntriesForAgent(agent: Agent | undefined): RegisteredSurfaceEntry[] {
+    const entries: RegisteredSurfaceEntry[] = []
+    for (const entry of this.directTools.values()) {
+      if (this.isDirectVisibleForAgent(entry.definition.name, agent)) entries.push(entry)
+    }
+    for (const entry of this.deferredTools.values()) {
+      if (this.isDeferredAllowedForAgent(entry.definition.name, agent)) entries.push(entry)
+    }
+    return entries
   }
 
   private createSearchToolDefinition(): ToolDefinition {
@@ -434,7 +658,7 @@ export class ArkmeToolSurface {
       name: ARKME_TOOL_SEARCH_NAME,
       description:
         'Discover specialized Arkme builtin (arkme_*) and managed OpenAPI MCP (mcp__arkme__*) tools on demand, '
-        + 'along with domain-specific safety/workflow guidance and exact JSON parameter schemas. '
+        + 'along with domain-specific safety/workflow guidance (with full pagination) and exact JSON parameter schemas. '
         + 'Call this before using arkme_tool_invoke in any specialized domain.',
       parameters: {
         domain: {
@@ -463,14 +687,26 @@ export class ArkmeToolSurface {
           type: 'boolean',
           description: 'Include domain safety/workflow guidance for matched domain(s) (default true when domain is specified or <=2 domains match).',
         },
+        offset: {
+          type: 'integer',
+          description: 'Zero-based pagination offset into matched tools (default 0).',
+        },
         limit: {
           type: 'integer',
-          description: `Maximum tools returned (1-${String(MAX_SEARCH_LIMIT)}, default ${String(DEFAULT_SEARCH_LIMIT)}).`,
+          description: `Maximum tools returned per page (1-${String(MAX_SEARCH_LIMIT)}, default ${String(DEFAULT_SEARCH_LIMIT)}).`,
+        },
+        guidance_offset: {
+          type: 'integer',
+          description: 'Zero-based character offset to continue reading long domain guidance (default 0).',
+        },
+        guidance_limit: {
+          type: 'integer',
+          description: `Maximum guidance characters returned per call (1-${String(MAX_GUIDANCE_LIMIT)}, default ${String(DEFAULT_GUIDANCE_LIMIT)}).`,
         },
       },
       output: TEXT_OUTPUT,
       isConcurrencySafe: () => true,
-      execute: async (rawArgs) => {
+      execute: async (rawArgs, exec) => {
         const domainFilter = typeof rawArgs.domain === 'string' && rawArgs.domain.trim() !== ''
           ? rawArgs.domain.trim()
           : undefined
@@ -487,15 +723,22 @@ export class ArkmeToolSurface {
           ? rawArgs.names.map(name => name.trim()).filter(name => name !== '')
           : []
         const exactNameSet = new Set(exactNames)
+        const offset = Math.max(0, Math.trunc(rawArgs.offset ?? 0))
         const limit = Math.max(1, Math.min(MAX_SEARCH_LIMIT, Math.trunc(rawArgs.limit ?? DEFAULT_SEARCH_LIMIT)))
+        const guidanceOffset = Math.max(0, Math.trunc(rawArgs.guidance_offset ?? 0))
+        const guidanceLimit = Math.max(
+          1,
+          Math.min(MAX_GUIDANCE_LIMIT, Math.trunc(rawArgs.guidance_limit ?? DEFAULT_GUIDANCE_LIMIT)),
+        )
         const includeSchema = rawArgs.include_schema ?? (exactNameSet.size > 0)
 
-        let candidates = this.allEntries()
+        const scopedEntries = this.visibleEntriesForAgent(exec.agent as Agent | undefined)
+        let candidates = scopedEntries
         if (sourceFilter !== 'all') {
           candidates = candidates.filter(entry => entry.source === sourceFilter)
         }
         if (domainFilter !== undefined) {
-          candidates = candidates.filter(entry => entry.domain === domainFilter)
+          candidates = candidates.filter(entry => entry.domain === domainFilter || entry.secondaryDomains.includes(domainFilter))
         }
         if (exactNameSet.size > 0) {
           candidates = candidates.filter(entry => exactNameSet.has(entry.definition.name))
@@ -505,29 +748,54 @@ export class ArkmeToolSurface {
         const scored = candidates
           .map(entry => ({
             entry,
-            score: exactNameSet.size > 0 ? 1000 : scoreEntryMatch(entry, queryTokens, rawQueryLower),
+            overlap: this.resolveEffectiveOverlap(entry),
+            score: exactNameSet.size > 0
+              ? 1000
+              : scoreEntryMatch(entry, queryTokens, rawQueryLower, this.resolveEffectiveOverlap(entry) !== undefined),
           }))
           .filter(item => item.score > 0)
           .sort((a, b) => (b.score !== a.score
             ? b.score - a.score
             : a.entry.definition.name.localeCompare(b.entry.definition.name)))
 
-        const selected = scored.slice(0, limit).map(item => item.entry)
+        const pageItems = scored.slice(offset, offset + limit)
+        const hasMore = offset + pageItems.length < scored.length
         const matchedDomains = domainFilter !== undefined
           ? [domainFilter]
-          : [...new Set(selected.map(entry => entry.domain))]
-        const shouldIncludeGuidance = rawArgs.include_guidance ?? (domainFilter !== undefined || (matchedDomains.length > 0 && matchedDomains.length <= 2))
+          : [...new Set(pageItems.map(item => item.entry.domain))]
+        const shouldIncludeGuidance = rawArgs.include_guidance
+          ?? (domainFilter !== undefined || (matchedDomains.length > 0 && matchedDomains.length <= 2))
 
         const guidance: Record<string, string> = {}
+        const guidanceMeta: Record<string, {
+          offset: number
+          returnedChars: number
+          totalChars: number
+          truncated: boolean
+          nextOffset?: number
+        }> = {}
         if (shouldIncludeGuidance) {
           let usedChars = 0
           for (const domainId of matchedDomains.slice(0, 2)) {
-            const text = getArkmeDomainGuidance(domainId, this.deferredPrompts)
-            if (text === '') continue
-            const remaining = MAX_GUIDANCE_CHARS - usedChars
+            const fullText = getArkmeDomainGuidance(domainId, this.deferredPrompts)
+            if (fullText === '') continue
+            const remaining = guidanceLimit - usedChars
             if (remaining <= 0) break
-            guidance[domainId] = text.length > remaining ? `${text.slice(0, remaining)}…[truncated]` : text
-            usedChars += guidance[domainId]!.length
+            const start = Math.min(guidanceOffset, fullText.length)
+            const slice = fullText.slice(start, start + remaining)
+            const nextPos = start + slice.length
+            const truncated = nextPos < fullText.length
+            guidance[domainId] = truncated
+              ? `${slice}\n...[truncated: call ${ARKME_TOOL_SEARCH_NAME}(domain="${domainId}", include_guidance=true, guidance_offset=${String(nextPos)}) to read remaining ${String(fullText.length - nextPos)} chars]`
+              : slice
+            guidanceMeta[domainId] = {
+              offset: start,
+              returnedChars: slice.length,
+              totalChars: fullText.length,
+              truncated,
+              ...(truncated ? { nextOffset: nextPos } : {}),
+            }
+            usedChars += slice.length
           }
         }
 
@@ -535,32 +803,37 @@ export class ArkmeToolSurface {
           ? this.openApiMcpController.status()
           : undefined
 
+        const visibleDirectCount = scopedEntries.filter(entry => entry.availability === 'direct').length
+        const visibleDeferredCount = scopedEntries.length - visibleDirectCount
+
         const payload = {
           mode: this.mode,
-          totalIndexed: this.allEntries().length,
-          directCount: this.directTools.size,
-          deferredCount: this.deferredTools.size,
+          totalIndexed: scopedEntries.length,
+          directCount: visibleDirectCount,
+          deferredCount: visibleDeferredCount,
           matchedCount: scored.length,
-          returnedCount: selected.length,
+          offset,
+          returnedCount: pageItems.length,
+          ...(hasMore ? { hasMore: true, nextOffset: offset + pageItems.length } : {}),
           ...(domainFilter === undefined && rawQuery === '' && exactNameSet.size === 0
             ? { domains: ARKME_TOOL_DOMAINS.map(d => ({ id: d.id, summary: d.summary })) }
             : {}),
-          tools: selected.map(entry => ({
+          tools: pageItems.map(({ entry, overlap }) => ({
             name: entry.definition.name,
             domain: entry.domain,
             source: entry.source,
             callVia: entry.availability === 'direct' ? 'direct' : ARKME_TOOL_INVOKE_NAME,
             description: includeSchema ? entry.definition.description : summarizeDescription(entry.definition.description),
-            ...(entry.overlap === undefined ? {} : {
+            ...(overlap === undefined ? {} : {
               overlap: {
-                preference: entry.overlap.preference,
-                ...(entry.overlap.builtinTool === undefined ? {} : { builtinTool: entry.overlap.builtinTool }),
-                note: entry.overlap.note,
+                preference: overlap.preference,
+                ...(overlap.builtinTool === undefined ? {} : { builtinTool: overlap.builtinTool }),
+                note: overlap.note,
               },
             }),
             ...(includeSchema ? { parameters: entry.definition.parameters } : {}),
           })),
-          ...(Object.keys(guidance).length > 0 ? { guidance } : {}),
+          ...(Object.keys(guidance).length > 0 ? { guidance, guidanceMeta } : {}),
           ...(mcpStatus === undefined || mcpStatus.state === 'ready' ? {} : {
             openApiMcp: {
               state: mcpStatus.state,
@@ -597,6 +870,39 @@ export class ArkmeToolSurface {
         additionalProperties: false,
       },
       output: PASSTHROUGH_CONTENT_OUTPUT,
+      isConcurrencySafe: (rawInput: unknown): boolean => {
+        if (rawInput === null || typeof rawInput !== 'object' || Array.isArray(rawInput)) return false
+        const toolName = typeof (rawInput as { tool_name?: unknown }).tool_name === 'string'
+          ? (rawInput as { tool_name: string }).tool_name.trim()
+          : ''
+        if (
+          toolName === ''
+          || ARKME_TOOL_SURFACE_META_TOOLS.has(toolName)
+          || this.directTools.has(toolName)
+          || isGroupGovernanceWriteTool(toolName)
+        ) {
+          return false
+        }
+        const entry = this.deferredTools.get(toolName)
+        if (entry === undefined || typeof entry.definition.isConcurrencySafe !== 'function') return false
+        const rawArgs = (rawInput as { arguments?: unknown }).arguments
+        if (rawArgs !== undefined && rawArgs !== null && (typeof rawArgs !== 'object' || Array.isArray(rawArgs))) {
+          return false
+        }
+        const targetArgs = (rawArgs ?? {}) as Record<string, unknown>
+        if (entry.source === 'builtin' && isSupportedJsonSchema(entry.definition.parameters)) {
+          try {
+            if (validateJsonSchemaValue(entry.definition.parameters, targetArgs, '').length > 0) return false
+          } catch {
+            return false
+          }
+        }
+        try {
+          return entry.definition.isConcurrencySafe(targetArgs) === true
+        } catch {
+          return false
+        }
+      },
       execute: async (rawInput: unknown, exec: ToolRunContext): Promise<{ content: ContentBlock[] }> => {
         const input = (rawInput !== null && typeof rawInput === 'object' && !Array.isArray(rawInput))
           ? rawInput as { tool_name?: unknown; arguments?: unknown }
@@ -626,105 +932,60 @@ export class ArkmeToolSurface {
           throw new Error(`unknown deferred Arkme tool "${toolName}" — call ${ARKME_TOOL_SEARCH_NAME} first to discover available tools`)
         }
 
+        if (!this.isDeferredAllowedForAgent(toolName, exec.agent as Agent | undefined)) {
+          throw new Error(`tool "${toolName}" is not permitted for the current agent scope`)
+        }
+
         const targetArgs = parseInvokeArguments(input.arguments)
         const def = entry.definition
-        const violations = validateJsonSchemaValue(def.parameters, targetArgs, '')
-        if (violations.length > 0) {
-          throw new ToolArgsError(violations)
+        // Match DSH ToolRuntime semantics: validate builtin schemas within DSH's supported JSON Schema subset,
+        // while leaving MCP tool inputSchemas (which legitimately use full JSON Schema union types such as
+        // ["string", "null"] from OpenAPI) to the official MCP client/server contract.
+        if (entry.source === 'builtin' && isSupportedJsonSchema(def.parameters)) {
+          const violations = validateJsonSchemaValue(def.parameters, targetArgs, '')
+          if (violations.length > 0) {
+            throw new ToolArgsError(violations)
+          }
         }
 
-        const runInnerDefinition = async (signal: AbortSignal): Promise<{ content: ContentBlock[] }> => {
-          const childExec: ToolRunContext = {
-            ...exec,
-            name: def.name,
-            arguments: Object.freeze({ ...targetArgs }),
-            signal,
-            deferContext: context => exec.deferContext(context),
-            concludeTurn: () => exec.concludeTurn(),
+        if (entry.source === 'mcp' && this.openApiMcpController !== undefined) {
+          const guardReason = this.openApiMcpController.guardToolExecution(toolName)
+          if (guardReason !== undefined) {
+            throw new Error(guardReason)
           }
-          const rawValue = await def.execute(childExec.arguments, childExec)
-          const outputViolations = validateJsonSchemaValue(def.output.schema, rawValue, 'value')
-          if (outputViolations.length > 0) {
-            throw new Error(`tool "${def.name}" returned invalid output: ${outputViolations.join('; ')}`)
-          }
-          let rendered = def.output.render(childExec.arguments, rawValue as never)
-          if (def.finalizeContent !== undefined) {
-            const finalized = def.finalizeContent(childExec, {
-              isError: false,
-              value: rawValue as never,
-              content: rendered,
-            })
-            if (finalized !== undefined) rendered = finalized
-          }
-          return { content: rendered }
         }
 
-        if (entry.source === 'mcp') {
-          if (this.openApiMcpController !== undefined) {
-            const guardReason = this.openApiMcpController.guardToolExecution(toolName)
-            if (guardReason !== undefined) {
-              throw new Error(guardReason)
-            }
-          }
-          const runMcpWithFence = async (): Promise<{ content: ContentBlock[] }> => {
-            if (this.openApiMcpController === undefined) {
-              return await runInnerDefinition(exec.signal)
-            }
-            try {
-              const fencedResult = await this.openApiMcpController.executeManagedTool(
-                toolName,
-                exec.signal,
-                async (fencedSignal): Promise<ToolExecutionResult> => {
-                  try {
-                    const out = await runInnerDefinition(fencedSignal)
-                    return { isError: false, value: out as never, content: out.content }
-                  } catch (error) {
-                    const message = error instanceof Error ? error.message : String(error)
-                    return {
-                      isError: true,
-                      content: [{ type: 'text', text: `Error: ${message}` }],
-                      error: { message },
-                    }
-                  }
-                },
-              )
-              if (fencedResult.isError) {
-                throw new Error(fencedResult.error.message || extractTextFromBlocks(fencedResult.content))
-              }
-              return { content: fencedResult.content }
-            } catch (error) {
-              if (error instanceof ManagedOpenApiMcpExecutionSupersededError) {
-                throw new Error(error.message)
-              }
-              throw error
-            }
-          }
-
-          if (isGroupGovernanceWriteTool(toolName)) {
-            if (this.groupGovernance === undefined) {
-              throw new Error('群治理操作确认上下文未就绪，禁止执行')
-            }
-            const confirmed = await executeGroupGovernanceConfirmed({
-              name: toolName,
-              definition: def,
-              arguments: targetArgs,
-              agent: exec.agent as Agent | undefined,
-              callId: exec.callId,
-              rootCallId: exec.rootCallId,
-              conversation: this.groupGovernance.conversation,
-              presentation: this.groupGovernance.presentation,
-              execute: runMcpWithFence,
-            })
-            if ('status' in confirmed && confirmed.status === 'confirmation_required') {
-              return { content: [{ type: 'text', text: JSON.stringify(confirmed) }] }
-            }
-            return confirmed as { content: ContentBlock[] }
-          }
-
-          return await runMcpWithFence()
+        const childExec: ToolRunContext = {
+          ...exec,
+          name: def.name,
+          arguments: Object.freeze({ ...targetArgs }),
+          signal: exec.signal,
+          deferContext: context => exec.deferContext(context),
+          concludeTurn: () => exec.concludeTurn(),
         }
-
-        return await runInnerDefinition(exec.signal)
+        const rawValue = await def.execute(childExec.arguments, childExec)
+        const outputViolations = validateJsonSchemaValue(def.output.schema, rawValue, 'value')
+        if (outputViolations.length > 0) {
+          throw new Error(`tool "${def.name}" returned invalid output: ${outputViolations.join('; ')}`)
+        }
+        let rendered = def.output.render(childExec.arguments, rawValue as never)
+        if (def.projectContent !== undefined) {
+          const projected = def.projectContent(childExec, {
+            isError: false,
+            value: rawValue as never,
+            content: rendered,
+          })
+          if (projected !== undefined) rendered = projected
+        }
+        if (def.finalizeContent !== undefined) {
+          const finalized = def.finalizeContent(childExec, {
+            isError: false,
+            value: rawValue as never,
+            content: rendered,
+          })
+          if (finalized !== undefined) rendered = finalized
+        }
+        return { content: rendered }
       },
     }
   }

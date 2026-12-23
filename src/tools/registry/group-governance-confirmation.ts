@@ -1,6 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { ToolArgsError, validateJsonSchemaValue, type ToolDefinition, type ToolExecutionResult } from '@deepseek-ai/dsh-tools'
+import { assertSupportedJsonSchema, ToolArgsError, validateJsonSchemaValue, type ToolDefinition, type ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import type { ToolCallId as CallId } from '@deepseek-ai/dsh-llm'
 import { ArkmeConversationalConfirmation, type ArkmeConversationalConfirmationRequired } from '../shared/conversational-confirmation.js'
 
@@ -8,6 +8,7 @@ const WITHDRAW = 'mcp__arkme__withdraw_group_messages'
 const REMOVE = 'mcp__arkme__remove_group_members'
 const RESTRICT = 'mcp__arkme__set_group_join_restrictions'
 const writes = new Set([WITHDRAW, REMOVE, RESTRICT])
+const handledGroupGovernanceExecutions = new WeakSet<object>()
 
 export interface GroupGovernancePresentation {
   currentAccount(): Promise<number | undefined>
@@ -16,6 +17,49 @@ export interface GroupGovernancePresentation {
 
 export function isGroupGovernanceWriteTool(name: string): boolean {
   return writes.has(name)
+}
+
+export function isGroupGovernanceExecutionHandled(execution: object): boolean {
+  return handledGroupGovernanceExecutions.has(execution)
+}
+
+export function markGroupGovernanceExecutionHandled(execution: object): void {
+  handledGroupGovernanceExecutions.add(execution)
+}
+
+export function groupGovernanceConfirmationRequiredResult(
+  payload: ArkmeConversationalConfirmationRequired,
+): ToolExecutionResult {
+  const text = JSON.stringify(payload)
+  // This is a local non-execution, not an owner result. MCP success values
+  // must keep the server's output schema; never forge a successful empty batch.
+  return {
+    isError: true,
+    content: [{ type: 'text', text }],
+    error: { message: text, info: { name: 'ArkmeConfirmationRequired', code: 'ARKME_CONFIRMATION_REQUIRED' } },
+  }
+}
+
+function validateGroupGovernanceArguments(schema: Record<string, unknown>, args: unknown): void {
+  let supported = true
+  try {
+    assertSupportedJsonSchema(schema)
+  } catch {
+    supported = false
+  }
+  if (supported) {
+    const violations = validateJsonSchemaValue(schema, args, '')
+    if (violations.length > 0) throw new ToolArgsError(violations)
+    return
+  }
+  // Fallback structural check when an upstream MCP schema uses extended JSON Schema vocabulary (e.g. union types).
+  if (args === null || typeof args !== 'object' || Array.isArray(args)) {
+    throw new ToolArgsError(['arguments must be an object'])
+  }
+  const items = (args as { items?: unknown }).items
+  if (!Array.isArray(items)) {
+    throw new ToolArgsError(['missing required property "items"'])
+  }
 }
 
 /**
@@ -33,8 +77,7 @@ export async function executeGroupGovernanceConfirmed<T>(input: {
   presentation?: GroupGovernancePresentation | undefined
   execute: () => Promise<T>
 }): Promise<ArkmeConversationalConfirmationRequired | T> {
-  const violations = validateJsonSchemaValue(input.definition.parameters, input.arguments, '')
-  if (violations.length > 0) throw new ToolArgsError(violations)
+  validateGroupGovernanceArguments(input.definition.parameters, input.arguments)
   if (input.agent === undefined) throw new Error('群治理操作必须在一个真实 DSH Agent 会话中确认')
   const account = await input.presentation?.currentAccount()
   if (input.presentation !== undefined && account === undefined) throw new Error('群治理操作需要当前登录账号')
@@ -54,12 +97,17 @@ export async function executeGroupGovernanceConfirmed<T>(input: {
   })
 }
 
-/** Keep the existing conversational safeguard around official MCP dispatch, without copying tools. */
-export function registerGroupGovernanceConfirmation(ctx: Context, conversation: ArkmeConversationalConfirmation, presentation?: GroupGovernancePresentation): void {
+/** Keep the existing conversational safeguard around legacy direct official MCP dispatch, without copying tools. */
+export function registerGroupGovernanceConfirmation(
+  ctx: Context,
+  conversation: ArkmeConversationalConfirmation,
+  presentation?: GroupGovernancePresentation,
+): void {
   ctx.on('tools/execute', async (execution, next): Promise<ToolExecutionResult> => {
     if (!writes.has(execution.name)) return await next()
     const definition = ctx.tools.get(execution.name)
     if (definition === undefined) return await next()
+    markGroupGovernanceExecutionHandled(execution)
     const result = await executeGroupGovernanceConfirmed({
       name: execution.name,
       definition,
@@ -72,10 +120,7 @@ export function registerGroupGovernanceConfirmation(ctx: Context, conversation: 
       execute: next,
     })
     if (result !== null && typeof result === 'object' && 'isError' in result) return result as ToolExecutionResult
-    const text = JSON.stringify(result)
-    // This is a local non-execution, not an owner result. MCP success values
-    // must keep the server's output schema; never forge a successful empty batch.
-    return { isError: true, content: [{ type: 'text', text }], error: { message: text, info: { name: 'ArkmeConfirmationRequired', code: 'ARKME_CONFIRMATION_REQUIRED' } } }
+    return groupGovernanceConfirmationRequiredResult(result as ArkmeConversationalConfirmationRequired)
   })
 }
 
