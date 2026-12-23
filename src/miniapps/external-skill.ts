@@ -1,4 +1,4 @@
-// PARITY_SPEC: docs/feature-parity/external-agent-miniapp-open-platform.md (跨端对齐必读：外部 Agent 标准 SKILL.md、22 项权限与私有/草稿发布边界)
+// PARITY_SPEC: docs/feature-parity/external-agent-miniapp-open-platform.md (跨端对齐必读：外部 Agent 标准 SKILL.md、对话底部协同挂载范式与私有/草稿发布边界)
 import { ARKME_MINIAPP_LIMITS } from './types.js'
 
 /**
@@ -49,7 +49,7 @@ description: 在外部 AI 编程工具（Claude Code / Cursor / Codex / Antigrav
      - **桌面端与大屏自适应（\`"layout": "responsive"\`）**：凡统计看板、账本/表格、个人维度档案、知识整理、AI 工具、思维导图或宽画布类小程序，推荐在 \`manifest.json#display\` 声明 \`"layout": "responsive"\`（轻打卡与竖屏休闲小游戏保持省略或 \`"compact"\`）。桌面端与大屏宿主将自动以宽屏展开（默认约 \`1120px\`，并支持原位切换紧凑/宽屏/全屏不重载页面），同步提供 \`mp.device.getInfo()\`、\`mp.device.getLayout()\`、\`mp.onEvent('layout.changed', ...)\` 以及根节点 \`data-arkme-host="desktop"\` / \`data-arkme-size-class="compact|medium|expanded"\` / \`--arkme-viewport-width\`。启用 \`arkme-v1\` 时可直接组合 \`.arkme-container\`、\`.arkme-prose\`、\`.arkme-canvas\`、\`.arkme-grid\`、\`.arkme-kpi-grid\`、\`.arkme-split\`、\`.arkme-split-equal\` 与 \`.arkme-toolbar\`（基于标准 Flexbox/Grid 与 \`@media (min-width: 768px)\`，100% 兼容 iOS 15.5+，禁止 \`@container\`/\`:has()\`/\`color-mix()\`）。
      - **推荐消费级体验习惯（非硬阻断，按产品形态选用）**：顶栏由宿主托管（\`mp.ui.setTitle\`，避免双顶栏）；竖屏 \`375–430px\` 无横向溢出（声明 \`responsive\` 时 \`1080px\` 宽屏亦无横溢且缩放保留输入）；触控热区 ≥ \`44px\`；输入框 \`font-size >= 16px\`；底部弹层打开时锁背景滚动；打卡/开关/操作成功可用 \`window.mp?.device?.haptic?.({ style: 'light' | 'success' })\`（免权限，桌面端安全降级）提升原生手感；避免在首页堆砌“测试/手动同步”等工程调试按钮。
 
-## 2. \`window.mp\` 核心能力速查（25 项合法权限 Scope）
+## 2. \`window.mp\` 核心能力域与权限 Scope 速查
 
 | 能力域 | 权限 Scope | 常用方法 | 关键边界 |
 | :--- | :--- | :--- | :--- |
@@ -68,7 +68,41 @@ description: 在外部 AI 编程工具（Claude Code / Cursor / Codex / Antigrav
 | **后台分析管线** | \`pipeline:run\` | \`mp.pipeline.list / trigger / cancel / getStatus\` | 须 \`format_version: 2\`，且与 \`storage:private\` 一同声明（\`default_range: "all"\`） |
 | **可选通知与定时提醒** | \`notification:send\` | \`mp.notification.getPermissionStatus / requestPermission / send / schedule.*\` | **必须声明 \`required: false\` 且 \`default_range: "all"\`**；启动先查状态，拒绝不得阻塞核心功能 |
 | **多人房间与实时信道（一期 + 二期）** | \`room:session\` / \`room:state\` | \`mp.room.getContext / createOpenRoom / shareCurrentRoom / claimSeat / state.* / realtime.*\` | \`default_range: "room"\`；\`room.realtime: true\` 启用 WS+SSE 双模实时帧中继；仅允许与 \`storage:private\` / \`ai:complete\` / \`activity:write\` 共存 |
+| **对话内挂载与持久协同空间（私聊/群聊底部）** | \`conversation:mount\` / \`conversation:state\` | \`mp.conversation.getContext / listMembers / openMountPicker / collection.{query,upsert,delete,sync}\` | \`default_range: "conversation"\`；须配置 \`manifest.json#conversation\`（\`supported_kinds: ["direct","group"]\`）；声明任一 \`conversation:*\` 权限时仅可与 \`storage:private\` / \`ai:complete\` / \`activity:write\` 共存（声明 \`conversation:state\` 须同时声明 \`conversation:mount\`；严禁混用 \`chat:read\` / \`record:*\` / \`room:*\` / \`storage:team\` / \`notification:send\`） |
 | **应用内活动足迹（默认推荐）** | \`activity:write\` | \`mp.activity.capabilities / begin / emit / end\` | **必须声明 \`required: false\` 且 \`default_range: "all"\`**；配合 \`manifest.json#activity_spec\` 使用；仅写本人命名空间、零读取权、未授权静默降级不阻断主流程 |
+
+### 对话底部协同小程序开发范式（\`conversation:mount\` + \`conversation:state\`）
+
+当用户希望把小程序挂载在 **私聊 / 群聊输入框上方胶囊栏**，让对话成员点开即可共同协作（如活动接龙、AA 分账、投票表决、共享清单、轮值排班、记分板）时：
+1. **声明权限与 \`conversation\` 清单块**：
+   \`\`\`json
+   {
+     "permissions": [
+       { "scope": "conversation:mount", "required": true, "default_range": "conversation", "reason": "挂载到所选私聊或群聊底部快捷栏" },
+       { "scope": "conversation:state", "required": true, "default_range": "conversation", "reason": "在当前对话成员间同步共享协同数据" },
+       { "scope": "activity:write", "required": false, "default_range": "all", "reason": "记录个人在本小程序内的操作足迹" }
+     ],
+     "conversation": {
+       "supported_kinds": ["direct", "group"],
+       "default_mount_mode": "selected",
+       "badge_collection": "items",
+       "badge_filter_tag": "status:open",
+       "collections": {
+         "items": {
+           "write_policy": "any_member",
+           "delete_policy": "creator_or_group_owner",
+           "creator_owned_fields": ["title"],
+           "searchable": true,
+           "search_kind": "todo",
+           "emit_chat_cards": true
+         }
+       }
+     }
+   }
+   \`\`\`
+2. **未挂载预览防白屏与协同读写**：
+   - 首屏防护式调用 \`const ctx = await window.mp?.conversation?.getContext?.().catch(() => null)\`（返回 \`{ mounted_in_conversation, conversation_kind, space_id, title_hint, self?: { member_token, display_name, avatar_url, role, is_group_owner, is_self } }\`）。**若 \`!ctx?.mounted_in_conversation || !ctx?.space_id\`（作者尚未挂载到具体对话的独立/桌面预览态），必须正常渲染完整 UI 并用内存或 \`window.mp?.local\` 承载试用交互，顶部温和提示「预览中：添加到对话底部后即可与成员实时共享」，严禁报错或白屏！**
+   - 已绑定 \`space_id\` 时：用 \`await window.mp.conversation.listMembers()\` 读取脱敏成员列表（\`member_token\` + 已代理头像 URL，零原始 \`user_id\`）；用 \`await window.mp.conversation.collection.query({ collection: "items" })\` 查询；单文档写入用 \`await window.mp.conversation.collection.upsert({ collection: "items", doc_id, payload, tags: ["status:open"], search: { title, status_label: "待完成" }, chat_card: { event_kind: "created", display_style: "inline_notice", title } })\`（可选 \`chat_card\` 会在聊天流发出全员可点击直达的居中轻量协同条）；删除用 \`await window.mp.conversation.collection.delete({ collection: "items", doc_id })\`；并监听 \`window.mp?.onEvent?.("conversation.changed", () => reload())\`。
 
 ### 默认接入应用内活动足迹（\`activity:write\` + \`activity_spec\`）
 
@@ -110,12 +144,12 @@ description: 在外部 AI 编程工具（Claude Code / Cursor / Codex / Antigrav
 
 1. 先调 \`get_miniapp_development_contract\` 确认最新限制与权限白名单；
 2. 迭代已有作品前先调 \`query_miniapps({ scope: "mine" })\` 查准确的 \`extension_id\`；
-3. 直接调用 \`publish_miniapp_inline\` 提交 \`app_js\`、\`style_css\`、\`permissions\`（更新已公开小程序传 \`draft_preview: true\`）；
+3. 直接调用 \`publish_miniapp_inline\` 提交 \`app_js\`、\`style_css\`、\`permissions\`（对话底部小程序需同步传入 \`conversation\` 对象；更新已公开小程序传 \`draft_preview: true\`）；
 4. 若返回 \`validation_error_code\`，根据 \`validation_error_message\` 自动修复代码并重调；若返回 \`execution_state: "running"\` 与 \`publish_session_id\`，按 \`retry_after_millis\` 轮询 \`get_miniapp_publish_status\` 直至 \`published\`（切勿重复发起新发布）。
 
 ## 4. 交付与上架边界
 
 - 外部 Agent 仅可推送 **私有版（\`private\`）** 或 **公开小程序的作者隔离预览草稿（\`draft\`）**，**无法直接公开上架到市集**。
 - 发布成功后，请直接告知用户：
-  > **「已私有/草稿发布到你的即我账号（\`extension_id\` / \`vX.Y.Z\`）！请打开即我 App「探索 → 小程序 → 我的」（或桌面端「市集 → 我的」）立即绑定你自己的真实数据体验；确认满意后在小程序信息页点击「公开上架」即可提交审核发布到市集。」**
+  > **「已私有/草稿发布到你的即我账号（\`extension_id\` / \`vX.Y.Z\`）！若为私聊/群聊底部协同小程序，可直接打开目标对话底部『自制小程序 → 挂载我创建的小程序』一键添加到对话底部与成员共享；也可在即我 App『探索 → 小程序 → 我的』（或桌面端『市集 → 我的』）体验并点击『公开上架』提交审核发布到市集。」**
 `

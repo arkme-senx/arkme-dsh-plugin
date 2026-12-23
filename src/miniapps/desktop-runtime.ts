@@ -164,7 +164,7 @@ export type DesktopMiniAppRuntimeInvoke = (
 
 export interface DesktopMiniAppGrantInput {
   scope: string
-  range: 'created_by_app' | 'all' | 'topics' | 'room' | 'selected_teams'
+  range: 'created_by_app' | 'all' | 'topics' | 'room' | 'conversation' | 'selected_teams'
   allowed_topic_uids?: string[]
   /** Internal host-only numeric team IDs (stripped at host-api before returning to renderer). */
   allowed_team_ids?: number[]
@@ -2575,6 +2575,21 @@ export function buildDesktopBridgeScript(
           disconnect: function () { return call('mp.room.realtime.disconnect', {}); },
           getStatus: function () { return call('mp.room.realtime.getStatus', {}); }
         }
+      },
+      conversation: {
+        getContext: function () { return call('mp.conversation.getContext', {}); },
+        getMountSettings: function () { return call('mp.conversation.getMountSettings', {}); },
+        openMountPicker: function () { return call('mp.conversation.openMountPicker', {}); },
+        pickContext: function () { return call('mp.conversation.pickContext', {}); },
+        listSpaces: function (p) { return call('mp.conversation.listSpaces', p || {}); },
+        listMembers: function (p) { return call('mp.conversation.listMembers', p || {}); },
+        collection: {
+          upsert: function (p) { return call('mp.conversation.collection.upsert', p || {}); },
+          delete: function (p) { return call('mp.conversation.collection.delete', p || {}); },
+          query: function (p) { return call('mp.conversation.collection.query', p || {}); },
+          sync: function (p) { return call('mp.conversation.collection.sync', p || {}); },
+          resync: function (p) { return call('mp.conversation.collection.resync', p || {}); }
+        }
       }
     };
   }
@@ -2997,7 +3012,7 @@ export class ArkmeDesktopMiniAppRuntime {
           if (!item || typeof item !== 'object' || Array.isArray(item)) continue
           const g = item as Record<string, unknown>
           const scope = typeof g.scope === 'string' ? g.scope.trim() : ''
-          const range = g.range === 'all' || g.range === 'topics' || g.range === 'created_by_app' || g.range === 'room' || g.range === 'selected_teams'
+          const range = g.range === 'all' || g.range === 'topics' || g.range === 'created_by_app' || g.range === 'room' || g.range === 'conversation' || g.range === 'selected_teams'
             ? g.range
             : undefined
           if (!scope || !range) continue
@@ -3144,6 +3159,12 @@ export class ArkmeDesktopMiniAppRuntime {
       if (g.scope === 'room:session' || g.scope === 'room:state') {
         seen.add(g.scope)
         restored.push({ scope: g.scope, range: 'room' })
+        continue
+      }
+      if (g.scope === 'conversation:mount' || g.scope === 'conversation:state') {
+        if (g.range !== 'conversation' || (Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0) || (Array.isArray(g.allowed_team_ids) && g.allowed_team_ids.length > 0)) continue
+        seen.add(g.scope)
+        restored.push({ scope: g.scope, range: 'conversation' })
         continue
       }
       if (g.range === 'selected_teams' || (Array.isArray(g.allowed_team_ids) && g.allowed_team_ids.length > 0)) continue
@@ -3509,19 +3530,24 @@ export class ArkmeDesktopMiniAppRuntime {
       const isActivityWrite = scope === 'activity:write'
       const isAllOnly = isDesktopAllOnlyGrantScope(scope)
       const isTeamScope = isDesktopTeamRangeGrantScope(scope)
+      const isConversationScope = scope === 'conversation:mount' || scope === 'conversation:state'
       const fallbackRange =
         isAllOnly
           ? 'all'
           : isTeamScope
             ? 'selected_teams'
-            : (scope === 'room:session' || scope === 'room:state' ? 'room' : 'created_by_app')
+            : isConversationScope
+              ? 'conversation'
+              : (scope === 'room:session' || scope === 'room:state' ? 'room' : 'created_by_app')
       return {
         scope,
         default_range: isAllOnly
           ? 'all'
           : isTeamScope
             ? (p.default_range === 'all' ? 'all' : 'selected_teams')
-            : String(p.default_range ?? fallbackRange),
+            : isConversationScope
+              ? 'conversation'
+              : String(p.default_range ?? fallbackRange),
         reason: String(p.reason ?? ''),
         required: isNotification || isActivityWrite ? false : p.required !== false,
       }
@@ -3833,19 +3859,24 @@ export class ArkmeDesktopMiniAppRuntime {
       const isActivityWrite = scope === 'activity:write'
       const isAllOnly = isDesktopAllOnlyGrantScope(scope)
       const isTeamScope = isDesktopTeamRangeGrantScope(scope)
+      const isConversationScope = scope === 'conversation:mount' || scope === 'conversation:state'
       const fallbackRange =
         isAllOnly
           ? 'all'
           : isTeamScope
             ? 'selected_teams'
-            : (scope === 'room:session' || scope === 'room:state' ? 'room' : 'created_by_app')
+            : isConversationScope
+              ? 'conversation'
+              : (scope === 'room:session' || scope === 'room:state' ? 'room' : 'created_by_app')
       return {
         scope,
         default_range: isAllOnly
           ? 'all'
           : isTeamScope
             ? (p.default_range === 'all' ? 'all' : 'selected_teams')
-            : String(p.default_range ?? fallbackRange),
+            : isConversationScope
+              ? 'conversation'
+              : String(p.default_range ?? fallbackRange),
         reason: String(p.reason ?? ''),
         required: isNotification || isActivityWrite ? false : p.required !== false,
       }
@@ -3969,6 +4000,12 @@ export class ArkmeDesktopMiniAppRuntime {
       if (g.scope === 'room:session' || g.scope === 'room:state') {
         seen.add(g.scope)
         out.push({ scope: g.scope, range: 'room' })
+        continue
+      }
+      if (g.scope === 'conversation:mount' || g.scope === 'conversation:state') {
+        if (g.range !== 'conversation' || (Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0) || (Array.isArray(g.allowed_team_ids) && g.allowed_team_ids.length > 0)) continue
+        seen.add(g.scope)
+        out.push({ scope: g.scope, range: 'conversation' })
         continue
       }
       if (g.range === 'selected_teams' || (Array.isArray(g.allowed_team_ids) && g.allowed_team_ids.length > 0)) continue
@@ -4178,10 +4215,12 @@ export class ArkmeDesktopMiniAppRuntime {
             sanitized.push(cloneWireGrant(existing))
             continue
           }
-          const range: 'created_by_app' | 'all' | 'room' =
-            isDesktopAllOnlyGrantScope(p.scope) || p.default_range === 'all'
-              ? 'all'
-              : (p.scope === 'room:session' || p.scope === 'room:state' ? 'room' : 'created_by_app')
+          const range: 'created_by_app' | 'all' | 'room' | 'conversation' =
+            p.scope === 'room:session' || p.scope === 'room:state'
+              ? 'room'
+              : p.scope === 'conversation:mount' || p.scope === 'conversation:state'
+                ? 'conversation'
+                : (isDesktopAllOnlyGrantScope(p.scope) || p.default_range === 'all' ? 'all' : 'created_by_app')
           sanitized.push({ scope: p.scope, range })
         }
       } else {
@@ -4228,6 +4267,17 @@ export class ArkmeDesktopMiniAppRuntime {
           }
           if (scope === 'room:session' || scope === 'room:state') {
             sanitized.push({ scope, range: 'room' })
+            continue
+          }
+          if (scope === 'conversation:mount' || scope === 'conversation:state') {
+            if (
+              g.range !== 'conversation' ||
+              (Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0) ||
+              (Array.isArray(g.allowed_team_ids) && g.allowed_team_ids.length > 0)
+            ) {
+              throw new Error(`${scope} 权限仅支持 range="conversation"`)
+            }
+            sanitized.push({ scope, range: 'conversation' })
             continue
           }
           if (g.range === 'selected_teams' || (Array.isArray(g.allowed_team_ids) && g.allowed_team_ids.length > 0)) {
@@ -5126,6 +5176,12 @@ export class ArkmeDesktopMiniAppRuntime {
     }
     if (method.startsWith('mp.room.')) {
       return errReply('bridge_unsupported', '一期多人联机房间暂仅支持在即我 iOS 客户端内使用，桌面预览模式仅支持单机与大厅预览')
+    }
+    if (method === 'mp.conversation.getContext') {
+      return okReply({ mounted_in_conversation: false, space_id: '', conversation_kind: '', title_hint: '' })
+    }
+    if (method.startsWith('mp.conversation.')) {
+      return errReply('bridge_unsupported', '桌面独立预览模式未绑定具体私聊或群聊空间，请在即我对话底部挂载后体验成员实时协同')
     }
 
     return errReply('method_not_found', `Desktop preview does not support bridge method: ${method}`)
