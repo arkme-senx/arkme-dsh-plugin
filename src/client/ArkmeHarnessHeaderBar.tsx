@@ -23,6 +23,7 @@ export interface ArkmeHarnessHeaderBarProps {
  */
 export function ArkmeHarnessHeaderBar({
   accountScope,
+  onReturnHome,
   onOpenFullArko,
   onOpenCloudThread,
   onOpenDshSession,
@@ -38,9 +39,31 @@ export function ArkmeHarnessHeaderBar({
   )
   const displayName = arkoPresentationName(profileSnapshot.profile)
 
-  return <ArkoConversationHeader owned="arko-harness-header" displayName={displayName} active="local" localOnline
+  return <ArkoConversationHeader owned="arko-harness-header" displayName={`${displayName} · ${tr('本机工作台')}`} active="local" localOnline
+    showExecutionTabs={false}
     onSelectCloud={onOpenFullArko} onSelectLocal={() => undefined}
     actions={<>
+      <button
+        type="button"
+        data-arkme-feedback="neutral"
+        data-arkme-harness-return-home="true"
+        onClick={onReturnHome}
+        style={{
+          height: 28,
+          padding: '0 10px',
+          borderRadius: 8,
+          border: '1px solid var(--dsw-alias-border-soft, rgba(23,25,28,.1))',
+          background: 'transparent',
+          color: 'inherit',
+          font: 'inherit',
+          fontSize: 12,
+          fontWeight: 500,
+          cursor: 'pointer',
+          whiteSpace: 'nowrap',
+        }}
+      >
+        {tr('← 回到首页')}
+      </button>
       <ArkoWorkroomStrip
         items={unified.stripItems}
         onSelectItem={item => {

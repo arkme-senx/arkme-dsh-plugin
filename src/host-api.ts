@@ -2673,6 +2673,13 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
     case 'arko.pending.prepare': await service.arkoPrepareTurn(params.turn as import('./arko-turn-contract.js').ArkmeArkoPendingTurn); return {saved:true}
     case 'arko.pending.acknowledge': await service.arkoAcknowledgeTurn(stringParam(params,'clientTurnUid'),optionalPositiveIntegerParam(params,'expectedUserId'));return {saved:true}
     case 'arko.profile': return await service.arkoProfile()
+    case 'arko.profile.thinking-mode': {
+      const rawMode = stringParam(params, 'thinkingMode').trim().toLowerCase()
+      if (rawMode !== 'auto' && rawMode !== 'fast' && rawMode !== 'deep') {
+        throw new ArkmePluginError('arko-thinking-mode-invalid', '思考模式参数无效', false, 400)
+      }
+      return await service.arkoUpdateThinkingMode(rawMode, requestSignal)
+    }
     case 'arko.local-mark.capabilities': return await service.arkoLocalMarkCapabilities(stringParam(params, 'sourceRef'), requestSignal)
     case 'arko.local-mark.list': return await service.arkoLocalMarks(stringParam(params, 'sourceRef'), stringListParam(params, 'markRefs'), requestSignal)
     case 'arko.local-mark.change': return await service.changeArkoLocalMark(stringParam(params, 'sourceRef'), stringParam(params, 'markRef'), params.change as import('./message-annotations.js').MessageUnderlineChange, requestSignal)
@@ -2810,6 +2817,30 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       const replyToAssistantMsgId = optionalPositiveIntegerParam(params, 'replyToAssistantMsgId')
       const replyToRunUid = stringParam(params, 'replyToRunUid')
       const modelRouteKey = stringParam(params, 'modelRouteKey')
+      const rawThinkingMode = stringParam(params, 'thinkingMode').trim().toLowerCase()
+      const thinkingMode = rawThinkingMode === 'auto' || rawThinkingMode === 'fast' || rawThinkingMode === 'deep'
+        ? rawThinkingMode
+        : undefined
+      const rawExecutionMode = stringParam(params, 'executionMode').trim().toLowerCase()
+      const executionMode = rawExecutionMode === 'auto'
+        || rawExecutionMode === 'cloud'
+        || rawExecutionMode === 'local'
+        || rawExecutionMode === 'cloud_workspace'
+        ? rawExecutionMode
+        : undefined
+      const selfRuntimeRef = stringParam(params, 'selfRuntimeRef').trim()
+      const rawLocalEngineState = stringParam(params, 'localEngineState').trim().toLowerCase()
+      const normalizedLocalEngineState = rawLocalEngineState === 'not-installed' ? 'not_installed' : rawLocalEngineState
+      const localEngineState = (
+        normalizedLocalEngineState === 'ready'
+        || normalizedLocalEngineState === 'idle'
+        || normalizedLocalEngineState === 'starting'
+        || normalizedLocalEngineState === 'not_installed'
+        || normalizedLocalEngineState === 'downloading'
+        || normalizedLocalEngineState === 'installing'
+        || normalizedLocalEngineState === 'failed'
+      ) ? normalizedLocalEngineState : undefined
+      const executionModesSupported = params.executionModesSupported === true
       const companionScreenContext = params.companionScreenContext && typeof params.companionScreenContext === 'object' && !Array.isArray(params.companionScreenContext)
         ? params.companionScreenContext as Record<string, unknown>
         : undefined
@@ -2821,6 +2852,11 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         ...(sessionId === undefined ? {} : { sessionId }),
         ...(clientTurnUid === '' ? {} : { clientTurnUid }),
         ...(modelRouteKey === '' ? {} : { modelRouteKey }),
+        ...(thinkingMode === undefined ? {} : { thinkingMode }),
+        ...(executionMode === undefined ? {} : { executionMode }),
+        ...(selfRuntimeRef === '' ? {} : { selfRuntimeRef }),
+        ...(localEngineState === undefined ? {} : { localEngineState }),
+        ...(executionModesSupported ? { executionModesSupported: true } : {}),
         ...(replyToRunUid === '' ? {} : { replyToRunUid }),
         ...(replyToAssistantMsgId === undefined ? {} : { replyToAssistantMsgId }),
         ...(companionScreenContext === undefined ? {} : { companionScreenContext }),

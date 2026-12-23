@@ -2621,6 +2621,17 @@ recordingAnalysisV1: true,
     return profile
   }
 
+  async arkoUpdateThinkingMode(
+    thinkingMode: import('./types.js').ArkmeArkoThinkingMode,
+    signal?: AbortSignal,
+  ): Promise<ArkmeArkoProfile> {
+    const { userId } = await this.runtime.requireSession()
+    const profile = await this.arko.arkoUpdateThinkingMode(thinkingMode, signal)
+    void this.directory.rememberSpecial({ arkoProfile: profile }, userId).catch(() => undefined)
+    this.publishArkoProfile(userId, profile)
+    return profile
+  }
+
   async arkoPersona(signal?: AbortSignal): Promise<ArkmeArkoPersona> {
     const { userId } = await this.runtime.requireSession()
     const persona = await this.arko.arkoPersona(signal)

@@ -11,7 +11,9 @@ import { randomUUID } from 'node:crypto'
 import {
   ARKO_INPUT_FILE_MAX_BYTES,
   isAllowedArkoInputFileMime,
+  isValidArkoExecutionMode,
   isValidArkoPendingTurn,
+  isValidArkoThinkingMode,
   type ArkmeArkoPendingTurn,
   type ArkmeArkoStoredTurn,
 } from '../arko-turn-contract.js'
@@ -24,8 +26,10 @@ import type {
   ArkmeArkoConversationSummary,
   ArkmeArkoDelegationOrigin,
   ArkmeArkoDelegatedHandoffMeta,
+  ArkmeArkoExecutionMode,
   ArkmeArkoHistoryItem,
   ArkmeArkoHistoryPage,
+  ArkmeArkoLocalEngineState,
   ArkmeArkoModelCatalog,
   ArkmeArkoModelOption,
   ArkmeArkoPersona,
@@ -33,6 +37,7 @@ import type {
   ArkmeArkoRunProjection,
   ArkmeArkoRunStatus,
   ArkmeArkoSession,
+  ArkmeArkoThinkingMode,
   ArkmeArkoWorkroomReportCard,
   ArkmeArkoWorkroomStatus,
   ArkmeTimelineItem,
@@ -125,13 +130,20 @@ function joinUrlWithQuery(baseUrl: string, path: string, query: Record<string, s
   return url.toString()
 }
 
-function arkoProfileFromData(data: Record<string, unknown>): ArkmeArkoProfile {
+function normalizeArkoThinkingModeFromWire(raw: unknown): ArkmeArkoThinkingMode {
+  const normalized = stringValue(raw).trim().toLowerCase()
+  if (normalized === 'fast' || normalized === 'deep') return normalized
+  return 'auto'
+}
+
+export function arkoProfileFromData(data: Record<string, unknown>): ArkmeArkoProfile {
   const displayName = stringValue(data.display_name).trim()
   const version = numberValue(data.version)
   if (displayName === '' || !Number.isSafeInteger(version) || version < 0) {
     throw new ArkmePluginError('arko-profile-contract-invalid', 'Arko 资料响应不完整', true, 502)
   }
-  return { displayName, version }
+  const thinkingMode = normalizeArkoThinkingModeFromWire(data.thinking_mode)
+  return { displayName, version, thinkingMode }
 }
 
 function arkoModelRouteKey(value: unknown): string {
@@ -167,7 +179,7 @@ function arkoModelOptionFromData(value: unknown): ArkmeArkoModelOption {
   }
 }
 
-function arkoModelCatalogFromData(data: Record<string, unknown>): ArkmeArkoModelCatalog {
+export function arkoModelCatalogFromData(data: Record<string, unknown>): ArkmeArkoModelCatalog {
   const defaultRouteKey = arkoModelRouteKey(data.default_route_key)
   const effectiveRouteKey = arkoModelRouteKey(data.effective_route_key)
   const selectionSource = stringValue(data.selection_source)
@@ -182,7 +194,14 @@ function arkoModelCatalogFromData(data: Record<string, unknown>): ArkmeArkoModel
       : !routeKeys.has(effectiveRouteKey) || selected.length !== 1 || selected[0]?.routeKey !== effectiveRouteKey)) {
     throw new ArkmePluginError('arko-model-contract-invalid', 'Arko 模型目录响应无效', true, 502)
   }
-  return { defaultRouteKey, effectiveRouteKey, selectionSource, options }
+  return {
+    defaultRouteKey,
+    effectiveRouteKey,
+    selectionSource,
+    cloudWorkspaceSupported: booleanValue(data.cloud_workspace_supported),
+    executionModesSupported: booleanValue(data.execution_modes_supported),
+    options,
+  }
 }
 
 function parsedJsonRecord(value: unknown): Record<string, unknown> {
@@ -535,6 +554,54 @@ export class ArkoService {
     const profile = arkoProfileFromData(data)
     this.cacheArkoProfileDisplayName(session.userId, profile)
     return profile
+  }
+
+  async arkoUpdateThinkingMode(thinkingMode: ArkmeArkoThinkingMode, signal?: AbortSignal): Promise<ArkmeArkoProfile> {
+    if (!isValidArkoThinkingMode(thinkingMode)) {
+      throw new ArkmePluginError('arko-thinking-mode-invalid', '思考模式参数无效', false, 400)
+    }
+    const session = await this.runtime.requireSession()
+    let baseRaw = await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>(
+      '/api/v1/agent/profile/query',
+      {},
+      session,
+      signal,
+    )
+    for (let attempt = 0; ; attempt += 1) {
+      const validatedBase = arkoProfileFromData(baseRaw)
+      const result = await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>(
+        '/api/v1/agent/profile/update',
+        {
+          expected_version: validatedBase.version,
+          display_name: validatedBase.displayName,
+          tone: stringValue(baseRaw.tone),
+          tone_note: stringValue(baseRaw.tone_note),
+          call_me: stringValue(baseRaw.call_me),
+          about_me: stringValue(baseRaw.about_me),
+          thinking_mode: thinkingMode,
+        },
+        session,
+        signal,
+      )
+      const outcome = stringValue(result.outcome).trim().toLowerCase()
+      const nestedProfile = optionalRecord(result.profile)
+      if (outcome === 'version_conflict') {
+        if (nestedProfile && attempt === 0) {
+          baseRaw = nestedProfile
+          continue
+        }
+        throw new ArkmePluginError('arko-thinking-mode-version-conflict', '偏好设置已在其他设备更新，请重试', true, 409)
+      }
+      if (outcome !== '' && outcome !== 'updated') {
+        throw new ArkmePluginError('arko-thinking-mode-update-failed', '思考模式保存失败，请重试', false, 400)
+      }
+      const targetRaw = nestedProfile ?? result
+      const profile = arkoProfileFromData(
+        targetRaw.thinking_mode !== undefined ? targetRaw : { ...targetRaw, thinking_mode: thinkingMode },
+      )
+      this.cacheArkoProfileDisplayName(session.userId, profile)
+      return profile
+    }
   }
 
   /** The profile with the identity and preferences text the cloud renders for this computer. */
@@ -988,6 +1055,11 @@ export class ArkoService {
       clientTurnUid?: string
       waitMillis?: number
       modelRouteKey?: string
+      thinkingMode?: ArkmeArkoThinkingMode
+      executionMode?: ArkmeArkoExecutionMode
+      selfRuntimeRef?: string
+      localEngineState?: ArkmeArkoLocalEngineState
+      executionModesSupported?: boolean
       replyToRunUid?: string
       replyToAssistantMsgId?: number
       imageFileRefs?: readonly string[]
@@ -1110,8 +1182,23 @@ export class ArkoService {
           source: 'dsh_agent',
           ...(delegatedScope ? { dsh_session_id: delegatedScope } : {}),
         })
-    const clientContext = this.desktopClientContext()
+    const clientContext = this.desktopClientContext(
+      options.executionModesSupported === true
+        ? {
+            selfRuntimeRef: options.selfRuntimeRef,
+            localEngineState: options.localEngineState,
+          }
+        : undefined,
+    )
     const sanitizedScreenContext = sanitizeDesktopCompanionScreenContext(options.companionScreenContext)
+    const thinkingMode = options.thinkingMode !== undefined && isValidArkoThinkingMode(options.thinkingMode)
+      ? options.thinkingMode
+      : undefined
+    const executionMode = options.executionModesSupported === true
+      && options.executionMode !== undefined
+      && isValidArkoExecutionMode(options.executionMode)
+      ? options.executionMode
+      : undefined
     const body: Record<string, unknown> = {
       model: 2,
       session_id: sessionId,
@@ -1130,6 +1217,8 @@ export class ArkoService {
         ...(uploadedInputFile ? ['dsh.arko.input-attachment.v1'] : []),
       ],
       ...(clientContext === undefined ? {} : { client_context: clientContext }),
+      ...(thinkingMode === undefined ? {} : { thinking_mode: thinkingMode }),
+      ...(executionMode === undefined ? {} : { execution_mode: executionMode }),
       ...(sanitizedScreenContext === undefined ? {} : { companion_screen_context: sanitizedScreenContext }),
       ...(options.delegatedCreationSource === undefined ? {} : { delegated_creation_source: options.delegatedCreationSource }),
       ...(attachments.length === 0 ? {} : {
@@ -1256,7 +1345,10 @@ export class ArkoService {
 
   private cachedPluginVersion: string | null | undefined = undefined
 
-  desktopClientContext(): ArkmeDesktopClientContext | undefined {
+  desktopClientContext(runtimeContext?: {
+    selfRuntimeRef?: string | undefined
+    localEngineState?: string | undefined
+  }): ArkmeDesktopClientContext | undefined {
     if (this.cachedPluginVersion === undefined) {
       try {
         this.cachedPluginVersion = readInstalledPluginVersion()
@@ -1271,6 +1363,8 @@ export class ArkoService {
       pluginVersion: this.cachedPluginVersion ?? undefined,
       hostVersion: this.runtime.config.appVersion,
       environment: this.runtime.config.environment,
+      selfRuntimeRef: runtimeContext?.selfRuntimeRef,
+      localEngineState: runtimeContext?.localEngineState,
     })
   }
 

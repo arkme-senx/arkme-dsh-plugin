@@ -842,7 +842,7 @@ export function ArkmePersistentWorkspace({
   }, [contactsAccountKey, contactsMiniAppEnabled, contactsMode])
   const webLockedHarness = !startupAuthGateEnabled() && authState.auth?.status !== 'authenticated'
   const harnessVisible = ui.mode === 'harness' || webLockedHarness
-  const nativeHome = ui.mode === 'arko-home' && ui.arkoHomeExecutionMode === 'local' && !webLockedHarness
+  const nativeHome = false
   useEffect(() => {
     if (typeof document === 'undefined') return
     const started = (event: Event) => {
@@ -969,7 +969,7 @@ export function ArkmePersistentWorkspace({
     }}>
       {harnessVisible && !webLockedHarness && <ArkmeHarnessHeaderBar
         accountScope={contactsAccountKey}
-        onReturnHome={() => { arkmeUi.setArkoHomeExecutionMode('local'); arkmeUi.showArkoHome({ resetVisit: true }) }}
+        onReturnHome={() => { arkmeUi.showArkoHome({ resetVisit: true }) }}
         onOpenFullArko={() => { arkmeUi.resumeCloudArko() }}
         onOpenCloudThread={(sessionId, title) => { arkmeUi.showArkoThread(sessionId, title) }}
         onOpenDshSession={targetId => {

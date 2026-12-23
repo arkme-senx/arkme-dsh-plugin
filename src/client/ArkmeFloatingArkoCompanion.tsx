@@ -17,9 +17,12 @@ const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffec
 import { ARKO_IMAGE_DRAFT_LIMIT, ARKO_IMAGE_DRAFT_MAX_BYTES, ARKO_IMAGE_MIME_TYPES } from '../arko-image-contract.js'
 import { ARKO_INPUT_FILE_MAX_BYTES, isAllowedArkoInputFileMime } from '../arko-turn-contract.js'
 import { ArkmeClientError, createArkmeSdk } from '../sdk/index.js'
-import type { ArkmeArkoAskResult, ArkmeArkoRunStatus } from '../types.js'
+import type { ArkmeArkoAskResult, ArkmeArkoProfile, ArkmeArkoRunStatus } from '../types.js'
 import type { ArkmeArkoMessagePage } from '../arko-history-contract.js'
 import { callArkme } from './api.js'
+import { ArkoThinkingModePill } from './ArkoComposerModePills.js'
+import { useArkoThinkingMode } from './arko-execution-preferences.js'
+import { arkmeArkoProfileStore } from './arko-profile-store.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { extractDesktopTaskFormLinks, isValidDesktopTaskShareCode, type DesktopExtractedTaskFormLink, type DesktopTaskFormLinkExtraction } from './arko-task-link.js'
 import { arkmeAuthStore } from './auth-store.js'
@@ -2181,6 +2184,21 @@ export function ArkmeFloatingArkoCompanion({
   const isAuthenticated = authRecord !== undefined
   const userId = authRecord?.userId
   const accountKey = authRecord ? `${authRecord.environment}:${authRecord.userId}` : ''
+  const thinking = useArkoThinkingMode(accountKey || undefined, userId)
+
+  useEffect(() => {
+    arkmeArkoProfileStore.activateUser(userId)
+    if (!userId || !accountKey) return
+    const current = arkmeArkoProfileStore.getSnapshot()
+    if (current.userId === userId && current.profile !== undefined) return
+    const controller = new AbortController()
+    void callArkme<ArkmeArkoProfile>('arko.profile', undefined, controller.signal)
+      .then(profile => {
+        if (!controller.signal.aborted) arkmeArkoProfileStore.setProfile(userId, profile)
+      })
+      .catch(() => undefined)
+    return () => { controller.abort() }
+  }, [accountKey, userId])
 
   const [eligible, setEligible] = useState(true)
   const [panelOpen, setPanelOpen] = useState(surface === 'quick-window')
@@ -3245,6 +3263,7 @@ export function ArkmeFloatingArkoCompanion({
         ...(userId ? { expectedUserId: userId } : {}),
         ...(imageFileRefs.length > 0 ? { imageFileRefs } : {}),
         ...(inputFileRef ? { inputFileRef } : {}),
+        thinkingMode: thinking.mode,
         companionScreenContext: screenContext,
       }, controller.signal)
       if (accountKeyRef.current !== turnOwner) return
@@ -4726,6 +4745,22 @@ export function ArkmeFloatingArkoCompanion({
             {attachmentNotice && (
               <div style={{ fontSize: 11, color: arkmeTheme.secondary, lineHeight: 1.4 }}>
                 {attachmentNotice}
+              </div>
+            )}
+
+            {taskPhase === 'unmounted' && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <ArkoThinkingModePill
+                  compact
+                  mode={thinking.mode}
+                  disabled={sending || composerDisabled}
+                  onChange={next => { void thinking.selectMode(next) }}
+                />
+                {thinking.error && (
+                  <span role="alert" style={{ fontSize: 11, color: arkmeTheme.danger, lineHeight: 1.35 }}>
+                    {thinking.error}
+                  </span>
+                )}
               </div>
             )}
 
