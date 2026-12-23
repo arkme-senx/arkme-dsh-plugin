@@ -840,6 +840,7 @@ export class ArkmeService {
     return await this.teamApp.readCachedBootstrapAvatars(session, signal, maxBytes)
   }
   async resolveMiniAppTeamGrantRefs(teamRefs: readonly string[], signal?: AbortSignal) { return await this.teamApp.resolveMiniAppTeamRefs(teamRefs, signal) }
+  async resolveMiniAppDeepLinkTeamHint(hint: { teamId?: number; teamJotmoId?: string }, signal?: AbortSignal) { return await this.teamApp.resolveMiniAppDeepLinkTeamHint(hint, signal) }
   async resolveMiniAppTeamGrantRefGroups(groups: readonly (readonly string[])[], signal?: AbortSignal) { return await this.teamApp.resolveMiniAppTeamRefGroups(groups, signal) }
   async projectMiniAppGrantedTeamRefs(input: { grantsByScope: ReadonlyMap<string, readonly number[]>; candidateTeamRefs?: readonly string[] }, signal?: AbortSignal) { return await this.teamApp.projectMiniAppGrantedTeamRefs(input, signal) }
   async worldSuggestions(input: import('./world-suggestions-contract.js').WorldSuggestionsRequest, signal?: AbortSignal) { return this.worldSuggestionsOwner.execute(input, signal) }

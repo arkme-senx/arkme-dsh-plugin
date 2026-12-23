@@ -177,6 +177,7 @@ const expectedPublicMethods = [
   'saveSelfRoleAvatar', 'listSelfRoles', 'createSelfRole', 'updateSelfRole', 'deleteSelfRole',
   'bindSelfRole', 'unbindSelfRole', 'rebindSelfRole',
   'retryPending', 'extensionPost', 'extensionRuntimeInvoke', 'memoryContext', 'recordingSnapshot',
+  'resolveMiniAppDeepLinkTeamHint',
 ].sort()
 
 const expectedServiceFiles = [

@@ -4813,6 +4813,9 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       const shareRef = stringParam(params, 'shareRef').trim()
       const launchSource = stringParam(params, 'launchSource').trim()
       const launchTeamRef = stringParam(params, 'launchTeamRef').trim()
+      const rawTeamHint = params.launchTeamHint && typeof params.launchTeamHint === 'object' && !Array.isArray(params.launchTeamHint)
+        ? params.launchTeamHint as Record<string, unknown>
+        : undefined
       const rawLaunchParams = params.launchParams && typeof params.launchParams === 'object' && !Array.isArray(params.launchParams)
         ? params.launchParams as Record<string, unknown>
         : undefined
@@ -4821,6 +4824,14 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         const filtered: Record<string, unknown> = {}
         for (const [key, value] of Object.entries(rawLaunchParams)) {
           if (isSensitiveTeamIdLaunchParamKey(key)) continue
+          const lowerKey = key.trim().toLowerCase()
+          if (
+            rawTeamHint !== undefined &&
+            launchTeamRef === '' &&
+            (lowerKey === 'team_jotmo_id' || lowerKey === 'teamjotmoid')
+          ) {
+            continue
+          }
           filtered[key] = value
         }
         if (Object.keys(filtered).length > 0) launchParams = filtered
@@ -4841,6 +4852,29 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
               err instanceof Error ? err.message : String(err),
             )
           }
+        }
+      } else if (rawTeamHint !== undefined) {
+        const rawTeamId = rawTeamHint.teamId
+        const rawTeamJotmoId = typeof rawTeamHint.teamJotmoId === 'string' ? rawTeamHint.teamJotmoId.trim() : ''
+        const teamId = typeof rawTeamId === 'number' && Number.isSafeInteger(rawTeamId) && rawTeamId > 0 ? rawTeamId : undefined
+        const teamJotmoId = rawTeamJotmoId !== '' && /^[a-zA-Z0-9._-]{1,64}$/.test(rawTeamJotmoId) ? rawTeamJotmoId : undefined
+        if (teamId === undefined && teamJotmoId === undefined) {
+          throw new ArkmePluginError('miniapp-deeplink-team-invalid', '链接中的团队标识无效', false, 400)
+        }
+        if (typeof service.resolveMiniAppDeepLinkTeamHint !== 'function') {
+          throw new ArkmePluginError('miniapp-deeplink-team-unavailable', '当前桌面服务暂不支持核验深链团队权限', true, 503)
+        }
+        const resolvedHint = await service.resolveMiniAppDeepLinkTeamHint(
+          {
+            ...(teamId === undefined ? {} : { teamId }),
+            ...(teamJotmoId === undefined ? {} : { teamJotmoId }),
+          },
+          requestSignal,
+        )
+        launchParams = {
+          ...(launchParams ?? {}),
+          team_id: String(resolvedHint.teamId),
+          ...(resolvedHint.teamJotmoId ? { team_jotmo_id: resolvedHint.teamJotmoId } : {}),
         }
       }
       if (extensionId === '') {

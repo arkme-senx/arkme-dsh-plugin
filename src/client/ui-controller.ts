@@ -1,4 +1,5 @@
 import type { TeamChannel, TeamConversation } from '../team-app-contract.js'
+import type { MiniAppLaunchTeamHint } from '../miniapp-deeplink.js'
 import { ARKME_DSH_INPUT_TOPIC_KIND, isArkmeDSHInputTopic } from '../topic-policy.js'
 import type { TeamWorldTarget } from '../team-world-contract.js'
 import type { ExploreItem, ExploreModule } from '../explore-contract.js'
@@ -203,6 +204,7 @@ export interface ArkmeMiniAppOpenRequest {
   extensionId: string
   launchParams?: Record<string, string>
   launchTeamRef?: string
+  launchTeamHint?: MiniAppLaunchTeamHint
   launchSource?: string
   accountKey?: string
   shareUrl?: string
@@ -303,6 +305,7 @@ export class ArkmeUiController {
     const extensionId = request.extensionId.trim()
     if (extensionId === '') throw new TypeError('小程序 ID 不能为空')
     const launchTeamRef = request.launchTeamRef?.trim()
+    const launchTeamHint = request.launchTeamHint
     const launchSource = request.launchSource?.trim()
     const accountKey = request.accountKey?.trim()
     const shareUrl = request.shareUrl?.trim()
@@ -315,6 +318,7 @@ export class ArkmeUiController {
         extensionId,
         ...(request.launchParams === undefined ? {} : { launchParams: { ...request.launchParams } }),
         ...(launchTeamRef ? { launchTeamRef } : {}),
+        ...(launchTeamHint === undefined ? {} : { launchTeamHint: { ...launchTeamHint } }),
         ...(launchSource ? { launchSource } : {}),
         ...(accountKey ? { accountKey } : {}),
         ...(shareUrl ? { shareUrl } : {}),
