@@ -765,6 +765,109 @@ describe('legacy team-codex cleanup migration', () => {
     expect(existsSync(instB)).toBe(false)
   })
 
+  it('preserves bridge.py for shell assignment and --script= retained hooks, keeps v1 approval across transient EACCES, and rejects post-capture v1 races (R4 F1/F2/F3)', () => {
+    // 1. R4 F1: Shell variable assignment and --script= option referencing managed bridge.py
+    for (const makeCmd of [
+      (bp: string) => `BRIDGE=${bp}; python3 "$BRIDGE" enroll 123`,
+      (bp: string) => `wrapper --script=${bp}`,
+    ]) {
+      const root = makeTempDir()
+      const stateDir = join(root, 'state')
+      const legacyDir = join(stateDir, 'team-codex')
+      const codexDir = join(root, '.codex')
+      mkdirSync(legacyDir, { recursive: true })
+      mkdirSync(codexDir, { recursive: true })
+      const bridgePath = join(legacyDir, 'bridge.py')
+      writeFileSync(bridgePath, '# legacy', 'utf8')
+      writeFileSync(join(codexDir, 'hooks.json'), JSON.stringify({
+        hooks: { Stop: [{ hooks: [{ type: 'command', command: makeCmd(bridgePath) }] }] },
+      }, null, 2))
+      const report = runLegacyTeamCodexCleanup({ stateDirectory: stateDir, codexHome: codexDir, now: () => 9600 })
+      expect(report.status).toBe('retry')
+      expect(report.reason).toBe('retained-hook-references-bridge')
+      expect(existsSync(bridgePath)).toBe(true)
+    }
+
+    // 2. R4 F2: Transient claim.json read failure (chmod 000) during retry MUST NOT revoke valid v1 approval
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const root = makeTempDir()
+      const stateDir = join(root, 'state')
+      const legacyDir = join(stateDir, 'team-codex')
+      const instDir = join(legacyDir, SAMPLE_UUID)
+      const codexDir = join(root, '.codex')
+      mkdirSync(instDir, { recursive: true })
+      mkdirSync(codexDir, { recursive: true })
+      const bridgePath = join(legacyDir, 'bridge.py')
+      const claimPath = join(instDir, 'claim.json')
+      writeFileSync(bridgePath, '#!/usr/bin/env python3\n', 'utf8')
+      writeFileSync(claimPath, JSON.stringify({ sessionId: 'sess_transient_eacces_1', title: 'v1', at: 1700000004000 }), 'utf8')
+      const hooksPath = join(codexDir, 'hooks.json')
+      writeFileSync(hooksPath, JSON.stringify({
+        hooks: {
+          Stop: [
+            { hooks: [{ type: 'command', command: `'/usr/bin/python3' '${bridgePath}' record` }] },
+            { hooks: [{ type: 'command', command: `python3 '${bridgePath}' enroll 123` }] },
+          ],
+        },
+      }, null, 2))
+
+      // Run 1: strips v1 hook, records claim-bound v1 approval, enters retry due to retained enroll hook
+      const r1 = runLegacyTeamCodexCleanup({ stateDirectory: stateDir, codexHome: codexDir, now: () => 9610 })
+      expect(r1.status).toBe('retry')
+      expect(r1.hooksRemoved).toBe(1)
+
+      // Run 2: user clears enroll hook, but claim.json hits transient permission error (chmod 000)
+      writeFileSync(hooksPath, JSON.stringify({ hooks: {} }, null, 2))
+      chmodSync(claimPath, 0o000)
+      restrictedDirs.push(claimPath)
+      const r2 = runLegacyTeamCodexCleanup({ stateDirectory: stateDir, codexHome: codexDir, now: () => 9620 })
+      expect(r2.status).toBe('retry')
+      expect(existsSync(bridgePath)).toBe(true)
+
+      // Run 3: permissions restored; preserved v1 approval completes cleanup cleanly
+      chmodSync(claimPath, 0o600)
+      const r3 = runLegacyTeamCodexCleanup({ stateDirectory: stateDir, codexHome: codexDir, now: () => 9630 })
+      expect(r3.status).toBe('done')
+      expect(existsSync(bridgePath)).toBe(false)
+      expect(existsSync(instDir)).toBe(false)
+    }
+
+    // 3. R4 F3: New or replaced v1 claim written AFTER approval capture on first run MUST NOT be deleted
+    const root3 = makeTempDir()
+    const stateDir3 = join(root3, 'state')
+    const legacyDir3 = join(stateDir3, 'team-codex')
+    const inst3a = join(legacyDir3, SAMPLE_UUID)
+    const inst3b = join(legacyDir3, SAMPLE_UUID_2)
+    const codexDir3 = join(root3, '.codex')
+    mkdirSync(join(inst3a, 'inbox'), { recursive: true })
+    mkdirSync(codexDir3, { recursive: true })
+    const bridgePath3 = join(legacyDir3, 'bridge.py')
+    writeFileSync(bridgePath3, '#!/usr/bin/env python3\n', 'utf8')
+    writeFileSync(join(inst3a, 'claim.json'), JSON.stringify({ sessionId: 'sess_orig_v1_0001', title: 'orig', at: 1700000005000 }), 'utf8')
+    writeFileSync(join(codexDir3, 'hooks.json'), JSON.stringify({
+      hooks: { Stop: [{ hooks: [{ type: 'command', command: `'/usr/bin/python3' '${bridgePath3}' record` }] }] },
+    }, null, 2))
+
+    const racedV1 = runLegacyTeamCodexCleanup({
+      stateDirectory: stateDir3,
+      codexHome: codexDir3,
+      now: () => 9640,
+      onAfterV1ApprovalCapture: () => {
+        // Mutate existing claim AND create a brand-new v1 instance from another HOME
+        writeFileSync(join(inst3a, 'claim.json'), JSON.stringify({ sessionId: 'sess_replaced_v1_99', title: 'new', at: 1700000006000 }), 'utf8')
+        mkdirSync(join(inst3b, 'inbox'), { recursive: true })
+        writeFileSync(join(inst3b, 'claim.json'), JSON.stringify({ sessionId: 'sess_other_home_v1', title: 'other', at: 1700000006000 }), 'utf8')
+        writeFileSync(join(inst3b, 'inbox', 'ev.json'), '{}', 'utf8')
+      },
+    })
+    expect(racedV1.status).toBe('retry')
+    expect(racedV1.reason).toBe('uncovered-codex-home-binding')
+    expect(existsSync(bridgePath3)).toBe(true)
+    expect(existsSync(join(inst3a, 'claim.json'))).toBe(true)
+    expect(existsSync(join(inst3b, 'claim.json'))).toBe(true)
+    expect(existsSync(join(inst3b, 'inbox', 'ev.json'))).toBe(true)
+  })
+
   it('never executes startup cleanup under Vitest even when CODEX_HOME is inherited, unless explicitly opted in (R1 F5)', async () => {
     const root = makeTempDir()
     const stateDir = join(root, 'state')

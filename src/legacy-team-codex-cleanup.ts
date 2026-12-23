@@ -29,6 +29,8 @@ export interface LegacyTeamCodexCleanupOptions {
   onBeforeScriptsRemove?: () => void
   /** Optional deterministic test hook invoked immediately before cleaning each audited UUID instance. */
   onBeforeInstanceRemove?: (instanceId: string) => void
+  /** Optional deterministic test hook invoked between capturing v1 claim approvals and auditing bindings. */
+  onAfterV1ApprovalCapture?: () => void
 }
 
 export interface LegacyTeamCodexCleanupReport {
@@ -66,12 +68,6 @@ type LegacyHookMatch =
   | { kind: 'v1_root' }
   | { kind: 'v1_instance'; instanceId: string }
   | { kind: 'v2'; instanceId: string; homeKey: string }
-
-interface V1CoverageEvidence {
-  rootHookClearedInThisRun: boolean
-  clearedInstanceIdsInThisRun: ReadonlySet<string>
-  approvedClaims: readonly PersistedV1ClaimApproval[]
-}
 
 interface InstanceBindingAudit {
   coveredInstanceIds: Set<string>
@@ -403,7 +399,7 @@ function textReferencesManagedBridgeRoot(text: string, roots: readonly string[],
     const targetRoot = caseInsensitive ? root.toLowerCase() : root
     const escapedRoot = targetRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
     const rootBridgeRe = new RegExp(
-      `(?:^|[\\s'"\`(/])${escapedRoot}(?:/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?/bridge\\.py(?:$|[\\s'"\`\\);|&<>])`,
+      `(?:^|[\\s'"\`(=;:|&])${escapedRoot}(?:/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?/bridge\\.py(?:$|[\\s'"\`\\);|&<>])`,
       caseInsensitive ? 'i' : '',
     )
     if (rootBridgeRe.test(haystack)) return true
@@ -414,24 +410,33 @@ function textReferencesManagedBridgeRoot(text: string, roots: readonly string[],
 /**
  * Check whether a retained (non-removed) hook command still references a managed `bridge.py` script
  * inside `legacyDir` that `removeManagedScripts` would otherwise delete (e.g. compound shell commands,
- * `bash -c` wrappers, or non-target subcommands such as `enroll`, including apostrophe-containing paths).
- * External unrelated `bridge.py` paths return false.
+ * `VAR=...` / `--flag=...` assignments, `bash -c` wrappers, or non-target subcommands such as `enroll`,
+ * including apostrophe-containing paths). External unrelated `bridge.py` paths return false.
  */
 function retainedCommandReferencesManagedBridge(command: string, legacyDir: string): boolean {
   if (!command.toLowerCase().includes('bridge.py')) return false
 
   const roots = collectManagedLegacyRoots(legacyDir)
 
+  const checkWord = (word: string): boolean => {
+    if (matchManagedBridgeScriptPath(word, legacyDir).matched) return true
+    const eqIdx = word.indexOf('=')
+    if (eqIdx > 0 && eqIdx + 1 < word.length) {
+      const rhs = word.slice(eqIdx + 1)
+      if (matchManagedBridgeScriptPath(rhs, legacyDir).matched) return true
+    }
+    return false
+  }
+
   // 1. Check leniently tokenized words (preserves literal apostrophes from POSIX `'"'"'` quoting).
   for (const word of extractShellWordsLenient(command)) {
-    if (matchManagedBridgeScriptPath(word, legacyDir).matched) return true
-    // Also handle nested `bash -c "..."` payloads that themselves contain quoted commands.
+    if (checkWord(word)) return true
     if (word.toLowerCase().includes('bridge.py') && textReferencesManagedBridgeRoot(word, roots, legacyDir)) {
       return true
     }
     if (word.toLowerCase().includes('bridge.py')) {
       for (const nested of extractShellWordsLenient(word)) {
-        if (matchManagedBridgeScriptPath(nested, legacyDir).matched) return true
+        if (checkWord(nested)) return true
       }
     }
   }
@@ -604,33 +609,50 @@ function pruneStillPresentV1Approvals(
 ): PersistedV1ClaimApproval[] {
   if (approvals.length === 0) return []
   const legacyInspection = inspectPathNoFollow(legacyDir)
-  if (legacyInspection.state !== 'exists' || !legacyInspection.stat.isDirectory() || legacyInspection.stat.isSymbolicLink()) {
+  if (legacyInspection.state === 'missing') {
     return []
   }
-  const actualById = new Map<string, string>()
-  try {
-    for (const entry of readdirSync(legacyDir, { withFileTypes: true, encoding: 'utf8' })) {
-      if (!entry.isDirectory() || entry.isSymbolicLink() || !UUID_DIR_RE.test(entry.name)) continue
-      const claimPath = join(legacyDir, entry.name, 'claim.json')
-      const st = inspectPathNoFollow(claimPath)
-      if (st.state === 'exists' && st.stat.isFile() && !st.stat.isSymbolicLink() && st.stat.size <= MAX_CLAIM_FILE_BYTES) {
-        try {
-          actualById.set(entry.name.toLowerCase(), sha256Buffer(readFileSync(claimPath)))
-        } catch {
-          // Ignore unreadable claim while pruning.
-        }
-      }
-    }
-  } catch {
+  // Keep approvals intact when legacyDir cannot be verified due to transient access errors.
+  if (legacyInspection.state === 'error' || !legacyInspection.stat.isDirectory() || legacyInspection.stat.isSymbolicLink()) {
     return Array.from(approvals)
   }
-  return approvals.filter(item => actualById.get(item.instanceId) === item.claimSha256)
+
+  const kept: PersistedV1ClaimApproval[] = []
+  for (const item of approvals) {
+    const claimPath = join(legacyDir, item.instanceId, 'claim.json')
+    const claimInspection = inspectPathNoFollow(claimPath)
+    if (claimInspection.state === 'missing') {
+      // Confirmed deleted: revoke approval.
+      continue
+    }
+    if (
+      claimInspection.state === 'error'
+      || claimInspection.stat.isSymbolicLink()
+      || !claimInspection.stat.isFile()
+      || claimInspection.stat.size > MAX_CLAIM_FILE_BYTES
+    ) {
+      // Transient error or unverifiable state: preserve approval for retry (final delete still verifies hash).
+      kept.push(item)
+      continue
+    }
+    try {
+      const actualHash = sha256Buffer(readFileSync(claimPath))
+      if (actualHash === item.claimSha256) {
+        kept.push(item)
+      }
+      // Confirmed digest mismatch: revoke stale approval.
+    } catch {
+      // Transient read error (e.g. EACCES/EIO): preserve approval until claim can be verified.
+      kept.push(item)
+    }
+  }
+  return kept
 }
 
 function auditInstanceBindings(
   legacyDir: string,
   currentHomeKey: string,
-  v1Evidence: V1CoverageEvidence,
+  approvedV1Claims: readonly PersistedV1ClaimApproval[],
 ): InstanceBindingAudit {
   const coveredInstanceIds = new Set<string>()
   const uncoveredInstanceIds = new Set<string>()
@@ -687,16 +709,12 @@ function auditInstanceBindings(
         }
       } else if (isLegacyV1Claim(parsed)) {
         // Real v1 `connect()` wrote `{ sessionId, title, at }` with no `version` or `homeKey`.
-        // Require either a v1 hook cleared in THIS run or an active retry approval matching this exact claim hash.
+        // Unify first-run and retry checks strictly on exact `(homeKey, instanceId, claimSha256)` approval.
         const claimSha256 = sha256Buffer(claimBytes)
-        const hasRetryApproval = v1Evidence.approvedClaims.some(
+        const hasApproval = approvedV1Claims.some(
           item => item.homeKey === normalizedHomeKey && item.instanceId === normalizedId && item.claimSha256 === claimSha256,
         )
-        if (
-          v1Evidence.rootHookClearedInThisRun
-          || v1Evidence.clearedInstanceIdsInThisRun.has(normalizedId)
-          || hasRetryApproval
-        ) {
+        if (hasApproval) {
           coveredInstanceIds.add(entry.name)
         } else {
           uncoveredInstanceIds.add(entry.name)
@@ -1227,18 +1245,15 @@ export function runLegacyTeamCodexCleanup(options: LegacyTeamCodexCleanupOptions
     const newlyApproved = captureNewV1ClaimApprovals(legacyDir, currentHomeKey, removedV1RootHook, removedV1InstanceIds)
     pendingV1Claims = mergeV1ClaimApprovals(pendingV1Claims, newlyApproved)
   }
+  options.onAfterV1ApprovalCapture?.()
 
   // If any retained hook still references our managed bridge.py, preserve managed scripts and request retry.
   if (retainedHookReferencesBridge) {
     return makeRetry('retained-hook-references-bridge', true, hooksRemoved, hooksBackupPath, 0)
   }
 
-  // Step 2: Snapshot & audit instance bindings (v2 `claim.json.homeKey` + claim-bound v1 coverage).
-  const bindingAudit = auditInstanceBindings(legacyDir, currentHomeKey, {
-    rootHookClearedInThisRun: removedV1RootHook,
-    clearedInstanceIdsInThisRun: removedV1InstanceIds,
-    approvedClaims: pendingV1Claims,
-  })
+  // Step 2: Snapshot & audit instance bindings (v2 `claim.json.homeKey` + exact claimSha256-bound v1 approvals).
+  const bindingAudit = auditInstanceBindings(legacyDir, currentHomeKey, pendingV1Claims)
   const hasUncoveredBindings = bindingAudit.uncoveredInstanceIds.size > 0 || bindingAudit.hasUnreadableClaim
 
   // Re-verify BOTH hooks.json AND instance bindings right before touching managed scripts.
