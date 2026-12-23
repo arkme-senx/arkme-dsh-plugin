@@ -801,6 +801,10 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
       shareMiniApp: () => uiShareMiniApp(client),
       saveImage: (params: { data_url: string; filename?: string }) => client.request<{ saved: boolean }>('mp.ui.saveImage', params),
       openTaskForm: (params: { code: string }) => uiOpenTaskForm(client, params),
+      openEvidence: (params: Parameters<NonNullable<ArkmeMiniAppSDK['ui']['openEvidence']>>[0]) =>
+        client.request<Awaited<ReturnType<NonNullable<ArkmeMiniAppSDK['ui']['openEvidence']>>>>('mp.ui.openEvidence', params),
+      openMiniApp: (params: Parameters<NonNullable<ArkmeMiniAppSDK['ui']['openMiniApp']>>[0]) =>
+        client.request<Awaited<ReturnType<NonNullable<ArkmeMiniAppSDK['ui']['openMiniApp']>>>>('mp.ui.openMiniApp', params),
       close: () => uiClose(client),
     },
     ai: {
@@ -876,6 +880,16 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
         search: (params: { query: string; limit?: number; page_cursor?: string; start_date?: string; end_date?: string; timezone?: string }) => client.request('mp.data.record.search', params),
         batchGet: (params: { record_uids: string[] }) => client.request('mp.data.record.batchGet', params),
         create: (params: { items: Array<{ item_id: string; idempotency_key: string; text_content: string; send_at: number; title?: string; container?: { kind: 'topic' | 'unclassified'; topic_uid?: string } }> }) => client.request('mp.data.record.create', params),
+      },
+      stats: {
+        summary: (params?: Record<string, unknown>) => client.request('mp.data.stats.summary', params ?? {}),
+        activeTime: (params?: Record<string, unknown>) => client.request('mp.data.stats.activeTime', params ?? {}),
+        longRecords: (params?: Record<string, unknown>) => client.request('mp.data.stats.longRecords', params ?? {}),
+        keywords: (params?: Record<string, unknown>) => client.request('mp.data.stats.keywords', params ?? {}),
+        keywordRecords: (params: { snapshot_id: string; keyword_id: string; from_at?: number; to_at?: number; tz_offset_minutes?: number; cursor?: string; limit?: number }) => client.request('mp.data.stats.keywordRecords', params),
+      },
+      calendar: {
+        buckets: (params: { start_date: string; end_date: string; topic_uid?: string; include_descendants?: boolean; granularity?: 'day' | 'week' | 'month'; timezone?: string }) => client.request('mp.data.calendar.buckets', params),
       },
       person: {
         resolve: (params: { items: Array<{ item_id: string; query: string; limit?: number; page_cursor?: string }> }) => client.request('mp.data.person.resolve', params),

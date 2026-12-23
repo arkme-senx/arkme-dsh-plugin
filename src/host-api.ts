@@ -5007,6 +5007,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       }
       const extensionId = stringParam(params, 'extensionId').trim()
       const systemSlug = stringParam(params, 'systemSlug').trim()
+      const version = stringParam(params, 'version').trim()
       const shareRef = stringParam(params, 'shareRef').trim()
       const launchSource = stringParam(params, 'launchSource').trim()
       const launchTeamRef = stringParam(params, 'launchTeamRef').trim()
@@ -5087,6 +5088,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         const opened = await miniAppDesktopRuntime.openCloud({
           ...(extensionId === '' ? {} : { extensionId }),
           ...(systemSlug === '' ? {} : { systemSlug }),
+          ...(version === '' ? {} : { version }),
           ...(shareRef === '' ? {} : { shareRef }),
           ...(launchSource === '' ? {} : { launchSource }),
           ...(launchParams === undefined ? {} : { launchParams }),
@@ -5191,6 +5193,22 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         sessionId,
         ...(visitId === '' ? {} : { visitId }),
         ...(launchSource === '' ? {} : { launchSource }),
+      })
+    }
+    case 'miniapps.desktop.update-launch-params': {
+      if (!miniAppDesktopRuntime) {
+        return { updated: false, launchParams: {} }
+      }
+      const sessionId = stringParam(params, 'sessionId').trim()
+      if (sessionId === '') {
+        return { updated: false, launchParams: {} }
+      }
+      const rawLp = params.launchParams && typeof params.launchParams === 'object' && !Array.isArray(params.launchParams)
+        ? (params.launchParams as Record<string, unknown>)
+        : undefined
+      return miniAppDesktopRuntime.updateLaunchParams({
+        sessionId,
+        ...(rawLp === undefined ? {} : { launchParams: rawLp }),
       })
     }
     case 'miniapps.desktop.close': {

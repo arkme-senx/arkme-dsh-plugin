@@ -16,7 +16,7 @@ import { tr } from '../locale.js'
 import { arkmeTheme as theme } from '../arkme-theme.js'
 import type { CSSProperties } from 'react'
 export const exploreIcons = {statistics:ChartBar,profile:IdentificationCard,relations:UsersThree,goals:Target,anniversaries:Gift,world:GlobeHemisphereWest,location:MapPin}
-export function ExploreNavigation({style,active,current,locked,compact=false}:{style:CSSProperties;active:boolean;current?:ExploreModule|'world'|'statistics'|undefined;locked:boolean;compact?:boolean}) {
+export function ExploreNavigation({style,active,current,locked,compact=false}:{style:CSSProperties;active:boolean;current?:ExploreModule|'world'|undefined;locked:boolean;compact?:boolean}) {
   const locationOpen=useSyncExternalStore(arkmeUi.subscribe,()=>arkmeUi.getViewSnapshot().locationOpen===true,()=>false)
   const [openMode,setOpenMode]=useState<'hover'|'click'|'keyboard'|null>(null),[position,setPosition]=useState({left:0,top:0})
   const open=openMode!==null

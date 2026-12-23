@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/statistics-miniapp-platform.md (跨端对齐必读：官方即我统计小程序按账号单例窗口键与跨窗 launch.params/openEvidence 广播)
 // PARITY_SPEC: docs/feature-parity/miniapp-desktop-window.md
 // PARITY_SPEC: docs/feature-parity/miniapp-page-deeplink.md (跨端对齐必读：桌面端小程序窗口键隔离与深链团队上下文透传)
 import type { MiniAppLaunchTeamHint } from '../miniapp-deeplink.js'
@@ -13,7 +14,165 @@ import {
   resolveMiniAppPlayerGeometry,
   type MiniAppPlayerShellGeometry,
 } from './miniapp-player-layout.js'
+import { isOfficialStatisticsMiniAppId } from './statistics-miniapp-config.js'
 import { arkmeUi } from './ui-controller.js'
+
+export const MINIAPP_HOST_EVENTS_CHANNEL = 'arkme.miniapp.host-events.v1'
+
+export interface OfficialStatsPendingLaunchParams {
+  seq: number
+  updatedAt: number
+  windowKey: string
+  accountKey: string
+  extensionId: string
+  launchParams: Record<string, string>
+}
+
+export type MiniAppHostBroadcastEvent =
+  | {
+      type: 'launch-params'
+      accountKey: string
+      extensionId: string
+      launchParams: Record<string, string>
+      windowKey?: string
+      seq?: number
+      updatedAt?: number
+    }
+  | {
+      type: 'open-record-evidence'
+      accountKey: string
+      recordUid: string
+    }
+  | {
+      type: 'open-miniapp'
+      accountKey: string
+      extensionId: string
+      version?: string
+      launchParams?: Record<string, string>
+    }
+
+const OFFICIAL_STATS_LAUNCH_STORAGE_PREFIX = 'arkme.miniapp.official-stats-launch.v1:'
+const latestOfficialStatsLaunchByWindowKey = new Map<string, OfficialStatsPendingLaunchParams>()
+let officialStatsLaunchSeqCounter = 0
+
+export function recordLatestOfficialStatsLaunchParams(input: {
+  accountKey: string
+  windowKey: string
+  extensionId: string
+  launchParams: Record<string, string>
+}): OfficialStatsPendingLaunchParams {
+  officialStatsLaunchSeqCounter += 1
+  const updatedAt = Date.now()
+  const seq = updatedAt * 1000 + (officialStatsLaunchSeqCounter % 1000)
+  const entry: OfficialStatsPendingLaunchParams = {
+    seq,
+    updatedAt,
+    windowKey: input.windowKey,
+    accountKey: input.accountKey,
+    extensionId: input.extensionId.trim(),
+    launchParams: { ...input.launchParams },
+  }
+  latestOfficialStatsLaunchByWindowKey.set(input.windowKey, entry)
+  try {
+    globalThis.localStorage?.setItem(
+      `${OFFICIAL_STATS_LAUNCH_STORAGE_PREFIX}${input.windowKey}`,
+      JSON.stringify(entry),
+    )
+  } catch {
+    // Ignore restricted WebStorage environments.
+  }
+  return entry
+}
+
+export function readLatestOfficialStatsLaunchParams(
+  windowKey: string,
+  minUpdatedAtMs = 0,
+): OfficialStatsPendingLaunchParams | undefined {
+  let candidate = latestOfficialStatsLaunchByWindowKey.get(windowKey)
+  try {
+    const raw = globalThis.localStorage?.getItem(`${OFFICIAL_STATS_LAUNCH_STORAGE_PREFIX}${windowKey}`)
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<OfficialStatsPendingLaunchParams> | null
+      if (
+        parsed &&
+        parsed.windowKey === windowKey &&
+        typeof parsed.seq === 'number' &&
+        typeof parsed.updatedAt === 'number' &&
+        typeof parsed.accountKey === 'string' &&
+        typeof parsed.extensionId === 'string' &&
+        parsed.launchParams &&
+        typeof parsed.launchParams === 'object' &&
+        !Array.isArray(parsed.launchParams)
+      ) {
+        const cleanLp = normalizeMiniAppLaunchParams(parsed.launchParams) ?? {}
+        if (!candidate || parsed.seq > candidate.seq) {
+          candidate = {
+            seq: parsed.seq,
+            updatedAt: parsed.updatedAt,
+            windowKey,
+            accountKey: parsed.accountKey,
+            extensionId: parsed.extensionId,
+            launchParams: cleanLp,
+          }
+          latestOfficialStatsLaunchByWindowKey.set(windowKey, candidate)
+        }
+      }
+    }
+  } catch {
+    // Ignore parse/storage errors.
+  }
+  if (!candidate || candidate.updatedAt < minUpdatedAtMs) {
+    return undefined
+  }
+  return candidate
+}
+
+const localMiniAppHostEventListeners = new Set<(event: MiniAppHostBroadcastEvent) => void>()
+
+export function publishMiniAppHostEvent(event: MiniAppHostBroadcastEvent): void {
+  for (const listener of localMiniAppHostEventListeners) {
+    try {
+      listener(event)
+    } catch {
+      // Ignore listener errors.
+    }
+  }
+  if (typeof BroadcastChannel !== 'function') return
+  try {
+    const channel = new BroadcastChannel(MINIAPP_HOST_EVENTS_CHANNEL)
+    channel.postMessage(event)
+    channel.close()
+  } catch {
+    // Restricted environments without BroadcastChannel fall back to in-process listeners.
+  }
+}
+
+export function subscribeMiniAppHostEvents(
+  listener: (event: MiniAppHostBroadcastEvent) => void,
+): () => void {
+  localMiniAppHostEventListeners.add(listener)
+  let channel: BroadcastChannel | undefined
+  if (typeof BroadcastChannel === 'function') {
+    try {
+      channel = new BroadcastChannel(MINIAPP_HOST_EVENTS_CHANNEL)
+      channel.onmessage = (msg: MessageEvent) => {
+        const data = msg.data as MiniAppHostBroadcastEvent | null
+        if (!data || typeof data !== 'object' || typeof data.type !== 'string') return
+        listener(data)
+      }
+    } catch {
+      channel = undefined
+    }
+  }
+  return () => {
+    localMiniAppHostEventListeners.delete(listener)
+    try {
+      channel?.close()
+    } catch {
+      // Ignore close errors.
+    }
+  }
+}
 
 export const WINDOW_UNIFIED_HEADER_HEIGHT_PX = 36
 export const WINDOW_NATIVE_HEADER_HEIGHT_PX = 34
@@ -218,6 +377,7 @@ export function buildMiniAppWindowKey(
     sourceKind?: 'local' | 'cloud'
     extensionId?: string
     systemSlug?: string
+    version?: string
     launchParams?: Record<string, unknown>
     launchTeamHint?: MiniAppLaunchTeamHint
     launchTeamRef?: string
@@ -227,13 +387,17 @@ export function buildMiniAppWindowKey(
   const acct = accountKey.trim() || 'default'
   const slug = input.systemSlug?.trim() ?? ''
   const ext = slug !== '' ? `system:${slug}` : (input.extensionId?.trim() ?? '')
+  const verSuffix = slug === '' && input.version?.trim() ? `@${input.version.trim()}` : ''
   if (input.sourceKind === 'local') {
     return `local:${acct}:${ext}`.slice(0, 512)
+  }
+  if (slug === '' && isOfficialStatisticsMiniAppId(ext, acct)) {
+    return `cloud:${acct}:${ext}${verSuffix}`.slice(0, 512)
   }
   const paramsKey = input.singleInstance === true ? '' : canonicalMiniAppLaunchParamsKey(input.launchParams)
   const teamScope = canonicalTeamScopeKey(input.launchParams, input.launchTeamHint, input.launchTeamRef)
   const suffix = teamScope === '' ? paramsKey : `${teamScope}|${paramsKey}`
-  return `cloud:${acct}:${ext}:${suffix}`.slice(0, 512)
+  return `cloud:${acct}:${ext}${verSuffix}:${suffix}`.slice(0, 512)
 }
 
 export function computeMiniAppWindowBoundsFromGeometry(
@@ -313,6 +477,7 @@ export type OpenMiniAppExperienceResult =
 export async function openMiniAppInWindowOrFallback(input: {
   extensionId?: string
   systemSlug?: string
+  version?: string
   launchSource?: string
   launchTeamRef?: string
   launchTeamHint?: MiniAppLaunchTeamHint
@@ -325,9 +490,11 @@ export async function openMiniAppInWindowOrFallback(input: {
   teamAccentColor?: string
   signal?: AbortSignal
 }): Promise<OpenMiniAppExperienceResult> {
+  const cleanVersion = input.version?.trim()
   const openParams = {
     ...(input.extensionId === undefined ? {} : { extensionId: input.extensionId }),
     ...(input.systemSlug === undefined ? {} : { systemSlug: input.systemSlug }),
+    ...(cleanVersion ? { version: cleanVersion } : {}),
     ...(input.launchSource === undefined ? {} : { launchSource: input.launchSource }),
     ...(input.launchTeamRef === undefined ? {} : { launchTeamRef: input.launchTeamRef }),
     ...(input.launchTeamHint === undefined ? {} : { launchTeamHint: input.launchTeamHint }),
@@ -362,6 +529,7 @@ export async function openMiniAppInWindowOrFallback(input: {
     sourceKind: 'cloud',
     ...(input.extensionId === undefined ? {} : { extensionId: input.extensionId }),
     ...(input.systemSlug === undefined ? {} : { systemSlug: input.systemSlug }),
+    ...(cleanVersion ? { version: cleanVersion } : {}),
     ...(input.launchParams === undefined ? {} : { launchParams: input.launchParams }),
     ...(input.launchTeamHint === undefined ? {} : { launchTeamHint: input.launchTeamHint }),
     ...(input.launchTeamRef === undefined ? {} : { launchTeamRef: input.launchTeamRef }),
@@ -381,9 +549,28 @@ export async function openMiniAppInWindowOrFallback(input: {
       throw new DOMException('Aborted', 'AbortError')
     }
 
-    if (!singleInstanceWithParams) {
+    const isOfficialStats = input.extensionId !== undefined && isOfficialStatisticsMiniAppId(input.extensionId, acct)
+    if (isOfficialStats || !singleInstanceWithParams) {
       const focused = await bridge.focusExisting(acct, initialWindowKey).catch(() => false)
       if (focused) {
+        if (input.launchParams !== undefined && isOfficialStats && input.extensionId) {
+          const cleanLp = normalizeMiniAppLaunchParams(input.launchParams) ?? {}
+          const recorded = recordLatestOfficialStatsLaunchParams({
+            accountKey: acct,
+            windowKey: initialWindowKey,
+            extensionId: input.extensionId.trim(),
+            launchParams: cleanLp,
+          })
+          publishMiniAppHostEvent({
+            type: 'launch-params',
+            windowKey: initialWindowKey,
+            seq: recorded.seq,
+            updatedAt: recorded.updatedAt,
+            accountKey: acct,
+            extensionId: input.extensionId.trim(),
+            launchParams: cleanLp,
+          })
+        }
         return { mode: 'window', reused: true }
       }
     }
@@ -407,6 +594,7 @@ export async function openMiniAppInWindowOrFallback(input: {
     const finalWindowKey = buildMiniAppWindowKey(acct, {
       sourceKind: session.sourceKind,
       extensionId: session.extensionId,
+      ...(cleanVersion ? { version: cleanVersion } : {}),
       ...(session.systemSlug ? { systemSlug: session.systemSlug } : input.systemSlug ? { systemSlug: input.systemSlug } : {}),
       ...((session.launchParams ?? input.launchParams) === undefined
         ? {}
@@ -419,6 +607,24 @@ export async function openMiniAppInWindowOrFallback(input: {
     if (finalWindowKey !== initialWindowKey && !singleInstanceWithParams) {
       const focusedByFinal = await bridge.focusExisting(acct, finalWindowKey).catch(() => false)
       if (focusedByFinal) {
+        if ((session.launchParams ?? input.launchParams) !== undefined && isOfficialStatisticsMiniAppId(session.extensionId)) {
+          const cleanLp = normalizeMiniAppLaunchParams(session.launchParams ?? input.launchParams) ?? {}
+          const recorded = recordLatestOfficialStatsLaunchParams({
+            accountKey: acct,
+            windowKey: finalWindowKey,
+            extensionId: session.extensionId,
+            launchParams: cleanLp,
+          })
+          publishMiniAppHostEvent({
+            type: 'launch-params',
+            windowKey: finalWindowKey,
+            seq: recorded.seq,
+            updatedAt: recorded.updatedAt,
+            accountKey: acct,
+            extensionId: session.extensionId,
+            launchParams: cleanLp,
+          })
+        }
         void callArkme('miniapps.desktop.close', { sessionId: session.sessionId }).catch(() => undefined)
         return { mode: 'window', reused: true }
       }
@@ -557,9 +763,31 @@ export function bindMiniAppWindowMainHost(): () => void {
     }).catch(() => undefined)
   })
 
+  const stopHostEvents = subscribeMiniAppHostEvents((event) => {
+    const currentAccount = miniAppAccountKey()
+    if (!currentAccount || event.accountKey !== currentAccount) return
+    if (event.type === 'open-record-evidence') {
+      if (typeof event.recordUid === 'string' && event.recordUid.trim() !== '') {
+        arkmeUi.openEvidenceRecord(event.recordUid.trim())
+      }
+      return
+    }
+    if (event.type === 'open-miniapp') {
+      if (typeof event.extensionId === 'string' && /^mp-[0-9a-f]{32}$/.test(event.extensionId.trim())) {
+        arkmeUi.openMiniApp({
+          extensionId: event.extensionId.trim(),
+          ...(event.version?.trim() ? { version: event.version.trim() } : {}),
+          launchSource: 'miniapp',
+          ...(event.launchParams ? { launchParams: event.launchParams } : {}),
+        })
+      }
+    }
+  })
+
   return () => {
     stopAuth()
     stopPrefill()
     stopClosed()
+    stopHostEvents()
   }
 }
