@@ -1121,10 +1121,14 @@ export class TeamAppService {
     const omitSenderPrefix = activityWon || isArkmeMutedPreviewText(preview)
     const hasUnreadMention = num(unread.unread_count) > 0 && chatUnreadMentionState(unread) === true
     const latestPreviewState = normalizeLatestPreviewState(presentation.latest_preview_state ?? presentation.latestPreviewState)
+    const readSequence = typeof unread.read_seq === 'number' && Number.isSafeInteger(unread.read_seq) && unread.read_seq >= 0
+      ? unread.read_seq
+      : undefined
     return {
       ...source,
       unreadCount: num(unread.unread_count),
       badgeUnreadCount: num(unread.unread_count),
+      ...(readSequence === undefined ? {} : { readSequence }),
       hasUnreadMention,
       unreadMentionKind: hasUnreadMention ? chatUnreadMentionKind(unread) : undefined,
       latestPreview: preview ? (!omitSenderPrefix && sender ? `${sender}：${preview}` : preview) : '',

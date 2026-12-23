@@ -2495,20 +2495,30 @@ export function ArkmeNavigation({
       />
     )
   }
+  const rootDirectoryRowSortKey = (row: (typeof rootDirectoryRows)[number]): string => {
+    if (row.kind === 'notifications') return 'notifications'
+    if (row.kind === 'source') return `source:${arkmeSourceIdentityKey(row.source)}`
+    if (row.kind === 'bot') return `bot:${conversationBotVisibilityKey(row.bot)}`
+    if (row.kind === 'team-folder') return `team-folder:${row.group.key}`
+    return `team:${row.conversation.key}`
+  }
   const orderedDirectoryRows = orderConversationDirectoryRows([
-    ...rootDirectoryRows.map(row => ({ activeAtMillis: row.activeAtMillis, pinned: row.pinned, node: renderConversationDirectoryRow(row) })),
+    ...rootDirectoryRows.map(row => ({ activeAtMillis: row.activeAtMillis, pinned: row.pinned, sortKey: rootDirectoryRowSortKey(row), node: renderConversationDirectoryRow(row) })),
     ...(showWechatImportEntry && wechatImportPinned ? [{
       activeAtMillis: wechatImportDirectory.lastActivatedAtMillis,
       pinned: true,
+      sortKey: 'wechat-import',
       node: renderWechatImportEntry(),
     }] : []),
     ...(showDingTalkArchiveEntry && dingTalkArchivePinned ? [{
       activeAtMillis: dingTalkArchiveDirectory.lastActivatedAtMillis,
       pinned: true,
+      sortKey: 'dingtalk-archive',
       node: renderDingTalkArchiveEntry(),
     }] : []),
     ...builtinDirectoryEntries.map(entry => ({
       activeAtMillis: builtinActivity[entry], pinned: !!builtinPins[entry],
+      sortKey: `builtin:${entry}`,
       node: <div key={`builtin:${entry}`} role="none" style={{ display: 'contents' }}>{renderBuiltinEntry(entry)}</div>,
     })),
   ])

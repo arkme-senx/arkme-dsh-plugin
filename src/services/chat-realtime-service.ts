@@ -84,6 +84,8 @@ export interface PendingChatProjection {
   /** A read-cursor change updates directory facts without changing message bodies. */
   refreshTimeline?: boolean | undefined
   interactionReadCursorChanged?: boolean | undefined
+  /** Server-confirmed read cursor from SSE readCursorAdvanced (never populated from unconfirmed local failure recovery). */
+  confirmedReadSequence?: number | undefined
   /** Same-sequence content changes need the authoritative preview, not a forward-only tail. */
   refreshPreview?: boolean | undefined
   accountUserId?: number | undefined
@@ -752,6 +754,10 @@ export class ChatRealtimeService {
         const local = session.userId === this.attentionOwnerUserId ? this.localReadCursors.get(hint.chatSessionUid) : undefined
         if (local && (local.confirmed >= hint.readSequence || [...local.pending.values()].some(sequence => sequence >= hint.readSequence))) return
         this.scheduleChatSessionProjection(hint.chatSessionUid, hint.readSequence, undefined, false)
+        const pending = this.pendingChatProjections.get(hint.chatSessionUid.trim())
+        if (pending !== undefined && Number.isSafeInteger(hint.readSequence) && hint.readSequence > 0) {
+          pending.confirmedReadSequence = Math.max(pending.confirmedReadSequence ?? 0, hint.readSequence)
+        }
         return
       }
       this.emitChatClientEvent({
@@ -1159,6 +1165,7 @@ export class ChatRealtimeService {
       refreshSource: true,
       refreshTimeline: refreshTimeline || current !== undefined && current.refreshTimeline !== false,
       ...(!refreshTimeline && !refreshPreview || current?.interactionReadCursorChanged === true ? { interactionReadCursorChanged: true } : {}),
+      ...(current?.confirmedReadSequence !== undefined ? { confirmedReadSequence: current.confirmedReadSequence } : {}),
       refreshPreview: refreshPreview || current?.refreshPreview === true,
       minimumActivityAtMillis: Math.max(minimumActivityAtMillis, current?.minimumActivityAtMillis ?? 0),
       previewUpdatedAtMillis: Math.max(previewUpdatedAtMillis, current?.previewUpdatedAtMillis ?? 0),
@@ -1338,6 +1345,7 @@ export class ChatRealtimeService {
         refreshSource: incoming.refreshSource,
         refreshTimeline: incoming.refreshTimeline,
         interactionReadCursorChanged: incoming.interactionReadCursorChanged,
+        ...(incoming.confirmedReadSequence !== undefined ? { confirmedReadSequence: incoming.confirmedReadSequence } : {}),
         refreshPreview: incoming.refreshPreview,
         minimumActivityAtMillis: incoming.minimumActivityAtMillis,
         previewUpdatedAtMillis: incoming.previewUpdatedAtMillis,
@@ -1354,6 +1362,7 @@ export class ChatRealtimeService {
         refreshSource: incoming.refreshSource,
         refreshTimeline: incoming.refreshTimeline,
         interactionReadCursorChanged: incoming.interactionReadCursorChanged,
+        ...(incoming.confirmedReadSequence !== undefined ? { confirmedReadSequence: incoming.confirmedReadSequence } : {}),
         refreshPreview: incoming.refreshPreview,
         minimumActivityAtMillis: incoming.minimumActivityAtMillis,
         previewUpdatedAtMillis: incoming.previewUpdatedAtMillis,
@@ -1376,9 +1385,11 @@ export class ChatRealtimeService {
         nextAttemptAtMillis: Math.max(existing.nextAttemptAtMillis ?? 0, item.nextAttemptAtMillis ?? 0) || undefined,
       })
     }
+    const mergedConfirmedReadSeq = Math.max(current.confirmedReadSequence ?? 0, incoming.confirmedReadSequence ?? 0)
     this.pendingChatProjections.set(uid, {
       latestSequence: Math.max(current.latestSequence, incoming.latestSequence),
       interactionReadCursorChanged: current.interactionReadCursorChanged === true || incoming.interactionReadCursorChanged === true,
+      ...(mergedConfirmedReadSeq > 0 ? { confirmedReadSequence: mergedConfirmedReadSeq } : {}),
       notificationHints: [...byEventUid.values()].slice(-256),
       refreshSource: current.refreshSource !== false || incoming.refreshSource !== false,
       refreshTimeline: current.refreshTimeline !== false || incoming.refreshTimeline !== false,
@@ -1625,7 +1636,39 @@ export class ChatRealtimeService {
         latestSequence: number
       }> = []
         const bundle = previewBundle ?? bundles?.get(uid)
-        if (projection.refreshSource !== false && bundle === undefined) return [[uid, projection] as [string, PendingChatProjection]]
+        if (projection.refreshSource !== false && bundle === undefined) {
+          // Pure team-delegated groups are absent from personal /chats/display-snapshots;
+          // once display-snapshots succeeds without a personal bundle for a read-cursor-only hint,
+          // emit a targeted team.group.read.changed event instead of retrying 3 times.
+          if (
+            bundles !== undefined
+            && projection.refreshPreview !== true
+            && projection.refreshTimeline === false
+            && projection.interactionReadCursorChanged === true
+            && projection.notificationHints.length === 0
+          ) {
+            if (typeof this.source.chatDirectorySourceKey === 'function') {
+              const canonicalChatSourceKey = await this.source.chatDirectorySourceKey(session.userId, uid)
+              if (!this.disposed && ownerGeneration === this.attentionOwnerGeneration) {
+                const confirmedSequence = projection.confirmedReadSequence
+                this.emitChatClientEvent({
+                  type: 'team-invalidated',
+                  revision: this.nextChatClientRevision(),
+                  receiptOnly: true,
+                  change: {
+                    kind: 'team.group.read.changed',
+                    canonicalChatSourceKey,
+                    ...(confirmedSequence !== undefined && Number.isSafeInteger(confirmedSequence) && confirmedSequence > 0
+                      ? { sequence: confirmedSequence }
+                      : {}),
+                  },
+                })
+              }
+            }
+            return []
+          }
+          return [[uid, projection] as [string, PendingChatProjection]]
+        }
         const cacheKey = `${String(session.userId)}:${uid}`
         const timelineItems = timelineProjection?.items ?? []
         try {

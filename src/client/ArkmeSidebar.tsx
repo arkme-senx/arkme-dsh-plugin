@@ -344,7 +344,8 @@ import {
   ArkmeTopicDirectoryPopover, type ArkmeSelfSourcesResolution, type ArkmeTopicCreateOpener,
 } from './ArkmeTopicDirectoryPopover.js'
 import {subscribeTeamWorkspaceChanges} from './team-messaging-events.js'
-import {refreshTeamDirectory} from './team-conversation-directory.js'
+import {applyTeamGroupReadAck, markTeamGroupReadOptimistic, refreshTeamFolders} from './team-conversation-directory.js'
+import {getTeamGroupReadVersion, projectDelegatedSourceRead, shouldAdvanceConversationRead, subscribeTeamGroupReadState, teamGroupCanonicalKey, teamGroupScopeKeyForSource} from './team-group-read-sync.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { ArkmeProductNavigation } from './ArkmeProductNavigation.js'
 import {
@@ -2099,14 +2100,32 @@ export function ArkmeSurface({
     activeSourceKeyRef.current = conversationKey
   }, [conversationKey])
   const sourceIsChat = source?.kind === 'private_chat' || source?.kind === 'group_chat'
-  const getConversationReadSource = useCallback(() => sourceIsChat
-    ? arkmeChatDirectory.getSnapshot().sources.find(row => arkmeSourceIdentityKey(row) === conversationKey) ?? source
-    : source, [sourceIsChat, conversationKey, source])
-  const conversationReadSource = useSyncExternalStore(
-    activeConversation && sourceIsChat ? arkmeChatDirectory.subscribe : NOOP_SUBSCRIBE,
-    getConversationReadSource,
+  const sourceIsDelegatedGroup = source?.kind === 'group_chat' && source.accessKind === 'team_delegation'
+  const getConversationReadSource = useCallback(() => {
+    if (!sourceIsChat || !source) return source
+    if (sourceIsDelegatedGroup) {
+      return authenticatedAccountKey
+        ? projectDelegatedSourceRead(authenticatedAccountKey, source, { includeOptimistic: true })
+        : source
+    }
+    return arkmeChatDirectory.getSnapshot().sources.find(row => arkmeSourceIdentityKey(row) === conversationKey) ?? source
+  }, [sourceIsChat, sourceIsDelegatedGroup, authenticatedAccountKey, conversationKey, source])
+  const personalReadSource = useSyncExternalStore(
+    activeConversation && sourceIsChat && !sourceIsDelegatedGroup ? arkmeChatDirectory.subscribe : NOOP_SUBSCRIBE,
+    () => sourceIsChat && !sourceIsDelegatedGroup
+      ? arkmeChatDirectory.getSnapshot().sources.find(row => arkmeSourceIdentityKey(row) === conversationKey) ?? source
+      : source,
     () => source,
   )
+  const delegatedReadVersion = useSyncExternalStore(
+    activeConversation && sourceIsDelegatedGroup ? subscribeTeamGroupReadState : NOOP_SUBSCRIBE,
+    getTeamGroupReadVersion,
+    getTeamGroupReadVersion,
+  )
+  const conversationReadSource = useMemo(() => {
+    if (!sourceIsDelegatedGroup) return personalReadSource
+    return getConversationReadSource()
+  }, [sourceIsDelegatedGroup, personalReadSource, getConversationReadSource, delegatedReadVersion])
   const [foregroundReadRevision, setForegroundReadRevision] = useState(0)
   useEffect(() => {
     if (!activeConversation || !sourceIsChat || authenticatedUserId === undefined
@@ -3979,16 +3998,42 @@ export function ArkmeSurface({
         return
       }
     }
+    const isDelegated = source.accessKind === 'team_delegation'
+    const canonicalKey = teamGroupCanonicalKey(source)
+    const scopeKey = teamGroupScopeKeyForSource(source)
+    const confirmedReadSeq = current.readSequence ?? 0
     if (current.unreadCount > 0 && current.readSequence !== undefined
       && unreadEntryAttempt.current !== visibleUnreadLocateKey) return
-    if (readSequence <= (current.readSequence ?? 0)) return
     const previous = lastReadAckRef.current
-    if (previous?.queue === readAckQueue && previous.sequence >= readSequence) return
-    if (current.unreadCount <= 0 && current.hasUnreadMention !== true && !arkmeChatDirectory.hasOptimisticRead(source.sourceRef, source.sourceKey, readSequence)) return
+    const lastSubmittedSequence = previous?.queue === readAckQueue ? previous.sequence : undefined
+    const hasOptimistic = !isDelegated && arkmeChatDirectory.hasOptimisticRead(source.sourceRef, source.sourceKey, readSequence)
+    if (!shouldAdvanceConversationRead({
+      readSequence,
+      accessKind: source.accessKind,
+      confirmedReadSequence: confirmedReadSeq,
+      lastSubmittedSequence,
+      unreadCount: current.unreadCount,
+      hasUnreadMention: current.hasUnreadMention,
+      hasOptimisticRead: hasOptimistic,
+      knownLatestSequence: current.latestSequence,
+    })) return
     const ack = { queue: readAckQueue, sequence: readSequence, failed: false }
     lastReadAckRef.current = ack
-    const newlyRead = coverage && coverage.through === current.readSequence
+    const confirmedCurrent = isDelegated
+      ? projectDelegatedSourceRead(authenticatedAccountKey, source, { includeOptimistic: false })
+      : current
+    const newlyRead = coverage && coverage.through === confirmedCurrent.readSequence
       ? coverage.counts[readSequence - coverage.from] : undefined
+    const partialUnreadCount = isDelegated && newlyRead !== undefined && newlyRead > 0 && newlyRead < confirmedCurrent.unreadCount
+      ? confirmedCurrent.unreadCount - newlyRead
+      : undefined
+    const rollbackTeamGroupRead = source.kind === 'group_chat'
+      ? markTeamGroupReadOptimistic(authenticatedAccountKey, canonicalKey, readSequence, {
+          latestSequence: confirmedCurrent.latestSequence,
+          scopeKey,
+          partialUnreadCount,
+        })
+      : undefined
     arkmeChatDirectory.markReadOptimistic(current, source.sourceKey, readSequence, [], newlyRead)
     void readAckQueue.enqueue(readSequence, async () => {
       if (cacheAccountKeyRef.current !== authenticatedAccountKey) return
@@ -3998,8 +4043,13 @@ export function ArkmeSurface({
           readSequence,
         })
         if (cacheAccountKeyRef.current !== authenticatedAccountKey) return
-        arkmeChatDirectory.updateReadAck(source.sourceRef, source.sourceKey, result.effectiveReadSequence, result.unreadCount, result.latestSequence, result.mention)
-        if (source.kind === 'group_chat') void refreshTeamDirectory(authenticatedAccountKey, false, true)
+        if (isDelegated) {
+          arkmeChatDirectory.updateReadAck(source.sourceRef, source.canonicalChatSourceKey, result.effectiveReadSequence, result.unreadCount, result.latestSequence, result.mention, { delegated: true })
+          applyTeamGroupReadAck(authenticatedAccountKey, canonicalKey, result, { forceRefreshFolders: true, scopeKey })
+        } else {
+          arkmeChatDirectory.updateReadAck(source.sourceRef, source.sourceKey, result.effectiveReadSequence, result.unreadCount, result.latestSequence, result.mention)
+          if (source.kind === 'group_chat') applyTeamGroupReadAck(authenticatedAccountKey, canonicalKey, result, { scopeKey: 'personal' })
+        }
       } catch (caught) {
         if (cacheAccountKeyRef.current !== authenticatedAccountKey) return
         if (caught instanceof ArkmeClientError && caught.body.code === 'source-read-pending') {
@@ -4010,8 +4060,16 @@ export function ArkmeSurface({
           return
         }
         ack.failed = true
-        arkmeChatDirectory.rejectOptimisticRead(source.sourceRef, source.sourceKey, readSequence)
-        void arkmeChatDirectory.refreshRoot({ force: true }).catch(() => undefined)
+        rollbackTeamGroupRead?.()
+        if (isDelegated) {
+          if (source.canonicalChatSourceKey) {
+            arkmeChatDirectory.rejectOptimisticRead(source.sourceRef, source.canonicalChatSourceKey, readSequence, { delegated: true })
+          }
+          void refreshTeamFolders(authenticatedAccountKey, true).catch(() => undefined)
+        } else {
+          arkmeChatDirectory.rejectOptimisticRead(source.sourceRef, source.sourceKey, readSequence)
+          void arkmeChatDirectory.refreshRoot({ force: true }).catch(() => undefined)
+        }
       }
     })
   }

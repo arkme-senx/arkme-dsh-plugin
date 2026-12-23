@@ -162,7 +162,7 @@ describe('Arkme conversation directory load state', () => {
     expect(workspaceSource).toContain('rows: mergedRows,')
     expect(workspaceSource).toContain('const mergedConversationRows = removalFeedback.rows')
     expect(workspaceSource).toContain('= [...mergedConversationRows]')
-    expect(workspaceSource).toContain("rootDirectoryRows.map(row => ({ activeAtMillis: row.activeAtMillis, pinned: row.pinned, node: renderConversationDirectoryRow(row) }))")
+    expect(workspaceSource).toContain("rootDirectoryRows.map(row => ({ activeAtMillis: row.activeAtMillis, pinned: row.pinned, sortKey: rootDirectoryRowSortKey(row), node: renderConversationDirectoryRow(row) }))")
     expect(workspaceSource.match(/<ArkmeConversationRemovalFeedback phase=\{removalPhase\}/g)).toHaveLength(2)
     expect(workspaceSource).toContain('setConversationVisibility(current => dismissConversationVisibilityEntry(')
     expect(workspaceSource).not.toContain("setDirectoryActionFeedback('已移除对话，可在联系人中找回')")
