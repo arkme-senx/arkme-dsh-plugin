@@ -10,6 +10,7 @@ type Notification = {
   chat?: { session: string; relation: string; clear: boolean }
   reply?: { rootUid: string; chatSessionUid?: string }
   stream?: ArkmeThoughtStreamUpdate
+  workroom?: { sessionId?: number; status?: string }
 }
 function parse(value: unknown): Record<string, unknown> {
   if (typeof value !== 'string') return objectValue(value)
@@ -30,6 +31,21 @@ export function decodeThoughtNotification(line: string, stream: 'notify' | 'glob
       && [1, 2, 3, 4, 5].includes(payload.scene as number) && [1, 2, 3, 4].includes(payload.status as number)
       && Number.isSafeInteger(payload.generation) && (payload.generation as number) > 0)
       return { chat: { session: uid(payload.chat_session_uid), relation: uid(payload.rel_uid), clear: payload.status === 4 } }
+    if (row.biz_type === 9) {
+      const rawSessionId = Number(payload.session_id ?? 0)
+      const sessionId = Number.isSafeInteger(rawSessionId) && rawSessionId > 0 ? rawSessionId : undefined
+      const rawStatus = uid(payload.status).toLowerCase()
+      const status = ['running', 'waiting_user', 'completed', 'partial', 'failed', 'expired', 'canceled', 'cancelled'].includes(rawStatus)
+        ? rawStatus
+        : undefined
+      if (sessionId === undefined && status === undefined) return undefined
+      return {
+        workroom: {
+          ...(sessionId === undefined ? {} : { sessionId }),
+          ...(status === undefined ? {} : { status }),
+        },
+      }
+    }
     if (row.biz_type === 10 && uid(payload.root_record_uid) && (payload.status === 'ready' || payload.status === 'failed')) {
       const chatSessionUid = uid(payload.chat_session_uid)
       return { reply: { rootUid: uid(payload.root_record_uid), ...(chatSessionUid ? { chatSessionUid } : {}) } }
@@ -87,6 +103,7 @@ export class ThoughtRealtimeService {
       const sourceKey = event.reply.chatSessionUid ? await this.source.chatDirectorySourceKey(userId, event.reply.chatSessionUid) : undefined
       if (await this.current(userId, signal)) this.emit({ ...base, ...(sourceKey ? { sourceKey } : {}), thoughtReplyRootUid: event.reply.rootUid })
     } else if (event.stream) this.emit({ ...base, stream: event.stream })
+    else if (event.workroom) this.emit({ ...base, workroom: event.workroom })
     else this.emit(base)
   }
 }

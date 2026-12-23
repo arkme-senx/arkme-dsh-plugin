@@ -524,6 +524,7 @@ export class ArkoWorkroomsStore {
   private activeRefresh: Promise<void> | undefined
   private activeRefreshAccountKey: string | undefined
   private activePollTimer: ReturnType<typeof setInterval> | undefined
+  private refreshSeq = 0
 
   readonly getSnapshot = (): ArkoWorkroomsSnapshot => this.snapshot
 
@@ -559,6 +560,7 @@ export class ArkoWorkroomsStore {
   }
 
   reset(accountKey = ''): void {
+    this.refreshSeq += 1
     if (this.snapshot.accountKey === accountKey && this.snapshot.cloudItems.length === 0 && this.snapshot.desktopItems.length === 0) return
     this.emit(emptySnapshot(accountKey))
   }
@@ -568,6 +570,7 @@ export class ArkoWorkroomsStore {
       this.reset('')
       return
     }
+    const seq = ++this.refreshSeq
     if (this.snapshot.accountKey !== accountKey) {
       this.emit({ ...emptySnapshot(accountKey), cloudLoading: !options?.silent })
     } else if (!options?.silent) {
@@ -595,7 +598,7 @@ export class ArkoWorkroomsStore {
         callArkme<DshAccountDesktopList>('remote.desktops.list', {}),
         readDeviceComputerName(),
       ])
-      if (this.snapshot.accountKey !== accountKey) return
+      if (this.snapshot.accountKey !== accountKey || seq !== this.refreshSeq) return
 
       const deviceComputerName = deviceNameOutcome.status === 'fulfilled' ? deviceNameOutcome.value : undefined
       let next = { ...this.snapshot, cloudLoading: false }
@@ -688,13 +691,14 @@ export class ArkoWorkroomsStore {
 
   async loadMore(accountKey: string): Promise<void> {
     if (!accountKey || this.snapshot.accountKey !== accountKey || !this.snapshot.cloudHasMore || this.snapshot.cloudLoading) return
+    const seq = this.refreshSeq
     this.emit({ ...this.snapshot, cloudLoading: true })
     try {
       const page = await callArkme<ArkmeArkoConversationPage>('arko.conversations.list', {
         offset: this.snapshot.cloudNextOffset,
         limit: 30,
       })
-      if (this.snapshot.accountKey !== accountKey) return
+      if (this.snapshot.accountKey !== accountKey || seq !== this.refreshSeq) return
       const pageItems = Array.isArray(page?.items) ? page.items : []
       const seen = new Set(this.snapshot.cloudItems.map(item => item.sessionId))
       const merged = [...this.snapshot.cloudItems, ...pageItems.filter(item => !seen.has(item.sessionId))]
@@ -708,7 +712,7 @@ export class ArkoWorkroomsStore {
         cloudError: undefined,
       })
     } catch (error) {
-      if (this.snapshot.accountKey !== accountKey) return
+      if (this.snapshot.accountKey !== accountKey || seq !== this.refreshSeq) return
       this.emit({
         ...this.snapshot,
         cloudLoading: false,

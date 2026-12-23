@@ -23,7 +23,9 @@ import { arkoTimelineMemory } from '../src/client/arko-timeline-memory.js'
 import { arkoWorkroomsStore } from '../src/client/arko-workrooms-store.js'
 import { arkmeAuthStore } from '../src/client/auth-store.js'
 import { arkmeArkoComposerDraftKey, arkmeComposerDraftStore } from '../src/client/composer-draft-store.js'
-import { ArkoService, arkoModelCatalogFromData, arkoProfileFromData } from '../src/services/arko-service.js'
+import { ArkoWorkroomReportCardView, extractAssistantMarkdownForReportFromDshNodes } from '../src/client/ArkmeArkoWorkroomUI.js'
+import { arkoService, ArkoService, arkoModelCatalogFromData, arkoProfileFromData } from '../src/services/arko-service.js'
+import { publishThoughtInvalidation } from '../src/client/thought-invalidations.js'
 import { arkmeUi } from '../src/client/ui-controller.js'
 
 vi.mock('../src/client/api.js', async original => ({
@@ -593,6 +595,395 @@ describe('Desktop Home Modal Conversation Flow (ArkmeArkoSurface homeMode)', () 
       expect(host.querySelector('[data-arkme-home-arko-task-strip="true"]')).toBeNull()
     } finally {
       vi.useRealTimers()
+      await act(async () => { root.unmount() })
+      host.remove()
+    }
+  })
+
+  it('wakes an installed idle local engine in auto mode, sends verified selfRuntimeRef, and renders full ~/Downloads listing inline inside Home Modal on biz_type=9 notification without leaving Home', async () => {
+    let engineState = {
+      upright: true,
+      status: 'idle' as 'idle' | 'ready' | 'not-installed',
+      installed: true,
+      lazy: true,
+    }
+    const engineListeners = new Set<(s: typeof engineState) => void>()
+    const startSpy = vi.fn(async () => {
+      engineState = { ...engineState, status: 'ready' }
+      for (const fn of engineListeners) fn(engineState)
+    })
+    const installAndStartSpy = vi.fn(async () => undefined)
+    ;(window as unknown as { arkmeDesktopEngine?: unknown }).arkmeDesktopEngine = {
+      getState: () => engineState,
+      onState: (fn: (s: typeof engineState) => void) => {
+        engineListeners.add(fn)
+        return () => { engineListeners.delete(fn) }
+      },
+      start: startSpy,
+      installAndStart: installAndStartSpy,
+      restart: async () => undefined,
+      repairSafeMode: async () => undefined,
+    }
+
+    const askCalls: Array<Record<string, unknown>> = []
+    let desktopReportArrived = false
+
+    vi.mocked(callArkme).mockImplementation(async (method, params) => {
+      const p = (params ?? {}) as Record<string, unknown>
+      if (method === 'arko.timeline.cache') return undefined as never
+      if (method === 'arko.session') return { sessionId: 18968, name: 'Arko', created: false } as never
+      if (method === 'arko.models') {
+        return {
+          selectionSource: 'system_default',
+          effectiveRouteKey: 'deepseek-v4.1-flash',
+          cloudWorkspaceSupported: true,
+          executionModesSupported: true,
+          options: [{ routeKey: 'deepseek-v4.1-flash', displayName: 'DeepSeek V4.1 Flash', available: true }],
+        } satisfies ArkmeArkoModelCatalog as never
+      }
+      if (method === 'arko.messages') {
+        return {
+          items: [
+            ...(askCalls.length > 0 ? [
+              { messageId: 1001, sessionId: 18968, role: 'user', text: '帮我看看我的下载文件夹中有哪些文件', reasoning: '', createdAtMillis: 10_000, orderAtMillis: 10_000, status: 1, createdRecordUids: [] },
+              { messageId: 1002, sessionId: 18968, role: 'assistant', text: '正在帮你查看这台 Mac 的「下载」文件夹…', reasoning: '', createdAtMillis: 10_001, orderAtMillis: 10_001, status: 1, runUid: 'run-dl-1', runStatus: 'completed', createdRecordUids: [] },
+            ] : []),
+            ...(desktopReportArrived ? [
+              {
+                messageId: 1003,
+                sessionId: 18968,
+                role: 'assistant',
+                text: '【电脑端 · 查看下载文件夹】共发现 3 个文件...',
+                reasoning: '',
+                createdAtMillis: 12_000,
+                orderAtMillis: 12_000,
+                status: 1,
+                createdRecordUids: [],
+                workroomReport: {
+                  sourceKind: 'workroom',
+                  executorKind: 'desktop_dsh',
+                  workroomId: 'dsh:runtime_mac_self_123:sess_dl_99',
+                  runtimeRef: 'runtime_mac_self_123',
+                  sessionRef: 'sess_dl_99',
+                  desktopName: 'Tison 的 MacBook Pro',
+                  title: '查看下载文件夹',
+                  status: 'completed',
+                  summary: '共发现 3 个文件...',
+                  completedAtMillis: 12_000,
+                  targetDeleted: false,
+                },
+              },
+            ] : []),
+          ],
+          hasMore: false,
+          scanned: 3,
+          consistency: 'live',
+        } as never
+      }
+      if (method === 'arko.interactions') return { accountScope: 'test:10001', items: [], removedKeys: [], hasMore: false } as never
+      if (method === 'arko.profile') return { displayName: 'Arko', version: 2, thinkingMode: 'auto' } as never
+      if (method === 'user.profile') return { profile: { userId: 10001, nickname: '铁森' } } as never
+      if (method === 'arko.conversations.list') return { items: [], hasMore: false } as never
+      if (method === 'remote.sessions.list') {
+        return engineState.status === 'ready'
+          ? { contractVersion: 1, items: [], localRuntimeRef: 'runtime_mac_self_123', localRuntime: { desktopName: 'Tison 的 MacBook Pro', runtimeName: 'local' } } as never
+          : { contractVersion: 1, items: [] } as never
+      }
+      if (method === 'remote.desktops.list') {
+        return engineState.status === 'ready'
+          ? { items: [{ runtimeRef: 'runtime_mac_self_123', desktopName: 'Tison 的 MacBook Pro', local: true, online: true, presence: 'online', workspaces: [] }], localRuntimeRef: 'runtime_mac_self_123', localDesktopName: 'Tison 的 MacBook Pro' } as never
+          : { items: [] } as never
+      }
+      if (method === 'remote.session.read') {
+        return {
+          online: true,
+          complete: true,
+          nodes: [
+            {
+              node_ref: 'n-user',
+              kind: 'user',
+              anchor_seq: 1,
+              ordinal: 0,
+              time: 10_500,
+              data: { text: '列出 ~/Downloads 文件' },
+              presentation: { title: '', summary: '' },
+            },
+            {
+              node_ref: 'n-assistant',
+              kind: 'assistant',
+              anchor_seq: 2,
+              ordinal: 0,
+              time: 11_900,
+              data: {
+                blocks: [
+                  { kind: 'reasoning', text: '内部思考：先执行 ls ~/Downloads，不应暴露给用户' },
+                  {
+                    kind: 'text',
+                    text: '你的「下载」（`~/Downloads`）文件夹当前共有 3 个文件：\n- `Arkme-3.0.142-arm64.dmg`（168 MB）\n- `2026产品路线图.pdf`（5.4 MB）\n- `发票报销单.xlsx`（420 KB）',
+                  },
+                ],
+              },
+              presentation: { version: 1, format: 'content', tone: 'neutral' } as never,
+            },
+          ],
+        } as never
+      }
+      if (method === 'arko.ask') {
+        askCalls.push(p)
+        return {
+          sessionId: 18968,
+          userMsgId: 1001,
+          assistantMsgId: 1002,
+          text: '正在帮你查看这台 Mac 的「下载」文件夹…',
+          reasoning: '',
+          createdRecordUids: [],
+          status: 'completed',
+          runUid: 'run-dl-1',
+          run: { runUid: 'run-dl-1', status: 'completed' },
+        } satisfies ArkmeArkoAskResult as never
+      }
+      return undefined as never
+    })
+
+    const host = document.createElement('div')
+    document.body.append(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => { root.render(<ArkmeArkoSurface homeMode visitRevision={1} />) })
+      await act(async () => { await Promise.resolve(); await Promise.resolve() })
+
+      const draftKey = arkmeArkoComposerDraftKey(10001)
+      await act(async () => {
+        arkmeComposerDraftStore.setRichText(draftKey, '帮我看看我的下载文件夹中有哪些文件', [])
+      })
+      const sendBtn = host.querySelector<HTMLButtonElement>('[data-arkme-composer-send]')
+        ?? [...host.querySelectorAll('button')].find(b => b.getAttribute('aria-label') === '发送')!
+      await act(async () => { sendBtn.click() })
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+
+      // 1. Woke installed idle engine (0 silent install!) and attached verified selfRuntimeRef + localEngineState='ready' in auto mode.
+      expect(startSpy).toHaveBeenCalled()
+      expect(installAndStartSpy).not.toHaveBeenCalled()
+      expect(askCalls[0]).toMatchObject({
+        text: '帮我看看我的下载文件夹中有哪些文件',
+        executionMode: 'auto',
+        selfRuntimeRef: 'runtime_mac_self_123',
+        localEngineState: 'ready',
+      })
+      expect(arkmeUi.getViewSnapshot().mode).toBe('arko-home')
+      const modal = host.querySelector<HTMLElement>('[data-arkme-home-arko-modal="true"]')!
+      expect(modal).not.toBeNull()
+
+      // 2. Async desktop workroom finishes and pushes biz_type=9 WorkroomEvent -> Home Modal refreshes and renders full ~/Downloads filenames inline!
+      desktopReportArrived = true
+      await act(async () => {
+        publishThoughtInvalidation({
+          accountScope: 'test:10001',
+          workroom: { sessionId: 18968, status: 'completed' },
+        })
+        await new Promise(resolve => setTimeout(resolve, 260))
+      })
+
+      expect(arkmeUi.getViewSnapshot().mode).toBe('arko-home')
+      expect(modal.querySelector('[data-arkme-workroom-report-inline-full="true"]')).not.toBeNull()
+      expect(modal.textContent).toContain('Arkme-3.0.142-arm64.dmg')
+      expect(modal.textContent).toContain('2026产品路线图.pdf')
+      expect(modal.textContent).toContain('发票报销单.xlsx')
+      expect(modal.textContent).not.toContain('内部思考：先执行 ls ~/Downloads')
+    } finally {
+      delete (window as unknown as { arkmeDesktopEngine?: unknown }).arkmeDesktopEngine
+      void arkoService
+      await act(async () => { root.unmount() })
+      host.remove()
+    }
+  })
+
+  it('isolates multi-turn DSH nodes by report completedAtMillis and excludes reasoning blocks', () => {
+    const nodes = [
+      {
+        node_ref: 'u1',
+        kind: 'user' as const,
+        anchor_seq: 1,
+        ordinal: 0,
+        time: 1_000,
+        data: {},
+        presentation: { version: 1, format: 'message', tone: 'neutral' } as never,
+      },
+      {
+        node_ref: 'a1',
+        kind: 'assistant' as const,
+        anchor_seq: 2,
+        ordinal: 0,
+        time: 5_000,
+        data: {
+          blocks: [
+            { kind: 'reasoning', text: 'hidden-r1' },
+            { kind: 'text', text: '第一轮：下载文件夹包含 `file1.dmg`' },
+          ],
+        },
+        presentation: { version: 1, format: 'content', tone: 'neutral' } as never,
+      },
+      {
+        node_ref: 'u2',
+        kind: 'user' as const,
+        anchor_seq: 3,
+        ordinal: 0,
+        time: 60_000,
+        data: {},
+        presentation: { version: 1, format: 'message', tone: 'neutral' } as never,
+      },
+      {
+        node_ref: 'a2',
+        kind: 'assistant' as const,
+        anchor_seq: 4,
+        ordinal: 0,
+        time: 65_000,
+        data: {
+          blocks: [{ kind: 'text', text: '第二轮：桌面文件夹包含 `other_turn_very_long_result.pdf`' }],
+        },
+        presentation: { version: 1, format: 'content', tone: 'neutral' } as never,
+      },
+    ]
+    expect(extractAssistantMarkdownForReportFromDshNodes(nodes, 6_000)).toBe('第一轮：下载文件夹包含 `file1.dmg`')
+    expect(extractAssistantMarkdownForReportFromDshNodes(nodes, 66_000)).toBe('第二轮：桌面文件夹包含 `other_turn_very_long_result.pdf`')
+  })
+
+  it('does not reuse cached first-turn remote.session.read nodes when a second report card arrives on the same sessionRef, and ignores stale out-of-order workrooms refreshes', async () => {
+    let currentNodes = [
+      {
+        node_ref: 'u1',
+        kind: 'user',
+        anchor_seq: 1,
+        ordinal: 0,
+        time: 10_000,
+        data: {},
+        presentation: { version: 1, format: 'message', tone: 'neutral' },
+      },
+      {
+        node_ref: 'a1',
+        kind: 'assistant',
+        anchor_seq: 2,
+        ordinal: 0,
+        time: 11_000,
+        data: { blocks: [{ kind: 'text', text: '第一轮下载目录结果：\n- `first_turn_only.dmg`' }] },
+        presentation: { version: 1, format: 'content', tone: 'neutral' },
+      },
+    ]
+    let sessionReadCalls = 0
+    let resolveSlowRefresh: ((v: unknown) => void) | undefined
+    let refreshAttempt = 0
+
+    vi.mocked(callArkme).mockImplementation((method: string) => {
+      if (method === 'remote.session.read') {
+        sessionReadCalls += 1
+        return Promise.resolve({ online: true, complete: true, nodes: currentNodes } as never)
+      }
+      if (method === 'arko.conversations.list') {
+        refreshAttempt += 1
+        if (refreshAttempt === 1) {
+          return new Promise(resolve => { resolveSlowRefresh = resolve }) as never
+        }
+        return Promise.resolve({
+          items: [{ sessionId: 901, title: '已完成任务', status: 'completed', origin: 'main_spawned', updatedAtMillis: 2_000 }],
+          summary: { runningCount: 0, waitingUserCount: 0, unreadCompletedCount: 1, unreadFailedCount: 0 },
+          hasMore: false,
+        } as never)
+      }
+      if (method === 'remote.sessions.list') return Promise.resolve({ contractVersion: 1, items: [], localRuntimeRef: 'rt_mac_1' } as never)
+      if (method === 'remote.desktops.list') return Promise.resolve({ items: [], localRuntimeRef: 'rt_mac_1' } as never)
+      return Promise.resolve(undefined as never)
+    })
+
+    // 1. Out-of-order refresh protection (`refreshSeq`).
+    const pSlow = arkoWorkroomsStore.refresh('test:10001', { silent: true })
+    const pFast = arkoWorkroomsStore.refresh('test:10001', { silent: true })
+    await pFast
+    expect(arkoWorkroomsStore.getSnapshot().cloudItems[0]?.status).toBe('completed')
+    resolveSlowRefresh?.({
+      items: [{ sessionId: 901, title: '旧运行中快照', status: 'running', origin: 'main_spawned', updatedAtMillis: 1_000 }],
+      summary: { runningCount: 1, waitingUserCount: 0, unreadCompletedCount: 0, unreadFailedCount: 0 },
+      hasMore: false,
+    })
+    await pSlow
+    expect(arkoWorkroomsStore.getSnapshot().cloudItems[0]?.status).toBe('completed')
+
+    // 2. Two report cards on the SAME sessionRef with different completedAtMillis fetch fresh second-turn nodes.
+    const host = document.createElement('div')
+    document.body.append(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => {
+        root.render(
+          <ArkoWorkroomReportCardView
+            accountScope="test:10001"
+            fullMessageText="【电脑端 · 任务】第一轮摘要..."
+            card={{
+              sourceKind: 'workroom',
+              executorKind: 'desktop_dsh',
+              workroomId: 'dsh:rt_mac_1:sess_multi_1',
+              runtimeRef: 'rt_mac_1',
+              sessionRef: 'sess_multi_1',
+              desktopName: 'MacBook Pro',
+              title: '任务',
+              status: 'completed',
+              summary: '第一轮摘要...',
+              completedAtMillis: 12_000,
+              targetDeleted: false,
+            }}
+          />,
+        )
+      })
+      await act(async () => { await Promise.resolve(); await Promise.resolve() })
+      expect(host.textContent).toContain('first_turn_only.dmg')
+      expect(sessionReadCalls).toBe(1)
+
+      currentNodes = [
+        ...currentNodes,
+        {
+          node_ref: 'u2',
+          kind: 'user',
+          anchor_seq: 3,
+          ordinal: 0,
+          time: 70_000,
+          data: {},
+          presentation: { version: 1, format: 'message', tone: 'neutral' },
+        },
+        {
+          node_ref: 'a2',
+          kind: 'assistant',
+          anchor_seq: 4,
+          ordinal: 0,
+          time: 72_000,
+          data: { blocks: [{ kind: 'text', text: '第二轮桌面目录结果：\n- `second_turn_fresh.pdf`' }] },
+          presentation: { version: 1, format: 'content', tone: 'neutral' },
+        },
+      ]
+      await act(async () => {
+        root.render(
+          <ArkoWorkroomReportCardView
+            accountScope="test:10001"
+            fullMessageText="【电脑端 · 任务】第二轮摘要..."
+            card={{
+              sourceKind: 'workroom',
+              executorKind: 'desktop_dsh',
+              workroomId: 'dsh:rt_mac_1:sess_multi_1',
+              runtimeRef: 'rt_mac_1',
+              sessionRef: 'sess_multi_1',
+              desktopName: 'MacBook Pro',
+              title: '任务',
+              status: 'completed',
+              summary: '第二轮摘要...',
+              completedAtMillis: 73_000,
+              targetDeleted: false,
+            }}
+          />,
+        )
+      })
+      await act(async () => { await Promise.resolve(); await Promise.resolve() })
+      expect(sessionReadCalls).toBe(2)
+      expect(host.textContent).toContain('second_turn_fresh.pdf')
+      expect(host.textContent).not.toContain('first_turn_only.dmg')
+    } finally {
       await act(async () => { root.unmount() })
       host.remove()
     }

@@ -225,6 +225,10 @@ const STANDARD_DATA_RANGES = new Set<MiniAppPermissionRange>([
   'all',
 ])
 
+export function isMiniAppAllOnlyGrantScope(scope: string): boolean {
+  return ALL_ONLY_SCOPES.has(scope as MiniAppPermissionScope) || scope === 'system:account.devices'
+}
+
 export function isValidMiniAppGrantRangeForScope(scope: MiniAppPermissionScope, range: string): boolean {
   if (scope === 'room:session' || scope === 'room:state') {
     return range === 'room'
