@@ -204,6 +204,8 @@ describe('4-Mode Execution Preferences & 3-Tier Thinking Controller + Service Wi
   })
 
   it('parses catalog capability flags and gates execution_mode + client_context.{self_runtime_ref,local_engine_state} strictly on executionModesSupported', async () => {
+    const platformSpy = vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin')
+    try {
     const profile = arkoProfileFromData({ display_name: '小即', version: 3, thinking_mode: 'deep' })
     expect(profile.thinkingMode).toBe('deep')
 
@@ -376,6 +378,9 @@ describe('4-Mode Execution Preferences & 3-Tier Thinking Controller + Service Wi
       self_runtime_ref: 'rt_mac_studio',
       local_engine_state: 'ready',
     })
+    } finally {
+      platformSpy.mockRestore()
+    }
   })
 })
 
