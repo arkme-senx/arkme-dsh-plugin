@@ -361,7 +361,7 @@ describe('Phase 2 Workroom UI components', () => {
       onOpenDesktopTarget={onOpenDesktop}
     />)
     expect(desktopContainer.textContent).toContain('电脑端 · Tison Mac')
-    expect(desktopContainer.textContent).toContain('查看电脑端任务')
+    expect(desktopContainer.textContent).toContain('在工作台打开 ↗')
     const desktopOpenBtn = desktopContainer.querySelector<HTMLButtonElement>('[data-arkme-workroom-report-open="dsh:rt-mac-1:sess-42"]')!
     act(() => { desktopOpenBtn.click() })
     expect(onOpenDesktop).toHaveBeenCalledWith('rt-mac-1', 'sess-42', '修改11万行小程序', 'Tison Mac')
