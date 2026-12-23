@@ -425,7 +425,8 @@ import { arkmeAuthStore } from './auth-store.js'
 import { betaCommunityWelcomeStore, welcomeDraft, welcomeMatchesSource } from './beta-community-welcome.js'
 import { ArkmeBetaCommunityWelcome } from './ArkmeBetaCommunityWelcome.js'
 import { arkmeConversationMembers } from './conversation-members-store.js'
-import { arkmeGroupMemberPresence } from './group-member-presence-store.js'
+import { arkmeGroupMemberPresence, useGroupPresenceDemand } from './group-member-presence-store.js'
+import { ArkmeGroupMemberPresenceDot } from './ArkmePresenceDot.js'
 import { useConversationMembers } from './use-conversation-members.js'
 import { usePersonalNoteDetail } from './use-personal-note-detail.js'
 import { useRelatedRecordingSharing } from './use-related-recording-sharing.js'
@@ -9566,6 +9567,49 @@ export function ArkmeSurface({
   displayRowsRef.current = displayRows
   const displayItemsRef = useRef(displayItems)
   displayItemsRef.current = displayItems
+  const [timelineMountedRanges, setTimelineMountedRanges] = useState<ReadonlyArray<{ start: number; end: number }> | undefined>(undefined)
+  const timelineGroupPresenceEnabled = activeConversation
+    && source?.kind === 'group_chat'
+    && source.accessKind !== 'team_delegation'
+  const timelineGroupPresenceRefs = useMemo(() => {
+    if (!timelineGroupPresenceEnabled) return []
+    const refs: string[] = []
+    const seen = new Set<string>()
+    const collectRow = (row: (typeof displayRows)[number] | undefined) => {
+      if (!row) return
+      if (row.kind === 'message') {
+        const item = row.item
+        if (item.isMe || item.senderKind === 'bot' || item.representation !== undefined || !item.memberRef) return
+        if (seen.has(item.memberRef)) return
+        seen.add(item.memberRef)
+        refs.push(item.memberRef)
+      } else if (row.kind === 'notice' && row.recall && !row.recall.own) {
+        const memberRef = row.recallSender?.memberRef
+        if (!memberRef || seen.has(memberRef)) return
+        seen.add(memberRef)
+        refs.push(memberRef)
+      }
+    }
+    // Prioritize genuinely visible viewport chunks first (before forced tail chunk & history)
+    // so scrolling past >300 senders still fetches visible avatars without truncation.
+    if (timelineMountedRanges && timelineMountedRanges.length > 0 && displayRows.length > 0) {
+      for (const range of timelineMountedRanges) {
+        const start = Math.max(0, Math.min(displayRows.length, range.start))
+        const end = Math.max(start, Math.min(displayRows.length, range.end))
+        for (let i = end - 1; i >= start; i -= 1) collectRow(displayRows[i])
+      }
+    }
+    for (let i = displayRows.length - 1; i >= 0; i -= 1) collectRow(displayRows[i])
+    return refs
+  }, [displayRows, timelineGroupPresenceEnabled, timelineMountedRanges])
+  useGroupPresenceDemand(
+    authenticatedAccountKey,
+    source,
+    'timeline',
+    timelineGroupPresenceRefs,
+    timelineGroupPresenceEnabled && timelineGroupPresenceRefs.length > 0,
+    { priority: 2, debounceMs: 150 },
+  )
   const hasPaintableEntry = displayRows.some(row => row.kind === 'message' && row.item.status === 1)
   useEffect(() => {
     const trace = entryTraceRef.current
@@ -11702,19 +11746,38 @@ export function ArkmeSurface({
                     ...(memberRef ? { memberRef } : {}), ...(avatarRef ? { avatarRef } : {}) }
                   const memberTarget = messageMemberTarget(presentation, member)
                   const next = rows[index + 1]
+                  const recallAvatarNode = showMessageAvatars ? <MessageAvatar label={sender}
+                    {...(avatarRef ? { avatarRef } : {})} {...(memberTarget ? { member: memberTarget } : {})}
+                    profileEnabled={source?.kind === 'group_chat' || (source?.kind === 'private_chat' && memberTarget?.isSelf === false)}
+                    hoverEnabled={source?.kind === 'group_chat' || (source?.kind === 'private_chat' && memberTarget?.isSelf === false)}
+                    onOpen={(...args) => timelineActions.current.openMemberProfile(...args)}
+                    onContextMenu={(...args) => timelineActions.current.openMemberMenu(...args)}
+                    onHover={(...args) => timelineActions.current.openMemberHover(...args)} /> : null
+                  const showRecallPresence = recallAvatarNode !== null
+                    && source?.kind === 'group_chat'
+                    && source.accessKind !== 'team_delegation'
+                    && !row.recall.own
+                    && memberTarget !== undefined
+                    && !memberTarget.isSelf
                   return <Fragment key={row.id}>
                     {startsDay && <li style={styles.date}><ArkmeConversationDate at={row.occurredAtMillis} /></li>}
                     <li data-arkme-conversation-row={row.id} style={{ ...styles.row, ...(row.recall.own ? styles.rowMe : styles.rowOther) }}>
                       <ArkmeRecalledMessage own={row.recall.own} pending={row.recallPending} sentAt={row.occurredAtMillis}
                         bottomGap={!next || isSameDayConversationNotice(next, row.occurredAtMillis) ? 0 : undefined}
                         header={source?.kind === 'group_chat' && !row.recall.own ? <ArkmeTimelineMessageHeader item={presentation} /> : undefined}
-                        avatar={showMessageAvatars ? <MessageAvatar label={sender}
-                          {...(avatarRef ? { avatarRef } : {})} {...(memberTarget ? { member: memberTarget } : {})}
-                          profileEnabled={source?.kind === 'group_chat' || (source?.kind === 'private_chat' && memberTarget?.isSelf === false)}
-                          hoverEnabled={source?.kind === 'group_chat' || (source?.kind === 'private_chat' && memberTarget?.isSelf === false)}
-                          onOpen={(...args) => timelineActions.current.openMemberProfile(...args)}
-                          onContextMenu={(...args) => timelineActions.current.openMemberMenu(...args)}
-                          onHover={(...args) => timelineActions.current.openMemberHover(...args)} /> : null}
+                        avatar={showRecallPresence
+                          ? <span style={{ position: 'relative', display: 'inline-flex', alignSelf: 'flex-start', flex: 'none' }}>
+                              {recallAvatarNode}
+                              <ArkmeGroupMemberPresenceDot
+                                account={authenticatedAccountKey}
+                                source={source}
+                                memberRef={memberTarget.memberRef}
+                                size={9}
+                                ringColor={arkmeTheme.base}
+                                style={{ pointerEvents: 'none' }}
+                              />
+                            </span>
+                          : recallAvatarNode}
                         senderLabel={row.item.message} onDetail={detailRef && source && activeSelectMode === undefined
                           ? () => setRecallDetail({ scope: recallScope, target: { sourceRef: source.sourceRef, snapshotRef: detailRef } }) : undefined} />
                     </li>
@@ -11793,10 +11856,31 @@ export function ArkmeSurface({
                     onBotOpen={(...args) => timelineActions.current.openBotProfile(...args)}
                   />
                   : null
+                const showGroupMessagePresence = personalMessageAvatar !== null
+                  && item.representation === undefined
+                  && source.kind === 'group_chat'
+                  && source.accessKind !== 'team_delegation'
+                  && !presentationIsMe
+                  && item.senderKind !== 'bot'
+                  && messageMember !== undefined
+                  && !messageMember.isSelf
                 const messageAvatar = personalMessageAvatar && item.representation
                   ? <span style={{ position: 'relative', display: 'inline-flex', alignSelf: 'flex-start' }}>
                     {personalMessageAvatar}<TeamRepresentationBadge value={item.representation} compact side={presentationIsMe ? 'left' : 'right'} />
-                  </span> : personalMessageAvatar
+                  </span>
+                  : showGroupMessagePresence
+                    ? <span style={{ position: 'relative', display: 'inline-flex', alignSelf: 'flex-start', flex: 'none' }}>
+                      {personalMessageAvatar}
+                      <ArkmeGroupMemberPresenceDot
+                        account={authenticatedAccountKey}
+                        source={source}
+                        memberRef={messageMember.memberRef}
+                        size={9}
+                        ringColor={arkmeTheme.base}
+                        style={{ pointerEvents: 'none' }}
+                      />
+                    </span>
+                    : personalMessageAvatar
                 const selectionAnchor = arkmeMessageSelectionAnchor(item)
                 const isHighlighted = highlightedTargetUid === row.id || recordReeditHighlightUid === item.itemUid
                 const next = rows[index + 1]
@@ -12053,6 +12137,7 @@ export function ArkmeSurface({
                               {...(sendingLabel === undefined ? {} : { sendingLabel })}
                               hideReceipt={hideReceipt}
                               wide={isStructuredMessageCard}
+                              onOpenMember={(...args) => timelineActions.current.openMemberProfile(...args)}
                             >
                               {messageBubble}
                             </ArkmeMessageReadReceiptLine>
@@ -12829,6 +12914,7 @@ export function ArkmeSurface({
 
               {source && (unifiedWindow ? <WindowedTimelineRows key={`${authenticatedAccountKey}:${conversationKey}`}
                 rowIds={displayRows} scrollport={bodyRef} renderRow={renderMessageRow}
+                onMountedRangeChange={setTimelineMountedRanges}
                 anchorId={ui.conversationTarget?.itemUid
                   ? arkmeConversationTargetAnchor(displayRows, ui.conversationTarget)
                   : resumedUnreadAnchorId !== undefined ? resumedUnreadAnchorId

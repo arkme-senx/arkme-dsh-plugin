@@ -8,6 +8,7 @@ import type {
 
 export const ARKME_PRESENCE_TTL_MS = 60_000
 export const ARKME_PRESENCE_REFRESH_INTERVAL_MS = 45_000
+export const ARKME_PRESENCE_TIMELINE_DEBOUNCE_MS = 150
 export const ARKME_GROUP_MEMBER_PRESENCE_MAX_TARGETS = 300
 export const ARKME_PRESENCE_BATCH_CHUNK_SIZE = 100
 
@@ -236,4 +237,110 @@ export function applyGroupMemberPresenceBatch(
     }
   }
   return { next, disabled: false, earliestUpdatedAtMillis }
+}
+
+export function pruneExpiredAbsentEntries(
+  current: ReadonlyMap<string, number>,
+  nowMillis: number,
+  ttlMs: number = ARKME_PRESENCE_TTL_MS,
+): Map<string, number> {
+  const next = new Map<string, number>()
+  for (const [key, observedAtMillis] of current) {
+    if (isArkmePresenceEntryFresh(observedAtMillis, nowMillis, ttlMs)) {
+      next.set(key, observedAtMillis)
+    }
+  }
+  return next
+}
+
+/**
+ * Pure reducer for shared scoped presence caches (group chat & team channel/roster).
+ * Supports authoritative scope_revoked clearing, negative caching (absentEntries) so
+ * hidden/exited/uncertain senders do not storm batch-get on scroll, and per-member 60s TTL
+ * preservation across partial chunk failures without extending original timestamps.
+ */
+export function applyScopedPresenceBatch(
+  current: ReadonlyMap<string, ArkmePresenceEntry>,
+  currentAbsent: ReadonlyMap<string, number>,
+  requestedKeys: readonly string[],
+  activeEligibleKeys: ReadonlySet<string>,
+  batch: ArkmeGroupMemberPresenceBatch,
+  observedAtMillis: number,
+  nowMillis: number = observedAtMillis,
+  ttlMs: number = ARKME_PRESENCE_TTL_MS,
+): {
+  next: Map<string, ArkmePresenceEntry>
+  nextAbsent: Map<string, number>
+  disabled: boolean
+  scopeRevoked: boolean
+  earliestUpdatedAtMillis: number | undefined
+} {
+  if (batch.scopeRevoked === true) {
+    return {
+      next: new Map(),
+      nextAbsent: new Map(),
+      disabled: false,
+      scopeRevoked: true,
+      earliestUpdatedAtMillis: undefined,
+    }
+  }
+  if (!isArkmePresenceDisplayModeActive(batch.displayMode)) {
+    return {
+      next: new Map(),
+      nextAbsent: new Map(),
+      disabled: true,
+      scopeRevoked: false,
+      earliestUpdatedAtMillis: undefined,
+    }
+  }
+  const requestedSet = new Set(requestedKeys)
+  const failedSet = new Set(batch.failedMemberRefs)
+  const next = new Map<string, ArkmePresenceEntry>()
+  const nextAbsent = new Map<string, number>()
+
+  for (const [key, entry] of current) {
+    if (requestedSet.has(key)) continue
+    if (isArkmePresenceEntryFresh(entry.updatedAtMillis, nowMillis, ttlMs)) {
+      next.set(key, entry)
+    }
+  }
+  for (const [key, observedAt] of currentAbsent) {
+    if (requestedSet.has(key)) continue
+    if (isArkmePresenceEntryFresh(observedAt, nowMillis, ttlMs)) {
+      nextAbsent.set(key, observedAt)
+    }
+  }
+
+  for (const key of requestedKeys) {
+    if (!activeEligibleKeys.has(key)) continue
+    if (failedSet.has(key)) {
+      // Partial failure: keep unexpired entry with its ORIGINAL per-member timestamp.
+      const existing = current.get(key)
+      if (existing !== undefined && isArkmePresenceEntryFresh(existing.updatedAtMillis, nowMillis, ttlMs)) {
+        next.set(key, existing)
+      } else {
+        const existingAbsent = currentAbsent.get(key)
+        if (existingAbsent !== undefined && isArkmePresenceEntryFresh(existingAbsent, nowMillis, ttlMs)) {
+          nextAbsent.set(key, existingAbsent)
+        }
+      }
+      continue
+    }
+    const fresh = batch.items[key]
+    if (fresh !== undefined && isArkmePresenceDotVisible(fresh)) {
+      next.set(key, { presence: { tier: fresh.tier, activityBucket: fresh.activityBucket }, updatedAtMillis: observedAtMillis })
+    } else {
+      // Authoritatively absent / uncertain / exited / hidden in a succeeded chunk:
+      // hide dot and record negative cache with 60s TTL to suppress redundant scroll fetches.
+      nextAbsent.set(key, observedAtMillis)
+    }
+  }
+
+  let earliestUpdatedAtMillis: number | undefined
+  for (const entry of next.values()) {
+    if (earliestUpdatedAtMillis === undefined || entry.updatedAtMillis < earliestUpdatedAtMillis) {
+      earliestUpdatedAtMillis = entry.updatedAtMillis
+    }
+  }
+  return { next, nextAbsent, disabled: false, scopeRevoked: false, earliestUpdatedAtMillis }
 }

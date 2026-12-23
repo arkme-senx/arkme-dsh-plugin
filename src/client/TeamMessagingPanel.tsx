@@ -73,6 +73,8 @@ import { AskDshIcon } from './AskDshIcon.js'
 import { Trash } from '@phosphor-icons/react/dist/icons/Trash'
 import { TeamReceiptDetails } from './TeamReadReceipts.js'
 import { TeamReceiptStore, emptyTeamReceipt } from './team-read-receipts.js'
+import { ArkmeTeamMemberPresenceDot } from './ArkmePresenceDot.js'
+import { useTeamPresenceDemand, type TeamPresenceTarget } from './team-member-presence-store.js'
 import { ArkmeConversationDate } from './ArkmeConversationDate.js'
 import { requirePhoneForSocialAction, isSocialBindingRequired } from './social-action-guard.js'
 import { arkmeClipboardFiles } from './clipboard-files.js'
@@ -1195,6 +1197,27 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
   const withVisitorIdentity = rawVisitor
   const personName = useTeamPersonNames(rawCurrent, accountKey, [...visibleMessages.map(m => m.sender), ...(receiptState.value?.members ?? []), ...(withVisitorIdentity ? [withVisitorIdentity] : [])])
   const current = withVisitorIdentity ? { ...rawCurrent, visitor: personName(withVisitorIdentity) } : rawCurrent
+  const [timelineMountedRanges, setTimelineMountedRanges] = useState<ReadonlyArray<{ start: number; end: number }> | undefined>(undefined)
+  const teamPresenceKey = current.channel.teamKey ?? (current.channel.jotmoId ? `jotmo:${current.channel.jotmoId}` : current.channel.teamRef)
+  const receiptPresenceTargets = useMemo<TeamPresenceTarget[]>(() => {
+    if (current.side !== 'team' || !current.channel.teamKey || !receiptMessage || !receiptState.value?.members?.length) return []
+    const targets: TeamPresenceTarget[] = []
+    const seen = new Set<string>()
+    for (const member of receiptState.value.members) {
+      if (member.isMe || member.presenceEligible !== true || !member.personKey || !member.personRef || seen.has(member.personKey)) continue
+      seen.add(member.personKey)
+      targets.push({ personKey: member.personKey, targetRef: member.personRef, teamRef: current.channel.teamRef, conversationRef: current.ref })
+    }
+    return targets
+  }, [current.channel.teamKey, current.channel.teamRef, current.ref, current.side, receiptMessage, receiptState.value?.members])
+  useTeamPresenceDemand(
+    accountKey,
+    teamPresenceKey,
+    `receipt:${conversation.key}:${receiptMessage?.key ?? ''}`,
+    receiptPresenceTargets,
+    current.side === 'team' && receiptMessage !== undefined && receiptPresenceTargets.length > 0,
+    { priority: 1, debounceMs: 0 },
+  )
   const [mentionInput,setMentionInput]=useState<{scope:object;trigger:ArkmeComposerMentionTrigger}|undefined>()
   const [dismissedMention,setDismissedMention]=useState('')
   const mentionTrigger=mentionInput?.scope===composerScope?mentionInput.trigger:undefined
@@ -1296,6 +1319,39 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
     })
   }
   const timelineRowIds = timelineEntries.map(entry => ({ id: entry.id, renderKey: entry.renderKey }))
+  const timelinePresenceTargets = useMemo<TeamPresenceTarget[]>(() => {
+    if (current.side !== 'team' || !current.channel.teamKey || !timeline?.messages?.length) return []
+    const targets: TeamPresenceTarget[] = []
+    const seen = new Set<string>()
+    const collectMessage = (m: TeamMessage | undefined) => {
+      if (!m || m.state === 'recalled' || m.side !== 'team' || m.own || m.sender.isMe || m.sender.presenceEligible !== true) return
+      const personKey = m.sender.personKey
+      const personRef = m.sender.personRef
+      if (!personKey || !personRef || seen.has(personKey)) return
+      seen.add(personKey)
+      targets.push({ personKey, targetRef: personRef, teamRef: current.channel.teamRef, conversationRef: current.ref })
+    }
+    if (timelineMountedRanges && timelineMountedRanges.length > 0 && timelineEntries.length > 0) {
+      for (const range of timelineMountedRanges) {
+        const start = Math.max(0, Math.min(timelineEntries.length, range.start))
+        const end = Math.max(start, Math.min(timelineEntries.length, range.end))
+        for (let i = end - 1; i >= start; i -= 1) {
+          const entry = timelineEntries[i]
+          if (entry?.kind === 'message') collectMessage(entry.message)
+        }
+      }
+    }
+    for (let i = timeline.messages.length - 1; i >= 0; i -= 1) collectMessage(timeline.messages[i])
+    return targets
+  }, [current.channel.teamKey, current.channel.teamRef, current.ref, current.side, timeline?.messages, timelineEntries, timelineMountedRanges])
+  useTeamPresenceDemand(
+    accountKey,
+    teamPresenceKey,
+    `timeline:${conversation.key}`,
+    timelinePresenceTargets,
+    current.side === 'team' && timelinePresenceTargets.length > 0,
+    { priority: 2, debounceMs: 150 },
+  )
   const isReadOnlyChannel = timeline?.readOnly === true || current.channelKind === 'team_subscription'
   const canOpenCounterpartWorld = current.side === 'external'
     || (current.channelKind === 'team_subscription' ? Boolean(current.peerTeam?.jotmoId) : true)
@@ -1684,6 +1740,7 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
       <ArkmeAttachmentNavigationProvider scopeKey={JSON.stringify([accountKey,conversation.side,conversation.key])} entries={teamAttachmentNavigationEntries(displayedMessages,conversation,accountKey)}>
       <ul style={{ margin: 0, padding: 0, listStyle: 'none' }}>
       <WindowedTimelineRows rowIds={timelineRowIds} scrollport={scroller}
+        onMountedRangeChange={setTimelineMountedRanges}
         anchorId={pendingJump.current ? `message:${pendingJump.current}` : viewport.current?.anchorId}>
       {timelineEntries.map((entry, index) => {
         const startsDay = index === 0 || dayKey(entry.at) !== dayKey(timelineEntries[index - 1]!.at)
@@ -1717,12 +1774,29 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
           </li>
         }
         const m = entry.message
+        const showTeamSenderPresence = current.side === 'team' && m.side === 'team' && !m.own && !m.sender.isMe && m.state !== 'recalled' && Boolean(m.sender.personKey)
+        const baseTeamAvatar = <TeamAvatar identity={m.sender} size={messageLayout.messageAvatar.width as number} />
+        const interactiveTeamAvatar = current.side === 'team' && !selection.ids
+          ? visitorActions.avatar(baseTeamAvatar, m.side === 'external' ? undefined : m.sender)
+          : baseTeamAvatar
+        const teamMessageAvatar = showTeamSenderPresence
+          ? <span style={{ position: 'relative', display: 'inline-flex', alignSelf: 'flex-start', flex: 'none' }}>
+              {interactiveTeamAvatar}
+              <ArkmeTeamMemberPresenceDot
+                account={accountKey}
+                teamKey={teamPresenceKey}
+                personKey={m.sender.personKey}
+                enabled={showTeamSenderPresence}
+                size={9}
+                ringColor={arkmeTheme.base}
+                style={{ pointerEvents: 'none' }}
+              />
+            </span>
+          : interactiveTeamAvatar
         return <li key={entry.renderKey} style={{ listStyle: 'none' }}>
         {startsDay && <div style={{ ...messageLayout.date, textAlign: 'center' }}><ArkmeConversationDate at={m.createdAt} /></div>}
         <TeamConversationMessage onOpenPerson={openMentionPerson} attachmentNavigationKey={m.key} reactionSelfName={reactionActors.selfName} reactionSelfAvatarRef={reactionActors.selfAvatarRef} resolveReactionActor={reactionActors.resolveActor} accountKey={accountKey} conversationKey={conversation.key} message={m} conversationRef={conversation.ref} located={locatedKey === m.key}
-          avatar={current.side === 'team' && !selection.ids
-            ? visitorActions.avatar(<TeamAvatar identity={m.sender} size={messageLayout.messageAvatar.width as number} />, m.side === 'external' ? undefined : m.sender)
-            : <TeamAvatar identity={m.sender} size={messageLayout.messageAvatar.width as number} />} writable={current.channel.enabled && !current.blocked}
+          avatar={teamMessageAvatar} writable={current.channel.enabled && !current.blocked}
           showReceipts={current.side === 'team'} receiptStore={receiptStore} busy={busy || selection.busy || copyLinkBusy || askDsh.busy}
           selecting={selection.ids !== undefined} selected={selection.ids?.has(m.key) ?? false}
           onSelect={() => { setDetailKey(undefined); selection.enter(new Set([m.key])) }} onToggle={() => selection.toggle(m.key)} onDetail={() => openMessageDetail(m)} onSnapshot={() => { setDetailKey(undefined); openSnapshot(m.key) }}
@@ -1822,8 +1896,40 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
       onClose={() => { receiptRef.current = undefined; setReceiptMessage(undefined) }}>
       <TeamReceiptDetails key={receiptMessage.key} message={receiptMessage} state={{ ...receiptState, ...(receiptState.value ? { value: { ...receiptState.value, members: receiptState.value.members.map(personName) } } : {}) }} visitor={current.visitor}
         onRetry={() => { void readReceipts(receiptMessage) }} onMore={() => { void readReceipts(receiptMessage, true) }}
-        renderAvatar={identity => visitorActions.avatar(<TeamAvatar identity={identity} size={20} />, identity)}
-        renderVisitorAvatar={identity => visitorActions.avatar(<TeamAvatar identity={identity} size={20} />)} />
+        renderAvatar={identity => <TeamAvatar identity={identity} size={24} />}
+        renderVisitorAvatar={identity => <TeamAvatar identity={identity} size={24} />}
+        renderPresenceDot={identity => <ArkmeTeamMemberPresenceDot
+          account={accountKey}
+          teamKey={teamPresenceKey}
+          personKey={identity.personKey}
+          enabled={current.side === 'team' && !identity.isMe && Boolean(identity.personKey)}
+          size={8}
+          ringColor={arkmeTheme.base}
+        />}
+        onOpenMember={identity => {
+          receiptRef.current = undefined
+          setReceiptMessage(undefined)
+          visitorActions.openProfile(identity)
+        }}
+        onMemberContextMenu={(identity, event) => {
+          event.preventDefault()
+          event.stopPropagation()
+          receiptRef.current = undefined
+          setReceiptMessage(undefined)
+          visitorActions.openMenu({ x: event.clientX, y: event.clientY }, identity)
+        }}
+        onOpenVisitor={() => {
+          receiptRef.current = undefined
+          setReceiptMessage(undefined)
+          visitorActions.openProfile()
+        }}
+        onVisitorContextMenu={event => {
+          event.preventDefault()
+          event.stopPropagation()
+          receiptRef.current = undefined
+          setReceiptMessage(undefined)
+          visitorActions.openMenu({ x: event.clientX, y: event.clientY })
+        }} />
     </ArkmeReadReceiptPanel>}
     {visitorActions.layer}
     {visitorRecords && current.side === 'team' && <TeamVisitorRecords key={`${accountKey}:${conversation.key}:${recordPerson?.personKey ?? "external"}:${recordMode}:${personRecordsRevision}`} mode={recordMode} person={recordPerson ? personName(recordPerson) : undefined} conversation={current}

@@ -7,7 +7,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ArkmePresenceDot } from '../src/client/ArkmePresenceDot.js'
 import { GroupBotRow, GroupMemberRow } from '../src/client/ArkmeGroupChatControls.js'
 import { ArkmeChatDirectoryStore } from '../src/client/chat-directory-store.js'
-import { GroupMemberPresenceStore } from '../src/client/group-member-presence-store.js'
+import { GroupMemberPresenceStore, arkmeGroupMemberPresence } from '../src/client/group-member-presence-store.js'
+import { TeamMemberPresenceStore, arkmeTeamMemberPresence } from '../src/client/team-member-presence-store.js'
+import { ArkmeMessageReadReceipt } from '../src/client/ArkmeMessageReadReceipt.js'
+import { arkmeMessageReadReceipts } from '../src/client/message-read-receipt-store.js'
+import { arkmeConversationMembers } from '../src/client/conversation-members-store.js'
+import { arkmeAuthStore } from '../src/client/auth-store.js'
 import { DirectoryItemRow } from '../src/client/redesign/contacts/AlphabeticalContactList.js'
 import { ContactDirectorySurface } from '../src/client/redesign/contacts/ContactDirectorySurface.js'
 import type {
@@ -523,5 +528,294 @@ describe('Desktop presence UI across 3 lists', () => {
     expect(workspace).toContain('effectiveArkmeCounterpartPresence(source.counterpartPresence, source.presenceObservedAtMillis)')
     expect(css).toContain('.arkme-presence-dot { corner-shape: round; }')
     expect(css).toContain('.arkme-contact-directory-avatar-wrap')
+    expect(css).toContain('.arkme-team-member-avatar-wrap')
+  })
+
+  it('shares group presence across timeline and receipt consumers, negative-caches absent senders, and notifies only changed members', async () => {
+    vi.useFakeTimers()
+    let now = 500_000
+    const fetchedBatches: string[][] = []
+    const fetchPresence = vi.fn(async (_sourceRef: string, memberRefs: readonly string[]) => {
+      fetchedBatches.push([...memberRefs])
+      return {
+        displayMode: 'full',
+        items: memberRefs.includes('m-alice')
+          ? { 'm-alice': { tier: 'online' as const, activityBucket: 'now' as const } }
+          : {},
+        failedMemberRefs: [],
+      }
+    })
+    const store = new GroupMemberPresenceStore({ fetchPresence, now: () => now })
+    const source: ArkmeSourceItem = { sourceRef: 'grp-shared-ref', sourceKey: 'grp-shared', kind: 'group_chat', displayName: '共享群' }
+    store.activateAccount('test:100')
+
+    const aliceListener = vi.fn()
+    const bobListener = vi.fn()
+    const unsubAlice = store.subscribeMember('test:100', source, 'm-alice', aliceListener)
+    const unsubBob = store.subscribeMember('test:100', source, 'm-bob', bobListener)
+
+    // Timeline consumer registers Alice (online) and Bob (absent/exited).
+    store.syncConsumer('test:100', source, 'timeline', ['m-alice', 'm-bob'], { priority: 2, debounceMs: 0 })
+    await Promise.resolve(); await Promise.resolve()
+    expect(fetchPresence).toHaveBeenCalledTimes(1)
+    expect(aliceListener).toHaveBeenCalledTimes(1)
+    expect(bobListener).toHaveBeenCalledTimes(0)
+    expect(store.getMember('test:100', source, 'm-alice')?.tier).toBe('online')
+    expect(store.getMember('test:100', source, 'm-bob')).toBeUndefined()
+
+    // Receipt consumer opens with Alice & Bob: both are covered (Alice cached, Bob negative-cached) -> 0 extra fetches!
+    store.syncConsumer('test:100', source, 'receipt:m1', ['m-alice', 'm-bob'], { priority: 1, debounceMs: 0 })
+    await Promise.resolve(); await Promise.resolve()
+    expect(fetchPresence).toHaveBeenCalledTimes(1)
+
+    // Closing receipt keeps timeline cache warm.
+    store.unregisterConsumer('test:100', source, 'receipt:m1')
+    expect(store.getMember('test:100', source, 'm-alice')?.tier).toBe('online')
+
+    // Adding an uncovered sender triggers incremental fetch for only that sender.
+    store.syncConsumer('test:100', source, 'timeline', ['m-alice', 'm-bob', 'm-carol'], { priority: 2, debounceMs: 0 })
+    await Promise.resolve(); await Promise.resolve()
+    expect(fetchPresence).toHaveBeenCalledTimes(2)
+    expect(fetchedBatches[1]).toEqual(['m-carol'])
+    expect(aliceListener).toHaveBeenCalledTimes(1)
+
+    // Unregistering all consumers and listeners cleans up.
+    store.unregisterConsumer('test:100', source, 'timeline')
+    unsubAlice()
+    unsubBob()
+    expect(store.getMember('test:100', source, 'm-alice')).toBeUndefined()
+  })
+
+  it('handles TeamMemberPresenceStore scope_revoked, 1001 clear, 1002 TTL preservation, and per-member notifications', async () => {
+    vi.useFakeTimers()
+    let now = 700_000
+    let mode: 'ok' | '1002' | 'revoked' | '1001' = 'ok'
+    const fetchPresence = vi.fn(async () => {
+      if (mode === '1002') throw Object.assign(new Error('busy'), { code: 'arkme-code-1002', status: 503 })
+      if (mode === '1001') throw Object.assign(new Error('invalid'), { code: 'arkme-code-1001', status: 400 })
+      if (mode === 'revoked') return { displayMode: 'full', scopeRevoked: true, items: {}, failedMemberRefs: [] }
+      return {
+        displayMode: 'full',
+        items: { 'ref-p1': { tier: 'push_reachable' as const, activityBucket: 'today' as const } },
+        failedMemberRefs: [],
+      }
+    })
+    const store = new TeamMemberPresenceStore({ fetchPresence, now: () => now })
+    store.activateAccount('test:100')
+
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 6; i += 1) await Promise.resolve()
+    }
+    const p1Listener = vi.fn()
+    const unsubP1 = store.subscribeMember('test:100', 'team-key-1', 'person-1', p1Listener)
+    store.syncConsumer('test:100', 'team-key-1', 'timeline:c1', [
+      { personKey: 'person-1', targetRef: 'ref-p1', teamRef: 't-ref-1', conversationRef: 'conv-ref-1' },
+    ], { priority: 2, debounceMs: 0 })
+    await flushMicrotasks()
+    expect(store.getMember('test:100', 'team-key-1', 'person-1')?.tier).toBe('push_reachable')
+    expect(p1Listener).toHaveBeenCalledTimes(1)
+
+    // Transient 1002 at +46s preserves unexpired entry (<60s) with original timestamp.
+    mode = '1002'
+    now += 46_000
+    await vi.advanceTimersByTimeAsync(46_000)
+    expect(store.getMember('test:100', 'team-key-1', 'person-1')?.tier).toBe('push_reachable')
+
+    // Advancing past original 60s TTL (+15s -> total 61s) prunes the entry.
+    now += 15_000
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(store.getMember('test:100', 'team-key-1', 'person-1')).toBeUndefined()
+
+    // Re-hydrate then verify authoritative scope_revoked clears immediately.
+    mode = 'ok'
+    store.syncConsumer('test:100', 'team-key-1', 'receipt:m1', [
+      { personKey: 'person-1', targetRef: 'ref-p1', teamRef: 't-ref-1', conversationRef: 'conv-ref-1' },
+    ], { priority: 1, debounceMs: 0 })
+    await flushMicrotasks()
+    expect(store.getMember('test:100', 'team-key-1', 'person-1')?.tier).toBe('push_reachable')
+
+    mode = 'revoked'
+    store.refreshActive()
+    await flushMicrotasks()
+    expect(store.getMember('test:100', 'team-key-1', 'person-1')).toBeUndefined()
+
+    // Reset revoked & test authoritative 1001 clear.
+    mode = 'ok'
+    store.syncConsumer('test:100', 'team-key-1', 'receipt:m1', [
+      { personKey: 'person-1', targetRef: 'ref-p1', teamRef: 't-ref-1', conversationRef: 'conv-ref-1' },
+    ], { priority: 1, debounceMs: 0, resetRevoked: true })
+    await flushMicrotasks()
+    expect(store.getMember('test:100', 'team-key-1', 'person-1')?.tier).toBe('push_reachable')
+
+    mode = '1001'
+    store.refreshActive()
+    await flushMicrotasks()
+    expect(store.getMember('test:100', 'team-key-1', 'person-1')).toBeUndefined()
+
+    store.unregisterConsumer('test:100', 'team-key-1', 'timeline:c1')
+    store.unregisterConsumer('test:100', 'team-key-1', 'receipt:m1')
+    unsubP1()
+  })
+
+  it('keeps 45s periodic full refresh anchored across incremental fetches, retains cache across receipt close/reopen, and clears on auth-http-401', async () => {
+    vi.useFakeTimers()
+    let now = 800_000
+    const fetchedGroupBatches: string[][] = []
+    let groupErrorCode: string | undefined
+    const fetchGroupPresence = vi.fn(async (_sourceRef: string, memberRefs: string[]) => {
+      fetchedGroupBatches.push(memberRefs)
+      if (groupErrorCode) throw Object.assign(new Error('auth expired'), { code: groupErrorCode })
+      const items: Record<string, { tier: 'online'; activityBucket: 'now' }> = {}
+      for (const ref of memberRefs) items[ref] = { tier: 'online', activityBucket: 'now' }
+      return { displayMode: 'full', items, failedMemberRefs: [] }
+    })
+    const groupStore = new GroupMemberPresenceStore({ fetchPresence: fetchGroupPresence, now: () => now })
+    const source: ArkmeSourceItem = { sourceRef: 'grp-anchor-ref', sourceKey: 'grp-anchor', kind: 'group_chat', displayName: '长对话群' }
+    groupStore.activateAccount('test:100')
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 6; i += 1) await Promise.resolve()
+    }
+
+    // t=0: timeline hydrates A.
+    groupStore.syncConsumer('test:100', source, 'timeline', ['m-a'], { priority: 2, debounceMs: 0 })
+    await flushMicrotasks()
+    expect(groupStore.getMember('test:100', source, 'm-a')?.tier).toBe('online')
+    expect(fetchedGroupBatches).toEqual([['m-a']])
+
+    // t=+30s: incremental fetch for newly arrived B must NOT postpone A's 45s periodic full refresh.
+    now += 30_000
+    await vi.advanceTimersByTimeAsync(30_000)
+    groupStore.syncConsumer('test:100', source, 'timeline', ['m-a', 'm-b'], { priority: 2, debounceMs: 0 })
+    await flushMicrotasks()
+    expect(fetchedGroupBatches).toEqual([['m-a'], ['m-b']])
+
+    // t=+45s (15s after B's incremental fetch): periodic full refresh fires for BOTH [m-a, m-b], keeping A alive past t=60s!
+    now += 15_000
+    await vi.advanceTimersByTimeAsync(15_000)
+    await flushMicrotasks()
+    expect(fetchedGroupBatches).toHaveLength(3)
+    expect(fetchedGroupBatches[2]).toEqual(['m-a', 'm-b'])
+
+    now += 20_000
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(groupStore.getMember('test:100', source, 'm-a')?.tier).toBe('online')
+
+    // Receipt consumer opens with C, closes, timeline triggers incremental D, then receipt reopens with C:
+    // C stays warm in cache without requiring a re-fetch until TTL expires.
+    groupStore.syncConsumer('test:100', source, 'receipt:m1', ['m-c'], { priority: 1, debounceMs: 0 })
+    await flushMicrotasks()
+    expect(groupStore.getMember('test:100', source, 'm-c')?.tier).toBe('online')
+    const callsBeforeClose = fetchGroupPresence.mock.calls.length
+    groupStore.unregisterConsumer('test:100', source, 'receipt:m1')
+    groupStore.syncConsumer('test:100', source, 'timeline', ['m-a', 'm-b', 'm-d'], { priority: 2, debounceMs: 0 })
+    await flushMicrotasks()
+    expect(fetchGroupPresence).toHaveBeenCalledTimes(callsBeforeClose + 1)
+    expect(fetchedGroupBatches.at(-1)).toEqual(['m-d'])
+    // Reopen receipt with C: immediately cached, 0 extra fetches.
+    groupStore.syncConsumer('test:100', source, 'receipt:m1', ['m-c'], { priority: 1, debounceMs: 0 })
+    await flushMicrotasks()
+    expect(fetchGroupPresence).toHaveBeenCalledTimes(callsBeforeClose + 1)
+    expect(groupStore.getMember('test:100', source, 'm-c')?.tier).toBe('online')
+
+    // Serialized auth-http-401 error (code-only, no numeric status) immediately clears group cache.
+    groupErrorCode = 'auth-http-401'
+    groupStore.refreshActive()
+    await flushMicrotasks()
+    expect(groupStore.getMember('test:100', source, 'm-a')).toBeUndefined()
+    expect(groupStore.getMember('test:100', source, 'm-c')).toBeUndefined()
+
+    groupStore.unregisterConsumer('test:100', source, 'receipt:m1')
+    groupStore.unregisterConsumer('test:100', source, 'timeline')
+
+    // Verify TeamMemberPresenceStore also clears immediately on serialized auth-http-403 (code-only) and preserves 45s anchor.
+    let teamErr: string | undefined
+    const fetchedTeamBatches: string[][] = []
+    const teamStore = new TeamMemberPresenceStore({
+      fetchPresence: async request => {
+        fetchedTeamBatches.push([...request.targetRefs])
+        if (teamErr) throw Object.assign(new Error('forbidden'), { code: teamErr })
+        const items: Record<string, { tier: 'push_reachable'; activityBucket: 'today' }> = {}
+        for (const ref of request.targetRefs) items[ref] = { tier: 'push_reachable', activityBucket: 'today' }
+        return { displayMode: 'full', items, failedMemberRefs: [] }
+      },
+      now: () => now,
+    })
+    teamStore.activateAccount('test:100')
+    teamStore.syncConsumer('test:100', 'team-anchor', 'timeline:c1', [
+      { personKey: 'p-a', targetRef: 'ref-a', teamRef: 't-1', conversationRef: 'c-1' },
+    ], { priority: 2, debounceMs: 0 })
+    await flushMicrotasks()
+    expect(teamStore.getMember('test:100', 'team-anchor', 'p-a')?.tier).toBe('push_reachable')
+
+    now += 30_000
+    await vi.advanceTimersByTimeAsync(30_000)
+    teamStore.syncConsumer('test:100', 'team-anchor', 'timeline:c1', [
+      { personKey: 'p-a', targetRef: 'ref-a', teamRef: 't-1', conversationRef: 'c-1' },
+      { personKey: 'p-b', targetRef: 'ref-b', teamRef: 't-1', conversationRef: 'c-1' },
+    ], { priority: 2, debounceMs: 0 })
+    await flushMicrotasks()
+    expect(fetchedTeamBatches).toEqual([['ref-a'], ['ref-b']])
+
+    now += 15_000
+    await vi.advanceTimersByTimeAsync(15_000)
+    await flushMicrotasks()
+    expect(fetchedTeamBatches).toHaveLength(3)
+    expect(fetchedTeamBatches[2]).toEqual(['ref-a', 'ref-b'])
+
+    teamErr = 'auth-http-403'
+    teamStore.refreshActive()
+    await flushMicrotasks()
+    expect(teamStore.getMember('test:100', 'team-anchor', 'p-a')).toBeUndefined()
+    // Reconnect recovery (`refreshActive`) clears disabled and re-hydrates mounted team consumers.
+    teamErr = undefined
+    teamStore.refreshActive()
+    await flushMicrotasks()
+    expect(teamStore.getMember('test:100', 'team-anchor', 'p-a')?.tier).toBe('push_reachable')
+    teamStore.unregisterConsumer('test:100', 'team-anchor', 'timeline:c1')
+
+    // Multi-group TeamMemberPresenceStore stops immediately on ANY non-active displayMode (not just literal 'off').
+    let multiCalls = 0
+    const multiGroupStore = new TeamMemberPresenceStore({
+      fetchPresence: async request => {
+        multiCalls += 1
+        if (multiCalls === 1) {
+          return { displayMode: 'disabled', items: {}, failedMemberRefs: [] }
+        }
+        const items: Record<string, { tier: 'online'; activityBucket: 'now' }> = {}
+        for (const ref of request.targetRefs) items[ref] = { tier: 'online', activityBucket: 'now' }
+        return { displayMode: 'full', items, failedMemberRefs: [] }
+      },
+      now: () => now,
+    })
+    multiGroupStore.activateAccount('test:100')
+    multiGroupStore.syncConsumer('test:100', 'team-multi', 'timeline:c1', [
+      { personKey: 'p-1', targetRef: 'ref-1', teamRef: 't-1', conversationRef: 'c-1' },
+      { personKey: 'p-2', targetRef: 'ref-2', teamRef: 't-1', conversationRef: 'c-2' },
+    ], { priority: 2, debounceMs: 0 })
+    await flushMicrotasks()
+    expect(multiCalls).toBe(1)
+    expect(multiGroupStore.getMember('test:100', 'team-multi', 'p-1')).toBeUndefined()
+    expect(multiGroupStore.getMember('test:100', 'team-multi', 'p-2')).toBeUndefined()
+    multiGroupStore.unregisterConsumer('test:100', 'team-multi', 'timeline:c1')
+  })
+
+  it('keeps group timeline, team timeline, and read-receipt wiring aligned with privacy and badge collision rules', () => {
+    const sidebar = readFileSync(join(root, 'src/client/ArkmeSidebar.tsx'), 'utf8')
+    const teamPanel = readFileSync(join(root, 'src/client/TeamMessagingPanel.tsx'), 'utf8')
+    const receipt = readFileSync(join(root, 'src/client/ArkmeMessageReadReceipt.tsx'), 'utf8')
+    expect(sidebar).toContain('item.representation === undefined')
+    expect(sidebar).toContain('ArkmeGroupMemberPresenceDot')
+    expect(sidebar).toContain('onOpenMember={(...args) => timelineActions.current.openMemberProfile(...args)}')
+    expect(teamPanel).toContain("current.side === 'team' && m.side === 'team' && !m.own && !m.sender.isMe")
+    expect(teamPanel).toContain('ArkmeTeamMemberPresenceDot')
+    expect(receipt).toContain('ArkmeGroupMemberPresenceDot')
+    expect(receipt).toContain('onOpenMember(memberTarget)')
+    // Ensure global singletons are cleanable.
+    expect(arkmeGroupMemberPresence).toBeDefined()
+    expect(arkmeTeamMemberPresence).toBeDefined()
+    expect(ArkmeMessageReadReceipt).toBeDefined()
+    expect(arkmeMessageReadReceipts).toBeDefined()
+    expect(arkmeConversationMembers).toBeDefined()
+    expect(arkmeAuthStore).toBeDefined()
   })
 })

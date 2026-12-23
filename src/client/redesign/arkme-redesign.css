@@ -2121,6 +2121,7 @@ body[data-ds-dark-theme] .arkme-contact-directory-surface { background: var(--ds
   align-items: center; gap: 12px; padding: 11px 14px; border-bottom: 1px solid var(--dsw-alias-border-l1, var(--arkme-line));
 }
 .arkme-team-member-row:not(:has(~ .arkme-team-member-row)) { border-bottom: 0; }
+.arkme-team-member-avatar-wrap { position: relative; width: 40px; height: 40px; display: inline-flex; flex: none; }
 .arkme-team-member-avatar { width: 40px; height: 40px; display: grid; place-items: center; overflow: hidden; border-radius: 50%; }
 .arkme-team-member-copy { min-width: 0; display: grid; gap: 2px; }
 .arkme-team-member-copy strong, .arkme-team-member-copy small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

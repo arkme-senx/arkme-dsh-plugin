@@ -1,5 +1,5 @@
 import { arkmeCivilDay, arkmeWallClockIso } from './display-time-zone.js'
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { tr } from './locale.js'
 import { arkmeTheme } from './arkme-theme.js'
@@ -59,10 +59,18 @@ export const readReceiptStyles: Record<string, CSSProperties> = {
   },
   panelRetry: { cursor: 'pointer' },
   member: {
-    minHeight: 36, padding: '7px 14px', boxSizing: 'border-box', display: 'flex', alignItems: 'center',
+    minHeight: 38, padding: '7px 14px', boxSizing: 'border-box', display: 'flex', alignItems: 'center',
+  },
+  memberButton: {
+    width: '100%', minHeight: 38, padding: '7px 14px', border: 0, boxSizing: 'border-box',
+    display: 'flex', alignItems: 'center', background: 'transparent', color: arkmeTheme.text,
+    font: 'inherit', textAlign: 'left', cursor: 'pointer',
   },
   memberIdentity: {
-    flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', gap: 4,
+    flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', gap: 8,
+  },
+  memberAvatarWrap: {
+    position: 'relative', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flex: 'none',
   },
   memberName: {
     flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
@@ -72,9 +80,9 @@ export const readReceiptStyles: Record<string, CSSProperties> = {
     maxWidth: 84, marginLeft: 8, flex: 'none', overflow: 'hidden', textOverflow: 'ellipsis',
     whiteSpace: 'nowrap', color: arkmeTheme.secondary, fontSize: 12, lineHeight: 1.2, textAlign: 'right',
   },
-  memberUnreadDot: {
-    width: 6, height: 6, marginLeft: 8, borderRadius: 999, background: arkmeTheme.info,
-    opacity: 0.4, flex: 'none',
+  memberUnreadText: {
+    maxWidth: 84, marginLeft: 8, flex: 'none', overflow: 'hidden', textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap', color: arkmeTheme.secondary, opacity: 0.65, fontSize: 12, lineHeight: 1.2, textAlign: 'right',
   },
   arrowTop: {
     position: 'absolute', top: -8, width: 16, height: 8, pointerEvents: 'none',
@@ -243,16 +251,48 @@ export function ArkmeReadReceiptPanel({ anchor, label, children, onClose }: {
   </div>, document.body)
 }
 
-export function ArkmeReadReceiptMember({ name, avatar, read, readAt }: {
-  name: string; avatar: ReactNode; read: boolean; readAt?: number | undefined
+export function ArkmeReadReceiptMember({ name, avatar, presenceDot, read, readAt, onClick, onContextMenu, ariaLabel }: {
+  name: string
+  avatar: ReactNode
+  presenceDot?: ReactNode
+  read: boolean
+  readAt?: number | undefined
+  onClick?: (() => void) | undefined
+  onContextMenu?: ((event: ReactMouseEvent<HTMLElement>) => void) | undefined
+  ariaLabel?: string | undefined
 }) {
-  return <div style={readReceiptStyles.member}>
-    <span style={{ ...readReceiptStyles.memberIdentity, opacity: read ? 1 : 0.5 }}>
-      {avatar}<span style={readReceiptStyles.memberName}>{name}</span>
+  const dimmed = read ? 1 : 0.5
+  const content = <>
+    <span style={readReceiptStyles.memberIdentity}>
+      <span style={readReceiptStyles.memberAvatarWrap}>
+        <span data-arkme-read-receipt-avatar-dim={read ? 'false' : 'true'} style={{ display: 'inline-flex', opacity: dimmed }}>{avatar}</span>
+        {presenceDot}
+      </span>
+      <span data-arkme-read-receipt-name-dim={read ? 'false' : 'true'} style={{ ...readReceiptStyles.memberName, opacity: dimmed }}>{name}</span>
     </span>
-    {read ? <span style={readReceiptStyles.memberStatus}>{readAt && readAt > 0 ? readAtLabel(readAt) : tr('已读')}</span>
-      : <span style={readReceiptStyles.memberUnreadDot} aria-label={tr('未读')} />}
-  </div>
+    {read
+      ? <span style={readReceiptStyles.memberStatus}>{readAt && readAt > 0 ? readAtLabel(readAt) : tr('已读')}</span>
+      : <span style={readReceiptStyles.memberUnreadText} aria-label={tr('未读')}>{tr('未读')}</span>}
+  </>
+  if (onClick !== undefined) {
+    return <button
+      type="button"
+      data-arkme-feedback="neutral"
+      data-arkme-read-receipt-member="true"
+      aria-label={ariaLabel ?? tr('查看 {v0}', { v0: name })}
+      style={readReceiptStyles.memberButton}
+      onClick={event => {
+        event.stopPropagation()
+        onClick()
+      }}
+      {...(onContextMenu === undefined ? {} : { onContextMenu })}
+    >{content}</button>
+  }
+  return <div
+    data-arkme-read-receipt-member="true"
+    style={readReceiptStyles.member}
+    {...(onContextMenu === undefined ? {} : { onContextMenu })}
+  >{content}</div>
 }
 
 export function ArkmeReadReceiptStatus({ children, onClick }: { children: ReactNode; onClick?: () => void }) {
