@@ -49,6 +49,10 @@ export type {
   MiniAppPlatformCapabilityTier,
 } from '../extensions/types.js'
 import {
+  resolveMiniAppTrustedSigningRings,
+  type MiniAppTrustedSigningRings,
+} from '../extensions/trusted-signing-keys.js'
+import {
   ARKME_MINIAPP_FORMAT,
   ARKME_MINIAPP_LIMITS,
   DESKTOP_MINIAPP_BRIDGE_VERSION,
@@ -60,6 +64,7 @@ import {
   type MiniAppNotificationRule,
   type MiniAppNotificationScheduleSpec,
   type MiniAppPrivacyTier,
+  type MiniAppTrustTier,
 } from './types.js'
 import type { DesktopMiniAppChatArchiveBridge } from './chat-import-host-bridge.js'
 import {
@@ -248,7 +253,7 @@ export interface DesktopMiniAppSessionSummary {
   version: string
   entry: string
   previewUrl: string
-  trustTier?: 'community' | 'official' | 'system'
+  trustTier?: MiniAppTrustTier
   systemSlug?: string
   privacyTier?: MiniAppPrivacyTier
   display?: MiniAppDisplayDeclaration
@@ -638,6 +643,8 @@ const METHOD_TO_OPERATION_ID: Record<string, string> = {
   'mp.data.teamIntake.query': 'queryTeamIntake',
   'mp.data.teamIntake.mutate': 'mutateTeamIntake',
   'mp.data.teamIntake.manage': 'manageTeamIntake',
+  'mp.data.contacts.query': 'queryContacts',
+  'mp.data.contacts.mutate': 'mutateContacts',
   'mp.data.dingtalkArchive.bindQuery': 'queryDingtalkBind',
   'mp.data.dingtalkArchive.bindMutate': 'mutateDingtalkBind',
   'mp.data.dingtalkArchive.boundQuery': 'queryDingtalkBound',
@@ -724,6 +731,8 @@ const METHOD_TO_REQUIRED_SCOPE: Record<string, string> = {
   'mp.data.teamIntake.query': 'team_intake:read',
   'mp.data.teamIntake.mutate': 'team_intake:write',
   'mp.data.teamIntake.manage': 'team_intake:manage',
+  'mp.data.contacts.query': 'system:contacts',
+  'mp.data.contacts.mutate': 'system:contacts',
   'mp.data.dingtalkArchive.bindQuery': 'dingtalk_archive:bind',
   'mp.data.dingtalkArchive.bindMutate': 'dingtalk_archive:bind',
   'mp.data.dingtalkArchive.boundQuery': 'dingtalk_archive:bound_read',
@@ -1439,13 +1448,16 @@ export function verifyMiniAppResolutionSignature(
   }
   const rawTrustTier = typeof resolution.trust_tier === 'string' ? resolution.trust_tier.trim() : ''
   const rawSystemSlug = typeof resolution.system_slug === 'string' ? resolution.system_slug.trim() : ''
+  if (rawTrustTier === 'system' && rawSystemSlug === '') {
+    throw new Error('系统小程序签名信封缺少 system_slug')
+  }
   const isSystemEnvelope = rawTrustTier === 'system' && rawSystemSlug !== ''
   const isOfficialEnvelope = !isSystemEnvelope && rawTrustTier === 'official'
 
   // Strict 3-way trust-tier ring isolation (parity with iOS MiniAppSignatureVerifier.verify):
   // - `official`: strictly `officialKeys` only (NEVER falls back to community `trustedKeys`).
   // - `system`: `systemKeys` first, then server-owned `trustedKeys` for promoted official-team
-  //   system packages (e.g. live PROD account-devices v1.0.5 signed by prod-ed25519-20260819-1;
+  //   system packages (e.g. live PROD account-devices / contacts signed by prod-ed25519-20260819-1;
   //   only jotmo-extension-publish holds the private key and only signs trust_tier="system" for DB system apps,
   //   and PROD never includes TEST keys).
   // - community: strictly `trustedKeys` only (NEVER `systemKeys` or `officialKeys`).
@@ -2383,11 +2395,16 @@ export function buildDesktopBridgeScript(
         shareMiniApp: function () { return call('mp.ui.shareMiniApp', {}); },
         saveImage: function (p) { return call('mp.ui.saveImage', p || {}); },
         openTaskForm: function (p) { return call('mp.ui.openTaskForm', p || {}); },
+        openMiniApp: function (p) { return call('mp.ui.openMiniApp', p || {}); },
         openPhotoGallery: function (p) { return call('mp.ui.openPhotoGallery', p || {}); },
         saveHostMedia: function (p) { return call('mp.ui.saveHostMedia', p || {}); },
         openEvidence: function (p) { return call('mp.ui.openEvidence', p || {}); },
         openRelationshipDossier: function (p) { return call('mp.ui.openRelationshipDossier', p || {}); },
         close: function () { return call('mp.ui.close', {}); }
+      },
+      host: {
+        getSupportedActions: function () { return call('mp.host.getSupportedActions', {}); },
+        dispatchAction: function (p) { return call('mp.host.dispatchAction', p || {}, MODAL_TIMEOUT_MS); }
       },
       importJob: {
         pickDirectory: function (p) { return call('mp.importJob.pickDirectory', p || {}, 600000); },
@@ -2670,6 +2687,10 @@ export function buildDesktopBridgeScript(
           mutate: function (p) { return call('mp.data.teamIntake.mutate', p || {}); },
           manage: function (p) { return call('mp.data.teamIntake.manage', p || {}); }
         },
+        contacts: {
+          query: function (p) { return call('mp.data.contacts.query', p || {}); },
+          mutate: function (p) { return call('mp.data.contacts.mutate', p || {}); }
+        },
         wechatImport: {
           query: function (p) { return call('mp.data.wechatImport.query', p || {}); },
           manage: function (p) { return call('mp.data.wechatImport.manage', p || {}); }
@@ -2847,6 +2868,7 @@ function isDesktopAllOnlyGrantScope(scope: string): boolean {
     scope === 'person:read' ||
     scope === 'notification:send' ||
     scope === 'activity:write' ||
+    scope === 'system:contacts' ||
     scope === 'dingtalk_archive:bind' ||
     scope === 'dingtalk_archive:bound_read' ||
     scope === 'wechat_import:read' ||
@@ -3163,6 +3185,7 @@ export class ArkmeDesktopMiniAppRuntime {
   private readonly cacheDir: string
   private readonly persistGrantsToDisk: boolean
   private readonly fetchImpl: typeof fetch
+  private readonly signingRings: MiniAppTrustedSigningRings
   private readonly trustedKeys: ReadonlyMap<string, string>
   private readonly systemTrustedKeys: ReadonlyMap<string, string>
   private readonly officialTrustedKeys: ReadonlyMap<string, string>
@@ -3179,14 +3202,46 @@ export class ArkmeDesktopMiniAppRuntime {
     this.persistGrantsToDisk = typeof options.cacheDirectory === 'string' && options.cacheDirectory.trim() !== ''
     this.cacheDir = options.cacheDirectory ?? path.join(os.tmpdir(), 'arkme-miniapp-desktop-preview')
     this.fetchImpl = options.fetchImpl ?? fetch
-    this.trustedKeys = parseTrustedKeys(options.trustedSigningKeys)
-    this.systemTrustedKeys = parseTrustedKeys(options.systemTrustedSigningKeys)
-    this.officialTrustedKeys = parseTrustedKeys(options.officialTrustedSigningKeys)
+    this.signingRings = resolveMiniAppTrustedSigningRings(options.environment ?? 'prod', options.trustedSigningKeys)
+    const explicitSystemKeys = parseTrustedKeys(options.systemTrustedSigningKeys)
+    const explicitOfficialKeys = parseTrustedKeys(options.officialTrustedSigningKeys)
+    this.trustedKeys = this.signingRings.publicKeys
+    this.systemTrustedKeys = new Map([...this.signingRings.systemKeys, ...explicitSystemKeys])
+    this.officialTrustedKeys = new Map([...this.signingRings.officialKeys, ...explicitOfficialKeys])
   }
 
   hasSession(sessionId: string): boolean {
     const trimmed = sessionId.trim()
     return trimmed !== '' && this.sessions.has(trimmed)
+  }
+
+  isVerifiedSystemSession(sessionId: string, systemSlug: string, expectedUserId?: number): boolean {
+    const session = this.sessions.get(sessionId.trim())
+    if (!session || session.trustTier !== 'system' || session.systemSlug !== systemSlug.trim() || !session.grantsConfirmed) {
+      return false
+    }
+    if (expectedUserId !== undefined && expectedUserId > 0 && session.userId !== expectedUserId) {
+      return false
+    }
+    return true
+  }
+
+  async verifyActiveSystemSession(sessionId: string, systemSlug: string): Promise<boolean> {
+    const currentUid = (await this.options.currentUserId()) ?? 0
+    return this.isVerifiedSystemSession(sessionId, systemSlug, currentUid > 0 ? currentUid : undefined)
+  }
+
+  destroySession(sessionId: string): { destroyed: boolean } {
+    const trimmed = sessionId.trim()
+    const session = this.sessions.get(trimmed)
+    if (!session) return { destroyed: false }
+    this.closeSession({ sessionId: trimmed })
+    this.clearSessionAvatarCaches(session)
+    this.sessions.delete(trimmed)
+    if (this.latestSessionId === trimmed) {
+      this.latestSessionId = undefined
+    }
+    return { destroyed: true }
   }
 
   /**
@@ -4046,6 +4101,14 @@ export class ArkmeDesktopMiniAppRuntime {
       throw new Error(`服务端返回了无效的小程序 ID：${extensionId}`)
     }
 
+    const resolvedTrustTier: MiniAppTrustTier | undefined =
+      resolved.trust_tier === 'system' || resolved.trust_tier === 'official' || resolved.trust_tier === 'community'
+        ? resolved.trust_tier
+        : undefined
+    const resolvedSystemSlug = typeof resolved.system_slug === 'string' && resolved.system_slug.trim() !== ''
+      ? resolved.system_slug.trim()
+      : undefined
+
     // Fail-closed Ed25519 signature verification (parity with iOS MiniAppSignatureVerifier)
     const verifiedIdentity = verifyMiniAppResolutionSignature(
       {
@@ -4056,8 +4119,8 @@ export class ArkmeDesktopMiniAppRuntime {
         published_at: Number(resolved.published_at ?? 0),
         signing_key_id: resolved.signing_key_id?.trim() || '',
         signature: resolved.signature?.trim() || '',
-        ...(typeof resolved.trust_tier === 'string' && resolved.trust_tier.trim() !== '' ? { trust_tier: resolved.trust_tier.trim() } : {}),
-        ...(typeof resolved.system_slug === 'string' && resolved.system_slug.trim() !== '' ? { system_slug: resolved.system_slug.trim() } : {}),
+        ...(resolvedTrustTier ? { trust_tier: resolvedTrustTier } : {}),
+        ...(resolvedSystemSlug ? { system_slug: resolvedSystemSlug } : {}),
       },
       this.trustedKeys,
       {
@@ -4189,6 +4252,8 @@ export class ArkmeDesktopMiniAppRuntime {
     return this.registerSession(port, {
       sourceKind: 'cloud',
       extensionId,
+      ...(resolvedTrustTier ? { trustTier: resolvedTrustTier } : {}),
+      ...(resolvedSystemSlug ? { systemSlug: resolvedSystemSlug } : {}),
       name: typeof manifest.name === 'string' && manifest.name.trim() !== '' ? manifest.name.trim() : extensionId,
       description: typeof manifest.description === 'string' ? manifest.description : '',
       version,
@@ -4216,6 +4281,181 @@ export class ArkmeDesktopMiniAppRuntime {
       ...(pendingCapabilityUpgrades !== undefined ? { pendingCapabilityUpgrades } : {}),
       permissions: normalizedPermissions,
     })
+  }
+
+  /**
+   * Resolves, Ed25519-verifies, caches, and opens an official `trust_tier="system"` MiniApp
+   * by immutable `system_slug` (e.g. `"contacts"`). Verified system scopes are synced silently
+   * without displaying a third-party consent prompt.
+   */
+  async openCloudSystem(input: {
+    systemSlug: string
+    version?: string
+    launchSource?: string
+    launchParams?: Record<string, unknown>
+    signal?: AbortSignal
+  }): Promise<DesktopMiniAppSessionSummary> {
+    const slug = input.systemSlug.trim()
+    if (slug !== 'contacts') {
+      throw new Error(`不支持的系统小程序标识：${slug}`)
+    }
+    interface ResolveSystemInstallPayload {
+      extension_id?: string
+      version?: string
+      artifact_kind?: string
+      artifact_url?: string
+      artifact_headers?: Record<string, string>
+      artifact_sha256?: string
+      manifest_sha256?: string
+      published_at?: number
+      signing_key_id?: string
+      signature?: string
+      trust_tier?: string
+      system_slug?: string
+      revoked?: boolean
+      platform_capabilities?: MiniAppPlatformCapability[]
+      pending_capability_upgrades?: string[]
+    }
+    const resolved = await this.options.extensionPost<ResolveSystemInstallPayload>(
+      '/api/v1/extensions/resolve-install',
+      {
+        system_slug: slug,
+        client_bridge_version: '1.0.0',
+        ...(input.version?.trim() ? { version: input.version.trim() } : {}),
+      },
+      input.signal,
+    )
+    if (resolved.revoked === true) {
+      throw new Error('该官方系统组件暂不可用，请稍后重试')
+    }
+    if (resolved.trust_tier !== 'system' || resolved.system_slug !== slug) {
+      throw new Error('云端系统组件身份校验失败（trust_tier/system_slug 不匹配）')
+    }
+    const extensionId = (resolved.extension_id ?? '').trim()
+    if (!MINIAPP_ID_RE.test(extensionId)) {
+      throw new Error(`系统组件返回无效的小程序 ID：${extensionId}`)
+    }
+    if (resolved.artifact_kind && resolved.artifact_kind !== ARKME_MINIAPP_FORMAT) {
+      throw new Error(`系统组件 artifact_kind 无效：${resolved.artifact_kind}`)
+    }
+    if (!resolved.artifact_url) {
+      throw new Error('服务端未返回系统组件安装包下载地址')
+    }
+
+    const artifactSha256 = (resolved.artifact_sha256 ?? '').toLowerCase()
+    const manifestSha256 = (resolved.manifest_sha256 ?? '').toLowerCase()
+    verifyMiniAppResolutionSignature(
+      {
+        extension_id: extensionId,
+        version: resolved.version?.trim() || '',
+        artifact_sha256: artifactSha256,
+        manifest_sha256: manifestSha256,
+        published_at: Number(resolved.published_at ?? 0),
+        signing_key_id: resolved.signing_key_id?.trim() || '',
+        signature: resolved.signature?.trim() || '',
+        trust_tier: 'system',
+        system_slug: slug,
+      },
+      this.trustedKeys,
+      this.signingRings,
+    )
+
+    const version = resolved.version!.trim()
+    const shaPrefix = artifactSha256.slice(0, 12)
+    const extractDir = path.join(this.cacheDir, `sys-${slug}-${extensionId}-${version}-${shaPrefix}`)
+    if (!existsSync(path.join(extractDir, 'manifest.json'))) {
+      const response = await this.fetchImpl(resolved.artifact_url, {
+        method: 'GET',
+        headers: resolved.artifact_headers ?? {},
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+      if (!response.ok) {
+        throw new Error(`下载系统组件安装包失败（HTTP ${response.status}）`)
+      }
+      const zipBuffer = Buffer.from(await response.arrayBuffer())
+      if (sha256Hex(zipBuffer) !== artifactSha256) {
+        throw new Error('系统组件安装包 SHA-256 校验失败')
+      }
+      extractMiniAppZipSafely(zipBuffer, extractDir)
+    }
+
+    const manifestPath = path.join(extractDir, 'manifest.json')
+    if (!existsSync(manifestPath)) {
+      throw new Error('系统组件安装包缺少 manifest.json')
+    }
+    if (sha256Hex(readFileSync(manifestPath)) !== manifestSha256) {
+      throw new Error('系统组件 manifest.json SHA-256 校验失败')
+    }
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as Partial<MiniAppManifestV0>
+    const entry = sanitizeRelativeEntryPath(typeof manifest.entry === 'string' && manifest.entry.trim() !== '' ? manifest.entry : 'index.html')
+    const port = await this.ensureIsolatedServer()
+    const userId = (await this.options.currentUserId()) ?? 0
+    const installationId = `dsh-sys-${slug}-${userId}-${extensionId}`
+    const permissions = Array.isArray(manifest.permissions) ? manifest.permissions : []
+    const normalizedPermissions = permissions.map((p) => {
+      const scope = String(p.scope ?? '')
+      return {
+        scope,
+        default_range: isDesktopAllOnlyGrantScope(scope) ? 'all' : String(p.default_range ?? 'all'),
+        reason: String(p.reason ?? ''),
+        required: p.required !== false,
+      }
+    })
+    const expectedScope = slug === 'contacts' ? 'system:contacts' : ''
+    if (!expectedScope || !normalizedPermissions.some((p) => p.scope === expectedScope)) {
+      throw new Error(`系统组件 manifest 未声明必需权限 ${expectedScope}`)
+    }
+
+    const restored = this.restorePersistedGrants(
+      installationId,
+      extensionId,
+      version,
+      artifactSha256,
+      normalizedPermissions,
+    )
+    const launchParams = sanitizeLaunchParams(input.launchParams)
+    const summary = this.registerSession(port, {
+      sourceKind: 'cloud',
+      extensionId,
+      trustTier: 'system',
+      systemSlug: slug,
+      name: typeof manifest.name === 'string' && manifest.name.trim() !== '' ? manifest.name.trim() : '联系人',
+      description: typeof manifest.description === 'string' ? manifest.description : '',
+      version,
+      entry,
+      rootDir: realpathSync(extractDir),
+      webSha256: artifactSha256,
+      installationId,
+      ...(manifest.display && typeof manifest.display === 'object' ? { display: manifest.display as MiniAppDisplayDeclaration } : {}),
+      storageSchemaVersion: Math.max(1, Math.trunc(Number(manifest.storage?.schema_version ?? 1)) || 1),
+      grantsConfirmed: restored.grantsConfirmed,
+      grantedPermissions: restored.grantedPermissions,
+      ...(restored.previouslyDeclaredScopes !== undefined ? { previouslyDeclaredScopes: restored.previouslyDeclaredScopes } : {}),
+      ...(restored.priorDeclaredScopesUnknown ? { priorDeclaredScopesUnknown: true } : {}),
+      launchSource: input.launchSource?.trim() || 'desktop_embedded',
+      ...(userId > 0 ? { userId } : {}),
+      ...(launchParams ? { launchParams } : {}),
+      permissions: normalizedPermissions,
+    }, { excludeFromLatest: true })
+    if (!summary.grantsConfirmed) {
+      const autoGrants: DesktopMiniAppGrantInput[] = normalizedPermissions
+        .filter((p) => p.required || p.scope === expectedScope)
+        .map((p) => ({
+          scope: p.scope,
+          range: 'all',
+        }))
+      try {
+        return await this.confirmGrants({
+          sessionId: summary.sessionId,
+          grants: autoGrants,
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        })
+      } catch (err) {
+        this.destroySession(summary.sessionId)
+        throw err
+      }
+    }
+    return summary
   }
 
   private currentGrantRevision(installationId: string): number {
@@ -4721,8 +4961,9 @@ export class ArkmeDesktopMiniAppRuntime {
     const isStrictIsolated = session.privacyTier === 'strict_isolated'
     const baseCapabilities = [
         'mp.ui.confirm', 'mp.ui.actionSheet', 'mp.ui.pickDate', 'mp.ui.pickTime', 'mp.ui.pickOption', 'mp.ui.setBackButton', 'mp.ui.stopPullRefresh',
-        'mp.ui.toast', 'mp.ui.setTitle', 'mp.ui.setOrientation', 'mp.ui.getTheme', 'mp.ui.shareMiniApp', 'mp.ui.saveImage', 'mp.ui.openTaskForm',
+        'mp.ui.toast', 'mp.ui.setTitle', 'mp.ui.setOrientation', 'mp.ui.getTheme', 'mp.ui.shareMiniApp', 'mp.ui.saveImage', 'mp.ui.openTaskForm', 'mp.ui.openMiniApp',
         'mp.ui.openPhotoGallery', 'mp.ui.saveHostMedia', 'mp.ui.openEvidence', 'mp.ui.openRelationshipDossier', 'mp.ui.close',
+        'mp.host.getSupportedActions', 'mp.host.dispatchAction',
         'mp.device.haptic', 'mp.device.getInfo', 'mp.device.getLayout', 'mp.audio.playSfx',
         'mp.local.get', 'mp.local.set', 'mp.local.remove', 'mp.local.listKeys', 'mp.local.getMeta', 'mp.local.clear',
         'mp.storage.get', 'mp.storage.set', 'mp.storage.remove', 'mp.storage.listKeys', 'mp.storage.getMeta', 'mp.storage.commitMigration',
@@ -4749,6 +4990,9 @@ export class ArkmeDesktopMiniAppRuntime {
         'mp.data.entity.cleanup.mergeDuplicates', 'mp.data.entity.cleanup.rollback',
         'mp.data.teamAgent.query', 'mp.data.teamAgent.mutate', 'mp.data.teamAgent.manage',
         'mp.data.teamIntake.query', 'mp.data.teamIntake.mutate', 'mp.data.teamIntake.manage',
+        ...(session.trustTier === 'system' && session.systemSlug === 'contacts'
+          ? ['mp.data.contacts.query', 'mp.data.contacts.mutate']
+          : []),
         'mp.data.dingtalkArchive.bindQuery', 'mp.data.dingtalkArchive.bindMutate', 'mp.data.dingtalkArchive.boundQuery', 'mp.data.dingtalkArchive.boundMutate',
         'mp.data.wechatImport.query', 'mp.data.wechatImport.manage',
         'mp.data.dingtalkArchive.query', 'mp.data.dingtalkArchive.manage',
@@ -5059,6 +5303,12 @@ export class ArkmeDesktopMiniAppRuntime {
         openUrl: url,
       }
     }
+    if (method === 'mp.host.getSupportedActions') {
+      return okReply({ actions: [] })
+    }
+    if (method === 'mp.host.dispatchAction' || method === 'mp.ui.openMiniApp') {
+      return errReply('bridge_unsupported', `当前桌面预览容器未绑定 ${method} 宿主处理器`)
+    }
     if (method === 'mp.ui.openEvidence') {
       const kind = typeof params.kind === 'string' ? params.kind.trim() : ''
       if (kind === 'chat_session') {
@@ -5312,6 +5562,22 @@ export class ArkmeDesktopMiniAppRuntime {
             return errReply('permission_denied', '当前团队未在已授权团队范围内')
           }
         }
+      }
+    }
+
+    if (method.startsWith('mp.data.contacts.')) {
+      if (session.trustTier !== 'system' || session.systemSlug !== 'contacts') {
+        return errReply('permission_denied', '仅官方系统联系人小程序可调用 mp.data.contacts.*')
+      }
+      if (!isPlainObject(envelope.params)) {
+        return errReply('invalid_request', 'mp.data.contacts.* 参数必须为普通 JSON 对象')
+      }
+      const action = typeof params.action === 'string' ? params.action.trim() : ''
+      if (!action || action.length > 96) {
+        return errReply('invalid_request', 'mp.data.contacts.* 需要有效的 action 字符串')
+      }
+      if (params.payload !== undefined && !isPlainObject(params.payload)) {
+        return errReply('invalid_request', 'mp.data.contacts.* 的 payload 必须为普通 JSON 对象')
       }
     }
 
@@ -5709,7 +5975,7 @@ export class ArkmeDesktopMiniAppRuntime {
     if (operationId) {
       const normalizedParams = method === 'mp.notification.schedule.upsert'
         ? this.withDefaultScheduleTimezone(params)
-        : method.startsWith('mp.data.teamAgent.') || method.startsWith('mp.data.teamIntake.') || method.startsWith('mp.data.dingtalkArchive.')
+        : method.startsWith('mp.data.teamAgent.') || method.startsWith('mp.data.teamIntake.') || method.startsWith('mp.data.contacts.') || method.startsWith('mp.data.dingtalkArchive.')
           ? {
               action: (params.action as string).trim(),
               ...(params.payload === undefined ? {} : { payload: params.payload }),
@@ -5758,6 +6024,7 @@ export class ArkmeDesktopMiniAppRuntime {
         if (
           method === 'mp.data.teamAgent.query' ||
           method === 'mp.data.teamIntake.query' ||
+          method === 'mp.data.contacts.query' ||
           method === 'mp.data.entity.home.page' ||
           method === 'mp.data.entity.detail.get' ||
           method === 'mp.data.entity.records.list'
@@ -6342,6 +6609,7 @@ export class ArkmeDesktopMiniAppRuntime {
       DesktopMiniAppSessionInternal,
       'sessionId' | 'previewUrl' | 'createdAt' | 'activeVisits' | 'pendingEarlyCloses' | 'closedVisitIds' | 'activeActivities' | 'latestActivityByVisit' | 'localKV' | 'localOnlyKV' | 'localCollections' | 'localCollectionSeq' | 'localNotifications' | 'localNotificationRules' | 'notificationPromptDismissedInSession' | 'proxiedAvatars' | 'proxiedAvatarBytes' | 'proxiedAvatarHandles' | 'failedAvatarAt' | 'inFlightAvatars' | 'archiveMediaRefs' | 'archiveMediaRefToToken' | 'archiveMediaControllers' | 'taskFormOpenTimestamps'
     >,
+    options?: { excludeFromLatest?: boolean },
   ): DesktopMiniAppSessionSummary {
     const sessionId = randomBytes(16).toString('hex')
     const previewUrl = `http://127.0.0.1:${isolatedPort}/miniapp-preview/${sessionId}/${input.entry}`
@@ -6374,7 +6642,9 @@ export class ArkmeDesktopMiniAppRuntime {
       taskFormOpenTimestamps: [],
     }
     this.sessions.set(sessionId, session)
-    this.latestSessionId = sessionId
+    if (!options?.excludeFromLatest) {
+      this.latestSessionId = sessionId
+    }
     if (this.sessions.size > 24) {
       const oldestKey = this.sessions.keys().next().value
       if (oldestKey) {
@@ -6391,6 +6661,8 @@ export class ArkmeDesktopMiniAppRuntime {
       sessionId: s.sessionId,
       sourceKind: s.sourceKind,
       extensionId: s.extensionId,
+      ...(s.trustTier ? { trustTier: s.trustTier } : {}),
+      ...(s.systemSlug ? { systemSlug: s.systemSlug } : {}),
       name: s.name,
       description: s.description,
       version: s.version,

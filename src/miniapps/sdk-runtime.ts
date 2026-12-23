@@ -687,6 +687,20 @@ export function manageTeamIntake(
   return client.request('mp.data.teamIntake.manage', params)
 }
 
+export function queryContacts(
+  client: MiniAppBridgeClient,
+  params: { action: string; payload?: Record<string, unknown> },
+): Promise<Record<string, unknown>> {
+  return client.request('mp.data.contacts.query', params)
+}
+
+export function mutateContacts(
+  client: MiniAppBridgeClient,
+  params: { action: string; payload?: Record<string, unknown> },
+): Promise<Record<string, unknown>> {
+  return client.request('mp.data.contacts.mutate', params)
+}
+
 export function queryWechatImport(
   client: MiniAppBridgeClient,
   params: { action: string; params?: Record<string, unknown> },
@@ -876,6 +890,10 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
         mutate: (params: { action: string; payload?: Record<string, unknown> }) => mutateTeamIntake(client, params),
         manage: (params: { action: string; payload?: Record<string, unknown> }) => manageTeamIntake(client, params),
       },
+      contacts: {
+        query: (params: { action: string; payload?: Record<string, unknown> }) => queryContacts(client, params),
+        mutate: (params: { action: string; payload?: Record<string, unknown> }) => mutateContacts(client, params),
+      },
       wechatImport: {
         query: (params: { action: string; params?: Record<string, unknown> }) => queryWechatImport(client, params),
         manage: (params: { action: string; params?: Record<string, unknown> }) => manageWechatImport(client, params),
@@ -888,6 +906,10 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
         query: (params: { action: string; params?: Record<string, unknown> }) => queryDingtalkArchive(client, params),
         manage: (params: { action: string; params?: Record<string, unknown> }) => manageDingtalkArchive(client, params),
       },
+    },
+    host: {
+      getSupportedActions: () => client.request('mp.host.getSupportedActions', {}),
+      dispatchAction: (params: { action: string; payload?: Record<string, unknown>; dismiss?: boolean }) => client.request('mp.host.dispatchAction', params),
     },
     room: {
       getContext: () => client.request('mp.room.getContext', {}),

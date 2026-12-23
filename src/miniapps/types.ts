@@ -97,10 +97,13 @@ export type MiniAppPermissionScope =
   | 'conversation:state'
   | 'notification:send'
   | 'activity:write'
+  | 'system:contacts'
   | 'wechat_import:read'
   | 'wechat_import:manage'
   | 'dingtalk_archive:read'
   | 'dingtalk_archive:manage'
+
+export type MiniAppTrustTier = 'community' | 'official' | 'system'
 
 export type MiniAppPermissionRange =
   | 'created_by_app'
@@ -175,6 +178,7 @@ const ALL_ONLY_SCOPES = new Set<MiniAppPermissionScope>([
   'pipeline:run',
   'notification:send',
   'activity:write',
+  'system:contacts',
   'dingtalk_archive:bind',
   'dingtalk_archive:bound_read',
   'wechat_import:read',

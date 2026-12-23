@@ -2340,6 +2340,85 @@ recordingAnalysisV1: true,
   async directoryContactWorld(contactRef: string, options: { limit?: number; offset?: number; signal?: AbortSignal } = {}): Promise<ArkmeWorldFeedPage> { return await this.contactDirectory.contactWorld(contactRef, options) }
   async openDirectoryContactChat(contactRef: string, signal?: AbortSignal): Promise<ArkmeOpenPrivateChatResult> { const result = await this.contactDirectory.openContactChat(contactRef, signal); void this.conversationDirectoryVisibility.restoreSource(result.source).catch(() => undefined); return result }
   async openDirectoryGroupChat(sourceRef: string, signal?: AbortSignal): Promise<ArkmeSourceItem> { this.commonGroups.cancelAvatarHydrations(); const source = await this.contactDirectory.openGroupChat(sourceRef, signal); void this.conversationDirectoryVisibility.restoreSource(source).catch(() => undefined); return source }
+
+  async resolveContactsMiniAppTarget(
+    input: {
+      targetKind: 'direct' | 'group' | 'bot' | 'contact_world'
+      chatSessionUid?: string
+      userId?: number
+      botId?: number
+      displayName?: string
+    },
+    signal?: AbortSignal,
+  ): Promise<
+    | { kind: 'source'; source: ArkmeSourceItem }
+    | { kind: 'bot'; bot: ArkmeBotSummary }
+    | { kind: 'contact_world'; contactRef: string; displayName: string; avatarRef?: string }
+  > {
+    const session = await this.runtime.requireSession()
+    const displayName = (input.displayName ?? '').trim()
+    const chatSessionUid = (input.chatSessionUid ?? '').trim()
+    if (input.targetKind === 'contact_world') {
+      const userId = typeof input.userId === 'number' && Number.isSafeInteger(input.userId) ? input.userId : 0
+      const minted = await this.contactDirectory.mintContactRefForUser(userId, displayName, signal)
+      return { kind: 'contact_world', ...minted }
+    }
+    if (input.targetKind === 'group') {
+      if (!chatSessionUid) throw new ArkmePluginError('contacts-target-invalid', '缺少群聊会话标识', false, 400)
+      const sourceRef = await this.source.sealSourceRef(session.userId, 'group_chat', chatSessionUid, displayName || '群聊')
+      const source = await this.openDirectoryGroupChat(sourceRef, signal)
+      return { kind: 'source', source }
+    }
+    if (input.targetKind === 'bot') {
+      const targetBotId = typeof input.botId === 'number' && Number.isSafeInteger(input.botId) ? input.botId : 0
+      const bots = await this.bot.listBots(signal === undefined ? {} : { signal })
+      let matched: ArkmeBotSummary | undefined
+      if (targetBotId > 0) {
+        for (const item of bots.items) {
+          try {
+            const opened = await this.bot.openBotRef(item.botRef, session.userId)
+            if (opened.botId === String(targetBotId)) {
+              matched = item
+              break
+            }
+          } catch {
+            // ignore non-matching refs
+          }
+        }
+        if (!matched) {
+          throw new ArkmePluginError('contacts-bot-not-found', '未找到对应的 Bot', false, 404)
+        }
+      } else if (displayName) {
+        const byName = bots.items.filter(b => b.name.trim() === displayName)
+        if (byName.length === 1) {
+          matched = byName[0]
+        }
+      }
+      if (!matched) {
+        throw new ArkmePluginError('contacts-bot-not-found', '未找到对应的 Bot', false, 404)
+      }
+      void this.conversationDirectoryVisibility.setVisibility('bot', matched.botRef, false, signal).catch(() => undefined)
+      return { kind: 'bot', bot: matched }
+    }
+    // direct chat
+    const userId = typeof input.userId === 'number' && Number.isSafeInteger(input.userId) ? input.userId : 0
+    if (userId > 0) {
+      const result = await this.chat.openPrivateChatFromUser(userId, {
+        ...(displayName ? { presentationDisplayName: displayName } : {}),
+        ...(signal === undefined ? {} : { signal }),
+      })
+      void this.conversationDirectoryVisibility.restoreSource(result.source).catch(() => undefined)
+      return { kind: 'source', source: result.source }
+    }
+    if (!chatSessionUid) {
+      throw new ArkmePluginError('contacts-target-invalid', '缺少私聊目标标识', false, 400)
+    }
+    const sourceRef = await this.source.sealSourceRef(session.userId, 'private_chat', chatSessionUid, displayName || '私聊')
+    const opened = await this.source.openSourceRef(sourceRef, session.userId)
+    const source = await this.source.sourceItem(opened)
+    void this.conversationDirectoryVisibility.restoreSource(source).catch(() => undefined)
+    return { kind: 'source', source }
+  }
   async unmarkedSpeakerOptions(candidateRef: string, signal?: AbortSignal): Promise<ArkmeUnmarkedSpeakerOptions> { return await this.unmarkedSpeaker.markOptions(candidateRef, signal) }
   async retryUnmarkedSpeakerInference(candidateRef: string, signal?: AbortSignal): Promise<ArkmeUnmarkedSpeakerInferenceRetry> { return await this.unmarkedSpeaker.retryInference(candidateRef, signal) }
   async unmarkedSpeakerSegments(candidateRef: string, options: { cursor?: string; limit?: number; signal?: AbortSignal } = {}): Promise<ArkmeUnmarkedSpeakerSegmentPage> { return await this.unmarkedSpeaker.segments(candidateRef, options) }

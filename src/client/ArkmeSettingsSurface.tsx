@@ -33,6 +33,7 @@ import type {
 } from '../types.js'
 import { callArkme } from './api.js'
 import { ArkmeExternalAi } from './ArkmeExternalAi.js'
+import { arkmeContactsMiniAppPref } from './contacts-miniapp-pref.js'
 import type { WorkBuddyGrantTarget } from './workbuddy-authorization.js'
 import { ArkmeProfileEditor } from './ArkmeProfileEditor.js'
 import { publishProfileChange } from './profile-change-store.js'
@@ -862,6 +863,14 @@ export function ArkmeSettingsSurface({ view = 'account', workBuddyGrant }: { vie
   const brand = useArkmeBrand()
   const surfaceRef = useRef<HTMLDivElement>(null)
   const authState = useSyncExternalStore(arkmeAuthStore.subscribe, arkmeAuthStore.getSnapshot, arkmeAuthStore.getSnapshot)
+  const settingsAccountKey = authState.auth?.status === 'authenticated'
+    ? `${authState.auth.environment}:${String(authState.auth.userId)}`
+    : undefined
+  const contactsMiniAppEnabled = useSyncExternalStore(
+    arkmeContactsMiniAppPref.subscribe,
+    () => arkmeContactsMiniAppPref.isEnabled(settingsAccountKey),
+    () => false,
+  )
   const [profile, setProfile] = useState<ArkmeUserProfile>()
   const [clientConfig, setClientConfig] = useState<ArkmeClientConfig>()
   const [logoutBusy, setLogoutBusy] = useState(false)
@@ -1290,6 +1299,13 @@ export function ArkmeSettingsSurface({ view = 'account', workBuddyGrant }: { vie
               : {})}
         />
         <ArkmeScreenshotShortcutSetting />
+        {settingsAccountKey !== undefined && <ArkmeSettingsToggleRow
+          title={tr("联系人板块使用新版小程序（并行体验）")}
+          description={tr("开启后「联系人」页将加载云端热更新版即我联系人小程序；原版联系人完整保留，可随时一键切回")}
+          checked={contactsMiniAppEnabled}
+          busy={false}
+          onChange={enabled => { arkmeContactsMiniAppPref.setEnabled(settingsAccountKey, enabled) }}
+        />}
       </SettingsGroup>
 
       <ArkoNavStyleSettingsGroup />
