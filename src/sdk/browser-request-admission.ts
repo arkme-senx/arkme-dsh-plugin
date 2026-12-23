@@ -8,6 +8,7 @@ const criticalOperations = new Set([
   'archives.records.unarchive',
   'files.send',
   'files.send.tasks',
+  'source.message-extension.extend',
   'source.send-text',
   'source.send-rich',
   'team.app.send',

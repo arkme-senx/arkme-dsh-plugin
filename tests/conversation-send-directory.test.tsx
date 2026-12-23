@@ -9,6 +9,7 @@ vi.mock('../src/client/recordings/recording-import-journal.js', async importOrig
   createImportJournal: () => ({ list: async () => [], change: async () => undefined }),
 }))
 import { ArkmeReadTimeoutError } from '../src/client/read-deadline.js'
+import { ArkmeRequestQueueOverflowError } from '../src/request-coordinator.js'
 import { CHAT_TIMELINE_SOURCES, type ArkmeUnifiedTimelineWindow } from '../src/unified-chat-timeline.js'
 import { ArkmeRecordInputCaptureOwner } from '../src/client/record-input-capture.js'
 import { NATIVE_FORWARD_ENTRY, type NativeForwardWindow, type NativeForwardResult } from '../src/client/native-forward-entry.js'
@@ -16,6 +17,7 @@ import { ArkmeActionMenu } from '../src/client/ArkmeDshMenu.js'
 import { ArkmeArticlePicker } from '../src/client/ArkmeArticlePicker.js'
 import { ArkmeLongArticleDialog } from '../src/client/ArkmeLongArticleDialog.js'
 import { TeamGroupIdentityPicker } from '../src/client/TeamGroupControls.js'
+import { ArkmeSelfRolePicker } from '../src/client/ArkmeSelfRolePicker.js'
 import { longArticleWindowBridge } from '../src/client/long-article-window.js'
 import { composerArticleKey, composerArticleStore } from '../src/client/composer-article-store.js'
 import { ArkmeSelfCalendarPopover } from '../src/client/ArkmeCalendarSurface.js'
@@ -103,7 +105,13 @@ vi.mock('../src/client/api.js', async () => { const { memberPageFixture, emptyTi
     }
   },
   ArkmeClientError: class ArkmeClientError extends Error {
-    constructor(readonly body: { code: string; message: string; retryable: boolean }) {
+    constructor(readonly body: {
+      code: string
+      message: string
+      retryable: boolean
+      writeOutcome?: 'not_written' | 'unknown'
+      writeOutcomeUnknown?: boolean
+    }) {
       super(body.message)
     }
   },
@@ -2288,7 +2296,13 @@ describe('conversation send directory projection', () => {
     vi.mocked(Date.now).mockReturnValue(6_000)
     await act(async () => { pending.reject(new Error('网络失败')) })
     expect(arkmeComposerDraftStore.get(arkmeSourceComposerDraftKey(42, target)).text)
-      .toBe(newerDraft ? '下一条消息' : '失败的消息')
+      .toBe(newerDraft ? '下一条消息' : '')
+    if (!newerDraft) {
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-arkme-uncertain-recover': 'true' }).props.onClick({ stopPropagation() {} })
+      })
+      expect(arkmeComposerDraftStore.get(arkmeSourceComposerDraftKey(42, target)).text).toBe('失败的消息')
+    }
     vi.mocked(Date.now).mockReturnValue(8_000)
     await act(async () => { renderer!.root.findByProps({ 'aria-label': '发送消息' }).props.onClick() })
     expect(mocks.callArkme.mock.calls.filter(([operation]) => operation === 'source.send-text')
@@ -7011,6 +7025,11 @@ describe('conversation send directory projection', () => {
       await Promise.resolve()
       await Promise.resolve()
     })
+    expect(arkmeComposerDraftStore.get(draftKey).text).toBe('')
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-uncertain-recover': 'true' }).props.onClick({ stopPropagation() {} })
+      await Promise.resolve()
+    })
     expect(arkmeComposerDraftStore.get(draftKey)).toMatchObject({
       text: '@Tison ',
       mentions: [{
@@ -10857,8 +10876,18 @@ describe('conversation send directory projection', () => {
     expect(arkmeComposerDraftStore.get(draftKey).text).toBe('')
     if (newer) act(() => arkmeComposerDraftStore.setText(draftKey, '下一条普通消息'))
     await act(async () => { rejectSend(new Error('网络中断')); await Promise.resolve(); await Promise.resolve() })
-    expect(arkmeComposerDraftStore.get(draftKey).text).toBe(newer ? '下一条普通消息' : '待发送延展')
-    expect(renderer!.root.findAllByProps({ 'data-arkme-composer-extension-target': 'true' })).toHaveLength(newer ? 0 : 1)
+    expect(arkmeComposerDraftStore.get(draftKey).text).toBe(newer ? '下一条普通消息' : '')
+    expect(renderer!.root.findAllByProps({ 'data-arkme-composer-extension-target': 'true' })).toHaveLength(0)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-uncertain-reconcile': 'true' })).toHaveLength(1)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-uncertain-recover': 'true' })).toHaveLength(1)
+    if (!newer) {
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-arkme-uncertain-recover': 'true' }).props.onClick({ stopPropagation() {} })
+        await Promise.resolve()
+      })
+      expect(arkmeComposerDraftStore.get(draftKey).text).toBe('待发送延展')
+      expect(renderer!.root.findAllByProps({ 'data-arkme-composer-extension-target': 'true' })).toHaveLength(1)
+    }
   })
 
   it.each([false, true])('reuses the extension record uid after failure and removes staged attachments only after success (rotated reference: %s)', async rotateReference => {
@@ -10916,6 +10945,11 @@ describe('conversation send directory projection', () => {
         arkmeUi.selectSource(activeSource)
       })
     }
+    expect(arkmeComposerDraftStore.get(draftKey).text).toBe('')
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-uncertain-recover': 'true' }).props.onClick({ stopPropagation() {} })
+      await Promise.resolve()
+    })
     await act(async () => {
       renderer!.root.findByProps({ 'aria-label': '发送消息' }).props.onClick()
       await Promise.resolve(); await Promise.resolve()
@@ -11648,7 +11682,17 @@ describe('conversation send directory projection', () => {
       await act(async () => { arkmeInterwovenInvalidation.invalidate(target.sourceKey!) })
       await act(async () => { await new Promise(resolve => setTimeout(resolve, 350)) })
       expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': 'record-new' })).toHaveLength(1)
-    } else expect(renderer!.root.findByType(ArkmeRichComposerInput).props.value).toBe('pending text')
+    } else {
+      expect(renderer!.root.findByType(ArkmeRichComposerInput).props.value).toBe('')
+      expect(renderer!.root.findAllByProps({ 'data-arkme-uncertain-reconcile': 'true' })).toHaveLength(1)
+      expect(renderer!.root.findAllByProps({ 'data-arkme-uncertain-recover': 'true' })).toHaveLength(1)
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-arkme-uncertain-recover': 'true' }).props.onClick({ stopPropagation() {} })
+        await Promise.resolve()
+      })
+      expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': 'record-new' })).toHaveLength(0)
+      expect(renderer!.root.findByType(ArkmeRichComposerInput).props.value).toBe('pending text')
+    }
   })
 
   it.each([target, group].flatMap(selected => ['latest', 'around', 'stale', 'partial', 'newer', 'around-stale', 'virtualized', 'pending'].map(mode => ({ selected, mode }))))(
@@ -12583,6 +12627,896 @@ describe('conversation send directory projection', () => {
     await act(async () => { newerObservers.at(-1)?.([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver) })
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 350)) })
     expect(refreshReads).toBe(1)
+  })
+
+  it('auto-withdraws the optimistic bubble and restores draft when writeOutcome is not_written', async () => {
+    timeline = [{
+      itemUid: 'not-written-parent', messageActionRef: 'opaque-not-written-parent',
+      senderName: 'RinKu', isMe: false, sendAtMillis: 1, title: '', textContent: '原消息', status: 1,
+    }]
+    const defaultCall = mocks.callArkme.getMockImplementation()!
+    mocks.callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'source.message-extension.extend') {
+        throw new ArkmeClientError({
+          code: 'arkme-timeout',
+          message: 'Arkme 服务请求超时',
+          retryable: true,
+          writeOutcome: 'not_written',
+        })
+      }
+      return defaultCall(operation, params)
+    })
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+        createNodeMock: element => element.props.className === 'arkme-conversation-panel'
+          ? { getBoundingClientRect: () => ({ left: 0, top: 0, width: 960, height: 720 }) } : null,
+      })
+      await Promise.resolve()
+    })
+    const bubble = renderer!.root.findByProps({ 'aria-label': '打开快记详情' })
+    act(() => bubble.props.onContextMenu({ preventDefault: vi.fn(), stopPropagation: vi.fn(), clientX: 120, clientY: 180 }))
+    const menu = renderer!.root.findByProps({ 'aria-label': '消息操作' })
+    const extendAction = menu.findAll(node => node.props.role === 'menuitem'
+      && node.findAll(child => child.children.includes('延展')).length > 0)[0]!
+    await act(async () => { extendAction.props.onClick(); await Promise.resolve() })
+    const draftKey = arkmeSourceComposerDraftKey(42, target)!
+    act(() => arkmeComposerDraftStore.setText(draftKey, '明确未落库的引用回复'))
+    await act(async () => {
+      renderer!.root.findByProps({ 'aria-label': '发送消息' }).props.onClick()
+      await Promise.resolve(); await Promise.resolve()
+    })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': 'record-new' })).toHaveLength(0)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-uncertain-recover': 'true' })).toHaveLength(0)
+    expect(arkmeComposerDraftStore.get(draftKey).text).toBe('明确未落库的引用回复')
+    expect(renderer!.root.findAllByProps({ 'data-arkme-composer-extension-target': 'true' })).toHaveLength(1)
+  })
+
+  it('keeps single ownership for uncertain timeouts, reconciles via check button, and guards newer draft before restoring', async () => {
+    const defaultCall = mocks.callArkme.getMockImplementation()!
+    let serverConfirmed = false
+    let refreshCalls = 0
+    mocks.callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'source.send-text') {
+        throw new ArkmeClientError({
+          code: 'arkme-timeout',
+          message: 'Arkme 服务请求超时',
+          retryable: false,
+          writeOutcomeUnknown: true,
+          writeOutcome: 'unknown',
+        })
+      }
+      if (operation === 'source.timeline') {
+        if ((params as { cursor?: { unified?: { mode?: string } } } | undefined)?.cursor?.unified?.mode === 'refresh') refreshCalls += 1
+        return unifiedFixture(target, serverConfirmed ? [{
+          itemUid: 'record-new',
+          sequence: 12,
+          senderName: '狗才',
+          isMe: true,
+          sendAtMillis: 48,
+          title: '',
+          textContent: '超时待确认消息',
+          status: 1,
+          timelineOrderTie: 'relation-new',
+        }] : [])
+      }
+      return defaultCall(operation, params)
+    })
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />)
+      await Promise.resolve()
+    })
+    const draftKey = arkmeSourceComposerDraftKey(42, target)!
+    await act(async () => { renderer!.root.findByType(ArkmeRichComposerInput).props.onTextChange('超时待确认消息') })
+    await act(async () => {
+      renderer!.root.findByProps({ 'aria-label': '发送消息' }).props.onClick()
+      await Promise.resolve(); await Promise.resolve()
+    })
+    // Even with retryable:false, writeOutcomeUnknown:true must stay uncertain and leave composer empty.
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': 'record-new' })).toHaveLength(1)
+    expect(arkmeComposerDraftStore.get(draftKey).text).toBe('')
+    expect(renderer!.root.findAllByProps({ 'data-arkme-uncertain-reconcile': 'true' })).toHaveLength(1)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-uncertain-recover': 'true' })).toHaveLength(1)
+
+    // User starts typing newer draft: declining confirm preserves both newer draft and uncertain bubble.
+    await act(async () => { renderer!.root.findByType(ArkmeRichComposerInput).props.onTextChange('正在写的新消息') })
+    const confirm = vi.mocked(window.confirm)
+    confirm.mockReturnValueOnce(false)
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-uncertain-recover': 'true' }).props.onClick({ stopPropagation() {} })
+      await Promise.resolve()
+    })
+    expect(confirm).toHaveBeenCalledTimes(1)
+    expect(arkmeComposerDraftStore.get(draftKey).text).toBe('正在写的新消息')
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': 'record-new' })).toHaveLength(1)
+
+    // Clicking [核对结果] refreshes the timeline and settles the bubble once confirmed on server.
+    serverConfirmed = true
+    await act(async () => {
+      await renderer!.root.findByProps({ 'data-arkme-uncertain-reconcile': 'true' }).props.onClick({ stopPropagation() {} })
+      await Promise.resolve(); await Promise.resolve()
+    })
+    expect(refreshCalls).toBeGreaterThanOrEqual(1)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-uncertain-reconcile': 'true' })).toHaveLength(0)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-uncertain-recover': 'true' })).toHaveLength(0)
+    expect(arkmeComposerDraftStore.get(draftKey).text).toBe('正在写的新消息')
+  })
+
+  it('replaces newer composer draft and capture duration after confirmation when recovering an uncertain bubble', async () => {
+    const defaultCall = mocks.callArkme.getMockImplementation()!
+    let attempts = 0
+    mocks.callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'source.send-text') {
+        attempts += 1
+        if (attempts === 1) throw new Error('Arkme 服务请求超时')
+        return { sourceRef: target.sourceRef, itemUid: params?.recordUid ?? 'record-new', status: 1, sequence: 15, localState: 'synced' }
+      }
+      return defaultCall(operation, params)
+    })
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />)
+      await Promise.resolve()
+    })
+    const draftKey = arkmeSourceComposerDraftKey(42, target)!
+    vi.mocked(Date.now).mockReturnValue(1_000)
+    await act(async () => { renderer!.root.findByType(ArkmeRichComposerInput).props.onTextChange('原待确认消息') })
+    vi.mocked(Date.now).mockReturnValue(4_000)
+    await act(async () => {
+      renderer!.root.findByProps({ 'aria-label': '发送消息' }).props.onClick()
+      await Promise.resolve(); await Promise.resolve()
+    })
+    vi.mocked(Date.now).mockReturnValue(5_000)
+    await act(async () => { renderer!.root.findByType(ArkmeRichComposerInput).props.onTextChange('较新的草稿') })
+    const confirm = vi.mocked(window.confirm)
+    confirm.mockReturnValueOnce(true)
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-uncertain-recover': 'true' }).props.onClick({ stopPropagation() {} })
+      await Promise.resolve()
+    })
+    expect(confirm).toHaveBeenCalledTimes(1)
+    expect(arkmeComposerDraftStore.get(draftKey).text).toBe('原待确认消息')
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': 'record-new' })).toHaveLength(0)
+
+    // Retrying must use the original draft's start time (1_000 -> 9_000 = 8_000), not the replaced newer draft's (5_000 -> 9_000 = 4_000).
+    vi.mocked(Date.now).mockReturnValue(9_000)
+    await act(async () => {
+      renderer!.root.findByProps({ 'aria-label': '发送消息' }).props.onClick()
+      await Promise.resolve(); await Promise.resolve()
+    })
+    const sendCalls = mocks.callArkme.mock.calls.filter(([op]) => op === 'source.send-text')
+    expect(sendCalls).toHaveLength(2)
+    expect(sendCalls[1]?.[1]?.recordDurationMillis).toBe(8_000)
+  })
+
+  it('keeps live-SSE-confirmed sends intact even if a late not_written error arrives and releases pending capacity', async () => {
+    const pending = deferred<ArkmeSourceSendResult>()
+    const defaultCall = mocks.callArkme.getMockImplementation()!
+    let sendCount = 0
+    mocks.callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>, signal?: AbortSignal) => {
+      if (operation === 'source.send-text') {
+        sendCount += 1
+        if (sendCount === 1) return await pending.promise
+        throw new ArkmeClientError({ code: 'arkme-timeout', message: '超时', retryable: true, writeOutcome: 'not_written' })
+      }
+      return defaultCall(operation, params, signal)
+    })
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />)
+      await Promise.resolve()
+    })
+    const draftKey = arkmeSourceComposerDraftKey(42, target)!
+    await act(async () => { renderer!.root.findByType(ArkmeRichComposerInput).props.onTextChange('SSE已确认的消息') })
+    await act(async () => {
+      renderer!.root.findByProps({ 'aria-label': '发送消息' }).props.onClick()
+      await Promise.resolve()
+    })
+    // Live canonical SSE delta arrives before HTTP settles.
+    await act(async () => {
+      arkmeChatTimelineDelta.publish([{
+        source: { ...target, latestSequence: 12 },
+        items: [{
+          itemUid: 'record-new',
+          timelineEventId: 'canonical:record-new',
+          timelineOrderTie: 'relation-new',
+          sequence: 12,
+          senderName: '狗才',
+          isMe: true,
+          sendAtMillis: 48,
+          title: '',
+          textContent: 'SSE已确认的消息',
+          status: 1,
+        }],
+      }])
+      await Promise.resolve()
+    })
+    // Late not_written error must NOT erase the live-confirmed message or duplicate the draft back into composer.
+    await act(async () => {
+      pending.reject(new ArkmeClientError({ code: 'arkme-timeout', message: '超时', retryable: true, writeOutcome: 'not_written' }))
+      await Promise.resolve(); await Promise.resolve()
+    })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': 'record-new' })).toHaveLength(1)
+    expect(arkmeComposerDraftStore.get(draftKey).text).toBe('')
+    expect(renderer!.root.findAllByProps({ 'data-arkme-uncertain-recover': 'true' })).toHaveLength(0)
+  })
+
+  it('does not confuse another sender or relation occurrence with the same record UID when recovering an uncertain bubble', async () => {
+    timeline = [{
+      itemUid: 'record-new',
+      timelineEventId: 'canonical:other-occurrence',
+      timelineOrderTie: 'relation-other-occurrence',
+      sequence: 8,
+      senderName: '同事',
+      isMe: false,
+      sendAtMillis: 10,
+      title: '',
+      textContent: '同UID权威行',
+      status: 1,
+    }]
+    const defaultCall = mocks.callArkme.getMockImplementation()!
+    mocks.callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'source.send-text') throw new Error('Arkme 服务请求超时')
+      return defaultCall(operation, params)
+    })
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />)
+      await Promise.resolve()
+    })
+    const draftKey = arkmeSourceComposerDraftKey(42, target)!
+    await act(async () => { renderer!.root.findByType(ArkmeRichComposerInput).props.onTextChange('本地待确认消息') })
+    await act(async () => {
+      renderer!.root.findByProps({ 'aria-label': '发送消息' }).props.onClick()
+      await Promise.resolve(); await Promise.resolve()
+    })
+    // The other sender's confirmed row must NOT evict our uncertain snapshot, and [取回编辑] must stay available.
+    expect(renderer!.root.findAllByProps({ 'data-arkme-uncertain-recover': 'true' })).toHaveLength(1)
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-uncertain-recover': 'true' }).props.onClick({ stopPropagation() {} })
+      await Promise.resolve()
+    })
+    expect(arkmeComposerDraftStore.get(draftKey).text).toBe('本地待确认消息')
+    // The authoritative row from the other sender must remain untouched!
+    expect(renderedText(renderer!.toJSON())).toContain('同UID权威行')
+  })
+
+  it('releases pending submission capacity across 65 consecutive settleNotWritten failures without hitting the 64 limit', () => {
+    const owner = new ArkmeConfirmedSendRetentionOwner()
+    for (let i = 0; i < 65; i += 1) {
+      const uid = `not-written-${i}`
+      const rel = `rel-${i}`
+      owner.begin('chat:harness', {
+        itemUid: uid, senderName: '我', isMe: true, sendAtMillis: i + 1, title: '', textContent: '重试', status: 0,
+      }, rel)
+      expect(owner.settleNotWritten('chat:harness', uid, rel)).toEqual({ confirmed: false })
+    }
+    expect(() => owner.assertCanBegin()).not.toThrow()
+  })
+
+  it('treats browser loopback queue overflow as definitelyNotWritten and restores draft without leaving an uncertain bubble', async () => {
+    const defaultCall = mocks.callArkme.getMockImplementation()!
+    mocks.callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'source.send-text') {
+        throw new ArkmeRequestQueueOverflowError('write', 'other')
+      }
+      return defaultCall(operation, params)
+    })
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />)
+      await Promise.resolve()
+    })
+    const draftKey = arkmeSourceComposerDraftKey(42, target)!
+    await act(async () => { renderer!.root.findByType(ArkmeRichComposerInput).props.onTextChange('本地队列满未发出') })
+    await act(async () => {
+      renderer!.root.findByProps({ 'aria-label': '发送消息' }).props.onClick()
+      await Promise.resolve(); await Promise.resolve()
+    })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': 'record-new' })).toHaveLength(0)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-uncertain-recover': 'true' })).toHaveLength(0)
+    expect(arkmeComposerDraftStore.get(draftKey).text).toBe('本地队列满未发出')
+  })
+
+  it('clears conversation memory cache when recovering an uncertain bubble after reconcile miss so switching back never resurrects it', async () => {
+    const defaultCall = mocks.callArkme.getMockImplementation()!
+    mocks.callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'source.send-text') throw new Error('Arkme 服务请求超时')
+      if (operation === 'source.timeline') {
+        const src = params?.sourceRef === other.sourceRef ? other : target
+        return unifiedFixture(src, [])
+      }
+      return defaultCall(operation, params)
+    })
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />)
+      await Promise.resolve()
+    })
+    const draftKey = arkmeSourceComposerDraftKey(42, target)!
+    await act(async () => { renderer!.root.findByType(ArkmeRichComposerInput).props.onTextChange('核对未命中后取回') })
+    await act(async () => {
+      renderer!.root.findByProps({ 'aria-label': '发送消息' }).props.onClick()
+      await Promise.resolve(); await Promise.resolve()
+    })
+    // Trigger [核对结果] refresh which writes the unconfirmed uncertain item into conversationCacheRef.
+    await act(async () => {
+      await renderer!.root.findByProps({ 'data-arkme-uncertain-reconcile': 'true' }).props.onClick({ stopPropagation() {} })
+      await Promise.resolve(); await Promise.resolve()
+    })
+    // Recover draft: bubble disappears and draft returns to composer.
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-uncertain-recover': 'true' }).props.onClick({ stopPropagation() {} })
+      await Promise.resolve()
+    })
+    expect(arkmeComposerDraftStore.get(draftKey).text).toBe('核对未命中后取回')
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': 'record-new' })).toHaveLength(0)
+
+    // Switch to another conversation and switch back: memory cache must NOT resurrect the discarded uncertain bubble.
+    await act(async () => { arkmeUi.selectSource(other); await Promise.resolve() })
+    await act(async () => { arkmeUi.selectSource(target); await Promise.resolve() })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-message-item-uid': 'record-new' })).toHaveLength(0)
+    expect(arkmeComposerDraftStore.get(draftKey).text).toBe('核对未命中后取回')
+  })
+
+  it('restores original team identity atomically across rotating teamRef values in normal group and refuses if revoked', async () => {
+    let seq = 1
+    vi.stubGlobal('crypto', {
+      randomUUID: vi.fn(() => `00000000-0000-4000-8000-${String(seq++).padStart(12, '0')}`),
+    })
+    let refEpoch = 0
+    const makeTeamA = () => {
+      refEpoch += 1
+      const teamRef = `team-ref-a-iv-${refEpoch}`
+      return {
+        key: 'team-key-a',
+        teamRef,
+        jotmoId: 'team_a',
+        name: '接待',
+        representation: { teamRef, membershipKind: 'member' as const, membershipRevision: 1, groupJoinAt: 9 },
+      }
+    }
+    let teamActive = true
+    let sendCalls = 0
+    const defaultCall = mocks.callArkme.getMockImplementation()!
+    mocks.callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'team.app.group.context') {
+        return { state: 'ready', membershipPolicy: 'independent', groupJoinAt: 9, teams: teamActive ? [makeTeamA()] : [] }
+      }
+      if (operation === 'source.send-text') {
+        sendCalls += 1
+        if (sendCalls === 1) throw new Error('Arkme 服务请求超时')
+        return { sourceRef: group.sourceRef, itemUid: params?.recordUid ?? 'record-new', status: 1, sequence: 31, localState: 'synced' }
+      }
+      return defaultCall(operation, params)
+    })
+    activeSource = group
+    arkmeChatDirectory.publish([group, other])
+    arkmeUi.selectSource(group)
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />)
+      await Promise.resolve(); await Promise.resolve()
+    })
+    const picker = () => renderer!.root.findByType(TeamGroupIdentityPicker)
+    const initialTeamA = makeTeamA()
+    // Select Team A and send -> uncertain.
+    await act(async () => { picker().props.onSelect({ team: initialTeamA, selection: initialTeamA.representation }); await Promise.resolve() })
+    await act(async () => { renderer!.root.findByType(ArkmeRichComposerInput).props.onTextChange('团队A消息') })
+    await act(async () => {
+      renderer!.root.findByProps({ 'aria-label': '发送消息' }).props.onClick()
+      await Promise.resolve(); await Promise.resolve()
+    })
+    // Trigger window focus refresh so team.app.group.context mints a brand-new random-IV teamRef.
+    const focusHandlers = () => vi.mocked(window.addEventListener).mock.calls
+      .filter(([eventName]) => eventName === 'focus')
+      .map(([, handler]) => handler as () => void)
+    await act(async () => {
+      for (const handler of focusHandlers()) handler()
+      await Promise.resolve(); await Promise.resolve()
+    })
+    // Switch to personal identity and type a separate personal draft.
+    await act(async () => { picker().props.onSelect(undefined); await Promise.resolve() })
+    await act(async () => { renderer!.root.findByType(ArkmeRichComposerInput).props.onTextChange('个人草稿不动') })
+
+    // Click [取回编辑] on Team A's uncertain bubble -> must accept the rotated teamRef, switch back to Team A with the fresh ref, & show Team A draft visibly.
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-uncertain-recover': 'true' }).props.onClick({ stopPropagation() {} })
+      await Promise.resolve()
+    })
+    expect(picker().props.value?.team.jotmoId).toBe('team_a')
+    expect(picker().props.value?.selection.teamRef).not.toBe(initialTeamA.representation.teamRef)
+    expect(renderer!.root.findByType(ArkmeRichComposerInput).props.value).toBe('团队A消息')
+    // Re-send must use the refreshed teamRef AND reuse the original recordUid & relationUid!
+    await act(async () => {
+      renderer!.root.findByProps({ 'aria-label': '发送消息' }).props.onClick()
+      await Promise.resolve(); await Promise.resolve()
+    })
+    const sends = mocks.callArkme.mock.calls.filter(([op]) => op === 'source.send-text')
+    expect(sends).toHaveLength(2)
+    expect(sends[1]?.[1]?.representation).toMatchObject({
+      teamRef: picker().props.value?.selection.teamRef,
+      membershipKind: 'member',
+      membershipRevision: 1,
+      groupJoinAt: 9,
+    })
+    expect(sends[1]?.[1]?.recordUid).toBe(sends[0]?.[1]?.recordUid)
+    expect(sends[1]?.[1]?.relationUid).toBe(sends[0]?.[1]?.relationUid)
+
+    // Personal draft remains preserved when switching back to personal.
+    await act(async () => { picker().props.onSelect(undefined); await Promise.resolve() })
+    expect(renderer!.root.findByType(ArkmeRichComposerInput).props.value).toBe('个人草稿不动')
+
+    // Revoked team identity guard: simulate another uncertain send as Team A, then revoke Team A via focus refresh.
+    sendCalls = 0
+    const nextTeamA = makeTeamA()
+    await act(async () => { picker().props.onSelect({ team: nextTeamA, selection: nextTeamA.representation }); await Promise.resolve() })
+    await act(async () => { renderer!.root.findByType(ArkmeRichComposerInput).props.onTextChange('失效团队消息') })
+    await act(async () => {
+      renderer!.root.findByProps({ 'aria-label': '发送消息' }).props.onClick()
+      await Promise.resolve(); await Promise.resolve()
+    })
+    teamActive = false
+    await act(async () => {
+      for (const handler of focusHandlers()) handler()
+      await Promise.resolve(); await Promise.resolve()
+    })
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-uncertain-recover': 'true' }).props.onClick({ stopPropagation() {} })
+      await Promise.resolve()
+    })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-uncertain-recover': 'true' })).toHaveLength(1)
+    expect(renderedText(renderer!.toJSON())).toContain('原团队发言身份已失效')
+  })
+
+  it('keeps an isolated failed bubble with confirmation recovery when not_written arrives after the user starts a newer draft with attachments or quotes', async () => {
+    const pendingSend = deferred<unknown>()
+    const defaultCall = mocks.callArkme.getMockImplementation()!
+    timeline = [{
+      itemUid: 'parent-for-not-written',
+      messageActionRef: 'opaque-parent-action',
+      senderName: '同事',
+      isMe: false,
+      sendAtMillis: 10,
+      title: '',
+      textContent: '待引用的原消息',
+      status: 1,
+      templateKind: 1,
+    }]
+    mocks.callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'source.message-extension.extend') return await pendingSend.promise
+      return defaultCall(operation, params)
+    })
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+        createNodeMock: element => element.props.className === 'arkme-conversation-panel'
+          ? { getBoundingClientRect: () => ({ left: 0, top: 0, width: 960, height: 720 }) } : null,
+      })
+      await Promise.resolve()
+    })
+    // Select parent extension target and attach a pre-uploaded asset + text for message A.
+    const bubble = renderer!.root.findByProps({ 'aria-label': '打开快记详情' })
+    act(() => bubble.props.onContextMenu({ preventDefault: vi.fn(), stopPropagation: vi.fn(), clientX: 120, clientY: 180 }))
+    const menu = renderer!.root.findByProps({ 'aria-label': '消息操作' })
+    const extendAction = menu.findAll(node => node.props.role === 'menuitem'
+      && node.findAll(child => child.children.includes('延展')).length > 0)[0]!
+    await act(async () => { extendAction.props.onClick(); await Promise.resolve() })
+    const draftKey = arkmeSourceComposerDraftKey(42, target)!
+    act(() => {
+      arkmeComposerDraftStore.setText(draftKey, '消息A正文')
+      arkmeComposerDraftStore.appendAttachments(draftKey, [{
+        asset: { fileAssetUid: 'asset-a-1', fileKind: 1, fileName: 'a.png', mimeType: 'image/png', size: 128 },
+      }])
+    })
+    // Submit A (in-flight).
+    await act(async () => {
+      renderer!.root.findByProps({ 'aria-label': '发送消息' }).props.onClick()
+      await Promise.resolve()
+    })
+    // Before A settles, user starts drafting message B in the now-empty composer.
+    await act(async () => { renderer!.root.findByType(ArkmeRichComposerInput).props.onTextChange('新草稿B正文') })
+    // A now rejects with writeOutcome: 'not_written'.
+    await act(async () => {
+      pendingSend.reject(new ArkmeClientError({
+        code: 'arkme-timeout',
+        message: 'Arkme 服务请求超时',
+        retryable: true,
+        writeOutcome: 'not_written',
+      }))
+      await Promise.resolve(); await Promise.resolve()
+    })
+    // B must stay untouched (no text loss, no attachment/quote leak from A).
+    expect(arkmeComposerDraftStore.get(draftKey).text).toBe('新草稿B正文')
+    expect(arkmeComposerDraftStore.get(draftKey).attachments).toHaveLength(0)
+    expect(arkmeComposerDraftStore.get(draftKey).extensionTarget).toBeUndefined()
+    // A must remain as a 'failed' bubble with [取回编辑] (no [核对结果] since confirmed not written).
+    expect(renderer!.root.findAllByProps({ 'data-arkme-uncertain-reconcile': 'true' })).toHaveLength(0)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-uncertain-recover': 'true' })).toHaveLength(1)
+    expect(renderedText(renderer!.toJSON())).toContain('发送失败')
+
+    // Declining confirm preserves both B and failed bubble A.
+    const confirm = vi.mocked(window.confirm)
+    confirm.mockReturnValueOnce(false)
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-uncertain-recover': 'true' }).props.onClick({ stopPropagation() {} })
+      await Promise.resolve()
+    })
+    expect(confirm).toHaveBeenCalledTimes(1)
+    expect(arkmeComposerDraftStore.get(draftKey).text).toBe('新草稿B正文')
+    expect(renderer!.root.findAllByProps({ 'data-arkme-uncertain-recover': 'true' })).toHaveLength(1)
+
+    // Confirming replaces B with A's full text, quote target, and attachment, and removes A's failed bubble.
+    confirm.mockReturnValueOnce(true)
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-uncertain-recover': 'true' }).props.onClick({ stopPropagation() {} })
+      await Promise.resolve()
+    })
+    expect(arkmeComposerDraftStore.get(draftKey).text).toBe('消息A正文')
+    expect(arkmeComposerDraftStore.get(draftKey).attachments).toHaveLength(1)
+    expect(arkmeComposerDraftStore.get(draftKey).extensionTarget?.item.itemUid).toBe('parent-for-not-written')
+    expect(renderer!.root.findAllByProps({ 'data-arkme-uncertain-recover': 'true' })).toHaveLength(0)
+  })
+
+  it('keeps uncertain team snapshot unconsumed while group identity context is loading, failed, or backend_pending', async () => {
+    let seq = 200
+    vi.stubGlobal('crypto', {
+      randomUUID: vi.fn(() => `00000000-0000-4000-8000-${String(seq++).padStart(12, '0')}`),
+    })
+    const teamA = {
+      key: 'team-key-guard',
+      teamRef: 'team-ref-guard-1',
+      jotmoId: 'team_guard',
+      name: '风控',
+      representation: { teamRef: 'team-ref-guard-1', membershipKind: 'member' as const, membershipRevision: 1, groupJoinAt: 9 },
+    }
+    let contextBehavior: 'ready' | 'pending' | 'error' | 'backend_pending' = 'ready'
+    let pendingContext = deferred<unknown>()
+    const defaultCall = mocks.callArkme.getMockImplementation()!
+    mocks.callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'team.app.group.context') {
+        if (contextBehavior === 'pending') return await pendingContext.promise
+        if (contextBehavior === 'error') throw new Error('网络暂不可用')
+        if (contextBehavior === 'backend_pending') return { state: 'backend_pending', membershipPolicy: 'independent', groupJoinAt: 9, teams: [] }
+        return { state: 'ready', membershipPolicy: 'independent', groupJoinAt: 9, teams: [teamA] }
+      }
+      if (operation === 'source.send-text') throw new Error('Arkme 服务请求超时')
+      return defaultCall(operation, params)
+    })
+    activeSource = group
+    arkmeChatDirectory.publish([group, other])
+    arkmeUi.selectSource(group)
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />)
+      await Promise.resolve(); await Promise.resolve()
+    })
+    const picker = () => renderer!.root.findByType(TeamGroupIdentityPicker)
+    const triggerFocus = async () => {
+      const handlers = vi.mocked(window.addEventListener).mock.calls
+        .filter(([eventName]) => eventName === 'focus')
+        .map(([, handler]) => handler as () => void)
+      await act(async () => {
+        for (const handler of handlers) handler()
+        await Promise.resolve(); await Promise.resolve()
+      })
+    }
+    await act(async () => { picker().props.onSelect({ team: teamA, selection: teamA.representation }); await Promise.resolve() })
+    await act(async () => { renderer!.root.findByType(ArkmeRichComposerInput).props.onTextChange('待校验身份消息') })
+    await act(async () => {
+      renderer!.root.findByProps({ 'aria-label': '发送消息' }).props.onClick()
+      await Promise.resolve(); await Promise.resolve()
+    })
+
+    // 1. Refresh in progress -> must NOT consume snapshot.
+    contextBehavior = 'pending'
+    pendingContext = deferred<unknown>()
+    await triggerFocus()
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-uncertain-recover': 'true' }).props.onClick({ stopPropagation() {} })
+      await Promise.resolve()
+    })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-uncertain-recover': 'true' })).toHaveLength(1)
+    expect(renderedText(renderer!.toJSON())).toContain('正在核验发言身份')
+
+    // 2. Refresh failed -> must NOT consume snapshot.
+    contextBehavior = 'error'
+    await triggerFocus()
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-uncertain-recover': 'true' }).props.onClick({ stopPropagation() {} })
+      await Promise.resolve()
+    })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-uncertain-recover': 'true' })).toHaveLength(1)
+    expect(renderedText(renderer!.toJSON())).toContain('团队发言身份暂不可用')
+
+    // 3. backend_pending -> must NOT consume snapshot.
+    contextBehavior = 'backend_pending'
+    await triggerFocus()
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-uncertain-recover': 'true' }).props.onClick({ stopPropagation() {} })
+      await Promise.resolve()
+    })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-uncertain-recover': 'true' })).toHaveLength(1)
+    expect(renderedText(renderer!.toJSON())).toContain('团队发言身份暂不可用')
+
+    // 4. Context recovers ready -> now recovery succeeds cleanly.
+    contextBehavior = 'ready'
+    await triggerFocus()
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-uncertain-recover': 'true' }).props.onClick({ stopPropagation() {} })
+      await Promise.resolve()
+    })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-uncertain-recover': 'true' })).toHaveLength(0)
+    expect(renderer!.root.findByType(ArkmeRichComposerInput).props.value).toBe('待校验身份消息')
+  })
+
+  it('restores explicit personal mode on recover in a delegated group and separates speakAsPersonal send fingerprints', async () => {
+    let seq = 100
+    vi.stubGlobal('crypto', {
+      randomUUID: vi.fn(() => `00000000-0000-4000-8000-${String(seq++).padStart(12, '0')}`),
+    })
+    const delegated = { ...group, accessKind: 'team_delegation' as const }
+    const delegatedTeam = {
+      key: 'team-del-1',
+      teamRef: 'team-ref-del-1',
+      jotmoId: 'team_del',
+      name: '委托团队',
+      representation: {
+        teamRef: 'team-ref-del-1',
+        membershipKind: 'member' as const,
+        membershipRevision: 2,
+        groupJoinAt: 0,
+        groupMembershipUid: 'gm-1',
+        groupMembershipRevision: 1,
+      },
+    }
+    let uidCounter = 1
+    let failNext = true
+    const defaultCall = mocks.callArkme.getMockImplementation()!
+    mocks.callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'team.app.group.context') {
+        return {
+          state: 'ready',
+          membershipPolicy: 'independent',
+          groupJoinAt: 0,
+          canSpeakPersonal: true,
+          defaultIdentity: { team: delegatedTeam, selection: delegatedTeam.representation },
+          teams: [delegatedTeam],
+        }
+      }
+      if (operation === 'source.send-text') {
+        if (failNext) throw new Error('Arkme 服务请求超时')
+        return { sourceRef: delegated.sourceRef, itemUid: params?.recordUid ?? `rec-${uidCounter++}`, status: 1, sequence: 40 + uidCounter, localState: 'synced' }
+      }
+      return defaultCall(operation, params)
+    })
+    activeSource = delegated
+    arkmeChatDirectory.publish([delegated, other])
+    arkmeUi.selectSource(delegated)
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />)
+      await Promise.resolve(); await Promise.resolve()
+    })
+    const picker = () => renderer!.root.findByType(TeamGroupIdentityPicker)
+    // Switch to explicit personal mode, send -> uncertain.
+    await act(async () => { picker().props.onSelect(undefined); await Promise.resolve() })
+    await act(async () => { renderer!.root.findByType(ArkmeRichComposerInput).props.onTextChange('委托群个人发言') })
+    await act(async () => {
+      renderer!.root.findByProps({ 'aria-label': '发送消息' }).props.onClick()
+      await Promise.resolve(); await Promise.resolve()
+    })
+    // Switch back to team identity before recovering the personal uncertain bubble.
+    await act(async () => { picker().props.onSelect({ team: delegatedTeam, selection: delegatedTeam.representation }); await Promise.resolve() })
+    expect(picker().props.value?.team.jotmoId).toBe('team_del')
+
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-uncertain-recover': 'true' }).props.onClick({ stopPropagation() {} })
+      await Promise.resolve()
+    })
+    // Identity must be restored back to explicit personal (value === undefined) and re-send passes speakAsPersonal: true with same recordUid.
+    expect(picker().props.value).toBeUndefined()
+    failNext = false
+    await act(async () => {
+      renderer!.root.findByProps({ 'aria-label': '发送消息' }).props.onClick()
+      await Promise.resolve(); await Promise.resolve()
+    })
+    const sends = mocks.callArkme.mock.calls.filter(([op]) => op === 'source.send-text')
+    expect(sends).toHaveLength(2)
+    expect(sends[0]?.[1]?.speakAsPersonal).toBe(true)
+    expect(sends[1]?.[1]?.speakAsPersonal).toBe(true)
+    expect(sends[1]?.[1]?.representation).toBeUndefined()
+    expect(sends[1]?.[1]?.recordUid).toBe(sends[0]?.[1]?.recordUid)
+
+    // Verify beginFileSend separates default delegation (speakAsPersonal=false) vs explicit personal (speakAsPersonal=true) when representation is null.
+    const draftKey = arkmeSourceComposerDraftKey(42, delegated)!
+    arkmeComposerDraftStore.setText(draftKey, '指纹隔离校验')
+    const defaultId = arkmeComposerDraftStore.beginFileSend(draftKey, JSON.stringify(['send', null, false]))
+    const personalId = arkmeComposerDraftStore.beginFileSend(draftKey, JSON.stringify(['send', null, true]))
+    expect(personalId.recordUid).not.toBe(defaultId.recordUid)
+  })
+
+  it('keeps isolated failed bubble when newer draft B is typed during async self-roles.unbind and drops restore on account switch', async () => {
+    const selfSource: ArkmeSourceItem = {
+      ...sendToSelf,
+      sourceRef: 'source-self-unbind-race',
+    }
+    const role = { roleId: 'role-1', name: '产品经理' }
+    let unbindDeferred = deferred<unknown>()
+    const defaultCall = mocks.callArkme.getMockImplementation()!
+    mocks.callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'self-roles.list') return [role]
+      if (operation === 'self-roles.bind') return role
+      if (operation === 'self-roles.unbind') return await unbindDeferred.promise
+      if (operation === 'source.send-text') {
+        throw new ArkmeClientError({
+          code: 'arkme-timeout',
+          message: 'Arkme 服务请求超时',
+          retryable: true,
+          writeOutcome: 'not_written',
+        })
+      }
+      if (operation === 'source.timeline') return { source: selfSource, items: [], hasMore: false }
+      return defaultCall(operation, params)
+    })
+    activeSource = selfSource
+    arkmeChatDirectory.publish([selfSource, other])
+    arkmeUi.selectSource(selfSource)
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />)
+      await Promise.resolve(); await Promise.resolve()
+    })
+    const rolePicker = () => renderer!.root.findByType(ArkmeSelfRolePicker)
+    const draftKey = arkmeSourceComposerDraftKey(42, selfSource)!
+
+    // 1. Send message A with bound role -> not_written -> while self-roles.unbind is in-flight, user types newer draft B.
+    await act(async () => { rolePicker().props.onSelect(role); await Promise.resolve() })
+    await act(async () => { renderer!.root.findByType(ArkmeRichComposerInput).props.onTextChange('带角色消息A') })
+    await act(async () => {
+      renderer!.root.findByProps({ 'aria-label': '发送消息' }).props.onClick()
+      await Promise.resolve(); await Promise.resolve()
+    })
+    // User starts typing newer draft B BEFORE self-roles.unbind finishes.
+    await act(async () => { renderer!.root.findByType(ArkmeRichComposerInput).props.onTextChange('解绑期间输入的新草稿B') })
+    await act(async () => {
+      unbindDeferred.resolve({ unbound: true })
+      await Promise.resolve(); await Promise.resolve()
+    })
+    // Draft B must remain intact, and A must remain as an isolated failed bubble with [取回编辑] (no [核对结果]).
+    expect(arkmeComposerDraftStore.get(draftKey).text).toBe('解绑期间输入的新草稿B')
+    expect(renderer!.root.findAllByProps({ 'data-arkme-uncertain-reconcile': 'true' })).toHaveLength(0)
+    expect(renderer!.root.findAllByProps({ 'data-arkme-uncertain-recover': 'true' })).toHaveLength(1)
+    expect(renderedText(renderer!.toJSON())).toContain('发送失败')
+
+    // 2. Account switch during async self-roles.unbind must drop restore without writing to old account's draft.
+    arkmeComposerDraftStore.clear(draftKey)
+    unbindDeferred = deferred<unknown>()
+    await act(async () => { rolePicker().props.onSelect(role); await Promise.resolve() })
+    await act(async () => { renderer!.root.findByType(ArkmeRichComposerInput).props.onTextChange('切号前消息C') })
+    await act(async () => {
+      renderer!.root.findByProps({ 'aria-label': '发送消息' }).props.onClick()
+      await Promise.resolve(); await Promise.resolve()
+    })
+    await act(async () => {
+      arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'test', userId: 99 })
+      await Promise.resolve()
+    })
+    await act(async () => {
+      unbindDeferred.resolve({ unbound: true })
+      await Promise.resolve(); await Promise.resolve()
+    })
+    expect(arkmeComposerDraftStore.get(draftKey).text).toBe('')
+  })
+
+  it('recovers and retries an uncertain delegated-group send after sourceRef rotates on reopen, and refuses if membership changes', async () => {
+    let seq = 300
+    vi.stubGlobal('crypto', {
+      randomUUID: vi.fn(() => `00000000-0000-4000-8000-${String(seq++).padStart(12, '0')}`),
+    })
+    const delegated1: ArkmeSourceItem = {
+      ...group,
+      sourceRef: 'delegated-source-ref-iv-1',
+      sourceKey: 'team_delegation:group-stable-key',
+      accessKind: 'team_delegation',
+    }
+    const delegated2: ArkmeSourceItem = {
+      ...group,
+      sourceRef: 'delegated-source-ref-iv-2',
+      sourceKey: 'team_delegation:group-stable-key',
+      accessKind: 'team_delegation',
+    }
+    const delegated3: ArkmeSourceItem = {
+      ...group,
+      sourceRef: 'delegated-source-ref-iv-3',
+      sourceKey: 'team_delegation:group-stable-key',
+      accessKind: 'team_delegation',
+    }
+    const makeDelegatedTeam = (teamRef: string, rev: number) => ({
+      key: 'team-del-stable',
+      teamRef,
+      jotmoId: 'team_del_stable',
+      name: '稳定委托团队',
+      representation: {
+        teamRef,
+        membershipKind: 'member' as const,
+        membershipRevision: rev,
+        groupJoinAt: 0,
+        groupMembershipUid: 'gm-stable-1',
+        groupMembershipRevision: 1,
+      },
+    })
+    let failSend = true
+    const defaultCall = mocks.callArkme.getMockImplementation()!
+    mocks.callArkme.mockImplementation(async (operation: string, params?: Record<string, unknown>) => {
+      if (operation === 'team.app.group.context') {
+        const ref = String(params?.sourceRef ?? '')
+        if (ref === delegated3.sourceRef) {
+          const changedTeam = makeDelegatedTeam('team-ref-del-3', 99)
+          return { state: 'ready', membershipPolicy: 'independent', groupJoinAt: 0, canSpeakPersonal: false, fixedIdentity: { team: changedTeam, selection: changedTeam.representation }, teams: [changedTeam] }
+        }
+        const team = makeDelegatedTeam(ref === delegated2.sourceRef ? 'team-ref-del-2' : 'team-ref-del-1', 2)
+        return { state: 'ready', membershipPolicy: 'independent', groupJoinAt: 0, canSpeakPersonal: true, defaultIdentity: { team, selection: team.representation }, teams: [team] }
+      }
+      if (operation === 'source.timeline') {
+        const src = params?.sourceRef === other.sourceRef ? other
+          : params?.sourceRef === delegated2.sourceRef ? delegated2
+            : params?.sourceRef === delegated3.sourceRef ? delegated3
+              : delegated1
+        return unifiedFixture(src, [])
+      }
+      if (operation === 'source.send-text') {
+        if (failSend) throw new Error('Arkme 服务请求超时')
+        return { sourceRef: String(params?.sourceRef), itemUid: params?.recordUid ?? 'rec', status: 1, sequence: 77, localState: 'synced' }
+      }
+      return defaultCall(operation, params)
+    })
+    activeSource = delegated1
+    arkmeChatDirectory.publish([delegated1, other])
+    arkmeUi.selectSource(delegated1)
+    await act(async () => {
+      renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />)
+      await Promise.resolve(); await Promise.resolve()
+    })
+    // Send uncertain message under delegated1 (default team identity).
+    await act(async () => { renderer!.root.findByType(ArkmeRichComposerInput).props.onTextChange('委托群轮换sourceRef消息') })
+    await act(async () => {
+      renderer!.root.findByProps({ 'aria-label': '发送消息' }).props.onClick()
+      await Promise.resolve(); await Promise.resolve()
+    })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-uncertain-recover': 'true' })).toHaveLength(1)
+
+    // Leave delegated1 and reopen the SAME delegated group with freshly sealed sourceRef (delegated2, same sourceKey).
+    await act(async () => { arkmeUi.selectSource(other); await Promise.resolve() })
+    activeSource = delegated2
+    arkmeChatDirectory.publish([delegated2, other])
+    await act(async () => { arkmeUi.selectSource(delegated2); await Promise.resolve(); await Promise.resolve() })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-uncertain-recover': 'true' })).toHaveLength(1)
+
+    // Recover must succeed despite rotated sourceRef and rotated teamRef, and retry must reuse recordUid & relationUid on delegated2!
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-uncertain-recover': 'true' }).props.onClick({ stopPropagation() {} })
+      await Promise.resolve()
+    })
+    expect(renderer!.root.findByType(ArkmeRichComposerInput).props.value).toBe('委托群轮换sourceRef消息')
+    failSend = false
+    await act(async () => {
+      renderer!.root.findByProps({ 'aria-label': '发送消息' }).props.onClick()
+      await Promise.resolve(); await Promise.resolve()
+    })
+    const sends = mocks.callArkme.mock.calls.filter(([op]) => op === 'source.send-text')
+    expect(sends).toHaveLength(2)
+    expect(sends[1]?.[1]?.sourceRef).toBe(delegated2.sourceRef)
+    expect(sends[1]?.[1]?.representation).toMatchObject({ teamRef: 'team-ref-del-2', membershipRevision: 2 })
+    expect(sends[1]?.[1]?.recordUid).toBe(sends[0]?.[1]?.recordUid)
+    expect(sends[1]?.[1]?.relationUid).toBe(sends[0]?.[1]?.relationUid)
+
+    // Now simulate membership revision change after reopen (delegated3): recovery must be REFUSED.
+    failSend = true
+    await act(async () => { renderer!.root.findByType(ArkmeRichComposerInput).props.onTextChange('成员版本变化后拒绝取回') })
+    await act(async () => {
+      renderer!.root.findByProps({ 'aria-label': '发送消息' }).props.onClick()
+      await Promise.resolve(); await Promise.resolve()
+    })
+    await act(async () => { arkmeUi.selectSource(other); await Promise.resolve() })
+    activeSource = delegated3
+    arkmeChatDirectory.publish([delegated3, other])
+    await act(async () => { arkmeUi.selectSource(delegated3); await Promise.resolve(); await Promise.resolve() })
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-arkme-uncertain-recover': 'true' }).props.onClick({ stopPropagation() {} })
+      await Promise.resolve()
+    })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-uncertain-recover': 'true' })).toHaveLength(1)
+    expect(renderedText(renderer!.toJSON())).toContain('原团队发言身份已失效')
   })
 
 })

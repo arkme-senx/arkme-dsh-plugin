@@ -311,10 +311,11 @@ function remoteWriteOutcomeUnknown(error: ArkmePluginError): boolean {
 }
 
 function withUnknownWriteOutcome(error: ArkmePluginError): ArkmePluginError {
-  if (error.writeOutcomeUnknown === true) return error
+  if (error.writeOutcomeUnknown === true && error.writeOutcome === 'unknown') return error
   return new ArkmePluginError(error.code, error.message, error.retryable, error.httpStatus, {
     cause: error,
     writeOutcomeUnknown: true,
+    writeOutcome: 'unknown',
     ...(error.upstreamStatus === undefined ? {} : { upstreamStatus: error.upstreamStatus }),
     ...(error.retryAfterMillis === undefined ? {} : { retryAfterMillis: error.retryAfterMillis }),
   })
@@ -899,7 +900,7 @@ export class ServiceRuntime {
       }),
     })).catch((error): never => {
       if (options.trackWriteOutcome === true && error instanceof ArkmeRequestQueueOverflowError) {
-        throw new ArkmePluginError('arkme-request-queue-full', '发送请求较多，请稍后重试', true, 503, { cause: error })
+        throw new ArkmePluginError('arkme-request-queue-full', '发送请求较多，请稍后重试', true, 503, { cause: error, writeOutcome: 'not_written' })
       }
       if (options.trackWriteOutcome === true && error instanceof Error && error.name === 'AbortError') {
         throw new ArkmePluginError('arkme-request-aborted', '发送请求已取消', true, 409, { cause: error })
@@ -954,7 +955,8 @@ export class ServiceRuntime {
     // Intake verifies the owned originals before acceptance (a two-minute
     // server budget). Keep that receipt reachable without a new user setting.
     const requestBudget = imageIntake ? 150_000 : publishing ? 100_000 : 0
-    const timeout = setTimeout(() => controller.abort(), Math.max(requestBudget, requestTimeoutMs))
+    const effectiveTimeoutMs = Math.max(requestBudget, requestTimeoutMs)
+    const timeout = setTimeout(() => controller.abort(), effectiveTimeoutMs)
     try {
       const multipart = body instanceof FormData
       const response = responseOverride ?? await this.dispatchFetch(transportPool, joinUrl(baseUrl, path), {
@@ -1053,6 +1055,13 @@ export class ServiceRuntime {
       if (signal.aborted) throw signal.reason ?? new DOMException('The operation was aborted', 'AbortError')
       if (error instanceof ArkmePluginError) throw error
       if ((error as Error).name === 'AbortError') {
+        console.warn('dsh-arkme: upstream_timeout', {
+          method: 'POST',
+          path,
+          pool: transportPool,
+          timeoutMs: effectiveTimeoutMs,
+          pooled: isArkmePooledFetch(this.fetchImpl),
+        })
         throw new ArkmePluginError('arkme-timeout', 'Arkme 服务请求超时', true, 504, { cause: error })
       }
       const causeCode = extractTransportErrorCode(error)
@@ -1157,6 +1166,13 @@ export class ServiceRuntime {
     } catch (error) {
       if (error instanceof ArkmePluginError) throw error
       if ((error as Error).name === 'AbortError') {
+        console.warn('dsh-arkme: upstream_timeout', {
+          method: 'GET',
+          path,
+          pool: transportPool,
+          timeoutMs: this.config.requestTimeoutMs,
+          pooled: isArkmePooledFetch(this.fetchImpl),
+        })
         throw new ArkmePluginError('arkme-timeout', 'Arkme请求超时', true, 504, { cause: error })
       }
       const causeCode = extractTransportErrorCode(error)

@@ -1384,6 +1384,13 @@ DSH 任务暂不可用：|DSH tasks unavailable:
 AI润色已开启|AI polish enabled
 正在加载发给自己的内容…|Loading saved notes…
 恢复编辑|Resume editing
+核对中…|Checking…
+取回编辑|Restore to input
+输入框已有新内容，取回编辑将替换当前草稿，是否继续？|The input box already has new content. Restoring this draft will replace it. Continue?
+原团队发言身份已失效，请重新选择后再编辑|The original team identity is no longer available. Choose an identity before editing.
+原个人发言身份已失效，请核对后再试|The original personal identity is no longer available. Check and try again.
+正在核验发言身份，请稍后重试取回编辑|Verifying speaking identity. Try restoring again in a moment.
+团队发言身份暂不可用，请核验后重试取回编辑|Team speaking identity is currently unavailable. Verify and try restoring again.
 核对结果|Check result
 核对发送结果|Check send result
 清除|Clear

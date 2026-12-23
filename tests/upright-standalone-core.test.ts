@@ -1483,4 +1483,207 @@ describe('Phase 3 Upright Architecture — Standalone Core HTTP + Proxy', () => 
     expect(webOpenJson.error?.code).toBe('file-open-failed')
     expect(webOpenedPaths).toEqual([])
   })
+
+  it('activates pooled HTTP transport by default for desktop and webMode standalone cores and uses injected transport when fetchImpl is supplied', async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'arkme-standalone-transport-'))
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => undefined)
+    try {
+      core = await startArkmeStandaloneCore({
+        environment: 'test',
+        dshHome: tmpDir,
+        stateDirectory: join(tmpDir, 'state-desktop-pooled'),
+      })
+      expect(core.transportMode).toBe('pooled')
+      expect(infoSpy).toHaveBeenCalledWith(
+        'dsh-arkme: standalone_core_transport',
+        expect.objectContaining({ webMode: false, transport: 'pooled', pooled: true }),
+      )
+      await core.close()
+      core = undefined
+
+      const cookieSecret = 'test-web-cookie-secret-0123456789abcdef'
+      core = await startArkmeStandaloneCore({
+        environment: 'test',
+        dshHome: tmpDir,
+        stateDirectory: join(tmpDir, 'state-web-pooled'),
+        webMode: true,
+        cookieSecret,
+      })
+      expect(core.transportMode).toBe('pooled')
+      expect(infoSpy).toHaveBeenCalledWith(
+        'dsh-arkme: standalone_core_transport',
+        expect.objectContaining({ webMode: true, transport: 'pooled', pooled: true }),
+      )
+      await core.close()
+      core = undefined
+
+      const customDispose = vi.fn()
+      const customFetch = Object.assign(
+        vi.fn(async () => new Response(JSON.stringify({ code: 0 }), { status: 200 })),
+        { dispose: customDispose },
+      )
+      core = await startArkmeStandaloneCore({
+        environment: 'test',
+        dshHome: tmpDir,
+        stateDirectory: join(tmpDir, 'state-injected'),
+        fetchImpl: customFetch as unknown as typeof fetch,
+      })
+      expect(core.transportMode).toBe('injected')
+      expect(infoSpy).toHaveBeenCalledWith(
+        'dsh-arkme: standalone_core_transport',
+        expect.objectContaining({ webMode: false, transport: 'injected', pooled: false }),
+      )
+      // Repeated close() must be idempotent and never dispose an externally injected fetchImpl.
+      await core.close()
+      await core.close()
+      expect(customDispose).not.toHaveBeenCalled()
+      core = undefined
+
+      // Startup failure on an already-bound strict port must cleanly reject without leaking the pool or server.
+      const occupant = createServer((_req, res) => { res.end('ok') })
+      await new Promise<void>(resolve => occupant.listen(0, '127.0.0.1', () => resolve()))
+      const occupiedPort = (occupant.address() as { port: number }).port
+      try {
+        await expect(startArkmeStandaloneCore({
+          environment: 'test',
+          dshHome: tmpDir,
+          stateDirectory: join(tmpDir, 'state-eaddrinuse'),
+          port: occupiedPort,
+        })).rejects.toThrow()
+      } finally {
+        await new Promise<void>(resolve => occupant.close(() => resolve()))
+      }
+    } finally {
+      infoSpy.mockRestore()
+    }
+  })
+
+  it('routes real standalone-core requests through shared pooled transport, keeps it alive across web sessions, and disposes exactly once on failure or close', async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'arkme-standalone-keepalive-'))
+    const { createArkmePooledFetch } = await import('../src/services/http-transport.js')
+    const makeObservablePool = () => {
+      const inner = createArkmePooledFetch()
+      const poolCalls: Array<{ pool: string; url: string }> = []
+      const disposeSpy = vi.fn(() => { inner.dispose() })
+      const okResponse = (init?: RequestInit) => {
+        const authHeader = init?.headers instanceof Headers
+          ? init.headers.get('authorization') ?? ''
+          : (init?.headers as Record<string, string> | undefined)?.authorization
+            ?? (init?.headers as Record<string, string> | undefined)?.Authorization
+            ?? ''
+        const uid = authHeader.includes('acc_43') ? 43 : 42
+        return Promise.resolve(new Response(JSON.stringify({
+          code: 200,
+          data: { id: uid, user_id: uid, nickname: `PooledUser${uid}`, avatar: '', jotmo_id: `pooled${uid}`, account_type: 1, created_at: 1 },
+        }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }))
+      }
+      const wrapped = Object.assign(
+        (input: Parameters<typeof inner>[0], init?: Parameters<typeof inner>[1]) => {
+          poolCalls.push({ pool: 'default', url: String(input) })
+          return okResponse(init)
+        },
+        {
+          isArkmePooledFetch: true as const,
+          fetchPool: (pool: 'interactive' | 'background', input: Parameters<typeof inner>[0], init?: RequestInit) => {
+            poolCalls.push({ pool, url: String(input) })
+            return okResponse(init)
+          },
+          dispose: disposeSpy,
+          stats: () => inner.stats(),
+        },
+      )
+      return { wrapped, poolCalls, disposeSpy }
+    }
+
+    // 1. Desktop standalone core routes real API calls through shared pooled fetch and disposes once across repeated close().
+    const desktopPool = makeObservablePool()
+    core = await startArkmeStandaloneCore({
+      environment: 'test',
+      dshHome: tmpDir,
+      stateDirectory: join(tmpDir, 'state-live-pool'),
+      sessionStore: createMemorySessionStore({ userId: 42, accessToken: 'tok-live', refreshToken: 'ref-live' }),
+      createPooledFetch: () => desktopPool.wrapped as never,
+    })
+    expect(core.transportMode).toBe('pooled')
+    const baseUrl = core.url.replace(/\/+$/, '')
+    const res = await fetch(`${baseUrl}/arkme-self/api`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: baseUrl },
+      body: JSON.stringify({ operation: 'user.profile.refresh', params: {} }),
+    })
+    expect(res.status).toBe(200)
+    expect(desktopPool.poolCalls.some(call => call.pool === 'interactive' && call.url.includes('/api/v1/auth/'))).toBe(true)
+    expect(desktopPool.disposeSpy).not.toHaveBeenCalled()
+    await core.close()
+    await core.close()
+    expect(desktopPool.disposeSpy).toHaveBeenCalledTimes(1)
+    core = undefined
+
+    // 2. Web mode shares the single pool across sessions: evicting session 1 must NOT dispose the pool used by session 2.
+    const webPool = makeObservablePool()
+    const cookieSecret = 'test-web-cookie-secret-0123456789abcdef'
+    core = await startArkmeStandaloneCore({
+      environment: 'test',
+      dshHome: tmpDir,
+      stateDirectory: join(tmpDir, 'state-web-shared-pool'),
+      webMode: true,
+      cookieSecret,
+      maxWebSessions: 1,
+      createPooledFetch: () => webPool.wrapped as never,
+    })
+    const webBaseUrl = core.url.replace(/\/+$/, '')
+    const makeCookie = (uid: number) => {
+      const { sid, signedValue } = createSignedWebSessionId(cookieSecret)
+      const sessionKey = deriveWebCookieAesKey(cookieSecret, 'session', 'arkme_web_session_test')
+      const sessionCookie = encryptWebSessionCookie(
+        { accessToken: `acc_${uid}`, refreshToken: `ref_${uid}`, userId: uid },
+        sessionKey,
+        Date.now(),
+        3600,
+        buildWebCookieAad('session', 'arkme_web_session_test', sid),
+      )
+      return `arkme_web_sid_test=${signedValue}; arkme_web_session_test=${sessionCookie}`
+    }
+    const r1 = await fetch(`${webBaseUrl}/arkme-self/api`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: webBaseUrl, cookie: makeCookie(42) },
+      body: JSON.stringify({ operation: 'user.profile.refresh', params: {} }),
+    })
+    expect(r1.status).toBe(200)
+    const countAfterFirst = webPool.poolCalls.length
+    expect(countAfterFirst).toBeGreaterThan(0)
+    // Second distinct web session evicts the first (webSessionMaxEntries=1); shared pool must remain live!
+    const r2 = await fetch(`${webBaseUrl}/arkme-self/api`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: webBaseUrl, cookie: makeCookie(43) },
+      body: JSON.stringify({ operation: 'user.profile.refresh', params: {} }),
+    })
+    expect(r2.status).toBe(200)
+    expect(webPool.poolCalls.length).toBeGreaterThan(countAfterFirst)
+    expect(webPool.disposeSpy).not.toHaveBeenCalled()
+    await core.close()
+    expect(webPool.disposeSpy).toHaveBeenCalledTimes(1)
+    core = undefined
+
+    // 3. Startup failure on an occupied strict port disposes the newly created pool exactly once.
+    const failedPool = makeObservablePool()
+    const occupant = createServer((_req, res) => { res.end('ok') })
+    await new Promise<void>(resolve => occupant.listen(0, '127.0.0.1', () => resolve()))
+    const occupiedPort = (occupant.address() as { port: number }).port
+    try {
+      await expect(startArkmeStandaloneCore({
+        environment: 'test',
+        dshHome: tmpDir,
+        stateDirectory: join(tmpDir, 'state-eaddrinuse-dispose'),
+        port: occupiedPort,
+        createPooledFetch: () => failedPool.wrapped as never,
+      })).rejects.toThrow()
+      expect(failedPool.disposeSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      await new Promise<void>(resolve => occupant.close(() => resolve()))
+    }
+  })
 })
