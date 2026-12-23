@@ -2453,6 +2453,7 @@ recordingAnalysisV1: true,
   /** @internal Built-in loopback UI only. */ async generateRecordingProjection(dateStamp: number, kind: ArkmeRecordingProjectionKind, routeKey = '', signal?: AbortSignal, window?: ArkmeRecordingWindow): Promise<ArkmeRecordingSection<ArkmeRecordingVersion>> { return await this.recording.generateRecordingProjection(dateStamp, kind, routeKey, signal, window) }
   recordingStrategies(input: Record<string, unknown>, signal?: AbortSignal) { return this.recording.recordingStrategies(input, signal) }
   recordingDeliveryPage(input: import('./recording-delivery.js').RecordingDeliveryQuery, signal?: AbortSignal) { return this.recording.recordingDeliveryPage(input, signal) }
+  recordingWatch(input: import('./recording-watch.js').RecordingWatchInput, signal?: AbortSignal) { return this.recording.recordingWatch(input, signal) }
   recordingSnapshot(input: import('./recording-snapshot.js').RecordingSnapshotInput, save: boolean, signal?: AbortSignal) { return this.recording.recordingSnapshot(input, save, signal) }
 
   recordingFileStorage(input: { sessionRefs: string[] }, signal?: AbortSignal) { return this.recording.recordingFileStorage(input, signal) }

@@ -6,7 +6,7 @@ import type { ArkmeRecordingWorkbenchItem } from '../src/types.js'
 const mocks = vi.hoisted(() => ({ callArkme: vi.fn() }))
 vi.mock('../src/client/api.js', () => ({ callArkme: mocks.callArkme }))
 
-import { useRecordingPlayback, type RecordingPlaybackController } from '../src/client/recordings/useRecordingPlayback.js'
+import { useRecordingPlayback, type RecordingPlaybackController, type RecordingPlaybackDetachedWindowPolicy } from '../src/client/recordings/useRecordingPlayback.js'
 
 class FakeAudio {
   readonly listeners = new Map<string, Set<() => void>>()
@@ -36,8 +36,8 @@ const item = (itemRef: string, startAtMillis: number): ArkmeRecordingWorkbenchIt
   isBackground: false,
 })
 
-function Harness({ expose, following, current }: { expose(value: RecordingPlaybackController): void; following?: (last: ArkmeRecordingWorkbenchItem, signal: AbortSignal) => Promise<readonly ArkmeRecordingWorkbenchItem[]>; current?: readonly ArkmeRecordingWorkbenchItem[] }) {
-  const playback = useRecordingPlayback('/arkme-self/api/media', following, current)
+function Harness({ expose, following, current, preserveDetachedWindow = false }: { expose(value: RecordingPlaybackController): void; following?: (last: ArkmeRecordingWorkbenchItem, signal: AbortSignal) => Promise<readonly ArkmeRecordingWorkbenchItem[]>; current?: readonly ArkmeRecordingWorkbenchItem[]; preserveDetachedWindow?: boolean | RecordingPlaybackDetachedWindowPolicy }) {
+  const playback = useRecordingPlayback('/arkme-self/api/media', following, current, preserveDetachedWindow)
   useEffect(() => { expose(playback) }, [expose, playback])
   return <div>{playback.activeItemRef || 'none'}</div>
 }
@@ -482,4 +482,224 @@ describe('recording playback controller', () => {
     expect(playback.positionAtMillis).toBe(124_000)
   })
 
+  it('playClip resolves missing itemRef lazily with strict 4-field identity check and survives currentItems changes', async () => {
+    const stub: ArkmeRecordingWorkbenchItem = { ...item('', 200_000), itemId: 'clip-1', sessionKey: 'sk-clip', itemRef: '' }
+    const wrongResolved: ArkmeRecordingWorkbenchItem = { ...stub, itemRef: 'wrong-ref', sessionKey: 'sk-other' }
+    await act(async () => { await playback.playClip(stub, async () => wrongResolved) })
+    expect(mocks.callArkme).not.toHaveBeenCalled()
+    expect(playback.error).toContain('暂不可播放')
+
+    const validResolved: ArkmeRecordingWorkbenchItem = { ...stub, itemRef: 'valid-ref' }
+    await act(async () => { await playback.playClip(stub, async () => validResolved) })
+    expect(mocks.callArkme).toHaveBeenCalledWith('recordings.playback.open', { itemRef: 'valid-ref' }, expect.any(AbortSignal))
+    expect(playback.isPlaying).toBe(true)
+
+    // Updating currentItems with unrelated rows must NOT stop isolated playClip playback.
+    await act(async () => {
+      renderer.update(<Harness expose={value => { playback = value }} current={[item('unrelated', 300_000)]} />)
+      await tick()
+    })
+    expect(playback.isPlaying).toBe(true)
+    expect(playback.activeItemRef).toBe('valid-ref')
+
+    // Natural completion of an isolated playClip releases media, listeners, and activeItemRef cleanly.
+    const audio = audios[0]!
+    await act(async () => {
+      audio.emit('ended')
+      await tick()
+    })
+    expect(audio.pause).toHaveBeenCalled()
+    expect(playback.isPlaying).toBe(false)
+    expect(playback.activeItemRef).toBe('')
+    expect([...audio.listeners.values()].every(listeners => listeners.size === 0)).toBe(true)
+  })
+
+  it('keeps playing when preserveDetachedWindow is true and a seek window pans outside the active item span, while still stopping if missing inside the span', async () => {
+    const playingItem = item('item-early', 100_000)
+    const farLaterItem = item('item-far', 900_000)
+    const following = vi.fn(async () => [playingItem, item('item-next', 120_000)])
+    await act(async () => {
+      renderer.update(<Harness expose={value => { playback = value }} following={following} current={[playingItem]} preserveDetachedWindow />)
+      await tick()
+    })
+    await act(async () => { await playback.playAt([playingItem], 100_000); await tick() })
+    expect(playback.isPlaying).toBe(true)
+
+    // Sliding seek window refreshes around farLaterItem (900_000..910_000), outside playingItem (100_000): MUST keep playing!
+    await act(async () => {
+      renderer.update(<Harness expose={value => { playback = value }} following={following} current={[farLaterItem]} preserveDetachedWindow />)
+      await tick()
+    })
+    expect(playback.isPlaying).toBe(true)
+    expect(playback.activeItemRef).toBe('item-early')
+
+    // When playingItem naturally finishes, `following` continues from playingItem's own next sentence!
+    await act(async () => { audios[0]!.emit('ended'); await tick() })
+    expect(following).toHaveBeenCalledTimes(1)
+    expect(playback.activeItemRef).toBe('item-next')
+
+    // If a refreshed window covers playing item's span (110_000..150_000) without containing item-next (deleted!), playback stops!
+    await act(async () => {
+      renderer.update(<Harness expose={value => { playback = value }} following={following} current={[item('before', 110_000), item('after', 150_000)]} preserveDetachedWindow />)
+      await tick()
+    })
+    expect(playback.isPlaying).toBe(false)
+    expect(playback.activeItemRef).toBe('')
+  })
+
+  it('stops both active and paused playback when authoritative seek boundary or removedSessionKeys confirms the recording vanished (R17-F4)', async () => {
+    const amItem: ArkmeRecordingWorkbenchItem = { ...item('item-am', 100_000), sessionKey: 'sk-am' }
+    const pmItem: ArkmeRecordingWorkbenchItem = { ...item('item-pm', 900_000), sessionKey: 'sk-pm' }
+    const midItem: ArkmeRecordingWorkbenchItem = { ...item('item-mid', 500_000), sessionKey: 'sk-mid' }
+
+    // 1) Actively playing last recording (pmItem): replacement window has hasMoreAfter=false -> MUST stop immediately!
+    await act(async () => {
+      renderer.update(<Harness expose={value => { playback = value }} current={[pmItem]} preserveDetachedWindow={{ hasMoreBefore: true, hasMoreAfter: false }} />)
+      await tick()
+    })
+    await act(async () => { await playback.playAt([pmItem], 900_000); await tick() })
+    expect(playback.isPlaying).toBe(true)
+    const activeAudio = audios[0]!
+    await act(async () => {
+      renderer.update(<Harness expose={value => { playback = value }} current={[amItem]} preserveDetachedWindow={{ hasMoreBefore: false, hasMoreAfter: false }} />)
+      await tick()
+    })
+    expect(activeAudio.pause).toHaveBeenCalled()
+    expect(playback.isPlaying).toBe(false)
+    expect(playback.activeItemRef).toBe('')
+
+    // 2) Paused on last recording (pmItem): replacement window has hasMoreAfter=false -> MUST clear audio so toggle() cannot resume!
+    await act(async () => {
+      renderer.update(<Harness expose={value => { playback = value }} current={[pmItem]} preserveDetachedWindow={{ hasMoreBefore: true, hasMoreAfter: false }} />)
+      await tick()
+    })
+    await act(async () => { await playback.playAt([pmItem], 900_000); await tick() })
+    await act(async () => { playback.pause(); await tick() })
+    expect(playback.isPlaying).toBe(false)
+    expect(playback.activeItemRef).toBe('item-pm')
+    const pausedAudio = audios[1]!
+    const playCallsBeforeDelete = pausedAudio.play.mock.calls.length
+    await act(async () => {
+      renderer.update(<Harness expose={value => { playback = value }} current={[amItem]} preserveDetachedWindow={{ hasMoreBefore: false, hasMoreAfter: false }} />)
+      await tick()
+    })
+    expect(playback.activeItemRef).toBe('')
+    await act(async () => { await playback.toggle(); await tick() })
+    expect(pausedAudio.play.mock.calls.length).toBe(playCallsBeforeDelete)
+    expect(playback.isPlaying).toBe(false)
+
+    // 3) First recording deleted (amItem) while replacement starts at pmItem with hasMoreBefore=false -> MUST stop!
+    await act(async () => {
+      renderer.update(<Harness expose={value => { playback = value }} current={[amItem]} preserveDetachedWindow={{ hasMoreBefore: false, hasMoreAfter: true }} />)
+      await tick()
+    })
+    await act(async () => { await playback.playAt([amItem], 100_000); await tick() })
+    expect(playback.isPlaying).toBe(true)
+    await act(async () => {
+      renderer.update(<Harness expose={value => { playback = value }} current={[pmItem]} preserveDetachedWindow={{ hasMoreBefore: false, hasMoreAfter: false }} />)
+      await tick()
+    })
+    expect(playback.isPlaying).toBe(false)
+    expect(playback.activeItemRef).toBe('')
+
+    // 4) Even when sliding edges are unread (hasMoreBefore/hasMoreAfter both true), removedSessionKeys immediately stops deleted session,
+    //    whereas a genuine scroll away with empty removedSessionKeys preserves playback!
+    await act(async () => {
+      renderer.update(<Harness expose={value => { playback = value }} current={[midItem]} preserveDetachedWindow={{ hasMoreBefore: true, hasMoreAfter: true }} />)
+      await tick()
+    })
+    await act(async () => { await playback.playAt([midItem], 500_000); await tick() })
+    expect(playback.isPlaying).toBe(true)
+    await act(async () => {
+      renderer.update(<Harness expose={value => { playback = value }} current={[amItem]} preserveDetachedWindow={{ hasMoreBefore: true, hasMoreAfter: true }} />)
+      await tick()
+    })
+    expect(playback.isPlaying).toBe(true)
+    expect(playback.activeItemRef).toBe('item-mid')
+    await act(async () => {
+      renderer.update(<Harness expose={value => { playback = value }} current={[amItem]} preserveDetachedWindow={{ hasMoreBefore: true, hasMoreAfter: true, removedSessionKeys: new Set(['sk-mid']) }} />)
+      await tick()
+    })
+    expect(playback.isPlaying).toBe(false)
+    expect(playback.activeItemRef).toBe('')
+  })
+
+  it('stops isolated playClip (playing, paused, resolving) and full-day stale rows immediately when removedSessionKeys confirms deletion (R18-F1)', async () => {
+    const clipItem: ArkmeRecordingWorkbenchItem = { ...item('clip-1', 100_000), sessionKey: 'sk-clip' }
+    const stubItem: ArkmeRecordingWorkbenchItem = { ...item('', 200_000), itemId: 'clip-2', sessionKey: 'sk-clip-resolve' }
+
+    // 1) Isolated playClip while actively playing -> removedSessionKeys stops & releases media immediately!
+    await act(async () => {
+      renderer.update(<Harness expose={value => { playback = value }} current={[]} preserveDetachedWindow={{ hasMoreBefore: false, hasMoreAfter: false }} />)
+      await tick()
+    })
+    await act(async () => { await playback.playClip(clipItem); await tick() })
+    expect(playback.isPlaying).toBe(true)
+    const clipAudio1 = audios[0]!
+    await act(async () => {
+      renderer.update(<Harness expose={value => { playback = value }} current={[]} preserveDetachedWindow={{ hasMoreBefore: false, hasMoreAfter: false, removedSessionKeys: new Set(['sk-clip']) }} />)
+      await tick()
+    })
+    expect(clipAudio1.pause).toHaveBeenCalled()
+    expect(playback.isPlaying).toBe(false)
+    expect(playback.activeItemRef).toBe('')
+
+    // 2) Isolated playClip while paused -> removedSessionKeys releases audio so toggle() cannot resume!
+    await act(async () => {
+      renderer.update(<Harness expose={value => { playback = value }} current={[]} preserveDetachedWindow={{ hasMoreBefore: false, hasMoreAfter: false }} />)
+      await tick()
+    })
+    await act(async () => { await playback.playClip(clipItem); await tick() })
+    await act(async () => { playback.pause(); await tick() })
+    const clipAudio2 = audios[1]!
+    const playCallsBefore = clipAudio2.play.mock.calls.length
+    await act(async () => {
+      renderer.update(<Harness expose={value => { playback = value }} current={[]} preserveDetachedWindow={{ hasMoreBefore: false, hasMoreAfter: false, removedSessionKeys: new Set(['sk-clip']) }} />)
+      await tick()
+    })
+    expect(playback.activeItemRef).toBe('')
+    await act(async () => { await playback.toggle(); await tick() })
+    expect(clipAudio2.play.mock.calls.length).toBe(playCallsBefore)
+
+    // 3) Isolated playClip mid-resolve -> removedSessionKeys aborts resolve signal and never opens audio!
+    let resolveAborted = false
+    const pendingResolve = Promise.withResolvers<ArkmeRecordingWorkbenchItem | undefined>()
+    await act(async () => {
+      renderer.update(<Harness expose={value => { playback = value }} current={[]} preserveDetachedWindow={{ hasMoreBefore: false, hasMoreAfter: false }} />)
+      await tick()
+    })
+    const clipPromise = playback.playClip(stubItem, signal => {
+      signal.addEventListener('abort', () => { resolveAborted = true }, { once: true })
+      return pendingResolve.promise
+    })
+    await tick()
+    const audioCountBefore = audios.length
+    await act(async () => {
+      renderer.update(<Harness expose={value => { playback = value }} current={[]} preserveDetachedWindow={{ hasMoreBefore: false, hasMoreAfter: false, removedSessionKeys: new Set(['sk-clip-resolve']) }} />)
+      await tick()
+    })
+    expect(resolveAborted).toBe(true)
+    expect(playback.isLoading).toBe(false)
+    pendingResolve.resolve({ ...stubItem, itemRef: 'late-resolved-ref' })
+    await act(async () => { await clipPromise; await tick() })
+    expect(audios.length).toBe(audioCountBefore)
+
+    // 4) Normal full-day view where stale row stays in currentItems (e.g. transcript refresh failed 503) ->
+    //    removedSessionKeys STILL stops playback immediately!
+    const dayRow: ArkmeRecordingWorkbenchItem = { ...item('day-row-1', 300_000), sessionKey: 'sk-day-deleted' }
+    await act(async () => {
+      renderer.update(<Harness expose={value => { playback = value }} current={[dayRow]} preserveDetachedWindow={{ hasMoreBefore: false, hasMoreAfter: false }} />)
+      await tick()
+    })
+    await act(async () => { await playback.playAt([dayRow], 300_000); await tick() })
+    expect(playback.isPlaying).toBe(true)
+    const dayAudio = audios.at(-1)!
+    await act(async () => {
+      renderer.update(<Harness expose={value => { playback = value }} current={[dayRow]} preserveDetachedWindow={{ hasMoreBefore: false, hasMoreAfter: false, removedSessionKeys: new Set(['sk-day-deleted']) }} />)
+      await tick()
+    })
+    expect(dayAudio.pause).toHaveBeenCalled()
+    expect(playback.isPlaying).toBe(false)
+    expect(playback.activeItemRef).toBe('')
+  })
 })

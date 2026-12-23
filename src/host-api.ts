@@ -171,7 +171,7 @@ function searchScopeParam(params: Record<string, unknown> | undefined): { search
 
 function requestBytesLimit(operation: string, params?: unknown): number {
   if (operation === 'records.import-manifest.prepare') return RECORD_MANIFEST_IMPORT_MAX_HTTP_REQUEST_BYTES
-  if (operation === 'recordings.transcript.page' || operation === 'recordings.transcript.seek' || operation === 'recordings.day.overview' || operation === 'recordings.day.review') return MAX_OWNER_MESSAGE_ACTION_REQUEST_BYTES
+  if (operation === 'recordings.transcript.page' || operation === 'recordings.transcript.seek' || operation === 'recordings.day.overview' || operation === 'recordings.day.review' || operation === 'recordings.watch') return MAX_OWNER_MESSAGE_ACTION_REQUEST_BYTES
   if (operation === 'team.world' && params && typeof params === 'object' && (params as Record<string, unknown>).action === 'image-upload') return Math.ceil(ARKME_WORLD_PUBLISH_MAX_IMAGE_BYTES / 3) * 4 + 64 * 1024
   if (operation === 'dictation.transcribe') return 600 * 1024
   if (operation === 'models.hub.media.execute') return 512 * 1024
@@ -2219,6 +2219,25 @@ export async function dispatchArkmeHostOperation(
       ...(params.timeZone === undefined ? [] as const : [stringParam(params, 'timeZone')] as const),
     )
     case 'recordings.day.review': return await service.recordingDayReview(numberParam(params, 'dateStamp', Number.NaN), stringParam(params, 'viewRef'), stringParam(params, 'cursor'), requestSignal)
+    case 'recordings.watch': {
+      if (params.cursor !== undefined && typeof params.cursor !== 'string') {
+        throw new ArkmePluginError('recording-watch-input-invalid', '录音监听分页参数无效', false, 400)
+      }
+      if (params.pendingSessionRefs !== undefined) {
+        if (!Array.isArray(params.pendingSessionRefs) || params.pendingSessionRefs.length > 20
+          || params.pendingSessionRefs.some(item => typeof item !== 'string' || item.trim() === '')) {
+          throw new ArkmePluginError('recording-watch-input-invalid', '录音监听会话参数无效', false, 400)
+        }
+      }
+      return await service.recordingWatch({
+        dateStamp: numberParam(params, 'dateStamp', Number.NaN),
+        ...(params.window === undefined ? {} : { window: recordingWindowParam(params.window) }),
+        ...(typeof params.cursor === 'string' && params.cursor ? { cursor: params.cursor } : {}),
+        ...(Array.isArray(params.pendingSessionRefs) && params.pendingSessionRefs.length > 0
+          ? { pendingSessionRefs: params.pendingSessionRefs as string[] }
+          : {}),
+      }, requestSignal)
+    }
     case 'recordings.day.overview': {
       const source = params.source === undefined ? undefined : params.source
       if (source !== undefined && source !== 'system' && source !== 'doubao') {
@@ -2265,6 +2284,7 @@ export async function dispatchArkmeHostOperation(
         ...(params.beforeCount === undefined ? {} : { beforeCount: numberParam(params, 'beforeCount', 20) }),
         ...(params.limit === undefined ? {} : { limit: numberParam(params, 'limit', 80) }),
         ...(params.window === undefined ? {} : { window: recordingWindowParam(params.window) }),
+        ...(params.bypassCache === true ? { bypassCache: true } : {}),
       }, requestSignal)
     }
     case 'recordings.cache.read': return await service.readCachedRecordingDay(

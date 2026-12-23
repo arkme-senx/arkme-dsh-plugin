@@ -156,6 +156,12 @@ export interface RecordingImportOwnerGateway {
     sessionId: string
     signal?: AbortSignal
   }): Promise<RecordingImportOwnerSession>
+  loadOwnerProgressForSession?(input: {
+    viewerUserId: number
+    sessionIds: readonly string[]
+    signal?: AbortSignal
+    lane?: 'interactive-read' | 'background-read'
+  }): Promise<Map<string, RecordingImportOwnerProgress>>
   updateOwnerSessionStart(input: {
     viewerUserId: number
     sessionId: string

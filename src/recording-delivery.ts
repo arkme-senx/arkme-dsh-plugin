@@ -55,10 +55,12 @@ export interface RecordingDeliveryQuery {
   toMillis: number
   limit: number
   offset: number
+  includeLongRecordings?: boolean
 }
 export interface RecordingDeliveryPage {
   items: import('./recording-import-shared.js').PublicRecordingImportOwnerTask[]
   offset: number
+  nextOffset?: number
   hasMore: boolean
   total?: number
 }
@@ -70,5 +72,11 @@ export function recordingDeliveryQuery(input: unknown): RecordingDeliveryQuery {
     || typeof row.offset !== 'number' || !Number.isSafeInteger(row.offset) || row.offset < 0) {
     throw new Error('录音接收查询参数无效')
   }
-  return { scope: row.scope, toMillis: row.toMillis, limit: row.limit, offset: row.offset }
+  return {
+    scope: row.scope,
+    toMillis: row.toMillis,
+    limit: row.limit,
+    offset: row.offset,
+    ...(row.includeLongRecordings === true ? { includeLongRecordings: true } : {}),
+  }
 }
