@@ -80,7 +80,7 @@ function upstreamResponse(
   const newerHasMore = opts.newerHasMore ?? false
   const hasMore = opts.refreshHasMore ?? olderHasMore
   return {
-    protocol_version: 3,
+    protocol_version: 4,
     chat_session_uid: 'chat-gen-iso',
     timeline_items: sequences.map(seq => upstreamMessage(seq)),
     sources: CHAT_TIMELINE_SOURCES.map(src => ({

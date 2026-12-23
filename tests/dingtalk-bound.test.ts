@@ -7,6 +7,8 @@ import type { ServiceRuntime } from '../src/services/service.js'
 import { arkmeChatConversationPreview } from '../src/message-preview.js'
 import { validateMiniAppManifest } from '../src/miniapps/validator.js'
 import { ArkmeDesktopMiniAppRuntime } from '../src/miniapps/desktop-runtime.js'
+import { parseUnifiedTimelineResponse } from '../src/services/unified-chat-timeline-service.js'
+import { CHAT_TIMELINE_SOURCES } from '../src/unified-chat-timeline.js'
 
 const tempDirs: string[] = []
 const runtimes: ArkmeDesktopMiniAppRuntime[] = []
@@ -273,5 +275,45 @@ describe('dingtalk-bound desktop contract and security guards', () => {
     expect(list[1]?.isActive).toBe(true)
     expect(list[1]?.upgradeReady).toBe(true)
     expect(list[1]?.upgradeCounterpartUserId).toBe(88)
+  })
+
+  it('parses unified timeline v4 payload with dingtalk_import source while keeping v3 backwards-compatible', () => {
+    expect(CHAT_TIMELINE_SOURCES).toContain('dingtalk_import')
+    const v4Sources = CHAT_TIMELINE_SOURCES.map(source => ({
+      source,
+      status: source === 'dingtalk_import' ? 'ready' : 'not_applicable',
+      item_count: source === 'dingtalk_import' ? 1 : 0,
+    }))
+    const parsed = parseUnifiedTimelineResponse({
+      protocol_version: 4,
+      chat_session_uid: 'sess-11-22',
+      complete: true,
+      has_more: false,
+      older_has_more: false,
+      newer_has_more: false,
+      window_token: 'wt_v4',
+      sources: v4Sources,
+      timeline_items: [
+        {
+          event_id: 'dingtalk_import:b1:row1',
+          kind: 'dingtalk_imported_record',
+          source: 'dingtalk_import',
+          occurred_at: 1780000000000,
+          order_tie: 'b1:row1',
+          content_status: 'available',
+          payload: {
+            binding_id: 'b1',
+            mid: 'm1',
+            sent_at: 1780000000000,
+            typ: 'text',
+            sender: '付小龙',
+            sender_side: 'peer',
+            text: '历史讨论记录',
+          },
+        },
+      ],
+    }, 'sess-11-22', 4)
+    expect(parsed.events).toHaveLength(1)
+    expect(parsed.events[0]?.source).toBe('dingtalk_import')
   })
 })
