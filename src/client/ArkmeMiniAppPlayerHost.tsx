@@ -1,6 +1,7 @@
 // PARITY_SPEC: docs/feature-parity/miniapp-desktop-window.md
 import { useEffect, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
+import { callArkme } from './api.js'
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
 import { ArkmeMiniAppPlayerModal } from './ArkmeMiniAppPlayerModal.js'
 import { arkmeTheme } from './arkme-theme.js'
@@ -141,6 +142,7 @@ export function ArkmeMiniAppPlayerHost() {
   const [session, setSession] = useState<DesktopMiniAppSessionSummary>()
   const [activeAccountKey, setActiveAccountKey] = useState<string>()
   const [activeShareUrl, setActiveShareUrl] = useState<string>()
+  const [activeTeamMeta, setActiveTeamMeta] = useState<{ teamLabel?: string; teamScene?: string; teamAccentColor?: string }>({})
   const [loading, setLoading] = useState(false)
   const [openError, setOpenError] = useState<MiniAppLaunchErrorState>()
 
@@ -186,7 +188,7 @@ export function ArkmeMiniAppPlayerHost() {
     setLoading(true)
     setOpenError(undefined)
 
-    const { revision, extensionId, launchParams, launchTeamRef, launchTeamHint, launchSource, accountKey, shareUrl, fallbackWebUrl, fallbackLabel } = launchRequest
+    const { revision, extensionId, launchParams, launchTeamRef, launchTeamHint, launchSource, accountKey, shareUrl, fallbackWebUrl, fallbackLabel, teamLabel, teamScene, teamAccentColor } = launchRequest
     const resolvedLaunchAccountKey = accountKey ?? authScope
     void openMiniAppInWindowOrFallback({
       extensionId,
@@ -196,19 +198,43 @@ export function ArkmeMiniAppPlayerHost() {
       ...(launchParams === undefined ? {} : { launchParams }),
       ...(resolvedLaunchAccountKey === undefined ? {} : { accountKey: resolvedLaunchAccountKey }),
       ...(shareUrl === undefined ? {} : { shareUrl }),
+      ...(teamLabel === undefined ? {} : { teamLabel }),
+      ...(teamScene === undefined ? {} : { teamScene }),
+      ...(teamAccentColor === undefined ? {} : { teamAccentColor }),
       signal: controller.signal,
     }).then((result) => {
       if (controller.signal.aborted || abortRef.current !== controller) return
       abortRef.current = null
       setLoading(false)
+      // Best-effort recent touch only after opening succeeds so failed/aborted opens don't pollute recents.
+      if (resolvedLaunchAccountKey) {
+        const lastPage = typeof launchParams?.page === 'string' ? launchParams.page.trim() : ''
+        const directTeamId = launchTeamHint?.teamId
+        const teamJotmoId = launchTeamHint?.teamJotmoId?.trim() ?? ''
+        void callArkme('miniapps.recent.touch', {
+          expectedAccountKey: resolvedLaunchAccountKey,
+          extensionId,
+          ...(launchSource ? { source: launchSource } : { source: 'desktop' }),
+          ...(launchTeamRef ? { launchTeamRef } : {}),
+          ...(directTeamId && directTeamId > 0 ? { lastTeamId: directTeamId } : {}),
+          ...(teamJotmoId ? { teamJotmoId } : {}),
+          ...(lastPage ? { lastPage } : {}),
+        }).catch(() => undefined)
+      }
       if (result.mode === 'modal') {
         setSession(result.session)
         setActiveAccountKey(accountKey ?? authScope)
         setActiveShareUrl(shareUrl)
+        setActiveTeamMeta({
+          ...(teamLabel ? { teamLabel } : {}),
+          ...(teamScene ? { teamScene } : {}),
+          ...(teamAccentColor ? { teamAccentColor } : {}),
+        })
       } else {
         setSession(undefined)
         setActiveAccountKey(undefined)
         setActiveShareUrl(undefined)
+        setActiveTeamMeta({})
       }
       arkmeUi.dismissMiniAppLaunch(revision)
     }).catch((error: unknown) => {
@@ -251,6 +277,9 @@ export function ArkmeMiniAppPlayerHost() {
         session={session}
         {...(activeAccountKey === undefined ? {} : { accountKey: activeAccountKey })}
         {...(activeShareUrl === undefined ? {} : { shareUrl: activeShareUrl })}
+        {...(activeTeamMeta.teamLabel ? { teamLabel: activeTeamMeta.teamLabel } : {})}
+        {...(activeTeamMeta.teamScene ? { teamScene: activeTeamMeta.teamScene } : {})}
+        {...(activeTeamMeta.teamAccentColor ? { teamAccentColor: activeTeamMeta.teamAccentColor } : {})}
         onClose={() => {
           abortRef.current?.abort()
           abortRef.current = null

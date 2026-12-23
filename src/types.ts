@@ -253,6 +253,8 @@ export interface ArkmeTeam {
   name: string
   jotmoId: string
   currentUserRole: ArkmeTeamRole
+  scene?: string
+  templateManifest?: import('./team-phase1-contract.js').TeamTemplateManifest
   createdAtMillis: number
   updatedAtMillis: number
 }
@@ -5830,6 +5832,9 @@ export type ArkmeHostOperation = ArkmePluginOperation
   | 'extensions.catalog.detail'
   | 'extensions.audit.check'
   | 'extensions.my-list'
+  | 'miniapps.team.list'
+  | 'miniapps.recent.list'
+  | 'miniapps.recent.touch'
   | 'miniapps.desktop.open'
   | 'miniapps.desktop.visit-open'
   | 'miniapps.desktop.close'

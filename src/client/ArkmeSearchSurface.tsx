@@ -5,6 +5,7 @@ import { arkmeDayKey, formatArkmeDateTime, recordingCalendarDate, useArkmeDispla
 import { tr, useArkmeLocale, arkmeIntlLocale } from './locale.js'
 import { hasEmbeddedDshSession } from './DeepSeekHarnessSurface.js'
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { QuickLauncherSection } from './team-phase1/QuickLauncherSection.js'
 import { MagnifyingGlass } from '@phosphor-icons/react/dist/icons/MagnifyingGlass'
 import { Waveform } from '@phosphor-icons/react/dist/icons/Waveform'
 import type {
@@ -767,12 +768,13 @@ function ArkmeSearchSurfaceBody({
       <div style={styles.searchTopRow}>
         <div style={styles.searchBox}>
           <MagnifyingGlass size={20} color="#a3a7af" aria-hidden />
-          <input autoFocus style={styles.input} value={query} placeholder={tr("搜索对话、快记或消息")} aria-label={tr("搜索")} onChange={event => setQuery(event.target.value)} />
+          <input autoFocus data-arkme-quick-launcher-input="true" style={styles.input} value={query} placeholder={tr("搜索钉选、小程序、团队、对话或快记")} aria-label={tr("搜索")} onChange={event => setQuery(event.target.value)} />
           {query !== '' && <button data-arkme-feedback="neutral" type="button" aria-label={tr("清空搜索")} style={styles.clear} onClick={() => setQuery('')}><img src={`${assetRoot}/icon_close_round_bold.svg`} alt="" width={16} height={16} /></button>}
         </div>
         {onClose !== undefined && <ArkmeCloseButton data-arkme-feedback="neutral" type="button" aria-label={tr("关闭全局搜索")} style={styles.close} onClick={onClose} />}
       </div>
       {!hasQuery ? <div style={{ ...styles.scroll, ...(variant === 'dialog' ? styles.dialogScroll : {}) }}>
+        {variant === 'dialog' && <QuickLauncherSection query={query} onSelect={() => onClose?.()} />}
         {history.length > 0 && <section style={styles.section} aria-label={tr("搜索历史")}>
           <div style={styles.sectionHeader}><h3 style={styles.sectionTitle}>{tr("搜索历史")}</h3></div>
           <div style={styles.historyChips}>{history.map(value => <button data-arkme-feedback="neutral" key={value} type="button" style={styles.historyChip} onClick={() => setQuery(value)}>{value}</button>)}</div>
@@ -781,7 +783,10 @@ function ArkmeSearchSurfaceBody({
           <div style={styles.sectionHeader}><h3 style={styles.sectionTitle}>{tr("快速查找")}</h3><span style={styles.quickHint}>{tr("按内容类型浏览")}</span></div>
           <div style={styles.quickChips}>{quickEntries.map(entry => <button data-arkme-feedback="neutral" key={entry.key} type="button" style={styles.quickChip} onClick={() => { void loadQuick(entry.key) }}>{entry.key === 'link' ? <LinkIcon size={18} aria-hidden /> : entry.key === 'long_article' ? <Article size={18} aria-hidden /> : entry.key === 'file' ? <FileTextIcon size={18} aria-hidden /> : entry.key === 'audio' ? <Waveform size={18} aria-hidden /> : <img src={`${assetRoot}/${entry.key === 'image' ? 'gallery-linear.svg' : 'arkme-video-linear.svg'}`} alt="" aria-hidden style={styles.quickChipIcon} />}<span>{entry.label}</span></button>)}</div>
         </section>
-      </div> : searchResults}
+      </div> : <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
+        {variant === 'dialog' && <div style={{ padding: '4px 0 0', flex: 'none' }}><QuickLauncherSection query={query} onSelect={() => onClose?.()} /></div>}
+        {searchResults}
+      </div>}
     </div> : <div style={{ ...styles.quickShell, ...(variant === 'dialog' ? styles.column : {}) }}>
       <header style={styles.quickHeader}>
         <div style={styles.quickTopRow}>
