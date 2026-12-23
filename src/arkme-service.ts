@@ -977,7 +977,17 @@ export class ArkmeService {
         },
       }),
     )
-    this.profile = new ProfileService(this.runtime)
+    this.profile = new ProfileService(this.runtime, {
+      onSelfProfileUpdated: (accountScope, snapshot) => {
+        if (this.realtime === undefined) return
+        this.realtime.emitChatClientEvent({
+          type: 'self-profile-updated',
+          revision: this.realtime.nextChatClientRevision(),
+          accountScope,
+          snapshot,
+        })
+      },
+    })
     this.selfRoleAvatars = new SelfRoleAvatarStore(join(config.fileStateDirectory ?? join(homedir(), '.arkme'), 'self-role-avatars'))
     this.teamApp = new TeamAppService(this.runtime, this.profile, {
       openPrivateChatFromUser: (peer, options) => this.chat.openPrivateChatFromUser(peer, options),

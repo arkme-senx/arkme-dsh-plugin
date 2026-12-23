@@ -4835,6 +4835,11 @@ export type ArkmeChatClientEvent = {
   change?: import('./team-app-contract.js').TeamMessageChangeHint
   receiptOnly?: boolean
 } | {
+  type: 'self-profile-updated'
+  revision: number
+  accountScope: string
+  snapshot: ArkmeUserProfileSnapshot
+} | {
   type: 'directory-update'
   revision: number
   page: ArkmeSourceList

@@ -1,4 +1,4 @@
-// PARITY_SPEC: docs/feature-parity/desktop-restart-instant-restore.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+// PARITY_SPEC: docs/feature-parity/desktop-restart-instant-restore.md | docs/feature-parity/historical-sender-avatar.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { OriginalFileStore, originalFileKey } from './original-file-store.js'
 import { inspectImageBytes, loadOptionalSharp, requestDesktopImageBridge } from './sharp-loader.js'
 import { recordingPlaybackPath, recordingPlaybackRef, recordingPlaybackLocator, sameRecordingPlaybackLocation, type RecordingPlaybackLocator, type RecordingPlaybackRef } from '../recording-playback-ref.js'
@@ -2284,7 +2284,12 @@ export class MediaService {
     }
     if (imageRef.trim().startsWith('arkme-profile-image-v1.')) {
       const reference = await this.profile.openProfileImageRef(imageRef, session.userId)
-      if (reference.targetUserId === session.userId && reference.imageVersion === undefined) {
+      const matchesVersion = async (candidate: string): Promise<boolean> => (
+        typeof this.profile.matchesProfileImageVersion === 'function'
+          ? await this.profile.matchesProfileImageVersion(reference, candidate)
+          : reference.imageVersion === undefined
+      )
+      if (reference.targetUserId === session.userId) {
         let snapshot = await this.runtime.stateStore.cachedProfile(session.userId)
         if (refreshProfile || (snapshot.profile?.avatarRef.trim() ?? '') === '') {
           try {
@@ -2295,7 +2300,7 @@ export class MediaService {
           }
         }
         const ownAvatarUrl = snapshot.profile?.avatarUrl
-        if (ownAvatarUrl !== undefined && ownAvatarUrl !== '') {
+        if (ownAvatarUrl !== undefined && ownAvatarUrl !== '' && await matchesVersion(ownAvatarUrl)) {
           try {
             return await this.downloadSignedImage(
               trustedSignedImageUrl(this.runtime.config.environment, ownAvatarUrl), byteLimit, signal, this.runtime.requestScope(session.userId),
@@ -2307,7 +2312,8 @@ export class MediaService {
             }
             const refreshedSnapshot = await this.profile.refreshProfileForSession(session)
             const refreshedOwnAvatarUrl = refreshedSnapshot.profile?.avatarUrl
-            if (refreshedOwnAvatarUrl === undefined || refreshedOwnAvatarUrl === '') throw error
+            if (refreshedOwnAvatarUrl === undefined || refreshedOwnAvatarUrl === ''
+              || !(await matchesVersion(refreshedOwnAvatarUrl))) throw error
             return await this.downloadSignedImage(
               trustedSignedImageUrl(this.runtime.config.environment, refreshedOwnAvatarUrl), byteLimit, signal, this.runtime.requestScope(session.userId),
             )
@@ -2315,7 +2321,7 @@ export class MediaService {
         }
         const ownAvatarAssetRef = snapshot.profile?.avatarAssetRef?.trim() ?? ''
         const assetMatch = /^file_asset:\/\/([A-Za-z0-9_-]{8,128})$/.exec(ownAvatarAssetRef)
-        if (assetMatch !== null) {
+        if (assetMatch !== null && await matchesVersion(ownAvatarAssetRef)) {
           const asset = (await this.queryFileAssets([assetMatch[1]!], signal))
             .find(item => item.fileAssetUid === assetMatch[1])
           const assetUrl = asset?.previewUrl ?? asset?.downloadUrl
@@ -2326,7 +2332,7 @@ export class MediaService {
           }
         }
         const ownAvatarRef = snapshot.profile?.avatarRef.trim() ?? ''
-        if (ownAvatarRef !== '' && !ownAvatarRef.startsWith('arkme-profile-image-v1.')) {
+        if (reference.imageVersion === undefined && ownAvatarRef !== '' && !ownAvatarRef.startsWith('arkme-profile-image-v1.')) {
           return await this.readImage(ownAvatarRef, {
             maxBytes: byteLimit,
             ...(signal === undefined ? {} : { signal }),
