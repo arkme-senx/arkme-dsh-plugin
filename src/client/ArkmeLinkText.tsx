@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/miniapp-page-deeplink.md (跨端对齐必读：桌面端 Bot 与聊天文本链接直达小程序)
 import { Fragment, useEffect, useState, type CSSProperties, type ReactNode } from 'react'
 import { LinkIcon } from '@phosphor-icons/react/dist/csr/Link'
 import { arkmeIsGenericLinkMetadataTitle } from '../link-metadata.js'
@@ -7,6 +8,11 @@ import {
   arkmeShouldResolveLinkMetadata,
   type ArkmeLinkMetadataResolver,
 } from './link-metadata-client.js'
+import {
+  miniAppDeepLinkDisplayLabel,
+  resolveMiniAppDeepLinkForCurrentAccount,
+  tryInterceptMiniAppDeepLinkClick,
+} from './miniapp-deeplink-open.js'
 import { textLinkRuns } from './text-link-parser.js'
 
 const linkPresentationStyle: CSSProperties = {
@@ -50,7 +56,11 @@ export function ArkmeTextLink({ href, text, linkLabelMode = 'resolved', fallback
   metadataResolver?: ArkmeLinkMetadataResolver
 }) {
   const [title, setTitle] = useState('')
-  const shouldResolve = linkLabelMode === 'resolved' && arkmeShouldResolveLinkMetadata(href)
+  const miniAppTarget = resolveMiniAppDeepLinkForCurrentAccount(href)
+  const effectiveFallbackLabel = miniAppTarget && fallbackLabel === ARKME_LINK_FALLBACK_LABEL
+    ? miniAppDeepLinkDisplayLabel(miniAppTarget.intent)
+    : fallbackLabel
+  const shouldResolve = linkLabelMode === 'resolved' && !miniAppTarget && arkmeShouldResolveLinkMetadata(href)
 
   useEffect(() => {
     let active = true
@@ -68,8 +78,8 @@ export function ArkmeTextLink({ href, text, linkLabelMode = 'resolved', fallback
   // A name already supplied by the caller does not require permission to fetch
   // webpage metadata (for example, a World publication's known plugin name).
   const fallback = linkLabelMode === 'resolved' && !resolved
-    && (shouldResolve || fallbackLabel !== ARKME_LINK_FALLBACK_LABEL)
-  const label = resolved ? title : fallback ? fallbackLabel : text
+    && (shouldResolve || effectiveFallbackLabel !== ARKME_LINK_FALLBACK_LABEL)
+  const label = resolved ? title : fallback ? effectiveFallbackLabel : text
   return <a
     href={href}
     target="_blank"
@@ -78,6 +88,12 @@ export function ArkmeTextLink({ href, text, linkLabelMode = 'resolved', fallback
     style={linkPresentationStyle}
     data-arkme-text-link="true"
     data-arkme-link-title={resolved ? 'resolved' : fallback ? 'fallback' : 'raw'}
+    {...(miniAppTarget ? {
+      'data-arkme-miniapp-deeplink': miniAppTarget.intent.extensionId,
+      onClick: event => {
+        tryInterceptMiniAppDeepLinkClick(href, event.nativeEvent)
+      },
+    } : {})}
   >
     <LinkIcon aria-hidden style={linkIconStyle} data-arkme-link-icon="true" />
     <span
