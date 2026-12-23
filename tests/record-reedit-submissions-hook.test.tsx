@@ -309,4 +309,59 @@ describe('record re-edit submission hook owns canonical handoff', () => {
     await act(async () => { acceptBeforeRenewal({ ...committed, textContent: '最新候选' }); await flush() })
     expect(state.jobs[0]?.textContent).toBe('最新候选')
   })
+
+  it('auto-reconciles an uncertain submission with bounded backoff instead of staying wedged forever', async () => {
+    receipts = [{ ...committed, state: 'uncertain', result: undefined } as ArkmeRecordReeditSubmissionView]
+    await mount({ items: [original] })
+    const reconcileCalls = () => mocks.callArkme.mock.calls.filter(([op, payload]) =>
+      op === 'source.record-reedit.resume' && (payload as { reconcile?: boolean } | undefined)?.reconcile === true)
+    expect(reconcileCalls()).toHaveLength(0)
+    await act(async () => { await vi.advanceTimersByTimeAsync(3500) })
+    expect(reconcileCalls().length).toBeGreaterThanOrEqual(1)
+    receipts = [committed]
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500) })
+    expect(state.jobs).toEqual([committed])
+  })
+
+  it('polls quickly at 200ms after accepted() before settling back to 1500ms cadence', async () => {
+    receipts = []
+    await mount({ items: [original] })
+    const pending = { ...committed, state: 'pending', result: undefined } as ArkmeRecordReeditSubmissionView
+    receipts = [pending]
+    await act(async () => { state.accepted(pending); await flush() })
+    const before = readCalls().length
+    await act(async () => { await vi.advanceTimersByTimeAsync(250) })
+    expect(readCalls().length).toBe(before + 1)
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+    expect(readCalls().length).toBe(before + 1)
+  })
+
+  it('reschedules a 200ms fast poll when a second accepted() arrives while polling is already active', async () => {
+    receipts = []
+    await mount({ items: [original] })
+    const first = { ...committed, submissionId: 'sub-1', state: 'pending', result: undefined, textContent: '第一版' } as ArkmeRecordReeditSubmissionView
+    const second = { ...committed, submissionId: 'sub-2', state: 'pending', result: undefined, textContent: '第二版' } as ArkmeRecordReeditSubmissionView
+    receipts = [first]
+    await act(async () => { state.accepted(first); await flush() })
+    await act(async () => { await vi.advanceTimersByTimeAsync(250) })
+    const afterFirstPoll = readCalls().length
+    // Polling is now active on 1500ms cadence; accepting a superseding edit must reschedule to 200ms.
+    receipts = [second]
+    await act(async () => { state.accepted(second); await flush() })
+    await act(async () => { await vi.advanceTimersByTimeAsync(250) })
+    expect(readCalls().length).toBe(afterFirstPoll + 1)
+    expect(state.jobs[0]?.submissionId).toBe('sub-2')
+  })
+
+  it('keeps Edit #2 projected when Edit #1 ACK advances timeline to baseVersion+1', async () => {
+    receipts = []
+    await mount({ items: [{ ...original, recordVersion: 3 }] })
+    const edit2 = { ...committed, submissionId: 'sub-2', state: 'pending', result: undefined, baseVersion: 3, projectionBaseVersion: 4, textContent: '第二版内容' } as ArkmeRecordReeditSubmissionView
+    receipts = [edit2]
+    await act(async () => { state.accepted(edit2); await flush() })
+    // Edit #1 finishes on server and pushes timeline to version 4 with Edit #1 text; Edit #2 must remain projected.
+    const afterEdit1 = { ...original, recordVersion: 4, textContent: '第一版内容' }
+    await update({ items: [afterEdit1] })
+    expect(projectRecordReedit(afterEdit1, state.jobs).textContent).toBe('第二版内容')
+  })
 })

@@ -245,7 +245,7 @@ import type {
   ArkmeRecordReeditEditorSnapshot,
   ArkmeRecordReeditCapture,
 } from '../record-reedit-contract.js'
-import { projectRecordReedit, useRecordReeditSubmissions } from './record-reedit-submissions.js'
+import { projectRecordReedit, recordReeditProjectionSettled, useRecordReeditSubmissions } from './record-reedit-submissions.js'
 import { hydrateRecordReeditEditor, useRecordReeditEditors, type ArkmeRecordReeditComposerState } from './record-reedit-editors.js'
 import { recordReeditBackground, RecordReeditAcceptanceUnknown } from './record-reedit-background.js'
 import { conversationEntryTracingEnabled, conversationViewportAroundCursor, raceInitialConversationCache, readConversationAdjacentPage, readConversationTimelineEntry, readConversationTimelineWindow, readInitialConversationCache, isAuthoritativeUnreadCoverageWindow, isTimelineTransportFailure, invalidatesTimelineAccess, maxContiguousUnreadSequence, traceConversationEntry, type InitialCacheRaceHandle } from './conversation-timeline-refresh.js'
@@ -2217,15 +2217,30 @@ export function ArkmeSurface({
       if ((!forCommit && target.persisted.exclusive)
         || arkmeAuthenticatedAccountKey(arkmeAuthStore.getSnapshot().auth) !== target.accountKey
         || alreadyPersisted()) return
-      const result = await callArkme<{ draftRevision: number }>('source.record-reedit.draft.put', {
+      const saveDraft = (expectedDraftRevision: number) => callArkme<{ draftRevision: number }>('source.record-reedit.draft.put', {
         sourceRef: target.sourceRef,
         itemUid: target.item.itemUid,
         newText: target.textContent,
         mentions: target.mentions ?? [],
-        expectedDraftRevision: target.persisted.draftRevision,
+        expectedDraftRevision,
         attachments: target.attachments.map(attachment => attachment.selection),
         ...(supportsTitle ? { newTitle: nextTitle } : {}),
       })
+      let result: { draftRevision: number }
+      try {
+        result = await saveDraft(target.persisted.draftRevision)
+      } catch (caught) {
+        if (target.persisted.draftRevision === 0 || !(caught instanceof ArkmeClientError) || caught.body.code !== 'record-reedit-draft-changed') throw caught
+        // A prior in-flight submission may have just committed and retired its own draft;
+        // if no conflicting draft exists on Host, rebase draftRevision to 0 and retry once.
+        const latest = await callArkme<ArkmeRecordReeditEditorSnapshot>('source.record-reedit.detail', {
+          sourceRef: target.sourceRef, itemUid: target.item.itemUid,
+        })
+        if (arkmeAuthenticatedAccountKey(arkmeAuthStore.getSnapshot().auth) !== target.accountKey) return
+        if (latest.draft !== undefined) throw caught
+        target.persisted.draftRevision = 0
+        result = await saveDraft(0)
+      }
       target.persisted.draftRevision = result.draftRevision
       target.persisted.candidateKey = nextCandidateKey
     })
@@ -9628,10 +9643,15 @@ export function ArkmeSurface({
         : current)
       return
     }
-    if (recordReeditBackground.pending(target.accountKey, target.item.itemUid)) return
     const visibleItem = items.find(item => item.itemUid === target.item.itemUid)
-    const projectionBaseVersion = Math.max(target.snapshot?.version ?? 0, target.item.recordVersion ?? target.item.version ?? 1,
+    const visibleBaseVersion = Math.max(target.snapshot?.version ?? 0, target.item.recordVersion ?? target.item.version ?? 1,
       visibleItem?.recordVersion ?? visibleItem?.version ?? 0)
+    const priorSubmission = recordReeditBackground.latest(target.accountKey, target.item.itemUid)
+      ?? reeditSubmissions.jobs.find(job => job.itemUid === target.item.itemUid)
+    const priorActive = priorSubmission && ['pending', 'committing', 'uncertain'].includes(priorSubmission.state) ? priorSubmission : undefined
+    const projectionBaseVersion = priorActive
+      ? Math.max(visibleBaseVersion + 1, priorActive.projectionBaseVersion ?? priorActive.baseVersion)
+      : visibleBaseVersion
     target.persisted.exclusive = true
     // Freeze capture ownership before releasing this input; its completion must
     // not consume text/audio from the ordinary composer or another edit.
@@ -9655,17 +9675,21 @@ export function ArkmeSurface({
         }] : []),
         ...(target.snapshot?.voiceBlock?.fileAssetUid ? { voiceBlock: target.snapshot.voiceBlock, voiceFileAssetUid: target.snapshot.voiceBlock.fileAssetUid } : {}),
       },
-      run: async () => {
-        assertAccount()
+      run: async isCurrent => {
+        const assertActive = () => {
+          assertAccount()
+          if (!isCurrent()) throw new Error('已被更新的编辑取代')
+        }
+        assertActive()
         const snapshot = target.snapshot ?? await target.persisted.readiness
         if (!snapshot) throw new Error('编辑详情读取失败，请恢复编辑后重试')
         prepared = target.snapshot ? target : hydrateRecordReeditEditor(target, snapshot, true)
         if (prepared.conflict) throw new Error(prepared.error)
         if (nextText.length > snapshot.maxTextLength || (snapshot.displayKind === 1 && !nextTitle)) throw new Error('标题或正文长度超出限制，请恢复编辑后检查')
-        assertAccount()
+        assertActive()
         await persistRecordReeditDraft(prepared, true)
         await target.persisted.saveTail
-        assertAccount()
+        assertActive()
         const finishedCapture = await capturePromise
         inputCapture = finishedCapture
         const refs: string[] = []
@@ -9674,7 +9698,7 @@ export function ArkmeSurface({
         const segments = inputCapture.backgroundSound.segments
         if (segments.length > 20) throw new Error('本次编辑背景音片段过多，请保留草稿后重试')
         for (const segment of segments) {
-          assertAccount()
+          assertActive()
           const file = await boundedArkmeBackgroundTransfer(signal => sdk.stageFile(segment.blob, {
             fileName: segment.fileName, expectedUserId: authenticatedUserId,
             retention: 'references', signal,
@@ -9682,31 +9706,48 @@ export function ArkmeSurface({
           refs.push(file.fileRef)
           amplitudes.push(...segment.amplitudes)
         }
-        assertAccount()
+        assertActive()
         const capture: ArkmeRecordReeditCapture = {
           completedAtMillis: inputCapture.completedAtMillis, captureContext: inputCapture.captureContext,
           ...(inputCapture.startedAtMillis === undefined ? {} : { startedAtMillis: inputCapture.startedAtMillis, durationMillis: inputCapture.recordDurationMillis }),
           ...(finishedCapture.location ? { location: finishedCapture.location } : {}),
           ...(refs.length ? { backgroundSound: { fileRefs: refs, amplitudes } } : {}),
         }
-        const result = await callArkme<ArkmeRecordReeditSubmissionView>('source.record-reedit.submit', {
+        const submitToHost = (expectedDraftRevision: number) => callArkme<ArkmeRecordReeditSubmissionView>('source.record-reedit.submit', {
           sourceRef: target.sourceRef,
           itemUid: target.item.itemUid,
           newText: nextText,
-          expectedDraftRevision: target.persisted.draftRevision,
+          expectedDraftRevision,
           attachments: prepared.attachments.map(attachment => attachment.selection),
           mentions: prepared.mentions ?? [],
           capture,
           ...(supportsTitle ? { newTitle: nextTitle } : {}),
+        })
+        const result = await submitToHost(target.persisted.draftRevision).catch(async caught => {
+          assertActive()
+          if (caught instanceof ArkmeClientError && caught.body.code === 'record-reedit-draft-changed' && target.persisted.draftRevision > 0) {
+            const latest = await callArkme<ArkmeRecordReeditEditorSnapshot>('source.record-reedit.detail', {
+              sourceRef: target.sourceRef, itemUid: target.item.itemUid,
+            })
+            assertActive()
+            if (latest.draft === undefined) {
+              target.persisted.draftRevision = 0
+              return await submitToHost(0)
+            }
+          }
+          throw caught
         }).catch(caught => {
+          if (!isCurrent()) throw caught
           if (!(caught instanceof ArkmeClientError) || caught.body.code === 'local-network-unavailable') {
             throw new RecordReeditAcceptanceUnknown('保存任务接收结果待确认，请核对结果')
           }
           throw caught
         })
-        reeditSubmissions.accepted({ ...result, projectionBaseVersion })
-        updateRecordReeditCandidate(target, () => undefined)
         return result
+      },
+      accepted: acceptedView => {
+        reeditSubmissions.accepted(acceptedView)
+        updateRecordReeditCandidate(target, () => undefined)
       },
       failed: caught => {
         void capturePromise.then(capture => {
@@ -9786,11 +9827,8 @@ export function ArkmeSurface({
     closeMessageMenu()
     if (source === undefined || !arkmeCanReeditTimelineMessage(item)) return
     const submission = reeditSubmissions.jobs.find(job => job.itemUid === item.itemUid)
-    if (submission && ['pending', 'committing', 'uncertain'].includes(submission.state)
-      || authenticatedAccountKey && recordReeditBackground.pending(authenticatedAccountKey, item.itemUid)) {
-      showMessageActionStatus('这条快记仍在保存或核对，请稍后再编辑；其他消息不受影响')
-      return
-    }
+    const activeLocalEdit = (authenticatedAccountKey ? recordReeditBackground.latest(authenticatedAccountKey, item.itemUid) : undefined)
+      ?? (submission && (submission.state !== 'committed' || !recordReeditProjectionSettled(item, submission)) ? submission : undefined)
     const focusReeditEnd = (generation: number) => setEditedComposerSelection({
       scope: composerAsyncScopeRef.current,
       reeditGeneration: generation,
@@ -9806,10 +9844,10 @@ export function ArkmeSurface({
       persistRecordReeditBeforeContextExit(previous, () => true)
     }
     const generation = ++recordReeditGenerationRef.current
-    const retained = findRecordReeditCandidate({ accountKey: authenticatedAccountKey,
+    const retainedCandidate = findRecordReeditCandidate({ accountKey: authenticatedAccountKey,
       sourceKey: arkmeSourceIdentityKey(source), sourceRef: source.sourceRef }, item.itemUid)
-    const interrupted = authenticatedAccountKey ? recordReeditBackground.recovery(authenticatedAccountKey, item.itemUid) : undefined
-    const baselineItem = interrupted ? items.find(candidate => candidate.itemUid === item.itemUid) ?? item : item
+    const retained = retainedCandidate?.persisted.exclusive ? undefined : retainedCandidate
+    const baselineItem = activeLocalEdit ? items.find(candidate => candidate.itemUid === item.itemUid) ?? item : item
     const target: ArkmeRecordReeditComposerState = retained === undefined ? {
       generation,
       accountKey: authenticatedAccountKey,
@@ -9817,13 +9855,13 @@ export function ArkmeSurface({
       sourceRef: source.sourceRef,
       item: baselineItem,
       snapshot: undefined,
-      title: interrupted?.title ?? item.title,
-      textContent: interrupted?.textContent ?? item.textContent,
-      mentions: interrupted?.mentions ?? [],
-      attachments: interrupted?.attachments ?? [],
+      title: activeLocalEdit?.title ?? item.title,
+      textContent: activeLocalEdit?.textContent ?? item.textContent,
+      mentions: activeLocalEdit?.mentions ?? [],
+      attachments: activeLocalEdit?.attachments ?? [],
       persisted: { candidateKey: arkmeRecordReeditCandidateKey(item.title, item.textContent, [], item.textFormat), draftRevision: 0, saveTail: Promise.resolve(),
-        ...((interrupted?.baseVersion ?? item.recordVersion ?? item.version ?? 0) > 0 ? { expectedVersion: interrupted?.baseVersion ?? item.recordVersion ?? item.version! } : {}),
-        ...(interrupted ? { preserveInput: true } : {}) },
+        ...((activeLocalEdit?.baseVersion ?? item.recordVersion ?? item.version ?? 0) > 0 ? { expectedVersion: activeLocalEdit?.baseVersion ?? item.recordVersion ?? item.version! } : {}),
+        ...(activeLocalEdit ? { preserveInput: true } : {}) },
       loading: true,
       busy: false,
       error: '',
@@ -9853,8 +9891,20 @@ export function ArkmeSurface({
     })
     try {
       const snapshot = await target.persisted.readiness
-      updateRecordReeditCandidate(target, current => hydrateRecordReeditEditor(current, snapshot))
-      if (snapshot.draft !== undefined && sameArkmeRecordReeditSession(recordReeditComposerRef.current, target)) showMessageActionStatus('已恢复本机重新编辑草稿')
+      const draftMatchesActiveEdit = activeLocalEdit !== undefined && snapshot.draft !== undefined
+        && snapshot.draft.textContent === activeLocalEdit.textContent
+        && (snapshot.draft.title ?? '') === (activeLocalEdit.title ?? '')
+        && JSON.stringify((snapshot.draft.attachments ?? []).map(a => a.selection)) === JSON.stringify((activeLocalEdit.attachments ?? []).map(a => a.selection))
+        && JSON.stringify(snapshot.draft.mentions ?? []) === JSON.stringify(activeLocalEdit.mentions ?? [])
+      updateRecordReeditCandidate(target, current => {
+        if (activeLocalEdit !== undefined && snapshot.draft !== undefined && !draftMatchesActiveEdit
+          && current.textContent === activeLocalEdit.textContent && current.title === activeLocalEdit.title) {
+          current.persisted.preserveInput = false
+          return hydrateRecordReeditEditor({ ...current, title: current.item.title, textContent: current.item.textContent }, snapshot)
+        }
+        return hydrateRecordReeditEditor(current, snapshot)
+      })
+      if (snapshot.draft !== undefined && !draftMatchesActiveEdit && sameArkmeRecordReeditSession(recordReeditComposerRef.current, target)) showMessageActionStatus('已恢复本机重新编辑草稿')
     } catch (caught) {
       updateRecordReeditCandidate(target, current => ({ ...current, loading: false, error: errorMessage(caught) }))
     }
@@ -11730,14 +11780,18 @@ export function ArkmeSurface({
       getMarks={messageUnderlines.getMarks}
       onRemoveMark={messageUnderlines.remove}
       canReplace={target => arkmeCanReeditTimelineMessage(target.item)}
-      prepareReplace={(target, quote, signal) => prepareRecordSelectedTextReplace(target, quote, signal, () => {
-        if (!source || target.sourceRef !== source.sourceRef || !arkmeCanReeditTimelineMessage(target.item)
-          || authenticatedAccountKey !== arkmeAuthenticatedAccountKey(arkmeAuthStore.getSnapshot().auth)) throw new Error('对话或账号已变化，请重新选择')
-        if (findRecordReeditCandidate({ accountKey: authenticatedAccountKey, sourceKey: conversationKey, sourceRef: source.sourceRef }, target.item.itemUid)) {
-          throw new Error('这条消息正在重新编辑，请先处理已有草稿')
-        }
-        if (reeditSubmissions.jobs.some(job => job.itemUid === target.item.itemUid && ['pending', 'committing', 'uncertain'].includes(job.state))) throw new Error('这条消息仍在保存或核对，请稍后再修改')
-      }, reeditSubmissions.accepted)}
+      prepareReplace={(target, quote, signal) => {
+        const activeSubmission = (authenticatedAccountKey ? recordReeditBackground.latest(authenticatedAccountKey, target.item.itemUid) : undefined)
+          ?? reeditSubmissions.jobs.find(job => job.itemUid === target.item.itemUid && ['pending', 'committing', 'uncertain'].includes(job.state))
+        return prepareRecordSelectedTextReplace(target, quote, signal, () => {
+          if (!source || target.sourceRef !== source.sourceRef || !arkmeCanReeditTimelineMessage(target.item)
+            || authenticatedAccountKey !== arkmeAuthenticatedAccountKey(arkmeAuthStore.getSnapshot().auth)) throw new Error('对话或账号已变化，请重新选择')
+          const existingCandidate = findRecordReeditCandidate({ accountKey: authenticatedAccountKey, sourceKey: conversationKey, sourceRef: source.sourceRef }, target.item.itemUid)
+          if (existingCandidate && !existingCandidate.persisted.exclusive) {
+            throw new Error('这条消息正在重新编辑，请先处理已有草稿')
+          }
+        }, reeditSubmissions.accepted, activeSubmission)
+      }}
       onReply={(target, quote) => {
         if (!source || source.sourceRef !== target.sourceRef || (!sourceIsChat && !isArkmeSelfWorkspaceSource(source))) return
         const oldQuote = composerExtensionTarget?.quote

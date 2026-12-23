@@ -88,4 +88,139 @@ describe('record re-edit delivery boundary', () => {
     const job = { ...candidate(), submissionId: 's1', state: 'pending', title: '旧展示', textContent: '旧展示', baseVersion: 1 }
     expect(recordReeditSubmissionView(job as never)).toMatchObject({ title: '标题', textContent: '候选', baseVersion: 7, itemUid: 'r1' })
   })
+
+  it('supersedes an active committing submission with monotonic edit_at and skips superseded intermediate edits', async () => {
+    const jobs: ArkmeRecordReeditSubmission[] = []
+    let releaseFirstWrite!: () => void
+    const committedTexts: string[] = []
+    const editAtTimes: number[] = []
+    const commit = vi.fn(async (job: ArkmeRecordReeditSubmission, checkpoint: (fingerprint: string) => Promise<void>): Promise<RecordReeditExecutionOutcome> => {
+      await checkpoint(`fp-${job.draft.draftRevision}`)
+      if (job.draft.textContent === '第一版') {
+        await new Promise<void>(resolve => { releaseFirstWrite = resolve })
+      }
+      committedTexts.push(job.draft.textContent)
+      editAtTimes.push(job.draft.updatedAtMillis)
+      return { kind: 'committed', result: { status: 'committed', itemUid: 'r1', version: 7 + committedTexts.length, revisionUid: job.revisionUid ?? job.submissionId, projectionState: 'pending' } }
+    })
+    const owner = new RecordReeditSubmissions({
+      list: async () => structuredClone(jobs),
+      put: async (_user, job, expectedId) => {
+        const current = jobs[0]
+        if (current && expectedId !== undefined && current.submissionId !== expectedId) {
+          throw new Error('unexpected conflict')
+        }
+        jobs[0] = structuredClone(job)
+      },
+      commit,
+      reconcile: async () => ({ kind: 'uncertain', message: '尚未确定' }),
+    })
+    const makeCandidate = (rev: number, text: string): ArkmeRecordReeditSubmissionCandidate => {
+      const base = candidate()
+      base.context.draftRevision = rev
+      base.draft.draftRevision = rev
+      base.draft.textContent = text
+      base.draft.updatedAtMillis = 1000
+      return base
+    }
+    const r1 = await owner.accept(makeCandidate(1, '第一版'))
+    await vi.waitFor(() => expect(releaseFirstWrite).toBeTypeOf('function'))
+    const r2 = await owner.accept(makeCandidate(2, '第二版'))
+    const r3 = await owner.accept(makeCandidate(3, '第三版'))
+    expect(r2.submissionId).not.toBe(r1.submissionId)
+    expect(r3.submissionId).not.toBe(r2.submissionId)
+    releaseFirstWrite()
+    await vi.waitFor(async () => expect((await owner.list(42, 'identity'))[0]).toMatchObject({ submissionId: r3.submissionId, state: 'committed', textContent: '第三版' }))
+    expect(committedTexts).toEqual(['第一版', '第三版'])
+    expect(editAtTimes[1]!).toBeGreaterThan(editAtTimes[0]!)
+  })
+
+  it('allows superseding an uncertain submission without blocking the user', async () => {
+    const f = fixture()
+    f.jobs[0] = { ...f.jobs[0], state: 'uncertain', expectedCommittedFingerprint: 'a'.repeat(64), error: '网络超时' }
+    const next = candidate()
+    next.context.draftRevision = 2
+    next.draft.draftRevision = 2
+    next.draft.textContent = '超时后继续修改'
+    const receipt = await f.owner.accept(next)
+    expect(receipt.submissionId).not.toBe('s1')
+    expect(receipt.textContent).toBe('超时后继续修改')
+    await vi.waitFor(() => expect(f.jobs[0]).toMatchObject({ submissionId: receipt.submissionId, state: 'committed' }))
+    expect(f.commit).toHaveBeenCalledOnce()
+  })
+
+  it('serializes UI accept behind an active MCP writeConfirmed and blocks MCP while UI is writing', async () => {
+    const jobs: ArkmeRecordReeditSubmission[] = []
+    const events: string[] = []
+    let releaseTool!: () => void
+    const owner = new RecordReeditSubmissions({
+      list: async () => structuredClone(jobs),
+      put: async (_user, job) => { jobs[0] = structuredClone(job) },
+      commit: async (job, checkpoint) => {
+        events.push(`ui-start:${job.draft.textContent}`)
+        await checkpoint('fp-ui')
+        events.push(`ui-done:${job.draft.textContent}`)
+        return { kind: 'committed', result: { status: 'committed', itemUid: 'r1', version: 9, revisionUid: job.submissionId, projectionState: 'pending' } }
+      },
+      reconcile: async () => ({ kind: 'uncertain', message: '尚未确定' }),
+    })
+    const toolCandidate = candidate()
+    toolCandidate.draft.textContent = 'MCP写入'
+    const toolPromise = owner.writeConfirmed(toolCandidate, 'fp-tool', async () => {
+      events.push('tool-start')
+      await new Promise<void>(resolve => { releaseTool = resolve })
+      events.push('tool-done')
+      return { kind: 'committed', result: { status: 'committed', itemUid: 'r1', version: 8, revisionUid: 'rev-tool', projectionState: 'pending' } }
+    })
+    await vi.waitFor(() => expect(releaseTool).toBeTypeOf('function'))
+    const uiCandidate = candidate()
+    uiCandidate.context.draftRevision = 2
+    uiCandidate.draft.draftRevision = 2
+    uiCandidate.draft.textContent = 'UI后继'
+    const uiAcceptPromise = owner.accept(uiCandidate)
+    await Promise.resolve(); await Promise.resolve()
+    // UI must NOT overwrite or start while MCP writeConfirmed is still active.
+    expect(events).toEqual(['tool-start'])
+    releaseTool()
+    await toolPromise
+    const uiReceipt = await uiAcceptPromise
+    await vi.waitFor(async () => expect((await owner.list(42, 'identity'))[0]).toMatchObject({ submissionId: uiReceipt.submissionId, state: 'committed' }))
+    expect(events).toEqual(['tool-start', 'tool-done', 'ui-start:UI后继', 'ui-done:UI后继'])
+  })
+
+  it('bounds waiting on a hung MCP exclusive write and delivers pending jobs even if list transiently fails in start()', async () => {
+    const jobs: ArkmeRecordReeditSubmission[] = []
+    let failNextList = false
+    const owner = new RecordReeditSubmissions({
+      exclusiveWaitTimeoutMs: 30,
+      list: async () => {
+        if (failNextList) { failNextList = false; throw new Error('transient list read error') }
+        return structuredClone(jobs)
+      },
+      put: async (_user, job) => { jobs[0] = structuredClone(job) },
+      commit: async (job, checkpoint) => {
+        await checkpoint('fp-transient')
+        return { kind: 'committed', result: { status: 'committed', itemUid: 'r1', version: 8, revisionUid: job.submissionId, projectionState: 'pending' } }
+      },
+      reconcile: async () => ({ kind: 'uncertain', message: '尚未确定' }),
+    })
+    const first = candidate()
+    const receipt = await owner.accept(first)
+    failNextList = true
+    await vi.waitFor(() => expect(jobs[0]).toMatchObject({ submissionId: receipt.submissionId, state: 'committed' }))
+
+    // Hung MCP writeConfirmed must not hang UI accept() indefinitely.
+    let releaseHung!: () => void
+    const hung = owner.writeConfirmed(candidate(), 'fp-hung', () => new Promise<RecordReeditExecutionOutcome>(resolve => {
+      releaseHung = () => resolve({ kind: 'committed', result: { status: 'committed', itemUid: 'r1', version: 9, revisionUid: 'rev-hung', projectionState: 'pending' } })
+    }))
+    await vi.waitFor(() => expect(releaseHung).toBeTypeOf('function'))
+    const nextUi = candidate()
+    nextUi.context.draftRevision = 2
+    nextUi.draft.draftRevision = 2
+    nextUi.draft.textContent = '超时不死等'
+    await expect(owner.accept(nextUi)).rejects.toMatchObject({ code: 'record-reedit-in-progress', retryable: true })
+    releaseHung()
+    await hung
+  })
 })

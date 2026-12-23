@@ -945,7 +945,9 @@ export class ArkmeStateStore {
       if (drafts[key]?.draftRevision !== expectedRevision) return
       const entries = recordReeditSubmissionEntries(state, userId)
       const job = entries[key]
-      if (job && ['pending', 'committing', 'uncertain'].includes(job.state)) throw new ArkmeRecordReeditDraftConflict('这条快记仍在保存或核对，暂不能放弃')
+      if (job && ['pending', 'committing', 'uncertain'].includes(job.state) && sameRecordReeditDraft(drafts[key]!, job.draft)) {
+        throw new ArkmeRecordReeditDraftConflict('这条快记仍在保存或核对，暂不能放弃')
+      }
       if (job?.state === 'failed') delete entries![key]
       delete drafts[key]
       const collection = state.recordReeditDraftsByUser as Record<string, unknown>
