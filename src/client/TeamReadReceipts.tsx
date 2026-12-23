@@ -60,6 +60,7 @@ function Member({
   onContextMenu?: ((event: ReactMouseEvent<HTMLElement>) => void) | undefined
 }) {
   const name = member.isMe ? tr('你') : member.nickname || tr('用户')
+  const memberAriaLabel = tr('{v0} 的用户卡片', { v0: name })
   if (typeof member.read === 'boolean') {
     return <ArkmeReadReceiptMember
       name={name}
@@ -67,6 +68,7 @@ function Member({
       presenceDot={presenceDot}
       read={member.read}
       readAt={member.readAt}
+      ariaLabel={memberAriaLabel}
       onClick={onClick}
       onContextMenu={onContextMenu}
     />
@@ -86,7 +88,7 @@ function Member({
       type="button"
       data-arkme-feedback="neutral"
       data-arkme-read-receipt-member="true"
-      aria-label={tr('查看 {v0}', { v0: name })}
+      aria-label={memberAriaLabel}
       style={readReceiptStyles.memberButton}
       onClick={event => {
         event.stopPropagation()

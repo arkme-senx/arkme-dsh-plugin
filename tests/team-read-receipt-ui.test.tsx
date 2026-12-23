@@ -225,7 +225,7 @@ it('renders un-dimmed presence dots on unread internal members, excludes externa
   expect(onOpenMember).toHaveBeenCalledTimes(2)
 
   // Clicking external visitor row opens visitor profile (without showing presence dot).
-  const visitorButton = host.querySelector<HTMLButtonElement>('button[aria-label="查看 外部访客"]')!
+  const visitorButton = host.querySelector<HTMLButtonElement>('button[aria-label="外部访客 的用户卡片"]')!
   expect(visitorButton.querySelector('[data-presence-dot]')).toBeNull()
   await act(async () => { visitorButton.click() })
   expect(onOpenVisitor).toHaveBeenCalledTimes(1)
