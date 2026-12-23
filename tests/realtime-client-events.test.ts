@@ -139,9 +139,12 @@ it('delivers opaque Team change scope and retains conservative reconnect invalid
     await act(async()=>socket.onmessage?.({data:JSON.stringify({type:'reconcile',revision:3})} as MessageEvent<string>))
     expect(changed).toHaveBeenLastCalledWith('test:42',false,undefined)
     const privateCalls=changed.mock.calls.length
-    await act(async()=>socket.onmessage?.({data:JSON.stringify({type:'team-invalidated',revision:4,change:{kind:'team.group.source.changed'}})} as MessageEvent<string>))
-    await act(async()=>socket.onmessage?.({data:JSON.stringify({type:'team-invalidated',revision:5,change:{kind:'team.group.changed'}})} as MessageEvent<string>))
-    expect(workspace).toHaveBeenLastCalledWith('test:42',undefined)
+    await act(async()=>socket.onmessage?.({data:JSON.stringify({type:'team-invalidated',revision:4,change:{kind:'team.group.source.changed',canonicalChatSourceKey:'arkme-chat-v1.group-src'}})} as MessageEvent<string>))
+    expect(workspace).toHaveBeenLastCalledWith('test:42','arkme-chat-v1.group-src','source')
+    await act(async()=>socket.onmessage?.({data:JSON.stringify({type:'team-invalidated',revision:5,change:{kind:'team.group.timeline.changed',canonicalChatSourceKey:'arkme-chat-v1.group-tl'}})} as MessageEvent<string>))
+    expect(workspace).toHaveBeenLastCalledWith('test:42','arkme-chat-v1.group-tl','timeline')
+    await act(async()=>socket.onmessage?.({data:JSON.stringify({type:'team-invalidated',revision:6,change:{kind:'team.group.changed'}})} as MessageEvent<string>))
+    expect(workspace).toHaveBeenLastCalledWith('test:42',undefined,'membership')
     expect(changed).toHaveBeenCalledTimes(privateCalls)
   }finally{stop();stopWorkspace();await act(async()=>renderer?.unmount())}
 })
@@ -935,25 +938,19 @@ it('keeps Codex and record-thought invalidations independent', async () => {
   vi.stubGlobal('window', window)
   vi.spyOn(arkmeAuthStore, 'refresh').mockResolvedValue()
   const read = vi.spyOn(clientApi, 'callArkme').mockResolvedValue({ items: [], hasMore: false })
-  const codex = vi.fn(), thoughts = vi.fn(), marks = vi.fn()
-  window.addEventListener('arkme-codex-changed', codex)
+  const thoughts = vi.fn(), marks = vi.fn()
   const stopThoughts = subscribeThoughtInvalidation(thoughts), stopMarks = subscribeMessageMarkInvalidations(marks)
   function Harness() { useArkmeRealtimeClientEvents({ status: 'authenticated', userId: 42, environment: 'test' }, 1, false); return null }
   let renderer!: ReactTestRenderer
   try {
     await act(async () => { renderer = create(createElement(Harness)) })
-    read.mockClear(); codex.mockClear(); thoughts.mockClear(); marks.mockClear()
-    await act(async () => { socket.onmessage?.({ data: JSON.stringify({ type: 'projection-invalidated', projection: 'team_codex', revision: 1 }) } as MessageEvent<string>) })
-    expect(codex).toHaveBeenCalledOnce()
-    expect(marks).toHaveBeenCalledExactlyOnceWith(false)
-    expect(thoughts).not.toHaveBeenCalled()
-    expect(read).not.toHaveBeenCalled()
+    read.mockClear(); thoughts.mockClear(); marks.mockClear()
     await act(async () => { socket.onmessage?.({ data: JSON.stringify({ type: 'projection-invalidated', projection: 'record', revision: 2 }) } as MessageEvent<string>) })
     expect(thoughts).toHaveBeenCalledExactlyOnceWith({ accountScope: 'test:42' })
-    expect(codex).toHaveBeenCalledOnce()
+    expect(marks).toHaveBeenCalled()
+    expect(read).not.toHaveBeenCalled()
   } finally {
     stopThoughts(); stopMarks()
-    window.removeEventListener('arkme-codex-changed', codex)
     await act(async () => renderer?.unmount())
   }
 })

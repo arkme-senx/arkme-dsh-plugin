@@ -10,7 +10,7 @@ export interface SelectedTextNoteQuote {
   sourceAtMillis: number
   text: string
   source?: RecordExcerptSource
-  origin?:{kind:'recording'|'team_message'|'codex'|'dsh'|'call';itemRef:string}
+  origin?:{kind:'recording'|'team_message'|'dsh'|'call';itemRef:string}
 }
 export interface SelectedTextNotePresentation {
   quote: SelectedTextNoteQuote
@@ -27,7 +27,7 @@ export function readSelectedTextNoteQuote(value: unknown): SelectedTextNoteQuote
     || !Number.isSafeInteger(q.sourceAtMillis) || q.sourceAtMillis < 0 || q.sourceAtMillis > 8.64e15
     || typeof q.text !== 'string' || !q.text.trim() || q.text.length > MESSAGE_QUOTE_LIMIT) return undefined
   const origin=q.origin
-  if(origin!==undefined&&(!['recording','team_message','codex','dsh','call'].includes(origin.kind)||typeof origin.itemRef!=='string'||!origin.itemRef||origin.itemRef.length>16000))return undefined
+  if(origin!==undefined&&(!['recording','team_message','dsh','call'].includes(origin.kind)||typeof origin.itemRef!=='string'||!origin.itemRef||origin.itemRef.length>16000))return undefined
   const selection=readExcerptSelection(q.sourceSelection,q.text)
   if(q.sourceSelection!==undefined&&!selection)return undefined
   const source = readExcerptSource(q.source)

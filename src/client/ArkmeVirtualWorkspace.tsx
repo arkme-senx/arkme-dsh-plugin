@@ -37,10 +37,6 @@ import { ArkmePinnedCorner } from './ArkmePinnedCorner.js'
 import { ArkmePresenceDot } from './ArkmePresenceDot.js'
 import { effectiveArkmeCounterpartPresence } from '../presence.js'
 import { useHarnessActivity } from './use-harness-activity.js'
-import { useCodexEntryAvailability } from './redesign/contacts/use-codex-entry-availability.js'
-import { CodexActivityLabel } from './redesign/contacts/CodexActivityPreview.js'
-import { useCodexActivity } from './redesign/contacts/use-codex-activity.js'
-import { codexActivityAtMillis, type CodexActivitySnapshot } from './redesign/contacts/codex-activity.js'
 import { watchHarnessSessionHover } from './harness-session-hover.js'
 import { nextArkmeUnreadConversation } from '../conversation-attention.js'
 import { ArkmeDirectoryWindow } from './ArkmeDirectoryWindow.js'
@@ -685,17 +681,6 @@ export function DeepSeekHarnessRow({ selected, onClick, accountScope, hoverEnabl
   </button>
 }
 
-export function CodexDirectoryRow({ selected, snapshot, onClick }: { selected: boolean; snapshot?: CodexActivitySnapshot | undefined; onClick(): void }) {
-  return <button type="button" role="treeitem" aria-label="Codex" aria-selected={selected} data-arkme-codex-entry
-    style={{ ...styles.chatRow, ...(selected ? styles.chatRowActive : {}) }} onClick={onClick}>
-    <span style={styles.avatar} aria-hidden><span className="arkme-codex-glyph">&gt;_</span></span>
-    <span data-arkme-conversation-content style={styles.chatContent}>
-      <span style={styles.chatTop}><span style={styles.chatName}>Codex</span><ConversationDirectoryTime atMillis={codexActivityAtMillis(snapshot)} /></span>
-      <span style={styles.chatBottom}><CodexActivityLabel {...(snapshot ? { snapshot } : {})} /></span>
-    </span>
-  </button>
-}
-
 /** The Host owns the official author identity; this fallback only avoids a transient duplicate entry while it loads. */
 
 export function arkmeOfficialAuthorSource(
@@ -1190,12 +1175,7 @@ export function ArkmeNavigation({
     }
     if (result.acknowledged > 0) setDirectoryActionFeedback(tr('已将当前会话表态标为已读'))
   }, [currentAccountKey, setDirectoryActionFeedback])
-  const codexEntryVisible = useCodexEntryAvailability(currentAccountKey,authenticated ? auth.userId : undefined,
-    active && showHarnessEntry && !lockedDirectory)
   const harnessActivity = useHarnessActivity(currentAccountKey)
-  // One existing metadata reader supplies the preview, timestamp and directory order.
-  const codexActivity = useCodexActivity(currentAccountKey, authenticated ? auth.userId : undefined,
-    active && showHarnessEntry && !lockedDirectory && codexEntryVisible)
   const { summary: dingTalkArchiveSummary } = useDingTalkArchiveSummary(
     currentAccountKey,
     authenticated && !lockedDirectory,
@@ -2404,7 +2384,6 @@ export function ArkmeNavigation({
     : ui.mode === 'wechat-import' ? 'wechat-import'
     : embeddedProductShell && (ui.mode === 'arko' || ui.mode === 'harness') ? 'builtin:arko'
     : !embeddedProductShell && (ui.mode === 'harness' || ui.mode === 'arko') ? `builtin:${ui.mode}`
-    : ui.mode === 'codex' ? 'codex'
     : ui.mode === "source" && ui.selectedSource !== undefined ? (isArkmeSelfWorkspaceSource(ui.selectedSource) ? 'builtin:self' : arkmeSourceIdentityKey(ui.selectedSource))
     : ui.mode === "bot" && ui.selectedBot !== undefined ? conversationBotVisibilityKey(ui.selectedBot)
     : undefined
@@ -2416,7 +2395,7 @@ export function ArkmeNavigation({
     self: Math.max(effectiveSelfSource?.activeAtMillis ?? 0, selfDraft?.activityAtMillis ?? 0),
   }
   const hasUsableDirectory = rootDirectoryRows.length > 0 || effectiveSelfSource !== undefined || !!arkoLatestPreview
-    || showHarnessEntry && (builtinActivity.harness > 0 || codexEntryVisible && codexActivityAtMillis(codexActivity) > 0)
+    || showHarnessEntry && builtinActivity.harness > 0
   const retryRootSync = () => {
     if (!arkmeChatDirectory.getSnapshot().isRefreshing) void arkmeChatDirectory.refreshRoot({ force: true }).catch(() => undefined)
   }
@@ -2516,26 +2495,32 @@ export function ArkmeNavigation({
       />
     )
   }
+  const rootDirectoryRowSortKey = (row: (typeof rootDirectoryRows)[number]): string => {
+    if (row.kind === 'notifications') return 'notifications'
+    if (row.kind === 'source') return `source:${arkmeSourceIdentityKey(row.source)}`
+    if (row.kind === 'bot') return `bot:${conversationBotVisibilityKey(row.bot)}`
+    if (row.kind === 'team-folder') return `team-folder:${row.group.key}`
+    return `team:${row.conversation.key}`
+  }
   const orderedDirectoryRows = orderConversationDirectoryRows([
-    ...rootDirectoryRows.map(row => ({ activeAtMillis: row.activeAtMillis, pinned: row.pinned, node: renderConversationDirectoryRow(row) })),
+    ...rootDirectoryRows.map(row => ({ activeAtMillis: row.activeAtMillis, pinned: row.pinned, sortKey: rootDirectoryRowSortKey(row), node: renderConversationDirectoryRow(row) })),
     ...(showWechatImportEntry && wechatImportPinned ? [{
       activeAtMillis: wechatImportDirectory.lastActivatedAtMillis,
       pinned: true,
+      sortKey: 'wechat-import',
       node: renderWechatImportEntry(),
     }] : []),
     ...(showDingTalkArchiveEntry && dingTalkArchivePinned ? [{
       activeAtMillis: dingTalkArchiveDirectory.lastActivatedAtMillis,
       pinned: true,
+      sortKey: 'dingtalk-archive',
       node: renderDingTalkArchiveEntry(),
     }] : []),
     ...builtinDirectoryEntries.map(entry => ({
       activeAtMillis: builtinActivity[entry], pinned: !!builtinPins[entry],
+      sortKey: `builtin:${entry}`,
       node: <div key={`builtin:${entry}`} role="none" style={{ display: 'contents' }}>{renderBuiltinEntry(entry)}</div>,
     })),
-    ...(authenticated && showHarnessEntry && codexEntryVisible ? [{ activeAtMillis: codexActivityAtMillis(codexActivity), pinned: false,
-      node: <CodexDirectoryRow key="codex" selected={ui.mode === 'codex'} snapshot={codexActivity}
-        onClick={() => { activateNativeEntry(); arkmeUi.showCodex(null); onActivateSurface?.() }} />,
-    }] : []),
   ])
   const pinnedDirectoryRows = orderedDirectoryRows.filter(row => row.pinned).map(row => row.node)
   // Match Flutter _isTimelineLeadingShellEntry (priority 0): unpinned import cards lead ordinary chats.

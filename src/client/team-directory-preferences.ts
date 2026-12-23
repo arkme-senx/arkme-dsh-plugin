@@ -206,8 +206,13 @@ export class TeamDirectoryPreferenceStore {
     const present = new Set(conversations.flatMap(c => [teamConversationEntryKey(c), ...(c.side === 'team' ? [teamFolderEntryKey(c.channel)] : [])]))
     return [...this.state(account).saved.values()].filter(s => s.target.kind!=='group' && s.accessible && s.pinned && !s.dismissed && !present.has(s.key)).map(s => s.target)
   }
+  workspacePinEntries(account:string,folderKey:string,present:Set<string>):Array<{key:string;target:TeamEntryReference}> {
+    return [...this.state(account).saved.values()]
+      .filter(s=>s.folderKey===folderKey&&s.accessible&&s.pinned&&!s.dismissed&&!present.has(s.key)&&s.target.kind!=='folder')
+      .map(s=>({key:s.key,target:s.target}))
+  }
   workspacePins(account:string,folderKey:string,present:Set<string>):TeamEntryReference[] {
-    return [...this.state(account).saved.values()].filter(s=>s.folderKey===folderKey&&s.accessible&&s.pinned&&!s.dismissed&&!present.has(s.key)&&s.target.kind!=='folder').map(s=>s.target)
+    return this.workspacePinEntries(account,folderKey,present).map(item=>item.target)
   }
   canPresentTarget(account:string,target:TeamEntryTarget) {
     const state=this.state(account),key=teamEntryKey(target)

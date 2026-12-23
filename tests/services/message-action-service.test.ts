@@ -445,24 +445,6 @@ describe('native DSH copy link owner boundary', () => {
     expect(rt.authenticatedChatPost).not.toHaveBeenCalled()
   })
 })
-it('forwards Codex with distinct identities and visible provenance without impersonating DSH or the current user', async () => {
-  const snapshot={sessionId:'team:source:task',taskTitle:'来源任务',inputName:'同事',messages:[{key:'event',role:'user',text:'问题',anchorSeq:1,createdAtMillis:1000},{key:'answer',role:'assistant',text:'回答',anchorSeq:2,createdAtMillis:2000}]}
-  const options={targetSourceRef:'target',requestId:'codex-forward',recordUid:forwardRecordUid,sendAtMillis:3000}
-  const rt=runtime({authenticatedChatPost:vi.fn(async()=>({record_uid:'sent',seq:1}))})
-  const svc=messageActionService(rt,{openSourceRef:async()=>({kind:'group_chat',ownerRef:'group'})})
-  await svc.forwardCodex(snapshot,userId,options)
-  const body=rt.authenticatedChatPost.mock.calls[0]![1] as any
-  expect(body.source_items[0]).toMatchObject({source_type:'codex',codex_message:{mode:'local',local_session_id:snapshot.sessionId,local_message_id:'event',role:'user',text_content:'问题',send_at:1000}})
-  expect(body.source_items[1].codex_message).toMatchObject({mode:'local',role:'assistant',text_content:'回答',send_at:2000})
-  expect(JSON.stringify(body)).not.toMatch(/deepseek|dsh:|agent_session_id/)
-  await expect(svc.forwardCodex(snapshot,999,options)).rejects.toThrow('账号已变化')
-  const recordRuntime=runtime()
-  await messageActionService(recordRuntime,{openSourceRef:async()=>({kind:'send_to_self',ownerRef:'self'}),invalidateSourceListCache(){}}).forwardCodex(snapshot,userId,options)
-  const payload=(recordRuntime.authenticatedPost.mock.calls[0]![1] as any).content_payload.forward_records
-  expect(payload.items.map((item:any)=>item.source_display_name)).toEqual(['同事','Codex'])
-  expect(payload.items.map((item:any)=>item.send_at)).toEqual([1000,2000])
-  expect(payload.source_record_uids).toEqual([])
-})
 
 describe('World message source ownership', () => {
   it('reads a signed user message from its conversation and rejects assistant or cross-conversation input', async () => {

@@ -1,4 +1,5 @@
 import { arkmeChatDirectory } from './chat-directory-store.js'
+import { isArkmeChatDirectorySource } from './source-list.js'
 import { composerArticleStore, type ComposerArticleStore } from './composer-article-store.js'
 import { outgoingCallUi } from './outgoing-call-ui-controller.js'
 import {
@@ -169,7 +170,7 @@ export function bindConversationWindows(): () => void {
   if (event.accountKey !== undefined && event.accountKey !== conversationAccountKey()) return
   if (event.kind === 'call' && !conversationWindowRequested()) outgoingCallUi.request({sourceRef:event.source.sourceRef,displayName:event.source.displayName,mediaType:event.mediaType})
   if (event.kind === 'activate' && !conversationWindowRequested()) {
-   if (event.source.kind === 'private_chat' || event.source.kind === 'group_chat') arkmeChatDirectory.upsert(event.source)
+   if (isArkmeChatDirectorySource(event.source)) arkmeChatDirectory.upsert(event.source)
    arkmeUi.selectSource(event.source)
    arkmeUi.chatChanged()
   }

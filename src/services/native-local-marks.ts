@@ -6,7 +6,7 @@ import { ArkmePluginError, type ServiceRuntime } from './service.js'
 const invalid = () => new ArkmePluginError('native-local-mark-invalid', '本机标记引用无效，请重新打开会话', false, 403)
 /** Private annotations of client-rendered DSH text, never authority to edit/share a Chat record. */
 export class NativeLocalMarks {
-  constructor(private readonly runtime: ServiceRuntime, private readonly namespace: 'dsh-native' | 'codex' = 'dsh-native') {}
+  constructor(private readonly runtime: ServiceRuntime, private readonly namespace: 'dsh-native' = 'dsh-native') {}
   private async context(sourceRef: string, signal?: AbortSignal) {
     const session = await this.runtime.requireSession()
     let source: unknown

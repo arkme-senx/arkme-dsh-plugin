@@ -30,11 +30,9 @@ const localFastOperations = new Set([
   'recordings.cache.surface-state',
 ])
 const imageOperations = new Set([
-  'codex.image.read',
   'image.read',
   'team.app.image',
   'team.app.image-cache.batch',
-  'team.codex.image',
   'world.image.read',
 ])
 function limit(concurrency: number) {

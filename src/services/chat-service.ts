@@ -7060,26 +7060,43 @@ nextPublic = next
         signal?.throwIfAborted()
         const cacheKey = `${String(session.userId)}:${chatSessionUid}`
         const cached = this.source.cachedChatSourceByKey(cacheKey)
+        const delegatedPartialPersonalRead = Boolean(source.groupDelegation) && cached !== undefined
+          && !(unreadCount === 0 && effectiveReadSequence >= sessionLastSequence)
         if (cached !== undefined) {
-          this.source.setChatSourceByKey(cacheKey, {
-            ...cached,
-            ...((cached.readSequence ?? 0) <= effectiveReadSequence && (cached.latestSequence ?? 0) <= sessionLastSequence
-              ? { readSequence: effectiveReadSequence, latestSequence: sessionLastSequence, unreadCount,
-                  ...(unreadCount <= 0 ? { hasUnreadMention: false, unreadMentionKind: undefined } : mention) }
-              : {}),
-          })
+          const canApplyCounts = !source.groupDelegation || (unreadCount === 0 && effectiveReadSequence >= sessionLastSequence)
+          if ((cached.readSequence ?? 0) <= effectiveReadSequence && (cached.latestSequence ?? 0) <= sessionLastSequence) {
+            this.source.setChatSourceByKey(cacheKey, {
+              ...cached,
+              readSequence: effectiveReadSequence,
+              latestSequence: sessionLastSequence,
+              ...(canApplyCounts
+                ? { unreadCount, ...(unreadCount <= 0 ? { hasUnreadMention: false, unreadMentionKind: undefined } : mention) }
+                : {}),
+            })
+          }
         }
+        const delegatedSourceKey = source.groupDelegation ? await this.source.sourceScopeKey(source) : undefined
         this.realtime.emitChatClientEvent({
           type: 'read-ack',
           revision: this.realtime.nextChatClientRevision(),
-          sourceRef,
+          sourceRef: source.groupDelegation && cached?.sourceRef ? cached.sourceRef : sourceRef,
           ...(source.kind === 'private_chat' || source.kind === 'group_chat' ? { sourceKind: source.kind } : {}),
           sourceKey,
+          ...(source.groupDelegation ? {
+            delegated: true,
+            ...(source.groupDelegation.workspace?.jotmoId ? { teamJotmoId: source.groupDelegation.workspace.jotmoId } : {}),
+            ...(delegatedSourceKey ? { delegatedSourceKey } : {}),
+          } : {}),
           effectiveReadSequence,
           unreadCount,
           latestSequence: sessionLastSequence,
           ...(mention ? { mention } : {}),
         })
+        if (delegatedPartialPersonalRead) {
+          // Dual-membership partial delegated read: schedule a personal display-snapshot refresh so the personal
+          // directory receives authoritative personal-scope unreadCount and mention without copying team counts.
+          this.realtime.scheduleChatSessionProjection(chatSessionUid, sessionLastSequence, undefined, false)
+        }
         void this.realtime.refreshAttentionSummary()
         confirmedSequence = effectiveReadSequence
         return { sourceRef, effectiveReadSequence, unreadCount, latestSequence: sessionLastSequence, ...(mention ? { mention } : {}) }

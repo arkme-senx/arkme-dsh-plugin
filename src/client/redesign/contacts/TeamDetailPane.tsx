@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/team-codex-deprecation.md (跨端对齐必读：已下线旧版「Codex 同步」与成员行同步状态，统一使用「AI 作战看板」)
 import { openTeamEntryMessages } from '../../team-entry-navigation.js'
 import { TeamExternalChats } from '../../TeamExternalChats.js'
 import { WorldSubscriptionManager } from '../../WorldSubscriptions.js'
@@ -21,12 +22,10 @@ import { useArkmeLocale } from '../../locale.js'
 import { teamText as tr } from '../../team-messaging-i18n.js'
 import { useCallback, useEffect, useRef, useState } from 'react'
 
-import { appTeamReference, codexTeamContext } from './team-reference-navigation.js'
-import type { ArkmeTeam, ArkmeTeamMember, ArkmeTeamRole } from '../../../types.js'
+import { appTeamReference } from './team-reference-navigation.js'
+import type { ArkmeTeamMember, ArkmeTeamRole } from '../../../types.js'
 import { callArkme } from '../../api.js'
 import { ArkmeUserAvatar } from '../../ArkmeAvatar.js'
-import { TeamCodexSyncDialog } from './TeamCodexSyncDialog.js'
-import { TeamMemberCodexEntry } from './TeamMemberCodexEntry.js'
 import { arkmeUi } from '../../ui-controller.js'
 import { openDocsTarget } from '../../docs-open.js'
 import {
@@ -61,23 +60,21 @@ function memberIdentity(member: ArkmeTeamMember): string {
 }
 
 export function TeamDetailPane({ accountKey, teamRef, initialView = 'members' }: { accountKey: string; teamRef: string; initialView?: 'members' | 'activity' }) {
-  // Keep pagination and the sync dialog scoped to one signed-in account and team.
+  // Keep pagination scoped to one signed-in account and team.
   return <ScopedTeamDetailPane key={`${accountKey}:${teamRef}`} accountKey={accountKey} teamRef={teamRef} initialView={initialView} />
 }
 
-function ScopedTeamDetailPane({ accountKey, teamRef, initialView }: { accountKey: string; teamRef: string; initialView: 'members' | 'activity' }) {
+function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }: { accountKey: string; teamRef: string; initialView: 'members' | 'activity' }) {
   useArkmeLocale()
   const [state, setState] = useState<TeamDetailState>({ status: 'loading' })
   const [editing,setEditing]=useState<ArkmeTeamProfile>()
   const [profileBusy,setProfileBusy]=useState(false)
-  const [syncTeam, setSyncTeam] = useState<ArkmeTeam>()
   const [messageChannelOpen, setMessageChannelOpen] = useState(false)
   const [internalGroupOpen, setInternalGroupOpen] = useState(false)
   const [memberAdditionRef, setMemberAdditionRef] = useState<string>()
   const [externalChatsOpen,setExternalChatsOpen]=useState(false)
   const [teamFollowingOpen,setTeamFollowingOpen]=useState(false)
   const [aiBoardFallbackUrl, setAiBoardFallbackUrl] = useState<string>()
-  const [codexBusy, setCodexBusy] = useState(false)
   const navigationRef = useRef<AbortController>()
   useEffect(() => () => navigationRef.current?.abort(), [])
   const [removing, setRemoving] = useState('')
@@ -86,8 +83,6 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView }: { accountKey
   const generationRef = useRef(0)
   const controllerRef = useRef<AbortController>()
   const avatarRequests = useRef(new Map<string, AbortController>())
-  const memberPages = useRef(new Map<string, string | undefined>())
-  const syncRequests = useRef(new Map<string, AbortController>())
 
   const hydrateAvatars = useCallback(async (appRef: string, pageCursor?: string) => {
     const key = pageCursor ?? 'first'
@@ -135,8 +130,6 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView }: { accountKey
       for (const request of avatarRequests.current.values()) request.abort()
       avatarRequests.current.clear()
     }
-    for (const request of syncRequests.current.values()) request.abort()
-    syncRequests.current.clear()
     controllerRef.current?.abort()
     const controller = new AbortController()
     controllerRef.current = controller
@@ -159,8 +152,6 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView }: { accountKey
       }, controller.signal)
       if (controller.signal.aborted || generationRef.current !== generation) return
       page.team.teamRef = appRef
-      if (pageCursor === undefined) memberPages.current.clear()
-      for (const member of page.items) memberPages.current.set(member.key, pageCursor)
       setState(current => {
         // A refresh with pending decoration must not erase already visible photos.
         if (page.avatarState === 'pending' || page.avatarState === 'unavailable') {
@@ -197,35 +188,8 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView }: { accountKey
       controllerRef.current?.abort()
       for (const request of avatarRequests.current.values()) request.abort()
       avatarRequests.current.clear()
-      for (const request of syncRequests.current.values()) request.abort()
-      syncRequests.current.clear()
     }
   }, [load])
-
-  const refreshMemberSync = async (member: TeamMembers['items'][number]) => {
-    if (!state.page || !memberPages.current.has(member.key)) throw new Error('成员状态已变化')
-    const generation = generationRef.current, controller = new AbortController()
-    syncRequests.current.get(member.key)?.abort()
-    syncRequests.current.set(member.key, controller)
-    const pageCursor = memberPages.current.get(member.key)
-    try {
-      const page = await callArkme<TeamMembers>('team.app.members', {
-        teamRef: state.page.team.teamRef, limit: 50, avatarMode: 'deferred',
-        ...(pageCursor === undefined ? {} : { pageCursor }),
-      }, controller.signal)
-      controller.signal.throwIfAborted()
-      if (generation !== generationRef.current || page.team.teamRef !== state.page.team.teamRef) throw new Error('成员状态已变化')
-      const fresh = page.items.find(item => item.key === member.key)
-      if (!fresh) throw new Error('成员状态已变化')
-      setState(current => !current.page ? current : { ...current, page: { ...current.page,
-        items: current.page.items.map(item => item.key === member.key ? { ...item,
-          codexSync: fresh.codexSync ?? { state: 'unavailable', reason: 'unsupported' },
-        } : item),
-      } })
-    } finally {
-      if (syncRequests.current.get(member.key) === controller) syncRequests.current.delete(member.key)
-    }
-  }
 
   useEffect(()=>subscribeTeamMessageChanges((account,receiptOnly)=>{if(account===accountKey&&!receiptOnly)void load(undefined,true)}),[accountKey,load])
   const openProfile=async()=>{
@@ -235,22 +199,6 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView }: { accountKey
     catch(e){if(!controller.signal.aborted)setState(current=>({...current,message:loadErrorMessage(e)}))}
     finally{if(!controller.signal.aborted)setProfileBusy(false)}
   }
-  const openCodex = async (member?: ArkmeTeamMember) => {
-    if (!state.page) return
-    navigationRef.current?.abort()
-    const request = new AbortController(); navigationRef.current = request
-    setCodexBusy(true)
-    try {
-      const target = await codexTeamContext(state.page.team, member, request.signal)
-      if (member) arkmeUi.showCodex({ accountKey, team: target.team, member: target.member!, memberName: member.displayName, fromTeam: true, returnView: 'members' })
-      else setSyncTeam(target.team)
-    } catch (error) {
-      if (!request.signal.aborted) setState(current => ({ ...current, message: loadErrorMessage(error) }))
-    } finally { if (!request.signal.aborted) setCodexBusy(false) }
-  }
-  useEffect(() => {
-    if (initialView === 'activity' && state.page) void openCodex()
-  }, [initialView, !!state.page])
 
   const openAiBoard = () => {
     if (!state.page) return
@@ -372,16 +320,6 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView }: { accountKey
     {teamFollowingOpen && <WorldSubscriptionManager account={accountKey} initialTeam={page.team.jotmoId} initialTab="team-following" onClose={()=>setTeamFollowingOpen(false)}/>}
     <section className="arkme-team-features" aria-label={tr('团队功能')}>
       <TeamFeatureLinks accountKey={accountKey} teamRef={page.team.teamRef}>
-          <button type="button" className="arkme-team-feature" aria-haspopup="dialog" aria-expanded={!!syncTeam} disabled={codexBusy} onClick={() => { void openCodex() }}>
-            <span className="arkme-team-feature-icon" aria-hidden="true">
-              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
-                <rect x="3" y="4" width="18" height="16" rx="4" />
-                <path d="m9 9-3 3 3 3m6-6 3 3-3 3" />
-              </svg>
-            </span>
-            <span>{tr('Codex 同步')}</span>
-            <span className="arkme-team-feature-arrow" aria-hidden="true">›</span>
-          </button>
           <button type="button" className="arkme-team-feature" aria-haspopup="dialog" aria-expanded={messageChannelOpen} onClick={() => setMessageChannelOpen(true)}>
             <span className="arkme-team-feature-icon" aria-hidden="true"><ChatCircle size={22} /></span>
             <span>{tr('团队消息通道')}</span>
@@ -475,8 +413,6 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView }: { accountKey
             <span className="arkme-team-member-actions"><span className="arkme-team-member-role" data-team-member-role={member.role}>
               {ROLE_LABELS[member.role]}
             </span>
-            <TeamMemberCodexEntry sync={member.codexSync} name={member.displayName} identityAvailable={!!member.jotmoId}
-              busy={codexBusy} onOpen={() => { void openCodex(member) }} onRetry={() => refreshMemberSync(member)} />
             {(member.canSetRole === true || (page.team.currentUserRole === 'owner' && member.role !== 'owner')) && <button type="button" className="arkme-team-action" disabled={!!removing} onClick={() => { void setMemberRole(member, member.role === 'admin' ? 'member' : 'admin') }}>{tr(member.role === 'admin' ? '取消管理员' : '设为管理员')}</button>}
             {member.canRemove && <button type="button" className="arkme-team-action" disabled={!!removing} onClick={() => { setConfirmRemoval({ userRef: member.userRef, name: member.displayName }) }}>{tr('移除')}</button>}</span>
           </div>)}
@@ -494,10 +430,6 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView }: { accountKey
       setEditing(undefined);if(profile)setState(current=>current.page?{...current,page:{...current.page,team:{...current.page.team,name:profile.name,profileRevision:profile.profileRevision,canEditProfile:profile.canEditProfile,avatar:profile.avatar}}}:current)
       arkmeContactsTab.invalidateDirectoryCache();invalidateTeamMessages(accountKey, false, {kind:'team.profile.changed'})
     }}/>}
-    {syncTeam && <TeamCodexSyncDialog team={syncTeam} onClose={() => setSyncTeam(undefined)} onViewConversations={() => {
-      setSyncTeam(undefined)
-      arkmeUi.showCodex({ accountKey, team: syncTeam, member: '', fromTeam: true, returnView: 'activity' })
-    }} />}
     {messageChannelOpen && <TeamMessageChannelDialog accountKey={accountKey} teamRef={page.team.teamRef} teamName={page.team.name}
       onClose={() => setMessageChannelOpen(false)} onChanged={() => { void load(undefined, true) }}
       onViewConversations={() => { setMessageChannelOpen(false); openTeamEntryMessages({kind:'team',teamRef:page.team.teamRef}) }} />}
