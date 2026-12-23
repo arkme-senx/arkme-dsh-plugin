@@ -897,8 +897,14 @@ it('uploads a 500 MiB video via concurrent 8 MiB multipart parts with multi-batc
             part3ExpiredOnce = true
             return new Response('Expired', { status: 403 })
           }
-          const buf = init?.body as Uint8Array
-          putBytesTotal += buf.byteLength
+          const body = init?.body
+          if (body instanceof Uint8Array) {
+            putBytesTotal += body.byteLength
+          } else if (body && typeof (body as AsyncIterable<Uint8Array>)[Symbol.asyncIterator] === 'function') {
+            for await (const chunk of body as unknown as AsyncIterable<Uint8Array>) {
+              putBytesTotal += chunk.byteLength
+            }
+          }
           await new Promise(resolve => setTimeout(resolve, 2))
           return new Response('', { status: 200, headers: { etag: `"etag-${partNum}-v${ver}"` } })
         } finally {
@@ -1099,7 +1105,52 @@ it('preserves root multipart upload error when sibling workers abort and rejects
       runtime3.dispose()
     }
 
-    // Case 4: Hung multipart PUT times out cleanly via partTimeoutMs and aborts sibling workers (R1-003).
+    // Case 4: Active slow streaming (>3x partIdleTimeoutMs total) succeeds via stall watchdog resets,
+    // while a stalled multipart PUT times out cleanly via partIdleTimeoutMs and aborts sibling workers (R2-001/R1-003).
+    const fetchSlowActive = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/api/v1/files/prepare-upload')) {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            upload_session_uid: 'sess-slow-active',
+            upload_mode: 2,
+            multipart_part_size: partSize,
+            multipart_part_count: 3,
+            multipart_parts: [1, 2, 3].map(n => ({ part_number: n, upload_url: `https://oss.test/slow/${n}`, upload_headers: {} })),
+          },
+        }), { status: 200 })
+      }
+      if (url.startsWith('https://oss.test/slow/')) {
+        expect(Number((init?.headers as Record<string, string>)['content-length'])).toBe(partSize)
+        const body = init?.body as unknown as AsyncIterable<Uint8Array>
+        let chunks = 0
+        for await (const chunk of body) {
+          expect(chunk.byteLength).toBeGreaterThan(0)
+          chunks++
+          // Yield every 16th chunk (8 pauses x 15ms = 120ms > 45ms partIdleTimeoutMs) to prove active transfer never falsely times out.
+          if (chunks % 16 === 0) await new Promise(resolve => setTimeout(resolve, 15))
+        }
+        return new Response('', { status: 200, headers: { etag: '"slow-ok"' } })
+      }
+      if (url.endsWith('/api/v1/files/complete-upload')) {
+        return new Response(JSON.stringify({ code: 0, data: { file_asset_uid: 'asset-slow-ok', mime_type: 'video/mp4', size: fileSize } }), { status: 200 })
+      }
+      throw new Error(`unexpected url: ${url}`)
+    }) as typeof fetch
+    const runtimeSlow = new ServiceRuntime({ ...config, richMediaSendEnabled: true }, sessions, {} as StateStore, fetchSlowActive)
+    try {
+      const media = new MediaService(runtimeSlow, new ProfileService(runtimeSlow), {} as never, {} as never)
+      const slowOk = await media.uploadLocalFile(
+        filePath,
+        { size: fileSize, sha256: 'b'.repeat(64), mimeType: 'video/mp4', fileName: 'slow-active.mp4', fileKind: 3 },
+        { expectedUserId: 42, partIdleTimeoutMs: 45 },
+      )
+      expect(slowOk.fileAssetUid).toBe('asset-slow-ok')
+    } finally {
+      runtimeSlow.dispose()
+    }
+
     let siblingAborted = false
     const fetchHung = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
@@ -1142,7 +1193,7 @@ it('preserves root multipart upload error when sibling workers abort and rejects
       await expect(media.uploadLocalFile(
         filePath,
         { size: fileSize, sha256: 'b'.repeat(64), mimeType: 'video/mp4', fileName: 'hung.mp4', fileKind: 3 },
-        { expectedUserId: 42, partTimeoutMs: 40 },
+        { expectedUserId: 42, partIdleTimeoutMs: 40 },
       )).rejects.toMatchObject({ code: 'upload-part-timeout' })
       expect(siblingAborted).toBe(true)
     } finally {

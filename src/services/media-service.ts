@@ -573,7 +573,7 @@ export class MediaService {
       completionRecovery?: ArkmeUploadCompletionRecovery
       progressiveTarget?: import('./progressive-attachments.js').ProgressiveTarget
       now?: () => number
-      partTimeoutMs?: number
+      partIdleTimeoutMs?: number
     } = {},
   ): Promise<ArkmeUploadedAsset> {
     if (this.runtime.config.richMediaSendEnabled === false) {
@@ -666,7 +666,7 @@ export class MediaService {
           type SignedPart = { uploadUrl: string; headers: Record<string, string>; allowUntil: number }
           const nowFn = options.now ?? Date.now
           const sessionAllowUntil = Math.trunc(numberValue(prepared!.allow_until))
-          const partTimeoutMs = options.partTimeoutMs ?? Math.max(this.runtime.config.requestTimeoutMs ?? 30_000, 120_000)
+          const partIdleTimeoutMs = options.partIdleTimeoutMs ?? Math.max(this.runtime.config.requestTimeoutMs ?? 30_000, 120_000)
           const signedParts = new Map<number, SignedPart>()
           const recordSignedParts = (rawParts: unknown): Set<number> => {
             const recorded = new Set<number>()
@@ -762,28 +762,46 @@ export class MediaService {
                 if (partAbort.signal.aborted) attemptAbort.abort(partAbort.signal.reason)
                 else partAbort.signal.addEventListener('abort', onPartAbort, { once: true })
                 let timedOut = false
-                const timer = setTimeout(() => {
-                  timedOut = true
-                  attemptAbort.abort(new ArkmePluginError('upload-part-timeout', '对象存储分片上传超时，请重试', true, 504))
-                }, partTimeoutMs)
-                timer.unref?.()
+                let idleTimer: ReturnType<typeof setTimeout> | undefined
+                const resetIdleTimer = () => {
+                  if (idleTimer !== undefined) clearTimeout(idleTimer)
+                  idleTimer = setTimeout(() => {
+                    timedOut = true
+                    attemptAbort.abort(new ArkmePluginError('upload-part-timeout', '对象存储分片上传停滞超时，请重试', true, 504))
+                  }, partIdleTimeoutMs)
+                  idleTimer.unref?.()
+                }
+                resetIdleTimer()
+                const chunkSize = 64 * 1024
+                const partBody = Readable.from((async function* () {
+                  for (let pos = 0; pos < length; pos += chunkSize) {
+                    attemptAbort.signal.throwIfAborted()
+                    resetIdleTimer()
+                    yield buffer.subarray(pos, Math.min(length, pos + chunkSize))
+                  }
+                  resetIdleTimer()
+                })())
+                const hasContentLength = Object.keys(signed.headers).some(k => k.toLowerCase() === 'content-length')
+                const putHeaders = hasContentLength ? signed.headers : { ...signed.headers, 'content-length': String(length) }
                 let response: Response
                 try {
                   response = await this.runtime.fetchImpl(signed.uploadUrl, {
                     method: 'PUT',
-                    headers: signed.headers,
-                    body: buffer,
+                    headers: putHeaders,
+                    body: partBody as never,
+                    duplex: 'half',
                     redirect: 'error',
                     signal: attemptAbort.signal,
-                  })
+                  } as RequestInit)
                   await response.body?.cancel().catch(() => undefined)
                 } catch (error) {
+                  partBody.destroy()
                   if (timedOut) {
-                    throw new ArkmePluginError('upload-part-timeout', '对象存储分片上传超时，请重试', true, 504)
+                    throw new ArkmePluginError('upload-part-timeout', '对象存储分片上传停滞超时，请重试', true, 504)
                   }
                   throw error
                 } finally {
-                  clearTimeout(timer)
+                  if (idleTimer !== undefined) clearTimeout(idleTimer)
                   partAbort.signal.removeEventListener('abort', onPartAbort)
                 }
                 if (response.ok) {

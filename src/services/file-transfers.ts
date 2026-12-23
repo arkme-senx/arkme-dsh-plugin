@@ -871,7 +871,7 @@ export class FileTransfers {
     const result = tasks.filter(task => (watched === undefined || watched.has(task.taskRef)
       || task.state === 'queued' || task.state === 'uploading' || task.state === 'sending' || task.nextRetryAtMillis !== undefined)
       && (!sourceRef || task.sourceRef === sourceRef || sourceKey && task.sourceKey === sourceKey))
-      .map(task => this.publicTask(watched?.has(task.taskRef) ? { ...task, content: {} } : task, sourceRef))
+      .map(task => this.publicTask(watched?.has(task.taskRef) ? { ...task, content: {} } : task, sourceRef, state))
 
     return result
   }
@@ -1557,7 +1557,7 @@ export class FileTransfers {
     await this.assertUser(userId)
     const task = allTasks(state).find(value => value.taskRef === taskRef)
     if (!task) throw fail('file-task-missing', '发送任务不存在')
-    if (task.state !== 'uncertain') return this.publicTask(task)
+    if (task.state !== 'uncertain') return this.publicTask(task, task.sourceRef, state)
     const key = `${userId}:${taskRef}`
     const running = this.reconciling.get(key)
     if (running) return running
@@ -1569,7 +1569,7 @@ export class FileTransfers {
         return await this.exclusive(async () => {
           await this.assertUser(userId, controller.signal)
           if (!state[taskListKey(task)].includes(task)) throw fail('file-task-missing', '发送任务不存在')
-          if (task.state !== 'uncertain') return this.publicTask(task)
+          if (task.state !== 'uncertain') return this.publicTask(task, task.sourceRef, state)
           if (result) {
             const nextState = task.delivery === 'progressive' ? 'queued' : 'sent'
             const nextRevision = (task.revision ?? 0) + 1
@@ -1616,7 +1616,7 @@ export class FileTransfers {
             )
           }
           // Absence from a recent page is not proof that the send was rejected.
-          return this.publicTask(task)
+          return this.publicTask(task, task.sourceRef, state)
         })
       } finally { this.controllers.delete(controller) }
     })().finally(() => { this.reconciling.delete(key); this.drainBodies() })
@@ -1682,7 +1682,7 @@ export class FileTransfers {
           || JSON.stringify(prior.attachmentOrder) !== JSON.stringify(input.attachmentOrder)
           || JSON.stringify(prior.backgroundSound) !== JSON.stringify(backgroundSound)
           || (prior.state !== 'sent' && JSON.stringify(prior.location) !== JSON.stringify(input.location))) throw fail('file-send-conflict', '发送标识已用于另一份内容')
-        return this.publicTask(prior, input.sourceRef)
+        return this.publicTask(prior, input.sourceRef, state)
       }
       if (!existingReceipt && allTasks(state).filter(task => task.state !== 'sent').length >= 100) throw fail('file-queue-full', '待发送文件过多，请先处理失败任务')
       const files: ArkmeFileSendTask['files'] = []
@@ -1733,7 +1733,7 @@ export class FileTransfers {
       }
       this.activateRecovery(userId, state)
       if (!existingReceipt) this.schedule(userId, state, task)
-      return this.publicTask(task)
+      return this.publicTask(task, task.sourceRef, state)
     })
   }
   private imageFailure(error: unknown, fileRef: string, file: ArkmeLocalFile | undefined, phase: 'validation' | 'upload'): ArkmePluginError {
@@ -1851,21 +1851,9 @@ export class FileTransfers {
       if (!task) throw fail('file-task-missing', '发送任务不存在')
       await this.assertUser(userId)
       if (task.state === 'uncertain') throw fail('file-send-uncertain', '发送结果待确认，请先核对原会话，不能自动重复发送')
-      if (task.state !== 'failed') return this.publicTask(task)
-      if (task.retryable === false) {
-        const recoverableByPolicy = task.errorCode === 'upload-metadata-invalid'
-          && task.files.length > 0
-          && task.files.every(file => {
-            const stored = state.files[file.fileRef]
-            if (!stored) return false
-            const limit = stored.mimeType.toLowerCase().startsWith('image/')
-              ? this.policy.maxImageBytes
-              : this.policy.maxFileBytes
-            return stored.size > 0 && stored.size <= limit
-          })
-        if (!recoverableByPolicy) {
-          throw fail(task.errorCode ?? 'file-send-rejected', task.error ?? '该发送已被拒绝，不能重试')
-        }
+      if (task.state !== 'failed') return this.publicTask(task, task.sourceRef, state)
+      if (task.retryable === false && !this.isPolicyRecoverableTask(state, task)) {
+        throw fail(task.errorCode ?? 'file-send-rejected', task.error ?? '该发送已被拒绝，不能重试')
       }
       return await this.queueRetry(userId, state, task)
     })
@@ -1903,7 +1891,7 @@ export class FileTransfers {
     )
     this.schedule(userId, state, task)
     this.activateRecovery(userId, state); this.armRecovery(userId, state)
-    return this.publicTask(task)
+    return this.publicTask(task, task.sourceRef, state)
   }
   private contentDigest(content: ArkmeFileSendInput['content']): string {
     return createHash('sha256').update(JSON.stringify(content)).digest('hex')
@@ -1921,8 +1909,24 @@ export class FileTransfers {
     }
     return true
   }
-  private publicTask({ orderedPipeline: _orderedPipeline, awaitingPipeline: _awaitingPipeline, completions: _completions, retryAfterMillis: _retryAfterMillis, sourceKey: _sourceKey, contentDigest: _contentDigest, inlinePhotoPreviewSupported: _inlinePhotoPreviewSupported, photoThumbnailSupported: _photoThumbnailSupported, photoThumbnails: _photoThumbnails, ...task }: StoredSendTask, sourceRef = task.sourceRef): ArkmeFileSendTask {
-    return clone({ ...task, sourceRef, ...(task.result ? { result: { ...task.result, sourceRef } } : {}) })
+  private isPolicyRecoverableTask(state: FileState, task: StoredSendTask): boolean {
+    return task.state === 'failed'
+      && task.retryable === false
+      && task.errorCode === 'upload-metadata-invalid'
+      && task.files.length > 0
+      && task.files.every(file => {
+        const stored = state.files[file.fileRef]
+        if (!stored) return false
+        const limit = stored.mimeType.toLowerCase().startsWith('image/')
+          ? this.policy.maxImageBytes
+          : this.policy.maxFileBytes
+        return stored.size > 0 && stored.size <= limit
+      })
+  }
+  private publicTask({ orderedPipeline: _orderedPipeline, awaitingPipeline: _awaitingPipeline, completions: _completions, retryAfterMillis: _retryAfterMillis, sourceKey: _sourceKey, contentDigest: _contentDigest, inlinePhotoPreviewSupported: _inlinePhotoPreviewSupported, photoThumbnailSupported: _photoThumbnailSupported, photoThumbnails: _photoThumbnails, ...task }: StoredSendTask, sourceRef = task.sourceRef, state?: FileState): ArkmeFileSendTask {
+    const recoveredRetryable = state !== undefined && this.isPolicyRecoverableTask(state, task as StoredSendTask)
+    const projected = recoveredRetryable ? { ...task, retryable: true } : task
+    return clone({ ...projected, sourceRef, ...(projected.result ? { result: { ...projected.result, sourceRef } } : {}) })
   }
 
   private resumePhotoThumbnails(userId: number, state: FileState): void {
@@ -2185,7 +2189,7 @@ export class FileTransfers {
           await this.saveTask(userId, state, task)
           if (!controller.signal.aborted) {
 
-            try { this.ports.onProgressChange?.(userId, task.taskRef, this.publicTask(task)) } catch { /* Polling recovers a missed notification. */ }
+            try { this.ports.onProgressChange?.(userId, task.taskRef, this.publicTask(task, task.sourceRef, state)) } catch { /* Polling recovers a missed notification. */ }
           }
         }
       }
