@@ -267,6 +267,8 @@ const CLOUD_FALLBACK_READ_OPERATIONS = new Set([
   'extensions.classification.tree',
   'extensions.classification.items',
   'extensions.my-list',
+  'miniapps.team.list',
+  'miniapps.recent.list',
   'extensions.mine.list',
   'extensions.share.detail',
   'extensions.share.resolve',

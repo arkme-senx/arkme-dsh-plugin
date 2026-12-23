@@ -4557,6 +4557,86 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         await (requestSignal === undefined ? reader.myList() : reader.myList(requestSignal)),
       )
     }
+    case 'miniapps.team.list': {
+      const reader = marketReader()
+      const teamRef = stringParam(params, 'teamRef').trim()
+      const directTeamId = numberParam(params, 'teamId', 0)
+      let teamId = 0
+      if (Number.isSafeInteger(directTeamId) && directTeamId > 0) {
+        if (typeof service.resolveMiniAppDeepLinkTeamHint !== 'function') {
+          throw new ArkmePluginError('miniapp-deeplink-team-unavailable', '当前桌面服务暂不支持核验团队权限', true, 503)
+        }
+        const resolvedHint = await service.resolveMiniAppDeepLinkTeamHint({ teamId: directTeamId }, requestSignal)
+        teamId = resolvedHint.teamId
+      } else if (teamRef !== '' && typeof service.resolveMiniAppTeamGrantRefs === 'function') {
+        const resolved = await service.resolveMiniAppTeamGrantRefs([teamRef], requestSignal)
+        teamId = resolved.teamIds[0] ?? 0
+      }
+      if (teamId <= 0) return { items: [], total: 0, has_more: false }
+      return await reader.listTeamMiniApps({
+        team_id: teamId,
+        include_public: params.includePublic === true,
+        limit: Math.min(50, Math.max(1, Math.trunc(numberParam(params, 'limit', 50)))),
+        ...(stringParam(params, 'cursor').trim() === '' ? {} : { cursor: stringParam(params, 'cursor').trim() }),
+      }, requestSignal)
+    }
+    case 'miniapps.recent.list': {
+      const reader = marketReader()
+      const teamId = numberParam(params, 'teamId', 0)
+      return await reader.listRecentMiniApps({
+        limit: Math.min(50, Math.max(1, Math.trunc(numberParam(params, 'limit', 20)))),
+        ...(Number.isSafeInteger(teamId) && teamId > 0 ? { team_id: teamId } : {}),
+      }, requestSignal)
+    }
+    case 'miniapps.recent.touch': {
+      const reader = marketReader()
+      const extensionId = stringParam(params, 'extensionId').trim()
+      if (extensionId === '') return { recorded: false }
+      const source = stringParam(params, 'source').trim()
+      const lastPage = stringParam(params, 'lastPage').trim()
+      const directTeamId = numberParam(params, 'lastTeamId', 0)
+      const teamJotmoId = stringParam(params, 'teamJotmoId').trim()
+      const isAbortOrAccountChange = (err: unknown): boolean => {
+        if (requestSignal?.aborted) return true
+        if (!err || typeof err !== 'object') return false
+        const e = err as { code?: unknown; name?: unknown }
+        return e.code === 'team-account-changed' || e.name === 'AbortError'
+      }
+      let lastTeamId = 0
+      if (typeof service.resolveMiniAppDeepLinkTeamHint === 'function') {
+        if (Number.isSafeInteger(directTeamId) && directTeamId > 0) {
+          try {
+            const resolvedHint = await service.resolveMiniAppDeepLinkTeamHint({ teamId: directTeamId }, requestSignal)
+            lastTeamId = resolvedHint.teamId
+          } catch (err) {
+            if (isAbortOrAccountChange(err)) return { recorded: false }
+          }
+        } else if (teamJotmoId !== '' && /^[a-zA-Z0-9._-]{1,64}$/.test(teamJotmoId)) {
+          try {
+            const resolvedHint = await service.resolveMiniAppDeepLinkTeamHint({ teamJotmoId }, requestSignal)
+            lastTeamId = resolvedHint.teamId
+          } catch (err) {
+            if (isAbortOrAccountChange(err)) return { recorded: false }
+          }
+        }
+      }
+      const teamRef = stringParam(params, 'launchTeamRef').trim()
+      if (lastTeamId === 0 && teamRef !== '' && typeof service.resolveMiniAppTeamGrantRefs === 'function') {
+        try {
+          const resolved = await service.resolveMiniAppTeamGrantRefs([teamRef], requestSignal)
+          lastTeamId = resolved.teamIds[0] ?? 0
+        } catch (err) {
+          if (isAbortOrAccountChange(err)) return { recorded: false }
+        }
+      }
+      if (requestSignal?.aborted) return { recorded: false }
+      return await reader.touchRecentMiniApp({
+        extension_id: extensionId,
+        ...(source ? { source } : {}),
+        ...(lastTeamId > 0 ? { last_team_id: lastTeamId } : {}),
+        ...(lastPage ? { last_page: lastPage } : {}),
+      }, requestSignal)
+    }
     case 'miniapps.desktop.latest': {
       const latest = miniAppDesktopRuntime?.getLatestSession()
       return latest ? sanitizeMiniAppSessionForRenderer(latest) : null

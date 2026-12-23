@@ -277,6 +277,9 @@ export interface ArkmeMiniAppPlayerModalProps {
   session: DesktopMiniAppSessionSummary
   accountKey?: string
   shareUrl?: string
+  teamLabel?: string | undefined
+  teamScene?: string | undefined
+  teamAccentColor?: string | undefined
   onClose: () => void
   presentation?: 'modal' | 'window'
   windowChrome?: MiniAppWindowResolvedChrome | undefined
@@ -723,6 +726,9 @@ export function ArkmeMiniAppPlayerModal({
   session,
   accountKey,
   shareUrl,
+  teamLabel,
+  teamScene,
+  teamAccentColor,
   onClose,
   presentation = 'modal',
   windowChrome,
@@ -2570,6 +2576,9 @@ export function ArkmeMiniAppPlayerModal({
             containerWidthPx={shellWidthPx}
             title={title}
             scopeBadgeLabel={scopeBadgeLabel}
+            teamLabel={teamLabel}
+            teamScene={teamScene}
+            teamAccentColor={teamAccentColor}
             version={activeSession.version}
             sourceKind={activeSession.sourceKind}
             geometry={geometry}
@@ -2617,6 +2626,19 @@ export function ArkmeMiniAppPlayerModal({
             <div style={styles.titleRow}>
               {backVisible && <button type="button" aria-label={tr('返回')} disabled={nativeModalBusy} style={{ ...styles.actionBtn, minWidth: 44, minHeight: 44 }} onClick={() => postReplyToIframe({ v: 1, type: 'event', source: 'host', target: 'web', event: 'nav.back', payload: { source: 'button' } }, activeSessionIdRef.current)}>‹ {tr('返回')}</button>}
               <h3 style={styles.title}>{title}</h3>
+              {teamLabel && (
+                <span
+                  data-miniapp-team-badge="true"
+                  data-miniapp-team-scene={teamScene || undefined}
+                  style={{
+                    ...styles.scopePill,
+                    border: `1px solid ${teamAccentColor ?? arkmeTheme.borderSoft}`,
+                  }}
+                >
+                  <span aria-hidden="true" style={{ display: 'inline-block', width: 6, height: 6, borderRadius: '50%', background: teamAccentColor ?? '#2563EB', marginRight: 4, verticalAlign: 'middle' }} />
+                  {teamLabel}
+                </span>
+              )}
               <span style={styles.scopePill}>{scopeBadgeLabel}</span>
             </div>
             <div style={styles.subMeta}>
