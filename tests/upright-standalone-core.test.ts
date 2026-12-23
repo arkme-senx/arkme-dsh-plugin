@@ -1492,6 +1492,8 @@ describe('Phase 3 Upright Architecture — Standalone Core HTTP + Proxy', () => 
         environment: 'test',
         dshHome: tmpDir,
         stateDirectory: join(tmpDir, 'state-desktop-pooled'),
+        sessionStore: createMemorySessionStore(),
+        pendingSessionStore: createMemorySessionStore(),
       })
       expect(core.transportMode).toBe('pooled')
       expect(infoSpy).toHaveBeenCalledWith(
@@ -1526,6 +1528,8 @@ describe('Phase 3 Upright Architecture — Standalone Core HTTP + Proxy', () => 
         environment: 'test',
         dshHome: tmpDir,
         stateDirectory: join(tmpDir, 'state-injected'),
+        sessionStore: createMemorySessionStore(),
+        pendingSessionStore: createMemorySessionStore(),
         fetchImpl: customFetch as unknown as typeof fetch,
       })
       expect(core.transportMode).toBe('injected')
@@ -1548,6 +1552,8 @@ describe('Phase 3 Upright Architecture — Standalone Core HTTP + Proxy', () => 
           environment: 'test',
           dshHome: tmpDir,
           stateDirectory: join(tmpDir, 'state-eaddrinuse'),
+          sessionStore: createMemorySessionStore(),
+          pendingSessionStore: createMemorySessionStore(),
           port: occupiedPort,
         })).rejects.toThrow()
       } finally {
@@ -1605,6 +1611,7 @@ describe('Phase 3 Upright Architecture — Standalone Core HTTP + Proxy', () => 
       dshHome: tmpDir,
       stateDirectory: join(tmpDir, 'state-live-pool'),
       sessionStore: createMemorySessionStore({ userId: 42, accessToken: 'tok-live', refreshToken: 'ref-live' }),
+      pendingSessionStore: createMemorySessionStore(),
       createPooledFetch: () => desktopPool.wrapped as never,
     })
     expect(core.transportMode).toBe('pooled')
@@ -1678,6 +1685,8 @@ describe('Phase 3 Upright Architecture — Standalone Core HTTP + Proxy', () => 
         environment: 'test',
         dshHome: tmpDir,
         stateDirectory: join(tmpDir, 'state-eaddrinuse-dispose'),
+        sessionStore: createMemorySessionStore(),
+        pendingSessionStore: createMemorySessionStore(),
         port: occupiedPort,
         createPooledFetch: () => failedPool.wrapped as never,
       })).rejects.toThrow()
