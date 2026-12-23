@@ -1,12 +1,18 @@
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { ToolCallId as CallId, createToolResultMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import CodeRuntime, { type PtcRunRequest as CodeRunRequest } from '@deepseek-ai/dsh-ptc-runtime'
 import { bindScopeParent, createScope } from '@deepseek-ai/dsh-scope'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { Session, SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { describe, expect, it, vi } from 'vitest'
+import { ARKO_IDENTITY_SECTION } from '../src/arko-identity.js'
+import { ARKO_MEMORY_SECTION } from '../src/arko-memory-context.js'
+import { MODEL_HUB_CAPABILITIES_SECTION } from '../src/model-hub-tools.js'
+import { Config as PluginConfig } from '../src/index.js'
 import { registerManagedOpenApiMcpExecutionFence } from '../src/openapi-mcp/execution-fence.js'
 import { ManagedOpenApiMcpExecutionSupersededError } from '../src/openapi-mcp/types.js'
 import { registerOpenApiMcpLifecycleTools, registerExternalAiGrantTool } from '../src/openapi-mcp/status-tool.js'
@@ -885,6 +891,272 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
       expect(JSON.parse(ptcText)).toContain('"state":"ready"')
     } finally {
       await ptc.dispose()
+    }
+  })
+
+  it('PR-B2: defaults toolSurfaceMode to compact in plugin Config & cordis.patch.yml while retaining legacy rollback', () => {
+    const defaultCfg = PluginConfig({})
+    expect(defaultCfg.toolSurfaceMode).toBe('compact')
+    expect(PluginConfig({ toolSurfaceMode: 'legacy' }).toolSurfaceMode).toBe('legacy')
+
+    const patchPath = fileURLToPath(new URL('../cordis.patch.yml', import.meta.url))
+    const patchYml = readFileSync(patchPath, 'utf8')
+    expect(patchYml).toMatch(/^\s*toolSurfaceMode:\s*compact\s*$/mu)
+  })
+
+  it('PR-B2: deduplicates redundant prefer_builtin MCP tools in default search unless source=mcp, include_redundant=true, exact names, or builtin is restricted', async () => {
+    const compact = await mountFullSurface('compact', { mcpToolCount: 10 })
+    try {
+      // Default search (source="all"): mcp__arkme__create_records is omitted because builtin arkme_record_create is visible.
+      const defaultRes = await compact.ctx.tools.execute({
+        callId: CallId('dedup-default'),
+        name: ARKME_TOOL_SEARCH_NAME,
+        arguments: { domain: 'records', query: 'create', limit: 30 },
+        signal: new AbortController().signal,
+      })
+      const defaultJson = JSON.parse(String(defaultRes.value)) as {
+        omittedRedundantMcpCount?: number
+        tools: Array<{ name: string }>
+      }
+      expect(defaultJson.omittedRedundantMcpCount).toBeGreaterThanOrEqual(1)
+      expect(defaultJson.tools.some(t => t.name === 'arkme_record_create')).toBe(true)
+      expect(defaultJson.tools.some(t => t.name === 'mcp__arkme__create_records')).toBe(false)
+
+      // Explicit include_redundant=true and source="mcp" both expose the redundant MCP tool with overlap metadata.
+      const withRedundant = await compact.ctx.tools.execute({
+        callId: CallId('dedup-include'),
+        name: ARKME_TOOL_SEARCH_NAME,
+        arguments: { domain: 'records', query: 'create', include_redundant: true, limit: 30 },
+        signal: new AbortController().signal,
+      })
+      expect((JSON.parse(String(withRedundant.value)) as { tools: Array<{ name: string }> }).tools.some(t => t.name === 'mcp__arkme__create_records')).toBe(true)
+
+      const mcpOnly = await compact.ctx.tools.execute({
+        callId: CallId('dedup-mcp-only'),
+        name: ARKME_TOOL_SEARCH_NAME,
+        arguments: { source: 'mcp', query: 'create_records', limit: 30 },
+        signal: new AbortController().signal,
+      })
+      expect((JSON.parse(String(mcpOnly.value)) as { tools: Array<{ name: string }> }).tools.some(t => t.name === 'mcp__arkme__create_records')).toBe(true)
+
+      // Batch-preferred MCP tools (prefer_mcp_batch) remain visible by default!
+      const groupSearch = await compact.ctx.tools.execute({
+        callId: CallId('dedup-batch'),
+        name: ARKME_TOOL_SEARCH_NAME,
+        arguments: { domain: 'groups', query: 'remove', limit: 30 },
+        signal: new AbortController().signal,
+      })
+      expect((JSON.parse(String(groupSearch.value)) as { tools: Array<{ name: string }> }).tools.some(t => t.name === 'mcp__arkme__remove_group_members')).toBe(true)
+
+      // If builtin arkme_record_create is restricted away in a scope, mcp__arkme__create_records is NO LONGER redundant and appears by default!
+      const noBuiltinAgent = { id: SessionId('no-builtin-record-create') } as unknown as Agent
+      const noBuiltinScope = createScope(compact.ctx, noBuiltinAgent)
+      try {
+        await noBuiltinScope.ctx.plugin({
+          name: 'test-deny-builtin-create',
+          inject: ['tools'],
+          apply(c: Context) { c.tools.restrict({ deny: ['arkme_record_create'] }) },
+        }).await()
+        const scopedSearch = await compact.ctx.tools.execute({
+          callId: CallId('dedup-scoped-no-builtin'),
+          name: ARKME_TOOL_SEARCH_NAME,
+          arguments: { domain: 'records', query: 'create', limit: 30 },
+          agent: noBuiltinAgent,
+          signal: new AbortController().signal,
+        })
+        const scopedJson = JSON.parse(String(scopedSearch.value)) as { tools: Array<{ name: string }> }
+        expect(scopedJson.tools.some(t => t.name === 'mcp__arkme__create_records')).toBe(true)
+      } finally {
+        await noBuiltinScope.dispose()
+      }
+    } finally {
+      await compact.dispose()
+    }
+  })
+
+  it('PR-B2 / PR-B1 R3-001/R3-002/R3-003: guards search+invoke visibility, preserves native empty tools:sdk under PTC deployment, and preserves outer error content on cancel', async () => {
+    const ptc = await mountFullSurface('compact', { mcpToolCount: 10, ptcMode: true })
+    try {
+      // R3-001: Agent allowing invoke + specialized tool but DENYING search keeps specialized tool directly visible!
+      const invokeNoSearchAgent = { id: SessionId('invoke-without-search') } as unknown as Agent
+      const invokeNoSearchScope = createScope(ptc.ctx, invokeNoSearchAgent)
+      try {
+        await invokeNoSearchScope.ctx.plugin({
+          name: 'test-invoke-without-search',
+          inject: ['tools'],
+          apply(c: Context) {
+            c.tools.presentAs('native')
+            c.tools.restrict({ allow: [ARKME_TOOL_INVOKE_NAME, 'arkme_group_create'] })
+          },
+        }).await()
+        const assembled = await ptc.ctx.systemPrompt.assemble({ scope: invokeNoSearchAgent })
+        const names = assembled.tools.map(t => t.name)
+        expect(names).toContain('arkme_group_create')
+        expect(names).toContain(ARKME_TOOL_INVOKE_NAME)
+      } finally {
+        await invokeNoSearchScope.dispose()
+      }
+
+      // R3-001 (PTC mode): Same allowlist under PTC keeps arkme_group_create directly inside tools:sdk!
+      const ptcInvokeNoSearchAgent = { id: SessionId('ptc-invoke-without-search') } as unknown as Agent
+      const ptcInvokeNoSearchScope = createScope(ptc.ctx, ptcInvokeNoSearchAgent)
+      try {
+        await ptcInvokeNoSearchScope.ctx.plugin({
+          name: 'test-ptc-invoke-without-search',
+          inject: ['tools'],
+          apply(c: Context) { c.tools.restrict({ allow: [ARKME_TOOL_INVOKE_NAME, 'arkme_group_create'] }) },
+        }).await()
+        const assembled = await ptc.ctx.systemPrompt.assemble({ scope: ptcInvokeNoSearchAgent })
+        const sdkSection = assembled.sections.find(s => s.name === 'tools:sdk')
+        expect(sdkSection?.text).toContain('arkme_group_create')
+      } finally {
+        await ptcInvokeNoSearchScope.dispose()
+      }
+
+      // R3-003: Under global PTC deployment, a native-presenting scope keeps tools:sdk empty (never injects PTC SDK).
+      const nativeAgent = { id: SessionId('native-under-ptc') } as unknown as Agent
+      const nativeScope = createScope(ptc.ctx, nativeAgent)
+      try {
+        await nativeScope.ctx.plugin({
+          name: 'test-present-native',
+          inject: ['tools'],
+          apply(c: Context) { c.tools.presentAs('native') },
+        }).await()
+        const nativeAssembled = await ptc.ctx.systemPrompt.assemble({ scope: nativeAgent })
+        const sdkSection = nativeAssembled.sections.find(s => s.name === 'tools:sdk')
+        expect(sdkSection === undefined || sdkSection.text.trim() === '').toBe(true)
+      } finally {
+        await nativeScope.dispose()
+      }
+
+      // R3-002: projectContent MUST return undefined when result.isError is true (e.g. outer cancellation).
+      const invokeDef = ptc.ctx.tools.get(ARKME_TOOL_INVOKE_NAME)
+      expect(invokeDef?.projectContent).toBeDefined()
+      const fakeExec = { callId: CallId('r3-002'), rootCallId: CallId('r3-002'), name: ARKME_TOOL_INVOKE_NAME, token: Symbol('t'), signal: new AbortController().signal, deferContext: () => {}, concludeTurn: () => {} } as never
+      const projectedErr = invokeDef!.projectContent!(fakeExec, {
+        isError: true,
+        content: [{ type: 'text', text: 'cancelled' }],
+        error: { message: 'cancelled' },
+      } as never)
+      expect(projectedErr).toBeUndefined()
+    } finally {
+      await ptc.dispose()
+    }
+  })
+
+  it('PR-B2 subagent pruning: prunes all Arkme sections for non-Arkme subagents, collapses generic subagents to 2 meta-tools, and preserves explicit allowlists', async () => {
+    const compact = await mountFullSurface('compact', { mcpToolCount: 20, recordFakeToolResults: false })
+    try {
+      // Register host tool + Arkme identity/memory/model-hub sections to verify real pruning.
+      compact.ctx.tools.register(defineTool({
+        name: 'host_read',
+        description: 'Read a workspace file.',
+        parameters: { path: { type: 'string', required: true } },
+        output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
+        execute: async ({ path }) => `read:${path}`,
+      }))
+      compact.ctx.systemPrompt.section({ name: ARKO_IDENTITY_SECTION, order: -100, text: () => 'Arko identity block' })
+      compact.ctx.systemPrompt.section({ name: ARKO_MEMORY_SECTION, order: -90, text: () => 'Private user memory summary' })
+      compact.ctx.systemPrompt.section({ name: MODEL_HUB_CAPABILITIES_SECTION, order: -85, text: () => 'Model hub image/video list' })
+
+      const makeSubagent = (id: string) => {
+        const session = Session.create(SessionId(id), [], {
+          version: SESSION_FORMAT_VERSION,
+          id: SessionId(id),
+          createdAt: Date.now(),
+          isSeeded: false,
+          origin: 'subagent',
+          delegationDepth: 1,
+        } as never)
+        return { ctx: compact.ctx, id: session.id, session } as unknown as Agent
+      }
+
+      // Case 1: Non-Arkme coding subagent (allow: ['host_read']) -> ZERO Arkme tools AND ZERO Arkme prompt sections!
+      const codingChild = makeSubagent('subagent-coding-only')
+      const codingScope = createScope(compact.ctx, codingChild)
+      try {
+        await codingScope.ctx.plugin({
+          name: 'test-coding-subagent',
+          inject: ['tools'],
+          apply(c: Context) { c.tools.restrict({ allow: ['host_read'] }) },
+        }).await()
+        const assembled = await compact.ctx.systemPrompt.assemble({ scope: codingChild })
+        expect(assembled.tools.map(t => t.name)).toEqual(['host_read'])
+        const sectionNames = assembled.sections.map(s => s.name)
+        expect(sectionNames).not.toContain('tool:arkme')
+        expect(sectionNames).not.toContain('tool:arkme-conversational-confirmation')
+        expect(sectionNames).not.toContain(MODEL_HUB_CAPABILITIES_SECTION)
+        expect(sectionNames).not.toContain(ARKO_IDENTITY_SECTION)
+        expect(sectionNames).not.toContain(ARKO_MEMORY_SECTION)
+      } finally {
+        await codingScope.dispose()
+      }
+
+      // Case 2: Generic unrestricted subagent -> only 2 Arkme meta-tools on wire + host_read, lean subagent prompt,
+      // and can still discover & invoke core tools like arkme_user_profile through arkme_tool_invoke!
+      const genericChild = makeSubagent('subagent-generic')
+      const genericScope = createScope(compact.ctx, genericChild)
+      try {
+        const assembled = await compact.ctx.systemPrompt.assemble({ scope: genericChild })
+        const arkmeTools = assembled.tools.map(t => t.name).filter(n => n.startsWith('arkme_') || n.startsWith('mcp__arkme__'))
+        expect(arkmeTools.sort()).toEqual([ARKME_TOOL_INVOKE_NAME, ARKME_TOOL_SEARCH_NAME])
+        const arkmeSection = assembled.sections.find(s => s.name === 'tool:arkme')
+        expect(arkmeSection?.text).toContain('delegated subagent')
+        expect(assembled.sections.some(s => s.name === 'arkme:model-hub-capabilities')).toBe(false)
+
+        const searchCore = await compact.ctx.tools.execute({
+          callId: CallId('sub-search-core'),
+          name: ARKME_TOOL_SEARCH_NAME,
+          arguments: { names: ['arkme_openapi_mcp_status'] },
+          agent: genericChild,
+          signal: new AbortController().signal,
+        })
+        const searchCoreJson = JSON.parse(String(searchCore.value)) as { tools: Array<{ name: string; callVia: string }> }
+        expect(searchCoreJson.tools[0]).toMatchObject({ name: 'arkme_openapi_mcp_status', callVia: ARKME_TOOL_INVOKE_NAME })
+
+        // Even top-level direct core tools (e.g. arkme_user_profile) are invokable via arkme_tool_invoke inside subagent!
+        const searchDirectCore = await compact.ctx.tools.execute({
+          callId: CallId('sub-search-direct'),
+          name: ARKME_TOOL_SEARCH_NAME,
+          arguments: { names: ['arkme_user_profile'] },
+          agent: genericChild,
+          signal: new AbortController().signal,
+        })
+        expect((JSON.parse(String(searchDirectCore.value)) as { tools: Array<{ callVia: string }> }).tools[0]?.callVia).toBe(ARKME_TOOL_INVOKE_NAME)
+
+        const invokeInSubagent = await compact.ctx.tools.execute({
+          callId: CallId('sub-invoke'),
+          name: ARKME_TOOL_INVOKE_NAME,
+          arguments: { tool_name: 'arkme_openapi_mcp_status', arguments: {} },
+          agent: genericChild,
+          signal: new AbortController().signal,
+        })
+        expect(invokeInSubagent.isError).toBe(false)
+        expect(String(invokeInSubagent.value)).toContain('"state":"ready"')
+      } finally {
+        await genericScope.dispose()
+      }
+
+      // Case 3: Explicit Arkme allowlist subagent -> preserves allowlisted tool & drops unrelated authoring/model-hub sections!
+      const allowlistChild = makeSubagent('subagent-allowlist')
+      const allowlistScope = createScope(compact.ctx, allowlistChild)
+      try {
+        await allowlistScope.ctx.plugin({
+          name: 'test-allowlist-subagent',
+          inject: ['tools'],
+          apply(c: Context) { c.tools.restrict({ allow: ['host_read', 'arkme_openapi_mcp_status'] }) },
+        }).await()
+        const assembled = await compact.ctx.systemPrompt.assemble({ scope: allowlistChild })
+        expect(assembled.tools.map(t => t.name).sort()).toEqual(['arkme_openapi_mcp_status', 'host_read'])
+        const sectionNames = assembled.sections.map(s => s.name)
+        expect(sectionNames).not.toContain('tool:arkme-miniapp-authoring')
+        expect(sectionNames).not.toContain('tool:arkme-extension-authoring')
+        expect(sectionNames).not.toContain('arkme:model-hub-capabilities')
+      } finally {
+        await allowlistScope.dispose()
+      }
+    } finally {
+      await compact.dispose()
     }
   })
 })

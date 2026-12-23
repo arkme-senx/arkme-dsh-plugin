@@ -28,6 +28,7 @@
         requestTimeoutMs: 30000
         maxTextLength: 20000
         toolProfile: business
+        toolSurfaceMode: compact
         relatedRecordingsEnabled: true
         baiduMapBrowserAk: "Ip6Lu6zYZjxPbZ81OS4zqiLUuiMplYvA"
         geetestCaptchaId: ec81315ab8b0f18a7bfa13602d01e307
