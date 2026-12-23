@@ -561,17 +561,47 @@ export class ArkoService {
       throw new ArkmePluginError('arko-thinking-mode-invalid', '思考模式参数无效', false, 400)
     }
     const session = await this.runtime.requireSession()
-    const data = await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>(
-      '/api/v1/agent/profile/update',
-      { thinking_mode: thinkingMode },
+    let baseRaw = await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>(
+      '/api/v1/agent/profile/query',
+      {},
       session,
       signal,
     )
-    const profile = arkoProfileFromData(
-      data.thinking_mode !== undefined ? data : { ...data, thinking_mode: thinkingMode },
-    )
-    this.cacheArkoProfileDisplayName(session.userId, profile)
-    return profile
+    for (let attempt = 0; ; attempt += 1) {
+      const validatedBase = arkoProfileFromData(baseRaw)
+      const result = await this.runtime.authenticatedIntelligentPost<Record<string, unknown>>(
+        '/api/v1/agent/profile/update',
+        {
+          expected_version: validatedBase.version,
+          display_name: validatedBase.displayName,
+          tone: stringValue(baseRaw.tone),
+          tone_note: stringValue(baseRaw.tone_note),
+          call_me: stringValue(baseRaw.call_me),
+          about_me: stringValue(baseRaw.about_me),
+          thinking_mode: thinkingMode,
+        },
+        session,
+        signal,
+      )
+      const outcome = stringValue(result.outcome).trim().toLowerCase()
+      const nestedProfile = optionalRecord(result.profile)
+      if (outcome === 'version_conflict') {
+        if (nestedProfile && attempt === 0) {
+          baseRaw = nestedProfile
+          continue
+        }
+        throw new ArkmePluginError('arko-thinking-mode-version-conflict', '偏好设置已在其他设备更新，请重试', true, 409)
+      }
+      if (outcome !== '' && outcome !== 'updated') {
+        throw new ArkmePluginError('arko-thinking-mode-update-failed', '思考模式保存失败，请重试', false, 400)
+      }
+      const targetRaw = nestedProfile ?? result
+      const profile = arkoProfileFromData(
+        targetRaw.thinking_mode !== undefined ? targetRaw : { ...targetRaw, thinking_mode: thinkingMode },
+      )
+      this.cacheArkoProfileDisplayName(session.userId, profile)
+      return profile
+    }
   }
 
   /** The profile with the identity and preferences text the cloud renders for this computer. */

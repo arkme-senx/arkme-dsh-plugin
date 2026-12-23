@@ -3081,4 +3081,17 @@ USB 供电正常|USB power connected
 电池电量|Battery
 暂无在仓吊坠|No docked pendants
 放入充电盒后点击刷新|Dock a pendant and refresh
+执行|Run
+思考|Think
+自动|Auto
+云电脑|Cloud PC
+快速|Fast
+深度思考|Deep
+执行模式|Execution mode
+思考快慢|Thinking speed
+选择执行模式|Choose execution mode
+选择思考速度|Choose thinking speed
+完整对话 ↗|Full chat ↗
+关闭对话弹窗|Close conversation dialog
+关闭对话动态提示|Dismiss conversation status
 `.trim().split('\n').map(line => { const index = line.indexOf('|'); return [line.slice(0, index), line.slice(index + 1)] }))
