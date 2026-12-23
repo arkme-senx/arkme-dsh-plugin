@@ -8,14 +8,19 @@ import { hasTeamDirectEntry, type TeamChannel, type TeamConversation, type TeamP
 import { teamDirectoryPreferences, teamEntryHidden, teamEntryPinned, type TeamDirectoryPreferences } from './team-directory-preferences.js'
 import { openedTeamConversations, mergeOpenedTeamConversation } from './team-opened-conversations.js'
 import { TeamPreviewRetryScheduler } from './team-preview-retry.js'
-import { clearTeamWorkspaceCache, hasCachedTeamWorkspaceGroup, markTeamWorkspaceCacheDirty, patchTeamWorkspaceGroupRead, prewarmTeamWorkspacePages, readCachedTeamWorkspaceFolders, writeCachedTeamWorkspaceFolders } from './team-workspace-cache.js'
+import { clearTeamWorkspaceCache, hasCachedTeamWorkspaceGroup, markTeamWorkspaceCacheDirty, prewarmTeamWorkspacePages, readCachedTeamWorkspaceFolders, syncPersistedTeamWorkspaceGroupRead, writeCachedTeamWorkspaceFolders } from './team-workspace-cache.js'
 import {
-  applyTeamGroupReadToFolders,
+  clearTeamGroupReadState,
+  getTeamGroupReadRevision,
   isTeamWorkspaceAccessRevokedCode,
   isTeamWorkspaceUnsupportedCode,
+  projectTeamWorkspaceFolders,
+  reconcileTeamGroupFoldersAuthoritative,
+  recordTeamGroupReadConfirmed,
+  recordTeamGroupReadOptimistic,
   redactWorkspaceFoldersOnTransientFailure,
+  subscribeTeamGroupReadState,
   workspaceFoldersContainGroup,
-  type TeamGroupReadUpdate,
 } from './team-group-read-sync.js'
 import { arkmeSourceIdentityKey } from './source-identity.js'
 import type { ArkmeSourceItem } from '../types.js'
@@ -24,65 +29,56 @@ type Snapshot = { workspaceSupported?:boolean; workspaceFolders:TeamWorkspaceFol
 const empty: Snapshot = Object.freeze({ workspaceFolders:[], items: [], hasMore: false, loading: false, hasLoaded: false })
 const listeners = new Set<() => void>()
 let account = '', snapshot = empty, request: ((more?: boolean, readStateOnly?: boolean) => Promise<void>) | undefined
-let refreshFoldersRequest: ((background?: boolean) => Promise<void>) | undefined
+let refreshFoldersRequest: ((background?: boolean, allowPrewarm?: boolean) => Promise<void>) | undefined
+let onCrossDeviceReadHook: ((canonicalKey: string) => void) | undefined
 let discard: ((conversation: TeamConversation) => void) | undefined
-const lastAckedTeamGroupReads = new Map<string, { sequence: number; unreadCount: number; latestSequence: number }>()
-let folderMutationRevision = 0
 export const subscribeTeamDirectory = (listener: () => void): (() => void) => { listeners.add(listener); return () => { listeners.delete(listener) } }
 export const readTeamDirectory = (key: string): Snapshot => key === account ? projectedSnapshot : empty
 export const refreshTeamDirectory = (key: string, more = false, readStateOnly = false): Promise<void> => key === account ? request?.(more, readStateOnly) ?? Promise.resolve() : Promise.resolve()
-export const refreshTeamFolders = (key: string, background = true): Promise<void> => key === account ? refreshFoldersRequest?.(background) ?? Promise.resolve() : Promise.resolve()
+export const refreshTeamFolders = (key: string, background = true): Promise<void> => key === account ? refreshFoldersRequest?.(background, false) ?? Promise.resolve() : Promise.resolve()
 export function hasTeamWorkspaceGroup(accountKey: string, canonicalSourceKey: string | undefined): boolean {
   if (!accountKey || !canonicalSourceKey?.trim()) return false
   if (accountKey === account && workspaceFoldersContainGroup(snapshot.workspaceFolders, canonicalSourceKey)) return true
   return hasCachedTeamWorkspaceGroup(accountKey, canonicalSourceKey)
 }
 
+export function hasTeamWorkspaceGroupUnread(accountKey: string, canonicalSourceKey: string | undefined): boolean {
+  const key = canonicalSourceKey?.trim()
+  if (!accountKey || !key || accountKey !== account) return false
+  return projectedSnapshot.workspaceFolders.some(folder =>
+    folder.groups.some(group => group.sourceKey === key && group.unread > 0),
+  )
+}
+
 /**
- * Optimistically clear covered unread badges for a team group across both workspaceFolders
- * (main list folder badge + global Dock badge) and L1 workspace cache (second-column row badge).
+ * Optimistically project a covered or scope-exact partial read for a team group across
+ * workspaceFolders, second-column workspace rows, and the active delegated conversation window.
+ * Rollback removes only this group's optimistic token (never affecting other groups or revoked rows).
  */
 export function markTeamGroupReadOptimistic(
   accountKey: string,
   canonicalSourceKey: string | undefined,
   readSequence: number,
-  latestSequence?: number,
+  options?: number | {
+    latestSequence?: number | undefined
+    scopeKey?: string | undefined
+    partialUnreadCount?: number | undefined
+  },
 ): () => void {
   const key = canonicalSourceKey?.trim()
   if (!accountKey || !key) return () => {}
-  const update: TeamGroupReadUpdate = {
+  const opts = typeof options === 'number' ? { latestSequence: options } : (options ?? {})
+  return recordTeamGroupReadOptimistic(accountKey, key, {
     readSequence,
-    unreadCount: 0,
-    ...(latestSequence === undefined ? {} : { latestSequence }),
-    optimistic: true,
-  }
-  const rollbackCache = patchTeamWorkspaceGroupRead(accountKey, key, update)
-  let rollbackFolders: (() => void) | undefined
-  if (accountKey === account) {
-    const owner = request
-    const previousFolders = snapshot.workspaceFolders
-    const nextFolders = applyTeamGroupReadToFolders(previousFolders, key, update)
-    if (nextFolders !== previousFolders) {
-      const expectedMutation = ++folderMutationRevision
-      snapshot = { ...snapshot, workspaceFolders: nextFolders }
-      emit()
-      rollbackFolders = () => {
-        if (request !== owner || folderMutationRevision !== expectedMutation) return
-        folderMutationRevision += 1
-        snapshot = { ...snapshot, workspaceFolders: previousFolders }
-        emit()
-      }
-    }
-  }
-  return () => {
-    rollbackFolders?.()
-    rollbackCache()
-  }
+    scopeKey: opts.scopeKey,
+    partialUnreadCount: opts.partialUnreadCount,
+  })
 }
 
 /**
- * Apply a server-confirmed group read ACK to workspaceFolders + L1/L2 workspace cache,
- * and trigger lightweight folder/workspace revalidation when the group belongs to any team workspace.
+ * Record a server-confirmed group read ACK in the SSOT read store (respecting strict monotonicity
+ * and audience-scope isolation), persist confirmed folder counts only (never optimistic state),
+ * and trigger coalesced folder / single-group revalidation when applicable.
  */
 export function applyTeamGroupReadAck(
   accountKey: string,
@@ -93,45 +89,54 @@ export function applyTeamGroupReadAck(
     latestSequence?: number | undefined
     mention?: import('../types.js').ArkmeSourceReadResult['mention'] | undefined
   },
-  options?: { forceRefreshFolders?: boolean | undefined },
+  options?: {
+    forceRefreshFolders?: boolean | undefined
+    scopeKey?: string | undefined
+  },
 ): void {
   const key = canonicalSourceKey?.trim()
   if (!accountKey || !key) return
-  const dedupeKey = `${accountKey}\u0000${key}`
-  const latestSeq = ack.latestSequence ?? ack.effectiveReadSequence
-  const previousAck = lastAckedTeamGroupReads.get(dedupeKey)
-  const duplicateAck = previousAck !== undefined
-    && previousAck.sequence >= ack.effectiveReadSequence
-    && previousAck.latestSequence >= latestSeq
-    && previousAck.unreadCount === ack.unreadCount
-  const update: TeamGroupReadUpdate = {
+  const result = recordTeamGroupReadConfirmed(accountKey, key, {
     readSequence: ack.effectiveReadSequence,
     unreadCount: ack.unreadCount,
-    ...(ack.latestSequence === undefined ? {} : { latestSequence: ack.latestSequence }),
-    ...(ack.mention === undefined ? {} : { mention: ack.mention }),
-  }
+    latestSequence: ack.latestSequence,
+    mention: ack.mention,
+    scopeKey: options?.scopeKey,
+  })
+  if (!result.changed) return
   const knownInWorkspace = hasTeamWorkspaceGroup(accountKey, key)
-  if (accountKey === account) {
-    const nextFolders = applyTeamGroupReadToFolders(snapshot.workspaceFolders, key, update)
-    if (nextFolders !== snapshot.workspaceFolders) {
-      folderMutationRevision += 1
-      snapshot = { ...snapshot, workspaceFolders: nextFolders }
-      writeCachedTeamWorkspaceFolders(accountKey, nextFolders)
-      emit()
-    }
+  if (accountKey === account && snapshot.workspaceFolders.length > 0) {
+    // Persist ONLY confirmed state (`includeOptimistic: false`) so concurrent unconfirmed reads on other groups never hit disk.
+    writeCachedTeamWorkspaceFolders(accountKey, projectTeamWorkspaceFolders(accountKey, snapshot.workspaceFolders, { includeOptimistic: false }))
   }
-  patchTeamWorkspaceGroupRead(accountKey, key, update)
-  if (!duplicateAck && (knownInWorkspace || options?.forceRefreshFolders === true)) {
-    lastAckedTeamGroupReads.set(dedupeKey, {
-      sequence: ack.effectiveReadSequence,
-      unreadCount: ack.unreadCount,
-      latestSequence: latestSeq,
-    })
-    if (lastAckedTeamGroupReads.size > 256) {
-      const oldest = lastAckedTeamGroupReads.keys().next().value
-      if (oldest !== undefined) lastAckedTeamGroupReads.delete(oldest)
-    }
+  syncPersistedTeamWorkspaceGroupRead(accountKey, key)
+  if (knownInWorkspace || options?.forceRefreshFolders === true) {
     invalidateTeamWorkspace(accountKey, key, 'read')
+  }
+}
+
+/**
+ * Record a cross-device `team.group.read.changed` cursor advance (P1).
+ * Works even during cold start before initial `folders` hydration finishes: records the monotonic
+ * cursor immediately in the SSOT overlay and arms a cold-start revalidation fence so an older
+ * in-flight initial folders response cannot keep stale unread badges.
+ */
+export function recordCrossDeviceTeamGroupRead(
+  accountKey: string,
+  canonicalSourceKey: string | undefined,
+  sequence?: number,
+): void {
+  const key = canonicalSourceKey?.trim()
+  if (!accountKey || !key) return
+  if (sequence !== undefined && Number.isSafeInteger(sequence) && sequence > 0) {
+    recordTeamGroupReadConfirmed(accountKey, key, { readSequence: sequence })
+  }
+  if (hasTeamWorkspaceGroup(accountKey, key)) {
+    invalidateTeamWorkspace(accountKey, key, 'read')
+    return
+  }
+  if (accountKey === account) {
+    onCrossDeviceReadHook?.(key)
   }
 }
 const pendingReads = new Map<string, number>()
@@ -139,7 +144,12 @@ const pendingReads = new Map<string, number>()
 const readStateFrontiers = new Map<string, number>()
 let projectedSnapshot = empty
 const emit = () => {
-  projectedSnapshot = snapshot
+  const projectedFolders = account
+    ? projectTeamWorkspaceFolders(account, snapshot.workspaceFolders, { includeOptimistic: true })
+    : snapshot.workspaceFolders
+  let nextSnapshot: Snapshot = projectedFolders !== snapshot.workspaceFolders
+    ? { ...snapshot, workspaceFolders: projectedFolders }
+    : snapshot
   if (pendingReads.size > 0 || readStateFrontiers.size > 0) {
     const rows = new Map(snapshot.items.map(row => [row.key, row.lastSeq]))
     for (const key of pendingReads.keys()) if (!rows.has(key)) pendingReads.delete(key)
@@ -158,8 +168,11 @@ const emit = () => {
       }
       return row.unread ? { ...row, unread: 0, attentionUnread: 0 } : row
     })
-    projectedSnapshot = items.some((item, index) => item !== snapshot.items[index]) ? { ...snapshot, items } : snapshot
+    if (items.some((item, index) => item !== snapshot.items[index])) {
+      nextSnapshot = { ...nextSnapshot, items }
+    }
   }
+  projectedSnapshot = nextSnapshot
   for (const listener of listeners) listener()
 }
 
@@ -199,6 +212,9 @@ export function startTeamDirectory(key: string): () => void {
   let pendingMore = false
   let folderRequest: AbortController | undefined
   let foldersReady: Promise<void> | undefined
+  let foldersAuthoritativeLoaded = false
+  let pendingFoldersRefresh: { background: boolean; allowPrewarm: boolean } | undefined
+  const pendingColdStartReadKeys = new Set<string>()
   let prewarmTimer: ReturnType<typeof setTimeout> | undefined
   const scheduleWorkspacePrewarm = (folders: readonly TeamWorkspaceFolder[]) => {
     if (prewarmTimer !== undefined) { clearTimeout(prewarmTimer); prewarmTimer = undefined }
@@ -212,43 +228,78 @@ export function startTeamDirectory(key: string): () => void {
     }, 800)
   }
   const previewRetry = new TeamPreviewRetryScheduler()
-  pendingReads.clear(); readStateFrontiers.clear(); lastAckedTeamGroupReads.clear()
+  if (account && account !== key) clearTeamGroupReadState(account)
+  pendingReads.clear(); readStateFrontiers.clear()
   const cachedFolders = readCachedTeamWorkspaceFolders(key) ?? []
   account = key; openedTeamConversations.activate(key); snapshot = { ...empty, workspaceFolders: cachedFolders, items: itemsNow() }; emit()
+  const stopReadOverlay = subscribeTeamGroupReadState(() => {
+    if (controller.signal.aborted || account !== key) return
+    emit()
+  })
   const stopOpened = openedTeamConversations.subscribe(changed => {
     if (changed !== key || controller.signal.aborted || account !== key) return
     ++revision
     snapshot = { ...snapshot, items: itemsNow() }; emit()
   })
-  const fetchFolders = (token: number, background: boolean): Promise<void> => {
+  const fetchFolders = (
+    token: number,
+    background: boolean,
+    options?: { allowPrewarm?: boolean | undefined; coalesce?: boolean | undefined },
+  ): Promise<void> => {
+    if (controller.signal.aborted || account !== key) return Promise.resolve()
+    const allowPrewarm = options?.allowPrewarm ?? true
+    const coalesce = options?.coalesce === true
+    // Bursty read ACKs coalesce onto the in-flight request (1 trailing run) instead of aborting & storming backend;
+    // explicit full directory refreshes supersede any older stalled folder request cleanly.
+    if (folderRequest && coalesce) {
+      pendingFoldersRefresh = {
+        background: background && (pendingFoldersRefresh?.background ?? true),
+        allowPrewarm: allowPrewarm || (pendingFoldersRefresh?.allowPrewarm ?? false),
+      }
+      return foldersReady ?? Promise.resolve()
+    }
+    folderRequest?.abort()
     const priority = background ? { background: true } : {}
     const transport = background ? { priority: 'background' as const } : undefined
-    // Folder IO stays optional, but a newer head owns its result and error.
-    folderRequest?.abort()
     const folders = new AbortController()
     folderRequest = folders
+    const startReadRevision = getTeamGroupReadRevision(key)
     const promise = (async () => {
       try {
         const value = await callArkme<TeamWorkspaceFolder[]>('team.app.workspace.request', { expectedAccountKey: key, ...priority, request: { operation: 'folders' } }, folders.signal, transport)
         if (!Array.isArray(value)) throw new Error('团队群文件夹暂时无法刷新')
         if (!folders.signal.aborted && account === key && token === revision) {
-          folderMutationRevision += 1
+          foldersAuthoritativeLoaded = true
+          reconcileTeamGroupFoldersAuthoritative(key, value, startReadRevision)
           const { foldersError: _, ...current } = snapshot
           snapshot = { ...current, workspaceSupported: true, workspaceFolders: value }
-          writeCachedTeamWorkspaceFolders(key, value)
+          // Persist ONLY confirmed state (`includeOptimistic: false`), never unconfirmed optimistic zeroes.
+          writeCachedTeamWorkspaceFolders(key, projectTeamWorkspaceFolders(key, value, { includeOptimistic: false }))
           teamDirectoryPreferences.setWorkspaceAvailable(key, true)
-          scheduleWorkspacePrewarm(value)
+          if (allowPrewarm) scheduleWorkspacePrewarm(value)
+          // Cold-start fence: if a cross-device read arrived while initial folders were in flight
+          // and this response contains that group, schedule one authoritative trailing refresh.
+          if (pendingColdStartReadKeys.size > 0) {
+            const armed = [...pendingColdStartReadKeys]
+            pendingColdStartReadKeys.clear()
+            const needsFollowUp = armed.some(groupKey => workspaceFoldersContainGroup(value, groupKey))
+            if (needsFollowUp && !pendingFoldersRefresh) {
+              pendingFoldersRefresh = { background: true, allowPrewarm: false }
+            }
+          }
         }
       } catch (e) {
         if (!folders.signal.aborted && account === key && token === revision) {
           const code = (e as { body?: { code?: string } })?.body?.code
-          folderMutationRevision += 1
           if (isTeamWorkspaceUnsupportedCode(code)) {
+            foldersAuthoritativeLoaded = true
+            pendingColdStartReadKeys.clear()
             const { foldersError: _, ...current } = snapshot
             snapshot = { ...current, workspaceSupported: false, workspaceFolders: [] }
             writeCachedTeamWorkspaceFolders(key, [])
             teamDirectoryPreferences.setWorkspaceAvailable(key, false)
           } else if (isTeamWorkspaceAccessRevokedCode(code)) {
+            pendingColdStartReadKeys.clear()
             snapshot = { ...snapshot, workspaceFolders: [], foldersError: e instanceof Error ? e.message : '团队群文件夹暂时无法刷新' }
             writeCachedTeamWorkspaceFolders(key, [])
           } else {
@@ -259,8 +310,13 @@ export function startTeamDirectory(key: string): () => void {
         }
       } finally {
         if (folderRequest === folders) folderRequest = undefined
-        if (!folders.signal.aborted && account === key && token === revision && snapshot.hasLoaded) {
-          emit()
+        if (!folders.signal.aborted && account === key && token === revision) {
+          if (snapshot.hasLoaded || snapshot.workspaceFolders.length > 0) emit()
+          if (pendingFoldersRefresh && snapshot.workspaceSupported !== false) {
+            const nextRun = pendingFoldersRefresh
+            pendingFoldersRefresh = undefined
+            void fetchFolders(revision, nextRun.background, { allowPrewarm: nextRun.allowPrewarm, coalesce: true })
+          }
         }
       }
     })()
@@ -285,7 +341,7 @@ export function startTeamDirectory(key: string): () => void {
     const transport = background ? { priority: 'background' as const } : undefined
     if (!readStateOnly) { snapshot = { ...snapshot, loading: true }; emit() }
     let failure: string | undefined, accessLost = false
-    if (!more && !readStateOnly) void fetchFolders(token, background)
+    if (!more && !readStateOnly) void fetchFolders(token, background, { allowPrewarm: true, coalesce: false })
     const preferenceToken = readStateOnly ? preferenceRefresh : ++preferenceRefresh
     const preferencesCurrent = () => !controller.signal.aborted && account === key && token === revision && preferenceToken === preferenceRefresh
     await Promise.all((['team', 'external'] as const).map(async side => {
@@ -409,9 +465,16 @@ export function startTeamDirectory(key: string): () => void {
     }
   }
   request = refresh
-  refreshFoldersRequest = (background = true) => {
+  refreshFoldersRequest = (background = true, allowPrewarm = false) => {
     if (controller.signal.aborted || account !== key || snapshot.workspaceSupported === false) return Promise.resolve()
-    return fetchFolders(revision, background)
+    return fetchFolders(revision, background, { allowPrewarm, coalesce: true })
+  }
+  onCrossDeviceReadHook = (canonicalKey: string) => {
+    if (controller.signal.aborted || account !== key || snapshot.workspaceSupported === false) return
+    if (!foldersAuthoritativeLoaded) {
+      pendingColdStartReadKeys.add(canonicalKey)
+      if (!folderRequest) void fetchFolders(revision, true, { allowPrewarm: false, coalesce: true })
+    }
   }
   discard = conversation => {
     ++revision
@@ -438,8 +501,8 @@ export function startTeamDirectory(key: string): () => void {
   const stopWorkspace=subscribeTeamWorkspaceChanges((changed,canonicalGroupKey,changeKind)=>{
     if(changed!==key)return
     if(changeKind==='read'){
-      markTeamWorkspaceCacheDirty(key,canonicalGroupKey)
-      void refreshFoldersRequest?.(true)
+      markTeamWorkspaceCacheDirty(key,canonicalGroupKey,{readOnly:true})
+      void refreshFoldersRequest?.(true,false)
       return
     }
     ++revision;markTeamWorkspaceCacheDirty(key,canonicalGroupKey);void refresh(false, false, true)
@@ -451,8 +514,8 @@ export function startTeamDirectory(key: string): () => void {
   void refresh(false, false, true)
   return () => {
     if (prewarmTimer !== undefined) { clearTimeout(prewarmTimer); prewarmTimer = undefined }
-    controller.abort(); folderRequest?.abort(); previewRetry.reset(); stop(); stopOpened(); stopWorkspace(); clearInterval(timer); window.removeEventListener('focus', focus); window.removeEventListener('online', focus)
-    if (request === refresh) { pendingReads.clear(); readStateFrontiers.clear(); lastAckedTeamGroupReads.clear(); account = ''; request = undefined; refreshFoldersRequest = undefined; discard = undefined; snapshot = empty; openedTeamConversations.reset(key); clearTeamWorkspaceCache(key, { clearPersisted: false }); emit() }
+    controller.abort(); folderRequest?.abort(); previewRetry.reset(); stop(); stopOpened(); stopWorkspace(); stopReadOverlay(); clearInterval(timer); window.removeEventListener('focus', focus); window.removeEventListener('online', focus)
+    if (request === refresh) { pendingReads.clear(); readStateFrontiers.clear(); clearTeamGroupReadState(key); account = ''; request = undefined; refreshFoldersRequest = undefined; onCrossDeviceReadHook = undefined; discard = undefined; snapshot = empty; openedTeamConversations.reset(key); clearTeamWorkspaceCache(key, { clearPersisted: false }); emit() }
   }
 }
 

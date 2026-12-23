@@ -22,5 +22,10 @@ export function revokeTeamConversationRead(account: string, conversationKey: str
   invalidateTeamMessages(account, false, { kind: 'team.access.revoked', conversationKeys: [conversationKey] })
 }
 export function subscribeTeamMessageChanges(listener: (account: string, receiptOnly?: boolean, change?:TeamMessageChangeHint) => void): () => void { changeListeners.add(listener); return () => { changeListeners.delete(listener) } }
-export function invalidateTeamWorkspace(account:string,canonicalGroupKey?:string,changeKind?:TeamWorkspaceChangeKind):void {for(const listener of workspaceListeners)listener(account,canonicalGroupKey,changeKind)}
+export function invalidateTeamWorkspace(account:string,canonicalGroupKey?:string,changeKind?:TeamWorkspaceChangeKind):void {
+  for(const listener of workspaceListeners) {
+    if (changeKind === undefined) listener(account, canonicalGroupKey)
+    else listener(account, canonicalGroupKey, changeKind)
+  }
+}
 export function subscribeTeamWorkspaceChanges(listener:(account:string,canonicalGroupKey?:string,changeKind?:TeamWorkspaceChangeKind)=>void):()=>void {workspaceListeners.add(listener);return()=>{workspaceListeners.delete(listener)}}

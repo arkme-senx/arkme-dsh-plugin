@@ -1273,14 +1273,17 @@ export class ArkmeChatDirectoryStore {
   ): boolean {
     if (source.accessKind === 'team_delegation') {
       // Never inject a delegated team-group row into the personal directory; only mirror optimistic
-      // read onto an already-present personal dual-membership row matched by canonicalChatSourceKey.
+      // read onto an already-present personal dual-membership row when the read cursor covers the
+      // personal row's full known frontier (partial delegated newlyRead counts belong to the team scope).
       const canonicalKey = normalizedSourceKey(source.canonicalChatSourceKey)
       if (canonicalKey === undefined) return false
       const existingPersonal = this.snapshot.sources.find(item =>
         item.accessKind !== 'team_delegation' && arkmeSourceIdentityKey(item) === canonicalKey,
       )
       if (existingPersonal === undefined) return false
-      return this.markReadOptimistic(existingPersonal, existingPersonal.sourceKey ?? canonicalKey, effectiveReadSequence, [], newlyRead)
+      const personalFrontier = normalizedSequence(existingPersonal.latestSequence)
+      if (personalFrontier <= 0 || effectiveReadSequence < personalFrontier) return false
+      return this.markReadOptimistic(existingPersonal, existingPersonal.sourceKey ?? canonicalKey, effectiveReadSequence, [])
     }
     const target = this.normalizedReadTarget(source.sourceRef, sourceKey ?? source.sourceKey, effectiveReadSequence)
     if (target === undefined) return false
@@ -1325,13 +1328,28 @@ export class ArkmeChatDirectoryStore {
     return watermark !== undefined && watermark.effectiveReadSequence >= target.effectiveReadSequence
   }
 
-  rejectOptimisticRead(sourceRef: string, sourceKey: string | undefined, effectiveReadSequence: number): boolean {
-    const target = this.normalizedReadTarget(sourceRef, sourceKey, effectiveReadSequence)
-    if (target === undefined) return false
+  rejectOptimisticRead(
+    sourceRef: string,
+    sourceKey: string | undefined,
+    effectiveReadSequence: number,
+    options?: { delegated?: boolean | undefined },
+  ): boolean {
     const indexes = { sourceKeysByRef: this.sourceKeysByRef }
-    const identity = identityForSource(indexes, target.sourceRef, target.sourceKey)
+    let identity: string
+    let normalizedSequenceValue: number
+    if (options?.delegated === true) {
+      const canonicalKey = normalizedSourceKey(sourceKey)
+      normalizedSequenceValue = normalizedSequence(effectiveReadSequence)
+      if (canonicalKey === undefined || normalizedSequenceValue <= 0) return false
+      identity = canonicalKey
+    } else {
+      const target = this.normalizedReadTarget(sourceRef, sourceKey, effectiveReadSequence)
+      if (target === undefined) return false
+      identity = identityForSource(indexes, target.sourceRef, target.sourceKey)
+      normalizedSequenceValue = target.effectiveReadSequence
+    }
     const optimistic = this.optimisticReadWatermarks.get(identity)
-    if (optimistic === undefined || optimistic.effectiveReadSequence > target.effectiveReadSequence) return false
+    if (optimistic === undefined || optimistic.effectiveReadSequence > normalizedSequenceValue) return false
     this.optimisticReadWatermarks.delete(identity)
     const backup = this.optimisticUnreadBackups.get(identity)
     this.optimisticUnreadBackups.delete(identity)
@@ -1363,7 +1381,46 @@ export class ArkmeChatDirectoryStore {
     options?: { delegated?: boolean | undefined },
   ): void {
     const delegated = options?.delegated === true
-    if (delegated && normalizedSourceKey(sourceKey) === undefined) return
+    if (delegated) {
+      const canonicalKey = normalizedSourceKey(sourceKey)
+      if (canonicalKey === undefined) return
+      const coversFullFrontier = normalizedCount(unreadCount) === 0
+        && (latestSequence === undefined || normalizedSequence(effectiveReadSequence) >= normalizedSequence(latestSequence))
+      if (!coversFullFrontier) {
+        // Delegated partial-read ACK carries the team scope's unreadCount/mention, which can differ from
+        // personal visibility/mention scope. Advance only the shared readSequence on an existing personal row
+        // (and zero it only if its own known frontier is covered); never write delegated partial counts here.
+        const readSeq = normalizedSequence(effectiveReadSequence)
+        if (readSeq <= 0) return
+        const indexes = { sourceKeysByRef: this.sourceKeysByRef }
+        let changed = false
+        const sources = this.snapshot.sources.map(item => {
+          if (item.accessKind === 'team_delegation') return item
+          if (identityForSource(indexes, item.sourceRef, item.sourceKey) !== canonicalKey) return item
+          const currentRead = normalizedSequence(item.readSequence)
+          const itemLatest = normalizedSequence(item.latestSequence)
+          if (readSeq <= currentRead) return item
+          changed = true
+          if (itemLatest > 0 && readSeq >= itemLatest) {
+            return projectSourceAttention({
+              ...item,
+              readSequence: readSeq,
+              unreadCount: 0,
+              hasUnreadMention: false,
+              unreadMentionKind: undefined,
+            }, 0)
+          }
+          return { ...item, readSequence: readSeq }
+        })
+        const optimistic = this.optimisticReadWatermarks.get(canonicalKey)
+        if (optimistic !== undefined && readSeq >= optimistic.effectiveReadSequence) {
+          this.optimisticReadWatermarks.delete(canonicalKey)
+          this.optimisticUnreadBackups.delete(canonicalKey)
+        }
+        if (changed) this.commit(sources)
+        return
+      }
+    }
     const mutation = {
       type: 'read-ack' as const,
       ...(mention ? { mention } : {}),

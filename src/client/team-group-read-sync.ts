@@ -1,4 +1,5 @@
 import type { TeamWorkspaceEntry, TeamWorkspaceFolder } from '../team-group-contract.js'
+import { withoutTeamConversationMaterial } from '../team-message-projection.js'
 import type { ArkmeSourceItem, ArkmeSourceReadResult } from '../types.js'
 
 export type TeamWorkspaceChangeKind = 'membership' | 'timeline' | 'read' | 'source'
@@ -9,9 +10,13 @@ export interface TeamGroupReadUpdate {
   latestSequence?: number | undefined
   mention?: ArkmeSourceReadResult['mention'] | undefined
   optimistic?: boolean | undefined
+  /** Exact audience scope (`team:<jotmoId>`, `source:<scopeKey>`, or `personal`) that produced `unreadCount` / `mention`. */
+  scopeKey?: string | undefined
 }
 
 const TEAM_WORKSPACE_ACCESS_REVOKED_PATTERN = /team-(not_accessible|account-changed)|login-|team_group_(forbidden|membership_stale)/
+const MAX_READ_STORE_ACCOUNTS = 8
+const MAX_READ_STORE_GROUPS_PER_ACCOUNT = 512
 
 export function isTeamWorkspaceUnsupportedCode(code: unknown): boolean {
   return code === 'team-workspace-unsupported'
@@ -27,6 +32,28 @@ export function teamGroupCanonicalKey(source: Pick<ArkmeSourceItem, 'canonicalCh
   const key = source.sourceKey?.trim()
   if (key) return key
   return source.sourceRef
+}
+
+/**
+ * Canonical audience-scope identifier for a team group view.
+ * `team:<jotmoId>` aligns folders, workspace entries, and opened sidebar conversations on the same scope.
+ */
+export function teamGroupScopeKey(teamJotmoId?: string, delegatedSourceKey?: string): string | undefined {
+  const jotmo = teamJotmoId?.trim()
+  if (jotmo) return `team:${jotmo}`
+  const scoped = delegatedSourceKey?.trim()
+  if (scoped) return `source:${scoped}`
+  return undefined
+}
+
+export function teamGroupScopeKeyForSource(
+  source: Pick<ArkmeSourceItem, 'accessKind' | 'teamWorkspace' | 'sourceKey'>,
+  fallbackTeamJotmoId?: string,
+): string | undefined {
+  if (source.accessKind !== 'team_delegation') {
+    return fallbackTeamJotmoId?.trim() ? `team:${fallbackTeamJotmoId.trim()}` : 'personal'
+  }
+  return teamGroupScopeKey(source.teamWorkspace?.jotmoId ?? fallbackTeamJotmoId, source.sourceKey)
 }
 
 /**
@@ -48,6 +75,50 @@ export function redactWorkspaceFoldersOnTransientFailure(
   return changed ? next : [...folders]
 }
 
+/**
+ * Strip unverified plaintext previews from workspace entries (e.g. sparse pinned rows)
+ * when `resolve-entries` returns incomplete or fails transiently, keeping structural row
+ * identity intact to avoid list jitter without exposing recalled/privacy-changed bodies.
+ */
+export function redactWorkspaceEntriesOnTransientFailure(
+  entries: readonly TeamWorkspaceEntry[],
+): TeamWorkspaceEntry[] {
+  if (entries.length === 0) return []
+  let changed = false
+  const next = entries.map(entry => {
+    if (entry.kind === 'group') {
+      const hasPreview = Boolean(entry.source.latestPreview)
+      const hasState = entry.source.latestPreviewState !== undefined
+      if (!hasPreview && !hasState) return entry
+      changed = true
+      const nextSource: ArkmeSourceItem = { ...entry.source }
+      delete nextSource.latestPreview
+      delete nextSource.latestPreviewState
+      return { ...entry, source: nextSource }
+    }
+    const strippedConversation = withoutTeamConversationMaterial(entry.conversation)
+    const strippedCard = entry.sourceCard && entry.sourceCard.source.latestPreview
+      ? {
+          ...entry.sourceCard,
+          source: (() => {
+            const copy: ArkmeSourceItem = { ...entry.sourceCard.source }
+            delete copy.latestPreview
+            delete copy.latestPreviewState
+            return copy
+          })(),
+        }
+      : entry.sourceCard
+    if (strippedConversation === entry.conversation && strippedCard === entry.sourceCard) return entry
+    changed = true
+    return {
+      ...entry,
+      conversation: strippedConversation,
+      ...(strippedCard ? { sourceCard: strippedCard } : {}),
+    }
+  })
+  return changed ? next : [...entries]
+}
+
 export function workspaceFoldersContainGroup(
   folders: readonly TeamWorkspaceFolder[],
   canonicalSourceKey: string | undefined,
@@ -65,6 +136,749 @@ function normalizedSeq(value: number | undefined): number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : 0
 }
 
+function sameMention(
+  a: ArkmeSourceReadResult['mention'] | undefined,
+  b: ArkmeSourceReadResult['mention'] | undefined,
+): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return a.hasUnreadMention === b.hasUnreadMention && a.unreadMentionKind === b.unreadMentionKind
+}
+
+// ---------------------------------------------------------------------------
+// Single Source of Truth (SSOT): Account-scoped Team Group Read Overlay Store
+//
+// Invariants:
+// 1. Confirmed state (`confirmed`) is strictly monotonic per (account, canonicalKey)
+//    for the shared read cursor `readSequence`, and per-audience-scope (`byScope`) for
+//    `unreadCount` and `mention`. Cross-scope updates NEVER copy partial unread counts
+//    or mentions across different team/personal audiences; only full-frontier coverage
+//    (`readSequence >= targetLatestSequence`) zeroes another scope.
+// 2. Optimistic reads (`optimistic`) are isolated per canonical group with unique tokens.
+//    Rollback removes ONLY that group's token — never reverting another group or resurrecting
+//    an authority-revoked row.
+// 3. Persistence (L2 localStorage) ALWAYS projects with `{ includeOptimistic: false }` so
+//    unconfirmed optimistic zeroes are never written to disk.
+// 4. Happens-before revisions (`updatedRevision`) fence pre-ACK in-flight folder/workspace
+//    responses from overwriting newer confirmed state while allowing post-ACK authoritative
+//    server responses to settle cleanly.
+// ---------------------------------------------------------------------------
+
+interface ScopeConfirmedRead {
+  readSequence: number
+  latestSequence: number
+  unreadCount: number
+  mention?: ArkmeSourceReadResult['mention'] | undefined
+  /** Revision of the read store when this scope snapshot was recorded. */
+  updatedRevision: number
+  /** True when the last change for this scope came from a confirmed cross-scope cursor advance without a scope-exact unread count. */
+  needsRevalidate: boolean
+}
+
+interface ConfirmedGroupRead {
+  /** Shared monotonic read cursor for (user, chat_session_uid) across all scopes. */
+  readSequence: number
+  /** Monotonic highest observed message sequence for this group. */
+  latestSequence: number
+  /** Revision when the shared cursor last advanced. */
+  cursorUpdatedRevision: number
+  /** Revision when any confirmed state for this group last changed. */
+  updatedRevision: number
+  /** Exact per-audience confirmed unread/mention facts. */
+  byScope: Map<string, ScopeConfirmedRead>
+}
+
+interface OptimisticGroupRead {
+  token: number
+  readSequence: number
+  scopeKey?: string | undefined
+  partialUnreadCount?: number | undefined
+}
+
+interface AccountTeamGroupReadState {
+  revision: number
+  confirmed: Map<string, ConfirmedGroupRead>
+  optimistic: Map<string, OptimisticGroupRead>
+}
+
+const accountReadStates = new Map<string, AccountTeamGroupReadState>()
+const readStoreListeners = new Set<() => void>()
+let readStoreVersion = 0
+let nextOptimisticToken = 1
+
+function getOrCreateAccountReadState(accountKey: string): AccountTeamGroupReadState {
+  let state = accountReadStates.get(accountKey)
+  if (!state) {
+    state = { revision: 0, confirmed: new Map(), optimistic: new Map() }
+    accountReadStates.set(accountKey, state)
+    if (accountReadStates.size > MAX_READ_STORE_ACCOUNTS) {
+      const oldest = accountReadStates.keys().next().value
+      if (oldest !== undefined && oldest !== accountKey) accountReadStates.delete(oldest)
+    }
+  } else {
+    accountReadStates.delete(accountKey)
+    accountReadStates.set(accountKey, state)
+  }
+  return state
+}
+
+function touchGroupMap<T>(map: Map<string, T>, key: string, value: T): void {
+  map.delete(key)
+  map.set(key, value)
+  if (map.size > MAX_READ_STORE_GROUPS_PER_ACCOUNT) {
+    const oldest = map.keys().next().value
+    if (oldest !== undefined && oldest !== key) map.delete(oldest)
+  }
+}
+
+function notifyReadStore(): void {
+  readStoreVersion += 1
+  for (const listener of [...readStoreListeners]) listener()
+}
+
+export function subscribeTeamGroupReadState(listener: () => void): () => void {
+  readStoreListeners.add(listener)
+  return () => { readStoreListeners.delete(listener) }
+}
+
+export function getTeamGroupReadVersion(): number {
+  return readStoreVersion
+}
+
+export function getTeamGroupReadRevision(accountKey: string, canonicalKey?: string): number {
+  const state = accountReadStates.get(accountKey)
+  if (!state) return 0
+  const key = canonicalKey?.trim()
+  if (!key) return state.revision
+  return state.confirmed.get(key)?.updatedRevision ?? 0
+}
+
+export function getTeamGroupConfirmedCursor(accountKey: string, canonicalKey: string | undefined): number {
+  const key = canonicalKey?.trim()
+  if (!accountKey || !key) return 0
+  return accountReadStates.get(accountKey)?.confirmed.get(key)?.readSequence ?? 0
+}
+
+export function clearTeamGroupReadState(accountKey?: string): void {
+  if (accountKey === undefined) {
+    if (accountReadStates.size === 0) return
+    accountReadStates.clear()
+    notifyReadStore()
+    return
+  }
+  if (!accountReadStates.delete(accountKey)) return
+  notifyReadStore()
+}
+
+export function recordTeamGroupReadOptimistic(
+  accountKey: string,
+  canonicalSourceKey: string | undefined,
+  input: {
+    readSequence: number
+    scopeKey?: string | undefined
+    partialUnreadCount?: number | undefined
+  },
+): () => void {
+  const key = canonicalSourceKey?.trim()
+  const readSequence = normalizedSeq(input.readSequence)
+  if (!accountKey || !key || readSequence <= 0) return () => {}
+  const state = getOrCreateAccountReadState(accountKey)
+  const existing = state.optimistic.get(key)
+  const partialUnreadCount = input.partialUnreadCount !== undefined ? normalizedUnread(input.partialUnreadCount) : undefined
+  if (
+    existing !== undefined
+    && existing.readSequence >= readSequence
+    && (existing.partialUnreadCount ?? 0) <= (partialUnreadCount ?? 0)
+  ) {
+    return () => {}
+  }
+  const token = nextOptimisticToken++
+  const scopeKey = input.scopeKey?.trim() || undefined
+  touchGroupMap(state.optimistic, key, {
+    token,
+    readSequence,
+    ...(scopeKey ? { scopeKey } : {}),
+    ...(partialUnreadCount !== undefined ? { partialUnreadCount } : {}),
+  })
+  notifyReadStore()
+  return () => {
+    const currentState = accountReadStates.get(accountKey)
+    if (!currentState) return
+    const current = currentState.optimistic.get(key)
+    if (current?.token !== token) return
+    currentState.optimistic.delete(key)
+    notifyReadStore()
+  }
+}
+
+export function recordTeamGroupReadConfirmed(
+  accountKey: string,
+  canonicalSourceKey: string | undefined,
+  input: {
+    readSequence: number
+    latestSequence?: number | undefined
+    unreadCount?: number | undefined
+    mention?: ArkmeSourceReadResult['mention'] | undefined
+    scopeKey?: string | undefined
+  },
+): {
+  changed: boolean
+  cursorAdvanced: boolean
+  needsOtherScopeRevalidate: boolean
+  exactScopeUpdated: boolean
+} {
+  const key = canonicalSourceKey?.trim()
+  const readSeq = normalizedSeq(input.readSequence)
+  if (!accountKey || !key || readSeq <= 0) {
+    return { changed: false, cursorAdvanced: false, needsOtherScopeRevalidate: false, exactScopeUpdated: false }
+  }
+  const state = getOrCreateAccountReadState(accountKey)
+  const prev = state.confirmed.get(key)
+  const incomingLatest = normalizedSeq(input.latestSequence)
+  const nextReadSeq = Math.max(prev?.readSequence ?? 0, readSeq)
+  const nextLatestSeq = Math.max(prev?.latestSequence ?? 0, incomingLatest, nextReadSeq)
+  const cursorAdvanced = nextReadSeq > (prev?.readSequence ?? 0)
+  const rawScope = input.scopeKey?.trim() || undefined
+  const isTeamScope = rawScope !== undefined && rawScope !== 'personal'
+
+  const byScope = prev ? prev.byScope : new Map<string, ScopeConfirmedRead>()
+  let changed = cursorAdvanced || nextLatestSeq > (prev?.latestSequence ?? 0)
+  let exactScopeUpdated = false
+  let needsOtherScopeRevalidate = false
+
+  // Clear satisfied optimistic token once confirmed cursor catches up.
+  const optimistic = state.optimistic.get(key)
+  if (optimistic !== undefined && nextReadSeq >= optimistic.readSequence) {
+    state.optimistic.delete(key)
+    changed = true
+  }
+
+  const nextRevision = state.revision + 1
+
+  if (isTeamScope && input.unreadCount !== undefined) {
+    const prevScope = byScope.get(rawScope)
+    const incomingUnread = normalizedUnread(input.unreadCount)
+    const effectiveLatest = incomingLatest > 0 ? incomingLatest : Math.max(prevScope?.latestSequence ?? 0, nextReadSeq)
+    // Strict monotonic partial order: reject stale lower frontier OR same-frontier lower readSequence.
+    const isStaleFrontier = prevScope !== undefined && effectiveLatest < prevScope.latestSequence
+    const isStaleSameFrontierCursor = prevScope !== undefined
+      && effectiveLatest === prevScope.latestSequence
+      && readSeq < prevScope.readSequence
+
+    if (!isStaleFrontier && !isStaleSameFrontierCursor) {
+      const resolvedReadSeq = Math.max(prevScope?.readSequence ?? 0, nextReadSeq)
+      const coveredAll = effectiveLatest > 0 && resolvedReadSeq >= effectiveLatest
+      const resolvedUnread = coveredAll ? 0 : incomingUnread
+      const resolvedMention: ArkmeSourceReadResult['mention'] | undefined = resolvedUnread <= 0
+        ? { hasUnreadMention: false }
+        : (input.mention !== undefined ? input.mention : prevScope?.mention)
+      const scopeChanged = prevScope === undefined
+        || prevScope.readSequence !== resolvedReadSeq
+        || prevScope.latestSequence !== effectiveLatest
+        || prevScope.unreadCount !== resolvedUnread
+        || !sameMention(prevScope.mention, resolvedMention)
+        || prevScope.needsRevalidate !== false
+      if (scopeChanged) {
+        byScope.set(rawScope, {
+          readSequence: resolvedReadSeq,
+          latestSequence: effectiveLatest,
+          unreadCount: resolvedUnread,
+          ...(resolvedMention ? { mention: resolvedMention } : {}),
+          updatedRevision: nextRevision,
+          needsRevalidate: false,
+        })
+        changed = true
+        exactScopeUpdated = true
+      }
+    } else if (prevScope !== undefined && nextReadSeq > prevScope.readSequence) {
+      const coveredAll = prevScope.latestSequence > 0 && nextReadSeq >= prevScope.latestSequence
+      byScope.set(rawScope, {
+        ...prevScope,
+        readSequence: nextReadSeq,
+        ...(coveredAll ? { unreadCount: 0, mention: { hasUnreadMention: false }, needsRevalidate: false } : {}),
+        updatedRevision: nextRevision,
+      })
+      changed = true
+    }
+  }
+
+  // Propagate ONLY monotonic readSequence (and mathematical zero when full frontier is covered) to other scopes.
+  for (const [otherScope, other] of byScope) {
+    if (otherScope === rawScope) continue
+    if (nextReadSeq > other.readSequence) {
+      const otherCoveredAll = other.latestSequence > 0 && nextReadSeq >= other.latestSequence
+      if (otherCoveredAll) {
+        if (other.unreadCount !== 0 || other.mention?.hasUnreadMention === true || other.readSequence !== nextReadSeq || other.needsRevalidate) {
+          byScope.set(otherScope, {
+            ...other,
+            readSequence: nextReadSeq,
+            unreadCount: 0,
+            mention: { hasUnreadMention: false },
+            updatedRevision: nextRevision,
+            needsRevalidate: false,
+          })
+          changed = true
+        }
+      } else {
+        byScope.set(otherScope, {
+          ...other,
+          readSequence: nextReadSeq,
+          updatedRevision: nextRevision,
+          needsRevalidate: other.unreadCount > 0,
+        })
+        changed = true
+        if (other.unreadCount > 0) needsOtherScopeRevalidate = true
+      }
+    }
+  }
+
+  // If this came from a cross-device cursor-only event or personal read without covering full frontier,
+  // other scopes not yet in byScope may also need authoritative revalidation.
+  if (!isTeamScope && cursorAdvanced) {
+    const confirmedCoversAll = nextLatestSeq > 0 && nextReadSeq >= nextLatestSeq && (input.unreadCount === undefined || input.unreadCount === 0)
+    if (!confirmedCoversAll) needsOtherScopeRevalidate = true
+  } else if (isTeamScope && cursorAdvanced && input.unreadCount !== undefined && input.unreadCount > 0) {
+    needsOtherScopeRevalidate = true
+  }
+
+  if (changed) {
+    state.revision = nextRevision
+    touchGroupMap(state.confirmed, key, {
+      readSequence: nextReadSeq,
+      latestSequence: nextLatestSeq,
+      cursorUpdatedRevision: cursorAdvanced ? nextRevision : (prev?.cursorUpdatedRevision ?? nextRevision),
+      updatedRevision: nextRevision,
+      byScope,
+    })
+    notifyReadStore()
+  }
+
+  return { changed, cursorAdvanced, needsOtherScopeRevalidate, exactScopeUpdated }
+}
+
+export function needsTeamGroupScopeRevalidate(
+  accountKey: string,
+  canonicalSourceKey: string | undefined,
+  scopeKey: string | undefined,
+): boolean {
+  const key = canonicalSourceKey?.trim()
+  const scope = scopeKey?.trim()
+  if (!accountKey || !key || !scope) return true
+  const confirmed = accountReadStates.get(accountKey)?.confirmed.get(key)
+  if (!confirmed) return true
+  const scopeEntry = confirmed.byScope.get(scope)
+  if (!scopeEntry) {
+    // If the shared cursor already covers the highest known frontier, no revalidation is strictly needed
+    // unless we have no frontier info at all.
+    return !(confirmed.latestSequence > 0 && confirmed.readSequence >= confirmed.latestSequence)
+  }
+  return scopeEntry.needsRevalidate || scopeEntry.readSequence < confirmed.readSequence
+}
+
+/**
+ * Reconcile authoritative `folders` response into `confirmed.byScope` using happens-before fencing:
+ * only overwrite a scope entry when the request started at or after that scope's last local ACK,
+ * OR when the server reports a strictly newer message frontier (`lastSeq > scope.latestSequence`).
+ */
+export function reconcileTeamGroupFoldersAuthoritative(
+  accountKey: string,
+  folders: readonly TeamWorkspaceFolder[],
+  requestStartRevision: number,
+): void {
+  if (!accountKey || folders.length === 0) return
+  const state = accountReadStates.get(accountKey)
+  if (!state && folders.every(f => f.groups.length === 0)) return
+  let changed = false
+  const targetState = getOrCreateAccountReadState(accountKey)
+
+  for (const folder of folders) {
+    const scopeKey = teamGroupScopeKey(folder.channel.jotmoId)
+    if (!scopeKey) continue
+    for (const group of folder.groups) {
+      const key = group.sourceKey?.trim()
+      if (!key) continue
+      const serverLastSeq = normalizedSeq(group.lastSeq)
+      const serverUnread = normalizedUnread(group.unread)
+      const existing = targetState.confirmed.get(key)
+      const existingScope = existing?.byScope.get(scopeKey)
+
+      // If a newer confirmed read happened AFTER this request started, never let the stale response regress it.
+      if (existing !== undefined && existing.readSequence >= serverLastSeq && serverLastSeq > 0 && serverUnread > 0) {
+        if (requestStartRevision < existing.cursorUpdatedRevision) continue
+      }
+
+      if (existing !== undefined && existingScope !== undefined) {
+        const newerFrontier = serverLastSeq > existingScope.latestSequence
+        const postAckAuthoritative = requestStartRevision >= existingScope.updatedRevision
+        if (!newerFrontier && !postAckAuthoritative) continue
+        if (
+          existingScope.latestSequence === serverLastSeq
+          && existingScope.unreadCount === serverUnread
+          && !existingScope.needsRevalidate
+        ) {
+          continue
+        }
+        const nextRev = targetState.revision + 1
+        targetState.revision = nextRev
+        const resolvedUnread = existing.readSequence >= serverLastSeq && serverLastSeq > 0 && requestStartRevision < existing.cursorUpdatedRevision
+          ? 0
+          : serverUnread
+        existing.byScope.set(scopeKey, {
+          readSequence: Math.max(existingScope.readSequence, existing.readSequence),
+          latestSequence: Math.max(existingScope.latestSequence, serverLastSeq),
+          unreadCount: resolvedUnread,
+          ...(resolvedUnread <= 0 ? { mention: { hasUnreadMention: false } } : existingScope.mention ? { mention: existingScope.mention } : {}),
+          updatedRevision: nextRev,
+          needsRevalidate: false,
+        })
+        existing.latestSequence = Math.max(existing.latestSequence, serverLastSeq)
+        existing.updatedRevision = nextRev
+        changed = true
+      } else if (existing !== undefined) {
+        // Record authoritative baseline for tracked groups so sidebar/views see fresh cross-device updates immediately.
+        if (requestStartRevision < existing.cursorUpdatedRevision && serverLastSeq <= existing.readSequence && serverUnread > 0) {
+          continue
+        }
+        const nextRev = targetState.revision + 1
+        targetState.revision = nextRev
+        const resolvedUnread = serverLastSeq > 0 && existing.readSequence >= serverLastSeq && requestStartRevision < existing.cursorUpdatedRevision ? 0 : serverUnread
+        existing.byScope.set(scopeKey, {
+          readSequence: existing.readSequence,
+          latestSequence: Math.max(serverLastSeq, existing.readSequence),
+          unreadCount: resolvedUnread,
+          ...(resolvedUnread <= 0 ? { mention: { hasUnreadMention: false } } : {}),
+          updatedRevision: nextRev,
+          needsRevalidate: false,
+        })
+        existing.latestSequence = Math.max(existing.latestSequence, serverLastSeq)
+        existing.updatedRevision = nextRev
+        changed = true
+      }
+    }
+  }
+
+  if (changed) notifyReadStore()
+}
+
+/**
+ * Reconcile authoritative `workspace/page` or `resolve-entries` group entries into `confirmed.byScope`.
+ */
+export function reconcileTeamWorkspaceEntriesAuthoritative(
+  accountKey: string,
+  teamJotmoId: string | undefined,
+  entries: readonly TeamWorkspaceEntry[],
+  requestStartRevision: number,
+): void {
+  if (!accountKey || entries.length === 0) return
+  let changed = false
+  const state = getOrCreateAccountReadState(accountKey)
+
+  for (const entry of entries) {
+    if (entry.kind !== 'group') continue
+    const source = entry.source
+    const key = teamGroupCanonicalKey(source)
+    const scopeKey = teamGroupScopeKeyForSource(source, teamJotmoId)
+    if (!key || !scopeKey || scopeKey === 'personal') continue
+
+    const serverRead = normalizedSeq(source.readSequence)
+    const serverLatest = normalizedSeq(source.latestSequence)
+    const serverUnread = normalizedUnread(source.unreadCount)
+    const serverMention: ArkmeSourceReadResult['mention'] | undefined = source.hasUnreadMention !== undefined
+      ? { hasUnreadMention: source.hasUnreadMention, unreadMentionKind: source.unreadMentionKind }
+      : undefined
+
+    const existing = state.confirmed.get(key)
+    const existingScope = existing?.byScope.get(scopeKey)
+    const isNewerFrontier = existingScope !== undefined && serverLatest > existingScope.latestSequence
+    const isNewerCursor = existingScope !== undefined && serverRead > existingScope.readSequence
+    const isPostAck = existingScope !== undefined ? requestStartRevision >= existingScope.updatedRevision : true
+
+    if (existing !== undefined && requestStartRevision < existing.cursorUpdatedRevision && serverRead < existing.readSequence) {
+      // Stale in-flight workspace response predating a newer local/cross-device cursor.
+      if (!isNewerFrontier) continue
+    }
+    if (existingScope !== undefined && !isNewerFrontier && !isNewerCursor && !isPostAck) {
+      continue
+    }
+
+    const nextRead = Math.max(existing?.readSequence ?? 0, serverRead)
+    const nextLatest = Math.max(existing?.latestSequence ?? 0, serverLatest, nextRead)
+    const coveredByNewerLocalCursor = existing !== undefined
+      && requestStartRevision < existing.cursorUpdatedRevision
+      && serverLatest > 0
+      && nextRead >= serverLatest
+    const resolvedUnread = coveredByNewerLocalCursor ? 0 : serverUnread
+    const resolvedMention = resolvedUnread <= 0 ? { hasUnreadMention: false } : serverMention
+
+    // Drop satisfied optimistic token when server confirms it.
+    const opt = state.optimistic.get(key)
+    if (opt !== undefined && serverRead >= opt.readSequence) {
+      state.optimistic.delete(key)
+      changed = true
+    }
+
+    const scopeChanged = existingScope === undefined
+      || existingScope.readSequence !== nextRead
+      || existingScope.latestSequence !== Math.max(serverLatest, nextRead)
+      || existingScope.unreadCount !== resolvedUnread
+      || !sameMention(existingScope.mention, resolvedMention)
+      || existingScope.needsRevalidate !== false
+
+    if (scopeChanged || nextRead > (existing?.readSequence ?? 0) || nextLatest > (existing?.latestSequence ?? 0)) {
+      const nextRev = state.revision + 1
+      state.revision = nextRev
+      const byScope = existing ? existing.byScope : new Map<string, ScopeConfirmedRead>()
+      byScope.set(scopeKey, {
+        readSequence: nextRead,
+        latestSequence: Math.max(serverLatest, nextRead),
+        unreadCount: resolvedUnread,
+        ...(resolvedMention ? { mention: resolvedMention } : {}),
+        updatedRevision: nextRev,
+        needsRevalidate: false,
+      })
+      touchGroupMap(state.confirmed, key, {
+        readSequence: nextRead,
+        latestSequence: nextLatest,
+        cursorUpdatedRevision: nextRead > (existing?.readSequence ?? 0) ? nextRev : (existing?.cursorUpdatedRevision ?? nextRev),
+        updatedRevision: nextRev,
+        byScope,
+      })
+      changed = true
+    }
+  }
+
+  if (changed) notifyReadStore()
+}
+
+function projectGroupUnreadForScope(input: {
+  baseReadSeq: number
+  baseLatestSeq: number
+  baseUnread: number
+  baseMention?: ArkmeSourceReadResult['mention'] | undefined
+  scopeKey?: string | undefined
+  confirmed?: ConfirmedGroupRead | undefined
+  optimistic?: OptimisticGroupRead | undefined
+  includeOptimistic: boolean
+}): {
+  readSequence: number
+  latestSequence: number
+  unreadCount: number
+  mention?: ArkmeSourceReadResult['mention'] | undefined
+} {
+  const { baseReadSeq, baseLatestSeq, baseUnread, baseMention, scopeKey, confirmed, optimistic, includeOptimistic } = input
+  const scopeConfirmed = scopeKey && scopeKey !== 'personal' ? confirmed?.byScope.get(scopeKey) : undefined
+  const readSequence = Math.max(baseReadSeq, confirmed?.readSequence ?? 0, scopeConfirmed?.readSequence ?? 0)
+  let latestSequence = Math.max(baseLatestSeq, scopeConfirmed?.latestSequence ?? 0, readSequence)
+  let unreadCount = baseUnread
+  let mention = baseMention
+
+  if (scopeConfirmed !== undefined && scopeConfirmed.latestSequence >= baseLatestSeq) {
+    // Same or newer frontier for this exact scope: trust scope-exact confirmed counts if cursor is at least as fresh.
+    if (
+      scopeConfirmed.latestSequence > baseLatestSeq
+      || scopeConfirmed.readSequence > baseReadSeq
+      || scopeConfirmed.unreadCount < baseUnread
+      || !scopeConfirmed.needsRevalidate
+    ) {
+      latestSequence = Math.max(latestSequence, scopeConfirmed.latestSequence)
+      unreadCount = scopeConfirmed.unreadCount
+      if (scopeConfirmed.mention !== undefined) mention = scopeConfirmed.mention
+    }
+  }
+
+  // Mathematical invariant: if shared confirmed read cursor covers the entire message frontier, unread is 0.
+  if (confirmed !== undefined && latestSequence > 0 && confirmed.readSequence >= latestSequence) {
+    unreadCount = 0
+    mention = { hasUnreadMention: false }
+  }
+
+  if (includeOptimistic && optimistic !== undefined) {
+    if (latestSequence > 0 && optimistic.readSequence >= latestSequence) {
+      unreadCount = 0
+      mention = { hasUnreadMention: false }
+    } else if (
+      scopeKey !== undefined
+      && optimistic.scopeKey === scopeKey
+      && optimistic.partialUnreadCount !== undefined
+      && optimistic.partialUnreadCount < unreadCount
+    ) {
+      unreadCount = optimistic.partialUnreadCount
+      if (unreadCount <= 0) mention = { hasUnreadMention: false }
+    }
+  }
+
+  if (unreadCount <= 0) {
+    unreadCount = 0
+    mention = { hasUnreadMention: false }
+  }
+
+  return { readSequence, latestSequence, unreadCount, mention }
+}
+
+/**
+ * Pure projection of `TeamWorkspaceFolder[]` over the account's SSOT read overlay.
+ * Pass `{ includeOptimistic: false }` for L2 persistence so unconfirmed optimistic zeroes never hit disk.
+ */
+export function projectTeamWorkspaceFolders(
+  accountKey: string,
+  folders: readonly TeamWorkspaceFolder[],
+  options?: { includeOptimistic?: boolean | undefined },
+): TeamWorkspaceFolder[] {
+  if (!accountKey || folders.length === 0) return folders as TeamWorkspaceFolder[]
+  const state = accountReadStates.get(accountKey)
+  if (!state || (state.confirmed.size === 0 && (options?.includeOptimistic === false || state.optimistic.size === 0))) {
+    return folders as TeamWorkspaceFolder[]
+  }
+  const includeOptimistic = options?.includeOptimistic !== false
+  let anyFolderChanged = false
+
+  const nextFolders = folders.map(folder => {
+    const scopeKey = teamGroupScopeKey(folder.channel.jotmoId)
+    let folderChanged = false
+    const nextGroups = folder.groups.map(group => {
+      const confirmed = state.confirmed.get(group.sourceKey)
+      const optimistic = includeOptimistic ? state.optimistic.get(group.sourceKey) : undefined
+      if (!confirmed && !optimistic) return group
+      const projected = projectGroupUnreadForScope({
+        baseReadSeq: 0,
+        baseLatestSeq: normalizedSeq(group.lastSeq),
+        baseUnread: normalizedUnread(group.unread),
+        scopeKey,
+        confirmed,
+        optimistic,
+        includeOptimistic,
+      })
+      const hasMention = projected.unreadCount > 0 && projected.mention?.hasUnreadMention === true
+      const nextEffective = projected.unreadCount === 0
+        ? 0
+        : group.privacyLocked === true
+          ? 0
+          : group.muted === true && !hasMention
+            ? 0
+            : projected.unreadCount
+      if (
+        group.unread === projected.unreadCount
+        && group.lastSeq === projected.latestSequence
+        && (group.effectiveUnread === undefined ? nextEffective === projected.unreadCount : group.effectiveUnread === nextEffective)
+      ) {
+        return group
+      }
+      folderChanged = true
+      return {
+        ...group,
+        unread: projected.unreadCount,
+        lastSeq: projected.latestSequence,
+        ...(group.effectiveUnread !== undefined || nextEffective !== projected.unreadCount ? { effectiveUnread: nextEffective } : {}),
+      }
+    })
+    if (!folderChanged) return folder
+    anyFolderChanged = true
+    const unread = nextGroups.reduce((sum, group) => sum + Math.max(0, group.unread), 0)
+    const effectiveUnread = nextGroups.reduce(
+      (sum, group) => sum + Math.max(0, group.effectiveUnread ?? (group.privacyLocked || group.muted ? 0 : group.unread)),
+      0,
+    )
+    const hasMutedUnread = nextGroups.some(group => group.muted === true && group.unread > 0) || unread > effectiveUnread
+    return {
+      ...folder,
+      unread,
+      ...(folder.effectiveUnread !== undefined || effectiveUnread !== unread ? { effectiveUnread } : {}),
+      ...(folder.hasMutedUnread !== undefined || hasMutedUnread ? { hasMutedUnread } : {}),
+      groups: nextGroups,
+    }
+  })
+
+  return anyFolderChanged ? nextFolders : (folders as TeamWorkspaceFolder[])
+}
+
+/**
+ * Pure projection of a delegated `ArkmeSourceItem` (used by both TeamWorkspaceDirectory rows
+ * and ArkmeSidebar's active opened conversation window).
+ */
+export function projectDelegatedSourceRead(
+  accountKey: string,
+  source: ArkmeSourceItem,
+  options?: { teamJotmoId?: string | undefined; includeOptimistic?: boolean | undefined },
+): ArkmeSourceItem {
+  if (!accountKey || source.kind !== 'group_chat') return source
+  const state = accountReadStates.get(accountKey)
+  if (!state) return source
+  const canonicalKey = teamGroupCanonicalKey(source)
+  const confirmed = state.confirmed.get(canonicalKey)
+  const includeOptimistic = options?.includeOptimistic !== false
+  const optimistic = includeOptimistic ? state.optimistic.get(canonicalKey) : undefined
+  if (!confirmed && !optimistic) return source
+
+  const scopeKey = teamGroupScopeKeyForSource(source, options?.teamJotmoId)
+  const baseReadSeq = normalizedSeq(source.readSequence)
+  const baseLatestSeq = normalizedSeq(source.latestSequence)
+  const baseUnread = normalizedUnread(source.unreadCount)
+  const baseMention: ArkmeSourceReadResult['mention'] | undefined = source.hasUnreadMention !== undefined
+    ? { hasUnreadMention: source.hasUnreadMention, unreadMentionKind: source.unreadMentionKind }
+    : undefined
+
+  const projected = projectGroupUnreadForScope({
+    baseReadSeq,
+    baseLatestSeq,
+    baseUnread,
+    baseMention,
+    scopeKey,
+    confirmed,
+    optimistic,
+    includeOptimistic,
+  })
+
+  const nextRead = projected.readSequence > 0 ? projected.readSequence : source.readSequence
+  const nextLatest = projected.latestSequence > 0 ? projected.latestSequence : source.latestSequence
+  const nextUnread = projected.unreadCount
+  const nextBadgeUnread = source.badgeUnreadCount === undefined && nextUnread === baseUnread
+    ? undefined
+    : (source.isMuted === true ? 0 : nextUnread)
+  const nextHasUnreadMention = nextUnread <= 0
+    ? (source.hasUnreadMention === undefined ? undefined : false)
+    : (projected.mention?.hasUnreadMention ?? source.hasUnreadMention)
+  const nextUnreadMentionKind = nextHasUnreadMention
+    ? (projected.mention ? projected.mention.unreadMentionKind : source.unreadMentionKind)
+    : undefined
+
+  if (
+    source.readSequence === nextRead
+    && source.latestSequence === nextLatest
+    && source.unreadCount === nextUnread
+    && source.badgeUnreadCount === nextBadgeUnread
+    && source.hasUnreadMention === nextHasUnreadMention
+    && source.unreadMentionKind === nextUnreadMentionKind
+  ) {
+    return source
+  }
+
+  const nextSource: ArkmeSourceItem = {
+    ...source,
+    ...(nextRead === undefined ? {} : { readSequence: nextRead }),
+    ...(nextLatest === undefined ? {} : { latestSequence: nextLatest }),
+    unreadCount: nextUnread,
+    ...(nextBadgeUnread === undefined ? {} : { badgeUnreadCount: nextBadgeUnread }),
+    ...(nextHasUnreadMention === undefined ? {} : { hasUnreadMention: nextHasUnreadMention }),
+  }
+  if (nextUnreadMentionKind === undefined) delete nextSource.unreadMentionKind
+  else nextSource.unreadMentionKind = nextUnreadMentionKind
+  return nextSource
+}
+
+export function projectTeamWorkspaceEntry(
+  accountKey: string,
+  entry: TeamWorkspaceEntry,
+  options?: { teamJotmoId?: string | undefined; includeOptimistic?: boolean | undefined },
+): TeamWorkspaceEntry {
+  if (entry.kind !== 'group') return entry
+  const nextSource = projectDelegatedSourceRead(accountKey, entry.source, options)
+  return nextSource === entry.source ? entry : { ...entry, source: nextSource }
+}
+
+// ---------------------------------------------------------------------------
+// Pure stateless helpers (kept exported for direct unit verification and callers)
+// ---------------------------------------------------------------------------
+
 export function applyTeamGroupReadToFolders(
   folders: readonly TeamWorkspaceFolder[],
   canonicalSourceKey: string | undefined,
@@ -75,9 +889,12 @@ export function applyTeamGroupReadToFolders(
   const readSeq = normalizedSeq(update.readSequence)
   const latestSeq = update.latestSequence === undefined ? undefined : normalizedSeq(update.latestSequence)
   const incomingUnread = normalizedUnread(update.unreadCount)
+  const updateScope = update.scopeKey?.trim() || undefined
   let anyFolderChanged = false
 
   const nextFolders = folders.map(folder => {
+    const folderScope = teamGroupScopeKey(folder.channel.jotmoId)
+    const exactScopeMatch = updateScope === undefined || updateScope === folderScope
     let folderChanged = false
     const nextGroups = folder.groups.map(group => {
       if (group.sourceKey !== key) return group
@@ -93,27 +910,35 @@ export function applyTeamGroupReadToFolders(
       }
       if (latestSeq !== undefined && group.lastSeq > latestSeq) return group
       const nextLastSeq = Math.max(group.lastSeq, latestSeq ?? 0, readSeq)
-      const hasMention = incomingUnread > 0 && update.mention?.hasUnreadMention === true
-      const nextEffective = incomingUnread === 0
+      const coversFullFrontier = nextLastSeq > 0 && readSeq >= nextLastSeq
+      // Cross-scope safety: never copy another audience's partial unread count or mention into this team folder.
+      if (!exactScopeMatch && !coversFullFrontier) {
+        if (nextLastSeq === group.lastSeq) return group
+        folderChanged = true
+        return { ...group, lastSeq: nextLastSeq }
+      }
+      const resolvedUnread = coversFullFrontier ? 0 : incomingUnread
+      const hasMention = resolvedUnread > 0 && update.mention?.hasUnreadMention === true
+      const nextEffective = resolvedUnread === 0
         ? 0
         : group.privacyLocked === true
           ? 0
           : group.muted === true && !hasMention
             ? 0
-            : incomingUnread
+            : resolvedUnread
       if (
-        group.unread === incomingUnread
+        group.unread === resolvedUnread
         && group.lastSeq === nextLastSeq
-        && (group.effectiveUnread === undefined ? nextEffective === incomingUnread : group.effectiveUnread === nextEffective)
+        && (group.effectiveUnread === undefined ? nextEffective === resolvedUnread : group.effectiveUnread === nextEffective)
       ) {
         return group
       }
       folderChanged = true
       return {
         ...group,
-        unread: incomingUnread,
+        unread: resolvedUnread,
         lastSeq: nextLastSeq,
-        ...(group.effectiveUnread !== undefined || nextEffective !== incomingUnread ? { effectiveUnread: nextEffective } : {}),
+        ...(group.effectiveUnread !== undefined || nextEffective !== resolvedUnread ? { effectiveUnread: nextEffective } : {}),
       }
     })
     if (!folderChanged) return folder
@@ -140,6 +965,7 @@ export function applyTeamGroupReadToWorkspaceEntry(
   entry: TeamWorkspaceEntry,
   canonicalSourceKey: string | undefined,
   update: TeamGroupReadUpdate,
+  teamJotmoId?: string,
 ): TeamWorkspaceEntry {
   if (entry.kind !== 'group') return entry
   const key = canonicalSourceKey?.trim()
@@ -164,13 +990,33 @@ export function applyTeamGroupReadToWorkspaceEntry(
   }
 
   const nextRead = Math.max(currentRead, readSeq)
-  if (incomingLatest !== undefined && currentLatest > incomingLatest) {
+  const effectiveIncomingLatest = incomingLatest ?? Math.max(currentLatest, readSeq)
+  // Reject stale lower frontier OR same-frontier lower readSequence.
+  if (effectiveIncomingLatest < currentLatest || (effectiveIncomingLatest === currentLatest && readSeq < currentRead)) {
     if (nextRead === currentRead) return entry
     return { ...entry, source: { ...source, readSequence: nextRead } }
   }
 
-  const nextUnread = normalizedUnread(update.unreadCount)
-  const nextLatest = Math.max(currentLatest, incomingLatest ?? 0, nextRead)
+  const nextLatest = Math.max(currentLatest, effectiveIncomingLatest, nextRead)
+  const coversFullFrontier = nextLatest > 0 && nextRead >= nextLatest
+  const updateScope = update.scopeKey?.trim() || undefined
+  const entryScope = teamGroupScopeKeyForSource(source, teamJotmoId)
+  const exactScopeMatch = updateScope === undefined || updateScope === entryScope
+
+  // Cross-scope safety: partial reads from another audience advance readSequence only, never copying unreadCount/mention.
+  if (!exactScopeMatch && !coversFullFrontier) {
+    if (source.readSequence === nextRead && source.latestSequence === nextLatest) return entry
+    return {
+      ...entry,
+      source: {
+        ...source,
+        readSequence: nextRead,
+        latestSequence: nextLatest,
+      },
+    }
+  }
+
+  const nextUnread = coversFullFrontier ? 0 : normalizedUnread(update.unreadCount)
   const nextBadgeUnread = source.isMuted === true ? 0 : nextUnread
   const rawMention = update.mention?.hasUnreadMention ?? source.hasUnreadMention
   const nextHasUnreadMention = nextUnread <= 0 ? false : rawMention
@@ -215,10 +1061,9 @@ export interface AdvanceConversationReadDecisionInput {
 
 /**
  * Decide whether visible-message read tracking should submit `source.mark-read`.
- * For `team_delegation` sources (whose `unreadCount` is a frozen open-time snapshot
- * outside `arkmeChatDirectory`), allow advancing whenever the visible sequence moves
- * past the confirmed cursor or open-time frontier so staying in a team group while
- * new messages arrive never deadlocks read acknowledgements.
+ * For `team_delegation` sources (which live outside `arkmeChatDirectory`), allow advancing
+ * whenever the visible sequence moves past the confirmed cursor or known frontier so staying
+ * in a team group while new messages arrive never deadlocks read acknowledgements.
  */
 export function shouldAdvanceConversationRead(input: AdvanceConversationReadDecisionInput): boolean {
   if (!Number.isSafeInteger(input.readSequence) || input.readSequence <= 0) return false
@@ -239,8 +1084,13 @@ export function shouldWorkspaceReloadForGroupEvent(input: {
   hasPage: boolean
   currentTeamGroupCanonicalKeys: ReadonlySet<string>
 }): { reloadWorkspace: boolean; reloadInvites: boolean } {
+  // Read cursor updates NEVER trigger a full page-1 workspace reload (which would discard loaded pagination
+  // and jump scroll position). TeamWorkspaceDirectory handles 'read' events via in-place projection + targeted resolve-entries.
+  if (input.changeKind === 'read') {
+    return { reloadWorkspace: false, reloadInvites: false }
+  }
   if (!input.canonicalGroupKey || input.changeKind === 'membership' || !input.hasPage) {
-    return { reloadWorkspace: true, reloadInvites: input.changeKind !== 'read' }
+    return { reloadWorkspace: true, reloadInvites: true }
   }
   if (input.currentTeamGroupCanonicalKeys.has(input.canonicalGroupKey)) {
     return { reloadWorkspace: true, reloadInvites: false }

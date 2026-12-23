@@ -12,6 +12,12 @@ import { orderConversationDirectoryRows } from '../src/client/conversation-direc
 import {
   applyTeamGroupReadToFolders,
   applyTeamGroupReadToWorkspaceEntry,
+  clearTeamGroupReadState,
+  projectDelegatedSourceRead,
+  projectTeamWorkspaceEntry,
+  recordTeamGroupReadConfirmed,
+  recordTeamGroupReadOptimistic,
+  redactWorkspaceEntriesOnTransientFailure,
   redactWorkspaceFoldersOnTransientFailure,
   shouldAdvanceConversationRead,
   shouldWorkspaceReloadForGroupEvent,
@@ -23,12 +29,13 @@ import {
   markTeamGroupReadOptimistic,
   mergeTeamDirectoryRows,
   readTeamDirectory,
+  recordCrossDeviceTeamGroupRead,
   startTeamDirectory,
 } from '../src/client/team-conversation-directory.js'
 import {
-  patchTeamWorkspaceGroupRead,
   readTeamWorkspaceCache,
   resetTeamWorkspaceCache,
+  updateTeamWorkspaceCachePins,
   writeTeamWorkspaceCache,
 } from '../src/client/team-workspace-cache.js'
 import { openedTeamConversations } from '../src/client/team-opened-conversations.js'
@@ -269,7 +276,7 @@ describe('team-group-read-sync pure invariants', () => {
       changeKind: 'read',
       hasPage: true,
       currentTeamGroupCanonicalKeys: owned,
-    })).toEqual({ reloadWorkspace: true, reloadInvites: false })
+    })).toEqual({ reloadWorkspace: false, reloadInvites: false })
 
     expect(shouldWorkspaceReloadForGroupEvent({
       canonicalGroupKey: 'arkme-chat-v1.newly-joined-group',
@@ -353,6 +360,35 @@ describe('ArkmeChatDirectoryStore single write gate for team_delegation', () => 
       readSequence: 10,
       unreadCount: 0,
     })
+    // Delegated read-ack with partial unread must NOT copy delegated unreadCount/mention onto the personal row,
+    // while advancing the shared readSequence only.
+    const store2 = new ArkmeChatDirectoryStore({
+      loadPage: async () => ({
+        items: [personalGroupSource({ sourceRef: 'personal-ref-2', sourceKey: 'arkme-chat-v1.group-2', unreadCount: 6, readSequence: 4, latestSequence: 10, hasUnreadMention: false })],
+        hasMore: false,
+      }),
+    })
+    store2.activateAccount('test:1')
+    await store2.refreshRoot({ force: true })
+    const partialDelegated = delegatedGroupSource({
+      sourceRef: 'delegated-ref-2',
+      sourceKey: 'arkme-group-scope-v1.dual-2',
+      canonicalChatSourceKey: 'arkme-chat-v1.group-2',
+      unreadCount: 6,
+      readSequence: 4,
+      latestSequence: 10,
+    })
+    // Partial optimistic read (6 < 10) must NOT mutate personal row unreadCount.
+    expect(store2.markReadOptimistic(partialDelegated, partialDelegated.sourceKey, 6, [], 2)).toBe(false)
+    expect(store2.getSnapshot().sources[0]?.unreadCount).toBe(6)
+    // Partial delegated ACK advances readSequence to 6 without overwriting personal unreadCount (6) or mention.
+    store2.updateReadAck('delegated-ref-2', 'arkme-chat-v1.group-2', 6, 2, 10, { hasUnreadMention: true, unreadMentionKind: 'direct' }, { delegated: true })
+    expect(store2.getSnapshot().sources[0]).toMatchObject({
+      sourceRef: 'personal-ref-2',
+      readSequence: 6,
+      unreadCount: 6,
+      hasUnreadMention: false,
+    })
     // Unrelated delegated ref must not have been aliased onto personal-ref-1's canonical key.
     expect(store.unreadCount('delegated-ref-1')).toBe(0)
   })
@@ -409,20 +445,21 @@ describe('end-to-end team group read sync across folders, L1/L2 workspace cache,
     }
     writeTeamWorkspaceCache(account, ch.jotmoId, ch.teamRef, { rows: page.items, page, source: 'foreground' })
 
-    // Optimistic read clears folder unread, Dock badge supplement, and L1 cache immediately.
-    const rollback = markTeamGroupReadOptimistic(account, 'arkme-chat-v1.group-1', 10, 10)
+    // Optimistic read clears folder unread, Dock badge supplement, and SSOT projected workspace row immediately,
+    // without mutating raw L1 cache or persisting unconfirmed zeroes to L2 localStorage.
+    const rollback = markTeamGroupReadOptimistic(account, 'arkme-chat-v1.group-1', 10, { latestSequence: 10, scopeKey: 'team:team-a' })
     expect(readTeamDirectory(account).workspaceFolders[0]?.unread).toBe(0)
     expect(computeDelegatedTeamGroupBadgeCount(readTeamDirectory(account).workspaceFolders, new Set())).toBe(0)
-    const cachedOpt = readTeamWorkspaceCache(account, ch.jotmoId, ch.teamRef)
-    expect(cachedOpt?.rows[0]?.kind === 'group' && cachedOpt.rows[0].source.unreadCount).toBe(0)
-    expect(cachedOpt?.dirty).toBe(true)
+    const cachedOpt = readTeamWorkspaceCache(account, ch.jotmoId, ch.teamRef)!
+    const projectedOpt = projectTeamWorkspaceEntry(account, cachedOpt.rows[0]!, { teamJotmoId: ch.jotmoId, includeOptimistic: true })
+    expect(projectedOpt.kind === 'group' && projectedOpt.source.unreadCount).toBe(0)
 
-    // Rollback on failure restores both folder and L1 cache.
+    // Rollback on failure restores both folder and projected workspace entry cleanly.
     rollback()
     expect(readTeamDirectory(account).workspaceFolders[0]?.unread).toBe(3)
     expect(computeDelegatedTeamGroupBadgeCount(readTeamDirectory(account).workspaceFolders, new Set())).toBe(3)
-    const cachedRolledBack = readTeamWorkspaceCache(account, ch.jotmoId, ch.teamRef)
-    expect(cachedRolledBack?.rows[0]?.kind === 'group' && cachedRolledBack.rows[0].source.unreadCount).toBe(3)
+    const projectedRolledBack = projectTeamWorkspaceEntry(account, cachedOpt.rows[0]!, { teamJotmoId: ch.jotmoId, includeOptimistic: true })
+    expect(projectedRolledBack.kind === 'group' && projectedRolledBack.source.unreadCount).toBe(3)
 
     // Confirmed ACK (called twice: HTTP response + Host SSE read-ack) triggers exactly ONE lightweight folders refresh
     // and zero 1v1 conversations refreshes.
@@ -432,12 +469,12 @@ describe('end-to-end team group read sync across folders, L1/L2 workspace cache,
       effectiveReadSequence: 10,
       unreadCount: 0,
       latestSequence: 10,
-    }, { forceRefreshFolders: true })
+    }, { forceRefreshFolders: true, scopeKey: 'team:team-a' })
     applyTeamGroupReadAck(account, 'arkme-chat-v1.group-1', {
       effectiveReadSequence: 10,
       unreadCount: 0,
       latestSequence: 10,
-    }, { forceRefreshFolders: true })
+    }, { forceRefreshFolders: true, scopeKey: 'team:team-a' })
 
     await vi.waitFor(() => {
       const folderCalls = apiMock.mock.calls.filter(([op]) => op === 'team.app.workspace.request')
@@ -445,11 +482,204 @@ describe('end-to-end team group read sync across folders, L1/L2 workspace cache,
     })
     expect(apiMock.mock.calls.filter(([op]) => op === 'team.app.conversations')).toHaveLength(0)
     expect(readTeamDirectory(account).workspaceFolders[0]?.unread).toBe(0)
-    const cachedAfterAck = readTeamWorkspaceCache(account, ch.jotmoId, ch.teamRef)
-    expect(cachedAfterAck?.rows[0]?.kind === 'group' && cachedAfterAck.rows[0].source).toMatchObject({
+    const projectedAfterAck = projectTeamWorkspaceEntry(account, readTeamWorkspaceCache(account, ch.jotmoId, ch.teamRef)!.rows[0]!, { teamJotmoId: ch.jotmoId, includeOptimistic: false })
+    expect(projectedAfterAck.kind === 'group' && projectedAfterAck.source).toMatchObject({
       readSequence: 10,
       unreadCount: 0,
     })
+  })
+
+  it('isolates per-scope partial unreads across multi-team & personal audiences and enforces monotonic ACK order', () => {
+    const account = 'test:scope-isolation'
+    clearTeamGroupReadState(account)
+
+    const sourceTeamA = delegatedGroupSource({
+      sourceRef: 'ref-a',
+      sourceKey: 'scope-a',
+      canonicalChatSourceKey: 'arkme-chat-v1.shared',
+      teamWorkspace: { ref: 'team-ref-a', jotmoId: 'team-a' },
+      readSequence: 4,
+      latestSequence: 10,
+      unreadCount: 6,
+      hasUnreadMention: true,
+      unreadMentionKind: 'direct',
+    })
+    const sourceTeamB = delegatedGroupSource({
+      sourceRef: 'ref-b',
+      sourceKey: 'scope-b',
+      canonicalChatSourceKey: 'arkme-chat-v1.shared',
+      teamWorkspace: { ref: 'team-ref-b', jotmoId: 'team-b' },
+      readSequence: 4,
+      latestSequence: 10,
+      unreadCount: 2,
+      hasUnreadMention: false,
+    })
+
+    // Partial read in team-a (seq 6 < 10, unread=4, mention=true) MUST NOT overwrite team-b's unreadCount (2) or mention (false).
+    recordTeamGroupReadConfirmed(account, 'arkme-chat-v1.shared', {
+      readSequence: 6,
+      latestSequence: 10,
+      unreadCount: 4,
+      mention: { hasUnreadMention: true, unreadMentionKind: 'direct' },
+      scopeKey: 'team:team-a',
+    })
+    const projA = projectDelegatedSourceRead(account, sourceTeamA, { includeOptimistic: true })
+    const projB = projectDelegatedSourceRead(account, sourceTeamB, { includeOptimistic: true })
+    expect(projA).toMatchObject({ readSequence: 6, unreadCount: 4, hasUnreadMention: true })
+    expect(projB).toMatchObject({ readSequence: 6, unreadCount: 2, hasUnreadMention: false })
+
+    // Personal partial read (seq 7 < 10, unread=3) MUST NOT overwrite team-a (4) or team-b (2).
+    recordTeamGroupReadConfirmed(account, 'arkme-chat-v1.shared', {
+      readSequence: 7,
+      latestSequence: 10,
+      unreadCount: 3,
+      scopeKey: 'personal',
+    })
+    expect(projectDelegatedSourceRead(account, sourceTeamA, { includeOptimistic: true })).toMatchObject({ readSequence: 7, unreadCount: 4 })
+    expect(projectDelegatedSourceRead(account, sourceTeamB, { includeOptimistic: true })).toMatchObject({ readSequence: 7, unreadCount: 2 })
+
+    // Full frontier read (seq 10 >= 10) mathematically zeroes ALL scopes.
+    recordTeamGroupReadConfirmed(account, 'arkme-chat-v1.shared', {
+      readSequence: 10,
+      latestSequence: 10,
+      unreadCount: 0,
+      scopeKey: 'team:team-a',
+    })
+    expect(projectDelegatedSourceRead(account, sourceTeamA, { includeOptimistic: true })).toMatchObject({ readSequence: 10, unreadCount: 0, hasUnreadMention: false })
+    expect(projectDelegatedSourceRead(account, sourceTeamB, { includeOptimistic: true })).toMatchObject({ readSequence: 10, unreadCount: 0, hasUnreadMention: false })
+
+    // Late lower-cursor ACK at the SAME latestSequence (readSequence=8 < 10, unreadCount=2) MUST be rejected.
+    const lateRes = recordTeamGroupReadConfirmed(account, 'arkme-chat-v1.shared', {
+      readSequence: 8,
+      latestSequence: 10,
+      unreadCount: 2,
+      scopeKey: 'team:team-a',
+    })
+    expect(lateRes.changed).toBe(false)
+    expect(projectDelegatedSourceRead(account, sourceTeamA, { includeOptimistic: true })).toMatchObject({ readSequence: 10, unreadCount: 0 })
+  })
+
+  it('isolates concurrent per-group rollbacks, never resurrects revoked pinRows, and never persists unconfirmed optimistic zeroes', () => {
+    const account = 'test:concurrent-rollback'
+    resetTeamWorkspaceCache({ clearPersisted: true })
+    const ch = teamChannel('team-a', 'A团队')
+    const groupA: TeamWorkspaceEntry = {
+      kind: 'group', key: 'g-a', activityAt: 200, entryKey: 'ek-a', entryRef: 'er-a',
+      source: delegatedGroupSource({ sourceRef: 'ra', sourceKey: 'sa', canonicalChatSourceKey: 'arkme-chat-v1.a', teamWorkspace: { ref: ch.teamRef, jotmoId: ch.jotmoId }, unreadCount: 2, readSequence: 8, latestSequence: 10 }),
+    }
+    const groupB: TeamWorkspaceEntry = {
+      kind: 'group', key: 'g-b', activityAt: 190, entryKey: 'ek-b', entryRef: 'er-b',
+      source: delegatedGroupSource({ sourceRef: 'rb', sourceKey: 'sb', canonicalChatSourceKey: 'arkme-chat-v1.b', teamWorkspace: { ref: ch.teamRef, jotmoId: ch.jotmoId }, unreadCount: 5, readSequence: 15, latestSequence: 20 }),
+    }
+    const revokedPin: TeamWorkspaceEntry = {
+      kind: 'group', key: 'g-pin', activityAt: 300, entryKey: 'ek-pin', entryRef: 'er-pin',
+      source: delegatedGroupSource({ sourceRef: 'rp', sourceKey: 'sp', canonicalChatSourceKey: 'arkme-chat-v1.pin', displayName: '已撤权置顶群', latestPreview: '敏感正文', unreadCount: 1, readSequence: 1, latestSequence: 2 }),
+    }
+    const page: TeamWorkspacePage = { items: [groupA, groupB], hasMore: false, complete: true, resetRequired: false, unavailableSources: [] }
+    writeTeamWorkspaceCache(account, ch.jotmoId, ch.teamRef, { rows: page.items, page, pinRows: [revokedPin], source: 'foreground' })
+
+    // Concurrent optimistic reads on A and B.
+    const rollbackA = markTeamGroupReadOptimistic(account, 'arkme-chat-v1.a', 10, { scopeKey: 'team:team-a' })
+    const rollbackB = markTeamGroupReadOptimistic(account, 'arkme-chat-v1.b', 20, { scopeKey: 'team:team-a' })
+    expect(projectTeamWorkspaceEntry(account, groupA, { teamJotmoId: ch.jotmoId, includeOptimistic: true }).kind === 'group' && (projectTeamWorkspaceEntry(account, groupA, { teamJotmoId: ch.jotmoId, includeOptimistic: true }) as Extract<TeamWorkspaceEntry, { kind: 'group' }>).source.unreadCount).toBe(0)
+    expect(projectTeamWorkspaceEntry(account, groupB, { teamJotmoId: ch.jotmoId, includeOptimistic: true }).kind === 'group' && (projectTeamWorkspaceEntry(account, groupB, { teamJotmoId: ch.jotmoId, includeOptimistic: true }) as Extract<TeamWorkspaceEntry, { kind: 'group' }>).source.unreadCount).toBe(0)
+
+    // Meanwhile, authoritative resolve-entries revokes the pinned group.
+    updateTeamWorkspaceCachePins(account, ch.jotmoId, ch.teamRef, [])
+
+    // Group A confirms -> L2 persistence writes A=0 but MUST keep unconfirmed optimistic group B at authoritative unread=5!
+    applyTeamGroupReadAck(account, 'arkme-chat-v1.a', { effectiveReadSequence: 10, unreadCount: 0, latestSequence: 10 }, { scopeKey: 'team:team-a' })
+    const persistedRaw = JSON.parse(localStorage.getItem(`dsh-arkme:team-workspace:v1:${account}`)!)
+    const persistedRows = persistedRaw.teams['jotmo:team-a'].rows as TeamWorkspaceEntry[]
+    expect((persistedRows.find(r => r.key === 'g-a') as Extract<TeamWorkspaceEntry, { kind: 'group' }>).source.unreadCount).toBe(0)
+    expect((persistedRows.find(r => r.key === 'g-b') as Extract<TeamWorkspaceEntry, { kind: 'group' }>).source.unreadCount).toBe(5)
+
+    // Group B fails & rolls back independently -> B returns to 5, A stays 0, revoked pin NEVER resurrects!
+    rollbackB()
+    rollbackA() // already confirmed; no-op
+    expect((projectTeamWorkspaceEntry(account, groupB, { teamJotmoId: ch.jotmoId, includeOptimistic: true }) as Extract<TeamWorkspaceEntry, { kind: 'group' }>).source.unreadCount).toBe(5)
+    expect((projectTeamWorkspaceEntry(account, groupA, { teamJotmoId: ch.jotmoId, includeOptimistic: true }) as Extract<TeamWorkspaceEntry, { kind: 'group' }>).source.unreadCount).toBe(0)
+    expect(readTeamWorkspaceCache(account, ch.jotmoId, ch.teamRef)?.pinRows).toEqual([])
+
+    // Verify transient entry redaction strips plaintext previews cleanly.
+    const redactedPins = redactWorkspaceEntriesOnTransientFailure([revokedPin])
+    expect((redactedPins[0] as Extract<TeamWorkspaceEntry, { kind: 'group' }>).source.latestPreview).toBeUndefined()
+  })
+
+  it('catches cold-start cross-device team.group.read.changed arriving before initial folders resolve and coalesces bursty ACK refreshes', async () => {
+    const account = 'test:cold-start-fence'
+    const ch = teamChannel('team-cold', '冷启团队')
+    let folderCalls = 0
+    let releaseFirstFolders: ((folders: TeamWorkspaceFolder[]) => void) | undefined
+    const makeFolder = (unread: number): TeamWorkspaceFolder => ({
+      channel: ch,
+      activityAt: 2000,
+      preview: '消息',
+      unread,
+      effectiveUnread: unread,
+      hasMutedUnread: false,
+      groupCount: 1,
+      hasPublished: true,
+      groups: [{ sourceKey: 'arkme-chat-v1.cold-group', unread, effectiveUnread: unread, lastSeq: 10, hasPersonalMembership: false, isOwnerTeam: true }],
+    })
+    apiMock.mockImplementation(async (op: string) => {
+      if (op === 'team.app.workspace.request') {
+        folderCalls += 1
+        if (folderCalls === 1) return new Promise<TeamWorkspaceFolder[]>(resolve => { releaseFirstFolders = resolve })
+        return [makeFolder(0)]
+      }
+      if (op.startsWith('team.app.entries.')) return { schemaVersion: 2, items: [], hasMore: false }
+      return { items: [], hasMore: false }
+    })
+
+    stops.push(startTeamDirectory(account))
+    await vi.waitFor(() => expect(folderCalls).toBe(1))
+
+    // Cross-device read event arrives WHILE initial folders fetch is still in flight (hasTeamWorkspaceGroup is false!).
+    recordCrossDeviceTeamGroupRead(account, 'arkme-chat-v1.cold-group', 10)
+
+    // Initial folders fetch finally resolves with stale unread=3.
+    releaseFirstFolders?.([makeFolder(3)])
+
+    // Immediately projected as unread=0 (no stale flash) AND cold-start fence triggers 1 authoritative trailing refresh!
+    await vi.waitFor(() => expect(folderCalls).toBe(2))
+    expect(readTeamDirectory(account).workspaceFolders[0]?.unread).toBe(0)
+
+    // Active delegated conversation source opened at unread=3 with mention also immediately reflects cross-device read=10 -> unread=0!
+    const openedSource = delegatedGroupSource({
+      canonicalChatSourceKey: 'arkme-chat-v1.cold-group',
+      teamWorkspace: { ref: ch.teamRef, jotmoId: ch.jotmoId },
+      readSequence: 7,
+      latestSequence: 10,
+      unreadCount: 3,
+      hasUnreadMention: true,
+      unreadMentionKind: 'direct',
+    })
+    expect(projectDelegatedSourceRead(account, openedSource, { includeOptimistic: true })).toMatchObject({
+      readSequence: 10,
+      unreadCount: 0,
+      hasUnreadMention: false,
+    })
+
+    // Burst of 5 distinct ACKs while 1 folder refresh is in flight coalesces to single-flight + 1 trailing run (never aborts/storms).
+    let releaseBurstFirst: ((folders: TeamWorkspaceFolder[]) => void) | undefined
+    const callsBeforeBurst = folderCalls
+    apiMock.mockImplementation(async (op: string) => {
+      if (op === 'team.app.workspace.request') {
+        folderCalls += 1
+        if (folderCalls === callsBeforeBurst + 1) return new Promise<TeamWorkspaceFolder[]>(resolve => { releaseBurstFirst = resolve })
+        return [makeFolder(0)]
+      }
+      if (op.startsWith('team.app.entries.')) return { schemaVersion: 2, items: [], hasMore: false }
+      return { items: [], hasMore: false }
+    })
+    for (let seq = 11; seq <= 15; seq += 1) {
+      applyTeamGroupReadAck(account, 'arkme-chat-v1.cold-group', { effectiveReadSequence: seq, unreadCount: 0, latestSequence: seq }, { forceRefreshFolders: true, scopeKey: 'team:team-cold' })
+    }
+    expect(folderCalls).toBe(callsBeforeBurst + 1)
+    releaseBurstFirst?.([makeFolder(0)])
+    await vi.waitFor(() => expect(folderCalls).toBe(callsBeforeBurst + 2))
+    expect(folderCalls).toBe(callsBeforeBurst + 2)
   })
 
   it('folds owned team groups by canonicalChatSourceKey and produces deterministic tie ordering', () => {

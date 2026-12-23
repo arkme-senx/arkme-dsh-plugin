@@ -331,52 +331,114 @@ it('fences in-flight prewarm writes across eviction, protects paginated foregrou
  expect(host.textContent).toContain('客户群')
 })
 
-it('does not yank scroll position on background refresh, preserves pinRows on transient resolve-entries error, filters unrelated team events, and applies in-place read patch without stale revert',async()=>{
- const { patchTeamWorkspaceGroupRead } = await import('../src/client/team-workspace-cache.js')
- const unreadGroup = { ...group, canonicalChatSourceKey: 'arkme-chat-v1.group-1', unreadCount: 4, badgeUnreadCount: 4, readSequence: 6, latestSequence: 10 }
- const unreadPage: TeamWorkspacePage = {
+it('does not yank scroll position on background refresh, redacts pinRows preview on incomplete/transient resolve-entries, preserves multi-page pagination on read events, and reflects prewarm optimistic reads without stale revert',async()=>{
+ const { recordTeamGroupReadConfirmed, recordTeamGroupReadOptimistic } = await import('../src/client/team-group-read-sync.js')
+ const { writeTeamWorkspaceCache, resetTeamWorkspaceCache } = await import('../src/client/team-workspace-cache.js')
+ resetTeamWorkspaceCache({ clearPersisted: true })
+
+ const unreadGroup = { ...group, canonicalChatSourceKey: 'arkme-chat-v1.group-1', teamWorkspace: { ref: channel.teamRef, jotmoId: channel.jotmoId }, unreadCount: 4, badgeUnreadCount: 4, readSequence: 6, latestSequence: 10 }
+ const page2Group = { ...group, sourceKey: 'page2-scope', canonicalChatSourceKey: 'arkme-chat-v1.group-page2', teamWorkspace: { ref: channel.teamRef, jotmoId: channel.jotmoId }, displayName: '第二页群', unreadCount: 2, badgeUnreadCount: 2, readSequence: 3, latestSequence: 5 }
+ const page1: TeamWorkspacePage = {
   items: [
    { kind: 'group', key: 'group', activityAt: 300, source: unreadGroup, entryKey: 'group-pref', entryRef: 'group-pref-ref' },
    { kind: 'customer', key: 'customer-b', activityAt: 100, conversation: customer('ordinary', 100) },
+  ],
+  hasMore: true,
+  nextCursor: 'cursor-page-2',
+  complete: true,
+  resetRequired: false,
+  unavailableSources: [],
+ }
+ const page2: TeamWorkspacePage = {
+  items: [
+   { kind: 'group', key: 'group-page2', activityAt: 50, source: page2Group, entryKey: 'group-page2-pref', entryRef: 'group-page2-ref' },
   ],
   hasMore: false,
   complete: true,
   resetRequired: false,
   unavailableSources: [],
  }
- const pinnedGroup = { ...group, sourceKey: 'pinned-scope', canonicalChatSourceKey: 'arkme-chat-v1.pinned', displayName: '置顶远端群', unreadCount: 0 }
- const pinnedEntry = { kind: 'group' as const, key: 'pinned-group', activityAt: 50, source: pinnedGroup, entryKey: 'pinned-pref', entryRef: 'pinned-pref-ref' }
+ const pinnedGroup = { ...group, sourceKey: 'pinned-scope', canonicalChatSourceKey: 'arkme-chat-v1.pinned', teamWorkspace: { ref: channel.teamRef, jotmoId: channel.jotmoId }, displayName: '置顶远端群', latestPreview: '撤回前的敏感旧正文', unreadCount: 0 }
+ const pinnedEntry = { kind: 'group' as const, key: 'pinned-group', activityAt: 400, source: pinnedGroup, entryKey: 'pinned-pref', entryRef: 'pinned-pref-ref' }
  prefs['pinned-pref'] = { pinned: true, dismissed: false }
  vi.spyOn(teamDirectoryPreferences, 'workspacePins').mockReturnValue([{ kind: 'group', ref: 'pinned-pref-ref' } as never])
 
- let resolveEntriesShouldFail = false
+ let resolveEntriesMode: 'ok' | 'incomplete' | 'throw' | 'updated' = 'ok'
  let workspaceCalls = 0
+ let resolveEntriesCalls = 0
  let releaseStaleRefresh: ((p: TeamWorkspacePage) => void) | undefined
  call.mockImplementation(async (op, params) => {
   if (op === 'team.app.workspace') {
    workspaceCalls += 1
+   const cursor = (params as { cursor?: string })?.cursor
+   if (cursor === 'cursor-page-2') return page2
    if (workspaceCalls === 2) return new Promise<TeamWorkspacePage>(resolve => { releaseStaleRefresh = resolve })
-   if (workspaceCalls >= 3) return { ...unreadPage, items: [{ ...unreadPage.items[0]!, source: { ...unreadGroup, unreadCount: 0, badgeUnreadCount: 0, readSequence: 10 } } as never, unreadPage.items[1]!] }
-   return unreadPage
+   return page1
   }
-  if (op === 'team.app.workspace.request' && (params as { request?: { operation?: string } })?.request?.operation === 'resolve-entries') {
-   if (resolveEntriesShouldFail) throw new Error('transient network failure')
+  if (op === 'team.app.workspace.request' && (params as { request?: { operation?: string; entries?: Array<{ ref: string }> } })?.request?.operation === 'resolve-entries') {
+   resolveEntriesCalls += 1
+   const requestedRefs = ((params as { request?: { entries?: Array<{ ref: string }> } })?.request?.entries ?? []).map(e => e.ref)
+   if (requestedRefs.includes('group-page2-ref')) {
+    return {
+     items: [{ kind: 'group', key: 'group-page2', activityAt: 50, source: { ...page2Group, unreadCount: 1, badgeUnreadCount: 1, readSequence: 4, latestSequence: 5 }, entryKey: 'group-page2-pref', entryRef: 'group-page2-ref' }],
+     hasMore: false, complete: true, resetRequired: false, unavailableSources: [],
+    }
+   }
+   if (resolveEntriesMode === 'throw') throw new Error('transient network failure')
+   if (resolveEntriesMode === 'incomplete') return { items: [], hasMore: false, complete: false, resetRequired: false, unavailableSources: ['groups'] }
+   if (resolveEntriesMode === 'updated') return { items: [{ ...pinnedEntry, source: { ...pinnedGroup, latestPreview: '校验后的新正文' } }], hasMore: false, complete: true, resetRequired: false, unavailableSources: [] }
    return { items: [pinnedEntry], hasMore: false, complete: true, resetRequired: false, unavailableSources: [] }
   }
   return { schemaVersion: 2, items: [], hasMore: false }
  })
 
+ // Seed prewarm cache before mount to verify prewarm-initialized directory still reacts immediately to optimistic reads.
+ writeTeamWorkspaceCache('test:90', channel.jotmoId, channel.teamRef, { rows: page1.items, page: page1, source: 'prewarm', fetchedAt: Date.now() })
  teamDirectoryPreferences.setWorkspaceAvailable('test:90', true)
  await act(async () => root.render(<TeamWorkspaceDirectory accountKey="test:90" teamRef={channel.teamRef} channel={channel} selectedKey={unreadGroup.sourceKey} onBack={() => {}} />))
  expect(host.textContent).toContain('置顶远端群')
+ expect(host.textContent).toContain('撤回前的敏感旧正文')
  expect(host.textContent).toContain('4')
+
+ // Load page 2 via "加载更多" so multi-page pagination is active.
+ const loadMoreBtn = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('加载更多'))
+ expect(loadMoreBtn).toBeTruthy()
+ await act(async () => { loadMoreBtn!.click(); await Promise.resolve() })
+ expect(host.textContent).toContain('第二页群')
 
  // 1) Unrelated team group timeline event must NOT trigger workspace reload.
  const callsBeforeUnrelated = workspaceCalls
  await act(async () => { invalidateTeamWorkspace('test:90', 'arkme-chat-v1.other-team-group', 'timeline') })
  expect(workspaceCalls).toBe(callsBeforeUnrelated)
 
- // 2) Scroll position manually moved by user must NOT be yanked back when a background refresh completes.
+ // 2) Read ACK for page-2 group MUST NOT reload page 1 or discard page 2, and MUST NOT re-run pin resolve-entries!
+ const callsBeforeRead = workspaceCalls
+ const resolveCallsBeforeRead = resolveEntriesCalls
+ await act(async () => {
+  recordTeamGroupReadOptimistic('test:90', 'arkme-chat-v1.group-page2', { readSequence: 5, scopeKey: `team:${channel.jotmoId}` })
+ })
+ const page2Row = host.querySelector<HTMLElement>(`[data-team-group-source-key="${page2Group.sourceKey}"]`)
+ expect(page2Row?.textContent).not.toContain('2')
+ await act(async () => {
+  recordTeamGroupReadConfirmed('test:90', 'arkme-chat-v1.group-page2', { readSequence: 5, unreadCount: 0, latestSequence: 5, scopeKey: `team:${channel.jotmoId}` })
+  invalidateTeamWorkspace('test:90', 'arkme-chat-v1.group-page2', 'read')
+  await Promise.resolve()
+ })
+ expect(workspaceCalls).toBe(callsBeforeRead)
+ expect(resolveEntriesCalls).toBe(resolveCallsBeforeRead)
+ expect(host.textContent).toContain('第二页群')
+
+ // 3) Cross-device partial read on page-2 group uses single-entry resolve-entries without discarding page 2 or reloading page 1.
+ await act(async () => {
+  recordTeamGroupReadConfirmed('test:90', 'arkme-chat-v1.group-page2', { readSequence: 4, scopeKey: 'personal' })
+  invalidateTeamWorkspace('test:90', 'arkme-chat-v1.group-page2', 'read')
+  await Promise.resolve()
+ })
+ expect(workspaceCalls).toBe(callsBeforeRead)
+ expect(host.textContent).toContain('第二页群')
+
+ // 4) Scroll position manually moved by user must NOT be yanked back when a background refresh completes,
+ // AND optimistic read during an in-flight stale focus refresh must NOT flash unread=4 back when the stale response lands.
  const scrollArea = host.querySelector('[aria-label="团队会话列表"] [data-arkme-scroll-viewport], [role="tree"]')?.parentElement as HTMLElement | null
  if (scrollArea) {
   scrollArea.scrollTop = 240
@@ -387,25 +449,23 @@ it('does not yank scroll position on background refresh, preserves pinRows on tr
   vi.spyOn(selectedRow, 'getBoundingClientRect').mockReturnValue({ top: 0, bottom: 40, left: 0, right: 300, width: 300, height: 40, x: 0, y: 0, toJSON: () => ({}) })
  }
 
- // 3) Start background refresh #2 (stale unread=4 in flight), then patch read in-place AND emit read invalidation,
- // and simulate transient resolve-entries failure.
- resolveEntriesShouldFail = true
+ // Trigger focus refresh #2 (stale unread=4 in flight) with incomplete resolve-entries so pinned preview gets redacted.
+ resolveEntriesMode = 'incomplete'
  await act(async () => { window.dispatchEvent(new Event('focus')) })
  expect(workspaceCalls).toBe(2)
 
+ // Optimistically clear group-1 while stale request #2 is STILL in flight (before ACK).
  await act(async () => {
-  patchTeamWorkspaceGroupRead('test:90', 'arkme-chat-v1.group-1', { readSequence: 10, unreadCount: 0, latestSequence: 10 })
-  invalidateTeamWorkspace('test:90', 'arkme-chat-v1.group-1', 'read')
+  recordTeamGroupReadOptimistic('test:90', 'arkme-chat-v1.group-1', { readSequence: 10, scopeKey: `team:${channel.jotmoId}` })
  })
- // Green badge clears immediately (0ms) even while stale request #2 is still in flight.
  expect(selectedRow?.textContent).not.toContain('4')
 
- // When stale request #2 resolves with old unread=4, it must NOT flash 4 back before fresh request #3 completes.
- await act(async () => { releaseStaleRefresh?.(unreadPage); await Promise.resolve() })
- expect(workspaceCalls).toBe(3)
+ // When stale request #2 lands with old unread=4, SSOT overlay keeps badge at 0 (no flash back!).
+ await act(async () => { releaseStaleRefresh?.(page1); await Promise.resolve() })
  expect(selectedRow?.textContent).not.toContain('4')
- // Pinned row survived transient resolve-entries failure.
+ // Pinned row structure survived incomplete resolve-entries, but stale plaintext preview was redacted!
  expect(host.textContent).toContain('置顶远端群')
+ expect(host.textContent).not.toContain('撤回前的敏感旧正文')
  // User scroll position was NOT yanked back by background refresh.
  if (scrollArea) expect(scrollArea.scrollTop).toBe(240)
 })

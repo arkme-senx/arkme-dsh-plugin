@@ -90,9 +90,12 @@ it('delivers opaque Team change scope and retains conservative reconnect invalid
     await act(async()=>socket.onmessage?.({data:JSON.stringify({type:'reconcile',revision:3})} as MessageEvent<string>))
     expect(changed).toHaveBeenLastCalledWith('test:42',false,undefined)
     const privateCalls=changed.mock.calls.length
-    await act(async()=>socket.onmessage?.({data:JSON.stringify({type:'team-invalidated',revision:4,change:{kind:'team.group.source.changed'}})} as MessageEvent<string>))
-    await act(async()=>socket.onmessage?.({data:JSON.stringify({type:'team-invalidated',revision:5,change:{kind:'team.group.changed'}})} as MessageEvent<string>))
-    expect(workspace).toHaveBeenLastCalledWith('test:42',undefined)
+    await act(async()=>socket.onmessage?.({data:JSON.stringify({type:'team-invalidated',revision:4,change:{kind:'team.group.source.changed',canonicalChatSourceKey:'arkme-chat-v1.group-src'}})} as MessageEvent<string>))
+    expect(workspace).toHaveBeenLastCalledWith('test:42','arkme-chat-v1.group-src','source')
+    await act(async()=>socket.onmessage?.({data:JSON.stringify({type:'team-invalidated',revision:5,change:{kind:'team.group.timeline.changed',canonicalChatSourceKey:'arkme-chat-v1.group-tl'}})} as MessageEvent<string>))
+    expect(workspace).toHaveBeenLastCalledWith('test:42','arkme-chat-v1.group-tl','timeline')
+    await act(async()=>socket.onmessage?.({data:JSON.stringify({type:'team-invalidated',revision:6,change:{kind:'team.group.changed'}})} as MessageEvent<string>))
+    expect(workspace).toHaveBeenLastCalledWith('test:42',undefined,'membership')
     expect(changed).toHaveBeenCalledTimes(privateCalls)
   }finally{stop();stopWorkspace();await act(async()=>renderer?.unmount())}
 })

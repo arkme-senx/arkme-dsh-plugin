@@ -1,7 +1,7 @@
 // PARITY_SPEC: docs/feature-parity/team-group-owner.md (跨端对齐必读：桌面端团队工作区三层持久 SWR 缓存与安全清理围栏)
 import { stripPrivacyLockedChatPreview } from '../chat-policy-projection.js'
 import type { TeamGroupInvite, TeamWorkspaceEntry, TeamWorkspacePage, TeamWorkspaceFolder } from '../team-group-contract.js'
-import { applyTeamGroupReadToWorkspaceEntry, teamGroupCanonicalKey, type TeamGroupReadUpdate } from './team-group-read-sync.js'
+import { clearTeamGroupReadState, projectTeamWorkspaceEntry, teamGroupCanonicalKey } from './team-group-read-sync.js'
 
 export const TEAM_WORKSPACE_FRESH_MS = 30_000
 export const TEAM_WORKSPACE_PERSIST_TTL_MS = 24 * 60 * 60 * 1000
@@ -317,11 +317,12 @@ export function writeTeamWorkspaceCache(
     const oldest = bucket.entries.keys().next().value
     if (oldest !== undefined && oldest !== key) bucket.entries.delete(oldest)
   }
-  // Only persist authoritative, complete snapshots with a stable jotmoId to L2.
+  // Only persist authoritative, complete snapshots with a stable jotmoId to L2 (confirmed state only, never optimistic).
   if (stable && data.page.complete && !data.page.resetRequired) {
     const persisted = readPersistedAccount(accountKey, storage)
     persisted[key] = {
       rows: data.rows.slice(0, MAX_PERSISTED_ITEMS_PER_TEAM)
+        .map(row => projectTeamWorkspaceEntry(accountKey, row, { teamJotmoId: jotmoId, includeOptimistic: false }))
         .map(sanitizeRowForPersistence)
         .filter((item): item is TeamWorkspaceEntry => item !== undefined),
       complete: true,
@@ -345,6 +346,7 @@ export function updateTeamWorkspaceCachePins(
   const entry = accounts.get(accountKey)?.entries.get(key)
   if (!entry) return
   entry.pinRows = pinRows
+  entry.revision = ++globalCacheRevision
 }
 
 export function updateTeamWorkspaceCacheInvites(
@@ -375,81 +377,62 @@ export function hasCachedTeamWorkspaceGroup(
 }
 
 /**
- * In-place read-state patch across all L1 cached team workspaces containing this group.
- * Bumps account generation and marks matched teams dirty so pre-read in-flight fetches
- * cannot overwrite the cleared badge, and returns a rollback closure for failed optimistic reads.
+ * In-place authoritative update (or revocation removal when `replacement === undefined`)
+ * for a single group entry inside one team's workspace cache.
+ * Preserves multi-page rows/pagination cursors and persists only confirmed state (`includeOptimistic: false`).
  */
-export function patchTeamWorkspaceGroupRead(
+export function updateSingleTeamWorkspaceCacheGroup(
   accountKey: string,
+  jotmoId: string | undefined,
+  teamRef: string,
   canonicalGroupKey: string | undefined,
-  update: TeamGroupReadUpdate,
+  replacement: TeamWorkspaceEntry | undefined,
   storage?: Storage,
-): () => void {
-  const key = canonicalGroupKey?.trim()
-  if (!accountKey || !key) return () => {}
-  const bucket = accounts.get(accountKey)
-  if (!bucket) return () => {}
+): boolean {
+  const groupKey = canonicalGroupKey?.trim()
+  if (!accountKey || !groupKey) return false
+  const { key, stable } = stableTeamWorkspaceKey(jotmoId, teamRef)
+  const entry = accounts.get(accountKey)?.entries.get(key)
+  if (!entry) return false
 
-  const backups: Array<{
-    teamKey: string
-    expectedRevision: number
-    rows: TeamWorkspaceEntry[]
-    page: TeamWorkspacePage
-    pinRows: TeamWorkspaceEntry[]
-  }> = []
-  const persistedUpdates: Array<{ teamKey: string; entry: TeamWorkspaceCacheEntry }> = []
-
-  for (const [teamKey, entry] of bucket.entries) {
-    let rowsChanged = false
-    const nextRows = entry.rows.map(row => {
-      const next = applyTeamGroupReadToWorkspaceEntry(row, key, update)
-      if (next !== row) rowsChanged = true
-      return next
-    })
-    let pinsChanged = false
-    const nextPins = entry.pinRows.map(row => {
-      const next = applyTeamGroupReadToWorkspaceEntry(row, key, update)
-      if (next !== row) pinsChanged = true
-      return next
-    })
-    if (!rowsChanged && !pinsChanged) continue
-
-    const previousRows = entry.rows
-    const previousPage = entry.page
-    const previousPins = entry.pinRows
-    const nextRevision = ++globalCacheRevision
-    const nextPage: TeamWorkspacePage = rowsChanged ? { ...entry.page, items: nextRows } : entry.page
-
-    entry.rows = rowsChanged ? nextRows : entry.rows
-    entry.page = nextPage
-    entry.pinRows = pinsChanged ? nextPins : entry.pinRows
-    entry.revision = nextRevision
-    entry.dirty = true
-
-    backups.push({
-      teamKey,
-      expectedRevision: nextRevision,
-      rows: previousRows,
-      page: previousPage,
-      pinRows: previousPins,
-    })
-    if (update.optimistic !== true && teamKey.startsWith('jotmo:') && nextPage.complete && !nextPage.resetRequired) {
-      persistedUpdates.push({ teamKey, entry })
+  let rowsChanged = false
+  const nextRows: TeamWorkspaceEntry[] = []
+  for (const row of entry.rows) {
+    if (row.kind === 'group' && teamGroupCanonicalKey(row.source) === groupKey) {
+      rowsChanged = true
+      if (replacement !== undefined) nextRows.push(replacement)
+    } else {
+      nextRows.push(row)
     }
   }
 
-  if (backups.length === 0) return () => {}
+  let pinsChanged = false
+  const nextPins: TeamWorkspaceEntry[] = []
+  for (const row of entry.pinRows) {
+    if (row.kind === 'group' && teamGroupCanonicalKey(row.source) === groupKey) {
+      pinsChanged = true
+      if (replacement !== undefined) nextPins.push(replacement)
+    } else {
+      nextPins.push(row)
+    }
+  }
 
-  globalGeneration += 1
-  bucket.generation = globalGeneration
+  if (!rowsChanged && !pinsChanged) return false
+  if (rowsChanged) {
+    entry.rows = nextRows
+    entry.page = { ...entry.page, items: nextRows }
+  }
+  if (pinsChanged) {
+    entry.pinRows = nextPins
+  }
+  entry.revision = ++globalCacheRevision
 
-  if (persistedUpdates.length > 0) {
+  if (stable && rowsChanged && entry.page.complete && !entry.page.resetRequired) {
     const persisted = readPersistedAccount(accountKey, storage)
-    let persistedChanged = false
-    for (const { teamKey, entry } of persistedUpdates) {
-      if (!(teamKey in persisted)) continue
-      persisted[teamKey] = {
+    if (key in persisted) {
+      persisted[key] = {
         rows: entry.rows.slice(0, MAX_PERSISTED_ITEMS_PER_TEAM)
+          .map(row => projectTeamWorkspaceEntry(accountKey, row, { teamJotmoId: jotmoId, includeOptimistic: false }))
           .map(sanitizeRowForPersistence)
           .filter((item): item is TeamWorkspaceEntry => item !== undefined),
         complete: true,
@@ -457,35 +440,75 @@ export function patchTeamWorkspaceGroupRead(
         teamRef: entry.teamRef,
         savedAt: entry.fetchedAt,
       }
-      persistedChanged = true
-    }
-    if (persistedChanged) writePersistedAccount(accountKey, persisted, storage)
-  }
-
-  for (const backup of backups) {
-    notify(accountKey, backup.teamKey)
-  }
-
-  return () => {
-    const currentBucket = accounts.get(accountKey)
-    if (!currentBucket) return
-    for (const backup of backups) {
-      const entry = currentBucket.entries.get(backup.teamKey)
-      if (!entry || entry.revision !== backup.expectedRevision) continue
-      entry.rows = backup.rows
-      entry.page = backup.page
-      entry.pinRows = backup.pinRows
-      entry.revision = ++globalCacheRevision
-      entry.dirty = true
-      notify(accountKey, backup.teamKey)
+      writePersistedAccount(accountKey, persisted, storage)
     }
   }
+
+  notify(accountKey, key)
+  return true
 }
 
-export function markTeamWorkspaceCacheDirty(accountKey: string, _canonicalGroupKey?: string): void {
+/**
+ * Persist confirmed-only (`includeOptimistic: false`) read projection for a single canonical
+ * group into existing L2 localStorage team snapshots without touching L1 rows or writing
+ * any concurrent unconfirmed optimistic read from another group.
+ */
+export function syncPersistedTeamWorkspaceGroupRead(
+  accountKey: string,
+  canonicalGroupKey: string | undefined,
+  storage?: Storage,
+): void {
+  const groupKey = canonicalGroupKey?.trim()
+  if (!accountKey || !groupKey) return
+  const persisted = readPersistedAccount(accountKey, storage)
+  let changed = false
+  for (const [teamKey, snap] of Object.entries(persisted)) {
+    const teamJotmoId = teamKey.startsWith('jotmo:') ? teamKey.slice('jotmo:'.length) : undefined
+    let snapChanged = false
+    const nextRows = snap.rows.map(row => {
+      if (row.kind !== 'group' || teamGroupCanonicalKey(row.source) !== groupKey) return row
+      const projected = projectTeamWorkspaceEntry(accountKey, row, { teamJotmoId, includeOptimistic: false })
+      if (projected !== row) snapChanged = true
+      return projected
+    })
+    if (!snapChanged) continue
+    persisted[teamKey] = {
+      ...snap,
+      rows: nextRows
+        .map(sanitizeRowForPersistence)
+        .filter((item): item is TeamWorkspaceEntry => item !== undefined),
+    }
+    changed = true
+  }
+  if (changed) writePersistedAccount(accountKey, persisted, storage)
+}
+
+export function markTeamWorkspaceCacheDirty(
+  accountKey: string,
+  canonicalGroupKey?: string,
+  options?: { readOnly?: boolean | undefined },
+): void {
   if (!accountKey) return
-  globalGeneration += 1
   const bucket = accounts.get(accountKey)
+  const key = canonicalGroupKey?.trim()
+  if (options?.readOnly === true && key) {
+    if (!bucket) return
+    let anyMatched = false
+    for (const entry of bucket.entries.values()) {
+      const hasGroup = entry.rows.some(row => row.kind === 'group' && teamGroupCanonicalKey(row.source) === key)
+        || entry.pinRows.some(row => row.kind === 'group' && teamGroupCanonicalKey(row.source) === key)
+      if (hasGroup) {
+        entry.dirty = true
+        anyMatched = true
+      }
+    }
+    if (anyMatched) {
+      globalGeneration += 1
+      bucket.generation = globalGeneration
+    }
+    return
+  }
+  globalGeneration += 1
   if (!bucket) return
   // Bump account generation so any pre-SSE in-flight load/prewarm cannot overwrite dirty=false
   // with stale data, and invalidate all cached teams for this account because a group can span
@@ -532,6 +555,7 @@ export function clearTeamWorkspaceCache(
 ): void {
   if (!accountKey) return
   globalGeneration += 1
+  clearTeamGroupReadState(accountKey)
   const bucket = accounts.get(accountKey)
   if (bucket) {
     bucket.generation = globalGeneration
@@ -552,6 +576,7 @@ export function resetTeamWorkspaceCache(
   options?: { clearPersisted?: boolean | undefined; storage?: Storage | undefined },
 ): void {
   globalGeneration += 1
+  clearTeamGroupReadState()
   accounts.clear()
   prewarmInFlight.clear()
   if (options?.clearPersisted) {
