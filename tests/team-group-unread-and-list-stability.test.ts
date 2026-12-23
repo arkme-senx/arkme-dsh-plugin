@@ -989,10 +989,35 @@ describe('end-to-end team group read sync across folders, L1/L2 workspace cache,
       knownLatestSequence: 18,
     })).toBe(true)
 
-    // 2) Real cross-device SSE event WITH confirmed sequence=18 advances cursor and clears unread to 0!
+    // 2) Real cross-device SSE event WITH confirmed sequence=18 advances cursor, clears unread to 0, and syncs L2 persisted workspace cache!
+    const persistedEntry: TeamWorkspaceEntry = {
+      kind: 'group',
+      key: 'w-r6-pure',
+      activityAt: 2000,
+      entryKey: 'ek-r6-pure',
+      entryRef: 'er-r6-pure',
+      source: delegatedGroupSource({
+        canonicalChatSourceKey: 'arkme-chat-v1.r6-pure-team',
+        teamWorkspace: { ref: ch.teamRef, jotmoId: ch.jotmoId },
+        readSequence: 15,
+        latestSequence: 18,
+        unreadCount: 3,
+      }),
+    }
+    writeTeamWorkspaceCache(account, ch.jotmoId, ch.teamRef, {
+      rows: [persistedEntry],
+      page: { items: [persistedEntry], hasMore: false, complete: true, resetRequired: false, unavailableSources: [] },
+      source: 'foreground',
+    })
     serverUnread = 0
     recordCrossDeviceTeamGroupRead(account, 'arkme-chat-v1.r6-pure-team', 18)
     expect(getTeamGroupConfirmedCursor(account, 'arkme-chat-v1.r6-pure-team')).toBe(18)
     expect(readTeamDirectory(account).workspaceFolders[0]?.unread).toBe(0)
+    // Simulate restart (clear L1 + read overlay, re-hydrate from L2 persisted storage) -> unread stays 0!
+    resetTeamWorkspaceCache({ clearPersisted: false })
+    const rehydrated = readTeamWorkspaceCache(account, ch.jotmoId, ch.teamRef)
+    const rehydratedGroup = rehydrated?.rows[0] as Extract<TeamWorkspaceEntry, { kind: 'group' }> | undefined
+    expect(rehydratedGroup?.source.unreadCount).toBe(0)
+    expect(rehydratedGroup?.source.readSequence).toBe(18)
   })
 })

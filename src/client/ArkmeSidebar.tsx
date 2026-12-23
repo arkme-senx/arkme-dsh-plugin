@@ -3990,7 +3990,7 @@ export function ArkmeSurface({
     if (current.unreadCount > 0 && current.readSequence !== undefined
       && unreadEntryAttempt.current !== visibleUnreadLocateKey) return
     const previous = lastReadAckRef.current
-    const lastSubmittedSequence = previous?.queue === readAckQueue && !previous.failed ? previous.sequence : undefined
+    const lastSubmittedSequence = previous?.queue === readAckQueue ? previous.sequence : undefined
     const hasOptimistic = !isDelegated && arkmeChatDirectory.hasOptimisticRead(source.sourceRef, source.sourceKey, readSequence)
     if (!shouldAdvanceConversationRead({
       readSequence,
@@ -4004,10 +4004,13 @@ export function ArkmeSurface({
     })) return
     const ack = { queue: readAckQueue, sequence: readSequence, failed: false }
     lastReadAckRef.current = ack
-    const newlyRead = coverage && coverage.through === current.readSequence
+    const confirmedCurrent = isDelegated
+      ? projectDelegatedSourceRead(authenticatedAccountKey, source, { includeOptimistic: false })
+      : current
+    const newlyRead = coverage && coverage.through === confirmedCurrent.readSequence
       ? coverage.counts[readSequence - coverage.from] : undefined
-    const partialUnreadCount = isDelegated && newlyRead !== undefined && newlyRead > 0 && newlyRead < current.unreadCount
-      ? current.unreadCount - newlyRead
+    const partialUnreadCount = isDelegated && newlyRead !== undefined && newlyRead > 0 && newlyRead < confirmedCurrent.unreadCount
+      ? confirmedCurrent.unreadCount - newlyRead
       : undefined
     const rollbackTeamGroupRead = source.kind === 'group_chat'
       ? markTeamGroupReadOptimistic(authenticatedAccountKey, canonicalKey, readSequence, {

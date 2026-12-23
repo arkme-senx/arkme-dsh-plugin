@@ -129,7 +129,13 @@ export function recordCrossDeviceTeamGroupRead(
   const key = canonicalSourceKey?.trim()
   if (!accountKey || !key) return
   if (sequence !== undefined && Number.isSafeInteger(sequence) && sequence > 0) {
-    recordTeamGroupReadConfirmed(accountKey, key, { readSequence: sequence })
+    const result = recordTeamGroupReadConfirmed(accountKey, key, { readSequence: sequence })
+    if (result.changed) {
+      if (accountKey === account && snapshot.workspaceFolders.length > 0) {
+        writeCachedTeamWorkspaceFolders(accountKey, projectTeamWorkspaceFolders(accountKey, snapshot.workspaceFolders, { includeOptimistic: false }))
+      }
+      syncPersistedTeamWorkspaceGroupRead(accountKey, key)
+    }
   }
   if (hasTeamWorkspaceGroup(accountKey, key)) {
     invalidateTeamWorkspace(accountKey, key, 'read')
