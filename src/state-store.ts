@@ -379,9 +379,12 @@ function normalizedPending(value: unknown): ArkmePendingWrite[] {
     const captureContext = normalizedCaptureContext(source.captureContext)
     const excerpt = readRecordExcerpt(source.excerpt, source.textContent)
     if (source.excerpt !== undefined && !excerpt) throw new Error('摘录待发送数据损坏，已停止恢复，请保留原文件')
+    const textFormat = source.textFormat === 'markdown' ? 'markdown' as const
+      : source.textFormat === 'plain' ? 'plain' as const : undefined
     result.push({
       recordUid: source.recordUid,
       textContent: source.textContent,
+      ...(textFormat === undefined ? {} : { textFormat }),
       ...(excerpt?{excerpt}:{}),
       createdAtMillis: typeof source.createdAtMillis === 'number' ? source.createdAtMillis : 0,
       sendAtMillis: typeof source.sendAtMillis === 'number' ? source.sendAtMillis : 0,
@@ -942,7 +945,9 @@ export class ArkmeStateStore {
       if (drafts[key]?.draftRevision !== expectedRevision) return
       const entries = recordReeditSubmissionEntries(state, userId)
       const job = entries[key]
-      if (job && ['pending', 'committing', 'uncertain'].includes(job.state)) throw new ArkmeRecordReeditDraftConflict('这条快记仍在保存或核对，暂不能放弃')
+      if (job && ['pending', 'committing', 'uncertain'].includes(job.state) && sameRecordReeditDraft(drafts[key]!, job.draft)) {
+        throw new ArkmeRecordReeditDraftConflict('这条快记仍在保存或核对，暂不能放弃')
+      }
       if (job?.state === 'failed') delete entries![key]
       delete drafts[key]
       const collection = state.recordReeditDraftsByUser as Record<string, unknown>

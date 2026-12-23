@@ -728,30 +728,12 @@ describe('Team App owner adapter', () => {
     const members = await f.service.execute('team.app.members', { teamRef: c.teamRef }) as TeamMembers
     expect(members.items[0]?.canRemove).toBe(true)
     expect(members).toMatchObject({totalCount:1,membershipRevision:2,canAddMembers:true})
-    expect(members.items[0]?.codexSync).toEqual({state:'unavailable',reason:'unsupported'})
     const refreshed = await f.service.execute('team.app.members', { teamRef: c.teamRef }) as TeamMembers
     expect(refreshed.items[0]?.userRef).not.toBe(members.items[0]?.userRef)
     expect(refreshed.items[0]?.key).toBe(members.items[0]?.key)
     expect(JSON.stringify(members)).not.toContain('user_id')
     await f.service.execute('team.app.member.remove', { userRef: members.items[0]!.userRef })
     expect(f.requests.at(-1)?.body).toEqual({ team_id: channel.team_id, target_user_id: 11 })
-  })
-  it('passes only validated member sync status without additional member-by-member calls', async () => {
-    const f = fixture(path => path.endsWith('official-feedback-target') ? channel : path.endsWith('members/snapshot') ? { items: [
-      { user_id: 11, display_name: '甲', role: 3, codex_sync: {version:1,state:'enabled',has_conversations:false,can_view_conversations:true,private_path:'/private'} },
-      { user_id: 12, display_name: '乙', role: 3, codex_sync: {version:1,state:'not_connected',has_conversations:false,can_view_conversations:false} },
-      { user_id: 13, display_name: '丙', role: 3, codex_sync: {version:1,state:'enabled',has_conversations:0,can_view_conversations:'true'} },
-    ], member_count: 3, membership_revision: 2, can_add_members: true, has_more: false } : { teams: [{ ...channel, role: 1 }] })
-    const c = await f.service.execute('team.app.official', {}) as TeamChannel
-    const result = await f.service.execute('team.app.members', {teamRef:c.teamRef,avatarMode:'deferred'}) as TeamMembers
-    expect(result.items.map(item => item.codexSync)).toEqual([
-      {state:'enabled',hasConversations:false,canViewConversations:true},
-      {state:'not_connected',hasConversations:false,canViewConversations:false},
-      {state:'unavailable',reason:'invalid'},
-    ])
-    expect(JSON.stringify(result)).not.toContain('/private')
-    expect(f.requests.filter(r => r.path.includes('members/snapshot'))).toHaveLength(1)
-    expect(f.requests.some(r => r.path.includes('connection/status'))).toBe(false)
   })
   it('preserves optional profile avatars and unavailable identity without changing member authority', async () => {
     const f = fixture(path => path.endsWith('official-feedback-target') ? channel : path.endsWith('members/snapshot') ? {
@@ -1519,4 +1501,128 @@ it.each([403,500])('does not hide HTTP %s as a missing workspace or group capabi
   const f = fixture(() => new Response('failed', { status }))
   await expect(f.service.execute('team.app.group.join-context', { sourceRef: 'group' })).rejects.not.toMatchObject({ code: 'team-group-backend-pending' })
   await expect(f.service.execute('team.app.workspace.folders', {})).rejects.not.toMatchObject({ code: 'team-workspace-unsupported' })
+})
+
+describe('team channel avatar CDN policy, phone_avatar fallback, zero-hard-expiry SWR, and bootstrap hydration', () => {
+  it('allows WeChat avatar CDN hosts in team.app.image and rejects untrusted hosts', async () => {
+    const wxUrl = 'https://thirdwx.qlogo.cn/mmopen/vi_32/test-wx-avatar/132'
+    const f = fixture(path => path === '/mmopen/vi_32/test-wx-avatar/132'
+      ? new Response('wx-image-bytes', { headers: { 'content-type': 'image/jpeg', etag: '"wx-etag-1"' } })
+      : { channel, conversation: { ...conversation, side: 'team', visitor: { nickname: '雷敏', avatar_url: wxUrl } } })
+    const opened = await open(f)
+    expect(opened.conversation?.visitor?.imageRef).toBeTruthy()
+    const img = await f.service.execute('team.app.image', { imageRef: opened.conversation!.visitor!.imageRef }) as { base64: string; mimeType: string }
+    expect(img.mimeType).toBe('image/jpeg')
+    expect(Buffer.from(img.base64, 'base64').toString()).toBe('wx-image-bytes')
+
+    const fBad = fixture(() => ({
+      channel,
+      conversation: { ...conversation, side: 'team', visitor: { nickname: '异常', avatar_url: 'https://evil.example.com/x.png' } },
+    }))
+    const openedBad = await open(fBad)
+    await expect(fBad.service.execute('team.app.image', { imageRef: openedBad.conversation!.visitor!.imageRef })).rejects.toMatchObject({
+      code: 'team-reference-invalid',
+    })
+  })
+
+  it('projects validated avatar_fallback phone_avatar:// onto TeamIdentity while dropping default/invalid fallbacks', async () => {
+    const f = fixture(path => path.endsWith('/conversations/list')
+      ? {
+          items: [
+            { ...conversation, conversation_uid: 'c-phone', side: 'team', visitor: { nickname: '即我用户1401', avatar_url: '', avatar_fallback: 'phone_avatar://v1/11/01' } },
+            { ...conversation, conversation_uid: 'c-def', side: 'team', visitor: { nickname: '普通用户', avatar_url: '', avatar_fallback: 'phone_avatar://v1/default' } },
+          ],
+          has_more: false,
+        }
+      : { channel, conversation })
+    const page = await f.service.execute('team.app.conversations', { side: 'team' }) as { items: TeamConversation[] }
+    expect(page.items[0]?.visitor?.imageRef).toBeUndefined()
+    expect(page.items[0]?.visitor?.avatarFallback).toEqual({ kind: 'phone_default', colorIndex: 11, label: '01' })
+    expect(page.items[1]?.visitor?.imageRef).toBeUndefined()
+    expect(page.items[1]?.visitor?.avatarFallback).toBeUndefined()
+  })
+
+  it('serves cached team avatars older than 24h immediately and silently revalidates with If-None-Match 304', async () => {
+    const ossUrl = 'https://jotmo-userfiles.senguo.me/u/11/old-avatar.png?Signature=sig1'
+    const staleTouchedAt = Date.now() - 48 * 60 * 60_000
+    const cache = new Map<string, { image: import('../src/types.js').ArkmeImageBytes; touchedAt: number }>()
+    let validators: Record<string, { validatedAt: number; etag?: string; lastModified?: string }> = {}
+    let remoteCalls = 0
+    let seenIfNoneMatch: string | null = null
+
+    const f = fixture(path => {
+      if (path === '/u/11/old-avatar.png') {
+        remoteCalls += 1
+        seenIfNoneMatch = f.requests.at(-1)?.headers.get('if-none-match') ?? null
+        if (remoteCalls === 1) {
+          return new Response('cached-old-png', { headers: { 'content-type': 'image/png', etag: '"oss-v1"' } })
+        }
+        return new Response(null, { status: 304, headers: { etag: '"oss-v1"' } })
+      }
+      return { channel: { ...channel, avatar_url: ossUrl }, conversation }
+    })
+    Object.assign(f.runtime.stateStore, {
+      readAvatarCacheEntry: async (user: number, key: string) => cache.get(`${user}:${key}`),
+      writeAvatarCache: async (user: number, key: string, image: import('../src/types.js').ArkmeImageBytes) => {
+        cache.set(`${user}:${key}`, { image, touchedAt: Date.now() })
+      },
+      teamAvatarValidators: async (_scope: string, next?: typeof validators) => {
+        if (next !== undefined) validators = { ...next }
+        return { ...validators }
+      },
+    })
+
+    const opened = await open(f)
+    // Prime cache with initial fetch and then backdate both touchedAt and validator >24h.
+    await f.service.execute('team.app.image', { imageRef: opened.channel.imageRef })
+    expect(remoteCalls).toBe(1)
+    for (const [k, entry] of cache.entries()) {
+      cache.set(k, { ...entry, touchedAt: staleTouchedAt })
+    }
+    for (const k of Object.keys(validators)) {
+      validators[k] = { ...validators[k]!, validatedAt: staleTouchedAt }
+    }
+
+    // Must return cached bytes immediately despite >24h age on a fresh service instance.
+    const restarted = new TeamAppService(f.runtime, f.avatars)
+    const hit = await restarted.execute('team.app.image', { imageRef: opened.channel.imageRef }) as { base64: string; mimeType: string }
+    expect(Buffer.from(hit.base64, 'base64').toString()).toBe('cached-old-png')
+
+    // Allow background conditional revalidation task to settle.
+    await new Promise(resolve => setTimeout(resolve, 40))
+    expect(remoteCalls).toBe(2)
+    expect(seenIfNoneMatch).toBe('"oss-v1"')
+    const validatorKey = Object.keys(validators)[0]!
+    expect(validators[validatorKey]!.validatedAt).toBeGreaterThan(staleTouchedAt)
+  })
+
+  it('reads cached team manifest avatars for bootstrap hydration with zero network requests', async () => {
+    const ossUrl = 'https://jotmo-userfiles.senguo.me/u/11/boot.webp'
+    const cache = new Map<string, { image: import('../src/types.js').ArkmeImageBytes; touchedAt: number }>()
+    let manifest: Array<{ ref: string; key: string }> = []
+    const f = fixture(path => path === '/u/11/boot.webp'
+      ? new Response('boot-thumb-webp', { headers: { 'content-type': 'image/webp' } })
+      : { channel: { ...channel, avatar_url: ossUrl }, conversation })
+    Object.assign(f.runtime.stateStore, {
+      teamAvatarManifest: async (_scope: string, side: string) => (side === 'team' ? manifest : []),
+      readAvatarCacheEntry: async (user: number, k: string) => cache.get(`${user}:${k}`),
+      writeAvatarCache: async (user: number, k: string, image: import('../src/types.js').ArkmeImageBytes) => {
+        cache.set(`${user}:${k}`, { image, touchedAt: Date.now() })
+      },
+    })
+    const opened = await open(f)
+    const key = opened.channel.imageKey!
+    const ref = opened.channel.imageRef!
+    await f.service.execute('team.app.image', { imageRef: ref })
+    manifest = [{ ref, key }]
+
+    const beforeRequests = f.requests.length
+    const hydrated = await f.service.readCachedBootstrapAvatars({ userId: 90, accessToken: 'app-token', refreshToken: 'app-refresh' })
+    expect(f.requests.length).toBe(beforeRequests)
+    expect(hydrated[key]).toEqual({
+      mediaType: 'image/webp',
+      bytes: Buffer.from('boot-thumb-webp').byteLength,
+      dataBase64: Buffer.from('boot-thumb-webp').toString('base64'),
+    })
+  })
 })

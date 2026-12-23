@@ -1866,6 +1866,8 @@ recordingAnalysisV1?: true
     /** Group owners can withdraw peer messages, remove members, and manage future join restrictions. */
     groupOwnerGovernance?: true
     markdownQuickNotes?: true
+    /** Plain-text record creation and source text sends honor textFormat='markdown'. */
+    markdownTextSendV1?: true
     markdownLongArticles?: true
     richContentRead: boolean
     richContentSend: boolean
@@ -1899,9 +1901,6 @@ recordingAnalysisV1?: true
     teamMembers?: true
     /** Explicit create and join-by-Jotmo-ID Team governance is available. */
     teamGovernance?: true
-    /** Private, local-only Codex task activity journal. */
-    teamCodexLocal?: true
-    codexWorkRecordsV1?:true
     /** Extension-level icon upload and same-origin rendering are available. */
     extensionIcons?: true
     /** Extension-level preview gallery SDK and Tool mutations are available. */
@@ -3763,6 +3762,8 @@ export interface ArkmeRecordingTranscriptItem {
   speakerLabel: string
   /** Opaque image reference for a speaker already associated with an Arkme user. */
   speakerAvatarRef?: string
+  /** True while local diarization tracks await cross-recording speaker clustering/matching. */
+  speakerProvisional?: boolean
   isSelf: boolean
   isBackground: boolean
   text: string
@@ -3804,6 +3805,8 @@ export interface ArkmeRecordingWorkbenchItem {
   speakerColorIndex: number
   speakerLabel: string
   speakerAvatarRef?: string
+  /** True while local diarization tracks await cross-recording speaker clustering/matching. */
+  speakerProvisional?: boolean
   canBindSpeaker: boolean
   isSelf: boolean
   /** Explicit recording attribution, independent of isSelf (speaker identity). Optional for legacy payloads. */
@@ -4180,7 +4183,7 @@ export interface ArkmeRecordingSurfaceState {
 }
 
 export type ArkmeRecordingOverviewItem = Pick<ArkmeRecordingWorkbenchItem,
-  'itemId' | 'itemRef' | 'originKey' | 'startAtMillis' | 'endAtMillis' | 'speakerKey' | 'speakerLabel' | 'speakerColorIndex' | 'speakerAvatarRef' | 'isBackground' | 'recordingBelongsToViewer' | 'playable' | 'activeRanges' | 'activeRangesComplete'> & {
+  'itemId' | 'itemRef' | 'originKey' | 'startAtMillis' | 'endAtMillis' | 'speakerKey' | 'speakerLabel' | 'speakerColorIndex' | 'speakerAvatarRef' | 'speakerProvisional' | 'isBackground' | 'recordingBelongsToViewer' | 'playable' | 'activeRanges' | 'activeRangesComplete'> & {
     textPreview?: string
     textCount?: number
   }
@@ -4833,6 +4836,11 @@ export type ArkmeChatClientEvent = {
   change?: import('./team-app-contract.js').TeamMessageChangeHint
   receiptOnly?: boolean
 } | {
+  type: 'self-profile-updated'
+  revision: number
+  accountScope: string
+  snapshot: ArkmeUserProfileSnapshot
+} | {
   type: 'directory-update'
   revision: number
   page: ArkmeSourceList
@@ -4924,7 +4932,7 @@ export type ArkmeChatClientEvent = {
 } | {
   type: 'projection-invalidated'
   revision: number
-  projection: 'chat_extensions' | 'team_codex' | 'message_annotations' | 'dsh_annotations' | 'offline_context' | 'official_notification' | 'miniapp_notifications' | 'docs_notifications' | 'recording_favorites' | 'record' | 'self_role' | 'topic-directory' | 'chat.direct_message_admission'
+  projection: 'chat_extensions' | 'message_annotations' | 'dsh_annotations' | 'offline_context' | 'official_notification' | 'miniapp_notifications' | 'docs_notifications' | 'recording_favorites' | 'record' | 'self_role' | 'topic-directory' | 'chat.direct_message_admission'
   /** Confirmed content-only writes may retain visible topic counts while revalidating. */
   retainTopicCounts?: boolean
   /** The connection reconcile event already owns the group interaction refresh. */
@@ -4956,6 +4964,9 @@ export type ArkmeChatClientEvent = {
   sourceRef: string
   sourceKind?: 'private_chat' | 'group_chat'
   sourceKey?: string
+  delegated?: boolean
+  teamJotmoId?: string
+  delegatedSourceKey?: string
   effectiveReadSequence: number
   unreadCount: number
   mention?: NonNullable<ArkmeSourceReadResult['mention']>
@@ -5014,9 +5025,6 @@ export type ArkmePluginOperation =
   | 'recordings.voice-triggers'
   | 'recordings.voice-triggers.rules.set'
   | 'recordings.voice-triggers.decide'
- | 'codex.image.read'
- | 'codex.work-records'
- | 'codex.copy-link'
   | 'recordings.strategies'
   | 'recordings.strategies.start'
   | 'recordings.strategies.preference.set'
@@ -5151,12 +5159,6 @@ export type ArkmePluginOperation =
   | 'team.list'
   | 'team.resolve'
   | 'team.members.list'
-  | 'team.codex.state'
-  | 'team.codex.entry-availability'
-  | 'team.codex.invite'
-  | 'team.codex.events'
-  | 'team.codex.image'
-  | 'team.codex.change'
   | 'team.create'
   | 'team.join-by-jotmo-id'
   | 'remote.desktops.list'
@@ -5795,12 +5797,6 @@ export type ArkmeHostOperation = ArkmePluginOperation
   | 'app.migration.cancel'
   | 'app.migration.install' | 'app.migration.reveal'
   | 'app.migration.dismiss'
-  | 'codex.forward'
-  | 'codex.copy-link'
-  | 'codex.work-records'
-  | 'codex.local-mark.capabilities'
-  | 'codex.local-mark.list'
-  | 'codex.local-mark.change'
   | 'native-chat.forward'
   | 'native-chat.copy-link'
   | 'native-chat.annotations'

@@ -37,15 +37,18 @@ import { ArkmePinnedCorner } from './ArkmePinnedCorner.js'
 import { ArkmePresenceDot } from './ArkmePresenceDot.js'
 import { effectiveArkmeCounterpartPresence } from '../presence.js'
 import { useHarnessActivity } from './use-harness-activity.js'
-import { useCodexEntryAvailability } from './redesign/contacts/use-codex-entry-availability.js'
-import { CodexActivityLabel } from './redesign/contacts/CodexActivityPreview.js'
-import { useCodexActivity } from './redesign/contacts/use-codex-activity.js'
-import { codexActivityAtMillis, type CodexActivitySnapshot } from './redesign/contacts/codex-activity.js'
 import { watchHarnessSessionHover } from './harness-session-hover.js'
 import { nextArkmeUnreadConversation } from '../conversation-attention.js'
 import { ArkmeDirectoryWindow } from './ArkmeDirectoryWindow.js'
+import { ArkmeDingTalkArchiveDirectory } from './ArkmeDingTalkArchiveDirectory.js'
 import { ArkmeDingTalkArchiveSidebarEntry } from './ArkmeDingTalkArchiveSidebarEntry.js'
-import { useDingTalkArchiveSummary } from './dingtalk-archive-store.js'
+import {
+  dingTalkArchiveDirectoryStore,
+  dingTalkArchivePinPreferences,
+  useDingTalkArchiveDirectory,
+  useDingTalkArchiveDirectoryPin,
+  useDingTalkArchiveSummary,
+} from './dingtalk-archive-store.js'
 import { ArkmeConversationRemovalFeedback, ArkmeConversationRemovalStyles, conversationRemovalRowStyle } from './ArkmeConversationRemovalFeedback.js'
 import { useConversationRemovalFeedback } from './use-conversation-removal-feedback.js'
 import { ArkmeOverlayScrollArea } from './ArkmeOverlayScrollArea.js'
@@ -678,17 +681,6 @@ export function DeepSeekHarnessRow({ selected, onClick, accountScope, hoverEnabl
   </button>
 }
 
-export function CodexDirectoryRow({ selected, snapshot, onClick }: { selected: boolean; snapshot?: CodexActivitySnapshot | undefined; onClick(): void }) {
-  return <button type="button" role="treeitem" aria-label="Codex" aria-selected={selected} data-arkme-codex-entry
-    style={{ ...styles.chatRow, ...(selected ? styles.chatRowActive : {}) }} onClick={onClick}>
-    <span style={styles.avatar} aria-hidden><span className="arkme-codex-glyph">&gt;_</span></span>
-    <span data-arkme-conversation-content style={styles.chatContent}>
-      <span style={styles.chatTop}><span style={styles.chatName}>Codex</span><ConversationDirectoryTime atMillis={codexActivityAtMillis(snapshot)} /></span>
-      <span style={styles.chatBottom}><CodexActivityLabel {...(snapshot ? { snapshot } : {})} /></span>
-    </span>
-  </button>
-}
-
 /** The Host owns the official author identity; this fallback only avoids a transient duplicate entry while it loads. */
 
 export function arkmeOfficialAuthorSource(
@@ -1183,12 +1175,7 @@ export function ArkmeNavigation({
     }
     if (result.acknowledged > 0) setDirectoryActionFeedback(tr('已将当前会话表态标为已读'))
   }, [currentAccountKey, setDirectoryActionFeedback])
-  const codexEntryVisible = useCodexEntryAvailability(currentAccountKey,authenticated ? auth.userId : undefined,
-    active && showHarnessEntry && !lockedDirectory)
   const harnessActivity = useHarnessActivity(currentAccountKey)
-  // One existing metadata reader supplies the preview, timestamp and directory order.
-  const codexActivity = useCodexActivity(currentAccountKey, authenticated ? auth.userId : undefined,
-    active && showHarnessEntry && !lockedDirectory && codexEntryVisible)
   const { summary: dingTalkArchiveSummary } = useDingTalkArchiveSummary(
     currentAccountKey,
     authenticated && !lockedDirectory,
@@ -1200,8 +1187,11 @@ export function ArkmeNavigation({
   const notificationPinned = useNotificationDirectoryPin(currentAccountKey ?? '')
   const wechatImportPinned = useWechatImportDirectoryPin(currentAccountKey ?? '')
   const wechatImportDirectory = useWechatImportDirectory(currentAccountKey, active && authenticated)
+  const dingTalkArchivePinned = useDingTalkArchiveDirectoryPin(currentAccountKey ?? '')
+  const dingTalkArchiveDirectory = useDingTalkArchiveDirectory(currentAccountKey, false)
   const [wechatContextMenu, setWechatContextMenu] = useState<{ account: string; x: number; y: number } | undefined>(undefined)
-  useEffect(() => { setWechatContextMenu(undefined) }, [currentAccountKey, active])
+  const [dingTalkContextMenu, setDingTalkContextMenu] = useState<{ account: string; x: number; y: number } | undefined>(undefined)
+  useEffect(() => { setWechatContextMenu(undefined); setDingTalkContextMenu(undefined) }, [currentAccountKey, active])
   const builtinPinSnapshot = useBuiltinDirectoryPins(currentAccountKey ?? '')
   const builtinPins = parseBuiltinPins(builtinPinSnapshot)
   const visibleTeamDirectory = authenticated && (ui.mode === 'team' || ui.mode === 'source' && ui.selectedSource?.accessKind === 'team_delegation') && currentAccountKey
@@ -2394,7 +2384,6 @@ export function ArkmeNavigation({
     : ui.mode === 'wechat-import' ? 'wechat-import'
     : embeddedProductShell && (ui.mode === 'arko' || ui.mode === 'harness') ? 'builtin:arko'
     : !embeddedProductShell && (ui.mode === 'harness' || ui.mode === 'arko') ? `builtin:${ui.mode}`
-    : ui.mode === 'codex' ? 'codex'
     : ui.mode === "source" && ui.selectedSource !== undefined ? (isArkmeSelfWorkspaceSource(ui.selectedSource) ? 'builtin:self' : arkmeSourceIdentityKey(ui.selectedSource))
     : ui.mode === "bot" && ui.selectedBot !== undefined ? conversationBotVisibilityKey(ui.selectedBot)
     : undefined
@@ -2406,7 +2395,7 @@ export function ArkmeNavigation({
     self: Math.max(effectiveSelfSource?.activeAtMillis ?? 0, selfDraft?.activityAtMillis ?? 0),
   }
   const hasUsableDirectory = rootDirectoryRows.length > 0 || effectiveSelfSource !== undefined || !!arkoLatestPreview
-    || showHarnessEntry && (builtinActivity.harness > 0 || codexEntryVisible && codexActivityAtMillis(codexActivity) > 0)
+    || showHarnessEntry && builtinActivity.harness > 0
   const retryRootSync = () => {
     if (!arkmeChatDirectory.getSnapshot().isRefreshing) void arkmeChatDirectory.refreshRoot({ force: true }).catch(() => undefined)
   }
@@ -2469,26 +2458,75 @@ export function ArkmeNavigation({
     )
   }
   const showWechatImportEntry = authenticated && currentAccountKey !== undefined && wechatImportDirectory.total > 0
+  const showDingTalkArchiveEntry = authenticated && !lockedDirectory && currentAccountKey !== undefined
+    && (dingTalkArchiveSummary?.state === 'importing' || dingTalkArchiveSummary?.state === 'ready')
+  const renderDingTalkArchiveEntry = () => {
+    const selected = activeDirectoryEntryId === undefined && ui.mode === 'dingtalk-archive'
+    return (
+      <ArkmeDingTalkArchiveSidebarEntry
+        key="dingtalk-archive"
+        summary={dingTalkArchiveSummary}
+        selected={selected}
+        expanded={ui.dingtalkArchiveDirectoryOpen === true}
+        pinned={dingTalkArchivePinned}
+        rowStyle={styles.chatRow}
+        activeRowStyle={styles.chatRowActive}
+        contentStyle={styles.chatContent}
+        topStyle={styles.chatTop}
+        bottomStyle={styles.chatBottom}
+        nameStyle={styles.entryName}
+        previewStyle={styles.preview}
+        pinnedCorner={<ArkmePinnedCorner />}
+        onContextMenu={event => {
+          event.preventDefault()
+          event.stopPropagation()
+          if (!currentAccountKey || !active) return
+          const rect = event.currentTarget.getBoundingClientRect()
+          setDingTalkContextMenu({ account: currentAccountKey, x: event.clientX || rect.left + 20, y: event.clientY || rect.top + 20 })
+        }}
+        onClick={() => {
+          activateNativeEntry()
+          if (currentAccountKey) {
+            dingTalkArchiveDirectoryStore.markActivated(currentAccountKey)
+            void dingTalkArchiveDirectoryStore.load(currentAccountKey)
+          }
+          arkmeUi.openDingTalkArchiveDirectory()
+        }}
+      />
+    )
+  }
+  const rootDirectoryRowSortKey = (row: (typeof rootDirectoryRows)[number]): string => {
+    if (row.kind === 'notifications') return 'notifications'
+    if (row.kind === 'source') return `source:${arkmeSourceIdentityKey(row.source)}`
+    if (row.kind === 'bot') return `bot:${conversationBotVisibilityKey(row.bot)}`
+    if (row.kind === 'team-folder') return `team-folder:${row.group.key}`
+    return `team:${row.conversation.key}`
+  }
   const orderedDirectoryRows = orderConversationDirectoryRows([
-    ...rootDirectoryRows.map(row => ({ activeAtMillis: row.activeAtMillis, pinned: row.pinned, node: renderConversationDirectoryRow(row) })),
+    ...rootDirectoryRows.map(row => ({ activeAtMillis: row.activeAtMillis, pinned: row.pinned, sortKey: rootDirectoryRowSortKey(row), node: renderConversationDirectoryRow(row) })),
     ...(showWechatImportEntry && wechatImportPinned ? [{
       activeAtMillis: wechatImportDirectory.lastActivatedAtMillis,
       pinned: true,
+      sortKey: 'wechat-import',
       node: renderWechatImportEntry(),
+    }] : []),
+    ...(showDingTalkArchiveEntry && dingTalkArchivePinned ? [{
+      activeAtMillis: dingTalkArchiveDirectory.lastActivatedAtMillis,
+      pinned: true,
+      sortKey: 'dingtalk-archive',
+      node: renderDingTalkArchiveEntry(),
     }] : []),
     ...builtinDirectoryEntries.map(entry => ({
       activeAtMillis: builtinActivity[entry], pinned: !!builtinPins[entry],
+      sortKey: `builtin:${entry}`,
       node: <div key={`builtin:${entry}`} role="none" style={{ display: 'contents' }}>{renderBuiltinEntry(entry)}</div>,
     })),
-    ...(authenticated && showHarnessEntry && codexEntryVisible ? [{ activeAtMillis: codexActivityAtMillis(codexActivity), pinned: false,
-      node: <CodexDirectoryRow key="codex" selected={ui.mode === 'codex'} snapshot={codexActivity}
-        onClick={() => { activateNativeEntry(); arkmeUi.showCodex(null); onActivateSurface?.() }} />,
-    }] : []),
   ])
   const pinnedDirectoryRows = orderedDirectoryRows.filter(row => row.pinned).map(row => row.node)
-  // Match Flutter _isTimelineLeadingShellEntry (priority 0): unpinned WeChat import card leads ordinary chats.
+  // Match Flutter _isTimelineLeadingShellEntry (priority 0): unpinned import cards lead ordinary chats.
   const ordinaryDirectoryRows = [
     ...(showWechatImportEntry && !wechatImportPinned ? [renderWechatImportEntry()] : []),
+    ...(showDingTalkArchiveEntry && !dingTalkArchivePinned ? [renderDingTalkArchiveEntry()] : []),
     ...orderedDirectoryRows.filter(row => !row.pinned).map(row => row.node),
   ]
 
@@ -2531,6 +2569,22 @@ export function ArkmeNavigation({
     onOpenCommonGroups={() => {
       activateNativeEntry()
       arkmeUi.showWechatImport({ kind: 'common-groups' })
+      onActivateSurface?.()
+    }}
+  />
+
+  if (ui.dingtalkArchiveDirectoryOpen && currentAccountKey && authenticated && !lockedDirectory) return <ArkmeDingTalkArchiveDirectory
+    accountKey={currentAccountKey}
+    activeTarget={ui.mode === 'dingtalk-archive' ? ui.dingtalkArchiveTarget : undefined}
+    onBack={() => { arkmeUi.closeDingTalkArchiveDirectory() }}
+    onSelectChat={chat => {
+      activateNativeEntry()
+      arkmeUi.showDingTalkArchive({ kind: 'chat', chat })
+      onActivateSurface?.()
+    }}
+    onSearchAllMessages={query => {
+      activateNativeEntry()
+      arkmeUi.showDingTalkArchive({ kind: 'global-search', query })
       onActivateSurface?.()
     }}
   />
@@ -2648,11 +2702,6 @@ export function ArkmeNavigation({
           pinned
           onClick={showArko}
         />}
-        {authenticated && !lockedDirectory && <ArkmeDingTalkArchiveSidebarEntry
-          summary={dingTalkArchiveSummary}
-          selected={activeDirectoryEntryId === undefined && ui.mode === 'dingtalk-archive'}
-          onClick={() => { activateNativeEntry(); arkmeUi.showDingTalkArchive(); onActivateSurface?.() }}
-        />}
         <ArkmeDirectoryWindow activeKey={activeConversationKey} revealKey={unreadJumpTarget?.key}>{pinnedDirectoryRows}</ArkmeDirectoryWindow>
         {authenticated && <ArkmeDSHBetaCommunityEntry onJoined={joinedDSHBetaCommunity} />}
         {authenticated && shouldShowOfficialContact(officialMembership, teamDirectory.items, teamPreferences) && <ArkmeOfficialAuthorRow
@@ -2760,6 +2809,24 @@ export function ArkmeNavigation({
             if (!currentAccountKey) return
             void Promise.resolve(wechatImportPinPreferences.pin(currentAccountKey, !wechatImportPinned))
               .then(() => setDirectoryActionFeedback(wechatImportPinned ? '已取消置顶' : '已置顶对话'))
+              .catch(caught => setDirectoryActionFeedback(caught instanceof Error ? caught.message : '操作失败，请重试'))
+          },
+        },
+      ]}
+    />}
+    {active && dingTalkContextMenu !== undefined && dingTalkContextMenu.account === currentAccountKey && <ArkmeActionMenu
+      label={tr('钉钉归档的会话操作')}
+      point={{ x: dingTalkContextMenu.x, y: dingTalkContextMenu.y }}
+      onClose={() => setDingTalkContextMenu(undefined)}
+      actions={[
+        {
+          id: 'pin',
+          label: dingTalkArchivePinned ? tr('取消置顶') : tr('置顶对话'),
+          onSelect: () => {
+            setDingTalkContextMenu(undefined)
+            if (!currentAccountKey) return
+            void Promise.resolve(dingTalkArchivePinPreferences.pin(currentAccountKey, !dingTalkArchivePinned))
+              .then(() => setDirectoryActionFeedback(dingTalkArchivePinned ? '已取消置顶' : '已置顶对话'))
               .catch(caught => setDirectoryActionFeedback(caught instanceof Error ? caught.message : '操作失败，请重试'))
           },
         },

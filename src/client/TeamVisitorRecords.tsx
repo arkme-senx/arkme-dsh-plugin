@@ -42,7 +42,7 @@ export function TeamVisitorRecords({ conversation, accountKey, person, mode = 'o
     {messages.map(message => <article key={message.key} data-team-visitor-record={message.key} style={{ marginBottom: 18 }}>
       <div style={{ textAlign: 'center', color: arkmeTheme.caption, fontSize: 12, marginBottom: 10 }}>{formatArkmeMemberRecordTime(message.createdAt)}</div>
       <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
-        <ArkmeUserAvatar avatarRef={message.sender.imageRef} imageKey={message.sender.imageKey} imagePort={teamAvatarImages} size={36} label={name} />
+        <ArkmeUserAvatar avatarRef={message.sender.imageRef} imageKey={message.sender.imageKey} {...(message.sender.avatarFallback ? { fallback: message.sender.avatarFallback } : {})} imagePort={teamAvatarImages} size={36} label={name} />
         <div style={{ minWidth: 0, maxWidth: 'calc(100% - 44px)' }}>
           <div style={{ fontSize: 12, color: arkmeTheme.secondary, marginBottom: 4 }}>{name}</div>
           <div style={{ padding: '10px 13px', borderRadius: '5px 14px 14px 14px', background: arkmeTheme.memberRecordOther, color: arkmeTheme.text, fontSize: 14, lineHeight: '22px', overflowWrap: 'anywhere' }}>

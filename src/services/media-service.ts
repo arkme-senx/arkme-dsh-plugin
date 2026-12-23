@@ -1,4 +1,4 @@
-// PARITY_SPEC: docs/feature-parity/desktop-restart-instant-restore.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+// PARITY_SPEC: docs/feature-parity/desktop-restart-instant-restore.md | docs/feature-parity/historical-sender-avatar.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { OriginalFileStore, originalFileKey } from './original-file-store.js'
 import { inspectImageBytes, loadOptionalSharp, requestDesktopImageBridge } from './sharp-loader.js'
 import { recordingPlaybackPath, recordingPlaybackRef, recordingPlaybackLocator, sameRecordingPlaybackLocation, type RecordingPlaybackLocator, type RecordingPlaybackRef } from '../recording-playback-ref.js'
@@ -33,10 +33,12 @@ import type {
   ArkmeUploadedAsset,
 } from '../types.js'
 import { ProfileService } from './profile-service.js'
+import { trustedAvatarImageUrl } from './avatar-url-policy.js'
 import { SelfRoleAvatarStore, MAX_SELF_ROLE_AVATAR_BYTES } from '../self-role-avatar-store.js'
 import { isRecordDynamicPhotoMotion, recordDynamicPhotoGroups } from './dynamic-photo.js'
 import { normalizeStickerMeta } from '../sticker-pack-contract.js'
 import { ArkmePluginError, ServiceRuntime, objectValue, stringValue, waitForSharedRequest } from './service.js'
+import { DINGTALK_ARCHIVE_CHUNK_BYTES, DINGTALK_IMAGE_PREVIEW_MAX_BYTES, sniffDingTalkImageMimeType } from '../dingtalk-archive-contract.js'
 import type {RecordOwnerId} from '../record-owner-id.js'
 
 export interface ArkmeWorldImageEntry {
@@ -99,12 +101,17 @@ export type ArkmeMediaRefreshContext =
 type VideoVariantTag = 'h264' | 'hevc' | 'poster'
 type MediaRefreshTarget = ArkmeMediaRefreshContext & { fileAssetUid: string; preferPreview: boolean; videoVariant?: VideoVariantTag }
 type WechatImportMediaSource = { kind: 'oss'; ossKey: string } | { kind: 'avatar_url'; url: string }
+type DingTalkArchiveMediaSource = { sha256: string; size: number }
+export interface ArkmeDingTalkArchiveChunkReader {
+  downloadChunk(sha256: string, offset: number, signal?: AbortSignal): Promise<{ offset: number; data: string }>
+}
 type MediaSource =
-  | { chatRecordingPath: string; remoteUrl?: never; worldSound?: never; recordingClip?: never; chatSource?: never; wechatImport?: never }
-  | { remoteUrl: string; worldSound?: true; recordingClip?: never; chatSource?: never; wechatImport?: never }
-  | { recordingClip: RecordingPlaybackRef; remoteUrl?: never; worldSound?: never; chatSource?: never; wechatImport?: never }
-  | { chatSource: Record<string, unknown>; remoteUrl?: never; worldSound?: never; recordingClip?: never; wechatImport?: never }
-  | { wechatImport: WechatImportMediaSource; remoteUrl?: never; worldSound?: never; recordingClip?: never; chatSource?: never; chatRecordingPath?: never }
+  | { chatRecordingPath: string; remoteUrl?: never; worldSound?: never; recordingClip?: never; chatSource?: never; wechatImport?: never; dingtalkArchive?: never }
+  | { remoteUrl: string; worldSound?: true; recordingClip?: never; chatSource?: never; wechatImport?: never; dingtalkArchive?: never }
+  | { recordingClip: RecordingPlaybackRef; remoteUrl?: never; worldSound?: never; chatSource?: never; wechatImport?: never; dingtalkArchive?: never }
+  | { chatSource: Record<string, unknown>; remoteUrl?: never; worldSound?: never; recordingClip?: never; wechatImport?: never; dingtalkArchive?: never }
+  | { wechatImport: WechatImportMediaSource; remoteUrl?: never; worldSound?: never; recordingClip?: never; chatSource?: never; chatRecordingPath?: never; dingtalkArchive?: never }
+  | { dingtalkArchive: DingTalkArchiveMediaSource; remoteUrl?: never; worldSound?: never; recordingClip?: never; chatSource?: never; chatRecordingPath?: never; wechatImport?: never }
 
 type StoredMediaDescriptor = ArkmeMediaDescriptor & MediaSource & { chatRecordingPath?: string; refreshTarget?: MediaRefreshTarget }
 type IssuableMediaDescriptor = Omit<ArkmeMediaDescriptor, 'viewerUserId' | 'expiresAtMillis' | 'stableKey'> & MediaSource & { refreshTarget?: MediaRefreshTarget }
@@ -132,7 +139,9 @@ interface ArkmePreparedUpload {
   upload_url?: unknown
   upload_headers?: unknown
   upload_mode?: unknown
+  allow_until?: unknown
   multipart_part_size?: unknown
+  multipart_part_count?: unknown
   multipart_parts?: unknown
 }
 
@@ -168,13 +177,18 @@ const IMAGE_CACHE_TTL_MS = 5 * 60_000
 const IMAGE_CACHE_MAX_BYTES = 32 * 1024 * 1024
 const IMAGE_CACHE_MAX_ENTRIES = 64
 const IMAGE_DOWNLOAD_CONCURRENCY = 4
+const DINGTALK_IMAGE_CACHE_MAX_BYTES = 32 * 1024 * 1024
+const DINGTALK_IMAGE_CACHE_MAX_ENTRIES = 48
+const DINGTALK_IMAGE_DOWNLOAD_CONCURRENCY = 2
+const DINGTALK_BUSY_RETRY_DELAYS_MS = [400, 900, 1800] as const
+const HEX_SHA256_RE = /^[0-9a-f]{64}$/
 const RECORD_CONTENT_FILE_ROLE_BACKGROUND_SOUND = 4
 
-function avatarThumbnailStorageKey(imageRef: string): string {
+export function avatarThumbnailStorageKey(imageRef: string): string {
   return `${AVATAR_THUMBNAIL_PREFIX}${imageRef}`
 }
 
-async function createAvatarThumbnail(image: ArkmeImageBytes): Promise<ArkmeImageBytes | undefined> {
+export async function createAvatarThumbnail(image: ArkmeImageBytes): Promise<ArkmeImageBytes | undefined> {
   if (image.bytes <= AVATAR_THUMBNAIL_SOURCE_THRESHOLD_BYTES || image.mediaType === 'image/gif') return undefined
   try {
     const sharp = await loadOptionalSharp()
@@ -289,6 +303,7 @@ function stripPrivateMediaDescriptor(descriptor: StoredMediaDescriptor): ArkmeMe
     worldSound: _worldSound,
     recordingClip: _recordingClip,
     wechatImport: _wechatImport,
+    dingtalkArchive: _dingtalkArchive,
     ...presentation
   } = descriptor
   return presentation
@@ -454,19 +469,7 @@ function audioObjectPathPart(value: string): string | undefined {
 }
 
 function trustedSignedImageUrl(environment: 'test' | 'prod', raw: string): URL {
-  let parsed: URL
-  try { parsed = new URL(raw.trim()) }
-  catch (error) {
-    throw new ArkmePluginError('image-ref-invalid', 'Arkme头像授权地址无效', false, 400, { cause: error })
-  }
-  const signature = parsed.searchParams.get('x-oss-signature')?.trim() ?? ''
-  const cdnAuthKey = allowedCdnMediaHost(environment, parsed.hostname) ? (parsed.searchParams.get('auth_key')?.trim() ?? '') : ''
-  if (parsed.protocol !== 'https:' || parsed.username !== '' || parsed.password !== '' || parsed.hash !== ''
-    || !allowedSignedImageHost(environment, parsed.hostname) || parsed.pathname.replace(/^\/+/, '') === ''
-    || (signature === '' && cdnAuthKey === '')) {
-    throw new ArkmePluginError('image-sign-target-rejected', 'Arkme头像授权目标不受信任', false, 502)
-  }
-  return parsed
+  return trustedAvatarImageUrl(environment, raw, { requireStorageSignature: true })
 }
 
 function trustedCdnRedirectTarget(environment: 'test' | 'prod', rawLocation: string, baseUrl: URL): URL {
@@ -625,6 +628,11 @@ export class MediaService {
   private imageGeneration = 0
   private lastMediaRefSweepAtMillis = 0
   private readonly localAvatarReads = new Map<string, Promise<ArkmeImageBytes | undefined>>()
+  private readonly dingtalkImageCache = new Map<string, { bytes: Uint8Array; mimeType: string }>()
+  private dingtalkImageCacheBytes = 0
+  private readonly dingtalkImageInFlight = new Map<string, { promise: Promise<{ bytes: Uint8Array; mimeType: string }>; controller: AbortController; waiters: number }>()
+  private activeDingtalkDownloads = 0
+  private readonly dingtalkDownloadWaiters: Array<() => void> = []
 
   constructor(
     private readonly runtime: ServiceRuntime,
@@ -633,6 +641,7 @@ export class MediaService {
     private readonly recordIdentity: ArkmeRecordIdentity,
     private readonly botImages?: ArkmeBotImageReader,
     private readonly selfRoleAvatars?: SelfRoleAvatarStore,
+    private readonly dingtalkArchiveReader?: ArkmeDingTalkArchiveChunkReader,
   ) { this.originalFiles = new OriginalFileStore(runtime) }
 
   dispose(): void {
@@ -654,6 +663,11 @@ export class MediaService {
     this.imageCache.clear()
     this.imageInFlight.clear()
     this.localAvatarReads.clear()
+    this.dingtalkImageCache.clear()
+    this.dingtalkImageCacheBytes = 0
+    for (const pending of this.dingtalkImageInFlight.values()) pending.controller.abort()
+    this.dingtalkImageInFlight.clear()
+    this.dingtalkDownloadWaiters.splice(0).forEach(resolve => { resolve() })
     this.imageCacheBytes = 0
     this.lastMediaRefSweepAtMillis = 0
     this.imageDownloadWaiters.splice(0).forEach(resolve => { resolve() })
@@ -693,13 +707,23 @@ export class MediaService {
   async uploadLocalFile(
     filePath: string,
     metadata: { size: number; sha256: string; mimeType: string; fileName: string; fileKind: 1 | 2 | 3 | 4 },
-    options: { onProgress?: (progress: ArkmeFileProgress) => void; expectedUserId?: number; signal?: AbortSignal; completionRecovery?: ArkmeUploadCompletionRecovery; progressiveTarget?: import('./progressive-attachments.js').ProgressiveTarget } = {},
+    options: {
+      onProgress?: (progress: ArkmeFileProgress) => void
+      expectedUserId?: number
+      signal?: AbortSignal
+      completionRecovery?: ArkmeUploadCompletionRecovery
+      progressiveTarget?: import('./progressive-attachments.js').ProgressiveTarget
+      now?: () => number
+      partIdleTimeoutMs?: number
+    } = {},
   ): Promise<ArkmeUploadedAsset> {
     if (this.runtime.config.richMediaSendEnabled === false) {
       throw new ArkmePluginError('rich-content-disabled', '文件上传已被插件配置关闭', false, 403)
     }
-    const maxBytes = this.runtime.config.maxUploadBytes ?? 100 * 1024 * 1024
-    if (!Number.isSafeInteger(metadata.size) || metadata.size <= 0 || metadata.size > maxBytes
+    const maxBytes = this.runtime.config.maxUploadBytes ?? 500 * 1024 * 1024
+    const isImage = metadata.fileKind === 1 || metadata.mimeType.trim().toLowerCase().startsWith('image/')
+    const effectiveMaxBytes = isImage ? Math.min(maxBytes, 50 * 1024 * 1024) : maxBytes
+    if (!Number.isSafeInteger(metadata.size) || metadata.size <= 0 || metadata.size > effectiveMaxBytes
       || !/^[a-f0-9]{64}$/.test(metadata.sha256) || metadata.fileName.trim() === '') {
       throw new ArkmePluginError('upload-metadata-invalid', '文件为空、过大或元数据无效', false, 400)
     }
@@ -774,37 +798,210 @@ export class MediaService {
           storageETag = response.headers.get('etag') ?? ''
         } else {
           const partSize = Math.trunc(numberValue(prepared!.multipart_part_size))
-          const parts = listValue(prepared!.multipart_parts).map(objectValue)
-          if (partSize <= 0 || parts.length === 0) throw new ArkmePluginError('upload-parts-missing', '分片上传参数缺失', true, 502)
-          const handle = await openFile(filePath, 'r')
-          try {
-            for (const part of parts) {
-              options.signal?.throwIfAborted()
+          const expectedPartCount = partSize > 0 ? Math.ceil(metadata.size / partSize) : 0
+          const declaredPartCount = Math.trunc(numberValue(prepared!.multipart_part_count))
+          if (partSize <= 0 || partSize > 64 * 1024 * 1024 || expectedPartCount <= 0 || expectedPartCount > 10_000
+            || (declaredPartCount !== 0 && declaredPartCount !== expectedPartCount)) {
+            throw new ArkmePluginError('upload-parts-missing', '分片上传参数缺失', true, 502)
+          }
+          type SignedPart = { uploadUrl: string; headers: Record<string, string>; allowUntil: number }
+          const nowFn = options.now ?? Date.now
+          const sessionAllowUntil = Math.trunc(numberValue(prepared!.allow_until))
+          const partIdleTimeoutMs = options.partIdleTimeoutMs ?? Math.max(this.runtime.config.requestTimeoutMs ?? 30_000, 120_000)
+          const signedParts = new Map<number, SignedPart>()
+          const recordSignedParts = (rawParts: unknown): Set<number> => {
+            const recorded = new Set<number>()
+            for (const raw of listValue(rawParts)) {
+              const part = objectValue(raw)
               const partNumber = Math.trunc(numberValue(part.part_number))
               const uploadUrl = stringValue(part.upload_url).trim()
+              if (partNumber <= 0 || partNumber > expectedPartCount || uploadUrl === '') {
+                throw new ArkmePluginError('upload-part-invalid', '分片上传参数无效', true, 502)
+              }
+              const headers = Object.fromEntries(Object.entries(objectValue(part.upload_headers)).map(([key, value]) => [key, stringValue(value)]))
+              const allowUntil = Math.trunc(numberValue(part.allow_until))
+              signedParts.set(partNumber, { uploadUrl, headers, allowUntil })
+              recorded.add(partNumber)
+            }
+            return recorded
+          }
+          recordSignedParts(prepared!.multipart_parts)
+          const assertSessionNotExpired = () => {
+            if (sessionAllowUntil > 0 && nowFn() >= sessionAllowUntil) {
+              throw new ArkmePluginError('upload-session-expired', '上传会话已过期，请重试', true, 410)
+            }
+          }
+          const signParts = async (partNumbers: number[], activeSignal?: AbortSignal): Promise<void> => {
+            if (partNumbers.length === 0) return
+            assertSessionNotExpired()
+            const activeSession = await this.runtime.requireSession()
+            if (options.expectedUserId !== undefined && activeSession.userId !== options.expectedUserId) {
+              throw new ArkmePluginError('file-account-changed', '账号已切换，本次上传已取消', false, 409)
+            }
+            for (let index = 0; index < partNumbers.length; index += 200) {
+              activeSignal?.throwIfAborted()
+              assertSessionNotExpired()
+              const batch = partNumbers.slice(index, index + 200)
+              const signed = await this.runtime.authenticatedPost<Record<string, unknown>>(
+                '/api/v1/files/multipart/parts/sign',
+                { upload_session_uid: uploadSessionUid, part_numbers: batch },
+                activeSession,
+                activeSignal,
+              )
+              const refreshed = recordSignedParts(signed.parts)
+              if (batch.some(partNumber => !refreshed.has(partNumber))) {
+                throw new ArkmePluginError('upload-parts-missing', '分片上传签名缺失', true, 502)
+              }
+            }
+          }
+          const initialMissing: number[] = []
+          for (let n = 1; n <= expectedPartCount; n++) {
+            if (!signedParts.has(n)) initialMissing.push(n)
+          }
+          if (initialMissing.length > 0) {
+            await signParts(initialMissing, options.signal)
+          }
+          if (signedParts.size !== expectedPartCount) {
+            throw new ArkmePluginError('upload-parts-missing', '分片上传参数缺失', true, 502)
+          }
+          const partResults: Array<{ part_number: number; etag: string } | undefined> = new Array(expectedPartCount)
+          let nextPartNumber = 1
+          let uploadedBytes = 0
+          const partAbort = new AbortController()
+          const onOuterAbort = () => partAbort.abort(options.signal?.reason)
+          if (options.signal?.aborted) partAbort.abort(options.signal.reason)
+          else options.signal?.addEventListener('abort', onOuterAbort, { once: true })
+          const handle = await openFile(filePath, 'r')
+          try {
+            const uploadOnePart = async (partNumber: number): Promise<void> => {
               const offset = (partNumber - 1) * partSize
               const length = Math.min(partSize, metadata.size - offset)
-              if (partNumber <= 0 || uploadUrl === '' || length <= 0) throw new ArkmePluginError('upload-part-invalid', '分片上传参数无效', true, 502)
+              if (length <= 0) throw new ArkmePluginError('upload-part-invalid', '分片上传参数无效', true, 502)
               const buffer = Buffer.allocUnsafe(length)
-              const read = await handle.read(buffer, 0, length, offset)
-              if (read.bytesRead !== length) throw new ArkmePluginError('upload-part-read-failed', '读取上传分片失败', true, 500)
-              const response = await this.runtime.fetchImpl(uploadUrl, {
-                method: 'PUT',
-                headers: Object.fromEntries(Object.entries(objectValue(part.upload_headers)).map(([key, value]) => [key, stringValue(value)])),
-                body: buffer,
-                redirect: 'error',
-                ...(options.signal === undefined ? {} : { signal: options.signal }),
-              })
-              if (!response.ok) throw new ArkmePluginError('upload-storage-failed', `对象存储分片上传失败（${String(response.status)}）`, true, 502)
-              completedParts.push({ part_number: partNumber, etag: response.headers.get('etag') ?? '' })
-              progress('uploading', Math.min(metadata.size, offset + length))
+              let bytesReadTotal = 0
+              while (bytesReadTotal < length) {
+                partAbort.signal.throwIfAborted()
+                const read = await handle.read(buffer, bytesReadTotal, length - bytesReadTotal, offset + bytesReadTotal)
+                if (read.bytesRead <= 0) throw new ArkmePluginError('upload-part-read-failed', '读取上传分片失败', true, 500)
+                bytesReadTotal += read.bytesRead
+              }
+              let proactiveResigned = false
+              let reactiveResigned = false
+              while (true) {
+                partAbort.signal.throwIfAborted()
+                assertSessionNotExpired()
+                let signed = signedParts.get(partNumber)
+                if (signed === undefined) throw new ArkmePluginError('upload-part-invalid', '分片上传参数无效', true, 502)
+                if (!proactiveResigned && signed.allowUntil > 0 && nowFn() + 30_000 >= signed.allowUntil) {
+                  proactiveResigned = true
+                  await signParts([partNumber], partAbort.signal)
+                  signed = signedParts.get(partNumber)
+                  if (signed === undefined) throw new ArkmePluginError('upload-part-invalid', '分片上传参数无效', true, 502)
+                }
+                const attemptAbort = new AbortController()
+                const onPartAbort = () => attemptAbort.abort(partAbort.signal.reason)
+                if (partAbort.signal.aborted) attemptAbort.abort(partAbort.signal.reason)
+                else partAbort.signal.addEventListener('abort', onPartAbort, { once: true })
+                let timedOut = false
+                let idleTimer: ReturnType<typeof setTimeout> | undefined
+                const resetIdleTimer = () => {
+                  if (idleTimer !== undefined) clearTimeout(idleTimer)
+                  idleTimer = setTimeout(() => {
+                    timedOut = true
+                    attemptAbort.abort(new ArkmePluginError('upload-part-timeout', '对象存储分片上传停滞超时，请重试', true, 504))
+                  }, partIdleTimeoutMs)
+                  idleTimer.unref?.()
+                }
+                resetIdleTimer()
+                const chunkSize = 64 * 1024
+                const partBody = Readable.from((async function* () {
+                  for (let pos = 0; pos < length; pos += chunkSize) {
+                    attemptAbort.signal.throwIfAborted()
+                    resetIdleTimer()
+                    yield buffer.subarray(pos, Math.min(length, pos + chunkSize))
+                  }
+                  resetIdleTimer()
+                })())
+                const hasContentLength = Object.keys(signed.headers).some(k => k.toLowerCase() === 'content-length')
+                const putHeaders = hasContentLength ? signed.headers : { ...signed.headers, 'content-length': String(length) }
+                let response: Response
+                try {
+                  response = await this.runtime.fetchImpl(signed.uploadUrl, {
+                    method: 'PUT',
+                    headers: putHeaders,
+                    body: partBody as never,
+                    duplex: 'half',
+                    redirect: 'error',
+                    signal: attemptAbort.signal,
+                  } as RequestInit)
+                  await response.body?.cancel().catch(() => undefined)
+                } catch (error) {
+                  partBody.destroy()
+                  if (timedOut) {
+                    throw new ArkmePluginError('upload-part-timeout', '对象存储分片上传停滞超时，请重试', true, 504)
+                  }
+                  throw error
+                } finally {
+                  if (idleTimer !== undefined) clearTimeout(idleTimer)
+                  partAbort.signal.removeEventListener('abort', onPartAbort)
+                }
+                if (response.ok) {
+                  partResults[partNumber - 1] = { part_number: partNumber, etag: response.headers.get('etag') ?? '' }
+                  uploadedBytes += length
+                  progress('uploading', Math.min(metadata.size, uploadedBytes))
+                  return
+                }
+                if (response.status === 403 && !reactiveResigned) {
+                  assertSessionNotExpired()
+                  reactiveResigned = true
+                  await signParts([partNumber], partAbort.signal)
+                  continue
+                }
+                throw new ArkmePluginError('upload-storage-failed', `对象存储分片上传失败（${String(response.status)}）`, true, 502)
+              }
             }
-          } finally { await handle.close() }
+            const workerCount = Math.min(3, expectedPartCount)
+            let hasFirstError = false
+            let firstError: unknown
+            const workers = Array.from({ length: workerCount }, async () => {
+              try {
+                while (true) {
+                  partAbort.signal.throwIfAborted()
+                  const current = nextPartNumber
+                  if (current > expectedPartCount) return
+                  nextPartNumber = current + 1
+                  await uploadOnePart(current)
+                }
+              } catch (error) {
+                if (!hasFirstError) {
+                  hasFirstError = true
+                  firstError = error
+                }
+                if (!partAbort.signal.aborted) partAbort.abort(error)
+                throw error
+              }
+            })
+            const settled = await Promise.allSettled(workers)
+            options.signal?.throwIfAborted()
+            if (hasFirstError) throw firstError
+            const rejected = settled.find((item): item is PromiseRejectedResult => item.status === 'rejected')
+            if (rejected !== undefined) {
+              partAbort.abort(rejected.reason)
+              throw rejected.reason
+            }
+          } finally {
+            options.signal?.removeEventListener('abort', onOuterAbort)
+            await handle.close()
+          }
+          for (const item of partResults) {
+            if (item === undefined) throw new ArkmePluginError('upload-parts-missing', '分片上传结果不完整', true, 502)
+            completedParts.push(item)
+          }
         }
       }
       uploadPhase = 'completing'
-      if (options.expectedUserId !== undefined
-        && (await this.runtime.requireSession()).userId !== options.expectedUserId) {
+      const completionSession = await this.runtime.requireSession()
+      if (options.expectedUserId !== undefined && completionSession.userId !== options.expectedUserId) {
         throw new ArkmePluginError('file-account-changed', '账号已切换，本次上传已取消', false, 409)
       }
       progress('completing', metadata.size)
@@ -816,7 +1013,7 @@ export class MediaService {
         await options.completionRecovery.save(completion)
         completionPersisted = true
       }
-      const completeDeadline = Date.now() + 90_000
+      const completeDeadline = Date.now() + (metadata.size > 100 * 1024 * 1024 ? 180_000 : 90_000)
       let sendAllowProcessing = usedContentBlob
       let consecutiveTransientErrors = 0
       let completed: Record<string, unknown>
@@ -826,7 +1023,7 @@ export class MediaService {
           completed = await this.runtime.authenticatedPost<Record<string, unknown>>(
             '/api/v1/files/complete-upload',
             sendAllowProcessing ? { ...completion, allow_processing: true } : { ...completion },
-            session,
+            completionSession,
             options.signal,
           )
           consecutiveTransientErrors = 0
@@ -1276,6 +1473,26 @@ export class MediaService {
       }
       return { response, descriptor: presentation }
     }
+    if (descriptor.dingtalkArchive !== undefined) {
+      const presentation = stripPrivateMediaDescriptor(descriptor)
+      const entry = await this.readDingTalkArchiveImage(
+        session.userId,
+        descriptor.dingtalkArchive.sha256,
+        descriptor.dingtalkArchive.size,
+        signal,
+      )
+      const body = method === 'HEAD' ? null : Buffer.from(entry.bytes)
+      const response = new Response(body, {
+        status: 200,
+        headers: {
+          'content-type': entry.mimeType,
+          'content-length': String(entry.bytes.byteLength),
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+        },
+      })
+      return { response, descriptor: { ...presentation, mimeType: entry.mimeType, size: entry.bytes.byteLength } }
+    }
     if (!descriptor.remoteUrl) throw new ArkmePluginError('media-host-rejected', '媒体来源不受信任', false, 403)
     const presentation = stripPrivateMediaDescriptor(descriptor)
     let activeRemoteUrl = descriptor.remoteUrl
@@ -1380,6 +1597,196 @@ export class MediaService {
       { wechatImport: { kind: 'oss', ossKey }, mimeType, fileName, size },
       `wechat-media-oss:${ossKey}`,
     )
+  }
+
+  issueDingTalkArchiveImageRef(
+    viewerUserId: number,
+    input: { sha256: string; size: number; fileName?: string; mimeType?: string },
+  ): string | undefined {
+    if (!Number.isSafeInteger(viewerUserId) || viewerUserId <= 0) return undefined
+    const sha256 = input.sha256.trim()
+    const size = typeof input.size === 'number' && Number.isSafeInteger(input.size) ? input.size : 0
+    if (!HEX_SHA256_RE.test(sha256) || size <= 0 || size > DINGTALK_IMAGE_PREVIEW_MAX_BYTES) {
+      return undefined
+    }
+    const mimeType = input.mimeType?.trim() || 'image/jpeg'
+    const rawName = (input.fileName ?? '').replace(/[\\/:*?"<>|\u0000-\u001f\u007f]/g, '_').trim()
+    const fileName = rawName.slice(0, 180) || '钉钉图片'
+    return this.issueMediaRef(
+      viewerUserId,
+      { dingtalkArchive: { sha256, size }, purpose: 'original', mimeType, fileName, size },
+      `dingtalk-archive-image:${String(viewerUserId)}:${sha256}`,
+    )
+  }
+
+  private cacheDingTalkImage(cacheKey: string, entry: { bytes: Uint8Array; mimeType: string }): void {
+    if (entry.bytes.byteLength > DINGTALK_IMAGE_CACHE_MAX_BYTES) return
+    const existing = this.dingtalkImageCache.get(cacheKey)
+    if (existing !== undefined) {
+      this.dingtalkImageCacheBytes -= existing.bytes.byteLength
+      this.dingtalkImageCache.delete(cacheKey)
+    }
+    while (
+      this.dingtalkImageCache.size >= DINGTALK_IMAGE_CACHE_MAX_ENTRIES
+      || (this.dingtalkImageCacheBytes + entry.bytes.byteLength > DINGTALK_IMAGE_CACHE_MAX_BYTES && this.dingtalkImageCache.size > 0)
+    ) {
+      const oldestKey = this.dingtalkImageCache.keys().next().value as string | undefined
+      if (oldestKey === undefined) break
+      const oldest = this.dingtalkImageCache.get(oldestKey)
+      this.dingtalkImageCache.delete(oldestKey)
+      if (oldest !== undefined) this.dingtalkImageCacheBytes -= oldest.bytes.byteLength
+    }
+    this.dingtalkImageCache.set(cacheKey, entry)
+    this.dingtalkImageCacheBytes += entry.bytes.byteLength
+  }
+
+  private async withDingTalkDownloadSlot<T>(
+    generation: number,
+    signal: AbortSignal,
+    work: () => Promise<T>,
+  ): Promise<T> {
+    while (this.activeDingtalkDownloads >= DINGTALK_IMAGE_DOWNLOAD_CONCURRENCY) {
+      signal.throwIfAborted()
+      if (this.imageGeneration !== generation) {
+        throw new ArkmePluginError('read-account-changed', '账号已切换，请刷新后重试', false, 409)
+      }
+      await new Promise<void>((resolve, reject) => {
+        const onWake = () => {
+          signal.removeEventListener('abort', onAbort)
+          resolve()
+        }
+        const onAbort = () => {
+          const idx = this.dingtalkDownloadWaiters.indexOf(onWake)
+          if (idx >= 0) this.dingtalkDownloadWaiters.splice(idx, 1)
+          reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+        }
+        this.dingtalkDownloadWaiters.push(onWake)
+        signal.addEventListener('abort', onAbort, { once: true })
+      })
+    }
+    signal.throwIfAborted()
+    if (this.imageGeneration !== generation) {
+      throw new ArkmePluginError('read-account-changed', '账号已切换，请刷新后重试', false, 409)
+    }
+    this.activeDingtalkDownloads += 1
+    try {
+      return await work()
+    } finally {
+      this.activeDingtalkDownloads = Math.max(0, this.activeDingtalkDownloads - 1)
+      const next = this.dingtalkDownloadWaiters.shift()
+      if (next !== undefined) next()
+    }
+  }
+
+  private async readDingTalkArchiveImage(
+    userId: number,
+    sha256: string,
+    expectedSize: number,
+    signal?: AbortSignal,
+  ): Promise<{ bytes: Uint8Array; mimeType: string }> {
+    const reader = this.dingtalkArchiveReader
+    if (reader === undefined) {
+      throw new ArkmePluginError('dingtalk-archive-unavailable', '当前客户端暂不支持读取钉钉图片', false, 501)
+    }
+    if (!HEX_SHA256_RE.test(sha256) || !Number.isSafeInteger(expectedSize) || expectedSize <= 0 || expectedSize > DINGTALK_IMAGE_PREVIEW_MAX_BYTES) {
+      throw new ArkmePluginError('dingtalk-archive-invalid-param', '钉钉图片元数据无效', false, 400)
+    }
+    const cacheKey = `${String(userId)}:${sha256}`
+    const cached = this.dingtalkImageCache.get(cacheKey)
+    if (cached !== undefined) {
+      this.dingtalkImageCache.delete(cacheKey)
+      this.dingtalkImageCache.set(cacheKey, cached)
+      return cached
+    }
+    signal?.throwIfAborted()
+    const generation = this.imageGeneration
+    let shared = this.dingtalkImageInFlight.get(cacheKey)
+    if (shared === undefined) {
+      const sharedController = new AbortController()
+      const promise = this.withDingTalkDownloadSlot(generation, sharedController.signal, async () => {
+        const chunks: Uint8Array[] = []
+        let offset = 0
+        // Enforce chunk alignment matching DingTalkArchiveService.downloadChunk (512 KiB steps except final chunk).
+        const maxChunks = Math.max(8, Math.ceil(expectedSize / DINGTALK_ARCHIVE_CHUNK_BYTES) + 4)
+        let guard = 0
+        while (offset < expectedSize) {
+          sharedController.signal.throwIfAborted()
+          if (this.imageGeneration !== generation) {
+            throw new ArkmePluginError('read-account-changed', '账号已切换，请刷新后重试', false, 409)
+          }
+          guard += 1
+          if (guard > maxChunks) {
+            throw new ArkmePluginError('dingtalk-archive-download-invalid', '钉钉图片分块数异常，未显示', true, 502)
+          }
+          let chunk: { offset: number; data: string } | undefined
+          for (let attempt = 0; ; attempt += 1) {
+            sharedController.signal.throwIfAborted()
+            try {
+              chunk = await reader.downloadChunk(sha256, offset, sharedController.signal)
+              break
+            } catch (error) {
+              if (sharedController.signal.aborted) throw error
+              const busy = error instanceof ArkmePluginError && error.code === 'dingtalk-archive-busy'
+              const delay = DINGTALK_BUSY_RETRY_DELAYS_MS[attempt]
+              if (!busy || delay === undefined || this.imageGeneration !== generation) {
+                throw error
+              }
+              const jitter = Math.floor(Math.random() * 150)
+              await waitWithAbort(delay + jitter, sharedController.signal)
+            }
+          }
+          if (
+            !Number.isSafeInteger(chunk.offset)
+            || chunk.offset <= offset
+            || chunk.offset > expectedSize
+            || (chunk.offset < expectedSize && chunk.offset % DINGTALK_ARCHIVE_CHUNK_BYTES !== 0)
+          ) {
+            throw new ArkmePluginError('dingtalk-archive-download-invalid', '钉钉图片分块异常，未显示', true, 502)
+          }
+          const block = Buffer.from(chunk.data, 'base64')
+          if (block.byteLength !== chunk.offset - offset) {
+            throw new ArkmePluginError('dingtalk-archive-download-invalid', '钉钉图片字节长度不符，未显示', true, 502)
+          }
+          chunks.push(block)
+          offset = chunk.offset
+        }
+        const merged = new Uint8Array(expectedSize)
+        let pos = 0
+        for (const chunk of chunks) {
+          merged.set(chunk, pos)
+          pos += chunk.byteLength
+        }
+        const actualHash = createHash('sha256').update(merged).digest('hex')
+        if (actualHash !== sha256) {
+          throw new ArkmePluginError('dingtalk-archive-checksum-failed', '钉钉图片完整性校验失败，未显示', false, 502)
+        }
+        const mimeType = sniffDingTalkImageMimeType(merged)
+        if (mimeType === undefined) {
+          throw new ArkmePluginError('dingtalk-archive-unsupported-image', '该附件暂不支持图片预览', false, 415)
+        }
+        const entry = { bytes: merged, mimeType }
+        if (this.imageGeneration !== generation) {
+          throw new ArkmePluginError('read-account-changed', '账号已切换，请刷新后重试', false, 409)
+        }
+        this.cacheDingTalkImage(cacheKey, entry)
+        return entry
+      }).finally(() => {
+        if (this.dingtalkImageInFlight.get(cacheKey)?.promise === promise) {
+          this.dingtalkImageInFlight.delete(cacheKey)
+        }
+      })
+      shared = { promise, controller: sharedController, waiters: 0 }
+      this.dingtalkImageInFlight.set(cacheKey, shared)
+    }
+    shared.waiters += 1
+    try {
+      return await waitForSharedRequest(shared.promise, signal)
+    } finally {
+      shared.waiters = Math.max(0, shared.waiters - 1)
+      if (shared.waiters === 0 && signal?.aborted === true) {
+        shared.controller.abort()
+      }
+    }
   }
 
   issueWorldVoiceprintMediaRef(viewerUserId: number, input: { remoteUrl: string; mimeType: string }): string {
@@ -2099,7 +2506,12 @@ export class MediaService {
     }
     if (imageRef.trim().startsWith('arkme-profile-image-v1.')) {
       const reference = await this.profile.openProfileImageRef(imageRef, session.userId)
-      if (reference.targetUserId === session.userId && reference.imageVersion === undefined) {
+      const matchesVersion = async (candidate: string): Promise<boolean> => (
+        typeof this.profile.matchesProfileImageVersion === 'function'
+          ? await this.profile.matchesProfileImageVersion(reference, candidate)
+          : reference.imageVersion === undefined
+      )
+      if (reference.targetUserId === session.userId) {
         let snapshot = await this.runtime.stateStore.cachedProfile(session.userId)
         if (refreshProfile || (snapshot.profile?.avatarRef.trim() ?? '') === '') {
           try {
@@ -2110,7 +2522,7 @@ export class MediaService {
           }
         }
         const ownAvatarUrl = snapshot.profile?.avatarUrl
-        if (ownAvatarUrl !== undefined && ownAvatarUrl !== '') {
+        if (ownAvatarUrl !== undefined && ownAvatarUrl !== '' && await matchesVersion(ownAvatarUrl)) {
           try {
             return await this.downloadSignedImage(
               trustedSignedImageUrl(this.runtime.config.environment, ownAvatarUrl), byteLimit, signal, this.runtime.requestScope(session.userId),
@@ -2122,7 +2534,8 @@ export class MediaService {
             }
             const refreshedSnapshot = await this.profile.refreshProfileForSession(session)
             const refreshedOwnAvatarUrl = refreshedSnapshot.profile?.avatarUrl
-            if (refreshedOwnAvatarUrl === undefined || refreshedOwnAvatarUrl === '') throw error
+            if (refreshedOwnAvatarUrl === undefined || refreshedOwnAvatarUrl === ''
+              || !(await matchesVersion(refreshedOwnAvatarUrl))) throw error
             return await this.downloadSignedImage(
               trustedSignedImageUrl(this.runtime.config.environment, refreshedOwnAvatarUrl), byteLimit, signal, this.runtime.requestScope(session.userId),
             )
@@ -2130,7 +2543,7 @@ export class MediaService {
         }
         const ownAvatarAssetRef = snapshot.profile?.avatarAssetRef?.trim() ?? ''
         const assetMatch = /^file_asset:\/\/([A-Za-z0-9_-]{8,128})$/.exec(ownAvatarAssetRef)
-        if (assetMatch !== null) {
+        if (assetMatch !== null && await matchesVersion(ownAvatarAssetRef)) {
           const asset = (await this.queryFileAssets([assetMatch[1]!], signal))
             .find(item => item.fileAssetUid === assetMatch[1])
           const assetUrl = asset?.previewUrl ?? asset?.downloadUrl
@@ -2141,7 +2554,7 @@ export class MediaService {
           }
         }
         const ownAvatarRef = snapshot.profile?.avatarRef.trim() ?? ''
-        if (ownAvatarRef !== '' && !ownAvatarRef.startsWith('arkme-profile-image-v1.')) {
+        if (reference.imageVersion === undefined && ownAvatarRef !== '' && !ownAvatarRef.startsWith('arkme-profile-image-v1.')) {
           return await this.readImage(ownAvatarRef, {
             maxBytes: byteLimit,
             ...(signal === undefined ? {} : { signal }),

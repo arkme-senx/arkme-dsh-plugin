@@ -13,7 +13,7 @@ import type { PropsLocale, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/d
 import type { SessionSearchResultItem } from '@deepseek-ai/dsh-api-session-controller/client'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from './slots-contract.js'
-import type { ArkmeAuthSnapshot, ArkmeSourceItem, ArkmeSourceList } from '../types.js'
+import type { ArkmeAuthSnapshot, ArkmeSourceItem, ArkmeSourceList, ArkmeUserProfileSnapshot } from '../types.js'
 import { ArkmeOutgoingCallHost } from './ArkmeOutgoingCallHost.js'
 import { ArkmeMiniAppPlayerHost } from './ArkmeMiniAppPlayerHost.js'
 import { ArkmeFloatingArkoCompanion, useDesktopMiniAppOverlayOpen } from './ArkmeFloatingArkoCompanion.js'
@@ -34,7 +34,6 @@ import { ContactDirectorySurface } from './redesign/contacts/ContactDirectorySur
 import { DirectoryDetailPane } from './redesign/contacts/DirectoryDetailPane.js'
 import { UnmarkedSpeakerDetail } from './redesign/contacts/UnmarkedSpeakerDetail.js'
 import { arkmeContactsTab } from './redesign/contacts/contacts-tab-store.js'
-import { CodexConversationSurface } from './redesign/contacts/CodexConversationSurface.js'
 import { ArkmeDingTalkArchiveSurface } from './ArkmeDingTalkArchiveSurface.js'
 import { callArkme } from './api.js'
 import { DeepSeekHarnessSurface } from './DeepSeekHarnessSurface.js'
@@ -52,6 +51,7 @@ import { arkmeAuthStore, startArkmeAuthRevalidation } from './auth-store.js'
 import { arkmeAvatarImages } from './avatar-image-runtime.js'
 import { arkmeChatDirectory } from './chat-directory-store.js'
 import { arkmePresentationMaintenance } from './presentation-maintenance-runtime.js'
+import { publishProfileChange } from './profile-change-store.js'
 import { useArkmeRealtimeClientEvents } from './realtime-client-events.js'
 import { arkmeUi } from './ui-controller.js'
 import { ARKME_LOGIN_LOCALE_NAMESPACE } from './arkme-login-locales.js'
@@ -189,6 +189,62 @@ export function ArkmePersistentClientRuntime() {
     void warmTeamDirectoryAvatars(avatarScopeKey, controller.signal).catch(() => undefined)
     const stop = arkmePresentationMaintenance.start()
     return () => { controller.abort(); stop() }
+  }, [avatarScopeKey])
+
+  useEffect(() => {
+    if (avatarScopeKey === undefined || typeof window === 'undefined' || typeof document === 'undefined') return
+    const SELF_PROFILE_FOREGROUND_REFRESH_COOLDOWN_MS = 60_000
+    const INITIAL_DEFER_MS = 1_500
+    const controller = new AbortController()
+    let inFlight = false
+    let lastAttemptAt = 0
+    let lastSignature: string | undefined
+    const profileSignature = (snapshot: ArkmeUserProfileSnapshot): string | undefined => {
+      const p = snapshot.profile
+      if (p === null) return undefined
+      return `${p.userId}|${p.avatarRef}|${p.avatarAssetRef ?? ''}|${p.nickname}|${p.displayName}`
+    }
+    const revalidateSelfProfile = () => {
+      if (controller.signal.aborted || inFlight || document.visibilityState === 'hidden') return
+      const now = Date.now()
+      if (now - lastAttemptAt < SELF_PROFILE_FOREGROUND_REFRESH_COOLDOWN_MS) return
+      lastAttemptAt = now
+      inFlight = true
+      void callArkme<ArkmeUserProfileSnapshot>('user.profile.refresh', undefined, controller.signal, { priority: 'background' })
+        .then(snapshot => {
+          if (controller.signal.aborted || snapshot.profile === null) return
+          const signature = profileSignature(snapshot)
+          if (signature !== undefined && signature !== lastSignature) {
+            const hadBaseline = lastSignature !== undefined
+            lastSignature = signature
+            if (hadBaseline) publishProfileChange(snapshot)
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => { inFlight = false })
+    }
+    const deferTimer = setTimeout(() => {
+      if (controller.signal.aborted) return
+      void callArkme<ArkmeUserProfileSnapshot>('user.profile', undefined, controller.signal, { priority: 'background' })
+        .then(cached => {
+          if (controller.signal.aborted || lastSignature !== undefined) return
+          lastSignature = profileSignature(cached)
+        })
+        .catch(() => undefined)
+        .finally(() => { revalidateSelfProfile() })
+    }, INITIAL_DEFER_MS)
+    const onFocus = () => { revalidateSelfProfile() }
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') revalidateSelfProfile()
+    }
+    window.addEventListener('focus', onFocus)
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      controller.abort()
+      clearTimeout(deferTimer)
+      window.removeEventListener('focus', onFocus)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
   }, [avatarScopeKey])
 
   useArkmeRealtimeClientEvents(auth, ui.authRevision, true, { ownsMessagePreparing: true })
@@ -346,7 +402,7 @@ export function ArkmePersistentSidebar({
     attempt: number
   }>({ userId: authenticatedUserId, recordRevision, attempt: 0 })
   const directoryVisible = !loginMode && ui.calendarOpen !== true
-    && (ui.mode === 'source' || ui.mode === 'bot' || ui.mode === 'arko' || ui.mode === 'notifications' || ui.mode === 'team' || harnessMode || ui.mode === 'codex' || ui.mode === 'dingtalk-archive' || ui.mode === 'arko-home')
+    && (ui.mode === 'source' || ui.mode === 'bot' || ui.mode === 'arko' || ui.mode === 'notifications' || ui.mode === 'team' || harnessMode || ui.mode === 'dingtalk-archive' || ui.mode === 'wechat-import' || ui.mode === 'arko-home')
   const [preferredSidebarWidth, setPreferredSidebarWidth] = useState<number | undefined>(() => readPersistentSidebarWidth())
   const sidebarRef = useRef<HTMLElement>(null)
   const frameWidth = usePersistentFrameWidth(sidebarRef)
@@ -819,10 +875,9 @@ export function ArkmePersistentWorkspace({
       void desktopEngine.start()
     }
   }, [needsLocalDshEngine, desktopEngine.upright, desktopEngine.status, desktopEngine.runtimeMode, desktopEngine])
-  const codexVisible = ui.mode === 'codex' && ui.calendarOpen !== true && !webLockedHarness
   const dingtalkArchiveVisible = ui.mode === 'dingtalk-archive' && ui.calendarOpen !== true && !webLockedHarness
   const teamVisible = ui.mode === 'team' && contactsAccountKey !== undefined && ui.teamIntent !== undefined
-  const conversationHidden = harnessVisible || contactsMode || teamVisible || (ui.mode === 'codex' || ui.mode === 'dingtalk-archive') && ui.calendarOpen !== true
+  const conversationHidden = harnessVisible || contactsMode || teamVisible || ui.mode === 'dingtalk-archive' && ui.calendarOpen !== true
   const conversationActive = !conversationHidden && ui.calendarOpen !== true
   const contactsContextRef = useRef({ accountKey: contactsAccountKey, contactsMode })
   contactsContextRef.current = { accountKey: contactsAccountKey, contactsMode }
@@ -933,11 +988,14 @@ export function ArkmePersistentWorkspace({
         /> : null}
       </div>
     </div>
-    {contactsAccountKey && authenticatedUserId !== undefined && <div hidden={!codexVisible} style={{...styles.contactsLayer, display:codexVisible ? 'flex' : 'none'}}>
-      <CodexConversationSurface key={contactsAccountKey} accountKey={contactsAccountKey} userId={authenticatedUserId} active={codexVisible}/>
-    </div>}
     {contactsAccountKey && authenticatedUserId !== undefined && dingtalkArchiveVisible && <div style={{ ...styles.contactsLayer, display: 'flex' }}>
-      <ArkmeDingTalkArchiveSurface key={contactsAccountKey} accountKey={contactsAccountKey} active={dingtalkArchiveVisible}/>
+      <ArkmeDingTalkArchiveSurface
+        key={contactsAccountKey}
+        accountKey={contactsAccountKey}
+        active={dingtalkArchiveVisible}
+        target={ui.dingtalkArchiveTarget}
+        onSelectTarget={target => { arkmeUi.showDingTalkArchive(target) }}
+      />
     </div>}
     {!webLockedHarness && <div
         data-arkme-owned="arkme-conversation-layer"

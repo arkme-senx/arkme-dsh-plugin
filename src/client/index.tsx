@@ -37,6 +37,7 @@ import {
   ArkmePersistentDetails, ArkmePersistentSidebar, ArkmePersistentWorkspace,
 } from './ArkmePersistentShell.js'
 import { arkmeChatDirectory } from './chat-directory-store.js'
+import { isArkmeChatDirectorySource } from './source-list.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { arkmeAppUpdateStore } from './app-update-store.js'
 import {
@@ -292,7 +293,7 @@ export function apply(ctx: ClientContext): void {
         }
         const source = result.source
         logNotificationActivation('resolve-hit', activation, { lookup: result.lookup })
-        arkmeChatDirectory.upsert(source)
+        if (isArkmeChatDirectorySource(source)) arkmeChatDirectory.upsert(source)
         arkmeUi.activateNotificationSource(source)
         completeDisplaced(arkmeNotificationActivation.publish(activation.activationId, source))
         resolving = undefined

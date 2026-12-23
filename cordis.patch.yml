@@ -46,7 +46,7 @@
         richMediaRenderEnabled: true
         markdownQuickNotesEnabled: true
         richMediaSendEnabled: true
-        maxUploadBytes: 104857600
+        maxUploadBytes: 524288000
 
 # Enable the official lazy full-text index for Arkme search.
 - id: session-query-sqlite

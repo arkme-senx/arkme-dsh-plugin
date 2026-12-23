@@ -88,7 +88,6 @@ import { readReactionNotificationContext } from './services/reaction-notificatio
 import { TeamSendQueue } from './services/team-send-queue.js'
 import type { TeamSendInput } from './team-send-contract.js'
 import { SelfRoleService } from './services/self-role-service.js'
-import { teamCodexPost, teamCodexBytes } from './services/team-codex-transport.js'
 import { AiPointsService } from './services/ai-points-service.js'
 import { JiwoBeansService } from './services/jiwo-beans-service.js'
 import type {
@@ -835,7 +834,12 @@ export class ArkmeService {
     return await this.executeTeamApp(action==='retry'?'team.app.send.retry-task':'team.app.send.cancel-task',{conversationRef,taskRef},signal) as TeamSendTask
   }
   async fetchTeamMedia(mediaRef: string, range: string | undefined, signal: AbortSignal) { return await this.teamApp.fetchMedia(mediaRef, range, signal) }
+  async readCachedTeamBootstrapAvatars(signal?: AbortSignal, maxBytes?: number): Promise<Record<string, import('./types.js').ArkmeImagePayload>> {
+    const session = await this.runtime.requireSession()
+    return await this.teamApp.readCachedBootstrapAvatars(session, signal, maxBytes)
+  }
   async resolveMiniAppTeamGrantRefs(teamRefs: readonly string[], signal?: AbortSignal) { return await this.teamApp.resolveMiniAppTeamRefs(teamRefs, signal) }
+  async resolveMiniAppDeepLinkTeamHint(hint: { teamId?: number; teamJotmoId?: string }, signal?: AbortSignal) { return await this.teamApp.resolveMiniAppDeepLinkTeamHint(hint, signal) }
   async resolveMiniAppTeamGrantRefGroups(groups: readonly (readonly string[])[], signal?: AbortSignal) { return await this.teamApp.resolveMiniAppTeamRefGroups(groups, signal) }
   async projectMiniAppGrantedTeamRefs(input: { grantsByScope: ReadonlyMap<string, readonly number[]>; candidateTeamRefs?: readonly string[] }, signal?: AbortSignal) { return await this.teamApp.projectMiniAppGrantedTeamRefs(input, signal) }
   async worldSuggestions(input: import('./world-suggestions-contract.js').WorldSuggestionsRequest, signal?: AbortSignal) { return this.worldSuggestionsOwner.execute(input, signal) }
@@ -977,7 +981,17 @@ export class ArkmeService {
         },
       }),
     )
-    this.profile = new ProfileService(this.runtime)
+    this.profile = new ProfileService(this.runtime, {
+      onSelfProfileUpdated: (accountScope, snapshot) => {
+        if (this.realtime === undefined) return
+        this.realtime.emitChatClientEvent({
+          type: 'self-profile-updated',
+          revision: this.realtime.nextChatClientRevision(),
+          accountScope,
+          snapshot,
+        })
+      },
+    })
     this.selfRoleAvatars = new SelfRoleAvatarStore(join(config.fileStateDirectory ?? join(homedir(), '.arkme'), 'self-role-avatars'))
     this.teamApp = new TeamAppService(this.runtime, this.profile, {
       openPrivateChatFromUser: (peer, options) => this.chat.openPrivateChatFromUser(peer, options),
@@ -1026,7 +1040,7 @@ export class ArkmeService {
     }, {
       privateRemarksByUserIds: (userIds, options) => this.source.privateRemarksByUserIds(userIds, options),
     })
-    this.dingTalkArchive = new DingTalkArchiveService(this.runtime)
+    this.dingTalkArchive = new DingTalkArchiveService(this.runtime, () => this.media)
     this.extensionReview = new ExtensionReviewService(this.runtime, this.profile, {
       createTextForConversation: async (recordUid, textContent) => {
         return await this.createTextForConversation(recordUid, textContent)
@@ -1038,6 +1052,7 @@ export class ArkmeService {
       { openWorldImageRef: async (imageRef, viewerUserId) => await this.openWorldImageRef(imageRef, viewerUserId) },
       { recordUid: raw => this.recordUid(raw) }, { openBotImageRef: async (imageRef, viewerUserId) => await this.bot.openBotImageRef(imageRef, viewerUserId) },
       this.selfRoleAvatars,
+      { downloadChunk: (sha256, offset, signal) => this.dingTalkArchive.downloadChunk(sha256, offset, signal) },
     )
     const roleLocal = this.stateStore as StateStore & Partial<ArkmeLocalDatabase>
     this.selfRoles = new SelfRoleService(this.runtime, roleLocal.selfRoleSync === undefined ? undefined : roleLocal as ArkmeLocalDatabase, this.selfRoleAvatars, this.media)
@@ -1414,6 +1429,17 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
     return await this.filesOwner().stageLongArticleImage(path, metadata, expectedUserId)
   }
   async fileStage(path: string, metadata: Pick<ArkmeLocalFile, 'fileName' | 'mimeType' | 'size'>, expectedUserId?: number, retention?: 'references') { return await this.filesOwner().stage(path, metadata, expectedUserId, retention) }
+  async fileStageSnapshotCreate(
+    expectedUserId: number,
+    batchId: string,
+    source: Uint8Array | AsyncIterable<Uint8Array>,
+    options: { maxBytes: number; expectedBytes?: number; signal?: AbortSignal },
+  ) { return await this.filesOwner().createToolStagingSnapshot(expectedUserId, batchId, source, options) }
+  async fileStageSnapshotCommit(
+    batch: import('./file-transfer-contract.js').ArkmeToolStagePreparedBatch,
+    signal?: AbortSignal,
+  ) { return await this.filesOwner().commitToolStagingSnapshot(batch, signal) }
+  async fileStageSnapshotDiscard(expectedUserId: number, batchId: string) { await this.filesOwner().discardToolStagingBatch(expectedUserId, batchId) }
   async fileList() { return await this.filesOwner().files() }
   async fileReadLocal(ref: string) { return ref.startsWith(`${RECORD_EXPORT_PREFIX}.`) ? await this.recordExport.read(ref) : ref.startsWith(`${GENERATED_ARTIFACT_PREFIX}.`) ? await this.arko.readGeneratedFile(ref) : await this.filesOwner().readLocal(ref) }
   attachLocalFileOpener(openPath: (path: string, signal: AbortSignal) => Promise<void>) { this.localFileOpener = openPath }
@@ -1519,6 +1545,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
       this.lastHydratedSelfSidebarKey?.delete(`${this.config.environment}:${String(userId)}`)
       this.pendingHydratedSelfSidebarKey?.delete(`${this.config.environment}:${String(userId)}`)
       this.stateStore.selfFeed?.invalidate(this.config.environment, userId)
+      void this.fileTransfers?.clearToolStagingSnapshotsForUser(userId)
     }
     this.teamDelivery.pause()
     this.fileTransfers?.cancelActive()
@@ -1579,10 +1606,6 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
   }
 
   async resolveManagedAccessCredential(): Promise<SecretValue> { return await resolveManagedAccessCredential(this.runtime) }
-  async teamCodexBytes(owner:number,path:string,body:Uint8Array|Record<string,unknown>,headers:Record<string,string>,signal:AbortSignal){return teamCodexBytes(this.runtime,owner,path,body,headers,signal)}
-  async teamCodexPost<T>(owner: number, path: string, body: Record<string, unknown>, signal: AbortSignal): Promise<T> {
-    return await teamCodexPost<T>(this.runtime, owner, path, body, signal)
-  }
   async generateDayRecap(input: unknown, signal?: AbortSignal) {
     const assertAccount = async (scope: string) => {
       const session = await this.runtime.requireSession()
@@ -1949,7 +1972,9 @@ recordingAnalysisV1: true,
         worldSoundExcerptsV1: true,
         worldSuggestionsV1: true,
         groupOwnerGovernance: true,
-        ...(this.config.markdownQuickNotesEnabled === true ? { markdownQuickNotes: true as const } : {}),
+        ...(this.config.markdownQuickNotesEnabled === true
+          ? { markdownQuickNotes: true as const, markdownTextSendV1: true as const }
+          : {}),
         ...(this.config.markdownLongArticlesEnabled === true ? { markdownLongArticles: true as const } : {}),
         richContentRead: this.config.richMediaRenderEnabled !== false,
         richContentSend: this.config.richMediaSendEnabled !== false,
@@ -1997,7 +2022,7 @@ recordingAnalysisV1: true,
           maxRelatedRecordingPageSize: MAX_ARKME_RELATED_RECORDING_PAGE_SIZE,
           maxRelatedRecordingCursorLength: MAX_ARKME_RELATED_RECORDING_CURSOR_LENGTH,
         } : {}),
-        maxUploadBytes: this.config.maxUploadBytes ?? 100 * 1024 * 1024,
+        maxUploadBytes: this.config.maxUploadBytes ?? 500 * 1024 * 1024,
       },
     }
   }
@@ -4428,41 +4453,9 @@ recordingAnalysisV1: true,
   }
   async forwardSourceMessages(sourceRef: string, actionRefs: readonly string[], options: { representation?:TeamRepresentationSelection; targetSourceRef?: string; targetConversationRef?: string; recordUid?: string; relationUid?: string; commentText?: string; expectedUserId?: number; sendAtMillis?: number; signal?: AbortSignal } = {}): Promise<ArkmeSourceSendResult> { return await this.chat.forwardSourceMessages(sourceRef, actionRefs, options) }
   async ownLongArticle(itemUid: string, expectedUserId: number, signal?: AbortSignal) { return await this.chat.ownLongArticle(itemUid, expectedUserId, signal) }
-  async copyCodexChatLink(snapshot:unknown,expectedUserId:number,signal?:AbortSignal){return this.messageActions.copyLinkCodex(snapshot,expectedUserId,signal)}
-  async forwardCodexChat(snapshot: unknown, expectedUserId: number, options: import('./services/message-action-service.js').MessageActionForwardOptions) {
-    const session=await this.runtime.requireSession()
-    if(session.userId!==expectedUserId)throw new ArkmePluginError('codex-account-changed','账号已切换，请重新选择',false,409)
-    const sender=await this.profile.recordSenderSnapshot(session)
-    return this.messageActions.forwardCodex({...objectValue(snapshot),inputName:sender?.nickname||'用户'},expectedUserId,options)
-  }
   async copyNativeChatLink(snapshot: unknown, expectedUserId: number, signal?: AbortSignal): Promise<ArkmeMessageCopyLinkResult> { return await this.messageActions.copyLinkNative(snapshot, expectedUserId, signal) }
 
   async forwardNativeChat(snapshot: unknown, expectedUserId: number, options: MessageActionForwardOptions): Promise<ArkmeSourceSendResult> { return await this.messageActions.forwardNative(snapshot, expectedUserId, options) }
-  async codexWorkRecords(request:import('./codex-work-records-port.js').CodexWorkRequest,signal?:AbortSignal):Promise<import('./codex-work-records-port.js').CodexWorkResult>{
-    signal?.throwIfAborted();if(!request||typeof request!=='object'||typeof request.action!=='string')throw new ArkmePluginError('INVALID_PARAMETER','Codex 请求无效',false,400);const owner=this.codexWorkRecordsOwner
-    if(request.action==='excerpt-source')return this.excerptOriginal(request.recordUid,signal)
-    if(!owner)throw new ArkmePluginError('CAPABILITY_UNSUPPORTED','当前环境不支持 Codex 工作记录',false,503)
-    switch(request.action){
-      case 'tasks':return owner.state(request.teamRef,request.page,request.memberRef,request.sourceId,request.projectKey,{cursor:request.cursor,after:request.after,from:request.from},signal)
-      case 'events':return owner.events(request.teamRef,request.id,request.before,request.sourceId,request.cursor,{...(request.after?{after:request.after}:{}),...(request.from?{from:request.from}:{}),...(request.through?{through:request.through}:{})},signal)
-      case 'marks':return this.codexLocalMarks(request.sourceRef,request.refs,signal)
-      case 'mark':return this.changeCodexLocalMark(request.sourceRef,request.ref,request.change,signal)
-      case 'settings':await owner.change(request.teamRef,request.id,request.mode,undefined,request.sourceName);return {ok:true}
-      case 'excerpt':return this.sendQuotedSelfNote(request,signal)
-      case 'copy-link':{const snapshot=await owner.prepareExport(request.teamRef,request.id,request.sourceId,request.snapshot,signal);return this.copyCodexChatLink(snapshot,request.expectedUserId,signal)}
-      case 'forward':{const snapshot=await owner.prepareExport(request.teamRef,request.id,request.sourceId,request.snapshot,signal);return this.forwardCodexChat(snapshot,request.expectedUserId,{targetSourceRef:request.targetSourceRef,requestId:request.requestId,recordUid:request.recordUid,sendAtMillis:request.sendAtMillis,...(request.commentRecordUid?{commentRecordUid:request.commentRecordUid}:{}),...(request.commentText?{commentText:request.commentText}:{}),...(signal?{signal}:{})})}
-      default:throw new ArkmePluginError('INVALID_PARAMETER','不支持的 Codex 操作',false,400)
-    }
-  }
-  private codexWorkRecordsOwner?:Pick<import('./team-codex-service.js').TeamCodexService,'cloudMarkCapabilities'|'cloudMarks'|'changeCloudMark'|'state'|'events'|'change'|'prepareExport'|'readPrivateImage'|'canonicalMessageTarget'>
-  async readCodexImage(ref:string,options:{maxBytes:number;signal?:AbortSignal}){if(!this.codexWorkRecordsOwner)throw new ArkmePluginError('CAPABILITY_UNSUPPORTED','Codex 来源未就绪',false,503);return this.codexWorkRecordsOwner.readPrivateImage(ref,options)}
-  setCodexWorkRecords(owner:NonNullable<ArkmeService['codexWorkRecordsOwner']>){this.codexWorkRecordsOwner=owner}
-  async codexLocalMarkCapabilities(sourceRef:string,signal?:AbortSignal){return await this.codexWorkRecordsOwner?.cloudMarkCapabilities(sourceRef,signal)??new NativeLocalMarks(this.runtime,'codex').capabilities(sourceRef,signal)}
-  async codexLocalMarks(sourceRef:string,refs:string[],signal?:AbortSignal){
-    const cloud=await this.codexWorkRecordsOwner?.cloudMarks(sourceRef,refs,signal)
-    return cloud??new NativeLocalMarks(this.runtime,'codex').list(sourceRef,refs,signal)
-  }
-  async changeCodexLocalMark(sourceRef:string,ref:string,change:import('./message-annotations.js').MessageUnderlineChange,signal?:AbortSignal){return await this.codexWorkRecordsOwner?.changeCloudMark(sourceRef,ref,change,signal)??new NativeLocalMarks(this.runtime,'codex').change(sourceRef,ref,change,signal)}
   nativeLocalMarkCapabilities(sourceRef: string, signal?: AbortSignal) { return new NativeLocalMarks(this.runtime).capabilities(sourceRef, signal) }
   nativeLocalMarks(sourceRef: string, refs: string[], signal?: AbortSignal) { return new NativeLocalMarks(this.runtime).list(sourceRef, refs, signal) }
   changeNativeLocalMark(sourceRef: string, ref: string, change: import('./message-annotations.js').MessageUnderlineChange, signal?: AbortSignal) { return new NativeLocalMarks(this.runtime).change(sourceRef, ref, change, signal) }
@@ -4487,7 +4480,6 @@ recordingAnalysisV1: true,
        else if(quote.origin.kind==='call'){const key=JSON.parse(quote.origin.itemRef);if(Array.isArray(key)&&key.length===2)source=await this.callHistory.excerptSource(key[0],key[1])}
        else if(quote.origin.kind==='dsh')source=await this.nativeAnnotationService.excerptSource(JSON.parse(quote.origin.itemRef),signal)
        else if(quote.origin.kind==='team_message')source=await this.teamApp.excerptSource(quote.origin.itemRef)
-       else {const key=JSON.parse(quote.origin.itemRef);if(Array.isArray(key)&&key.length===2){const value=await this.codexWorkRecordsOwner?.canonicalMessageTarget(key[0],JSON.stringify([key[0],key[1],'']));if(value)source={kind:'codex_event',...value}}}
       } catch { signal?.throwIfAborted();source=undefined }
     }
     const current=await this.runtime.accountScopedSession()
@@ -4533,12 +4525,6 @@ recordingAnalysisV1: true,
       else if(quote.origin.kind==='call'){const key=JSON.parse(quote.origin.itemRef);if(Array.isArray(key)&&key.length===2&&key.every(v=>typeof v==='string'))source=await this.callHistory.excerptSource(key[0]!,key[1]!)}
       else if(quote.origin.kind==='dsh'){let target:unknown;try{target=JSON.parse(quote.origin.itemRef)}catch{throw new ArkmePluginError('self-note-invalid','摘录来源无效',false,400)};source=await this.nativeAnnotationService.excerptSource(target,signal)}
       else if(quote.origin.kind==='team_message')source=await this.teamApp.excerptSource(quote.origin.itemRef)
-      else{
-        let locator:unknown;try{locator=JSON.parse(quote.origin.itemRef)}catch{throw new ArkmePluginError('self-note-invalid','摘录来源无效',false,400)}
-        if(!Array.isArray(locator)||locator.length!==2||locator.some(v=>typeof v!=='string'))throw new ArkmePluginError('self-note-invalid','摘录来源无效',false,400)
-        const target=await this.codexWorkRecordsOwner?.canonicalMessageTarget(locator[0],JSON.stringify([locator[0],locator[1],'']))
-        if(target)source={kind:'codex_event',...target}
-      }
       } catch { signal?.throwIfAborted() } // Missing provenance never prevents saving a personal excerpt.
       const {source:ignoredSource,...frozenQuote}=quote
       input={...input,quote:{...frozenQuote,...(source?{source}:{})}}
@@ -4570,6 +4556,7 @@ recordingAnalysisV1: true,
       expectedUserId?: number
       signal?: AbortSignal
       representation?: TeamRepresentationSelection; speakAsPersonal?: boolean; sendAtMillis?: number; agentAuthored?: boolean
+      textFormat?: 'plain' | 'markdown'
     } = {},
   ): Promise<ArkmeSourceSendResult> {
     return await this.chat.sendSourceText(sourceRef, textContent, options)
@@ -5559,8 +5546,14 @@ recordingAnalysisV1: true,
   async publishWorldText(input: ArkmeWorldPublishTextInput): Promise<ArkmeWorldPublishResult> { return await this.world.publishWorldText(input) }
   async publishWorldFileAssets(input: ArkmeWorldPublishFileAssetsInput): Promise<ArkmeWorldPublishResult> { return await this.world.publishWorldFileAssets(input) }
 
-  async createText(recordUid: string, textContent: string): Promise<ArkmeCreateTextResult> {
-    const result = await this.record.createText(recordUid, textContent)
+  async createText(
+    recordUid: string,
+    textContent: string,
+    options?: { textFormat?: 'plain' | 'markdown' },
+  ): Promise<ArkmeCreateTextResult> {
+    const result = options === undefined
+      ? await this.record.createText(recordUid, textContent)
+      : await this.record.createText(recordUid, textContent, options)
     await this.realtime.invalidateRecordProjection({ contentOnly: true }); return result
   }
 
@@ -5571,8 +5564,11 @@ recordingAnalysisV1: true,
   async createTextForConversation(
     recordUid: string,
     textContent: string,
+    options?: { textFormat?: 'plain' | 'markdown' },
   ): Promise<ArkmeConversationWriteResult> {
-    const result = await this.record.createTextForConversation(recordUid, textContent)
+    const result = options === undefined
+      ? await this.record.createTextForConversation(recordUid, textContent)
+      : await this.record.createTextForConversation(recordUid, textContent, options)
     if (result.localState !== 'failed') await this.realtime.invalidateRecordProjection({ contentOnly: true }); return result
   }
 

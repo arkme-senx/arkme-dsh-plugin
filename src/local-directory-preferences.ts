@@ -6,7 +6,7 @@ export interface LocalDirectoryPreference {
 }
 export type LocalDirectoryPreferences = Record<string, LocalDirectoryPreference>
 export function validDirectoryPreferenceKey(key: string): boolean {
-  if (['builtin:self', 'builtin:arko', 'builtin:harness', 'notification', 'wechat_import'].includes(key)) return true
+  if (['builtin:self', 'builtin:arko', 'builtin:harness', 'notification', 'wechat_import', 'dingtalk_archive'].includes(key)) return true
   if (!key.startsWith('team:') || key.length > 4096) return false
   try {
     const parts = JSON.parse(key.slice(5))

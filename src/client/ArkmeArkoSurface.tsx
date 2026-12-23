@@ -118,6 +118,7 @@ import {
   handleArkoAppearanceClientAction,
 } from './ArkmeThemePreviewCard.js'
 import { arkmeAppearanceThemeStore, useArkmeAppearanceTheme } from './appearance-theme-store.js'
+import { useProfileRevision } from './profile-change-store.js'
 import type { AppearanceTheme, MessageCardLayout } from '../appearance-theme.js'
 import { ArkmeDshEnginePanel } from './ArkmeDshEnginePanel.js'
 import { getDesktopDshEngineState, startDesktopDshEngine, useDesktopDshEngine } from './desktop-engine-store.js'
@@ -990,6 +991,16 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       measureBottom.current()
     })
   }, [])
+
+  const selfProfileRevision = useProfileRevision()
+  useEffect(() => {
+    if (!accountKey || selfProfileRevision === 0) return
+    const controller = new AbortController()
+    void callArkme<ArkmeUserProfileSnapshot>('user.profile', undefined, controller.signal, { priority: 'background' })
+      .then(value => { if (!controller.signal.aborted && value.profile !== null) setUserProfile(value.profile) })
+      .catch(() => undefined)
+    return () => controller.abort()
+  }, [accountKey, selfProfileRevision])
 
   useEffect(() => {
     arkmeArkoProfileStore.activateUser(profileUserId)

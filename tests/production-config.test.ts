@@ -42,7 +42,7 @@ describe('production plugin configuration', () => {
     expect(patch).toContain('chatMemberJoinEventsEnabled: true')
     expect(patch).toContain('richMediaRenderEnabled: true')
     expect(patch).toContain('richMediaSendEnabled: true')
-    expect(patch).toContain('maxUploadBytes: 104857600')
+    expect(patch).toContain('maxUploadBytes: 524288000')
     expect(patch).toContain('allowProduction: true')
     expect(patch).toContain('updateCheckEnabled: true')
     expect(patch).toContain('updateChannel: stable')

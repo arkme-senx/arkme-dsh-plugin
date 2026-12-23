@@ -2,7 +2,6 @@ import type { ArkmeMessageQuote } from './message-quote.js'
 import type { TeamNotificationPolicy } from './team-notification-contract.js'
 import type { ArkmeTeam, ArkmeTeamMember } from './types.js'
 import type { ArkmeTeamAvatar } from './team-profile-contract.js'
-import type { TeamMemberCodexSync } from './team-member-codex-sync.js'
 
 /** Built-in App transport. SDK and Tools expose the typed TeamMessagePort. */
 export type TeamAppOperation = `team.app.${
@@ -26,13 +25,15 @@ export type TeamAppOperation = `team.app.${
   | 'local-mark.capabilities' | 'local-mark.list' | 'local-mark.change'
 }`
 export type TeamSide = 'team' | 'external'
-export const TEAM_AVATAR_CACHE_BATCH_SIZE = 8
+export const TEAM_AVATAR_CACHE_BATCH_SIZE = 32
+export const TEAM_AVATAR_MANIFEST_LIMIT = 48
 export interface TeamAvatarCacheHit { base64: string; mimeType: string; imageKey: string }
 export interface TeamAvatarDescriptor { ref: string; key: string }
 /** Presentation-only status; current membership is resolved against the official target by the Host. */
 export interface TeamOfficialMembership { jotmoId: string; isMember: boolean }
 export interface TeamIdentity {
   nickname: string; imageRef?: string; imageKey?: string
+  avatarFallback?: import('./types.js').ArkmeGroupAvatarFallback
   /** Viewer-scoped identity; never a display-name match or a public account id. */
   personKey?: string; personRef?: string; isMe?: boolean
   publicNickname?: string
@@ -122,7 +123,11 @@ export interface TeamMessage {
   localMarkRef?: string
 }
 export interface TeamPage<T> { items: T[]; hasMore: boolean; nextCursor?: string }
-export interface TeamTimeline { conversation: TeamConversation; messages: TeamMessage[]; worldPosts?: TeamWorldPost[]; readOnly?: boolean; hasMore: boolean; beforeSeq: number }
+export interface TeamTimelineCacheMetadata {
+  origin: 'local' | 'network'
+  stale?: boolean
+}
+export interface TeamTimeline { conversation: TeamConversation; messages: TeamMessage[]; worldPosts?: TeamWorldPost[]; readOnly?: boolean; hasMore: boolean; beforeSeq: number; cache?: TeamTimelineCacheMetadata }
 export interface TeamOpen { channel: TeamChannel; openInbox: boolean; conversation?: TeamConversation }
 export interface TeamSendResult { message?: TeamMessage; reason?: string }
 export interface TeamReceiptMember extends TeamIdentity { key?: string; isMe?: boolean; read?: boolean; readAt?: number }
@@ -140,7 +145,7 @@ export interface TeamMembers {
   /** Present only for an authorized Team-side conversation-scoped read. */
   visitor?: TeamIdentity
   membershipRevision: number; canAddMembers: boolean
-  team: ArkmeTeam; items: Array<ArkmeTeamMember & { key: string; canRemove: boolean; canSetRole?: boolean; codexSync?: TeamMemberCodexSync; personKey?: string; personRef?: string; isMe?: boolean }>; totalCount: number; hasMore: boolean; nextPageCursor?: string
+  team: ArkmeTeam; items: Array<ArkmeTeamMember & { key: string; canRemove: boolean; canSetRole?: boolean; personKey?: string; personRef?: string; isMe?: boolean }>; totalCount: number; hasMore: boolean; nextPageCursor?: string
   /** Optional presentation has its own lifecycle; unavailable is not an empty avatar. */
   avatarState?: 'pending' | 'ready' | 'unavailable'
 }

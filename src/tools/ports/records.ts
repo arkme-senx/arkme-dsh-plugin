@@ -46,7 +46,11 @@ export interface ArkmeRecordToolPort {
     cursor?: string
     signal?: AbortSignal
   }): Promise<ArkmeRecordingSearchResult>
-  createTextForConversation(recordUid: string, textContent: string): Promise<ArkmeConversationWriteResult>
+  createTextForConversation(
+    recordUid: string,
+    textContent: string,
+    options?: { textFormat?: 'plain' | 'markdown' },
+  ): Promise<ArkmeConversationWriteResult>
   prepareRecordReedit(input: ArkmeRecordReeditPrepareInput): Promise<ArkmeRecordReeditPreparedContext>
   commitRecordReedit(context: ArkmeRecordReeditPreparedContext): Promise<ArkmeRecordReeditCommitResult>
   prepareDiscardRecordReeditDraft(

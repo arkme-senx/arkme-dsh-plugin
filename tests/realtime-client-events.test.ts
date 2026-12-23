@@ -25,6 +25,7 @@ import {
 import type { ArkmeAuthSnapshot, ArkmeBotSummary, ArkmeChatClientEvent } from '../src/types.js'
 import {subscribeTeamMessageChanges,subscribeTeamWorkspaceChanges} from '../src/client/team-messaging-events.js'
 import { subscribeLoginDeviceChanges } from '../src/client/login-device-events.js'
+import { useProfileRevision } from '../src/client/profile-change-store.js'
 
 it('routes device updates within the active account and accepts a same-revision reconnect snapshot', async () => {
   let socket!: FakeWebSocket
@@ -68,6 +69,54 @@ it('routes device updates within the active account and accepts a same-revision 
   }
 })
 
+it('routes self-profile-updated events to publishProfileChange only for the active accountScope', async () => {
+  let socket!: FakeWebSocket
+  class FakeWebSocket {
+    onopen: (() => void) | null = null
+    onclose: (() => void) | null = null
+    onmessage: ((event: MessageEvent<string>) => void) | null = null
+    constructor() { socket = this }
+    close() {}
+  }
+  vi.stubGlobal('WebSocket', FakeWebSocket)
+  vi.spyOn(arkmeAuthStore, 'refresh').mockResolvedValue()
+  vi.spyOn(clientApi, 'callArkme').mockResolvedValue({ items: [], hasMore: false })
+  const revisions: number[] = []
+  function Harness() {
+    useArkmeRealtimeClientEvents({ status: 'authenticated', userId: 11, environment: 'prod' }, 1, false)
+    revisions.push(useProfileRevision())
+    return null
+  }
+  let renderer!: ReactTestRenderer
+  const deliver = (event: object) => socket.onmessage?.({ data: JSON.stringify({ providerInstanceId: 'profile-host', ...event }) } as MessageEvent<string>)
+  try {
+    await act(async () => { renderer = create(createElement(Harness)) })
+    const initialRevision = revisions.at(-1)!
+    await act(async () => {
+      socket.onopen?.()
+      deliver({ type: 'reconcile', revision: 1, connected: true })
+      deliver({
+        type: 'self-profile-updated',
+        revision: 2,
+        accountScope: 'test:11',
+        snapshot: { profile: { userId: 11, displayName: 'Wrong Env', nickname: 'Wrong Env', avatarRef: 'arkme-profile-image-v1.other.sig', arkmeId: 'x', accountType: 1, createdAt: 1, bindings: {}, contact: {} }, cachedAtMillis: 100, revision: 2 },
+      })
+    })
+    expect(revisions.at(-1)).toBe(initialRevision)
+    await act(async () => {
+      deliver({
+        type: 'self-profile-updated',
+        revision: 3,
+        accountScope: 'prod:11',
+        snapshot: { profile: { userId: 11, displayName: 'Tison', nickname: 'Tison', avatarRef: 'arkme-profile-image-v1.fresh.sig', arkmeId: 'arkmets', accountType: 2, createdAt: 1, bindings: {}, contact: {} }, cachedAtMillis: 200, revision: 3 },
+      })
+    })
+    expect(revisions.at(-1)).toBe(initialRevision + 1)
+  } finally {
+    await act(async () => renderer?.unmount())
+  }
+})
+
 it('delivers opaque Team change scope and retains conservative reconnect invalidation',async()=>{
   let socket!:FakeWebSocket
   class FakeWebSocket {onopen=null;onmessage:((event:MessageEvent<string>)=>void)|null=null;constructor(){socket=this}close(){}}
@@ -90,9 +139,12 @@ it('delivers opaque Team change scope and retains conservative reconnect invalid
     await act(async()=>socket.onmessage?.({data:JSON.stringify({type:'reconcile',revision:3})} as MessageEvent<string>))
     expect(changed).toHaveBeenLastCalledWith('test:42',false,undefined)
     const privateCalls=changed.mock.calls.length
-    await act(async()=>socket.onmessage?.({data:JSON.stringify({type:'team-invalidated',revision:4,change:{kind:'team.group.source.changed'}})} as MessageEvent<string>))
-    await act(async()=>socket.onmessage?.({data:JSON.stringify({type:'team-invalidated',revision:5,change:{kind:'team.group.changed'}})} as MessageEvent<string>))
-    expect(workspace).toHaveBeenLastCalledWith('test:42',undefined)
+    await act(async()=>socket.onmessage?.({data:JSON.stringify({type:'team-invalidated',revision:4,change:{kind:'team.group.source.changed',canonicalChatSourceKey:'arkme-chat-v1.group-src'}})} as MessageEvent<string>))
+    expect(workspace).toHaveBeenLastCalledWith('test:42','arkme-chat-v1.group-src','source')
+    await act(async()=>socket.onmessage?.({data:JSON.stringify({type:'team-invalidated',revision:5,change:{kind:'team.group.timeline.changed',canonicalChatSourceKey:'arkme-chat-v1.group-tl'}})} as MessageEvent<string>))
+    expect(workspace).toHaveBeenLastCalledWith('test:42','arkme-chat-v1.group-tl','timeline')
+    await act(async()=>socket.onmessage?.({data:JSON.stringify({type:'team-invalidated',revision:6,change:{kind:'team.group.changed'}})} as MessageEvent<string>))
+    expect(workspace).toHaveBeenLastCalledWith('test:42',undefined,'membership')
     expect(changed).toHaveBeenCalledTimes(privateCalls)
   }finally{stop();stopWorkspace();await act(async()=>renderer?.unmount())}
 })
@@ -886,25 +938,19 @@ it('keeps Codex and record-thought invalidations independent', async () => {
   vi.stubGlobal('window', window)
   vi.spyOn(arkmeAuthStore, 'refresh').mockResolvedValue()
   const read = vi.spyOn(clientApi, 'callArkme').mockResolvedValue({ items: [], hasMore: false })
-  const codex = vi.fn(), thoughts = vi.fn(), marks = vi.fn()
-  window.addEventListener('arkme-codex-changed', codex)
+  const thoughts = vi.fn(), marks = vi.fn()
   const stopThoughts = subscribeThoughtInvalidation(thoughts), stopMarks = subscribeMessageMarkInvalidations(marks)
   function Harness() { useArkmeRealtimeClientEvents({ status: 'authenticated', userId: 42, environment: 'test' }, 1, false); return null }
   let renderer!: ReactTestRenderer
   try {
     await act(async () => { renderer = create(createElement(Harness)) })
-    read.mockClear(); codex.mockClear(); thoughts.mockClear(); marks.mockClear()
-    await act(async () => { socket.onmessage?.({ data: JSON.stringify({ type: 'projection-invalidated', projection: 'team_codex', revision: 1 }) } as MessageEvent<string>) })
-    expect(codex).toHaveBeenCalledOnce()
-    expect(marks).toHaveBeenCalledExactlyOnceWith(false)
-    expect(thoughts).not.toHaveBeenCalled()
-    expect(read).not.toHaveBeenCalled()
+    read.mockClear(); thoughts.mockClear(); marks.mockClear()
     await act(async () => { socket.onmessage?.({ data: JSON.stringify({ type: 'projection-invalidated', projection: 'record', revision: 2 }) } as MessageEvent<string>) })
     expect(thoughts).toHaveBeenCalledExactlyOnceWith({ accountScope: 'test:42' })
-    expect(codex).toHaveBeenCalledOnce()
+    expect(marks).toHaveBeenCalled()
+    expect(read).not.toHaveBeenCalled()
   } finally {
     stopThoughts(); stopMarks()
-    window.removeEventListener('arkme-codex-changed', codex)
     await act(async () => renderer?.unmount())
   }
 })

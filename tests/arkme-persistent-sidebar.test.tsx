@@ -5,8 +5,10 @@ const persistentShellSource = readUiSource(new URL('../src/client/ArkmePersisten
   .replaceAll('\r\n', '\n')
 
 describe('Arkme persistent sidebar', () => {
-  it('keeps the conversation directory visible while a Bot chat is focused', () => {
+  it('keeps the conversation directory visible while a Bot chat, WeChat import, or DingTalk archive is focused', () => {
     expect(persistentShellSource).toContain("ui.mode === 'source' || ui.mode === 'bot' || ui.mode === 'arko' || ui.mode === 'notifications' || ui.mode === 'team' || harnessMode")
+    expect(persistentShellSource).toContain("ui.mode === 'dingtalk-archive'")
+    expect(persistentShellSource).toContain("ui.mode === 'wechat-import'")
   })
 
   it('keeps a constrained Arkme workspace visible on Web after logout', () => {

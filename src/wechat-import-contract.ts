@@ -111,6 +111,46 @@ export interface ArkmeWechatUiCommonGroupPage {
   nextCursor?: string
 }
 
+export interface ArkmeWechatUiConversationPhoneEvidence {
+  why?: string
+  content?: string
+  sentAtMillis?: number
+}
+
+export interface ArkmeWechatUiConversationPhoneItem {
+  phone: string
+  likelyOwner?: string
+  confidence?: number
+  reason?: string
+  taskStatus?: string
+  location?: string
+  isRegistered?: boolean
+  registeredNickname?: string
+  occurrenceCount: number
+  lastSeenAtMillis: number
+  evidence: ArkmeWechatUiConversationPhoneEvidence[]
+}
+
+export interface ArkmeWechatUiConversationPhonePage {
+  conversationRef: string
+  phones: ArkmeWechatUiConversationPhoneItem[]
+  truncated: boolean
+}
+
+export interface ArkmeWechatUiConversationCommonGroup {
+  name: string
+  conversationRef?: string
+  lastSendAtMillis?: number
+  isImported: boolean
+}
+
+export interface ArkmeWechatUiConversationCommonGroups {
+  conversationRef: string
+  totalCount: number
+  groups: ArkmeWechatUiConversationCommonGroup[]
+  isPartial: boolean
+}
+
 export type ArkmeWechatOpenBoundChatResult =
   | { available: true; source: ArkmeSourceItem }
   | { available: false; reason: string }
@@ -122,6 +162,8 @@ export type ArkmeWechatQueryInput =
   | { op: 'groupMembers'; conversationRef: string; limit?: number; cursor?: string }
   | { op: 'phones'; limit?: number; cursor?: string }
   | { op: 'commonGroups'; limit?: number; cursor?: string }
+  | { op: 'conversationPhones'; conversationRef: string }
+  | { op: 'conversationCommonGroups'; conversationRef: string }
   | { op: 'openBoundChat'; conversationRef: string }
 
 export type ArkmeWechatQueryResult =
@@ -131,4 +173,6 @@ export type ArkmeWechatQueryResult =
   | ArkmeWechatUiGroupMemberPage
   | ArkmeWechatPhonePage
   | ArkmeWechatUiCommonGroupPage
+  | ArkmeWechatUiConversationPhonePage
+  | ArkmeWechatUiConversationCommonGroups
   | ArkmeWechatOpenBoundChatResult

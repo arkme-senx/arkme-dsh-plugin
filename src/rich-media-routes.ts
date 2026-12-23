@@ -87,10 +87,12 @@ export function createArkmeUploadHandler(service: ArkmeService, options: ArkmeRi
       const mimeType = headerText(req, 'content-type').split(';')[0]?.trim() || 'application/octet-stream'
       let fileName = ''
       try { fileName = decodeURIComponent(encodedName).trim() } catch { fileName = '' }
-      if (!Number.isSafeInteger(plannedSize) || plannedSize <= 0 || plannedSize > options.maxUploadBytes || fileName === '' || fileName.length > 255) {
+      const normalizedMimeType = arkmeNormalizedFileMimeType(mimeType, fileName)
+      const isImageUpload = mode === 'long-article-stage' || normalizedMimeType.startsWith('image/')
+      const effectiveMaxBytes = isImageUpload ? Math.min(options.maxUploadBytes, 50 * 1024 * 1024) : options.maxUploadBytes
+      if (!Number.isSafeInteger(plannedSize) || plannedSize <= 0 || plannedSize > effectiveMaxBytes || fileName === '' || fileName.length > 255) {
         throw new ArkmePluginError('upload-metadata-invalid', '文件为空、过大或文件名无效', false, 400)
       }
-      const normalizedMimeType = arkmeNormalizedFileMimeType(mimeType, fileName)
       await mkdir(options.temporaryDirectory, { recursive: true, mode: 0o700 })
       temporaryPath = join(options.temporaryDirectory, `${randomUUID()}.upload`)
       const handle = await open(temporaryPath, 'wx', 0o600)
@@ -100,7 +102,7 @@ export function createArkmeUploadHandler(service: ArkmeService, options: ArkmeRi
         for await (const chunk of req) {
           const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
           received += buffer.length
-          if (received > plannedSize || received > options.maxUploadBytes) throw new ArkmePluginError('upload-size-mismatch', '上传文件大小与声明不一致', false, 400)
+          if (received > plannedSize || received > effectiveMaxBytes) throw new ArkmePluginError('upload-size-mismatch', '上传文件大小与声明不一致', false, 400)
           hash.update(buffer)
           await handle.write(buffer)
         }
@@ -108,15 +110,25 @@ export function createArkmeUploadHandler(service: ArkmeService, options: ArkmeRi
       if (received !== plannedSize) throw new ArkmePluginError('upload-size-mismatch', '上传文件不完整', false, 400)
       await assertRouteUser(service, expectedUserId)
       const uploadedFileKind = normalizedMimeType.startsWith('audio/') ? 2 : arkmePickedFileKind(normalizedMimeType, fileName)
-      const value = mode === 'long-article-stage'
-        ? await service.stageLongArticleImage(temporaryPath, { size: received, mimeType: normalizedMimeType, fileName }, expectedUserId)
-        : mode === 'stage'
-        ? await service.fileStage(temporaryPath, { size: received, mimeType: normalizedMimeType, fileName }, expectedUserId, retention || undefined)
-        : await service.uploadLocalFile(
-          temporaryPath,
-          { size: received, sha256: hash.digest('hex'), mimeType: normalizedMimeType, fileName, fileKind: uploadedFileKind },
-          { expectedUserId },
-        )
+      const requestAbort = new AbortController()
+      const onResponseClose = () => {
+        if (!res.writableEnded) requestAbort.abort()
+      }
+      res.once('close', onResponseClose)
+      let value: unknown
+      try {
+        value = mode === 'long-article-stage'
+          ? await service.stageLongArticleImage(temporaryPath, { size: received, mimeType: normalizedMimeType, fileName }, expectedUserId)
+          : mode === 'stage'
+          ? await service.fileStage(temporaryPath, { size: received, mimeType: normalizedMimeType, fileName }, expectedUserId, retention || undefined)
+          : await service.uploadLocalFile(
+            temporaryPath,
+            { size: received, sha256: hash.digest('hex'), mimeType: normalizedMimeType, fileName, fileKind: uploadedFileKind },
+            { expectedUserId, signal: requestAbort.signal },
+          )
+      } finally {
+        res.off('close', onResponseClose)
+      }
       writeJson(res, 200, { ok: true, value })
     } catch (error) {
       const known = error instanceof ArkmePluginError ? error : new ArkmePluginError('upload-internal-error', '文件上传失败', true, 500, { cause: error })

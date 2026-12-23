@@ -23,9 +23,6 @@ export type {RecordExcerpt,RecordExcerptSource,RecordExcerptOriginal,RecordExcer
 export type { ArkmeRecordThought, ArkmeRecordThoughts } from '../record-thought-contract.js'
 export type { ArkmeThoughtContinuation, ArkmeThoughtContinuationPage } from '../thought-continuation.js'
 export type { ArkmeThoughtReplySnapshot } from '../thought-reply.js'
-import type{CodexWorkRequest,CodexWorkResult}from'../codex-work-records-port.js'
-export type{CodexWatchRequest,CodexReadRequest,CodexWriteRequest,CodexWorkRequest,CodexWorkResult,CodexTaskLocator}from'../codex-work-records-port.js'
-export type{TeamCodexState,TeamCodexTask,TeamCodexTaskSummary,CodexTaskPosition,CodexTaskPage,TeamCodexEvent,TeamCodexEventPage,TeamCodexTurnTiming,TeamCodexQueueSnapshot}from'../team-codex-contract.js'
 import type { PublicSocialReadInput, PublicSocialWriteInput, PublicSocialReadResult, PublicSocialWriteResult } from '../public-social-contract.js'
 export type * from '../public-social-contract.js'
 import { recordingStorageSessionRefs, type RecordingFileStoragePage } from '../recording-file-storage.js'
@@ -688,24 +685,6 @@ function safeSdkCallDetail(detail: ArkmeCallDetail): ArkmeCallDetail {
 }
 
 export class ArkmeSdk {
-  async readCodexImage(imageRef:string,signal?:AbortSignal):Promise<import('../types.js').ArkmeImageBytes>{
-    if((await this.capabilities(signal)).features.codexWorkRecordsV1!==true)throw new ArkmeClientError({code:'CAPABILITY_UNSUPPORTED',message:'当前 Provider 不支持 Codex 图片',retryable:false})
-    const result=await this.call<import('../types.js').ArkmeImagePayload>('codex.image.read',{imageRef},signal)
-    const data=Uint8Array.from(atob(result.dataBase64),c=>c.charCodeAt(0));if(data.byteLength!==result.bytes||data.byteLength>20*1024*1024)throw new Error('Invalid Codex image response')
-    return {data,bytes:result.bytes,mediaType:result.mediaType}
-  }
-  observeCodexWorkRecords(request:import('../codex-work-records-port.js').CodexWatchRequest,onChange:(result:CodexWorkResult)=>void,onError:(error:unknown)=>void,signal?:AbortSignal):()=>void{
-    const controller=new AbortController(),scoped=signal?AbortSignal.any([controller.signal,signal]):controller.signal
-    let timer:ReturnType<typeof setTimeout>|undefined
-    const read=async()=>{try{const result=await this.codexWorkRecords(request,scoped);if(!scoped.aborted)onChange(result)}catch(error){if(!scoped.aborted)onError(error)}finally{if(!scoped.aborted)timer=setTimeout(()=>{void read()},5000)}}
-    void read();return()=>{controller.abort();if(timer)clearTimeout(timer)}
-  }
-
-  async codexWorkRecords(request:CodexWorkRequest,signal?:AbortSignal):Promise<CodexWorkResult>{
-    if((await this.capabilities(signal)).features.codexWorkRecordsV1!==true)throw new ArkmeClientError({code:'CAPABILITY_UNSUPPORTED',message:'当前 Provider 不支持 Codex 工作记录',retryable:false})
-    return this.call('codex.work-records',{request},signal)
-  }
-
   private async requireRealtimeDictation(signal?: AbortSignal) {
     if ((await this.capabilities(signal)).features.realtimeDictationV1 !== true) throw new ArkmeClientError({ code: 'CAPABILITY_UNSUPPORTED', message: '当前 Provider 不支持实时听写，请升级', retryable: false })
   }
@@ -2943,11 +2922,27 @@ export class ArkmeSdk {
       botMentions?: readonly ArkmeBotMentionInput[]
       botRefs?: readonly string[]
       expectedUserId?: number
+      textFormat?: 'plain' | 'markdown'
       signal?: AbortSignal
     } = {},
   ): Promise<ArkmeSourceSendResult> {
     if (sourceRef.trim() === '' || textContent.trim() === '') {
       throw new TypeError('Arkme source reference and text must not be empty')
+    }
+    if (options.textFormat !== undefined && options.textFormat !== 'plain' && options.textFormat !== 'markdown') {
+      throw new TypeError('Invalid Arkme textFormat')
+    }
+    if (options.textFormat === 'markdown') {
+      const scoped = AbortSignal.any([this.requestLifetime.signal, ...(options.signal ? [options.signal] : [])])
+      scoped.throwIfAborted()
+      if ((await this.capabilities(scoped)).features.markdownTextSendV1 !== true) {
+        throw new ArkmeClientError({
+          code: 'CAPABILITY_UNSUPPORTED',
+          message: '当前 Provider 不支持 Markdown 文本发送，请升级或开启 Markdown 能力',
+          retryable: false,
+        })
+      }
+      scoped.throwIfAborted()
     }
     return await this.call<ArkmeSourceSendResult>('source.send-text', {
       sourceRef,
@@ -2961,6 +2956,7 @@ export class ArkmeSdk {
       ...(options.humanMentions === undefined ? {} : { humanMentions: options.humanMentions }),
       ...(options.botMentions === undefined ? {} : { botMentions: options.botMentions }),
       ...(options.botRefs === undefined ? {} : { botRefs: options.botRefs }),
+      ...(options.textFormat === undefined ? {} : { textFormat: options.textFormat }),
       ...expectedUserIdParam(options.expectedUserId),
     }, options.signal)
   }
@@ -3918,11 +3914,27 @@ export class ArkmeSdk {
 
   async createText(
     textContent: string,
-    options: { recordUid?: string; signal?: AbortSignal } = {},
+    options: { recordUid?: string; textFormat?: 'plain' | 'markdown'; signal?: AbortSignal } = {},
   ): Promise<ArkmeCreateTextResult> {
+    if (options.textFormat !== undefined && options.textFormat !== 'plain' && options.textFormat !== 'markdown') {
+      throw new TypeError('Invalid Arkme textFormat')
+    }
+    if (options.textFormat === 'markdown') {
+      const scoped = AbortSignal.any([this.requestLifetime.signal, ...(options.signal ? [options.signal] : [])])
+      scoped.throwIfAborted()
+      if ((await this.capabilities(scoped)).features.markdownTextSendV1 !== true) {
+        throw new ArkmeClientError({
+          code: 'CAPABILITY_UNSUPPORTED',
+          message: '当前 Provider 不支持 Markdown 快记写入，请升级或开启 Markdown 能力',
+          retryable: false,
+        })
+      }
+      scoped.throwIfAborted()
+    }
     return await this.call<ArkmeCreateTextResult>('records.create', {
       recordUid: options.recordUid ?? crypto.randomUUID(),
       textContent,
+      ...(options.textFormat === undefined ? {} : { textFormat: options.textFormat }),
     }, options.signal)
   }
 
@@ -4062,6 +4074,14 @@ export class ArkmeSdk {
     const trace = transport?.historyTrace
     const route = trace ? `${this.route}?historyTrace=${encodeURIComponent(trace.id)}` : this.route
     transport?.transportLifecycle?.onQueueEnter?.()
+    const unifiedCursor = params?.cursor && typeof params.cursor === 'object'
+      ? (params.cursor as { unified?: { cacheOnly?: unknown } }).unified
+      : undefined
+    const isForegroundLocalCacheRead = transport?.readPriority !== 'background'
+      && transport?.priority !== 'low'
+      && params?.background !== true
+      && (((operation as string) === 'team.app.timeline' && params?.cacheOnly === true)
+        || (operation === 'source.timeline' && unifiedCursor?.cacheOnly === true))
     return await runArkmeBrowserRequest(operation, signal, async requestSignal => {
       if (!requestSignal?.aborted) transport?.transportLifecycle?.onTransportStart?.()
       const response = await this.fetchImpl(route, {
@@ -4084,7 +4104,7 @@ export class ArkmeSdk {
       }
       if (!body.ok) throw new ArkmeClientError(body.error)
       return body.value
-    })
+    }, isForegroundLocalCacheRead ? { localFast: true } : undefined)
   }
 }
 

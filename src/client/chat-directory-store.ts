@@ -61,7 +61,7 @@ export interface ArkmeChatDirectorySourceUpdate {
   sourceKey?: string
 }
 
-type DirectoryReadAck = ArkmeSourceReadResult & { sourceKey?: string }
+type DirectoryReadAck = ArkmeSourceReadResult & { sourceKey?: string; delegated?: boolean }
 
 type ArkmeChatDirectoryMutation =
   | { type: 'upsert'; source: ArkmeSourceItem; sourceKey?: string; restoreRemoved?: boolean }
@@ -136,7 +136,11 @@ function recordReadWatermark(
   indexes: ArkmeChatDirectoryIndexes,
   mutation: DirectoryReadAck,
 ): void {
-  rememberSourceKey(indexes, mutation.sourceRef, mutation.sourceKey)
+  if (mutation.delegated !== true) {
+    rememberSourceKey(indexes, mutation.sourceRef, mutation.sourceKey)
+  } else if (normalizedSourceKey(mutation.sourceKey) === undefined) {
+    return
+  }
   const effectiveReadSequence = normalizedSequence(mutation.effectiveReadSequence)
   if (effectiveReadSequence <= 0) return
   const key = identityForSource(indexes, mutation.sourceRef, mutation.sourceKey)
@@ -1125,11 +1129,14 @@ export class ArkmeChatDirectoryStore {
     updates: Array<ArkmeSourceItem | ArkmeChatDirectorySourceUpdate>,
     options?: { restoreRemoved?: boolean },
   ): void {
+    // Team-delegated group sources live exclusively in the team workspace directory, never in the personal root store.
+    const personalUpdates = updates.filter(update => sourceUpdate(update).source.accessKind !== 'team_delegation')
+    if (personalUpdates.length === 0) return
     const restoreRemoved = options?.restoreRemoved === true
-    if (restoreRemoved && updates.length > 0) {
+    if (restoreRemoved && personalUpdates.length > 0) {
       const baselineRevision = this.projection?.revision ?? 0
       const restoredIds = new Set<string>()
-      for (const update of updates) {
+      for (const update of personalUpdates) {
         const normalized = sourceUpdate(update)
         const id = arkmeSourceIdentityKey(normalized.source)
         restoredIds.add(id)
@@ -1144,7 +1151,7 @@ export class ArkmeChatDirectoryStore {
       const currentVisibility = this.projection?.visibility ?? this.localVisibility
       const visibility = new Map(currentVisibility.map(item => [`${item.entryKind}:${item.entryRef}`, item]))
       let visibilityChanged = false
-      for (const update of updates) {
+      for (const update of personalUpdates) {
         const entryRef = sourceUpdate(update).source.sourceRef
         const key = `source:${entryRef}`
         if (visibility.get(key)?.hidden === true) {
@@ -1158,7 +1165,7 @@ export class ArkmeChatDirectoryStore {
       }
     }
     const removed = restoreRemoved ? new Set<string>() : new Set(this.projection?.removedSourceKeys ?? [])
-    const mutations = updates.filter(update => !removed.has(arkmeSourceIdentityKey(sourceUpdate(update).source))).map(update => {
+    const mutations = personalUpdates.filter(update => !removed.has(arkmeSourceIdentityKey(sourceUpdate(update).source))).map(update => {
       const normalized = sourceUpdate(update)
       return {
         type: 'upsert' as const,
@@ -1167,6 +1174,7 @@ export class ArkmeChatDirectoryStore {
         ...(restoreRemoved ? { restoreRemoved: true } : {}),
       }
     })
+    if (mutations.length === 0) return
     if (!this.baselineReady) {
       this.pendingMutations.push(...mutations)
       return
@@ -1263,6 +1271,20 @@ export class ArkmeChatDirectoryStore {
     seedSources: readonly ArkmeSourceItem[] = [],
     newlyRead?: number,
   ): boolean {
+    if (source.accessKind === 'team_delegation') {
+      // Never inject a delegated team-group row into the personal directory; only mirror optimistic
+      // read onto an already-present personal dual-membership row when the read cursor covers the
+      // personal row's full known frontier (partial delegated newlyRead counts belong to the team scope).
+      const canonicalKey = normalizedSourceKey(source.canonicalChatSourceKey)
+      if (canonicalKey === undefined) return false
+      const existingPersonal = this.snapshot.sources.find(item =>
+        item.accessKind !== 'team_delegation' && arkmeSourceIdentityKey(item) === canonicalKey,
+      )
+      if (existingPersonal === undefined) return false
+      const personalFrontier = normalizedSequence(existingPersonal.latestSequence)
+      if (personalFrontier <= 0 || effectiveReadSequence < personalFrontier) return false
+      return this.markReadOptimistic(existingPersonal, existingPersonal.sourceKey ?? canonicalKey, effectiveReadSequence, [])
+    }
     const target = this.normalizedReadTarget(source.sourceRef, sourceKey ?? source.sourceKey, effectiveReadSequence)
     if (target === undefined) return false
     const indexes = { sourceKeysByRef: this.sourceKeysByRef }
@@ -1306,13 +1328,28 @@ export class ArkmeChatDirectoryStore {
     return watermark !== undefined && watermark.effectiveReadSequence >= target.effectiveReadSequence
   }
 
-  rejectOptimisticRead(sourceRef: string, sourceKey: string | undefined, effectiveReadSequence: number): boolean {
-    const target = this.normalizedReadTarget(sourceRef, sourceKey, effectiveReadSequence)
-    if (target === undefined) return false
+  rejectOptimisticRead(
+    sourceRef: string,
+    sourceKey: string | undefined,
+    effectiveReadSequence: number,
+    options?: { delegated?: boolean | undefined },
+  ): boolean {
     const indexes = { sourceKeysByRef: this.sourceKeysByRef }
-    const identity = identityForSource(indexes, target.sourceRef, target.sourceKey)
+    let identity: string
+    let normalizedSequenceValue: number
+    if (options?.delegated === true) {
+      const canonicalKey = normalizedSourceKey(sourceKey)
+      normalizedSequenceValue = normalizedSequence(effectiveReadSequence)
+      if (canonicalKey === undefined || normalizedSequenceValue <= 0) return false
+      identity = canonicalKey
+    } else {
+      const target = this.normalizedReadTarget(sourceRef, sourceKey, effectiveReadSequence)
+      if (target === undefined) return false
+      identity = identityForSource(indexes, target.sourceRef, target.sourceKey)
+      normalizedSequenceValue = target.effectiveReadSequence
+    }
     const optimistic = this.optimisticReadWatermarks.get(identity)
-    if (optimistic === undefined || optimistic.effectiveReadSequence > target.effectiveReadSequence) return false
+    if (optimistic === undefined || optimistic.effectiveReadSequence > normalizedSequenceValue) return false
     this.optimisticReadWatermarks.delete(identity)
     const backup = this.optimisticUnreadBackups.get(identity)
     this.optimisticUnreadBackups.delete(identity)
@@ -1334,10 +1371,60 @@ export class ArkmeChatDirectoryStore {
     return true
   }
 
-  updateReadAck(sourceRef: string, sourceKey: string | undefined, effectiveReadSequence: number, unreadCount: number, latestSequence?: number, mention?: ArkmeSourceReadResult['mention']): void {
+  updateReadAck(
+    sourceRef: string,
+    sourceKey: string | undefined,
+    effectiveReadSequence: number,
+    unreadCount: number,
+    latestSequence?: number,
+    mention?: ArkmeSourceReadResult['mention'],
+    options?: { delegated?: boolean | undefined },
+  ): void {
+    const delegated = options?.delegated === true
+    if (delegated) {
+      const canonicalKey = normalizedSourceKey(sourceKey)
+      if (canonicalKey === undefined) return
+      const coversFullFrontier = normalizedCount(unreadCount) === 0
+        && (latestSequence === undefined || normalizedSequence(effectiveReadSequence) >= normalizedSequence(latestSequence))
+      if (!coversFullFrontier) {
+        // Delegated partial-read ACK carries the team scope's unreadCount/mention, which can differ from
+        // personal visibility/mention scope. Advance only the shared readSequence on an existing personal row
+        // (and zero it only if its own known frontier is covered); never write delegated partial counts here.
+        const readSeq = normalizedSequence(effectiveReadSequence)
+        if (readSeq <= 0) return
+        const indexes = { sourceKeysByRef: this.sourceKeysByRef }
+        let changed = false
+        const sources = this.snapshot.sources.map(item => {
+          if (item.accessKind === 'team_delegation') return item
+          if (identityForSource(indexes, item.sourceRef, item.sourceKey) !== canonicalKey) return item
+          const currentRead = normalizedSequence(item.readSequence)
+          const itemLatest = normalizedSequence(item.latestSequence)
+          if (readSeq <= currentRead) return item
+          changed = true
+          if (itemLatest > 0 && readSeq >= itemLatest) {
+            return projectSourceAttention({
+              ...item,
+              readSequence: readSeq,
+              unreadCount: 0,
+              hasUnreadMention: false,
+              unreadMentionKind: undefined,
+            }, 0)
+          }
+          return { ...item, readSequence: readSeq }
+        })
+        const optimistic = this.optimisticReadWatermarks.get(canonicalKey)
+        if (optimistic !== undefined && readSeq >= optimistic.effectiveReadSequence) {
+          this.optimisticReadWatermarks.delete(canonicalKey)
+          this.optimisticUnreadBackups.delete(canonicalKey)
+        }
+        if (changed) this.commit(sources)
+        return
+      }
+    }
     const mutation = {
       type: 'read-ack' as const,
       ...(mention ? { mention } : {}),
+      ...(delegated ? { delegated: true } : {}),
       sourceRef,
       ...(sourceKey === undefined ? {} : { sourceKey }),
       effectiveReadSequence,

@@ -736,7 +736,7 @@ describe('ActivityLedgerClient', () => {
       {} as never,
       'miniapps.desktop.visit-open',
       { sessionId: session.sessionId, visitId },
-      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
       runtime,
     )
     expect(openRes).toEqual({ opened: true, visitId })
@@ -773,7 +773,6 @@ describe('ActivityLedgerClient', () => {
       undefined, // teamService
       undefined, // remoteUnavailableReason
       undefined, // accountSessions
-      undefined, // teamCodex
       undefined, // migrationManager
       runtime, // miniAppDesktopRuntime
     )
@@ -876,7 +875,7 @@ describe('ActivityLedgerClient', () => {
     // 2. Visit 1 mounts via miniapps.desktop.visit-open
     const visit1 = await dispatchArkmeHostOperation(
       {} as never, 'miniapps.desktop.visit-open', { sessionId: session.sessionId, visitId: 'visit-1' },
-      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
       runtime,
     )
     expect(visit1).toEqual({ opened: true, visitId: 'visit-1' })
@@ -892,7 +891,7 @@ describe('ActivityLedgerClient', () => {
     // 4. Reopen the SAME cached runtime session (quick bar reuse) -> fresh visitId & miniapp.open
     const visit2 = await dispatchArkmeHostOperation(
       {} as never, 'miniapps.desktop.visit-open', { sessionId: session.sessionId, visitId: 'visit-2' },
-      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
       runtime,
     ) as { opened: boolean; visitId?: string }
     expect(visit2).toEqual({ opened: true, visitId: 'visit-2' })

@@ -93,12 +93,27 @@ export interface RecordingImportOwnerSession {
   hasFinishedUpload: boolean
 }
 
+export type RecordingImportBusinessState =
+  | 'syncing'
+  | 'incomplete'
+  | 'processing'
+  | 'quota_paused'
+  | 'partial'
+  | 'failed'
+  | 'completed'
+
+export interface RecordingImportBusinessStatus {
+  state: RecordingImportBusinessState
+  progressPercent?: number
+}
+
 export interface RecordingImportOwnerProgress {
   serviceUnavailable?: boolean
   pausedCount?: number
   completedCount?: number
+  businessStatus?: RecordingImportBusinessStatus
   displayStatus?: Extract<RecordingImportDisplayStatus,
-    'speaker-waiting' | 'speaker-recognizing' | 'transcript-waiting' | 'transcribing' | 'completed' | 'partial' | 'failed' | 'unavailable'>
+    'processing' | 'speaker-waiting' | 'speaker-recognizing' | 'transcript-waiting' | 'transcribing' | 'completed' | 'partial' | 'failed' | 'unavailable'>
   importProgress?: PublicRecordingImportProgress
 }
 

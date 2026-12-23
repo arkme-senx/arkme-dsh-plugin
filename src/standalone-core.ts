@@ -1,4 +1,4 @@
-// PARITY_SPEC: docs/feature-parity/desktop-dsh-login-path-and-miniapp-ux.md, docs/feature-parity/runtime-inplace-refresh.md, docs/feature-parity/desktop-restart-instant-restore.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+// PARITY_SPEC: docs/feature-parity/desktop-dsh-login-path-and-miniapp-ux.md, docs/feature-parity/runtime-inplace-refresh.md, docs/feature-parity/desktop-restart-instant-restore.md, docs/feature-parity/team-codex-deprecation.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { createHash, randomBytes } from 'node:crypto'
 import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
@@ -52,7 +52,7 @@ import {
 import { createScreenshotEditorRoutes } from './screenshot-editor-route.js'
 import { TeamService } from './services/team-service.js'
 import { ArkmeStateStore } from './state-store.js'
-import { TeamCodexService } from './team-codex-service.js'
+import { runLegacyTeamCodexCleanup } from './legacy-team-codex-cleanup.js'
 import { createArkmeVoiceprintEnrollmentHandler } from './voiceprint-routes.js'
 import {
   ArkmeWebCookieSessionStore,
@@ -138,6 +138,12 @@ export interface StandaloneCoreOptions {
   openExternalUrl?: (url: string) => void | Promise<void>
   /** Optional timeline cache factory (defaults to TimelineCacheWorker; primarily for deterministic tests). */
   createTimelineCache?: (directory: string) => TimelineCachePort
+  /** Optional override for legacy team-codex startup cleanup (disabled by default under VITEST). */
+  legacyTeamCodexCleanup?: {
+    enabled?: boolean
+    codexHome?: string
+    homeDir?: string
+  }
 }
 
 export interface StandaloneCoreHandle {
@@ -170,6 +176,7 @@ function isLoopbackAddress(address: string | undefined): boolean {
 
 const DESKTOP_BOOTSTRAP_MAX_AVATAR_ROWS = 25
 const DESKTOP_BOOTSTRAP_AVATAR_BUDGET_BYTES = 768 * 1024
+const DESKTOP_BOOTSTRAP_TEAM_AVATAR_BUDGET_BYTES = 384 * 1024
 const DESKTOP_BOOTSTRAP_PREWARM_TTL_MS = 15_000
 
 function collectFirstScreenAvatarRefs(
@@ -804,6 +811,11 @@ function createArkmeCoreRuntime(params: {
   openLocalPath?: (path: string, signal: AbortSignal) => Promise<void>
   openExternalUrl?: (url: string) => void | Promise<void>
   createTimelineCache?: (directory: string) => TimelineCachePort
+  legacyTeamCodexCleanup?: {
+    enabled?: boolean
+    codexHome?: string
+    homeDir?: string
+  }
 }): ArkmeCoreRuntime {
   const {
     environment,
@@ -974,26 +986,22 @@ function createArkmeCoreRuntime(params: {
     service,
     service.ownerReads,
   )
-  const teamCodex = webMode
-    ? undefined
-    : new TeamCodexService({
-      directory: join(stateDirectory, 'team-codex'),
-      currentUserId: async () => {
-        await service.accountScope.start()
-        return (await service.accountScope.scopedSession())?.userId
-      },
-      profile: () => service.cachedProfile(),
-      teams: teamService,
-      cloud: {
-        post: <T>(owner: number, path: string, body: Record<string, unknown>, signal: AbortSignal) => service.teamCodexPost<T>(owner, path, body, signal),
-        bytes: (owner, path, body, headers, signal) => service.teamCodexBytes(owner, path, body, headers, signal),
-        selectedTeam: async (teamRef: string, signal: AbortSignal) => (await teamService.listMembers(teamRef, { limit: 1, signal })).team,
-        memberAvatars: (userIds, signal) => service.publicAvatarPresentationsByUserIds(userIds, signal),
-      },
-    })
-  if (teamCodex) service.setCodexWorkRecords(teamCodex)
-  const stopTeamCodex = teamCodex ? teamCodex.start() : () => undefined
-  const stopCodexScope = teamCodex ? service.accountScope.subscribe(() => { teamCodex.fence() }) : () => undefined
+  const legacyCodexCleanupEnabled = params.legacyTeamCodexCleanup?.enabled ?? !process.env.VITEST
+  if (!webMode && legacyCodexCleanupEnabled) {
+    try {
+      runLegacyTeamCodexCleanup({
+        stateDirectory,
+        ...(params.legacyTeamCodexCleanup?.codexHome !== undefined
+          ? { codexHome: params.legacyTeamCodexCleanup.codexHome }
+          : {}),
+        ...(params.legacyTeamCodexCleanup?.homeDir !== undefined
+          ? { homeDir: params.legacyTeamCodexCleanup.homeDir }
+          : {}),
+      })
+    } catch {
+      // Best-effort startup cleanup must never block desktop standalone startup.
+    }
+  }
 
   const localRecorder = webMode
     ? undefined
@@ -1110,6 +1118,15 @@ function createArkmeCoreRuntime(params: {
         if (Object.keys(resolved).length > 0) avatars = resolved
       }
     }
+    let teamAvatars: Record<string, ArkmeImagePayload> | undefined
+    if (epochAtStart === bootstrapEpoch) {
+      const cachedTeamAvatars = await service.readCachedTeamBootstrapAvatars(
+        signal,
+        DESKTOP_BOOTSTRAP_TEAM_AVATAR_BUDGET_BYTES,
+      ).catch(() => ({}))
+      signal?.throwIfAborted()
+      if (Object.keys(cachedTeamAvatars).length > 0) teamAvatars = cachedTeamAvatars
+    }
     // Final session ownership check before returning cached account data.
     const verified = await service.authStatus().catch(() => undefined)
     if (verified?.status !== 'authenticated' || verified.userId !== auth.userId || epochAtStart !== bootstrapEpoch) {
@@ -1132,6 +1149,7 @@ function createArkmeCoreRuntime(params: {
       config: configSnapshot,
       ...(hasDirectory ? { directory: { ...directory, providerInstanceId: ARKME_RUNTIME_INSTANCE_ID } } : {}),
       ...(avatars === undefined ? {} : { avatars }),
+      ...(teamAvatars === undefined ? {} : { teamAvatars }),
       timings: {
         coreStartedAtMillis: runtimeStartedAtMillis,
         prewarmed,
@@ -1371,7 +1389,6 @@ function createArkmeCoreRuntime(params: {
     accountSessions: () => cloudAccountSessions,
     remoteUnavailableReason: () => webMode ? 'Web 端仅支持连接已在线的远端电脑 DSH' : '本机 DSH 引擎尚未启动或暂不可用',
     teamService,
-    ...(teamCodex ? { teamCodex } : {}),
     ...(!webMode ? { openDocsExternalUrl: params.openExternalUrl ?? launchSystemBrowserUrl } : {}),
   })
   const richMediaOptions = {
@@ -1379,7 +1396,7 @@ function createArkmeCoreRuntime(params: {
     allowNonLoopback,
     ...(allowedOrigins ? { allowedOrigins } : {}),
     temporaryDirectory: join(stateDirectory, 'uploads'),
-    maxUploadBytes: 100 * 1024 * 1024,
+    maxUploadBytes: 500 * 1024 * 1024,
     requestTimeoutMs: config.requestTimeoutMs,
   }
   const realtimeEvents = new ArkmeRealtimeEvents(service, {
@@ -1478,11 +1495,9 @@ function createArkmeCoreRuntime(params: {
     webSessionStore?.clearBackgroundSession()
     stopRecorderScope()
     stopBootstrapScope()
-    stopCodexScope()
     stopRemoteAccountScope()
     stopCloudRemoteDisconnect()
     resetCloudRemote()
-    stopTeamCodex()
     realtimeEvents.close()
     dictationSocket?.close()
     migrationManager.dispose()
@@ -2430,6 +2445,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
       ...(options.openLocalPath ? { openLocalPath: options.openLocalPath } : {}),
       ...(options.openExternalUrl ? { openExternalUrl: options.openExternalUrl } : {}),
       ...(options.createTimelineCache ? { createTimelineCache: options.createTimelineCache } : {}),
+      ...(options.legacyTeamCodexCleanup ? { legacyTeamCodexCleanup: options.legacyTeamCodexCleanup } : {}),
       fetchImpl,
     })
   }

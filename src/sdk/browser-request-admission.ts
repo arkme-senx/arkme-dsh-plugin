@@ -30,9 +30,9 @@ const localFastOperations = new Set([
   'recordings.cache.surface-state',
 ])
 const imageOperations = new Set([
-  'codex.image.read',
   'image.read',
-  'team.codex.image',
+  'team.app.image',
+  'team.app.image-cache.batch',
   'world.image.read',
 ])
 function limit(concurrency: number) {
@@ -51,7 +51,12 @@ function pool() {
 }
 
 /** Keep four ordinary slots, reserve one for delivery/local-fast ops, and leave one for Harness SSE. */
-export async function runArkmeBrowserRequest<T>(operation: string, signal: AbortSignal | undefined, work: (signal?: AbortSignal) => Promise<T>): Promise<T> {
+export async function runArkmeBrowserRequest<T>(
+  operation: string,
+  signal: AbortSignal | undefined,
+  work: (signal?: AbortSignal) => Promise<T>,
+  options?: { readonly localFast?: boolean },
+): Promise<T> {
   if (typeof window === 'undefined' || !['http:', 'https:'].includes(window.location?.protocol ?? '')) return await work(signal)
   let owner: Window = window
   try { while (owner.parent !== owner && owner.parent.location.origin === window.location.origin) owner = owner.parent }
@@ -60,7 +65,7 @@ export async function runArkmeBrowserRequest<T>(operation: string, signal: Abort
   const shared = owner as unknown as { [key: symbol]: ArkmeRequestCoordinator | undefined }
   const selected = shared[key] ??= pool()
   // Local priority lanes only: no request key, caching, replay or upstream pacing.
-  const lane = criticalOperations.has(operation) || localFastOperations.has(operation) || operation.startsWith('auth.')
+  const lane = options?.localFast === true || criticalOperations.has(operation) || localFastOperations.has(operation) || operation.startsWith('auth.')
     ? 'write'
     : imageOperations.has(operation)
       ? 'image'

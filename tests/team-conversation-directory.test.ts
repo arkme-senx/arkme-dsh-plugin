@@ -367,16 +367,25 @@ it('uses real group-only folders and merges later group activity without inventi
  expect(rows[0]).toMatchObject({kind:'team-folder',activeAtMillis:50})
 })
 
-it('publishes group-only folders independently and drops their body on a failed fresh authority read',async()=>{
- const folder={channel,activityAt:50,preview:'已批准群消息',unread:2,groupCount:1,hasPublished:true,groups:[{sourceKey:'canonical-group',unread:2,lastSeq:12}]}
+it('publishes group-only folders independently, strips previews on transient failure while preserving folding, and clears on access revocation',async()=>{
+ const folder={channel,activityAt:50,preview:'已批准群消息',unread:2,groupCount:1,hasPublished:true,groups:[{sourceKey:'canonical-group',unread:2,lastSeq:12,isOwnerTeam:true}]}
  mock.mockImplementation(async(operation,{side})=>operation==='team.app.workspace.request'?[folder]:{items:side?[item(side)]:[],hasMore:false})
  stops.push(startTeamDirectory('folders-only'))
  await vi.waitFor(()=>expect(readTeamDirectory('folders-only').workspaceFolders).toEqual([folder]))
+ // Transient failure: strip plaintext preview but retain folder structure & owned-team folding keys.
  mock.mockImplementation(async(operation,{side})=>{if(operation==='team.app.workspace.request')throw new Error('来源权限暂时无法确认');return {items:side?[item(side)]:[],hasMore:false}})
  await refreshTeamDirectory('folders-only')
- expect(readTeamDirectory('folders-only').workspaceFolders).toEqual([])
+ expect(readTeamDirectory('folders-only').workspaceFolders).toEqual([{
+  channel,activityAt:50,unread:2,groupCount:1,hasPublished:true,groups:[{sourceKey:'canonical-group',unread:2,lastSeq:12,isOwnerTeam:true}],
+ }])
+ expect(readTeamDirectory('folders-only').workspaceFolders[0]?.preview).toBeUndefined()
  expect(readTeamDirectory('folders-only').items).toHaveLength(2)
  expect(readTeamDirectory('folders-only').foldersError).toBe('来源权限暂时无法确认')
+ // Authoritative access revocation: clear folders completely.
+ mock.mockImplementation(async(operation,{side})=>{if(operation==='team.app.workspace.request')throw Object.assign(new Error('团队权限已撤销'),{body:{code:'team-not_accessible'}});return {items:side?[item(side)]:[],hasMore:false}})
+ await refreshTeamDirectory('folders-only')
+ expect(readTeamDirectory('folders-only').workspaceFolders).toEqual([])
+ expect(readTeamDirectory('folders-only').foldersError).toBe('团队权限已撤销')
 })
 
 it('runs one preference sync when folders finish after the conversations', async () => {

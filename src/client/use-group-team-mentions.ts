@@ -7,7 +7,7 @@ const noTeams:TeamGroupParticipant[]=[]
 export function useGroupTeamMentions(accountKey:string,sourceRef:string|undefined,enabled:boolean) {
   const scope=sourceRef&&accountKey?JSON.stringify([accountKey,sourceRef]):undefined
   const [state,setState]=useState<{scope:string;items:TeamGroupParticipant[];loading:boolean;error:boolean;unsupported?:boolean;canManage?:boolean;leaveAvailable?:boolean}>(),[attempt,retry]=useState(0)
-  useEffect(()=>subscribeTeamWorkspaceChanges(account=>{if(account===accountKey&&enabled)retry(n=>n+1)}),[accountKey,enabled])
+  useEffect(()=>subscribeTeamWorkspaceChanges((account,_canonicalKey,changeKind)=>{if(account===accountKey&&enabled&&changeKind!=='read')retry(n=>n+1)}),[accountKey,enabled])
   useEffect(()=>{
     if(!sourceRef||!enabled||!scope)return
     const controller=new AbortController()

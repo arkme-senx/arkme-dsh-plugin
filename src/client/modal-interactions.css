@@ -1,13 +1,17 @@
 /* Electron hit regions are independent of ordinary DOM hit testing. A modal
-   must exclude the native caption underneath it, not just paint above it. */
+   must exclude the native caption underneath it, not just paint above it.
+   Audited non-modal floating panels that stay strictly below the top window
+   drag safe band may opt out of locking the main drag region via
+   data-arkme-drag-safe-floating="true"; any other visible dialog/alertdialog
+   continues to disable all native drag regions. */
 :is([role="dialog"], [role="alertdialog"]),
 :is([role="dialog"], [role="alertdialog"]) * {
   -webkit-app-region: no-drag !important;
 }
-:root:has(:is([role="dialog"], [role="alertdialog"]):not([hidden]):not([aria-hidden="true"])) [data-arkme-window-drag-region] {
+:root:has(:is([role="dialog"], [role="alertdialog"]):not([hidden]):not([aria-hidden="true"]):not([data-arkme-drag-safe-floating="true"])) [data-arkme-window-drag-region] {
   -webkit-app-region: no-drag !important;
 }
-:root:has(:is([role="dialog"], [role="alertdialog"]):not([hidden]):not([aria-hidden="true"])) #arkme-mac-window-drag-region {
+:root:has(:is([role="dialog"], [role="alertdialog"]):not([hidden]):not([aria-hidden="true"]):not([data-arkme-drag-safe-floating="true"])) #arkme-mac-window-drag-region {
   display: none !important;
   -webkit-app-region: no-drag !important;
 }
