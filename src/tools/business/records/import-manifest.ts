@@ -1,17 +1,28 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { mkdtemp, open, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { extname, join } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { openSafeWorkspaceFile, readFileHandleChunks } from '../../../dsh-file-staging.js'
+import {
+  openSafeWorkspaceFile,
+  readFileHandleChunks,
+  resolveVerifiedWorkspaceMimeType,
+} from '../../../dsh-file-staging.js'
+import { arkmePickedFileKind } from '../../../file-transfer-contract.js'
 import {
   classifyRecordManifestUserReply,
   formatRecordManifestConfirmationQuestion,
   recordManifestError,
   validateImportBatchId,
   verifyRecordManifestPresentedPrompt,
+  type RecordManifestAttachmentInspectLimits,
+  type RecordManifestAttachmentSource,
   type RecordManifestImportCancelResult,
   type RecordManifestImportPreparedPlan,
   type RecordManifestImportRunResult,
   type RecordManifestImportStatus,
+  type RecordManifestResolvedAttachment,
 } from '../../../record-manifest-import-contract.js'
 import { defineArkmeContextToolModule } from '../../contract/module.js'
 import { withArkmeConfirmationContext } from '../../shared/conversational-confirmation.js'
@@ -68,6 +79,12 @@ function formatPreparedPlanSummary(plan: RecordManifestImportPreparedPlan): stri
     conflict_count: plan.conflictCount,
     invalid_count: plan.invalidCount,
     markdown_item_count: plan.markdownItemCount,
+    ...(plan.uniqueAttachmentCount === undefined ? {} : {
+      attachment_ref_count: plan.attachmentRefCount,
+      unique_attachment_count: plan.uniqueAttachmentCount,
+      unique_attachment_bytes: plan.uniqueAttachmentBytes,
+      pending_upload_bytes: plan.pendingUploadBytes,
+    }),
     targets: plan.targets.map(target => ({
       kind: target.kind,
       display_name: target.displayName,
@@ -192,6 +209,157 @@ async function verifyWorkspaceManifestUnchanged(
   }
 }
 
+const HEAD_SNIFF_BYTES = 4096
+const MAX_SAFE_SVG_BYTES = 2 * 1024 * 1024
+const DEFAULT_MAX_UPLOAD_BYTES = 500 * 1024 * 1024
+const DEFAULT_MAX_IMAGE_BYTES = 50 * 1024 * 1024
+const RASTER_IMAGE_EXTENSIONS = new Set([
+  '.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.heic', '.heif', '.avif', '.tif', '.tiff',
+])
+
+function createWorkspaceAttachmentSource(agent: Agent): RecordManifestAttachmentSource {
+  return {
+    async inspect(
+      relativePath: string,
+      signal?: AbortSignal,
+      limits?: RecordManifestAttachmentInspectLimits,
+    ): Promise<RecordManifestResolvedAttachment> {
+      const opened = await openSafeWorkspaceFile(agent, relativePath, signal)
+      try {
+        if (opened.size <= 0) {
+          throw recordManifestError('record-manifest-attachment-empty', `附件为空文件：${opened.fileName}`)
+        }
+        const maxUploadBytes = Math.max(1, Math.trunc(limits?.maxUploadBytes ?? DEFAULT_MAX_UPLOAD_BYTES))
+        const maxImageBytes = Math.min(maxUploadBytes, Math.max(1, Math.trunc(limits?.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES)))
+        const ext = extname(opened.fileName).toLowerCase()
+        const isSvg = ext === '.svg'
+        const preliminaryIsImage = RASTER_IMAGE_EXTENSIONS.has(ext)
+        const initialCap = isSvg
+          ? Math.min(maxImageBytes, MAX_SAFE_SVG_BYTES)
+          : preliminaryIsImage ? maxImageBytes : maxUploadBytes
+        if (opened.size > initialCap) {
+          if (isSvg && opened.size > MAX_SAFE_SVG_BYTES && opened.size <= maxImageBytes) {
+            throw recordManifestError('file-stage-unsafe-svg', `SVG 文件过大或无法安全校验：${opened.fileName}`)
+          }
+          throw recordManifestError('record-manifest-attachment-too-large', `附件超出大小上限：${opened.fileName}`)
+        }
+
+        const hash = createHash('sha256')
+        const headChunks: Uint8Array[] = []
+        let headBytes = 0
+        let earlyHeadImageChecked = false
+        const svgChunks: Uint8Array[] = []
+        let totalBytes = 0
+        for await (const chunk of readFileHandleChunks(opened.handle, opened.normalizedPath, signal)) {
+          hash.update(chunk)
+          totalBytes += chunk.byteLength
+          if (totalBytes > initialCap) {
+            if (isSvg && totalBytes > MAX_SAFE_SVG_BYTES && totalBytes <= maxImageBytes) {
+              throw recordManifestError('file-stage-unsafe-svg', `SVG 文件过大或无法安全校验：${opened.fileName}`)
+            }
+            throw recordManifestError('record-manifest-attachment-too-large', `附件超出大小上限：${opened.fileName}`)
+          }
+          if (totalBytes > opened.size) {
+            throw recordManifestError('record-manifest-attachment-changed', `附件在预检读取期间发生变化：${opened.fileName}`, false, 409)
+          }
+          if (headBytes < HEAD_SNIFF_BYTES) {
+            const slice = chunk.subarray(0, Math.min(chunk.byteLength, HEAD_SNIFF_BYTES - headBytes))
+            headChunks.push(Uint8Array.from(slice))
+            headBytes += slice.byteLength
+          }
+          // R2-005/R2-006: Once the bounded header is read for a file larger than maxImageBytes without an
+          // image extension, sniff its actual MIME immediately so oversized extensionless/.bin images fail fast
+          // without streaming & hashing the entire file.
+          if (!earlyHeadImageChecked && !isSvg && !preliminaryIsImage && opened.size > maxImageBytes
+            && headBytes >= Math.min(HEAD_SNIFF_BYTES, opened.size)) {
+            earlyHeadImageChecked = true
+            const earlyHead = headChunks.length === 1 ? headChunks[0]! : new Uint8Array(Buffer.concat(headChunks))
+            const { mimeType: earlyMime } = resolveVerifiedWorkspaceMimeType(earlyHead, opened.fileName)
+            const earlyKind = arkmePickedFileKind(earlyMime, opened.fileName)
+            if (earlyKind === 1 || earlyMime.trim().toLowerCase().startsWith('image/')) {
+              throw recordManifestError('record-manifest-attachment-too-large', `图片附件超出大小上限：${opened.fileName}`)
+            }
+          }
+          if (isSvg) {
+            svgChunks.push(Uint8Array.from(chunk))
+          }
+        }
+        if (totalBytes !== opened.size) {
+          throw recordManifestError('record-manifest-attachment-changed', `附件在预检读取期间发生变化：${opened.fileName}`, false, 409)
+        }
+        await opened.verifyStillContained(signal)
+        if (totalBytes <= 0) {
+          throw recordManifestError('record-manifest-attachment-empty', `附件为空文件：${opened.fileName}`)
+        }
+        const head = headChunks.length === 1 ? headChunks[0]! : new Uint8Array(Buffer.concat(headChunks))
+        const fullSvgBytes = isSvg
+          ? (svgChunks.length === 1 ? svgChunks[0]! : new Uint8Array(Buffer.concat(svgChunks)))
+          : undefined
+        const { mimeType } = resolveVerifiedWorkspaceMimeType(head, opened.fileName, fullSvgBytes)
+        const fileKind = arkmePickedFileKind(mimeType, opened.fileName)
+        const verifiedIsImage = fileKind === 1 || mimeType.trim().toLowerCase().startsWith('image/')
+        if (verifiedIsImage && totalBytes > maxImageBytes) {
+          throw recordManifestError('record-manifest-attachment-too-large', `图片附件超出大小上限：${opened.fileName}`)
+        }
+        return {
+          relativePath: opened.normalizedPath,
+          fileName: opened.fileName,
+          mimeType,
+          size: totalBytes,
+          sha256: hash.digest('hex'),
+          fileKind,
+        }
+      } finally {
+        await opened.close().catch(() => {})
+      }
+    },
+
+    async withVerifiedUploadFile<T>(
+      attachment: RecordManifestResolvedAttachment,
+      run: (filePath: string) => Promise<T>,
+      signal?: AbortSignal,
+    ): Promise<T> {
+      const opened = await openSafeWorkspaceFile(agent, attachment.relativePath, signal)
+      let tempDir: string | undefined
+      let outHandle: Awaited<ReturnType<typeof open>> | undefined
+      try {
+        signal?.throwIfAborted()
+        tempDir = await mkdtemp(join(tmpdir(), 'arkme-manifest-upload-'))
+        const tempFilePath = join(tempDir, `${randomUUID()}.bin`)
+        outHandle = await open(tempFilePath, 'wx', 0o600)
+        const hash = createHash('sha256')
+        let totalBytes = 0
+        for await (const chunk of readFileHandleChunks(opened.handle, opened.normalizedPath, signal)) {
+          signal?.throwIfAborted()
+          totalBytes += chunk.byteLength
+          if (totalBytes > attachment.size) {
+            throw recordManifestError('record-manifest-attachment-changed', `附件在确认后被修改，已中止上传：${attachment.fileName}`, false, 409)
+          }
+          hash.update(chunk)
+          let written = 0
+          while (written < chunk.byteLength) {
+            signal?.throwIfAborted()
+            const res = await outHandle.write(chunk, written, chunk.byteLength - written)
+            written += res.bytesWritten
+          }
+        }
+        await outHandle.close()
+        outHandle = undefined
+        await opened.verifyStillContained(signal)
+        if (totalBytes !== attachment.size || hash.digest('hex') !== attachment.sha256) {
+          throw recordManifestError('record-manifest-attachment-changed', `附件内容在确认后发生变化，已中止上传：${attachment.fileName}`, false, 409)
+        }
+        await opened.close().catch(() => {})
+        return await run(tempFilePath)
+      } finally {
+        if (outHandle !== undefined) await outHandle.close().catch(() => {})
+        await opened.close().catch(() => {})
+        if (tempDir !== undefined) await rm(tempDir, { recursive: true, force: true }).catch(() => {})
+      }
+    },
+  }
+}
+
 export const recordManifestImportToolModule = defineArkmeContextToolModule({
   meta: {
     id: 'business.records.import-manifest.v1',
@@ -204,7 +372,7 @@ export const recordManifestImportToolModule = defineArkmeContextToolModule({
   },
   create: (_ctx, ports) => withArkmeConfirmationContext<RecordManifestImportPreparedPlan>(defineTool({
     name: 'arkme_records_import_manifest',
-    description: 'Deterministically bulk-import records (plain text or Markdown with historical send_at timestamps) into the signed-in user\'s Arkme default category or topics from a workspace-relative JSONL manifest file, without passing diary contents through LLM tokens. Each JSONL line is an object: {"item_key":"unique-id","send_at":1735689600000,"text":"...","title":"optional","text_format":"plain|markdown","target_source_ref":"optional-source-ref"}. Workflow: (1) generate the JSONL manifest inside the current workspace; (2) call action="prepare" to stream-validate, check topic targets and checkpoint conflicts, and freeze SHA-256—when confirmation_required is returned, output its exact question verbatim as a standalone reply with no extra surrounding text and end the turn; (3) after explicit human confirmation, call action="import" with the exact same import_batch_id, manifest_path, and target_source_ref. Deterministic UUIDv5 record_uid and durable checkpoints make resuming the same import_batch_id idempotent with zero duplicate records; modifying an item_key\'s content raises a conflict instead of silently overwriting. Use action="status" or action="cancel" with import_batch_id to inspect or gracefully stop an import. Never reads absolute paths, "..", symlinks, or credential files, and never echoes diary text or host paths.',
+    description: 'Deterministically bulk-import records (plain text or Markdown with historical send_at timestamps and optional workspace media attachments <=9 per record) into the signed-in user\'s Arkme default category or topics from a workspace-relative JSONL manifest file, without passing diary contents through LLM tokens. Each JSONL line is an object: {"item_key":"unique-id","send_at":1735689600000,"text":"...","title":"optional","text_format":"plain|markdown","target_source_ref":"optional-source-ref","attachments":["relative/path.jpg"]}. Workflow: (1) generate the JSONL manifest inside the current workspace; (2) call action="prepare" to stream-validate, inspect & freeze attachment SHA-256/MIME/storage quota, check topic targets and checkpoint conflicts, and freeze manifest SHA-256—when confirmation_required is returned, output its exact question verbatim as a standalone reply with no extra surrounding text and end the turn; (3) after explicit human confirmation, call action="import" with the exact same import_batch_id, manifest_path, and target_source_ref. Deterministic UUIDv5 record_uid, SHA-256 deduplicated uploads (<=3 concurrent), and durable checkpoints make resuming the same import_batch_id idempotent with zero duplicate records or uploads; modifying an item_key\'s content or attachments raises a conflict instead of silently overwriting. Use action="status" or action="cancel" with import_batch_id to inspect or gracefully stop an import. Never reads absolute paths, "..", symlinks, or credential files, and never echoes diary text or host paths.',
     parameters: {
       action: {
         type: 'string',
@@ -261,6 +429,7 @@ export const recordManifestImportToolModule = defineArkmeContextToolModule({
         throw new TypeError('prepare 与 import 操作必须提供工作区相对路径 manifest_path')
       }
       const agent = exec.agent as Agent
+      const attachmentSource = createWorkspaceAttachmentSource(agent)
       const opened = await openSafeWorkspaceFile(agent, parsed.manifestPath, exec.signal)
       try {
         return await ports.prepareRecordManifestImportFromStream({
@@ -269,6 +438,7 @@ export const recordManifestImportToolModule = defineArkmeContextToolModule({
           expectedBytes: opened.size,
           manifestLabel: opened.normalizedPath,
           ...(parsed.targetSourceRef === undefined ? {} : { defaultTargetSourceRef: parsed.targetSourceRef }),
+          attachmentSource,
           verifySourceAfterRead: verifySignal => opened.verifyStillContained(verifySignal),
           ...(exec.signal === undefined ? {} : { signal: exec.signal }),
         })
@@ -306,10 +476,12 @@ export const recordManifestImportToolModule = defineArkmeContextToolModule({
         throw new Error('该 Arkme 操作必须在一个真实 DSH Agent 会话中执行')
       }
       const agent = exec.agent as Agent
+      const attachmentSource = createWorkspaceAttachmentSource(agent)
       const manifestPath = parsed.manifestPath
       const result = await ports.runPreparedRecordManifestImport({
         planRef: prepared.planRef,
         expectedUserId: prepared.expectedUserId,
+        attachmentSource,
         verifyBeforeRun: (expectedSha256, verifySignal) =>
           verifyWorkspaceManifestUnchanged(agent, manifestPath, expectedSha256, verifySignal),
         ...(exec.signal === undefined ? {} : { signal: exec.signal }),

@@ -3979,7 +3979,7 @@ export class ArkmeSdk {
     } catch (error) {
       if (error instanceof ArkmeClientError) {
         const code = error.body?.code
-        if (code === 'unsupported-operation' || code === 'record-manifest-import-unsupported') {
+        if (code === 'operation-unknown' || code === 'unsupported-operation' || code === 'record-manifest-import-unsupported') {
           return null
         }
       }
