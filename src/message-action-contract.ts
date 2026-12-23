@@ -54,8 +54,7 @@ export interface NativeMessageSnapshot {
   senderUserId: number
   senderName: string
 }
-export interface CodexMessageSnapshot extends Omit<NativeMessageSnapshot, 'ownerKind'> { ownerKind: 'codex'; taskTitle: string; cloudSource?:{source_id:string;task_id:string;event_id:string;version:number} }
-export type MessageActionSource = MessageActionReference | NativeMessageSnapshot | CodexMessageSnapshot
+export type MessageActionSource = MessageActionReference | NativeMessageSnapshot
 
 export interface AgentMessageActionConversation {
   version: 2

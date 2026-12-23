@@ -1,5 +1,6 @@
 // PARITY_SPEC: docs/feature-parity/arko-activity-ledger.md (跨端对齐必读：个人行为账本持久化、账号隔离与退出恢复)
 import { createHash } from 'node:crypto'
+import { withNotWrittenOutcome } from './services/service-error.js'
 import { ARKME_PROTECTED_MESSAGE_PREVIEW, arkmeTimelineConversationPreview } from './message-preview.js'
 import { findConversationRecord } from './timeline-record-target.js'
 import { GameService } from './services/game-service.js'
@@ -88,7 +89,6 @@ import { readReactionNotificationContext } from './services/reaction-notificatio
 import { TeamSendQueue } from './services/team-send-queue.js'
 import type { TeamSendInput } from './team-send-contract.js'
 import { SelfRoleService } from './services/self-role-service.js'
-import { teamCodexPost, teamCodexBytes } from './services/team-codex-transport.js'
 import { AiPointsService } from './services/ai-points-service.js'
 import { JiwoBeansService } from './services/jiwo-beans-service.js'
 import type {
@@ -1607,10 +1607,6 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
   }
 
   async resolveManagedAccessCredential(): Promise<SecretValue> { return await resolveManagedAccessCredential(this.runtime) }
-  async teamCodexBytes(owner:number,path:string,body:Uint8Array|Record<string,unknown>,headers:Record<string,string>,signal:AbortSignal){return teamCodexBytes(this.runtime,owner,path,body,headers,signal)}
-  async teamCodexPost<T>(owner: number, path: string, body: Record<string, unknown>, signal: AbortSignal): Promise<T> {
-    return await teamCodexPost<T>(this.runtime, owner, path, body, signal)
-  }
   async generateDayRecap(input: unknown, signal?: AbortSignal) {
     const assertAccount = async (scope: string) => {
       const session = await this.runtime.requireSession()
@@ -4434,65 +4430,41 @@ recordingAnalysisV1: true,
   } & Pick<ArkmeRichSendInput, 'assets' | 'textFormat' | 'humanMentions' | 'botMentions' | 'teamMentions' | 'representation' | 'sendAtMillis'> = {}) {
     if (options.textFormat === 'markdown' && this.config.markdownQuickNotesEnabled !== true) throw new ArkmePluginError('markdown-send-disabled', 'Markdown 发送尚未开放，请稍后重试', false, 403)
     if (fileRefs.length + (options.assets?.length ?? 0) > 9) throw new ArkmePluginError('record-file-assets-invalid', '附件数量超限', false, 400)
-    if (options.thoughtReplyRef || options.privateThoughtReplyRef) await this.chat.requireThoughtReplyCapability(sourceRef,options.signal)
-    if (options.quote !== undefined) await this.chat.validateQuoteReply(sourceRef, messageActionRef, options.quote, options.signal)
-    let context: Awaited<ReturnType<ChatService['sourceMessageExtensionContext']>>
+    let assets: ArkmeUploadedAsset[]
     try {
-      context = await this.chat.sourceMessageExtensionContext(sourceRef, messageActionRef, options)
-    } catch (error) {
-      if (error instanceof ArkmeUpstreamResponseError && error.code === 'arkme-code-2001' && error.writeOutcomeUnknown !== true) {
-        throw new ArkmePluginError('source-message-extension-target-invalid', '延展目标已变化，请刷新后重试', false, 409)
+      if (options.thoughtReplyRef || options.privateThoughtReplyRef) await this.chat.requireThoughtReplyCapability(sourceRef, options.signal)
+      if (options.quote !== undefined) await this.chat.validateQuoteReply(sourceRef, messageActionRef, options.quote, options.signal)
+      let context: Awaited<ReturnType<ChatService['sourceMessageExtensionContext']>>
+      try {
+        context = await this.chat.sourceMessageExtensionContext(sourceRef, messageActionRef, options)
+      } catch (error) {
+        if (error instanceof ArkmeUpstreamResponseError && error.code === 'arkme-code-2001' && error.writeOutcomeUnknown !== true) {
+          throw new ArkmePluginError('source-message-extension-target-invalid', '延展目标已变化，请刷新后重试', false, 409)
+        }
+        throw error
       }
-      throw error
-    }
-    const requestedParentRecordUid = options.parentRecordUid?.trim() ?? ''
-    if (requestedParentRecordUid !== '' && requestedParentRecordUid !== context.parentRecordUid && !context.extensions.some(extension => extension.recordUid === requestedParentRecordUid)) throw new ArkmePluginError('source-message-extension-target-invalid', '延展目标已变化，请刷新后重试', true, 409)
-    const uploaded = fileRefs.length === 0 ? [] : await this.filesOwner().uploadRefs(fileRefs, options.signal)
-    const assets = [...(options.assets ?? []), ...uploaded]
-    if (options.attachmentOrder) {
-      const order = new Map(options.attachmentOrder.map((key, index) => [key, index]))
-      const local = new Map(uploaded.map((asset, index) => [asset.fileAssetUid, fileRefs[index]!]))
-      assets.sort((a, b) => (order.get(local.get(a.fileAssetUid) ?? a.fileAssetUid) ?? Infinity) - (order.get(local.get(b.fileAssetUid) ?? b.fileAssetUid) ?? Infinity))
+      const requestedParentRecordUid = options.parentRecordUid?.trim() ?? ''
+      if (requestedParentRecordUid !== '' && requestedParentRecordUid !== context.parentRecordUid && !context.extensions.some(extension => extension.recordUid === requestedParentRecordUid)) {
+        throw new ArkmePluginError('source-message-extension-target-invalid', '延展目标已变化，请刷新后重试', true, 409, { writeOutcome: 'not_written' })
+      }
+      const uploaded = fileRefs.length === 0 ? [] : await this.filesOwner().uploadRefs(fileRefs, options.signal)
+      assets = [...(options.assets ?? []), ...uploaded]
+      if (options.attachmentOrder) {
+        const order = new Map(options.attachmentOrder.map((key, index) => [key, index]))
+        const local = new Map(uploaded.map((asset, index) => [asset.fileAssetUid, fileRefs[index]!]))
+        assets.sort((a, b) => (order.get(local.get(a.fileAssetUid) ?? a.fileAssetUid) ?? Infinity) - (order.get(local.get(b.fileAssetUid) ?? b.fileAssetUid) ?? Infinity))
+      }
+    } catch (error) {
+      // Message creation POST has not started yet; even an uncertain attachment upload means no message was written.
+      throw withNotWrittenOutcome(error, { clearUnknown: true })
     }
     return await this.chat.extendSourceMessage(sourceRef, messageActionRef, textContent, recordUid, assets, options)
   }
   async forwardSourceMessages(sourceRef: string, actionRefs: readonly string[], options: { representation?:TeamRepresentationSelection; targetSourceRef?: string; targetConversationRef?: string; recordUid?: string; relationUid?: string; commentText?: string; expectedUserId?: number; sendAtMillis?: number; signal?: AbortSignal } = {}): Promise<ArkmeSourceSendResult> { return await this.chat.forwardSourceMessages(sourceRef, actionRefs, options) }
   async ownLongArticle(itemUid: string, expectedUserId: number, signal?: AbortSignal) { return await this.chat.ownLongArticle(itemUid, expectedUserId, signal) }
-  async copyCodexChatLink(snapshot:unknown,expectedUserId:number,signal?:AbortSignal){return this.messageActions.copyLinkCodex(snapshot,expectedUserId,signal)}
-  async forwardCodexChat(snapshot: unknown, expectedUserId: number, options: import('./services/message-action-service.js').MessageActionForwardOptions) {
-    const session=await this.runtime.requireSession()
-    if(session.userId!==expectedUserId)throw new ArkmePluginError('codex-account-changed','账号已切换，请重新选择',false,409)
-    const sender=await this.profile.recordSenderSnapshot(session)
-    return this.messageActions.forwardCodex({...objectValue(snapshot),inputName:sender?.nickname||'用户'},expectedUserId,options)
-  }
   async copyNativeChatLink(snapshot: unknown, expectedUserId: number, signal?: AbortSignal): Promise<ArkmeMessageCopyLinkResult> { return await this.messageActions.copyLinkNative(snapshot, expectedUserId, signal) }
 
   async forwardNativeChat(snapshot: unknown, expectedUserId: number, options: MessageActionForwardOptions): Promise<ArkmeSourceSendResult> { return await this.messageActions.forwardNative(snapshot, expectedUserId, options) }
-  async codexWorkRecords(request:import('./codex-work-records-port.js').CodexWorkRequest,signal?:AbortSignal):Promise<import('./codex-work-records-port.js').CodexWorkResult>{
-    signal?.throwIfAborted();if(!request||typeof request!=='object'||typeof request.action!=='string')throw new ArkmePluginError('INVALID_PARAMETER','Codex 请求无效',false,400);const owner=this.codexWorkRecordsOwner
-    if(request.action==='excerpt-source')return this.excerptOriginal(request.recordUid,signal)
-    if(!owner)throw new ArkmePluginError('CAPABILITY_UNSUPPORTED','当前环境不支持 Codex 工作记录',false,503)
-    switch(request.action){
-      case 'tasks':return owner.state(request.teamRef,request.page,request.memberRef,request.sourceId,request.projectKey,{cursor:request.cursor,after:request.after,from:request.from},signal)
-      case 'events':return owner.events(request.teamRef,request.id,request.before,request.sourceId,request.cursor,{...(request.after?{after:request.after}:{}),...(request.from?{from:request.from}:{}),...(request.through?{through:request.through}:{})},signal)
-      case 'marks':return this.codexLocalMarks(request.sourceRef,request.refs,signal)
-      case 'mark':return this.changeCodexLocalMark(request.sourceRef,request.ref,request.change,signal)
-      case 'settings':await owner.change(request.teamRef,request.id,request.mode,undefined,request.sourceName);return {ok:true}
-      case 'excerpt':return this.sendQuotedSelfNote(request,signal)
-      case 'copy-link':{const snapshot=await owner.prepareExport(request.teamRef,request.id,request.sourceId,request.snapshot,signal);return this.copyCodexChatLink(snapshot,request.expectedUserId,signal)}
-      case 'forward':{const snapshot=await owner.prepareExport(request.teamRef,request.id,request.sourceId,request.snapshot,signal);return this.forwardCodexChat(snapshot,request.expectedUserId,{targetSourceRef:request.targetSourceRef,requestId:request.requestId,recordUid:request.recordUid,sendAtMillis:request.sendAtMillis,...(request.commentRecordUid?{commentRecordUid:request.commentRecordUid}:{}),...(request.commentText?{commentText:request.commentText}:{}),...(signal?{signal}:{})})}
-      default:throw new ArkmePluginError('INVALID_PARAMETER','不支持的 Codex 操作',false,400)
-    }
-  }
-  private codexWorkRecordsOwner?:Pick<import('./team-codex-service.js').TeamCodexService,'cloudMarkCapabilities'|'cloudMarks'|'changeCloudMark'|'state'|'events'|'change'|'prepareExport'|'readPrivateImage'|'canonicalMessageTarget'>
-  async readCodexImage(ref:string,options:{maxBytes:number;signal?:AbortSignal}){if(!this.codexWorkRecordsOwner)throw new ArkmePluginError('CAPABILITY_UNSUPPORTED','Codex 来源未就绪',false,503);return this.codexWorkRecordsOwner.readPrivateImage(ref,options)}
-  setCodexWorkRecords(owner:NonNullable<ArkmeService['codexWorkRecordsOwner']>){this.codexWorkRecordsOwner=owner}
-  async codexLocalMarkCapabilities(sourceRef:string,signal?:AbortSignal){return await this.codexWorkRecordsOwner?.cloudMarkCapabilities(sourceRef,signal)??new NativeLocalMarks(this.runtime,'codex').capabilities(sourceRef,signal)}
-  async codexLocalMarks(sourceRef:string,refs:string[],signal?:AbortSignal){
-    const cloud=await this.codexWorkRecordsOwner?.cloudMarks(sourceRef,refs,signal)
-    return cloud??new NativeLocalMarks(this.runtime,'codex').list(sourceRef,refs,signal)
-  }
-  async changeCodexLocalMark(sourceRef:string,ref:string,change:import('./message-annotations.js').MessageUnderlineChange,signal?:AbortSignal){return await this.codexWorkRecordsOwner?.changeCloudMark(sourceRef,ref,change,signal)??new NativeLocalMarks(this.runtime,'codex').change(sourceRef,ref,change,signal)}
   nativeLocalMarkCapabilities(sourceRef: string, signal?: AbortSignal) { return new NativeLocalMarks(this.runtime).capabilities(sourceRef, signal) }
   nativeLocalMarks(sourceRef: string, refs: string[], signal?: AbortSignal) { return new NativeLocalMarks(this.runtime).list(sourceRef, refs, signal) }
   changeNativeLocalMark(sourceRef: string, ref: string, change: import('./message-annotations.js').MessageUnderlineChange, signal?: AbortSignal) { return new NativeLocalMarks(this.runtime).change(sourceRef, ref, change, signal) }
@@ -4517,7 +4489,6 @@ recordingAnalysisV1: true,
        else if(quote.origin.kind==='call'){const key=JSON.parse(quote.origin.itemRef);if(Array.isArray(key)&&key.length===2)source=await this.callHistory.excerptSource(key[0],key[1])}
        else if(quote.origin.kind==='dsh')source=await this.nativeAnnotationService.excerptSource(JSON.parse(quote.origin.itemRef),signal)
        else if(quote.origin.kind==='team_message')source=await this.teamApp.excerptSource(quote.origin.itemRef)
-       else {const key=JSON.parse(quote.origin.itemRef);if(Array.isArray(key)&&key.length===2){const value=await this.codexWorkRecordsOwner?.canonicalMessageTarget(key[0],JSON.stringify([key[0],key[1],'']));if(value)source={kind:'codex_event',...value}}}
       } catch { signal?.throwIfAborted();source=undefined }
     }
     const current=await this.runtime.accountScopedSession()
@@ -4563,12 +4534,6 @@ recordingAnalysisV1: true,
       else if(quote.origin.kind==='call'){const key=JSON.parse(quote.origin.itemRef);if(Array.isArray(key)&&key.length===2&&key.every(v=>typeof v==='string'))source=await this.callHistory.excerptSource(key[0]!,key[1]!)}
       else if(quote.origin.kind==='dsh'){let target:unknown;try{target=JSON.parse(quote.origin.itemRef)}catch{throw new ArkmePluginError('self-note-invalid','摘录来源无效',false,400)};source=await this.nativeAnnotationService.excerptSource(target,signal)}
       else if(quote.origin.kind==='team_message')source=await this.teamApp.excerptSource(quote.origin.itemRef)
-      else{
-        let locator:unknown;try{locator=JSON.parse(quote.origin.itemRef)}catch{throw new ArkmePluginError('self-note-invalid','摘录来源无效',false,400)}
-        if(!Array.isArray(locator)||locator.length!==2||locator.some(v=>typeof v!=='string'))throw new ArkmePluginError('self-note-invalid','摘录来源无效',false,400)
-        const target=await this.codexWorkRecordsOwner?.canonicalMessageTarget(locator[0],JSON.stringify([locator[0],locator[1],'']))
-        if(target)source={kind:'codex_event',...target}
-      }
       } catch { signal?.throwIfAborted() } // Missing provenance never prevents saving a personal excerpt.
       const {source:ignoredSource,...frozenQuote}=quote
       input={...input,quote:{...frozenQuote,...(source?{source}:{})}}
@@ -5667,5 +5632,28 @@ recordingAnalysisV1: true,
     signal?: AbortSignal,
   ): Promise<{ ok: true; result: unknown } | { ok: false; code: string; message: string; retry_after_ms?: number }> {
     return await this.runtime.extensionRuntimeInvoke(body, signal)
+  }
+
+  /** Authoritative environment name matching jotmo-device's production/test separation. */
+  deviceEnvironment(): 'production' | 'test' {
+    return this.config.environment === 'prod' ? 'production' : 'test'
+  }
+
+  /** Request a verified PC USB firmware upgrade plan from jotmo-device for the bound charging case & docked pendants. */
+  async requestDeviceUsbFirmwarePlan(
+    body: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<import('./local-case/contract.js').CaseUsbPlanResponse> {
+    return await this.runtime.requestDeviceUsbFirmwarePlan(body, signal)
+  }
+
+  /** Download and cryptographically verify an official firmware binary via short-lived opaque download token. */
+  async downloadDeviceFirmwareBinary(
+    downloadToken: string,
+    expectedSize: number,
+    expectedSha256: string,
+    signal?: AbortSignal,
+  ): Promise<Buffer> {
+    return await this.runtime.downloadVerifiedFirmwareBinary(downloadToken, expectedSize, expectedSha256, signal)
   }
 }

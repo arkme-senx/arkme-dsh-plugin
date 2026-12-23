@@ -1,4 +1,4 @@
-// PARITY_SPEC: docs/feature-parity/member-join-display-name.md@v1 (跨端对齐必读：群聊入群提示防「群成员」退化与名录回退)
+// PARITY_SPEC: docs/feature-parity/member-join-display-name.md@v1; docs/feature-parity/desktop-proxy-im-latency.md@v3 (跨端对齐必读：群聊入群提示、全局代理连接池传输与发送结果待确认单主权草稿恢复)
 import { arkmeTimelineConversationPreview, combineMediaPreviewPrefix, formatContentBlocksMediaMarker, normalizePreviewDisplayText } from '../message-preview.js'
 import { findConversationRecord, matchesConversationRecord, type ConversationRecordTarget } from '../timeline-record-target.js'
 import { ArkmeRecallDetail, ArkmeRecallPolicyCard, ArkmeRecallPolicyPanel, ArkmeRecalledMessage,
@@ -92,7 +92,7 @@ import { fileSendPolicy, fileSendPolicySnapshot, forgetFileSendAdmissions, remem
 import { WarningCircleIcon } from '@phosphor-icons/react/dist/csr/WarningCircle'
 import { ArrowClockwiseIcon } from '@phosphor-icons/react/dist/csr/ArrowClockwise'
 import { TrashIcon } from '@phosphor-icons/react/dist/csr/Trash'
-import { conversationSendIndex } from './conversation-send-identity.js'
+import { conversationSendIndex, matchesConversationSend } from './conversation-send-identity.js'
 import { ArkmeConversationMessageMergeOwner, conversationMessageRenderKey, conversationMessageSendFailure, conversationMessageDefaultUnread, mergeConversationMessages as mergeItems } from './conversation-message-merge.js'
 export { ArkmeConversationMessageMergeOwner as ArkmeConfirmedSendRetentionOwner } from './conversation-message-merge.js'
 import { ArkmeComposerTargetPreview } from './ArkmeComposerTargetPreview.js'
@@ -129,7 +129,7 @@ import { useComposerPasteFocus } from './composer-paste-focus.js'
 import { ArkmeComposerScreenshotButton } from './ArkmeComposerScreenshotButton.js'
 import { ArkmeComposerToolButton } from './ArkmeComposerToolButton.js'
 import { ArkmeSelfRolePicker } from './ArkmeSelfRolePicker.js'
-import { TeamGroupIdentityPicker } from './TeamGroupControls.js'
+import { TeamGroupIdentityPicker, type TeamGroupIdentityContextState } from './TeamGroupControls.js'
 import { arkmePersonalAvatarRef, arkmeSelfRoleAvatarFallback, arkmeSelfRoleForPresentation } from './self-role-presentation.js'
 import { ArkmeComposerPlusIcon } from './ArkmeComposerToolIcon.js'
 import { useSelfCalendarNavigation } from './use-self-calendar-navigation.js'
@@ -179,6 +179,69 @@ import { copyIdentityShareLink } from './IdentityCopyLinkButton.js'
 import { arkmeTopicPathNames } from './source-tree.js'
 import { ArkmeReadTimeoutError, withArkmeReadDeadline } from './read-deadline.js'
 import { ArkmeRequestQueueOverflowError } from '../request-coordinator.js'
+
+const MAX_UNCERTAIN_SEND_SNAPSHOTS = 16
+
+interface UncertainSendSnapshot {
+  readonly accountKey: string
+  readonly sourceKey: string
+  readonly draftKey: string
+  readonly recordUid: string
+  readonly relationUid?: string
+  readonly draft: ArkmeComposerDraftSnapshot
+  readonly inputCapture: ArkmeRecordInputCaptureResult
+  readonly role?: ArkmeSelfRole
+  readonly teamIdentity?: TeamGroupIdentity
+  readonly speakAsPersonal?: boolean
+}
+
+function teamSelectionMatches(
+  left: TeamRepresentationSelection | undefined,
+  right: TeamRepresentationSelection | undefined,
+): boolean {
+  if (left === right) return true
+  if (left === undefined || right === undefined) return false
+  // teamRef is freshly sealed with a random IV on every context refresh; match stable identity fields only.
+  return left.membershipKind === right.membershipKind
+    && left.membershipRevision === right.membershipRevision
+    && left.groupJoinAt === right.groupJoinAt
+    && left.groupMembershipUid === right.groupMembershipUid
+    && left.groupMembershipRevision === right.groupMembershipRevision
+}
+
+function stableTeamRepresentationFingerprint(
+  selection: TeamRepresentationSelection | undefined,
+  teamIdentity?: TeamGroupIdentity,
+) {
+  if (selection === undefined) return null
+  return {
+    teamKey: teamIdentity?.team.key ?? null,
+    teamJotmoId: teamIdentity?.team.jotmoId ?? null,
+    membershipKind: selection.membershipKind,
+    membershipRevision: selection.membershipRevision,
+    groupJoinAt: selection.groupJoinAt,
+    groupMembershipUid: selection.groupMembershipUid ?? null,
+    groupMembershipRevision: selection.groupMembershipRevision ?? null,
+  }
+}
+
+function teamIdentityMatches(
+  left: TeamGroupIdentity | undefined,
+  right: TeamGroupIdentity | undefined,
+): boolean {
+  if (left === right) return true
+  if (left === undefined || right === undefined) return false
+  return left.team.key === right.team.key
+    && left.team.jotmoId === right.team.jotmoId
+    && teamSelectionMatches(left.selection, right.selection)
+}
+
+function hasComposerDraftContent(draft: ArkmeComposerDraftSnapshot): boolean {
+  return draft.text !== ''
+    || draft.attachments.length > 0
+    || draft.extensionTarget !== undefined
+    || draft.markdown !== undefined
+}
 
 function isArkmeQueueOverflowError(error: unknown): boolean {
   return error instanceof ArkmeRequestQueueOverflowError
@@ -344,7 +407,8 @@ import {
   ArkmeTopicDirectoryPopover, type ArkmeSelfSourcesResolution, type ArkmeTopicCreateOpener,
 } from './ArkmeTopicDirectoryPopover.js'
 import {subscribeTeamWorkspaceChanges} from './team-messaging-events.js'
-import {refreshTeamDirectory} from './team-conversation-directory.js'
+import {applyTeamGroupReadAck, markTeamGroupReadOptimistic, refreshTeamFolders} from './team-conversation-directory.js'
+import {getTeamGroupReadVersion, projectDelegatedSourceRead, shouldAdvanceConversationRead, subscribeTeamGroupReadState, teamGroupCanonicalKey, teamGroupScopeKeyForSource} from './team-group-read-sync.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { ArkmeProductNavigation } from './ArkmeProductNavigation.js'
 import {
@@ -405,6 +469,7 @@ import {
   releaseArkmeComposerDraft,
   serializeArkmeComposerDraft,
   type ArkmeComposerAttachment,
+  type ArkmeComposerDraftSnapshot,
   type ArkmeComposerEmoji,
   type ArkmeComposerMention,
 } from './composer-draft-store.js'
@@ -2099,14 +2164,32 @@ export function ArkmeSurface({
     activeSourceKeyRef.current = conversationKey
   }, [conversationKey])
   const sourceIsChat = source?.kind === 'private_chat' || source?.kind === 'group_chat'
-  const getConversationReadSource = useCallback(() => sourceIsChat
-    ? arkmeChatDirectory.getSnapshot().sources.find(row => arkmeSourceIdentityKey(row) === conversationKey) ?? source
-    : source, [sourceIsChat, conversationKey, source])
-  const conversationReadSource = useSyncExternalStore(
-    activeConversation && sourceIsChat ? arkmeChatDirectory.subscribe : NOOP_SUBSCRIBE,
-    getConversationReadSource,
+  const sourceIsDelegatedGroup = source?.kind === 'group_chat' && source.accessKind === 'team_delegation'
+  const getConversationReadSource = useCallback(() => {
+    if (!sourceIsChat || !source) return source
+    if (sourceIsDelegatedGroup) {
+      return authenticatedAccountKey
+        ? projectDelegatedSourceRead(authenticatedAccountKey, source, { includeOptimistic: true })
+        : source
+    }
+    return arkmeChatDirectory.getSnapshot().sources.find(row => arkmeSourceIdentityKey(row) === conversationKey) ?? source
+  }, [sourceIsChat, sourceIsDelegatedGroup, authenticatedAccountKey, conversationKey, source])
+  const personalReadSource = useSyncExternalStore(
+    activeConversation && sourceIsChat && !sourceIsDelegatedGroup ? arkmeChatDirectory.subscribe : NOOP_SUBSCRIBE,
+    () => sourceIsChat && !sourceIsDelegatedGroup
+      ? arkmeChatDirectory.getSnapshot().sources.find(row => arkmeSourceIdentityKey(row) === conversationKey) ?? source
+      : source,
     () => source,
   )
+  const delegatedReadVersion = useSyncExternalStore(
+    activeConversation && sourceIsDelegatedGroup ? subscribeTeamGroupReadState : NOOP_SUBSCRIBE,
+    getTeamGroupReadVersion,
+    getTeamGroupReadVersion,
+  )
+  const conversationReadSource = useMemo(() => {
+    if (!sourceIsDelegatedGroup) return personalReadSource
+    return getConversationReadSource()
+  }, [sourceIsDelegatedGroup, personalReadSource, getConversationReadSource, delegatedReadVersion])
   const [foregroundReadRevision, setForegroundReadRevision] = useState(0)
   useEffect(() => {
     if (!activeConversation || !sourceIsChat || authenticatedUserId === undefined
@@ -2138,6 +2221,10 @@ export function ArkmeSurface({
   )
   const teamIdentityScope=JSON.stringify([authenticatedAccountKey,conversationKey,source?.sourceRef??''])
   const [teamIdentityState,setTeamIdentityState]=useState<{scope:string;value?:TeamGroupIdentity;explicitPersonal?:boolean}>({scope:''})
+  const [teamGroupContextState,setTeamGroupContextState]=useState<{scope:string;state?:TeamGroupIdentityContextState}>({scope:''})
+  const handleTeamGroupContextChange=useCallback((state:TeamGroupIdentityContextState|undefined)=>{
+    setTeamGroupContextState({scope:teamIdentityScope,...(state?{state}:{})})
+  },[teamIdentityScope])
   const selectedTeamIdentity=source?.kind==='group_chat'&&teamIdentityState.scope===teamIdentityScope?teamIdentityState.value:undefined
   const speakAsPersonalInDelegatedGroup=source?.kind==='group_chat'&&source.accessKind==='team_delegation'&&teamIdentityState.scope===teamIdentityScope&&teamIdentityState.explicitPersonal===true&&teamIdentityState.value===undefined
   const selectTeamIdentity=(value:TeamGroupIdentity|undefined)=>setTeamIdentityState({scope:teamIdentityScope,...(value?{value}:{explicitPersonal:true})})
@@ -2559,6 +2646,65 @@ export function ArkmeSurface({
   useEffect(() => {
     if (!activeConversation || !isArkmeSelfWorkspaceSource(source)) setSelectedSelfRole(undefined)
   }, [activeConversation, source?.kind])
+  const uncertainSendSnapshotsRef = useRef<Map<string, UncertainSendSnapshot>>(new Map())
+  const [uncertainSendSnapshotUids, setUncertainSendSnapshotUids] = useState<ReadonlySet<string>>(() => new Set())
+  const [reconcilingUncertainUids, setReconcilingUncertainUids] = useState<ReadonlySet<string>>(() => new Set())
+  const syncUncertainSendSnapshotUids = useCallback(() => {
+    setUncertainSendSnapshotUids(new Set(uncertainSendSnapshotsRef.current.keys()))
+  }, [])
+  const clearUncertainSendSnapshots = useCallback(() => {
+    if (uncertainSendSnapshotsRef.current.size === 0) return
+    for (const entry of uncertainSendSnapshotsRef.current.values()) releaseArkmeComposerDraft(entry.draft)
+    uncertainSendSnapshotsRef.current.clear()
+    setUncertainSendSnapshotUids(new Set())
+  }, [])
+  const storeUncertainSendSnapshot = useCallback((snapshot: UncertainSendSnapshot) => {
+    const store = uncertainSendSnapshotsRef.current
+    const existing = store.get(snapshot.recordUid)
+    if (existing !== undefined) {
+      releaseArkmeComposerDraft(existing.draft)
+      store.delete(snapshot.recordUid)
+    }
+    while (store.size >= MAX_UNCERTAIN_SEND_SNAPSHOTS) {
+      const oldestKey = store.keys().next().value as string | undefined
+      if (oldestKey === undefined) break
+      const oldest = store.get(oldestKey)
+      if (oldest !== undefined) releaseArkmeComposerDraft(oldest.draft)
+      store.delete(oldestKey)
+    }
+    store.set(snapshot.recordUid, snapshot)
+    syncUncertainSendSnapshotUids()
+  }, [syncUncertainSendSnapshotUids])
+  useEffect(() => {
+    clearUncertainSendSnapshots()
+    setReconcilingUncertainUids(new Set())
+  }, [authenticatedAccountKey, clearUncertainSendSnapshots])
+  useEffect(() => () => {
+    for (const entry of uncertainSendSnapshotsRef.current.values()) releaseArkmeComposerDraft(entry.draft)
+    uncertainSendSnapshotsRef.current.clear()
+  }, [])
+  useEffect(() => {
+    const store = uncertainSendSnapshotsRef.current
+    if (store.size === 0) return
+    let changed = false
+    for (const [uid, snapshot] of store) {
+      if (snapshot.sourceKey !== conversationKey) continue
+      const localIdentity = {
+        itemUid: snapshot.recordUid,
+        isMe: true,
+        ...(snapshot.relationUid === undefined ? {} : { timelineOrderTie: snapshot.relationUid }),
+      }
+      const confirmed = items.some(item =>
+        item.status === 1
+        && conversationMessageSendFailure(item) === undefined
+        && matchesConversationSend(localIdentity, item))
+      if (!confirmed) continue
+      releaseArkmeComposerDraft(snapshot.draft)
+      store.delete(uid)
+      changed = true
+    }
+    if (changed) syncUncertainSendSnapshotUids()
+  }, [conversationKey, items, syncUncertainSendSnapshotUids])
   const selfProfileRevision = useProfileRevision()
   const [drawer, setDrawer] = useState<'detail' | 'copyLink'>()
   const [groupMembersOpen, setGroupMembersOpen] = useState(false)
@@ -2841,7 +2987,7 @@ export function ArkmeSurface({
   const [unavailableRecalls, setUnavailableRecalls] = useState<ReadonlySet<string>>(() => new Set())
   const recentRecall = useRef<{ sourceKey: string; generation: number; windowRevision: number;
     confirmedAt: number; notice: ChatRecallNotice }>()
-  const worldPublishLayer = useWorldPublishHost({ accountKey: authenticatedAccountKey, navigationKey: `${ui.mode}:${conversationKey}:${ui.selectedBot?.botRef ?? ''}:${JSON.stringify(ui.codexTarget)}`,
+  const worldPublishLayer = useWorldPublishHost({ accountKey: authenticatedAccountKey, navigationKey: `${ui.mode}:${conversationKey}:${ui.selectedBot?.botRef ?? ''}`,
     actorName: selfProfile?.displayName || selfProfile?.nickname || '我', actorAvatarRef: selfProfile?.avatarRef,
     onPublished: message => showMessageActionStatus(message) })
   useEffect(() => {
@@ -3271,6 +3417,33 @@ export function ArkmeSurface({
     }
     return mutated
   }, [messageMerge])
+  const removeUnconfirmedLocalSend = useCallback((
+    targetSourceKey: string,
+    localIdentity: Pick<ArkmeTimelineItem, 'itemUid' | 'isMe' | 'timelineOrderTie'>,
+    options: { onlyWithFailure?: boolean } = {},
+  ) => {
+    const matchesUnconfirmed = (entry: ArkmeTimelineItem): boolean => (
+      entry.timelineEventId === undefined
+      && entry.status !== 1
+      && (!options.onlyWithFailure || conversationMessageSendFailure(entry) !== undefined)
+      && matchesConversationSend(localIdentity, entry)
+    )
+    const cachedTimeline = conversationCacheRef.current.getTimeline(targetSourceKey)
+    if (cachedTimeline !== undefined) {
+      const nextCachedItems = cachedTimeline.items.filter(entry => !matchesUnconfirmed(entry))
+      if (nextCachedItems.length !== cachedTimeline.items.length) {
+        conversationCacheRef.current.storeTimeline(targetSourceKey, {
+          ...cachedTimeline,
+          items: nextCachedItems,
+        })
+      }
+    }
+    setTimelineView(current => {
+      if (current.sourceKey !== targetSourceKey) return current
+      const nextItems = current.items.filter(entry => !matchesUnconfirmed(entry))
+      return nextItems.length === current.items.length ? current : { ...current, items: nextItems }
+    })
+  }, [])
   const cacheAccountKeyRef = useRef<string>()
   useEffect(() => {
     if (!authenticatedAccountKey) return
@@ -3979,16 +4152,42 @@ export function ArkmeSurface({
         return
       }
     }
+    const isDelegated = source.accessKind === 'team_delegation'
+    const canonicalKey = teamGroupCanonicalKey(source)
+    const scopeKey = teamGroupScopeKeyForSource(source)
+    const confirmedReadSeq = current.readSequence ?? 0
     if (current.unreadCount > 0 && current.readSequence !== undefined
       && unreadEntryAttempt.current !== visibleUnreadLocateKey) return
-    if (readSequence <= (current.readSequence ?? 0)) return
     const previous = lastReadAckRef.current
-    if (previous?.queue === readAckQueue && previous.sequence >= readSequence) return
-    if (current.unreadCount <= 0 && current.hasUnreadMention !== true && !arkmeChatDirectory.hasOptimisticRead(source.sourceRef, source.sourceKey, readSequence)) return
+    const lastSubmittedSequence = previous?.queue === readAckQueue ? previous.sequence : undefined
+    const hasOptimistic = !isDelegated && arkmeChatDirectory.hasOptimisticRead(source.sourceRef, source.sourceKey, readSequence)
+    if (!shouldAdvanceConversationRead({
+      readSequence,
+      accessKind: source.accessKind,
+      confirmedReadSequence: confirmedReadSeq,
+      lastSubmittedSequence,
+      unreadCount: current.unreadCount,
+      hasUnreadMention: current.hasUnreadMention,
+      hasOptimisticRead: hasOptimistic,
+      knownLatestSequence: current.latestSequence,
+    })) return
     const ack = { queue: readAckQueue, sequence: readSequence, failed: false }
     lastReadAckRef.current = ack
-    const newlyRead = coverage && coverage.through === current.readSequence
+    const confirmedCurrent = isDelegated
+      ? projectDelegatedSourceRead(authenticatedAccountKey, source, { includeOptimistic: false })
+      : current
+    const newlyRead = coverage && coverage.through === confirmedCurrent.readSequence
       ? coverage.counts[readSequence - coverage.from] : undefined
+    const partialUnreadCount = isDelegated && newlyRead !== undefined && newlyRead > 0 && newlyRead < confirmedCurrent.unreadCount
+      ? confirmedCurrent.unreadCount - newlyRead
+      : undefined
+    const rollbackTeamGroupRead = source.kind === 'group_chat'
+      ? markTeamGroupReadOptimistic(authenticatedAccountKey, canonicalKey, readSequence, {
+          latestSequence: confirmedCurrent.latestSequence,
+          scopeKey,
+          partialUnreadCount,
+        })
+      : undefined
     arkmeChatDirectory.markReadOptimistic(current, source.sourceKey, readSequence, [], newlyRead)
     void readAckQueue.enqueue(readSequence, async () => {
       if (cacheAccountKeyRef.current !== authenticatedAccountKey) return
@@ -3998,8 +4197,13 @@ export function ArkmeSurface({
           readSequence,
         })
         if (cacheAccountKeyRef.current !== authenticatedAccountKey) return
-        arkmeChatDirectory.updateReadAck(source.sourceRef, source.sourceKey, result.effectiveReadSequence, result.unreadCount, result.latestSequence, result.mention)
-        if (source.kind === 'group_chat') void refreshTeamDirectory(authenticatedAccountKey, false, true)
+        if (isDelegated) {
+          arkmeChatDirectory.updateReadAck(source.sourceRef, source.canonicalChatSourceKey, result.effectiveReadSequence, result.unreadCount, result.latestSequence, result.mention, { delegated: true })
+          applyTeamGroupReadAck(authenticatedAccountKey, canonicalKey, result, { forceRefreshFolders: true, scopeKey })
+        } else {
+          arkmeChatDirectory.updateReadAck(source.sourceRef, source.sourceKey, result.effectiveReadSequence, result.unreadCount, result.latestSequence, result.mention)
+          if (source.kind === 'group_chat') applyTeamGroupReadAck(authenticatedAccountKey, canonicalKey, result, { scopeKey: 'personal' })
+        }
       } catch (caught) {
         if (cacheAccountKeyRef.current !== authenticatedAccountKey) return
         if (caught instanceof ArkmeClientError && caught.body.code === 'source-read-pending') {
@@ -4010,8 +4214,16 @@ export function ArkmeSurface({
           return
         }
         ack.failed = true
-        arkmeChatDirectory.rejectOptimisticRead(source.sourceRef, source.sourceKey, readSequence)
-        void arkmeChatDirectory.refreshRoot({ force: true }).catch(() => undefined)
+        rollbackTeamGroupRead?.()
+        if (isDelegated) {
+          if (source.canonicalChatSourceKey) {
+            arkmeChatDirectory.rejectOptimisticRead(source.sourceRef, source.canonicalChatSourceKey, readSequence, { delegated: true })
+          }
+          void refreshTeamFolders(authenticatedAccountKey, true).catch(() => undefined)
+        } else {
+          arkmeChatDirectory.rejectOptimisticRead(source.sourceRef, source.sourceKey, readSequence)
+          void arkmeChatDirectory.refreshRoot({ force: true }).catch(() => undefined)
+        }
       }
     })
   }
@@ -7276,7 +7488,8 @@ export function ArkmeSurface({
     }
     const sendStartedAt = Date.now()
     const scope = captureComposerAsyncScope()
-    const representationAtSendStart = selectedTeamIdentity?.selection
+    const teamIdentityAtSendStart = selectedTeamIdentity
+    const representationAtSendStart = teamIdentityAtSendStart?.selection
     const speakAsPersonalAtSendStart = speakAsPersonalInDelegatedGroup
     const roleAtSendStart = source !== undefined && isArkmeSelfWorkspaceSource(source) ? selectedSelfRole : undefined
     const checkSocialAccess = async () => {
@@ -7295,12 +7508,12 @@ export function ArkmeSurface({
       // Prompt before acquiring the shared sending state; recheck after draft sync.
       if (!await checkSocialAccess()) return
       await withConversationSend(composerDraftKey, async consumed => {
-        if (await checkSocialAccess()) await sendCore(consumed, sendStartedAt, roleAtSendStart, representationAtSendStart, speakAsPersonalAtSendStart)
+        if (await checkSocialAccess()) await sendCore(consumed, sendStartedAt, roleAtSendStart, representationAtSendStart, speakAsPersonalAtSendStart, teamIdentityAtSendStart)
       })
     }
     catch (caught) { if (!isSocialBindingRequired(caught)) setError(errorMessage(caught)) }
   }
-  const sendCore = async (consumed: () => Promise<void>, sendStartedAt: number, roleAtSendStart?: ArkmeSelfRole, representation?: TeamRepresentationSelection, speakAsPersonal = false) => {
+  const sendCore = async (consumed: () => Promise<void>, sendStartedAt: number, roleAtSendStart?: ArkmeSelfRole, representation?: TeamRepresentationSelection, speakAsPersonal = false, teamIdentityAtSendStart?: TeamGroupIdentity) => {
     if (activeRecordReeditComposer === undefined && directAdmission.blocked) return
     if (activeRecordReeditComposer !== undefined) {
       await commitRecordReedit()
@@ -7364,11 +7577,12 @@ export function ArkmeSurface({
     const inputStartedAtMillis = recordInputCaptureOwner.getStartedAtMillis(targetDraftKey)
     const locationCaptureRequested = arkmeSourceSupportsLocationCapture(targetSource.kind)
     messageMerge.assertCanBegin()
+    const stableRepFingerprint = stableTeamRepresentationFingerprint(representation, teamIdentityAtSendStart)
     const { recordUid, relationUid, sendAtMillis: frozenSendAtMillis } = arkmeComposerDraftStore.beginFileSend(
       targetDraftKey,
       extensionTarget === undefined
-        ? JSON.stringify(['send',representation??null])
-        : JSON.stringify(['source-message-extension', targetDraftKey, extensionTarget.item.itemUid, extensionTarget.quote ?? null, representation??null]),
+        ? JSON.stringify(['send', stableRepFingerprint, speakAsPersonal])
+        : JSON.stringify(['source-message-extension', targetDraftKey, extensionTarget.item.itemUid, extensionTarget.quote ?? null, stableRepFingerprint, speakAsPersonal]),
     )
     const mentionTrace = targetSource.kind === 'group_chat' && serializedDraft.mentions.some(mention => mention.mentionRef)
       ? groupInteractionTraceKey(recordUid) : undefined
@@ -7768,7 +7982,10 @@ export function ArkmeSurface({
             } catch { /* an unreadable queue leaves acceptance uncertain */ }
           }
           if (acceptedTask === undefined) {
-            const nonRetryable = caught instanceof ArkmeClientError && !caught.body.retryable
+            const nonRetryable = isArkmeQueueOverflowError(caught)
+              || (caught instanceof ArkmeClientError
+                && caught.body.writeOutcomeUnknown !== true
+                && (!caught.body.retryable || caught.body.writeOutcome === 'not_written'))
             durableFileSendUncertain = sameTargetAccount() && !taskLookupSucceeded && !nonRetryable
             if (pendingFileAdmissionScope && durableFileSendUncertain) fileTasks.refresh()
             if (!durableFileSendUncertain && sameTargetAccount()) {
@@ -7952,39 +8169,127 @@ export function ArkmeSurface({
         return
       }
       const definitelyNotWritten = !providerWriteStarted
-        || (caught instanceof ArkmeClientError && caught.body.retryable === false && !durableFileSendUncertain)
-      let roleCleanupFailed = false
-      if (roleBound && roleAtSendStart !== undefined && definitelyNotWritten && sameTargetAccount()) {
-        try {
-          await callArkme('self-roles.unbind', { expectedUserId: targetUserId, recordUid, roleId: roleAtSendStart.roleId })
-        } catch { roleCleanupFailed = true }
-      }
-      const restoreComposerDraft = sameTargetAccount() && !durableFileSendUncertain
+        || (!durableFileSendUncertain && isArkmeQueueOverflowError(caught))
+        || (caught instanceof ArkmeClientError
+          && !durableFileSendUncertain
+          && caught.body.writeOutcomeUnknown !== true
+          && (caught.body.retryable === false || caught.body.writeOutcome === 'not_written'))
       const revokedPersonalExtension = extensionTarget !== undefined
         && !arkmeComposerDraftStore.isPersonalExtensionTargetValid(targetDraftKey, extensionTarget)
-      if ((definitelyNotWritten && restoreComposerDraft) || revokedPersonalExtension) {
-        // The draft is restored right back into the composer; remove the un-written optimistic bubble
-        // instead of leaving an un-retryable dead bubble (or revoked personal parent snapshot) above the composer.
-        messageMerge.forget(sendingSourceKey, [recordUid])
-        if (sameTargetComposer()) setItems(current => current.filter(item => item.itemUid !== recordUid))
-      } else {
-        const failedItems = durableFileSendUncertain ? []
-          : messageMerge.fail(sendingSourceKey, recordUid, errorMessage(caught), !definitelyNotWritten, [])
-        if (sameTargetComposer()) setItems(current => durableFileSendUncertain
-          ? current.filter(item => item.itemUid !== recordUid)
-          : mergeItems(current, failedItems))
+      const localSendIdentity = {
+        itemUid: recordUid,
+        isMe: true,
+        ...(relationUid === undefined ? {} : { timelineOrderTie: relationUid }),
       }
-      if (caught instanceof ArkmeClientError && caught.body.directMessageAdmission !== undefined) invalidateDirectMessageAdmission()
-      if (sameTargetAccount()) {
-        // restore() preserves any newer text entered after this send started.
-        if (!durableFileSendUncertain) {
-          recordInputCaptureOwner.restoreForRetry(targetDraftKey, inputCapture)
-          restorePendingDraft()
-        } else releaseArkmeComposerDraft(pendingDraft)
-      } else {
+      const { extensionTarget: _droppedExt, fileSendIdentity: _droppedId, ...plainPendingDraft } = pendingDraft
+      const recoverablePendingDraft: ArkmeComposerDraftSnapshot = revokedPersonalExtension
+        ? plainPendingDraft
+        : pendingDraft
+      let roleCleanupFailed = false
+      let confirmedByLiveDelta = false
+      if (definitelyNotWritten || revokedPersonalExtension) {
+        const alreadyConfirmed = revokedPersonalExtension
+          ? undefined
+          : messageMerge.confirmedSubmission(sendingSourceKey, recordUid, relationUid)
+        if (alreadyConfirmed !== undefined) {
+          const settled = messageMerge.settleNotWritten(sendingSourceKey, recordUid, relationUid)
+          confirmedByLiveDelta = true
+          if (sameTargetComposer() && settled.item !== undefined) setItems(current => mergeItems(current, [settled.item!]))
+          releaseArkmeComposerDraft(pendingDraft)
+        } else {
+          // Complete any async role unbind BEFORE mutating merge state or reading the live composer draft,
+          // so there is zero await between checking account/newer-draft state and restoring or isolating A.
+          if (roleBound && roleAtSendStart !== undefined && definitelyNotWritten && sameTargetAccount()) {
+            try {
+              await callArkme('self-roles.unbind', { expectedUserId: targetUserId, recordUid, roleId: roleAtSendStart.roleId })
+            } catch { roleCleanupFailed = true }
+          }
+          const canRestoreAfterCleanup = sameTargetAccount() && !durableFileSendUncertain
+          const targetDraftHasNewerContent = canRestoreAfterCleanup
+            && hasComposerDraftContent(arkmeComposerDraftStore.get(targetDraftKey))
+          if (targetDraftHasNewerContent) {
+            // The user already started a newer draft B in the composer (including during role unbind):
+            // keep A as an isolated failed bubble with its own recoverable snapshot instead of losing A or mixing attachments into B.
+            const failedItems = messageMerge.fail(sendingSourceKey, recordUid, errorMessage(caught), false, [])
+            confirmedByLiveDelta = failedItems.some(item =>
+              matchesConversationSend(localSendIdentity, item)
+              && item.status === 1
+              && conversationMessageSendFailure(item) === undefined)
+            if (confirmedByLiveDelta) {
+              if (sameTargetComposer()) setItems(current => mergeItems(current, failedItems))
+              releaseArkmeComposerDraft(pendingDraft)
+            } else {
+              if (sameTargetComposer()) setItems(current => mergeItems(current, failedItems))
+              if (caught instanceof ArkmeClientError && caught.body.directMessageAdmission !== undefined) invalidateDirectMessageAdmission()
+              storeUncertainSendSnapshot({
+                accountKey: targetAccountKey,
+                sourceKey: sendingSourceKey,
+                draftKey: targetDraftKey,
+                recordUid,
+                ...(relationUid === undefined ? {} : { relationUid }),
+                draft: recoverablePendingDraft,
+                inputCapture,
+                ...(roleBound && roleAtSendStart !== undefined ? { role: roleAtSendStart } : {}),
+                ...(targetSource.kind === 'group_chat' ? {
+                  ...(teamIdentityAtSendStart === undefined ? {} : { teamIdentity: teamIdentityAtSendStart }),
+                  speakAsPersonal,
+                } : {}),
+              })
+            }
+          } else {
+            const settled = revokedPersonalExtension
+              ? { confirmed: false as const }
+              : messageMerge.settleNotWritten(sendingSourceKey, recordUid, relationUid)
+            if (settled.confirmed) {
+              confirmedByLiveDelta = true
+              if (sameTargetComposer() && settled.item !== undefined) setItems(current => mergeItems(current, [settled.item!]))
+              releaseArkmeComposerDraft(pendingDraft)
+            } else {
+              if (revokedPersonalExtension) messageMerge.forget(sendingSourceKey, [recordUid])
+              removeUnconfirmedLocalSend(sendingSourceKey, localSendIdentity)
+              if (caught instanceof ArkmeClientError && caught.body.directMessageAdmission !== undefined) invalidateDirectMessageAdmission()
+              if (canRestoreAfterCleanup) {
+                recordInputCaptureOwner.restoreForRetry(targetDraftKey, inputCapture)
+                restorePendingDraft()
+              } else {
+                releaseArkmeComposerDraft(pendingDraft)
+              }
+            }
+          }
+        }
+      } else if (durableFileSendUncertain) {
+        removeUnconfirmedLocalSend(sendingSourceKey, localSendIdentity)
+        if (caught instanceof ArkmeClientError && caught.body.directMessageAdmission !== undefined) invalidateDirectMessageAdmission()
         releaseArkmeComposerDraft(pendingDraft)
+      } else {
+        const failedItems = messageMerge.fail(sendingSourceKey, recordUid, errorMessage(caught), true, [])
+        confirmedByLiveDelta = failedItems.some(item =>
+          matchesConversationSend(localSendIdentity, item)
+          && item.status === 1
+          && conversationMessageSendFailure(item) === undefined)
+        if (sameTargetComposer()) setItems(current => mergeItems(current, failedItems))
+        if (caught instanceof ArkmeClientError && caught.body.directMessageAdmission !== undefined) invalidateDirectMessageAdmission()
+        if (confirmedByLiveDelta || !sameTargetAccount()) {
+          releaseArkmeComposerDraft(pendingDraft)
+        } else {
+          // Single-ownership recovery: keep the composer empty while the uncertain bubble owns the frozen snapshot.
+          storeUncertainSendSnapshot({
+            accountKey: targetAccountKey,
+            sourceKey: sendingSourceKey,
+            draftKey: targetDraftKey,
+            recordUid,
+            ...(relationUid === undefined ? {} : { relationUid }),
+            draft: pendingDraft,
+            inputCapture,
+            ...(roleBound && roleAtSendStart !== undefined ? { role: roleAtSendStart } : {}),
+            ...(targetSource.kind === 'group_chat' ? {
+              ...(teamIdentityAtSendStart === undefined ? {} : { teamIdentity: teamIdentityAtSendStart }),
+              speakAsPersonal,
+            } : {}),
+          })
+        }
       }
-      if (sameTargetComposer()) {
+      if (sameTargetComposer() && !confirmedByLiveDelta) {
         if (roleBound && !definitelyNotWritten && roleAtSendStart !== undefined) setSelectedSelfRole(roleAtSendStart)
         setError(roleCleanupFailed
           ? `角色状态清理未完成，请保持原角色重试：${errorMessage(caught)}`
@@ -11170,9 +11475,116 @@ export function ArkmeSurface({
     setWorldDetail({ timelineRecordRef, item })
   }
 
+  const reconcileUncertainSend = useCallback(async (item: ArkmeTimelineItem) => {
+    const uid = item.itemUid
+    setReconcilingUncertainUids(current => {
+      if (current.has(uid)) return current
+      const next = new Set(current)
+      next.add(uid)
+      return next
+    })
+    try {
+      await loadTimeline(undefined, true, 40, 'refresh')
+    } catch (caught) {
+      setError(errorMessage(caught))
+    } finally {
+      setReconcilingUncertainUids(current => {
+        if (!current.has(uid)) return current
+        const next = new Set(current)
+        next.delete(uid)
+        return next
+      })
+    }
+  }, [loadTimeline])
+
+  const recoverUncertainSend = useCallback((item: ArkmeTimelineItem) => {
+    if (activeRecordReeditComposer !== undefined || archiveReadOnly || directAdmission.blocked) return
+    const snapshot = uncertainSendSnapshotsRef.current.get(item.itemUid)
+    if (snapshot === undefined
+      || snapshot.accountKey !== authenticatedAccountKey
+      || snapshot.sourceKey !== conversationKey) return
+    const localIdentity = {
+      itemUid: snapshot.recordUid,
+      isMe: true,
+      ...(snapshot.relationUid === undefined ? {} : { timelineOrderTie: snapshot.relationUid }),
+    }
+    if (!matchesConversationSend(localIdentity, item)) return
+    let recoveredTeamIdentity = snapshot.teamIdentity
+    if (source?.kind === 'group_chat') {
+      // Match recovery ownership via stable accountKey + sourceKey + draftKey (NOT rotating sourceRef),
+      // then verify identity eligibility against the CURRENT sourceRef's ready group context.
+      const expectedRecoveredDraftKey = baseComposerDraftKey === undefined
+        ? undefined
+        : snapshot.teamIdentity !== undefined && source.accessKind !== 'team_delegation'
+          ? `${baseComposerDraftKey}:team:${snapshot.teamIdentity.team.key ?? snapshot.teamIdentity.team.jotmoId}`
+          : baseComposerDraftKey
+      if (expectedRecoveredDraftKey !== snapshot.draftKey) return
+      const requiresGroupIdentityVerification = snapshot.teamIdentity !== undefined
+        || (snapshot.speakAsPersonal === true && source.accessKind === 'team_delegation')
+      if (requiresGroupIdentityVerification) {
+        const latestState = teamGroupContextState.scope === teamIdentityScope ? teamGroupContextState.state : undefined
+        if (latestState === undefined || latestState.refreshing) {
+          setError(tr('正在核验发言身份，请稍后重试取回编辑'))
+          return
+        }
+        if (latestState.error !== undefined || latestState.value?.state !== 'ready') {
+          setError(tr('团队发言身份暂不可用，请核验后重试取回编辑'))
+          return
+        }
+        const latestGroupContext = latestState.value
+        if (snapshot.teamIdentity !== undefined) {
+          const matchedFixed = teamIdentityMatches(latestGroupContext.fixedIdentity, snapshot.teamIdentity)
+            ? latestGroupContext.fixedIdentity
+            : undefined
+          const matchedTeam = matchedFixed === undefined
+            ? latestGroupContext.teams.find(team =>
+              team.representation !== undefined
+              && team.key === snapshot.teamIdentity!.team.key
+              && team.jotmoId === snapshot.teamIdentity!.team.jotmoId
+              && teamSelectionMatches(team.representation, snapshot.teamIdentity!.selection))
+            : undefined
+          const resolved = matchedFixed ?? (matchedTeam?.representation ? { team: matchedTeam, selection: matchedTeam.representation } : undefined)
+          if (resolved === undefined) {
+            setError(tr('原团队发言身份已失效，请重新选择后再编辑'))
+            return
+          }
+          recoveredTeamIdentity = resolved
+        } else if (snapshot.speakAsPersonal === true && source.accessKind === 'team_delegation' && latestGroupContext.canSpeakPersonal !== true) {
+          setError(tr('原个人发言身份已失效，请核对后再试'))
+          return
+        }
+      }
+    } else if (snapshot.draftKey !== composerDraftKey) {
+      return
+    }
+    const currentDraft = arkmeComposerDraftStore.get(snapshot.draftKey)
+    const hasExistingDraft = hasComposerDraftContent(currentDraft)
+    if (hasExistingDraft && !window.confirm(tr('输入框已有新内容，取回编辑将替换当前草稿，是否继续？'))) return
+    uncertainSendSnapshotsRef.current.delete(item.itemUid)
+    syncUncertainSendSnapshotUids()
+    messageMerge.discardFailedSubmission(snapshot.sourceKey, snapshot.recordUid, snapshot.relationUid)
+    removeUnconfirmedLocalSend(snapshot.sourceKey, localIdentity, { onlyWithFailure: true })
+    if (source?.kind === 'group_chat') {
+      setTeamIdentityState({
+        scope: teamIdentityScope,
+        ...(recoveredTeamIdentity !== undefined
+          ? { value: recoveredTeamIdentity }
+          : snapshot.speakAsPersonal === true
+            ? { explicitPersonal: true }
+            : {}),
+      })
+    }
+    if (hasExistingDraft) arkmeComposerDraftStore.clear(snapshot.draftKey)
+    recordInputCaptureOwner.restoreForRetry(snapshot.draftKey, snapshot.inputCapture, { replaceExisting: true })
+    arkmeComposerDraftStore.restore(snapshot.draftKey, snapshot.draft)
+    if (snapshot.role !== undefined) setSelectedSelfRole(snapshot.role)
+    setError('')
+    textareaRef.current?.focus()
+  }, [activeRecordReeditComposer, archiveReadOnly, authenticatedAccountKey, baseComposerDraftKey, composerDraftKey, conversationKey, directAdmission.blocked, messageMerge, recordInputCaptureOwner, removeUnconfirmedLocalSend, source?.accessKind, source?.kind, syncUncertainSendSnapshotUids, teamGroupContextState.scope, teamGroupContextState.state, teamIdentityScope])
+
   // Draft updates must not rebuild every loaded message. Event handlers read the
   // latest committed actions; render dependencies below contain only timeline facts.
-  const timelineActionValues = { activateSelfSource, openChatMessage, openMemberEventProfile, openMemberHover, openMemberMenu, openMemberProfile, openBotHover, openBotMenu, openBotProfile, openMentionMemberProfile, openMessageCopyLinkDetail, openMessageMenu, openFileRecoveryMenu, openMomentDetail, openNoteDetail, openWorldDetail, openRecordReedit, retryAiPolish, toggleSelectedMessage, updateComposerText,
+  const timelineActionValues = { activateSelfSource, openChatMessage, openMemberEventProfile, openMemberHover, openMemberMenu, openMemberProfile, openBotHover, openBotMenu, openBotProfile, openMentionMemberProfile, openMessageCopyLinkDetail, openMessageMenu, openFileRecoveryMenu, openMomentDetail, openNoteDetail, openWorldDetail, openRecordReedit, reconcileUncertainSend, recoverUncertainSend, retryAiPolish, toggleSelectedMessage, updateComposerText,
     openTimelineExtensionParent, refreshReedits: reeditSubmissions.refresh }
   const timelineActions = useRef(timelineActionValues)
   useLayoutEffect(() => { timelineActions.current = timelineActionValues })
@@ -11593,8 +12005,39 @@ export function ArkmeSurface({
                             })
                           if (statusOnlyPlaceholder) return <div data-arkme-send-placeholder={sendPlaceholder}>{fileSendStatus}</div>
                           const sendFailure = selfWorkspace && messageFileTasks.length ? undefined : conversationMessageSendFailure(item)
+                          const uncertainReconciling = sendFailure?.state === 'uncertain' && reconcilingUncertainUids.has(item.itemUid)
+                          const canRecoverFailedSend = sendFailure !== undefined && uncertainSendSnapshotUids.has(item.itemUid)
                           const textSendStatus = sendFailure && <ArkmeSendTaskStatus label={tr('消息发送状态')} state={sendFailure.state} own={presentationIsMe}>
-                            {sendFailure.state === 'uncertain' ? '发送结果待确认' : '发送失败'}：{sendFailure.message}
+                            {sendFailure.state === 'uncertain' ? tr('发送结果待确认') : tr('发送失败')}：{sendFailure.message}
+                            {sendFailure.state === 'uncertain' && <>
+                              {' '}
+                              <button
+                                data-arkme-feedback="neutral"
+                                data-arkme-uncertain-reconcile="true"
+                                type="button"
+                                disabled={uncertainReconciling}
+                                style={{ ...styles.retry, color: arkmeTheme.info, marginLeft: 6 }}
+                                onClick={event => {
+                                  event.stopPropagation()
+                                  void timelineActions.current.reconcileUncertainSend(item)
+                                }}
+                              >
+                                {tr(uncertainReconciling ? '核对中…' : '核对结果')}
+                              </button>
+                            </>}
+                            {canRecoverFailedSend && <button
+                              data-arkme-feedback="neutral"
+                              data-arkme-uncertain-recover="true"
+                              type="button"
+                              disabled={uncertainReconciling || timelineReediting || archiveReadOnly || directAdmission.blocked}
+                              style={{ ...styles.retry, color: arkmeTheme.text, marginLeft: 8 }}
+                              onClick={event => {
+                                event.stopPropagation()
+                                timelineActions.current.recoverUncertainSend(item)
+                              }}
+                            >
+                              {tr('取回编辑')}
+                            </button>}
                           </ArkmeSendTaskStatus>
                           const auditStatusNode = !sendingLabel && !sendFailure
                             ? <ArkmeMessageAuditStatus source={source} item={item} own={presentationIsMe} />
@@ -11677,10 +12120,11 @@ export function ArkmeSurface({
                   </li>
                 </Fragment>
   }, [offlineMessageLinks, personalExtensionParents, source, selfSources, selfProfile, conversationBootstrap, selfConversationMember, conversationMemberByRef, resolveReactionActor,
-    activeSelectMode, archiveReadOnly, authenticatedAccountKey, composerDraftKey, composerFilesDisabled,
+    activeSelectMode, archiveReadOnly, authenticatedAccountKey, composerDraftKey, composerFilesDisabled, directAdmission.blocked,
     timelineReediting, conversationKey, conversationOverlayKey, timelineFileTasksByItem, retryingFileTasks, sendPlaceholders,
     highlightedTargetUid, mentionOpensMemberProfile, messageActionBusy, recordReeditHighlightUid,
-    reeditItems, timelineReeditJobs, shareWebsite, showMessageAvatars, locale, displayTimeZone, reactionMenuRequest, extensionSendTasks, timelineBotPresentations, worldDetail?.timelineRecordRef])
+    reeditItems, timelineReeditJobs, shareWebsite, showMessageAvatars, locale, displayTimeZone, reactionMenuRequest, extensionSendTasks, timelineBotPresentations, worldDetail?.timelineRecordRef,
+    uncertainSendSnapshotUids, reconcilingUncertainUids])
   const unwindowedMessageRows = useMemo(() => source && !unifiedWindow
     ? displayRows.map((_, index) => renderMessageRow(index)) : null,
   [source, unifiedWindow, displayRows, renderMessageRow])
@@ -12831,7 +13275,7 @@ export function ArkmeSurface({
                 && activeRecordReeditComposer === undefined && <TeamGroupIdentityPicker
                   key={JSON.stringify([authenticatedAccountKey, source.sourceRef])}
                   accountKey={authenticatedAccountKey} sourceRef={source.sourceRef} selfAvatarRef={selfProfile?.avatarRef}
-                  value={selectedTeamIdentity} onSelect={selectTeamIdentity}
+                  value={selectedTeamIdentity} onSelect={selectTeamIdentity} onContextChange={handleTeamGroupContextChange}
                   disabled={composerFilesDisabled || activeSelectMode !== undefined}
                 />}
               <ArkmeComposerSendButton

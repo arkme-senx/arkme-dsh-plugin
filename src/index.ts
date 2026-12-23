@@ -1,6 +1,7 @@
 import { createGameAssetHandler } from './game-assets.js'
 import { resolveExtensionTrustedSigningKeys } from './extensions/trusted-signing-keys.js'
 import { LocalRecorderOwner } from './local-recorder/owner.js'
+import { LocalCaseOwner } from './local-case/owner.js'
 import { createLocalRecorderMediaHandler } from './local-recorder/routes.js'
 import { AccountModelConnector } from './account-model-connector.js'
 import { registerAccountModelAdapter,registerAccountModelDefault } from './account-model-adapter.js'
@@ -79,7 +80,10 @@ import {
 } from './plugin-update.js'
 import { ArkmeRealtimeEvents } from './realtime-events.js'
 import { ArkmePluginError, ArkmeService } from './arkme-service.js'
-import { TeamCodexService } from './team-codex-service.js'
+import {
+  runLegacyTeamCodexCleanup,
+  shouldRunLegacyTeamCodexCleanupOnStartup,
+} from './legacy-team-codex-cleanup.js'
 import { ArkmeExtensionInstallStore } from './extensions/install-store.js'
 import { ArkmeDesktopExtensionQuarantine } from './extensions/desktop-quarantine.js'
 import { ArkmeExtensionInstallTasks, type ArkmeAgentRegistryLike } from './extensions/install-tasks.js'
@@ -111,8 +115,8 @@ import {
 } from './miniapps/desktop-runtime.js'
 import { createArkmeDocsSsoCompleteHandler } from './docs-sso-routes.js'
 import { ensureDshProcessPathHydrated } from './login-shell-path.js'
-import { registerArkmeTools } from './tools/index.js'
-import type { ArkmeToolProfile } from './tools/index.js'
+import { ArkmeToolSurface, registerArkmeTools } from './tools/index.js'
+import type { ArkmeToolProfile, ArkmeToolSurfaceMode } from './tools/index.js'
 import type { ArkmeEnvironment } from './types.js'
 import { createDshGatewayApi, type DshGatewayLike } from './dsh-remote/gateway-api.js'
 import { DshApiProxyAdapter, type DshPublicApiProxyLike } from './dsh-remote/api-proxy-adapter.js'
@@ -145,6 +149,7 @@ export interface Config {
   intelligentBaseUrl: string
   memoryCoreBaseUrl?: string
   audioBaseUrl: string
+  deviceBaseUrl?: string
   openApiBaseUrl: string
   openApiMcpEnabled: boolean
   extensionPublishBaseUrl: string
@@ -158,6 +163,7 @@ export interface Config {
   requestTimeoutMs: number
   maxTextLength: number
   toolProfile: ArkmeToolProfile
+  toolSurfaceMode: ArkmeToolSurfaceMode
   relatedRecordingsEnabled: boolean
   geetestCaptchaId: string
   /** Public browser AK; enable JavaScript API and restrict allowed web origins in Baidu. */
@@ -211,6 +217,7 @@ export const Config: Schema<Config> = Schema.object({
   intelligentBaseUrl: Schema.string().default('https://jotmo-intelligent.senguo.me'),
   memoryCoreBaseUrl: Schema.string().default(''),
   audioBaseUrl: Schema.string().default('https://jotmo-audio.senguo.me'),
+  deviceBaseUrl: Schema.string().default(''),
   openApiBaseUrl: Schema.string().default(''),
   openApiMcpEnabled: Schema.boolean().default(true),
   docsBaseUrl: Schema.string().default(''),
@@ -224,6 +231,7 @@ export const Config: Schema<Config> = Schema.object({
   requestTimeoutMs: Schema.number().min(1000).max(120000).default(30000),
   maxTextLength: Schema.number().min(1).max(100000).default(20000),
   toolProfile: Schema.union(['business', 'atomic', 'hybrid', 'disabled']).default('business'),
+  toolSurfaceMode: Schema.union(['compact', 'legacy']).default('compact'),
   relatedRecordingsEnabled: Schema.boolean().default(true),
   baiduMapBrowserAk: Schema.string().default(''),
   geetestCaptchaId: Schema.string().default('ec81315ab8b0f18a7bfa13602d01e307'),
@@ -375,6 +383,12 @@ export function apply(ctx: Context, config: Config): void {
     }),
   )
   service.attachExportDirectoryPicker(signal => pickDshHostDirectory(ctx, signal))
+  const toolSurface = new ArkmeToolSurface({
+    ctx,
+    mode: config.toolSurfaceMode ?? 'compact',
+    profile: config.toolProfile,
+    openApiMcpEnabled: config.openApiMcpEnabled,
+  })
   const openApiMcpCredentialNamespace = `${config.keychainServicePrefix}.${config.environment}.openapi-mcp`
   const openApiMcpController = new ManagedOpenApiMcpController({
     mountMcp: config.openApiMcpEnabled,
@@ -387,33 +401,18 @@ export function apply(ctx: Context, config: Config): void {
     reconcileLock: new FileOpenApiMcpReconcileLock(managedOpenApiMcpReconcileLockPath(openApiMcpCredentialNamespace)),
     logger: ctx.logger,
   })
+  toolSurface.attachOpenApiMcpController(openApiMcpController)
   const teamService = new TeamService(
     new HttpOpenApiCapabilityGateway(config.openApiBaseUrl, openApiMcpController, fetch),
     service,
     service.ownerReads,
   )
-  const teamCodex = new TeamCodexService({
-    directory: join(stateDirectory, 'team-codex'),
-    currentUserId: async () => {
-      await service.accountScope.start()
-      return (await service.accountScope.scopedSession())?.userId
-    },
-    profile: () => service.cachedProfile(),
-    teams: teamService,
-    cloud: {
-      post: <T>(owner: number, path: string, body: Record<string, unknown>, signal: AbortSignal) => service.teamCodexPost<T>(owner, path, body, signal),
-      bytes:(owner,path,body,headers,signal)=>service.teamCodexBytes(owner,path,body,headers,signal),
-      selectedTeam: async (teamRef: string, signal: AbortSignal) => (await teamService.listMembers(teamRef, { limit: 1, signal })).team,
-      memberAvatars: (userIds, signal) => service.publicAvatarPresentationsByUserIds(userIds, signal),
-    },
-  })
-  service.setCodexWorkRecords(teamCodex)
-  if (process.env.ARKME_DSH_ENGINE_ONLY !== '1') {
-    ctx.effect(() => {
-      const stop = teamCodex.start()
-      const unsubscribe = service.accountScope.subscribe(() => { teamCodex.fence() })
-      return () => { unsubscribe(); stop() }
-    }, 'dsh-arkme: local Codex team activity')
+  if (process.env.ARKME_DSH_ENGINE_ONLY !== '1' && shouldRunLegacyTeamCodexCleanupOnStartup(process.env)) {
+    try {
+      runLegacyTeamCodexCleanup({ stateDirectory })
+    } catch {
+      // Best-effort startup cleanup must never block plugin initialization.
+    }
   }
   ctx.provide('arkmeDirectory', { list: (section, options) => readDirectoryPage(service, teamService, section, options) })
   sessionStore.attach(openApiMcpController)
@@ -591,7 +590,7 @@ export function apply(ctx: Context, config: Config): void {
   registerArkmeTools(ctx, service, config.toolProfile, {
     currentAccount: async () => (await sessionStore.read())?.userId,
     withGroupMemberInvalidation: (groups, execute) => service.withGroupMemberInvalidation(groups, execute),
-  })
+  }, toolSurface)
   registerModelHubTools(ctx, service, config.toolProfile)
   registerModelHubCapabilitiesContext(ctx as never, {
     currentUserId: currentAccountUserId,
@@ -639,6 +638,7 @@ export function apply(ctx: Context, config: Config): void {
   )
   if (config.openApiMcpEnabled) registerOpenApiMcpLifecycleTools(ctx, openApiMcpController)
   registerExternalAiGrantTool(ctx, service)
+  toolSurface.mount()
   ctx.inject(['dynamicCordisRunner', 'agents'], dynamicCtx => {
     const runner = (dynamicCtx as Context & { dynamicCordisRunner: DynamicCordisRunnerLike }).dynamicCordisRunner
     const agents = (dynamicCtx as Context & { agents: ArkmeAgentRegistryLike }).agents
@@ -686,7 +686,13 @@ export function apply(ctx: Context, config: Config): void {
       agents,
     )
     extensionInstallTasks = tasks
-    registerArkmeExtensionTools(dynamicCtx, manager, inventory, service, config.toolProfile)
+    registerArkmeExtensionTools(
+      dynamicCtx,
+      manager,
+      inventory,
+      service,
+      config.toolProfile,
+    )
     dynamicCtx.on('tools/result', (exec, result) => {
       if (exec.name !== 'cordis_define' || result.isError || exec.agent === undefined
         || result.value === null || typeof result.value !== 'object' || Array.isArray(result.value)) return
@@ -968,9 +974,11 @@ export function apply(ctx: Context, config: Config): void {
     ), new DshNativeTransport(apiCtx.get('typertGateway') as DshGatewayLike, connection, peer))
   })
   const localRecorder = new LocalRecorderOwner(join(stateDirectory, 'local-recorders'), service, undefined, undefined, `${config.environment}:${config.audioBaseUrl}`)
-  ctx.effect(() => service.accountScope.subscribe(() => localRecorder.cancelActive()), 'dsh-arkme: recorder account lifetime')
+  const localCase = new LocalCaseOwner(join(stateDirectory, 'local-cases'), service, undefined, undefined, `${config.environment}:${config.deviceBaseUrl ?? ''}`)
+  ctx.effect(() => service.accountScope.subscribe(() => { localRecorder.cancelActive(); localCase.cancelActive() }), 'dsh-arkme: recorder account lifetime')
   const handler = createArkmeHostApi(service, {
     localRecorder,
+    localCase,
     expectedPort: webPort,
     allowNonLoopback: config.allowNonLoopback,
     updateManager,
@@ -996,7 +1004,6 @@ export function apply(ctx: Context, config: Config): void {
     desktopQuarantine,
     openApiMcpController,
     teamService,
-    teamCodex,
     openDocsExternalUrl: launchSystemBrowserUrl,
   })
   const gameAssetHandler = createGameAssetHandler(`${config.routePath}/game`)
@@ -1154,6 +1161,7 @@ export function apply(ctx: Context, config: Config): void {
     await miniAppDesktopRuntime.close().catch(() => undefined)
     await service.activityLedger.persistPending()
     await localRecorder.dispose()
+    await localCase.close()
     service.dispose()
     ownedPooledFetch?.dispose()
     localDatabase.close()
@@ -1310,6 +1318,9 @@ export function resolveArkmeConfig(ctx: Context, config: Config): Config {
     dataBaseUrl: config.dataBaseUrl.trim() === ''
       ? config.environment === 'prod' ? 'https://data.jotmo.cc' : 'https://jotmo-data.senguo.me'
       : config.dataBaseUrl,
+    deviceBaseUrl: ((config.deviceBaseUrl ?? '').trim() === ''
+      ? config.environment === 'prod' ? 'https://device.jotmo.cc' : 'https://jotmo-device.senguo.me'
+      : config.deviceBaseUrl!.trim()).replace(/\/+$/, ''),
     openApiBaseUrl: (config.openApiBaseUrl.trim() === ''
       ? config.environment === 'prod' ? 'https://openapi.jotmo.cc' : 'https://jotmo-openapi.senguo.me'
       : config.openApiBaseUrl).replace(/\/+$/, ''),
@@ -1347,6 +1358,7 @@ function validateConfig(ctx: Context, config: Config): void {
       config.intelligentBaseUrl,
       ...(config.memoryCoreBaseUrl ? [config.memoryCoreBaseUrl] : []),
       config.audioBaseUrl,
+      ...(config.deviceBaseUrl ? [config.deviceBaseUrl] : []),
       config.openApiBaseUrl,
       ...(config.docsBaseUrl ? [config.docsBaseUrl] : []),
       ...(config.docsApiBaseUrl ? [config.docsApiBaseUrl] : []),
@@ -1389,6 +1401,7 @@ function validateConfig(ctx: Context, config: Config): void {
     ['intelligentBaseUrl', config.intelligentBaseUrl],
     ...(config.memoryCoreBaseUrl ? [['memoryCoreBaseUrl', config.memoryCoreBaseUrl] as const] : []),
     ['audioBaseUrl', config.audioBaseUrl],
+    ...(config.deviceBaseUrl ? [['deviceBaseUrl', config.deviceBaseUrl] as const] : []),
     ['openApiBaseUrl', config.openApiBaseUrl],
     ...(config.docsBaseUrl ? [['docsBaseUrl', config.docsBaseUrl] as const] : []),
     ...(config.docsApiBaseUrl ? [['docsApiBaseUrl', config.docsApiBaseUrl] as const] : []),
@@ -1399,7 +1412,7 @@ function validateConfig(ctx: Context, config: Config): void {
   ] as const) {
     const url = new URL(raw)
     if (url.protocol !== 'https:' || url.username !== '' || url.password !== '' || url.pathname !== '/'
-      || label === 'openApiBaseUrl' && (url.search !== '' || url.hash !== '')) {
+      || (label === 'openApiBaseUrl' || label === 'deviceBaseUrl') && (url.search !== '' || url.hash !== '')) {
       throw new Error(`dsh-arkme: ${label} must be an HTTPS origin without credentials or path`)
     }
   }

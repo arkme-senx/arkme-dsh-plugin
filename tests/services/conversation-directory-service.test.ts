@@ -1928,4 +1928,97 @@ describe('directory sync resilience under high latency and partial failures', ()
     expect(test.source.listSources).toHaveBeenCalledTimes(7)
     expect(vi.getTimerCount()).toBe(0)
   })
+
+  it('isolates delegated partial read-ack counts from Host personal directory rows for both live and pending ACKs while zeroing full-frontier reads (R1-003)', async () => {
+    const dualGroup1 = row(1, {
+      kind: 'group_chat',
+      sourceKey: 'arkme-chat-v1.dual-1',
+      readSequence: 2,
+      latestSequence: 10,
+      unreadCount: 5,
+      badgeUnreadCount: 5,
+      hasUnreadMention: true,
+      unreadMentionKind: 'direct',
+    })
+    const dualGroup2 = row(2, {
+      kind: 'group_chat',
+      sourceKey: 'arkme-chat-v1.dual-2',
+      readSequence: 2,
+      latestSequence: 10,
+      unreadCount: 4,
+      badgeUnreadCount: 4,
+      hasUnreadMention: true,
+      unreadMentionKind: 'all',
+    })
+    const test = setup(async () => page([dualGroup1]))
+    await test.owner.read()
+    await test.owner.settled()
+
+    // 1) Live partial delegated ACK on already-loaded dualGroup1: advances readSequence to 6, MUST preserve personal unreadCount=5 & mention=true!
+    await test.owner.accept({
+      type: 'read-ack',
+      revision: 30,
+      sourceRef: 'delegated-ref-1',
+      sourceKey: 'arkme-chat-v1.dual-1',
+      delegated: true,
+      effectiveReadSequence: 6,
+      unreadCount: 1,
+      latestSequence: 10,
+      mention: { hasUnreadMention: false },
+    })
+    const afterPartial = (await test.owner.read()).items.find(i => i.sourceKey === 'arkme-chat-v1.dual-1')
+    expect(afterPartial).toMatchObject({
+      readSequence: 6,
+      unreadCount: 5,
+      badgeUnreadCount: 5,
+      hasUnreadMention: true,
+      unreadMentionKind: 'direct',
+    })
+
+    // 2) Delayed partial delegated ACK queued BEFORE dualGroup2 arrives via sessions-delta: MUST preserve personal unreadCount=4 & mention=true!
+    await test.owner.accept({
+      type: 'read-ack',
+      revision: 31,
+      sourceRef: 'delegated-ref-2',
+      sourceKey: 'arkme-chat-v1.dual-2',
+      delegated: true,
+      effectiveReadSequence: 6,
+      unreadCount: 1,
+      latestSequence: 10,
+      mention: { hasUnreadMention: false },
+    })
+    await test.owner.accept({
+      type: 'sessions-delta',
+      revision: 32,
+      updates: [{ source: dualGroup2, timelineItems: [] }],
+    })
+    const afterDelayed = (await test.owner.read()).items.find(i => i.sourceKey === 'arkme-chat-v1.dual-2')
+    expect(afterDelayed).toMatchObject({
+      readSequence: 6,
+      unreadCount: 4,
+      badgeUnreadCount: 4,
+      hasUnreadMention: true,
+      unreadMentionKind: 'all',
+    })
+
+    // 3) Full-frontier delegated ACK (effectiveReadSequence=10 >= latestSequence=10) cleanly zeroes personal unread & mention!
+    await test.owner.accept({
+      type: 'read-ack',
+      revision: 33,
+      sourceRef: 'delegated-ref-1',
+      sourceKey: 'arkme-chat-v1.dual-1',
+      delegated: true,
+      effectiveReadSequence: 10,
+      unreadCount: 0,
+      latestSequence: 10,
+      mention: { hasUnreadMention: false },
+    })
+    const afterFull = (await test.owner.read()).items.find(i => i.sourceKey === 'arkme-chat-v1.dual-1')
+    expect(afterFull).toMatchObject({
+      readSequence: 10,
+      unreadCount: 0,
+      badgeUnreadCount: 0,
+      hasUnreadMention: false,
+    })
+  })
 })

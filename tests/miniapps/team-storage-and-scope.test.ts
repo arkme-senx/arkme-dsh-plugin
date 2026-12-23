@@ -664,7 +664,6 @@ describe('Host API teamRef boundary (ZERO raw team_id exposure to renderer)', ()
       undefined,
       undefined,
       undefined,
-      undefined,
       miniAppRuntime,
     )
 
@@ -778,7 +777,7 @@ describe('Host API teamRef boundary (ZERO raw team_id exposure to renderer)', ()
       fakeService,
       operation,
       params,
-      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
       miniAppRuntime,
     )
 
@@ -889,7 +888,7 @@ describe('Host API teamRef boundary (ZERO raw team_id exposure to renderer)', ()
           { scope: 'team_agent:read', range: 'selected_teams', allowedTeamRefs: groupB },
         ],
       },
-      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
       miniAppRuntime,
     ) as DesktopMiniAppSessionSummary
 

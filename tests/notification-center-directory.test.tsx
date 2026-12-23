@@ -235,12 +235,11 @@ describe('notification directory stability', () => {
       if (operation === 'user.profile' || operation === 'user.profile.refresh') {
         return { profile: { userId: 7001, contact: { phoneMasked } } }
       }
-      if (operation === 'team.codex.entry-availability') return { userId: 7001, visible: true, checked: true }
       return original(operation, ...args)
     })
     await act(async () => { renderer = create(<Workspace showHarnessEntry />) })
     expect(conversationOrder()).toEqual(['置顶对话', '较新对话', '通知', '较早对话'])
-    expect(renderer!.root.findAllByProps({ role: 'treeitem', 'aria-label': 'Codex' })).toHaveLength(1)
+    expect(renderer!.root.findAllByProps({ role: 'treeitem', 'aria-label': 'Codex' })).toHaveLength(0)
     const before = notificationRows()[0]!
     await act(async () => { before.props.onClick() })
     expect(renderer!.root.findAllByProps({ role: 'listitem' })).toHaveLength(1)
@@ -250,7 +249,7 @@ describe('notification directory stability', () => {
     expect(conversationOrder()).toEqual(['置顶对话', '较新对话', '通知', '较早对话'])
     expect(notificationRows()[0]).toBe(before)
     expect(notificationRows()[0]!.props['aria-selected']).toBe(true)
-    expect(renderer!.root.findAllByProps({ role: 'treeitem', 'aria-label': 'Codex' })).toHaveLength(1)
+    expect(renderer!.root.findAllByProps({ role: 'treeitem', 'aria-label': 'Codex' })).toHaveLength(0)
     expect(renderer!.root.findAllByProps({ role: 'listitem' })).toHaveLength(1)
   })
 

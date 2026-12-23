@@ -1249,7 +1249,7 @@ describe('Wave A: Desktop Runtime mp.activity.*, activity:write Default-ON vs Co
         visitId: 'V1',
         envelope: { v: 1, type: 'request', id: 'b1', source: 'web', target: 'host', method: 'mp.activity.begin', params: { kind: 'game.round', summary: 'V1 对局' } },
       },
-      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
       runtime,
     ) as { reply?: { result?: { data?: { activity_id?: string } } } }
     const act1 = b1Res.reply?.result?.data?.activity_id!
@@ -1265,7 +1265,7 @@ describe('Wave A: Desktop Runtime mp.activity.*, activity:write Default-ON vs Co
         visitId: 'V2',
         envelope: { v: 1, type: 'request', id: 'b2', source: 'web', target: 'host', method: 'mp.activity.begin', params: { kind: 'game.round', summary: 'V2 对局' } },
       },
-      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
       runtime,
     ) as { reply?: { result?: { data?: { activity_id?: string } } } }
     const act2 = b2Res.reply?.result?.data?.activity_id!
@@ -1292,7 +1292,7 @@ describe('Wave A: Desktop Runtime mp.activity.*, activity:write Default-ON vs Co
         visitId: 'V2',
         envelope: { v: 1, type: 'request', id: 'e2', source: 'web', target: 'host', method: 'mp.activity.emit', params: { activity_id: act2, kind: 'game.move.resolved', metrics: { step: 1 } } },
       },
-      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
       runtime,
     ) as { reply?: { result?: { data?: unknown } } }
     expect(e2Res.reply?.result?.data).toEqual({ ok: true, queued: true, seq: 1, granted: true })
@@ -1305,7 +1305,7 @@ describe('Wave A: Desktop Runtime mp.activity.*, activity:write Default-ON vs Co
         visitId: 'V2',
         envelope: { v: 1, type: 'request', id: 'end2', source: 'web', target: 'host', method: 'mp.activity.end', params: { activity_id: act2, status: 'completed', metrics: { steps: 1 } } },
       },
-      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
       runtime,
     ) as { reply?: { result?: { data?: unknown } } }
     expect(end2Res.reply?.result?.data).toEqual({

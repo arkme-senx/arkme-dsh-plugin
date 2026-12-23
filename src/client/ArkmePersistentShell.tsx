@@ -35,7 +35,6 @@ import { ContactDirectorySurface } from './redesign/contacts/ContactDirectorySur
 import { DirectoryDetailPane } from './redesign/contacts/DirectoryDetailPane.js'
 import { UnmarkedSpeakerDetail } from './redesign/contacts/UnmarkedSpeakerDetail.js'
 import { arkmeContactsTab } from './redesign/contacts/contacts-tab-store.js'
-import { CodexConversationSurface } from './redesign/contacts/CodexConversationSurface.js'
 import { ArkmeDingTalkArchiveSurface } from './ArkmeDingTalkArchiveSurface.js'
 import { callArkme } from './api.js'
 import { DeepSeekHarnessSurface } from './DeepSeekHarnessSurface.js'
@@ -404,7 +403,7 @@ export function ArkmePersistentSidebar({
     attempt: number
   }>({ userId: authenticatedUserId, recordRevision, attempt: 0 })
   const directoryVisible = !loginMode && ui.calendarOpen !== true
-    && (ui.mode === 'source' || ui.mode === 'bot' || ui.mode === 'arko' || ui.mode === 'notifications' || ui.mode === 'team' || harnessMode || ui.mode === 'codex' || ui.mode === 'dingtalk-archive' || ui.mode === 'wechat-import' || ui.mode === 'arko-home')
+    && (ui.mode === 'source' || ui.mode === 'bot' || ui.mode === 'arko' || ui.mode === 'notifications' || ui.mode === 'team' || harnessMode || ui.mode === 'dingtalk-archive' || ui.mode === 'wechat-import' || ui.mode === 'arko-home')
   const [preferredSidebarWidth, setPreferredSidebarWidth] = useState<number | undefined>(() => readPersistentSidebarWidth())
   const sidebarRef = useRef<HTMLElement>(null)
   const frameWidth = usePersistentFrameWidth(sidebarRef)
@@ -878,11 +877,10 @@ export function ArkmePersistentWorkspace({
       void desktopEngine.start()
     }
   }, [needsLocalDshEngine, desktopEngine.upright, desktopEngine.status, desktopEngine.runtimeMode, desktopEngine])
-  const codexVisible = ui.mode === 'codex' && ui.calendarOpen !== true && !webLockedHarness
   const dingtalkArchiveVisible = ui.mode === 'dingtalk-archive' && ui.calendarOpen !== true && !webLockedHarness
   const teamVisible = ui.mode === 'team' && contactsAccountKey !== undefined && ui.teamIntent !== undefined
   const teamHubVisible = ui.mode === 'team-hub' && contactsAccountKey !== undefined && !webLockedHarness
-  const conversationHidden = harnessVisible || contactsMode || teamVisible || teamHubVisible || (ui.mode === 'codex' || ui.mode === 'dingtalk-archive') && ui.calendarOpen !== true
+  const conversationHidden = harnessVisible || contactsMode || teamVisible || teamHubVisible || ui.mode === 'dingtalk-archive' && ui.calendarOpen !== true
   const conversationActive = !conversationHidden && ui.calendarOpen !== true
   const contactsContextRef = useRef({ accountKey: contactsAccountKey, contactsMode })
   contactsContextRef.current = { accountKey: contactsAccountKey, contactsMode }
@@ -1004,9 +1002,6 @@ export function ArkmePersistentWorkspace({
         /> : null}
       </div>
     </div>
-    {contactsAccountKey && authenticatedUserId !== undefined && <div hidden={!codexVisible} style={{...styles.contactsLayer, display:codexVisible ? 'flex' : 'none'}}>
-      <CodexConversationSurface key={contactsAccountKey} accountKey={contactsAccountKey} userId={authenticatedUserId} active={codexVisible}/>
-    </div>}
     {contactsAccountKey && authenticatedUserId !== undefined && dingtalkArchiveVisible && <div style={{ ...styles.contactsLayer, display: 'flex' }}>
       <ArkmeDingTalkArchiveSurface
         key={contactsAccountKey}

@@ -158,3 +158,24 @@ it('admits foreground localFast cacheOnly timeline reads immediately and caps te
   })
   await Promise.all([...teamAvatars, ...remoteReads])
 })
+
+it('admits source.message-extension.extend immediately through the reserved write lane when read and image slots are saturated', async () => {
+  browser()
+  const releases: Array<() => void> = [], entered: string[] = []
+  const work = (label: string) => async () => { entered.push(label); await new Promise<void>(r => releases.push(r)); return label }
+
+  const images = Array.from({ length: 3 }, (_, i) => run('image.read', undefined, work(`img-${i}`)))
+  const reads = Array.from({ length: 3 }, (_, i) => run('world.record.previews', undefined, work(`preview-${i}`)))
+  await vi.waitFor(() => expect(entered).toEqual(['img-0', 'img-1', 'preview-0', 'preview-1']))
+
+  const extendOp = run('source.message-extension.extend', undefined, async () => { entered.push('extend'); return 'extended' })
+  await expect(extendOp).resolves.toBe('extended')
+  expect(entered).toEqual(['img-0', 'img-1', 'preview-0', 'preview-1', 'extend'])
+
+  while (releases.length > 0) releases.shift()!()
+  await vi.waitFor(() => {
+    while (releases.length > 0) releases.shift()!()
+    expect(entered).toHaveLength(7)
+  })
+  await Promise.all([...images, ...reads])
+})

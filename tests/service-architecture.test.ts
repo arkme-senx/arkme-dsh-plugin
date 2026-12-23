@@ -69,7 +69,7 @@ const expectedPublicMethods = [
   'prepareDocsOpen', 'completeDocsSsoHandoff', 'previewDocsLink', 'docsNotificationSummary', 'listDocsNotifications', 'markDocsNotificationsRead',
   'extractCreationContext', 'persistMusicWorkFromJob',
   'listPublicMusicWorks', 'listMyMusicWorks', 'getMusicWorkDetail', 'publishMusicWork', 'unpublishMusicWork',
-  'teamCodexPost', 'teamCodexBytes', 'codexWorkRecords', 'copyCodexChatLink', 'readCodexImage', 'setCodexWorkRecords', 'changeCodexLocalMark', 'codexLocalMarkCapabilities', 'codexLocalMarks', 'forwardCodexChat', 'excerptOriginal', 'sendQuotedSelfNote',
+  'excerptOriginal', 'sendQuotedSelfNote',
   'interwovenReadReceipts', 'sourceMessageExtensionParent',
   'reactions',
   'updateProfile', 'invitationRewards', 'listCommonGroups', 'syncCommonGroups',
@@ -178,6 +178,7 @@ const expectedPublicMethods = [
   'bindSelfRole', 'unbindSelfRole', 'rebindSelfRole',
   'retryPending', 'extensionPost', 'extensionRuntimeInvoke', 'memoryContext', 'recordingSnapshot',
   'resolveMiniAppDeepLinkTeamHint',
+  'deviceEnvironment', 'requestDeviceUsbFirmwarePlan', 'downloadDeviceFirmwareBinary',
 ].sort()
 
 const expectedServiceFiles = [
@@ -210,7 +211,7 @@ const expectedServiceFiles = [
   'explore-projection.ts', 'explore-service.ts',
   'chat-message-sync-service.ts', 'local-timeline-window.ts',
   'profile-image.ts', 'sharp-loader.ts',
-  'team-codex-transport.ts', 'team-message-forward-service.ts', 'selected-text-self-note.ts', 'excerpt-original.ts',
+  'team-message-forward-service.ts', 'selected-text-self-note.ts', 'excerpt-original.ts',
   'team-message-notification-service.ts',
   'reaction-service.ts',
   'reaction-notification-context.ts',

@@ -36,7 +36,6 @@ import { ArkmePluginError, ArkmeUpstreamResponseError, objectValue, stringValue,
 import { quoteSourceContent, quoteCanonicalText, quoteMatchesCanonical, readMessageQuote } from '../message-quote.js'
 import { readTeamUnderlineSnapshot, underlineId, type MessageUnderlineChange } from '../message-annotations.js'
 import { arkmePeerMemberType } from '../peer-membership.js'
-import { readTeamMemberCodexSync } from '../team-member-codex-sync.js'
 import type { ChatService } from './chat-service.js'
 import { arkmeChatActivityPreview, arkmeActivityPreviewWins } from '../chat-activity-preview.js'
 import {
@@ -1128,10 +1127,14 @@ export class TeamAppService {
     const omitSenderPrefix = activityWon || isArkmeMutedPreviewText(preview)
     const hasUnreadMention = num(unread.unread_count) > 0 && chatUnreadMentionState(unread) === true
     const latestPreviewState = normalizeLatestPreviewState(presentation.latest_preview_state ?? presentation.latestPreviewState)
+    const readSequence = typeof unread.read_seq === 'number' && Number.isSafeInteger(unread.read_seq) && unread.read_seq >= 0
+      ? unread.read_seq
+      : undefined
     return {
       ...source,
       unreadCount: num(unread.unread_count),
       badgeUnreadCount: num(unread.unread_count),
+      ...(readSequence === undefined ? {} : { readSequence }),
       hasUnreadMention,
       unreadMentionKind: hasUnreadMention ? chatUnreadMentionKind(unread) : undefined,
       latestPreview: preview ? (!omitSenderPrefix && sender ? `${sender}：${preview}` : preview) : '',
@@ -1731,7 +1734,6 @@ export class TeamAppService {
             ...(v.jotmo_id ? { jotmoId: str(v.jotmo_id), ...presentations.get(str(v.jotmo_id)) } : {}),
             identityState: v.identity_state === 'ready' ? 'ready' as const : v.identity_state === 'unavailable' ? 'unavailable' as const : 'incomplete' as const,
             role: role(v.role), joinedAtMillis: num(v.joined_at), canRemove: v.can_remove === true, canSetRole: v.can_set_role === true,
-            codexSync: readTeamMemberCodexSync(v.codex_sync),
           }))),
         } satisfies TeamMembers
       }

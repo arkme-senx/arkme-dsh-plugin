@@ -1,4 +1,4 @@
-// PARITY_SPEC: docs/feature-parity/desktop-dsh-login-path-and-miniapp-ux.md, docs/feature-parity/runtime-inplace-refresh.md, docs/feature-parity/desktop-restart-instant-restore.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+// PARITY_SPEC: docs/feature-parity/desktop-dsh-login-path-and-miniapp-ux.md, docs/feature-parity/desktop-proxy-im-latency.md, docs/feature-parity/runtime-inplace-refresh.md, docs/feature-parity/desktop-restart-instant-restore.md, docs/feature-parity/team-codex-deprecation.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { createHash, randomBytes } from 'node:crypto'
 import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib'
 import { validateSessionEventData, validateSurfaceMetadata } from '@deepseek-ai/dsh-session/surface'
 import { ArkmePluginError, ArkmeService } from './arkme-service.js'
-import { createArkmePooledFetch, tryConfigureIpv4FirstDns } from './services/http-transport.js'
+import { createArkmePooledFetch, isArkmePooledFetch, tryConfigureIpv4FirstDns, type ArkmePooledFetch } from './services/http-transport.js'
 import { setHarnessNodeModulesPath } from './services/sharp-loader.js'
 import { AppMigrationManager, migrationStateRoot } from './app-migration.js'
 import { DshAccountSessions } from './dsh-remote/account-sessions.js'
@@ -33,6 +33,7 @@ import { createStandaloneLocalFileOpener } from './standalone-local-file-opener.
 import { resolveHostPolicy } from './host-policy.js'
 import { createArkmeSessionStore, type ArkmeSessionCredentials, type ArkmeSessionStore } from './keychain-store.js'
 import { ArkmeLocalDatabase } from './local-database.js'
+import { LocalCaseOwner } from './local-case/owner.js'
 import { LocalRecorderOwner } from './local-recorder/owner.js'
 import { createLocalRecorderMediaHandler } from './local-recorder/routes.js'
 import { createOutgoingCallAssetHandler } from './outgoing-call-assets.js'
@@ -51,7 +52,10 @@ import {
 import { createScreenshotEditorRoutes } from './screenshot-editor-route.js'
 import { TeamService } from './services/team-service.js'
 import { ArkmeStateStore } from './state-store.js'
-import { TeamCodexService } from './team-codex-service.js'
+import {
+  runLegacyTeamCodexCleanup,
+  shouldRunLegacyTeamCodexCleanupOnStartup,
+} from './legacy-team-codex-cleanup.js'
 import { createArkmeVoiceprintEnrollmentHandler } from './voiceprint-routes.js'
 import {
   ArkmeWebCookieSessionStore,
@@ -83,7 +87,7 @@ export interface DshEngineProxyTarget {
   cookieHeader?: string
 }
 
-export type StandaloneCoreBusyReason = 'recording-sync' | 'recording-import' | 'realtime-dictation' | 'active-request'
+export type StandaloneCoreBusyReason = 'recording-sync' | 'recording-import' | 'realtime-dictation' | 'device-firmware-upgrade' | 'active-request'
 
 export interface StandaloneCoreBusyStatus {
   readonly busy: boolean
@@ -123,6 +127,8 @@ export interface StandaloneCoreOptions {
   webRealtimePauseIdleMs?: number
   /** Optional custom fetch implementation (primarily for deterministic testing). */
   fetchImpl?: FetchLike
+  /** Optional pooled transport factory for lifecycle observability in tests (defaults to createArkmePooledFetch). */
+  createPooledFetch?: () => ArkmePooledFetch
   /** Optional custom session store for desktop mode (primarily for cross-platform testing). */
   sessionStore?: ArkmeSessionStore
   /** Optional custom pending-binding session store for desktop mode testing. */
@@ -137,6 +143,12 @@ export interface StandaloneCoreOptions {
   openExternalUrl?: (url: string) => void | Promise<void>
   /** Optional timeline cache factory (defaults to TimelineCacheWorker; primarily for deterministic tests). */
   createTimelineCache?: (directory: string) => TimelineCachePort
+  /** Optional override for legacy team-codex startup cleanup (disabled by default under VITEST). */
+  legacyTeamCodexCleanup?: {
+    enabled?: boolean
+    codexHome?: string
+    homeDir?: string
+  }
 }
 
 export interface StandaloneCoreHandle {
@@ -144,6 +156,7 @@ export interface StandaloneCoreHandle {
   readonly url: string
   readonly controlToken: string
   readonly webMode: boolean
+  readonly transportMode: 'pooled' | 'injected' | 'global'
   setDshEngineTarget(target: DshEngineProxyTarget | undefined): void
   getDshEngineTarget(): DshEngineProxyTarget | undefined
   close(): Promise<void>
@@ -408,6 +421,7 @@ function defaultCoreConfig(environment: 'prod' | 'test', stateDirectory: string,
     relationBaseUrl: isProd ? 'https://relation.jotmo.cc' : 'https://jotmo-relation.senguo.me',
     intelligentBaseUrl: isProd ? 'https://intelligent.jotmo.cc' : 'https://jotmo-intelligent.senguo.me',
     audioBaseUrl: isProd ? 'https://audio.jotmo.cc' : 'https://jotmo-audio.senguo.me',
+    deviceBaseUrl: isProd ? 'https://device.jotmo.cc' : 'https://jotmo-device.senguo.me',
     teamBaseUrl: isProd ? 'https://team.jotmo.cc' : 'https://jotmo-team.senguo.me',
     memoryCoreBaseUrl: isProd ? 'https://memory-core.jotmo.cc' : 'https://jotmo-memory-core.senguo.me',
     openApiBaseUrl: isProd ? 'https://openapi.jotmo.cc' : 'https://jotmo-openapi.senguo.me',
@@ -799,12 +813,17 @@ function createArkmeCoreRuntime(params: {
   cookieSecret?: string | Buffer
   secureCookies: boolean
   screenshotEditor?: Buffer
-  fetchImpl: FetchLike
+  fetchImpl?: FetchLike
   sessionStore?: ArkmeSessionStore
   pendingSessionStore?: ArkmeSessionStore
   openLocalPath?: (path: string, signal: AbortSignal) => Promise<void>
   openExternalUrl?: (url: string) => void | Promise<void>
   createTimelineCache?: (directory: string) => TimelineCachePort
+  legacyTeamCodexCleanup?: {
+    enabled?: boolean
+    codexHome?: string
+    homeDir?: string
+  }
 }): ArkmeCoreRuntime {
   const {
     environment,
@@ -828,7 +847,7 @@ function createArkmeCoreRuntime(params: {
   tryConfigureIpv4FirstDns()
   const fetchMocked = typeof fetch === 'function' && 'mock' in fetch
   const ownedPooledFetch = providedFetchImpl === undefined && !fetchMocked ? createArkmePooledFetch() : undefined
-  const fetchImpl = providedFetchImpl ?? ownedPooledFetch
+  const fetchImpl: FetchLike = providedFetchImpl ?? ownedPooledFetch ?? fetch
 
   const stateStore = new ArkmeStateStore(stateDirectory)
   const localDatabase = new ArkmeLocalDatabase(stateDirectory, stateStore)
@@ -975,26 +994,25 @@ function createArkmeCoreRuntime(params: {
     service,
     service.ownerReads,
   )
-  const teamCodex = webMode
-    ? undefined
-    : new TeamCodexService({
-      directory: join(stateDirectory, 'team-codex'),
-      currentUserId: async () => {
-        await service.accountScope.start()
-        return (await service.accountScope.scopedSession())?.userId
-      },
-      profile: () => service.cachedProfile(),
-      teams: teamService,
-      cloud: {
-        post: <T>(owner: number, path: string, body: Record<string, unknown>, signal: AbortSignal) => service.teamCodexPost<T>(owner, path, body, signal),
-        bytes: (owner, path, body, headers, signal) => service.teamCodexBytes(owner, path, body, headers, signal),
-        selectedTeam: async (teamRef: string, signal: AbortSignal) => (await teamService.listMembers(teamRef, { limit: 1, signal })).team,
-        memberAvatars: (userIds, signal) => service.publicAvatarPresentationsByUserIds(userIds, signal),
-      },
-    })
-  if (teamCodex) service.setCodexWorkRecords(teamCodex)
-  const stopTeamCodex = teamCodex ? teamCodex.start() : () => undefined
-  const stopCodexScope = teamCodex ? service.accountScope.subscribe(() => { teamCodex.fence() }) : () => undefined
+  const legacyCodexCleanupEnabled = shouldRunLegacyTeamCodexCleanupOnStartup(
+    process.env,
+    params.legacyTeamCodexCleanup?.enabled,
+  )
+  if (!webMode && legacyCodexCleanupEnabled) {
+    try {
+      runLegacyTeamCodexCleanup({
+        stateDirectory,
+        ...(params.legacyTeamCodexCleanup?.codexHome !== undefined
+          ? { codexHome: params.legacyTeamCodexCleanup.codexHome }
+          : {}),
+        ...(params.legacyTeamCodexCleanup?.homeDir !== undefined
+          ? { homeDir: params.legacyTeamCodexCleanup.homeDir }
+          : {}),
+      })
+    } catch {
+      // Best-effort startup cleanup must never block desktop standalone startup.
+    }
+  }
 
   const localRecorder = webMode
     ? undefined
@@ -1005,7 +1023,21 @@ function createArkmeCoreRuntime(params: {
       undefined,
       `${environment}:${config.audioBaseUrl}`,
     )
-  const stopRecorderScope = localRecorder ? service.accountScope.subscribe(() => { localRecorder.cancelActive() }) : () => undefined
+  const localCase = webMode
+    ? undefined
+    : new LocalCaseOwner(
+      join(stateDirectory, 'local-cases'),
+      service,
+      undefined,
+      undefined,
+      `${environment}:${config.deviceBaseUrl ?? ''}`,
+    )
+  const stopRecorderScope = (localRecorder || localCase)
+    ? service.accountScope.subscribe(() => {
+      localRecorder?.cancelActive()
+      localCase?.cancelActive()
+    })
+    : () => undefined
   const startupAbort = new AbortController()
   const runtimeStartedAtMillis = Date.now()
   let bootstrapEpoch = 0
@@ -1360,6 +1392,7 @@ function createArkmeCoreRuntime(params: {
     ...(!webMode ? { miniAppDesktopRuntime: getStandaloneMiniAppRuntime } : {}),
     cloudMarketClient: () => cloudMarketClient,
     ...(localRecorder ? { localRecorder } : {}),
+    ...(localCase ? { localCase } : {}),
     expectedPort: boundPort,
     allowNonLoopback,
     ...(allowedOrigins ? { allowedOrigins } : {}),
@@ -1367,7 +1400,6 @@ function createArkmeCoreRuntime(params: {
     accountSessions: () => cloudAccountSessions,
     remoteUnavailableReason: () => webMode ? 'Web 端仅支持连接已在线的远端电脑 DSH' : '本机 DSH 引擎尚未启动或暂不可用',
     teamService,
-    ...(teamCodex ? { teamCodex } : {}),
     ...(!webMode ? { openDocsExternalUrl: params.openExternalUrl ?? launchSystemBrowserUrl } : {}),
   })
   const richMediaOptions = {
@@ -1474,16 +1506,15 @@ function createArkmeCoreRuntime(params: {
     webSessionStore?.clearBackgroundSession()
     stopRecorderScope()
     stopBootstrapScope()
-    stopCodexScope()
     stopRemoteAccountScope()
     stopCloudRemoteDisconnect()
     resetCloudRemote()
-    stopTeamCodex()
     realtimeEvents.close()
     dictationSocket?.close()
     migrationManager.dispose()
     if (ownedStandaloneMiniAppRuntime) await ownedStandaloneMiniAppRuntime.close().catch(() => undefined)
     if (localRecorder) await localRecorder.dispose().catch(() => undefined)
+    if (localCase) await localCase.close().catch(() => undefined)
     await service.activityLedger.persistPending()
     service.dispose()
     ownedPooledFetch?.dispose()
@@ -1526,6 +1557,7 @@ function createArkmeCoreRuntime(params: {
     busyStatus(): StandaloneCoreBusyStatus {
       const reasons: StandaloneCoreBusyReason[] = []
       if (localRecorder?.hasActiveWork()) reasons.push('recording-sync')
+      if (localCase?.hasActiveWork()) reasons.push('device-firmware-upgrade')
       if (activeRecordingUploadRequests > 0 || service.hasActiveRecordingImports()) reasons.push('recording-import')
       if (dictationSocket?.hasActiveSessions()) reasons.push('realtime-dictation')
       return { busy: reasons.length > 0, reasons }
@@ -1550,7 +1582,23 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
   const keychainPrefix = hostPolicy.credentialServicePrefix ?? 'com.senqisi.dsh-arkme'
   const routePath = '/arkme-self/api'
   const controlToken = options.controlToken ?? (process.env.ARKME_CORE_CONTROL_TOKEN?.trim() || `core-${Date.now()}-${Math.random().toString(16).slice(2)}`)
-  const fetchImpl: FetchLike = options.fetchImpl ?? fetch
+  tryConfigureIpv4FirstDns()
+  const fetchMocked = typeof fetch === 'function' && 'mock' in fetch
+  const createPool = options.createPooledFetch ?? createArkmePooledFetch
+  const sharedPooledFetch = options.fetchImpl === undefined && !fetchMocked ? createPool() : undefined
+  const runtimeFetchImpl: FetchLike | undefined = options.fetchImpl ?? sharedPooledFetch
+  const transportMode: 'pooled' | 'injected' | 'global' = options.fetchImpl !== undefined
+    ? 'injected'
+    : sharedPooledFetch !== undefined
+      ? 'pooled'
+      : 'global'
+  console.info('dsh-arkme: standalone_core_transport', {
+    environment,
+    webMode,
+    transport: transportMode,
+    pooled: isArkmePooledFetch(runtimeFetchImpl),
+    envProxyEnabled: process.env.NODE_USE_ENV_PROXY === '1',
+  })
   const cookieSecret = webMode
     ? (options.cookieSecret ?? (process.env.ARKME_WEB_COOKIE_SECRET?.trim() || randomBytes(32)))
     : undefined
@@ -1766,7 +1814,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
       cookieSecret: cookieSecret!,
       secureCookies,
       ...(screenshotEditor ? { screenshotEditor } : {}),
-      fetchImpl,
+      ...(runtimeFetchImpl === undefined ? {} : { fetchImpl: runtimeFetchImpl }),
     })
     const entry: WebSessionEntry = { sid, runtime, lastActiveAt: Date.now(), inFlightRequests: 0 }
     webRuntimes.set(sid, entry)
@@ -2380,52 +2428,64 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
     server!.listen(targetPort, host)
   })
 
-  if (options.port !== undefined) {
-    boundPort = await listenOnPort(options.port)
-  } else if (
-    options.preferredPort !== undefined
-    && Number.isSafeInteger(options.preferredPort)
-    && options.preferredPort > 0
-    && options.preferredPort <= 65_535
-  ) {
-    try {
-      boundPort = await listenOnPort(options.preferredPort)
-    } catch (error) {
-      const code = error !== null && typeof error === 'object' && 'code' in error
-        ? (error as NodeJS.ErrnoException).code
-        : undefined
-      if (code === 'EADDRINUSE' || code === 'EACCES') {
-        boundPort = await listenOnPort(0)
-      } else {
-        throw error
+  try {
+    if (options.port !== undefined) {
+      boundPort = await listenOnPort(options.port)
+    } else if (
+      options.preferredPort !== undefined
+      && Number.isSafeInteger(options.preferredPort)
+      && options.preferredPort > 0
+      && options.preferredPort <= 65_535
+    ) {
+      try {
+        boundPort = await listenOnPort(options.preferredPort)
+      } catch (error) {
+        const code = error !== null && typeof error === 'object' && 'code' in error
+          ? (error as NodeJS.ErrnoException).code
+          : undefined
+        if (code === 'EADDRINUSE' || code === 'EACCES') {
+          boundPort = await listenOnPort(0)
+        } else {
+          throw error
+        }
       }
+    } else {
+      boundPort = await listenOnPort(0)
     }
-  } else {
-    boundPort = await listenOnPort(0)
-  }
 
-  if (!webMode) {
-    desktopRuntime = createArkmeCoreRuntime({
-      ...(options.miniAppDesktopRuntime ? { miniAppDesktopRuntime: options.miniAppDesktopRuntime } : {}),
-      environment,
-      stateDirectory,
-      dshHome,
-      ...(appVersion ? { appVersion } : {}),
-      keychainPrefix,
-      routePath,
-      boundPort,
-      allowNonLoopback,
-      ...(allowedOrigins ? { allowedOrigins } : {}),
-      webMode: false,
-      secureCookies: false,
-      ...(screenshotEditor ? { screenshotEditor } : {}),
-      ...(options.sessionStore ? { sessionStore: options.sessionStore } : {}),
-      ...(options.pendingSessionStore ? { pendingSessionStore: options.pendingSessionStore } : {}),
-      ...(options.openLocalPath ? { openLocalPath: options.openLocalPath } : {}),
-      ...(options.openExternalUrl ? { openExternalUrl: options.openExternalUrl } : {}),
-      ...(options.createTimelineCache ? { createTimelineCache: options.createTimelineCache } : {}),
-      fetchImpl,
-    })
+    if (!webMode) {
+      desktopRuntime = createArkmeCoreRuntime({
+        ...(options.miniAppDesktopRuntime ? { miniAppDesktopRuntime: options.miniAppDesktopRuntime } : {}),
+        environment,
+        stateDirectory,
+        dshHome,
+        ...(appVersion ? { appVersion } : {}),
+        keychainPrefix,
+        routePath,
+        boundPort,
+        allowNonLoopback,
+        ...(allowedOrigins ? { allowedOrigins } : {}),
+        webMode: false,
+        secureCookies: false,
+        ...(screenshotEditor ? { screenshotEditor } : {}),
+        ...(options.sessionStore ? { sessionStore: options.sessionStore } : {}),
+        ...(options.pendingSessionStore ? { pendingSessionStore: options.pendingSessionStore } : {}),
+        ...(options.openLocalPath ? { openLocalPath: options.openLocalPath } : {}),
+        ...(options.openExternalUrl ? { openExternalUrl: options.openExternalUrl } : {}),
+        ...(options.createTimelineCache ? { createTimelineCache: options.createTimelineCache } : {}),
+        ...(options.legacyTeamCodexCleanup ? { legacyTeamCodexCleanup: options.legacyTeamCodexCleanup } : {}),
+        ...(runtimeFetchImpl === undefined ? {} : { fetchImpl: runtimeFetchImpl }),
+      })
+    }
+  } catch (error) {
+    sharedPooledFetch?.dispose()
+    if (server.listening) {
+      await new Promise<void>(resolve => {
+        server.close(() => { resolve() })
+        server.closeAllConnections?.()
+      })
+    }
+    throw error
   }
 
   const webSweepTimer = webMode
@@ -2520,6 +2580,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
       const entries = [...webRuntimes.values()]
       webRuntimes.clear()
       await Promise.all(entries.map(entry => entry.runtime.close().catch(() => undefined)))
+      sharedPooledFetch?.dispose()
       await new Promise<void>(resolve => {
         server!.close(() => { resolve() })
         server!.closeAllConnections?.()
@@ -2533,6 +2594,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
     url: `http://${host}:${String(boundPort)}/`,
     controlToken,
     webMode,
+    transportMode,
     setDshEngineTarget(target) {
       if (webMode) return
       dshTarget = target

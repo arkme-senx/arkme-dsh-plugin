@@ -8,6 +8,7 @@ const criticalOperations = new Set([
   'archives.records.unarchive',
   'files.send',
   'files.send.tasks',
+  'source.message-extension.extend',
   'source.send-text',
   'source.send-rich',
   'team.app.send',
@@ -30,11 +31,9 @@ const localFastOperations = new Set([
   'recordings.cache.surface-state',
 ])
 const imageOperations = new Set([
-  'codex.image.read',
   'image.read',
   'team.app.image',
   'team.app.image-cache.batch',
-  'team.codex.image',
   'world.image.read',
 ])
 function limit(concurrency: number) {

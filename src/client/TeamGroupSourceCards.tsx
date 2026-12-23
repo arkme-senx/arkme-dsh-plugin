@@ -40,7 +40,7 @@ export function TeamGroupSourceCards({accountKey,conversation,defer=false}:{acco
     // The parent key owns account/conversation state; rotating sealed refs only refresh cards.
     const life=new AbortController();lifecycle.current=life;refreshPending.current=false
     void load()
-    const stop=subscribeTeamWorkspaceChanges(account=>{if(account===accountKey)void load()})
+    const stop=subscribeTeamWorkspaceChanges((account,_canonicalKey,changeKind)=>{if(account===accountKey&&changeKind!=='read')void load()})
     const focus=()=>{void load()},timer=setInterval(()=>{if(document.visibilityState==='visible')void load()},60_000)
     window.addEventListener('focus',focus)
     return()=>{life.abort();request.current?.abort();request.current=undefined;refreshPending.current=false;stop();clearInterval(timer);window.removeEventListener('focus',focus)}
