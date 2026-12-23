@@ -392,7 +392,7 @@ export function apply(ctx: Context, config: Config): void {
     service,
     service.ownerReads,
   )
-  if (process.env.ARKME_DSH_ENGINE_ONLY !== '1' && (!process.env.VITEST || process.env.CODEX_HOME)) {
+  if (process.env.ARKME_DSH_ENGINE_ONLY !== '1' && !process.env.VITEST) {
     try {
       runLegacyTeamCodexCleanup({ stateDirectory })
     } catch {

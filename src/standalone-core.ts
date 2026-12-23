@@ -137,6 +137,12 @@ export interface StandaloneCoreOptions {
   openExternalUrl?: (url: string) => void | Promise<void>
   /** Optional timeline cache factory (defaults to TimelineCacheWorker; primarily for deterministic tests). */
   createTimelineCache?: (directory: string) => TimelineCachePort
+  /** Optional override for legacy team-codex startup cleanup (disabled by default under VITEST). */
+  legacyTeamCodexCleanup?: {
+    enabled?: boolean
+    codexHome?: string
+    homeDir?: string
+  }
 }
 
 export interface StandaloneCoreHandle {
@@ -803,6 +809,11 @@ function createArkmeCoreRuntime(params: {
   openLocalPath?: (path: string, signal: AbortSignal) => Promise<void>
   openExternalUrl?: (url: string) => void | Promise<void>
   createTimelineCache?: (directory: string) => TimelineCachePort
+  legacyTeamCodexCleanup?: {
+    enabled?: boolean
+    codexHome?: string
+    homeDir?: string
+  }
 }): ArkmeCoreRuntime {
   const {
     environment,
@@ -973,9 +984,18 @@ function createArkmeCoreRuntime(params: {
     service,
     service.ownerReads,
   )
-  if (!webMode && (!process.env.VITEST || process.env.CODEX_HOME)) {
+  const legacyCodexCleanupEnabled = params.legacyTeamCodexCleanup?.enabled ?? !process.env.VITEST
+  if (!webMode && legacyCodexCleanupEnabled) {
     try {
-      runLegacyTeamCodexCleanup({ stateDirectory })
+      runLegacyTeamCodexCleanup({
+        stateDirectory,
+        ...(params.legacyTeamCodexCleanup?.codexHome !== undefined
+          ? { codexHome: params.legacyTeamCodexCleanup.codexHome }
+          : {}),
+        ...(params.legacyTeamCodexCleanup?.homeDir !== undefined
+          ? { homeDir: params.legacyTeamCodexCleanup.homeDir }
+          : {}),
+      })
     } catch {
       // Best-effort startup cleanup must never block desktop standalone startup.
     }
@@ -2406,6 +2426,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
       ...(options.openLocalPath ? { openLocalPath: options.openLocalPath } : {}),
       ...(options.openExternalUrl ? { openExternalUrl: options.openExternalUrl } : {}),
       ...(options.createTimelineCache ? { createTimelineCache: options.createTimelineCache } : {}),
+      ...(options.legacyTeamCodexCleanup ? { legacyTeamCodexCleanup: options.legacyTeamCodexCleanup } : {}),
       fetchImpl,
     })
   }

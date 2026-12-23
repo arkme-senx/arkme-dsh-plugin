@@ -1,6 +1,6 @@
-# 桌面端旧版「Codex 同步（`team-codex`）」下线与迁移契约 v1
+# 桌面端旧版「Codex 同步（`team-codex`）」下线与迁移契约 v2
 
-> 最新编辑时间：2026-12-23 13:02 (UTC+08:00)
+> 最新编辑时间：2026-12-23 14:12 (UTC+08:00)
 
 ## 1. 产品拍板与明确禁止/已下线项（DO NOTs）
 - **全面下线旧版桌面端 `team-codex` 同步与 UI**：团队 AI 协作监控统一收敛到 **「AI 作战看板（`team-agent` + 独立采集器 `arkme-agent-sync` + 官方小程序 `team-ai-miniapp` / Web `/team/ai-activity`）」**，严禁在桌面端恢复以下已下线能力：
@@ -16,10 +16,11 @@
 
 ## 2. 本机残留迁移与历史数据兼容口径
 - **版本化幂等清理迁移（`src/legacy-team-codex-cleanup.ts`）**：
-  - 在 `standalone-core.ts`（非 web 模式）与 `index.ts` 启动时执行一次轻量幂等检查，全新安装且无旧痕迹时**零磁盘写入**；
-  - **严格顺序与防误伤**：先读取 `~/.codex/hooks.json` 原字节，仅摘除严格匹配旧 `team-codex/.../bridge.py` + `record|capture` 的条目（显式排除 `arkme-agent-sync` / `collector.py` 及其他自定义 Hook），写入 `0600` 备份后通过原字节 CAS 校验防并发覆写再原子替换；
-  - **失败安全**：遇损坏 JSON 或符号链接时**原样保留不覆写**，标记 `retry` 且**绝不删除** `bridge.py` 防止留下坏引用；
-  - **暂留历史 SQLite**：仅在 `hooks.json` 确认干净后删除受管脚本/锁/spool（`bridge.py`、`active.json`、`capture-lease.json`、UUID 实例目录下的 `control.json`/`claim.json`/`inbox/`），`journal.sqlite`（含 `-wal`/`-shm`）停止访问并原地保留。
+  - 在 `standalone-core.ts`（非 web 模式）与 `index.ts` 启动时执行一次轻量幂等检查，Vitest 默认完全禁用（严禁因继承开发者 `CODEX_HOME` 误改本机配置），全新安装且无旧痕迹时**零磁盘写入**；
+  - **严格白名单与防误伤**：按旧安装器真实语法做白名单校验——Python 解释器 + 受管 `bridge.py` 路径 + 精确 3 参数 `record` 或 6 参数 `capture <uuid> --home-key <64-hex>`，拒绝任何复合 Shell 命令（`&&`/`;`/`|` 等）、非 Python 解释器或任意子目录路径，显式保护 `arkme-agent-sync/collector.py` 及用户自定义 Hook；
+  - **失败安全与防竞态**：独立三态校验 `codexDir` 与 `hooks.json`（权限错误/软链/悬空软链/损坏 JSON/>4 MiB 均原样保留并标记 `retry`）；先写 `0600` 备份与临时替换文件，再紧邻 `renameSync` 前做原字节与类型 CAS 复核，发现并发修改立即清理临时文件与未使用备份并 `retry`；
+  - **多 `CODEX_HOME` 与残留引用保护**：删除受管脚本前核对所有 UUID 实例 `claim.json.homeKey` 与当前 `CODEX_HOME`（含 `~` 展开）的匹配关系，并检查保留 Hook 是否仍引用受管 `bridge.py`；存在未覆盖绑定或保留引用时保留共享 `bridge.py` 及未覆盖实例元数据并返回 `retry`；
+  - **暂留历史 SQLite**：仅在 `hooks.json` 与绑定核验干净后删除受管脚本/锁/spool（`bridge.py`、`active.json`、`capture-lease.json`、已覆盖 UUID 实例目录下的 `control.json`/`claim.json`/`inbox/`），`journal.sqlite`（含 `-wal`/`-shm`）停止访问并原地保留。
 - **历史摘录与转发只读兜底**：
   - 保留 `src/services/excerpt-original.ts` 的 `case 'codex_event'`、`src/record-excerpt.ts` 的 `codex_event` 与 `src/forward-records-presentation.ts` 的 `sourceType: 'codex'`，保证历史已存快记摘录与已转发静态快照卡片正常展示；原文后端关闭后平滑提示不可用而不丢失摘录。
 
