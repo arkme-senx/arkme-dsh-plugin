@@ -46,6 +46,7 @@ export type MiniAppErrorCode =
   | 'miniapp_team_write_forbidden'
   | 'miniapp_team_delete_forbidden'
   | 'popup_blocked'
+  | 'keyword_snapshot_expired'
 
 export interface ArrangementItem {
   arrangement_uid: string
@@ -640,6 +641,10 @@ export interface ArkmeMiniAppSDK {
     shareMiniApp(): Promise<{ shared: boolean; extension_id: string }>
     /** Save or share a frontend-rendered PNG/JPEG data URL via native iOS sheet. */
     saveImage(params: { data_url: string; filename?: string }): Promise<{ saved: boolean }>
+    /** Open an evidence item (e.g. a non-private personal record) in the host detail drawer. */
+    openEvidence?(params: { kind: 'record' | 'recording' | 'call' | 'chat_message' | 'arrangement'; uid?: string; [key: string]: unknown }): Promise<{ opened: boolean }>
+    /** Launch another published MiniApp by extension_id with optional launch_params. */
+    openMiniApp?(params: { extension_id: string; version?: string; launch_params?: Record<string, string> }): Promise<{ opened: boolean }>
     /** Open a trusted Jotmo task collection form (`/f/<code>`) via host navigation (no permission required). */
     openTaskForm?(params: { code: string }): Promise<{ opened: boolean; code?: string; url?: string }>
     close(): Promise<{ closed: boolean }>
@@ -754,10 +759,11 @@ export interface ArkmeMiniAppSDK {
       move(params: { items: Array<Record<string, unknown>> }): Promise<{ items: Array<Record<string, unknown>> }>
     }
     stats: {
-      summary(params?: { start_date?: string; end_date?: string; timezone?: string; tz_offset_minutes?: number }): Promise<Record<string, unknown>>
-      activeTime(params?: { start_date?: string; end_date?: string; timezone?: string; tz_offset_minutes?: number }): Promise<Record<string, unknown>>
-      longRecords(params?: { start_date?: string; end_date?: string; limit?: number; timezone?: string; tz_offset_minutes?: number }): Promise<Record<string, unknown>>
-      keywords(params?: { start_date?: string; end_date?: string; limit?: number; timezone?: string; tz_offset_minutes?: number }): Promise<Record<string, unknown>>
+      summary(params?: { from_at?: number; to_at?: number; compare_from_at?: number; compare_to_at?: number; start_date?: string; end_date?: string; timezone?: string; tz_offset_minutes?: number }): Promise<Record<string, unknown>>
+      activeTime(params?: { from_at?: number; to_at?: number; max_points?: number; bucket_minutes?: number; start_date?: string; end_date?: string; timezone?: string; tz_offset_minutes?: number }): Promise<Record<string, unknown>>
+      longRecords(params?: { from_at?: number; to_at?: number; offset?: number; start_date?: string; end_date?: string; limit?: number; timezone?: string; tz_offset_minutes?: number }): Promise<Record<string, unknown>>
+      keywords(params?: { from_at?: number; to_at?: number; start_date?: string; end_date?: string; limit?: number; timezone?: string; tz_offset_minutes?: number }): Promise<Record<string, unknown>>
+      keywordRecords(params: { snapshot_id: string; keyword_id: string; from_at?: number; to_at?: number; tz_offset_minutes?: number; cursor?: string; limit?: number }): Promise<Record<string, unknown>>
     }
     calendar: {
       buckets(params: { start_date: string; end_date: string; topic_uid?: string; include_descendants?: boolean; granularity?: 'day' | 'week' | 'month'; timezone?: string }): Promise<Record<string, unknown>>

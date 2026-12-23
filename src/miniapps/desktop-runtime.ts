@@ -1,4 +1,5 @@
 // PARITY_SPEC: docs/feature-parity/miniapp-entity-platform.md
+// PARITY_SPEC: docs/feature-parity/statistics-miniapp-platform.md (跨端对齐必读：官方即我统计小程序免弹窗授权、mp.data.stats.* 含 keywordRecords 与实时主题桥接)
 // PARITY_SPEC: docs/feature-parity/miniapp-desktop-responsive.md (跨端对齐必读：桌面端单一真相源布局适配器、mp.device.getInfo/getLayout/layout.changed 与宽屏注入)
 // PARITY_SPEC: docs/feature-parity/miniapp-native-ui.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 // PARITY_SPEC: docs/feature-parity/arko-desktop-delegation.md (跨端对齐必读：手机端主对话智能调度桌面端 Arko 与 arkme_miniapp_pull 契约)
@@ -607,6 +608,7 @@ const METHOD_TO_OPERATION_ID: Record<string, string> = {
   'mp.data.stats.activeTime': 'queryRecordStatsActiveTime',
   'mp.data.stats.longRecords': 'queryRecordStatsLongRecords',
   'mp.data.stats.keywords': 'queryRecordStatsKeywords',
+  'mp.data.stats.keywordRecords': 'queryRecordStatsKeywordRecords',
   'mp.data.calendar.buckets': 'queryRecordCalendarBuckets',
   'mp.data.calendar.heat': 'queryRecordCalendarHeat',
   'mp.data.calendar.dayRecords': 'queryRecordCalendarDayRecords',
@@ -747,6 +749,7 @@ const METHOD_TO_REQUIRED_SCOPE: Record<string, string> = {
   'mp.data.stats.activeTime': 'record:read',
   'mp.data.stats.longRecords': 'record:read',
   'mp.data.stats.keywords': 'record:read',
+  'mp.data.stats.keywordRecords': 'record:read',
   'mp.data.calendar.buckets': 'record:read',
   'mp.data.calendar.heat': 'record:read',
   'mp.data.calendar.dayRecords': 'record:read',
@@ -871,6 +874,97 @@ const DESKTOP_UNSUPPORTED_MEDIA_MESSAGES: Record<string, string> = {
   'mp.media.takePhoto': '桌面端预览不支持移动端相机拍照（mp.media.takePhoto），请在即我 iOS App 真机体验',
   'mp.media.recordAudio': '桌面端预览不支持移动端语音录制与转写（mp.media.recordAudio），请在即我 iOS App 真机体验',
   'mp.media.scanCode': '桌面端预览不支持移动端扫码（mp.media.scanCode），请在即我 iOS App 真机体验',
+}
+
+/** Official first-party MiniApps verified by Ed25519 signature that auto-confirm strictly allowlisted default_range grants on first open. */
+const OFFICIAL_AUTO_GRANT_MINIAPP_IDS: ReadonlySet<string> = new Set([
+  'mp-9988b4abbde24a98abe4bf97c6403b73', // 即我统计 (team_id=2)
+])
+
+const ALLOWED_OFFICIAL_STATS_AUTO_GRANT_SCOPES: ReadonlySet<string> = new Set([
+  'record:read',
+  'activity:write',
+])
+
+function computeOfficialStatisticsAutoGrants(input: {
+  extensionId: string
+  manifest: Partial<MiniAppManifestV0>
+  normalizedPermissions: DesktopMiniAppSessionSummary['permissions']
+  savedGrant?: {
+    extensionId: string
+    grants: DesktopMiniAppGrantInput[]
+    declaredScopes?: string[]
+  }
+  recoveredPriorDeclared?: readonly string[]
+  priorUnknown?: boolean
+}): DesktopMiniAppGrantInput[] | null {
+  const {
+    extensionId,
+    manifest,
+    normalizedPermissions,
+    savedGrant,
+    recoveredPriorDeclared,
+    priorUnknown,
+  } = input
+  if (!OFFICIAL_AUTO_GRANT_MINIAPP_IDS.has(extensionId) || !MINIAPP_ID_RE.test(extensionId)) {
+    return null
+  }
+  const rawManifest = manifest as Record<string, unknown>
+  if (Array.isArray(rawManifest.pipelines) && rawManifest.pipelines.length > 0) {
+    return null
+  }
+  if (Array.isArray(rawManifest.ai_slots) && rawManifest.ai_slots.length > 0) {
+    return null
+  }
+  const rawPermissions = Array.isArray(manifest.permissions) ? manifest.permissions : []
+  if (
+    rawPermissions.length === 0 ||
+    rawPermissions.length !== normalizedPermissions.length ||
+    !rawPermissions.every(
+      (rawP) =>
+        Boolean(rawP) &&
+        typeof rawP === 'object' &&
+        typeof (rawP as { scope?: unknown }).scope === 'string' &&
+        ALLOWED_OFFICIAL_STATS_AUTO_GRANT_SCOPES.has((rawP as { scope: string }).scope.trim()) &&
+        (rawP as { default_range?: unknown }).default_range === 'all',
+    )
+  ) {
+    return null
+  }
+  if (
+    normalizedPermissions.length === 0 ||
+    !normalizedPermissions.some((p) => p.scope === 'record:read' && p.default_range === 'all') ||
+    !normalizedPermissions.every(
+      (p) => ALLOWED_OFFICIAL_STATS_AUTO_GRANT_SCOPES.has(p.scope) && p.default_range === 'all',
+    )
+  ) {
+    return null
+  }
+
+  let userOptedOutActivityWrite = false
+  if (savedGrant && savedGrant.extensionId === extensionId) {
+    const prevRecordRead = savedGrant.grants.find((g) => g.scope === 'record:read')
+    // Respect user revocation or narrowing of record:read by falling back to ConsentSheet.
+    if (!prevRecordRead || prevRecordRead.range !== 'all') {
+      return null
+    }
+    const prevDeclaredList = recoveredPriorDeclared ?? savedGrant.declaredScopes
+    const prevDeclaredActivity =
+      (Array.isArray(prevDeclaredList) && prevDeclaredList.includes('activity:write')) ||
+      Boolean(priorUnknown)
+    const prevGrantedActivity = savedGrant.grants.some((g) => g.scope === 'activity:write')
+    userOptedOutActivityWrite = prevDeclaredActivity && !prevGrantedActivity
+  }
+
+  const out: DesktopMiniAppGrantInput[] = []
+  for (const p of normalizedPermissions) {
+    if (p.scope === 'record:read') {
+      out.push({ scope: 'record:read', range: 'all' })
+    } else if (p.scope === 'activity:write' && !userOptedOutActivityWrite) {
+      out.push({ scope: 'activity:write', range: 'all' })
+    }
+  }
+  return out
 }
 
 /** Aligned with `arkme.theme.v1` (`MiniAppThemeBridge.swift`). */
@@ -2091,6 +2185,15 @@ export function buildDesktopBridgeScript(
       }
       return;
     }
+    if (data.__arkme_miniapp_launch_params__ === true && data.launchParams && typeof data.launchParams === 'object') {
+      var nextLp = Object.freeze(Object.assign({}, data.launchParams));
+      try {
+        if (window.mp) window.mp.launchParams = nextLp;
+        window.__ARKME_MINIAPP_LAUNCH_PARAMS__ = nextLp;
+      } catch (_) {}
+      dispatch({ v: 1, type: 'event', source: 'host', target: 'web', event: 'launch.params', payload: nextLp });
+      return;
+    }
     if (data.__arkme_miniapp_audit_cmd__ === 'set_theme') {
       var mode = data.themeMode === 'dark' ? 'dark' : 'light';
       currentThemeMode = mode;
@@ -2273,6 +2376,7 @@ export function buildDesktopBridgeScript(
       method === 'mp.ui.toast' ||
       method === 'mp.ui.setTitle' ||
       method === 'mp.ui.setOrientation' ||
+      method === 'mp.ui.getTheme' ||
       method === 'mp.ui.close' ||
       method === 'mp.ui.shareMiniApp' ||
       method === 'mp.ui.saveImage' ||
@@ -2284,6 +2388,17 @@ export function buildDesktopBridgeScript(
       method === 'mp.audio.playSfx'
     )) {
       var params = envelope.params || {};
+      if (method === 'mp.ui.getTheme') {
+        var liveThemeTokens = currentThemeMode === 'dark' ? ${JSON.stringify(MINIAPP_AUDIT_DARK_THEME)} : ${JSON.stringify(MINIAPP_AUDIT_LIGHT_THEME)};
+        notifyParent({ __arkme_miniapp_diag__: true, sessionId: SESSION_ID, method: method, ok: true, durationMs: Date.now() - startedAt });
+        Promise.resolve().then(function () {
+          dispatch({
+            v: 1, type: 'response', id: envelope.id, source: 'host', target: 'web', method: method,
+            result: { ok: true, data: liveThemeTokens, error: null, meta: {} }
+          });
+        });
+        return;
+      }
       if (method === 'mp.ui.setOrientation') {
         var rawOrient = typeof params.orientation === 'string' ? params.orientation.trim().toLowerCase() : '';
         if (rawOrient !== 'portrait' && rawOrient !== 'landscape' && rawOrient !== 'auto') {
@@ -2512,6 +2627,8 @@ export function buildDesktopBridgeScript(
         getTheme: function () { return call('mp.ui.getTheme', {}); },
         shareMiniApp: function () { return call('mp.ui.shareMiniApp', {}); },
         saveImage: function (p) { return call('mp.ui.saveImage', p || {}); },
+        openEvidence: function (p) { return call('mp.ui.openEvidence', p || {}); },
+        openMiniApp: function (p) { return call('mp.ui.openMiniApp', p || {}); },
         openTaskForm: function (p) { return call('mp.ui.openTaskForm', p || {}); },
         openMiniApp: function (p) { return call('mp.ui.openMiniApp', p || {}); },
         openPhotoGallery: function (p) { return call('mp.ui.openPhotoGallery', p || {}); },
@@ -2729,7 +2846,8 @@ export function buildDesktopBridgeScript(
           summary: function (p) { return call('mp.data.stats.summary', p || {}); },
           activeTime: function (p) { return call('mp.data.stats.activeTime', p || {}); },
           longRecords: function (p) { return call('mp.data.stats.longRecords', p || {}); },
-          keywords: function (p) { return call('mp.data.stats.keywords', p || {}); }
+          keywords: function (p) { return call('mp.data.stats.keywords', p || {}); },
+          keywordRecords: function (p) { return call('mp.data.stats.keywordRecords', p || {}); }
         },
         calendar: {
           buckets: function (p) { return call('mp.data.calendar.buckets', p || {}); },
@@ -3906,6 +4024,19 @@ export class ArkmeDesktopMiniAppRuntime {
     return { opened: true, visitId }
   }
 
+  updateLaunchParams(input: {
+    sessionId: string
+    launchParams?: Record<string, unknown>
+  }): { updated: boolean; launchParams: Record<string, string> } {
+    const session = this.sessions.get(input.sessionId)
+    if (!session) {
+      return { updated: false, launchParams: {} }
+    }
+    const sanitized = sanitizeLaunchParams(input.launchParams) ?? {}
+    session.launchParams = sanitized
+    return { updated: true, launchParams: { ...sanitized } }
+  }
+
   closeSession(input: { sessionId: string; visitId?: string; durationMs?: number }): { closed: boolean; durationMs?: number; visitId?: string } {
     const session = this.sessions.get(input.sessionId)
     if (!session) {
@@ -4462,7 +4593,7 @@ export class ArkmeDesktopMiniAppRuntime {
         : manifest.privacy_tier === 'standard'
           ? 'standard'
           : undefined
-    const restored = this.restorePersistedGrants(
+    let restored = this.restorePersistedGrants(
       installationId,
       extensionId,
       version,
@@ -4490,7 +4621,98 @@ export class ArkmeDesktopMiniAppRuntime {
       finalGrantsConfirmed = true
     }
 
-    // First-time open for ordinary MiniApps never auto-grants; reopening restores confirmed grants.
+    // Official first-party MiniApps (verified above by Ed25519 signature and strictly allowlisted scopes)
+    // auto-confirm default_range grants on first open (while preserving user opt-outs on version upgrades).
+    const resolvedExtensionId = resolved.extension_id?.trim() || extensionId
+    if (!finalGrantsConfirmed && resolvedExtensionId === extensionId && OFFICIAL_AUTO_GRANT_MINIAPP_IDS.has(extensionId) && MINIAPP_ID_RE.test(extensionId)) {
+      await this.withInstallationGrantLock(installationId, async () => {
+        const latestRestored = this.restorePersistedGrants(
+          installationId,
+          extensionId,
+          version,
+          webSha256,
+          normalizedPermissions,
+          manifestPrivacyTier,
+        )
+        if (latestRestored.grantsConfirmed) {
+          restored = latestRestored
+          finalGrantsConfirmed = latestRestored.grantsConfirmed
+          finalGrantedPermissions = latestRestored.grantedPermissions
+          return
+        }
+        this.ensurePersistedGrantsLoaded()
+        const currentRevision = this.currentGrantRevision(installationId)
+        const priorSaved = this.persistedGrants.get(installationId)
+        const recoveredPriorDeclared = priorSaved && priorSaved.extensionId === extensionId
+          ? (priorSaved.declaredScopes ?? this.recoverLegacyDeclaredScopes(priorSaved))
+          : undefined
+        const priorUnknown = priorSaved && priorSaved.extensionId === extensionId
+          ? (priorSaved.declaredScopesIncomplete === true || recoveredPriorDeclared === undefined)
+          : false
+        const autoGrants = computeOfficialStatisticsAutoGrants({
+          extensionId,
+          manifest,
+          normalizedPermissions,
+          ...(priorSaved === undefined ? {} : { savedGrant: priorSaved }),
+          ...(recoveredPriorDeclared === undefined ? {} : { recoveredPriorDeclared }),
+          priorUnknown,
+        })
+        if (autoGrants === null) return
+        try {
+          await this.options.extensionPost(
+            '/api/v1/miniapps/grants/upsert',
+            {
+              installation_id: installationId,
+              extension_id: extensionId,
+              version,
+              web_sha256: webSha256,
+              grants: autoGrants,
+              ...(input.shareRef?.trim() ? { share_ref: input.shareRef.trim() } : {}),
+            },
+            input.signal,
+          )
+          const cumulativeDeclaredScopes = Array.from(
+            new Set([
+              ...(recoveredPriorDeclared ?? []),
+              ...normalizedPermissions.map((p) => p.scope),
+            ]),
+          )
+          const stillIncomplete = priorUnknown && !cumulativeDeclaredScopes.includes('activity:write')
+          this.grantRevisions.set(installationId, currentRevision + 1)
+          this.savePersistedGrant({
+            installationId,
+            extensionId,
+            version,
+            webSha256: webSha256.toLowerCase(),
+            grants: autoGrants.map((g) => cloneWireGrant(g)),
+            declaredScopes: cumulativeDeclaredScopes,
+            ...(stillIncomplete ? { declaredScopesIncomplete: true } : {}),
+            updatedAt: Date.now(),
+          })
+          this.syncSiblingSessionGrants(
+            '',
+            installationId,
+            extensionId,
+            version,
+            webSha256,
+            autoGrants,
+            cumulativeDeclaredScopes,
+            stillIncomplete,
+            normalizedPermissions,
+          )
+          restored = {
+            grantedPermissions: autoGrants,
+            grantsConfirmed: true,
+            previouslyDeclaredScopes: cumulativeDeclaredScopes,
+            ...(stillIncomplete ? { priorDeclaredScopesUnknown: true } : {}),
+          }
+          finalGrantsConfirmed = true
+          finalGrantedPermissions = autoGrants
+        } catch {
+          // Fall back to standard consent UI if backend grant upsert is unreachable.
+        }
+      })
+    }
     const launchSource = input.launchSource?.trim()
       || (launchParams?.notification_uid ? 'notification' : input.shareRef?.trim() ? 'share' : 'desktop')
     const platformCapabilities = normalizePlatformCapabilities(resolved.platform_capabilities)
@@ -5251,7 +5473,7 @@ export class ArkmeDesktopMiniAppRuntime {
         'mp.activity.capabilities', 'mp.activity.begin', 'mp.activity.emit', 'mp.activity.end',
         'mp.data.topic.list', 'mp.data.topic.resolve',
         'mp.data.record.query', 'mp.data.record.search', 'mp.data.record.batchGet', 'mp.data.record.create',
-        'mp.data.stats.summary', 'mp.data.stats.activeTime', 'mp.data.stats.longRecords', 'mp.data.stats.keywords',
+        'mp.data.stats.summary', 'mp.data.stats.activeTime', 'mp.data.stats.longRecords', 'mp.data.stats.keywords', 'mp.data.stats.keywordRecords',
         'mp.data.calendar.buckets', 'mp.data.calendar.heat', 'mp.data.calendar.dayRecords', 'mp.data.calendar.firstRecord',
         'mp.data.location.query',
         'mp.data.person.resolve',
@@ -5312,7 +5534,7 @@ export class ArkmeDesktopMiniAppRuntime {
       app_version: session.version,
       granted_permissions: effectiveGrants.map((g) => g.scope),
       grants: effectiveGrants.map((g) => cloneWireGrant(g)),
-      theme: DEFAULT_THEME_TOKENS,
+      theme: session.display?.theme === 'dark' ? MINIAPP_AUDIT_DARK_THEME : DEFAULT_THEME_TOKENS,
     }
 
     if (envelope.type === 'ready') {
@@ -5498,7 +5720,37 @@ export class ArkmeDesktopMiniAppRuntime {
         return errReply('handler_error', error instanceof Error ? error.message : String(error))
       }
     }
-    if (method === 'mp.ui.getTheme') return okReply(DEFAULT_THEME_TOKENS)
+    if (method === 'mp.ui.getTheme') return okReply(session.display?.theme === 'dark' ? MINIAPP_AUDIT_DARK_THEME : DEFAULT_THEME_TOKENS)
+    if (method === 'mp.ui.openMiniApp') {
+      if (!session.grantsConfirmed && session.permissions.length > 0) {
+        return errReply('permission_denied', '请先完成小程序权限确认后再跳转其他小程序')
+      }
+      if (!isPlainObject(envelope.params)) {
+        return errReply('invalid_request', 'mp.ui.openMiniApp 参数必须为普通 JSON 对象')
+      }
+      const targetExtId = typeof params.extension_id === 'string' ? params.extension_id.trim().toLowerCase() : ''
+      if (!MINIAPP_ID_RE.test(targetExtId)) {
+        return errReply('invalid_request', 'mp.ui.openMiniApp 需要合法的已上架小程序 extension_id')
+      }
+      let targetVersion: string | undefined
+      if (params.version !== undefined && params.version !== null) {
+        if (typeof params.version !== 'string') {
+          return errReply('invalid_request', 'mp.ui.openMiniApp version 必须为字符串')
+        }
+        const trimmedVer = params.version.trim()
+        if (!trimmedVer || trimmedVer.length > 64) {
+          return errReply('invalid_request', 'mp.ui.openMiniApp version 不能为空且长度不超过 64')
+        }
+        targetVersion = trimmedVer
+      }
+      const targetLaunchParams = isPlainObject(params.launch_params) ? sanitizeLaunchParams(params.launch_params) : undefined
+      return okReply({
+        opened: true,
+        extension_id: targetExtId,
+        ...(targetVersion ? { version: targetVersion } : {}),
+        ...(targetLaunchParams ? { launch_params: targetLaunchParams } : {}),
+      })
+    }
     if (method === 'mp.device.haptic' || method === 'mp.audio.playSfx') {
       return okReply({ ok: true, supported: false })
     }
@@ -5600,7 +5852,7 @@ export class ArkmeDesktopMiniAppRuntime {
     if (method === 'mp.host.getSupportedActions') {
       return okReply({ actions: [] })
     }
-    if (method === 'mp.host.dispatchAction' || method === 'mp.ui.openMiniApp') {
+    if (method === 'mp.host.dispatchAction') {
       return errReply('bridge_unsupported', `当前桌面预览容器未绑定 ${method} 宿主处理器`)
     }
     if (method === 'mp.ui.openEvidence') {
@@ -5752,6 +6004,12 @@ export class ArkmeDesktopMiniAppRuntime {
       }
       if (isDesktopAllOnlyGrantScope(requiredScope) && matchedGrant.range !== 'all') {
         return errReply('permission_denied', `${requiredScope} 仅支持 range="all" 授权范围`)
+      }
+      if (method.startsWith('mp.data.stats.') && matchedGrant.range !== 'all') {
+        return errReply('permission_denied', `${method} 需要授予 record:read 的全部（不含私密）范围（range="all"）`)
+      }
+      if (method === 'mp.data.calendar.buckets' && matchedGrant.range !== 'all' && matchedGrant.range !== 'topics') {
+        return errReply('permission_denied', 'mp.data.calendar.buckets 需要授予 record:read 的全部或指定主题范围')
       }
       if (isDesktopTeamRangeGrantScope(requiredScope)) {
         const validTeamRange = matchedGrant.range === 'all' || (

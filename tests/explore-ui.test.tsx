@@ -39,7 +39,13 @@ describe('Explore interactions',()=>{
     await act(async()=>trigger.click())
     const panel=document.querySelector('#arkme-explore-menu')!
     expect([...panel.querySelectorAll('button')].map(x=>x.textContent)).toEqual(['统计与分析','个人档案','关系','目标','纪念日','位置'])
-    await click('统计与分析');expect(arkmeUi.getViewSnapshot().mode).toBe('statistics')
+    await click('统计与分析')
+    expect(arkmeUi.getViewSnapshot().miniAppLaunchRequest).toMatchObject({
+      extensionId: 'mp-9988b4abbde24a98abe4bf97c6403b73',
+      launchSource: 'statistics',
+      launchParams: { scope: 'all' },
+    })
+    arkmeUi.dismissMiniAppLaunch()
     expect(document.querySelector('#arkme-explore-menu')).toBeNull()
     await act(async()=>trigger.click())
     await click('目标');expect(arkmeUi.getViewSnapshot()).toMatchObject({mode:'explore',exploreModule:'goals'})

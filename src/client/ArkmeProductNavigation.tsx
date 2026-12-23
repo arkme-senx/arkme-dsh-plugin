@@ -270,7 +270,7 @@ export function ArkmeProductNavigation({
     : ui.mode === 'arrangements' ? 'arrangements'
     : ui.mode === 'extensions' ? 'extensions'
     : ui.mode === 'world' ? 'world'
-    : ui.mode === 'explore' || ui.mode === 'statistics' ? 'explore'
+    : ui.mode === 'explore' ? 'explore'
     : ui.mode === 'calls' ? 'calls'
     : ui.mode === 'recordings' || ui.mode === 'recording-favorites' || ui.mode === 'recognized-speakers' || ui.mode === 'voiceprint' ? 'recordings'
       : ui.mode === 'source' && ui.productMode === 'contacts' ? 'contacts' : 'conversations'
@@ -418,7 +418,7 @@ export function ArkmeProductNavigation({
       {navigationItems.map(item => {
         const ItemIcon = item.icon
         const active = item.id === activeId
-        if (item.id === 'explore') return <ExploreNavigation key={item.id} active={active} current={ui.mode === 'statistics' ? 'statistics' : ui.exploreModule} locked={locked} compact={compact} style={{...styles.button, ...(compact ? styles.compactButton : {}), ...(active ? styles.activeButton : {})}} />
+        if (item.id === 'explore') return <ExploreNavigation key={item.id} active={active} current={ui.exploreModule} locked={locked} compact={compact} style={{...styles.button, ...(compact ? styles.compactButton : {}), ...(active ? styles.activeButton : {})}} />
         const showsUnread = item.id === 'conversations' && conversationUnreadCount > 0
         const showsRecording = item.id === 'recordings' && isRecording
         const showsHarnessPulse = item.id === 'conversations' && !locked && (hasPendingHarnessTask || hasRunningHarnessTask)
