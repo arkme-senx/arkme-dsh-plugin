@@ -16,9 +16,9 @@ const time = (stamp: number) => formatArkmeTime(stamp, 'zh-CN', { hourCycle: 'h2
 
 /** Nearby is temporal context for manual review, never an assertion of voice similarity. */
 export function nearbyCorrectionItems(items: readonly ArkmeRecordingWorkbenchItem[], anchor: ArkmeRecordingWorkbenchItem) {
-  const nearby = items.filter(item => item.transcriptSource === anchor.transcriptSource && Math.abs(item.startAtMillis - anchor.startAtMillis) <= 10 * 60_000)
+  const nearby = items.filter(item => !item.speakerProvisional && item.transcriptSource === anchor.transcriptSource && Math.abs(item.startAtMillis - anchor.startAtMillis) <= 10 * 60_000)
     .sort((a, b) => Math.abs(a.startAtMillis - anchor.startAtMillis) - Math.abs(b.startAtMillis - anchor.startAtMillis)).slice(0, 100)
-  if (!nearby.some(item => item.itemId === anchor.itemId)) nearby.unshift(anchor)
+  if (!anchor.speakerProvisional && !nearby.some(item => item.itemId === anchor.itemId)) nearby.unshift(anchor)
   return nearby.slice(0, 100).sort((a, b) => a.startAtMillis - b.startAtMillis)
 }
 
@@ -123,11 +123,11 @@ export function ArkmeRecordingSpeakerCorrection({ item, items, target, assignmen
     finally { locked.current = false; if (mounted.current) setActivity(undefined) }
   }
   const save = async () => {
-    if (!canSave || locked.current) return
+    if (!canSave || locked.current || currentItem.speakerProvisional) return
     if (unresolved.current?.action === 'apply') { await submit(unresolved.current); return }
     if (!context?.supported) return
     const input = { itemRef: currentItem.itemRef,
-      itemRefs: availableItems.filter(row => selected.has(row.itemId)).map(row => row.itemRef),
+      itemRefs: availableItems.filter(row => !row.speakerProvisional && selected.has(row.itemId)).map(row => row.itemRef),
       expectedVersion: context.version, detach,
       ...(rangeMode ? { selections: [{ itemRef: currentItem.itemRef, startOffsetMillis: startOffset, endOffsetMillis: endOffset }] } : {}),
       ...(assignment ? { target: assignment } : {}),

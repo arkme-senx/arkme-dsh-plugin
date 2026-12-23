@@ -451,7 +451,7 @@ export function ArkmeRecordingTimeline({ items: allItems, coverage = [], coverag
   const allDaySpeakers = useMemo(() => {
     const speakers = new Map<string, { key: string; label: string; colorIndex: number; avatarRef?: string; durationMillis: number; items: RecordingTimelineItem[]; mergedSegments: Array<{ startAtMillis: number; endAtMillis: number }> }>()
     for (const item of items) {
-      if (item.isBackground) continue
+      if (item.isBackground || item.speakerProvisional) continue
       const key = recordingTimelineSpeakerIdentity(item)
       const current = speakers.get(key) ?? {
         key,
@@ -807,6 +807,7 @@ export function ArkmeRecordingTimeline({ items: allItems, coverage = [], coverag
               const layout = recordingSegmentLayout(item.startAtMillis, item.endAtMillis, windowStart, windowEnd)
               const slots = item.originSlots
               const dimmed = isBucketOriginDimmed(item.originKeys)
+              const segmentLabel = item.item.speakerProvisional ? tr('待识别') : item.item.speakerLabel
               return <button data-arkme-feedback="neutral"
                 key={`${item.item.itemId}:${String(item.startAtMillis)}`}
                 data-recording-segment-index={index}
@@ -820,14 +821,16 @@ export function ArkmeRecordingTimeline({ items: allItems, coverage = [], coverag
                   background: item.isMixedSpeakerAggregate
                     ? desktop.secondary
                     : item.item.isBackground ? desktop.tertiary : recordingSpeakerColor(item.item.speakerColorIndex),
-                  ...(dimmed ? { opacity: 0.18, cursor: 'default' } : {}),
+                  ...(item.item.speakerProvisional && !item.isMixedSpeakerAggregate ? { opacity: dimmed ? 0.14 : 0.45 } : {}),
+                  ...(dimmed && !(item.item.speakerProvisional && !item.isMixedSpeakerAggregate) ? { opacity: 0.18, cursor: 'default' } : {}),
+                  ...(dimmed ? { cursor: 'default' } : {}),
                 }}
                 aria-label={item.isMixedSpeakerAggregate
                   ? `多个说话人，选择聚合的 ${String(item.aggregatedCount)} 个片段中的第一段${dimmed ? tr('（已隐藏）') : ''}`
-                  : `${item.item.speakerLabel}，选择该片段${item.aggregatedCount > 1 ? `，聚合 ${String(item.aggregatedCount)} 个片段` : ''}${dimmed ? tr('（已隐藏）') : ''}`}
+                  : `${segmentLabel}，选择该片段${item.aggregatedCount > 1 ? `，聚合 ${String(item.aggregatedCount)} 个片段` : ''}${dimmed ? tr('（已隐藏）') : ''}`}
                 title={item.isMixedSpeakerAggregate
                   ? `多个说话人 · 聚合 ${String(item.aggregatedCount)} 个片段${dimmed ? tr('（当前已隐藏）') : ''}`
-                  : `${item.item.speakerLabel} · ${(item.item.textPreview ?? item.item.text ?? '').slice(0, 80)}${dimmed ? tr('（当前已隐藏）') : ''}`}
+                  : `${segmentLabel} · ${(item.item.textPreview ?? item.item.text ?? '').slice(0, 80)}${dimmed ? tr('（当前已隐藏）') : ''}`}
                 onClick={event => {
                   event.stopPropagation()
                   if (dimmed) return

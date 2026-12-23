@@ -13,6 +13,7 @@ export interface RetainedTranscriptItem {
   end_at: number
   text: string
   speaker: { number: number; name: string }
+  speaker_identity?: RetainedTranscriptOverviewSpeakerIdentity
   playable: boolean
   is_background?: boolean
   memory_owner_user_id?: number
@@ -25,6 +26,7 @@ export interface RetainedTranscriptOverviewSpeakerIdentity {
   user_id?: number
   label: string
   kind: 'unknown' | 'named' | 'anonymous' | 'user'
+  provisional?: boolean
 }
 
 export interface RetainedTranscriptOverviewSpeakerEdit {
@@ -60,6 +62,7 @@ export interface RetainedTranscriptOverviewItem {
 
 export interface RetainedTranscriptOverviewPage {
   snapshot_id: string
+  identity_hash?: string
   next_cursor: string
   items: RetainedTranscriptOverviewItem[]
   overview_hash?: string
@@ -78,6 +81,7 @@ export interface RetainedTranscriptRange {
 
 export interface RetainedTranscriptPage {
   snapshot_id: string
+  identity_hash?: string
   items: RetainedTranscriptItem[]
   next_cursor: string
   prev_cursor?: string
@@ -258,7 +262,8 @@ export class RecordingTranscriptVersions {
         if (!ident || typeof ident !== 'object' || typeof ident.label !== 'string'
           || !['unknown', 'named', 'anonymous', 'user'].includes(ident.kind)
           || (ident.reference !== undefined && ident.reference !== '' && !speakerRef.test(ident.reference))
-          || (ident.user_id !== undefined && ident.user_id !== 0 && (!Number.isSafeInteger(ident.user_id) || ident.user_id < 1))) invalidResponse()
+          || (ident.user_id !== undefined && ident.user_id !== 0 && (!Number.isSafeInteger(ident.user_id) || ident.user_id < 1))
+          || (ident.provisional !== undefined && typeof ident.provisional !== 'boolean')) invalidResponse()
       }
       if (item.speaker_edit !== undefined) {
         const edit = item.speaker_edit
@@ -299,10 +304,12 @@ export class RecordingTranscriptVersions {
       || !(page.next_cursor === '' || reference(page.next_cursor))
       || (page.prev_cursor !== undefined && !(page.prev_cursor === '' || reference(page.prev_cursor)))
       || (page.focus_id !== undefined && page.focus_id !== '' && !reference(page.focus_id))
+      || (page.identity_hash !== undefined && page.identity_hash !== '' && !reference(page.identity_hash))
       || (selection.cursor && (selection.cursor === page.next_cursor || selection.cursor === page.prev_cursor))) invalidResponse()
     if ((selection.snapshotId ?? selection.versionId) && (selection.snapshotId ?? selection.versionId) !== page.snapshot_id) {
       throw new ArkmePluginError('recording-view-changed', '转写内容已更新，请刷新后重试', true, 409)
     }
+    const speakerRef = /^speaker:[a-f0-9]{16}$/
     for (const item of page.items) {
       if (!item || !reference(item.id) || !/^(?!0{24}$)[a-f0-9]{24}$/.test(item.session_id)
         || !/^(?!0{24}$)[a-f0-9]{24}$/.test(item.child_id)
@@ -313,6 +320,14 @@ export class RecordingTranscriptVersions {
         || typeof item.playable !== 'boolean'
         || (item.is_background !== undefined && typeof item.is_background !== 'boolean')
         || (item.memory_owner_user_id !== undefined && (!Number.isSafeInteger(item.memory_owner_user_id) || item.memory_owner_user_id < 0))) invalidResponse()
+      if (item.speaker_identity !== undefined) {
+        const ident = item.speaker_identity
+        if (!ident || typeof ident !== 'object' || typeof ident.label !== 'string'
+          || !['unknown', 'named', 'anonymous', 'user'].includes(ident.kind)
+          || (ident.reference !== undefined && ident.reference !== '' && !speakerRef.test(ident.reference))
+          || (ident.user_id !== undefined && ident.user_id !== 0 && (!Number.isSafeInteger(ident.user_id) || ident.user_id < 1))
+          || (ident.provisional !== undefined && typeof ident.provisional !== 'boolean')) invalidResponse()
+      }
       validateActiveRanges(item)
     }
     if (new Set(page.items.map(item => item.id)).size !== page.items.length) invalidResponse()

@@ -3765,6 +3765,8 @@ export interface ArkmeRecordingTranscriptItem {
   speakerLabel: string
   /** Opaque image reference for a speaker already associated with an Arkme user. */
   speakerAvatarRef?: string
+  /** True while local diarization tracks await cross-recording speaker clustering/matching. */
+  speakerProvisional?: boolean
   isSelf: boolean
   isBackground: boolean
   text: string
@@ -3806,6 +3808,8 @@ export interface ArkmeRecordingWorkbenchItem {
   speakerColorIndex: number
   speakerLabel: string
   speakerAvatarRef?: string
+  /** True while local diarization tracks await cross-recording speaker clustering/matching. */
+  speakerProvisional?: boolean
   canBindSpeaker: boolean
   isSelf: boolean
   /** Explicit recording attribution, independent of isSelf (speaker identity). Optional for legacy payloads. */
@@ -4182,7 +4186,7 @@ export interface ArkmeRecordingSurfaceState {
 }
 
 export type ArkmeRecordingOverviewItem = Pick<ArkmeRecordingWorkbenchItem,
-  'itemId' | 'itemRef' | 'originKey' | 'startAtMillis' | 'endAtMillis' | 'speakerKey' | 'speakerLabel' | 'speakerColorIndex' | 'speakerAvatarRef' | 'isBackground' | 'recordingBelongsToViewer' | 'playable' | 'activeRanges' | 'activeRangesComplete'> & {
+  'itemId' | 'itemRef' | 'originKey' | 'startAtMillis' | 'endAtMillis' | 'speakerKey' | 'speakerLabel' | 'speakerColorIndex' | 'speakerAvatarRef' | 'speakerProvisional' | 'isBackground' | 'recordingBelongsToViewer' | 'playable' | 'activeRanges' | 'activeRangesComplete'> & {
     textPreview?: string
     textCount?: number
   }

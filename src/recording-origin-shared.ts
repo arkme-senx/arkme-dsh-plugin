@@ -40,6 +40,16 @@ export type ArkmeRecordingUploadChannel =
   | 'mobile_import'
   | 'unknown'
 
+export const READ_RECORDING_UPLOAD_CHANNELS: ReadonlySet<ArkmeRecordingUploadChannel> = new Set([
+  'case_wifi',
+  'mobile_ble',
+  'pc_import',
+  'pc_direct',
+  'mobile_direct',
+  'mobile_import',
+  'unknown',
+])
+
 export type ArkmeRecordingOriginProvenance =
   | 'verified_hardware'
   | 'client_declared'

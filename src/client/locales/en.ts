@@ -2993,4 +2993,11 @@ PC 手动上传|PC Manual Upload
 表态标为已读（当前 {count} 条）|Mark {count} loaded reactions as read
 表态标记已读失败，请重试|Failed to mark reactions as read. Please try again.
 已读 {done} 条，另有 {failed} 条标记失败，请重试|Marked {done} as read; {failed} failed. Please try again.
+待识别|Pending
+额度不足已暂停|Paused (quota exhausted)
+同步中|Syncing
+处理中 · {v0}%|Processing · {v0}%
+处理进度 {v0}%|Processing {v0}%
+转写持续更新中，正在同步最新内容…|Transcript is still updating, syncing latest…
+转写持续更新中，请稍后刷新|Transcript is still updating. Refresh in a moment.
 `.trim().split('\n').map(line => { const index = line.indexOf('|'); return [line.slice(0, index), line.slice(index + 1)] }))

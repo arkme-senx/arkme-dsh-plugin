@@ -341,10 +341,17 @@ function recordingImportEndLabel(startAtMillis: number, durationMillis: number, 
 }
 
 function taskStatusTitle(task: ImportTask): string {
-  const lines = [tr(recordingTaskStatusLabel(task))]
+  const label = tr(recordingTaskStatusLabel(task))
+  const lines = [label]
   if (!('delivery' in task && task.delivery?.coverage === 'receiving')
     && 'progress' in task && typeof task.progress === 'number' && task.progress > 0 && task.progress < 1) {
-    lines.push(tr("上传进度：{v0}%", { v0: String(Math.round(task.progress * 100)) }))
+    const pct = String(Math.round(task.progress * 100))
+    const isOwnerProcessingProgress = 'sessionRef' in task && task.status === 'processing' && task.progress <= 0.95
+    if (isOwnerProcessingProgress) {
+      if (!label.includes(`${pct}%`)) lines.push(tr('处理进度 {v0}%', { v0: pct }))
+    } else {
+      lines.push(tr('上传进度：{v0}%', { v0: pct }))
+    }
   }
   return lines.join('\n')
 }
@@ -852,7 +859,7 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
   const [jobDeletion, setJobDeletion] = useState<ImportDeletion>()
   const [history, setHistory] = useState<HistoryState>()
   const [processingDetails, setProcessingDetails] = useState<{ sourceKey: string; left: number; top: number; width: number }>()
-  const [statusDetails, setStatusDetails] = useState<{ task: ImportTask; left: number; top: number }>()
+  const [statusDetails, setStatusDetails] = useState<{ key: string; left: number; top: number }>()
   const [ownerStartOverrides, setOwnerStartOverrides] = useState<Record<string, { value: string; timeZone: string; offsetMinutes?: number }>>({})
   const [durationNowMillis, setDurationNowMillis] = useState(() => Date.now())
   const selectableRows = useMemo(() => rows.filter(row => !row.submitting), [rows])
@@ -1885,11 +1892,14 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
     onMouseEnter={event => {
       const rect = event.currentTarget.getBoundingClientRect()
       const viewportWidth = typeof window === 'undefined' ? 780 : window.innerWidth
-      setStatusDetails({ task, left: Math.max(16, Math.min(rect.left, viewportWidth - 276)), top: rect.bottom + 6 })
+      setStatusDetails({ key: 'importRef' in task ? task.importRef : task.taskKey, left: Math.max(16, Math.min(rect.left, viewportWidth - 276)), top: rect.bottom + 6 })
     }}
     onMouseLeave={() => { setStatusDetails(undefined) }}
   >
-    {!('delivery' in task && task.delivery?.coverage === 'receiving') && task.status !== 'completed' && typeof task.progress === 'number' && <span style={styles.progress} aria-label={tr("上传进度 {v0}%", { v0: String(Math.round(Math.max(0, Math.min(1, task.progress)) * 100)) })}><span style={{ ...styles.progressValue, display: 'block', width: `${String(Math.max(0, Math.min(1, task.progress)) * 100)}%` }} /></span>}
+    {!('delivery' in task && task.delivery?.coverage === 'receiving') && task.status !== 'completed' && typeof task.progress === 'number' && (() => {
+      const isOwnerProcessingProgress = 'sessionRef' in task && task.status === 'processing' && task.progress > 0 && task.progress <= 0.95
+      return <span style={styles.progress} aria-label={tr(isOwnerProcessingProgress ? "处理进度 {v0}%" : "上传进度 {v0}%", { v0: String(Math.round(Math.max(0, Math.min(1, task.progress)) * 100)) })}><span style={{ ...styles.progressValue, display: 'block', width: `${String(Math.max(0, Math.min(1, task.progress)) * 100)}%` }} /></span>
+    })()}
     <span style={styles.statusLabel}>{tr(recordingTaskStatusLabel(task))}</span>
     {(task.status === 'paused' || task.statusDetail.includes('额度不足')) && <button type="button" style={styles.secondaryButton} onClick={() => { close(); arkmeUi.openDshSettings('arkme-usage') }}>{tr('errorCode' in task && task.errorCode === 'recording_storage_exhausted' ? '管理空间' : '查看额度')}</button>}
     {'sessionRef' in task && (task.status === 'paused' || task.status === 'partial' || task.status === 'failed') && <button type="button" disabled={pending} style={styles.secondaryButton} onClick={() => {
@@ -2145,7 +2155,12 @@ export const ArkmeRecordingImportDialog = forwardRef<ArkmeRecordingImportDialogH
           </section>
         </div>
       })()}
-      {statusDetails !== undefined && <div role="tooltip" aria-label={tr("{v0}上传状态详情", { v0: recordingDisplayName(statusDetails.task) })} style={{ ...styles.statusTooltip, left: statusDetails.left, top: statusDetails.top }}>{taskStatusTitle(statusDetails.task)}</div>}
+      {statusDetails !== undefined && (() => {
+        const liveTask = visibleJobs.find(item => ('importRef' in item ? item.importRef : item.taskKey) === statusDetails.key)
+          ?? history?.items.find(item => item.taskKey === statusDetails.key)
+        if (!liveTask) return null
+        return <div role="tooltip" aria-label={tr("{v0}上传状态详情", { v0: recordingDisplayName(liveTask) })} style={{ ...styles.statusTooltip, left: statusDetails.left, top: statusDetails.top }}>{taskStatusTitle(liveTask)}</div>
+      })()}
     </dialog>
   </>
 })

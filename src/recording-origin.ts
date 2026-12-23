@@ -9,6 +9,7 @@ import {
   MAX_RECORDING_ORIGIN_KEY_LEN,
   MAX_RECORDING_SOURCE_TAG_RUNES,
   mergeRecordingOriginSummaries,
+  READ_RECORDING_UPLOAD_CHANNELS,
   sanitizeRecordingSourceTagInput,
   type ArkmeRecordingOriginKind,
   type ArkmeRecordingOriginProvenance,
@@ -23,6 +24,7 @@ export {
   MAX_RECORDING_ORIGIN_KEY_LEN,
   MAX_RECORDING_SOURCE_TAG_RUNES,
   mergeRecordingOriginSummaries,
+  READ_RECORDING_UPLOAD_CHANNELS,
   sanitizeRecordingSourceTagInput,
 }
 export type {
@@ -63,9 +65,6 @@ const MAX_ORIGIN_FILES = MAX_RECORDING_ORIGIN_FILES
 const ORIGIN_KINDS = new Set<ArkmeRecordingOriginKind>([
   'pendant', 'legacy_hardware', 'desktop_mic', 'mobile_mic', 'manual_import', 'legacy_unknown',
 ])
-const UPLOAD_CHANNELS = new Set<ArkmeRecordingUploadChannel>([
-  'case_wifi', 'mobile_ble', 'pc_import', 'pc_direct', 'mobile_direct', 'mobile_import', 'unknown',
-])
 const PROVENANCES = new Set<ArkmeRecordingOriginProvenance>([
   'verified_hardware', 'client_declared', 'inferred_legacy',
 ])
@@ -101,18 +100,21 @@ export function parseRawRecordingOrigin(value: unknown): RawAudioRecordingOrigin
   const originKey = typeof row.origin_key === 'string' ? row.origin_key.trim() : ''
   const originKind = row.origin_kind as ArkmeRecordingOriginKind
   const displayName = typeof row.display_name === 'string' ? row.display_name.trim() : ''
-  const uploadChannel = row.upload_channel as ArkmeRecordingUploadChannel
+  const rawUploadChannel = typeof row.upload_channel === 'string' ? row.upload_channel.trim() : ''
   const provenance = row.provenance as ArkmeRecordingOriginProvenance
   if (
     originKey === '' || Buffer.byteLength(originKey, 'utf8') > MAX_ORIGIN_KEY_LEN
     || /[\u0000-\u001F\u007F\s]/u.test(originKey)
     || !ORIGIN_KINDS.has(originKind)
     || displayName === ''
-    || !UPLOAD_CHANNELS.has(uploadChannel)
+    || rawUploadChannel === '' || rawUploadChannel.length > 64 || /[\u0000-\u001F\u007F\s]/u.test(rawUploadChannel)
     || !PROVENANCES.has(provenance)
   ) {
     return undefined
   }
+  const uploadChannel: ArkmeRecordingUploadChannel = READ_RECORDING_UPLOAD_CHANNELS.has(rawUploadChannel as ArkmeRecordingUploadChannel)
+    ? rawUploadChannel as ArkmeRecordingUploadChannel
+    : 'unknown'
   const optionalString = (field: unknown, maxLen: number): string | undefined => {
     if (typeof field !== 'string') return undefined
     const clean = field.trim()
