@@ -469,6 +469,120 @@ export class DingTalkArchiveService {
     }
   }
 
+  async history(
+    params: { cursor?: string } = {},
+    signal?: AbortSignal,
+  ): Promise<ArkmeDingTalkArchivePage<ArkmeDingTalkArchiveBatch>> {
+    const session = await this.runtime.requireSession()
+    const body: Record<string, unknown> = { owner_id: session.userId }
+    const cursor = params.cursor?.trim() ?? ''
+    if (cursor !== '') body.cursor = cursor.slice(0, 1024)
+    try {
+      const raw = await this.runtime.authenticatedDataPost<Record<string, unknown>>(
+        '/api/v1/import/dingtalk/history',
+        body,
+        session,
+        signal,
+        {
+          scope: this.runtime.requestScope(session.userId),
+          lane: 'interactive-read',
+          service: 'data',
+          bypassCache: true,
+          requestTimeoutMs: 18_000,
+        },
+      )
+      const items = (Array.isArray(raw.items) ? raw.items : [])
+        .map(normalizeBatch)
+        .filter((item): item is ArkmeDingTalkArchiveBatch => item !== undefined)
+      const nextCursor = stringValue(raw.cursor).trim()
+      return { items, ...(nextCursor !== '' ? { cursor: nextCursor } : {}) }
+    } catch (error) {
+      throw this.sanitizeError(error)
+    }
+  }
+
+  async rollbackPreview(
+    batchId: string,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const session = await this.runtime.requireSession()
+    const id = batchId.trim()
+    if (id === '' || id.length > 128) {
+      throw new ArkmePluginError('dingtalk-archive-invalid-param', '批次标识无效', false, 400)
+    }
+    try {
+      return await this.runtime.authenticatedDataPost<Record<string, unknown>>(
+        '/api/v1/import/dingtalk/rollback/preview',
+        { owner_id: session.userId, batch_id: id },
+        session,
+        signal,
+        {
+          scope: this.runtime.requestScope(session.userId),
+          lane: 'interactive-read',
+          service: 'data',
+          bypassCache: true,
+          requestTimeoutMs: 25_000,
+        },
+      )
+    } catch (error) {
+      throw this.sanitizeError(error)
+    }
+  }
+
+  async rollbackExecute(
+    batchId: string,
+    token: string,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const session = await this.runtime.requireSession()
+    const id = batchId.trim()
+    const tok = token.trim()
+    if (id === '' || id.length > 128 || tok === '' || tok.length > 512) {
+      throw new ArkmePluginError('dingtalk-archive-invalid-param', '撤回令牌或批次标识无效', false, 400)
+    }
+    try {
+      return await this.runtime.authenticatedDataPost<Record<string, unknown>>(
+        '/api/v1/import/dingtalk/rollback',
+        { owner_id: session.userId, batch_id: id, token: tok },
+        session,
+        signal,
+        {
+          scope: this.runtime.requestScope(session.userId),
+          lane: 'interactive-read',
+          service: 'data',
+          bypassCache: true,
+          requestTimeoutMs: 30_000,
+        },
+      )
+    } catch (error) {
+      throw this.sanitizeError(error)
+    }
+  }
+
+  async postImportEndpoint<T>(
+    pathName: string,
+    body: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    if (!pathName.startsWith('/api/v1/import/')) {
+      throw new ArkmePluginError('dingtalk-archive-invalid-param', '非法的导入接口路径', false, 400)
+    }
+    const session = await this.runtime.requireSession()
+    return await this.runtime.authenticatedDataPost<T>(
+      pathName,
+      body,
+      session,
+      signal,
+      {
+        scope: this.runtime.requestScope(session.userId),
+        lane: 'interactive-read',
+        service: 'data',
+        bypassCache: true,
+        requestTimeoutMs: 30_000,
+      },
+    )
+  }
+
   private sanitizeError(error: unknown): Error {
     if (error instanceof Error && error.name === 'AbortError') return error
     const code = extractArchiveErrorCode(error)

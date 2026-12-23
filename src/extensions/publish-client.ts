@@ -890,6 +890,7 @@ export class ExtensionPublishClient {
   async resolveInstall(extensionId: string, version?: string, signal?: AbortSignal): Promise<ArkmeExtensionInstallResolution> {
     return await this.post('/api/v1/extensions/resolve-install', {
       extension_id: extensionId,
+      client_bridge_version: '2.5.0',
       ...(version === undefined || version.trim() === '' ? {} : { version: version.trim() }),
     }, signal)
   }
