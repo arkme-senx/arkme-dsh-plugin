@@ -135,5 +135,5 @@ export function createArkmeFileTransfers(options: {
         return { ...result, warningText: `消息已确认发送，但位置快照未写入：${message}` }
       }
     },
-  }, options.maxUploadBytes ?? 100 * 1024 * 1024)
+  }, options.maxUploadBytes ?? 500 * 1024 * 1024)
 }

@@ -24,6 +24,7 @@ import sharp from 'sharp'
 import { describe, expect, it } from 'vitest'
 import { ArkmeService } from '../src/arkme-service.js'
 import { openSafeWorkspaceFile } from '../src/dsh-file-staging.js'
+import { createArkmeFileTransfers } from '../src/file-transfer-owner.js'
 import { createArkmeHostApi } from '../src/host-api.js'
 import { ArkmeLocalDatabase } from '../src/local-database.js'
 import { arkmeMarkdownTree } from '../src/markdown.js'
@@ -127,6 +128,7 @@ async function createRuntimeWithTools(options: {
   attachments?: MemoryAttachmentBacking
   localAttachmentDshHome?: string
   fileTransfersOptions?: FileTransfersOptions
+  maxUploadBytes?: number
 }) {
   const ctx = new Context()
   await ctx.plugin(SystemPrompt)
@@ -162,7 +164,7 @@ async function createRuntimeWithTools(options: {
     },
     fetchMedia: async () => { throw new Error('unused') },
     openPath: async path => { openedPaths.push(path) },
-  }, 100 * 1024 * 1024, options.fileTransfersOptions)
+  }, options.maxUploadBytes ?? 500 * 1024 * 1024, options.fileTransfersOptions)
 
   const ports = {
     fileCapabilities: owner.capabilities.bind(owner),
@@ -854,7 +856,7 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
     }
   })
 
-  it('enforces per-account concurrent batch count (16) and byte (512 MiB) quotas atomically and reclaims released quota', async () => {
+  it('enforces per-account concurrent batch count (16) and byte (1 GiB) quotas atomically and reclaims released quota', async () => {
     const root = await mkdtemp(join(tmpdir(), 'arkme staging quota '))
     const owner = new FileTransfers(join(root, 'files'), {
       currentUser: async () => 55,
@@ -863,7 +865,7 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
       upload: async () => { throw new Error('unused') },
       send: async () => { throw new Error('unused') },
       fetchMedia: async () => { throw new Error('unused') },
-    }, 300 * 1024 * 1024)
+    }, 500 * 1024 * 1024)
 
     try {
       // 1. Concurrent batch count cap: 20 concurrent agents preparing simultaneously -> at most 16 succeed.
@@ -886,8 +888,8 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
       // Reclaim all 16 batches.
       await Promise.all(batchIds.map(batchId => owner.discardToolStagingBatch(55, batchId)))
 
-      // 2. Concurrent byte reservation cap (512 MiB): two in-flight 220 MiB reservations leave 72 MiB;
-      //    a third concurrent 220 MiB request MUST be rejected before any of them finish streaming.
+      // 2. Concurrent byte reservation cap (1 GiB): two in-flight 450 MiB reservations leave 124 MiB;
+      //    a third concurrent 450 MiB request MUST be rejected before any of them finish streaming.
       let releaseStreams!: () => void
       const gate = new Promise<void>(resolve => { releaseStreams = resolve })
       const delayedStream = async function* (): AsyncGenerator<Uint8Array> {
@@ -898,23 +900,26 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
       const b1 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1'
       const b2 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2'
       const b3 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3'
-      const p1 = owner.createToolStagingSnapshot(55, b1, delayedStream(), { maxBytes: 250 * 1024 * 1024, expectedBytes: 220 * 1024 * 1024 })
-      const p2 = owner.createToolStagingSnapshot(55, b2, delayedStream(), { maxBytes: 250 * 1024 * 1024, expectedBytes: 220 * 1024 * 1024 })
-      // Wait a microtask tick so p1 and p2 acquire their reservations inside the quota lock.
-      await new Promise(resolve => setTimeout(resolve, 25))
-      await expect(owner.createToolStagingSnapshot(55, b3, new Uint8Array(1024), {
-        maxBytes: 250 * 1024 * 1024,
-        expectedBytes: 220 * 1024 * 1024,
-      })).rejects.toMatchObject({ code: 'file-cache-full' })
-
-      releaseStreams()
+      const p1 = owner.createToolStagingSnapshot(55, b1, delayedStream(), { maxBytes: 500 * 1024 * 1024, expectedBytes: 450 * 1024 * 1024 })
+      const p2 = owner.createToolStagingSnapshot(55, b2, delayedStream(), { maxBytes: 500 * 1024 * 1024, expectedBytes: 450 * 1024 * 1024 })
+      try {
+        // Wait a microtask tick so p1 and p2 acquire their reservations inside the quota lock.
+        await new Promise(resolve => setTimeout(resolve, 25))
+        await expect(owner.createToolStagingSnapshot(55, b3, new Uint8Array(1024), {
+          maxBytes: 500 * 1024 * 1024,
+          expectedBytes: 450 * 1024 * 1024,
+        })).rejects.toMatchObject({ code: 'file-cache-full' })
+      } finally {
+        releaseStreams()
+        await Promise.allSettled([p1, p2])
+      }
       await Promise.all([p1, p2])
       await owner.discardToolStagingBatch(55, b1)
       await owner.discardToolStagingBatch(55, b2)
 
       // Quota is fully released and reusable immediately.
       const reused = await owner.createToolStagingSnapshot(55, b3, new Uint8Array(2048), {
-        maxBytes: 250 * 1024 * 1024,
+        maxBytes: 500 * 1024 * 1024,
         expectedBytes: 2048,
       })
       expect(reused.size).toBe(2048)
@@ -2523,4 +2528,127 @@ describe('Markdown text_format across Tools, Host API, SDK, RecordService, ChatS
       await rm(dir, { recursive: true, force: true })
     }
   })
+
+  it('stages a full 500 MiB workspace video file under default 500 MiB file policy while keeping 50 MiB image limit', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'arkme-dsh-stage-500m-'))
+    const workspace = join(dir, 'workspace')
+    await mkdir(workspace, { recursive: true })
+    try {
+      // Verify factory default when maxUploadBytes is omitted.
+      const factoryOwner = createArkmeFileTransfers({
+        directory: join(dir, 'factory-files'),
+        maxUploadBytes: undefined,
+        runtime: {} as never,
+        source: {} as never,
+        media: {} as never,
+        chat: {} as never,
+      })!
+      try {
+        expect(factoryOwner.capabilities().maxFileBytes).toBe(500 * 1024 * 1024)
+        expect(factoryOwner.capabilities().maxImageBytes).toBe(50 * 1024 * 1024)
+      } finally {
+        factoryOwner.dispose()
+        await factoryOwner.settled()
+      }
+
+      const videoSize = 500 * 1024 * 1024
+      const videoPath = join(workspace, 'demo-500m.mp4')
+      const bigPngPath = join(workspace, 'too-big-51m.png')
+      const { open } = await import('node:fs/promises')
+      const fh = await open(videoPath, 'w+')
+      try {
+        const ftyp = Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d])
+        await fh.write(ftyp, 0, ftyp.length, 0)
+        await fh.truncate(videoSize)
+      } finally {
+        await fh.close()
+      }
+      const pngFh = await open(bigPngPath, 'w+')
+      try {
+        await pngFh.write(PNG_MAGIC, 0, PNG_MAGIC.length, 0)
+        await pngFh.truncate(51 * 1024 * 1024)
+      } finally {
+        await pngFh.close()
+      }
+
+      const userIdRef = { current: 77 }
+      const { ctx, owner, mounted } = await createRuntimeWithTools({
+        fileDirectory: join(dir, 'files'),
+        userIdRef,
+      })
+      try {
+        const policy = owner.capabilities()
+        expect(policy.maxFileBytes).toBe(500 * 1024 * 1024)
+        expect(policy.maxImageBytes).toBe(50 * 1024 * 1024)
+
+        const events = sessionEvents([
+          { type: 'user/message', data: { id: 'u-500m', source: { kind: 'user' }, content: [{ type: 'text', text: '帮我暂存 demo-500m.mp4' }] } },
+        ])
+        const agent = {
+          id: SessionId('agent-500m'),
+          session: { header: { cwd: workspace }, get events() { return events } },
+        } as unknown as Agent
+        const signal = new AbortController().signal
+
+        // 51 MiB PNG must still be rejected by the 50 MiB maxImageBytes cap.
+        const rejectedImg = await ctx.tools.execute({
+          callId: CallId('c-51m-img'),
+          name: 'arkme_file_stage',
+          arguments: { workspace_paths: ['too-big-51m.png'] },
+          agent,
+          signal,
+        })
+        expect(rejectedImg.isError).toBe(true)
+
+        // 500 MiB MP4 must succeed through two-step confirmation.
+        const ask = await ctx.tools.execute({
+          callId: CallId('c-500m-1'),
+          name: 'arkme_file_stage',
+          arguments: { workspace_paths: ['demo-500m.mp4'] },
+          agent,
+          signal,
+        })
+        expect(ask.isError).toBe(false)
+        const askText = String(ask.isError ? '' : ask.value)
+        expect(askText).toContain('confirmation_required')
+        expect(askText).toContain('demo-500m.mp4')
+        events.push({
+          type: 'assistant/message',
+          surfaceOp: 'append',
+          data: {
+            turn: 1,
+            step: 1,
+            message: { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: (JSON.parse(askText) as { question: string }).question }] },
+          },
+        })
+        events.push({ type: 'user/message', data: { id: 'u-500m-confirm', source: { kind: 'user' }, content: [{ type: 'text', text: '确认暂存' }] } })
+        const committedRes = await ctx.tools.execute({
+          callId: CallId('c-500m-2'),
+          name: 'arkme_file_stage',
+          arguments: { workspace_paths: ['demo-500m.mp4'] },
+          agent,
+          signal,
+        })
+        expect(committedRes.isError).toBe(false)
+        const committedText = String(committedRes.isError ? '' : committedRes.value)
+        expect(committedText).toContain('demo-500m.mp4')
+        expect(committedText).toContain('arkme-file-v1.')
+        expect(committedText).not.toContain(workspace)
+        const files = await owner.files()
+        expect(files).toHaveLength(1)
+        expect(files[0]).toMatchObject({
+          fileName: 'demo-500m.mp4',
+          size: videoSize,
+          fileKind: 3,
+        })
+        expect(files[0]!.fileRef).toMatch(/^arkme-file-v1\./)
+      } finally {
+        await mounted.dispose()
+        owner.dispose()
+        await owner.settled()
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  }, 60_000)
 })

@@ -199,7 +199,7 @@ export class FileTransfers {
   private static readonly RECEIVED_ACCESS_TOUCH_INTERVAL_MS = 60 * 60_000
   private static readonly TOOL_STAGING_TTL_MS = 15 * 60_000
   private static readonly TOOL_STAGING_MAX_BATCHES_PER_USER = 16
-  private static readonly TOOL_STAGING_MAX_BYTES_PER_USER = 512 * 1024 * 1024
+  private static readonly TOOL_STAGING_MAX_BYTES_PER_USER = 1024 * 1024 * 1024
   private static readonly TOOL_STAGING_HEAD_BYTES = 4096
   private static readonly TOOL_STAGING_PRUNE_SCAN_LIMIT = 256
   private static readonly TOOL_STAGING_CONSUMED_HISTORY_LIMIT = 1024
@@ -642,7 +642,7 @@ export class FileTransfers {
       await this.prune(userId, state)
       const ordinaryFiles = Object.values(state.files).filter(file => file.longArticle !== true)
       const used = ordinaryFiles.reduce((sum, file) => sum + file.size, 0)
-      if (!longArticle && used + metadata.size > Math.max(this.policy.maxFileBytes, 1024 * 1024 * 1024)) {
+      if (!longArticle && used + metadata.size > Math.max(this.policy.maxFileBytes * 3, 1024 * 1024 * 1024)) {
         throw fail('file-cache-full', '本地附件空间不足，请移除不再需要的草稿或失败任务')
       }
       const info = await stat(temporaryPath)
@@ -1278,7 +1278,7 @@ export class FileTransfers {
         const used = Object.values(state.files)
           .filter(file => file.longArticle !== true)
           .reduce((sum, file) => sum + file.size, 0)
-        if (used + batchSize > Math.max(this.policy.maxFileBytes, 1024 * 1024 * 1024)) {
+        if (used + batchSize > Math.max(this.policy.maxFileBytes * 3, 1024 * 1024 * 1024)) {
           throw fail('file-cache-full', '本地附件空间不足，请移除不再需要的草稿或失败任务')
         }
         await this.assertUser(batch.expectedUserId, signal)

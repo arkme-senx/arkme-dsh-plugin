@@ -25,7 +25,7 @@ import { ArkmePluginError } from './services/service.js'
 const execFileAsync = promisify(execFile)
 
 export const DSH_FILE_STAGE_CONFIRMATION_TTL_MS = 10 * 60_000
-export const DSH_FILE_STAGE_MAX_BATCH_BYTES = 500 * 1024 * 1024
+export const DSH_FILE_STAGE_MAX_BATCH_BYTES = 1024 * 1024 * 1024
 const MAX_SESSION_ATTACHMENT_LIST = 50
 const MAX_WORKSPACE_PATH_LENGTH = 1024
 const READ_CHUNK_BYTES = 64 * 1024

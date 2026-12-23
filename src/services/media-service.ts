@@ -126,6 +126,7 @@ interface ArkmePreparedUpload {
   upload_headers?: unknown
   upload_mode?: unknown
   multipart_part_size?: unknown
+  multipart_part_count?: unknown
   multipart_parts?: unknown
 }
 
@@ -569,7 +570,7 @@ export class MediaService {
     if (this.runtime.config.richMediaSendEnabled === false) {
       throw new ArkmePluginError('rich-content-disabled', '文件上传已被插件配置关闭', false, 403)
     }
-    const maxBytes = this.runtime.config.maxUploadBytes ?? 100 * 1024 * 1024
+    const maxBytes = this.runtime.config.maxUploadBytes ?? 500 * 1024 * 1024
     if (!Number.isSafeInteger(metadata.size) || metadata.size <= 0 || metadata.size > maxBytes
       || !/^[a-f0-9]{64}$/.test(metadata.sha256) || metadata.fileName.trim() === '') {
       throw new ArkmePluginError('upload-metadata-invalid', '文件为空、过大或元数据无效', false, 400)
@@ -645,37 +646,151 @@ export class MediaService {
           storageETag = response.headers.get('etag') ?? ''
         } else {
           const partSize = Math.trunc(numberValue(prepared!.multipart_part_size))
-          const parts = listValue(prepared!.multipart_parts).map(objectValue)
-          if (partSize <= 0 || parts.length === 0) throw new ArkmePluginError('upload-parts-missing', '分片上传参数缺失', true, 502)
-          const handle = await openFile(filePath, 'r')
-          try {
-            for (const part of parts) {
-              options.signal?.throwIfAborted()
+          const expectedPartCount = partSize > 0 ? Math.ceil(metadata.size / partSize) : 0
+          const declaredPartCount = Math.trunc(numberValue(prepared!.multipart_part_count))
+          if (partSize <= 0 || partSize > 64 * 1024 * 1024 || expectedPartCount <= 0 || expectedPartCount > 10_000
+            || (declaredPartCount !== 0 && declaredPartCount !== expectedPartCount)) {
+            throw new ArkmePluginError('upload-parts-missing', '分片上传参数缺失', true, 502)
+          }
+          type SignedPart = { uploadUrl: string; headers: Record<string, string> }
+          const signedParts = new Map<number, SignedPart>()
+          const recordSignedParts = (rawParts: unknown): Set<number> => {
+            const recorded = new Set<number>()
+            for (const raw of listValue(rawParts)) {
+              const part = objectValue(raw)
               const partNumber = Math.trunc(numberValue(part.part_number))
               const uploadUrl = stringValue(part.upload_url).trim()
+              if (partNumber <= 0 || partNumber > expectedPartCount || uploadUrl === '') {
+                throw new ArkmePluginError('upload-part-invalid', '分片上传参数无效', true, 502)
+              }
+              const headers = Object.fromEntries(Object.entries(objectValue(part.upload_headers)).map(([key, value]) => [key, stringValue(value)]))
+              signedParts.set(partNumber, { uploadUrl, headers })
+              recorded.add(partNumber)
+            }
+            return recorded
+          }
+          recordSignedParts(prepared!.multipart_parts)
+          const signParts = async (partNumbers: number[], activeSignal?: AbortSignal): Promise<void> => {
+            if (partNumbers.length === 0) return
+            const activeSession = await this.runtime.requireSession()
+            if (options.expectedUserId !== undefined && activeSession.userId !== options.expectedUserId) {
+              throw new ArkmePluginError('file-account-changed', '账号已切换，本次上传已取消', false, 409)
+            }
+            for (let index = 0; index < partNumbers.length; index += 200) {
+              activeSignal?.throwIfAborted()
+              const batch = partNumbers.slice(index, index + 200)
+              const signed = await this.runtime.authenticatedPost<Record<string, unknown>>(
+                '/api/v1/files/multipart/parts/sign',
+                { upload_session_uid: uploadSessionUid, part_numbers: batch },
+                activeSession,
+                activeSignal,
+              )
+              const refreshed = recordSignedParts(signed.parts)
+              if (batch.some(partNumber => !refreshed.has(partNumber))) {
+                throw new ArkmePluginError('upload-parts-missing', '分片上传签名缺失', true, 502)
+              }
+            }
+          }
+          const initialMissing: number[] = []
+          for (let n = 1; n <= expectedPartCount; n++) {
+            if (!signedParts.has(n)) initialMissing.push(n)
+          }
+          if (initialMissing.length > 0) {
+            await signParts(initialMissing, options.signal)
+          }
+          if (signedParts.size !== expectedPartCount) {
+            throw new ArkmePluginError('upload-parts-missing', '分片上传参数缺失', true, 502)
+          }
+          const partResults: Array<{ part_number: number; etag: string } | undefined> = new Array(expectedPartCount)
+          let nextPartNumber = 1
+          let uploadedBytes = 0
+          const partAbort = new AbortController()
+          const onOuterAbort = () => partAbort.abort(options.signal?.reason)
+          if (options.signal?.aborted) partAbort.abort(options.signal.reason)
+          else options.signal?.addEventListener('abort', onOuterAbort, { once: true })
+          const handle = await openFile(filePath, 'r')
+          try {
+            const uploadOnePart = async (partNumber: number): Promise<void> => {
               const offset = (partNumber - 1) * partSize
               const length = Math.min(partSize, metadata.size - offset)
-              if (partNumber <= 0 || uploadUrl === '' || length <= 0) throw new ArkmePluginError('upload-part-invalid', '分片上传参数无效', true, 502)
+              if (length <= 0) throw new ArkmePluginError('upload-part-invalid', '分片上传参数无效', true, 502)
               const buffer = Buffer.allocUnsafe(length)
-              const read = await handle.read(buffer, 0, length, offset)
-              if (read.bytesRead !== length) throw new ArkmePluginError('upload-part-read-failed', '读取上传分片失败', true, 500)
-              const response = await this.runtime.fetchImpl(uploadUrl, {
-                method: 'PUT',
-                headers: Object.fromEntries(Object.entries(objectValue(part.upload_headers)).map(([key, value]) => [key, stringValue(value)])),
-                body: buffer,
-                redirect: 'error',
-                ...(options.signal === undefined ? {} : { signal: options.signal }),
-              })
-              if (!response.ok) throw new ArkmePluginError('upload-storage-failed', `对象存储分片上传失败（${String(response.status)}）`, true, 502)
-              completedParts.push({ part_number: partNumber, etag: response.headers.get('etag') ?? '' })
-              progress('uploading', Math.min(metadata.size, offset + length))
+              let bytesReadTotal = 0
+              while (bytesReadTotal < length) {
+                partAbort.signal.throwIfAborted()
+                const read = await handle.read(buffer, bytesReadTotal, length - bytesReadTotal, offset + bytesReadTotal)
+                if (read.bytesRead <= 0) throw new ArkmePluginError('upload-part-read-failed', '读取上传分片失败', true, 500)
+                bytesReadTotal += read.bytesRead
+              }
+              let resigned = false
+              while (true) {
+                partAbort.signal.throwIfAborted()
+                const signed = signedParts.get(partNumber)
+                if (signed === undefined) throw new ArkmePluginError('upload-part-invalid', '分片上传参数无效', true, 502)
+                const response = await this.runtime.fetchImpl(signed.uploadUrl, {
+                  method: 'PUT',
+                  headers: signed.headers,
+                  body: buffer,
+                  redirect: 'error',
+                  signal: partAbort.signal,
+                })
+                await response.body?.cancel().catch(() => undefined)
+                if (response.ok) {
+                  partResults[partNumber - 1] = { part_number: partNumber, etag: response.headers.get('etag') ?? '' }
+                  uploadedBytes += length
+                  progress('uploading', Math.min(metadata.size, uploadedBytes))
+                  return
+                }
+                if (response.status === 403 && !resigned) {
+                  resigned = true
+                  await signParts([partNumber], partAbort.signal)
+                  continue
+                }
+                throw new ArkmePluginError('upload-storage-failed', `对象存储分片上传失败（${String(response.status)}）`, true, 502)
+              }
             }
-          } finally { await handle.close() }
+            const workerCount = Math.min(3, expectedPartCount)
+            let hasFirstError = false
+            let firstError: unknown
+            const workers = Array.from({ length: workerCount }, async () => {
+              try {
+                while (true) {
+                  partAbort.signal.throwIfAborted()
+                  const current = nextPartNumber
+                  if (current > expectedPartCount) return
+                  nextPartNumber = current + 1
+                  await uploadOnePart(current)
+                }
+              } catch (error) {
+                if (!hasFirstError) {
+                  hasFirstError = true
+                  firstError = error
+                }
+                if (!partAbort.signal.aborted) partAbort.abort(error)
+                throw error
+              }
+            })
+            const settled = await Promise.allSettled(workers)
+            options.signal?.throwIfAborted()
+            if (hasFirstError) throw firstError
+            const rejected = settled.find((item): item is PromiseRejectedResult => item.status === 'rejected')
+            if (rejected !== undefined) {
+              partAbort.abort(rejected.reason)
+              throw rejected.reason
+            }
+          } finally {
+            options.signal?.removeEventListener('abort', onOuterAbort)
+            await handle.close()
+          }
+          for (const item of partResults) {
+            if (item === undefined) throw new ArkmePluginError('upload-parts-missing', '分片上传结果不完整', true, 502)
+            completedParts.push(item)
+          }
         }
       }
       uploadPhase = 'completing'
-      if (options.expectedUserId !== undefined
-        && (await this.runtime.requireSession()).userId !== options.expectedUserId) {
+      const completionSession = await this.runtime.requireSession()
+      if (options.expectedUserId !== undefined && completionSession.userId !== options.expectedUserId) {
         throw new ArkmePluginError('file-account-changed', '账号已切换，本次上传已取消', false, 409)
       }
       progress('completing', metadata.size)
@@ -687,7 +802,7 @@ export class MediaService {
         await options.completionRecovery.save(completion)
         completionPersisted = true
       }
-      const completeDeadline = Date.now() + 90_000
+      const completeDeadline = Date.now() + (metadata.size > 100 * 1024 * 1024 ? 180_000 : 90_000)
       let sendAllowProcessing = usedContentBlob
       let consecutiveTransientErrors = 0
       let completed: Record<string, unknown>
@@ -697,7 +812,7 @@ export class MediaService {
           completed = await this.runtime.authenticatedPost<Record<string, unknown>>(
             '/api/v1/files/complete-upload',
             sendAllowProcessing ? { ...completion, allow_processing: true } : { ...completion },
-            session,
+            completionSession,
             options.signal,
           )
           consecutiveTransientErrors = 0

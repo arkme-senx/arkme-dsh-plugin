@@ -4,7 +4,7 @@
 
 ## 1. 背景与定位
 
-1. **DSH 传图/传文件 64 KiB 限制**：`arkme_file_prepare` 基于内联 Base64 参数，硬上限为 `64 KiB`（`ARKME_TOOL_FILE_MAX_BYTES`），而底层 `FileTransfers` 实际支持单图 50 MiB、单文件 100 MiB、单批 9 个。通过新增 Host 侧安全暂存工具 `arkme_file_stage` + `arkme_files_list(include_session_attachments=true)`，让 DSH 在不暴露宿主路径与不泄露缩略图字节的前提下复用 `FileTransfers` 全量能力。
+1. **DSH 传图/传文件 64 KiB 限制**：`arkme_file_prepare` 基于内联 Base64 参数，硬上限为 `64 KiB`（`ARKME_TOOL_FILE_MAX_BYTES`），而底层 `FileTransfers` 默认支持单图 50 MiB、单文件/视频 500 MiB、单批 9 个。通过新增 Host 侧安全暂存工具 `arkme_file_stage` + `arkme_files_list(include_session_attachments=true)`，让 DSH 在不暴露宿主路径与不泄露缩略图字节的前提下复用 `FileTransfers` 全量能力。
 2. **即我 Markdown 写入打通**：`arkme_record_create`、`arkme_text_send`、`arkme_files_send` 以及对应 Host API（`records.create`、`source.send-text`、`files.send`）与公开 SDK（`sdk.createText`、`sdk.sendText`、`sdk.sendFiles`）补齐可选 `text_format?: "plain" | "markdown"`（默认仍为 `"plain"`，严禁猜测历史纯文本格式），统一共用 `config.markdownQuickNotesEnabled` 门禁、`markdownTextSendV1` SDK 能力位协商与 `arkmeMarkdownHashTagRanges` / `arkmeRichContentPayload` 编码语义。
 
 ## 2. 安全边界与产品红线
@@ -14,7 +14,7 @@
   2. `workspace_paths`：仅允许当前 Agent 会话工作区（`agent.session.header.cwd`）内的相对文件路径，禁止 `..`/绝对路径/`~`/敏感凭据路径（`.git`/`.ssh`/`.env*`/`*.pem`/`*.key` 等）。采用内核句柄绑定边界校验：Linux 通过 `/proc/self/fd/<dirfd>/<segment>` 逐级 `O_NOFOLLOW | O_DIRECTORY` 遍历并核验 `readlink('/proc/self/fd/<fd>')`；macOS 逐级以 `O_NOFOLLOW | O_DIRECTORY` 持有全部祖先目录句柄、以 `O_NOFOLLOW | O_NONBLOCK` 打开末级文件并通过 `/usr/sbin/lsof -Fftn0` 核验 XNU 内核 vnode 路径（阻断祖先目录替换/ABA 竞态），读取完成后再次核验句柄边界；无法提供同等内核保证的平台显式拒绝 `workspace_paths`（`file-stage-workspace-unsupported`）。
 - **Host 两段式确认、防 TOCTOU、并发配额与生命周期回收**：
   - `arkme_file_stage` 强制纳入 `CORE_CONFIRMATION_TOOLS` 并挂载 `withArkmeConfirmationContext`（含 `onDiscard` 回调）。
-  - `prepare` 阶段在 `FileTransfers` 内按账号加锁原子预留批次数（≤16）与字节配额（≤512 MiB），将来源流式写入私有目录 `.tool-staging/<userId>/<batchId>/<snapshotId>.snap`（`0o700`/`0o600`）并计算 SHA-256；每批次挂 `unref()` TTL 定时清理，`resume()` 时执行有界启动清扫；确认框架在丢弃/覆盖/过期/析构时立即回调 `onDiscard` 释放。
+  - `prepare` 阶段在 `FileTransfers` 内按账号加锁原子预留批次数（≤16）与字节配额（≤1 GiB），将来源流式写入私有目录 `.tool-staging/<userId>/<batchId>/<snapshotId>.snap`（`0o700`/`0o600`）并计算 SHA-256；每批次挂 `unref()` TTL 定时清理，`resume()` 时执行有界启动清扫；确认框架在丢弃/覆盖/过期/析构时立即回调 `onDiscard` 释放。
   - 仅在收到后续真实直接用户消息（`source.kind === 'user'`）确认后，`execute` 对每个快照以单次打开的 `FileHandle`（`O_NOFOLLOW | O_NONBLOCK`）完成流式拷贝到隔离目标路径与 SHA-256 核验，全部就绪后在单次 `exclusive` 事务内复核账号并一次性持久化 `state.files`；任一步骤失败均按 `expectedUserId` 回滚全部新写文件并清理批次。
   - **模型侧输出零路径零缩略图**：所有媒体工具输出统一经过白名单投影 `safeToolLocalFile` / `safeFileSendTask`，剥离 `inlinePhotoPreview`（保留给内置 UI 与上传链路），全部原生 `fs` 异常统一映射为不含宿主绝对路径的 `ArkmePluginError`。
 - **Markdown、群聊 Bot 提及与离线 SQLite 一致性**：

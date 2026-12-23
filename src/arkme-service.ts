@@ -1963,7 +1963,7 @@ recordingAnalysisV1: true,
           maxRelatedRecordingPageSize: MAX_ARKME_RELATED_RECORDING_PAGE_SIZE,
           maxRelatedRecordingCursorLength: MAX_ARKME_RELATED_RECORDING_CURSOR_LENGTH,
         } : {}),
-        maxUploadBytes: this.config.maxUploadBytes ?? 100 * 1024 * 1024,
+        maxUploadBytes: this.config.maxUploadBytes ?? 500 * 1024 * 1024,
       },
     }
   }

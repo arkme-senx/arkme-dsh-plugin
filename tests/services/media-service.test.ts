@@ -814,3 +814,278 @@ it('skips locked rows on search audio while issueSnapshotAudioMedia bypasses 1s 
   )).rejects.toMatchObject({ code: 'record-unavailable', httpStatus: 404, retryable: false })
   expect(fetchImpl).toHaveBeenCalledTimes(5)
 })
+
+it('uploads a 500 MiB video via concurrent 8 MiB multipart parts with multi-batch signing, 403 URL expiry re-sign, and c_blob_v1 processing completion', async () => {
+  const { mkdtemp, open, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = await mkdtemp(join(tmpdir(), 'arkme-media-500m-'))
+  try {
+    const fileSize = 500 * 1024 * 1024 // exact 500 MiB = 63 x 8 MiB parts (62 x 8 MiB + 1 x 4 MiB)
+    const partSize = 8 * 1024 * 1024
+    const expectedParts = Math.ceil(fileSize / partSize)
+    const filePath = join(dir, 'clip-500m.mp4')
+    const handle = await open(filePath, 'w+')
+    try {
+      const ftyp = Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d])
+      await handle.write(ftyp, 0, ftyp.length, 0)
+      await handle.truncate(fileSize)
+      const tail = Buffer.from('500m-video-tail!')
+      await handle.write(tail, 0, tail.length, fileSize - tail.length)
+    } finally {
+      await handle.close()
+    }
+
+    const sessions: ArkmeSessionStore = {
+      async read() { return { userId: 42, accessToken: 'tok', refreshToken: 'ref' } },
+      async write() {},
+      async delete() {},
+    }
+    const signCalls: number[][] = []
+    let part3ExpiredOnce = false
+    let activePuts = 0
+    let maxActivePuts = 0
+    let putBytesTotal = 0
+    let completePolls = 0
+    let completedPartsReceived: Array<{ part_number: number; etag: string }> = []
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/api/v1/files/prepare-upload')) {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+        expect(body.planned_size).toBe(fileSize)
+        expect(body.upload_mode).toBe(2)
+        expect(body.file_kind).toBe(3)
+        // Return only the first 50 parts initially to prove automatic multi-batch /multipart/parts/sign backfill.
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            upload_session_uid: 'sess-500m',
+            upload_mode: 2,
+            multipart_part_size: partSize,
+            multipart_part_count: expectedParts,
+            multipart_parts: Array.from({ length: 50 }, (_, idx) => ({
+              part_number: idx + 1,
+              upload_url: `https://oss.test/part/${idx + 1}?v=1`,
+              upload_headers: { 'x-test-part': String(idx + 1) },
+            })),
+          },
+        }), { status: 200 })
+      }
+      if (url.endsWith('/api/v1/files/multipart/parts/sign')) {
+        const body = JSON.parse(String(init?.body)) as { upload_session_uid: string; part_numbers: number[] }
+        expect(body.upload_session_uid).toBe('sess-500m')
+        signCalls.push(body.part_numbers)
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            parts: body.part_numbers.map(n => ({
+              part_number: n,
+              upload_url: `https://oss.test/part/${n}?v=2`,
+              upload_headers: { 'x-test-part': String(n) },
+            })),
+          },
+        }), { status: 200 })
+      }
+      if (url.startsWith('https://oss.test/part/')) {
+        activePuts++
+        maxActivePuts = Math.max(maxActivePuts, activePuts)
+        try {
+          const match = /\/part\/(\d+)\?v=(\d+)/.exec(url)
+          const partNum = Number(match?.[1] ?? 0)
+          const ver = Number(match?.[2] ?? 1)
+          if (partNum === 3 && ver === 1 && !part3ExpiredOnce) {
+            part3ExpiredOnce = true
+            return new Response('Expired', { status: 403 })
+          }
+          const buf = init?.body as Uint8Array
+          putBytesTotal += buf.byteLength
+          await new Promise(resolve => setTimeout(resolve, 2))
+          return new Response('', { status: 200, headers: { etag: `"etag-${partNum}-v${ver}"` } })
+        } finally {
+          activePuts--
+        }
+      }
+      if (url.endsWith('/api/v1/files/complete-upload')) {
+        completePolls++
+        const body = JSON.parse(String(init?.body)) as { uploaded_size: number; multipart_parts: Array<{ part_number: number; etag: string }> }
+        expect(body.uploaded_size).toBe(fileSize)
+        completedPartsReceived = body.multipart_parts
+        if (completePolls === 1) {
+          return new Response(JSON.stringify({
+            code: 0,
+            data: { completion_status: 'processing', retry_after_ms: 10 },
+          }), { status: 200 })
+        }
+        return new Response(JSON.stringify({
+          code: 0,
+          data: { file_asset_uid: 'asset-500m-ok', mime_type: 'video/mp4', size: fileSize },
+        }), { status: 200 })
+      }
+      throw new Error(`unexpected url: ${url}`)
+    }) as typeof fetch
+
+    const runtime = new ServiceRuntime({ ...config, richMediaSendEnabled: true }, sessions, {} as StateStore, fetchImpl)
+    try {
+      const media = new MediaService(runtime, new ProfileService(runtime), {} as never, {} as never)
+      const progressEvents: number[] = []
+      const uploaded = await media.uploadLocalFile(
+        filePath,
+        {
+          size: fileSize,
+          sha256: 'a'.repeat(64),
+          mimeType: 'video/mp4',
+          fileName: 'clip-500m.mp4',
+          fileKind: 3,
+        },
+        {
+          expectedUserId: 42,
+          onProgress: p => { if (p.phase === 'uploading') progressEvents.push(p.sentBytes) },
+        },
+      )
+      expect(uploaded).toMatchObject({ fileAssetUid: 'asset-500m-ok', size: fileSize, fileKind: 3 })
+      expect(putBytesTotal).toBe(fileSize)
+      expect(maxActivePuts).toBeGreaterThanOrEqual(2)
+      expect(maxActivePuts).toBeLessThanOrEqual(3)
+      // Multi-batch sign for parts 51..63 + single 403 re-sign for part 3.
+      expect(signCalls).toContainEqual(Array.from({ length: 13 }, (_, idx) => idx + 51))
+      expect(signCalls).toContainEqual([3])
+      expect(completedPartsReceived).toHaveLength(expectedParts)
+      expect(completedPartsReceived.map(p => p.part_number)).toEqual(Array.from({ length: expectedParts }, (_, i) => i + 1))
+      expect(completedPartsReceived[2]).toEqual({ part_number: 3, etag: '"etag-3-v2"' })
+      expect(progressEvents.at(-1)).toBe(fileSize)
+      for (let i = 1; i < progressEvents.length; i++) {
+        expect(progressEvents[i]!).toBeGreaterThanOrEqual(progressEvents[i - 1]!)
+      }
+      // Rejects 500 MiB + 1 byte under default 500 MiB limit.
+      await expect(media.uploadLocalFile(
+        filePath,
+        { size: fileSize + 1, sha256: 'a'.repeat(64), mimeType: 'video/mp4', fileName: 'too-big.mp4', fileKind: 3 },
+        { expectedUserId: 42 },
+      )).rejects.toMatchObject({ code: 'upload-metadata-invalid' })
+    } finally {
+      runtime.dispose()
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}, 30_000)
+
+it('preserves root multipart upload error when sibling workers abort and rejects incomplete re-sign responses', async () => {
+  const { mkdtemp, open, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = await mkdtemp(join(tmpdir(), 'arkme-media-500m-err-'))
+  try {
+    const fileSize = 24 * 1024 * 1024 // 3 x 8 MiB parts -> triggers upload_mode=2 with 3 workers
+    const partSize = 8 * 1024 * 1024
+    const filePath = join(dir, 'err.mp4')
+    const handle = await open(filePath, 'w+')
+    try {
+      await handle.truncate(fileSize)
+    } finally {
+      await handle.close()
+    }
+    const sessions: ArkmeSessionStore = {
+      async read() { return { userId: 42, accessToken: 'tok', refreshToken: 'ref' } },
+      async write() {},
+      async delete() {},
+    }
+
+    // Case 1: Worker 2 fails with 500 while Worker 1 is still pending -> must abort Worker 1 and surface upload-storage-failed (not AbortError).
+    let abortCalled = false
+    const fetchWorkerFail = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/api/v1/files/prepare-upload')) {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            upload_session_uid: 'sess-err-1',
+            upload_mode: 2,
+            multipart_part_size: partSize,
+            multipart_part_count: 3,
+            multipart_parts: [1, 2, 3].map(n => ({ part_number: n, upload_url: `https://oss.test/e1/${n}`, upload_headers: {} })),
+          },
+        }), { status: 200 })
+      }
+      if (url === 'https://oss.test/e1/1') {
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            abortCalled = true
+            reject(new DOMException('aborted', 'AbortError'))
+          }, { once: true })
+        })
+      }
+      if (url === 'https://oss.test/e1/2') {
+        await new Promise(resolve => setTimeout(resolve, 10))
+        return new Response('Storage error', { status: 500 })
+      }
+      if (url === 'https://oss.test/e1/3') {
+        return new Response('', { status: 200, headers: { etag: '"e3"' } })
+      }
+      if (url.endsWith('/api/v1/files/abort-upload')) {
+        return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 })
+      }
+      throw new Error(`unexpected url: ${url}`)
+    }) as typeof fetch
+
+    const runtime1 = new ServiceRuntime({ ...config, richMediaSendEnabled: true }, sessions, {} as StateStore, fetchWorkerFail)
+    try {
+      const media = new MediaService(runtime1, new ProfileService(runtime1), {} as never, {} as never)
+      await expect(media.uploadLocalFile(
+        filePath,
+        { size: fileSize, sha256: 'b'.repeat(64), mimeType: 'video/mp4', fileName: 'err.mp4', fileKind: 3 },
+        { expectedUserId: 42 },
+      )).rejects.toMatchObject({ code: 'upload-storage-failed' })
+      expect(abortCalled).toBe(true)
+    } finally {
+      runtime1.dispose()
+    }
+
+    // Case 2: 403 triggers /multipart/parts/sign, server omits requested part -> must fail with upload-parts-missing rather than looping stale URL.
+    let part1Puts = 0
+    const fetchIncompleteSign = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.endsWith('/api/v1/files/prepare-upload')) {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            upload_session_uid: 'sess-err-2',
+            upload_mode: 2,
+            multipart_part_size: partSize,
+            multipart_part_count: 3,
+            multipart_parts: [1, 2, 3].map(n => ({ part_number: n, upload_url: `https://oss.test/e2/${n}`, upload_headers: {} })),
+          },
+        }), { status: 200 })
+      }
+      if (url === 'https://oss.test/e2/1') {
+        part1Puts++
+        return new Response('Expired', { status: 403 })
+      }
+      if (url.startsWith('https://oss.test/e2/')) {
+        return new Response('', { status: 200, headers: { etag: '"ok"' } })
+      }
+      if (url.endsWith('/api/v1/files/multipart/parts/sign')) {
+        return new Response(JSON.stringify({ code: 0, data: { parts: [] } }), { status: 200 })
+      }
+      if (url.endsWith('/api/v1/files/abort-upload')) {
+        return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 })
+      }
+      throw new Error(`unexpected url: ${url}`)
+    }) as typeof fetch
+
+    const runtime2 = new ServiceRuntime({ ...config, richMediaSendEnabled: true }, sessions, {} as StateStore, fetchIncompleteSign)
+    try {
+      const media = new MediaService(runtime2, new ProfileService(runtime2), {} as never, {} as never)
+      await expect(media.uploadLocalFile(
+        filePath,
+        { size: fileSize, sha256: 'b'.repeat(64), mimeType: 'video/mp4', fileName: 'err.mp4', fileKind: 3 },
+        { expectedUserId: 42 },
+      )).rejects.toMatchObject({ code: 'upload-parts-missing' })
+      expect(part1Puts).toBe(1)
+    } finally {
+      runtime2.dispose()
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
