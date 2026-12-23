@@ -1207,6 +1207,8 @@ it('preserves root multipart upload error when sibling workers abort and rejects
     const sessionAllowUntil = virtualNow + 2 * 60 * 60_000
     const uploadedParts = new Map<number, number>()
     const clockSignCalls: number[][] = []
+    let releaseAfterPart1!: () => void
+    const part1Completed = new Promise<void>(resolve => { releaseAfterPart1 = resolve })
     const fetchClock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       if (url.endsWith('/api/v1/files/prepare-upload')) {
@@ -1251,11 +1253,17 @@ it('preserves root multipart upload error when sibling workers abort and rejects
         const match = /\/clk\/(\d+)\?exp=(\d+)/.exec(url)
         const partNum = Number(match?.[1] ?? 0)
         const exp = Number(match?.[2] ?? 0)
+        // Deterministically serialize sibling parts behind part 1 so concurrent workers cannot all finish
+        // before virtualNow advances past the 10-minute part URL TTL.
+        if (partNum !== 1) {
+          await part1Completed
+        }
         if (virtualNow >= exp) return new Response('Expired', { status: 403 })
         uploadedParts.set(partNum, (uploadedParts.get(partNum) ?? 0) + 1)
         if (partNum === 1) {
           // Simulate slow broadband: 11 minutes elapse after part 1 finishes (past 10m URL TTL, inside 2h session).
           virtualNow += 11 * 60_000
+          releaseAfterPart1()
         }
         return new Response('', { status: 200, headers: { etag: `"clk-${partNum}"` } })
       }

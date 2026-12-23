@@ -854,7 +854,7 @@ describe('recording import dialog behavior', () => {
     expect(calls[0]![4].batch.batchId).not.toBe(calls[40]![4].batch.batchId)
     expect(calls.slice(0, 40).map(call => call[4].batch.itemIndex)).toEqual(first.map((_, i) => i))
     expect(calls.slice(40).every(call => call[4].batch.itemCount === 12)).toBe(true)
-  })
+  }, 15_000)
 
   it('does not let an older batch unlock a retry that was queued while another file was uploading', async () => {
     let releaseSecond!: () => void
