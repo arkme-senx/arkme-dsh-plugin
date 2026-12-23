@@ -305,6 +305,45 @@ export class ContactDirectoryService {
     })
   }
 
+  async mintContactRefForUser(
+    targetUserId: number,
+    displayName: string,
+    signal?: AbortSignal,
+  ): Promise<{ contactRef: string; displayName: string; avatarRef?: string }> {
+    const session = await this.runtime.requireSession()
+    const cleanUid = Math.trunc(targetUserId)
+    if (!Number.isSafeInteger(cleanUid) || cleanUid <= 0) {
+      throw new ArkmePluginError('directory-contact-invalid', '联系人标识无效', false, 400)
+    }
+    const nowMillis = Date.now()
+    for (const [existingRef, existing] of this.contactRefs) {
+      if (existing.viewerUserId === session.userId && existing.targetUserId === cleanUid && existing.expiresAtMillis > nowMillis) {
+        return {
+          contactRef: existingRef,
+          displayName: existing.displayName || displayName || '联系人',
+          ...(existing.avatarRef === undefined ? {} : { avatarRef: existing.avatarRef }),
+        }
+      }
+    }
+    const publicProfile = (await this.profile.publicProfileSummariesByUserIds([cleanUid], session, signal)).get(cleanUid)
+    const identity = await this.contactIdentity(cleanUid, '', publicProfile, session, displayName)
+    const contactRef = `arkme-directory-contact-v1.${randomUUID()}`
+    const entry: ContactDirectoryRefEntry = {
+      viewerUserId: session.userId,
+      targetUserId: cleanUid,
+      displayNameSnapshot: displayName || identity.displayName || '联系人',
+      ...identity,
+      expiresAtMillis: nowMillis + CONTACT_DIRECTORY_REF_TTL_MS,
+    }
+    this.contactRefs.set(contactRef, entry)
+    this.pruneContactRefs()
+    return {
+      contactRef,
+      displayName: entry.displayName,
+      ...(entry.avatarRef === undefined ? {} : { avatarRef: entry.avatarRef }),
+    }
+  }
+
   async openGroupChat(sourceRef: string, signal?: AbortSignal): Promise<ArkmeSourceItem> {
     if (signal?.aborted) throw new DOMException('The operation was aborted', 'AbortError')
     const session = await this.runtime.requireSession()

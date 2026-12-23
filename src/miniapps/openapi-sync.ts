@@ -961,6 +961,12 @@ export interface ArkmeMiniAppSDK {
       /** High-sensitivity Team Intake administration mutations such as projects, knowledge docs, intake specs, form bindings, and connector tokens (requires team_intake:manage + team_intake:read, range=selected_teams|all; team admins only). */
       manage(params: { action: string; payload?: Record<string, unknown> }): Promise<Record<string, unknown>>
     }
+    contacts: {
+      /** Official system Contacts read-only queries (requires trust_tier="system", system_slug="contacts", scope="system:contacts", range="all"). */
+      query(params: { action: string; payload?: Record<string, unknown> }): Promise<Record<string, unknown>>
+      /** Official system Contacts mutations (requires trust_tier="system", system_slug="contacts", scope="system:contacts", range="all"). */
+      mutate(params: { action: string; payload?: Record<string, unknown> }): Promise<Record<string, unknown>>
+    }
     wechatImport: {
       /** Read-only queries against the signed-in account's imported WeChat archive (requires wechat_import:read, range=all). */
       query(params: { action: string; params?: Record<string, unknown> }): Promise<Record<string, unknown>>
@@ -973,6 +979,10 @@ export interface ArkmeMiniAppSDK {
       /** Management operations such as two-step rollback preview/execute on DingTalk archive batches (requires dingtalk_archive:manage + dingtalk_archive:read, range=all). */
       manage(params: { action: string; params?: Record<string, unknown> }): Promise<Record<string, unknown>>
     }
+  }
+  host?: {
+    getSupportedActions(): Promise<{ actions: string[] }>
+    dispatchAction(params: { action: string; payload?: Record<string, unknown>; dismiss?: boolean }): Promise<{ status: string; invalidated_scopes?: string[] }>
   }
   room: {
     getContext(): Promise<MiniAppRoomContext>
