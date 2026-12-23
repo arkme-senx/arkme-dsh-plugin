@@ -10,6 +10,8 @@ import { createPortal } from 'react-dom'
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
 import { ArkmeFloatingArkoCompanion, trackDesktopMiniAppOverlayMount } from './ArkmeFloatingArkoCompanion.js'
 import { ArkmeMiniAppWindowHeader } from './ArkmeMiniAppWindowHeader.js'
+import { ArkmeTimelineDetailDrawer } from './ArkmeNoteDetails.js'
+import { withArkmeReadDeadline } from './read-deadline.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { callArkme } from './api.js'
 import { arkmeAuthStore } from './auth-store.js'
@@ -26,7 +28,7 @@ import type {
   ArkmeMiniAppNotificationRule,
   ArkmeMiniAppNotificationRulesResult,
 } from '../miniapp-notification-contract.js'
-import type { ArkmeSourceItem, ArkmeTeam } from '../types.js'
+import type { ArkmeSourceItem, ArkmeTeam, ArkmeTimelineItem } from '../types.js'
 import {
   computeMiniAppAuditScore,
   sanitizeLiveDomAuditSnapshot,
@@ -337,6 +339,13 @@ const SCOPE_LABELS: Record<string, { title: string; highRisk?: boolean; official
     highRisk: true,
     disclosure: '允许此小程序修改事件识别数据渠道、切换或启停事件分析模型以及触发历史校准（操作可能消耗 AI 额度）。',
   },
+  'entity:read': { title: '读取已识别实体、详情与相关快记' },
+  'entity:write': { title: '编辑实体分类别名热词及删除拉黑实体' },
+  'entity:manage': {
+    title: '整理历史实体、执行智能归并与撤销（高敏感）',
+    highRisk: true,
+    disclosure: '允许此小程序启动历史实体 AI 深度体检、执行可撤销批量整理、撤销整理批次以及执行不可撤销的重复实体归并（高危操作前均需二次确认）。',
+  },
   'team_agent:read': { title: '读取团队 AI 作战看板数据' },
   'team_agent:write': { title: '处置团队安全告警、修改团队昵称与设备启停' },
   'team_agent:manage': {
@@ -411,7 +420,10 @@ function isAllOnlyGrantScope(scope: string): boolean {
     scope === 'activity:write' ||
     scope === 'event:read' ||
     scope === 'event:write' ||
-    scope === 'event:manage'
+    scope === 'event:manage' ||
+    scope === 'entity:read' ||
+    scope === 'entity:write' ||
+    scope === 'entity:manage'
   )
 }
 
@@ -825,6 +837,40 @@ export function ArkmeMiniAppPlayerModal({
   const pendingConfirmRef = useRef<PendingConfirmState | undefined>(undefined)
   const [confirmBusy, setConfirmBusy] = useState(false)
   const [pendingTaskMount, setPendingTaskMount] = useState<{ shareCode: string; nonce: number; fallbackUrl?: string } | undefined>(undefined)
+  const [evidenceDetail, setEvidenceDetail] = useState<{ recordUid: string; value?: ArkmeTimelineItem; error?: string } | undefined>(undefined)
+  const [evidenceShowOriginal, setEvidenceShowOriginal] = useState(false)
+  const evidenceAbortRef = useRef<AbortController | undefined>(undefined)
+  const openEvidenceRecord = useCallback(async (recordUid: string) => {
+    evidenceAbortRef.current?.abort()
+    const controller = new AbortController()
+    evidenceAbortRef.current = controller
+    setEvidenceDetail({ recordUid })
+    setEvidenceShowOriginal(false)
+    try {
+      const value = await withArkmeReadDeadline(
+        (signal) => callArkme<ArkmeTimelineItem>('record.app.detail', { recordUid }, signal),
+        controller.signal,
+      )
+      if (!controller.signal.aborted) {
+        setEvidenceDetail({ recordUid, value })
+      }
+    } catch (reason) {
+      if (!controller.signal.aborted) {
+        setEvidenceDetail({
+          recordUid,
+          error: reason instanceof Error ? reason.message : tr('读取快记详情失败，请重试'),
+        })
+      }
+    }
+  }, [])
+  const closeEvidenceDetail = useCallback(() => {
+    evidenceAbortRef.current?.abort()
+    setEvidenceDetail(undefined)
+    setEvidenceShowOriginal(false)
+  }, [])
+  useEffect(() => () => {
+    evidenceAbortRef.current?.abort()
+  }, [])
   const floatingArkoEligibleRef = useRef<boolean>(false)
   const taskMountNonceRef = useRef<number>(0)
   const pendingTaskMountReplyRef = useRef<Map<number, { reply: Record<string, unknown>; envelopeId: string; method: string; callSessionId: string; startedAt: number }>>(new Map())
@@ -885,6 +931,7 @@ export function ArkmeMiniAppPlayerModal({
       setGrantBusy(false)
       setSettingsOpen(false)
       setWindowMenuOpen(false)
+      closeEvidenceDetail()
       rulesRequestSeqRef.current += 1
       rulesAbortRef.current?.abort()
       rulesAbortRef.current = null
@@ -1289,6 +1336,8 @@ export function ArkmeMiniAppPlayerModal({
             ...(typeof res.openUrl === 'string' ? { fallbackUrl: res.openUrl } : {}),
           })
           return
+        } else if (ok && typeof res.openEvidenceRecordUid === 'string' && res.openEvidenceRecordUid.trim() !== '') {
+          void openEvidenceRecord(res.openEvidenceRecordUid.trim())
         } else if (ok && typeof res.openUrl === 'string') {
           if (!TRUSTED_TASK_FORM_URL_RE.test(res.openUrl)) {
             const msg = '拒绝打开非受信任的收集表单链接'
@@ -1608,6 +1657,10 @@ export function ArkmeMiniAppPlayerModal({
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        if (evidenceDetail) {
+          closeEvidenceDetail()
+          return
+        }
         if (isWindow && windowMenuOpen) {
           setWindowMenuOpen(false)
           return
@@ -1694,7 +1747,7 @@ export function ArkmeMiniAppPlayerModal({
       if (toastTimerRef.current !== undefined) window.clearTimeout(toastTimerRef.current)
       if (copiedTimerRef.current !== undefined) window.clearTimeout(copiedTimerRef.current)
     }
-  }, [activeSession.grantsConfirmed, activeSession.permissions.length, activeSession.sessionId, applySizeMode, confirmBusy, devPreviewOpen, diagOpen, geometry.hostSizeMode, geometry.isDeclaredResponsive, geometry.isTryingWideOnCompact, isWindow, nativeModalBusy, onClose, pendingConfirm, scheduleLiveAudit, settingsOpen, shareUrl, windowMenuOpen])
+  }, [activeSession.grantsConfirmed, activeSession.permissions.length, activeSession.sessionId, applySizeMode, closeEvidenceDetail, confirmBusy, devPreviewOpen, diagOpen, evidenceDetail, geometry.hostSizeMode, geometry.isDeclaredResponsive, geometry.isTryingWideOnCompact, isWindow, nativeModalBusy, onClose, pendingConfirm, scheduleLiveAudit, settingsOpen, shareUrl, windowMenuOpen])
 
   useEffect(() => {
     if (!isWindow || !windowCommand) return
@@ -3841,6 +3894,63 @@ export function ArkmeMiniAppPlayerModal({
               )}
             </footer>}
           </>
+        )}
+        {evidenceDetail && (
+          <div
+            style={{
+              position: 'absolute',
+              inset: 0,
+              zIndex: 42,
+              background: 'rgba(0,0,0,0.34)',
+              display: 'flex',
+              justifyContent: 'flex-end',
+            }}
+            onMouseDown={(event) => {
+              if (event.target === event.currentTarget) closeEvidenceDetail()
+            }}
+          >
+            <div
+              style={{
+                width: 'min(540px, 100%)',
+                height: '100%',
+                background: arkmeTheme.base,
+                color: arkmeTheme.text,
+                boxShadow: '-12px 0 32px rgba(0,0,0,0.18)',
+                display: 'flex',
+                flexDirection: 'column',
+                overflow: 'hidden',
+              }}
+            >
+              {evidenceDetail.value ? (
+                <ArkmeTimelineDetailDrawer
+                  item={evidenceDetail.value}
+                  canExtend={false}
+                  showOriginal={evidenceShowOriginal}
+                  onToggleOriginal={() => setEvidenceShowOriginal((v) => !v)}
+                  onClose={closeEvidenceDetail}
+                />
+              ) : (
+                <div style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <strong>{tr('快记详情')}</strong>
+                    <ArkmeCloseButton type="button" onClick={closeEvidenceDetail} aria-label={tr('关闭快记详情')} />
+                  </div>
+                  <p role={evidenceDetail.error ? 'alert' : 'status'} style={{ margin: 0, fontSize: 13 }}>
+                    {evidenceDetail.error || tr('加载快记详情中…')}
+                  </p>
+                  {evidenceDetail.error && (
+                    <button
+                      type="button"
+                      onClick={() => void openEvidenceRecord(evidenceDetail.recordUid)}
+                      style={{ alignSelf: 'flex-start', padding: '6px 14px', borderRadius: 8, cursor: 'pointer' }}
+                    >
+                      {tr('重试')}
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
         )}
         <ArkmeFloatingArkoCompanion
           surface="miniapp"
