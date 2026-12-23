@@ -25,6 +25,7 @@ import {
 import type { ArkmeAuthSnapshot, ArkmeBotSummary, ArkmeChatClientEvent } from '../src/types.js'
 import {subscribeTeamMessageChanges,subscribeTeamWorkspaceChanges} from '../src/client/team-messaging-events.js'
 import { subscribeLoginDeviceChanges } from '../src/client/login-device-events.js'
+import { recordingRealtimeSignals } from '../src/client/recordings/recording-realtime-signal.js'
 import { useProfileRevision } from '../src/client/profile-change-store.js'
 
 it('routes device updates within the active account and accepts a same-revision reconnect snapshot', async () => {
@@ -65,6 +66,94 @@ it('routes device updates within the active account and accepts a same-revision 
   } finally {
     stop()
     await act(async () => renderer?.unmount())
+    vi.useRealTimers()
+  }
+})
+
+it('restores recordingRealtimeSignals connected state across same-revision WebSocket reconnects without stale downgrades', async () => {
+  let socket!: FakeWebSocket
+  class FakeWebSocket {
+    onopen: (() => void) | null = null
+    onclose: (() => void) | null = null
+    onmessage: ((event: MessageEvent<string>) => void) | null = null
+    constructor() { socket = this }
+    close() {}
+  }
+  vi.useFakeTimers()
+  vi.stubGlobal('WebSocket', FakeWebSocket)
+  vi.spyOn(arkmeAuthStore, 'refresh').mockResolvedValue()
+  vi.spyOn(clientApi, 'callArkme').mockResolvedValue({ items: [], hasMore: false })
+  recordingRealtimeSignals.reset()
+  function Harness() { useArkmeRealtimeClientEvents({ status: 'authenticated', userId: 42, environment: 'test' }, 1, false); return null }
+  const wakes: string[] = []
+  const unsubscribe = recordingRealtimeSignals.subscribe('test:42', event => {
+    if (event.kind === 'wake') wakes.push(event.reason)
+  })
+  let renderer!: ReactTestRenderer
+  const deliver = (event: object) => socket.onmessage?.({ data: JSON.stringify({ providerInstanceId: 'profile-host', ...event }) } as MessageEvent<string>)
+  try {
+    await act(async () => { renderer = create(createElement(Harness)) })
+    await act(async () => {
+      socket.onopen?.()
+      deliver({ type: 'reconcile', revision: 4, connected: true })
+    })
+    expect(recordingRealtimeSignals.isConnected('test:42')).toBe(true)
+
+    // Local WS drops -> connected becomes false.
+    await act(async () => { socket.onclose?.() })
+    expect(recordingRealtimeSignals.isConnected('test:42')).toBe(false)
+
+    // Reconnect to the same Host with the same revision (4) and connected=true:
+    // connected MUST recover to true without emitting a duplicate reconcile wake.
+    wakes.length = 0
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000)
+      socket.onopen?.()
+      deliver({ type: 'reconcile', revision: 4, connected: true })
+    })
+    expect(recordingRealtimeSignals.isConnected('test:42')).toBe(true)
+    expect(wakes).toEqual([])
+
+    // Reconnect to the same Host with the same revision (4) and connected=false -> stays false.
+    await act(async () => { socket.onclose?.() })
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000)
+      socket.onopen?.()
+      deliver({ type: 'reconcile', revision: 4, connected: false })
+    })
+    expect(recordingRealtimeSignals.isConnected('test:42')).toBe(false)
+
+    // Stale lower-revision reconcile (revision 2 < observed 4) MUST NOT falsely flip connected to true.
+    await act(async () => { socket.onclose?.() })
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000)
+      socket.onopen?.()
+      deliver({ type: 'reconcile', revision: 2, connected: true })
+    })
+    expect(recordingRealtimeSignals.isConnected('test:42')).toBe(false)
+
+    // Unstamped host (providerInstanceId omitted) same-revision reconnect also recovers connected=true.
+    await act(async () => renderer?.unmount())
+    recordingRealtimeSignals.reset()
+    await act(async () => { renderer = create(createElement(Harness)) })
+    const deliverUnstamped = (event: object) => socket.onmessage?.({ data: JSON.stringify(event) } as MessageEvent<string>)
+    await act(async () => {
+      socket.onopen?.()
+      deliverUnstamped({ type: 'reconcile', revision: 7, connected: true })
+    })
+    expect(recordingRealtimeSignals.isConnected('test:42')).toBe(true)
+    await act(async () => { socket.onclose?.() })
+    expect(recordingRealtimeSignals.isConnected('test:42')).toBe(false)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000)
+      socket.onopen?.()
+      deliverUnstamped({ type: 'reconcile', revision: 7, connected: true })
+    })
+    expect(recordingRealtimeSignals.isConnected('test:42')).toBe(true)
+  } finally {
+    unsubscribe()
+    await act(async () => renderer?.unmount())
+    recordingRealtimeSignals.reset()
     vi.useRealTimers()
   }
 })

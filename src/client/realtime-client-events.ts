@@ -303,8 +303,16 @@ export function useArkmeRealtimeClientEvents(
             const connected = deviceConnection?.accountScope === authenticatedAccountScope && typeof deviceConnection.connected === 'boolean'
               ? deviceConnection.connected : undefined
             if (receivedBaseline || connected !== undefined) publishLoginDeviceChange(authenticatedAccountScope, connected)
+            if (typeof update.connected === 'boolean' && (observedRevision === undefined || update.revision >= observedRevision)) {
+              recordingRealtimeSignals.setConnected(authenticatedAccountScope, update.connected, recordingSignalSource)
+            }
             receivedBaseline = true
           } else if (update.providerInstanceId !== providerInstanceId) { diagnoseAttention('old-instance', update); return }
+        } else if (awaitingBaseline && update.type === 'reconcile') {
+          awaitingBaseline = false
+          if (typeof update.connected === 'boolean' && (observedRevision === undefined || update.revision >= observedRevision)) {
+            recordingRealtimeSignals.setConnected(authenticatedAccountScope, update.connected, recordingSignalSource)
+          }
         }
         if (observedRevision !== undefined && update.revision <= observedRevision) { diagnoseAttention('old-revision', update); return }
         observedRevision = update.revision
