@@ -21,12 +21,14 @@ import { TeamMemoryDialog } from './TeamMemoryDialog.js'
 import { invalidateTeamMessages, subscribeTeamMessageChanges } from '../../team-messaging-events.js'
 import { useArkmeLocale } from '../../locale.js'
 import { teamText as tr } from '../../team-messaging-i18n.js'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { appTeamReference } from './team-reference-navigation.js'
 import type { ArkmeTeamMember, ArkmeTeamRole } from '../../../types.js'
 import { callArkme } from '../../api.js'
 import { ArkmeUserAvatar } from '../../ArkmeAvatar.js'
+import { ArkmeTeamMemberPresenceDot } from '../../ArkmePresenceDot.js'
+import { arkmeTeamMemberPresence, useTeamPresenceDemand, type TeamPresenceTarget } from '../../team-member-presence-store.js'
 import { arkmeUi } from '../../ui-controller.js'
 import { openDocsTarget } from '../../docs-open.js'
 import {
@@ -256,10 +258,15 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
   const removeMember = async () => {
     if (!confirmRemoval || removing) return
     const member = confirmRemoval, controller = controllerRef.current
+    const removedPersonKey = state.page?.items.find(item => item.userRef === member.userRef)?.personKey
+    const currentTeamKey = state.page?.team.key
     setRemoving(member.userRef)
     try {
       await callArkme('team.app.member.remove', { userRef: member.userRef }, controller?.signal)
       if (controller?.signal.aborted) return
+      if (currentTeamKey && removedPersonKey) {
+        arkmeTeamMemberPresence.removeMember(accountKey, currentTeamKey, removedPersonKey)
+      }
       setConfirmRemoval(undefined); setRemoving(''); await load()
     } catch (error) {
       if (!controller?.signal.aborted) setState(current => ({ ...current, message: loadErrorMessage(error) }))
@@ -269,10 +276,12 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
   const leaveTeam = async () => {
     if (removing) return
     const controller = controllerRef.current
+    const currentTeamKey = state.page?.team.key
     setRemoving('leave')
     try {
       await callArkme('team.app.leave', { teamRef: state.page!.team.teamRef }, controller?.signal)
       if (controller?.signal.aborted) return
+      if (currentTeamKey) arkmeTeamMemberPresence.clear(accountKey, currentTeamKey)
       const conversation = readTeamDirectory(accountKey).items.find(c => c.side === 'team' && c.channel.jotmoId === state.page!.team.jotmoId)
       if (conversation) discardTeamDirectory(accountKey, conversation)
       arkmeContactsTab.invalidateDirectoryCache()
@@ -282,6 +291,25 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
       if (!controller?.signal.aborted) setState(current => ({ ...current, message: loadErrorMessage(error) }))
     } finally { if (!controller?.signal.aborted) setRemoving('') }
   }
+
+  const teamPresenceTargets = useMemo<TeamPresenceTarget[]>(() => {
+    const currentPage = state.page
+    if (state.status !== 'ready' || currentPage === undefined) return []
+    const targets: TeamPresenceTarget[] = []
+    for (const item of currentPage.items) {
+      if (item.isMe || !item.personKey || !item.userRef) continue
+      targets.push({ personKey: item.personKey, targetRef: item.userRef, teamRef: currentPage.team.teamRef })
+    }
+    return targets
+  }, [state.page, state.status])
+  useTeamPresenceDemand(
+    accountKey,
+    state.page?.team.key,
+    `team-detail:${teamRef}`,
+    teamPresenceTargets,
+    state.status === 'ready' && state.page !== undefined && teamPresenceTargets.length > 0,
+    { priority: 3, debounceMs: 0 },
+  )
 
   if (state.status === 'loading') {
     return <div className="arkme-team-detail-status" role="status">{tr("正在加载团队成员…")}</div>
@@ -416,13 +444,23 @@ function ScopedTeamDetailPane({ accountKey, teamRef, initialView: _initialView }
           {confirmRemoval && <div className="team-confirm" role="alert"><p>{tr('确认移除 {v0}？', { v0: confirmRemoval.name })}</p>
             <button disabled={!!removing} onClick={() => { void removeMember() }}>{tr('确认')}</button><button disabled={!!removing} onClick={() => { setConfirmRemoval(undefined) }}>{tr('取消')}</button></div>}
           {page.items.map(member => <div className="arkme-team-member-row" role="listitem" key={member.key}>
-            <span className="arkme-team-member-avatar">
-              <ArkmeUserAvatar
-                {...(member.avatarRef === undefined ? {} : { avatarRef: member.avatarRef })}
-                {...(member.avatarFallback === undefined ? {} : { fallback: member.avatarFallback })}
-                size={40}
-                label={tr("{v0}的头像", { v0: member.displayName })}
-              />
+            <span className="arkme-team-member-avatar-wrap">
+              <span className="arkme-team-member-avatar">
+                <ArkmeUserAvatar
+                  {...(member.avatarRef === undefined ? {} : { avatarRef: member.avatarRef })}
+                  {...(member.avatarFallback === undefined ? {} : { fallback: member.avatarFallback })}
+                  size={40}
+                  label={tr("{v0}的头像", { v0: member.displayName })}
+                />
+              </span>
+              {!member.isMe && member.personKey && <ArkmeTeamMemberPresenceDot
+                account={accountKey}
+                teamKey={page.team.key}
+                personKey={member.personKey}
+                enabled={!member.isMe}
+                size={10}
+                ringColor="var(--dsw-alias-bg-layer-1, #fff)"
+              />}
             </span>
             <span className="arkme-team-member-copy">
               <strong>{member.displayName}</strong>

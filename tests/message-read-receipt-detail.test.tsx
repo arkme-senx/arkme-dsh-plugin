@@ -6,6 +6,7 @@ import { ArkmeUserAvatar } from '../src/client/ArkmeAvatar.js'
 import { ArkmeMessageReadReceipt } from '../src/client/ArkmeMessageReadReceipt.js'
 import { arkmeMessageReadReceipts } from '../src/client/message-read-receipt-store.js'
 import { arkmeConversationMembers } from '../src/client/conversation-members-store.js'
+import { arkmeGroupMemberPresence } from '../src/client/group-member-presence-store.js'
 import { arkmeAuthStore } from '../src/client/auth-store.js'
 
 const { read } = vi.hoisted(() => ({ read: vi.fn() }))
@@ -25,12 +26,14 @@ beforeEach(() => {
   vi.stubGlobal('document', { body: {}, addEventListener: vi.fn(), removeEventListener: vi.fn() })
   arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'test', userId: 42 })
   arkmeConversationMembers.activateAccount('test:42')
+  arkmeGroupMemberPresence.activateAccount('test:42')
   arkmeMessageReadReceipts.activateAccount(42, 'test:42')
   read.mockImplementation(async (operation: string) => {
     if (operation === 'source.members') return { source, total: 1, activeCount: 1, items: [{
       memberRef: 'member', displayName: '公共成员名字', role: 'member', status: 'active',
       isSelf: false, isOwner: false, joinedAtMillis: 1, recordCount: 0, mentionCount: 0,
     }] }
+    if (operation === 'source.members.presence') return { displayMode: 'full', items: {}, failedMemberRefs: [] }
     if (operation === 'source.read-receipts.detail') return detail
     throw new Error(`unexpected ${operation}`)
   })
@@ -39,6 +42,7 @@ afterEach(async () => {
   await act(async () => { renderer?.unmount() })
   renderer = undefined
   arkmeMessageReadReceipts.activateAccount(undefined)
+  arkmeGroupMemberPresence.activateAccount(undefined)
   arkmeConversationMembers.activateAccount(undefined)
   read.mockReset(); vi.unstubAllGlobals(); vi.useRealTimers()
 })
@@ -130,4 +134,40 @@ it('uses receipt presentation only when the shared directory has no matching mem
   expect(JSON.stringify(renderer!.toJSON())).toContain('回执兜底名字')
   expect(renderer!.root.findByType(ArkmeUserAvatar).props.avatarRef).toBe('receipt-avatar')
   expect(renderer!.root.findAllByProps({ 'aria-label': '未读' })).toHaveLength(1)
+})
+
+it('renders un-dimmed online presence dot on unread group receipt row and closes panel when opening member', async () => {
+  read.mockImplementation(async (operation: string) => {
+    if (operation === 'source.members') return { source, total: 1, activeCount: 1, items: [{
+      memberRef: 'member', displayName: '在线未读群友', role: 'member', status: 'active',
+      isSelf: false, isOwner: false, joinedAtMillis: 1, recordCount: 0, mentionCount: 0,
+    }] }
+    if (operation === 'source.members.presence') return {
+      displayMode: 'full',
+      items: { member: { tier: 'online', activityBucket: 'now' } },
+      failedMemberRefs: [],
+    }
+    if (operation === 'source.read-receipts.detail') return detail
+    throw new Error(`unexpected ${operation}`)
+  })
+  const onOpenMember = vi.fn()
+  await arkmeMessageReadReceipts.detail(target)
+  await act(async () => { renderer = create(<ArkmeMessageReadReceipt source={source} item={item} onOpenMember={onOpenMember} />) })
+  await act(async () => {
+    renderer!.root.findAllByType('button')[0]!.props.onClick()
+    for (let i = 0; i < 6; i += 1) await Promise.resolve()
+  })
+
+  const presenceDots = renderer!.root.findAllByProps({ 'data-arkme-presence-dot': 'online' })
+  expect(presenceDots).toHaveLength(1)
+  // Presence dot must NOT live inside the 0.5-opacity avatar wrapper.
+  const dimmedAvatar = renderer!.root.findByProps({ 'data-arkme-read-receipt-avatar-dim': 'true' })
+  expect(dimmedAvatar.props.style.opacity).toBe(0.5)
+  expect(dimmedAvatar.findAllByProps({ 'data-arkme-presence-dot': 'online' })).toHaveLength(0)
+
+  const memberRowButton = renderer!.root.findByProps({ 'data-arkme-read-receipt-member': 'true' })
+  await act(async () => { memberRowButton.props.onClick({ stopPropagation: vi.fn() }) })
+  expect(onOpenMember).toHaveBeenCalledTimes(1)
+  expect(onOpenMember).toHaveBeenCalledWith(expect.objectContaining({ memberRef: 'member', displayName: '在线未读群友' }))
+  expect(renderer!.root.findAllByProps({ role: 'dialog' })).toHaveLength(0)
 })

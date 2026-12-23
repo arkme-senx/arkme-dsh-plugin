@@ -2101,6 +2101,7 @@ export interface ArkmeCounterpartPresence {
 
 export interface ArkmeGroupMemberPresenceBatch {
   displayMode: string
+  scopeRevoked?: boolean
   items: Record<string, ArkmeCounterpartPresence>
   failedMemberRefs: string[]
 }
