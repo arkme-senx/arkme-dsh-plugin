@@ -361,7 +361,7 @@ it('does not yank scroll position on background refresh, redacts pinRows preview
  const pinnedGroup = { ...group, sourceKey: 'pinned-scope', canonicalChatSourceKey: 'arkme-chat-v1.pinned', teamWorkspace: { ref: channel.teamRef, jotmoId: channel.jotmoId }, displayName: '置顶远端群', latestPreview: '撤回前的敏感旧正文', unreadCount: 0 }
  const pinnedEntry = { kind: 'group' as const, key: 'pinned-group', activityAt: 400, source: pinnedGroup, entryKey: 'pinned-pref', entryRef: 'pinned-pref-ref' }
  prefs['pinned-pref'] = { pinned: true, dismissed: false }
- vi.spyOn(teamDirectoryPreferences, 'workspacePins').mockReturnValue([{ kind: 'group', ref: 'pinned-pref-ref' } as never])
+ vi.spyOn(teamDirectoryPreferences, 'workspacePinEntries').mockReturnValue([{ key: 'pinned-pref', target: { kind: 'group', ref: 'pinned-pref-ref' } }])
 
  let resolveEntriesMode: 'ok' | 'incomplete' | 'throw' | 'updated' = 'ok'
  let workspaceCalls = 0
@@ -488,7 +488,7 @@ it('preserves concurrent page-2 pagination across read invalidation (R2-001), re
   hasMore: false, complete: true, resetRequired: false, unavailableSources: [],
  }
  prefs['r2-pin-pref'] = { pinned: true, dismissed: false }
- vi.spyOn(teamDirectoryPreferences, 'workspacePins').mockReturnValue([{ kind: 'group', ref: 'r2-pin-ref' } as never])
+ vi.spyOn(teamDirectoryPreferences, 'workspacePinEntries').mockReturnValue([{ key: 'r2-pin-pref', target: { kind: 'group', ref: 'r2-pin-ref' } }])
 
  let releasePage2: ((p: TeamWorkspacePage) => void) | undefined
  let releaseSingleRevalidate: ((p: TeamWorkspacePage) => void) | undefined
@@ -574,7 +574,7 @@ it('serializes concurrent batch pin vs single-group authority outcomes (R3-002) 
   hasMore: false, complete: true, resetRequired: false, unavailableSources: [],
  }
  prefs['r3-pin-pref'] = { pinned: true, dismissed: false }
- vi.spyOn(teamDirectoryPreferences, 'workspacePins').mockReturnValue([{ kind: 'group', ref: 'r3-pin-ref' } as never])
+ vi.spyOn(teamDirectoryPreferences, 'workspacePinEntries').mockReturnValue([{ key: 'r3-pin-pref', target: { kind: 'group', ref: 'r3-pin-ref' } }])
 
  let batchCallNum = 0
  let releaseStaleBatch: ((p: TeamWorkspacePage) => void) | undefined
@@ -723,7 +723,7 @@ it('records missing requested targets from complete batch pin resolve-entries as
   token: newerBatchToken,
   currentPinRows: [revokedPinGroup],
   currentRows: [unrequestedGroup, revokedPinGroup],
-  requestedGroupCanonicalKeys: ['arkme-chat-v1.r5-revoked-pin'],
+  requestedGroupEntryKeys: ['r5-pin-pref'],
   outcome: { kind: 'resolved', entries: [] },
  })
  expect(pinCommit.accepted).toBe(true)
@@ -752,4 +752,144 @@ it('records missing requested targets from complete batch pin resolve-entries as
   source: 'prewarm',
  })
  expect(prewarmCommit.rows.map(r => r.key)).toEqual(['r5-keep'])
+})
+
+it('matches revoked batch pin targets by deterministic entryKey across rotated random-IV entryRefs through real TeamDirectoryPreferenceStore hydration (R6-001)', async () => {
+ const {
+  beginTeamWorkspaceAuthorityRead,
+  commitTeamWorkspacePageAuthority,
+  readTeamWorkspaceCache,
+  resetTeamWorkspaceCache,
+ } = await import('../src/client/team-workspace-cache.js')
+ const { teamFolderEntryKey } = await import('../src/client/team-directory-preferences.js')
+ resetTeamWorkspaceCache({ clearPersisted: true })
+
+ const account = 'test:r6-rotated-ref'
+ const revokedEntryKey = 'sha256-stable-group-entry-key'
+ const keepEntryKey = 'sha256-stable-keep-entry-key'
+ const unrequestedGroup: TeamWorkspaceEntry = {
+  kind: 'group', key: 'r6-keep', activityAt: 300, entryKey: keepEntryKey, entryRef: 'sealed-keep-iv-1',
+  source: { ...group, sourceKey: 'r6-keep-scope', canonicalChatSourceKey: 'arkme-chat-v1.r6-keep', teamWorkspace: { ref: channel.teamRef, jotmoId: channel.jotmoId }, displayName: '未请求保留群', unreadCount: 1, readSequence: 1, latestSequence: 2 },
+ }
+ // Workspace rows carry a DIFFERENT random-IV sealed entryRef (`sealed-workspace-iv-2`) than preferences (`sealed-pref-iv-1`),
+ // sharing the same deterministic `entryKey`.
+ const revokedGroupWorkspaceRow: TeamWorkspaceEntry = {
+  kind: 'group', key: 'r6-revoked-pin', activityAt: 200, entryKey: revokedEntryKey, entryRef: 'sealed-workspace-iv-2',
+  source: { ...group, sourceKey: 'r6-pin-scope', canonicalChatSourceKey: 'arkme-chat-v1.r6-revoked', teamWorkspace: { ref: channel.teamRef, jotmoId: channel.jotmoId }, displayName: '置顶已撤权群', latestPreview: '敏感旧正文', unreadCount: 2, readSequence: 1, latestSequence: 3 },
+ }
+ const pageWithoutPin: TeamWorkspacePage = {
+  items: [unrequestedGroup],
+  hasMore: false, complete: true, resetRequired: false, unavailableSources: [],
+ }
+ const stalePageWithRevokedPin: TeamWorkspacePage = {
+  items: [unrequestedGroup, revokedGroupWorkspaceRow],
+  hasMore: false, complete: true, resetRequired: false, unavailableSources: [],
+ }
+
+ prefs[revokedEntryKey] = { pinned: true, dismissed: false }
+ let workspaceCall = 0
+ let releaseHydrateList: (() => void) | undefined
+ let releaseStaleLoad: ((p: TeamWorkspacePage) => void) | undefined
+ const resolvedRequestedRefs: string[] = []
+ call.mockImplementation(async (op, params) => {
+  if (op === 'team.app.workspace') {
+   workspaceCall += 1
+   if (workspaceCall === 1) return pageWithoutPin
+   return new Promise<TeamWorkspacePage>(resolve => { releaseStaleLoad = resolve })
+  }
+  if (op === 'team.app.entries.cached') {
+   return { schemaVersion: 2, items: [], hasMore: false }
+  }
+  if (op === 'team.app.entries.list') {
+   await new Promise<void>(resolve => { releaseHydrateList = resolve })
+   return {
+    schemaVersion: 2,
+    items: [{
+     folderKey: teamFolderEntryKey(channel),
+     key: revokedEntryKey,
+     target: { kind: 'group', ref: 'sealed-pref-iv-1' },
+     accessible: true,
+     pinned: true,
+     dismissed: false,
+     version: 1,
+     activitySeq: 1,
+    }],
+    hasMore: false,
+   }
+  }
+  if (op === 'team.app.entries.query') {
+   return { schemaVersion: 2, items: [], hasMore: false }
+  }
+  if (op === 'team.app.workspace.request' && (params as { request?: { operation?: string } })?.request?.operation === 'resolve-entries') {
+   const entries = (params as { request?: { entries?: Array<{ ref: string }> } })?.request?.entries ?? []
+   resolvedRequestedRefs.push(...entries.map(e => e.ref))
+   // Complete response omits revoked group!
+   return { items: [], hasMore: false, complete: true, resetRequired: false, unavailableSources: [] }
+  }
+  return { schemaVersion: 2, items: [], hasMore: false }
+ })
+
+ teamDirectoryPreferences.setWorkspaceAvailable(account, true)
+ await act(async () => root.render(<TeamWorkspaceDirectory accountKey={account} teamRef={channel.teamRef} channel={channel} onBack={() => {}} />))
+ expect(workspaceCall).toBe(1)
+ expect(releaseHydrateList).toBeTypeOf('function')
+
+ // Seed L2 localStorage with a prior snapshot containing the revoked group (with rotated workspace ref).
+ localStorage.setItem(`${TEAM_WORKSPACE_CACHE_PREFIX}${account}`, JSON.stringify({
+  version: 1,
+  accountKey: account,
+  teams: {
+   [`jotmo:${channel.jotmoId}`]: {
+    rows: [unrequestedGroup, revokedGroupWorkspaceRow],
+    complete: true,
+    unavailableSources: [],
+    teamRef: channel.teamRef,
+    savedAt: Date.now(),
+   },
+  },
+ }))
+
+ // Start an older in-flight foreground load #2 AND an older prewarm token BEFORE resolve-entries runs.
+ await act(async () => { window.dispatchEvent(new Event('focus')) })
+ expect(workspaceCall).toBe(2)
+ expect(releaseStaleLoad).toBeTypeOf('function')
+ const olderPrewarmToken = beginTeamWorkspaceAuthorityRead(account)
+
+ // Now finish preference hydration -> real workspacePinEntries reads sealed-pref-iv-1 + stable revokedEntryKey ->
+ // complete resolve-entries omits revoked group -> marks revoked by entryKey and purges L2!
+ await act(async () => {
+  releaseHydrateList?.()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  await new Promise(resolve => setTimeout(resolve, 0))
+ })
+ expect(resolvedRequestedRefs).toEqual(['sealed-pref-iv-1'])
+ expect(localStorage.getItem(`${TEAM_WORKSPACE_CACHE_PREFIX}${account}`)).not.toContain('置顶已撤权群')
+ expect(localStorage.getItem(`${TEAM_WORKSPACE_CACHE_PREFIX}${account}`)).not.toContain('敏感旧正文')
+
+ // Release the older in-flight foreground load #2 carrying revokedGroup with rotated entryRef `sealed-workspace-iv-2`.
+ await act(async () => {
+  releaseStaleLoad?.(stalePageWithRevokedPin)
+  await Promise.resolve()
+ })
+
+ // Older prewarm also finishes with revokedGroup (`sealed-workspace-iv-2`).
+ const prewarmRes = commitTeamWorkspacePageAuthority({
+  accountKey: account,
+  jotmoId: channel.jotmoId,
+  teamRef: channel.teamRef,
+  token: olderPrewarmToken,
+  page: stalePageWithRevokedPin,
+  source: 'prewarm',
+ })
+ expect(prewarmRes.rows.map(r => r.key)).toEqual(['r6-keep'])
+
+ // UI, L1 cache, and L2 localStorage MUST all exclude the revoked group while retaining the unrequested group!
+ expect(host.textContent).toContain('未请求保留群')
+ expect(host.textContent).not.toContain('置顶已撤权群')
+ expect(host.textContent).not.toContain('敏感旧正文')
+ expect(readTeamWorkspaceCache(account, channel.jotmoId, channel.teamRef)?.rows.map(r => r.key)).toEqual(['r6-keep'])
+ const persistedRaw = localStorage.getItem(`${TEAM_WORKSPACE_CACHE_PREFIX}${account}`) ?? ''
+ expect(persistedRaw).toContain('未请求保留群')
+ expect(persistedRaw).not.toContain('置顶已撤权群')
+ expect(persistedRaw).not.toContain('敏感旧正文')
 })

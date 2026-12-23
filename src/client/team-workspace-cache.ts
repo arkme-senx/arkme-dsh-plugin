@@ -147,6 +147,23 @@ export function beginTeamWorkspaceAuthorityRead(accountKey: string): TeamWorkspa
   }
 }
 
+function groupAuthorityKey(row: Extract<TeamWorkspaceEntry, { kind: 'group' }>): string {
+  const entryKey = typeof row.entryKey === 'string' ? row.entryKey.trim() : ''
+  return entryKey || teamGroupCanonicalKey(row.source)
+}
+
+function matchesWorkspaceGroup(
+  row: TeamWorkspaceEntry,
+  matcher: { entryKey?: string | undefined; canonicalKey?: string | undefined },
+): boolean {
+  if (row.kind !== 'group') return false
+  const entryKey = matcher.entryKey?.trim()
+  if (entryKey && groupAuthorityKey(row) === entryKey) return true
+  const canonicalKey = matcher.canonicalKey?.trim()
+  if (canonicalKey && teamGroupCanonicalKey(row.source) === canonicalKey) return true
+  return false
+}
+
 function filterAndRecordGroupEntries(
   auth: TeamAuthorityState,
   reqSeq: number,
@@ -159,14 +176,14 @@ function filterAndRecordGroupEntries(
       filtered.push(row)
       continue
     }
-    const canon = teamGroupCanonicalKey(row.source)
-    const prev = auth.groups.get(canon)
+    const authKey = groupAuthorityKey(row)
+    const prev = auth.groups.get(authKey)
     if (prev && prev.seq > reqSeq) {
       if (prev.state === 'revoked') continue
       if (prev.entry) filtered.push(prev.entry)
       continue
     }
-    auth.groups.set(canon, { seq: reqSeq, state: 'active', entry: row })
+    auth.groups.set(authKey, { seq: reqSeq, state: 'active', entry: row })
     filtered.push(row)
     acceptedForReadReconcile.push(row)
   }
@@ -226,7 +243,7 @@ export function commitTeamWorkspacePageAuthority(input: {
       liveExisting.push(row)
       continue
     }
-    const prev = auth.groups.get(teamGroupCanonicalKey(row.source))
+    const prev = auth.groups.get(groupAuthorityKey(row))
     if (prev?.state === 'revoked') continue
     if (prev && prev.seq > token.reqSeq && prev.entry) {
       liveExisting.push(prev.entry)
@@ -280,7 +297,7 @@ export function commitTeamWorkspacePinsAuthority(input: {
   token: TeamWorkspaceAuthorityToken
   currentPinRows: readonly TeamWorkspaceEntry[]
   currentRows?: readonly TeamWorkspaceEntry[] | undefined
-  requestedGroupCanonicalKeys?: readonly string[] | undefined
+  requestedGroupEntryKeys?: readonly string[] | undefined
   outcome:
     | { kind: 'resolved'; entries: readonly TeamWorkspaceEntry[] }
     | { kind: 'team_revoked' }
@@ -309,13 +326,13 @@ export function commitTeamWorkspacePinsAuthority(input: {
   if (outcome.kind === 'transient_incomplete') {
     const redacted = currentPinRows.map(row => {
       if (row.kind === 'group') {
-        const canon = teamGroupCanonicalKey(row.source)
-        const prev = auth.groups.get(canon)
+        const authKey = groupAuthorityKey(row)
+        const prev = auth.groups.get(authKey)
         if (prev && prev.seq > token.reqSeq) {
           return prev.state === 'revoked' ? undefined : (prev.entry ?? row)
         }
         const stripped = redactWorkspaceEntriesOnTransientFailure([row])[0]!
-        auth.groups.set(canon, { seq: token.reqSeq, state: 'redacted', entry: stripped })
+        auth.groups.set(authKey, { seq: token.reqSeq, state: 'redacted', entry: stripped })
         return stripped
       }
       return redactWorkspaceEntriesOnTransientFailure([row])[0]!
@@ -324,23 +341,24 @@ export function commitTeamWorkspacePinsAuthority(input: {
     return { accepted: true, teamRevoked: false, pinRows: redacted }
   }
   const { entries: filteredPins, acceptedForReadReconcile } = filterAndRecordGroupEntries(auth, token.reqSeq, outcome.entries)
-  const returnedCanonKeys = new Set<string>()
+  const returnedEntryKeys = new Set<string>()
   for (const row of outcome.entries) {
-    if (row.kind === 'group') returnedCanonKeys.add(teamGroupCanonicalKey(row.source))
+    if (row.kind === 'group') returnedEntryKeys.add(groupAuthorityKey(row))
   }
   // Complete batch resolve-entries omits inaccessible groups (jotmo-team workspace_entry.go:37-45):
-  // explicitly record revoked authority for any requested group target omitted from the complete response
-  // so older in-flight page loads or prewarms can never resurrect it, while leaving unrequested groups untouched.
-  const revokedCanonKeys = new Set<string>()
+  // explicitly record revoked authority by deterministic entryKey (immune to random-IV entryRef rotation)
+  // for any requested group target omitted from the complete response so older in-flight page loads
+  // or prewarms can never resurrect it, while leaving unrequested groups untouched.
+  const revokedEntryKeys = new Set<string>()
   let cacheRevision: number | undefined
-  for (const rawCanon of input.requestedGroupCanonicalKeys ?? []) {
-    const canon = rawCanon.trim()
-    if (!canon || returnedCanonKeys.has(canon)) continue
-    const prev = auth.groups.get(canon)
+  for (const rawEntryKey of input.requestedGroupEntryKeys ?? []) {
+    const entryKey = rawEntryKey.trim()
+    if (!entryKey || returnedEntryKeys.has(entryKey)) continue
+    const prev = auth.groups.get(entryKey)
     if (prev && prev.seq > token.reqSeq) continue
-    auth.groups.set(canon, { seq: token.reqSeq, state: 'revoked' })
-    revokedCanonKeys.add(canon)
-    const rev = updateSingleTeamWorkspaceCacheGroup(accountKey, jotmoId, teamRef, canon, undefined, { silent: true, storage: input.storage })
+    auth.groups.set(entryKey, { seq: token.reqSeq, state: 'revoked' })
+    revokedEntryKeys.add(entryKey)
+    const rev = updateSingleTeamWorkspaceCacheGroup(accountKey, jotmoId, teamRef, { entryKey }, undefined, { silent: true, storage: input.storage })
     if (rev !== undefined) cacheRevision = rev
   }
   if (acceptedForReadReconcile.length > 0) {
@@ -349,8 +367,8 @@ export function commitTeamWorkspacePinsAuthority(input: {
   updateTeamWorkspaceCachePins(accountKey, jotmoId, teamRef, filteredPins)
   let nextRows: TeamWorkspaceEntry[] | undefined
   let rowsChanged = false
-  if (revokedCanonKeys.size > 0 && input.currentRows) {
-    nextRows = input.currentRows.filter(row => !(row.kind === 'group' && revokedCanonKeys.has(teamGroupCanonicalKey(row.source))))
+  if (revokedEntryKeys.size > 0 && input.currentRows) {
+    nextRows = input.currentRows.filter(row => !(row.kind === 'group' && revokedEntryKeys.has(groupAuthorityKey(row))))
     rowsChanged = nextRows.length !== input.currentRows.length
   }
   return {
@@ -371,6 +389,7 @@ export function commitTeamWorkspaceSingleGroupAuthority(input: {
   accountKey: string
   jotmoId: string | undefined
   teamRef: string
+  groupEntryKey?: string | undefined
   canonicalGroupKey: string
   token: TeamWorkspaceAuthorityToken
   currentRows: readonly TeamWorkspaceEntry[]
@@ -391,11 +410,14 @@ export function commitTeamWorkspaceSingleGroupAuthority(input: {
 } {
   const { accountKey, jotmoId, teamRef, canonicalGroupKey, token, currentRows, currentPinRows, outcome } = input
   const groupKey = canonicalGroupKey.trim()
-  if (!accountKey || !groupKey) {
+  const entryKey = input.groupEntryKey?.trim()
+  const authKey = entryKey || groupKey
+  if (!accountKey || !authKey) {
     return { accepted: false, teamRevoked: false, rows: [...currentRows], pinRows: [...currentPinRows], rowsChanged: false, pinsChanged: false }
   }
+  const matcher = { ...(entryKey ? { entryKey } : {}), ...(groupKey ? { canonicalKey: groupKey } : {}) }
   const auth = getOrCreateTeamAuthority(accountKey, jotmoId, teamRef)
-  const prev = auth.groups.get(groupKey)
+  const prev = auth.groups.get(authKey)
   if (token.reqSeq < auth.teamRevokedSeq || (prev && token.reqSeq < prev.seq)) {
     return { accepted: false, teamRevoked: token.reqSeq < auth.teamRevokedSeq, rows: [...currentRows], pinRows: [...currentPinRows], rowsChanged: false, pinsChanged: false }
   }
@@ -410,25 +432,25 @@ export function commitTeamWorkspaceSingleGroupAuthority(input: {
   let replacementEntry: TeamWorkspaceEntry | undefined
   if (outcome.kind === 'revoked' || (outcome.kind === 'resolved' && outcome.entry === undefined)) {
     effectiveAction = 'remove'
-    auth.groups.set(groupKey, { seq: token.reqSeq, state: 'revoked' })
+    auth.groups.set(authKey, { seq: token.reqSeq, state: 'revoked' })
   } else if (outcome.kind === 'resolved' && outcome.entry !== undefined) {
     effectiveAction = 'replace'
     replacementEntry = outcome.entry
-    auth.groups.set(groupKey, { seq: token.reqSeq, state: 'active', entry: outcome.entry })
+    auth.groups.set(authKey, { seq: token.reqSeq, state: 'active', entry: outcome.entry })
     reconcileTeamWorkspaceEntriesAuthoritative(accountKey, jotmoId, [outcome.entry], token.startReadRevision)
   } else {
     effectiveAction = 'redact'
-    const existing = currentRows.find(r => r.kind === 'group' && teamGroupCanonicalKey(r.source) === groupKey)
-      ?? currentPinRows.find(r => r.kind === 'group' && teamGroupCanonicalKey(r.source) === groupKey)
+    const existing = currentRows.find(r => matchesWorkspaceGroup(r, matcher))
+      ?? currentPinRows.find(r => matchesWorkspaceGroup(r, matcher))
     replacementEntry = existing ? redactWorkspaceEntriesOnTransientFailure([existing])[0] : undefined
-    auth.groups.set(groupKey, { seq: token.reqSeq, state: 'redacted', ...(replacementEntry ? { entry: replacementEntry } : {}) })
+    auth.groups.set(authKey, { seq: token.reqSeq, state: 'redacted', ...(replacementEntry ? { entry: replacementEntry } : {}) })
   }
 
   const transform = (list: readonly TeamWorkspaceEntry[]): { items: TeamWorkspaceEntry[]; changed: boolean } => {
     let changed = false
     const out: TeamWorkspaceEntry[] = []
     for (const row of list) {
-      if (row.kind === 'group' && teamGroupCanonicalKey(row.source) === groupKey) {
+      if (matchesWorkspaceGroup(row, matcher)) {
         changed = true
         if (effectiveAction === 'replace' && replacementEntry) out.push(replacementEntry)
         else if (effectiveAction === 'redact') out.push(redactWorkspaceEntriesOnTransientFailure([row])[0]!)
@@ -445,7 +467,7 @@ export function commitTeamWorkspaceSingleGroupAuthority(input: {
     accountKey,
     jotmoId,
     teamRef,
-    groupKey,
+    matcher,
     effectiveAction === 'remove' ? undefined : replacementEntry,
     { silent: true, storage: input.storage },
   )
@@ -744,65 +766,84 @@ export function updateSingleTeamWorkspaceCacheGroup(
   accountKey: string,
   jotmoId: string | undefined,
   teamRef: string,
-  canonicalGroupKey: string | undefined,
+  target: string | { entryKey?: string | undefined; canonicalKey?: string | undefined } | undefined,
   replacement: TeamWorkspaceEntry | undefined,
   options?: { silent?: boolean | undefined; storage?: Storage | undefined },
 ): number | undefined {
-  const groupKey = canonicalGroupKey?.trim()
-  if (!accountKey || !groupKey) return undefined
+  const matcher = typeof target === 'string' ? { canonicalKey: target.trim() } : {
+    entryKey: target?.entryKey?.trim(),
+    canonicalKey: target?.canonicalKey?.trim(),
+  }
+  if (!accountKey || (!matcher.entryKey && !matcher.canonicalKey)) return undefined
   const { key, stable } = stableTeamWorkspaceKey(jotmoId, teamRef)
   const entry = accounts.get(accountKey)?.entries.get(key)
-  if (!entry) return undefined
 
   let rowsChanged = false
-  const nextRows: TeamWorkspaceEntry[] = []
-  for (const row of entry.rows) {
-    if (row.kind === 'group' && teamGroupCanonicalKey(row.source) === groupKey) {
-      rowsChanged = true
-      if (replacement !== undefined) nextRows.push(replacement)
-    } else {
-      nextRows.push(row)
-    }
-  }
-
   let pinsChanged = false
-  const nextPins: TeamWorkspaceEntry[] = []
-  for (const row of entry.pinRows) {
-    if (row.kind === 'group' && teamGroupCanonicalKey(row.source) === groupKey) {
-      pinsChanged = true
-      if (replacement !== undefined) nextPins.push(replacement)
-    } else {
-      nextPins.push(row)
-    }
-  }
-
-  if (!rowsChanged && !pinsChanged) return undefined
-  if (rowsChanged) {
-    entry.rows = nextRows
-    entry.page = { ...entry.page, items: nextRows }
-  }
-  if (pinsChanged) {
-    entry.pinRows = nextPins
-  }
-  entry.revision = ++globalCacheRevision
-
-  if (stable && rowsChanged && entry.page.complete && !entry.page.resetRequired) {
-    const persisted = readPersistedAccount(accountKey, options?.storage)
-    if (key in persisted) {
-      persisted[key] = {
-        rows: entry.rows.slice(0, MAX_PERSISTED_ITEMS_PER_TEAM)
-          .map(row => projectTeamWorkspaceEntry(accountKey, row, { teamJotmoId: jotmoId, includeOptimistic: false }))
-          .map(sanitizeRowForPersistence)
-          .filter((item): item is TeamWorkspaceEntry => item !== undefined),
-        complete: true,
-        unavailableSources: [],
-        teamRef: entry.teamRef,
-        savedAt: entry.fetchedAt,
+  if (entry) {
+    const nextRows: TeamWorkspaceEntry[] = []
+    for (const row of entry.rows) {
+      if (matchesWorkspaceGroup(row, matcher)) {
+        rowsChanged = true
+        if (replacement !== undefined) nextRows.push(replacement)
+      } else {
+        nextRows.push(row)
       }
-      writePersistedAccount(accountKey, persisted, options?.storage)
+    }
+
+    const nextPins: TeamWorkspaceEntry[] = []
+    for (const row of entry.pinRows) {
+      if (matchesWorkspaceGroup(row, matcher)) {
+        pinsChanged = true
+        if (replacement !== undefined) nextPins.push(replacement)
+      } else {
+        nextPins.push(row)
+      }
+    }
+
+    if (rowsChanged) {
+      entry.rows = nextRows
+      entry.page = { ...entry.page, items: nextRows }
+    }
+    if (pinsChanged) {
+      entry.pinRows = nextPins
+    }
+    if (rowsChanged || pinsChanged) {
+      entry.revision = ++globalCacheRevision
     }
   }
 
+  if (stable) {
+    if (entry && rowsChanged && entry.page.complete && !entry.page.resetRequired) {
+      const persisted = readPersistedAccount(accountKey, options?.storage)
+      if (key in persisted) {
+        persisted[key] = {
+          rows: entry.rows.slice(0, MAX_PERSISTED_ITEMS_PER_TEAM)
+            .map(row => projectTeamWorkspaceEntry(accountKey, row, { teamJotmoId: jotmoId, includeOptimistic: false }))
+            .map(sanitizeRowForPersistence)
+            .filter((item): item is TeamWorkspaceEntry => item !== undefined),
+          complete: true,
+          unavailableSources: [],
+          teamRef: entry.teamRef,
+          savedAt: entry.fetchedAt,
+        }
+        writePersistedAccount(accountKey, persisted, options?.storage)
+      }
+    } else if (replacement === undefined) {
+      // Ensure revoked groups are purged from L2 localStorage even if L1 did not hold them in `rows`.
+      const persisted = readPersistedAccount(accountKey, options?.storage)
+      const snap = persisted[key]
+      if (snap) {
+        const pruned = snap.rows.filter(row => !matchesWorkspaceGroup(row, matcher))
+        if (pruned.length !== snap.rows.length) {
+          persisted[key] = { ...snap, rows: pruned }
+          writePersistedAccount(accountKey, persisted, options?.storage)
+        }
+      }
+    }
+  }
+
+  if (!entry || (!rowsChanged && !pinsChanged)) return undefined
   if (options?.silent !== true) notify(accountKey, key)
   return entry.revision
 }

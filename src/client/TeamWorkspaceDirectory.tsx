@@ -78,13 +78,14 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
     if(!hasWorkspacePage||!currentChannel)return
     const request=new AbortController()
     const currentRows=rowsRef.current
-    const token=beginTeamWorkspaceAuthorityRead(accountKey)
+    let token=beginTeamWorkspaceAuthorityRead(accountKey)
     void(async()=>{
       await teamDirectoryPreferences.hydrate(accountKey,true)
       await teamDirectoryPreferences.reconcileTargets(accountKey,currentRows.map(row=>teamWorkspaceTarget(row,currentChannel)),request.signal)
       request.signal.throwIfAborted()
-      const targets=teamDirectoryPreferences.workspacePins(accountKey,teamFolderEntryKey(currentChannel),new Set(currentRows.map(r=>teamEntryKey(teamWorkspaceTarget(r,currentChannel)))))
-      if(targets.length===0){
+      token=beginTeamWorkspaceAuthorityRead(accountKey)
+      const pinEntries=teamDirectoryPreferences.workspacePinEntries(accountKey,teamFolderEntryKey(currentChannel),new Set(currentRows.map(r=>teamEntryKey(teamWorkspaceTarget(r,currentChannel)))))
+      if(pinEntries.length===0){
         if(!request.signal.aborted){
           const committed=commitTeamWorkspacePinsAuthority({
             accountKey,jotmoId:currentChannel.jotmoId,teamRef,token,currentPinRows:pinRowsRef.current,outcome:{kind:'resolved',entries:[]},
@@ -96,11 +97,8 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
         }
         return
       }
-      const requestedGroupRefs=new Set(targets.filter(t=>t.kind==='group').map(t=>t.ref))
-      const requestedGroupCanonicalKeys=new Set<string>()
-      for(const row of [...pinRowsRef.current,...rowsRef.current]){
-        if(row.kind==='group'&&requestedGroupRefs.has(row.entryRef))requestedGroupCanonicalKeys.add(teamGroupCanonicalKey(row.source))
-      }
+      const targets=pinEntries.map(item=>item.target)
+      const requestedGroupEntryKeys=pinEntries.filter(item=>item.target.kind==='group').map(item=>item.key)
       const found:TeamWorkspaceEntry[]=[]
       for(let i=0;i<targets.length;i+=100) {
         const next=await callArkme<TeamWorkspacePage>('team.app.workspace.request',{expectedAccountKey:accountKey,request:{operation:'resolve-entries',teamRef,entries:targets.slice(i,i+100)}},request.signal)
@@ -114,7 +112,7 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
       request.signal.throwIfAborted()
       const committed=commitTeamWorkspacePinsAuthority({
         accountKey,jotmoId:currentChannel.jotmoId,teamRef,token,currentPinRows:pinRowsRef.current,currentRows:rowsRef.current,
-        requestedGroupCanonicalKeys:[...requestedGroupCanonicalKeys],outcome:{kind:'resolved',entries:found},
+        requestedGroupEntryKeys,outcome:{kind:'resolved',entries:found},
       })
       if(!committed.accepted)return
       pinRowsRef.current=committed.pinRows
@@ -335,7 +333,7 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
         const token=beginTeamWorkspaceAuthorityRead(accountKey)
         const applyCommitted=(outcome:{kind:'resolved';entry?:TeamWorkspaceEntry|undefined}|{kind:'revoked';teamWide?:boolean|undefined}|{kind:'transient_incomplete'})=>{
           const committed=commitTeamWorkspaceSingleGroupAuthority({
-            accountKey,jotmoId:channelRef.current?.jotmoId,teamRef,canonicalGroupKey,token,
+            accountKey,jotmoId:channelRef.current?.jotmoId,teamRef,groupEntryKey:matchedRow.entryKey,canonicalGroupKey,token,
             currentRows:rowsRef.current,currentPinRows:pinRowsRef.current,outcome,
           })
           if(!committed.accepted)return false
@@ -374,7 +372,7 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
             applyCommitted({kind:'transient_incomplete'})
             return
           }
-          const resolved=next.items.find(item=>item.kind==='group'&&teamGroupCanonicalKey(item.source)===canonicalGroupKey)
+          const resolved=next.items.find(item=>item.kind==='group'&&(item.entryKey===matchedRow.entryKey||teamGroupCanonicalKey(item.source)===canonicalGroupKey))
           applyCommitted({kind:'resolved',entry:resolved})
         }).catch((e)=>{
           if(life.signal.aborted)return

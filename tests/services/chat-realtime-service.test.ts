@@ -1057,6 +1057,77 @@ it('emits team.group.read.changed and skips retries when display-snapshots omits
   }
 })
 
+it('omits confirmed sequence on team.group.read.changed when recovering an unconfirmed failed local read for a pure team group (R6-002)', async () => {
+  const session = { userId: 10001, accessToken: 'access', refreshToken: 'refresh' }
+  const post = vi.fn(async () => ({ items: [] }))
+  const runtime = {
+    config,
+    sessionStore: { read: async () => session },
+    requireSession: async () => session,
+    authenticatedChatPost: post,
+  }
+  const source = {
+    cachedChatSourceByKey: vi.fn(() => undefined),
+    chatDirectorySourceKey: vi.fn(async (_uid: number, chatUid: string) => `arkme-chat-v1.${chatUid}`),
+  }
+  const service = new ChatRealtimeService(runtime as never, source as never, { chatTimelineItems: async () => [] } as never)
+  const emitted: ArkmeChatClientEvent[] = []
+  const stopEvents = service.subscribeChatRealtime(event => emitted.push(event))
+  ;(service as any).activateAttentionOwner(session.userId)
+  try {
+    // 1) Local read fails before server commit -> finishRead(undefined) triggers recovery projection with NO confirmed sequence.
+    const finishRead = service.beginLocalReadCursor(session.userId, 'pure-team-failed', 18)
+    finishRead(undefined)
+    await vi.waitFor(() => {
+      expect(emitted).toHaveLength(1)
+    })
+    const failedRecoveryEvent = emitted[0]
+    expect(failedRecoveryEvent).toEqual(expect.objectContaining({
+      type: 'team-invalidated',
+      receiptOnly: true,
+      change: {
+        kind: 'team.group.read.changed',
+        canonicalChatSourceKey: 'arkme-chat-v1.pure-team-failed',
+      },
+    }))
+    if (failedRecoveryEvent?.type === 'team-invalidated') {
+      expect(failedRecoveryEvent.change?.sequence).toBeUndefined()
+    }
+
+    // 2) Coalesced real SSE readCursorAdvanced(15) + unconfirmed failed local read(18) MUST emit ONLY confirmed sequence 15.
+    emitted.length = 0
+    service.handleChatRealtimeNotice({
+      cause: 'chat-hint',
+      state: { revision: 2, connected: true, connectionGeneration: 1 },
+      readCursorAdvanced: {
+        eventUid: 'pure-team-confirmed-15',
+        chatSessionUid: 'pure-team-mixed',
+        readerUserId: session.userId,
+        readSequence: 15,
+        readAtMillis: 100,
+        eventAtMillis: 101,
+      },
+    })
+    const finishUnconfirmed = service.beginLocalReadCursor(session.userId, 'pure-team-mixed', 18)
+    finishUnconfirmed(undefined)
+    await vi.waitFor(() => {
+      expect(emitted).toHaveLength(1)
+    })
+    expect(emitted[0]).toEqual(expect.objectContaining({
+      type: 'team-invalidated',
+      receiptOnly: true,
+      change: {
+        kind: 'team.group.read.changed',
+        canonicalChatSourceKey: 'arkme-chat-v1.pure-team-mixed',
+        sequence: 15,
+      },
+    }))
+  } finally {
+    stopEvents()
+    service.dispose()
+  }
+})
+
 function projectionScheduler() {
   const session = { userId: 10001, accessToken: 'access', refreshToken: 'refresh' }
   const runtime = new ServiceRuntime(config, { read: async () => session } as ArkmeSessionStore, {} as StateStore)

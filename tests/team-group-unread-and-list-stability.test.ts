@@ -921,4 +921,78 @@ describe('end-to-end team group read sync across folders, L1/L2 workspace cache,
     expect(orderConversationDirectoryRows([b, a])).toEqual([a, b])
     expect(orderConversationDirectoryRows([a, b])).toEqual([a, b])
   })
+
+  it('restores unread and allows retry when failed local read recovery emits team.group.read.changed without sequence, while real SSE sequence still advances cursor (R6-002)', async () => {
+    const { getTeamGroupConfirmedCursor } = await import('../src/client/team-group-read-sync.js')
+    const account = 'test:r6-failed-read-recovery'
+    const ch = teamChannel('team-r6', '失败恢复团队')
+    let serverUnread = 3
+    let folderCalls = 0
+    const makeFolder = (): TeamWorkspaceFolder => ({
+      channel: ch,
+      activityAt: 2000,
+      preview: '新消息',
+      unread: serverUnread,
+      effectiveUnread: serverUnread,
+      hasMutedUnread: false,
+      groupCount: 1,
+      hasPublished: true,
+      groups: [{
+        sourceKey: 'arkme-chat-v1.r6-pure-team',
+        unread: serverUnread,
+        effectiveUnread: serverUnread,
+        lastSeq: 18,
+        hasPersonalMembership: false,
+        isOwnerTeam: true,
+      }],
+    })
+    apiMock.mockImplementation(async (op: string) => {
+      if (op === 'team.app.workspace.request') {
+        folderCalls += 1
+        return [makeFolder()]
+      }
+      if (op.startsWith('team.app.entries.')) return { schemaVersion: 2, items: [], hasMore: false }
+      return { items: [], hasMore: false }
+    })
+
+    stops.push(startTeamDirectory(account))
+    await vi.waitFor(() => expect(readTeamDirectory(account).workspaceFolders[0]?.unread).toBe(3))
+
+    // Seed previously confirmed readSequence=15.
+    recordTeamGroupReadConfirmed(account, 'arkme-chat-v1.r6-pure-team', {
+      readSequence: 15,
+      latestSequence: 18,
+      unreadCount: 3,
+      scopeKey: `team:${ch.jotmoId}`,
+    })
+
+    // 1) Optimistic local read to 18 starts, fails before server commit -> rollback + Host emits recovery WITHOUT sequence.
+    const rollback = markTeamGroupReadOptimistic(account, 'arkme-chat-v1.r6-pure-team', 18, {
+      latestSequence: 18,
+      scopeKey: `team:${ch.jotmoId}`,
+    })
+    expect(readTeamDirectory(account).workspaceFolders[0]?.unread).toBe(0)
+    rollback()
+    const callsBeforeRecovery = folderCalls
+    recordCrossDeviceTeamGroupRead(account, 'arkme-chat-v1.r6-pure-team', undefined)
+    await vi.waitFor(() => expect(folderCalls).toBeGreaterThan(callsBeforeRecovery))
+
+    // Unread MUST stay 3, confirmed cursor MUST stay 15 (NOT 18), and retry of sequence 18 MUST be allowed!
+    expect(readTeamDirectory(account).workspaceFolders[0]?.unread).toBe(3)
+    expect(getTeamGroupConfirmedCursor(account, 'arkme-chat-v1.r6-pure-team')).toBe(15)
+    expect(shouldAdvanceConversationRead({
+      readSequence: 18,
+      accessKind: 'team_delegation',
+      confirmedReadSequence: getTeamGroupConfirmedCursor(account, 'arkme-chat-v1.r6-pure-team'),
+      unreadCount: 3,
+      hasUnreadMention: false,
+      knownLatestSequence: 18,
+    })).toBe(true)
+
+    // 2) Real cross-device SSE event WITH confirmed sequence=18 advances cursor and clears unread to 0!
+    serverUnread = 0
+    recordCrossDeviceTeamGroupRead(account, 'arkme-chat-v1.r6-pure-team', 18)
+    expect(getTeamGroupConfirmedCursor(account, 'arkme-chat-v1.r6-pure-team')).toBe(18)
+    expect(readTeamDirectory(account).workspaceFolders[0]?.unread).toBe(0)
+  })
 })
