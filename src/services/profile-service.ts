@@ -3,6 +3,7 @@ import { PUBLIC_PERSON_FRESH_MS, publicPersonSnapshot, type ArkmePublicProfile, 
 import { measureReaction } from '../reaction-host-diagnostics.js'
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { imagePresentationIdentity } from './profile-image.js'
+import { trustedAvatarImageUrl } from './avatar-url-policy.js'
 import { logArkmeAvatarDiagnostic } from '../avatar-diagnostics.js'
 import { currentProfileRecordSnapshot, normalizeHistoricalAvatarSnapshotRef } from '../record-sender-snapshot.js'
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
@@ -166,32 +167,8 @@ function fileAssetAvatarRef(raw: string): string | undefined {
   return /^file_asset:\/\/[A-Za-z0-9_-]{8,128}$/.test(normalized) ? normalized : undefined
 }
 
-function allowedCdnMediaHost(environment: ArkmeEnvironment, hostname: string): boolean {
-  const allowed = environment === 'prod' ? ['media.jotmo.cc'] : ['jotmo-media.senguo.me']
-  return allowed.includes(hostname.toLowerCase())
-}
-
-function allowedSignedImageHost(environment: ArkmeEnvironment, hostname: string): boolean {
-  const allowed = environment === 'prod'
-    ? ['jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com', 'userfiles.jotmo.cc', 'media.jotmo.cc']
-    : ['jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com', 'jotmo-userfiles.senguo.me', 'jotmo-media.senguo.me']
-  return allowed.includes(hostname.toLowerCase())
-}
-
 function trustedSignedImageUrl(environment: ArkmeEnvironment, raw: string): URL {
-  let parsed: URL
-  try { parsed = new URL(raw.trim()) }
-  catch (error) {
-    throw new ArkmePluginError('image-ref-invalid', 'Arkme头像授权地址无效', false, 400, { cause: error })
-  }
-  const signature = parsed.searchParams.get('x-oss-signature')?.trim() ?? ''
-  const cdnAuthKey = allowedCdnMediaHost(environment, parsed.hostname) ? (parsed.searchParams.get('auth_key')?.trim() ?? '') : ''
-  if (parsed.protocol !== 'https:' || parsed.username !== '' || parsed.password !== '' || parsed.hash !== ''
-    || !allowedSignedImageHost(environment, parsed.hostname) || parsed.pathname.replace(/^\/+/, '') === ''
-    || (signature === '' && cdnAuthKey === '')) {
-    throw new ArkmePluginError('image-sign-target-rejected', 'Arkme头像授权目标不受信任', false, 502)
-  }
-  return parsed
+  return trustedAvatarImageUrl(environment, raw, { requireStorageSignature: true })
 }
 
 export class ProfileService {
@@ -771,6 +748,30 @@ export class ProfileService {
       }
       return stored
     })
+  }
+
+  async cachedPublicProfileSummariesByUserIds(
+    userIds: readonly number[],
+    session: ArkmeSessionCredentials,
+  ): Promise<Map<number, ArkmePublicProfile>> {
+    const normalized = [...new Set(userIds.filter(userId => Number.isSafeInteger(userId) && userId > 0))]
+    const profiles = new Map<number, ArkmePublicProfile>()
+    for (const userId of normalized) {
+      const cached = this.publicProfileCache.get(`${String(session.userId)}:${String(userId)}`)
+      if (cached?.value !== undefined && cached.value !== null) {
+        profiles.set(userId, cached.value)
+        continue
+      }
+      const stored = await this.runtime.stateStore?.cachedPublicPerson?.(
+        this.runtime.config.environment,
+        session.userId,
+        userId,
+      ).catch(() => undefined)
+      if (stored?.profile !== undefined && stored.profile !== null) {
+        profiles.set(userId, stored.profile)
+      }
+    }
+    return profiles
   }
 
   async publicProfileSummariesByUserIds(

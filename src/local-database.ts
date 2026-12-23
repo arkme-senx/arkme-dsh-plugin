@@ -599,7 +599,7 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
     this.pendingAvatarTouches.clear()
   }
 
-  async readAvatarCache(userId: number, imageRef: string, maxAgeMillis?: number): Promise<ArkmeImageBytes | undefined> {
+  async readAvatarCacheEntry(userId: number, imageRef: string, maxAgeMillis?: number): Promise<{ image: ArkmeImageBytes; touchedAt: number } | undefined> {
     const row = this.database.prepare('SELECT media_type, data, touched_at FROM avatar_cache WHERE user_id=? AND image_ref=?').get(userId, imageRef) as { media_type: ArkmeImageBytes['mediaType']; data: Uint8Array; touched_at: number } | undefined
     if (row === undefined) return undefined
     const now = Date.now()
@@ -614,7 +614,14 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
       }
       this.pendingAvatarTouches.set(touchKey, { userId, imageRef, touchedAt: now })
     }
-    return { mediaType: row.media_type, data: row.data, bytes: row.data.byteLength }
+    return {
+      image: { mediaType: row.media_type, data: row.data, bytes: row.data.byteLength },
+      touchedAt: row.touched_at,
+    }
+  }
+
+  async readAvatarCache(userId: number, imageRef: string, maxAgeMillis?: number): Promise<ArkmeImageBytes | undefined> {
+    return (await this.readAvatarCacheEntry(userId, imageRef, maxAgeMillis))?.image
   }
 
   async deleteAvatarCache(userId: number, imageRef: string): Promise<void> {
@@ -1512,16 +1519,53 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
 
   async teamAvatarManifest(accountKey: string, side: import('./team-app-contract.js').TeamSide, images?: readonly import('./team-app-contract.js').TeamAvatarDescriptor[]): Promise<readonly import('./team-app-contract.js').TeamAvatarDescriptor[]> {
     const key = `team-avatar-manifest:v1:${side}`
+    const limit = 48
     if (images !== undefined) {
       this.database.prepare('INSERT OR REPLACE INTO local_directory_preferences(account_key,entry_key,payload) VALUES (?,?,?)')
-        .run(accountKey, key, JSON.stringify(images.slice(0, 8)))
+        .run(accountKey, key, JSON.stringify(images.slice(0, limit)))
       return []
     }
     const row = this.database.prepare('SELECT payload FROM local_directory_preferences WHERE account_key=? AND entry_key=?').get(accountKey, key) as { payload: string } | undefined
-    if (!row || row.payload.length > 128 * 1024) return []
+    if (!row || row.payload.length > 512 * 1024) return []
     const value: unknown = JSON.parse(row.payload)
-    return Array.isArray(value) ? value.slice(0, 8).filter(item => typeof item?.ref === 'string' && item.ref.startsWith('team-app-image.')
+    return Array.isArray(value) ? value.slice(0, limit).filter(item => typeof item?.ref === 'string' && item.ref.startsWith('team-app-image.')
       && item.ref.length <= 8192 && typeof item.key === 'string' && /^[a-f0-9]{64}$/.test(item.key)) : []
+  }
+
+  async teamAvatarValidators(accountKey: string, value?: Record<string, { validatedAt: number; etag?: string; lastModified?: string }>): Promise<Record<string, { validatedAt: number; etag?: string; lastModified?: string }>> {
+    const key = 'team-avatar-validators:v1'
+    if (value !== undefined) {
+      const entries = Object.entries(value)
+        .filter(([k, v]) => k.length > 0 && k.length <= 256 && v && typeof v.validatedAt === 'number' && Number.isFinite(v.validatedAt))
+        .sort(([, a], [, b]) => b.validatedAt - a.validatedAt)
+        .slice(0, 256)
+      const payload = JSON.stringify(Object.fromEntries(entries))
+      if (Buffer.byteLength(payload, 'utf8') <= 128 * 1024) {
+        this.database.prepare('INSERT OR REPLACE INTO local_directory_preferences(account_key,entry_key,payload) VALUES (?,?,?)')
+          .run(accountKey, key, payload)
+      }
+      return {}
+    }
+    const row = this.database.prepare('SELECT payload FROM local_directory_preferences WHERE account_key=? AND entry_key=?').get(accountKey, key) as { payload: string } | undefined
+    if (!row || row.payload.length > 128 * 1024) return {}
+    try {
+      const parsed: unknown = JSON.parse(row.payload)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+      const out: Record<string, { validatedAt: number; etag?: string; lastModified?: string }> = Object.create(null)
+      for (const [k, raw] of Object.entries(parsed as Record<string, unknown>)) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue
+        const entry = raw as Record<string, unknown>
+        if (typeof entry.validatedAt !== 'number' || !Number.isFinite(entry.validatedAt)) continue
+        out[k] = {
+          validatedAt: entry.validatedAt,
+          ...(typeof entry.etag === 'string' && entry.etag.length <= 256 ? { etag: entry.etag } : {}),
+          ...(typeof entry.lastModified === 'string' && entry.lastModified.length <= 128 ? { lastModified: entry.lastModified } : {}),
+        }
+      }
+      return out
+    } catch {
+      return {}
+    }
   }
 
   async readConversationViewports(accountKey: string, surface: string): Promise<ConversationViewportEntries> {

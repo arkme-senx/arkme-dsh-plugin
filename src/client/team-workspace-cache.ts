@@ -25,6 +25,42 @@ export interface TeamWorkspaceCacheEntry {
   source: 'foreground' | 'prewarm'
 }
 
+export function hasResolvedGroupAvatar(source: Pick<import('../types.js').ArkmeSourceItem, 'groupAvatar' | 'avatarRefs'> | undefined): boolean {
+  if (!source) return false
+  return (source.groupAvatar?.slots.length ?? 0) > 0 || (source.avatarRefs?.length ?? 0) > 0
+}
+
+/**
+ * Preserves previously resolved group mosaic avatars when a refreshed workspace page
+ * returns bare group rows (e.g. Host `groupSourcesAvatars` exceeded its foreground wait budget).
+ */
+export function mergeTeamWorkspaceGroupAvatars(
+  previousRows: readonly TeamWorkspaceEntry[],
+  incomingRows: readonly TeamWorkspaceEntry[],
+): TeamWorkspaceEntry[] {
+  if (previousRows.length === 0 || incomingRows.length === 0) return [...incomingRows]
+  const cachedByKey = new Map<string, Extract<TeamWorkspaceEntry, { kind: 'group' }>>()
+  for (const row of previousRows) {
+    if (row.kind !== 'group' || !hasResolvedGroupAvatar(row.source)) continue
+    if (row.source.sourceKey) cachedByKey.set(row.source.sourceKey, row)
+    cachedByKey.set(row.key, row)
+  }
+  if (cachedByKey.size === 0) return [...incomingRows]
+  return incomingRows.map(row => {
+    if (row.kind !== 'group' || hasResolvedGroupAvatar(row.source)) return row
+    const cached = (row.source.sourceKey ? cachedByKey.get(row.source.sourceKey) : undefined) ?? cachedByKey.get(row.key)
+    if (!cached) return row
+    return {
+      ...row,
+      source: {
+        ...row.source,
+        ...(cached.source.groupAvatar ? { groupAvatar: cached.source.groupAvatar } : {}),
+        ...(cached.source.avatarRefs ? { avatarRefs: cached.source.avatarRefs } : {}),
+      },
+    }
+  })
+}
+
 export function isValidTeamWorkspacePage(next: unknown): next is TeamWorkspacePage {
   if (!next || typeof next !== 'object') return false
   const page = next as Partial<TeamWorkspacePage>
@@ -294,9 +330,12 @@ export function writeTeamWorkspaceCache(
     return false
   }
   const now = data.fetchedAt ?? Date.now()
-  const normalizedPage: TeamWorkspacePage = { ...data.page, items: data.rows }
+  const preservedRows = !data.page.resetRequired && previous
+    ? mergeTeamWorkspaceGroupAvatars(previous.rows, data.rows)
+    : data.rows
+  const normalizedPage: TeamWorkspacePage = { ...data.page, items: preservedRows }
   const entry: TeamWorkspaceCacheEntry = {
-    rows: data.rows,
+    rows: preservedRows,
     page: normalizedPage,
     pinRows: data.pinRows ?? previous?.pinRows ?? [],
     invites: data.invites ?? previous?.invites ?? [],
@@ -316,7 +355,7 @@ export function writeTeamWorkspaceCache(
   if (stable && data.page.complete && !data.page.resetRequired) {
     const persisted = readPersistedAccount(accountKey, storage)
     persisted[key] = {
-      rows: data.rows.slice(0, MAX_PERSISTED_ITEMS_PER_TEAM)
+      rows: preservedRows.slice(0, MAX_PERSISTED_ITEMS_PER_TEAM)
         .map(sanitizeRowForPersistence)
         .filter((item): item is TeamWorkspaceEntry => item !== undefined),
       complete: true,
@@ -592,7 +631,8 @@ export async function prewarmTeamWorkspacePages(
       if (!isValidTeamWorkspacePage(next)) continue
       if (next.complete && !next.resetRequired) {
         const deduped = [...new Map(next.items.map(row => [row.key, row])).values()]
-        writeTeamWorkspaceCache(accountKey, jotmoId, teamRef, { rows: deduped, page: next, source: 'prewarm' }, startGen)
+        const preserved = existing ? mergeTeamWorkspaceGroupAvatars(existing.rows, deduped) : deduped
+        writeTeamWorkspaceCache(accountKey, jotmoId, teamRef, { rows: preserved, page: next, source: 'prewarm' }, startGen)
       }
     } catch {
       // Prewarm is strictly best-effort; foreground entry still handles errors & retries.

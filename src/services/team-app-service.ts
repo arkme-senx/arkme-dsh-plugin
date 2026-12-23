@@ -19,6 +19,8 @@ import { arkmeEmojiPlainText, arkmeEmojiTokenSafePrefix } from '../arkme-emoji-t
 import { teamMessageProjection } from '../team-message-projection.js'
 import type {ArkmeTeamAvatar, ArkmeTeamProfile, ArkmeTeamProfileResult} from '../team-profile-contract.js'
 import {squareProfileImage,authorizedStorageURL,imagePresentationIdentity} from './profile-image.js'
+import {avatarBackgroundRevalidateIntervalMs,parseTeamPhoneAvatarFallback,trustedAvatarImageUrl} from './avatar-url-policy.js'
+import {avatarThumbnailStorageKey,createAvatarThumbnail} from './media-service.js'
 import { createHash, createHmac } from 'node:crypto'
 import { EncryptedReferenceCodec } from '../encrypted-reference.js'
 import { recordOwnerId, stringifyOwnerJson } from '../record-owner-id.js'
@@ -26,7 +28,7 @@ import type { TeamMemberAvatarPort } from './team-service.js'
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
 import type { ArkmeTeam, ArkmeTeamRole, ArkmeDirectoryPage } from '../types.js'
 import type { TeamAvatarDescriptor, TeamChannel, TeamConversation, TeamConversationPreview, TeamIdentity, TeamMessage, TeamPeerTeam, TeamSide, TeamTimeline, TeamWorldPost, TeamAppOperation, TeamMembers } from '../team-app-contract.js'
-import { TEAM_AVATAR_CACHE_BATCH_SIZE, type TeamAvatarCacheHit } from '../team-app-contract.js'
+import { TEAM_AVATAR_CACHE_BATCH_SIZE, TEAM_AVATAR_MANIFEST_LIMIT, type TeamAvatarCacheHit } from '../team-app-contract.js'
 import { validTeamOutboundRecipient } from '../team-outbound-contract.js'
 import type { TeamGroupContext, TeamGroupPending, TeamGroupJoinContext, TeamGroupCommandResult, TeamPublicCard } from '../team-group-contract.js'
 import { ArkmePluginError, ArkmeUpstreamResponseError, objectValue, stringValue, type ServiceRuntime } from './service.js'
@@ -184,9 +186,13 @@ export class TeamAppService {
   }
   private readonly codec: EncryptedReferenceCodec
   private readonly memberAvatars = new Map<string, { expires: number; value: { avatarRef?: string; avatarFallback?: import('../types.js').ArkmeGroupAvatarFallback } }>()
+  private readonly teamAvatarValidators = new Map<string, { validatedAt: number; etag?: string; lastModified?: string }>()
+  private readonly teamAvatarValidatorScopesLoaded = new Set<string>()
+  private readonly teamAvatarRevalidations = new Map<string, Promise<void>>()
+  private readonly groupAvatarBackgroundFetches = new Map<string, Promise<void>>()
   constructor(private readonly runtime: ServiceRuntime, private readonly avatars: TeamMemberAvatarPort,
     private readonly privateChat?: Pick<ChatService, 'openPrivateChatFromUser'> & Partial<Pick<ChatService, 'chatSharedRecordingPreview'|'readSourceAround'>>,
-    private readonly contacts?: Pick<SourceService, 'privateRemarksByUserIds'> & Partial<Pick<SourceService, 'openSourceRef'|'sealSourceRef'|'sourceItem'|'groupDirectoryAvatars'|'chatDirectorySourceKey'>>,
+    private readonly contacts?: Pick<SourceService, 'privateRemarksByUserIds'> & Partial<Pick<SourceService, 'openSourceRef'|'sealSourceRef'|'sourceItem'|'groupDirectoryAvatars'|'cachedGroupDirectoryAvatars'|'chatDirectorySourceKey'>>,
     private readonly memberCandidates?: TeamMemberCandidatePort,
  private readonly outboundTargets?: import('../team-outbound-contract.js').TeamOutboundTargetPort) {
     this.codec = new EncryptedReferenceCodec(() => runtime.stateStore.uniqueCode(), invalid)
@@ -523,13 +529,18 @@ export class TeamAppService {
     return createHmac('sha256', await this.runtime.stateStore.uniqueCode()).update(`team:${actor}:${value}`).digest('hex')
   }
   private async identity(raw: unknown, actor: number, person?: { id: unknown; context: Record<string, unknown> }): Promise<TeamIdentity> {
-    const v = obj(raw), url = str(v.avatar_url)
+    const v = obj(raw), rawUrl = str(v.avatar_url).trim()
+    const rawFallback = str(v.avatar_fallback).trim()
+    const isPhoneMarker = rawUrl.startsWith('phone_avatar://')
+    const url = isPhoneMarker ? '' : rawUrl
+    const avatarFallback = parseTeamPhoneAvatarFallback(rawFallback || (isPhoneMarker ? rawUrl : ''))
     const id = recordOwnerId(person?.id)
     const actionable = person?.context.side === 'team' && !!id && (typeof id === 'number' || v.kind === 'person') && (v.kind === undefined || v.kind === 'person') && v.account_state !== 'cancelled'
     return { nickname: str(v.nickname) || '用户', memberType: arkmePeerMemberType(v.member_type),
       ...(actionable ? { personKey: await this.key(`person:${id}`, actor), isMe: String(id) === String(actor),
         personRef: await this.ref('person', { conversation_uid: person!.context.conversation_uid, side: 'team', user_id: id }, actor) } : {}),
-      ...(url ? { imageRef: await this.ref('image', { url }, actor), imageKey: await this.key(`image:${imagePresentationIdentity(url)}`, actor) } : {}) }
+      ...(url ? { imageRef: await this.ref('image', { url }, actor), imageKey: await this.key(`image:${imagePresentationIdentity(url)}`, actor) } : {}),
+      ...(!url && avatarFallback ? { avatarFallback } : {}) }
   }
   async searchContactTeam(jotmoId: string, session: ArkmeSessionCredentials, signal?: AbortSignal): Promise<import('../types.js').ArkmeContactTeamSearchResult | undefined> {
     const data = obj(await this.runtime.authenticatedTeamPost('/api/v1/team/discovery/search', { jotmo_id: jotmoId }, session, signal, true))
@@ -1087,31 +1098,61 @@ export class TeamAppService {
       const snapshot:ArkmeGroupAvatarSnapshotProjection={memberIds,memberCount:num(raw.member_count),strategy:str(raw.strategy),computedAtMillis:num(raw.computed_at)}
       return [{source,snapshot}]
     })
+    if(!rows.length)return sources
     try {
       signal?.throwIfAborted()
-      const timeout = new AbortController()
-      const onParentAbort = () => timeout.abort(signal?.reason)
+      const memberKey = `${this.runtime.config.environment}:${actor}:${rows.map(r => `${r.source.sourceKey}:${r.snapshot.memberIds.join(',')}`).join('|')}`
+      let fgTimer: ReturnType<typeof setTimeout> | undefined
+      let bgTimer: ReturnType<typeof setTimeout> | undefined
+      const bgController = new AbortController()
+      bgTimer = setTimeout(() => { bgController.abort() }, 6_000)
+      const livePromise = this.contacts.groupDirectoryAvatars(rows, actor, bgController.signal)
+        .finally(() => { if (bgTimer !== undefined) clearTimeout(bgTimer) })
+      // Keep the slow profile fetch alive in the background (deduplicated, bounded to 6s) so SQLite
+      // public-person cache warms up even when the 1.2s foreground directory budget expires.
+      if (!this.groupAvatarBackgroundFetches.has(memberKey) && this.groupAvatarBackgroundFetches.size < 32) {
+        const bgTracked = livePromise.then(() => undefined, () => undefined).finally(() => {
+          this.groupAvatarBackgroundFetches.delete(memberKey)
+        })
+        this.groupAvatarBackgroundFetches.set(memberKey, bgTracked)
+      }
+      const onParentAbort = () => { if (fgTimer !== undefined) clearTimeout(fgTimer) }
       signal?.addEventListener('abort', onParentAbort, { once: true })
-      let timer: ReturnType<typeof setTimeout> | undefined
+      let timedOut = false
       const values = await Promise.race([
-        this.contacts.groupDirectoryAvatars(rows, actor, timeout.signal).catch(error => {
-          if (timeout.signal.aborted && !signal?.aborted) return undefined
+        livePromise.catch(error => {
+          if (bgController.signal.aborted && !signal?.aborted) return undefined
           throw error
         }),
         new Promise<undefined>(resolve => {
-          timer = setTimeout(() => { timeout.abort(); resolve(undefined) }, 1_200)
+          fgTimer = setTimeout(() => { timedOut = true; resolve(undefined) }, 1_200)
         }),
+        ...(signal ? [new Promise<undefined>((_resolve, reject) => {
+          if (signal.aborted) { reject(signal.reason); return }
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+        })] : []),
       ]).finally(() => {
-        if (timer !== undefined) clearTimeout(timer)
+        if (fgTimer !== undefined) clearTimeout(fgTimer)
         signal?.removeEventListener('abort', onParentAbort)
       })
       signal?.throwIfAborted()
-      if (!values) return sources
-      const byKey=new Map(values.map(source=>[source.sourceKey,source]))
+      const resolved = values
+        ?? (timedOut && this.contacts.cachedGroupDirectoryAvatars
+          ? await this.contacts.cachedGroupDirectoryAvatars(rows, actor).catch(() => undefined)
+          : undefined)
+      if (!resolved) return sources
+      const byKey=new Map(resolved.map(source=>[source.sourceKey,source]))
       return sources.map(source=>byKey.get(source.sourceKey)??source)
     } catch(error) {
       signal?.throwIfAborted()
       if(error instanceof ArkmePluginError&&error.code==='team-account-changed')throw error
+      if (this.contacts.cachedGroupDirectoryAvatars) {
+        const fallback = await this.contacts.cachedGroupDirectoryAvatars(rows, actor).catch(() => undefined)
+        if (fallback) {
+          const byKey=new Map(fallback.map(source=>[source.sourceKey,source]))
+          return sources.map(source=>byKey.get(source.sourceKey)??source)
+        }
+      }
       return sources
     }
   }
@@ -1218,6 +1259,18 @@ export class TeamAppService {
       const raw=await post('workspace/page',{team_id:teamId,cursor:cursor?.cursor??'',limit:p.limit??30},true,{stringIdFields:['team_id']})
       if(!Array.isArray(raw.items)||typeof raw.has_more!=='boolean'||typeof raw.complete!=='boolean'||!Array.isArray(raw.unavailable_sources)||raw.has_more&&!str(raw.next_cursor))throw invalid()
       const items=await this.workspaceRows(raw,actor,teamId,signal)
+      if (!p.cursor && this.runtime.stateStore.teamAvatarManifest) {
+        const descriptors: TeamAvatarDescriptor[] = []
+        for (const row of items) {
+          if (row.kind !== 'customer') continue
+          for (const identity of [row.conversation.peerTeam, row.conversation.visitor, row.conversation.channel]) {
+            if (identity?.imageRef && identity.imageKey) descriptors.push({ ref: identity.imageRef, key: identity.imageKey })
+          }
+        }
+        if (descriptors.length > 0) {
+          await this.recordTeamAvatarManifest(actor, 'team', descriptors).catch(() => undefined)
+        }
+      }
       return {items,hasMore:raw.has_more,complete:raw.complete,unavailableSources:raw.unavailable_sources.map(str),resetRequired:raw.reset_required===true,...(raw.has_more?{nextCursor:await this.ref('workspace-page',{team:teamId,cursor:raw.next_cursor},actor)}:{})} satisfies import('../team-group-contract.js').TeamWorkspacePage
     }
     if(operation==='team.app.sources.cards') {
@@ -1792,14 +1845,13 @@ export class TeamAppService {
           cursor: p.cursor ? str((await this.open('conversation-cursor', p.cursor, actor)).cursor) : '', limit: num(p.limit) || 30 }, true)
         const items = await Promise.all(list(data.items).map(v => this.conversation(v, actor)))
         if (!p.teamRef && !p.cursor && !p.limit && this.runtime.stateStore.teamAvatarManifest) {
-          const images = new Map<string, TeamAvatarDescriptor>()
+          const descriptors: TeamAvatarDescriptor[] = []
           for (const row of items) {
-            for (const identity of [row.visitor, row.channel]) {
-              if (identity?.imageRef && identity.imageKey) images.set(identity.imageKey, {ref: identity.imageRef, key: identity.imageKey})
+            for (const identity of [row.peerTeam, row.visitor, row.channel]) {
+              if (identity?.imageRef && identity.imageKey) descriptors.push({ ref: identity.imageRef, key: identity.imageKey })
             }
-            if (images.size >= 8) break
           }
-          await this.runtime.stateStore.teamAvatarManifest(`${this.runtime.config.environment}:${actor}`, side, [...images.values()]).catch(() => undefined)
+          await this.recordTeamAvatarManifest(actor, side, descriptors).catch(() => undefined)
         }
         return { items, hasMore: data.has_more === true,
           ...(data.next_cursor ? { nextCursor: await this.ref('conversation-cursor', { cursor: data.next_cursor }, actor) } : {}) }
@@ -2241,7 +2293,7 @@ export class TeamAppService {
           signal?.throwIfAborted()
           let hit: TeamAvatarCacheHit | null = null
           if (typeof imageRef === 'string' && imageRef.length <= 8192 && imageRef.startsWith('team-app-image.')) {
-            const image = await this.image({ imageRef, cacheOnly: true }, session, signal).catch(() => undefined)
+            const image = await this.image({ imageRef, cacheOnly: true, thumbnail: true }, session, signal).catch(() => undefined)
             if (image?.imageKey && image.base64.length <= remaining) {
               hit = { ...image, imageKey: image.imageKey }
               remaining -= image.base64.length
@@ -2329,23 +2381,54 @@ export class TeamAppService {
       await this.runtime.stateStore.writeAvatarCache?.(session.userId,cacheKey,{data:Uint8Array.from(bytes),bytes:bytes.length,mediaType:mimeType as 'image/png'|'image/jpeg'}).catch(()=>undefined)
       return {base64:bytes.toString('base64'),mimeType}
     }
-    const ref = await this.open('image', p.imageRef, session.userId), url = new URL(str(ref.url))
-    const hosts = this.runtime.config.environment === 'prod'
-      ? ['jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com', 'userfiles.jotmo.cc', 'media.jotmo.cc']
-      : ['jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com', 'jotmo-userfiles.senguo.me', 'jotmo-media.senguo.me']
-    if (ref.environment !== this.runtime.config.environment || url.protocol !== 'https:' || url.username || url.password || url.port || !hosts.includes(url.hostname)) throw invalid()
+    const ref = await this.open('image', p.imageRef, session.userId)
+    if (ref.environment !== this.runtime.config.environment) throw invalid()
+    const url = trustedAvatarImageUrl(this.runtime.config.environment, str(ref.url), {
+      requireStorageSignature: false,
+      invalidUrlError: invalid,
+      rejectError: invalid,
+    })
     const identity = imagePresentationIdentity(url.href)
     const cacheKey = `team_url_avatar:${await this.key(`image:${this.runtime.config.environment}:${identity}`, session.userId)}`
-    // A legacy avatar URL can retain its path when the pixels change.
-    const cached = await this.runtime.stateStore.readAvatarCache?.(session.userId, cacheKey, 24 * 60 * 60_000).catch(() => undefined)
     const assertCurrentSession = async () => {
       signal?.throwIfAborted()
       const current = await this.runtime.accountScopedSession()
       if (!current || current.userId !== session.userId || current.refreshToken !== session.refreshToken) throw invalid()
     }
-    if (cached) {
+    const wantThumbnail = p.thumbnail === true
+    let cachedEntry: { image: import('../types.js').ArkmeImageBytes; touchedAt?: number } | undefined
+    if (wantThumbnail) {
+      const thumbKey = avatarThumbnailStorageKey(cacheKey)
+      if (this.runtime.stateStore.readAvatarCacheEntry) {
+        cachedEntry = await this.runtime.stateStore.readAvatarCacheEntry(session.userId, thumbKey).catch(() => undefined)
+      } else {
+        const thumb = await this.runtime.stateStore.readAvatarCache?.(session.userId, thumbKey).catch(() => undefined)
+        if (thumb) cachedEntry = { image: thumb }
+      }
+    }
+    if (!cachedEntry) {
+      // Retention and freshness are decoupled: never drop persisted avatar bytes after 24h on read.
+      // Return cached bytes immediately and silently revalidate stale entries in the background.
+      if (this.runtime.stateStore.readAvatarCacheEntry) {
+        cachedEntry = await this.runtime.stateStore.readAvatarCacheEntry(session.userId, cacheKey).catch(() => undefined)
+      } else {
+        const full = await this.runtime.stateStore.readAvatarCache?.(session.userId, cacheKey).catch(() => undefined)
+        if (full) cachedEntry = { image: full }
+      }
+      if (cachedEntry && wantThumbnail) {
+        const thumb = await createAvatarThumbnail(cachedEntry.image).catch(() => undefined)
+        if (thumb) {
+          void this.runtime.stateStore.writeAvatarCache?.(session.userId, avatarThumbnailStorageKey(cacheKey), thumb).catch(() => undefined)
+          cachedEntry = { image: thumb, ...(cachedEntry.touchedAt !== undefined ? { touchedAt: cachedEntry.touchedAt } : {}) }
+        }
+      }
+    }
+    if (cachedEntry) {
       await assertCurrentSession()
-      return { base64: Buffer.from(cached.data).toString('base64'), mimeType: cached.mediaType,
+      if (cachedEntry.touchedAt !== undefined) {
+        this.maybeRevalidateTeamAvatarInBackground(session, cacheKey, url, cachedEntry.touchedAt)
+      }
+      return { base64: Buffer.from(cachedEntry.image.data).toString('base64'), mimeType: cachedEntry.image.mediaType,
         ...(p.cacheOnly === true ? { imageKey: await this.key(`image:${identity}`, session.userId) } : {}) }
     }
     if (p.cacheOnly === true) throw new ArkmePluginError('image-cache-miss', '本地没有可用的团队头像', false, 404)
@@ -2357,8 +2440,163 @@ export class TeamAppService {
     }
     const bytes = await this.readBytes(response, 5 * 1024 * 1024)
     await assertCurrentSession()
-    await this.runtime.stateStore.writeAvatarCache?.(session.userId, cacheKey, { data: bytes, bytes: bytes.length, mediaType: mimeType }).catch(() => undefined)
+    const stored: import('../types.js').ArkmeImageBytes = { data: bytes, bytes: bytes.length, mediaType: mimeType }
+    await this.runtime.stateStore.writeAvatarCache?.(session.userId, cacheKey, stored).catch(() => undefined)
+    void this.recordTeamAvatarValidator(session.userId, cacheKey, {
+      validatedAt: Date.now(),
+      ...(response.headers.get('etag')?.trim() ? { etag: response.headers.get('etag')!.trim() } : {}),
+      ...(response.headers.get('last-modified')?.trim() ? { lastModified: response.headers.get('last-modified')!.trim() } : {}),
+    })
+    void createAvatarThumbnail(stored).then(thumb => {
+      if (thumb) void this.runtime.stateStore.writeAvatarCache?.(session.userId, avatarThumbnailStorageKey(cacheKey), thumb).catch(() => undefined)
+    }).catch(() => undefined)
     return { base64: bytes.toString('base64'), mimeType }
+  }
+
+  private async recordTeamAvatarManifest(actor: number, side: TeamSide, fresh: readonly TeamAvatarDescriptor[]): Promise<void> {
+    if (!this.runtime.stateStore.teamAvatarManifest) return
+    const scope = `${this.runtime.config.environment}:${actor}`
+    const existing = await this.runtime.stateStore.teamAvatarManifest(scope, side).catch(() => [])
+    const merged = new Map<string, TeamAvatarDescriptor>()
+    for (const item of fresh) {
+      if (item.ref && item.key) merged.set(item.key, item)
+      if (merged.size >= TEAM_AVATAR_MANIFEST_LIMIT) break
+    }
+    for (const item of existing) {
+      if (merged.size >= TEAM_AVATAR_MANIFEST_LIMIT) break
+      if (item.ref && item.key && !merged.has(item.key)) merged.set(item.key, item)
+    }
+    await this.runtime.stateStore.teamAvatarManifest(scope, side, [...merged.values()])
+  }
+
+  private async loadTeamAvatarValidatorsIfNeeded(userId: number): Promise<void> {
+    const scope = `${this.runtime.config.environment}:${userId}`
+    if (this.teamAvatarValidatorScopesLoaded.has(scope)) return
+    this.teamAvatarValidatorScopesLoaded.add(scope)
+    const persisted = await this.runtime.stateStore.teamAvatarValidators?.(scope).catch(() => undefined)
+    if (!persisted) return
+    for (const [k, v] of Object.entries(persisted)) {
+      if (!this.teamAvatarValidators.has(`${scope}:${k}`)) {
+        this.teamAvatarValidators.set(`${scope}:${k}`, v)
+      }
+    }
+  }
+
+  private async recordTeamAvatarValidator(userId: number, cacheKey: string, validator: { validatedAt: number; etag?: string; lastModified?: string }): Promise<void> {
+    const scope = `${this.runtime.config.environment}:${userId}`
+    await this.loadTeamAvatarValidatorsIfNeeded(userId)
+    const scopedKey = `${scope}:${cacheKey}`
+    this.teamAvatarValidators.delete(scopedKey)
+    this.teamAvatarValidators.set(scopedKey, validator)
+    while (this.teamAvatarValidators.size > 512) {
+      const oldest = this.teamAvatarValidators.keys().next().value
+      if (oldest === undefined) break
+      this.teamAvatarValidators.delete(oldest)
+    }
+    if (!this.runtime.stateStore.teamAvatarValidators) return
+    const prefix = `${scope}:`
+    const payload: Record<string, { validatedAt: number; etag?: string; lastModified?: string }> = {}
+    for (const [k, v] of this.teamAvatarValidators) {
+      if (k.startsWith(prefix)) payload[k.slice(prefix.length)] = v
+    }
+    await this.runtime.stateStore.teamAvatarValidators(scope, payload).catch(() => undefined)
+  }
+
+  private maybeRevalidateTeamAvatarInBackground(
+    session: ArkmeSessionCredentials,
+    cacheKey: string,
+    url: URL,
+    fallbackTimestamp: number,
+  ): void {
+    const scope = `${this.runtime.config.environment}:${session.userId}`
+    const flightKey = `${scope}:${cacheKey}`
+    if (this.teamAvatarRevalidations.has(flightKey) || this.teamAvatarRevalidations.size >= 32) return
+    const revalidateMs = avatarBackgroundRevalidateIntervalMs(url)
+    const task = (async () => {
+      await this.loadTeamAvatarValidatorsIfNeeded(session.userId)
+      const validator = this.teamAvatarValidators.get(flightKey)
+      const lastValidated = validator?.validatedAt ?? fallbackTimestamp
+      if (Date.now() - lastValidated < revalidateMs) return
+      const headers: Record<string, string> = {}
+      if (validator?.etag) headers['If-None-Match'] = validator.etag
+      if (validator?.lastModified) headers['If-Modified-Since'] = validator.lastModified
+      const response = await this.runtime.fetchImpl(url, {
+        redirect: 'error',
+        headers,
+        signal: AbortSignal.timeout(15_000),
+      })
+      const current = await this.runtime.accountScopedSession()
+      if (!current || current.userId !== session.userId || current.refreshToken !== session.refreshToken) {
+        await response.body?.cancel().catch(() => undefined)
+        return
+      }
+      if (response.status === 304) {
+        await response.body?.cancel().catch(() => undefined)
+        await this.recordTeamAvatarValidator(session.userId, cacheKey, {
+          validatedAt: Date.now(),
+          ...(response.headers.get('etag')?.trim() || validator?.etag ? { etag: (response.headers.get('etag')?.trim() || validator?.etag)! } : {}),
+          ...(response.headers.get('last-modified')?.trim() || validator?.lastModified ? { lastModified: (response.headers.get('last-modified')?.trim() || validator?.lastModified)! } : {}),
+        })
+        return
+      }
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined)
+        return
+      }
+      const mimeType = response.headers.get('content-type')?.split(';')[0] ?? ''
+      if (mimeType !== 'image/png' && mimeType !== 'image/jpeg' && mimeType !== 'image/webp' && mimeType !== 'image/gif') {
+        await response.body?.cancel().catch(() => undefined)
+        return
+      }
+      const bytes = await this.readBytes(response, 5 * 1024 * 1024)
+      const stillCurrent = await this.runtime.accountScopedSession()
+      if (!stillCurrent || stillCurrent.userId !== session.userId || stillCurrent.refreshToken !== session.refreshToken) return
+      const stored: import('../types.js').ArkmeImageBytes = { data: bytes, bytes: bytes.length, mediaType: mimeType }
+      await this.runtime.stateStore.writeAvatarCache?.(session.userId, cacheKey, stored).catch(() => undefined)
+      const thumb = await createAvatarThumbnail(stored).catch(() => undefined)
+      if (thumb) {
+        await this.runtime.stateStore.writeAvatarCache?.(session.userId, avatarThumbnailStorageKey(cacheKey), thumb).catch(() => undefined)
+      }
+      await this.recordTeamAvatarValidator(session.userId, cacheKey, {
+        validatedAt: Date.now(),
+        ...(response.headers.get('etag')?.trim() ? { etag: response.headers.get('etag')!.trim() } : {}),
+        ...(response.headers.get('last-modified')?.trim() ? { lastModified: response.headers.get('last-modified')!.trim() } : {}),
+      })
+    })().catch(() => undefined).finally(() => {
+      this.teamAvatarRevalidations.delete(flightKey)
+    })
+    this.teamAvatarRevalidations.set(flightKey, task)
+  }
+
+  /**
+   * Reads cached team manifest avatar thumbnails for synchronous startup bootstrap hydration.
+   * Never triggers network I/O; strictly bounded by byte budget and account session verification.
+   */
+  async readCachedBootstrapAvatars(
+    session: ArkmeSessionCredentials,
+    signal?: AbortSignal,
+    maxBytes = 512 * 1024,
+  ): Promise<Record<string, import('../types.js').ArkmeImagePayload>> {
+    const scope = `${this.runtime.config.environment}:${session.userId}`
+    const readManifest = (side: TeamSide) => this.runtime.stateStore.teamAvatarManifest?.(scope, side).catch(() => []) ?? []
+    const [team, external] = await Promise.all([readManifest('team'), readManifest('external')])
+    const descriptors = [...new Map([...team, ...external].map(item => [item.key, item])).values()]
+    const out: Record<string, import('../types.js').ArkmeImagePayload> = {}
+    let usedBytes = 0
+    for (const item of descriptors) {
+      signal?.throwIfAborted()
+      const hit = await this.image({ imageRef: item.ref, cacheOnly: true, thumbnail: true }, session, signal).catch(() => undefined)
+      if (!hit || hit.imageKey !== item.key) continue
+      const approxBytes = Math.ceil((hit.base64.length * 3) / 4)
+      if (usedBytes + approxBytes > maxBytes) continue
+      out[item.key] = {
+        mediaType: hit.mimeType as import('../types.js').ArkmeImageMediaType,
+        bytes: approxBytes,
+        dataBase64: hit.base64,
+      }
+      usedBytes += approxBytes
+    }
+    return out
   }
 
   /**

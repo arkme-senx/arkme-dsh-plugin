@@ -169,6 +169,7 @@ function isLoopbackAddress(address: string | undefined): boolean {
 
 const DESKTOP_BOOTSTRAP_MAX_AVATAR_ROWS = 25
 const DESKTOP_BOOTSTRAP_AVATAR_BUDGET_BYTES = 768 * 1024
+const DESKTOP_BOOTSTRAP_TEAM_AVATAR_BUDGET_BYTES = 384 * 1024
 const DESKTOP_BOOTSTRAP_PREWARM_TTL_MS = 15_000
 
 function collectFirstScreenAvatarRefs(
@@ -1094,6 +1095,15 @@ function createArkmeCoreRuntime(params: {
         if (Object.keys(resolved).length > 0) avatars = resolved
       }
     }
+    let teamAvatars: Record<string, ArkmeImagePayload> | undefined
+    if (epochAtStart === bootstrapEpoch) {
+      const cachedTeamAvatars = await service.readCachedTeamBootstrapAvatars(
+        signal,
+        DESKTOP_BOOTSTRAP_TEAM_AVATAR_BUDGET_BYTES,
+      ).catch(() => ({}))
+      signal?.throwIfAborted()
+      if (Object.keys(cachedTeamAvatars).length > 0) teamAvatars = cachedTeamAvatars
+    }
     // Final session ownership check before returning cached account data.
     const verified = await service.authStatus().catch(() => undefined)
     if (verified?.status !== 'authenticated' || verified.userId !== auth.userId || epochAtStart !== bootstrapEpoch) {
@@ -1116,6 +1126,7 @@ function createArkmeCoreRuntime(params: {
       config: configSnapshot,
       ...(hasDirectory ? { directory: { ...directory, providerInstanceId: ARKME_RUNTIME_INSTANCE_ID } } : {}),
       ...(avatars === undefined ? {} : { avatars }),
+      ...(teamAvatars === undefined ? {} : { teamAvatars }),
       timings: {
         coreStartedAtMillis: runtimeStartedAtMillis,
         prewarmed,

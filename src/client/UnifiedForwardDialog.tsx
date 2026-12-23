@@ -35,7 +35,7 @@ export interface UnifiedForwardAttempt {
 export function ForwardTargetAvatar({ target, size = 38 }: { target: ForwardTarget; size?: number }) {
   return target.kind === 'source' ? <ArkmeDirectorySourceAvatar source={target.source} size={size}/>
     : target.conversation.side === 'team' && target.conversation.visitor
-      ? <ArkmeUserAvatar avatarRef={target.conversation.visitor.imageRef} imageKey={target.conversation.visitor.imageKey} imagePort={teamAvatarImages} size={size} label={target.conversation.visitor.nickname}/>
+      ? <ArkmeUserAvatar avatarRef={target.conversation.visitor.imageRef} imageKey={target.conversation.visitor.imageKey} {...(target.conversation.visitor.avatarFallback ? { fallback: target.conversation.visitor.avatarFallback } : {})} imagePort={teamAvatarImages} size={size} label={target.conversation.visitor.nickname}/>
       : <ArkmeTeamChannelAvatar channel={target.conversation.channel} size={size}/>
 }
 
