@@ -10,7 +10,7 @@ import { selfRoleSnapshotFromCloud } from '../self-role-sync-store.js'
 import type { ResolvedMentions } from './mention-metadata-codec.js'
 import { prepareRecordReeditMentions, recordReeditMentionMetadata, recordReeditMentionProjection, type NewMentionResolver } from './record-reedit-mentions.js'
 import { recordManualEditFact } from '../record-edit-history.js'
-import { recordSenderSnapshot } from '../record-sender-snapshot.js'
+import { currentProfileRecordSnapshot, recordSenderSnapshot } from '../record-sender-snapshot.js'
 import { recordOwnerId } from '../record-owner-id.js'
 import { arkmeEmojiTokenSafePrefix } from '../arkme-emoji-text.js'
 import { isDshAgentInputRawRecord } from '../dsh-agent-input-source.js'
@@ -488,7 +488,7 @@ export class RecordService {
       session: ArkmeSessionCredentials, textFormat: 'plain' | 'markdown',teams?:import('../types.js').ArkmeTeamMentionInput[],
     ) => Promise<ResolvedMentions>,
     private readonly currentSenderSnapshot?: (session: ArkmeSessionCredentials) => Promise<{ avatar?: string; nickname?: string } | undefined>,
-    private readonly forwardProfiles?: Pick<ProfileService, 'sealProfileImageRef'>,
+    private readonly forwardProfiles?: Pick<ProfileService, 'sealProfileImageRef'> & Partial<Pick<ProfileService, 'cachedProfileForSend'>>,
   ) {
     this.submissions = new RecordReeditSubmissions({
       list: userId => this.runtime.stateStore.listRecordReeditSubmissions(userId),
@@ -1989,7 +1989,9 @@ export class RecordService {
       }
     }
     const hashTags = textFormat === 'markdown' ? arkmeMarkdownHashTagRanges(normalizedText).map(tag => ({ tag: tag.tag, start_index: tag.startIndex, length: tag.length })) : arkmeHashTagPayload(normalizedText)
-    const senderSnapshot = await this.currentSenderSnapshot?.(session)
+    const senderSnapshot = typeof this.forwardProfiles?.cachedProfileForSend === 'function'
+      ? currentProfileRecordSnapshot(await this.forwardProfiles.cachedProfileForSend(session.userId))
+      : await this.currentSenderSnapshot?.(session)
     const data = await this.createPersonalRecord<Record<string, unknown>>(
       thoughtReplyRef ? '/api/v1/records/extensions/thought-replies/create' : '/api/v1/records/extensions/create',
       {

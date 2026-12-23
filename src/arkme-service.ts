@@ -1,5 +1,6 @@
 // PARITY_SPEC: docs/feature-parity/arko-activity-ledger.md (跨端对齐必读：个人行为账本持久化、账号隔离与退出恢复)
 import { createHash } from 'node:crypto'
+import { withNotWrittenOutcome } from './services/service-error.js'
 import { ARKME_PROTECTED_MESSAGE_PREVIEW, arkmeTimelineConversationPreview } from './message-preview.js'
 import { findConversationRecord } from './timeline-record-target.js'
 import { GameService } from './services/game-service.js'
@@ -4429,25 +4430,33 @@ recordingAnalysisV1: true,
   } & Pick<ArkmeRichSendInput, 'assets' | 'textFormat' | 'humanMentions' | 'botMentions' | 'teamMentions' | 'representation' | 'sendAtMillis'> = {}) {
     if (options.textFormat === 'markdown' && this.config.markdownQuickNotesEnabled !== true) throw new ArkmePluginError('markdown-send-disabled', 'Markdown 发送尚未开放，请稍后重试', false, 403)
     if (fileRefs.length + (options.assets?.length ?? 0) > 9) throw new ArkmePluginError('record-file-assets-invalid', '附件数量超限', false, 400)
-    if (options.thoughtReplyRef || options.privateThoughtReplyRef) await this.chat.requireThoughtReplyCapability(sourceRef,options.signal)
-    if (options.quote !== undefined) await this.chat.validateQuoteReply(sourceRef, messageActionRef, options.quote, options.signal)
-    let context: Awaited<ReturnType<ChatService['sourceMessageExtensionContext']>>
+    let assets: ArkmeUploadedAsset[]
     try {
-      context = await this.chat.sourceMessageExtensionContext(sourceRef, messageActionRef, options)
-    } catch (error) {
-      if (error instanceof ArkmeUpstreamResponseError && error.code === 'arkme-code-2001' && error.writeOutcomeUnknown !== true) {
-        throw new ArkmePluginError('source-message-extension-target-invalid', '延展目标已变化，请刷新后重试', false, 409)
+      if (options.thoughtReplyRef || options.privateThoughtReplyRef) await this.chat.requireThoughtReplyCapability(sourceRef, options.signal)
+      if (options.quote !== undefined) await this.chat.validateQuoteReply(sourceRef, messageActionRef, options.quote, options.signal)
+      let context: Awaited<ReturnType<ChatService['sourceMessageExtensionContext']>>
+      try {
+        context = await this.chat.sourceMessageExtensionContext(sourceRef, messageActionRef, options)
+      } catch (error) {
+        if (error instanceof ArkmeUpstreamResponseError && error.code === 'arkme-code-2001' && error.writeOutcomeUnknown !== true) {
+          throw new ArkmePluginError('source-message-extension-target-invalid', '延展目标已变化，请刷新后重试', false, 409)
+        }
+        throw error
       }
-      throw error
-    }
-    const requestedParentRecordUid = options.parentRecordUid?.trim() ?? ''
-    if (requestedParentRecordUid !== '' && requestedParentRecordUid !== context.parentRecordUid && !context.extensions.some(extension => extension.recordUid === requestedParentRecordUid)) throw new ArkmePluginError('source-message-extension-target-invalid', '延展目标已变化，请刷新后重试', true, 409)
-    const uploaded = fileRefs.length === 0 ? [] : await this.filesOwner().uploadRefs(fileRefs, options.signal)
-    const assets = [...(options.assets ?? []), ...uploaded]
-    if (options.attachmentOrder) {
-      const order = new Map(options.attachmentOrder.map((key, index) => [key, index]))
-      const local = new Map(uploaded.map((asset, index) => [asset.fileAssetUid, fileRefs[index]!]))
-      assets.sort((a, b) => (order.get(local.get(a.fileAssetUid) ?? a.fileAssetUid) ?? Infinity) - (order.get(local.get(b.fileAssetUid) ?? b.fileAssetUid) ?? Infinity))
+      const requestedParentRecordUid = options.parentRecordUid?.trim() ?? ''
+      if (requestedParentRecordUid !== '' && requestedParentRecordUid !== context.parentRecordUid && !context.extensions.some(extension => extension.recordUid === requestedParentRecordUid)) {
+        throw new ArkmePluginError('source-message-extension-target-invalid', '延展目标已变化，请刷新后重试', true, 409, { writeOutcome: 'not_written' })
+      }
+      const uploaded = fileRefs.length === 0 ? [] : await this.filesOwner().uploadRefs(fileRefs, options.signal)
+      assets = [...(options.assets ?? []), ...uploaded]
+      if (options.attachmentOrder) {
+        const order = new Map(options.attachmentOrder.map((key, index) => [key, index]))
+        const local = new Map(uploaded.map((asset, index) => [asset.fileAssetUid, fileRefs[index]!]))
+        assets.sort((a, b) => (order.get(local.get(a.fileAssetUid) ?? a.fileAssetUid) ?? Infinity) - (order.get(local.get(b.fileAssetUid) ?? b.fileAssetUid) ?? Infinity))
+      }
+    } catch (error) {
+      // Message creation POST has not started yet; even an uncertain attachment upload means no message was written.
+      throw withNotWrittenOutcome(error, { clearUnknown: true })
     }
     return await this.chat.extendSourceMessage(sourceRef, messageActionRef, textContent, recordUid, assets, options)
   }

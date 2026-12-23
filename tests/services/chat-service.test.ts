@@ -2,7 +2,8 @@ import { RuntimeBotDisplayProfilesReader } from '../../src/services/chat-sender-
 import { describe, expect, it, vi } from 'vitest'
 import { createHash, createHmac } from 'node:crypto'
 import type { ArkmeSessionStore } from '../../src/keychain-store.js'
-import { ArkmeStaleRequestError } from '../../src/request-coordinator.js'
+import { ArkmeRequestQueueOverflowError, ArkmeStaleRequestError } from '../../src/request-coordinator.js'
+import { EncryptedReferenceCodec } from '../../src/encrypted-reference.js'
 import { ArkoService } from '../../src/services/arko-service.js'
 import { BotService } from '../../src/services/bot-service.js'
 import { ChatService, projectArkmeConversationMemberJoinEvents } from '../../src/services/chat-service.js'
@@ -2069,6 +2070,7 @@ describe('ChatService', () => {
       },
       expect.anything(),
       undefined,
+      { trackWriteOutcome: true },
     )
     expect(worldPost).not.toHaveBeenCalled()
     expect(record.createTextForConversation).not.toHaveBeenCalled()
@@ -2160,7 +2162,7 @@ describe('ChatService', () => {
         child_record_uid: childRecordUid,
         child_rel_uid: childRelationUid,
       }),
-      expect.anything(), undefined,
+      expect.anything(), undefined, { trackWriteOutcome: true },
     )
   })
 
@@ -2268,6 +2270,7 @@ describe('ChatService', () => {
       }),
       expect.anything(),
       undefined,
+      { trackWriteOutcome: true },
     )
     expect(runtime.authenticatedWorldPost).not.toHaveBeenCalled()
     expect(realtime.scheduleChatSessionProjection).toHaveBeenCalledWith('chat-1', 19)
@@ -2357,6 +2360,7 @@ describe('ChatService', () => {
       }),
       expect.anything(),
       undefined,
+      { trackWriteOutcome: true },
     )
     expect(runtime.authenticatedWorldPost).not.toHaveBeenCalled()
     expect(realtime.scheduleChatSessionProjection).toHaveBeenCalledWith('chat-1', 20)
@@ -2485,6 +2489,7 @@ describe('ChatService', () => {
         template_kind: 2,
         title: '',
         text_content: '主题延展',
+        sender_snapshot: { avatar: 'profile-avatar-42', nickname: '狗才' },
         content_payload: {
           payload_kind: 2,
           schema_version: 1,
@@ -2498,6 +2503,7 @@ describe('ChatService', () => {
       },
       expect.anything(),
       undefined,
+      { trackWriteOutcome: true },
     )
     expect(record.createExtensionForConversation).not.toHaveBeenCalled()
     expect(runtime.authenticatedWorldPost).not.toHaveBeenCalled()
@@ -4155,4 +4161,616 @@ it('does not skip the first unread when its body is temporarily unavailable', as
  await expect(chat.readSource('source', { cursor: { afterSequence: 0, firstUnread: true } }))
   .rejects.toMatchObject({code:'chat-timeline-content-pending',retryable:true})
  expect(post).toHaveBeenCalledOnce()
+})
+
+describe('ChatService extension hot-path and uncertain receipt reconciliation', () => {
+  const hotPathConfig = { environment: 'test' as const, maxTextLength: 20_000, richMediaSendEnabled: true }
+  const makeActionRef = (extra: Partial<Record<string, unknown>> = {}) => snapshotActionRef({
+    sourceOwnerRef: 'chat-team-1',
+    chatSessionUid: 'chat-team-1',
+    relationUid: 'rel-parent-1',
+    recordOwnerUserId: 7,
+    recordUid: 'record-parent-1',
+    senderUserId: 7,
+    senderName: 'RinKu',
+    textContent: '原消息',
+    ...extra,
+  })
+
+  it('uses local-only cachedProfileForSend without calling refreshProfile on the extension hot path', async () => {
+    const childRecordUid = '11111111-1111-4111-8111-111111111191'
+    const childRelationUid = '22222222-2222-4222-8222-222222222291'
+    const chatPost = vi.fn(async (path: string, body: Record<string, unknown>) => {
+      if (path === '/api/v1/chats/extensions/children/create') {
+        return { child_record_uid: body.child_record_uid, child_rel_uid: body.child_rel_uid, seq: 88 }
+      }
+      throw new Error(`unexpected chat path: ${path}`)
+    })
+    const refreshProfile = vi.fn(async () => { throw new Error('refreshProfile must not be called on send hot path') })
+    const cachedProfileForSend = vi.fn(() => ({
+      userId: 42, displayName: '缓存昵称', nickname: '缓存昵称', avatarRef: 'cached-avatar-42',
+      arkmeId: 'cached', accountType: 1, createdAt: 1,
+      bindings: { apple: false, wechat: true, google: false }, contact: {},
+    }))
+    const realtime = { scheduleChatSessionProjection: vi.fn() }
+    const chat = new ChatService(
+      {
+        config: hotPathConfig,
+        stateStore: { uniqueCode: vi.fn(async () => 'snapshot-test-signing-key') },
+        requireSession: vi.fn(async () => ({ userId: 42, accessToken: 'acc', refreshToken: 'ref' })),
+        authenticatedChatPost: chatPost,
+      } as never,
+      {
+        openSourceRef: vi.fn(async () => ({
+          version: 1, userId: 42, kind: 'group_chat', ownerRef: 'chat-team-1', displayName: '即我会员1群',
+        })),
+      } as never,
+      { cachedProfileForSend, refreshProfile } as never,
+      {} as never, {} as never, {} as never, {} as never, {} as never, realtime as never,
+    )
+
+    const result = await chat.extendSourceMessage(
+      'opaque-team-group', makeActionRef(), '回复消息', childRecordUid, [], { relationUid: childRelationUid },
+    )
+    expect(result).toMatchObject({
+      recordUid: childRecordUid,
+      parentRecordUid: 'record-parent-1',
+      sequence: 88,
+      localState: 'synced',
+      extension: { senderDisplayName: '缓存昵称', senderAvatarUrl: 'cached-avatar-42' },
+    })
+    expect(cachedProfileForSend).toHaveBeenCalledWith(42)
+    expect(refreshProfile).not.toHaveBeenCalled()
+    expect(chatPost).toHaveBeenCalledWith(
+      '/api/v1/chats/extensions/children/create',
+      expect.objectContaining({ sender_avatar_url: 'cached-avatar-42' }),
+      expect.anything(),
+      undefined,
+      { trackWriteOutcome: true },
+    )
+  })
+
+  it('tags pre-write mention resolution failures with writeOutcome=not_written before any write POST', async () => {
+    const childRecordUid = '11111111-1111-4111-8111-111111111192'
+    const chatPost = vi.fn(async (path: string) => {
+      if (path === '/api/v1/chats/members/list') {
+        throw new ArkmePluginError('arkme-timeout', 'Arkme 服务请求超时', true, 504)
+      }
+      throw new Error(`unexpected chat path: ${path}`)
+    })
+    const chat = new ChatService(
+      {
+        config: hotPathConfig,
+        stateStore: { uniqueCode: vi.fn(async () => 'snapshot-test-signing-key') },
+        requireSession: vi.fn(async () => ({ userId: 42, accessToken: 'acc', refreshToken: 'ref' })),
+        authenticatedChatPost: chatPost,
+      } as never,
+      {
+        openSourceRef: vi.fn(async () => ({
+          version: 1, userId: 42, kind: 'group_chat', ownerRef: 'chat-team-1', displayName: '即我会员1群',
+        })),
+      } as never,
+      { cachedProfileForSend: vi.fn(() => undefined) } as never,
+      {} as never, {} as never, {} as never, {} as never, {} as never, {} as never,
+    )
+    const mentionPayload = Buffer.from(JSON.stringify({
+      version: 1, viewerUserId: 42, chatSessionUid: 'chat-team-1', targetUserId: 7, displayNameSnapshot: 'RinKu',
+    }), 'utf8').toString('base64url')
+    const mentionRef = `arkme-chat-human-mention-v1.${mentionPayload}.${createHmac('sha256', 'snapshot-test-signing-key')
+      .update(`arkme-chat-human-mention-v1.${mentionPayload}`).digest('base64url')}`
+
+    await expect(chat.extendSourceMessage(
+      'opaque-team-group', makeActionRef(), '@RinKu 你好', childRecordUid, [], {
+        humanMentions: [{ mentionRef, startIndex: 0, length: 6 }],
+      },
+    )).rejects.toMatchObject({
+      code: 'arkme-timeout',
+      writeOutcome: 'not_written',
+      writeOutcomeUnknown: undefined,
+    })
+    expect(chatPost).toHaveBeenCalledTimes(1)
+    expect(chatPost.mock.calls[0]?.[0]).toBe('/api/v1/chats/members/list')
+  })
+
+  it.each(['confirmed', 'not_written', 'receipt_timeout', 'edge_mismatch', 'rel_mismatch', 'session_mismatch', 'zero_seq', 'not_written_rel_mismatch'] as const)(
+    'reconciles writeOutcomeUnknown via a single 5s receipt/get check (%s)',
+    async scenario => {
+      const childRecordUid = '11111111-1111-4111-8111-111111111193'
+      const childRelationUid = '22222222-2222-4222-8222-222222222293'
+      const timeoutError = new ArkmePluginError('arkme-timeout', 'Arkme 服务请求超时', true, 504, {
+        writeOutcomeUnknown: true,
+        writeOutcome: 'unknown',
+      })
+      const validRepresentation = {
+        team_id: '9001',
+        membership_kind: 'owner',
+        membership_revision: 0,
+        group_join_at: 0,
+        group_membership_uid: 'gm-1',
+        group_membership_revision: 1,
+        name: '即我团队',
+        jotmo_id: 'jiwo_team',
+      }
+      const chatPost = vi.fn(async (path: string, _body: unknown, _session: unknown, _signal?: AbortSignal, opts?: Record<string, unknown>) => {
+        if (path === '/api/v1/chats/extensions/children/create') throw timeoutError
+        if (path === '/api/v1/chats/records/receipt/get') {
+          if (scenario === 'receipt_timeout') throw new ArkmePluginError('arkme-timeout', 'Arkme 服务请求超时', true, 504)
+          if (scenario === 'not_written') {
+            return { chat_session_uid: 'chat-team-1', record_uid: childRecordUid, rel_uid: childRelationUid, accepted: false }
+          }
+          if (scenario === 'not_written_rel_mismatch') {
+            return { chat_session_uid: 'chat-team-1', record_uid: childRecordUid, rel_uid: 'other-rel-uid', accepted: false }
+          }
+          if (scenario === 'edge_mismatch') {
+            return {
+              chat_session_uid: 'chat-team-1',
+              accepted: true,
+              record_uid: childRecordUid,
+              rel_uid: childRelationUid,
+              seq: 101,
+              extension_edge: { parent_record_uid: 'different-parent' },
+              representation: validRepresentation,
+            }
+          }
+          if (scenario === 'rel_mismatch') {
+            return {
+              chat_session_uid: 'chat-team-1',
+              accepted: true,
+              record_uid: childRecordUid,
+              rel_uid: 'other-rel-uid',
+              seq: 101,
+              extension_edge: { parent_record_uid: 'record-parent-1' },
+              representation: validRepresentation,
+            }
+          }
+          if (scenario === 'session_mismatch') {
+            return {
+              chat_session_uid: 'other-session',
+              accepted: true,
+              record_uid: childRecordUid,
+              rel_uid: childRelationUid,
+              seq: 101,
+              extension_edge: { parent_record_uid: 'record-parent-1' },
+              representation: validRepresentation,
+            }
+          }
+          if (scenario === 'zero_seq') {
+            return {
+              chat_session_uid: 'chat-team-1',
+              accepted: true,
+              record_uid: childRecordUid,
+              rel_uid: childRelationUid,
+              seq: 0,
+              extension_edge: { parent_record_uid: 'record-parent-1' },
+              representation: validRepresentation,
+            }
+          }
+          return {
+            chat_session_uid: 'chat-team-1',
+            accepted: true,
+            record_uid: childRecordUid,
+            rel_uid: childRelationUid,
+            seq: 101,
+            extension_edge: { parent_record_uid: 'record-parent-1' },
+            representation: validRepresentation,
+          }
+        }
+        throw new Error(`unexpected chat path: ${path}`)
+      })
+      const realtime = { scheduleChatSessionProjection: vi.fn() }
+      const chat = new ChatService(
+        {
+          config: hotPathConfig,
+          stateStore: { uniqueCode: vi.fn(async () => 'snapshot-test-signing-key') },
+          requireSession: vi.fn(async () => ({ userId: 42, accessToken: 'acc', refreshToken: 'ref' })),
+          authenticatedChatPost: chatPost,
+        } as never,
+        {
+          openSourceRef: vi.fn(async () => ({
+            version: 1, userId: 42, kind: 'group_chat', ownerRef: 'chat-team-1', displayName: '即我会员1群',
+            groupDelegation: {
+              teamId: '9001',
+              accessRef: 'delegated-ref',
+              membershipKind: 'owner',
+              membershipRevision: 0,
+              groupMembershipUid: 'gm-1',
+              groupMembershipRevision: 1,
+            },
+          })),
+          sourceScopeKey: vi.fn(async () => 'team-scope-9001'),
+        } as never,
+        { cachedProfileForSend: vi.fn(() => undefined) } as never,
+        {} as never, {} as never, {} as never, {} as never, {} as never, realtime as never,
+      )
+
+      const pending = chat.extendSourceMessage(
+        'opaque-team-group', makeActionRef({ audienceKey: 'team-scope-9001' }), '超时回执验证', childRecordUid, [], { relationUid: childRelationUid },
+      )
+      if (scenario === 'confirmed') {
+        await expect(pending).resolves.toMatchObject({
+          recordUid: childRecordUid,
+          parentRecordUid: 'record-parent-1',
+          relationUid: childRelationUid,
+          sequence: 101,
+          status: 1,
+          localState: 'synced',
+          representation: { name: '即我团队', jotmoId: 'jiwo_team' },
+        })
+      } else if (scenario === 'not_written') {
+        await expect(pending).rejects.toMatchObject({
+          code: 'arkme-timeout',
+          writeOutcome: 'not_written',
+          writeOutcomeUnknown: undefined,
+        })
+      } else {
+        await expect(pending).rejects.toBe(timeoutError)
+      }
+      const receiptCalls = chatPost.mock.calls.filter(([p]) => p === '/api/v1/chats/records/receipt/get')
+      expect(receiptCalls).toHaveLength(1)
+      expect(receiptCalls[0]?.[4]).toMatchObject({
+        lane: 'interactive-read',
+        requestTimeoutMs: 5_000,
+        refreshOnUnauthorized: false,
+        chatAccessRef: 'delegated-ref',
+      })
+    },
+  )
+
+  it('keeps topic and personal extensions zero-network on sender profile lookup even when cache is empty', async () => {
+    const childRecordUid = '11111111-1111-4111-8111-111111111194'
+    const recordSenderSnapshot = vi.fn(async () => { throw new Error('must not call network recordSenderSnapshot on topic extension') })
+    const refreshProfile = vi.fn(async () => { throw new Error('must not call network refreshProfile on topic extension') })
+    const cachedProfileForSend = vi.fn(async () => null)
+    const createPersonalRecord = vi.fn(async () => ({
+      record_uid: childRecordUid,
+      record_status: 1,
+      topic_uid: 'topic-1',
+      rel_uid: 'rel-topic-1',
+      relation_status: 1,
+      edge_uid: 'edge-topic-1',
+      parent_record_uid: 'record-parent-1',
+      root_record_uid: 'record-parent-1',
+      edge_status: 1,
+    }))
+    const chat = new ChatService(
+      {
+        config: hotPathConfig,
+        stateStore: { uniqueCode: vi.fn(async () => 'snapshot-test-signing-key') },
+        requireSession: vi.fn(async () => ({ userId: 42, accessToken: 'acc', refreshToken: 'ref' })),
+      } as never,
+      {
+        openSourceRef: vi.fn(async () => ({
+          version: 1, userId: 42, kind: 'topic', ownerRef: 'topic-1', displayName: '主题',
+        })),
+        invalidateSourceListCache: vi.fn(),
+      } as never,
+      { cachedProfileForSend, recordSenderSnapshot, refreshProfile } as never,
+      {} as never,
+      { createPersonalRecord } as never,
+      {} as never, {} as never, {} as never,
+      { nextChatClientRevision: vi.fn(() => 1), emitChatClientEvent: vi.fn() } as never,
+    )
+    const topicActionRef = snapshotActionRef({
+      sourceKind: 'record', sourceOwnerRef: 'topic-1', chatSessionUid: '', relationUid: '',
+      recordOwnerUserId: 42, recordUid: 'record-parent-1', senderUserId: 42,
+    })
+    await expect(chat.extendSourceMessage('opaque-topic', topicActionRef, '离线缓存空主题延展', childRecordUid, []))
+      .resolves.toMatchObject({ recordUid: childRecordUid, localState: 'synced' })
+    expect(cachedProfileForSend).toHaveBeenCalledWith(42)
+    expect(recordSenderSnapshot).not.toHaveBeenCalled()
+    expect(refreshProfile).not.toHaveBeenCalled()
+  })
+
+  it('tags pre-write mention and bot lookup timeouts in sendSourceText as writeOutcome=not_written', async () => {
+    const chatPost = vi.fn(async (path: string) => {
+      if (path === '/api/v1/chats/members/list') {
+        throw new ArkmePluginError('arkme-timeout', 'Arkme 服务请求超时', true, 504)
+      }
+      throw new Error(`unexpected path: ${path}`)
+    })
+    const chat = new ChatService(
+      {
+        config: hotPathConfig,
+        stateStore: { uniqueCode: vi.fn(async () => 'snapshot-test-signing-key') },
+        requireSession: vi.fn(async () => ({ userId: 42, accessToken: 'acc', refreshToken: 'ref' })),
+        authenticatedChatPost: chatPost,
+      } as never,
+      {
+        openSourceRef: vi.fn(async () => ({
+          version: 1, userId: 42, kind: 'group_chat', ownerRef: 'chat-team-1', displayName: '即我会员1群',
+        })),
+      } as never,
+      {} as never, {} as never, {} as never,
+      {
+        openBotRef: vi.fn(async () => ({ botId: 'bot-1' })),
+        listMentionableGroupBots: vi.fn(async () => {
+          throw new ArkmePluginError('arkme-timeout', 'Arkme 服务请求超时', true, 504)
+        }),
+      } as never,
+      {} as never, {} as never, {} as never,
+    )
+    const mentionPayload = Buffer.from(JSON.stringify({
+      version: 1, viewerUserId: 42, chatSessionUid: 'chat-team-1', targetUserId: 7, displayNameSnapshot: 'RinKu',
+    }), 'utf8').toString('base64url')
+    const mentionRef = `arkme-chat-human-mention-v1.${mentionPayload}.${createHmac('sha256', 'snapshot-test-signing-key')
+      .update(`arkme-chat-human-mention-v1.${mentionPayload}`).digest('base64url')}`
+
+    await expect(chat.sendSourceText('opaque-team-group', '@RinKu 看看', {
+      humanMentions: [{ mentionRef, startIndex: 0, length: 6 }],
+    })).rejects.toMatchObject({ code: 'arkme-timeout', writeOutcome: 'not_written', writeOutcomeUnknown: undefined })
+
+    await expect(chat.sendSourceText('opaque-team-group', '问一下', {
+      botRefs: ['bot-ref-1'],
+    })).rejects.toMatchObject({ code: 'arkme-timeout', writeOutcome: 'not_written', writeOutcomeUnknown: undefined })
+  })
+
+  it('passes trackWriteOutcome=true for postChatTextRecord on /api/v1/chats/records/send', async () => {
+    const chatPost = vi.fn(async () => ({
+      record_uid: 'text-rec-1',
+      rel_uid: 'text-rel-1',
+      seq: 55,
+    }))
+    const chat = new ChatService(
+      {
+        config: hotPathConfig,
+        requireSession: vi.fn(async () => ({ userId: 42, accessToken: 'acc', refreshToken: 'ref' })),
+        authenticatedChatPost: chatPost,
+      } as never,
+      {
+        openSourceRef: vi.fn(async () => ({
+          version: 1, userId: 42, kind: 'private_chat', ownerRef: 'chat-private-1', displayName: '同事',
+        })),
+      } as never,
+      {} as never, {} as never, {} as never, {} as never, {} as never, {} as never,
+      { scheduleChatSessionProjection: vi.fn() } as never,
+    )
+    await expect(chat.sendSourceText('opaque-team-group', '普通群消息', {
+      recordUid: 'text-rec-1',
+      relationUid: 'text-rel-1',
+    })).resolves.toMatchObject({ itemUid: 'text-rec-1', sequence: 55, localState: 'synced' })
+    expect(chatPost).toHaveBeenCalledWith(
+      '/api/v1/chats/records/send',
+      expect.objectContaining({ record_uid: 'text-rec-1', rel_uid: 'text-rel-1' }),
+      expect.anything(),
+      undefined,
+      { trackWriteOutcome: true },
+    )
+  })
+
+  it('never refreshes tokens or issues a second receipt/get when receipt/get returns 401 on a real ServiceRuntime', async () => {
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      if (url.endsWith('/api/v1/chats/extensions/children/create')) {
+        throw new TypeError('socket hang up')
+      }
+      if (url.endsWith('/api/v1/chats/records/receipt/get')) {
+        return new Response(JSON.stringify({ code: 401, message: 'unauthorized' }), { status: 401 })
+      }
+      throw new Error(`unexpected fetch url: ${url}`)
+    })
+    const runtime = new ServiceRuntime(
+      config,
+      { read: async () => ({ userId: 42, accessToken: 'acc', refreshToken: 'ref' }), write: async () => undefined, delete: async () => undefined } as ArkmeSessionStore,
+      { uniqueCode: async () => 'snapshot-test-signing-key' } as unknown as StateStore,
+      fetchMock as unknown as typeof fetch,
+    )
+    const chat = new ChatService(
+      runtime,
+      {
+        openSourceRef: vi.fn(async () => ({
+          version: 1, userId: 42, kind: 'group_chat', ownerRef: 'chat-team-1', displayName: '即我会员1群',
+        })),
+      } as never,
+      { cachedProfileForSend: vi.fn(async () => null) } as never,
+      {} as never, {} as never, {} as never, {} as never, {} as never,
+      { scheduleChatSessionProjection: vi.fn() } as never,
+    )
+    const childRecordUid = '11111111-1111-4111-8111-111111111195'
+    const childRelationUid = '22222222-2222-4222-8222-222222222295'
+    await expect(chat.extendSourceMessage(
+      'opaque-team-group', makeActionRef(), '401单次核对', childRecordUid, [], { relationUid: childRelationUid },
+    )).rejects.toMatchObject({ writeOutcomeUnknown: true, writeOutcome: 'unknown' })
+    const urls = fetchMock.mock.calls.map(([u]) => String(u))
+    expect(urls.filter(u => u.endsWith('/api/v1/chats/records/receipt/get'))).toHaveLength(1)
+    expect(urls.some(u => u.includes('/refresh'))).toBe(false)
+    runtime.dispose()
+  })
+
+  it('uses local-only cachedProfileForSend in RecordService.createExtensionForConversation without network snapshot fallback', async () => {
+    const childRecordUid = '11111111-1111-4111-8111-111111111196'
+    const authenticatedPost = vi.fn(async () => ({
+      record_uid: childRecordUid,
+      parent_record_uid: 'record-parent-1',
+      edge_uid: 'edge-local-1',
+      record_status: 1,
+    }))
+    const currentSenderSnapshot = vi.fn(async () => { throw new Error('must not hit network currentSenderSnapshot') })
+    const cachedProfileForSend = vi.fn(async () => null)
+    const record = new RecordService(
+      {
+        config,
+        requireSession: vi.fn(async () => ({ userId: 42, accessToken: 'acc', refreshToken: 'ref' })),
+        authenticatedPost,
+      } as never,
+      {} as never,
+      {} as never,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      currentSenderSnapshot,
+      { sealProfileImageRef: vi.fn(), cachedProfileForSend } as never,
+    )
+    await expect(record.createExtensionForConversation('record-parent-1', childRecordUid, '个人快记延展', []))
+      .resolves.toMatchObject({ recordUid: childRecordUid, localState: 'synced' })
+    expect(cachedProfileForSend).toHaveBeenCalledWith(42)
+    expect(currentSenderSnapshot).not.toHaveBeenCalled()
+  })
+
+  it('converts Host pre-write read queue overflow into writeOutcome=not_written without issuing a write', async () => {
+    const chatPost = vi.fn(async (path: string) => {
+      if (path === '/api/v1/chats/members/list') {
+        throw new ArkmeRequestQueueOverflowError('interactive-read', 'chat')
+      }
+      throw new Error(`unexpected write path: ${path}`)
+    })
+    const chat = new ChatService(
+      {
+        config: hotPathConfig,
+        stateStore: { uniqueCode: vi.fn(async () => 'snapshot-test-signing-key') },
+        requireSession: vi.fn(async () => ({ userId: 42, accessToken: 'acc', refreshToken: 'ref' })),
+        authenticatedChatPost: chatPost,
+      } as never,
+      {
+        openSourceRef: vi.fn(async () => ({
+          version: 1, userId: 42, kind: 'group_chat', ownerRef: 'chat-team-1', displayName: '即我会员1群',
+        })),
+      } as never,
+      { cachedProfileForSend: vi.fn(async () => null) } as never,
+      {} as never, {} as never, {} as never, {} as never, {} as never, {} as never,
+    )
+    const mentionPayload = Buffer.from(JSON.stringify({
+      version: 1, viewerUserId: 42, chatSessionUid: 'chat-team-1', targetUserId: 7, displayNameSnapshot: 'RinKu',
+    }), 'utf8').toString('base64url')
+    const mentionRef = `arkme-chat-human-mention-v1.${mentionPayload}.${createHmac('sha256', 'snapshot-test-signing-key')
+      .update(`arkme-chat-human-mention-v1.${mentionPayload}`).digest('base64url')}`
+
+    await expect(chat.sendSourceText('opaque-team-group', '@RinKu 看看', {
+      humanMentions: [{ mentionRef, startIndex: 0, length: 6 }],
+    })).rejects.toMatchObject({
+      code: 'arkme-request-queue-full',
+      retryable: true,
+      httpStatus: 503,
+      writeOutcome: 'not_written',
+      writeOutcomeUnknown: undefined,
+    })
+
+    await expect(chat.extendSourceMessage(
+      'opaque-team-group',
+      makeActionRef(),
+      '@RinKu 队列满测试',
+      '11111111-1111-4111-8111-111111111197',
+      [],
+      { relationUid: '22222222-2222-4222-8222-222222222297', humanMentions: [{ mentionRef, startIndex: 0, length: 6 }] },
+    )).rejects.toMatchObject({
+      code: 'arkme-request-queue-full',
+      retryable: true,
+      httpStatus: 503,
+      writeOutcome: 'not_written',
+      writeOutcomeUnknown: undefined,
+    })
+    expect(chatPost.mock.calls.every(([path]) => path === '/api/v1/chats/members/list')).toBe(true)
+  })
+
+  it.each([
+    ['missing display name', { team_id: '7', membership_kind: 'member', membership_revision: 1, group_join_at: 9, jotmo_id: 'team_7' }],
+    ['missing jotmo_id', { team_id: '7', membership_kind: 'member', membership_revision: 1, group_join_at: 9, name: '接待' }],
+    ['malformed representation fields', { team_id: '7', membership_kind: 'member', membership_revision: 1, group_join_at: 9, name: '', jotmo_id: '' }],
+  ])('keeps original writeOutcomeUnknown when reconciled team receipt has %s', async (_label, badReceiptRep) => {
+    const codec = new EncryptedReferenceCodec(async () => 'snapshot-test-signing-key', () => new Error('invalid'))
+    const teamRef = await codec.seal('team-app-team', { team_id: '7', viewer: 42, environment: 'test' })
+    const childRecordUid = '11111111-1111-4111-8111-111111111198'
+    const childRelationUid = '22222222-2222-4222-8222-222222222298'
+    const chatPost = vi.fn(async (path: string) => {
+      if (path === '/api/v1/chats/extensions/children/create') {
+        throw new ArkmePluginError('arkme-timeout', 'Arkme 服务请求超时', true, 504, { writeOutcomeUnknown: true })
+      }
+      if (path === '/api/v1/chats/records/receipt/get') {
+        return {
+          accepted: true,
+          chat_session_uid: 'chat-team-1',
+          record_uid: childRecordUid,
+          rel_uid: childRelationUid,
+          seq: 108,
+          extension_edge: { parent_record_uid: 'record-parent-1' },
+          representation: badReceiptRep,
+        }
+      }
+      throw new Error(`unexpected path: ${path}`)
+    })
+    const chat = new ChatService(
+      {
+        config: hotPathConfig,
+        stateStore: { uniqueCode: vi.fn(async () => 'snapshot-test-signing-key') },
+        requireSession: vi.fn(async () => ({ userId: 42, accessToken: 'acc', refreshToken: 'ref' })),
+        authenticatedChatPost: chatPost,
+      } as never,
+      {
+        openSourceRef: vi.fn(async () => ({
+          version: 1, userId: 42, kind: 'group_chat', ownerRef: 'chat-team-1', displayName: '即我会员1群',
+        })),
+      } as never,
+      { cachedProfileForSend: vi.fn(async () => null) } as never,
+      {} as never, {} as never, {} as never, {} as never, {} as never,
+      { scheduleChatSessionProjection: vi.fn() } as never,
+    )
+    await expect(chat.extendSourceMessage(
+      'opaque-team-group',
+      makeActionRef(),
+      '团队回执缺字段测试',
+      childRecordUid,
+      [],
+      {
+        relationUid: childRelationUid,
+        sendAtMillis: 1_797_934_000_000,
+        representation: { teamRef, membershipKind: 'member', membershipRevision: 1, groupJoinAt: 9 },
+      },
+    )).rejects.toMatchObject({
+      code: 'arkme-timeout',
+      retryable: true,
+      writeOutcomeUnknown: true,
+      writeOutcome: 'unknown',
+    })
+  })
+
+  it('keeps writeOutcomeUnknown when direct children/create response returns malformed representation display fields', async () => {
+    const codec = new EncryptedReferenceCodec(async () => 'snapshot-test-signing-key', () => new Error('invalid'))
+    const teamRef = await codec.seal('team-app-team', { team_id: '7', viewer: 42, environment: 'test' })
+    const childRecordUid = '11111111-1111-4111-8111-111111111199'
+    const childRelationUid = '22222222-2222-4222-8222-222222222299'
+    const chatPost = vi.fn(async (path: string) => {
+      if (path === '/api/v1/chats/extensions/children/create') {
+        return {
+          child_record_uid: childRecordUid,
+          seq: 109,
+          accepted: true,
+          representation: { team_id: '7', membership_kind: 'member', membership_revision: 1, group_join_at: 9 },
+        }
+      }
+      throw new Error(`unexpected path: ${path}`)
+    })
+    const chat = new ChatService(
+      {
+        config: hotPathConfig,
+        stateStore: { uniqueCode: vi.fn(async () => 'snapshot-test-signing-key') },
+        requireSession: vi.fn(async () => ({ userId: 42, accessToken: 'acc', refreshToken: 'ref' })),
+        authenticatedChatPost: chatPost,
+      } as never,
+      {
+        openSourceRef: vi.fn(async () => ({
+          version: 1, userId: 42, kind: 'group_chat', ownerRef: 'chat-team-1', displayName: '即我会员1群',
+        })),
+      } as never,
+      { cachedProfileForSend: vi.fn(async () => null) } as never,
+      {} as never, {} as never, {} as never, {} as never, {} as never,
+      { scheduleChatSessionProjection: vi.fn() } as never,
+    )
+    await expect(chat.extendSourceMessage(
+      'opaque-team-group',
+      makeActionRef(),
+      '直返畸形团队回执',
+      childRecordUid,
+      [],
+      {
+        relationUid: childRelationUid,
+        sendAtMillis: 1_797_934_001_000,
+        representation: { teamRef, membershipKind: 'member', membershipRevision: 1, groupJoinAt: 9 },
+      },
+    )).rejects.toMatchObject({
+      code: 'message-representation-receipt-invalid',
+      retryable: true,
+      writeOutcomeUnknown: true,
+      writeOutcome: 'unknown',
+    })
+  })
 })

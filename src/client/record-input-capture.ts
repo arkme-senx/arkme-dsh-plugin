@@ -1257,13 +1257,16 @@ export class ArkmeRecordInputCaptureOwner {
     return result
   }
 
-  restoreForRetry(draftKey: string, result: ArkmeRecordInputCaptureResult): void {
+  restoreForRetry(
+    draftKey: string,
+    result: ArkmeRecordInputCaptureResult,
+    options: { replaceExisting?: boolean } = {},
+  ): void {
     if (this.disposed) return
     const current = this.sessions.get(draftKey)
     // composerDraftStore.restore() preserves any text entered after send began.
-    // Mirror that rule: a newer non-empty capture always wins over the failed
-    // submission snapshot.
-    if (current !== undefined && (current.hasUserContent
+    // Mirror that rule unless the caller explicitly confirmed replacing the newer draft.
+    if (options.replaceExisting !== true && current !== undefined && (current.hasUserContent
       || current.startedAtMillis !== undefined
       || current.segments.length > 0)) return
     const active = current?.isActive === true

@@ -512,6 +512,14 @@ export class ProfileService {
     return stable && stable !== '' ? stable : undefined
   }
 
+  /** Fast local-only lookup of the signed-in user's cached profile for send/extension hot paths (zero network I/O). */
+  async cachedProfileForSend(userId: number): Promise<ArkmeUserProfile | null> {
+    const memory = this.profileCache.get(userId)?.value.profile
+    if (memory !== undefined && memory !== null && memory.userId === userId) return memory
+    const stored = (await this.runtime.stateStore?.cachedProfile?.(userId).catch(() => undefined))?.profile ?? null
+    return stored !== null && stored.userId === userId ? stored : null
+  }
+
   /** Trigger a single-flight debounced self-profile refresh when a newly sent own message carries
    * a fresher avatar snapshot than the local cached profile (e.g. avatar changed on iOS).
    */

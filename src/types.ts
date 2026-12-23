@@ -5864,6 +5864,7 @@ export interface ArkmePluginErrorBody {
   retryable: boolean
   reason?: string
   writeOutcomeUnknown?: true
+  writeOutcome?: 'not_written' | 'unknown'
   failureKind?: 'rate_limited' | 'concurrency_limited' | 'service_unavailable'
   retryAfterMillis?: number
   retryScope?: 'request' | 'route'

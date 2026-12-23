@@ -1312,6 +1312,7 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
         error: { code: known.code, message: known.message, retryable: known.retryable,
           ...(known.reason === undefined ? {} : { reason: known.reason }),
           ...(known.writeOutcomeUnknown === true ? { writeOutcomeUnknown: true } : {}),
+          ...(known.writeOutcome === undefined ? {} : { writeOutcome: known.writeOutcome }),
           ...(known.failureKind === undefined ? {} : { failureKind: known.failureKind }),
           ...(known.retryAfterMillis === undefined ? {} : { retryAfterMillis: known.retryAfterMillis }),
           ...(known.retryScope === undefined ? {} : { retryScope: known.retryScope }),

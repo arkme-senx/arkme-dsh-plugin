@@ -174,16 +174,23 @@ function ScopedTeamGroupJoinPanel({ accountKey, source }: { accountKey: string; 
   </section>
 }
 
+export interface TeamGroupIdentityContextState {
+  readonly value?: TeamGroupContext
+  readonly refreshing: boolean
+  readonly error?: string
+}
+
 /** Selection changes only the next publication. Rechecks never clear its draft. */
 type IdentityPickerProps = {
   accountKey: string; sourceRef: string; selfAvatarRef?: string | undefined; disabled?: boolean
   value?: TeamGroupIdentity | undefined; onSelect?(value: TeamGroupIdentity | undefined): void
+  onContextChange?(state: TeamGroupIdentityContextState | undefined): void
 }
 export function TeamGroupIdentityPicker(props: IdentityPickerProps) {
   return <ScopedIdentityPicker key={JSON.stringify([props.accountKey, props.sourceRef])} {...props} />
 }
 
-function ScopedIdentityPicker({ accountKey, sourceRef, selfAvatarRef, disabled = false, value, onSelect }: IdentityPickerProps) {
+function ScopedIdentityPicker({ accountKey, sourceRef, selfAvatarRef, disabled = false, value, onSelect, onContextChange }: IdentityPickerProps) {
   useArkmeLocale()
   const [open, setOpen] = useState(false)
   const context = useTeamGroupContext(accountKey, sourceRef)
@@ -198,6 +205,15 @@ function ScopedIdentityPicker({ accountKey, sourceRef, selfAvatarRef, disabled =
   const defaultIdentity=context.value?.defaultIdentity
   const canSpeakPersonal=context.value?.canSpeakPersonal===true
   const selectRef=useRef(onSelect);selectRef.current=onSelect
+  const contextChangeRef=useRef(onContextChange);contextChangeRef.current=onContextChange
+  useEffect(()=>{
+    contextChangeRef.current?.({
+      ...(context.value === undefined ? {} : { value: context.value }),
+      refreshing: context.refreshing === true,
+      ...(context.error === undefined ? {} : { error: context.error }),
+    })
+  },[context.value, context.refreshing, context.error])
+  useEffect(() => () => { contextChangeRef.current?.(undefined) }, [])
   const defaultAppliedRef=useRef(false)
   useEffect(()=>{if(fixed)selectRef.current?.(fixed)},[fixed])
   useEffect(()=>{
