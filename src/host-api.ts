@@ -11,6 +11,10 @@ import { callLocalRecorder } from './local-recorder/routes.js'
 import {readTeamMentionInputs} from './services/group-team-mention.js'
 import { ARRANGEMENT_OCCURRENCE_ACTIONS } from './arrangement-occurrence.js'
 import { exportSelection } from './services/record-export-range-service.js'
+import {
+  RECORD_MANIFEST_IMPORT_MAX_HTTP_REQUEST_BYTES,
+  type RecordManifestImportItemInput,
+} from './record-manifest-import-contract.js'
 import { DayReviewConfirmation } from './calendar-day-review-confirmation.js'
 import { RECORDING_DELETION_CONFIRMATION_QUERY } from './recording-deletion-contract.js'
 import {readTeamRepresentationSelection} from './services/group-representation.js'
@@ -150,6 +154,7 @@ function searchScopeParam(params: Record<string, unknown> | undefined): { search
 }
 
 function requestBytesLimit(operation: string, params?: unknown): number {
+  if (operation === 'records.import-manifest.prepare') return RECORD_MANIFEST_IMPORT_MAX_HTTP_REQUEST_BYTES
   if (operation === 'recordings.transcript.page' || operation === 'recordings.transcript.seek' || operation === 'recordings.day.overview' || operation === 'recordings.day.review') return MAX_OWNER_MESSAGE_ACTION_REQUEST_BYTES
   if (operation === 'team.world' && params && typeof params === 'object' && (params as Record<string, unknown>).action === 'image-upload') return Math.ceil(ARKME_WORLD_PUBLISH_MAX_IMAGE_BYTES / 3) * 4 + 64 * 1024
   if (operation === 'dictation.transcribe') return 600 * 1024
@@ -2929,6 +2934,58 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       return textFormat === undefined
         ? await service.createText(stringParam(params, 'recordUid'), stringParam(params, 'textContent'))
         : await service.createText(stringParam(params, 'recordUid'), stringParam(params, 'textContent'), { textFormat })
+    }
+    case 'records.import-manifest.capabilities': {
+      return service.recordManifestImportCapabilities() ?? null
+    }
+    case 'records.import-manifest.prepare': {
+      const importBatchId = stringParam(params, 'importBatchId')
+      const manifestJsonl = typeof params.manifestJsonl === 'string' ? params.manifestJsonl : undefined
+      const items = Array.isArray(params.items) ? params.items as RecordManifestImportItemInput[] : undefined
+      const manifestLabel = typeof params.manifestLabel === 'string' ? params.manifestLabel : undefined
+      const defaultTargetSourceRef = typeof params.defaultTargetSourceRef === 'string' ? params.defaultTargetSourceRef : undefined
+      const expectedAccountScope = typeof params.expectedAccountScope === 'string' ? params.expectedAccountScope : undefined
+      return await service.prepareRecordManifestImportText({
+        importBatchId,
+        ...(manifestJsonl === undefined ? {} : { manifestJsonl }),
+        ...(items === undefined ? {} : { items }),
+        ...(manifestLabel === undefined ? {} : { manifestLabel }),
+        ...(defaultTargetSourceRef === undefined ? {} : { defaultTargetSourceRef }),
+        ...(expectedAccountScope === undefined ? {} : { expectedAccountScope }),
+      }, requestSignal)
+    }
+    case 'records.import-manifest.run': {
+      if (params.confirmed !== true) {
+        throw new ArkmePluginError('confirmation-required', '批量导入需要显式确认（confirmed=true）', false, 400)
+      }
+      const planRef = stringParam(params, 'planRef')
+      const expectedAccountScope = stringParam(params, 'expectedAccountScope')
+      const state = await service.providerState()
+      const currentScope = state.userId === undefined ? '' : `${state.environment}:${String(state.userId)}`
+      if (state.authStatus !== 'authenticated' || state.userId === undefined || currentScope !== expectedAccountScope) {
+        throw new ArkmePluginError('record-manifest-account-mismatch', '账号作用域与当前登录账号不一致，请重新预检', false, 409)
+      }
+      return await service.runPreparedRecordManifestImport({
+        planRef,
+        expectedUserId: state.userId,
+        ...(requestSignal === undefined ? {} : { signal: requestSignal }),
+      })
+    }
+    case 'records.import-manifest.status': {
+      return await service.recordManifestImportStatus(stringParam(params, 'importBatchId'), requestSignal)
+    }
+    case 'records.import-manifest.cancel': {
+      return await service.cancelRecordManifestImport(stringParam(params, 'importBatchId'), requestSignal)
+    }
+    case 'records.import-manifest.discard': {
+      const planRef = stringParam(params, 'planRef')
+      const expectedAccountScope = stringParam(params, 'expectedAccountScope')
+      const state = await service.providerState()
+      const currentScope = state.userId === undefined ? '' : `${state.environment}:${String(state.userId)}`
+      if (state.authStatus !== 'authenticated' || state.userId === undefined || currentScope !== expectedAccountScope) {
+        throw new ArkmePluginError('record-manifest-account-mismatch', '账号作用域与当前登录账号不一致', false, 409)
+      }
+      return { discarded: await service.discardRecordManifestImportPlan(state.userId, planRef) }
     }
     case 'records.outbox': return await service.pendingWrites()
     case 'records.retry': return await service.retryPending(stringParam(params, 'recordUid'))

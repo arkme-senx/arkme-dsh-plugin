@@ -140,6 +140,29 @@ function fakeService(): ArkmeCoreToolPorts & {
     createTextForConversation: vi.fn(async (recordUid: string) => ({
       recordUid, status: 1, localState: 'synced' as const,
     })),
+    recordManifestImportCapabilities: vi.fn(() => ({
+      version: 1 as const,
+      maxItems: 5_000,
+      maxLineBytes: 128 * 1024,
+      maxManifestBytes: 32 * 1024 * 1024,
+      maxAttachmentsPerItem: 9,
+      supportsAttachments: false,
+    })),
+    prepareRecordManifestImportFromStream: vi.fn(async () => { throw new Error('unused') }),
+    runPreparedRecordManifestImport: vi.fn(async () => { throw new Error('unused') }),
+    recordManifestImportStatus: vi.fn(async (importBatchId: string) => ({
+      contractVersion: 1 as const,
+      importBatchId,
+      found: false,
+      active: false,
+    })),
+    cancelRecordManifestImport: vi.fn(async (importBatchId: string) => ({
+      contractVersion: 1 as const,
+      importBatchId,
+      found: false,
+      cancelledActiveRun: false,
+    })),
+    discardRecordManifestImportPlan: vi.fn(async () => false),
     extendMessageCopyLink: vi.fn(async (_sid: string, _itemIndex: number, _text: string, recordUid: string) => ({
       sid: 'U2HQgn1RhPJZaFmx', recordUid, parentRecordUid: 'parent-record-1', status: 1, localState: 'synced' as const,
     })),
