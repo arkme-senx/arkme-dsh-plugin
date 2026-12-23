@@ -16,7 +16,8 @@ type Filter = 'all' | 'a' | 'b' | 'ambiguous' | 'insufficient'
 
 export function speakerReviewItems(items: readonly ArkmeRecordingWorkbenchItem[], anchor: ArkmeRecordingWorkbenchItem, nearby = false) {
   const rows = new Map([anchor, ...items].map(row => [row.itemId, row]))
-  return [...rows.values()].filter(row => row.transcriptSource === anchor.transcriptSource
+  return [...rows.values()].filter(row => !row.speakerProvisional
+    && row.transcriptSource === anchor.transcriptSource
     && arkmeDayKey(row.startAtMillis) === arkmeDayKey(anchor.startAtMillis)
     && (nearby ? Math.abs(row.startAtMillis - anchor.startAtMillis) <= 10 * 60_000 : row.speakerKey === anchor.speakerKey))
     .sort((a, b) => a.startAtMillis - b.startAtMillis || a.itemId.localeCompare(b.itemId))

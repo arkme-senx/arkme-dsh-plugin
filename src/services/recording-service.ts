@@ -1,5 +1,6 @@
 // PARITY_SPEC: docs/feature-parity/recording-import-time.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 // PARITY_SPEC: docs/feature-parity/recording-fast-load-cache.md (跨端对齐必读：录音持久缓存、单次概览与横轴秒跳)
+// PARITY_SPEC: docs/feature-parity/recording-device-snapshot.md (跨端对齐必读：录音设备状态快照与无感工程诊断 Phase 1 契约)
 import { RecordingCacheStore, recordingCalendarCacheKey, recordingDayCacheKey } from '../recording-cache-store.js'
 import { recordingTimeZone } from '../recording-import-time.js'
 import { ImportTaskOutbox, type ImportTask } from '../recording-import-task-outbox.js'
@@ -20,6 +21,7 @@ import { recordingUploadedByViewer } from '../recording-coverage.js'
 import { addRecordingStorageMetrics, projectRecordingDailyMetrics, recordingTextCount, type RecordingStorageMetrics } from '../recording-daily-metrics.js'
 import { addRecordingAsrInputMetrics, type RecordingAsrInputMetrics } from '../recording-asr-input-metrics.js'
 import { localRecordingDevice } from '../recording-device.js'
+import { projectWhitelistedRecordingSnapshot } from '../recording-snapshot.js'
 import {
   createRecordingOriginSealer,
   normalizeRecordingSourceTag,
@@ -179,6 +181,7 @@ interface RecordingItemRefPayload extends RecordingCorrectionItemRefPayload {
   textEndOffset?:number
   speakerReference: string
   revision: string
+  speakerProvisional?: boolean
 }
 interface ArkmeRecordingPrivateTranscriptItem extends ArkmeRecordingTranscriptItem {
   speakerRevision?: string
@@ -264,47 +267,70 @@ interface RecordingImportSessionRefPayload {
 
 function recordingImportOwnerStatus(
   task: RecordingImportOwnerTaskSnapshot,
-): { status: RecordingImportDisplayStatus; statusDetail: string } {
+): { status: RecordingImportDisplayStatus; statusDetail: string; progress: number | null } {
   const owner = task.session
   const ownerProgress = task.progress
+  const business = ownerProgress?.businessStatus
+  if (business !== undefined) {
+    switch (business.state) {
+      case 'syncing':
+        return { status: 'uploading', statusDetail: '同步中', progress: null }
+      case 'incomplete':
+        return { status: 'incomplete', statusDetail: '部分录音未收齐', progress: null }
+      case 'quota_paused':
+        return { status: 'paused', statusDetail: '额度不足已暂停', progress: null }
+      case 'partial':
+        return { status: 'partial', statusDetail: '部分完成', progress: null }
+      case 'failed':
+        return { status: 'failed', statusDetail: '处理失败', progress: null }
+      case 'completed':
+        return { status: 'completed', statusDetail: '已完成', progress: null }
+      case 'processing':
+        return {
+          status: 'processing',
+          statusDetail: '处理中',
+          progress: business.progressPercent !== undefined ? business.progressPercent / 100 : null,
+        }
+    }
+  }
   if ((ownerProgress?.pausedCount ?? 0) > 0) {
     const completed = ownerProgress?.completedCount ?? 0
     return { status: completed > 0 ? 'partial' : 'paused', statusDetail: completed > 0
       ? `${completed} 个文件已完成，${ownerProgress!.pausedCount} 个文件因额度不足暂停`
-      : '已保存到云端 · 转写已暂停，本月录音转写额度不足' }
+      : '已保存到云端 · 转写已暂停，本月录音转写额度不足', progress: null }
   }
-  if (ownerProgress?.serviceUnavailable) return { status: 'waiting', statusDetail: '服务暂时不可用，稍后自动重试' }
-  if (owner.delivery?.coverage === 'interrupted') return { status: 'incomplete', statusDetail: recordingReceiptLabel(owner.delivery) }
+  if (ownerProgress?.serviceUnavailable) return { status: 'waiting', statusDetail: '服务暂时不可用，稍后自动重试', progress: null }
+  if (owner.delivery?.coverage === 'interrupted') return { status: 'incomplete', statusDetail: recordingReceiptLabel(owner.delivery), progress: null }
   if (owner.delivery?.coverage === 'receiving') {
     const processing = ownerProgress?.displayStatus
     const detail = processing === 'transcribing' ? '已有内容正在转写'
       : processing === 'speaker-recognizing' ? '已有内容正在识别说话人' : ''
-    return { status: 'accepted', statusDetail: `${recordingReceiptLabel(owner.delivery)}${detail ? ` · ${detail}` : ''}` }
+    return { status: 'accepted', statusDetail: `${recordingReceiptLabel(owner.delivery)}${detail ? ` · ${detail}` : ''}`, progress: null }
   }
-  if (!owner.hasFinishedUpload && owner.delivery?.coverage !== 'complete') return { status: 'waiting', statusDetail: '接收状态待确认' }
+  if (!owner.hasFinishedUpload && owner.delivery?.coverage !== 'complete') return { status: 'waiting', statusDetail: '接收状态待确认', progress: null }
   if (task.processingCompleted) {
     // A terminal owner may include failed parts; optional model detail failure
     // must not erase the outcome already confirmed by the list projection.
-    if (ownerProgress?.displayStatus === 'partial') return { status: 'partial', statusDetail: '部分完成' }
-    if (owner.hasFailedChildren || ownerProgress?.displayStatus === 'failed') return { status: 'failed', statusDetail: '处理失败' }
-    if (ownerProgress?.displayStatus === 'completed') return { status: 'completed', statusDetail: '导入完成' }
-    return { status: 'completed', statusDetail: '已完成' }
+    if (ownerProgress?.displayStatus === 'partial') return { status: 'partial', statusDetail: '部分完成', progress: null }
+    if (owner.hasFailedChildren || ownerProgress?.displayStatus === 'failed') return { status: 'failed', statusDetail: '处理失败', progress: null }
+    if (ownerProgress?.displayStatus === 'completed') return { status: 'completed', statusDetail: '导入完成', progress: null }
+    return { status: 'completed', statusDetail: '已完成', progress: null }
   }
   if (['completed', 'partial', 'failed'].includes(ownerProgress?.displayStatus ?? '')) {
-    return { status: 'processing', statusDetail: '处理中' }
+    return { status: 'processing', statusDetail: '处理中', progress: null }
   }
   switch (ownerProgress?.displayStatus) {
-    case 'speaker-waiting': return { status: 'speaker-waiting', statusDetail: '等待识别说话人' }
-    case 'speaker-recognizing': return { status: 'speaker-recognizing', statusDetail: '说话人识别中' }
-    case 'transcript-waiting': return { status: 'transcript-waiting', statusDetail: '等待转写' }
-    case 'transcribing': return { status: 'transcribing', statusDetail: '转写中' }
-    case 'unavailable': return { status: 'unavailable', statusDetail: '状态不可用' }
-    default: return { status: 'waiting', statusDetail: '等待中' }
+    case 'speaker-waiting': return { status: 'speaker-waiting', statusDetail: '等待识别说话人', progress: null }
+    case 'speaker-recognizing': return { status: 'speaker-recognizing', statusDetail: '说话人识别中', progress: null }
+    case 'transcript-waiting': return { status: 'transcript-waiting', statusDetail: '等待转写', progress: null }
+    case 'transcribing': return { status: 'transcribing', statusDetail: '转写中', progress: null }
+    case 'unavailable': return { status: 'unavailable', statusDetail: '状态不可用', progress: null }
+    default: return { status: 'waiting', statusDetail: '等待中', progress: null }
   }
 }
 
 const INBOUND_RECORDING_DEVICE_CHANNELS = new Set(['pc_direct', 'mobile_direct', 'pc_import', 'mobile_import'])
-const OUTBOUND_RECORDING_DEVICE_CHANNELS = new Set(['case_wifi', 'pc_direct', 'mobile_direct', 'pc_import', 'mobile_import', 'unknown'])
+const OUTBOUND_RECORDING_DEVICE_CHANNELS = new Set(['case_wifi', 'mobile_ble', 'pc_direct', 'mobile_direct', 'pc_import', 'mobile_import', 'unknown'])
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== 'object') return false
@@ -536,17 +562,12 @@ export class RecordingService {
     if ((await this.runtime.requireSession()).userId !== session.userId) throw new ArkmePluginError('account-changed', '账号已切换，请重新查看录音', false, 409)
     const rawObj = objectValue(raw)
     const rawOrigin = parseRawRecordingOrigin(rawObj.origin)
-    const { origin: _rawOrigin, recording_device: rawDevice, ...rest } = rawObj
-    const sanitizedDevice = sanitizeRecordingDevicePayload(rawDevice, 'outbound')
+    const sanitizedDevice = sanitizeRecordingDevicePayload(rawObj.recording_device, 'outbound')
     const origin = rawOrigin
       ? projectRecordingOriginSummary(rawOrigin, this.recordingOriginBinding(session.userId), await this.recordingOriginRefKey())
       : undefined
     if ((await this.runtime.requireSession()).userId !== session.userId) throw new ArkmePluginError('account-changed', '账号已切换，请重新查看录音', false, 409)
-    return {
-      ...rest,
-      ...(sanitizedDevice === undefined ? {} : { recording_device: sanitizedDevice }),
-      ...(origin === undefined ? {} : { origin }),
-    } as import('../recording-snapshot.js').RecordingSnapshot
+    return projectWhitelistedRecordingSnapshot(rawObj, sanitizedDevice, origin)
   }
 
   async recordingFileStorage(input: { sessionRefs: string[] }, signal?: AbortSignal): Promise<import('../recording-file-storage.js').RecordingFileStoragePage> {
@@ -1558,6 +1579,9 @@ export class RecordingService {
     if (session.userId !== item.viewerUserId) {
       throw new ArkmePluginError('recording-ref-account-mismatch', '录音引用与当前账号不匹配', false, 403)
     }
+    if (item.speakerProvisional === true) {
+      throw new ArkmePluginError('recording-speaker-not-ready', '说话人正在识别中，请稍后再修改', false, 409)
+    }
     const speakerRef = input.speakerRef?.trim() ?? ''
     const newSpeakerName = input.newSpeakerName?.trim() ?? ''
     if ((speakerRef === '') === (newSpeakerName === '')) {
@@ -1567,18 +1591,22 @@ export class RecordingService {
       throw new ArkmePluginError('recording-speaker-batch-empty', '未知说话人只能逐句修改', false, 409)
     }
     let views = [this.itemView(item)]
+    const dayStartMillis = item.window ? item.window.dateStamp : this.recordingDayStart(item.dateStamp).getTime()
+    const dayEndDate = new Date(dayStartMillis)
+    if (item.window) dayEndDate.setTime(item.window.endStamp)
+    else dayEndDate.setDate(dayEndDate.getDate() + 1)
     if (input.scope === 'speaker') {
-      const dayStart = item.window ? new Date(item.window.dateStamp) : this.recordingDayStart(item.dateStamp)
-      const dayEnd = new Date(dayStart); if(item.window) dayEnd.setTime(item.window.endStamp); else dayEnd.setDate(dayEnd.getDate() + 1)
-      const page = await this.readOwner.dayPage({ startAt: Math.max(0, dayStart.getTime()), endAt: dayEnd.getTime() }, views[0]!.source, session, undefined, signal)
+      const page = await this.readOwner.dayPage({ startAt: Math.max(0, dayStartMillis), endAt: dayEndDate.getTime() }, views[0]!.source, session, undefined, signal)
       if (!page.views.some(view => view.recording_uid === item.sessionId && view.revision === item.revision)) throw new ArkmePluginError('recording-speaker-conflict', '录音信息已变化，请刷新后重试', true, 409)
       // The selected item's original revision is the anchor. Other recordings
       // use their current owner views; no loaded-row list determines the scope.
       views = page.views
-    } else {
-      const dayStart = item.window?.dateStamp ?? item.dateStamp
-      const dayEnd = new Date(dayStart); if(item.window) dayEnd.setTime(item.window.endStamp); else dayEnd.setDate(dayEnd.getDate() + 1)
-      await this.readOwner.transcript(item.sessionId, views[0]!.source, { startAt: Math.max(0, dayStart), endAt: dayEnd.getTime() }, session, { limit: 1, revision: item.revision }, signal)
+    }
+    const checkStart = Math.max(0, Math.min(item.startAtMillis, dayEndDate.getTime()))
+    const checkEnd = Math.max(checkStart + 1, item.endAtMillis)
+    const checkPage = await this.readOwner.transcript(item.sessionId, views[0]!.source, { startAt: checkStart, endAt: checkEnd }, session, { limit: 100, revision: item.revision }, signal)
+    if (checkPage.items.some(fragment => fragment.locator.child_id === item.childId && fragment.locator.ordinal === item.asrItemIndex && fragment.speaker.provisional === true)) {
+      throw new ArkmePluginError('recording-speaker-not-ready', '说话人正在识别中，请稍后再修改', false, 409)
     }
     let speakerId = ''
     if (speakerRef !== '') {
@@ -1654,6 +1682,9 @@ export class RecordingService {
     if (session.userId !== item.viewerUserId) {
       throw new ArkmePluginError('recording-ref-account-mismatch', '录音引用与当前账号不匹配', false, 403)
     }
+    if (item.speakerProvisional === true) {
+      throw new ArkmePluginError('recording-speaker-not-ready', '说话人正在识别中，请稍后再修改', false, 409)
+    }
     if (item.formalSpeakerId === '') {
       throw new ArkmePluginError('recording-speaker-unassigned', '当前片段没有可取消的人物标记', false, 409)
     }
@@ -1663,6 +1694,9 @@ export class RecordingService {
         : candidate.childId === item.childId && candidate.asrItemIndex === item.asrItemIndex))
     if (!Number.isSafeInteger(input.expectedCount) || input.expectedCount < 1 || targets.length !== input.expectedCount) {
       throw new ArkmePluginError('recording-speaker-conflict', '片段数量已变化，请关闭弹窗刷新后重试', true, 409)
+    }
+    if (targets.some(candidate => candidate.speakerProvisional === true)) {
+      throw new ArkmePluginError('recording-speaker-not-ready', '说话人正在识别中，请稍后再修改', false, 409)
     }
     // Use explicit item indices even for bulk removal. Session-level removal can
     // touch fragments outside the day/window or reveal an older inherited label.
@@ -2590,7 +2624,7 @@ export class RecordingService {
       durationMillis: owner.durationMillis,
       startAtMillis: owner.startAtMillis,
       endAtMillis: owner.endAtMillis,
-      progress: null,
+      progress: status.progress,
       status: status.status,
       statusDetail: status.statusDetail,
       createdAtMillis: owner.createdAtMillis,
@@ -2638,7 +2672,7 @@ export class RecordingService {
       durationMillis: owner.durationMillis,
       startAtMillis: owner.startAtMillis,
       endAtMillis: owner.endAtMillis,
-      progress: null,
+      progress: status.progress,
       status: status.status,
       statusDetail: status.statusDetail,
       createdAtMillis: owner.createdAtMillis,
@@ -2979,6 +3013,7 @@ export class RecordingService {
       startAtMillis: item.startAt, endAtMillis: item.endAt, text: item.text,
       speakerNumber: color, speakerColorIndex: color, speakerLabel: item.speaker.userId === viewerUserId ? profile?.displayName.trim() || item.speaker.label : item.speaker.label,
       ...(profile?.avatarRef === undefined ? {} : { speakerAvatarRef: profile.avatarRef }),
+      ...(item.speaker.provisional === true ? { speakerProvisional: true } : {}),
       isSelf: item.speaker.userId === viewerUserId, isBackground: item.isBackground,
       speakerReference: item.speaker.reference, speakerIdentity: identity, speakerDisplayIdentity: displayIdentity,
       readView: { recording_uid: item.recordingId, revision: item.revision, source: item.locator.source === 'primary' ? 'primary' : 'enhanced' },
@@ -3169,12 +3204,14 @@ export class RecordingService {
     const items = page.items.map(item => {
       const value = this.workbenchItem(dateStamp, this.ownerTranscriptItem({ ...item, text: '' }, session.userId, profiles), session.userId, itemKey, speakerKey, window, originSealer)
       textCount += item.textCount
-      if (!value.isBackground && value.recordingBelongsToViewer !== false) speakerTextCounts[value.speakerKey] = (speakerTextCounts[value.speakerKey] ?? 0) + item.textCount
+      if (!value.isBackground && !value.speakerProvisional && value.recordingBelongsToViewer !== false) speakerTextCounts[value.speakerKey] = (speakerTextCounts[value.speakerKey] ?? 0) + item.textCount
       return { itemId: value.itemId, itemRef: value.itemRef,
         ...(value.originKey ? { originKey: value.originKey } : {}),
         startAtMillis: value.startAtMillis, endAtMillis: value.endAtMillis,
         speakerKey: value.speakerKey, speakerLabel: value.speakerLabel, speakerColorIndex: value.speakerColorIndex,
-        ...(value.speakerAvatarRef ? { speakerAvatarRef: value.speakerAvatarRef } : {}), isBackground: value.isBackground,
+        ...(value.speakerAvatarRef ? { speakerAvatarRef: value.speakerAvatarRef } : {}),
+        ...(value.speakerProvisional ? { speakerProvisional: true } : {}),
+        isBackground: value.isBackground,
         recordingBelongsToViewer: value.recordingBelongsToViewer === true, textPreview: item.textPreview, textCount: item.textCount }
     })
     const overview: import('../types.js').ArkmeRecordingDayOverview = {
@@ -3397,6 +3434,7 @@ export class RecordingService {
               kind: item.speaker_identity.kind,
               label: item.speaker_identity.label,
               ...(item.speaker_identity.user_id !== undefined && item.speaker_identity.user_id > 0 ? { userId: item.speaker_identity.user_id } : {}),
+              ...(item.speaker_identity.provisional === true ? { provisional: true } : {}),
             },
             ...(playable && item.speaker_edit ? {
               speakerEdit: {
@@ -3417,7 +3455,7 @@ export class RecordingService {
           const resolvedSpeakerKey = value
             ? value.speakerKey
             : createHmac('sha256', itemKey).update(`speaker:${ownerItem.speakerDisplayIdentity}`).digest('base64url')
-          if (!ownerItem.isBackground && recordingBelongsToViewer !== false) {
+          if (!ownerItem.isBackground && !ownerItem.speakerProvisional && recordingBelongsToViewer !== false) {
             speakerTextCounts[resolvedSpeakerKey] = (speakerTextCounts[resolvedSpeakerKey] ?? 0) + item.text_count
           }
           return {
@@ -3430,6 +3468,7 @@ export class RecordingService {
             speakerLabel: ownerItem.speakerLabel,
             speakerColorIndex: ownerItem.speakerColorIndex,
             ...(ownerItem.speakerAvatarRef === undefined ? {} : { speakerAvatarRef: ownerItem.speakerAvatarRef }),
+            ...(ownerItem.speakerProvisional ? { speakerProvisional: true } : {}),
             ...(recordingBelongsToViewer === undefined ? {} : { recordingBelongsToViewer }),
             playable,
             ...activeTiming,
@@ -3561,18 +3600,19 @@ export class RecordingService {
       const recordingBelongsToViewer = item.memory_owner_user_id === undefined ? undefined : item.memory_owner_user_id === session.userId
       const activeRanges = partial || !item.playable ? item.active_ranges?.map(r => ({ startAtMillis: r.start_at, endAtMillis: r.end_at })) : undefined
       const activeTiming = activeRanges ? { activeRanges, activeRangesComplete: item.active_ranges_complete === true } : {}
-      const speakerLabel = item.speaker.name || `说话人 ${item.speaker.number}`
-      const speakerKeyValue = createHmac('sha256', speakerKey).update(JSON.stringify([session.userId, item.session_id, item.speaker.number])).digest('base64url')
+      const fallbackSpeaker = this.projectRetainedFallbackSpeaker(item, session.userId, itemKey, speakerKey)
+      const speakerLabel = fallbackSpeaker.speakerLabel
+      const speakerKeyValue = fallbackSpeaker.speakerKey
       const itemId = playable
         ? createHash('sha256').update(`${String(session.userId)}:${item.session_id}:${item.child_id}:${wireSource}:${String(item.asr_item_index)}`).digest('base64url')
         : createHmac('sha256', itemKey).update(JSON.stringify([session.userId, item.id])).digest('base64url')
       const count = recordingTextCount(item.text)
       const preview = Array.from(item.text).slice(0, 80).join('')
       textCount += count
-      if (!isBackground && recordingBelongsToViewer !== false) {
+      if (!isBackground && !fallbackSpeaker.speakerProvisional && recordingBelongsToViewer !== false) {
         speakerTextCounts[speakerKeyValue] = (speakerTextCounts[speakerKeyValue] ?? 0) + count
       }
-      if (playable && !isBackground && recordingBelongsToViewer !== false && !seenSpeakerAnchors.has(speakerKeyValue)) {
+      if (playable && !isBackground && !fallbackSpeaker.speakerProvisional && recordingBelongsToViewer !== false && !seenSpeakerAnchors.has(speakerKeyValue)) {
         seenSpeakerAnchors.add(speakerKeyValue)
         speakerAnchors.push({ index, sessionId: item.session_id, childId: item.child_id, asrItemIndex: item.asr_item_index, startAt: item.start_at, endAt: item.end_at })
       }
@@ -3592,16 +3632,19 @@ export class RecordingService {
         ...(originFileName ? { originFileName } : {}),
         itemId, itemRef: '', transcriptSource: source, sessionKey: '', playable, ...activeTiming,
         startAtMillis: item.start_at, endAtMillis: item.end_at,
-        speakerNumber: item.speaker.number, speakerColorIndex: Math.abs(item.speaker.number),
-        speakerKey: speakerKeyValue, speakerLabel, canBindSpeaker: false,
-        isSelf: false, isBackground, text: item.text,
+        speakerNumber: item.speaker.number, speakerColorIndex: fallbackSpeaker.speakerColorIndex,
+        speakerKey: speakerKeyValue, speakerLabel,
+        ...(fallbackSpeaker.speakerProvisional ? { speakerProvisional: true } : {}),
+        canBindSpeaker: false,
+        isSelf: fallbackSpeaker.isSelf, isBackground, text: item.text,
         textStartOffset: 0, textEndOffset: textLength, textTotalLength: textLength,
       })
       return {
         itemId, itemRef: '',
         ...(sealedOriginKey ? { originKey: sealedOriginKey } : {}),
         startAtMillis: item.start_at, endAtMillis: item.end_at,
-        speakerKey: speakerKeyValue, speakerLabel, speakerColorIndex: Math.abs(item.speaker.number),
+        speakerKey: speakerKeyValue, speakerLabel, speakerColorIndex: fallbackSpeaker.speakerColorIndex,
+        ...(fallbackSpeaker.speakerProvisional ? { speakerProvisional: true } : {}),
         ...(recordingBelongsToViewer === undefined ? {} : { recordingBelongsToViewer }),
         isBackground, playable, ...activeTiming,
         textCount: count, textPreview: preview,
@@ -3777,7 +3820,7 @@ export class RecordingService {
                 playable: true,
               }
             } else {
-              const speakerLabel = item.speaker.name || `说话人 ${item.speaker.number}`
+              const fallbackSpeaker = this.projectRetainedFallbackSpeaker(item, binding.viewerUserId, itemKey, speakerKey)
               const isBackground = item.is_background === true
               const recordingBelongsToViewer = item.memory_owner_user_id === undefined ? undefined : item.memory_owner_user_id === session.userId
               const activeRanges = partial || !item.playable ? item.active_ranges?.map(r => ({ startAtMillis: r.start_at, endAtMillis: r.end_at })) : undefined
@@ -3798,9 +3841,11 @@ export class RecordingService {
                   : createHmac('sha256', itemKey).update(JSON.stringify([binding.viewerUserId, item.id])).digest('base64url'),
                 itemRef: '', transcriptSource: source, sessionKey: '', playable, ...activeTiming,
                 startAtMillis: item.start_at, endAtMillis: item.end_at,
-                speakerNumber: item.speaker.number, speakerColorIndex: Math.abs(item.speaker.number),
-                speakerKey: createHmac('sha256', speakerKey).update(JSON.stringify([binding.viewerUserId, item.session_id, item.speaker.number])).digest('base64url'),
-                speakerLabel, canBindSpeaker: false, isSelf: false, isBackground, text: item.text,
+                speakerNumber: item.speaker.number, speakerColorIndex: fallbackSpeaker.speakerColorIndex,
+                speakerKey: fallbackSpeaker.speakerKey,
+                speakerLabel: fallbackSpeaker.speakerLabel,
+                ...(fallbackSpeaker.speakerProvisional ? { speakerProvisional: true } : {}),
+                canBindSpeaker: false, isSelf: fallbackSpeaker.isSelf, isBackground, text: item.text,
                 textStartOffset: 0, textEndOffset: textLength, textTotalLength: textLength,
               }
             }
@@ -4137,14 +4182,15 @@ export class RecordingService {
           playable: true,
         }
       }
-      const speakerLabel = item.speaker.name || `说话人 ${item.speaker.number}`
+      const fallbackSpeaker = this.projectRetainedFallbackSpeaker(item, binding.viewerUserId, itemKey, speakerKey)
+      const speakerLabel = fallbackSpeaker.speakerLabel
       const isBackground = item.is_background === true
       const recordingBelongsToViewer = item.memory_owner_user_id === undefined ? undefined : item.memory_owner_user_id === session.userId
       const activeRanges = partial || !item.playable ? item.active_ranges?.map(range => ({ startAtMillis: range.start_at, endAtMillis: range.end_at })) : undefined
       const activeTiming = activeRanges ? { activeRanges, activeRangesComplete: item.active_ranges_complete === true } : {}
       generationItems.push({
         text: item.text, speakerLabel, startAtMillis: item.start_at, endAtMillis: item.end_at,
-        isSelf: false, speakerIdentityUnknown: true,
+        isSelf: fallbackSpeaker.isSelf, speakerIdentityUnknown: true,
         ...(isBackground ? { generationText: `(背景音)${item.text}` } : {}),
         ...activeTiming,
       })
@@ -4165,10 +4211,12 @@ export class RecordingService {
         itemRef: '', transcriptSource: source, sessionKey: '', playable,
         ...activeTiming,
         startAtMillis: item.start_at, endAtMillis: item.end_at,
-        speakerNumber: item.speaker.number, speakerColorIndex: Math.abs(item.speaker.number),
-        speakerKey: createHmac('sha256', speakerKey).update(JSON.stringify([binding.viewerUserId, item.session_id, item.speaker.number])).digest('base64url'),
-        speakerLabel, canBindSpeaker: false,
-        isSelf: false, isBackground, text: item.text,
+        speakerNumber: item.speaker.number, speakerColorIndex: fallbackSpeaker.speakerColorIndex,
+        speakerKey: fallbackSpeaker.speakerKey,
+        speakerLabel,
+        ...(fallbackSpeaker.speakerProvisional ? { speakerProvisional: true } : {}),
+        canBindSpeaker: false,
+        isSelf: fallbackSpeaker.isSelf, isBackground, text: item.text,
         textStartOffset: 0, textEndOffset: textLength, textTotalLength: textLength,
       }
     })
@@ -4195,11 +4243,12 @@ export class RecordingService {
       ...(projectedOrigins?.length ? { origins: projectedOrigins } : {}),
       presentationRef: createHmac('sha256', pageKey).update(JSON.stringify([
         items.map(item => [
-          item.itemId, item.speakerKey, item.speakerLabel, item.assignedSpeakerOptionKey,
+          item.itemId, item.speakerKey, item.speakerLabel, item.speakerProvisional === true, item.assignedSpeakerOptionKey,
           item.playable, item.privateViewVersion, item.soundSource, item.containsPlayback,
           item.isBackground, item.recordingBelongsToViewer,
           item.originKey,
         ]),
+        result.identity_hash ?? '',
         projectedOrigins?.map(origin => [origin.originKey, origin.displayName, origin.sessionCount]) ?? [],
       ])).digest('base64url'),
       ...(options.window ? { window: options.window } : {}),
@@ -4213,6 +4262,26 @@ export class RecordingService {
       ...(canonical?.captureCoverage === undefined ? {} : { captureCoverage: canonical.captureCoverage }),
       ...(dailyMetrics ? { dailyMetrics } : {}),
     } }
+  }
+
+  private projectRetainedFallbackSpeaker(
+    item: RetainedTranscriptItem,
+    viewerUserId: number,
+    itemKey: Buffer,
+    speakerKey: Buffer,
+  ) {
+    const speakerIdentity = item.speaker_identity
+    const speakerProvisional = speakerIdentity?.provisional === true
+    const speakerLabel = speakerIdentity?.label || item.speaker.name || `说话人 ${item.speaker.number}`
+    const identityRef = speakerIdentity?.reference ?? ''
+    const speakerColorIndex = identityRef !== ''
+      ? createHash('sha256').update(identityRef).digest().readUInt32BE(0)
+      : Math.abs(item.speaker.number)
+    const key = identityRef !== ''
+      ? createHmac('sha256', itemKey).update(`speaker:${identityRef}`).digest('base64url')
+      : createHmac('sha256', speakerKey).update(JSON.stringify([viewerUserId, item.session_id, item.speaker.number])).digest('base64url')
+    const isSelf = typeof speakerIdentity?.user_id === 'number' && speakerIdentity.user_id > 0 && speakerIdentity.user_id === viewerUserId
+    return { speakerLabel, speakerProvisional, speakerColorIndex, speakerKey: key, isSelf }
   }
 
   private async retainedTranscriptEnrichment(
@@ -4741,6 +4810,7 @@ export class RecordingService {
       formalSpeakerId: item.formalSpeakerId,
       childAsrItemStartAt: item.childAsrItemStartAt,
       childAsrItemEndAt: item.childAsrItemEndAt,
+      ...(item.speakerProvisional ? { speakerProvisional: true } : {}),
       ...(item.speakerRevision === undefined ? {} : { speakerRevision: item.speakerRevision }),
     }
     return {
@@ -4764,7 +4834,8 @@ export class RecordingService {
       speakerColorIndex: item.speakerColorIndex,
       speakerLabel: item.speakerLabel,
       ...(item.speakerAvatarRef === undefined ? {} : { speakerAvatarRef: item.speakerAvatarRef }),
-      canBindSpeaker: item.speakerReference !== '',
+      ...(item.speakerProvisional ? { speakerProvisional: true } : {}),
+      canBindSpeaker: !item.speakerProvisional && item.speakerReference !== '',
       ...(item.soundSource === undefined ? {} : { soundSource: item.soundSource }),
       ...(item.containsPlayback ? { containsPlayback: true } : {}),
       isSelf: item.isSelf,
@@ -4829,6 +4900,8 @@ export class RecordingService {
     const selected = rows.find(row => row.sessionId === item.sessionId && row.childId === item.childId && row.asrItemIndex === item.asrItemIndex)
     if (!selected || selected.readView.revision !== item.revision || selected.speakerIdentity !== item.speakerIdentity || selected.formalSpeakerId !== item.formalSpeakerId)
       throw new ArkmePluginError('recording-speaker-conflict', '说话人信息已变化，请刷新后重试', true, 409)
+    if (selected.speakerProvisional === true)
+      throw new ArkmePluginError('recording-speaker-not-ready', '说话人正在识别中，请稍后再修改', false, 409)
     return rows
   }
 
@@ -4920,6 +4993,7 @@ export class RecordingService {
       formalSpeakerId: stringValue(raw.formalSpeakerId).trim(),
       childAsrItemStartAt: numberValue(raw.childAsrItemStartAt),
       childAsrItemEndAt: numberValue(raw.childAsrItemEndAt),
+      ...(raw.speakerProvisional === true ? { speakerProvisional: true } : {}),
       speakerRevision: stringValue(raw.speakerRevision),
     }
     if (!/^(?!0{24}$)[a-f0-9]{24}$/.test(payload.sessionId) || !/^[a-f0-9]{64}$/.test(payload.revision)

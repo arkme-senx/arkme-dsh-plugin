@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/recording-device-snapshot.md (跨端对齐必读：录音设备状态快照与无感工程诊断 Phase 1 契约)
 export type ArkmeRecordingOriginKind =
   | 'pendant'
   | 'legacy_hardware'
@@ -32,11 +33,22 @@ export function requiresPendantPlaybackLoudnessBoost(originKind: ArkmeRecordingO
 
 export type ArkmeRecordingUploadChannel =
   | 'case_wifi'
+  | 'mobile_ble'
   | 'pc_import'
   | 'pc_direct'
   | 'mobile_direct'
   | 'mobile_import'
   | 'unknown'
+
+export const READ_RECORDING_UPLOAD_CHANNELS: ReadonlySet<ArkmeRecordingUploadChannel> = new Set([
+  'case_wifi',
+  'mobile_ble',
+  'pc_import',
+  'pc_direct',
+  'mobile_direct',
+  'mobile_import',
+  'unknown',
+])
 
 export type ArkmeRecordingOriginProvenance =
   | 'verified_hardware'
@@ -164,16 +176,22 @@ export function mergeRecordingOriginSummaries(
       const displayName = item.hasCustomAlias === true && existing.hasCustomAlias !== true
         ? item.displayName
         : existing.displayName
-      byKey.set(item.originKey, {
+      const mixedChannel = existing.uploadChannel !== item.uploadChannel
+      const merged: ArkmeRecordingOriginSummary = {
         ...existing,
         displayName,
+        uploadChannel: mixedChannel ? 'unknown' : existing.uploadChannel,
         ...(hasCustomAlias ? { hasCustomAlias: true } : {}),
         ...(shortSuffix ? { shortSuffix } : {}),
         ...(files.size > 0 ? { fileNames: [...files].sort().slice(0, MAX_RECORDING_ORIGIN_FILES) } : {}),
         ...(Math.max(existing.sessionCount ?? 0, item.sessionCount ?? 0) > 0
           ? { sessionCount: Math.max(existing.sessionCount ?? 0, item.sessionCount ?? 0) }
           : {}),
-      })
+      }
+      if (mixedChannel && merged.originKind === 'manual_import') {
+        delete merged.platform
+      }
+      byKey.set(item.originKey, merged)
     }
   }
   ingest(left)

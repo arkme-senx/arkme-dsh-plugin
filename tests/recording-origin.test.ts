@@ -125,6 +125,13 @@ describe('recording origin crypto & contract', () => {
     expect(merged).toHaveLength(2)
     expect(merged[0]?.fileNames).toEqual(['a.wav', 'b.wav'])
     expect(merged[0]?.sessionCount).toBe(3)
+
+    const mixedPendant = mergeRecordingOriginSummaries(
+      [projectRecordingOriginSummary({ ...rawPendantA, upload_channel: 'case_wifi' }, binding, testKey)],
+      [projectRecordingOriginSummary({ ...rawPendantA, upload_channel: 'mobile_ble' }, binding, testKey)],
+    )!
+    expect(mixedPendant).toHaveLength(1)
+    expect(mixedPendant[0]?.uploadChannel).toBe('unknown')
   })
 
   it('rejects malformed raw origin payloads cleanly', () => {

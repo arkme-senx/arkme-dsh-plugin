@@ -90,12 +90,30 @@ export function shouldShowInlineOriginBadges(params: {
 export function originUploadChannelLabel(channel: ArkmeRecordingUploadChannel): string {
   switch (channel) {
     case 'case_wifi': return tr('充电盒 Wi-Fi 自动同步')
+    case 'mobile_ble': return tr('手机蓝牙同步')
     case 'pc_import': return tr('PC 端手动导入')
     case 'pc_direct': return tr('PC 端麦克风直录')
     case 'mobile_direct': return tr('手机端麦克风直录')
     case 'mobile_import': return tr('手机端手动导入')
     case 'unknown': return tr('历史同步通道')
   }
+}
+
+export function originUploadChannelLabelForOrigin(
+  origin: Pick<ArkmeRecordingOriginSummary, 'uploadChannel' | 'provenance'>,
+): string | undefined {
+  if (origin.uploadChannel === 'unknown' && origin.provenance !== 'inferred_legacy') {
+    return undefined
+  }
+  return originUploadChannelLabel(origin.uploadChannel)
+}
+
+export function formatOriginChannelAndProvenance(
+  origin: Pick<ArkmeRecordingOriginSummary, 'uploadChannel' | 'provenance'>,
+): string {
+  const channel = originUploadChannelLabelForOrigin(origin)
+  const provenance = originProvenanceLabel(origin.provenance)
+  return channel ? `${channel} · ${provenance}` : provenance
 }
 
 export function originProvenanceLabel(provenance: ArkmeRecordingOriginProvenance): string {
@@ -388,10 +406,14 @@ export function formatOriginTooltip(
 ): string {
   const lines: string[] = []
   lines.push(localizedOriginDisplayName(origin))
-  lines.push(tr('来源：{v0} · {v1}', {
-    v0: originUploadChannelLabel(origin.uploadChannel),
-    v1: originProvenanceLabel(origin.provenance),
-  }))
+  const channelLabel = originUploadChannelLabelForOrigin(origin)
+  const provenanceLabel = originProvenanceLabel(origin.provenance)
+  lines.push(channelLabel
+    ? tr('来源：{v0} · {v1}', {
+        v0: channelLabel,
+        v1: provenanceLabel,
+      })
+    : tr('来源：{v0}', { v0: provenanceLabel }))
   const extraTag = distinctOriginSourceTag(origin)
   if (extraTag) lines.push(tr('备注：{v0}', { v0: extraTag }))
   if (itemFileName) {
