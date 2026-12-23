@@ -11,7 +11,7 @@ const expectedPublicMethods = [
   'runWithReadPriority', 'timelineBotPresentations',
   // S04/S05/R05: delegated correction learning, group review and explicit identity operations.
   'peopleIdentities', 'recordingSpeakerLearning', 'speakerDirectoryCorrectionItems', 'speakerGroupAction', 'speakerGroupMembers',
-  'loginDevices', 'gameRequest', 'reportDeviceActivity', 'reportIMReady',
+  'loginDevices', 'systemAccountTransport', 'gameRequest', 'reportDeviceActivity', 'reportIMReady',
   'savedTranscriptViews', 'transcriptViewReceipt', 'transcriptViewCapabilities', 'readTranscriptViews', 'changeTranscriptView', 'importLocalTranscriptView',
   'identityPersonProfile', 'identityShareLink', 'identityShareRead', 'identityShareOpen', 'identityShareJoin',
   'recordingFileStorage', 'recordingDeliveryPage', 'recordingAnalysis', 'recordingFavorites',

@@ -185,6 +185,7 @@ export interface ArkmeServiceConfig {
   routePath: string
   audioBaseUrl: string
   deviceBaseUrl?: string
+  pushBaseUrl?: string
   openApiBaseUrl?: string
   extensionPublishBaseUrl?: string
   requestTimeoutMs: number

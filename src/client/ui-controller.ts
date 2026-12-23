@@ -200,7 +200,8 @@ export interface ArkmeArkoPrefillDraft {
 }
 
 export interface ArkmeMiniAppOpenRequest {
-  extensionId: string
+  extensionId?: string
+  systemSlug?: string
   launchParams?: Record<string, string>
   launchTeamRef?: string
   launchTeamHint?: MiniAppLaunchTeamHint
@@ -303,8 +304,9 @@ export class ArkmeUiController {
   }
 
   openMiniApp(request: ArkmeMiniAppOpenRequest): void {
-    const extensionId = request.extensionId.trim()
-    if (extensionId === '') throw new TypeError('小程序 ID 不能为空')
+    const extensionId = request.extensionId?.trim() ?? ''
+    const systemSlug = request.systemSlug?.trim() ?? ''
+    if (extensionId === '' && systemSlug === '') throw new TypeError('小程序 ID 或系统组件标识不能为空')
     const launchTeamRef = request.launchTeamRef?.trim()
     const launchTeamHint = request.launchTeamHint
     const launchSource = request.launchSource?.trim()
@@ -319,7 +321,8 @@ export class ArkmeUiController {
       ...this.state,
       miniAppLaunchRequest: {
         revision: ++this.miniAppLaunchRevision,
-        extensionId,
+        ...(extensionId ? { extensionId } : {}),
+        ...(systemSlug ? { systemSlug } : {}),
         ...(request.launchParams === undefined ? {} : { launchParams: { ...request.launchParams } }),
         ...(launchTeamRef ? { launchTeamRef } : {}),
         ...(launchTeamHint === undefined ? {} : { launchTeamHint: { ...launchTeamHint } }),
