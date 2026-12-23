@@ -105,6 +105,11 @@ const DEFAULT_PERMISSION_REASONS: Record<MiniAppPermissionScope, string> = {
   'event:read': '读取您的事件广场、事件流与事件详情记录',
   'event:write': '管理事件订阅、记录反馈、手动记一笔与自定义事件规则',
   'event:manage': '管理事件识别数据渠道、分析模型与重新校准任务（高敏）',
+  'anniversary:read': '读取纪念日与关联原文证据',
+  'anniversary:write': '确认、新增或删除纪念日条目',
+  'anniversary:manage': '管理纪念日分析模型与重跑分析任务',
+  'day_review:read': '读取每日全数据日回顾、时间轴与原文依据',
+  'day_review:write': '触发或续跑每日全数据日回顾生成任务',
   'entity:read': '读取已识别的人物、组织、地点、项目等实体目录、AI 总结、别名及关联快记',
   'entity:write': '编辑实体名称、分类、一句话说明、别名热词以及删除或拉黑实体',
   'entity:manage': '启动历史实体体检、执行可撤销整理、撤销整理批次及不可撤销归并（高敏）',
@@ -304,7 +309,7 @@ export function applyDeterministicManifestFixes(
     }
     const defaultRange = defaultMiniAppGrantRangeForScope(scope)
     if (
-      (scope === 'person:read' || scope === 'event:read' || scope === 'event:write' || scope === 'event:manage' || scope === 'entity:read' || scope === 'entity:write' || scope === 'entity:manage' || scope === 'notification:send' || scope === 'activity:write' || scope === 'room:session' || scope === 'room:state' || scope === 'conversation:mount' || scope === 'conversation:state') &&
+      (scope === 'person:read' || scope === 'event:read' || scope === 'event:write' || scope === 'event:manage' || scope === 'anniversary:read' || scope === 'anniversary:write' || scope === 'anniversary:manage' || scope === 'day_review:read' || scope === 'day_review:write' || scope === 'entity:read' || scope === 'entity:write' || scope === 'entity:manage' || scope === 'recording:read' || scope === 'call:read' || scope === 'notification:send' || scope === 'activity:write' || scope === 'room:session' || scope === 'room:state' || scope === 'conversation:mount' || scope === 'conversation:state') &&
       perm.default_range !== defaultRange
     ) {
       perm.default_range = defaultRange

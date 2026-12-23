@@ -77,6 +77,11 @@ export type MiniAppPermissionScope =
   | 'event:read'
   | 'event:write'
   | 'event:manage'
+  | 'anniversary:read'
+  | 'anniversary:write'
+  | 'anniversary:manage'
+  | 'day_review:read'
+  | 'day_review:write'
   | 'entity:read'
   | 'entity:write'
   | 'entity:manage'
@@ -169,6 +174,11 @@ const ALL_ONLY_SCOPES = new Set<MiniAppPermissionScope>([
   'event:read',
   'event:write',
   'event:manage',
+  'anniversary:read',
+  'anniversary:write',
+  'anniversary:manage',
+  'day_review:read',
+  'day_review:write',
   'entity:read',
   'entity:write',
   'entity:manage',
