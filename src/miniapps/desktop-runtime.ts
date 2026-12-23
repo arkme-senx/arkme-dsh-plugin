@@ -1867,7 +1867,27 @@ export function buildDesktopBridgeScript(
   var LAUNCH_PARAMS = Object.freeze(${JSON.stringify(launchParams ?? {})});
   var DISPLAY_LAYOUT = ${JSON.stringify(layoutMode)};
   var DISPLAY_IMMERSIVE = ${isImmersive ? 'true' : 'false'};
-  var currentThemeMode = ${JSON.stringify(initialThemeMode)};
+  var currentThemeMode = (function () {
+    try {
+      var docEl = typeof document !== 'undefined' && document ? document.documentElement : null;
+      if (docEl) {
+        var attr = docEl.getAttribute('data-arkme-theme') || docEl.getAttribute('data-scheme') || '';
+        if (attr === 'dark' || attr === 'light') return attr;
+      }
+      var styleEl = typeof document !== 'undefined' && document && document.querySelector
+        ? document.querySelector('style[data-arkme-theme][data-arkme-theme-mode]')
+        : null;
+      var styleMode = styleEl ? styleEl.getAttribute('data-arkme-theme-mode') : '';
+      if (styleMode === 'dark' || styleMode === 'light') {
+        if (docEl) {
+          docEl.setAttribute('data-arkme-theme', styleMode);
+          docEl.setAttribute('data-scheme', styleMode);
+        }
+        return styleMode;
+      }
+    } catch (_) {}
+    return ${JSON.stringify(initialThemeMode)};
+  })();
   var hostSizeMode = DISPLAY_LAYOUT === 'responsive' ? 'wide' : 'compact';
   var layoutGen = 0;
   var lastLayoutKey = '';
@@ -2198,9 +2218,15 @@ export function buildDesktopBridgeScript(
     if (data.__arkme_miniapp_audit_cmd__ === 'set_theme') {
       var mode = data.themeMode === 'dark' ? 'dark' : 'light';
       currentThemeMode = mode;
-      var tokens = mode === 'dark' ? ${JSON.stringify(MINIAPP_AUDIT_DARK_THEME)} : ${JSON.stringify(MINIAPP_AUDIT_LIGHT_THEME)};
+      var baseTokens = mode === 'dark' ? ${JSON.stringify(MINIAPP_AUDIT_DARK_THEME)} : ${JSON.stringify(MINIAPP_AUDIT_LIGHT_THEME)};
+      var tokens = Object.assign({}, baseTokens, { mode: mode, scheme: mode });
       try {
-        var rootStyle = document.documentElement && document.documentElement.style;
+        var docEl = document.documentElement;
+        if (docEl) {
+          docEl.setAttribute('data-arkme-theme', mode);
+          docEl.setAttribute('data-scheme', mode);
+        }
+        var rootStyle = docEl && docEl.style;
         if (rootStyle) {
           rootStyle.colorScheme = mode;
           rootStyle.setProperty('--arkme-page', tokens.page);
@@ -2390,7 +2416,11 @@ export function buildDesktopBridgeScript(
     )) {
       var params = envelope.params || {};
       if (method === 'mp.ui.getTheme') {
-        var liveThemeTokens = currentThemeMode === 'dark' ? ${JSON.stringify(MINIAPP_AUDIT_DARK_THEME)} : ${JSON.stringify(MINIAPP_AUDIT_LIGHT_THEME)};
+        var liveThemeTokens = Object.assign(
+          {},
+          currentThemeMode === 'dark' ? ${JSON.stringify(MINIAPP_AUDIT_DARK_THEME)} : ${JSON.stringify(MINIAPP_AUDIT_LIGHT_THEME)},
+          { mode: currentThemeMode, scheme: currentThemeMode }
+        );
         notifyParent({ __arkme_miniapp_diag__: true, sessionId: SESSION_ID, method: method, ok: true, durationMs: Date.now() - startedAt });
         Promise.resolve().then(function () {
           dispatch({
@@ -3130,19 +3160,26 @@ export function injectDesktopPreviewHead(
 ): string {
   const themeTokens = themeMode === 'dark' ? MINIAPP_AUDIT_DARK_THEME : MINIAPP_AUDIT_LIGHT_THEME
   const layoutMode = display?.layout === 'responsive' ? 'responsive' : 'compact'
-  const themeStyle = `<style data-arkme-theme="v1">${buildThemeVariablesCss(themeTokens)}${buildDesktopAppShellBaselineCSS(display)}</style>`
+  const themeStyle = `<style data-arkme-theme="v1" data-arkme-theme-mode="${themeMode}">${buildThemeVariablesCss(themeTokens)}${buildDesktopAppShellBaselineCSS(display)}</style>`
   const bridgeTag = `<script src="./__arkme_desktop_mp_bridge__.js"></script>`
   const injection = `${themeStyle}${display?.ui_kit === 'arkme-v1' ? `<style data-arkme-ui="v1">${ARKME_UI_CSS}</style>` : ''}${bridgeTag}<script src="./__arkme_native_ui__.js"></script>`
   let withAttrs = html
   const isStrict = privacyTier === 'strict_isolated'
   if (/<html\b[^>]*>/i.test(withAttrs)) {
-    withAttrs = withAttrs.replace(/<html\b([^>]*)>/i, (_match, attrs: string) => {
+    withAttrs = withAttrs.replace(/<html\b([^>]*)>/i, (_match, rawAttrs: string) => {
+      // Strip any pre-existing theme attributes (matching whitespace-delimited attribute names only)
+      // so host-resolved themeMode always wins on first paint without clobbering prefixed attributes.
+      const cleanedAttrs = rawAttrs
+        .replace(/(^|\s)data-arkme-theme=(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+        .replace(/(^|\s)data-scheme=(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
       const additions: string[] = []
-      if (!/\bdata-arkme-host=/i.test(attrs)) additions.push('data-arkme-host="desktop"')
-      if (!/\bdata-arkme-layout-mode=/i.test(attrs)) additions.push(`data-arkme-layout-mode="${layoutMode}"`)
-      if (isStrict && !/\bdata-sensitive=/i.test(attrs)) additions.push('data-sensitive="true"')
-      if (isStrict && !/\bdata-sentry-block=/i.test(attrs)) additions.push('data-sentry-block="true"')
-      return additions.length > 0 ? `<html${attrs} ${additions.join(' ')}>` : `<html${attrs}>`
+      if (!/\bdata-arkme-host=/i.test(cleanedAttrs)) additions.push('data-arkme-host="desktop"')
+      if (!/\bdata-arkme-layout-mode=/i.test(cleanedAttrs)) additions.push(`data-arkme-layout-mode="${layoutMode}"`)
+      additions.push(`data-arkme-theme="${themeMode}"`)
+      additions.push(`data-scheme="${themeMode}"`)
+      if (isStrict && !/\bdata-sensitive=/i.test(cleanedAttrs)) additions.push('data-sensitive="true"')
+      if (isStrict && !/\bdata-sentry-block=/i.test(cleanedAttrs)) additions.push('data-sentry-block="true"')
+      return `<html${cleanedAttrs} ${additions.join(' ')}>`
     })
   }
   if (isStrict && /<body\b[^>]*>/i.test(withAttrs)) {
@@ -5507,7 +5544,9 @@ export class ArkmeDesktopMiniAppRuntime {
       app_version: session.version,
       granted_permissions: effectiveGrants.map((g) => g.scope),
       grants: effectiveGrants.map((g) => cloneWireGrant(g)),
-      theme: session.display?.theme === 'dark' ? MINIAPP_AUDIT_DARK_THEME : DEFAULT_THEME_TOKENS,
+      theme: session.display?.theme === 'dark'
+        ? { ...MINIAPP_AUDIT_DARK_THEME, scheme: 'dark' as const }
+        : { ...DEFAULT_THEME_TOKENS, scheme: 'light' as const },
     }
 
     if (envelope.type === 'ready') {
@@ -5693,7 +5732,13 @@ export class ArkmeDesktopMiniAppRuntime {
         return errReply('handler_error', error instanceof Error ? error.message : String(error))
       }
     }
-    if (method === 'mp.ui.getTheme') return okReply(session.display?.theme === 'dark' ? MINIAPP_AUDIT_DARK_THEME : DEFAULT_THEME_TOKENS)
+    if (method === 'mp.ui.getTheme') {
+      return okReply(
+        session.display?.theme === 'dark'
+          ? { ...MINIAPP_AUDIT_DARK_THEME, scheme: 'dark' as const }
+          : { ...DEFAULT_THEME_TOKENS, scheme: 'light' as const },
+      )
+    }
     if (method === 'mp.ui.openMiniApp') {
       if (!session.grantsConfirmed && session.permissions.length > 0) {
         return errReply('permission_denied', '请先完成小程序权限确认后再跳转其他小程序')
@@ -7982,7 +8027,15 @@ export class ArkmeDesktopMiniAppRuntime {
     ].join('; ')
 
     if (safeRel === session.entry && (ext === '.html' || ext === '.htm')) {
-      const themeMode = parsedUrl.searchParams.get('theme') === 'dark' ? 'dark' : 'light'
+      const themeParam = parsedUrl.searchParams.get('theme')
+      const themeMode: 'light' | 'dark' =
+        themeParam === 'dark'
+          ? 'dark'
+          : themeParam === 'light'
+            ? 'light'
+            : session.display?.theme === 'dark'
+              ? 'dark'
+              : 'light'
       const html = injectDesktopPreviewHead(readFileSync(realAsset, 'utf8'), session.display, themeMode, session.privacyTier)
       res.writeHead(200, {
         'Content-Type': contentType,
