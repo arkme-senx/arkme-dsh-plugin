@@ -3,9 +3,9 @@
 // Built-in IDs remain empty until official TEST/PROD MiniApps are published & enabled.
 
 export const DINGTALK_IMPORT_MINIAPP_TEST_EXTENSION_ID = 'mp-903cf9e8f35e4ce8a0bcbe9728f60872'
-export const DINGTALK_IMPORT_MINIAPP_PROD_EXTENSION_ID = ''
+export const DINGTALK_IMPORT_MINIAPP_PROD_EXTENSION_ID = 'mp-c19d971b3a0b4bbeb4f7a7ec0d4f2005'
 export const WECHAT_IMPORT_MINIAPP_TEST_EXTENSION_ID = 'mp-0079b60206884c9e9544a1042b9401fb'
-export const WECHAT_IMPORT_MINIAPP_PROD_EXTENSION_ID = ''
+export const WECHAT_IMPORT_MINIAPP_PROD_EXTENSION_ID = 'mp-b8c2d6cd05f44cc7a131f51d16b4d58b'
 
 const EXTENSION_ID_RE = /^mp-[0-9a-f]{32}$/
 
