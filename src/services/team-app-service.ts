@@ -10,6 +10,7 @@ import { GroupRepresentationCodec, readTeamRepresentationDisplay } from './group
 import { readTeamRecordMetadata, readTeamEditMetadata, decodeTeamMessageSnapshot } from '../team-snapshot-contract.js'
 import { encodeMentionMetadata } from './mention-metadata-codec.js'
 import {GroupTeamMentionCodec} from './group-team-mention.js'
+import { BUILTIN_TEAM_TEMPLATES_CATALOG, MAX_TEAM_RECOMMENDED_ENTRIES, MAX_USER_SHORTCUT_PINS, normalizeTeamScene, sanitizeRecommendedEntries, sanitizeShortcutPins, sanitizeTemplatesCatalog, type TeamRecommendedEntriesSnapshot, type TeamTemplateManifest, type UserShortcutPinsSnapshot } from '../team-phase1-contract.js'
 import { readTeamFeatureLinks, teamFeatureLinkId, MAX_TEAM_FEATURE_LINKS, type TeamFeatureLinks } from '../team-feature-links-contract.js'
 import { TeamEntryPreferenceService, teamEntryCloudKey } from './team-entry-preference-service.js'
 import { retainedRecordMentionMetadata } from './record-reedit-mentions.js'
@@ -601,9 +602,14 @@ export class TeamAppService {
   private async team(raw: unknown, actor: number): Promise<ArkmeTeam & {key:string}> {
     const v = obj(raw)
     if (!recordOwnerId(v.team_id)) throw invalid()
+    const scene = normalizeTeamScene(v.scene)
+    const templateManifest = v.template_manifest && typeof v.template_manifest === 'object' ? v.template_manifest as TeamTemplateManifest : undefined
     return { key: await this.key(`team:${String(v.team_id)}`, actor), teamRef: await this.ref('team', { team_id: recordOwnerId(v.team_id) }, actor), name: str(v.name), jotmoId: str(v.jotmo_id),
       profileRevision:num(v.profile_revision),canEditProfile:v.can_edit_profile===true,avatar:await this.avatar(v,actor),
-      currentUserRole: role(v.role), createdAtMillis: num(v.ca), updatedAtMillis: num(v.ua) }
+      currentUserRole: role(v.role),
+      ...(scene ? { scene } : {}),
+      ...(templateManifest ? { templateManifest } : {}),
+      createdAtMillis: num(v.ca), updatedAtMillis: num(v.ua) }
   }
   private async avatar(raw:Record<string,unknown>,actor:number,publicRef?:string):Promise<ArkmeTeamAvatar> {
     const v=obj(raw.avatar),custom=v.mode==='custom', key=await this.key(`avatar:${str(v.key)}`,actor);
@@ -1525,6 +1531,74 @@ export class TeamAppService {
           || save && data.revision !== Number(p.expectedRevision) + 1) throw invalid()
         return { schemaVersion: 1, revision: Number(data.revision), canManage: data.can_manage, maxItems: MAX_TEAM_FEATURE_LINKS, items: rows } satisfies TeamFeatureLinks
       }
+      case 'team.app.templates.list': {
+        try {
+          const data = await post('templates/list', {}, true)
+          return sanitizeTemplatesCatalog(data) ?? BUILTIN_TEAM_TEMPLATES_CATALOG
+        } catch {
+          return BUILTIN_TEAM_TEMPLATES_CATALOG
+        }
+      }
+      case 'team.app.recommended-entries.get':
+      case 'team.app.recommended-entries.save': {
+        const id = await teamID(), save = operation === 'team.app.recommended-entries.save'
+        const items = save ? sanitizeRecommendedEntries(p.items) : undefined
+        if (save && (!items || !Number.isSafeInteger(p.expectedRevision) || Number(p.expectedRevision) < 0 || !teamFeatureLinkId(p.requestUid))) throw invalid()
+        const data = await post(`recommended-entries/${save ? 'save' : 'get'}`, { team_id: id,
+          ...(save ? { expected_revision: p.expectedRevision, request_uid: p.requestUid, items } : {}) }, !save)
+        const parsedRows = sanitizeRecommendedEntries(data.items)
+        if (!parsedRows) {
+          return {
+            schemaVersion: 1,
+            revision: -1,
+            canManage: false,
+            maxItems: MAX_TEAM_RECOMMENDED_ENTRIES,
+            items: [],
+            degraded: true,
+          } satisfies TeamRecommendedEntriesSnapshot
+        }
+        return {
+          schemaVersion: 1,
+          revision: Number.isSafeInteger(data.revision) && Number(data.revision) >= 0 ? Number(data.revision) : 0,
+          canManage: data.can_manage === true,
+          maxItems: MAX_TEAM_RECOMMENDED_ENTRIES,
+          items: parsedRows,
+        } satisfies TeamRecommendedEntriesSnapshot
+      }
+      case 'team.app.shortcut-pins.get':
+      case 'team.app.shortcut-pins.save': {
+        const save = operation === 'team.app.shortcut-pins.save'
+        const items = save ? sanitizeShortcutPins(p.items) : undefined
+        if (save && (!items || !Number.isSafeInteger(p.expectedRevision) || Number(p.expectedRevision) < 0 || !teamFeatureLinkId(p.requestUid))) throw invalid()
+        const raw = await this.runtime.authenticatedTeamPost<unknown>(
+          `/api/v1/user/shortcut-pins/${save ? 'save' : 'get'}`,
+          save ? { expected_revision: p.expectedRevision, request_uid: p.requestUid, items } : {},
+          session,
+          signal,
+          !save,
+        )
+        const current = await this.runtime.accountScopedSession()
+        if (!current || current.userId !== actor || current.refreshToken !== session.refreshToken) {
+          throw new ArkmePluginError('team-account-changed', '登录账号已变化，请重试', false, 409)
+        }
+        const data = obj(raw)
+        const parsedRows = sanitizeShortcutPins(data.items)
+        if (!parsedRows) {
+          return {
+            schemaVersion: 1,
+            revision: -1,
+            maxItems: MAX_USER_SHORTCUT_PINS,
+            items: [],
+            degraded: true,
+          } satisfies UserShortcutPinsSnapshot
+        }
+        return {
+          schemaVersion: 1,
+          revision: Number.isSafeInteger(data.revision) && Number(data.revision) >= 0 ? Number(data.revision) : 0,
+          maxItems: MAX_USER_SHORTCUT_PINS,
+          items: parsedRows,
+        } satisfies UserShortcutPinsSnapshot
+      }
       case 'team.app.profile.get':return await this.profile((await post('profile/get',{team_id:await teamID()},true)).team,actor)
       case 'team.app.profile.status':return await this.profileResult(await post('profile/update/status',{team_id:await teamID(),request_uid:str(p.requestUid)},true),actor)
       case 'team.app.profile.update': {
@@ -1678,7 +1752,8 @@ export class TeamAppService {
       case 'team.app.leave': return await post('members/leave', { team_id: await teamID() })
       case 'team.app.create.check': return await this.checkTeamJotmoId(str(p.jotmoId).trim(), session, signal)
       case 'team.app.create': {
-        try { return await this.team((await post('create', { name: str(p.name), jotmo_id: str(p.jotmoId), request_uid: str(p.requestUid) })).team, actor) }
+        const scene = normalizeTeamScene(p.scene)
+        try { return await this.team((await post('create', { name: str(p.name), jotmo_id: str(p.jotmoId), request_uid: str(p.requestUid), ...(scene ? { scene } : {}) })).team, actor) }
         catch (error) {
           if (!(error instanceof ArkmePluginError) || error.code !== 'arkme-code-1001') throw error
           // Availability can change between checking the form and claiming the ID.

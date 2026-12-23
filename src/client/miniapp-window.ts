@@ -70,6 +70,9 @@ export interface MiniAppWindowTarget {
   initialBounds?: MiniAppWindowBoundsRequest
   preferredChrome?: MiniAppWindowPreferredChrome
   resolvedChrome?: MiniAppWindowResolvedChrome
+  teamLabel?: string
+  teamScene?: string
+  teamAccentColor?: string
 }
 
 export interface MiniAppWindowClosedPayload {
@@ -305,6 +308,9 @@ export async function openMiniAppInWindowOrFallback(input: {
   launchParams?: Record<string, unknown>
   accountKey?: string
   shareUrl?: string
+  teamLabel?: string
+  teamScene?: string
+  teamAccentColor?: string
   signal?: AbortSignal
 }): Promise<OpenMiniAppExperienceResult> {
   const openParams = {
@@ -410,6 +416,9 @@ export async function openMiniAppInWindowOrFallback(input: {
         title: session.name,
         session,
         ...(input.shareUrl === undefined ? {} : { shareUrl: input.shareUrl }),
+        ...(input.teamLabel ? { teamLabel: input.teamLabel } : {}),
+        ...(input.teamScene ? { teamScene: input.teamScene } : {}),
+        ...(input.teamAccentColor ? { teamAccentColor: input.teamAccentColor } : {}),
         initialBounds: computeInitialMiniAppWindowBounds(session, acct),
         preferredChrome: 'unified-v1',
       })
@@ -430,7 +439,7 @@ export async function openMiniAppInWindowOrFallback(input: {
 
 export async function openPreloadedMiniAppSessionInWindowOrFallback(
   session: DesktopMiniAppSessionSummary,
-  options?: { accountKey?: string; shareUrl?: string },
+  options?: { accountKey?: string; shareUrl?: string; teamLabel?: string; teamScene?: string; teamAccentColor?: string },
 ): Promise<{ mode: 'window' | 'modal'; reused?: boolean; session: DesktopMiniAppSessionSummary }> {
   const bridge = miniAppWindowBridge()
   if (!bridge) {
@@ -469,6 +478,9 @@ export async function openPreloadedMiniAppSessionInWindowOrFallback(
         title: session.name,
         session,
         ...(options?.shareUrl === undefined ? {} : { shareUrl: options.shareUrl }),
+        ...(options?.teamLabel ? { teamLabel: options.teamLabel } : {}),
+        ...(options?.teamScene ? { teamScene: options.teamScene } : {}),
+        ...(options?.teamAccentColor ? { teamAccentColor: options.teamAccentColor } : {}),
         initialBounds: computeInitialMiniAppWindowBounds(session, acct),
         preferredChrome: 'unified-v1',
       })

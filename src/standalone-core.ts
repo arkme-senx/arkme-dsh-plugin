@@ -267,6 +267,7 @@ const DSH_FORWARDED_OPERATIONS_PREFIXES = [
   'miniapps.',
   'mcp.',
   'openclaw.',
+  'records.import-manifest.',
 ]
 
 const FRAME_ANCESTOR_ORIGIN_HEADER = 'x-arkme-frame-ancestor-origin'
@@ -280,6 +281,8 @@ const CLOUD_FALLBACK_READ_OPERATIONS = new Set([
   'extensions.classification.tree',
   'extensions.classification.items',
   'extensions.my-list',
+  'miniapps.team.list',
+  'miniapps.recent.list',
   'extensions.mine.list',
   'extensions.share.detail',
   'extensions.share.resolve',
@@ -401,7 +404,11 @@ function serveStaticAsset(
   res.writeHead(200, baseHeaders).end(req.method === 'HEAD' ? undefined : body)
 }
 
-function defaultCoreConfig(environment: 'prod' | 'test', stateDirectory: string, appVersion?: string): ArkmeServiceConfig {
+function defaultCoreConfig(
+  environment: 'prod' | 'test',
+  stateDirectory: string,
+  appVersion?: string,
+): ArkmeServiceConfig {
   const isProd = environment === 'prod'
   const hostPolicy = resolveHostPolicy()
   const base: ArkmeServiceConfig = {
@@ -2261,7 +2268,10 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
                 return
               }
               if (dshTarget === undefined) {
-                if (typeof parsedOp === 'string' && parsedOp.startsWith('miniapps.') && !parsedOp.startsWith('miniapps.desktop.')) {
+                if (typeof parsedOp === 'string' && (
+                  (parsedOp.startsWith('miniapps.') && !parsedOp.startsWith('miniapps.desktop.'))
+                  || parsedOp.startsWith('records.import-manifest.')
+                )) {
                   res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({
                     ok: false,
                     error: {

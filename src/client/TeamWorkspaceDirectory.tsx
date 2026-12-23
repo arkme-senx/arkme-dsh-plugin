@@ -18,7 +18,9 @@ import { ArkmeRichText } from './ArkmeRichText.js'
 import {ArkmeTopicTagBadge} from './ArkmeTopicTagBadge.js'
 import {TeamConversationRow} from './TeamMessagingPanel.js'
 import {conversationDirectoryStyles as styles,conversationTimeLabel} from './conversation-directory-presentation.js'
-import {openTeamMessages,subscribeTeamMessageChanges,subscribeTeamWorkspaceChanges} from './team-messaging-events.js'
+import { resolveSceneThemeTokens } from '../team-phase1-contract.js'
+import { ArkmeTeamChannelAvatar } from './ArkmeTeamAvatar.js'
+import { openTeamMessages,subscribeTeamMessageChanges,subscribeTeamWorkspaceChanges } from './team-messaging-events.js'
 import {openTeamOutbound} from './team-outbound.js'
 import {arkmeUi} from './ui-controller.js'
 import {arkmeTheme} from './arkme-theme.js'
@@ -478,6 +480,23 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
       <button type="button" data-arkme-feedback="neutral" aria-label={tr('团队订阅')} title={tr('团队订阅')} disabled={!channel} style={{marginLeft:'auto',width:32,height:32,display:'grid',placeItems:'center',padding:0,border:0,borderRadius:8,background:'transparent',color:'inherit',cursor:'pointer'}} onClick={()=>setSubscriptionsOpen(true)}><GlobeHemisphereEast size={20}/></button>
       <button type="button" data-arkme-feedback="neutral" aria-label={tr('联系用户')} disabled={!channel} style={{width:32,height:32,display:'grid',placeItems:'center',padding:0,border:0,borderRadius:8,background:'transparent',color:'inherit',cursor:'pointer'}} onClick={()=>openTeamOutbound({accountKey,teamJotmoId:channel?.jotmoId})}><UserPlus size={20}/></button>
     </header>
+    {channel&&<div style={{padding:'0 12px 8px',flex:'none'}}>
+      <button
+        type="button"
+        data-team-workspace-open-space={channel.jotmoId}
+        onClick={()=>arkmeUi.showTeamHub({tab:'space',teamJotmoId:channel.jotmoId})}
+        style={{
+          width:'100%',height:30,padding:'0 10px',borderRadius:8,
+          border:`1px solid ${resolveSceneThemeTokens().borderHex}`,
+          background:resolveSceneThemeTokens().surfaceHex,
+          color:'#1E40AF',fontSize:12,fontWeight:600,
+          display:'flex',alignItems:'center',justifyContent:'space-between',gap:6,cursor:'pointer',
+        }}
+      >
+        <span>{tr('进入团队空间')}</span>
+        <span style={{fontSize:10.5,opacity:0.8}}>{tr('小程序 · 文档 · 推荐')}</span>
+      </button>
+    </div>}
     <ArkmeOverlayScrollArea ref={scroll} aria-label={tr('团队会话列表')} style={{padding:'0 6px 8px'}} onScroll={e=>{if(restored.current)arkmeUi.rememberTeamDirectoryScroll(scope,e.currentTarget.scrollTop)}}>
       {(!page&&loading&&visibleRows.length>0)&&<div role="status" style={{display:'flex',alignItems:'center',justifyContent:'space-between',gap:8,margin:'2px 6px 6px',padding:'6px 10px',borderRadius:8,background:arkmeTheme.subtle,color:arkmeTheme.secondary,fontSize:12}}>{tr('正在同步团队群聊…')}</div>}
       {(error||page&&!page.complete||page?.resetRequired)&&<div role="alert" className="team-opening-error" style={{margin:'2px 6px 8px'}}><p>{error||tr(page?.resetRequired?'来源权限已变化，请刷新目录':(Array.isArray(page?.unavailableSources)&&page.unavailableSources.includes('groups'))?'团队群聊暂不可用，当前列表尚不完整':'部分来源暂不可用，当前列表尚不完整')}</p><button type="button" disabled={loading} onClick={()=>{void load()}}>{tr('重试')}</button></div>}

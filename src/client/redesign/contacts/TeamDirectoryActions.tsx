@@ -4,6 +4,7 @@ import { Plus } from '@phosphor-icons/react/dist/icons/Plus'
 import { UsersThree } from '@phosphor-icons/react/dist/icons/UsersThree'
 import { LinkSimple } from '@phosphor-icons/react/dist/icons/LinkSimple'
 import { useEffect, useId, useRef, useState } from 'react'
+import type { TeamScene } from '../../../team-phase1-contract.js'
 import type { TeamJotmoIdAvailability } from '../../../team-app-contract.js'
 import { ArkmeClientError } from '../../../sdk/index.js'
 import type { ArkmeTeam } from '../../../types.js'
@@ -84,11 +85,12 @@ export function TeamDirectoryActions({ accountKey, mode: controlledMode, onModeC
   </div>
 }
 /** Shared by Contacts and the public team card; creation keeps one validation/write path. */
-export function TeamMembershipForm({ mode, accountKey, onClose, onChanged, onSelect }: {
-  mode: 'create' | 'join' | 'link'; accountKey: string; onClose(): void; onChanged(): void; onSelect(selection: ArkmeDirectorySelection): void
+export function TeamMembershipForm({ mode, accountKey, initialScene, onClose, onChanged, onSelect }: {
+  mode: 'create' | 'join' | 'link'; accountKey: string; initialScene?: TeamScene; onClose(): void; onChanged(): void; onSelect(selection: ArkmeDirectorySelection): void
 }) {
   const formId = useId(), inputRef = useRef<HTMLInputElement>(null)
   const [name, setName] = useState(''), [jotmoId, setJotmoId] = useState('')
+  const [scene, setScene] = useState<TeamScene>(initialScene ?? 'company')
   const [joinResult, setJoinResult] = useState<{ id: string; state: TeamJoinState }>()
   const [error, setError] = useState(''), [busy, setBusy] = useState(false)
   const [availability, setAvailability] = useState<{ id: string; available: boolean; hint: string; retry?: boolean }>()
@@ -188,7 +190,7 @@ export function TeamMembershipForm({ mode, accountKey, onClose, onChanged, onSel
     setBusy(true); setError('')
     try {
       if (mode === 'create') {
-        const team = await callArkme<ArkmeTeam>('team.app.create', { expectedAccountKey: accountKey, name: name.trim(), jotmoId: jotmoId.trim(), requestUid: requestUid.current }, signal)
+        const team = await callArkme<ArkmeTeam>('team.app.create', { expectedAccountKey: accountKey, name: name.trim(), jotmoId: jotmoId.trim(), requestUid: requestUid.current, scene }, signal)
         if (signal.aborted) return
         onChanged(); onSelect({ kind: 'team', teamRef: team.teamRef }); onClose()
       } else {
@@ -218,6 +220,25 @@ export function TeamMembershipForm({ mode, accountKey, onClose, onChanged, onSel
   return <DirectoryActionDialog appearance="form" busy={busy} title={tr(mode === 'create' ? '创建团队' : mode === 'link' ? '通过链接发消息' : '加入团队')} closeLabel={tr('关闭')} onClose={onClose}>
     <form onKeyDown={e => { if (e.key === 'Enter' && e.nativeEvent.isComposing) e.preventDefault() }} onSubmit={e => { e.preventDefault(); void submit() }}>
       <p className="arkme-contact-remark-label">{tr(mode === 'create' ? '创建团队后，可以邀请成员共同使用团队功能。' : mode === 'link' ? '向团队发送消息，无需加入团队。' : '填写团队即我号，申请加入已有团队。')}</p>
+      {mode === 'create' && <div style={{ display: 'flex', gap: 8, marginBottom: 10 }} role="radiogroup" aria-label={tr('团队场景模板')}>
+        {([
+          { id: 'family' as const, label: tr('一家人'), color: '#D97706', bg: '#FFFBEB' },
+          { id: 'company' as const, label: tr('工作团队'), color: '#2563EB', bg: '#EFF6FF' },
+        ]).map(opt => {
+          const active = scene === opt.id
+          return <button key={opt.id} type="button" role="radio" aria-checked={active} data-team-create-scene={opt.id}
+            onClick={() => { setScene(opt.id); requestUid.current = crypto.randomUUID() }}
+            style={{
+              flex: 1, height: 34, borderRadius: 9,
+              border: active ? `1.5px solid ${opt.color}` : '1px solid rgba(128,128,128,0.28)',
+              background: active ? opt.bg : 'transparent',
+              color: active ? '#111827' : 'inherit',
+              fontSize: 13, fontWeight: active ? 650 : 500, cursor: 'pointer',
+            }}>
+            {opt.label}
+          </button>
+        })}
+      </div>}
       {mode === 'create' && <p><label className="arkme-contact-remark-label" htmlFor={`${formId}-name`}>{tr('团队名称')}</label>
         <input className="arkme-contact-remark-input" id={`${formId}-name`} value={name} readOnly={busy} aria-invalid={nameTooLong || undefined} onChange={e => { setName(e.target.value); setError(''); requestUid.current = crypto.randomUUID() }} /></p>}
       {mode === 'create' && nameTooLong && <p className="arkme-contact-remark-error" role="alert">{tr('团队名称最多64个字')}</p>}

@@ -1,4 +1,5 @@
 import type { ModelExecutionMetadata as importModelExecutionMetadata } from './model-execution.js'
+import type { RecordManifestImportCapabilities } from './record-manifest-import-contract.js'
 import type { TeamRepresentationSendOptions, TeamRepresentationSnapshot } from './team-group-contract.js'
 import type { ArkmeHostPolicy } from './host-policy.js'
 import type { ArkmeTeamAvatar } from './team-profile-contract.js'
@@ -252,6 +253,8 @@ export interface ArkmeTeam {
   name: string
   jotmoId: string
   currentUserRole: ArkmeTeamRole
+  scene?: string
+  templateManifest?: import('./team-phase1-contract.js').TeamTemplateManifest
   createdAtMillis: number
   updatedAtMillis: number
 }
@@ -1868,6 +1871,8 @@ recordingAnalysisV1?: true
     markdownQuickNotes?: true
     /** Plain-text record creation and source text sends honor textFormat='markdown'. */
     markdownTextSendV1?: true
+    /** Deterministic bulk JSONL manifest import with durable checkpointing and idempotency. */
+    recordManifestImport?: RecordManifestImportCapabilities
     markdownLongArticles?: true
     richContentRead: boolean
     richContentSend: boolean
@@ -5285,6 +5290,12 @@ export type ArkmePluginOperation =
   | 'records.tags.list'
   | 'records.tags.query'
   | 'records.create'
+  | 'records.import-manifest.capabilities'
+  | 'records.import-manifest.prepare'
+  | 'records.import-manifest.run'
+  | 'records.import-manifest.status'
+  | 'records.import-manifest.cancel'
+  | 'records.import-manifest.discard'
   | 'records.outbox'
   | 'records.retry'
   | 'calendar.buckets'
@@ -5821,6 +5832,9 @@ export type ArkmeHostOperation = ArkmePluginOperation
   | 'extensions.catalog.detail'
   | 'extensions.audit.check'
   | 'extensions.my-list'
+  | 'miniapps.team.list'
+  | 'miniapps.recent.list'
+  | 'miniapps.recent.touch'
   | 'miniapps.desktop.open'
   | 'miniapps.desktop.visit-open'
   | 'miniapps.desktop.close'

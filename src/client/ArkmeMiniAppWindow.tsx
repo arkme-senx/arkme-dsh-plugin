@@ -251,6 +251,9 @@ export function ArkmeMiniAppWindow() {
       session={target.session}
       accountKey={target.accountKey}
       {...(target.shareUrl === undefined ? {} : { shareUrl: target.shareUrl })}
+      {...(target.teamLabel === undefined ? {} : { teamLabel: target.teamLabel })}
+      {...(target.teamScene === undefined ? {} : { teamScene: target.teamScene })}
+      {...(target.teamAccentColor === undefined ? {} : { teamAccentColor: target.teamAccentColor })}
       onClose={handleClose}
       onTitleChange={handleTitleChange}
       onSizeModeChange={handleSizeModeChange}

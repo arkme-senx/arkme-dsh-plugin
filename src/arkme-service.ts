@@ -20,6 +20,16 @@ import{readSelectedTextNoteQuote}from'./selected-text-note.js'
 import { ConversationArrangementService } from "./services/conversation-arrangement-service.js"
 import { prepareComposerDocument, type ComposerDocumentInput } from './services/composer-document.js'
 import { RecordExportService, RECORD_EXPORT_PREFIX } from './services/record-export-service.js'
+import { RecordManifestImportOwner } from './services/record-manifest-import.js'
+import type {
+  RecordManifestImportCancelResult,
+  RecordManifestImportCapabilities,
+  RecordManifestImportPreparedPlan,
+  RecordManifestImportRunResult,
+  RecordManifestImportStatus,
+  RecordManifestPrepareStreamInput,
+  RecordManifestPrepareTextInput,
+} from './record-manifest-import-contract.js'
 import { RecordDirectoryExportService } from './services/record-directory-export-service.js'
 import type {TeamRepresentationSelection} from './team-group-contract.js'
 import { TeamWorldService } from './services/team-world-service.js'
@@ -267,7 +277,7 @@ import {
 } from './services/message-action-infrastructure.js'
 import { OutgoingCallService } from './services/outgoing-call-service.js'
 import { ProfileService, type ArkmePublicAvatarPresentation } from './services/profile-service.js'
-import { RecordService } from './services/record-service.js'
+import { readPersonalRecordWriteReceipt, RecordService } from './services/record-service.js'
 import { RelatedQuickNoteService } from './services/related-quick-note-service.js'
 import { parseSelfFeedBoundary, selfFeedLocalCursor } from './self-feed-cursor.js'
 import { SharedReadGroup } from './shared-read-group.js'
@@ -712,6 +722,7 @@ export class ArkmeService {
   private readonly worldSuggestionsOwner: WorldSuggestionsService
   private readonly directoryExport: RecordDirectoryExportService
   private readonly recordExport: RecordExportService
+  private readonly recordManifestImport: RecordManifestImportOwner | undefined
   private readonly arkoTimeline: ArkoTimelineService
   private readonly arko: ArkoService
   private readonly memory: MemoryService
@@ -1403,6 +1414,32 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
         await this.localFileOpener(path, signal)
       },
     })
+    this.recordManifestImport = config.recordManifestImportEnabled === true
+      ? new RecordManifestImportOwner({
+          environment: config.environment,
+          stateDirectory: join(config.fileStateDirectory ?? join(homedir(), '.arkme'), 'record-manifest-imports'),
+          maxTextLength: config.maxTextLength,
+          markdownQuickNotesEnabled: () => this.config.markdownQuickNotesEnabled === true,
+          richMediaSendEnabled: () => this.config.richMediaSendEnabled !== false,
+          maxUploadBytes: () => this.config.maxUploadBytes ?? 500 * 1024 * 1024,
+          requireSession: () => this.runtime.requireSession(),
+          openSourceRef: (ref, userId) => this.source.openSourceRef(ref, userId),
+          verifyWritableTopics: (topicUids, session, signal) => this.source.verifyWritableTopicUids(topicUids, session, signal),
+          currentSenderSnapshot: session => this.profile.recordSenderSnapshot(session),
+          uploadLocalFile: (filePath, metadata, options) => this.media.uploadLocalFile(filePath, metadata, options),
+          releaseUploadSession: (uploadSessionUid, session, signal) => this.media.releaseUploadSession(uploadSessionUid, session, signal),
+          checkStorageUsage: (scope, signal) => new AccountUsageService(this.runtime).recordUploadQuota(scope, signal),
+          createPersonalRecord: (path, body, session, signal, options) =>
+            this.record.createPersonalRecord(path, body, session, signal, options),
+          readWriteReceipt: (session, recordUid, signal) =>
+            readPersonalRecordWriteReceipt(this.runtime, session, recordUid, signal),
+          syncCreatedRecordTags: (recordUid, textContent, expectedUserId, signal, textFormat) =>
+            this.record.syncCreatedRecordTags(recordUid, textContent, expectedUserId, signal, textFormat),
+          invalidateRecordProjection: async () => {
+            await this.realtime.invalidateRecordProjection({ contentOnly: true })
+          },
+        })
+      : undefined
     if (this.chat.readRecovery) {
       this.stopChatReadScope = this.runtime.subscribeAccountScope(() => {
         this.chat.readRecovery!.reset([])
@@ -1441,6 +1478,58 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
     signal?: AbortSignal,
   ) { return await this.filesOwner().commitToolStagingSnapshot(batch, signal) }
   async fileStageSnapshotDiscard(expectedUserId: number, batchId: string) { await this.filesOwner().discardToolStagingBatch(expectedUserId, batchId) }
+  private recordManifestImportOwner(): RecordManifestImportOwner {
+    if (this.recordManifestImport === undefined) {
+      throw new ArkmePluginError(
+        'record-manifest-import-unsupported',
+        '当前宿主不支持批量清单导入（仅桌面端即我 DSH 本地宿主支持断点持久化）',
+        false,
+        501,
+      )
+    }
+    return this.recordManifestImport
+  }
+  recordManifestImportCapabilities(): RecordManifestImportCapabilities | undefined {
+    return this.recordManifestImport?.capabilities()
+  }
+  async prepareRecordManifestImportFromStream(
+    input: RecordManifestPrepareStreamInput,
+  ): Promise<RecordManifestImportPreparedPlan> {
+    return await this.recordManifestImportOwner().prepareFromStream(input)
+  }
+  async prepareRecordManifestImportText(
+    input: RecordManifestPrepareTextInput,
+    signal?: AbortSignal,
+  ): Promise<RecordManifestImportPreparedPlan> {
+    return await this.recordManifestImportOwner().prepareFromText(input, signal)
+  }
+  async runPreparedRecordManifestImport(input: {
+    planRef: string
+    expectedUserId: number
+    attachmentSource?: import('./record-manifest-import-contract.js').RecordManifestAttachmentSource
+    verifyBeforeRun?: (expectedSha256: string, signal?: AbortSignal) => Promise<void>
+    signal?: AbortSignal
+  }): Promise<RecordManifestImportRunResult> {
+    return await this.recordManifestImportOwner().runPrepared(input)
+  }
+  async recordManifestImportStatus(
+    importBatchId: string,
+    signal?: AbortSignal,
+  ): Promise<RecordManifestImportStatus> {
+    return await this.recordManifestImportOwner().status(importBatchId, signal)
+  }
+  async cancelRecordManifestImport(
+    importBatchId: string,
+    signal?: AbortSignal,
+  ): Promise<RecordManifestImportCancelResult> {
+    return await this.recordManifestImportOwner().cancel(importBatchId, signal)
+  }
+  async discardRecordManifestImportPlan(
+    expectedUserId: number,
+    planRef: string,
+  ): Promise<boolean> {
+    return await this.recordManifestImportOwner().discardPlan(expectedUserId, planRef)
+  }
   async fileList() { return await this.filesOwner().files() }
   async fileReadLocal(ref: string) { return ref.startsWith(`${RECORD_EXPORT_PREFIX}.`) ? await this.recordExport.read(ref) : ref.startsWith(`${GENERATED_ARTIFACT_PREFIX}.`) ? await this.arko.readGeneratedFile(ref) : await this.filesOwner().readLocal(ref) }
   attachLocalFileOpener(openPath: (path: string, signal: AbortSignal) => Promise<void>) { this.localFileOpener = openPath }
@@ -1547,6 +1636,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
       this.pendingHydratedSelfSidebarKey?.delete(`${this.config.environment}:${String(userId)}`)
       this.stateStore.selfFeed?.invalidate(this.config.environment, userId)
       void this.fileTransfers?.clearToolStagingSnapshotsForUser(userId)
+      this.recordManifestImport?.clearUser(userId)
     }
     this.teamDelivery.pause()
     this.fileTransfers?.cancelActive()
@@ -1976,6 +2066,9 @@ recordingAnalysisV1: true,
         ...(this.config.markdownQuickNotesEnabled === true
           ? { markdownQuickNotes: true as const, markdownTextSendV1: true as const }
           : {}),
+        ...(this.recordManifestImport !== undefined
+          ? { recordManifestImport: this.recordManifestImport.capabilities() }
+          : {}),
         ...(this.config.markdownLongArticlesEnabled === true ? { markdownLongArticles: true as const } : {}),
         richContentRead: this.config.richMediaRenderEnabled !== false,
         richContentSend: this.config.richMediaSendEnabled !== false,
@@ -2123,6 +2216,7 @@ recordingAnalysisV1: true,
     this.desktopScreenshot.cancel()
     this.directory.dispose()
     this.record.dispose()
+    this.recordManifestImport?.dispose()
     this.realtime.resetAttentionSummary()
     this.fileTransfers?.dispose()
     this.contact.dispose()
