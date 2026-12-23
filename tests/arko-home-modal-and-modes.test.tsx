@@ -239,8 +239,45 @@ describe('4-Mode Execution Preferences & 3-Tier Thinking Controller + Service Wi
       requireSession: async () => fakeSession,
       authenticatedIntelligentPost: vi.fn(async (path: string, body: unknown) => {
         seenCalls.push({ path, body: (body ?? {}) as Record<string, unknown> })
+        if (path === '/api/v1/agent/profile/query') {
+          return {
+            display_name: '小即',
+            version: 3,
+            tone: 'warm',
+            tone_note: '简洁',
+            call_me: '铁森',
+            about_me: '工程师',
+            thinking_mode: 'auto',
+          }
+        }
         if (path === '/api/v1/agent/profile/update') {
-          return { display_name: '小即', version: 4, thinking_mode: 'fast' }
+          const req = (body ?? {}) as Record<string, unknown>
+          if (req.expected_version === 9) {
+            return {
+              outcome: 'version_conflict',
+              profile: {
+                display_name: '小即V2',
+                version: 10,
+                tone: 'calm',
+                tone_note: '清晰',
+                call_me: 'Tison',
+                about_me: '架构师',
+                thinking_mode: 'auto',
+              },
+            }
+          }
+          return {
+            outcome: 'updated',
+            profile: {
+              display_name: String(req.display_name ?? '小即'),
+              version: Number(req.expected_version ?? 3) + 1,
+              tone: String(req.tone ?? 'warm'),
+              tone_note: String(req.tone_note ?? '简洁'),
+              call_me: String(req.call_me ?? '铁森'),
+              about_me: String(req.about_me ?? '工程师'),
+              thinking_mode: req.thinking_mode,
+            },
+          }
         }
         return {
           session_id: 88,
@@ -260,9 +297,44 @@ describe('4-Mode Execution Preferences & 3-Tier Thinking Controller + Service Wi
 
     const updated = await arkoService.arkoUpdateThinkingMode('fast')
     expect(updated.thinkingMode).toBe('fast')
+    expect(updated.version).toBe(4)
     expect(seenCalls[0]).toEqual({
+      path: '/api/v1/agent/profile/query',
+      body: {},
+    })
+    expect(seenCalls[1]).toEqual({
       path: '/api/v1/agent/profile/update',
-      body: { thinking_mode: 'fast' },
+      body: {
+        expected_version: 3,
+        display_name: '小即',
+        tone: 'warm',
+        tone_note: '简洁',
+        call_me: '铁森',
+        about_me: '工程师',
+        thinking_mode: 'fast',
+      },
+    })
+
+    // Version conflict on first attempt automatically retries once with the conflict response's validated profile!
+    fakeRuntime.authenticatedIntelligentPost.mockImplementationOnce(async (path: string, body: unknown) => {
+      seenCalls.push({ path, body: (body ?? {}) as Record<string, unknown> })
+      return { display_name: '旧名', version: 9, tone: 'warm', tone_note: '', call_me: '旧称呼', about_me: '' }
+    })
+    const retried = await arkoService.arkoUpdateThinkingMode('deep')
+    expect(retried.version).toBe(11)
+    expect(retried.displayName).toBe('小即V2')
+    expect(retried.thinkingMode).toBe('deep')
+    expect(seenCalls.at(-1)).toEqual({
+      path: '/api/v1/agent/profile/update',
+      body: {
+        expected_version: 10,
+        display_name: '小即V2',
+        tone: 'calm',
+        tone_note: '清晰',
+        call_me: 'Tison',
+        about_me: '架构师',
+        thinking_mode: 'deep',
+      },
     })
 
     // Legacy server (executionModesSupported !== true): sends thinking_mode, omits execution_mode and new client_context fields!

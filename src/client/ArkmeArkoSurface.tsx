@@ -3210,14 +3210,18 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
             {showHomeTaskStrip && <div
               data-arkme-home-arko-task-strip="true"
               data-arkme-home-round-phase={homeRoundPhase}
-              style={styles.homeTaskStripWrap}
+              style={{ ...styles.homeTaskStripWrap, cursor: 'pointer' }}
+              onClick={reopenHomeModalFromStrip}
             >
               <button
                 type="button"
                 data-arkme-feedback="neutral"
                 data-arkme-home-task-strip-reopen="true"
                 style={styles.homeTaskStripMain}
-                onClick={reopenHomeModalFromStrip}
+                onClick={event => {
+                  event.stopPropagation()
+                  reopenHomeModalFromStrip()
+                }}
               >
                 <span style={{ ...styles.homeTaskStripDot, background: homeTaskStripMeta.color }} aria-hidden />
                 <span style={styles.homeTaskStripTitle}>{homeTaskStripMeta.title}</span>
