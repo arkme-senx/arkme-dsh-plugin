@@ -1,7 +1,7 @@
 // PARITY_SPEC: docs/feature-parity/team-group-owner.md (跨端对齐必读：桌面端团队工作区三层持久 SWR 缓存与安全清理围栏)
 import { stripPrivacyLockedChatPreview } from '../chat-policy-projection.js'
 import type { TeamGroupInvite, TeamWorkspaceEntry, TeamWorkspacePage, TeamWorkspaceFolder } from '../team-group-contract.js'
-import { clearTeamGroupReadState, getTeamGroupReadRevision, projectTeamWorkspaceEntry, reconcileTeamWorkspaceEntriesAuthoritative, teamGroupCanonicalKey } from './team-group-read-sync.js'
+import { clearTeamGroupReadState, getTeamGroupReadRevision, projectTeamWorkspaceEntry, reconcileTeamWorkspaceEntriesAuthoritative, redactWorkspaceEntriesOnTransientFailure, teamGroupCanonicalKey } from './team-group-read-sync.js'
 
 export const TEAM_WORKSPACE_FRESH_MS = 30_000
 export const TEAM_WORKSPACE_PERSIST_TTL_MS = 24 * 60 * 60 * 1000
@@ -37,9 +37,21 @@ export function isValidTeamWorkspacePage(next: unknown): next is TeamWorkspacePa
   return true
 }
 
+interface GroupAuthorityRecord {
+  seq: number
+  state: 'active' | 'revoked' | 'redacted'
+  entry?: TeamWorkspaceEntry | undefined
+}
+
+interface TeamAuthorityState {
+  teamRevokedSeq: number
+  groups: Map<string, GroupAuthorityRecord>
+}
+
 interface AccountBucket {
   generation: number
   entries: Map<string, TeamWorkspaceCacheEntry>
+  authorityByTeam: Map<string, TeamAuthorityState>
 }
 
 interface PersistedTeamSnapshot {
@@ -61,6 +73,7 @@ const prewarmInFlight = new Set<string>()
 const listeners = new Map<string, Set<() => void>>()
 let globalGeneration = 1
 let globalCacheRevision = 1
+let globalAuthoritySeq = 1
 
 function storageOrUndefined(storage?: Storage): Storage | undefined {
   if (storage !== undefined) return storage
@@ -87,7 +100,7 @@ function notify(accountKey: string, teamKey: string): void {
 function getOrCreateAccount(accountKey: string): AccountBucket {
   let bucket = accounts.get(accountKey)
   if (!bucket) {
-    bucket = { generation: globalGeneration, entries: new Map() }
+    bucket = { generation: globalGeneration, entries: new Map(), authorityByTeam: new Map() }
     accounts.set(accountKey, bucket)
     if (accounts.size > MAX_ACCOUNTS) {
       const oldest = accounts.keys().next().value
@@ -99,6 +112,309 @@ function getOrCreateAccount(accountKey: string): AccountBucket {
     accounts.set(accountKey, bucket)
   }
   return bucket
+}
+
+function getOrCreateTeamAuthority(accountKey: string, jotmoId: string | undefined, teamRef: string): TeamAuthorityState {
+  const bucket = getOrCreateAccount(accountKey)
+  const { key } = stableTeamWorkspaceKey(jotmoId, teamRef)
+  let auth = bucket.authorityByTeam.get(key)
+  if (!auth) {
+    auth = { teamRevokedSeq: 0, groups: new Map() }
+    bucket.authorityByTeam.set(key, auth)
+    if (bucket.authorityByTeam.size > MAX_TEAMS_PER_ACCOUNT * 2) {
+      const oldest = bucket.authorityByTeam.keys().next().value
+      if (oldest !== undefined && oldest !== key) bucket.authorityByTeam.delete(oldest)
+    }
+  }
+  return auth
+}
+
+export interface TeamWorkspaceAuthorityToken {
+  reqSeq: number
+  startGen: number
+  startReadRevision: number
+}
+
+/**
+ * Single authority-read token issuer shared by foreground `load()`, background `prewarm`,
+ * batch pin `resolve-entries`, and single-group `resolve-entries`.
+ */
+export function beginTeamWorkspaceAuthorityRead(accountKey: string): TeamWorkspaceAuthorityToken {
+  return {
+    reqSeq: ++globalAuthoritySeq,
+    startGen: teamWorkspaceCacheGeneration(accountKey),
+    startReadRevision: getTeamGroupReadRevision(accountKey),
+  }
+}
+
+function filterAndRecordGroupEntries(
+  auth: TeamAuthorityState,
+  reqSeq: number,
+  entries: readonly TeamWorkspaceEntry[],
+): { entries: TeamWorkspaceEntry[]; acceptedForReadReconcile: TeamWorkspaceEntry[] } {
+  const filtered: TeamWorkspaceEntry[] = []
+  const acceptedForReadReconcile: TeamWorkspaceEntry[] = []
+  for (const row of entries) {
+    if (row.kind !== 'group') {
+      filtered.push(row)
+      continue
+    }
+    const canon = teamGroupCanonicalKey(row.source)
+    const prev = auth.groups.get(canon)
+    if (prev && prev.seq > reqSeq) {
+      if (prev.state === 'revoked') continue
+      if (prev.entry) filtered.push(prev.entry)
+      continue
+    }
+    auth.groups.set(canon, { seq: reqSeq, state: 'active', entry: row })
+    filtered.push(row)
+    acceptedForReadReconcile.push(row)
+  }
+  return { entries: filtered, acceptedForReadReconcile }
+}
+
+/**
+ * Unified authority commit gate for page loads (`load()` and `prewarmTeamWorkspacePages()`).
+ * Filters out any group revoked/redacted/updated by a newer authority request BEFORE updating
+ * the read store or L1/L2 cache, guaranteeing late page/prewarm responses can never resurrect revoked groups.
+ */
+export function commitTeamWorkspacePageAuthority(input: {
+  accountKey: string
+  jotmoId: string | undefined
+  teamRef: string
+  token: TeamWorkspaceAuthorityToken
+  page: TeamWorkspacePage
+  existingRows?: readonly TeamWorkspaceEntry[] | undefined
+  mergeWithExisting?: boolean | undefined
+  preserveExistingGroupsOnGap?: boolean | undefined
+  source: 'foreground' | 'prewarm'
+  supersededByNewerInvalidation?: boolean | undefined
+  storage?: Storage | undefined
+}): {
+  accepted: boolean
+  teamRevoked: boolean
+  rows: TeamWorkspaceEntry[]
+  page: TeamWorkspacePage
+  cacheWritten: boolean
+  cacheRevision?: number | undefined
+} {
+  const { accountKey, jotmoId, teamRef, token, page, source } = input
+  if (!accountKey) return { accepted: false, teamRevoked: false, rows: [], page, cacheWritten: false }
+  const auth = getOrCreateTeamAuthority(accountKey, jotmoId, teamRef)
+  if (token.reqSeq < auth.teamRevokedSeq) {
+    return { accepted: false, teamRevoked: true, rows: [], page, cacheWritten: false }
+  }
+  if (page.resetRequired) {
+    auth.teamRevokedSeq = Math.max(auth.teamRevokedSeq, token.reqSeq)
+    auth.groups.clear()
+    evictTeamWorkspaceCacheEntry(accountKey, jotmoId, teamRef, input.storage)
+    return { accepted: true, teamRevoked: true, rows: [], page: { ...page, items: [] }, cacheWritten: false }
+  }
+
+  const incoming = filterAndRecordGroupEntries(auth, token.reqSeq, page.items)
+  const baseExisting = input.mergeWithExisting
+    ? (input.existingRows ?? [])
+    : input.preserveExistingGroupsOnGap
+      ? (input.existingRows ?? []).filter(row => row.kind === 'group')
+      : []
+  const liveExisting: TeamWorkspaceEntry[] = []
+  for (const row of baseExisting) {
+    if (row.kind !== 'group') {
+      liveExisting.push(row)
+      continue
+    }
+    const prev = auth.groups.get(teamGroupCanonicalKey(row.source))
+    if (prev?.state === 'revoked') continue
+    if (prev && prev.seq > token.reqSeq && prev.entry) {
+      liveExisting.push(prev.entry)
+      continue
+    }
+    liveExisting.push(row)
+  }
+
+  const mergedRows = [...new Map([...liveExisting, ...incoming.entries].map(row => [row.key, row])).values()]
+  const normalizedPage: TeamWorkspacePage = { ...page, items: mergedRows }
+
+  // Reconcile ONLY authority-passing incoming entries into the read SSOT (never stale/revoked rows).
+  if (page.complete && incoming.acceptedForReadReconcile.length > 0) {
+    reconcileTeamWorkspaceEntriesAuthoritative(accountKey, jotmoId, incoming.acceptedForReadReconcile, token.startReadRevision)
+  }
+
+  let cacheWritten = false
+  let cacheRevision: number | undefined
+  if (page.complete && !input.supersededByNewerInvalidation) {
+    const now = Date.now()
+    cacheWritten = writeTeamWorkspaceCache(
+      accountKey,
+      jotmoId,
+      teamRef,
+      { rows: mergedRows, page: normalizedPage, fetchedAt: now, source },
+      token.startGen,
+      input.storage,
+    )
+    if (cacheWritten) {
+      cacheRevision = readTeamWorkspaceCache(accountKey, jotmoId, teamRef, input.storage)?.revision
+    }
+  }
+  return {
+    accepted: !input.supersededByNewerInvalidation,
+    teamRevoked: false,
+    rows: mergedRows,
+    page: normalizedPage,
+    cacheWritten,
+    cacheRevision,
+  }
+}
+
+/**
+ * Unified authority commit gate for batch sparse-pin `resolve-entries`.
+ * Enforces shared team/group authority ordering and propagates team-wide revocations cleanly to L1/L2 cache.
+ */
+export function commitTeamWorkspacePinsAuthority(input: {
+  accountKey: string
+  jotmoId: string | undefined
+  teamRef: string
+  token: TeamWorkspaceAuthorityToken
+  currentPinRows: readonly TeamWorkspaceEntry[]
+  outcome:
+    | { kind: 'resolved'; entries: readonly TeamWorkspaceEntry[] }
+    | { kind: 'team_revoked' }
+    | { kind: 'transient_incomplete' }
+  storage?: Storage | undefined
+}): { accepted: boolean; teamRevoked: boolean; pinRows: TeamWorkspaceEntry[] } {
+  const { accountKey, jotmoId, teamRef, token, currentPinRows, outcome } = input
+  if (!accountKey) return { accepted: false, teamRevoked: false, pinRows: [...currentPinRows] }
+  const auth = getOrCreateTeamAuthority(accountKey, jotmoId, teamRef)
+  if (token.reqSeq < auth.teamRevokedSeq) {
+    return { accepted: false, teamRevoked: true, pinRows: [] }
+  }
+  if (outcome.kind === 'team_revoked') {
+    auth.teamRevokedSeq = Math.max(auth.teamRevokedSeq, token.reqSeq)
+    auth.groups.clear()
+    evictTeamWorkspaceCacheEntry(accountKey, jotmoId, teamRef, input.storage)
+    return { accepted: true, teamRevoked: true, pinRows: [] }
+  }
+  if (outcome.kind === 'transient_incomplete') {
+    const redacted = currentPinRows.map(row => {
+      if (row.kind === 'group') {
+        const canon = teamGroupCanonicalKey(row.source)
+        const prev = auth.groups.get(canon)
+        if (prev && prev.seq > token.reqSeq) {
+          return prev.state === 'revoked' ? undefined : (prev.entry ?? row)
+        }
+        const stripped = redactWorkspaceEntriesOnTransientFailure([row])[0]!
+        auth.groups.set(canon, { seq: token.reqSeq, state: 'redacted', entry: stripped })
+        return stripped
+      }
+      return redactWorkspaceEntriesOnTransientFailure([row])[0]!
+    }).filter((row): row is TeamWorkspaceEntry => row !== undefined)
+    updateTeamWorkspaceCachePins(accountKey, jotmoId, teamRef, redacted)
+    return { accepted: true, teamRevoked: false, pinRows: redacted }
+  }
+  const { entries: filteredPins, acceptedForReadReconcile } = filterAndRecordGroupEntries(auth, token.reqSeq, outcome.entries)
+  if (acceptedForReadReconcile.length > 0) {
+    reconcileTeamWorkspaceEntriesAuthoritative(accountKey, jotmoId, acceptedForReadReconcile, token.startReadRevision)
+  }
+  updateTeamWorkspaceCachePins(accountKey, jotmoId, teamRef, filteredPins)
+  return { accepted: true, teamRevoked: false, pinRows: filteredPins }
+}
+
+/**
+ * Unified authority commit gate for single-group `resolve-entries` revalidation.
+ * Serializes against concurrent page loads, batch pin verification, and background prewarm,
+ * and updates read SSOT + L1/L2 cache atomically only after passing the authority sequence fence.
+ */
+export function commitTeamWorkspaceSingleGroupAuthority(input: {
+  accountKey: string
+  jotmoId: string | undefined
+  teamRef: string
+  canonicalGroupKey: string
+  token: TeamWorkspaceAuthorityToken
+  currentRows: readonly TeamWorkspaceEntry[]
+  currentPinRows: readonly TeamWorkspaceEntry[]
+  outcome:
+    | { kind: 'resolved'; entry?: TeamWorkspaceEntry | undefined }
+    | { kind: 'revoked'; teamWide?: boolean | undefined }
+    | { kind: 'transient_incomplete' }
+  storage?: Storage | undefined
+}): {
+  accepted: boolean
+  teamRevoked: boolean
+  rows: TeamWorkspaceEntry[]
+  pinRows: TeamWorkspaceEntry[]
+  rowsChanged: boolean
+  pinsChanged: boolean
+  cacheRevision?: number | undefined
+} {
+  const { accountKey, jotmoId, teamRef, canonicalGroupKey, token, currentRows, currentPinRows, outcome } = input
+  const groupKey = canonicalGroupKey.trim()
+  if (!accountKey || !groupKey) {
+    return { accepted: false, teamRevoked: false, rows: [...currentRows], pinRows: [...currentPinRows], rowsChanged: false, pinsChanged: false }
+  }
+  const auth = getOrCreateTeamAuthority(accountKey, jotmoId, teamRef)
+  const prev = auth.groups.get(groupKey)
+  if (token.reqSeq < auth.teamRevokedSeq || (prev && token.reqSeq < prev.seq)) {
+    return { accepted: false, teamRevoked: token.reqSeq < auth.teamRevokedSeq, rows: [...currentRows], pinRows: [...currentPinRows], rowsChanged: false, pinsChanged: false }
+  }
+  if (outcome.kind === 'revoked' && outcome.teamWide) {
+    auth.teamRevokedSeq = Math.max(auth.teamRevokedSeq, token.reqSeq)
+    auth.groups.clear()
+    evictTeamWorkspaceCacheEntry(accountKey, jotmoId, teamRef, input.storage)
+    return { accepted: true, teamRevoked: true, rows: [], pinRows: [], rowsChanged: currentRows.length > 0, pinsChanged: currentPinRows.length > 0 }
+  }
+
+  let effectiveAction: 'replace' | 'remove' | 'redact'
+  let replacementEntry: TeamWorkspaceEntry | undefined
+  if (outcome.kind === 'revoked' || (outcome.kind === 'resolved' && outcome.entry === undefined)) {
+    effectiveAction = 'remove'
+    auth.groups.set(groupKey, { seq: token.reqSeq, state: 'revoked' })
+  } else if (outcome.kind === 'resolved' && outcome.entry !== undefined) {
+    effectiveAction = 'replace'
+    replacementEntry = outcome.entry
+    auth.groups.set(groupKey, { seq: token.reqSeq, state: 'active', entry: outcome.entry })
+    reconcileTeamWorkspaceEntriesAuthoritative(accountKey, jotmoId, [outcome.entry], token.startReadRevision)
+  } else {
+    effectiveAction = 'redact'
+    const existing = currentRows.find(r => r.kind === 'group' && teamGroupCanonicalKey(r.source) === groupKey)
+      ?? currentPinRows.find(r => r.kind === 'group' && teamGroupCanonicalKey(r.source) === groupKey)
+    replacementEntry = existing ? redactWorkspaceEntriesOnTransientFailure([existing])[0] : undefined
+    auth.groups.set(groupKey, { seq: token.reqSeq, state: 'redacted', ...(replacementEntry ? { entry: replacementEntry } : {}) })
+  }
+
+  const transform = (list: readonly TeamWorkspaceEntry[]): { items: TeamWorkspaceEntry[]; changed: boolean } => {
+    let changed = false
+    const out: TeamWorkspaceEntry[] = []
+    for (const row of list) {
+      if (row.kind === 'group' && teamGroupCanonicalKey(row.source) === groupKey) {
+        changed = true
+        if (effectiveAction === 'replace' && replacementEntry) out.push(replacementEntry)
+        else if (effectiveAction === 'redact') out.push(redactWorkspaceEntriesOnTransientFailure([row])[0]!)
+      } else {
+        out.push(row)
+      }
+    }
+    return { items: changed ? out : [...list], changed }
+  }
+
+  const nextRows = transform(currentRows)
+  const nextPins = transform(currentPinRows)
+  const cacheRevision = updateSingleTeamWorkspaceCacheGroup(
+    accountKey,
+    jotmoId,
+    teamRef,
+    groupKey,
+    effectiveAction === 'remove' ? undefined : replacementEntry,
+    { silent: true, storage: input.storage },
+  )
+  return {
+    accepted: true,
+    teamRevoked: false,
+    rows: nextRows.items,
+    pinRows: nextPins.items,
+    rowsChanged: nextRows.changed,
+    pinsChanged: nextPins.changed,
+    cacheRevision,
+  }
 }
 
 export function teamWorkspaceCacheGeneration(accountKey: string): number {
@@ -529,6 +845,14 @@ export function evictTeamWorkspaceCacheEntry(
   const bucket = getOrCreateAccount(accountKey)
   bucket.generation = globalGeneration
   bucket.entries.delete(key)
+  const auth = bucket.authorityByTeam.get(key)
+  const revokeSeq = ++globalAuthoritySeq
+  if (auth) {
+    auth.teamRevokedSeq = Math.max(auth.teamRevokedSeq, revokeSeq)
+    auth.groups.clear()
+  } else {
+    bucket.authorityByTeam.set(key, { teamRevokedSeq: revokeSeq, groups: new Map() })
+  }
   prewarmInFlight.delete(listenerScopeKey(accountKey, key))
   if (stable) {
     const target = storageOrUndefined(storage)
@@ -733,17 +1057,21 @@ export async function prewarmTeamWorkspacePages(
     if (prewarmInFlight.has(flightKey) || (listeners.get(flightKey)?.size ?? 0) > 0) continue
     const existing = readTeamWorkspaceCache(accountKey, jotmoId, teamRef)
     if (isTeamWorkspaceCacheFresh(existing, teamRef)) continue
-    const startGen = teamWorkspaceCacheGeneration(accountKey)
-    const startReadRevision = getTeamGroupReadRevision(accountKey)
+    const token = beginTeamWorkspaceAuthorityRead(accountKey)
     prewarmInFlight.add(flightKey)
     try {
       const next = await fetchPage(teamRef, signal)
       if (signal.aborted) return
       if (!isValidTeamWorkspacePage(next)) continue
       if (next.complete && !next.resetRequired) {
-        const deduped = [...new Map(next.items.map(row => [row.key, row])).values()]
-        reconcileTeamWorkspaceEntriesAuthoritative(accountKey, jotmoId, deduped, startReadRevision)
-        writeTeamWorkspaceCache(accountKey, jotmoId, teamRef, { rows: deduped, page: next, source: 'prewarm' }, startGen)
+        commitTeamWorkspacePageAuthority({
+          accountKey,
+          jotmoId,
+          teamRef,
+          token,
+          page: next,
+          source: 'prewarm',
+        })
       }
     } catch {
       // Prewarm is strictly best-effort; foreground entry still handles errors & retries.

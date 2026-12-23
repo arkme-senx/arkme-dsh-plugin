@@ -429,13 +429,16 @@ export function recordTeamGroupReadConfirmed(
           changed = true
         }
       } else {
-        byScope.set(otherScope, {
-          ...other,
-          readSequence: nextReadSeq,
-          updatedRevision: nextRevision,
-          needsRevalidate: other.unreadCount > 0,
-        })
-        changed = true
+        // Keep `other.readSequence` paired with `other.unreadCount` (never synthesize a mismatched cursor+count pair);
+        // the advanced shared cursor lives in `confirmed.readSequence`, and `needsRevalidate` flags this scope for refresh.
+        if (other.unreadCount > 0 && !other.needsRevalidate) {
+          byScope.set(otherScope, {
+            ...other,
+            updatedRevision: nextRevision,
+            needsRevalidate: true,
+          })
+          changed = true
+        }
         if (other.unreadCount > 0) needsOtherScopeRevalidate = true
       }
     }
@@ -741,12 +744,13 @@ function projectGroupUnreadForScope(input: {
 
   // When projecting for non-optimistic persistence/snapshot (includeOptimistic=false), never synthesize a
   // mismatched (advanced shared readSequence + stale unverified unreadCount) pair while this scope still
-  // awaits revalidation (R3-001); keep baseReadSeq until either full-frontier zero or scope-exact confirmation lands.
+  // awaits revalidation (R3-001 / R4-002); keep the verified paired cursor until full-frontier zero or scope-exact confirmation lands.
   const scopeAwaitingRevalidate = scopeKey !== undefined && scopeKey !== 'personal'
-    && (scopeConfirmed === undefined || scopeConfirmed.needsRevalidate)
+    && (scopeConfirmed === undefined || scopeConfirmed.needsRevalidate || (confirmed !== undefined && confirmed.readSequence > scopeConfirmed.readSequence))
     && unreadCount > 0
-  const effectiveReadSequence = !includeOptimistic && scopeAwaitingRevalidate && !usedScopeConfirmed
-    ? baseReadSeq
+  const pairedVerifiedReadSeq = usedScopeConfirmed && scopeConfirmed !== undefined ? scopeConfirmed.readSequence : baseReadSeq
+  const effectiveReadSequence = !includeOptimistic && scopeAwaitingRevalidate
+    ? pairedVerifiedReadSeq
     : readSequence
 
   return { readSequence: effectiveReadSequence, latestSequence, unreadCount, mention, usedScopeConfirmed }

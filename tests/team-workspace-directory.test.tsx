@@ -612,9 +612,10 @@ it('serializes concurrent batch pin vs single-group authority outcomes (R3-002) 
  expect(host.textContent).not.toContain('普通待撤权群')
  expect(readTeamWorkspaceCache('test:90', channel.jotmoId, channel.teamRef)?.rows).toHaveLength(0)
 
- // R3-002: Start batch pin refresh (#2, delayed), then newer single-group revalidation (#3) revokes pinned group,
- // then stale batch #2 finally resolves with old pinnedEntry -> MUST NOT resurrect revoked pinned group!
+ // R3-002: Start batch pin refresh (#2, delayed) AND verify it is actively in-flight before newer single-group revocation (#3) lands,
+ // then let stale batch #2 finally resolve with old pinnedEntry -> MUST NOT resurrect revoked pinned group!
  await act(async () => { window.dispatchEvent(new Event('focus')); await Promise.resolve() })
+ expect(releaseStaleBatch).toBeDefined()
  await act(async () => {
   recordTeamGroupReadConfirmed('test:90', 'arkme-chat-v1.r3-pin', { readSequence: 5, scopeKey: 'personal' })
   invalidateTeamWorkspace('test:90', 'arkme-chat-v1.r3-pin', 'read')
@@ -627,4 +628,61 @@ it('serializes concurrent batch pin vs single-group authority outcomes (R3-002) 
  })
  expect(host.textContent).not.toContain('置顶待撤权群')
  expect(readTeamWorkspaceCache('test:90', channel.jotmoId, channel.teamRef)?.pinRows).toEqual([])
+})
+
+it('fences late ordinary load() against newer single-group revocation and clears ordinary+pinned+cache on team-wide revocation (R4-001)', async () => {
+ const { recordTeamGroupReadConfirmed } = await import('../src/client/team-group-read-sync.js')
+ const { readTeamWorkspaceCache, resetTeamWorkspaceCache } = await import('../src/client/team-workspace-cache.js')
+ resetTeamWorkspaceCache({ clearPersisted: true })
+
+ const liveGroup = { ...group, canonicalChatSourceKey: 'arkme-chat-v1.r4-live', teamWorkspace: { ref: channel.teamRef, jotmoId: channel.jotmoId }, displayName: '保留群', unreadCount: 1, readSequence: 1, latestSequence: 2 }
+ const revokedGroup = { ...group, sourceKey: 'r4-revoked-scope', canonicalChatSourceKey: 'arkme-chat-v1.r4-revoked', teamWorkspace: { ref: channel.teamRef, jotmoId: channel.jotmoId }, displayName: '并发撤权群', latestPreview: '敏感旧正文', unreadCount: 3, readSequence: 5, latestSequence: 8 }
+ const fullPage: TeamWorkspacePage = {
+  items: [
+   { kind: 'group', key: 'r4-live', activityAt: 300, source: liveGroup, entryKey: 'r4-live-pref', entryRef: 'r4-live-ref' },
+   { kind: 'group', key: 'r4-revoked', activityAt: 200, source: revokedGroup, entryKey: 'r4-revoked-pref', entryRef: 'r4-revoked-ref' },
+  ],
+  hasMore: false, complete: true, resetRequired: false, unavailableSources: [],
+ }
+
+ let workspaceCallNum = 0
+ let releaseStaleLoad: ((p: TeamWorkspacePage) => void) | undefined
+ call.mockImplementation(async (op, params) => {
+  if (op === 'team.app.workspace') {
+   workspaceCallNum += 1
+   if (workspaceCallNum === 1) return fullPage
+   // Call #2 (focus refresh) is delayed while a newer single-group revocation commits!
+   return new Promise<TeamWorkspacePage>(resolve => { releaseStaleLoad = resolve })
+  }
+  if (op === 'team.app.workspace.request' && (params as { request?: { operation?: string; entries?: Array<{ ref: string }> } })?.request?.operation === 'resolve-entries') {
+   const refs = ((params as { request?: { entries?: Array<{ ref: string }> } })?.request?.entries ?? []).map(e => e.ref)
+   if (refs.includes('r4-revoked-ref')) {
+    return { items: [], hasMore: false, complete: true, resetRequired: false, unavailableSources: [] }
+   }
+  }
+  return { schemaVersion: 2, items: [], hasMore: false }
+ })
+
+ teamDirectoryPreferences.setWorkspaceAvailable('test:90', true)
+ await act(async () => root.render(<TeamWorkspaceDirectory accountKey="test:90" teamRef={channel.teamRef} channel={channel} onBack={() => {}} />))
+ expect(host.textContent).toContain('并发撤权群')
+
+ // Start background load #2 (stale fullPage in flight).
+ await act(async () => { window.dispatchEvent(new Event('focus')) })
+ expect(releaseStaleLoad).toBeDefined()
+
+ // Newer single-group revalidation commits revocation BEFORE load #2 resolves.
+ await act(async () => {
+  recordTeamGroupReadConfirmed('test:90', 'arkme-chat-v1.r4-revoked', { readSequence: 6, scopeKey: 'personal' })
+  invalidateTeamWorkspace('test:90', 'arkme-chat-v1.r4-revoked', 'read')
+  await Promise.resolve()
+ })
+ expect(host.textContent).not.toContain('并发撤权群')
+
+ // Late load #2 resolves with the old fullPage containing revokedGroup -> unified authority gate MUST filter it out!
+ await act(async () => { releaseStaleLoad?.(fullPage); await Promise.resolve() })
+ expect(host.textContent).toContain('保留群')
+ expect(host.textContent).not.toContain('并发撤权群')
+ expect(host.textContent).not.toContain('敏感旧正文')
+ expect(readTeamWorkspaceCache('test:90', channel.jotmoId, channel.teamRef)?.rows.map(r => r.key)).toEqual(['r4-live'])
 })

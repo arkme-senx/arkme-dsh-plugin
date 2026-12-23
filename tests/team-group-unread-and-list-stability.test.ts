@@ -827,6 +827,42 @@ describe('end-to-end team group read sync across folders, L1/L2 workspace cache,
       hasUnreadMention: false,
     })
 
+    // R4-002: When an exact team scopeConfirmed ALREADY exists (readSeq=5, unread=5), a cross-scope partial read (readSeq=7 < 10)
+    // must NOT cause non-optimistic persistence to synthesize (readSeq=7 + stale unread=5) before revalidation completes!
+    const existingScopeRaw = delegatedGroupSource({
+      canonicalChatSourceKey: 'arkme-chat-v1.r4-existing-scope',
+      teamWorkspace: { ref: ch.teamRef, jotmoId: ch.jotmoId },
+      readSequence: 5,
+      latestSequence: 10,
+      unreadCount: 5,
+    })
+    recordTeamGroupReadConfirmed(account, 'arkme-chat-v1.r4-existing-scope', {
+      readSequence: 5,
+      latestSequence: 10,
+      unreadCount: 5,
+      scopeKey: 'team:team-m',
+    })
+    recordTeamGroupReadConfirmed(account, 'arkme-chat-v1.r4-existing-scope', {
+      readSequence: 7,
+      scopeKey: 'personal',
+    })
+    // Before scope revalidation lands, non-optimistic persistence keeps paired verified (readSeq=5, unread=5).
+    expect(projectDelegatedSourceRead(account, existingScopeRaw, { includeOptimistic: false })).toMatchObject({
+      readSequence: 5,
+      unreadCount: 5,
+    })
+    // Once authoritative scope revalidation lands at readSeq=7, unread=2, persistence updates cleanly to (readSeq=7, unread=2).
+    recordTeamGroupReadConfirmed(account, 'arkme-chat-v1.r4-existing-scope', {
+      readSequence: 7,
+      latestSequence: 10,
+      unreadCount: 2,
+      scopeKey: 'team:team-m',
+    })
+    expect(projectDelegatedSourceRead(account, existingScopeRaw, { includeOptimistic: false })).toMatchObject({
+      readSequence: 7,
+      unreadCount: 2,
+    })
+
     // R3-004: Dirty multi-page foreground L1 cache MUST NOT be truncated by a late shorter first-page prewarm write.
     const { markTeamWorkspaceCacheDirty } = await import('../src/client/team-workspace-cache.js')
     const gA: TeamWorkspaceEntry = { kind: 'group', key: 'gA', activityAt: 200, entryKey: 'ekA', entryRef: 'erA', source: fresherBase }
