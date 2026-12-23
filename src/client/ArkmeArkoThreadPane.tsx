@@ -35,6 +35,8 @@ import {
   useUnifiedArkoWorkrooms,
 } from './arko-workrooms-store.js'
 import { arkmeAuthStore } from './auth-store.js'
+import { ArkoThinkingModePill } from './ArkoComposerModePills.js'
+import { useArkoThinkingMode } from './arko-execution-preferences.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { isRemoteArkoDestination, type ArkoHomeDestination } from './arko-home-visit.js'
 import { getDesktopDshEngineState, startDesktopDshEngine, useDesktopDshEngine } from './desktop-engine-store.js'
@@ -350,6 +352,7 @@ export function ArkmeArkoThreadPane({
     [openStickerPackDetail],
   )
   const [destination, setDestination] = useState<ArkoHomeDestination>('cloud')
+  const thinking = useArkoThinkingMode(accountKey, userId)
   const [messages, setMessages] = useState<ThreadMessageItem[]>([])
   const [loadedSessionId, setLoadedSessionId] = useState<number>()
   const [loading, setLoading] = useState(true)
@@ -571,6 +574,7 @@ export function ArkmeArkoThreadPane({
         clientTurnUid: crypto.randomUUID(),
         waitSeconds: 1,
         expectedUserId: userId,
+        thinkingMode: thinking.mode,
       })
       const runStatus = result.run?.status ?? result.status
       const active = isRunActive(runStatus)
@@ -621,7 +625,7 @@ export function ArkmeArkoThreadPane({
     } finally {
       sendingRef.current = false
     }
-  }, [accountKey, activeRun, destination, draft, scrollToBottom, sessionId, userId])
+  }, [accountKey, activeRun, destination, draft, scrollToBottom, sessionId, thinking.mode, userId])
 
   useEffect(() => {
     const initial = consumeInitialArkoThreadPrompt(sessionId)
@@ -745,6 +749,7 @@ export function ArkmeArkoThreadPane({
         onExpandFull={() => { onExpandFull?.() }}
         onClose={() => { onCloseSplit?.() }}
       /> : <ArkoConversationHeader displayName={displayName} active="cloud" localOnline={effectiveLocalReady}
+        showExecutionTabs={false}
         onSelectCloud={() => undefined} onSelectLocal={switchToLocalDsh} actions={<>
           <ArkoWorkroomStrip
             items={unified.stripItems}
@@ -788,6 +793,7 @@ export function ArkmeArkoThreadPane({
             onSelectHome={() => { arkmeUi.showArkoHome({ resetVisit: true }) }}
             onSelectMain={() => { arkmeUi.showArko() }}
             onCreateCloudThread={() => { void createCloudThread() }}
+            onOpenLocalWorkbench={desktopEngine.runtimeMode !== 'web' ? switchToLocalDsh : undefined}
             onSelectCloudThread={conv => { arkmeUi.showArkoThread(conv.sessionId, conv.title) }}
             onRenameCloudThread={async (id, nextTitle) => {
               const saved = await arkoWorkroomsStore.renameThread(id, nextTitle)
@@ -940,7 +946,12 @@ export function ArkmeArkoThreadPane({
 
       <footer style={styles.composerWrap}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
-
+          <ArkoThinkingModePill
+            mode={thinking.mode}
+            disabled={sending && activeRun === undefined}
+            onChange={next => { void thinking.selectMode(next) }}
+          />
+          {thinking.error && <span role="alert" style={{ fontSize: 11.5, color: '#e5484d' }}>{thinking.error}</span>}
         </div>
         <div style={styles.composerBox}>
           <textarea

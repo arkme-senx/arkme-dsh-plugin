@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/desktop-home-modal-and-execution-modes.md
 import { formatArkmeDateTime } from './display-time-zone.js'
 import { parseArkoTimelineCache } from '../arko-timeline-cache.js'
 import { WindowedTimelineRows } from './WindowedTimelineRows.js'
@@ -44,6 +45,7 @@ import { arkoHistoryDate, readLatestArkoMessages } from './arko-history-browser.
 import type {
   ArkmeArkoAskResult,
   ArkmeArkoCancelResult,
+  ArkmeArkoExecutionMode,
   ArkmeArkoHistoryItem,
   ArkmeArkoModelCatalog,
   ArkmeArkoProfile,
@@ -105,7 +107,9 @@ import {
   useArkmeMessageActions,
   type ArkmeMessageActionViewItem,
 } from './ArkmeMessageActions.js'
-import { ArkoExecutionModeTabs, ArkoTopCenterSessionDropdown } from './ArkmeArkoHeaderControls.js'
+import { X } from '@phosphor-icons/react/dist/icons/X'
+import { ArkoTopCenterSessionDropdown } from './ArkmeArkoHeaderControls.js'
+import { ArkoExecutionModePill, ArkoThinkingModePill } from './ArkoComposerModePills.js'
 import { ArkoConversationHeader } from './ArkoConversationHeader.js'
 import { useArkoNavMode } from './arko-nav-preferences.js'
 import {
@@ -129,12 +133,22 @@ import {
 } from './ArkmeArkoWorkroomUI.js'
 import { ArkmeArkoThreadPane, stageInitialArkoThreadPrompt } from './ArkmeArkoThreadPane.js'
 import {
-  arkoHomeShowsMessage,
-  arkoHomeVisitClock,
   isRemoteArkoDestination,
   type ArkoHomeDestination,
   type ArkoHomeSuggestion,
 } from './arko-home-visit.js'
+import {
+  resolveEffectiveArkoExecutionMode,
+  useArkoExecutionMode,
+  useArkoThinkingMode,
+} from './arko-execution-preferences.js'
+import {
+  evaluateHomeArkoRoundPhase,
+  extendHomeArkoSheetWindow,
+  homeArkoSheetWindowContainsMessage,
+  startRecoveringCurrentTurnWindow,
+  type HomeArkoSheetState,
+} from './arko-home-sheet-window.js'
 import {
   arkoWorkroomsStore,
   useUnifiedArkoWorkrooms,
@@ -317,8 +331,169 @@ const styles: Record<string, CSSProperties> = {
     alignItems: 'stretch',
   },
   homeComposerCard: {
-    borderRadius: 18,
+    borderRadius: 16,
+    padding: '9px 12px 8px',
+    gap: 6,
     boxShadow: '0 8px 28px rgba(23, 25, 28, .06)',
+  },
+  homeComposerPlaceholder: {
+    height: 58,
+    borderRadius: 16,
+    border: `1px solid ${arkmeTheme.borderSoft}`,
+    background: arkmeTheme.input,
+    opacity: 0.45,
+    pointerEvents: 'none',
+  },
+  homeTaskStripWrap: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    padding: '7px 12px',
+    marginBottom: 10,
+    borderRadius: 12,
+    border: `1px solid ${arkmeTheme.border}`,
+    background: arkmeTheme.elevated,
+    boxShadow: '0 6px 18px rgba(23, 25, 28, .06)',
+  },
+  homeTaskStripMain: {
+    flex: 1,
+    minWidth: 0,
+    display: 'flex',
+    alignItems: 'center',
+    gap: 8,
+    padding: 0,
+    border: 0,
+    background: 'transparent',
+    color: colors.text,
+    font: 'inherit',
+    fontSize: 12.5,
+    textAlign: 'left',
+    cursor: 'pointer',
+  },
+  homeTaskStripDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 999,
+    flex: 'none',
+  },
+  homeTaskStripTitle: {
+    fontWeight: 600,
+    whiteSpace: 'nowrap',
+    flex: 'none',
+  },
+  homeTaskStripSnippet: {
+    flex: 1,
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    color: colors.secondary,
+    fontSize: 12,
+  },
+  homeTaskStripDismiss: {
+    width: 22,
+    height: 22,
+    borderRadius: 6,
+    border: 0,
+    background: 'transparent',
+    color: colors.secondary,
+    display: 'grid',
+    placeItems: 'center',
+    cursor: 'pointer',
+    flex: 'none',
+  },
+  homeModalBackdrop: {
+    position: 'fixed',
+    inset: 0,
+    zIndex: 980,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: '24px 20px',
+    boxSizing: 'border-box',
+    background: 'var(--dsw-alias-bg-mask-1, rgba(23, 25, 28, .36))',
+    backdropFilter: 'blur(3px)',
+  },
+  homeModalDialog: {
+    width: 'min(820px, calc(100vw - 40px))',
+    height: 'min(78vh, 720px)',
+    minHeight: 'min(420px, calc(100vh - 48px))',
+    maxHeight: 'calc(100vh - 48px)',
+    display: 'flex',
+    flexDirection: 'column',
+    borderRadius: 18,
+    border: `1px solid ${arkmeTheme.border}`,
+    background: arkmeTheme.base,
+    color: colors.text,
+    boxShadow: '0 24px 64px rgba(15, 23, 42, .22)',
+    overflow: 'hidden',
+    position: 'relative',
+    boxSizing: 'border-box',
+  },
+  homeModalHeader: {
+    flex: 'none',
+    minHeight: 52,
+    padding: '10px 16px',
+    borderBottom: `1px solid ${arkmeTheme.borderSoft}`,
+    background: arkmeTheme.base,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+    boxSizing: 'border-box',
+  },
+  homeModalHeaderLeft: {
+    minWidth: 0,
+    display: 'flex',
+    alignItems: 'center',
+    gap: 10,
+  },
+  homeModalHeaderRight: {
+    flex: 'none',
+    display: 'flex',
+    alignItems: 'center',
+    gap: 8,
+  },
+  homeModalModeBadge: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    height: 20,
+    padding: '0 7px',
+    borderRadius: 999,
+    fontSize: 11,
+    fontWeight: 600,
+    background: 'color-mix(in srgb, #5686fe 12%, transparent)',
+    color: '#3b6ce6',
+    whiteSpace: 'nowrap',
+  },
+  homeModalActionBtn: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 5,
+    height: 28,
+    padding: '0 10px',
+    borderRadius: 8,
+    border: `1px solid ${arkmeTheme.borderSoft}`,
+    background: arkmeTheme.elevated,
+    color: colors.text,
+    font: 'inherit',
+    fontSize: 12,
+    fontWeight: 500,
+    cursor: 'pointer',
+    whiteSpace: 'nowrap',
+  },
+  homeModalCloseBtn: {
+    width: 28,
+    height: 28,
+    borderRadius: 8,
+    border: `1px solid ${arkmeTheme.borderSoft}`,
+    background: 'transparent',
+    color: colors.secondary,
+    display: 'grid',
+    placeItems: 'center',
+    cursor: 'pointer',
+    flex: 'none',
   },
   visitEarlierWrap: {
     display: 'flex',
@@ -568,13 +743,16 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   const [destination, setDestination] = useState<ArkoHomeDestination>('cloud')
   const [localHandoffBusy, setLocalHandoffBusy] = useState(false)
   const [localHandoffStatus, setLocalHandoffStatus] = useState('')
-  const [expandedFullInHome, setExpandedFullInHome] = useState(false)
+  const [homeSheetState, setHomeSheetState] = useState<HomeArkoSheetState>({ phase: 'closed' })
+  const [homeLocalSetupPromptOpen, setHomeLocalSetupPromptOpen] = useState(false)
+  const [homeLocalFallbackSession, setHomeLocalFallbackSession] = useState<{
+    runtimeRef?: string
+    sessionRef?: string
+    desktopName: string
+    promptText: string
+  }>()
   const [arkoNavMode, setArkoNavMode] = useArkoNavMode()
   const uiView = useSyncExternalStore(arkmeUi.subscribe, arkmeUi.getViewSnapshot, arkmeUi.getViewSnapshot)
-  const homeExecutionMode = uiView.arkoHomeExecutionMode ?? 'cloud'
-  useEffect(() => {
-    if (uiView.mode === 'arko-home') setDestination(homeExecutionMode)
-  }, [homeExecutionMode, uiView.mode])
   const pendingComposerFocusRef = useRef(false)
   const shortcutFocusOriginRef = useRef<HTMLElement | null>(null)
   const sendInFlightRef = useRef(false)
@@ -614,44 +792,20 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     }
   }, [accountKey, desktopEngine.status])
   const [localReady, setLocalReady] = useState(() => typeof document !== 'undefined' && isLocalHarnessReady(profileUserId, accountKey))
-  const [visitStartMillis, setVisitStartMillis] = useState(() => (accountKey !== undefined ? arkoHomeVisitClock.start(accountKey) : Date.now()))
   const lastVisitRevisionRef = useRef(visitRevision)
   useEffect(() => {
-    if (accountKey === undefined) return
-    if (homeMode && visitRevision !== lastVisitRevisionRef.current) {
-      lastVisitRevisionRef.current = visitRevision
-      setVisitStartMillis(arkoHomeVisitClock.reset(accountKey))
-      setExpandedFullInHome(false)
-      setDestination(arkmeUi.getViewSnapshot().arkoHomeExecutionMode ?? 'cloud')
-      setHistoryWindow(undefined)
-      setLocationTarget(undefined)
-      return
-    }
-    lastVisitRevisionRef.current = visitRevision
-    setVisitStartMillis(arkoHomeVisitClock.start(accountKey))
-  }, [accountKey, homeMode, visitRevision])
+    setHomeSheetState({ phase: 'closed' })
+    setHomeLocalSetupPromptOpen(false)
+    setHomeLocalFallbackSession(undefined)
+  }, [accountKey])
   useEffect(() => {
     if (!homeMode) {
-      setExpandedFullInHome(false)
+      setHomeSheetState({ phase: 'closed' })
+      setHomeLocalSetupPromptOpen(false)
+      setHomeLocalFallbackSession(undefined)
       setDestination('cloud')
     }
   }, [homeMode])
-  useEffect(() => {
-    if (!homeMode || accountKey === undefined || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return
-    const onVisibility = () => {
-      if (document.visibilityState === 'hidden') {
-        arkoHomeVisitClock.markHidden(accountKey)
-      } else {
-        const result = arkoHomeVisitClock.returnedToForeground(accountKey)
-        if (result.changed) {
-          setVisitStartMillis(result.visitStartMillis)
-          setExpandedFullInHome(false)
-        }
-      }
-    }
-    document.addEventListener('visibilitychange', onVisibility)
-    return () => { document.removeEventListener('visibilitychange', onVisibility) }
-  }, [accountKey, homeMode])
   useEffect(() => {
     if (typeof document === 'undefined' || profileUserId === undefined || accountKey === undefined) {
       setLocalReady(false)
@@ -671,6 +825,12 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   useSyncExternalStore(arkoModelCache.subscribe, arkoModelCache.getRevision, arkoModelCache.getRevision)
   const catalog = arkoModelCache.get(accountKey)
   const hasModelCatalog = catalog !== undefined
+  const isWebMode = desktopEngine.runtimeMode === 'web'
+  const [executionMode, setExecutionMode] = useArkoExecutionMode(accountKey, {
+    isWebMode,
+    cloudWorkspaceSupported: catalog?.cloudWorkspaceSupported,
+  })
+  const thinking = useArkoThinkingMode(accountKey, profileUserId)
   const refreshModelCatalog = useCallback((refresh = false) => {
     if (accountKey === undefined) return Promise.resolve()
     return arkoModelCache.load(accountKey, async () => {
@@ -758,6 +918,10 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     const state = lifecycle.get(`${item.sessionId}:${item.messageId}`)
     return !state || state.state === 'active' || (item.lifecycleVersion ?? 0) > state.version
   }), [allMessages, lifecycle])
+  const baselineCandidateMessages = useMemo(() => messages.filter(item => {
+    const state = lifecycle.get(`${item.sessionId}:${item.messageId}`)
+    return !state || state.state === 'active' || (item.lifecycleVersion ?? 0) > state.version
+  }), [messages, lifecycle])
   const [locationTarget, setLocationTarget] = useState<number>()
   useLayoutEffect(() => {
     if (locationTarget === undefined) return
@@ -1516,6 +1680,11 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         ...(turn.modelRouteKey === undefined ? {} : { modelRouteKey: turn.modelRouteKey }),
         ...(turn.replyToRunUid === undefined ? {} : { replyToRunUid: turn.replyToRunUid }),
         ...(turn.replyToAssistantMsgId === undefined ? {} : { replyToAssistantMsgId: turn.replyToAssistantMsgId }),
+        ...(turn.thinkingMode === undefined ? {} : { thinkingMode: turn.thinkingMode }),
+        ...(turn.executionMode === undefined ? {} : { executionMode: turn.executionMode }),
+        ...(turn.selfRuntimeRef === undefined ? {} : { selfRuntimeRef: turn.selfRuntimeRef }),
+        ...(turn.localEngineState === undefined ? {} : { localEngineState: turn.localEngineState }),
+        ...(turn.executionModesSupported === undefined ? {} : { executionModesSupported: turn.executionModesSupported }),
       })
       if (!stillCurrent()) return
       if (turn.images?.length) {
@@ -1650,8 +1819,8 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
 
   const interactionLocked = sending || pendingTurn !== undefined || activeRun !== undefined || localHandoffBusy
   const isRemoteDestination = isRemoteArkoDestination(destination)
-  const isLocalDestination = destination === 'local'
-  const isDesktopDestination = isLocalDestination || isRemoteDestination
+  const isLegacyLocalFallback = executionMode === 'local' && catalog?.executionModesSupported !== true
+  const isDesktopDestination = isRemoteDestination || isLegacyLocalFallback
   const sendDisabled = isDesktopDestination
     ? dictationBusy || localHandoffBusy || imageDraft.preparing !== '' || profileUserId === undefined || accountKey === undefined
     : dictationBusy || loading || interactionLocked || clearing || selectingModel || catalog?.selectionSource === 'unavailable'
@@ -1672,8 +1841,13 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     presetText?: string,
     focusOrigin: HTMLElement | null = null,
     destinationOverride?: ArkoHomeDestination,
+    executionModeOverride?: ArkmeArkoExecutionMode,
   ) => {
     const effectiveDestination = destinationOverride ?? destination
+    const effectiveExecutionMode: ArkmeArkoExecutionMode = resolveEffectiveArkoExecutionMode(
+      executionModeOverride ?? (destinationOverride === 'local' ? 'local' : executionMode),
+      { isWebMode, cloudWorkspaceSupported: catalog?.cloudWorkspaceSupported },
+    )
     const currentDraft = arkmeComposerDraftStore.get(composerDraftKey)
     const text = (presetText ?? serializeArkmeComposerDraft(currentDraft).text).trim()
     const attachments = presetText === undefined ? currentDraft.attachments : []
@@ -1736,37 +1910,69 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       return
     }
 
-    if (effectiveDestination === 'local') {
-      if (text === '' || sendInFlightRef.current || localHandoffBusy
-        || profileUserId === undefined || accountKey === undefined || composerDraftKey === undefined) return
+    if (effectiveExecutionMode === 'local') {
       const engine = getDesktopDshEngineState()
-      if (engine.upright && engine.status !== 'ready') {
-        if (engine.status === 'idle') void startDesktopDshEngine()
-        arkmeUi.showHarness()
+      if (!isWebMode && engine.upright && engine.status !== 'ready') {
+        if (engine.status === 'idle') {
+          void startDesktopDshEngine()
+        } else if (
+          engine.status === 'not-installed'
+          || engine.status === 'downloading'
+          || engine.status === 'installing'
+          || engine.status === 'failed'
+        ) {
+          setHomeLocalSetupPromptOpen(true)
+          if (homeMode) {
+            setHomeSheetState(current => ({
+              phase: 'open',
+              window: extendHomeArkoSheetWindow(current.window, baselineCandidateMessages, {}),
+            }))
+          }
+          return
+        }
+      }
+      if (catalog?.executionModesSupported !== true) {
+        if (text === '' || sendInFlightRef.current || localHandoffBusy
+          || profileUserId === undefined || accountKey === undefined || composerDraftKey === undefined) return
+        sendInFlightRef.current = true
+        setLocalHandoffBusy(true)
+        setLocalHandoffStatus(tr('正在向本机电脑派发任务…'))
+        setError('')
+        if (homeMode) {
+          setHomeLocalSetupPromptOpen(false)
+          setHomeSheetState(current => ({
+            phase: 'open',
+            window: extendHomeArkoSheetWindow(current.window, baselineCandidateMessages, {}),
+          }))
+        }
+        try {
+          await handoffPromptToLocalHarness({
+            accountId: profileUserId,
+            accountScope: accountKey,
+            text,
+            onActivateHarness: () => {
+              if (!homeMode) arkmeUi.showHarness()
+            },
+            onProgress: status => { setLocalHandoffStatus(status) },
+          })
+          if (presetText === undefined) arkmeComposerDraftStore.clear(composerDraftKey)
+          if (homeMode) {
+            setHomeLocalFallbackSession({
+              desktopName: unifiedWorkrooms.snapshot.localDesktopName || tr('本机电脑'),
+              promptText: text,
+            })
+          } else {
+            setDestination('cloud')
+          }
+        } catch (caught) {
+          setError(errorMessage(caught))
+        } finally {
+          sendInFlightRef.current = false
+          setLocalHandoffBusy(false)
+          setLocalHandoffStatus('')
+        }
         return
       }
-      sendInFlightRef.current = true
-      setLocalHandoffBusy(true)
-      setLocalHandoffStatus(tr('正在切入本机 DSH 对话…'))
-      setError('')
-      try {
-        await handoffPromptToLocalHarness({
-          accountId: profileUserId,
-          accountScope: accountKey,
-          text,
-          onActivateHarness: () => { arkmeUi.showHarness() },
-          onProgress: status => { setLocalHandoffStatus(status) },
-        })
-        if (presetText === undefined) arkmeComposerDraftStore.clear(composerDraftKey)
-        setDestination('cloud')
-      } catch (caught) {
-        setError(errorMessage(caught))
-      } finally {
-        sendInFlightRef.current = false
-        setLocalHandoffBusy(false)
-        setLocalHandoffStatus('')
-      }
-      return
     }
 
     const images = attachments.flatMap(attachment => attachment.localFile ? [attachment.localFile] : [])
@@ -1786,6 +1992,13 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     try {
       const continuation = latestContinuation(messages, session.sessionId)
       const createdAtMillis = Date.now()
+      const engineNow = getDesktopDshEngineState()
+      const localEngineStateValue = isWebMode
+        ? undefined
+        : engineNow.upright
+          ? (engineNow.status === 'not-installed' ? 'not_installed' as const : engineNow.status)
+          : (localReady ? 'ready' as const : 'idle' as const)
+      const selfRuntimeRefValue = unifiedWorkrooms.snapshot.localRuntimeRef?.trim() || undefined
       const turn: ArkmeArkoPendingTurn = {
         userId: profileUserId,
         sessionId: session.sessionId,
@@ -1799,6 +2012,23 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
           replyToRunUid: continuation.runUid,
           replyToAssistantMsgId: continuation.assistantMsgId,
         }),
+        thinkingMode: thinking.mode,
+        executionMode: effectiveExecutionMode,
+        ...(selfRuntimeRefValue === undefined ? {} : { selfRuntimeRef: selfRuntimeRefValue }),
+        ...(localEngineStateValue === undefined ? {} : { localEngineState: localEngineStateValue }),
+        executionModesSupported: catalog?.executionModesSupported === true,
+      }
+      if (homeMode) {
+        setHomeLocalSetupPromptOpen(false)
+        setHomeLocalFallbackSession(undefined)
+        setHomeSheetState(current => ({
+          phase: 'open',
+          window: extendHomeArkoSheetWindow(current.window, baselineCandidateMessages, {
+            clientTurnUid: turn.clientTurnUid,
+            localUserMessageId: turn.localUserMessageId,
+            localAssistantMessageId: turn.localAssistantMessageId,
+          }),
+        }))
       }
       await writeArkoPendingTurn(turn)
       pendingComposerFocusRef.current = true
@@ -1823,12 +2053,33 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         createdAtMillis: createdAtMillis + 1,
       }])
       scrollToBottom()
-      if (homeMode) arkmeUi.showArko()
       await submitTurn(turn)
     } finally {
       sendInFlightRef.current = false
     }
-  }, [accountKey, cancelWindowRead, composerDraftKey, destination, homeMode, localHandoffBusy, messages, profileUserId, scrollToBottom, sendDisabled, session, submitTurn])
+  }, [
+    accountKey,
+    baselineCandidateMessages,
+    cancelWindowRead,
+    catalog?.cloudWorkspaceSupported,
+    catalog?.executionModesSupported,
+    composerDraftKey,
+    destination,
+    executionMode,
+    homeMode,
+    isWebMode,
+    localHandoffBusy,
+    localReady,
+    messages,
+    profileUserId,
+    scrollToBottom,
+    sendDisabled,
+    session,
+    submitTurn,
+    thinking.mode,
+    unifiedWorkrooms.snapshot.localDesktopName,
+    unifiedWorkrooms.snapshot.localRuntimeRef,
+  ])
 
   const selectModel = useCallback(async (routeKey: string) => {
     if (selectingModel || accountKey === undefined) return false
@@ -1887,15 +2138,15 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   }, [clearing, pendingTurn, scrollToBottom, sending])
 
   const displayName = arkoPresentationName(profile)
-  const effectiveLocalReady = desktopEngine.runtimeMode !== 'web' && (desktopEngine.upright ? desktopEngine.status === 'ready' : localReady)
-  const showInlineDshEngineCard = homeExecutionMode === 'local'
-    && (desktopEngine.runtimeMode === 'web' || (desktopEngine.upright && desktopEngine.status !== 'ready'))
+  const effectiveLocalReady = !isWebMode && (desktopEngine.upright ? desktopEngine.status === 'ready' : localReady)
   const localDesktopName = unifiedWorkrooms.snapshot.localDesktopName
   const onlineRemoteCount = unifiedWorkrooms.snapshot.desktopTargets.filter(target => !target.local && target.online).length
   const composerPlaceholder = isRemoteDestination
     ? tr('告诉「{v0}」要处理什么文件、命令或任务…', { v0: destination.desktopName })
-    : isLocalDestination
-    ? tr('告诉本机「{v0}」要处理什么文件、命令或任务…', { v0: localDesktopName || displayName })
+    : executionMode === 'local'
+    ? tr('告诉本机「{v0}」要处理什么文件、代码或本地任务…', { v0: localDesktopName || displayName })
+    : executionMode === 'cloud_workspace'
+    ? tr('告诉 {v0} 要在云电脑运行什么代码、表格或文档任务…', { v0: displayName })
     : tr("问问 {v0}...", { v0: displayName })
   const selectedModel = catalog === undefined && modelError === '' ? tr('正在加载模型…') : selectedModelName(catalog)
   const continuation = useMemo(() => latestContinuation(messages, session?.sessionId), [messages, session?.sessionId])
@@ -1915,49 +2166,196 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     })
     return () => { cancelAnimationFrame(frame) }
   }, [interactionLocked, loading, profileUserId, session])
-  const hint = localHandoffBusy
-    ? (localHandoffStatus || tr('正在切入本机 DSH 对话…'))
-    : loading && !isLocalDestination
-      ? '正在恢复会话'
-      : clearing ? '正在清除上下文'
-        : selectingModel ? '正在切换模型'
-      : pendingTurn !== undefined && !sending
-        ? '请先确认上一次发送结果'
-        : sending
-          ? pendingTurn?.images?.length ? '正在发送图片并等待回复' : '等待回复'
-          : continuation === undefined ? '' : '继续当前任务'
+  const hint = thinking.error
+    ? thinking.error
+    : localHandoffBusy
+      ? (localHandoffStatus || tr('正在向本机电脑派发任务…'))
+      : loading && !isLegacyLocalFallback
+        ? '正在恢复会话'
+        : clearing ? '正在清除上下文'
+          : selectingModel ? '正在切换模型'
+        : pendingTurn !== undefined && !sending
+          ? '请先确认上一次发送结果'
+          : sending
+            ? pendingTurn?.images?.length ? '正在发送图片并等待回复' : '等待回复'
+            : continuation === undefined ? '' : '继续当前任务'
 
-  const isLocalPendingMessage = useCallback((item: ArkoMessage) => (
-    item.status === 'sending'
-    || (pendingTurn !== undefined && (item.id === pendingTurn.localUserMessageId || item.id === pendingTurn.localAssistantMessageId))
-  ), [pendingTurn])
+  const activeHomeWindow = homeSheetState.window
+  const homeModalMessages = useMemo(() => (
+    activeHomeWindow
+      ? visibleMessages.filter(item => homeArkoSheetWindowContainsMessage(activeHomeWindow, item))
+      : []
+  ), [activeHomeWindow, visibleMessages])
 
-  const visitMessages = useMemo(() => (
-    visibleMessages.filter(item => arkoHomeShowsMessage(item.createdAtMillis, isLocalPendingMessage(item), visitStartMillis))
-  ), [visibleMessages, isLocalPendingMessage, visitStartMillis])
+  const activeScreenshotConfirmation = useMemo(
+    () => Object.keys(screenshotActions).length > 0,
+    [screenshotActions],
+  )
+  const activeDelegatedRunning = useMemo(
+    () => unifiedWorkrooms.stripItems.some(item => item.group === 'running'),
+    [unifiedWorkrooms.stripItems],
+  )
+  const activeDelegatedWaitingUser = useMemo(
+    () => unifiedWorkrooms.stripItems.some(item => item.group === 'waiting_user'),
+    [unifiedWorkrooms.stripItems],
+  )
+
+  const homeRoundPhase = useMemo(() => evaluateHomeArkoRoundPhase({
+    windowMessages: homeModalMessages,
+    sending: sending || localHandoffBusy,
+    activeRun: activeRun !== undefined,
+    hasPendingTurn: pendingTurn !== undefined,
+    awaitingClientConfirmation: activeScreenshotConfirmation,
+    activeDelegatedWorkroomRunning: activeHomeWindow !== undefined && activeDelegatedRunning,
+    activeDelegatedWorkroomWaitingUser: activeHomeWindow !== undefined && activeDelegatedWaitingUser,
+  }), [
+    activeDelegatedRunning,
+    activeDelegatedWaitingUser,
+    activeHomeWindow,
+    activeRun,
+    activeScreenshotConfirmation,
+    homeModalMessages,
+    localHandoffBusy,
+    pendingTurn,
+    sending,
+  ])
+
+  useEffect(() => {
+    if (accountKey === undefined) return
+    if (homeMode && visitRevision !== lastVisitRevisionRef.current) {
+      lastVisitRevisionRef.current = visitRevision
+      setDestination('cloud')
+      setHistoryWindow(undefined)
+      setLocationTarget(undefined)
+      setHomeLocalSetupPromptOpen(false)
+      if (sending || activeRun !== undefined || pendingTurn !== undefined || localHandoffBusy) {
+        setHomeSheetState(current => current.window
+          ? { phase: 'minimized', window: current.window }
+          : {
+              phase: 'minimized',
+              window: startRecoveringCurrentTurnWindow(
+                baselineCandidateMessages,
+                activeRun?.assistantMsgId,
+                activeRun?.runUid,
+                pendingTurn ? [pendingTurn.localUserMessageId, pendingTurn.localAssistantMessageId] : [],
+              ),
+            })
+      } else {
+        setHomeSheetState({ phase: 'closed' })
+        setHomeLocalFallbackSession(undefined)
+      }
+      return
+    }
+    lastVisitRevisionRef.current = visitRevision
+  }, [accountKey, activeRun, baselineCandidateMessages, homeMode, localHandoffBusy, pendingTurn, sending, visitRevision])
+
+  useEffect(() => {
+    if (!homeMode || homeSheetState.phase !== 'closed' || homeLocalSetupPromptOpen) return
+    if (sending || activeRun !== undefined || pendingTurn !== undefined) {
+      setHomeSheetState({
+        phase: 'minimized',
+        window: startRecoveringCurrentTurnWindow(
+          baselineCandidateMessages,
+          activeRun?.assistantMsgId,
+          activeRun?.runUid,
+          pendingTurn ? [pendingTurn.localUserMessageId, pendingTurn.localAssistantMessageId] : [],
+        ),
+      })
+    }
+  }, [activeRun, baselineCandidateMessages, homeLocalSetupPromptOpen, homeMode, homeSheetState.phase, pendingTurn, sending])
+
+  const homeModalOpen = homeMode && (homeSheetState.phase === 'open' || homeLocalSetupPromptOpen)
+  const isHomeInlineComposer = homeMode && !homeModalOpen
+
+  const closeHomeModal = useCallback(() => {
+    setHomeLocalSetupPromptOpen(false)
+    if (
+      homeRoundPhase === 'in_flight'
+      || homeRoundPhase === 'awaiting_confirmation'
+      || homeRoundPhase === 'interrupted'
+    ) {
+      setHomeSheetState(current => current.window
+        ? { phase: 'minimized', window: current.window }
+        : { phase: 'closed' })
+    } else {
+      setHomeSheetState({ phase: 'closed' })
+      setHomeLocalFallbackSession(undefined)
+    }
+    requestAnimationFrame(() => {
+      textareaRef.current?.focus()
+    })
+  }, [homeRoundPhase])
+
+  const reopenHomeModalFromStrip = useCallback(() => {
+    returningToLatest.current = true
+    followTailRef.current = true
+    setHomeSheetState(current => ({
+      phase: 'open',
+      window: current.window ?? startRecoveringCurrentTurnWindow(
+        baselineCandidateMessages,
+        activeRun?.assistantMsgId,
+        activeRun?.runUid,
+        pendingTurn ? [pendingTurn.localUserMessageId, pendingTurn.localAssistantMessageId] : [],
+      ),
+    }))
+  }, [activeRun, baselineCandidateMessages, pendingTurn])
+
+  const dismissHomeTaskStrip = useCallback(() => {
+    setHomeSheetState({ phase: 'closed' })
+    setHomeLocalFallbackSession(undefined)
+  }, [])
+
+  useEffect(() => {
+    if (!homeModalOpen || typeof document === 'undefined') return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return
+      if (
+        detailMessage !== undefined
+        || linkedRecord !== undefined
+        || clearConfirmOpen
+        || modelDialogOpen
+        || addMenuOpen
+        || deletionRequest !== undefined
+        || shareThemeTarget !== undefined
+        || stickerPackDetailTarget !== undefined
+      ) {
+        return
+      }
+      if (document.querySelector('[data-arkme-arko-execution-menu], [data-arkme-arko-thinking-menu], [role="menu"], [data-arkme-image-preview-viewport]')) {
+        return
+      }
+      event.preventDefault()
+      event.stopPropagation()
+      closeHomeModal()
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => { document.removeEventListener('keydown', onKeyDown) }
+  }, [
+    addMenuOpen,
+    clearConfirmOpen,
+    closeHomeModal,
+    deletionRequest,
+    detailMessage,
+    homeModalOpen,
+    linkedRecord,
+    modelDialogOpen,
+    shareThemeTarget,
+    stickerPackDetailTarget,
+  ])
 
   const latestEarlierMessage = useMemo(() => {
     for (let index = visibleMessages.length - 1; index >= 0; index -= 1) {
       const candidate = visibleMessages[index]!
-      if (!arkoHomeShowsMessage(candidate.createdAtMillis, isLocalPendingMessage(candidate), visitStartMillis)) {
-        return candidate
-      }
+      if (candidate.role !== 'divider') return candidate
     }
     return undefined
-  }, [visibleMessages, isLocalPendingMessage, visitStartMillis])
+  }, [visibleMessages])
 
   const hasEarlierHistory = latestEarlierMessage !== undefined || historyCursor !== undefined
-  const surfaceStage: 'home' | 'visit' | 'full' = !homeMode || expandedFullInHome || historyWindow !== undefined
-    ? 'full'
-    : (visitMessages.length > 0 || sending || activeRun !== undefined || pendingTurn !== undefined)
-      ? 'visit'
-      : 'home'
+  const surfaceStage: 'home' | 'full' = homeMode ? 'home' : 'full'
 
-  // When transitioning from the Arko Home canvas into the conversation view
-  // (e.g. right after sending a message from Home), snap the newly mounted
-  // viewport directly to the bottom so the newly sent message is in focus.
   useLayoutEffect(() => {
-    if (surfaceStage === 'home' || historyViewRef.current || !returningToLatest.current) return
+    if ((!homeModalOpen && surfaceStage === 'home') || historyViewRef.current || !returningToLatest.current) return
     const body = bodyRef.current
     if (!body) return
     returningToLatest.current = false
@@ -1983,7 +2381,18 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       cancelAnimationFrame(frame1)
       if (frame2) cancelAnimationFrame(frame2)
     }
-  }, [surfaceStage, messages.length, bottomVisibility.measure])
+  }, [homeModalOpen, surfaceStage, messages.length, bottomVisibility.measure])
+
+  useEffect(() => {
+    if (!homeModalOpen) return
+    const frame = requestAnimationFrame(() => {
+      if (bodyRef.current && followTailRef.current) {
+        bodyRef.current.scrollTop = bodyRef.current.scrollHeight
+      }
+      if (!inputDisabled) textareaRef.current?.focus()
+    })
+    return () => { cancelAnimationFrame(frame) }
+  }, [homeModalOpen, inputDisabled])
 
   const timelineRows = useMemo(() => {
     const rows = [
@@ -1994,10 +2403,10 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   }, [visibleMessages, messages, interactions, historyCursor, interactionCursor, historyWindow])
 
   const displayedTimelineRows = useMemo(() => (
-    surfaceStage === 'visit'
-      ? timelineRows.filter(row => row.kind === 'message' && arkoHomeShowsMessage(row.message.createdAtMillis, isLocalPendingMessage(row.message), visitStartMillis))
+    homeMode
+      ? timelineRows.filter(row => row.kind === 'message' && homeArkoSheetWindowContainsMessage(activeHomeWindow, row.message))
       : timelineRows
-  ), [surfaceStage, timelineRows, isLocalPendingMessage, visitStartMillis])
+  ), [activeHomeWindow, homeMode, timelineRows])
 
   const openFullMainFromHome = useCallback(() => {
     arkmeUi.setArkoHomeExecutionMode('cloud')
@@ -2005,13 +2414,15 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     pendingHistoryViewport.current = undefined
     returningToLatest.current = true
     followTailRef.current = true
-    setExpandedFullInHome(true)
+    setHomeSheetState({ phase: 'closed' })
+    setHomeLocalSetupPromptOpen(false)
     arkmeUi.showArko()
   }, [])
 
   const openHomeReset = useCallback(() => {
     arkmeUi.setArkoHomeExecutionMode('cloud')
-    setExpandedFullInHome(false)
+    setHomeSheetState({ phase: 'closed' })
+    setHomeLocalSetupPromptOpen(false)
     arkmeUi.showArkoHome({ resetVisit: true })
   }, [])
 
@@ -2029,14 +2440,21 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   }, [accountKey, profileUserId])
 
   const switchToLocalDsh = useCallback(() => {
-    if (surfaceStage === 'home') {
-      arkmeUi.setArkoHomeExecutionMode('local')
-      setDestination('local')
-      return
-    }
     const engine = getDesktopDshEngineState()
     if (engine.upright && engine.status !== 'ready') {
-      if (engine.status === 'idle') void startDesktopDshEngine()
+      if (engine.status === 'idle') {
+        void startDesktopDshEngine()
+        arkmeUi.showHarness()
+        return
+      }
+      if (homeMode) {
+        setHomeLocalSetupPromptOpen(true)
+        setHomeSheetState(current => ({
+          phase: 'open',
+          window: extendHomeArkoSheetWindow(current.window, baselineCandidateMessages, {}),
+        }))
+        return
+      }
       arkmeUi.showHarness()
       return
     }
@@ -2047,7 +2465,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       profileUserId,
       accountKey,
     )
-  }, [accountKey, profileUserId, surfaceStage])
+  }, [accountKey, baselineCandidateMessages, homeMode, profileUserId])
 
   const openSidebarDirectory = useCallback(() => {
     setArkoNavMode('sidebar')
@@ -2098,7 +2516,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     arkmeUi.consumeArkoOriginAnchor(revision)
     arkmeUi.setArkoHomeExecutionMode('cloud')
     setDestination('cloud')
-    setExpandedFullInHome(true)
+    if (homeMode) arkmeUi.showArko()
     const targetMsgId = origin.messageId
     const targetRunUid = origin.runUid
     const matched = visibleMessages.find(m =>
@@ -2148,25 +2566,37 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   }, [composerDraftKey])
 
   const handleSelectSuggestion = useCallback((suggestion: ArkoHomeSuggestion, immediate: boolean) => {
-    if (suggestion.destination === 'cloud' || suggestion.destination === 'local') arkmeUi.setArkoHomeExecutionMode(suggestion.destination)
-    setDestination(suggestion.destination)
+    const targetMode: ArkmeArkoExecutionMode = suggestion.destination === 'local' && !isWebMode
+      ? 'local'
+      : (executionMode === 'local' && suggestion.destination === 'cloud' ? 'auto' : executionMode)
+    if (suggestion.destination === 'local' && !isWebMode) {
+      setExecutionMode('local')
+    }
+    setDestination('cloud')
     if (immediate) {
-      void send(suggestion.label, null, suggestion.destination)
+      void send(suggestion.label, null, 'cloud', targetMode)
       return
     }
     if (composerDraftKey !== undefined) {
       arkmeComposerDraftStore.setRichText(composerDraftKey, suggestion.label, [])
     }
     requestAnimationFrame(() => { textareaRef.current?.focus() })
-  }, [composerDraftKey, send])
+  }, [composerDraftKey, executionMode, isWebMode, send, setExecutionMode])
 
-  const composerElement = <div data-arkme-arko-composer-seat style={{ position: 'relative', flex: 'none', boxSizing: 'border-box', paddingRight: surfaceStage === 'home' ? 0 : 'calc(var(--dsh-scrollbar-width, 8px) + 2px)' }}>
+  const composerElement = <div data-arkme-arko-composer-seat style={{ position: 'relative', flex: 'none', boxSizing: 'border-box', paddingRight: isHomeInlineComposer ? 0 : 'calc(var(--dsh-scrollbar-width, 8px) + 2px)' }}>
     {messageActions.selecting && <div style={{ position: 'absolute', inset: 0, zIndex: 35, display: 'grid', background: arkmeTheme.layer2 }}>{messageActions.selectionBar}</div>}
-    <footer data-arkme-arko-composer data-arkme-width-composer ref={composerRef} aria-hidden={messageActions.selecting || undefined} {...(messageActions.selecting ? { inert: '' } : {})} style={{
-      ...styles.composer,
-      ...(surfaceStage === 'home' ? { padding: 0, width: '100%', maxWidth: '100%' } : {}),
-      ...(messageActions.selecting ? { visibility: 'hidden', pointerEvents: 'none' } : {}),
-    }}
+    <footer
+      data-arkme-arko-composer
+      data-arkme-home-inline-composer={isHomeInlineComposer ? 'true' : undefined}
+      data-arkme-width-composer
+      ref={composerRef}
+      aria-hidden={messageActions.selecting || undefined}
+      {...(messageActions.selecting ? { inert: '' } : {})}
+      style={{
+        ...styles.composer,
+        ...(isHomeInlineComposer ? { padding: 0, width: '100%', maxWidth: '100%' } : homeModalOpen ? { padding: '0 16px 14px' } : {}),
+        ...(messageActions.selecting ? { visibility: 'hidden', pointerEvents: 'none' } : {}),
+      }}
       onDragOver={event => { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); event.dataTransfer.dropEffect = inputDisabled ? 'none' : 'copy' } }}
       onDrop={event => { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); if (!inputDisabled && !messageActions.selecting) imageDraft.add(Array.from(event.dataTransfer.files)) } }}
       onClick={event => { focusArkmeComposerFromClick(textareaRef.current, event) }}>
@@ -2175,28 +2605,35 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       <input ref={imageInputRef} aria-label={tr('添加 Arko 图片')} type="file" multiple hidden accept={ARKO_IMAGE_MIME_TYPES.join(',')}
         onChange={event => { const files = Array.from(event.currentTarget.files ?? []); event.currentTarget.value = ''; if (!inputDisabled) imageDraft.add(files) }} />
       <div style={arkmeConversationComposerLayout.composerStack}>
-      {surfaceStage !== 'home' && <ArkmeComposerInfoRow destination={isRemoteDestination
+      {!homeMode && <ArkmeComposerInfoRow destination={isRemoteDestination
         ? tr('{v0} · {v1}', { v0: displayName, v1: destination.desktopName })
-        : isLocalDestination
+        : executionMode === 'local'
         ? tr('{v0} · {v1}', { v0: displayName, v1: localDesktopName || tr('本机电脑') })
+        : executionMode === 'cloud_workspace'
+        ? tr('{v0} · {v1}', { v0: displayName, v1: tr('云电脑') })
         : displayName} focused={composerInputFocused} />}
       <div ref={composerInputBoundaryRef} data-arkme-arko-input-card
         className="arkme-conversation-composer-inner" data-arkme-primary-composer="true"
         data-arkme-composer-focused={composerInputFocused ? 'true' : 'false'}
         style={{
           ...styles.composerInner,
-          ...(surfaceStage === 'home' ? styles.homeComposerCard : {}),
+          ...(isHomeInlineComposer ? styles.homeComposerCard : {}),
           ...arkmeConversationComposerFocusStyle(composerInputFocused),
-          ...arkmeConversationComposerBorder(composerInputFocused ? colors.border : surfaceStage === 'home' ? arkmeTheme.borderSoft : 'transparent', false, false),
+          ...arkmeConversationComposerBorder(composerInputFocused ? colors.border : isHomeInlineComposer ? arkmeTheme.borderSoft : 'transparent', false, false),
         }}>
-      {!imageDraftSending && draftSnapshot.attachments.length > 0 && <div style={{ padding: '8px 8px 0' }}><ArkoImageDraftStrip key={accountKey}
+      {!imageDraftSending && draftSnapshot.attachments.length > 0 && <div style={{ padding: '4px 4px 0' }}><ArkoImageDraftStrip key={accountKey}
         attachments={draftSnapshot.attachments} draftKey={composerDraftKey} disabled={inputDisabled} /></div>}
-      {imageDraftSending && <div aria-hidden style={{ ...styles.textarea, color: colors.secondary }}>{composerPlaceholder}</div>}
+      {imageDraftSending && <div aria-hidden style={{ ...styles.textarea, ...(isHomeInlineComposer ? { minHeight: 22, maxHeight: 132, lineHeight: '22px' } : {}), color: colors.secondary }}>{composerPlaceholder}</div>}
       <ArkmeDocumentComposerInput
         format="text"
         key={accountKey}
         ref={textareaRef}
-        style={imageDraftSending ? { ...styles.textarea, display: 'none' } : styles.textarea!}
+        style={imageDraftSending
+          ? { ...styles.textarea, display: 'none' }
+          : {
+              ...styles.textarea!,
+              ...(isHomeInlineComposer ? { minHeight: 22, maxHeight: 132, lineHeight: '22px', fontSize: 13.5 } : { minHeight: 24, maxHeight: 168, lineHeight: '22px' }),
+            }}
         value={draft}
         emojis={draftSnapshot.emojis}
         maxLength={arkoQuestionMaxLength}
@@ -2237,8 +2674,32 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
           onSelect={insertEmoji}
         />
         <ArkmeDictationButton scopeKey={composerDraftKey} active={!messageActions.selecting} disabled={inputDisabled} getTarget={() => textareaRef.current?.createDictationTarget?.()} onBusyChange={setDictationBusy} />
+        <ArkoExecutionModePill
+          mode={executionMode}
+          cloudWorkspaceSupported={catalog?.cloudWorkspaceSupported}
+          localDesktopName={localDesktopName}
+          disabled={messageActions.selecting}
+          onChange={next => {
+            setExecutionMode(next)
+            if (next !== 'local') setHomeLocalSetupPromptOpen(false)
+          }}
+          onRequestLocalEngineSetup={() => {
+            setHomeLocalSetupPromptOpen(true)
+            if (homeMode) {
+              setHomeSheetState(current => ({
+                phase: 'open',
+                window: extendHomeArkoSheetWindow(current.window, baselineCandidateMessages, {}),
+              }))
+            }
+          }}
+        />
+        <ArkoThinkingModePill
+          mode={thinking.mode}
+          disabled={messageActions.selecting}
+          onChange={next => { void thinking.selectMode(next) }}
+        />
         <div style={styles.hintRow}>
-          {hint !== '' && <span style={styles.hint} title={hint}>{hint}</span>}
+          {hint !== '' && <span style={{ ...styles.hint, ...(thinking.error ? { color: colors.danger } : {}) }} title={hint}>{hint}</span>}
           {pendingTurn !== undefined && !sending && activeRun === undefined && <span style={styles.pendingActions}>
             <button data-arkme-feedback="neutral" type="button" style={styles.pendingRetryButton} disabled={discardingPending} onClick={() => { void submitTurn(pendingTurn) }}>{tr("重试确认")}</button>
             <button data-arkme-feedback="neutral" type="button" style={styles.pendingDiscardButton} disabled={discardingPending} onClick={() => { void discardPendingTurn(pendingTurn) }}>{tr("放弃本次发送")}</button>
@@ -2301,134 +2762,52 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     onMarkAllRead={ids => { void arkoWorkroomsStore.markRead(ids) }}
   />
 
-  return <div ref={shellRef} data-arkme-arko-stage={surfaceStage} style={{ ...styles.shell, flexDirection: 'row', position: 'relative' }}>
-    <div style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column', position: 'relative' }}>
-    {messageMarks.layer}
-    <ArkmeMessageTextSelectionToolbar key={accountKey ?? 'logged-out'} replySourceRef={markSourceRef} selfNote={{ sourceLabel: displayName || 'Arko', ...(accountKey ? { accountKey } : {}) }}
-      markStorage="local" onUnderline={messageMarks.mark} getMarks={messageMarks.getMarks} onRemoveMark={messageMarks.remove} />
-    <style>{`
-      [data-arkme-arko-composer] .ProseMirror { min-height: ${surfaceStage === 'home' ? '62px' : '38px'}; }
-      [data-arkme-arko-composer] [data-arkme-composer-editor-box] > span[aria-hidden] {
-        top: 0; left: 0; right: 0;
-      }
-      [data-arko-located=true] .arkme-timed-bubble { outline: 2px solid ${arkmeTheme.accent}; outline-offset: 2px; }
-    `}</style>
-    {surfaceStage === 'home' ? <>
-      <ArkoConversationHeader owned="arko-home-header" displayName={displayName} active={homeExecutionMode} localOnline={effectiveLocalReady}
-        showExecutionTabs={false} onSelectCloud={() => undefined} onSelectLocal={() => undefined} />
-      <div style={styles.homeCanvas} data-arkme-arko-home-canvas="true">
-        <div style={styles.homeColumn}>
-          <ArkoHomeHero
-            displayName={displayName}
-            accountKey={accountKey}
-            localReady={effectiveLocalReady}
-            {...(localDesktopName ? { localDesktopName } : {})}
-            onlineRemoteCount={onlineRemoteCount}
-            onOpenDshEngine={switchToLocalDsh}
-          />
-          {notice !== '' && <div style={styles.notice}>{notice}</div>}
-          {error !== '' && <div style={styles.error}>{error}</div>}
-          <div data-arkme-arko-home-mode-tabs style={{ display: 'flex', justifyContent: 'center', marginBottom: 16 }}>
-            <ArkoExecutionModeTabs active={homeExecutionMode} localOnline={effectiveLocalReady}
-              onSelectCloud={() => { arkmeUi.setArkoHomeExecutionMode('cloud'); setDestination('cloud') }}
-              onSelectLocal={switchToLocalDsh} />
-          </div>
-          <div
-            data-arkme-home-composer-region
-            style={{
-              position: 'relative',
-              height: showInlineDshEngineCard ? 'auto' : 'var(--arkme-native-home-height, 194px)',
-              flex: 'none',
-            }}
-          >
-            {homeExecutionMode === 'local'
-              ? (showInlineDshEngineCard
-                ? <ArkmeDshEnginePanel
-                    variant="inline"
-                    context="arko-local"
-                    engine={desktopEngine}
-                    onStart={desktopEngine.start}
-                    onInstallAndStart={desktopEngine.installAndStart}
-                    onCancelInstall={desktopEngine.cancelInstall}
-                    onRestart={desktopEngine.restart}
-                    onRepairSafeMode={desktopEngine.repairSafeMode}
-                    onReturnHome={() => { arkmeUi.setArkoHomeExecutionMode('cloud'); setDestination('cloud') }}
-                  />
-                : <div data-arkme-native-home-composer style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }} />)
-              : composerElement}
-          </div>
-          <ArkoHomeDeck
-            displayName={displayName}
-            latestEarlierMillis={homeExecutionMode === 'local' ? harnessActivity?.latestAtMillis : latestEarlierMessage?.createdAtMillis}
-            hasEarlier={homeExecutionMode === 'local' ? harnessActivity?.recent !== undefined : hasEarlierHistory}
-            activity={harnessActivity}
-            {...(activeCloudWorkroomForDeck === undefined ? {} : { activeCloudWorkroom: activeCloudWorkroomForDeck })}
-            onSelectSuggestion={handleSelectSuggestion}
-            onOpenFullHistory={() => {
-              if (homeExecutionMode === 'local') {
-                if (harnessActivity?.recent) openDshSession(harnessActivity.recent.id)
-              } else openFullMainFromHome()
-            }}
-            onOpenDshSession={openDshSession}
-            onOpenCloudThread={conv => { openCloudWorkroomTarget(conv.sessionId, conv.title, false) }}
-            onExploreCapabilities={trigger => { void send('你能帮我干什么', trigger, 'cloud') }}
-          />
-        </div>
-      </div>
-    </> : <>
-    <ArkoConversationHeader displayName={displayName} active="cloud" localOnline={effectiveLocalReady}
-      onSelectCloud={() => undefined} onSelectLocal={switchToLocalDsh}
-      actions={<>
-      {workroomStripNode}
-      <ArkmeArkoHistoryTools key={accountKey} accountScope={accountKey ?? ''} name={displayName} host={shellRef}
-        detailOpen={detailMessage !== undefined || linkedRecord !== undefined}
-        disabled={sendDisabled || messageActions.selecting} clearDisabled={messageActions.selecting || loading || interactionLocked || clearing || session === undefined}
-        onClear={() => { cancelWindowRead(); setClearConfirmOpen(true) }} onCapabilities={trigger => { void send('你能帮我干什么', trigger) }}
-        onOpenPanel={() => { cancelWindowRead(); closeLinkedRecord(); setDetailSelection(undefined); followTailRef.current = false }}
-        getReadingDate={() => {
-          const viewport = bodyRef.current, bounds = viewport?.getBoundingClientRect()
-          const visible = bounds && Array.from(viewport!.querySelectorAll<HTMLElement>('[data-arko-at]')).find(node => node.getBoundingClientRect().bottom > bounds.top)
-          return visible ? arkoHistoryDate(Number(visible.dataset.arkoOrderAt ?? visible.dataset.arkoAt)) || undefined : undefined
-        }}
-        onLocate={(window, item) => {
-          cancelWindowRead()
-          setExpandedFullInHome(true)
-          setDetailSelection(undefined); followTailRef.current = false
-          setHistoryWindow(window); setLocationTarget(item.messageId)
-        }} />
-      </>}>
-        {accountKey !== undefined && <ArkoTopCenterSessionDropdown
-          displayName={displayName}
-          currentTitle={tr('主对话')}
-          activeHome={false}
-          activeMain={true}
-          activeThreadSessionId={undefined}
-          cloudItems={unifiedWorkrooms.snapshot.cloudItems}
-          loading={unifiedWorkrooms.snapshot.cloudLoading}
-          hasMore={unifiedWorkrooms.snapshot.cloudHasMore}
-          error={unifiedWorkrooms.snapshot.cloudError}
-          actionError={unifiedWorkrooms.snapshot.actionError}
-          navMode={arkoNavMode}
-          onSelectHome={openHomeReset}
-          onSelectMain={openFullMainFromHome}
-          onCreateCloudThread={() => { void createCloudThreadSession() }}
-          onSelectCloudThread={conv => { openCloudWorkroomTarget(conv.sessionId, conv.title, false) }}
-          onRenameCloudThread={async (id, nextTitle) => {
-            const saved = await arkoWorkroomsStore.renameThread(id, nextTitle)
-            if (saved) arkmeUi.updateArkoThreadTitle(id, saved)
-          }}
-          onDeleteCloudThread={async id => {
-            const ok = await arkoWorkroomsStore.deleteThread(id)
-            if (ok && uiView.arkoSplitWorkroom?.sessionId === id) arkmeUi.closeArkoSplitWorkroom()
-          }}
-          onLoadMore={() => { if (accountKey) void arkoWorkroomsStore.loadMore(accountKey) }}
-          onRefresh={() => { if (accountKey) void arkoWorkroomsStore.refresh(accountKey) }}
-          onSwitchToSidebar={openSidebarDirectory}
-        />}
-    </ArkoConversationHeader>
-    <ArkmeWideConversation enabled scopeKey={messageSelectionScope} viewportRef={bodyRef} turns controlsHidden={messageActions.selecting}>
+  const showHomeLocalEnginePanel = homeLocalSetupPromptOpen
+    && !isWebMode
+    && desktopEngine.upright
+    && desktopEngine.status !== 'ready'
+
+  const latestWindowPreview = useMemo(() => {
+    for (let i = homeModalMessages.length - 1; i >= 0; i -= 1) {
+      const m = homeModalMessages[i]!
+      if (m.role === 'divider') continue
+      const reportText = formatArkoWorkroomReportPreview(m.workroomReport)
+      if (reportText) return reportText
+      const text = normalizePreviewDisplayText(m.text, { isMarkdown: true, maxLength: 96 })
+      if (text) return text
+    }
+    return homeLocalFallbackSession?.promptText ?? ''
+  }, [homeLocalFallbackSession?.promptText, homeModalMessages])
+
+  const showHomeTaskStrip = homeMode
+    && !homeModalOpen
+    && homeSheetState.phase === 'minimized'
+    && (homeRoundPhase !== 'idle' || homeLocalFallbackSession !== undefined)
+
+  const homeTaskStripMeta = useMemo(() => {
+    if (homeRoundPhase === 'awaiting_confirmation') {
+      return { color: '#f57c00', title: tr('等你确认操作 · 点击处理'), dismissible: false }
+    }
+    if (homeRoundPhase === 'in_flight') {
+      return { color: '#5686fe', title: tr('{v0} 正在处理中…', { v0: displayName }), dismissible: false }
+    }
+    if (homeRoundPhase === 'interrupted') {
+      return { color: '#e5484d', title: tr('任务未完成 · 点击查看'), dismissible: true }
+    }
+    return { color: '#20c66a', title: tr('已回复 · 点击查看'), dismissible: true }
+  }, [displayName, homeRoundPhase])
+
+  const homeModalModeLabel = executionMode === 'local'
+    ? (localDesktopName ? `${tr('本机')} · ${localDesktopName}` : tr('本机执行'))
+    : executionMode === 'cloud_workspace'
+      ? tr('云电脑沙箱')
+      : executionMode === 'cloud'
+        ? tr('仅云端')
+        : undefined
+
+  const conversationViewportNode = <>
     <div style={{ position: 'relative', flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
-    {historyWindow !== undefined && <div role="navigation" aria-label={tr('Arko 历史定位')} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 22px', fontSize: 12, color: colors.secondary }}>
+    {historyWindow !== undefined && !homeMode && <div role="navigation" aria-label={tr('Arko 历史定位')} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 22px', fontSize: 12, color: colors.secondary }}>
       <span>{tr('历史消息')} · {historyWindow.items.length}</span>
       <button type="button" style={styles.retryButton} disabled={windowLoading || !historyWindow.hasBefore} onClick={() => { void pageWindow('desc') }}>{tr('更早')}</button>
       <button type="button" style={styles.retryButton} disabled={windowLoading || !historyWindow.hasAfter} onClick={() => { void pageWindow('asc') }}>{tr('更晚')}</button>
@@ -2437,14 +2816,58 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       {historyWindow.items.some(item => item.orderAtMillis && arkoHistoryDate(item.orderAtMillis) !== arkoHistoryDate(item.createdAtMillis)) && <span>{tr('日历按历史排序日期定位，消息保留原显示时间')}</span>}
     </div>}
     <div ref={bodyRef} data-arkme-width-viewport data-arko-message-viewport style={styles.body}
-      onWheel={event => {
-        if (surfaceStage === 'visit' && hasEarlierHistory && event.deltaY < -24 && event.currentTarget.scrollTop <= 0) {
-          setExpandedFullInHome(true)
-        }
-      }}
       onScroll={event => { const node = event.currentTarget; followTailRef.current = !historyViewRef.current && node.scrollHeight - node.clientHeight - node.scrollTop < 80; bottomVisibility.measure() }}>
       {notice !== '' && <div style={styles.notice}>{notice}</div>}
       {error !== '' && <div style={styles.error}>{error}</div>}
+      {showHomeLocalEnginePanel && <div style={{ width: 'min(780px, 100%)', margin: '0 auto 14px' }}>
+        <ArkmeDshEnginePanel
+          variant="inline"
+          context="arko-local"
+          engine={desktopEngine}
+          onStart={desktopEngine.start}
+          onInstallAndStart={desktopEngine.installAndStart}
+          onCancelInstall={desktopEngine.cancelInstall}
+          onRestart={desktopEngine.restart}
+          onRepairSafeMode={desktopEngine.repairSafeMode}
+          onReturnHome={() => {
+            setHomeLocalSetupPromptOpen(false)
+            setExecutionMode('auto')
+          }}
+        />
+      </div>}
+      {homeMode && homeLocalFallbackSession !== undefined && <div
+        data-arkme-home-local-fallback-card="true"
+        style={{
+          width: 'min(780px, 100%)',
+          margin: '0 auto 14px',
+          padding: '12px 14px',
+          borderRadius: 14,
+          border: `1px solid ${arkmeTheme.border}`,
+          background: arkmeTheme.elevated,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 12,
+        }}
+      >
+        <div style={{ minWidth: 0, flex: 1 }}>
+          <div style={{ fontSize: 13, fontWeight: 600, color: colors.text }}>
+            {tr('已派发至本机「{v0}」执行', { v0: homeLocalFallbackSession.desktopName })}
+          </div>
+          <div style={{ fontSize: 12, color: colors.secondary, marginTop: 3, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            {homeLocalFallbackSession.promptText}
+          </div>
+        </div>
+        <button
+          type="button"
+          data-arkme-feedback="neutral"
+          data-arkme-home-open-local-workbench="true"
+          style={styles.homeModalActionBtn}
+          onClick={() => { switchToLocalDsh() }}
+        >
+          <span>{tr('打开本机工作台 ↗')}</span>
+        </button>
+      </div>}
       {historyWindow === undefined && historyError !== '' && <div style={{ ...styles.error, ...styles.feedbackRow }}>
         <span>{historyError}</span>
         <button data-arkme-feedback="neutral" type="button" style={styles.retryButton} disabled={historyLoading} onClick={() => {
@@ -2454,34 +2877,23 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
           {historyLoading ? tr("加载中...") : tr("重新加载")}
         </button>
       </div>}
-      {interactionError && <div role="status" style={{ ...styles.notice, fontSize: 12 }}>
+      {!homeMode && interactionError && <div role="status" style={{ ...styles.notice, fontSize: 12 }}>
         {tr('互动记录暂未同步，已加载内容仍可查看。')}
         <button type="button" style={styles.retryButton} onClick={() => {
           void callArkme<ArkmeArkoInteractionPage>('arko.interactions', { limit: 20 }).then(page => { if (page.accountScope === accountKey) { setInteractions(current => mergeInteractions(current, page)); setInteractionCursor(page.nextCursor); setInteractionBeforeMillis(undefined); setInteractionError('') } }).catch(() => undefined)
         }}>{tr('重试')}</button>
       </div>}
-      {surfaceStage === 'visit' && hasEarlierHistory && <div style={styles.visitEarlierWrap}>
-        <button
-          type="button"
-          data-arkme-feedback="neutral"
-          data-arkme-arko-expand-history="true"
-          style={styles.visitEarlierButton}
-          onClick={() => { setExpandedFullInHome(true) }}
-        >
-          <span>↑ {tr('查看完整对话')}</span>
-        </button>
-      </div>}
-      {historyWindow === undefined && surfaceStage === 'full' && <div ref={historySentinelRef} style={styles.historySentinel} />}
-      {historyWindow === undefined && surfaceStage === 'full' && historyLoading && <div style={styles.historyLoading} role="status">{tr("正在加载更早内容…")}</div>}
-      {!loading && historyError === '' && displayedTimelineRows.length === 0 && <div style={styles.empty}>{tr("暂无对话记录")}</div>}
+      {!homeMode && historyWindow === undefined && <div ref={historySentinelRef} style={styles.historySentinel} />}
+      {!homeMode && historyWindow === undefined && historyLoading && <div style={styles.historyLoading} role="status">{tr("正在加载更早内容…")}</div>}
+      {!loading && historyError === '' && !showHomeLocalEnginePanel && homeLocalFallbackSession === undefined && displayedTimelineRows.length === 0 && (
+        <div style={styles.empty}>{homeMode ? tr('在下方输入即可继续与 {v0} 对话', { v0: displayName }) : tr("暂无对话记录")}</div>
+      )}
       {displayedTimelineRows.length > 0 && <ul ref={recordsRef} style={styles.records} data-arkme-message-selection-scope data-arkme-message-selecting={messageActions.selecting}>
         <WindowedTimelineRows scrollport={bodyRef} rowIds={displayedTimelineRows.map(row=>({id:row.key}))} anchorId={locationTarget!==undefined ? `history:${locationTarget}` : viewportAnchor}>
         {displayedTimelineRows.map((row, index) => {
           const startsDay = (row.kind==='interaction'||row.message.role!=='divider') && (index===0 || dayKey(displayedTimelineRows[index-1]!.at)!==dayKey(row.at))
           if (row.kind === 'interaction') return <Fragment key={row.key}>{startsDay && <li style={arkmeConversationMessageLayout.date}><ArkmeConversationDate at={row.at}/></li>}<ArkoInteractionRow item={row.interaction} scope={accountKey!}/></Fragment>
           const item = row.message
-          const previousRow = displayedTimelineRows[index - 1]
-          const previous = previousRow?.kind === 'message' ? previousRow.message : undefined
 
           const activity = arkoRunActivityLabel(item.runStatus)
           const showThinking = item.role === 'assistant'
@@ -2647,11 +3059,11 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       </WindowedTimelineRows></ul>}
     </div>
 
-    <ArkmeConversationBottomControl showBackToBottom={bottomVisibility.visible || historyWindow !== undefined}
-      historical={historyWindow !== undefined} newMessageCount={0} onReturnToLatest={returnToLatest} />
+    <ArkmeConversationBottomControl showBackToBottom={bottomVisibility.visible || (!homeMode && historyWindow !== undefined)}
+      historical={!homeMode && historyWindow !== undefined} newMessageCount={0} onReturnToLatest={returnToLatest} />
     <RegionMarquee getStartArea={() => composerRef.current && composerInputBoundaryRef.current
       ? { element: composerRef.current, boundary: composerInputBoundaryRef.current } : undefined} viewportRef={bodyRef} scopeKey={messageSelectionScope}
-      enabled={detailMessage === undefined && !loading && !clearing && !modelDialogOpen && !clearConfirmOpen && messageActions.canSelectMany}
+      enabled={!homeMode && detailMessage === undefined && !loading && !clearing && !modelDialogOpen && !clearConfirmOpen && messageActions.canSelectMany}
       getItems={() => [...(bodyRef.current?.querySelectorAll<HTMLElement>('[data-arko-selection-key]') ?? [])].map(element => ({ key: element.dataset.arkoSelectionKey!, element }))}
       onCommit={messageActions.selectMany}
       style={{ border: `1px solid ${arkmeTheme.accent}`, background: `color-mix(in srgb, ${arkmeTheme.accent} 16%, transparent)` }}
@@ -2743,6 +3155,212 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         {linkedRecord.error && <button type="button" style={styles.retryButton} onClick={() => { void openLinkedRecord(linkedRecord.uid) }}>{tr('重试')}</button>}
       </ArkmeDetailShell>)}
     {messageActions.overlay}
+  </>
+
+  return <div ref={shellRef} data-arkme-arko-stage={surfaceStage} style={{ ...styles.shell, flexDirection: 'row', position: 'relative' }}>
+    <div style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column', position: 'relative' }}>
+    {messageMarks.layer}
+    <ArkmeMessageTextSelectionToolbar key={accountKey ?? 'logged-out'} replySourceRef={markSourceRef} selfNote={{ sourceLabel: displayName || 'Arko', ...(accountKey ? { accountKey } : {}) }}
+      markStorage="local" onUnderline={messageMarks.mark} getMarks={messageMarks.getMarks} onRemoveMark={messageMarks.remove} />
+    <style>{`
+      [data-arkme-arko-composer][data-arkme-home-inline-composer="true"] .ProseMirror {
+        min-height: 22px;
+        max-height: 132px;
+        line-height: 22px;
+        overflow-y: auto;
+      }
+      [data-arkme-arko-composer][data-arkme-home-inline-composer="true"] .ProseMirror p {
+        margin: 0;
+        line-height: 22px;
+      }
+      [data-arkme-arko-composer]:not([data-arkme-home-inline-composer="true"]) .ProseMirror {
+        min-height: 24px;
+        max-height: 168px;
+        line-height: 22px;
+        overflow-y: auto;
+      }
+      [data-arkme-arko-composer] [data-arkme-composer-editor-box] > span[aria-hidden] {
+        top: 0; left: 0; right: 0; line-height: 22px;
+      }
+      [data-arko-located=true] .arkme-timed-bubble { outline: 2px solid ${arkmeTheme.accent}; outline-offset: 2px; }
+    `}</style>
+    {surfaceStage === 'home' ? <>
+      <ArkoConversationHeader owned="arko-home-header" displayName={displayName} active="cloud" localOnline={effectiveLocalReady}
+        showExecutionTabs={false} onSelectCloud={() => undefined} onSelectLocal={() => undefined} />
+      <div style={styles.homeCanvas} data-arkme-arko-home-canvas="true">
+        <div style={styles.homeColumn}>
+          <ArkoHomeHero
+            displayName={displayName}
+            accountKey={accountKey}
+            localReady={effectiveLocalReady}
+            {...(localDesktopName ? { localDesktopName } : {})}
+            onlineRemoteCount={onlineRemoteCount}
+            onOpenDshEngine={switchToLocalDsh}
+          />
+          {!homeModalOpen && notice !== '' && <div style={styles.notice}>{notice}</div>}
+          {!homeModalOpen && error !== '' && <div style={styles.error}>{error}</div>}
+          <div
+            data-arkme-home-composer-region
+            style={{
+              position: 'relative',
+              height: 'auto',
+              flex: 'none',
+            }}
+          >
+            {showHomeTaskStrip && <div
+              data-arkme-home-arko-task-strip="true"
+              data-arkme-home-round-phase={homeRoundPhase}
+              style={{ ...styles.homeTaskStripWrap, cursor: 'pointer' }}
+              onClick={reopenHomeModalFromStrip}
+            >
+              <button
+                type="button"
+                data-arkme-feedback="neutral"
+                data-arkme-home-task-strip-reopen="true"
+                style={styles.homeTaskStripMain}
+                onClick={event => {
+                  event.stopPropagation()
+                  reopenHomeModalFromStrip()
+                }}
+              >
+                <span style={{ ...styles.homeTaskStripDot, background: homeTaskStripMeta.color }} aria-hidden />
+                <span style={styles.homeTaskStripTitle}>{homeTaskStripMeta.title}</span>
+                {latestWindowPreview !== '' && <span style={styles.homeTaskStripSnippet}>{latestWindowPreview}</span>}
+              </button>
+              {homeTaskStripMeta.dismissible && <button
+                type="button"
+                data-arkme-feedback="neutral"
+                data-arkme-home-task-strip-dismiss="true"
+                aria-label={tr('关闭对话动态提示')}
+                style={styles.homeTaskStripDismiss}
+                onClick={event => {
+                  event.stopPropagation()
+                  dismissHomeTaskStrip()
+                }}
+              >
+                <X size={13} aria-hidden />
+              </button>}
+            </div>}
+            {homeModalOpen
+              ? <div data-arkme-home-composer-placeholder="true" aria-hidden style={styles.homeComposerPlaceholder} />
+              : composerElement}
+          </div>
+          <ArkoHomeDeck
+            displayName={displayName}
+            latestEarlierMillis={latestEarlierMessage?.createdAtMillis}
+            hasEarlier={hasEarlierHistory}
+            activity={harnessActivity}
+            {...(activeCloudWorkroomForDeck === undefined ? {} : { activeCloudWorkroom: activeCloudWorkroomForDeck })}
+            onSelectSuggestion={handleSelectSuggestion}
+            onOpenFullHistory={openFullMainFromHome}
+            onOpenDshSession={openDshSession}
+            onOpenCloudThread={conv => { openCloudWorkroomTarget(conv.sessionId, conv.title, false) }}
+            onExploreCapabilities={trigger => { void send('你能帮我干什么', trigger, 'cloud', 'auto') }}
+          />
+        </div>
+      </div>
+      {homeModalOpen && <div
+        data-arkme-home-arko-modal-backdrop="true"
+        style={styles.homeModalBackdrop}
+        onMouseDown={event => {
+          if (event.target === event.currentTarget) closeHomeModal()
+        }}
+      >
+        <section
+          role="dialog"
+          aria-modal="true"
+          aria-label={tr('{v0} 对话', { v0: displayName })}
+          data-arkme-home-arko-modal="true"
+          style={styles.homeModalDialog}
+        >
+          <header data-arkme-home-arko-modal-header="true" style={styles.homeModalHeader}>
+            <div style={styles.homeModalHeaderLeft}>
+              <ArkmeArkoAvatar size={28} />
+              <h2 style={styles.headerTitle}>{displayName}</h2>
+              {homeModalModeLabel !== undefined && <span style={styles.homeModalModeBadge}>{homeModalModeLabel}</span>}
+              {homeRoundPhase === 'in_flight' && <span style={{ fontSize: 12, color: colors.secondary }}>{tr('正在处理…')}</span>}
+            </div>
+            <div style={styles.homeModalHeaderRight}>
+              {unifiedWorkrooms.stripItems.length > 0 && workroomStripNode}
+              <button
+                type="button"
+                data-arkme-feedback="neutral"
+                data-arkme-home-modal-open-full="true"
+                style={styles.homeModalActionBtn}
+                onClick={openFullMainFromHome}
+              >
+                <span>{tr('完整对话 ↗')}</span>
+              </button>
+              <button
+                type="button"
+                data-arkme-feedback="neutral"
+                data-arkme-home-modal-close="true"
+                aria-label={tr('关闭对话弹窗')}
+                title={tr('关闭（Esc）')}
+                style={styles.homeModalCloseBtn}
+                onClick={closeHomeModal}
+              >
+                <X size={15} aria-hidden />
+              </button>
+            </div>
+          </header>
+          {conversationViewportNode}
+        </section>
+      </div>}
+    </> : <>
+    <ArkoConversationHeader displayName={displayName} active="cloud" localOnline={effectiveLocalReady}
+      showExecutionTabs={false}
+      onSelectCloud={() => undefined} onSelectLocal={switchToLocalDsh}
+      actions={<>
+      {workroomStripNode}
+      <ArkmeArkoHistoryTools key={accountKey} accountScope={accountKey ?? ''} name={displayName} host={shellRef}
+        detailOpen={detailMessage !== undefined || linkedRecord !== undefined}
+        disabled={sendDisabled || messageActions.selecting} clearDisabled={messageActions.selecting || loading || interactionLocked || clearing || session === undefined}
+        onClear={() => { cancelWindowRead(); setClearConfirmOpen(true) }} onCapabilities={trigger => { void send('你能帮我干什么', trigger) }}
+        onOpenPanel={() => { cancelWindowRead(); closeLinkedRecord(); setDetailSelection(undefined); followTailRef.current = false }}
+        getReadingDate={() => {
+          const viewport = bodyRef.current, bounds = viewport?.getBoundingClientRect()
+          const visible = bounds && Array.from(viewport!.querySelectorAll<HTMLElement>('[data-arko-at]')).find(node => node.getBoundingClientRect().bottom > bounds.top)
+          return visible ? arkoHistoryDate(Number(visible.dataset.arkoOrderAt ?? visible.dataset.arkoAt)) || undefined : undefined
+        }}
+        onLocate={(window, item) => {
+          cancelWindowRead()
+          setDetailSelection(undefined); followTailRef.current = false
+          setHistoryWindow(window); setLocationTarget(item.messageId)
+        }} />
+      </>}>
+        {accountKey !== undefined && <ArkoTopCenterSessionDropdown
+          displayName={displayName}
+          currentTitle={tr('主对话')}
+          activeHome={false}
+          activeMain={true}
+          activeThreadSessionId={undefined}
+          cloudItems={unifiedWorkrooms.snapshot.cloudItems}
+          loading={unifiedWorkrooms.snapshot.cloudLoading}
+          hasMore={unifiedWorkrooms.snapshot.cloudHasMore}
+          error={unifiedWorkrooms.snapshot.cloudError}
+          actionError={unifiedWorkrooms.snapshot.actionError}
+          navMode={arkoNavMode}
+          onSelectHome={openHomeReset}
+          onSelectMain={openFullMainFromHome}
+          onCreateCloudThread={() => { void createCloudThreadSession() }}
+          onOpenLocalWorkbench={!isWebMode ? switchToLocalDsh : undefined}
+          onSelectCloudThread={conv => { openCloudWorkroomTarget(conv.sessionId, conv.title, false) }}
+          onRenameCloudThread={async (id, nextTitle) => {
+            const saved = await arkoWorkroomsStore.renameThread(id, nextTitle)
+            if (saved) arkmeUi.updateArkoThreadTitle(id, saved)
+          }}
+          onDeleteCloudThread={async id => {
+            const ok = await arkoWorkroomsStore.deleteThread(id)
+            if (ok && uiView.arkoSplitWorkroom?.sessionId === id) arkmeUi.closeArkoSplitWorkroom()
+          }}
+          onLoadMore={() => { if (accountKey) void arkoWorkroomsStore.loadMore(accountKey) }}
+          onRefresh={() => { if (accountKey) void arkoWorkroomsStore.refresh(accountKey) }}
+          onSwitchToSidebar={openSidebarDirectory}
+        />}
+    </ArkoConversationHeader>
+    <ArkmeWideConversation enabled scopeKey={messageSelectionScope} viewportRef={bodyRef} turns controlsHidden={messageActions.selecting}>
+      {conversationViewportNode}
     </ArkmeWideConversation>
     </>}
     {shareThemeTarget !== undefined && <ArkmeThemeShareDialog
