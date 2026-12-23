@@ -226,6 +226,121 @@ describe('canonical events and commit fences', () => {
       expect(store.read('scope', 'late-page')).toBeUndefined()
     } finally { store.close() }
   })
+
+  it('v3 migration evicts legacy dynamic-profile-avatar cached pages and marks affected sync rows for clean re-projection while preserving valid snapshots', () => {
+    const path = mkdtempSync(join(tmpdir(), 'arkme avatar v3 migration ')); directories.push(path)
+    const store = new UnifiedTimelineCache(path)
+    const staleMixedPage: ArkmeTimelinePage = {
+      ...page(),
+      unified: {
+        ...page().unified!,
+        events: [
+          {
+            eventId: 'msg-stale-human',
+            source: 'messages',
+            occurredAtMillis: 100,
+            orderTie: 'rel-1',
+            contentStatus: 'available',
+            kind: 'message',
+            item: {
+              itemUid: 'rec-1',
+              senderName: 'Tison',
+              isMe: true,
+              sendAtMillis: 100,
+              title: '',
+              textContent: 'old cached message',
+              status: 1,
+              avatarRef: 'arkme-profile-image-v1.versionless.sig',
+            } as never,
+          },
+          {
+            eventId: 'msg-bot',
+            source: 'messages',
+            occurredAtMillis: 101,
+            orderTie: 'rel-2',
+            contentStatus: 'available',
+            kind: 'message',
+            item: {
+              itemUid: 'rec-2',
+              senderName: 'Bot',
+              senderKind: 'bot',
+              isMe: false,
+              sendAtMillis: 101,
+              title: '',
+              textContent: 'bot reply',
+              status: 1,
+              avatarRef: 'arkme-bot-image-v1.bot.sig',
+            } as never,
+          },
+        ],
+      },
+    }
+    const validSnapshotPage: ArkmeTimelinePage = {
+      ...page(),
+      unified: {
+        ...page().unified!,
+        events: [
+          {
+            eventId: 'msg-valid-snapshot',
+            source: 'messages',
+            occurredAtMillis: 200,
+            orderTie: 'rel-3',
+            contentStatus: 'available',
+            kind: 'message',
+            item: {
+              itemUid: 'rec-3',
+              senderName: 'Tison',
+              isMe: true,
+              sendAtMillis: 200,
+              title: '',
+              textContent: 'snapshot preserved',
+              status: 1,
+              avatarSnapshot: true,
+              avatarRef: 'arkme-avatar-snapshot-v1.valid.sig',
+            } as never,
+          },
+        ],
+      },
+    }
+    store.write('scope-stale', 'initial', staleMixedPage)
+    store.write('scope-valid', 'initial', validSnapshotPage)
+    store.close()
+
+    // Simulate a pre-v3 SQLite store (user_version=2) that also had a synced work row for msg-stale-human.
+    const rawDb = new DatabaseSync(join(path, TIMELINE_CACHE_FILE))
+    rawDb.exec(`
+      INSERT INTO message_sync_sessions(account,uid,scope,source_key,kind,membership,position,accessible)
+      VALUES ('prod:11','chat-stale','scope-stale','src-stale',1,1,'{}',1);
+      INSERT INTO message_sync_work(account,uid,id,scope,event_id,item_key,revision,version,stored_revision,stored_version,state,sequence,unread,cycle,counted,done,pending,attempts,retry_at)
+      VALUES ('prod:11','chat-stale','rel-1','scope-stale','msg-stale-human','key-1',1,1,1,1,'available',10,0,1,1,1,0,0,0);
+      PRAGMA user_version=2;
+    `)
+    rawDb.close()
+
+    const migrated = new UnifiedTimelineCache(path)
+    try {
+      // Stale mixed page must be fully evicted (no partial bot-only window left behind).
+      expect(migrated.read('scope-stale', 'initial')).toBeUndefined()
+      // Valid historical snapshot page must remain intact.
+      const kept = migrated.read('scope-valid', 'initial')
+      expect(kept?.unified?.events).toHaveLength(1)
+      expect(kept?.unified?.events[0]).toMatchObject({ eventId: 'msg-valid-snapshot' })
+    } finally {
+      migrated.close()
+    }
+
+    // Verify user_version=3, message_sync_work reset to pending re-projection, and no orphan contents left.
+    const verifyDb = new DatabaseSync(join(path, TIMELINE_CACHE_FILE))
+    try {
+      expect(Number(verifyDb.prepare('PRAGMA user_version').get()!.user_version)).toBe(3)
+      const workRow = verifyDb.prepare("SELECT stored_revision, stored_version, state, pending, done FROM message_sync_work WHERE event_id='msg-stale-human'").get() as Record<string, unknown>
+      expect(workRow).toEqual({ stored_revision: -1, stored_version: -1, state: 'pending', pending: 1, done: 0 })
+      const staleContents = verifyDb.prepare("SELECT COUNT(*) AS n FROM contents WHERE scope='scope-stale'").get() as { n: number }
+      expect(Number(staleContents.n)).toBe(0)
+    } finally {
+      verifyDb.close()
+    }
+  })
 })
 
 it('persists arrival freshness separately from revocation fences across restart', () => {

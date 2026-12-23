@@ -77,6 +77,17 @@ export function normalizeHistoricalAvatarSnapshotRef(raw: unknown): string {
   return trimmed
 }
 
+/** Return the first valid persistent historical avatar snapshot ref from ordered candidates,
+ * skipping empty values, dynamic profile tokens, local self-role refs, and expiring presigned URLs.
+ */
+export function firstHistoricalAvatarSnapshotRef(...candidates: unknown[]): string {
+  for (const candidate of candidates) {
+    const normalized = normalizeHistoricalAvatarSnapshotRef(candidate)
+    if (normalized !== '') return normalized
+  }
+  return ''
+}
+
 /** Keep the recorded actor, never resolve a historical record through today's profile. */
 export function recordSenderSnapshot(raw: unknown): Pick<ArkmeTimelineItem, 'avatarRef' | 'avatarSnapshot' | 'senderName' | 'senderNameSnapshot'> {
   const item = object(raw)

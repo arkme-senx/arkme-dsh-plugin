@@ -1,5 +1,5 @@
-// PARITY_SPEC: docs/feature-parity/background-sound-progressive-status.md@v1 | docs/feature-parity/member-join-display-name.md@v1
-import { currentProfileRecordSnapshot, normalizeHistoricalAvatarSnapshotRef } from '../record-sender-snapshot.js'
+// PARITY_SPEC: docs/feature-parity/background-sound-progressive-status.md@v1 | docs/feature-parity/member-join-display-name.md@v1 | docs/feature-parity/historical-sender-avatar.md@v2
+import { currentProfileRecordSnapshot, firstHistoricalAvatarSnapshotRef } from '../record-sender-snapshot.js'
 import { ChatReadRecovery } from '../chat-read-recovery.js'
 import {
   buildStickerMetaWire,
@@ -4284,10 +4284,10 @@ nextPublic = next
       const humanSender = senderUserId > 0 && !timelineSenderIsBot(relation)
       const senderMemberRef = humanSender
         ? await this.sealChatMemberRef(session.userId, chatSessionUid, senderUserId) : undefined
-      const rawExtensionAvatarSnapshot = normalizeHistoricalAvatarSnapshotRef(
-        extension.senderAvatarUrl
-        || stringValue(objectValue(payload.sender_snapshot).avatar)
-        || stringValue(payload.avatar),
+      const rawExtensionAvatarSnapshot = firstHistoricalAvatarSnapshotRef(
+        extension.senderAvatarUrl,
+        objectValue(payload.sender_snapshot).avatar,
+        payload.avatar,
       )
       const extensionAvatarRef = humanSender
         ? (
@@ -5231,7 +5231,7 @@ nextPublic = next
       original_topic_id: 0,
       created_at: sendAtMillis,
       nick_name: profile.nickname || profile.displayName,
-      avatar: profile.avatarRef,
+      avatar: currentProfileRecordSnapshot(profile)?.avatar ?? '',
       template_kind: assets.length === 0 ? 1 : 2,
       parent_record_uid: reference.recordUid,
  ...(options.thoughtReplyRef ? { thought_reply_ref: options.thoughtReplyRef } : {}),
@@ -5378,7 +5378,7 @@ nextPublic = next
           original_topic_id: 0,
           created_at: sendAtMillis,
           nick_name: profile.nickname || profile.displayName,
-          avatar: profile.avatarRef,
+          avatar: currentProfileRecordSnapshot(profile)?.avatar ?? '',
           template_kind: 1,
           parent_record_uid: parentRecordUid,
         },
@@ -6161,6 +6161,11 @@ nextPublic = next
       })
     }
 
+  private async stableChatSenderAvatarHint(session: ArkmeSessionCredentials): Promise<string | undefined> {
+    if (typeof this.profile.cachedStableAvatarRef !== 'function') return undefined
+    return await this.profile.cachedStableAvatarRef(session.userId).catch(() => undefined)
+  }
+
   private async postChatTextRecord(
     chatSessionUid: string,
     text: string,
@@ -6179,6 +6184,7 @@ nextPublic = next
     } = {},
   ): Promise<Record<string, unknown>> {
     const source=options.source??{}
+    const senderAvatarUrl = await this.stableChatSenderAvatarHint(session)
     return await this.sourceMessageCreation<Record<string, unknown>>(source,
       '/api/v1/chats/records/send',
       {
@@ -6187,6 +6193,7 @@ nextPublic = next
         record_uid: recordUid,
         rel_uid: relationUid,
         template_kind: 1,
+        ...(senderAvatarUrl === undefined ? {} : { sender_avatar_url: senderAvatarUrl }),
         text_content: text,
         ...(Math.max(0, Math.trunc(options.recordDurationMillis ?? 0)) === 0 ? {} : { record_duration_millis: Math.max(0, Math.trunc(options.recordDurationMillis ?? 0)) }),
         ...(options.captureContext === undefined ? {} : { capture_context: arkmeRecordCaptureContextPayload(options.captureContext) }),
@@ -6333,9 +6340,10 @@ nextPublic = next
         })
       }
       const commonBody = buildCommonBody(sendAtMillis)
+      const chatSenderAvatarUrl = await this.stableChatSenderAvatarHint(session)
       const result = await this.sourceMessageCreation<Record<string, unknown>>(source,
         '/api/v1/chats/records/send',
-        { chat_session_uid: source.ownerRef, rel_uid: relationUid, ...commonBody, ...(input.representation===undefined?{}:{representation:await new GroupRepresentationCodec(this.runtime).selection(input.representation,session.userId)}) },
+        { chat_session_uid: source.ownerRef, rel_uid: relationUid, ...commonBody, ...(chatSenderAvatarUrl === undefined ? {} : { sender_avatar_url: chatSenderAvatarUrl }), ...(input.representation===undefined?{}:{representation:await new GroupRepresentationCodec(this.runtime).selection(input.representation,session.userId)}) },
         session,
         options.signal,
         { trackWriteOutcome: true, ...(input.speakAsPersonal === true ? { speakAsPersonal: true } : {}) },
@@ -6520,12 +6528,14 @@ nextPublic = next
         throw new ArkmePluginError('favorite-sticker-invalid', error instanceof Error ? error.message : '表情包溯源元数据无效', false, 400)
       }
     }
+    const favoriteSenderAvatarUrl = await this.stableChatSenderAvatarHint(session)
     const result = await this.sourceMessageCreation<Record<string, unknown>>(source,
       '/api/v1/chats/records/send', {
         chat_session_uid: source.ownerRef,
         record_uid: recordUid,
         rel_uid: relationUid,
         template_kind: 2,
+        ...(favoriteSenderAvatarUrl === undefined ? {} : { sender_avatar_url: favoriteSenderAvatarUrl }),
         text_content: '',
         content_payload: {
           payload_kind: 2,
@@ -6590,12 +6600,14 @@ nextPublic = next
     const relationUid = input.relationUid?.trim() || randomUUID()
     const mimeType = input.mimeType?.trim().toLowerCase() || 'image/webp'
     const fileName = input.fileName?.trim() || (stickerMetaWire?.sticker_id ? `${stickerMetaWire.sticker_id}.webp` : 'sticker.webp')
+    const packSenderAvatarUrl = await this.stableChatSenderAvatarHint(session)
     const result = await this.sourceMessageCreation<Record<string, unknown>>(source,
       '/api/v1/chats/records/send', {
         chat_session_uid: source.ownerRef,
         record_uid: recordUid,
         rel_uid: relationUid,
         template_kind: 2,
+        ...(packSenderAvatarUrl === undefined ? {} : { sender_avatar_url: packSenderAvatarUrl }),
         text_content: '',
         content_payload: {
           payload_kind: 2,
@@ -7129,6 +7141,32 @@ nextPublic = next
     return targets.length === 0 ? undefined : targets
   }
 
+  private async resolveTimelineHumanAvatarSnapshot(
+    session: ArkmeSessionCredentials,
+    senderUserId: number,
+    relation: Record<string, unknown>,
+    payload: Record<string, unknown>,
+    sendAtMillis: number,
+    historicalAvatarsToPrefetch: Array<{ ownerUserId: number; avatarRef: string }>,
+  ): Promise<{ avatarRef: string; avatarSnapshot: true } | undefined> {
+    const rawSnapshotAvatar = firstHistoricalAvatarSnapshotRef(
+      relation.sender_avatar_url,
+      objectValue(relation.extra).sender_avatar_url,
+      objectValue(payload.sender_snapshot).avatar,
+      payload.avatar,
+    )
+    if (rawSnapshotAvatar === '') return undefined
+    if (senderUserId === session.userId) {
+      this.profile.observeSelfMessageAvatarSnapshot?.(session, rawSnapshotAvatar, sendAtMillis)
+    }
+    const sealedHistorical = typeof this.profile.sealHistoricalAvatarRef === 'function'
+      ? await this.profile.sealHistoricalAvatarRef(session.userId, senderUserId, rawSnapshotAvatar).catch(() => undefined)
+      : undefined
+    if (sealedHistorical === undefined) return undefined
+    historicalAvatarsToPrefetch.push({ ownerUserId: senderUserId, avatarRef: rawSnapshotAvatar })
+    return { avatarRef: sealedHistorical, avatarSnapshot: true }
+  }
+
   async chatTimelineItems(
       data: Record<string, unknown>,
       session: ArkmeSessionCredentials,
@@ -7136,8 +7174,10 @@ nextPublic = next
       projectedSourceKind?: 'private_chat' | 'group_chat',
       bundle?: Record<string, unknown>,
       signal?: AbortSignal,
+      options: { prefetchHistoricalAvatars?: boolean } = {},
     ): Promise<ArkmeTimelineItem[]> {
       const items: ArkmeTimelineItem[] = []
+      const historicalAvatarsToPrefetch: Array<{ ownerUserId: number; avatarRef: string }> = []
       const botProfiles = await this.timelineBotDisplayProfiles(listValue(data.items), session, chatSessionUid, projectedSourceKind, signal, bundle)
       const signingKey = await this.runtime.stateStore.uniqueCode()
       const sourceKind = projectedSourceKind
@@ -7183,6 +7223,14 @@ nextPublic = next
         const mentions = await this.timelineMentionTargets(record, payload, session.userId, chatSessionUid)
         const mentionsViewer = !isMe
           && arkmeMentionMetadataMentionsViewer(record, payload, session.userId)
+        const humanAvatar = !isBot && senderUserId > 0
+          ? (
+            await this.resolveTimelineHumanAvatarSnapshot(
+              session, senderUserId, relation, payload, sendAtMillis, historicalAvatarsToPrefetch,
+            )
+            ?? { avatarRef: await this.profile.sealProfileImageRef(session.userId, senderUserId) }
+          )
+          : undefined
         items.push({
           ...(numberValue(record.status) === 1 ? recordDeletionCapability({ userId: session.userId, sourceKind: sourceKind ?? '', sourceOwnerRef: chatSessionUid,
             recordUid: uid, recordVersion: numberValue(payload.version), recordOwnerUserId: numberValue(payload.owner_user_id),
@@ -7230,7 +7278,7 @@ nextPublic = next
             senderBotDirectoryKey: arkmeBotDirectoryKey(session.userId, timelineSenderBotUid(relation), signingKey),
           } : {}),
           ...(isBot ? this.timelineBotAvatar(relation, botProfiles, session.userId)
-            : senderUserId > 0 ? { avatarRef: await this.profile.sealProfileImageRef(session.userId, senderUserId) } : {}),
+            : humanAvatar ?? {}),
           isMe,
           ...(isBot && senderUserId === session.userId ? { isIncomingForRead: false } : {}),
           ...(callRecord === undefined ? {} : { callRecord }),
@@ -7256,6 +7304,9 @@ nextPublic = next
           ...(this.media.recordMediaUnavailable(item, contentBlocks) ? { mediaUnavailable: true } : {}),
           ...(this.media.recordMediaUnavailable(item, contentBlocks, true) ? { attachmentSnapshotUnavailable: true } : {}),
         })
+      }
+      if (historicalAvatarsToPrefetch.length > 0 && options.prefetchHistoricalAvatars !== false) {
+        this.profile.prefetchHistoricalAvatars?.(historicalAvatarsToPrefetch, session)
       }
       this.hydrateTimelineExtensionParents(items)
       return items
@@ -8467,28 +8518,19 @@ nextPublic = next
         ...(extensionProjection === undefined ? {} : extensionProjection),
       }) - 1
       if (!isBot && senderUserId > 0) {
-        const rawSnapshotAvatar = normalizeHistoricalAvatarSnapshotRef(
-          stringValue(relation.sender_avatar_url)
-          || stringValue(objectValue(relation.extra).sender_avatar_url)
-          || stringValue(objectValue(payload.sender_snapshot).avatar)
-          || stringValue(payload.avatar),
+        const snapshotAvatar = await this.resolveTimelineHumanAvatarSnapshot(
+          session, senderUserId, relation, payload, sendAtMillis, historicalAvatarsToPrefetch,
         )
-        if (rawSnapshotAvatar !== '') {
-          const sealedHistorical = await this.profile.sealHistoricalAvatarRef(session.userId, senderUserId, rawSnapshotAvatar).catch(() => undefined)
-          if (sealedHistorical !== undefined) {
-            items[itemIndex]!.avatarRef = sealedHistorical
-            items[itemIndex]!.avatarSnapshot = true
-            historicalAvatarsToPrefetch.push({ ownerUserId: senderUserId, avatarRef: rawSnapshotAvatar })
-          } else {
-            senderUserIdByIndex.set(itemIndex, senderUserId)
-          }
+        if (snapshotAvatar !== undefined) {
+          items[itemIndex]!.avatarRef = snapshotAvatar.avatarRef
+          items[itemIndex]!.avatarSnapshot = true
         } else {
           senderUserIdByIndex.set(itemIndex, senderUserId)
         }
       }
     }
     if (historicalAvatarsToPrefetch.length > 0 && !options.basicPresentation) {
-      this.profile.prefetchHistoricalAvatars(historicalAvatarsToPrefetch, session)
+      this.profile.prefetchHistoricalAvatars?.(historicalAvatarsToPrefetch, session)
     }
     if (options.deferHumanAvatars) {
       const refs = new Map<number, string>()
@@ -8505,8 +8547,9 @@ nextPublic = next
     } else if (!options.basicPresentation) try {
       const profiles = await this.profile.publicProfilesByUserIds([...new Set(senderUserIdByIndex.values())], session, signal)
       for (const [index, senderUserId] of senderUserIdByIndex) {
-        if (!profiles.has(senderUserId) || items[index] === undefined) continue
-        items[index].avatarRef = await this.profile.sealProfileImageRef(session.userId, senderUserId)
+        const publicProfile = profiles.get(senderUserId)
+        if (publicProfile === undefined || items[index] === undefined) continue
+        items[index].avatarRef = await this.profile.sealProfileImageRef(session.userId, senderUserId, publicProfile.avatarUrl)
       }
     } catch {
       // Avatar decoration is optional; member references and record content remain usable.
