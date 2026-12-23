@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.136",
+  "version": "3.0.137",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.136 更新",
-      "summary": "release: 下线桌面端旧版 Codex 同步并收敛团队 AI 作战看板入口",
-      "publishedAt": "2026-12-23T08:57:22.837Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.136"
+      "title": "Arkme 插件 3.0.137 更新",
+      "summary": "release: 修复桌面端团队通道发消息超时、引用回复阻塞与待确认草稿双份残留",
+      "publishedAt": "2026-12-23T09:55:47.859Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.137"
     },
     "localHistory": {
       "version": 1
