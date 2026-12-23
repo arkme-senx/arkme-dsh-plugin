@@ -32,6 +32,7 @@ import { longArticleImageDestinations } from '../long-article-content.js'
 import {GroupTeamMentionCodec} from './group-team-mention.js'
 import { encodeMentionMetadata, type ResolvedMentions } from './mention-metadata-codec.js'
 import { recordManualEditFact } from '../record-edit-history.js'
+import { parseDingTalkBindNotice } from './dingtalk-archive-service.js'
 import type { RecordEditHistoryTarget } from './record-edit-history-service.js'
 import { recordOwnerId, type RecordOwnerId } from '../record-owner-id.js'
 import { isDshAgentInputRawRecord } from '../dsh-agent-input-source.js'
@@ -8641,6 +8642,7 @@ nextPublic = next
         payload.incr_cost_mill_sec, record.incr_cost_mill_sec, payload.incrCostMillSec, record.incrCostMillSec,
       )
       const callRecord = await this.callHistory.timelineCallRecord(item, session.userId)
+      const dingTalkBindNotice = parseDingTalkBindNotice(payload)
       const conversationPreview = arkmeChatConversationPreview(item, session.userId)
       const localSelfQuote = recordExcerptPresentation(objectValue(payload.content_payload).excerpt,stringValue(payload.text_content)) ?? (isMe && !source.groupDelegation && recordStatus === 1 ? this.runtime.stateStore.selfNoteQuotes?.project(`${this.runtime.config.environment}:${session.userId}`, uid, stringValue(payload.text_content)) : undefined)
       const representation=await new GroupRepresentationCodec(this.runtime).snapshot(relation.representation,session.userId)
@@ -8725,6 +8727,7 @@ nextPublic = next
         ...(this.media.recordMediaUnavailable(item, contentBlocks) ? { mediaUnavailable: true } : {}),
           ...(this.media.recordMediaUnavailable(item, contentBlocks, true) ? { attachmentSnapshotUnavailable: true } : {}),
         ...(sharedRecording === undefined ? {} : { sharedRecording }),
+        ...(dingTalkBindNotice === undefined ? {} : { dingTalkBindNotice }),
         ...(extensionProjection === undefined ? {} : extensionProjection),
       }) - 1
       if (!isBot && senderUserId > 0) {

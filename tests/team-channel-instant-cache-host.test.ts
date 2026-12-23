@@ -295,7 +295,7 @@ describe('Team delegated group chat instant cache open & Host-enforced revalidat
         protocol_version: 3,
         chat_session_uid: body.chat_session_uid,
         timeline_items: [{ event_id: 'ev-team', kind: 'team_membership', source: 'team_membership', occurred_at: 100, order_tie: 'ev-team', content_status: 'available', payload: { chat_session_uid: 'group', team_name: '接待', kind: 'joined' } }],
-        sources: CHAT_TIMELINE_SOURCES.map(source => ({ source, status: source === 'team_membership' ? 'ready' : 'not_applicable', item_count: source === 'team_membership' ? 1 : 0 })),
+        sources: CHAT_TIMELINE_SOURCES.filter(s => s !== 'dingtalk_import').map(source => ({ source, status: source === 'team_membership' ? 'ready' : 'not_applicable', item_count: source === 'team_membership' ? 1 : 0 })),
         complete: true,
         window_token: 'window',
         older_cursor: 'older',

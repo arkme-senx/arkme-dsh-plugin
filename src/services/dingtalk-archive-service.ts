@@ -23,6 +23,14 @@ import {
   objectValue,
   stringValue,
 } from './service.js'
+import type {
+  ArkmeDingTalkBindNotice,
+  ArkmeDingTalkBoundAttachment,
+  ArkmeDingTalkBoundMessageItem,
+  ArkmeDingTalkBoundMessagesPage,
+  ArkmeDingTalkBoundStatusItem,
+  ArkmeDingTalkPeerAction,
+} from '../types.js'
 import { isBackendRouteUnavailable } from './service-error.js'
 
 const HEX_SHA256 = /^[0-9a-f]{64}$/
@@ -469,6 +477,226 @@ export class DingTalkArchiveService {
     }
   }
 
+  async boundStatus(bindingIds: string[], signal?: AbortSignal): Promise<ArkmeDingTalkBoundStatusItem[]> {
+    const session = await this.runtime.requireSession()
+    const normalized = Array.from(new Set(bindingIds.map(id => id.trim()).filter(Boolean))).sort()
+    if (normalized.length === 0) return []
+    try {
+      const raw = await this.runtime.authenticatedDataPost<Record<string, unknown>>(
+        '/api/v1/dingtalk-bound/status',
+        { binding_ids: normalized },
+        session,
+        signal,
+        {
+          scope: this.runtime.requestScope(session.userId),
+          lane: 'interactive-read',
+          service: 'data',
+          bypassCache: true,
+          requestTimeoutMs: 10_000,
+        },
+      )
+      return normalizeBoundStatusList(raw)
+    } catch (error) {
+      throw this.sanitizeError(error)
+    }
+  }
+
+  async boundListBySession(chatSessionUid: string, signal?: AbortSignal): Promise<ArkmeDingTalkBoundStatusItem[]> {
+    const session = await this.runtime.requireSession()
+    const trimmed = chatSessionUid.trim()
+    if (trimmed === '') return []
+    try {
+      const raw = await this.runtime.authenticatedDataPost<Record<string, unknown>>(
+        '/api/v1/dingtalk-bound/list-by-session',
+        { chat_session_uid: trimmed },
+        session,
+        signal,
+        {
+          scope: this.runtime.requestScope(session.userId),
+          lane: 'interactive-read',
+          service: 'data',
+          bypassCache: true,
+          requestTimeoutMs: 10_000,
+        },
+      )
+      return normalizeBoundStatusList(raw)
+    } catch (error) {
+      throw this.sanitizeError(error)
+    }
+  }
+
+  async boundListBySpeaker(speakerId: string, signal?: AbortSignal): Promise<ArkmeDingTalkBoundStatusItem[]> {
+    const session = await this.runtime.requireSession()
+    const trimmed = speakerId.trim()
+    if (trimmed === '') return []
+    try {
+      const raw = await this.runtime.authenticatedDataPost<Record<string, unknown>>(
+        '/api/v1/dingtalk-bound/list-by-speaker',
+        { speaker_id: trimmed },
+        session,
+        signal,
+        {
+          scope: this.runtime.requestScope(session.userId),
+          lane: 'interactive-read',
+          service: 'data',
+          bypassCache: true,
+          requestTimeoutMs: 10_000,
+        },
+      )
+      return normalizeBoundStatusList(raw)
+    } catch (error) {
+      throw this.sanitizeError(error)
+    }
+  }
+
+  async boundMessages(
+    params: { bindingId: string; q?: string; from?: number; to?: number; cursor?: string; limit?: number },
+    signal?: AbortSignal,
+  ): Promise<ArkmeDingTalkBoundMessagesPage> {
+    const session = await this.runtime.requireSession()
+    const bindingId = params.bindingId.trim()
+    if (bindingId === '') {
+      throw new ArkmePluginError('dingtalk-archive-invalid-param', '关联标识无效', false, 400)
+    }
+    const body: Record<string, unknown> = {
+      binding_id: bindingId,
+      limit: Math.max(1, Math.min(200, Math.trunc(params.limit ?? 50))),
+    }
+    const q = params.q?.trim() ?? ''
+    if (q !== '') body.q = q.slice(0, 200)
+    if (params.from !== undefined && Number.isSafeInteger(params.from) && params.from > 0) body.from = params.from
+    if (params.to !== undefined && Number.isSafeInteger(params.to) && params.to > 0) body.to = params.to
+    const cursor = params.cursor?.trim() ?? ''
+    if (cursor.length > 1024) {
+      throw new ArkmePluginError('dingtalk-archive-invalid-param', '分页游标无效', false, 400)
+    }
+    const sentCursor = cursor
+    if (sentCursor !== '') body.cursor = sentCursor
+    try {
+      const raw = await this.runtime.authenticatedDataPost<Record<string, unknown>>(
+        '/api/v1/dingtalk-bound/messages',
+        body,
+        session,
+        signal,
+        {
+          scope: this.runtime.requestScope(session.userId),
+          lane: 'interactive-read',
+          service: 'data',
+          bypassCache: true,
+          requestTimeoutMs: 18_000,
+        },
+      )
+      const nextCursor = stringValue(raw.cursor).trim()
+      if (nextCursor !== '' && nextCursor === sentCursor) {
+        throw new ArkmePluginError('dingtalk-archive-cursor-invalid', '结果分页异常，请刷新重试', true, 502)
+      }
+      const binding = normalizeBoundStatusItem(raw.binding)
+      const items = (Array.isArray(raw.items) ? raw.items : [])
+        .map(normalizeBoundMessage)
+        .filter((item): item is ArkmeDingTalkBoundMessageItem => item !== undefined)
+      return {
+        ...(binding ? { binding } : {}),
+        items,
+        ...(nextCursor !== '' ? { cursor: nextCursor } : {}),
+      }
+    } catch (error) {
+      throw this.sanitizeError(error)
+    }
+  }
+
+  async boundPeerAction(
+    bindingId: string,
+    action: ArkmeDingTalkPeerAction,
+    signal?: AbortSignal,
+  ): Promise<ArkmeDingTalkBoundStatusItem> {
+    const session = await this.runtime.requireSession()
+    const trimmed = bindingId.trim()
+    if (trimmed === '' || !['hide', 'unhide', 'report_wrong_person'].includes(action)) {
+      throw new ArkmePluginError('dingtalk-archive-invalid-param', '操作参数无效', false, 400)
+    }
+    try {
+      const raw = await this.runtime.authenticatedDataPost<Record<string, unknown>>(
+        '/api/v1/dingtalk-bound/peer-action',
+        { binding_id: trimmed, action },
+        session,
+        signal,
+        {
+          scope: this.runtime.requestScope(session.userId),
+          lane: 'interactive-read',
+          service: 'data',
+          bypassCache: true,
+          requestTimeoutMs: 12_000,
+        },
+      )
+      const updated = normalizeBoundStatusItem(raw.binding) ?? normalizeBoundStatusItem(raw)
+      if (!updated) {
+        throw new ArkmePluginError('dingtalk-archive-request-failed', '操作状态返回无效', true, 502)
+      }
+      return updated
+    } catch (error) {
+      throw this.sanitizeError(error)
+    }
+  }
+
+  async boundUpgrade(
+    bindingId: string,
+    counterpartUserId: number,
+    signal?: AbortSignal,
+  ): Promise<ArkmeDingTalkBoundStatusItem> {
+    const session = await this.runtime.requireSession()
+    const trimmed = bindingId.trim()
+    if (trimmed === '' || !Number.isSafeInteger(counterpartUserId) || counterpartUserId <= 0) {
+      throw new ArkmePluginError('dingtalk-archive-invalid-param', '升级参数无效', false, 400)
+    }
+    try {
+      const raw = await this.runtime.authenticatedDataPost<Record<string, unknown>>(
+        '/api/v1/import/dingtalk/bind-upgrade',
+        { owner_id: session.userId, binding_id: trimmed, counterpart_user_id: counterpartUserId },
+        session,
+        signal,
+        {
+          scope: this.runtime.requestScope(session.userId),
+          lane: 'interactive-read',
+          service: 'data',
+          bypassCache: true,
+          requestTimeoutMs: 18_000,
+        },
+      )
+      const updated = normalizeBoundStatusItem(raw.binding) ?? normalizeBoundStatusItem(raw)
+      if (!updated) {
+        throw new ArkmePluginError('dingtalk-archive-request-failed', '升级结果无效', true, 502)
+      }
+      return updated
+    } catch (error) {
+      throw this.sanitizeError(error)
+    }
+  }
+
+  async boundUnbind(bindingId: string, signal?: AbortSignal): Promise<void> {
+    const session = await this.runtime.requireSession()
+    const trimmed = bindingId.trim()
+    if (trimmed === '') {
+      throw new ArkmePluginError('dingtalk-archive-invalid-param', '关联标识无效', false, 400)
+    }
+    try {
+      await this.runtime.authenticatedDataPost<Record<string, unknown>>(
+        '/api/v1/import/dingtalk/bind-unbind',
+        { owner_id: session.userId, binding_id: trimmed },
+        session,
+        signal,
+        {
+          scope: this.runtime.requestScope(session.userId),
+          lane: 'interactive-read',
+          service: 'data',
+          bypassCache: true,
+          requestTimeoutMs: 12_000,
+        },
+      )
+    } catch (error) {
+      throw this.sanitizeError(error)
+    }
+  }
+
   async history(
     params: { cursor?: string } = {},
     signal?: AbortSignal,
@@ -587,6 +815,10 @@ export class DingTalkArchiveService {
     if (error instanceof Error && error.name === 'AbortError') return error
     const code = extractArchiveErrorCode(error)
     switch (code) {
+      case 'binding_revoked':
+        return new ArkmePluginError('dingtalk-archive-revoked', '该钉钉聊天记录关联已撤销', false, 403)
+      case 'forbidden':
+        return new ArkmePluginError('dingtalk-archive-forbidden', '暂无权查看该钉钉关联记录', false, 403)
       case 'archive_disabled':
         return new ArkmePluginError('dingtalk-archive-disabled', '钉钉私人归档暂未开放', false, 403)
       case 'archive_busy':
@@ -612,5 +844,162 @@ export class DingTalkArchiveService {
       )
     }
     return new ArkmePluginError('dingtalk-archive-request-failed', '暂时无法加载钉钉归档，请稍后重试', true, 502)
+  }
+}
+
+function sanitizeBoundMiniAppPath(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed === '' || trimmed.length > 256 || /[\u0000-\u001F\u007F]/.test(trimmed)) {
+    return ''
+  }
+  let current = trimmed
+  const variants = [current]
+  for (let i = 0; i < 3; i++) {
+    try {
+      const decoded = decodeURIComponent(current)
+      if (decoded === current) break
+      current = decoded
+      variants.push(current)
+    } catch {
+      return ''
+    }
+  }
+  if (current.includes('%')) return ''
+  for (const candidate of variants) {
+    if (
+      !candidate.startsWith('/') ||
+      candidate.startsWith('//') ||
+      candidate.includes('..') ||
+      candidate.includes('\\') ||
+      candidate.includes(':') ||
+      /[\u0000-\u001F\u007F]/.test(candidate)
+    ) {
+      return ''
+    }
+  }
+  return trimmed
+}
+
+export function parseDingTalkBindNotice(payload: unknown, depth = 0): ArkmeDingTalkBindNotice | undefined {
+  if (depth > 4) return undefined
+  let candidate: unknown = payload
+  if (typeof candidate === 'string') {
+    try { candidate = JSON.parse(candidate) } catch { return undefined }
+  }
+  const row = objectValue(candidate)
+  if (Object.keys(row).length === 0) return undefined
+  const renderKind = stringValue(row.render_kind ?? row.renderKind).trim()
+  if (renderKind === 'dingtalk_chat_bound' || renderKind === 'dingtalk_chat_bind_rejected') {
+    const schemaVersion = intValue(row.schema_version ?? row.schemaVersion)
+    const bindingId = stringValue(row.binding_id ?? row.bindingId).trim()
+    if (schemaVersion !== 1 || bindingId === '' || bindingId.length > 128) return undefined
+    return {
+      kind: renderKind === 'dingtalk_chat_bound' ? 'bound' : 'rejected',
+      bindingId,
+      authVersion: intValue(row.auth_version ?? row.authVersion),
+      ownerUserId: intValue(row.owner_user_id ?? row.ownerUserId),
+      counterpartUserId: intValue(row.counterpart_user_id ?? row.counterpartUserId),
+      messageCount: intValue(row.message_count ?? row.messageCount),
+      earliestAt: intValue(row.earliest_at ?? row.earliestAt),
+      latestAt: intValue(row.latest_at ?? row.latestAt),
+      miniAppPath: sanitizeBoundMiniAppPath(stringValue(row.miniapp_path ?? row.miniAppPath)),
+      reason: stringValue(row.reason).trim(),
+    }
+  }
+  for (const key of ['render_content_payload', 'content_payload', 'contentPayload', 'record_payload', 'extra']) {
+    if (row[key] !== undefined) {
+      const nested = parseDingTalkBindNotice(row[key], depth + 1)
+      if (nested) return nested
+    }
+  }
+  return undefined
+}
+
+function normalizeBoundStatusItem(raw: unknown): ArkmeDingTalkBoundStatusItem | undefined {
+  const row = objectValue(raw)
+  const bindingId = stringValue(row.binding_id ?? row.bindingId ?? row.id).trim()
+  if (bindingId === '') return undefined
+  const targetKind = stringValue(row.target_kind ?? row.targetKind) === 'manual_speaker' ? 'manual_speaker' : 'private_chat'
+  const rawStatus = stringValue(row.status).trim()
+  const status = rawStatus === '' ? 'unknown_revoked' : rawStatus
+  const isActive = status === 'active'
+  const canView = typeof row.can_view === 'boolean'
+    ? row.can_view
+    : typeof row.canView === 'boolean'
+      ? row.canView
+      : isActive
+  const isOwner = row.is_owner === true || row.isOwner === true
+  const targetDisplayName = stringValue(row.target_speaker_name ?? row.targetSpeakerName ?? row.target_display_name ?? row.targetDisplayName).trim()
+  const dingtalkChatName = stringValue(row.dingtalk_chat_name ?? row.dingtalkChatName ?? row.peer_sender_name ?? row.peerSenderName ?? row.target_speaker_name ?? row.chat_name).trim()
+  return {
+    bindingId,
+    targetKind,
+    status,
+    isActive,
+    peerHidden: row.peer_hidden === true || row.peerHidden === true,
+    canView,
+    isOwner,
+    ownerUserId: intValue(row.owner_user_id ?? row.ownerUserId ?? row.owner),
+    counterpartUserId: intValue(row.counterpart_user_id ?? row.counterpartUserId),
+    targetDisplayName,
+    dingtalkChatName,
+    authVersion: intValue(row.auth_version ?? row.authVersion),
+    messageCount: intValue(row.message_count ?? row.messageCount),
+    earliestAt: intValue(row.earliest_at ?? row.earliestAt),
+    latestAt: intValue(row.latest_at ?? row.latestAt),
+    noticeState: stringValue(row.notice_state ?? row.noticeState).trim(),
+    upgradeReady: row.upgrade_ready === true || row.upgradeReady === true,
+    upgradeCounterpartUserId: intValue(row.linked_user_id ?? row.linkedUserId ?? row.upgrade_counterpart_user_id ?? row.upgradeCounterpartUserId),
+    upgradeCounterpartName: stringValue(row.upgrade_counterpart_name ?? row.upgradeCounterpartName ?? row.target_speaker_name).trim(),
+  }
+}
+
+function normalizeBoundStatusList(raw: Record<string, unknown>): ArkmeDingTalkBoundStatusItem[] {
+  const list = Array.isArray(raw.items) ? raw.items : []
+  return list
+    .map(normalizeBoundStatusItem)
+    .filter((item): item is ArkmeDingTalkBoundStatusItem => item !== undefined)
+}
+
+function normalizeBoundMessage(raw: unknown): ArkmeDingTalkBoundMessageItem | undefined {
+  const row = objectValue(raw)
+  const mid = stringValue(row.mid).trim()
+  if (mid === '') return undefined
+  const rawSide = stringValue(row.sender_side ?? row.senderSide).trim()
+  const senderSide = rawSide === 'self' || rawSide === 'peer' ? rawSide : 'neutral'
+  const filesAvailable = row.files_available === true
+  const filesPending = !filesAvailable && row.files_pending === true
+  const assets = Array.isArray(row.assets) ? row.assets : []
+  const attachments: ArkmeDingTalkBoundAttachment[] = assets.map(entry => {
+    const a = objectValue(entry)
+    const sha256 = stringValue(a.sha256).trim()
+    const gap = stringValue(a.gap).trim()
+    const available = filesAvailable && gap === '' && HEX_SHA256.test(sha256)
+    const pending = !available && filesPending && gap === '' && HEX_SHA256.test(sha256)
+    const reason = gap !== '' ? '来源未提供可用原件' : pending ? '原件待核验完成后可下载' : !available ? '该批次未包含原件' : undefined
+    return {
+      sha256,
+      size: intValue(a.size),
+      name: stringValue(a.name).trim() || '附件',
+      gap,
+      available,
+      pending,
+      ...(reason ? { reason } : {}),
+    }
+  })
+  const replyTo = stringValue(row.reply_to ?? row.replyTo).trim()
+  return {
+    mid,
+    sentAt: intValue(row.sent_at ?? row.sentAt),
+    typ: stringValue(row.typ).trim() || 'text',
+    sender: stringValue(row.sender).trim() || '成员',
+    senderSide,
+    text: stringValue(row.text),
+    display: stringValue(row.display).trim() || 'text',
+    ...(replyTo !== '' ? { replyTo } : {}),
+    forwardCount: intValue(row.forward_count ?? row.forwardCount),
+    filesAvailable,
+    filesPending,
+    attachments,
   }
 }

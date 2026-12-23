@@ -1419,6 +1419,12 @@ export function buildAuditMockBridgeScript(params: {
       semantic: {
         search: function () { return okCall('mp.data.semantic.search', { items: [] }); }
       },
+      dingtalkArchive: {
+        bindQuery: function () { var d = requireScope('mp.data.dingtalkArchive.bindQuery', 'dingtalk_archive:bind'); return d || okCall('mp.data.dingtalkArchive.bindQuery', { items: [], jotmo_candidates: [], warnings: [] }); },
+        bindMutate: function () { var d = requireScope('mp.data.dingtalkArchive.bindMutate', 'dingtalk_archive:bind'); return d || okCall('mp.data.dingtalkArchive.bindMutate', { ok: true }); },
+        boundQuery: function () { var d = requireScope('mp.data.dingtalkArchive.boundQuery', 'dingtalk_archive:bound_read'); return d || okCall('mp.data.dingtalkArchive.boundQuery', { items: [] }); },
+        boundMutate: function () { var d = requireScope('mp.data.dingtalkArchive.boundMutate', 'dingtalk_archive:bound_read'); return d || okCall('mp.data.dingtalkArchive.boundMutate', { ok: true }); }
+      },
       teamAgent: {
         query: function (p) {
           var d = requireScope('mp.data.teamAgent.query', 'team_agent:read');

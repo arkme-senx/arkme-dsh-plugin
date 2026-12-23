@@ -46,7 +46,7 @@ const makePage = (text = 'body', eventId = 'event-1'): ArkmeTimelinePage => ({
 })
 
 const makeRemoteResponse = (text = 'hello', sessionUid = 'chat-1', extraItems: Array<Record<string, unknown>> = []) => ({
-  protocol_version: 3,
+  protocol_version: 4,
   chat_session_uid: sessionUid,
   timeline_items: [
     {

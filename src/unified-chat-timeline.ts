@@ -1,6 +1,6 @@
 import type { ArkmeConversationMemberJoinEvent, ArkmeConversationMemberJoinPerson, ArkmeInterwovenMention, ArkmeMemberEvent, ArkmeTimelineItem } from './types.js'
 
-export const CHAT_TIMELINE_SOURCES = ['messages', 'interwoven', 'group_metadata', 'member_left', 'ai_polish', 'world_public', 'wechat_import', 'offline_context','team_membership'] as const
+export const CHAT_TIMELINE_SOURCES = ['messages', 'interwoven', 'group_metadata', 'member_left', 'ai_polish', 'world_public', 'wechat_import', 'offline_context','team_membership', 'dingtalk_import'] as const
 export type ArkmeTimelineSource = typeof CHAT_TIMELINE_SOURCES[number]
 export type ArkmeTimelineMode = 'initial' | 'older' | 'newer' | 'around' | 'refresh'
 export interface ArkmeUnifiedTimelineQuery {
@@ -63,7 +63,7 @@ export type ArkmeUnifiedTimelineEvent = ArkmeTimelineEventOrder & (
   | { kind: 'member-join'; item: ArkmeTimelineMemberJoinEvent }
   | { kind: 'notice'; text: string; retryable?: true; hidden?: true; recallSender?: Pick<ArkmeTimelineItem, 'senderName' | 'memberRef' | 'isMe'>
     recall?: RecalledTimelineMessage; recallPolicy?: import('./conversation-recall.js').RecallPolicyEvent }
-  | { kind: 'external'; title: string; text: string }
+  | { kind: 'external'; title: string; text: string; dingtalk?: { bindingId: string; mid: string; senderName: string; senderSide: 'self' | 'peer' | 'neutral'; attachmentCount: number; dingtalkChatName: string } }
   | { kind: 'world-public'; recordRef: string; authorName: string; isOwn?: boolean; memberRef?: string }
   | { kind: 'offline-context'; entryRef: string; revision: string; title: string; summary: string }
 )
