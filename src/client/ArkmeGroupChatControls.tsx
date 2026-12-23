@@ -2,7 +2,10 @@
 import { recallPolicyMenuItem } from './ArkmeConversationRecall.js'
 import { arkmeDayKey, arkmeWallClockIso } from './display-time-zone.js'
 import {useGroupTeamMentions} from './use-group-team-mentions.js'
-import {GroupTeamsSection} from './GroupTeamsSection.js'
+import { invalidateTeamWorkspace } from './team-messaging-events.js'
+import { refreshTeamDirectory } from './team-conversation-directory.js'
+import { arkmeAuthStore } from './auth-store.js'
+import { GroupTeamsSection } from './GroupTeamsSection.js'
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
 
 import { ArkmePeoplePickerSearch } from './ArkmePeoplePickerSearch.js'
@@ -1551,7 +1554,8 @@ function GroupSettingsMenu(props: {
   const [transferTeams, setTransferTeams] = useState<ArkmeTeam[]>([])
   const [transferTeamRef, setTransferTeamRef] = useState('')
   const [shareHistoryWithTeam, setShareHistoryWithTeam] = useState(true)
-  const [keepPersonalOrTeam, setKeepPersonalOrTeam] = useState(true)
+  const [keepPersonalMember, setKeepPersonalMember] = useState(true)
+  const [keepOldTeamMember, setKeepOldTeamMember] = useState(true)
   const [transferBusy, setTransferBusy] = useState(false)
   const [transferError, setTransferError] = useState('')
   useEffect(() => {
@@ -1577,9 +1581,15 @@ function GroupSettingsMenu(props: {
       await callArkme<GroupOwnerTransferResult>('group.owner.transfer', {
         sourceRef: actionTarget.sourceRef,
         targetOwnerKind: toPersonal ? 'user' : 'team',
-        ...(toPersonal ? { keepOldTeamMember: keepPersonalOrTeam } : { targetTeamRef: transferTeamRef, shareHistoryWithTeam, keepPersonalMember: keepPersonalOrTeam }),
+        ...(toPersonal ? { keepOldTeamMember } : { targetTeamRef: transferTeamRef, shareHistoryWithTeam, keepPersonalMember }),
       })
       setTransferOpen(false)
+      const authSnapshot = arkmeAuthStore.getSnapshot().auth
+      if (authSnapshot?.status === 'authenticated') {
+        const accountKey = `${authSnapshot.environment}:${String(authSnapshot.userId)}`
+        invalidateTeamWorkspace(accountKey, actionTarget.sourceKey)
+        void refreshTeamDirectory(accountKey)
+      }
       props.onMembershipChanged(actionTarget)
     } catch (caught) {
       setTransferError(errorMessage(caught))
@@ -1731,7 +1741,7 @@ function GroupSettingsMenu(props: {
         return
       }
       if (id === 'transfer-owner') {
-        if (canTransferOwner) { close(); setShareHistoryWithTeam(true); setKeepPersonalOrTeam(true); setTransferError(''); setTransferOpen(true) }
+        if (canTransferOwner) { close(); setShareHistoryWithTeam(true); setKeepPersonalMember(true); setKeepOldTeamMember(true); setTransferError(''); setTransferOpen(true) }
         return
       }
       if (id === 'leave') { close(); void leaveOrDissolve() }
@@ -1769,15 +1779,18 @@ function GroupSettingsMenu(props: {
                   <span>{tr('仅开放转让后新消息')}</span>
                 </label>
               </fieldset>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
-                <input type="checkbox" checked={keepPersonalOrTeam} disabled={transferBusy} onChange={e => setKeepPersonalOrTeam(e.target.checked)} />
-                <span>{tr('我本人继续保留在个人群成员列表')}</span>
+              <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8, fontSize: 13 }}>
+                <input type="checkbox" checked={keepPersonalMember} disabled={transferBusy} style={{ marginTop: 3 }} onChange={e => setKeepPersonalMember(e.target.checked)} />
+                <span style={{ display: 'grid', gap: 2 }}>
+                  <span>{tr('保留我的个人群成员身份')}</span>
+                  <span style={{ fontSize: 11, color: colors.secondary, lineHeight: 1.5 }}>{tr('默认开启以保留移动推送与个人发言切换，侧边栏仅在团队通道保留唯一入口；关闭后将退出个人成员身份，不再接收个人推送与个人发言。')}</span>
+                </span>
               </label>
             </>}
         </div> : <div style={{ display: 'grid', gap: 10 }}>
           <p style={{ fontSize: 13, color: colors.secondary, margin: 0 }}>{tr('转回个人后，你将成为该群聊的个人群主。')}</p>
           <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
-            <input type="checkbox" checked={keepPersonalOrTeam} disabled={transferBusy} onChange={e => setKeepPersonalOrTeam(e.target.checked)} />
+            <input type="checkbox" checked={keepOldTeamMember} disabled={transferBusy} onChange={e => setKeepOldTeamMember(e.target.checked)} />
             <span>{tr('原群主团队保留为参与团队')}</span>
           </label>
         </div>}

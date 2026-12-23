@@ -1189,6 +1189,8 @@ describe('authoritative full-scan pruning', () => {
 
     const failedSnapshot = await test.owner.read()
     expect(failedSnapshot.projection?.phase).toBe('failed')
+    expect(failedSnapshot.projection?.failureScope).toBe('secondary')
+    expect(failedSnapshot.projection?.degradedStages).toEqual(['absent-verification'])
     expect(failedSnapshot.items.map(item => item.sourceKey).sort()).toEqual(['key-1', 'key-2'])
     expect(failedSnapshot.projection?.removedSourceKeys).toEqual([])
 
@@ -1691,5 +1693,239 @@ describe('authoritative full-scan pruning', () => {
     expect(warmedRefs).toContain('avatar-ref-31')
     expect(warmedRefs).not.toContain('avatar-ref-30')
     expect(warmedRefs).not.toContain('avatar-ref-1')
+  })
+})
+
+describe('directory sync resilience under high latency and partial failures', () => {
+  it('flushes page-1 visibility immediately and batches pages 2..11 into 200-item queries (502 sessions -> 4 visibility calls)', async () => {
+    const total = 502
+    const allRows = Array.from({ length: total }, (_, idx) => row(total - idx, { activeAtMillis: (total - idx) * 10 }))
+    const pages: ArkmeSourceItem[][] = []
+    for (let i = 0; i < allRows.length; i += 50) pages.push(allRows.slice(i, i + 50))
+    expect(pages).toHaveLength(11)
+
+    const batchSizes: number[] = []
+    const test = setup(async cursor => {
+      const idx = cursor === undefined ? 0 : Number(cursor)
+      const next = idx + 1 < pages.length ? String(idx + 1) : undefined
+      return page(pages[idx]!, next)
+    })
+    test.preferences.query.mockImplementation(async (refs: string[]) => {
+      batchSizes.push(refs.length)
+      return { items: refs.map(entryRef => ({ entryKind: 'source' as const, entryRef, hidden: false })) }
+    })
+
+    await test.owner.read()
+    await test.owner.settled()
+
+    const after = await test.owner.read()
+    expect(after.projection?.phase).toBe('complete')
+    expect(after.projection?.failureScope).toBeUndefined()
+    expect(after.projection?.degradedStages).toBeUndefined()
+    expect(after.projection?.lastCoreSyncAtMillis).toBeTypeOf('number')
+    expect(after.items).toHaveLength(total)
+    expect(test.source.listSources).toHaveBeenCalledTimes(11)
+    // Page 1 (50) immediately, then pages 2..5 (200), pages 6..9 (200), pages 10..11 (52) = 4 queries instead of 11!
+    expect(batchSizes).toEqual([50, 200, 200, 52])
+  })
+
+  it('degrades partial source-visibility 504 as secondary failure and recovers ONLY the failed batch without rescanning chats/list', async () => {
+    const allRows = Array.from({ length: 120 }, (_, idx) => row(120 - idx, { activeAtMillis: (120 - idx) * 10 }))
+    const pages = [allRows.slice(0, 50), allRows.slice(50, 100), allRows.slice(100, 120)]
+    const test = setup(async cursor => {
+      const idx = cursor === undefined ? 0 : Number(cursor)
+      const next = idx + 1 < pages.length ? String(idx + 1) : undefined
+      return page(pages[idx]!, next)
+    })
+
+    vi.useFakeTimers()
+    const visibilityCalls: number[] = []
+    let failSecondBatch = true
+    test.preferences.query.mockImplementation(async (refs: string[]) => {
+      visibilityCalls.push(refs.length)
+      if (refs.length === 70 && failSecondBatch) {
+        failSecondBatch = false
+        throw new ArkmePluginError('arkme-http-504', 'Gateway Timeout', true, 504)
+      }
+      return { items: refs.map(entryRef => ({ entryKind: 'source' as const, entryRef, hidden: false })) }
+    })
+
+    await test.owner.read()
+    await vi.advanceTimersByTimeAsync(10)
+
+    const degraded = await test.owner.read()
+    expect(degraded.items).toHaveLength(120)
+    expect(degraded.projection?.phase).toBe('failed')
+    expect(degraded.projection?.failureScope).toBe('secondary')
+    expect(degraded.projection?.degradedStages).toEqual(['source-visibility'])
+    expect(test.source.listSources).toHaveBeenCalledTimes(3)
+
+    // Scheduled targeted recovery runs ~1s later and queries ONLY the 70 failed refs without re-running chats/list!
+    // Even if a caller invokes read() while targeted changeWork is in flight, it MUST NOT start a redundant full scan.
+    const targetedRecoveryGate = gate<Awaited<ReturnType<typeof test.preferences.query>>>()
+    test.preferences.query.mockImplementationOnce(async (refs: string[]) => {
+      visibilityCalls.push(refs.length)
+      return await targetedRecoveryGate.promise
+    })
+    await vi.advanceTimersByTimeAsync(1_050)
+    expect(visibilityCalls).toEqual([50, 70, 70])
+    const midRecoveryRead = await test.owner.read()
+    expect(midRecoveryRead.items).toHaveLength(120)
+    expect(test.source.listSources).toHaveBeenCalledTimes(3)
+    targetedRecoveryGate.resolve({
+      items: allRows.slice(50, 120).map(item => ({ entryKind: 'source' as const, entryRef: item.sourceRef, hidden: false })),
+    })
+    await vi.advanceTimersByTimeAsync(50)
+    const recovered = await test.owner.read()
+    expect(recovered.projection?.phase).toBe('complete')
+    expect(recovered.projection?.failureScope).toBeUndefined()
+    expect(recovered.projection?.degradedStages).toBeUndefined()
+    expect(test.source.listSources).toHaveBeenCalledTimes(3)
+    expect(visibilityCalls).toEqual([50, 70, 70])
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('degrades bot-visibility 504 as secondary failure, keeps bots visible, and recovers ONLY bot visibility without rescanning chats/list', async () => {
+    const bot = {
+      botRef: 'bot-1',
+      directoryKey: 'bot:1',
+      name: 'Alpha Bot',
+      provider: 'openclaw' as const,
+      description: '',
+      status: 'online' as const,
+      directChatAvailable: true,
+    }
+    const test = setup(async () => page([row(1)]))
+    test.readBots.mockResolvedValue({ items: [bot] })
+
+    vi.useFakeTimers()
+    let failBotVisibility = true
+    test.preferences.query.mockImplementation(async (refs: string[], bots?: string[]) => {
+      if ((bots?.length ?? 0) > 0 && failBotVisibility) {
+        failBotVisibility = false
+        throw new ArkmePluginError('arkme-http-504', 'Bot visibility timeout', true, 504)
+      }
+      return {
+        items: [
+          ...refs.map(entryRef => ({ entryKind: 'source' as const, entryRef, hidden: false })),
+          ...(bots ?? []).map(entryRef => ({ entryKind: 'bot' as const, entryRef, hidden: false })),
+        ],
+      }
+    })
+
+    await test.owner.read()
+    await vi.advanceTimersByTimeAsync(10)
+
+    const degraded = await test.owner.read()
+    expect(degraded.items).toHaveLength(1)
+    expect(degraded.projection?.bots).toHaveLength(1)
+    expect(degraded.projection?.phase).toBe('failed')
+    expect(degraded.projection?.failureScope).toBe('secondary')
+    expect(degraded.projection?.degradedStages).toEqual(['bot-visibility'])
+    expect(test.source.listSources).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(1_500)
+    const recovered = await test.owner.read()
+    expect(recovered.projection?.phase).toBe('complete')
+    expect(recovered.projection?.bots).toHaveLength(1)
+    expect(recovered.projection?.visibility).toContainEqual({ entryKind: 'bot', entryRef: 'bot-1', hidden: false })
+    // Must NOT have rescanned chats/list!
+    expect(test.source.listSources).toHaveBeenCalledTimes(1)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('continues low-frequency jittered self-healing probe after 5 fast retries on retryable 504 errors and clears timer on reset', async () => {
+    vi.useFakeTimers()
+    let remainingFailures = 6 // initial + 5 fast retries all fail; 1st low-freq probe succeeds
+    const test = setup(async () => {
+      if (remainingFailures > 0) {
+        remainingFailures -= 1
+        throw new ArkmePluginError('arkme-http-504', 'Upstream 504', true, 504)
+      }
+      return page([row(1)])
+    })
+
+    await expect(test.owner.read()).rejects.toThrow('Upstream 504')
+    // Initial attempt + 5 fast retries (1s + 2s + 4s + 8s + 16s = 31s; none fires between 32s and 240s)
+    await vi.advanceTimersByTimeAsync(240_000)
+    expect(test.source.listSources).toHaveBeenCalledTimes(6)
+    expect(test.emitted.at(-1)?.projection).toMatchObject({ phase: 'failed', failureScope: 'core' })
+
+    // Advance past 300s+jitter low-frequency probe mark (31s + 315s = 346s total) -> self-heals!
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(test.source.listSources).toHaveBeenCalledTimes(7)
+    const healed = await test.owner.read()
+    expect(healed.projection?.phase).toBe('complete')
+    expect(healed.items).toHaveLength(1)
+    expect(vi.getTimerCount()).toBe(0)
+
+    // Also verify reset() tears down an active low-frequency probe cleanly with zero leaked timers.
+    remainingFailures = 100
+    await test.owner.read(true)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(vi.getTimerCount()).toBeGreaterThan(0)
+    test.owner.reset()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('recovers sessions-delta visibility failure via targeted visibility retry without rescanning chats/list', async () => {
+    const test = setup(async () => page([row(1)]))
+    await test.owner.read()
+    await test.owner.settled()
+    expect(test.source.listSources).toHaveBeenCalledTimes(1)
+
+    vi.useFakeTimers()
+    let failDeltaVisibility = true
+    test.preferences.query.mockImplementation(async (refs: string[]) => {
+      if (refs.includes('ref-2') && failDeltaVisibility) {
+        failDeltaVisibility = false
+        throw new ArkmePluginError('arkme-http-504', 'Delta visibility timeout', true, 504)
+      }
+      return { items: refs.map(entryRef => ({ entryKind: 'source' as const, entryRef, hidden: false })) }
+    })
+
+    await test.owner.accept({
+      type: 'sessions-delta',
+      revision: 12,
+      updates: [{ source: row(2, { activeAtMillis: 200 }), timelineItems: [] }],
+    })
+    const degraded = await test.owner.read()
+    expect(degraded.projection?.phase).toBe('failed')
+    expect(degraded.projection?.failureScope).toBe('secondary')
+    expect(degraded.projection?.degradedStages).toEqual(['source-visibility'])
+
+    await vi.advanceTimersByTimeAsync(1_500)
+    const healed = await test.owner.read()
+    expect(healed.projection?.phase).toBe('complete')
+    expect(healed.projection?.visibility).toContainEqual({ entryKind: 'source', entryRef: 'ref-2', hidden: false })
+    expect(test.source.listSources).toHaveBeenCalledTimes(1)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('wakes a waiting low-frequency probe immediately when an SSE invalidation arrives', async () => {
+    vi.useFakeTimers()
+    let remainingFailures = 6
+    const test = setup(async () => {
+      if (remainingFailures > 0) {
+        remainingFailures -= 1
+        throw new ArkmePluginError('arkme-http-504', 'Upstream 504', true, 504)
+      }
+      return page([row(1)])
+    })
+
+    await expect(test.owner.read()).rejects.toThrow('Upstream 504')
+    // Exhaust all 5 fast retries; low-frequency 300s+ probe is now armed.
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(test.source.listSources).toHaveBeenCalledTimes(6)
+    expect(vi.getTimerCount()).toBeGreaterThan(0)
+
+    // SSE invalidation arrives before the 5-minute probe fires -> cancels probe and heals immediately!
+    await test.owner.accept({ type: 'conversation-list-preference-invalidated', revision: 20 })
+    await vi.advanceTimersByTimeAsync(10)
+    const healed = await test.owner.read()
+    expect(healed.projection?.phase).toBe('complete')
+    expect(healed.items).toHaveLength(1)
+    expect(test.source.listSources).toHaveBeenCalledTimes(7)
+    expect(vi.getTimerCount()).toBe(0)
   })
 })

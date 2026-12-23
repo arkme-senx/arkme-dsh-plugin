@@ -62,3 +62,72 @@ it('admits archive writes in the reserved write lane even while all 4 read/image
   releases.forEach(r => r())
   await Promise.all(reads)
 })
+it('routes local SQLite/metadata fast operations to the reserved write lane without starving behind 4 slow image reads', async () => {
+  browser()
+  const releases: Array<() => void> = [], entered: string[] = []
+  let inFlight = 0
+  let maxInFlight = 0
+  const slowRead = (label: string) => async () => {
+    inFlight += 1
+    maxInFlight = Math.max(maxInFlight, inFlight)
+    entered.push(label)
+    await new Promise<void>(r => releases.push(r))
+    inFlight -= 1
+    return label
+  }
+  const slowImages = Array.from({ length: 4 }, (_, i) => run('media.avatar.read', undefined, slowRead(`img-${i}`)))
+  await vi.waitFor(() => expect(entered).toHaveLength(4))
+  // Queue a 5th ordinary read that MUST wait behind the 4 slow image reads.
+  const queuedOrdinary = run('source.timeline', undefined, async () => { entered.push('queued-read'); return 'queued' })
+  await Promise.resolve()
+  expect(entered).toEqual(['img-0', 'img-1', 'img-2', 'img-3'])
+  // Local fast operations bypass the saturated 4-slot read/image pool immediately while respecting maxConcurrent: 5.
+  for (const op of ['directory.preferences.read', 'directory.preferences.migrate', 'directory.preferences.set', 'conversation.viewport.read', 'provider.instance']) {
+    const result = await run(op, undefined, async () => {
+      inFlight += 1
+      maxInFlight = Math.max(maxInFlight, inFlight)
+      entered.push(op)
+      inFlight -= 1
+      return op
+    })
+    expect(result).toBe(op)
+  }
+  expect(maxInFlight).toBe(5)
+  expect(entered).toEqual([
+    'img-0', 'img-1', 'img-2', 'img-3',
+    'directory.preferences.read', 'directory.preferences.migrate', 'directory.preferences.set',
+    'conversation.viewport.read', 'provider.instance',
+  ])
+  releases.forEach(r => r())
+  await Promise.all([...slowImages, queuedOrdinary])
+  expect(entered.at(-1)).toBe('queued-read')
+})
+it('caps image reads at 2 slots so slow avatars cannot starve interactive world previews or writes', async () => {
+  browser()
+  const releases: Array<() => void> = [], entered: string[] = []
+  const work = (label: string) => async () => { entered.push(label); await new Promise<void>(r => releases.push(r)); return label }
+  const images = Array.from({ length: 5 }, (_, i) => run('image.read', undefined, work(`img-${i}`)))
+  await vi.waitFor(() => expect(entered).toEqual(['img-0', 'img-1']))
+
+  const previews = [
+    run('world.record.previews', undefined, work('preview-0')),
+    run('world.record.previews', undefined, work('preview-1')),
+    run('world.record.previews', undefined, work('preview-2')),
+  ]
+  await vi.waitFor(() => expect(entered).toEqual(['img-0', 'img-1', 'preview-0', 'preview-1']))
+
+  const writeOp = run('files.send', undefined, async () => { entered.push('send'); return 'sent' })
+  await expect(writeOp).resolves.toBe('sent')
+  expect(entered).toEqual(['img-0', 'img-1', 'preview-0', 'preview-1', 'send'])
+
+  // Releasing one slot must admit queued interactive preview-2 ahead of queued img-2..img-4.
+  releases.shift()!()
+  await vi.waitFor(() => expect(entered.at(-1)).toBe('preview-2'))
+
+  await vi.waitFor(() => {
+    while (releases.length > 0) releases.shift()!()
+    expect(entered).toHaveLength(9)
+  })
+  while (releases.length > 0) releases.shift()!()
+  await Promise.all([...images, ...previews])
+})

@@ -1434,6 +1434,7 @@ Enter发送 / Shift+Enter换行|Enter to send / Shift+Enter for a new line
 搜索对话或消息|Search chats or messages
 登录解锁更多功能|Sign in for more features
 同步失败|Sync failed
+暂时无法加载会话列表|Unable to load conversations right now
 查看详情|View details
 会话列表|Conversations
 团队会话和文件夹|Team conversations and folders

@@ -700,6 +700,19 @@ export class ArkmeChatDirectoryStore {
     if (this.snapshot.sources.length > 0 || this.snapshot.baselineReady || this.snapshot.isRefreshing || this.snapshot.rootReadError !== undefined || hadLocalMetadata) this.commit([])
   }
 
+  /** Hydrate pre-fetched desktop startup directory snapshot without blocking background incremental sync. */
+  hydrateBootstrapPage(accountScope: string, page: ArkmeSourceList): boolean {
+    const normalizedScope = clientAccountScopeKey(accountScope)
+    if (normalizedScope === undefined || page.projection === undefined) return false
+    if (this.accountScopeKey !== undefined && this.accountScopeKey !== normalizedScope) return false
+    if (this.snapshot.sources.length > 0 || this.baselineReady) return false
+    if (this.accountScopeKey !== normalizedScope) this.activateAccount(normalizedScope)
+    const readPrivacyInstance = arkmeSelfPrivacyAuthority.currentToken().instanceGeneration
+    this.applyHostPage(page, readPrivacyInstance)
+    // Keep refreshedAtMillis at 0 so the first background refreshRoot() still triggers Host incremental scan.
+    return this.snapshot.sources.length > 0 || this.baselineReady
+  }
+
   /** Every first read/push in an account generation waits for the same instance check. */
   async prepareRoot(): Promise<void> {
     if (this.prepareLoad === undefined) return
@@ -1442,7 +1455,7 @@ export class ArkmeChatDirectoryStore {
 }
 
 export const arkmeChatDirectory = new ArkmeChatDirectoryStore({
-  prepareLoad: async () => { await reconcileArkmeProviderInstance() },
+  prepareLoad: async () => { await reconcileArkmeProviderInstance({ allowSeeded: true }) },
 })
 
 let lastDirectorySelfPrivacyRevision = typeof arkmeUi.getSelfPrivacyRevision === 'function' ? arkmeUi.getSelfPrivacyRevision() : 0

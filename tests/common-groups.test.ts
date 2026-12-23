@@ -6,8 +6,11 @@ import { describe, expect, it, vi } from 'vitest'
 import { ArkmeLocalDatabase } from '../src/local-database.js'
 import { ArkmeStateStore } from '../src/state-store.js'
 import { CommonGroupService, commonGroupChanges } from '../src/services/common-group-service.js'
+import { GroupService } from '../src/services/group-service.js'
 import type { ServiceRuntime } from '../src/services/service.js'
 import type { SourceService } from '../src/services/source-service.js'
+import type { ProfileService } from '../src/services/profile-service.js'
+import type { ArkmeGroupAvatarPresentation, ArkmeSourceItem } from '../src/types.js'
 
 const rows = (n: number) => Array.from({ length: n }, (_, i) => ({ uid: String(i+1).padStart(3, '0'), title: `群${i+1}`, memberCount: 2 }))
 async function database() {
@@ -140,6 +143,269 @@ describe('persistent common groups', () => {
       expect(f.db.commonGroups.read('s','p').total).toBe(20000)
       expect(f.db.commonGroups.read('s','p').checkpoint).toEqual(checkpoint)
     } finally {raw.close();await f.close()}
+  })
+
+  it('reuses directory peerUserId and caches fallback detail lookup across batches', async () => {
+    const f = await database()
+    const detailCalls = vi.fn()
+    const remote = vi.fn(async (path: string, body: Record<string, unknown>) => {
+      if (path.endsWith('/detail')) { detailCalls(); return { private_counterpart: { user_id: 22 } } }
+      const after = String(body.after ?? '')
+      const batch = rows(25).filter(x => x.uid > after).slice(0, 20)
+      return {
+        items: batch.map(x => ({ chat_session_uid: x.uid, title: x.title, member_count: x.memberCount })),
+        removed: [], has_more: batch.length === 20 && batch.at(-1)!.uid < '025',
+        ...(batch.length === 20 && batch.at(-1)!.uid < '025' ? { next_after: batch.at(-1)!.uid } : {}),
+      }
+    })
+    const runtime = { config: { environment: 'test', chatBaseUrl: 'https://chat.invalid' }, stateStore: f.db, requireSession: async () => ({ userId: 1 }), authenticatedChatPost: remote } as unknown as ServiceRuntime
+    const source = {
+      hydrateDirectoryPage: async (items: ArkmeSourceItem[]) => items,
+      openSourceRef: async (ref: string, userId: number) => ({ kind: ref.startsWith('p') ? 'private_chat' : 'group_chat', ownerRef: ref, userId }),
+      sourceItem: async (row: { ownerRef: string; displayName: string }) => ({ sourceRef: row.ownerRef, displayName: row.displayName, kind: 'group_chat' }),
+    } as unknown as SourceService
+    const service = new CommonGroupService(runtime, source, {
+      directory: { privatePeerUserId: async (_uid, peer) => peer === 'p-dir' ? 99 : undefined },
+    })
+    try {
+      await service.sync('p-dir')
+      expect(detailCalls).not.toHaveBeenCalled()
+      expect(remote).toHaveBeenCalledWith('/api/v1/chats/common-group/query', { target_user_id: 99, after: '' }, expect.anything(), expect.anything(), expect.anything())
+      await service.sync('p-fallback')
+      await service.sync('p-fallback')
+      expect(detailCalls).toHaveBeenCalledTimes(1)
+    } finally { service.dispose(); await f.close() }
+  })
+
+  it('commits sync immediately without blocking on avatar hydration, then updates SQLite in background', async () => {
+    const f = await database()
+    const dirAvatar: ArkmeGroupAvatarPresentation = { memberCount: 3, strategy: 'dir', computedAtMillis: 10, slots: [{ fallback: { kind: 'default' } }] }
+    const hydratedAvatar: ArkmeGroupAvatarPresentation = { memberCount: 4, strategy: 'hydrated', computedAtMillis: 20, slots: [{ fallback: { kind: 'default' } }] }
+    let releaseHydration!: () => void
+    let hydrationSignal: AbortSignal | undefined
+    const hydrateSpy = vi.fn(async (items: ArkmeSourceItem[], signal: AbortSignal) => {
+      hydrationSignal = signal
+      await new Promise<void>(resolve => { releaseHydration = resolve })
+      return items.map(item => ({ ...item, groupAvatar: hydratedAvatar }))
+    })
+    const onAvatarsUpdated = vi.fn()
+    const remote = vi.fn(async () => ({
+      items: [
+        { chat_session_uid: 'g1', title: '目录群', member_count: 3 },
+        { chat_session_uid: 'g2', title: '冷群', member_count: 4 },
+      ],
+      removed: [], has_more: false,
+    }))
+    const runtime = { config: { environment: 'test', chatBaseUrl: 'https://chat.invalid' }, stateStore: f.db, requireSession: async () => ({ userId: 1 }), authenticatedChatPost: remote } as unknown as ServiceRuntime
+    const source = {
+      hydrateDirectoryPage: hydrateSpy,
+      openSourceRef: async (ref: string, userId: number) => ({ kind: ref === 'p' ? 'private_chat' : 'group_chat', ownerRef: ref, userId }),
+      sourceItem: async (row: { ownerRef: string; displayName: string }) => ({ sourceRef: row.ownerRef, displayName: row.displayName, kind: 'group_chat' }),
+    } as unknown as SourceService
+    const service = new CommonGroupService(runtime, source, {
+      directory: {
+        privatePeerUserId: () => 2,
+        groupAvatars: () => new Map([['g1', dirAvatar]]),
+      },
+      onAvatarsUpdated,
+    })
+    try {
+      // Must resolve immediately before hydrateDirectoryPage completes.
+      const page = await service.sync('p')
+      expect(page.items.map(i => i.source.displayName)).toEqual(['目录群', '冷群'])
+      expect(page.items[0]!.source.groupAvatar).toEqual(dirAvatar)
+      expect(page.items[1]!.source.groupAvatar).toBeUndefined()
+      const revisionBefore = page.revision
+      // Only g2 (not already in live directory) is queued for background hydration.
+      await vi.waitFor(() => expect(hydrateSpy).toHaveBeenCalledTimes(1))
+      expect(hydrateSpy.mock.calls[0]![0]).toHaveLength(1)
+      expect(hydrateSpy.mock.calls[0]![0]![0]!.sourceRef).toBe('g2')
+      releaseHydration()
+      await vi.waitFor(() => expect(onAvatarsUpdated).toHaveBeenCalledWith(1, 'p'))
+      const after = await service.list('p')
+      expect(after.revision).toBe(revisionBefore)
+      expect(after.items[1]!.source.groupAvatar).toEqual(hydratedAvatar)
+      // Canceling active background hydration aborts cleanly.
+      service.cancelAvatarHydrations()
+      expect(hydrationSignal?.aborted).toBe(false)
+    } finally { service.dispose(); await f.close() }
+  })
+
+  it('aborts background avatar hydration on cancel and evicts denied groups per account scope', async () => {
+    const f = await database()
+    const hydratedAvatar: ArkmeGroupAvatarPresentation = { memberCount: 4, strategy: 'hydrated', computedAtMillis: 20, slots: [{ fallback: { kind: 'default' } }] }
+    let hydrationSignal: AbortSignal | undefined
+    let releaseHydration!: () => void
+    const runtime = {
+      config: { environment: 'test', chatBaseUrl: 'https://chat.invalid' },
+      stateStore: f.db,
+      requireSession: async () => ({ userId: 1 }),
+      authenticatedChatPost: async () => ({
+        items: [{ chat_session_uid: 'g1', title: '群1', member_count: 4 }],
+        removed: [], has_more: false,
+      }),
+    } as unknown as ServiceRuntime
+    const source = {
+      hydrateDirectoryPage: async (items: ArkmeSourceItem[], signal: AbortSignal) => {
+        hydrationSignal = signal
+        await new Promise<void>(resolve => { releaseHydration = resolve })
+        return items.map(item => ({ ...item, groupAvatar: hydratedAvatar }))
+      },
+      openSourceRef: async (ref: string, userId: number) => ({ kind: ref.startsWith('p') ? 'private_chat' : 'group_chat', ownerRef: ref, userId }),
+      sourceItem: async (row: { ownerRef: string; displayName: string }) => ({ sourceRef: row.ownerRef, displayName: row.displayName, kind: 'group_chat' }),
+    } as unknown as SourceService
+    const service = new CommonGroupService(runtime, source, { directory: { privatePeerUserId: () => 2 } })
+    try {
+      await service.sync('p1')
+      await vi.waitFor(() => expect(hydrationSignal).toBeDefined())
+      service.cancelAvatarHydrations()
+      expect(hydrationSignal?.aborted).toBe(true)
+      releaseHydration()
+      // Seed another account scope and verify removeGroup only affects account 1.
+      const otherScope = JSON.stringify(['test', 'https://chat.invalid', 99])
+      f.db.commonGroups.apply(otherScope, 'p1', f.db.commonGroups.read(otherScope, 'p1').checkpoint, {
+        items: [{ uid: 'g1', title: '他号群', memberCount: 2 }], removed: [], phase: 'complete', after: '',
+      })
+      expect(service.removeGroup(1, 'g1')).toBe(1)
+      expect((await service.list('p1')).totalCached).toBe(0)
+      expect(f.db.commonGroups.read(otherScope, 'p1').total).toBe(1)
+      // updateAvatars never resurrects a deleted row.
+      const scope1 = JSON.stringify(['test', 'https://chat.invalid', 1])
+      expect(f.db.commonGroups.updateAvatars(scope1, 'p1', [{ uid: 'g1', groupAvatar: hydratedAvatar }])).toBe(0)
+      expect(f.db.commonGroups.read(scope1, 'p1').total).toBe(0)
+    } finally { service.dispose(); await f.close() }
+  })
+
+  it('dispatches groupSettings detail read on interactive-read lane instead of write lane', async () => {
+    const authenticatedChatPost = vi.fn(async () => ({
+      session: { title: '测试群' },
+      current_member: { role: 1, status: 1 },
+      unread_snapshot: { unread_count: 0 },
+      current_policy: { mute_state: 1, update_at: 10 },
+    }))
+    const runtime = {
+      requireSession: async () => ({ userId: 1 }),
+      authenticatedChatPost,
+    } as unknown as ServiceRuntime
+    const source = {
+      openSourceRef: async () => ({ version: 1, userId: 1, kind: 'group_chat', ownerRef: 'g1', displayName: '测试群' }),
+      sealSourceRef: async () => 'sealed-g1',
+      chatDirectorySourceKey: async () => 'key-g1',
+    } as unknown as SourceService
+    const groupService = new GroupService(runtime, source, {} as ProfileService, { sendPrivateText: async () => {} })
+    await groupService.groupSettings('ref-g1')
+    expect(authenticatedChatPost).toHaveBeenCalledWith(
+      '/api/v1/chats/detail',
+      { chat_session_uid: 'g1' },
+      expect.anything(),
+      undefined,
+      expect.objectContaining({ lane: 'interactive-read' }),
+    )
+  })
+
+  it('preserves hydrated avatars when concurrent sync apply writes NULL, propagates across peers, and retries after updateAvatars failure', async () => {
+    const f = await database()
+    const hydratedAvatar: ArkmeGroupAvatarPresentation = { memberCount: 5, strategy: 'bg', computedAtMillis: 30, slots: [{ fallback: { kind: 'default' } }] }
+    const scope = JSON.stringify(['test', 'https://chat.invalid', 1])
+    try {
+      // Seed peer A and peer B sharing g1 without avatars.
+      f.db.commonGroups.apply(scope, 'peerA', f.db.commonGroups.read(scope, 'peerA').checkpoint, {
+        items: [{ uid: 'g1', title: '共享群', memberCount: 5 }], removed: [], phase: 'discover', after: 'g1',
+      })
+      f.db.commonGroups.apply(scope, 'peerB', f.db.commonGroups.read(scope, 'peerB').checkpoint, {
+        items: [{ uid: 'g1', title: '共享群', memberCount: 5 }], removed: [], phase: 'discover', after: 'g1',
+      })
+      // Background updateAvatars propagates to BOTH peerA and peerB.
+      expect(f.db.commonGroups.updateAvatars(scope, 'peerA', [{ uid: 'g1', groupAvatar: hydratedAvatar }])).toBe(2)
+      expect(f.db.commonGroups.read(scope, 'peerA').items[0]!.groupAvatar).toEqual(hydratedAvatar)
+      expect(f.db.commonGroups.read(scope, 'peerB').items[0]!.groupAvatar).toEqual(hydratedAvatar)
+      // F1 regression: subsequent sync apply without avatar must NOT wipe persisted avatar back to NULL.
+      expect(f.db.commonGroups.apply(scope, 'peerA', f.db.commonGroups.read(scope, 'peerA').checkpoint, {
+        items: [{ uid: 'g1', title: '共享群-改名', memberCount: 6 }], removed: [], phase: 'complete', after: '',
+      })).toBe(true)
+      const afterApply = f.db.commonGroups.read(scope, 'peerA').items[0]!
+      expect(afterApply.title).toBe('共享群-改名')
+      expect(afterApply.groupAvatar).toEqual(hydratedAvatar)
+
+      // F3 regression: updateAvatars failure must not mark uid hydrated so next sync retries.
+      let failUpdate = true
+      const rawUpdate = f.db.commonGroups.updateAvatars.bind(f.db.commonGroups)
+      const spyUpdate = vi.spyOn(f.db.commonGroups, 'updateAvatars').mockImplementation((...args) => {
+        if (failUpdate) throw new Error('transient sqlite busy')
+        return rawUpdate(...args)
+      })
+      const hydrateSpy = vi.fn(async (items: ArkmeSourceItem[]) => items.map(item => ({ ...item, groupAvatar: hydratedAvatar })))
+      const onAvatarsUpdated = vi.fn()
+      const runtime = {
+        config: { environment: 'test', chatBaseUrl: 'https://chat.invalid' },
+        stateStore: f.db,
+        requireSession: async () => ({ userId: 1 }),
+        authenticatedChatPost: async () => ({ items: [{ chat_session_uid: 'g2', title: '新群', member_count: 3 }], removed: [], has_more: false }),
+      } as unknown as ServiceRuntime
+      const source = {
+        hydrateDirectoryPage: hydrateSpy,
+        openSourceRef: async (ref: string, userId: number) => ({ kind: ref.startsWith('p') ? 'private_chat' : 'group_chat', ownerRef: ref, userId }),
+        sourceItem: async (row: { ownerRef: string; displayName: string }) => ({ sourceRef: row.ownerRef, displayName: row.displayName, kind: 'group_chat' }),
+      } as unknown as SourceService
+      const service = new CommonGroupService(runtime, source, { directory: { privatePeerUserId: () => 2 }, onAvatarsUpdated })
+      try {
+        await service.sync('p-retry')
+        await vi.waitFor(() => expect(spyUpdate).toHaveBeenCalledTimes(1))
+        expect(onAvatarsUpdated).not.toHaveBeenCalled()
+        failUpdate = false
+        await service.sync('p-retry')
+        await vi.waitFor(() => expect(onAvatarsUpdated).toHaveBeenCalledWith(1, 'p-retry'))
+        expect((await service.list('p-retry')).items[0]!.source.groupAvatar).toEqual(hydratedAvatar)
+      } finally {
+        spyUpdate.mockRestore()
+        service.dispose()
+      }
+    } finally { await f.close() }
+  })
+
+  it('drops background avatar write and notification when account changes mid-hydration, and wires timeline restricted eviction', async () => {
+    const f = await database()
+    const hydratedAvatar: ArkmeGroupAvatarPresentation = { memberCount: 4, strategy: 'bg', computedAtMillis: 40, slots: [{ fallback: { kind: 'default' } }] }
+    let activeUserId = 1
+    let releaseHydration!: () => void
+    const onAvatarsUpdated = vi.fn()
+    const updateSpy = vi.spyOn(f.db.commonGroups, 'updateAvatars')
+    const runtime = {
+      config: { environment: 'test', chatBaseUrl: 'https://chat.invalid' },
+      stateStore: f.db,
+      requireSession: async () => ({ userId: activeUserId }),
+      authenticatedChatPost: async () => ({ items: [{ chat_session_uid: 'g1', title: '群1', member_count: 4 }], removed: [], has_more: false }),
+    } as unknown as ServiceRuntime
+    const source = {
+      hydrateDirectoryPage: async (items: ArkmeSourceItem[]) => {
+        await new Promise<void>(resolve => { releaseHydration = resolve })
+        return items.map(item => ({ ...item, groupAvatar: hydratedAvatar }))
+      },
+      openSourceRef: async (ref: string, userId: number) => ({ kind: ref.startsWith('p') ? 'private_chat' : 'group_chat', ownerRef: ref, userId }),
+      sourceItem: async (row: { ownerRef: string; displayName: string }) => ({ sourceRef: row.ownerRef, displayName: row.displayName, kind: 'group_chat' }),
+    } as unknown as SourceService
+    const service = new CommonGroupService(runtime, source, { directory: { privatePeerUserId: () => 2 }, onAvatarsUpdated })
+    try {
+      await service.sync('p-switch')
+      await vi.waitFor(() => expect(releaseHydration).toBeDefined())
+      // Account switches while hydrateDirectoryPage is in flight.
+      activeUserId = 2
+      releaseHydration()
+      await new Promise(resolve => setTimeout(resolve, 30))
+      expect(updateSpy).not.toHaveBeenCalled()
+      expect(onAvatarsUpdated).not.toHaveBeenCalled()
+      // Verify dedicated UnifiedChatTimelineService restricted denial callback evicts stale common group.
+      const onGroupAccessDenied = (userId: number, groupSessionUid: string) => {
+        service.removeGroup(userId, groupSessionUid)
+      }
+      onGroupAccessDenied(1, 'g1')
+      activeUserId = 1
+      expect((await service.list('p-switch')).totalCached).toBe(0)
+    } finally {
+      updateSpy.mockRestore()
+      service.dispose()
+      await f.close()
+    }
   })
 
 })

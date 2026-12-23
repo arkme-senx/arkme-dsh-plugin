@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { dispatchArkmeHostOperation } from '../../src/host-api.js'
 import type { ArkmeSessionStore } from '../../src/keychain-store.js'
 import { MediaService } from '../../src/services/media-service.js'
 import { ProfileService } from '../../src/services/profile-service.js'
@@ -623,6 +624,97 @@ it('projects public team avatars and first publishers in one profile batch witho
   world.dispose()
 })
 
+it('omits team publisher instead of fabricating 原发布人 when publisher_user_id is absent, scrubbed, or unresolved', async () => {
+  const calls: Array<{ path: string; body: any }> = []
+  let queryCall = 0
+  const fetchImpl = vi.fn(async (input, init) => {
+    const path = new URL(String(input)).pathname, body = JSON.parse(String(init?.body || '{}')); calls.push({ path, body })
+    if (path.endsWith('/world/query')) {
+      queryCall += 1
+      if (queryCall === 1) {
+        return new Response(JSON.stringify({
+          code: 200,
+          data: {
+            items: [
+              { record_uid: 'team-bot', principal: { kind: 'team', team_id: 9, jotmo_id: 'arkme_cn', name: '即我' }, text_content: '即我 iOS 3.63.13 更新啦' },
+              { record_uid: 'team-zero', principal: { kind: 'team', team_id: 9, jotmo_id: 'arkme_cn', name: '即我' }, publisher_user_id: 0, public_publisher: { user_id: 0, nick_name: '伪造发布人' }, text_content: '清零发布人' },
+            ],
+            has_more: false,
+          },
+        }))
+      }
+      return new Response(JSON.stringify({
+        code: 200,
+        data: {
+          items: [
+            { record_uid: 'team-blank-name', principal: { kind: 'team', team_id: 9, jotmo_id: 'arkme_cn', name: '即我' }, publisher_user_id: 11, text_content: '空白昵称' },
+            { record_uid: 'team-missing', principal: { kind: 'team', team_id: 9, jotmo_id: 'arkme_cn', name: '即我' }, publisher_user_id: 12, text_content: '未查到资料' },
+          ],
+          has_more: false,
+        },
+      }))
+    }
+    if (path.endsWith('/world/thread')) {
+      return new Response(JSON.stringify({
+        code: 200,
+        data: {
+          items: [
+            { record_uid: 'team-bot', principal: { kind: 'team', team_id: 9, jotmo_id: 'arkme_cn', name: '即我' }, text_content: '即我 iOS 3.63.13 更新啦' },
+            { record_uid: 'team-reply', parent_record_uid: 'team-bot', principal: { kind: 'team', team_id: 9, jotmo_id: 'arkme_cn', name: '即我' }, text_content: '欢迎升级体验' },
+          ],
+        },
+      }))
+    }
+    if (path.endsWith('/get-public-users-by-ids')) {
+      return new Response(JSON.stringify({
+        code: 200,
+        data: {
+          items: [
+            { user_id: 11, nickname: '   ', avatar: 'file_asset://blank-name-avatar' },
+          ],
+        },
+      }))
+    }
+    throw new Error(`unexpected ${path}`)
+  }) as typeof fetch
+  const sessions = { read: async () => ({ userId: 42, accessToken: 'access', refreshToken: 'refresh' }), write: async () => {}, delete: async () => {} }
+  const runtime = new ServiceRuntime(config, sessions, { uniqueCode: async () => 'unique-code' } as StateStore, fetchImpl)
+  const world = new WorldService(runtime, {} as never, {} as never, {} as never)
+  try {
+    const scrubbedPage = await world.listWorldFeed()
+    expect(scrubbedPage.items).toHaveLength(2)
+    for (const item of scrubbedPage.items) {
+      expect(item.teamAuthor).toEqual({ jotmoId: 'arkme_cn', name: '即我' })
+      expect(item.publisher).toBeUndefined()
+      expect('publisher' in item).toBe(false)
+    }
+    expect(JSON.stringify(scrubbedPage)).not.toContain('原发布人')
+    expect(calls.some(call => call.path.endsWith('/get-public-users-by-ids'))).toBe(false)
+
+    const thread = await world.worldNotificationTarget(await world.publicationReference('team-reply'))
+    expect(thread.root.publisher).toBeUndefined()
+    expect('publisher' in thread.root).toBe(false)
+    expect(thread.path).toHaveLength(1)
+    expect(thread.path[0]?.publisher).toBeUndefined()
+    expect('publisher' in thread.path[0]!).toBe(false)
+    expect(JSON.stringify(thread)).not.toContain('原发布人')
+
+    const parentRef = await world.publicationReference('root-record')
+    const unresolvedReplies = await world.listWorldReplies(parentRef)
+    expect(unresolvedReplies.items).toHaveLength(2)
+    for (const reply of unresolvedReplies.items) {
+      expect(reply.teamAuthor).toEqual({ jotmoId: 'arkme_cn', name: '即我' })
+      expect(reply.publisher).toBeUndefined()
+      expect('publisher' in reply).toBe(false)
+    }
+    expect(JSON.stringify(unresolvedReplies)).not.toContain('原发布人')
+    expect(calls.some(call => call.path.endsWith('/resolve-avatar-refs'))).toBe(false)
+  } finally {
+    world.dispose()
+    runtime.dispose()
+  }
+})
+
 it('retains opaque public image capabilities in replies without per-comment reads', async () => {
  const paths: string[] = []
  const fetchImpl = vi.fn(async input => {
@@ -770,4 +862,90 @@ it('readWorldRecord normalizes upstream HTTP 404 and envelope 10004 to world-rec
     world.dispose()
     runtime.dispose()
   }
+})
+
+it('readWorldRecordPreviews batches unique opaque timeline refs in one interactive-read /world/previews call and isolates invalid/withdrawn slots', async () => {
+  const seenRequests: Array<{ path: string; body: Record<string, unknown> }> = []
+  const fetchImpl = vi.fn(async (input, init) => {
+    const path = new URL(String(input)).pathname
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+    seenRequests.push({ path, body })
+    if (path.endsWith('/world/previews')) {
+      return new Response(JSON.stringify({
+        code: 200,
+        data: {
+          items: [
+            {
+              record_uid: 'pub-a',
+              principal: { kind: 'person', user_id: 7, name: '小七' },
+              text_content: '第一条批量动态',
+              extend_count: 2,
+            },
+            null,
+          ],
+        },
+      }), { status: 200 })
+    }
+    throw new Error(`unexpected ${path}`)
+  }) as typeof fetch
+  const sessions = { read: async () => ({ userId: 42, accessToken: 'access', refreshToken: 'refresh' }), write: async () => {}, delete: async () => {} }
+  const runtime = new ServiceRuntime(config, sessions, { uniqueCode: async () => 'unique-code' } as StateStore, fetchImpl)
+  const world = new WorldService(runtime, {} as never, {} as never, {} as never)
+  try {
+    const codec = new TimelineTokenCodec('unique-code', JSON.stringify([config.environment, 42]))
+    const refA = codec.seal('pub-a', 'world-record')
+    const refGone = codec.seal('pub-gone', 'world-record')
+
+    const results = await world.readWorldRecordPreviews([refA, 'atw1.tampered-invalid', refGone, refA])
+    expect(seenRequests).toEqual([
+      {
+        path: '/api/public/v1/world/previews',
+        body: {
+          items: [
+            { record_uid: 'pub-a', ancestor_uid: '' },
+            { record_uid: 'pub-gone', ancestor_uid: '' },
+          ],
+        },
+      },
+    ])
+    expect(results).toHaveLength(4)
+    expect(results[0]).toMatchObject({ authorName: '小七', textContent: '第一条批量动态', extendCount: 2 })
+    expect(results[1]).toBeNull()
+    expect(results[2]).toBeNull()
+    expect(results[3]).toMatchObject({ authorName: '小七', textContent: '第一条批量动态' })
+
+    await expect(world.readWorldRecordPreviews(Array.from({ length: 13 }, (_, i) => `ref-${i}`))).rejects.toMatchObject({
+      code: 'world-preview-invalid',
+      httpStatus: 400,
+    })
+  } finally {
+    world.dispose()
+    runtime.dispose()
+  }
+})
+
+it('host-api world.record.previews validates recordRefs strictly without shifting slots or bypassing length limit', async () => {
+  const spy = vi.fn(async (refs: readonly string[]) => refs.map(() => null))
+  const fakeService = { readWorldRecordPreviews: spy } as never
+  await expect(dispatchArkmeHostOperation(fakeService, 'world.record.previews', {})).rejects.toMatchObject({
+    code: 'world-preview-invalid',
+    httpStatus: 400,
+  })
+  await expect(dispatchArkmeHostOperation(fakeService, 'world.record.previews', {
+    recordRefs: ['valid-1', null, 'valid-2'],
+  })).rejects.toMatchObject({
+    code: 'world-preview-invalid',
+    httpStatus: 400,
+  })
+  await expect(dispatchArkmeHostOperation(fakeService, 'world.record.previews', {
+    recordRefs: [...Array.from({ length: 12 }, (_, i) => `ref-${i}`), null],
+  })).rejects.toMatchObject({
+    code: 'world-preview-invalid',
+    httpStatus: 400,
+  })
+  expect(spy).not.toHaveBeenCalled()
+
+  const ok = await dispatchArkmeHostOperation(fakeService, 'world.record.previews', { recordRefs: ['ref-a', 'ref-b'] })
+  expect(spy).toHaveBeenCalledWith(['ref-a', 'ref-b'], undefined)
+  expect(ok).toEqual([null, null])
 })

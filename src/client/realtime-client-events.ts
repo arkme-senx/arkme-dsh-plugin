@@ -2,6 +2,7 @@ import { favoriteChanges } from './recording-favorite-client.js'
 import { groupInteractionTrace, groupInteractionTraceKey, groupInteractionTraceEnabled } from '../group-interaction-diagnostics.js'
 import { wakeArkmeFileTask } from './file-send-tasks.js'
 import { publishThoughtInvalidation } from './thought-invalidations.js'
+import { COMMON_GROUPS_AVATARS_UPDATED_EVENT } from '../common-groups.js'
 import { createTeamMessageNotificationPresenter } from './team-message-notifications.js'
 import { invalidateMessageQuoteSources } from './message-quote-invalidations.js'
 import { invalidateMessageMarks } from './message-mark-invalidations.js'
@@ -184,6 +185,15 @@ export function useArkmeRealtimeClientEvents(
     const reconcileReceipts = () => { arkmeMessageReadReceipts.reconcile() }
     const browserDocument = typeof document === 'undefined' ? undefined : document
     const browserWindow = typeof window === 'undefined' ? undefined : window
+    let teamGroupRootRefreshTimer: ReturnType<typeof setTimeout> | undefined
+    const scheduleTeamGroupRootRefresh = () => {
+      if (stopped || teamGroupRootRefreshTimer !== undefined) return
+      teamGroupRootRefreshTimer = setTimeout(() => {
+        teamGroupRootRefreshTimer = undefined
+        if (stopped) return
+        void arkmeChatDirectory.refreshRoot({ force: true, silent: true }).catch(() => undefined)
+      }, 300)
+    }
     const refreshUnread = async (force = false) => {
       await arkmeChatDirectory.refreshRoot({ force })
     }
@@ -315,7 +325,12 @@ export function useArkmeRealtimeClientEvents(
           }
           return
         }
-        if(update.type==='team-invalidated'&&(update.change?.kind==='team.group.changed'||update.change?.kind==='team.group.source.changed'||update.change?.kind==='team.group.timeline.changed')) {invalidateTeamWorkspace(authenticatedAccountScope,update.change.canonicalChatSourceKey);if(update.change.canonicalChatSourceKey)arkmeInterwovenInvalidation.invalidate(update.change.canonicalChatSourceKey, undefined, false, 'team-group-event');return}
+        if(update.type==='team-invalidated'&&(update.change?.kind==='team.group.changed'||update.change?.kind==='team.group.source.changed'||update.change?.kind==='team.group.timeline.changed')) {
+          invalidateTeamWorkspace(authenticatedAccountScope,update.change.canonicalChatSourceKey)
+          if(update.change.canonicalChatSourceKey)arkmeInterwovenInvalidation.invalidate(update.change.canonicalChatSourceKey, undefined, false, 'team-group-event')
+          if(update.change.kind==='team.group.changed'){scheduleTeamGroupRootRefresh()}
+          return
+        }
         // A subscription snapshot is not an upstream reconnect. Only a gap
         // or the Host's explicit reconcile invalidates already authorized Team content.
         const teamReconcile = update.type === 'reconcile' && (!update.resumed || localReconnectGap) && (update.refresh !== 'if-stale' || localReconnectGap)
@@ -324,7 +339,13 @@ export function useArkmeRealtimeClientEvents(
         if (update.type === 'team-invalidated') return
         if (update.type === 'directory-update') {
           void arkmeChatDirectory.receiveHostPage(update.page).catch(() => undefined)
-          if (update.page.projection?.avatarRefs !== undefined) void arkmeAvatarImages.revalidateActive(update.page.projection.avatarRefs)
+          if (update.page.projection?.avatarRefs !== undefined && update.page.projection.avatarRefs.length > 0) {
+            if (arkmeAvatarImages.syncActiveFromCache !== undefined) {
+              void arkmeAvatarImages.syncActiveFromCache(update.page.projection.avatarRefs)
+            } else {
+              void arkmeAvatarImages.revalidateActive(update.page.projection.avatarRefs)
+            }
+          }
           return
         }
         if (update.type === 'members-invalidated') {
@@ -337,6 +358,12 @@ export function useArkmeRealtimeClientEvents(
           arkmeConversationMembers.invalidate(authenticatedAccountScope, { sourceKey: update.sourceKey, sourceRef: '' })
           publishMemberEventHint({ account:authenticatedAccountScope, sourceKey:update.sourceKey,
             eventId:update.eventId, occurredAtMillis:update.occurredAtMillis })
+          return
+        }
+        if (update.type === 'common-groups-avatars-updated') {
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent(COMMON_GROUPS_AVATARS_UPDATED_EVENT, { detail: { sourceKey: update.sourceKey } }))
+          }
           return
         }
         if (update.type === 'message-preparing') {
@@ -629,6 +656,7 @@ export function useArkmeRealtimeClientEvents(
       : undefined
     return () => {
       stopped = true
+      if (teamGroupRootRefreshTimer !== undefined) { clearTimeout(teamGroupRootRefreshTimer); teamGroupRootRefreshTimer = undefined }
       if (presenceRefreshTimer !== undefined) clearInterval(presenceRefreshTimer)
       if (presencePruneTimer !== undefined) clearInterval(presencePruneTimer)
       recoveryController?.abort()

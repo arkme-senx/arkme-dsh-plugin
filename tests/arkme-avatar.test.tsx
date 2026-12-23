@@ -68,23 +68,37 @@ describe('ArkmeAvatar', () => {
     await act(async () => { renderer.unmount() })
   })
 
-  it('loads the current self image without requesting an unavailable historical or other-device avatar', async () => {
+  it('preserves a valid historical self avatar and falls back to current self only for device-local or empty refs', async () => {
     const profile = { avatarRef: 'current-self-avatar' }
     mocks.callArkme.mockImplementation(async (_operation: string, input: { imageRef: string }) => {
-      if (input.imageRef !== profile.avatarRef) throw new Error('Historical avatar unavailable')
-      return { mediaType: 'image/png', dataBase64: Buffer.from('current-photo').toString('base64') }
+      if (input.imageRef === 'file_asset://old_avatar_42') {
+        return { mediaType: 'image/png', dataBase64: Buffer.from('historical-photo').toString('base64') }
+      }
+      if (input.imageRef === profile.avatarRef) {
+        return { mediaType: 'image/png', dataBase64: Buffer.from('current-photo').toString('base64') }
+      }
+      throw new Error('Unexpected avatar ref: ' + input.imageRef)
     })
-    for (const avatarRef of ['file_asset://old_avatar_42', 'arkme-self-role-image-v1.device-a', undefined]) {
+    for (const [avatarRef, expectedPhoto] of [
+      ['file_asset://old_avatar_42', 'historical-photo'],
+      ['arkme-self-role-image-v1.device-a', 'current-photo'],
+      [undefined, 'current-photo'],
+    ] as const) {
       const item = { isMe: true, ...(avatarRef === undefined ? {} : { avatarRef }) }
       let renderer!: ReactTestRenderer
-      await act(async () => {
-        renderer = create(<ArkmeUserAvatar avatarRef={arkmePersonalAvatarRef(item, profile)!} />)
-        await tick()
-      })
-      expect(renderer.root.findByType('img').props.src).toBe(imageDataUrl('current-photo'))
-      act(() => renderer.unmount())
+      try {
+        await act(async () => {
+          renderer = create(<ArkmeUserAvatar avatarRef={arkmePersonalAvatarRef(item, profile)!} />)
+          await tick()
+          await tick()
+        })
+        expect(renderer.root.findByType('img').props.src).toBe(imageDataUrl(expectedPhoto))
+      } finally {
+        act(() => renderer?.unmount())
+      }
     }
-    expect(mocks.callArkme).toHaveBeenCalledTimes(1)
+    expect(mocks.callArkme).toHaveBeenCalledTimes(2)
+    expect(mocks.callArkme).toHaveBeenCalledWith('image.read', { imageRef: 'file_asset://old_avatar_42', cacheOnly: true })
     expect(mocks.callArkme).toHaveBeenCalledWith('image.read', { imageRef: profile.avatarRef }, undefined, { priority: 'background', avatarDownload: true })
   })
 

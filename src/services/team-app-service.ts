@@ -1,4 +1,6 @@
+// PARITY_SPEC: docs/feature-parity/chat-world-update-card.md
 import { ConversationRecallOwner, recallUnavailableError } from './conversation-recall-service.js'
+import { TimelineTokenCodec } from './timeline-token.js'
 import { isBackendRouteUnavailable } from './service-error.js'
 // PARITY_SPEC: docs/feature-parity/team-group-owner.md (跨端对齐必读：团队管理员设置、外部团队邀请、团队群待处理邀请与能力判定)
 import {TeamMemberAddition} from './team-member-addition.js'
@@ -23,7 +25,7 @@ import { recordOwnerId, stringifyOwnerJson } from '../record-owner-id.js'
 import type { TeamMemberAvatarPort } from './team-service.js'
 import type { ArkmeSessionCredentials } from '../keychain-store.js'
 import type { ArkmeTeam, ArkmeTeamRole, ArkmeDirectoryPage } from '../types.js'
-import type { TeamAvatarDescriptor, TeamChannel, TeamConversation, TeamConversationPreview, TeamIdentity, TeamMessage, TeamSide, TeamTimeline, TeamAppOperation, TeamMembers } from '../team-app-contract.js'
+import type { TeamAvatarDescriptor, TeamChannel, TeamConversation, TeamConversationPreview, TeamIdentity, TeamMessage, TeamPeerTeam, TeamSide, TeamTimeline, TeamWorldPost, TeamAppOperation, TeamMembers } from '../team-app-contract.js'
 import { TEAM_AVATAR_CACHE_BATCH_SIZE, type TeamAvatarCacheHit } from '../team-app-contract.js'
 import { validTeamOutboundRecipient } from '../team-outbound-contract.js'
 import type { TeamGroupContext, TeamGroupPending, TeamGroupJoinContext, TeamGroupCommandResult, TeamPublicCard } from '../team-group-contract.js'
@@ -583,7 +585,24 @@ export class TeamAppService {
     const projectedRecalledPreview = Object.keys(recalledPreview).length > 0
       ? projectTeamConversationPreview({ status: 'recalled', ...recalledPreview }, side, actor)
       : undefined
+    const channelKind = str(v.channel_kind ?? v.channelKind)
+    const rawPeerTeam = v.peer_team ?? v.peerTeam
+    const peerTeamObj = rawPeerTeam && typeof rawPeerTeam === 'object' ? obj(rawPeerTeam) : undefined
+    const peerTeamId = peerTeamObj ? String(recordOwnerId(peerTeamObj.team_id ?? peerTeamObj.teamId) ?? '') : ''
+    const peerAvatarUrl = peerTeamObj ? str(peerTeamObj.avatar_url ?? peerTeamObj.avatarUrl).trim() : ''
+    const peerAvatar = peerTeamId && peerAvatarUrl ? await this.identity({ avatar_url: peerAvatarUrl }, actor) : undefined
+    const peerTeam: TeamPeerTeam | undefined = peerTeamObj && peerTeamId
+      ? {
+        teamId: peerTeamId,
+        name: str(peerTeamObj.name).trim() || '即我团队',
+        ...(str(peerTeamObj.jotmo_id ?? peerTeamObj.jotmoId).trim() ? { jotmoId: str(peerTeamObj.jotmo_id ?? peerTeamObj.jotmoId).trim() } : {}),
+        ...(peerAvatarUrl ? { avatarUrl: peerAvatarUrl } : {}),
+        ...(peerAvatar?.imageRef ? { imageRef: peerAvatar.imageRef, imageKey: peerAvatar.imageKey } : {}),
+      }
+      : undefined
     return { ...(v.source_only===true?{sourceOnly:true}:{}),entryKey: teamEntryCloudKey(actor,'conversation',uid,side), ref: await this.ref('conversation', { conversation_uid: uid, side }, actor), key: legacyKey,
+      ...(channelKind ? { channelKind } : {}),
+      ...(peerTeam ? { peerTeam } : {}),
       channel: await this.channel(v.channel, actor), ...(v.visitor ? { visitor: await this.identity({ ...visitor, member_type: availablePerson ? visitor.member_type : 'unknown' }, actor, availablePerson ? { id: v.external_user_id, context: { conversation_uid: uid, side } } : undefined) } : {}), side,
       lastSeq: num(v.last_seq), latestTeamReplySeq: num(v.latest_team_reply_seq), myReadSeq: num(v.my_read_seq), unread: num(v.unread),
       ...(side === 'team' && v.member_initiated === true ? { memberInitiated: true } : {}),
@@ -1053,7 +1072,25 @@ export class TeamAppService {
       return [{source,snapshot}]
     })
     try {
-      const values=await this.contacts.groupDirectoryAvatars(rows,actor,signal)
+      signal?.throwIfAborted()
+      const timeout = new AbortController()
+      const onParentAbort = () => timeout.abort(signal?.reason)
+      signal?.addEventListener('abort', onParentAbort, { once: true })
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const values = await Promise.race([
+        this.contacts.groupDirectoryAvatars(rows, actor, timeout.signal).catch(error => {
+          if (timeout.signal.aborted && !signal?.aborted) return undefined
+          throw error
+        }),
+        new Promise<undefined>(resolve => {
+          timer = setTimeout(() => { timeout.abort(); resolve(undefined) }, 1_200)
+        }),
+      ]).finally(() => {
+        if (timer !== undefined) clearTimeout(timer)
+        signal?.removeEventListener('abort', onParentAbort)
+      })
+      signal?.throwIfAborted()
+      if (!values) return sources
       const byKey=new Map(values.map(source=>[source.sourceKey,source]))
       return sources.map(source=>byKey.get(source.sourceKey)??source)
     } catch(error) {
@@ -1107,12 +1144,54 @@ export class TeamAppService {
         if(!/^[1-9][0-9]*$/.test(teamId)||num(row.group_count)<1||!Array.isArray(row.groups)||num(row.unread_count)<0)throw invalid()
         const source=await this.groupSource(group,actor,teamId)
         const groups=await Promise.all(list(row.groups).map(async item=>{
-          if(!str(item.chat_session_uid)||num(item.unread_count)<0||num(item.visible_from_seq)<1)throw invalid()
-          return {sourceKey:await this.contacts!.chatDirectorySourceKey!(actor,str(item.chat_session_uid)),unread:num(item.unread_count),lastSeq:num(item.last_seq)}
+          const groupUid=str(item.chat_session_uid)
+          if(!groupUid||num(item.unread_count)<0||num(item.visible_from_seq)<1)throw invalid()
+          const unread=num(item.unread_count)
+          const effectiveUnread=typeof item.effective_unread_count==='number'&&Number.isSafeInteger(item.effective_unread_count)
+            ?Math.max(0,Math.min(unread,item.effective_unread_count)):undefined
+          const ownerKind=item.owner_kind==='team'||item.owner_kind==='user'?item.owner_kind:undefined
+          const ownerTeamId=str(item.owner_team_id).trim()
+          const membershipRole=item.membership_role==='owner'||item.membership_role==='member'?item.membership_role:undefined
+          const isOwnerTeam = ownerKind === 'team' && ownerTeamId === teamId
+            ? true
+            : ownerKind === 'user' || (ownerKind === 'team' && ownerTeamId !== '' && ownerTeamId !== teamId)
+              ? false
+              : membershipRole === 'owner'
+                ? true
+                : membershipRole === 'member'
+                  ? false
+                  : undefined
+          const title=str(item.title).trim()
+          const activityAt=typeof item.activity_at==='number'&&Number.isSafeInteger(item.activity_at)&&item.activity_at>0?item.activity_at:undefined
+          return {
+            sourceKey:await this.contacts!.chatDirectorySourceKey!(actor,groupUid),
+            unread,
+            lastSeq:num(item.last_seq),
+            ...(title?{title}:{}),
+            ...(activityAt!==undefined?{activityAt}:{}),
+            ...(typeof item.muted==='boolean'?{muted:item.muted}:{}),
+            ...(typeof item.privacy_locked==='boolean'?{privacyLocked:item.privacy_locked}:{}),
+            ...(effectiveUnread!==undefined?{effectiveUnread}:{}),
+            ...(typeof item.has_personal_membership==='boolean'?{hasPersonalMembership:item.has_personal_membership}:{}),
+            ...(ownerKind!==undefined?{ownerKind}:{}),
+            ...(membershipRole!==undefined?{membershipRole}:{}),
+            ...(isOwnerTeam!==undefined?{isOwnerTeam}:{}),
+          } satisfies import('../team-group-contract.js').TeamWorkspaceFolderGroup
         }))
         if(groups.length!==row.group_count||groups.reduce((sum,item)=>sum+item.unread,0)!==row.unread_count)throw invalid()
-        return {channel:await this.channel(row.channel,actor),activityAt:num(row.activity_at),preview:source.latestPreview??'',unread:num(row.unread_count),groupCount:num(row.group_count),
-          hasPublished:list(row.groups).some(item=>num(item.last_seq)>=num(item.visible_from_seq)),groups} satisfies import('../team-group-contract.js').TeamWorkspaceFolder
+        const folderEffectiveUnread=typeof row.effective_unread_count==='number'&&Number.isSafeInteger(row.effective_unread_count)
+          ?Math.max(0,Math.min(num(row.unread_count),row.effective_unread_count)):undefined
+        return {
+          channel:await this.channel(row.channel,actor),
+          activityAt:num(row.activity_at),
+          preview:source.latestPreview??'',
+          unread:num(row.unread_count),
+          ...(folderEffectiveUnread!==undefined?{effectiveUnread:folderEffectiveUnread}:{}),
+          ...(typeof row.has_muted_unread==='boolean'?{hasMutedUnread:row.has_muted_unread}:{}),
+          groupCount:num(row.group_count),
+          hasPublished:list(row.groups).some(item=>num(item.last_seq)>=num(item.visible_from_seq)),
+          groups,
+        } satisfies import('../team-group-contract.js').TeamWorkspaceFolder
       }))
     }
     if(operation==='team.app.workspace') {
@@ -1553,10 +1632,28 @@ export class TeamAppService {
         if(source.groupDelegation) {
           const raw=obj(await this.runtime.authenticatedChatPost('/api/v1/chats/team-group/access',{chat_session_uid:source.ownerRef},session,signal,{lane:'interactive-read',bypassCache:true,chatAccessRef:source.groupDelegation.accessRef}))
           if(raw.state!=='ready'||raw.access_kind!=='team_delegation'||raw.membership_policy!=='independent')throw invalid()
-          const r=obj(raw.representation),snapshot=await new GroupRepresentationCodec(this.runtime).snapshot(r,actor)
+          const r=obj(raw.representation),codec=new GroupRepresentationCodec(this.runtime),snapshot=await codec.snapshot(r,actor)
           if(!snapshot||!snapshot.groupMembershipUid||snapshot.groupMembershipUid!==source.groupDelegation.groupMembershipUid||snapshot.groupMembershipRevision!==source.groupDelegation.groupMembershipRevision||str(r.team_id)!==source.groupDelegation.teamId)throw invalid()
           const team=await this.team(r,actor),{name:_name,jotmoId:_id,...selection}=snapshot
-          return {state:'ready',membershipPolicy:'independent',teams:[{...team,representation:selection}],fixedIdentity:{team,selection}} satisfies TeamGroupContext
+          const hasPersonal=raw.has_personal_membership===true
+          if(!hasPersonal) {
+            return {state:'ready',membershipPolicy:'independent',teams:[{...team,representation:selection}],fixedIdentity:{team,selection}} satisfies TeamGroupContext
+          }
+          const teamsByJotmo=new Map<string,ArkmeTeam&{representation?:import('../team-group-contract.js').TeamRepresentationSelection}>()
+          teamsByJotmo.set(team.jotmoId,{...team,representation:selection})
+          try {
+            const personalRaw=await this.runtime.authenticatedChatPost<Record<string,unknown>>('/api/v1/chats/group-identity/context',{chat_session_uid:source.ownerRef},session,signal,{lane:'interactive-read',bypassCache:true})
+            if(personalRaw.state==='ready'&&personalRaw.membership_policy==='independent'&&Number.isSafeInteger(personalRaw.group_join_at)&&Array.isArray(personalRaw.teams)) {
+              for(const candidate of list(personalRaw.teams)) {
+                const candSnap=await codec.snapshot({...candidate,group_join_at:personalRaw.group_join_at},actor)
+                const candTeam=await this.team(candidate,actor)
+                if(candSnap&&!teamsByJotmo.has(candTeam.jotmoId)) {
+                  teamsByJotmo.set(candTeam.jotmoId,{...candTeam,representation:{teamRef:candSnap.teamRef,membershipKind:candSnap.membershipKind,membershipRevision:candSnap.membershipRevision,groupJoinAt:candSnap.groupJoinAt}})
+                }
+              }
+            }
+          } catch { /* fallback to current delegated team + personal speaking toggle */ }
+          return {state:'ready',membershipPolicy:'independent',teams:[...teamsByJotmo.values()],defaultIdentity:{team,selection},canSpeakPersonal:true} satisfies TeamGroupContext
         }
         const raw=await this.runtime.authenticatedChatPost<Record<string,unknown>>('/api/v1/chats/group-identity/context',{chat_session_uid:source.ownerRef},session,signal,{lane:'interactive-read',bypassCache:true})
         if(raw.state!=='ready'||raw.membership_policy!=='independent'||!Number.isSafeInteger(raw.group_join_at)||!Array.isArray(raw.teams))throw invalid()
@@ -1764,8 +1861,43 @@ export class TeamAppService {
             : list(obj(obj(obj(row.record).content_payload).mention_metadata).human_mentions).some(m => String(m.user_id) === String(person.user_id))))
         }
         const current = await this.conversation(data.conversation, actor)
-        return { conversation: current, messages: await Promise.all(rows.map(v => this.message(v, actor, context))),
-          hasMore: data.has_more === true, beforeSeq: num(data.before_seq) } satisfies TeamTimeline
+        const rawWorldPosts = list(data.world_posts ?? data.worldPosts)
+        let worldPosts: TeamWorldPost[] | undefined
+        if (rawWorldPosts.length > 0) {
+          const worldCodec = new TimelineTokenCodec(
+            await this.runtime.stateStore.uniqueCode(),
+            JSON.stringify([this.runtime.config.environment, actor]),
+          )
+          const mapped: TeamWorldPost[] = []
+          for (const rawPost of rawWorldPosts) {
+            const recordUid = str(rawPost.record_uid ?? rawPost.recordUid).trim()
+            if (!recordUid) continue
+            const authorKind: 'person' | 'team' = str(rawPost.author_kind ?? rawPost.authorKind) === 'team' ? 'team' : 'person'
+            const rawAuthorName = str(rawPost.author_name ?? rawPost.authorName).trim()
+            const authorName = rawAuthorName && rawAuthorName !== 'Arkme用户'
+              ? rawAuthorName
+              : authorKind === 'team' ? '即我团队' : '即我用户'
+            mapped.push({
+              recordRef: worldCodec.seal(recordUid, 'world-record'),
+              authorKind,
+              authorName,
+              publishedAt: num(rawPost.published_at ?? rawPost.publishedAt),
+              previewText: str(rawPost.preview_text ?? rawPost.previewText),
+              alertSeq: num(rawPost.alert_seq ?? rawPost.alertSeq),
+            })
+          }
+          if (mapped.length > 0) worldPosts = mapped
+        }
+        const hasExplicitReadOnly = typeof data.read_only === 'boolean' || typeof data.readOnly === 'boolean'
+        const readOnly = data.read_only === true || data.readOnly === true
+        return {
+          conversation: current,
+          messages: await Promise.all(rows.map(v => this.message(v, actor, context))),
+          ...(worldPosts ? { worldPosts } : {}),
+          ...(hasExplicitReadOnly ? { readOnly } : {}),
+          hasMore: data.has_more === true,
+          beforeSeq: num(data.before_seq),
+        } satisfies TeamTimeline
       }
       case 'team.app.person.world-target':
       case 'team.app.person.private.open':
@@ -2125,5 +2257,86 @@ export class TeamAppService {
     await assertCurrentSession()
     await this.runtime.stateStore.writeAvatarCache?.(session.userId, cacheKey, { data: bytes, bytes: bytes.length, mediaType: mimeType }).catch(() => undefined)
     return { base64: bytes.toString('base64'), mimeType }
+  }
+
+  /**
+   * Bounded conversation-name search across authorized team workspace groups.
+   * Uses one workspace/folders/query call to find title matches, then hydrates
+   * only matched teams via team-group/directory (capped to prevent fan-out).
+   */
+  async searchWorkspaceGroupSources(
+    normalizedKeyword: string,
+    signal?: AbortSignal,
+  ): Promise<Array<{ sourceUid: string; title: string; targetSource: import('../types.js').ArkmeSourceItem; isOwnerTeam?: boolean; teamName?: string }>> {
+    const keyword = normalizedKeyword.trim().normalize('NFKC').toLocaleLowerCase()
+    if (!keyword || !this.contacts?.chatDirectorySourceKey) return []
+    const session = await this.runtime.requireSession()
+    const actor = session.userId
+    const rawFolders = await this.runtime.authenticatedTeamPost<Record<string, unknown>>(
+      '/api/v1/team/workspace/folders/query',
+      {},
+      session,
+      signal,
+      true,
+    )
+    if (!Array.isArray(rawFolders.items)) return []
+    const MAX_MATCHED_TEAMS = 5
+    const MAX_MATCHED_GROUPS = 20
+    const matchedByTeam = new Map<string, { teamName: string; matches: Map<string, { title: string; isOwnerTeam: boolean }> }>()
+    for (const row of list(rawFolders.items)) {
+      const teamId = String(recordOwnerId(row.team_id))
+      if (!/^[1-9][0-9]*$/.test(teamId)) continue
+      const channelObj = obj(row.channel)
+      const teamName = str(channelObj.name).trim()
+      for (const item of list(row.groups)) {
+        const groupUid = str(item.chat_session_uid).trim()
+        const title = str(item.title).trim()
+        if (!groupUid || !title) continue
+        if (!title.normalize('NFKC').toLocaleLowerCase().includes(keyword)) continue
+        const ownerKind = item.owner_kind === 'team' || item.owner_kind === 'user' ? item.owner_kind : undefined
+        const ownerTeamId = str(item.owner_team_id).trim()
+        const membershipRole = item.membership_role === 'owner' || item.membership_role === 'member' ? item.membership_role : undefined
+        const isOwnerTeam = membershipRole === 'owner' || (ownerKind === 'team' && ownerTeamId === teamId)
+        let bucket = matchedByTeam.get(teamId)
+        if (!bucket) {
+          if (matchedByTeam.size >= MAX_MATCHED_TEAMS) continue
+          bucket = { teamName, matches: new Map() }
+          matchedByTeam.set(teamId, bucket)
+        }
+        bucket.matches.set(groupUid, { title, isOwnerTeam })
+      }
+    }
+    if (matchedByTeam.size === 0) return []
+    const out: Array<{ sourceUid: string; title: string; targetSource: import('../types.js').ArkmeSourceItem; isOwnerTeam?: boolean; teamName?: string }> = []
+    for (const [teamId, bucket] of matchedByTeam) {
+      if (out.length >= MAX_MATCHED_GROUPS) break
+      signal?.throwIfAborted()
+      try {
+        const rawDir = await this.runtime.authenticatedChatPost<Record<string, unknown>>(
+          '/api/v1/chats/team-group/directory',
+          { team_id: teamId, after: '', limit: 100 },
+          session,
+          signal,
+          { lane: 'interactive-read', bypassCache: true },
+        )
+        for (const rawGroup of list(rawDir.items)) {
+          if (out.length >= MAX_MATCHED_GROUPS) break
+          const groupUid = str(rawGroup.chat_session_uid).trim()
+          const match = bucket.matches.get(groupUid)
+          if (!match) continue
+          const targetSource = await this.groupSource(rawGroup, actor, teamId)
+          out.push({
+            sourceUid: groupUid,
+            title: match.title || targetSource.displayName,
+            targetSource,
+            isOwnerTeam: match.isOwnerTeam,
+            ...(bucket.teamName ? { teamName: bucket.teamName } : {}),
+          })
+        }
+      } catch {
+        // Best-effort team group search; never block personal conversation search.
+      }
+    }
+    return out
   }
 }

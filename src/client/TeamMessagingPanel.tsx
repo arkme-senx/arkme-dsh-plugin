@@ -1,3 +1,6 @@
+// PARITY_SPEC: docs/feature-parity/chat-world-update-card.md
+import { GlobeHemisphereEast } from '@phosphor-icons/react/dist/icons/GlobeHemisphereEast'
+import { ArkmeTimelinePublicNote } from './ArkmeTimelinePublicNote.js'
 import { ArkmeRecallDetail, ArkmeRecallPolicyPanel } from './ArkmeConversationRecall.js'
 import { RECALL_UNAVAILABLE_CODE, type RecallSnapshotTarget } from '../conversation-recall.js'
 import { formatArkmeDateTime } from './display-time-zone.js'
@@ -115,7 +118,22 @@ import { callArkme } from './api.js'
 import { createArkmeSdk } from '../sdk/index.js'
 import type { ArkmeContentBlock, ArkmeUploadedAsset } from '../types.js'
 import type { ArkmeLocalFile } from '../file-transfer-contract.js'
-import type { TeamApplication, TeamChannel, TeamContent, TeamConversation, TeamIdentity, TeamMessage, TeamPage, TeamTimeline } from '../team-app-contract.js'
+import type { TeamApplication, TeamChannel, TeamContent, TeamConversation, TeamIdentity, TeamMessage, TeamPage, TeamTimeline, TeamWorldPost } from '../team-app-contract.js'
+
+const mergeTeamWorldPosts = (
+  existing?: readonly TeamWorldPost[],
+  incoming?: readonly TeamWorldPost[],
+): TeamWorldPost[] | undefined => {
+  if (!existing?.length && !incoming?.length) return undefined
+  const byKey = new Map<string, TeamWorldPost>()
+  for (const post of existing ?? []) {
+    byKey.set(post.recordRef || `${post.alertSeq}:${post.publishedAt}`, post)
+  }
+  for (const post of incoming ?? []) {
+    byKey.set(post.recordRef || `${post.alertSeq}:${post.publishedAt}`, post)
+  }
+  return [...byKey.values()].sort((a, b) => a.publishedAt - b.publishedAt || a.alertSeq - b.alertSeq)
+}
 import { invalidateTeamMessageKeys, openTeamMessages, refreshPublishedTeamMessages, revokeTeamConversationRead, subscribeTeamMessageChanges, type TeamMessageIntent } from './team-messaging-events.js'
 import { loadTeamDraft, persistTeamDraft, restoreTeamDraftContent, updateTeamDraftText, validTeamDraftStart, teamDraftStartForInput, type TeamDraft as Draft } from './team-message-draft.js'
 import { loadTeamEntryOpen, openConfirmedTeamContact, retryTeamEntryOpen } from './team-entry-navigation.js'
@@ -194,9 +212,9 @@ export function TeamConversationRow({ conversation: c, accountKey, selected = fa
     </span>
     <span data-arkme-conversation-content style={directoryStyles.chatContent}>
       <span style={directoryStyles.chatTop}>
-        <span style={directoryStyles.entryName}>{c.side === 'team' ? c.visitor?.nickname ?? tr('用户') : c.channel.name}</span>
-        <TeamVisitorMembership conversation={c} />
-        <ArkmeTopicTagBadge label={c.side === 'team' ? `${showTeamName ? `${c.channel.name} · ` : ''}${tr('外部用户')}` : c.channel.name} selected={selected} truncate />
+        <span style={directoryStyles.entryName}>{c.side === 'team' ? (c.channelKind === 'team_subscription' ? c.peerTeam?.name ?? c.visitor?.nickname ?? tr('即我团队') : c.visitor?.nickname ?? tr('用户')) : c.channel.name}</span>
+        {c.channelKind !== 'team_subscription' && <TeamVisitorMembership conversation={c} />}
+        <ArkmeTopicTagBadge label={c.side === 'team' ? `${showTeamName ? `${c.channel.name} · ` : ''}${tr(c.channelKind === 'team_subscription' ? '订阅团队' : '外部用户')}` : c.channel.name} selected={selected} truncate />
         <span style={{ ...directoryStyles.chatTime, marginLeft: 'auto' }}>{conversationTimeLabel(c.updatedAt)}</span>
       </span>
       <span style={directoryStyles.chatBottom}>
@@ -486,16 +504,27 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
       if (beforeSeq && data.hasMore && (!data.beforeSeq || data.beforeSeq >= beforeSeq)) throw new Error(tr('消息分页异常，请重试'))
       const head = data.conversation, old = replace ? undefined : latest.current, oldest = old?.messages[0]?.seq ?? 0
       const messages = new Map((beforeSeq && old ? [...old.messages, ...data.messages] : data.messages).map(m => [m.key, m]))
+      let mergedWorldPosts = beforeSeq ? mergeTeamWorldPosts(old?.worldPosts, data.worldPosts) : mergeTeamWorldPosts(undefined, data.worldPosts)
+      const headReadOnly = data.readOnly
       while (!beforeSeq && oldest > 0 && data.hasMore && data.beforeSeq > oldest) {
         const before = data.beforeSeq
         if (ctrl.current.signal.aborted || token !== generation.current) return
         data = await callArkme<TeamTimeline>('team.app.timeline', { conversationRef: conversation.ref, expectedAccountKey: accountKey, beforeSeq: before }, ctrl.current.signal)
         if (data.hasMore && (!data.beforeSeq || data.beforeSeq >= before)) throw new Error(tr("消息分页异常，请重试"))
         for (const message of data.messages) messages.set(message.key, message)
+        mergedWorldPosts = mergeTeamWorldPosts(mergedWorldPosts, data.worldPosts)
       }
       if (ctrl.current.signal.aborted || token !== generation.current) return
       for (const message of beforeSeq ? data.messages : messages.values()) sendReadFence.observeRead(message)
-      data = { ...data, conversation: {...head,notificationPolicy:mergeTeamNotificationPolicy(latest.current?.conversation.notificationPolicy,head.notificationPolicy)}, messages: confirmed.current.merge(conversation.key, mergeTeamMessages(latest.current?.messages ?? [], [...messages.values()]).filter(message=>messages.has(message.key))) }
+      const resolvedReadOnly = headReadOnly !== undefined ? headReadOnly : (beforeSeq ? old?.readOnly : false)
+      const { worldPosts: _droppedWorldPosts, ...restData } = data
+      data = {
+        ...restData,
+        ...(mergedWorldPosts?.length ? { worldPosts: mergedWorldPosts } : {}),
+        ...(resolvedReadOnly !== undefined ? { readOnly: resolvedReadOnly } : {}),
+        conversation: {...head,notificationPolicy:mergeTeamNotificationPolicy(latest.current?.conversation.notificationPolicy,head.notificationPolicy)},
+        messages: confirmed.current.merge(conversation.key, mergeTeamMessages(latest.current?.messages ?? [], [...messages.values()]).filter(message=>messages.has(message.key))),
+      }
       if (scroller.current && old) viewport.current = arkmeConversationViewport(scroller.current)
       if (!beforeSeq && old && viewport.current?.stickToBottom === false) {
         const count = windowBefore ? Math.max(0, head.unread - old.conversation.unread)
@@ -1069,6 +1098,7 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
   const visitorActions = useTeamVisitorActions({ conversation: current, accountKey,
     onOpen: () => { setVisitorRecords(false); receiptRef.current = undefined; setReceiptMessage(undefined) },
     resolveIdentity: personName,
+    onError: setError,
     onRecords: (person,mode='owner') => { setDetailKey(undefined); setRecordMode(mode); setRecordPerson(person); setVisitorRecords(true) },
     onMention: person => {
       if (!person.personRef || editing && busy || !current.channel.enabled || current.blocked) return
@@ -1101,10 +1131,76 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
   const selection = useTeamMessageSelection({ accountKey, conversationKey: conversation.key, conversationRef: conversation.ref, messages: timeline?.messages ?? [], viewport: scroller, signal: ctrl.current.signal })
   useConversationResizeAnchor(scroller, timeline ? storageKey : undefined, undefined, selection.ids !== undefined, recordsRef, viewportRestoreIntent)
   const displayedMessages = visibleMessages.filter(selection.keeps).map(m => { const sender = personName(m.sender); return sender === m.sender ? m : { ...m, sender } })
-  const timelineRowIds = displayedMessages.map(message => ({
-    id: `message:${message.key}`,
-    renderKey: delivery.tasks.find(task => task.message?.key === message.key)?.clientUid ?? message.key,
-  }))
+  const displayedWorldPosts = selection.ids ? [] : [...(timeline?.worldPosts ?? [])].sort((a, b) => a.publishedAt - b.publishedAt || a.alertSeq - b.alertSeq || a.recordRef.localeCompare(b.recordRef))
+  type TeamTimelineEntry =
+    | { kind: 'message'; id: string; renderKey: string; at: number; message: TeamMessage }
+    | { kind: 'world-post'; id: string; renderKey: string; at: number; post: import('../team-app-contract.js').TeamWorldPost }
+  const timelineEntries: TeamTimelineEntry[] = []
+  let postIdx = 0
+  for (const message of displayedMessages) {
+    while (postIdx < displayedWorldPosts.length && displayedWorldPosts[postIdx]!.publishedAt <= message.createdAt) {
+      const post = displayedWorldPosts[postIdx++]!
+      timelineEntries.push({
+        kind: 'world-post',
+        id: `world-post:${post.recordRef}:${post.alertSeq}`,
+        renderKey: `world-post:${post.recordRef}:${post.alertSeq}`,
+        at: post.publishedAt,
+        post,
+      })
+    }
+    timelineEntries.push({
+      kind: 'message',
+      id: `message:${message.key}`,
+      renderKey: delivery.tasks.find(task => task.message?.key === message.key)?.clientUid ?? message.key,
+      at: message.createdAt,
+      message,
+    })
+  }
+  while (postIdx < displayedWorldPosts.length) {
+    const post = displayedWorldPosts[postIdx++]!
+    timelineEntries.push({
+      kind: 'world-post',
+      id: `world-post:${post.recordRef}:${post.alertSeq}`,
+      renderKey: `world-post:${post.recordRef}:${post.alertSeq}`,
+      at: post.publishedAt,
+      post,
+    })
+  }
+  const timelineRowIds = timelineEntries.map(entry => ({ id: entry.id, renderKey: entry.renderKey }))
+  const isReadOnlyChannel = timeline?.readOnly === true || current.channelKind === 'team_subscription'
+  const canOpenCounterpartWorld = current.side === 'external'
+    || (current.channelKind === 'team_subscription' ? Boolean(current.peerTeam?.jotmoId) : true)
+  const worldActionLabel = current.side === 'team' && current.channelKind !== 'team_subscription' ? tr('TA的世界') : tr('团队的世界')
+  const [worldBusy, setWorldBusy] = useState(false)
+  const openCounterpartWorld = useCallback(async () => {
+    if (worldBusy || ctrl.current.signal.aborted) return
+    if (current.channelKind === 'team_subscription' && current.peerTeam?.jotmoId) {
+      arkmeUi.showTeamWorld({ jotmoId: current.peerTeam.jotmoId, name: current.peerTeam.name || current.visitor?.nickname || tr('即我团队') })
+      return
+    }
+    if (current.side === 'external') {
+      arkmeUi.showTeamWorld({ jotmoId: current.channel.jotmoId, name: current.channel.name, avatar: current.channel.avatar })
+      return
+    }
+    setWorldBusy(true); setError('')
+    try {
+      const result = await callArkme<{ userId: number | string }>('team.app.visitor.world-target', {
+        conversationRef: conversation.ref, expectedAccountKey: accountKey,
+      }, ctrl.current.signal)
+      if (ctrl.current.signal.aborted) return
+      const uid = Number(result.userId)
+      if (!Number.isSafeInteger(uid) || uid <= 0) throw new Error(tr('当前世界接口暂不支持此用户标识'))
+      arkmeUi.showUserWorld({
+        userId: uid,
+        displayName: current.visitor?.nickname || tr('即我用户'),
+        ...(current.visitor?.imageRef ? { avatarRef: current.visitor.imageRef } : {}),
+      })
+    } catch (caught) {
+      if (!ctrl.current.signal.aborted) setError(errorText(caught))
+    } finally {
+      if (!ctrl.current.signal.aborted) setWorldBusy(false)
+    }
+  }, [accountKey, conversation.ref, current.channel, current.channelKind, current.peerTeam, current.side, current.visitor, worldBusy])
 
   const reactionActors = useTeamReactionActors(accountKey,
     [...displayedMessages.map(message => message.sender), ...(receiptState.value?.members ?? []).map(personName)],
@@ -1200,6 +1296,12 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
     finally{if(!ctrl.current.signal.aborted)setBusy(false)}
   }
   const conversationComposer = () => {
+    if (isReadOnlyChannel) {
+      return <div className="arkme-conversation-composer" data-team-readonly-channel="true" style={{ ...composerLayout.composer, alignItems: 'center', justifyContent: 'space-between', gap: 12, padding: '12px 16px' }}>
+        <span style={{ color: arkmeTheme.secondary, fontSize: 13 }}>{tr('此通道仅用于接收对方团队的世界动态')}</span>
+        {canOpenCounterpartWorld && <button type="button" disabled={worldBusy} onClick={() => { void openCounterpartWorld() }} style={{ border: `1px solid ${arkmeTheme.borderSoft}`, borderRadius: 8, padding: '6px 12px', background: arkmeTheme.base, color: arkmeTheme.accent, font: 'inherit', fontSize: 13, cursor: 'pointer', whiteSpace: 'nowrap' }}>{tr('进入团队的世界')}</button>}
+      </div>
+    }
     return sourceOnly
     ?<div className="arkme-conversation-composer" style={composerLayout.composer}><p>{tr('此客户来自群聊互动，回复请使用上方来源群卡片。')}</p><button type="button" disabled={busy} onClick={()=>{void openPrivateComposer()}}>{tr('改为私信此用户')}</button></div>
     :<div className="arkme-conversation-composer" data-arkme-width-composer onClick={event => { focusArkmeComposerFromClick(editor.current, event) }} onDragOver={event => { if (!editing && !busy && !draft.attempt && current.channel.enabled && !current.blocked && event.dataTransfer.types.includes('Files')) event.preventDefault() }}
@@ -1387,16 +1489,27 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
       }} />}
     <header style={messageLayout.header}>
       <div style={messageLayout.titleGroup}><div style={messageLayout.titleBlock}>
-        <div style={messageLayout.titleLine}><strong style={messageLayout.title}>{current.side === 'team' ? current.visitor?.nickname : current.channel.name}</strong><TeamVisitorMembership conversation={current} />
+        <div style={messageLayout.titleLine}>
+          <strong style={messageLayout.title}>{current.side === 'team' ? (current.channelKind === 'team_subscription' ? current.peerTeam?.name ?? current.visitor?.nickname : current.visitor?.nickname) : current.channel.name}</strong>
+          {current.channelKind !== 'team_subscription' && <TeamVisitorMembership conversation={current} />}
           {current.side === 'external' && <button type="button" aria-label={tr('查看团队资料与功能介绍')} aria-haspopup="dialog" aria-expanded={teamCardOpen}
             style={{ border: 0, padding: 0, background: 'transparent', cursor: 'pointer', flexShrink: 0 }} onClick={() => {
               setDetailKey(undefined); closeSnapshot(); setVisitorRecords(false); receiptRef.current = undefined; setReceiptMessage(undefined); setTeamCardOpen(true)
             }}><ArkmeTopicTagBadge label={tr('团队')} /></button>}
+          {canOpenCounterpartWorld && <button type="button" data-team-open-world="true" disabled={worldBusy} aria-label={tr(current.side === 'team' && current.channelKind !== 'team_subscription' ? '进入 TA 的世界' : '进入团队的世界')}
+            onClick={() => { void openCounterpartWorld() }}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 4, border: `1px solid ${arkmeTheme.borderSoft}`, borderRadius: 999, padding: '2px 9px', background: arkmeTheme.subtle, color: arkmeTheme.accent, font: 'inherit', fontSize: 12, lineHeight: '18px', cursor: worldBusy ? 'default' : 'pointer', flexShrink: 0 }}>
+            <GlobeHemisphereEast size={13} weight="fill" aria-hidden />
+            <span>{worldActionLabel}</span>
+          </button>}
         </div>
-        <small style={messageLayout.headerSubtitle}>{current.side === 'team' ? `${current.channel.name} · ${tr('外部用户')}` : tr('团队对话')}</small>
+        <small style={messageLayout.headerSubtitle}>{current.side === 'team' ? `${current.channel.name} · ${tr(current.channelKind === 'team_subscription' ? '订阅团队' : '外部用户')}` : tr('团队对话')}</small>
       </div></div>
       <TeamConversationTools onRecallPolicy={current.side === 'team' && current.channel.canManage
-        ? () => setRecallPolicyOpen(true) : undefined} key={`${accountKey}:${conversation.key}`} conversation={current} accountKey={accountKey} host={paneHost}
+        ? () => setRecallPolicyOpen(true) : undefined}
+        onOpenWorld={canOpenCounterpartWorld ? () => { void openCounterpartWorld() } : undefined}
+        worldLabel={current.side === 'team' && current.channelKind !== 'team_subscription' ? tr('进入 TA 的世界') : tr('进入团队的世界')}
+        key={`${accountKey}:${conversation.key}`} conversation={current} accountKey={accountKey} host={paneHost}
         overlayOpen={!!(teamCardOpen || detailKey || snapshotKey || visitorRecords || receiptMessage || recallPolicyOpen || recallDetail)} resolveIdentity={personName} onOpenPanel={() => { setTeamCardOpen(false); setDetailKey(undefined); closeSnapshot(); setVisitorRecords(false); receiptRef.current = undefined; setReceiptMessage(undefined) }}
         getReadingDate={() => {
           const node = scroller.current
@@ -1430,12 +1543,46 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
       <div ref={olderSentinel} style={{ height: 1 }} />
       {timeline?.hasMore && <ConversationHistoryStatus loading={olderLoading} error={olderError}
         canLoad={!!timeline.beforeSeq} onLoad={() => { void loadOlder() }} />}
+      {!timeline && !loadError && timelineEntries.length === 0 && <div className="team-empty" role="status">{tr('正在加载对话…')}</div>}
+      {timeline && !loadError && timelineEntries.length === 0 && <div className="team-empty">{tr('暂无消息')}</div>}
       <ArkmeAttachmentNavigationProvider scopeKey={JSON.stringify([accountKey,conversation.side,conversation.key])} entries={teamAttachmentNavigationEntries(displayedMessages,conversation,accountKey)}>
       <ul style={{ margin: 0, padding: 0, listStyle: 'none' }}>
       <WindowedTimelineRows rowIds={timelineRowIds} scrollport={scroller}
         anchorId={pendingJump.current ? `message:${pendingJump.current}` : viewport.current?.anchorId}>
-      {displayedMessages.map((m, index) => <li key={timelineRowIds[index]!.renderKey} style={{ listStyle: 'none' }}>
-        {(index === 0 || dayKey(m.createdAt) !== dayKey(displayedMessages[index - 1]!.createdAt)) && <div style={{ ...messageLayout.date, textAlign: 'center' }}><ArkmeConversationDate at={m.createdAt} /></div>}
+      {timelineEntries.map((entry, index) => {
+        const startsDay = index === 0 || dayKey(entry.at) !== dayKey(timelineEntries[index - 1]!.at)
+        if (entry.kind === 'world-post') {
+          const post = entry.post
+          const isTeamSub = current.channelKind === 'team_subscription'
+          const authorDisplayName = isTeamSub
+            ? (post.authorKind === 'team' ? (current.peerTeam?.name || post.authorName) : (post.authorName || tr('即我用户')))
+            : post.authorKind === 'team'
+              ? (current.channel.name || post.authorName)
+              : (current.side === 'team' ? current.visitor?.nickname : undefined) || post.authorName
+          const postAvatarRef = isTeamSub
+            ? (post.authorKind === 'team' ? current.peerTeam?.imageRef : undefined)
+            : post.authorKind === 'person'
+              ? (current.side === 'team' ? current.visitor?.imageRef : undefined)
+              : current.channel.imageRef
+          const canOpenPostAuthor = isTeamSub
+            ? (post.authorKind === 'team' && canOpenCounterpartWorld)
+            : (post.authorKind === 'team' ? current.side === 'external' : current.side === 'team') && canOpenCounterpartWorld
+          return <li key={entry.renderKey} data-arkme-conversation-row={entry.id} style={{ listStyle: 'none' }}>
+            {startsDay && <div style={{ ...messageLayout.date, textAlign: 'center' }}><ArkmeConversationDate at={entry.at} /></div>}
+            <ArkmeTimelinePublicNote
+              recordRef={post.recordRef}
+              authorName={authorDisplayName}
+              occurredAtMillis={post.publishedAt}
+              {...(postAvatarRef ? { avatarRef: postAvatarRef } : {})}
+              accountKey={accountKey}
+              fallbackPreviewText={post.previewText}
+              {...(canOpenPostAuthor ? { onOpenAuthor: () => { void openCounterpartWorld() } } : {})}
+            />
+          </li>
+        }
+        const m = entry.message
+        return <li key={entry.renderKey} style={{ listStyle: 'none' }}>
+        {startsDay && <div style={{ ...messageLayout.date, textAlign: 'center' }}><ArkmeConversationDate at={m.createdAt} /></div>}
         <TeamConversationMessage onOpenPerson={openMentionPerson} attachmentNavigationKey={m.key} reactionSelfName={reactionActors.selfName} reactionSelfAvatarRef={reactionActors.selfAvatarRef} resolveReactionActor={reactionActors.resolveActor} accountKey={accountKey} conversationKey={conversation.key} message={m} conversationRef={conversation.ref} located={locatedKey === m.key}
           avatar={current.side === 'team' && !selection.ids
             ? visitorActions.avatar(<TeamAvatar identity={m.sender} size={messageLayout.messageAvatar.width as number} />, m.side === 'external' ? undefined : m.sender)
@@ -1460,7 +1607,8 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
           {(task.state === 'failed' && task.cancelRequested) && <button type="button" data-arkme-feedback="neutral" onClick={() => {void actOnTask(task,'retry')}}>{tr('重试')}</button>}
           {!task.cancelRequested && task.state === 'failed' && <button type="button" data-arkme-feedback="neutral" onClick={() => {void actOnTask(task,'cancel')}}>{tr('取消发送')}</button>}
         </ArkmeSendTaskStatus>)}
-      </li>)}
+      </li>
+      })}
       </WindowedTimelineRows>
       </ul>
       </ArkmeAttachmentNavigationProvider>

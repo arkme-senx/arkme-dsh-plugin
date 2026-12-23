@@ -1,6 +1,7 @@
 import type { ArkmeSourceItem, ArkmeGroupAvatarPresentation } from './types.js'
 
 export const COMMON_GROUP_PAGE_SIZE = 20
+export const COMMON_GROUPS_AVATARS_UPDATED_EVENT = 'arkme-common-groups-avatars-updated'
 
 /** Public projection; internal chat identities never cross the Host boundary. */
 export interface ArkmeCommonGroupPage {
@@ -34,4 +35,8 @@ export interface CommonGroupStore {
   apply(scope: string, peer: string, expected: CommonGroupCheckpoint, changes: {
     items: CommonGroupRow[]; removed: string[]; phase: CommonGroupCheckpoint['phase']; after: string
   }): boolean
+  /** Update cached group avatars for still-existing rows without mutating sync checkpoints. */
+  updateAvatars?(scope: string, peer: string, avatars: readonly { uid: string; groupAvatar: ArkmeGroupAvatarPresentation }[]): number
+  /** Evict a group across peers in the same account scope after authoritative server membership denial. */
+  removeGroup?(scope: string, groupUid: string): number
 }

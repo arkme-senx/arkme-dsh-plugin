@@ -221,6 +221,27 @@ it.each(['current', 'retained'] as const)('keeps the original compact personal i
   expect(host.querySelector('[data-role-action="personal"]')).toBeNull()
   expect(onSelect).not.toHaveBeenCalledWith(undefined)
 })
+it('auto-defaults to team identity and allows switching to personal identity when canSpeakPersonal is true', async () => {
+  const identity = { team: teams[0]!, selection: { ...selection, groupMembershipUid: 'team-owner-g1-2', groupMembershipRevision: 1 } }
+  call.mockResolvedValue({
+    state: 'ready',
+    membershipPolicy: 'independent',
+    teams: [{ ...teams[0]!, representation: identity.selection }],
+    defaultIdentity: identity,
+    canSpeakPersonal: true,
+  })
+  const onSelect = vi.fn()
+  await mount(<TeamGroupIdentityPicker accountKey="prod:90" sourceRef="group-ref" value={undefined} onSelect={onSelect} />)
+  expect(onSelect).toHaveBeenCalledWith(identity)
+  onSelect.mockClear()
+  await mount(<TeamGroupIdentityPicker accountKey="prod:90" sourceRef="group-ref" value={identity} onSelect={onSelect} />)
+  const trigger = document.querySelector<HTMLButtonElement>('[aria-haspopup="dialog"]')
+  expect(trigger).not.toBeNull()
+  expect(trigger!.title).toContain('代表团队发言')
+  await act(async () => trigger!.click())
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-role-action="personal"]')!.click())
+  expect(onSelect).toHaveBeenCalledWith(undefined)
+})
 it('preserves the explicit retry action without clearing a frozen selected identity', async () => {
   call.mockRejectedValue(new Error('读取失败'))
   const onSelect=vi.fn()

@@ -157,6 +157,7 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
   private readonly database: DatabaseSync
   private readonly migrations = new Map<number, Promise<void>>()
   private readonly securedWindowsFiles = new Set<string>()
+  private readonly pendingAvatarTouches = new Map<string, { userId: number; imageRef: string; touchedAt: number }>()
 
   constructor(directory: string, private readonly operationalState: ArkmeStateStore) {
     mkdirSync(directory, { recursive: true, mode: 0o700 })
@@ -581,24 +582,48 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
       .get(userId, fileAssetUid) as { local_ref: string } | undefined)?.local_ref
   }
 
+  private flushPendingAvatarTouches(): void {
+    if (this.pendingAvatarTouches.size === 0) return
+    const update = this.database.prepare('UPDATE avatar_cache SET touched_at=? WHERE user_id=? AND image_ref=? AND touched_at < ?')
+    for (const entry of this.pendingAvatarTouches.values()) {
+      update.run(entry.touchedAt, entry.userId, entry.imageRef, entry.touchedAt)
+    }
+    this.pendingAvatarTouches.clear()
+  }
+
   async readAvatarCache(userId: number, imageRef: string, maxAgeMillis?: number): Promise<ArkmeImageBytes | undefined> {
     const row = this.database.prepare('SELECT media_type, data, touched_at FROM avatar_cache WHERE user_id=? AND image_ref=?').get(userId, imageRef) as { media_type: ArkmeImageBytes['mediaType']; data: Uint8Array; touched_at: number } | undefined
     if (row === undefined) return undefined
+    const now = Date.now()
     if (maxAgeMillis !== undefined) {
-      if (Date.now() - row.touched_at >= maxAgeMillis) return undefined
-    } else {
-      this.database.prepare('UPDATE avatar_cache SET touched_at=? WHERE user_id=? AND image_ref=?').run(Date.now(), userId, imageRef)
+      if (now - row.touched_at >= maxAgeMillis) return undefined
+    } else if (now - row.touched_at >= 60 * 60_000) {
+      // Avoid synchronous SQLite writes on hot read paths; flush buffered touches on write/close.
+      const touchKey = `${String(userId)}\0${imageRef}`
+      if (this.pendingAvatarTouches.size >= 1_024 && !this.pendingAvatarTouches.has(touchKey)) {
+        const oldestKey = this.pendingAvatarTouches.keys().next().value
+        if (oldestKey !== undefined) this.pendingAvatarTouches.delete(oldestKey)
+      }
+      this.pendingAvatarTouches.set(touchKey, { userId, imageRef, touchedAt: now })
     }
     return { mediaType: row.media_type, data: row.data, bytes: row.data.byteLength }
   }
 
   async deleteAvatarCache(userId: number, imageRef: string): Promise<void> {
-    this.database.prepare('DELETE FROM avatar_cache WHERE user_id=? AND image_ref=?').run(userId, imageRef)
+    const thumbRef = imageRef.startsWith('thumb128:') ? undefined : `thumb128:${imageRef}`
+    this.pendingAvatarTouches.delete(`${String(userId)}\0${imageRef}`)
+    if (thumbRef !== undefined) {
+      this.pendingAvatarTouches.delete(`${String(userId)}\0${thumbRef}`)
+      this.database.prepare('DELETE FROM avatar_cache WHERE user_id=? AND image_ref IN (?, ?)').run(userId, imageRef, thumbRef)
+    } else {
+      this.database.prepare('DELETE FROM avatar_cache WHERE user_id=? AND image_ref=?').run(userId, imageRef)
+    }
   }
 
   async writeAvatarCache(userId: number, imageRef: string, image: ArkmeImageBytes): Promise<void> {
     if (image.bytes > 8 * 1024 * 1024) throw new Error("Avatar exceeds the established image limit")
     this.transaction(() => {
+      this.flushPendingAvatarTouches()
       this.database.prepare(`INSERT INTO avatar_cache VALUES (?, ?, ?, ?, ?) ON CONFLICT(user_id, image_ref)
         DO UPDATE SET media_type=excluded.media_type, data=excluded.data, touched_at=excluded.touched_at`).run(userId, imageRef, image.mediaType, image.data, Date.now())
       // Disk cache has a byte budget; eviction never deletes directory identities or preferences.
@@ -611,7 +636,11 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
         SELECT m.user_id, j.value FROM conversation_directory_meta m, json_tree(m.payload) j
       )
       SELECT a.user_id, a.image_ref, length(a.data) AS bytes FROM avatar_cache a
-      WHERE NOT EXISTS (SELECT 1 FROM referenced r WHERE r.user_id=a.user_id AND r.image_ref=a.image_ref)
+      WHERE NOT EXISTS (
+        SELECT 1 FROM referenced r
+        WHERE r.user_id=a.user_id
+          AND r.image_ref=(CASE WHEN a.image_ref LIKE 'thumb128:%' THEN substr(a.image_ref, 10) ELSE a.image_ref END)
+      )
       ORDER BY a.touched_at`).all() as unknown as Array<{ user_id: number; image_ref: string; bytes: number }>
       for (const row of oldest) {
         if (bytes <= 256 * 1024 * 1024) break
@@ -1233,6 +1262,11 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
   }
 
   close(): void {
+    try {
+      if (this.pendingAvatarTouches.size > 0) {
+        this.transaction(() => { this.flushPendingAvatarTouches() })
+      }
+    } catch { /* Best-effort LRU touch flush on shutdown. */ }
     this.database.close()
   }
 

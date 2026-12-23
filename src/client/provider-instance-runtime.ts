@@ -26,23 +26,40 @@ interface ArkmeProviderInstanceDirectoryRecoveryOptions {
   wait?(delayMillis: number): Promise<void>
 }
 
+export interface ArkmeProviderInstanceGuard {
+  (options?: { allowSeeded?: boolean }): Promise<boolean>
+  seedObserved(instanceId: string): boolean
+  hasObserved(): boolean
+  clearBootSeed(): void
+}
+
 /** Coalesce SSE reconnect checks and invalidate projections when the local Provider process changes. */
-export function createArkmeProviderInstanceGuard(options: ArkmeProviderInstanceGuardOptions): () => Promise<boolean> {
+export function createArkmeProviderInstanceGuard(options: ArkmeProviderInstanceGuardOptions): ArkmeProviderInstanceGuard {
   let observedInstanceId: string | undefined
+  let bootSeededInstanceId: string | undefined
   let pending: Promise<boolean> | undefined
-  return async () => {
+  const applyObserved = (rawInstanceId: string): boolean => {
+    const instanceId = rawInstanceId.trim()
+    if (instanceId === '') return false
+    const liveInstanceChanged = observedInstanceId !== undefined && observedInstanceId !== instanceId
+    const persistedInstanceChanged = reconcileNavigationProviderInstance(instanceId, options.storage)
+    observedInstanceId = instanceId
+    const changed = liveInstanceChanged || persistedInstanceChanged
+    homeTourDiagnostic('provider-check-result', { liveInstanceChanged, persistedInstanceChanged, changed })
+    if (changed) options.onInvalidate(instanceId)
+    return changed
+  }
+  const guard = (async (callOptions?: { allowSeeded?: boolean }) => {
+    if (callOptions?.allowSeeded === true && bootSeededInstanceId !== undefined && observedInstanceId === bootSeededInstanceId) {
+      return false
+    }
+    bootSeededInstanceId = undefined
     if (pending !== undefined) return await pending
     const check = (async () => {
       homeTourDiagnostic('provider-check-start', { hadObservedInstance: observedInstanceId !== undefined })
       const instanceId = (await options.loadInstance()).trim()
       if (instanceId === '') throw new Error('Provider instance ID is empty')
-      const liveInstanceChanged = observedInstanceId !== undefined && observedInstanceId !== instanceId
-      const persistedInstanceChanged = reconcileNavigationProviderInstance(instanceId, options.storage)
-      observedInstanceId = instanceId
-      const changed = liveInstanceChanged || persistedInstanceChanged
-      homeTourDiagnostic('provider-check-result', { liveInstanceChanged, persistedInstanceChanged, changed })
-      if (changed) options.onInvalidate(instanceId)
-      return changed
+      return applyObserved(instanceId)
     })()
     pending = check
     try {
@@ -53,7 +70,16 @@ export function createArkmeProviderInstanceGuard(options: ArkmeProviderInstanceG
     } finally {
       if (pending === check) pending = undefined
     }
+  }) as ArkmeProviderInstanceGuard
+  guard.seedObserved = (instanceId: string) => {
+    const normalized = instanceId.trim()
+    const changed = applyObserved(normalized)
+    bootSeededInstanceId = normalized === '' ? undefined : normalized
+    return changed
   }
+  guard.hasObserved = () => observedInstanceId !== undefined
+  guard.clearBootSeed = () => { bootSeededInstanceId = undefined }
+  return guard
 }
 
 export function revalidateArkmeProviderAvatarImages(
@@ -78,6 +104,14 @@ export const reconcileArkmeProviderInstance = createArkmeProviderInstanceGuard({
     revalidateArkmeProviderAvatarImages(arkmeAvatarImages)
   },
 })
+
+/** Seed Provider instance already established by desktop startup bootstrap to skip a redundant cold-start RPC. */
+export function seedObservedArkmeProviderInstance(instanceId: string | undefined): void {
+  const normalized = instanceId?.trim() ?? ''
+  if (normalized === '') return
+  resetSelfPrivacyForProviderInstanceChange(normalized)
+  reconcileArkmeProviderInstance.seedObserved(normalized)
+}
 
 /** Drop stale Browser projections, preferring a fresh Host read with its current-instance snapshot as fallback. */
 export async function recoverArkmeProviderInstanceDirectory(

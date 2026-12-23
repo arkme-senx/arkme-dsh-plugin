@@ -355,12 +355,14 @@ function normalizeSubscriptionItems(raw: unknown): StickerPackSubscriptionItem[]
 export type ArkmeEmojiPickerProps = ArkmeEmojiPickerBaseProps & ({
   mode: 'text'
   representation?: never
+  speakAsPersonal?: never
   sourceRef?: never
   onUploadSticker?: never
   onStickerSent?: never
 } | {
   mode?: 'all'
   representation?: TeamRepresentationSelection | undefined
+  speakAsPersonal?: boolean | undefined
   sourceRef?: string
   onUploadSticker?: (file: File) => Promise<ArkmeUploadedAsset>
   onStickerSent?: (result: ArkmeSourceSendResult) => void | Promise<void>
@@ -368,7 +370,7 @@ export type ArkmeEmojiPickerProps = ArkmeEmojiPickerBaseProps & ({
 
 type EmojiPickerTab = 'emoji' | 'favorite' | `pack:${string}`
 
-export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey, sourceRef, stickerPacksEnabled, onOpenStickerMarket, onOpenStickerDetail, onOpenAuthorProfile, onLaunchWorkshop, representation, getCaretGeometry, getEditorGeometry, onBeforeToggle, onSelect, onUploadSticker, onStickerSent, onError }: ArkmeEmojiPickerProps) {
+export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey, sourceRef, stickerPacksEnabled, onOpenStickerMarket, onOpenStickerDetail, onOpenAuthorProfile, onLaunchWorkshop, representation, speakAsPersonal, getCaretGeometry, getEditorGeometry, onBeforeToggle, onSelect, onUploadSticker, onStickerSent, onError }: ArkmeEmojiPickerProps) {
   useArkmeLocale()
   const hostRef = useRef<HTMLDivElement>(null)
   const panelRef = useRef<HTMLElement>(null)
@@ -746,6 +748,7 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
       const result = await callArkme<ArkmeSourceSendResult>('favorite-stickers.send', {
         sourceRef, fileAssetUid: sticker.fileAssetUid, recordUid: crypto.randomUUID(), relationUid: crypto.randomUUID(),
         sendAtMillis: Date.now(), ...(representation===undefined?{}:{representation}),
+        ...(speakAsPersonal === true && representation === undefined ? { speakAsPersonal: true } : {}),
       })
       setOpen(false)
       await onStickerSent?.(result)
@@ -774,6 +777,7 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
         relationUid: crypto.randomUUID(),
         sendAtMillis: Date.now(),
         ...(representation === undefined ? {} : { representation }),
+        ...(speakAsPersonal === true && representation === undefined ? { speakAsPersonal: true } : {}),
       })
       setOpen(false)
       await onStickerSent?.(result)

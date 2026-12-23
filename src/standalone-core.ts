@@ -1,4 +1,4 @@
-// PARITY_SPEC: docs/feature-parity/desktop-dsh-login-path-and-miniapp-ux.md, docs/feature-parity/runtime-inplace-refresh.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+// PARITY_SPEC: docs/feature-parity/desktop-dsh-login-path-and-miniapp-ux.md, docs/feature-parity/runtime-inplace-refresh.md, docs/feature-parity/desktop-restart-instant-restore.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { createHash, randomBytes } from 'node:crypto'
 import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
@@ -26,6 +26,9 @@ import { createDefaultDshRemoteSocket } from './dsh-remote/default-socket-factor
 import { ArkmeRemoteRealtimeTransport } from './dsh-remote/realtime-transport.js'
 import { createGameAssetHandler } from './game-assets.js'
 import { createArkmeHostApi, MAX_HOST_API_REQUEST_BYTES } from './host-api.js'
+import { ARKME_RUNTIME_INSTANCE_ID } from './runtime-instance.js'
+import { AVATAR_CACHE_BATCH_MAX_REFS } from './services/media-service.js'
+import type { ArkmeAuthSnapshot, ArkmeClientConfig, ArkmeImagePayload, ArkmeSourceList } from './types.js'
 import { createStandaloneLocalFileOpener } from './standalone-local-file-opener.js'
 import { resolveHostPolicy } from './host-policy.js'
 import { createArkmeSessionStore, type ArkmeSessionCredentials, type ArkmeSessionStore } from './keychain-store.js'
@@ -64,6 +67,7 @@ import {
   verifyWebSessionCookie,
 } from './web-cookie-session-store.js'
 import type { ArkmeServiceConfig, FetchLike } from './services/service.js'
+import type { TimelineCachePort } from './timeline-cache-port.js'
 
 type HttpHandler = (req: IncomingMessage, res: ServerResponse) => void | Promise<void>
 type UpgradeHandler = (req: IncomingMessage, socket: Duplex, head: Buffer) => void
@@ -131,6 +135,8 @@ export interface StandaloneCoreOptions {
   openLocalPath?: (path: string, signal: AbortSignal) => Promise<void>
   /** Optional custom desktop external URL opener for trusted MiniApp links (defaults to OS opener). */
   openExternalUrl?: (url: string) => void | Promise<void>
+  /** Optional timeline cache factory (defaults to TimelineCacheWorker; primarily for deterministic tests). */
+  createTimelineCache?: (directory: string) => TimelineCachePort
 }
 
 export interface StandaloneCoreHandle {
@@ -141,6 +147,86 @@ export interface StandaloneCoreHandle {
   setDshEngineTarget(target: DshEngineProxyTarget | undefined): void
   getDshEngineTarget(): DshEngineProxyTarget | undefined
   close(): Promise<void>
+}
+
+interface DesktopStandaloneBootstrapPayload {
+  readonly schemaVersion: 1
+  readonly providerInstanceId: string
+  readonly auth: ArkmeAuthSnapshot
+  readonly config: ArkmeClientConfig
+  readonly directory?: ArkmeSourceList
+  readonly avatars?: Record<string, ArkmeImagePayload>
+  readonly timings: {
+    readonly coreStartedAtMillis: number
+    readonly prewarmed: boolean
+    readonly buildMs: number
+  }
+}
+
+function isLoopbackAddress(address: string | undefined): boolean {
+  return address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1'
+}
+
+const DESKTOP_BOOTSTRAP_MAX_AVATAR_ROWS = 25
+const DESKTOP_BOOTSTRAP_AVATAR_BUDGET_BYTES = 768 * 1024
+const DESKTOP_BOOTSTRAP_PREWARM_TTL_MS = 15_000
+
+function collectFirstScreenAvatarRefs(
+  directory: ArkmeSourceList,
+  maxRows = DESKTOP_BOOTSTRAP_MAX_AVATAR_ROWS,
+  maxRefs = AVATAR_CACHE_BATCH_MAX_REFS,
+): string[] {
+  const hiddenKeys = new Set(
+    (directory.projection?.visibility ?? [])
+      .filter(entry => entry.hidden === true)
+      .map(entry => `${entry.entryKind}:${entry.entryRef}`),
+  )
+  const pinnedBotKeys = new Set(directory.projection?.botPinnedKeys ?? [])
+  const candidates: Array<{ pinned: boolean; activeAt: number; refs: string[] }> = []
+  for (const item of directory.items) {
+    if (hiddenKeys.has(`source:${item.sourceRef}`)) continue
+    const refs: string[] = []
+    if (item.kind === 'group_chat') {
+      if (item.groupAvatar?.slots !== undefined) {
+        for (const slot of item.groupAvatar.slots.slice(0, 5)) {
+          if (typeof slot.avatarRef === 'string' && slot.avatarRef.trim() !== '') refs.push(slot.avatarRef.trim())
+        }
+      } else if (item.avatarRefs !== undefined) {
+        for (const ref of item.avatarRefs.slice(0, 5)) {
+          if (typeof ref === 'string' && ref.trim() !== '') refs.push(ref.trim())
+        }
+      }
+    } else if (typeof item.avatarRef === 'string' && item.avatarRef.trim() !== '') {
+      refs.push(item.avatarRef.trim())
+    }
+    candidates.push({ pinned: item.isPinned === true, activeAt: item.activeAtMillis ?? 0, refs })
+  }
+  for (const bot of directory.projection?.bots ?? []) {
+    if (hiddenKeys.has(`bot:${bot.botRef}`)) continue
+    const refs = typeof bot.avatarRef === 'string' && bot.avatarRef.trim() !== '' ? [bot.avatarRef.trim()] : []
+    const activeAt = Math.max(
+      bot.createdAtMillis ?? 0,
+      bot.latestMessageAtMillis ?? 0,
+      bot.conversationListActivityAtMillis ?? 0,
+    )
+    const pinned = bot.directoryKey !== undefined && pinnedBotKeys.has(bot.directoryKey)
+    candidates.push({ pinned, activeAt, refs })
+  }
+  candidates.sort((left, right) => {
+    if (left.pinned !== right.pinned) return left.pinned ? -1 : 1
+    return right.activeAt - left.activeAt
+  })
+  const ordered: string[] = []
+  const seen = new Set<string>()
+  for (const candidate of candidates.slice(0, maxRows)) {
+    for (const ref of candidate.refs) {
+      if (seen.has(ref)) continue
+      seen.add(ref)
+      ordered.push(ref)
+      if (ordered.length >= maxRefs) return ordered
+    }
+  }
+  return ordered
 }
 
 interface ArkmeCoreRuntime {
@@ -157,6 +243,7 @@ interface ArkmeCoreRuntime {
   hasLocalLatestMiniAppSession(): boolean
   isChatRealtimeRunning(): boolean
   busyStatus(): StandaloneCoreBusyStatus
+  readDesktopBootstrap?(signal?: AbortSignal): Promise<DesktopStandaloneBootstrapPayload>
   close(cleanupStateDir?: boolean): Promise<void>
 }
 
@@ -488,6 +575,9 @@ function renderStandaloneShellHtml(
     ? `<div id="arkme-standalone-boot-skeleton" data-arkme-boot-skeleton="true" role="status" aria-live="polite"><div class="arkme-preboot-main"><div class="arkme-preboot-dot"></div><div class="arkme-preboot-status">正在打开即我…</div></div></div>`
     : `<div id="arkme-standalone-boot-skeleton" data-arkme-boot-skeleton="true" role="status" aria-live="polite"><div class="arkme-preboot-rail arkme-preboot-chrome"><div class="arkme-preboot-dot"></div><div class="arkme-preboot-dot"></div><div class="arkme-preboot-dot"></div></div><div class="arkme-preboot-list arkme-preboot-chrome"><div class="arkme-preboot-bar" style="width:48%"></div><div class="arkme-preboot-row"><div class="arkme-preboot-avatar"></div><div class="arkme-preboot-lines"><div class="arkme-preboot-bar" style="width:62%"></div><div class="arkme-preboot-bar-soft" style="width:86%"></div></div></div><div class="arkme-preboot-row"><div class="arkme-preboot-avatar"></div><div class="arkme-preboot-lines"><div class="arkme-preboot-bar" style="width:54%"></div><div class="arkme-preboot-bar-soft" style="width:78%"></div></div></div><div class="arkme-preboot-row"><div class="arkme-preboot-avatar"></div><div class="arkme-preboot-lines"><div class="arkme-preboot-bar" style="width:68%"></div><div class="arkme-preboot-bar-soft" style="width:72%"></div></div></div></div><div class="arkme-preboot-main"><div class="arkme-preboot-status">正在打开即我…</div></div></div>`
   const bootWatchdogScript = `<script>(function(){var shown=false;function cleanup(){window.removeEventListener('error',onErr,true);window.removeEventListener('unhandledrejection',onRej);clearTimeout(timer);}function fail(msg){var host=document.getElementById('arkme-standalone-boot-skeleton');if(!host||shown){cleanup();return;}shown=true;cleanup();host.textContent='';var wrap=document.createElement('div');wrap.className='arkme-preboot-main';var card=document.createElement('div');card.className='arkme-preboot-error-card';card.setAttribute('data-arkme-boot-error','true');var h=document.createElement('h2');h.className='arkme-preboot-title';h.textContent='即我界面加载异常';var p=document.createElement('p');p.className='arkme-preboot-detail';p.textContent=String(msg||'界面初始化失败，请点击重新加载。').slice(0,240);var btn=document.createElement('button');btn.type='button';btn.className='arkme-preboot-btn';btn.textContent='重新加载';btn.onclick=function(){window.location.reload();};card.appendChild(h);card.appendChild(p);card.appendChild(btn);wrap.appendChild(card);host.appendChild(wrap);}function onErr(ev){if(!document.getElementById('arkme-standalone-boot-skeleton')){cleanup();return;}var t=ev&&ev.target;if(t&&t.tagName==='SCRIPT'){fail('界面核心脚本加载失败，请点击重新加载。');return;}if(ev&&ev.message){fail(ev.message);}}function onRej(ev){if(!document.getElementById('arkme-standalone-boot-skeleton')){cleanup();return;}var r=ev&&ev.reason;fail((r&&r.message)?r.message:String(r||'界面初始化异常'));}var timer=setTimeout(function(){fail('界面启动超时，请点击重新加载。');},15000);window.__arkmeBootFail=fail;window.__arkmeBootCleanup=cleanup;window.addEventListener('error',onErr,true);window.addEventListener('unhandledrejection',onRej);})();</script>`
+  const bootPrefetchScript = webMode
+    ? ''
+    : `  <script>(function(){try{if(/[?&](arkmeScreenshot|arkmeConversation|arkmeLongArticle|arkmeMiniApp|arkmeQuickArko)=1(?:&|$)/.test(window.location.search))return;window.__ARKME_BOOT_TIMING__={htmlT0:performance.now()};window.__ARKME_STANDALONE_BOOTSTRAP__=fetch('/arkme-standalone/bootstrap',{credentials:'same-origin',cache:'no-store',headers:{'x-arkme-bootstrap':'1'}}).then(function(r){return r.ok?r.json():null;}).catch(function(){return null;});}catch(e){}})();</script>\n`
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -501,7 +591,7 @@ ${preloadLinks}</head>
 <body>
   <div id="arkme-standalone-root">${bootSkeletonHtml}</div>
 ${webModeScript}  ${bootWatchdogScript}
-  <script type="module" src="/arkme-standalone/shell.js"></script>
+${bootPrefetchScript}  <script type="module" src="/arkme-standalone/shell.js"></script>
 </body>
 </html>
 `
@@ -711,6 +801,7 @@ function createArkmeCoreRuntime(params: {
   pendingSessionStore?: ArkmeSessionStore
   openLocalPath?: (path: string, signal: AbortSignal) => Promise<void>
   openExternalUrl?: (url: string) => void | Promise<void>
+  createTimelineCache?: (directory: string) => TimelineCachePort
 }): ArkmeCoreRuntime {
   const {
     environment,
@@ -856,7 +947,19 @@ function createArkmeCoreRuntime(params: {
   }
 
   const config = defaultCoreConfig(environment, stateDirectory, appVersion)
-  const service = new ArkmeService(config, sessionStore, localDatabase, fetchImpl, pendingSessionStore)
+  const service = new ArkmeService(
+    config,
+    sessionStore,
+    localDatabase,
+    fetchImpl,
+    pendingSessionStore,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    params.createTimelineCache,
+  )
   if (!webMode) {
     service.attachLocalFileOpener(params.openLocalPath ?? createStandaloneLocalFileOpener())
   }
@@ -901,8 +1004,159 @@ function createArkmeCoreRuntime(params: {
     )
   const stopRecorderScope = localRecorder ? service.accountScope.subscribe(() => { localRecorder.cancelActive() }) : () => undefined
   const startupAbort = new AbortController()
+  const runtimeStartedAtMillis = Date.now()
+  let bootstrapEpoch = 0
+  let bootstrapPrewarm: {
+    readonly epoch: number
+    readonly createdAtMillis: number
+    readonly promise: Promise<DesktopStandaloneBootstrapPayload>
+    consumed: boolean
+  } | undefined
+  let lastBootstrapScopeKey: string | undefined
+  const currentBootstrapScopeKey = (): string | undefined => {
+    if (!service.accountScope.ready()) return undefined
+    const userId = service.accountScope.readyAccountUserId()
+    return userId === undefined ? 'guest' : `account:${userId}`
+  }
+  const stopBootstrapScope = webMode ? () => undefined : service.accountScope.subscribe(() => {
+    const next = currentBootstrapScopeKey()
+    if (next === undefined) {
+      if (lastBootstrapScopeKey !== undefined) {
+        lastBootstrapScopeKey = '__unready__'
+        bootstrapEpoch += 1
+        bootstrapPrewarm = undefined
+      }
+      return
+    }
+    if (lastBootstrapScopeKey === undefined) {
+      // Initial startup attestation establishes the first account scope; keep boot prewarm alive.
+      lastBootstrapScopeKey = next
+      return
+    }
+    if (lastBootstrapScopeKey !== next) {
+      lastBootstrapScopeKey = next
+      bootstrapEpoch += 1
+      bootstrapPrewarm = undefined
+    }
+  })
+  const buildDesktopBootstrap = async (
+    epochAtStart: number,
+    prewarmed: boolean,
+    signal?: AbortSignal,
+  ): Promise<DesktopStandaloneBootstrapPayload> => {
+    const started = performance.now()
+    signal?.throwIfAborted()
+    const rawAuth = await service.authStatus()
+    signal?.throwIfAborted()
+    const auth: ArkmeAuthSnapshot = { ...rawAuth, providerInstanceId: ARKME_RUNTIME_INSTANCE_ID }
+    const configSnapshot = service.clientConfig()
+    if (auth.status !== 'authenticated' || auth.userId === undefined || epochAtStart !== bootstrapEpoch) {
+      return {
+        schemaVersion: 1,
+        providerInstanceId: ARKME_RUNTIME_INSTANCE_ID,
+        auth,
+        config: configSnapshot,
+        timings: {
+          coreStartedAtMillis: runtimeStartedAtMillis,
+          prewarmed,
+          buildMs: Math.max(0, Math.round(performance.now() - started)),
+        },
+      }
+    }
+    const directory = await service.listSources('root', {
+      limit: 50,
+      localFirst: true,
+      cacheOnly: true,
+      ...(signal ? { signal } : {}),
+    }).catch(() => undefined)
+    signal?.throwIfAborted()
+    const hasDirectory = directory !== undefined && directory.projection !== undefined
+    let avatars: Record<string, ArkmeImagePayload> | undefined
+    if (hasDirectory && epochAtStart === bootstrapEpoch) {
+      const topRefs = collectFirstScreenAvatarRefs(directory)
+      if (topRefs.length > 0) {
+        const batch = await service.readCachedImages(topRefs, {
+          thumbnail: true,
+          maxBytes: DESKTOP_BOOTSTRAP_AVATAR_BUDGET_BYTES,
+          ...(signal ? { signal } : {}),
+        }).catch(() => [])
+        signal?.throwIfAborted()
+        const resolved: Record<string, ArkmeImagePayload> = {}
+        for (let index = 0; index < topRefs.length; index += 1) {
+          const item = batch[index]
+          if (item === undefined || item === null) continue
+          resolved[topRefs[index]!] = {
+            mediaType: item.mediaType,
+            bytes: item.bytes,
+            dataBase64: Buffer.from(item.data).toString('base64'),
+          }
+        }
+        if (Object.keys(resolved).length > 0) avatars = resolved
+      }
+    }
+    // Final session ownership check before returning cached account data.
+    const verified = await service.authStatus().catch(() => undefined)
+    if (verified?.status !== 'authenticated' || verified.userId !== auth.userId || epochAtStart !== bootstrapEpoch) {
+      return {
+        schemaVersion: 1,
+        providerInstanceId: ARKME_RUNTIME_INSTANCE_ID,
+        auth: verified ? { ...verified, providerInstanceId: ARKME_RUNTIME_INSTANCE_ID } : auth,
+        config: configSnapshot,
+        timings: {
+          coreStartedAtMillis: runtimeStartedAtMillis,
+          prewarmed,
+          buildMs: Math.max(0, Math.round(performance.now() - started)),
+        },
+      }
+    }
+    return {
+      schemaVersion: 1,
+      providerInstanceId: ARKME_RUNTIME_INSTANCE_ID,
+      auth,
+      config: configSnapshot,
+      ...(hasDirectory ? { directory: { ...directory, providerInstanceId: ARKME_RUNTIME_INSTANCE_ID } } : {}),
+      ...(avatars === undefined ? {} : { avatars }),
+      timings: {
+        coreStartedAtMillis: runtimeStartedAtMillis,
+        prewarmed,
+        buildMs: Math.max(0, Math.round(performance.now() - started)),
+      },
+    }
+  }
+  const readDesktopBootstrap = async (signal?: AbortSignal): Promise<DesktopStandaloneBootstrapPayload> => {
+    signal?.throwIfAborted()
+    const candidate = bootstrapPrewarm
+    if (candidate !== undefined
+      && !candidate.consumed
+      && candidate.epoch === bootstrapEpoch
+      && Date.now() - candidate.createdAtMillis <= DESKTOP_BOOTSTRAP_PREWARM_TTL_MS) {
+      candidate.consumed = true
+      bootstrapPrewarm = undefined
+      try {
+        const payload = await candidate.promise
+        const currentUserId = service.accountScope.readyAccountUserId()
+        const scopeMatches = payload.auth.status === 'authenticated'
+          ? service.accountScope.ready() && currentUserId === payload.auth.userId
+          : currentUserId === undefined
+        if (candidate.epoch === bootstrapEpoch && scopeMatches) return payload
+      } catch (error) {
+        if (signal?.aborted || startupAbort.signal.aborted) throw error
+      }
+    }
+    return await buildDesktopBootstrap(bootstrapEpoch, false, signal)
+  }
   let startupScavengeTask: Promise<void> | undefined
   if (!webMode) {
+    const initialEpoch = bootstrapEpoch
+    const prewarmPromise = buildDesktopBootstrap(initialEpoch, true, startupAbort.signal)
+    // Prevent unhandled rejection if aborted during early shutdown.
+    void prewarmPromise.catch(() => undefined)
+    bootstrapPrewarm = {
+      epoch: initialEpoch,
+      createdAtMillis: Date.now(),
+      promise: prewarmPromise,
+      consumed: false,
+    }
     stopChatRealtime = service.startChatRealtime()
     void service.resumeRecordingPresence().catch(() => undefined)
     void (async () => {
@@ -1206,6 +1460,7 @@ function createArkmeCoreRuntime(params: {
     activeChatRealtimeUserId = undefined
     webSessionStore?.clearBackgroundSession()
     stopRecorderScope()
+    stopBootstrapScope()
     stopCodexScope()
     stopRemoteAccountScope()
     stopCloudRemoteDisconnect()
@@ -1254,6 +1509,7 @@ function createArkmeCoreRuntime(params: {
     isChatRealtimeRunning() {
       return stopChatRealtime !== undefined
     },
+    ...(webMode ? {} : { readDesktopBootstrap }),
     busyStatus(): StandaloneCoreBusyStatus {
       const reasons: StandaloneCoreBusyReason[] = []
       if (localRecorder?.hasActiveWork()) reasons.push('recording-sync')
@@ -1674,6 +1930,98 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
         return
       }
 
+      if (pathname === '/arkme-standalone/bootstrap') {
+        if (webMode) {
+          res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }).end(JSON.stringify({
+            ok: false,
+            error: { code: 'not-found', message: '请求的接口不存在', retryable: false },
+          }))
+          return
+        }
+        const method = (req.method ?? 'GET').toUpperCase()
+        if (method !== 'GET') {
+          res.writeHead(405, { Allow: 'GET', 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }).end(JSON.stringify({
+            ok: false,
+            error: { code: 'method-not-allowed', message: '只允许 GET 请求', retryable: false },
+          }))
+          return
+        }
+        if (!allowNonLoopback && !isLoopbackAddress(req.socket.remoteAddress)) {
+          res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }).end(JSON.stringify({
+            ok: false,
+            error: { code: 'loopback-required', message: 'Arkme 插件仅允许本机访问', retryable: false },
+          }))
+          return
+        }
+        const secFetchSite = typeof req.headers['sec-fetch-site'] === 'string'
+          ? req.headers['sec-fetch-site'].trim().toLowerCase()
+          : undefined
+        if (secFetchSite !== undefined && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+          res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }).end(JSON.stringify({
+            ok: false,
+            error: { code: 'origin-rejected', message: '请求来源不受信任', retryable: false },
+          }))
+          return
+        }
+        if (req.headers['x-arkme-bootstrap'] !== '1') {
+          res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }).end(JSON.stringify({
+            ok: false,
+            error: { code: 'bootstrap-header-required', message: '缺少启动握手请求头', retryable: false },
+          }))
+          return
+        }
+        if (req.headers.origin !== undefined) {
+          const trust = isOriginTrusted(req.headers.origin, req.headers.host, {
+            expectedPort: boundPort,
+            allowNonLoopback,
+            ...(allowedOrigins ? { allowedOrigins } : {}),
+          })
+          if (trust !== 'ok') {
+            res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }).end(JSON.stringify({
+              ok: false,
+              error: {
+                code: trust === 'invalid' ? 'origin-invalid' : 'origin-rejected',
+                message: trust === 'invalid' ? '请求来源无效' : '请求来源不受信任',
+                retryable: false,
+              },
+            }))
+            return
+          }
+        }
+        if (shuttingDown || desktopRuntime?.readDesktopBootstrap === undefined) {
+          respondShuttingDown(res)
+          return
+        }
+        const requestAbort = new AbortController()
+        res.once('close', () => {
+          if (!res.writableEnded) requestAbort.abort()
+        })
+        let payload: DesktopStandaloneBootstrapPayload
+        try {
+          payload = await desktopRuntime.readDesktopBootstrap(requestAbort.signal)
+        } catch (error) {
+          if (res.writableEnded || res.destroyed || requestAbort.signal.aborted) return
+          res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }).end(JSON.stringify({
+            ok: false,
+            error: {
+              code: 'bootstrap-unavailable',
+              message: error instanceof Error ? error.message : '启动恢复快照暂不可用',
+              retryable: true,
+            },
+          }))
+          return
+        }
+        if (res.writableEnded || res.destroyed) return
+        const encoded = Buffer.from(JSON.stringify({ ok: true, result: payload }), 'utf8')
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': encoded.byteLength,
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        }).end(encoded)
+        return
+      }
+
       if (pathname === '/arkme-standalone/shell.js' && shellJsAsset) {
         const method = (req.method ?? 'GET').toUpperCase()
         if (method !== 'GET' && method !== 'HEAD') {
@@ -2062,6 +2410,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
       ...(options.pendingSessionStore ? { pendingSessionStore: options.pendingSessionStore } : {}),
       ...(options.openLocalPath ? { openLocalPath: options.openLocalPath } : {}),
       ...(options.openExternalUrl ? { openExternalUrl: options.openExternalUrl } : {}),
+      ...(options.createTimelineCache ? { createTimelineCache: options.createTimelineCache } : {}),
       fetchImpl,
     })
   }

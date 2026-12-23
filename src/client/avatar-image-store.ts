@@ -19,6 +19,10 @@ export interface ArkmeAvatarImagePort {
   load(imageRef: string, cacheKey?: string): Promise<string>
   subscribe(imageRef: string, listener: ArkmeAvatarImageListener): () => void
   revalidateActive(imageRefs?: readonly string[]): Promise<void>
+  /** Reload active subscribed refs through local cache probes first without forcing upstream refresh. */
+  syncActiveFromCache?(imageRefs: readonly string[]): Promise<void>
+  /** Synchronously hydrate pre-validated local cache payloads (e.g. startup bootstrap) before first paint. */
+  hydrateFromCache?(scopeKey: string, images: ReadonlyArray<{ imageRef: string; payload: ArkmeAvatarImagePayload }>): number
   snapshot?(scopeKey: string, imageRefs: readonly string[]): ArkmeAvatarImageSnapshot[]
   restore?(scopeKey: string, images: readonly ArkmeAvatarImageSnapshot[]): void
 }
@@ -33,6 +37,7 @@ export function isImmutableAvatarRef(ref: string): boolean {
   return /^team_avatar_asset:\/\/[A-Fa-f0-9]{64}$/.test(ref)
     || /^file_asset:\/\/[A-Za-z0-9_-]{8,128}$/.test(ref)
     || /^arkme-self-role-image-v1\.[A-Za-z0-9_-]+$/.test(ref)
+    || ref.startsWith('arkme-avatar-snapshot-v1.')
 }
 
 interface AvatarImageEntry {
@@ -153,6 +158,35 @@ export class InMemoryArkmeAvatarImageStore implements ArkmeAvatarImagePort {
     this.pruneCache()
   }
 
+  hydrateFromCache(scopeKey: string, images: ReadonlyArray<{ imageRef: string; payload: ArkmeAvatarImagePayload }>): number {
+    if (!scopeKey || scopeKey !== this.scopeKey || !Array.isArray(images)) return 0
+    let hydrated = 0
+    let totalChars = 0
+    for (const item of images.slice(0, MAX_RETAINED_AVATARS)) {
+      if (!item || typeof item.imageRef !== 'string') continue
+      const ref = item.imageRef.trim()
+      const payload = item.payload
+      if (ref === '' || ref.length > 16_384 || !payload
+        || typeof payload.mediaType !== 'string' || !/^image\/(?:png|jpeg|webp|gif|avif)$/.test(payload.mediaType)
+        || typeof payload.dataBase64 !== 'string' || payload.dataBase64.length === 0 || payload.dataBase64.length > 512 * 1024) {
+        continue
+      }
+      totalChars += payload.dataBase64.length
+      if (totalChars > 2 * 1024 * 1024) break
+      const existing = this.entries.get(ref)
+      if (existing?.value !== undefined) continue
+      const value = `data:${payload.mediaType};base64,${payload.dataBase64}`
+      const entry: AvatarImageEntry = existing ?? { reference: ref, pending: undefined, expiresAtMillis: 0 }
+      entry.value = value
+      entry.expiresAtMillis = this.now() + this.ttlMillis + Math.max(0, this.jitterMillis())
+      this.entries.set(ref, entry)
+      this.notify(ref, value)
+      hydrated += 1
+    }
+    this.pruneCache()
+    return hydrated
+  }
+
   load(imageRef: string, cacheKey = imageRef): Promise<string> {
     return this.loadInternal(cacheKey, false, imageRef)
   }
@@ -190,6 +224,15 @@ export class InMemoryArkmeAvatarImageStore implements ArkmeAvatarImagePort {
       .filter(([imageRef, listeners]) => listeners.size > 0 && (imageRefs === undefined || imageRefs.includes(imageRef)))
       .map(([imageRef]) => imageRef)
     await Promise.allSettled(activeRefs.map(async imageRef => await this.loadInternal(imageRef, true, undefined, imageRefs !== undefined)))
+  }
+
+  async syncActiveFromCache(imageRefs: readonly string[]): Promise<void> {
+    if (imageRefs.length === 0) return
+    const targetSet = new Set(imageRefs)
+    const activeRefs = [...this.listeners.entries()]
+      .filter(([imageRef, listeners]) => listeners.size > 0 && targetSet.has(imageRef))
+      .map(([imageRef]) => imageRef)
+    await Promise.allSettled(activeRefs.map(async imageRef => await this.loadInternal(imageRef, true, undefined, false)))
   }
 
   private loadInternal(imageRef: string, force: boolean, reference?: string, refresh = false): Promise<string> {

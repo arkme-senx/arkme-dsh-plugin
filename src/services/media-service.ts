@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/desktop-restart-instant-restore.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { OriginalFileStore, originalFileKey } from './original-file-store.js'
 import { inspectImageBytes, loadOptionalSharp, requestDesktopImageBridge } from './sharp-loader.js'
 import { recordingPlaybackPath, recordingPlaybackRef, recordingPlaybackLocator, sameRecordingPlaybackLocation, type RecordingPlaybackLocator, type RecordingPlaybackRef } from '../recording-playback-ref.js'
@@ -97,7 +98,13 @@ export type ArkmeMediaRefreshContext =
     }
 type VideoVariantTag = 'h264' | 'hevc' | 'poster'
 type MediaRefreshTarget = ArkmeMediaRefreshContext & { fileAssetUid: string; preferPreview: boolean; videoVariant?: VideoVariantTag }
-type MediaSource = { chatRecordingPath: string; remoteUrl?: never; worldSound?: never; recordingClip?: never; chatSource?: never } | { remoteUrl: string; worldSound?: true; recordingClip?: never;chatSource?:never } | { recordingClip: RecordingPlaybackRef; remoteUrl?: never;worldSound?:never;chatSource?:never } | {chatSource:Record<string,unknown>;remoteUrl?:never;worldSound?:never;recordingClip?:never}
+type WechatImportMediaSource = { kind: 'oss'; ossKey: string } | { kind: 'avatar_url'; url: string }
+type MediaSource =
+  | { chatRecordingPath: string; remoteUrl?: never; worldSound?: never; recordingClip?: never; chatSource?: never; wechatImport?: never }
+  | { remoteUrl: string; worldSound?: true; recordingClip?: never; chatSource?: never; wechatImport?: never }
+  | { recordingClip: RecordingPlaybackRef; remoteUrl?: never; worldSound?: never; chatSource?: never; wechatImport?: never }
+  | { chatSource: Record<string, unknown>; remoteUrl?: never; worldSound?: never; recordingClip?: never; wechatImport?: never }
+  | { wechatImport: WechatImportMediaSource; remoteUrl?: never; worldSound?: never; recordingClip?: never; chatSource?: never; chatRecordingPath?: never }
 
 type StoredMediaDescriptor = ArkmeMediaDescriptor & MediaSource & { chatRecordingPath?: string; refreshTarget?: MediaRefreshTarget }
 type IssuableMediaDescriptor = Omit<ArkmeMediaDescriptor, 'viewerUserId' | 'expiresAtMillis' | 'stableKey'> & MediaSource & { refreshTarget?: MediaRefreshTarget }
@@ -151,12 +158,60 @@ interface PendingAvatarAsset {
 }
 
 export const MAX_ARKME_IMAGE_BYTES = 2 * 1024 * 1024
+export const AVATAR_CACHE_BATCH_MAX_REFS = 64
+export const AVATAR_CACHE_BATCH_DEFAULT_BUDGET_BYTES = 2 * 1024 * 1024
 const MAX_ARKME_PROFILE_IMAGE_BYTES = 8 * 1024 * 1024
+const AVATAR_THUMBNAIL_PREFIX = 'thumb128:'
+const AVATAR_THUMBNAIL_MAX_SIDE = 128
+const AVATAR_THUMBNAIL_QUALITY = 80
+const AVATAR_THUMBNAIL_SOURCE_THRESHOLD_BYTES = 24 * 1024
+const AVATAR_THUMBNAIL_MAX_BYTES = 48 * 1024
 const IMAGE_CACHE_TTL_MS = 5 * 60_000
 const IMAGE_CACHE_MAX_BYTES = 32 * 1024 * 1024
 const IMAGE_CACHE_MAX_ENTRIES = 64
 const IMAGE_DOWNLOAD_CONCURRENCY = 4
 const RECORD_CONTENT_FILE_ROLE_BACKGROUND_SOUND = 4
+
+function avatarThumbnailStorageKey(imageRef: string): string {
+  return `${AVATAR_THUMBNAIL_PREFIX}${imageRef}`
+}
+
+async function createAvatarThumbnail(image: ArkmeImageBytes): Promise<ArkmeImageBytes | undefined> {
+  if (image.bytes <= AVATAR_THUMBNAIL_SOURCE_THRESHOLD_BYTES || image.mediaType === 'image/gif') return undefined
+  try {
+    const sharp = await loadOptionalSharp()
+    if (sharp !== undefined) {
+      const output = await sharp(image.data, { limitInputPixels: 40_000_000, animated: false, failOn: 'none' })
+        .rotate()
+        .resize(AVATAR_THUMBNAIL_MAX_SIDE, AVATAR_THUMBNAIL_MAX_SIDE, { fit: 'cover', withoutEnlargement: true })
+        .webp({ quality: AVATAR_THUMBNAIL_QUALITY })
+        .toBuffer()
+      if (output.byteLength > 0 && output.byteLength < image.bytes && output.byteLength <= AVATAR_THUMBNAIL_MAX_BYTES) {
+        return { mediaType: 'image/webp', bytes: output.byteLength, data: Uint8Array.from(output) }
+      }
+      return undefined
+    }
+    if (image.mediaType === 'image/png' || image.mediaType === 'image/jpeg') {
+      const raw = Buffer.isBuffer(image.data)
+        ? image.data
+        : Buffer.from(image.data.buffer, image.data.byteOffset, image.data.byteLength)
+      const bridged = await requestDesktopImageBridge('image.thumbnail', {
+        contentBase64: raw.toString('base64'),
+        maxSide: AVATAR_THUMBNAIL_MAX_SIDE,
+        quality: AVATAR_THUMBNAIL_QUALITY,
+        maxBytes: AVATAR_THUMBNAIL_MAX_BYTES,
+      }, 5_000).catch(() => undefined)
+      if (typeof bridged?.thumbnailBase64 === 'string' && bridged.thumbnailBase64 !== '') {
+        const output = Buffer.from(bridged.thumbnailBase64, 'base64')
+        const mediaType = imageMediaType(output) ?? 'image/jpeg'
+        if (output.byteLength > 0 && output.byteLength < image.bytes && output.byteLength <= AVATAR_THUMBNAIL_MAX_BYTES) {
+          return { mediaType, bytes: output.byteLength, data: Uint8Array.from(output) }
+        }
+      }
+    }
+  } catch { /* Thumbnail generation is purely a local acceleration; callers retain original bytes. */ }
+  return undefined
+}
 
 function numberValue(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : 0
@@ -235,9 +290,79 @@ function stripPrivateMediaDescriptor(descriptor: StoredMediaDescriptor): ArkmeMe
     remoteUrl: _remoteUrl,
     worldSound: _worldSound,
     recordingClip: _recordingClip,
+    wechatImport: _wechatImport,
     ...presentation
   } = descriptor
   return presentation
+}
+
+const WECHAT_AVATAR_CDN_HOSTS: ReadonlySet<string> = new Set([
+  'wx.qlogo.cn',
+  'thirdwx.qlogo.cn',
+  'mmsns.qpic.cn',
+  'mmbiz.qpic.cn',
+])
+
+function wechatImportBucketName(environment: 'test' | 'prod'): string {
+  return environment === 'prod' ? 'jotmo-import' : 'jotmo-import-test'
+}
+
+function allowedWechatImportBucketHost(environment: 'test' | 'prod', hostname: string): boolean {
+  return hostname.toLowerCase() === `${wechatImportBucketName(environment)}.oss-cn-hangzhou.aliyuncs.com`
+}
+
+function allowedWechatAvatarHost(hostname: string): boolean {
+  return WECHAT_AVATAR_CDN_HOSTS.has(hostname.toLowerCase())
+}
+
+export function normalizeWechatAvatarUrl(raw: string): string | undefined {
+  const trimmed = raw.trim()
+  if (trimmed === '' || trimmed.length > 2048 || /[\u0000-\u001f\u007f]/.test(trimmed)) return undefined
+  const candidate = trimmed.startsWith('//') ? `https:${trimmed}` : trimmed
+  let parsed: URL
+  try { parsed = new URL(candidate) } catch { return undefined }
+  if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:')
+    || parsed.username !== '' || parsed.password !== '' || parsed.port !== '' || parsed.hash !== ''
+    || !allowedWechatAvatarHost(parsed.hostname) || parsed.pathname.replace(/^\/+/, '') === '') {
+    return undefined
+  }
+  parsed.protocol = 'https:'
+  return parsed.toString()
+}
+
+export function normalizeWechatImportOssKey(
+  viewerUserId: number,
+  raw: string,
+  environment: 'test' | 'prod',
+): string | undefined {
+  if (!Number.isSafeInteger(viewerUserId) || viewerUserId <= 0) return undefined
+  const trimmed = raw.trim()
+  if (trimmed === '' || trimmed.length > 1024 || /[\u0000-\u001f\u007f\\]/.test(trimmed)) return undefined
+  if (/%(?:2e|2f|5c|00)/i.test(trimmed)) return undefined
+  let objectKey = trimmed
+  if (objectKey.startsWith('//')) objectKey = `https:${objectKey}`
+  if (/^https?:\/\//i.test(objectKey)) {
+    let parsed: URL
+    try { parsed = new URL(objectKey) } catch { return undefined }
+    if (parsed.username !== '' || parsed.password !== '' || parsed.port !== '' || parsed.hash !== ''
+      || !allowedWechatImportBucketHost(environment, parsed.hostname)) {
+      return undefined
+    }
+    try {
+      objectKey = decodeURIComponent(parsed.pathname).replace(/^\/+/, '')
+    } catch {
+      return undefined
+    }
+  } else {
+    if (objectKey.includes('://')) return undefined
+    objectKey = objectKey.replace(/^\/+/, '')
+  }
+  const userPrefix = `${String(viewerUserId)}/`
+  if (!objectKey.startsWith(userPrefix) || objectKey.length <= userPrefix.length) return undefined
+  if (/[\u0000-\u001f\u007f\\]/.test(objectKey)) return undefined
+  const segments = objectKey.split('/')
+  if (segments.some(segment => segment === '' || segment === '.' || segment === '..')) return undefined
+  return objectKey
 }
 
 function md5Text(value: string): string {
@@ -490,7 +615,7 @@ export class MediaService {
   private readonly stableMediaRefs = new Map<string, string>()
   private readonly mediaRefreshInFlight = new Map<string, Promise<Map<string, Record<string, unknown>>>>()
   private readonly cdnRedirectCache = new Map<string, { target: URL; expiresAtMillis: number }>()
-  private readonly ossCredentialCache = new Map<string, { credentials: ArkmeOssCredentials; expiresAtMillis: number; client?: OssDefault }>()
+  private readonly ossCredentialCache = new Map<string, { credentials: ArkmeOssCredentials; expiresAtMillis: number; client?: OssDefault; wechatImportClient?: OssDefault }>()
   private readonly ossCredentialInFlight = new Map<string, Promise<ArkmeOssCredentials>>()
   private readonly imageCache = new Map<string, CacheEntry<ArkmeImageBytes>>()
   private readonly imageInFlight = new Map<string, Promise<ArkmeImageBytes>>()
@@ -522,6 +647,10 @@ export class MediaService {
     this.stableMediaRefs.clear()
     this.mediaRefreshInFlight.clear()
     this.cdnRedirectCache.clear()
+    for (const entry of this.ossCredentialCache.values()) {
+      const agent = (entry.wechatImportClient as unknown as { agent?: { destroy?: () => void } } | undefined)?.agent
+      agent?.destroy?.()
+    }
     this.ossCredentialCache.clear()
     this.ossCredentialInFlight.clear()
     this.imageCache.clear()
@@ -1240,6 +1369,98 @@ export class MediaService {
       })
       return { response, descriptor: stripPrivateMediaDescriptor(descriptor) }
     }
+    if (descriptor.wechatImport !== undefined) {
+      const presentation = stripPrivateMediaDescriptor(descriptor)
+      if (descriptor.wechatImport.kind === 'avatar_url') {
+        const safeAvatarUrl = normalizeWechatAvatarUrl(descriptor.wechatImport.url)
+        if (safeAvatarUrl === undefined) {
+          throw new ArkmePluginError('media-host-rejected', '微信头像来源不受信任', false, 403)
+        }
+        const response = await this.runtime.fetchImpl(new URL(safeAvatarUrl), {
+          ...(method === 'GET' ? {} : { method }),
+          redirect: 'error',
+          ...(signal === undefined ? {} : { signal }),
+        })
+        if (!response.ok) {
+          throw new ArkmePluginError('media-fetch-failed', `微信头像读取失败（${String(response.status)}）`, true, 502)
+        }
+        return { response, descriptor: presentation }
+      }
+      const objectKey = normalizeWechatImportOssKey(session.userId, descriptor.wechatImport.ossKey, this.runtime.config.environment)
+      if (objectKey === undefined) {
+        throw new ArkmePluginError('media-host-rejected', '微信导入媒体路径不受信任', false, 403)
+      }
+      const credentials = await this.ossCredentials(session, signal)
+      const bucket = wechatImportBucketName(this.runtime.config.environment)
+      const credCacheKey = `${String(session.userId)}:${session.refreshToken}`
+      let signedUrlText: string
+      try {
+        const cachedEntry = this.ossCredentialCache.get(credCacheKey)
+        let client = cachedEntry?.wechatImportClient
+        let ephemeralClient = false
+        if (client === undefined) {
+          const OSS = await loadOssConstructor()
+          const latestEntry = this.ossCredentialCache.get(credCacheKey)
+          if (latestEntry?.wechatImportClient !== undefined) {
+            client = latestEntry.wechatImportClient
+          } else {
+            client = new OSS({
+              region: 'oss-cn-hangzhou',
+              bucket,
+              secure: true,
+              accessKeyId: credentials.accessKeyId,
+              accessKeySecret: credentials.accessKeySecret,
+              stsToken: credentials.stsToken,
+            })
+            if (latestEntry !== undefined && latestEntry.wechatImportClient === undefined) {
+              latestEntry.wechatImportClient = client
+            } else {
+              ephemeralClient = true
+            }
+          }
+        }
+        try {
+          // @types/ali-oss narrows HTTPMethods without 'HEAD', though ali-oss runtime signs any HTTP verb.
+          signedUrlText = client.signatureUrl(objectKey, { method: method as unknown as 'GET', expires: 120 })
+        } finally {
+          if (ephemeralClient) {
+            const agent = (client as unknown as { agent?: { destroy?: () => void } }).agent
+            agent?.destroy?.()
+          }
+        }
+      } catch (error) {
+        throw new ArkmePluginError('wechat-media-sign-failed', '微信导入媒体授权失败', true, 502, { cause: error })
+      }
+      let signedUrl: URL
+      try {
+        signedUrl = new URL(signedUrlText)
+      } catch (error) {
+        throw new ArkmePluginError('wechat-media-sign-invalid', '微信导入媒体授权响应无效', true, 502, { cause: error })
+      }
+      let signedPath: string
+      try {
+        signedPath = decodeURIComponent(signedUrl.pathname).replace(/^\/+/, '')
+      } catch (error) {
+        throw new ArkmePluginError('wechat-media-sign-invalid', '微信导入媒体授权路径无效', true, 502, { cause: error })
+      }
+      const hasSignature = (signedUrl.searchParams.get('Signature') ?? signedUrl.searchParams.get('x-oss-signature') ?? '').trim() !== ''
+      if (signedUrl.protocol !== 'https:' || signedUrl.username !== '' || signedUrl.password !== ''
+        || signedUrl.port !== '' || signedUrl.hash !== '' || !hasSignature
+        || !allowedWechatImportBucketHost(this.runtime.config.environment, signedUrl.hostname)
+        || signedPath !== objectKey) {
+        throw new ArkmePluginError('wechat-media-sign-rejected', '微信导入媒体授权目标不受信任', false, 502)
+      }
+      const response = await this.runtime.fetchImpl(signedUrl, {
+        ...(method === 'GET' ? {} : { method }),
+        headers: range === undefined ? {} : { Range: range },
+        redirect: 'error',
+        ...(signal === undefined ? {} : { signal }),
+      })
+      if (!response.ok && response.status !== 206) {
+        throw new ArkmePluginError('media-fetch-failed', `微信导入媒体读取失败（${String(response.status)}）`, true, 502)
+      }
+      return { response, descriptor: presentation }
+    }
     if (!descriptor.remoteUrl) throw new ArkmePluginError('media-host-rejected', '媒体来源不受信任', false, 403)
     const presentation = stripPrivateMediaDescriptor(descriptor)
     let activeRemoteUrl = descriptor.remoteUrl
@@ -1306,6 +1527,44 @@ export class MediaService {
     const safe = safeHttpsUrl(raw)
     if (!safe || !allowedSignedImageHost(this.runtime.config.environment, new URL(safe).hostname)) return undefined
     return this.issueImageMediaRef(viewerUserId, { remoteUrl: safe, mimeType: 'image/jpeg', fileName: '头像', size: 0 }, `public-avatar:${safe}`)
+  }
+
+  issueWechatImportAvatarRef(viewerUserId: number, raw: string): string | undefined {
+    const trimmed = raw.trim()
+    if (trimmed === '') return undefined
+    const safeUrl = normalizeWechatAvatarUrl(trimmed)
+    if (safeUrl !== undefined) {
+      return this.issueImageMediaRef(
+        viewerUserId,
+        { wechatImport: { kind: 'avatar_url', url: safeUrl }, mimeType: 'image/jpeg', fileName: '微信头像', size: 0 },
+        `wechat-avatar-url:${safeUrl}`,
+      )
+    }
+    const ossKey = normalizeWechatImportOssKey(viewerUserId, trimmed, this.runtime.config.environment)
+    if (ossKey !== undefined) {
+      return this.issueImageMediaRef(
+        viewerUserId,
+        { wechatImport: { kind: 'oss', ossKey }, mimeType: 'image/jpeg', fileName: '微信头像', size: 0 },
+        `wechat-avatar-oss:${ossKey}`,
+      )
+    }
+    return undefined
+  }
+
+  issueWechatImportMediaRef(
+    viewerUserId: number,
+    input: { ossKey: string; mimeType?: string; fileName?: string; size?: number },
+  ): string | undefined {
+    const ossKey = normalizeWechatImportOssKey(viewerUserId, input.ossKey, this.runtime.config.environment)
+    if (ossKey === undefined) return undefined
+    const mimeType = input.mimeType?.trim() || 'application/octet-stream'
+    const fileName = input.fileName?.trim() || '微信导入媒体'
+    const size = typeof input.size === 'number' && Number.isFinite(input.size) && input.size > 0 ? Math.trunc(input.size) : 0
+    return this.issueMediaRef(
+      viewerUserId,
+      { wechatImport: { kind: 'oss', ossKey }, mimeType, fileName, size },
+      `wechat-media-oss:${ossKey}`,
+    )
   }
 
   issueWorldVoiceprintMediaRef(viewerUserId: number, input: { remoteUrl: string; mimeType: string }): string {
@@ -1504,34 +1763,65 @@ export class MediaService {
 
   async readImage(
     imageRef: string,
-    options: { maxBytes?: number; signal?: AbortSignal; refresh?: boolean; cacheOnly?: boolean } = {},
+    options: { maxBytes?: number; signal?: AbortSignal; refresh?: boolean; cacheOnly?: boolean; thumbnail?: boolean } = {},
   ): Promise<ArkmeImageBytes> {
     options.signal?.throwIfAborted()
     const generation = this.imageGeneration
     const session = await this.runtime.requireSession()
-    const assetMatch = /^file_asset:\/\/([A-Za-z0-9_-]{8,128})$/.exec(imageRef.trim())
+    const trimmedRef = imageRef.trim()
+    const assetMatch = /^file_asset:\/\/([A-Za-z0-9_-]{8,128})$/.exec(trimmedRef)
     if (assetMatch !== null) return await this.readFileAssetImage(session, assetMatch[1]!, options, generation)
-    const isProfileImage = imageRef.trim().startsWith('arkme-profile-image-v1.')
-    if (options.cacheOnly && !isProfileImage) throw new ArkmePluginError('image-cache-miss', '本地没有可用的头像', false, 404)
-    const isBotImage = imageRef.trim().startsWith('arkme-bot-image-v1.')
-    const isSelfRoleImage = imageRef.trim().startsWith('arkme-self-role-image-v1.')
-    const isAvatar = isProfileImage || isBotImage
-    const maximumBytes = isProfileImage ? MAX_ARKME_PROFILE_IMAGE_BYTES
+    const isProfileImage = trimmedRef.startsWith('arkme-profile-image-v1.')
+    const isBotImage = trimmedRef.startsWith('arkme-bot-image-v1.')
+    const isHistoricalAvatar = trimmedRef.startsWith('arkme-avatar-snapshot-v1.')
+    const isSelfRoleImage = trimmedRef.startsWith('arkme-self-role-image-v1.')
+    const isAvatar = isProfileImage || isBotImage || isHistoricalAvatar
+    if (options.cacheOnly && !isAvatar) throw new ArkmePluginError('image-cache-miss', '本地没有可用的头像', false, 404)
+    const maximumBytes = (isProfileImage || isHistoricalAvatar) ? MAX_ARKME_PROFILE_IMAGE_BYTES
       : isSelfRoleImage ? MAX_SELF_ROLE_AVATAR_BYTES : MAX_ARKME_IMAGE_BYTES
     const byteLimit = Math.min(maximumBytes, Math.max(1, Math.trunc(options.maxBytes ?? maximumBytes)))
-    const cacheKey = `${String(session.userId)}:${String(byteLimit)}:${imageRef.trim()}`
-    if (isProfileImage) await this.profile.openProfileImageRef(imageRef, session.userId)
-    const persisted = isAvatar ? await this.runtime.stateStore.readAvatarCache?.(session.userId, imageRef, isProfileImage ? 24 * 60 * 60_000 : undefined).catch(() => undefined) : undefined
-    if (persisted !== undefined && options.refresh !== true && persisted.bytes <= byteLimit) {
-      if (isProfileImage) await this.assertImageAccount(session, generation)
-      if (!options.cacheOnly) this.cacheImage(cacheKey, persisted)
-      return cloneImageBytes(persisted)
+    const wantThumbnail = options.thumbnail === true && isAvatar
+    const cacheKey = `${String(session.userId)}:${String(byteLimit)}:${trimmedRef}`
+    const thumbCacheKey = wantThumbnail ? `${String(session.userId)}:thumb128:${String(byteLimit)}:${trimmedRef}` : undefined
+    const profileRef = isProfileImage ? await this.profile.openProfileImageRef(trimmedRef, session.userId) : undefined
+    // Versioned profile refs embed an HMAC of the presentation URL identity, so bytes stay valid until the version changes.
+    // Legacy versionless profile refs keep the 24h TTL to bound staleness.
+    const avatarMaxAgeMillis = isProfileImage && profileRef?.imageVersion === undefined ? 24 * 60 * 60_000 : undefined
+    if (wantThumbnail && options.refresh !== true) {
+      const memThumb = this.cachedImage(thumbCacheKey!)
+      if (memThumb !== undefined) return memThumb
+      const diskThumbKey = avatarThumbnailStorageKey(trimmedRef)
+      const persistedThumb = await this.runtime.stateStore.readAvatarCache?.(session.userId, diskThumbKey, avatarMaxAgeMillis).catch(() => undefined)
+      if (persistedThumb !== undefined && persistedThumb.bytes <= byteLimit) {
+        await this.assertImageAccount(session, generation)
+        this.cacheImage(thumbCacheKey!, persistedThumb)
+        return cloneImageBytes(persistedThumb)
+      }
+    }
+    const persisted = isAvatar ? await this.runtime.stateStore.readAvatarCache?.(session.userId, trimmedRef, avatarMaxAgeMillis).catch(() => undefined) : undefined
+    if (persisted !== undefined && options.refresh !== true) {
+      if (wantThumbnail && persisted.bytes <= maximumBytes && persisted.bytes > AVATAR_THUMBNAIL_SOURCE_THRESHOLD_BYTES) {
+        await this.assertImageAccount(session, generation)
+        const thumb = await createAvatarThumbnail(persisted)
+        options.signal?.throwIfAborted()
+        await this.assertImageAccount(session, generation)
+        if (thumb !== undefined && thumb.bytes <= byteLimit) {
+          this.cacheImage(thumbCacheKey!, thumb)
+          void this.runtime.stateStore.writeAvatarCache?.(session.userId, avatarThumbnailStorageKey(trimmedRef), thumb).catch(() => undefined)
+          return cloneImageBytes(thumb)
+        }
+      }
+      if (persisted.bytes <= byteLimit) {
+        await this.assertImageAccount(session, generation)
+        if (!options.cacheOnly) this.cacheImage(cacheKey, persisted)
+        return cloneImageBytes(persisted)
+      }
     }
     if (options.cacheOnly) throw new ArkmePluginError('image-cache-miss', '本地没有可用的头像', false, 404)
     if (isBotImage) {
       try {
         if (this.botImages === undefined) throw new ArkmePluginError('bot-image-ref-invalid', 'Bot 头像引用不可用', false, 403)
-        await this.botImages.openBotImageRef(imageRef, session.userId)
+        await this.botImages.openBotImageRef(trimmedRef, session.userId)
       } catch (error) {
         // The account-scoped DB row authorizes historical local bytes, never an expired upstream URL.
         if (persisted !== undefined && persisted.bytes <= byteLimit) return cloneImageBytes(persisted)
@@ -1542,29 +1832,57 @@ export class MediaService {
     if (cached !== undefined) return cached
     const existing = this.imageInFlight.get(cacheKey)
     if (existing !== undefined) return cloneImageBytes(await existing)
-    const expiredProfile = isProfileImage && persisted === undefined
-      ? await this.runtime.stateStore.readAvatarCache?.(session.userId, imageRef, Infinity).catch(() => undefined)
+    const expiredProfile = isProfileImage && persisted === undefined && avatarMaxAgeMillis !== undefined
+      ? await this.runtime.stateStore.readAvatarCache?.(session.userId, trimmedRef, Infinity).catch(() => undefined)
       : undefined
     const inFlight = this.imageInFlight.get(cacheKey)
     if (inFlight !== undefined) return cloneImageBytes(await inFlight)
     const startedAtMillis = Date.now()
     const pending = this.withImageDownloadPermit(
-      async () => await this.readImageUncached(session, imageRef, byteLimit, options.signal, isProfileImage && (options.refresh === true || expiredProfile !== undefined)),
+      async () => await this.readImageUncached(session, trimmedRef, byteLimit, options.signal, isProfileImage && (options.refresh === true || expiredProfile !== undefined)),
       options.signal,
     )
     this.imageInFlight.set(cacheKey, pending)
     try {
       const value = await pending
-      if (isProfileImage) await this.assertImageAccount(session, generation)
+      if (isAvatar) await this.assertImageAccount(session, generation)
       this.cacheImage(cacheKey, value)
-      if (isAvatar) await this.runtime.stateStore.writeAvatarCache?.(session.userId, imageRef, value).catch(() => { console.warn('dsh-arkme: avatar_cache_write_failed') })
+      if (isAvatar) {
+        await this.runtime.stateStore.writeAvatarCache?.(session.userId, trimmedRef, value).catch(() => { console.warn('dsh-arkme: avatar_cache_write_failed') })
+        const diskThumbKey = avatarThumbnailStorageKey(trimmedRef)
+        const memThumbSuffix = `:${trimmedRef}`
+        const memThumbPrefix = `${String(session.userId)}:thumb128:`
+        for (const [existingKey, existingEntry] of this.imageCache) {
+          if (existingKey.startsWith(memThumbPrefix) && existingKey.endsWith(memThumbSuffix)) {
+            this.imageCache.delete(existingKey)
+            this.imageCacheBytes -= existingEntry.value.bytes
+          }
+        }
+        if (value.bytes > AVATAR_THUMBNAIL_SOURCE_THRESHOLD_BYTES) {
+          const thumb = await createAvatarThumbnail(value)
+          await this.assertImageAccount(session, generation)
+          if (thumb !== undefined) {
+            if (thumbCacheKey !== undefined) this.cacheImage(thumbCacheKey, thumb)
+            void this.runtime.stateStore.writeAvatarCache?.(session.userId, diskThumbKey, thumb).catch(() => undefined)
+            if (wantThumbnail && thumb.bytes <= byteLimit) return cloneImageBytes(thumb)
+          } else {
+            void this.runtime.stateStore.deleteAvatarCache?.(session.userId, diskThumbKey).catch(() => undefined)
+          }
+        } else {
+          void this.runtime.stateStore.deleteAvatarCache?.(session.userId, diskThumbKey).catch(() => undefined)
+        }
+      }
       return cloneImageBytes(value)
     } catch (error) {
       options.signal?.throwIfAborted()
       if (isProfileImage && error instanceof ArkmePluginError && ['image-ref-unavailable', 'image-ref-invalid'].includes(error.code)) {
         const previous = this.imageCache.get(cacheKey)
         if (previous && this.imageCache.delete(cacheKey)) this.imageCacheBytes -= previous.value.bytes
-        await this.runtime.stateStore.deleteAvatarCache?.(session.userId, imageRef).catch(() => undefined)
+        if (thumbCacheKey !== undefined) {
+          const prevThumb = this.imageCache.get(thumbCacheKey)
+          if (prevThumb && this.imageCache.delete(thumbCacheKey)) this.imageCacheBytes -= prevThumb.value.bytes
+        }
+        await this.runtime.stateStore.deleteAvatarCache?.(session.userId, trimmedRef).catch(() => undefined)
         throw error
       }
       if (isProfileImage) await this.assertImageAccount(session, generation)
@@ -1573,12 +1891,94 @@ export class MediaService {
       if (fallback !== undefined && fallback.bytes <= byteLimit && (!isProfileImage || transient)) return cloneImageBytes(fallback)
       if (isProfileImage) logArkmeAvatarDiagnostic('image_read_failed', {
         environment: this.runtime.config.environment, viewerUserId: session.userId,
-        ...avatarReferenceDiagnostic(imageRef), durationMillis: Math.max(0, Date.now() - startedAtMillis),
+        ...avatarReferenceDiagnostic(trimmedRef), durationMillis: Math.max(0, Date.now() - startedAtMillis),
       }, error)
       throw error
     } finally {
       if (this.imageInFlight.get(cacheKey) === pending) this.imageInFlight.delete(cacheKey)
     }
+  }
+
+  /**
+   * Cache-first background avatar warming for directory scans.
+   * Never forces an upstream re-download when valid bytes are already persisted locally;
+   * ensures a compact 128px thumbnail exists on disk for fast subsequent restarts.
+   */
+  async warmAvatarImage(imageRef: string, signal?: AbortSignal): Promise<'cached' | 'updated'> {
+    signal?.throwIfAborted()
+    const trimmedRef = imageRef.trim()
+    if (trimmedRef === '') return 'cached'
+    try {
+      await this.readImage(trimmedRef, { cacheOnly: true, thumbnail: true, ...(signal ? { signal } : {}) })
+      return 'cached'
+    } catch (error) {
+      if (signal?.aborted) throw error
+      if (!(error instanceof ArkmePluginError) || error.code !== 'image-cache-miss') throw error
+    }
+    await this.readImage(trimmedRef, { ...(signal ? { signal } : {}) })
+    return 'updated'
+  }
+
+  /** Bounded, account-scoped batch probe of locally cached avatars (0 upstream network calls). */
+  async readCachedImagesBatch(
+    imageRefs: readonly string[],
+    options: { thumbnail?: boolean; maxBytes?: number; signal?: AbortSignal } = {},
+  ): Promise<Array<ArkmeImageBytes | null>> {
+    options.signal?.throwIfAborted()
+    if (!Array.isArray(imageRefs) || imageRefs.length > AVATAR_CACHE_BATCH_MAX_REFS) {
+      throw new ArkmePluginError('image-batch-invalid', '批量读取本地头像数量超出限制', false, 400)
+    }
+    if (imageRefs.length === 0) return []
+    const generation = this.imageGeneration
+    const session = await this.runtime.requireSession()
+    let remainingBudget = Math.min(
+      AVATAR_CACHE_BATCH_DEFAULT_BUDGET_BYTES,
+      Math.max(1, Math.trunc(options.maxBytes ?? AVATAR_CACHE_BATCH_DEFAULT_BUDGET_BYTES)),
+    )
+    const thumbnail = options.thumbnail === true
+    const resolvedByRef = new Map<string, ArkmeImageBytes | null>()
+    const results: Array<ArkmeImageBytes | null> = []
+    for (const rawRef of imageRefs) {
+      options.signal?.throwIfAborted()
+      const ref = typeof rawRef === 'string' ? rawRef.trim() : ''
+      if (ref === '' || ref.length > 16_384) {
+        results.push(null)
+        continue
+      }
+      if (resolvedByRef.has(ref)) {
+        const reused = resolvedByRef.get(ref) ?? null
+        results.push(reused === null ? null : cloneImageBytes(reused))
+        continue
+      }
+      if (remainingBudget <= 0) {
+        results.push(null)
+        continue
+      }
+      let hit: ArkmeImageBytes | null = null
+      try {
+        const candidate = await this.readImage(ref, {
+          cacheOnly: true,
+          thumbnail,
+          maxBytes: Math.min(MAX_ARKME_PROFILE_IMAGE_BYTES, remainingBudget),
+          ...(options.signal ? { signal: options.signal } : {}),
+        })
+        if (candidate.bytes <= remainingBudget) {
+          hit = candidate
+          remainingBudget -= candidate.bytes
+        }
+      } catch (error) {
+        if (options.signal?.aborted) throw error
+        if (error instanceof ArkmePluginError && ['auth-required', 'image-account-changed'].includes(error.code)) {
+          throw error
+        }
+        hit = null
+      }
+      resolvedByRef.set(ref, hit)
+      results.push(hit === null ? null : cloneImageBytes(hit))
+    }
+    options.signal?.throwIfAborted()
+    await this.assertImageAccount(session, generation)
+    return results
   }
 
   /** Immutable asset bytes survive URL expiry and Host restarts in the existing avatar store. */
@@ -1839,6 +2239,48 @@ export class MediaService {
         throw new ArkmePluginError('image-type-unsupported', '该媒体引用不是图片', false, 415)
       }
       return await this.imageBytesFromResponse(response, byteLimit)
+    }
+    if (imageRef.trim().startsWith('arkme-avatar-snapshot-v1.')) {
+      const reference = await this.profile.openHistoricalAvatarRef(imageRef, session.userId)
+      const signedUrl = await this.profile.resolveHistoricalAvatarUrl(
+        reference.ownerUserId,
+        reference.avatarRef,
+        session,
+        signal,
+        refreshProfile,
+      )
+      if (signedUrl === undefined || signedUrl === '') {
+        throw new ArkmePluginError('image-ref-unavailable', '历史头像快照当前不可用', false, 404)
+      }
+      try {
+        return await this.downloadSignedImage(
+          trustedSignedImageUrl(this.runtime.config.environment, signedUrl),
+          byteLimit,
+          signal,
+          this.runtime.requestScope(session.userId),
+        )
+      } catch (error) {
+        signal?.throwIfAborted()
+        if (refreshProfile || !(error instanceof ArkmePluginError) || !['image-download-failed', 'image-download-timeout'].includes(error.code)) {
+          throw error
+        }
+        const refreshedUrl = await this.profile.resolveHistoricalAvatarUrl(
+          reference.ownerUserId,
+          reference.avatarRef,
+          session,
+          signal,
+          true,
+        )
+        if (refreshedUrl === undefined || refreshedUrl === '') {
+          throw new ArkmePluginError('image-ref-unavailable', '历史头像快照当前不可用', false, 404)
+        }
+        return await this.downloadSignedImage(
+          trustedSignedImageUrl(this.runtime.config.environment, refreshedUrl),
+          byteLimit,
+          signal,
+          this.runtime.requestScope(session.userId),
+        )
+      }
     }
     if (imageRef.trim().startsWith('arkme-profile-image-v1.')) {
       const reference = await this.profile.openProfileImageRef(imageRef, session.userId)

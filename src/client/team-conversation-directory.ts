@@ -4,11 +4,13 @@ import {teamChangeAffectsConversationPreview} from './team-source-read.js'
 import { mergeTeamNotificationPolicy } from '../team-notification-contract.js'
 import { callArkme } from './api.js'
 import { subscribeTeamMessageChanges,subscribeTeamWorkspaceChanges } from './team-messaging-events.js'
-import type { TeamChannel, TeamConversation, TeamPage, TeamSide, TeamConversationReadState } from '../team-app-contract.js'
+import { hasTeamDirectEntry, type TeamChannel, type TeamConversation, type TeamPage, type TeamSide, type TeamConversationReadState } from '../team-app-contract.js'
 import { teamDirectoryPreferences, teamEntryHidden, teamEntryPinned, type TeamDirectoryPreferences } from './team-directory-preferences.js'
 import { openedTeamConversations, mergeOpenedTeamConversation } from './team-opened-conversations.js'
 import { TeamPreviewRetryScheduler } from './team-preview-retry.js'
-import { clearTeamWorkspaceCache, markTeamWorkspaceCacheDirty, prewarmTeamWorkspacePages } from './team-workspace-cache.js'
+import { clearTeamWorkspaceCache, markTeamWorkspaceCacheDirty, prewarmTeamWorkspacePages, readCachedTeamWorkspaceFolders, writeCachedTeamWorkspaceFolders } from './team-workspace-cache.js'
+import { arkmeSourceIdentityKey } from './source-identity.js'
+import type { ArkmeSourceItem } from '../types.js'
 
 type Snapshot = { workspaceSupported?:boolean; workspaceFolders:TeamWorkspaceFolder[]; foldersError?:string; items: TeamConversation[]; hasMore: boolean; loading: boolean; hasLoaded: boolean; error?: string }
 const empty: Snapshot = Object.freeze({ workspaceFolders:[], items: [], hasMore: false, loading: false, hasLoaded: false })
@@ -97,7 +99,8 @@ export function startTeamDirectory(key: string): () => void {
   }
   const previewRetry = new TeamPreviewRetryScheduler()
   pendingReads.clear(); readStateFrontiers.clear()
-  account = key; openedTeamConversations.activate(key); snapshot = { ...empty, items: itemsNow() }; emit()
+  const cachedFolders = readCachedTeamWorkspaceFolders(key) ?? []
+  account = key; openedTeamConversations.activate(key); snapshot = { ...empty, workspaceFolders: cachedFolders, items: itemsNow() }; emit()
   const stopOpened = openedTeamConversations.subscribe(changed => {
     if (changed !== key || controller.signal.aborted || account !== key) return
     ++revision
@@ -128,12 +131,13 @@ export function startTeamDirectory(key: string): () => void {
       try {
         const value=await callArkme<TeamWorkspaceFolder[]>('team.app.workspace.request',{expectedAccountKey:key,...priority,request:{operation:'folders'}},folders.signal,transport)
         if(!Array.isArray(value))throw new Error('团队群文件夹暂时无法刷新')
-        if(!folders.signal.aborted&&account===key&&token===revision){const {foldersError:_,...current}=snapshot;snapshot={...current,workspaceSupported:true,workspaceFolders:value};teamDirectoryPreferences.setWorkspaceAvailable(key,true);scheduleWorkspacePrewarm(value)}
+        if(!folders.signal.aborted&&account===key&&token===revision){const {foldersError:_,...current}=snapshot;snapshot={...current,workspaceSupported:true,workspaceFolders:value};writeCachedTeamWorkspaceFolders(key,value);teamDirectoryPreferences.setWorkspaceAvailable(key,true);scheduleWorkspacePrewarm(value)}
       } catch(e) {
         if(!folders.signal.aborted&&account===key&&token===revision) {
           if ((e as {body?:{code?:string}})?.body?.code === 'team-workspace-unsupported') {
             const {foldersError:_,...current}=snapshot
             snapshot={...current,workspaceSupported:false,workspaceFolders:[]}
+            writeCachedTeamWorkspaceFolders(key,[])
             teamDirectoryPreferences.setWorkspaceAvailable(key,false)
           } else snapshot={...snapshot,workspaceFolders:[],foldersError:e instanceof Error?e.message:'团队群文件夹暂时无法刷新'}
         }
@@ -243,7 +247,7 @@ export function startTeamDirectory(key: string): () => void {
           }))
           // A pin does not activate a preview. Only publication or a validated
           // member-initiated contact can appear outside the ordinary page.
-          extra.push(...batch.flat().filter(c => c.lastSeq > 0 || c.side === 'team' && c.memberInitiated === true))
+          extra.push(...batch.flat().filter(hasTeamDirectEntry))
         }
         if (!preferencesCurrent()) return
         for (const c of extra) if (!pins.has(c.key) && allowed(c)) pins.set(c.key, c)
@@ -305,7 +309,7 @@ export function startTeamDirectory(key: string): () => void {
 export interface TeamConversationGroup {
   key: string; channel: TeamChannel; conversations: TeamConversation[]; latest?: TeamConversation
   activeAt:number; preview?:string; hasPublished:boolean; groupCount:number
-  unread: number; attentionUnread: number; unreadExact: boolean
+  unread: number; attentionUnread: number; hasMutedUnread?: boolean; unreadExact: boolean
 }
 export function groupTeamConversations(conversations: readonly TeamConversation[], complete = true, workspaceFolders:readonly TeamWorkspaceFolder[] = []): TeamConversationGroup[] {
   const groups = new Map<string, Map<string, TeamConversation>>()
@@ -316,25 +320,89 @@ export function groupTeamConversations(conversations: readonly TeamConversation[
   }
   const result:TeamConversationGroup[] = [...groups].map(([key, group]) => {
     const rows = [...group.values()].sort((a,b)=>b.updatedAt-a.updatedAt || a.key.localeCompare(b.key)), latest = rows[0]!
-    return {key,channel:latest.channel,conversations:rows,latest,activeAt:latest.updatedAt,hasPublished:rows.some(c=>c.lastSeq>0),groupCount:0,unread:rows.reduce((count,c)=>count+Math.max(0,c.unread),0),attentionUnread:rows.reduce((count,c)=>count+(c.notificationPolicy?.muted?0:Math.max(0,c.unread)),0),unreadExact:complete}
+    const unread = rows.reduce((count,c)=>count+Math.max(0,c.unread),0)
+    const attentionUnread = rows.reduce((count,c)=>count+(c.notificationPolicy?.muted?0:Math.max(0,c.unread)),0)
+    return {key,channel:latest.channel,conversations:rows,latest,activeAt:latest.updatedAt,hasPublished:rows.some(hasTeamDirectEntry),groupCount:0,unread,attentionUnread,hasMutedUnread:rows.some(c=>c.notificationPolicy?.muted===true&&c.unread>0),unreadExact:complete}
   })
   for(const folder of workspaceFolders) {
+    const folderAttention = folder.effectiveUnread !== undefined ? Math.min(folder.unread, Math.max(0, folder.effectiveUnread)) : folder.unread
+    const folderHasMuted = folder.hasMutedUnread === true || folder.unread > folderAttention
     const current=result.find(group=>group.key===folder.channel.jotmoId)
     if(current) {
-      current.unread+=folder.unread;current.attentionUnread+=folder.unread;current.groupCount=folder.groupCount;current.hasPublished||=folder.hasPublished
-      if(folder.activityAt>=current.activeAt){current.activeAt=folder.activityAt;current.preview=folder.preview}
-    } else result.push({key:folder.channel.jotmoId,channel:folder.channel,conversations:[],activeAt:folder.activityAt,preview:folder.preview,hasPublished:folder.hasPublished,groupCount:folder.groupCount,unread:folder.unread,attentionUnread:folder.unread,unreadExact:complete})
+      current.unread+=folder.unread;current.attentionUnread+=folderAttention;current.hasMutedUnread=current.hasMutedUnread===true||folderHasMuted;current.groupCount=folder.groupCount;current.hasPublished||=folder.hasPublished
+      if(folder.activityAt>=current.activeAt){current.activeAt=folder.activityAt;if(folder.preview!==undefined)current.preview=folder.preview}
+    } else result.push({key:folder.channel.jotmoId,channel:folder.channel,conversations:[],activeAt:folder.activityAt,...(folder.preview!==undefined?{preview:folder.preview}:{}),hasPublished:folder.hasPublished,groupCount:folder.groupCount,unread:folder.unread,attentionUnread:folderAttention,hasMutedUnread:folderHasMuted,unreadExact:complete})
   }
   return result.sort((a,b)=>b.activeAt-a.activeAt||a.key.localeCompare(b.key))
 }
 
+/** Canonical source keys for groups owned by any team the current viewer can access. */
+export function collectOwnedTeamGroupSourceKeys(workspaceFolders: readonly TeamWorkspaceFolder[]): Set<string> {
+  const keys = new Set<string>()
+  for (const folder of workspaceFolders) {
+    for (const group of folder.groups) {
+      if (group.isOwnerTeam === true && group.sourceKey) {
+        keys.add(group.sourceKey)
+      }
+    }
+  }
+  return keys
+}
+
+/**
+ * Pure-team unread badge supplement (deduplicated across teams by canonical sourceKey).
+ * Excludes groups with active personal membership (or already present in personal directory)
+ * so global Dock / Conversations badges neither miss pure-team groups nor double-count dual members.
+ */
+export function computeDelegatedTeamGroupBadgeCount(
+  workspaceFolders: readonly TeamWorkspaceFolder[],
+  knownPersonalSourceKeys: ReadonlySet<string>,
+): number {
+  const byGroupKey = new Map<string, number>()
+  for (const folder of workspaceFolders) {
+    for (const group of folder.groups) {
+      // Skip groups when backend has not reported hasPersonalMembership (undefined) or when active personal
+      // membership is confirmed (true), avoiding double-counting with the personal conversation directory.
+      if (group.hasPersonalMembership !== false) continue
+      if (!group.sourceKey || knownPersonalSourceKeys.has(group.sourceKey)) continue
+      if (group.privacyLocked === true || group.muted === true) continue
+      const unread = Math.max(0, group.effectiveUnread ?? group.unread)
+      if (unread <= 0) continue
+      const prev = byGroupKey.get(group.sourceKey) ?? 0
+      if (unread > prev) byGroupKey.set(group.sourceKey, unread)
+    }
+  }
+  let total = 0
+  for (const count of byGroupKey.values()) total += count
+  return total
+}
+
+function ordinaryGroupSourceKey(item: unknown): string | undefined {
+  if (!item || typeof item !== 'object') return undefined
+  const candidate = item as { kind?: unknown; source?: ArkmeSourceItem }
+  if (candidate.kind !== 'source' || candidate.source?.kind !== 'group_chat') return undefined
+  return arkmeSourceIdentityKey(candidate.source)
+}
+
 type TeamDirectoryRow = { kind:'team'; conversation:TeamConversation; activeAtMillis:number; pinned:boolean }
   | { kind:'team-folder'; group:TeamConversationGroup; activeAtMillis:number; pinned:boolean }
-/** Internal visitors share one team entry; external-facing conversations retain their direct entry. */
+/** Internal visitors share one team entry; external-facing conversations retain their direct entry.
+ *  Groups owned by an accessible team fold out of the ordinary external list into that team's folder. */
 export function mergeTeamDirectoryRows<T extends { activeAtMillis: number; pinned: boolean }>(ordinary: readonly T[], teams: TeamConversation[], complete = true, preferences: TeamDirectoryPreferences = {}, workspaceFolders:readonly TeamWorkspaceFolder[] = []): (T | TeamDirectoryRow)[] {
-  const result: (T | TeamDirectoryRow)[] = [...ordinary]
+  const visibleFolderGroups = groupTeamConversations(teams, complete, workspaceFolders)
+    .filter(group => !teamEntryHidden(preferences, { kind: 'folder', group }))
+  const visibleFolderKeys = new Set(visibleFolderGroups.map(group => group.key))
+  const ownedTeamGroupKeys = collectOwnedTeamGroupSourceKeys(
+    workspaceFolders.filter(folder => visibleFolderKeys.has(folder.channel.jotmoId)),
+  )
+  const result: (T | TeamDirectoryRow)[] = ownedTeamGroupKeys.size === 0
+    ? [...ordinary]
+    : ordinary.filter(item => {
+      const key = ordinaryGroupSourceKey(item)
+      return key === undefined || !ownedTeamGroupKeys.has(key)
+    })
   const teamRows: TeamDirectoryRow[] = [
-    ...groupTeamConversations(teams,complete,workspaceFolders).filter(group=>!teamEntryHidden(preferences,{kind:'folder',group})).map(group=>({kind:'team-folder' as const,group,activeAtMillis:group.activeAt,pinned:teamEntryPinned(preferences,{kind:'folder',group})})),
+    ...visibleFolderGroups.map(group=>({kind:'team-folder' as const,group,activeAtMillis:group.activeAt,pinned:teamEntryPinned(preferences,{kind:'folder',group})})),
     ...teams.filter(c=>c.side==='external' && !teamEntryHidden(preferences,{kind:'conversation',conversation:c})).map(conversation=>({kind:'team' as const,conversation,activeAtMillis:conversation.updatedAt,pinned:teamEntryPinned(preferences,{kind:'conversation',conversation})})),
   ]
   for (const row of teamRows.sort((a,b)=>b.activeAtMillis-a.activeAtMillis)) {

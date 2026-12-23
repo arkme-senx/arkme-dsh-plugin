@@ -70,7 +70,7 @@ export class ComposerArticleStore {
       relationUid: article.kind === 'new' ? article.draft.relationUid : crypto.randomUUID(), sendAtMillis: Date.now(), sending: false, error: '' })
   }
   remove(key: string): void { if (!this.get(key)?.sending) this.write(key, undefined) }
-  async send(key: string, sourceRef: string, expectedUserId: number, expectedEnvironment: string, consumed?: () => Promise<void>, representation?:TeamRepresentationSelection): Promise<ArkmeSourceSendResult | undefined> {
+  async send(key: string, sourceRef: string, expectedUserId: number, expectedEnvironment: string, consumed?: () => Promise<void>, representation?:TeamRepresentationSelection, speakAsPersonal = false): Promise<ArkmeSourceSendResult | undefined> {
     const state = this.get(key)
     const sameAccount = () => { const auth = arkmeAuthStore.getSnapshot().auth; return auth?.status === 'authenticated' && auth.userId === expectedUserId && auth.environment === expectedEnvironment }
     if (!state || state.sending || !sameAccount()) return undefined
@@ -81,12 +81,12 @@ export class ComposerArticleStore {
       const article = state.article
       const result = article.kind === 'existing'
         ? await callArkme<ArkmeSourceSendResult>('source.forward-messages', {
-          ...(representation?{representation}:{}),
+          ...(representation?{representation}:{}), ...(speakAsPersonal && !representation ? { speakAsPersonal: true } : {}),
           sourceRef: article.detail.sourceRef, actionRefs: [article.messageActionRef], targetSourceRef: sourceRef,
           expectedUserId, recordUid: state.recordUid, relationUid: state.relationUid, sendAtMillis: state.sendAtMillis,
         })
         : await callArkme<ArkmeSourceSendResult>('source.long-article.publish', {
-          sourceRef, expectedUserId, recordUid: state.recordUid, relationUid: state.relationUid, sendAtMillis:state.sendAtMillis,...(representation?{representation}:{}),
+          sourceRef, expectedUserId, recordUid: state.recordUid, relationUid: state.relationUid, sendAtMillis:state.sendAtMillis,...(representation?{representation}:{}), ...(speakAsPersonal && !representation ? { speakAsPersonal: true } : {}),
           title: article.draft.title, textContent: article.draft.textContent, textFormat: article.draft.textFormat,
           images: article.draft.images, recordDurationMillis: article.draft.durationMillis,
         })

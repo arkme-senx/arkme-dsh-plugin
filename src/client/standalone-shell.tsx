@@ -21,6 +21,7 @@ import {
 } from './app-update-store.js'
 import { checkAnyPendingLocalMicrophoneRecordings } from './recordings/direct-recording-journal.js'
 import { arkmeAuthStore, startArkmeAuthRevalidation } from './auth-store.js'
+import { claimDesktopStandaloneBootstrapPromise } from './standalone-bootstrap.js'
 import { isArkmeWebRuntimeMode } from './desktop-engine-store.js'
 import { DesktopHarnessReadinessCommit } from './desktop-harness-readiness.js'
 import { connectArkmeLocale, useArkmeLocale } from './locale.js'
@@ -598,12 +599,32 @@ function mountStandaloneShell(): void {
     directRecordingBusy: false,
     pendingLocalRecordings: false,
   })
-  root.render(
-    <StandaloneChunkErrorBoundary locale={initialLocale}>
-      <StandaloneApp preferences={preferences} localePort={localePort} />
-    </StandaloneChunkErrorBoundary>,
-  )
-  bootCleanup?.()
+  const renderApp = () => {
+    root.render(
+      <StandaloneChunkErrorBoundary locale={initialLocale}>
+        <StandaloneApp preferences={preferences} localePort={localePort} />
+      </StandaloneChunkErrorBoundary>,
+    )
+    bootCleanup?.()
+  }
+  const bootstrapPending = isArkmeWebRuntimeMode() ? undefined : claimDesktopStandaloneBootstrapPromise()
+  if (bootstrapPending === undefined) {
+    renderApp()
+    return
+  }
+  // Warm the authenticated workspace chunk in parallel with bootstrap hydration so Frame 1 skips Suspense fallback too.
+  void loadAuthenticatedWorkspace().catch(() => undefined)
+  // If the HTML early-prefetch already settled (or settles within 120ms), render directly with hydrated
+  // auth + conversation list + top avatars on Frame 1; otherwise mount immediately and hydrate reactively.
+  let rendered = false
+  const renderOnce = () => {
+    if (rendered) return
+    rendered = true
+    window.clearTimeout(fallbackTimer)
+    renderApp()
+  }
+  const fallbackTimer = window.setTimeout(renderOnce, 120)
+  void bootstrapPending.finally(renderOnce)
 }
 
 if (typeof document !== 'undefined' && !(globalThis as { __ARKME_SKIP_STANDALONE_AUTO_MOUNT__?: boolean }).__ARKME_SKIP_STANDALONE_AUTO_MOUNT__) {

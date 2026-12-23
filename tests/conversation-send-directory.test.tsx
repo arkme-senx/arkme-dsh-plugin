@@ -844,7 +844,7 @@ describe('conversation send directory projection', () => {
     }, { timeout: 2500 }) })
   })
 
-  it.each(['send_to_self', 'default_category', 'topic'] as const)('uses current account avatars in %s when this device has no role binding', async kind => {
+  it.each(['send_to_self', 'default_category', 'topic'] as const)('preserves historical avatars in %s and falls back only when snapshot is missing or local-role-only', async kind => {
     const selected = { ...sendToSelf, kind }
     activeSource = selected
     arkmeUi.selectSource(selected)
@@ -867,10 +867,15 @@ describe('conversation send directory projection', () => {
       userId: 42, displayName: '狗才', nickname: '狗才', avatarRef: 'current-account-avatar', arkmeId: 'doge', accountType: 1,
       createdAt: 1, bindings: { apple: false, wechat: true, google: false }, contact: {},
     }, revision: 1, cachedAtMillis: 48 }))
+    const expectedAvatarByUid: Record<string, string> = {
+      'self-with-old-avatar': 'unavailable-old-avatar',
+      'other-device-role': 'current-account-avatar',
+      'self-without-snapshot': 'current-account-avatar',
+      'local-role': 'local-role-avatar',
+    }
     for (const item of timeline) {
       const row = renderer!.root.findByProps({ 'data-arkme-message-item-uid': item.itemUid })
-      expect(row.findByType(MessageAvatar).props.avatarRef)
-        .toBe(item.selfRole === undefined ? 'current-account-avatar' : 'local-role-avatar')
+      expect(row.findByType(MessageAvatar).props.avatarRef).toBe(expectedAvatarByUid[item.itemUid])
     }
     // Rendering does not rewrite the record snapshots needed by future role migration.
     expect(timeline[0]?.avatarRef).toBe('unavailable-old-avatar')

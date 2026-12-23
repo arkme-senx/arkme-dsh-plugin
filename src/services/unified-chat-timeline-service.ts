@@ -59,6 +59,7 @@ export function parseUnifiedTimelineResponse(raw: unknown, sessionUid: string, p
 /** One remote structure read shared by UI, SDK and Tools. Content adapters never query structure. */
 export class UnifiedChatTimelineService {
   onTimelineAccess?: (userId: number, sourceKey: string, access: 'restricted' | 'accessible', restored?: true) => void | Promise<void>
+  onGroupAccessDenied?: (userId: number, groupSessionUid: string) => void
   private cache: TimelineCachePort | undefined
   private epoch = 0
   private disposed = false
@@ -647,7 +648,10 @@ export class UnifiedChatTimelineService {
                 state.deniedAt = active.deniedAt = order
                 const notify = !provisional
                 provisional = pending === true
-                if (notify) return this.onTimelineAccess?.(session.userId, sourceKey, 'restricted')
+                if (notify) {
+                  if (source.kind === 'group_chat') this.onGroupAccessDenied?.(session.userId, source.ownerRef)
+                  return this.onTimelineAccess?.(session.userId, sourceKey, 'restricted')
+                }
               } else if (provisional) {
                 state.deniedAt = active.deniedAt = 0
                 return this.onTimelineAccess?.(session.userId, sourceKey, 'accessible')

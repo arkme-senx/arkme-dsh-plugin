@@ -1,8 +1,9 @@
 // PARITY_SPEC: docs/feature-parity/desktop-proxy-im-latency.md (跨端对齐必读：高延迟/全局代理下的传输连接复用、SSE续传与未读即时消除约定)
+// PARITY_SPEC: docs/feature-parity/desktop-directory-sync-resilience.md (跨端对齐必读：桌面端目录同步恢复与负面反馈剥离边界)
 import { setTimeout as delay } from 'node:timers/promises'
 import { retainNewerArkmeChatActivity, stripUnverifiedClearedChatPreview } from '../chat-activity-preview.js'
 import { projectArkmeConversationAttention } from '../conversation-attention.js'
-import type { ArkmeBotSummary, ArkmeChatClientEvent, ArkmeConversationDirectoryVisibilityItem, ArkmeSourceItem, ArkmeSourceList, ArkmeSourceReadResult, ArkmeTimelinePage } from '../types.js'
+import type { ArkmeBotSummary, ArkmeChatClientEvent, ArkmeConversationDirectoryVisibilityItem, ArkmeDirectoryDegradedStage, ArkmeDirectorySyncFailureScope, ArkmeSourceItem, ArkmeSourceList, ArkmeSourceReadResult, ArkmeTimelinePage } from '../types.js'
 import { projectArkmeChatAttentionFromMuted } from '../chat-attention.js'
 import { retainNewerArkmeChatPolicy, stripPrivacyLockedChatPreview } from '../chat-policy-projection.js'
 import { ARKME_PROTECTED_MESSAGE_PREVIEW, resolveChatBundlePrivacyLocked } from '../message-preview.js'
@@ -21,6 +22,9 @@ const MAX_PENDING_CHANGES = 1_000
 const CHANGE_BATCH_SIZE = 50
 const ABSENT_DETAIL_CONCURRENCY = 4
 const MAX_REFRESH_RETRIES = 5
+const LOW_FREQ_PROBE_BASE_DELAY_MS = 300_000
+const LOW_FREQ_PROBE_MAX_DELAY_MS = 900_000
+const VISIBILITY_BATCH_SIZE = 200
 const MAX_PAGE_RATE_LIMIT_RETRIES = 2
 const MAX_PAGE_RATE_LIMIT_DELAY_MS = 30_000
 const PAGE_SIZE = 50
@@ -488,9 +492,15 @@ export class ConversationDirectoryService {
   private avatars = new Map<string, ArkmeSourceItem>()
   private avatarWork: Promise<void> | undefined
   private readonly pendingChanges = new Map<string, PendingDirectoryChange>()
+  private readonly pendingVisibilitySourceRefs = new Set<string>()
+  private pendingBotVisibility = false
+  private readonly degradedStages = new Set<ArkmeDirectoryDegradedStage>()
+  private coreFailure = false
+  private lastCoreSyncAtMillis = 0
   private changeWork: Promise<void> | undefined
   private recoveryScan = false
   private pageRateLimitExhausted = false
+  private lastRefreshErrorRetryable = false
   private syncedUnreadFlight: Promise<unknown> | undefined
   private refreshTimer: ReturnType<typeof setTimeout> | undefined
   private refreshRetries = 0
@@ -514,6 +524,8 @@ export class ConversationDirectoryService {
   reset(): void {
     if (this.refreshTimer !== undefined) clearTimeout(this.refreshTimer)
     this.refreshTimer = undefined; this.changeWork = undefined; this.pendingChanges.clear()
+    this.pendingVisibilitySourceRefs.clear(); this.pendingBotVisibility = false; this.degradedStages.clear()
+    this.coreFailure = false; this.lastCoreSyncAtMillis = 0; this.lastRefreshErrorRetryable = false
     this.recoveryScan = false; this.pageRateLimitExhausted = false; this.refreshRetries = 0; this.refreshError = undefined
     this.controller.abort()
     this.controller = new AbortController()
@@ -633,6 +645,22 @@ export class ConversationDirectoryService {
     })
   }
 
+  /** Pure local SQLite restore (with access verification) without starting an upstream scan. */
+  async readCachedOnly(signal?: AbortSignal): Promise<ArkmeSourceList | undefined> {
+    signal?.throwIfAborted()
+    const pending = (async () => {
+      await this.activate()
+      const hasCache = this.cachedDirectoryRestored || this.sourceRemovals.size > 0 || this.sources.size > 0 || this.bots.length > 0
+      return hasCache ? structuredClone(this.snapshot()) : undefined
+    })()
+    if (signal === undefined) return await pending
+    return await new Promise<ArkmeSourceList | undefined>((resolve, reject) => {
+      const abort = () => { reject(signal.reason) }
+      signal.addEventListener('abort', abort, { once: true })
+      void pending.then(resolve, reject).finally(() => { signal.removeEventListener('abort', abort) })
+    })
+  }
+
   private async recoverLocalPreviews(items: ArkmeSourceItem[], signal: AbortSignal): Promise<ArkmeSourceItem[]> {
     const read = this.readLocalTimeline
     if (!read) return items
@@ -669,8 +697,12 @@ export class ConversationDirectoryService {
     const generation = this.generation
     const hasCache = this.cachedDirectoryRestored || this.sourceRemovals.size > 0 || this.sources.size > 0 || this.bots.length > 0
     const canRecover = this.phase === 'failed' && !this.pageRateLimitExhausted
-      && this.refreshTimer === undefined && this.refreshRetries < MAX_REFRESH_RETRIES
-    if (this.scan === undefined && (force || this.phase === 'cached' || canRecover)) this.startScan()
+      && this.refreshTimer === undefined && this.changeWork === undefined
+      && this.refreshRetries < MAX_REFRESH_RETRIES
+    const hasOnlyTargetedRecovery = !this.coreFailure && !this.recoveryScan
+      && (this.pendingVisibilitySourceRefs.size > 0 || this.pendingBotVisibility || this.pendingChanges.size > 0)
+    if (this.scan === undefined && (force || this.phase === 'cached' || (canRecover && !hasOnlyTargetedRecovery))) this.startScan()
+    else if (canRecover && hasOnlyTargetedRecovery) this.scheduleChanges(0)
     if (force) this.resumeChanges()
     if (hasCache) return structuredClone(this.snapshot())
     await this.firstPage
@@ -703,7 +735,7 @@ export class ConversationDirectoryService {
     const rows = [...visible.sources, ...visible.bots]
     const version = this.revision + 1
     return {
-      ...(this.phase !== 'complete' || this.refreshError !== undefined || this.recoveryScan || this.pendingChanges.size > 0 ? { stale: true } : {}),
+      ...(this.phase !== 'complete' || this.refreshError !== undefined || this.hasPendingRecoveryWork() ? { stale: true } : {}),
       badgeCount: visible.badgeCount,
       mutedUnreadCount: rows.reduce((sum, row) => sum + (row.isMuted ? Math.max(0, row.unreadCount ?? 0) : 0), 0),
       sessionCountWithUnread: rows.filter(row => (row.unreadCount ?? 0) > 0).length,
@@ -732,6 +764,63 @@ export class ConversationDirectoryService {
     }
   }
 
+  private hasPendingRecoveryWork(): boolean {
+    return this.recoveryScan
+      || this.pendingChanges.size > 0
+      || this.pendingVisibilitySourceRefs.size > 0
+      || this.pendingBotVisibility
+  }
+
+  private isFatalVisibilityError(error: unknown, signal: AbortSignal): boolean {
+    return signal.aborted
+      || (error instanceof ArkmePluginError && !error.retryable && [401, 403, 409].includes(error.httpStatus))
+  }
+
+  private enqueuePendingVisibilityRefs(refs: readonly string[]): void {
+    for (const ref of refs) {
+      if (ref === '') continue
+      if (this.pendingVisibilitySourceRefs.has(ref)) continue
+      if (this.pendingVisibilitySourceRefs.size >= MAX_ROWS) {
+        this.recoveryScan = true
+        return
+      }
+      this.pendingVisibilitySourceRefs.add(ref)
+    }
+  }
+
+  private takeLivePendingVisibilityBatch(): string[] {
+    const liveRefs = new Set<string>()
+    for (const source of this.sources.values()) liveRefs.add(source.sourceRef)
+    const batch: string[] = []
+    for (const ref of [...this.pendingVisibilitySourceRefs]) {
+      if (!liveRefs.has(ref)) {
+        this.pendingVisibilitySourceRefs.delete(ref)
+        continue
+      }
+      batch.push(ref)
+      if (batch.length >= VISIBILITY_BATCH_SIZE) break
+    }
+    return batch
+  }
+
+  private currentFailureScope(): ArkmeDirectorySyncFailureScope | undefined {
+    const failed = this.refreshError !== undefined || this.phase === 'failed'
+    if (!failed) return undefined
+    if (this.coreFailure) return 'core'
+    const hasCoreData = this.lastCoreSyncAtMillis > 0
+      || this.rawBaselineComplete
+      || this.cachedDirectoryRestored
+      || this.sources.size > 0
+      || this.bots.length > 0
+    if (this.degradedStages.size > 0
+      || this.pendingVisibilitySourceRefs.size > 0
+      || this.pendingBotVisibility
+      || (this.pendingChanges.size > 0 && hasCoreData)) {
+      return 'secondary'
+    }
+    return 'core'
+  }
+
   private startScan(): void {
     const generation = this.generation
     const userId = this.userId!
@@ -739,6 +828,10 @@ export class ConversationDirectoryService {
     this.phase = 'loading'; this.error = undefined; this.rawBaselineComplete = false; this.rawBaselineSettled = false
     this.recoveryScan = false
     this.pageRateLimitExhausted = false
+    this.coreFailure = false
+    this.pendingVisibilitySourceRefs.clear()
+    this.pendingBotVisibility = false
+    this.degradedStages.clear()
     let ready!: () => void
     let failed!: (error: unknown) => void
     this.firstPage = new Promise<void>((resolve, reject) => { ready = resolve; failed = reject })
@@ -754,8 +847,87 @@ export class ConversationDirectoryService {
       const visited = new Set<string>()
       let first = true
       let visibilityFailed = false
+      let visibilityRetryable = false
       let absentVerificationFailed = false
       let eagerAvatarsQueued = 0
+
+      type BufferedScanPage = {
+        pageItems: ArkmeSourceItem[]
+        atRevision: number
+        itemRevisions: Map<string, number> | undefined
+      }
+      type VisibilityBatchResult = {
+        pages: BufferedScanPage[]
+        visibility: ArkmeConversationDirectoryVisibilityItem[]
+      }
+
+      const querySourceVisibilityBatch = async (
+        pages: BufferedScanPage[],
+        candidates: ArkmeSourceItem[],
+      ): Promise<VisibilityBatchResult> => {
+        const uniqueRefs = [...new Set(candidates.map(item => item.sourceRef))]
+        if (uniqueRefs.length === 0) return { pages, visibility: [] }
+        const visibility = await this.preferences.query(uniqueRefs, [], signal).catch(error => {
+          if (this.isFatalVisibilityError(error, signal)) throw error
+          if (!visibilityFailed) console.warn('dsh-arkme: directory_scan_degraded', { stage: 'source-visibility', ...directoryFailureDetails(error) })
+          visibilityFailed = true
+          if (error instanceof ArkmePluginError && error.retryable) visibilityRetryable = true
+          this.degradedStages.add('source-visibility')
+          this.enqueuePendingVisibilityRefs(uniqueRefs)
+          this.refreshError = '会话列表状态同步失败，等待重试'
+          return {
+            items: uniqueRefs.map(entryRef => ({
+              entryKind: 'source' as const,
+              entryRef,
+              hidden: this.visibility.get(`source:${entryRef}`)?.hidden ?? false,
+            })),
+          }
+        })
+        return { pages, visibility: visibility.items }
+      }
+
+      const applyVisibilityBatch = (result: VisibilityBatchResult, onApplied?: () => void): void => {
+        signal.throwIfAborted()
+        if (generation !== this.generation) return
+        this.phase = 'syncing'
+        const allItems: ArkmeSourceItem[] = []
+        let mergedRevisions: Map<string, number> | undefined
+        let earliestAtRevision = result.pages[0]?.atRevision ?? this.revision
+        for (const buffered of result.pages) {
+          if (buffered.atRevision < earliestAtRevision) earliestAtRevision = buffered.atRevision
+          if (buffered.itemRevisions !== undefined || result.pages.length > 1) {
+            mergedRevisions ??= new Map<string, number>()
+            for (const item of buffered.pageItems) {
+              const key = keyOf(item)
+              mergedRevisions.set(key, buffered.itemRevisions?.get(key) ?? buffered.atRevision)
+            }
+          }
+          allItems.push(...buffered.pageItems)
+        }
+        this.apply(allItems, result.visibility, earliestAtRevision, false, mergedRevisions)
+        onApplied?.()
+        for (const item of allItems) {
+          if (eagerAvatarsQueued >= EAGER_AVATAR_HYDRATION_LIMIT) break
+          if (this.sources.has(keyOf(item))) {
+            this.avatars.set(keyOf(item), item)
+            eagerAvatarsQueued += 1
+          }
+        }
+        this.startAvatars(generation)
+      }
+
+      let bufferedPages: BufferedScanPage[] = []
+      let bufferedCandidates: ArkmeSourceItem[] = []
+      let inFlightVisibility: Promise<VisibilityBatchResult> | undefined
+
+      const flushInFlightVisibility = async (): Promise<void> => {
+        if (inFlightVisibility === undefined) return
+        const currentFlight = inFlightVisibility
+        inFlightVisibility = undefined
+        const settled = await currentFlight
+        applyVisibilityBatch(settled)
+      }
+
       do {
         stage = 'source-page'
         signal.throwIfAborted()
@@ -776,6 +948,7 @@ export class ConversationDirectoryService {
           if (generation !== this.generation) return
           if (verified.failed) {
             absentVerificationFailed = true
+            this.degradedStages.add('absent-verification')
             this.refreshError = '会话目录状态校验失败，等待重试'
           }
           if (verified.cleared.length > 0) {
@@ -813,46 +986,70 @@ export class ConversationDirectoryService {
           const effectiveRevision = itemRevisions?.get(key) ?? atRevision
           return mergeDirectorySource(this.sources.get(key), item, (this.mutations.get(key) ?? 0) > effectiveRevision)
         })
-        stage = 'source-visibility'
-        const visibility = await this.preferences.query(visibleCandidates.map(item => item.sourceRef), [], signal).catch(error => {
-          if (signal.aborted || (error instanceof ArkmePluginError && !error.retryable && [401, 403, 409].includes(error.httpStatus))) throw error
-          if (!visibilityFailed) console.warn('dsh-arkme: directory_scan_degraded', { stage, ...directoryFailureDetails(error) })
-          visibilityFailed = true
-          this.refreshError = '会话列表状态同步失败，等待重试'
-          return { items: visibleCandidates.map(item => ({ entryKind: 'source' as const, entryRef: item.sourceRef, hidden: this.visibility.get(`source:${item.sourceRef}`)?.hidden ?? false })) }
-        })
-        signal.throwIfAborted()
-        if (generation !== this.generation) return
-        this.phase = 'syncing'
-        this.apply(pageItems, visibility.items, atRevision, false, itemRevisions)
-        if (first) { first = false; ready() }
-        for (const item of pageItems) {
-          if (eagerAvatarsQueued >= EAGER_AVATAR_HYDRATION_LIMIT) break
-          if (this.sources.has(keyOf(item))) {
-            this.avatars.set(keyOf(item), item)
-            eagerAvatarsQueued += 1
+        if (first) {
+          // Keep page 1 immediate so first paint never flashes dismissed conversations.
+          stage = 'source-visibility'
+          const batchResult = await querySourceVisibilityBatch(
+            [{ pageItems, atRevision, itemRevisions }],
+            visibleCandidates,
+          )
+          applyVisibilityBatch(batchResult, () => {
+            first = false
+            ready()
+          })
+          if (generation !== this.generation) return
+        } else {
+          bufferedPages.push({ pageItems, atRevision, itemRevisions })
+          bufferedCandidates.push(...visibleCandidates)
+          if (bufferedCandidates.length >= VISIBILITY_BATCH_SIZE || !page.hasMore) {
+            stage = 'source-visibility'
+            await flushInFlightVisibility()
+            if (generation !== this.generation) return
+            const pagesToFlush = bufferedPages
+            const candidatesToFlush = bufferedCandidates
+            bufferedPages = []
+            bufferedCandidates = []
+            if (pagesToFlush.length > 0) {
+              const flight = querySourceVisibilityBatch(pagesToFlush, candidatesToFlush)
+              void flight.catch(() => undefined)
+              inFlightVisibility = flight
+            }
+            if (!page.hasMore) {
+              await flushInFlightVisibility()
+              if (generation !== this.generation) return
+            }
           }
         }
-        this.startAvatars(generation)
         if (!page.hasMore) break
         cursor = page.nextCursor!; visited.add(cursor)
         // Yield between pages so first-paint delivery and interactive requests can run.
         await new Promise<void>(resolve => { setTimeout(resolve, 0) })
       } while (true)
+      stage = 'source-visibility'
+      await flushInFlightVisibility()
+      if (generation !== this.generation) return
       // Bot discovery is independent of the ordinary first page.
       stage = 'bot-directory'
       const bots = await this.readBots(signal)
       if (generation !== this.generation) return
       stage = 'bot-visibility'
-      await this.rememberBots(bots.items, userId)
+      const botVisibility = await this.rememberBotsForScan(bots.items, userId, generation, signal)
       if (generation !== this.generation) return
-      const degraded = visibilityFailed || absentVerificationFailed
+      this.lastCoreSyncAtMillis = Date.now()
+      this.coreFailure = false
+      const degraded = visibilityFailed || botVisibility.failed || absentVerificationFailed || this.pendingVisibilitySourceRefs.size > 0 || this.pendingBotVisibility
       this.phase = degraded ? 'failed' : 'complete'
-      if (degraded) this.recoveryScan = true
-      else this.source.invalidateSourceListCache?.(userId, 'root', { preservePrivacyEpoch: true })
-      if (!this.recoveryScan && this.pendingChanges.size === 0) {
+      if (absentVerificationFailed) this.recoveryScan = true
+      if (degraded) {
+        this.lastRefreshErrorRetryable = visibilityRetryable || botVisibility.retryable || absentVerificationFailed
+      } else {
+        this.degradedStages.clear()
+        this.source.invalidateSourceListCache?.(userId, 'root', { preservePrivacyEpoch: true })
+      }
+      if (!this.hasPendingRecoveryWork()) {
         this.refreshError = undefined
         this.refreshRetries = 0
+        this.lastRefreshErrorRetryable = false
       }
       this.apply([])
       // Image bytes share the decoration lifecycle, never the notification baseline wait.
@@ -872,8 +1069,11 @@ export class ConversationDirectoryService {
         if (!signal.aborted) console.warn('dsh-arkme: directory_scan_failed', { stage, ...directoryFailureDetails(error) })
         // Replaying the entire directory after a sustained rate limit would
         // multiply the traffic that just hit the quota.
+        this.coreFailure = true
         this.pageRateLimitExhausted = stage === 'source-page' && isDirectoryRateLimit(error)
-        if (!this.pageRateLimitExhausted) this.recoveryScan = true
+        const nonRetryableClientError = error instanceof ArkmePluginError && !error.retryable && [400, 401, 403, 409].includes(error.httpStatus)
+        this.lastRefreshErrorRetryable = error instanceof ArkmePluginError && error.retryable
+        if (!this.pageRateLimitExhausted && !nonRetryableClientError) this.recoveryScan = true
         this.phase = 'failed'; this.error = error instanceof Error ? error.message : '目录同步失败'
         this.refreshError = this.error
         this.publish([])
@@ -884,7 +1084,7 @@ export class ConversationDirectoryService {
       if (this.scan !== pending) return
       this.scan = undefined
       if (this.rescanRequested) { this.rescanRequested = false; this.startScan() }
-      else if (this.recoveryScan && this.changeWork === undefined) this.scheduleChanges(1_000)
+      else if (this.hasPendingRecoveryWork() && this.changeWork === undefined) this.scheduleChanges(1_000)
     })
     this.scan = pending
     void pending.catch(() => undefined)
@@ -946,7 +1146,7 @@ export class ConversationDirectoryService {
       this.visibility.set(key, entry); this.visibilityMutations.set(key, this.revision + 1)
     }
     this.publish(changed, acceptedVisibility)
-    if (this.recoveryScan) this.scheduleChanges(1_000)
+    if (this.hasPendingRecoveryWork() && this.scan === undefined && this.changeWork === undefined) this.scheduleChanges(1_000)
   }
 
   interactionSourceKeys(userId: number, peerUserIds: readonly number[]): string[] | undefined {
@@ -958,18 +1158,65 @@ export class ConversationDirectoryService {
       if (!this.visibility.get(`source:${source.sourceRef}`)?.hidden) keys.push(key)
       if (remaining.size === 0) break
     }
-    return remaining.size === 0 || this.phase === 'complete' && !this.recoveryScan ? keys : undefined
+    return remaining.size === 0 || this.phase === 'complete' && !this.hasPendingRecoveryWork() ? keys : undefined
+  }
+
+  async privatePeerUserId(userId: number, chatSessionUid: string): Promise<number | undefined> {
+    if (this.userId !== userId || !chatSessionUid) return undefined
+    const key = await this.source.chatDirectorySourceKey(userId, chatSessionUid)
+    if (this.userId !== userId) return undefined
+    const item = this.sources.get(key)
+    if (item?.kind !== 'private_chat' || item.peerUserId === undefined || item.peerUserId <= 0 || item.peerUserId === userId) return undefined
+    return item.peerUserId
+  }
+
+  async groupAvatars(userId: number, chatSessionUids: readonly string[]): Promise<ReadonlyMap<string, NonNullable<ArkmeSourceItem['groupAvatar']>>> {
+    const avatars = new Map<string, NonNullable<ArkmeSourceItem['groupAvatar']>>()
+    if (this.userId !== userId || chatSessionUids.length === 0) return avatars
+    const keys = await Promise.all(chatSessionUids.map(async uid => [uid, await this.source.chatDirectorySourceKey(userId, uid)] as const))
+    if (this.userId !== userId) return avatars
+    for (const [uid, key] of keys) {
+      const item = this.sources.get(key)
+      if (item?.kind === 'group_chat' && item.groupAvatar !== undefined) avatars.set(uid, item.groupAvatar)
+    }
+    return avatars
   }
 
   private snapshot(items = [...this.sources.values()], visibility = [...this.visibility.values()]): ArkmeSourceList {
+    const failureScope = this.currentFailureScope()
+    const degradedStages = this.degradedStages.size > 0 ? [...this.degradedStages] : undefined
     return { directory: 'root', items, hasMore: this.phase !== 'complete', projection: {
-      ...this.special, removedSourceKeys: [...this.sourceRemovals.keys()], removedBotRefs: [...this.deletedBotRefs], botPinnedKeys: [...this.botPinnedKeys], revision: this.revision, phase: this.refreshError !== undefined ? 'failed' : this.recoveryScan || this.pendingChanges.size > 0 ? 'syncing' : this.phase, cachedAtMillis: this.cachedAtMillis, visibility, bots: this.bots,
+      ...this.special,
+      removedSourceKeys: [...this.sourceRemovals.keys()],
+      removedBotRefs: [...this.deletedBotRefs],
+      botPinnedKeys: [...this.botPinnedKeys],
+      revision: this.revision,
+      phase: this.refreshError !== undefined ? 'failed' : this.hasPendingRecoveryWork() ? 'syncing' : this.phase,
+      cachedAtMillis: this.cachedAtMillis,
+      visibility,
+      bots: this.bots,
       ...((this.refreshError ?? this.error) === undefined ? {} : { error: this.refreshError ?? this.error! }),
+      ...(failureScope === undefined ? {} : { failureScope }),
+      ...(degradedStages === undefined ? {} : { degradedStages }),
+      ...(this.lastCoreSyncAtMillis > 0 ? { lastCoreSyncAtMillis: this.lastCoreSyncAtMillis } : {}),
     } }
   }
 
   private publish(items: ArkmeSourceItem[], visibility: ArkmeConversationDirectoryVisibilityItem[] = []): boolean {
-    const fingerprint = JSON.stringify({ items, visibility, phase: this.phase, pending: this.recoveryScan || this.pendingChanges.size > 0, error: this.refreshError ?? this.error, bots: this.bots, special: this.special, pins: [...this.botPinnedKeys], removedBots: [...this.deletedBotRefs], removedSources: [...this.sourceRemovals.keys()] })
+    const fingerprint = JSON.stringify({
+      items,
+      visibility,
+      phase: this.phase,
+      pending: this.hasPendingRecoveryWork(),
+      error: this.refreshError ?? this.error,
+      failureScope: this.currentFailureScope(),
+      degradedStages: [...this.degradedStages],
+      bots: this.bots,
+      special: this.special,
+      pins: [...this.botPinnedKeys],
+      removedBots: [...this.deletedBotRefs],
+      removedSources: [...this.sourceRemovals.keys()],
+    })
     if (fingerprint === this.lastPublished) return this.cacheFailure === undefined
     this.lastPublished = fingerprint
     this.revision++
@@ -1025,11 +1272,11 @@ export class ConversationDirectoryService {
           return updated
         }), [], this.revision, true)
         const refs = new Set(hydrated.flatMap(item => [item.avatarRef, ...(item.avatarRefs ?? [])]).filter((ref): ref is string => ref !== undefined && ref.trim() !== ''))
-        await this.warmAvatarsBounded(refs, signal)
-        if (refs.size > 0 && generation === this.generation) {
+        const updatedRefs = await this.warmAvatarsBounded(refs, signal)
+        if (updatedRefs.length > 0 && generation === this.generation) {
           this.revision++
           const page = this.snapshot([], [])
-          this.emit({ ...page, projection: { ...page.projection!, avatarRefs: [...refs] } })
+          this.emit({ ...page, projection: { ...page.projection!, avatarRefs: updatedRefs } })
         }
       }
     })().catch(() => { /* Decorations keep their last good snapshot and retry on the next directory sync. */ })
@@ -1037,28 +1284,24 @@ export class ConversationDirectoryService {
     this.avatarWork = pending
   }
 
-  private async warmAvatarsBounded(refs: ReadonlySet<string>, signal: AbortSignal): Promise<void> {
-    if (refs.size === 0) return
+  private async warmAvatarsBounded(refs: ReadonlySet<string>, signal: AbortSignal): Promise<string[]> {
+    if (refs.size === 0) return []
     const list = [...refs]
+    const updatedRefs: string[] = []
     let nextIndex = 0
     const workerCount = Math.min(AVATAR_WARM_CONCURRENCY, list.length)
     await Promise.all(Array.from({ length: workerCount }, async () => {
       while (nextIndex < list.length) {
         signal.throwIfAborted()
         const ref = list[nextIndex++]!
-        await this.warmAvatar(ref, signal).catch(() => undefined)
+        const outcome = await this.warmAvatar(ref, signal).catch(() => 'failed' as const)
+        if (outcome !== 'cached' && outcome !== 'failed') updatedRefs.push(ref)
       }
     }))
+    return updatedRefs
   }
 
-  async rememberBots(items: ArkmeBotSummary[], expectedUserId: number): Promise<void> {
-    if (this.userId !== undefined && this.userId !== expectedUserId) return
-    await this.activate()
-    if (this.userId !== expectedUserId) return
-    const generation = this.generation
-    const atRevision = this.revision
-    const visible = await this.preferences.query([], items.map(bot => bot.botRef), this.controller.signal)
-    if (generation !== this.generation) return
+  private mergeRememberedBots(items: ArkmeBotSummary[], visibleItems: ArkmeConversationDirectoryVisibilityItem[], atRevision: number): void {
     const merged = new Map(this.bots.map(bot => [bot.directoryKey ?? bot.botRef, bot]))
     for (const bot of items) {
       if (this.deletedBotRefs.has(bot.botRef)) continue
@@ -1082,7 +1325,52 @@ export class ConversationDirectoryService {
     for (const [key, entry] of this.visibility) {
       if (entry.entryKind === 'bot' && !currentRefs.has(entry.entryRef)) { this.visibility.delete(key); this.visibilityMutations.delete(key) }
     }
-    this.apply([], visible.items.filter(item => !this.deletedBotRefs.has(item.entryRef)), atRevision)
+    this.apply([], visibleItems.filter(item => !this.deletedBotRefs.has(item.entryRef)), atRevision)
+  }
+
+  private async rememberBotsForScan(
+    items: ArkmeBotSummary[],
+    expectedUserId: number,
+    generation: number,
+    signal: AbortSignal,
+  ): Promise<{ failed: boolean; retryable: boolean }> {
+    if (this.userId !== expectedUserId || generation !== this.generation) return { failed: false, retryable: false }
+    const atRevision = this.revision
+    const botRefs = items.filter(bot => !this.deletedBotRefs.has(bot.botRef)).map(bot => bot.botRef)
+    let failed = false
+    let retryable = false
+    const visible = botRefs.length === 0
+      ? { items: [] }
+      : await this.preferences.query([], botRefs, signal).catch(error => {
+        if (this.isFatalVisibilityError(error, signal)) throw error
+        console.warn('dsh-arkme: directory_scan_degraded', { stage: 'bot-visibility', ...directoryFailureDetails(error) })
+        failed = true
+        retryable = error instanceof ArkmePluginError && error.retryable
+        this.degradedStages.add('bot-visibility')
+        this.pendingBotVisibility = true
+        this.refreshError = '会话列表状态同步失败，等待重试'
+        return {
+          items: botRefs.map(entryRef => ({
+            entryKind: 'bot' as const,
+            entryRef,
+            hidden: this.visibility.get(`bot:${entryRef}`)?.hidden ?? false,
+          })),
+        }
+      })
+    if (generation !== this.generation) return { failed, retryable }
+    this.mergeRememberedBots(items, visible.items, atRevision)
+    return { failed, retryable }
+  }
+
+  async rememberBots(items: ArkmeBotSummary[], expectedUserId: number): Promise<void> {
+    if (this.userId !== undefined && this.userId !== expectedUserId) return
+    await this.activate()
+    if (this.userId !== expectedUserId) return
+    const generation = this.generation
+    const atRevision = this.revision
+    const visible = await this.preferences.query([], items.map(bot => bot.botRef), this.controller.signal)
+    if (generation !== this.generation) return
+    this.mergeRememberedBots(items, visible.items, atRevision)
   }
 
   async forgetSource(sourceRef: string, expectedUserId: number): Promise<void> {
@@ -1600,13 +1888,30 @@ export class ConversationDirectoryService {
     this.scheduleChanges(0)
   }
 
+  private nextRetryDelayMs(): number | undefined {
+    if (this.refreshRetries < MAX_REFRESH_RETRIES) {
+      return Math.min(30_000, 1_000 * 2 ** this.refreshRetries)
+    }
+    // After the fast recovery budget is exhausted, keep a bounded low-frequency
+    // probe ONLY for retryable transport/timeout failures (5min -> 10min -> 15min)
+    // so transient proxy/network outages self-heal without retry storms.
+    if (!this.lastRefreshErrorRetryable) return undefined
+    const probeStep = Math.max(0, this.refreshRetries - MAX_REFRESH_RETRIES)
+    const base = Math.min(LOW_FREQ_PROBE_MAX_DELAY_MS, LOW_FREQ_PROBE_BASE_DELAY_MS * 2 ** Math.min(probeStep, 2))
+    const jitter = Math.floor(base * 0.1 * ((this.refreshRetries * 37) % 10) / 10)
+    return base + jitter
+  }
+
   private scheduleChanges(delay: number): void {
     if (this.userId === undefined || this.changeWork !== undefined || this.refreshTimer !== undefined
-      || this.refreshRetries >= MAX_REFRESH_RETRIES || !this.recoveryScan && this.pendingChanges.size === 0) return
-    this.refreshTimer = setTimeout(() => {
+      || !this.hasPendingRecoveryWork()) return
+    if (this.refreshRetries >= MAX_REFRESH_RETRIES && !this.lastRefreshErrorRetryable) return
+    const timer = setTimeout(() => {
       this.refreshTimer = undefined
       this.flushChanges()
     }, delay)
+    if (this.refreshRetries >= MAX_REFRESH_RETRIES) timer.unref?.()
+    this.refreshTimer = timer
   }
 
   private flushChanges(): void {
@@ -1623,7 +1928,41 @@ export class ConversationDirectoryService {
         if (this.scan === undefined) this.startScan()
         else this.rescanRequested = true
         while (this.scan !== undefined) await this.scan
-        if (this.recoveryScan) throw new Error('会话列表状态同步失败，等待重试')
+        if (this.recoveryScan) {
+          throw new ArkmePluginError('directory-recovery-scan-failed', '会话列表状态同步失败，等待重试', this.lastRefreshErrorRetryable, 503)
+        }
+      }
+      const runBackgroundVisibility = <T>(op: () => Promise<T>): Promise<T> => (
+        typeof this.runtime.runWithReadPriority === 'function'
+          ? this.runtime.runWithReadPriority('background-read', op)
+          : op()
+      )
+      while (this.pendingVisibilitySourceRefs.size > 0) {
+        stage = 'source-visibility-recovery'
+        signal.throwIfAborted()
+        const batchRefs = this.takeLivePendingVisibilityBatch()
+        if (batchRefs.length === 0) break
+        const atRevision = this.revision
+        const result = await runBackgroundVisibility(() => this.preferences.query(batchRefs, [], signal))
+        if (generation !== this.generation) return
+        this.apply([], result.items, atRevision)
+        for (const ref of batchRefs) this.pendingVisibilitySourceRefs.delete(ref)
+      }
+      if (this.pendingVisibilitySourceRefs.size === 0) {
+        this.degradedStages.delete('source-visibility')
+      }
+      if (this.pendingBotVisibility) {
+        stage = 'bot-visibility-recovery'
+        signal.throwIfAborted()
+        const botRefs = this.bots.filter(bot => !this.deletedBotRefs.has(bot.botRef)).map(bot => bot.botRef)
+        const atRevision = this.revision
+        if (botRefs.length > 0) {
+          const result = await runBackgroundVisibility(() => this.preferences.query([], botRefs, signal))
+          if (generation !== this.generation) return
+          this.apply([], result.items.filter(item => !this.deletedBotRefs.has(item.entryRef)), atRevision)
+        }
+        this.pendingBotVisibility = false
+        this.degradedStages.delete('bot-visibility')
       }
       let reconciledMissing = false
       while (this.pendingChanges.size > 0) {
@@ -1744,29 +2083,46 @@ export class ConversationDirectoryService {
           else this.rescanRequested = true
           while (this.scan !== undefined) await this.scan
           if (generation !== this.generation) return
-          if (this.recoveryScan) throw new Error('会话列表状态同步失败，等待重试')
+          if (this.recoveryScan) {
+            throw new ArkmePluginError('directory-recovery-scan-failed', '会话列表状态同步失败，等待重试', this.lastRefreshErrorRetryable, 503)
+          }
           reconciledMissing = true
           continue
         }
         for (const [key, change] of batch) if (this.pendingChanges.get(key) === change) this.pendingChanges.delete(key)
       }
-      if (generation === this.generation && !this.recoveryScan) {
-        this.refreshError = undefined; this.refreshRetries = 0
+      if (generation === this.generation && !this.hasPendingRecoveryWork()) {
+        if (this.phase === 'failed') {
+          this.phase = 'complete'
+          this.source.invalidateSourceListCache?.(session.userId, 'root', { preservePrivacyEpoch: true })
+        }
+        this.error = undefined
+        this.refreshError = undefined
+        this.refreshRetries = 0
+        this.coreFailure = false
+        this.lastRefreshErrorRetryable = false
+        this.degradedStages.clear()
         this.publish([])
       }
     })().catch(error => {
       if (generation !== this.generation || signal.aborted) return
       this.refreshError = error instanceof Error ? error.message : '会话列表状态同步失败'
+      this.lastRefreshErrorRetryable = error instanceof ArkmePluginError && error.retryable
       this.refreshRetries++
       console.warn('dsh-arkme: directory_refresh_failed', {
         stage, ...directoryFailureDetails(error),
-        attempt: this.refreshRetries, pending: this.pendingChanges.size, fullScan: this.recoveryScan,
+        attempt: this.refreshRetries,
+        pending: this.pendingChanges.size,
+        pendingVisibility: this.pendingVisibilitySourceRefs.size,
+        pendingBotVisibility: this.pendingBotVisibility,
+        fullScan: this.recoveryScan,
       })
       this.publish([])
     }).finally(() => {
       if (this.changeWork !== pending) return
       this.changeWork = undefined
-      this.scheduleChanges(Math.min(30_000, 1_000 * 2 ** this.refreshRetries))
+      const delayMs = this.nextRetryDelayMs()
+      if (delayMs !== undefined) this.scheduleChanges(delayMs)
     })
     this.changeWork = pending
   }
@@ -1907,6 +2263,10 @@ export class ConversationDirectoryService {
         const retained: ArkmeConversationDirectoryVisibilityItem[] = []
         const refs = sources.filter(item => {
           const previous = this.sources.get(keyOf(item))
+          if (previous !== undefined && previous.sourceRef !== item.sourceRef
+            && this.pendingVisibilitySourceRefs.delete(previous.sourceRef)) {
+            this.enqueuePendingVisibilityRefs([item.sourceRef])
+          }
           if (unsettled || previous === undefined || !this.visibilityMutations.has(`source:${previous.sourceRef}`)
             || this.visibility.get(`source:${previous.sourceRef}`)?.hidden !== false) return true
           // Fence a slow directory page's dismissal against this newer activity,
@@ -1919,10 +2279,15 @@ export class ConversationDirectoryService {
         this.apply(sources, [...retained, ...visibility.items], atRevision)
       } catch (error) {
         if (generation !== this.generation || this.controller.signal.aborted) return
-        // Keep confirmed row facts and visibility; the existing attention retry resumes the failed directory scan.
+        // Keep confirmed row facts and visibility; enqueue only affected refs for targeted background recovery.
         this.phase = 'failed'
         this.error = error instanceof Error ? error.message : '会话可见性刷新失败'
+        this.refreshError = this.error
+        this.degradedStages.add('source-visibility')
+        this.lastRefreshErrorRetryable = error instanceof ArkmePluginError && error.retryable
+        this.enqueuePendingVisibilityRefs(sources.map(item => item.sourceRef))
         this.apply(sources, [], atRevision)
+        if (this.scan === undefined && this.changeWork === undefined) this.scheduleChanges(1_000)
       }
     } else if (event.type === 'read-ack') {
       const source = [...this.sources.values()].find(item => item.sourceKey === event.sourceKey || item.sourceRef === event.sourceRef)
@@ -1958,6 +2323,11 @@ export class ConversationDirectoryService {
         this.source.invalidateSourceListCache?.(this.userId, 'root')
         this.source.pruneChatSourceCache?.(this.userId)
       }
+      if (this.refreshTimer !== undefined) {
+        clearTimeout(this.refreshTimer)
+        this.refreshTimer = undefined
+      }
+      this.refreshRetries = 0
       if (this.scan === undefined) this.startScan()
       else this.rescanRequested = true
     }

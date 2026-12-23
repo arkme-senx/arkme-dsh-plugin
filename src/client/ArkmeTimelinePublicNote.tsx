@@ -1,5 +1,5 @@
 // PARITY_SPEC: docs/feature-parity/chat-world-update-card.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import { CaretRight } from '@phosphor-icons/react/dist/icons/CaretRight'
 import { GlobeHemisphereEast } from '@phosphor-icons/react/dist/icons/GlobeHemisphereEast'
@@ -14,6 +14,7 @@ import { createArkmeSdk } from '../sdk/index.js'
 import { ArkmeUserAvatar, phoneDefaultAvatarBackground } from './ArkmeAvatar.js'
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
 import { isWorldStickerPackPublication, WorldCard } from './ArkmeWorldSurface.js'
+import { arkmeUi } from './ui-controller.js'
 import { arkmeTheme } from './arkme-theme.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { arkmeConversationMessageLayout } from './conversation-message-presentation.js'
@@ -59,6 +60,8 @@ export interface ArkmeTimelinePublicNoteProps {
   accountKey?: string
   selected?: boolean
   store?: TimelineWorldCardStore
+  fallbackPreviewText?: string
+  onOpenAuthor?: () => void
   onOpenDetail?: (item: ArkmeWorldFeedItem, timelineRecordRef: string) => void
 }
 
@@ -244,7 +247,7 @@ function TimelineWorldImage({ imageRef, alt, style, avatar = false }: {
 }) {
   const [source, setSource] = useState(() => cachedWorldImageDataUrl(imageRef) ?? '')
   const [failed, setFailed] = useState(false)
-  const [readyToLoad, setReadyToLoad] = useState(() => avatar || cachedWorldImageDataUrl(imageRef) !== undefined)
+  const [readyToLoad, setReadyToLoad] = useState(() => cachedWorldImageDataUrl(imageRef) !== undefined || typeof IntersectionObserver === 'undefined')
   const placeholderRef = useRef<HTMLSpanElement>(null)
   const revokedRef = useRef(false)
 
@@ -261,7 +264,7 @@ function TimelineWorldImage({ imageRef, alt, style, avatar = false }: {
     const cached = cachedWorldImageDataUrl(imageRef)
     setSource(cached ?? '')
     setFailed(false)
-    if (cached !== undefined || avatar) {
+    if (cached !== undefined) {
       setReadyToLoad(true)
       return
     }
@@ -271,14 +274,15 @@ function TimelineWorldImage({ imageRef, alt, style, avatar = false }: {
       setReadyToLoad(true)
       return
     }
+    const scrollRoot = target.closest('.arkme-conversation-body')
     const observer = new IntersectionObserver(entries => {
       if (!entries.some(entry => entry.isIntersecting)) return
       setReadyToLoad(true)
       observer.disconnect()
-    }, { rootMargin: '240px 0px' })
+    }, { root: scrollRoot, rootMargin: '240px 0px' })
     observer.observe(target)
     return () => { observer.disconnect() }
-  }, [avatar, imageRef])
+  }, [imageRef])
 
   useEffect(() => {
     if (!readyToLoad || source !== '' || failed) return
@@ -320,10 +324,11 @@ function WorldTimelineChipIcon({ kind }: { kind: WorldTimelineCardLinkChip['kind
   }
 }
 
-function WorldTimelineAvatar({ item, fallbackAvatarRef, label }: {
+function WorldTimelineAvatar({ item, fallbackAvatarRef, label, allowAvatarLoad }: {
   item: ArkmeWorldFeedItem | undefined
   fallbackAvatarRef: string | undefined
   label: string
+  allowAvatarLoad: boolean
 }) {
   if (item?.avatarRef) {
     return <span data-arkme-avatar style={styles.avatarCircle}>
@@ -338,7 +343,8 @@ function WorldTimelineAvatar({ item, fallbackAvatarRef, label }: {
       fontWeight: 700,
     }}>{item.avatarFallback.label}</span>
   }
-  return <ArkmeUserAvatar {...(fallbackAvatarRef === undefined ? {} : { avatarRef: fallbackAvatarRef })} size={34} label={label} />
+  const effectiveFallbackRef = allowAvatarLoad ? fallbackAvatarRef : undefined
+  return <ArkmeUserAvatar {...(effectiveFallbackRef === undefined ? {} : { avatarRef: effectiveFallbackRef })} lazy size={34} label={label} />
 }
 
 /**
@@ -359,6 +365,8 @@ export function ArkmeTimelinePublicNote({
   accountKey,
   selected = false,
   store = timelineWorldCardStore,
+  fallbackPreviewText,
+  onOpenAuthor,
   onOpenDetail,
 }: ArkmeTimelinePublicNoteProps) {
   useArkmeLocale()
@@ -372,26 +380,51 @@ export function ArkmeTimelinePublicNote({
         : ''
 
   const [fallbackOpen, setFallbackOpen] = useState(false)
+  const [nearViewport, setNearViewport] = useState(() => typeof IntersectionObserver === 'undefined')
   const containerRef = useRef<HTMLDivElement>(null)
   const cardRef = useRef<HTMLElement>(null)
 
-  const entry = useSyncExternalStore(
-    listener => store.subscribe(resolvedAccountKey, recordRef, listener),
-    () => store.getSnapshot(resolvedAccountKey, recordRef),
-    () => store.getSnapshot(resolvedAccountKey, recordRef),
+  const subscribeStore = useCallback(
+    (listener: () => void) => store.subscribe(resolvedAccountKey, recordRef, listener),
+    [store, resolvedAccountKey, recordRef],
   )
+  const getStoreSnapshot = useCallback(
+    () => store.getSnapshot(resolvedAccountKey, recordRef),
+    [store, resolvedAccountKey, recordRef],
+  )
+  const entry = useSyncExternalStore(subscribeStore, getStoreSnapshot, getStoreSnapshot)
 
   useEffect(() => {
-    if (!resolvedAccountKey || !recordRef) return
+    if (typeof IntersectionObserver === 'undefined') {
+      setNearViewport(true)
+      return
+    }
+    const target = containerRef.current
+    if (!target) return
+    const scrollRoot = target.closest('.arkme-conversation-body')
+    const observer = new IntersectionObserver(entries => {
+      const intersecting = entries.some(item => item.isIntersecting)
+      setNearViewport(intersecting)
+    }, { root: scrollRoot, rootMargin: '400px 0px' })
+    observer.observe(target)
+    return () => { observer.disconnect() }
+  }, [recordRef])
+
+  useEffect(() => {
+    if (!nearViewport || !resolvedAccountKey || !recordRef) return
     return store.retain(resolvedAccountKey, recordRef, {
       priority: () => {
         const rect = containerRef.current?.getBoundingClientRect()
         if (!rect || (rect.width === 0 && rect.height === 0)) return 0
-        const viewportHeight = typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 800
-        return Math.abs((rect.top + rect.bottom) / 2 - viewportHeight / 2)
+        const scrollRoot = containerRef.current?.closest('.arkme-conversation-body')
+        const rootRect = scrollRoot?.getBoundingClientRect()
+        const centerY = rootRect && rootRect.height > 0
+          ? (rootRect.top + rootRect.bottom) / 2
+          : (typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight / 2 : 400)
+        return Math.abs((rect.top + rect.bottom) / 2 - centerY)
       },
     })
-  }, [store, resolvedAccountKey, recordRef])
+  }, [nearViewport, store, resolvedAccountKey, recordRef])
 
   useLayoutEffect(() => {
     if (entry.status !== 'loaded' || !resolvedAccountKey) return
@@ -506,6 +539,7 @@ export function ArkmeTimelinePublicNote({
       </div>
     )
   } else if (entry.status === 'error') {
+    const fallbackBody = (fallbackPreviewText ?? '').replace(/^\[世界动态\]\s*/u, '').trim()
     cardNode = (
       <div
         ref={cardRef as React.RefObject<HTMLDivElement>}
@@ -515,6 +549,7 @@ export function ArkmeTimelinePublicNote({
         style={cardSurfaceStyle}
       >
         {header}
+        {fallbackBody !== '' && <div style={{ ...styles.bodyText, WebkitLineClamp: 4 }}>{fallbackBody}</div>}
         <div style={styles.errorRow}>
           <span style={styles.unavailableText}>{entry.errorMessage || tr('公开快记暂不可用')}</span>
           <button
@@ -560,7 +595,19 @@ export function ArkmeTimelinePublicNote({
       }}>
         {showAvatar && (
           <div style={arkmeConversationMessageLayout.messageAvatar}>
-            <WorldTimelineAvatar item={loadedItem} fallbackAvatarRef={avatarRef} label={resolvedAuthorName} />
+            {onOpenAuthor ? (
+              <button
+                type="button"
+                aria-label={tr('进入 {v0} 的世界', { v0: resolvedAuthorName })}
+                title={tr('进入 {v0} 的世界', { v0: resolvedAuthorName })}
+                onClick={event => { event.stopPropagation(); onOpenAuthor() }}
+                style={{ padding: 0, border: 0, background: 'transparent', borderRadius: 999, cursor: 'pointer', display: 'inline-flex' }}
+              >
+                <WorldTimelineAvatar item={loadedItem} fallbackAvatarRef={avatarRef} label={resolvedAuthorName} allowAvatarLoad={nearViewport} />
+              </button>
+            ) : (
+              <WorldTimelineAvatar item={loadedItem} fallbackAvatarRef={avatarRef} label={resolvedAuthorName} allowAvatarLoad={nearViewport} />
+            )}
           </div>
         )}
         <div style={{
@@ -579,6 +626,7 @@ export function ArkmeTimelinePublicNote({
         key={recordRef}
         recordRef={recordRef}
         {...(loadedItem === undefined ? {} : { initialItem: loadedItem })}
+        {...(onOpenAuthor ? { onOpenAuthor: () => { setFallbackOpen(false); onOpenAuthor() } } : {})}
         onUnavailable={() => {
           store.markUnavailable(resolvedAccountKey, recordRef)
           setFallbackOpen(false)
@@ -643,9 +691,10 @@ function WorldTimelineMediaTile({ item, single, overflowCount }: {
   )
 }
 
-function PublicNoteDialog({ recordRef, initialItem, onUnavailable, onRevalidated, onClose }: {
+function PublicNoteDialog({ recordRef, initialItem, onOpenAuthor, onUnavailable, onRevalidated, onClose }: {
   recordRef: string
   initialItem?: ArkmeWorldFeedItem
+  onOpenAuthor?: () => void
   onUnavailable?: () => void
   onRevalidated?: (item: ArkmeWorldFeedItem) => void
   onClose(): void
@@ -713,6 +762,11 @@ function PublicNoteDialog({ recordRef, initialItem, onUnavailable, onRevalidated
           : <>
             <WorldStructuredDetailFallback item={item} style={{ padding: '16px 24px 0', marginBottom: 0 }} />
             <WorldCard item={detailCard(item)} playable={false} voiceprintActive={false} voiceprintLoading={false} interactionsOpen={comments}
+              {...(onOpenAuthor
+                ? { onOpenAuthor: () => { onOpenAuthor() } }
+                : item.teamAuthor
+                  ? { onOpenAuthor: () => { onClose(); arkmeUi.showTeamWorld({ jotmoId: item.teamAuthor!.jotmoId, name: item.teamAuthor!.name }) } }
+                  : {})}
               onOpenInteractions={() => setComments(value => !value)} onInteractionCreated={() => {}} onToggleVoiceprint={() => {}} />
           </>}
     </div>
