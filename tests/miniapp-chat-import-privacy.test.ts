@@ -4,6 +4,15 @@ import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node
 import os from 'node:os'
 import path from 'node:path'
 import { ArkmeDesktopMiniAppRuntime, injectDesktopPreviewHead } from '../src/miniapps/desktop-runtime.js'
+import {
+  buildInitialSelectedGrants,
+  getMiniAppGrantScopeLabel,
+  isAllOnlyGrantScope,
+  isStrictIsolatedMiniAppSession,
+  shouldMountMiniAppFloatingArko,
+  shouldPreferMiniAppInHostTaskForm,
+} from '../src/client/ArkmeMiniAppPlayerModal.js'
+import { isMiniAppAllOnlyGrantScope } from '../src/miniapps/types.js'
 import { DesktopImportJobManager } from '../src/miniapps/desktop-import-job-manager.js'
 import { verifyMiniAppDirectory } from '../src/miniapps/validator.js'
 import { auditMiniAppDirectory } from '../src/miniapps/audit.js'
@@ -78,6 +87,97 @@ test('validator & audit enforce strict_isolated and chat-import mutual exclusion
     expect(codes.has('manifest_strict_isolated_min_bridge_too_low')).toBe(true)
     expect(codes.has('manifest_strict_isolated_scope_forbidden')).toBe(true)
     expect(codes.has('manifest_chat_import_sources_mutually_exclusive')).toBe(true)
+
+    // Regression: Desktop consent modal must recognize all chat-import scopes as all-only so
+    // initial grant selection submits range="all" instead of failing with created_by_app.
+    for (const scope of [
+      'dingtalk_archive:read',
+      'dingtalk_archive:manage',
+      'dingtalk_archive:bind',
+      'dingtalk_archive:bound_read',
+      'wechat_import:read',
+      'wechat_import:manage',
+      'system:account.devices',
+      'system:contacts',
+    ]) {
+      expect(isAllOnlyGrantScope(scope), `${scope} must be all-only`).toBe(true)
+      expect(isAllOnlyGrantScope(scope)).toBe(isMiniAppAllOnlyGrantScope(scope))
+    }
+    expect(isStrictIsolatedMiniAppSession({ privacyTier: 'strict_isolated' })).toBe(true)
+    expect(isStrictIsolatedMiniAppSession({ privacyTier: 'standard' })).toBe(false)
+    expect(isStrictIsolatedMiniAppSession({})).toBe(false)
+    expect(shouldMountMiniAppFloatingArko({ privacyTier: 'strict_isolated' })).toBe(false)
+    expect(shouldMountMiniAppFloatingArko({ privacyTier: 'standard' })).toBe(true)
+    expect(
+      shouldPreferMiniAppInHostTaskForm({
+        session: { privacyTier: 'strict_isolated' },
+        floatingArkoEligible: true,
+        hasPendingConfirm: false,
+      }),
+    ).toBe(false)
+    expect(
+      shouldPreferMiniAppInHostTaskForm({
+        session: { privacyTier: 'standard' },
+        floatingArkoEligible: true,
+        hasPendingConfirm: false,
+      }),
+    ).toBe(true)
+    for (const chatScope of [
+      'wechat_import:read',
+      'wechat_import:manage',
+      'dingtalk_archive:read',
+      'dingtalk_archive:manage',
+      'dingtalk_archive:bind',
+      'dingtalk_archive:bound_read',
+    ]) {
+      const label = getMiniAppGrantScopeLabel(chatScope)
+      expect(label?.title, `${chatScope} must have localized title`).toBeTruthy()
+      expect(label?.title).not.toBe(chatScope)
+      expect(label?.disclosure, `${chatScope} must have localized disclosure`).toBeTruthy()
+    }
+    const initDing = buildInitialSelectedGrants({
+      sessionId: 's-ding',
+      sourceKind: 'cloud',
+      extensionId: 'mp-c19d971b3a0b4bbeb4f7a7ec0d4f2005',
+      name: '钉钉聊天记录导入',
+      description: '',
+      version: '1.0.0',
+      entry: 'index.html',
+      previewUrl: 'http://127.0.0.1:18999/index.html',
+      privacyTier: 'strict_isolated',
+      storageSchemaVersion: 1,
+      grantsConfirmed: false,
+      grantedPermissions: [],
+      permissions: [
+        { scope: 'dingtalk_archive:read', default_range: 'all', reason: 'read', required: true },
+        { scope: 'dingtalk_archive:manage', default_range: 'all', reason: 'manage', required: false },
+      ],
+      createdAt: Date.now(),
+    })
+    expect(initDing['dingtalk_archive:read']).toEqual({ enabled: true, range: 'all' })
+    expect(initDing['dingtalk_archive:manage']).toEqual({ enabled: false, range: 'all' })
+
+    const initWechat = buildInitialSelectedGrants({
+      sessionId: 's-wx',
+      sourceKind: 'cloud',
+      extensionId: 'mp-b8c2d6cd05f44cc7a131f51d16b4d58b',
+      name: '微信聊天记录导入',
+      description: '',
+      version: '1.0.0',
+      entry: 'index.html',
+      previewUrl: 'http://127.0.0.1:18999/index.html',
+      privacyTier: 'standard',
+      storageSchemaVersion: 1,
+      grantsConfirmed: false,
+      grantedPermissions: [],
+      permissions: [
+        { scope: 'wechat_import:read', default_range: 'all', reason: 'read', required: true },
+        { scope: 'wechat_import:manage', default_range: 'all', reason: 'manage', required: false },
+      ],
+      createdAt: Date.now(),
+    })
+    expect(initWechat['wechat_import:read']).toEqual({ enabled: true, range: 'all' })
+    expect(initWechat['wechat_import:manage']).toEqual({ enabled: false, range: 'all' })
   } finally {
     rmSync(validDingDir, { recursive: true, force: true })
     rmSync(mixedDir, { recursive: true, force: true })
@@ -157,7 +257,9 @@ test('Desktop runtime enforces strict_isolated activity suppression, AI block, _
 
     await runtime.confirmGrants({
       sessionId: session.sessionId,
-      grants: [{ scope: 'dingtalk_archive:read', range: 'all' }],
+      grants: Object.entries(buildInitialSelectedGrants(session))
+        .filter(([, sel]) => sel.enabled)
+        .map(([scope, sel]) => ({ scope, range: sel.range })),
     })
     const aiRes = await runtime.handleBridgeCall({
       sessionId: session.sessionId,
