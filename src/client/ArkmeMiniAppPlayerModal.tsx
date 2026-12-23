@@ -28,6 +28,13 @@ import {
 } from './login-device-events.js'
 import { miniAppNotifications } from './miniapp-notification-store.js'
 import { arkmeUi } from './ui-controller.js'
+import {
+  buildMiniAppWindowKey,
+  publishMiniAppHostEvent,
+  readLatestOfficialStatsLaunchParams,
+  subscribeMiniAppHostEvents,
+} from './miniapp-window.js'
+import { isOfficialStatisticsMiniAppId } from './statistics-miniapp-config.js'
 import type {
   ArkmeMiniAppNotificationRule,
   ArkmeMiniAppNotificationRulesResult,
@@ -566,7 +573,9 @@ export function buildInitialSelectedGrants(
           ? 'topics'
           : 'created_by_app'
     } else {
-      range = p.default_range === 'all' ? 'all' : 'created_by_app'
+      range = (p.scope === 'record:read' || p.scope === 'arrangement:read' || p.scope === 'topic:read') && p.default_range === 'all'
+        ? 'all'
+        : 'created_by_app'
     }
     init[p.scope] = {
       enabled: session.grantsConfirmed
@@ -846,9 +855,26 @@ export function ArkmeMiniAppPlayerModal({
   const measuredViewportRef = useRef<{ width: number; height: number } | undefined>(undefined)
   const hostSizeModeRef = useRef<'compact' | 'wide' | 'maximized'>('compact')
   const [viewportPreset, setViewportPreset] = useState<PlayerViewportPreset>('390')
+  const readHostThemeMode = (displayTheme?: string): 'light' | 'dark' => {
+    if (typeof document !== 'undefined' && document.body?.hasAttribute('data-ds-dark-theme')) {
+      return 'dark'
+    }
+    return displayTheme === 'dark' ? 'dark' : 'light'
+  }
   const [previewTheme, setPreviewTheme] = useState<'light' | 'dark'>(
-    session.display?.theme === 'dark' ? 'dark' : 'light',
+    () => readHostThemeMode(session.display?.theme),
   )
+  const [evidenceDetail, setEvidenceDetail] = useState<{
+    recordUid: string
+    loading: boolean
+    item?: ArkmeTimelineItem
+    error?: string
+  }>()
+  const [evidenceShowOriginal, setEvidenceShowOriginal] = useState(false)
+  const evidenceAbortRef = useRef<AbortController | null>(null)
+  const evidenceDrawerRef = useRef<HTMLDivElement | null>(null)
+  const pendingLaunchParamsRef = useRef<{ seq: number; launchParams: Record<string, string> } | null>(null)
+  const lastAppliedLaunchSeqRef = useRef<number>(0)
   const [highlightOverflow, setHighlightOverflow] = useState(false)
   const [liveAuditSnapshot, setLiveAuditSnapshot] = useState<LiveDomAuditSnapshot>()
   const [whiteScreenConfirmed, setWhiteScreenConfirmed] = useState(false)
@@ -906,40 +932,6 @@ export function ArkmeMiniAppPlayerModal({
   const pendingConfirmRef = useRef<PendingConfirmState | undefined>(undefined)
   const [confirmBusy, setConfirmBusy] = useState(false)
   const [pendingTaskMount, setPendingTaskMount] = useState<{ shareCode: string; nonce: number; fallbackUrl?: string } | undefined>(undefined)
-  const [evidenceDetail, setEvidenceDetail] = useState<{ recordUid: string; value?: ArkmeTimelineItem; error?: string } | undefined>(undefined)
-  const [evidenceShowOriginal, setEvidenceShowOriginal] = useState(false)
-  const evidenceAbortRef = useRef<AbortController | undefined>(undefined)
-  const openEvidenceRecord = useCallback(async (recordUid: string) => {
-    evidenceAbortRef.current?.abort()
-    const controller = new AbortController()
-    evidenceAbortRef.current = controller
-    setEvidenceDetail({ recordUid })
-    setEvidenceShowOriginal(false)
-    try {
-      const value = await withArkmeReadDeadline(
-        (signal) => callArkme<ArkmeTimelineItem>('record.app.detail', { recordUid }, signal),
-        controller.signal,
-      )
-      if (!controller.signal.aborted) {
-        setEvidenceDetail({ recordUid, value })
-      }
-    } catch (reason) {
-      if (!controller.signal.aborted) {
-        setEvidenceDetail({
-          recordUid,
-          error: reason instanceof Error ? reason.message : tr('读取快记详情失败，请重试'),
-        })
-      }
-    }
-  }, [])
-  const closeEvidenceDetail = useCallback(() => {
-    evidenceAbortRef.current?.abort()
-    setEvidenceDetail(undefined)
-    setEvidenceShowOriginal(false)
-  }, [])
-  useEffect(() => () => {
-    evidenceAbortRef.current?.abort()
-  }, [])
   const floatingArkoEligibleRef = useRef<boolean>(false)
   const taskMountNonceRef = useRef<number>(0)
   const pendingTaskMountReplyRef = useRef<Map<number, { reply: Record<string, unknown>; envelopeId: string; method: string; callSessionId: string; startedAt: number }>>(new Map())
@@ -993,7 +985,10 @@ export function ArkmeMiniAppPlayerModal({
       whiteScreenPendingRef.current = false
       setRuntimeAuditEvents([])
       setHighlightOverflow(false)
-      setPreviewTheme(session.display?.theme === 'dark' ? 'dark' : 'light')
+      setPreviewTheme(readHostThemeMode(session.display?.theme))
+      evidenceAbortRef.current?.abort()
+      evidenceAbortRef.current = null
+      setEvidenceDetail(undefined)
       setDevPreviewOpen(resolveInitialDevPreviewOpen(session.sourceKind))
       setRuntimeOrientation(undefined)
       setMeasuredViewport(undefined)
@@ -1028,6 +1023,8 @@ export function ArkmeMiniAppPlayerModal({
       setSettingsTeamDirty(false)
       iframeReadyRef.current = false
       setIframeReadyState(false)
+      pendingLaunchParamsRef.current = null
+      lastAppliedLaunchSeqRef.current = 0
       pendingCollectionNoticeRef.current = null
       lastKnownCollectionSeqRef.current = 0
       observedCollectionSessionIdRef.current = session.sessionId
@@ -1155,6 +1152,130 @@ export function ArkmeMiniAppPlayerModal({
       scheduleLiveAudit(140, { themeMode: nextMode })
     }
   }, [scheduleLiveAudit])
+
+  const closeEvidenceDetail = useCallback(() => {
+    evidenceAbortRef.current?.abort()
+    evidenceAbortRef.current = null
+    setEvidenceDetail(undefined)
+  }, [])
+
+  const openEvidenceRecordDetail = useCallback((recordUid: string) => {
+    const trimmed = recordUid.trim()
+    if (!trimmed) return
+    evidenceAbortRef.current?.abort()
+    const controller = new AbortController()
+    evidenceAbortRef.current = controller
+    setEvidenceShowOriginal(false)
+    setEvidenceDetail({ recordUid: trimmed, loading: true })
+    void withArkmeReadDeadline(
+      (sig) => callArkme<ArkmeTimelineItem>('record.app.detail', { recordUid: trimmed }, sig),
+      controller.signal,
+    )
+      .then((item) => {
+        if (!controller.signal.aborted) {
+          setEvidenceDetail({ recordUid: trimmed, loading: false, item })
+        }
+      })
+      .catch((reason) => {
+        if (!controller.signal.aborted) {
+          setEvidenceDetail({
+            recordUid: trimmed,
+            loading: false,
+            error: reason instanceof Error ? reason.message : tr('读取快记详情失败，请重试'),
+          })
+        }
+      })
+  }, [])
+
+  useEffect(() => () => {
+    evidenceAbortRef.current?.abort()
+  }, [])
+
+  useEffect(() => {
+    if (evidenceDetail) {
+      evidenceDrawerRef.current?.focus()
+    }
+  }, [evidenceDetail?.recordUid])
+
+  useEffect(() => {
+    if (typeof document === 'undefined' || !document.body || typeof MutationObserver !== 'function') return
+    const syncHostTheme = () => {
+      const next = readHostThemeMode(activeSession.display?.theme)
+      applyPreviewTheme(next)
+    }
+    const observer = new MutationObserver(syncHostTheme)
+    observer.observe(document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme'] })
+    return () => observer.disconnect()
+  }, [activeSession.display?.theme, applyPreviewTheme])
+
+  const officialStatsWindowKey = useMemo(
+    () =>
+      isOfficialStatisticsMiniAppId(activeSession.extensionId)
+        ? buildMiniAppWindowKey(resolvedAccountKey, {
+            sourceKind: activeSession.sourceKind,
+            extensionId: activeSession.extensionId,
+          })
+        : null,
+    [activeSession.extensionId, activeSession.sourceKind, resolvedAccountKey],
+  )
+
+  const deliverOfficialStatsLaunchParams = useCallback(
+    (nextParams: Record<string, string>, seq: number) => {
+      if (!isOfficialStatisticsMiniAppId(activeSession.extensionId)) return
+      if (seq > 0 && seq <= lastAppliedLaunchSeqRef.current) return
+      if (seq > 0) {
+        lastAppliedLaunchSeqRef.current = seq
+      }
+      const sid = activeSessionIdRef.current
+      setActiveSession((prev) =>
+        prev.sessionId === sid ? { ...prev, launchParams: { ...nextParams } } : prev,
+      )
+      void Promise.resolve(
+        callArkme('miniapps.desktop.update-launch-params', {
+          sessionId: sid,
+          launchParams: nextParams,
+        }),
+      ).catch(() => undefined)
+      if (iframeReadyRef.current && iframeRef.current?.contentWindow) {
+        pendingLaunchParamsRef.current = null
+        iframeRef.current.contentWindow.postMessage(
+          {
+            __arkme_miniapp_launch_params__: true,
+            sessionId: sid,
+            launchParams: nextParams,
+          },
+          '*',
+        )
+      } else {
+        pendingLaunchParamsRef.current = { seq, launchParams: { ...nextParams } }
+      }
+    },
+    [activeSession.extensionId],
+  )
+
+  useEffect(() => {
+    if (!officialStatsWindowKey) return
+    const latest = readLatestOfficialStatsLaunchParams(officialStatsWindowKey, activeSession.createdAt)
+    if (latest && latest.accountKey === resolvedAccountKey && latest.extensionId === activeSession.extensionId) {
+      deliverOfficialStatsLaunchParams(latest.launchParams, latest.seq)
+    }
+  }, [
+    activeSession.createdAt,
+    activeSession.extensionId,
+    deliverOfficialStatsLaunchParams,
+    officialStatsWindowKey,
+    resolvedAccountKey,
+  ])
+
+  useEffect(() => {
+    if (!officialStatsWindowKey) return
+    return subscribeMiniAppHostEvents((ev) => {
+      if (ev.type !== 'launch-params') return
+      if (ev.accountKey !== resolvedAccountKey || ev.extensionId !== activeSession.extensionId) return
+      if (ev.windowKey && ev.windowKey !== officialStatsWindowKey) return
+      deliverOfficialStatsLaunchParams(ev.launchParams, ev.seq ?? Date.now() * 1000)
+    })
+  }, [activeSession.extensionId, deliverOfficialStatsLaunchParams, officialStatsWindowKey, resolvedAccountKey])
 
   const geometry = useMemo(
     () => resolveMiniAppPlayerGeometry({
@@ -1417,7 +1538,7 @@ export function ArkmeMiniAppPlayerModal({
           })
           return
         } else if (ok && typeof res.openEvidenceRecordUid === 'string' && res.openEvidenceRecordUid.trim() !== '') {
-          void openEvidenceRecord(res.openEvidenceRecordUid.trim())
+          openEvidenceRecordDetail(res.openEvidenceRecordUid.trim())
         } else if (ok && typeof res.openUrl === 'string') {
           if (!TRUSTED_TASK_FORM_URL_RE.test(res.openUrl)) {
             const msg = '拒绝打开非受信任的收集表单链接'
@@ -1524,6 +1645,47 @@ export function ArkmeMiniAppPlayerModal({
             onClose()
           }
         }
+        if (ok && method === 'mp.ui.openEvidence') {
+          const dataObj = result?.data && typeof result.data === 'object' ? result.data as Record<string, unknown> : undefined
+          const targetUid = typeof dataObj?.uid === 'string' ? dataObj.uid.trim() : ''
+          if (targetUid) {
+            openEvidenceRecordDetail(targetUid)
+            if (resolvedAccountKey) {
+              publishMiniAppHostEvent({
+                type: 'open-record-evidence',
+                accountKey: resolvedAccountKey,
+                recordUid: targetUid,
+              })
+            }
+          }
+        } else if (ok && method === 'mp.ui.openMiniApp') {
+          const dataObj = result?.data && typeof result.data === 'object' ? result.data as Record<string, unknown> : undefined
+          const targetExtId = typeof dataObj?.extension_id === 'string' ? dataObj.extension_id.trim() : ''
+          const targetVer = typeof dataObj?.version === 'string' && dataObj.version.trim() !== ''
+            ? dataObj.version.trim()
+            : undefined
+          const targetLp = dataObj?.launch_params && typeof dataObj.launch_params === 'object' && !Array.isArray(dataObj.launch_params)
+            ? dataObj.launch_params as Record<string, string>
+            : undefined
+          if (targetExtId) {
+            if (isWindow && resolvedAccountKey) {
+              publishMiniAppHostEvent({
+                type: 'open-miniapp',
+                accountKey: resolvedAccountKey,
+                extensionId: targetExtId,
+                ...(targetVer ? { version: targetVer } : {}),
+                ...(targetLp ? { launchParams: targetLp } : {}),
+              })
+            } else {
+              arkmeUi.openMiniApp({
+                extensionId: targetExtId,
+                ...(targetVer ? { version: targetVer } : {}),
+                launchSource: 'miniapp',
+                ...(targetLp ? { launchParams: targetLp } : {}),
+              })
+            }
+          }
+        }
         if (ok && method === 'mp.notification.send' && PUBLISHED_MINIAPP_ID_RE.test(activeSession.extensionId)) {
           const auth = arkmeAuthStore.getSnapshot().auth
           if (auth?.status === 'authenticated') {
@@ -1534,6 +1696,18 @@ export function ArkmeMiniAppPlayerModal({
           iframeReadyRef.current = true
           setIframeReadyState(true)
           flushPendingCollectionNotice(callSessionId)
+          if (pendingLaunchParamsRef.current && iframeRef.current?.contentWindow) {
+            const pending = pendingLaunchParamsRef.current
+            pendingLaunchParamsRef.current = null
+            iframeRef.current.contentWindow.postMessage(
+              {
+                __arkme_miniapp_launch_params__: true,
+                sessionId: callSessionId,
+                launchParams: pending.launchParams,
+              },
+              '*',
+            )
+          }
         }
       }
     } catch (err) {
@@ -1965,6 +2139,7 @@ export function ArkmeMiniAppPlayerModal({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         if (evidenceDetail) {
+          event.preventDefault()
           closeEvidenceDetail()
           return
         }
@@ -3328,7 +3503,7 @@ export function ArkmeMiniAppPlayerModal({
                               : 'direct_only'))
                       : isTeamScope
                         ? (perm.default_range === 'all' ? 'all' : 'selected_teams')
-                        : 'created_by_app',
+                        : ((perm.scope === 'record:read' || perm.scope === 'arrangement:read' || perm.scope === 'topic:read') && perm.default_range === 'all' ? 'all' : 'created_by_app'),
                   ...(isTeamScope && perm.default_range !== 'all' ? { allowedTeamRefs: [] } : {}),
                 }
                 const supportsRangeChoice = !isTeamScope && !isChatScope && (perm.scope.startsWith('arrangement:') || perm.scope.startsWith('record:') || existingTopicCount > 0)
@@ -3432,7 +3607,7 @@ export function ArkmeMiniAppPlayerModal({
                               : 'direct_only'))
                       : isTeamScope
                         ? (perm.default_range === 'all' ? 'all' : 'selected_teams')
-                        : 'created_by_app',
+                        : ((perm.scope === 'record:read' || perm.scope === 'arrangement:read' || perm.scope === 'topic:read') && perm.default_range === 'all' ? 'all' : 'created_by_app'),
                   ...(isTeamScope && perm.default_range !== 'all' ? { allowedTeamRefs: [] } : {}),
                 }
                 const supportsRangeChoice = !isTeamScope && !isChatScope && (perm.scope.startsWith('arrangement:') || perm.scope.startsWith('record:') || existingTopicCount > 0)
@@ -3769,12 +3944,10 @@ export function ArkmeMiniAppPlayerModal({
                       { __arkme_miniapp_host_meta__: true, sessionId: activeSessionIdRef.current, sizeMode: geometry.hostSizeMode },
                       '*',
                     )
-                    if (previewTheme === 'dark') {
-                      win.postMessage(
-                        { __arkme_miniapp_audit_cmd__: 'set_theme', sessionId: activeSessionIdRef.current, themeMode: 'dark' },
-                        '*',
-                      )
-                    }
+                    win.postMessage(
+                      { __arkme_miniapp_audit_cmd__: 'set_theme', sessionId: activeSessionIdRef.current, themeMode: previewTheme },
+                      '*',
+                    )
                   }
                   if (devPreviewOpen) scheduleLiveAudit(350)
                 }}
@@ -4360,9 +4533,9 @@ export function ArkmeMiniAppPlayerModal({
                 overflow: 'hidden',
               }}
             >
-              {evidenceDetail.value ? (
+              {evidenceDetail.item ? (
                 <ArkmeTimelineDetailDrawer
-                  item={evidenceDetail.value}
+                  item={evidenceDetail.item}
                   canExtend={false}
                   showOriginal={evidenceShowOriginal}
                   onToggleOriginal={() => setEvidenceShowOriginal((v) => !v)}
@@ -4380,7 +4553,7 @@ export function ArkmeMiniAppPlayerModal({
                   {evidenceDetail.error && (
                     <button
                       type="button"
-                      onClick={() => void openEvidenceRecord(evidenceDetail.recordUid)}
+                      onClick={() => openEvidenceRecordDetail(evidenceDetail.recordUid)}
                       style={{ alignSelf: 'flex-start', padding: '6px 14px', borderRadius: 8, cursor: 'pointer' }}
                     >
                       {tr('重试')}

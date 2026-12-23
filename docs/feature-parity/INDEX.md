@@ -1,11 +1,12 @@
-# 跨端功能契约与避坑索引 v107
+# 跨端功能契约与避坑索引 v108
 
-> 最新编辑时间：2026-12-23 22:53 (UTC+08:00)
+> 最新编辑时间：2026-12-24 02:05 (UTC+08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| **官方「即我统计」小程序替代桌面端原生个人统计面板（`mp.data.stats.*` + `keywordRecords` + `calendar.buckets` + `openEvidence` 桥接补齐、首开免弹窗授权、`1380×900` 单例宽屏窗与实时暗黑主题同步）** | 🚀 3 轮跨模型交叉评审收敛 + 专项单测与公开 SDK/Tool 兼容回归通过（`codex/c20261223-stats-miniapp-replace`） | v1 | [statistics-miniapp-platform.md](./statistics-miniapp-platform.md) | `src/client/statistics-miniapp-config.ts`, `src/miniapps/{desktop-runtime,sdk-runtime,validator}.ts`, `src/client/{ArkmeMiniAppPlayerModal,miniapp-window,ui-controller,ArkmeSidebar}.ts(x)` | 2026-12-24 02:05 |
 | **桌面端首页弹窗对话模式（`HomeArkoSheetWindow`）、单行自适应输入框、顶部 `[云端 \| 本机]` Tab 下线、四态执行模式（自动/云端/本机/云电脑）与三档思考快慢迁移** | 🔵 三仓编码与专项单测完成，交叉评审与 TEST 联调验收中（`feat/c20261223-desktop-home-arko-ux`） | v1 | [desktop-home-modal-and-execution-modes.md](./desktop-home-modal-and-execution-modes.md) | `src/client/{ArkmeArkoSurface,ArkoComposerModePills,ArkmeArkoThreadPane,ArkmeFloatingArkoCompanion,ArkmeHarnessHeaderBar,ArkmePersistentShell}.tsx`, `src/client/{arko-home-sheet-window,arko-execution-preferences}.ts`, `src/services/arko-service.ts`, `src/arko-turn-contract.ts`, `src/arko-product-guide-contract.ts` | 2026-12-23 06:00 |
 | **桌面端左下角「登录设备管理」迁移调用官方系统小程序 `account-devices`（`trust_tier=system` 验签、`mp.systemAccount.*` 宿主桥接、原生确认与旧弹窗减法清理）** | 🟠 2 轮跨模型评审 APPROVE + 13 套件 237 用例 + `typecheck`/`build`/`preflight` + PROD `account-devices` v1.0.5 真实端到端验证通过，合入 `dev` 待发版（`feat/c20261223-desktop-account-devices-miniapp`） | v1 | [device-security-system-miniapp.md](./device-security-system-miniapp.md) | `src/miniapps/{system-account-host-bridge,desktop-runtime}.ts`, `src/extensions/trusted-signing-keys.ts`, `src/services/{login-devices-service,device-lock-service}.ts`, `src/client/{ArkmeLoginDevices,ArkmeProductNavigation,ArkmeMiniAppPlayerModal,ArkmeMiniAppPlayerHost,miniapp-window}.ts(x)` | 2026-12-23 05:49 |
 | **桌面端微信/钉钉聊天记录导入官方小程序宿主底座（`strict_isolated` + `bridge 2.5.0` + `_media/archive_*`）与 Phase 2 后台本地导入引擎（`mp.importJob.*`）** | 🚀 3 轮跨模型评审收敛 + 68/68 专项单测全绿 + PROD 官方双小程序上架（`feat/c20261223-chat-import-miniapp` → `dev` → `master`） | v1 | [miniapp-chat-import-privacy.md](./miniapp-chat-import-privacy.md) | `src/miniapps/{types,validator,desktop-runtime,chat-import-host-bridge,desktop-import-job-manager}.ts`, `src/client/{ArkmeMiniAppPlayerModal,chat-import-miniapp-config}.ts(x)` | 2026-12-23 04:28 |

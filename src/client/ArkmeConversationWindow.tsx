@@ -1,7 +1,7 @@
 // PARITY_SPEC: docs/feature-parity/miniapp-page-deeplink.md (跨端对齐必读：独立会话窗口挂载小程序宿主以支持深链直达)
 import { validConversationWindowBootstrap } from './conversation-window-bootstrap.js'
-import { IdentityShareHost } from './IdentityShareHost.js'
 import { ArkmeMiniAppPlayerHost } from './ArkmeMiniAppPlayerHost.js'
+import { IdentityShareHost } from './IdentityShareHost.js'
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { arkmeTheme } from './arkme-theme.js'
 import { ArkmeSurface } from './ArkmeSidebar.js'

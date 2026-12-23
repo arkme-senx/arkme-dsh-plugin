@@ -1335,7 +1335,8 @@ export function buildAuditMockBridgeScript(params: {
         },
         activeTime: function () { var d = requireScope('mp.data.stats.activeTime', 'record:read'); return d || okCall('mp.data.stats.activeTime', { buckets: [] }); },
         longRecords: function () { var d = requireScope('mp.data.stats.longRecords', 'record:read'); return d || okCall('mp.data.stats.longRecords', { items: [] }); },
-        keywords: function () { var d = requireScope('mp.data.stats.keywords', 'record:read'); return d || okCall('mp.data.stats.keywords', { items: [] }); }
+        keywords: function () { var d = requireScope('mp.data.stats.keywords', 'record:read'); return d || okCall('mp.data.stats.keywords', { items: [] }); },
+        keywordRecords: function () { var d = requireScope('mp.data.stats.keywordRecords', 'record:read'); return d || okCall('mp.data.stats.keywordRecords', { items: [], has_more: false }); }
       },
       calendar: {
         buckets: function () { var d = requireScope('mp.data.calendar.buckets', 'record:read'); return d || okCall('mp.data.calendar.buckets', { buckets: [] }); }

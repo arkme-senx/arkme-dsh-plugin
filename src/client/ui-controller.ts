@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/statistics-miniapp-platform.md (跨端对齐必读：桌面端 showStatistics(month?) 统一启动器契约，已下线 mode='statistics')
 import type { TeamChannel, TeamConversation } from '../team-app-contract.js'
 import type { MiniAppLaunchTeamHint } from '../miniapp-deeplink.js'
 import { ARKME_DSH_INPUT_TOPIC_KIND, isArkmeDSHInputTopic } from '../topic-policy.js'
@@ -14,6 +15,10 @@ import type { ArkmeWechatImportTarget } from './ArkmeWechatImportSurface.js'
 import type { ArkmeDingTalkArchiveTarget } from '../dingtalk-archive-contract.js'
 import { wechatImportDirectoryStore } from './wechat-import-store.js'
 import { clearDingTalkArchiveSummaryCache, dingTalkArchiveDirectoryStore } from './dingtalk-archive-store.js'
+import {
+  buildStatisticsMiniAppLaunchParams,
+  resolveStatisticsMiniAppExtensionId,
+} from './statistics-miniapp-config.js'
 import type {
   UnifiedMarketCategory,
   UnifiedMarketHighlightTarget,
@@ -126,9 +131,9 @@ export interface ArkmeUiState {
   recordRevision: number
   topicDirectoryRevision: number
   mode: 'login' | 'source' | 'bot' | 'calls' | 'recordings' | 'recording-favorites' | 'arrangements' | 'recognized-speakers' | 'world' | 'search' | 'extensions' | 'notifications' | 'voiceprint' | 'contact-add' | 'arko' | 'arko-home'
-    | 'harness' | 'dingtalk-archive' | 'team' | 'team-hub' | 'explore' | 'statistics' | 'wechat-import'
+    | 'harness' | 'dingtalk-archive' | 'team' | 'team-hub' | 'explore' | 'wechat-import'
   teamHub?: { tab?: 'space' | 'showcase' | 'manage'; teamJotmoId?: string }
-  statisticsMonth?: string
+  evidenceRecordTarget?: { revision: number; recordUid: string }
   calendarInitialDate?: string
   exploreModule?: ExploreModule
   exploreTarget?: { revision: number; module: ExploreModule; item: ExploreItem }
@@ -202,6 +207,7 @@ export interface ArkmeArkoPrefillDraft {
 export interface ArkmeMiniAppOpenRequest {
   extensionId?: string
   systemSlug?: string
+  version?: string
   launchParams?: Record<string, string>
   singleInstance?: boolean
   launchTeamRef?: string
@@ -323,6 +329,7 @@ export class ArkmeUiController {
     const extensionId = request.extensionId?.trim() ?? ''
     const systemSlug = request.systemSlug?.trim() ?? ''
     if (extensionId === '' && systemSlug === '') throw new TypeError('小程序 ID 或系统组件标识不能为空')
+    const version = request.version?.trim()
     const launchTeamRef = request.launchTeamRef?.trim()
     const launchTeamHint = request.launchTeamHint
     const launchSource = request.launchSource?.trim()
@@ -339,6 +346,7 @@ export class ArkmeUiController {
         revision: ++this.miniAppLaunchRevision,
         ...(extensionId ? { extensionId } : {}),
         ...(systemSlug ? { systemSlug } : {}),
+        ...(version ? { version } : {}),
         ...(request.launchParams === undefined ? {} : { launchParams: { ...request.launchParams } }),
         ...(request.singleInstance === true ? { singleInstance: true } : {}),
         ...(launchTeamRef ? { launchTeamRef } : {}),
@@ -585,9 +593,36 @@ export class ArkmeUiController {
   }
 
   showStatistics(month?: string): void {
-    this.leaveContacts()
-    const { selectedSource: _source, calendarOpen: _calendar, productMode: _product, statisticsMonth: _month, ...rest } = this.state
-    this.publish({ ...rest, mode: 'statistics', ...(month ? { statisticsMonth: month } : {}) })
+    const extensionId = resolveStatisticsMiniAppExtensionId()
+    const launchParams = buildStatisticsMiniAppLaunchParams(month)
+    if (this.state.calendarOpen) {
+      const { calendarOpen: _calendar, ...rest } = this.state
+      this.publish(rest)
+    }
+    this.openMiniApp({
+      extensionId,
+      launchSource: 'statistics',
+      launchParams,
+    })
+  }
+
+  openEvidenceRecord(recordUid: string): void {
+    const trimmed = recordUid.trim()
+    if (!trimmed) return
+    this.publish({
+      ...this.state,
+      evidenceRecordTarget: {
+        revision: (this.state.evidenceRecordTarget?.revision ?? 0) + 1,
+        recordUid: trimmed,
+      },
+    })
+  }
+
+  dismissEvidenceRecord(revision?: number): void {
+    if (!this.state.evidenceRecordTarget) return
+    if (revision !== undefined && this.state.evidenceRecordTarget.revision !== revision) return
+    const { evidenceRecordTarget: _ev, ...rest } = this.state
+    this.publish(rest)
   }
 
   openCalendarDate(date: string): void {
@@ -1283,7 +1318,7 @@ export class ArkmeUiController {
       && sameWechatImportTarget(next.wechatImportTarget, this.state.wechatImportTarget)
       && next.dingtalkArchiveDirectoryOpen === this.state.dingtalkArchiveDirectoryOpen
       && sameDingTalkArchiveTarget(next.dingtalkArchiveTarget, this.state.dingtalkArchiveTarget)
-      && next.statisticsMonth === this.state.statisticsMonth
+      && next.evidenceRecordTarget?.revision === this.state.evidenceRecordTarget?.revision
       && next.calendarInitialDate === this.state.calendarInitialDate
       && next.exploreModule === this.state.exploreModule
       && next.teamIntent === this.state.teamIntent

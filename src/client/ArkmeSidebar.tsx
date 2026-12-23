@@ -68,8 +68,7 @@ import { ConversationHistoryStatus } from './ConversationHistoryStatus.js'
 import { ConversationHistoryPreload, observeConversationHistory } from './conversation-history-preload.js'
 import { useConversationScrollFrame } from './conversation-scroll-frame.js'
 import { ArkmeConversationDate } from './ArkmeConversationDate.js'
-import { StatisticsSurface } from './statistics/StatisticsSurface.js'
-import { SelfConversationStatistics } from './statistics/SelfConversationStatistics.js'
+import { ChartBar } from '@phosphor-icons/react/dist/icons/ChartBar'
 import { ExploreSurface } from './explore/ExploreSurface.js'
 import { MessageQuoteThreadsProvider, MessageQuoteThreadTimestamp, MessageWorldPublicationBadge } from './MessageQuoteThreads.js'
 import { RecordThoughtContent, RecordThoughtMessageFooter, RecordThoughtsProvider } from './RecordThoughts.js'
@@ -3760,8 +3759,8 @@ export function ArkmeSurface({
   const [offlineContextOpen, setOfflineContextOpen] = useState(false)
   useEffect(() => { setOfflineContextOpen(false) }, [authenticatedAccountKey, conversationKey, activeConversation])
   const [selfCalendarOpen, setSelfCalendarOpen] = useState(false)
-  const [selfHeaderPanel, setSelfHeaderPanel] = useState<'search' | 'statistics' | 'archived-records'>()
-  const openSelfHeaderPanel = (panel: 'search' | 'statistics' | 'archived-records', open: boolean) => {
+  const [selfHeaderPanel, setSelfHeaderPanel] = useState<'search' | 'archived-records'>()
+  const openSelfHeaderPanel = (panel: 'search' | 'archived-records', open: boolean) => {
     if (open) { setRelatedMenuOpen(false); setSelfMenuOpen(false); setSelfCalendarOpen(false) }
     setSelfHeaderPanel(current => open ? panel : current === panel ? undefined : current)
   }
@@ -11273,7 +11272,6 @@ export function ArkmeSurface({
     : ui.mode === 'arrangements' ? tr('安排')
     : ui.mode === 'recognized-speakers' ? '已识别说话人'
     : ui.mode === 'calls' ? '通话'
-    : ui.mode === 'statistics' ? '统计与分析'
     : ui.mode === 'explore' ? '探索'
     : ui.mode === 'world' ? '世界'
     : ui.mode === 'search' ? '搜索'
@@ -11286,7 +11284,7 @@ export function ArkmeSurface({
     : 'Arkme'
   const arkoContentVisible = authView === 'content' && (ui.mode === 'arko' || ui.mode === 'arko-home')
   const utilityContentVisible = authView === 'content'
-    && (ui.mode === 'statistics' || ui.mode === 'explore' || ui.mode === 'recordings' || ui.mode === 'recording-favorites' || ui.mode === 'arrangements' || ui.mode === 'recognized-speakers' || ui.mode === 'world' || ui.mode === 'search' || ui.mode === 'extensions' || ui.mode === 'notifications'
+    && (ui.mode === 'explore' || ui.mode === 'recordings' || ui.mode === 'recording-favorites' || ui.mode === 'arrangements' || ui.mode === 'recognized-speakers' || ui.mode === 'world' || ui.mode === 'search' || ui.mode === 'extensions' || ui.mode === 'notifications'
       || ui.mode === 'voiceprint' || ui.mode === 'calls' || ui.mode === 'wechat-import')
   const composerPlaceholder = arkmeComposerPlaceholderText(
     arkmeComposerPlaceholderTargetForSource(selectedSource, conversationMemberSnapshot.complete && conversationMemberSnapshot.error === undefined ? conversationMembers.length : 0),
@@ -12584,8 +12582,16 @@ export function ArkmeSurface({
             <ArkmeConversationSearch key={`self-search:${authenticatedAccountKey}:${conversationOverlayKey}`}
               source={source} host={panelRef} accountKey={authenticatedAccountKey ?? ''} label={tr('搜索发给自己')}
               open={selfHeaderPanel === 'search'} onOpenChange={open => openSelfHeaderPanel('search', open)} />
-            <SelfConversationStatistics host={panelRef} accountScope={authenticatedAccountKey ?? ''}
-              open={selfHeaderPanel === 'statistics'} onOpenChange={open => openSelfHeaderPanel('statistics', open)} />
+            <ArkmeConversationHeaderIconButton
+              label={tr('发给自己统计')}
+              onClick={() => {
+                setRelatedMenuOpen(false)
+                setSelfMenuOpen(false)
+                setSelfCalendarOpen(false)
+                setSelfHeaderPanel(undefined)
+                arkmeUi.showStatistics()
+              }}
+            ><ChartBar size={22} aria-hidden /></ArkmeConversationHeaderIconButton>
             {source.kind === 'topic' && !archiveReadOnly && <ArkmeArchivedTopicRecordsDrawer
               key={`self-archived-records:${authenticatedAccountKey}:${conversationOverlayKey}`}
               source={source}
@@ -12755,7 +12761,6 @@ export function ArkmeSurface({
             accountKey={`${auth?.environment ?? 'unknown'}:${String(auth?.userId ?? 0)}`}
             onBack={() => { const dateStamp = ui.recordingReturnDateStamp; if (dateStamp === undefined) arkmeUi.showRecordings(); else arkmeUi.showRecordingTarget(dateStamp, dateStamp) }}
           />
-          : ui.mode === 'statistics' ? <StatisticsSurface key={`statistics:${auth?.environment}:${auth?.userId}:${ui.statisticsMonth ?? ''}`} accountScope={`${auth?.environment}:${auth?.userId}`} initialMonth={ui.statisticsMonth} />
           : ui.mode === 'explore' ? <ExploreSurface key={`explore:${auth?.environment}:${auth?.userId}:${ui.exploreModule}`} module={ui.exploreModule ?? 'profile'} accountScope={`${auth?.environment}:${auth?.userId}`} />
           : ui.mode === 'world' ? <>
           <div style={{ display: ui.worldTeamTarget ? 'none' : 'flex', flex: 1, minHeight: 0, minWidth: 0 }}>
