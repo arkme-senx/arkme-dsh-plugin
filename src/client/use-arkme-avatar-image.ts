@@ -1,7 +1,6 @@
 // PARITY_SPEC: docs/feature-parity/team-channel-avatar-cache.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import type { ArkmeAvatarImagePort } from './avatar-image-store.js'
 import { useCallback, useEffect, useState, useSyncExternalStore, type RefObject } from 'react'
-import { ArkmeClientError } from '../sdk/index.js'
 import { arkmeAvatarImages } from './avatar-image-runtime.js'
 
 const TRANSIENT_RETRY_DELAYS_MS = [2_000, 6_000] as const
@@ -15,10 +14,12 @@ const PERMANENT_AVATAR_ERROR_CODES = new Set([
 ])
 
 function isPermanentAvatarLoadError(error: unknown): boolean {
-  if (error instanceof ArkmeClientError) {
-    if (PERMANENT_AVATAR_ERROR_CODES.has(error.body.code)) return true
-    if (error.body.retryable === false) return true
-  }
+  if (!error || typeof error !== 'object') return false
+  const body = (error as { body?: unknown }).body
+  if (!body || typeof body !== 'object') return false
+  const { code, retryable } = body as { code?: unknown; retryable?: unknown }
+  if (typeof code === 'string' && PERMANENT_AVATAR_ERROR_CODES.has(code)) return true
+  if (retryable === false) return true
   return false
 }
 
@@ -38,14 +39,15 @@ export function useArkmeAvatarImage(imageRef: string | undefined, element?: RefO
     observer.observe(target)
     return () => { globalThis.clearTimeout(fallback); observer.disconnect() }
   }, [element, deferred])
-  // Always read/subscribe to already-warm RAM bytes on frame 0 even while lazy visibility is pending,
-  // avoiding a gray placeholder flash on cached avatars; only defer initiating loads until visible.
+  // Read already-warm RAM bytes on frame 0 even while lazy visibility is pending so cached avatars
+  // never flash gray, while keeping store subscriptions & loads scoped strictly to visible avatars.
   const rawRef = imageRef?.trim() ?? ''
   const cacheKey = rawRef ? options?.cacheKey?.trim() || rawRef : ''
   const shouldLoad = rawRef !== '' && (!deferred || visible)
-  const subscribe = useCallback((listener: () => void) => cacheKey === ''
+  const activeKey = shouldLoad ? cacheKey : ''
+  const subscribe = useCallback((listener: () => void) => activeKey === ''
     ? () => undefined
-    : store.subscribe(cacheKey, () => { listener() }), [cacheKey, store])
+    : store.subscribe(activeKey, () => { listener() }), [activeKey, store])
   const getSnapshot = useCallback(() => cacheKey === ''
     ? undefined
     : store.current(cacheKey), [cacheKey, store])
