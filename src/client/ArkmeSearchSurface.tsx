@@ -768,7 +768,7 @@ function ArkmeSearchSurfaceBody({
       <div style={styles.searchTopRow}>
         <div style={styles.searchBox}>
           <MagnifyingGlass size={20} color="#a3a7af" aria-hidden />
-          <input autoFocus data-arkme-quick-launcher-input="true" style={styles.input} value={query} placeholder={tr("搜索钉选、小程序、团队、对话或快记")} aria-label={tr("搜索")} onChange={event => setQuery(event.target.value)} />
+          <input autoFocus data-arkme-quick-launcher-input="true" style={styles.input} value={query} placeholder={tr("搜索对话、快记或消息")} aria-label={tr("搜索")} onChange={event => setQuery(event.target.value)} />
           {query !== '' && <button data-arkme-feedback="neutral" type="button" aria-label={tr("清空搜索")} style={styles.clear} onClick={() => setQuery('')}><img src={`${assetRoot}/icon_close_round_bold.svg`} alt="" width={16} height={16} /></button>}
         </div>
         {onClose !== undefined && <ArkmeCloseButton data-arkme-feedback="neutral" type="button" aria-label={tr("关闭全局搜索")} style={styles.close} onClick={onClose} />}

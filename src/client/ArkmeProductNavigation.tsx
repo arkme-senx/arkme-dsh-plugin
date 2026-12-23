@@ -82,7 +82,7 @@ const items: NavigationItem[] = [
   { id: 'extensions', get label() { return tr("市集") }, icon: PuzzlePiece },
 ]
 
-const CORE_IDS = new Set<NavigationItem['id']>(['conversations', 'recordings', 'calendar', 'docs'])
+const CORE_IDS = new Set<NavigationItem['id']>(['conversations', 'contacts', 'recordings', 'calendar', 'docs'])
 const MORE_ITEMS = items.filter(item => !CORE_IDS.has(item.id))
 
 const styles: Record<string, CSSProperties> = {
@@ -325,7 +325,7 @@ export function ArkmeProductNavigation({
     }
   }, [authenticatedAccountScope, locked])
   useEffect(() => {
-    if (!moreOpen) return
+    if (!moreOpen || typeof document === 'undefined') return
     const dismiss = (event: PointerEvent) => {
       if (!(event.target instanceof Node)) return
       if (moreTriggerRef.current?.contains(event.target) || morePopoverRef.current?.contains(event.target)) return
@@ -339,7 +339,7 @@ export function ArkmeProductNavigation({
       document.removeEventListener('keydown', dismissEsc)
     }
   }, [moreOpen])
-  const visibleCoreItems = compact
+  const visibleCoreItems = (compact || locked)
     ? items.map(item => ({ ...item, label: tr(item.label) }))
     : items.filter(item => CORE_IDS.has(item.id)).map(item => ({ ...item, label: tr(item.label) }))
   const topFrequentTeams = railTeams.slice(0, 2)
@@ -514,6 +514,7 @@ export function ArkmeProductNavigation({
           data-arkme-hover="button"
           aria-label={tr('更多功能')}
           aria-expanded={moreOpen}
+          aria-current={!moreOpen && MORE_ITEMS.some(m => m.id === activeId) ? 'page' : undefined}
           style={{
             ...styles.button,
             ...(MORE_ITEMS.some(m => m.id === activeId) ? styles.activeButton : {}),
@@ -655,7 +656,8 @@ export function ArkmeProductNavigation({
           })}
         </div>
       )}
-      {moreOpen && typeof document !== 'undefined' && createPortal(
+      {moreOpen && !compact && !locked && (() => {
+        const morePopoverNode = (
         <div
           ref={morePopoverRef}
           role="dialog"
@@ -683,6 +685,9 @@ export function ArkmeProductNavigation({
               <div key={item.id} style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                 <button
                   type="button"
+                  data-arkme-home-tour-target={item.id}
+                  aria-label={tr(item.label)}
+                  aria-current={item.id === activeId ? 'page' : undefined}
                   onClick={() => { setMoreOpen(false); activate(item.id) }}
                   style={{
                     flex: 1, height: 32, padding: '0 8px', borderRadius: 8, border: 0,
@@ -715,9 +720,10 @@ export function ArkmeProductNavigation({
               </div>
             )
           })}
-        </div>,
-        document.body,
-      )}
+        </div>
+        )
+        return typeof document !== 'undefined' ? createPortal(morePopoverNode, document.body) : morePopoverNode
+      })()}
       </div>
       {navigationHint.tooltip}
       {docsOpenError && !hidden && !locked && (

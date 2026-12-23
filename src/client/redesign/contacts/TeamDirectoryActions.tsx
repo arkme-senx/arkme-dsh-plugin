@@ -90,7 +90,7 @@ export function TeamMembershipForm({ mode, accountKey, initialScene, onClose, on
 }) {
   const formId = useId(), inputRef = useRef<HTMLInputElement>(null)
   const [name, setName] = useState(''), [jotmoId, setJotmoId] = useState('')
-  const [scene, setScene] = useState<TeamScene>(initialScene ?? 'company')
+  const [scene, setScene] = useState<TeamScene | undefined>(initialScene)
   const [joinResult, setJoinResult] = useState<{ id: string; state: TeamJoinState }>()
   const [error, setError] = useState(''), [busy, setBusy] = useState(false)
   const [availability, setAvailability] = useState<{ id: string; available: boolean; hint: string; retry?: boolean }>()
@@ -190,7 +190,7 @@ export function TeamMembershipForm({ mode, accountKey, initialScene, onClose, on
     setBusy(true); setError('')
     try {
       if (mode === 'create') {
-        const team = await callArkme<ArkmeTeam>('team.app.create', { expectedAccountKey: accountKey, name: name.trim(), jotmoId: jotmoId.trim(), requestUid: requestUid.current, scene }, signal)
+        const team = await callArkme<ArkmeTeam>('team.app.create', { expectedAccountKey: accountKey, name: name.trim(), jotmoId: jotmoId.trim(), requestUid: requestUid.current, ...(scene ? { scene } : {}) }, signal)
         if (signal.aborted) return
         onChanged(); onSelect({ kind: 'team', teamRef: team.teamRef }); onClose()
       } else {
@@ -225,7 +225,7 @@ export function TeamMembershipForm({ mode, accountKey, initialScene, onClose, on
           { id: 'family' as const, label: tr('一家人'), color: '#D97706', bg: '#FFFBEB' },
           { id: 'company' as const, label: tr('工作团队'), color: '#2563EB', bg: '#EFF6FF' },
         ]).map(opt => {
-          const active = scene === opt.id
+          const active = (scene ?? 'company') === opt.id
           return <button key={opt.id} type="button" role="radio" aria-checked={active} data-team-create-scene={opt.id}
             onClick={() => { setScene(opt.id); requestUid.current = crypto.randomUUID() }}
             style={{
