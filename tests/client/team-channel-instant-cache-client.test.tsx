@@ -283,6 +283,13 @@ describe('Team Channel DM instant cache open (L1 + L2 SQLite race + anti-flash s
     expect(writeTeamTimelineCache('test:11', sharedKey, externalPage)).toBe(true)
     expect(readTeamTimelineCache('test:11', sharedKey, 'team')?.timeline.messages[0]?.content?.text_content).toBe('团队侧消息')
     expect(readTeamTimelineCache('test:11', sharedKey, 'external')?.timeline.messages[0]?.content?.text_content).toBe('外部访客侧消息')
+    // Logout via arkmeAuthStore automatically clears L1 cache even without calling clearLastNavigationCache.
+    arkmeAuthStore.setAuth({ status: 'logged-out', environment: 'test' })
+    expect(readTeamTimelineCache('test:11', sharedKey, 'team')).toBeUndefined()
+    expect(readTeamTimelineCache('test:11', sharedKey, 'external')).toBeUndefined()
+    arkmeAuthStore.setAuth({ status: 'authenticated', environment: 'test', userId: 11 })
+    expect(writeTeamTimelineCache('test:11', sharedKey, teamPage)).toBe(true)
+    expect(writeTeamTimelineCache('test:11', sharedKey, externalPage)).toBe(true)
     revokeTeamConversationRead('test:11', sharedKey)
     expect(readTeamTimelineCache('test:11', sharedKey, 'team')).toBeUndefined()
     expect(readTeamTimelineCache('test:11', sharedKey, 'external')).toBeUndefined()
