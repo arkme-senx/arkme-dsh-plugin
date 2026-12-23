@@ -4,6 +4,7 @@ import { arkmeAuthStore } from './auth-store.js'
 import { arkmeAvatarImages } from './avatar-image-runtime.js'
 import { arkmeChatDirectory } from './chat-directory-store.js'
 import { seedObservedArkmeProviderInstance } from './provider-instance-runtime.js'
+import { teamAvatarImages } from './team-avatar-image-runtime.js'
 
 export interface DesktopStandaloneBootstrapPayload {
   readonly schemaVersion: 1
@@ -12,6 +13,7 @@ export interface DesktopStandaloneBootstrapPayload {
   readonly config?: ArkmeClientConfig
   readonly directory?: ArkmeSourceList
   readonly avatars?: Record<string, ArkmeImagePayload>
+  readonly teamAvatars?: Record<string, ArkmeImagePayload>
   readonly timings?: {
     readonly coreStartedAtMillis?: number
     readonly prewarmed?: boolean
@@ -26,6 +28,7 @@ export interface DesktopStandaloneBootMetrics {
   readonly hostPrewarmed?: boolean
   readonly directoryRowCount: number
   readonly hydratedAvatarCount: number
+  readonly hydratedTeamAvatarCount?: number
   readonly hydratedAuth: boolean
 }
 
@@ -72,15 +75,24 @@ export function applyDesktopStandaloneBootstrap(raw: unknown): DesktopStandalone
 
   let directoryRowCount = 0
   let hydratedAvatarCount = 0
+  let hydratedTeamAvatarCount = 0
   if (hydratedAuth && payload.auth.status === 'authenticated' && payload.auth.userId !== undefined) {
     const accountScope = `${payload.auth.environment}:${String(payload.auth.userId)}`
     arkmeAvatarImages.activateScope(accountScope)
+    teamAvatarImages.activateScope(accountScope)
     if (payload.avatars !== undefined && typeof payload.avatars === 'object' && !Array.isArray(payload.avatars)) {
       const entries = Object.entries(payload.avatars).map(([imageRef, imagePayload]) => ({
         imageRef,
         payload: imagePayload,
       }))
       hydratedAvatarCount = arkmeAvatarImages.hydrateFromCache?.(accountScope, entries) ?? 0
+    }
+    if (payload.teamAvatars !== undefined && typeof payload.teamAvatars === 'object' && !Array.isArray(payload.teamAvatars)) {
+      const teamEntries = Object.entries(payload.teamAvatars).map(([imageRef, imagePayload]) => ({
+        imageRef,
+        payload: imagePayload,
+      }))
+      hydratedTeamAvatarCount = teamAvatarImages.hydrateFromCache?.(accountScope, teamEntries) ?? 0
     }
     if (payload.directory !== undefined && payload.directory.projection !== undefined) {
       const hydratedDirectory = arkmeChatDirectory.hydrateBootstrapPage(accountScope, payload.directory)
@@ -99,6 +111,7 @@ export function applyDesktopStandaloneBootstrap(raw: unknown): DesktopStandalone
     ...(typeof payload.timings?.prewarmed === 'boolean' ? { hostPrewarmed: payload.timings.prewarmed } : {}),
     directoryRowCount,
     hydratedAvatarCount,
+    ...(hydratedTeamAvatarCount > 0 ? { hydratedTeamAvatarCount } : {}),
     hydratedAuth,
   }
   if (typeof window !== 'undefined') {

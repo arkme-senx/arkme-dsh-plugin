@@ -62,7 +62,7 @@ export function TeamMessageDetail({ accountKey, message, conversation, avatar, f
         return <div key={reply.key} style={styles.extensionContextRow} role="button" tabIndex={0}
           aria-label={tr('查看延展')} data-team-extension-item={reply.key} data-arkme-detail-scroll-anchor={`human:${reply.key}`} onClick={() => open(reply)}
           onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); open(reply) } }}>
-          <ArkmeUserAvatar avatarRef={reply.sender.imageRef} imageKey={reply.sender.imageKey} imagePort={teamAvatarImages} label={reply.sender.nickname} size={32} />
+          <ArkmeUserAvatar avatarRef={reply.sender.imageRef} imageKey={reply.sender.imageKey} {...(reply.sender.avatarFallback ? { fallback: reply.sender.avatarFallback } : {})} imagePort={teamAvatarImages} label={reply.sender.nickname} size={32} />
           <div style={styles.extensionContextBody}>
             <div style={styles.extensionContextHead}><span style={styles.extensionContextName}>{reply.sender.nickname}</span><span style={styles.extensionContextTime}>{timeLabel(reply.createdAt)}</span></div>
             {reply.contentStatus === 'available' ? <TeamMessageContent onOpenPerson={onOpenPerson} message={reply} conversationRef={conversation.ref} conversationKey={conversation.key} presentation="detail" /> : <p>{tr(reply.contentStatus === 'revalidating' ? '正在确认…' : '内容当前不可用')}</p>}
@@ -76,11 +76,11 @@ export function TeamMessageDetail({ accountKey, message, conversation, avatar, f
     onToggleOriginal={() => {}} onClose={onClose}
     {...(trail.length ? { onBackToExtension: () => { saveScroll(); setTrail(previous => previous.slice(0, -1)) } } : {})}
     sourceBadge={<ArkmeDetailConversationBadge name={source} avatar={conversation.side === 'team' && conversation.visitor
-      ? <ArkmeUserAvatar avatarRef={conversation.visitor.imageRef} imageKey={conversation.visitor.imageKey} imagePort={teamAvatarImages} label={conversation.visitor.nickname} size={16} />
+      ? <ArkmeUserAvatar avatarRef={conversation.visitor.imageRef} imageKey={conversation.visitor.imageKey} {...(conversation.visitor.avatarFallback ? { fallback: conversation.visitor.avatarFallback } : {})} imagePort={teamAvatarImages} label={conversation.visitor.nickname} size={16} />
       : <ArkmeTeamChannelAvatar channel={conversation.channel} size={16} />} onClick={() => onLocate(current)} />}
     conversationDetail={{
       bodyRef: body,
-      avatar: trail.length ? <ArkmeUserAvatar avatarRef={current.sender.imageRef} imageKey={current.sender.imageKey} imagePort={teamAvatarImages} label={current.sender.nickname} size={40} /> : avatar,
+      avatar: trail.length ? <ArkmeUserAvatar avatarRef={current.sender.imageRef} imageKey={current.sender.imageKey} {...(current.sender.avatarFallback ? { fallback: current.sender.avatarFallback } : {})} imagePort={teamAvatarImages} label={current.sender.nickname} size={40} /> : avatar,
       parent,
       content: readable ? <TeamMessageContent onOpenPerson={onOpenPerson} message={current} conversationRef={conversation.ref} conversationKey={conversation.key} presentation="detail" />
         : (!extensions.loading || current.state === 'recalled') && <p>{tr(current.state === 'recalled' ? current.own ? '你撤回了一条消息' : '{v0}撤回了一条消息' : current.contentStatus === 'revalidating' ? '正在确认…' : '内容当前不可用', { v0: current.sender.nickname })}</p>,

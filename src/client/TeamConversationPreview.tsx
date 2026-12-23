@@ -64,7 +64,7 @@ export function TeamConversationPreview({ accountKey, target, onClose }: { accou
       }}>
       <header style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '12px 16px', borderBottom: `1px solid ${arkmeTheme.borderSoft}` }}>
         {group && chosen && <button style={button} aria-label="返回团队预览" onClick={() => { setChosen(undefined); setLoadedConversation(undefined) }}><ArrowLeft size={16} /></button>}
-        {current?.side === 'team' ? <ArkmeUserAvatar size={28} label={current.visitor?.nickname ?? '用户'} avatarRef={current.visitor?.imageRef} imageKey={current.visitor?.imageKey} imagePort={teamAvatarImages} />
+        {current?.side === 'team' ? <ArkmeUserAvatar size={28} label={current.visitor?.nickname ?? '用户'} avatarRef={current.visitor?.imageRef} imageKey={current.visitor?.imageKey} {...(current.visitor?.avatarFallback ? { fallback: current.visitor.avatarFallback } : {})} imagePort={teamAvatarImages} />
           : <ArkmeTeamChannelAvatar channel={current?.channel ?? group!.channel} size={28} />}
         <strong style={{ fontSize: 16, overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis' }}>{title}</strong>
         {current && <TeamVisitorMembership conversation={current} />}
@@ -184,7 +184,7 @@ function TeamPreviewMessages({ accountKey, conversation, onConversation }: { acc
     {!loading && !error && !page?.messages.length && <p>暂无消息</p>}
     <ArkmeAttachmentNavigationProvider scopeKey={JSON.stringify([accountKey,conversation.side,conversation.key])} entries={teamAttachmentNavigationEntries(page?.messages??[],conversation,accountKey)}>
     {page?.messages.map(message => <article key={message.key} data-arkme-conversation-row={message.key} style={{ display: 'flex', flexDirection: message.own ? 'row-reverse' : 'row', gap: 8, marginTop: 14 }}>
-      <ArkmeUserAvatar size={30} label={message.sender.nickname} avatarRef={message.sender.imageRef} imageKey={message.sender.imageKey} imagePort={teamAvatarImages} />
+      <ArkmeUserAvatar size={30} label={message.sender.nickname} avatarRef={message.sender.imageRef} imageKey={message.sender.imageKey} {...(message.sender.avatarFallback ? { fallback: message.sender.avatarFallback } : {})} imagePort={teamAvatarImages} />
       <div style={{ maxWidth: 'calc(100% - 38px)', minWidth: 0 }}>
         <div style={{ fontSize: 11, color: arkmeTheme.secondary, marginBottom: 4 }}>{message.sender.nickname} · {formatArkmeDateTime(message.createdAt)}</div>
         <div style={{ padding: '8px 10px', borderRadius: 10, background: message.own ? arkmeTheme.messageOwn : arkmeTheme.messageOther }}>

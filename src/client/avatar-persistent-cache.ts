@@ -1,9 +1,17 @@
 import { isImmutableAvatarRef, type ArkmeAvatarImagePayload, type ArkmeAvatarPersistentCache } from './avatar-image-store.js'
 
-const CACHE_NAME = 'arkme-immutable-avatars-v1'
-const MAX_ENTRIES = 64
-const MAX_BYTES = 64 * 1024 * 1024
+const DEFAULT_CACHE_NAME = 'arkme-immutable-avatars-v1'
+const DEFAULT_MAX_ENTRIES = 64
+const DEFAULT_MAX_BYTES = 64 * 1024 * 1024
 const MAX_BASE64_LENGTH = Math.ceil(8 * 1024 * 1024 / 3) * 4
+
+export interface BrowserAvatarPersistentCacheOptions {
+  readonly cacheName?: string
+  readonly maxEntries?: number
+  readonly maxBytes?: number
+  readonly canPersistKey?: (ref: string) => boolean
+  readonly decode?: (payload: ArkmeAvatarImagePayload) => Promise<boolean>
+}
 
 function validPayload(value: unknown): value is ArkmeAvatarImagePayload {
   if (typeof value !== 'object' || value === null) return false
@@ -42,14 +50,34 @@ export async function decodableAvatar(payload: ArkmeAvatarImagePayload): Promise
  * Synthetic keys are never fetched and include the environment/account scope.
  */
 export class BrowserAvatarPersistentCache implements ArkmeAvatarPersistentCache {
-  constructor(private readonly decode: (payload: ArkmeAvatarImagePayload) => Promise<boolean> = decodableAvatar) {}
+  private readonly cacheName: string
+  private readonly maxEntries: number
+  private readonly maxBytes: number
+  private readonly canPersistKey: (ref: string) => boolean
+  private readonly decode: (payload: ArkmeAvatarImagePayload) => Promise<boolean>
+
+  constructor(decodeOrOptions?: ((payload: ArkmeAvatarImagePayload) => Promise<boolean>) | BrowserAvatarPersistentCacheOptions) {
+    if (typeof decodeOrOptions === 'function') {
+      this.cacheName = DEFAULT_CACHE_NAME
+      this.maxEntries = DEFAULT_MAX_ENTRIES
+      this.maxBytes = DEFAULT_MAX_BYTES
+      this.canPersistKey = isImmutableAvatarRef
+      this.decode = decodeOrOptions
+    } else {
+      this.cacheName = decodeOrOptions?.cacheName ?? DEFAULT_CACHE_NAME
+      this.maxEntries = decodeOrOptions?.maxEntries ?? DEFAULT_MAX_ENTRIES
+      this.maxBytes = decodeOrOptions?.maxBytes ?? DEFAULT_MAX_BYTES
+      this.canPersistKey = decodeOrOptions?.canPersistKey ?? isImmutableAvatarRef
+      this.decode = decodeOrOptions?.decode ?? decodableAvatar
+    }
+  }
 
   private writes: Promise<void> = Promise.resolve()
 
   private key(scope: string, ref: string): string | undefined {
     try {
       // Accessing the CacheStorage getter itself can throw in restricted contexts.
-      if (!scope.trim() || !isImmutableAvatarRef(ref) || typeof globalThis.caches === 'undefined'
+      if (!scope.trim() || !this.canPersistKey(ref) || typeof globalThis.caches === 'undefined'
         || typeof globalThis.location === 'undefined') return undefined
       return new URL(`/arkme-self/avatar-cache/v1/${encodeURIComponent(scope)}/${encodeURIComponent(ref)}`, globalThis.location.origin).href
     } catch { return undefined }
@@ -59,7 +87,7 @@ export class BrowserAvatarPersistentCache implements ArkmeAvatarPersistentCache 
     const key = this.key(scope, ref)
     if (key === undefined) return undefined
     try {
-      const cache = await caches.open(CACHE_NAME)
+      const cache = await caches.open(this.cacheName)
       const response = await cache.match(key)
       if (response === undefined) return undefined
       const payload: unknown = await response.json().catch(() => undefined)
@@ -74,14 +102,14 @@ export class BrowserAvatarPersistentCache implements ArkmeAvatarPersistentCache 
     if (key === undefined || !validPayload(payload)) return Promise.resolve()
     const operation = this.writes.then(async () => {
       if (!await this.decode(payload)) return
-      const cache = await caches.open(CACHE_NAME)
+      const cache = await caches.open(this.cacheName)
       const body = JSON.stringify(payload)
       // Evict before writing so a full cache can still accept a new avatar.
       const keys = (await cache.keys()).filter(request => request.url !== key)
       const sizes = await Promise.all(keys.map(async request => Number((await cache.match(request))?.headers.get('Content-Length')) || 0))
       let bytes = sizes.reduce((sum, size) => sum + size, 0) + body.length
       let count = keys.length + 1
-      for (let index = 0; index < keys.length && (count > MAX_ENTRIES || bytes > MAX_BYTES); index++) {
+      for (let index = 0; index < keys.length && (count > this.maxEntries || bytes > this.maxBytes); index++) {
         await cache.delete(keys[index]!)
         bytes -= sizes[index]!
         count -= 1
@@ -92,5 +120,15 @@ export class BrowserAvatarPersistentCache implements ArkmeAvatarPersistentCache 
     })
     this.writes = operation.catch(() => undefined)
     return this.writes
+  }
+
+  async clearScope(scope: string): Promise<void> {
+    try {
+      if (!scope.trim() || typeof globalThis.caches === 'undefined' || typeof globalThis.location === 'undefined') return
+      const prefix = new URL(`/arkme-self/avatar-cache/v1/${encodeURIComponent(scope)}/`, globalThis.location.origin).href
+      const cache = await caches.open(this.cacheName)
+      const keys = await cache.keys()
+      await Promise.all(keys.filter(request => request.url.startsWith(prefix)).map(request => cache.delete(request)))
+    } catch { /* Restricted storage falls back safely. */ }
   }
 }
