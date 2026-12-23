@@ -71,11 +71,16 @@ export class UnifiedChatTimelineService {
   private readonly pendingInvalidations = new Map<string, { command: TimelineCacheCommand; order?: number; settle?: (accepted: boolean, provisional?: boolean) => void | Promise<void> }>()
   private readonly pendingRefreshHints = new Map<string, { scope?: string; sourceKey: string; command: TimelineCacheCommand }>()
   private readonly retiredGenerations = new Set<string>()
+  private readonly delegationRevalidations = new Map<string, { accessRef: string; promise: Promise<void>; controller: AbortController }>()
   private invalidating: Promise<void> | undefined
   private refreshingHints: Promise<void> | undefined
   private readonly unsubscribe: (() => void) | undefined
-  dispose(): void { this.disposed = true; this.epoch++; this.knownSources.clear(); this.pendingInvalidations.clear(); this.pendingRefreshHints.clear(); this.retiredGenerations.clear(); this.unsubscribe?.(); this.cache?.close(); this.cache = undefined }
-  reset(): void { this.epoch++; this.knownSources.clear() }
+  private abortDelegationRevalidations(): void {
+    for (const entry of this.delegationRevalidations.values()) entry.controller.abort()
+    this.delegationRevalidations.clear()
+  }
+  dispose(): void { this.disposed = true; this.epoch++; this.abortDelegationRevalidations(); this.knownSources.clear(); this.pendingInvalidations.clear(); this.pendingRefreshHints.clear(); this.retiredGenerations.clear(); this.unsubscribe?.(); this.cache?.close(); this.cache = undefined }
+  reset(): void { this.epoch++; this.abortDelegationRevalidations(); this.knownSources.clear() }
   constructor(private readonly runtime: ServiceRuntime, private readonly source: SourceService,
     private readonly chat: ChatService, private readonly interwoven: InterwovenService,
     private readonly createCache: (directory: string) => TimelineCachePort = directory => new TimelineCacheWorker(directory),
@@ -344,6 +349,7 @@ export class UnifiedChatTimelineService {
     const mode = query.mode ?? 'initial'
     if (!['initial', 'older', 'newer', 'around', 'refresh'].includes(mode)
       || query.cacheOnly !== undefined && typeof query.cacheOnly !== 'boolean'
+      || query.optimisticDelegationPreview !== undefined && (typeof query.optimisticDelegationPreview !== 'boolean' || query.optimisticDelegationPreview && !query.cacheOnly)
       || query.anchorId !== undefined && (!query.cacheOnly || typeof query.anchorId !== 'string' || !query.anchorId || query.anchorId.length > 1024)
       || query.reconcile !== undefined && typeof query.reconcile !== 'boolean'
       || query.reconcile && (mode !== 'refresh' || query.cacheOnly || query.cursor !== undefined || !query.windowTokens?.length)
@@ -373,7 +379,7 @@ export class UnifiedChatTimelineService {
     const accessState = () => this.knownSources.get(sourceKey) ?? state
     const revision = state.revision
     const refreshRevision = state.refreshRevision
-    const requestKey = createHmac('sha256', key).update('projection:7\0').update(JSON.stringify({ ...query, cacheOnly: undefined, anchorId: undefined })).digest('hex')
+    const requestKey = createHmac('sha256', key).update('projection:7\0').update(JSON.stringify({ ...query, cacheOnly: undefined, optimisticDelegationPreview: undefined, anchorId: undefined })).digest('hex')
     const invalidating = this.invalidating
     if (invalidating) await new Promise<void>((resolve, reject) => {
       const abort = () => { signal.removeEventListener('abort', abort); reject(signal.reason) }
@@ -385,11 +391,93 @@ export class UnifiedChatTimelineService {
     })
     const cache = await measureConversationReadPhase('storage-ready', () => this.readyStorage())
     const order = ++this.readOrder
-    const assertCurrent = async () => {
+    const isDelegationAccessDenied = (caught: unknown): boolean => {
+      if (!(caught instanceof ArkmePluginError)) return false
+      return ['team-source-access-changed', 'team_group_forbidden', 'team-not_accessible', 'arkme-code-1004', 'arkme-code-2001', 'auth-http-401', 'auth-http-403'].includes(caught.code)
+        || caught.httpStatus === 401 || caught.httpStatus === 403
+    }
+    const assertLocalCurrent = async () => {
       signal.throwIfAborted()
       const currentSession = await this.runtime.requireSession()
       if (this.disposed || this.epoch !== epoch || state.revision !== revision || Math.max(state.deniedAt, accessState().deniedAt) > order || currentSession.userId !== session.userId || currentSession.refreshToken !== session.refreshToken) throw new ArkmePluginError('chat-timeline-stale', '账号或会话状态已变化，请重试', true, 409)
-      if(source.groupDelegation) await this.source.authorizeGroupDelegation(source,session,signal)
+    }
+    const denyDelegatedScope = async (denyOrder: number, ticket?: number) => {
+      const current = await this.runtime.requireSession().catch(() => undefined)
+      if (this.disposed || this.epoch !== epoch || accessState().grantedAt > denyOrder
+        || current?.userId !== session.userId || current?.refreshToken !== session.refreshToken) return
+      let provisional = false
+      await this.queueInvalidation(sourceKey, undefined, true, false, {
+        scope,
+        ticket,
+        order: denyOrder,
+        userId: session.userId,
+        settle: (accepted, pending) => {
+          const active = accessState()
+          if (this.disposed || this.epoch !== epoch || Math.max(active.grantedAt, active.deniedAt) > denyOrder) return
+          if (accepted) {
+            state.deniedAt = active.deniedAt = Math.max(active.deniedAt, denyOrder)
+            const notify = !provisional
+            provisional = pending === true
+            if (notify) {
+              if (source.kind === 'group_chat') this.onGroupAccessDenied?.(session.userId, source.ownerRef)
+              return this.onTimelineAccess?.(session.userId, sourceKey, 'restricted')
+            }
+          } else if (provisional) {
+            state.deniedAt = active.deniedAt = 0
+            return this.onTimelineAccess?.(session.userId, sourceKey, 'accessible')
+          }
+        },
+      })
+    }
+    const scheduleDelegationRevalidation = () => {
+      if (!source.groupDelegation || this.disposed || this.epoch !== epoch) return
+      const accessRef = source.groupDelegation.accessRef
+      const existing = this.delegationRevalidations.get(sourceKey)
+      if (existing && existing.accessRef === accessRef) return
+      const controller = new AbortController()
+      const revalidateOrder = order
+      const promise = (async () => {
+        try {
+          await this.source.authorizeGroupDelegation(source, session, controller.signal)
+          if (!this.disposed && this.epoch === epoch && !controller.signal.aborted) {
+            const active = accessState()
+            if (active.deniedAt <= revalidateOrder) {
+              state.grantedAt = active.grantedAt = Math.max(active.grantedAt, revalidateOrder)
+            }
+          }
+        } catch (caught) {
+          if (controller.signal.aborted || this.disposed || this.epoch !== epoch) return
+          if (isDelegationAccessDenied(caught)) {
+            await denyDelegatedScope(revalidateOrder).catch(() => undefined)
+          }
+          throw caught
+        } finally {
+          if (this.delegationRevalidations.get(sourceKey)?.controller === controller) {
+            this.delegationRevalidations.delete(sourceKey)
+          }
+        }
+      })()
+      // Prevent unhandled rejection when no foreground caller joins this background revalidation.
+      promise.catch(() => undefined)
+      this.delegationRevalidations.set(sourceKey, { accessRef, promise, controller })
+      while (this.delegationRevalidations.size > 64) {
+        const oldestKey = this.delegationRevalidations.keys().next().value
+        if (oldestKey === undefined || oldestKey === sourceKey) break
+        const oldest = this.delegationRevalidations.get(oldestKey)
+        oldest?.controller.abort()
+        this.delegationRevalidations.delete(oldestKey)
+      }
+    }
+    const authorizeDelegationOnce = async (authSignal: AbortSignal = signal, ticket?: number) => {
+      if (!source.groupDelegation) return
+      try {
+        await this.source.authorizeGroupDelegation(source, session, authSignal)
+      } catch (caught) {
+        if (!authSignal.aborted && isDelegationAccessDenied(caught)) {
+          await denyDelegatedScope(order, ticket).catch(() => undefined)
+        }
+        throw caught
+      }
     }
     // Keep SQLite pages.metadata/entries.token strictly in v3.0.123-compatible 3-tuple format
     // so in-place runtime rollback can always refresh and paginate cached windows, while attaching
@@ -434,7 +522,18 @@ export class UnifiedChatTimelineService {
       }
     }
     if (query.cacheOnly) {
-      await measureConversationReadPhase('access', assertCurrent)
+      const optimisticDelegation = Boolean(source.groupDelegation) && query.optimisticDelegationPreview === true
+      await measureConversationReadPhase('access', async () => {
+        await assertLocalCurrent()
+        if (optimisticDelegation) {
+          const active = accessState()
+          if (active.deniedAt > 0 && active.deniedAt >= active.grantedAt) {
+            throw new ArkmePluginError('team-source-access-changed', '团队群资格已变化，请重新打开', false, 403)
+          }
+        } else {
+          await authorizeDelegationOnce(signal)
+        }
+      })
       const cacheMiss = () => new ArkmePluginError('chat-timeline-cache-miss', '没有已确认的本地时间线', false, 404)
       let bookmark: LocalWindowBookmark | undefined
       if (mode === 'older' && query.cursor) {
@@ -522,16 +621,17 @@ export class UnifiedChatTimelineService {
         }
       }
       if (!cached) throw new ArkmePluginError('chat-timeline-cache-miss', '没有已确认的本地时间线', false, 404)
-      await measureConversationReadPhase('access', assertCurrent)
+      await measureConversationReadPhase('access', assertLocalCurrent)
+      if (optimisticDelegation) scheduleDelegationRevalidation()
       const cachedGeneration = cached.cache?.windowGeneration
       const hydrated = cachedGeneration ? rewritePageTokens(cached, cachedGeneration) : cached
       const hasPendingRefresh = this.hasPendingRefreshHint(scope, sourceKey)
       const publicCache = hydrated.cache
         ? (() => {
           const { windowGeneration: _ignoredGeneration, ...rest } = hydrated.cache
-          return { ...rest, stale: rest.stale === true || hasPendingRefresh || state.refreshRevision !== refreshRevision || hydrated.unified?.complete === false }
+          return { ...rest, stale: optimisticDelegation || rest.stale === true || hasPendingRefresh || state.refreshRevision !== refreshRevision || hydrated.unified?.complete === false }
         })()
-        : undefined
+        : (optimisticDelegation ? { origin: 'local' as const, persistence: 'committed' as const, stale: true } : undefined)
       return { ...hydrated, source: sourceItem, ...(publicCache ? { cache: publicCache } : {}) }
     }
     const durable = mode !== 'refresh' || query.reconcile === true
@@ -542,7 +642,9 @@ export class UnifiedChatTimelineService {
     const ticketPromise = ticketSource && (durable || confirmsAccess)
       ? this.callStorage<number>(ticketSource, { kind: 'reserve' }).catch(() => undefined)
       : undefined
-    await assertCurrent()
+    await assertLocalCurrent()
+    const pageAbort = source.groupDelegation ? new AbortController() : undefined
+    const networkSignal = pageAbort ? AbortSignal.any([signal, pageAbort.signal]) : signal
     // A continuation belongs to the wire protocol and window generation that issued it.
     // Published v2 tokens contained the upstream string directly; legacy v3 tokens used a 3-tuple.
     const open = (token: string, purpose: string): { protocol: WireProtocol; token: string; generation?: string } => {
@@ -597,7 +699,7 @@ export class UnifiedChatTimelineService {
       ...(mode === 'around' && pageQuery.messageRef ? await this.offlineContexts?.messageAnchor(pageQuery.messageRef, source.ownerRef) : {}),
       ...(mode === 'around' && !pageQuery.systemRef && !pageQuery.contextRef && !pageQuery.messageRef ? { record_uid: pageQuery.itemUid, record_owner_user_id: recordOwnerId(pageQuery.recordOwnerUserId) } : {}) }
     const post = () => measureConversationReadPhase('upstream', () => this.runtime.authenticatedChatPost(route(protocol),
-      protocol === 3 && !source.groupDelegation ? { ...body, recall_policy_cards: true } : body, session, signal, {
+      protocol === 3 && !source.groupDelegation ? { ...body, recall_policy_cards: true } : body, session, networkSignal, {
       ...(source.groupDelegation ? { chatAccessRef: source.groupDelegation.accessRef } : {}),
       ...(protocol === 3 ? {
         extraHeaders: {
@@ -696,16 +798,16 @@ export class UnifiedChatTimelineService {
     const native = events.filter(event => event.source === 'messages' && event.kind !== 'message_recalled' && event.content_status === 'available')
     const groups = events.filter(event => event.source === 'interwoven' && event.content_status === 'available')
     const joins = events.filter(event => event.source === 'group_metadata' && event.kind === 'member_join' && event.content_status === 'available')
-    const deferHumanAvatars = !source.groupDelegation && (firstPaint && (mode === 'initial' || mode === 'around') || mode === 'newer' || mode === 'older')
+    const deferHumanAvatars = firstPaint && (mode === 'initial' || mode === 'around') || mode === 'newer' || mode === 'older'
     const [messages, moments, joinPresentations] = await measureConversationReadPhase('network-projection', () => Promise.all([
-      this.chat.projectChatTimelineItems(native.map(event => event.payload), source, session, signal,
+      this.chat.projectChatTimelineItems(native.map(event => event.payload), source, session, networkSignal,
         deferBotProfiles && !source.groupDelegation
           ? { deferBotProfiles: true, deferHumanAvatars }
           : deferHumanAvatars ? { deferHumanAvatars: true } : undefined),
-      groups.length ? this.interwoven.projectUnifiedGroups({ groups: groups.map(e => e.payload), prepared_at: data.prepared_at }, source, session, 0, signal).then(page => page.moments) : [],
+      groups.length ? this.interwoven.projectUnifiedGroups({ groups: groups.map(e => e.payload), prepared_at: data.prepared_at }, source, session, 0, networkSignal).then(page => page.moments) : [],
       joins.length ? this.chat.projectUnifiedMemberJoins(
         joins.map(event => ({ ...objectValue(event.payload), join_at: event.occurred_at })),
-        source, session, signal,
+        source, session, networkSignal,
         mode === 'newer' && !query.reconcile ? 30 : 400,
         () => { joinProfileTimedOut = true },
       ) : [],
@@ -857,9 +959,54 @@ export class UnifiedChatTimelineService {
     if (this.disposed || this.epoch !== epoch || (await this.runtime.requireSession()).userId !== session.userId) throw new ArkmePluginError('chat-timeline-stale', '账号或会话状态已变化', false, 409)
     return result
     }
-    let result = query.reconcile ? await reconcileUnifiedTimeline(query, readPage, signal) : await readPage(query)
+    let result: ArkmeTimelinePage
+    if (source.groupDelegation) {
+      const authAbort = new AbortController()
+      const authSignal = AbortSignal.any([signal, authAbort.signal])
+      let authFailed = false
+      const authTask = (async () => {
+        try {
+          const inFlight = this.delegationRevalidations.get(sourceKey)
+          if (inFlight && inFlight.accessRef === source.groupDelegation!.accessRef && !inFlight.controller.signal.aborted) {
+            await new Promise<void>((resolve, reject) => {
+              const onAbort = () => reject(authSignal.reason)
+              if (authSignal.aborted) { onAbort(); return }
+              authSignal.addEventListener('abort', onAbort, { once: true })
+              inFlight.promise.then(
+                () => { authSignal.removeEventListener('abort', onAbort); resolve() },
+                err => { authSignal.removeEventListener('abort', onAbort); reject(err) },
+              )
+            })
+          } else {
+            await this.source.authorizeGroupDelegation(source, session, authSignal)
+          }
+        } catch (caught) {
+          authFailed = !authAbort.signal.aborted
+          if (authFailed) pageAbort!.abort(caught)
+          throw caught
+        }
+      })()
+      const pageTask = (query.reconcile ? reconcileUnifiedTimeline(query, readPage, networkSignal) : readPage(query))
+        .catch(caught => {
+          if (!pageAbort!.signal.aborted) authAbort.abort(caught)
+          throw caught
+        })
+      const [authResult, pageResult] = await Promise.allSettled([authTask, pageTask])
+      if (authFailed && authResult.status === 'rejected') {
+        if (!signal.aborted && isDelegationAccessDenied(authResult.reason)) {
+          const denyTicket = await ticketPromise
+          await denyDelegatedScope(order, denyTicket).catch(() => undefined)
+        }
+        throw authResult.reason
+      }
+      if (pageResult.status === 'rejected') throw pageResult.reason
+      if (authResult.status === 'rejected') throw authResult.reason
+      result = pageResult.value
+    } else {
+      result = query.reconcile ? await reconcileUnifiedTimeline(query, readPage, signal) : await readPage(query)
+    }
     const ticket = await ticketPromise
-    await assertCurrent()
+    await assertLocalCurrent()
     if (this.isWindowGenerationRetired(scope, windowGeneration)) {
       throw new ArkmePluginError('chat-timeline-stale', '会话已有更新，请重试', true, 409)
     }
@@ -916,13 +1063,13 @@ export class UnifiedChatTimelineService {
         }))
       } catch { /* Best-effort cold seed; response remains deferred with memberProfilesPending. */ }
     }
-    await assertCurrent()
+    await assertLocalCurrent()
     if (confirmsAccess) {
       if (!committed && cache && ticket !== undefined) {
         const accepted = await this.callStorage<boolean | 'restored'>(cache, { kind: 'confirm-access', scope, ticket }).catch(() => undefined)
         restored ||= accepted === 'restored'
         if (accepted === false) throw new ArkmePluginError('chat-timeline-stale', '会话已有更新，请重试', true, 409)
-        await assertCurrent()
+        await assertLocalCurrent()
       }
       state.grantedAt = accessState().grantedAt = Math.max(order, accessState().grantedAt)
       const settled = restored ? this.onTimelineAccess?.(session.userId, sourceKey, 'accessible', true)

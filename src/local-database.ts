@@ -17,6 +17,7 @@ import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { CommonGroupDatabase } from './common-group-database.js'
+import { TeamTimelineCache } from './team-timeline-cache.js'
 import { stripArkmeSourceTransientPresence } from './presence.js'
 import type { BotDisplayCacheEntry } from './chat-sender-display.js'
 import type { ArkmeStateStore } from './state-store.js'
@@ -154,6 +155,7 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
   readonly personImpact: LocalPersonImpactStore
   readonly selfRoleSync: SelfRoleSyncStore
   readonly commonGroups: CommonGroupDatabase
+  readonly teamTimeline: TeamTimelineCache
   private readonly path: string
   private readonly database: DatabaseSync
   private readonly migrations = new Map<number, Promise<void>>()
@@ -318,6 +320,7 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
     this.worldReactions = new LocalWorldReactions(this.database, work => this.transaction(work))
     this.selfFeed = new SelfFeedCache(this.database)
     this.commonGroups = new CommonGroupDatabase(this.database, work => this.transaction(work))
+    this.teamTimeline = new TeamTimelineCache(this.database, work => this.transaction(work))
     this.selfRoleSync = new SelfRoleSyncStore(this.database, action => this.transaction(action))
     const recordColumns = this.database.prepare('PRAGMA table_info(record_cache)').all() as unknown as Array<{ name: string }>
     if (!recordColumns.some(column => column.name === 'sender_avatar_ref')) {

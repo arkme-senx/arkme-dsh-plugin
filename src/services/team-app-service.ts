@@ -454,6 +454,21 @@ export class TeamAppService {
     return {kind:'team_message',team_conversation_uid:str(value.conversation_uid),team_message_uid:str(value.message_uid),side:value.side==='external'?'external':'team'}
   }
   async changeHint(hint:import('../chat-realtime.js').ArkmeTeamChangeHint,actor:number):Promise<import('../team-app-contract.js').TeamMessageChangeHint>{
+    const timelineCache = this.runtime.stateStore.teamTimeline
+    if (timelineCache) {
+      const env = this.runtime.config.environment
+      try {
+        if (hint.kind === 'team.access.revoked') {
+          if (hint.conversationUid) timelineCache.invalidate(env, actor, hint.conversationUid, undefined, 'deny')
+          else timelineCache.invalidateAccount(env, actor, 'deny')
+        } else if (hint.kind === 'team.message.changed') {
+          if (hint.conversationUid) timelineCache.invalidate(env, actor, hint.conversationUid, undefined, 'evict')
+          else timelineCache.invalidateAccount(env, actor, 'evict')
+        } else if (hint.kind === 'team.message.published' && hint.conversationUid) {
+          timelineCache.invalidate(env, actor, hint.conversationUid, undefined, 'stale')
+        }
+      } catch { /* Local cache invalidation is best-effort and must not disrupt realtime delivery. */ }
+    }
     return {kind:hint.kind,
       ...(hint.groupUid&&this.contacts?.chatDirectorySourceKey?{canonicalChatSourceKey:await this.contacts.chatDirectorySourceKey(actor,hint.groupUid)}:{}),
       ...(hint.messageRevision?{messageRevision:hint.messageRevision}:{}),
@@ -1059,6 +1074,7 @@ export class TeamAppService {
       latestPreview: preview ? (!omitSenderPrefix && sender ? `${sender}：${preview}` : preview) : '',
       ...(latestPreviewState === undefined ? {} : { latestPreviewState }),
       latestSequence: num(unread.session_last_seq),
+      ...(Number.isSafeInteger(unread.read_seq) && Number(unread.read_seq) >= 0 ? { readSequence: Number(unread.read_seq) } : {}),
     }
   }
 
@@ -1849,9 +1865,61 @@ export class TeamAppService {
       case 'team.app.locate':
       case 'team.app.timeline': {
         const context = await conversation()
+        const cacheOnly = p.cacheOnly
+        if (cacheOnly !== undefined && typeof cacheOnly !== 'boolean') {
+          throw new ArkmePluginError('team-timeline-query-invalid', '团队时间线读取参数无效', false, 400)
+        }
+        const beforeSeq = num(p.beforeSeq)
+        const limit = Math.max(1, Math.min(100, num(p.limit) || 50))
+        if (cacheOnly === true) {
+          if (operation === 'team.app.locate' || beforeSeq > 0 || p.personRef !== undefined) {
+            throw new ArkmePluginError('team-timeline-query-invalid', '仅首页团队时间线支持本地缓存读取', false, 400)
+          }
+          const uid = str(context.conversation_uid)
+          const side: TeamSide = context.side === 'external' ? 'external' : 'team'
+          const cached = this.runtime.stateStore.teamTimeline?.read(
+            this.runtime.config.environment,
+            actor,
+            uid,
+            side,
+            this.runtime.config.routePath,
+          )
+          if (!cached) {
+            throw new ArkmePluginError('team-timeline-cache-miss', '没有已确认的本地团队对话缓存', false, 404)
+          }
+          let page = cached.page
+          if (page.messages.length > limit) {
+            const sliced = page.messages.slice(-limit)
+            page = {
+              ...page,
+              messages: sliced,
+              hasMore: true,
+              beforeSeq: sliced[0]?.seq ?? page.beforeSeq,
+            }
+          }
+          return {
+            ...page,
+            cache: { origin: 'local' as const, stale: true },
+          } satisfies TeamTimeline
+        }
         const target = operation === 'team.app.locate' ? await this.open('message', p.messageRef, actor) : undefined
         if (target && (target.conversation_uid !== context.conversation_uid || target.side !== context.side)) throw invalid()
-        const data = await post(operation === 'team.app.locate' ? 'conversations/timeline/locate' : 'conversations/timeline/page', { ...context, ...(target ? {message_uid:target.message_uid} : {before_seq:num(p.beforeSeq)}), limit:Math.max(1,Math.min(100,num(p.limit)||50)) }, true)
+        const canPersistHead = operation === 'team.app.timeline' && beforeSeq === 0 && p.personRef === undefined
+        const uid = str(context.conversation_uid)
+        const side: TeamSide = context.side === 'external' ? 'external' : 'team'
+        const cacheTicket = canPersistHead ? this.runtime.stateStore.teamTimeline?.reserve() : undefined
+        let data: Record<string, unknown>
+        try {
+          data = await post(operation === 'team.app.locate' ? 'conversations/timeline/locate' : 'conversations/timeline/page', { ...context, ...(target ? {message_uid:target.message_uid} : {before_seq:beforeSeq}), limit }, true)
+        } catch (caught) {
+          if (canPersistHead && uid && (
+            caught instanceof ArkmeUpstreamResponseError && (str(obj(caught.responseData).reason) === 'not_accessible' || caught.httpStatus === 401 || caught.httpStatus === 403)
+            || caught instanceof ArkmePluginError && ['team-not_accessible', 'auth-http-401', 'auth-http-403'].includes(caught.code)
+          )) {
+            try { this.runtime.stateStore.teamTimeline?.invalidate(this.runtime.config.environment, actor, uid, side, 'deny') } catch {}
+          }
+          throw caught
+        }
         let rows = list(data.messages)
         if (p.personRef !== undefined) {
           const person = await this.open('person',p.personRef,actor)
@@ -1890,14 +1958,29 @@ export class TeamAppService {
         }
         const hasExplicitReadOnly = typeof data.read_only === 'boolean' || typeof data.readOnly === 'boolean'
         const readOnly = data.read_only === true || data.readOnly === true
-        return {
+        const result: TeamTimeline = {
           conversation: current,
           messages: await Promise.all(rows.map(v => this.message(v, actor, context))),
           ...(worldPosts ? { worldPosts } : {}),
           ...(hasExplicitReadOnly ? { readOnly } : {}),
           hasMore: data.has_more === true,
           beforeSeq: num(data.before_seq),
-        } satisfies TeamTimeline
+          cache: { origin: 'network', stale: false },
+        }
+        if (canPersistHead && cacheTicket !== undefined && uid && limit >= 30) {
+          try {
+            this.runtime.stateStore.teamTimeline?.write(
+              this.runtime.config.environment,
+              actor,
+              uid,
+              side,
+              cacheTicket,
+              this.runtime.config.routePath,
+              result,
+            )
+          } catch { /* Local cache write failure must not fail authoritative network read. */ }
+        }
+        return result
       }
       case 'team.app.person.world-target':
       case 'team.app.person.private.open':
@@ -1952,6 +2035,7 @@ export class TeamAppService {
             ...(p.metadataRef ? {record_metadata:await this.frozenMetadata(p.metadataRef,actor,context,str(p.clientUid),'send')} : {}),
             ...(reply ? {reply_to:reply.message_uid,...(num(p.replyRecordVersion)>0 ? {reply_record_version:num(p.replyRecordVersion)} : {}),...(quote ? {quote} : {})} : {}) })
           requireFrozenMetadataSaved(data, !!p.metadataRef)
+          try { this.runtime.stateStore.teamTimeline?.invalidate(this.runtime.config.environment, actor, str(context.conversation_uid), context.side === 'external' ? 'external' : 'team', 'stale') } catch {}
           return { message: await this.message(data, actor, context) }
         } catch (error) {
           if (!(error instanceof ArkmeUpstreamResponseError)) throw error
@@ -1977,8 +2061,10 @@ export class TeamAppService {
           if (mentions) payload.mention_metadata = mentions
           if (Object.keys(payload).length) content.content_payload = {...payload, payload_kind:payload.payload_kind ?? 1, schema_version:1, text_state:1}
         }
-        return await post('conversations/messages/update', {message_uid:m.message_uid,side:m.side,expected_record_version:num(p.version),content,
+        const updated = await post('conversations/messages/update', {message_uid:m.message_uid,side:m.side,expected_record_version:num(p.version),content,
           ...(p.metadataRef ? await this.frozenMetadata(p.metadataRef,actor,m,str(p.revisionUid),'edit',m.message_uid) : p.revisionUid ? {revision_uid:str(p.revisionUid)} : {})})
+        try { this.runtime.stateStore.teamTimeline?.invalidate(this.runtime.config.environment, actor, str(m.conversation_uid), m.side === 'external' ? 'external' : 'team', 'evict') } catch {}
+        return updated
       }
       case 'team.app.cancel': {
         if (p.conversationRef !== undefined) {
@@ -2009,6 +2095,7 @@ export class TeamAppService {
         if (m.conversation_uid!==context.conversation_uid || m.side!==context.side) throw invalid()
         try {
           const data=await post('conversations/messages/recall',{...context,message_uid:m.message_uid})
+          try { this.runtime.stateStore.teamTimeline?.invalidate(this.runtime.config.environment, actor, str(context.conversation_uid), context.side === 'external' ? 'external' : 'team', 'evict') } catch {}
           return {message:await this.message(data.message,actor,context),changed:data.changed===true}
         } catch (error) {
           const unavailable = recallUnavailableError(error)
@@ -2016,6 +2103,7 @@ export class TeamAppService {
           signal?.throwIfAborted()
           const current=await post('conversations/messages/send-status',{message_uid:m.message_uid,side:m.side})
           if (current.state !== 'recalled') throw error
+          try { this.runtime.stateStore.teamTimeline?.invalidate(this.runtime.config.environment, actor, str(context.conversation_uid), context.side === 'external' ? 'external' : 'team', 'evict') } catch {}
           return {message:await this.message(current,actor,context),changed:false}
         }
       }
@@ -2025,6 +2113,7 @@ export class TeamAppService {
         const data = await post('conversations/messages/delete/v2', { ...context, message_uid: m.message_uid })
         const changedAtMillis = num(data.deleted_at)
         if (data.conversation_uid !== context.conversation_uid || data.message_uid !== m.message_uid || !Number.isSafeInteger(changedAtMillis) || changedAtMillis <= 0) throw invalid()
+        try { this.runtime.stateStore.teamTimeline?.invalidate(this.runtime.config.environment, actor, str(context.conversation_uid), context.side === 'external' ? 'external' : 'team', 'evict') } catch {}
         return { changedAtMillis }
       }
       case 'team.app.notification-policy.get': {
@@ -2053,7 +2142,12 @@ export class TeamAppService {
         if (typeof data.show_in_home !== 'boolean' || !Number.isSafeInteger(data.version) || num(data.version) < 0) throw invalid()
         return {showInHome:data.show_in_home,version:num(data.version)}
       }
-      case 'team.app.read': return await post('conversations/read/advance', { ...await conversation(), read_seq: num(p.readSeq) })
+      case 'team.app.read': {
+        const context = await conversation()
+        const result = await post('conversations/read/advance', { ...context, read_seq: num(p.readSeq) })
+        try { this.runtime.stateStore.teamTimeline?.invalidate(this.runtime.config.environment, actor, str(context.conversation_uid), context.side === 'external' ? 'external' : 'team', 'stale') } catch {}
+        return result
+      }
       case 'team.app.read-states': {
         if (!Array.isArray(p.conversationRefs) || !p.conversationRefs.length || p.conversationRefs.length > 100) throw invalid()
         const contexts = await Promise.all(p.conversationRefs.map(ref => this.open('conversation', ref, actor)))
@@ -2066,7 +2160,10 @@ export class TeamAppService {
           const row = byId.get(id)
           if (!row || typeof row.accessible !== 'boolean') throw invalid()
           const key = await this.key(`${id}:${str(first.side)}`, actor)
-          if (!row.accessible) return {key, accessible: false}
+          if (!row.accessible) {
+            try { this.runtime.stateStore.teamTimeline?.invalidate(this.runtime.config.environment, actor, id, first.side === 'external' ? 'external' : 'team', 'deny') } catch {}
+            return {key, accessible: false}
+          }
           if (['last_seq', 'my_read_seq', 'unread'].some(k => !Number.isSafeInteger(row[k]) || Number(row[k]) < 0)) throw invalid()
           return {key, accessible: true, notificationPolicy:this.policy(row.notification_policy,actor,id), lastSeq: num(row.last_seq), myReadSeq: num(row.my_read_seq), unread: num(row.unread)}
         }))
@@ -2116,7 +2213,12 @@ export class TeamAppService {
           ...(internal ? { hasMore: data.has_more } : { hasMore: false }),
           ...(internal && data.next_cursor ? { nextCursor: await this.ref('receipt-cursor', { message_uid: context.message_uid, cursor: data.next_cursor }, actor) } : {}), members }
       }
-      case 'team.app.block': return await post('conversations/block', { conversation_uid: (await conversation()).conversation_uid, blocked: p.blocked === true })
+      case 'team.app.block': {
+        const context = await conversation()
+        const result = await post('conversations/block', { conversation_uid: context.conversation_uid, blocked: p.blocked === true })
+        try { this.runtime.stateStore.teamTimeline?.invalidate(this.runtime.config.environment, actor, str(context.conversation_uid), context.side === 'external' ? 'external' : 'team', 'stale') } catch {}
+        return result
+      }
       case 'team.app.applications': {
         const id = await teamID(), cursor = p.cursor ? await this.open('application-cursor', p.cursor, actor) : {}
         const data = await post('join-requests/list', { team_id: id, after_at: num(cursor.at), after_user_id: cursor.user_id ?? 0, limit: 50 }, true)
