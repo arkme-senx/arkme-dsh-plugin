@@ -19,7 +19,7 @@ export async function readRecordingDayOverview(first: ArkmeRecordingTranscriptPa
     for (const item of page.items) {
       const count = recordingTextCount(item.text)
       textCount += count
-      if (!item.isBackground && item.recordingBelongsToViewer !== false) speakerTextCounts[item.speakerKey] = (speakerTextCounts[item.speakerKey] ?? 0) + count
+      if (!item.isBackground && !item.speakerProvisional && item.recordingBelongsToViewer !== false) speakerTextCounts[item.speakerKey] = (speakerTextCounts[item.speakerKey] ?? 0) + count
       const previous = items.get(item.itemId)
       if (previous && (page.items[0] !== item || lastItemId !== item.itemId)) throw new Error('录音概览片段重复，请刷新重试')
       items.set(item.itemId, {
@@ -28,6 +28,7 @@ export async function readRecordingDayOverview(first: ArkmeRecordingTranscriptPa
         startAtMillis: item.startAtMillis, endAtMillis: item.endAtMillis,
         speakerKey: item.speakerKey, speakerLabel: item.speakerLabel, speakerColorIndex: item.speakerColorIndex,
         ...(item.speakerAvatarRef === undefined ? {} : { speakerAvatarRef: item.speakerAvatarRef }),
+        ...(item.speakerProvisional ? { speakerProvisional: true } : {}),
         ...(item.recordingBelongsToViewer === undefined ? {} : { recordingBelongsToViewer: item.recordingBelongsToViewer }),
         ...(item.playable === undefined ? {} : { playable: item.playable }),
         ...(item.activeRanges === undefined ? {} : { activeRanges: item.activeRanges }),

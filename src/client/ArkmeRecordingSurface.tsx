@@ -443,15 +443,20 @@ export function ArkmeRecordingTranscriptRow({ item, selected, isPlaying = false,
     marginTop: 6,
     ...(item.isSelf ? { gridColumn: 3, gridRow: 1, justifySelf: 'end', flexDirection: 'row-reverse' } : {}),
   }
+  const isProvisionalSpeaker = item.speakerProvisional === true
+  const speakerColor = recordingSpeakerColor(item.speakerColorIndex)
+  const speakerLabelText = isProvisionalSpeaker ? tr('待识别') : item.speakerLabel
   const speakerIdentity = <>
     {item.speakerAvatarRef === undefined
-      ? <span aria-hidden="true" style={{ ...styles.speakerDot, background: recordingSpeakerColor(item.speakerColorIndex) }} />
+      ? <span aria-hidden="true" style={isProvisionalSpeaker
+          ? { ...styles.speakerDot, background: 'transparent', border: `1.5px solid ${speakerColor}`, boxSizing: 'border-box', opacity: 0.75 }
+          : { ...styles.speakerDot, background: speakerColor }} />
       : <ArkmeUserAvatar avatarRef={item.speakerAvatarRef} size={16} label={tr("{v0}头像", { v0: item.speakerLabel })} />}
     {!item.isSelf && <span style={{
       ...styles.transcriptSpeakerName,
-      ...(item.speakerAvatarRef === undefined ? {} : { color: recordingSpeakerColor(item.speakerColorIndex) }),
-      ...(item.speakerLabel === tr("说话人 {v0}", { v0: item.speakerNumber }) ? {} : styles.transcriptNamedSpeaker),
-    }}>{item.speakerLabel}</span>}
+      ...(item.speakerAvatarRef === undefined ? {} : { color: speakerColor }),
+      ...(isProvisionalSpeaker ? { opacity: 0.72 } : item.speakerLabel === tr("说话人 {v0}", { v0: item.speakerNumber }) ? {} : styles.transcriptNamedSpeaker),
+    }}>{speakerLabelText}</span>}
   </>
   return <li
     className="arkme-recording-transcript-row"
@@ -491,15 +496,15 @@ export function ArkmeRecordingTranscriptRow({ item, selected, isPlaying = false,
     onClick={readOnly ? undefined : () => { if (typeof document === 'undefined' || !document.getSelection()?.toString()) onToggleSelection?.() }}
   >
     {selectionControl && <span style={{ position: 'absolute', left: 0, top: 4, zIndex: 1, display: 'flex' }}>{selectionControl}</span>}
-    {readOnly ? <span style={speakerStyle}>
+    {readOnly || isProvisionalSpeaker ? <span style={speakerStyle}>
       {speakerIdentity}
     </span> : <button data-arkme-feedback="neutral"
       type="button"
       className="arkme-recording-transcript-speaker"
       data-recording-speaker-repeated={repeatedSpeaker || undefined}
       style={speakerStyle}
-      title={item.speakerLabel}
-      aria-label={tr("编辑说话人 {v0}", { v0: item.speakerLabel })}
+      title={speakerLabelText}
+      aria-label={tr("编辑说话人 {v0}", { v0: speakerLabelText })}
       aria-haspopup="dialog"
       aria-expanded={speakerEditing}
       onClick={event => { event.stopPropagation(); onEditSpeaker?.(event) }}
@@ -907,6 +912,11 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
   const dayRefreshError = refreshFailure.scope === dayScope ? refreshFailure.message : ''
   const setDayRefreshError = (message: string) => setRefreshFailure({ scope: dayScope, message })
   const [dayRetryRevision, setDayRetryRevision] = useState(0)
+  const [transcriptSyncRevision, setTranscriptSyncRevision] = useState(0)
+  const appliedTranscriptSyncRevision = useRef(0)
+  const staleOverviewSyncSeqRef = useRef(0)
+  const pendingStaleOverviewSyncRef = useRef<{ scope: string; token: number }>({ scope: '', token: 0 })
+  const overviewProvisionalRef = useRef(false)
   const localCoverage = useLocalRecordingCoverage(auth.auth?.status === 'authenticated' ? `${auth.auth.environment}:${String(auth.auth.userId)}` : undefined, dayWindow?.dateStamp ?? selectedDate.getTime(), day?.coverage?.intervals, dayWindow?.endStamp)
   const [calendarLoading, setCalendarLoading] = useState(true)
   const [dayReading, setDayLoading] = useState(true)
@@ -1006,6 +1016,12 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
     if (next.dateStamp !== (notificationWindow?.dateStamp ?? selectedDateRef.current)) return
     projectionReads.current.summary++; projectionReads.current.timeline++
     const mutation = ++speakerMutationRevision.current, scope = dayScopeRef.current
+    const tookOverStaleSync = pendingStaleOverviewSyncRef.current.scope === scope && pendingStaleOverviewSyncRef.current.token !== 0
+    if (tookOverStaleSync) {
+      pendingStaleOverviewSyncRef.current = { scope, token: 0 }
+    }
+    const prevOverviewViewRef = dayRef.current?.transcript.viewRef
+    const prevOverviewPresentationRef = dayRef.current?.transcript.presentationRef
     setSpeechRevision(value => value + 1)
     setSpeakerFeedback(undefined)
     pendingSpeakerRemovalRef.current = undefined
@@ -1013,12 +1029,18 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
     // A correction response contains the first page. Restore the loaded prefix
     // atomically before publishing it; never collapse a long recording to page 1.
     void pages.refresh(next.transcript, undefined, next.transcript.retainedSnapshot === true).then(transcript => {
-      if (!transcript || dayScopeRef.current !== scope || speakerMutationRevision.current !== mutation) return
+      if (!transcript || dayScopeRef.current !== scope || speakerMutationRevision.current !== mutation) {
+        if (tookOverStaleSync && dayScopeRef.current === scope) overview.abortStaleSync()
+        return
+      }
       speakerScrollAnchor.current = anchor
       if (transcript.viewRef !== '') {
-        observedTranscriptViewRef.current = { scope, viewRef: transcript.viewRef }
+        observedTranscriptViewRef.current = { scope, viewRef: transcript.viewRef, presentationRef: transcript.presentationRef ?? '' }
       }
       setDay({ ...next, transcript })
+      if (tookOverStaleSync && transcript.viewRef === prevOverviewViewRef && transcript.presentationRef === prevOverviewPresentationRef) {
+        overview.retryAfterSync()
+      }
       const activeSeek = seekWindowRef.current?.state
       if (activeSeek && activeSeek.scope === seekScopeRef.current && activeSeek.items.length > 0) {
         void seekWindowRef.current?.seek(activeSeek.targetAtMillis)
@@ -1052,7 +1074,10 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
           }
         }
       }
-    }).catch(() => { /* The paging owner retains the valid prefix and retry UI. */ })
+    }).catch(() => {
+      if (tookOverStaleSync && dayScopeRef.current === scope) overview.abortStaleSync()
+      /* The paging owner retains the valid prefix and retry UI. */
+    })
   }
   const [comparison, setComparison] = useState<PreparedRecordingComparison>()
   const [comparisonLoading, setComparisonLoading] = useState(false)
@@ -1062,7 +1087,14 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
   const selectedForwardItems = forwardAttempt.items
   const [forwardOpen, setForwardOpen] = useState(false)
   const overviewRefreshVersion = `${recordingRefreshRevision}:${fileRefreshRevision}:${dayRetryRevision}`
-  const overview = useRecordingDayOverview(day?.dateStamp === selectedDate.getTime() && !dayError ? day.transcript : undefined, dayScope, active && workbenchEnabled && !tour.sample, overviewRefreshVersion, { cache: dayCache, account: cacheAccount })
+  const overview = useRecordingDayOverview(day?.dateStamp === selectedDate.getTime() && !dayError ? day.transcript : undefined, dayScope, active && workbenchEnabled && !tour.sample, overviewRefreshVersion, {
+    cache: dayCache,
+    account: cacheAccount,
+    onStale: () => {
+      pendingStaleOverviewSyncRef.current = { scope: dayScopeRef.current, token: ++staleOverviewSyncSeqRef.current }
+      setTranscriptSyncRevision(value => value + 1)
+    },
+  })
   const displayedMetrics = availableMetrics && overview.value?.metrics ? { ...availableMetrics, textCount: overview.value.metrics.textCount, speakerTextCounts: overview.value.metrics.speakerTextCounts } : availableMetrics ?? overview.value?.metrics
   const dayScopeRef = useRef(dayScope)
   dayScopeRef.current = dayScope
@@ -1275,23 +1307,30 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
     },
   })
   seekWindowRef.current = seekWindow
-  const observedTranscriptViewRef = useRef<{ scope: string; viewRef: string }>()
+  const observedTranscriptViewRef = useRef<{ scope: string; viewRef: string; presentationRef: string }>()
   useEffect(() => {
     const nextViewRef = day?.transcript.viewRef ?? ''
+    const nextPresentationRef = day?.transcript.presentationRef ?? ''
     const prev = observedTranscriptViewRef.current
     if (nextViewRef !== '') {
-      observedTranscriptViewRef.current = { scope: dayScope, viewRef: nextViewRef }
+      observedTranscriptViewRef.current = { scope: dayScope, viewRef: nextViewRef, presentationRef: nextPresentationRef }
       const activeSeek = seekWindowRef.current?.state
       const snapshotChanged = prev?.scope === dayScope && prev.viewRef !== '' && prev.viewRef !== nextViewRef
+      const provisionalIdentityChanged = prev?.scope === dayScope
+        && prev.viewRef === nextViewRef
+        && prev.presentationRef !== ''
+        && nextPresentationRef !== ''
+        && prev.presentationRef !== nextPresentationRef
+        && activeSeek?.items.some(item => item.speakerProvisional === true) === true
       const seekMatchesNext = !!(activeSeek && !activeSeek.loading && activeSeek.viewRef === nextViewRef)
       const seekMismatched = !!(activeSeek && !activeSeek.loading && activeSeek.viewRef !== '' && activeSeek.viewRef !== nextViewRef)
-      if ((snapshotChanged && !seekMatchesNext) || seekMismatched) {
+      if ((snapshotChanged && !seekMatchesNext) || seekMismatched || provisionalIdentityChanged) {
         seekWindow.clear()
       }
     } else if (prev?.scope !== dayScope) {
       observedTranscriptViewRef.current = undefined
     }
-  }, [dayScope, day?.transcript.viewRef, seekWindow.clear])
+  }, [dayScope, day?.transcript.viewRef, day?.transcript.presentationRef, seekWindow.clear])
   const seeked = !located && !locating && activeOriginKeys === null && seekWindow.state !== undefined && seekWindow.state.items.length > 0 ? seekWindow.state : undefined
   const seeking = !located && !locating && activeOriginKeys === null && seekWindow.state?.loading === true
   const lastSeekInstanceRef = useRef('')
@@ -1358,14 +1397,14 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
   const transcriptItems = useMemo(() => activeTranscriptSection?.state === 'ready' ? activeTranscriptSection.items : [], [activeTranscriptSection])
   const visibleTranscriptItems = seeked ? seeked.items : transcriptItems
   const speakerEditorItems = useMemo(() => {
-    if ((!serverFilteredPage && !seeked) || visibleTranscriptItems.length === 0) return rawTranscriptItems
-    const seen = new Set(rawTranscriptItems.map(item => item.itemId))
-    const merged = [...rawTranscriptItems]
+    const base = rawTranscriptItems.filter(item => !item.speakerProvisional)
+    if ((!serverFilteredPage && !seeked) || visibleTranscriptItems.length === 0) return base
+    const seen = new Set(base.map(item => item.itemId))
+    const merged = [...base]
     for (const item of visibleTranscriptItems) {
-      if (!seen.has(item.itemId)) {
-        seen.add(item.itemId)
-        merged.push(item)
-      }
+      if (item.speakerProvisional || seen.has(item.itemId)) continue
+      seen.add(item.itemId)
+      merged.push(item)
     }
     return merged
   }, [rawTranscriptItems, serverFilteredPage, seeked, visibleTranscriptItems])
@@ -1699,6 +1738,13 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
     const controller = new AbortController()
     const readRevision = ++dayReadRevision.current
     const initialRead = dayRef.current === undefined
+    const claimedStaleToken = pendingStaleOverviewSyncRef.current.scope === dayScope ? pendingStaleOverviewSyncRef.current.token : 0
+    const isStaleOwner = () => claimedStaleToken !== 0
+      && pendingStaleOverviewSyncRef.current.scope === dayScope
+      && pendingStaleOverviewSyncRef.current.token === claimedStaleToken
+    const releaseStale = () => {
+      if (isStaleOwner()) pendingStaleOverviewSyncRef.current = { scope: dayScope, token: 0 }
+    }
     let networkSettled = false
     setDayLoading(initialRead)
     if (initialRead) {
@@ -1735,23 +1781,43 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
     void callArkme<ArkmeRecordingDayPartial>('recordings.day', { dateStamp: selectedDate.getTime(), part: 'transcript', ...(dayWindow ? { window: dayWindow } : {}) }, controller.signal)
       .then(async result => {
         networkSettled = true
-        if (controller.signal.aborted || currentDayScope.current !== dayScope || readRevision !== dayReadRevision.current || mutationRevision !== speakerMutationRevision.current) return
+        if (controller.signal.aborted || currentDayScope.current !== dayScope || readRevision !== dayReadRevision.current || mutationRevision !== speakerMutationRevision.current) {
+          releaseStale()
+          return
+        }
         const merged = mergeRecordingDayParts(dayRef.current, { ...(readPartsRef.current?.scope === dayScope ? readPartsRef.current.value : {}), ...result })
         if (!merged || !result.transcript) throw new Error('录音正文读取不完整')
         const acceptedMetrics = (readPartsRef.current?.scope === dayScope ? readPartsRef.current.value.metrics : undefined)
           ?? result.metrics ?? dayRef.current?.metrics ?? result.transcript.dailyMetrics
         if (!tour.sample && !notificationWindow && acceptedMetrics) cacheRecordingDayTotals(entityAccount, result.dateStamp, acceptedMetrics, timeZone)
         const { day: value, error } = reconcileRecordingDayRefresh(dayRef.current, merged)
-        const refreshPlayback = value.transcript.retainedSnapshot === true && appliedFileBodyRefresh.current !== fileRefreshRevision
+        const isStaleOverviewSync = isStaleOwner() || transcriptSyncRevision !== appliedTranscriptSyncRevision.current
+        const hydratedHasProvisional = dayRef.current?.transcript.retainedSnapshot === true
+          && dayRef.current.transcript.items.some(item => item.speakerProvisional === true)
+        const refreshPlayback = (value.transcript.retainedSnapshot === true && appliedFileBodyRefresh.current !== fileRefreshRevision)
+          || isStaleOverviewSync
+          || hydratedHasProvisional
         const transcript = await pages.refresh(value.transcript, controller.signal, refreshPlayback)
-        if (controller.signal.aborted || currentDayScope.current !== dayScope || readRevision !== dayReadRevision.current || mutationRevision !== speakerMutationRevision.current) return
+        if (controller.signal.aborted || currentDayScope.current !== dayScope || readRevision !== dayReadRevision.current || mutationRevision !== speakerMutationRevision.current) {
+          releaseStale()
+          return
+        }
         appliedFileBodyRefresh.current = fileRefreshRevision
         // Restoring an already-read prefix may outlast a projection/metric read.
         // Publish only the body here, preserving parts that arrived meanwhile.
+        const prevOverviewViewRef = dayRef.current?.transcript.viewRef
+        const prevOverviewPresentationRef = dayRef.current?.transcript.presentationRef
+        const nextTranscript = transcript ?? value.transcript
+        appliedTranscriptSyncRevision.current = transcriptSyncRevision
+        const wasStaleOwner = isStaleOwner()
+        releaseStale()
         setDay(current => mergeRecordingDayParts(current ?? value, {
           ...(current ? {} : readPartsRef.current?.scope === dayScope ? readPartsRef.current.value : {}),
-          dateStamp: value.dateStamp, totalDurationMillis: value.totalDurationMillis, transcript: transcript ?? value.transcript,
+          dateStamp: value.dateStamp, totalDurationMillis: value.totalDurationMillis, transcript: nextTranscript,
         }))
+        if (wasStaleOwner && nextTranscript.viewRef === prevOverviewViewRef && nextTranscript.presentationRef === prevOverviewPresentationRef) {
+          overview.retryAfterSync()
+        }
         // Legacy hosts/test fixtures may return a complete day for this read.
         if (result.summary || result.timeline) publishDayPart({ dateStamp: result.dateStamp, ...(result.summary ? { summary: value.summary } : {}), ...(result.timeline ? { timeline: value.timeline } : {}) })
         setDayRefreshError(error)
@@ -1760,14 +1826,19 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
       })
       .catch(error => {
         networkSettled = true
+        const ownedStale = isStaleOwner()
+        releaseStale()
         if (controller.signal.aborted || currentDayScope.current !== dayScope || readRevision !== dayReadRevision.current) return
+        if (ownedStale) {
+          overview.abortStaleSync()
+        }
         if (error instanceof RecordingViewUpdating) return
         if (dayRef.current) setDayRefreshError(errorMessage(error))
         else setDayError(errorMessage(error))
       })
       .finally(() => { if (!controller.signal.aborted) setDayLoading(false) })
-    return () => { controller.abort() }
-  }, [dayScope, recordingRefreshRevision, fileRefreshRevision, dayRetryRevision, pages.refresh])
+    return () => { controller.abort(); releaseStale() }
+  }, [dayScope, recordingRefreshRevision, fileRefreshRevision, dayRetryRevision, transcriptSyncRevision, pages.refresh])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -1825,7 +1896,12 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
   }, [])
 
   const coverageProcessing = day?.coverage?.intervals.some(range => range.status === 'processing') === true
-  const dayNeedsRefresh = recordingDayNeedsRefresh(day) || pages.updating || filteredPages.updating
+  const overviewHasProvisionalSpeakers = overview.value?.items.some(item => item.speakerProvisional === true) === true
+  const hasProvisionalSpeakers = rawTranscriptItems.some(item => item.speakerProvisional === true)
+    || visibleTranscriptItems.some(item => item.speakerProvisional === true)
+    || overviewHasProvisionalSpeakers
+  overviewProvisionalRef.current = hasProvisionalSpeakers
+  const dayNeedsRefresh = recordingDayNeedsRefresh(day) || pages.updating || filteredPages.updating || hasProvisionalSpeakers
   useEffect(() => {
     if (!active || !dayLoaded || (!awaitingCoverageSync && !awaitingAsrInputMetrics && !dayNeedsRefresh && !day?.coverage?.intervals.some(range => range.status === 'processing'))) return
     const controller = new AbortController()
@@ -1834,39 +1910,50 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
     const poll = async () => {
       if (controller.signal.aborted) return
       attempts += 1
-      const readRevision = ++dayReadRevision.current
       const mutationRevision = speakerMutationRevision.current
+      let readRevision: number | undefined
       try {
         let latest = dayRef.current
         if (!latest) return
         const prevViewRef = latest.transcript.viewRef
         const prevPresentationRef = latest.transcript.presentationRef
+        const staleSyncOwnsTranscript = pendingStaleOverviewSyncRef.current.scope === dayScope && pendingStaleOverviewSyncRef.current.token !== 0
         const requested = new Set<import('../types.js').ArkmeRecordingDayPart>()
-        if (pages.updating || filteredPages.updating || awaitingCoverageSync || awaitingAsrInputMetrics || latest.transcript.processingCount > 0 || (latest.transcript.captureCoverage?.receiving ?? 0) > 0) requested.add('transcript')
+        if (!staleSyncOwnsTranscript && (pages.updating || filteredPages.updating || awaitingCoverageSync || awaitingAsrInputMetrics || hasProvisionalSpeakers || latest.transcript.processingCount > 0 || (latest.transcript.captureCoverage?.receiving ?? 0) > 0)) requested.add('transcript')
         if (latest.summary.state === 'processing') requested.add('summary')
         if (latest.timeline.state === 'processing') requested.add('timeline')
         if (coverageProcessing || awaitingCoverageSync) requested.add('coverage')
         if (awaitingAsrInputMetrics) requested.add('metrics')
-        if (!requested.size) requested.add('transcript')
+        if (!requested.size && !staleSyncOwnsTranscript) requested.add('transcript')
+        if (!requested.size) {
+          timer = setTimeout(() => { void poll() }, 1500)
+          return
+        }
+        // Only advance dayReadRevision when this poll actually reads transcript, so
+        // summary/timeline/coverage/metrics polling never cancels an in-flight targeted transcript sync.
+        if (requested.has('transcript')) {
+          readRevision = ++dayReadRevision.current
+        }
         let failure = ''
         await Promise.all([...requested].map(async part => {
           try {
             const result = await callArkme<ArkmeRecordingDayPartial>('recordings.day', {
               dateStamp: selectedDate.getTime(), part, ...(dayWindow ? { window: dayWindow } : {}),
             }, controller.signal)
-            if (controller.signal.aborted || currentDayScope.current !== dayScope || readRevision !== dayReadRevision.current || mutationRevision !== speakerMutationRevision.current) return
+            if (controller.signal.aborted || currentDayScope.current !== dayScope || (part === 'transcript' && readRevision !== dayReadRevision.current) || mutationRevision !== speakerMutationRevision.current) return
             const merged = mergeRecordingDayParts(latest, result)
             if (!merged) return
             const reconciled = reconcileRecordingDayRefresh(latest, merged)
             failure ||= reconciled.error
             if (part === 'transcript' && result.transcript) {
-              const transcript = await pages.refresh(reconciled.day.transcript, controller.signal)
+              const transcript = await pages.refresh(reconciled.day.transcript, controller.signal, false)
               if (controller.signal.aborted || currentDayScope.current !== dayScope || readRevision !== dayReadRevision.current || mutationRevision !== speakerMutationRevision.current) return
               latest = { ...(latest ?? reconciled.day), totalDurationMillis: reconciled.day.totalDurationMillis, transcript: transcript ?? reconciled.day.transcript }
               setDay(current => current ? { ...current, transcript: latest!.transcript, totalDurationMillis: latest!.totalDurationMillis } : latest)
               // Only force-retry the filtered page when the base transcript refs stayed identical
-              // (when viewRef/presentationRef changed, useRecordingOriginFilter refreshes automatically once).
-              if (filteredPages.updating && latest.transcript.viewRef === prevViewRef && latest.transcript.presentationRef === prevPresentationRef) {
+              // and no filtered read is already in flight (avoid cancelling slow multi-page restores).
+              const filteredHasProvisional = originSpeakerSyncRef.current.serverFilteredPage?.items.some(item => item.speakerProvisional === true) === true
+              if (!originFilterLoading && (filteredPages.updating || filteredHasProvisional) && latest.transcript.viewRef === prevViewRef && latest.transcript.presentationRef === prevPresentationRef) {
                 retryOriginFilter()
               }
             } else {
@@ -1878,26 +1965,28 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
             }
             setSummaryVersionId(current => notificationWindow && current === ui.recordingTarget?.summary?.versionId ? current : reconcileRecordingVersionId(current, latest!.summary.items))
             setTimelineVersionId(current => notificationWindow && current === ui.recordingTarget?.timeline?.versionId ? current : reconcileRecordingVersionId(current, latest!.timeline.items))
-          } catch (error) { if (!controller.signal.aborted && !(error instanceof RecordingViewUpdating)) failure ||= errorMessage(error) }
+          } catch (error) {
+            if (!controller.signal.aborted && !(error instanceof RecordingViewUpdating)) failure ||= errorMessage(error)
+          }
         }))
         if (controller.signal.aborted || currentDayScope.current !== dayScope) return
         setDayRefreshError(failure)
-        if (readRevision !== dayReadRevision.current || mutationRevision !== speakerMutationRevision.current) {
+        if ((readRevision !== undefined && readRevision !== dayReadRevision.current) || mutationRevision !== speakerMutationRevision.current) {
           timer = setTimeout(() => { void poll() }, 1500); return
         }
         const latestMetrics = (readPartsRef.current?.scope === dayScope ? readPartsRef.current.value.metrics : undefined)
           ?? latest?.metrics ?? latest?.transcript.dailyMetrics
-        if (latest && (pages.updating || filteredPages.updating || failure || awaitingCoverageSync || (latestMetrics?.asrInputPendingCount ?? 0) > 0 || recordingDayNeedsRefresh(latest) || latest.coverage?.intervals.some(range => range.status === 'processing'))) {
+        if (latest && (pages.updating || filteredPages.updating || failure || awaitingCoverageSync || (latestMetrics?.asrInputPendingCount ?? 0) > 0 || latest.transcript.items.some(item => item.speakerProvisional === true) || overviewProvisionalRef.current || recordingDayNeedsRefresh(latest) || latest.coverage?.intervals.some(range => range.status === 'processing'))) {
           timer = setTimeout(() => { void poll() }, attempts < 90 ? failure ? 5000 : 3000 : 15000)
         }
       } catch (error) {
-        if (!controller.signal.aborted && currentDayScope.current === dayScope && readRevision === dayReadRevision.current) setDayRefreshError(errorMessage(error))
+        if (!controller.signal.aborted && currentDayScope.current === dayScope && (readRevision === undefined || readRevision === dayReadRevision.current)) setDayRefreshError(errorMessage(error))
         if (!controller.signal.aborted) timer = setTimeout(() => { void poll() }, attempts < 90 ? 5_000 : 15_000)
       }
     }
     timer = setTimeout(() => { void poll() }, 1_500)
     return () => { controller.abort(); if (timer !== undefined) clearTimeout(timer) }
-  }, [active, dayLoaded, awaitingCoverageSync, awaitingAsrInputMetrics, coverageProcessing, dayNeedsRefresh, selectedDate, auth.auth?.userId, auth.auth?.environment, pages.refresh, pages.updating, filteredPages.updating, recordingRefreshRevision, fileRefreshRevision, dayWindow, dayRetryRevision])
+  }, [active, dayLoaded, awaitingCoverageSync, awaitingAsrInputMetrics, coverageProcessing, hasProvisionalSpeakers, dayNeedsRefresh, selectedDate, auth.auth?.userId, auth.auth?.environment, pages.refresh, pages.updating, filteredPages.updating, recordingRefreshRevision, fileRefreshRevision, dayWindow, dayRetryRevision])
 
   const appliedSummaryTarget = useRef<typeof ui.recordingTarget>()
   const [missingSummaryTarget, setMissingSummaryTarget] = useState<typeof ui.recordingTarget>()
@@ -1952,7 +2041,7 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
   const monthDates = useMemo(() => monthCalendarCells(visibleMonth), [visibleMonth])
   const selectedSummary = exactTargetActive && ui.recordingTarget?.window && ui.recordingTarget.summary?.versionId && summaryVersionId === ui.recordingTarget.summary.versionId ? exactTargetVersion?.version ?? undefined : summarySection?.items.find(version => version.id === summaryVersionId && version.selectable)
   const selectedTimeline = exactTargetActive && ui.recordingTarget?.window && ui.recordingTarget.timeline?.versionId && timelineVersionId === ui.recordingTarget.timeline.versionId ? exactTargetVersion?.version ?? undefined : timelineSection?.items.find(version => version.id === timelineVersionId && version.selectable)
-  const interactionRows: TranscriptInteractionRow[] = useMemo(() => visibleTranscriptItems.map(item => ({ id: item.itemId, text: item.text, speaker: item.speakerLabel, at: item.startAtMillis, playable: !!recordingItemPlaybackRef(item), ...(item.itemRef&&item.privateViewVersion?{viewRef:JSON.stringify({kind:"recording",itemRef:item.itemRef}),sourceVersion:item.privateViewVersion}:{}),...(item.itemRef?{excerptOrigin:{kind:'recording' as const,itemRef:item.itemRef}}:{}) })), [visibleTranscriptItems])
+  const interactionRows: TranscriptInteractionRow[] = useMemo(() => visibleTranscriptItems.map(item => ({ id: item.itemId, text: item.text, speaker: item.speakerProvisional === true ? tr('待识别') : item.speakerLabel, at: item.startAtMillis, playable: !!recordingItemPlaybackRef(item), ...(item.itemRef&&item.privateViewVersion?{viewRef:JSON.stringify({kind:"recording",itemRef:item.itemRef}),sourceVersion:item.privateViewVersion}:{}),...(item.itemRef?{excerptOrigin:{kind:'recording' as const,itemRef:item.itemRef}}:{}) })), [visibleTranscriptItems])
   const transcriptInteraction = useTranscriptInteractions({ scope: `recording:${selectedDate.getTime()}`, rows: interactionRows,
     enabled: transcriptActive && !tour.sample,
     preferUnreadRows: true,
@@ -2128,26 +2217,27 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
     }, signal), signal)
     if (scope !== dayScopeRef.current || page.viewRef !== first.viewRef || first.viewRef !== dayRef.current?.transcript.viewRef) throw new DOMException('录音内容已变化，请重新打开核对', 'AbortError')
     signal.throwIfAborted()
-    reviewBodies.current = { scope, viewRef: page.viewRef, items: page.items }
-    return page.items
+    const editableItems = page.items.filter(item => !item.speakerProvisional)
+    reviewBodies.current = { scope, viewRef: page.viewRef, items: editableItems }
+    return editableItems
   }, [dayScope])
   const overviewSpeakerRequest = useRef(0)
   useEffect(() => { overviewSpeakerRequest.current++; overviewSpeakerController.current?.abort(); reviewBodies.current = undefined; setOverviewSpeakerLoading(false) }, [dayScope, day?.transcript.viewRef])
   useEffect(() => { if (!editingSpeaker && !overviewSpeakerLoading) reviewBodies.current = undefined }, [editingSpeaker, overviewSpeakerLoading])
   useEffect(() => () => { overviewSpeakerController.current?.abort() }, [])
   const openOverviewSpeaker = async (target: RecordingTimelineItem, anchor: RecordingSpeakerPopoverAnchor, review: boolean) => {
-    if (!target.itemRef && target.playable === false) return
+    if (target.speakerProvisional === true || (!target.itemRef && target.playable === false)) return
     tour.finish(false)
     const request = ++overviewSpeakerRequest.current, scope = dayScopeRef.current, view = dayRef.current?.transcript.viewRef
     overviewSpeakerController.current?.abort()
     const controller = new AbortController(); overviewSpeakerController.current = controller
     setOverviewSpeakerLoading(true)
     try {
-      const loaded = dayRef.current?.transcript.items.find(item => item.itemId === target.itemId && item.itemRef !== '')
-        ?? seekWindowRef.current?.state?.items.find(item => item.itemId === target.itemId && item.itemRef !== '')
+      const loaded = dayRef.current?.transcript.items.find(item => item.itemId === target.itemId && item.itemRef !== '' && !item.speakerProvisional)
+        ?? seekWindowRef.current?.state?.items.find(item => item.itemId === target.itemId && item.itemRef !== '' && !item.speakerProvisional)
       const items = loaded ? [loaded] : await loadSpeakerReviewItems(controller.signal)
       if (controller.signal.aborted || scope !== dayScopeRef.current || request !== overviewSpeakerRequest.current || dayRef.current?.transcript.viewRef !== view) return
-      const item = items.find(item => item.itemId === target.itemId && item.itemRef !== '')
+      const item = items.find(item => item.itemId === target.itemId && item.itemRef !== '' && !item.speakerProvisional)
       if (item) setEditingSpeaker({ item, anchor, initialBatchUpdate: true, initialReview: review })
       else setExportNotice(tr('片段已更新，请等待全天概览更新后重试'))
     } catch (error) { if (!controller.signal.aborted) setExportNotice(errorMessage(error)) }
@@ -2472,7 +2562,7 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
   }
 
   const openTranscriptSpeaker = (item: ArkmeRecordingWorkbenchItem, event: MouseEvent<HTMLButtonElement>) => {
-    if (!workbenchEnabled) return
+    if (!workbenchEnabled || item.speakerProvisional === true) return
     const rect = event.currentTarget.getBoundingClientRect()
     if (speakerFeedback?.itemId !== item.itemId) setSpeakerFeedback(undefined)
     setEditingSpeaker(current => current?.item.itemRef === item.itemRef ? undefined : {
@@ -2520,7 +2610,7 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
 
   const renderSeekedTranscript = () => {
     if (!seeked) return null
-    const items = seeked.items
+    const items = visibleTranscriptItems
     const focusedItem = items.find(item => item.itemId === seeked.focusItemId)
     return <section aria-label={tr('已跳转的时间片段')} data-recording-seeked-transcript>
       <div data-recording-seek-banner style={{ ...styles.overviewStatus, position: 'sticky', top: 0, zIndex: 2, background: colors.base, justifyContent: 'space-between', padding: '8px 14px', borderBottom: `1px solid ${colors.border}` }}>
@@ -2786,7 +2876,7 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
       if (activeOriginFilterError !== null) { setExportNotice(tr('按设备来源筛选失败，请重试或恢复全部来源后再导出')); return }
       if (awaitingServerOriginFilter || originFilterLoading) { setExportNotice(tr('正在筛选设备来源，请稍后重试')); return }
       setExportNotice('')
-      await transcriptExport.run(page => downloadText(filterItemsByOrigin(page.items).map(item => `${item.speakerLabel} [${timeLabel(item.startAtMillis)}]\n${item.text}`).join('\n\n')))
+      await transcriptExport.run(page => downloadText(filterItemsByOrigin(page.items).map(item => `${item.speakerProvisional === true ? tr('待识别') : item.speakerLabel} [${timeLabel(item.startAtMillis)}]\n${item.text}`).join('\n\n')))
       return
     }
     downloadText(activeTab === 'summary' ? selectedSummary?.content ?? '' : selectedTimeline?.content ?? '')
@@ -2935,7 +3025,8 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
       </div> : <>
       {!selectionMode && <div style={styles.dayTimeline} data-recording-day-overview>{workbenchEnabled && <RecordingTranscriptTimeline key={dayScope} transcriptRoot={transcriptRootRef} readingItems={visibleTranscriptItems} followTranscript={active && activeTab === 'transcript' && !tour.sample && !dayLoading} onNavigateAtMillis={navigateTranscript} arrangementEntry={!tour.sample && <RecordingDayArrangements dateStamp={selectedDate.getTime()} timeZone={timeZone} accountScope={auth.auth?.status === 'authenticated' ? `${auth.auth.environment}:${auth.auth.userId}` : ''} active={active && ui.mode === 'recordings' && !dayLoading} refreshRevision={`${recordingRefreshRevision}:${fileRefreshRevision}`} />} items={overview.value?.items ?? (activeOriginKeys === null ? transcriptItems : rawTranscriptItems)} coverage={coverage} visibleOriginKeys={showOriginIndicators ? activeOriginKeys : null} {...(showOriginIndicators ? { originSlotByKey, originVisualByKey: originVisuals.byKey } : {})} dailyMetrics={displayedMetrics} metricsLoading={!parts?.metrics && !day?.metrics && dayLoading} textCountLoading={dayLoading || (!!day?.transcript.nextCursor && !overview.value)} coverageState={dayCoverage?.state ?? 'partial'} dayStartMillis={dayWindow?.dateStamp ?? selectedDate.getTime()} {...(dayWindow ? { dayEndMillis: dayWindow.endStamp } : {})} loading={dayLoading || (overview.loading && !overview.value)} emptyState={emptyDay} onEditSpeaker={(item, anchor) => { void openOverviewSpeaker(item, anchor, false) }} onReviewSpeaker={(item, anchor) => { void openOverviewSpeaker(item, anchor, true) }} onImportAudio={() => { tour.finish(false); onOpenRecordingImport(selectedDate.getTime()) }} {...(selectedTimelineMillis === undefined ? {} : { playheadMillis: selectedTimelineMillis })} isPlaying={playback.isPlaying} hasActivePlayback={!!playback.activeItemRef} playbackLoading={playback.isLoading} onSelectAtMillis={value => { tour.finish(false); void navigateTranscript(value, true) }} onTogglePlayback={() => { tour.finish(false); if (playback.activeItemRef || playback.isLoading) void playback.toggle(); else { const targetMillis = selectedTimelineMillis ?? visibleTranscriptItems[0]?.startAtMillis; if (targetMillis !== undefined) void selectTranscriptTime(targetMillis, true) } }} />}{workbenchEnabled && playback.isLoading && <div role="status" style={{ color: colors.secondary, fontSize: 12 }}>{tr("录音加载中…")}</div>}{workbenchEnabled && playback.error !== '' && <div style={styles.error} role="alert">{playback.error}</div>}
       <div style={styles.overviewNotices} data-recording-overview-notices>
-      {!tour.sample && overview.loading && !dayLoading && <div role="status" style={styles.overviewStatus}><CircleNotch size={12} className="arkme-icon-spin" aria-hidden />{tr('正在读取全天时间轴与说话人…')}</div>}
+      {!tour.sample && (overview.loading || overview.staleUpdating) && !dayLoading && <div role="status" style={styles.overviewStatus}><CircleNotch size={12} className="arkme-icon-spin" aria-hidden />{tr(overview.staleUpdating ? '转写持续更新中，正在同步最新内容…' : '正在读取全天时间轴与说话人…')}</div>}
+      {!tour.sample && !overview.error && overview.staleNotice && <div role="status" style={styles.overviewStatus}>{tr(overview.staleNotice)} <button type="button" onClick={() => { overview.prepareManualSync(); pendingStaleOverviewSyncRef.current = { scope: dayScope, token: ++staleOverviewSyncSeqRef.current }; setTranscriptSyncRevision(value => value + 1) }}>{tr('重新读取全天概览')}</button></div>}
       {!tour.sample && overview.error && <div role="alert" style={styles.error}>{tr('全天概览读取失败：{v0}', { v0: overview.error })} <button type="button" onClick={() => setDayRetryRevision(value => value + 1)}>{tr('重新读取全天概览')}</button></div>}
       {overviewSpeakerLoading && <div role="status" style={styles.overviewStatus}>{tr('正在读取说话人片段…')}</div>}
       </div></div>}

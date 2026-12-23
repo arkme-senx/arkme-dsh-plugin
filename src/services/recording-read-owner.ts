@@ -20,7 +20,7 @@ export interface RecordingOwnerFact {
   origin?: RawAudioRecordingOrigin
   fileName?: string
 }
-export interface RecordingOwnerSpeaker { reference: string; userId?: number; label: string; kind: string }
+export interface RecordingOwnerSpeaker { reference: string; userId?: number; label: string; kind: string; provisional?: boolean }
 export interface RecordingSpeakerEdit {
   start: number; end: number; revision: string; formalSpeakerId: string; sourceNumber: number; assignmentNumber: number; partitionId: string
 }
@@ -126,7 +126,12 @@ function speaker(value: unknown): RecordingOwnerSpeaker {
   const reference = row.reference === undefined ? '' : text(row.reference)
   const kind = text(row.kind)
   if (reference !== '' && !speakerID.test(reference) || !['unknown', 'named', 'anonymous', 'user'].includes(kind)) return invalid()
-  return { reference, kind, label: text(row.label), ...(row.user_id === undefined || row.user_id === 0 ? {} : { userId: integer(row.user_id, 1) }) }
+  if (row.provisional !== undefined && typeof row.provisional !== 'boolean') return invalid()
+  return {
+    reference, kind, label: text(row.label),
+    ...(row.user_id === undefined || row.user_id === 0 ? {} : { userId: integer(row.user_id, 1) }),
+    ...(row.provisional === true ? { provisional: true } : {}),
+  }
 }
 function speakerEdit(value: unknown): RecordingSpeakerEdit | undefined {
   if (value === undefined) return undefined

@@ -9,6 +9,8 @@ import { RECORDING_IMPORT_CONTRACT_VERSION } from '../recording-workflow-contrac
 import { recordingBatchOffset } from '../recording-import-identity.js'
 import {
   RecordingImportContractError,
+  type RecordingImportBusinessState,
+  type RecordingImportBusinessStatus,
   type RecordingImportJob,
   type RecordingImportOwnerProgress,
   type RecordingImportOwnerSession,
@@ -129,16 +131,41 @@ function importProgress(value: unknown, observedAtMillis: number): PublicRecordi
   }
 }
 
+const BUSINESS_STATUS_STATES = new Set<RecordingImportBusinessState>([
+  'syncing',
+  'incomplete',
+  'processing',
+  'quota_paused',
+  'partial',
+  'failed',
+  'completed',
+])
+
+function parseBusinessStatus(value: unknown): RecordingImportBusinessStatus | undefined {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const raw = value as Record<string, unknown>
+  const state = stringValue(raw.state).trim() as RecordingImportBusinessState
+  if (!BUSINESS_STATUS_STATES.has(state)) return undefined
+  const rawPercent = optionalIntegerValue(raw.progress_percent)
+  const progressPercent = state === 'processing' && rawPercent !== undefined && rawPercent >= 1 && rawPercent <= 95
+    ? rawPercent
+    : undefined
+  return {
+    state,
+    ...(progressPercent === undefined ? {} : { progressPercent }),
+  }
+}
+
 function ownerDisplayStatus(values: readonly number[]): RecordingImportOwnerProgress['displayStatus'] {
   const statuses = values.filter(value => Number.isSafeInteger(value) && value >= 1 && value <= 6)
   if (statuses.length === 0) return undefined
   const active = statuses.filter(value => value <= 4)
   if (active.length > 0) {
-    switch (Math.min(...active)) {
-      case 1: return 'speaker-waiting'
-      case 2: return 'speaker-recognizing'
+    if (active.includes(4)) return 'transcribing'
+    if (active.includes(2)) return 'speaker-recognizing'
+    switch (Math.max(...active)) {
       case 3: return 'transcript-waiting'
-      case 4: return 'transcribing'
+      case 1: return 'speaker-waiting'
     }
   }
   const completedCount = statuses.filter(value => value === 5).length
@@ -438,8 +465,10 @@ export class AudioRecordingImportGateway implements RecordingImportGateway, Reco
           status => status >= 1 && status <= 6,
         )
         const displayStatus = statusesValid ? ownerDisplayStatus(parsedStatuses) : 'unavailable'
+        const businessStatus = parseBusinessStatus(owner.business_status)
         const progress = importProgress(owner.import_progress, observedAtMillis)
         result.set(sessionId, {
+          ...(businessStatus === undefined ? {} : { businessStatus }),
           ...(displayStatus === undefined ? {} : { displayStatus }),
           ...(rawStatuses.some(child => objectValue(child).quota_status === 'recording_service_unavailable') ? { serviceUnavailable: true } : {}),
           ...(rawStatuses.some(child => objectValue(child).quota_status === 'recording_transcription_quota_exhausted') ? {

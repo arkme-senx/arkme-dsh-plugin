@@ -35,20 +35,34 @@ export function mergeRecordingFiles(history: readonly RecordingFile[], current: 
 
 const labels: Record<RecordingImportDisplayStatus, string> = {
   incomplete: '部分录音未收齐', paused: '已暂停', preparing: '待上传', uploading: '上传中', accepted: '已上传',
-  processing: '处理中', waiting: '等待处理', 'speaker-waiting': '等待识别说话人',
-  'speaker-recognizing': '识别说话人中', 'transcript-waiting': '等待转写', transcribing: '转写中',
+  processing: '处理中', waiting: '处理中', 'speaker-waiting': '处理中',
+  'speaker-recognizing': '处理中', 'transcript-waiting': '处理中', transcribing: '转写中',
   completed: '已完成', partial: '部分完成', failed: '失败', cancelled: '已取消', unavailable: '状态暂不可用',
+}
+function processingProgressLabel(file: RecordingFile): string | undefined {
+  if (file.status !== 'processing' || typeof file.progress !== 'number' || !Number.isFinite(file.progress)) return undefined
+  const pct = Math.round(file.progress * 100)
+  if (pct < 1 || pct > 95) return undefined
+  return tr('处理中 · {v0}%', { v0: String(pct) })
 }
 /** Receipt counts are internal delivery facts, not transfer progress. Keep
  * actionable failures/pauses while presenting an ongoing delivery simply. */
 export function recordingTaskStatusLabel(file: RecordingFile): string {
+  const progressLabel = processingProgressLabel(file)
+  if (progressLabel !== undefined) return progressLabel
   if ('delivery' in file && file.delivery) {
     if (file.delivery.coverage === 'receiving' && file.status === 'accepted') return '上传中'
     if (file.delivery.coverage === 'interrupted' && file.status === 'incomplete') return '部分录音未收齐'
   }
   return file.statusDetail
 }
-export const recordingFileStatusLabel = (file: RecordingFile) => ('delivery' in file && file.delivery ? recordingTaskStatusLabel(file) : labels[file.status]) ?? '状态暂不可用'
+export const recordingFileStatusLabel = (file: RecordingFile) => {
+  const progressLabel = processingProgressLabel(file)
+  if (progressLabel !== undefined) return progressLabel
+  if (file.status === 'paused' && file.statusDetail.includes('额度不足')) return '额度不足已暂停'
+  if (file.status === 'uploading' && file.statusDetail === '同步中') return '同步中'
+  return ('delivery' in file && file.delivery ? recordingTaskStatusLabel(file) : labels[file.status]) ?? '状态暂不可用'
+}
 
 export const recordingFileDisplayEnd = (file: RecordingFile): number | null =>
   'delivery' in file && file.delivery ? file.delivery.displayEndAt : file.endAtMillis
