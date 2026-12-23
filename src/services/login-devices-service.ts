@@ -2,6 +2,45 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID }
 import type { LoginDeviceRequest, LoginDeviceResult, LoginDevice, DeviceOperation } from '../login-devices-contract.js'
 import { ArkmePluginError, type ServiceRuntime } from './service.js'
 
+export type SystemAccountTransportTarget = 'auth' | 'openapi' | 'push'
+
+export type SystemAccountTransportRequest =
+  | { action: 'context'; expectedUserId?: number }
+  | {
+    action: 'post'
+    target: SystemAccountTransportTarget
+    path: string
+    body?: Record<string, unknown>
+    includeDeviceInstance?: boolean
+    rawJson?: boolean
+    timeoutMs?: number
+    expectedUserId?: number
+  }
+
+export interface SystemAccountTransportResponse {
+  environment: string
+  userId: number
+  clientId: number
+  deviceInstanceId?: string
+  status: number
+  data: Record<string, unknown>
+}
+
+const ALLOWED_SYSTEM_ACCOUNT_PATH_RE = /^\/(?:api\/v1|oauth)\/[A-Za-z0-9/_-]+$/
+
+function parseJwtClientId(accessToken: string): number {
+  try {
+    const parts = accessToken.split('.')
+    if (parts.length < 2) return 0
+    const claims = JSON.parse(Buffer.from(parts[1] ?? '', 'base64url').toString('utf8')) as Record<string, unknown>
+    const raw = claims.client_id ?? claims.clientId
+    const parsed = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw) : 0
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0
+  } catch {
+    return 0
+  }
+}
+
 type Ref = { scope: string; type: 'device' | 'cursor' | 'ticket'; expires: number; value: Record<string, unknown> }
 const invalid = () => new ArkmePluginError('login-devices-invalid', '设备状态已变化，请刷新后重试', false, 409)
 function object(raw: unknown): Record<string, unknown> {
@@ -154,6 +193,174 @@ export class LoginDevicesService {
         return { accountScope: scope, name: text(d.name, 120), messages: raw.messages, calls: raw.calls, supported: raw.supported, revision: integer(raw.revision) }
       }
       default: throw invalid()
+    }
+  }
+
+  /**
+   * Authenticated multi-service transport backing the verified `account-devices` System MiniApp bridge.
+   * Reuses the active account session, automatic 401 refresh, and bound desktop `device_control` instance ID.
+   */
+  async systemAccountTransport(
+    request: SystemAccountTransportRequest,
+    resolveDeviceInstanceId: (userId: number) => string | undefined,
+    signal?: AbortSignal,
+  ): Promise<SystemAccountTransportResponse> {
+    let session = await this.runtime.requireSession()
+    if (request.expectedUserId !== undefined && request.expectedUserId > 0 && session.userId !== request.expectedUserId) {
+      throw new ArkmePluginError('login-devices-account-changed', '账号已切换，请重新打开设备管理', false, 409)
+    }
+    const clientId = parseJwtClientId(session.accessToken)
+    const deviceInstanceId = resolveDeviceInstanceId(session.userId)?.trim() || undefined
+    if (request.action === 'context') {
+      return {
+        environment: this.runtime.config.environment,
+        userId: session.userId,
+        clientId,
+        ...(deviceInstanceId ? { deviceInstanceId } : {}),
+        status: 200,
+        data: {},
+      }
+    }
+
+    const cleanPath = request.path.trim()
+    if (!ALLOWED_SYSTEM_ACCOUNT_PATH_RE.test(cleanPath) || cleanPath.includes('..')) {
+      throw new ArkmePluginError('system-account-invalid-path', '非法的账号设备接口路径', false, 400)
+    }
+    const env = this.runtime.config.environment
+    const baseUrl = (
+      request.target === 'auth'
+        ? this.runtime.config.authBaseUrl
+        : request.target === 'openapi'
+          ? (this.runtime.config.openApiBaseUrl?.trim() || (env === 'prod' ? 'https://openapi.jotmo.cc' : 'https://jotmo-openapi.senguo.me'))
+          : (this.runtime.config.pushBaseUrl?.trim() || (env === 'prod' ? 'https://push.jotmo.cc' : 'https://jotmo-push.senguo.me'))
+    ).replace(/\/+$/, '')
+    const url = `${baseUrl}${cleanPath}`
+    const timeoutMs = Math.max(2_000, Math.min(20_000, request.timeoutMs ?? 10_000))
+    const payloadJson = JSON.stringify(request.body ?? {})
+
+    const executeOnce = async (accessToken: string, userId: number) => {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      }
+      if (request.includeDeviceInstance) {
+        const inst = resolveDeviceInstanceId(userId)?.trim()
+        if (inst) {
+          headers['X-Jotmo-Device-Instance'] = inst
+          headers['X-Jotmo-Expected-User-Id'] = String(userId)
+        }
+      }
+      const timeoutSignal = AbortSignal.timeout(timeoutMs)
+      const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
+      return await this.runtime.fetchImpl(url, {
+        method: 'POST',
+        headers,
+        body: payloadJson,
+        signal: combinedSignal,
+      })
+    }
+
+    let response = await executeOnce(session.accessToken, session.userId)
+    if (response.status === 401) {
+      session = await this.runtime.refreshAccessToken(session, signal)
+      if (request.expectedUserId !== undefined && request.expectedUserId > 0 && session.userId !== request.expectedUserId) {
+        throw new ArkmePluginError('login-devices-account-changed', '账号已切换，请重新打开设备管理', false, 409)
+      }
+      response = await executeOnce(session.accessToken, session.userId)
+    }
+
+    const activeAfter = await this.runtime.accountScopedSession().catch(() => undefined)
+    if (
+      (activeAfter !== undefined && activeAfter.userId !== session.userId) ||
+      (request.expectedUserId !== undefined && request.expectedUserId > 0 && activeAfter === undefined)
+    ) {
+      throw new ArkmePluginError('login-devices-account-changed', '账号已切换，请重新打开设备管理', false, 409)
+    }
+
+    const updatedClientId = parseJwtClientId(session.accessToken) || clientId
+    const updatedInstanceId = resolveDeviceInstanceId(session.userId)?.trim() || deviceInstanceId
+
+    if (request.rawJson) {
+      if (response.status === 204) {
+        return {
+          environment: env,
+          userId: session.userId,
+          clientId: updatedClientId,
+          ...(updatedInstanceId ? { deviceInstanceId: updatedInstanceId } : {}),
+          status: 204,
+          data: {},
+        }
+      }
+      const textBody = await response.text().catch(() => '')
+      let parsed: unknown = {}
+      if (textBody.trim() !== '') {
+        try {
+          parsed = JSON.parse(textBody)
+        } catch {
+          if (!response.ok) {
+            throw new ArkmePluginError('system-account-http-error', `请求失败（HTTP ${response.status}）`, response.status >= 500, response.status)
+          }
+          throw new ArkmePluginError('system-account-invalid-json', '服务返回了无法解析的数据', false, 502)
+        }
+      }
+      if (!response.ok) {
+        const msg = parsed && typeof parsed === 'object' && typeof (parsed as Record<string, unknown>).message === 'string'
+          ? String((parsed as Record<string, unknown>).message)
+          : `请求失败（HTTP ${response.status}）`
+        throw new ArkmePluginError('system-account-http-error', msg, response.status >= 500, response.status)
+      }
+      const dataObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? parsed as Record<string, unknown>
+        : {}
+      return {
+        environment: env,
+        userId: session.userId,
+        clientId: updatedClientId,
+        ...(updatedInstanceId ? { deviceInstanceId: updatedInstanceId } : {}),
+        status: response.status,
+        data: dataObj,
+      }
+    }
+
+    const textBody = await response.text().catch(() => '')
+    let parsed: Record<string, unknown> = {}
+    if (textBody.trim() !== '') {
+      try {
+        const raw = JSON.parse(textBody) as unknown
+        if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+          parsed = raw as Record<string, unknown>
+        }
+      } catch {
+        throw new ArkmePluginError('system-account-invalid-json', `服务响应异常（HTTP ${response.status}）`, response.status >= 500, response.status || 502)
+      }
+    }
+    const envelopeCode = typeof parsed.code === 'number' ? parsed.code : undefined
+    const envelopeMessage = typeof parsed.message === 'string' && parsed.message.trim() !== ''
+      ? parsed.message.trim()
+      : typeof parsed.msg === 'string' && parsed.msg.trim() !== ''
+        ? parsed.msg.trim()
+        : undefined
+    const success = response.ok && (envelopeCode === undefined || envelopeCode === 200 || envelopeCode === 0)
+    if (!success) {
+      const status = !response.ok ? response.status : (envelopeCode === 409 ? 409 : envelopeCode === 404 ? 404 : envelopeCode === 403 ? 403 : 400)
+      throw new ArkmePluginError(
+        status === 409 ? 'system-account-conflict' : 'system-account-upstream-error',
+        envelopeMessage ?? `操作失败（HTTP ${status}）`,
+        status >= 500,
+        status,
+      )
+    }
+    const dataField = parsed.data
+    const dataObj = dataField && typeof dataField === 'object' && !Array.isArray(dataField)
+      ? dataField as Record<string, unknown>
+      : parsed
+    return {
+      environment: env,
+      userId: session.userId,
+      clientId: updatedClientId,
+      ...(updatedInstanceId ? { deviceInstanceId: updatedInstanceId } : {}),
+      status: response.status,
+      data: dataObj,
     }
   }
 }

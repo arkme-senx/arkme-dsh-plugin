@@ -30,6 +30,7 @@ export class DeviceLockService {
   private refreshAgain = false
   private readonly realtime: DeviceControlRealtime
   private realtimeUserId: number | undefined
+  private realtimeSessionId: string | undefined
   constructor(private readonly runtime: ServiceRuntime, private readonly localLogout: (expected: ArkmeSessionCredentials) => Promise<unknown>,
     private readonly config: ArkmeDesktopBridgeConfig | undefined = arkmeDesktopBridgeConfigFromEnv(process.env),
     private readonly onLoginDevicesChanged?: (state: { accountScope: string; connected: boolean }) => void) {
@@ -46,6 +47,11 @@ export class DeviceLockService {
       accountScope: `${this.runtime.config.environment}:${this.realtimeUserId}`,
       connected: this.realtime.connected,
     }
+  }
+  currentSessionId(expectedUserId?: number): string | undefined {
+    if (!this.realtimeSessionId || this.realtimeUserId === undefined) return undefined
+    if (expectedUserId !== undefined && this.realtimeUserId !== expectedUserId) return undefined
+    return this.realtimeSessionId
   }
   peek(): ArkmeDeviceLockSnapshot { return this.state }
   private async bridge(action: ArkmeDesktopBridgeAction, payload: object = {}): Promise<NativeSnapshot> {
@@ -93,7 +99,7 @@ export class DeviceLockService {
       await this.localLogout(session); session = undefined
     }
     if (session === undefined) {
-      this.realtime.close(); this.realtimeUserId = undefined; this.boundToken = ''
+      this.realtime.close(); this.realtimeUserId = undefined; this.realtimeSessionId = undefined; this.boundToken = ''
       native = await this.bridge('device.lock.sync')
       if (native.sessionEnded && await this.runtime.sessionStore.read() === undefined) native = await this.bridge('device.lock.cleanup')
       return this.project(native, false)
@@ -109,7 +115,7 @@ export class DeviceLockService {
       native = await this.bridge('device.lock.bind', { accessToken: session.accessToken, loginKey: loginKey(session) }); this.boundToken = session.accessToken
     }
     if (native.sessionEnded && sameLogin(session, native)) {
-      this.realtime.close(); this.realtimeUserId = undefined; await this.localLogout(session)
+      this.realtime.close(); this.realtimeUserId = undefined; this.realtimeSessionId = undefined; await this.localLogout(session)
       native = await this.bridge('device.lock.cleanup'); this.boundToken = ''; return this.project(native, false)
     }
     // A stopped Host or replaced login must not start a late orphan transport.
@@ -117,6 +123,7 @@ export class DeviceLockService {
     if (this.disposed || current?.userId !== session.userId || current?.refreshToken !== session.refreshToken) return this.project(native, false)
     if (native.sessionId !== undefined) {
       this.realtimeUserId = session.userId
+      this.realtimeSessionId = native.sessionId
       this.realtime.connect(session.userId, native.sessionId, session.accessToken)
     }
     return this.project(native, this.boundToken !== '')
@@ -149,6 +156,6 @@ export class DeviceLockService {
     if (session === undefined || (native.loginKey !== undefined && !sameLogin(session, native))) return false
     this.project(await this.bridge('device.lock.logout', { ...(native.sessionId === undefined ? {} : { sessionId: native.sessionId }), loginKey: loginKey(session) }), true); return true
   }
-  async afterLogout(): Promise<void> { this.realtime.close(); this.realtimeUserId = undefined; this.boundToken = ''; const native = await this.bridge('device.lock.status'); this.project(native.sessionEnded ? await this.bridge('device.lock.cleanup') : native, false) }
-  dispose(): void { this.disposed = true; clearTimeout(this.timer); this.realtime.close(); this.realtimeUserId = undefined; this.boundToken = '' }
+  async afterLogout(): Promise<void> { this.realtime.close(); this.realtimeUserId = undefined; this.realtimeSessionId = undefined; this.boundToken = ''; const native = await this.bridge('device.lock.status'); this.project(native.sessionEnded ? await this.bridge('device.lock.cleanup') : native, false) }
+  dispose(): void { this.disposed = true; clearTimeout(this.timer); this.realtime.close(); this.realtimeUserId = undefined; this.realtimeSessionId = undefined; this.boundToken = '' }
 }
