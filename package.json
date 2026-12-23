@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.141",
+  "version": "3.0.142",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.141 更新",
-      "summary": "release: publish Entity MiniApp desktop platform bridge & align team-phase1 test",
-      "publishedAt": "2026-12-23T14:48:14.959Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.141"
+      "title": "Arkme 插件 3.0.142 更新",
+      "summary": "release: 群聊与团队通道消息头像及已读未读列表支持在线状态角标与整行点击发起私聊",
+      "publishedAt": "2026-12-23T15:59:55.431Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.142"
     },
     "localHistory": {
       "version": 1
