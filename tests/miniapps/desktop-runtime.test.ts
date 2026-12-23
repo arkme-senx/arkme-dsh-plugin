@@ -937,4 +937,121 @@ describe('ArkmeDesktopMiniAppRuntime security & contract', () => {
     expect(bigPulled.files).toContain('big-bundle.js')
     expect(readFileSync(path.join(bigTarget, 'big-bundle.js'), 'utf8').length).toBeGreaterThan(7 * 1024 * 1024)
   })
+
+  it('preserves range="conversation" during cloud preview grant confirmation and returns unmounted preview context', async () => {
+    const signer = makeSignedKeyPair()
+    const extId = 'mp-cccccccccccccccccccccccccccccccc'
+    const srcDir = makeTempDir('arkme-mp-conv-src-')
+    writeSampleMiniApp(srcDir, 1)
+    const baseManifest = JSON.parse(readFileSync(path.join(srcDir, 'manifest.json'), 'utf8')) as Record<string, unknown>
+    writeFileSync(
+      path.join(srcDir, 'manifest.json'),
+      JSON.stringify({
+        ...baseManifest,
+        name: '群待办认领板',
+        description: '群聊底部协同待办小程序',
+        permissions: [
+          { scope: 'conversation:mount', required: true, default_range: 'conversation', reason: '挂载到所选对话底部' },
+          { scope: 'conversation:state', required: true, default_range: 'conversation', reason: '同步对话成员待办' },
+        ],
+        conversation: {
+          supported_kinds: ['direct', 'group'],
+          default_mount_mode: 'selected',
+          collections: { items: { write_policy: 'any_member', delete_policy: 'creator_or_group_owner' } },
+        },
+      }),
+    )
+    const packed = packMiniAppDirectoryToZip(srcDir)
+    const sig = signer.signEnvelope({
+      format_version: 4,
+      artifact_kind: 'arkme-miniapp',
+      extension_id: extId,
+      version: '1.0.0',
+      execution_model: 'arkme-miniapp-webview',
+      artifact_sha256: packed.artifactSha256,
+      manifest_sha256: packed.manifestSha256,
+      published_at: 1700000000000,
+      signing_key_id: signer.keyId,
+    })
+
+    let upsertedGrants: unknown = null
+    const extensionPost = vi.fn(async (apiPath: string, body: Record<string, unknown>) => {
+      if (apiPath === '/api/v1/extensions/resolve-install') {
+        return {
+          extension_id: extId,
+          version: '1.0.0',
+          artifact_kind: 'arkme-miniapp',
+          artifact_url: 'https://cdn.example.com/conv.zip',
+          artifact_sha256: packed.artifactSha256,
+          manifest_sha256: packed.manifestSha256,
+          published_at: 1700000000000,
+          signing_key_id: signer.keyId,
+          signature: sig,
+        } as never
+      }
+      if (apiPath === '/api/v1/miniapps/grants/upsert') {
+        upsertedGrants = body.grants
+        return { ok: true } as never
+      }
+      return { ok: true } as never
+    })
+
+    const runtime = new ArkmeDesktopMiniAppRuntime({
+      extensionPost,
+      runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+      currentUserId: async () => 1001,
+      webPort: 34569,
+      trustedSigningKeys: { [signer.keyId]: signer.pubPem },
+      fetchImpl: (async () => new Response(new Uint8Array(packed.zipBytes), { status: 200 })) as typeof fetch,
+      cacheDirectory: makeTempDir('arkme-mp-conv-cache-'),
+      persistGrantsToDisk: true,
+    })
+    activeRuntimes.push(runtime)
+
+    const session = await runtime.openCloud({ extensionId: extId })
+    expect(session.permissions.map((p) => p.default_range)).toEqual(['conversation', 'conversation'])
+
+    await expect(
+      runtime.confirmGrants({
+        sessionId: session.sessionId,
+        grants: [
+          { scope: 'conversation:mount', range: 'all' },
+          { scope: 'conversation:state', range: 'conversation' },
+        ],
+      }),
+    ).rejects.toThrow(/range="conversation"/)
+
+    const confirmed = await runtime.confirmGrants({
+      sessionId: session.sessionId,
+      grants: [
+        { scope: 'conversation:mount', range: 'conversation' },
+        { scope: 'conversation:state', range: 'conversation' },
+      ],
+    })
+    expect(confirmed.grantsConfirmed).toBe(true)
+    expect(upsertedGrants).toEqual([
+      { scope: 'conversation:mount', range: 'conversation' },
+      { scope: 'conversation:state', range: 'conversation' },
+    ])
+
+    const ctxRes = await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      envelope: { v: 1, type: 'request', id: 'c-ctx', source: 'web', target: 'host', method: 'mp.conversation.getContext', params: {} },
+    })
+    const ctxPayload = ctxRes.reply?.result as { ok: boolean; data: Record<string, unknown> }
+    expect(ctxPayload.ok).toBe(true)
+    expect(ctxPayload.data).toMatchObject({
+      mounted_in_conversation: false,
+      space_id: '',
+    })
+
+    const unsupportedRes = await runtime.handleBridgeCall({
+      sessionId: session.sessionId,
+      envelope: { v: 1, type: 'request', id: 'c-query', source: 'web', target: 'host', method: 'mp.conversation.collection.query', params: { collection: 'items' } },
+    })
+    const errCode =
+      (unsupportedRes.reply?.error as { code?: string } | undefined)?.code ??
+      (unsupportedRes.reply?.result as { error?: { code?: string } } | undefined)?.error?.code
+    expect(errCode).toBe('bridge_unsupported')
+  })
 })
