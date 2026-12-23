@@ -216,7 +216,7 @@ export function ArkmeContactsMiniAppWorkspace({ accountKey, active }: ArkmeConta
           targetKind,
           chatSessionUid: asTrimmedString(payload.chat_session_uid),
           userId: asPositiveInt(payload.user_id) || asPositiveInt(payload.peer_user_id),
-          botId: asPositiveInt(payload.bot_id),
+          botId: asTrimmedString(payload.bot_id) || (asPositiveInt(payload.bot_id) !== undefined ? String(asPositiveInt(payload.bot_id)) : undefined),
           displayName: asTrimmedString(payload.display_name),
         }, signal)
         if (!isStillCurrent()) return { status: 'cancelled' }
