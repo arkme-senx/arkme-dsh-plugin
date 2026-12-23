@@ -24,8 +24,13 @@ import type {
   ArkmeWechatUiCommonGroupFriend,
   ArkmeWechatUiCommonGroupPage,
   ArkmeWechatUiConversation,
+  ArkmeWechatUiConversationCommonGroup,
+  ArkmeWechatUiConversationCommonGroups,
   ArkmeWechatUiConversationDetail,
   ArkmeWechatUiConversationPage,
+  ArkmeWechatUiConversationPhoneEvidence,
+  ArkmeWechatUiConversationPhoneItem,
+  ArkmeWechatUiConversationPhonePage,
   ArkmeWechatUiGroupMember,
   ArkmeWechatUiGroupMemberPage,
   ArkmeWechatUiMessage,
@@ -189,6 +194,10 @@ export class WechatService {
           ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
           ...(signal === undefined ? {} : { signal }),
         })
+      case 'conversationPhones':
+        return await this.listWechatUiConversationPhones(input.conversationRef, signal)
+      case 'conversationCommonGroups':
+        return await this.listWechatUiConversationCommonGroups(input.conversationRef, signal)
       case 'openBoundChat':
         return await this.openBoundChat(input.conversationRef, signal)
     }
@@ -533,6 +542,365 @@ export class WechatService {
       total: numberValue(data.total),
       hasMore,
       ...(hasMore ? { nextCursor: await this.sealWechatCursor(session.userId, scope, nextOffset) } : {}),
+    }
+  }
+
+  private buildPhoneLocationLabel(item: Record<string, unknown>): string | undefined {
+    const direct = optionalString(item.phone_location_label)
+    if (direct !== undefined) return direct
+    const province = optionalString(item.phone_province) ?? ''
+    const city = optionalString(item.phone_city) ?? ''
+    if (province !== '' && city !== '' && province !== city) return `${province} ${city}`
+    if (province !== '') return province
+    if (city !== '') return city
+    return undefined
+  }
+
+  private async listWechatUiConversationPhones(
+    conversationRef: string,
+    signal?: AbortSignal,
+  ): Promise<ArkmeWechatUiConversationPhonePage> {
+    const session = await this.runtime.requireSession()
+    const conversation = await this.openWechatConversationRef(conversationRef, session.userId)
+    const targetSessionKey = conversation.importSessionKey.trim()
+    const merged = new Map<string, ArkmeWechatUiConversationPhoneItem>()
+    const mergedEvidenceKeys = new Map<string, Set<string>>()
+    const evKey = (ev: ArkmeWechatUiConversationPhoneEvidence) =>
+      `${String(ev.sentAtMillis ?? 0)}|${ev.content ?? ''}|${ev.why ?? ''}`
+    const pageLimit = 50
+    const maxPages = 40
+    let offset = 0
+    let hasMore = true
+    let guard = 0
+    while (hasMore && guard < maxPages) {
+      signal?.throwIfAborted()
+      guard += 1
+      const data = await this.runtime.authenticatedRelationPost<Record<string, unknown>>(
+        '/api/v1/entity/wechat-import-phones/list',
+        { limit: pageLimit, offset },
+        session,
+        signal,
+      )
+      const rawPhones = listValue(data.phones)
+      for (const raw of rawPhones) {
+        const item = objectValue(raw)
+        const phone = stringValue(item.phone).trim()
+        if (phone === '') continue
+        const matchedEvidence: ArkmeWechatUiConversationPhoneEvidence[] = []
+        let latestEvMillis = 0
+        for (const rawEv of listValue(item.evidence)) {
+          const ev = objectValue(rawEv)
+          if (stringValue(ev.window_id).trim() !== targetSessionKey) continue
+          const sentAtMillis = optionalNormalizedTimestampMillis(ev.send_at)
+          if (sentAtMillis !== undefined && sentAtMillis > latestEvMillis) {
+            latestEvMillis = sentAtMillis
+          }
+          const why = optionalString(clippedText(ev.why, 200))
+          const content = optionalString(clippedText(ev.content, 500))
+          matchedEvidence.push({
+            ...(why === undefined ? {} : { why }),
+            ...(content === undefined ? {} : { content }),
+            ...(sentAtMillis === undefined ? {} : { sentAtMillis }),
+          })
+        }
+        if (matchedEvidence.length === 0) continue
+        matchedEvidence.sort((left, right) => (right.sentAtMillis ?? 0) - (left.sentAtMillis ?? 0))
+        const itemLastSend = normalizeWechatTimestampMillis(item.last_send_at)
+        const lastSeenAtMillis = latestEvMillis > 0 ? latestEvMillis : itemLastSend
+        const likelyOwner = optionalString(item.likely_owner)
+        const reason = optionalString(clippedText(item.reason, 500))
+        const taskStatus = optionalString(item.task_status)
+        const location = this.buildPhoneLocationLabel(item)
+        const registeredNickname = optionalString(item.registered_nick_name)
+        const confidence = typeof item.confidence === 'number' && Number.isFinite(item.confidence)
+          ? item.confidence
+          : undefined
+        const entry: ArkmeWechatUiConversationPhoneItem = {
+          phone,
+          ...(likelyOwner === undefined ? {} : { likelyOwner }),
+          ...(confidence === undefined ? {} : { confidence }),
+          ...(reason === undefined ? {} : { reason }),
+          ...(taskStatus === undefined ? {} : { taskStatus }),
+          ...(location === undefined ? {} : { location }),
+          ...(item.is_registered === undefined ? {} : { isRegistered: booleanValue(item.is_registered) }),
+          ...(registeredNickname === undefined ? {} : { registeredNickname }),
+          occurrenceCount: matchedEvidence.length,
+          lastSeenAtMillis,
+          evidence: matchedEvidence.slice(0, 5),
+        }
+        const existing = merged.get(phone)
+        if (existing === undefined) {
+          const seenEv = new Set<string>()
+          const uniqueEv: ArkmeWechatUiConversationPhoneEvidence[] = []
+          for (const ev of matchedEvidence) {
+            const key = evKey(ev)
+            if (!seenEv.has(key)) {
+              seenEv.add(key)
+              uniqueEv.push(ev)
+            }
+          }
+          mergedEvidenceKeys.set(phone, seenEv)
+          merged.set(phone, {
+            ...entry,
+            occurrenceCount: seenEv.size,
+            evidence: uniqueEv.slice(0, 5),
+          })
+        } else {
+          const seenEv = mergedEvidenceKeys.get(phone) ?? new Set<string>(existing.evidence.map(evKey))
+          mergedEvidenceKeys.set(phone, seenEv)
+          const combinedEv = [...existing.evidence]
+          for (const ev of matchedEvidence) {
+            const key = evKey(ev)
+            if (!seenEv.has(key)) {
+              seenEv.add(key)
+              combinedEv.push(ev)
+            }
+          }
+          combinedEv.sort((left, right) => (right.sentAtMillis ?? 0) - (left.sentAtMillis ?? 0))
+          const newer = entry.lastSeenAtMillis >= existing.lastSeenAtMillis ? entry : existing
+          const older = newer === entry ? existing : entry
+          merged.set(phone, {
+            phone,
+            ...(newer.likelyOwner ?? older.likelyOwner ? { likelyOwner: newer.likelyOwner ?? older.likelyOwner } : {}),
+            ...(newer.confidence !== undefined || older.confidence !== undefined
+              ? { confidence: newer.confidence ?? older.confidence }
+              : {}),
+            ...(newer.reason ?? older.reason ? { reason: newer.reason ?? older.reason } : {}),
+            ...(newer.taskStatus ?? older.taskStatus ? { taskStatus: newer.taskStatus ?? older.taskStatus } : {}),
+            ...(newer.location ?? older.location ? { location: newer.location ?? older.location } : {}),
+            ...(newer.isRegistered !== undefined || older.isRegistered !== undefined
+              ? { isRegistered: newer.isRegistered ?? older.isRegistered }
+              : {}),
+            ...(newer.registeredNickname ?? older.registeredNickname
+              ? { registeredNickname: newer.registeredNickname ?? older.registeredNickname }
+              : {}),
+            occurrenceCount: seenEv.size,
+            lastSeenAtMillis: Math.max(existing.lastSeenAtMillis, entry.lastSeenAtMillis),
+            evidence: combinedEv.slice(0, 5),
+          })
+        }
+      }
+      const rawNextOffset = numberValue(data.next_offset)
+      const nextOffset = rawNextOffset > offset ? rawNextOffset : offset + rawPhones.length
+      hasMore = data.has_more === true && nextOffset > offset && rawPhones.length > 0
+      offset = nextOffset
+    }
+    const phones = [...merged.values()].sort((left, right) => {
+      if (right.lastSeenAtMillis !== left.lastSeenAtMillis) {
+        return right.lastSeenAtMillis - left.lastSeenAtMillis
+      }
+      return left.phone.localeCompare(right.phone)
+    })
+    return {
+      conversationRef,
+      phones,
+      truncated: hasMore,
+    }
+  }
+
+  private commonGroupLookupCache: {
+    userId: number
+    expiresAtMillis: number
+    friendsByWxid: Map<string, Record<string, unknown>>
+    friendsTruncated: boolean
+    importedGroupByKey: Map<string, { sessionKey: string; name: string; lastSendAtMillis?: number }>
+    groupsTruncated: boolean
+  } | undefined
+
+  private commonGroupLookupInFlight: {
+    userId: number
+    promise: Promise<NonNullable<WechatService['commonGroupLookupCache']>>
+  } | undefined
+
+  private async getCommonGroupLookup(
+    session: Awaited<ReturnType<ServiceRuntime['requireSession']>>,
+    signal?: AbortSignal,
+  ): Promise<NonNullable<WechatService['commonGroupLookupCache']>> {
+    const now = Date.now()
+    const cached = this.commonGroupLookupCache
+    if (cached !== undefined && cached.userId === session.userId && cached.expiresAtMillis > now) {
+      return cached
+    }
+    if (this.commonGroupLookupInFlight !== undefined && this.commonGroupLookupInFlight.userId === session.userId) {
+      return await this.commonGroupLookupInFlight.promise
+    }
+    const buildPromise = (async () => {
+      const friendsByWxid = new Map<string, Record<string, unknown>>()
+      let friendOffset = 0
+      let friendHasMore = true
+      let friendGuard = 0
+      while (friendHasMore && friendGuard < 40) {
+        signal?.throwIfAborted()
+        friendGuard += 1
+        const page = await this.runtime.authenticatedRelationPost<Record<string, unknown>>(
+          '/api/v1/entity/wechat-import-common-groups/list',
+          { limit: 100, offset: friendOffset },
+          session,
+          signal,
+        )
+        const rawFriends = listValue(page.friends)
+        for (const raw of rawFriends) {
+          const item = objectValue(raw)
+          const wxid = stringValue(item.wxid).trim()
+          if (wxid !== '' && !friendsByWxid.has(wxid)) {
+            friendsByWxid.set(wxid, item)
+          }
+        }
+        const rawNext = numberValue(page.next_offset)
+        const nextOffset = rawNext > friendOffset ? rawNext : friendOffset + rawFriends.length
+        friendHasMore = page.has_more === true && nextOffset > friendOffset && rawFriends.length > 0
+        friendOffset = nextOffset
+      }
+
+      const importedGroupByKey = new Map<string, { sessionKey: string; name: string; lastSendAtMillis?: number }>()
+      let convOffset = 0
+      let convHasMore = true
+      let convGuard = 0
+      while (convHasMore && convGuard < 20) {
+        signal?.throwIfAborted()
+        convGuard += 1
+        const page = await this.runtime.authenticatedRelationPost<Record<string, unknown>>(
+          '/api/v1/entity/wechat-import-conversations/list',
+          { limit: 200, offset: convOffset, include_bound: true },
+          session,
+          signal,
+        )
+        const rawConvs = listValue(page.conversations)
+        for (const raw of rawConvs) {
+          const item = objectValue(raw)
+          if (!booleanValue(item.ext_is_group)) continue
+          const sessionKey = stringValue(item.import_session_key).trim()
+          if (sessionKey === '') continue
+          const name = resolveWechatDisplayName(
+            [optionalString(item.remark), optionalString(item.nickname), optionalString(item.name)],
+            '未命名群聊',
+          )
+          const lastSendAtMillis = optionalNormalizedTimestampMillis(item.last_send_at)
+          const meta = {
+            sessionKey,
+            name,
+            ...(lastSendAtMillis === undefined ? {} : { lastSendAtMillis }),
+          }
+          importedGroupByKey.set(sessionKey, meta)
+          const extId = stringValue(item.ext_id).trim()
+          if (extId !== '' && !importedGroupByKey.has(extId)) {
+            importedGroupByKey.set(extId, meta)
+          }
+        }
+        const rawNext = numberValue(page.next_offset)
+        const nextOffset = rawNext > convOffset ? rawNext : convOffset + rawConvs.length
+        convHasMore = page.has_more === true && nextOffset > convOffset && rawConvs.length > 0
+        convOffset = nextOffset
+      }
+      const nextLookup = {
+        userId: session.userId,
+        expiresAtMillis: Date.now() + 30_000,
+        friendsByWxid,
+        friendsTruncated: friendHasMore,
+        importedGroupByKey,
+        groupsTruncated: convHasMore,
+      }
+      this.commonGroupLookupCache = nextLookup
+      return nextLookup
+    })()
+    const inFlightEntry = { userId: session.userId, promise: buildPromise }
+    this.commonGroupLookupInFlight = inFlightEntry
+    try {
+      return await buildPromise
+    } finally {
+      if (this.commonGroupLookupInFlight === inFlightEntry) {
+        this.commonGroupLookupInFlight = undefined
+      }
+    }
+  }
+
+  private async listWechatUiConversationCommonGroups(
+    conversationRef: string,
+    signal?: AbortSignal,
+  ): Promise<ArkmeWechatUiConversationCommonGroups> {
+    const session = await this.runtime.requireSession()
+    const conversation = await this.openWechatConversationRef(conversationRef, session.userId)
+    const detailData = await this.runtime.authenticatedRelationPost<Record<string, unknown>>(
+      '/api/v1/entity/wechat-import-conversation-detail',
+      { import_session_key: conversation.importSessionKey },
+      session,
+      signal,
+    )
+    if (booleanValue(detailData.ext_is_group)) {
+      return { conversationRef, totalCount: 0, groups: [], isPartial: false }
+    }
+    const hasExplicitCount = detailData.common_group_count !== undefined && detailData.common_group_count !== null
+    const detailCommonGroupCount = Math.max(0, Math.trunc(numberValue(detailData.common_group_count)))
+    if (hasExplicitCount && detailCommonGroupCount === 0) {
+      return { conversationRef, totalCount: 0, groups: [], isPartial: false }
+    }
+    const peerWxid = stringValue(detailData.wechat_id).trim()
+    if (peerWxid === '') {
+      return {
+        conversationRef,
+        totalCount: detailCommonGroupCount,
+        groups: [],
+        isPartial: detailCommonGroupCount > 0,
+      }
+    }
+    const lookup = await this.getCommonGroupLookup(session, signal)
+
+    const matchedFriend = lookup.friendsByWxid.get(peerWxid)
+    if (matchedFriend === undefined) {
+      return {
+        conversationRef,
+        totalCount: detailCommonGroupCount,
+        groups: [],
+        isPartial: detailCommonGroupCount > 0 || lookup.friendsTruncated,
+      }
+    }
+    const friendCommonCount = Math.max(0, Math.trunc(numberValue(matchedFriend.common_group_count)))
+    const rawKeyEntries = listValue(matchedFriend.sample_group_keys)
+    const rawNameEntries = listValue(matchedFriend.sample_group_names)
+    const samplePairs: Array<{ key: string; name: string }> = []
+    for (let idx = 0; idx < rawKeyEntries.length; idx += 1) {
+      const key = stringValue(rawKeyEntries[idx]).trim()
+      if (key === '') continue
+      samplePairs.push({ key, name: stringValue(rawNameEntries[idx]).trim() })
+    }
+    const friendLastSend = optionalNormalizedTimestampMillis(matchedFriend.last_send_at)
+
+    const groups: ArkmeWechatUiConversationCommonGroup[] = []
+    const seenSessionKeys = new Set<string>()
+    let hasUnresolvedWhileTruncated = false
+    for (const pair of samplePairs) {
+      const key = pair.key
+      const imported = lookup.importedGroupByKey.get(key)
+      const dedupeId = imported?.sessionKey ?? `unimported:${key}`
+      if (seenSessionKeys.has(dedupeId)) continue
+      seenSessionKeys.add(dedupeId)
+      const fallbackName = pair.name && !isWxidPlaceholder(pair.name)
+        ? pair.name
+        : `微信群聊 ${String(groups.length + 1)}`
+      if (imported !== undefined) {
+        const sealedRef = await this.sealWechatConversationRef(session.userId, imported.sessionKey)
+        const ts = imported.lastSendAtMillis ?? friendLastSend
+        groups.push({
+          name: imported.name,
+          conversationRef: sealedRef,
+          ...(ts === undefined ? {} : { lastSendAtMillis: ts }),
+          isImported: true,
+        })
+      } else {
+        if (lookup.groupsTruncated) hasUnresolvedWhileTruncated = true
+        groups.push({
+          name: fallbackName,
+          ...(friendLastSend === undefined ? {} : { lastSendAtMillis: friendLastSend }),
+          isImported: false,
+        })
+      }
+    }
+    const totalCount = Math.max(detailCommonGroupCount, friendCommonCount, groups.length)
+    return {
+      conversationRef,
+      totalCount,
+      groups,
+      isPartial: groups.length < totalCount || hasUnresolvedWhileTruncated,
     }
   }
 

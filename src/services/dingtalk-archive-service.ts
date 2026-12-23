@@ -1,17 +1,20 @@
 // PARITY_SPEC: docs/feature-parity/dingtalk-chat-archive.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 
-import type {
-  ArkmeDingTalkArchiveAttachment,
-  ArkmeDingTalkArchiveBatch,
-  ArkmeDingTalkArchiveChat,
-  ArkmeDingTalkArchiveChatsParams,
-  ArkmeDingTalkArchiveContextParams,
-  ArkmeDingTalkArchiveDownloadChunkResult,
-  ArkmeDingTalkArchiveMessage,
-  ArkmeDingTalkArchiveMessagesParams,
-  ArkmeDingTalkArchivePage,
-  ArkmeDingTalkArchiveSummary,
-  ArkmeDingTalkChatKind,
+import {
+  DINGTALK_ARCHIVE_CHUNK_BYTES,
+  dingTalkImageMimeTypeForName,
+  isDingTalkImageAttachmentCandidate,
+  type ArkmeDingTalkArchiveAttachment,
+  type ArkmeDingTalkArchiveBatch,
+  type ArkmeDingTalkArchiveChat,
+  type ArkmeDingTalkArchiveChatsParams,
+  type ArkmeDingTalkArchiveContextParams,
+  type ArkmeDingTalkArchiveDownloadChunkResult,
+  type ArkmeDingTalkArchiveMessage,
+  type ArkmeDingTalkArchiveMessagesParams,
+  type ArkmeDingTalkArchivePage,
+  type ArkmeDingTalkArchiveSummary,
+  type ArkmeDingTalkChatKind,
 } from '../dingtalk-archive-contract.js'
 import {
   ArkmePluginError,
@@ -23,7 +26,7 @@ import {
 import { isBackendRouteUnavailable } from './service-error.js'
 
 const HEX_SHA256 = /^[0-9a-f]{64}$/
-const CHUNK_SIZE = 512 * 1024
+const CHUNK_SIZE = DINGTALK_ARCHIVE_CHUNK_BYTES
 
 function intValue(value: unknown, fallback = 0): number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : fallback
@@ -156,8 +159,43 @@ function disabledSummary(): ArkmeDingTalkArchiveSummary {
   }
 }
 
+export interface DingTalkArchiveImageMediaPort {
+  issueDingTalkArchiveImageRef(
+    viewerUserId: number,
+    input: { sha256: string; size: number; fileName?: string; mimeType?: string },
+  ): string | undefined
+}
+
 export class DingTalkArchiveService {
-  constructor(private readonly runtime: ServiceRuntime) {}
+  constructor(
+    private readonly runtime: ServiceRuntime,
+    private readonly mediaPort?: () => DingTalkArchiveImageMediaPort | undefined,
+  ) {}
+
+  private attachImagePreviewRefs(
+    viewerUserId: number,
+    items: ArkmeDingTalkArchiveMessage[],
+  ): ArkmeDingTalkArchiveMessage[] {
+    const port = this.mediaPort?.()
+    if (port === undefined) return items
+    return items.map(msg => {
+      let changed = false
+      const attachments = msg.attachments.map(att => {
+        if (!isDingTalkImageAttachmentCandidate(att, msg.typ)) return att
+        const mimeType = dingTalkImageMimeTypeForName(att.name)
+        const previewMediaRef = port.issueDingTalkArchiveImageRef(viewerUserId, {
+          sha256: att.sha256,
+          size: att.size,
+          fileName: att.name,
+          ...(mimeType === undefined ? {} : { mimeType }),
+        })
+        if (previewMediaRef === undefined) return att
+        changed = true
+        return { ...att, previewMediaRef }
+      })
+      return changed ? { ...msg, attachments } : msg
+    })
+  }
 
   async summary(signal?: AbortSignal): Promise<ArkmeDingTalkArchiveSummary> {
     const session = await this.runtime.requireSession()
@@ -338,9 +376,12 @@ export class DingTalkArchiveService {
           requestTimeoutMs: 18_000,
         },
       )
-      const items = (Array.isArray(raw.items) ? raw.items : [])
-        .map(normalizeMessage)
-        .filter((item): item is ArkmeDingTalkArchiveMessage => item !== undefined)
+      const items = this.attachImagePreviewRefs(
+        session.userId,
+        (Array.isArray(raw.items) ? raw.items : [])
+          .map(normalizeMessage)
+          .filter((item): item is ArkmeDingTalkArchiveMessage => item !== undefined),
+      )
       const nextCursor = stringValue(raw.cursor).trim()
       if (nextCursor !== '' && nextCursor === cursor) {
         throw new ArkmePluginError('dingtalk-archive-cursor-invalid', '结果分页异常，请刷新重试', true, 502)
@@ -382,9 +423,12 @@ export class DingTalkArchiveService {
           requestTimeoutMs: 18_000,
         },
       )
-      return (Array.isArray(raw.items) ? raw.items : [])
-        .map(normalizeMessage)
-        .filter((item): item is ArkmeDingTalkArchiveMessage => item !== undefined && item.scope === scope && item.cid === cid)
+      return this.attachImagePreviewRefs(
+        session.userId,
+        (Array.isArray(raw.items) ? raw.items : [])
+          .map(normalizeMessage)
+          .filter((item): item is ArkmeDingTalkArchiveMessage => item !== undefined && item.scope === scope && item.cid === cid),
+      )
     } catch (error) {
       throw this.sanitizeError(error)
     }

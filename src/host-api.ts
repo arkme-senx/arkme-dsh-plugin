@@ -3041,6 +3041,16 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
             ...(limit === undefined ? {} : { limit }),
             ...(cursor === undefined ? {} : { cursor }),
           }, requestSignal)
+        case 'conversationPhones':
+          return await service.wechatQuery({
+            op: 'conversationPhones',
+            conversationRef: stringParam(params, 'conversationRef'),
+          }, requestSignal)
+        case 'conversationCommonGroups':
+          return await service.wechatQuery({
+            op: 'conversationCommonGroups',
+            conversationRef: stringParam(params, 'conversationRef'),
+          }, requestSignal)
         case 'openBoundChat':
           return await service.wechatQuery({
             op: 'openBoundChat',

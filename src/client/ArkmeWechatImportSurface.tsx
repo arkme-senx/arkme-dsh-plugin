@@ -1,8 +1,11 @@
 // PARITY_SPEC: docs/feature-parity/wechat-import-sidebar-entry.md (跨端对齐必读：微信导入只读会话详情、消息筛选、安全媒体渲染与衍生页)
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
 import { ArrowSquareOut } from '@phosphor-icons/react/dist/icons/ArrowSquareOut'
+import { DeviceMobile } from '@phosphor-icons/react/dist/icons/DeviceMobile'
+import { DotsThree } from '@phosphor-icons/react/dist/icons/DotsThree'
 import { Info } from '@phosphor-icons/react/dist/icons/Info'
 import { Play } from '@phosphor-icons/react/dist/icons/Play'
+import { UsersThree } from '@phosphor-icons/react/dist/icons/UsersThree'
 import { X } from '@phosphor-icons/react/dist/icons/X'
 import type {
   ArkmeSourceItem,
@@ -16,7 +19,9 @@ import type {
   ArkmeWechatUiCommonGroupFriend,
   ArkmeWechatUiCommonGroupPage,
   ArkmeWechatUiConversation,
+  ArkmeWechatUiConversationCommonGroups,
   ArkmeWechatUiConversationDetail,
+  ArkmeWechatUiConversationPhonePage,
   ArkmeWechatUiGroupMember,
   ArkmeWechatUiGroupMemberPage,
   ArkmeWechatUiMessage,
@@ -226,18 +231,38 @@ export function ArkmeWechatImportSurface({
       key={`conv:${accountScope}:${target.conversation.conversationRef}`}
       conversation={target.conversation}
       onOpenBoundSource={onOpenBoundSource}
+      onSelectConversationRef={onSelectConversationRef}
       {...(onBackToDirectory === undefined ? {} : { onBackToDirectory })}
     />
   )
 }
 
+type WechatInsightPanelKind = 'detail' | 'phones' | 'common-groups' | 'group-members'
+
+function visibleWechatAlias(detail: ArkmeWechatUiConversationDetail): string | undefined {
+  const alias = detail.wechatAlias?.trim() ?? ''
+  if (alias === '' || alias.toLowerCase().startsWith('wxid_')) return undefined
+  if (alias === detail.remark?.trim() || alias === detail.nickname?.trim() || alias === detail.name.trim()) {
+    return undefined
+  }
+  return alias
+}
+
+function formatConfidenceLabel(confidence: number | undefined): string | undefined {
+  if (typeof confidence !== 'number' || !Number.isFinite(confidence)) return undefined
+  const pct = confidence <= 1 ? Math.round(confidence * 100) : Math.round(confidence)
+  return `${String(Math.max(0, Math.min(100, pct)))}%`
+}
+
 function WechatConversationSurface({
   conversation,
   onOpenBoundSource,
+  onSelectConversationRef,
   onBackToDirectory,
 }: {
   conversation: ArkmeWechatUiConversation
   onOpenBoundSource: (source: ArkmeSourceItem) => void
+  onSelectConversationRef: (conversation: ArkmeWechatUiConversation) => void
   onBackToDirectory?: () => void
 }) {
   const [filter, setFilter] = useState<ArkmeWechatMessageFilter>('all')
@@ -249,7 +274,8 @@ function WechatConversationSurface({
   const [loading, setLoading] = useState(true)
   const [loadingMore, setLoadingMore] = useState(false)
   const [error, setError] = useState('')
-  const [detailOpen, setDetailOpen] = useState(false)
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false)
+  const [insightPanel, setInsightPanel] = useState<WechatInsightPanelKind | undefined>(undefined)
   const [detail, setDetail] = useState<ArkmeWechatUiConversationDetail | undefined>(undefined)
   const [detailLoading, setDetailLoading] = useState(false)
   const [detailError, setDetailError] = useState('')
@@ -262,7 +288,16 @@ function WechatConversationSurface({
   const [membersLoaded, setMembersLoaded] = useState(false)
   const [membersError, setMembersError] = useState('')
   const [membersAttempt, setMembersAttempt] = useState(0)
+  const [convPhones, setConvPhones] = useState<ArkmeWechatUiConversationPhonePage | undefined>(undefined)
+  const [convPhonesLoading, setConvPhonesLoading] = useState(false)
+  const [convPhonesError, setConvPhonesError] = useState('')
+  const [convPhonesAttempt, setConvPhonesAttempt] = useState(0)
+  const [convCommonGroups, setConvCommonGroups] = useState<ArkmeWechatUiConversationCommonGroups | undefined>(undefined)
+  const [convCommonGroupsLoading, setConvCommonGroupsLoading] = useState(false)
+  const [convCommonGroupsError, setConvCommonGroupsError] = useState('')
+  const [convCommonGroupsAttempt, setConvCommonGroupsAttempt] = useState(0)
   const [openingBound, setOpeningBound] = useState(false)
+  const moreMenuRef = useRef<HTMLDivElement | null>(null)
   const [notice, setNotice] = useState('')
   const [previewImage, setPreviewImage] = useState<{ url: string; alt: string } | undefined>(undefined)
 
@@ -372,6 +407,25 @@ function WechatConversationSurface({
   }
 
   useEffect(() => {
+    if (!moreMenuOpen || typeof document === 'undefined') return
+    const onPointerDown = (event: MouseEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(event.target as Node)) {
+        setMoreMenuOpen(false)
+      }
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMoreMenuOpen(false)
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [moreMenuOpen])
+
+  const detailOpen = insightPanel === 'detail'
+  useEffect(() => {
     if (!detailOpen || detail !== undefined) return
     const controller = new AbortController()
     setDetailLoading(true)
@@ -396,7 +450,7 @@ function WechatConversationSurface({
     return () => { controller.abort() }
   }, [conversation.conversationRef, detail, detailAttempt, detailOpen])
 
-  const shouldLoadGroupMembers = detailOpen && (detail?.isGroup === true || conversation.isGroup)
+  const shouldLoadGroupMembers = (insightPanel === 'group-members' || insightPanel === 'detail') && (detail?.isGroup === true || conversation.isGroup)
   useEffect(() => {
     if (!shouldLoadGroupMembers || membersLoaded) return
     const controller = new AbortController()
@@ -426,6 +480,52 @@ function WechatConversationSurface({
     })()
     return () => { controller.abort() }
   }, [conversation.conversationRef, membersAttempt, membersLoaded, shouldLoadGroupMembers])
+
+  useEffect(() => {
+    if (insightPanel !== 'phones' || convPhones !== undefined) return
+    const controller = new AbortController()
+    setConvPhonesLoading(true)
+    setConvPhonesError('')
+    void (async () => {
+      try {
+        const res = await callArkme<ArkmeWechatUiConversationPhonePage>('wechat.query', {
+          op: 'conversationPhones',
+          conversationRef: conversation.conversationRef,
+        }, controller.signal)
+        if (controller.signal.aborted) return
+        setConvPhones(res)
+      } catch (caught) {
+        if (controller.signal.aborted) return
+        setConvPhonesError(caught instanceof Error ? caught.message : tr('对话内手机号加载失败'))
+      } finally {
+        if (!controller.signal.aborted) setConvPhonesLoading(false)
+      }
+    })()
+    return () => { controller.abort() }
+  }, [conversation.conversationRef, convPhones, convPhonesAttempt, insightPanel])
+
+  useEffect(() => {
+    if (insightPanel !== 'common-groups' || conversation.isGroup || convCommonGroups !== undefined) return
+    const controller = new AbortController()
+    setConvCommonGroupsLoading(true)
+    setConvCommonGroupsError('')
+    void (async () => {
+      try {
+        const res = await callArkme<ArkmeWechatUiConversationCommonGroups>('wechat.query', {
+          op: 'conversationCommonGroups',
+          conversationRef: conversation.conversationRef,
+        }, controller.signal)
+        if (controller.signal.aborted) return
+        setConvCommonGroups(res)
+      } catch (caught) {
+        if (controller.signal.aborted) return
+        setConvCommonGroupsError(caught instanceof Error ? caught.message : tr('共同群聊加载失败'))
+      } finally {
+        if (!controller.signal.aborted) setConvCommonGroupsLoading(false)
+      }
+    })()
+    return () => { controller.abort() }
+  }, [conversation.conversationRef, conversation.isGroup, convCommonGroups, convCommonGroupsAttempt, insightPanel])
 
   const loadMoreMembers = async () => {
     if (!membersHasMore || membersCursor === undefined || membersLoading) return
@@ -511,16 +611,72 @@ function WechatConversationSurface({
               <span>{openingBound ? tr('正在打开…') : tr('前往即我会话')}</span>
             </button>
           )}
-          <button
-            type="button"
-            aria-expanded={detailOpen}
-            data-arkme-wechat-detail-toggle="true"
-            onClick={() => setDetailOpen(prev => !prev)}
-            style={{ ...styles.actionButton, ...(detailOpen ? styles.actionButtonActive : {}) }}
-          >
-            <Info size={16} aria-hidden />
-            <span>{tr('对话详情')}</span>
-          </button>
+          <div ref={moreMenuRef} style={{ position: 'relative' }}>
+            <button
+              type="button"
+              aria-haspopup="menu"
+              aria-expanded={moreMenuOpen}
+              aria-label={tr('更多功能')}
+              title={tr('更多功能')}
+              data-arkme-wechat-more-toggle="true"
+              onClick={() => setMoreMenuOpen(prev => !prev)}
+              style={{ ...styles.moreIconButton, ...(moreMenuOpen || insightPanel !== undefined ? styles.actionButtonActive : {}) }}
+            >
+              <DotsThree size={20} weight="bold" aria-hidden />
+            </button>
+            {moreMenuOpen && (
+              <div
+                role="menu"
+                aria-label={tr('微信导入对话更多功能')}
+                data-arkme-wechat-more-menu="true"
+                style={styles.moreMenuPopover}
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-arkme-wechat-menu-item="detail"
+                  onClick={() => { setMoreMenuOpen(false); setInsightPanel('detail') }}
+                  style={styles.moreMenuItem}
+                >
+                  <Info size={15} aria-hidden />
+                  <span>{tr('对话详情')}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-arkme-wechat-menu-item="phones"
+                  onClick={() => { setMoreMenuOpen(false); setInsightPanel('phones') }}
+                  style={styles.moreMenuItem}
+                >
+                  <DeviceMobile size={15} aria-hidden />
+                  <span>{tr('对话内手机号')}</span>
+                </button>
+                {conversation.isGroup ? (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-arkme-wechat-menu-item="group-members"
+                    onClick={() => { setMoreMenuOpen(false); setInsightPanel('group-members') }}
+                    style={styles.moreMenuItem}
+                  >
+                    <UsersThree size={15} aria-hidden />
+                    <span>{tr('群成员列表')}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-arkme-wechat-menu-item="common-groups"
+                    onClick={() => { setMoreMenuOpen(false); setInsightPanel('common-groups') }}
+                    style={styles.moreMenuItem}
+                  >
+                    <UsersThree size={15} aria-hidden />
+                    <span>{tr('共同群聊')}</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       </header>
 
@@ -711,105 +867,368 @@ function WechatConversationSurface({
           )}
         </div>
 
-        {detailOpen && (
-          <aside data-arkme-wechat-detail-drawer="true" style={styles.detailDrawer} aria-label={tr('对话详情')}>
-            <div style={styles.detailHeader}>
-              <span style={{ fontWeight: 600, fontSize: 14 }}>{tr('对话详情')}</span>
-              <button type="button" onClick={() => setDetailOpen(false)} style={styles.noticeClose} aria-label={tr('关闭详情')}>
-                <X size={15} aria-hidden />
-              </button>
-            </div>
-            {detailLoading && <div style={styles.detailHint}>{tr('正在加载详情…')}</div>}
-            {detailError !== '' && (
-              <div style={{ ...styles.detailHint, color: '#c2413b' }}>
-                <div>{detailError}</div>
-                <button
-                  type="button"
-                  onClick={() => setDetailAttempt(n => n + 1)}
-                  style={{ ...styles.retryButton, marginTop: 6 }}
-                >
-                  {tr('重试')}
+        {insightPanel !== undefined && (() => {
+          const panelTitle = insightPanel === 'detail'
+            ? tr('对话详情')
+            : insightPanel === 'phones'
+              ? tr('对话内手机号')
+              : insightPanel === 'common-groups'
+                ? tr('共同群聊')
+                : tr('群成员列表')
+          const activeMembers = members.filter(m => m.isInGroup)
+          const inactiveMembers = members.filter(m => !m.isInGroup)
+          return (
+            <aside
+              data-arkme-wechat-detail-drawer="true"
+              data-arkme-wechat-insight-panel={insightPanel}
+              style={styles.detailDrawer}
+              aria-label={panelTitle}
+            >
+              <div style={styles.detailHeader}>
+                <span style={{ fontWeight: 600, fontSize: 14 }}>{panelTitle}</span>
+                <button type="button" onClick={() => setInsightPanel(undefined)} style={styles.noticeClose} aria-label={tr('关闭详情')}>
+                  <X size={15} aria-hidden />
                 </button>
               </div>
-            )}
-            {detail && (
-              <div style={styles.detailBody}>
-                <div style={styles.detailRow}><span>{tr('类型')}</span><span>{detail.isGroup ? tr('微信群聊') : tr('微信私聊')}</span></div>
-                {detail.remark && <div style={styles.detailRow}><span>{tr('备注')}</span><span>{detail.remark}</span></div>}
-                {detail.nickname && <div style={styles.detailRow}><span>{tr('昵称')}</span><span>{detail.nickname}</span></div>}
-                {detail.wechatAlias && <div style={styles.detailRow}><span>{tr('微信号')}</span><span>{detail.wechatAlias}</span></div>}
-                <div style={styles.detailRow}><span>{tr('总消息数')}</span><span>{detail.messageCount}</span></div>
-                <div style={styles.detailRow}><span>{tr('图片 / 表情')}</span><span>{`${String(detail.imageCount)} / ${String(detail.emojiCount)}`}</span></div>
-                <div style={styles.detailRow}><span>{tr('语音 / 视频')}</span><span>{`${String(detail.voiceCount)} / ${String(detail.videoCount)}`}</span></div>
-                {detail.firstSendAtMillis !== undefined && (
-                  <div style={styles.detailRow}><span>{tr('最早消息')}</span><span>{formatWechatFullDateTime(detail.firstSendAtMillis)}</span></div>
-                )}
-                {detail.lastSendAtMillis !== undefined && (
-                  <div style={styles.detailRow}><span>{tr('最近消息')}</span><span>{formatWechatFullDateTime(detail.lastSendAtMillis)}</span></div>
-                )}
-                {detail.importedAtMillis !== undefined && (
-                  <div style={styles.detailRow}><span>{tr('导入时间')}</span><span>{formatWechatFullDateTime(detail.importedAtMillis)}</span></div>
-                )}
-                {detail.groupOwnerName && (
-                  <div style={styles.detailRow}><span>{tr('群主')}</span><span>{detail.groupOwnerName}</span></div>
-                )}
-                {detail.isGroup && (
-                  <div style={styles.membersSection}>
-                    <div style={styles.membersTitle}>
-                      {tr('群成员')} ({membersTotal || detail.groupMemberCount || members.length})
-                    </div>
-                    {membersLoading && members.length === 0 && (
-                      <div style={styles.detailHint}>{tr('正在加载群成员…')}</div>
-                    )}
-                    {membersError !== '' && (
-                      <div style={{ ...styles.detailHint, color: '#c2413b' }}>
-                        <div>{membersError}</div>
-                        <button
-                          type="button"
-                          data-arkme-wechat-members-retry="true"
-                          onClick={() => {
-                            if (membersLoaded) void loadMoreMembers()
-                            else setMembersAttempt(n => n + 1)
-                          }}
-                          style={{ ...styles.retryButton, marginTop: 6 }}
-                        >
-                          {tr('重试')}
-                        </button>
-                      </div>
-                    )}
-                    {members.map((member, index) => (
-                      <div key={`${member.name}:${String(index)}`} style={styles.memberRow}>
-                        <ArkmeUserAvatar
-                          avatarRef={member.avatarRef}
-                          lazy
-                          size={24}
-                          label={member.name}
-                          fallbackContent={<span style={styles.avatarFallback}>{member.name.slice(0, 1) || '?'}</span>}
-                        />
-                        <span style={styles.memberName}>
-                          {member.name}
-                          {member.isOwner ? ` (${tr('群主')})` : ''}
-                          {!member.isInGroup ? ` (${tr('已退群')})` : ''}
-                        </span>
-                        <span style={styles.memberCount}>{member.messageCount}</span>
-                      </div>
-                    ))}
-                    {membersHasMore && (
+
+              {insightPanel === 'detail' && (
+                <>
+                  {detailLoading && <div style={styles.detailHint}>{tr('正在加载详情…')}</div>}
+                  {detailError !== '' && (
+                    <div style={{ ...styles.detailHint, color: '#c2413b' }}>
+                      <div>{detailError}</div>
                       <button
                         type="button"
-                        disabled={membersLoading}
-                        onClick={() => { void loadMoreMembers() }}
-                        style={styles.retryButton}
+                        onClick={() => setDetailAttempt(n => n + 1)}
+                        style={{ ...styles.retryButton, marginTop: 6 }}
                       >
-                        {membersLoading ? tr('加载中…') : tr('加载更多成员')}
+                        {tr('重试')}
                       </button>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-          </aside>
-        )}
+                    </div>
+                  )}
+                  {detail && (
+                    <div style={styles.detailBody}>
+                      <div style={styles.detailProfileCard}>
+                        <ArkmeUserAvatar
+                          avatarRef={detail.avatarRef ?? conversation.avatarRef}
+                          size={36}
+                          label={detail.name}
+                          fallbackContent={<span style={styles.avatarFallback}>{detail.name.slice(0, 1) || '?'}</span>}
+                        />
+                        <span style={{ fontSize: 13.5, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                          {detail.name}
+                        </span>
+                      </div>
+                      <div style={styles.detailRow}><span>{tr('类型')}</span><span>{detail.isGroup ? tr('微信群聊') : tr('微信私聊')}</span></div>
+                      {detail.remark && <div style={styles.detailRow}><span>{tr('备注')}</span><span>{detail.remark}</span></div>}
+                      {detail.nickname && <div style={styles.detailRow}><span>{tr('昵称')}</span><span>{detail.nickname}</span></div>}
+                      {visibleWechatAlias(detail) && (
+                        <div style={styles.detailRow}><span>{tr('微信号')}</span><span>{visibleWechatAlias(detail)}</span></div>
+                      )}
+                      {!detail.isGroup && (
+                        <div style={styles.detailRow}>
+                          <span>{tr('共同群聊')}</span>
+                          <button
+                            type="button"
+                            data-arkme-wechat-detail-common-groups-link="true"
+                            onClick={() => setInsightPanel('common-groups')}
+                            style={styles.detailLinkButton}
+                          >
+                            {`${String(detail.commonGroupCount ?? 0)} 个 ›`}
+                          </button>
+                        </div>
+                      )}
+                      <div style={styles.detailRow}><span>{tr('总消息数')}</span><span>{detail.messageCount}</span></div>
+                      <div style={styles.detailRow}><span>{tr('图片 / 表情')}</span><span>{`${String(detail.imageCount)} / ${String(detail.emojiCount)}`}</span></div>
+                      <div style={styles.detailRow}><span>{tr('语音 / 视频')}</span><span>{`${String(detail.voiceCount)} / ${String(detail.videoCount)}`}</span></div>
+                      {detail.firstSendAtMillis !== undefined && (
+                        <div style={styles.detailRow}><span>{tr('最早消息')}</span><span>{formatWechatFullDateTime(detail.firstSendAtMillis)}</span></div>
+                      )}
+                      {detail.lastSendAtMillis !== undefined && (
+                        <div style={styles.detailRow}><span>{tr('最近消息')}</span><span>{formatWechatFullDateTime(detail.lastSendAtMillis)}</span></div>
+                      )}
+                      {detail.importedAtMillis !== undefined && (
+                        <div style={styles.detailRow}><span>{tr('导入时间')}</span><span>{formatWechatFullDateTime(detail.importedAtMillis)}</span></div>
+                      )}
+                      {detail.groupOwnerName && (
+                        <div style={styles.detailRow}><span>{tr('群主')}</span><span>{detail.groupOwnerName}</span></div>
+                      )}
+                      {detail.isGroup && (
+                        <>
+                          <div style={styles.detailRow}>
+                            <span>{tr('群成员数')}</span>
+                            <button
+                              type="button"
+                              onClick={() => setInsightPanel('group-members')}
+                              style={styles.detailLinkButton}
+                            >
+                              {`${String(membersTotal || detail.groupMemberCount || members.length)} ›`}
+                            </button>
+                          </div>
+                          {detail.groupCommonFriendCount !== undefined && (
+                            <div style={styles.detailRow}><span>{tr('群内共同好友数')}</span><span>{detail.groupCommonFriendCount}</span></div>
+                          )}
+                          <div style={styles.membersSection}>
+                            <div style={styles.membersTitle}>
+                              {tr('群成员')} ({membersTotal || detail.groupMemberCount || members.length})
+                            </div>
+                            {membersLoading && members.length === 0 && (
+                              <div style={styles.detailHint}>{tr('正在加载群成员…')}</div>
+                            )}
+                            {membersError !== '' && (
+                              <div style={{ ...styles.detailHint, color: '#c2413b' }}>
+                                <div>{membersError}</div>
+                                <button
+                                  type="button"
+                                  data-arkme-wechat-members-retry="true"
+                                  onClick={() => {
+                                    if (membersLoaded) void loadMoreMembers()
+                                    else setMembersAttempt(n => n + 1)
+                                  }}
+                                  style={{ ...styles.retryButton, marginTop: 6 }}
+                                >
+                                  {tr('重试')}
+                                </button>
+                              </div>
+                            )}
+                            {members.slice(0, 10).map((member, index) => (
+                              <div key={`${member.name}:${String(index)}`} style={styles.memberRow}>
+                                <ArkmeUserAvatar
+                                  avatarRef={member.avatarRef}
+                                  lazy
+                                  size={24}
+                                  label={member.name}
+                                  fallbackContent={<span style={styles.avatarFallback}>{member.name.slice(0, 1) || '?'}</span>}
+                                />
+                                <span style={styles.memberName}>
+                                  {member.name}
+                                  {member.isOwner ? ` (${tr('群主')})` : ''}
+                                  {!member.isInGroup ? ` (${tr('已退群')})` : ''}
+                                </span>
+                                <span style={styles.memberCount}>{member.messageCount}</span>
+                              </div>
+                            ))}
+                            {(members.length > 10 || membersHasMore) && (
+                              <button
+                                type="button"
+                                onClick={() => setInsightPanel('group-members')}
+                                style={styles.retryButton}
+                              >
+                                {tr('查看全部群成员')}
+                              </button>
+                            )}
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  )}
+                </>
+              )}
+
+              {insightPanel === 'phones' && (
+                <div style={styles.detailBody}>
+                  {convPhonesLoading && <div style={styles.detailHint}>{tr('正在加载对话内手机号…')}</div>}
+                  {convPhonesError !== '' && (
+                    <div style={{ ...styles.detailHint, color: '#c2413b' }}>
+                      <div>{convPhonesError}</div>
+                      <button
+                        type="button"
+                        onClick={() => { setConvPhones(undefined); setConvPhonesAttempt(n => n + 1) }}
+                        style={{ ...styles.retryButton, marginTop: 6 }}
+                      >
+                        {tr('重试')}
+                      </button>
+                    </div>
+                  )}
+                  {!convPhonesLoading && convPhonesError === '' && convPhones && convPhones.phones.length === 0 && (
+                    <div style={styles.detailHint}>
+                      <div>
+                        {convPhones.truncated
+                          ? tr('已扫描前 2000 条手机号记录，暂未发现本对话相关号码（可能存在未扫描数据）')
+                          : tr('该对话暂无手机号记录')}
+                      </div>
+                      {convPhones.truncated && (
+                        <button
+                          type="button"
+                          onClick={() => { setConvPhones(undefined); setConvPhonesAttempt(n => n + 1) }}
+                          style={{ ...styles.retryButton, marginTop: 6 }}
+                        >
+                          {tr('重新扫描')}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {convPhones && convPhones.phones.map((item, idx) => {
+                    const conf = formatConfidenceLabel(item.confidence)
+                    return (
+                      <div key={`${item.phone}:${String(idx)}`} style={styles.insightCard}>
+                        <div style={styles.infoCardTop}>
+                          <span style={{ fontSize: 13.5, fontWeight: 600 }}>{item.phone}</span>
+                          {item.likelyOwner && <span style={styles.boundBadge}>{item.likelyOwner}</span>}
+                          {conf && <span style={styles.infoCardMeta}>{`置信度 ${conf}`}</span>}
+                        </div>
+                        {item.location && <div style={styles.infoCardSub}>{`归属地：${item.location}`}</div>}
+                        {item.lastSeenAtMillis > 0 && (
+                          <div style={styles.infoCardSub}>{`最近出现：${formatWechatFullDateTime(item.lastSeenAtMillis)}`}</div>
+                        )}
+                        {item.reason && <div style={styles.infoCardSub}>{item.reason}</div>}
+                        {item.evidence.slice(0, 3).map((ev, evIdx) => (
+                          <div key={evIdx} style={styles.evidenceLine}>
+                            {ev.content || ev.why}
+                          </div>
+                        ))}
+                      </div>
+                    )
+                  })}
+                  {convPhones?.truncated && (
+                    <div style={{ fontSize: 11, color: arkmeTheme.tertiary }}>
+                      {tr('仅扫描了前 2000 条手机号记录，结果可能未完全涵盖')}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {insightPanel === 'common-groups' && (
+                <div style={styles.detailBody}>
+                  {convCommonGroupsLoading && <div style={styles.detailHint}>{tr('正在加载共同群聊…')}</div>}
+                  {convCommonGroupsError !== '' && (
+                    <div style={{ ...styles.detailHint, color: '#c2413b' }}>
+                      <div>{convCommonGroupsError}</div>
+                      <button
+                        type="button"
+                        onClick={() => { setConvCommonGroups(undefined); setConvCommonGroupsAttempt(n => n + 1) }}
+                        style={{ ...styles.retryButton, marginTop: 6 }}
+                      >
+                        {tr('重试')}
+                      </button>
+                    </div>
+                  )}
+                  {!convCommonGroupsLoading && convCommonGroupsError === '' && convCommonGroups && (
+                    <>
+                      <div style={{ fontSize: 12, color: arkmeTheme.secondary }}>
+                        {`共 ${String(convCommonGroups.totalCount)} 个共同群聊`}
+                        {convCommonGroups.isPartial ? tr('（下方展示已导入示例）') : ''}
+                      </div>
+                      {convCommonGroups.groups.length === 0 ? (
+                        <div style={styles.detailHint}>{tr('暂无可展示的共同群聊')}</div>
+                      ) : (
+                        convCommonGroups.groups.map((group, idx) => (
+                          group.isImported && group.conversationRef ? (
+                            <button
+                              key={group.conversationRef}
+                              type="button"
+                              data-arkme-wechat-common-group-item={group.conversationRef}
+                              onClick={() => {
+                                onSelectConversationRef({
+                                  conversationRef: group.conversationRef!,
+                                  name: group.name,
+                                  isGroup: true,
+                                  messageCount: 0,
+                                  lastSendAtMillis: group.lastSendAtMillis ?? 0,
+                                  isBound: false,
+                                  hasBoundChat: false,
+                                })
+                              }}
+                              style={styles.commonGroupRowButton}
+                            >
+                              <UsersThree size={15} style={{ flex: 'none', color: arkmeTheme.secondary }} aria-hidden />
+                              <span style={styles.memberName}>{group.name}</span>
+                              <span style={{ fontSize: 11, color: arkmeTheme.tertiary }}>进入 ›</span>
+                            </button>
+                          ) : (
+                            <div key={`unimported:${String(idx)}`} style={styles.commonGroupRowStatic}>
+                              <UsersThree size={15} style={{ flex: 'none', color: arkmeTheme.tertiary }} aria-hidden />
+                              <span style={styles.memberName}>{group.name}</span>
+                              <span style={{ fontSize: 11, color: arkmeTheme.tertiary }}>{tr('未导入')}</span>
+                            </div>
+                          )
+                        ))
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
+
+              {insightPanel === 'group-members' && (
+                <div style={styles.detailBody}>
+                  {membersLoading && members.length === 0 && (
+                    <div style={styles.detailHint}>{tr('正在加载群成员…')}</div>
+                  )}
+                  {membersError !== '' && (
+                    <div style={{ ...styles.detailHint, color: '#c2413b' }}>
+                      <div>{membersError}</div>
+                      <button
+                        type="button"
+                        data-arkme-wechat-members-retry="true"
+                        onClick={() => {
+                          if (membersLoaded) void loadMoreMembers()
+                          else setMembersAttempt(n => n + 1)
+                        }}
+                        style={{ ...styles.retryButton, marginTop: 6 }}
+                      >
+                        {tr('重试')}
+                      </button>
+                    </div>
+                  )}
+                  {!membersLoading && membersError === '' && members.length === 0 && (
+                    <div style={styles.detailHint}>{tr('暂无群成员发言记录')}</div>
+                  )}
+                  {activeMembers.length > 0 && (
+                    <div style={styles.membersSection}>
+                      <div style={styles.membersTitle}>{tr('群成员')} ({activeMembers.length})</div>
+                      {activeMembers.map((member, index) => (
+                        <div key={`active:${member.name}:${String(index)}`} style={styles.memberRow}>
+                          <ArkmeUserAvatar
+                            avatarRef={member.avatarRef}
+                            lazy
+                            size={24}
+                            label={member.name}
+                            fallbackContent={<span style={styles.avatarFallback}>{member.name.slice(0, 1) || '?'}</span>}
+                          />
+                          <span style={styles.memberName}>
+                            {member.name}
+                            {member.isOwner ? ` (${tr('群主')})` : ''}
+                            {member.isMe ? ` (${tr('我')})` : ''}
+                            {!member.isMe && member.isFriend ? ` (${tr('好友')})` : ''}
+                          </span>
+                          <span style={styles.memberCount}>{member.messageCount}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {inactiveMembers.length > 0 && (
+                    <div style={styles.membersSection}>
+                      <div style={styles.membersTitle}>{tr('已退群但发过言')} ({inactiveMembers.length})</div>
+                      {inactiveMembers.map((member, index) => (
+                        <div key={`inactive:${member.name}:${String(index)}`} style={styles.memberRow}>
+                          <ArkmeUserAvatar
+                            avatarRef={member.avatarRef}
+                            lazy
+                            size={24}
+                            label={member.name}
+                            fallbackContent={<span style={styles.avatarFallback}>{member.name.slice(0, 1) || '?'}</span>}
+                          />
+                          <span style={styles.memberName}>{member.name}</span>
+                          <span style={styles.memberCount}>{member.messageCount}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {membersHasMore && (
+                    <button
+                      type="button"
+                      disabled={membersLoading}
+                      onClick={() => { void loadMoreMembers() }}
+                      style={styles.retryButton}
+                    >
+                      {membersLoading ? tr('加载中…') : tr('加载更多成员')}
+                    </button>
+                  )}
+                </div>
+              )}
+            </aside>
+          )
+        })()}
       </div>
 
       <footer style={styles.readonlyFooter}>
@@ -1319,13 +1738,110 @@ const styles: Record<string, CSSProperties> = {
   },
   endMarker: { textAlign: 'center', fontSize: 11, color: arkmeTheme.tertiary, padding: '8px 0 4px' },
   detailDrawer: {
-    width: 280,
+    width: 300,
     flex: 'none',
     borderLeft: `1px solid ${arkmeTheme.borderSoft}`,
     background: arkmeTheme.base,
     display: 'flex',
     flexDirection: 'column',
     overflowY: 'auto',
+  },
+  moreIconButton: {
+    width: 32,
+    height: 32,
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: 8,
+    border: `1px solid ${arkmeTheme.border}`,
+    background: arkmeTheme.base,
+    color: arkmeTheme.text,
+    cursor: 'pointer',
+  },
+  moreMenuPopover: {
+    position: 'absolute',
+    top: 'calc(100% + 6px)',
+    right: 0,
+    minWidth: 152,
+    padding: 4,
+    borderRadius: 10,
+    border: `1px solid ${arkmeTheme.border}`,
+    background: arkmeTheme.menu,
+    boxShadow: '0 8px 24px rgba(0, 0, 0, 0.14)',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 2,
+    zIndex: 60,
+  },
+  moreMenuItem: {
+    width: '100%',
+    display: 'flex',
+    alignItems: 'center',
+    gap: 8,
+    padding: '7px 10px',
+    border: 0,
+    borderRadius: 7,
+    background: 'transparent',
+    color: arkmeTheme.text,
+    font: 'inherit',
+    fontSize: 13,
+    textAlign: 'left',
+    cursor: 'pointer',
+  },
+  detailProfileCard: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 10,
+    padding: '8px 10px',
+    borderRadius: 10,
+    background: arkmeTheme.subtle,
+  },
+  detailLinkButton: {
+    border: 0,
+    padding: 0,
+    background: 'transparent',
+    color: '#07C160',
+    font: 'inherit',
+    fontSize: 12,
+    fontWeight: 500,
+    cursor: 'pointer',
+  },
+  insightCard: {
+    padding: '10px 11px',
+    borderRadius: 10,
+    border: `1px solid ${arkmeTheme.borderSoft}`,
+    background: arkmeTheme.subtle,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 5,
+  },
+  commonGroupRowButton: {
+    width: '100%',
+    display: 'flex',
+    alignItems: 'center',
+    gap: 8,
+    padding: '9px 10px',
+    borderRadius: 9,
+    border: `1px solid ${arkmeTheme.borderSoft}`,
+    background: arkmeTheme.subtle,
+    color: arkmeTheme.text,
+    font: 'inherit',
+    fontSize: 13,
+    textAlign: 'left',
+    cursor: 'pointer',
+  },
+  commonGroupRowStatic: {
+    width: '100%',
+    display: 'flex',
+    alignItems: 'center',
+    gap: 8,
+    padding: '9px 10px',
+    borderRadius: 9,
+    border: `1px solid ${arkmeTheme.borderSoft}`,
+    background: arkmeTheme.subtle,
+    color: arkmeTheme.secondary,
+    fontSize: 13,
+    boxSizing: 'border-box',
   },
   detailHeader: {
     padding: '12px 14px',

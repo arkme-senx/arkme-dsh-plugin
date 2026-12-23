@@ -38,6 +38,7 @@ import { SelfRoleAvatarStore, MAX_SELF_ROLE_AVATAR_BYTES } from '../self-role-av
 import { isRecordDynamicPhotoMotion, recordDynamicPhotoGroups } from './dynamic-photo.js'
 import { normalizeStickerMeta } from '../sticker-pack-contract.js'
 import { ArkmePluginError, ServiceRuntime, objectValue, stringValue, waitForSharedRequest } from './service.js'
+import { DINGTALK_ARCHIVE_CHUNK_BYTES, DINGTALK_IMAGE_PREVIEW_MAX_BYTES, sniffDingTalkImageMimeType } from '../dingtalk-archive-contract.js'
 import type {RecordOwnerId} from '../record-owner-id.js'
 
 export interface ArkmeWorldImageEntry {
@@ -100,12 +101,17 @@ export type ArkmeMediaRefreshContext =
 type VideoVariantTag = 'h264' | 'hevc' | 'poster'
 type MediaRefreshTarget = ArkmeMediaRefreshContext & { fileAssetUid: string; preferPreview: boolean; videoVariant?: VideoVariantTag }
 type WechatImportMediaSource = { kind: 'oss'; ossKey: string } | { kind: 'avatar_url'; url: string }
+type DingTalkArchiveMediaSource = { sha256: string; size: number }
+export interface ArkmeDingTalkArchiveChunkReader {
+  downloadChunk(sha256: string, offset: number, signal?: AbortSignal): Promise<{ offset: number; data: string }>
+}
 type MediaSource =
-  | { chatRecordingPath: string; remoteUrl?: never; worldSound?: never; recordingClip?: never; chatSource?: never; wechatImport?: never }
-  | { remoteUrl: string; worldSound?: true; recordingClip?: never; chatSource?: never; wechatImport?: never }
-  | { recordingClip: RecordingPlaybackRef; remoteUrl?: never; worldSound?: never; chatSource?: never; wechatImport?: never }
-  | { chatSource: Record<string, unknown>; remoteUrl?: never; worldSound?: never; recordingClip?: never; wechatImport?: never }
-  | { wechatImport: WechatImportMediaSource; remoteUrl?: never; worldSound?: never; recordingClip?: never; chatSource?: never; chatRecordingPath?: never }
+  | { chatRecordingPath: string; remoteUrl?: never; worldSound?: never; recordingClip?: never; chatSource?: never; wechatImport?: never; dingtalkArchive?: never }
+  | { remoteUrl: string; worldSound?: true; recordingClip?: never; chatSource?: never; wechatImport?: never; dingtalkArchive?: never }
+  | { recordingClip: RecordingPlaybackRef; remoteUrl?: never; worldSound?: never; chatSource?: never; wechatImport?: never; dingtalkArchive?: never }
+  | { chatSource: Record<string, unknown>; remoteUrl?: never; worldSound?: never; recordingClip?: never; wechatImport?: never; dingtalkArchive?: never }
+  | { wechatImport: WechatImportMediaSource; remoteUrl?: never; worldSound?: never; recordingClip?: never; chatSource?: never; chatRecordingPath?: never; dingtalkArchive?: never }
+  | { dingtalkArchive: DingTalkArchiveMediaSource; remoteUrl?: never; worldSound?: never; recordingClip?: never; chatSource?: never; chatRecordingPath?: never; wechatImport?: never }
 
 type StoredMediaDescriptor = ArkmeMediaDescriptor & MediaSource & { chatRecordingPath?: string; refreshTarget?: MediaRefreshTarget }
 type IssuableMediaDescriptor = Omit<ArkmeMediaDescriptor, 'viewerUserId' | 'expiresAtMillis' | 'stableKey'> & MediaSource & { refreshTarget?: MediaRefreshTarget }
@@ -171,6 +177,11 @@ const IMAGE_CACHE_TTL_MS = 5 * 60_000
 const IMAGE_CACHE_MAX_BYTES = 32 * 1024 * 1024
 const IMAGE_CACHE_MAX_ENTRIES = 64
 const IMAGE_DOWNLOAD_CONCURRENCY = 4
+const DINGTALK_IMAGE_CACHE_MAX_BYTES = 32 * 1024 * 1024
+const DINGTALK_IMAGE_CACHE_MAX_ENTRIES = 48
+const DINGTALK_IMAGE_DOWNLOAD_CONCURRENCY = 2
+const DINGTALK_BUSY_RETRY_DELAYS_MS = [400, 900, 1800] as const
+const HEX_SHA256_RE = /^[0-9a-f]{64}$/
 const RECORD_CONTENT_FILE_ROLE_BACKGROUND_SOUND = 4
 
 export function avatarThumbnailStorageKey(imageRef: string): string {
@@ -292,6 +303,7 @@ function stripPrivateMediaDescriptor(descriptor: StoredMediaDescriptor): ArkmeMe
     worldSound: _worldSound,
     recordingClip: _recordingClip,
     wechatImport: _wechatImport,
+    dingtalkArchive: _dingtalkArchive,
     ...presentation
   } = descriptor
   return presentation
@@ -616,6 +628,11 @@ export class MediaService {
   private imageGeneration = 0
   private lastMediaRefSweepAtMillis = 0
   private readonly localAvatarReads = new Map<string, Promise<ArkmeImageBytes | undefined>>()
+  private readonly dingtalkImageCache = new Map<string, { bytes: Uint8Array; mimeType: string }>()
+  private dingtalkImageCacheBytes = 0
+  private readonly dingtalkImageInFlight = new Map<string, { promise: Promise<{ bytes: Uint8Array; mimeType: string }>; controller: AbortController; waiters: number }>()
+  private activeDingtalkDownloads = 0
+  private readonly dingtalkDownloadWaiters: Array<() => void> = []
 
   constructor(
     private readonly runtime: ServiceRuntime,
@@ -624,6 +641,7 @@ export class MediaService {
     private readonly recordIdentity: ArkmeRecordIdentity,
     private readonly botImages?: ArkmeBotImageReader,
     private readonly selfRoleAvatars?: SelfRoleAvatarStore,
+    private readonly dingtalkArchiveReader?: ArkmeDingTalkArchiveChunkReader,
   ) { this.originalFiles = new OriginalFileStore(runtime) }
 
   dispose(): void {
@@ -645,6 +663,11 @@ export class MediaService {
     this.imageCache.clear()
     this.imageInFlight.clear()
     this.localAvatarReads.clear()
+    this.dingtalkImageCache.clear()
+    this.dingtalkImageCacheBytes = 0
+    for (const pending of this.dingtalkImageInFlight.values()) pending.controller.abort()
+    this.dingtalkImageInFlight.clear()
+    this.dingtalkDownloadWaiters.splice(0).forEach(resolve => { resolve() })
     this.imageCacheBytes = 0
     this.lastMediaRefSweepAtMillis = 0
     this.imageDownloadWaiters.splice(0).forEach(resolve => { resolve() })
@@ -1450,6 +1473,26 @@ export class MediaService {
       }
       return { response, descriptor: presentation }
     }
+    if (descriptor.dingtalkArchive !== undefined) {
+      const presentation = stripPrivateMediaDescriptor(descriptor)
+      const entry = await this.readDingTalkArchiveImage(
+        session.userId,
+        descriptor.dingtalkArchive.sha256,
+        descriptor.dingtalkArchive.size,
+        signal,
+      )
+      const body = method === 'HEAD' ? null : Buffer.from(entry.bytes)
+      const response = new Response(body, {
+        status: 200,
+        headers: {
+          'content-type': entry.mimeType,
+          'content-length': String(entry.bytes.byteLength),
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+        },
+      })
+      return { response, descriptor: { ...presentation, mimeType: entry.mimeType, size: entry.bytes.byteLength } }
+    }
     if (!descriptor.remoteUrl) throw new ArkmePluginError('media-host-rejected', '媒体来源不受信任', false, 403)
     const presentation = stripPrivateMediaDescriptor(descriptor)
     let activeRemoteUrl = descriptor.remoteUrl
@@ -1554,6 +1597,196 @@ export class MediaService {
       { wechatImport: { kind: 'oss', ossKey }, mimeType, fileName, size },
       `wechat-media-oss:${ossKey}`,
     )
+  }
+
+  issueDingTalkArchiveImageRef(
+    viewerUserId: number,
+    input: { sha256: string; size: number; fileName?: string; mimeType?: string },
+  ): string | undefined {
+    if (!Number.isSafeInteger(viewerUserId) || viewerUserId <= 0) return undefined
+    const sha256 = input.sha256.trim()
+    const size = typeof input.size === 'number' && Number.isSafeInteger(input.size) ? input.size : 0
+    if (!HEX_SHA256_RE.test(sha256) || size <= 0 || size > DINGTALK_IMAGE_PREVIEW_MAX_BYTES) {
+      return undefined
+    }
+    const mimeType = input.mimeType?.trim() || 'image/jpeg'
+    const rawName = (input.fileName ?? '').replace(/[\\/:*?"<>|\u0000-\u001f\u007f]/g, '_').trim()
+    const fileName = rawName.slice(0, 180) || '钉钉图片'
+    return this.issueMediaRef(
+      viewerUserId,
+      { dingtalkArchive: { sha256, size }, purpose: 'original', mimeType, fileName, size },
+      `dingtalk-archive-image:${String(viewerUserId)}:${sha256}`,
+    )
+  }
+
+  private cacheDingTalkImage(cacheKey: string, entry: { bytes: Uint8Array; mimeType: string }): void {
+    if (entry.bytes.byteLength > DINGTALK_IMAGE_CACHE_MAX_BYTES) return
+    const existing = this.dingtalkImageCache.get(cacheKey)
+    if (existing !== undefined) {
+      this.dingtalkImageCacheBytes -= existing.bytes.byteLength
+      this.dingtalkImageCache.delete(cacheKey)
+    }
+    while (
+      this.dingtalkImageCache.size >= DINGTALK_IMAGE_CACHE_MAX_ENTRIES
+      || (this.dingtalkImageCacheBytes + entry.bytes.byteLength > DINGTALK_IMAGE_CACHE_MAX_BYTES && this.dingtalkImageCache.size > 0)
+    ) {
+      const oldestKey = this.dingtalkImageCache.keys().next().value as string | undefined
+      if (oldestKey === undefined) break
+      const oldest = this.dingtalkImageCache.get(oldestKey)
+      this.dingtalkImageCache.delete(oldestKey)
+      if (oldest !== undefined) this.dingtalkImageCacheBytes -= oldest.bytes.byteLength
+    }
+    this.dingtalkImageCache.set(cacheKey, entry)
+    this.dingtalkImageCacheBytes += entry.bytes.byteLength
+  }
+
+  private async withDingTalkDownloadSlot<T>(
+    generation: number,
+    signal: AbortSignal,
+    work: () => Promise<T>,
+  ): Promise<T> {
+    while (this.activeDingtalkDownloads >= DINGTALK_IMAGE_DOWNLOAD_CONCURRENCY) {
+      signal.throwIfAborted()
+      if (this.imageGeneration !== generation) {
+        throw new ArkmePluginError('read-account-changed', '账号已切换，请刷新后重试', false, 409)
+      }
+      await new Promise<void>((resolve, reject) => {
+        const onWake = () => {
+          signal.removeEventListener('abort', onAbort)
+          resolve()
+        }
+        const onAbort = () => {
+          const idx = this.dingtalkDownloadWaiters.indexOf(onWake)
+          if (idx >= 0) this.dingtalkDownloadWaiters.splice(idx, 1)
+          reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+        }
+        this.dingtalkDownloadWaiters.push(onWake)
+        signal.addEventListener('abort', onAbort, { once: true })
+      })
+    }
+    signal.throwIfAborted()
+    if (this.imageGeneration !== generation) {
+      throw new ArkmePluginError('read-account-changed', '账号已切换，请刷新后重试', false, 409)
+    }
+    this.activeDingtalkDownloads += 1
+    try {
+      return await work()
+    } finally {
+      this.activeDingtalkDownloads = Math.max(0, this.activeDingtalkDownloads - 1)
+      const next = this.dingtalkDownloadWaiters.shift()
+      if (next !== undefined) next()
+    }
+  }
+
+  private async readDingTalkArchiveImage(
+    userId: number,
+    sha256: string,
+    expectedSize: number,
+    signal?: AbortSignal,
+  ): Promise<{ bytes: Uint8Array; mimeType: string }> {
+    const reader = this.dingtalkArchiveReader
+    if (reader === undefined) {
+      throw new ArkmePluginError('dingtalk-archive-unavailable', '当前客户端暂不支持读取钉钉图片', false, 501)
+    }
+    if (!HEX_SHA256_RE.test(sha256) || !Number.isSafeInteger(expectedSize) || expectedSize <= 0 || expectedSize > DINGTALK_IMAGE_PREVIEW_MAX_BYTES) {
+      throw new ArkmePluginError('dingtalk-archive-invalid-param', '钉钉图片元数据无效', false, 400)
+    }
+    const cacheKey = `${String(userId)}:${sha256}`
+    const cached = this.dingtalkImageCache.get(cacheKey)
+    if (cached !== undefined) {
+      this.dingtalkImageCache.delete(cacheKey)
+      this.dingtalkImageCache.set(cacheKey, cached)
+      return cached
+    }
+    signal?.throwIfAborted()
+    const generation = this.imageGeneration
+    let shared = this.dingtalkImageInFlight.get(cacheKey)
+    if (shared === undefined) {
+      const sharedController = new AbortController()
+      const promise = this.withDingTalkDownloadSlot(generation, sharedController.signal, async () => {
+        const chunks: Uint8Array[] = []
+        let offset = 0
+        // Enforce chunk alignment matching DingTalkArchiveService.downloadChunk (512 KiB steps except final chunk).
+        const maxChunks = Math.max(8, Math.ceil(expectedSize / DINGTALK_ARCHIVE_CHUNK_BYTES) + 4)
+        let guard = 0
+        while (offset < expectedSize) {
+          sharedController.signal.throwIfAborted()
+          if (this.imageGeneration !== generation) {
+            throw new ArkmePluginError('read-account-changed', '账号已切换，请刷新后重试', false, 409)
+          }
+          guard += 1
+          if (guard > maxChunks) {
+            throw new ArkmePluginError('dingtalk-archive-download-invalid', '钉钉图片分块数异常，未显示', true, 502)
+          }
+          let chunk: { offset: number; data: string } | undefined
+          for (let attempt = 0; ; attempt += 1) {
+            sharedController.signal.throwIfAborted()
+            try {
+              chunk = await reader.downloadChunk(sha256, offset, sharedController.signal)
+              break
+            } catch (error) {
+              if (sharedController.signal.aborted) throw error
+              const busy = error instanceof ArkmePluginError && error.code === 'dingtalk-archive-busy'
+              const delay = DINGTALK_BUSY_RETRY_DELAYS_MS[attempt]
+              if (!busy || delay === undefined || this.imageGeneration !== generation) {
+                throw error
+              }
+              const jitter = Math.floor(Math.random() * 150)
+              await waitWithAbort(delay + jitter, sharedController.signal)
+            }
+          }
+          if (
+            !Number.isSafeInteger(chunk.offset)
+            || chunk.offset <= offset
+            || chunk.offset > expectedSize
+            || (chunk.offset < expectedSize && chunk.offset % DINGTALK_ARCHIVE_CHUNK_BYTES !== 0)
+          ) {
+            throw new ArkmePluginError('dingtalk-archive-download-invalid', '钉钉图片分块异常，未显示', true, 502)
+          }
+          const block = Buffer.from(chunk.data, 'base64')
+          if (block.byteLength !== chunk.offset - offset) {
+            throw new ArkmePluginError('dingtalk-archive-download-invalid', '钉钉图片字节长度不符，未显示', true, 502)
+          }
+          chunks.push(block)
+          offset = chunk.offset
+        }
+        const merged = new Uint8Array(expectedSize)
+        let pos = 0
+        for (const chunk of chunks) {
+          merged.set(chunk, pos)
+          pos += chunk.byteLength
+        }
+        const actualHash = createHash('sha256').update(merged).digest('hex')
+        if (actualHash !== sha256) {
+          throw new ArkmePluginError('dingtalk-archive-checksum-failed', '钉钉图片完整性校验失败，未显示', false, 502)
+        }
+        const mimeType = sniffDingTalkImageMimeType(merged)
+        if (mimeType === undefined) {
+          throw new ArkmePluginError('dingtalk-archive-unsupported-image', '该附件暂不支持图片预览', false, 415)
+        }
+        const entry = { bytes: merged, mimeType }
+        if (this.imageGeneration !== generation) {
+          throw new ArkmePluginError('read-account-changed', '账号已切换，请刷新后重试', false, 409)
+        }
+        this.cacheDingTalkImage(cacheKey, entry)
+        return entry
+      }).finally(() => {
+        if (this.dingtalkImageInFlight.get(cacheKey)?.promise === promise) {
+          this.dingtalkImageInFlight.delete(cacheKey)
+        }
+      })
+      shared = { promise, controller: sharedController, waiters: 0 }
+      this.dingtalkImageInFlight.set(cacheKey, shared)
+    }
+    shared.waiters += 1
+    try {
+      return await waitForSharedRequest(shared.promise, signal)
+    } finally {
+      shared.waiters = Math.max(0, shared.waiters - 1)
+      if (shared.waiters === 0 && signal?.aborted === true) {
+        shared.controller.abort()
+      }
+    }
   }
 
   issueWorldVoiceprintMediaRef(viewerUserId: number, input: { remoteUrl: string; mimeType: string }): string {
