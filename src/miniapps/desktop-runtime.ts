@@ -58,6 +58,7 @@ import {
   ARKME_MINIAPP_LIMITS,
   DESKTOP_MINIAPP_BRIDGE_VERSION,
   classifyMiniAppViewportSizeClass,
+  isMiniAppAllOnlyGrantScope,
   MINIAPP_VIEWPORT_BREAKPOINTS,
   type MiniAppDisplayDeclaration,
   type MiniAppManifestV0,
@@ -3158,21 +3159,6 @@ export function injectDesktopPreviewHead(
   return `${injection}${withAttrs}`
 }
 
-const DESKTOP_EVENT_ALL_ONLY_SCOPES = new Set([
-  'event:read',
-  'event:write',
-  'event:manage',
-  'anniversary:read',
-  'anniversary:write',
-  'anniversary:manage',
-  'day_review:read',
-  'day_review:write',
-  'entity:read',
-  'entity:write',
-  'entity:manage',
-  'recording:read',
-  'call:read',
-])
 const DESKTOP_CHAT_RANGE_VALUES = new Set(['all', 'direct_only', 'group_only', 'selected_chats'])
 const DESKTOP_TEAM_RANGE_SCOPES = new Set([
   'storage:team',
@@ -3185,20 +3171,7 @@ const DESKTOP_TEAM_RANGE_SCOPES = new Set([
 ])
 
 function isDesktopAllOnlyGrantScope(scope: string): boolean {
-  return (
-    scope === 'person:read' ||
-    scope === 'notification:send' ||
-    scope === 'activity:write' ||
-    scope === 'system:contacts' ||
-    scope === 'dingtalk_archive:bind' ||
-    scope === 'dingtalk_archive:bound_read' ||
-    scope === 'wechat_import:read' ||
-    scope === 'wechat_import:manage' ||
-    scope === 'dingtalk_archive:read' ||
-    scope === 'dingtalk_archive:manage' ||
-    scope === 'system:account.devices' ||
-    DESKTOP_EVENT_ALL_ONLY_SCOPES.has(scope)
-  )
+  return isMiniAppAllOnlyGrantScope(scope)
 }
 
 function isDesktopChatReadGrantScope(scope: string): boolean {

@@ -53,6 +53,7 @@ import type {
   DesktopMiniAppGrantInput,
   DesktopMiniAppSessionSummary,
 } from '../miniapps/desktop-runtime.js'
+import { isMiniAppAllOnlyGrantScope } from '../miniapps/types.js'
 
 import {
   buildResponsiveUpgradePrompt,
@@ -393,9 +394,43 @@ const SCOPE_LABELS: Record<string, { title: string; highRisk?: boolean; official
     title: '记录应用内活动足迹',
     disclosure: '允许此小程序记录你在其中的操作过程与结果（仅本人与私密 Arko 可见，可随时关闭或删除）',
   },
+  'wechat_import:read': {
+    title: '读取本人已导入微信聊天记录',
+    disclosure: '仅对即我官方签名小程序开放：查看本人已导入的微信历史会话、消息、群成员、手机号提取与共同群聊记录，媒体通过宿主会话级隔离代理读取。',
+  },
+  'wechat_import:manage': {
+    title: '管理微信聊天记录导入批次',
+    highRisk: true,
+    disclosure: '仅对即我官方签名小程序开放：查看或删除本人微信历史导入批次，并在桌面端执行本地微信备份包导入任务。',
+  },
+  'dingtalk_archive:read': {
+    title: '读取本人私密钉钉聊天归档',
+    disclosure: '仅对即我官方强隔离（strict_isolated）小程序开放：读取本人端到端加密隔离的钉钉聊天归档与附件预览，零活动足迹、零 AI 接入、零通知与零截图留痕。',
+  },
+  'dingtalk_archive:manage': {
+    title: '管理钉钉归档导入与撤回批次',
+    highRisk: true,
+    disclosure: '仅对即我官方强隔离（strict_isolated）小程序开放：撤回已导入的钉钉归档批次（需二次预览与令牌确认），并在桌面端执行本地钉钉迁移目录导入。',
+  },
+  'dingtalk_archive:bind': {
+    title: '识别并关联钉钉联系人到即我私聊与说话人（高敏感）',
+    highRisk: true,
+    disclosure: '仅对即我官方强隔离（strict_isolated）小程序开放：允许你显式将钉钉历史会话关联到指定即我私聊或说话人档案，所有关联操作均需逐项确认。',
+  },
+  'dingtalk_archive:bound_read': {
+    title: '读取已绑定钉钉会话记录（高敏感）',
+    highRisk: true,
+    disclosure: '仅对即我官方强隔离（strict_isolated）小程序开放：按你的显式绑定关系读取对应钉钉会话记录，严格受限于当前已授权范围且不写入全局活动足迹。',
+  },
   'media:pick': { title: '选择本地图片或短视频' },
   'media:camera': { title: '使用相机拍照或扫码' },
   'media:microphone': { title: '录制语音' },
+}
+
+export function getMiniAppGrantScopeLabel(
+  scope: string,
+): { title: string; highRisk?: boolean; officialExclusive?: boolean; disclosure?: string } | undefined {
+  return SCOPE_LABELS[scope]
 }
 
 function formatRuleScheduleSummary(rule: ArkmeMiniAppNotificationRule): string {
@@ -432,24 +467,31 @@ function isActivityWriteDefaultEnabled(session: DesktopMiniAppSessionSummary): b
   return true
 }
 
-function isAllOnlyGrantScope(scope: string): boolean {
+export function isAllOnlyGrantScope(scope: string): boolean {
+  return isMiniAppAllOnlyGrantScope(scope)
+}
+
+export function isStrictIsolatedMiniAppSession(
+  session?: Pick<DesktopMiniAppSessionSummary, 'privacyTier'> | null,
+): boolean {
+  return session?.privacyTier === 'strict_isolated'
+}
+
+export function shouldMountMiniAppFloatingArko(
+  session?: Pick<DesktopMiniAppSessionSummary, 'privacyTier'> | null,
+): boolean {
+  return !isStrictIsolatedMiniAppSession(session)
+}
+
+export function shouldPreferMiniAppInHostTaskForm(params: {
+  session?: Pick<DesktopMiniAppSessionSummary, 'privacyTier'> | null
+  floatingArkoEligible: boolean
+  hasPendingConfirm: boolean
+}): boolean {
   return (
-    scope === 'person:read' ||
-    scope === 'recording:read' ||
-    scope === 'call:read' ||
-    scope === 'day_review:read' ||
-    scope === 'day_review:write' ||
-    scope === 'anniversary:read' ||
-    scope === 'anniversary:write' ||
-    scope === 'anniversary:manage' ||
-    scope === 'notification:send' ||
-    scope === 'activity:write' ||
-    scope === 'event:read' ||
-    scope === 'event:write' ||
-    scope === 'event:manage' ||
-    scope === 'entity:read' ||
-    scope === 'entity:write' ||
-    scope === 'entity:manage'
+    !isStrictIsolatedMiniAppSession(params.session) &&
+    params.floatingArkoEligible &&
+    !params.hasPendingConfirm
   )
 }
 
@@ -998,6 +1040,9 @@ export function ArkmeMiniAppPlayerModal({
       setPendingConfirm(undefined)
       pendingConfirmRef.current = undefined
       setConfirmBusy(false)
+      floatingArkoEligibleRef.current = false
+      setPendingTaskMount(undefined)
+      pendingTaskMountReplyRef.current.clear()
       setGrantError('')
       setGrantBusy(false)
       setSettingsOpen(false)
@@ -1477,7 +1522,11 @@ export function ArkmeMiniAppPlayerModal({
           ...(callVisitId ? { visitId: callVisitId } : {}),
           envelope,
           ...(confirmationToken ? { confirmationToken } : {}),
-          ...(floatingArkoEligibleRef.current && pendingConfirmRef.current === undefined
+          ...(shouldPreferMiniAppInHostTaskForm({
+            session: activeSessionRef.current,
+            floatingArkoEligible: floatingArkoEligibleRef.current,
+            hasPendingConfirm: pendingConfirmRef.current !== undefined,
+          })
             ? { preferInHostTaskForm: true }
             : {}),
         },
@@ -1519,8 +1568,11 @@ export function ArkmeMiniAppPlayerModal({
           ok &&
           typeof res.mountTaskFormCode === 'string' &&
           /^[A-Za-z0-9_-]{6,32}$/.test(res.mountTaskFormCode.trim()) &&
-          floatingArkoEligibleRef.current &&
-          pendingConfirmRef.current === undefined
+          shouldPreferMiniAppInHostTaskForm({
+            session: activeSessionRef.current,
+            floatingArkoEligible: floatingArkoEligibleRef.current,
+            hasPendingConfirm: pendingConfirmRef.current !== undefined,
+          })
         ) {
           taskMountNonceRef.current += 1
           const nonce = taskMountNonceRef.current
@@ -1766,6 +1818,10 @@ export function ArkmeMiniAppPlayerModal({
           }, callSessionId)
         }
         if (method === 'mp.ui.askArko') {
+          if (activeSessionRef.current.privacyTier === 'strict_isolated') {
+            replyErr('permission_denied', 'privacy_tier="strict_isolated" 小程序禁止呼出 Arko 对话')
+            return
+          }
           const prompt = typeof params.prompt === 'string' ? params.prompt.trim() : ''
           if (!prompt) {
             replyErr('invalid_request', 'prompt 不能为空')
@@ -3038,10 +3094,12 @@ export function ArkmeMiniAppPlayerModal({
   }
 
   const handleRepairWithArko = () => {
+    if (activeSession.privacyTier === 'strict_isolated') return
     prefillArkoAndClose(liveAuditSummary.repairPrompt, tr('已复制体检修复指令，请粘贴发给 Arko'))
   }
 
   const handleUpgradeResponsiveWithArko = () => {
+    if (activeSession.privacyTier === 'strict_isolated') return
     const prompt = buildResponsiveUpgradePrompt({
       name: activeSession.name,
       extensionId: activeSession.extensionId,
@@ -3806,6 +3864,7 @@ export function ArkmeMiniAppPlayerModal({
                   >
                     {tr('恢复紧凑视图')}
                   </button>
+                  {activeSession.privacyTier !== 'strict_isolated' && (
                   <button
                     type="button"
                     data-miniapp-upgrade-responsive="true"
@@ -3823,6 +3882,7 @@ export function ArkmeMiniAppPlayerModal({
                   >
                     {tr('让 Arko 升级宽屏')}
                   </button>
+                  )}
                 </div>
               </div>
             )}
@@ -4378,6 +4438,7 @@ export function ArkmeMiniAppPlayerModal({
                       >
                         {tr('复制摘要')}
                       </button>
+                      {activeSession.privacyTier !== 'strict_isolated' && (
                       <button
                         type="button"
                         data-miniapp-audit-repair="true"
@@ -4394,6 +4455,7 @@ export function ArkmeMiniAppPlayerModal({
                       >
                         {tr('一键让 Arko 修')}
                       </button>
+                      )}
                     </div>
                   </div>
                   {liveAuditSummary.errors.length === 0 && liveAuditSummary.warnings.length === 0 && liveAuditSummary.infos.length === 0 ? (
@@ -4687,6 +4749,7 @@ export function ArkmeMiniAppPlayerModal({
             </div>
           </div>
         )}
+        {shouldMountMiniAppFloatingArko(activeSession) && (
         <ArkmeFloatingArkoCompanion
           surface="miniapp"
           suppressed={Boolean(pendingConfirm)}
@@ -4734,6 +4797,7 @@ export function ArkmeMiniAppPlayerModal({
             stateSnapshot: companionStateSnapshot,
           }}
         />
+        )}
       </section>
   )
 
