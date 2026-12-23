@@ -5628,4 +5628,32 @@ recordingAnalysisV1: true,
   ): Promise<{ ok: true; result: unknown } | { ok: false; code: string; message: string; retry_after_ms?: number }> {
     return await this.runtime.extensionRuntimeInvoke(body, signal)
   }
+
+  /** Authoritative environment name matching jotmo-device's production/test separation. */
+  deviceEnvironment(): 'production' | 'test' {
+    return this.config.environment === 'prod' ? 'production' : 'test'
+  }
+
+  /** Request a verified PC USB firmware upgrade plan from jotmo-device for the bound charging case & docked pendants. */
+  async requestDeviceUsbFirmwarePlan(
+    body: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<import('./local-case/contract.js').CaseUsbPlanResponse> {
+    return await this.runtime.authenticatedDevicePost<import('./local-case/contract.js').CaseUsbPlanResponse>(
+      '/api/v1/device/firmware/usb-plan',
+      body,
+      undefined,
+      signal,
+    )
+  }
+
+  /** Download and cryptographically verify an official firmware binary via short-lived opaque download token. */
+  async downloadDeviceFirmwareBinary(
+    downloadToken: string,
+    expectedSize: number,
+    expectedSha256: string,
+    signal?: AbortSignal,
+  ): Promise<Buffer> {
+    return await this.runtime.downloadVerifiedFirmwareBinary(downloadToken, expectedSize, expectedSha256, signal)
+  }
 }

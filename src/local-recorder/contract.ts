@@ -43,6 +43,8 @@ export interface LocalRecorderSnapshot {
   supported: boolean
   reason?: string
   devices: LocalRecorderDevice[]
+  cases?: import('../local-case/contract.js').LocalCaseDevice[]
+  casePortsPresent?: boolean
 }
 export interface LocalRecorderAudio {
   ref: string
@@ -54,3 +56,4 @@ export interface LocalRecorderRecordingPage { items: LocalRecorderRecording[]; t
 export type LocalRecorderOperation =
   | 'recorders.local.snapshot' | 'recorders.local.discover' | 'recorders.local.sync'
   | 'recorders.local.stop' | 'recorders.local.prepare' | 'recorders.local.import' | 'recorders.local.recordings'
+  | 'recorders.local.case.refresh' | 'recorders.local.case.upgrade' | 'recorders.local.case.diagnostics'

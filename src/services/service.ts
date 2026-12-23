@@ -181,6 +181,7 @@ export interface ArkmeServiceConfig {
   memoryCoreBaseUrl?: string
   routePath: string
   audioBaseUrl: string
+  deviceBaseUrl?: string
   openApiBaseUrl?: string
   extensionPublishBaseUrl?: string
   requestTimeoutMs: number
@@ -712,6 +713,7 @@ export class ServiceRuntime {
       ...(this.config.teamBaseUrl ? [[this.config.teamBaseUrl, 'team'] as [string, ArkmeRequestService]] : []),
       [this.config.recordBaseUrl, 'record'],
       [this.config.audioBaseUrl, 'audio'],
+      ...(this.config.deviceBaseUrl ? [[this.config.deviceBaseUrl, 'device'] as [string, ArkmeRequestService]] : []),
       [this.config.worldBaseUrl, 'world'],
       [this.config.relationBaseUrl, 'relation'],
       [this.config.intelligentBaseUrl, 'intelligent'],
@@ -1616,6 +1618,202 @@ export class ServiceRuntime {
       session = await this.refreshAccessToken(session, signal)
       return await this.post<T>(this.config.audioBaseUrl, path, body, session.accessToken, [200], signal, false, requestOptions(), options.preserveAudioHttpError)
     }
+  }
+
+  resolveDeviceBaseUrl(): string {
+    const explicit = this.config.deviceBaseUrl?.trim()
+    if (explicit) return explicit.replace(/\/+$/, '')
+    return this.config.environment === 'prod' ? 'https://device.jotmo.cc' : 'https://jotmo-device.senguo.me'
+  }
+
+  async authenticatedDevicePost<T>(
+    path: string,
+    body: Record<string, unknown>,
+    initialSession?: ArkmeSessionCredentials,
+    signal?: AbortSignal,
+    options: ArkmeRemoteRequestOptions = {},
+  ): Promise<T> {
+    const baseUrl = this.resolveDeviceBaseUrl()
+    let session = initialSession ?? await this.requireSession()
+    const requestOptions = () => this.authenticatedRequestOptions(session, 'device', 'write', options)
+    try {
+      return await this.post<T>(baseUrl, path, body, session.accessToken, [0], signal, false, requestOptions(), true)
+    } catch (error) {
+      if (!(error instanceof ArkmePluginError) || !['auth-http-401', 'auth-http-403'].includes(error.code)) {
+        throw error
+      }
+      session = await this.refreshAccessToken(session, signal)
+      return await this.post<T>(baseUrl, path, body, session.accessToken, [0], signal, false, requestOptions(), true)
+    }
+  }
+
+  async downloadVerifiedFirmwareBinary(
+    downloadToken: string,
+    expectedSize: number,
+    expectedSha256: string,
+    signal?: AbortSignal,
+    timeoutMs?: number,
+  ): Promise<Buffer> {
+    const MAX_FIRMWARE_BYTES = 4 * 1024 * 1024
+    const cleanToken = downloadToken.trim()
+    if (cleanToken === '' || cleanToken.length > 1024) {
+      throw new ArkmePluginError('firmware-download-invalid', '固件下载凭证无效', false, 400)
+    }
+    if (!Number.isInteger(expectedSize) || expectedSize <= 0 || expectedSize > MAX_FIRMWARE_BYTES) {
+      throw new ArkmePluginError('firmware-download-invalid', '固件大小超出允许范围', false, 400)
+    }
+    const wantSha = expectedSha256.trim().toLowerCase()
+    if (!/^[0-9a-f]{64}$/.test(wantSha)) {
+      throw new ArkmePluginError('firmware-download-invalid', '固件校验摘要格式无效', false, 400)
+    }
+
+    const baseUrl = this.resolveDeviceBaseUrl()
+    let targetUrl: URL
+    try {
+      targetUrl = new URL('/api/v1/device/firmware/usb-download', baseUrl)
+    } catch {
+      throw new ArkmePluginError('firmware-download-invalid', '固件服务地址无效', false, 400)
+    }
+    if (targetUrl.protocol !== 'https:' || targetUrl.username !== '' || targetUrl.password !== '') {
+      throw new ArkmePluginError('firmware-download-invalid', '固件服务地址必须为安全 HTTPS 链接', false, 400)
+    }
+
+    const budgetMs = Math.max(1_000, timeoutMs ?? Math.max(this.config.requestTimeoutMs, 60_000))
+    const timeoutSignal = AbortSignal.timeout(budgetMs)
+    const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
+
+    const toDownloadError = (err: unknown): unknown => {
+      if (err instanceof ArkmePluginError) return err
+      if (signal?.aborted) return err
+      if (timeoutSignal.aborted) {
+        return new ArkmePluginError('firmware-download-timeout', '固件包下载超时，请检查网络连接后重试', true, 504)
+      }
+      return new ArkmePluginError('firmware-download-failed', '固件包下载失败，请检查网络连接后重试', true, 502)
+    }
+
+    let session = await this.requireSession()
+    const issueRequest = async (accessToken: string): Promise<Response> => {
+      return await this.fetchImpl(targetUrl.toString(), {
+        method: 'POST',
+        redirect: 'error',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ download_token: cleanToken }),
+        signal: combinedSignal,
+      })
+    }
+
+    let response: Response
+    try {
+      response = await issueRequest(session.accessToken)
+      if (response.status === 401 || response.status === 403) {
+        await response.body?.cancel().catch(() => undefined)
+        session = await this.refreshAccessToken(session, combinedSignal)
+        response = await issueRequest(session.accessToken)
+      }
+    } catch (err) {
+      throw toDownloadError(err)
+    }
+
+    if (response.status === 401 || response.status === 403) {
+      await response.body?.cancel().catch(() => undefined)
+      throw new ArkmePluginError(`auth-http-${response.status}`, '登录状态已失效，请重新登录即我后重试', false, response.status)
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined)
+      throw new ArkmePluginError('firmware-download-failed', `固件包下载失败 (HTTP ${response.status})`, true, 502)
+    }
+
+    const contentType = (response.headers.get('content-type') ?? '').toLowerCase()
+    if (contentType.includes('application/json')) {
+      let envelopeText = ''
+      try {
+        envelopeText = await response.text()
+      } catch (err) {
+        toDownloadError(err)
+      }
+      let parsed: { code?: unknown; message?: unknown } | undefined
+      try {
+        parsed = JSON.parse(envelopeText) as { code?: unknown; message?: unknown }
+      } catch {
+        throw new ArkmePluginError('firmware-download-failed', '固件服务返回了无法解析的响应', true, 502)
+      }
+      const code = typeof parsed.code === 'number' ? parsed.code : 50001
+      throw new ArkmePluginError(`arkme-code-${code}`, '固件下载凭证已失效或通道已暂停，请刷新状态后重试', code === 50001, 409)
+    }
+    if (!contentType.includes('application/octet-stream')) {
+      await response.body?.cancel().catch(() => undefined)
+      throw new ArkmePluginError('firmware-download-invalid', '固件下载响应类型异常', true, 502)
+    }
+
+    const contentLengthHeader = response.headers.get('content-length')
+    if (contentLengthHeader !== null && /^\d+$/.test(contentLengthHeader.trim())) {
+      const declared = Number(contentLengthHeader.trim())
+      if (declared !== expectedSize) {
+        await response.body?.cancel().catch(() => undefined)
+        throw new ArkmePluginError('firmware-download-corrupted', '固件体积校验失败，请稍后重试', true, 502)
+      }
+    }
+
+    const chunks: Buffer[] = []
+    let received = 0
+    try {
+      if (response.body) {
+        const reader = response.body.getReader()
+        let abortReject: ((err: unknown) => void) | undefined
+        const abortPromise = new Promise<never>((_resolve, reject) => {
+          abortReject = reject
+        })
+        void abortPromise.catch(() => undefined)
+        const onAbort = () => {
+          abortReject?.(combinedSignal.reason ?? new Error('aborted'))
+          void reader.cancel().catch(() => undefined)
+        }
+        if (combinedSignal.aborted) {
+          onAbort()
+        } else {
+          combinedSignal.addEventListener('abort', onAbort, { once: true })
+        }
+        try {
+          while (true) {
+            combinedSignal.throwIfAborted()
+            const { done, value } = await Promise.race([reader.read(), abortPromise])
+            combinedSignal.throwIfAborted()
+            if (done) break
+            const chunk = Buffer.from(value)
+            received += chunk.length
+            if (received > expectedSize) {
+              await reader.cancel().catch(() => undefined)
+              throw new ArkmePluginError('firmware-download-corrupted', '固件体积超出预期，请稍后重试', true, 502)
+            }
+            chunks.push(chunk)
+          }
+          combinedSignal.throwIfAborted()
+        } finally {
+          combinedSignal.removeEventListener('abort', onAbort)
+          reader.releaseLock()
+        }
+      } else {
+        combinedSignal.throwIfAborted()
+        const buf = Buffer.from(await response.arrayBuffer())
+        received = buf.length
+        chunks.push(buf)
+      }
+    } catch (err) {
+      throw toDownloadError(err)
+    }
+
+    const buf = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, received)
+    if (buf.length !== expectedSize) {
+      throw new ArkmePluginError('firmware-download-corrupted', '固件体积校验失败，请稍后重试', true, 502)
+    }
+    const actualSha = createHash('sha256').update(buf).digest('hex')
+    if (actualSha !== wantSha) {
+      throw new ArkmePluginError('firmware-download-corrupted', '固件 SHA-256 完整性校验未通过', true, 502)
+    }
+    return buf
   }
 
   /** Binary service reads keep account scope and credentials in the Host. */

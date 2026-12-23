@@ -2976,4 +2976,78 @@ PC 手动上传|PC Manual Upload
 表态标为已读（当前 {count} 条）|Mark {count} loaded reactions as read
 表态标记已读失败，请重试|Failed to mark reactions as read. Please try again.
 已读 {done} 条，另有 {failed} 条标记失败，请重试|Marked {done} as read; {failed} failed. Please try again.
+选择本地设备|Select local device
+等待连接设备|Waiting for device
+充电盒|Charging case
+个在仓吊坠|docked pendants
+在仓吊坠|Docked pendants
+充电盒概览|Charging case overview
+在仓吊坠列表|Docked pendants list
+充电盒与吊坠详情|Charging case & pendants details
+连接本地设备|Connect local device
+通过 USB 连接充电盒或录音器|Connect a charging case or recorder via USB
+通过 USB 连接充电盒（含在仓吊坠）或录音器，再点击右上方“查找设备”。|Connect a charging case (with docked pendants) or recorder via USB, then click "Find devices".
+插入充电盒或录音器后，点击“查找设备”。|Plug in a charging case or recorder, then click "Find devices".
+生产环境|Production
+测试环境|Test
+环境待核对|Environment pending
+USB 已连接|USB connected
+启动确认中|Confirming boot
+当前版本|Current version
+刷新状态|Refresh status
+正在刷新…|Refreshing…
+导出诊断|Export diagnostics
+正在导出…|Exporting…
+电量与供电|Power & battery
+存储卡|SD card
+网络与同步|Network & sync
+USB 固件升级|USB firmware upgrade
+一键升级至最新固件|Upgrade to latest firmware
+一键升级在仓吊坠|Upgrade docked pendants
+正在升级…|Upgrading…
+升级进行中，请勿拔出 USB 数据线或断开电源|Upgrade in progress — do not unplug USB or disconnect power
+固件升级进度|Firmware upgrade progress
+已启动 USB 固件升级，请保持 USB 连接不要拔线|Started USB firmware upgrade. Keep USB connected.
+已导出充电盒脱敏诊断文件|Exported sanitized case diagnostics
+吊坠|Pendant
+恢复模式|Recovery mode
+已是最新|Up to date
+可升级|Upgrade available
+早期工程版本|Early engineering build
+暂未升级|Not upgraded yet
+待重新核对|Needs re-check
+充电盒已是最新，部分在仓吊坠暂不可升级或待核对|Charging case is up to date; some docked pendants cannot be upgraded or need re-check
+充电盒已是最新版本，但部分在仓吊坠暂未满足升级条件或处于恢复模式，请查看下方吊坠列表。|The charging case is up to date, but some docked pendants are not yet eligible or are in recovery mode. Check the pendant list below.
+请通过即我手机 App 更新充电盒|Update charging case in the Arkme mobile app
+当前充电盒启用了硬件安全保护，请打开即我手机 App 通过蓝牙完成固件更新。|Hardware security protection is enabled on this charging case. Please update its firmware over Bluetooth in the Arkme mobile app.
+未检测到存储卡，请确认存储卡已插紧|No SD card detected. Make sure the SD card is firmly inserted.
+存储卡当前处于只读保护状态，建议检查或更换|The SD card is read-only. Please inspect or replace it.
+存储卡尚未格式化，请在手机端检查存储状态|The SD card is not formatted. Check storage status in the mobile app.
+吊坠正忙，稍后刷新即可|Pendant is busy; refresh shortly
+触点连接不稳定，请重新放好后刷新|Contact unstable; reseat the pendant and refresh
+需先在手机端完成访问授权|Authorize access in the mobile app first
+访问授权未通过，请在手机端核对归属|Access authorization failed; check ownership in the mobile app
+存储卡异常，请先检查充电盒存储卡|SD card issue; check the charging case SD card first
+待重新读取|Pending re-read
+USB 供电正常|USB power connected
+初始化中|Initializing
+正在读取存储卡，稍后刷新即可|Reading SD card; refresh shortly
+未检测到|Not detected
+只读保护|Read-only
+未格式化|Unformatted
+充电盒已是最新正式版，无需更新。|The charging case is already on the latest official firmware.
+重新连接|Reconnect
+正在连接…|Connecting…
+已保存网络|Wi-Fi saved
+可用空间正常|Healthy free space
+核验下载|Verify & download
+写入充电盒|Flash case
+重启确认|Reboot confirm
+完成核验|Final check
+充电盒已升级至最新官方正式版并核验通过。|The charging case has been upgraded to the latest official firmware and verified.
+未放入吊坠|Empty slot
+运行环境|Environment
+电池电量|Battery
+暂无在仓吊坠|No docked pendants
+放入充电盒后点击刷新|Dock a pendant and refresh
 `.trim().split('\n').map(line => { const index = line.indexOf('|'); return [line.slice(0, index), line.slice(index + 1)] }))
