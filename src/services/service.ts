@@ -76,6 +76,7 @@ arkoFileRefs(userId:number):Promise<string[]>
   readonly personImpact?: import('../local-person-impact.js').LocalPersonImpactStore
   readonly selfFeed?: import('../self-feed-cache.js').SelfFeedCache
   readonly commonGroups?: import('../common-groups.js').CommonGroupStore
+  readonly teamTimeline?: import('../team-timeline-cache.js').TeamTimelineCache
   readRecordingSpeakerCache?(scope: string, userId: number): Promise<import('../types.js').ArkmeRecordingSpeakerCandidate[] | undefined>
   writeRecordingSpeakerCache?(scope: string, userId: number, candidates: import('../types.js').ArkmeRecordingSpeakerCandidate[]): Promise<void>
   clearRecordingSpeakerCache?(scope: string, userId: number): Promise<void>

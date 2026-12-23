@@ -4377,8 +4377,9 @@ export function ArkmeSurface({
           }
           entryTrace?.('local-start')
           const readEntry = async (signal: AbortSignal, allowLatest: boolean, previewLatestOnAnchorMiss = false) => {
+            const optimisticDelegation = !offline && source.accessKind === 'team_delegation'
             const readLocal = (anchor?: string) => callArkme<ArkmeTimelinePage>('source.timeline', {
-              sourceRef, limit, cursor: { unified: { mode: 'initial', cacheOnly: true, ...(anchor ? { anchorId: anchor } : {}) } },
+              sourceRef, limit, cursor: { unified: { mode: 'initial', cacheOnly: true, ...(optimisticDelegation ? { optimisticDelegationPreview: true } : {}), ...(anchor ? { anchorId: anchor } : {}) } },
             }, signal)
             try { return await readLocal(anchorId) }
             catch (caught) {
@@ -4493,8 +4494,8 @@ export function ArkmeSurface({
         }
         const cursor = pageCursor?.unified
         if (!sourceIsChat || cursor?.cacheOnly || (cursor?.mode !== 'older' && (cursor?.mode !== 'newer' || intent !== 'history'))) return readTimelinePage(pageCursor)
-        const localCursor = { ...pageCursor, unified: { ...cursor, cacheOnly: true } }
         const offline = typeof navigator !== 'undefined' && navigator.onLine === false
+        const localCursor = { ...pageCursor, unified: { ...cursor, cacheOnly: true, ...(source.accessKind === 'team_delegation' && !offline ? { optimisticDelegationPreview: true } : {}) } }
         const readCloud = () => readTimelinePage(pageCursor, 'cloud')
         const readRemote = () => (historyTiming ? historyTiming.readCloud(readCloud) : readCloud()).catch(async caught => {
           if (isArkmeRequestAbort(caught, controller.signal) || !isArkmeTransientReadFailure(caught)) throw caught
@@ -5382,7 +5383,7 @@ export function ArkmeSurface({
       signal => callArkme<ArkmeTimelinePage>('source.timeline', {
         sourceRef,
         limit: 40,
-        cursor: { unified: { mode: 'initial', cacheOnly: true } },
+        cursor: { unified: { mode: 'initial', cacheOnly: true, ...(source?.accessKind === 'team_delegation' ? { optimisticDelegationPreview: true } : {}) } },
       }, signal),
       controller.signal,
       false,
@@ -5401,7 +5402,7 @@ export function ArkmeSurface({
       race.cancel()
       return false
     }
-  }, [activateUnreadFallbackGuard, authenticatedAccountKey, messageMerge, sourceIsChat, visibleUnreadLocateKey])
+  }, [activateUnreadFallbackGuard, authenticatedAccountKey, messageMerge, source?.accessKind, sourceIsChat, visibleUnreadLocateKey])
 
   const locateFirstUnread = useCallback(async (): Promise<boolean> => {
     if (!source || !sourceIsChat || !activeConversation || firstUnreadRequest.current) return false

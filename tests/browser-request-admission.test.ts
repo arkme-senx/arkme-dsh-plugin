@@ -131,3 +131,30 @@ it('caps image reads at 2 slots so slow avatars cannot starve interactive world 
   while (releases.length > 0) releases.shift()!()
   await Promise.all([...images, ...previews])
 })
+
+it('admits foreground localFast cacheOnly timeline reads immediately and caps team avatar batches at 2 image slots', async () => {
+  browser()
+  const releases: Array<() => void> = [], entered: string[] = []
+  const work = (label: string) => async () => { entered.push(label); await new Promise<void>(r => releases.push(r)); return label }
+
+  const teamAvatars = Array.from({ length: 4 }, (_, i) => run('team.app.image-cache.batch', undefined, work(`avatar-${i}`)))
+  await vi.waitFor(() => expect(entered).toEqual(['avatar-0', 'avatar-1']))
+
+  const remoteReads = [
+    run('team.app.workspace', undefined, work('workspace-0')),
+    run('team.app.sources.cards', undefined, work('cards-0')),
+  ]
+  await vi.waitFor(() => expect(entered).toEqual(['avatar-0', 'avatar-1', 'workspace-0', 'cards-0']))
+
+  // All 4 interactive/image slots are now saturated; foreground cacheOnly reads still bypass immediately via localFast.
+  await expect(run('team.app.timeline', undefined, async () => { entered.push('dm-cache'); return 'dm' }, { localFast: true })).resolves.toBe('dm')
+  await expect(run('source.timeline', undefined, async () => { entered.push('group-cache'); return 'group' }, { localFast: true })).resolves.toBe('group')
+  expect(entered).toEqual(['avatar-0', 'avatar-1', 'workspace-0', 'cards-0', 'dm-cache', 'group-cache'])
+
+  while (releases.length > 0) releases.shift()!()
+  await vi.waitFor(() => {
+    while (releases.length > 0) releases.shift()!()
+    expect(entered).toHaveLength(8)
+  })
+  await Promise.all([...teamAvatars, ...remoteReads])
+})

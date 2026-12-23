@@ -122,7 +122,11 @@ export interface TeamMessage {
   localMarkRef?: string
 }
 export interface TeamPage<T> { items: T[]; hasMore: boolean; nextCursor?: string }
-export interface TeamTimeline { conversation: TeamConversation; messages: TeamMessage[]; worldPosts?: TeamWorldPost[]; readOnly?: boolean; hasMore: boolean; beforeSeq: number }
+export interface TeamTimelineCacheMetadata {
+  origin: 'local' | 'network'
+  stale?: boolean
+}
+export interface TeamTimeline { conversation: TeamConversation; messages: TeamMessage[]; worldPosts?: TeamWorldPost[]; readOnly?: boolean; hasMore: boolean; beforeSeq: number; cache?: TeamTimelineCacheMetadata }
 export interface TeamOpen { channel: TeamChannel; openInbox: boolean; conversation?: TeamConversation }
 export interface TeamSendResult { message?: TeamMessage; reason?: string }
 export interface TeamReceiptMember extends TeamIdentity { key?: string; isMe?: boolean; read?: boolean; readAt?: number }

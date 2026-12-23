@@ -12,6 +12,7 @@ import { arkmeTopicDisplayName, isArkmeDSHInputTopic } from '../topic-policy.js'
 import { stripPrivacyLockedChatPreview } from '../chat-policy-projection.js'
 import { stripUnverifiedClearedChatPreview } from '../chat-activity-preview.js'
 import { resetTeamWorkspaceCache } from './team-workspace-cache.js'
+import { resetTeamTimelineCache } from './team-timeline-cache.js'
 
 const POINTER_KEY = 'dsh-arkme:navigation:v1:last-user'
 const CACHE_KEY_PREFIX = 'dsh-arkme:navigation:v1:user:'
@@ -327,6 +328,7 @@ export function clearAllNavigationSelfTopicCaches(storage?: Storage): void {
 export function clearLastNavigationCache(storage?: Storage): void {
   const target = storageOrUndefined(storage)
   resetTeamWorkspaceCache({ clearPersisted: true, storage: target })
+  resetTeamTimelineCache()
   if (target === undefined) return
   try { target.removeItem(POINTER_KEY) }
   catch { /* Ignore unavailable browser storage. */ }
@@ -351,6 +353,7 @@ export function reconcileNavigationProviderInstance(instanceId: string, storage?
     }
     for (const key of staleKeys) target.removeItem(key)
     resetTeamWorkspaceCache({ clearPersisted: true, storage: target })
+    resetTeamTimelineCache()
     target.setItem(PROVIDER_INSTANCE_KEY, normalized)
     return true
   } catch {
