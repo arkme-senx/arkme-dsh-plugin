@@ -4912,6 +4912,10 @@ export type ArkmeChatClientEvent = {
   clear?: boolean
   thoughtReplyRootUid?: string
   stream?: import('./record-thought-contract.js').ArkmeThoughtStreamUpdate
+  workroom?: {
+    readonly sessionId?: number
+    readonly status?: string
+  }
 } | {
   type: 'recall-policy-changed'
   revision: number

@@ -11,6 +11,13 @@ it('decodes both private and public chat invalidations without trusting pushed c
   expect(decodeThoughtNotification(line({ biz_type: 10, data: { root_record_uid: 'root-1', chat_session_uid: 'chat', status: 'ready' } }), 'notify')).toEqual({ reply: { rootUid: 'root-1', chatSessionUid: 'chat' } })
   expect(decodeThoughtNotification(line({ biz_type: 10, data: { root_record_uid: 'root-2', status: 'failed' } }), 'notify')).toEqual({ reply: { rootUid: 'root-2' } })
   expect(decodeThoughtNotification(line({ biz_type: 10, data: { root_record_uid: 'root-2', status: 'generating' } }), 'notify')).toBeUndefined()
+  expect(decodeThoughtNotification(line({ biz_type: 9, data: { session_id: 18968, status: 'completed', content: 'untrusted' } }), 'notify')).toEqual({
+    workroom: { sessionId: 18968, status: 'completed' },
+  })
+  expect(decodeThoughtNotification(line({ biz_type: 9, data: { session_id: 0, status: 'completed' } }), 'notify')).toEqual({
+    workroom: { status: 'completed' },
+  })
+  expect(decodeThoughtNotification(line({ biz_type: 9, data: { session_id: 0, status: 'unknown_noise' } }), 'notify')).toBeUndefined()
 })
 it('accepts self response deltas, ignores legacy chat content and never displays upstream errors', () => {
   const event = { msg_id: 'stream', kind: 8, payload: { record_uid: 'note', msg_id: 'stream', delta: '你好', content_len: 6, status: 'running' } }
@@ -44,6 +51,9 @@ it('uses receive-only Intelligent streams, refreshes the existing event channel 
     emit.mockClear()
     controllers[0]!.enqueue(encoder.encode(`${line({ biz_type: 10, data: { root_record_uid: 'root-1', chat_session_uid: 'chat', status: 'ready' } })}\n\n`))
     await vi.waitFor(() => expect(emit).toHaveBeenCalledWith({ type: 'thought-invalidated', accountScope: 'production:42', sourceKey: 'opaque-source', thoughtReplyRootUid: 'root-1' }))
+    emit.mockClear()
+    controllers[0]!.enqueue(encoder.encode(`${line({ biz_type: 9, data: { session_id: 18968, status: 'completed' } })}\n\n`))
+    await vi.waitFor(() => expect(emit).toHaveBeenCalledWith({ type: 'thought-invalidated', accountScope: 'production:42', workroom: { sessionId: 18968, status: 'completed' } }))
     emit.mockClear(); userId = 7
     controllers[0]!.enqueue(encoder.encode(`${line({ biz_type: 1, data: { record_uids: ['note'] } })}\n\n`))
     await new Promise(resolve => setTimeout(resolve, 15)); expect(emit).not.toHaveBeenCalled()

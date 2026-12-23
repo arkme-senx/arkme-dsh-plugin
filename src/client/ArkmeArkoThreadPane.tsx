@@ -48,6 +48,7 @@ import {
 } from './harness-home-handoff.js'
 import { tr, useArkmeLocale } from './locale.js'
 import { ArkmeMarkdownBody } from './ArkmeMarkdownBody.js'
+import { subscribeThoughtInvalidation } from './thought-invalidations.js'
 import {
   DesktopScreenshotConfirmCard,
   parseDesktopScreenshotActionFromRaw,
@@ -461,6 +462,31 @@ export function ArkmeArkoThreadPane({
   }, [scrollToBottom, sessionId])
 
   useEffect(() => {
+    if (!accountKey) return
+    const controller = new AbortController()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const unsubscribe = subscribeThoughtInvalidation(change => {
+      if (change.accountScope !== accountKey) return
+      const isGeneralReconcile = !change.sourceKey && !change.thoughtReplyRootUid && !change.stream && !change.workroom
+      if (!change.workroom && !isGeneralReconcile) return
+      if (change.workroom?.sessionId !== undefined && change.workroom.sessionId > 0 && change.workroom.sessionId !== sessionId) {
+        void arkoWorkroomsStore.refresh(accountKey, { silent: true })
+        return
+      }
+      if (timer) clearTimeout(timer)
+      timer = setTimeout(() => {
+        void loadThreadMessages(controller.signal)
+        void arkoWorkroomsStore.refresh(accountKey, { silent: true })
+      }, 180)
+    })
+    return () => {
+      controller.abort()
+      unsubscribe()
+      if (timer) clearTimeout(timer)
+    }
+  }, [accountKey, loadThreadMessages, sessionId])
+
+  useEffect(() => {
     setMessages([])
     setLoadedSessionId(undefined)
     setActiveRun(undefined)
@@ -823,6 +849,9 @@ export function ArkmeArkoThreadPane({
               <ArkmeArkoAvatar size={28} />
               <ArkoWorkroomReportCardView
                 card={item.workroomReport}
+                accountScope={accountKey}
+                fullMessageText={item.text}
+                renderMarkdown={md => <ArkmeMarkdownBody text={md} highlightMentions={false} textStyle={{ fontSize: 13.5, lineHeight: 1.62 }} />}
                 onOpenTarget={(targetId, targetTitle) => {
                   if (onOpenRelatedThread) onOpenRelatedThread(targetId, targetTitle)
                   else arkmeUi.showArkoThread(targetId, targetTitle)

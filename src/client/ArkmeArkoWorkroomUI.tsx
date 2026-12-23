@@ -1,4 +1,4 @@
-// PARITY_SPEC: docs/feature-parity/arko-desktop-delegation.md (跨端对齐必读：桌面端 Arko 汇报卡标识与直达跳转)
+// PARITY_SPEC: docs/feature-parity/arko-desktop-delegation.md, docs/feature-parity/desktop-home-modal-and-execution-modes.md
 import { ArrowSquareOut } from '@phosphor-icons/react/dist/icons/ArrowSquareOut'
 import { CaretRight } from '@phosphor-icons/react/dist/icons/CaretRight'
 import { Check } from '@phosphor-icons/react/dist/icons/Check'
@@ -12,7 +12,10 @@ import { Sparkle } from '@phosphor-icons/react/dist/icons/Sparkle'
 import { StopCircle } from '@phosphor-icons/react/dist/icons/StopCircle'
 import { Trash } from '@phosphor-icons/react/dist/icons/Trash'
 import { X } from '@phosphor-icons/react/dist/icons/X'
-import { useEffect, useRef, useState, type CSSProperties } from 'react'
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import type { DshAccountSessionHistory } from '../dsh-remote/account-session-types.js'
+import type { DshRemoteTimelineNode } from '../dsh-remote/types.js'
+import { callArkme } from './api.js'
 import type {
   ArkmeArkoConversation,
   ArkmeArkoDelegationOrigin,
@@ -368,6 +371,22 @@ const styles: Record<string, CSSProperties> = {
     gap: 8,
     boxSizing: 'border-box',
     boxShadow: '0 2px 10px rgba(23, 25, 28, .04)',
+  },
+  reportCardExpanded: {
+    maxWidth: 680,
+  },
+  reportFullBody: {
+    margin: 0,
+    maxHeight: 340,
+    overflowY: 'auto',
+    padding: '8px 10px',
+    borderRadius: 10,
+    background: arkmeTheme.base,
+    border: `1px solid ${arkmeTheme.borderSoft}`,
+    fontSize: 13.5,
+    lineHeight: '21px',
+    color: arkmeTheme.text,
+    wordBreak: 'break-word',
   },
   reportHeader: {
     display: 'flex',
@@ -942,12 +961,177 @@ export function ArkoUnifiedSwitcherDrawer({
   </aside>
 }
 
+function stripWorkroomReportHeaderPrefix(raw: string | undefined): string {
+  if (!raw) return ''
+  const trimmed = raw.trim()
+  if (trimmed === '') return ''
+  return trimmed.replace(/^【(?:电脑端\s*·\s*)?[^】\r\n]{1,80}】\s*/, '').trim()
+}
+
+function extractAssistantTextFromNodeData(node: DshRemoteTimelineNode): string {
+  const data = (node.data ?? {}) as Record<string, unknown>
+  const message = (typeof data.message === 'object' && data.message !== null ? data.message : {}) as Record<string, unknown>
+  const rawBlocks = Array.isArray(data.blocks)
+    ? data.blocks
+    : Array.isArray(message.content)
+      ? message.content
+      : undefined
+  if (rawBlocks !== undefined) {
+    const parts: string[] = []
+    for (const raw of rawBlocks) {
+      if (!raw || typeof raw !== 'object') continue
+      const block = raw as Record<string, unknown>
+      const kind = String(block.kind ?? block.type ?? '').toLowerCase()
+      // Explicitly exclude reasoning blocks so only final user-facing assistant Markdown is extracted.
+      if (kind === 'text' && typeof block.text === 'string' && block.text.trim() !== '') {
+        parts.push(block.text.trim())
+      }
+    }
+    if (parts.length > 0) return parts.join('\n\n').trim()
+  }
+  const legacyText = typeof data.text === 'string'
+    ? data.text
+    : typeof data.content === 'string'
+      ? data.content
+      : ''
+  if (legacyText.trim() !== '') return legacyText.trim()
+  return [node.presentation?.details, node.presentation?.summary]
+    .filter((part): part is string => typeof part === 'string' && part.trim() !== '')
+    .join('\n')
+    .trim()
+}
+
+function normalizeEpochMillis(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) return 0
+  return value >= 1_000_000_000 && value < 100_000_000_000 ? value * 1000 : value
+}
+
+export function extractAssistantMarkdownForReportFromDshNodes(
+  nodes: readonly DshRemoteTimelineNode[] | undefined,
+  completedAtMillis?: number,
+): string {
+  if (!Array.isArray(nodes) || nodes.length === 0) return ''
+  const sorted = [...nodes].sort(
+    (a, b) => a.anchor_seq - b.anchor_seq || a.ordinal - b.ordinal || a.time - b.time,
+  )
+  // Group consecutive assistant nodes into user-delimited turns so multi-turn sessions
+  // bind to the turn corresponding to `completedAtMillis` rather than drifting onto later follow-up turns.
+  const turns: Array<{ endAtMillis: number; markdown: string }> = []
+  let currentParts: string[] = []
+  let currentEndAt = 0
+  const flushTurn = () => {
+    if (currentParts.length > 0) {
+      turns.push({ endAtMillis: currentEndAt, markdown: currentParts.join('\n\n').trim() })
+      currentParts = []
+      currentEndAt = 0
+    }
+  }
+  for (const node of sorted) {
+    const kind = String(node.kind ?? '').toLowerCase()
+    if (kind === 'user' || kind === 'steering') {
+      flushTurn()
+      continue
+    }
+    if (kind !== 'assistant') continue
+    const text = extractAssistantTextFromNodeData(node)
+    if (text !== '') {
+      currentParts.push(text)
+      const rawTime = typeof node.time === 'number' ? normalizeEpochMillis(node.time) : 0
+      if (rawTime > currentEndAt) currentEndAt = rawTime
+    }
+  }
+  flushTurn()
+  if (turns.length === 0) return ''
+  const normalizedCompletedAt = typeof completedAtMillis === 'number'
+    ? normalizeEpochMillis(completedAtMillis)
+    : 0
+  if (normalizedCompletedAt > 0 && turns.length > 1) {
+    const ceiling = normalizedCompletedAt + 20_000
+    for (let i = turns.length - 1; i >= 0; i -= 1) {
+      const candidate = turns[i]!
+      if (candidate.endAtMillis === 0 || candidate.endAtMillis <= ceiling) {
+        return candidate.markdown
+      }
+    }
+    return ''
+  }
+  return turns[turns.length - 1]!.markdown
+}
+
+let cachedDesktopSessionAccountScope = ''
+const DESKTOP_SESSION_HISTORY_CACHE_TTL_MS = 60_000
+const desktopSessionHistoryCache = new Map<string, { expiresAt: number; nodes: readonly DshRemoteTimelineNode[] }>()
+const desktopSessionInFlightReads = new Map<string, Promise<readonly DshRemoteTimelineNode[]>>()
+
+function readDesktopSessionNodesCoalesced(
+  accountScope: string,
+  runtimeRef: string,
+  sessionRef: string,
+  completedAtMillis = 0,
+  isTerminalTurn = false,
+): Promise<readonly DshRemoteTimelineNode[]> {
+  if (cachedDesktopSessionAccountScope !== accountScope) {
+    cachedDesktopSessionAccountScope = accountScope
+    desktopSessionHistoryCache.clear()
+    desktopSessionInFlightReads.clear()
+  }
+  const turnScope = completedAtMillis > 0 ? String(normalizeEpochMillis(completedAtMillis)) : 'live'
+  const sessionKey = `${accountScope}:${runtimeRef}:${sessionRef}:${turnScope}`
+  const now = Date.now()
+  if (isTerminalTurn && completedAtMillis > 0) {
+    const hit = desktopSessionHistoryCache.get(sessionKey)
+    if (hit !== undefined && hit.expiresAt > now) {
+      return Promise.resolve(hit.nodes)
+    }
+    if (hit !== undefined) {
+      desktopSessionHistoryCache.delete(sessionKey)
+    }
+  }
+  const existing = desktopSessionInFlightReads.get(sessionKey)
+  if (existing !== undefined) return existing
+  const promise = callArkme<DshAccountSessionHistory>('remote.session.read', {
+    runtimeRef,
+    sessionRef,
+  }).then(history => {
+    const nodes = Array.isArray(history?.nodes) ? history.nodes : []
+    if (
+      cachedDesktopSessionAccountScope === accountScope
+      && isTerminalTurn
+      && completedAtMillis > 0
+      && history?.complete === true
+      && nodes.length > 0
+    ) {
+      if (desktopSessionHistoryCache.size > 80) {
+        const oldest = desktopSessionHistoryCache.keys().next().value
+        if (oldest !== undefined) desktopSessionHistoryCache.delete(oldest)
+      }
+      desktopSessionHistoryCache.set(sessionKey, {
+        expiresAt: Date.now() + DESKTOP_SESSION_HISTORY_CACHE_TTL_MS,
+        nodes,
+      })
+    }
+    return nodes
+  }).finally(() => {
+    desktopSessionInFlightReads.delete(sessionKey)
+  })
+  desktopSessionInFlightReads.set(sessionKey, promise)
+  return promise
+}
+
 export function ArkoWorkroomReportCardView({
   card,
+  accountScope = '',
+  fullMessageText,
+  inlineFullResult = true,
+  renderMarkdown,
   onOpenTarget,
   onOpenDesktopTarget,
 }: {
   card: ArkmeArkoWorkroomReportCard
+  accountScope?: string | undefined
+  fullMessageText?: string | undefined
+  inlineFullResult?: boolean | undefined
+  renderMarkdown?: ((markdown: string) => ReactNode) | undefined
   onOpenTarget?(sessionId: number, title: string): void
   onOpenDesktopTarget?(runtimeRef: string, sessionRef: string, title: string, desktopName?: string): void
 }) {
@@ -958,6 +1142,74 @@ export function ArkoWorkroomReportCardView({
   const canOpenDesktop = !isDeleted && isDesktop && Boolean(card.runtimeRef && card.sessionRef) && onOpenDesktopTarget !== undefined
   const canOpenCloud = !isDeleted && !isDesktop && card.targetSessionId !== undefined && onOpenTarget !== undefined
   const canOpen = canOpenDesktop || canOpenCloud
+
+  const persistedFullBody = useMemo(
+    () => stripWorkroomReportHeaderPrefix(fullMessageText),
+    [fullMessageText],
+  )
+  // Authoritative per-message body comes from `messages.content`; only fall back to
+  // `remote.session.read` when `messages.content` is empty or looks like a single-line
+  // `<=260`-rune ellipsis-truncated summary preview (`compactDesktopWorkroomSummary` / legacy).
+  const trimmedSummary = card.summary.trim()
+  const looksLikeTruncatedSummaryOnly = persistedFullBody === ''
+    || (
+      !persistedFullBody.includes('\n')
+      && persistedFullBody.length <= 265
+      && (
+        persistedFullBody.endsWith('...')
+        || persistedFullBody.endsWith('…')
+        || (
+          persistedFullBody === trimmedSummary
+          && (trimmedSummary.endsWith('...') || trimmedSummary.endsWith('…'))
+        )
+      )
+    )
+  const persistedHasFullMarkdown = !looksLikeTruncatedSummaryOnly
+
+  const identityKey = isDesktop && card.runtimeRef && card.sessionRef
+    ? `${accountScope}:${card.runtimeRef.trim()}:${card.sessionRef.trim()}:${String(card.completedAtMillis || 0)}`
+    : ''
+  const [hydratedDesktopMarkdown, setHydratedDesktopMarkdown] = useState<string>('')
+  const [collapsed, setCollapsed] = useState(false)
+
+  useEffect(() => {
+    setCollapsed(false)
+    if (!inlineFullResult || isDeleted || !isDesktop || persistedHasFullMarkdown || !card.runtimeRef || !card.sessionRef) {
+      setHydratedDesktopMarkdown('')
+      return
+    }
+    let cancelled = false
+    setHydratedDesktopMarkdown('')
+    const isTerminalTurn = card.status !== 'running' && card.status !== 'waiting_user'
+    void readDesktopSessionNodesCoalesced(
+      accountScope,
+      card.runtimeRef.trim(),
+      card.sessionRef.trim(),
+      card.completedAtMillis,
+      isTerminalTurn,
+    )
+      .then(nodes => {
+        if (cancelled) return
+        const extracted = extractAssistantMarkdownForReportFromDshNodes(nodes, card.completedAtMillis)
+        if (extracted !== '') setHydratedDesktopMarkdown(extracted)
+      })
+      .catch(() => undefined)
+    return () => { cancelled = true }
+  }, [accountScope, card.completedAtMillis, card.runtimeRef, card.sessionRef, identityKey, inlineFullResult, isDeleted, isDesktop, persistedHasFullMarkdown])
+
+  const effectiveFullMarkdown = useMemo(() => {
+    if (persistedHasFullMarkdown) return persistedFullBody
+    return (hydratedDesktopMarkdown || persistedFullBody).trim()
+  }, [hydratedDesktopMarkdown, persistedFullBody, persistedHasFullMarkdown])
+
+  const hasRichFullBody = inlineFullResult
+    && effectiveFullMarkdown !== ''
+    && (
+      effectiveFullMarkdown.length > card.summary.trim().length + 8
+      || effectiveFullMarkdown.includes('\n')
+    )
+  const isCollapsibleLongBody = hasRichFullBody
+    && (effectiveFullMarkdown.split('\n').length > 10 || effectiveFullMarkdown.length > 420)
 
   let badgeLabel = tr('已完成')
   let badgeBg = 'color-mix(in srgb, #20c66a 12%, transparent)'
@@ -988,7 +1240,11 @@ export function ArkoWorkroomReportCardView({
   const timeText = card.completedAtMillis > 0 ? formatArkoHomeRelativeTime(card.completedAtMillis) : ''
   const desktopTag = card.desktopName ? `${tr('电脑端')} · ${card.desktopName}` : tr('电脑端')
 
-  return <article style={styles.reportCard} data-arkme-workroom-report-card={isDesktop ? (card.workroomId ?? card.sessionRef ?? 'desktop') : (card.targetSessionId ?? 'none')}>
+  return <article
+    style={{ ...styles.reportCard, ...(hasRichFullBody && !collapsed ? styles.reportCardExpanded : {}) }}
+    data-arkme-workroom-report-card={isDesktop ? (card.workroomId ?? card.sessionRef ?? 'desktop') : (card.targetSessionId ?? 'none')}
+    data-arkme-workroom-report-inline-full={hasRichFullBody && !collapsed ? 'true' : 'false'}
+  >
     <div style={styles.reportHeader}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
         <span style={{ ...styles.reportBadge, background: badgeBg, color: badgeColor }}>
@@ -1002,11 +1258,31 @@ export function ArkoWorkroomReportCardView({
       {timeText !== '' && <span style={{ fontSize: 11, color: arkmeTheme.tertiary }}>{timeText}</span>}
     </div>
     <h4 style={styles.reportTitle}>{title}</h4>
-    {card.summary !== '' && <p style={styles.reportSummary}>{card.summary}</p>}
+    {hasRichFullBody && !collapsed ? (
+      <div data-arkme-workroom-report-full-body="true" style={styles.reportFullBody}>
+        {renderMarkdown
+          ? renderMarkdown(effectiveFullMarkdown)
+          : <div style={{ whiteSpace: 'pre-wrap' }}>{effectiveFullMarkdown}</div>}
+      </div>
+    ) : (
+      (card.summary !== '' || effectiveFullMarkdown !== '') && (
+        <p style={styles.reportSummary}>{card.summary || effectiveFullMarkdown}</p>
+      )
+    )}
     <div style={styles.reportFooter}>
-      <span style={{ fontSize: 11, color: arkmeTheme.tertiary }}>
-        {isSchedule ? tr('定时任务摘要') : isDesktop ? tr('桌面端 Arko 结果') : tr('后台子会话结果')}
-      </span>
+      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+        <span style={{ fontSize: 11, color: arkmeTheme.tertiary }}>
+          {isSchedule ? tr('定时任务结果') : isDesktop ? tr('本机执行结果') : tr('后台子会话结果')}
+        </span>
+        {isCollapsibleLongBody && <button
+          type="button"
+          data-arkme-workroom-report-toggle-full="true"
+          style={{ ...styles.reportOpenBtn, fontSize: 11.5, fontWeight: 500 }}
+          onClick={() => { setCollapsed(value => !value) }}
+        >
+          <span>{collapsed ? tr('展开完整结果 ▾') : tr('收起 ▴')}</span>
+        </button>}
+      </div>
       {canOpen ? <button
         type="button"
         data-arkme-workroom-report-open={isDesktop ? (card.workroomId ?? card.sessionRef) : card.targetSessionId}
@@ -1019,8 +1295,8 @@ export function ArkoWorkroomReportCardView({
           }
         }}
       >
-        <span>{isDesktop ? tr('查看电脑端任务') : tr('查看任务')}</span>
-        <CaretRight size={12} weight="bold" aria-hidden />
+        <span>{isDesktop ? tr('在工作台打开 ↗') : tr('查看任务')}</span>
+        {!isDesktop && <CaretRight size={12} weight="bold" aria-hidden />}
       </button> : <span style={{ fontSize: 11.5, color: arkmeTheme.tertiary }}>
         {isDeleted ? tr('已不可查看') : tr('仅摘要')}
       </span>}
