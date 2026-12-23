@@ -96,6 +96,11 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
         }
         return
       }
+      const requestedGroupRefs=new Set(targets.filter(t=>t.kind==='group').map(t=>t.ref))
+      const requestedGroupCanonicalKeys=new Set<string>()
+      for(const row of [...pinRowsRef.current,...rowsRef.current]){
+        if(row.kind==='group'&&requestedGroupRefs.has(row.entryRef))requestedGroupCanonicalKeys.add(teamGroupCanonicalKey(row.source))
+      }
       const found:TeamWorkspaceEntry[]=[]
       for(let i=0;i<targets.length;i+=100) {
         const next=await callArkme<TeamWorkspacePage>('team.app.workspace.request',{expectedAccountKey:accountKey,request:{operation:'resolve-entries',teamRef,entries:targets.slice(i,i+100)}},request.signal)
@@ -108,11 +113,22 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
       }
       request.signal.throwIfAborted()
       const committed=commitTeamWorkspacePinsAuthority({
-        accountKey,jotmoId:currentChannel.jotmoId,teamRef,token,currentPinRows:pinRowsRef.current,outcome:{kind:'resolved',entries:found},
+        accountKey,jotmoId:currentChannel.jotmoId,teamRef,token,currentPinRows:pinRowsRef.current,currentRows:rowsRef.current,
+        requestedGroupCanonicalKeys:[...requestedGroupCanonicalKeys],outcome:{kind:'resolved',entries:found},
       })
       if(!committed.accepted)return
       pinRowsRef.current=committed.pinRows
       setPinRows(committed.pinRows)
+      if(committed.rowsChanged&&committed.rows){
+        rowsRef.current=committed.rows
+        setRows(committed.rows)
+        if(latest.current){
+          const updatedPage={...latest.current,items:committed.rows}
+          latest.current=updatedPage
+          setPage(updatedPage)
+        }
+      }
+      if(committed.cacheRevision!==undefined&&committed.cacheRevision>syncedRevisionRef.current)syncedRevisionRef.current=committed.cacheRevision
     })().catch((e)=>{
       if(request.signal.aborted)return
       const code = (e as { body?: { code?: string } })?.body?.code

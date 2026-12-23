@@ -686,3 +686,70 @@ it('fences late ordinary load() against newer single-group revocation and clears
  expect(host.textContent).not.toContain('敏感旧正文')
  expect(readTeamWorkspaceCache('test:90', channel.jotmoId, channel.teamRef)?.rows.map(r => r.key)).toEqual(['r4-live'])
 })
+
+it('records missing requested targets from complete batch pin resolve-entries as revoked so older loads/prewarms cannot resurrect them while keeping unrequested groups (R5-001)', async () => {
+ const {
+  beginTeamWorkspaceAuthorityRead,
+  commitTeamWorkspacePageAuthority,
+  commitTeamWorkspacePinsAuthority,
+  readTeamWorkspaceCache,
+  resetTeamWorkspaceCache,
+ } = await import('../src/client/team-workspace-cache.js')
+ resetTeamWorkspaceCache({ clearPersisted: true })
+
+ const unrequestedGroup: TeamWorkspaceEntry = {
+  kind: 'group', key: 'r5-keep', activityAt: 300, entryKey: 'r5-keep-pref', entryRef: 'r5-keep-ref',
+  source: { ...group, canonicalChatSourceKey: 'arkme-chat-v1.r5-keep', teamWorkspace: { ref: channel.teamRef, jotmoId: channel.jotmoId }, displayName: '未请求保留群', unreadCount: 1, readSequence: 1, latestSequence: 2 },
+ }
+ const revokedPinGroup: TeamWorkspaceEntry = {
+  kind: 'group', key: 'r5-revoked-pin', activityAt: 200, entryKey: 'r5-pin-pref', entryRef: 'r5-pin-ref',
+  source: { ...group, sourceKey: 'r5-pin-scope', canonicalChatSourceKey: 'arkme-chat-v1.r5-revoked-pin', teamWorkspace: { ref: channel.teamRef, jotmoId: channel.jotmoId }, displayName: '置顶已撤权群', latestPreview: '敏感正文', unreadCount: 2, readSequence: 1, latestSequence: 3 },
+ }
+ const stalePage: TeamWorkspacePage = {
+  items: [unrequestedGroup, revokedPinGroup],
+  hasMore: false, complete: true, resetRequired: false, unavailableSources: [],
+ }
+
+ // 1) Older page load AND prewarm start first (t1, t2).
+ const olderPageToken = beginTeamWorkspaceAuthorityRead('test:90')
+ const olderPrewarmToken = beginTeamWorkspaceAuthorityRead('test:90')
+
+ // 2) Newer complete batch pin resolve-entries (t3) explicitly requested r5-revoked-pin and server omitted it -> revoked!
+ const newerBatchToken = beginTeamWorkspaceAuthorityRead('test:90')
+ const pinCommit = commitTeamWorkspacePinsAuthority({
+  accountKey: 'test:90',
+  jotmoId: channel.jotmoId,
+  teamRef: channel.teamRef,
+  token: newerBatchToken,
+  currentPinRows: [revokedPinGroup],
+  currentRows: [unrequestedGroup, revokedPinGroup],
+  requestedGroupCanonicalKeys: ['arkme-chat-v1.r5-revoked-pin'],
+  outcome: { kind: 'resolved', entries: [] },
+ })
+ expect(pinCommit.accepted).toBe(true)
+ expect(pinCommit.pinRows).toEqual([])
+ expect(pinCommit.rows?.map(r => r.key)).toEqual(['r5-keep'])
+
+ // 3) Older page load (t1) resolves with both groups -> revoked pin group is filtered out, unrequested group stays!
+ const pageCommit = commitTeamWorkspacePageAuthority({
+  accountKey: 'test:90',
+  jotmoId: channel.jotmoId,
+  teamRef: channel.teamRef,
+  token: olderPageToken,
+  page: stalePage,
+  source: 'foreground',
+ })
+ expect(pageCommit.rows.map(r => r.key)).toEqual(['r5-keep'])
+ expect(readTeamWorkspaceCache('test:90', channel.jotmoId, channel.teamRef)?.rows.map(r => r.key)).toEqual(['r5-keep'])
+
+ // 4) Older prewarm (t2) also cannot resurrect the revoked group!
+ const prewarmCommit = commitTeamWorkspacePageAuthority({
+  accountKey: 'test:90',
+  jotmoId: channel.jotmoId,
+  teamRef: channel.teamRef,
+  token: olderPrewarmToken,
+  page: stalePage,
+  source: 'prewarm',
+ })
+ expect(prewarmCommit.rows.map(r => r.key)).toEqual(['r5-keep'])
+})

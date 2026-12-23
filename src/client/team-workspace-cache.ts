@@ -204,6 +204,9 @@ export function commitTeamWorkspacePageAuthority(input: {
   if (token.reqSeq < auth.teamRevokedSeq) {
     return { accepted: false, teamRevoked: true, rows: [], page, cacheWritten: false }
   }
+  if (input.supersededByNewerInvalidation) {
+    return { accepted: false, teamRevoked: false, rows: [...(input.existingRows ?? [])], page, cacheWritten: false }
+  }
   if (page.resetRequired) {
     auth.teamRevokedSeq = Math.max(auth.teamRevokedSeq, token.reqSeq)
     auth.groups.clear()
@@ -276,12 +279,21 @@ export function commitTeamWorkspacePinsAuthority(input: {
   teamRef: string
   token: TeamWorkspaceAuthorityToken
   currentPinRows: readonly TeamWorkspaceEntry[]
+  currentRows?: readonly TeamWorkspaceEntry[] | undefined
+  requestedGroupCanonicalKeys?: readonly string[] | undefined
   outcome:
     | { kind: 'resolved'; entries: readonly TeamWorkspaceEntry[] }
     | { kind: 'team_revoked' }
     | { kind: 'transient_incomplete' }
   storage?: Storage | undefined
-}): { accepted: boolean; teamRevoked: boolean; pinRows: TeamWorkspaceEntry[] } {
+}): {
+  accepted: boolean
+  teamRevoked: boolean
+  pinRows: TeamWorkspaceEntry[]
+  rows?: TeamWorkspaceEntry[] | undefined
+  rowsChanged?: boolean | undefined
+  cacheRevision?: number | undefined
+} {
   const { accountKey, jotmoId, teamRef, token, currentPinRows, outcome } = input
   if (!accountKey) return { accepted: false, teamRevoked: false, pinRows: [...currentPinRows] }
   const auth = getOrCreateTeamAuthority(accountKey, jotmoId, teamRef)
@@ -312,11 +324,42 @@ export function commitTeamWorkspacePinsAuthority(input: {
     return { accepted: true, teamRevoked: false, pinRows: redacted }
   }
   const { entries: filteredPins, acceptedForReadReconcile } = filterAndRecordGroupEntries(auth, token.reqSeq, outcome.entries)
+  const returnedCanonKeys = new Set<string>()
+  for (const row of outcome.entries) {
+    if (row.kind === 'group') returnedCanonKeys.add(teamGroupCanonicalKey(row.source))
+  }
+  // Complete batch resolve-entries omits inaccessible groups (jotmo-team workspace_entry.go:37-45):
+  // explicitly record revoked authority for any requested group target omitted from the complete response
+  // so older in-flight page loads or prewarms can never resurrect it, while leaving unrequested groups untouched.
+  const revokedCanonKeys = new Set<string>()
+  let cacheRevision: number | undefined
+  for (const rawCanon of input.requestedGroupCanonicalKeys ?? []) {
+    const canon = rawCanon.trim()
+    if (!canon || returnedCanonKeys.has(canon)) continue
+    const prev = auth.groups.get(canon)
+    if (prev && prev.seq > token.reqSeq) continue
+    auth.groups.set(canon, { seq: token.reqSeq, state: 'revoked' })
+    revokedCanonKeys.add(canon)
+    const rev = updateSingleTeamWorkspaceCacheGroup(accountKey, jotmoId, teamRef, canon, undefined, { silent: true, storage: input.storage })
+    if (rev !== undefined) cacheRevision = rev
+  }
   if (acceptedForReadReconcile.length > 0) {
     reconcileTeamWorkspaceEntriesAuthoritative(accountKey, jotmoId, acceptedForReadReconcile, token.startReadRevision)
   }
   updateTeamWorkspaceCachePins(accountKey, jotmoId, teamRef, filteredPins)
-  return { accepted: true, teamRevoked: false, pinRows: filteredPins }
+  let nextRows: TeamWorkspaceEntry[] | undefined
+  let rowsChanged = false
+  if (revokedCanonKeys.size > 0 && input.currentRows) {
+    nextRows = input.currentRows.filter(row => !(row.kind === 'group' && revokedCanonKeys.has(teamGroupCanonicalKey(row.source))))
+    rowsChanged = nextRows.length !== input.currentRows.length
+  }
+  return {
+    accepted: true,
+    teamRevoked: false,
+    pinRows: filteredPins,
+    ...(rowsChanged ? { rows: nextRows, rowsChanged: true } : {}),
+    ...(cacheRevision !== undefined ? { cacheRevision } : {}),
+  }
 }
 
 /**
