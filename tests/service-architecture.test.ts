@@ -180,7 +180,7 @@ const expectedPublicMethods = [
   'saveSelfRoleAvatar', 'listSelfRoles', 'createSelfRole', 'updateSelfRole', 'deleteSelfRole',
   'bindSelfRole', 'unbindSelfRole', 'rebindSelfRole',
   'retryPending', 'extensionPost', 'extensionRuntimeInvoke', 'memoryContext', 'recordingSnapshot',
-  'resolveMiniAppDeepLinkTeamHint',
+  'resolveMiniAppDeepLinkTeamHint', 'resolveContactsMiniAppTarget',
   'deviceEnvironment', 'requestDeviceUsbFirmwarePlan', 'downloadDeviceFirmwareBinary',
 ].sort()
 
