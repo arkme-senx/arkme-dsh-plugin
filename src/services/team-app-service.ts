@@ -329,6 +329,52 @@ export class TeamAppService {
     return resolved!
   }
   /**
+   * Host-only MiniApp deep-link team membership check: verifies an untrusted deep-link team hint
+   * (`teamId` and/or `teamJotmoId`) against the current account's real `/api/v1/team/list-mine`
+   * teams. Throws 403 when the viewer is not a member of the target team (never silently falls back
+   * to a default team, and never leaks numeric team IDs back to the renderer).
+   */
+  async resolveMiniAppDeepLinkTeamHint(
+    hint: { teamId?: number; teamJotmoId?: string },
+    signal?: AbortSignal,
+  ): Promise<{ teamId: number; teamJotmoId?: string }> {
+    const wantId = typeof hint.teamId === 'number' && Number.isSafeInteger(hint.teamId) && hint.teamId > 0
+      ? hint.teamId
+      : undefined
+    const wantHandle = typeof hint.teamJotmoId === 'string' && hint.teamJotmoId.trim() !== ''
+      ? hint.teamJotmoId.trim().toLowerCase()
+      : undefined
+    if (wantId === undefined && wantHandle === undefined) {
+      throw new ArkmePluginError('miniapp-deeplink-team-invalid', '链接中的团队标识无效', false, 400)
+    }
+    signal?.throwIfAborted()
+    const session = await this.runtime.requireSession()
+    const actor = session.userId
+    const data = obj(await this.runtime.authenticatedTeamPost('/api/v1/team/list-mine', {}, session, signal, true))
+    let matched: { teamId: number; teamJotmoId?: string } | undefined
+    for (const rawTeam of list(data.teams)) {
+      const id = recordOwnerId(rawTeam.team_id)
+      if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0) continue
+      const handleRaw = str(rawTeam.jotmo_id) || str(rawTeam.team_jotmo_id)
+      const handleLower = handleRaw.trim().toLowerCase()
+      const idMatches = wantId === undefined || id === wantId
+      const handleMatches = wantHandle === undefined || (handleLower !== '' && handleLower === wantHandle)
+      if (idMatches && handleMatches) {
+        matched = { teamId: id, ...(handleRaw.trim() === '' ? {} : { teamJotmoId: handleRaw.trim() }) }
+        break
+      }
+    }
+    signal?.throwIfAborted()
+    const current = await this.runtime.accountScopedSession()
+    if (!current || current.userId !== actor || current.refreshToken !== session.refreshToken) {
+      throw new ArkmePluginError('team-account-changed', '登录账号已变化，请重新打开链接', false, 409)
+    }
+    if (!matched) {
+      throw new ArkmePluginError('miniapp-deeplink-team-forbidden', '你当前不是该团队成员或无权访问该链接指定的团队', false, 403)
+    }
+    return matched
+  }
+  /**
    * Host-only MiniApp grant helper: reverse-maps stored numeric `allowed_team_ids`
    * against the current account's `list-mine` teams into opaque `teamRef`s for renderer UI
    * check-box hydration. NEVER exposes raw numeric `team_id`s to the renderer.

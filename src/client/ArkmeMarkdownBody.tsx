@@ -1,9 +1,11 @@
+// PARITY_SPEC: docs/feature-parity/miniapp-page-deeplink.md (跨端对齐必读：Markdown 对话与 Arko 小程序深链拦截)
 import { tr, useArkmeLocale } from './locale.js'
 import { Children, Fragment, isValidElement, useMemo, type CSSProperties, type ReactNode } from 'react'
 import Markdown, { defaultUrlTransform, type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import remarkBreaks from 'remark-breaks'
 import { arkmeLiteralMarkdownNodes, arkmeMarkdownBusinessNodes } from '../markdown.js'
+import { parseMiniAppPageDeepLink } from '../miniapp-deeplink.js'
 import {
   parseStickerPackLaunchUrl,
   parseStickerWorkshopJobUrl,
@@ -13,6 +15,10 @@ import {
   ArkmeRichText, ArkmeMentionText, copyArkmeRichText, type ArkmeMentionClickHandler, type ArkmeMentionClickPredicate,
 } from './ArkmeRichText.js'
 import type { ArkmeLinkRenderer } from './ArkmeLinkText.js'
+import {
+  resolveMiniAppDeepLinkForCurrentAccount,
+  tryInterceptMiniAppDeepLinkClick,
+} from './miniapp-deeplink-open.js'
 import type { ArkmeTimelineMentionTarget } from '../types.js'
 
 const bareStickerLaunchPattern = /arkme-sticker-pack:\/\/open\/[^\s<>"'`()（）【】[\]，。！？；：、“”‘’]+/giu
@@ -21,6 +27,8 @@ const bareStickerTrailingPunctPattern = /[.,!?;:]+$/u
 function arkmeMarkdownUrlTransform(url: string): string {
   const stickerRef = parseStickerPackLaunchUrl(url)
   if (stickerRef !== undefined) return stickerRef.rawUrl
+  const miniAppIntent = parseMiniAppPageDeepLink(url)
+  if (miniAppIntent !== undefined) return miniAppIntent.rawUrl
   return defaultUrlTransform(url)
 }
 
@@ -156,7 +164,16 @@ export function ArkmeMarkdownBody({ text, highlightMentions = true, renderLink, 
         const custom = renderLink?.({ href, text: label || href })
         if (custom !== undefined) return custom
         if (parseStickerPackLaunchUrl(href) !== undefined) return <span>{children}</span>
-        return <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>
+        const miniAppTarget = resolveMiniAppDeepLinkForCurrentAccount(href)
+        return <a
+          href={href}
+          target="_blank"
+          rel="noopener noreferrer"
+          {...(miniAppTarget ? { 'data-arkme-miniapp-deeplink': miniAppTarget.intent.extensionId } : {})}
+          onClick={event => {
+            tryInterceptMiniAppDeepLinkClick(href, event.nativeEvent)
+          }}
+        >{children}</a>
       },
       input: ({ checked }) => <input type="checkbox" checked={Boolean(checked)} disabled aria-label={checked ? tr("已完成") : '未完成'} />,
     }
