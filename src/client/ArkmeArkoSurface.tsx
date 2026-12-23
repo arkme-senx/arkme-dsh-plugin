@@ -125,7 +125,13 @@ import { arkmeAppearanceThemeStore, useArkmeAppearanceTheme } from './appearance
 import { useProfileRevision } from './profile-change-store.js'
 import type { AppearanceTheme, MessageCardLayout } from '../appearance-theme.js'
 import { ArkmeDshEnginePanel } from './ArkmeDshEnginePanel.js'
-import { getDesktopDshEngineState, startDesktopDshEngine, useDesktopDshEngine } from './desktop-engine-store.js'
+import {
+  getDesktopDshEngineState,
+  isDesktopDshEngineInstalled,
+  startDesktopDshEngine,
+  subscribeDesktopDshEngineState,
+  useDesktopDshEngine,
+} from './desktop-engine-store.js'
 import {
   ArkoDelegatedHandoffCardView,
   ArkoWorkroomReportCardView,
@@ -745,6 +751,9 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   const [localHandoffStatus, setLocalHandoffStatus] = useState('')
   const [homeSheetState, setHomeSheetState] = useState<HomeArkoSheetState>({ phase: 'closed' })
   const [homeLocalSetupPromptOpen, setHomeLocalSetupPromptOpen] = useState(false)
+  const [homePromptedNotInstalledEngine, setHomePromptedNotInstalledEngine] = useState(false)
+  const [homePostRunSyncUntil, setHomePostRunSyncUntil] = useState(0)
+  const [preparingTurn, setPreparingTurn] = useState(false)
   const [homeLocalFallbackSession, setHomeLocalFallbackSession] = useState<{
     runtimeRef?: string
     sessionRef?: string
@@ -796,7 +805,9 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   useEffect(() => {
     setHomeSheetState({ phase: 'closed' })
     setHomeLocalSetupPromptOpen(false)
+    setHomePromptedNotInstalledEngine(false)
     setHomeLocalFallbackSession(undefined)
+    setHomePostRunSyncUntil(0)
   }, [accountKey])
   useEffect(() => {
     if (!homeMode) {
@@ -821,7 +832,9 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   const initialTimeline = useRef(arkoTimelineMemory.get(accountKey))
   const profile = profileSnapshot.userId === profileUserId ? profileSnapshot.profile : undefined
   const [userProfile, setUserProfile] = useState<ArkmeUserProfile | null>(null)
+  const sessionIdRef = useRef<number | undefined>(initialTimeline.current?.session?.sessionId)
   const [session, setSession] = useState<ArkmeArkoSession | undefined>(initialTimeline.current?.session)
+  sessionIdRef.current = session?.sessionId
   useSyncExternalStore(arkoModelCache.subscribe, arkoModelCache.getRevision, arkoModelCache.getRevision)
   const catalog = arkoModelCache.get(accountKey)
   const hasModelCatalog = catalog !== undefined
@@ -1349,6 +1362,97 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     return()=>{controller.abort();unsubscribe();if(timer)clearTimeout(timer);document.removeEventListener('visibilitychange',onVisible)}
   },[accountKey,readInteractions])
 
+  const refreshLatestMessagesIncremental = useCallback(async (signal: AbortSignal, options?: { fullTail?: boolean }) => {
+    if (!accountKey) return
+    const loaded = timelineSnapshot.current?.messages ?? []
+    const latestAt = Math.max(
+      0,
+      ...loaded
+        .filter(item => item.role !== 'divider' && (item.messageId ?? 0) > 0)
+        .map(item => item.orderAtMillis ?? item.createdAtMillis ?? 0),
+    )
+    if (latestAt <= 0 || options?.fullTail === true) {
+      const page = await readLatestArkoMessages(signal)
+      if (signal.aborted || accountKeyRef.current !== accountKey) return
+      setMessages(current => {
+        const merged = mergeHistory(current, page.items)
+        if (merged.length > current.length) scrollToBottom()
+        return merged
+      })
+      return
+    }
+    const collected: ArkmeArkoHistoryItem[] = []
+    const visitedCursors = new Set<string>()
+    let cursor: string | undefined
+    const startAtMillis = Math.max(0, latestAt - 2_000)
+    for (let pageCount = 0; pageCount < 5; pageCount += 1) {
+      const page = await callArkme<ArkmeArkoMessagePage>('arko.messages', {
+        startAtMillis,
+        direction: 'asc',
+        limit: 50,
+        ...(cursor === undefined ? {} : { cursor }),
+      }, signal)
+      if (signal.aborted || accountKeyRef.current !== accountKey) return
+      collected.push(...page.items)
+      if (!page.hasMore || !page.nextCursor || visitedCursors.has(page.nextCursor)) break
+      visitedCursors.add(page.nextCursor)
+      cursor = page.nextCursor
+    }
+    if (signal.aborted || accountKeyRef.current !== accountKey || collected.length === 0) return
+    setMessages(current => {
+      const merged = mergeHistory(current, collected)
+      if (merged.length > current.length) scrollToBottom()
+      return merged
+    })
+  }, [accountKey, scrollToBottom])
+
+  useEffect(() => {
+    if (!accountKey) return
+    const controller = new AbortController()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let inFlight = false
+    let dirty = false
+    let needFullTail = false
+    const scheduleSync = (delayMs: number) => {
+      if (timer !== undefined) clearTimeout(timer)
+      timer = setTimeout(() => {
+        timer = undefined
+        void runSync()
+      }, delayMs)
+    }
+    const runSync = async () => {
+      if (inFlight || controller.signal.aborted) return
+      inFlight = true
+      dirty = false
+      const fullTail = needFullTail
+      needFullTail = false
+      try {
+        await Promise.allSettled([
+          refreshLatestMessagesIncremental(controller.signal, { fullTail }),
+          arkoWorkroomsStore.refresh(accountKey, { silent: true }),
+        ])
+      } finally {
+        inFlight = false
+        if (dirty && !controller.signal.aborted) {
+          scheduleSync(250)
+        }
+      }
+    }
+    const unsubscribe = subscribeThoughtInvalidation(change => {
+      if (change.accountScope !== accountKey) return
+      const isGeneralReconcile = !change.sourceKey && !change.thoughtReplyRootUid && !change.stream && !change.workroom
+      if (!change.workroom && !isGeneralReconcile) return
+      dirty = true
+      if (isGeneralReconcile) needFullTail = true
+      scheduleSync(180)
+    })
+    return () => {
+      controller.abort()
+      unsubscribe()
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }, [accountKey, refreshLatestMessagesIncremental])
+
   const lifecycleHistoryRef = useRef({ accountKey, generation: lifecycleGeneration, allMessages, historyWindow })
   lifecycleHistoryRef.current = { ...lifecycleHistoryRef.current, allMessages, historyWindow }
   useEffect(() => {
@@ -1412,6 +1516,12 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       })
       setActiveRun(current => current?.runUid === activeRun.runUid ? undefined : current)
       setSending(false)
+      if (accountKey) {
+        void arkoWorkroomsStore.refresh(accountKey, { silent: true })
+      }
+      if (homeMode) {
+        setHomePostRunSyncUntil(Date.now() + 25_000)
+      }
     }
     const poll = async (): Promise<void> => {
       await waitForNextPoll(controller.signal)
@@ -1758,6 +1868,12 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         }).catch(caught => {
           if (stillCurrent()) setHistoryError(tr("加载 Arko 对话记录失败：{v0}", { v0: errorMessage(caught) }))
         })
+        if (accountKey) {
+          void arkoWorkroomsStore.refresh(accountKey, { silent: true })
+        }
+        if (homeMode) {
+          setHomePostRunSyncUntil(Date.now() + 25_000)
+        }
       }
     } catch (caught) {
       if (!stillCurrent()) return
@@ -1783,7 +1899,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     } finally {
       if (stillCurrent() && !handedOffToPolling) setSending(false)
     }
-  }, [accountKey, activeRun, detailScope, discardingPending, profileUserId, sending])
+  }, [accountKey, activeRun, detailScope, discardingPending, homeMode, profileUserId, sending])
 
   const discardPendingTurn = useCallback(async (turn: ArkmeArkoPendingTurn) => {
     if (sending || activeRun !== undefined || discardingPending) return
@@ -1817,7 +1933,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     }
   }, [accountKey, activeRun, composerDraftKey, detailScope, discardingPending, sending])
 
-  const interactionLocked = sending || pendingTurn !== undefined || activeRun !== undefined || localHandoffBusy
+  const interactionLocked = sending || preparingTurn || pendingTurn !== undefined || activeRun !== undefined || localHandoffBusy
   const isRemoteDestination = isRemoteArkoDestination(destination)
   const isLegacyLocalFallback = executionMode === 'local' && catalog?.executionModesSupported !== true
   const isDesktopDestination = isRemoteDestination || isLegacyLocalFallback
@@ -1984,68 +2100,98 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     }
     if (attachments.length !== images.length) { setError('图片草稿无效，请重新添加图片'); return }
     sendInFlightRef.current = true
+    setPreparingTurn(true)
     cancelWindowRead()
     restoreTimelineViewport.current = undefined
     pendingHistoryViewport.current = undefined
     returningToLatest.current = true
     setHistoryWindow(undefined); setLocationTarget(undefined); historyViewRef.current = false; followTailRef.current = true
+    const sendAccountKey = accountKey
+    const targetSessionId = session.sessionId
+    let persistedTurnForRollback: ArkmeArkoPendingTurn | undefined
+    let optimisticIdsForRollback: { user: string; assistant: string } | undefined
+    let draftClearedForRollback = false
+    let submittedToBackend = false
     try {
-      const continuation = latestContinuation(messages, session.sessionId)
+      const continuation = latestContinuation(messages, targetSessionId)
       const createdAtMillis = Date.now()
-      const engineNow = getDesktopDshEngineState()
-      const localEngineStateValue = isWebMode
+      const clientTurnUid = crypto.randomUUID()
+      const localUserMessageId = crypto.randomUUID()
+      const localAssistantMessageId = crypto.randomUUID()
+      const initialEngine = getDesktopDshEngineState()
+      const initialLocalEngineState = isWebMode
         ? undefined
-        : engineNow.upright
-          ? (engineNow.status === 'not-installed' ? 'not_installed' as const : engineNow.status)
+        : initialEngine.upright
+          ? (initialEngine.status === 'not-installed' ? 'not_installed' as const : initialEngine.status)
           : (localReady ? 'ready' as const : 'idle' as const)
-      const selfRuntimeRefValue = unifiedWorkrooms.snapshot.localRuntimeRef?.trim() || undefined
-      const turn: ArkmeArkoPendingTurn = {
+      const initialSelfRuntimeRef = arkoWorkroomsStore.getSnapshot().localRuntimeRef?.trim()
+        || unifiedWorkrooms.snapshot.localRuntimeRef?.trim()
+        || undefined
+      let turn: ArkmeArkoPendingTurn = {
         userId: profileUserId,
-        sessionId: session.sessionId,
-        clientTurnUid: crypto.randomUUID(),
+        sessionId: targetSessionId,
+        clientTurnUid,
         text,
         ...(images.length ? { images } : {}),
         createdAtMillis,
-        localUserMessageId: crypto.randomUUID(),
-        localAssistantMessageId: crypto.randomUUID(),
+        localUserMessageId,
+        localAssistantMessageId,
         ...(continuation === undefined ? {} : {
           replyToRunUid: continuation.runUid,
           replyToAssistantMsgId: continuation.assistantMsgId,
         }),
         thinkingMode: thinking.mode,
         executionMode: effectiveExecutionMode,
-        ...(selfRuntimeRefValue === undefined ? {} : { selfRuntimeRef: selfRuntimeRefValue }),
-        ...(localEngineStateValue === undefined ? {} : { localEngineState: localEngineStateValue }),
+        ...(initialSelfRuntimeRef === undefined ? {} : { selfRuntimeRef: initialSelfRuntimeRef }),
+        ...(initialLocalEngineState === undefined ? {} : { localEngineState: initialLocalEngineState }),
         executionModesSupported: catalog?.executionModesSupported === true,
       }
+      // Persist pendingTurn BEFORE clearing draft or rendering optimistic UI so a reload/crash during
+      // lazy engine wakeup never loses the user's typed prompt or leaves an unrecoverable phantom bubble.
+      await writeArkoPendingTurn(turn)
+      persistedTurnForRollback = turn
+      if (accountKeyRef.current !== sendAccountKey || sessionIdRef.current !== targetSessionId) {
+        await removeArkoPendingTurn(turn.userId, turn.clientTurnUid).catch(() => undefined)
+        return
+      }
+      setPendingTurn(turn)
+
       if (homeMode) {
         setHomeLocalSetupPromptOpen(false)
         setHomeLocalFallbackSession(undefined)
+        setHomePromptedNotInstalledEngine(
+          !isWebMode
+          && initialEngine.upright
+          && !isDesktopDshEngineInstalled(initialEngine)
+          && (effectiveExecutionMode === 'auto' || effectiveExecutionMode === 'local'),
+        )
         setHomeSheetState(current => ({
           phase: 'open',
           window: extendHomeArkoSheetWindow(current.window, baselineCandidateMessages, {
-            clientTurnUid: turn.clientTurnUid,
-            localUserMessageId: turn.localUserMessageId,
-            localAssistantMessageId: turn.localAssistantMessageId,
+            clientTurnUid,
+            localUserMessageId,
+            localAssistantMessageId,
           }),
         }))
       }
-      await writeArkoPendingTurn(turn)
       pendingComposerFocusRef.current = true
       shortcutFocusOriginRef.current = focusOrigin
-      setPendingTurn(turn)
-      if (presetText === undefined && images.length === 0) arkmeComposerDraftStore.clear(composerDraftKey)
+      if (presetText === undefined && images.length === 0) {
+        arkmeComposerDraftStore.clear(composerDraftKey)
+        draftClearedForRollback = true
+      }
+      optimisticIdsForRollback = { user: localUserMessageId, assistant: localAssistantMessageId }
       setMessages(current => [...current, {
-        id: turn.localUserMessageId,
-        sessionId: turn.sessionId,
+        id: localUserMessageId,
+        sessionId: targetSessionId,
         role: 'user',
         text,
         ...(images.length ? { contentBlocks: images.map(localFileBlock) } : {}),
         status: 'done',
         createdAtMillis,
       }, {
-        id: turn.localAssistantMessageId,
-        sessionId: turn.sessionId,
+        id: localAssistantMessageId,
+        sessionId: targetSessionId,
         role: 'assistant',
         text: '',
         status: 'sending',
@@ -2053,8 +2199,129 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         createdAtMillis: createdAtMillis + 1,
       }])
       scrollToBottom()
+
+      // Ensure an already-installed local engine is woken (0 download!) and localRuntimeRef is hydrated
+      // before firing arko.ask in 'auto' or 'local' mode, strictly preserving zero silent download when not-installed.
+      if (
+        !isWebMode
+        && sendAccountKey !== undefined
+        && catalog?.executionModesSupported === true
+        && (effectiveExecutionMode === 'auto' || effectiveExecutionMode === 'local')
+        && isDesktopDshEngineInstalled(initialEngine)
+      ) {
+        if (initialEngine.upright && initialEngine.status === 'idle') {
+          void startDesktopDshEngine().catch(() => undefined)
+        }
+        if (initialEngine.upright && (initialEngine.status === 'idle' || initialEngine.status === 'starting')) {
+          const waitBudgetMs = effectiveExecutionMode === 'local' ? 6_000 : 3_500
+          await new Promise<void>(resolve => {
+            if (getDesktopDshEngineState().status === 'ready') {
+              resolve()
+              return
+            }
+            let settled = false
+            let timer: ReturnType<typeof setTimeout> | undefined
+            let unsub: (() => void) | undefined
+            const done = () => {
+              if (settled) return
+              settled = true
+              if (timer !== undefined) clearTimeout(timer)
+              if (unsub !== undefined) {
+                const cleanup = unsub
+                unsub = undefined
+                try { cleanup() } catch { /* ignore */ }
+              }
+              resolve()
+            }
+            timer = setTimeout(done, waitBudgetMs)
+            try {
+              unsub = subscribeDesktopDshEngineState(next => {
+                if (next.status === 'ready' || next.status === 'failed' || next.status === 'not-installed') {
+                  done()
+                }
+              })
+            } catch {
+              done()
+            }
+            if (getDesktopDshEngineState().status === 'ready') done()
+          })
+          if (getDesktopDshEngineState().status === 'ready') {
+            await Promise.race([
+              arkoWorkroomsStore.refresh(sendAccountKey, { silent: true }).catch(() => undefined),
+              new Promise<void>(resolve => { setTimeout(resolve, 1_500) }),
+            ])
+          }
+        } else if (arkoWorkroomsStore.getSnapshot().localRuntimeRef === undefined) {
+          // Force an actual refresh rather than ensureDesktopIdentity (which skips when desktopLoaded was set while idle).
+          await Promise.race([
+            arkoWorkroomsStore.refresh(sendAccountKey, { silent: true }).catch(() => undefined),
+            new Promise<void>(resolve => { setTimeout(resolve, 1_200) }),
+          ])
+        }
+      }
+
+      if (accountKeyRef.current !== sendAccountKey || sessionIdRef.current !== targetSessionId) {
+        await removeArkoPendingTurn(turn.userId, turn.clientTurnUid).catch(() => undefined)
+        setPendingTurn(current => current?.clientTurnUid === turn.clientTurnUid ? undefined : current)
+        return
+      }
+      const engineNow = getDesktopDshEngineState()
+      const localEngineStateValue = isWebMode
+        ? undefined
+        : engineNow.upright
+          ? (engineNow.status === 'not-installed' ? 'not_installed' as const : engineNow.status)
+          : (localReady ? 'ready' as const : 'idle' as const)
+      const selfRuntimeRefValue = arkoWorkroomsStore.getSnapshot().localRuntimeRef?.trim()
+        || unifiedWorkrooms.snapshot.localRuntimeRef?.trim()
+        || undefined
+      if (selfRuntimeRefValue !== turn.selfRuntimeRef || localEngineStateValue !== turn.localEngineState) {
+        const nextTurn: ArkmeArkoPendingTurn = { ...turn }
+        if (selfRuntimeRefValue === undefined) {
+          delete nextTurn.selfRuntimeRef
+        } else {
+          nextTurn.selfRuntimeRef = selfRuntimeRefValue
+        }
+        if (localEngineStateValue === undefined) {
+          delete nextTurn.localEngineState
+        } else {
+          nextTurn.localEngineState = localEngineStateValue
+        }
+        turn = nextTurn
+        persistedTurnForRollback = turn
+        await writeArkoPendingTurn(turn).catch(() => undefined)
+        if (accountKeyRef.current !== sendAccountKey || sessionIdRef.current !== targetSessionId) {
+          await removeArkoPendingTurn(turn.userId, turn.clientTurnUid).catch(() => undefined)
+          setPendingTurn(current => current?.clientTurnUid === turn.clientTurnUid ? undefined : current)
+          return
+        }
+        setPendingTurn(turn)
+      }
+      submittedToBackend = true
+      setPreparingTurn(false)
       await submitTurn(turn)
+    } catch (caught) {
+      if (!submittedToBackend) {
+        if (persistedTurnForRollback !== undefined) {
+          const rollbackTurn = persistedTurnForRollback
+          void removeArkoPendingTurn(rollbackTurn.userId, rollbackTurn.clientTurnUid).catch(() => undefined)
+          setPendingTurn(current => current?.clientTurnUid === rollbackTurn.clientTurnUid ? undefined : current)
+        }
+        if (optimisticIdsForRollback !== undefined) {
+          const ids = optimisticIdsForRollback
+          setMessages(current => current.filter(item => item.id !== ids.user && item.id !== ids.assistant))
+        }
+        if (draftClearedForRollback && text !== '') {
+          const snap = arkmeComposerDraftStore.get(composerDraftKey)
+          if (snap.text === '') {
+            arkmeComposerDraftStore.setRichText(composerDraftKey, text, [])
+          }
+        }
+      }
+      if (accountKeyRef.current === sendAccountKey) {
+        setError(errorMessage(caught))
+      }
     } finally {
+      setPreparingTurn(false)
       sendInFlightRef.current = false
     }
   }, [
@@ -2117,7 +2384,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   }, [activeRun, cancelling])
 
   const clearContext = useCallback(async () => {
-    if (sending || clearing || pendingTurn !== undefined) return
+    if (sending || preparingTurn || clearing || pendingTurn !== undefined) return
     setClearConfirmOpen(false)
     setClearing(true)
     setError('')
@@ -2135,7 +2402,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     } finally {
       setClearing(false)
     }
-  }, [clearing, pendingTurn, scrollToBottom, sending])
+  }, [clearing, pendingTurn, preparingTurn, scrollToBottom, sending])
 
   const displayName = arkoPresentationName(profile)
   const effectiveLocalReady = !isWebMode && (desktopEngine.upright ? desktopEngine.status === 'ready' : localReady)
@@ -2170,6 +2437,8 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     ? thinking.error
     : localHandoffBusy
       ? (localHandoffStatus || tr('正在向本机电脑派发任务…'))
+      : preparingTurn
+        ? tr('正在连接本机环境…')
       : loading && !isLegacyLocalFallback
         ? '正在恢复会话'
         : clearing ? '正在清除上下文'
@@ -2221,6 +2490,32 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   ])
 
   useEffect(() => {
+    if (!homeMode || !accountKey || homeSheetState.phase === 'closed') return
+    const withinPostRunWindow = homePostRunSyncUntil > Date.now()
+    if (!activeDelegatedRunning && !withinPostRunWindow) return
+    const controller = new AbortController()
+    let tickBusy = false
+    const tick = () => {
+      if (controller.signal.aborted || tickBusy) return
+      tickBusy = true
+      void Promise.allSettled([
+        arkoWorkroomsStore.refresh(accountKey, { silent: true }),
+        refreshLatestMessagesIncremental(controller.signal, { fullTail: true }),
+      ]).finally(() => {
+        tickBusy = false
+        if (!activeDelegatedRunning && Date.now() >= homePostRunSyncUntil) {
+          setHomePostRunSyncUntil(0)
+        }
+      })
+    }
+    const timer = setInterval(tick, 2_200)
+    return () => {
+      controller.abort()
+      clearInterval(timer)
+    }
+  }, [accountKey, activeDelegatedRunning, homeMode, homePostRunSyncUntil, homeSheetState.phase, refreshLatestMessagesIncremental])
+
+  useEffect(() => {
     if (accountKey === undefined) return
     if (homeMode && visitRevision !== lastVisitRevisionRef.current) {
       lastVisitRevisionRef.current = visitRevision
@@ -2269,6 +2564,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
 
   const closeHomeModal = useCallback(() => {
     setHomeLocalSetupPromptOpen(false)
+    setHomePromptedNotInstalledEngine(false)
     if (
       homeRoundPhase === 'in_flight'
       || homeRoundPhase === 'awaiting_confirmation'
@@ -2640,7 +2936,15 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         placeholder={composerPlaceholder}
         ariaLabel={tr("发送给 {v0}", { v0: displayName })}
         disabled={inputDisabled || messageActions.selecting}
-        onFocus={() => { setComposerInputFocused(true) }}
+        onFocus={() => {
+          setComposerInputFocused(true)
+          if (!isWebMode && (executionMode === 'auto' || executionMode === 'local')) {
+            const engine = getDesktopDshEngineState()
+            if (isDesktopDshEngineInstalled(engine) && engine.upright && engine.status === 'idle') {
+              void startDesktopDshEngine().catch(() => undefined)
+            }
+          }
+        }}
         onBlur={() => { setComposerInputFocused(false) }}
         onRichTextChange={(text, emojis) => { arkmeComposerDraftStore.setRichText(composerDraftKey, text, emojis) }}
         onPaste={event => {
@@ -2682,6 +2986,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
           onChange={next => {
             setExecutionMode(next)
             if (next !== 'local') setHomeLocalSetupPromptOpen(false)
+            if (next === 'cloud' || next === 'cloud_workspace') setHomePromptedNotInstalledEngine(false)
           }}
           onRequestLocalEngineSetup={() => {
             setHomeLocalSetupPromptOpen(true)
@@ -2951,6 +3256,9 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
                   return <>
                     {item.workroomReport !== undefined ? <ArkoWorkroomReportCardView
                       card={item.workroomReport}
+                      accountScope={accountKey}
+                      fullMessageText={item.text}
+                      renderMarkdown={md => <div data-arkme-message-text-flow="true"><ArkmeMarkdownBody text={md} highlightMentions={false} renderLink={stickerPackLinkRenderer} textStyle={{ fontSize: 13.5, lineHeight: 1.62 }} /></div>}
                       onOpenTarget={(targetSessionId, targetTitle) => { openCloudWorkroomTarget(targetSessionId, targetTitle, true) }}
                       onOpenDesktopTarget={(runtimeRef, sessionRef, targetTitle, desktopName) => {
                         const clickAccountKey = accountKey
@@ -3057,6 +3365,59 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
           </li>}
         </Fragment>})}
       </WindowedTimelineRows></ul>}
+      {homeMode && activeHomeWindow !== undefined && activeRun === undefined && !sending && activeDelegatedRunning && (
+        <div
+          data-arkme-home-delegated-live-status="true"
+          role="status"
+          style={{
+            width: 'min(780px, 100%)',
+            margin: '4px auto 12px',
+            padding: '9px 13px',
+            borderRadius: 12,
+            border: `1px solid ${arkmeTheme.borderSoft}`,
+            background: arkmeTheme.elevated,
+            fontSize: 12.5,
+            color: colors.secondary,
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+          }}
+        >
+          <span style={{ width: 8, height: 8, borderRadius: 999, background: '#5686fe', flex: 'none' }} aria-hidden />
+          <span>{tr('正在本机「{v0}」上查看并处理，完成后将在此直接展示完整结果…', { v0: localDesktopName || tr('当前电脑') })}</span>
+        </div>
+      )}
+      {homeMode && !isWebMode && desktopEngine.upright && !isDesktopDshEngineInstalled(desktopEngine) && !showHomeLocalEnginePanel
+        && homePromptedNotInstalledEngine && (executionMode === 'auto' || executionMode === 'local') && (
+        <div
+          data-arkme-home-inline-engine-cta="true"
+          style={{
+            width: 'min(780px, 100%)',
+            margin: '4px auto 12px',
+            padding: '10px 14px',
+            borderRadius: 12,
+            border: `1px solid ${arkmeTheme.border}`,
+            background: arkmeTheme.elevated,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+          }}
+        >
+          <span style={{ fontSize: 12.5, color: colors.secondary }}>
+            {tr('开启本机引擎后，{v0} 即可在「自动」模式下直接读取与整理这台电脑上的本地文件夹。', { v0: displayName })}
+          </span>
+          <button
+            type="button"
+            data-arkme-feedback="primary"
+            data-arkme-home-inline-engine-cta-btn="true"
+            style={styles.homeModalActionBtn}
+            onClick={() => { setHomeLocalSetupPromptOpen(true) }}
+          >
+            <span>{tr('开启本机引擎')}</span>
+          </button>
+        </div>
+      )}
     </div>
 
     <ArkmeConversationBottomControl showBackToBottom={bottomVisibility.visible || (!homeMode && historyWindow !== undefined)}
