@@ -4423,6 +4423,49 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       typeof params.offset === 'number' && Number.isSafeInteger(params.offset) ? params.offset : -1,
       requestSignal,
     )
+    case 'dingtalk.bound.status': return await service.dingTalkBoundStatus(
+      Array.isArray(params.bindingIds) ? params.bindingIds.filter((x): x is string => typeof x === 'string') : [],
+      requestSignal,
+    )
+    case 'dingtalk.bound.list-by-session': return await service.dingTalkBoundListBySession(
+      stringParam(params, 'sourceRef').trim(),
+      requestSignal,
+    )
+    case 'dingtalk.bound.list-by-speaker': return await service.dingTalkBoundListBySpeaker(
+      stringParam(params, 'speakerRef').trim(),
+      requestSignal,
+    )
+    case 'dingtalk.bound.messages': {
+      const q = stringParam(params, 'q').trim()
+      const cursor = stringParam(params, 'cursor').trim()
+      const from = typeof params.from === 'number' && Number.isSafeInteger(params.from) && params.from > 0 ? params.from : undefined
+      const to = typeof params.to === 'number' && Number.isSafeInteger(params.to) && params.to > 0 ? params.to : undefined
+      const limit = typeof params.limit === 'number' && Number.isSafeInteger(params.limit) ? params.limit : 50
+      return await service.dingTalkBoundMessages({
+        bindingId: stringParam(params, 'bindingId').trim(),
+        ...(q ? { q } : {}),
+        ...(from !== undefined ? { from } : {}),
+        ...(to !== undefined ? { to } : {}),
+        ...(cursor ? { cursor } : {}),
+        limit,
+      }, requestSignal)
+    }
+    case 'dingtalk.bound.peer-action': {
+      const rawAction = stringParam(params, 'action').trim()
+      if (rawAction !== 'hide' && rawAction !== 'unhide' && rawAction !== 'report_wrong_person') {
+        throw new ArkmePluginError('dingtalk-archive-invalid-param', '操作参数无效', false, 400)
+      }
+      return await service.dingTalkBoundPeerAction(stringParam(params, 'bindingId').trim(), rawAction, requestSignal)
+    }
+    case 'dingtalk.bound.upgrade': return await service.dingTalkBoundUpgrade(
+      stringParam(params, 'bindingId').trim(),
+      typeof params.counterpartUserId === 'number' && Number.isSafeInteger(params.counterpartUserId) ? params.counterpartUserId : 0,
+      requestSignal,
+    )
+    case 'dingtalk.bound.unbind': {
+      await service.dingTalkBoundUnbind(stringParam(params, 'bindingId').trim(), requestSignal)
+      return { ok: true }
+    }
     case 'calls.history.detail': return await service.callDetail(
       requiredCallParam(params, 'callRef', 'call-ref-invalid', 4096),
     )

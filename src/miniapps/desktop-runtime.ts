@@ -557,6 +557,10 @@ const METHOD_TO_OPERATION_ID: Record<string, string> = {
   'mp.data.teamIntake.query': 'queryTeamIntake',
   'mp.data.teamIntake.mutate': 'mutateTeamIntake',
   'mp.data.teamIntake.manage': 'manageTeamIntake',
+  'mp.data.dingtalkArchive.bindQuery': 'queryDingtalkBind',
+  'mp.data.dingtalkArchive.bindMutate': 'mutateDingtalkBind',
+  'mp.data.dingtalkArchive.boundQuery': 'queryDingtalkBound',
+  'mp.data.dingtalkArchive.boundMutate': 'mutateDingtalkBound',
   'mp.notification.send': 'sendMiniAppNotification',
   'mp.notification.schedule.upsert': 'upsertMiniAppNotificationRule',
   'mp.notification.schedule.list': 'listMiniAppNotificationRules',
@@ -623,6 +627,10 @@ const METHOD_TO_REQUIRED_SCOPE: Record<string, string> = {
   'mp.data.teamIntake.query': 'team_intake:read',
   'mp.data.teamIntake.mutate': 'team_intake:write',
   'mp.data.teamIntake.manage': 'team_intake:manage',
+  'mp.data.dingtalkArchive.bindQuery': 'dingtalk_archive:bind',
+  'mp.data.dingtalkArchive.bindMutate': 'dingtalk_archive:bind',
+  'mp.data.dingtalkArchive.boundQuery': 'dingtalk_archive:bound_read',
+  'mp.data.dingtalkArchive.boundMutate': 'dingtalk_archive:bound_read',
   'mp.notification.send': 'notification:send',
   'mp.notification.schedule.upsert': 'notification:send',
   'mp.notification.schedule.list': 'notification:send',
@@ -2470,6 +2478,12 @@ export function buildDesktopBridgeScript(
           query: function (p) { return call('mp.data.teamIntake.query', p || {}); },
           mutate: function (p) { return call('mp.data.teamIntake.mutate', p || {}); },
           manage: function (p) { return call('mp.data.teamIntake.manage', p || {}); }
+        },
+        dingtalkArchive: {
+          bindQuery: function (p) { return call('mp.data.dingtalkArchive.bindQuery', p || {}); },
+          bindMutate: function (p) { return call('mp.data.dingtalkArchive.bindMutate', p || {}); },
+          boundQuery: function (p) { return call('mp.data.dingtalkArchive.boundQuery', p || {}); },
+          boundMutate: function (p) { return call('mp.data.dingtalkArchive.boundMutate', p || {}); }
         }
       },
       room: {
@@ -2581,6 +2595,8 @@ function isDesktopAllOnlyGrantScope(scope: string): boolean {
     scope === 'person:read' ||
     scope === 'notification:send' ||
     scope === 'activity:write' ||
+    scope === 'dingtalk_archive:bind' ||
+    scope === 'dingtalk_archive:bound_read' ||
     DESKTOP_EVENT_ALL_ONLY_SCOPES.has(scope)
   )
 }
@@ -4257,6 +4273,7 @@ export class ArkmeDesktopMiniAppRuntime {
         'mp.data.event.process.trigger', 'mp.data.event.process.recalibrate',
         'mp.data.teamAgent.query', 'mp.data.teamAgent.mutate', 'mp.data.teamAgent.manage',
         'mp.data.teamIntake.query', 'mp.data.teamIntake.mutate', 'mp.data.teamIntake.manage',
+        'mp.data.dingtalkArchive.bindQuery', 'mp.data.dingtalkArchive.bindMutate', 'mp.data.dingtalkArchive.boundQuery', 'mp.data.dingtalkArchive.boundMutate',
       ].map((method) => ({ method, version: '1.0.0' })),
       extension_id: session.extensionId,
       app_version: session.version,
@@ -4502,6 +4519,26 @@ export class ArkmeDesktopMiniAppRuntime {
       }
     }
 
+    if (method.startsWith('mp.data.dingtalkArchive.')) {
+      if (!isPlainObject(envelope.params)) {
+        return errReply('invalid_request', 'mp.data.dingtalkArchive.* 参数必须为普通 JSON 对象')
+      }
+      const validationError = validateTeamAgentBridgeParams(method, params)
+      if (validationError) {
+        return errReply('invalid_request', validationError)
+      }
+      const allowedByMethod: Record<string, Set<string>> = {
+        'mp.data.dingtalkArchive.bindQuery': new Set(['bind-candidates']),
+        'mp.data.dingtalkArchive.bindMutate': new Set(['bind-confirm', 'bind-sync', 'bind-upgrade', 'bind-unbind', 'bind-dismiss']),
+        'mp.data.dingtalkArchive.boundQuery': new Set(['status', 'list-by-session', 'list-by-speaker', 'messages', 'download']),
+        'mp.data.dingtalkArchive.boundMutate': new Set(['peer-action']),
+      }
+      const action = (params.action as string).trim()
+      if (!allowedByMethod[method]?.has(action)) {
+        return errReply('permission_denied', `${method} 不允许执行动作 ${action}`)
+      }
+    }
+
     if (method.startsWith('mp.data.teamAgent.')) {
       if (!isPlainObject(envelope.params)) {
         return errReply('invalid_request', 'mp.data.teamAgent.* 参数必须为普通 JSON 对象')
@@ -4644,7 +4681,7 @@ export class ArkmeDesktopMiniAppRuntime {
     if (operationId) {
       const normalizedParams = method === 'mp.notification.schedule.upsert'
         ? this.withDefaultScheduleTimezone(params)
-        : method.startsWith('mp.data.teamAgent.') || method.startsWith('mp.data.teamIntake.')
+        : method.startsWith('mp.data.teamAgent.') || method.startsWith('mp.data.teamIntake.') || method.startsWith('mp.data.dingtalkArchive.')
           ? {
               action: (params.action as string).trim(),
               ...(params.payload === undefined ? {} : { payload: params.payload }),

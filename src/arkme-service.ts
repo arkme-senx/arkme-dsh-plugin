@@ -2093,6 +2093,30 @@ recordingAnalysisV1: true,
   async dingTalkArchiveMessages(params: ArkmeDingTalkArchiveMessagesParams = {}, signal?: AbortSignal): Promise<ArkmeDingTalkArchivePage<ArkmeDingTalkArchiveMessage>> { return await this.dingTalkArchive.messages(params, signal) }
   async dingTalkArchiveContext(params: ArkmeDingTalkArchiveContextParams, signal?: AbortSignal): Promise<ArkmeDingTalkArchiveMessage[]> { return await this.dingTalkArchive.context(params, signal) }
   async dingTalkArchiveDownloadChunk(sha256: string, offset: number, signal?: AbortSignal): Promise<ArkmeDingTalkArchiveDownloadChunkResult> { return await this.dingTalkArchive.downloadChunk(sha256, offset, signal) }
+  async dingTalkBoundStatus(bindingIds: string[], signal?: AbortSignal) { return await this.dingTalkArchive.boundStatus(bindingIds, signal) }
+  async dingTalkBoundListBySession(sourceRef: string, signal?: AbortSignal) {
+    const session = await this.runtime.requireSession()
+    const source = await this.source.openSourceRef(sourceRef, session.userId)
+    if (source.kind !== 'private_chat') return []
+    return await this.dingTalkArchive.boundListBySession(source.ownerRef, signal)
+  }
+  async dingTalkBoundListBySpeaker(speakerRef: string, signal?: AbortSignal) {
+    const session = await this.runtime.requireSession()
+    const speakerId = await this.recording.resolveSpeakerIdForViewer(speakerRef, session.userId)
+    return await this.dingTalkArchive.boundListBySpeaker(speakerId, signal)
+  }
+  async dingTalkBoundMessages(params: { bindingId: string; q?: string; from?: number; to?: number; cursor?: string; limit?: number }, signal?: AbortSignal) {
+    return await this.dingTalkArchive.boundMessages(params, signal)
+  }
+  async dingTalkBoundPeerAction(bindingId: string, action: import('./types.js').ArkmeDingTalkPeerAction, signal?: AbortSignal) {
+    return await this.dingTalkArchive.boundPeerAction(bindingId, action, signal)
+  }
+  async dingTalkBoundUpgrade(bindingId: string, counterpartUserId: number, signal?: AbortSignal) {
+    return await this.dingTalkArchive.boundUpgrade(bindingId, counterpartUserId, signal)
+  }
+  async dingTalkBoundUnbind(bindingId: string, signal?: AbortSignal) {
+    return await this.dingTalkArchive.boundUnbind(bindingId, signal)
+  }
   dispose(): void {
     this.selfFeedReads?.clear()
     this.selfFeedReadSeqs?.clear()

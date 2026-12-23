@@ -950,6 +950,15 @@ export class RecordingService {
     return result
   }
 
+  /** Resolves an opaque speaker reference into its authoritative speaker ID for the active viewer. */
+  async resolveSpeakerIdForViewer(speakerRef: string, viewerUserId: number): Promise<string> {
+    const reference = await this.openRecordingSpeakerRef(speakerRef)
+    if (reference.viewerUserId !== viewerUserId || reference.target.kind !== 'speaker' || reference.target.speakerId.trim() === '') {
+      throw new ArkmePluginError('recording-speaker-ref-account-mismatch', '说话人引用与当前账号不匹配', false, 403)
+    }
+    return reference.target.speakerId.trim()
+  }
+
   /** All-history source identities, authorized by the same account-bound speaker reference as the UI. */
   async recordingSpeakerMembers(speakerRef: string, signal?: AbortSignal, expectedVersion?: string): Promise<ArkmeRecordingSpeakerMembers> {
     this.assertWorkbenchEnabled()

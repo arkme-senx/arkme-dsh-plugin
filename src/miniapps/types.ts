@@ -80,6 +80,8 @@ export type MiniAppPermissionScope =
   | 'team_intake:read'
   | 'team_intake:write'
   | 'team_intake:manage'
+  | 'dingtalk_archive:bind'
+  | 'dingtalk_archive:bound_read'
   | 'recording:read'
   | 'call:read'
   | 'chat:read'
@@ -160,6 +162,8 @@ const ALL_ONLY_SCOPES = new Set<MiniAppPermissionScope>([
   'pipeline:run',
   'notification:send',
   'activity:write',
+  'dingtalk_archive:bind',
+  'dingtalk_archive:bound_read',
 ])
 
 const TEAM_SCOPES = new Set<MiniAppPermissionScope>([
