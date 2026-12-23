@@ -117,6 +117,7 @@ const DEFAULT_PERMISSION_REASONS: Record<MiniAppPermissionScope, string> = {
   'conversation:state': '在当前对话协作空间内读写同步共享记录',
   'notification:send': '向即我「通知」对话发送提醒与系统推送',
   'activity:write': '记录你在小程序内的操作过程与结果（仅本人与私密 Arko 可见）',
+  'system:contacts': '管理联系人、群聊、团队与说话人目录',
 }
 
 function withOptionalPath(issue: MiniAppValidationIssue): { path?: string } {

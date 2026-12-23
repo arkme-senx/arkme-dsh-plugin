@@ -72,6 +72,10 @@ const VALID_SCOPES = new Set<MiniAppPermissionScope>([
   'activity:write',
 ])
 
+const SYSTEM_ONLY_SCOPES = new Set<MiniAppPermissionScope>([
+  'system:contacts',
+])
+
 const ROOM_SCOPES = new Set<string>(['room:session', 'room:state'])
 const ROOM_ALLOWED_COEXISTENCE_SCOPES = new Set<string>(['room:session', 'room:state', 'storage:private', 'ai:complete', 'activity:write'])
 const CONVERSATION_SCOPES = new Set<string>(['conversation:mount', 'conversation:state'])
@@ -281,7 +285,10 @@ export function isValidMiniAppExtensionID(extensionId: string): boolean {
   return extensionId.length >= 2 && extensionId.length <= 63 && RFC1123_LABEL_RE.test(extensionId)
 }
 
-export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManifestV0; errors: MiniAppValidationIssue[] } {
+export function validateMiniAppManifest(
+  raw: unknown,
+  options?: { allowSystemScopes?: boolean },
+): { manifest?: MiniAppManifestV0; errors: MiniAppValidationIssue[] } {
   const errors: MiniAppValidationIssue[] = []
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { errors: [{ severity: 'error', code: 'manifest_invalid', path: 'manifest.json', message: 'manifest.json 必须是 JSON 对象' }] }
@@ -349,7 +356,10 @@ export function validateMiniAppManifest(raw: unknown): { manifest?: MiniAppManif
         errors.push({ severity: 'error', code: 'manifest_permission_item', path: `manifest.json#permissions[${i}]`, message: '权限项必须为对象' })
         continue
       }
-      const validScope = typeof p.scope === 'string' && VALID_SCOPES.has(p.scope as MiniAppPermissionScope)
+      const validScope = typeof p.scope === 'string' && (
+        VALID_SCOPES.has(p.scope as MiniAppPermissionScope) ||
+        (options?.allowSystemScopes === true && SYSTEM_ONLY_SCOPES.has(p.scope as MiniAppPermissionScope))
+      )
       if (!validScope) {
         errors.push({ severity: 'error', code: 'manifest_permission_scope', path: `manifest.json#permissions[${i}]`, message: `未知权限 scope: ${String(p.scope)}` })
       } else if (declaredScopes.has(p.scope as string)) {
@@ -1333,6 +1343,7 @@ export function extractMiniAppScopesFromCode(source: string): MiniAppPermissionS
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})teamIntake(?:${dot})query\b|['"]mp\.data\.teamIntake\.query['"]`, 'g'), 'team_intake:read'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})teamIntake(?:${dot})mutate\b|['"]mp\.data\.teamIntake\.mutate['"]`, 'g'), 'team_intake:write'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})teamIntake(?:${dot})manage\b|['"]mp\.data\.teamIntake\.manage['"]`, 'g'), 'team_intake:manage'],
+    [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})contacts(?:${dot})(?:query|mutate)\b|['"]mp\.data\.contacts\.(?:query|mutate)['"]`, 'g'), 'system:contacts'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})recording(?:${dot})(?:query|batchGet|transcript|summaries|summaryRead|resolveSpeakers)\b|['"]mp\.data\.recording\.(?:query|batchGet|transcript|summaries|summaryRead|resolveSpeakers)['"]`, 'g'), 'recording:read'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})call(?:${dot})(?:query|batchGet|transcript)\b|['"]mp\.data\.call\.(?:query|batchGet|transcript)['"]`, 'g'), 'call:read'],
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})chat(?:${dot})(?:listConversations|queryConversations|resolveConversations|queryMessages|searchMessages|batchGetMessages|readContext|listMembers|listMessageSources|readMessageChanges|readMessageContent|stats)\b|['"]mp\.data\.chat\.(?:listConversations|queryConversations|resolveConversations|queryMessages|searchMessages|batchGetMessages|readContext|listMembers|listMessageSources|readMessageChanges|readMessageContent|stats)['"]`, 'g'), 'chat:read'],
@@ -1623,7 +1634,10 @@ function scanCSSMobileUXWarnings(
   return { smallInputFont, fixedWideBody, hardcodedThemeColors, usesArkmeThemeToken }
 }
 
-export function verifyMiniAppDirectory(distDir: string, options?: { archiveBytes?: number }): MiniAppVerificationReport {
+export function verifyMiniAppDirectory(
+  distDir: string,
+  options?: { archiveBytes?: number; allowSystemScopes?: boolean },
+): MiniAppVerificationReport {
   const errors: MiniAppValidationIssue[] = []
   const warnings: MiniAppValidationIssue[] = []
   let fileCount = 0
@@ -1693,7 +1707,7 @@ export function verifyMiniAppDirectory(distDir: string, options?: { archiveBytes
   } else {
     try {
       const parsed = JSON.parse(readFileSync(path.join(distDir, 'manifest.json'), 'utf8'))
-      const res = validateMiniAppManifest(parsed)
+      const res = validateMiniAppManifest(parsed, options?.allowSystemScopes ? { allowSystemScopes: true } : undefined)
       errors.push(...res.errors)
       manifest = res.manifest
     } catch (err) {

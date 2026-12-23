@@ -4991,6 +4991,74 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         )
       }
     }
+    case 'miniapps.desktop.open-system': {
+      if (!miniAppDesktopRuntime) {
+        throw new ArkmePluginError('miniapp-runtime-unavailable', '桌面端小程序体验运行时暂不可用', true, 503)
+      }
+      const systemSlug = stringParam(params, 'systemSlug').trim()
+      if (systemSlug === '') {
+        throw new ArkmePluginError('miniapp-system-slug-required', '请指定要打开的官方系统小程序标识', false, 400)
+      }
+      const launchSource = stringParam(params, 'launchSource').trim()
+      const rawLaunchParams = params.launchParams && typeof params.launchParams === 'object' && !Array.isArray(params.launchParams)
+        ? params.launchParams as Record<string, unknown>
+        : undefined
+      try {
+        const opened = await miniAppDesktopRuntime.openCloudSystem({
+          systemSlug,
+          ...(launchSource === '' ? {} : { launchSource }),
+          ...(rawLaunchParams === undefined ? {} : { launchParams: rawLaunchParams }),
+          ...(requestSignal === undefined ? {} : { signal: requestSignal }),
+        })
+        return sanitizeMiniAppSessionForRenderer(opened)
+      } catch (error) {
+        if (error instanceof ArkmePluginError) throw error
+        throw new ArkmePluginError(
+          'miniapp-desktop-open-failed',
+          error instanceof Error ? error.message : '打开系统小程序失败',
+          true,
+          502,
+          { cause: error },
+        )
+      }
+    }
+    case 'miniapps.desktop.destroy-session': {
+      if (!miniAppDesktopRuntime) {
+        return { destroyed: false }
+      }
+      const sessionId = stringParam(params, 'sessionId').trim()
+      if (sessionId === '') {
+        return { destroyed: false }
+      }
+      return miniAppDesktopRuntime.destroySession(sessionId)
+    }
+    case 'miniapps.desktop.resolve-contacts-target': {
+      if (!miniAppDesktopRuntime) {
+        throw new ArkmePluginError('miniapp-runtime-unavailable', '桌面端小程序体验运行时暂不可用', true, 503)
+      }
+      const sessionId = stringParam(params, 'sessionId').trim()
+      if (!(await miniAppDesktopRuntime.verifyActiveSystemSession(sessionId, 'contacts'))) {
+        throw new ArkmePluginError('miniapp-system-session-required', '仅当前账号的官方联系人系统小程序会话可解析跳转目标', false, 403)
+      }
+      const rawKind = stringParam(params, 'targetKind').trim()
+      if (rawKind !== 'direct' && rawKind !== 'group' && rawKind !== 'bot' && rawKind !== 'contact_world') {
+        throw new ArkmePluginError('contacts-target-invalid', '不支持的联系人目标类型', false, 400)
+      }
+      const chatSessionUid = stringParam(params, 'chatSessionUid').trim()
+      const displayName = stringParam(params, 'displayName').trim()
+      const rawUserId = typeof params.userId === 'number' && Number.isSafeInteger(params.userId) && params.userId > 0 ? params.userId : undefined
+      const rawBotId = typeof params.botId === 'number' && Number.isSafeInteger(params.botId) && params.botId > 0 ? params.botId : undefined
+      return await service.resolveContactsMiniAppTarget(
+        {
+          targetKind: rawKind,
+          ...(chatSessionUid === '' ? {} : { chatSessionUid }),
+          ...(rawUserId === undefined ? {} : { userId: rawUserId }),
+          ...(rawBotId === undefined ? {} : { botId: rawBotId }),
+          ...(displayName === '' ? {} : { displayName }),
+        },
+        requestSignal,
+      )
+    }
     case 'miniapps.desktop.visit-open': {
       if (!miniAppDesktopRuntime) {
         return { opened: false }

@@ -89,6 +89,9 @@ export type MiniAppPermissionScope =
   | 'conversation:state'
   | 'notification:send'
   | 'activity:write'
+  | 'system:contacts'
+
+export type MiniAppTrustTier = 'community' | 'official' | 'system'
 
 export type MiniAppPermissionRange =
   | 'created_by_app'
@@ -160,6 +163,7 @@ const ALL_ONLY_SCOPES = new Set<MiniAppPermissionScope>([
   'pipeline:run',
   'notification:send',
   'activity:write',
+  'system:contacts',
 ])
 
 const TEAM_SCOPES = new Set<MiniAppPermissionScope>([

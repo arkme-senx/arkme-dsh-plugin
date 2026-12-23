@@ -659,6 +659,20 @@ export function manageTeamIntake(
   return client.request('mp.data.teamIntake.manage', params)
 }
 
+export function queryContacts(
+  client: MiniAppBridgeClient,
+  params: { action: string; payload?: Record<string, unknown> },
+): Promise<Record<string, unknown>> {
+  return client.request('mp.data.contacts.query', params)
+}
+
+export function mutateContacts(
+  client: MiniAppBridgeClient,
+  params: { action: string; payload?: Record<string, unknown> },
+): Promise<Record<string, unknown>> {
+  return client.request('mp.data.contacts.mutate', params)
+}
+
 /**
  * Convenience Node/test adapter connecting `MockMiniAppBridge` to `MiniAppBridgeClient`.
  */
@@ -820,6 +834,14 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
         mutate: (params: { action: string; payload?: Record<string, unknown> }) => mutateTeamIntake(client, params),
         manage: (params: { action: string; payload?: Record<string, unknown> }) => manageTeamIntake(client, params),
       },
+      contacts: {
+        query: (params: { action: string; payload?: Record<string, unknown> }) => queryContacts(client, params),
+        mutate: (params: { action: string; payload?: Record<string, unknown> }) => mutateContacts(client, params),
+      },
+    },
+    host: {
+      getSupportedActions: () => client.request('mp.host.getSupportedActions', {}),
+      dispatchAction: (params: { action: string; payload?: Record<string, unknown>; dismiss?: boolean }) => client.request('mp.host.dispatchAction', params),
     },
     room: {
       getContext: () => client.request('mp.room.getContext', {}),
