@@ -624,6 +624,97 @@ it('projects public team avatars and first publishers in one profile batch witho
   world.dispose()
 })
 
+it('omits team publisher instead of fabricating 原发布人 when publisher_user_id is absent, scrubbed, or unresolved', async () => {
+  const calls: Array<{ path: string; body: any }> = []
+  let queryCall = 0
+  const fetchImpl = vi.fn(async (input, init) => {
+    const path = new URL(String(input)).pathname, body = JSON.parse(String(init?.body || '{}')); calls.push({ path, body })
+    if (path.endsWith('/world/query')) {
+      queryCall += 1
+      if (queryCall === 1) {
+        return new Response(JSON.stringify({
+          code: 200,
+          data: {
+            items: [
+              { record_uid: 'team-bot', principal: { kind: 'team', team_id: 9, jotmo_id: 'arkme_cn', name: '即我' }, text_content: '即我 iOS 3.63.13 更新啦' },
+              { record_uid: 'team-zero', principal: { kind: 'team', team_id: 9, jotmo_id: 'arkme_cn', name: '即我' }, publisher_user_id: 0, public_publisher: { user_id: 0, nick_name: '伪造发布人' }, text_content: '清零发布人' },
+            ],
+            has_more: false,
+          },
+        }))
+      }
+      return new Response(JSON.stringify({
+        code: 200,
+        data: {
+          items: [
+            { record_uid: 'team-blank-name', principal: { kind: 'team', team_id: 9, jotmo_id: 'arkme_cn', name: '即我' }, publisher_user_id: 11, text_content: '空白昵称' },
+            { record_uid: 'team-missing', principal: { kind: 'team', team_id: 9, jotmo_id: 'arkme_cn', name: '即我' }, publisher_user_id: 12, text_content: '未查到资料' },
+          ],
+          has_more: false,
+        },
+      }))
+    }
+    if (path.endsWith('/world/thread')) {
+      return new Response(JSON.stringify({
+        code: 200,
+        data: {
+          items: [
+            { record_uid: 'team-bot', principal: { kind: 'team', team_id: 9, jotmo_id: 'arkme_cn', name: '即我' }, text_content: '即我 iOS 3.63.13 更新啦' },
+            { record_uid: 'team-reply', parent_record_uid: 'team-bot', principal: { kind: 'team', team_id: 9, jotmo_id: 'arkme_cn', name: '即我' }, text_content: '欢迎升级体验' },
+          ],
+        },
+      }))
+    }
+    if (path.endsWith('/get-public-users-by-ids')) {
+      return new Response(JSON.stringify({
+        code: 200,
+        data: {
+          items: [
+            { user_id: 11, nickname: '   ', avatar: 'file_asset://blank-name-avatar' },
+          ],
+        },
+      }))
+    }
+    throw new Error(`unexpected ${path}`)
+  }) as typeof fetch
+  const sessions = { read: async () => ({ userId: 42, accessToken: 'access', refreshToken: 'refresh' }), write: async () => {}, delete: async () => {} }
+  const runtime = new ServiceRuntime(config, sessions, { uniqueCode: async () => 'unique-code' } as StateStore, fetchImpl)
+  const world = new WorldService(runtime, {} as never, {} as never, {} as never)
+  try {
+    const scrubbedPage = await world.listWorldFeed()
+    expect(scrubbedPage.items).toHaveLength(2)
+    for (const item of scrubbedPage.items) {
+      expect(item.teamAuthor).toEqual({ jotmoId: 'arkme_cn', name: '即我' })
+      expect(item.publisher).toBeUndefined()
+      expect('publisher' in item).toBe(false)
+    }
+    expect(JSON.stringify(scrubbedPage)).not.toContain('原发布人')
+    expect(calls.some(call => call.path.endsWith('/get-public-users-by-ids'))).toBe(false)
+
+    const thread = await world.worldNotificationTarget(await world.publicationReference('team-reply'))
+    expect(thread.root.publisher).toBeUndefined()
+    expect('publisher' in thread.root).toBe(false)
+    expect(thread.path).toHaveLength(1)
+    expect(thread.path[0]?.publisher).toBeUndefined()
+    expect('publisher' in thread.path[0]!).toBe(false)
+    expect(JSON.stringify(thread)).not.toContain('原发布人')
+
+    const parentRef = await world.publicationReference('root-record')
+    const unresolvedReplies = await world.listWorldReplies(parentRef)
+    expect(unresolvedReplies.items).toHaveLength(2)
+    for (const reply of unresolvedReplies.items) {
+      expect(reply.teamAuthor).toEqual({ jotmoId: 'arkme_cn', name: '即我' })
+      expect(reply.publisher).toBeUndefined()
+      expect('publisher' in reply).toBe(false)
+    }
+    expect(JSON.stringify(unresolvedReplies)).not.toContain('原发布人')
+    expect(calls.some(call => call.path.endsWith('/resolve-avatar-refs'))).toBe(false)
+  } finally {
+    world.dispose()
+    runtime.dispose()
+  }
+})
+
 it('retains opaque public image capabilities in replies without per-comment reads', async () => {
  const paths: string[] = []
  const fetchImpl = vi.fn(async input => {

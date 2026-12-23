@@ -958,7 +958,7 @@ export class WorldService {
       items: entries.map(({ item, knownExtendCount }) => ({
         interactionRef: item.recordRef, parentRef: recordRef, authorName: item.authorName,
         ...(item.authorRef ? { authorRef: item.authorRef } : {}),
-        ...(item.teamAuthor ? { teamAuthor: item.teamAuthor, publisher: item.publisher } : {}),
+        ...(item.teamAuthor ? { teamAuthor: item.teamAuthor, ...(item.publisher === undefined ? {} : { publisher: item.publisher }) } : {}),
         ...(item.memberType === undefined ? {} : { memberType: item.memberType }),
         ...(item.avatarRef ? { avatarRef: item.avatarRef } : {}),
         ...(item.avatarFallback ? { avatarFallback: item.avatarFallback } : {}),
@@ -2071,6 +2071,7 @@ export class WorldService {
             : hasVideoPublication
               ? 'video_publication' as const
               : undefined
+    const publisher = item.team_author ? await this.publicPublisher(item, viewerUserId, resolvedAvatars) : undefined
     return {
       recordRef,
       ...(isSelf ? { isSelf: true } : {}),
@@ -2078,7 +2079,7 @@ export class WorldService {
       ...(accountAllowExternalIndex === undefined ? {} : { accountAllowExternalIndex }),
       ...(normalizedRecordType === undefined ? {} : { recordType: normalizedRecordType }),
       ...(isSoundExcerpt?{soundExcerpt:this.soundExcerpt(item.sound_excerpt,viewerUserId,recordUid),soundStatus:item.is_public===false?'withdrawn' as const:[2,3].includes(Number(item.check_status))?'published' as const:Number(item.check_status)===4?'rejected' as const:'pending' as const}:{}),
-      ...(item.team_author ? { publisher: await this.publicPublisher(item, viewerUserId, resolvedAvatars) } : {}),
+      ...(publisher === undefined ? {} : { publisher }),
       ...(item.team_author ? { teamAuthor: objectValue(item.team_author) as { jotmoId: string; name: string } } : {}),
       localReactionTarget: await localWorldReactionTarget(this.runtime, viewerUserId, recordUid, createHash('sha256').update(JSON.stringify({ headline, textContent, templateKind: item.template_kind,
         images: rawImages.map(worldImageAssetIdentity), videos: listValue(item.videos).map(value => typeof value === 'string' ? worldImageAssetIdentity(value) : value), voices: listValue(item.voices).map(value => typeof value === 'string' ? worldImageAssetIdentity(value) : value),
@@ -2240,7 +2241,8 @@ export class WorldService {
         const data = await this.runtime.authenticatedAuthPost<Record<string, unknown>>('/api/v1/auth/get-public-users-by-ids', { user_ids: batch }, session, signal, { lane: 'interactive-read' })
         for (const raw of listValue(data.items)) {
           const profile = objectValue(raw), id = numberValue(profile.user_id)
-          if (batch.includes(id)) publishers.set(id, { user_id: id, nick_name: stringValue(profile.nickname ?? profile.nick_name), avatar: stringValue(profile.avatar ?? profile.head_img) })
+          const nickName = stringValue(profile.nickname ?? profile.nick_name).trim()
+          if (batch.includes(id) && nickName !== '') publishers.set(id, { user_id: id, nick_name: nickName, avatar: stringValue(profile.avatar ?? profile.head_img) })
         }
       } catch { signal?.throwIfAborted() /* Profile decoration must not make the feed unavailable. */ }
     }
@@ -2306,9 +2308,14 @@ export class WorldService {
     return resolved
   }
 
-  private async publicPublisher(item: Record<string, unknown>, viewer: number, avatars: ReadonlyMap<string, string>): Promise<NonNullable<ArkmeWorldFeedItem['publisher']>> {
+  private async publicPublisher(item: Record<string, unknown>, viewer: number, avatars: ReadonlyMap<string, string>): Promise<ArkmeWorldFeedItem['publisher']> {
+    const publisherUserId = numberValue(item.publisher_user_id)
+    if (!Number.isSafeInteger(publisherUserId) || publisherUserId <= 0) return undefined
     const profile = objectValue(item.public_publisher), id = numberValue(profile.user_id)
-    const rawAvatar = stringValue(profile.avatar), name = stringValue(profile.nick_name).trim() || '原发布人'
+    if (id !== publisherUserId) return undefined
+    const name = stringValue(profile.nick_name).trim()
+    if (name === '') return undefined
+    const rawAvatar = stringValue(profile.avatar).trim()
     const url = rawAvatar.startsWith('file_asset://') ? avatars.get(worldAvatarResolutionKey(id, rawAvatar)) ?? '' : rawAvatar
     return { name, ...(this.isTrustedWorldImageUrl(url) ? { avatarRef: await this.sealWorldImageRef(viewer, url, `avatar:${id}:${worldImageAssetIdentity(url)}`) } : {}) }
   }
@@ -2360,9 +2367,10 @@ export class WorldService {
         })(),
       })
     const knownExtendCount = optionalNonNegativeExtendCount(item.extend_count)
+    const publisher = item.team_author ? await this.publicPublisher(item, viewerUserId, resolvedAvatars) : undefined
     return {
       interactionRef,
-      ...(item.team_author ? { publisher: await this.publicPublisher(item, viewerUserId, resolvedAvatars) } : {}),
+      ...(publisher === undefined ? {} : { publisher }),
       ...(item.team_author ? { teamAuthor: item.team_author as ArkmeWorldFeedItem['teamAuthor'] } : {}),
       parentRef: await this.worldRecordRef(viewerUserId, parentRecordUid),
       isSelf: ownerUserId === viewerUserId,

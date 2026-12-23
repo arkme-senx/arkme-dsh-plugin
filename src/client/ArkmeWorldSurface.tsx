@@ -1242,10 +1242,11 @@ function WorldExtensionShelf({ ownerUserId, ownerName, onOpen, onOpenAll }: {
 
 
 export function WorldPublisherAttribution({ item }: { item: ArkmeWorldFeedItem }) {
-  if (!item.teamAuthor || !item.publisher?.name) return null
+  const publisherName = item.publisher?.name.trim() ?? ''
+  if (!item.teamAuthor || publisherName === '') return null
   return <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, verticalAlign: 'middle', overflowWrap: 'anywhere' }}>
-    {item.publisher.avatarRef && <span data-arkme-avatar style={{ width: 14, height: 14, flexShrink: 0, borderRadius: '50%', overflow: 'hidden' }}><WorldImage imageRef={item.publisher.avatarRef} alt={item.publisher.name} avatar /></span>}
-    {tr('{v0} 发布', { v0: item.publisher.name })}
+    {item.publisher?.avatarRef && <span data-arkme-avatar style={{ width: 14, height: 14, flexShrink: 0, borderRadius: '50%', overflow: 'hidden' }}><WorldImage imageRef={item.publisher.avatarRef} alt={publisherName} avatar /></span>}
+    {tr('{v0} 发布', { v0: publisherName })}
   </span>
 }
 
@@ -1404,7 +1405,7 @@ export function WorldCard({ item, playable, voiceprintActive, voiceprintLoading,
         </span>
         {item.teamAuthor && <span style={{ color: arkmeTheme.tertiary, fontSize: 11, lineHeight: '18px', marginTop: 4 }}>
           <time>{dateTimeLabel(item.publishedAtMillis || item.createdAtMillis)}</time>
-          {item.publisher?.name && <> · <WorldPublisherAttribution item={item} /></>}
+          {item.publisher?.name.trim() && <> · <WorldPublisherAttribution item={item} /></>}
         </span>}
       </span>
       {!item.teamAuthor && <time style={styles.time}>{dateTimeLabel(item.publishedAtMillis || item.createdAtMillis)}</time>}
