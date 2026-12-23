@@ -173,19 +173,10 @@ describe('conversation pin interaction', () => {
     expect(JSON.stringify(renderer!.toJSON())).not.toContain('同步失败')
   })
 
-  it('does not show Codex for a logged-in new user and shows it after confirmed enrollment',async()=>{
-    const fallback=mocks.callArkme.getMockImplementation()!
-    let bound=false
-    mocks.callArkme.mockImplementation(async(operation:string,...args:unknown[])=>operation==='team.codex.entry-availability'
-      ? {userId:7001,visible:bound,checked:true} : fallback(operation,...args))
-    await act(async()=>{renderer!.update(<ArkmeNavigation showHarnessEntry embeddedProductShell/>)})
-    expect(renderer!.root.findAllByProps({'data-arkme-codex-entry':true})).toHaveLength(0)
-    await act(async()=>{renderer!.update(<ArkmeNavigation active={false} showHarnessEntry embeddedProductShell/>)})
-    bound=true
-    await act(async()=>{renderer!.update(<ArkmeNavigation showHarnessEntry embeddedProductShell/>)})
-    expect(renderer!.root.findAllByProps({'data-arkme-codex-entry':true})).toHaveLength(1)
-    await act(async()=>{arkmeAuthStore.setAuth({status:'authenticated',environment:'test',userId:8002})})
-    expect(renderer!.root.findAllByProps({'data-arkme-codex-entry':true})).toHaveLength(0)
+  it('never renders the retired legacy Codex directory entry even with harness enabled', async () => {
+    await act(async () => { renderer!.update(<ArkmeNavigation showHarnessEntry embeddedProductShell />) })
+    expect(renderer!.root.findAllByProps({ 'data-arkme-codex-entry': true })).toHaveLength(0)
+    expect(mocks.callArkme.mock.calls.some(([op]) => op === 'team.codex.entry-availability')).toBe(false)
   })
   it.each([false, true])('uses a small curved top-left pin without moving content (compact=%s)', async compactDirectory => {
     await act(async () => { renderer!.update(<ArkmeNavigation compactDirectory={compactDirectory} embeddedProductShell />) })

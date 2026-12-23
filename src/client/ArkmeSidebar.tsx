@@ -2841,7 +2841,7 @@ export function ArkmeSurface({
   const [unavailableRecalls, setUnavailableRecalls] = useState<ReadonlySet<string>>(() => new Set())
   const recentRecall = useRef<{ sourceKey: string; generation: number; windowRevision: number;
     confirmedAt: number; notice: ChatRecallNotice }>()
-  const worldPublishLayer = useWorldPublishHost({ accountKey: authenticatedAccountKey, navigationKey: `${ui.mode}:${conversationKey}:${ui.selectedBot?.botRef ?? ''}:${JSON.stringify(ui.codexTarget)}`,
+  const worldPublishLayer = useWorldPublishHost({ accountKey: authenticatedAccountKey, navigationKey: `${ui.mode}:${conversationKey}:${ui.selectedBot?.botRef ?? ''}`,
     actorName: selfProfile?.displayName || selfProfile?.nickname || '我', actorAvatarRef: selfProfile?.avatarRef,
     onPublished: message => showMessageActionStatus(message) })
   useEffect(() => {

@@ -10,7 +10,6 @@ import type { ArkmeBotSummary, ArkmeSourceItem } from '../types.js'
 import { arkmeSourceIdentityKey } from './source-identity.js'
 import { arkmeContactsTab } from './redesign/contacts/contacts-tab-store.js'
 import type { ArkmeExtensionShareAction } from './extension-share-deeplink.js'
-import type { CodexConversationTarget } from './redesign/contacts/codex-conversation-target.js'
 import type { ArkmeWechatImportTarget } from './ArkmeWechatImportSurface.js'
 import type { ArkmeDingTalkArchiveTarget } from '../dingtalk-archive-contract.js'
 import { wechatImportDirectoryStore } from './wechat-import-store.js'
@@ -127,12 +126,11 @@ export interface ArkmeUiState {
   recordRevision: number
   topicDirectoryRevision: number
   mode: 'login' | 'source' | 'bot' | 'calls' | 'recordings' | 'recording-favorites' | 'arrangements' | 'recognized-speakers' | 'world' | 'search' | 'extensions' | 'notifications' | 'voiceprint' | 'contact-add' | 'arko' | 'arko-home'
-    | 'harness' | 'codex' | 'dingtalk-archive' | 'team' | 'explore' | 'statistics' | 'wechat-import'
+    | 'harness' | 'dingtalk-archive' | 'team' | 'explore' | 'statistics' | 'wechat-import'
   statisticsMonth?: string
   calendarInitialDate?: string
   exploreModule?: ExploreModule
   exploreTarget?: { revision: number; module: ExploreModule; item: ExploreItem }
-  codexTarget?: CodexConversationTarget
   productMode?: 'conversations' | 'contacts'
   selectedSource?: ArkmeSourceItem
   selectedBot?: ArkmeBotSummary
@@ -232,7 +230,6 @@ export type ArkmeWorldViewTarget = ArkmeWorldTarget | ArkmeContactWorldTarget
 type ArkmeConversationDestination =
   | { kind: 'team'; intent: TeamMessageIntent }
   | { kind: 'harness' }
-  | { kind: 'codex' }
   | { kind: 'dingtalk-archive' }
   | { kind: 'notifications' }
   | { kind: 'arko-home' }
@@ -242,11 +239,11 @@ type ArkmeConversationDestination =
   | { kind: 'bot'; bot: ArkmeBotSummary }
 
 const CONVERSATION_TAB_MODES = new Set<ArkmeUiState['mode']>([
-  'arko-home', 'arko', 'harness', 'source', 'bot', 'team', 'notifications', 'codex', 'dingtalk-archive', 'wechat-import',
+  'arko-home', 'arko', 'harness', 'source', 'bot', 'team', 'notifications', 'dingtalk-archive', 'wechat-import',
 ])
 
 const ESCAPABLE_TO_ARKO_HOME_MODES = new Set<ArkmeUiState['mode']>([
-  'source', 'bot', 'team', 'notifications', 'codex', 'dingtalk-archive', 'harness', 'arko', 'wechat-import',
+  'source', 'bot', 'team', 'notifications', 'dingtalk-archive', 'harness', 'arko', 'wechat-import',
 ])
 
 function sameWorldTarget(left: ArkmeWorldViewTarget | undefined, right: ArkmeWorldViewTarget | undefined): boolean {
@@ -372,7 +369,7 @@ export class ArkmeUiController {
         this.lastSelfSource = undefined
         this.lastTeamConversations.clear(); this.teamDirectoryScroll.clear()
       }
-      const { codexTarget: _codexTarget, selectedSource: _selectedSource, selectedBot: _selectedBot, conversationTarget: _conversationTarget, searchTarget: _searchTarget, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, webLoginDialogOpen: _dialogFromSelection, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, arkoSplitWorkroom: _arkoSplitWorkroom, arkoPrefillDraft: _arkoPrefillDraft, extensionMarketplaceIntent: _extensionMarketplaceIntent, miniAppLaunchRequest: _miniAppLaunchRequest, wechatImportDirectoryOpen: _wechatDirFromSelection, wechatImportTarget: _wechatTargetFromSelection, dingtalkArchiveDirectoryOpen: _dingtalkDirFromSelection, dingtalkArchiveTarget: _dingtalkTargetFromSelection, ...stateWithoutSelection } = this.state
+      const { selectedSource: _selectedSource, selectedBot: _selectedBot, conversationTarget: _conversationTarget, searchTarget: _searchTarget, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, webLoginDialogOpen: _dialogFromSelection, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, arkoSplitWorkroom: _arkoSplitWorkroom, arkoPrefillDraft: _arkoPrefillDraft, extensionMarketplaceIntent: _extensionMarketplaceIntent, miniAppLaunchRequest: _miniAppLaunchRequest, wechatImportDirectoryOpen: _wechatDirFromSelection, wechatImportTarget: _wechatTargetFromSelection, dingtalkArchiveDirectoryOpen: _dingtalkDirFromSelection, dingtalkArchiveTarget: _dingtalkTargetFromSelection, ...stateWithoutSelection } = this.state
       const { calendarOpen: _activeCalendar, productMode: _activeProductMode, webLoginDialogOpen: _dialogFromCalendar, ...stateWithoutCalendar } = this.state
       const state = resetSelection ? stateWithoutSelection : stateWithoutCalendar
       const startsClientConversation = state.mode === 'login'
@@ -392,7 +389,7 @@ export class ArkmeUiController {
     this.lastCloudArko = undefined
     this.lastSelfSource = undefined
     this.lastTeamConversations.clear(); this.teamDirectoryScroll.clear()
-    const { codexTarget: _codexTarget, selectedSource: _selectedSource, selectedBot: _selectedBot, conversationTarget: _conversationTarget, searchTarget: _searchTarget, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, webLoginDialogOpen: _webLoginDialogOpen, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, arkoSplitWorkroom: _arkoSplitWorkroom, arkoSwitcherPinned: _arkoSwitcherPinned, arkoPrefillDraft: _arkoPrefillDraft, extensionMarketplaceIntent: _extensionMarketplaceIntent, miniAppLaunchRequest: _miniAppLaunchRequest, wechatImportDirectoryOpen: _wechatDirLogout, wechatImportTarget: _wechatTargetLogout, dingtalkArchiveDirectoryOpen: _dingtalkDirLogout, dingtalkArchiveTarget: _dingtalkTargetLogout, ...rest } = this.state
+    const { selectedSource: _selectedSource, selectedBot: _selectedBot, conversationTarget: _conversationTarget, searchTarget: _searchTarget, recordingTarget: _recordingTarget, calendarOpen: _calendarOpen, productMode: _productMode, webLoginDialogOpen: _webLoginDialogOpen, arkoThreadSessionId: _arkoThreadSessionId, arkoThreadTitle: _arkoThreadTitle, arkoSplitWorkroom: _arkoSplitWorkroom, arkoSwitcherPinned: _arkoSwitcherPinned, arkoPrefillDraft: _arkoPrefillDraft, extensionMarketplaceIntent: _extensionMarketplaceIntent, miniAppLaunchRequest: _miniAppLaunchRequest, wechatImportDirectoryOpen: _wechatDirLogout, wechatImportTarget: _wechatTargetLogout, dingtalkArchiveDirectoryOpen: _dingtalkDirLogout, dingtalkArchiveTarget: _dingtalkTargetLogout, ...rest } = this.state
     this.publish({
       ...rest,
       mode: 'login',
@@ -776,7 +773,6 @@ export class ArkmeUiController {
       productMode: _productMode,
       conversationTarget: _conversationTarget,
       conversationUnreadSelection: _unreadSelection,
-      codexTarget: _codexTarget,
       webLoginDialogOpen: _webLoginDialogOpen,
       arkoThreadSessionId: _arkoThreadSessionId,
       arkoThreadTitle: _arkoThreadTitle,
@@ -1052,15 +1048,6 @@ export class ArkmeUiController {
     this.publish({ ...rest, mode: 'harness' })
   }
 
-  showCodex(target?: CodexConversationTarget | null): void {
-    this.leaveContacts()
-    this.lastConversationDestination = { kind: 'codex' }
-    const { selectedSource: _source, calendarOpen: _calendar, productMode: _product, ...rest } = this.state
-    const { codexTarget: previousTarget, ...withoutTarget } = rest
-    const nextTarget = target === undefined ? previousTarget : target
-    this.publish({ ...withoutTarget, mode: 'codex', ...(nextTarget ? { codexTarget: nextTarget } : {}) })
-  }
-
   showDingTalkArchive(target?: ArkmeDingTalkArchiveTarget): void {
     this.leaveContacts()
     this.lastConversationDestination = { kind: 'dingtalk-archive' }
@@ -1249,7 +1236,6 @@ export class ArkmeUiController {
       && next.statisticsMonth === this.state.statisticsMonth
       && next.calendarInitialDate === this.state.calendarInitialDate
       && next.exploreModule === this.state.exploreModule
-      && next.codexTarget === this.state.codexTarget
       && next.teamIntent === this.state.teamIntent
       && next.teamDirectory === this.state.teamDirectory
       && next.productMode === this.state.productMode

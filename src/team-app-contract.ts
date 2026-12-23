@@ -2,7 +2,6 @@ import type { ArkmeMessageQuote } from './message-quote.js'
 import type { TeamNotificationPolicy } from './team-notification-contract.js'
 import type { ArkmeTeam, ArkmeTeamMember } from './types.js'
 import type { ArkmeTeamAvatar } from './team-profile-contract.js'
-import type { TeamMemberCodexSync } from './team-member-codex-sync.js'
 
 /** Built-in App transport. SDK and Tools expose the typed TeamMessagePort. */
 export type TeamAppOperation = `team.app.${
@@ -146,7 +145,7 @@ export interface TeamMembers {
   /** Present only for an authorized Team-side conversation-scoped read. */
   visitor?: TeamIdentity
   membershipRevision: number; canAddMembers: boolean
-  team: ArkmeTeam; items: Array<ArkmeTeamMember & { key: string; canRemove: boolean; canSetRole?: boolean; codexSync?: TeamMemberCodexSync; personKey?: string; personRef?: string; isMe?: boolean }>; totalCount: number; hasMore: boolean; nextPageCursor?: string
+  team: ArkmeTeam; items: Array<ArkmeTeamMember & { key: string; canRemove: boolean; canSetRole?: boolean; personKey?: string; personRef?: string; isMe?: boolean }>; totalCount: number; hasMore: boolean; nextPageCursor?: string
   /** Optional presentation has its own lifecycle; unavailable is not an empty avatar. */
   avatarState?: 'pending' | 'ready' | 'unavailable'
 }

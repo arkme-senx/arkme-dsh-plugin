@@ -1,4 +1,4 @@
-// PARITY_SPEC: docs/feature-parity/desktop-dsh-login-path-and-miniapp-ux.md, docs/feature-parity/runtime-inplace-refresh.md, docs/feature-parity/desktop-restart-instant-restore.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+// PARITY_SPEC: docs/feature-parity/desktop-dsh-login-path-and-miniapp-ux.md, docs/feature-parity/runtime-inplace-refresh.md, docs/feature-parity/desktop-restart-instant-restore.md, docs/feature-parity/team-codex-deprecation.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { createHash, randomBytes } from 'node:crypto'
 import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
@@ -51,7 +51,7 @@ import {
 import { createScreenshotEditorRoutes } from './screenshot-editor-route.js'
 import { TeamService } from './services/team-service.js'
 import { ArkmeStateStore } from './state-store.js'
-import { TeamCodexService } from './team-codex-service.js'
+import { runLegacyTeamCodexCleanup } from './legacy-team-codex-cleanup.js'
 import { createArkmeVoiceprintEnrollmentHandler } from './voiceprint-routes.js'
 import {
   ArkmeWebCookieSessionStore,
@@ -973,26 +973,13 @@ function createArkmeCoreRuntime(params: {
     service,
     service.ownerReads,
   )
-  const teamCodex = webMode
-    ? undefined
-    : new TeamCodexService({
-      directory: join(stateDirectory, 'team-codex'),
-      currentUserId: async () => {
-        await service.accountScope.start()
-        return (await service.accountScope.scopedSession())?.userId
-      },
-      profile: () => service.cachedProfile(),
-      teams: teamService,
-      cloud: {
-        post: <T>(owner: number, path: string, body: Record<string, unknown>, signal: AbortSignal) => service.teamCodexPost<T>(owner, path, body, signal),
-        bytes: (owner, path, body, headers, signal) => service.teamCodexBytes(owner, path, body, headers, signal),
-        selectedTeam: async (teamRef: string, signal: AbortSignal) => (await teamService.listMembers(teamRef, { limit: 1, signal })).team,
-        memberAvatars: (userIds, signal) => service.publicAvatarPresentationsByUserIds(userIds, signal),
-      },
-    })
-  if (teamCodex) service.setCodexWorkRecords(teamCodex)
-  const stopTeamCodex = teamCodex ? teamCodex.start() : () => undefined
-  const stopCodexScope = teamCodex ? service.accountScope.subscribe(() => { teamCodex.fence() }) : () => undefined
+  if (!webMode && (!process.env.VITEST || process.env.CODEX_HOME)) {
+    try {
+      runLegacyTeamCodexCleanup({ stateDirectory })
+    } catch {
+      // Best-effort startup cleanup must never block desktop standalone startup.
+    }
+  }
 
   const localRecorder = webMode
     ? undefined
@@ -1365,7 +1352,6 @@ function createArkmeCoreRuntime(params: {
     accountSessions: () => cloudAccountSessions,
     remoteUnavailableReason: () => webMode ? 'Web 端仅支持连接已在线的远端电脑 DSH' : '本机 DSH 引擎尚未启动或暂不可用',
     teamService,
-    ...(teamCodex ? { teamCodex } : {}),
     ...(!webMode ? { openDocsExternalUrl: params.openExternalUrl ?? launchSystemBrowserUrl } : {}),
   })
   const richMediaOptions = {
@@ -1472,11 +1458,9 @@ function createArkmeCoreRuntime(params: {
     webSessionStore?.clearBackgroundSession()
     stopRecorderScope()
     stopBootstrapScope()
-    stopCodexScope()
     stopRemoteAccountScope()
     stopCloudRemoteDisconnect()
     resetCloudRemote()
-    stopTeamCodex()
     realtimeEvents.close()
     dictationSocket?.close()
     migrationManager.dispose()

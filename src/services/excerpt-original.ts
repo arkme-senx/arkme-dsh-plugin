@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/team-codex-deprecation.md (保留历史已保存 codex_event 摘录只读原文回跳与失效兜底)
 import {createHash} from 'node:crypto'
 import {quoteCanonicalText,quoteSourceContent,normalizeQuoteText} from '../message-quote.js'
 import type {SelectedTextNoteQuote} from '../selected-text-note.js'
