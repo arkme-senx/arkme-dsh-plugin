@@ -102,6 +102,7 @@ export interface ArkmeConversationToolPort {
       botRefs?: readonly string[]
       signal?: AbortSignal
       representation?: TeamRepresentationSelection; sendAtMillis?: number; agentAuthored?: boolean
+      textFormat?: 'plain' | 'markdown'
     },
   ): Promise<ArkmeSourceSendResult>
   extendMessageCopyLink(

@@ -1362,7 +1362,7 @@ function createArkmeCoreRuntime(params: {
     allowNonLoopback,
     ...(allowedOrigins ? { allowedOrigins } : {}),
     temporaryDirectory: join(stateDirectory, 'uploads'),
-    maxUploadBytes: 100 * 1024 * 1024,
+    maxUploadBytes: 500 * 1024 * 1024,
     requestTimeoutMs: config.requestTimeoutMs,
   }
   const realtimeEvents = new ArkmeRealtimeEvents(service, {

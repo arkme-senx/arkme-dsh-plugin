@@ -717,7 +717,7 @@ export class GroupAiPolishService {
       recordUid: string,
       relationUid: string,
       session: ArkmeSessionCredentials,
-      options: { representation?: TeamRepresentationSelection; sendAtMillis?: number; agentAuthored?: boolean; recordDurationMillis?: number; captureContext?: ArkmeRecordCaptureContext; contentPayload?: Record<string, unknown>; signal?: AbortSignal } = {},
+      options: { representation?: TeamRepresentationSelection; sendAtMillis?: number; agentAuthored?: boolean; recordDurationMillis?: number; captureContext?: ArkmeRecordCaptureContext; contentPayload?: Record<string, unknown>; textFormat?: 'plain' | 'markdown'; signal?: AbortSignal } = {},
     ): Promise<ArkmeSourceSendResult> {
       // V2 发送优先铁律：桌面端不再在发送前串行阻塞等待 AI 润色，立即发出原始消息；
       // 群聊若开启润色，由服务端发后异步润色并经 MessageReedited SSE 原地无感刷新气泡。

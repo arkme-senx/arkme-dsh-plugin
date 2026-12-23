@@ -1866,6 +1866,8 @@ recordingAnalysisV1?: true
     /** Group owners can withdraw peer messages, remove members, and manage future join restrictions. */
     groupOwnerGovernance?: true
     markdownQuickNotes?: true
+    /** Plain-text record creation and source text sends honor textFormat='markdown'. */
+    markdownTextSendV1?: true
     markdownLongArticles?: true
     richContentRead: boolean
     richContentSend: boolean

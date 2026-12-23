@@ -86,6 +86,35 @@ export interface ArkmeFileOpenResult {
   file: ArkmeLocalFile
 }
 
+export interface ArkmeToolStageSnapshotCreated {
+  snapshotId: string
+  size: number
+  sha256: string
+  head: Uint8Array
+}
+
+export interface ArkmeToolStagePreparedItem {
+  snapshotId: string
+  sourceKind: 'dsh_attachment' | 'workspace_path'
+  displayLabel: string
+  fileName: string
+  mimeType: string
+  size: number
+  sha256: string
+  messageId?: string
+  attachmentId?: string
+  workspaceRelativePath?: string
+}
+
+export interface ArkmeToolStagePreparedBatch {
+  version: 1
+  expectedUserId: number
+  batchId: string
+  expiresAtMillis: number
+  totalBytes: number
+  items: ArkmeToolStagePreparedItem[]
+}
+
 export function arkmeVisibleUploadFraction(progress: ArkmeFileProgress): number {
   if (progress.phase === 'ready') return 1
   return Math.min(.99, Math.max(0, progress.totalBytes > 0 ? progress.sentBytes / progress.totalBytes : 0))
