@@ -12403,7 +12403,7 @@ export function ArkmeSurface({
                     <ArkmeChatDingTalkHeaderEntry
                       key={`dt-bound-hdr:${conversationOverlayKey}`}
                       sourceRef={source.sourceRef}
-                      currentUserId={auth?.userId}
+                      {...(auth?.userId !== undefined ? { currentUserId: auth.userId } : {})}
                     />
                   )}
                   {isArkmeOfficialAuthor(source) && <ArkmeTopicTagBadge label={tr("官方")} />}
