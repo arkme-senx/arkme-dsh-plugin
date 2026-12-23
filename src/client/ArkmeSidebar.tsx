@@ -4014,7 +4014,7 @@ export function ArkmeSurface({
       : undefined
     const rollbackTeamGroupRead = source.kind === 'group_chat'
       ? markTeamGroupReadOptimistic(authenticatedAccountKey, canonicalKey, readSequence, {
-          latestSequence: current.latestSequence,
+          latestSequence: confirmedCurrent.latestSequence,
           scopeKey,
           partialUnreadCount,
         })

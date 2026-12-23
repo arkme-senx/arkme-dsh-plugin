@@ -221,7 +221,7 @@ export function commitTeamWorkspacePageAuthority(input: {
   if (token.reqSeq < auth.teamRevokedSeq) {
     return { accepted: false, teamRevoked: true, rows: [], page, cacheWritten: false }
   }
-  if (input.supersededByNewerInvalidation) {
+  if (input.supersededByNewerInvalidation || (source === 'prewarm' && token.startGen !== teamWorkspaceCacheGeneration(accountKey))) {
     return { accepted: false, teamRevoked: false, rows: [...(input.existingRows ?? [])], page, cacheWritten: false }
   }
   if (page.resetRequired) {
@@ -849,24 +849,24 @@ export function updateSingleTeamWorkspaceCacheGroup(
 }
 
 /**
- * Persist confirmed-only (`includeOptimistic: false`) read projection for a single canonical
- * group into existing L2 localStorage team snapshots without touching L1 rows or writing
- * any concurrent unconfirmed optimistic read from another group.
+ * Persist confirmed-only (`includeOptimistic: false`) read projections for a batch of canonical
+ * groups into existing L2 localStorage team snapshots in a single storage read/write pass.
  */
-export function syncPersistedTeamWorkspaceGroupRead(
+export function syncPersistedTeamWorkspaceGroupsRead(
   accountKey: string,
-  canonicalGroupKey: string | undefined,
+  canonicalGroupKeys: readonly string[],
   storage?: Storage,
 ): void {
-  const groupKey = canonicalGroupKey?.trim()
-  if (!accountKey || !groupKey) return
+  if (!accountKey || canonicalGroupKeys.length === 0) return
+  const keySet = new Set(canonicalGroupKeys.map(k => k.trim()).filter(Boolean))
+  if (keySet.size === 0) return
   const persisted = readPersistedAccount(accountKey, storage)
   let changed = false
   for (const [teamKey, snap] of Object.entries(persisted)) {
     const teamJotmoId = teamKey.startsWith('jotmo:') ? teamKey.slice('jotmo:'.length) : undefined
     let snapChanged = false
     const nextRows = snap.rows.map(row => {
-      if (row.kind !== 'group' || teamGroupCanonicalKey(row.source) !== groupKey) return row
+      if (row.kind !== 'group' || !keySet.has(teamGroupCanonicalKey(row.source))) return row
       const projected = projectTeamWorkspaceEntry(accountKey, row, { teamJotmoId, includeOptimistic: false })
       if (projected !== row) snapChanged = true
       return projected
@@ -881,6 +881,16 @@ export function syncPersistedTeamWorkspaceGroupRead(
     changed = true
   }
   if (changed) writePersistedAccount(accountKey, persisted, storage)
+}
+
+export function syncPersistedTeamWorkspaceGroupRead(
+  accountKey: string,
+  canonicalGroupKey: string | undefined,
+  storage?: Storage,
+): void {
+  const groupKey = canonicalGroupKey?.trim()
+  if (!accountKey || !groupKey) return
+  syncPersistedTeamWorkspaceGroupsRead(accountKey, [groupKey], storage)
 }
 
 export function markTeamWorkspaceCacheDirty(

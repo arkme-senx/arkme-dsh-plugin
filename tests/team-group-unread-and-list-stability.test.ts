@@ -1020,4 +1020,182 @@ describe('end-to-end team group read sync across folders, L1/L2 workspace cache,
     expect(rehydratedGroup?.source.unreadCount).toBe(0)
     expect(rehydratedGroup?.source.readSequence).toBe(18)
   })
+
+  it('syncs workspace L2 on authoritative partial folder refresh (R1-001), guards partial optimistic count against new arrivals (R1-002), rejects mismatched cursor/count pairing on out-of-order ACKs (R1-004), and fences stale prewarms before mutating read SSOT (R1-013)', async () => {
+    const {
+      needsTeamGroupScopeRevalidate,
+      reconcileTeamWorkspaceEntriesAuthoritative,
+      getTeamGroupReadRevision,
+    } = await import('../src/client/team-group-read-sync.js')
+    const {
+      beginTeamWorkspaceAuthorityRead,
+      commitTeamWorkspacePageAuthority,
+      markTeamWorkspaceCacheDirty,
+      readCachedTeamWorkspaceFolders,
+    } = await import('../src/client/team-workspace-cache.js')
+
+    // 1) R1-001: Cross-device partial read (seq 5 -> 8, remaining unread 2) while workspace is closed
+    // MUST sync BOTH folders L2 AND workspace L2 after authoritative folders refresh completes.
+    const account1 = 'test:r1-001-partial-l2'
+    const ch1 = teamChannel('team-p1', '部分已读持久团队')
+    let folderUnread = 5
+    let folderCalls = 0
+    const makeFolder1 = (): TeamWorkspaceFolder => ({
+      channel: ch1,
+      activityAt: 2000,
+      preview: '消息',
+      unread: folderUnread,
+      effectiveUnread: folderUnread,
+      hasMutedUnread: false,
+      groupCount: 1,
+      hasPublished: true,
+      groups: [{ sourceKey: 'arkme-chat-v1.r1-p1', unread: folderUnread, effectiveUnread: folderUnread, lastSeq: 10, hasPersonalMembership: false, isOwnerTeam: true }],
+    })
+    apiMock.mockImplementation(async (op: string) => {
+      if (op === 'team.app.workspace.request') {
+        folderCalls += 1
+        return [makeFolder1()]
+      }
+      if (op.startsWith('team.app.entries.')) return { schemaVersion: 2, items: [], hasMore: false }
+      return { items: [], hasMore: false }
+    })
+    stops.push(startTeamDirectory(account1))
+    await vi.waitFor(() => expect(folderCalls).toBeGreaterThanOrEqual(1))
+
+    const initialEntry: TeamWorkspaceEntry = {
+      kind: 'group',
+      key: 'w-r1-p1',
+      activityAt: 2000,
+      entryKey: 'ek-r1-p1',
+      entryRef: 'er-r1-p1',
+      source: delegatedGroupSource({
+        canonicalChatSourceKey: 'arkme-chat-v1.r1-p1',
+        teamWorkspace: { ref: ch1.teamRef, jotmoId: ch1.jotmoId },
+        readSequence: 5,
+        latestSequence: 10,
+        unreadCount: 5,
+      }),
+    }
+    writeTeamWorkspaceCache(account1, ch1.jotmoId, ch1.teamRef, {
+      rows: [initialEntry],
+      page: { items: [initialEntry], hasMore: false, complete: true, resetRequired: false, unavailableSources: [] },
+      source: 'foreground',
+    })
+    recordTeamGroupReadConfirmed(account1, 'arkme-chat-v1.r1-p1', {
+      readSequence: 5,
+      latestSequence: 10,
+      unreadCount: 5,
+      scopeKey: `team:${ch1.jotmoId}`,
+    })
+    // Cross-device partial read to 8 arrives; folders refresh returns authoritative remaining unread=2.
+    folderUnread = 2
+    const callsBeforeCross = folderCalls
+    recordCrossDeviceTeamGroupRead(account1, 'arkme-chat-v1.r1-p1', 8)
+    await vi.waitFor(() => expect(folderCalls).toBeGreaterThan(callsBeforeCross))
+
+    // Simulate full restart (clear memory L1 + read store) -> BOTH L2 snapshots MUST restore unread=2!
+    resetTeamWorkspaceCache({ clearPersisted: false })
+    expect(readCachedTeamWorkspaceFolders(account1)?.[0]?.unread).toBe(2)
+    const rehydratedWorkspace = readTeamWorkspaceCache(account1, ch1.jotmoId, ch1.teamRef)
+    const rehydratedRow = rehydratedWorkspace?.rows[0] as Extract<TeamWorkspaceEntry, { kind: 'group' }> | undefined
+    expect(rehydratedRow?.source.unreadCount).toBe(2)
+    expect(rehydratedRow?.source.readSequence).toBe(8)
+
+    // 2) R1-002: Partial optimistic unreadCount computed at latestSequence=10 MUST NOT mask a newly arrived seq=11 message!
+    const account2 = 'test:r1-002-opt-frontier'
+    const rollbackOpt = markTeamGroupReadOptimistic(account2, 'arkme-chat-v1.r1-opt', 6, {
+      latestSequence: 10,
+      scopeKey: 'team:team-opt',
+      partialUnreadCount: 4,
+    })
+    const sameFrontierSource = delegatedGroupSource({
+      canonicalChatSourceKey: 'arkme-chat-v1.r1-opt',
+      teamWorkspace: { ref: 'ref-opt', jotmoId: 'team-opt' },
+      readSequence: 4,
+      latestSequence: 10,
+      unreadCount: 6,
+    })
+    expect(projectDelegatedSourceRead(account2, sameFrontierSource, { includeOptimistic: true }).unreadCount).toBe(4)
+    const newerArrivalSource = { ...sameFrontierSource, latestSequence: 11, unreadCount: 7 }
+    expect(projectDelegatedSourceRead(account2, newerArrivalSource, { includeOptimistic: true }).unreadCount).toBe(7)
+    rollbackOpt()
+
+    // 3) R1-004: Out-of-order delayed ACK (readSeq=6, latestSeq=10, unread=4) AND late workspace entry (readSeq=6, latestSeq=12, unread=6)
+    // arriving AFTER shared confirmed cursor 8 MUST NOT fabricate a verified (readSeq=8, unread=4/6) pair in persistence!
+    const account4 = 'test:r1-004-ooo-ack'
+    recordTeamGroupReadConfirmed(account4, 'arkme-chat-v1.r1-ooo', { readSequence: 8 })
+    recordTeamGroupReadConfirmed(account4, 'arkme-chat-v1.r1-ooo', {
+      readSequence: 6,
+      latestSequence: 10,
+      unreadCount: 4,
+      scopeKey: 'team:team-ooo',
+    })
+    expect(needsTeamGroupScopeRevalidate(account4, 'arkme-chat-v1.r1-ooo', 'team:team-ooo')).toBe(true)
+    const persistedAfterOooAck = projectDelegatedSourceRead(account4, delegatedGroupSource({
+      canonicalChatSourceKey: 'arkme-chat-v1.r1-ooo',
+      teamWorkspace: { ref: 'ref-ooo', jotmoId: 'team-ooo' },
+      readSequence: 4,
+      latestSequence: 10,
+      unreadCount: 6,
+    }), { includeOptimistic: false })
+    expect(persistedAfterOooAck).toMatchObject({ readSequence: 6, unreadCount: 4 })
+
+    // Late workspace entry with newer frontier (12) but older cursor (6) also keeps truthful pair (6, 6) & needsRevalidate=true.
+    reconcileTeamWorkspaceEntriesAuthoritative(account4, 'team-ooo', [{
+      kind: 'group',
+      key: 'w-ooo',
+      activityAt: 3000,
+      entryKey: 'ek-ooo',
+      entryRef: 'er-ooo',
+      source: delegatedGroupSource({
+        canonicalChatSourceKey: 'arkme-chat-v1.r1-ooo',
+        teamWorkspace: { ref: 'ref-ooo', jotmoId: 'team-ooo' },
+        readSequence: 6,
+        latestSequence: 12,
+        unreadCount: 6,
+      }),
+    }], getTeamGroupReadRevision(account4))
+    expect(needsTeamGroupScopeRevalidate(account4, 'arkme-chat-v1.r1-ooo', 'team:team-ooo')).toBe(true)
+    const persistedAfterLateEntry = projectDelegatedSourceRead(account4, delegatedGroupSource({
+      canonicalChatSourceKey: 'arkme-chat-v1.r1-ooo',
+      teamWorkspace: { ref: 'ref-ooo', jotmoId: 'team-ooo' },
+      readSequence: 6,
+      latestSequence: 12,
+      unreadCount: 6,
+    }), { includeOptimistic: false })
+    expect(persistedAfterLateEntry).toMatchObject({ readSequence: 6, unreadCount: 6 })
+
+    // 4) R1-013: Stale prewarm started BEFORE structural cache invalidation MUST be rejected BEFORE mutating read SSOT!
+    const account13 = 'test:r1-013-stale-prewarm'
+    const ch13 = teamChannel('team-13', '预热围栏团队')
+    const stalePrewarmToken = beginTeamWorkspaceAuthorityRead(account13)
+    markTeamWorkspaceCacheDirty(account13) // structural invalidation bumps generation!
+    const revBefore = getTeamGroupReadRevision(account13)
+    const staleEntry: TeamWorkspaceEntry = {
+      kind: 'group',
+      key: 'w-13',
+      activityAt: 1000,
+      entryKey: 'ek-13',
+      entryRef: 'er-13',
+      source: delegatedGroupSource({
+        canonicalChatSourceKey: 'arkme-chat-v1.r1-13',
+        teamWorkspace: { ref: ch13.teamRef, jotmoId: ch13.jotmoId },
+        readSequence: 1,
+        latestSequence: 5,
+        unreadCount: 4,
+      }),
+    }
+    const staleCommit = commitTeamWorkspacePageAuthority({
+      accountKey: account13,
+      jotmoId: ch13.jotmoId,
+      teamRef: ch13.teamRef,
+      token: stalePrewarmToken,
+      page: { items: [staleEntry], hasMore: false, complete: true, resetRequired: false, unavailableSources: [] },
+      source: 'prewarm',
+    })
+    expect(staleCommit.accepted).toBe(false)
+    expect(staleCommit.cacheWritten).toBe(false)
+    expect(getTeamGroupReadRevision(account13)).toBe(revBefore)
+    expect(readTeamWorkspaceCache(account13, ch13.jotmoId, ch13.teamRef)).toBeUndefined()
+  })
 })

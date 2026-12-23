@@ -195,6 +195,8 @@ interface OptimisticGroupRead {
   readSequence: number
   scopeKey?: string | undefined
   partialUnreadCount?: number | undefined
+  /** Authoritative message frontier at the time `partialUnreadCount` was computed (guards against masking newer arrivals). */
+  baseLatestSequence?: number | undefined
 }
 
 interface AccountTeamGroupReadState {
@@ -279,6 +281,7 @@ export function recordTeamGroupReadOptimistic(
     readSequence: number
     scopeKey?: string | undefined
     partialUnreadCount?: number | undefined
+    baseLatestSequence?: number | undefined
   },
 ): () => void {
   const key = canonicalSourceKey?.trim()
@@ -287,10 +290,12 @@ export function recordTeamGroupReadOptimistic(
   const state = getOrCreateAccountReadState(accountKey)
   const existing = state.optimistic.get(key)
   const partialUnreadCount = input.partialUnreadCount !== undefined ? normalizedUnread(input.partialUnreadCount) : undefined
+  const baseLatestSequence = input.baseLatestSequence !== undefined ? normalizedSeq(input.baseLatestSequence) : undefined
   if (
     existing !== undefined
     && existing.readSequence >= readSequence
     && (existing.partialUnreadCount ?? 0) <= (partialUnreadCount ?? 0)
+    && (existing.baseLatestSequence ?? 0) >= (baseLatestSequence ?? 0)
   ) {
     return () => {}
   }
@@ -301,6 +306,7 @@ export function recordTeamGroupReadOptimistic(
     readSequence,
     ...(scopeKey ? { scopeKey } : {}),
     ...(partialUnreadCount !== undefined ? { partialUnreadCount } : {}),
+    ...(baseLatestSequence !== undefined && baseLatestSequence > 0 ? { baseLatestSequence } : {}),
   })
   notifyReadStore()
   return () => {
@@ -368,18 +374,22 @@ export function recordTeamGroupReadConfirmed(
       && readSeq < prevScope.readSequence
 
     if (!isStaleFrontier && !isStaleSameFrontierCursor) {
-      const resolvedReadSeq = Math.max(prevScope?.readSequence ?? 0, nextReadSeq)
-      const coveredAll = effectiveLatest > 0 && resolvedReadSeq >= effectiveLatest
+      const coveredAll = effectiveLatest > 0 && nextReadSeq >= effectiveLatest
+      // Never synthesize a mismatched (newer shared cursor + older ACK unreadCount) verified pair (R1-004):
+      // when this ACK's own `readSeq` trails `nextReadSeq` and does not cover the full frontier,
+      // preserve the ACK's truthful `readSeq` paired with `incomingUnread` and mark `needsRevalidate=true`.
+      const scopeReadSeq = coveredAll ? nextReadSeq : readSeq
       const resolvedUnread = coveredAll ? 0 : incomingUnread
+      const scopeNeedsRevalidate = !coveredAll && scopeReadSeq < nextReadSeq
       const resolvedMention: ArkmeSourceReadResult['mention'] | undefined = resolvedUnread <= 0
         ? { hasUnreadMention: false }
         : (input.mention !== undefined ? input.mention : prevScope?.mention)
       const scopeChanged = prevScope === undefined
-        || prevScope.readSequence !== resolvedReadSeq
+        || prevScope.readSequence !== scopeReadSeq
         || prevScope.latestSequence !== effectiveLatest
         || prevScope.unreadCount !== resolvedUnread
         || !sameMention(prevScope.mention, resolvedMention)
-        || prevScope.needsRevalidate !== false
+        || prevScope.needsRevalidate !== scopeNeedsRevalidate
       if (scopeChanged) {
         const nextEffectiveUnread = resolvedUnread <= 0
           ? 0
@@ -387,26 +397,40 @@ export function recordTeamGroupReadConfirmed(
             ? undefined
             : (prevScope?.effectiveUnread !== undefined ? Math.min(resolvedUnread, prevScope.effectiveUnread) : undefined)
         byScope.set(rawScope, {
-          readSequence: resolvedReadSeq,
+          readSequence: scopeReadSeq,
           latestSequence: effectiveLatest,
           unreadCount: resolvedUnread,
           ...(nextEffectiveUnread !== undefined ? { effectiveUnread: nextEffectiveUnread } : {}),
           ...(resolvedMention ? { mention: resolvedMention } : {}),
           updatedRevision: nextRevision,
-          needsRevalidate: false,
+          needsRevalidate: scopeNeedsRevalidate,
         })
         changed = true
-        exactScopeUpdated = true
+        exactScopeUpdated = !scopeNeedsRevalidate
+        if (scopeNeedsRevalidate) needsOtherScopeRevalidate = true
       }
     } else if (prevScope !== undefined && nextReadSeq > prevScope.readSequence) {
       const coveredAll = prevScope.latestSequence > 0 && nextReadSeq >= prevScope.latestSequence
-      byScope.set(rawScope, {
-        ...prevScope,
-        readSequence: nextReadSeq,
-        ...(coveredAll ? { unreadCount: 0, effectiveUnread: 0, mention: { hasUnreadMention: false }, needsRevalidate: false } : {}),
-        updatedRevision: nextRevision,
-      })
-      changed = true
+      if (coveredAll) {
+        byScope.set(rawScope, {
+          ...prevScope,
+          readSequence: nextReadSeq,
+          unreadCount: 0,
+          effectiveUnread: 0,
+          mention: { hasUnreadMention: false },
+          needsRevalidate: false,
+          updatedRevision: nextRevision,
+        })
+        changed = true
+      } else if (prevScope.unreadCount > 0 && !prevScope.needsRevalidate) {
+        byScope.set(rawScope, {
+          ...prevScope,
+          needsRevalidate: true,
+          updatedRevision: nextRevision,
+        })
+        changed = true
+        needsOtherScopeRevalidate = true
+      }
     }
   }
 
@@ -496,11 +520,12 @@ export function reconcileTeamGroupFoldersAuthoritative(
   accountKey: string,
   folders: readonly TeamWorkspaceFolder[],
   requestStartRevision: number,
-): void {
-  if (!accountKey || folders.length === 0) return
+): string[] {
+  if (!accountKey || folders.length === 0) return []
   const state = accountReadStates.get(accountKey)
-  if (!state && folders.every(f => f.groups.length === 0)) return
+  if (!state && folders.every(f => f.groups.length === 0)) return []
   let changed = false
+  const changedKeys = new Set<string>()
   const targetState = getOrCreateAccountReadState(accountKey)
 
   for (const folder of folders) {
@@ -526,58 +551,80 @@ export function reconcileTeamGroupFoldersAuthoritative(
         const newerFrontier = serverLastSeq > existingScope.latestSequence
         const postAckAuthoritative = requestStartRevision >= existingScope.updatedRevision
         if (!newerFrontier && !postAckAuthoritative) continue
+        const postCursorAuthoritative = requestStartRevision >= existing.cursorUpdatedRevision
+        const resolvedUnread = existing.readSequence >= serverLastSeq && serverLastSeq > 0 && !postCursorAuthoritative
+          ? 0
+          : serverUnread
+        const resolvedEffective = resolvedUnread <= 0 ? 0 : serverEffectiveUnread
+        // Only pair `existing.readSequence` when folders started AFTER that cursor committed (or when unread is 0).
+        const nextScopeReadSeq = resolvedUnread <= 0
+          ? Math.max(existingScope.readSequence, existing.readSequence, serverLastSeq)
+          : postCursorAuthoritative
+            ? Math.max(existingScope.readSequence, existing.readSequence)
+            : existingScope.readSequence
+        // Keep `needsRevalidate` true when folders predated the newer cursor or when an active mention may have been cleared.
+        const nextNeedsRevalidate = resolvedUnread > 0 && (
+          !postCursorAuthoritative
+          || (existingScope.mention?.hasUnreadMention === true && nextScopeReadSeq > existingScope.readSequence)
+        )
         if (
-          existingScope.latestSequence === serverLastSeq
-          && existingScope.unreadCount === serverUnread
-          && existingScope.effectiveUnread === serverEffectiveUnread
-          && !existingScope.needsRevalidate
+          existingScope.readSequence === nextScopeReadSeq
+          && existingScope.latestSequence === Math.max(existingScope.latestSequence, serverLastSeq)
+          && existingScope.unreadCount === resolvedUnread
+          && existingScope.effectiveUnread === resolvedEffective
+          && existingScope.needsRevalidate === nextNeedsRevalidate
         ) {
           continue
         }
         const nextRev = targetState.revision + 1
         targetState.revision = nextRev
-        const resolvedUnread = existing.readSequence >= serverLastSeq && serverLastSeq > 0 && requestStartRevision < existing.cursorUpdatedRevision
-          ? 0
-          : serverUnread
-        const resolvedEffective = resolvedUnread <= 0 ? 0 : serverEffectiveUnread
         existing.byScope.set(scopeKey, {
-          readSequence: Math.max(existingScope.readSequence, existing.readSequence),
+          readSequence: nextScopeReadSeq,
           latestSequence: Math.max(existingScope.latestSequence, serverLastSeq),
           unreadCount: resolvedUnread,
           ...(resolvedEffective !== undefined ? { effectiveUnread: resolvedEffective } : {}),
           ...(resolvedUnread <= 0 ? { mention: { hasUnreadMention: false } } : existingScope.mention ? { mention: existingScope.mention } : {}),
           updatedRevision: nextRev,
-          needsRevalidate: false,
+          needsRevalidate: nextNeedsRevalidate,
         })
         existing.latestSequence = Math.max(existing.latestSequence, serverLastSeq)
         existing.updatedRevision = nextRev
         changed = true
+        changedKeys.add(key)
       } else if (existing !== undefined) {
-        // Record authoritative baseline for tracked groups so sidebar/views see fresh cross-device updates immediately.
-        if (requestStartRevision < existing.cursorUpdatedRevision && serverLastSeq <= existing.readSequence && serverUnread > 0) {
+        const postCursorAuthoritative = requestStartRevision >= existing.cursorUpdatedRevision
+        if (!postCursorAuthoritative && serverLastSeq <= existing.readSequence && serverUnread > 0) {
           continue
         }
         const nextRev = targetState.revision + 1
         targetState.revision = nextRev
-        const resolvedUnread = serverLastSeq > 0 && existing.readSequence >= serverLastSeq && requestStartRevision < existing.cursorUpdatedRevision ? 0 : serverUnread
+        const resolvedUnread = serverLastSeq > 0 && existing.readSequence >= serverLastSeq && !postCursorAuthoritative ? 0 : serverUnread
         const resolvedEffective = resolvedUnread <= 0 ? 0 : serverEffectiveUnread
+        const nextScopeReadSeq = resolvedUnread <= 0
+          ? Math.max(existing.readSequence, serverLastSeq)
+          : postCursorAuthoritative
+            ? existing.readSequence
+            : 0
+        const nextNeedsRevalidate = resolvedUnread > 0 && !postCursorAuthoritative
         existing.byScope.set(scopeKey, {
-          readSequence: existing.readSequence,
-          latestSequence: Math.max(serverLastSeq, existing.readSequence),
+          readSequence: nextScopeReadSeq,
+          latestSequence: Math.max(serverLastSeq, nextScopeReadSeq),
           unreadCount: resolvedUnread,
           ...(resolvedEffective !== undefined ? { effectiveUnread: resolvedEffective } : {}),
           ...(resolvedUnread <= 0 ? { mention: { hasUnreadMention: false } } : {}),
           updatedRevision: nextRev,
-          needsRevalidate: false,
+          needsRevalidate: nextNeedsRevalidate,
         })
         existing.latestSequence = Math.max(existing.latestSequence, serverLastSeq)
         existing.updatedRevision = nextRev
         changed = true
+        changedKeys.add(key)
       }
     }
   }
 
   if (changed) notifyReadStore()
+  return [...changedKeys]
 }
 
 /**
@@ -621,14 +668,15 @@ export function reconcileTeamWorkspaceEntriesAuthoritative(
       continue
     }
 
-    const nextRead = Math.max(existing?.readSequence ?? 0, serverRead)
-    const nextLatest = Math.max(existing?.latestSequence ?? 0, serverLatest, nextRead)
-    const coveredByNewerLocalCursor = existing !== undefined
-      && requestStartRevision < existing.cursorUpdatedRevision
-      && serverLatest > 0
-      && nextRead >= serverLatest
-    const resolvedUnread = coveredByNewerLocalCursor ? 0 : serverUnread
+    const sharedRead = Math.max(existing?.readSequence ?? 0, serverRead)
+    const sharedLatest = Math.max(existing?.latestSequence ?? 0, serverLatest, sharedRead)
+    const coveredAll = serverLatest > 0 && sharedRead >= serverLatest
+    // Preserve truthful pairing between the server entry's own `serverRead` and `serverUnread` (R1-004):
+    // never attach a newer shared cursor onto an older partial workspace snapshot's unreadCount.
+    const scopeReadSeq = coveredAll ? sharedRead : serverRead
+    const resolvedUnread = coveredAll ? 0 : serverUnread
     const resolvedMention = resolvedUnread <= 0 ? { hasUnreadMention: false } : serverMention
+    const scopeNeedsRevalidate = !coveredAll && scopeReadSeq < sharedRead
 
     // Drop satisfied optimistic token when server confirms it.
     const opt = state.optimistic.get(key)
@@ -638,28 +686,28 @@ export function reconcileTeamWorkspaceEntriesAuthoritative(
     }
 
     const scopeChanged = existingScope === undefined
-      || existingScope.readSequence !== nextRead
-      || existingScope.latestSequence !== Math.max(serverLatest, nextRead)
+      || existingScope.readSequence !== scopeReadSeq
+      || existingScope.latestSequence !== Math.max(serverLatest, scopeReadSeq)
       || existingScope.unreadCount !== resolvedUnread
       || !sameMention(existingScope.mention, resolvedMention)
-      || existingScope.needsRevalidate !== false
+      || existingScope.needsRevalidate !== scopeNeedsRevalidate
 
-    if (scopeChanged || nextRead > (existing?.readSequence ?? 0) || nextLatest > (existing?.latestSequence ?? 0)) {
+    if (scopeChanged || sharedRead > (existing?.readSequence ?? 0) || sharedLatest > (existing?.latestSequence ?? 0)) {
       const nextRev = state.revision + 1
       state.revision = nextRev
       const byScope = existing ? existing.byScope : new Map<string, ScopeConfirmedRead>()
       byScope.set(scopeKey, {
-        readSequence: nextRead,
-        latestSequence: Math.max(serverLatest, nextRead),
+        readSequence: scopeReadSeq,
+        latestSequence: Math.max(serverLatest, scopeReadSeq),
         unreadCount: resolvedUnread,
         ...(resolvedMention ? { mention: resolvedMention } : {}),
         updatedRevision: nextRev,
-        needsRevalidate: false,
+        needsRevalidate: scopeNeedsRevalidate,
       })
       touchGroupMap(state.confirmed, key, {
-        readSequence: nextRead,
-        latestSequence: nextLatest,
-        cursorUpdatedRevision: nextRead > (existing?.readSequence ?? 0) ? nextRev : (existing?.cursorUpdatedRevision ?? nextRev),
+        readSequence: sharedRead,
+        latestSequence: sharedLatest,
+        cursorUpdatedRevision: sharedRead > (existing?.readSequence ?? 0) ? nextRev : (existing?.cursorUpdatedRevision ?? nextRev),
         updatedRevision: nextRev,
         byScope,
       })
@@ -730,6 +778,7 @@ function projectGroupUnreadForScope(input: {
       scopeKey !== undefined
       && optimistic.scopeKey === scopeKey
       && optimistic.partialUnreadCount !== undefined
+      && (optimistic.baseLatestSequence === undefined || latestSequence <= optimistic.baseLatestSequence)
       && optimistic.partialUnreadCount < unreadCount
     ) {
       unreadCount = optimistic.partialUnreadCount

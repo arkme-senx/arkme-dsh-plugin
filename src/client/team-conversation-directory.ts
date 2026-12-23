@@ -8,7 +8,7 @@ import { hasTeamDirectEntry, type TeamChannel, type TeamConversation, type TeamP
 import { teamDirectoryPreferences, teamEntryHidden, teamEntryPinned, type TeamDirectoryPreferences } from './team-directory-preferences.js'
 import { openedTeamConversations, mergeOpenedTeamConversation } from './team-opened-conversations.js'
 import { TeamPreviewRetryScheduler } from './team-preview-retry.js'
-import { clearTeamWorkspaceCache, hasCachedTeamWorkspaceGroup, markTeamWorkspaceCacheDirty, prewarmTeamWorkspacePages, readCachedTeamWorkspaceFolders, syncPersistedTeamWorkspaceGroupRead, writeCachedTeamWorkspaceFolders } from './team-workspace-cache.js'
+import { clearTeamWorkspaceCache, hasCachedTeamWorkspaceGroup, markTeamWorkspaceCacheDirty, prewarmTeamWorkspacePages, readCachedTeamWorkspaceFolders, syncPersistedTeamWorkspaceGroupRead, syncPersistedTeamWorkspaceGroupsRead, writeCachedTeamWorkspaceFolders } from './team-workspace-cache.js'
 import {
   clearTeamGroupReadState,
   getTeamGroupReadRevision,
@@ -72,6 +72,7 @@ export function markTeamGroupReadOptimistic(
     readSequence,
     scopeKey: opts.scopeKey,
     partialUnreadCount: opts.partialUnreadCount,
+    baseLatestSequence: opts.latestSequence,
   })
 }
 
@@ -276,11 +277,14 @@ export function startTeamDirectory(key: string): () => void {
         if (!Array.isArray(value)) throw new Error('团队群文件夹暂时无法刷新')
         if (!folders.signal.aborted && account === key && token === revision) {
           foldersAuthoritativeLoaded = true
-          reconcileTeamGroupFoldersAuthoritative(key, value, startReadRevision)
+          const reconciledKeys = reconcileTeamGroupFoldersAuthoritative(key, value, startReadRevision)
           const { foldersError: _, ...current } = snapshot
           snapshot = { ...current, workspaceSupported: true, workspaceFolders: value }
           // Persist ONLY confirmed state (`includeOptimistic: false`), never unconfirmed optimistic zeroes.
           writeCachedTeamWorkspaceFolders(key, projectTeamWorkspaceFolders(key, value, { includeOptimistic: false }))
+          if (reconciledKeys.length > 0) {
+            syncPersistedTeamWorkspaceGroupsRead(key, reconciledKeys)
+          }
           teamDirectoryPreferences.setWorkspaceAvailable(key, true)
           if (allowPrewarm) scheduleWorkspacePrewarm(value)
           // Cold-start fence: if a cross-device read arrived while initial folders were in flight

@@ -439,10 +439,27 @@ export function mergeDirectorySource(previous: ArkmeSourceItem | undefined, inco
   return retainNewerArkmeChatActivity(previous, policyProjected)
 }
 
-function projectReadAck(source: ArkmeSourceItem, ack: Omit<ArkmeSourceReadResult, 'sourceRef'>): ArkmeSourceItem {
+type PendingReadAck = Omit<ArkmeSourceReadResult, 'sourceRef'> & { delegated?: boolean | undefined }
+
+function projectReadAck(source: ArkmeSourceItem, ack: PendingReadAck): ArkmeSourceItem {
   if ((source.readSequence ?? 0) > ack.effectiveReadSequence) return source
-  const latestSequence = Math.max(ack.effectiveReadSequence, ack.latestSequence ?? 0)
-  return { ...source, readSequence: Math.max(source.readSequence ?? 0, ack.effectiveReadSequence),
+  const nextReadSequence = Math.max(source.readSequence ?? 0, ack.effectiveReadSequence)
+  const latestSequence = Math.max(nextReadSequence, ack.latestSequence ?? 0)
+  if (ack.delegated === true) {
+    // Team-delegated unread/mention counts belong to the team scope's history window, never personal scope.
+    // Only zero the personal row when the shared read cursor mathematically covers the entire personal frontier.
+    const mergedLatest = Math.max(source.latestSequence ?? 0, ack.latestSequence ?? 0, nextReadSequence)
+    const coversFullPersonalFrontier = mergedLatest > 0 && nextReadSequence >= mergedLatest
+    return {
+      ...source,
+      readSequence: nextReadSequence,
+      ...(mergedLatest > 0 ? { latestSequence: mergedLatest } : {}),
+      ...(coversFullPersonalFrontier
+        ? { unreadCount: 0, badgeUnreadCount: 0, hasUnreadMention: false, unreadMentionKind: undefined }
+        : {}),
+    }
+  }
+  return { ...source, readSequence: nextReadSequence,
     ...((source.latestSequence ?? 0) <= latestSequence ? {
       ...(ack.latestSequence === undefined ? {} : { latestSequence }), unreadCount: ack.unreadCount,
       badgeUnreadCount: source.isMuted ? 0 : ack.unreadCount, ...(ack.unreadCount === 0 ? { hasUnreadMention: false, unreadMentionKind: undefined } : ack.mention),
@@ -463,7 +480,7 @@ export class ConversationDirectoryService {
   private pendingRecheckSources = new Set<string>()
   private readonly pendingAccessVersions = new Map<string, number>()
   private cachedDirectoryRestored = false
-  private pendingReadAcks = new Map<string, Omit<ArkmeSourceReadResult, 'sourceRef'>>()
+  private pendingReadAcks = new Map<string, PendingReadAck>()
   private visibilityMutations = new Map<string, number>()
   private sources = new Map<string, ArkmeSourceItem>()
   private mutations = new Map<string, number>()
@@ -2290,13 +2307,18 @@ export class ConversationDirectoryService {
         if (this.scan === undefined && this.changeWork === undefined) this.scheduleChanges(1_000)
       }
     } else if (event.type === 'read-ack') {
-      const source = [...this.sources.values()].find(item => item.sourceKey === event.sourceKey || item.sourceRef === event.sourceRef)
+      const source = [...this.sources.values()].find(item => item.sourceKey === event.sourceKey || (event.delegated !== true && item.sourceRef === event.sourceRef))
       if (source !== undefined) this.apply([projectReadAck(source, event)])
       else {
-        const key = event.sourceKey ?? event.sourceRef
-        const previous = this.pendingReadAcks.get(key)
-        if (previous === undefined || previous.effectiveReadSequence < event.effectiveReadSequence) this.pendingReadAcks.set(key, event)
-        if (this.pendingReadAcks.size > MAX_ROWS) this.pendingReadAcks.delete(this.pendingReadAcks.keys().next().value!)
+        const key = event.delegated === true ? event.sourceKey : (event.sourceKey ?? event.sourceRef)
+        if (key) {
+          const previous = this.pendingReadAcks.get(key)
+          const shouldReplace = previous === undefined
+            || previous.effectiveReadSequence < event.effectiveReadSequence
+            || (previous.effectiveReadSequence === event.effectiveReadSequence && previous.delegated === true && event.delegated !== true)
+          if (shouldReplace) this.pendingReadAcks.set(key, event)
+          if (this.pendingReadAcks.size > MAX_ROWS) this.pendingReadAcks.delete(this.pendingReadAcks.keys().next().value!)
+        }
       }
     } else if (event.type === 'chat-pins-reconciled') {
       let privacyChanged = false
