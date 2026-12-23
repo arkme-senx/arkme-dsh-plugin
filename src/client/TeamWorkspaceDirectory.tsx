@@ -1,4 +1,5 @@
 // PARITY_SPEC: docs/feature-parity/team-group-owner.md (跨端对齐必读：团队工作区群聊首屏置顶状态提示与群主标签)
+// PARITY_SPEC: docs/feature-parity/desktop-chat-instant-cache-open.md (跨端对齐必读：桌面端团队通道 Top-6 受控空闲预热契约)
 import {useCallback,useEffect,useLayoutEffect,useRef,useState,useSyncExternalStore} from 'react'
 import {ArrowLeft} from '@phosphor-icons/react/dist/icons/ArrowLeft'
 import {GlobeHemisphereEast} from '@phosphor-icons/react/dist/icons/GlobeHemisphereEast'
@@ -28,6 +29,7 @@ import {openedTeamConversations} from './team-opened-conversations.js'
 import {mergeTeamWorkspaceRows,teamWorkspaceTarget} from './team-workspace-rows.js'
 import {TeamPreviewRetryScheduler} from './team-preview-retry.js'
 import {evictTeamWorkspaceCacheEntry,isTeamWorkspaceCacheFresh,isValidTeamWorkspacePage,markTeamWorkspaceCacheDirty,readTeamWorkspaceCache,subscribeTeamWorkspaceCache,teamWorkspaceCacheGeneration,updateTeamWorkspaceCacheInvites,updateTeamWorkspaceCachePins,writeTeamWorkspaceCache,type TeamWorkspaceCacheEntry} from './team-workspace-cache.js'
+import {TeamChannelPrewarmer} from './team-channel-prewarm.js'
 
 /** One server cursor owns the mixed stream. Client rows are presentation only. */
 export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChannel,selectedKey,onBack}:{accountKey:string;teamRef:string;channel?:TeamChannel|undefined;selectedKey?:string|undefined;onBack():void}) {
@@ -40,6 +42,22 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
   channelRef.current=channel
   const previewRetry=useRef<TeamPreviewRetryScheduler>()
   if(!previewRetry.current)previewRetry.current=new TeamPreviewRetryScheduler()
+  const prewarmerRef=useRef<TeamChannelPrewarmer>()
+  useEffect(()=>{
+    const prewarmer=new TeamChannelPrewarmer()
+    prewarmerRef.current=prewarmer
+    const onEnvChange=()=>{prewarmer.noteEnvironmentChange()}
+    window.addEventListener('online',onEnvChange)
+    window.addEventListener('offline',onEnvChange)
+    document.addEventListener('visibilitychange',onEnvChange)
+    return()=>{
+      window.removeEventListener('online',onEnvChange)
+      window.removeEventListener('offline',onEnvChange)
+      document.removeEventListener('visibilitychange',onEnvChange)
+      prewarmer.dispose()
+      if(prewarmerRef.current===prewarmer)prewarmerRef.current=undefined
+    }
+  },[])
   const scope=JSON.stringify([accountKey,channel?.jotmoId??teamRef])
   const preferences=useTeamDirectoryPreferences(accountKey)
   const privateDirectory=useSyncExternalStore(subscribeTeamDirectory,()=>readTeamDirectory(accountKey),()=>readTeamDirectory(accountKey))
@@ -207,6 +225,15 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
     else if(row.bottom>container.bottom)scroll.current.scrollTop+=row.bottom-container.bottom
   },[scope,selectedKey,page,JSON.stringify(visibleRows.map(row=>row.kind==='customer'?row.conversation.key:row.source.sourceKey))])
   useEffect(()=>{
+    prewarmerRef.current?.setScope(accountKey,channel?.jotmoId??teamRef)
+  },[accountKey,channel?.jotmoId,teamRef])
+  useEffect(()=>{
+    prewarmerRef.current?.noteForegroundActivity(selectedKey ?? '')
+  },[selectedKey])
+  useEffect(()=>{
+    prewarmerRef.current?.setRows(visibleRows)
+  },[visibleRows])
+  useEffect(()=>{
     if(!page?.hasMore||!page.complete||loading||error||!sentinel.current||!scroll.current||typeof IntersectionObserver==='undefined')return
     const observer=new IntersectionObserver(entries=>{if(entries.some(entry=>entry.isIntersecting))void load(true)},{root:scroll.current,rootMargin:'160px'})
     observer.observe(sentinel.current);return()=>observer.disconnect()
@@ -233,8 +260,8 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
       </div>}
       <div role="tree" aria-label={channel?.name??tr('团队对话')}><TeamEntryRemovalList accountKey={accountKey} targets={allRows.map(targetFor)} visible={visibleRows.map(targetFor)}>
         {targets=>targets.map(target=>target.kind==='conversation'
-          ?<TeamConversationRow key={teamEntryKey(target)} accountKey={accountKey} conversation={target.conversation} showTeamName={false} selected={selectedKey===target.conversation.key} role="treeitem" onClick={()=>openTeamMessages({kind:'conversation',conversation:target.conversation})}/>
-          :target.kind==='group'?<TeamWorkspaceGroupRow key={target.entryKey} accountKey={accountKey} target={target} selected={selectedKey===target.source.sourceKey}/>:null)}
+          ?<TeamConversationRow key={teamEntryKey(target)} accountKey={accountKey} conversation={target.conversation} showTeamName={false} selected={selectedKey===target.conversation.key} role="treeitem" onClick={()=>{prewarmerRef.current?.noteForegroundActivity(target.conversation.key);openTeamMessages({kind:'conversation',conversation:target.conversation})}}/>
+          :target.kind==='group'?<TeamWorkspaceGroupRow key={target.entryKey} accountKey={accountKey} target={target} selected={selectedKey===target.source.sourceKey} onSelectStart={()=>prewarmerRef.current?.noteForegroundActivity(target.source.sourceKey ?? target.source.sourceRef)}/>:null)}
       </TeamEntryRemovalList></div>
       {!!removed.length&&<div><button type="button" style={{border:0,padding:'8px 12px',background:'transparent',color:arkmeTheme.secondary,fontSize:12,cursor:'pointer'}} onClick={()=>setShowRemoved(v=>!v)}>{tr(showRemoved?'收起已移除对话':`查看已移除对话 (${removed.length})`)}</button>
         {showRemoved&&removed.map(row=>row.kind==='customer'?<TeamConversationRow key={row.key} accountKey={accountKey} conversation={row.conversation} showTeamName={false} onClick={()=>openTeamMessages({kind:'conversation',conversation:row.conversation})}/>:<TeamWorkspaceGroupRow key={row.key} accountKey={accountKey} target={targetFor(row) as Extract<TeamEntryTarget,{kind:'group'}>} selected={false}/>)}</div>}
@@ -246,12 +273,12 @@ export function TeamWorkspaceDirectory({accountKey,teamRef,channel:initialChanne
   </section>
 }
 
-function TeamWorkspaceGroupRow({accountKey,target,selected}:{accountKey:string;target:Extract<TeamEntryTarget,{kind:'group'}>;selected:boolean}) {
+function TeamWorkspaceGroupRow({accountKey,target,selected,onSelectStart}:{accountKey:string;target:Extract<TeamEntryTarget,{kind:'group'}>;selected:boolean;onSelectStart?:()=>void}) {
   const actions=useTeamConversationEntryActions(accountKey,target),source=target.source
   const visiblePreview = source.privacyLocked === true ? '' : (source.latestPreview ?? '')
   const preview = visiblePreview || tr('代表团队参与群聊')
   const muted = !visiblePreview || isArkmeMutedPreviewText(visiblePreview)
-  return <><button type="button" role="treeitem" aria-selected={selected} data-team-group-source-key={source.sourceKey} data-arkme-feedback="neutral" onContextMenu={actions.onContextMenu} style={{...styles.chatRow,...(selected?{background:arkmeTheme.active}:{}),...actions.rowStyle}} onClick={()=>{void actions.open(()=>arkmeUi.selectSource(source))}}>
+  return <><button type="button" role="treeitem" aria-selected={selected} data-team-group-source-key={source.sourceKey} data-arkme-feedback="neutral" onContextMenu={actions.onContextMenu} style={{...styles.chatRow,...(selected?{background:arkmeTheme.active}:{}),...actions.rowStyle}} onClick={()=>{onSelectStart?.();void actions.open(()=>arkmeUi.selectSource(source))}}>
     <span style={styles.sourceAvatarWrap}><ArkmeSourceAvatar kind="group" groupAvatar={source.groupAvatar} avatarRefs={source.avatarRefs} size={38}/>{source.unreadCount>0&&<span style={styles.mentionUnread}>{source.unreadCount>99?'99+':source.unreadCount}</span>}</span>
     <span data-arkme-conversation-content style={styles.chatContent}><span style={styles.chatTop}><span style={styles.entryName}>{source.displayName}</span><ArkmeTopicTagBadge label={tr(target.isOwner?'群主':'群聊')} truncate/><span style={{...styles.chatTime,marginLeft:'auto'}}>{conversationTimeLabel(source.activeAtMillis)}</span></span><span style={styles.chatBottom}><span style={styles.preview} data-arkme-preview-muted={muted ? 'true' : undefined}><ArkmeRichText text={preview} presentation="preview" emojiSize={20} /></span></span></span>
     {actions.pinned&&<ArkmePinnedCorner/>}{actions.feedback}

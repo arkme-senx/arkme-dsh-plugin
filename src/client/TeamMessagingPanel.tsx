@@ -1,4 +1,5 @@
 // PARITY_SPEC: docs/feature-parity/chat-world-update-card.md
+// PARITY_SPEC: docs/feature-parity/desktop-chat-instant-cache-open.md (跨端对齐必读：桌面端团队通道私聊双层秒开、防闪骨架屏与撤权失效契约)
 import { GlobeHemisphereEast } from '@phosphor-icons/react/dist/icons/GlobeHemisphereEast'
 import { ArkmeTimelinePublicNote } from './ArkmeTimelinePublicNote.js'
 import { ArkmeRecallDetail, ArkmeRecallPolicyPanel } from './ArkmeConversationRecall.js'
@@ -99,6 +100,8 @@ import { teamAvatarImages } from './team-avatar-image-runtime.js'
 import { ArkmeTeamChannelAvatar } from './ArkmeTeamAvatar.js'
 import { arkmeConversationAnchorOffset, arkmeConversationViewport } from './conversation-viewport.js'
 import { arkmeConversationRestoredScrollTop, type ArkmeConversationViewportSnapshot } from './conversation-memory-cache.js'
+import { raceInitialConversationCache, type InitialCacheRaceHandle } from './conversation-timeline-refresh.js'
+import { evictTeamTimelineCacheEntry, readTeamTimelineCache, saveTeamTimelineViewport, teamTimelineCacheGeneration, writeTeamTimelineCache, type TeamTimelineCacheEntry } from './team-timeline-cache.js'
 import { ArkmeComposerTargetPreview } from './ArkmeComposerTargetPreview.js'
 import { Toast, IconCheckOutlineMedium, IconWarningOutlineMedium } from '@deepseek-ai/dsh-client-ui-primitives'
 import { Copy } from '@phosphor-icons/react/dist/icons/Copy'
@@ -114,7 +117,7 @@ import { showBrowserNotification } from './browser-notification.js'
 import { teamText as tr } from './team-messaging-i18n.js'
 import { useArkmeLocale } from './locale.js'
 import { useCallback, useMemo, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
-import { callArkme } from './api.js'
+import { ArkmeClientError, callArkme } from './api.js'
 import { createArkmeSdk } from '../sdk/index.js'
 import type { ArkmeContentBlock, ArkmeUploadedAsset } from '../types.js'
 import type { ArkmeLocalFile } from '../file-transfer-contract.js'
@@ -318,6 +321,20 @@ export function teamDraftContent(draft: Pick<Draft, 'text' | 'assets' | 'mention
     ...(draft.assets.length ? { content_payload: { payload_kind: 2, schema_version: 1, text_state: draft.text.trim() ? 1 : 3,
       media_refs: draft.assets.map((f, index) => ({ file_asset_uid: f.fileAssetUid, render_role: 1, sort_order: index, file_name: f.fileName })) } } : {}) }
 }
+function withFreshConversationState(cached: TeamTimeline, current: TeamConversation): TeamTimeline {
+  const { sourceOnly: _cachedSourceOnly, ...rest } = cached.conversation
+  return {
+    ...cached,
+    conversation: {
+      ...rest,
+      ref: current.ref,
+      blocked: current.blocked,
+      ...(current.sourceOnly === undefined ? {} : { sourceOnly: current.sourceOnly }),
+      channel: current.channel,
+    },
+  }
+}
+
 export function TeamConversationPane({ conversation, accountKey, onReadChanged, onAccessLost }: { conversation: TeamConversation; accountKey: string; onReadChanged?(): void; onAccessLost?(): void }) {
   const workspace = useSyncExternalStore(subscribeTeamDirectory, () => readTeamDirectory(accountKey), () => readTeamDirectory(accountKey))
   useArkmeLocale()
@@ -362,7 +379,14 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
   const sendReadFence = useMemo(() => new TeamSendReadFence(conversation.key), [accountKey, conversation.key])
   const storageKey = `arkme.team.draft:${accountKey}:${conversation.key}`
   const [contentPicker, setContentPicker] = useState<'document' | 'file' | 'gallery'>()
-  const [draft, setDraft] = useState<Draft>(() => loadTeamDraft(localStorage, storageKey)), [timeline, setTimeline] = useState<TeamTimeline>()
+  const initialCachedTimeline = useRef<TeamTimelineCacheEntry | null | undefined>(undefined)
+  if (initialCachedTimeline.current === undefined) {
+    initialCachedTimeline.current = conversation.sourceOnly === true
+      ? null
+      : (readTeamTimelineCache(accountKey, conversation.key, conversation.side) ?? null)
+  }
+  const [draft, setDraft] = useState<Draft>(() => loadTeamDraft(localStorage, storageKey)), [timeline, setTimeline] = useState<TeamTimeline | undefined>(() => initialCachedTimeline.current?.timeline ? withFreshConversationState(initialCachedTimeline.current.timeline, conversation) : undefined)
+  const [showSkeleton, setShowSkeleton] = useState(false)
   const privateOpenRequest=useRef('')
   const sourceOnly=(timeline?.conversation??conversation).sourceOnly===true
   const [error, setError] = useState(''), [loadError, setLoadError] = useState(''), [busy, setBusy] = useState(false)
@@ -462,7 +486,7 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
     if (draftPreview && !draft.localFiles?.some(file => file.fileRef === draftPreview.localFileRef)) setDraftPreview(undefined)
   }, [draft.localFiles, draftPreview])
   const confirmedRead = useRef(conversation.myReadSeq)
-  const viewport = useRef<ArkmeConversationViewportSnapshot>()
+  const viewport = useRef<ArkmeConversationViewportSnapshot | undefined>(initialCachedTimeline.current?.viewport)
   const viewportRestoreIntent = useRef<boolean>()
   const attachmentQueue = useRef<AttachmentPreparationQueue>()
   const sendBusy = useRef(false)
@@ -471,15 +495,24 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
   const resumeSend = useRef<() => Promise<void>>(async () => {})
   const recovering = useRef(false), recoverAgain = useRef(false), recoveryStarted = useRef(false)
   const accessLost = useRef(onAccessLost); accessLost.current = onAccessLost
+  useEffect(() => {
+    if (timeline !== undefined || loadError || sourceOnly) {
+      setShowSkeleton(false)
+      return
+    }
+    const timer = window.setTimeout(() => setShowSkeleton(true), 120)
+    return () => window.clearTimeout(timer)
+  }, [timeline, loadError, sourceOnly])
   useEffect(() => { try { persistTeamDraft(localStorage, storageKey, draft) } catch { setError(tr("草稿未能保存到本机，请勿关闭窗口")) } }, [storageKey, draft])
-  useEffect(() => () => { activeSnapshotSessionRef.current = 0; ctrl.current.abort(); attachmentQueue.current?.dispose(); for (const item of draftRef.current.attachments ?? []) releaseArkmeComposerAttachment(item) }, [])
+  useEffect(() => () => { saveTeamTimelineViewport(accountKey, conversation.key, viewport.current, conversation.side); activeSnapshotSessionRef.current = 0; ctrl.current.abort(); attachmentQueue.current?.dispose(); for (const item of draftRef.current.attachments ?? []) releaseArkmeComposerAttachment(item) }, [accountKey, conversation.key, conversation.side])
   const revokeAccess = useCallback(() => {
     generation.current++
+    evictTeamTimelineCacheEntry(accountKey, conversation.key)
     recordCapture.sync({draftKey:recordDraftKey,isActive:false,hasUserContent:false})
     accessLost.current?.(); confirmed.current.clear(); setOutgoing(undefined);
     latest.current = undefined; setTimeline(undefined); receiptRef.current = undefined;
     setReceiptMessage(undefined); setEditing(undefined); setRecallDetail(undefined); setRecallPolicyOpen(false);
-  }, [recordCapture,recordDraftKey])
+  }, [accountKey, conversation.key, recordCapture, recordDraftKey])
   useEffect(() => receiptStore.subscribeReadState(state => {
     const old = latest.current
     // A receipt read started before a new message cannot clear its unread count.
@@ -499,15 +532,89 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
     }
     const token = ++generation.current
     const windowBefore = historyWindow.current
+    const cacheGen = teamTimelineCacheGeneration(accountKey, conversation.key)
+    const isColdInitialHead = !beforeSeq && !windowBefore && !replace && !latest.current
     try {
-      let data = await callArkme<TeamTimeline>('team.app.timeline', { conversationRef: conversation.ref, expectedAccountKey: accountKey, beforeSeq: beforeSeq || windowBefore }, ctrl.current.signal)
+      let data: TeamTimeline | undefined
+      if (isColdInitialHead) {
+        const offline = typeof navigator !== 'undefined' && navigator.onLine === false
+        let networkSettled = false
+        let localRace: InitialCacheRaceHandle<TeamTimeline> | undefined
+        const applyLocal = (localPage: TeamTimeline) => {
+          if (networkSettled || ctrl.current.signal.aborted || token !== generation.current || latest.current) return
+          if (cacheGen !== teamTimelineCacheGeneration(accountKey, conversation.key)) return
+          const hydratedLocal = withFreshConversationState(localPage, conversation)
+          latest.current = hydratedLocal
+          setTimeline(hydratedLocal)
+          setLoadError('')
+          writeTeamTimelineCache(accountKey, conversation.key, hydratedLocal, {
+            fromLocalCache: true,
+            viewport: viewport.current,
+            expectedGeneration: cacheGen,
+          })
+        }
+        try {
+          localRace = raceInitialConversationCache(
+            signal => callArkme<TeamTimeline>('team.app.timeline', {
+              conversationRef: conversation.ref,
+              expectedAccountKey: accountKey,
+              beforeSeq: 0,
+              cacheOnly: true,
+            }, signal),
+            ctrl.current.signal,
+            offline,
+            120,
+          )
+          const fast = await localRace.fastResult
+          if (ctrl.current.signal.aborted || token !== generation.current) {
+            localRace.cancel()
+            return
+          }
+          if (fast) {
+            if (fast.cache?.origin === 'local') {
+              applyLocal(fast)
+              if (offline) return fast
+            } else {
+              data = fast
+              networkSettled = true
+            }
+          } else if (!offline) {
+            void localRace.lateResult.then(late => {
+              if (late && late.cache?.origin === 'local') applyLocal(late)
+            })
+          }
+        } catch (caught) {
+          localRace?.cancel()
+          if (ctrl.current.signal.aborted || token !== generation.current) return
+          if (isTeamAccessDenied(caught)) throw caught
+          if (offline) {
+            if (caught instanceof ArkmeClientError && caught.body.code === 'team-timeline-cache-miss') {
+              throw new Error(tr('本机没有已保存的聊天记录，联网后重试'))
+            }
+            throw caught
+          }
+        }
+        if (!data) {
+          try {
+            data = await callArkme<TeamTimeline>('team.app.timeline', { conversationRef: conversation.ref, expectedAccountKey: accountKey, beforeSeq: 0 }, ctrl.current.signal)
+            networkSettled = true
+            localRace?.cancel()
+          } catch (caught) {
+            networkSettled = true
+            localRace?.cancel()
+            throw caught
+          }
+        }
+      } else {
+        data = await callArkme<TeamTimeline>('team.app.timeline', { conversationRef: conversation.ref, expectedAccountKey: accountKey, beforeSeq: beforeSeq || windowBefore }, ctrl.current.signal)
+      }
       if (beforeSeq && data.hasMore && (!data.beforeSeq || data.beforeSeq >= beforeSeq)) throw new Error(tr('消息分页异常，请重试'))
       const head = data.conversation, old = replace ? undefined : latest.current, oldest = old?.messages[0]?.seq ?? 0
       const messages = new Map((beforeSeq && old ? [...old.messages, ...data.messages] : data.messages).map(m => [m.key, m]))
       let mergedWorldPosts = beforeSeq ? mergeTeamWorldPosts(old?.worldPosts, data.worldPosts) : mergeTeamWorldPosts(undefined, data.worldPosts)
       const headReadOnly = data.readOnly
       while (!beforeSeq && oldest > 0 && data.hasMore && data.beforeSeq > oldest) {
-        const before = data.beforeSeq
+        const before: number = data.beforeSeq
         if (ctrl.current.signal.aborted || token !== generation.current) return
         data = await callArkme<TeamTimeline>('team.app.timeline', { conversationRef: conversation.ref, expectedAccountKey: accountKey, beforeSeq: before }, ctrl.current.signal)
         if (data.hasMore && (!data.beforeSeq || data.beforeSeq >= before)) throw new Error(tr("消息分页异常，请重试"))
@@ -534,6 +641,13 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
       latest.current = data
       setTimeline(data)
       setLoadError('')
+      if (!beforeSeq && !windowBefore) {
+        writeTeamTimelineCache(accountKey, conversation.key, data, {
+          fromLocalCache: false,
+          viewport: viewport.current,
+          expectedGeneration: cacheGen,
+        })
+      }
       const openedReceipt = receiptRef.current && data.messages.find(m => m.key === receiptRef.current?.key)
       if (openedReceipt && (openedReceipt.state !== 'published' || openedReceipt.contentStatus !== 'available')) {
         receiptRef.current = undefined; setReceiptMessage(undefined)
@@ -1522,7 +1636,7 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
         onLocate={locateVisitorRecord}/>
 
     </header>
-    {conversation.side==='team'&&(workspace.workspaceSupported===true||conversation.sourceOnly||conversation.hasGroupSources)&&<TeamGroupSourceCards key={`group-sources:${accountKey}:${conversation.key}`} accountKey={accountKey} conversation={conversation}/>}
+    {conversation.side==='team'&&(workspace.workspaceSupported===true||conversation.sourceOnly||conversation.hasGroupSources)&&<TeamGroupSourceCards key={`group-sources:${accountKey}:${conversation.key}`} accountKey={accountKey} conversation={conversation} defer={!timeline && !sourceOnly}/>}
     {Boolean(quoteNavigation.notice || replyBack.current) && <div role="status">{quoteNavigation.notice}
       {replyBack.current && <button type="button" onClick={()=>{const back=replyBack.current!;replyBack.current=undefined;quoteNavigation.clear();void locateMessage(back.ref,back.key)}}>{tr('返回回复位置')}</button>}
     </div>}
@@ -1538,12 +1652,19 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
       {!selection.busy && <ArkmeCloseButton type="button" aria-label={tr('关闭操作提示')} onClick={selection.clearStatus} />}
     </div>}
     <div style={{ position: 'relative', display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
-    <div ref={scroller} className="team-message-list" data-arkme-width-viewport data-arkme-message-selection-scope onScroll={() => { if (scroller.current) { viewport.current = arkmeConversationViewport(scroller.current); if (viewport.current.stickToBottom && !historyWindow.current) setNewMessageCount(0) } bottomVisibility.measure(); measureVisibleRead() }} aria-label={tr("团队消息记录")}>
+    <div ref={scroller} className="team-message-list" data-arkme-width-viewport data-arkme-message-selection-scope onScroll={() => { if (scroller.current) { viewport.current = arkmeConversationViewport(scroller.current); saveTeamTimelineViewport(accountKey, conversation.key, viewport.current, conversation.side); if (viewport.current.stickToBottom && !historyWindow.current) setNewMessageCount(0) } bottomVisibility.measure(); measureVisibleRead() }} aria-label={tr("团队消息记录")}>
       <div ref={recordsRef}>
       <div ref={olderSentinel} style={{ height: 1 }} />
       {timeline?.hasMore && <ConversationHistoryStatus loading={olderLoading} error={olderError}
         canLoad={!!timeline.beforeSeq} onLoad={() => { void loadOlder() }} />}
-      {!timeline && !loadError && timelineEntries.length === 0 && <div className="team-empty" role="status">{tr('正在加载对话…')}</div>}
+      {!timeline && !loadError && timelineEntries.length === 0 && (showSkeleton
+        ? <div data-team-timeline-skeleton="true" role="status" aria-label={tr('正在加载对话…')} style={{ display: 'flex', flexDirection: 'column', gap: 24, padding: '16px 20px 20px' }}>
+            {[62, 46, 74, 52, 38].map((width, index) => <div key={index} style={{ display: 'flex', alignItems: 'flex-start', gap: 11, ...(index % 3 === 1 ? { flexDirection: 'row-reverse' } : {}) }}>
+              <span style={{ width: 34, height: 34, flex: 'none', borderRadius: '50%', background: arkmeTheme.subtle }} />
+              <span style={{ height: 54, borderRadius: 14, background: arkmeTheme.subtle, width: `${width}%` }} />
+            </div>)}
+          </div>
+        : null)}
       {timeline && !loadError && timelineEntries.length === 0 && <div className="team-empty">{tr('暂无消息')}</div>}
       <ArkmeAttachmentNavigationProvider scopeKey={JSON.stringify([accountKey,conversation.side,conversation.key])} entries={teamAttachmentNavigationEntries(displayedMessages,conversation,accountKey)}>
       <ul style={{ margin: 0, padding: 0, listStyle: 'none' }}>

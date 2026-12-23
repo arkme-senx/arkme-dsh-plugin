@@ -4095,6 +4095,14 @@ export class ArkmeSdk {
     const trace = transport?.historyTrace
     const route = trace ? `${this.route}?historyTrace=${encodeURIComponent(trace.id)}` : this.route
     transport?.transportLifecycle?.onQueueEnter?.()
+    const unifiedCursor = params?.cursor && typeof params.cursor === 'object'
+      ? (params.cursor as { unified?: { cacheOnly?: unknown } }).unified
+      : undefined
+    const isForegroundLocalCacheRead = transport?.readPriority !== 'background'
+      && transport?.priority !== 'low'
+      && params?.background !== true
+      && (((operation as string) === 'team.app.timeline' && params?.cacheOnly === true)
+        || (operation === 'source.timeline' && unifiedCursor?.cacheOnly === true))
     return await runArkmeBrowserRequest(operation, signal, async requestSignal => {
       if (!requestSignal?.aborted) transport?.transportLifecycle?.onTransportStart?.()
       const response = await this.fetchImpl(route, {
@@ -4117,7 +4125,7 @@ export class ArkmeSdk {
       }
       if (!body.ok) throw new ArkmeClientError(body.error)
       return body.value
-    })
+    }, isForegroundLocalCacheRead ? { localFast: true } : undefined)
   }
 }
 
