@@ -1,11 +1,12 @@
-# 跨端功能契约与避坑索引 v96
+# 跨端功能契约与避坑索引 v97
 
-> 最新编辑时间：2026-12-22 21:18 (UTC-08:00)
+> 最新编辑时间：2026-12-23 15:02 (UTC+08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| **录音设备状态快照详情展示、出站白名单防泄漏与 `mobile_ble` 同步通道补齐（Phase 1）** | 🟢 最终跨模型独立复审 PASS + 双 `typecheck` / 104 项单测全绿（`agy/c20261221-recording-device-snapshot` → `dev`） | v1 | [recording-device-snapshot.md](./recording-device-snapshot.md) | `src/recording-snapshot.ts`, `src/recording-origin-shared.ts`, `src/recording-origin.ts`, `src/services/recording-service.ts`, `src/client/recordings/RecordingSnapshotDialog.tsx` | 2026-12-23 15:02 |
 | **通用小程序特定页面深链基建与桌面端对话直达（`/app/miniapp/<id>?page=...` + `/team/ai-activity` 兼容 + 宿主团队核权 + 全对话面拦截）** | 🚀 专项单测 + `service-architecture` / `rich-content-ui` + `typecheck` / `build` 全绿（`codex/c20261223-miniapp-page-deeplink`） | v1 | [miniapp-page-deeplink.md](./miniapp-page-deeplink.md) | `src/miniapp-deeplink.ts`, `src/client/{miniapp-deeplink-open,ArkmeLinkText,ArkmeMarkdownBody,DeepSeekHarnessSurface,ArkmeMiniAppPlayerHost,miniapp-window,ui-controller}.ts(x)`, `src/services/team-app-service.ts`, `src/host-api.ts` | 2026-12-23 12:50 |
 | **跨端无阻塞连续重新编辑（编辑态与同步态解耦、单调 `edit_at` 取代、孤儿 `accepted` 驱逐、`uncertain` 自动核对与划词替换非阻塞）** | 🚀 324/324 专项回归 + `typecheck`/`build`/`preflight` 全绿 + 3 轮跨模型交叉评审收敛（PR `#1737` → `dev` → `master`） | v1 | [non-blocking-record-reedit.md](./non-blocking-record-reedit.md) | `src/services/{record-reedit-submissions,record-service}.ts`, `src/client/{record-reedit-background,record-reedit-submissions,record-selected-text-replace}.ts`, `src/client/ArkmeSidebar.tsx`, `src/state-store.ts` | 2026-12-22 20:42 |
 | **团队消息通道列表灰头像根因修复与多级持久化头像缓存（微信 CDN 放行 + `phone_avatar://` 降级 + 零硬过期 SWR + 群头像防覆盖 + 帧 0 水合）** | 🚀 2 轮跨模型评审 APPROVE + 228/228 专项回归与构建全绿，合入 `dev` → `master` 发布中（`codex/c20261223-team-avatar-cache`） | v1 | [team-channel-avatar-cache.md](./team-channel-avatar-cache.md) | `src/services/avatar-url-policy.ts`, `src/services/{team-app-service,profile-service,media-service,source-service}.ts`, `src/local-database.ts`, `src/client/{use-arkme-avatar-image,avatar-persistent-cache,avatar-image-store,team-avatar-image-runtime,standalone-bootstrap,team-workspace-cache}.ts`, `src/client/{TeamMessagingPanel,TeamWorkspaceDirectory}.tsx` | 2026-12-23 12:01 |

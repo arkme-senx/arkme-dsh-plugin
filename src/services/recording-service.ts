@@ -1,5 +1,6 @@
 // PARITY_SPEC: docs/feature-parity/recording-import-time.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 // PARITY_SPEC: docs/feature-parity/recording-fast-load-cache.md (跨端对齐必读：录音持久缓存、单次概览与横轴秒跳)
+// PARITY_SPEC: docs/feature-parity/recording-device-snapshot.md (跨端对齐必读：录音设备状态快照与无感工程诊断 Phase 1 契约)
 import { RecordingCacheStore, recordingCalendarCacheKey, recordingDayCacheKey } from '../recording-cache-store.js'
 import { recordingTimeZone } from '../recording-import-time.js'
 import { ImportTaskOutbox, type ImportTask } from '../recording-import-task-outbox.js'
@@ -20,6 +21,7 @@ import { recordingUploadedByViewer } from '../recording-coverage.js'
 import { addRecordingStorageMetrics, projectRecordingDailyMetrics, recordingTextCount, type RecordingStorageMetrics } from '../recording-daily-metrics.js'
 import { addRecordingAsrInputMetrics, type RecordingAsrInputMetrics } from '../recording-asr-input-metrics.js'
 import { localRecordingDevice } from '../recording-device.js'
+import { projectWhitelistedRecordingSnapshot } from '../recording-snapshot.js'
 import {
   createRecordingOriginSealer,
   normalizeRecordingSourceTag,
@@ -304,7 +306,7 @@ function recordingImportOwnerStatus(
 }
 
 const INBOUND_RECORDING_DEVICE_CHANNELS = new Set(['pc_direct', 'mobile_direct', 'pc_import', 'mobile_import'])
-const OUTBOUND_RECORDING_DEVICE_CHANNELS = new Set(['case_wifi', 'pc_direct', 'mobile_direct', 'pc_import', 'mobile_import', 'unknown'])
+const OUTBOUND_RECORDING_DEVICE_CHANNELS = new Set(['case_wifi', 'mobile_ble', 'pc_direct', 'mobile_direct', 'pc_import', 'mobile_import', 'unknown'])
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== 'object') return false
@@ -536,17 +538,12 @@ export class RecordingService {
     if ((await this.runtime.requireSession()).userId !== session.userId) throw new ArkmePluginError('account-changed', '账号已切换，请重新查看录音', false, 409)
     const rawObj = objectValue(raw)
     const rawOrigin = parseRawRecordingOrigin(rawObj.origin)
-    const { origin: _rawOrigin, recording_device: rawDevice, ...rest } = rawObj
-    const sanitizedDevice = sanitizeRecordingDevicePayload(rawDevice, 'outbound')
+    const sanitizedDevice = sanitizeRecordingDevicePayload(rawObj.recording_device, 'outbound')
     const origin = rawOrigin
       ? projectRecordingOriginSummary(rawOrigin, this.recordingOriginBinding(session.userId), await this.recordingOriginRefKey())
       : undefined
     if ((await this.runtime.requireSession()).userId !== session.userId) throw new ArkmePluginError('account-changed', '账号已切换，请重新查看录音', false, 409)
-    return {
-      ...rest,
-      ...(sanitizedDevice === undefined ? {} : { recording_device: sanitizedDevice }),
-      ...(origin === undefined ? {} : { origin }),
-    } as import('../recording-snapshot.js').RecordingSnapshot
+    return projectWhitelistedRecordingSnapshot(rawObj, sanitizedDevice, origin)
   }
 
   async recordingFileStorage(input: { sessionRefs: string[] }, signal?: AbortSignal): Promise<import('../recording-file-storage.js').RecordingFileStoragePage> {

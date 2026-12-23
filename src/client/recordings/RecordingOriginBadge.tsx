@@ -5,9 +5,9 @@ import { arkmeTheme } from '../arkme-theme.js'
 import { tr } from '../locale.js'
 import {
   distinctOriginSourceTag,
+  formatOriginChannelAndProvenance,
   formatOriginTooltip,
   localizedOriginDisplayName,
-  originProvenanceLabel,
   originUploadChannelLabel,
   type RecordingOriginVisual,
 } from './recording-origin-presentation.js'
@@ -349,7 +349,7 @@ export function TranscriptOriginPopover({
           <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{localizedOriginDisplayName(visual.origin)}</span>
         </div>
         <div style={{ fontSize: 11, color: arkmeTheme.secondary }}>
-          {originUploadChannelLabel(visual.origin.uploadChannel)} · {originProvenanceLabel(visual.origin.provenance)}
+          {formatOriginChannelAndProvenance(visual.origin)}
         </div>
         {extraTag && <div style={{ fontSize: 11, color: arkmeTheme.secondary }}>{tr('备注：{v0}', { v0: extraTag })}</div>}
         {fileName && <div title={fileName} style={{ fontSize: 11, color: arkmeTheme.secondary, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{tr('文件：{v0}', { v0: fileName })}</div>}
@@ -382,9 +382,18 @@ export const FileOriginChip = memo(function FileOriginChip({ visual, fallbackOri
   const origin = visual?.origin ?? fallbackOrigin
   if (!origin) return null
   const label = visual?.pillLabel ?? localizedOriginDisplayName(origin)
+  // Prefer the file's own origin for tooltip so a pendant that synced clips via both
+  // charging_case and mobile_ble on the same day shows each row's exact sync channel.
+  const tooltipOrigin = fallbackOrigin
+    ? {
+        ...origin,
+        uploadChannel: fallbackOrigin.uploadChannel ?? origin.uploadChannel,
+        provenance: fallbackOrigin.provenance ?? origin.provenance,
+      }
+    : origin
   return <span
     data-recording-file-origin={visual?.slot ?? origin.originKind}
-    title={formatOriginTooltip(origin)}
+    title={formatOriginTooltip(tooltipOrigin)}
     style={{
       display: 'inline-flex',
       alignItems: 'center',
