@@ -110,6 +110,7 @@ function sanitizeMiniAppSessionForRenderer(
         scope: grant.scope,
         range: grant.range,
         ...(Array.isArray(grant.allowed_topic_uids) ? { allowed_topic_uids: [...grant.allowed_topic_uids] } : {}),
+        ...(Array.isArray(grant.allowed_chat_session_uids) ? { allowed_chat_session_uids: [...grant.allowed_chat_session_uids] } : {}),
       }
       if (grant.range === 'selected_teams') {
         const mappedRefs = allowedTeamRefsByScope?.get(grant.scope)
@@ -4818,11 +4819,21 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
                 ? 'topics'
                 : g.range === 'room'
                   ? 'room'
-                  : 'created_by_app'
+                  : g.range === 'direct_only'
+                    ? 'direct_only'
+                    : g.range === 'group_only'
+                      ? 'group_only'
+                      : g.range === 'selected_chats'
+                        ? 'selected_chats'
+                        : 'created_by_app'
+          const chatUids = Array.isArray(g.allowed_chat_session_uids)
+            ? g.allowed_chat_session_uids.map(String).map((s) => s.trim()).filter(Boolean)
+            : undefined
           grants.push({
             scope,
             range,
             ...(Array.isArray(g.allowed_topic_uids) ? { allowed_topic_uids: g.allowed_topic_uids.map(String) } : {}),
+            ...(range === 'selected_chats' && chatUids && chatUids.length > 0 ? { allowed_chat_session_uids: chatUids } : {}),
           })
         }
       }

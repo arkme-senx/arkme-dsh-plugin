@@ -8,6 +8,7 @@ import { arkmeTheme } from './arkme-theme.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { tr, useArkmeLocale } from './locale.js'
 import { miniAppWindowBridge, openMiniAppInWindowOrFallback } from './miniapp-window.js'
+import { resolveCalendarMiniAppExtensionId } from './calendar-miniapp-config.js'
 import { arkmeUi } from './ui-controller.js'
 import type { DesktopMiniAppSessionSummary } from '../miniapps/desktop-runtime.js'
 
@@ -171,6 +172,27 @@ export function ArkmeMiniAppPlayerHost() {
   }, [])
 
   useEffect(() => {
+    if (ui.calendarOpen !== true || !authScope) return
+    const calendarDate = ui.calendarInitialDate
+    arkmeUi.hideCalendar()
+    const extensionId = resolveCalendarMiniAppExtensionId(authScope)
+    if (!extensionId) {
+      setOpenError({
+        message: tr('即我日历小程序尚未在当前环境发布，请稍后重试。'),
+        notFound: true,
+      })
+      return
+    }
+    arkmeUi.openMiniApp({
+      extensionId,
+      singleInstance: true,
+      launchSource: 'desktop_calendar',
+      accountKey: authScope,
+      ...(calendarDate ? { launchParams: { date: calendarDate } } : {}),
+    })
+  }, [ui.calendarOpen, ui.calendarInitialDate, authScope])
+
+  useEffect(() => {
     if (!launchRequest || launchRequest.revision === handledRevisionRef.current) return
     handledRevisionRef.current = launchRequest.revision
     if (launchRequest.accountKey && authScope && launchRequest.accountKey !== authScope) {
@@ -188,7 +210,7 @@ export function ArkmeMiniAppPlayerHost() {
     setLoading(true)
     setOpenError(undefined)
 
-    const { revision, extensionId, launchParams, launchTeamRef, launchTeamHint, launchSource, accountKey, shareUrl, fallbackWebUrl, fallbackLabel, teamLabel, teamScene, teamAccentColor } = launchRequest
+    const { revision, extensionId, launchParams, singleInstance, launchTeamRef, launchTeamHint, launchSource, accountKey, shareUrl, fallbackWebUrl, fallbackLabel, teamLabel, teamScene, teamAccentColor } = launchRequest
     const resolvedLaunchAccountKey = accountKey ?? authScope
     void openMiniAppInWindowOrFallback({
       extensionId,
@@ -196,6 +218,7 @@ export function ArkmeMiniAppPlayerHost() {
       ...(launchTeamRef === undefined ? {} : { launchTeamRef }),
       ...(launchTeamHint === undefined ? {} : { launchTeamHint }),
       ...(launchParams === undefined ? {} : { launchParams }),
+      ...(singleInstance === true ? { singleInstance: true } : {}),
       ...(resolvedLaunchAccountKey === undefined ? {} : { accountKey: resolvedLaunchAccountKey }),
       ...(shareUrl === undefined ? {} : { shareUrl }),
       ...(teamLabel === undefined ? {} : { teamLabel }),

@@ -213,6 +213,7 @@ export function buildMiniAppWindowKey(
     launchParams?: Record<string, unknown>
     launchTeamHint?: MiniAppLaunchTeamHint
     launchTeamRef?: string
+    singleInstance?: boolean
   },
 ): string {
   const acct = accountKey.trim() || 'default'
@@ -220,7 +221,7 @@ export function buildMiniAppWindowKey(
   if (input.sourceKind === 'local') {
     return `local:${acct}:${ext}`.slice(0, 512)
   }
-  const paramsKey = canonicalMiniAppLaunchParamsKey(input.launchParams)
+  const paramsKey = input.singleInstance === true ? '' : canonicalMiniAppLaunchParamsKey(input.launchParams)
   const teamScope = canonicalTeamScopeKey(input.launchTeamHint, input.launchTeamRef)
   const suffix = teamScope === '' ? paramsKey : `${teamScope}|${paramsKey}`
   return `cloud:${acct}:${ext}:${suffix}`.slice(0, 512)
@@ -306,6 +307,7 @@ export async function openMiniAppInWindowOrFallback(input: {
   launchTeamRef?: string
   launchTeamHint?: MiniAppLaunchTeamHint
   launchParams?: Record<string, unknown>
+  singleInstance?: boolean
   accountKey?: string
   shareUrl?: string
   teamLabel?: string
@@ -342,12 +344,16 @@ export async function openMiniAppInWindowOrFallback(input: {
   }
   assertAccountMatchesMainHost(acct)
 
+  const normalizedLaunchParams = normalizeMiniAppLaunchParams(input.launchParams)
+  const singleInstanceWithParams = input.singleInstance === true && normalizedLaunchParams !== undefined
+
   const initialWindowKey = buildMiniAppWindowKey(acct, {
     sourceKind: 'cloud',
     extensionId: input.extensionId,
     ...(input.launchParams === undefined ? {} : { launchParams: input.launchParams }),
     ...(input.launchTeamHint === undefined ? {} : { launchTeamHint: input.launchTeamHint }),
     ...(input.launchTeamRef === undefined ? {} : { launchTeamRef: input.launchTeamRef }),
+    ...(input.singleInstance === true ? { singleInstance: true } : {}),
   })
 
   return await runSerializedByWindowKey(initialWindowKey, input.signal, async () => {
@@ -363,9 +369,11 @@ export async function openMiniAppInWindowOrFallback(input: {
       throw new DOMException('Aborted', 'AbortError')
     }
 
-    const focused = await bridge.focusExisting(acct, initialWindowKey).catch(() => false)
-    if (focused) {
-      return { mode: 'window', reused: true }
+    if (!singleInstanceWithParams) {
+      const focused = await bridge.focusExisting(acct, initialWindowKey).catch(() => false)
+      if (focused) {
+        return { mode: 'window', reused: true }
+      }
     }
 
     if (input.signal?.aborted) {
@@ -392,9 +400,10 @@ export async function openMiniAppInWindowOrFallback(input: {
         : { launchParams: session.launchParams ?? input.launchParams }),
       ...(input.launchTeamHint === undefined ? {} : { launchTeamHint: input.launchTeamHint }),
       ...(input.launchTeamRef === undefined ? {} : { launchTeamRef: input.launchTeamRef }),
+      ...(input.singleInstance === true ? { singleInstance: true } : {}),
     })
 
-    if (finalWindowKey !== initialWindowKey) {
+    if (finalWindowKey !== initialWindowKey && !singleInstanceWithParams) {
       const focusedByFinal = await bridge.focusExisting(acct, finalWindowKey).catch(() => false)
       if (focusedByFinal) {
         void callArkme('miniapps.desktop.close', { sessionId: session.sessionId }).catch(() => undefined)

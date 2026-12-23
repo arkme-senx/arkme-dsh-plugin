@@ -202,6 +202,7 @@ export interface ArkmeArkoPrefillDraft {
 export interface ArkmeMiniAppOpenRequest {
   extensionId: string
   launchParams?: Record<string, string>
+  singleInstance?: boolean
   launchTeamRef?: string
   launchTeamHint?: MiniAppLaunchTeamHint
   launchSource?: string
@@ -321,6 +322,7 @@ export class ArkmeUiController {
         revision: ++this.miniAppLaunchRevision,
         extensionId,
         ...(request.launchParams === undefined ? {} : { launchParams: { ...request.launchParams } }),
+        ...(request.singleInstance === true ? { singleInstance: true } : {}),
         ...(launchTeamRef ? { launchTeamRef } : {}),
         ...(launchTeamHint === undefined ? {} : { launchTeamHint: { ...launchTeamHint } }),
         ...(launchSource ? { launchSource } : {}),

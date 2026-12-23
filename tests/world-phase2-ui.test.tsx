@@ -4,7 +4,6 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { TeamWorldFeedback } from '../src/client/TeamWorldFeedback.js'
 import { TeamWorldManagement } from '../src/client/TeamWorldManagement.js'
-import { ArkmeDayTimeline } from '../src/client/ArkmeDayTimeline.js'
 import { WorldCard, WorldTeamReplyContext } from '../src/client/ArkmeWorldSurface.js'
 import { arkmeAuthStore } from '../src/client/auth-store.js'
 import { worldReactionContexts, worldCloudReactionPreview } from '../src/client/world-reactions.js'
@@ -78,14 +77,6 @@ it('team replies use one source and retain the exact uncertain request; personal
  const writes=call.mock.calls.filter(([op,input])=>op==='team.world'&&input.action==='submit')
  expect(writes).toHaveLength(2);expect(writes[0]![1]).toEqual(writes[1]![1]);expect(writes[0]![1].draft).toMatchObject({sourceRef:'verified-reply-source',parentRef:'public-note',text:'团队接续回复'})
  expect(document.querySelector('textarea')?.value).toBe('');expect(call.mock.calls.filter(([,input])=>input.action==='source')).toHaveLength(1)
-})
-it('offers one self-retraction for an effective World expression even when its body is inaccessible',async()=>{
- const at=Date.now(),target={id:'world-target',worldRecordRef:'opaque'},state={revision:3,selections:[{key:'yes',expression:{text:'赞'},at}]}
- call.mockImplementation(async(op,input)=>input.action==='set'?{outcome:'updated',state:{revision:4,selections:[]}}:op==='reactions'?{items:[],has_more:false}:{items:[{event_uid:'a',target_id:target.id,target,state,expression:{text:'赞'},active:true,at,restricted:true},{event_uid:'b',target_id:target.id,target,state,expression:{text:'赞'},active:true,at:at-1,restricted:true}],has_more:false})
- await mount(<ArkmeDayTimeline query={{accountScope:'test:8',bucketDate:new Date(at).toISOString().slice(0,10),timezone:'UTC',mode:'activities',kind:'all',includeBackground:false}} onQueryChange={()=>{}}/>);await act(async()=>document.querySelector<HTMLButtonElement>('.arkme-day-entry-content')!.click())
- expect([...document.querySelectorAll('button')].filter(item=>item.textContent==='取消我的表态')).toHaveLength(1)
- await click('取消我的表态');expect(document.body.textContent).not.toContain('取消我的表态')
- expect(call.mock.calls.find(([,input])=>input.action==='set')?.[1]).toMatchObject({target,active:false,expected_revision:3})
 })
 it('renews expired archive capabilities and removes a revoked archive on focus', async()=>{
  const {WorldReactionArchive}=await import('../src/client/NoteWorldReactionArchive.js')

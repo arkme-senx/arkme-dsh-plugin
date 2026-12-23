@@ -66,3 +66,5 @@
 - 小程序原生体验 Phase 2 v3（已合并，npm/Runtime 发版进行中）：[miniapp-native-ui.md](miniapp-native-ui.md)；七项 UI 桥、可选组件、旧宿主降级、六场景、Linux 隔离凭据与独立 CLI 发布边界。
 
 - Web 与桌面共用浮层主题 v1（本地实现，未发布）：[shared-overlay-theme.md](shared-overlay-theme.md)；菜单、Tooltip、HoverCard 与 Modal，共用入口及浅深色独立文档验证。
+
+| 「即我日历 v2.0」公开响应式小程序全平台替代原生日历 | 🧪 开发验证中 | v1 | [calendar-miniapp-v2.md](./calendar-miniapp-v2.md) | `src/client/calendar-miniapp-config.ts`, `src/client/ArkmeMiniAppPlayerHost.tsx`, `src/client/ArkmeMiniAppPlayerModal.tsx`, `src/miniapps/desktop-runtime.ts`, `src/miniapps/validator.ts` | 2026-12-23 22:25 |
