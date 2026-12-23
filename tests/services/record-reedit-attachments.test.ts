@@ -238,8 +238,9 @@ describe('Record attachment re-edit', () => {
       const input = { ...target, expectedVersion: 7, newText: 'code', attachments: [{ fileRef }] }
       const receipt = await x.service.submitRecordReedit(input)
       expect((await x.service.submitRecordReedit(input)).submissionId).toBe(receipt.submissionId)
-      await expect(x.service.submitRecordReedit({ ...input, newText: '    code\n' }))
-        .rejects.toMatchObject({ code: 'record-reedit-in-progress' })
+      const superseded = await x.service.submitRecordReedit({ ...input, newText: '    code\n', expectedDraftRevision: undefined })
+      expect(superseded.submissionId).not.toBe(receipt.submissionId)
+      expect(superseded.textContent).toBe('    code\n')
     } finally { x.service.dispose() }
   })
 
@@ -835,7 +836,7 @@ describe('Record attachment re-edit', () => {
     } finally { x.service.dispose() }
   })
 
-  it('deduplicates admission and does not let another submit mutate the in-flight snapshot', async () => {
+  it('deduplicates identical admission, rejects stale draftRevision, and allows superseding an in-flight submit with the current draftRevision', async () => {
     const x = await setup()
     await x.service.recordReeditEditor('source', 'r1')
     let release!: () => void
@@ -843,13 +844,22 @@ describe('Record attachment re-edit', () => {
     const input = { ...target, newText: '第一份', expectedVersion: 7, expectedDraftRevision: 0, attachments: [{ fileRef }] }
     const first = await x.service.submitRecordReedit(input)
     expect((await x.service.submitRecordReedit(input)).submissionId).toBe(first.submissionId)
-    await expect(x.service.submitRecordReedit({ ...input, newText: '第二份' })).rejects.toMatchObject({ code: 'record-reedit-in-progress' })
+    await expect(x.service.submitRecordReedit({ ...input, newText: '第二份' })).rejects.toMatchObject({ code: 'record-reedit-draft-changed' })
     const saved = (await x.stateStore.listRecordReeditSubmissions(42))[0]!
-    expect((await x.stateStore.getRecordReeditDraft(42, saved.context.sourceIdentityKey, 'r1'))?.textContent).toBe('第一份')
+    const draft = await x.stateStore.getRecordReeditDraft(42, saved.context.sourceIdentityKey, 'r1')
+    expect(draft?.textContent).toBe('第一份')
+    const second = await x.service.submitRecordReedit({ ...input, newText: '第二份', expectedDraftRevision: draft!.draftRevision, attachments: [] })
+    expect(second.submissionId).not.toBe(first.submissionId)
+    expect(second.textContent).toBe('第二份')
+    await vi.waitFor(async () => expect((await x.service.recordReeditSubmissions('source'))[0]?.state).toBe('committed'))
+    expect((await x.service.recordReeditSubmissions('source'))[0]?.submissionId).toBe(second.submissionId)
+    expect(x.writes).toHaveLength(1)
+    expect(x.writes[0]?.text_content).toBe('第二份')
     await vi.waitFor(() => expect(release).toBeTypeOf('function'))
     release()
-    await vi.waitFor(async () => expect((await x.service.recordReeditSubmissions('source'))[0]?.state).toBe('committed'))
+    await new Promise(resolve => setTimeout(resolve, 20))
     expect(x.writes).toHaveLength(1)
+    expect((await x.service.recordReeditSubmissions('source'))[0]?.submissionId).toBe(second.submissionId)
   })
 
   it('reconciles an interrupted remote write after restart without sending it twice', async () => {

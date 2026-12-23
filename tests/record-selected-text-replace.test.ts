@@ -34,3 +34,39 @@ it('checks account and editor ownership again immediately before submitting', as
   await expect(session.save('新词')).rejects.toThrow('账号已变化')
   expect(callArkme).toHaveBeenCalledTimes(1)
 })
+it('allows selected-text replacement on top of an active in-flight submission and retries once if prior draft retired', async () => {
+  const active = { submissionId: 'job-1', itemUid: 'one', baseVersion: 3, state: 'pending' as const, title: '', textContent: '新 词', attachments: [{ selection: { fileAssetUid: 'asset1' }, asset: { fileAssetUid: 'asset1', fileName: 'a.png', mimeType: 'image/png', size: 1 } }] }
+  const projectedTarget = { sourceRef: 'source', item: { itemUid: 'one', textContent: '新 词', textFormat: 'plain', recordVersion: 3 } as ArkmeTimelineItem }
+  const projectedQuote = { version: 1 as const, projection: 'arkme-text-v1' as const, sourceDigest: 'a'.repeat(64), start: 2, end: 3, text: '词', prefix: '新 ', suffix: '' }
+  const receipt = { submissionId: 'job-2', state: 'pending' }, accepted = vi.fn()
+  const draftChanged = Object.assign(new Error('草稿变化'), { body: { code: 'record-reedit-draft-changed' } })
+  vi.mocked(callArkme)
+    .mockResolvedValueOnce({ ...snapshot, title: '', draft: { draftRevision: 1, title: '', textContent: '新 词', attachments: [{ selection: { fileAssetUid: 'asset1' } }] } })
+    .mockRejectedValueOnce(draftChanged)
+    .mockResolvedValueOnce({ ...snapshot, title: '', version: 4, textContent: '新 词' })
+    .mockResolvedValueOnce(receipt)
+  const session = await prepareRecordSelectedTextReplace(projectedTarget, projectedQuote, new AbortController().signal, () => {}, accepted, active)
+  await session.save('字')
+  expect(callArkme).toHaveBeenLastCalledWith('source.record-reedit.submit', expect.objectContaining({
+    newText: '新 字', expectedDraftRevision: 0,
+  }), expect.any(AbortSignal))
+  expect(accepted).toHaveBeenCalledWith({ ...receipt, projectionBaseVersion: 4 })
+})
+it('refuses selected-text replacement when another window changed draft attachments or mentions on identical text', async () => {
+  const active = { submissionId: 'job-1', itemUid: 'one', baseVersion: 3, state: 'pending' as const, title: '', textContent: '新 词',
+    attachments: [{ selection: { fileAssetUid: 'asset1' }, asset: { fileAssetUid: 'asset1', fileName: 'a.png', mimeType: 'image/png', size: 1 } }] }
+  const projectedTarget = { sourceRef: 'source', item: { itemUid: 'one', textContent: '新 词', textFormat: 'plain', recordVersion: 3 } as ArkmeTimelineItem }
+  const projectedQuote = { version: 1 as const, projection: 'arkme-text-v1' as const, sourceDigest: 'a'.repeat(64), start: 2, end: 3, text: '词', prefix: '新 ', suffix: '' }
+  vi.mocked(callArkme).mockResolvedValueOnce({
+    ...snapshot, title: '',
+    draft: { draftRevision: 2, title: '', textContent: '新 词', attachments: [{ selection: { fileAssetUid: 'asset-other' } }] },
+  })
+  await expect(prepareRecordSelectedTextReplace(projectedTarget, projectedQuote, new AbortController().signal, () => {}, vi.fn(), active))
+    .rejects.toThrow('草稿')
+  vi.mocked(callArkme).mockResolvedValueOnce({
+    ...snapshot, title: '',
+    draft: { draftRevision: 2, title: '', textContent: '新 词', attachments: [{ selection: { fileAssetUid: 'asset1' } }], mentions: [{ userId: 9, name: 'bob' }] },
+  })
+  await expect(prepareRecordSelectedTextReplace(projectedTarget, projectedQuote, new AbortController().signal, () => {}, vi.fn(), active))
+    .rejects.toThrow('草稿')
+})

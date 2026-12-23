@@ -427,7 +427,8 @@ export class RecordService {
   private readonly reeditEditors = new Map<string, { owner: RecordReeditOwnerSnapshot; view: ArkmeRecordReeditEditorSnapshot }>()
   private readonly submissions: RecordReeditSubmissions
   private readonly reeditAdmissions = new Map<string, Promise<unknown>>()
-  private readonly activeRecordCommits = new Set<string>()
+  private readonly activeToolCommits = new Set<string>()
+  private readonly activeUiCommits = new Map<string, number>()
   private closed = false
   selfRoles?: SelfRoleService
 
@@ -512,7 +513,7 @@ export class RecordService {
             await beforeWrite(fingerprint)
             writeStarted = true
             return await write()
-          })
+          }, { exclusive: false })
           return { kind: 'committed', result }
         } catch (error) { return this.recordReeditExecutionFailure(error, writeStarted) }
       },
@@ -581,10 +582,7 @@ export class RecordService {
         && (input.attachments === undefined || JSON.stringify(input.attachments) === JSON.stringify(previous.draft.attachments))) {
         return recordReeditSubmissionView(previous)
       }
-      throw new ArkmePluginError('record-reedit-in-progress', '这条快记仍在保存或核对，请稍后再编辑；其他消息不受影响', false, 409)
-    }
-    if (this.activeRecordCommits.has(JSON.stringify([session.userId, identity, input.itemUid]))) {
-      throw new ArkmePluginError('record-reedit-in-progress', '该快记正在提交，请稍后重新确认', false, 409)
+      // Newer content supersedes the previous in-flight/uncertain submission without blocking the user.
     }
     const { context, owner, view } = await this.prepareLocalRecordReedit(input, false)
     const draft = await this.runtime.stateStore.getRecordReeditDraft(context.expectedUserId, context.sourceIdentityKey, context.itemUid)
@@ -882,13 +880,29 @@ export class RecordService {
   }
 
   private async executeRecordReeditCommand(command: ArkmeRecordReeditCommand,
-    atWrite: (fingerprint: string, owner: RecordReeditOwnerSnapshot, write: () => Promise<ArkmeRecordReeditCommitResult>) => Promise<ArkmeRecordReeditCommitResult>): Promise<ArkmeRecordReeditCommitResult> {
+    atWrite: (fingerprint: string, owner: RecordReeditOwnerSnapshot, write: () => Promise<ArkmeRecordReeditCommitResult>) => Promise<ArkmeRecordReeditCommitResult>,
+    options: { exclusive?: boolean } = {}): Promise<ArkmeRecordReeditCommitResult> {
     const { context } = command
     const key = JSON.stringify([context.expectedUserId, context.sourceIdentityKey, context.itemUid])
-    if (this.activeRecordCommits.has(key)) throw new ArkmePluginError('record-reedit-in-progress', '该快记正在提交，请稍后重新确认', false, 409)
-    this.activeRecordCommits.add(key)
+    const isExclusive = options.exclusive !== false
+    if (isExclusive) {
+      if (this.activeToolCommits.has(key) || (this.activeUiCommits.get(key) ?? 0) > 0) {
+        throw new ArkmePluginError('record-reedit-in-progress', '该快记正在提交，请稍后重新确认', false, 409)
+      }
+      this.activeToolCommits.add(key)
+      try { return await this.performRecordReeditCommit(command, atWrite) }
+      finally { this.activeToolCommits.delete(key) }
+    }
+    if (this.activeToolCommits.has(key)) {
+      throw new ArkmePluginError('record-reedit-in-progress', '该快记正在提交，请稍后重新确认', false, 409)
+    }
+    this.activeUiCommits.set(key, (this.activeUiCommits.get(key) ?? 0) + 1)
     try { return await this.performRecordReeditCommit(command, atWrite) }
-    finally { this.activeRecordCommits.delete(key) }
+    finally {
+      const remaining = (this.activeUiCommits.get(key) ?? 1) - 1
+      if (remaining <= 0) this.activeUiCommits.delete(key)
+      else this.activeUiCommits.set(key, remaining)
+    }
   }
 
   private async performRecordReeditCommit(command: ArkmeRecordReeditCommand,

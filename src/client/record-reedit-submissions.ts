@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/non-blocking-record-reedit.md
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { ArkmeRecordReeditSubmissionView } from '../record-reedit-contract.js'
 import type { ArkmeTimelineItem } from '../types.js'
@@ -60,6 +61,11 @@ export function useRecordReeditSubmissions(
   const { generation, requestGeneration } = scope.current
   const revision = useRef(0)
   const resumedGeneration = useRef(-1)
+  const fastPollPending = useRef(false)
+  const [acceptSequence, setAcceptSequence] = useState(0)
+  const autoReconcileState = useRef(new Map<string, { attempts: number; nextAt: number }>())
+  const projectionWindow = useRef({ items, refreshCurrentWindow })
+  projectionWindow.current = { items, refreshCurrentWindow }
   const [snapshot, setSnapshot] = useState<{ key: string; generation: number; requestGeneration: number; jobs: RecordReeditPresentationView[] }>({ key, generation, requestGeneration: -1, jobs: [] })
   const backgroundRevision = useSyncExternalStore(recordReeditBackground.subscribe, recordReeditBackground.getRevision, recordReeditBackground.getRevision)
   const jobs = useMemo(() => {
@@ -76,12 +82,21 @@ export function useRecordReeditSubmissions(
   const refresh = useCallback(async (reconcile = false) => {
     if (!sourceRef || !accountKey || !active) return
     const started = revision.current
+    const readEpoch = recordReeditBackground.currentEpoch()
     if (reconcile) await callArkme('source.record-reedit.resume', { sourceRef, reconcile: true })
     const jobs = await callArkme<ArkmeRecordReeditSubmissionView[]>('source.record-reedit.submissions', { sourceRef })
     if (scope.current.requestGeneration !== requestGeneration || scope.current.generation !== generation
       || scope.current.key !== key || started !== revision.current || !Array.isArray(jobs)) return
     const local = recordReeditBackground.views(accountKey, sourceKey)
-    if (reconcile) recordReeditBackground.observe(accountKey, sourceKey, jobs, true)
+    const settledItemUids = new Set<string>()
+    for (const view of local) {
+      const baseline = view.projectionBaseVersion ?? view.baseVersion
+      const item = projectionWindow.current.items.find(candidate => candidate.itemUid === view.itemUid)
+      if (!item) continue
+      const version = item.recordVersion ?? item.version ?? 0
+      if (item.status !== 1 || version > baseline) settledItemUids.add(view.itemUid)
+    }
+    recordReeditBackground.observe(accountKey, sourceKey, jobs, reconcile, readEpoch, settledItemUids)
     setSnapshot(previous => {
       const known = [...(previous.key === key && previous.generation === generation ? previous.jobs : []),
         ...local]
@@ -95,9 +110,45 @@ export function useRecordReeditSubmissions(
       }) }
     })
   }, [sourceRef, accountKey, active, key, generation, requestGeneration, sourceKey])
+  const jobsRef = useRef(jobs)
+  jobsRef.current = jobs
+  useEffect(() => {
+    const now = Date.now()
+    const uncertainIds = new Set(jobs.filter(job => job.state === 'uncertain').map(job => job.submissionId))
+    for (const id of autoReconcileState.current.keys()) {
+      if (!uncertainIds.has(id)) autoReconcileState.current.delete(id)
+    }
+    for (const id of uncertainIds) {
+      if (!autoReconcileState.current.has(id)) {
+        autoReconcileState.current.set(id, { attempts: 0, nextAt: now + 2000 })
+      }
+    }
+  }, [jobs])
   useEffect(() => {
     let disposed = false
     let timer: ReturnType<typeof setTimeout>
+    const autoReconcileBackoff = [2000, 5000, 10000, 20000] as const
+    const shouldAutoReconcile = () => {
+      const now = Date.now()
+      const uncertainJobs = jobsRef.current.filter(job => job.state === 'uncertain')
+      const activeIds = new Set(uncertainJobs.map(job => job.submissionId))
+      for (const id of autoReconcileState.current.keys()) {
+        if (!activeIds.has(id)) autoReconcileState.current.delete(id)
+      }
+      let trigger = false
+      for (const job of uncertainJobs) {
+        const tracked = autoReconcileState.current.get(job.submissionId)
+        if (!tracked) {
+          autoReconcileState.current.set(job.submissionId, { attempts: 0, nextAt: now + autoReconcileBackoff[0] })
+        } else if (tracked.attempts < autoReconcileBackoff.length && now >= tracked.nextAt) {
+          const nextAttempt = tracked.attempts + 1
+          const nextDelay = autoReconcileBackoff[Math.min(nextAttempt, autoReconcileBackoff.length - 1)]!
+          autoReconcileState.current.set(job.submissionId, { attempts: nextAttempt, nextAt: now + nextDelay })
+          trigger = true
+        }
+      }
+      return trigger
+    }
     const poll = async () => {
       if (resumedGeneration.current !== requestGeneration) {
         try {
@@ -106,24 +157,31 @@ export function useRecordReeditSubmissions(
         } catch { /* Retry activation without hiding already available receipts. */ }
       }
       if (disposed) return
+      const reconcile = shouldAutoReconcile()
       try {
-        await refresh()
+        await refresh(reconcile)
       } catch { /* Retain known receipts when the read is temporarily unavailable. */ }
       if (!disposed) timer = setTimeout(() => { void poll() }, 1500)
     }
     if (active && sourceRef && accountKey && needsPolling) {
-      if (needsDiscovery) void poll()
-      else timer = setTimeout(() => { void poll() }, 1500)
+      if (needsDiscovery) {
+        fastPollPending.current = false
+        void poll()
+      } else {
+        const delay = fastPollPending.current ? 200 : 1500
+        fastPollPending.current = false
+        timer = setTimeout(() => { void poll() }, delay)
+      }
     }
     return () => { disposed = true; clearTimeout(timer) }
-  }, [refresh, active, sourceRef, accountKey, needsPolling, needsDiscovery, requestGeneration])
+  }, [refresh, active, sourceRef, accountKey, needsPolling, needsDiscovery, requestGeneration, acceptSequence])
   const accepted = useCallback((job: RecordReeditPresentationView) => {
     if (scope.current.key !== key || scope.current.generation !== generation) return
     revision.current += 1
+    fastPollPending.current = true
+    setAcceptSequence(seq => seq + 1)
     setSnapshot(previous => ({ ...previous, key, generation, jobs: [...(previous.key === key && previous.generation === generation ? previous.jobs : []).filter(value => value.itemUid !== job.itemUid), job] }))
   }, [key, generation])
-  const projectionWindow = useRef({ items, refreshCurrentWindow })
-  projectionWindow.current = { items, refreshCurrentWindow }
   useEffect(() => {
     if (!active || !sourceRef || !accountKey || scope.current.key !== key || scope.current.generation !== generation) return
     const current = projectionWindow.current
