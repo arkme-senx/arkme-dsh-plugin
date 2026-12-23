@@ -134,7 +134,6 @@ export class ArkmeMessageActionGateway implements MessageActionGateway {
   }
 
   private copyLinkSource(reference: MessageActionSource): Record<string, unknown> {
-    if(reference.ownerKind==='codex')return {kind:'codex',codex_message:this.codexSource(reference)}
     if (reference.ownerKind === 'dsh_native') return {
       kind: 'dsh_native', dsh_message: { session_id: reference.sessionId, message_id: reference.messageIdentity,
         role: reference.role, text_content: reference.textContent, send_at: reference.createdAtMillis },
@@ -152,7 +151,6 @@ export class ArkmeMessageActionGateway implements MessageActionGateway {
   }
 
   private chatForwardSourceItem(reference: MessageActionSource): Record<string, unknown> {
-    if(reference.ownerKind==='codex')return {source_type:'codex',render_format:'markdown',codex_message:this.codexSource(reference)}
     if (reference.ownerKind === 'dsh_native') return {
       source_type: 'agent', render_format: 'markdown', source_identity_kind: 'agent_message',
       source_identity_id: this.nativeIdentity(reference), snapshot_text: reference.textContent, source_sender_user_id: reference.senderUserId,
@@ -171,7 +169,6 @@ export class ArkmeMessageActionGateway implements MessageActionGateway {
     return { source_type: 'record', record_uid: reference.recordUid }
   }
 
-  private codexSource(reference:Extract<MessageActionSource,{ownerKind:'codex'}>){return reference.cloudSource?{mode:'cloud',...reference.cloudSource}:{mode:'local',local_session_id:reference.sessionId,local_message_id:reference.messageIdentity,role:reference.role,text_content:reference.textContent,send_at:reference.createdAtMillis}}
   private nativeIdentity(reference: Extract<MessageActionSource, { ownerKind: 'dsh_native' }>): string {
     return `dsh:${createHash('sha256').update(JSON.stringify([reference.sessionId, reference.messageIdentity])).digest('hex')}`
   }
@@ -181,18 +178,18 @@ export class ArkmeMessageActionGateway implements MessageActionGateway {
     requestId: string,
     sendAtMillis: number,
   ): Record<string, unknown> {
-    const sourceRecordUids = references.flatMap(reference => reference.ownerKind === 'agent' || reference.ownerKind === 'dsh_native' || reference.ownerKind === 'codex' ? [] : [reference.recordUid])
+    const sourceRecordUids = references.flatMap(reference => reference.ownerKind === 'agent' || reference.ownerKind === 'dsh_native' ? [] : [reference.recordUid])
     return {
       payload_kind: 1,
       schema_version: 1,
       text_state: 1,
       forward_records: {
         render_kind: 'forward_records', forward_id: requestId,
-        source_type:references[0]?.ownerKind==='codex'?'codex':['agent','dsh_native'].includes(references[0]?.ownerKind??'')?'agent':'quick_records',
+        source_type: ['agent', 'dsh_native'].includes(references[0]?.ownerKind ?? '') ? 'agent' : 'quick_records',
         title: '转发快记', source_record_uids: sourceRecordUids, created_at: sendAtMillis,
         summary_lines: references.slice(0, 3).map(reference => `${reference.senderName}: ${arkmeEmojiTokenSafePrefix(reference.textContent.trim(), 500, 'codeUnits')}`),
         items: references.map(reference => ({
-          ...(reference.ownerKind === 'codex' ? { text_format: 'markdown' } : reference.ownerKind === 'dsh_native' ? {
+          ...(reference.ownerKind === 'dsh_native' ? {
             text_format: 'markdown',
             ...(reference.role === 'assistant' ? { source_avatar_kind: 'deepseek' } : {}),
           } : reference.ownerKind === 'agent' ? {
@@ -209,7 +206,7 @@ export class ArkmeMessageActionGateway implements MessageActionGateway {
           owner_name: reference.senderName,
           send_at: reference.createdAtMillis,
           template_kind: 1,
-          text: reference.ownerKind === 'codex' ? `Codex · ${reference.taskTitle}\n\n${reference.textContent}` : reference.textContent,
+          text: reference.textContent,
         })),
       },
     }

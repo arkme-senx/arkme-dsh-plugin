@@ -218,7 +218,7 @@ describe('marketplace Host BFF', () => {
       { extensionId: 'ext-1', version: '1.0.0', method: 'read', args: { key: 'a' } },
       undefined,
       { persistentClientState } as never,
-      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
       { invokePersistent, invokeBundle },
     )).resolves.toEqual({ ok: 'persistent' })
     expect(invokePersistent).toHaveBeenCalledWith('ext-1', 'read', { key: 'a' })
@@ -227,7 +227,7 @@ describe('marketplace Host BFF', () => {
       {} as never,
       'extensions.bundle.invoke',
       { packageName: '@example/weather', method: 'forecast', args: { city: 'SH' } },
-      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
       { invokePersistent, invokeBundle },
     )).resolves.toEqual({ ok: 'bundle' })
     expect(invokeBundle).toHaveBeenCalledWith('@example/weather', 'forecast', { city: 'SH' })

@@ -743,7 +743,6 @@ describe('Controlled universal bridge mp.ui.openTaskForm({ code })', () => {
       undefined,
       undefined,
       undefined,
-      undefined,
       fakeRuntime as never,
     ) as { launchParams?: Record<string, string> }
 
@@ -798,7 +797,6 @@ describe('Controlled universal bridge mp.ui.openTaskForm({ code })', () => {
       undefined,
       undefined,
       undefined,
-      undefined,
       latestRuntime as never,
     ) as { launchParams?: Record<string, string> }
     expect(latestRes.launchParams).toEqual({ team_jotmo_id: 'core_dev' })
@@ -818,7 +816,6 @@ describe('Controlled universal bridge mp.ui.openTaskForm({ code })', () => {
           launchTeamRef: 'team-app-team.stale-ref',
           launchParams: { team_jotmo_id: 'core_dev', entry: 'team_detail' },
         },
-        undefined,
         undefined,
         undefined,
         undefined,

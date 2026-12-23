@@ -18,9 +18,9 @@ import { arkmeAuthStore } from './auth-store.js'
 export interface MessageSelectionTarget {
   item: ArkmeTimelineItem; sourceRef: string
   excerptSource?:import('../record-excerpt.js').RecordExcerptSource
-  excerptOrigin?:{kind:'recording'|'team_message'|'codex'|'dsh'|'call';itemRef:string}
+  excerptOrigin?:{kind:'recording'|'team_message'|'dsh'|'call';itemRef:string}
   /** Owner-local authority is never passed to ordinary Chat actions. */
-  selectionDomain?: 'transcript' | 'native' | 'codex'
+  selectionDomain?: 'transcript' | 'native'
   localMarkRef?: string
   /** Team-owned selection authority; never an ordinary Chat action reference. */
   cloudMarkRef?:string
@@ -164,7 +164,7 @@ export function ArkmeMessageTextSelectionToolbar({ replySourceRef, onReply, repl
   selfNote?: { sourceLabel: string; accountKey?: string } | undefined
   /** Embedded native chat may occupy only part of a full-window clipped iframe. */
   getViewport?: (() => { left: number; right: number; top: number; bottom: number }) | undefined
-  selectionDomain?: 'transcript' | 'native' | 'codex' | undefined
+  selectionDomain?: 'transcript' | 'native' | undefined
   replySourceRef?: string | undefined
   markStorage?: 'local' | 'cloud' | undefined
   markScopeControl?: ReactNode
@@ -372,7 +372,7 @@ export function ArkmeMessageTextSelectionToolbar({ replySourceRef, onReply, repl
   }
   const canReply = !!onReply && !!replyTarget && replyTarget.sourceRef === replySourceRef
     && replyTarget.item.status === 1 && (!!replyTarget.item.messageActionRef || !!replyTarget.cloudMarkRef
-      || ((selectionDomain === 'native' || selectionDomain === 'codex') && !!replyTarget.localMarkRef))
+      || (selectionDomain === 'native' && !!replyTarget.localMarkRef))
   const canForward = !!selfNote && !!accountKey && !!replyTarget && replyTarget.item.status === 1 && replyTarget.sourceRef === replySourceRef
   const find = () => {
     if (!stillValid(snapshot) || !replySourceRef) return
