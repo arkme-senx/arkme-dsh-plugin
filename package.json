@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.139",
+  "version": "3.0.140",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.139 更新",
-      "summary": "release: 聊天记录导入小程序宿主底座与桌面本地导入引擎（Phase 0 & 2）",
-      "publishedAt": "2026-12-23T12:48:15.077Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.139"
+      "title": "Arkme 插件 3.0.140 更新",
+      "summary": "release: Phase 2A team public memory (exactOptionalPropertyTypes fix)",
+      "publishedAt": "2026-12-23T13:59:17.328Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.140"
     },
     "localHistory": {
       "version": 1
