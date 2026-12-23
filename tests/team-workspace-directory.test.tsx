@@ -560,3 +560,71 @@ it('preserves concurrent page-2 pagination across read invalidation (R2-001), re
  expect(host.textContent).toContain('撤回后的权威新预览')
  expect(host.textContent).not.toContain('旧置顶预览')
 })
+
+it('serializes concurrent batch pin vs single-group authority outcomes (R3-002) and removes revoked ordinary + pinned rows from UI and cache (R3-003)', async () => {
+ const { recordTeamGroupReadConfirmed } = await import('../src/client/team-group-read-sync.js')
+ const { readTeamWorkspaceCache, resetTeamWorkspaceCache } = await import('../src/client/team-workspace-cache.js')
+ resetTeamWorkspaceCache({ clearPersisted: true })
+
+ const ordinaryGroup = { ...group, canonicalChatSourceKey: 'arkme-chat-v1.r3-ord', teamWorkspace: { ref: channel.teamRef, jotmoId: channel.jotmoId }, displayName: '普通待撤权群', latestPreview: '普通旧正文', unreadCount: 3, readSequence: 5, latestSequence: 8 }
+ const pinnedGroup = { ...group, sourceKey: 'pin-r3-scope', canonicalChatSourceKey: 'arkme-chat-v1.r3-pin', teamWorkspace: { ref: channel.teamRef, jotmoId: channel.jotmoId }, displayName: '置顶待撤权群', latestPreview: '置顶旧正文', unreadCount: 2, readSequence: 4, latestSequence: 6 }
+ const pinnedEntry = { kind: 'group' as const, key: 'r3-pin', activityAt: 400, source: pinnedGroup, entryKey: 'r3-pin-pref', entryRef: 'r3-pin-ref' }
+ const page1: TeamWorkspacePage = {
+  items: [{ kind: 'group', key: 'r3-ord', activityAt: 300, source: ordinaryGroup, entryKey: 'r3-ord-pref', entryRef: 'r3-ord-ref' }],
+  hasMore: false, complete: true, resetRequired: false, unavailableSources: [],
+ }
+ prefs['r3-pin-pref'] = { pinned: true, dismissed: false }
+ vi.spyOn(teamDirectoryPreferences, 'workspacePins').mockReturnValue([{ kind: 'group', ref: 'r3-pin-ref' } as never])
+
+ let batchCallNum = 0
+ let releaseStaleBatch: ((p: TeamWorkspacePage) => void) | undefined
+ call.mockImplementation(async (op, params) => {
+  if (op === 'team.app.workspace') return page1
+  if (op === 'team.app.workspace.request' && (params as { request?: { operation?: string; entries?: Array<{ ref: string }> } })?.request?.operation === 'resolve-entries') {
+   const refs = ((params as { request?: { entries?: Array<{ ref: string }> } })?.request?.entries ?? []).map(e => e.ref)
+   if (refs.includes('r3-ord-ref')) {
+    throw Object.assign(new Error('group forbidden'), { body: { code: 'team_group_forbidden' } })
+   }
+   if (refs.includes('r3-pin-ref')) {
+    batchCallNum += 1
+    // Call #1: initial batch pin resolve succeeds.
+    if (batchCallNum === 1) return { items: [pinnedEntry], hasMore: false, complete: true, resetRequired: false, unavailableSources: [] }
+    // Call #2: focus-triggered batch pin resolve is delayed (in flight).
+    if (batchCallNum === 2) return new Promise<TeamWorkspacePage>(resolve => { releaseStaleBatch = resolve })
+    // Call #3: newer single-group revalidation for pinned group reports group revocation (empty items).
+    return { items: [], hasMore: false, complete: true, resetRequired: false, unavailableSources: [] }
+   }
+  }
+  return { schemaVersion: 2, items: [], hasMore: false }
+ })
+
+ teamDirectoryPreferences.setWorkspaceAvailable('test:90', true)
+ await act(async () => root.render(<TeamWorkspaceDirectory accountKey="test:90" teamRef={channel.teamRef} channel={channel} onBack={() => {}} />))
+ expect(host.textContent).toContain('普通待撤权群')
+ expect(host.textContent).toContain('置顶待撤权群')
+
+ // R3-003: Single-group revalidation throws team_group_forbidden on ordinary row -> MUST remove ordinary row from UI AND L1 cache!
+ await act(async () => {
+  recordTeamGroupReadConfirmed('test:90', 'arkme-chat-v1.r3-ord', { readSequence: 6, scopeKey: 'personal' })
+  invalidateTeamWorkspace('test:90', 'arkme-chat-v1.r3-ord', 'read')
+  await Promise.resolve()
+ })
+ expect(host.textContent).not.toContain('普通待撤权群')
+ expect(readTeamWorkspaceCache('test:90', channel.jotmoId, channel.teamRef)?.rows).toHaveLength(0)
+
+ // R3-002: Start batch pin refresh (#2, delayed), then newer single-group revalidation (#3) revokes pinned group,
+ // then stale batch #2 finally resolves with old pinnedEntry -> MUST NOT resurrect revoked pinned group!
+ await act(async () => { window.dispatchEvent(new Event('focus')); await Promise.resolve() })
+ await act(async () => {
+  recordTeamGroupReadConfirmed('test:90', 'arkme-chat-v1.r3-pin', { readSequence: 5, scopeKey: 'personal' })
+  invalidateTeamWorkspace('test:90', 'arkme-chat-v1.r3-pin', 'read')
+  await Promise.resolve()
+ })
+ expect(host.textContent).not.toContain('置顶待撤权群')
+ await act(async () => {
+  releaseStaleBatch?.({ items: [pinnedEntry], hasMore: false, complete: true, resetRequired: false, unavailableSources: [] })
+  await Promise.resolve()
+ })
+ expect(host.textContent).not.toContain('置顶待撤权群')
+ expect(readTeamWorkspaceCache('test:90', channel.jotmoId, channel.teamRef)?.pinRows).toEqual([])
+})

@@ -693,13 +693,19 @@ function projectGroupUnreadForScope(input: {
 
   if (scopeConfirmed !== undefined && scopeConfirmed.latestSequence >= baseLatestSeq) {
     // Strict lexicographic freshness check on (latestSequence, readSequence):
-    // NEVER let a stale scopeConfirmed overwrite a base snapshot that has a strictly newer cursor at the same frontier.
+    // - NEVER let a stale scopeConfirmed overwrite a base snapshot with a strictly higher readSequence at the same frontier (R2-004).
+    // - DO allow a verified (`!needsRevalidate`) scopeConfirmed at the same (latestSequence, readSequence) to correct
+    //   an unverified/synthetic unreadCount or mention (R3-001).
     const scopeNewerFrontier = scopeConfirmed.latestSequence > baseLatestSeq
     const sameFrontier = scopeConfirmed.latestSequence === baseLatestSeq
     const baseStrictlyNewerCursor = sameFrontier && baseReadSeq > scopeConfirmed.readSequence
     const scopeStrictlyNewerCursor = sameFrontier && scopeConfirmed.readSequence > baseReadSeq
+    const sameCursorAuthoritativeCorrection = sameFrontier
+      && scopeConfirmed.readSequence === baseReadSeq
+      && !scopeConfirmed.needsRevalidate
+      && (scopeConfirmed.unreadCount !== baseUnread || (scopeConfirmed.mention !== undefined && !sameMention(scopeConfirmed.mention, baseMention)))
     const folderBaseWithoutCursor = sameFrontier && baseReadSeq === 0 && scopeConfirmed.readSequence > 0 && scopeConfirmed.unreadCount < baseUnread
-    if (!baseStrictlyNewerCursor && (scopeNewerFrontier || scopeStrictlyNewerCursor || folderBaseWithoutCursor)) {
+    if (!baseStrictlyNewerCursor && (scopeNewerFrontier || scopeStrictlyNewerCursor || sameCursorAuthoritativeCorrection || folderBaseWithoutCursor)) {
       latestSequence = Math.max(latestSequence, scopeConfirmed.latestSequence)
       unreadCount = scopeConfirmed.unreadCount
       if (scopeConfirmed.mention !== undefined) mention = scopeConfirmed.mention
@@ -733,7 +739,17 @@ function projectGroupUnreadForScope(input: {
     mention = { hasUnreadMention: false }
   }
 
-  return { readSequence, latestSequence, unreadCount, mention, usedScopeConfirmed }
+  // When projecting for non-optimistic persistence/snapshot (includeOptimistic=false), never synthesize a
+  // mismatched (advanced shared readSequence + stale unverified unreadCount) pair while this scope still
+  // awaits revalidation (R3-001); keep baseReadSeq until either full-frontier zero or scope-exact confirmation lands.
+  const scopeAwaitingRevalidate = scopeKey !== undefined && scopeKey !== 'personal'
+    && (scopeConfirmed === undefined || scopeConfirmed.needsRevalidate)
+    && unreadCount > 0
+  const effectiveReadSequence = !includeOptimistic && scopeAwaitingRevalidate && !usedScopeConfirmed
+    ? baseReadSeq
+    : readSequence
+
+  return { readSequence: effectiveReadSequence, latestSequence, unreadCount, mention, usedScopeConfirmed }
 }
 
 /**
@@ -783,11 +799,10 @@ export function projectTeamWorkspaceFolders(
         nextEffective = Math.min(projected.unreadCount, scopeConfirmed.effectiveUnread)
       } else if (group.muted === true) {
         // For muted groups, NEVER zero out server-authoritative effectiveUnread (e.g. unread @mention alert)
-        // when mention metadata is absent; only zero when an explicit fresher ACK confirms hasUnreadMention=false.
+        // when mention metadata is absent; when a fresher ACK explicitly confirms mention state, align with
+        // jotmo-chat/internal/chat/team_group_folders.go:627 (full unreadCount while mention remains unread, 0 once cleared).
         if (projected.usedScopeConfirmed && projected.mention !== undefined) {
-          nextEffective = projected.mention.hasUnreadMention
-            ? Math.min(projected.unreadCount, baseEffective > 0 ? baseEffective : projected.unreadCount)
-            : 0
+          nextEffective = projected.mention.hasUnreadMention ? projected.unreadCount : 0
         } else if (projected.unreadCount === baseUnread && projected.latestSequence === baseLastSeq) {
           nextEffective = baseEffective
         } else {

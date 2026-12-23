@@ -293,8 +293,8 @@ export function writeTeamWorkspaceCache(
   if (expectedGeneration !== undefined && expectedGeneration !== bucket.generation) return false
   const previous = bucket.entries.get(key)
   const source = data.source ?? 'foreground'
-  // Never let a background first-page prewarm overwrite a live foreground multi-page cache entry.
-  if (source === 'prewarm' && previous && !previous.fromPersisted && !previous.dirty && previous.source === 'foreground') {
+  // Never let a background first-page prewarm overwrite a live foreground cache (including a dirty multi-page window).
+  if (source === 'prewarm' && previous && !previous.fromPersisted && previous.source === 'foreground' && (!previous.dirty || previous.rows.length > data.rows.length)) {
     return false
   }
   const now = data.fetchedAt ?? Date.now()

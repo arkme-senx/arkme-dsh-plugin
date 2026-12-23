@@ -778,6 +778,72 @@ describe('end-to-end team group read sync across folders, L1/L2 workspace cache,
     const projectedClearedMention = projectTeamWorkspaceFolders(account, [mutedFolder(2, 1)], { includeOptimistic: true })
     expect(projectedClearedMention[0]?.groups[0]).toMatchObject({ unread: 1, effectiveUnread: 0 })
     expect(projectedClearedMention[0]?.effectiveUnread).toBe(0)
+
+    // R3-005: When muted group receives a new message with confirmed unread mention (latestSeq=22, unread=3, hasUnreadMention=true),
+    // effectiveUnread MUST equal full unreadCount (3) per jotmo-chat/internal/chat/team_group_folders.go:627, NOT clamped to old baseEffective (1).
+    recordTeamGroupReadConfirmed(account, 'arkme-chat-v1.muted-mention', {
+      readSequence: 19,
+      latestSequence: 22,
+      unreadCount: 3,
+      mention: { hasUnreadMention: true, unreadMentionKind: 'direct' },
+      scopeKey: 'team:team-m',
+    })
+    const projectedMentionExpanded = projectTeamWorkspaceFolders(account, [mutedFolder(2, 1)], { includeOptimistic: true })
+    expect(projectedMentionExpanded[0]?.groups[0]).toMatchObject({ unread: 3, effectiveUnread: 3, lastSeq: 22 })
+
+    // R3-001: Cross-device partial read advances shared cursor (readSeq=8 < latestSeq=10) BEFORE scope-exact revalidation lands.
+    // Even if a base snapshot was created/persisted before revalidation, once scope-exact authoritative result returns at the SAME
+    // readSequence=8 with corrected unreadCount=1 and mention=false, projection MUST update active conversation & persistence!
+    const rawBeforeCrossRead = delegatedGroupSource({
+      canonicalChatSourceKey: 'arkme-chat-v1.r3-same-cursor',
+      teamWorkspace: { ref: ch.teamRef, jotmoId: ch.jotmoId },
+      readSequence: 5,
+      latestSequence: 10,
+      unreadCount: 5,
+      hasUnreadMention: true,
+      unreadMentionKind: 'direct',
+    })
+    recordTeamGroupReadConfirmed(account, 'arkme-chat-v1.r3-same-cursor', { readSequence: 8, scopeKey: 'personal' })
+    // Non-optimistic persistence projection must NOT fabricate (readSeq=8 + stale unread=5) before scope revalidation.
+    const persistedBeforeReval = projectDelegatedSourceRead(account, rawBeforeCrossRead, { includeOptimistic: false })
+    expect(persistedBeforeReval).toMatchObject({ readSequence: 5, unreadCount: 5 })
+    // Even if a synthetic base had readSequence=8, unreadCount=5, authoritative scope-exact result at readSequence=8 corrects it.
+    const syntheticBase = { ...rawBeforeCrossRead, readSequence: 8, unreadCount: 5, hasUnreadMention: true as const }
+    recordTeamGroupReadConfirmed(account, 'arkme-chat-v1.r3-same-cursor', {
+      readSequence: 8,
+      latestSequence: 10,
+      unreadCount: 1,
+      mention: { hasUnreadMention: false },
+      scopeKey: 'team:team-m',
+    })
+    expect(projectDelegatedSourceRead(account, rawBeforeCrossRead, { includeOptimistic: true })).toMatchObject({
+      readSequence: 8,
+      unreadCount: 1,
+      hasUnreadMention: false,
+    })
+    expect(projectDelegatedSourceRead(account, syntheticBase, { includeOptimistic: true })).toMatchObject({
+      readSequence: 8,
+      unreadCount: 1,
+      hasUnreadMention: false,
+    })
+
+    // R3-004: Dirty multi-page foreground L1 cache MUST NOT be truncated by a late shorter first-page prewarm write.
+    const { markTeamWorkspaceCacheDirty } = await import('../src/client/team-workspace-cache.js')
+    const gA: TeamWorkspaceEntry = { kind: 'group', key: 'gA', activityAt: 200, entryKey: 'ekA', entryRef: 'erA', source: fresherBase }
+    const gB: TeamWorkspaceEntry = { kind: 'group', key: 'gB', activityAt: 100, entryKey: 'ekB', entryRef: 'erB', source: rawBeforeCrossRead }
+    writeTeamWorkspaceCache(account, ch.jotmoId, ch.teamRef, {
+      rows: [gA, gB],
+      page: { items: [gA, gB], hasMore: false, complete: true, resetRequired: false, unavailableSources: [] },
+      source: 'foreground',
+    })
+    markTeamWorkspaceCacheDirty(account, 'arkme-chat-v1.r2-g1', { readOnly: true })
+    const overwritten = writeTeamWorkspaceCache(account, ch.jotmoId, ch.teamRef, {
+      rows: [gA],
+      page: { items: [gA], hasMore: true, nextCursor: 'c2', complete: true, resetRequired: false, unavailableSources: [] },
+      source: 'prewarm',
+    })
+    expect(overwritten).toBe(false)
+    expect(readTeamWorkspaceCache(account, ch.jotmoId, ch.teamRef)?.rows).toHaveLength(2)
   })
 
   it('folds owned team groups by canonicalChatSourceKey and produces deterministic tie ordering', () => {
