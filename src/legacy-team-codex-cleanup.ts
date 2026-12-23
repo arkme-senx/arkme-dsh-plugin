@@ -27,6 +27,8 @@ export interface LegacyTeamCodexCleanupOptions {
   onBeforeHooksCommit?: () => void
   /** Optional deterministic test hook invoked right before deleting managed scripts. */
   onBeforeScriptsRemove?: () => void
+  /** Optional deterministic test hook invoked immediately before cleaning each audited UUID instance. */
+  onBeforeInstanceRemove?: (instanceId: string) => void
 }
 
 export interface LegacyTeamCodexCleanupReport {
@@ -38,13 +40,20 @@ export interface LegacyTeamCodexCleanupReport {
   reason?: string
 }
 
+interface PersistedV1ClaimApproval {
+  homeKey: string
+  instanceId: string
+  claimSha256: string
+}
+
 interface PersistedCleanupState {
   version: 1
   status: 'done' | 'retry'
   updatedAt: number
   hooksRemoved: number
   scriptsRemoved: number
-  cleanedV1HomeKeys?: string[]
+  /** Ephemeral instance-and-claim-bound retry approvals; never persisted once status reaches `done`. */
+  pendingV1Claims?: PersistedV1ClaimApproval[]
   reason?: string
 }
 
@@ -59,8 +68,9 @@ type LegacyHookMatch =
   | { kind: 'v2'; instanceId: string; homeKey: string }
 
 interface V1CoverageEvidence {
-  rootHookCleared: boolean
-  clearedInstanceIds: ReadonlySet<string>
+  rootHookClearedInThisRun: boolean
+  clearedInstanceIdsInThisRun: ReadonlySet<string>
+  approvedClaims: readonly PersistedV1ClaimApproval[]
 }
 
 interface InstanceBindingAudit {
@@ -84,6 +94,10 @@ const WINDOWS_ABS_RE = /^[a-zA-Z]:[\\/]/
 const LEGACY_BRIDGE_PATH_RE = /(?:^|\/)team-codex(?:\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}))?\/bridge\.py$/i
 const TOP_LEVEL_MANAGED_FILES = ['bridge.py', 'active.json', 'capture-lease.json'] as const
 const INSTANCE_MANAGED_FILES = ['bridge.py', 'control.json', 'claim.json'] as const
+
+function sha256Buffer(data: Buffer): string {
+  return createHash('sha256').update(data).digest('hex')
+}
 
 function stripTrailingSeparators(rawPath: string): string {
   if (rawPath === '') return rawPath
@@ -219,6 +233,70 @@ export function splitHookCommandTokens(command: string): string[] {
   return tokens
 }
 
+/**
+ * Lenient lexical word scanner for retained-command reference inspection.
+ * Preserves literal characters inside quotes (including POSIX `'"'"'` apostrophe splicing)
+ * while splitting on unquoted whitespace and shell operators (`&&`, `;`, `|`, etc.).
+ */
+function extractShellWordsLenient(command: string): string[] {
+  const words: string[] = []
+  let current = ''
+  let inWord = false
+  let quote: "'" | '"' | null = null
+
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null
+      } else {
+        current += ch
+      }
+      continue
+    }
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null
+      } else if (ch === '\\' && i + 1 < command.length && (command[i + 1] === '"' || command[i + 1] === '\\')) {
+        current += command[i + 1]!
+        i++
+      } else {
+        current += ch
+      }
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      inWord = true
+      continue
+    }
+    if (/\s|[;|&<>()`]/.test(ch)) {
+      if (inWord) {
+        words.push(current)
+        current = ''
+        inWord = false
+      }
+      continue
+    }
+    if (ch === '\\' && i + 1 < command.length && !WINDOWS_ABS_RE.test(current)) {
+      const next = command[i + 1]!
+      if (next === "'" || next === '"' || next === ' ') {
+        current += next
+        inWord = true
+        i++
+        continue
+      }
+    }
+    current += ch
+    inWord = true
+  }
+
+  if (inWord) {
+    words.push(current)
+  }
+  return words
+}
+
 function collectManagedLegacyRoots(legacyDir: string): string[] {
   const normalizedBase = WINDOWS_ABS_RE.test(legacyDir)
     ? stripTrailingSeparators(normalizeSlashes(legacyDir)).replace(/\/+/g, '/')
@@ -317,34 +395,52 @@ export function isLegacyTeamCodexHookCommand(command: string, legacyDir?: string
   return classifyLegacyTeamCodexHookCommand(command, legacyDir) !== null
 }
 
+function textReferencesManagedBridgeRoot(text: string, roots: readonly string[], legacyDir: string): boolean {
+  const normalized = normalizeSlashes(text).replace(/\/+/g, '/')
+  const caseInsensitive = isCaseInsensitivePath(normalized) || isCaseInsensitivePath(legacyDir)
+  const haystack = caseInsensitive ? normalized.toLowerCase() : normalized
+  for (const root of roots) {
+    const targetRoot = caseInsensitive ? root.toLowerCase() : root
+    const escapedRoot = targetRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const rootBridgeRe = new RegExp(
+      `(?:^|[\\s'"\`(/])${escapedRoot}(?:/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?/bridge\\.py(?:$|[\\s'"\`\\);|&<>])`,
+      caseInsensitive ? 'i' : '',
+    )
+    if (rootBridgeRe.test(haystack)) return true
+  }
+  return false
+}
+
 /**
  * Check whether a retained (non-removed) hook command still references a managed `bridge.py` script
- * inside `legacyDir` that `removeManagedScripts` would otherwise delete (e.g. compound shell commands or
- * non-target subcommands such as `enroll`). External unrelated `bridge.py` paths return false.
+ * inside `legacyDir` that `removeManagedScripts` would otherwise delete (e.g. compound shell commands,
+ * `bash -c` wrappers, or non-target subcommands such as `enroll`, including apostrophe-containing paths).
+ * External unrelated `bridge.py` paths return false.
  */
 function retainedCommandReferencesManagedBridge(command: string, legacyDir: string): boolean {
   if (!command.toLowerCase().includes('bridge.py')) return false
 
-  // Normalize POSIX `'"'"'` apostrophe splicing and slashes so quoted paths with spaces/apostrophes still match.
-  const variants = new Set<string>([
-    normalizeSlashes(command).replace(/\/+/g, '/'),
-    normalizeSlashes(command.replace(/'"'"'/g, "'").replace(/['"]/g, '')).replace(/\/+/g, '/'),
-  ])
-
   const roots = collectManagedLegacyRoots(legacyDir)
-  for (const variant of variants) {
-    const caseInsensitive = isCaseInsensitivePath(variant) || isCaseInsensitivePath(legacyDir)
-    const haystack = caseInsensitive ? variant.toLowerCase() : variant
-    for (const root of roots) {
-      const targetRoot = caseInsensitive ? root.toLowerCase() : root
-      const escapedRoot = targetRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-      const rootBridgeRe = new RegExp(
-        `${escapedRoot}(?:/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?/bridge\\.py(?:$|[\\s'"\`);|&<>])`,
-        caseInsensitive ? 'i' : '',
-      )
-      if (rootBridgeRe.test(haystack)) return true
+
+  // 1. Check leniently tokenized words (preserves literal apostrophes from POSIX `'"'"'` quoting).
+  for (const word of extractShellWordsLenient(command)) {
+    if (matchManagedBridgeScriptPath(word, legacyDir).matched) return true
+    // Also handle nested `bash -c "..."` payloads that themselves contain quoted commands.
+    if (word.toLowerCase().includes('bridge.py') && textReferencesManagedBridgeRoot(word, roots, legacyDir)) {
+      return true
+    }
+    if (word.toLowerCase().includes('bridge.py')) {
+      for (const nested of extractShellWordsLenient(word)) {
+        if (matchManagedBridgeScriptPath(nested, legacyDir).matched) return true
+      }
     }
   }
+
+  // 2. Fallback check on raw command and POSIX apostrophe-spliced text (without stripping literal apostrophes).
+  if (textReferencesManagedBridgeRoot(command, roots, legacyDir)) return true
+  const spliced = command.replace(/'"'"'/g, "'")
+  if (spliced !== command && textReferencesManagedBridgeRoot(spliced, roots, legacyDir)) return true
+
   return false
 }
 
@@ -372,8 +468,18 @@ function readPersistedState(statePath: string): PersistedCleanupState | undefine
     if (!isPlainObject(parsed)) return undefined
     if (parsed.version !== MIGRATION_VERSION) return undefined
     if (parsed.status !== 'done' && parsed.status !== 'retry') return undefined
-    const cleanedV1HomeKeys = Array.isArray(parsed.cleanedV1HomeKeys)
-      ? parsed.cleanedV1HomeKeys.filter((item): item is string => typeof item === 'string' && SHA256_HEX_RE.test(item))
+    const pendingV1Claims = parsed.status === 'retry' && Array.isArray(parsed.pendingV1Claims)
+      ? parsed.pendingV1Claims
+        .filter((item): item is PersistedV1ClaimApproval =>
+          isPlainObject(item)
+          && typeof item.homeKey === 'string' && SHA256_HEX_RE.test(item.homeKey)
+          && typeof item.instanceId === 'string' && UUID_DIR_RE.test(item.instanceId)
+          && typeof item.claimSha256 === 'string' && SHA256_HEX_RE.test(item.claimSha256))
+        .map(item => ({
+          homeKey: item.homeKey.toLowerCase(),
+          instanceId: item.instanceId.toLowerCase(),
+          claimSha256: item.claimSha256.toLowerCase(),
+        }))
       : undefined
     return {
       version: 1,
@@ -381,7 +487,7 @@ function readPersistedState(statePath: string): PersistedCleanupState | undefine
       updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0,
       hooksRemoved: typeof parsed.hooksRemoved === 'number' ? parsed.hooksRemoved : 0,
       scriptsRemoved: typeof parsed.scriptsRemoved === 'number' ? parsed.scriptsRemoved : 0,
-      ...(cleanedV1HomeKeys && cleanedV1HomeKeys.length > 0 ? { cleanedV1HomeKeys } : {}),
+      ...(pendingV1Claims && pendingV1Claims.length > 0 ? { pendingV1Claims } : {}),
       ...(typeof parsed.reason === 'string' ? { reason: parsed.reason } : {}),
     }
   } catch {
@@ -424,6 +530,103 @@ function isLegacyV1Claim(parsed: Record<string, unknown>): boolean {
   return typeof parsed.sessionId === 'string' && V1_SESSION_ID_RE.test(parsed.sessionId)
 }
 
+/**
+ * Capture instance-and-claim-bound retry approvals immediately after v1 hooks are committed out of `hooks.json`.
+ * Approvals are bound to `(homeKey, instanceId, claimSha256)` so a retry can finish cleaning these exact claims
+ * even after the hooks are already gone, without ever authorizing new or modified v1 claims created later.
+ */
+function captureNewV1ClaimApprovals(
+  legacyDir: string,
+  currentHomeKey: string,
+  removedV1RootHook: boolean,
+  removedV1InstanceIds: ReadonlySet<string>,
+): PersistedV1ClaimApproval[] {
+  if (!removedV1RootHook && removedV1InstanceIds.size === 0) return []
+  const legacyInspection = inspectPathNoFollow(legacyDir)
+  if (legacyInspection.state !== 'exists' || !legacyInspection.stat.isDirectory() || legacyInspection.stat.isSymbolicLink()) {
+    return []
+  }
+
+  let entries: Dirent<string>[]
+  try {
+    entries = readdirSync(legacyDir, { withFileTypes: true, encoding: 'utf8' })
+  } catch {
+    return []
+  }
+
+  const approvals: PersistedV1ClaimApproval[] = []
+  const normalizedHomeKey = currentHomeKey.toLowerCase()
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.isSymbolicLink() || !UUID_DIR_RE.test(entry.name)) continue
+    const normalizedId = entry.name.toLowerCase()
+    if (!removedV1RootHook && !removedV1InstanceIds.has(normalizedId)) continue
+    const claimPath = join(legacyDir, entry.name, 'claim.json')
+    const claimInspection = inspectPathNoFollow(claimPath)
+    if (
+      claimInspection.state !== 'exists'
+      || claimInspection.stat.isSymbolicLink()
+      || !claimInspection.stat.isFile()
+      || claimInspection.stat.size > MAX_CLAIM_FILE_BYTES
+    ) {
+      continue
+    }
+    try {
+      const claimBytes = readFileSync(claimPath)
+      const parsed: unknown = JSON.parse(claimBytes.toString('utf8'))
+      if (isPlainObject(parsed) && isLegacyV1Claim(parsed)) {
+        approvals.push({
+          homeKey: normalizedHomeKey,
+          instanceId: normalizedId,
+          claimSha256: sha256Buffer(claimBytes),
+        })
+      }
+    } catch {
+      // Unreadable claims are handled conservatively by auditInstanceBindings.
+    }
+  }
+  return approvals
+}
+
+function mergeV1ClaimApprovals(
+  existing: readonly PersistedV1ClaimApproval[],
+  added: readonly PersistedV1ClaimApproval[],
+): PersistedV1ClaimApproval[] {
+  const byKey = new Map<string, PersistedV1ClaimApproval>()
+  for (const item of [...existing, ...added]) {
+    byKey.set(`${item.homeKey}:${item.instanceId}:${item.claimSha256}`, item)
+  }
+  return Array.from(byKey.values())
+}
+
+function pruneStillPresentV1Approvals(
+  legacyDir: string,
+  approvals: readonly PersistedV1ClaimApproval[],
+): PersistedV1ClaimApproval[] {
+  if (approvals.length === 0) return []
+  const legacyInspection = inspectPathNoFollow(legacyDir)
+  if (legacyInspection.state !== 'exists' || !legacyInspection.stat.isDirectory() || legacyInspection.stat.isSymbolicLink()) {
+    return []
+  }
+  const actualById = new Map<string, string>()
+  try {
+    for (const entry of readdirSync(legacyDir, { withFileTypes: true, encoding: 'utf8' })) {
+      if (!entry.isDirectory() || entry.isSymbolicLink() || !UUID_DIR_RE.test(entry.name)) continue
+      const claimPath = join(legacyDir, entry.name, 'claim.json')
+      const st = inspectPathNoFollow(claimPath)
+      if (st.state === 'exists' && st.stat.isFile() && !st.stat.isSymbolicLink() && st.stat.size <= MAX_CLAIM_FILE_BYTES) {
+        try {
+          actualById.set(entry.name.toLowerCase(), sha256Buffer(readFileSync(claimPath)))
+        } catch {
+          // Ignore unreadable claim while pruning.
+        }
+      }
+    }
+  } catch {
+    return Array.from(approvals)
+  }
+  return approvals.filter(item => actualById.get(item.instanceId) === item.claimSha256)
+}
+
 function auditInstanceBindings(
   legacyDir: string,
   currentHomeKey: string,
@@ -446,8 +649,10 @@ function auditInstanceBindings(
     return { coveredInstanceIds, uncoveredInstanceIds, hasUnreadableClaim: true, instanceClaimSnapshots }
   }
 
+  const normalizedHomeKey = currentHomeKey.toLowerCase()
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.isSymbolicLink() || !UUID_DIR_RE.test(entry.name)) continue
+    const normalizedId = entry.name.toLowerCase()
     const claimPath = join(legacyDir, entry.name, 'claim.json')
     const claimInspection = inspectPathNoFollow(claimPath)
     if (claimInspection.state === 'missing') {
@@ -475,15 +680,23 @@ function auditInstanceBindings(
         continue
       }
       if (typeof parsed.homeKey === 'string' && SHA256_HEX_RE.test(parsed.homeKey.trim())) {
-        if (parsed.homeKey.trim().toLowerCase() === currentHomeKey.toLowerCase()) {
+        if (parsed.homeKey.trim().toLowerCase() === normalizedHomeKey) {
           coveredInstanceIds.add(entry.name)
         } else {
           uncoveredInstanceIds.add(entry.name)
         }
       } else if (isLegacyV1Claim(parsed)) {
         // Real v1 `connect()` wrote `{ sessionId, title, at }` with no `version` or `homeKey`.
-        // Require positive evidence that v1 hooks in this Codex home were cleaned before removing it.
-        if (v1Evidence.rootHookCleared || v1Evidence.clearedInstanceIds.has(entry.name.toLowerCase())) {
+        // Require either a v1 hook cleared in THIS run or an active retry approval matching this exact claim hash.
+        const claimSha256 = sha256Buffer(claimBytes)
+        const hasRetryApproval = v1Evidence.approvedClaims.some(
+          item => item.homeKey === normalizedHomeKey && item.instanceId === normalizedId && item.claimSha256 === claimSha256,
+        )
+        if (
+          v1Evidence.rootHookClearedInThisRun
+          || v1Evidence.clearedInstanceIdsInThisRun.has(normalizedId)
+          || hasRetryApproval
+        ) {
           coveredInstanceIds.add(entry.name)
         } else {
           uncoveredInstanceIds.add(entry.name)
@@ -499,6 +712,34 @@ function auditInstanceBindings(
   }
 
   return { coveredInstanceIds, uncoveredInstanceIds, hasUnreadableClaim, instanceClaimSnapshots }
+}
+
+function verifySingleInstanceSnapshot(
+  legacyDir: string,
+  instanceId: string,
+  expectedClaimBytes: Buffer | null,
+): boolean {
+  const subDir = join(legacyDir, instanceId)
+  const subInspection = inspectPathNoFollow(subDir)
+  if (subInspection.state === 'missing') {
+    return expectedClaimBytes === null
+  }
+  if (subInspection.state !== 'exists' || subInspection.stat.isSymbolicLink() || !subInspection.stat.isDirectory()) {
+    return false
+  }
+  const claimPath = join(subDir, 'claim.json')
+  const claimInspection = inspectPathNoFollow(claimPath)
+  if (expectedClaimBytes === null) {
+    return claimInspection.state === 'missing'
+  }
+  if (claimInspection.state !== 'exists' || claimInspection.stat.isSymbolicLink() || !claimInspection.stat.isFile()) {
+    return false
+  }
+  try {
+    return readFileSync(claimPath).equals(expectedClaimBytes)
+  } catch {
+    return false
+  }
 }
 
 function verifyInstanceBindingsUnchanged(legacyDir: string, audit: InstanceBindingAudit): boolean {
@@ -530,20 +771,7 @@ function verifyInstanceBindingsUnchanged(legacyDir: string, audit: InstanceBindi
 
   for (const [name, expectedBytes] of audit.instanceClaimSnapshots.entries()) {
     if (!currentUuidNames.has(name)) return false
-    const claimPath = join(legacyDir, name, 'claim.json')
-    const claimInspection = inspectPathNoFollow(claimPath)
-    if (expectedBytes === null) {
-      if (claimInspection.state !== 'missing') return false
-      continue
-    }
-    if (claimInspection.state !== 'exists' || claimInspection.stat.isSymbolicLink() || !claimInspection.stat.isFile()) {
-      return false
-    }
-    try {
-      if (!readFileSync(claimPath).equals(expectedBytes)) return false
-    } catch {
-      return false
-    }
+    if (!verifySingleInstanceSnapshot(legacyDir, name, expectedBytes)) return false
   }
 
   return true
@@ -577,17 +805,33 @@ function hasPendingManagedScripts(legacyDir: string): boolean {
 
 function removeManagedScripts(
   legacyDir: string,
-  options: { removeTopLevelBridge: boolean; allowedInstanceIds: ReadonlySet<string> },
-): { removed: number; failed: boolean } {
+  options: {
+    removeTopLevelBridge: boolean
+    allowedInstanceIds: ReadonlySet<string>
+    instanceClaimSnapshots: ReadonlyMap<string, Buffer | null>
+    onBeforeInstanceRemove?: (instanceId: string) => void
+  },
+): { removed: number; failed: boolean; concurrentBindingChange: boolean } {
   let removed = 0
   let failed = false
+  let concurrentBindingChange = false
   const legacyInspection = inspectPathNoFollow(legacyDir)
-  if (legacyInspection.state === 'missing') return { removed, failed }
-  if (legacyInspection.state === 'error') return { removed, failed: true }
-  if (!legacyInspection.stat.isDirectory() || legacyInspection.stat.isSymbolicLink()) return { removed, failed }
+  if (legacyInspection.state === 'missing') return { removed, failed, concurrentBindingChange }
+  if (legacyInspection.state === 'error') return { removed, failed: true, concurrentBindingChange }
+  if (!legacyInspection.stat.isDirectory() || legacyInspection.stat.isSymbolicLink()) {
+    return { removed, failed, concurrentBindingChange }
+  }
 
-  // 1. Clean ONLY audited, covered UUID instance directories first.
+  // 1. Clean ONLY audited, covered UUID instance directories, re-verifying each instance's claim snapshot right before touching it.
   for (const instanceId of options.allowedInstanceIds) {
+    options.onBeforeInstanceRemove?.(instanceId)
+    const expectedClaimBytes = options.instanceClaimSnapshots.get(instanceId) ?? null
+    if (!verifySingleInstanceSnapshot(legacyDir, instanceId, expectedClaimBytes)) {
+      concurrentBindingChange = true
+      failed = true
+      continue
+    }
+
     const subDir = join(legacyDir, instanceId)
     const subInspection = inspectPathNoFollow(subDir)
     if (subInspection.state === 'missing') continue
@@ -635,13 +879,25 @@ function removeManagedScripts(
     }
   }
 
-  // 2. Remove top-level runtime files; before unlinking shared bridge.py, re-verify no new unaudited UUID dir appeared.
-  let canRemoveBridge = options.removeTopLevelBridge
+  // 2. Before unlinking shared bridge.py, verify NO remaining/rebound/new UUID instance still holds managed artifacts or claims.
+  let canRemoveBridge = options.removeTopLevelBridge && !failed && !concurrentBindingChange
   if (canRemoveBridge) {
     try {
       for (const entry of readdirSync(legacyDir, { withFileTypes: true, encoding: 'utf8' })) {
-        if (UUID_DIR_RE.test(entry.name) && !options.allowedInstanceIds.has(entry.name)) {
+        if (!UUID_DIR_RE.test(entry.name)) continue
+        if (!options.allowedInstanceIds.has(entry.name)) {
           canRemoveBridge = false
+          concurrentBindingChange = true
+          failed = true
+          break
+        }
+        const subDir = join(legacyDir, entry.name)
+        const claimSt = inspectPathNoFollow(join(subDir, 'claim.json'))
+        const controlSt = inspectPathNoFollow(join(subDir, 'control.json'))
+        const bridgeSt = inspectPathNoFollow(join(subDir, 'bridge.py'))
+        if (claimSt.state !== 'missing' || controlSt.state !== 'missing' || bridgeSt.state !== 'missing') {
+          canRemoveBridge = false
+          concurrentBindingChange = true
           failed = true
           break
         }
@@ -671,7 +927,7 @@ function removeManagedScripts(
     }
   }
 
-  return { removed, failed }
+  return { removed, failed, concurrentBindingChange }
 }
 
 function verifyHooksSnapshotMatches(
@@ -719,7 +975,9 @@ export function runLegacyTeamCodexCleanup(options: LegacyTeamCodexCleanupOptions
   const hooksPath = join(codexDir, 'hooks.json')
 
   const previous = readPersistedState(statePath)
-  const cleanedV1HomeKeySet = new Set<string>(previous?.cleanedV1HomeKeys ?? [])
+  let pendingV1Claims: PersistedV1ClaimApproval[] = previous?.status === 'retry'
+    ? [...(previous.pendingV1Claims ?? [])]
+    : []
   const legacyDirInspection = inspectPathNoFollow(legacyDir)
   const legacyDirExists = legacyDirInspection.state === 'exists'
 
@@ -730,14 +988,14 @@ export function runLegacyTeamCodexCleanup(options: LegacyTeamCodexCleanupOptions
     hooksBackupPath?: string,
     scriptsRemoved = 0,
   ): LegacyTeamCodexCleanupReport => {
-    const cleanedV1HomeKeys = Array.from(cleanedV1HomeKeySet)
+    const remainingApprovals = pruneStillPresentV1Approvals(legacyDir, pendingV1Claims)
     persistState(options.stateDirectory, {
       version: MIGRATION_VERSION,
       status: 'retry',
       updatedAt: now(),
       hooksRemoved,
       scriptsRemoved,
-      ...(cleanedV1HomeKeys.length > 0 ? { cleanedV1HomeKeys } : {}),
+      ...(remainingApprovals.length > 0 ? { pendingV1Claims: remainingApprovals } : {}),
       reason,
     })
     return {
@@ -958,15 +1216,16 @@ export function runLegacyTeamCodexCleanup(options: LegacyTeamCodexCleanupOptions
     }
   }
 
-  // Compute current Codex homeKey so v1 retry recovery and v2 binding audit share the exact canonical key.
+  // Compute current Codex homeKey and snapshot exact claim-bound approvals ONLY AFTER hooks.json commit succeeded.
   let currentHomeKey: string
   try {
     currentHomeKey = computeCodexHomeKey(codexDir, codexDirInspection.state === 'exists')
   } catch {
     return makeRetry('codex-dir-access-error', true, hooksRemoved, hooksBackupPath, 0)
   }
-  if (removedV1RootHook) {
-    cleanedV1HomeKeySet.add(currentHomeKey)
+  if (removedV1RootHook || removedV1InstanceIds.size > 0) {
+    const newlyApproved = captureNewV1ClaimApprovals(legacyDir, currentHomeKey, removedV1RootHook, removedV1InstanceIds)
+    pendingV1Claims = mergeV1ClaimApprovals(pendingV1Claims, newlyApproved)
   }
 
   // If any retained hook still references our managed bridge.py, preserve managed scripts and request retry.
@@ -974,10 +1233,11 @@ export function runLegacyTeamCodexCleanup(options: LegacyTeamCodexCleanupOptions
     return makeRetry('retained-hook-references-bridge', true, hooksRemoved, hooksBackupPath, 0)
   }
 
-  // Step 2: Snapshot & audit instance bindings (both v2 `claim.json.homeKey` and v1 `claim.json` coverage).
+  // Step 2: Snapshot & audit instance bindings (v2 `claim.json.homeKey` + claim-bound v1 coverage).
   const bindingAudit = auditInstanceBindings(legacyDir, currentHomeKey, {
-    rootHookCleared: removedV1RootHook || cleanedV1HomeKeySet.has(currentHomeKey),
-    clearedInstanceIds: removedV1InstanceIds,
+    rootHookClearedInThisRun: removedV1RootHook,
+    clearedInstanceIdsInThisRun: removedV1InstanceIds,
+    approvedClaims: pendingV1Claims,
   })
   const hasUncoveredBindings = bindingAudit.uncoveredInstanceIds.size > 0 || bindingAudit.hasUnreadableClaim
 
@@ -990,35 +1250,41 @@ export function runLegacyTeamCodexCleanup(options: LegacyTeamCodexCleanupOptions
     return makeRetry('legacy-bindings-concurrent-modification', true, hooksRemoved, hooksBackupPath, 0)
   }
 
-  // Step 3: Remove ONLY audited covered instances and (when all bindings are covered) top-level bridge.py.
-  // Keep journal.sqlite (+ WAL/SHM) untouched on disk.
+  // Step 3: Remove ONLY audited covered instances (re-verifying each claim snapshot right before deletion)
+  // and top-level bridge.py when all bindings are covered and unchanged. Keep journal.sqlite untouched.
   const scriptResult = removeManagedScripts(legacyDir, {
     removeTopLevelBridge: !hasUncoveredBindings,
     allowedInstanceIds: bindingAudit.coveredInstanceIds,
+    instanceClaimSnapshots: bindingAudit.instanceClaimSnapshots,
+    ...(options.onBeforeInstanceRemove ? { onBeforeInstanceRemove: options.onBeforeInstanceRemove } : {}),
   })
+
+  if (scriptResult.concurrentBindingChange) {
+    return makeRetry('legacy-bindings-concurrent-modification', true, hooksRemoved, hooksBackupPath, scriptResult.removed)
+  }
 
   if (hasUncoveredBindings) {
     return makeRetry('uncovered-codex-home-binding', true, hooksRemoved, hooksBackupPath, scriptResult.removed)
   }
 
-  const finalStatus: 'done' | 'retry' = scriptResult.failed ? 'retry' : 'done'
-  const cleanedV1HomeKeys = Array.from(cleanedV1HomeKeySet)
+  if (scriptResult.failed) {
+    return makeRetry('managed-script-removal-partial', true, hooksRemoved, hooksBackupPath, scriptResult.removed)
+  }
+
+  // Completed cleanly: persist `done` WITHOUT retaining any ephemeral pendingV1Claims approvals (R3 F4).
   persistState(options.stateDirectory, {
     version: MIGRATION_VERSION,
-    status: finalStatus,
+    status: 'done',
     updatedAt: now(),
     hooksRemoved,
     scriptsRemoved: scriptResult.removed,
-    ...(cleanedV1HomeKeys.length > 0 ? { cleanedV1HomeKeys } : {}),
-    ...(scriptResult.failed ? { reason: 'managed-script-removal-partial' } : {}),
   })
 
   return {
-    status: finalStatus,
+    status: 'done',
     hooksRemoved,
     ...(hooksBackupPath ? { hooksBackupPath } : {}),
     scriptsRemoved: scriptResult.removed,
     hadLegacyState: legacyDirExists || hooksRemoved > 0,
-    ...(scriptResult.failed ? { reason: 'managed-script-removal-partial' } : {}),
   }
 }

@@ -589,11 +589,46 @@ describe('legacy team-codex cleanup migration', () => {
     expect(raced4.reason).toBe('legacy-bindings-concurrent-modification')
     expect(existsSync(bridgePath4)).toBe(true)
     expect(existsSync(join(inst4, 'claim.json'))).toBe(true)
+
+    // 5. R3 F2: Rebinding of a second audited claimless UUID instance mid-deletion loop
+    const root5 = makeTempDir()
+    const stateDir5 = join(root5, 'state')
+    const legacyDir5 = join(stateDir5, 'team-codex')
+    const codexDir5 = join(root5, '.codex')
+    const inst5a = join(legacyDir5, SAMPLE_UUID)
+    const inst5b = join(legacyDir5, SAMPLE_UUID_2)
+    mkdirSync(join(inst5a, 'inbox'), { recursive: true })
+    mkdirSync(join(inst5b, 'inbox'), { recursive: true })
+    mkdirSync(codexDir5, { recursive: true })
+    const bridgePath5 = join(legacyDir5, 'bridge.py')
+    writeFileSync(bridgePath5, '# legacy', 'utf8')
+    writeFileSync(join(inst5a, 'control.json'), '{"status":"pending"}', 'utf8')
+    writeFileSync(join(inst5b, 'control.json'), '{"status":"pending"}', 'utf8')
+    writeFileSync(join(inst5b, 'inbox', 'ev-1.json'), '{"k":1}', 'utf8')
+
+    let reboundInjected = false
+    const raced5 = runLegacyTeamCodexCleanup({
+      stateDirectory: stateDir5,
+      codexHome: codexDir5,
+      now: () => 8400,
+      onBeforeInstanceRemove: instanceId => {
+        if (!reboundInjected && instanceId === SAMPLE_UUID_2) {
+          reboundInjected = true
+          writeFileSync(join(inst5b, 'claim.json'), JSON.stringify({ version: 2, homeKey: OTHER_HOME_KEY }), 'utf8')
+        }
+      },
+    })
+    expect(raced5.status).toBe('retry')
+    expect(raced5.reason).toBe('legacy-bindings-concurrent-modification')
+    // Second instance's new claim, inbox, and shared bridge.py MUST be preserved
+    expect(existsSync(bridgePath5)).toBe(true)
+    expect(existsSync(join(inst5b, 'claim.json'))).toBe(true)
+    expect(existsSync(join(inst5b, 'inbox', 'ev-1.json'))).toBe(true)
   })
 
-  it('preserves bridge.py when a retained custom/compound or non-target hook still references it (R1 F6)', () => {
-    const root = makeTempDir()
-    const stateDir = join(root, 'state')
+  it('preserves bridge.py when a retained custom/compound or non-target hook still references it, including apostrophe paths (R1 F6, R3 F1)', () => {
+    const root = makeTempDir("arkme-o'neil-")
+    const stateDir = join(root, "o'neil state")
     const legacyDir = join(stateDir, 'team-codex')
     const codexDir = join(root, '.codex')
     mkdirSync(legacyDir, { recursive: true })
@@ -601,10 +636,12 @@ describe('legacy team-codex cleanup migration', () => {
     const bridgePath = join(legacyDir, 'bridge.py')
     writeFileSync(bridgePath, '# legacy', 'utf8')
 
+    // POSIX shlex.quote style escaping for paths containing apostrophes (`'"'"'`)
+    const shlexBridge = `'${bridgePath.replace(/'/g, `'"'"'`)}'`
     const hooksPath = join(codexDir, 'hooks.json')
-    const compoundCmd = `python3 '${bridgePath}' record && echo ok`
-    const enrollCmd = `'/usr/bin/python3' '${bridgePath}' enroll 123`
-    const removableLegacyCmd = `'/usr/bin/python3' '${bridgePath}' record`
+    const compoundCmd = `python3 ${shlexBridge} record && echo ok`
+    const enrollCmd = `'/usr/bin/python3' ${shlexBridge} enroll 123`
+    const removableLegacyCmd = `'/usr/bin/python3' ${shlexBridge} record`
 
     writeFileSync(hooksPath, JSON.stringify({
       hooks: {
@@ -628,6 +665,104 @@ describe('legacy team-codex cleanup migration', () => {
     expect(updated.hooks.UserPromptSubmit).toEqual([{ hooks: [{ type: 'command', command: compoundCmd }] }])
     expect(updated.hooks.Stop).toEqual([{ hooks: [{ type: 'command', command: enrollCmd }] }])
     expect(existsSync(bridgePath)).toBe(true)
+  })
+
+  it('persists claim-bound instance v1 retry approval across retries and revokes approvals after done (R3 F3, R3 F4)', () => {
+    // Part A (R3 F3): Instance-level v1 hook removed -> blocked by retained compound hook -> unblocked on retry -> completes done
+    const rootA = makeTempDir()
+    const stateDirA = join(rootA, 'state')
+    const legacyDirA = join(stateDirA, 'team-codex')
+    const instDirA = join(legacyDirA, SAMPLE_UUID)
+    const codexDirA = join(rootA, '.codex')
+    mkdirSync(instDirA, { recursive: true })
+    mkdirSync(codexDirA, { recursive: true })
+
+    const instBridgeA = join(instDirA, 'bridge.py')
+    writeFileSync(instBridgeA, '#!/usr/bin/env python3\n', 'utf8')
+    writeFileSync(join(instDirA, 'claim.json'), JSON.stringify({
+      sessionId: 'sess_instance_v1_001',
+      title: 'instance v1 task',
+      at: 1700000001000,
+    }), 'utf8')
+    const hooksPathA = join(codexDirA, 'hooks.json')
+    writeFileSync(hooksPathA, JSON.stringify({
+      hooks: {
+        Stop: [
+          { hooks: [{ type: 'command', command: `'/usr/bin/python3' '${instBridgeA}' record` }] },
+          { hooks: [{ type: 'command', command: `python3 '${instBridgeA}' record && echo custom` }] },
+        ],
+      },
+    }, null, 2))
+
+    const run1 = runLegacyTeamCodexCleanup({ stateDirectory: stateDirA, codexHome: codexDirA, now: () => 9100 })
+    expect(run1.status).toBe('retry')
+    expect(run1.reason).toBe('retained-hook-references-bridge')
+    expect(run1.hooksRemoved).toBe(1)
+    expect(existsSync(instBridgeA)).toBe(true)
+    expect(existsSync(join(instDirA, 'claim.json'))).toBe(true)
+
+    // User removes the custom compound hook; hooks.json now has NO v1 hook left, yet retry completes via claim-bound approval
+    writeFileSync(hooksPathA, JSON.stringify({ hooks: {} }, null, 2))
+    const run2 = runLegacyTeamCodexCleanup({ stateDirectory: stateDirA, codexHome: codexDirA, now: () => 9200 })
+    expect(run2.status).toBe('done')
+    expect(existsSync(instBridgeA)).toBe(false)
+    expect(existsSync(instDirA)).toBe(false)
+
+    // Part B (R3 F4): After HOME A finishes done, an old client creates a new v1 claim in HOME B;
+    // HOME A restarting MUST NOT reuse historical approval to delete HOME B's new v1 claim or shared bridge.py!
+    const rootB = makeTempDir()
+    const stateDirB = join(rootB, 'state')
+    const legacyDirB = join(stateDirB, 'team-codex')
+    const instA = join(legacyDirB, SAMPLE_UUID)
+    const codexHomeA = join(rootB, '.codex-a')
+    const codexHomeB = join(rootB, '.codex-b')
+    mkdirSync(instA, { recursive: true })
+    mkdirSync(codexHomeA, { recursive: true })
+    mkdirSync(codexHomeB, { recursive: true })
+
+    const sharedBridgeB = join(legacyDirB, 'bridge.py')
+    writeFileSync(sharedBridgeB, '#!/usr/bin/env python3\n', 'utf8')
+    writeFileSync(join(instA, 'claim.json'), JSON.stringify({
+      sessionId: 'sess_home_a_0001',
+      title: 'home A v1',
+      at: 1700000002000,
+    }), 'utf8')
+    writeFileSync(join(codexHomeA, 'hooks.json'), JSON.stringify({
+      hooks: { Stop: [{ hooks: [{ type: 'command', command: `'/usr/bin/python3' '${sharedBridgeB}' record` }] }] },
+    }, null, 2))
+
+    const homeADone = runLegacyTeamCodexCleanup({ stateDirectory: stateDirB, codexHome: codexHomeA, now: () => 9300 })
+    expect(homeADone.status).toBe('done')
+    expect(existsSync(sharedBridgeB)).toBe(false)
+
+    // Later, an older client in HOME B recreates shared bridge.py + a new v1 instance + hook in HOME B
+    const instB = join(legacyDirB, SAMPLE_UUID_2)
+    mkdirSync(join(instB, 'inbox'), { recursive: true })
+    writeFileSync(sharedBridgeB, '#!/usr/bin/env python3\n', 'utf8')
+    writeFileSync(join(instB, 'claim.json'), JSON.stringify({
+      sessionId: 'sess_home_b_0002',
+      title: 'home B v1',
+      at: 1700000003000,
+    }), 'utf8')
+    writeFileSync(join(instB, 'inbox', 'ev-b.json'), '{}', 'utf8')
+    writeFileSync(join(codexHomeB, 'hooks.json'), JSON.stringify({
+      hooks: { Stop: [{ hooks: [{ type: 'command', command: `'/usr/bin/python3' '${sharedBridgeB}' record` }] }] },
+    }, null, 2))
+
+    // HOME A restarts: MUST NOT delete HOME B's v1 claim, inbox, or shared bridge.py!
+    const homeARevisit = runLegacyTeamCodexCleanup({ stateDirectory: stateDirB, codexHome: codexHomeA, now: () => 9400 })
+    expect(homeARevisit.status).toBe('retry')
+    expect(homeARevisit.reason).toBe('uncovered-codex-home-binding')
+    expect(existsSync(sharedBridgeB)).toBe(true)
+    expect(existsSync(join(instB, 'claim.json'))).toBe(true)
+    expect(existsSync(join(instB, 'inbox', 'ev-b.json'))).toBe(true)
+
+    // Finally, HOME B runs cleanup and completes cleanly
+    const homeBDone = runLegacyTeamCodexCleanup({ stateDirectory: stateDirB, codexHome: codexHomeB, now: () => 9500 })
+    expect(homeBDone.status).toBe('done')
+    expect(homeBDone.hooksRemoved).toBe(1)
+    expect(existsSync(sharedBridgeB)).toBe(false)
+    expect(existsSync(instB)).toBe(false)
   })
 
   it('never executes startup cleanup under Vitest even when CODEX_HOME is inherited, unless explicitly opted in (R1 F5)', async () => {
