@@ -1,17 +1,27 @@
 // PARITY_SPEC: docs/feature-parity/dingtalk-chat-archive.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type {
-  ArkmeDingTalkArchiveAttachment,
-  ArkmeDingTalkArchiveChat,
-  ArkmeDingTalkArchiveDownloadChunkResult,
-  ArkmeDingTalkArchiveMessage,
-  ArkmeDingTalkArchivePage,
+import {
+  dingTalkImageMimeTypeForName,
+  type ArkmeDingTalkArchiveAttachment,
+  type ArkmeDingTalkArchiveChat,
+  type ArkmeDingTalkArchiveDownloadChunkResult,
+  type ArkmeDingTalkArchiveMessage,
+  type ArkmeDingTalkArchivePage,
+  type ArkmeDingTalkArchiveTarget,
 } from '../dingtalk-archive-contract.js'
+import type { ArkmeContentBlock } from '../types.js'
 import { callArkme } from './api.js'
 import {
-  dingTalkImportingPercent,
-  isDingTalkImportStalled,
+  ArkmeMediaPreview,
+  arkmeContentMediaUrl,
+  openSessionAttachmentPreview,
+} from './ArkmeRichContent.js'
+import { closeAttachmentPreviewSource } from './attachment-preview-window.js'
+import type { ArkmeMediaAccess } from './media-access.js'
+import {
+  dingTalkArchiveDirectoryStore,
+  useDingTalkArchiveDirectory,
   useDingTalkArchiveSummary,
 } from './dingtalk-archive-store.js'
 
@@ -70,17 +80,6 @@ function sameCalendarDay(a: Date, b: Date): boolean {
   return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate()
 }
 
-function formatListTime(ts: number): string {
-  if (ts <= 0) return ''
-  const date = new Date(ts)
-  const now = new Date()
-  if (sameCalendarDay(date, now)) return clockFormatter.format(date)
-  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1)
-  if (sameCalendarDay(date, yesterday)) return `昨天 ${clockFormatter.format(date)}`
-  if (date.getFullYear() === now.getFullYear()) return shortMonthDayFormatter.format(date)
-  return dayFormatter.format(date)
-}
-
 function formatDividerTime(ts: number): string {
   if (ts <= 0) return ''
   const date = new Date(ts)
@@ -95,7 +94,7 @@ function formatDividerTime(ts: number): string {
 
 function avatarColor(seed: string): string {
   let hash = 0
-  for (let i = 0; i < seed.length; i++) {
+  for (let i = 0; i < seed.length; i += 1) {
     hash = ((hash << 5) - hash + seed.charCodeAt(i)) | 0
   }
   return AVATAR_PALETTE[Math.abs(hash) % AVATAR_PALETTE.length]!
@@ -106,18 +105,6 @@ function avatarInitial(name: string, fallback = '聊'): string {
   if (!trimmed) return fallback
   const first = Array.from(trimmed)[0]
   return (first || fallback).toUpperCase()
-}
-
-function formatChatPreview(chat: ArkmeDingTalkArchiveChat): string {
-  const base = chat.lastText?.trim()
-    || (chat.lastTyp && chat.lastTyp !== 'text' ? `[${TYPE_LABELS[chat.lastTyp] || '消息'}]` : '')
-  if (base === '') {
-    return `${formatCount(chat.count)} 条记录`
-  }
-  if (chat.kind === 'group' && chat.lastSender && chat.lastSender.trim() !== '') {
-    return `${chat.lastSender.trim()}: ${base}`
-  }
-  return base
 }
 
 function messageKey(msg: Pick<ArkmeDingTalkArchiveMessage, 'scope' | 'cid' | 'mid'>): string {
@@ -132,13 +119,17 @@ function safeErrorText(error: unknown): string {
 }
 
 function isStaleError(error: unknown): boolean {
-  return error instanceof Error && (error.message.includes('从头刷新') || error.message.includes('已变化'))
+  const code = typeof error === 'object' && error !== null && 'code' in error && typeof (error as { code?: unknown }).code === 'string'
+    ? (error as { code: string }).code
+    : ''
+  return code === 'dingtalk-archive-stale'
+    || (error instanceof Error && (error.message.includes('从头刷新') || error.message.includes('已变化')))
 }
 
 function decodeBase64(b64: string): Uint8Array {
   const binary = atob(b64)
   const out = new Uint8Array(binary.length)
-  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i)
+  for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i)
   return out
 }
 
@@ -152,6 +143,36 @@ function sanitizeFilename(name: string): string {
     .replace(/[\\/:*?"<>|\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, '_')
     .replace(/^[\s.]+|[\s.]+$/g, '')
     .slice(0, 180) || '钉钉附件'
+}
+
+function dingTalkMediaUrl(mediaRef: string): string {
+  return arkmeContentMediaUrl({
+    kind: 'image',
+    mediaRef,
+    fileName: 'dingtalk-image',
+    mimeType: 'image/jpeg',
+    size: 0,
+    sortOrder: 0,
+  })
+}
+
+function makeDingTalkImageBlock(
+  msg: Pick<ArkmeDingTalkArchiveMessage, 'scope' | 'cid' | 'mid'>,
+  att: ArkmeDingTalkArchiveAttachment,
+  index: number,
+  sortOrder: number,
+): ArkmeContentBlock {
+  const mediaRef = att.previewMediaRef ?? ''
+  return {
+    kind: 'image',
+    mediaRef,
+    originalRef: mediaRef,
+    fileName: sanitizeFilename(att.name || '钉钉图片'),
+    mimeType: dingTalkImageMimeTypeForName(att.name) ?? 'image/jpeg',
+    size: att.size,
+    sortOrder,
+    attachmentUid: `${msg.scope}:${msg.cid}:${msg.mid}:${att.sha256}:${String(index)}`,
+  }
 }
 
 /**
@@ -255,31 +276,38 @@ function AttachmentFileCard({ item, isSelf }: { item: ArkmeDingTalkArchiveAttach
         merged.set(chunk, pos)
         pos += chunk.length
       }
-      const digest = await sha256Hex(merged)
+      const actual = await sha256Hex(merged)
       if (controller.signal.aborted) return
-      if (digest !== item.sha256) throw new Error('附件完整性校验失败，未保存')
-      const blob = new Blob([merged], { type: 'application/octet-stream' })
+      if (actual !== item.sha256) throw new Error('附件校验失败，未保存')
+      const blob = new Blob([merged])
       const url = URL.createObjectURL(blob)
       const anchor = document.createElement('a')
       anchor.href = url
       anchor.download = sanitizeFilename(item.name)
+      document.body.appendChild(anchor)
       anchor.click()
-      window.setTimeout(() => URL.revokeObjectURL(url), 1_000)
-    } catch (err) {
-      if (!controller.signal.aborted) setError(safeErrorText(err))
+      anchor.remove()
+      setTimeout(() => URL.revokeObjectURL(url), 60_000)
+    } catch (caught) {
+      if (!controller.signal.aborted) setError(safeErrorText(caught))
     } finally {
-      if (!controller.signal.aborted) setDownloading(false)
+      setDownloading(false)
     }
   }
 
   return (
     <div
+      data-arkme-dingtalk-attachment={item.sha256 || item.name}
       style={{
         marginTop: 8,
-        padding: '8px 10px',
+        padding: '9px 11px',
         borderRadius: 10,
-        background: isSelf ? 'rgba(255, 255, 255, 0.72)' : 'rgba(15, 23, 42, 0.04)',
-        border: '1px solid rgba(15, 23, 42, 0.07)',
+        border: isSelf
+          ? '1px solid rgba(15, 23, 42, 0.10)'
+          : '1px solid var(--arkme-border-subtle, rgba(15, 23, 42, 0.09))',
+        background: isSelf
+          ? 'rgba(255, 255, 255, 0.72)'
+          : 'var(--arkme-surface-subtle, rgba(15, 23, 42, 0.03))',
         display: 'flex',
         flexDirection: 'column',
         gap: 4,
@@ -287,43 +315,26 @@ function AttachmentFileCard({ item, isSelf }: { item: ArkmeDingTalkArchiveAttach
         maxWidth: 320,
       }}
     >
-      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-        <span
-          aria-hidden
-          style={{
-            width: 34,
-            height: 34,
-            borderRadius: 8,
-            background: 'rgba(22, 132, 252, 0.12)',
-            color: '#1684fc',
-            display: 'inline-flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            fontSize: 15,
-            flexShrink: 0,
-          }}
-        >
-          📎
-        </span>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
         <div style={{ minWidth: 0, flex: 1 }}>
-          <div style={{ fontSize: 12.5, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--arkme-text-primary, #0f172a)' }}>
-            {item.name}
+          <div style={{ fontSize: 12.5, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            📎 {item.name || '附件'}
           </div>
-          <div style={{ fontSize: 11, color: 'var(--arkme-text-secondary, #64748b)', marginTop: 1 }}>
-            {item.size > 0 ? formatSize(item.size) : '原件'}
-            {!item.available && ` · ${item.reason || '未取得原件'}`}
+          <div style={{ fontSize: 11, color: 'var(--arkme-text-secondary, #64748b)', marginTop: 2 }}>
+            {item.size > 0 ? formatSize(item.size) : '原件信息'}
+            {item.reason ? ` · ${item.reason}` : ''}
           </div>
         </div>
-        {item.available && (
+        {item.available ? (
           <button
             type="button"
             disabled={downloading}
             onClick={() => { void handleDownload() }}
             style={{
-              padding: '3px 9px',
+              padding: '4px 10px',
               borderRadius: 6,
               border: '1px solid rgba(22, 132, 252, 0.35)',
-              background: '#ffffff',
+              background: 'rgba(22, 132, 252, 0.10)',
               color: '#1684fc',
               fontSize: 11.5,
               fontWeight: 500,
@@ -331,11 +342,135 @@ function AttachmentFileCard({ item, isSelf }: { item: ArkmeDingTalkArchiveAttach
               flexShrink: 0,
             }}
           >
-            {downloading ? '校验中…' : '下载原件'}
+            {downloading ? '下载中…' : '下载原件'}
           </button>
+        ) : (
+          <span
+            style={{
+              fontSize: 11,
+              color: item.pending ? '#b45309' : 'var(--arkme-text-secondary, #64748b)',
+              flexShrink: 0,
+            }}
+          >
+            {item.pending ? '待核验' : '不可下载'}
+          </span>
         )}
       </div>
-      {error !== '' && <div role="alert" style={{ fontSize: 11, color: '#dc2626' }}>{error}</div>}
+      {error !== '' && (
+        <div style={{ fontSize: 11, color: '#dc2626' }}>{error}</div>
+      )}
+    </div>
+  )
+}
+
+function DingTalkInlineImage({
+  item,
+  block,
+  isSelf,
+  onOpenPreview,
+}: {
+  item: ArkmeDingTalkArchiveAttachment
+  block: ArkmeContentBlock
+  isSelf: boolean
+  onOpenPreview: (block: ArkmeContentBlock, imageEl?: HTMLImageElement) => void
+}) {
+  const containerRef = useRef<HTMLDivElement | null>(null)
+  const imageRef = useRef<HTMLImageElement | null>(null)
+  const [inView, setInView] = useState(() => typeof IntersectionObserver === 'undefined')
+  const [loaded, setLoaded] = useState(false)
+  const [failed, setFailed] = useState(false)
+
+  useEffect(() => {
+    setLoaded(false)
+    setFailed(false)
+  }, [block.mediaRef])
+
+  useEffect(() => {
+    if (inView || typeof IntersectionObserver === 'undefined') return
+    const node = containerRef.current
+    if (!node) {
+      setInView(true)
+      return
+    }
+    const observer = new IntersectionObserver(
+      entries => {
+        if (entries.some(entry => entry.isIntersecting)) {
+          setInView(true)
+          observer.disconnect()
+        }
+      },
+      { rootMargin: '240px 0px' },
+    )
+    observer.observe(node)
+    return () => { observer.disconnect() }
+  }, [inView])
+
+  if (failed || !block.mediaRef) {
+    return <AttachmentFileCard item={item} isSelf={isSelf} />
+  }
+
+  const src = dingTalkMediaUrl(block.mediaRef)
+
+  return (
+    <div
+      ref={containerRef}
+      data-sensitive="true"
+      data-sentry-block="true"
+      data-arkme-dingtalk-image-preview={item.sha256}
+      style={{ marginTop: 6 }}
+    >
+      <button
+        type="button"
+        aria-label={`预览图片 ${sanitizeFilename(item.name)}`}
+        onClick={() => onOpenPreview(block, imageRef.current ?? undefined)}
+        style={{
+          display: 'block',
+          padding: 0,
+          border: '1px solid rgba(15, 23, 42, 0.08)',
+          borderRadius: 10,
+          overflow: 'hidden',
+          background: 'rgba(15, 23, 42, 0.04)',
+          cursor: 'zoom-in',
+          minWidth: loaded ? undefined : 140,
+          minHeight: loaded ? undefined : 110,
+          maxWidth: 260,
+        }}
+      >
+        {inView ? (
+          <img
+            ref={imageRef}
+            src={src}
+            alt={sanitizeFilename(item.name)}
+            loading="lazy"
+            decoding="async"
+            onLoad={() => setLoaded(true)}
+            onError={() => setFailed(true)}
+            style={{
+              display: 'block',
+              maxWidth: 260,
+              maxHeight: 260,
+              width: 'auto',
+              height: 'auto',
+              objectFit: 'contain',
+              opacity: loaded ? 1 : 0.01,
+              transition: 'opacity 140ms ease',
+            }}
+          />
+        ) : (
+          <span
+            style={{
+              display: 'grid',
+              placeItems: 'center',
+              width: 160,
+              height: 110,
+              fontSize: 11.5,
+              color: 'var(--arkme-text-secondary, #64748b)',
+            }}
+          >
+            图片加载中…
+          </span>
+        )}
+      </button>
     </div>
   )
 }
@@ -346,6 +481,8 @@ function ChatBubbleRow({
   showSender,
   highlighted,
   showContextAction,
+  imageBlocksByKey,
+  onOpenImagePreview,
   onJumpContext,
 }: {
   item: ArkmeDingTalkArchiveMessage
@@ -353,13 +490,18 @@ function ChatBubbleRow({
   showSender: boolean
   highlighted: boolean
   showContextAction: boolean
-  onJumpContext: (target: { scope: string; cid: string; around: string; chatName: string }) => void
+  imageBlocksByKey: ReadonlyMap<string, ArkmeContentBlock>
+  onOpenImagePreview: (block: ArkmeContentBlock, imageEl?: HTMLImageElement) => void
+  onJumpContext: (target: { scope: string; cid: string; around: string; chatName: string; kind: ArkmeDingTalkArchiveMessage['kind'] }) => void
 }) {
   const [expanded, setExpanded] = useState(false)
   const longText = item.text.length > 800 && !expanded
   const displayText = longText ? `${item.text.slice(0, 800)}…` : item.text
   const typeLabel = TYPE_LABELS[item.typ] || '消息'
   const senderLabel = item.sender || '未知发言人'
+  const hasPreviewableImage = item.attachments.some((att, idx) =>
+    Boolean(att.previewMediaRef && imageBlocksByKey.has(`${item.scope}:${item.cid}:${item.mid}:${att.sha256}:${String(idx)}`)),
+  )
 
   return (
     <div
@@ -432,15 +574,28 @@ function ChatBubbleRow({
                   </button>
                 )}
               </div>
-            ) : (
+            ) : !hasPreviewableImage ? (
               <div style={{ fontSize: 13, color: 'var(--arkme-text-secondary, #64748b)' }}>
                 [{typeLabel}]{item.display === 'placeholder' ? ' 仅保留消息类型' : ''}
               </div>
-            )}
+            ) : null}
 
-            {item.attachments.map((att, index) => (
-              <AttachmentFileCard key={`${att.sha256 || att.name}-${index}`} item={att} isSelf={isSelf} />
-            ))}
+            {item.attachments.map((att, index) => {
+              const blockKey = `${item.scope}:${item.cid}:${item.mid}:${att.sha256}:${String(index)}`
+              const imageBlock = imageBlocksByKey.get(blockKey)
+              if (imageBlock !== undefined) {
+                return (
+                  <DingTalkInlineImage
+                    key={blockKey}
+                    item={att}
+                    block={imageBlock}
+                    isSelf={isSelf}
+                    onOpenPreview={onOpenImagePreview}
+                  />
+                )
+              }
+              return <AttachmentFileCard key={`${att.sha256 || att.name}-${index}`} item={att} isSelf={isSelf} />
+            })}
 
             <div
               style={{
@@ -455,12 +610,12 @@ function ChatBubbleRow({
                 fontVariantNumeric: 'tabular-nums',
               }}
             >
-              {item.typ !== 'text' && item.typ !== 'file' && <span>{typeLabel}</span>}
+              {item.typ !== 'text' && item.typ !== 'file' && !(item.typ === 'image' && hasPreviewableImage) && <span>{typeLabel}</span>}
               {item.forwardCount !== undefined && item.forwardCount > 0 && <span>转发 {formatCount(item.forwardCount)} 项</span>}
               {item.replyTo && (
                 <button
                   type="button"
-                  onClick={() => onJumpContext({ scope: item.scope, cid: item.cid, around: item.replyTo!, chatName: item.chat })}
+                  onClick={() => onJumpContext({ scope: item.scope, cid: item.cid, around: item.replyTo!, chatName: item.chat, kind: item.kind })}
                   style={{ border: 'none', background: 'none', color: '#1684fc', cursor: 'pointer', padding: 0, fontSize: 11 }}
                 >
                   查看引用
@@ -469,7 +624,7 @@ function ChatBubbleRow({
               {showContextAction && (
                 <button
                   type="button"
-                  onClick={() => onJumpContext({ scope: item.scope, cid: item.cid, around: item.mid, chatName: item.chat })}
+                  onClick={() => onJumpContext({ scope: item.scope, cid: item.cid, around: item.mid, chatName: item.chat, kind: item.kind })}
                   style={{ border: 'none', background: 'none', color: '#1684fc', cursor: 'pointer', padding: 0, fontSize: 11 }}
                 >
                   查看上下文
@@ -489,14 +644,14 @@ function GlobalSearchHitCard({
   onOpenContext,
 }: {
   item: ArkmeDingTalkArchiveMessage
-  onOpenContext: (target: { scope: string; cid: string; around: string; chatName: string }) => void
+  onOpenContext: (item: ArkmeDingTalkArchiveMessage) => void
 }) {
   const typeLabel = TYPE_LABELS[item.typ] || '消息'
   return (
     <button
       type="button"
       data-arkme-dingtalk-message={item.mid}
-      onClick={() => onOpenContext({ scope: item.scope, cid: item.cid, around: item.mid, chatName: item.chat })}
+      onClick={() => onOpenContext(item)}
       style={{
         width: '100%',
         textAlign: 'left',
@@ -525,26 +680,21 @@ function GlobalSearchHitCard({
 export function ArkmeDingTalkArchiveSurface({
   accountKey,
   active,
+  target,
+  onSelectTarget,
 }: {
   accountKey: string
   active: boolean
+  target?: ArkmeDingTalkArchiveTarget | undefined
+  onSelectTarget?: (target: ArkmeDingTalkArchiveTarget) => void
 }) {
-  const { summary, refresh: refreshSummary } = useDingTalkArchiveSummary(accountKey, active, active)
+  const { summary } = useDingTalkArchiveSummary(accountKey, active, active)
+  const directoryState = useDingTalkArchiveDirectory(accountKey, false)
 
-  // Left column: unified chronological conversation list (direct + group mixed by lastAt DESC)
-  const [searchDraft, setSearchDraft] = useState('')
-  const [searchScope, setSearchScope] = useState<'chats' | 'messages'>('chats')
-  const [chatQuery, setChatQuery] = useState('')
-  const [submittedGlobalQuery, setSubmittedGlobalQuery] = useState('')
-  const [chats, setChats] = useState<ArkmeDingTalkArchiveChat[]>([])
-  const [chatsCursor, setChatsCursor] = useState<string | undefined>(undefined)
-  const [chatsFailedCursor, setChatsFailedCursor] = useState<string | undefined>(undefined)
-  const [chatsLoading, setChatsLoading] = useState(false)
-  const [chatsError, setChatsError] = useState('')
-  const [selectedChat, setSelectedChat] = useState<ArkmeDingTalkArchiveChat | undefined>(undefined)
-  const [selfSenderByScope, setSelfSenderByScope] = useState<Record<string, string>>({})
+  const selectedChat = target?.kind === 'chat' ? target.chat : undefined
+  const globalSearchQuery = target?.kind === 'global-search' ? target.query.trim() : ''
+  const globalSearchActive = globalSearchQuery !== ''
 
-  // Right column: native chronological chat window (or global message search when searchScope==='messages')
   const [showChatSearch, setShowChatSearch] = useState(false)
   const [msgDraft, setMsgDraft] = useState({ q: '', sender: '', start: '', end: '' })
   const [msgFilters, setMsgFilters] = useState({ q: '', sender: '', start: '', end: '' })
@@ -555,102 +705,64 @@ export function ArkmeDingTalkArchiveSurface({
   const [messagesLoading, setMessagesLoading] = useState(false)
   const [messagesError, setMessagesError] = useState('')
 
-  const [contextAnchor, setContextAnchor] = useState<{ scope: string; cid: string; around: string; chatName: string } | undefined>(undefined)
+  const [contextAnchor, setContextAnchor] = useState<{ scope: string; cid: string; around: string; chatName: string; kind: ArkmeDingTalkArchiveMessage['kind'] } | undefined>(() =>
+    target?.kind === 'chat' && target.contextAround
+      ? { scope: target.chat.scope, cid: target.chat.cid, around: target.contextAround, chatName: target.chat.chat, kind: target.chat.kind }
+      : undefined,
+  )
   const [contextItems, setContextItems] = useState<ArkmeDingTalkArchiveMessage[]>([])
   const [contextLoading, setContextLoading] = useState(false)
   const [contextError, setContextError] = useState('')
-  const [hasLoadedOnce, setHasLoadedOnce] = useState(false)
 
-  const [justCompleted, setJustCompleted] = useState(false)
-  const wasImportingRef = useRef(false)
-  const chatsReqRef = useRef<AbortController | undefined>(undefined)
+  const [fallbackPreview, setFallbackPreview] = useState<{ blocks: ArkmeContentBlock[]; selected: ArkmeContentBlock } | undefined>(undefined)
+
   const msgsReqRef = useRef<AbortController | undefined>(undefined)
   const ctxReqRef = useRef<AbortController | undefined>(undefined)
   const contextLoadedKeyRef = useRef<string | undefined>(undefined)
   const timelineScrollRef = useRef<HTMLDivElement | null>(null)
   const pendingScrollActionRef = useRef<'bottom' | { prevHeight: number; prevTop: number } | undefined>(undefined)
 
-  const globalSearchActive = searchScope === 'messages' && submittedGlobalQuery !== ''
-  const preserveNavigationRef = useRef(false)
-  preserveNavigationRef.current = Boolean(contextAnchor || globalSearchActive)
+  const previewSourceKey = `dingtalk-archive:${accountKey}`
 
   useEffect(() => {
-    if (!summary) return
-    if (wasImportingRef.current && summary.state === 'ready') setJustCompleted(true)
-    wasImportingRef.current = summary.state === 'importing'
-  }, [summary])
-
-  const mergeSelfSenderByScope = useCallback((incoming: Readonly<Record<string, string>> | undefined) => {
-    if (!incoming) return
-    const entries = Object.entries(incoming).filter(([scope, key]) => scope !== '' && key !== '')
-    if (entries.length === 0) return
-    setSelfSenderByScope(prev => {
-      let next: Record<string, string> | undefined
-      for (const [scope, key] of entries) {
-        if (prev[scope] !== key) {
-          if (!next) next = { ...prev }
-          next[scope] = key
-        }
-      }
-      return next ?? prev
-    })
-  }, [])
-
-  const loadChats = useCallback(async (cursor?: string) => {
-    chatsReqRef.current?.abort()
-    const controller = new AbortController()
-    chatsReqRef.current = controller
-    if (!cursor) {
-      setChats([])
-      setChatsCursor(undefined)
+    return () => {
+      closeAttachmentPreviewSource(previewSourceKey)
     }
-    setChatsLoading(true)
-    setChatsError('')
-    setChatsFailedCursor(undefined)
-    try {
-      const page = await callArkme<ArkmeDingTalkArchivePage<ArkmeDingTalkArchiveChat>>(
-        'dingtalk.archive.chats',
-        {
-          ...(chatQuery !== '' ? { q: chatQuery } : {}),
-          ...(cursor ? { cursor } : {}),
-          includeUploading: true,
-        },
-        controller.signal,
-      )
-      if (controller.signal.aborted) return
-      mergeSelfSenderByScope(page.selfSenderByScope)
-      setChats(prev => {
-        if (!cursor) return page.items
-        const seen = new Set(prev.map(c => `${c.scope}:${c.cid}`))
-        return [...prev, ...page.items.filter(c => !seen.has(`${c.scope}:${c.cid}`))]
+  }, [previewSourceKey])
+
+  useEffect(() => {
+    if (!active) {
+      closeAttachmentPreviewSource(previewSourceKey)
+      setFallbackPreview(undefined)
+    }
+  }, [active, previewSourceKey])
+
+  // Sync contextAnchor when external target changes (e.g., clicking a different chat or global search hit)
+  const targetChatKey = selectedChat ? `${selectedChat.scope}:${selectedChat.cid}` : ''
+  const targetContextAround = target?.kind === 'chat' ? target.contextAround : undefined
+  useEffect(() => {
+    closeAttachmentPreviewSource(previewSourceKey)
+    setFallbackPreview(undefined)
+    setShowChatSearch(false)
+    setMsgDraft({ q: '', sender: '', start: '', end: '' })
+    setMsgFilters({ q: '', sender: '', start: '', end: '' })
+    setHideNotifications(false)
+    if (selectedChat && targetContextAround) {
+      setContextAnchor({
+        scope: selectedChat.scope,
+        cid: selectedChat.cid,
+        around: targetContextAround,
+        chatName: selectedChat.chat,
+        kind: selectedChat.kind,
       })
-      if (!cursor && page.items.length > 0 && !preserveNavigationRef.current) {
-        setSelectedChat(prev => {
-          if (prev) {
-            const updated = page.items.find(c => c.scope === prev.scope && c.cid === prev.cid)
-            return updated ?? prev
-          }
-          return page.items[0]
-        })
-      }
-      setChatsCursor(page.cursor)
-    } catch (err) {
-      if (!controller.signal.aborted) {
-        setChatsError(safeErrorText(err))
-        setChatsFailedCursor(isStaleError(err) ? undefined : cursor)
-      }
-    } finally {
-      if (!controller.signal.aborted) setChatsLoading(false)
+    } else {
+      setContextAnchor(undefined)
     }
-  }, [chatQuery, mergeSelfSenderByScope])
-
-  const effectiveScope = globalSearchActive ? undefined : selectedChat?.scope
-  const effectiveCid = globalSearchActive ? undefined : selectedChat?.cid
+  }, [previewSourceKey, targetChatKey, targetContextAround, globalSearchQuery])
 
   const loadMessages = useCallback(async (cursor?: string) => {
-    if (!globalSearchActive && (!effectiveScope || !effectiveCid)) {
-      msgsReqRef.current?.abort()
-      pendingScrollActionRef.current = undefined
+    if (!active) return
+    if (!globalSearchActive && !selectedChat) {
       setMessages([])
       setMessagesCursor(undefined)
       setMessagesError('')
@@ -660,924 +772,674 @@ export function ArkmeDingTalkArchiveSurface({
     msgsReqRef.current?.abort()
     const controller = new AbortController()
     msgsReqRef.current = controller
+    if (cursor && timelineScrollRef.current && !globalSearchActive) {
+      pendingScrollActionRef.current = {
+        prevHeight: timelineScrollRef.current.scrollHeight,
+        prevTop: timelineScrollRef.current.scrollTop,
+      }
+    } else if (!cursor && !globalSearchActive) {
+      pendingScrollActionRef.current = 'bottom'
+    }
     if (!cursor) {
       setMessages([])
       setMessagesCursor(undefined)
-      pendingScrollActionRef.current = undefined
     }
     setMessagesLoading(true)
     setMessagesError('')
-    setMessagesFailedCursor(undefined)
     try {
-      const effectiveQ = globalSearchActive ? submittedGlobalQuery : msgFilters.q.trim()
-      const from = !globalSearchActive && msgFilters.start ? new Date(`${msgFilters.start}T00:00:00.000`).getTime() : undefined
-      const to = !globalSearchActive && msgFilters.end ? new Date(`${msgFilters.end}T23:59:59.999`).getTime() : undefined
+      const fromMs = msgFilters.start ? Date.parse(`${msgFilters.start}T00:00:00`) : undefined
+      const toMs = msgFilters.end ? Date.parse(`${msgFilters.end}T23:59:59.999`) : undefined
+      const params: Record<string, unknown> = { includeUploading: true }
+      if (globalSearchActive) {
+        params.q = globalSearchQuery
+      } else if (selectedChat) {
+        params.scope = selectedChat.scope
+        params.cid = selectedChat.cid
+        if (msgFilters.q) params.q = msgFilters.q
+        if (msgFilters.sender) params.sender = msgFilters.sender
+        if (fromMs && Number.isFinite(fromMs) && fromMs > 0) params.from = fromMs
+        if (toMs && Number.isFinite(toMs) && toMs > 0) params.to = toMs
+        if (hideNotifications) params.hideNotifications = true
+      }
+      if (cursor) params.cursor = cursor
       const page = await callArkme<ArkmeDingTalkArchivePage<ArkmeDingTalkArchiveMessage>>(
         'dingtalk.archive.messages',
-        {
-          ...(!globalSearchActive && effectiveScope && effectiveCid ? { scope: effectiveScope, cid: effectiveCid } : {}),
-          ...(effectiveQ ? { q: effectiveQ } : {}),
-          ...(!globalSearchActive && msgFilters.sender.trim() ? { sender: msgFilters.sender.trim() } : {}),
-          ...(from && Number.isFinite(from) ? { from } : {}),
-          ...(to && Number.isFinite(to) ? { to } : {}),
-          hideNotifications: !globalSearchActive && hideNotifications,
-          includeUploading: true,
-          ...(cursor ? { cursor } : {}),
-        },
+        params,
         controller.signal,
       )
       if (controller.signal.aborted) return
-      if (!globalSearchActive) {
-        if (!cursor) {
-          pendingScrollActionRef.current = 'bottom'
-        } else if (timelineScrollRef.current) {
-          pendingScrollActionRef.current = {
-            prevHeight: timelineScrollRef.current.scrollHeight,
-            prevTop: timelineScrollRef.current.scrollTop,
-          }
-        }
-      }
       setMessages(prev => {
         if (!cursor) return page.items
         const seen = new Set(prev.map(messageKey))
-        return [...prev, ...page.items.filter(m => !seen.has(messageKey(m)))]
+        const next = [...prev]
+        for (const item of page.items) {
+          const key = messageKey(item)
+          if (!seen.has(key)) {
+            seen.add(key)
+            next.push(item)
+          }
+        }
+        return next
       })
       setMessagesCursor(page.cursor)
-    } catch (err) {
+      setMessagesFailedCursor(undefined)
+    } catch (caught) {
       if (!controller.signal.aborted) {
+        setMessagesError(safeErrorText(caught))
+        setMessagesFailedCursor(isStaleError(caught) ? undefined : cursor)
         pendingScrollActionRef.current = undefined
-        setMessagesError(safeErrorText(err))
-        setMessagesFailedCursor(isStaleError(err) ? undefined : cursor)
       }
     } finally {
       if (!controller.signal.aborted) setMessagesLoading(false)
     }
-  }, [globalSearchActive, effectiveScope, effectiveCid, submittedGlobalQuery, msgFilters, hideNotifications])
+  }, [active, globalSearchActive, globalSearchQuery, hideNotifications, msgFilters.end, msgFilters.q, msgFilters.sender, msgFilters.start, selectedChat])
 
-  const loadContext = useCallback(async (anchor: { scope: string; cid: string; around: string; chatName: string }) => {
+  const loadContext = useCallback(async (anchor: { scope: string; cid: string; around: string; chatName: string; kind: ArkmeDingTalkArchiveMessage['kind'] }) => {
     ctxReqRef.current?.abort()
     const controller = new AbortController()
     ctxReqRef.current = controller
-    const anchorKey = `${anchor.scope}/${anchor.cid}/${anchor.around}`
-    if (contextLoadedKeyRef.current !== anchorKey) {
-      contextLoadedKeyRef.current = undefined
-      setContextItems([])
-    }
+    setContextItems([])
     setContextLoading(true)
     setContextError('')
     try {
       const items = await callArkme<ArkmeDingTalkArchiveMessage[]>(
         'dingtalk.archive.context',
-        {
-          scope: anchor.scope,
-          cid: anchor.cid,
-          around: anchor.around,
-          includeUploading: true,
-        },
+        { scope: anchor.scope, cid: anchor.cid, around: anchor.around, includeUploading: true },
         controller.signal,
       )
-      if (!controller.signal.aborted) {
-        contextLoadedKeyRef.current = anchorKey
-        setContextItems(items)
-      }
-    } catch (err) {
-      if (!controller.signal.aborted) setContextError(safeErrorText(err))
+      if (controller.signal.aborted) return
+      setContextItems(items)
+    } catch (caught) {
+      if (!controller.signal.aborted) setContextError(safeErrorText(caught))
     } finally {
       if (!controller.signal.aborted) setContextLoading(false)
     }
   }, [])
 
   useEffect(() => {
-    if (active && !hasLoadedOnce) setHasLoadedOnce(true)
-  }, [active, hasLoadedOnce])
-
-  useEffect(() => {
-    if (!hasLoadedOnce) return
-    void loadChats()
-    return () => { chatsReqRef.current?.abort() }
-  }, [hasLoadedOnce, loadChats])
-
-  useEffect(() => {
-    if (!hasLoadedOnce) return
+    if (!active || contextAnchor) return
     void loadMessages()
-    return () => { msgsReqRef.current?.abort() }
-  }, [hasLoadedOnce, loadMessages])
+  }, [active, contextAnchor, loadMessages])
 
   useEffect(() => {
-    if (!hasLoadedOnce) return
-    if (!contextAnchor) {
+    if (!active || !contextAnchor) {
+      ctxReqRef.current?.abort()
       contextLoadedKeyRef.current = undefined
       setContextItems([])
       setContextError('')
+      setContextLoading(false)
       return
     }
-    pendingScrollActionRef.current = undefined
+    const key = `${contextAnchor.scope}/${contextAnchor.cid}/${contextAnchor.around}`
+    if (contextLoadedKeyRef.current === key) return
+    contextLoadedKeyRef.current = key
     void loadContext(contextAnchor)
-    return () => { ctxReqRef.current?.abort() }
-  }, [hasLoadedOnce, contextAnchor, loadContext])
+  }, [active, contextAnchor, loadContext])
 
-  // Chronological display order: oldest at top -> newest at bottom.
-  // Server returns newest-first (sent DESC, _id DESC); reversing preserves exact pagination order on same-ms ties.
+  useEffect(() => () => {
+    msgsReqRef.current?.abort()
+    ctxReqRef.current?.abort()
+  }, [])
+
   const chronologicalMessages = useMemo(() => {
     const source = contextAnchor ? contextItems : messages
-    return [...source].reverse()
+    return [...source].sort((a, b) => {
+      if (a.sentAt !== b.sentAt) return a.sentAt - b.sentAt
+      return a.mid.localeCompare(b.mid)
+    })
   }, [contextAnchor, contextItems, messages])
 
-  const directInferredSelf = useMemo(() => {
-    if (globalSearchActive || !selectedChat || selectedChat.kind !== 'direct') return undefined
-    if (selfSenderByScope[selectedChat.scope]) return undefined
-    const inferred = inferDirectSelfSenderKey(selectedChat, messages)
-    return inferred ? { scope: selectedChat.scope, key: inferred } : undefined
-  }, [globalSearchActive, selectedChat, messages, selfSenderByScope])
+  // Record inferred direct self sender into shared directory store
+  const inferredDirectSelf = useMemo(() => {
+    if (!selectedChat || directoryState.selfSenderByScope[selectedChat.scope]) return undefined
+    return inferDirectSelfSenderKey(selectedChat, chronologicalMessages)
+  }, [chronologicalMessages, directoryState.selfSenderByScope, selectedChat])
 
   useEffect(() => {
-    if (!directInferredSelf) return
-    mergeSelfSenderByScope({ [directInferredSelf.scope]: directInferredSelf.key })
-  }, [directInferredSelf, mergeSelfSenderByScope])
+    if (selectedChat && inferredDirectSelf) {
+      dingTalkArchiveDirectoryStore.recordSelfSender(accountKey, selectedChat.scope, inferredDirectSelf)
+    }
+  }, [accountKey, inferredDirectSelf, selectedChat])
 
   const effectiveSelfByScope = useMemo(() => {
-    if (!directInferredSelf) return selfSenderByScope
-    return { ...selfSenderByScope, [directInferredSelf.scope]: directInferredSelf.key }
-  }, [selfSenderByScope, directInferredSelf])
+    if (!selectedChat || !inferredDirectSelf || directoryState.selfSenderByScope[selectedChat.scope]) {
+      return directoryState.selfSenderByScope
+    }
+    return { ...directoryState.selfSenderByScope, [selectedChat.scope]: inferredDirectSelf }
+  }, [directoryState.selfSenderByScope, inferredDirectSelf, selectedChat])
 
-  // Keep chat anchored at bottom on initial chat load, and preserve scroll position when loading older messages.
-  // Defer consumption while the surface is hidden (display:none -> scrollHeight === 0) until active layout returns.
+  // Collect all previewable images in chronological order so native preview supports prev/next switching
+  const { conversationImageBlocks, imageBlocksByKey } = useMemo(() => {
+    const blocks: ArkmeContentBlock[] = []
+    const byKey = new Map<string, ArkmeContentBlock>()
+    for (const msg of chronologicalMessages) {
+      msg.attachments.forEach((att, idx) => {
+        if (!att.previewMediaRef) return
+        const key = `${msg.scope}:${msg.cid}:${msg.mid}:${att.sha256}:${String(idx)}`
+        const block = makeDingTalkImageBlock(msg, att, idx, blocks.length)
+        blocks.push(block)
+        byKey.set(key, block)
+      })
+    }
+    return { conversationImageBlocks: blocks, imageBlocksByKey: byKey }
+  }, [chronologicalMessages])
+
+  const dingTalkMediaAccess = useMemo<ArkmeMediaAccess>(() => ({
+    url: block => arkmeContentMediaUrl(block),
+    readScopeKey: `${previewSourceKey}:${targetChatKey}`,
+  }), [previewSourceKey, targetChatKey])
+
+  const handleOpenImagePreview = useCallback((block: ArkmeContentBlock, imageEl?: HTMLImageElement) => {
+    const blocks = conversationImageBlocks.length > 0 ? conversationImageBlocks : [block]
+    try {
+      openSessionAttachmentPreview(blocks, block, previewSourceKey, false, dingTalkMediaAccess, imageEl)
+    } catch {
+      setFallbackPreview({ blocks, selected: block })
+    }
+  }, [conversationImageBlocks, dingTalkMediaAccess, previewSourceKey])
+
   useLayoutEffect(() => {
     const el = timelineScrollRef.current
     const action = pendingScrollActionRef.current
-    if (!active || !el || !action || contextAnchor || globalSearchActive) return
-    if (chronologicalMessages.length === 0) return
-    if (el.scrollHeight <= 0) return
+    if (!el || !action || messagesLoading) return
     pendingScrollActionRef.current = undefined
     if (action === 'bottom') {
       el.scrollTop = el.scrollHeight
     } else {
       const delta = el.scrollHeight - action.prevHeight
-      el.scrollTop = action.prevTop + Math.max(0, delta)
+      el.scrollTop = Math.max(0, action.prevTop + delta)
     }
-  }, [active, chronologicalMessages, contextAnchor, globalSearchActive])
+  }, [chronologicalMessages.length, messagesLoading])
 
-  const handleRefreshAll = () => {
-    setJustCompleted(false)
-    void refreshSummary(true)
-    void loadChats()
-    if (contextAnchor) void loadContext(contextAnchor)
-    else void loadMessages()
+  if (!active) return null
+
+  const hasFilters = Boolean(msgFilters.q || msgFilters.sender || msgFilters.start || msgFilters.end || hideNotifications)
+
+  if (!selectedChat && !globalSearchActive && !contextAnchor) {
+    return (
+      <section
+        data-sensitive="true"
+        data-sentry-block="true"
+        data-arkme-dingtalk-archive-surface="empty"
+        style={{
+          flex: 1,
+          minWidth: 0,
+          minHeight: 0,
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          gap: 8,
+          background: 'var(--arkme-surface-chat-bg, #f4f5f7)',
+          color: 'var(--arkme-text-secondary, #64748b)',
+        }}
+      >
+        <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--arkme-text-primary, #0f172a)' }}>
+          钉钉归档
+        </div>
+        <div style={{ fontSize: 13 }}>
+          {summary?.state === 'importing'
+            ? '首批对话正在入库中，请从左侧列表选择钉钉对话查看聊天记录'
+            : '请从左侧列表选择钉钉对话查看聊天记录'}
+        </div>
+      </section>
+    )
   }
-
-  const clearRightTimeline = useCallback((nextScroll: 'bottom' | undefined = undefined) => {
-    msgsReqRef.current?.abort()
-    setMessages([])
-    setMessagesCursor(undefined)
-    setMessagesError('')
-    pendingScrollActionRef.current = nextScroll
-  }, [])
-
-  const handleSelectChat = (chat: ArkmeDingTalkArchiveChat) => {
-    const changingChat = selectedChat?.scope !== chat.scope || selectedChat?.cid !== chat.cid
-    const exitingGlobal = globalSearchActive || searchScope === 'messages'
-    if (exitingGlobal) {
-      setSearchScope('chats')
-      setSubmittedGlobalQuery('')
-    }
-    if (changingChat || exitingGlobal) {
-      clearRightTimeline('bottom')
-    }
-    setContextAnchor(undefined)
-    setMsgDraft({ q: '', sender: '', start: '', end: '' })
-    setMsgFilters({ q: '', sender: '', start: '', end: '' })
-    setHideNotifications(false)
-    setShowChatSearch(false)
-    setSelectedChat(chat)
-  }
-
-  const invalidDate = msgDraft.start !== '' && msgDraft.end !== '' && msgDraft.start > msgDraft.end
-  const hasFilters = !!(msgFilters.q || msgFilters.sender || msgFilters.start || msgFilters.end || hideNotifications)
-  const pct = summary ? dingTalkImportingPercent(summary) : 0
-  const stalled = summary ? isDingTalkImportStalled(summary) : false
 
   return (
     <section
       data-sensitive="true"
       data-sentry-block="true"
       data-arkme-dingtalk-archive-surface="true"
-      aria-label="钉钉聊天私人归档"
       style={{
-        display: 'grid',
-        gridTemplateColumns: 'minmax(240px, 280px) minmax(0, 1fr)',
-        width: '100%',
-        height: '100%',
+        flex: 1,
+        minWidth: 0,
         minHeight: 0,
-        background: 'var(--arkme-surface-bg, #f5f6f8)',
+        display: 'flex',
+        flexDirection: 'column',
+        background: 'var(--arkme-surface-chat-bg, #f4f5f7)',
         color: 'var(--arkme-text-primary, #0f172a)',
+        overflow: 'hidden',
       }}
     >
-      {/* Left Column: Native Conversation Directory sorted strictly by latest message time */}
-      <aside
+      {/* Top Native Chat Header */}
+      <header
         style={{
-          borderRight: '1px solid var(--arkme-border-subtle, rgba(15, 23, 42, 0.08))',
+          height: 54,
+          padding: '0 18px',
+          borderBottom: '1px solid var(--arkme-border-subtle, rgba(15, 23, 42, 0.08))',
           background: 'var(--arkme-surface-card, #ffffff)',
           display: 'flex',
-          flexDirection: 'column',
-          minHeight: 0,
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 12,
+          flexShrink: 0,
         }}
       >
-        <div
-          data-arkme-window-drag-region="conversation"
-          style={{
-            height: 54,
-            padding: '0 14px',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            borderBottom: '1px solid var(--arkme-border-subtle, rgba(15, 23, 42, 0.06))',
-            flexShrink: 0,
-            gap: 8,
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-            <span
-              aria-hidden
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+          {contextAnchor ? (
+            <>
+              <button
+                type="button"
+                onClick={() => setContextAnchor(undefined)}
+                style={{
+                  border: '1px solid var(--arkme-border-subtle, rgba(15, 23, 42, 0.14))',
+                  background: 'transparent',
+                  color: 'inherit',
+                  borderRadius: 7,
+                  padding: '3px 9px',
+                  fontSize: 12,
+                  cursor: 'pointer',
+                  flexShrink: 0,
+                }}
+              >
+                ← 返回
+              </button>
+              <strong style={{ fontSize: 14.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {contextAnchor.chatName || '消息上下文'}
+              </strong>
+              <span style={{ fontSize: 11.5, color: 'var(--arkme-text-secondary, #64748b)', flexShrink: 0 }}>
+                前后上下文
+              </span>
+            </>
+          ) : globalSearchActive ? (
+            <>
+              <strong style={{ fontSize: 14.5 }}>全部消息搜索</strong>
+              <span style={{ fontSize: 12, color: 'var(--arkme-text-secondary, #64748b)' }}>
+                关键词「{globalSearchQuery}」
+              </span>
+            </>
+          ) : selectedChat ? (
+            <>
+              <AvatarCircle
+                label={selectedChat.chat || '未命名对话'}
+                seed={`${selectedChat.scope}:${selectedChat.cid}`}
+                size={32}
+                group={selectedChat.kind === 'group'}
+              />
+              <div style={{ minWidth: 0 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <strong style={{ fontSize: 14.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {selectedChat.chat || '未命名对话'}
+                  </strong>
+                  {selectedChat.kind === 'group' && (
+                    <span
+                      style={{
+                        fontSize: 10,
+                        color: 'var(--arkme-text-secondary, #64748b)',
+                        background: 'rgba(100, 116, 139, 0.12)',
+                        borderRadius: 4,
+                        padding: '1px 5px',
+                        flexShrink: 0,
+                      }}
+                    >
+                      群聊
+                    </span>
+                  )}
+                </div>
+                <div style={{ fontSize: 11, color: 'var(--arkme-text-secondary, #64748b)' }}>
+                  已归档 {formatCount(selectedChat.count)} 条记录
+                </div>
+              </div>
+            </>
+          ) : null}
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+          {selectedChat && !globalSearchActive && !contextAnchor && (
+            <button
+              type="button"
+              onClick={() => setShowChatSearch(value => !value)}
               style={{
-                width: 24,
-                height: 24,
+                padding: '4px 10px',
                 borderRadius: 7,
-                background: '#1684fc',
-                color: '#ffffff',
-                display: 'inline-flex',
-                alignItems: 'center',
-                justifyContent: 'center',
+                border: showChatSearch || hasFilters
+                  ? '1px solid rgba(22, 132, 252, 0.45)'
+                  : '1px solid var(--arkme-border-subtle, rgba(15, 23, 42, 0.14))',
+                background: showChatSearch || hasFilters ? 'rgba(22, 132, 252, 0.10)' : 'transparent',
+                color: showChatSearch || hasFilters ? '#1684fc' : 'inherit',
                 fontSize: 12,
-                fontWeight: 700,
-                flexShrink: 0,
+                cursor: 'pointer',
               }}
             >
-              钉
-            </span>
-            <h2 style={{ margin: 0, fontSize: 14.5, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              钉钉归档
-            </h2>
-            <span style={{ fontSize: 10.5, padding: '1px 6px', borderRadius: 999, background: 'rgba(100, 116, 139, 0.1)', color: 'var(--arkme-text-secondary, #64748b)', flexShrink: 0 }}>
-              私密
-            </span>
-          </div>
+              🔍 查找记录
+            </button>
+          )}
           <button
             type="button"
-            onClick={handleRefreshAll}
+            data-arkme-dingtalk-refresh="true"
+            onClick={() => {
+              if (contextAnchor) {
+                void loadContext(contextAnchor)
+              } else {
+                void loadMessages()
+              }
+            }}
             style={{
-              padding: '4px 9px',
+              padding: '4px 10px',
               borderRadius: 7,
-              border: '1px solid var(--arkme-border-subtle, rgba(15, 23, 42, 0.12))',
+              border: '1px solid var(--arkme-border-subtle, rgba(15, 23, 42, 0.14))',
               background: 'transparent',
               color: 'inherit',
               fontSize: 12,
               cursor: 'pointer',
-              flexShrink: 0,
             }}
           >
             刷新
           </button>
         </div>
+      </header>
 
-        {/* Compact Importing Strip */}
-        {summary?.state === 'importing' && (
-          <div
-            data-arkme-dingtalk-live-banner="importing"
-            style={{
-              margin: '8px 10px 0',
-              padding: '8px 10px',
-              borderRadius: 9,
-              background: 'rgba(22, 132, 252, 0.07)',
-              border: '1px solid rgba(22, 132, 252, 0.2)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 5,
-              flexShrink: 0,
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 11.5, gap: 6 }}>
-              <span style={{ fontWeight: 600, color: '#1684fc', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                导入中 {pct}% · {formatCount(summary.uploadingReceived)}/{formatCount(summary.uploadingTotal)}
-              </span>
-              <button
-                type="button"
-                onClick={handleRefreshAll}
-                style={{ border: 'none', background: 'none', color: '#1684fc', cursor: 'pointer', fontSize: 11, fontWeight: 600, padding: 0, flexShrink: 0 }}
-              >
-                刷新最新
-              </button>
-            </div>
-            <div style={{ height: 3.5, borderRadius: 999, background: 'rgba(22, 132, 252, 0.16)', overflow: 'hidden' }}>
-              <div
-                style={{
-                  height: '100%',
-                  width: `${Math.max(summary.uploadingReceived > 0 ? 3 : 0, pct)}%`,
-                  background: stalled ? '#f59e0b' : '#1684fc',
-                  transition: 'width 260ms ease',
-                }}
-              />
-            </div>
-            <span style={{ fontSize: 10.5, color: 'var(--arkme-text-secondary, #64748b)' }}>
-              {stalled ? '暂未检测到新增 · 已入库对话可提前查看' : '已入库对话可提前查看，原件核验后可下'}
-            </span>
-          </div>
-        )}
-
-        {justCompleted && summary?.state === 'ready' && (
-          <div
-            data-arkme-dingtalk-live-banner="completed"
-            style={{
-              margin: '8px 10px 0',
-              padding: '7px 10px',
-              borderRadius: 9,
-              background: 'rgba(22, 163, 74, 0.08)',
-              border: '1px solid rgba(22, 163, 74, 0.24)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              fontSize: 11.5,
-              flexShrink: 0,
-            }}
-          >
-            <span style={{ color: '#15803d' }}>导入已完成，全部就绪</span>
-            <button
-              type="button"
-              onClick={handleRefreshAll}
-              style={{ border: 'none', background: 'none', color: '#15803d', cursor: 'pointer', fontSize: 11.5, fontWeight: 600, padding: 0 }}
-            >
-              刷新
-            </button>
-          </div>
-        )}
-
-        {/* Quiet Native Search Box */}
-        <div style={{ padding: '10px 10px 6px', flexShrink: 0 }}>
-          <form
-            autoComplete="off"
-            onSubmit={event => {
-              event.preventDefault()
-              const trimmed = searchDraft.trim()
-              if (searchScope === 'chats') {
-                setChatQuery(trimmed)
-              } else {
-                pendingScrollActionRef.current = undefined
-                setContextAnchor(undefined)
-                setSubmittedGlobalQuery(trimmed)
-              }
-            }}
-          >
-            <input
-              type="search"
-              placeholder="搜索对话或消息"
-              aria-label="搜索对话或消息"
-              maxLength={100}
-              value={searchDraft}
-              onChange={event => {
-                const value = event.target.value
-                setSearchDraft(value)
-                if (value.trim() === '') {
-                  setChatQuery('')
-                  if (globalSearchActive || searchScope === 'messages') {
-                    clearRightTimeline('bottom')
-                    setContextAnchor(undefined)
-                    setSubmittedGlobalQuery('')
-                    setSearchScope('chats')
-                  } else {
-                    setSubmittedGlobalQuery('')
-                  }
-                }
-              }}
-              style={{
-                width: '100%',
-                boxSizing: 'border-box',
-                padding: '7px 11px',
-                borderRadius: 9,
-                border: '1px solid var(--arkme-border-subtle, rgba(15, 23, 42, 0.1))',
-                background: 'var(--arkme-surface-subtle, rgba(15, 23, 42, 0.04))',
-                color: 'inherit',
-                fontSize: 12.5,
-                outline: 'none',
-              }}
-            />
-          </form>
-          {searchDraft.trim() !== '' && (
-            <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
-              <button
-                type="button"
-                aria-pressed={searchScope === 'chats'}
-                onClick={() => {
-                  if (globalSearchActive || searchScope === 'messages') {
-                    clearRightTimeline('bottom')
-                    setContextAnchor(undefined)
-                  }
-                  setSearchScope('chats')
-                  setSubmittedGlobalQuery('')
-                  setChatQuery(searchDraft.trim())
-                }}
-                style={{
-                  flex: 1,
-                  padding: '4px 0',
-                  borderRadius: 6,
-                  border: 'none',
-                  fontSize: 11.5,
-                  fontWeight: searchScope === 'chats' ? 600 : 400,
-                  background: searchScope === 'chats' ? 'rgba(22, 132, 252, 0.12)' : 'rgba(15, 23, 42, 0.04)',
-                  color: searchScope === 'chats' ? '#1684fc' : 'inherit',
-                  cursor: 'pointer',
-                }}
-              >
-                找对话
-              </button>
-              <button
-                type="button"
-                aria-pressed={searchScope === 'messages'}
-                onClick={() => {
-                  pendingScrollActionRef.current = undefined
-                  setSearchScope('messages')
-                  setContextAnchor(undefined)
-                  setSubmittedGlobalQuery(searchDraft.trim())
-                }}
-                style={{
-                  flex: 1,
-                  padding: '4px 0',
-                  borderRadius: 6,
-                  border: 'none',
-                  fontSize: 11.5,
-                  fontWeight: searchScope === 'messages' ? 600 : 400,
-                  background: searchScope === 'messages' ? 'rgba(22, 132, 252, 0.12)' : 'rgba(15, 23, 42, 0.04)',
-                  color: searchScope === 'messages' ? '#1684fc' : 'inherit',
-                  cursor: 'pointer',
-                }}
-              >
-                搜全部消息
-              </button>
-            </div>
-          )}
-        </div>
-
-        {/* Native Conversation Rows */}
-        <div
-          role="listbox"
-          aria-label="钉钉归档对话列表"
-          style={{ flex: 1, overflowY: 'auto', padding: '2px 8px 12px', display: 'flex', flexDirection: 'column', gap: 2 }}
+      {/* Collapsible In-Chat Search & Filter Drawer */}
+      {showChatSearch && selectedChat && !globalSearchActive && !contextAnchor && (
+        <form
+          onSubmit={event => {
+            event.preventDefault()
+            setMsgFilters({
+              q: msgDraft.q.trim(),
+              sender: msgDraft.sender.trim(),
+              start: msgDraft.start,
+              end: msgDraft.end,
+            })
+          }}
+          style={{
+            padding: '10px 18px',
+            borderBottom: '1px solid var(--arkme-border-subtle, rgba(15, 23, 42, 0.08))',
+            background: 'var(--arkme-surface-card, #ffffff)',
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            gap: 8,
+            flexShrink: 0,
+          }}
         >
-          {chats.map(chat => {
-            const isSelected = !globalSearchActive && selectedChat?.scope === chat.scope && selectedChat?.cid === chat.cid
-            const title = chat.chat || '未命名会话'
-            return (
-              <button
-                key={`${chat.scope}:${chat.cid}`}
-                type="button"
-                role="option"
-                aria-selected={isSelected}
-                data-arkme-dingtalk-chat-row={`${chat.scope}:${chat.cid}`}
-                onClick={() => handleSelectChat(chat)}
-                style={{
-                  width: '100%',
-                  height: 58,
-                  padding: '9px 10px',
-                  borderRadius: 12,
-                  border: 'none',
-                  background: isSelected ? 'var(--dsw-alias-interactive-bg-active, rgba(38, 49, 72, 0.09))' : 'transparent',
-                  color: 'inherit',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 10,
-                  textAlign: 'left',
-                  cursor: 'pointer',
-                  flexShrink: 0,
-                  transition: 'background 120ms ease',
-                }}
-              >
-                <AvatarCircle label={title} seed={`${chat.scope}:${chat.cid}`} size={38} group={chat.kind === 'group'} />
-                <div style={{ minWidth: 0, flex: 1, display: 'flex', flexDirection: 'column', gap: 3 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
-                    <span style={{ fontSize: 13.5, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>
-                      {title}
-                    </span>
-                    {chat.kind === 'group' && (
-                      <span style={{ fontSize: 9.5, padding: '0 4px', borderRadius: 4, background: 'rgba(100, 116, 139, 0.12)', color: 'var(--arkme-text-secondary, #64748b)', flexShrink: 0 }}>
-                        群
-                      </span>
-                    )}
-                    <span style={{ fontSize: 10.5, color: 'var(--arkme-text-secondary, #94a3b8)', flexShrink: 0, fontVariantNumeric: 'tabular-nums' }}>
-                      {formatListTime(chat.lastAt)}
-                    </span>
-                  </div>
-                  <div style={{ fontSize: 11.5, color: 'var(--arkme-text-secondary, #64748b)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {formatChatPreview(chat)}
-                  </div>
-                </div>
-              </button>
-            )
-          })}
-
-          {chatsLoading && (
-            <div style={{ padding: 14, textAlign: 'center', fontSize: 12, color: 'var(--arkme-text-secondary, #64748b)' }}>
-              加载对话中…
-            </div>
-          )}
-          {chatsError !== '' && (
-            <div role="alert" style={{ padding: 10, fontSize: 12, color: '#dc2626' }}>
-              {chatsError}{' '}
-              <button
-                type="button"
-                onClick={() => { void loadChats(chatsFailedCursor) }}
-                style={{ border: 'none', background: 'none', color: '#1684fc', cursor: 'pointer' }}
-              >
-                {chatsError.includes('从头刷新') ? '从头刷新' : '重试'}
-              </button>
-            </div>
-          )}
-          {!chatsLoading && chatsError === '' && chats.length === 0 && !chatsCursor && (
-            <div style={{ padding: 20, textAlign: 'center', fontSize: 12, color: 'var(--arkme-text-secondary, #64748b)' }}>
-              {summary?.state === 'importing' ? '首批对话正在入库，稍后刷新查看。' : '没有匹配的对话。'}
-            </div>
-          )}
-          {!chatsLoading && chatsCursor && (
+          <input
+            type="search"
+            value={msgDraft.q}
+            onChange={event => setMsgDraft(prev => ({ ...prev, q: event.target.value }))}
+            placeholder="在当前对话中搜索关键词"
+            aria-label="在当前对话中搜索关键词"
+            style={{
+              flex: '1 1 160px',
+              padding: '5px 9px',
+              borderRadius: 7,
+              border: '1px solid var(--arkme-border-subtle, rgba(15, 23, 42, 0.14))',
+              background: 'var(--arkme-surface-subtle, rgba(15, 23, 42, 0.03))',
+              color: 'inherit',
+              fontSize: 12,
+              outline: 'none',
+            }}
+          />
+          <input
+            type="search"
+            value={msgDraft.sender}
+            onChange={event => setMsgDraft(prev => ({ ...prev, sender: event.target.value }))}
+            placeholder="发言人"
+            aria-label="按发言人筛选"
+            style={{
+              width: 110,
+              padding: '5px 9px',
+              borderRadius: 7,
+              border: '1px solid var(--arkme-border-subtle, rgba(15, 23, 42, 0.14))',
+              background: 'var(--arkme-surface-subtle, rgba(15, 23, 42, 0.03))',
+              color: 'inherit',
+              fontSize: 12,
+              outline: 'none',
+            }}
+          />
+          <input
+            type="date"
+            value={msgDraft.start}
+            onChange={event => setMsgDraft(prev => ({ ...prev, start: event.target.value }))}
+            aria-label="开始日期"
+            style={{ padding: '4px 6px', borderRadius: 7, border: '1px solid var(--arkme-border-subtle, rgba(15, 23, 42, 0.14))', background: 'transparent', color: 'inherit', fontSize: 11.5 }}
+          />
+          <span style={{ fontSize: 11, color: 'var(--arkme-text-secondary, #64748b)' }}>至</span>
+          <input
+            type="date"
+            value={msgDraft.end}
+            onChange={event => setMsgDraft(prev => ({ ...prev, end: event.target.value }))}
+            aria-label="结束日期"
+            style={{ padding: '4px 6px', borderRadius: 7, border: '1px solid var(--arkme-border-subtle, rgba(15, 23, 42, 0.14))', background: 'transparent', color: 'inherit', fontSize: 11.5 }}
+          />
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11.5, color: 'var(--arkme-text-secondary, #64748b)', cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={hideNotifications}
+              onChange={event => setHideNotifications(event.target.checked)}
+            />
+            隐藏通知
+          </label>
+          <button
+            type="submit"
+            style={{
+              padding: '5px 12px',
+              borderRadius: 7,
+              border: 'none',
+              background: '#1684fc',
+              color: '#ffffff',
+              fontSize: 12,
+              fontWeight: 500,
+              cursor: 'pointer',
+            }}
+          >
+            筛选
+          </button>
+          {hasFilters && (
             <button
               type="button"
-              onClick={() => { void loadChats(chatsCursor) }}
+              onClick={() => {
+                setMsgDraft({ q: '', sender: '', start: '', end: '' })
+                setMsgFilters({ q: '', sender: '', start: '', end: '' })
+                setHideNotifications(false)
+              }}
               style={{
-                marginTop: 6,
-                padding: '6px 10px',
-                borderRadius: 8,
-                border: '1px solid var(--arkme-border-subtle, rgba(15, 23, 42, 0.12))',
+                padding: '5px 9px',
+                borderRadius: 7,
+                border: '1px solid var(--arkme-border-subtle, rgba(15, 23, 42, 0.14))',
                 background: 'transparent',
+                color: 'inherit',
+                fontSize: 12,
+                cursor: 'pointer',
+              }}
+            >
+              清空
+            </button>
+          )}
+        </form>
+      )}
+
+      {/* Chronological Chat Timeline */}
+      <div
+        ref={timelineScrollRef}
+        style={{
+          flex: 1,
+          minHeight: 0,
+          overflowY: 'auto',
+          padding: '16px 22px 20px',
+        }}
+      >
+        {!contextAnchor && !globalSearchActive && messagesCursor && !messagesLoading && (
+          <div style={{ textAlign: 'center', marginBottom: 14 }}>
+            <button
+              type="button"
+              onClick={() => { void loadMessages(messagesCursor) }}
+              style={{
+                padding: '5px 14px',
+                borderRadius: 999,
+                border: '1px solid var(--arkme-border-subtle, rgba(15, 23, 42, 0.14))',
+                background: 'var(--arkme-surface-card, #ffffff)',
                 color: '#1684fc',
                 fontSize: 12,
                 cursor: 'pointer',
               }}
             >
-              加载更多对话
+              加载更早消息
             </button>
-          )}
-        </div>
-      </aside>
-
-      {/* Right Column: Native Chronological Chat Window */}
-      <div style={{ display: 'flex', flexDirection: 'column', minHeight: 0, minWidth: 0 }}>
-        {/* Chat Header */}
-        <header
-          data-arkme-window-drag-region="conversation"
-          style={{
-            height: 54,
-            padding: '0 18px',
-            borderBottom: '1px solid var(--arkme-border-subtle, rgba(15, 23, 42, 0.08))',
-            background: 'var(--arkme-surface-card, #ffffff)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 12,
-            flexShrink: 0,
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-            {selectedChat && !globalSearchActive && !contextAnchor && (
-              <AvatarCircle
-                label={selectedChat.chat || '未命名会话'}
-                seed={`${selectedChat.scope}:${selectedChat.cid}`}
-                size={28}
-                group={selectedChat.kind === 'group'}
-              />
-            )}
-            <div style={{ minWidth: 0 }}>
-              <h3 style={{ margin: 0, fontSize: 15, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {contextAnchor
-                  ? `${contextAnchor.chatName || '对话'} · 上下文`
-                  : globalSearchActive
-                    ? `搜索「${submittedGlobalQuery}」`
-                    : selectedChat?.chat || '钉钉聊天归档'}
-              </h3>
-              {selectedChat && !globalSearchActive && !contextAnchor && (
-                <div style={{ fontSize: 11, color: 'var(--arkme-text-secondary, #64748b)' }}>
-                  {selectedChat.kind === 'group' ? '钉钉群聊' : '钉钉单聊'} · {formatCount(selectedChat.count)} 条已归档
-                </div>
-              )}
-            </div>
           </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
-            {contextAnchor ? (
-              <button
-                type="button"
-                onClick={() => setContextAnchor(undefined)}
-                style={{
-                  padding: '5px 10px',
-                  borderRadius: 7,
-                  border: '1px solid rgba(22, 132, 252, 0.35)',
-                  background: 'rgba(22, 132, 252, 0.08)',
-                  color: '#1684fc',
-                  fontSize: 12,
-                  fontWeight: 500,
-                  cursor: 'pointer',
-                }}
-              >
-                ← 返回对话
-              </button>
-            ) : !globalSearchActive && selectedChat && (
-              <button
-                type="button"
-                aria-pressed={showChatSearch}
-                onClick={() => setShowChatSearch(prev => !prev)}
-                style={{
-                  padding: '5px 10px',
-                  borderRadius: 7,
-                  border: '1px solid var(--arkme-border-subtle, rgba(15, 23, 42, 0.12))',
-                  background: showChatSearch || hasFilters ? 'rgba(22, 132, 252, 0.1)' : 'transparent',
-                  color: showChatSearch || hasFilters ? '#1684fc' : 'inherit',
-                  fontSize: 12,
-                  cursor: 'pointer',
-                }}
-              >
-                查找记录
-              </button>
-            )}
-          </div>
-        </header>
-
-        {/* On-demand In-Chat Search & Filter Strip (hidden by default for immersive chat view) */}
-        {showChatSearch && !contextAnchor && !globalSearchActive && selectedChat && (
-          <form
-            autoComplete="off"
-            onSubmit={event => {
-              event.preventDefault()
-              if (!invalidDate) setMsgFilters({ ...msgDraft })
-            }}
-            style={{
-              padding: '10px 18px',
-              background: 'var(--arkme-surface-card, #ffffff)',
-              borderBottom: '1px solid var(--arkme-border-subtle, rgba(15, 23, 42, 0.08))',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 8,
-              flexShrink: 0,
-            }}
-          >
-            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-              <input
-                type="search"
-                placeholder="查找本对话关键词"
-                aria-label="查找本对话关键词"
-                maxLength={100}
-                value={msgDraft.q}
-                onChange={event => setMsgDraft(prev => ({ ...prev, q: event.target.value }))}
-                style={{
-                  flex: 1,
-                  minWidth: 0,
-                  padding: '6px 10px',
-                  borderRadius: 8,
-                  border: '1px solid var(--arkme-border-subtle, rgba(15, 23, 42, 0.14))',
-                  background: 'transparent',
-                  color: 'inherit',
-                  fontSize: 12.5,
-                }}
-              />
-              {selectedChat.kind === 'group' && (
-                <input
-                  type="text"
-                  placeholder="按发言人筛选"
-                  maxLength={64}
-                  value={msgDraft.sender}
-                  onChange={event => setMsgDraft(prev => ({ ...prev, sender: event.target.value }))}
-                  style={{
-                    width: 130,
-                    padding: '6px 9px',
-                    borderRadius: 8,
-                    border: '1px solid var(--arkme-border-subtle, rgba(15, 23, 42, 0.14))',
-                    background: 'transparent',
-                    color: 'inherit',
-                    fontSize: 12.5,
-                  }}
-                />
-              )}
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, cursor: 'pointer', flexShrink: 0 }}>
-                <input type="checkbox" checked={hideNotifications} onChange={event => setHideNotifications(event.target.checked)} />
-                隐藏办公通知
-              </label>
-              <button
-                type="submit"
-                disabled={invalidDate}
-                style={{
-                  padding: '6px 12px',
-                  borderRadius: 8,
-                  border: 'none',
-                  background: '#1684fc',
-                  color: '#ffffff',
-                  fontSize: 12,
-                  cursor: invalidDate ? 'not-allowed' : 'pointer',
-                  opacity: invalidDate ? 0.5 : 1,
-                }}
-              >
-                搜索
-              </button>
-              {hasFilters && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMsgDraft({ q: '', sender: '', start: '', end: '' })
-                    setMsgFilters({ q: '', sender: '', start: '', end: '' })
-                    setHideNotifications(false)
-                  }}
-                  style={{ border: 'none', background: 'none', color: '#1684fc', cursor: 'pointer', fontSize: 12 }}
-                >
-                  清除
-                </button>
-              )}
-            </div>
-            <div style={{ display: 'flex', gap: 10, alignItems: 'center', fontSize: 11.5, color: 'var(--arkme-text-secondary, #64748b)' }}>
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                <span>起始日期</span>
-                <input
-                  type="date"
-                  aria-label="起始日期"
-                  value={msgDraft.start}
-                  onChange={event => setMsgDraft(prev => ({ ...prev, start: event.target.value }))}
-                  style={{ padding: '3px 7px', borderRadius: 6, border: '1px solid var(--arkme-border-subtle, rgba(15, 23, 42, 0.14))', background: 'transparent', color: 'inherit', fontSize: 11.5 }}
-                />
-              </label>
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                <span>结束日期</span>
-                <input
-                  type="date"
-                  aria-label="结束日期"
-                  value={msgDraft.end}
-                  onChange={event => setMsgDraft(prev => ({ ...prev, end: event.target.value }))}
-                  style={{ padding: '3px 7px', borderRadius: 6, border: '1px solid var(--arkme-border-subtle, rgba(15, 23, 42, 0.14))', background: 'transparent', color: 'inherit', fontSize: 11.5 }}
-                />
-              </label>
-            </div>
-            {invalidDate && <div role="alert" style={{ fontSize: 11.5, color: '#dc2626' }}>结束日期应晚于或等于起始日期。</div>}
-          </form>
         )}
 
-        {/* Chat Message Timeline */}
-        <div
-          ref={timelineScrollRef}
-          style={{
-            flex: 1,
-            overflowY: 'auto',
-            minHeight: 0,
-            padding: '16px 22px 20px',
-          }}
-        >
-          {/* Load Older Messages button at TOP of chronological chat */}
-          {!contextAnchor && !globalSearchActive && !messagesLoading && messagesCursor && (
-            <div style={{ textAlign: 'center', marginBottom: 16 }}>
-              <button
-                type="button"
-                onClick={() => { void loadMessages(messagesCursor) }}
-                style={{
-                  padding: '5px 14px',
-                  borderRadius: 999,
-                  border: '1px solid var(--arkme-border-subtle, rgba(15, 23, 42, 0.1))',
-                  background: 'var(--arkme-surface-card, #ffffff)',
-                  color: '#1684fc',
-                  fontSize: 12,
-                  cursor: 'pointer',
+        {(messagesLoading || contextLoading) && (
+          <div style={{ padding: '12px 0', textAlign: 'center', fontSize: 12, color: 'var(--arkme-text-secondary, #64748b)' }}>
+            正在加载消息…
+          </div>
+        )}
+
+        {contextAnchor && contextError !== '' && (
+          <div style={{ padding: 12, marginBottom: 12, borderRadius: 10, background: 'rgba(220, 38, 38, 0.08)', color: '#dc2626', fontSize: 12.5, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <span>{contextError}</span>
+            <button
+              type="button"
+              onClick={() => { void loadContext(contextAnchor) }}
+              style={{ border: 'none', background: 'none', color: '#dc2626', fontWeight: 600, cursor: 'pointer', fontSize: 12 }}
+            >
+              重试
+            </button>
+          </div>
+        )}
+
+        {!contextAnchor && messagesError !== '' && (
+          <div style={{ padding: 12, marginBottom: 12, borderRadius: 10, background: 'rgba(220, 38, 38, 0.08)', color: '#dc2626', fontSize: 12.5, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <span>{messagesError}</span>
+            <button
+              type="button"
+              onClick={() => { void loadMessages(messagesFailedCursor) }}
+              style={{ border: 'none', background: 'none', color: '#dc2626', fontWeight: 600, cursor: 'pointer', fontSize: 12 }}
+            >
+              {messagesFailedCursor === undefined ? '从头刷新' : '重试'}
+            </button>
+          </div>
+        )}
+
+        {globalSearchActive && !contextAnchor ? (
+          <>
+            {messages.map(item => (
+              <GlobalSearchHitCard
+                key={messageKey(item)}
+                item={item}
+                onOpenContext={hit => {
+                  if (onSelectTarget) {
+                    onSelectTarget({
+                      kind: 'chat',
+                      chat: {
+                        scope: hit.scope,
+                        cid: hit.cid,
+                        kind: hit.kind,
+                        chat: hit.chat,
+                        count: 0,
+                        lastAt: hit.sentAt,
+                      },
+                      contextAround: hit.mid,
+                    })
+                  } else {
+                    setContextAnchor({ scope: hit.scope, cid: hit.cid, around: hit.mid, chatName: hit.chat, kind: hit.kind })
+                  }
                 }}
-              >
-                加载更早消息
-              </button>
-            </div>
-          )}
+              />
+            ))}
+            {!messagesLoading && messagesCursor && (
+              <div style={{ textAlign: 'center', padding: '10px 0' }}>
+                <button
+                  type="button"
+                  onClick={() => { void loadMessages(messagesCursor) }}
+                  style={{
+                    padding: '6px 14px',
+                    borderRadius: 8,
+                    border: '1px solid var(--arkme-border-subtle, rgba(15, 23, 42, 0.14))',
+                    background: 'var(--arkme-surface-card, #ffffff)',
+                    color: '#1684fc',
+                    fontSize: 12,
+                    cursor: 'pointer',
+                  }}
+                >
+                  加载更多结果
+                </button>
+              </div>
+            )}
+          </>
+        ) : (
+          chronologicalMessages.map((item, idx, list) => {
+            const prev = idx > 0 ? list[idx - 1] : undefined
+            const showTimeDivider = !prev
+              || !sameCalendarDay(new Date(prev.sentAt), new Date(item.sentAt))
+              || Math.abs(item.sentAt - prev.sentAt) >= TIME_DIVIDER_GAP_MS
+            const highlighted = contextAnchor !== undefined
+              && item.scope === contextAnchor.scope
+              && item.cid === contextAnchor.cid
+              && item.mid === contextAnchor.around
+            const selfKey = effectiveSelfByScope[item.scope]
+            const isSelf = Boolean(item.senderKey && selfKey && item.senderKey === selfKey)
+            const isGroupLike = contextAnchor ? item.kind !== 'direct' : selectedChat?.kind !== 'direct'
+            const showSender = isGroupLike || !selfKey || !item.senderKey
+            return (
+              <React.Fragment key={messageKey(item)}>
+                {showTimeDivider && item.sentAt > 0 && (
+                  <div style={{ textAlign: 'center', margin: '14px 0 12px' }}>
+                    <span
+                      style={{
+                        display: 'inline-block',
+                        padding: '2px 9px',
+                        borderRadius: 999,
+                        background: 'rgba(15, 23, 42, 0.05)',
+                        color: 'var(--arkme-text-secondary, #64748b)',
+                        fontSize: 11,
+                        fontVariantNumeric: 'tabular-nums',
+                      }}
+                    >
+                      {formatDividerTime(item.sentAt)}
+                    </span>
+                  </div>
+                )}
+                <ChatBubbleRow
+                  item={item}
+                  isSelf={isSelf}
+                  showSender={showSender}
+                  highlighted={highlighted}
+                  showContextAction={!contextAnchor && hasFilters}
+                  imageBlocksByKey={imageBlocksByKey}
+                  onOpenImagePreview={handleOpenImagePreview}
+                  onJumpContext={setContextAnchor}
+                />
+              </React.Fragment>
+            )
+          })
+        )}
 
-          {(contextAnchor ? contextLoading : messagesLoading) && (
-            <div style={{ padding: 14, textAlign: 'center', fontSize: 12.5, color: 'var(--arkme-text-secondary, #64748b)' }}>
-              加载消息中…
-            </div>
-          )}
-
-          {!contextAnchor && messagesError !== '' && (
-            <div role="alert" style={{ padding: 12, textAlign: 'center', fontSize: 12.5, color: '#dc2626' }}>
-              {messagesError}{' '}
-              <button
-                type="button"
-                onClick={() => { void loadMessages(messagesFailedCursor) }}
-                style={{ border: 'none', background: 'none', color: '#1684fc', cursor: 'pointer' }}
-              >
-                {messagesError.includes('从头刷新') ? '从头刷新' : '重试'}
-              </button>
-            </div>
-          )}
-
-          {contextAnchor && contextError !== '' && (
-            <div role="alert" style={{ padding: 12, textAlign: 'center', fontSize: 12.5, color: '#dc2626' }}>
-              {contextError}{' '}
-              <button
-                type="button"
-                onClick={() => { void loadContext(contextAnchor) }}
-                style={{ border: 'none', background: 'none', color: '#1684fc', cursor: 'pointer' }}
-              >
-                重试
-              </button>
-            </div>
-          )}
-
-          {/* Global cross-chat search results */}
-          {globalSearchActive && !contextAnchor ? (
-            <>
-              {messages.map(item => (
-                <GlobalSearchHitCard key={messageKey(item)} item={item} onOpenContext={setContextAnchor} />
-              ))}
-              {!messagesLoading && messagesCursor && (
-                <div style={{ textAlign: 'center', padding: '10px 0' }}>
-                  <button
-                    type="button"
-                    onClick={() => { void loadMessages(messagesCursor) }}
-                    style={{
-                      padding: '6px 14px',
-                      borderRadius: 8,
-                      border: '1px solid var(--arkme-border-subtle, rgba(15, 23, 42, 0.14))',
-                      background: 'var(--arkme-surface-card, #ffffff)',
-                      color: '#1684fc',
-                      fontSize: 12,
-                      cursor: 'pointer',
-                    }}
-                  >
-                    加载更多结果
-                  </button>
-                </div>
-              )}
-            </>
-          ) : (
-            /* Native chronological left/right chat bubbles */
-            chronologicalMessages.map((item, idx, list) => {
-              const prev = idx > 0 ? list[idx - 1] : undefined
-              const showTimeDivider = !prev
-                || !sameCalendarDay(new Date(prev.sentAt), new Date(item.sentAt))
-                || Math.abs(item.sentAt - prev.sentAt) >= TIME_DIVIDER_GAP_MS
-              const highlighted = contextAnchor !== undefined
-                && item.scope === contextAnchor.scope
-                && item.cid === contextAnchor.cid
-                && item.mid === contextAnchor.around
-              const selfKey = effectiveSelfByScope[item.scope]
-              const isSelf = Boolean(item.senderKey && selfKey && item.senderKey === selfKey)
-                  const isGroupLike = contextAnchor ? item.kind !== 'direct' : selectedChat?.kind !== 'direct'
-                  const showSender = isGroupLike || !selfKey || !item.senderKey
-                  return (
-                    <React.Fragment key={messageKey(item)}>
-                      {showTimeDivider && item.sentAt > 0 && (
-                        <div style={{ textAlign: 'center', margin: '14px 0 12px' }}>
-                          <span
-                            style={{
-                              display: 'inline-block',
-                              padding: '2px 9px',
-                              borderRadius: 999,
-                              background: 'rgba(15, 23, 42, 0.05)',
-                              color: 'var(--arkme-text-secondary, #64748b)',
-                              fontSize: 11,
-                              fontVariantNumeric: 'tabular-nums',
-                            }}
-                          >
-                            {formatDividerTime(item.sentAt)}
-                          </span>
-                        </div>
-                      )}
-                      <ChatBubbleRow
-                        item={item}
-                        isSelf={isSelf}
-                        showSender={showSender}
-                        highlighted={highlighted}
-                        showContextAction={!contextAnchor && hasFilters}
-                        onJumpContext={setContextAnchor}
-                      />
-                    </React.Fragment>
-                  )
-            })
-          )}
-
-          {!contextAnchor && !messagesLoading && messagesError === '' && chronologicalMessages.length === 0 && !messagesCursor && (
-            <div style={{ padding: 40, textAlign: 'center', fontSize: 13, color: 'var(--arkme-text-secondary, #64748b)' }}>
-              {globalSearchActive || hasFilters
-                ? '没有找到匹配的消息，请调整关键词或筛选条件。'
-                : !selectedChat
-                  ? summary?.state === 'importing'
-                    ? '首批对话正在入库中，稍后点击刷新即可查看。'
-                    : '请在左侧选择一个钉钉对话查看聊天记录。'
-                  : '该对话暂无已入库消息。'}
-            </div>
-          )}
-        </div>
-
-        {/* Bottom Read-Only Footer Bar (matches native chat composer height/anchor) */}
-        <footer
-          style={{
-            height: 42,
-            padding: '0 18px',
-            borderTop: '1px solid var(--arkme-border-subtle, rgba(15, 23, 42, 0.08))',
-            background: 'var(--arkme-surface-card, #ffffff)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            fontSize: 11.5,
-            color: 'var(--arkme-text-secondary, #64748b)',
-            flexShrink: 0,
-          }}
-        >
-          🔒 钉钉私人归档 · 仅本人可见 · 只读查看
-        </footer>
+        {!contextAnchor && !messagesLoading && messagesError === '' && chronologicalMessages.length === 0 && !messagesCursor && (
+          <div style={{ padding: 40, textAlign: 'center', fontSize: 13, color: 'var(--arkme-text-secondary, #64748b)' }}>
+            {globalSearchActive || hasFilters
+              ? '没有找到匹配的消息，请调整关键词或筛选条件。'
+              : '该对话暂无已入库消息。'}
+          </div>
+        )}
       </div>
+
+      {/* Bottom Read-Only Footer Bar */}
+      <footer
+        style={{
+          height: 42,
+          padding: '0 18px',
+          borderTop: '1px solid var(--arkme-border-subtle, rgba(15, 23, 42, 0.08))',
+          background: 'var(--arkme-surface-card, #ffffff)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          fontSize: 11.5,
+          color: 'var(--arkme-text-secondary, #64748b)',
+          flexShrink: 0,
+        }}
+      >
+        🔒 钉钉私人归档 · 仅本人可见 · 只读查看
+      </footer>
+
+      {fallbackPreview !== undefined && (
+        <ArkmeMediaPreview
+          blocks={fallbackPreview.blocks}
+          selected={fallbackPreview.selected}
+          onSelect={next => setFallbackPreview(prev => (prev ? { ...prev, selected: next } : undefined))}
+          onClose={() => setFallbackPreview(undefined)}
+        />
+      )}
     </section>
   )
 }

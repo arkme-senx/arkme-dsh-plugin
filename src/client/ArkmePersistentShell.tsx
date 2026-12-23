@@ -403,7 +403,7 @@ export function ArkmePersistentSidebar({
     attempt: number
   }>({ userId: authenticatedUserId, recordRevision, attempt: 0 })
   const directoryVisible = !loginMode && ui.calendarOpen !== true
-    && (ui.mode === 'source' || ui.mode === 'bot' || ui.mode === 'arko' || ui.mode === 'notifications' || ui.mode === 'team' || harnessMode || ui.mode === 'codex' || ui.mode === 'dingtalk-archive' || ui.mode === 'arko-home')
+    && (ui.mode === 'source' || ui.mode === 'bot' || ui.mode === 'arko' || ui.mode === 'notifications' || ui.mode === 'team' || harnessMode || ui.mode === 'codex' || ui.mode === 'dingtalk-archive' || ui.mode === 'wechat-import' || ui.mode === 'arko-home')
   const [preferredSidebarWidth, setPreferredSidebarWidth] = useState<number | undefined>(() => readPersistentSidebarWidth())
   const sidebarRef = useRef<HTMLElement>(null)
   const frameWidth = usePersistentFrameWidth(sidebarRef)
@@ -994,7 +994,13 @@ export function ArkmePersistentWorkspace({
       <CodexConversationSurface key={contactsAccountKey} accountKey={contactsAccountKey} userId={authenticatedUserId} active={codexVisible}/>
     </div>}
     {contactsAccountKey && authenticatedUserId !== undefined && dingtalkArchiveVisible && <div style={{ ...styles.contactsLayer, display: 'flex' }}>
-      <ArkmeDingTalkArchiveSurface key={contactsAccountKey} accountKey={contactsAccountKey} active={dingtalkArchiveVisible}/>
+      <ArkmeDingTalkArchiveSurface
+        key={contactsAccountKey}
+        accountKey={contactsAccountKey}
+        active={dingtalkArchiveVisible}
+        target={ui.dingtalkArchiveTarget}
+        onSelectTarget={target => { arkmeUi.showDingTalkArchive(target) }}
+      />
     </div>}
     {!webLockedHarness && <div
         data-arkme-owned="arkme-conversation-layer"

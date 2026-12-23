@@ -650,13 +650,17 @@ describe('WeChat import review regression guards (F4/F5/F6/F7/F8)', () => {
     expect(wechatImportDirectoryStore.snapshot('test:11').status).toBe('unknown')
   })
 
-  it('publishes WeChat directory & target transitions via ArkmeUiController and allows wechat_import pinning (R2 F3/F4)', () => {
+  it('publishes WeChat & DingTalk directory transitions via ArkmeUiController with mutual exclusion and pinning support (R2 F3/F4)', () => {
     expect(validDirectoryPreferenceKey('wechat_import')).toBe(true)
+    expect(validDirectoryPreferenceKey('dingtalk_archive')).toBe(true)
     const normalized = normalizeLocalDirectoryPreferences({
       wechat_import: { pinned: true, pinnedAt: 1_760_000_000_000 },
+      dingtalk_archive: { pinned: true, pinnedAt: 1_760_000_001_000 },
     })
     expect(normalized.wechat_import?.pinned).toBe(true)
     expect(normalized.wechat_import?.pinnedAt).toBe(1_760_000_000_000)
+    expect(normalized.dingtalk_archive?.pinned).toBe(true)
+    expect(normalized.dingtalk_archive?.pinnedAt).toBe(1_760_000_001_000)
 
     const controller = new ArkmeUiController()
     controller.authChanged(true, true)
@@ -671,7 +675,22 @@ describe('WeChat import review regression guards (F4/F5/F6/F7/F8)', () => {
     })
     controller.openWechatImportDirectory()
     expect(controller.getSnapshot().wechatImportDirectoryOpen).toBe(true)
+    expect(controller.getSnapshot().dingtalkArchiveDirectoryOpen).toBeUndefined()
 
+    // Opening DingTalk directory closes WeChat directory cleanly
+    controller.openDingTalkArchiveDirectory()
+    expect(controller.getSnapshot().dingtalkArchiveDirectoryOpen).toBe(true)
+    expect(controller.getSnapshot().wechatImportDirectoryOpen).toBeUndefined()
+    controller.showDingTalkArchive({
+      kind: 'chat',
+      chat: { scope: 'a'.repeat(64), cid: 'b'.repeat(64), kind: 'group', chat: '研发群', count: 5, lastAt: 1000 },
+    })
+    expect(controller.getSnapshot().mode).toBe('dingtalk-archive')
+    expect(controller.getSnapshot().dingtalkArchiveTarget?.kind).toBe('chat')
+    controller.closeDingTalkArchiveDirectory()
+    expect(controller.getSnapshot().dingtalkArchiveDirectoryOpen).toBeUndefined()
+
+    controller.openWechatImportDirectory()
     controller.showWechatImport({ kind: 'phones' })
     expect(controller.getSnapshot().mode).toBe('wechat-import')
     expect(controller.getSnapshot().wechatImportTarget?.kind).toBe('phones')
@@ -812,9 +831,12 @@ describe('WeChat import review regression guards (F4/F5/F6/F7/F8)', () => {
         )
       })
 
-      // Open detail drawer: detail resolves immediately, groupMembers stays pending without being aborted by setDetail
+      // Open detail drawer via top-right ··· menu: detail resolves immediately, groupMembers stays pending without being aborted by setDetail
       await act(async () => {
-        container.querySelector<HTMLButtonElement>('[data-arkme-wechat-detail-toggle="true"]')?.click()
+        container.querySelector<HTMLButtonElement>('[data-arkme-wechat-more-toggle="true"]')?.click()
+      })
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('[data-arkme-wechat-menu-item="detail"]')?.click()
       })
       expect(memberSignal?.aborted).toBe(false)
       expect(container.textContent).toContain('微信群聊')
@@ -856,6 +878,301 @@ describe('WeChat import review regression guards (F4/F5/F6/F7/F8)', () => {
       const cgMoreBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent === '加载更多')
       await act(async () => { cgMoreBtn?.click() })
       expect(container.textContent).toContain('共同群分页失败')
+
+      await act(async () => { root.unmount() })
+    } finally {
+      container.remove()
+    }
+  })
+
+  it('filters per-conversation phones and resolves private-chat common groups host-side without leaking raw wxid/window_id/sample_group_keys', async () => {
+    let activeUserId = 11
+    const runtime = {
+      requireSession: async () => ({ userId: activeUserId, accessToken: 'tok', refreshToken: 'ref' }),
+      stateStore: { uniqueCode: async () => 'test-secret-code-123456' },
+      authenticatedRelationPost: async (path: string, body: Record<string, unknown>) => {
+        if (path === '/api/v1/entity/wechat-import-conversations/list') {
+          return {
+            conversations: [
+              {
+                import_session_key: 'wxid_peer_alice',
+                ext_id: 'wxid_peer_alice',
+                name: 'Alice',
+                ext_is_group: false,
+                message_count: 18,
+                last_send_at: 1_760_000_000,
+              },
+              {
+                import_session_key: '10001@chatroom',
+                ext_id: '10001@chatroom',
+                name: '产品攻坚群',
+                ext_is_group: true,
+                message_count: 200,
+                last_send_at: 1_760_001_000,
+              },
+            ],
+            total: 2,
+            has_more: false,
+            next_offset: 2,
+          }
+        }
+        if (path === '/api/v1/entity/wechat-import-conversation-detail') {
+          expect(body.import_session_key).toBe('wxid_peer_alice')
+          return {
+            import_session_key: 'wxid_peer_alice',
+            wechat_id: 'wxid_peer_alice',
+            name: 'Alice',
+            ext_is_group: false,
+            message_count: 18,
+            common_group_count: 3,
+          }
+        }
+        if (path === '/api/v1/entity/wechat-import-phones/list') {
+          return {
+            phones: [
+              {
+                phone: '13900139000',
+                confidence: 0.95,
+                task_status: 'verified',
+                phone_province: '广东',
+                phone_city: '深圳',
+                occurrence_count: 2,
+                last_send_at: 1_760_000_200,
+                is_registered: true,
+                registered_nick_name: 'Alice',
+                evidence: [
+                  { window_id: 'wxid_peer_alice', why: '用户自述手机号', content: '我手机 13900139000', send_at: 1_760_000_200 },
+                  { window_id: 'wxid_other_bob', why: '无关', content: '无关会话', send_at: 1_760_000_300 },
+                ],
+              },
+              {
+                phone: '13800138000',
+                occurrence_count: 1,
+                last_seen_at: 1_760_000_100,
+                evidence: [
+                  { window_id: 'wxid_other_bob', sender_name: 'Bob', content_snippet: '仅在其他会话出现', send_at: 1_760_000_100 },
+                ],
+              },
+            ],
+            total: 2,
+            has_more: false,
+            next_offset: 2,
+          }
+        }
+        if (path === '/api/v1/entity/wechat-import-common-groups/list') {
+          return {
+            friends: [
+              {
+                wxid: 'wxid_peer_alice',
+                name: 'Alice',
+                common_group_count: 3,
+                sample_group_keys: ['10001@chatroom', '20002@chatroom'],
+                sample_group_names: ['产品攻坚群', '未导入老群'],
+                last_send_at: 1_760_000_500,
+              },
+            ],
+            total: 1,
+            has_more: false,
+            next_offset: 1,
+          }
+        }
+        return {}
+      },
+    } as unknown as ServiceRuntime
+
+    const service = new WechatService(runtime)
+    const listPage = await service.queryUi({ op: 'conversations', limit: 50 }) as { conversations: ArkmeWechatUiConversation[] }
+    const aliceRef = listPage.conversations[0]!.conversationRef
+
+    const detailRes = await service.queryUi({ op: 'detail', conversationRef: aliceRef }) as { commonGroupCount?: number }
+    expect(detailRes.commonGroupCount).toBe(3)
+
+    const phonesRes = await service.queryUi({ op: 'conversationPhones', conversationRef: aliceRef }) as {
+      phones: Array<{ phone: string; location?: string; confidence?: number; evidence: Array<{ contentSnippet?: string }> }>
+      truncated: boolean
+    }
+    expect(phonesRes.truncated).toBe(false)
+    expect(phonesRes.phones).toHaveLength(1)
+    expect(phonesRes.phones[0]!.phone).toBe('13900139000')
+    expect(phonesRes.phones[0]!.location).toBe('广东 深圳')
+    expect(phonesRes.phones[0]!.confidence).toBe(0.95)
+    expect(phonesRes.phones[0]!.evidence).toHaveLength(1)
+    expect(JSON.stringify(phonesRes)).not.toContain('wxid_peer_alice')
+    expect(JSON.stringify(phonesRes)).not.toContain('wxid_other_bob')
+    expect(JSON.stringify(phonesRes)).not.toContain('window_id')
+
+    const commonRes = await service.queryUi({ op: 'conversationCommonGroups', conversationRef: aliceRef }) as {
+      totalCount: number
+      isPartial: boolean
+      groups: Array<{ name: string; isImported: boolean; conversationRef?: string }>
+    }
+    expect(commonRes.totalCount).toBe(3)
+    expect(commonRes.isPartial).toBe(true)
+    expect(commonRes.groups).toHaveLength(2)
+    expect(commonRes.groups[0]).toMatchObject({ name: '产品攻坚群', isImported: true })
+    expect(commonRes.groups[0]!.conversationRef).toMatch(/^arkme-wechat-conversation-v1\./)
+    expect(commonRes.groups[1]).toMatchObject({ name: '未导入老群', isImported: false })
+    expect(commonRes.groups[1]!.conversationRef).toBeUndefined()
+    expect(JSON.stringify(commonRes)).not.toContain('wxid_peer_alice')
+    expect(JSON.stringify(commonRes)).not.toContain('10001@chatroom')
+    expect(JSON.stringify(commonRes)).not.toContain('20002@chatroom')
+
+    // Cross-account replay must fail
+    activeUserId = 22
+    await expect(service.queryUi({ op: 'conversationPhones', conversationRef: aliceRef })).rejects.toThrow('不匹配')
+    await expect(service.queryUi({ op: 'conversationCommonGroups', conversationRef: aliceRef })).rejects.toThrow('不匹配')
+  })
+
+  it('exposes top-right ··· menu insight panels for private chats (detail/phones/common-groups jump) and group chats (active + inactive members)', async () => {
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    try {
+      const privateConv = makeConversation(1, { isGroup: false, name: '产品老张' })
+      const groupConv = makeConversation(3, { isGroup: true, name: '产品攻坚群' })
+      const onSelectConversationRef = vi.fn()
+
+      callArkmeMock.mockImplementation(async (_op: string, params: Record<string, unknown>) => {
+        if (params.op === 'messages') {
+          return { conversationRef: params.conversationRef, messages: [], total: 0, hasMore: false }
+        }
+        if (params.op === 'detail') {
+          if (params.conversationRef === privateConv.conversationRef) {
+            return {
+              conversationRef: privateConv.conversationRef,
+              name: '产品老张',
+              isGroup: false,
+              messageCount: 15,
+              voiceCount: 1,
+              imageCount: 2,
+              emojiCount: 0,
+              videoCount: 0,
+              commonGroupCount: 2,
+              isBound: false,
+              hasBoundChat: false,
+            }
+          }
+          return {
+            conversationRef: groupConv.conversationRef,
+            name: '产品攻坚群',
+            isGroup: true,
+            messageCount: 99,
+            voiceCount: 0,
+            imageCount: 5,
+            emojiCount: 1,
+            videoCount: 0,
+            groupOwnerName: '群主小王',
+            groupMemberCount: 3,
+            groupCommonFriendCount: 2,
+            isBound: false,
+            hasBoundChat: false,
+          }
+        }
+        if (params.op === 'conversationPhones') {
+          return {
+            conversationRef: params.conversationRef,
+            phones: [{
+              phone: '13900139000',
+              confidence: 0.92,
+              location: '湖北武汉',
+              occurrenceCount: 1,
+              lastSeenAtMillis: 1_760_000_000_000,
+              evidence: [{ senderName: '产品老张', contentSnippet: '联系我 13900139000', sendAtMillis: 1_760_000_000_000 }],
+            }],
+            truncated: false,
+          }
+        }
+        if (params.op === 'conversationCommonGroups') {
+          return {
+            conversationRef: params.conversationRef,
+            totalCount: 2,
+            isPartial: false,
+            groups: [
+              { name: '产品攻坚群', conversationRef: groupConv.conversationRef, isImported: true },
+              { name: '未导入历史群', isImported: false },
+            ],
+          }
+        }
+        if (params.op === 'groupMembers') {
+          return {
+            conversationRef: groupConv.conversationRef,
+            members: [
+              { name: '群主小王', messageCount: 20, isOwner: true, isFriend: true, isMe: false, isInGroup: true },
+              { name: '离职同事乙', messageCount: 4, isOwner: false, isFriend: false, isMe: false, isInGroup: false },
+            ],
+            total: 2,
+            hasMore: false,
+          }
+        }
+        return {}
+      })
+
+      const root = createRoot(container)
+      await act(async () => {
+        root.render(
+          <ArkmeWechatImportSurface
+            accountScope="test:11"
+            target={{ kind: 'conversation', conversation: privateConv }}
+            onOpenBoundSource={() => {}}
+            onSelectConversationRef={onSelectConversationRef}
+          />,
+        )
+      })
+
+      // Private chat ··· menu shows detail, phones, common-groups (not group-members)
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('[data-arkme-wechat-more-toggle="true"]')?.click()
+      })
+      expect(container.querySelector('[data-arkme-wechat-menu-item="detail"]')).not.toBeNull()
+      expect(container.querySelector('[data-arkme-wechat-menu-item="phones"]')).not.toBeNull()
+      expect(container.querySelector('[data-arkme-wechat-menu-item="common-groups"]')).not.toBeNull()
+      expect(container.querySelector('[data-arkme-wechat-menu-item="group-members"]')).toBeNull()
+
+      // Switch to common groups and click imported group to jump
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('[data-arkme-wechat-menu-item="common-groups"]')?.click()
+      })
+      expect(container.textContent).toContain('产品攻坚群')
+      expect(container.textContent).toContain('未导入历史群')
+      const jumpBtn = Array.from(container.querySelectorAll('button')).find(btn => btn.textContent?.includes('产品攻坚群'))
+      await act(async () => { jumpBtn?.click() })
+      expect(onSelectConversationRef).toHaveBeenCalledWith(expect.objectContaining({
+        conversationRef: groupConv.conversationRef,
+        isGroup: true,
+      }))
+
+      // Switch to per-conversation phones
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('[data-arkme-wechat-more-toggle="true"]')?.click()
+      })
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('[data-arkme-wechat-menu-item="phones"]')?.click()
+      })
+      expect(container.textContent).toContain('13900139000')
+      expect(container.textContent).toContain('湖北武汉')
+
+      // Group chat ··· menu shows group-members and splits active vs 已退群但发过言
+      await act(async () => {
+        root.render(
+          <ArkmeWechatImportSurface
+            accountScope="test:11"
+            target={{ kind: 'conversation', conversation: groupConv }}
+            onOpenBoundSource={() => {}}
+            onSelectConversationRef={onSelectConversationRef}
+          />,
+        )
+      })
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('[data-arkme-wechat-more-toggle="true"]')?.click()
+      })
+      expect(container.querySelector('[data-arkme-wechat-menu-item="group-members"]')).not.toBeNull()
+      expect(container.querySelector('[data-arkme-wechat-menu-item="common-groups"]')).toBeNull()
+
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('[data-arkme-wechat-menu-item="group-members"]')?.click()
+      })
+      expect(container.textContent).toContain('群主小王')
+      expect(container.textContent).toContain('已退群但发过言')
+      expect(container.textContent).toContain('离职同事乙')
 
       await act(async () => { root.unmount() })
     } finally {

@@ -1,8 +1,13 @@
 // PARITY_SPEC: docs/feature-parity/dingtalk-chat-archive.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 
-import { useCallback, useEffect, useState } from 'react'
-import type { ArkmeDingTalkArchiveSummary } from '../dingtalk-archive-contract.js'
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
+import type {
+  ArkmeDingTalkArchiveChat,
+  ArkmeDingTalkArchivePage,
+  ArkmeDingTalkArchiveSummary,
+} from '../dingtalk-archive-contract.js'
 import { callArkme } from './api.js'
+import { localDirectoryPreferences, useLocalDirectoryPreferenceHydration } from './local-directory-preferences.js'
 
 interface AccountSummaryCache {
   accountKey: string
@@ -342,4 +347,276 @@ export function useDingTalkArchiveSummary(
   )
 
   return { summary, refresh }
+}
+
+const PIN_ENTRY_KEY = 'dingtalk_archive'
+
+export class DingTalkArchiveDirectoryPinPreferences {
+  private readonly listeners = new Set<() => void>()
+  private subscribed = false
+  private ensureSubscribed(): void {
+    if (this.subscribed) return
+    this.subscribed = true
+    localDirectoryPreferences.subscribe(this.invalidate)
+  }
+  subscribe = (listener: () => void): (() => void) => {
+    this.ensureSubscribed()
+    this.listeners.add(listener)
+    return () => { this.listeners.delete(listener) }
+  }
+  invalidate = (): void => {
+    for (const listener of this.listeners) listener()
+  }
+  read = (accountKey: string): boolean => {
+    if (!accountKey) return false
+    return localDirectoryPreferences.read(accountKey)[PIN_ENTRY_KEY]?.pinned === true
+  }
+  pin(accountKey: string, pinned: boolean): void | Promise<void> {
+    if (!accountKey) throw new Error('请先登录')
+    return localDirectoryPreferences.set(accountKey, PIN_ENTRY_KEY, {
+      pinned,
+      pinnedAt: pinned ? Date.now() : 0,
+    })
+  }
+}
+
+export const dingTalkArchivePinPreferences = new DingTalkArchiveDirectoryPinPreferences()
+
+export function useDingTalkArchiveDirectoryPin(accountKey: string): boolean {
+  useLocalDirectoryPreferenceHydration(accountKey)
+  return useSyncExternalStore(
+    dingTalkArchivePinPreferences.subscribe,
+    () => dingTalkArchivePinPreferences.read(accountKey),
+    () => false,
+  )
+}
+
+export interface DingTalkArchiveDirectoryState {
+  accountKey: string
+  status: 'idle' | 'loading' | 'ready' | 'error'
+  query: string
+  chats: readonly ArkmeDingTalkArchiveChat[]
+  cursor?: string | undefined
+  failedCursor?: string | undefined
+  loadingMore: boolean
+  error: string
+  stale: boolean
+  selfSenderByScope: Readonly<Record<string, string>>
+  lastActivatedAtMillis: number
+}
+
+function emptyDirectoryState(accountKey: string): DingTalkArchiveDirectoryState {
+  return {
+    accountKey,
+    status: 'idle',
+    query: '',
+    chats: [],
+    loadingMore: false,
+    error: '',
+    stale: false,
+    selfSenderByScope: {},
+    lastActivatedAtMillis: 0,
+  }
+}
+
+function mergeChats(
+  existing: readonly ArkmeDingTalkArchiveChat[],
+  incoming: readonly ArkmeDingTalkArchiveChat[],
+): ArkmeDingTalkArchiveChat[] {
+  const seen = new Set(existing.map(item => `${item.scope}:${item.cid}`))
+  const next = [...existing]
+  for (const item of incoming) {
+    const key = `${item.scope}:${item.cid}`
+    if (!seen.has(key)) {
+      seen.add(key)
+      next.push(item)
+    }
+  }
+  return next
+}
+
+function safeDirectoryError(error: unknown): { message: string; stale: boolean } {
+  const code = typeof error === 'object' && error !== null && 'code' in error && typeof (error as { code?: unknown }).code === 'string'
+    ? (error as { code: string }).code
+    : ''
+  if (error instanceof Error && error.message.trim() !== '') {
+    const message = error.message.trim().slice(0, 160)
+    return {
+      message,
+      stale: code === 'dingtalk-archive-stale' || message.includes('从头刷新') || message.includes('已变化'),
+    }
+  }
+  return { message: '加载失败，请稍后重试', stale: code === 'dingtalk-archive-stale' }
+}
+
+export class DingTalkArchiveDirectoryStore {
+  private readonly states = new Map<string, DingTalkArchiveDirectoryState>()
+  private readonly epochs = new Map<string, number>()
+  private readonly inflight = new Map<string, { epoch: number; controller: AbortController }>()
+  private readonly listeners = new Set<() => void>()
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener)
+    return () => { this.listeners.delete(listener) }
+  }
+
+  private emit(): void {
+    for (const listener of this.listeners) listener()
+  }
+
+  private epochFor(accountKey: string): number {
+    return this.epochs.get(accountKey) ?? 0
+  }
+
+  private bumpEpoch(accountKey: string): number {
+    const next = this.epochFor(accountKey) + 1
+    this.epochs.set(accountKey, next)
+    return next
+  }
+
+  snapshot(accountKey: string | undefined): DingTalkArchiveDirectoryState {
+    if (!accountKey) return emptyDirectoryState('')
+    let state = this.states.get(accountKey)
+    if (state === undefined) {
+      state = emptyDirectoryState(accountKey)
+      this.states.set(accountKey, state)
+    }
+    return state
+  }
+
+  markActivated(accountKey: string | undefined): void {
+    if (!accountKey) return
+    const current = this.snapshot(accountKey)
+    this.states.set(accountKey, { ...current, lastActivatedAtMillis: Date.now() })
+    this.emit()
+  }
+
+  recordSelfSender(accountKey: string | undefined, scope: string, senderKey: string): void {
+    if (!accountKey || !scope || !senderKey) return
+    const current = this.snapshot(accountKey)
+    if (current.selfSenderByScope[scope] === senderKey) return
+    this.states.set(accountKey, {
+      ...current,
+      selfSenderByScope: { ...current.selfSenderByScope, [scope]: senderKey },
+    })
+    this.emit()
+  }
+
+  invalidate(accountKey?: string): void {
+    if (accountKey === undefined) {
+      for (const key of new Set([...this.states.keys(), ...this.inflight.keys()])) {
+        this.bumpEpoch(key)
+        this.inflight.get(key)?.controller.abort()
+        this.inflight.delete(key)
+      }
+      this.states.clear()
+      this.emit()
+      return
+    }
+    this.bumpEpoch(accountKey)
+    this.inflight.get(accountKey)?.controller.abort()
+    this.inflight.delete(accountKey)
+    this.states.delete(accountKey)
+    this.emit()
+  }
+
+  async load(
+    accountKey: string,
+    options: { query?: string | undefined; cursor?: string | undefined; force?: boolean | undefined } = {},
+  ): Promise<void> {
+    if (!accountKey) return
+    const current = this.snapshot(accountKey)
+    const nextQuery = options.query !== undefined ? options.query.trim() : current.query
+    const isInitial = options.cursor === undefined
+    if (isInitial && !options.force && current.status === 'ready' && current.query === nextQuery) {
+      return
+    }
+    if (!isInitial && current.status === 'loading' && !current.loadingMore) {
+      return
+    }
+    this.inflight.get(accountKey)?.controller.abort()
+    const controller = new AbortController()
+    const epoch = this.bumpEpoch(accountKey)
+    this.inflight.set(accountKey, { epoch, controller })
+
+    this.states.set(accountKey, {
+      ...current,
+      query: nextQuery,
+      status: isInitial ? 'loading' : current.status === 'idle' ? 'loading' : current.status,
+      loadingMore: !isInitial,
+      error: '',
+      stale: false,
+      ...(isInitial ? { cursor: undefined, failedCursor: undefined } : {}),
+      ...(isInitial && current.query !== nextQuery ? { chats: [] } : {}),
+    })
+    this.emit()
+
+    try {
+      const page = await callArkme<ArkmeDingTalkArchivePage<ArkmeDingTalkArchiveChat>>(
+        'dingtalk.archive.chats',
+        {
+          includeUploading: true,
+          ...(nextQuery !== '' ? { q: nextQuery } : {}),
+          ...(options.cursor !== undefined ? { cursor: options.cursor } : {}),
+        },
+        controller.signal,
+      )
+      if (controller.signal.aborted || this.epochFor(accountKey) !== epoch) return
+      const latest = this.snapshot(accountKey)
+      const chats = isInitial ? page.items : mergeChats(latest.chats, page.items)
+      const nextSelf = page.selfSenderByScope && Object.keys(page.selfSenderByScope).length > 0
+        ? { ...latest.selfSenderByScope, ...page.selfSenderByScope }
+        : latest.selfSenderByScope
+      this.states.set(accountKey, {
+        ...latest,
+        query: nextQuery,
+        status: 'ready',
+        chats,
+        ...(page.cursor ? { cursor: page.cursor } : { cursor: undefined }),
+        failedCursor: undefined,
+        loadingMore: false,
+        error: '',
+        stale: false,
+        selfSenderByScope: nextSelf,
+      })
+      this.emit()
+    } catch (caught) {
+      if (controller.signal.aborted || this.epochFor(accountKey) !== epoch) return
+      const latest = this.snapshot(accountKey)
+      const { message, stale } = safeDirectoryError(caught)
+      this.states.set(accountKey, {
+        ...latest,
+        status: latest.chats.length > 0 ? 'ready' : 'error',
+        loadingMore: false,
+        error: message,
+        stale,
+        ...(stale ? { cursor: undefined, failedCursor: undefined } : { failedCursor: options.cursor }),
+      })
+      this.emit()
+    } finally {
+      if (this.inflight.get(accountKey)?.epoch === epoch) {
+        this.inflight.delete(accountKey)
+      }
+    }
+  }
+}
+
+export const dingTalkArchiveDirectoryStore = new DingTalkArchiveDirectoryStore()
+
+const EMPTY_DIR_SNAPSHOT = emptyDirectoryState('')
+
+export function useDingTalkArchiveDirectory(
+  accountKey: string | undefined,
+  enabled: boolean,
+): DingTalkArchiveDirectoryState {
+  const state = useSyncExternalStore(
+    dingTalkArchiveDirectoryStore.subscribe,
+    () => (accountKey ? dingTalkArchiveDirectoryStore.snapshot(accountKey) : EMPTY_DIR_SNAPSHOT),
+    () => EMPTY_DIR_SNAPSHOT,
+  )
+  useEffect(() => {
+    if (!enabled || !accountKey) return
+    void dingTalkArchiveDirectoryStore.load(accountKey)
+  }, [accountKey, enabled])
+  return state
 }
