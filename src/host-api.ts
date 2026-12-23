@@ -5006,6 +5006,11 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       } else if (rawTeamHint !== undefined) {
         const rawTeamId = rawTeamHint.teamId
         const rawTeamJotmoId = typeof rawTeamHint.teamJotmoId === 'string' ? rawTeamHint.teamJotmoId.trim() : ''
+        const rawExpectedEnv = rawTeamHint.expectedEnvironment
+        if (rawExpectedEnv !== undefined && rawExpectedEnv !== 'prod' && rawExpectedEnv !== 'test') {
+          throw new ArkmePluginError('miniapp-deeplink-env-mismatch', '该链接所属环境与当前登录账号不一致，请改用网页版打开。', false, 400)
+        }
+        const expectedEnvironment = rawExpectedEnv
         const teamId = typeof rawTeamId === 'number' && Number.isSafeInteger(rawTeamId) && rawTeamId > 0 ? rawTeamId : undefined
         const teamJotmoId = rawTeamJotmoId !== '' && /^[a-zA-Z0-9._-]{1,64}$/.test(rawTeamJotmoId) ? rawTeamJotmoId : undefined
         if (teamId === undefined && teamJotmoId === undefined) {
@@ -5018,6 +5023,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
           {
             ...(teamId === undefined ? {} : { teamId }),
             ...(teamJotmoId === undefined ? {} : { teamJotmoId }),
+            ...(expectedEnvironment === undefined ? {} : { expectedEnvironment }),
           },
           requestSignal,
         )

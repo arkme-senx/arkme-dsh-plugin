@@ -1,6 +1,6 @@
 // PARITY_SPEC: docs/feature-parity/miniapp-page-deeplink.md (跨端对齐必读：Markdown 对话与 Arko 小程序深链拦截)
 import { tr, useArkmeLocale } from './locale.js'
-import { Children, Fragment, isValidElement, useMemo, type CSSProperties, type ReactNode } from 'react'
+import { Children, Fragment, isValidElement, useMemo, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react'
 import Markdown, { defaultUrlTransform, type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import remarkBreaks from 'remark-breaks'
@@ -15,7 +15,9 @@ import {
   ArkmeRichText, ArkmeMentionText, copyArkmeRichText, type ArkmeMentionClickHandler, type ArkmeMentionClickPredicate,
 } from './ArkmeRichText.js'
 import type { ArkmeLinkRenderer } from './ArkmeLinkText.js'
+import { arkmeAuthStore } from './auth-store.js'
 import {
+  miniAppDeepLinkAuthScopeSnapshot,
   resolveMiniAppDeepLinkForCurrentAccount,
   tryInterceptMiniAppDeepLinkClick,
 } from './miniapp-deeplink-open.js'
@@ -101,6 +103,7 @@ export function ArkmeMarkdownBody({ text, highlightMentions = true, renderLink, 
   readMentionMembers?: ReadonlySet<string>
 }) {
   const locale = useArkmeLocale()
+  const authScope = useSyncExternalStore(arkmeAuthStore.subscribe, miniAppDeepLinkAuthScopeSnapshot, miniAppDeepLinkAuthScopeSnapshot)
   // Keep component types and unchanged Markdown stable across unrelated parent
   // updates. Recreating paragraph functions remounts the reader's DOM/selection.
   const components = useMemo<Components>(() => {
@@ -169,15 +172,17 @@ export function ArkmeMarkdownBody({ text, highlightMentions = true, renderLink, 
           href={href}
           target="_blank"
           rel="noopener noreferrer"
-          {...(miniAppTarget ? { 'data-arkme-miniapp-deeplink': miniAppTarget.intent.extensionId } : {})}
-          onClick={event => {
-            tryInterceptMiniAppDeepLinkClick(href, event.nativeEvent)
-          }}
+          {...(miniAppTarget ? {
+            'data-arkme-miniapp-deeplink': miniAppTarget.intent.extensionId,
+            onClick: event => {
+              tryInterceptMiniAppDeepLinkClick(href, event)
+            },
+          } : {})}
         >{children}</a>
       },
       input: ({ checked }) => <input type="checkbox" checked={Boolean(checked)} disabled aria-label={checked ? tr("已完成") : '未完成'} />,
     }
-  }, [highlightMentions, renderLink, onMentionClick, isMentionClickable, renderImage, mentionTargets, readMentionMembers, locale])
+  }, [highlightMentions, renderLink, onMentionClick, isMentionClickable, renderImage, mentionTargets, readMentionMembers, locale, authScope])
   const sanitizedText = useMemo(() => stripStickerWorkshopJobMarkers(text), [text])
   const body = useMemo(() => <Markdown
     urlTransform={arkmeMarkdownUrlTransform}
