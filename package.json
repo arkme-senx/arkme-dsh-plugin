@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.142",
+  "version": "3.0.143",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.142 更新",
-      "summary": "release: 群聊与团队通道消息头像及已读未读列表支持在线状态角标与整行点击发起私聊",
-      "publishedAt": "2026-12-23T15:59:55.431Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.142"
+      "title": "Arkme 插件 3.0.143 更新",
+      "summary": "release: 桌面端全局日历统一切换至「即我日历」响应式小程序 v2.0 并下线旧原生日历",
+      "publishedAt": "2026-12-23T17:19:10.589Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.143"
     },
     "localHistory": {
       "version": 1
