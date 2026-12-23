@@ -5,8 +5,8 @@ import { ChatService } from '../src/services/chat-service.js'
 import { ArkmeUpstreamResponseError } from '../src/services/service.js'
 import { OfflineContextService } from '../src/services/offline-context-service.js'
 
-const statuses = () => CHAT_TIMELINE_SOURCES.map(source => ({ source, status: 'ready' as const, itemCount: 0 }))
-function response() { return { protocol_version: 3, chat_session_uid: 'chat', timeline_items: [], sources: statuses().map(s => ({ source: s.source, status: s.status, item_count: 0 })), complete: true, window_token: 'window', has_more: false, older_has_more: false, newer_has_more: false } }
+const statuses = (version: 3 | 4 = 4) => CHAT_TIMELINE_SOURCES.filter(s => version >= 4 || s !== 'dingtalk_import').map(source => ({ source, status: 'ready' as const, itemCount: 0 }))
+function response(version: 3 | 4 = 4) { return { protocol_version: version, chat_session_uid: 'chat', timeline_items: [], sources: statuses(version).map(s => ({ source: s.source, status: s.status, item_count: 0 })), complete: true, window_token: 'window', has_more: false, older_has_more: false, newer_has_more: false } }
 function event(eventId: string, source: ArkmeUnifiedTimelineEvent['source'] = 'messages', occurredAtMillis = 10): ArkmeUnifiedTimelineEvent {
   return { eventId, source, occurredAtMillis, orderTie: eventId, contentStatus: 'available', kind: 'notice', text: eventId }
 }
@@ -161,7 +161,7 @@ describe('unified timeline owner contract', () => {
       { openSourceRef: async () => ({ kind: 'private_chat', ownerRef: 'chat' }), sourceItem: async () => ({ kind: 'private_chat' }) } as never,
       { projectChatTimelineItems: async () => [] } as never, {} as never)
     const result = await service.read('ref')
-    expect(post.mock.calls[0]?.[0]).toBe('/api/v1/chat/timeline/unified/v3')
+    expect(post.mock.calls[0]?.[0]).toBe('/api/v1/chat/timeline/unified/v4')
     expect(result.items).toEqual([])
     expect(result.unified?.events).toEqual([expect.objectContaining({ kind: 'notice', contentStatus: 'unavailable', text: '原消息未找到', hidden: true })])
     expect(JSON.stringify(result)).not.toContain('do not expose')
@@ -214,7 +214,7 @@ describe('unified timeline owner contract', () => {
     expect(own).toMatchObject({ kind: 'world-public', authorName: '我', isOwn: true })
   })
   it('does not send X-Jotmo-Self-Public-Records on delegated team group timeline reads', async () => {
-    const post = vi.fn(async () => response())
+    const post = vi.fn(async () => response(3))
     const service = new UnifiedChatTimelineService({ requireSession: async () => ({ userId: 1 }), config: { environment: 'test' }, stateStore: { uniqueCode: async () => 'key' }, authenticatedChatPost: post } as never,
       { openSourceRef: async () => ({ kind: 'group_chat', ownerRef: 'chat', groupDelegation: { accessRef: 'deleg-1', teamId: 9 } }), sourceItem: async () => ({ kind: 'group_chat', sourceKey: 'deleg:chat' }), chatDirectorySourceKey: () => 'deleg:chat', authorizeGroupDelegation: async () => undefined } as never,
       { projectChatTimelineItems: async () => [] } as never, {} as never)
@@ -228,7 +228,7 @@ describe('unified timeline owner contract', () => {
     await expect(service.read('ref')).rejects.toMatchObject({ code: 'chat-timeline-window-invalid' })
     post.mockRejectedValue(new ArkmeUpstreamResponseError('arkme-code-2002', 'bad', false, 502, { reason: 'other' }))
     await expect(service.read('ref')).rejects.toMatchObject({ code: 'arkme-code-2002' })
-    expect(post.mock.calls.every(call => call[0] === '/api/v1/chat/timeline/unified/v3')).toBe(true)
+    expect(post.mock.calls.every(call => call[0] === '/api/v1/chat/timeline/unified/v4')).toBe(true)
   })
 })
 
@@ -236,7 +236,7 @@ describe('unified timeline owner contract', () => {
 describe('unified member join names', () => {
   function setup(payloads: Record<string, unknown>[], lookup = vi.fn(async (_ids: readonly number[], _session: unknown, _signal?: AbortSignal) => new Map([[7, { displayName: '小明' }], [8, { displayName: '小红' }]]))) {
     const session = { userId: 1, accessToken: 'fixture', refreshToken: 'fixture' }
-    const raw = { ...response(), timeline_items: payloads.map((payload, index) => ({
+    const raw = { ...response(4), timeline_items: payloads.map((payload, index) => ({
       event_id: `join-${index}`, kind: 'member_join', source: 'group_metadata', occurred_at: 1700000000000 + index,
       order_tie: `join-${index}`, content_status: 'available', payload,
     })) }

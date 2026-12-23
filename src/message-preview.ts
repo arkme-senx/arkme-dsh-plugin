@@ -1120,11 +1120,34 @@ function resolveWorkroomReportPreview(layers: readonly Record<string, unknown>[]
   return undefined
 }
 
+function resolveDingTalkBindNoticePreview(payload: unknown, depth = 0): string | undefined {
+  if (depth > 4) return undefined
+  let candidate: unknown = payload
+  if (typeof candidate === 'string') {
+    try { candidate = JSON.parse(candidate) } catch { return undefined }
+  }
+  const row = object(candidate)
+  if (Object.keys(row).length === 0) return undefined
+  const renderKind = trimmedString(row.render_kind ?? row.renderKind)
+  if (renderKind === 'dingtalk_chat_bound') return '[钉钉历史聊天记录]'
+  if (renderKind === 'dingtalk_chat_bind_rejected') return '[钉钉记录关联已取消]'
+  for (const key of ['record', 'payload', 'render_content_payload', 'content_payload', 'contentPayload', 'record_payload', 'extra']) {
+    if (row[key] !== undefined) {
+      const hit = resolveDingTalkBindNoticePreview(row[key], depth + 1)
+      if (hit !== undefined) return hit
+    }
+  }
+  return undefined
+}
+
 function resolveVoiceprintPreview(layers: readonly Record<string, unknown>[]): string | undefined {
   for (const layer of layers) {
-    const renderKind = trimmedString(layer.render_kind ?? layer.renderKind)
-    if (renderKind === 'world_voiceprint_reminder') return '[声纹邀请]'
-    if (renderKind === 'world_voiceprint_ready') return '[声纹提醒]'
+    const candidates = [layer, object(layer.content_payload ?? layer.contentPayload)]
+    for (const candidate of candidates) {
+      const renderKind = trimmedString(candidate.render_kind ?? candidate.renderKind)
+      if (renderKind === 'world_voiceprint_reminder') return '[声纹邀请]'
+      if (renderKind === 'world_voiceprint_ready') return '[声纹提醒]'
+    }
   }
   return undefined
 }
@@ -1262,6 +1285,11 @@ export function resolveArkmeMessagePreview(
 
   if (isProtectedRecordContent(raw)) {
     return { text: ARKME_PROTECTED_MESSAGE_PREVIEW, isMuted: true }
+  }
+
+  const dingTalkNotice = resolveDingTalkBindNoticePreview(raw)
+  if (dingTalkNotice !== undefined) {
+    return { text: dingTalkNotice, isMuted: false }
   }
 
   const forward = resolveForwardPreview(layers)

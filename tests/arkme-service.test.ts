@@ -165,9 +165,9 @@ const config: ArkmeServiceConfig = {
   interwovenMomentsEnabled: true,
 }
 
-function unifiedResponse(sessionUid: string, data: { items: any[]; has_more?: boolean; next_before_seq?: number }) {
-  return { protocol_version: 3, chat_session_uid: sessionUid, complete: true,
-    sources: CHAT_TIMELINE_SOURCES.map(source => ({ source, status: source === 'messages' ? 'ready' : 'not_applicable', item_count: source === 'messages' ? data.items.length : 0 })),
+function unifiedResponse(sessionUid: string, data: { items: any[]; has_more?: boolean; next_before_seq?: number }, protocol: 3 | 4 = 4) {
+  return { protocol_version: protocol, chat_session_uid: sessionUid, complete: true,
+    sources: CHAT_TIMELINE_SOURCES.filter(s => protocol >= 4 || s !== 'dingtalk_import').map(source => ({ source, status: source === 'messages' ? 'ready' : 'not_applicable', item_count: source === 'messages' ? data.items.length : 0 })),
     timeline_items: data.items.map((payload, index) => {
       const relation = { ...payload.relation, rel_uid: payload.relation.rel_uid || payload.relation.record_uid }
       return { event_id: relation.rel_uid, kind: 'message', source: 'messages', occurred_at: relation.attach_at || 1,
@@ -2923,7 +2923,7 @@ describe('ArkmeService', () => {
       record: { status: 1, payload: { record_uid: 'shared', owner_user_id: owner, status: 1, version: 1, text_content: 'note' } },
     }))
     const service = new ArkmeService(config, sessions, new MemoryStateStore(), async url => {
-      if (String(url).endsWith('/timeline/unified/v3')) return json({ code: 200, data: unifiedResponse('anchor-chat', { items }) })
+      if (/\/timeline\/unified\/v[34]$/.test(String(url))) return json({ code: 200, data: unifiedResponse('anchor-chat', { items }, String(url).endsWith('/v4') ? 4 : 3) })
       return json({ code: 200, data: {} })
     })
     try {
@@ -3061,7 +3061,7 @@ describe('ArkmeService', () => {
           { user_id: 50005, nick_name: '公开用户昵称小赵' },
         ].filter(item => (body.user_ids as number[]).includes(item.user_id)),
       } })
-      if (url.endsWith('/api/v1/chat/timeline/unified/v3')) return json({ code: 200, data: unifiedResponse(JSON.parse(String(init?.body)).chat_session_uid, {
+      if (/\/api\/v1\/chat\/timeline\/unified\/v[34]$/.test(url)) return json({ code: 200, data: unifiedResponse(JSON.parse(String(init?.body)).chat_session_uid, {
         items: [
           {
             relation: { rel_uid: 'chat-relation-1', record_uid: 'chat-record-1', sender_user_id: 20002, display_name_snapshot: '小林', attach_at: 180, seq: 7 },
@@ -4211,7 +4211,7 @@ describe('ArkmeService', () => {
     sessions.session = { userId: 10001, accessToken: 'access', refreshToken: 'refresh' }
     const service = new ArkmeService(config, sessions, new MemoryStateStore(), async (input, init) => {
       const url = String(input)
-      if (url.endsWith('/api/v1/chat/timeline/unified/v3')) return json({ code: 200, data: unifiedResponse(JSON.parse(String(init?.body)).chat_session_uid, {
+      if (/\/api\/v1\/chat\/timeline\/unified\/v[34]$/.test(url)) return json({ code: 200, data: unifiedResponse(JSON.parse(String(init?.body)).chat_session_uid, {
         items: [{
           relation: { record_uid: 'record-history-1', sender_user_id: 10001, display_name_snapshot: '我', attach_at: 500, seq: 8 },
           record: {
@@ -4352,7 +4352,7 @@ describe('ArkmeService', () => {
         display_name: '海底捞',
         version: 2,
       } })
-      if (url.endsWith('/api/v1/chat/timeline/unified/v3')) return json({ code: 200, data: unifiedResponse(JSON.parse(String(init?.body)).chat_session_uid, {
+      if (/\/api\/v1\/chat\/timeline\/unified\/v[34]$/.test(url)) return json({ code: 200, data: unifiedResponse(JSON.parse(String(init?.body)).chat_session_uid, {
         items: [{
           relation: { record_uid: 'agent-record-1', sender_user_id: 10001, display_name_snapshot: '我', attach_at: 1787036400000, seq: 11 },
           record: { status: 1, payload: { text_content: '缓存名字代发', creation_source: 1 } },
@@ -4665,7 +4665,7 @@ describe('ArkmeService', () => {
           { user_id: 10001, nick_name: '我', head_img: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/a/10001/me.png?x-oss-signature=me' },
         ],
       } })
-      if (url.endsWith('/api/v1/chat/timeline/unified/v3')) return json({ code: 200, data: unifiedResponse(JSON.parse(String(init?.body)).chat_session_uid, { items: [], has_more: false }) })
+      if (/\/api\/v1\/chat\/timeline\/unified\/v[34]$/.test(url)) return json({ code: 200, data: unifiedResponse(JSON.parse(String(init?.body)).chat_session_uid, { items: [], has_more: false }) })
       throw new Error(`unexpected ${url}`)
     })
 
@@ -6510,7 +6510,7 @@ describe('ArkmeService', () => {
         const url = String(input)
         if (url === signedUrl) return new Response(new Uint8Array([1, 2, 3]), { headers: { 'Content-Type': 'image/png' } })
         const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
-        if (url.endsWith('/api/v1/chat/timeline/unified/v3')) return json({ code: 200, data: unifiedResponse(JSON.parse(String(init?.body)).chat_session_uid, {
+        if (/\/api\/v1\/chat\/timeline\/unified\/v[34]$/.test(url)) return json({ code: 200, data: unifiedResponse(JSON.parse(String(init?.body)).chat_session_uid, {
           items: [{
             relation: { record_uid: 'record-media', sender_user_id: 10001, display_name_snapshot: '我', attach_at: 100, seq: 3 },
             record: { status: 1, payload: {
@@ -6861,7 +6861,7 @@ describe('chat deletion capabilities from hydrated Record payloads', () => {
     let transientBodyFailure = true
     const service = new ArkmeService(config, sessions, new MemoryStateStore(), async (input, init) => {
       const url = String(input)
-      if (url.endsWith('/timeline/unified/v3')) {
+      if (/\/timeline\/unified\/v[34]$/.test(url)) {
         return json({ code: 200, data: { ...unifiedResponse('chat-delete', {
           items: transientBodyFailure ? items : items.filter(item => item.record.status !== 3), has_more: false,
         }), message_actions_v2: true } })
@@ -7022,7 +7022,7 @@ it.each([false, true])('keeps around bot presentation opt-in without blocking de
     sender_actor_kind: 2, sender_bot_uid: 'bot', seq: 2, attach_at: 100 },
     record: { status: 1, payload: { record_uid: 'bot-record', owner_user_id: 7, text_content: '正文先显示', version: 1 } } }
   const service = new ArkmeService(config, sessions, new MemoryStateStore(), async input => {
-    if (String(input).endsWith('/timeline/unified/v3')) return json({ code: 200, data: unifiedResponse('bot-cold', { items: [item], has_more: false }) })
+    if (/\/timeline\/unified\/v[34]$/.test(String(input))) return json({ code: 200, data: unifiedResponse('bot-cold', { items: [item], has_more: false }, String(input).endsWith('/v4') ? 4 : 3) })
     return json({ code: 200, data: { items: [] } })
   })
   const reader = (service as unknown as { chat: { senderProfiles: { read: (...args: unknown[]) => Promise<Map<string, { displayName: string }>> } } }).chat.senderProfiles
