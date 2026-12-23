@@ -203,6 +203,7 @@ export interface ArkmeMiniAppOpenRequest {
   extensionId?: string
   systemSlug?: string
   launchParams?: Record<string, string>
+  singleInstance?: boolean
   launchTeamRef?: string
   launchTeamHint?: MiniAppLaunchTeamHint
   launchSource?: string
@@ -339,6 +340,7 @@ export class ArkmeUiController {
         ...(extensionId ? { extensionId } : {}),
         ...(systemSlug ? { systemSlug } : {}),
         ...(request.launchParams === undefined ? {} : { launchParams: { ...request.launchParams } }),
+        ...(request.singleInstance === true ? { singleInstance: true } : {}),
         ...(launchTeamRef ? { launchTeamRef } : {}),
         ...(launchTeamHint === undefined ? {} : { launchTeamHint: { ...launchTeamHint } }),
         ...(launchSource ? { launchSource } : {}),

@@ -38,7 +38,6 @@ import { ArkmeAccountUsage } from './ArkmeAccountUsage.js'
 import { membershipLabel, membershipDescription, useMembership } from './arkme-membership.js'
 import { callArkme } from './api.js'
 import { ArkmeUserAvatar } from './ArkmeAvatar.js'
-import { ArkmePersonalDayCalendar } from './ArkmePersonalDayCalendar.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { arkmeAppUpdateStore, hasPendingDesktopUpdate } from './app-update-store.js'
 import { arkmeChatDirectory } from './chat-directory-store.js'
@@ -751,11 +750,6 @@ export function ArkmeProductNavigation({
         </div>
       )}
       {isRecording && recordingHintOpen && <ArkmeRecordingNavigationHint anchor={recordingButtonRef} elapsedMillis={recording.elapsedMillis} startedAt={recording.startedAt} id={recordingHintId} />}
-      {ui.calendarOpen === true && typeof document !== 'undefined' && createPortal(<ArkmePersonalDayCalendar
-        accountScope={authState.auth?.status === 'authenticated' ? `${authState.auth.environment}:${authState.auth.userId}` : undefined}
-        initialDate={ui.calendarInitialDate}
-        onClose={() => { arkmeUi.hideCalendar() }}
-      />, document.body)}
       {!compact && !locked && <div className="arkme-redesign-rail-footer">
         {authState.auth?.status === 'authenticated' && <>
         {profileOpen && typeof document !== 'undefined' && createPortal(<div

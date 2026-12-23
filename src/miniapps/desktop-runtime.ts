@@ -190,8 +190,9 @@ export type DesktopMiniAppRuntimeInvoke = (
 
 export interface DesktopMiniAppGrantInput {
   scope: string
-  range: 'created_by_app' | 'all' | 'topics' | 'room' | 'conversation' | 'selected_teams'
+  range: 'created_by_app' | 'all' | 'topics' | 'room' | 'conversation' | 'selected_teams' | 'direct_only' | 'group_only' | 'selected_chats'
   allowed_topic_uids?: string[]
+  allowed_chat_session_uids?: string[]
   /** Internal host-only numeric team IDs (stripped at host-api before returning to renderer). */
   allowed_team_ids?: number[]
   /** Opaque viewer-scoped teamRefs projected by host-api for renderer UI (never sent upstream). */
@@ -602,7 +603,59 @@ const METHOD_TO_OPERATION_ID: Record<string, string> = {
   'mp.data.record.search': 'searchRecords',
   'mp.data.record.batchGet': 'batchGetRecords',
   'mp.data.record.create': 'createRecords',
+  'mp.data.stats.summary': 'queryRecordStatsSummary',
+  'mp.data.stats.activeTime': 'queryRecordStatsActiveTime',
+  'mp.data.stats.longRecords': 'queryRecordStatsLongRecords',
+  'mp.data.stats.keywords': 'queryRecordStatsKeywords',
+  'mp.data.calendar.buckets': 'queryRecordCalendarBuckets',
+  'mp.data.calendar.heat': 'queryRecordCalendarHeat',
+  'mp.data.calendar.dayRecords': 'queryRecordCalendarDayRecords',
+  'mp.data.calendar.firstRecord': 'queryRecordCalendarFirstRecord',
+  'mp.data.location.query': 'queryRecordLocations',
   'mp.data.person.resolve': 'resolvePeople',
+  'mp.data.recording.query': 'queryRecordings',
+  'mp.data.recording.batchGet': 'batchGetRecordings',
+  'mp.data.recording.transcript': 'queryRecordingTranscript',
+  'mp.data.recording.summaries': 'queryRecordingSummaries',
+  'mp.data.recording.summaryRead': 'readRecordingSummary',
+  'mp.data.recording.resolveSpeakers': 'resolveRecordingSpeakers',
+  'mp.data.call.query': 'queryCalls',
+  'mp.data.call.batchGet': 'batchGetCalls',
+  'mp.data.call.transcript': 'queryCallTranscript',
+  'mp.data.chat.listConversations': 'listChatConversations',
+  'mp.data.chat.queryConversations': 'queryChatConversations',
+  'mp.data.chat.resolveConversations': 'resolveChatConversations',
+  'mp.data.chat.queryMessages': 'queryChatMessages',
+  'mp.data.chat.searchMessages': 'searchChatMessages',
+  'mp.data.chat.batchGetMessages': 'batchGetChatMessages',
+  'mp.data.chat.readContext': 'readChatMessageContext',
+  'mp.data.chat.listMembers': 'listChatMembers',
+  'mp.data.chat.listMessageSources': 'listChatMessageSources',
+  'mp.data.chat.readMessageChanges': 'readChatMessageChanges',
+  'mp.data.chat.readMessageContent': 'readChatMessageContent',
+  'mp.data.chat.stats': 'queryChatSessionStats',
+  'mp.data.anniversary.home.get': 'getAnniversaryHome',
+  'mp.data.anniversary.detail.get': 'getAnniversaryDetail',
+  'mp.data.anniversary.evidence.open': 'openAnniversaryEvidence',
+  'mp.data.anniversary.models.get': 'getAnniversaryModels',
+  'mp.data.anniversary.progress.get': 'getAnniversaryProgress',
+  'mp.data.anniversary.candidate.confirm': 'confirmAnniversaryCandidate',
+  'mp.data.anniversary.candidate.dismiss': 'dismissAnniversaryCandidate',
+  'mp.data.anniversary.item.create': 'createManualAnniversary',
+  'mp.data.anniversary.item.delete': 'deleteSavedAnniversary',
+  'mp.data.anniversary.analysis.refresh': 'refreshAnniversaryAnalysis',
+  'mp.data.anniversary.analysis.stop': 'stopAnniversaryAnalysis',
+  'mp.data.anniversary.model.activate': 'activateAnniversaryModel',
+  'mp.data.dayReview.capabilities': 'getDayReviewCapabilities',
+  'mp.data.dayReview.monthStatus': 'getDayReviewMonthStatus',
+  'mp.data.dayReview.state': 'getDayReviewState',
+  'mp.data.dayReview.result': 'getDayReviewResult',
+  'mp.data.dayReview.models': 'getDayReviewModels',
+  'mp.data.dayReview.prompts': 'getDayReviewPrompts',
+  'mp.data.dayReview.source': 'getDayReviewSource',
+  'mp.data.dayReview.evidence': 'getDayReviewEvidence',
+  'mp.data.dayReview.create': 'createDayReview',
+  'mp.data.dayReview.resume': 'resumeDayReview',
   'mp.data.arrangement.query': 'queryArrangements',
   'mp.data.arrangement.batchGet': 'batchGetArrangements',
   'mp.data.arrangement.create': 'createArrangements',
@@ -690,7 +743,59 @@ const METHOD_TO_REQUIRED_SCOPE: Record<string, string> = {
   'mp.data.record.search': 'record:read',
   'mp.data.record.batchGet': 'record:read',
   'mp.data.record.create': 'record:write',
+  'mp.data.stats.summary': 'record:read',
+  'mp.data.stats.activeTime': 'record:read',
+  'mp.data.stats.longRecords': 'record:read',
+  'mp.data.stats.keywords': 'record:read',
+  'mp.data.calendar.buckets': 'record:read',
+  'mp.data.calendar.heat': 'record:read',
+  'mp.data.calendar.dayRecords': 'record:read',
+  'mp.data.calendar.firstRecord': 'record:read',
+  'mp.data.location.query': 'record:read',
   'mp.data.person.resolve': 'person:read',
+  'mp.data.recording.query': 'recording:read',
+  'mp.data.recording.batchGet': 'recording:read',
+  'mp.data.recording.transcript': 'recording:read',
+  'mp.data.recording.summaries': 'recording:read',
+  'mp.data.recording.summaryRead': 'recording:read',
+  'mp.data.recording.resolveSpeakers': 'recording:read',
+  'mp.data.call.query': 'call:read',
+  'mp.data.call.batchGet': 'call:read',
+  'mp.data.call.transcript': 'call:read',
+  'mp.data.chat.listConversations': 'chat:read',
+  'mp.data.chat.queryConversations': 'chat:read',
+  'mp.data.chat.resolveConversations': 'chat:read',
+  'mp.data.chat.queryMessages': 'chat:read',
+  'mp.data.chat.searchMessages': 'chat:read',
+  'mp.data.chat.batchGetMessages': 'chat:read',
+  'mp.data.chat.readContext': 'chat:read',
+  'mp.data.chat.listMembers': 'chat:read',
+  'mp.data.chat.listMessageSources': 'chat:read',
+  'mp.data.chat.readMessageChanges': 'chat:read',
+  'mp.data.chat.readMessageContent': 'chat:read',
+  'mp.data.chat.stats': 'chat:read',
+  'mp.data.anniversary.home.get': 'anniversary:read',
+  'mp.data.anniversary.detail.get': 'anniversary:read',
+  'mp.data.anniversary.evidence.open': 'anniversary:read',
+  'mp.data.anniversary.models.get': 'anniversary:read',
+  'mp.data.anniversary.progress.get': 'anniversary:read',
+  'mp.data.anniversary.candidate.confirm': 'anniversary:write',
+  'mp.data.anniversary.candidate.dismiss': 'anniversary:write',
+  'mp.data.anniversary.item.create': 'anniversary:write',
+  'mp.data.anniversary.item.delete': 'anniversary:write',
+  'mp.data.anniversary.analysis.refresh': 'anniversary:manage',
+  'mp.data.anniversary.analysis.stop': 'anniversary:manage',
+  'mp.data.anniversary.model.activate': 'anniversary:manage',
+  'mp.data.dayReview.capabilities': 'day_review:read',
+  'mp.data.dayReview.monthStatus': 'day_review:read',
+  'mp.data.dayReview.state': 'day_review:read',
+  'mp.data.dayReview.result': 'day_review:read',
+  'mp.data.dayReview.models': 'day_review:read',
+  'mp.data.dayReview.prompts': 'day_review:read',
+  'mp.data.dayReview.source': 'day_review:read',
+  'mp.data.dayReview.evidence': 'day_review:read',
+  'mp.data.dayReview.create': 'day_review:write',
+  'mp.data.dayReview.resume': 'day_review:write',
   'mp.data.arrangement.query': 'arrangement:read',
   'mp.data.arrangement.batchGet': 'arrangement:read',
   'mp.data.arrangement.create': 'arrangement:write',
@@ -2152,6 +2257,19 @@ export function buildDesktopBridgeScript(
     }
 
     if (envelope && envelope.type === 'request' && (
+      method === 'mp.ui.askArko' ||
+      (method === 'mp.ui.openEvidence' && !(envelope.params && typeof envelope.params.kind === 'string' && envelope.params.kind.trim() === 'chat_session'))
+    )) {
+      notifyParent({
+        __arkme_miniapp_ui_req__: true,
+        sessionId: SESSION_ID,
+        envelope: envelope,
+        startedAt: startedAt
+      });
+      return;
+    }
+
+    if (envelope && envelope.type === 'request' && (
       method === 'mp.ui.toast' ||
       method === 'mp.ui.setTitle' ||
       method === 'mp.ui.setOrientation' ||
@@ -2400,6 +2518,7 @@ export function buildDesktopBridgeScript(
         saveHostMedia: function (p) { return call('mp.ui.saveHostMedia', p || {}); },
         openEvidence: function (p) { return call('mp.ui.openEvidence', p || {}); },
         openRelationshipDossier: function (p) { return call('mp.ui.openRelationshipDossier', p || {}); },
+        askArko: function (p) { return call('mp.ui.askArko', typeof p === 'string' ? { prompt: p } : (p || {})); },
         close: function () { return call('mp.ui.close', {}); }
       },
       host: {
@@ -2606,8 +2725,84 @@ export function buildDesktopBridgeScript(
           batchGet: function (p) { return call('mp.data.record.batchGet', p || {}); },
           create: function (p) { return call('mp.data.record.create', p || {}); }
         },
+        stats: {
+          summary: function (p) { return call('mp.data.stats.summary', p || {}); },
+          activeTime: function (p) { return call('mp.data.stats.activeTime', p || {}); },
+          longRecords: function (p) { return call('mp.data.stats.longRecords', p || {}); },
+          keywords: function (p) { return call('mp.data.stats.keywords', p || {}); }
+        },
+        calendar: {
+          buckets: function (p) { return call('mp.data.calendar.buckets', p || {}); },
+          heat: function (p) { return call('mp.data.calendar.heat', p || {}); },
+          dayRecords: function (p) { return call('mp.data.calendar.dayRecords', p || {}); },
+          firstRecord: function (p) { return call('mp.data.calendar.firstRecord', p || {}); }
+        },
+        location: {
+          query: function (p) { return call('mp.data.location.query', p || {}); }
+        },
         person: {
           resolve: function (p) { return call('mp.data.person.resolve', p || {}); }
+        },
+        recording: {
+          query: function (p) { return call('mp.data.recording.query', p || {}); },
+          batchGet: function (p) { return call('mp.data.recording.batchGet', p || {}); },
+          transcript: function (p) { return call('mp.data.recording.transcript', p || {}); },
+          summaries: function (p) { return call('mp.data.recording.summaries', p || {}); },
+          summaryRead: function (p) { return call('mp.data.recording.summaryRead', p || {}); },
+          resolveSpeakers: function (p) { return call('mp.data.recording.resolveSpeakers', p || {}); }
+        },
+        call: {
+          query: function (p) { return call('mp.data.call.query', p || {}); },
+          batchGet: function (p) { return call('mp.data.call.batchGet', p || {}); },
+          transcript: function (p) { return call('mp.data.call.transcript', p || {}); }
+        },
+        chat: {
+          listConversations: function (p) { return call('mp.data.chat.listConversations', p || {}); },
+          queryConversations: function (p) { return call('mp.data.chat.queryConversations', p || {}); },
+          resolveConversations: function (p) { return call('mp.data.chat.resolveConversations', p || {}); },
+          queryMessages: function (p) { return call('mp.data.chat.queryMessages', p || {}); },
+          searchMessages: function (p) { return call('mp.data.chat.searchMessages', p || {}); },
+          batchGetMessages: function (p) { return call('mp.data.chat.batchGetMessages', p || {}); },
+          readContext: function (p) { return call('mp.data.chat.readContext', p || {}); },
+          listMembers: function (p) { return call('mp.data.chat.listMembers', p || {}); },
+          listMessageSources: function (p) { return call('mp.data.chat.listMessageSources', p || {}); },
+          readMessageChanges: function (p) { return call('mp.data.chat.readMessageChanges', p || {}); },
+          readMessageContent: function (p) { return call('mp.data.chat.readMessageContent', p || {}); },
+          stats: function (p) { return call('mp.data.chat.stats', p || {}); }
+        },
+        anniversary: {
+          home: { get: function (p) { return call('mp.data.anniversary.home.get', p || {}); } },
+          detail: { get: function (p) { return call('mp.data.anniversary.detail.get', p || {}); } },
+          evidence: { open: function (p) { return call('mp.data.anniversary.evidence.open', p || {}); } },
+          models: { get: function (p) { return call('mp.data.anniversary.models.get', p || {}); } },
+          progress: { get: function (p) { return call('mp.data.anniversary.progress.get', p || {}); } },
+          candidate: {
+            confirm: function (p) { return call('mp.data.anniversary.candidate.confirm', p || {}); },
+            dismiss: function (p) { return call('mp.data.anniversary.candidate.dismiss', p || {}); }
+          },
+          item: {
+            create: function (p) { return call('mp.data.anniversary.item.create', p || {}); },
+            delete: function (p) { return call('mp.data.anniversary.item.delete', p || {}); }
+          },
+          analysis: {
+            refresh: function (p) { return call('mp.data.anniversary.analysis.refresh', p || {}); },
+            stop: function (p) { return call('mp.data.anniversary.analysis.stop', p || {}); }
+          },
+          model: {
+            activate: function (p) { return call('mp.data.anniversary.model.activate', p || {}); }
+          }
+        },
+        dayReview: {
+          capabilities: function (p) { return call('mp.data.dayReview.capabilities', p || {}); },
+          monthStatus: function (p) { return call('mp.data.dayReview.monthStatus', p || {}); },
+          state: function (p) { return call('mp.data.dayReview.state', p || {}); },
+          result: function (p) { return call('mp.data.dayReview.result', p || {}); },
+          models: function (p) { return call('mp.data.dayReview.models', p || {}); },
+          prompts: function (p) { return call('mp.data.dayReview.prompts', p || {}); },
+          source: function (p) { return call('mp.data.dayReview.source', p || {}); },
+          evidence: function (p) { return call('mp.data.dayReview.evidence', p || {}); },
+          create: function (p) { return call('mp.data.dayReview.create', p || {}); },
+          resume: function (p) { return call('mp.data.dayReview.resume', p || {}); }
         },
         arrangement: {
           query: function (p) { return call('mp.data.arrangement.query', p || {}); },
@@ -2849,10 +3044,18 @@ const DESKTOP_EVENT_ALL_ONLY_SCOPES = new Set([
   'event:read',
   'event:write',
   'event:manage',
+  'anniversary:read',
+  'anniversary:write',
+  'anniversary:manage',
+  'day_review:read',
+  'day_review:write',
   'entity:read',
   'entity:write',
   'entity:manage',
+  'recording:read',
+  'call:read',
 ])
+const DESKTOP_CHAT_RANGE_VALUES = new Set(['all', 'direct_only', 'group_only', 'selected_chats'])
 const DESKTOP_TEAM_RANGE_SCOPES = new Set([
   'storage:team',
   'team_agent:read',
@@ -2880,6 +3083,10 @@ function isDesktopAllOnlyGrantScope(scope: string): boolean {
   )
 }
 
+function isDesktopChatReadGrantScope(scope: string): boolean {
+  return scope === 'chat:read'
+}
+
 function isDesktopTeamRangeGrantScope(scope: string): boolean {
   return DESKTOP_TEAM_RANGE_SCOPES.has(scope)
 }
@@ -2894,12 +3101,25 @@ function sanitizeAllowedTeamIds(raw: unknown): number[] | undefined {
   return [...seen].sort((a, b) => a - b)
 }
 
+function sanitizeAllowedChatSessionUids(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 200) return undefined
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (typeof item !== 'string') return undefined
+    const trimmed = item.trim()
+    if (!trimmed || trimmed.length > 128) return undefined
+    seen.add(trimmed)
+  }
+  return [...seen]
+}
+
 function cloneWireGrant(g: DesktopMiniAppGrantInput): DesktopMiniAppGrantInput {
   return {
     scope: g.scope,
     range: g.range,
     ...(g.allowed_topic_uids ? { allowed_topic_uids: [...g.allowed_topic_uids] } : {}),
     ...(g.allowed_team_ids ? { allowed_team_ids: [...g.allowed_team_ids] } : {}),
+    ...(g.allowed_chat_session_uids ? { allowed_chat_session_uids: [...g.allowed_chat_session_uids] } : {}),
   }
 }
 
@@ -3293,7 +3513,15 @@ export class ArkmeDesktopMiniAppRuntime {
           if (!item || typeof item !== 'object' || Array.isArray(item)) continue
           const g = item as Record<string, unknown>
           const scope = typeof g.scope === 'string' ? g.scope.trim() : ''
-          const range = g.range === 'all' || g.range === 'topics' || g.range === 'created_by_app' || g.range === 'room' || g.range === 'conversation' || g.range === 'selected_teams'
+          const range = g.range === 'all' ||
+            g.range === 'topics' ||
+            g.range === 'created_by_app' ||
+            g.range === 'room' ||
+            g.range === 'conversation' ||
+            g.range === 'selected_teams' ||
+            g.range === 'direct_only' ||
+            g.range === 'group_only' ||
+            g.range === 'selected_chats'
             ? g.range
             : undefined
           if (!scope || !range) continue
@@ -3302,11 +3530,14 @@ export class ArkmeDesktopMiniAppRuntime {
             : undefined
           const allowedTeamIds = range === 'selected_teams' ? sanitizeAllowedTeamIds(g.allowed_team_ids) : undefined
           if (range === 'selected_teams' && !allowedTeamIds) continue
+          const allowedChatUids = range === 'selected_chats' ? sanitizeAllowedChatSessionUids(g.allowed_chat_session_uids) : undefined
+          if (range === 'selected_chats' && !allowedChatUids) continue
           grants.push({
             scope,
             range,
             ...(range === 'topics' && allowedTopics && allowedTopics.length > 0 ? { allowed_topic_uids: allowedTopics } : {}),
             ...(range === 'selected_teams' && allowedTeamIds ? { allowed_team_ids: allowedTeamIds } : {}),
+            ...(range === 'selected_chats' && allowedChatUids ? { allowed_chat_session_uids: allowedChatUids } : {}),
           })
         }
         const declaredScopes = Array.isArray(rec.declaredScopes)
@@ -3435,6 +3666,19 @@ export class ArkmeDesktopMiniAppRuntime {
           seen.add(g.scope)
           restored.push({ scope: g.scope, range: 'selected_teams', allowed_team_ids: teamIds })
         }
+        continue
+      }
+      if (isDesktopChatReadGrantScope(g.scope)) {
+        if (!DESKTOP_CHAT_RANGE_VALUES.has(g.range)) continue
+        if (g.range === 'selected_chats') {
+          const chatUids = sanitizeAllowedChatSessionUids(g.allowed_chat_session_uids)
+          if (!chatUids) continue
+          seen.add(g.scope)
+          restored.push({ scope: g.scope, range: 'selected_chats', allowed_chat_session_uids: chatUids })
+          continue
+        }
+        seen.add(g.scope)
+        restored.push({ scope: g.scope, range: g.range })
         continue
       }
       if (g.scope === 'room:session' || g.scope === 'room:state') {
@@ -3816,10 +4060,12 @@ export class ArkmeDesktopMiniAppRuntime {
       const fallbackRange =
         isAllOnly
           ? 'all'
-          : isTeamScope
-            ? 'selected_teams'
-            : isConversationScope
-              ? 'conversation'
+          : isDesktopChatReadGrantScope(scope)
+            ? 'all'
+            : isTeamScope
+              ? 'selected_teams'
+              : isConversationScope
+                ? 'conversation'
               : (scope === 'room:session' || scope === 'room:state' ? 'room' : 'created_by_app')
       return {
         scope,
@@ -4180,10 +4426,12 @@ export class ArkmeDesktopMiniAppRuntime {
       const fallbackRange =
         isAllOnly
           ? 'all'
-          : isTeamScope
-            ? 'selected_teams'
-            : isConversationScope
-              ? 'conversation'
+          : isDesktopChatReadGrantScope(scope)
+            ? 'all'
+            : isTeamScope
+              ? 'selected_teams'
+              : isConversationScope
+                ? 'conversation'
               : (scope === 'room:session' || scope === 'room:state' ? 'room' : 'created_by_app')
       return {
         scope,
@@ -4515,6 +4763,19 @@ export class ArkmeDesktopMiniAppRuntime {
         }
         continue
       }
+      if (isDesktopChatReadGrantScope(g.scope)) {
+        if (!DESKTOP_CHAT_RANGE_VALUES.has(g.range)) continue
+        if (g.range === 'selected_chats') {
+          const chatUids = sanitizeAllowedChatSessionUids(g.allowed_chat_session_uids)
+          if (!chatUids) continue
+          seen.add(g.scope)
+          out.push({ scope: g.scope, range: 'selected_chats', allowed_chat_session_uids: chatUids })
+          continue
+        }
+        seen.add(g.scope)
+        out.push({ scope: g.scope, range: g.range })
+        continue
+      }
       if (g.scope === 'room:session' || g.scope === 'room:state') {
         seen.add(g.scope)
         out.push({ scope: g.scope, range: 'room' })
@@ -4783,6 +5044,21 @@ export class ArkmeDesktopMiniAppRuntime {
             }
             throw new Error(`${scope} 权限仅支持 range="selected_teams" 或 range="all"`)
           }
+          if (isDesktopChatReadGrantScope(scope)) {
+            if (!DESKTOP_CHAT_RANGE_VALUES.has(g.range)) {
+              throw new Error(`${scope} 权限仅支持 all、direct_only、group_only 或 selected_chats`)
+            }
+            if (g.range === 'selected_chats') {
+              const chatUids = sanitizeAllowedChatSessionUids(g.allowed_chat_session_uids)
+              if (!chatUids) {
+                throw new Error(`${scope} 使用 range="selected_chats" 时必须提供 1..200 个有效会话 ID`)
+              }
+              sanitized.push({ scope, range: 'selected_chats', allowed_chat_session_uids: chatUids })
+              continue
+            }
+            sanitized.push({ scope, range: g.range })
+            continue
+          }
           if (scope === 'room:session' || scope === 'room:state') {
             sanitized.push({ scope, range: 'room' })
             continue
@@ -4962,7 +5238,7 @@ export class ArkmeDesktopMiniAppRuntime {
     const baseCapabilities = [
         'mp.ui.confirm', 'mp.ui.actionSheet', 'mp.ui.pickDate', 'mp.ui.pickTime', 'mp.ui.pickOption', 'mp.ui.setBackButton', 'mp.ui.stopPullRefresh',
         'mp.ui.toast', 'mp.ui.setTitle', 'mp.ui.setOrientation', 'mp.ui.getTheme', 'mp.ui.shareMiniApp', 'mp.ui.saveImage', 'mp.ui.openTaskForm', 'mp.ui.openMiniApp',
-        'mp.ui.openPhotoGallery', 'mp.ui.saveHostMedia', 'mp.ui.openEvidence', 'mp.ui.openRelationshipDossier', 'mp.ui.close',
+        'mp.ui.openPhotoGallery', 'mp.ui.saveHostMedia', 'mp.ui.openEvidence', 'mp.ui.openRelationshipDossier', 'mp.ui.askArko', 'mp.ui.close',
         'mp.host.getSupportedActions', 'mp.host.dispatchAction',
         'mp.device.haptic', 'mp.device.getInfo', 'mp.device.getLayout', 'mp.audio.playSfx',
         'mp.local.get', 'mp.local.set', 'mp.local.remove', 'mp.local.listKeys', 'mp.local.getMeta', 'mp.local.clear',
@@ -4975,7 +5251,18 @@ export class ArkmeDesktopMiniAppRuntime {
         'mp.activity.capabilities', 'mp.activity.begin', 'mp.activity.emit', 'mp.activity.end',
         'mp.data.topic.list', 'mp.data.topic.resolve',
         'mp.data.record.query', 'mp.data.record.search', 'mp.data.record.batchGet', 'mp.data.record.create',
+        'mp.data.stats.summary', 'mp.data.stats.activeTime', 'mp.data.stats.longRecords', 'mp.data.stats.keywords',
+        'mp.data.calendar.buckets', 'mp.data.calendar.heat', 'mp.data.calendar.dayRecords', 'mp.data.calendar.firstRecord',
+        'mp.data.location.query',
         'mp.data.person.resolve',
+        'mp.data.recording.query', 'mp.data.recording.batchGet', 'mp.data.recording.transcript', 'mp.data.recording.summaries', 'mp.data.recording.summaryRead', 'mp.data.recording.resolveSpeakers',
+        'mp.data.call.query', 'mp.data.call.batchGet', 'mp.data.call.transcript',
+        'mp.data.chat.listConversations', 'mp.data.chat.queryConversations', 'mp.data.chat.resolveConversations', 'mp.data.chat.queryMessages', 'mp.data.chat.searchMessages', 'mp.data.chat.batchGetMessages', 'mp.data.chat.readContext', 'mp.data.chat.listMembers', 'mp.data.chat.listMessageSources', 'mp.data.chat.readMessageChanges', 'mp.data.chat.readMessageContent', 'mp.data.chat.stats',
+        'mp.data.anniversary.home.get', 'mp.data.anniversary.detail.get', 'mp.data.anniversary.evidence.open', 'mp.data.anniversary.models.get', 'mp.data.anniversary.progress.get',
+        'mp.data.anniversary.candidate.confirm', 'mp.data.anniversary.candidate.dismiss', 'mp.data.anniversary.item.create', 'mp.data.anniversary.item.delete',
+        'mp.data.anniversary.analysis.refresh', 'mp.data.anniversary.analysis.stop', 'mp.data.anniversary.model.activate',
+        'mp.data.dayReview.capabilities', 'mp.data.dayReview.monthStatus', 'mp.data.dayReview.state', 'mp.data.dayReview.result', 'mp.data.dayReview.models', 'mp.data.dayReview.prompts', 'mp.data.dayReview.source', 'mp.data.dayReview.evidence',
+        'mp.data.dayReview.create', 'mp.data.dayReview.resume',
         'mp.data.arrangement.query', 'mp.data.arrangement.batchGet', 'mp.data.arrangement.create', 'mp.data.arrangement.update', 'mp.data.arrangement.transition', 'mp.data.arrangement.delete',
         'mp.data.event.catalog.list', 'mp.data.event.stream.query', 'mp.data.event.detail.get',
         'mp.data.event.note.create', 'mp.data.event.record.feedback', 'mp.data.event.subscription.set',
@@ -5261,6 +5548,13 @@ export class ArkmeDesktopMiniAppRuntime {
       }
       return okReply({ orientation: rawOrient, applied: true })
     }
+    if (method === 'mp.ui.askArko') {
+      const prompt = typeof params.prompt === 'string' ? params.prompt.trim() : ''
+      if (!prompt) {
+        return errReply('invalid_request', 'mp.ui.askArko 需要非空 prompt')
+      }
+      return okReply({ opened: true })
+    }
     if (method === 'mp.ui.openTaskForm') {
       if (!session.grantsConfirmed && session.permissions.length > 0) {
         return errReply('permission_denied', '请先完成小程序权限确认后再打开收集表单')
@@ -5467,6 +5761,21 @@ export class ArkmeDesktopMiniAppRuntime {
         )
         if (!validTeamRange) {
           return errReply('permission_denied', `${requiredScope} 权限授权范围无效`)
+        }
+      }
+      if (method === 'mp.data.calendar.heat' || method === 'mp.data.calendar.firstRecord') {
+        if (matchedGrant.range !== 'all') {
+          return errReply('permission_denied', `${method} 仅允许 record:read 的 range="all" 授权`)
+        }
+      }
+      if (method === 'mp.data.calendar.dayRecords' || method === 'mp.data.location.query') {
+        const validCalDayRange = matchedGrant.range === 'all' || (
+          matchedGrant.range === 'topics' &&
+          Array.isArray(matchedGrant.allowed_topic_uids) &&
+          matchedGrant.allowed_topic_uids.length > 0
+        )
+        if (!validCalDayRange) {
+          return errReply('permission_denied', `${method} 仅允许 record:read 的 range="all" 或有效 topics 授权`)
         }
       }
     }

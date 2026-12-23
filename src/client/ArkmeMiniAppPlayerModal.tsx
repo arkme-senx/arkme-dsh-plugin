@@ -8,7 +8,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
+import { ArkmeCallDetailDrawer } from './ArkmeCallDetailDrawer.js'
 import { ArkmeFloatingArkoCompanion, trackDesktopMiniAppOverlayMount } from './ArkmeFloatingArkoCompanion.js'
+import { ArkmeLocationDialog } from './ArkmeLocationDialog.js'
 import { ArkmeMiniAppWindowHeader } from './ArkmeMiniAppWindowHeader.js'
 import { ArkmeTimelineDetailDrawer } from './ArkmeNoteDetails.js'
 import { withArkmeReadDeadline } from './read-deadline.js'
@@ -16,8 +18,10 @@ import { arkmeTheme } from './arkme-theme.js'
 import { callArkme } from './api.js'
 import { arkmeAuthStore } from './auth-store.js'
 import { arkmeArkoComposerDraftKey, arkmeComposerDraftStore } from './composer-draft-store.js'
+import type { LocationDateFilter } from './day-location-cache.js'
 import { formatArkmeDateTime } from './display-time-zone.js'
 import { arkmeIntlLocale, tr } from './locale.js'
+import { openBrowseWindow } from './long-article-window.js'
 import {
   publishLoginDeviceSurfaceRefresh,
   subscribeLoginDeviceChanges,
@@ -332,6 +336,14 @@ const SCOPE_LABELS: Record<string, { title: string; highRisk?: boolean; official
   'record:read': { title: '读取快记内容' },
   'record:write': { title: '创建快记内容' },
   'person:read': { title: '读取关联联系人展示名称' },
+  'recording:read': { title: '读取录音与转写摘要' },
+  'call:read': { title: '读取通话记录与纪要' },
+  'chat:read': { title: '读取会话与聊天消息' },
+  'day_review:read': { title: '读取全天日回顾与时间轴' },
+  'day_review:write': { title: '生成或续跑全天日回顾' },
+  'anniversary:read': { title: '读取纪念日与关联原文' },
+  'anniversary:write': { title: '新增、确认或删除纪念日' },
+  'anniversary:manage': { title: '管理纪念日分析模型与重跑', highRisk: true },
   'event:read': { title: '读取生活事件与订阅列表' },
   'event:write': { title: '管理事件订阅、记录反馈与自定义规则' },
   'event:manage': {
@@ -416,6 +428,13 @@ function isActivityWriteDefaultEnabled(session: DesktopMiniAppSessionSummary): b
 function isAllOnlyGrantScope(scope: string): boolean {
   return (
     scope === 'person:read' ||
+    scope === 'recording:read' ||
+    scope === 'call:read' ||
+    scope === 'day_review:read' ||
+    scope === 'day_review:write' ||
+    scope === 'anniversary:read' ||
+    scope === 'anniversary:write' ||
+    scope === 'anniversary:manage' ||
     scope === 'notification:send' ||
     scope === 'activity:write' ||
     scope === 'event:read' ||
@@ -426,6 +445,12 @@ function isAllOnlyGrantScope(scope: string): boolean {
     scope === 'entity:manage'
   )
 }
+
+export function isChatRangeGrantScope(scope: string): boolean {
+  return scope === 'chat:read'
+}
+
+const VALID_CHAT_GRANT_RANGES = new Set<SelectedGrantRange>(['all', 'direct_only', 'group_only', 'selected_chats'])
 
 function clampTeamIntakeDependentsToRead(
   grants: Record<string, SelectedGrantEntry>,
@@ -467,12 +492,20 @@ export function isTeamRangeGrantScope(scope: string): boolean {
   )
 }
 
-export type SelectedGrantRange = 'created_by_app' | 'topics' | 'all' | 'selected_teams'
+export type SelectedGrantRange =
+  | 'created_by_app'
+  | 'topics'
+  | 'all'
+  | 'selected_teams'
+  | 'direct_only'
+  | 'group_only'
+  | 'selected_chats'
 
 export interface SelectedGrantEntry {
   enabled: boolean
   range: SelectedGrantRange
   allowedTeamRefs?: string[]
+  allowedChatSessionUids?: string[]
 }
 
 function teamRoleLabel(role: ArkmeTeam['currentUserRole']): string {
@@ -492,10 +525,25 @@ export function buildInitialSelectedGrants(
     const isNotification = p.scope === 'notification:send'
     const isActivityWrite = p.scope === 'activity:write'
     const isTeamScope = isTeamRangeGrantScope(p.scope)
+    const isChatScope = isChatRangeGrantScope(p.scope)
     let range: SelectedGrantRange
     let allowedTeamRefs: string[] | undefined
+    let allowedChatSessionUids: string[] | undefined
     if (isAllOnlyGrantScope(p.scope)) {
       range = 'all'
+    } else if (isChatScope) {
+      const existingRange = existing?.range as SelectedGrantRange | undefined
+      if (existingRange && VALID_CHAT_GRANT_RANGES.has(existingRange)) {
+        range = existingRange
+        if (existingRange === 'selected_chats' && Array.isArray(existing?.allowed_chat_session_uids)) {
+          allowedChatSessionUids = [...existing.allowed_chat_session_uids]
+        }
+      } else {
+        const defaultChatRange = p.default_range as SelectedGrantRange | undefined
+        range = defaultChatRange && defaultChatRange !== 'selected_chats' && VALID_CHAT_GRANT_RANGES.has(defaultChatRange)
+          ? defaultChatRange
+          : 'direct_only'
+      }
     } else if (isTeamScope) {
       if (existing !== undefined) {
         if (existing.range === 'all') {
@@ -526,6 +574,7 @@ export function buildInitialSelectedGrants(
         : (existing !== undefined ? true : (isActivityWrite ? activityWriteDefaultOn : (isNotification ? false : p.required))),
       range,
       ...(allowedTeamRefs !== undefined ? { allowedTeamRefs } : {}),
+      ...(allowedChatSessionUids !== undefined ? { allowedChatSessionUids } : {}),
     }
   }
   return init
@@ -830,6 +879,26 @@ export function ArkmeMiniAppPlayerModal({
   const [teamsLoading, setTeamsLoading] = useState(false)
   const [teamsError, setTeamsError] = useState('')
   const teamsRequestSeqRef = useRef(0)
+  const [evidenceRecord, setEvidenceRecord] = useState<{ item?: ArkmeTimelineItem; loading: boolean; error?: string; showOriginal: boolean }>()
+  const [evidenceCallRef, setEvidenceCallRef] = useState<string>()
+  const [evidenceLocationDate, setEvidenceLocationDate] = useState<LocationDateFilter>()
+  const [pendingAskArko, setPendingAskArko] = useState<{
+    prompt: string
+    hasExistingDraft: boolean
+    reqId: string
+    method: string
+    startedAt: number
+    callSessionId: string
+  }>()
+  const evidenceRecordReqSeqRef = useRef(0)
+  const evidenceRecordAbortRef = useRef<AbortController | null>(null)
+  const activeSessionRef = useRef<DesktopMiniAppSessionSummary>(session)
+  const closeEvidenceRecord = () => {
+    evidenceRecordReqSeqRef.current += 1
+    evidenceRecordAbortRef.current?.abort()
+    evidenceRecordAbortRef.current = null
+    setEvidenceRecord(undefined)
+  }
   const teamsAbortRef = useRef<AbortController | null>(null)
   const manuallyEditedTeamScopesRef = useRef<Set<string>>(new Set())
   const [settingsTeamDirty, setSettingsTeamDirty] = useState(false)
@@ -894,6 +963,13 @@ export function ArkmeMiniAppPlayerModal({
   } | null>(null)
 
   activeSessionIdRef.current = activeSession.sessionId
+  activeSessionRef.current = activeSession
+
+  useEffect(() => () => {
+    evidenceRecordReqSeqRef.current += 1
+    evidenceRecordAbortRef.current?.abort()
+    evidenceRecordAbortRef.current = null
+  }, [])
 
   const showToast = (message: string) => {
     setToast(message)
@@ -930,6 +1006,10 @@ export function ArkmeMiniAppPlayerModal({
       setGrantError('')
       setGrantBusy(false)
       setSettingsOpen(false)
+      closeEvidenceRecord()
+      setEvidenceCallRef(undefined)
+      setEvidenceLocationDate(undefined)
+      setPendingAskArko(undefined)
       setWindowMenuOpen(false)
       closeEvidenceDetail()
       rulesRequestSeqRef.current += 1
@@ -1487,6 +1567,233 @@ export function ArkmeMiniAppPlayerModal({
         const method = typeof envelope.method === 'string' ? envelope.method : (typeof envelope.type === 'string' ? envelope.type : 'unknown')
         const startedAt = typeof data.startedAt === 'number' ? data.startedAt : Date.now()
         void executeHostBridge(envelope, method, startedAt)
+        return
+      }
+
+      if (data.__arkme_miniapp_ui_req__ === true) {
+        const envelope = (data.envelope && typeof data.envelope === 'object' ? data.envelope : {}) as Record<string, unknown>
+        const reqId = typeof envelope.id === 'string' ? envelope.id : ''
+        const method = typeof envelope.method === 'string' ? envelope.method : ''
+        const params = (envelope.params && typeof envelope.params === 'object' && !Array.isArray(envelope.params) ? envelope.params : {}) as Record<string, unknown>
+        const startedAt = typeof data.startedAt === 'number' ? data.startedAt : Date.now()
+        const callSessionId = activeSessionIdRef.current
+        const replyOk = (payload: Record<string, unknown>) => {
+          pushDiag({ method, ok: true, durationMs: Math.max(0, Date.now() - startedAt) })
+          postReplyToIframe({
+            v: 1, type: 'response', id: reqId, source: 'host', target: 'web', method,
+            result: { ok: true, data: payload, error: null, meta: {} },
+          }, callSessionId)
+        }
+        const replyErr = (code: string, message: string) => {
+          pushDiag({ method, ok: false, code, message, durationMs: Math.max(0, Date.now() - startedAt) })
+          postReplyToIframe({
+            v: 1, type: 'response', id: reqId, source: 'host', target: 'web', method,
+            result: { ok: false, data: null, error: { code, message }, meta: {} },
+          }, callSessionId)
+        }
+        if (method === 'mp.ui.askArko') {
+          const prompt = typeof params.prompt === 'string' ? params.prompt.trim() : ''
+          if (!prompt) {
+            replyErr('invalid_request', 'prompt 不能为空')
+            return
+          }
+          const copyFallback = async () => {
+            let copied = false
+            try {
+              if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                await navigator.clipboard.writeText(prompt)
+                copied = true
+              }
+            } catch {
+              copied = false
+            }
+            if (copied) {
+              showToast(tr('已复制提问内容，请粘贴发给 Arko'))
+              replyOk({ opened: false, copied: true })
+            } else {
+              showToast(tr('无法自动复制，请手动向 Arko 提问'))
+              replyOk({ opened: false, copied: false, prompt })
+            }
+          }
+          if (onPrefillArko) {
+            void Promise.resolve(onPrefillArko(prompt)).then((handled) => {
+              if (handled) {
+                replyOk({ opened: true, mode: 'window_prefill' })
+              } else {
+                void copyFallback()
+              }
+            }).catch(() => {
+              void copyFallback()
+            })
+          } else {
+            const auth = arkmeAuthStore.getSnapshot().auth
+            const draftKey = arkmeArkoComposerDraftKey(auth?.status === 'authenticated' ? auth.userId : undefined)
+            const existingDraft = draftKey !== undefined ? arkmeComposerDraftStore.get(draftKey) : undefined
+            const hasExistingDraft = Boolean(
+              existingDraft && (existingDraft.text.trim() !== '' || existingDraft.attachments.length > 0),
+            )
+            // Always confirm in host UI before replacing or writing the user's Arko composer draft
+            // so a MiniApp can never silently overwrite unsent text or combine prompts with existing attachments.
+            setPendingAskArko({
+              prompt,
+              hasExistingDraft,
+              reqId,
+              method,
+              startedAt,
+              callSessionId,
+            })
+          }
+          return
+        }
+        if (method === 'mp.ui.openEvidence') {
+          if (!activeSessionRef.current.grantsConfirmed && activeSessionRef.current.permissions.length > 0) {
+            replyErr('permission_denied', '请先完成小程序权限确认后再打开原文证据')
+            return
+          }
+          const kind = typeof params.kind === 'string' ? params.kind.trim() : ''
+          const uid = typeof params.uid === 'string' ? params.uid.trim() : ''
+          const subAnchor = (params.sub_anchor && typeof params.sub_anchor === 'object' && !Array.isArray(params.sub_anchor)
+            ? params.sub_anchor
+            : {}) as Record<string, unknown>
+          if (!kind || !uid) {
+            replyErr('invalid_request', 'mp.ui.openEvidence 需要非空 kind 与 uid')
+            return
+          }
+          const currentGrants = activeSessionRef.current.grantedPermissions
+          const hasRecordAll = currentGrants.some((g) => g.scope === 'record:read' && g.range === 'all')
+          const hasDayReviewRead = currentGrants.some((g) => g.scope === 'day_review:read' && g.range === 'all')
+          if (kind === 'location_day') {
+            if (!hasRecordAll) {
+              replyErr('permission_denied', '当前小程序未获授权查看全部位置足迹（record:read all）')
+              return
+            }
+            const tz = typeof subAnchor.timezone === 'string' && subAnchor.timezone.trim() !== ''
+              ? subAnchor.timezone.trim()
+              : (Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai')
+            const filter: LocationDateFilter = { bucketDate: uid, timezone: tz }
+            void openBrowseWindow('location', { initialDate: filter }).then((opened) => {
+              if (!opened) {
+                setEvidenceLocationDate(filter)
+              }
+              replyOk({ opened: true, kind, uid, mode: opened ? 'browse_window' : 'inline_dialog' })
+            }).catch(() => {
+              setEvidenceLocationDate(filter)
+              replyOk({ opened: true, kind, uid, mode: 'inline_dialog' })
+            })
+            return
+          }
+          if (kind === 'record') {
+            const recordGrant = currentGrants.find((g) => g.scope === 'record:read')
+            const hasEventOrEntityAll = currentGrants.some(
+              (g) => (g.scope === 'event:read' || g.scope === 'entity:read') && g.range === 'all',
+            )
+            if (!recordGrant && !hasDayReviewRead && !hasEventOrEntityAll) {
+              replyErr('permission_denied', '当前小程序未获授权查看记录详情')
+              return
+            }
+            // Acknowledge host navigation immediately after authorization check so the iframe
+            // never receives an existence oracle or raw host error for arbitrary record UIDs.
+            replyOk({ opened: true, kind, uid })
+            const reqSeq = evidenceRecordReqSeqRef.current + 1
+            evidenceRecordReqSeqRef.current = reqSeq
+            evidenceRecordAbortRef.current?.abort()
+            const controller = new AbortController()
+            evidenceRecordAbortRef.current = controller
+            setEvidenceRecord({ loading: true, showOriginal: false })
+            const needsDelegatedScopeCheck = !hasDayReviewRead && !hasEventOrEntityAll && recordGrant?.range !== 'all'
+            void (async () => {
+              try {
+                if (needsDelegatedScopeCheck) {
+                  const checkRes = await callArkme<{
+                    reply?: {
+                      result?: {
+                        ok?: boolean
+                        data?: { items?: Array<{ record_uid?: string; uid?: string }> }
+                      }
+                    }
+                  }>(
+                    'miniapps.desktop.bridge',
+                    {
+                      sessionId: callSessionId,
+                      envelope: {
+                        v: 1,
+                        type: 'request',
+                        id: `evchk_${reqSeq}`,
+                        source: 'web',
+                        target: 'host',
+                        method: 'mp.data.record.batchGet',
+                        params: { record_uids: [uid] },
+                      },
+                    },
+                    controller.signal,
+                  )
+                  const checkItems = checkRes?.reply?.result?.ok === true
+                    ? checkRes.reply.result.data?.items
+                    : undefined
+                  const matched = Array.isArray(checkItems) && checkItems.some((it) => (it.record_uid || it.uid) === uid)
+                  if (!matched) {
+                    if (evidenceRecordReqSeqRef.current === reqSeq && activeSessionIdRef.current === callSessionId && !controller.signal.aborted) {
+                      setEvidenceRecord({ loading: false, error: tr('该记录不在当前小程序的授权范围内'), showOriginal: false })
+                    }
+                    return
+                  }
+                }
+                const item = await callArkme<ArkmeTimelineItem>('record.app.detail', { recordUid: uid }, controller.signal)
+                if (evidenceRecordReqSeqRef.current !== reqSeq || activeSessionIdRef.current !== callSessionId || controller.signal.aborted) return
+                setEvidenceRecord({ item, loading: false, showOriginal: false })
+              } catch (caught: unknown) {
+                if (evidenceRecordReqSeqRef.current !== reqSeq || activeSessionIdRef.current !== callSessionId || controller.signal.aborted) return
+                const msg = caught instanceof Error ? caught.message : tr('无法打开该记录详情')
+                setEvidenceRecord({ loading: false, error: msg, showOriginal: false })
+              }
+            })()
+            return
+          }
+          if (kind === 'call') {
+            const hasCallGrant = currentGrants.some((g) => g.scope === 'call:read') || hasDayReviewRead
+            if (!hasCallGrant) {
+              replyErr('permission_denied', '当前小程序未获授权查看通话详情')
+              return
+            }
+            setEvidenceCallRef(uid)
+            replyOk({ opened: true, kind, uid })
+            return
+          }
+          if (kind === 'statistics' && !isWindow) {
+            if (!hasRecordAll) {
+              replyErr('permission_denied', '当前小程序未获授权查看统计详情（record:read all）')
+              return
+            }
+            arkmeUi.showStatistics(uid)
+            onClose()
+            replyOk({ opened: true, kind, uid })
+            return
+          }
+          if (kind === 'recording' && !isWindow) {
+            const hasRecordingGrant = currentGrants.some((g) => g.scope === 'recording:read') || hasDayReviewRead
+            if (!hasRecordingGrant) {
+              replyErr('permission_denied', '当前小程序未获授权查看录音详情')
+              return
+            }
+            const dateStamp = typeof subAnchor.date_stamp === 'number' && Number.isFinite(subAnchor.date_stamp)
+              ? Math.trunc(subAnchor.date_stamp)
+              : Number(uid.replaceAll('-', ''))
+            const startAtMs = typeof subAnchor.start_at_ms === 'number' && Number.isFinite(subAnchor.start_at_ms)
+              ? Math.trunc(subAnchor.start_at_ms)
+              : 0
+            if (Number.isFinite(dateStamp) && dateStamp >= 19700101) {
+              arkmeUi.showRecordingTarget(dateStamp, startAtMs)
+            } else {
+              arkmeUi.showRecordings()
+            }
+            onClose()
+            replyOk({ opened: true, kind, uid })
+            return
+          }
+          replyErr('bridge_unsupported', `桌面端当前窗口不支持直接跳转 ${kind}，请使用内置原文查看器`)
+          return
+        }
+        replyErr('method_not_found', `Unsupported UI bridge request: ${method}`)
         return
       }
 
@@ -2345,6 +2652,21 @@ export function ArkmeMiniAppPlayerModal({
           const existing = currentByScope.get(p.scope)
           const selected = selectedGrants[p.scope]
           const selectedRange = selected?.range
+          if (isChatRangeGrantScope(p.scope)) {
+            const candidateRange = (selectedRange ?? existing?.range ?? p.default_range) as SelectedGrantRange | undefined
+            const effectiveChatRange: 'all' | 'direct_only' | 'group_only' | 'selected_chats' =
+              candidateRange === 'all' || candidateRange === 'direct_only' || candidateRange === 'group_only' || candidateRange === 'selected_chats'
+                ? candidateRange
+                : 'direct_only'
+            const chatUids = effectiveChatRange === 'selected_chats'
+              ? (selected?.allowedChatSessionUids ?? existing?.allowed_chat_session_uids ?? [])
+              : []
+            return {
+              scope: p.scope,
+              range: effectiveChatRange,
+              ...(effectiveChatRange === 'selected_chats' && chatUids.length > 0 ? { allowed_chat_session_uids: [...chatUids] } : {}),
+            }
+          }
           if (isTeamRangeGrantScope(p.scope)) {
             const effectiveRange = selectedRange ?? (p.default_range === 'all' ? 'all' : 'selected_teams')
             if (effectiveRange === 'selected_teams') {
@@ -2369,6 +2691,14 @@ export function ArkmeMiniAppPlayerModal({
             range: isAllOnlyGrantScope(p.scope) || selectedRange === 'all' ? 'all' : 'created_by_app',
           }
         })
+      const incompleteChatGrant = grants.find(
+        (g) => isChatRangeGrantScope(g.scope) && g.range === 'selected_chats' && (!Array.isArray(g.allowed_chat_session_uids) || g.allowed_chat_session_uids.length === 0),
+      )
+      if (incompleteChatGrant) {
+        setGrantError(tr('「指定会话」权限缺少有效会话列表，请改选「仅单聊」「仅群聊」或「全部会话」'))
+        setGrantBusy(false)
+        return
+      }
       const submittedIntakeRead = grants.find((g) => g.scope === 'team_intake:read')
       if (
         grants.some((g) => g.scope === 'team_intake:write' || g.scope === 'team_intake:manage') &&
@@ -2984,16 +3314,24 @@ export function ArkmeMiniAppPlayerModal({
                 const existingGrant = activeSession.grantedPermissions.find((g) => g.scope === perm.scope)
                 const existingTopicCount = existingGrant?.range === 'topics' && Array.isArray(existingGrant.allowed_topic_uids) ? existingGrant.allowed_topic_uids.length : 0
                 const isTeamScope = isTeamRangeGrantScope(perm.scope)
+                const isChatScope = isChatRangeGrantScope(perm.scope)
+                const existingChatCount = existingGrant?.range === 'selected_chats' && Array.isArray(existingGrant.allowed_chat_session_uids) ? existingGrant.allowed_chat_session_uids.length : 0
                 const state: SelectedGrantEntry = selectedGrants[perm.scope] ?? {
                   enabled: true,
                   range: isAllOnlyGrantScope(perm.scope)
                     ? 'all'
-                    : isTeamScope
-                      ? (perm.default_range === 'all' ? 'all' : 'selected_teams')
-                      : 'created_by_app',
+                    : isChatScope
+                      ? ((existingGrant?.range && VALID_CHAT_GRANT_RANGES.has(existingGrant.range as SelectedGrantRange))
+                          ? (existingGrant.range as SelectedGrantRange)
+                          : ((perm.default_range && VALID_CHAT_GRANT_RANGES.has(perm.default_range as SelectedGrantRange))
+                              ? (perm.default_range as SelectedGrantRange)
+                              : 'direct_only'))
+                      : isTeamScope
+                        ? (perm.default_range === 'all' ? 'all' : 'selected_teams')
+                        : 'created_by_app',
                   ...(isTeamScope && perm.default_range !== 'all' ? { allowedTeamRefs: [] } : {}),
                 }
-                const supportsRangeChoice = !isTeamScope && (perm.scope.startsWith('arrangement:') || perm.scope.startsWith('record:') || existingTopicCount > 0)
+                const supportsRangeChoice = !isTeamScope && !isChatScope && (perm.scope.startsWith('arrangement:') || perm.scope.startsWith('record:') || existingTopicCount > 0)
                 return (
                   <div key={perm.scope} style={styles.consentCard}>
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
@@ -3010,6 +3348,34 @@ export function ArkmeMiniAppPlayerModal({
                       <div style={{ fontSize: 11, color: info.highRisk ? arkmeTheme.danger : arkmeTheme.caption, paddingLeft: 22, lineHeight: '16px' }}>{tr(info.disclosure)}</div>
                     )}
                     {isTeamScope && renderTeamRangeControls(perm, state, false)}
+                    {isChatScope && (
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, paddingLeft: 22, marginTop: 2 }}>
+                        <span style={{ fontSize: 11, color: arkmeTheme.caption }}>{tr('会话范围：')}</span>
+                        <select
+                          data-miniapp-range-scope={perm.scope}
+                          value={state.range}
+                          onChange={(e) => {
+                            const val = e.target.value as SelectedGrantRange
+                            const nextRange: SelectedGrantRange = VALID_CHAT_GRANT_RANGES.has(val) ? val : 'direct_only'
+                            setSelectedGrants((prev) => ({
+                              ...prev,
+                              [perm.scope]: { ...state, range: nextRange },
+                            }))
+                          }}
+                          style={{
+                            fontSize: 11, padding: '2px 6px', borderRadius: 6,
+                            border: `1px solid ${arkmeTheme.borderSoft}`, background: arkmeTheme.base, color: arkmeTheme.text,
+                          }}
+                        >
+                          {(state.range === 'selected_chats' || existingChatCount > 0) && (
+                            <option value="selected_chats">{tr('指定会话（{v0} 个）', { v0: String(existingChatCount || state.allowedChatSessionUids?.length || 0) })}</option>
+                          )}
+                          <option value="direct_only">{tr('仅单聊（不含私密）')}</option>
+                          <option value="group_only">{tr('仅群聊（不含私密）')}</option>
+                          <option value="all">{tr('全部会话（不含私密）')}</option>
+                        </select>
+                      </div>
+                    )}
                     {supportsRangeChoice && (
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, paddingLeft: 22, marginTop: 2 }}>
                         <span style={{ fontSize: 11, color: arkmeTheme.caption }}>{tr('数据范围：')}</span>
@@ -3052,16 +3418,24 @@ export function ArkmeMiniAppPlayerModal({
                 const existingGrant = activeSession.grantedPermissions.find((g) => g.scope === perm.scope)
                 const existingTopicCount = existingGrant?.range === 'topics' && Array.isArray(existingGrant.allowed_topic_uids) ? existingGrant.allowed_topic_uids.length : 0
                 const isTeamScope = isTeamRangeGrantScope(perm.scope)
+                const isChatScope = isChatRangeGrantScope(perm.scope)
+                const existingChatCount = existingGrant?.range === 'selected_chats' && Array.isArray(existingGrant.allowed_chat_session_uids) ? existingGrant.allowed_chat_session_uids.length : 0
                 const state: SelectedGrantEntry = selectedGrants[perm.scope] ?? {
                   enabled: existingGrant !== undefined || (perm.scope === 'activity:write' && isActivityWriteDefaultEnabled(activeSession)),
                   range: isAllOnlyGrantScope(perm.scope)
                     ? 'all'
-                    : isTeamScope
-                      ? (perm.default_range === 'all' ? 'all' : 'selected_teams')
-                      : 'created_by_app',
+                    : isChatScope
+                      ? ((existingGrant?.range && VALID_CHAT_GRANT_RANGES.has(existingGrant.range as SelectedGrantRange))
+                          ? (existingGrant.range as SelectedGrantRange)
+                          : ((perm.default_range && VALID_CHAT_GRANT_RANGES.has(perm.default_range as SelectedGrantRange))
+                              ? (perm.default_range as SelectedGrantRange)
+                              : 'direct_only'))
+                      : isTeamScope
+                        ? (perm.default_range === 'all' ? 'all' : 'selected_teams')
+                        : 'created_by_app',
                   ...(isTeamScope && perm.default_range !== 'all' ? { allowedTeamRefs: [] } : {}),
                 }
-                const supportsRangeChoice = !isTeamScope && (perm.scope.startsWith('arrangement:') || perm.scope.startsWith('record:') || existingTopicCount > 0)
+                const supportsRangeChoice = !isTeamScope && !isChatScope && (perm.scope.startsWith('arrangement:') || perm.scope.startsWith('record:') || existingTopicCount > 0)
                 return (
                   <div key={perm.scope} style={styles.consentCard}>
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
@@ -3140,6 +3514,34 @@ export function ArkmeMiniAppPlayerModal({
                       <div style={{ fontSize: 11, color: info.highRisk ? arkmeTheme.danger : arkmeTheme.caption, paddingLeft: 22, lineHeight: '16px' }}>{tr(info.disclosure)}</div>
                     )}
                     {isTeamScope && state.enabled && renderTeamRangeControls(perm, state, false)}
+                    {isChatScope && state.enabled && (
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, paddingLeft: 22, marginTop: 2 }}>
+                        <span style={{ fontSize: 11, color: arkmeTheme.caption }}>{tr('会话范围：')}</span>
+                        <select
+                          data-miniapp-range-scope={perm.scope}
+                          value={state.range}
+                          onChange={(e) => {
+                            const val = e.target.value as SelectedGrantRange
+                            const nextRange: SelectedGrantRange = VALID_CHAT_GRANT_RANGES.has(val) ? val : 'direct_only'
+                            setSelectedGrants((prev) => ({
+                              ...prev,
+                              [perm.scope]: { ...state, range: nextRange },
+                            }))
+                          }}
+                          style={{
+                            fontSize: 11, padding: '2px 6px', borderRadius: 6,
+                            border: `1px solid ${arkmeTheme.borderSoft}`, background: arkmeTheme.base, color: arkmeTheme.text,
+                          }}
+                        >
+                          {(state.range === 'selected_chats' || existingChatCount > 0) && (
+                            <option value="selected_chats">{tr('指定会话（{v0} 个）', { v0: String(existingChatCount || state.allowedChatSessionUids?.length || 0) })}</option>
+                          )}
+                          <option value="direct_only">{tr('仅单聊（不含私密）')}</option>
+                          <option value="group_only">{tr('仅群聊（不含私密）')}</option>
+                          <option value="all">{tr('全部会话（不含私密）')}</option>
+                        </select>
+                      </div>
+                    )}
                     {supportsRangeChoice && state.enabled && (
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, paddingLeft: 22, marginTop: 2 }}>
                         <span style={{ fontSize: 11, color: arkmeTheme.caption }}>{tr('数据范围：')}</span>
@@ -3895,6 +4297,43 @@ export function ArkmeMiniAppPlayerModal({
             </footer>}
           </>
         )}
+        {evidenceRecord && (
+          <div
+            style={{
+              position: 'fixed',
+              inset: 0,
+              zIndex: 180,
+              background: 'rgba(15, 23, 42, 0.44)',
+              display: 'flex',
+              justifyContent: 'flex-end',
+            }}
+            onMouseDown={(event) => {
+              if (event.target === event.currentTarget) closeEvidenceRecord()
+            }}
+          >
+            <div style={{ width: 'min(520px, 100vw)', height: '100%', background: arkmeTheme.base, boxShadow: '-12px 0 36px rgba(15, 23, 42, 0.25)', overflow: 'auto' }}>
+              {evidenceRecord.item ? (
+                <ArkmeTimelineDetailDrawer
+                  item={evidenceRecord.item}
+                  canExtend={false}
+                  showOriginal={evidenceRecord.showOriginal}
+                  onToggleOriginal={() => setEvidenceRecord((prev) => (prev ? { ...prev, showOriginal: !prev.showOriginal } : undefined))}
+                  onClose={() => closeEvidenceRecord()}
+                />
+              ) : (
+                <div style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <strong>{tr('记录详情')}</strong>
+                    <ArkmeCloseButton type="button" onClick={() => closeEvidenceRecord()} />
+                  </div>
+                  <p role={evidenceRecord.error ? 'alert' : 'status'} style={{ margin: 0, fontSize: 13, color: evidenceRecord.error ? arkmeTheme.danger : arkmeTheme.secondary }}>
+                    {evidenceRecord.error || tr('正在加载记录详情…')}
+                  </p>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
         {evidenceDetail && (
           <div
             style={{
@@ -3949,6 +4388,129 @@ export function ArkmeMiniAppPlayerModal({
                   )}
                 </div>
               )}
+            </div>
+          </div>
+        )}
+        {evidenceCallRef && (
+          <div
+            style={{
+              position: 'fixed',
+              inset: 0,
+              zIndex: 180,
+              background: 'rgba(15, 23, 42, 0.44)',
+              display: 'flex',
+              justifyContent: 'flex-end',
+            }}
+            onMouseDown={(event) => {
+              if (event.target === event.currentTarget) setEvidenceCallRef(undefined)
+            }}
+          >
+            <div style={{ width: 'min(520px, 100vw)', height: '100%', background: arkmeTheme.base, boxShadow: '-12px 0 36px rgba(15, 23, 42, 0.25)', overflow: 'auto' }}>
+              <ArkmeCallDetailDrawer callRef={evidenceCallRef} onClose={() => setEvidenceCallRef(undefined)} />
+            </div>
+          </div>
+        )}
+        {evidenceLocationDate && (
+          <ArkmeLocationDialog
+            standalone={false}
+            initialDate={evidenceLocationDate}
+            onClose={() => setEvidenceLocationDate(undefined)}
+          />
+        )}
+        {pendingAskArko && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={tr('向 Arko 提问')}
+            style={{
+              position: 'fixed',
+              inset: 0,
+              zIndex: 190,
+              background: 'rgba(15, 23, 42, 0.44)',
+              display: 'grid',
+              placeItems: 'center',
+              padding: 20,
+            }}
+          >
+            <div style={styles.confirmCard}>
+              <div style={{ fontSize: 14, fontWeight: 700, color: arkmeTheme.text }}>{tr('确认向 Arko 预填提问')}</div>
+              <div style={{ fontSize: 12, color: arkmeTheme.secondary, maxHeight: 120, overflowY: 'auto', whiteSpace: 'pre-wrap', padding: '8px 10px', borderRadius: 8, background: arkmeTheme.base, border: `1px solid ${arkmeTheme.borderSoft}` }}>
+                {pendingAskArko.prompt}
+              </div>
+              {pendingAskArko.hasExistingDraft && (
+                <div style={{ fontSize: 12, color: arkmeTheme.danger }}>
+                  {tr('当前 Arko 输入框中已有未发送草稿或附件。为避免误合并，可选择保留原草稿并复制提问，或清空原草稿与附件后填入。')}
+                </div>
+              )}
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  style={styles.secondaryButton}
+                  onClick={() => {
+                    const req = pendingAskArko
+                    setPendingAskArko(undefined)
+                    pushDiag({ method: req.method, ok: false, code: 'user_cancelled', message: '用户取消预填', durationMs: Math.max(0, Date.now() - req.startedAt) })
+                    postReplyToIframe({
+                      v: 1, type: 'response', id: req.reqId, source: 'host', target: 'web', method: req.method,
+                      result: { ok: false, data: null, error: { code: 'user_cancelled', message: '用户取消预填' }, meta: {} },
+                    }, req.callSessionId)
+                  }}
+                >
+                  {tr('取消')}
+                </button>
+                {pendingAskArko.hasExistingDraft && (
+                  <button
+                    type="button"
+                    style={styles.secondaryButton}
+                    onClick={() => {
+                      const req = pendingAskArko
+                      setPendingAskArko(undefined)
+                      void (async () => {
+                        let copied = false
+                        try {
+                          if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                            await navigator.clipboard.writeText(req.prompt)
+                            copied = true
+                          }
+                        } catch {
+                          copied = false
+                        }
+                        showToast(copied ? tr('已保留原草稿，并将提问复制到剪贴板') : tr('已保留原草稿，请手动复制提问'))
+                        pushDiag({ method: req.method, ok: true, durationMs: Math.max(0, Date.now() - req.startedAt) })
+                        postReplyToIframe({
+                          v: 1, type: 'response', id: req.reqId, source: 'host', target: 'web', method: req.method,
+                          result: { ok: true, data: { opened: false, copied, preservedDraft: true }, error: null, meta: {} },
+                        }, req.callSessionId)
+                      })()
+                    }}
+                  >
+                    {tr('保留原草稿并复制')}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  style={styles.primaryButton}
+                  onClick={() => {
+                    const req = pendingAskArko
+                    setPendingAskArko(undefined)
+                    const auth = arkmeAuthStore.getSnapshot().auth
+                    const draftKey = arkmeArkoComposerDraftKey(auth?.status === 'authenticated' ? auth.userId : undefined)
+                    if (draftKey !== undefined) {
+                      arkmeComposerDraftStore.clear(draftKey)
+                      arkmeComposerDraftStore.setRichText(draftKey, req.prompt, [])
+                    }
+                    arkmeUi.showArkoWithPrefill(req.prompt)
+                    pushDiag({ method: req.method, ok: true, durationMs: Math.max(0, Date.now() - req.startedAt) })
+                    postReplyToIframe({
+                      v: 1, type: 'response', id: req.reqId, source: 'host', target: 'web', method: req.method,
+                      result: { ok: true, data: { opened: true, mode: 'host_prefill' }, error: null, meta: {} },
+                    }, req.callSessionId)
+                    onClose()
+                  }}
+                >
+                  {pendingAskArko.hasExistingDraft ? tr('清空草稿并填入') : tr('填入 Arko 输入框')}
+                </button>
+              </div>
             </div>
           </div>
         )}
