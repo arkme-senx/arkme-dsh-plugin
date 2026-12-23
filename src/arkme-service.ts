@@ -231,6 +231,7 @@ import { TranscriptViewService } from './services/transcript-view-service.js'
 import { CallHistoryService } from './services/call-history-service.js'
 import { DingTalkArchiveService } from './services/dingtalk-archive-service.js'
 import type {
+  ArkmeDingTalkArchiveBatch,
   ArkmeDingTalkArchiveChat,
   ArkmeDingTalkArchiveChatsParams,
   ArkmeDingTalkArchiveContextParams,
@@ -2186,6 +2187,10 @@ recordingAnalysisV1: true,
   async dingTalkArchiveMessages(params: ArkmeDingTalkArchiveMessagesParams = {}, signal?: AbortSignal): Promise<ArkmeDingTalkArchivePage<ArkmeDingTalkArchiveMessage>> { return await this.dingTalkArchive.messages(params, signal) }
   async dingTalkArchiveContext(params: ArkmeDingTalkArchiveContextParams, signal?: AbortSignal): Promise<ArkmeDingTalkArchiveMessage[]> { return await this.dingTalkArchive.context(params, signal) }
   async dingTalkArchiveDownloadChunk(sha256: string, offset: number, signal?: AbortSignal): Promise<ArkmeDingTalkArchiveDownloadChunkResult> { return await this.dingTalkArchive.downloadChunk(sha256, offset, signal) }
+  async dingTalkArchiveHistory(params: { cursor?: string } = {}, signal?: AbortSignal): Promise<ArkmeDingTalkArchivePage<ArkmeDingTalkArchiveBatch>> { return await this.dingTalkArchive.history(params, signal) }
+  async dingTalkArchiveRollbackPreview(batchId: string, signal?: AbortSignal): Promise<Record<string, unknown>> { return await this.dingTalkArchive.rollbackPreview(batchId, signal) }
+  async dingTalkArchiveRollbackExecute(batchId: string, token: string, signal?: AbortSignal): Promise<Record<string, unknown>> { return await this.dingTalkArchive.rollbackExecute(batchId, token, signal) }
+  async chatImportDataPost<T>(pathName: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<T> { return await this.dingTalkArchive.postImportEndpoint<T>(pathName, body, signal) }
   dispose(): void {
     this.selfFeedReads?.clear()
     this.selfFeedReadSeqs?.clear()
@@ -5141,6 +5146,14 @@ recordingAnalysisV1: true,
     signal?: AbortSignal,
   ): Promise<import('./wechat-import-contract.js').ArkmeWechatQueryResult> {
     return await this.wechat.queryUi(input, signal)
+  }
+
+  async wechatImportBatches(signal?: AbortSignal): Promise<Record<string, unknown>> {
+    return await this.wechat.listImportBatches(signal)
+  }
+
+  async wechatDeleteImportBatch(batchId: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    return await this.wechat.deleteImportBatch(batchId, signal)
   }
 
   /** Resolve and download one Provider-authorized Arkme image without exposing OSS credentials or signed URLs. */
