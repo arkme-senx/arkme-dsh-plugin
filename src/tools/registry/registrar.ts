@@ -430,14 +430,8 @@ export function registerArkmeTools(
     }, { global: true })
   }
   registerGroupGovernanceConfirmation(ctx, coreConversation, presentation)
-  surface?.attachGroupGovernance(coreConversation, presentation)
   const registerDefinition = (targetCtx: Context, definition: ToolDefinition) => {
-    const wrapped = withCoreConversationalConfirmation(definition, coreConversation)
-    if (surface !== undefined && surface.mode === 'compact') {
-      surface.registerTool(wrapped, { source: 'builtin' }, targetCtx)
-      return
-    }
-    targetCtx.tools.register(wrapped)
+    targetCtx.tools.register(withCoreConversationalConfirmation(definition, coreConversation))
   }
   for (const definition of createArkmeCoreToolDefinitions(ports, profile)) {
     registerDefinition(ctx, definition)

@@ -20,9 +20,6 @@ export {
 } from './catalog-index.js'
 export {
   ArkmeToolSurface,
-  type ArkmeDeferredToolFilter,
+  isArkmeManagedToolName,
   type ArkmeToolSurfaceOptions,
-  type ArkmeToolSurfaceRegisterOptions,
-  type ArkmeToolSurfaceScopedContextOptions,
-  type IsolatedMcpToolSink,
 } from './tool-surface.js'

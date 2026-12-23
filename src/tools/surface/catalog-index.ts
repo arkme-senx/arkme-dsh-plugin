@@ -517,5 +517,5 @@ export function buildCompactArkmeToolPrompt(availability: { attachments: boolean
 
 export function buildCompactDisabledMcpPrompt(): string {
   return `Arkme OpenAPI MCP & external AI tools are indexed on demand via ${ARKME_TOOL_SEARCH_NAME} and ${ARKME_TOOL_INVOKE_NAME}. `
-    + `Call ${ARKME_TOOL_SEARCH_NAME}(domain="openapi_mcp", query=..., include_schema=true) to discover available tools (including arkme_openapi_mcp_status, arkme_openapi_mcp_retry, arkme_external_ai_connections, and mcp__arkme__*), then execute via ${ARKME_TOOL_INVOKE_NAME}.`
+    + `Call ${ARKME_TOOL_SEARCH_NAME}(query=..., include_schema=true) (omit domain to search across all domains, including records, groups, team, docs/sheets, arkme_openapi_mcp_status/retry, and arkme_external_ai_connections), then execute via ${ARKME_TOOL_INVOKE_NAME}.`
 }

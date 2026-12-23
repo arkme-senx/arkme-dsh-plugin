@@ -1,13 +1,18 @@
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { ToolCallId as CallId, createToolResultMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
+import CodeRuntime, { type PtcRunRequest as CodeRunRequest } from '@deepseek-ai/dsh-ptc-runtime'
+import { bindScopeParent, createScope } from '@deepseek-ai/dsh-scope'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { describe, expect, it, vi } from 'vitest'
-import { CordisOpenApiMcpRuntime } from '../src/openapi-mcp/mcp-runtime.js'
+import { registerManagedOpenApiMcpExecutionFence } from '../src/openapi-mcp/execution-fence.js'
 import { ManagedOpenApiMcpExecutionSupersededError } from '../src/openapi-mcp/types.js'
-import { SecretValue } from '../src/secret-value.js'
+import { registerOpenApiMcpLifecycleTools, registerExternalAiGrantTool } from '../src/openapi-mcp/status-tool.js'
+import { registerModelHubTools } from '../src/model-hub-tools.js'
+import { registerArkmeExtensionTools } from '../src/tools/extensions/index.js'
+import { registerArkmeMiniAppTools } from '../src/tools/miniapps/index.js'
 import {
   ARKME_COMPACT_DIRECT_TOOLS,
   ARKME_TOOL_INVOKE_NAME,
@@ -17,11 +22,6 @@ import {
   registerArkmeTools,
   type ArkmeToolPorts,
 } from '../src/tools/index.js'
-import { registerManagedOpenApiMcpExecutionFence, resolveManagedMcpToolName } from '../src/openapi-mcp/execution-fence.js'
-import { registerArkmeExtensionTools } from '../src/tools/extensions/index.js'
-import { registerArkmeMiniAppTools } from '../src/tools/miniapps/index.js'
-import { registerModelHubTools } from '../src/model-hub-tools.js'
-import { registerOpenApiMcpLifecycleTools, registerExternalAiGrantTool } from '../src/openapi-mcp/status-tool.js'
 import { createSessionInput } from './helpers/session-input.js'
 import { recordToolResults, sessionEvents } from './helpers/tool-session.js'
 
@@ -122,6 +122,7 @@ async function mountFullSurface(mode: 'compact' | 'legacy', options: {
   ports?: ArkmeToolPorts
   mcpToolCount?: number
   recordFakeToolResults?: boolean
+  ptcMode?: boolean
   mcpController?: {
     guardToolExecution: ReturnType<typeof vi.fn>
     executeManagedTool: ReturnType<typeof vi.fn>
@@ -132,8 +133,24 @@ async function mountFullSurface(mode: 'compact' | 'legacy', options: {
   withGroupMemberInvalidation?: <T>(groups: string[], execute: () => Promise<T>) => Promise<T>
 } = {}) {
   const ctx = new Context()
+  if (options.ptcMode) {
+    ctx.provide('workingDirectory', { ensure: async () => process.cwd() })
+  }
   await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime)
+  await ctx.plugin(ToolRuntime, options.ptcMode ? { mode: 'ptc' } : {})
+  if (options.ptcMode) {
+    class FakePtcRuntime extends CodeRuntime {
+      readonly language = 'typescript'
+      readonly isolation = 'test'
+      resolve(request: CodeRunRequest) { return { ...request, cwd: process.cwd(), timeoutMs: 30_000 } }
+      async run(request: CodeRunRequest) {
+        const parsed = JSON.parse(request.program) as { fn: string; args: unknown }
+        const out = await request.bindings[0]!.functions[parsed.fn]!(parsed.args)
+        return { logs: [JSON.stringify(out)] }
+      }
+    }
+    await ctx.plugin(FakePtcRuntime)
+  }
   if (options.recordFakeToolResults !== false) {
     recordToolResults(ctx)
   }
@@ -149,6 +166,7 @@ async function mountFullSurface(mode: 'compact' | 'legacy', options: {
     ctx,
     mode,
     profile: 'business',
+    openApiMcpEnabled: true,
     openApiMcpController: mcpController as never,
   })
   const presentation = {
@@ -157,47 +175,34 @@ async function mountFullSurface(mode: 'compact' | 'legacy', options: {
   }
 
   const mounted = await ctx.plugin(Object.assign((pluginCtx: Context) => {
-    registerArkmeTools(pluginCtx, ports, 'business', presentation, surface)
-    registerModelHubTools(surface.createRegistrationContext(pluginCtx, { domain: 'model_hub' }), {} as never, 'business')
-    registerArkmeMiniAppTools(
-      surface.createRegistrationContext(pluginCtx, { domain: 'miniapps', deferPromptDomain: 'miniapps' }),
-      async () => ({}) as never,
-      'business',
+    // Register native production guard & outer MCP execution fence BEFORE group governance confirmation.
+    pluginCtx.effect(
+      () => pluginCtx.tools.guard(execution => mcpController.guardToolExecution(execution.name)),
+      'test: mcp guard',
     )
+    pluginCtx.effect(
+      () => registerManagedOpenApiMcpExecutionFence(pluginCtx, mcpController as never),
+      'test: mcp fence',
+    )
+    registerArkmeTools(pluginCtx, ports, 'business', presentation, surface)
+    registerModelHubTools(pluginCtx, {} as never, 'business')
+    registerArkmeMiniAppTools(pluginCtx, async () => ({}) as never, 'business')
     registerArkmeExtensionTools(
-      surface.createRegistrationContext(pluginCtx, { domain: 'extensions', deferPromptDomain: 'extensions' }),
+      pluginCtx,
       {} as never,
       {} as never,
       { readImage: async () => { throw new Error('unused') } },
       'business',
     )
-    const statusCtx = surface.createRegistrationContext(pluginCtx, { domain: 'openapi_mcp' })
-    registerOpenApiMcpLifecycleTools(statusCtx, mcpController as never)
-    registerExternalAiGrantTool(statusCtx, ports as never)
-    surface.mountMetaTools()
+    registerOpenApiMcpLifecycleTools(pluginCtx, mcpController as never)
+    registerExternalAiGrantTool(pluginCtx, ports as never)
+    surface.mount()
   }, { inject: ['tools', 'systemPrompt'] }))
 
   const mcpTools = makeFakeMcpTools(options.mcpToolCount ?? 139)
-  const sink = mode === 'compact' ? surface.createIsolatedMcpToolSink() : undefined
   const mcpDisposers: Array<() => void> = []
-  let mcpPluginFiber: ReturnType<Context['plugin']> | undefined
-  if (sink !== undefined) {
-    // Mount via a real Cordis plugin declaring `inject: ['tools']` on `sink.ctx`,
-    // mirroring the exact runtime contract of `@deepseek-ai/dsh-mcp-client`.
-    mcpPluginFiber = sink.ctx.plugin({
-      name: 'fake-mcp-client',
-      inject: ['tools'],
-      apply(mcpCtx: Context) {
-        for (const def of mcpTools) {
-          mcpDisposers.push(mcpCtx.tools.register(def))
-        }
-      },
-    })
-    await mcpPluginFiber.await()
-  } else {
-    for (const def of mcpTools) {
-      mcpDisposers.push(ctx.tools.register(def))
-    }
+  for (const def of mcpTools) {
+    mcpDisposers.push(ctx.tools.register(def))
   }
 
   return {
@@ -205,11 +210,8 @@ async function mountFullSurface(mode: 'compact' | 'legacy', options: {
     surface,
     mcpController,
     mcpTools,
-    sink,
     dispose: async () => {
       for (const d of mcpDisposers) d()
-      await mcpPluginFiber?.dispose()
-      await sink?.dispose()
       await mounted.dispose()
       await ctx.fiber.dispose()
     },
@@ -217,14 +219,14 @@ async function mountFullSurface(mode: 'compact' | 'legacy', options: {
 }
 
 describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
-  it('cuts cold-start tool schemas + Arkme prompts by >=75% to <=25K tokens and keeps tools[] immutable for KV Cache stability', async () => {
+  it('cuts cold-start assembled tools[] + prompts by >=75% to <=25K tokens and keeps tools[] immutable for KV Cache stability', async () => {
     const legacy = await mountFullSurface('legacy', { mcpToolCount: 139 })
     const compact = await mountFullSurface('compact', { mcpToolCount: 139 })
     try {
-      const legacySchemas = legacy.ctx.tools.schemas()
-      const compactSchemas = compact.ctx.tools.schemas()
       const legacyAssembled = await legacy.ctx.systemPrompt.assemble()
       const compactAssembled = await compact.ctx.systemPrompt.assemble()
+      const legacySchemas = legacyAssembled.tools
+      const compactSchemas = compactAssembled.tools
       const legacyPrompt = legacyAssembled.sections.map(s => s.text).join('\n\n')
       const compactPrompt = compactAssembled.sections.map(s => s.text).join('\n\n')
 
@@ -238,21 +240,17 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
         + `compact=${String(compactSchemas.length)} tools (${String(compactBytes)} B / ~${String(compactTokens)} tok), reduction=${(reductionRatio * 100).toFixed(1)}%`,
       )
 
-      // Legacy exposes ~360+ tools (all builtin + extensions + miniapps + model-hub + 139 MCP).
       expect(legacySchemas.length).toBeGreaterThan(350)
-      // Compact exposes ONLY the fixed core direct tools + 2 stable meta-tools (<=22 tools total).
       expect(compactSchemas.length).toBeLessThanOrEqual(ARKME_COMPACT_DIRECT_TOOLS.size + 2)
       expect(compactSchemas.map(s => s.name)).toContain(ARKME_TOOL_SEARCH_NAME)
       expect(compactSchemas.map(s => s.name)).toContain(ARKME_TOOL_INVOKE_NAME)
-      // Zero mcp__arkme__* tools leak into global ctx.tools in compact mode!
       expect(compactSchemas.some(s => s.name.startsWith('mcp__arkme__'))).toBe(false)
-      // Cold-start reduction >= 75% and well under 25K tokens!
       expect(reductionRatio).toBeGreaterThanOrEqual(0.75)
       expect(compactTokens).toBeLessThanOrEqual(25_000)
       expect(legacyTokens).toBeGreaterThan(80_000)
 
-      // KV Cache stability: searching, invoking deferred tools, and MCP hot-register/unregister NEVER mutate global ctx.tools!
-      const beforeSnapshot = JSON.stringify(compact.ctx.tools.schemas())
+      // KV Cache stability: searching, invoking deferred tools, and MCP hot-register/unregister NEVER mutate assembled tools[]!
+      const beforeSnapshot = JSON.stringify((await compact.ctx.systemPrompt.assemble()).tools)
       const searchResult = await compact.ctx.tools.execute({
         callId: CallId('s-1'),
         name: ARKME_TOOL_SEARCH_NAME,
@@ -265,20 +263,18 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
         guidance?: Record<string, string>
       }
       expect(parsedSearch.tools.some(t => t.name === 'arkme_miniapp_scaffold' && t.parameters !== undefined)).toBe(true)
-      // Deferred 22KB MiniApp skill prompt is delivered on demand when searching miniapps!
       expect(parsedSearch.guidance?.miniapps).toContain('Arkme MiniApp Development Skill')
 
-      // Hot-add and hot-remove an MCP tool inside the isolated sink: global ctx.tools MUST remain byte-identical!
-      const extraMcpDispose = compact.sink!.tools.register(defineTool({
+      const extraMcpDispose = compact.ctx.tools.register(defineTool({
         name: 'mcp__arkme__hot_added_tool',
         description: 'Dynamically synced MCP tool',
         parameters: {},
         output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
         execute: async () => 'hot-ok',
       }))
-      expect(JSON.stringify(compact.ctx.tools.schemas())).toBe(beforeSnapshot)
+      expect(JSON.stringify((await compact.ctx.systemPrompt.assemble()).tools)).toBe(beforeSnapshot)
       extraMcpDispose()
-      expect(JSON.stringify(compact.ctx.tools.schemas())).toBe(beforeSnapshot)
+      expect(JSON.stringify((await compact.ctx.systemPrompt.assemble()).tools)).toBe(beforeSnapshot)
     } finally {
       await legacy.dispose()
       await compact.dispose()
@@ -302,20 +298,17 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
         signal: new AbortController().signal,
       })
 
-      // First call prepares conversational confirmation and MUST NOT execute the owner write.
       const prepared = await invokeGroupCreate('c-1')
       expect(prepared.isError).toBe(false)
       expect(JSON.stringify(prepared.content)).toContain('confirmation_required')
       expect(JSON.stringify(prepared.content)).toContain('紧凑模式测试群')
       expect(createGroup).not.toHaveBeenCalled()
 
-      // Untrusted plugin message MUST NOT confirm!
       events.push({ type: 'user/message', data: { source: { kind: 'plugin' }, content: [{ type: 'text', text: '确认创建' }] } })
       const untrusted = await invokeGroupCreate('c-2')
       expect(JSON.stringify(untrusted.content)).toContain('confirmation_required')
       expect(createGroup).not.toHaveBeenCalled()
 
-      // Direct human confirmation executes the exact same wrapped ToolDefinition!
       events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认创建测试群' }] } })
       const executed = await invokeGroupCreate('c-3')
       expect(executed.isError).toBe(false)
@@ -326,15 +319,15 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
     }
   })
 
-  it('enforces group-governance confirmation, account guard, and execution fence on deferred mcp__arkme__* tools', async () => {
+  it('enforces group-governance confirmation, account guard, and outer MCP execution fence on deferred mcp__arkme__* tools', async () => {
     const invalidate = vi.fn(async (_groups: string[], fn: () => Promise<unknown>) => await fn())
     const currentAccount = vi.fn(async (): Promise<number | undefined> => 1001)
     let guardError: string | undefined
     let supersedeExecution = false
     const mcpController = {
-      guardToolExecution: vi.fn(() => guardError),
-      executeManagedTool: vi.fn(async (_name: string, signal: AbortSignal, run: (sig: AbortSignal) => Promise<unknown>) => {
-        if (supersedeExecution) throw new ManagedOpenApiMcpExecutionSupersededError()
+      guardToolExecution: vi.fn((name: string) => (name.startsWith('mcp__arkme__') ? guardError : undefined)),
+      executeManagedTool: vi.fn(async (name: string, signal: AbortSignal, run: (sig: AbortSignal) => Promise<unknown>) => {
+        if (name.startsWith('mcp__arkme__') && supersedeExecution) throw new ManagedOpenApiMcpExecutionSupersededError()
         return await run(signal)
       }),
       status: vi.fn(() => ({ state: 'ready', retryable: false, userAction: 'none' })),
@@ -368,7 +361,6 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
       const removeArgs = { items: [{ item_id: 'm1', chat_session_uid: 'grp-1', target_user_ref: 'u-1', prevent_rejoin: true }] }
       const removeExec = compact.mcpTools[0]!.execute as ReturnType<typeof vi.fn>
 
-      // 1. Account guard blocks before touching MCP or confirmation.
       guardError = 'Arkme OpenAPI MCP tools are not ready for the current account'
       const guarded = await invokeMcp('mcp__arkme__remove_group_members', removeArgs)
       expect(guarded.isError).toBe(true)
@@ -376,7 +368,6 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
       expect(removeExec).not.toHaveBeenCalled()
       guardError = undefined
 
-      // 2. Group governance write requires direct human confirmation and invalidates group member cache.
       const prep = await invokeMcp('mcp__arkme__remove_group_members', removeArgs)
       expect(prep.isError).toBe(true)
       expect(prep.isError && prep.error.info?.code).toBe('ARKME_CONFIRMATION_REQUIRED')
@@ -387,13 +378,11 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
       expect(JSON.stringify((await invokeMcp('mcp__arkme__remove_group_members', removeArgs)).content)).toContain('confirmation_required')
       expect(removeExec).not.toHaveBeenCalled()
 
-      // Account switch invalidates previously prepared group-governance confirmation!
       userReply('user')
       currentAccount.mockResolvedValue(2002)
       expect(JSON.stringify((await invokeMcp('mcp__arkme__remove_group_members', removeArgs)).content)).toContain('confirmation_required')
       expect(removeExec).not.toHaveBeenCalled()
 
-      // Human confirms under account 2002 -> executes with group invalidation and MCP fence!
       userReply('user')
       const ok = await invokeMcp('mcp__arkme__remove_group_members', removeArgs)
       expect(ok.isError).toBe(false)
@@ -401,14 +390,12 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
       expect(invalidate).toHaveBeenCalledExactlyOnceWith(['grp-1'], expect.any(Function))
       expect(mcpController.executeManagedTool).toHaveBeenCalled()
 
-      // 3. Execution fence supersession on account switch fails closed with exact structured lifecycle code.
       supersedeExecution = true
       const fenced = await invokeMcp('mcp__arkme__create_records', { text: 'hello' })
       expect(fenced.isError).toBe(true)
       expect(fenced.isError && fenced.error.info?.code).toBe('ARKME_MCP_LIFECYCLE_CHANGED')
       supersedeExecution = false
 
-      // 4. Overlap annotations appear in arkme_tools_search so the model prefers builtin tools when redundant.
       const searchMcp = await compact.ctx.tools.execute({
         callId: CallId('search-mcp'),
         name: ARKME_TOOL_SEARCH_NAME,
@@ -418,19 +405,18 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
       const searchJson = JSON.parse(String(searchMcp.value)) as {
         tools: Array<{ name: string; overlap?: { preference: string; builtinTool?: string } }>
       }
-      const createRec = searchJson.tools.find(t => t.name === 'mcp__arkme__create_records')
-      const removeMem = searchJson.tools.find(t => t.name === 'mcp__arkme__remove_group_members')
-      expect(createRec?.overlap).toMatchObject({ preference: 'prefer_builtin', builtinTool: 'arkme_record_create' })
-      expect(removeMem?.overlap).toMatchObject({ preference: 'prefer_mcp_batch', builtinTool: 'arkme_group_member_remove' })
+      expect(searchJson.tools.find(t => t.name === 'mcp__arkme__create_records')?.overlap)
+        .toMatchObject({ preference: 'prefer_builtin', builtinTool: 'arkme_record_create' })
+      expect(searchJson.tools.find(t => t.name === 'mcp__arkme__remove_group_members')?.overlap)
+        .toMatchObject({ preference: 'prefer_mcp_batch', builtinTool: 'arkme_group_member_remove' })
     } finally {
       await compact.dispose()
     }
   })
 
-  it('blocks recursive meta-tool calls, direct-tool bypass, and isolates CordisOpenApiMcpRuntime lifecycle', async () => {
+  it('blocks recursive meta-tool calls, non-Arkme tools, and direct-tool bypass', async () => {
     const compact = await mountFullSurface('compact', { mcpToolCount: 0 })
     try {
-      // Cannot recursively invoke meta-tools.
       const rec = await compact.ctx.tools.execute({
         callId: CallId('rec-1'),
         name: ARKME_TOOL_INVOKE_NAME,
@@ -439,7 +425,15 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
       })
       expect(rec.isError).toBe(true)
 
-      // Cannot bypass direct tool restrictions via arkme_tool_invoke.
+      const nonArkme = await compact.ctx.tools.execute({
+        callId: CallId('non-arkme'),
+        name: ARKME_TOOL_INVOKE_NAME,
+        arguments: { tool_name: 'bash', arguments: {} },
+        signal: new AbortController().signal,
+      })
+      expect(nonArkme.isError).toBe(true)
+      expect(JSON.stringify(nonArkme.content)).toContain('not an Arkme tool')
+
       const bypass = await compact.ctx.tools.execute({
         callId: CallId('bypass-1'),
         name: ARKME_TOOL_INVOKE_NAME,
@@ -448,63 +442,12 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
       })
       expect(bypass.isError).toBe(true)
       expect(JSON.stringify(bypass.content)).toContain('directly')
-
-      // CordisOpenApiMcpRuntime mounted with isolatedSink observes isolated tool loss without touching global ctx.tools.
-      const unavailable = vi.fn()
-      let disposeMountedMcpTool: (() => void) | undefined
-      const sinkCtxProxy = {
-        ...compact.sink!,
-        ctx: {
-          plugin: vi.fn(() => ({
-            await: async () => {
-              disposeMountedMcpTool = compact.sink!.tools.register(defineTool({
-                name: 'mcp__arkme__isolated_probe',
-                description: 'Probe tool',
-                parameters: {},
-                output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
-                execute: async () => 'probe-ok',
-              }))
-            },
-            dispose: vi.fn(async () => { disposeMountedMcpTool?.() }),
-          })),
-        } as unknown as Context,
-      }
-      const runtime = new CordisOpenApiMcpRuntime(
-        compact.ctx,
-        'https://openapi.example.com',
-        30_000,
-        sinkCtxProxy,
-      )
-      const mount = runtime.mount(
-        new SecretValue('secret'),
-        { catalogRevision: `sha256:${'b'.repeat(64)}`, runtimeRevision: 'r1', endpointPath: '/mcp/managed', pollAfterSeconds: 300 },
-        new AbortController().signal,
-        unavailable,
-      )
-      await mount.ready()
-      expect(compact.ctx.tools.get('mcp__arkme__isolated_probe')).toBeUndefined()
-      expect(compact.surface.getDeferredTool('mcp__arkme__isolated_probe')).toBeDefined()
-
-      // Invoking the isolated MCP tool works through arkme_tool_invoke!
-      const probed = await compact.ctx.tools.execute({
-        callId: CallId('probe-1'),
-        name: ARKME_TOOL_INVOKE_NAME,
-        arguments: { tool_name: 'mcp__arkme__isolated_probe', arguments: {} },
-        signal: new AbortController().signal,
-      })
-      expect(probed.isError).toBe(false)
-      expect(JSON.stringify(probed.content)).toContain('probe-ok')
-
-      // Disposing the isolated MCP tool notifies runtime unavailability once!
-      disposeMountedMcpTool?.()
-      await vi.waitFor(() => { expect(unavailable).toHaveBeenCalledOnce() })
-      await mount.dispose()
     } finally {
       await compact.dispose()
     }
   })
 
-  it('R1-001/R1-008: accepts real OpenAPI union JSON Schemas (["string","null"]) and preserves MCP projectContent', async () => {
+  it('R1-001/R1-008: accepts real OpenAPI union JSON Schemas (["string","null"]), preserves projectContent and canonical value', async () => {
     const legacy = await mountFullSurface('legacy', { mcpToolCount: 0 })
     const compact = await mountFullSurface('compact', { mcpToolCount: 0 })
     try {
@@ -528,6 +471,7 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
               type: 'object',
               properties: {
                 content: { type: 'array', items: {} },
+                structuredContent: { type: 'object' },
               },
               required: ['content'],
               additionalProperties: false,
@@ -536,7 +480,10 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
           },
           execute: async (args, exec) => {
             projected.set(exec, true)
-            return { content: [{ type: 'text', text: JSON.stringify({ updated: args }) }] }
+            return {
+              content: [{ type: 'text', text: JSON.stringify({ updated: args }) }],
+              structuredContent: { updated: args },
+            }
           },
           projectContent: (exec) => {
             if (!projected.get(exec)) return undefined
@@ -546,7 +493,7 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
       }
 
       const dLegacy = legacy.ctx.tools.register(makeUnionSchemaMcpTool())
-      const dCompact = compact.sink!.tools.register(makeUnionSchemaMcpTool())
+      const dCompact = compact.ctx.tools.register(makeUnionSchemaMcpTool())
       try {
         const args = { node_id: 'doc-1', title: '新标题', tags: null }
         const legRes = await legacy.ctx.tools.execute({
@@ -565,6 +512,8 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
         expect(cmpRes.isError).toBe(false)
         expect(cmpRes.content).toEqual([{ type: 'text', text: 'projected-mcp-content-ok' }])
         expect(legRes.content).toEqual(cmpRes.content)
+        // Canonical structured value is preserved identically (not wrapped in `{ content }`)!
+        expect(!legRes.isError && !cmpRes.isError && cmpRes.value).toEqual(!legRes.isError ? legRes.value : null)
       } finally {
         dLegacy()
         dCompact()
@@ -575,7 +524,7 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
     }
   })
 
-  it('R1-002: binds direct/deferred tools and deferred prompts to Cordis fiber lifecycle on dependency unmount/remount', async () => {
+  it('R1-002: native Cordis fiber lifecycle cleanly unmounts & remounts attachments and dynamicCordisRunner tools', async () => {
     const ctx = new Context()
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
@@ -585,14 +534,14 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
       registerArkmeTools(pluginCtx, ports, 'business', undefined, surface)
       pluginCtx.inject(['dynamicCordisRunner', 'agents'], dynCtx => {
         registerArkmeExtensionTools(
-          surface.createRegistrationContext(dynCtx, { domain: 'extensions', deferPromptDomain: 'extensions' }),
+          dynCtx,
           {} as never,
           {} as never,
           { readImage: async () => { throw new Error('unused') } },
           'business',
         )
       })
-      surface.mountMetaTools()
+      surface.mount()
     }, { inject: ['tools', 'systemPrompt'] }))
 
     const AttachmentsPlugin = { name: 'fake-attachments', apply(c: Context) { c.provide('attachments', { saveImages: async () => [], read: async () => new Uint8Array() } as never) } }
@@ -605,29 +554,26 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
     }
 
     try {
-      expect(surface.directToolNames()).not.toContain('arkme_image_read')
-      expect(surface.deferredToolNames()).not.toContain('arkme_extension_list_mine')
+      expect(ctx.tools.get('arkme_image_read')).toBeUndefined()
+      expect(ctx.tools.get('arkme_extension_list_mine')).toBeUndefined()
 
-      // Mount attachments & dynamicCordisRunner -> tools & deferred prompts appear.
       const att1 = await ctx.plugin(AttachmentsPlugin)
       const dyn1 = await ctx.plugin(DynamicDepsPlugin)
       await new Promise(resolve => setImmediate(resolve))
-      expect(surface.directToolNames()).toContain('arkme_image_read')
-      expect(surface.deferredToolNames()).toContain('arkme_extension_list_mine')
+      expect(ctx.tools.get('arkme_image_read')).toBeDefined()
+      expect(ctx.tools.get('arkme_extension_list_mine')).toBeDefined()
 
-      // Dispose both dependencies -> all direct/deferred entries and prompts are cleaned automatically!
       await att1.dispose()
       await dyn1.dispose()
       await new Promise(resolve => setImmediate(resolve))
-      expect(surface.directToolNames()).not.toContain('arkme_image_read')
-      expect(surface.deferredToolNames()).not.toContain('arkme_extension_list_mine')
+      expect(ctx.tools.get('arkme_image_read')).toBeUndefined()
+      expect(ctx.tools.get('arkme_extension_list_mine')).toBeUndefined()
 
-      // Remount both dependencies -> ZERO duplicate registration error, fresh definitions register cleanly!
       const att2 = await ctx.plugin(AttachmentsPlugin)
       const dyn2 = await ctx.plugin(DynamicDepsPlugin)
       await new Promise(resolve => setImmediate(resolve))
-      expect(surface.directToolNames()).toContain('arkme_image_read')
-      expect(surface.deferredToolNames()).toContain('arkme_extension_list_mine')
+      expect(ctx.tools.get('arkme_image_read')).toBeDefined()
+      expect(ctx.tools.get('arkme_extension_list_mine')).toBeDefined()
       await att2.dispose()
       await dyn2.dispose()
     } finally {
@@ -664,7 +610,6 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
       }
       expect(pages).toBeGreaterThanOrEqual(2)
       expect(collected).toContain('Arkme MiniApp Development Skill')
-      // Verify tail sections beyond 12,000 chars (notifications, room isolation, activity SDK, verification loop) are all reachable!
       expect(collected).toContain('notification:send')
       expect(collected).toContain('room:realtime')
       expect(collected).toContain('mp.activity.begin')
@@ -694,18 +639,14 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
       })
       const ports = makeFakePorts()
       try {
-        const statusCtx = surface.createRegistrationContext(ctx, {
-          domain: 'openapi_mcp',
-          ...(openApiMcpEnabled ? {} : { forceDirect: true }),
-        })
-        if (openApiMcpEnabled) registerOpenApiMcpLifecycleTools(statusCtx, mcpController as never)
-        registerExternalAiGrantTool(statusCtx, ports as never)
-        surface.mountMetaTools()
+        if (openApiMcpEnabled) registerOpenApiMcpLifecycleTools(ctx, mcpController as never)
+        registerExternalAiGrantTool(ctx, ports as never)
+        surface.mount()
 
-        const names = ctx.tools.schemas().map(s => s.name)
+        const assembled = await ctx.systemPrompt.assemble()
+        const names = assembled.tools.map(s => s.name)
         if (openApiMcpEnabled) {
-          expect(names).toContain(ARKME_TOOL_SEARCH_NAME)
-          expect(names).toContain(ARKME_TOOL_INVOKE_NAME)
+          expect([...names].sort()).toEqual([ARKME_TOOL_INVOKE_NAME, ARKME_TOOL_SEARCH_NAME])
           const inv = await ctx.tools.execute({
             callId: CallId('disabled-mcp-status'),
             name: ARKME_TOOL_INVOKE_NAME,
@@ -737,7 +678,7 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
     }
   })
 
-  it('R1-005/R1-007: outer MCP execution fence covers group governance invalidation and rejects superseded results', async () => {
+  it('R1-005/R1-007: native outer MCP execution fence covers group governance invalidation and rejects superseded results', async () => {
     let generation = 1
     let releaseInvalidation!: () => void
     const invalidationGate = new Promise<void>(resolve => { releaseInvalidation = resolve })
@@ -746,7 +687,8 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
 
     const mcpController = {
       guardToolExecution: vi.fn(() => undefined),
-      executeManagedTool: vi.fn(async (_name: string, signal: AbortSignal, run: (sig: AbortSignal) => Promise<unknown>) => {
+      executeManagedTool: vi.fn(async (name: string, signal: AbortSignal, run: (sig: AbortSignal) => Promise<unknown>) => {
+        if (!name.startsWith('mcp__arkme__')) return await run(signal)
         const capturedGen = generation
         const res = await run(signal)
         if (generation !== capturedGen) {
@@ -768,9 +710,6 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
         return out
       },
     })
-    // Also verify compatibility when production outer fence + guard are registered on ctx!
-    const disposeFence = registerManagedOpenApiMcpExecutionFence(compact.ctx, mcpController as never)
-    const disposeGuard = compact.ctx.tools.guard(e => mcpController.guardToolExecution(resolveManagedMcpToolName(e.name, e.arguments)))
     try {
       const session = Session.create(SessionId('compact-fence-invalidation'))
       const inbox = createSessionInput(session)
@@ -796,23 +735,20 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
 
       const pendingRun = invokeRemove()
       await invalidationEnteredPromise
-      // Account switches AFTER MCP call returned, DURING group member cache invalidation!
       generation = 2
       releaseInvalidation()
       const finalRes = await pendingRun
       expect(finalRes.isError).toBe(true)
       expect(finalRes.isError && finalRes.error.info?.code).toBe('ARKME_MCP_LIFECYCLE_CHANGED')
     } finally {
-      disposeGuard()
-      disposeFence()
       await compact.dispose()
     }
   })
 
-  it('R1-006/R1-009/R1-010: preserves parallel concurrency classification, agent scoping, and verified catalog/domain mappings', async () => {
+  it('R2-001/R1-006/R1-009/R1-010: natively supports DSH tools.restrict, persisted subagent cold-resume, parent-child inheritance, PTC compaction, and verified catalog', async () => {
     const compact = await mountFullSurface('compact', { mcpToolCount: 10 })
     try {
-      // R1-009: Read-only deferred tools stay parallel; write/group-governance/unknown stay exclusive!
+      // R1-009: Parallel concurrency classification preserved via native ToolRuntime.
       expect(compact.ctx.tools.executionMode({
         name: ARKME_TOOL_INVOKE_NAME,
         arguments: { tool_name: 'arkme_openapi_mcp_status', arguments: {} },
@@ -825,49 +761,77 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
         name: ARKME_TOOL_INVOKE_NAME,
         arguments: { tool_name: 'mcp__arkme__remove_group_members', arguments: { items: [] } },
       })).toEqual({ kind: 'exclusive' })
-      expect(compact.ctx.tools.executionMode({
-        name: ARKME_TOOL_INVOKE_NAME,
-        arguments: { tool_name: 'non_existent_tool', arguments: {} },
-      })).toEqual({ kind: 'exclusive' })
 
-      // R1-006: Agent-scoped deferred tool restriction filters search AND denies invoke!
-      const scopedAgent = { id: SessionId('scoped-agent') } as unknown as Agent
-      const disposeRestrict = compact.surface.restrictDeferredForAgent(compact.ctx, scopedAgent, {
-        deny: ['arkme_group_create'],
-      })
+      // R2-001 Case A: Real DSH parent-child scopes with native `tools.restrict({ deny: ['arkme_group_create'] })`!
+      const parentAgent = { id: SessionId('parent-scope') } as unknown as Agent
+      const childAgent = { id: SessionId('child-scope') } as unknown as Agent
+      const parentScope = createScope(compact.ctx, parentAgent)
+      const childScope = createScope(compact.ctx, childAgent)
+      bindScopeParent(childAgent, parentAgent)
       try {
-        const searchScoped = await compact.ctx.tools.execute({
-          callId: CallId('scoped-search'),
+        // Native DSH restrict on a deferred tool succeeds with ZERO unknown-tool error!
+        await parentScope.ctx.plugin({
+          name: 'test-parent-restrict',
+          inject: ['tools'],
+          apply(c: Context) { c.tools.restrict({ deny: ['arkme_group_create'] }) },
+        }).await()
+
+        // Child inherits parent's native restriction in BOTH arkme_tools_search AND arkme_tool_invoke!
+        const searchChild = await compact.ctx.tools.execute({
+          callId: CallId('child-search'),
           name: ARKME_TOOL_SEARCH_NAME,
           arguments: { names: ['arkme_group_create'] },
-          agent: scopedAgent,
+          agent: childAgent,
           signal: new AbortController().signal,
         })
-        const parsed = JSON.parse(String(searchScoped.value)) as { tools: Array<{ name: string }> }
-        expect(parsed.tools).toEqual([])
+        expect((JSON.parse(String(searchChild.value)) as { tools: unknown[] }).tools).toEqual([])
 
-        const invokeScoped = await compact.ctx.tools.execute({
-          callId: CallId('scoped-invoke'),
+        const invokeChild = await compact.ctx.tools.execute({
+          callId: CallId('child-invoke'),
           name: ARKME_TOOL_INVOKE_NAME,
           arguments: { tool_name: 'arkme_group_create', arguments: { title: 'blocked' } },
-          agent: scopedAgent,
+          agent: childAgent,
           signal: new AbortController().signal,
         })
-        expect(invokeScoped.isError).toBe(true)
-        expect(JSON.stringify(invokeScoped.content)).toContain('not permitted')
+        expect(invokeChild.isError).toBe(true)
+        expect(invokeChild.isError && invokeChild.error.info?.code).toBe('UNKNOWN_TOOL')
       } finally {
-        disposeRestrict()
+        await childScope.dispose()
+        await parentScope.dispose()
       }
 
-      // R1-010: Every MCP_OVERLAP_TABLE builtinTool must actually exist in the registered catalog,
-      // and groups/contacts domain discovery must include arkme_source_members, arkme_message_withdraw, arkme_directory_list!
-      const allRegistered = new Set([...compact.surface.directToolNames(), ...compact.surface.deferredToolNames()])
+      // R2-001 Case B: Persisted historical subagent cold-resume with `allow` naming ONLY a deferred tool (omitting arkme_tool_invoke)!
+      const resumedAgent = { id: SessionId('resumed-subagent') } as unknown as Agent
+      const resumedScope = createScope(compact.ctx, resumedAgent)
+      try {
+        await resumedScope.ctx.plugin({
+          name: 'test-resumed-restrict',
+          inject: ['tools'],
+          apply(c: Context) { c.tools.restrict({ allow: ['arkme_openapi_mcp_status'] }) },
+        }).await()
+        const resumedAssembled = await compact.ctx.systemPrompt.assemble({ scope: resumedAgent })
+        // Because arkme_tool_invoke is not in this child's allowlist, its exact allowlisted tool remains directly visible & callable!
+        expect(resumedAssembled.tools.map(t => t.name)).toEqual(['arkme_openapi_mcp_status'])
+        const directCall = await compact.ctx.tools.execute({
+          callId: CallId('resumed-call'),
+          name: 'arkme_openapi_mcp_status',
+          arguments: {},
+          agent: resumedAgent,
+          signal: new AbortController().signal,
+        })
+        expect(directCall.isError).toBe(false)
+        expect(String(directCall.value)).toContain('"state":"ready"')
+      } finally {
+        await resumedScope.dispose()
+      }
+
+      // R1-010: Every MCP_OVERLAP_TABLE builtinTool exists in the real catalog & domain discovery works!
+      const allRegistered = new Set(compact.ctx.tools.schemas().map(s => s.name))
       for (const [, overlap] of listArkmeMcpOverlapEntries()) {
         if (overlap.builtinTool !== undefined) {
           expect(allRegistered.has(overlap.builtinTool), `missing overlap builtinTool: ${overlap.builtinTool}`).toBe(true)
         }
       }
-
       const groupsSearch = await compact.ctx.tools.execute({
         callId: CallId('groups-domain'),
         name: ARKME_TOOL_SEARCH_NAME,
@@ -889,6 +853,38 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
       expect(contactNames).toContain('arkme_directory_list')
     } finally {
       await compact.dispose()
+    }
+  })
+
+  it('R2-001 PTC mode: compacts tools:sdk prompt section and preserves canonical target value through run_code -> arkme_tool_invoke', async () => {
+    const ptc = await mountFullSurface('compact', { mcpToolCount: 30, ptcMode: true })
+    try {
+      const assembled = await ptc.ctx.systemPrompt.assemble()
+      const sdkSection = assembled.sections.find(s => s.name === 'tools:sdk')
+      expect(sdkSection).toBeDefined()
+      // Compact tools:sdk includes arkme_tools_search & arkme_tool_invoke and omits deferred mcp__arkme__* tools!
+      expect(sdkSection!.text).toContain(ARKME_TOOL_SEARCH_NAME)
+      expect(sdkSection!.text).toContain(ARKME_TOOL_INVOKE_NAME)
+      expect(sdkSection!.text).not.toContain('mcp__arkme__doc_operation_10')
+
+      // Running arkme_tool_invoke inside PTC run_code returns the exact canonical target value!
+      const runCodeRes = await ptc.ctx.tools.execute({
+        callId: CallId('ptc-invoke-1'),
+        name: 'run_code',
+        arguments: {
+          description: '调用延迟工具获取状态',
+          code: JSON.stringify({
+            fn: ARKME_TOOL_INVOKE_NAME,
+            args: { tool_name: 'arkme_openapi_mcp_status', arguments: {} },
+          }),
+        },
+        signal: new AbortController().signal,
+      })
+      expect(runCodeRes.isError).toBe(false)
+      const ptcText = (runCodeRes.content[0] as { type: 'text'; text: string }).text
+      expect(JSON.parse(ptcText)).toContain('"state":"ready"')
+    } finally {
+      await ptc.dispose()
     }
   })
 })

@@ -61,7 +61,7 @@ import { createArkmeSecureValueStore, createArkmeSessionStore } from './keychain
 import { HttpManagedOpenApiControlPlane } from './openapi-mcp/control-plane.js'
 import { ManagedOpenApiMcpController } from './openapi-mcp/controller.js'
 import { SecureManagedOpenApiCredentialStore } from './openapi-mcp/credential-store.js'
-import { registerManagedOpenApiMcpExecutionFence, resolveManagedMcpToolName } from './openapi-mcp/execution-fence.js'
+import { registerManagedOpenApiMcpExecutionFence } from './openapi-mcp/execution-fence.js'
 import { HttpOpenApiMcpManifestSource } from './openapi-mcp/manifest-source.js'
 import { CordisOpenApiMcpRuntime } from './openapi-mcp/mcp-runtime.js'
 import { HttpOpenApiCapabilityGateway } from './openapi-capability-gateway.js'
@@ -389,12 +389,6 @@ export function apply(ctx: Context, config: Config): void {
     profile: config.toolProfile,
     openApiMcpEnabled: config.openApiMcpEnabled,
   })
-  const isolatedMcpToolSink = toolSurface.mode === 'compact'
-    ? toolSurface.createIsolatedMcpToolSink()
-    : undefined
-  if (isolatedMcpToolSink !== undefined) {
-    ctx.effect(() => () => isolatedMcpToolSink.dispose(), 'dsh-arkme: isolated OpenAPI MCP tool sink')
-  }
   const openApiMcpCredentialNamespace = `${config.keychainServicePrefix}.${config.environment}.openapi-mcp`
   const openApiMcpController = new ManagedOpenApiMcpController({
     mountMcp: config.openApiMcpEnabled,
@@ -403,7 +397,7 @@ export function apply(ctx: Context, config: Config): void {
     controlPlane: new HttpManagedOpenApiControlPlane(config.openApiBaseUrl, fetch, config.requestTimeoutMs),
     manifestSource: new HttpOpenApiMcpManifestSource(config.openApiBaseUrl, fetch, config.requestTimeoutMs),
     credentialStore: new SecureManagedOpenApiCredentialStore(createArkmeSecureValueStore(openApiMcpCredentialNamespace)),
-    runtime: new CordisOpenApiMcpRuntime(ctx, config.openApiBaseUrl, config.requestTimeoutMs, isolatedMcpToolSink),
+    runtime: new CordisOpenApiMcpRuntime(ctx, config.openApiBaseUrl, config.requestTimeoutMs),
     reconcileLock: new FileOpenApiMcpReconcileLock(managedOpenApiMcpReconcileLockPath(openApiMcpCredentialNamespace)),
     logger: ctx.logger,
   })
@@ -423,7 +417,7 @@ export function apply(ctx: Context, config: Config): void {
   ctx.provide('arkmeDirectory', { list: (section, options) => readDirectoryPage(service, teamService, section, options) })
   sessionStore.attach(openApiMcpController)
   ctx.effect(
-    () => ctx.tools.guard(execution => openApiMcpController.guardToolExecution(resolveManagedMcpToolName(execution.name, execution.arguments))),
+    () => ctx.tools.guard(execution => openApiMcpController.guardToolExecution(execution.name)),
     'dsh-arkme: managed OpenAPI MCP account guard',
   )
   ctx.effect(
@@ -597,11 +591,7 @@ export function apply(ctx: Context, config: Config): void {
     currentAccount: async () => (await sessionStore.read())?.userId,
     withGroupMemberInvalidation: (groups, execute) => service.withGroupMemberInvalidation(groups, execute),
   }, toolSurface)
-  registerModelHubTools(
-    toolSurface.createRegistrationContext(ctx, { domain: 'model_hub' }),
-    service,
-    config.toolProfile,
-  )
+  registerModelHubTools(ctx, service, config.toolProfile)
   registerModelHubCapabilitiesContext(ctx as never, {
     currentUserId: currentAccountUserId,
     readCapabilities: signal => service.modelHubArkoCapabilities(undefined, signal),
@@ -638,7 +628,7 @@ export function apply(ctx: Context, config: Config): void {
     activityLedger: service.activityLedger,
   })
   registerArkmeMiniAppTools(
-    toolSurface.createRegistrationContext(ctx, { domain: 'miniapps', deferPromptDomain: 'miniapps' }),
+    ctx,
     async <T>(path: string, body: Record<string, unknown>, signal?: AbortSignal) => await service.extensionPost<T>(path, body, signal),
     config.toolProfile,
     fetch,
@@ -646,13 +636,9 @@ export function apply(ctx: Context, config: Config): void {
     (req, signal) => service.extractCreationContext(req, signal),
     service,
   )
-  const openApiStatusCtx = toolSurface.createRegistrationContext(ctx, {
-    domain: 'openapi_mcp',
-    ...(config.toolProfile === 'disabled' && !config.openApiMcpEnabled ? { forceDirect: true } : {}),
-  })
-  if (config.openApiMcpEnabled) registerOpenApiMcpLifecycleTools(openApiStatusCtx, openApiMcpController)
-  registerExternalAiGrantTool(openApiStatusCtx, service)
-  toolSurface.mountMetaTools()
+  if (config.openApiMcpEnabled) registerOpenApiMcpLifecycleTools(ctx, openApiMcpController)
+  registerExternalAiGrantTool(ctx, service)
+  toolSurface.mount()
   ctx.inject(['dynamicCordisRunner', 'agents'], dynamicCtx => {
     const runner = (dynamicCtx as Context & { dynamicCordisRunner: DynamicCordisRunnerLike }).dynamicCordisRunner
     const agents = (dynamicCtx as Context & { agents: ArkmeAgentRegistryLike }).agents
@@ -701,7 +687,7 @@ export function apply(ctx: Context, config: Config): void {
     )
     extensionInstallTasks = tasks
     registerArkmeExtensionTools(
-      toolSurface.createRegistrationContext(dynamicCtx, { domain: 'extensions', deferPromptDomain: 'extensions' }),
+      dynamicCtx,
       manager,
       inventory,
       service,
@@ -939,9 +925,8 @@ export function apply(ctx: Context, config: Config): void {
     }, 'arkme: DSH cloud images')
 
     if (config.toolProfile !== 'disabled') {
-      const remoteToolsCtx = toolSurface.createRegistrationContext(apiCtx, { domain: 'dsh_remote' })
-      apiCtx.effect(() => remoteToolsCtx.tools.register(currentDesktopSessionTool(host)), 'arkme: current DSH session read tool')
-      for (const tool of accountSessionTools(directory)) apiCtx.effect(() => remoteToolsCtx.tools.register(tool), `arkme: ${tool.name}`)
+      apiCtx.effect(() => apiCtx.tools.register(currentDesktopSessionTool(host)), 'arkme: current DSH session read tool')
+      for (const tool of accountSessionTools(directory)) apiCtx.effect(() => apiCtx.tools.register(tool), `arkme: ${tool.name}`)
     }
     apiCtx.effect(async () => {
       let lifecycleTail: Promise<void> = Promise.resolve()

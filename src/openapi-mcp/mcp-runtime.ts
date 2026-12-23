@@ -1,7 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import * as McpClient from '@deepseek-ai/dsh-mcp-client'
 import { SecretValue } from '../secret-value.js'
-import type { IsolatedMcpToolSink } from '../tools/surface/tool-surface.js'
 import type { OpenApiMcpManifest, OpenApiMcpMount, OpenApiMcpRuntime } from './types.js'
 
 const MANAGED_TOOL_PREFIX = 'mcp__arkme__'
@@ -13,15 +12,13 @@ export class CordisOpenApiMcpRuntime implements OpenApiMcpRuntime {
     private readonly ctx: Context,
     private readonly baseUrl: string,
     private readonly toolCallTimeoutMs: number,
-    private readonly isolatedSink?: IsolatedMcpToolSink,
   ) {}
 
   mount(apiKey: SecretValue, manifest: OpenApiMcpManifest, signal: AbortSignal, onUnavailable: () => void): OpenApiMcpMount {
     if (signal.aborted) throw signal.reason
     const endpointUrl = managedEndpointUrl(this.baseUrl, manifest.endpointPath)
     const existingManagedTools = this.managedToolNames()
-    const mountCtx = this.isolatedSink?.ctx ?? this.ctx
-    const fiber = mountCtx.plugin(McpClient, {
+    const fiber = this.ctx.plugin(McpClient, {
       transport: 'streamable-http',
       serverName: 'arkme',
       url: endpointUrl,
@@ -89,7 +86,7 @@ export class CordisOpenApiMcpRuntime implements OpenApiMcpRuntime {
   ): () => boolean {
     let checkScheduled = false
     let unavailableReported = false
-    const onChange = () => {
+    return this.ctx.on('tools/change', () => {
       if (disposed() || checkScheduled || unavailableReported) return
       checkScheduled = true
       queueMicrotask(() => {
@@ -98,17 +95,10 @@ export class CordisOpenApiMcpRuntime implements OpenApiMcpRuntime {
         unavailableReported = true
         onUnavailable()
       })
-    }
-    if (this.isolatedSink !== undefined) {
-      return this.isolatedSink.onToolsChange(onChange)
-    }
-    return this.ctx.on('tools/change', onChange)
+    })
   }
 
   private managedToolNames(): Set<string> {
-    if (this.isolatedSink !== undefined) {
-      return this.isolatedSink.managedToolNames()
-    }
     return new Set(this.ctx.tools.schemas()
       .map(tool => tool.name)
       .filter(name => name.startsWith(MANAGED_TOOL_PREFIX)))
