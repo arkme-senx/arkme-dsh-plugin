@@ -2516,9 +2516,9 @@ export function ArkmeNavigation({
     if (row.kind === 'team-folder') return `team-folder:${row.group.key}`
     return `team:${row.conversation.key}`
   }
-  const filteredRootDirectoryRows = rootDirectoryRows.filter(rowMatchesChatFilter)
+  const rootDirectoryItems = rootDirectoryRows.map(row => ({ activeAtMillis: row.activeAtMillis, pinned: row.pinned, sortKey: rootDirectoryRowSortKey(row), node: renderConversationDirectoryRow(row) }))
   const orderedDirectoryRows = orderConversationDirectoryRows([
-    ...filteredRootDirectoryRows.map(row => ({ activeAtMillis: row.activeAtMillis, pinned: row.pinned, sortKey: rootDirectoryRowSortKey(row), node: renderConversationDirectoryRow(row) })),
+    ...rootDirectoryItems.filter((_, index) => rowMatchesChatFilter(rootDirectoryRows[index]!)),
     ...(showWechatImportEntry && wechatImportPinned ? [{
       activeAtMillis: wechatImportDirectory.lastActivatedAtMillis,
       pinned: true,

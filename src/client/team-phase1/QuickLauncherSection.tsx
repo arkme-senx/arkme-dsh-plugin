@@ -136,10 +136,10 @@ export function QuickLauncherSection({
   useEffect(() => { setActiveIndex(0) }, [query, items.length])
 
   useEffect(() => {
-    if (items.length === 0) return
+    if (typeof document === 'undefined' || items.length === 0) return
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) return
-      const inputFocused = document.activeElement?.getAttribute('data-arkme-quick-launcher-input') !== null
+      const inputFocused = Boolean(document.activeElement?.hasAttribute('data-arkme-quick-launcher-input'))
       if (!inputFocused) return
       if (event.key === 'ArrowDown') {
         event.preventDefault()
