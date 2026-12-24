@@ -760,6 +760,8 @@ const METHOD_TO_OPERATION_ID: Record<string, string> = {
   'mp.data.teamIntake.manage': 'manageTeamIntake',
   'mp.data.contacts.query': 'queryContacts',
   'mp.data.contacts.mutate': 'mutateContacts',
+  'mp.data.mail.query': 'queryMail',
+  'mp.data.mail.mutate': 'mutateMail',
   'mp.data.dingtalkArchive.bindQuery': 'queryDingtalkBind',
   'mp.data.dingtalkArchive.bindMutate': 'mutateDingtalkBind',
   'mp.data.dingtalkArchive.boundQuery': 'queryDingtalkBound',
@@ -909,6 +911,8 @@ const METHOD_TO_REQUIRED_SCOPE: Record<string, string> = {
   'mp.data.teamIntake.manage': 'team_intake:manage',
   'mp.data.contacts.query': 'system:contacts',
   'mp.data.contacts.mutate': 'system:contacts',
+  'mp.data.mail.query': 'system:mail',
+  'mp.data.mail.mutate': 'system:mail',
   'mp.data.dingtalkArchive.bindQuery': 'dingtalk_archive:bind',
   'mp.data.dingtalkArchive.bindMutate': 'dingtalk_archive:bind',
   'mp.data.dingtalkArchive.boundQuery': 'dingtalk_archive:bound_read',
@@ -2855,6 +2859,12 @@ export function buildDesktopBridgeScript(
     : ''
   return `(function () {
   if (typeof window === 'undefined') return;
+  try {
+    var proto = window.location && window.location.protocol;
+    if (proto === 'about:' || proto === 'data:' || proto === 'blob:') return;
+  } catch (_) {
+    return;
+  }
   if (window.__ARKME_DESKTOP_MP_INSTALLED__) return;
   window.__ARKME_DESKTOP_MP_INSTALLED__ = true;
 ${bootstrapSnippet}
@@ -4044,6 +4054,10 @@ ${bootstrapSnippet}
         contacts: {
           query: function (p) { return call('mp.data.contacts.query', p || {}); },
           mutate: function (p) { return call('mp.data.contacts.mutate', p || {}); }
+        },
+        mail: {
+          query: function (p) { return call('mp.data.mail.query', p || {}); },
+          mutate: function (p) { return call('mp.data.mail.mutate', p || {}); }
         },
         wechatImport: {
           query: function (p) { return call('mp.data.wechatImport.query', p || {}); },
@@ -6006,7 +6020,7 @@ export class ArkmeDesktopMiniAppRuntime {
     signal?: AbortSignal
   }): Promise<DesktopMiniAppSessionSummary> {
     const slug = input.systemSlug.trim()
-    if (slug !== 'contacts') {
+    if (slug !== 'contacts' && slug !== 'mail') {
       throw new Error(`不支持的系统小程序标识：${slug}`)
     }
     interface ResolveSystemInstallPayload {
@@ -6111,7 +6125,7 @@ export class ArkmeDesktopMiniAppRuntime {
         required: p.required !== false,
       }
     })
-    const expectedScope = slug === 'contacts' ? 'system:contacts' : ''
+    const expectedScope = slug === 'contacts' ? 'system:contacts' : slug === 'mail' ? 'system:mail' : ''
     if (!expectedScope || !normalizedPermissions.some((p) => p.scope === expectedScope)) {
       throw new Error(`系统组件 manifest 未声明必需权限 ${expectedScope}`)
     }
@@ -6129,7 +6143,9 @@ export class ArkmeDesktopMiniAppRuntime {
       extensionId,
       trustTier: 'system',
       systemSlug: slug,
-      name: typeof manifest.name === 'string' && manifest.name.trim() !== '' ? manifest.name.trim() : '联系人',
+      name: typeof manifest.name === 'string' && manifest.name.trim() !== ''
+        ? manifest.name.trim()
+        : slug === 'mail' ? '即我邮箱' : '联系人',
       description: typeof manifest.description === 'string' ? manifest.description : '',
       version,
       entry,
@@ -6753,6 +6769,9 @@ export class ArkmeDesktopMiniAppRuntime {
         'mp.data.teamIntake.query', 'mp.data.teamIntake.mutate', 'mp.data.teamIntake.manage',
         ...(session.trustTier === 'system' && session.systemSlug === 'contacts'
           ? ['mp.data.contacts.query', 'mp.data.contacts.mutate']
+          : []),
+        ...(session.trustTier === 'system' && session.systemSlug === 'mail'
+          ? ['mp.data.mail.query', 'mp.data.mail.mutate']
           : []),
         'mp.data.dingtalkArchive.bindQuery', 'mp.data.dingtalkArchive.bindMutate', 'mp.data.dingtalkArchive.boundQuery', 'mp.data.dingtalkArchive.boundMutate',
         'mp.data.wechatImport.query', 'mp.data.wechatImport.manage',
@@ -7408,6 +7427,22 @@ export class ArkmeDesktopMiniAppRuntime {
       }
     }
 
+    if (method.startsWith('mp.data.mail.')) {
+      if (session.trustTier !== 'system' || session.systemSlug !== 'mail') {
+        return errReply('permission_denied', '仅官方即我邮箱系统小程序可调用 mp.data.mail.*')
+      }
+      if (!isPlainObject(envelope.params)) {
+        return errReply('invalid_request', 'mp.data.mail.* 参数必须为普通 JSON 对象')
+      }
+      const action = typeof params.action === 'string' ? params.action.trim() : ''
+      if (!action || action.length > 96) {
+        return errReply('invalid_request', 'mp.data.mail.* 需要有效的 action 字符串')
+      }
+      if (params.payload !== undefined && !isPlainObject(params.payload)) {
+        return errReply('invalid_request', 'mp.data.mail.* 的 payload 必须为普通 JSON 对象')
+      }
+    }
+
     if (
       method === 'mp.data.dingtalkArchive.query' ||
       method === 'mp.data.dingtalkArchive.manage' ||
@@ -7836,7 +7871,7 @@ export class ArkmeDesktopMiniAppRuntime {
       }
       const baseNormalizedParams = method === 'mp.notification.schedule.upsert'
         ? this.withDefaultScheduleTimezone(params)
-        : method.startsWith('mp.data.teamAgent.') || method.startsWith('mp.data.teamIntake.') || method.startsWith('mp.data.contacts.') || method.startsWith('mp.data.dingtalkArchive.')
+        : method.startsWith('mp.data.teamAgent.') || method.startsWith('mp.data.teamIntake.') || method.startsWith('mp.data.contacts.') || method.startsWith('mp.data.mail.') || method.startsWith('mp.data.dingtalkArchive.')
           ? {
               action: (params.action as string).trim(),
               ...(params.payload === undefined ? {} : { payload: params.payload }),
@@ -7955,6 +7990,7 @@ export class ArkmeDesktopMiniAppRuntime {
           method === 'mp.data.teamAgent.query' ||
           method === 'mp.data.teamIntake.query' ||
           method === 'mp.data.contacts.query' ||
+          method === 'mp.data.mail.query' ||
           method === 'mp.data.entity.home.page' ||
           method === 'mp.data.entity.detail.get' ||
           method === 'mp.data.entity.records.list'

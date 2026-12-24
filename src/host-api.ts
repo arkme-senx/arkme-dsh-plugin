@@ -5379,8 +5379,11 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         throw new ArkmePluginError('miniapp-runtime-unavailable', '桌面端小程序体验运行时暂不可用', true, 503)
       }
       const sessionId = stringParam(params, 'sessionId').trim()
-      if (!(await miniAppDesktopRuntime.verifyActiveSystemSession(sessionId, 'contacts'))) {
-        throw new ArkmePluginError('miniapp-system-session-required', '仅当前账号的官方联系人系统小程序会话可解析跳转目标', false, 403)
+      if (
+        !(await miniAppDesktopRuntime.verifyActiveSystemSession(sessionId, 'contacts')) &&
+        !(await miniAppDesktopRuntime.verifyActiveSystemSession(sessionId, 'mail'))
+      ) {
+        throw new ArkmePluginError('miniapp-system-session-required', '仅当前账号的官方系统小程序会话可解析跳转目标', false, 403)
       }
       const rawKind = stringParam(params, 'targetKind').trim()
       if (rawKind !== 'direct' && rawKind !== 'group' && rawKind !== 'bot' && rawKind !== 'contact_world') {

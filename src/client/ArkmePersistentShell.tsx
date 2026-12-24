@@ -37,6 +37,8 @@ import { UnmarkedSpeakerDetail } from './redesign/contacts/UnmarkedSpeakerDetail
 import { arkmeContactsTab } from './redesign/contacts/contacts-tab-store.js'
 import { ArkmeDingTalkArchiveSurface } from './ArkmeDingTalkArchiveSurface.js'
 import { ArkmeContactsMiniAppWorkspace } from './ArkmeContactsMiniAppWorkspace.js'
+import { ArkmeMailMiniAppWorkspace } from './ArkmeMailMiniAppWorkspace.js'
+import { arkmeMailMiniApp } from './mail-miniapp-controller.js'
 import { arkmeContactsMiniAppPref } from './contacts-miniapp-pref.js'
 import { callArkme } from './api.js'
 import { DeepSeekHarnessSurface } from './DeepSeekHarnessSurface.js'
@@ -832,7 +834,19 @@ export function ArkmePersistentWorkspace({
     () => arkmeContactsMiniAppPref.isEnabled(contactsAccountKey),
     () => false,
   )
+  const mailMiniAppState = useSyncExternalStore(
+    arkmeMailMiniApp.subscribe,
+    arkmeMailMiniApp.getSnapshot,
+    arkmeMailMiniApp.getSnapshot,
+  )
   const [contactsMiniAppMountedKey, setContactsMiniAppMountedKey] = useState<string>()
+  const prevMailAccountKeyRef = useRef<string | undefined>(contactsAccountKey)
+  useEffect(() => {
+    if (prevMailAccountKeyRef.current !== contactsAccountKey) {
+      prevMailAccountKeyRef.current = contactsAccountKey
+      arkmeMailMiniApp.close()
+    }
+  }, [contactsAccountKey])
   useEffect(() => {
     if (!contactsAccountKey || !contactsMiniAppEnabled) {
       setContactsMiniAppMountedKey(undefined)
@@ -1104,6 +1118,13 @@ export function ArkmePersistentWorkspace({
         active={contactsMode}
       />
     </div>}
+    {contactsAccountKey && mailMiniAppState.open && <ArkmeMailMiniAppWorkspace
+      key={`${contactsAccountKey}:mail`}
+      accountKey={contactsAccountKey}
+      launchParams={mailMiniAppState.launchParams}
+      openSeq={mailMiniAppState.openSeq}
+      onClose={() => { arkmeMailMiniApp.close() }}
+    />}
     {contactsMode && !contactsMiniAppEnabled && <div className="arkme-directory-detail-pane" data-arkme-contacts-workspace style={styles.contactsLayer}>
       {scopedContacts.selection.kind !== 'none' && <button type="button" className="arkme-directory-mobile-back" onClick={() => { arkmeContactsTab.clear() }}>{tr("返回联系人目录")}</button>}
       <DirectoryDetailPane

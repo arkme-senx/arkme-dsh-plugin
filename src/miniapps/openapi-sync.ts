@@ -973,6 +973,12 @@ export interface ArkmeMiniAppSDK {
       /** Official system Contacts mutations (requires trust_tier="system", system_slug="contacts", scope="system:contacts", range="all"). */
       mutate(params: { action: string; payload?: Record<string, unknown> }): Promise<Record<string, unknown>>
     }
+    mail: {
+      /** Official system Mail read-only queries (requires trust_tier="system", system_slug="mail", scope="system:mail", range="all"). */
+      query(params: { action: string; payload?: Record<string, unknown> }): Promise<Record<string, unknown>>
+      /** Official system Mail mutations (requires trust_tier="system", system_slug="mail", scope="system:mail", range="all"). */
+      mutate(params: { action: string; payload?: Record<string, unknown> }): Promise<Record<string, unknown>>
+    }
     wechatImport: {
       /** Read-only queries against the signed-in account's imported WeChat archive (requires wechat_import:read, range=all). */
       query(params: { action: string; params?: Record<string, unknown> }): Promise<Record<string, unknown>>
