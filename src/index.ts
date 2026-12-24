@@ -645,6 +645,26 @@ export function apply(ctx: Context, config: Config): void {
     activityLedger: service.activityLedger,
     chatArchiveBridge: createDesktopChatArchiveBridge(service),
     systemAccountBridge: createDesktopSystemAccountBridge(service),
+    loadBoundConversationStats: async ({ conversationContext, timezone, timezoneOffsetMillis, startDate, endDate }, signal) => {
+      const page = await service.calendarChatStatistics({
+        sourceRef: conversationContext.sourceRef,
+        timezone,
+        timezoneOffsetMillis,
+        ...(signal ? { signal } : {}),
+      })
+      const filteredDays = page.days
+        .filter((day) => day.count > 0 && (!startDate || day.bucketDate >= startDate) && (!endDate || day.bucketDate <= endDate))
+        .map((day) => ({ date: day.bucketDate, count: day.count }))
+      const messageCount = filteredDays.reduce((acc, day) => acc + day.count, 0)
+      return {
+        session_kind: conversationContext.kind,
+        message_count: messageCount,
+        active_days: filteredDays.length,
+        // Preserve server all-time mutual_active_days when unfiltered (parity with iOS localChatStatsProvider).
+        mutual_active_days: !startDate && !endDate ? (page.mutualActiveDays ?? 0) : 0,
+        daily_data: filteredDays,
+      }
+    },
   })
   service.accountScope.subscribe(() => {
     miniAppDesktopRuntime.purgeSessionsForAccountSwitch()

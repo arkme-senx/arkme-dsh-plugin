@@ -581,6 +581,8 @@ export interface ArkmeCalendarBucketPage {
   days: ArkmeCalendarBucketDay[]
   /** Present only when the server supplied the complete conversation date index. */
   totalDayCount?: number
+  /** Present on direct/group chat session statistics when returned by /api/v1/chats/session/statistics. */
+  mutualActiveDays?: number
 }
 
 export type ArkmeCalendarContentAccessState = 'available' | 'protected' | 'unknown'
@@ -5885,6 +5887,7 @@ export type ArkmeHostOperation = ArkmePluginOperation
   | 'miniapps.desktop.open'
   | 'miniapps.desktop.open-system'
   | 'miniapps.desktop.destroy-session'
+  | 'miniapps.desktop.resolve-conversation-locate'
   | 'miniapps.desktop.resolve-contacts-target'
   | 'miniapps.desktop.visit-open'
   | 'miniapps.desktop.update-launch-params'

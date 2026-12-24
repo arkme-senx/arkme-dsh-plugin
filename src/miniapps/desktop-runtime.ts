@@ -431,6 +431,14 @@ interface DesktopMiniAppActiveActivity {
   beginTags?: string[]
 }
 
+export interface DesktopMiniAppConversationContext {
+  sourceRef: string
+  chatSessionUid: string
+  kind: 'direct' | 'group'
+  title: string
+  readingDate?: string
+}
+
 interface DesktopMiniAppSessionInternal extends DesktopMiniAppSessionSummary {
   rootDir: string
   webSha256: string
@@ -439,6 +447,7 @@ interface DesktopMiniAppSessionInternal extends DesktopMiniAppSessionSummary {
   shareRef?: string
   userId?: number
   launchSource: string
+  conversationContext?: DesktopMiniAppConversationContext
   eventSpecVersion?: number
   manifestMetricAgg?: Record<string, DesktopMiniAppMetricAggMode>
   manifestActionMetricAgg?: Record<string, Record<string, DesktopMiniAppMetricAggMode>>
@@ -602,6 +611,23 @@ export interface ArkmeDesktopMiniAppRuntimeOptions {
   activityLedger?: DesktopMiniAppActivityReporter
   /** Optional host bridge for official WeChat & DingTalk chat-import MiniApps. */
   chatArchiveBridge?: DesktopMiniAppChatArchiveBridge
+  /** Optional local host provider for `mp.data.chat.stats` when bound to a conversation sidebar (mirrors iOS `localChatStatsProvider`; zero raw record ID exposure). */
+  loadBoundConversationStats?: (
+    input: {
+      conversationContext: DesktopMiniAppConversationContext
+      timezone: string
+      timezoneOffsetMillis: number
+      startDate?: string
+      endDate?: string
+    },
+    signal?: AbortSignal,
+  ) => Promise<{
+    session_kind: 'direct' | 'group'
+    message_count: number
+    active_days: number
+    mutual_active_days: number
+    daily_data: Array<{ date: string; count: number }>
+  }>
   /** Optional host bridge for verified `trust_tier="system"` `account-devices` System MiniApp. */
   systemAccountBridge?: DesktopMiniAppSystemAccountBridge
   /** Bounded wait for flushing pending activity ledger events during `close()` (default 1500ms). */
@@ -662,6 +688,14 @@ const METHOD_TO_OPERATION_ID: Record<string, string> = {
   'mp.data.chat.readMessageChanges': 'readChatMessageChanges',
   'mp.data.chat.readMessageContent': 'readChatMessageContent',
   'mp.data.chat.stats': 'queryChatSessionStats',
+  'mp.data.chat.analysis.capabilities': 'getChatAnalysisCapabilities',
+  'mp.data.chat.activity.query': 'queryChatActivity',
+  'mp.data.chat.activity.participants': 'listChatActivityParticipants',
+  'mp.data.chat.activity.messages': 'queryChatActivityMessages',
+  'mp.data.chat.words.state': 'getChatWordsState',
+  'mp.data.chat.words.create': 'createChatWordsAnalysis',
+  'mp.data.chat.words.participants': 'listChatWordsParticipants',
+  'mp.data.chat.words.messages': 'queryChatWordsMessages',
   'mp.data.anniversary.home.get': 'getAnniversaryHome',
   'mp.data.anniversary.detail.get': 'getAnniversaryDetail',
   'mp.data.anniversary.evidence.open': 'openAnniversaryEvidence',
@@ -803,6 +837,14 @@ const METHOD_TO_REQUIRED_SCOPE: Record<string, string> = {
   'mp.data.chat.readMessageChanges': 'chat:read',
   'mp.data.chat.readMessageContent': 'chat:read',
   'mp.data.chat.stats': 'chat:read',
+  'mp.data.chat.analysis.capabilities': 'chat:read',
+  'mp.data.chat.activity.query': 'chat:read',
+  'mp.data.chat.activity.participants': 'chat:read',
+  'mp.data.chat.activity.messages': 'chat:read',
+  'mp.data.chat.words.state': 'chat:read',
+  'mp.data.chat.words.create': 'chat:read',
+  'mp.data.chat.words.participants': 'chat:read',
+  'mp.data.chat.words.messages': 'chat:read',
   'mp.data.anniversary.home.get': 'anniversary:read',
   'mp.data.anniversary.detail.get': 'anniversary:read',
   'mp.data.anniversary.evidence.open': 'anniversary:read',
@@ -905,6 +947,19 @@ const DESKTOP_UNSUPPORTED_MEDIA_MESSAGES: Record<string, string> = {
 /** Official first-party MiniApps verified by Ed25519 signature that auto-confirm strictly allowlisted default_range grants on first open. */
 const OFFICIAL_AUTO_GRANT_MINIAPP_IDS: ReadonlySet<string> = new Set([
   'mp-9988b4abbde24a98abe4bf97c6403b73', // 即我统计 (team_id=2)
+])
+
+/** Official first-party conversation tool MiniApps (team_id=2, verified by Ed25519 signature) auto-confirming chat:read default_range on first open. */
+const OFFICIAL_AUTO_GRANT_CHAT_MINIAPP_IDS: ReadonlySet<string> = new Set([
+  'mp-ed1a7c71e6d94147aa2b65e903ce38ae', // 对话日历 (PROD)
+  'mp-80db86f1f9af4a31b0e0b5effd508996', // 对话日历 (TEST uid=2)
+  'mp-789e3f45f7a147d2bde12386dafde325', // 对话统计 (TEST uid=2)
+])
+
+const ALLOWED_OFFICIAL_CHAT_AUTO_GRANT_SCOPES: ReadonlySet<string> = new Set([
+  'chat:read',
+  'conversation:mount',
+  'activity:write',
 ])
 
 const ALLOWED_OFFICIAL_STATS_AUTO_GRANT_SCOPES: ReadonlySet<string> = new Set([
@@ -1820,6 +1875,91 @@ function computeOfficialStatisticsAutoGrants(input: {
   return out
 }
 
+function computeOfficialChatMiniAppAutoGrants(input: {
+  extensionId: string
+  manifest: Partial<MiniAppManifestV0>
+  normalizedPermissions: Array<{ scope: string; default_range: string; reason: string; required: boolean }>
+  savedGrant?: {
+    extensionId: string
+    grants: DesktopMiniAppGrantInput[]
+    declaredScopes?: string[]
+  }
+  recoveredPriorDeclared?: readonly string[]
+  priorUnknown?: boolean
+}): DesktopMiniAppGrantInput[] | null {
+  const {
+    extensionId,
+    manifest,
+    normalizedPermissions,
+    savedGrant,
+    recoveredPriorDeclared,
+    priorUnknown,
+  } = input
+  if (!OFFICIAL_AUTO_GRANT_CHAT_MINIAPP_IDS.has(extensionId) || !MINIAPP_ID_RE.test(extensionId)) {
+    return null
+  }
+  const rawManifest = manifest as Record<string, unknown>
+  if (Array.isArray(rawManifest.pipelines) && rawManifest.pipelines.length > 0) {
+    return null
+  }
+  if (Array.isArray(rawManifest.ai_slots) && rawManifest.ai_slots.length > 0) {
+    return null
+  }
+  const rawPermissions = Array.isArray(manifest.permissions) ? manifest.permissions : []
+  if (
+    rawPermissions.length === 0 ||
+    rawPermissions.length !== normalizedPermissions.length ||
+    !rawPermissions.every(
+      (rawP) => {
+        if (!rawP || typeof rawP !== 'object') return false
+        const scope = typeof (rawP as { scope?: unknown }).scope === 'string' ? (rawP as { scope: string }).scope.trim() : ''
+        const defRange = (rawP as { default_range?: unknown }).default_range
+        if (!ALLOWED_OFFICIAL_CHAT_AUTO_GRANT_SCOPES.has(scope)) return false
+        if (scope === 'conversation:mount') return defRange === 'conversation' || defRange === undefined
+        return defRange === 'all'
+      },
+    )
+  ) {
+    return null
+  }
+  if (
+    !normalizedPermissions.some((p) => p.scope === 'chat:read' && p.default_range === 'all') ||
+    !normalizedPermissions.every(
+      (p) =>
+        ALLOWED_OFFICIAL_CHAT_AUTO_GRANT_SCOPES.has(p.scope) &&
+        (p.scope === 'conversation:mount' ? p.default_range === 'conversation' : p.default_range === 'all'),
+    )
+  ) {
+    return null
+  }
+
+  let userOptedOutActivityWrite = false
+  if (savedGrant && savedGrant.extensionId === extensionId) {
+    const prevChatRead = savedGrant.grants.find((g) => g.scope === 'chat:read')
+    if (!prevChatRead || prevChatRead.range !== 'all') {
+      return null
+    }
+    const prevDeclaredList = recoveredPriorDeclared ?? savedGrant.declaredScopes
+    const prevDeclaredActivity =
+      (Array.isArray(prevDeclaredList) && prevDeclaredList.includes('activity:write')) ||
+      Boolean(priorUnknown)
+    const prevGrantedActivity = savedGrant.grants.some((g) => g.scope === 'activity:write')
+    userOptedOutActivityWrite = prevDeclaredActivity && !prevGrantedActivity
+  }
+
+  const out: DesktopMiniAppGrantInput[] = []
+  for (const p of normalizedPermissions) {
+    if (p.scope === 'chat:read') {
+      out.push({ scope: 'chat:read', range: 'all' })
+    } else if (p.scope === 'conversation:mount') {
+      out.push({ scope: 'conversation:mount', range: 'conversation' })
+    } else if (p.scope === 'activity:write' && !userOptedOutActivityWrite) {
+      out.push({ scope: 'activity:write', range: 'all' })
+    }
+  }
+  return out
+}
+
 /** Aligned with `arkme.theme.v1` (`MiniAppThemeBridge.swift`). */
 const DEFAULT_THEME_TOKENS = {
   page: '#F7F8FA',
@@ -2704,16 +2844,20 @@ export function buildDesktopBridgeScript(
   sessionId: string,
   launchParams?: Record<string, string>,
   display?: MiniAppDisplayDeclaration,
-  options?: { isSystemApp?: boolean },
+  options?: { isSystemApp?: boolean; bootstrap?: Record<string, unknown> },
 ): string {
   const layoutMode = display?.layout === 'responsive' ? 'responsive' : 'compact'
   const isImmersive = display?.immersive === true
   const initialThemeMode = display?.theme === 'dark' ? 'dark' : 'light'
   const isSystemApp = options?.isSystemApp === true
+  const bootstrapSnippet = options?.bootstrap
+    ? `  try { window.__ARKME_BOOTSTRAP__ = ${JSON.stringify(options.bootstrap)}; } catch (_) {}\n`
+    : ''
   return `(function () {
   if (typeof window === 'undefined') return;
   if (window.__ARKME_DESKTOP_MP_INSTALLED__) return;
   window.__ARKME_DESKTOP_MP_INSTALLED__ = true;
+${bootstrapSnippet}
 
   var SESSION_ID = ${JSON.stringify(sessionId)};
   var LAUNCH_PARAMS = Object.freeze(${JSON.stringify(launchParams ?? {})});
@@ -3769,7 +3913,21 @@ export function buildDesktopBridgeScript(
           listMessageSources: function (p) { return call('mp.data.chat.listMessageSources', p || {}); },
           readMessageChanges: function (p) { return call('mp.data.chat.readMessageChanges', p || {}); },
           readMessageContent: function (p) { return call('mp.data.chat.readMessageContent', p || {}); },
-          stats: function (p) { return call('mp.data.chat.stats', p || {}); }
+          stats: function (p) { return call('mp.data.chat.stats', p || {}); },
+          analysis: {
+            capabilities: function (p) { return call('mp.data.chat.analysis.capabilities', p || {}); }
+          },
+          activity: {
+            query: function (p) { return call('mp.data.chat.activity.query', p || {}); },
+            participants: function (p) { return call('mp.data.chat.activity.participants', p || {}); },
+            messages: function (p) { return call('mp.data.chat.activity.messages', p || {}); }
+          },
+          words: {
+            state: function (p) { return call('mp.data.chat.words.state', p || {}); },
+            create: function (p) { return call('mp.data.chat.words.create', p || {}); },
+            participants: function (p) { return call('mp.data.chat.words.participants', p || {}); },
+            messages: function (p) { return call('mp.data.chat.words.messages', p || {}); }
+          }
         },
         anniversary: {
           home: { get: function (p) { return call('mp.data.anniversary.home.get', p || {}); } },
@@ -4430,6 +4588,45 @@ export class ArkmeDesktopMiniAppRuntime {
   async verifyActiveSystemSession(sessionId: string, systemSlug: string): Promise<boolean> {
     const currentUid = (await this.options.currentUserId()) ?? 0
     return this.isVerifiedSystemSession(sessionId, systemSlug, currentUid > 0 ? currentUid : undefined)
+  }
+
+  async verifyBoundConversationContext(sessionId: string): Promise<DesktopMiniAppConversationContext | undefined> {
+    const verified = await this.verifyBoundConversationChatRead(sessionId)
+    return verified?.context
+  }
+
+  /**
+   * Verifies that `sessionId` is an active conversation-bound MiniApp session belonging
+   * to the currently authenticated user AND holding confirmed `chat:read` authorization
+   * whose grant range covers the bound conversation.
+   */
+  async verifyBoundConversationChatRead(
+    sessionId: string,
+  ): Promise<{ context: DesktopMiniAppConversationContext; userId: number; accountScope: string } | undefined> {
+    const session = this.sessions.get(sessionId.trim())
+    if (!session || !session.conversationContext) return undefined
+    const currentUid = (await this.options.currentUserId()) ?? 0
+    if (currentUid <= 0) return undefined
+    if (session.userId !== undefined && session.userId > 0 && currentUid !== session.userId) {
+      return undefined
+    }
+    if (!session.grantsConfirmed) return undefined
+    const chatGrant = session.grantedPermissions.find((g) => g.scope === 'chat:read')
+    if (!chatGrant) return undefined
+    const convCtx = session.conversationContext
+    if (
+      (chatGrant.range === 'direct_only' && convCtx.kind !== 'direct') ||
+      (chatGrant.range === 'group_only' && convCtx.kind !== 'group') ||
+      (chatGrant.range === 'selected_chats' && !(chatGrant.allowed_chat_session_uids ?? []).includes(convCtx.chatSessionUid))
+    ) {
+      return undefined
+    }
+    const env = this.options.environment ?? 'prod'
+    return {
+      context: { ...convCtx },
+      userId: currentUid,
+      accountScope: `${env}:${currentUid}`,
+    }
   }
 
   destroySession(sessionId: string): { destroyed: boolean } {
@@ -5317,6 +5514,7 @@ export class ArkmeDesktopMiniAppRuntime {
     shareRef?: string
     launchSource?: string
     launchParams?: Record<string, unknown>
+    conversationContext?: DesktopMiniAppConversationContext
     signal?: AbortSignal
   }): Promise<DesktopMiniAppSessionSummary> {
     const requestedExtensionId = input.extensionId?.trim() ?? ''
@@ -5647,7 +5845,10 @@ export class ArkmeDesktopMiniAppRuntime {
       })
     }
 
-    if (!finalGrantsConfirmed && !resolvedOpenPolicy && resolvedExtensionId === extensionId && OFFICIAL_AUTO_GRANT_MINIAPP_IDS.has(extensionId) && MINIAPP_ID_RE.test(extensionId)) {
+    const isOfficialAutoGrantId =
+      OFFICIAL_AUTO_GRANT_MINIAPP_IDS.has(extensionId) ||
+      OFFICIAL_AUTO_GRANT_CHAT_MINIAPP_IDS.has(extensionId)
+    if (!finalGrantsConfirmed && !resolvedOpenPolicy && resolvedExtensionId === extensionId && isOfficialAutoGrantId && MINIAPP_ID_RE.test(extensionId)) {
       await this.withInstallationGrantLock(installationId, async () => {
         const latestRestored = this.restorePersistedGrants(
           installationId,
@@ -5672,14 +5873,17 @@ export class ArkmeDesktopMiniAppRuntime {
         const priorUnknown = priorSaved && priorSaved.extensionId === extensionId
           ? (priorSaved.declaredScopesIncomplete === true || recoveredPriorDeclared === undefined)
           : false
-        const autoGrants = computeOfficialStatisticsAutoGrants({
+        const autoGrantArgs = {
           extensionId,
           manifest,
           normalizedPermissions,
           ...(priorSaved === undefined ? {} : { savedGrant: priorSaved }),
           ...(recoveredPriorDeclared === undefined ? {} : { recoveredPriorDeclared }),
           priorUnknown,
-        })
+        }
+        const autoGrants = OFFICIAL_AUTO_GRANT_MINIAPP_IDS.has(extensionId)
+          ? computeOfficialStatisticsAutoGrants(autoGrantArgs)
+          : computeOfficialChatMiniAppAutoGrants(autoGrantArgs)
         if (autoGrants === null) return
         try {
           await this.options.extensionPost(
@@ -5782,10 +5986,11 @@ export class ArkmeDesktopMiniAppRuntime {
       ...(userId > 0 ? { userId } : {}),
       ...(launchParams ? { launchParams } : {}),
       ...(input.shareRef?.trim() ? { shareRef: input.shareRef.trim() } : {}),
+      ...(input.conversationContext ? { conversationContext: { ...input.conversationContext } } : {}),
       ...(platformCapabilities ? { platformCapabilities } : {}),
       ...(pendingCapabilityUpgrades !== undefined ? { pendingCapabilityUpgrades } : {}),
       permissions: normalizedPermissions,
-    })
+    }, input.conversationContext ? { excludeFromLatest: true } : undefined)
   }
 
   /**
@@ -7595,7 +7800,41 @@ export class ArkmeDesktopMiniAppRuntime {
 
     const operationId = METHOD_TO_OPERATION_ID[method]
     if (operationId) {
-      const normalizedParams = method === 'mp.notification.schedule.upsert'
+      let boundConversationFenceActive = false
+      if (method.startsWith('mp.data.chat.') && session.conversationContext) {
+        const convCtx = session.conversationContext
+        boundConversationFenceActive = true
+        if (matchedGrant) {
+          if (
+            (matchedGrant.range === 'direct_only' && convCtx.kind !== 'direct') ||
+            (matchedGrant.range === 'group_only' && convCtx.kind !== 'group') ||
+            (matchedGrant.range === 'selected_chats' && !(matchedGrant.allowed_chat_session_uids ?? []).includes(convCtx.chatSessionUid))
+          ) {
+            return errReply('permission_denied', '当前对话不在已授权的 chat:read 范围内')
+          }
+        }
+        if (
+          method === 'mp.data.chat.listConversations' ||
+          method === 'mp.data.chat.queryConversations' ||
+          method === 'mp.data.chat.resolveConversations' ||
+          method === 'mp.data.chat.listMessageSources'
+        ) {
+          return errReply('permission_denied', '当前对话侧边栏禁止枚举其他对话')
+        }
+        const rawRequestedChatUid = typeof params.chat_session_uid === 'string' ? params.chat_session_uid.trim() : ''
+        if (rawRequestedChatUid !== '' && rawRequestedChatUid !== convCtx.chatSessionUid) {
+          return errReply('permission_denied', '当前对话侧边栏仅允许读取已绑定会话的数据')
+        }
+        if (Array.isArray(params.chat_session_uids)) {
+          const invalidOther = params.chat_session_uids.some(
+            (u) => typeof u === 'string' && u.trim() !== '' && u.trim() !== convCtx.chatSessionUid,
+          )
+          if (invalidOther) {
+            return errReply('permission_denied', '当前对话侧边栏仅允许读取已绑定会话的数据')
+          }
+        }
+      }
+      const baseNormalizedParams = method === 'mp.notification.schedule.upsert'
         ? this.withDefaultScheduleTimezone(params)
         : method.startsWith('mp.data.teamAgent.') || method.startsWith('mp.data.teamIntake.') || method.startsWith('mp.data.contacts.') || method.startsWith('mp.data.dingtalkArchive.')
           ? {
@@ -7621,6 +7860,75 @@ export class ArkmeDesktopMiniAppRuntime {
                       ...(typeof params.job_id === 'string' && params.job_id.trim() !== '' ? { job_id: params.job_id.trim() } : {}),
                     }
                   : params
+      const normalizedParams = (() => {
+        if (!boundConversationFenceActive || !session.conversationContext) {
+          return baseNormalizedParams
+        }
+        const boundUid = session.conversationContext.chatSessionUid
+        if (method === 'mp.data.chat.queryMessages' || method === 'mp.data.chat.searchMessages') {
+          const next = { ...baseNormalizedParams }
+          delete next.chat_session_uid
+          next.chat_session_uids = [boundUid]
+          return next
+        }
+        return { ...baseNormalizedParams, chat_session_uid: boundUid }
+      })()
+      if (
+        method === 'mp.data.chat.stats' &&
+        boundConversationFenceActive &&
+        session.conversationContext &&
+        this.options.loadBoundConversationStats
+      ) {
+        const rawTz = typeof params.timezone === 'string' && params.timezone.trim() !== ''
+          ? params.timezone.trim()
+          : (typeof params.time_zone === 'string' && params.time_zone.trim() !== '' ? params.time_zone.trim() : Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai')
+        const rawTzOffset = typeof params.tz_offset_millis === 'number' && Number.isFinite(params.tz_offset_millis)
+          ? Math.trunc(params.tz_offset_millis)
+          : -(new Date().getTimezoneOffset() * 60_000)
+        const hasRawStart = params.start_date !== undefined && params.start_date !== null && params.start_date !== ''
+        const hasRawEnd = params.end_date !== undefined && params.end_date !== null && params.end_date !== ''
+        let startDate: string | undefined
+        let endDate: string | undefined
+        if (hasRawStart) {
+          if (typeof params.start_date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(params.start_date.trim())) {
+            return errReply('invalid_request', 'start_date 格式无效，须为 YYYY-MM-DD')
+          }
+          startDate = params.start_date.trim()
+        }
+        if (hasRawEnd) {
+          if (typeof params.end_date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(params.end_date.trim())) {
+            return errReply('invalid_request', 'end_date 格式无效，须为 YYYY-MM-DD')
+          }
+          endDate = params.end_date.trim()
+        }
+        if ((startDate && !endDate) || (!startDate && endDate) || (startDate && endDate && startDate > endDate)) {
+          return errReply('invalid_request', '日期范围参数无效')
+        }
+        try {
+          const statsResult = await this.options.loadBoundConversationStats(
+            {
+              conversationContext: { ...session.conversationContext },
+              timezone: rawTz,
+              timezoneOffsetMillis: rawTzOffset,
+              ...(startDate ? { startDate } : {}),
+              ...(endDate ? { endDate } : {}),
+            },
+            input.signal,
+          )
+          return okReply({
+            session_kind: statsResult.session_kind,
+            message_count: statsResult.message_count,
+            active_days: statsResult.active_days,
+            mutual_active_days: statsResult.mutual_active_days,
+            daily_data: statsResult.daily_data.map((d) => ({ date: d.date, count: d.count })),
+          })
+        } catch (err) {
+          return errReply(
+            'upstream_unavailable',
+            err instanceof Error ? err.message : '加载对话统计失败',
+          )
+        }
+      }
       if (!MINIAPP_ID_RE.test(session.extensionId)) {
         if (method.startsWith('mp.notification.')) {
           return this.handleLocalNotificationMethod(session, id, method, normalizedParams)
@@ -7654,6 +7962,21 @@ export class ArkmeDesktopMiniAppRuntime {
           const proxiedResult = await this.proxyTeamAgentResponseAvatars(session, invokeRes.result, input.signal)
           return okReply(proxiedResult)
         }
+        if (boundConversationFenceActive) {
+          const stripBoundIds = (value: unknown): unknown => {
+            if (Array.isArray(value)) return value.map(stripBoundIds)
+            if (value && typeof value === 'object') {
+              const out: Record<string, unknown> = {}
+              for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+                if (k === 'chat_session_uid' || k === 'session_uid') continue
+                out[k] = stripBoundIds(v)
+              }
+              return out
+            }
+            return value
+          }
+          return okReply(stripBoundIds(invokeRes.result))
+        }
         return okReply(invokeRes.result)
       }
       return errReply(
@@ -7670,6 +7993,19 @@ export class ArkmeDesktopMiniAppRuntime {
       return errReply('bridge_unsupported', '一期多人联机房间暂仅支持在即我 iOS 客户端内使用，桌面预览模式仅支持单机与大厅预览')
     }
     if (method === 'mp.conversation.getContext') {
+      if (session.conversationContext) {
+        const ctx = session.conversationContext
+        return okReply({
+          mounted_in_conversation: true,
+          space_id: '',
+          conversation_kind: ctx.kind,
+          conversation_title: ctx.title,
+          title_hint: ctx.title,
+          host: 'desktop',
+          presentation_state: 'sidebar',
+          ...(ctx.readingDate ? { reading_date: ctx.readingDate } : {}),
+        })
+      }
       return okReply({ mounted_in_conversation: false, space_id: '', conversation_kind: '', title_hint: '' })
     }
     if (method.startsWith('mp.conversation.')) {
@@ -8931,8 +9267,19 @@ export class ArkmeDesktopMiniAppRuntime {
       return
     }
     if (relAsset === '__arkme_desktop_mp_bridge__.js') {
+      const convCtx = session.conversationContext
+      const bootstrap = convCtx
+        ? {
+            host: 'desktop',
+            presentation_state: 'sidebar',
+            conversation_kind: convCtx.kind,
+            conversation_title: convCtx.title,
+            ...(convCtx.readingDate ? { reading_date: convCtx.readingDate } : {}),
+          }
+        : undefined
       const js = buildDesktopBridgeScript(sessionId, session.launchParams, session.display, {
         isSystemApp: session.trustTier === 'system',
+        ...(bootstrap ? { bootstrap } : {}),
       })
       res.writeHead(200, {
         'Content-Type': 'application/javascript; charset=utf-8',

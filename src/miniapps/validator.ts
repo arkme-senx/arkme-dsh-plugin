@@ -117,6 +117,16 @@ const ROOM_SCOPES = new Set<string>(['room:session', 'room:state'])
 const ROOM_ALLOWED_COEXISTENCE_SCOPES = new Set<string>(['room:session', 'room:state', 'storage:private', 'ai:complete', 'activity:write'])
 const CONVERSATION_SCOPES = new Set<string>(['conversation:mount', 'conversation:state'])
 const CONVERSATION_ALLOWED_COEXISTENCE_SCOPES = new Set<string>(['conversation:mount', 'conversation:state', 'storage:private', 'ai:complete', 'activity:write'])
+const CONVERSATION_PERSONAL_TOOL_ALLOWED_SCOPES = new Set<string>([
+  'conversation:mount',
+  'storage:private',
+  'ai:complete',
+  'activity:write',
+  'chat:read',
+  'record:read',
+  'topic:read',
+  'arrangement:read',
+])
 const CONVERSATION_KINDS = new Set<string>(['direct', 'group', 'quick_note'])
 const CONVERSATION_MOUNT_MODES = new Set<string>(['all', 'selected', 'none'])
 const CONVERSATION_WRITE_POLICIES = new Set<string>(['', 'any_member', 'creator_or_group_owner'])
@@ -573,13 +583,16 @@ export function validateMiniAppManifest(
           message: '声明 conversation:state 权限时必须同时声明 conversation:mount',
         })
       }
-      const forbidden = [...seen].filter((s) => !CONVERSATION_ALLOWED_COEXISTENCE_SCOPES.has(s))
+      const allowlist = seen.has('conversation:state')
+        ? CONVERSATION_ALLOWED_COEXISTENCE_SCOPES
+        : CONVERSATION_PERSONAL_TOOL_ALLOWED_SCOPES
+      const forbidden = [...seen].filter((s) => !allowlist.has(s))
       if (forbidden.length > 0) {
         errors.push({
           severity: 'error',
           code: 'manifest_conversation_personal_data_conflict',
           path: 'manifest.json#permissions',
-          message: `对话协同小程序（conversation:*）禁止与个人敏感数据、团队共享存储（storage:team）/ 团队数据、房间、媒体、管线或通知权限共存（冲突权限: ${forbidden.join(', ')}）`,
+          message: `对话协同小程序（conversation:*）禁止与冲突权限共存（冲突权限: ${forbidden.join(', ')}）`,
         })
       }
     }
@@ -646,6 +659,17 @@ export function validateMiniAppManifest(
           errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: 'manifest.json#conversation.collections', message: 'conversation.collections 必须为键值对象' })
         } else {
           const entries = Object.entries(conv.collections as Record<string, unknown>)
+          const hasPersonalContextBeyondShared = [...declaredScopeSet].some(
+            (s) => !CONVERSATION_ALLOWED_COEXISTENCE_SCOPES.has(s) && CONVERSATION_PERSONAL_TOOL_ALLOWED_SCOPES.has(s),
+          )
+          if (entries.length > 0 && hasPersonalContextBeyondShared) {
+            errors.push({
+              severity: 'error',
+              code: 'manifest_conversation_personal_data_conflict',
+              path: 'manifest.json#conversation.collections',
+              message: '声明个人只读数据权限（chat:read/record:read 等）的对话工具小程序禁止同时声明共享集合 conversation.collections',
+            })
+          }
           if (entries.length > 16) {
             errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: 'manifest.json#conversation.collections', message: 'conversation.collections 最多声明 16 个集合' })
           }
