@@ -1,4 +1,4 @@
-// PARITY_SPEC: docs/feature-parity/wechat-import-sidebar-entry.md (跨端对齐必读：微信导入只读 UI 查询、不透明媒体代理与 AI Tool 隔离)
+// PARITY_SPEC: docs/feature-parity/miniapp-chat-import-privacy.md (侧边栏原生入口已下线；保留官方微信导入小程序底座与 AI Tool 隔离服务)
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 import type {
   ArkmeSourceItem,

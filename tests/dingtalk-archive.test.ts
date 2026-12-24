@@ -3,12 +3,10 @@ import { describe, expect, it, vi } from 'vitest'
 import { DingTalkArchiveService } from '../src/services/dingtalk-archive-service.js'
 import { MediaService } from '../src/services/media-service.js'
 import { ArkmePluginError, ArkmeUpstreamResponseError, type ServiceRuntime } from '../src/services/service.js'
-import { dingTalkImportingPercent, isDingTalkImportStalled } from '../src/client/dingtalk-archive-store.js'
 import {
   DINGTALK_IMAGE_PREVIEW_MAX_BYTES,
   isDingTalkImageAttachmentCandidate,
   sniffDingTalkImageMimeType,
-  type ArkmeDingTalkArchiveSummary,
 } from '../src/dingtalk-archive-contract.js'
 
 const HEX_SCOPE = 'a'.repeat(64)
@@ -118,8 +116,8 @@ describe('DingTalkArchiveService', () => {
     const service = new DingTalkArchiveService(createMockRuntime(post))
     const summary = await service.summary()
     expect(summary.state).toBe('importing')
-    expect(dingTalkImportingPercent(summary)).toBe(25)
-    expect(isDingTalkImportStalled(summary)).toBe(true)
+    expect(summary.uploadingReceived).toBe(250)
+    expect(summary.uploadingTotal).toBe(1000)
 
     const chats = await service.chats({ kind: 'group', q: '研发' })
     expect(post.mock.calls[1]![1]).toEqual({ owner_id: 11, include_uploading: true, kind: 'group', q: '研发' })
@@ -154,24 +152,6 @@ describe('DingTalkArchiveService', () => {
     })
     await expect(service.downloadChunk(HEX_SHA, 123)).rejects.toBeInstanceOf(ArkmePluginError)
     expect(post).toHaveBeenCalledTimes(1)
-  })
-
-  it('clamps importing percent to 99 until completed', () => {
-    const almost: ArkmeDingTalkArchiveSummary = {
-      state: 'importing',
-      hasArchive: true,
-      serverTime: 1000,
-      activeBatches: [],
-      completedBatches: 0,
-      deletingBatches: 0,
-      completedMessages: 0,
-      completedMessagesExact: true,
-      uploadingReceived: 1000,
-      uploadingTotal: 1000,
-      uploadingAdded: 1000,
-      canReadProgressive: true,
-    }
-    expect(dingTalkImportingPercent(almost)).toBe(99)
   })
 
   it('classifies safe image preview candidates and rejects SVG/HEIC/oversized/non-image payloads', () => {

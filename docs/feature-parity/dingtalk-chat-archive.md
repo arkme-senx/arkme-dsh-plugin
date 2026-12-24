@@ -1,8 +1,9 @@
-> 最新编辑时间：2026-12-23 03:06 (UTC-08:00)
+# 桌面端钉钉聊天私聊/说话人绑定通知、非试点对端只读查阅与小程序桥接 v5
 
-# 桌面端钉钉聊天私人归档、私聊/说话人绑定通知与小程序桥接 v4
+> 最新编辑时间：2026-12-25 01:28 (UTC+08:00)
 
 ## 1. DO NOTs 与隐私红线
+- **侧边栏原生「钉钉归档」入口与阅读器已下线（2026-12-25）**：严禁在桌面端或 iOS 对话列表/侧边栏恢复原生「钉钉归档」入口卡片、二级会话目录、独立只读 Surface、后台轮询或 `dingtalk.archive.*` host-api RPC；钉钉聊天记录导入与私有归档阅读统一收口至官方 `strict_isolated` 导入小程序（`docs/feature-parity/miniapp-chat-import-privacy.md`）。
 - 仅本人可见的私有归档绝不混入未确认的即时通讯会话列表、未读计数、通知中心、团队空间、联系人自动合并或 AI 记忆管道；只有导入方显式确认绑定后的「已确认批次交集」才允许向对应即我私聊的对端只读开放。
 - 私聊受控通知卡（`dingtalk_chat_bound` / `dingtalk_chat_bind_rejected`）与会话列表摘要（`message-preview.ts`）严格脱敏为 `[钉钉历史聊天记录]` / `[钉钉记录关联已取消]`，严禁透出原始 `text_content`、文件名或检索词。
 - 桌面端浏览器层继续遵守不透明引用边界：`dingtalk.bound.list-by-session` 仅收 `sourceRef`（由 `ArkmeService` 解封 `chat_session_uid`），`dingtalk.bound.list-by-speaker` 仅收 `speakerRef`（由 `RecordingService.resolveSpeakerIdForViewer` 解封 `speaker_id`）。
@@ -16,7 +17,6 @@
 ## 2. 交互与原生对话体验（v4 新增私聊/说话人绑定闭环）
 - **私聊受控通知卡与顶栏常驻入口**：`ArkmeRichContent` 渲染 `ArkmeDingTalkBindNoticeCard`（自动回拉 `dingtalk.bound.status` 刷新实时态，对端提供隐藏/恢复显示/不是我立即撤销），1v1 私聊顶栏（`ArkmeSidebar`）挂载 `ArkmeChatDingTalkHeaderEntry` 紧凑「钉钉历史」入口，点击打开独立 `ArkmeDingTalkBoundReaderModal`（按服务端 `senderSide` 翻转气泡、支持搜索、分页与空页游标续查）。
 - **手动说话人详情页入口**：`ManualSpeakerDetail` 挂载 `ArkmeSpeakerDingTalkBoundSection`，仅展示当前账号已绑定的钉钉记录并支持 `upgradeReady` 二次确认升级同步到私聊。
-- **侧边栏私有归档（继承 v3）**：统一入口卡片、左侧二级会话目录、右栏原生气泡窗口与图片直接预览保持不变。
 
 ## 3. 核心源码锚点
 - 契约与服务：`src/types.ts`、`src/message-preview.ts`、`src/services/dingtalk-archive-service.ts`、`src/services/chat-service.ts`、`src/services/recording-service.ts`、`src/arkme-service.ts`、`src/host-api.ts`
