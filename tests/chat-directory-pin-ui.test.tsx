@@ -71,7 +71,6 @@ beforeEach(async () => {
     if (operation === 'sources.list') return { directory: 'root', items: [source], hasMore: false }
     if (operation === 'bots.private-chat.directory') return { items: [] }
     if (operation === 'private-interaction.directory') return { items: [], version: 'test', hasMore: false }
-    if (operation === 'dingtalk.archive.summary') return { state: 'empty' }
     if (operation === 'source.directory.policy.set') {
       return await new Promise((resolve, reject) => { resolvePin = resolve; rejectPin = reject })
     }

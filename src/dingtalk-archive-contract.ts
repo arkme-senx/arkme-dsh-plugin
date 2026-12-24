@@ -69,10 +69,6 @@ export interface ArkmeDingTalkArchiveAttachment {
   previewMediaRef?: string
 }
 
-export type ArkmeDingTalkArchiveTarget =
-  | { kind: 'chat'; chat: ArkmeDingTalkArchiveChat; contextAround?: string }
-  | { kind: 'global-search'; query: string }
-
 export const DINGTALK_IMAGE_PREVIEW_MAX_BYTES = 25 * 1024 * 1024
 export const DINGTALK_ARCHIVE_CHUNK_BYTES = 512 * 1024
 
