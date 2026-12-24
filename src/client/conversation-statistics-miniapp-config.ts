@@ -8,7 +8,7 @@
  */
 import { createConversationMiniAppPref } from './conversation-miniapp-pref.js'
 
-export const OFFICIAL_CONVERSATION_STATISTICS_PROD_ID = ''
+export const OFFICIAL_CONVERSATION_STATISTICS_PROD_ID = 'mp-004a442a66c741398f633de45a622e3a'
 export const OFFICIAL_CONVERSATION_STATISTICS_TEST_ID = 'mp-789e3f45f7a147d2bde12386dafde325'
 
 export const arkmeConversationStatisticsMiniAppPref = createConversationMiniAppPref({
