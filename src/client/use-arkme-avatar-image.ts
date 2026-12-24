@@ -1,24 +1,27 @@
 // PARITY_SPEC: docs/feature-parity/team-channel-avatar-cache.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
-import type { ArkmeAvatarImagePort } from './avatar-image-store.js'
+import { ARKME_AVATAR_LOAD_BACKOFF_CODE, type ArkmeAvatarImagePort } from './avatar-image-store.js'
 import { useCallback, useEffect, useState, useSyncExternalStore, type RefObject } from 'react'
 import { arkmeAvatarImages } from './avatar-image-runtime.js'
 
 const TRANSIENT_RETRY_DELAYS_MS = [2_000, 6_000] as const
-const PERMANENT_AVATAR_ERROR_CODES = new Set([
+const NO_IMMEDIATE_RETRY_AVATAR_ERROR_CODES = new Set([
   'team-reference-invalid',
   'team-not_accessible',
   'team-account-changed',
   'image-ref-unavailable',
   'image-ref-invalid',
   'image-account-changed',
+  'image-download-timeout',
+  'arkme-timeout',
+  ARKME_AVATAR_LOAD_BACKOFF_CODE,
 ])
 
-function isPermanentAvatarLoadError(error: unknown): boolean {
+function shouldSkipImmediateAvatarRetry(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false
   const body = (error as { body?: unknown }).body
   if (!body || typeof body !== 'object') return false
   const { code, retryable } = body as { code?: unknown; retryable?: unknown }
-  if (typeof code === 'string' && PERMANENT_AVATAR_ERROR_CODES.has(code)) return true
+  if (typeof code === 'string' && NO_IMMEDIATE_RETRY_AVATAR_ERROR_CODES.has(code)) return true
   if (retryable === false) return true
   return false
 }
@@ -60,8 +63,10 @@ export function useArkmeAvatarImage(imageRef: string | undefined, element?: RefO
     const attemptLoad = (attempt: number) => {
       if (!active) return
       void store.load(rawRef, cacheKey).catch(error => {
-        if (!active || isPermanentAvatarLoadError(error)) return
+        if (!active || shouldSkipImmediateAvatarRetry(error)) return
         if (store.current(cacheKey) !== undefined) return
+        // Respect store-owned failure backoff as the single retry/cooldown owner instead of layering 2s/6s retries.
+        if (store.failureBackoffUntil?.(cacheKey) !== undefined) return
         const delayMs = TRANSIENT_RETRY_DELAYS_MS[attempt]
         if (delayMs === undefined) return
         retryTimer = globalThis.setTimeout(() => {

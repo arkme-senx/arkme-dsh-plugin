@@ -142,6 +142,20 @@ export function isArkmePooledFetch(value: unknown): value is ArkmePooledFetch {
   return typeof value === 'function' && (value as { isArkmePooledFetch?: unknown }).isArkmePooledFetch === true
 }
 
+/** Route a fetch through the chosen HTTP pool when backed by ArkmePooledFetch, stripping pool-only flags for plain fetch mocks. */
+export async function fetchOnArkmePool(
+  fetchImpl: typeof fetch,
+  pool: ArkmeHttpPool,
+  input: RequestInfo | URL,
+  init: ArkmePooledRequestInit = {},
+): Promise<Response> {
+  if (isArkmePooledFetch(fetchImpl)) {
+    return await fetchImpl.fetchPool(pool, input, init)
+  }
+  const { retryOnStaleSocket: _retry, ...standardInit } = init
+  return await fetchImpl(input, standardInit)
+}
+
 function createAbortError(reason?: unknown): Error {
   if (reason instanceof Error) return reason
   const error = new Error(typeof reason === 'string' && reason.trim() !== '' ? reason : 'The operation was aborted')

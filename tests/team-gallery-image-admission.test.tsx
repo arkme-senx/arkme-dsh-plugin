@@ -6,6 +6,7 @@ import {TeamMessageContent} from '../src/client/TeamMessageContent.js'
 import {ArkmeMessageContent} from '../src/client/ArkmeRichContent.js'
 import {backgroundUiReads} from '../src/client/background-read.js'
 import {arkmeAuthStore} from '../src/client/auth-store.js'
+import {runArkmeBrowserRequest} from '../src/sdk/browser-request-admission.js'
 import type {TeamMessage} from '../src/team-app-contract.js'
 vi.mock('../src/client/api.js',()=>({callArkme:vi.fn()}))
 const message:TeamMessage={key:'message',ref:'message-ref',seq:1,revision:1,side:'team',sender:{nickname:'Synthetic'},own:false,state:'published',createdAt:1,canEdit:false,canDelete:false,version:3,contentStatus:'available',media:['a','b','c','d'].map(key=>({key,ref:key,url:`/authorized-${key}`,name:`${key}.png`,mimeType:'image/png',size:1,kind:1}))}
@@ -107,9 +108,50 @@ it('falls back to bounded eager reads when IntersectionObserver is unavailable',
  expect(admitted().every(image=>image.getAttribute('loading')==='eager')).toBe(true)
 })
 
-it('keeps ordinary conversation images on their existing direct lazy path',async()=>{
+it('admits ordinary conversation /arkme-self/api/media images through the shared 2-slot browser image lane and never starves sends or localFast',async()=>{
  await act(async()=>root.render(<ArkmeMessageContent item={{itemUid:'ordinary',status:1,isMe:false,senderName:'Synthetic',sendAtMillis:1,title:'',textContent:'',contentBlocks:message.media.map((media,sortOrder)=>({kind:'image',mediaRef:media.ref,fileName:media.name,mimeType:media.mimeType,size:1,sortOrder}))}}/>))
- expect(admitted()).toHaveLength(4);expect(admitted().every(image=>image.getAttribute('loading')==='lazy')).toBe(true)
+ expect(admitted()).toHaveLength(0)
+ await visible()
+ expect(admitted().map(image=>image.alt)).toEqual(['a.png','b.png'])
+ expect(admitted().every(image=>image.getAttribute('loading')==='eager')).toBe(true)
+
+ // Saturate the remaining 2 non-image oss slots, then verify send-text and directory.preferences.read still pass immediately.
+ const readReleases:Array<()=>void>=[]
+ const reads=[0,1].map(i=>runArkmeBrowserRequest('source.timeline',undefined,()=>new Promise<void>(resolve=>readReleases.push(resolve))))
+ try{
+  await vi.waitFor(()=>expect(readReleases).toHaveLength(2))
+  await expect(runArkmeBrowserRequest('source.send-text',undefined,async()=>'sent')).resolves.toBe('sent')
+  await expect(runArkmeBrowserRequest('directory.preferences.read',undefined,async()=>'prefs')).resolves.toBe('prefs')
+  // Complete one image and verify the next queued image is admitted.
+  await load(admitted()[0]!)
+  expect(admitted().map(image=>image.alt)).toEqual(['a.png','b.png','c.png'])
+  // Unmounting must release every remaining in-flight/queued slot so image.read runs immediately.
+  const inFlight=admitted().filter(image=>image.style.visibility==='hidden')
+  await act(async()=>root.render(null))
+  expect(inFlight.every(image=>!image.hasAttribute('src'))).toBe(true)
+  await expect(runArkmeBrowserRequest('image.read',undefined,async()=>'avatar-ok')).resolves.toBe('avatar-ok')
+ }finally{
+  readReleases.forEach(release=>release())
+  await Promise.all(reads)
+ }
+})
+
+it('shares the browser loopback 2-slot image budget across TeamGalleryImage, ordinary images, and image.read',async()=>{
+ const avatarReleases:Array<()=>void>=[]
+ const avatar=runArkmeBrowserRequest('image.read',undefined,()=>new Promise<void>(resolve=>avatarReleases.push(resolve)))
+ try{
+  await vi.waitFor(()=>expect(avatarReleases).toHaveLength(1))
+  await render()
+  await visible()
+  // One slot is occupied by image.read, so TeamGalleryImage can only admit 1 image (total 2 in image lane).
+  expect(admitted().map(image=>image.alt)).toEqual(['a.png'])
+  await expect(runArkmeBrowserRequest('source.send-text',undefined,async()=>'sent')).resolves.toBe('sent')
+  await act(async()=>{avatarReleases.shift()!();await avatar})
+  await vi.waitFor(()=>expect(admitted().map(image=>image.alt)).toEqual(['a.png','b.png']))
+ }finally{
+  avatarReleases.forEach(release=>release())
+  await avatar
+ }
 })
 
 it('keeps pending images visually hidden with an explicit loading state and unchanged tile geometry',async()=>{

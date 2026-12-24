@@ -2,6 +2,7 @@ import { directoryTraceSignals, groupInteractionTrace } from '../group-interacti
 import { bindConversationRead, conversationReadTracing, countConversationHttpAttempt, measureConversationReadPhase, noteConversationRead, recordConversationReadPhase } from '../conversation-read-diagnostics.js'
 import {
   extractTransportErrorCode,
+  fetchOnArkmePool,
   isArkmePooledFetch,
   type ArkmeHttpPool,
   type ArkmePooledRequestInit,
@@ -370,6 +371,18 @@ export function objectValue(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? value as Record<string, unknown>
     : {}
+}
+
+export async function fetchWithRuntimePool(
+  runtime: Pick<ServiceRuntime, 'fetchImpl'> & Partial<Pick<ServiceRuntime, 'fetchOnPool'>>,
+  pool: ArkmeHttpPool,
+  url: string | URL,
+  init: ArkmePooledRequestInit = {},
+): Promise<Response> {
+  if (typeof runtime.fetchOnPool === 'function') {
+    return await runtime.fetchOnPool(pool, url, init)
+  }
+  return await fetchOnArkmePool(runtime.fetchImpl, pool, url, init)
 }
 
 export function joinUrl(baseUrl: string, path: string): string {
@@ -943,16 +956,20 @@ export class ServiceRuntime {
     })
   }
 
+  async fetchOnPool(
+    pool: ArkmeHttpPool,
+    url: string | URL,
+    init: ArkmePooledRequestInit = {},
+  ): Promise<Response> {
+    return await fetchOnArkmePool(this.fetchImpl, pool, url, init)
+  }
+
   private async dispatchFetch(
     pool: ArkmeHttpPool,
     url: string,
     init: ArkmePooledRequestInit,
   ): Promise<Response> {
-    if (isArkmePooledFetch(this.fetchImpl)) {
-      return await this.fetchImpl.fetchPool(pool, url, init)
-    }
-    const { retryOnStaleSocket: _retry, ...standardInit } = init
-    return await this.fetchImpl(url, standardInit)
+    return await this.fetchOnPool(pool, url, init)
   }
 
   async postDirect<T>(
@@ -1762,7 +1779,7 @@ export class ServiceRuntime {
 
     let session = await this.requireSession()
     const issueRequest = async (accessToken: string): Promise<Response> => {
-      return await this.fetchImpl(targetUrl.toString(), {
+      return await this.fetchOnPool('background', targetUrl.toString(), {
         method: 'POST',
         redirect: 'error',
         headers: {
@@ -1982,11 +1999,13 @@ export class ServiceRuntime {
     }
     const send = async (): Promise<Response> => {
       await assertAccount()
-      return await this.fetchImpl(url, {
-        method: options.body === undefined ? options.method ?? 'GET' : 'POST',
-        headers: { Authorization: `Bearer ${session.accessToken}`, ...(options.validator ? { 'If-None-Match': options.validator } : {}), ...(options.range === undefined ? {} : { Range: options.range }), ...(options.body === undefined ? {} : { 'content-type': 'application/json' }) },
-        ...(options.body === undefined ? {} : { body: options.sourceAttachment ? stringifyOwnerJson(options.body) : JSON.stringify(options.body) }),
+      const isReadOnlyMethod = options.body === undefined
+      return await this.fetchOnPool('background', url, {
+        method: isReadOnlyMethod ? options.method ?? 'GET' : 'POST',
+        headers: { Authorization: `Bearer ${session.accessToken}`, ...(options.validator ? { 'If-None-Match': options.validator } : {}), ...(options.range === undefined ? {} : { Range: options.range }), ...(isReadOnlyMethod ? {} : { 'content-type': 'application/json' }) },
+        ...(isReadOnlyMethod ? {} : { body: options.sourceAttachment ? stringifyOwnerJson(options.body) : JSON.stringify(options.body) }),
         redirect: 'error', signal,
+        ...(isReadOnlyMethod ? { retryOnStaleSocket: true } : {}),
       })
     }
     let response: Response | undefined
@@ -2275,7 +2294,7 @@ export class ServiceRuntime {
           let response: Response | undefined
           for (let attempt = 0; attempt < 2; attempt++) {
             resetIdle()
-            response = await this.fetchImpl(joinUrl(this.config.intelligentBaseUrl, '/api/v1/arko/messages/export'), {
+            response = await this.fetchOnPool('background', joinUrl(this.config.intelligentBaseUrl, '/api/v1/arko/messages/export'), {
               method: 'POST', headers: { 'Content-Type': 'application/json', 'Accept-Language': 'zh-CN', Usersource: '3', Authorization: `Bearer ${session.accessToken}` },
               body: '{}', signal: controller.signal,
             })

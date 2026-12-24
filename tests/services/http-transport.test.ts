@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   createArkmePooledFetch,
   extractTransportErrorCode,
+  fetchOnArkmePool,
   isArkmePooledFetch,
   isTransientSocketResetError,
 } from '../../src/services/http-transport.js'
@@ -539,5 +540,30 @@ describe('ArkmePooledFetch (Node native dual-pool HTTP transport)', () => {
     await new Promise(resolve => setTimeout(resolve, 50))
     const okRes = await transport(`${baseUrl}/ok`, { signal: AbortSignal.timeout(1_000) })
     expect(await okRes.text()).toBe('ok')
+  })
+
+  it('routes fetchOnArkmePool to the chosen pool and strips pool-only flags for plain fetch mocks', async () => {
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain' })
+      res.end('pong')
+    })
+    servers.push(server)
+    const baseUrl = await listen(server)
+    const transport = createArkmePooledFetch()
+    transports.push(transport)
+
+    const bg = await fetchOnArkmePool(transport, 'background', `${baseUrl}/bg`, { method: 'GET', retryOnStaleSocket: true })
+    expect(await bg.text()).toBe('pong')
+    expect(transport.stats().background.requests).toBe(1)
+    expect(transport.stats().interactive.requests).toBe(0)
+
+    const plainMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response('mock'))
+    const plainRes = await fetchOnArkmePool(plainMock as unknown as typeof fetch, 'background', new URL('https://example.test/a'), {
+      method: 'GET',
+      redirect: 'error',
+      retryOnStaleSocket: true,
+    })
+    expect(await plainRes.text()).toBe('mock')
+    expect(plainMock).toHaveBeenCalledExactlyOnceWith(new URL('https://example.test/a'), { method: 'GET', redirect: 'error' })
   })
 })

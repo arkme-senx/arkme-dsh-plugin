@@ -12,9 +12,13 @@ export interface ArkmeAvatarImageSnapshot {
 
 export type ArkmeAvatarImageListener = (imageDataUrl: string | undefined) => void
 
+export const ARKME_AVATAR_LOAD_BACKOFF_CODE = 'image-load-backoff'
+
 export interface ArkmeAvatarImagePort {
   activateScope(scopeKey: string | undefined): void
   current(imageRef: string): string | undefined
+  /** Return the active failure cooldown deadline when this store owns backoff for imageRef. */
+  failureBackoffUntil?(imageRef: string): number | undefined
   /** The grant may rotate while the account-scoped display identity stays stable. */
   load(imageRef: string, cacheKey?: string): Promise<string>
   subscribe(imageRef: string, listener: ArkmeAvatarImageListener): () => void
@@ -48,9 +52,36 @@ interface AvatarImageEntry {
   value?: string
 }
 
+interface AvatarFailureBackoff {
+  consecutiveFailures: number
+  retryAfterMillis: number
+  lastError: unknown
+}
+
+function createAvatarBackoffError(cause: unknown, retryAfterMillis: number): Error {
+  const error = new Error('Avatar image load is in failure backoff', { cause })
+  return Object.assign(error, {
+    body: {
+      code: ARKME_AVATAR_LOAD_BACKOFF_CODE,
+      message: '头像加载冷却中，稍后重试',
+      retryable: false,
+    },
+    retryAfterMillis,
+  })
+}
+
+export function isArkmeAvatarBackoffError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const body = (error as { body?: unknown }).body
+  return Boolean(body && typeof body === 'object' && (body as { code?: unknown }).code === ARKME_AVATAR_LOAD_BACKOFF_CODE)
+}
+
 interface InMemoryArkmeAvatarImageStoreOptions {
   reader: (imageRef: string, refresh?: true) => Promise<ArkmeAvatarImagePayload>
   invalidateOnError?: (error: unknown) => boolean
+  /** Bounded exponential failure backoff steps (ms). Empty by default for isolated unit tests. */
+  failureBackoffMs?: readonly number[]
+  shouldBackoffError?: (error: unknown) => boolean
   onLoadFailure?: (failure: {
     imageRef: string
     scopeKey: string | undefined
@@ -82,12 +113,14 @@ const AVATAR_IMAGE_SCOPE_CHANGED = 'Avatar image scope changed'
 
 export class InMemoryArkmeAvatarImageStore implements ArkmeAvatarImagePort {
   private readonly entries = new Map<string, AvatarImageEntry>()
+  private readonly failureBackoffs = new Map<string, AvatarFailureBackoff>()
   private readonly listeners = new Map<string, Set<ArkmeAvatarImageListener>>()
   private readonly queue: Array<{ lane: 'probe' | 'warm' | 'immutable' | 'remote'; start(): void }> = []
   private readonly now: () => number
   private readonly ttlMillis: number
   private readonly jitterMillis: () => number
   private readonly concurrency: number
+  private readonly failureBackoffMs: readonly number[]
   private activeDownloads = 0
   private activeImmutableReads = 0
   private activeCacheProbes = 0
@@ -98,6 +131,9 @@ export class InMemoryArkmeAvatarImageStore implements ArkmeAvatarImagePort {
     this.now = options.now ?? Date.now
     this.ttlMillis = options.ttlMillis ?? DEFAULT_TTL_MILLIS
     this.concurrency = Math.max(1, Math.trunc(options.concurrency ?? DEFAULT_CONCURRENCY))
+    this.failureBackoffMs = (options.failureBackoffMs ?? [])
+      .filter(step => Number.isFinite(step) && step > 0)
+      .map(step => Math.trunc(step))
     const jitterMillis = options.jitterMillis ?? DEFAULT_JITTER_MILLIS
     this.jitterMillis = typeof jitterMillis === 'function'
       ? jitterMillis
@@ -110,6 +146,7 @@ export class InMemoryArkmeAvatarImageStore implements ArkmeAvatarImagePort {
     this.scopeKey = normalizedScopeKey
     this.generation += 1
     this.entries.clear()
+    this.failureBackoffs.clear()
     for (const listeners of this.listeners.values()) {
       for (const listener of listeners) listener(undefined)
     }
@@ -118,6 +155,12 @@ export class InMemoryArkmeAvatarImageStore implements ArkmeAvatarImagePort {
 
   current(imageRef: string): string | undefined {
     return this.entries.get(imageRef)?.value
+  }
+
+  failureBackoffUntil(imageRef: string): number | undefined {
+    const backoff = this.failureBackoffs.get(imageRef)
+    if (backoff === undefined) return undefined
+    return backoff.retryAfterMillis > this.now() ? backoff.retryAfterMillis : undefined
   }
 
   /** Copy already-resolved bytes only. Never turn opening a window into an image download. */
@@ -155,6 +198,7 @@ export class InMemoryArkmeAvatarImageStore implements ArkmeAvatarImagePort {
       // Preserve freshness; a transferred stale image remains visible while being revalidated.
       entry.expiresAtMillis = Math.min(image.expiresAtMillis, this.now() + this.ttlMillis)
       this.entries.set(image.cacheKey, entry)
+      this.failureBackoffs.delete(image.cacheKey)
       this.notify(image.cacheKey, image.value)
     }
     this.pruneCache()
@@ -182,6 +226,7 @@ export class InMemoryArkmeAvatarImageStore implements ArkmeAvatarImagePort {
       entry.value = value
       entry.expiresAtMillis = this.now() + this.ttlMillis + Math.max(0, this.jitterMillis())
       this.entries.set(ref, entry)
+      this.failureBackoffs.delete(ref)
       this.notify(ref, value)
       hydrated += 1
     }
@@ -203,6 +248,7 @@ export class InMemoryArkmeAvatarImageStore implements ArkmeAvatarImagePort {
     if (!payload || generation !== this.generation || this.entries.has(cacheKey)) return
     const value = `data:${payload.mediaType};base64,${payload.dataBase64}`
     this.entries.set(cacheKey, { reference: imageRef, value, pending: undefined, expiresAtMillis: this.now() + this.ttlMillis })
+    this.failureBackoffs.delete(cacheKey)
     this.pruneCache()
     this.notify(cacheKey, value)
   }
@@ -243,6 +289,14 @@ export class InMemoryArkmeAvatarImageStore implements ArkmeAvatarImagePort {
     if (existing?.pending !== undefined) return existing.pending
     if (!force && existing?.value !== undefined && existing.expiresAtMillis > this.now()) {
       return Promise.resolve(existing.value)
+    }
+    if (refresh) {
+      this.failureBackoffs.delete(imageRef)
+    } else {
+      const backoff = this.failureBackoffs.get(imageRef)
+      if (backoff !== undefined && backoff.retryAfterMillis > this.now()) {
+        return Promise.reject(createAvatarBackoffError(backoff.lastError, backoff.retryAfterMillis))
+      }
     }
 
     const generation = this.generation
@@ -307,6 +361,7 @@ export class InMemoryArkmeAvatarImageStore implements ArkmeAvatarImagePort {
         entry.pending = undefined
         this.entries.delete(imageRef)
         this.entries.set(imageRef, entry)
+        this.failureBackoffs.delete(imageRef)
         this.pruneCache()
         if (previousValue !== value) this.notify(imageRef, value)
         return value
@@ -319,6 +374,7 @@ export class InMemoryArkmeAvatarImageStore implements ArkmeAvatarImagePort {
             this.notify(imageRef, undefined)
           }
           if (entry.value === undefined) this.entries.delete(imageRef)
+          this.recordFailureBackoff(imageRef, error)
           try {
             this.options.onLoadFailure?.({
               imageRef, scopeKey, error,
@@ -333,6 +389,26 @@ export class InMemoryArkmeAvatarImageStore implements ArkmeAvatarImagePort {
     entry.pending = pending
     this.entries.set(imageRef, entry)
     return pending
+  }
+
+  private recordFailureBackoff(imageRef: string, error: unknown): void {
+    if (this.failureBackoffMs.length === 0) return
+    if (error instanceof Error && error.message === AVATAR_IMAGE_SCOPE_CHANGED) return
+    if (this.options.shouldBackoffError && !this.options.shouldBackoffError(error)) return
+    const previous = this.failureBackoffs.get(imageRef)
+    const consecutiveFailures = (previous?.consecutiveFailures ?? 0) + 1
+    const delayMs = this.failureBackoffMs[Math.min(consecutiveFailures - 1, this.failureBackoffMs.length - 1)]!
+    this.failureBackoffs.delete(imageRef)
+    this.failureBackoffs.set(imageRef, {
+      consecutiveFailures,
+      retryAfterMillis: this.now() + delayMs,
+      lastError: error,
+    })
+    while (this.failureBackoffs.size > MAX_RETAINED_AVATARS) {
+      const oldest = this.failureBackoffs.keys().next().value
+      if (oldest === undefined) break
+      this.failureBackoffs.delete(oldest)
+    }
   }
 
   private pruneCache(): void {

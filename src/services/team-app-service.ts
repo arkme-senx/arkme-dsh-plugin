@@ -32,7 +32,7 @@ import type { TeamAvatarDescriptor, TeamChannel, TeamConversation, TeamConversat
 import { TEAM_AVATAR_CACHE_BATCH_SIZE, TEAM_AVATAR_MANIFEST_LIMIT, type TeamAvatarCacheHit } from '../team-app-contract.js'
 import { validTeamOutboundRecipient } from '../team-outbound-contract.js'
 import type { TeamGroupContext, TeamGroupPending, TeamGroupJoinContext, TeamGroupCommandResult, TeamPublicCard } from '../team-group-contract.js'
-import { ArkmePluginError, ArkmeUpstreamResponseError, objectValue, stringValue, type ServiceRuntime } from './service.js'
+import { ArkmePluginError, ArkmeUpstreamResponseError, fetchWithRuntimePool, objectValue, stringValue, type ServiceRuntime } from './service.js'
 import { invalidatesMemberSnapshot } from '../member-directory.js'
 import {
   ARKME_GROUP_MEMBER_PRESENCE_MAX_TARGETS,
@@ -2667,7 +2667,7 @@ export class TeamAppService {
       if (!asset || str(asset.file_asset_uid) !== str(ref.file_asset_uid) || str(asset.file_uid) !== str(ref.file_uid)) throw invalid()
       const url = str(asset?.download_url) || str(asset?.preview_url)
       if (!url) throw invalid()
-      const response = await this.runtime.fetchImpl(authorizedStorageURL(url), { signal, redirect: 'error', ...(range ? { headers: { Range: range } } : {}) })
+      const response = await fetchWithRuntimePool(this.runtime, 'background', authorizedStorageURL(url), { signal, redirect: 'error', retryOnStaleSocket: true, ...(range ? { headers: { Range: range } } : {}) })
       const current = await this.runtime.accountScopedSession()
       if (!response.ok || !current || current.userId !== initial.userId || current.refreshToken !== initial.refreshToken) { await response.body?.cancel(); throw invalid() }
       return { response, fileName: str(ref.file_name) || '附件', mimeType: str(ref.mime_type) || 'application/octet-stream', size: num(asset.size) }
@@ -2675,7 +2675,7 @@ export class TeamAppService {
     const body = { message_uid: ref.message_uid, side: ref.side, file_asset_uid: ref.file_asset_uid, record_version: ref.record_version, preview: false, ...(ref.private_snapshot === true ? {private_snapshot:true} : {}) }
     if (!this.runtime.config.teamBaseUrl) throw invalid()
     let session = initial
-    const fetchMedia = () => this.runtime.fetchImpl(`${this.runtime.config.teamBaseUrl}/api/v1/team/conversations/messages/media`, {
+    const fetchMedia = () => fetchWithRuntimePool(this.runtime, 'background', `${this.runtime.config.teamBaseUrl}/api/v1/team/conversations/messages/media`, {
       method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.accessToken}`, ...(range ? { Range: range } : {}) },
       body: stringifyOwnerJson(body), redirect: 'error', signal,
     })
@@ -2703,7 +2703,7 @@ export class TeamAppService {
       const cacheKey=`team_avatar_asset://${await this.key(`avatar:${str(ref.key)}`,session.userId)}`
       const cached=await this.runtime.stateStore.readAvatarCache?.(session.userId,cacheKey).catch(()=>undefined)
       if(cached)return {base64:Buffer.from(cached.data).toString('base64'),mimeType:cached.mediaType}
-      const response=await this.runtime.fetchImpl(authorizedStorageURL(str(avatar.url)),{redirect:'error',signal:AbortSignal.any([AbortSignal.timeout(15_000),...(signal?[signal]:[])])})
+      const response=await fetchWithRuntimePool(this.runtime,'background',authorizedStorageURL(str(avatar.url)),{redirect:'error',retryOnStaleSocket:true,signal:AbortSignal.any([AbortSignal.timeout(15_000),...(signal?[signal]:[])])})
       const mimeType=response.headers.get('content-type')?.split(';')[0]??''
       if(!response.ok||!['image/png','image/jpeg'].includes(mimeType)){await response.body?.cancel();throw invalid()}
       const bytes=await this.readBytes(response,2*1024*1024)
@@ -2762,7 +2762,7 @@ export class TeamAppService {
         ...(p.cacheOnly === true ? { imageKey: await this.key(`image:${identity}`, session.userId) } : {}) }
     }
     if (p.cacheOnly === true) throw new ArkmePluginError('image-cache-miss', '本地没有可用的团队头像', false, 404)
-    const response = await this.runtime.fetchImpl(url, { redirect: 'error', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000) })
+    const response = await fetchWithRuntimePool(this.runtime, 'background', url, { redirect: 'error', retryOnStaleSocket: true, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000) })
     const mimeType = response.headers.get('content-type')?.split(';')[0] ?? ''
     if (mimeType !== 'image/png' && mimeType !== 'image/jpeg' && mimeType !== 'image/webp' && mimeType !== 'image/gif') {
       await response.body?.cancel()
@@ -2850,9 +2850,10 @@ export class TeamAppService {
       const headers: Record<string, string> = {}
       if (validator?.etag) headers['If-None-Match'] = validator.etag
       if (validator?.lastModified) headers['If-Modified-Since'] = validator.lastModified
-      const response = await this.runtime.fetchImpl(url, {
+      const response = await fetchWithRuntimePool(this.runtime, 'background', url, {
         redirect: 'error',
         headers,
+        retryOnStaleSocket: true,
         signal: AbortSignal.timeout(15_000),
       })
       const current = await this.runtime.accountScopedSession()

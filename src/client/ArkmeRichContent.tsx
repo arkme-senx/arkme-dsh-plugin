@@ -10,6 +10,7 @@ import { SelectedTextSelfNoteContent } from './SelectedTextSelfNoteContent.js'
 import { selectedTextNotePresentation } from '../selected-text-note.js'
 import { arkmeMessageCopyText } from './message-copy-text.js'
 import { ArkmeMediaAccessContext, useArkmeMediaUrl, type ArkmeMediaAccess,type ArkmeMediaReadState } from './media-access.js'
+import { AdmittedMediaImage } from './admitted-media-image.js'
 import {TeamGalleryImage} from './team-gallery-image.js'
 import { openLongArticleWindow } from './long-article-window.js'
 import { AttachmentPreviewSurface, AttachmentPreviewImageContext, type AttachmentPreviewImages, attachmentPreviewBridge, showAttachmentPreview, closeAttachmentPreview, closeAttachmentPreviewSource } from './attachment-preview-window.js'
@@ -613,7 +614,7 @@ function MediaGallery({ blocks, failures, retryVersions, onOpen, onFailure, onRe
         {block.kind === 'image'
           ? photoPlaceholder ? null : mediaAccess?.prepareImageWhileChecking
             ? <TeamGalleryImage {...imageProps} readScopeKey={mediaAccess.readScopeKey??''} onUnavailable={imageProps.onError}/>
-            : <img {...imageProps}/>
+            : <AdmittedMediaImage {...imageProps}/>
           : <GalleryVideoPreview key={src} src={src} block={block} onFailure={onFailure} />}
         {block.kind === 'image' && block.dynamicPhoto !== undefined && <span style={{ position: 'absolute', display: 'flex', left: 6, bottom: 6, pointerEvents: 'none' }} aria-label={tr("实况照片")}>
           <ArkmeLivePhotoBadge variant="thumbnail" />
@@ -672,7 +673,7 @@ function GalleryVideoPreview({ src, block, onFailure }: {
   // The <video> player is mounted only on play/preview click.
   if (staticPosterSrc !== undefined) {
     return <>
-      <img
+      <AdmittedMediaImage
         src={staticPosterSrc}
         alt=""
         aria-hidden

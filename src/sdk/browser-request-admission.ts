@@ -32,6 +32,7 @@ const localFastOperations = new Set([
 ])
 const imageOperations = new Set([
   'image.read',
+  'media.asset.read',
   'team.app.image',
   'team.app.image-cache.batch',
   'world.image.read',
@@ -44,11 +45,23 @@ function pool() {
     maxConcurrent: 5,
     maxQueued: 256,
     // Keep 4 ordinary non-write slots under service 'oss' (reserving slot 5 for write and socket 6 for Harness SSE),
-    // while capping image/avatar reads at 2 so slow avatars in large groups cannot starve interactive RPCs (e.g. world.record.previews).
+    // while capping image/avatar/media reads at 2 so slow images in large chats cannot starve interactive RPCs or sends.
     laneLimits: { write: limit(2), 'interactive-read': limit(4), image: limit(2) },
     serviceLimits: { oss: limit(4) },
     defaultServiceLimit: limit(5),
   })
+}
+
+export function isArkmeBrowserHttpOrigin(): boolean {
+  return typeof window !== 'undefined' && ['http:', 'https:'].includes(window.location?.protocol ?? '')
+}
+
+/** Reserve one shared image/media slot in the browser loopback coordinator so <img> tags cannot bypass the 5-slot cap. */
+export async function runArkmeBrowserMediaSlot<T>(
+  signal: AbortSignal | undefined,
+  work: (signal?: AbortSignal) => Promise<T>,
+): Promise<T> {
+  return await runArkmeBrowserRequest('media.asset.read', signal, work)
 }
 
 /** Keep four ordinary slots, reserve one for delivery/local-fast ops, and leave one for Harness SSE. */
@@ -58,7 +71,7 @@ export async function runArkmeBrowserRequest<T>(
   work: (signal?: AbortSignal) => Promise<T>,
   options?: { readonly localFast?: boolean },
 ): Promise<T> {
-  if (typeof window === 'undefined' || !['http:', 'https:'].includes(window.location?.protocol ?? '')) return await work(signal)
+  if (!isArkmeBrowserHttpOrigin()) return await work(signal)
   let owner: Window = window
   try { while (owner.parent !== owner && owner.parent.location.origin === window.location.origin) owner = owner.parent }
   catch { /* Cross-origin embeds retain their own bounded budget. */ }

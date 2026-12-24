@@ -1,6 +1,6 @@
 import { readdirSync, readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
-import { InMemoryArkmeAvatarImageStore } from '../src/client/avatar-image-store.js'
+import { ARKME_AVATAR_LOAD_BACKOFF_CODE, InMemoryArkmeAvatarImageStore, isArkmeAvatarBackoffError } from '../src/client/avatar-image-store.js'
 
 function imagePayload(value: string) {
   return {
@@ -509,5 +509,78 @@ describe('cross-window avatar projections', () => {
     expect(store.current('invalid')).toBeUndefined()
     pending.resolve(imagePayload('x'.repeat(140_000))); await load
     expect(store.snapshot('prod:7',['pending'])).toEqual([])
+  })
+})
+
+describe('avatar failure exponential backoff', () => {
+  it('enforces exponential cooldown steps, suppresses duplicate reads during cooldown, and resets on success/scope/refresh', async () => {
+    let now = 1_000
+    const timeoutErr = Object.assign(new Error('timeout'), { body: { code: 'image-download-timeout', retryable: true } })
+    const onLoadFailure = vi.fn()
+    let shouldFail = true
+    const reader = vi.fn(async () => {
+      if (shouldFail) throw timeoutErr
+      return imagePayload('recovered')
+    })
+    const store = new InMemoryArkmeAvatarImageStore({
+      reader,
+      onLoadFailure,
+      now: () => now,
+      failureBackoffMs: [5_000, 15_000, 30_000, 60_000],
+    })
+    store.activateScope('prod:11')
+
+    // 1st failure -> 5_000ms backoff (until 6_000)
+    await expect(store.load('avatar-slow')).rejects.toBe(timeoutErr)
+    expect(reader).toHaveBeenCalledTimes(1)
+    expect(onLoadFailure).toHaveBeenCalledTimes(1)
+    expect(store.failureBackoffUntil('avatar-slow')).toBe(6_000)
+
+    // Repeated loads during cooldown reject immediately with backoff code without calling reader or onLoadFailure.
+    now = 5_999
+    const blockedErr = await store.load('avatar-slow').catch(err => err)
+    expect(isArkmeAvatarBackoffError(blockedErr)).toBe(true)
+    expect(blockedErr.body.code).toBe(ARKME_AVATAR_LOAD_BACKOFF_CODE)
+    expect(reader).toHaveBeenCalledTimes(1)
+    expect(onLoadFailure).toHaveBeenCalledTimes(1)
+
+    // After cooldown expires -> 2nd failure escalates to 15_000ms (until 21_000), not reset to 5_000ms.
+    now = 6_000
+    await expect(store.load('avatar-slow')).rejects.toBe(timeoutErr)
+    expect(reader).toHaveBeenCalledTimes(2)
+    expect(store.failureBackoffUntil('avatar-slow')).toBe(21_000)
+
+    // Explicit targeted revalidateActive([ref]) (refresh = true) bypasses cooldown and clears backoff on success.
+    const stop = store.subscribe('avatar-slow', () => undefined)
+    shouldFail = false
+    now = 7_000
+    await store.revalidateActive(['avatar-slow'])
+    expect(reader).toHaveBeenCalledTimes(3)
+    expect(store.current('avatar-slow')).toBe(imageDataUrl('recovered'))
+    expect(store.failureBackoffUntil('avatar-slow')).toBeUndefined()
+    stop()
+
+    // Account switch clears backoff immediately.
+    shouldFail = true
+    await expect(store.load('avatar-switch')).rejects.toBe(timeoutErr)
+    expect(store.failureBackoffUntil('avatar-switch')).toBe(12_000)
+    store.activateScope('prod:22')
+    expect(store.failureBackoffUntil('avatar-switch')).toBeUndefined()
+  })
+
+  it('bounds failure backoff entries via LRU eviction (<= 256)', async () => {
+    let now = 1_000
+    const reader = vi.fn(async () => { throw new Error('offline') })
+    const store = new InMemoryArkmeAvatarImageStore({
+      reader,
+      now: () => now,
+      failureBackoffMs: [5_000],
+    })
+    store.activateScope('prod:11')
+    for (let i = 0; i < 270; i += 1) {
+      await expect(store.load(`bad-${String(i)}`)).rejects.toThrow('offline')
+    }
+    expect(store.failureBackoffUntil('bad-0')).toBeUndefined()
+    expect(store.failureBackoffUntil('bad-269')).toBe(6_000)
   })
 })
