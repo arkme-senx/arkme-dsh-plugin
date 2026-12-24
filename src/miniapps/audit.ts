@@ -14,6 +14,7 @@ import {
   MINIAPP_AUDIT_LIGHT_THEME,
   sanitizeUntrustedAuditText,
   type LiveDomAuditSnapshot,
+  type LiveDomDuplicateBackBar,
 } from './audit-probe.js'
 import { launchHeadlessBrowser, type LaunchedHeadlessBrowser } from './cdp-browser.js'
 import { ARKME_UI_CSS, ARKME_UI_SCRIPT } from './native-ui.generated.js'
@@ -71,6 +72,8 @@ export interface AuditRuntimeTelemetry {
   notificationAutoPrompts: number
   pullRefreshDispatched: boolean
   pullRefreshStopped: boolean
+  backButtonVisible?: boolean
+  secondaryBackBar?: LiveDomDuplicateBackBar
   activityInvalidKinds: string[]
   activityForbiddenMetrics: string[]
   roomOversizedFrames: number
@@ -653,9 +656,12 @@ export function buildAuditMockBridgeScript(params: {
   const convCollections = Object.keys(manifest?.conversation?.collections ?? {})
   const defaultConvCol = convCollections[0] ?? 'items'
 
+  const domEvaluatorSource = buildLiveDomAuditEvaluatorSource()
+
   return `(function () {
   var DECLARED_SCOPES = ${JSON.stringify(declaredScopes)};
   var DECLARED_ACTIVITY_KINDS = ${JSON.stringify(declaredActivityKinds)};
+  var APP_NAME = ${JSON.stringify(manifest?.name ?? '')};
   var THEME = ${JSON.stringify(theme)};
   var HOST_KIND = ${JSON.stringify(hostKind)};
   var LAYOUT_MODE = ${JSON.stringify(layoutMode)};
@@ -722,6 +728,8 @@ export function buildAuditMockBridgeScript(params: {
     notificationAutoPrompts: 0,
     pullRefreshDispatched: false,
     pullRefreshStopped: false,
+    backButtonVisible: false,
+    secondaryBackBar: null,
     activityInvalidKinds: [],
     activityForbiddenMetrics: [],
     roomOversizedFrames: 0,
@@ -868,9 +876,42 @@ export function buildAuditMockBridgeScript(params: {
     syncAuditLayout(false);
   }
 
+  var EVAL_DOM_AUDIT = ${domEvaluatorSource};
+  var backBarProbeSeq = 0;
+  var backBarProbeTimer = null;
+  var backBarProbePending = false;
+  window.__ARKME_AUDIT_PROBE_BACKBAR__ = function () {
+    try {
+      var snap = EVAL_DOM_AUDIT({ appName: APP_NAME, themeMode: THEME.mode, backButtonVisible: true });
+      return snap && snap.duplicateBackBar ? snap.duplicateBackBar : null;
+    } catch (_) {
+      return null;
+    }
+  };
+  function runBackBarProbeIfActive(seq) {
+    if (seq !== backBarProbeSeq) return;
+    backBarProbeTimer = null;
+    backBarProbePending = false;
+    if (!telemetry.backButtonVisible) return;
+    var hit = window.__ARKME_AUDIT_PROBE_BACKBAR__();
+    if (hit && hit.detected && (!telemetry.secondaryBackBar || !telemetry.secondaryBackBar.detected)) {
+      telemetry.secondaryBackBar = hit;
+    }
+  }
+
   window.__ARKME_AUDIT_RUNTIME__ = {
     getTelemetry: function () { return telemetry; },
     getLayout: function () { return syncAuditLayout(false); },
+    hasPendingBackBarProbe: function () { return backBarProbePending; },
+    flushPendingBackBarProbe: function () {
+      if (backBarProbePending && telemetry.backButtonVisible) {
+        if (backBarProbeTimer !== null) {
+          clearTimeout(backBarProbeTimer);
+          backBarProbeTimer = null;
+        }
+        runBackBarProbeIfActive(backBarProbeSeq);
+      }
+    },
     dispatchPullRefresh: function () {
       telemetry.pullRefreshDispatched = true;
       emitEvent('ui.pullRefresh', {});
@@ -922,7 +963,25 @@ export function buildAuditMockBridgeScript(params: {
         }
         return okCall('mp.ui.openTaskForm', { opened: true, code: code, url: 'https://app.jotmo.cc/f/' + code });
       },
-      setBackButton: function (p) { return okCall('mp.ui.setBackButton', { visible: !!(p && p.visible) }); },
+      setBackButton: function (p) {
+        var visible = !!(p && p.visible);
+        telemetry.backButtonVisible = visible;
+        backBarProbeSeq += 1;
+        if (backBarProbeTimer !== null) {
+          clearTimeout(backBarProbeTimer);
+          backBarProbeTimer = null;
+        }
+        if (visible) {
+          var mySeq = backBarProbeSeq;
+          backBarProbePending = true;
+          backBarProbeTimer = setTimeout(function () {
+            runBackBarProbeIfActive(mySeq);
+          }, 60);
+        } else {
+          backBarProbePending = false;
+        }
+        return okCall('mp.ui.setBackButton', { visible: visible });
+      },
       stopPullRefresh: function () { telemetry.pullRefreshStopped = true; return okCall('mp.ui.stopPullRefresh', { stopped: true }); },
       confirm: function () { return okCall('mp.ui.confirm', { confirmed: false }); },
       actionSheet: function () { return okCall('mp.ui.actionSheet', { cancelled: true }); },
@@ -1812,14 +1871,25 @@ async function runHeadlessRuntimeAudit(params: {
         }
 
         const evalExpression = `(() => {
-            const snap = (${domEvaluatorSource})(${JSON.stringify({ appName: manifest?.name ?? '', themeMode: vp.theme })});
+            const evalFn = ${domEvaluatorSource};
+            const baseOpts = ${JSON.stringify({ appName: manifest?.name ?? '', themeMode: vp.theme })};
+            if (window.__ARKME_AUDIT_RUNTIME__ && typeof window.__ARKME_AUDIT_RUNTIME__.flushPendingBackBarProbe === 'function') {
+              window.__ARKME_AUDIT_RUNTIME__.flushPendingBackBarProbe();
+            }
             const telemetry = window.__ARKME_AUDIT_RUNTIME__ ? window.__ARKME_AUDIT_RUNTIME__.getTelemetry() : {
               bridgeCalls: [], localStorageWrites: [], notificationAutoPrompts: 0,
-              pullRefreshDispatched: false, pullRefreshStopped: false,
+              pullRefreshDispatched: false, pullRefreshStopped: false, backButtonVisible: false, secondaryBackBar: null,
               activityInvalidKinds: [], activityForbiddenMetrics: [],
               roomOversizedFrames: 0, roomRateExceeded: false, conversationForbiddenOps: [],
               cspViolations: [], pageErrors: [], unhandledRejections: []
             };
+            if (typeof window.__ARKME_AUDIT_PROBE_BACKBAR__ !== 'function') {
+              window.__ARKME_AUDIT_PROBE_BACKBAR__ = () => {
+                const s = evalFn(Object.assign({}, baseOpts, { backButtonVisible: true }));
+                return s && s.duplicateBackBar ? s.duplicateBackBar : null;
+              };
+            }
+            const snap = evalFn(Object.assign({}, baseOpts, { backButtonVisible: telemetry.backButtonVisible === true }));
             return { snapshot: snap, telemetry };
           })()`
 
@@ -2176,6 +2246,23 @@ async function runHeadlessRuntimeAudit(params: {
         theme: pass.theme,
         message: `检测到顶部疑似自绘了与宿主导航栏重复的标题栏（「${snapshot.duplicateNavbar.text ?? manifest?.name ?? ''}」），建议移除并由宿主导航栏展示标题`,
       }, 'runtime_duplicate_navbar')
+    }
+
+    const dupBackBar = snapshot.duplicateBackBar?.detected
+      ? snapshot.duplicateBackBar
+      : (telemetry.secondaryBackBar?.detected ? telemetry.secondaryBackBar : undefined)
+    if (dupBackBar?.detected && manifest?.display?.immersive !== true) {
+      pushUnique({
+        severity: 'warning',
+        domain: 'ux_baseline',
+        code: 'runtime_duplicate_backbar',
+        source: 'runtime',
+        viewport: pass.viewport,
+        theme: pass.theme,
+        ...(dupBackBar.selector ? { selector: dupBackBar.selector } : {}),
+        message: `检测到${dupBackBar.source === 'hidden_view' ? '二级视图' : '内容区顶部'}疑似自绘重复返回栏（「${dupBackBar.text ?? '返回'}」），与宿主左上角返回键重复并浪费首行高度`,
+        suggestion: '移除内容区顶部返回行，改由宿主 mp.ui.setBackButton({ visible: true }) + mp.ui.setTitle + nav.back 托管；若为用户明确要求，可加 data-arkme-allow-inline-back 豁免',
+      }, 'runtime_duplicate_backbar')
     }
 
     if (telemetry.localStorageWrites.length > 0) {

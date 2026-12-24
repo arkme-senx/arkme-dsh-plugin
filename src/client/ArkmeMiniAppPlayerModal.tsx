@@ -235,6 +235,17 @@ export function buildLivePlayerAuditSummary(params: {
         message: `检测到顶部疑似自绘重复标题栏「${snapshot.duplicateNavbar.text ?? session.name}」，建议交由宿主顶栏管理`,
       }, 'snap:dup_nav')
     }
+    if (snapshot.duplicateBackBar?.detected && session.display?.immersive !== true) {
+      push({
+        severity: 'warning',
+        domain: 'ux_baseline',
+        code: 'runtime_duplicate_backbar',
+        source: 'runtime',
+        ...(snapshot.duplicateBackBar.selector ? { selector: snapshot.duplicateBackBar.selector } : {}),
+        message: `检测到${snapshot.duplicateBackBar.source === 'hidden_view' ? '二级视图' : '内容区顶部'}疑似自绘重复返回栏「${snapshot.duplicateBackBar.text ?? '返回'}」，与宿主左上角返回键重复并浪费首行高度`,
+        suggestion: '移除页内返回行并改由宿主 mp.ui.setBackButton + mp.ui.setTitle + nav.back 托管（用户明确要求时可加 data-arkme-allow-inline-back 豁免）',
+      }, 'snap:dup_backbar')
+    }
   }
 
   for (const cap of session.platformCapabilities ?? []) {
@@ -915,6 +926,7 @@ export function ArkmeMiniAppPlayerModal({
   const [title, setTitle] = useState(session.name)
   const [companionStateSnapshot, setCompanionStateSnapshot] = useState<Record<string, string>>({})
   const [backVisible, setBackVisible] = useState(false)
+  const backVisibleRef = useRef(false)
   const [pullRefreshing, setPullRefreshing] = useState(false)
   const [nativeModalBusy, setNativeModalBusy] = useState(false)
   const nativeModalBusyRef = useRef(false)
@@ -923,6 +935,8 @@ export function ArkmeMiniAppPlayerModal({
   const [diagOpen, setDiagOpen] = useState(false)
   const [drawerTab, setDrawerTab] = useState<'audit' | 'diag'>('audit')
   const [devPreviewOpen, setDevPreviewOpen] = useState<boolean>(() => resolveInitialDevPreviewOpen(session.sourceKind))
+  const devPreviewOpenRef = useRef<boolean>(devPreviewOpen)
+  devPreviewOpenRef.current = devPreviewOpen
   const [sizeMode, setSizeMode] = useState<MiniAppPlayerSizeMode>(() =>
     readPersistedMiniAppSizeMode(session, resolvedAccountKey),
   )
@@ -966,7 +980,18 @@ export function ArkmeMiniAppPlayerModal({
   const [runtimeAuditEvents, setRuntimeAuditEvents] = useState<PlayerRuntimeAuditEvent[]>([])
   const auditReqSeqRef = useRef(0)
   const auditTimerRef = useRef<number | undefined>(undefined)
+  const whiteScreenTimerRef = useRef<number | undefined>(undefined)
   const whiteScreenPendingRef = useRef(false)
+  const whiteScreenDeadlineRef = useRef(0)
+  const resetWhiteScreenConfirmation = useCallback(() => {
+    whiteScreenPendingRef.current = false
+    whiteScreenDeadlineRef.current = 0
+    if (whiteScreenTimerRef.current !== undefined) {
+      window.clearTimeout(whiteScreenTimerRef.current)
+      whiteScreenTimerRef.current = undefined
+    }
+    setWhiteScreenConfirmed(false)
+  }, [])
   const auditEventSeqRef = useRef(0)
   const [diagEntries, setDiagEntries] = useState<MiniAppDiagEntry[]>([])
   const [copiedNotice, setCopiedNotice] = useState(false)
@@ -1067,13 +1092,13 @@ export function ArkmeMiniAppPlayerModal({
     activeSessionIdRef.current = session.sessionId
     setActiveSession(session)
     setTitle(session.name)
+    backVisibleRef.current = false
     setBackVisible(false)
     if (switchedSession) {
       setCompanionStateSnapshot({})
       setDiagEntries([])
       setLiveAuditSnapshot(undefined)
-      setWhiteScreenConfirmed(false)
-      whiteScreenPendingRef.current = false
+      resetWhiteScreenConfirmation()
       setRuntimeAuditEvents([])
       setHighlightOverflow(false)
       manualPreviewThemeRef.current = null
@@ -1181,7 +1206,7 @@ export function ArkmeMiniAppPlayerModal({
     }
   }, [activeSession.sessionId, reloadSeq])
 
-  useEffect(() => { setBackVisible(false); setPullRefreshing(false); setNativeModalBusy(false); nativeModalBusyRef.current = false }, [activeSession.sessionId, reloadSeq])
+  useEffect(() => { backVisibleRef.current = false; setBackVisible(false); setPullRefreshing(false); setNativeModalBusy(false); nativeModalBusyRef.current = false }, [activeSession.sessionId, reloadSeq])
   useEffect(() => {
     if (!pullRefreshing) return
     const timer = window.setTimeout(() => setPullRefreshing(false), 30_000)
@@ -1202,7 +1227,7 @@ export function ArkmeMiniAppPlayerModal({
     )
   }
 
-  const triggerLiveAudit = useCallback((opts?: { themeMode?: 'light' | 'dark'; highlight?: boolean }) => {
+  const triggerLiveAudit = useCallback((opts?: { themeMode?: 'light' | 'dark'; highlight?: boolean; backVisible?: boolean }) => {
     const win = iframeRef.current?.contentWindow
     if (!win) return
     auditReqSeqRef.current += 1
@@ -1214,12 +1239,13 @@ export function ArkmeMiniAppPlayerModal({
         appName: title,
         themeMode: opts?.themeMode ?? previewTheme,
         highlightOverflow: opts?.highlight ?? highlightOverflow,
+        backButtonVisible: opts?.backVisible ?? backVisibleRef.current,
       },
       '*',
     )
   }, [highlightOverflow, previewTheme, title])
 
-  const scheduleLiveAudit = useCallback((delayMs: number, opts?: { themeMode?: 'light' | 'dark'; highlight?: boolean }) => {
+  const scheduleLiveAudit = useCallback((delayMs: number, opts?: { themeMode?: 'light' | 'dark'; highlight?: boolean; backVisible?: boolean }) => {
     if (auditTimerRef.current !== undefined) {
       window.clearTimeout(auditTimerRef.current)
       auditTimerRef.current = undefined
@@ -1235,8 +1261,7 @@ export function ArkmeMiniAppPlayerModal({
     previewThemeRef.current = nextMode
     setPreviewTheme(nextMode)
     setLiveAuditSnapshot(undefined)
-    setWhiteScreenConfirmed(false)
-    whiteScreenPendingRef.current = false
+    resetWhiteScreenConfirmation()
     auditReqSeqRef.current += 1
     const win = iframeRef.current?.contentWindow
     if (win) {
@@ -1438,10 +1463,9 @@ export function ArkmeMiniAppPlayerModal({
     setMeasuredViewport(undefined)
     measuredViewportRef.current = undefined
     setLiveAuditSnapshot(undefined)
-    setWhiteScreenConfirmed(false)
-    whiteScreenPendingRef.current = false
+    resetWhiteScreenConfirmation()
     auditReqSeqRef.current += 1
-  }, [])
+  }, [resetWhiteScreenConfirmation])
 
   const applySizeMode = useCallback((nextMode: MiniAppPlayerSizeMode, persist = false) => {
     setSizeMode(nextMode)
@@ -1499,6 +1523,10 @@ export function ArkmeMiniAppPlayerModal({
       if (auditTimerRef.current !== undefined) {
         window.clearTimeout(auditTimerRef.current)
         auditTimerRef.current = undefined
+      }
+      if (whiteScreenTimerRef.current !== undefined) {
+        window.clearTimeout(whiteScreenTimerRef.current)
+        whiteScreenTimerRef.current = undefined
       }
     }
   }, [viewportPreset, sizeMode, devPreviewOpen, highlightOverflow, activeSession.sessionId, activeSession.grantsConfirmed, activeSession.permissions.length, reloadSeq, scheduleLiveAudit])
@@ -2324,7 +2352,17 @@ export function ArkmeMiniAppPlayerModal({
         if (method === 'mp.ui.modalState' && typeof params.active === 'boolean') {
           nativeModalBusyRef.current = params.active; setNativeModalBusy(params.active)
         } else if (method === 'mp.ui.setBackButton' && typeof params.visible === 'boolean') {
+          const prevVisible = backVisibleRef.current
+          backVisibleRef.current = params.visible
           setBackVisible(params.visible)
+          if (prevVisible !== params.visible && devPreviewOpenRef.current) {
+            if (auditTimerRef.current !== undefined) {
+              window.clearTimeout(auditTimerRef.current)
+              auditTimerRef.current = undefined
+            }
+            auditReqSeqRef.current += 1
+            scheduleLiveAudit(params.visible ? 220 : 120)
+          }
         } else if (method === 'mp.ui.stopPullRefresh') {
           setPullRefreshing(false)
         } else if (method === 'mp.ui.setTitle' && typeof params.title === 'string' && params.title.trim() !== '') {
@@ -2439,16 +2477,29 @@ export function ArkmeMiniAppPlayerModal({
         if (!sanitized) return
         setLiveAuditSnapshot(sanitized)
         if (sanitized.whiteScreen) {
+          const now = Date.now()
           if (!whiteScreenPendingRef.current) {
             whiteScreenPendingRef.current = true
+            whiteScreenDeadlineRef.current = now + 2_200
             setWhiteScreenConfirmed(false)
-            scheduleLiveAudit(2_200)
-          } else {
+            if (whiteScreenTimerRef.current !== undefined) {
+              window.clearTimeout(whiteScreenTimerRef.current)
+            }
+            whiteScreenTimerRef.current = window.setTimeout(() => {
+              whiteScreenTimerRef.current = undefined
+              triggerLiveAudit()
+            }, 2_200)
+          } else if (now >= whiteScreenDeadlineRef.current) {
             setWhiteScreenConfirmed(true)
+          } else if (whiteScreenTimerRef.current === undefined) {
+            const remainingMs = Math.max(50, whiteScreenDeadlineRef.current - now)
+            whiteScreenTimerRef.current = window.setTimeout(() => {
+              whiteScreenTimerRef.current = undefined
+              triggerLiveAudit()
+            }, remainingMs)
           }
         } else {
-          whiteScreenPendingRef.current = false
-          setWhiteScreenConfirmed(false)
+          resetWhiteScreenConfirmation()
         }
         return
       }
