@@ -1701,13 +1701,20 @@ describe('Phase 3 Upright Architecture — Standalone Core HTTP + Proxy', () => 
     const chosenDir = join(tmpDir, 'My Export Folder')
     mkdirSync(chosenDir, { recursive: true })
     const canonicalChosenDir = realpathSync(chosenDir)
-    const backupRoot = join(canonicalChosenDir, '即我备份-test-42')
+    const backupRoot = join(canonicalChosenDir, '即我数据备份-测试')
     mkdirSync(backupRoot, { recursive: true })
     writeFileSync(join(backupRoot, '.arkme-backup.json'), JSON.stringify({ schema: 1, scope: 'test:42' }), 'utf8')
 
+    const legacyChosenDir = join(tmpDir, 'Legacy Export Folder')
+    mkdirSync(legacyChosenDir, { recursive: true })
+    const canonicalLegacyChosenDir = realpathSync(legacyChosenDir)
+    const legacyBackupRoot = join(canonicalLegacyChosenDir, '即我备份-test-42')
+    mkdirSync(legacyBackupRoot, { recursive: true })
+    writeFileSync(join(legacyBackupRoot, '.arkme-backup.json'), JSON.stringify({ schema: 1, scope: 'test:42' }), 'utf8')
+
     const bridgeToken = 'p'.repeat(48)
     const bridgeRequests: Array<{ method?: string; url?: string; token?: string | string[]; body: string }> = []
-    let bridgeMode: 'pick' | 'cancel' | 'fail' = 'pick'
+    let bridgeMode: 'pick' | 'pick-legacy' | 'cancel' | 'fail' = 'pick'
     const pickerBridgeServer = createServer((req, res) => {
       const chunks: Buffer[] = []
       req.on('data', chunk => { chunks.push(Buffer.from(chunk)) })
@@ -1730,7 +1737,8 @@ describe('Phase 3 Upright Architecture — Standalone Core HTTP + Proxy', () => 
           res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ canceled: true }))
           return
         }
-        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ canceled: false, path: chosenDir }))
+        const selectedPath = bridgeMode === 'pick-legacy' ? legacyChosenDir : chosenDir
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ canceled: false, path: selectedPath }))
       })
     })
     await new Promise<void>(resolve => pickerBridgeServer.listen(0, '127.0.0.1', () => resolve()))
@@ -1806,6 +1814,30 @@ describe('Phase 3 Upright Architecture — Standalone Core HTTP + Proxy', () => 
       })
       expect(openDirRes.status).toBe(200)
       expect(openedPaths).toEqual([backupRoot])
+
+      // 2b. Opening an existing legacy 即我备份-<env>-<uid> backup folder resolves and opens that legacy folder.
+      bridgeMode = 'pick-legacy'
+      const legacyPickRes = await fetch(`${desktopBaseUrl}/arkme-self/api`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: desktopBaseUrl },
+        body: JSON.stringify({
+          operation: 'data.export.directory.pick',
+          params: { expectedAccountScope: 'test:42' },
+        }),
+      })
+      expect(legacyPickRes.status).toBe(200)
+      const legacyPickJson = await legacyPickRes.json() as { ok: boolean; value?: { destinationRef?: string } }
+      expect(legacyPickJson.ok).toBe(true)
+      const openLegacyDirRes = await fetch(`${desktopBaseUrl}/arkme-self/api`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: desktopBaseUrl },
+        body: JSON.stringify({
+          operation: 'data.export.directory.open',
+          params: { expectedAccountScope: 'test:42', destinationRef: legacyPickJson.value!.destinationRef },
+        }),
+      })
+      expect(openLegacyDirRes.status).toBe(200)
+      expect(openedPaths).toEqual([backupRoot, legacyBackupRoot])
 
       // 3. Cancellation from the bridge is preserved cleanly.
       bridgeMode = 'cancel'
