@@ -4,7 +4,7 @@ import type { ArkmeContentBlock } from '../types.js'
 import { prepareComposerAttachments } from './attachment-preparation.js'
 import { arkmeAttachmentsPending, arkmeAttachmentId, arkmeComposerDraftStore, type ArkmeComposerAttachment } from './composer-draft-store.js'
 import { ArkmeAttachmentStrip } from './ArkmeAttachmentStrip.js'
-import { AdmittedMediaImage } from './admitted-media-image.js'
+import { renderAdmittedMediaImage } from './admitted-media-image.js'
 import { ArkmeMediaPreview, arkmeContentMediaUrl } from './ArkmeRichContent.js'
 import { localFileBlock } from './file-send-tasks.js'
 import { arkmeTheme } from './arkme-theme.js'
@@ -50,8 +50,13 @@ function ArkoMessageImage({ block, single, onOpen }: { block: ArkmeContentBlock;
   }}>{block.fileName} · {tr('加载失败，点击重试')}</button>
   return <button type="button" aria-label={tr('预览图片：{v0}', { v0: block.fileName })}
     onClick={event => { event.stopPropagation(); onOpen() }} style={{ padding: 0, border: 0, background: 'transparent', cursor: 'pointer', maxWidth: '100%' }}>
-    <AdmittedMediaImage src={`${arkmeContentMediaUrl(block)}&retry=${attempt}`} alt={block.fileName} loading="lazy" onError={() => { setFailed(true) }}
-      style={{ display: 'block', borderRadius: 8, maxWidth: '100%', width: single ? 280 : 132, maxHeight: 260, objectFit: 'contain' }} />
+    {renderAdmittedMediaImage({
+      src: `${arkmeContentMediaUrl(block)}&retry=${attempt}`,
+      alt: block.fileName,
+      loading: 'lazy',
+      onError: () => { setFailed(true) },
+      style: { display: 'block', borderRadius: 8, maxWidth: '100%', width: single ? 280 : 132, maxHeight: 260, objectFit: 'contain' },
+    })}
   </button>
 }
 

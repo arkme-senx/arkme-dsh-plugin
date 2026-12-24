@@ -1,7 +1,7 @@
 import { arkmeDayKey, arkmeDayDelta, arkmeWallClockIso } from './display-time-zone.js'
 import { tr, useArkmeLocale } from './locale.js'
 import { useEffect, useState, type CSSProperties } from 'react'
-import { AdmittedMediaImage } from './admitted-media-image.js'
+import { renderAdmittedMediaImage } from './admitted-media-image.js'
 import copyIcon from '../../assets/search_file_icons/copy.png'
 import { arkmeTheme } from './arkme-theme.js'
 import { arkmeFileIconKind } from './ArkmeFileIcon.js'
@@ -58,11 +58,11 @@ export function SearchMediaTile({ url, posterUrl, video, durationSec, name, onOp
     style={{ ...plain, position: 'relative', padding: 0, borderRadius: 0, overflow: 'hidden', aspectRatio: '1', minWidth: 0, background: arkmeTheme.subtle }}>
     {!loading && (activePoster || url) && !failed ? video
       ? activePoster
-        ? <AdmittedMediaImage src={activePoster} alt={name} loading="lazy" onError={() => setPosterFailed(true)} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+        ? renderAdmittedMediaImage({ src: activePoster, alt: name, loading: 'lazy', onError: () => setPosterFailed(true), style: { width: '100%', height: '100%', objectFit: 'cover' } })
         : <span data-search-video-placeholder style={{ width: '100%', height: '100%', display: 'grid', placeItems: 'center', background: 'linear-gradient(135deg, #1e293b 0%, #0f172a 100%)' }}>
             <span aria-hidden style={{ width: 34, height: 34, borderRadius: '50%', background: 'rgba(15,23,42,.65)', border: '1px solid rgba(255,255,255,.28)', display: 'grid', placeItems: 'center', color: '#fff', fontSize: 13, paddingLeft: 2 }}>▶</span>
           </span>
-      : <AdmittedMediaImage src={url} alt={name} loading="lazy" onError={() => setFailed(true)} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+      : renderAdmittedMediaImage({ src: url, alt: name, loading: 'lazy', onError: () => setFailed(true), style: { width: '100%', height: '100%', objectFit: 'cover' } })
       : <span style={{ color: arkmeTheme.tertiary, fontSize: 11 }}>{!loading && (unavailable || failed) ? onRetry ? tr("媒体暂不可访问，点击重试") : '点击查看原媒体' : tr("加载中…")}</span>}
     {video && <span style={{ position: 'absolute', left: 6, bottom: 8, height: 20, display: 'flex', alignItems: 'center', gap: 2, padding: '0 5px', borderRadius: 4, background: 'rgba(0,0,0,.4)', color: '#fff', fontSize: 11, fontWeight: 600 }}>
       <img src={assetUrl(play)} alt="" aria-hidden width={6} height={8} />{duration > 0 ? searchDuration(duration) : tr("视频")}

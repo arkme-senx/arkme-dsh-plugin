@@ -10,7 +10,7 @@ import { SelectedTextSelfNoteContent } from './SelectedTextSelfNoteContent.js'
 import { selectedTextNotePresentation } from '../selected-text-note.js'
 import { arkmeMessageCopyText } from './message-copy-text.js'
 import { ArkmeMediaAccessContext, useArkmeMediaUrl, type ArkmeMediaAccess,type ArkmeMediaReadState } from './media-access.js'
-import { AdmittedMediaImage, isAdmittedBrowserMediaUrl, renderAdmittedMediaImage } from './admitted-media-image.js'
+import { isAdmittedBrowserMediaUrl, renderAdmittedMediaImage } from './admitted-media-image.js'
 import { runArkmeBrowserMediaSlot } from '../sdk/browser-request-admission.js'
 import {TeamGalleryImage} from './team-gallery-image.js'
 import { openLongArticleWindow } from './long-article-window.js'
@@ -615,7 +615,7 @@ function MediaGallery({ blocks, failures, retryVersions, onOpen, onFailure, onRe
         {block.kind === 'image'
           ? photoPlaceholder ? null : mediaAccess?.prepareImageWhileChecking
             ? <TeamGalleryImage {...imageProps} readScopeKey={mediaAccess.readScopeKey??''} onUnavailable={imageProps.onError}/>
-            : <AdmittedMediaImage {...imageProps}/>
+            : renderAdmittedMediaImage(imageProps)
           : <GalleryVideoPreview key={src} src={src} block={block} onFailure={onFailure} />}
         {block.kind === 'image' && block.dynamicPhoto !== undefined && <span style={{ position: 'absolute', display: 'flex', left: 6, bottom: 6, pointerEvents: 'none' }} aria-label={tr("实况照片")}>
           <ArkmeLivePhotoBadge variant="thumbnail" />
@@ -674,19 +674,19 @@ function GalleryVideoPreview({ src, block, onFailure }: {
   // The <video> player is mounted only on play/preview click.
   if (staticPosterSrc !== undefined) {
     return <>
-      <AdmittedMediaImage
-        src={staticPosterSrc}
-        alt=""
-        aria-hidden
-        loading="lazy"
-        style={{ ...styles.mediaImage, objectFit: 'contain', background: '#111', pointerEvents: 'none' }}
-        onError={() => {
+      {renderAdmittedMediaImage({
+        src: staticPosterSrc,
+        alt: '',
+        'aria-hidden': true,
+        loading: 'lazy',
+        style: { ...styles.mediaImage, objectFit: 'contain', background: '#111', pointerEvents: 'none' },
+        onError: () => {
           if (explicitPosterUrl === undefined && frame !== undefined) {
             forgetVideoPreviewFrame(frameScope, src)
           }
           setPosterFailed(true)
-        }}
-      />
+        },
+      })}
       <span style={styles.videoBadge} aria-hidden>▶ {videoBadgeLabel(effectiveDuration)}</span>
     </>
   }
@@ -758,7 +758,7 @@ function PreviewVideoPlayer({ originalUrl, block }: { originalUrl: string; block
   // HEVC-capable desktops never start fetching H.264 only to abort and double-fetch HEVC.
   if (needsHevcProbe && hevcSupported === undefined) {
     return block.videoVariants?.posterUrl
-      ? <AdmittedMediaImage eagerVisibility src={block.videoVariants.posterUrl} alt={block.fileName} style={styles.previewMedia} />
+      ? renderAdmittedMediaImage({ eagerVisibility: true, src: block.videoVariants.posterUrl, alt: block.fileName, style: styles.previewMedia })
       : <div style={{ ...styles.previewMedia, background: '#000' }} aria-label={block.fileName} />
   }
   if (terminalFailed) {
@@ -1304,18 +1304,18 @@ export function ArkmeMediaPreview({ blocks, selected, onSelect, onClose, preview
           >
             <div style={{ ...(imageMode === 'contained' ? styles.previewCanvasContained : { width: zoomSize?.width, height: zoomSize?.height, minWidth: '100%', minHeight: '100%', display: 'grid', placeItems: 'center' }), position: 'relative' }}>
               {imageReuse?<ReusablePreviewImage reuse={imageReuse} url={originalUrl} name={selected.fileName} imageRef={previewImageRef} onLoad={onImageLoad} onError={onImageError}
-                style={{ ...(imageMode === 'contained' ? styles.previewImageContained : { display:'block',width:zoomSize?.width,height:zoomSize?.height,maxWidth:'none',userSelect:'none' }),cursor:'inherit' }} />:<AdmittedMediaImage
-                eagerVisibility
-                admissionLane="preview"
-                ref={previewImageRef}
-                {...{fetchpriority:'high'}}
-                src={originalUrl}
-                alt={selected.fileName}
-                onError={onImageError}
-                onLoad={()=>onImageLoad?.(false)}
-                draggable={false}
-                style={{ ...(imageMode === 'contained' ? styles.previewImageContained : { display: 'block', width: zoomSize?.width, height: zoomSize?.height, maxWidth: 'none', userSelect: 'none' as const }), cursor: 'inherit' }}
-              />}
+                style={{ ...(imageMode === 'contained' ? styles.previewImageContained : { display:'block',width:zoomSize?.width,height:zoomSize?.height,maxWidth:'none',userSelect:'none' }),cursor:'inherit' }} />:renderAdmittedMediaImage({
+                eagerVisibility: true,
+                admissionLane: 'preview',
+                ref: previewImageRef,
+                ...({ fetchpriority: 'high' } as Record<string, unknown>),
+                src: originalUrl,
+                alt: selected.fileName,
+                onError: onImageError,
+                onLoad: () => onImageLoad?.(false),
+                draggable: false,
+                style: { ...(imageMode === 'contained' ? styles.previewImageContained : { display: 'block', width: zoomSize?.width, height: zoomSize?.height, maxWidth: 'none', userSelect: 'none' as const }), cursor: 'inherit' },
+              })}
               {hasLiveControl && <div ref={liveControlRef} data-arkme-live-photo-overlay style={{ position: 'absolute', display: 'flex', visibility: 'hidden', transform: 'translateY(-100%)', zIndex: 1 }} onPointerDown={event => event.stopPropagation()} onDoubleClick={event => event.stopPropagation()}>
                 {livePhoto.control}
               </div>}

@@ -12,7 +12,7 @@ import {
 } from '../dingtalk-archive-contract.js'
 import type { ArkmeContentBlock } from '../types.js'
 import { callArkme } from './api.js'
-import { AdmittedMediaImage } from './admitted-media-image.js'
+import { renderAdmittedMediaImage } from './admitted-media-image.js'
 import {
   ArkmeMediaPreview,
   arkmeContentMediaUrl,
@@ -438,16 +438,16 @@ function DingTalkInlineImage({
         }}
       >
         {inView ? (
-          <AdmittedMediaImage
-            eagerVisibility
-            ref={imageRef}
-            src={src}
-            alt={sanitizeFilename(item.name)}
-            loading="lazy"
-            decoding="async"
-            onLoad={() => setLoaded(true)}
-            onError={() => setFailed(true)}
-            style={{
+          renderAdmittedMediaImage({
+            eagerVisibility: true,
+            ref: imageRef,
+            src,
+            alt: sanitizeFilename(item.name),
+            loading: 'lazy',
+            decoding: 'async',
+            onLoad: () => setLoaded(true),
+            onError: () => setFailed(true),
+            style: {
               display: 'block',
               maxWidth: 260,
               maxHeight: 260,
@@ -456,8 +456,8 @@ function DingTalkInlineImage({
               objectFit: 'contain',
               opacity: loaded ? 1 : 0.01,
               transition: 'opacity 140ms ease',
-            }}
-          />
+            },
+          })
         ) : (
           <span
             style={{
