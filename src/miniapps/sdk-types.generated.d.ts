@@ -988,9 +988,25 @@ export interface ArkmeMiniAppSDK {
     }>
     getMountSettings(): Promise<Record<string, unknown>>
     openMountPicker(): Promise<Record<string, unknown>>
-    pickContext(params?: { kind?: 'direct' | 'group' | 'quick_note' | (string & {}) }): Promise<{ selected: boolean; cancelled?: boolean; conversation_kind?: string; space_id?: string; title_hint?: string }>
+    pickContext(params?: { kind?: 'direct' | 'group' | 'quick_note' | 'team_channel' | (string & {}) }): Promise<{ selected: boolean; cancelled?: boolean; conversation_kind?: string; space_id?: string; title_hint?: string }>
     listSpaces(params?: { kind?: string; limit?: number }): Promise<{ items: Array<Record<string, unknown>> }>
     listMembers(params?: { space_id?: string; cursor?: string; limit?: number }): Promise<{ items: Array<Record<string, unknown>>; next_cursor?: string; has_more?: boolean; total_count?: number }>
+    listCommonGroups(params?: { after?: string; known_group_tokens?: string[] }): Promise<{
+      conversation_kind: 'direct' | 'team_channel' | string
+      viewer_side?: 'team' | 'external' | string
+      items: Array<{
+        group_token: string
+        title: string
+        member_count: number
+        avatar_url?: string
+        access_mode: 'personal' | 'team_delegated' | string
+        has_personal_membership: boolean
+        via_team_name?: string
+      }>
+      removed: string[]
+      has_more: boolean
+      next_after?: string
+    }>
     collection: {
       query(params: {
         collection: string

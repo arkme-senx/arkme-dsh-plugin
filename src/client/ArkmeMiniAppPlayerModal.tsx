@@ -34,6 +34,7 @@ import {
   readLatestOfficialStatsLaunchParams,
   subscribeMiniAppHostEvents,
 } from './miniapp-window.js'
+import { handleMiniAppInstalledOrGranted } from './common-groups-miniapp-config.js'
 import { isOfficialStatisticsMiniAppId } from './statistics-miniapp-config.js'
 import type {
   ArkmeMiniAppNotificationRule,
@@ -300,11 +301,13 @@ export interface ArkmeMiniAppPlayerModalProps {
   teamScene?: string | undefined
   teamAccentColor?: string | undefined
   onClose: () => void
-  presentation?: 'modal' | 'window'
+  presentation?: 'modal' | 'window' | 'sidebar'
   windowChrome?: MiniAppWindowResolvedChrome | undefined
   windowFullScreen?: boolean | undefined
   windowCommand?: { seq: number; command: MiniAppWindowCommand } | undefined
   onTitleChange?: (title: string) => void
+  onPopOutToWindow?: () => void
+  onOpenConversationSource?: (source: import('../types.js').ArkmeSourceItem, dismiss: boolean) => void
   onSizeModeChange?: (
     geometry: Pick<MiniAppPlayerShellGeometry, 'resolvedMode' | 'fallbackViewportWidth' | 'fallbackViewportHeight'>,
     devPreviewOpen: boolean,
@@ -362,6 +365,12 @@ const SCOPE_LABELS: Record<string, { title: string; highRisk?: boolean; official
   'recording:read': { title: '读取录音与转写摘要' },
   'call:read': { title: '读取通话记录与纪要' },
   'chat:read': { title: '读取会话与聊天消息' },
+  'chat:common_groups.read': {
+    title: '读取当前对话双方的共同群聊列表（不读取聊天消息）',
+    disclosure: '仅允许读取当前私聊或双向团队通道与对方的共同群聊标题与人数，不可读取任何聊天消息或未在交集内的群聊。',
+  },
+  'conversation:mount': { title: '在私聊或双向团队通道挂载入口' },
+  'conversation:state': { title: '读写当前对话协同空间数据' },
   'day_review:read': { title: '读取全天日回顾与时间轴' },
   'day_review:write': { title: '生成或续跑全天日回顾' },
   'anniversary:read': { title: '读取纪念日与关联原文' },
@@ -872,11 +881,14 @@ export function ArkmeMiniAppPlayerModal({
   windowFullScreen,
   windowCommand,
   onTitleChange,
+  onPopOutToWindow,
+  onOpenConversationSource,
   onSizeModeChange,
   onVisitStarted,
   onPrefillArko,
 }: ArkmeMiniAppPlayerModalProps) {
   const isWindow = presentation === 'window'
+  const isSidebar = presentation === 'sidebar'
   const authSnapshot = useSyncExternalStore(
     arkmeAuthStore.subscribe,
     arkmeAuthStore.getSnapshot,
@@ -1663,6 +1675,28 @@ export function ArkmeMiniAppPlayerModal({
             ...(typeof res.openUrl === 'string' ? { fallbackUrl: res.openUrl } : {}),
           })
           return
+        } else if (ok && res.openConversationSource && typeof res.openConversationSource === 'object') {
+          if (!onOpenConversationSource) {
+            const msg = '当前容器未注册共同群聊导航处理器'
+            pushDiag({ method, ok: false, code: 'bridge_unsupported', message: msg, durationMs: Math.max(0, Date.now() - startedAt) })
+            postReplyToIframe({
+              v: 1,
+              type: 'response',
+              id: typeof envelope.id === 'string' ? envelope.id : '',
+              source: 'host',
+              target: 'web',
+              method,
+              result: { ok: false, data: null, error: { code: 'bridge_unsupported', message: msg }, meta: {} },
+            }, callSessionId)
+            return
+          }
+          pushDiag({ method, ok: true, durationMs: Math.max(0, Date.now() - startedAt) })
+          postReplyToIframe(res.reply, callSessionId)
+          onOpenConversationSource(
+            res.openConversationSource as import('../types.js').ArkmeSourceItem,
+            res.dismissAfterAction !== false,
+          )
+          return
         } else if (ok && typeof res.openEvidenceRecordUid === 'string' && res.openEvidenceRecordUid.trim() !== '') {
           openEvidenceRecordDetail(res.openEvidenceRecordUid.trim())
         } else if (ok && typeof res.openUrl === 'string') {
@@ -2268,6 +2302,42 @@ export function ArkmeMiniAppPlayerModal({
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        if (event.defaultPrevented) return
+        if (isSidebar) {
+          const sidebarEl = typeof document !== 'undefined'
+            ? document.querySelector('[data-arkme-miniapp-sidebar="true"]')
+            : null
+          const hasExternalOverlay = typeof document !== 'undefined' && Array.from(
+            document.querySelectorAll('[data-arkme-image-preview-viewport], [aria-modal="true"], [role="menu"]'),
+          ).some((overlay) => !overlay.contains(sidebarEl) && !sidebarEl?.contains(overlay))
+          if (hasExternalOverlay) return
+          if (evidenceDetail) {
+            event.preventDefault()
+            event.stopPropagation()
+            closeEvidenceDetail()
+            return
+          }
+          if (pendingConfirm && !confirmBusy) {
+            event.preventDefault()
+            event.stopPropagation()
+            handleRejectConfirmation()
+            return
+          }
+          if (settingsOpen) {
+            event.preventDefault()
+            event.stopPropagation()
+            setSettingsOpen(false)
+            return
+          }
+          if (diagOpen) {
+            event.preventDefault()
+            event.stopPropagation()
+            setDiagOpen(false)
+            return
+          }
+          // Sidebar Escape dismissal is owned exclusively by ArkmeMiniAppSidebarPanel.
+          return
+        }
         if (evidenceDetail) {
           event.preventDefault()
           closeEvidenceDetail()
@@ -3040,6 +3110,7 @@ export function ArkmeMiniAppPlayerModal({
       setActiveSession(updated)
       setSelectedGrants(buildInitialSelectedGrants(updated))
       setSettingsTeamDirty(false)
+      handleMiniAppInstalledOrGranted(updated.extensionId, resolvedAccountKey)
       if (settingsOpen) {
         void executeHostBridge({ v: 1, type: 'ready', source: 'web', target: 'host' }, '__bridge.capabilities.refresh', Date.now())
       }
@@ -3513,6 +3584,13 @@ export function ArkmeMiniAppPlayerModal({
           borderRadius: 0,
           border: 0,
           boxShadow: 'none',
+        } : isSidebar ? {
+          ...styles.shell,
+          width: '100%',
+          height: '100%',
+          borderRadius: 0,
+          border: 0,
+          boxShadow: 'none',
         } : {
           ...styles.shell,
           width: geometry.widthCss,
@@ -3520,11 +3598,12 @@ export function ArkmeMiniAppPlayerModal({
           borderRadius: geometry.borderRadiusPx,
           transition: 'width 160ms ease, height 160ms ease, border-radius 160ms ease',
         }}
-        role={isWindow ? 'application' : 'dialog'}
-        {...(isWindow ? {} : { 'aria-modal': 'true' as const })}
+        role={isWindow ? 'application' : isSidebar ? 'region' : 'dialog'}
+        {...(isWindow || isSidebar ? {} : { 'aria-modal': 'true' as const })}
         aria-label={tr('小程序桌面体验')}
         data-miniapp-player="desktop"
-        data-miniapp-presentation={isWindow ? 'window' : 'modal'}
+        data-miniapp-presentation={isWindow ? 'window' : isSidebar ? 'sidebar' : 'modal'}
+        data-arkme-miniapp-sublayer={(evidenceDetail || pendingConfirm || settingsOpen || diagOpen) ? 'true' : undefined}
         data-miniapp-viewport-preset={viewportPreset}
         data-miniapp-size-mode={geometry.resolvedMode}
         data-miniapp-layout-declared={geometry.isDeclaredResponsive ? 'responsive' : 'compact'}
@@ -3607,7 +3686,7 @@ export function ArkmeMiniAppPlayerModal({
               v{activeSession.version} · {activeSession.sourceKind === 'local' ? tr('本地开发预览') : tr('独立源云端体验')}
             </div>
           </div>
-          {!needsConsent && (
+          {!needsConsent && !isSidebar && (
             <div
               data-miniapp-size-controls="true"
               style={{
@@ -3679,7 +3758,7 @@ export function ArkmeMiniAppPlayerModal({
               )}
             </div>
           )}
-          {!needsConsent && (
+          {!needsConsent && !isSidebar && (
             <button
               type="button"
               data-miniapp-dev-preview-toggle="true"
@@ -3715,6 +3794,18 @@ export function ArkmeMiniAppPlayerModal({
             </button>
           )}
           {!needsConsent && pullToRefreshAvailable && <button type="button" style={styles.actionBtn} disabled={nativeModalBusy || pullRefreshing || !iframeReadyRef.current} onClick={handlePullRefreshAction}>{pullRefreshing ? tr('刷新中…') : tr('模拟下拉刷新')}</button>}
+          {!needsConsent && isSidebar && onPopOutToWindow && (
+            <button
+              type="button"
+              data-miniapp-sidebar-popout="true"
+              style={styles.actionBtn}
+              disabled={nativeModalBusy || Boolean(pendingConfirm)}
+              onClick={onPopOutToWindow}
+              title={tr('在独立窗口中打开此小程序')}
+            >
+              {tr('独立窗口')}
+            </button>
+          )}
           {!needsConsent && (
             <button
               type="button"
@@ -5187,7 +5278,7 @@ export function ArkmeMiniAppPlayerModal({
             </div>
           </div>
         )}
-        {shouldMountMiniAppFloatingArko(activeSession) && (
+        {!isSidebar && shouldMountMiniAppFloatingArko(activeSession) && (
         <ArkmeFloatingArkoCompanion
           surface="miniapp"
           suppressed={Boolean(pendingConfirm)}
@@ -5239,7 +5330,7 @@ export function ArkmeMiniAppPlayerModal({
       </section>
   )
 
-  if (isWindow) return shellSection
+  if (isWindow || isSidebar) return shellSection
 
   const modal = (
     <div

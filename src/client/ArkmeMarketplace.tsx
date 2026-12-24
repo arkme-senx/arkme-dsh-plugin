@@ -35,6 +35,7 @@ import { ArkmeExtensionPublishDialog, type ArkmeExtensionPublishFormValue } from
 import { ArkmeExtensionEditDialog, type ArkmeExtensionEditFormValue } from './ArkmeExtensionEditDialog.js'
 import { ArkmeMiniAppPlayerModal } from './ArkmeMiniAppPlayerModal.js'
 import { openMiniAppInWindowOrFallback, openPreloadedMiniAppSessionInWindowOrFallback } from './miniapp-window.js'
+import { handleMiniAppInstalledOrGranted, handleMiniAppUninstalled } from './common-groups-miniapp-config.js'
 import { ArkmeStickerMarketModal } from './ArkmeStickerMarketModal.js'
 import { arkmeStickerPackStore } from './sticker-pack-store.js'
 import type { DesktopMiniAppSessionSummary } from '../miniapps/desktop-runtime.js'
@@ -2730,6 +2731,9 @@ export function ArkmeMarketplace({
         extensionId,
         sessionId: ownerId,
       })
+      const auth = arkmeAuthStore.getSnapshot().auth
+      const acctKey = auth?.status === 'authenticated' && auth.userId !== undefined ? `${auth.environment}:${auth.userId}` : undefined
+      handleMiniAppUninstalled(extensionId, acctKey)
       setInstalled(current => current.filter(item => item.extensionId !== extensionId))
       setUninstallConfirmExtensionId(undefined)
       setUpdates(current => current.filter(item => item.extension_id !== extensionId))
@@ -2754,6 +2758,9 @@ export function ArkmeMarketplace({
     setActionBusyExtensionId(extensionId); setInstallError(''); setRestartNotice('')
     try {
       const result = await callArkme<ArkmeExtensionCompleteDeleteResult>('extensions.delete', { extensionId })
+      const auth = arkmeAuthStore.getSnapshot().auth
+      const acctKey = auth?.status === 'authenticated' && auth.userId !== undefined ? `${auth.environment}:${auth.userId}` : undefined
+      handleMiniAppUninstalled(extensionId, acctKey)
       setDiscoverItems(current => current.filter(item => item.extension_id !== extensionId))
       setPublishedItems(current => current.filter(item => item.extension_id !== extensionId))
       setMyExtensions(current => current.filter(item => item.published?.extensionId !== extensionId))
@@ -2843,6 +2850,9 @@ export function ArkmeMarketplace({
             setRestartPrompt({ extensionId: next.extensionId, kind: 'apply' })
           }
           if (next.phase !== 'failed' || next.result?.installed === true) {
+            const auth = arkmeAuthStore.getSnapshot().auth
+            const acctKey = auth?.status === 'authenticated' && auth.userId !== undefined ? `${auth.environment}:${auth.userId}` : undefined
+            handleMiniAppInstalledOrGranted(next.extensionId, acctKey)
             const local = await callArkme<ArkmeInstalledExtensionView[]>('extensions.installed-list', undefined, controller.signal)
             acceptInstalled(local)
             if (local.find(item => item.extensionId === next.extensionId)?.unavailable !== undefined) {
@@ -3058,6 +3068,9 @@ export function ArkmeMarketplace({
         extensionId,
         ...(shareUrl === undefined ? {} : { shareUrl }),
       })
+      const auth = arkmeAuthStore.getSnapshot().auth
+      const acctKey = auth?.status === 'authenticated' && auth.userId !== undefined ? `${auth.environment}:${auth.userId}` : undefined
+      handleMiniAppInstalledOrGranted(extensionId, acctKey)
       if (!result.reused) setLatestMiniAppSession(result.session)
       if (result.mode === 'modal') {
         setMiniAppPlayer({ session: result.session, ...(shareUrl === undefined ? {} : { shareUrl }) })

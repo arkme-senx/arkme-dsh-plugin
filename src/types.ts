@@ -5052,6 +5052,8 @@ export type ArkmeChatClientEvent = {
 })
 
 export type ArkmePluginOperation =
+  | 'miniapps.conversation.resolve'
+  | 'miniapps.conversation.hide'
   | 'game.request'
   | import('./local-recorder/contract.js').LocalRecorderOperation
   | 'source.record-edit-history'
