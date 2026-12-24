@@ -1,7 +1,7 @@
-# 跨端功能契约：外部高能力 Agent 制作即我小程序 CLI/SDK 与标准 Skill（`@senguoyun/jotmo-miniapp`） v5
+# 跨端功能契约：外部高能力 Agent 制作即我小程序 CLI/SDK 与标准 Skill（`@senguoyun/jotmo-miniapp`） v6
 
-> 最新编辑时间：2026-12-23 05:06 (UTC-08:00)
-> 状态：`v4 补齐对话底部挂载协同小程序（conversation:mount / conversation:state / mp.conversation.*）标准 Skill 指引` ｜ 基准分支：`dev` ｜ 配套仓：`jotmo-frontend-ios` · `jotmo-extension-publish` · `jotmo-camellia` · `jotmo-intelligent` · `jotmo-openapi`
+> 最新编辑时间：2026-12-23 15:42 (UTC-08:00)
+> 状态：`v6 补齐特定会话上下文深链（page_deeplink_template + launchParams 冷热双监听 + 保留键禁令 + bind_agent_conversation_deeplink）标准 Skill 指引` ｜ 基准分支：`dev` ｜ 配套仓：`jotmo-frontend-ios` · `jotmo-extension-publish` · `jotmo-camellia` · `jotmo-intelligent` · `jotmo-openapi`
 
 ---
 
@@ -27,9 +27,9 @@
 
 ## 3. 本仓核心源码锚点（首行均挂 `PARITY_SPEC:`）
 
-- `src/miniapps/cli.ts`（独立 CLI 入口、布尔参数解析、零构建模板、防覆盖 `init` 与 `skill install`）
+- `src/miniapps/cli.ts`（独立 CLI 入口、布尔参数解析、发布成功打印 `page_deeplink_template`、零构建模板、防覆盖 `init` 与 `skill install`）
 - `src/miniapps/openapi-client.ts`（OAuth 2.1 PKCE、并发刷新锁、Streamable HTTP `/mcp` 与预签名 PUT 隔离）
-- `src/miniapps/external-skill.ts`（标准外部 Agent `SKILL.md`，覆盖完整权限能力域含 `conversation:mount`/`conversation:state` 对话底部挂载范式、未挂载预览防白屏与 `mp.conversation.*` 协同接口）
+- `src/miniapps/external-skill.ts`（标准外部 Agent `SKILL.md`，覆盖完整权限能力域、对话底部挂载范式、以及 Section 3 特定页面/远程开工会话上下文深链直达范式：`extshare_*#miniapp` 公共链接 vs `/app/miniapp/<id>?page=...` 会话深链、`window.mp.launchParams` + `launch.params` 冷热双监听、禁用 `session_id`/`token`/`team_id` 保留键与 `bind_agent_conversation_deeplink` MCP 工具）
 - `src/miniapps/types.ts`、`src/miniapps/validator.ts`、`src/miniapps/publisher.ts`、`src/miniapps/self-heal.ts`、`src/miniapps/template.ts`（与服务端 Wave A / Stage 4 / Phase 1 Room 单一事实源对齐）
 - `.github/workflows/publish-miniapp-cli.yml`（`@senguoyun/jotmo-miniapp` 独立 GitHub Actions OIDC Trusted Publishing 发版工作流，仅 `master` 放行正式发布并复用 `.github/scripts/wait-for-npm-release.mjs` 回读 provenance）
 

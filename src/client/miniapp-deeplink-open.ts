@@ -38,7 +38,12 @@ export function miniAppDeepLinkDisplayLabel(intent: MiniAppLinkIntent): string {
 
   if (isTeamAi) {
     const page = intent.page ?? ''
-    if (page === 'task' || Boolean(intent.launchParams.ticket_uid) || Boolean(intent.launchParams.task_id)) {
+    if (
+      page === 'task'
+      || Boolean(intent.launchParams.ticket_uid)
+      || Boolean(intent.launchParams.task_id)
+      || Boolean(intent.launchParams.conversation_id)
+    ) {
       return '团队 AI 作战看板 · 任务实况'
     }
     if (page === 'alerts') return '团队 AI 作战看板 · 安全告警'

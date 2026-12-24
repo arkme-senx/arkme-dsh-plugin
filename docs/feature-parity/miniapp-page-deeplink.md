@@ -1,6 +1,6 @@
-# 通用小程序特定页面深链基建与桌面端对话直达契约 v2
+# 通用小程序特定页面深链基建、桌面端对话直达与本机 Antigravity 一键手机远程开工契约 v3
 
-> 最新编辑时间：2026-12-23 13:45 (UTC+08:00)
+> 最新编辑时间：2026-12-23 15:42 (UTC-08:00)
 
 本契约定义即我全平台（Web / 桌面插件 / iOS / Android / 鸿蒙）统一的「小程序特定页面深链」协议、不可信 URL 清洗与宿主核权边界、以及桌面端对话内点击直达小程序的实现规范。
 
@@ -38,9 +38,11 @@
 - `src/client/ArkmeLinkText.tsx`、`src/client/ArkmeMarkdownBody.tsx`、`src/client/DeepSeekHarnessSurface.tsx`、`src/client/ArkmeConversationWindow.tsx`：全对话面与独立会话窗链接接管入口（`ArkmeTextLink` / `ArkmeMarkdownBody` 订阅 `arkmeAuthStore` 防止冷启首帧未水合漏绑点击，且传 React 合成事件确保 `stopPropagation()` 生效）
 - `src/client/ui-controller.ts`、`src/client/ArkmeMiniAppPlayerHost.tsx`、`src/client/miniapp-window.ts`：`launchTeamHint` 透传与跨团队窗口键隔离
 - `src/services/team-app-service.ts`、`src/arkme-service.ts`、`src/host-api.ts`：Host 侧 `resolveMiniAppDeepLinkTeamHint` 实时成员核权与安全注入
+- `src/antigravity-remote-dispatch.ts`、`src/client/ArkmeExternalAi.tsx`、`src/index.ts`：「设置 → 连接外部 AI → Antigravity → 手机远程开工与对话实况」一键开启闭环（纯本机 loopback 限定，探测 `~/.gemini/antigravity/daemon/hub_*.json` 活跃 `ConversationService`、零团队自动调用 `/api/v1/team-agent/personal/provision` 初始化 `agyp_*` 私有空间与 `~/.arkme-agent-sync/config.json` 并保留既有团队采集配置、自动创建/复用专属 `openclaw` 私聊 Bot 连接 `/ws/v1/bot/gateway`、收到手机消息创建本地新对话并调 `/api/v1/team-agent/conversations/bind` 返回 `owner_only` 对话上下文深链回执）
 
 ## 4. 跨端实测与避坑清单（Gotchas）
 
 - **桌面窗口键隔离与新旧格式收敛坑**：`sanitizeMiniAppSessionForRenderer` 会从 Renderer 侧剥离 `team_id`，因此 `buildMiniAppWindowKey` 须优先采用已解析的 `launchParams.team_jotmo_id`（无则回退 `launchTeamHint.teamId` / `launchTeamRef`），使历史 `?team_id=2` 链接与新 `?team_jotmo_id=arkme_cn` 链接在 Host 解析后收敛至同一 `finalWindowKey`，既避免跨团队误复用、也避免同工单开双窗。
 - **单次解码防二次绕过**：不可直接盲信 `URL.searchParams`（其会吞掉重复键与非法编码）；必须直接拆分原始 `query` 字符串执行单次 `decodeURIComponent`，遇到重复键或大小写归一冲突立即拒收。
 - **团队 AI 看板旧参数兼容**：旧 `/team/ai-activity?tab=activity` 统一归一为 `tab=realtime`；`ticketUid`/`taskId`/`turnId`/`userId` 统一归一为 snake_case（冲突即拒收），并对 `user_id` 校验正整数；`list-mine` 未命中时仅重试 1 次并在两次均复核账号一致性（409）。
+- **Bot 欢迎语与试跑防回环双建会话坑**：向用户自己的专属 Bot 调用 `sendBotPrivateChatMessage` 会作为用户上行消息经 `jotmo-bot` 路由回 `bot.route.message`；首次欢迎必须等 `bot.connect.ok` 后发送 `"/help"` 由网关以 Bot 身份答复在线卡片，`testDispatch` 必须先注册带 TTL 的 `preboundTestReceipts` 再发试跑消息，防止同一试跑被网关重复创建第 2 个本地 Antigravity 会话。
