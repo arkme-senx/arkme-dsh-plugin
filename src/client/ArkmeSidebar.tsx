@@ -12590,7 +12590,10 @@ export function ArkmeSurface({
                 expanded={conversationMiniAppPanel === 'calendar'}
                 onClick={() => {
                   if (conversationMiniAppPanel === 'calendar') setConversationMiniAppPanel(undefined)
-                  else activateContextPanel('calendar-miniapp')
+                  else {
+                    setSidebarReadingDate(getCalendarReadingDate())
+                    activateContextPanel('calendar-miniapp')
+                  }
                 }}
               ><CalendarBlank size={16} aria-hidden /></ArkmeConversationHeaderIconButton>
             }

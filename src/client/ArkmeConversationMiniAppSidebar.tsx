@@ -180,7 +180,7 @@ export function ArkmeConversationMiniAppSidebar({
   }, [postToIframe])
 
   useEffect(() => {
-    if (!session) return
+    if (!session || typeof MutationObserver === 'undefined') return
     const observer = new MutationObserver(() => {
       if (sessionRef.current) syncThemeToIframe(sessionRef.current.sessionId)
     })
