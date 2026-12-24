@@ -2644,7 +2644,10 @@ export class TeamAppService {
   }
 
   private async readBytes(response: Response, maximum: number): Promise<Buffer> {
-    if (!response.ok || !response.body) throw new ArkmePluginError('team-media-unavailable', '附件暂不可用，请重新打开消息', true, 502)
+    if (!response.ok || !response.body) {
+      await response.body?.cancel().catch(() => undefined)
+      throw new ArkmePluginError('team-media-unavailable', '附件暂不可用，请重新打开消息', true, 502)
+    }
     const reader = response.body.getReader(), chunks: Uint8Array[] = []; let length = 0
     try { for (;;) { const part = await reader.read(); if (part.done) break; length += part.value.byteLength
       if (length > maximum) throw new ArkmePluginError('team-media-too-large', '附件超过浏览器预览大小限制', false, 413)

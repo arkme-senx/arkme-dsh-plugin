@@ -204,9 +204,17 @@ export class OriginalFileStore {
         if (existing)
             return existing;
         const remote = await fetchOriginal();
-        if (!remote.ok || !remote.body)
+        if (!remote.ok || !remote.body) {
+            await remote.body?.cancel().catch(() => undefined);
             throw new ArkmePluginError('original-download-failed', '原文件下载失败，请重试', true, 502);
-        const captured = await this.capture(user, key, remote, expected, signal);
+        }
+        let captured: Response;
+        try {
+            captured = await this.capture(user, key, remote, expected, signal);
+        } catch (error) {
+            await remote.body.cancel().catch(() => undefined);
+            throw error;
+        }
         if (captured === remote) {
             await remote.body.cancel();
             throw new ArkmePluginError('original-space-insufficient', '本地空间不足，无法完整保存原文件', false, 413);

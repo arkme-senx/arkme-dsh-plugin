@@ -22,7 +22,8 @@
    - 拆分 `interactive`（maxSockets=12, maxFreeSockets=8）与 `background`（maxSockets=4, maxFreeSockets=4）独立 `http.Agent`/`https.Agent` 连接池，避免后台头像/目录扫描挤占用户发送与已读提交；`background-read` 与 `image` 归入 `background` 池，其余归入 `interactive` 池。
    - 空闲连接保活上限 `75s`（在 `keepSocketAlive` 中对空闲 socket 定时淘汰并在 `reuseSocket` 取消，避免与 Node undici 默认 `4s` 过早断连或与服务端 keep-alive 冲突），TCP keepAlive 探测间隔 `30s`。
    - SSE（`Accept: text/event-stream`）、`FormData`/`ReadableStream` 及 `NODE_USE_ENV_PROXY=1` 透明回退默认 `fetch`。
-   - 统一注入 `Accept-Encoding: gzip, deflate, br` 并对压缩响应透明解压、剥离 `content-encoding`/`content-length`（配套 `jotmo-chat` 的 `gin-contrib/gzip` 中间件）。
+   - 统一注入 `Accept-Encoding: gzip, deflate, br` 并对压缩响应透明解压、剥离 `content-encoding`/`content-length`（配套 `jotmo-chat` 的 `gin-contrib/gzip` 中间件）；解压流提前关闭/出错联动拆毁未完成上游 `res`/`req`，避免损坏或取消的压缩响应长期占死槽位。
+   - 响应体采用 `highWaterMark: 0` 惰性消费包装 + `unconsumedBodyTimeoutMs`（默认 `30s`）+ `FinalizationRegistry` 回收未被调用方消费或丢弃的响应体，单次在途 `read()` 受 `bodyIdleTimeoutMs`（默认 `60s`，`text/event-stream` 豁免）约束且下游暂停/背压不消耗该预算，彻底防止单个异常响应永久耗尽 `maxSockets=12` 连接池。
 2. **SSE `Last-Event-ID` 无损续传（`src/chat-realtime.ts` + `src/services/chat-realtime-service.ts`）**：
    - 按 `userId` 维护最近已消费 SSE 游标（来源：`X-Jotmo-SSE-Cursor` 响应头，或 SSE 帧 `id:` 字段在空行事件边界提交，含 `event: rotate`）；登出、切换账号或 `stop()` 立即清空游标。
    - 重连时附带 `Last-Event-ID`；服务端返回 `X-Jotmo-SSE-Resumed: 1` 且当前账号与注意力基线已就绪时，跳过全量 `reconcileChatConnectionBaseline`（500 会话扫描）、`refreshAttentionSummary`、`invalidateRecordProjection` 与浏览器端全量失效广播，仅发 `{ type: 'reconcile', resumed: true, refresh: 'none' }`。
