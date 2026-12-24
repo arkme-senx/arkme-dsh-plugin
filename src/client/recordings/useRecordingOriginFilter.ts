@@ -15,6 +15,7 @@ import {
 } from './recording-origin-presentation.js'
 import { RecordingViewUpdating } from '../../recording-transcript-page.js'
 import { useRecordingTranscriptPages } from './useRecordingTranscriptPages.js'
+import { computeBoundedBackoffMs, isRecordingForeground, subscribeRecordingForeground } from './recording-foreground-lifecycle.js'
 
 export interface UseRecordingOriginFilterParams {
   active: boolean
@@ -344,11 +345,7 @@ export function useRecordingOriginFilter({
       && lastDisplayedLocalFilterRef.current.filterKey === originFilterKey
     )
     const hasExistingVisible = () => hasExistingCommitted() || hasSeededLocal()
-    const canRunNow = () => (
-      !controller.signal.aborted
-      && (typeof document === 'undefined' || document.visibilityState !== 'hidden')
-      && (typeof navigator === 'undefined' || navigator.onLine !== false)
-    )
+    const canRunNow = () => !controller.signal.aborted && isRecordingForeground()
     const needsRun = () => {
       const latest = latestRefreshInputRef.current
       const isExplicitRetry = latest.originFilterRetryToken !== lastOriginRetryTokenRef.current
@@ -365,7 +362,7 @@ export function useRecordingOriginFilter({
       // fails transiently, so newly completed recordings converge without losing filter/anchor/playback.
       if (!hasExistingVisible() || !canRunNow() || retryTimer !== undefined) return
       attempts += 1
-      const delayMs = attempts <= 4 ? Math.min(24_000, 3_000 * (2 ** (attempts - 1))) : 60_000
+      const delayMs = computeBoundedBackoffMs(attempts, { baseMs: 3_000, maxFastRetries: 4, fastCapMs: 24_000, recoveryMs: 60_000 })
       retryTimer = setTimeout(() => {
         retryTimer = undefined
         void run()
@@ -461,19 +458,18 @@ export function useRecordingOriginFilter({
       attempts = 0
       void run()
     }
-    const onResume = () => {
-      if (!inFlight && hasExistingVisible() && attempts > 0 && canRunNow() && needsRun()) {
+    const unsubscribeForeground = subscribeRecordingForeground({
+      onResume: () => {
+        if (!inFlight && hasExistingVisible() && attempts > 0 && canRunNow() && needsRun()) {
+          if (retryTimer !== undefined) { clearTimeout(retryTimer); retryTimer = undefined }
+          attempts = 0
+          void run()
+        }
+      },
+      onPause: () => {
         if (retryTimer !== undefined) { clearTimeout(retryTimer); retryTimer = undefined }
-        attempts = 0
-        void run()
-      }
-    }
-    const onVisibility = () => {
-      if (canRunNow()) onResume()
-      else if (retryTimer !== undefined) { clearTimeout(retryTimer); retryTimer = undefined }
-    }
-    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility)
-    if (typeof window !== 'undefined') window.addEventListener('online', onResume)
+      },
+    })
     if (needsRun()) {
       const initialExisting = hasExistingVisible()
       const initialRetry = latestRefreshInputRef.current.originFilterRetryToken !== lastOriginRetryTokenRef.current
@@ -487,8 +483,7 @@ export function useRecordingOriginFilter({
       triggerOriginRefreshRef.current = undefined
       if (debounceTimer !== undefined) clearTimeout(debounceTimer)
       if (retryTimer !== undefined) clearTimeout(retryTimer)
-      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
-      if (typeof window !== 'undefined') window.removeEventListener('online', onResume)
+      unsubscribeForeground()
       controller.abort()
     }
   }, [

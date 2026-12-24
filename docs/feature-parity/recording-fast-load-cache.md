@@ -1,6 +1,6 @@
 # 桌面端录音板块极速加载、横向时间轴直跳、持久化缓存与当天跨端实时发现契约 v11
 
-> 最新编辑时间：2026-12-23 17:35 (UTC+08:00)
+> 最新编辑时间：2026-12-24 09:30 (UTC+08:00)
 
 ## 1. 产品拍板与明确禁止项（DO NOTs）
 
@@ -24,7 +24,7 @@
 - **当天跨端实时自动发现与无感刷新（`recordings.watch` + SSE `t=25`）**：
   - 仅在查看当前时区“今天”（含匹配今天窗口的通知跳转，排除异时区冻结通知窗与历史保留版本）且页面可见在线时运行统一只读观测 owner `useRecordingWatch`；
   - `jotmo-audio` 在录音上传/源件回执/封口/子任务完成/失败/编辑时间/删除/改归属/说话人更新等变更**事务提交且释放会话与额度锁之后**，按用户 800ms 首尾合并限流向 IM 下发 SSE `t=25`（`projection.invalidated.v1`, `projection: "recording_day_changed"`，含 `urgent` 绕过），并在 `/api/v1/audio/recordings/query` 返回 `realtime_invalidation: true` 能力声明；
-  - SSE 在线时：空闲日仅 60s 低频安全兜底（30 条录音空闲 1 分钟请求数 1–2 次），收到 SSE 唤醒后 200ms 防抖单飞拉取变更；SSE 断连或旧服务端自动回退至空闲 10s / 处理中 3s 有界自适应轮询，切后台或离线零请求；
+  - SSE 在线时：空闲日仅 60s 低频安全兜底（30 条录音空闲 1 分钟请求数 1–2 次），收到 SSE 唤醒后 200ms 防抖单飞拉取变更；非音频文件页的跨零点兜底探针区分「已由当日 `recordings.watch` 解释的正常白天变更（仅 10s 合并尾检）」与「未解释的潜在跨零点唤醒（0ms 即刻探测）」，避免正常白日上传/转写期重复全量扫描 `delivery.page` / `import.history`；SSE 断连或旧服务端自动回退至空闲 10s / 处理中 3s 有界自适应轮询，切后台或离线零请求；
   - 状态与口径统一对齐 `#1756`（`business_status`/`progress_percent`、`provisional` 待识别说话人、`AC-RD-008` `duration_final` 仅完整物理时长展示，否则 `—`），空日自动退出并展示紧凑状态条（位于滚动容器外零跳动）、正文/直跳/搜索定位/多来源筛选/音频文件页全部原位无感刷新，保留播放、滚动锚点、选区与筛选；已确认删除或移日的录音无条件停止播放并释放媒体，未同步的筛选结果禁止导出不完整正文。
 
 ## 3. 接口契约与本仓源码锚点
@@ -40,7 +40,14 @@
   - `src/services/recording-service.ts`
   - `src/services/recording-transcript-versions.ts`
   - `src/client/recordings/recording-realtime-signal.ts`
+  - `src/client/recordings/recording-foreground-lifecycle.ts`
+  - `src/client/recordings/recording-cross-day-discovery.ts`
+  - `src/client/recordings/recording-watch-state.ts`
   - `src/client/recordings/useRecordingWatch.ts`
+  - `src/client/recordings/useRecordingDayWatchSync.ts`
+  - `src/client/recordings/useRecordingSeekReconcile.ts`
+  - `src/client/recordings/useRecordingLocatedReconcile.ts`
+  - `src/client/recordings/useRecordingFilesWatchReconcile.ts`
   - `src/client/recordings/recording-day-cache.ts`
   - `src/client/recordings/useRecordingTranscriptSeek.ts`
   - `src/client/recordings/useRecordingTranscriptLookup.ts`

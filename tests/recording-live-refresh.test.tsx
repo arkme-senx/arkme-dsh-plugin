@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act } from 'react'
+import { act, useRef } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ArkmeRecordingDay, ArkmeRecordingDayPartial, ArkmeRecordingWorkbenchItem } from '../src/types.js'
@@ -31,6 +31,7 @@ import { arkmeUi } from '../src/client/ui-controller.js'
 import { arkmeAuthStore } from '../src/client/auth-store.js'
 import { recordingRealtimeSignals } from '../src/client/recordings/recording-realtime-signal.js'
 import { recordingDayCache } from '../src/client/recordings/recording-day-cache.js'
+import { useRecordingDayWatchSync } from '../src/client/recordings/useRecordingDayWatchSync.js'
 
 const TODAY_DATE = new Date(2026, 11, 23, 14, 0, 0)
 const DAY_STAMP = new Date(2026, 11, 23, 0, 0, 0).getTime()
@@ -7800,5 +7801,455 @@ describe('ArkmeRecordingSurface live discovery, in-place refresh, Files tab & pe
     expect(day2WatchPendingRefs.flat()).not.toContain('sref-day1-only-active')
     expect(day2WatchPendingRefs.flat()).not.toContain('sref-day1-only-hist')
     expect(day2DayCalls).toBe(day2CallsBeforeResolve)
+  })
+
+  it('does not storm delivery.page or import.history during explained daytime recording SSE bursts on Transcript tab, while still catching simultaneous cross-midnight seals on coalesced trailing check', async () => {
+    const yesterdayStart = DAY_STAMP - 10 * 60_000
+    const todaySealEnd = DAY_STAMP + 15 * 60_000
+    let watchItems: RecordingWatchItem[] = []
+    let transcriptItems: ArkmeRecordingWorkbenchItem[] = []
+    let viewRef = 'v-burst-0'
+    let deliveryCalls = 0
+    let historyCalls = 0
+    let simultaneousCrossMidnight: PublicRecordingImportHistoryItem | undefined
+    recordingRealtimeSignals.setConnected(ACCOUNT, true)
+
+    mocks.call.mockImplementation(async (op: string, params: Record<string, unknown>) => {
+      if (op === 'recordings.calendar') return { days: [] }
+      if (op === 'recordings.cache.read' || op === 'recordings.cache.calendar' || op === 'recordings.cache.surface-state') return null
+      if (op === 'recordings.summary-model-config') return { options: [] }
+      if (op === 'recordings.delivery.page') {
+        deliveryCalls += 1
+        return { items: simultaneousCrossMidnight ? [simultaneousCrossMidnight] : [], hasMore: false, nextOffset: 0 }
+      }
+      if (op === 'recordings.import.history') {
+        historyCalls += 1
+        return { items: [], hasMore: false, nextOffset: 0 }
+      }
+      if (op === 'recordings.watch') {
+        const pendingRefs = (params.pendingSessionRefs as string[] | undefined) ?? []
+        const extra = pendingRefs.includes('sref-sim-cross') && simultaneousCrossMidnight
+          ? [makeWatchItem({
+              taskKey: 'sim-cross', sessionKey: 'sk-sim-cross', sessionRef: 'sref-sim-cross',
+              fileName: '并发跨午夜.m4a', startAtMillis: yesterdayStart, endAtMillis: todaySealEnd,
+              status: 'uploading', statusDetail: '同步中', pending: true, readable: false,
+            })]
+          : []
+        return { items: [...watchItems, ...extra], headCount: watchItems.length, nextCursor: '', realtimeInvalidation: true }
+      }
+      if (op === 'recordings.day') {
+        const day = makeDayResponse(transcriptItems, viewRef)
+        const part = params.part as keyof ArkmeRecordingDay | undefined
+        return part ? { dateStamp: day.dateStamp, totalDurationMillis: day.totalDurationMillis, [part]: day[part] } : day
+      }
+      if (op === 'recordings.day.overview') return { viewRef, items: [] }
+      if (op === 'recordings.transcript.versions') return { versions: [] }
+      if (op === 'recordings.entities') return { entities: [], pollable: false, version: 'v1' }
+      return {}
+    })
+
+    await act(async () => {
+      root.render(<ArkmeRecordingSurface onOpenRecordingImport={() => {}} recordingRefreshRevision={0} />)
+      await vi.advanceTimersByTimeAsync(150)
+    })
+    expect(deliveryCalls).toBe(0)
+    expect(historyCalls).toBe(0)
+
+    // Simulate a 4-stage daytime upload -> progress -> completion burst over 4 seconds, where EVERY
+    // SSE wake is already explained by today's recordings.watch head changing (and a simultaneous
+    // yesterday cross-midnight capture also seals during the burst).
+    const stages: Array<() => void> = [
+      () => {
+        watchItems = [makeWatchItem({ taskKey: 'day-1', sessionKey: 'sk-day-1', fileName: '白天短录.m4a', status: 'uploading', statusDetail: '同步中', progress: 0.1, pending: true, readable: false, ownerVersion: 1 })]
+      },
+      () => {
+        watchItems = [makeWatchItem({ taskKey: 'day-1', sessionKey: 'sk-day-1', fileName: '白天短录.m4a', status: 'processing', statusDetail: '处理中', progress: 0.5, pending: true, readable: false, ownerVersion: 2 })]
+        simultaneousCrossMidnight = {
+          taskKey: 'sim-cross', sessionRef: 'sref-sim-cross', ownership: 'self', fileName: '并发跨午夜.m4a',
+          fileSize: 1024, parsedSize: 1024, durationMillis: 0, startAtMillis: yesterdayStart, endAtMillis: yesterdayStart + 60_000,
+          progress: null, status: 'uploading', statusDetail: '同步中', createdAtMillis: yesterdayStart, updatedAtMillis: todaySealEnd,
+          delivery: { registeredSources: 1, receivedSources: 1, receivedBytes: 1024, expectedSources: 2, expectedBytes: null, endReceived: true, intakeClosed: false, coverage: 'receiving', captureStartAt: yesterdayStart, captureEndAt: todaySealEnd, displayEndAt: todaySealEnd, audioDurationMs: 60_000, durationFinal: false },
+        }
+      },
+      () => {
+        watchItems = [makeWatchItem({ taskKey: 'day-1', sessionKey: 'sk-day-1', fileName: '白天短录.m4a', status: 'processing', statusDetail: '处理中', progress: 0.9, pending: true, readable: false, ownerVersion: 3 })]
+      },
+      () => {
+        watchItems = [makeWatchItem({ taskKey: 'day-1', sessionKey: 'sk-day-1', fileName: '白天短录.m4a', status: 'completed', statusDetail: '已完成', progress: null, pending: false, readable: true, ownerVersion: 4 })]
+        transcriptItems = [makeTranscriptItem('utt-day-1', 'sk-day-1', '白天正常录音转写完成')]
+        viewRef = 'v-burst-4'
+      },
+    ]
+    for (const advance of stages) {
+      advance()
+      await act(async () => {
+        recordingRealtimeSignals.wake(ACCOUNT, 'recording_day_changed')
+        await vi.advanceTimersByTimeAsync(1_000)
+      })
+    }
+    expect(host.textContent).toContain('白天正常录音转写完成')
+    // Zero wasted delivery.page / import.history scans during the 4-wake explained daytime burst!
+    expect(deliveryCalls).toBe(0)
+    expect(historyCalls).toBe(0)
+
+    // Once 10s quiet trailing window elapses, ONE coalesced trailing check runs and discovers the simultaneous cross-midnight capture.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_500)
+    })
+    expect(deliveryCalls).toBe(1)
+    expect(historyCalls).toBe(1)
+    expect(host.textContent).toContain('并发跨午夜.m4a')
+  })
+
+  it('never starves the bounded 10s cross-midnight trailing check during continuous daytime SSE activity, and survives realtimeActive churn and pause/resume', async () => {
+    const yesterdayStart = DAY_STAMP - 10 * 60_000
+    const todaySealEnd = DAY_STAMP + 15 * 60_000
+    let version = 1
+    let watchItems: RecordingWatchItem[] = [
+      makeWatchItem({ taskKey: 'cont-day', sessionKey: 'sk-cont-day', fileName: '持续白天录.m4a', status: 'uploading', statusDetail: '同步中', progress: 0.1, pending: true, readable: false, ownerVersion: version }),
+    ]
+    let deliveryCalls = 0
+    let historyCalls = 0
+    let crossMidnightSealed = false
+    let secondCrossMidnightSealed = false
+    recordingRealtimeSignals.setConnected(ACCOUNT, true)
+
+    mocks.call.mockImplementation(async (op: string, params: Record<string, unknown>) => {
+      if (op === 'recordings.calendar') return { days: [] }
+      if (op === 'recordings.cache.read' || op === 'recordings.cache.calendar' || op === 'recordings.cache.surface-state') return null
+      if (op === 'recordings.summary-model-config') return { options: [] }
+      if (op === 'recordings.delivery.page') {
+        deliveryCalls += 1
+        const items: PublicRecordingImportHistoryItem[] = []
+        if (crossMidnightSealed) {
+          items.push({
+            taskKey: 'cont-cross-1', sessionRef: 'sref-cont-cross-1', ownership: 'self', fileName: '持续期跨午夜1.m4a',
+            fileSize: 1024, parsedSize: 1024, durationMillis: 0, startAtMillis: yesterdayStart, endAtMillis: yesterdayStart + 60_000,
+            progress: null, status: 'uploading', statusDetail: '同步中', createdAtMillis: yesterdayStart, updatedAtMillis: todaySealEnd,
+            delivery: { registeredSources: 1, receivedSources: 1, receivedBytes: 1024, expectedSources: 2, expectedBytes: null, endReceived: true, intakeClosed: false, coverage: 'receiving', captureStartAt: yesterdayStart, captureEndAt: todaySealEnd, displayEndAt: todaySealEnd, audioDurationMs: 60_000, durationFinal: false },
+          })
+        }
+        if (secondCrossMidnightSealed) {
+          items.push({
+            taskKey: 'cont-cross-2', sessionRef: 'sref-cont-cross-2', ownership: 'self', fileName: '恢复后跨午夜2.m4a',
+            fileSize: 1024, parsedSize: 1024, durationMillis: 0, startAtMillis: yesterdayStart + 60_000, endAtMillis: yesterdayStart + 120_000,
+            progress: null, status: 'uploading', statusDetail: '同步中', createdAtMillis: yesterdayStart + 60_000, updatedAtMillis: todaySealEnd + 60_000,
+            delivery: { registeredSources: 1, receivedSources: 1, receivedBytes: 1024, expectedSources: 2, expectedBytes: null, endReceived: true, intakeClosed: false, coverage: 'receiving', captureStartAt: yesterdayStart + 60_000, captureEndAt: todaySealEnd + 60_000, displayEndAt: todaySealEnd + 60_000, audioDurationMs: 60_000, durationFinal: false },
+          })
+        }
+        return { items, hasMore: false, nextOffset: 0 }
+      }
+      if (op === 'recordings.import.history') {
+        historyCalls += 1
+        return { items: [], hasMore: false, nextOffset: 0 }
+      }
+      if (op === 'recordings.watch') {
+        const pendingRefs = (params.pendingSessionRefs as string[] | undefined) ?? []
+        const extra: RecordingWatchItem[] = []
+        if (pendingRefs.includes('sref-cont-cross-1')) {
+          extra.push(makeWatchItem({ taskKey: 'cont-cross-1', sessionKey: 'sk-cont-cross-1', sessionRef: 'sref-cont-cross-1', fileName: '持续期跨午夜1.m4a', startAtMillis: yesterdayStart, endAtMillis: todaySealEnd, status: 'uploading', statusDetail: '同步中', pending: true, readable: false }))
+        }
+        if (pendingRefs.includes('sref-cont-cross-2')) {
+          extra.push(makeWatchItem({ taskKey: 'cont-cross-2', sessionKey: 'sk-cont-cross-2', sessionRef: 'sref-cont-cross-2', fileName: '恢复后跨午夜2.m4a', startAtMillis: yesterdayStart + 60_000, endAtMillis: todaySealEnd + 60_000, status: 'uploading', statusDetail: '同步中', pending: true, readable: false }))
+        }
+        return { items: [...watchItems, ...extra], headCount: watchItems.length, nextCursor: '', realtimeInvalidation: true }
+      }
+      if (op === 'recordings.day') {
+        const day = makeDayResponse([], 'v-cont-0')
+        const part = params.part as keyof ArkmeRecordingDay | undefined
+        return part ? { dateStamp: day.dateStamp, totalDurationMillis: day.totalDurationMillis, [part]: day[part] } : day
+      }
+      if (op === 'recordings.day.overview') return { viewRef: 'v-cont-0', items: [] }
+      if (op === 'recordings.transcript.versions') return { versions: [] }
+      if (op === 'recordings.entities') return { entities: [], pollable: false, version: 'v1' }
+      return {}
+    })
+
+    await act(async () => {
+      root.render(<ArkmeRecordingSurface onOpenRecordingImport={() => {}} recordingRefreshRevision={0} />)
+      await vi.advanceTimersByTimeAsync(150)
+    })
+    expect(deliveryCalls).toBe(0)
+
+    // 1) Continuous explained daytime wakes every 3s for 12s (never quiet for 10s!):
+    // leading-arm/trailing-fire MUST fire ONCE around t=10.45s instead of being starved indefinitely.
+    crossMidnightSealed = true
+    for (let step = 1; step <= 4; step += 1) {
+      version += 1
+      watchItems = [makeWatchItem({ taskKey: 'cont-day', sessionKey: 'sk-cont-day', fileName: '持续白天录.m4a', status: 'uploading', statusDetail: '同步中', progress: Math.min(0.95, step * 0.2), pending: true, readable: false, ownerVersion: version })]
+      await act(async () => {
+        recordingRealtimeSignals.wake(ACCOUNT, 'recording_day_changed')
+        await vi.advanceTimersByTimeAsync(300)
+      })
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_700)
+      })
+      if (step <= 3) {
+        expect(deliveryCalls).toBe(0)
+      }
+    }
+    expect(deliveryCalls).toBe(1)
+    expect(historyCalls).toBe(1)
+    expect(host.textContent).toContain('持续期跨午夜1.m4a')
+
+    // 2) Trigger another explained wake, then disrupt the 10s wait with realtimeActive churn AND hidden->visible pause/resume.
+    // Because appliedSseWake is NOT consumed until offset-0 succeeds, trailing check MUST still recover and discover item #2.
+    secondCrossMidnightSealed = true
+    version += 1
+    watchItems = [makeWatchItem({ taskKey: 'cont-day', sessionKey: 'sk-cont-day', fileName: '持续白天录.m4a', status: 'processing', statusDetail: '处理中', progress: 0.99, pending: true, readable: false, ownerVersion: version })]
+    await act(async () => {
+      recordingRealtimeSignals.wake(ACCOUNT, 'recording_day_changed')
+      await vi.advanceTimersByTimeAsync(2_000)
+    })
+    // Simulate SSE disconnect/reconnect churn + tab hidden/visible cycle mid-wait
+    await act(async () => {
+      recordingRealtimeSignals.setConnected(ACCOUNT, false)
+      await vi.advanceTimersByTimeAsync(500)
+      recordingRealtimeSignals.setConnected(ACCOUNT, true)
+      await vi.advanceTimersByTimeAsync(500)
+    })
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'))
+      await vi.advanceTimersByTimeAsync(2_000)
+    })
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'))
+      await vi.advanceTimersByTimeAsync(11_000)
+    })
+    expect(deliveryCalls).toBeGreaterThanOrEqual(2)
+    expect(host.textContent).toContain('恢复后跨午夜2.m4a')
+  })
+
+  it('does not drop a trailing safety-head probe when deep-step is in flight on Transcript tab', async () => {
+    const yesterdayStart = DAY_STAMP - 10 * 60_000
+    const todaySealEnd = DAY_STAMP + 15 * 60_000
+    let version = 1
+    let watchItems: RecordingWatchItem[] = []
+    let releaseDeepStep: (() => void) | undefined
+    let newlySealedAvailable = false
+    const deliveryOffsets: number[] = []
+    recordingRealtimeSignals.setConnected(ACCOUNT, true)
+
+    mocks.call.mockImplementation(async (op: string, params: Record<string, unknown>) => {
+      if (op === 'recordings.calendar') return { days: [] }
+      if (op === 'recordings.cache.read' || op === 'recordings.cache.calendar' || op === 'recordings.cache.surface-state') return null
+      if (op === 'recordings.summary-model-config') return { options: [] }
+      if (op === 'recordings.delivery.page') {
+        const offset = Number(params.offset ?? 0)
+        deliveryOffsets.push(offset)
+        if (offset === 0) {
+          const otherDayFiller: PublicRecordingImportHistoryItem = {
+            taskKey: 'other-day-filler', sessionRef: 'sref-other-day-filler', ownership: 'self', fileName: '前天录音.m4a',
+            fileSize: 512, parsedSize: 512, durationMillis: 60_000, startAtMillis: DAY_STAMP - 48 * 3_600_000, endAtMillis: DAY_STAMP - 48 * 3_600_000 + 60_000,
+            progress: null, status: 'uploading', statusDetail: '同步中', createdAtMillis: DAY_STAMP - 48 * 3_600_000, updatedAtMillis: DAY_STAMP - 48 * 3_600_000,
+          }
+          const items: PublicRecordingImportHistoryItem[] = newlySealedAvailable
+            ? [{
+                taskKey: 'deep-race-cross', sessionRef: 'sref-deep-race-cross', ownership: 'self', fileName: '深翻页并发跨午夜.m4a',
+                fileSize: 1024, parsedSize: 1024, durationMillis: 0, startAtMillis: yesterdayStart, endAtMillis: yesterdayStart + 60_000,
+                progress: null, status: 'uploading', statusDetail: '同步中', createdAtMillis: yesterdayStart, updatedAtMillis: todaySealEnd,
+                delivery: { registeredSources: 1, receivedSources: 1, receivedBytes: 1024, expectedSources: 2, expectedBytes: null, endReceived: true, intakeClosed: false, coverage: 'receiving', captureStartAt: yesterdayStart, captureEndAt: todaySealEnd, displayEndAt: todaySealEnd, audioDurationMs: 60_000, durationFinal: false },
+              }]
+            : [otherDayFiller]
+          return { items, hasMore: !newlySealedAvailable, nextOffset: newlySealedAvailable ? 0 : 50 }
+        }
+        // Hold deep-step (offset=50) in flight so the 10s trailing safety-head fires while deep-step is active.
+        return await new Promise(resolve => {
+          releaseDeepStep = () => resolve({ items: [], hasMore: false, nextOffset: 50 })
+        })
+      }
+      if (op === 'recordings.import.history') return { items: [], hasMore: false, nextOffset: 0 }
+      if (op === 'recordings.watch') {
+        const pendingRefs = (params.pendingSessionRefs as string[] | undefined) ?? []
+        const extra = pendingRefs.includes('sref-deep-race-cross')
+          ? [makeWatchItem({ taskKey: 'deep-race-cross', sessionKey: 'sk-deep-race-cross', sessionRef: 'sref-deep-race-cross', fileName: '深翻页并发跨午夜.m4a', startAtMillis: yesterdayStart, endAtMillis: todaySealEnd, status: 'uploading', statusDetail: '同步中', pending: true, readable: false })]
+          : []
+        return { items: [...watchItems, ...extra], headCount: watchItems.length, nextCursor: '', realtimeInvalidation: true }
+      }
+      if (op === 'recordings.day') {
+        const day = makeDayResponse([], 'v-deep-race')
+        const part = params.part as keyof ArkmeRecordingDay | undefined
+        return part ? { dateStamp: day.dateStamp, totalDurationMillis: day.totalDurationMillis, [part]: day[part] } : day
+      }
+      if (op === 'recordings.day.overview') return { viewRef: 'v-deep-race', items: [] }
+      if (op === 'recordings.transcript.versions') return { versions: [] }
+      if (op === 'recordings.entities') return { entities: [], pollable: false, version: 'v1' }
+      return {}
+    })
+
+    await act(async () => {
+      root.render(<ArkmeRecordingSurface onOpenRecordingImport={() => {}} recordingRefreshRevision={0} />)
+      await vi.advanceTimersByTimeAsync(150)
+    })
+
+    // 1) Unexplained wake kicks off fresh-wake (offset=0, hasMore=true) -> schedules deep-step (offset=50) after 2s.
+    await act(async () => {
+      recordingRealtimeSignals.wake(ACCOUNT, 'recording_day_changed')
+      await vi.advanceTimersByTimeAsync(300)
+    })
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_200)
+    })
+    expect(deliveryOffsets).toEqual([0, 50])
+    expect(releaseDeepStep).toBeDefined()
+
+    // 2) While deep-step (offset=50) is STILL in flight, a daytime explained wake arrives AND a cross-midnight recording seals at offset=0;
+    // advance 10.5s so the trailing safety-head fires during deep-step in-flight!
+    newlySealedAvailable = true
+    version += 1
+    watchItems = [makeWatchItem({ taskKey: 'day-during-deep', sessionKey: 'sk-day-during-deep', fileName: '白天并发.m4a', status: 'uploading', statusDetail: '同步中', pending: true, readable: false, ownerVersion: version })]
+    await act(async () => {
+      recordingRealtimeSignals.wake(ACCOUNT, 'recording_day_changed')
+      await vi.advanceTimersByTimeAsync(300)
+    })
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_500)
+    })
+
+    // 3) Resolve deep-step -> pendingSafetyHead MUST immediately run offset=0 and discover the cross-midnight capture!
+    await act(async () => {
+      releaseDeepStep?.()
+      await vi.advanceTimersByTimeAsync(500)
+    })
+    expect(deliveryOffsets).toEqual([0, 50, 0])
+    expect(host.textContent).toContain('深翻页并发跨午夜.m4a')
+  })
+
+  it('bounds consecutive 1.5s contention retries in useRecordingDayWatchSync to 60s recovery backoff after 4 fast attempts', async () => {
+    let dayFetchCount = 0
+    const mutationRef = { current: 0 }
+    mocks.call.mockImplementation(async (op: string) => {
+      if (op === 'recordings.day') {
+        dayFetchCount += 1
+        // Simulate concurrent speaker mutation colliding with every transcript sync attempt.
+        mutationRef.current += 1
+        return { dateStamp: DAY_STAMP, totalDurationMillis: 0, transcript: makeDayResponse([], `v-race-${dayFetchCount}`).transcript }
+      }
+      return {}
+    })
+
+    function SyncHarness() {
+      const currentDayScopeRef = useRef('test:42:scope')
+      const watchItemsRef = useRef<readonly RecordingWatchItem[]>([])
+      const watchChangedKeysRef = useRef<ReadonlySet<string>>(new Set())
+      const dayRef = useRef<ArkmeRecordingDay | undefined>(makeDayResponse([], 'v-base'))
+      const dayReadRevisionRef = useRef(0)
+      const pendingStaleOverviewSyncRef = useRef({ scope: '', token: 0 })
+      const originSpeakerSyncRef = useRef({ needsServerOriginFilter: false, retryOriginFilter: () => {} })
+      const refreshTranscriptPages = useRef(async (next: ArkmeRecordingDay['transcript']) => next).current
+      useRecordingDayWatchSync({
+        active: true,
+        watchActive: true,
+        dayScope: 'test:42:scope',
+        currentDayScopeRef,
+        dateStamp: DAY_STAMP,
+        dayLoaded: true,
+        dayLoading: false,
+        dayError: '',
+        dayRetryRevision: 0,
+        dayTranscriptHasPending: false,
+        watchReady: true,
+        watchRevision: 1,
+        watchBodyRevision: 1,
+        watchSseWakeRevision: 1,
+        watchItemsRef,
+        watchChangedKeysRef,
+        dayRef,
+        dayReadRevisionRef,
+        speakerMutationRevisionRef: mutationRef,
+        pendingStaleOverviewSyncRef,
+        originFilterLoading: false,
+        originSpeakerSyncRef,
+        refreshTranscriptPages,
+        setDay: () => {},
+        setDayRefreshError: () => {},
+        setWatchMetaRevision: () => {},
+        setDayRetryRevision: () => {},
+        errorMessage: String,
+      })
+      return null
+    }
+
+    await act(async () => {
+      root.render(<SyncHarness />)
+      await vi.advanceTimersByTimeAsync(10)
+    })
+    // Initial attempt (1) + 4 fast 1.5s retries = 5 fetches by t=6.1s.
+    expect(dayFetchCount).toBe(1)
+    await act(async () => { await vi.advanceTimersByTimeAsync(6_200) })
+    expect(dayFetchCount).toBe(5)
+
+    // 5th failure MUST degrade to 60s recovery backoff — zero extra fetches for the next 50s!
+    await act(async () => { await vi.advanceTimersByTimeAsync(50_000) })
+    expect(dayFetchCount).toBe(5)
+
+    // Once 60s elapses, the recovery retry fires once.
+    await act(async () => { await vi.advanceTimersByTimeAsync(11_000) })
+    expect(dayFetchCount).toBe(6)
+  })
+
+  it('does not swallow the first trailing cross-midnight check when mounted hidden and resumed into a day with existing daytime recordings', async () => {
+    const yesterdayStart = DAY_STAMP - 10 * 60_000
+    const todaySealEnd = DAY_STAMP + 15 * 60_000
+    let deliveryCalls = 0
+    recordingRealtimeSignals.setConnected(ACCOUNT, true)
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+
+    mocks.call.mockImplementation(async (op: string, params: Record<string, unknown>) => {
+      if (op === 'recordings.calendar') return { days: [] }
+      if (op === 'recordings.cache.read' || op === 'recordings.cache.calendar' || op === 'recordings.cache.surface-state') return null
+      if (op === 'recordings.summary-model-config') return { options: [] }
+      if (op === 'recordings.delivery.page') {
+        deliveryCalls += 1
+        return {
+          items: [{
+            taskKey: 'bg-resume-cross', sessionRef: 'sref-bg-resume-cross', ownership: 'self', fileName: '后台恢复跨午夜.m4a',
+            fileSize: 1024, parsedSize: 1024, durationMillis: 0, startAtMillis: yesterdayStart, endAtMillis: yesterdayStart + 60_000,
+            progress: null, status: 'uploading', statusDetail: '同步中', createdAtMillis: yesterdayStart, updatedAtMillis: todaySealEnd,
+            delivery: { registeredSources: 1, receivedSources: 1, receivedBytes: 1024, expectedSources: 2, expectedBytes: null, endReceived: true, intakeClosed: false, coverage: 'receiving', captureStartAt: yesterdayStart, captureEndAt: todaySealEnd, displayEndAt: todaySealEnd, audioDurationMs: 60_000, durationFinal: false },
+          }],
+          hasMore: false,
+          nextOffset: 0,
+        }
+      }
+      if (op === 'recordings.import.history') return { items: [], hasMore: false, nextOffset: 0 }
+      if (op === 'recordings.watch') {
+        const pendingRefs = (params.pendingSessionRefs as string[] | undefined) ?? []
+        const head = [makeWatchItem({ taskKey: 'bg-day-1', sessionKey: 'sk-bg-day-1', fileName: '白天已有.m4a', status: 'completed', pending: false, readable: true })]
+        const extra = pendingRefs.includes('sref-bg-resume-cross')
+          ? [makeWatchItem({ taskKey: 'bg-resume-cross', sessionKey: 'sk-bg-resume-cross', sessionRef: 'sref-bg-resume-cross', fileName: '后台恢复跨午夜.m4a', startAtMillis: yesterdayStart, endAtMillis: todaySealEnd, status: 'uploading', statusDetail: '同步中', pending: true, readable: false })]
+          : []
+        return { items: [...head, ...extra], headCount: head.length, nextCursor: '', realtimeInvalidation: true }
+      }
+      if (op === 'recordings.day') {
+        const day = makeDayResponse([makeTranscriptItem('u-bg-1', 'sk-bg-day-1', '白天历史句')], 'v-bg-0')
+        const part = params.part as keyof ArkmeRecordingDay | undefined
+        return part ? { dateStamp: day.dateStamp, totalDurationMillis: day.totalDurationMillis, [part]: day[part] } : day
+      }
+      if (op === 'recordings.day.overview') return { viewRef: 'v-bg-0', items: [] }
+      if (op === 'recordings.transcript.versions') return { versions: [] }
+      if (op === 'recordings.entities') return { entities: [], pollable: false, version: 'v1' }
+      return {}
+    })
+
+    await act(async () => {
+      root.render(<ArkmeRecordingSurface onOpenRecordingImport={() => {}} recordingRefreshRevision={0} />)
+      await vi.advanceTimersByTimeAsync(150)
+    })
+    expect(deliveryCalls).toBe(0)
+
+    // Bring tab to foreground: watch establishes baseline via `resume` with existing daytime head (`sseWakeRevision: 1, crossDayWakeRevision: 0`).
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'))
+      await vi.advanceTimersByTimeAsync(300)
+    })
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_500)
+    })
+    expect(deliveryCalls).toBe(1)
+    expect(host.textContent).toContain('后台恢复跨午夜.m4a')
   })
 })

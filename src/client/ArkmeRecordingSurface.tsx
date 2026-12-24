@@ -30,9 +30,6 @@ import { CircleNotch } from '@phosphor-icons/react/dist/icons/CircleNotch'
 import { FileAudio } from '@phosphor-icons/react/dist/icons/FileAudio'
 import { Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
 import { ArkmeRecordingFiles, type RecordingFilesCount } from './recordings/ArkmeRecordingFiles.js'
-import { recordingFileMatchesDay } from './recordings/recording-day-files.js'
-import type { RecordingDeliveryPage } from '../recording-delivery.js'
-import type { PublicRecordingImportHistoryPage } from '../recording-import-shared.js'
 import { ArkmeRecordingPresence } from './recordings/ArkmeRecordingPresence.js'
 import { RecordingTotalMetricsLoader } from './recordings/RecordingTotalMetrics.js'
 import { cacheRecordingDayTotals } from './recordings/use-recording-month-totals.js'
@@ -117,7 +114,17 @@ import { useRecordingDaySearchCandidates, useRecordingTranscriptLocation } from 
 import { useRecordingTranscriptContext, type RecordingContextDirection } from './recordings/useRecordingTranscriptContext.js'
 import { useRecordingTranscriptSeek, type RecordingSeekEdgeDirection } from './recordings/useRecordingTranscriptSeek.js'
 import { recordingDayOverviewKey, type RecordingTimelineItem } from './recordings/recording-day-overview.js'
-import { useRecordingWatch, type RecordingWatchDiscoveredCandidate } from './recordings/useRecordingWatch.js'
+import { useRecordingWatch } from './recordings/useRecordingWatch.js'
+import { useRecordingCrossDayProbe } from './recordings/recording-cross-day-discovery.js'
+import { useRecordingSeekReconcile } from './recordings/useRecordingSeekReconcile.js'
+import { useRecordingLocatedReconcile } from './recordings/useRecordingLocatedReconcile.js'
+import { useRecordingDayPartRetry, useRecordingDayWatchSync } from './recordings/useRecordingDayWatchSync.js'
+import {
+  computeBoundedBackoffMs,
+  isRecordingForeground,
+  subscribeRecordingForeground,
+  type BoundedBackoffOptions,
+} from './recordings/recording-foreground-lifecycle.js'
 import { recordingFileStatusLabel } from './recordings/recording-day-files.js'
 import { recordingDisplayName } from './recordings/recording-display-name.js'
 import { useRecordingDayOverview } from './recordings/useRecordingDailyMetrics.js'
@@ -134,6 +141,13 @@ type RecordingModelConfigState =
   | { state: 'loading' }
   | { state: 'ready'; value: ArkmeRecordingSummaryModelConfig }
   | { state: 'error'; message: string }
+
+const OVERVIEW_RECOVERY_BACKOFF: BoundedBackoffOptions = {
+  baseMs: 5_000,
+  maxFastRetries: 4,
+  fastCapMs: 60_000,
+  recoveryMs: 60_000,
+}
 
 const colors = {
   base: arkmeTheme.base,
@@ -1095,6 +1109,7 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
     serverFilteredPage?: ArkmeRecordingDay['transcript']
     retryOriginFilter(): void
   }>({ needsServerOriginFilter: false, originFilterKey: '', activeOriginKeys: null, retryOriginFilter: () => {} })
+  const adoptSeekObservedViewRef = useRef<((snapshot: { scope: string; seekScope: string; viewRef: string; presentationRef: string }) => void) | undefined>(undefined)
   const applySpeakerUpdate = (next: ArkmeRecordingDay, removal?: RecordingSpeakerUpdateFeedback) => {
     if (next.dateStamp !== (notificationWindow?.dateStamp ?? selectedDateRef.current)) return
     projectionReads.current.summary++; projectionReads.current.timeline++
@@ -1118,7 +1133,7 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
       }
       speakerScrollAnchor.current = anchor
       if (transcript.viewRef !== '') {
-        observedTranscriptViewRef.current = { scope, seekScope: seekScopeRef.current, viewRef: transcript.viewRef, presentationRef: transcript.presentationRef ?? '' }
+        adoptSeekObservedViewRef.current?.({ scope, seekScope: seekScopeRef.current, viewRef: transcript.viewRef, presentationRef: transcript.presentationRef ?? '' })
       }
       setDay({ ...next, transcript })
       if (tookOverStaleSync && transcript.viewRef === prevOverviewViewRef && transcript.presentationRef === prevOverviewPresentationRef) {
@@ -1391,461 +1406,28 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
     },
   })
   seekWindowRef.current = seekWindow
-  const locatedRef = useRef(located)
-  locatedRef.current = located
-  const contextItemsRef = useRef(context.items)
-  contextItemsRef.current = context.items
-  const locationProbeRef = useRef(location.probeCurrent)
-  locationProbeRef.current = location.probeCurrent
-  const locationCommitRef = useRef(location.commitRefresh)
-  locationCommitRef.current = location.commitRefresh
-  const locationClearRef = useRef(location.clear)
-  locationClearRef.current = location.clear
-  const contextReconcileRef = useRef(context.reconcileSeed)
-  contextReconcileRef.current = context.reconcileSeed
-  const contextCommitRef = useRef(context.commitReconciled)
-  contextCommitRef.current = context.commitReconciled
-  const seekReconcileRef = useRef(seekWindow.reconcile)
-  seekReconcileRef.current = seekWindow.reconcile
-  const seekClearRef = useRef(seekWindow.clear)
-  seekClearRef.current = seekWindow.clear
-
-  // Dedicated seek-window reconciliation owner:
-  // - Single per-(dayScope, seekScope) lifecycle decoupled from `seekWindow.state.loading`,
-  //   so background in-place reconciliation NEVER cancels its own completion/backoff handler.
-  // - Consumes target `(viewRef, presentationRef)` strictly after reconcile settles (including
-  //   legacy time-slice responses whose `page.viewRef` is empty), preventing infinite retry loops.
-  // - Samples the LIVE visible/playing anchor both before request and before atomic publish
-  //   inside `seekWindow.reconcile` so slow refreshes never snap back a user who kept scrolling.
-  const observedTranscriptViewRef = useRef<{ scope: string; seekScope: string; viewRef: string; presentationRef: string }>()
-  const latestSeekTranscriptRef = useRef({
-    scope: dayScope,
+  const seekReconcile = useRecordingSeekReconcile({
+    dayScope,
+    currentDayScopeRef: currentDayScope,
     seekScope,
-    state: day?.transcript.state,
-    viewRef: day?.transcript.viewRef ?? '',
-    presentationRef: day?.transcript.presentationRef ?? '',
-    noReadableText: day?.transcript !== undefined && (
-      day.transcript.state === 'empty' || isAuthoritativeBusinessFailedTranscript(day.transcript)
-    ),
+    seekScopeRef,
+    transcript: day?.transcript,
+    seekWindow,
+    seekWindowRef,
+    transcriptRootRef,
+    playbackRef,
   })
-  latestSeekTranscriptRef.current = {
-    scope: dayScope,
-    seekScope,
-    state: day?.transcript.state,
-    viewRef: day?.transcript.viewRef ?? '',
-    presentationRef: day?.transcript.presentationRef ?? '',
-    noReadableText: day?.transcript !== undefined && (
-      day.transcript.state === 'empty' || isAuthoritativeBusinessFailedTranscript(day.transcript)
-    ),
-  }
-  const triggerSeekReconcileRef = useRef<(() => void) | undefined>(undefined)
-  useEffect(() => {
-    const controller = new AbortController()
-    let inFlight = false
-    let retryTimer: ReturnType<typeof setTimeout> | undefined
-    let failureRetries = 0
-    let failedVersionKey = ''
-    const MAX_FAST_RETRIES = 4
-    const RECOVERY_RETRY_MS = 60_000
-    const canRunNow = () => (
-      !controller.signal.aborted
-      && currentDayScope.current === dayScope
-      && seekScopeRef.current === seekScope
-      && (typeof document === 'undefined' || document.visibilityState !== 'hidden')
-      && (typeof navigator === 'undefined' || navigator.onLine !== false)
-    )
-    const evaluateNeed = (): {
-      kind: 'none' | 'clear' | 'reconcile'
-      targetViewRef: string
-      targetPresentationRef: string
-      provisionalChanged: boolean
-    } => {
-      const latest = latestSeekTranscriptRef.current
-      const activeSeek = seekWindowRef.current?.state
-      const activeForScope = activeSeek?.scope === seekScope ? activeSeek : undefined
-      if (latest.scope !== dayScope || latest.seekScope !== seekScope || latest.viewRef === '') {
-        if (observedTranscriptViewRef.current?.scope !== dayScope) observedTranscriptViewRef.current = undefined
-        return { kind: 'none', targetViewRef: '', targetPresentationRef: '', provisionalChanged: false }
-      }
-      const prev = observedTranscriptViewRef.current
-      if (latest.noReadableText) {
-        observedTranscriptViewRef.current = { scope: dayScope, seekScope, viewRef: latest.viewRef, presentationRef: latest.presentationRef }
-        return { kind: activeForScope !== undefined ? 'clear' : 'none', targetViewRef: latest.viewRef, targetPresentationRef: latest.presentationRef, provisionalChanged: false }
-      }
-      if (activeForScope?.loading) {
-        // Never abort an in-flight user timeline seek; wait until `loading` flips false.
-        return { kind: 'none', targetViewRef: latest.viewRef, targetPresentationRef: latest.presentationRef, provisionalChanged: false }
-      }
-      if (!activeForScope || activeForScope.items.length === 0) {
-        observedTranscriptViewRef.current = { scope: dayScope, seekScope, viewRef: latest.viewRef, presentationRef: latest.presentationRef }
-        return { kind: 'none', targetViewRef: latest.viewRef, targetPresentationRef: latest.presentationRef, provisionalChanged: false }
-      }
-      const prevMatchesScope = prev?.scope === dayScope && prev.seekScope === seekScope
-      if (!prevMatchesScope || prev.viewRef === '') {
-        // First transcript snapshot observed for this scope: if user already opened a seek window
-        // from an older snapshot (`activeForScope.viewRef !== latest.viewRef`), reconcile; otherwise adopt.
-        const initialMismatch = activeForScope.viewRef !== '' && activeForScope.viewRef !== latest.viewRef
-        if (!initialMismatch) {
-          observedTranscriptViewRef.current = { scope: dayScope, seekScope, viewRef: latest.viewRef, presentationRef: latest.presentationRef }
-          return { kind: 'none', targetViewRef: latest.viewRef, targetPresentationRef: latest.presentationRef, provisionalChanged: false }
-        }
-        return {
-          kind: latest.state === 'ready' ? 'reconcile' : 'clear',
-          targetViewRef: latest.viewRef,
-          targetPresentationRef: latest.presentationRef,
-          provisionalChanged: false,
-        }
-      }
-      const snapshotChanged = prev.viewRef !== latest.viewRef
-      const presentationChanged = !snapshotChanged
-        && prev.presentationRef !== ''
-        && latest.presentationRef !== ''
-        && prev.presentationRef !== latest.presentationRef
-      const provisionalChanged = presentationChanged
-        && activeForScope.items.some(item => item.speakerProvisional === true)
-      if (!snapshotChanged && !provisionalChanged) {
-        observedTranscriptViewRef.current = { scope: dayScope, seekScope, viewRef: latest.viewRef, presentationRef: latest.presentationRef }
-        return { kind: 'none', targetViewRef: latest.viewRef, targetPresentationRef: latest.presentationRef, provisionalChanged: false }
-      }
-      const seekMatchesNext = activeForScope.viewRef !== '' && activeForScope.viewRef === latest.viewRef
-      if (snapshotChanged && seekMatchesNext && !provisionalChanged) {
-        // Background SWR advanced day viewRef to match an already-fresh seek window.
-        observedTranscriptViewRef.current = { scope: dayScope, seekScope, viewRef: latest.viewRef, presentationRef: latest.presentationRef }
-        return { kind: 'none', targetViewRef: latest.viewRef, targetPresentationRef: latest.presentationRef, provisionalChanged: false }
-      }
-      return {
-        kind: latest.state === 'ready' ? 'reconcile' : 'clear',
-        targetViewRef: latest.viewRef,
-        targetPresentationRef: latest.presentationRef,
-        provisionalChanged,
-      }
-    }
-    const scheduleRetry = () => {
-      if (!canRunNow() || retryTimer !== undefined) return
-      failureRetries += 1
-      const delayMs = failureRetries <= MAX_FAST_RETRIES
-        ? Math.min(16_000, 2_000 * (2 ** (failureRetries - 1)))
-        : RECOVERY_RETRY_MS
-      retryTimer = setTimeout(() => {
-        retryTimer = undefined
-        void run()
-      }, delayMs)
-    }
-    const getLiveSeekAnchor = () => {
-      const currentSeek = seekWindowRef.current?.state
-      if (!currentSeek || currentSeek.scope !== seekScope || currentSeek.items.length === 0) return undefined
-      const visibleAnchor = captureRecordingScrollAnchor(transcriptRootRef.current)
-      const visibleItem = visibleAnchor
-        ? currentSeek.items.find(item => item.itemId === visibleAnchor.item)
-        : undefined
-      const activePlaybackRef = playbackRef.current?.activeItemRef ?? ''
-      const playingItem = activePlaybackRef
-        ? currentSeek.items.find(item => recordingItemPlaybackRef(item) === activePlaybackRef)
-        : undefined
-      const targetAtMillis = visibleItem?.startAtMillis ?? playingItem?.startAtMillis ?? currentSeek.targetAtMillis
-      return {
-        targetAtMillis,
-        ...(visibleItem ? { visibleItemId: visibleItem.itemId, visibleTime: visibleItem.startAtMillis }
-          : visibleAnchor && Number.isFinite(visibleAnchor.time) ? { visibleTime: visibleAnchor.time } : {}),
-        ...(playingItem ? { playingItemId: playingItem.itemId, playingTime: playingItem.startAtMillis } : {}),
-      }
-    }
-    const run = async () => {
-      if (inFlight || !canRunNow()) return
-      const plan = evaluateNeed()
-      if (plan.kind === 'none') {
-        failureRetries = 0
-        if (retryTimer !== undefined) { clearTimeout(retryTimer); retryTimer = undefined }
-        return
-      }
-      if (plan.kind === 'clear') {
-        observedTranscriptViewRef.current = { scope: dayScope, seekScope, viewRef: plan.targetViewRef, presentationRef: plan.targetPresentationRef }
-        failureRetries = 0
-        seekClearRef.current()
-        return
-      }
-      if (retryTimer !== undefined) { clearTimeout(retryTimer); retryTimer = undefined }
-      inFlight = true
-      let settled = false
-      try {
-        const outcome = await seekReconcileRef.current(getLiveSeekAnchor, {
-          expectedViewRef: plan.targetViewRef,
-          ...(plan.provisionalChanged ? { bypassCache: true } : {}),
-          signal: controller.signal,
-        })
-        if (controller.signal.aborted || currentDayScope.current !== dayScope || seekScopeRef.current !== seekScope) return
-        if (outcome.status === 'ready' || outcome.status === 'empty' || outcome.status === 'unsupported') {
-          observedTranscriptViewRef.current = { scope: dayScope, seekScope, viewRef: plan.targetViewRef, presentationRef: plan.targetPresentationRef }
-          failureRetries = 0
-          failedVersionKey = ''
-          settled = true
-          return
-        }
-        if (outcome.status === 'error') {
-          failedVersionKey = `${plan.targetViewRef}:${plan.targetPresentationRef}`
-          scheduleRetry()
-        }
-      } finally {
-        inFlight = false
-        if (settled && !controller.signal.aborted && retryTimer === undefined && canRunNow() && evaluateNeed().kind !== 'none') {
-          void run()
-        }
-      }
-    }
-    triggerSeekReconcileRef.current = () => {
-      if (inFlight || !canRunNow()) return
-      const latest = latestSeekTranscriptRef.current
-      const latestKey = `${latest.viewRef}:${latest.presentationRef}`
-      if (retryTimer !== undefined && latestKey === failedVersionKey) return
-      void run()
-    }
-    const onResume = () => {
-      if (canRunNow() && !inFlight && evaluateNeed().kind !== 'none') {
-        if (retryTimer !== undefined) { clearTimeout(retryTimer); retryTimer = undefined }
-        failureRetries = 0
-        void run()
-      }
-    }
-    const onVisibility = () => {
-      if (canRunNow()) onResume()
-      else if (retryTimer !== undefined) { clearTimeout(retryTimer); retryTimer = undefined }
-    }
-    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility)
-    if (typeof window !== 'undefined') window.addEventListener('online', onResume)
-    void run()
-    return () => {
-      triggerSeekReconcileRef.current = undefined
-      controller.abort()
-      if (retryTimer !== undefined) clearTimeout(retryTimer)
-      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
-      if (typeof window !== 'undefined') window.removeEventListener('online', onResume)
-    }
-  }, [dayScope, seekScope])
-  useEffect(() => {
-    triggerSeekReconcileRef.current?.()
-  }, [dayScope, seekScope, day?.transcript.state, day?.transcript.identityCoverage, day?.transcript.viewRef, day?.transcript.presentationRef, seekWindow.state?.loading])
-
-  // Dedicated located-sentence + context reconciliation owner:
-  // - Preserves explicit `{ status: 'unknown' }` when cold-start `locate()` begins before any day
-  //   snapshot is loaded, so whichever order day & locate arrive in, an authoritative verification
-  //   runs against the first available day snapshot before establishing a known baseline.
-  // - Rebuilds the full loaded before/after context span around the refreshed seed (resuming across
-  //   slices on dense backfills and converging both sides symmetrically) before atomic publish.
-  // - Consumes a transcript version strictly after probe + context rebuild succeed (or confirm missing),
-  //   with bounded visibility/online-gated backoff on transient failures.
-  type LocatedVersionBaseline =
-    | { scope: string; seed?: typeof located | undefined; status: 'unknown' }
-    | { scope: string; seed?: typeof located | undefined; status: 'known'; viewRef: string; presentationRef: string }
-  const locateStartedVersionRef = useRef<LocatedVersionBaseline>({ scope: '', status: 'unknown' })
-  const locatedBaselineRef = useRef<LocatedVersionBaseline>({ scope: '', status: 'unknown' })
-  const latestLocatedTranscriptRef = useRef({
-    scope: dayScope,
-    viewRef: day?.transcript.viewRef ?? '',
-    presentationRef: day?.transcript.presentationRef ?? '',
-    noReadableText: day?.transcript !== undefined && (
-      day.transcript.state === 'empty' || isAuthoritativeBusinessFailedTranscript(day.transcript)
-    ),
+  adoptSeekObservedViewRef.current = seekReconcile.adoptObservedView
+  useRecordingLocatedReconcile({
+    dayScope,
+    currentDayScopeRef: currentDayScope,
+    transcript: day?.transcript,
+    location,
+    context,
+    contextAnchorRef: contextAnchor,
+    transcriptRootRef,
+    playbackRef,
   })
-  latestLocatedTranscriptRef.current = {
-    scope: dayScope,
-    viewRef: day?.transcript.viewRef ?? '',
-    presentationRef: day?.transcript.presentationRef ?? '',
-    noReadableText: day?.transcript !== undefined && (
-      day.transcript.state === 'empty' || isAuthoritativeBusinessFailedTranscript(day.transcript)
-    ),
-  }
-  const prevLocatingRef = useRef(false)
-  if (locating && !prevLocatingRef.current) {
-    const startViewRef = day?.transcript.viewRef ?? ''
-    locateStartedVersionRef.current = startViewRef !== ''
-      ? { scope: dayScope, status: 'known', viewRef: startViewRef, presentationRef: day?.transcript.presentationRef ?? '' }
-      : { scope: dayScope, status: 'unknown' }
-  }
-  prevLocatingRef.current = locating
-  if (located !== undefined && (locatedBaselineRef.current.scope !== dayScope || locatedBaselineRef.current.seed !== located)) {
-    const started = locateStartedVersionRef.current
-    if (started.scope === dayScope && started.status === 'known') {
-      locatedBaselineRef.current = {
-        scope: dayScope,
-        seed: located,
-        status: 'known',
-        viewRef: started.viewRef,
-        presentationRef: started.presentationRef,
-      }
-    } else {
-      // Cold-start locate began before any day snapshot existed: keep status='unknown' so
-      // once the first day snapshot is available, one authoritative verification runs.
-      locatedBaselineRef.current = { scope: dayScope, seed: located, status: 'unknown' }
-    }
-  } else if (located === undefined && !locating && locatedBaselineRef.current.seed !== undefined) {
-    locatedBaselineRef.current = { scope: dayScope, status: 'unknown' }
-  }
-  const triggerLocatedReconcileRef = useRef<(() => void) | undefined>(undefined)
-  const locatedFocusId = located?.focusItemId ?? ''
-  useEffect(() => {
-    if (locatedFocusId === '') {
-      triggerLocatedReconcileRef.current = undefined
-      return
-    }
-    const controller = new AbortController()
-    let inFlight = false
-    let retryTimer: ReturnType<typeof setTimeout> | undefined
-    let failureRetries = 0
-    let failedVersionKey = ''
-    const MAX_FAST_RETRIES = 4
-    const RECOVERY_RETRY_MS = 60_000
-    const canRunNow = () => (
-      !controller.signal.aborted
-      && currentDayScope.current === dayScope
-      && locatedRef.current !== undefined
-      && (typeof document === 'undefined' || document.visibilityState !== 'hidden')
-      && (typeof navigator === 'undefined' || navigator.onLine !== false)
-    )
-    const needsReconcile = () => {
-      const activeLocated = locatedRef.current
-      const latest = latestLocatedTranscriptRef.current
-      if (!activeLocated || latest.scope !== dayScope) return false
-      if (latest.noReadableText) return true
-      if (latest.viewRef === '') return false
-      const base = locatedBaselineRef.current
-      if (base.scope !== dayScope) return false
-      if (base.status === 'unknown') return true
-      if (base.viewRef !== latest.viewRef) return true
-      const presentationChanged = base.presentationRef !== ''
-        && latest.presentationRef !== ''
-        && base.presentationRef !== latest.presentationRef
-      if (!presentationChanged) return false
-      const currentItems = contextItemsRef.current ?? activeLocated.items
-      return currentItems.some(item => item.speakerProvisional === true)
-    }
-    const scheduleTimer = (delayMs: number) => {
-      if (!canRunNow() || retryTimer !== undefined) return
-      retryTimer = setTimeout(() => {
-        retryTimer = undefined
-        void run()
-      }, delayMs)
-    }
-    const scheduleRetry = () => {
-      if (!canRunNow() || retryTimer !== undefined) return
-      failureRetries += 1
-      const delayMs = failureRetries <= MAX_FAST_RETRIES
-        ? Math.min(16_000, 2_000 * (2 ** (failureRetries - 1)))
-        : RECOVERY_RETRY_MS
-      scheduleTimer(delayMs)
-    }
-    const run = async () => {
-      if (inFlight || !canRunNow() || !needsReconcile()) return
-      if (retryTimer !== undefined) { clearTimeout(retryTimer); retryTimer = undefined }
-      const target = { ...latestLocatedTranscriptRef.current }
-      const activeLocated = locatedRef.current
-      if (!activeLocated) return
-      if (target.noReadableText) {
-        locatedBaselineRef.current = { scope: dayScope, status: 'known', viewRef: target.viewRef, presentationRef: target.presentationRef }
-        locationClearRef.current()
-        return
-      }
-      inFlight = true
-      let succeeded = false
-      let continueSlice = false
-      try {
-        const probe = await locationProbeRef.current(controller.signal)
-        if (controller.signal.aborted || currentDayScope.current !== dayScope || probe.status === 'aborted') return
-        if (probe.status === 'error') {
-          failedVersionKey = `${target.viewRef}:${target.presentationRef}`
-          scheduleRetry()
-          return
-        }
-        if (probe.status === 'missing') {
-          locatedBaselineRef.current = { scope: dayScope, status: 'known', viewRef: target.viewRef, presentationRef: target.presentationRef }
-          locationCommitRef.current(probe.token, { kind: 'missing' })
-          failureRetries = 0
-          failedVersionKey = ''
-          succeeded = true
-          return
-        }
-        const visibleAnchor = captureRecordingScrollAnchor(transcriptRootRef.current, activeLocated.focusItemId)
-        const activePlaybackRef = playbackRef.current?.activeItemRef ?? ''
-        const playingItem = activePlaybackRef
-          ? (contextItemsRef.current ?? activeLocated.items).find(item => recordingItemPlaybackRef(item) === activePlaybackRef)
-          : undefined
-        const preserveTimestamps = [
-          ...(visibleAnchor && Number.isFinite(visibleAnchor.time) ? [visibleAnchor.time] : []),
-          ...(playingItem ? [playingItem.startAtMillis] : []),
-        ]
-        const versionKey = `${target.viewRef}:${target.presentationRef}`
-        const rebuilt = await contextReconcileRef.current(probe.value, controller.signal, preserveTimestamps, versionKey)
-        if (controller.signal.aborted || currentDayScope.current !== dayScope || rebuilt.status === 'aborted') return
-        if (rebuilt.status === 'continue') {
-          // Huge dense backfill made forward progress within its per-round request budget;
-          // yield briefly and resume the same saved draft on the next slice.
-          failureRetries = 0
-          failedVersionKey = ''
-          continueSlice = true
-          return
-        }
-        if (rebuilt.status === 'error') {
-          failedVersionKey = versionKey
-          scheduleRetry()
-          return
-        }
-        const committed = locationCommitRef.current(probe.token, { kind: 'ready', value: probe.value }, () => {
-          const anchor = captureRecordingScrollAnchor(transcriptRootRef.current, activeLocated.focusItemId)
-          if (anchor) contextAnchor.current = { focusItemId: probe.value.focusItemId, anchor }
-        })
-        if (committed) {
-          locatedBaselineRef.current = {
-            scope: dayScope,
-            seed: probe.value,
-            status: 'known',
-            viewRef: target.viewRef,
-            presentationRef: target.presentationRef,
-          }
-          contextCommitRef.current(rebuilt.draft)
-        }
-        failureRetries = 0
-        failedVersionKey = ''
-        succeeded = true
-      } finally {
-        inFlight = false
-        if (continueSlice && !controller.signal.aborted && retryTimer === undefined && canRunNow()) {
-          scheduleTimer(50)
-        } else if (succeeded && !controller.signal.aborted && retryTimer === undefined && needsReconcile() && canRunNow()) {
-          void run()
-        }
-      }
-    }
-    triggerLocatedReconcileRef.current = () => {
-      if (inFlight || !needsReconcile() || !canRunNow()) return
-      const latest = latestLocatedTranscriptRef.current
-      const latestKey = `${latest.viewRef}:${latest.presentationRef}`
-      if (retryTimer !== undefined && latestKey === failedVersionKey) return
-      void run()
-    }
-    const onResume = () => {
-      if (canRunNow() && needsReconcile() && !inFlight) {
-        if (retryTimer !== undefined) { clearTimeout(retryTimer); retryTimer = undefined }
-        failureRetries = 0
-        void run()
-      }
-    }
-    const onVisibility = () => {
-      if (canRunNow()) onResume()
-      else if (retryTimer !== undefined) { clearTimeout(retryTimer); retryTimer = undefined }
-    }
-    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility)
-    if (typeof window !== 'undefined') window.addEventListener('online', onResume)
-    if (needsReconcile()) void run()
-    return () => {
-      triggerLocatedReconcileRef.current = undefined
-      controller.abort()
-      if (retryTimer !== undefined) clearTimeout(retryTimer)
-      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
-      if (typeof window !== 'undefined') window.removeEventListener('online', onResume)
-    }
-  }, [dayScope, locatedFocusId])
-  useEffect(() => {
-    if (locatedFocusId !== '') triggerLocatedReconcileRef.current?.()
-  }, [dayScope, locatedFocusId, day?.transcript.state, day?.transcript.identityCoverage, day?.transcript.viewRef, day?.transcript.presentationRef])
   const seeked = !located && !locating && activeOriginKeys === null && seekWindow.state !== undefined && seekWindow.state.items.length > 0 ? seekWindow.state : undefined
   const seeking = !located && !locating && activeOriginKeys === null && seekWindow.state?.loading === true
   const lastSeekInstanceRef = useRef('')
@@ -2096,39 +1678,33 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
       && overview.error !== ''
     if (!needsOverviewRecovery) return
     let timer: ReturnType<typeof setTimeout> | undefined
-    const canRetryNow = () => (
-      (typeof document === 'undefined' || document.visibilityState !== 'hidden')
-      && (typeof navigator === 'undefined' || navigator.onLine !== false)
-    )
+    const clearTimer = () => {
+      if (timer !== undefined) { clearTimeout(timer); timer = undefined }
+    }
     const schedule = () => {
-      if (timer !== undefined) clearTimeout(timer)
-      if (!canRetryNow()) return
+      clearTimer()
+      if (!isRecordingForeground()) return
       const nextAttempt = overviewRecoveryRef.current.attempts + 1
-      const delayMs = Math.min(60_000, 5_000 * (2 ** Math.min(nextAttempt - 1, 4)))
+      const delayMs = computeBoundedBackoffMs(nextAttempt, OVERVIEW_RECOVERY_BACKOFF)
       timer = setTimeout(() => {
         timer = undefined
-        if (!canRetryNow()) return
+        if (!isRecordingForeground()) return
         overviewRecoveryRef.current = { scope: dayScope, targetKey, attempts: nextAttempt }
         overviewRetryRef.current()
       }, delayMs)
     }
-    const onResume = () => {
-      if (canRetryNow()) {
-        if (timer !== undefined) { clearTimeout(timer); timer = undefined }
+    const unsubscribe = subscribeRecordingForeground({
+      onResume: () => {
+        clearTimer()
         overviewRecoveryRef.current = { scope: dayScope, targetKey, attempts: overviewRecoveryRef.current.attempts + 1 }
         overviewRetryRef.current()
-      } else if (timer !== undefined) {
-        clearTimeout(timer)
-        timer = undefined
-      }
-    }
-    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onResume)
-    if (typeof window !== 'undefined') window.addEventListener('online', onResume)
+      },
+      onPause: clearTimer,
+    })
     schedule()
     return () => {
-      if (timer !== undefined) clearTimeout(timer)
-      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onResume)
-      if (typeof window !== 'undefined') window.removeEventListener('online', onResume)
+      clearTimer()
+      unsubscribe()
     }
   }, [watchActive, dayLoaded, day?.transcript.nextCursor, overview.targetKey, dayScope, currentOverviewReady, overview.loading, overview.staleUpdating, overview.error])
   useEffect(() => {
@@ -2560,113 +2136,27 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
     return () => { controller.abort(); releaseStale() }
   }, [dayScope, recordingRefreshRevision, fileRefreshRevision, dayRetryRevision, transcriptSyncRevision, pages.refresh])
 
-  useEffect(() => {
-    const controller = new AbortController()
-    let timer: ReturnType<typeof setTimeout> | undefined
-    let attempts = 0
-    let applied = false
-    const canRunNow = () => (
-      !controller.signal.aborted
-      && currentDayScope.current === dayScope
-      && (typeof document === 'undefined' || document.visibilityState !== 'hidden')
-      && (typeof navigator === 'undefined' || navigator.onLine !== false)
-    )
-    const scheduleRetry = () => {
-      if (applied || !canRunNow() || timer !== undefined) return
-      attempts += 1
-      const delayMs = attempts <= 4 ? Math.min(16_000, 2_000 * (2 ** (attempts - 1))) : 60_000
-      timer = setTimeout(() => { timer = undefined; void run() }, delayMs)
-    }
-    const run = async () => {
-      if (applied || controller.signal.aborted || currentDayScope.current !== dayScope) return
-      try {
-        const value = await callArkme<ArkmeRecordingDayPartial>('recordings.day', {
-          dateStamp: selectedDate.getTime(), part: 'coverage', ...(dayWindow ? { window: dayWindow } : {}),
-        }, controller.signal)
-        if (controller.signal.aborted || currentDayScope.current !== dayScope) return
-        applied = true
-        if (value.coverage) publishDayPart({ dateStamp: value.dateStamp, coverage: value.coverage })
-      } catch {
-        if (controller.signal.aborted || currentDayScope.current !== dayScope) return
-        if (!dayRef.current?.coverage) publishDayPart({ dateStamp: selectedDate.getTime(), coverage: { state: 'error', intervals: [] } })
-        scheduleRetry()
-      }
-    }
-    const onResume = () => {
-      if (!applied && canRunNow()) {
-        if (timer !== undefined) { clearTimeout(timer); timer = undefined }
-        attempts = 0
-        void run()
-      }
-    }
-    const onVisibility = () => {
-      if (canRunNow()) onResume()
-      else if (timer !== undefined) { clearTimeout(timer); timer = undefined }
-    }
-    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility)
-    if (typeof window !== 'undefined') window.addEventListener('online', onResume)
-    void run()
-    return () => {
-      controller.abort()
-      if (timer !== undefined) clearTimeout(timer)
-      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
-      if (typeof window !== 'undefined') window.removeEventListener('online', onResume)
-    }
-  }, [dayScope, recordingRefreshRevision, fileRefreshRevision, watchMetaRevision, dayRetryRevision])
-
-  useEffect(() => {
-    const controller = new AbortController()
-    let timer: ReturnType<typeof setTimeout> | undefined
-    let attempts = 0
-    let applied = false
-    const canRunNow = () => (
-      !controller.signal.aborted
-      && currentDayScope.current === dayScope
-      && (typeof document === 'undefined' || document.visibilityState !== 'hidden')
-      && (typeof navigator === 'undefined' || navigator.onLine !== false)
-    )
-    const scheduleRetry = () => {
-      if (applied || !canRunNow() || timer !== undefined) return
-      attempts += 1
-      const delayMs = attempts <= 4 ? Math.min(16_000, 2_000 * (2 ** (attempts - 1))) : 60_000
-      timer = setTimeout(() => { timer = undefined; void run() }, delayMs)
-    }
-    const run = async () => {
-      if (applied || controller.signal.aborted || currentDayScope.current !== dayScope) return
-      try {
-        const value = await callArkme<ArkmeRecordingDayPartial>('recordings.day', {
-          dateStamp: selectedDate.getTime(), part: 'metrics', ...(dayWindow ? { window: dayWindow } : {}),
-        }, controller.signal)
-        if (controller.signal.aborted || currentDayScope.current !== dayScope) return
-        applied = true
-        if (value.metrics) publishDayPart({ dateStamp: value.dateStamp, metrics: value.metrics })
-      } catch {
-        if (controller.signal.aborted || currentDayScope.current !== dayScope) return
-        /* The first page remains an independent authoritative fallback while retrying. */
-        scheduleRetry()
-      }
-    }
-    const onResume = () => {
-      if (!applied && canRunNow()) {
-        if (timer !== undefined) { clearTimeout(timer); timer = undefined }
-        attempts = 0
-        void run()
-      }
-    }
-    const onVisibility = () => {
-      if (canRunNow()) onResume()
-      else if (timer !== undefined) { clearTimeout(timer); timer = undefined }
-    }
-    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility)
-    if (typeof window !== 'undefined') window.addEventListener('online', onResume)
-    void run()
-    return () => {
-      controller.abort()
-      if (timer !== undefined) clearTimeout(timer)
-      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
-      if (typeof window !== 'undefined') window.removeEventListener('online', onResume)
-    }
-  }, [dayScope, recordingRefreshRevision, fileRefreshRevision, watchMetaRevision, dayRetryRevision])
+  const secondaryPartRevisionKey = `${recordingRefreshRevision}:${fileRefreshRevision}:${watchMetaRevision}:${dayRetryRevision}`
+  useRecordingDayPartRetry({
+    part: 'coverage',
+    dayScope,
+    currentDayScopeRef: currentDayScope,
+    dateStamp: selectedDate.getTime(),
+    dayWindow,
+    revisionDepsKey: secondaryPartRevisionKey,
+    dayRef,
+    publishDayPart,
+  })
+  useRecordingDayPartRetry({
+    part: 'metrics',
+    dayScope,
+    currentDayScopeRef: currentDayScope,
+    dateStamp: selectedDate.getTime(),
+    dayWindow,
+    revisionDepsKey: secondaryPartRevisionKey,
+    dayRef,
+    publishDayPart,
+  })
 
   const projectionKind = activeTab === 'summary' || activeTab === 'timeline' ? activeTab : undefined
   const projectionGenerating = projectionKind ? generatingKinds[projectionKind] : false
@@ -2701,307 +2191,40 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
     return () => { modelConfigAbortRef.current?.abort() }
   }, [])
 
-  // Synchronize shared watch observations into coverage/metrics/calendar, bounded cold-start recovery,
-  // and durable in-place transcript refreshes (never consuming events before successful publish).
-  const watchSyncRef = useRef({
-    scope: '',
-    revision: 0,
-    appliedBodyRevision: 0,
-    appliedSseWakeRevision: 0,
-    consumedErrorToken: '',
-    errorRetries: 0,
-    lastErrorRetryAt: 0,
-    lastErrorBodyRevision: 0,
-  })
-  const originFilterLoadingRef = useRef(originFilterLoading)
-  originFilterLoadingRef.current = originFilterLoading
-
-  useEffect(() => {
-    if (!watchActive) return
-    if (watchSyncRef.current.scope !== dayScope) {
-      watchSyncRef.current = {
-        scope: dayScope,
-        revision: 0,
-        appliedBodyRevision: 0,
-        appliedSseWakeRevision: 0,
-        consumedErrorToken: '',
-        errorRetries: 0,
-        lastErrorRetryAt: 0,
-        lastErrorBodyRevision: 0,
-      }
-    }
-    if (watch.revision > watchSyncRef.current.revision) {
-      watchSyncRef.current.revision = watch.revision
-      setWatchMetaRevision(v => v + 1)
-    }
-    if (dayLoaded) {
-      // Clear consumed error recovery only once a real day payload succeeded.
-      watchSyncRef.current.consumedErrorToken = ''
-      watchSyncRef.current.errorRetries = 0
-      watchSyncRef.current.lastErrorRetryAt = 0
-      watchSyncRef.current.lastErrorBodyRevision = watch.bodyRevision
-      return
-    }
-    const visibleNow = typeof document === 'undefined' || document.visibilityState !== 'hidden'
-    const onlineNow = typeof navigator === 'undefined' || navigator.onLine !== false
-    if (dayError !== '' && visibleNow && onlineNow && (watch.ready || watch.revision > 0 || watch.sseWakeRevision > 0)) {
-      const recoveryToken = `${String(watch.ready)}:${String(watch.revision)}:${String(watch.sseWakeRevision)}`
-      const newBodySinceLastRetry = watch.bodyRevision > watchSyncRef.current.lastErrorBodyRevision
-      const bodyRetryUnthrottled = newBodySinceLastRetry && Date.now() - watchSyncRef.current.lastErrorRetryAt >= 15_000
-      if (watchSyncRef.current.consumedErrorToken !== recoveryToken && (watchSyncRef.current.errorRetries < 3 || bodyRetryUnthrottled)) {
-        watchSyncRef.current.consumedErrorToken = recoveryToken
-        watchSyncRef.current.errorRetries += 1
-        watchSyncRef.current.lastErrorRetryAt = Date.now()
-        watchSyncRef.current.lastErrorBodyRevision = watch.bodyRevision
-        setDayRetryRevision(v => v + 1)
-      }
-    }
-  }, [watchActive, dayScope, dayLoaded, watch.ready, watch.revision, watch.bodyRevision, watch.sseWakeRevision, dayError])
-
-  // Low-frequency cold-start self-healing timer: after rapid watch/SSE retries exhaust their
-  // burst cap (<3) while the user remains online with no cached day, retry once every 60s
-  // (strictly paused while hidden/offline) until initial day load succeeds.
-  useEffect(() => {
-    if (!active || dayLoaded || dayLoading || dayError === '') return
-    const COLD_START_RECOVERY_MS = 60_000
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const isVisibleAndOnline = () => (
-      (typeof document === 'undefined' || document.visibilityState !== 'hidden')
-      && (typeof navigator === 'undefined' || navigator.onLine !== false)
-    )
-    const schedule = () => {
-      if (timer !== undefined) clearTimeout(timer)
-      if (!isVisibleAndOnline()) return
-      timer = setTimeout(() => {
-        timer = undefined
-        if (!isVisibleAndOnline()) return
-        watchSyncRef.current.consumedErrorToken = ''
-        watchSyncRef.current.lastErrorRetryAt = Date.now()
-        setDayRetryRevision(v => v + 1)
-      }, COLD_START_RECOVERY_MS)
-    }
-    const onVisibility = () => {
-      if (isVisibleAndOnline()) {
-        if (timer !== undefined) { clearTimeout(timer); timer = undefined }
-        watchSyncRef.current.consumedErrorToken = ''
-        watchSyncRef.current.lastErrorRetryAt = Date.now()
-        setDayRetryRevision(v => v + 1)
-      } else if (timer !== undefined) {
-        clearTimeout(timer)
-        timer = undefined
-      }
-    }
-    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility)
-    schedule()
-    return () => {
-      if (timer !== undefined) clearTimeout(timer)
-      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
-    }
-  }, [active, dayLoaded, dayLoading, dayError, dayScope, dayRetryRevision])
-
-  useEffect(() => {
-    if (!active || dayError === '' || typeof window === 'undefined') return
-    const handleOnline = () => {
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) return
-      watchSyncRef.current.consumedErrorToken = ''
-      watchSyncRef.current.errorRetries = 0
-      setDayRetryRevision(v => v + 1)
-    }
-    window.addEventListener('online', handleOnline)
-    return () => { window.removeEventListener('online', handleOnline) }
-  }, [active, dayError])
-
-  const syncedPendingBaselineScopeRef = useRef('')
   const dayTranscriptHasPending = (day?.transcript.processingCount ?? 0) > 0
     || (day?.transcript.captureCoverage?.receiving ?? 0) > 0
   dayTranscriptHasPendingRef.current = dayTranscriptHasPending
-  const watchSyncTargetsRef = useRef({
-    bodyRevision: 0,
-    sseWakeRevision: 0,
-    pendingBaselineSync: false,
+  useRecordingDayWatchSync({
+    active,
+    watchActive,
+    dayScope,
+    currentDayScopeRef: currentDayScope,
+    dateStamp: selectedDate.getTime(),
+    dayWindow,
+    dayLoaded,
+    dayLoading,
+    dayError,
+    dayRetryRevision,
+    dayTranscriptHasPending,
+    watchReady: watch.ready,
+    watchRevision: watch.revision,
+    watchBodyRevision: watch.bodyRevision,
+    watchSseWakeRevision: watch.sseWakeRevision,
+    watchItemsRef,
+    watchChangedKeysRef,
+    dayRef,
+    dayReadRevisionRef: dayReadRevision,
+    speakerMutationRevisionRef: speakerMutationRevision,
+    pendingStaleOverviewSyncRef,
+    originFilterLoading,
+    originSpeakerSyncRef,
+    refreshTranscriptPages: pages.refresh,
+    setDay,
+    setDayRefreshError,
+    setWatchMetaRevision,
+    setDayRetryRevision,
+    errorMessage,
   })
-  watchSyncTargetsRef.current = {
-    bodyRevision: watch.bodyRevision,
-    sseWakeRevision: watch.sseWakeRevision,
-    pendingBaselineSync: watch.ready && dayTranscriptHasPending,
-  }
-  const triggerWatchSyncRef = useRef<(() => void) | undefined>(undefined)
-
-  // Single per-day transcript sync lifecycle: never aborts an in-flight transcript refresh on
-  // back-to-back SSE wakes; instead lets the current read publish and coalesces all newer
-  // pending revisions into one follow-up read. Only aborts on day/account change or unmount.
-  useEffect(() => {
-    if (!watchActive || !dayLoaded) {
-      triggerWatchSyncRef.current = undefined
-      return
-    }
-    if (watchSyncRef.current.scope !== dayScope) {
-      watchSyncRef.current = {
-        scope: dayScope,
-        revision: watch.revision,
-        appliedBodyRevision: 0,
-        appliedSseWakeRevision: 0,
-        consumedErrorToken: '',
-        errorRetries: 0,
-        lastErrorRetryAt: 0,
-        lastErrorBodyRevision: 0,
-      }
-    }
-    const controller = new AbortController()
-    let inFlight = false
-    let retryTimer: ReturnType<typeof setTimeout> | undefined
-    let confirmRetries = 0
-    let failureRetries = 0
-    const MAX_FAILURE_RETRIES = 4
-    const RECOVERY_RETRY_MS = 60_000
-    const needsSync = () => {
-      const target = watchSyncTargetsRef.current
-      return target.bodyRevision > watchSyncRef.current.appliedBodyRevision
-        || target.sseWakeRevision > watchSyncRef.current.appliedSseWakeRevision
-        || (target.pendingBaselineSync && syncedPendingBaselineScopeRef.current !== dayScope)
-    }
-    const canSyncNow = () => (
-      !controller.signal.aborted
-      && currentDayScope.current === dayScope
-      && (typeof document === 'undefined' || document.visibilityState !== 'hidden')
-      && (typeof navigator === 'undefined' || navigator.onLine !== false)
-    )
-    const scheduleRetry = (delayMs: number) => {
-      if (!canSyncNow()) return
-      if (retryTimer !== undefined) clearTimeout(retryTimer)
-      retryTimer = setTimeout(() => { retryTimer = undefined; void syncTranscript() }, delayMs)
-    }
-    const scheduleFailureRetry = (fastDelayMs?: number) => {
-      if (failureRetries < MAX_FAILURE_RETRIES) {
-        failureRetries += 1
-        scheduleRetry(fastDelayMs ?? Math.min(12_000, 1_500 * (2 ** (failureRetries - 1))))
-      } else {
-        // Fast retries exhausted while pending revision is still unconsumed: keep a single
-        // low-frequency recovery timer (paused when hidden/offline) so transient >30s outages
-        // self-heal even without new SSE wakes; cleared immediately once sync succeeds.
-        scheduleRetry(RECOVERY_RETRY_MS)
-      }
-    }
-
-    const syncTranscript = async () => {
-      if (inFlight || !canSyncNow() || !needsSync()) return
-      const staleSyncOwnsTranscript = pendingStaleOverviewSyncRef.current.scope === dayScope && pendingStaleOverviewSyncRef.current.token !== 0
-      if (staleSyncOwnsTranscript) {
-        scheduleFailureRetry(1_500)
-        return
-      }
-      if (retryTimer !== undefined) { clearTimeout(retryTimer); retryTimer = undefined }
-      inFlight = true
-      const capturedBodyRevision = watchSyncTargetsRef.current.bodyRevision
-      const capturedSseWakeRevision = watchSyncTargetsRef.current.sseWakeRevision
-      const capturedPendingBaseline = watchSyncTargetsRef.current.pendingBaselineSync && syncedPendingBaselineScopeRef.current !== dayScope
-      const mutationRevision = speakerMutationRevision.current
-      const readRevision = ++dayReadRevision.current
-      const syncBody = capturedBodyRevision > watchSyncRef.current.appliedBodyRevision
-      try {
-        const result = await callArkme<ArkmeRecordingDayPartial>('recordings.day', {
-          dateStamp: selectedDate.getTime(), part: 'transcript', ...(dayWindow ? { window: dayWindow } : {}),
-        }, controller.signal)
-        if (controller.signal.aborted || currentDayScope.current !== dayScope) return
-        if (readRevision !== dayReadRevision.current || mutationRevision !== speakerMutationRevision.current) {
-          scheduleFailureRetry(1_500)
-          return
-        }
-        const latest = dayRef.current
-        const merged = mergeRecordingDayParts(latest, result)
-        if (!merged || !result.transcript) {
-          scheduleFailureRetry()
-          return
-        }
-        const reconciled = reconcileRecordingDayRefresh(latest, merged)
-        let published = true
-        const transcript = await pages.refresh(reconciled.day.transcript, controller.signal, false, () => {
-          const allowed = !controller.signal.aborted
-            && currentDayScope.current === dayScope
-            && readRevision === dayReadRevision.current
-            && mutationRevision === speakerMutationRevision.current
-          if (!allowed) {
-            published = false
-            return false
-          }
-          return true
-        })
-        if (!published || controller.signal.aborted || currentDayScope.current !== dayScope) return
-        if (readRevision !== dayReadRevision.current || mutationRevision !== speakerMutationRevision.current) {
-          scheduleFailureRetry(1_500)
-          return
-        }
-        const nextTranscript = transcript ?? reconciled.day.transcript
-        setDay(current => current
-          ? { ...current, transcript: nextTranscript, totalDurationMillis: reconciled.day.totalDurationMillis }
-          : { ...reconciled.day, transcript: nextTranscript })
-        setDayRefreshError(reconciled.error)
-        // Consume ONLY the revisions captured at read start so wakes arriving mid-read coalesce cleanly.
-        watchSyncRef.current.appliedBodyRevision = Math.max(watchSyncRef.current.appliedBodyRevision, capturedBodyRevision)
-        watchSyncRef.current.appliedSseWakeRevision = Math.max(watchSyncRef.current.appliedSseWakeRevision, capturedSseWakeRevision)
-        if (capturedPendingBaseline) syncedPendingBaselineScopeRef.current = dayScope
-        failureRetries = 0
-        const originSync = originSpeakerSyncRef.current
-        if (originSync.needsServerOriginFilter && !originFilterLoadingRef.current) {
-          originSync.retryOriginFilter()
-        }
-        // Eventual-consistency confirmation: if watch reported a newly completed/readable
-        // recording that isn't visible yet in a complete (no nextCursor) transcript page, retry up to 2 times.
-        if (syncBody && nextTranscript.nextCursor === '' && confirmRetries < 2) {
-          const loadedSessionKeys = new Set(nextTranscript.items.map(item => item.sessionKey).filter(Boolean))
-          const missingCompleted = watchItemsRef.current.some(item =>
-            !item.pending && (item.readable || item.status === 'completed')
-            && watchChangedKeysRef.current.has(item.taskKey)
-            && !loadedSessionKeys.has(item.sessionKey),
-          )
-          if (missingCompleted) {
-            confirmRetries += 1
-            watchSyncRef.current.appliedBodyRevision = Math.min(watchSyncRef.current.appliedBodyRevision, capturedBodyRevision - 1)
-            scheduleRetry(confirmRetries * 1_500)
-          }
-        }
-      } catch (error) {
-        if (controller.signal.aborted) return
-        if (!(error instanceof RecordingViewUpdating)) {
-          setDayRefreshError(errorMessage(error))
-        }
-        scheduleFailureRetry()
-      } finally {
-        inFlight = false
-        if (!controller.signal.aborted && currentDayScope.current === dayScope && retryTimer === undefined && needsSync() && canSyncNow()) {
-          void syncTranscript()
-        }
-      }
-    }
-
-    triggerWatchSyncRef.current = () => {
-      confirmRetries = 0
-      if (!inFlight && needsSync() && canSyncNow()) void syncTranscript()
-    }
-    const onResume = () => {
-      if (canSyncNow() && needsSync() && !inFlight && retryTimer === undefined) {
-        failureRetries = 0
-        scheduleRetry(300)
-      }
-    }
-    const onVisibility = () => {
-      if (canSyncNow()) onResume()
-      else if (retryTimer !== undefined) { clearTimeout(retryTimer); retryTimer = undefined }
-    }
-    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility)
-    if (typeof window !== 'undefined') window.addEventListener('online', onResume)
-    if (needsSync()) void syncTranscript()
-    return () => {
-      triggerWatchSyncRef.current = undefined
-      controller.abort()
-      if (retryTimer !== undefined) clearTimeout(retryTimer)
-      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
-      if (typeof window !== 'undefined') window.removeEventListener('online', onResume)
-    }
-  }, [watchActive, dayLoaded, dayScope, selectedDate, dayWindow, pages.refresh])
-  useEffect(() => {
-    if (watchActive && dayLoaded) triggerWatchSyncRef.current?.()
-  }, [watchActive, watch.ready, dayLoaded, dayTranscriptHasPending, dayScope, watch.bodyRevision, watch.sseWakeRevision])
 
   const coverageProcessing = day?.coverage?.intervals.some(range => range.status === 'processing') === true
   const overviewHasProvisionalSpeakers = overview.value?.items.some(item => item.speakerProvisional === true) === true
@@ -3021,17 +2244,13 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout> | undefined
     let attempts = 0
-    const canPollNow = () => (
-      (typeof document === 'undefined' || document.visibilityState !== 'hidden')
-      && (typeof navigator === 'undefined' || navigator.onLine !== false)
-    )
     const schedule = (delayMs: number) => {
-      if (controller.signal.aborted || !canPollNow()) return
+      if (controller.signal.aborted || !isRecordingForeground()) return
       if (timer !== undefined) clearTimeout(timer)
       timer = setTimeout(() => { timer = undefined; void poll() }, delayMs)
     }
     const poll = async () => {
-      if (controller.signal.aborted || !canPollNow()) return
+      if (controller.signal.aborted || !isRecordingForeground()) return
       attempts += 1
       const mutationRevision = speakerMutationRevision.current
       let readRevision: number | undefined
@@ -3131,27 +2350,19 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
         if (!controller.signal.aborted) schedule(attempts < 90 ? 5_000 : 15_000)
       }
     }
-    const onResume = () => {
-      if (!controller.signal.aborted && canPollNow() && timer === undefined) schedule(500)
-    }
-    const onPause = () => {
-      if (!canPollNow() && timer !== undefined) { clearTimeout(timer); timer = undefined }
-    }
-    const onVisibility = () => { if (canPollNow()) onResume(); else onPause() }
-    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility)
-    if (typeof window !== 'undefined') {
-      window.addEventListener('online', onResume)
-      window.addEventListener('offline', onPause)
-    }
+    const unsubscribeForeground = subscribeRecordingForeground({
+      onResume: () => {
+        if (!controller.signal.aborted && isRecordingForeground() && timer === undefined) schedule(500)
+      },
+      onPause: () => {
+        if (timer !== undefined) { clearTimeout(timer); timer = undefined }
+      },
+    })
     schedule(1_500)
     return () => {
       controller.abort()
       if (timer !== undefined) clearTimeout(timer)
-      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
-      if (typeof window !== 'undefined') {
-        window.removeEventListener('online', onResume)
-        window.removeEventListener('offline', onPause)
-      }
+      unsubscribeForeground()
     }
   }, [active, dayLoaded, watchOwnsTranscriptDiscovery, awaitingCoverageSync, awaitingAsrInputMetrics, coverageProcessing, hasProvisionalSpeakers, dayNeedsRefresh, selectedDate, auth.auth?.userId, auth.auth?.environment, pages.refresh, pages.updating, filteredPages.updating, recordingRefreshRevision, fileRefreshRevision, dayWindow, dayRetryRevision])
 
@@ -3676,249 +2887,25 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
     consumedSearchScrollIntentRef.current = searchScrollIntent
     transcriptRootRef.current?.querySelector(`[data-recording-match="${String(activeMatchIndex)}"]`)?.scrollIntoView({ block: 'center' })
   }, [searchScrollIntent, dailyQuery, activeMatchIndex, activeSearchHit?.key, daySearchComplete, located, locating, fastTarget, selectedSearchHit])
-  const crossMidnightProbeRef = useRef<{ scope: string; activeAppliedWake: number; historyAppliedWake: number }>({
-    scope: '', activeAppliedWake: 0, historyAppliedWake: 0,
-  })
-  const latestCrossDayWakeRef = useRef(0)
-  latestCrossDayWakeRef.current = watch.sseWakeRevision
-  const probeCrossMidnightRef = useRef<(() => void) | undefined>(undefined)
   const hasWatchItems = watchActive && watch.items.length > 0
   const emptyDay = !dayLoading && dayError === '' && day?.transcript.state === 'empty' && !hasWatchItems
   const selectedImportActivity = recordingImportFeedback?.days.get(recordingImportLocalInputValue(selectedDate).slice(0, 10))
   const noRecordings = parts?.summary !== undefined && parts?.timeline !== undefined && !dayLoading && dayError === '' && !selectedImportActivity?.processing && !hasWatchItems && recordingDayIsEmpty(day, selectedDate.getTime(), coverage)
   const cleanEmptyDay = noRecordings && !tour.sample && !location.state
     && !(exactTargetActive && ui.recordingTarget?.window && (ui.recordingTarget.summary || ui.recordingTarget.timeline))
-  // While the Files tab is not active (including default Transcript tab with partial day reads and
-  // cleanEmptyDay), run one stable per-day read-only cross-midnight discovery probe (decoupled from
-  // summary/timeline load state). Active delivery and completed history run as independent scope
-  // probers so a persistent error on one endpoint can never block deep-page discovery on the other.
-  // Any candidate matching today whose taskKey isn't yet in watch.items is handed to
-  // `watch.observeDiscoveredRefs` for authoritative batch-get verification.
   const nonFilesCrossMidnightActive = watchActive && watch.ready && (cleanEmptyDay || activeTab !== 'files')
-  useEffect(() => {
-    if (!nonFilesCrossMidnightActive) {
-      probeCrossMidnightRef.current = undefined
-      return
-    }
-    if (crossMidnightProbeRef.current.scope !== dayScope) {
-      crossMidnightProbeRef.current = { scope: dayScope, activeAppliedWake: 0, historyAppliedWake: 0 }
-    }
-    const controller = new AbortController()
-    let fallbackTimer: ReturnType<typeof setInterval> | undefined
-    const CROSS_DAY_DEEP_BURST_PAGES = 3
-    const CROSS_DAY_DEEP_STEP_MS = 2_000
-    const canProbeNow = () => (
-      !controller.signal.aborted
-      && currentDayScope.current === dayScope
-      && (typeof document === 'undefined' || document.visibilityState !== 'hidden')
-      && (typeof navigator === 'undefined' || navigator.onLine !== false)
-    )
-    const createScopeProber = (kind: 'active' | 'history') => {
-      let inFlight = false
-      let pendingFreshWake = false
-      let headRetryTimer: ReturnType<typeof setTimeout> | undefined
-      let stepTimer: ReturnType<typeof setTimeout> | undefined
-      let headRetryAttempts = 0
-      const cursor = { offset: 0, toMillis: 0, burstRemaining: 0, deepDueAt: 0, deepRetryAttempts: 0, deepBackoffUntil: 0 }
-      const getAppliedWake = () => (kind === 'active'
-        ? crossMidnightProbeRef.current.activeAppliedWake
-        : crossMidnightProbeRef.current.historyAppliedWake)
-      const setAppliedWake = (wake: number) => {
-        if (kind === 'active') {
-          crossMidnightProbeRef.current.activeAppliedWake = Math.max(crossMidnightProbeRef.current.activeAppliedWake, wake)
-        } else {
-          crossMidnightProbeRef.current.historyAppliedWake = Math.max(crossMidnightProbeRef.current.historyAppliedWake, wake)
-        }
-      }
-      const effectiveDeepDueAt = () => Math.max(cursor.deepDueAt, cursor.deepBackoffUntil)
-      const isDeepOverdue = () => {
-        const dueAt = effectiveDeepDueAt()
-        return cursor.offset > 0 && cursor.burstRemaining > 0 && dueAt > 0 && Date.now() >= dueAt
-      }
-      const scheduleDeepStep = () => {
-        if (!canProbeNow() || stepTimer !== undefined) return
-        const dueAt = effectiveDeepDueAt()
-        if (cursor.offset > 0 && cursor.burstRemaining > 0 && dueAt > 0) {
-          const delayMs = Math.max(0, dueAt - Date.now())
-          stepTimer = setTimeout(() => {
-            stepTimer = undefined
-            void run(latestCrossDayWakeRef.current, 'deep-step')
-          }, delayMs)
-        }
-      }
-      const run = async (targetWake: number, mode: 'fresh-wake' | 'safety-head' | 'deep-step') => {
-        if (!canProbeNow()) return
-        if (inFlight) {
-          if (mode === 'fresh-wake') pendingFreshWake = true
-          return
-        }
-        if (mode === 'deep-step' && (cursor.offset <= 0 || cursor.burstRemaining <= 0 || Date.now() < cursor.deepBackoffUntil)) return
-        if (stepTimer !== undefined) { clearTimeout(stepTimer); stepTimer = undefined }
-        inFlight = true
-        const now = Date.now()
-        const usedOffset = mode === 'deep-step' ? cursor.offset : 0
-        const usedToMillis = usedOffset > 0 && cursor.toMillis > 0 ? cursor.toMillis : now
-        let succeeded = false
-        try {
-          const page = kind === 'active'
-            ? await callArkme<RecordingDeliveryPage>('recordings.delivery.page', {
-              scope: 'active', toMillis: usedToMillis, limit: 50, offset: usedOffset, includeLongRecordings: true,
-            }, controller.signal)
-            : await callArkme<PublicRecordingImportHistoryPage>('recordings.import.history', {
-              toMillis: usedToMillis, limit: 50, offset: usedOffset, includeLongRecordings: true,
-            }, controller.signal)
-          if (controller.signal.aborted || currentDayScope.current !== dayScope) return
-          const items = Array.isArray(page?.items) ? page.items : []
-          const trackedKeys = new Set(watchItemsRef.current.map(item => item.taskKey))
-          const newlyDiscovered = new Map<string, RecordingWatchDiscoveredCandidate>()
-          for (const item of items) {
-            if (!item.sessionRef || trackedKeys.has(item.taskKey)) continue
-            if (!recordingFileMatchesDay(item, selectedDate.getTime(), 'recorded', dayWindow)) continue
-            const fingerprint = `${item.status}:${String(item.startAtMillis)}:${String(item.endAtMillis)}:${String(item.updatedAtMillis)}:${String(item.delivery?.displayEndAt ?? '')}:${String(item.delivery?.coverage ?? '')}`
-            newlyDiscovered.set(item.taskKey, { sessionRef: item.sessionRef, fingerprint })
-          }
-          if (newlyDiscovered.size > 0) {
-            watch.observeDiscoveredRefs(newlyDiscovered)
-          }
-          const nextOffset = page?.nextOffset ?? usedOffset + items.length
-          if (mode === 'fresh-wake' || mode === 'safety-head') {
-            headRetryAttempts = 0
-            if (headRetryTimer !== undefined) { clearTimeout(headRetryTimer); headRetryTimer = undefined }
-            const stepQuota = mode === 'fresh-wake' ? CROSS_DAY_DEEP_BURST_PAGES : 1
-            if (cursor.offset > 0) {
-              // Preserve the existing absolute `deepDueAt` and any per-page `deepBackoffUntil` so
-              // continuous SSE wakes neither postpone a healthy deep scan nor bypass deep-page failure backoff.
-              cursor.burstRemaining = Math.max(cursor.burstRemaining, stepQuota)
-              if (cursor.deepDueAt === 0) cursor.deepDueAt = Math.max(Date.now() + CROSS_DAY_DEEP_STEP_MS, cursor.deepBackoffUntil)
-            } else if (page?.hasMore && items.length > 0 && nextOffset > usedOffset) {
-              cursor.offset = nextOffset
-              cursor.toMillis = usedToMillis
-              cursor.burstRemaining = Math.max(cursor.burstRemaining, stepQuota)
-              cursor.deepDueAt = Date.now() + CROSS_DAY_DEEP_STEP_MS
-              cursor.deepRetryAttempts = 0
-              cursor.deepBackoffUntil = 0
-            } else {
-              cursor.offset = 0
-              cursor.toMillis = 0
-              cursor.burstRemaining = 0
-              cursor.deepDueAt = 0
-              cursor.deepRetryAttempts = 0
-              cursor.deepBackoffUntil = 0
-            }
-          } else if (page?.hasMore && items.length > 0 && nextOffset > usedOffset) {
-            cursor.offset = nextOffset
-            cursor.toMillis = usedToMillis
-            cursor.burstRemaining = Math.max(0, cursor.burstRemaining - 1)
-            cursor.deepRetryAttempts = 0
-            cursor.deepBackoffUntil = 0
-            cursor.deepDueAt = cursor.burstRemaining > 0 ? Date.now() + CROSS_DAY_DEEP_STEP_MS : 0
-          } else {
-            cursor.offset = 0
-            cursor.toMillis = 0
-            cursor.burstRemaining = 0
-            cursor.deepDueAt = 0
-            cursor.deepRetryAttempts = 0
-            cursor.deepBackoffUntil = 0
-          }
-          succeeded = true
-          if (mode === 'fresh-wake') setAppliedWake(targetWake)
-        } catch {
-          if (controller.signal.aborted || currentDayScope.current !== dayScope) return
-          if (mode === 'deep-step') {
-            cursor.deepRetryAttempts += 1
-            const delayMs = Math.min(60_000, 15_000 * (2 ** Math.min(cursor.deepRetryAttempts - 1, 2)))
-            cursor.deepBackoffUntil = Date.now() + delayMs
-            cursor.deepDueAt = cursor.deepBackoffUntil
-            scheduleDeepStep()
-          } else if (headRetryTimer === undefined) {
-            headRetryAttempts += 1
-            const delayMs = Math.min(60_000, 15_000 * (2 ** Math.min(headRetryAttempts - 1, 2)))
-            headRetryTimer = setTimeout(() => {
-              headRetryTimer = undefined
-              void run(latestCrossDayWakeRef.current, mode)
-            }, delayMs)
-          }
-        } finally {
-          inFlight = false
-          if (!controller.signal.aborted && currentDayScope.current === dayScope) {
-            // Fair alternation: if an already-scheduled deep-page step is overdue (and not backed off),
-            // run it before servicing another queued fresh-wake so active uploads cannot starve offset>=50 discovery.
-            if (succeeded && isDeepOverdue()) {
-              void run(latestCrossDayWakeRef.current, 'deep-step')
-            } else if (pendingFreshWake || (succeeded && latestCrossDayWakeRef.current > getAppliedWake())) {
-              pendingFreshWake = false
-              void run(latestCrossDayWakeRef.current, 'fresh-wake')
-            } else if (succeeded) {
-              scheduleDeepStep()
-            }
-          }
-        }
-      }
-      return {
-        run,
-        resume: () => {
-          if (!canProbeNow()) return
-          if (latestCrossDayWakeRef.current > getAppliedWake()) {
-            void run(latestCrossDayWakeRef.current, 'fresh-wake')
-          } else {
-            scheduleDeepStep()
-          }
-        },
-        pauseStep: () => {
-          if (stepTimer !== undefined) { clearTimeout(stepTimer); stepTimer = undefined }
-        },
-        dispose: () => {
-          if (headRetryTimer !== undefined) { clearTimeout(headRetryTimer); headRetryTimer = undefined }
-          if (stepTimer !== undefined) { clearTimeout(stepTimer); stepTimer = undefined }
-        },
-      }
-    }
-    const activeProber = createScopeProber('active')
-    const historyProber = createScopeProber('history')
-    const triggerFreshBoth = () => {
-      const wake = latestCrossDayWakeRef.current
-      if (wake > crossMidnightProbeRef.current.activeAppliedWake) void activeProber.run(wake, 'fresh-wake')
-      if (wake > crossMidnightProbeRef.current.historyAppliedWake) void historyProber.run(wake, 'fresh-wake')
-    }
-    probeCrossMidnightRef.current = triggerFreshBoth
-    triggerFreshBoth()
-    const safetyIntervalMs = watch.realtimeActive ? 300_000 : 60_000
-    fallbackTimer = setInterval(() => {
-      if (!canProbeNow()) return
-      void activeProber.run(latestCrossDayWakeRef.current, 'safety-head')
-      void historyProber.run(latestCrossDayWakeRef.current, 'safety-head')
-    }, safetyIntervalMs)
-    const onResume = () => {
-      activeProber.resume()
-      historyProber.resume()
-    }
-    const onVisibility = () => {
-      if (canProbeNow()) onResume()
-      else {
-        activeProber.pauseStep()
-        historyProber.pauseStep()
-      }
-    }
-    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility)
-    if (typeof window !== 'undefined') window.addEventListener('online', onResume)
-    return () => {
-      probeCrossMidnightRef.current = undefined
-      controller.abort()
-      activeProber.dispose()
-      historyProber.dispose()
-      if (fallbackTimer !== undefined) clearInterval(fallbackTimer)
-      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
-      if (typeof window !== 'undefined') window.removeEventListener('online', onResume)
-    }
-  }, [nonFilesCrossMidnightActive, watch.realtimeActive, watch.observeDiscoveredRefs, dayScope, selectedDate, dayWindow])
-  useEffect(() => {
-    if (nonFilesCrossMidnightActive && (
-      watch.sseWakeRevision > crossMidnightProbeRef.current.activeAppliedWake
-      || watch.sseWakeRevision > crossMidnightProbeRef.current.historyAppliedWake
-    )) {
-      probeCrossMidnightRef.current?.()
-    }
-  }, [nonFilesCrossMidnightActive, watch.sseWakeRevision])
+  useRecordingCrossDayProbe({
+    active: nonFilesCrossMidnightActive,
+    dayScope,
+    currentDayScopeRef: currentDayScope,
+    dateStamp: selectedDate.getTime(),
+    dayWindow,
+    realtimeActive: watch.realtimeActive,
+    crossDayWakeRevision: watch.crossDayWakeRevision,
+    sseWakeRevision: watch.sseWakeRevision,
+    watchItemsRef,
+    observeDiscoveredRefs: watch.observeDiscoveredRefs,
+  })
   const wasCleanEmptyOnFilesRef = useRef<{ scope: string; refreshRevision: number } | undefined>(undefined)
   if (cleanEmptyDay) {
     wasCleanEmptyOnFilesRef.current = { scope: dayScope, refreshRevision: recordingRefreshRevision }
