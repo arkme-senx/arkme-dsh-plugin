@@ -111,7 +111,8 @@ describe('ArkmeTimelinePublicNote', () => {
     expect(document.body.textContent).toContain('发到了世界')
     expect(document.body.textContent).toContain('周末徒步记录')
     expect(document.body.textContent).toContain('世界中的完整正文')
-    expect(document.body.textContent).toContain('回应 3')
+    expect(host.querySelector('[data-arkme-world-reply-count]')?.textContent).toBe('3')
+    expect(document.body.textContent).not.toContain('回应 3')
     expect(document.body.textContent).toContain('查看')
 
     await act(async () => card!.click())
@@ -434,7 +435,7 @@ describe('ArkmeTimelinePublicNote', () => {
     let badge = host.querySelector('[data-arkme-world-reply-count]')
     expect(badge?.getAttribute('data-arkme-world-reply-count')).toBe('3')
     expect(badge?.getAttribute('data-arkme-world-reply-heat')).toBe('normal')
-    expect(badge?.textContent).toBe('回应 3')
+    expect(badge?.textContent).toBe('3')
     expect(host.querySelector('[data-arkme-world-timeline-card="loaded"]')?.getAttribute('aria-label')).toContain('3 条回应')
 
     mocks.read.mockResolvedValueOnce(makeNote({ extendCount: WORLD_REPLY_HOT_THRESHOLD, extendCountKnown: true }))
@@ -446,7 +447,7 @@ describe('ArkmeTimelinePublicNote', () => {
     badge = host.querySelector('[data-arkme-world-reply-count]')
     expect(badge?.getAttribute('data-arkme-world-reply-count')).toBe(String(WORLD_REPLY_HOT_THRESHOLD))
     expect(badge?.getAttribute('data-arkme-world-reply-heat')).toBe('hot')
-    expect(badge?.textContent).toBe(`回应 ${String(WORLD_REPLY_HOT_THRESHOLD)}`)
+    expect(badge?.textContent).toBe(String(WORLD_REPLY_HOT_THRESHOLD))
 
     mocks.read.mockResolvedValueOnce(makeNote({ extendCount: 1205, extendCountKnown: true }))
     await act(async () => {
@@ -456,7 +457,7 @@ describe('ArkmeTimelinePublicNote', () => {
     })
     badge = host.querySelector('[data-arkme-world-reply-count]')
     expect(badge?.getAttribute('data-arkme-world-reply-heat')).toBe('hot')
-    expect(badge?.textContent).toBe('回应 999+')
+    expect(badge?.textContent).toBe('999+')
     expect(host.querySelector('[data-arkme-world-timeline-card="loaded"]')?.getAttribute('aria-label')).toContain('1205 条回应')
 
     mocks.read.mockResolvedValueOnce(makeNote({ extendCount: 0, extendCountKnown: true }))

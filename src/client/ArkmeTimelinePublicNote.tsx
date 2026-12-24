@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import { CaretRight } from '@phosphor-icons/react/dist/icons/CaretRight'
-import { ChatCircle } from '@phosphor-icons/react/dist/icons/ChatCircle'
+import { ChatCircleText } from '@phosphor-icons/react/dist/icons/ChatCircleText'
 import { GlobeHemisphereEast } from '@phosphor-icons/react/dist/icons/GlobeHemisphereEast'
 import { MusicNote } from '@phosphor-icons/react/dist/icons/MusicNote'
 import { Palette } from '@phosphor-icons/react/dist/icons/Palette'
@@ -486,7 +486,7 @@ export function ArkmeTimelinePublicNote({
     const accessibilityLead = tr('{v0}发到了世界', { v0: resolvedAuthorName })
     const accessibilitySummary = headline || visibleText || linkChip?.label || ''
     const replyCount = Math.max(0, Math.trunc(loadedItem.extendCount))
-    const replyLabel = replyCount > 0 ? tr('回应 {v0}', { v0: formatWorldReplyCount(replyCount) }) : ''
+    const replyDisplayCount = replyCount > 0 ? formatWorldReplyCount(replyCount) : ''
     const replyAriaSuffix = replyCount > 0 ? `，${tr('{v0} 条回应', { v0: String(replyCount) })}` : ''
     const ariaLabel = `${accessibilitySummary ? `${accessibilityLead}：${accessibilitySummary}` : accessibilityLead}${replyAriaSuffix}`
     const isHotReply = replyCount >= WORLD_REPLY_HOT_THRESHOLD
@@ -534,8 +534,8 @@ export function ArkmeTimelinePublicNote({
                 data-arkme-world-reply-heat={isHotReply ? 'hot' : 'normal'}
                 style={isHotReply ? styles.footerCountHot : styles.footerCount}
               >
-                <ChatCircle size={12} weight={isHotReply ? 'fill' : 'regular'} aria-hidden />
-                <span>{replyLabel}</span>
+                <ChatCircleText size={13} weight={isHotReply ? 'fill' : 'regular'} aria-hidden />
+                <span>{replyDisplayCount}</span>
               </span>
             )
             : <span />}
