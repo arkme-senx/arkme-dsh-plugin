@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/chat-extension-descendants.md
 import type { ArkmeMessageExtensionSummary, ArkmeMessageExtensionSummaryItem } from '../message-extension-summary.js'
 import type { ArkmeMessageCopyLinkExtensionItem, ArkmeSourceMessageExtensionContext, ArkmeTimelineExtensionParent, ArkmeTimelineItem } from '../types.js'
 import { quoteSourceContent, readMessageQuote } from '../message-quote.js'
@@ -66,7 +67,12 @@ export class MessageQuoteThreadStore {
     }
     const local = replies.size || context?.context.extensionCount ? { count: Math.max(replies.size, context?.context.extensionCount ?? 0), replies: [...replies.values()] } : empty
     const authority = this.summaries.get(quoteThreadKey(item))
-    const value = this.chat ? { count: authority?.content === quoteSourceContent(item) && authority.summary.complete && authority.summary.accessible ? authority.summary.commentCount : 0, replies: local.replies } : local
+    const authorityCount = authority?.content === quoteSourceContent(item) && authority.summary.complete && authority.summary.accessible
+      ? (authority.summary.descendantComplete === false
+        ? authority.summary.commentCount
+        : Math.max(authority.summary.commentCount, authority.summary.descendantCount ?? authority.summary.commentCount))
+      : 0
+    const value = this.chat ? { count: authorityCount, replies: local.replies } : local
     this.cache.set(key, value); return value
   }
   quotes(item: ArkmeTimelineItem) {
@@ -107,13 +113,13 @@ export class MessageQuoteThreadStore {
       this.emit()
     }
   }
-  commentParent(root: ArkmeTimelineItem, child: ArkmeMessageCopyLinkExtensionItem): ArkmeTimelineExtensionParent | undefined {
+  commentParent(root: ArkmeTimelineItem, child: ArkmeMessageCopyLinkExtensionItem, fallbackParentSenderName?: string): ArkmeTimelineExtensionParent | undefined {
     const known = this.thread(root).replies.filter(reply => reply.child.itemUid === child.recordUid
       && (child.recordOwnerUserId === undefined || String(reply.child.recordOwnerUserId) === String(child.recordOwnerUserId))
       && (child.sequence === undefined || reply.child.sequence === child.sequence))
-    if (child.quoteState === 'unavailable') return { itemUid: child.parentRecordUid ?? root.itemUid, senderName: '', title: '', textContent: '', quoteState: 'unavailable' }
+    if (child.quoteState === 'unavailable') return { itemUid: child.parentRecordUid ?? root.itemUid, senderName: fallbackParentSenderName ?? '', title: '', textContent: '', quoteState: 'unavailable' }
     if (child.quote && readMessageQuote(child.quote)) return { itemUid: child.parentRecordUid ?? root.itemUid,
-      senderName: child.parentRecordUid === root.itemUid ? root.senderName : '', title: '', textContent: '', quote: child.quote, quoteState: child.quoteState ?? 'available' }
+      senderName: child.parentRecordUid === root.itemUid ? root.senderName : (fallbackParentSenderName ?? ''), title: '', textContent: '', quote: child.quote, quoteState: child.quoteState ?? 'available' }
     return child.quoteState === undefined && known.length === 1 ? known[0]!.parent : undefined
   }
   requestComments(item: ArkmeTimelineItem) { this.request = { key: quoteThreadKey(item), revision: (this.request?.revision ?? 0) + 1 }; this.emit() }

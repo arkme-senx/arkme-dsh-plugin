@@ -3180,8 +3180,12 @@ export interface ArkmeMessageCopyLinkExtensionItem extends ArkmeMessageCopyLinkS
   selfRole?: ArkmeSelfRoleSnapshot
   /** Whether the author's display name came from the record's creation-time snapshot. */
   senderNameSnapshot?: boolean
-  /** Record this extension directly continues; used to render the desktop two-level tree. */
+  /** Record this extension directly continues; used to render the desktop logical tree. */
   parentRecordUid?: string
+  /** Top-level direct child under the opened anchor that heads this branch (from subtree/page). */
+  branchRootRecordUid?: string
+  /** Distance from the opened anchor (1 = direct child, 2 = grandchild, ...). */
+  depth?: number
   /** Owner required by the durable chat extension endpoint when this item becomes the next target. */
   recordOwnerUserId?: RecordOwnerId
   level: number
@@ -3190,6 +3194,8 @@ export interface ArkmeMessageCopyLinkExtensionItem extends ArkmeMessageCopyLinkS
 export interface ArkmeMessageCopyLinkRecordContext {
   extensionCount: number
   extensions: ArkmeMessageCopyLinkExtensionItem[]
+  /** True when backend hit subtree edge/depth scan limits (partial result). */
+  truncated?: boolean
 }
 
 export interface ArkmeMessageCopyLinkResolveResult {
