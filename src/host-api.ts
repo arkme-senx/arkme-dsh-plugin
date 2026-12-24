@@ -3150,88 +3150,6 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       requestSignal,
       backgroundSoundExpectedUserIdParam(params),
     )
-    case 'wechat.query': {
-      const op = stringParam(params, 'op')
-      const cursor = params.cursor === undefined ? undefined : stringParam(params, 'cursor')
-      const limit = params.limit === undefined ? undefined : numberParam(params, 'limit', Number.NaN)
-      if (limit !== undefined && (!Number.isFinite(limit) || limit <= 0)) {
-        throw new ArkmePluginError('invalid-params', '分页条数参数无效', false, 400)
-      }
-      switch (op) {
-        case 'conversations': {
-          if (params.includeBound !== undefined && typeof params.includeBound !== 'boolean') {
-            throw new ArkmePluginError('invalid-params', 'includeBound 参数无效', false, 400)
-          }
-          return await service.wechatQuery({
-            op: 'conversations',
-            ...(limit === undefined ? {} : { limit }),
-            ...(cursor === undefined ? {} : { cursor }),
-            ...(params.includeBound === undefined ? {} : { includeBound: params.includeBound }),
-          }, requestSignal)
-        }
-        case 'messages': {
-          const messageType = params.messageType === undefined ? undefined : stringParam(params, 'messageType')
-          const callType = params.callType === undefined ? undefined : stringParam(params, 'callType')
-          const allowedMessageTypes = new Set(['all', 'image', 'voice', 'video', 'emoji', 'location', 'location_share', 'call', 'chat_record', 'reply'])
-          const allowedCallTypes = new Set(['all', 'audio', 'video'])
-          if (messageType !== undefined && !allowedMessageTypes.has(messageType)) {
-            throw new ArkmePluginError('invalid-params', '消息类型筛选参数无效', false, 400)
-          }
-          if (callType !== undefined && !allowedCallTypes.has(callType)) {
-            throw new ArkmePluginError('invalid-params', '通话类型筛选参数无效', false, 400)
-          }
-          return await service.wechatQuery({
-            op: 'messages',
-            conversationRef: stringParam(params, 'conversationRef'),
-            ...(limit === undefined ? {} : { limit }),
-            ...(cursor === undefined ? {} : { cursor }),
-            ...(messageType === undefined ? {} : { messageType: messageType as import('./types.js').ArkmeWechatMessageFilter }),
-            ...(callType === undefined ? {} : { callType: callType as import('./types.js').ArkmeWechatCallFilter }),
-          }, requestSignal)
-        }
-        case 'detail':
-          return await service.wechatQuery({
-            op: 'detail',
-            conversationRef: stringParam(params, 'conversationRef'),
-          }, requestSignal)
-        case 'groupMembers':
-          return await service.wechatQuery({
-            op: 'groupMembers',
-            conversationRef: stringParam(params, 'conversationRef'),
-            ...(limit === undefined ? {} : { limit }),
-            ...(cursor === undefined ? {} : { cursor }),
-          }, requestSignal)
-        case 'phones':
-          return await service.wechatQuery({
-            op: 'phones',
-            ...(limit === undefined ? {} : { limit }),
-            ...(cursor === undefined ? {} : { cursor }),
-          }, requestSignal)
-        case 'commonGroups':
-          return await service.wechatQuery({
-            op: 'commonGroups',
-            ...(limit === undefined ? {} : { limit }),
-            ...(cursor === undefined ? {} : { cursor }),
-          }, requestSignal)
-        case 'conversationPhones':
-          return await service.wechatQuery({
-            op: 'conversationPhones',
-            conversationRef: stringParam(params, 'conversationRef'),
-          }, requestSignal)
-        case 'conversationCommonGroups':
-          return await service.wechatQuery({
-            op: 'conversationCommonGroups',
-            conversationRef: stringParam(params, 'conversationRef'),
-          }, requestSignal)
-        case 'openBoundChat':
-          return await service.wechatQuery({
-            op: 'openBoundChat',
-            conversationRef: stringParam(params, 'conversationRef'),
-          }, requestSignal)
-        default:
-          throw new ArkmePluginError('invalid-params', '不支持的微信导入查询操作', false, 400)
-      }
-    }
     case 'user.arkme-id.check': return await service.checkArkmeIdAvailability(stringParam(params, 'arkmeId'))
     case 'user.arkme-id.set': return await service.setArkmeIdOnce(stringParam(params, 'arkmeId'))
     case 'image.read': {
@@ -4584,50 +4502,6 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       ...(stringParam(params, 'cursor').trim() === '' ? {} : { cursor: stringParam(params, 'cursor').trim() }),
       includeRecentContacts: params.includeRecentContacts !== false,
     })
-    case 'dingtalk.archive.summary': return await service.dingTalkArchiveSummary(requestSignal)
-    case 'dingtalk.archive.chats': {
-      const kindRaw = stringParam(params, 'kind').trim()
-      const kind = kindRaw === 'direct' || kindRaw === 'group' || kindRaw === 'unknown' ? kindRaw : undefined
-      const q = stringParam(params, 'q').trim()
-      const cursor = stringParam(params, 'cursor').trim()
-      return await service.dingTalkArchiveChats({
-        ...(kind ? { kind } : {}),
-        ...(q ? { q } : {}),
-        ...(cursor ? { cursor } : {}),
-        includeUploading: params.includeUploading !== false,
-      }, requestSignal)
-    }
-    case 'dingtalk.archive.messages': {
-      const scope = stringParam(params, 'scope').trim()
-      const cid = stringParam(params, 'cid').trim()
-      const q = stringParam(params, 'q').trim()
-      const sender = stringParam(params, 'sender').trim()
-      const cursor = stringParam(params, 'cursor').trim()
-      const from = typeof params.from === 'number' && Number.isSafeInteger(params.from) && params.from > 0 ? params.from : undefined
-      const to = typeof params.to === 'number' && Number.isSafeInteger(params.to) && params.to > 0 ? params.to : undefined
-      return await service.dingTalkArchiveMessages({
-        ...(scope ? { scope } : {}),
-        ...(cid ? { cid } : {}),
-        ...(q ? { q } : {}),
-        ...(sender ? { sender } : {}),
-        ...(from !== undefined ? { from } : {}),
-        ...(to !== undefined ? { to } : {}),
-        hideNotifications: params.hideNotifications === true,
-        includeUploading: params.includeUploading !== false,
-        ...(cursor ? { cursor } : {}),
-      }, requestSignal)
-    }
-    case 'dingtalk.archive.context': return await service.dingTalkArchiveContext({
-      scope: stringParam(params, 'scope').trim(),
-      cid: stringParam(params, 'cid').trim(),
-      around: stringParam(params, 'around').trim(),
-      includeUploading: params.includeUploading !== false,
-    }, requestSignal)
-    case 'dingtalk.archive.download-chunk': return await service.dingTalkArchiveDownloadChunk(
-      stringParam(params, 'sha256').trim(),
-      typeof params.offset === 'number' && Number.isSafeInteger(params.offset) ? params.offset : -1,
-      requestSignal,
-    )
     case 'dingtalk.bound.status': return await service.dingTalkBoundStatus(
       Array.isArray(params.bindingIds) ? params.bindingIds.filter((x): x is string => typeof x === 'string') : [],
       requestSignal,

@@ -105,7 +105,7 @@ const expectedPublicMethods = [
   'resolveOutgoingCallIntent', 'prepareOutgoingCall', 'heartbeatOutgoingCall', 'releaseOutgoingCall',
   'createShareCallLink', 'prepareCallReceiver', 'claimIncomingCall',
   'listCallHistory', 'callDetail', 'callShareLink', 'callShareViewers', 'retryCallSummary',
-  'dingTalkArchiveSummary', 'dingTalkArchiveChats', 'dingTalkArchiveMessages', 'dingTalkArchiveContext', 'dingTalkArchiveDownloadChunk',
+  'dingTalkArchiveSummary', 'dingTalkArchiveChats', 'dingTalkArchiveMessages', 'dingTalkArchiveContext',
   'dingTalkBoundStatus', 'dingTalkBoundListBySession', 'dingTalkBoundListBySpeaker', 'dingTalkBoundMessages', 'dingTalkBoundPeerAction', 'dingTalkBoundUpgrade', 'dingTalkBoundUnbind',
   'dingTalkArchiveHistory', 'dingTalkArchiveRollbackPreview', 'dingTalkArchiveRollbackExecute', 'chatImportDataPost',
   'dispose', 'requestStats', 'resolveManagedAccessCredential', 'cachedProfile', 'publicAvatarPresentationsByArkmeIds', 'publicAvatarPresentationsByUserIds', 'extensionAuthors', 'listExtensionReviews',

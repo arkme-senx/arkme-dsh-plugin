@@ -236,7 +236,6 @@ import type {
   ArkmeDingTalkArchiveChat,
   ArkmeDingTalkArchiveChatsParams,
   ArkmeDingTalkArchiveContextParams,
-  ArkmeDingTalkArchiveDownloadChunkResult,
   ArkmeDingTalkArchiveMessage,
   ArkmeDingTalkArchiveMessagesParams,
   ArkmeDingTalkArchivePage,
@@ -2202,7 +2201,6 @@ recordingAnalysisV1: true,
   async dingTalkArchiveChats(params: ArkmeDingTalkArchiveChatsParams = {}, signal?: AbortSignal): Promise<ArkmeDingTalkArchivePage<ArkmeDingTalkArchiveChat>> { return await this.dingTalkArchive.chats(params, signal) }
   async dingTalkArchiveMessages(params: ArkmeDingTalkArchiveMessagesParams = {}, signal?: AbortSignal): Promise<ArkmeDingTalkArchivePage<ArkmeDingTalkArchiveMessage>> { return await this.dingTalkArchive.messages(params, signal) }
   async dingTalkArchiveContext(params: ArkmeDingTalkArchiveContextParams, signal?: AbortSignal): Promise<ArkmeDingTalkArchiveMessage[]> { return await this.dingTalkArchive.context(params, signal) }
-  async dingTalkArchiveDownloadChunk(sha256: string, offset: number, signal?: AbortSignal): Promise<ArkmeDingTalkArchiveDownloadChunkResult> { return await this.dingTalkArchive.downloadChunk(sha256, offset, signal) }
   async dingTalkBoundStatus(bindingIds: string[], signal?: AbortSignal) { return await this.dingTalkArchive.boundStatus(bindingIds, signal) }
   async dingTalkBoundListBySession(sourceRef: string, signal?: AbortSignal) {
     const session = await this.runtime.requireSession()

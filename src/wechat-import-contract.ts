@@ -1,4 +1,4 @@
-// PARITY_SPEC: docs/feature-parity/wechat-import-sidebar-entry.md (跨端对齐必读：侧边栏微信导入统一 DTO 与 Host 契约)
+// PARITY_SPEC: docs/feature-parity/miniapp-chat-import-privacy.md (侧边栏原生入口已下线；保留官方微信导入小程序宿主桥 DTO 契约)
 import type {
   ArkmeSourceItem,
   ArkmeWechatCallFilter,
