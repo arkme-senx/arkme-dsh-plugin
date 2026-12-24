@@ -834,6 +834,7 @@ export class MediaService {
             redirect: 'error',
             ...(signal === undefined ? {} : { signal }),
           } as RequestInit)
+          await response.body?.cancel().catch(() => undefined)
           if (!response.ok) throw new ArkmePluginError('upload-storage-failed', `对象存储上传失败（${String(response.status)}）`, true, 502)
           storageETag = response.headers.get('etag') ?? ''
         } else {
@@ -1896,6 +1897,7 @@ export class MediaService {
           ...(signal === undefined ? {} : { signal }),
         })
         if (!response.ok) {
+          await response.body?.cancel().catch(() => undefined)
           throw new ArkmePluginError('media-fetch-failed', `微信头像读取失败（${String(response.status)}）`, true, 502)
         }
         return { response, descriptor: presentation }
@@ -1971,6 +1973,7 @@ export class MediaService {
         ...(signal === undefined ? {} : { signal }),
       })
       if (!response.ok && response.status !== 206) {
+        await response.body?.cancel().catch(() => undefined)
         throw new ArkmePluginError('media-fetch-failed', `微信导入媒体读取失败（${String(response.status)}）`, true, 502)
       }
       return { response, descriptor: presentation }
@@ -2041,6 +2044,7 @@ export class MediaService {
       }
     }
     if (!response.ok && response.status !== 206) {
+      await response.body?.cancel().catch(() => undefined)
       throw new ArkmePluginError('media-fetch-failed', `媒体读取失败（${String(response.status)}）`, true, 502)
     }
     if(key && range===undefined && method==='GET' && response.status===200) {
@@ -2501,7 +2505,7 @@ export class MediaService {
     const isSelfRoleImage = trimmedRef.startsWith('arkme-self-role-image-v1.')
     const isAvatar = isProfileImage || isBotImage || isHistoricalAvatar
     if (options.cacheOnly && !isAvatar) throw new ArkmePluginError('image-cache-miss', '本地没有可用的头像', false, 404)
-    const maximumBytes = (isProfileImage || isHistoricalAvatar) ? MAX_ARKME_PROFILE_IMAGE_BYTES
+    const maximumBytes = isAvatar ? MAX_ARKME_PROFILE_IMAGE_BYTES
       : isSelfRoleImage ? MAX_SELF_ROLE_AVATAR_BYTES : MAX_ARKME_IMAGE_BYTES
     const byteLimit = Math.min(maximumBytes, Math.max(1, Math.trunc(options.maxBytes ?? maximumBytes)))
     const wantThumbnail = options.thumbnail === true && isAvatar
@@ -2960,6 +2964,7 @@ export class MediaService {
     if (imageRef.trim().startsWith('arkme-media-v1.')) {
       const { response, descriptor } = await this.fetchMedia(imageRef.trim(), undefined, signal)
       if (!descriptor.mimeType.trim().toLowerCase().startsWith('image/')) {
+        await response.body?.cancel().catch(() => undefined)
         throw new ArkmePluginError('image-type-unsupported', '该媒体引用不是图片', false, 415)
       }
       return await this.imageBytesFromResponse(response, byteLimit)
@@ -3975,6 +3980,7 @@ export class MediaService {
         signal: controller.signal,
       })
       if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined)
         throw new ArkmePluginError('image-download-failed', `Arkme 图片读取返回 HTTP ${response.status}`, true, 502)
       }
       return await this.imageBytesFromResponse(response, byteLimit)
@@ -3993,6 +3999,7 @@ export class MediaService {
   private async imageBytesFromResponse(response: Response, byteLimit: number): Promise<ArkmeImageBytes> {
     const declaredLength = Number(response.headers.get('content-length') ?? 0)
     if (Number.isFinite(declaredLength) && declaredLength > byteLimit) {
+      await response.body?.cancel().catch(() => undefined)
       throw new ArkmePluginError('image-too-large', 'Arkme 图片超过读取大小限制', false, 413)
     }
     if (response.body === null) {
@@ -4001,15 +4008,22 @@ export class MediaService {
     const chunks: Uint8Array[] = []
     let bytes = 0
     const reader = response.body.getReader()
-    while (true) {
-      const next = await reader.read()
-      if (next.done) break
-      bytes += next.value.byteLength
-      if (bytes > byteLimit) {
-        await reader.cancel()
-        throw new ArkmePluginError('image-too-large', 'Arkme 图片超过读取大小限制', false, 413)
+    try {
+      while (true) {
+        const next = await reader.read()
+        if (next.done) break
+        bytes += next.value.byteLength
+        if (bytes > byteLimit) {
+          await reader.cancel().catch(() => undefined)
+          throw new ArkmePluginError('image-too-large', 'Arkme 图片超过读取大小限制', false, 413)
+        }
+        chunks.push(next.value)
       }
-      chunks.push(next.value)
+    } catch (error) {
+      await reader.cancel().catch(() => undefined)
+      throw error
+    } finally {
+      reader.releaseLock()
     }
     if (bytes === 0) throw new ArkmePluginError('image-response-empty', 'Arkme 图片响应为空', true, 502)
     const data = new Uint8Array(bytes)

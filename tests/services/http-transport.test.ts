@@ -239,4 +239,186 @@ describe('ArkmePooledFetch (Node native dual-pool HTTP transport)', () => {
     expect(isTransientSocketResetError(new Error('socket hang up'))).toBe(true)
     expect(isTransientSocketResetError(new Error('invalid json'))).toBe(false)
   })
+
+  it('reclaims sockets from unconsumed large responses after unconsumedBodyTimeoutMs without starving the pool', async () => {
+    const chunk = Buffer.alloc(64 * 1024, 0x61)
+    const server = http.createServer((req, res) => {
+      if (req.url === '/large') {
+        res.writeHead(200, { 'content-type': 'image/jpeg', 'content-length': String(4 * 1024 * 1024) })
+        let i = 0
+        const push = () => {
+          while (i < 64 && !res.destroyed) {
+            i += 1
+            if (!res.write(chunk)) { res.once('drain', push); return }
+          }
+          if (!res.destroyed) res.end()
+        }
+        push()
+        return
+      }
+      res.writeHead(200, { 'content-type': 'text/plain', 'content-length': '2' })
+      res.end('ok')
+    })
+    servers.push(server)
+    const baseUrl = await listen(server)
+
+    const transport = createArkmePooledFetch({
+      interactiveMaxSockets: 2,
+      interactiveMaxFreeSockets: 2,
+      unconsumedBodyTimeoutMs: 80,
+      bodyIdleTimeoutMs: 5_000,
+    })
+    transports.push(transport)
+
+    // Intentionally drop 2 large responses (> maxSockets) without reading or cancelling their bodies.
+    await transport(`${baseUrl}/large`)
+    await transport(`${baseUrl}/large`)
+
+    // Once unconsumedBodyTimeoutMs elapses, both sockets must be reclaimed so subsequent requests succeed.
+    await new Promise(resolve => setTimeout(resolve, 180))
+    for (let i = 0; i < 3; i += 1) {
+      const res = await transport(`${baseUrl}/ok`, { signal: AbortSignal.timeout(1_000) })
+      expect(await res.text()).toBe('ok')
+    }
+  })
+
+  it('releases sockets immediately when cancelling a gzip-compressed response without an AbortSignal', async () => {
+    const raw = Buffer.alloc(2 * 1024 * 1024)
+    for (let i = 0; i < raw.length; i += 1) raw[i] = (i * 31 + (i >> 3)) & 0xff
+    const compressed = gzipSync(raw)
+    const server = http.createServer((req, res) => {
+      if (req.url === '/gz-large') {
+        res.writeHead(200, {
+          'content-type': 'application/octet-stream',
+          'content-encoding': 'gzip',
+          'content-length': String(compressed.byteLength),
+        })
+        res.end(compressed)
+        return
+      }
+      res.writeHead(200, { 'content-type': 'text/plain', 'content-length': '2' })
+      res.end('ok')
+    })
+    servers.push(server)
+    const baseUrl = await listen(server)
+
+    // Disable safety timers to verify cancel() itself deterministically tears down the raw socket.
+    const transport = createArkmePooledFetch({
+      interactiveMaxSockets: 2,
+      interactiveMaxFreeSockets: 2,
+      unconsumedBodyTimeoutMs: 0,
+      bodyIdleTimeoutMs: 0,
+    })
+    transports.push(transport)
+
+    for (let i = 0; i < 4; i += 1) {
+      const res = await transport(`${baseUrl}/gz-large`, { signal: AbortSignal.timeout(1_000) })
+      await res.body?.cancel()
+    }
+
+    const okRes = await transport(`${baseUrl}/ok`, { signal: AbortSignal.timeout(1_000) })
+    expect(await okRes.text()).toBe('ok')
+  })
+
+  it('reclaims sockets when an active body stalls mid-stream past bodyIdleTimeoutMs, while allowing steady progress', async () => {
+    const timers: Array<ReturnType<typeof setInterval>> = []
+    const server = http.createServer((req, res) => {
+      if (req.url === '/stall') {
+        res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': '1048576' })
+        res.write(Buffer.alloc(1024, 0x42))
+        // Intentionally stall forever after the first chunk.
+        return
+      }
+      if (req.url === '/steady') {
+        res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': '4096' })
+        let sent = 0
+        const iv = setInterval(() => {
+          if (res.destroyed || sent >= 4) {
+            clearInterval(iv)
+            if (!res.destroyed) res.end()
+            return
+          }
+          res.write(Buffer.alloc(1024, 0x43))
+          sent += 1
+        }, 35)
+        timers.push(iv)
+        req.on('close', () => clearInterval(iv))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'text/plain', 'content-length': '2' })
+      res.end('ok')
+    })
+    servers.push(server)
+    const baseUrl = await listen(server)
+
+    const transport = createArkmePooledFetch({
+      interactiveMaxSockets: 2,
+      interactiveMaxFreeSockets: 2,
+      unconsumedBodyTimeoutMs: 5_000,
+      bodyIdleTimeoutMs: 90,
+    })
+    transports.push(transport)
+
+    try {
+      // Steady progress (35ms intervals < 90ms idle budget) must complete cleanly even though total duration > 90ms.
+      const steadyRes = await transport(`${baseUrl}/steady`)
+      expect((await steadyRes.arrayBuffer()).byteLength).toBe(4096)
+
+      // Two stalled streams must fail cleanly on idle timeout and release both pool slots.
+      const stalledReads = [0, 1].map(async () => {
+        const res = await transport(`${baseUrl}/stall`)
+        await expect(res.arrayBuffer()).rejects.toThrow()
+      })
+      await Promise.all(stalledReads)
+
+      // Pool must be completely healthy afterwards.
+      for (let i = 0; i < 3; i += 1) {
+        const res = await transport(`${baseUrl}/ok`, { signal: AbortSignal.timeout(1_000) })
+        expect(await res.text()).toBe('ok')
+      }
+    } finally {
+      for (const iv of timers) clearInterval(iv)
+    }
+  })
+
+  it('destroys req and res promptly when AbortSignal triggers after response headers arrive', async () => {
+    const chunk = Buffer.alloc(64 * 1024, 0x55)
+    const server = http.createServer((req, res) => {
+      if (req.url === '/stream') {
+        res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': String(4 * 1024 * 1024) })
+        let i = 0
+        const push = () => {
+          while (i < 64 && !res.destroyed) {
+            i += 1
+            if (!res.write(chunk)) { res.once('drain', push); return }
+          }
+          if (!res.destroyed) res.end()
+        }
+        push()
+        return
+      }
+      res.writeHead(200, { 'content-type': 'text/plain', 'content-length': '2' })
+      res.end('ok')
+    })
+    servers.push(server)
+    const baseUrl = await listen(server)
+
+    const transport = createArkmePooledFetch({
+      interactiveMaxSockets: 2,
+      interactiveMaxFreeSockets: 2,
+      unconsumedBodyTimeoutMs: 0,
+      bodyIdleTimeoutMs: 0,
+    })
+    transports.push(transport)
+
+    for (let i = 0; i < 4; i += 1) {
+      const ac = new AbortController()
+      const res = await transport(`${baseUrl}/stream`, { signal: ac.signal })
+      ac.abort(new Error('client gone'))
+      await expect(res.arrayBuffer()).rejects.toThrow()
+    }
+
+    const okRes = await transport(`${baseUrl}/ok`, { signal: AbortSignal.timeout(1_000) })
+    expect(await okRes.text()).toBe('ok')
+  })
 })

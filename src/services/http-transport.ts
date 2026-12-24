@@ -35,6 +35,8 @@ export interface ArkmePooledFetch {
 export interface ArkmePooledFetchOptions {
   keepAliveMsecs?: number
   idleSocketTimeoutMs?: number
+  unconsumedBodyTimeoutMs?: number
+  bodyIdleTimeoutMs?: number
   interactiveMaxSockets?: number
   interactiveMaxFreeSockets?: number
   backgroundMaxSockets?: number
@@ -45,6 +47,8 @@ export interface ArkmePooledFetchOptions {
 
 const DEFAULT_KEEP_ALIVE_MSECS = 30_000
 const DEFAULT_IDLE_SOCKET_TIMEOUT_MS = 75_000
+const DEFAULT_UNCONSUMED_BODY_TIMEOUT_MS = 30_000
+const DEFAULT_BODY_IDLE_TIMEOUT_MS = 60_000
 const DEFAULT_INTERACTIVE_MAX_SOCKETS = 12
 const DEFAULT_INTERACTIVE_MAX_FREE_SOCKETS = 8
 const DEFAULT_BACKGROUND_MAX_SOCKETS = 4
@@ -58,6 +62,12 @@ const TRANSIENT_RESET_CODES = new Set([
   'UND_ERR_SOCKET',
   'ERR_SOCKET_CLOSED',
 ])
+
+const unconsumedBodyFinalizer = typeof FinalizationRegistry === 'function'
+  ? new FinalizationRegistry<() => void>(cleanup => {
+      try { cleanup() } catch { /* Best-effort GC cleanup for unconsumed responses. */ }
+    })
+  : undefined
 
 let ipv4FirstConfigured = false
 
@@ -285,6 +295,11 @@ interface SingleAttemptError {
   reusedSocket: boolean
 }
 
+interface SendOnceTimeouts {
+  unconsumedBodyTimeoutMs: number
+  bodyIdleTimeoutMs: number
+}
+
 function sendOnce(
   url: URL,
   method: string,
@@ -293,6 +308,7 @@ function sendOnce(
   agent: http.Agent | https.Agent,
   signal: AbortSignal | undefined,
   lookup: LookupFunction,
+  timeouts: SendOnceTimeouts,
 ): Promise<SingleAttemptResult> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -367,6 +383,7 @@ function sendOnce(
 
       const encoding = (res.headers['content-encoding'] ?? '').toLowerCase().trim()
       const hasEmptyLength = res.headers['content-length']?.trim() === '0'
+      const isEventStreamResponse = (res.headers['content-type'] ?? '').toLowerCase().includes('text/event-stream')
       let bodyStream: Readable = res
       let decompressed = false
       if (!hasEmptyLength && (encoding === 'gzip' || encoding === 'x-gzip')) {
@@ -389,23 +406,155 @@ function sendOnce(
         decompressed = true
       }
 
-      const webStream = Readable.toWeb(bodyStream) as ReadableStream<Uint8Array>
+      const rawWebStream = Readable.toWeb(bodyStream) as ReadableStream<Uint8Array>
+      const swallowStreamError = (): void => {}
+
+      let rawReader: ReadableStreamDefaultReader<Uint8Array> | undefined
+      let consumerStarted = false
+      let bodyFinalized = false
+      let unconsumedTimer: ReturnType<typeof setTimeout> | undefined
+      let bodyIdleTimer: ReturnType<typeof setTimeout> | undefined
+      const finalizerToken = {}
+
+      const clearUnconsumedTimer = (): void => {
+        if (unconsumedTimer !== undefined) {
+          clearTimeout(unconsumedTimer)
+          unconsumedTimer = undefined
+        }
+      }
+
+      const clearBodyIdleTimer = (): void => {
+        if (bodyIdleTimer !== undefined) {
+          clearTimeout(bodyIdleTimer)
+          bodyIdleTimer = undefined
+        }
+      }
+
+      const teardownBodyTracking = (): void => {
+        if (bodyFinalized) return
+        bodyFinalized = true
+        clearUnconsumedTimer()
+        clearBodyIdleTimer()
+        signal?.removeEventListener('abort', onBodyAbort)
+        unconsumedBodyFinalizer?.unregister(finalizerToken)
+      }
+
+      const isUpstreamComplete = (): boolean => (
+        res.complete && (res.readableEnded || req.socket === null)
+      )
+
+      const destroyUpstream = (error?: Error): void => {
+        teardownBodyTracking()
+        if (isUpstreamComplete()) return
+        // Prevent Node from emitting an uncaught 'error' event if no consumer ever attached.
+        if (res.listenerCount('error') === 0) res.on('error', swallowStreamError)
+        if (bodyStream !== res && bodyStream.listenerCount('error') === 0) {
+          bodyStream.on('error', swallowStreamError)
+        }
+        if (bodyStream !== res && !bodyStream.destroyed) bodyStream.destroy(error)
+        if (!res.destroyed) res.destroy(error)
+        if (!req.destroyed) req.destroy(error)
+      }
+
+      const resetBodyIdleTimer = (): void => {
+        clearBodyIdleTimer()
+        if (bodyFinalized || isEventStreamResponse || timeouts.bodyIdleTimeoutMs <= 0) return
+        bodyIdleTimer = setTimeout(() => {
+          destroyUpstream(createAbortError('Response body stalled without progress'))
+        }, timeouts.bodyIdleTimeoutMs)
+        bodyIdleTimer.unref?.()
+      }
 
       const onBodyAbort = (): void => {
-        const abortErr = createAbortError(signal?.reason)
-        res.destroy(abortErr)
-        if (bodyStream !== res) bodyStream.destroy(abortErr)
+        destroyUpstream(createAbortError(signal?.reason))
       }
-      const cleanupBodyAbort = (): void => {
-        signal?.removeEventListener('abort', onBodyAbort)
+
+      // If a decompression transform closes or errors before the raw IncomingMessage ends
+      // (for example, when webStream.cancel() destroys gunzip), tear down res & req so the
+      // underlying keep-alive socket does not stay pinned in agent.sockets.
+      if (bodyStream !== res) {
+        bodyStream.once('close', () => {
+          if (!res.readableEnded && !res.complete) {
+            destroyUpstream()
+          }
+        })
       }
+
+      bodyStream.once('end', teardownBodyTracking)
+      bodyStream.once('close', teardownBodyTracking)
+      bodyStream.once('error', teardownBodyTracking)
+      res.once('close', () => {
+        if (bodyStream === res || bodyStream.destroyed || bodyStream.readableEnded) {
+          teardownBodyTracking()
+        }
+      })
+
       signal?.removeEventListener('abort', onAbort)
       if (signal) {
-        bodyStream.once('end', cleanupBodyAbort)
-        bodyStream.once('close', cleanupBodyAbort)
-        bodyStream.once('error', cleanupBodyAbort)
         if (signal.aborted) onBodyAbort()
         else signal.addEventListener('abort', onBodyAbort, { once: true })
+      }
+
+      // Guard against callers that drop a Response without reading or cancelling its body:
+      // 1) highWaterMark: 0 ensures pull() only runs once a consumer actually starts reading.
+      // 2) unconsumedTimer reclaims pinned sockets if no consumer starts within unconsumedBodyTimeoutMs.
+      // 3) FinalizationRegistry reclaims sockets even earlier once an unread webStream is GC'd.
+      const webStream = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (!consumerStarted) {
+            consumerStarted = true
+            clearUnconsumedTimer()
+            unconsumedBodyFinalizer?.unregister(finalizerToken)
+            rawReader = rawWebStream.getReader()
+          }
+          resetBodyIdleTimer()
+          try {
+            const next = await rawReader!.read()
+            if (next.done) {
+              teardownBodyTracking()
+              controller.close()
+              return
+            }
+            resetBodyIdleTimer()
+            controller.enqueue(next.value)
+          } catch (error) {
+            destroyUpstream(error instanceof Error ? error : undefined)
+            controller.error(error)
+          }
+        },
+        async cancel(reason) {
+          const cancelErr = reason instanceof Error ? reason : undefined
+          teardownBodyTracking()
+          try {
+            if (rawReader !== undefined) await rawReader.cancel(reason)
+            else await rawWebStream.cancel(reason)
+          } catch {
+            // Ignore secondary stream teardown errors on cancel.
+          } finally {
+            if (!isUpstreamComplete()) {
+              destroyUpstream(cancelErr)
+            }
+          }
+        },
+      }, { highWaterMark: 0 })
+
+      if (!bodyFinalized && !isUpstreamComplete()) {
+        unconsumedBodyFinalizer?.register(webStream, () => {
+          if (!consumerStarted && !bodyFinalized && !isUpstreamComplete()) {
+            destroyUpstream(createAbortError('Unconsumed response body was garbage collected'))
+          }
+        }, finalizerToken)
+
+        if (timeouts.unconsumedBodyTimeoutMs > 0) {
+          unconsumedTimer = setTimeout(() => {
+            if (!consumerStarted && !bodyFinalized && !isUpstreamComplete()) {
+              destroyUpstream(createAbortError('Response body was not consumed within timeout'))
+            } else {
+              clearUnconsumedTimer()
+            }
+          }, timeouts.unconsumedBodyTimeoutMs)
+          unconsumedTimer.unref?.()
+        }
       }
 
       resolve({
@@ -435,6 +584,10 @@ function sendOnce(
 export function createArkmePooledFetch(options: ArkmePooledFetchOptions = {}): ArkmePooledFetch {
   const keepAliveMsecs = options.keepAliveMsecs ?? DEFAULT_KEEP_ALIVE_MSECS
   const idleSocketTimeoutMs = options.idleSocketTimeoutMs ?? DEFAULT_IDLE_SOCKET_TIMEOUT_MS
+  const bodyTimeouts: SendOnceTimeouts = {
+    unconsumedBodyTimeoutMs: options.unconsumedBodyTimeoutMs ?? DEFAULT_UNCONSUMED_BODY_TIMEOUT_MS,
+    bodyIdleTimeoutMs: options.bodyIdleTimeoutMs ?? DEFAULT_BODY_IDLE_TIMEOUT_MS,
+  }
   const fallbackFetch = options.fallbackFetch ?? fetch
   const lookup = options.lookup ?? ipv4FirstLookup
 
@@ -508,7 +661,7 @@ export function createArkmePooledFetch(options: ArkmePooledFetchOptions = {}): A
       const agent = currentUrl.protocol === 'https:' ? pools[pool].https : pools[pool].http
       let attemptResult: SingleAttemptResult
       try {
-        attemptResult = await sendOnce(currentUrl, currentMethod, currentHeaders, currentBody, agent, signal, lookup)
+        attemptResult = await sendOnce(currentUrl, currentMethod, currentHeaders, currentBody, agent, signal, lookup, bodyTimeouts)
       } catch (caught) {
         const failure = caught as SingleAttemptError
         const canRetry = !signal?.aborted
@@ -519,7 +672,7 @@ export function createArkmePooledFetch(options: ArkmePooledFetchOptions = {}): A
         if (!canRetry) throw failure.error
         counters[pool].staleRetries += 1
         try {
-          attemptResult = await sendOnce(currentUrl, currentMethod, currentHeaders, currentBody, agent, signal, lookup)
+          attemptResult = await sendOnce(currentUrl, currentMethod, currentHeaders, currentBody, agent, signal, lookup, bodyTimeouts)
         } catch (retryCaught) {
           throw (retryCaught as SingleAttemptError).error
         }

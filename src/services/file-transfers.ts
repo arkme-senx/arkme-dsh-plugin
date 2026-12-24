@@ -2364,14 +2364,27 @@ export class FileTransfers {
         slotAcquired = true
         await this.assertUser(userId, controller.signal)
         const { response, descriptor } = await this.ports.fetchMedia(mediaRef, controller.signal)
-        if (!response.ok || !response.body) throw fail('file-download-failed', '原文件接收失败')
+        if (!response.ok || !response.body) {
+          await response.body?.cancel().catch(() => undefined)
+          throw fail('file-download-failed', '原文件接收失败')
+        }
         const declared = Number(response.headers.get('content-length')) || descriptor.size
-        if (declared > this.policy.maxFileBytes) throw fail('file-download-too-large', '原文件超出本地文件大小限制')
+        if (declared > this.policy.maxFileBytes) {
+          await response.body.cancel().catch(() => undefined)
+          throw fail('file-download-too-large', '原文件超出本地文件大小限制')
+        }
         progress.totalBytes = Math.max(0, declared)
         const hash = createHash('sha256')
         let bytesSinceUserCheck = 0
         let lastUserCheckAt = 0
-        const handle = await open(temporary, 'wx', 0o600)
+        let handle: Awaited<ReturnType<typeof open>>
+        try {
+          handle = await open(temporary, 'wx', 0o600)
+        } catch (error) {
+          await response.body.cancel().catch(() => undefined)
+          throw error
+        }
+        let streamFinished = false
         try {
           for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
             controller.signal.throwIfAborted()
@@ -2387,7 +2400,11 @@ export class FileTransfers {
             hash.update(chunk)
             await handle.write(chunk)
           }
-        } finally { await handle.close() }
+          streamFinished = true
+        } finally {
+          if (!streamFinished) await response.body.cancel().catch(() => undefined)
+          await handle.close()
+        }
         if (!progress.receivedBytes || (declared > 0 && progress.receivedBytes !== declared) || (descriptor.size > 0 && progress.receivedBytes !== descriptor.size)) throw fail('file-download-incomplete', '原文件接收不完整，请重试')
         await this.assertUser(userId, controller.signal)
         const file = await this.stageLocal(

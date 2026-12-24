@@ -63,4 +63,33 @@ describe('authorized media response deadline', () => {
     expect(request.signal().aborted).toBe(true)
     expect(vi.getTimerCount()).toBe(0)
   })
+
+  it('cancels upstream response body if client disconnects right as fetchMedia resolves', async () => {
+    const cancel = vi.fn(async () => undefined)
+    let resolveFetch!: () => void
+    const fetchMedia = vi.fn(async () => {
+      await new Promise<void>(resolve => { resolveFetch = resolve })
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) { controller.enqueue(new Uint8Array([1, 2, 3])) },
+        cancel,
+      })
+      return {
+        response: new Response(stream, { status: 200, headers: { 'content-type': 'image/jpeg' } }),
+        descriptor: { mimeType: 'image/jpeg', fileName: 'photo.jpg' },
+      }
+    })
+    const res = Object.assign(new EventEmitter(), {
+      headersSent: false, writeHead: vi.fn(), end: vi.fn(), destroy: vi.fn(),
+    })
+    const handler = createArkmeMediaHandler({ fetchMedia } as never, {
+      expectedPort: 0, allowNonLoopback: false, temporaryDirectory: '', maxUploadBytes: 1, requestTimeoutMs: 5_000,
+    })
+    const running = handler({ method: 'GET', url: '/media?ref=opaque', headers: {},
+      socket: { remoteAddress: '127.0.0.1' } } as never, res as never)
+    res.emit('close')
+    resolveFetch()
+    await running
+    expect(cancel).toHaveBeenCalledTimes(1)
+    expect(res.writeHead).not.toHaveBeenCalled()
+  })
 })

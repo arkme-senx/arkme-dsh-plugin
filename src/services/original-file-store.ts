@@ -204,8 +204,10 @@ export class OriginalFileStore {
         if (existing)
             return existing;
         const remote = await fetchOriginal();
-        if (!remote.ok || !remote.body)
+        if (!remote.ok || !remote.body) {
+            await remote.body?.cancel().catch(() => undefined);
             throw new ArkmePluginError('original-download-failed', '原文件下载失败，请重试', true, 502);
+        }
         const captured = await this.capture(user, key, remote, expected, signal);
         if (captured === remote) {
             await remote.body.cancel();

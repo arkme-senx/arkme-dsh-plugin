@@ -1009,9 +1009,11 @@ export class ServiceRuntime {
         retryOnStaleSocket: retryOnStaleSocket && !multipart,
       })
       if (path === '/api/public/v1/auth/login-by-pwd' && response.headers.get('X-Jotmo-Auth-Failure') === 'device_verification_required') {
+        await response.body?.cancel().catch(() => undefined)
         throw new ArkmePluginError('device-verification-required', '此设备已取消信任，请使用验证码、扫码或授权方式重新登录', false, 403)
       }
       if (response.status === 401 || (response.status === 403 && (!preserveForbiddenError || response.headers.get('X-Jotmo-Auth-Failure') === 'session_ended'))) {
+        await response.body?.cancel().catch(() => undefined)
         throw new ArkmePluginError(`auth-http-${response.status}`, 'Arkme 登录凭据已失效', false, response.status)
       }
       if (!response.ok) {
@@ -1026,7 +1028,7 @@ export class ServiceRuntime {
         if (preserveHttpError) {
           let errorEnvelope: ArkmeEnvelope<unknown> | undefined
           try { errorEnvelope = await response.json() as ArkmeEnvelope<unknown> }
-          catch { /* Non-JSON upstream failures retain the HTTP fallback below. */ }
+          catch { await response.body?.cancel().catch(() => undefined) /* Non-JSON upstream failures retain the HTTP fallback below. */ }
           const serviceCode = typeof errorEnvelope?.code === 'number' && Number.isFinite(errorEnvelope.code)
             ? errorEnvelope.code
             : undefined
@@ -1045,6 +1047,7 @@ export class ServiceRuntime {
             },
           )
         }
+        await response.body?.cancel().catch(() => undefined)
         throw new ArkmePluginError(
           'arkme-http-error',
           `Arkme 服务返回 HTTP ${response.status}`,
@@ -1163,9 +1166,11 @@ export class ServiceRuntime {
         retryOnStaleSocket: true,
       })
       if (response.status === 401 || response.status === 403) {
+        await response.body?.cancel().catch(() => undefined)
         throw new ArkmePluginError(`auth-http-${response.status}`, 'Arkme 登录凭据已失效', false, response.status)
       }
       if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined)
         const retryAfter = retryAfterMillis(response.headers.get('retry-after'))
         throw new ArkmePluginError(
           'arkme-http-error',
@@ -2280,7 +2285,10 @@ export class ServiceRuntime {
             }
             break
           }
-          if (!response?.ok || !response.body) throw new ArkmePluginError('arko-export-unavailable', '导出服务暂不可用', true, 502)
+          if (!response?.ok || !response.body) {
+            await response?.body?.cancel().catch(() => undefined)
+            throw new ArkmePluginError('arko-export-unavailable', '导出服务暂不可用', true, 502)
+          }
           if (!response.headers.get('content-type')?.startsWith('application/x-ndjson')) {
             // Failed JSON envelopes are small in this protocol. Do not call text()
             // on an unbounded or incorrectly typed upstream body.
