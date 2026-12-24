@@ -21,7 +21,10 @@ describe('chat extension tree pagination', () => {
       : { children: Array.from({ length: 100 }, (_, i) => child(i)), has_more: true, next_after_cursor: after(99) })
     const result = await chat.sourceMessageExtensionContext('source', 'action')
     expect(result.extensions).toHaveLength(125); expect(result.extensionCount).toBe(125); expect(result.nextCursor).toBeUndefined()
-    expect(request.mock.calls[1]![1].after_cursor).toEqual(after(99))
+    expect(request.mock.calls[1]![1].after_cursor).toEqual({
+      child_record_owner_user_id: after(99).child_record_owner_user_id,
+      child_record_uid: after(99).child_record_uid,
+    })
     expect(result.extensions.find(x => x.recordUid === 'child-124')).toMatchObject({ quote, quoteState: 'available', recordOwnerUserId: '6690025278483443577' })
   })
   it('returns one page on request and binds the signed cursor to the account, conversation and original occurrence', async () => {

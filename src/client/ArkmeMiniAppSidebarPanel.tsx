@@ -133,6 +133,7 @@ export function ArkmeMiniAppSidebarPanel({
   }, [])
 
   useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
     const onChanged = (event: Event) => {
       const detail = (event as CustomEvent<CommonGroupsMiniAppChangedDetail | undefined>).detail
       if (

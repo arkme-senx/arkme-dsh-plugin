@@ -3798,6 +3798,7 @@ export function ArkmeSurface({
   const [, setCommonGroupsMiniAppRevision] = useState(0)
   useEffect(() => { setSidebarMiniApp(undefined) }, [conversationKey, authenticatedAccountKey, source?.privacyLocked])
   useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
     const onChanged = (event: Event) => {
       setCommonGroupsMiniAppRevision((r) => r + 1)
       const detail = (event as CustomEvent<CommonGroupsMiniAppChangedDetail | undefined>).detail
