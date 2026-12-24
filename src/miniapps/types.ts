@@ -426,10 +426,19 @@ export interface MiniAppPipelineDeclaration {
 export type MiniAppActivitySpecMode = 'semantic' | 'lifecycle_only'
 export type MiniAppActivityMetricAggMode = 'delta_sum' | 'count' | 'max' | 'last' | 'none'
 
+export interface MiniAppActivityMetricSpecEntry {
+  key: string
+  label?: string
+  unit?: string
+  agg?: MiniAppActivityMetricAggMode
+}
+
+export type MiniAppActivityMetricSpecItem = string | MiniAppActivityMetricSpecEntry
+
 export interface MiniAppActivitySpecEntry {
   kind: string
   label: string
-  metrics?: string[]
+  metrics?: MiniAppActivityMetricSpecItem[]
   metric_keys?: string[]
 }
 
@@ -437,7 +446,7 @@ export interface MiniAppActivityActionSpecEntry {
   kind: string
   label: string
   activity_kind?: string
-  metrics?: string[]
+  metrics?: MiniAppActivityMetricSpecItem[]
   metric_keys?: string[]
 }
 

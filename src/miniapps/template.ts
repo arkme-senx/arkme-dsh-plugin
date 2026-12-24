@@ -42,9 +42,9 @@ description: 在 DSH 中为用户开发符合即我（Arkme）零外网安全规
    - 即我小程序原生支持可选通知与云端定时提醒（聚合到「通知」对话并支持系统推送），**禁止**声称没有通知权限或用「安排」替代小程序提醒。
    - 在 \`manifest.json#permissions\` 中声明 \`{ "scope": "notification:send", "required": false, "default_range": "all", "reason": "..." }\`（**必须 \`required: false\`**，安装默认关闭、拒绝不阻断核心功能）。
    - 启动时先调 \`mp.notification.getPermissionStatus()\`；仅在用户主动点击开启提醒时调 \`mp.notification.requestPermission({ reason })\`；获权后可使用 \`mp.notification.send\`（≤ 3 次/小时、12 条/天）与 \`mp.notification.schedule.{upsert,list,delete}\`（\`once\` / \`daily\` / \`interval >= 30min\`，最多 10 条规则）。
-7. **应用内活动足迹（\`activity:write\` + \`activity_spec\`，默认推荐接入）**：
-   - 在 \`manifest.json#permissions\` 声明可选权限 \`{ "scope": "activity:write", "required": false, "default_range": "all", "reason": "..." }\`（**必须 \`required: false\`**，首次授权默认勾选、用户随时可关，仅本人与私密 Arko 可见）。
-   - 在 \`manifest.json#activity_spec\` 声明 \`{ "spec_version": 1, "mode": "semantic", "activities": [...], "actions": [...] }\`，并在真实业务结果处使用 \`mp?.activity?.begin / emit / end\` 上报结构化动作与结果摘要（严禁上报密码/token/secret 等敏感指标键，兼容旧宿主）。
+7. **应用内活动足迹（\`activity:write\` + \`activity_spec\`，非严格隔离小程序默认必接）**：
+   - 在 \`manifest.json#permissions\` 声明可选权限 \`{ "scope": "activity:write", "required": false, "default_range": "all", "reason": "..." }\`（**必须 \`required: false\`**，运行时为平台基础常开能力，仅本人与私密 Arko 可见；仅 \`privacy_tier: "strict_isolated"\` 豁免且禁止声明）。
+   - 在 \`manifest.json#activity_spec\` 声明 \`{ "spec_version": 1, "mode": "semantic", "activities": [...], "actions": [...] }\`，并在真实业务结果处通过 \`window.mp && window.mp.activity && typeof window.mp.activity.emit === 'function'\` + \`try/catch\` 上报结构化动作与非敏感摘要（兼容旧宿主且防压缩混淆改名，严禁上报聊天正文/手机号/密码/token/secret 等敏感字段，不自建离线补发队列）。
 8. **自愈交付与预览边界**：
    - 每次改动后依次执行 \`tsc --noEmit\` → \`vite build\` → \`npm run verify\`（校验 \`dist/\`），0 报错通过后再进入 WebKit 预览。
    - 注意：\`preview:webkit\` 跑在 \`http://127.0.0.1\`，仅用于验证**布局、主题变量、CSP 响应头与 Mock 桥数据流**；真正的零外网防线（\`arkme-mp://\` scheme、\`WKContentRuleList\`、WebRTC 移除、导航与顶层 SVG 拦截）由 iOS \`MiniAppContainer\` 负责并在 iOS 真机红队回归中验证。
@@ -922,8 +922,14 @@ if (manifest && Array.isArray(manifest.permissions)) {
       const checkKeys = (keys, label) => {
         if (!Array.isArray(keys)) return
         for (const k of keys) {
-          if (typeof k !== 'string' || !ACTIVITY_METRIC_KEY_RE.test(k.trim())) errors.push(\`manifest.json \${label} 含非法指标键: \${String(k)}\`)
-          else if (isForbiddenMetricKey(k.trim())) errors.push(\`manifest.json \${label} 禁止敏感指标键: \${k.trim()}\`)
+          const isObj = Boolean(k && typeof k === 'object' && !Array.isArray(k))
+          const name = typeof k === 'string' ? k.trim() : (isObj && typeof k.key === 'string' ? k.key.trim() : '')
+          const desc = isObj ? JSON.stringify(k) : String(k)
+          if (!name || !ACTIVITY_METRIC_KEY_RE.test(name)) errors.push(\`manifest.json \${label} 含非法指标键: \${desc}\`)
+          else if (isForbiddenMetricKey(name)) errors.push(\`manifest.json \${label} 禁止敏感指标键: \${name}\`)
+          if (isObj && k.agg !== undefined && (typeof k.agg !== 'string' || !ACTIVITY_METRIC_AGG_MODES.has(k.agg.trim()))) {
+            errors.push(\`manifest.json \${label} 含非法聚合模式: \${String(k.agg)}\`)
+          }
         }
       }
       if (spec.activities !== undefined) {
@@ -974,6 +980,8 @@ if (manifest && Array.isArray(manifest.permissions)) {
         }
       }
     }
+  } else if (manifest.privacy_tier !== 'strict_isolated') {
+    warnings.push('manifest.json 尚未声明 activity_spec (mode="semantic") 与 activity:write，发布后小程序「...」菜单将提示待升级兼容「Arko 操作明细复盘」')
   }
   for (const used of detected) {
     if (!declared.has(used)) errors.push(\`代码调用了未在 manifest.json 声明的权限: \${used}\`)
@@ -1024,7 +1032,27 @@ export function generateMiniAppTemplateFiles(options: MiniAppTemplateOptions): R
         required: true,
         reason: '保存你的视图分组与排序偏好',
       },
+      {
+        scope: 'activity:write',
+        required: false,
+        default_range: 'all',
+        reason: '记录个人在小程序内的关键浏览与操作明细，供本人与私密 Arko 复盘',
+      },
     ],
+    activity_spec: {
+      spec_version: 1,
+      mode: 'semantic',
+      actions: [
+        {
+          kind: 'arrangement.list.viewed',
+          label: '查看安排视图',
+          metrics: [
+            { key: 'item_count', label: '安排条数', unit: '条', agg: 'last' },
+            { key: 'view_mode', label: '视图模式', agg: 'none' },
+          ],
+        },
+      ],
+    },
     allowed_external_urls: [],
   }
 
@@ -1142,6 +1170,7 @@ html, body {
     'src/main.tsx': `import { render } from 'preact'
 import { useEffect, useState } from 'preact/hooks'
 import {
+  activityEmit,
   defaultClient,
   onHostEvent,
   queryArrangements,
@@ -1154,13 +1183,36 @@ import './styles/theme.css'
 const mp = {
   events: { on: onHostEvent },
   storage: { get: storageGet },
+  activity: { emit: activityEmit },
   data: {
     arrangement: {
       query: queryArrangements,
     },
   },
 }
-;(window as unknown as { mp: typeof mp }).mp = mp
+declare global {
+  interface Window {
+    mp?: typeof mp
+  }
+}
+window.mp = mp
+
+function trackArrangementView(itemCount: number, mode: string): void {
+  try {
+    if (window.mp && window.mp.activity && typeof window.mp.activity.emit === 'function') {
+      void window.mp.activity
+        .emit({
+          kind: 'arrangement.list.viewed',
+          summary: \`查看安排列表（共 \${itemCount} 条）\`,
+          metrics: { item_count: itemCount, view_mode: mode },
+          metric_agg: { item_count: 'last', view_mode: 'none' },
+        })
+        .catch(() => undefined)
+    }
+  } catch {
+    // 兼容旧宿主或全局暂停场景，绝不阻断主流程
+  }
+}
 
 function App() {
   const [items, setItems] = useState<MiniAppArrangementItem[]>([])
@@ -1168,13 +1220,30 @@ function App() {
 
   useEffect(() => {
     defaultClient.ready()
+    let latestMode = 'list'
     const load = () => {
-      void mp.storage.get({ keys: ['view_mode'] }).then((res) => {
-        if (res.items.view_mode) setViewMode(res.items.view_mode)
-      }).catch(() => undefined)
-      void mp.data.arrangement.query({ limit: 50 }).then((res) => {
-        if (res.items) setItems(res.items)
-      }).catch(() => undefined)
+      const storagePromise = mp.storage
+        .get({ keys: ['view_mode'] })
+        .then((res) => {
+          const storedMode = res.items?.view_mode
+          if (storedMode) {
+            latestMode = storedMode
+            setViewMode(storedMode)
+          }
+          return latestMode
+        })
+        .catch(() => latestMode)
+
+      void mp.data.arrangement
+        .query({ limit: 50 })
+        .then((res) => {
+          setItems(res.items)
+          const count = res.items.length
+          void storagePromise.then((mode) => {
+            trackArrangementView(count, mode)
+          })
+        })
+        .catch(() => undefined)
     }
     load()
     return mp.events.on('data.changed', () => load())
@@ -1261,6 +1330,14 @@ function handleMockBridgeMessage(raw) {
   if (req.method === 'mp.storage.set') {
     for (const [k, v] of Object.entries(req.params?.items ?? {})) storage.set(k, String(v))
     return JSON.stringify({ v: 1, type: 'response', id: req.id, source: 'host', target: 'web', method: req.method, result: { ok: true, data: { bytes_used: 0, key_count: storage.size }, error: null, meta: {} } })
+  }
+  if (req.method === 'mp.activity.emit' || req.method === 'mp.activity.begin' || req.method === 'mp.activity.end') {
+    const data = req.method === 'mp.activity.begin'
+      ? { ok: true, activity_id: 'act_preview_1', queued: true, granted: true }
+      : req.method === 'mp.activity.end'
+        ? { ok: true, activity_id: req.params?.activity_id || 'act_preview_1', queued: true, total_actions: 1, granted: true }
+        : { ok: true, queued: true, seq: 1, granted: true }
+    return JSON.stringify({ v: 1, type: 'response', id: req.id, source: 'host', target: 'web', method: req.method, result: { ok: true, data, error: null, meta: {} } })
   }
   return JSON.stringify({ v: 1, type: 'response', id: req.id, source: 'host', target: 'web', method: req.method, result: { ok: false, data: null, error: { code: 'method_not_found', message: 'Unsupported in preview mock' }, meta: {} } })
 }

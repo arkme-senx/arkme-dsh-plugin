@@ -241,7 +241,7 @@ describe('MiniApp P0 manifest, archive, SVG & verifier', () => {
       expect(report.ok).toBe(true)
       expect(report.errors).toEqual([])
       expect(report.warnings).toEqual([])
-      expect(report.stats.detectedScopes).toEqual(['arrangement:read', 'storage:private'])
+      expect(report.stats.detectedScopes).toEqual(['activity:write', 'arrangement:read', 'storage:private'])
 
       const cliOutput = execFileSync(process.execPath, [path.join(tmp, 'scripts/verify-bundle.mjs'), distDir], {
         encoding: 'utf8',
