@@ -66,10 +66,10 @@ img.arkme-external-ai-icon { object-fit: contain; background: transparent; }
   border: 1px solid var(--ai-line); border-radius: 7px; color: var(--ai-ink);
   background: var(--ai-paper); font: inherit; font-weight: 550; white-space: nowrap; text-decoration: none;
 }
-.arkme-external-ai-dialog :is(button.arkme-external-ai-primary, a.arkme-external-ai-primary) {
+.arkme-external-ai-dialog :is(button.arkme-external-ai-primary, button.arkme-external-ai-remote-cta, a.arkme-external-ai-primary) {
   border-color: var(--ai-ink); background: var(--ai-ink); color: var(--ai-on-ink);
 }
-.arkme-external-ai-dialog :is(button.arkme-external-ai-primary, a.arkme-external-ai-primary):hover { opacity: .85; }
+.arkme-external-ai-dialog :is(button.arkme-external-ai-primary, button.arkme-external-ai-remote-cta, a.arkme-external-ai-primary):hover { opacity: .85; }
 .arkme-external-ai-actions {
   display: flex; flex-wrap: wrap; align-items: center; gap: 9px;
 }

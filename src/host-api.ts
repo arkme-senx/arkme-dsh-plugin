@@ -1587,12 +1587,28 @@ export async function dispatchArkmeHostOperation(
     case 'user-ban.unban': return browserUserBanRecord(await service.unbanPrivateChatUser(
       stringParam(params, 'sourceRef'), stringParam(params, 'remark'), requestSignal,
     ))
-    case 'external-ai.grants.list': return await service.listExternalAiGrants(
-      stringParam(params, 'expectedAccountScope'),
-      params.after === undefined ? '' : stringParam(params, 'after'),
-      requestSignal,
-      params.oauthOnly === true ? { oauthOnly: true } : undefined,
-    )
+    case 'external-ai.grants.list': {
+      const expectedAccountScope = stringParam(params, 'expectedAccountScope')
+      const after = params.after === undefined ? '' : stringParam(params, 'after')
+      const oauthOnly = params.oauthOnly === true
+      const [page, antigravityRemoteStatus] = await Promise.all([
+        service.listExternalAiGrants(
+          expectedAccountScope,
+          after,
+          requestSignal,
+          oauthOnly ? { oauthOnly: true } : undefined,
+        ),
+        !after && !oauthOnly && antigravityRemoteController
+          ? antigravityRemoteController
+            .status(
+              expectedAccountScope,
+              requestSignal ? AbortSignal.any([requestSignal, AbortSignal.timeout(1_000)]) : AbortSignal.timeout(1_000),
+            )
+            .catch(() => undefined)
+          : Promise.resolve(undefined),
+      ])
+      return antigravityRemoteStatus !== undefined ? { ...page, antigravityRemoteStatus } : page
+    }
     case 'external-ai.grants.revoke': return await service.revokeExternalAiGrant(stringParam(params, 'expectedAccountScope'), stringParam(params, 'id'), requestSignal)
     case 'external-ai.oauth.request': return await service.getExternalAiPendingOAuthRequest(stringParam(params, 'expectedAccountScope'), stringParam(params, 'id'), requestSignal)
     case 'external-ai.oauth.decide': return await service.decideExternalAiOAuth(stringParam(params, 'expectedAccountScope'), stringParam(params, 'id'), requiredBooleanParam(params, 'approve'), stringParam(params, 'scope'), stringParam(params, 'expectedCallbackPrefix'), requestSignal)

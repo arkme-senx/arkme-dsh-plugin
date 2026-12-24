@@ -206,16 +206,48 @@ function PanelArrow(props: Pick<DetailPanelLayout, 'arrowPlacement' | 'arrowOffs
 }
 
 
+function quantizeHalfPixel(value: number): number {
+  if (!Number.isFinite(value)) return 0
+  const rounded = Math.round(value * 2) / 2
+  return Object.is(rounded, -0) ? 0 : rounded
+}
+
+function normalizeDetailPanelLayout(layout: DetailPanelLayout): DetailPanelLayout {
+  return {
+    left: quantizeHalfPixel(layout.left),
+    top: quantizeHalfPixel(layout.top),
+    arrowPlacement: layout.arrowPlacement,
+    arrowOffset: quantizeHalfPixel(layout.arrowOffset),
+  }
+}
+
 /** Shared receipt presentation; callers retain their business authority and loading. */
 export function ArkmeReadReceiptPanel({ anchor, label, children, onClose }: {
   anchor: HTMLElement | null; label: string; children: ReactNode; onClose(): void
 }) {
   const panelRef = useRef<HTMLDivElement>(null)
-  const [layout, setLayout] = useState(() => detailPanelLayout(anchor))
+  const [layout, setLayout] = useState(() => normalizeDetailPanelLayout(detailPanelLayout(anchor)))
+  const layoutRef = useRef(layout)
+  const layoutBurstRef = useRef<{ count: number; scheduled: boolean }>({ count: 0, scheduled: false })
   const reposition = useCallback(() => {
-    const next = detailPanelLayout(anchor, panelRef.current)
-    setLayout(current => current.left === next.left && current.top === next.top
-      && current.arrowPlacement === next.arrowPlacement && current.arrowOffset === next.arrowOffset ? current : next)
+    const rawNext = detailPanelLayout(anchor, panelRef.current)
+    if (!Number.isFinite(rawNext.left) || !Number.isFinite(rawNext.top) || !Number.isFinite(rawNext.arrowOffset)) return
+    const next = normalizeDetailPanelLayout(rawNext)
+    const current = layoutRef.current
+    // Do not enqueue same-value updates while other surface updates are pending.
+    if (current.left === next.left && current.top === next.top
+      && current.arrowPlacement === next.arrowPlacement && current.arrowOffset === next.arrowOffset) return
+    const burst = layoutBurstRef.current
+    if (burst.count >= 12) return
+    if (!burst.scheduled) {
+      burst.scheduled = true
+      const reset = () => { burst.count = 0; burst.scheduled = false }
+      if (typeof queueMicrotask === 'function') queueMicrotask(reset)
+      else void Promise.resolve().then(reset)
+    }
+    burst.count += 1
+    layoutRef.current = next
+    setLayout(next)
   }, [anchor])
   useLayoutEffect(() => { reposition() }, [reposition, children])
   useEffect(() => {

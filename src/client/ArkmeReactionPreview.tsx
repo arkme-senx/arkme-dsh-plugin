@@ -18,6 +18,95 @@ import { watchVisibleReactionTarget } from './reaction-visible-target.js'
 
 const button: CSSProperties = { border: `1px solid ${c.border}`, borderRadius: 9, padding: '5px 10px', background: c.base, color: c.text, font: 'inherit', cursor: 'pointer' }
 const row: CSSProperties = { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }
+const SYNC_TOOLBAR_UPDATE_LIMIT = 12
+
+function quantizeHalfPixel(value: number): number {
+  if (!Number.isFinite(value)) return 0
+  const rounded = Math.round(value * 2) / 2
+  return Object.is(rounded, -0) ? 0 : rounded
+}
+
+function normalizeToolbarStyle(style: CSSProperties): CSSProperties {
+  const next: CSSProperties = {}
+  if (typeof style.left === 'number') next.left = quantizeHalfPixel(style.left)
+  else if (style.left !== undefined) next.left = style.left
+  if (typeof style.right === 'number') next.right = quantizeHalfPixel(style.right)
+  else if (style.right !== undefined) next.right = style.right
+  if (typeof style.top === 'number') next.top = quantizeHalfPixel(style.top)
+  else if (style.top !== undefined) next.top = style.top
+  if (typeof style.bottom === 'number') next.bottom = quantizeHalfPixel(style.bottom)
+  else if (style.bottom !== undefined) next.bottom = style.bottom
+  if (typeof style.paddingLeft === 'number') next.paddingLeft = quantizeHalfPixel(style.paddingLeft)
+  if (typeof style.paddingRight === 'number') next.paddingRight = quantizeHalfPixel(style.paddingRight)
+  if (typeof style.paddingTop === 'number') next.paddingTop = quantizeHalfPixel(style.paddingTop)
+  if (typeof style.paddingBottom === 'number') next.paddingBottom = quantizeHalfPixel(style.paddingBottom)
+  return next
+}
+
+function sameToolbarStyle(left: CSSProperties, right: CSSProperties): boolean {
+  return left.left === right.left
+    && left.right === right.right
+    && left.top === right.top
+    && left.bottom === right.bottom
+    && left.paddingLeft === right.paddingLeft
+    && left.paddingRight === right.paddingRight
+    && left.paddingTop === right.paddingTop
+    && left.paddingBottom === right.paddingBottom
+}
+
+function normalizePanelPosition(style: CSSProperties): CSSProperties {
+  const next: CSSProperties = {}
+  if (typeof style.left === 'number') next.left = quantizeHalfPixel(style.left)
+  if (typeof style.top === 'number') next.top = quantizeHalfPixel(style.top)
+  if (typeof style.bottom === 'number') next.bottom = quantizeHalfPixel(style.bottom)
+  if (typeof style.maxHeight === 'number') next.maxHeight = quantizeHalfPixel(style.maxHeight)
+  return next
+}
+
+function samePanelPosition(left: CSSProperties, right: CSSProperties): boolean {
+  return left.left === right.left
+    && left.top === right.top
+    && left.bottom === right.bottom
+    && left.maxHeight === right.maxHeight
+}
+
+function hasFiniteBubbleRect(rect: { left: number; right: number; bottom: number }): boolean {
+  return Number.isFinite(rect.left) && Number.isFinite(rect.right) && Number.isFinite(rect.bottom)
+}
+
+function hasFiniteParentRect(rect: { left: number; top: number }): boolean {
+  return Number.isFinite(rect.left) && Number.isFinite(rect.top)
+}
+
+function hasFiniteReceiptRect(rect: { left: number; right: number; top: number }): boolean {
+  return Number.isFinite(rect.left) && Number.isFinite(rect.right) && Number.isFinite(rect.top)
+}
+
+function reactionViewportEdges(root: HTMLElement): { left: number; right: number } {
+  const viewport = root.closest<HTMLElement>('[data-arkme-width-viewport]')
+  const viewportRect = viewport?.getBoundingClientRect()
+  const rawInnerWidth = typeof window === 'undefined' ? undefined : window.innerWidth
+  const innerWidth = typeof rawInnerWidth === 'number' && Number.isFinite(rawInnerWidth) ? rawInnerWidth : undefined
+  if (viewport && viewportRect && Number.isFinite(viewportRect.left) && Number.isFinite(viewportRect.right)) {
+    // Exclude vertical scrollbar width so placing the toolbar below a bubble
+    // cannot shrink content width while keeping the outer right edge fixed.
+    const clientLeft = Number.isFinite(viewport.clientLeft) ? viewport.clientLeft : 0
+    const clientWidth = Number.isFinite(viewport.clientWidth) ? viewport.clientWidth : 0
+    const contentLeft = clientWidth > 0 ? viewportRect.left + clientLeft : viewportRect.left
+    const contentRight = clientWidth > 0 ? contentLeft + clientWidth : viewportRect.right
+    const rightBound = innerWidth === undefined ? contentRight : Math.min(contentRight, innerWidth)
+    return {
+      left: Math.max(contentLeft, 0) + 8,
+      right: rightBound - 8,
+    }
+  }
+  return { left: 8, right: (innerWidth ?? 0) - 8 }
+}
+
+function scheduleMicrotaskReset(reset: () => void): void {
+  if (typeof queueMicrotask === 'function') queueMicrotask(reset)
+  else void Promise.resolve().then(reset)
+}
 
 export function reactionToolbarPosition(isMe: boolean, box: { left: number; right: number; bottom: number }, parent: { left: number; top: number }, edges: { left: number; right: number }, receipt?: { left: number; right: number; top: number }): CSSProperties {
   const receiptCenter = receipt ? (receipt.left + receipt.right) / 2 : 0
@@ -70,29 +159,95 @@ export function ArkmeReactionPreview({ scope, target, children, isMe = false, op
   const anchor = useRef<HTMLButtonElement>(null)
   const message = useVisibleReactionNotification(scope, target.sourceKey, target.itemUid, reactionPreview.snapshot(target.id)?.groups.map(group => group.key) ?? [])
   const activeAnchor = () => (!standalone ? message.current?.querySelector<HTMLButtonElement>('[data-arkme-reaction-toggle]') : undefined) ?? anchor.current
-  const [toolbar, setToolbar] = useState<CSSProperties>({ ...(isMe ? { right: '100%' } : { left: '100%' }), bottom: 0 })
+  const [toolbar, setToolbar] = useState<CSSProperties>(() => ({ ...(isMe ? { right: '100%' } : { left: '100%' }), bottom: 0 }))
+  const toolbarRef = useRef<CSSProperties>(toolbar)
+  const syncBurstRef = useRef<{ count: number; scheduled: boolean }>({ count: 0, scheduled: false })
   const positionToolbar = useCallback(() => {
+    if (!enabled || standalone) return
     const root = message.current
-    if (!root) return
+    if (!root || root.isConnected === false) return
     const bubble = root.querySelector<HTMLElement>('[data-arkme-message-direction]') ?? root
     const box = bubble.getBoundingClientRect(), parent = root.getBoundingClientRect()
-    const viewport = root.closest<HTMLElement>('[data-arkme-width-viewport]')?.getBoundingClientRect()
-    const next = reactionToolbarPosition(isMe, box, parent, {
-      left: Math.max(viewport?.left ?? 0, 0) + 8,
-      right: Math.min(viewport?.right ?? window.innerWidth, window.innerWidth) - 8,
-    }, root.querySelector<HTMLElement>('[data-arkme-read-receipt-indicator]')?.getBoundingClientRect())
-    setToolbar(current => JSON.stringify(current) === JSON.stringify(next) ? current : next)
-  }, [isMe])
-  useLayoutEffect(() => { positionToolbar() })
+    if (!hasFiniteBubbleRect(box) || !hasFiniteParentRect(parent)) return
+    const edges = reactionViewportEdges(root)
+    if (!Number.isFinite(edges.left) || !Number.isFinite(edges.right)) return
+    const rawReceipt = root.querySelector<HTMLElement>('[data-arkme-read-receipt-indicator]')?.getBoundingClientRect()
+    const receipt = rawReceipt && hasFiniteReceiptRect(rawReceipt) ? rawReceipt : undefined
+    const next = normalizeToolbarStyle(reactionToolbarPosition(isMe, box, parent, edges, receipt))
+    // Do not enqueue same-value updates while other surface updates are pending.
+    if (sameToolbarStyle(toolbarRef.current, next)) return
+    const burst = syncBurstRef.current
+    if (burst.count >= SYNC_TOOLBAR_UPDATE_LIMIT) return
+    if (!burst.scheduled) {
+      burst.scheduled = true
+      scheduleMicrotaskReset(() => {
+        burst.count = 0
+        burst.scheduled = false
+      })
+    }
+    burst.count += 1
+    toolbarRef.current = next
+    setToolbar(next)
+  }, [enabled, standalone, isMe])
   useLayoutEffect(() => {
+    if (!enabled || standalone) return
+    positionToolbar()
     const root = message.current
-    if (!root || typeof ResizeObserver === 'undefined') return
-    const observer = new ResizeObserver(positionToolbar)
-    observer.observe(root)
-    const bubble = root.querySelector('[data-arkme-message-direction]')
-    if (bubble) observer.observe(bubble)
-    return () => observer.disconnect()
-  }, [positionToolbar])
+    if (!root) return
+    const viewport = root.closest('[data-arkme-width-viewport]')
+    const resizeObserver = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(positionToolbar)
+    resizeObserver?.observe(root)
+    if (viewport && viewport !== root) resizeObserver?.observe(viewport)
+    let observedBubble: Element | null = null
+    let observedReceipt: Element | null = null
+    const syncObservedTargets = (): boolean => {
+      const nextBubble = root.querySelector('[data-arkme-message-direction]')
+      const bubbleTarget = nextBubble && nextBubble !== root && nextBubble !== viewport ? nextBubble : null
+      const nextReceipt = root.querySelector('[data-arkme-read-receipt-indicator]')
+      const receiptTarget = nextReceipt && nextReceipt !== root && nextReceipt !== viewport && nextReceipt !== bubbleTarget ? nextReceipt : null
+      let changed = false
+      if (bubbleTarget !== observedBubble) {
+        if (observedBubble) resizeObserver?.unobserve?.(observedBubble)
+        if (bubbleTarget) resizeObserver?.observe(bubbleTarget)
+        observedBubble = bubbleTarget
+        changed = true
+      }
+      if (receiptTarget !== observedReceipt) {
+        if (observedReceipt) resizeObserver?.unobserve?.(observedReceipt)
+        if (receiptTarget) resizeObserver?.observe(receiptTarget)
+        observedReceipt = receiptTarget
+        changed = true
+      }
+      return changed
+    }
+    syncObservedTargets()
+    const mutationObserver = typeof MutationObserver === 'undefined' ? undefined : new MutationObserver(records => {
+      let hasAttributeChange = false
+      let hasRelevantChildList = false
+      for (const record of records) {
+        if (record.type === 'attributes') {
+          hasAttributeChange = true
+          continue
+        }
+        if (record.type === 'childList') {
+          if (record.target instanceof Element && record.target.closest('.arkme-reaction-hover-toolbar')) continue
+          hasRelevantChildList = true
+        }
+      }
+      const targetsChanged = (hasAttributeChange || hasRelevantChildList) ? syncObservedTargets() : false
+      if (hasAttributeChange || targetsChanged) positionToolbar()
+    })
+    mutationObserver?.observe(root, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['data-arkme-read-receipt-indicator', 'data-arkme-message-direction'],
+    })
+    return () => {
+      mutationObserver?.disconnect()
+      resizeObserver?.disconnect()
+    }
+  }, [enabled, standalone, positionToolbar, target.id])
   useLayoutEffect(() => {
     if (!enabled || !openRequested) return
     positionToolbar()
@@ -101,6 +256,7 @@ export function ArkmeReactionPreview({ scope, target, children, isMe = false, op
   }, [enabled, openRequested])
   const panel = useRef<HTMLElement>(null)
   const [position, setPosition] = useState<CSSProperties>({ left: 8, top: 8 })
+  const positionRef = useRef<CSSProperties>(position)
   useLayoutEffect(() => {
     const entry = activeAnchor()
     if (!open || !entry || !panel.current) return
@@ -109,8 +265,11 @@ export function ArkmeReactionPreview({ scope, target, children, isMe = false, op
     const reposition = () => {
       if (!panel.current) return
       const size = panel.current.getBoundingClientRect()
-      const next = reactionPanelPosition(box, size.width, { width: window.innerWidth, height: window.innerHeight }, Math.max(180, size.height || 0))
-      setPosition(current => JSON.stringify(current) === JSON.stringify(next) ? current : next)
+      if (!Number.isFinite(box.left) || !Number.isFinite(box.top) || !Number.isFinite(box.bottom) || !Number.isFinite(size.width)) return
+      const next = normalizePanelPosition(reactionPanelPosition(box, size.width, { width: window.innerWidth, height: window.innerHeight }, Math.max(180, size.height || 0)))
+      if (samePanelPosition(positionRef.current, next)) return
+      positionRef.current = next
+      setPosition(next)
     }
     reposition()
     // The portaled picker owns Escape only while keyboard focus is inside it.

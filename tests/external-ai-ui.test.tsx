@@ -935,3 +935,232 @@ it('connects Today AI via Host clipboard API key handoff + Today deep link, enfo
   expect(ui.root.findByProps({ href: TODAY_DOWNLOAD_URL })).toBeDefined()
   act(() => ui.unmount())
 })
+
+it('hydrates Antigravity remote dispatch card from grants.list without extra mount RPCs and supports 1-click enable, test-dispatch, and deep-link open', async () => {
+  const browser = surfaces(true, undefined, {
+    version: 1,
+    detectTools: vi.fn(async () => ({ codexCli: false, claudeCodeCli: false, antigravityApp: true })),
+  })
+  const manageUrl = 'https://openapi.jotmo.cc/oauth/connections'
+  const deepLink = 'https://app.jiwo.cc/app/miniapp/mp-f1e222aeeeed4138ad0c95f732c518c7?page=task&team_ref=agyp_42_abcdef&ticket_uid=agyt_108_conv1'
+  vi.mocked(callArkme)
+    .mockResolvedValueOnce({
+      grants: [],
+      manageUrl,
+      antigravityRemoteStatus: {
+        supported: true,
+        enabled: false,
+        bridgeState: 'disabled',
+        deviceName: 'Tison-Air',
+        antigravityInstalled: true,
+        antigravityRunning: true,
+        collectorConfigured: false,
+        collectorRunning: false,
+      },
+    })
+    .mockResolvedValueOnce({
+      supported: true,
+      enabled: true,
+      bridgeState: 'online',
+      deviceName: 'Tison-Air',
+      antigravityInstalled: true,
+      antigravityRunning: true,
+      collectorConfigured: true,
+      collectorRunning: true,
+      bot: { botRef: 'bot_42', name: 'Antigravity 开工（Tison-Air）', provider: 'openclaw', status: 'online' },
+    })
+    .mockResolvedValueOnce({
+      status: {
+        supported: true,
+        enabled: true,
+        bridgeState: 'online',
+        deviceName: 'Tison-Air',
+        antigravityInstalled: true,
+        antigravityRunning: true,
+        collectorConfigured: true,
+        collectorRunning: true,
+        bot: { botRef: 'bot_42', name: 'Antigravity 开工（Tison-Air）', provider: 'openclaw', status: 'online' },
+        lastDeepLink: deepLink,
+      },
+      conversationId: 'conv1',
+      miniAppDeepLink: deepLink,
+      ticketUid: 'agyt_108_conv1',
+      taskId: '00112233445566778899aabbccddeeff',
+      deviceName: 'Tison-Air',
+      receiptDelivered: true,
+    })
+
+  let ui!: ReactTestRenderer
+  await act(async () => { ui = create(<ArkmeExternalAi accountScope="prod:42" displayName="林小满" onClose={() => {}} />) })
+  expect(callArkme).toHaveBeenCalledTimes(1)
+
+  act(() => ui.root.findByProps({ 'aria-label': '连接 Antigravity' }).props.onClick())
+  expect(callArkme).toHaveBeenCalledTimes(1)
+  expect(JSON.stringify(ui.toJSON())).toContain('Tison-Air')
+  expect(ui.root.findAllByProps({ className: 'arkme-external-ai-primary' })).toHaveLength(1)
+
+  await act(async () => {
+    ui.root.findByProps({ className: 'arkme-external-ai-remote-cta' }).props.onClick()
+  })
+  expect(callArkme).toHaveBeenLastCalledWith('external-ai.antigravity-remote.enable', { expectedAccountScope: 'prod:42' })
+  expect(JSON.stringify(ui.toJSON())).toContain('在线待命')
+
+  await act(async () => {
+    ui.root.findByProps({ className: 'arkme-external-ai-remote-cta' }).props.onClick()
+  })
+  expect(callArkme).toHaveBeenLastCalledWith('external-ai.antigravity-remote.test-dispatch', { expectedAccountScope: 'prod:42' })
+  expect(JSON.stringify(ui.toJSON())).toContain('查看最近开工对话上下文')
+
+  act(() => {
+    ui.root.findAllByType('button').find(n => n.props.children === '查看最近开工对话上下文')!.props.onClick()
+  })
+  expect((browser as unknown as { open: ReturnType<typeof vi.fn> }).open).toHaveBeenCalledWith(deepLink, '_blank', 'noopener,noreferrer')
+  act(() => ui.unmount())
+
+  // Race guard (F2): a slow focus grants.list resolving AFTER enable() MUST NOT overwrite enabled=true with stale enabled=false
+  let resolveSlowFocusLoad!: (v: unknown) => void
+  vi.mocked(callArkme)
+    .mockResolvedValueOnce({
+      grants: [],
+      manageUrl,
+      antigravityRemoteStatus: {
+        supported: true,
+        enabled: false,
+        bridgeState: 'disabled',
+        deviceName: 'Tison-Air',
+        antigravityInstalled: true,
+        antigravityRunning: true,
+        collectorConfigured: false,
+        collectorRunning: false,
+      },
+    })
+    .mockImplementationOnce((() => new Promise(resolve => { resolveSlowFocusLoad = resolve })) as never)
+    .mockResolvedValueOnce({
+      supported: true,
+      enabled: true,
+      bridgeState: 'online',
+      deviceName: 'Tison-Air',
+      antigravityInstalled: true,
+      antigravityRunning: true,
+      collectorConfigured: true,
+      collectorRunning: true,
+    })
+
+  await act(async () => { ui = create(<ArkmeExternalAi accountScope="prod:42" displayName="林小满" onClose={() => {}} />) })
+  act(() => ui.root.findByProps({ 'aria-label': '连接 Antigravity' }).props.onClick())
+  window.dispatchEvent(new Event('focus'))
+  await act(async () => {
+    ui.root.findByProps({ className: 'arkme-external-ai-remote-cta' }).props.onClick()
+  })
+  expect(JSON.stringify(ui.toJSON())).toContain('在线待命')
+  await act(async () => {
+    resolveSlowFocusLoad({
+      grants: [],
+      manageUrl,
+      antigravityRemoteStatus: {
+        supported: true,
+        enabled: false,
+        bridgeState: 'disabled',
+        deviceName: 'Tison-Air',
+        antigravityInstalled: true,
+        antigravityRunning: true,
+        collectorConfigured: false,
+        collectorRunning: false,
+      },
+    })
+    await Promise.resolve()
+  })
+  expect(JSON.stringify(ui.toJSON())).toContain('在线待命')
+  expect(JSON.stringify(ui.toJSON())).not.toContain('一键开启手机远程开工')
+  act(() => ui.unmount())
+
+  // OpenAPI outage fallback (F3): when grants.list fails, entering Antigravity view loads local status and keeps Disable accessible
+  vi.mocked(callArkme)
+    .mockRejectedValueOnce(new Error('openapi 502'))
+    .mockResolvedValueOnce({
+      supported: true,
+      enabled: true,
+      bridgeState: 'online',
+      deviceName: 'Tison-Air',
+      antigravityInstalled: true,
+      antigravityRunning: true,
+      collectorConfigured: true,
+      collectorRunning: true,
+    })
+    .mockResolvedValueOnce({
+      supported: true,
+      enabled: false,
+      bridgeState: 'disabled',
+      deviceName: 'Tison-Air',
+      antigravityInstalled: true,
+      antigravityRunning: true,
+      collectorConfigured: true,
+      collectorRunning: false,
+    })
+
+  await act(async () => { ui = create(<ArkmeExternalAi accountScope="prod:42" displayName="林小满" onClose={() => {}} />) })
+  await act(async () => {
+    ui.root.findByProps({ 'aria-label': '连接 Antigravity' }).props.onClick()
+  })
+  expect(callArkme).toHaveBeenLastCalledWith('external-ai.antigravity-remote.status', { expectedAccountScope: 'prod:42' }, expect.any(AbortSignal))
+  expect(JSON.stringify(ui.toJSON())).toContain('在线待命')
+  await act(async () => {
+    ui.root.findAllByType('button').find(n => n.props.children === '关闭')!.props.onClick()
+  })
+  expect(callArkme).toHaveBeenLastCalledWith('external-ai.antigravity-remote.disable', { expectedAccountScope: 'prod:42' })
+  expect(JSON.stringify(ui.toJSON())).toContain('已关闭本机手机远程开工')
+
+  // Account switch prop update (R2-F2): switching accountScope on mounted dialog clears old state and hydrates new account's enabled=true from grants.list
+  vi.mocked(callArkme).mockResolvedValueOnce({
+    grants: [],
+    manageUrl,
+    antigravityRemoteStatus: {
+      supported: true,
+      enabled: true,
+      bridgeState: 'online',
+      deviceName: 'Studio-Mac',
+      antigravityInstalled: true,
+      antigravityRunning: true,
+      collectorConfigured: true,
+      collectorRunning: true,
+    },
+  })
+  await act(async () => {
+    ui.update(<ArkmeExternalAi accountScope="prod:99" displayName="新账号" onClose={() => {}} />)
+  })
+  expect(JSON.stringify(ui.toJSON())).toContain('Studio-Mac')
+  expect(JSON.stringify(ui.toJSON())).toContain('试跑一次远程开工')
+  act(() => ui.unmount())
+
+  // Aborted fallback refresh during focus reload (R2-F1): agyRemoteBusy MUST clear so buttons stay enabled after focus recovery!
+  vi.mocked(callArkme)
+    .mockRejectedValueOnce(new Error('initial openapi 502'))
+    .mockImplementationOnce(((_op: string, _params: unknown, signal?: AbortSignal) => new Promise((_resolve, reject) => {
+      signal?.addEventListener('abort', () => reject(new Error('aborted')))
+    })) as never)
+    .mockResolvedValueOnce({
+      grants: [],
+      manageUrl,
+      antigravityRemoteStatus: {
+        supported: true,
+        enabled: false,
+        bridgeState: 'disabled',
+        deviceName: 'Tison-Air',
+        antigravityInstalled: true,
+        antigravityRunning: true,
+        collectorConfigured: false,
+        collectorRunning: false,
+      },
+    })
+
+  await act(async () => { ui = create(<ArkmeExternalAi accountScope="prod:42" displayName="林小满" onClose={() => {}} />) })
+  act(() => ui.root.findByProps({ 'aria-label': '连接 Antigravity' }).props.onClick())
+  // Fallback status RPC is now in-flight (agyRemoteBusy === 'loading'); focus reload aborts it and resolves grants.list!
+  await act(async () => {
+    window.dispatchEvent(new Event('focus'))
+    await Promise.resolve()
+  })
+  const enableBtnAfterAbort = ui.root.findByProps({ className: 'arkme-external-ai-remote-cta' })
+  expect(enableBtnAfterAbort.props.disabled).toBe(false)
+  act(() => ui.unmount())
+})

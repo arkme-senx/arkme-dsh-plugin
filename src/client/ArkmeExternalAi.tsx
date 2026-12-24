@@ -152,6 +152,10 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
   const [connectingLocal, setConnectingLocal] = useState(false)
   const [agyRemoteStatus, setAgyRemoteStatus] = useState<AntigravityRemoteDispatchStatus>()
   const [agyRemoteBusy, setAgyRemoteBusy] = useState<'loading' | 'toggling' | 'testing'>()
+  const agyRemoteMutationSeq = useRef(0)
+  const agyRemoteRefreshSeq = useRef(0)
+  const agyRemoteFallbackTriedForScope = useRef<string | undefined>(undefined)
+  const prevAccountScopeRef = useRef(accountScope)
   const dshEngine = useDesktopDshEngine()
   const isWebMode = dshEngine.runtimeMode === 'web' || dshEngine.localDshSupported === false
   const pendingConsentRef = useRef<PendingNativeConsent | undefined>(undefined)
@@ -198,6 +202,7 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
       loadRequest.current = undefined
     }
     const seq = ++loadSeqRef.current
+    const remoteSeqAtStart = agyRemoteMutationSeq.current
     const controller = new AbortController()
     loadRequest.current = controller
     setLoading(true)
@@ -225,6 +230,12 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
         if (matchedBucket) setView(matchedBucket)
       }
       if (controller.signal.aborted || seq !== loadSeqRef.current) return undefined
+      if (!after) {
+        agyRemoteFallbackTriedForScope.current = undefined
+        if (result.antigravityRemoteStatus !== undefined && agyRemoteMutationSeq.current === remoteSeqAtStart) {
+          setAgyRemoteStatus(result.antigravityRemoteStatus)
+        }
+      }
       setPage(previous => {
         if (after && previous) {
           // Preserve first-page aggregated metadata (apiKeyManageUrl, apiKeyLoadFailed, pendingLocalCleanups, pendingRevokes) across OAuth pagination.
@@ -267,6 +278,13 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
   useEffect(() => {
     const element = dialog.current
     element?.showModal()
+    if (prevAccountScopeRef.current !== accountScope) {
+      prevAccountScopeRef.current = accountScope
+      agyRemoteMutationSeq.current += 1
+      agyRemoteFallbackTriedForScope.current = undefined
+      setAgyRemoteStatus(undefined)
+      setAgyRemoteBusy(prev => prev === 'loading' ? undefined : prev)
+    }
     void load()
     const onReturn = () => {
       if (document.visibilityState === 'visible' && !isWatchingExternalAiAuthorization(accountScope)) void load()
@@ -327,29 +345,50 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
     setShowGrants(true)
   }, [workBuddyGrantId])
 
-  const loadAntigravityRemoteStatus = useCallback(async (signal?: AbortSignal) => {
+  const refreshAntigravityRemoteStatus = useCallback(async (signal?: AbortSignal) => {
     if (isWebMode) return
+    const seqBefore = agyRemoteMutationSeq.current
+    const refreshSeq = ++agyRemoteRefreshSeq.current
+    let claimedLoading = false
+    setAgyRemoteBusy(prev => {
+      if (prev === undefined) {
+        claimedLoading = true
+        return 'loading'
+      }
+      return prev
+    })
     try {
       const next = await callArkme<AntigravityRemoteDispatchStatus>(
         'external-ai.antigravity-remote.status',
         { expectedAccountScope: accountScope },
         signal,
       )
-      if (!signal?.aborted && mountedRef.current && next) {
+      if (!signal?.aborted && mountedRef.current && next && agyRemoteMutationSeq.current === seqBefore) {
+        agyRemoteMutationSeq.current += 1
         setAgyRemoteStatus(next)
       }
     } catch {
-      // Standalone/web tests without the optional local bridge degrade quietly.
+      // Degrade quietly; unknown-state card retains manual retry, enable, and disable controls.
+    } finally {
+      if (mountedRef.current && claimedLoading && agyRemoteRefreshSeq.current === refreshSeq) {
+        setAgyRemoteBusy(prev => prev === 'loading' ? undefined : prev)
+      }
     }
   }, [accountScope, isWebMode])
 
   useEffect(() => {
-    if (isWebMode) return
-    if (view !== 'platforms' && view !== 'antigravity') return
+    // Only invoke fallback local status RPC when OpenAPI grants.list failed (page === undefined)
+    // and the user explicitly opened the Antigravity view, so local remote dispatch remains controllable.
+    if (isWebMode || view !== 'antigravity' || loading || page !== undefined || agyRemoteStatus !== undefined) return
+    if (agyRemoteFallbackTriedForScope.current === accountScope) return
     const controller = new AbortController()
-    void loadAntigravityRemoteStatus(controller.signal)
+    void refreshAntigravityRemoteStatus(controller.signal).finally(() => {
+      if (!controller.signal.aborted) {
+        agyRemoteFallbackTriedForScope.current = accountScope
+      }
+    })
     return () => { controller.abort() }
-  }, [isWebMode, loadAntigravityRemoteStatus, view])
+  }, [accountScope, agyRemoteStatus, isWebMode, loading, page, refreshAntigravityRemoteStatus, view])
 
   const toggleAntigravityRemote = async (enable: boolean) => {
     if (agyRemoteBusy !== undefined) return
@@ -362,6 +401,7 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
         { expectedAccountScope: accountScope },
       )
       if (!mountedRef.current) return
+      agyRemoteMutationSeq.current += 1
       setAgyRemoteStatus(next)
       setFeedback(enable
         ? tr('已开启手机远程开工！专属「Antigravity 开工」助手已就绪，随时在手机即我向它发消息即可让当前电脑开工。')
@@ -386,6 +426,7 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
         { expectedAccountScope: accountScope },
       )
       if (!mountedRef.current) return
+      agyRemoteMutationSeq.current += 1
       setAgyRemoteStatus(result.status)
       if (result.receiptDelivered === false) {
         setError(tr('已在当前电脑创建试跑对话，但向开工助手发送私聊回执未成功（{reason}）。你仍可点击「查看最近开工对话上下文」直接进入该对话。', {
@@ -1307,7 +1348,9 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
                       : agyRemoteStatus.bridgeState === 'connecting'
                         ? tr('连接网关中…')
                         : tr('需重连'))
-                  : tr('未开启')}
+                  : agyRemoteStatus === undefined && !loading && page === undefined
+                    ? tr('状态未知')
+                    : tr('未开启')}
               </span>
             </div>
             <p>{tr('无需建团队或写代码：开启后自动创建专属「Antigravity 开工」助手，手机即我随时发消息让这台电脑新建对话开工，点击回执深链直接进入对应对话查看实时上下文。')}</p>
@@ -1327,10 +1370,33 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
             </ul>
             {agyRemoteStatus?.lastError && <p className="arkme-external-ai-error" role="alert">{agyRemoteStatus.lastError}</p>}
             <div className="arkme-external-ai-actions">
-              {!agyRemoteStatus?.enabled ? (
+              {agyRemoteStatus === undefined && !loading && page === undefined ? <>
                 <button
                   type="button"
-                  className="arkme-external-ai-primary"
+                  className="arkme-external-ai-remote-cta"
+                  disabled={agyRemoteBusy !== undefined}
+                  onClick={() => { void refreshAntigravityRemoteStatus() }}
+                >
+                  {agyRemoteBusy === 'loading' ? tr('正在读取状态…') : tr('重新读取状态')}
+                </button>
+                <button
+                  type="button"
+                  disabled={agyRemoteBusy !== undefined}
+                  onClick={() => { void toggleAntigravityRemote(true) }}
+                >
+                  {agyRemoteBusy === 'toggling' ? tr('正在开启远程开工…') : tr('一键开启手机远程开工')}
+                </button>
+                <button
+                  type="button"
+                  disabled={agyRemoteBusy !== undefined}
+                  onClick={() => { void toggleAntigravityRemote(false) }}
+                >
+                  {agyRemoteBusy === 'toggling' ? tr('正在关闭…') : tr('关闭本机远程开工')}
+                </button>
+              </> : !agyRemoteStatus?.enabled ? (
+                <button
+                  type="button"
+                  className="arkme-external-ai-remote-cta"
                   disabled={agyRemoteBusy !== undefined}
                   onClick={() => { void toggleAntigravityRemote(true) }}
                 >
@@ -1340,7 +1406,7 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
                 {(agyRemoteStatus.bridgeState === 'kicked' || agyRemoteStatus.bridgeState === 'error') && (
                   <button
                     type="button"
-                    className="arkme-external-ai-primary"
+                    className="arkme-external-ai-remote-cta"
                     disabled={agyRemoteBusy !== undefined}
                     onClick={() => { void toggleAntigravityRemote(true) }}
                   >
@@ -1349,7 +1415,7 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
                 )}
                 <button
                   type="button"
-                  className={agyRemoteStatus.bridgeState === 'kicked' || agyRemoteStatus.bridgeState === 'error' ? undefined : 'arkme-external-ai-primary'}
+                  className={agyRemoteStatus.bridgeState === 'kicked' || agyRemoteStatus.bridgeState === 'error' ? undefined : 'arkme-external-ai-remote-cta'}
                   disabled={agyRemoteBusy !== undefined}
                   onClick={() => { void triggerAntigravityTestDispatch() }}
                 >
@@ -1376,6 +1442,13 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
                     {tr('查看最近开工对话上下文')}
                   </button>
                 )}
+                <button
+                  type="button"
+                  disabled={agyRemoteBusy !== undefined}
+                  onClick={() => { void refreshAntigravityRemoteStatus() }}
+                >
+                  {agyRemoteBusy === 'loading' ? tr('刷新中…') : tr('刷新状态')}
+                </button>
                 <button
                   type="button"
                   disabled={agyRemoteBusy !== undefined}

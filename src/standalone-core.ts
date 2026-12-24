@@ -328,6 +328,85 @@ function canFallbackOperationToCloud(operation: unknown, error: NodeJS.ErrnoExce
   return false
 }
 
+async function queryDshAntigravityRemoteStatus(
+  target: DshEngineProxyTarget,
+  routePath: string,
+  expectedAccountScope: string,
+  signal?: AbortSignal,
+): Promise<import('./antigravity-remote-dispatch.js').AntigravityRemoteDispatchStatus | undefined> {
+  if (signal?.aborted) return undefined
+  let parsedOrigin: URL
+  try {
+    parsedOrigin = new URL(target.origin)
+  } catch {
+    return undefined
+  }
+  if (parsedOrigin.protocol !== 'http:') return undefined
+  const payload = Buffer.from(JSON.stringify({
+    operation: 'external-ai.antigravity-remote.status',
+    params: { expectedAccountScope },
+  }), 'utf8')
+  return await new Promise(resolve => {
+    let settled = false
+    const finish = (value: import('./antigravity-remote-dispatch.js').AntigravityRemoteDispatchStatus | undefined) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      resolve(value)
+    }
+    const req = httpRequest({
+      hostname: parsedOrigin.hostname,
+      port: parsedOrigin.port ? Number(parsedOrigin.port) : 80,
+      path: routePath,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': String(payload.byteLength),
+        Origin: parsedOrigin.origin,
+        ...(target.cookieHeader ? { Cookie: target.cookieHeader } : {}),
+      },
+    }, res => {
+      if ((res.statusCode ?? 500) < 200 || (res.statusCode ?? 500) >= 300) {
+        res.resume()
+        finish(undefined)
+        return
+      }
+      const chunks: Buffer[] = []
+      let bytes = 0
+      res.on('data', (chunk: Buffer) => {
+        bytes += chunk.byteLength
+        if (bytes > 128 * 1024) {
+          req.destroy()
+          finish(undefined)
+          return
+        }
+        chunks.push(chunk)
+      })
+      res.on('end', () => {
+        try {
+          const env = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+            ok?: boolean
+            value?: import('./antigravity-remote-dispatch.js').AntigravityRemoteDispatchStatus
+          }
+          finish(env?.ok && env.value ? env.value : undefined)
+        } catch {
+          finish(undefined)
+        }
+      })
+      res.on('error', () => { finish(undefined) })
+    })
+    const onAbort = () => {
+      req.destroy()
+      finish(undefined)
+    }
+    const timer = setTimeout(onAbort, 2_500)
+    signal?.addEventListener('abort', onAbort, { once: true })
+    req.on('error', () => { finish(undefined) })
+    req.end(payload)
+  })
+}
+
 interface PreparedStaticAsset {
   readonly raw: Buffer
   readonly contentType: string
@@ -844,6 +923,10 @@ function createArkmeCoreRuntime(params: {
   }
   antigravityRemoteController?: AntigravityRemoteDispatchController
   initiallyDshConnected?: boolean
+  queryPeerAntigravityRemoteStatus?: (
+    expectedAccountScope: string,
+    signal?: AbortSignal,
+  ) => Promise<import('./antigravity-remote-dispatch.js').AntigravityRemoteDispatchStatus | undefined>
 }): ArkmeCoreRuntime {
   const {
     environment,
@@ -1447,6 +1530,9 @@ function createArkmeCoreRuntime(params: {
   const antigravityRemoteController = webMode
     ? undefined
     : (params.antigravityRemoteController ?? ownedAntigravityRemoteController)
+  if (antigravityRemoteController && params.queryPeerAntigravityRemoteStatus) {
+    antigravityRemoteController.setPeerStatusQuery(params.queryPeerAntigravityRemoteStatus)
+  }
   if (antigravityRemoteController && params.initiallyDshConnected === true) {
     antigravityRemoteController.setYieldedToPeer(true)
   }
@@ -2562,6 +2648,20 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
         ...(options.legacyTeamCodexCleanup ? { legacyTeamCodexCleanup: options.legacyTeamCodexCleanup } : {}),
         ...(options.antigravityRemoteController ? { antigravityRemoteController: options.antigravityRemoteController } : {}),
         initiallyDshConnected: dshTarget !== undefined,
+        queryPeerAntigravityRemoteStatus: async (expectedAccountScope, signal) => {
+          const target = dshTarget
+          if (!target) return undefined
+          try {
+            const parsed = new URL(target.origin)
+            const targetPort = parsed.port ? Number(parsed.port) : (parsed.protocol === 'https:' ? 443 : 80)
+            if (boundPort > 0 && targetPort === boundPort && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')) {
+              return undefined
+            }
+          } catch {
+            return undefined
+          }
+          return await queryDshAntigravityRemoteStatus(target, routePath, expectedAccountScope, signal)
+        },
         ...(runtimeFetchImpl === undefined ? {} : { fetchImpl: runtimeFetchImpl }),
       })
     }
