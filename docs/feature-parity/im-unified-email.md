@@ -1,10 +1,10 @@
-# Arkme即我邮箱（`@arkme.cn`）桌面薄宿主契约 v1
+# Arkme即我邮箱（`@arkme.cn`）桌面薄宿主契约 v2
 
-> 最新编辑时间：2026-12-23 19:48 (UTC-08:00)
+> 最新编辑时间：2026-12-24 01:35 (UTC-08:00)
 
 ## 1. 定位与边界
 - 与 iOS / Android 100% 对齐，复用同一套 `mail-miniapp` 官方系统小程序（`trust_tier="system"`, `system_slug="mail"`, `scope="system:mail"`, `range="all"`）。
-- 桌面端只保留极薄宿主层：`ArkmeMailMiniAppWorkspace`、`desktop-runtime` / `sdk-runtime` / `validator` 注册、静态纯文本 `displayKind === 2` 邮件卡片（单击开 `route="detail"`，回复按钮开 `route="reply"`）、以及 `+ -> 写邮件`、侧栏「即我邮箱」、设置「即我邮箱」入口。
+- 桌面端只保留极薄宿主层：`ArkmeMailMiniAppWorkspace`、`desktop-runtime` / `sdk-runtime` / `validator` 注册、静态纯文本 `displayKind === 2` 邮件卡片（单击开 `route="detail"`，回复按钮开 `route="reply"`）、以及顶部快捷 `+ -> 写邮件`、单聊输入区 `+ -> 邮件`（严格限定 `source?.kind === 'private_chat'`，群聊 `group_chat` 与发给自己不展示）、侧栏「即我邮箱」、设置「即我邮箱」入口。
 
 ## 2. DO NOTs（安全红线）
 - 严禁在聊天流中直接解析或渲染第三方 HTML 邮件。

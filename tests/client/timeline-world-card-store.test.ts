@@ -431,6 +431,11 @@ describe('TimelineWorldCardStore', () => {
       bindGlobals: false,
     })
     try {
+      // Seed c4 with media ref first and advance past loadedTtlMillis so SWR re-fetch includes c4
+      // in the coalesced batch and a null slot triggers revocation image invalidation.
+      store.recordLoaded('prod:1', 'c4', makeItem('c4', { imageRefs: ['revoked-img-1'] }))
+      vi.advanceTimersByTime(5 * 60 * 1000 + 1)
+
       // Simulate 5 cards mounting in DOM order where the bottom two (c4, c5) are in the viewport
       // while c1..c3 are thousands of pixels offscreen above.
       const releases = [
@@ -447,8 +452,6 @@ describe('TimelineWorldCardStore', () => {
       vi.advanceTimersByTime(50)
       expect(batches).toEqual([['c5', 'c4', 'c3']])
 
-      // Seed c4 with media ref first to confirm null slot triggers revocation image invalidation.
-      store.recordLoaded('prod:1', 'c4', makeItem('c4', { imageRefs: ['revoked-img-1'] }))
       batchDeferreds[0]!.resolve([makeItem('c5', { textContent: '视口第一' }), null, makeItem('c3', { textContent: '屏上第三' })])
       await Promise.resolve(); await Promise.resolve()
 
