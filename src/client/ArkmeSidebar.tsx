@@ -106,7 +106,15 @@ import { isSocialSource } from './social-access-store.js'
 import { requirePhoneForSocialAction, isSocialBindingRequired } from './social-action-guard.js'
 import { confirmPhoneBinding } from './social-access-store.js'
 import { conversationWindowRequested, navigateConversationWindow } from './conversation-window.js'
-import { ArkmeCommonGroupsPanel } from './ArkmeCommonGroupsPanel.js'
+import { ArkmeConversationMiniAppStrip } from './ArkmeConversationMiniAppStrip.js'
+import { ArkmeMiniAppSidebarPanel } from './ArkmeMiniAppSidebarPanel.js'
+import {
+  COMMON_GROUPS_MINIAPP_CHANGED_EVENT,
+  COMMON_GROUPS_MINIAPP_DISPLAY_NAME,
+  isCommonGroupsShortcutDismissed,
+  resolveCommonGroupsMiniAppExtensionId,
+  type CommonGroupsMiniAppChangedDetail,
+} from './common-groups-miniapp-config.js'
 import { watchReactionLayoutCorrection, afterMessageVisible } from './reaction-locate-layout.js'
 import { reactionNotifications } from './reaction-notifications.js'
 import { ArkmeReactionPreview, ReactionAddIcon, ArkmeReactionSelections } from './ArkmeReactionPreview.js'
@@ -3783,8 +3791,21 @@ export function ArkmeSurface({
   const privateActions = usePrivateChatActions(authenticatedAccountKey, authenticatedUserId, source, activeConversation, relatedMenuOpen)
   useEffect(() => { if (relatedMenuOpen) directAdmission.refresh() }, [relatedMenuOpen, directAdmission.refresh])
   const [relatedPanelOpen, setRelatedPanelOpen] = useState(false)
-  const [commonGroupsOpen, setCommonGroupsOpen] = useState(false)
-  useEffect(() => { setCommonGroupsOpen(false) }, [conversationKey, authenticatedAccountKey])
+  const [sidebarMiniApp, setSidebarMiniApp] = useState<{ extensionId: string; name: string; iconRef?: string }>()
+  const [, setCommonGroupsMiniAppRevision] = useState(0)
+  useEffect(() => { setSidebarMiniApp(undefined) }, [conversationKey, authenticatedAccountKey, source?.privacyLocked])
+  useEffect(() => {
+    const onChanged = (event: Event) => {
+      setCommonGroupsMiniAppRevision((r) => r + 1)
+      const detail = (event as CustomEvent<CommonGroupsMiniAppChangedDetail | undefined>).detail
+      if (detail?.action === 'uninstalled' && detail.extensionId) {
+        const targetExt = detail.extensionId.trim().toLowerCase()
+        setSidebarMiniApp((curr) => (curr && curr.extensionId.trim().toLowerCase() === targetExt ? undefined : curr))
+      }
+    }
+    window.addEventListener(COMMON_GROUPS_MINIAPP_CHANGED_EVENT, onChanged)
+    return () => window.removeEventListener(COMMON_GROUPS_MINIAPP_CHANGED_EVENT, onChanged)
+  }, [])
   const [relatedState, setRelatedState] = useState<'loading' | ArkmeRelatedRecordingPageState>('loading')
   const [relatedStateMessage, setRelatedStateMessage] = useState('')
   const [relatedError, setRelatedError] = useState('')
@@ -4036,8 +4057,8 @@ export function ArkmeSurface({
     return next
   }, [])
 
-  function activateContextPanel(kind: 'note' | 'members' | 'records' | 'moment' | 'related' | 'common-groups' | 'world') {
-    setCommonGroupsOpen(kind === 'common-groups')
+  function activateContextPanel(kind: 'note' | 'members' | 'records' | 'moment' | 'related' | 'miniapp-sidebar' | 'world') {
+    if (kind !== 'miniapp-sidebar') setSidebarMiniApp(undefined)
     if (kind !== 'note') setDrawer(undefined)
     if (kind !== 'world') setWorldDetail(undefined)
     setGroupMembersOpen(kind === 'members')
@@ -11316,8 +11337,25 @@ export function ArkmeSurface({
     variant={source?.kind === 'private_chat' ? 'direct' : source?.kind === 'group_chat' ? 'group' : 'self'}
     {...(sourceIsChat ? { destination: destinationName } : {})}
     {...(destinationMemberCount === undefined ? {} : { memberCount: destinationMemberCount })}
-    shortcuts={sourceIsChat && source ? <ArkmeConversationArrangements key={`${authenticatedAccountKey}:${source.sourceKey ?? source.sourceRef}`}
-      source={source} accountScope={authenticatedAccountKey ?? ''} active={active && activeConversation} refreshRevision={conversationArrangementRevision} /> : undefined}>
+    shortcuts={sourceIsChat && source ? <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+      <ArkmeConversationArrangements key={`${authenticatedAccountKey}:${source.sourceKey ?? source.sourceRef}`}
+        source={source} accountScope={authenticatedAccountKey ?? ''} active={active && activeConversation} refreshRevision={conversationArrangementRevision} />
+      {source.kind === 'private_chat' && source.privacyLocked !== true && authenticatedAccountKey && <ArkmeConversationMiniAppStrip
+        accountKey={authenticatedAccountKey}
+        active={active && activeConversation}
+        kind="direct"
+        sourceRef={source.sourceRef}
+        {...(sidebarMiniApp ? { activeExtensionId: sidebarMiniApp.extensionId } : {})}
+        onOpenSidebar={(item) => {
+          if (sidebarMiniApp?.extensionId === item.extensionId) {
+            setSidebarMiniApp(undefined)
+            return
+          }
+          activateContextPanel('miniapp-sidebar')
+          setSidebarMiniApp(item)
+        }}
+      />}
+    </div> : undefined}>
     <ArkmeComposerInputStats
       active={activeConversation}
       visible={composerStatsVisible}
@@ -11344,7 +11382,7 @@ export function ArkmeSurface({
     || conversationLocationOpen
     || offlineContextOpen
     || relatedPanelOpen
-    || commonGroupsOpen
+    || sidebarMiniApp !== undefined
     || relatedDetail !== undefined
     || memberMenu !== undefined
     || messageMenu !== undefined
@@ -12650,8 +12688,23 @@ export function ArkmeSurface({
               busy: conversationExport?.status === 'downloading',
               processed: conversationExport?.processed ?? 0,
               invoke: () => { startConversationExport(source) },
-            }, source?.kind === 'private_chat' && source.peerUserId !== undefined && source.peerUserId > 0
-              ? () => activateContextPanel('common-groups') : undefined)]}
+            }, (() => {
+              const commonGroupsExtId = authenticatedAccountKey ? resolveCommonGroupsMiniAppExtensionId(authenticatedAccountKey) : undefined
+              if (
+                source?.kind !== 'private_chat' ||
+                source.privacyLocked === true ||
+                source.peerUserId === undefined ||
+                source.peerUserId <= 0 ||
+                !commonGroupsExtId ||
+                isCommonGroupsShortcutDismissed(authenticatedAccountKey)
+              ) {
+                return undefined
+              }
+              return () => {
+                activateContextPanel('miniapp-sidebar')
+                setSidebarMiniApp({ extensionId: commonGroupsExtId, name: COMMON_GROUPS_MINIAPP_DISPLAY_NAME })
+              }
+            })())]}
               anchor={relatedMenuButtonRef}
               onClose={() => { setRelatedMenuOpen(false) }}
               trigger={{
@@ -13833,9 +13886,19 @@ export function ArkmeSurface({
           </section>
         </div>}
       </section>
-      {activeConversation && commonGroupsOpen && source?.kind === 'private_chat' && <ArkmeCommonGroupsPanel
-        key={`${authenticatedAccountKey}:${conversationKey}`} source={source} returnFocusRef={relatedMenuButtonRef}
-        onClose={() => setCommonGroupsOpen(false)} onOpen={target => { activateSource(target); setCommonGroupsOpen(false) }} />}
+      {activeConversation && sidebarMiniApp !== undefined && source?.kind === 'private_chat' && source.privacyLocked !== true && authenticatedAccountKey && <ArkmeMiniAppSidebarPanel
+        key={`${authenticatedAccountKey}:${conversationKey}:${sidebarMiniApp.extensionId}`}
+        accountKey={authenticatedAccountKey}
+        extensionId={sidebarMiniApp.extensionId}
+        title={sidebarMiniApp.name}
+        conversationContext={{ kind: 'direct', sourceRef: source.sourceRef, ...(source.displayName ? { titleHint: source.displayName } : {}) }}
+        returnFocusRef={relatedMenuButtonRef}
+        onClose={() => setSidebarMiniApp(undefined)}
+        onOpenConversationSource={(target, dismiss) => {
+          activateSource(target)
+          if (dismiss) setSidebarMiniApp(undefined)
+        }}
+      />}
       {activeConversation && relatedPanelOpen && source?.kind === 'private_chat' && <RelatedRecordingsPanel
         contactName={source.displayName}
         {...(source.avatarRef === undefined ? {} : { contactAvatarRef: source.avatarRef })}

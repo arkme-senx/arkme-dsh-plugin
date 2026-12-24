@@ -1,4 +1,5 @@
 // PARITY_SPEC: docs/feature-parity/miniapp-entity-platform.md
+// PARITY_SPEC: docs/feature-parity/common-groups-miniapp.md (跨端对齐必读：桌面端侧边栏对话上下文、mp.conversation.listCommonGroups 与 open_common_group 不透明令牌)
 // PARITY_SPEC: docs/feature-parity/statistics-miniapp-platform.md (跨端对齐必读：官方即我统计小程序免弹窗授权、mp.data.stats.* 含 keywordRecords 与实时主题桥接)
 // PARITY_SPEC: docs/feature-parity/miniapp-desktop-responsive.md (跨端对齐必读：桌面端单一真相源布局适配器、mp.device.getInfo/getLayout/layout.changed 与宽屏注入)
 // PARITY_SPEC: docs/feature-parity/miniapp-native-ui.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
@@ -60,6 +61,9 @@ import {
   classifyMiniAppViewportSizeClass,
   isMiniAppAllOnlyGrantScope,
   MINIAPP_VIEWPORT_BREAKPOINTS,
+  type DesktopMiniAppCommonGroupTarget,
+  type DesktopMiniAppConversationContext,
+  type MiniAppConversationKind,
   type MiniAppDisplayDeclaration,
   type MiniAppManifestV0,
   type MiniAppNotificationRecord,
@@ -68,6 +72,7 @@ import {
   type MiniAppPrivacyTier,
   type MiniAppTrustTier,
 } from './types.js'
+import type { ArkmeSourceItem } from '../types.js'
 import type { DesktopMiniAppChatArchiveBridge } from './chat-import-host-bridge.js'
 import {
   SystemAccountBridgeError,
@@ -229,6 +234,10 @@ export interface DesktopMiniAppBridgeCallResult {
   openFileTransfer?: true
   /** Validated record UID when host handles mp.ui.openEvidence({ kind: 'record', uid }) via Desktop record detail drawer. */
   openEvidenceRecordUid?: string
+  /** Resolved conversation source item when host handles mp.host.dispatchAction({ action: 'open_common_group' }). */
+  openConversationSource?: ArkmeSourceItem
+  /** Whether the host should dismiss/close the sidebar/sheet after handling a host action. */
+  dismissAfterAction?: boolean
 }
 
 export interface DesktopMiniAppPullResult {
@@ -271,6 +280,8 @@ export interface DesktopMiniAppSessionSummary {
   pendingCapabilityUpgrades?: string[]
   staticAuditIssues?: MiniAppAuditIssue[]
   launchParams?: Record<string, string>
+  conversationKind?: MiniAppConversationKind
+  conversationTitleHint?: string
   createdAt: number
 }
 
@@ -438,6 +449,10 @@ interface DesktopMiniAppSessionInternal extends DesktopMiniAppSessionSummary {
   archiveMediaRefToToken: Map<string, string>
   archiveMediaControllers: Set<AbortController>
   taskFormOpenTimestamps: number[]
+  conversationContext?: DesktopMiniAppConversationContext
+  commonGroupTokens: Map<string, DesktopMiniAppCommonGroupTarget>
+  commonGroupTokenByUid: Map<string, string>
+  commonGroupCursors: Map<string, string>
 }
 
 export interface DesktopMiniAppActivityReporter {
@@ -579,6 +594,8 @@ export interface ArkmeDesktopMiniAppRuntimeOptions {
   chatArchiveBridge?: DesktopMiniAppChatArchiveBridge
   /** Optional host bridge for verified `trust_tier="system"` `account-devices` System MiniApp. */
   systemAccountBridge?: DesktopMiniAppSystemAccountBridge
+  /** Optional host callback resolving a verified common-group target into a navigable ArkmeSourceItem (personal or team-delegated). */
+  resolveCommonGroupTarget?: (target: DesktopMiniAppCommonGroupTarget, signal?: AbortSignal) => Promise<ArkmeSourceItem>
   /** Bounded wait for flushing pending activity ledger events during `close()` (default 1500ms). */
   shutdownFlushTimeoutMs?: number
 }
@@ -3053,6 +3070,7 @@ export function buildDesktopBridgeScript(
         pickContext: function () { return call('mp.conversation.pickContext', {}); },
         listSpaces: function (p) { return call('mp.conversation.listSpaces', p || {}); },
         listMembers: function (p) { return call('mp.conversation.listMembers', p || {}); },
+        listCommonGroups: function (p) { return call('mp.conversation.listCommonGroups', p || {}); },
         collection: {
           upsert: function (p) { return call('mp.conversation.collection.upsert', p || {}); },
           delete: function (p) { return call('mp.conversation.collection.delete', p || {}); },
@@ -4131,6 +4149,7 @@ export class ArkmeDesktopMiniAppRuntime {
     version?: string
     launchSource?: string
     launchParams?: Record<string, unknown>
+    conversationContext?: DesktopMiniAppConversationContext
   }): Promise<DesktopMiniAppSessionSummary> {
     const resolvedDir = realpathSync(input.distDir)
     const manifestPath = path.join(resolvedDir, 'manifest.json')
@@ -4219,6 +4238,8 @@ export class ArkmeDesktopMiniAppRuntime {
       // Non-fatal: local preview should never fail because static audit threw
     }
 
+    const validatedConversationContext = this.validateManifestConversationContext(manifest, input.conversationContext)
+
     // First-time open never auto-grants; reopening the same installation restores previously confirmed grants.
     return this.registerSession(port, {
       sourceKind: 'local',
@@ -4244,6 +4265,7 @@ export class ArkmeDesktopMiniAppRuntime {
       ...(userId > 0 ? { userId } : {}),
       ...(staticAuditIssues ? { staticAuditIssues } : {}),
       ...(launchParams ? { launchParams } : {}),
+      ...(validatedConversationContext ? { conversationContext: validatedConversationContext } : {}),
       permissions: normalizedPermissions,
     })
   }
@@ -4397,6 +4419,7 @@ export class ArkmeDesktopMiniAppRuntime {
     shareRef?: string
     launchSource?: string
     launchParams?: Record<string, unknown>
+    conversationContext?: DesktopMiniAppConversationContext
     signal?: AbortSignal
   }): Promise<DesktopMiniAppSessionSummary> {
     const requestedExtensionId = input.extensionId?.trim() ?? ''
@@ -4692,6 +4715,7 @@ export class ArkmeDesktopMiniAppRuntime {
     const pendingCapabilityUpgrades = resolved.pending_capability_upgrades !== undefined
       ? (normalizePendingCapabilityUpgrades(resolved.pending_capability_upgrades) ?? [])
       : (platformCapabilities !== undefined ? [] : undefined)
+    const validatedConversationContext = this.validateManifestConversationContext(manifest, input.conversationContext)
     return this.registerSession(port, {
       sourceKind: 'cloud',
       extensionId,
@@ -4719,6 +4743,7 @@ export class ArkmeDesktopMiniAppRuntime {
       ...(manifestActionMetricAgg === undefined ? {} : { manifestActionMetricAgg }),
       ...(userId > 0 ? { userId } : {}),
       ...(launchParams ? { launchParams } : {}),
+      ...(validatedConversationContext ? { conversationContext: validatedConversationContext } : {}),
       ...(input.shareRef?.trim() ? { shareRef: input.shareRef.trim() } : {}),
       ...(platformCapabilities ? { platformCapabilities } : {}),
       ...(pendingCapabilityUpgrades !== undefined ? { pendingCapabilityUpgrades } : {}),
@@ -5480,6 +5505,8 @@ export class ArkmeDesktopMiniAppRuntime {
         'mp.data.dingtalkArchive.query', 'mp.data.dingtalkArchive.manage',
         'mp.importJob.pickDirectory', 'mp.importJob.pickPackage', 'mp.importJob.start',
         'mp.importJob.list', 'mp.importJob.pause', 'mp.importJob.resume', 'mp.importJob.cancel',
+        'mp.conversation.getContext', 'mp.conversation.getMountSettings', 'mp.conversation.listCommonGroups',
+        'mp.host.getSupportedActions', 'mp.host.dispatchAction',
         'mp.surface.refresh',
         ...(session.trustTier === 'system'
           ? [
@@ -5823,10 +5850,122 @@ export class ArkmeDesktopMiniAppRuntime {
       }
     }
     if (method === 'mp.host.getSupportedActions') {
-      return okReply({ actions: [] })
+      const actions: string[] = []
+      const convCtx = session.conversationContext
+      if (
+        convCtx &&
+        (convCtx.kind === 'direct' || convCtx.kind === 'team_channel') &&
+        typeof convCtx.chatSessionUid === 'string' &&
+        convCtx.chatSessionUid.trim() !== '' &&
+        this.hasCommonGroupsBridgeGrant(session)
+      ) {
+        actions.push('open_common_group')
+      }
+      return okReply({ actions })
     }
     if (method === 'mp.host.dispatchAction') {
-      return errReply('bridge_unsupported', `当前桌面预览容器未绑定 ${method} 宿主处理器`)
+      const action = typeof params.action === 'string' ? params.action.trim() : ''
+      if (action === 'open_common_group') {
+        if (!session.grantsConfirmed && session.permissions.length > 0) {
+          return errReply('permission_denied', '请先完成小程序权限确认后再打开共同群聊')
+        }
+        if (!this.hasCommonGroupsBridgeGrant(session)) {
+          return errReply('permission_denied', '缺少打开共同群聊所需的 conversation:mount 与 chat:common_groups.read 权限')
+        }
+        const convCtx = session.conversationContext
+        if (!convCtx || (convCtx.kind !== 'direct' && convCtx.kind !== 'team_channel') || !convCtx.chatSessionUid?.trim()) {
+          return errReply('invalid_request', '当前会话未绑定私聊或团队双向通道上下文')
+        }
+        const payloadObj = isPlainObject(params.payload) ? params.payload : {}
+        const groupToken = typeof payloadObj.group_token === 'string' ? payloadObj.group_token.trim() : ''
+        if (!groupToken) {
+          return errReply('invalid_request', 'open_common_group 需要非空 group_token')
+        }
+        const target = session.commonGroupTokens.get(groupToken)
+        if (!target) {
+          return errReply('not_found', '共同群聊令牌无效或已过期，请刷新列表后重试')
+        }
+        if (typeof this.options.resolveCommonGroupTarget !== 'function') {
+          return errReply('bridge_unsupported', '当前桌面容器未注册共同群聊导航处理器')
+        }
+        const dismiss = params.dismiss !== false
+        const rawChatUid = convCtx.chatSessionUid.trim()
+        const hostChatUid = convCtx.kind === 'team_channel' && !rawChatUid.startsWith('team_conv:')
+          ? `team_conv:${rawChatUid}`
+          : rawChatUid
+        // F1: Live re-verification against the bound conversation before navigating so
+        // revoked/departed groups always follow the `removed` contract rather than trusting stale cache.
+        const verifyRes = await this.options.runtimeInvoke(
+          {
+            installation_id: session.installationId,
+            extension_id: session.extensionId,
+            version: session.version,
+            web_sha256: session.webSha256,
+            operation_id: 'queryCommonGroups',
+            input: {
+              chat_session_uid: hostChatUid,
+              ...(convCtx.kind === 'team_channel' && convCtx.teamSide ? { team_side: convCtx.teamSide } : {}),
+              known_group_uids: [target.chatSessionUid],
+            },
+            request_id: `dsh_${randomBytes(12).toString('hex')}`,
+          },
+          input.signal,
+        )
+        if (!verifyRes.ok) {
+          if (verifyRes.code === 'not_found' || verifyRes.code === 'forbidden' || verifyRes.code === 'permission_denied') {
+            session.commonGroupTokens.delete(groupToken)
+            session.commonGroupTokenByUid.delete(target.chatSessionUid)
+            return okReply({ accepted: false, status: 'removed', data: { status: 'removed' } })
+          }
+          return errReply(verifyRes.code || 'handler_error', verifyRes.message || '校验共同群聊资格失败')
+        }
+        const verifyObj = isPlainObject(verifyRes.result) ? verifyRes.result : {}
+        const removedUidSet = new Set(
+          (Array.isArray(verifyObj.removed) ? verifyObj.removed : [])
+            .filter((entry): entry is string => typeof entry === 'string')
+            .map((entry) => entry.trim()),
+        )
+        const verifyItems = Array.isArray(verifyObj.items) ? verifyObj.items : []
+        const matchedRaw = verifyItems.find(
+          (entry) => isPlainObject(entry) && typeof entry.chat_session_uid === 'string' && entry.chat_session_uid.trim() === target.chatSessionUid,
+        )
+        if (!matchedRaw || !isPlainObject(matchedRaw) || removedUidSet.has(target.chatSessionUid)) {
+          session.commonGroupTokens.delete(groupToken)
+          session.commonGroupTokenByUid.delete(target.chatSessionUid)
+          return okReply({ accepted: false, status: 'removed', data: { status: 'removed' } })
+        }
+        const parsedTarget = this.parseCommonGroupItem(matchedRaw, groupToken)
+        if (!parsedTarget) {
+          session.commonGroupTokens.delete(groupToken)
+          session.commonGroupTokenByUid.delete(target.chatSessionUid)
+          return okReply({ accepted: false, status: 'removed', data: { status: 'removed' } })
+        }
+        session.commonGroupTokens.set(groupToken, parsedTarget.target)
+        try {
+          const resolvedSource = await this.options.resolveCommonGroupTarget(parsedTarget.target, input.signal)
+          return {
+            ...okReply({ accepted: true, status: 'opened', data: { status: 'opened' } }),
+            openConversationSource: resolvedSource,
+            dismissAfterAction: dismiss,
+          }
+        } catch (error) {
+          const errObj = error && typeof error === 'object'
+            ? (error as { code?: unknown; httpStatus?: unknown; upstreamStatus?: unknown; status?: unknown })
+            : undefined
+          const errCode = typeof errObj?.code === 'string' ? errObj.code : ''
+          const statusCode = Number(errObj?.httpStatus ?? errObj?.upstreamStatus ?? errObj?.status ?? 0)
+          if (
+            errCode !== 'common-group-lookup-truncated' &&
+            (statusCode === 403 || statusCode === 404 || errCode === 'common-group-not-found' || errCode === 'not-found' || errCode === 'forbidden')
+          ) {
+            session.commonGroupTokens.delete(groupToken)
+            session.commonGroupTokenByUid.delete(target.chatSessionUid)
+            return okReply({ accepted: false, status: 'removed', data: { status: 'removed' } })
+          }
+          return errReply('handler_error', error instanceof Error ? error.message : '打开共同群聊失败')
+        }
+      }
+      return errReply('bridge_unsupported', `当前桌面容器不支持宿主动作: ${action || method}`)
     }
     if (method === 'mp.ui.openEvidence') {
       const kind = typeof params.kind === 'string' ? params.kind.trim() : ''
@@ -6588,10 +6727,54 @@ export class ArkmeDesktopMiniAppRuntime {
       return errReply('bridge_unsupported', '一期多人联机房间暂仅支持在即我 iOS 客户端内使用，桌面预览模式仅支持单机与大厅预览')
     }
     if (method === 'mp.conversation.getContext') {
-      return okReply({ mounted_in_conversation: false, space_id: '', conversation_kind: '', title_hint: '' })
+      const convCtx = session.conversationContext
+      if (convCtx && (convCtx.kind === 'direct' || convCtx.kind === 'group' || convCtx.kind === 'quick_note' || convCtx.kind === 'team_channel')) {
+        return okReply({
+          mounted_in_conversation: true,
+          entry_mode: convCtx.isStandaloneEntry ? 'standalone' : 'conversation',
+          can_pick_context: Boolean(convCtx.isStandaloneEntry),
+          space_id: '',
+          extension_id: session.extensionId,
+          conversation_kind: convCtx.kind,
+          ...(convCtx.teamSide ? { viewer_side: convCtx.teamSide } : {}),
+          title_hint: convCtx.titleHint ?? '',
+          launch_params: session.launchParams ?? {},
+        })
+      }
+      return okReply({
+        mounted_in_conversation: false,
+        entry_mode: 'standalone',
+        can_pick_context: false,
+        space_id: '',
+        extension_id: session.extensionId,
+        conversation_kind: '',
+        title_hint: '',
+        launch_params: session.launchParams ?? {},
+      })
+    }
+    if (method === 'mp.conversation.getMountSettings') {
+      if (!session.grantsConfirmed && session.permissions.length > 0) {
+        return errReply('permission_denied', '请先完成小程序权限确认')
+      }
+      if (!this.authoritativeGrantsForSession(session).some((g) => g.scope === 'conversation:mount')) {
+        return errReply('permission_denied', '未授予 conversation:mount 权限')
+      }
+      try {
+        const raw = await this.options.extensionPost<Record<string, unknown>>(
+          '/api/v1/miniapps/conversation-mounts/get',
+          { extension_id: session.extensionId },
+          input.signal,
+        )
+        return okReply(raw)
+      } catch (error) {
+        return errReply('handler_error', error instanceof Error ? error.message : '读取对话挂载设置失败')
+      }
+    }
+    if (method === 'mp.conversation.listCommonGroups') {
+      return await this.handleConversationListCommonGroups(session, id, params, input.signal)
     }
     if (method.startsWith('mp.conversation.')) {
-      return errReply('bridge_unsupported', '桌面独立预览模式未绑定具体私聊或群聊空间，请在即我对话底部挂载后体验成员实时协同')
+      return errReply('bridge_unsupported', '当前桌面容器暂不支持该对话桥接能力')
     }
 
     return errReply('method_not_found', `Desktop preview does not support bridge method: ${method}`)
@@ -7147,7 +7330,7 @@ export class ArkmeDesktopMiniAppRuntime {
     isolatedPort: number,
     input: Omit<
       DesktopMiniAppSessionInternal,
-      'sessionId' | 'previewUrl' | 'createdAt' | 'activeVisits' | 'pendingEarlyCloses' | 'closedVisitIds' | 'activeActivities' | 'latestActivityByVisit' | 'localKV' | 'localOnlyKV' | 'localCollections' | 'localCollectionSeq' | 'localNotifications' | 'localNotificationRules' | 'notificationPromptDismissedInSession' | 'proxiedAvatars' | 'proxiedAvatarBytes' | 'proxiedAvatarHandles' | 'failedAvatarAt' | 'inFlightAvatars' | 'archiveMediaRefs' | 'archiveMediaRefToToken' | 'archiveMediaControllers' | 'taskFormOpenTimestamps'
+      'sessionId' | 'previewUrl' | 'createdAt' | 'activeVisits' | 'pendingEarlyCloses' | 'closedVisitIds' | 'activeActivities' | 'latestActivityByVisit' | 'localKV' | 'localOnlyKV' | 'localCollections' | 'localCollectionSeq' | 'localNotifications' | 'localNotificationRules' | 'notificationPromptDismissedInSession' | 'proxiedAvatars' | 'proxiedAvatarBytes' | 'proxiedAvatarHandles' | 'failedAvatarAt' | 'inFlightAvatars' | 'archiveMediaRefs' | 'archiveMediaRefToToken' | 'archiveMediaControllers' | 'taskFormOpenTimestamps' | 'commonGroupTokens' | 'commonGroupTokenByUid' | 'commonGroupCursors'
     >,
     options?: { excludeFromLatest?: boolean },
   ): DesktopMiniAppSessionSummary {
@@ -7180,6 +7363,9 @@ export class ArkmeDesktopMiniAppRuntime {
       archiveMediaRefToToken: new Map(),
       archiveMediaControllers: new Set(),
       taskFormOpenTimestamps: [],
+      commonGroupTokens: new Map(),
+      commonGroupTokenByUid: new Map(),
+      commonGroupCursors: new Map(),
     }
     this.sessions.set(sessionId, session)
     if (!options?.excludeFromLatest) {
@@ -7223,6 +7409,10 @@ export class ArkmeDesktopMiniAppRuntime {
       ...(s.pendingCapabilityUpgrades !== undefined ? { pendingCapabilityUpgrades: s.pendingCapabilityUpgrades } : {}),
       ...(s.staticAuditIssues && s.staticAuditIssues.length > 0 ? { staticAuditIssues: s.staticAuditIssues } : {}),
       ...(s.launchParams ? { launchParams: s.launchParams } : {}),
+      ...(s.conversationContext ? {
+        conversationKind: s.conversationContext.kind,
+        ...(s.conversationContext.titleHint ? { conversationTitleHint: s.conversationContext.titleHint } : {}),
+      } : {}),
       createdAt: s.createdAt,
     }
   }
@@ -7249,6 +7439,245 @@ export class ArkmeDesktopMiniAppRuntime {
     session.archiveMediaControllers.clear()
     session.archiveMediaRefs.clear()
     session.archiveMediaRefToToken.clear()
+    session.commonGroupTokens.clear()
+    session.commonGroupTokenByUid.clear()
+    session.commonGroupCursors.clear()
+  }
+
+  private hasCommonGroupsBridgeGrant(session: DesktopMiniAppSessionInternal): boolean {
+    const grants = this.authoritativeGrantsForSession(session)
+    const hasMount = grants.some((g) => g.scope === 'conversation:mount')
+    const hasRead = grants.some((g) => g.scope === 'chat:common_groups.read' && g.range === 'all')
+    return hasMount && hasRead
+  }
+
+  private validateManifestConversationContext(
+    manifest: Record<string, unknown>,
+    requested?: DesktopMiniAppConversationContext,
+  ): DesktopMiniAppConversationContext | undefined {
+    if (!requested) return undefined
+    const conv = manifest.conversation
+    const rawKinds = isPlainObject(conv) && Array.isArray(conv.supported_kinds) ? conv.supported_kinds : []
+    const supportedKinds = rawKinds
+      .filter((k): k is string => typeof k === 'string')
+      .map((k) => k.trim())
+      .filter((k) => k !== '')
+    if (!supportedKinds.includes(requested.kind)) {
+      const err = new Error(`该小程序未声明支持 ${requested.kind} 对话挂载上下文`) as Error & { code?: string; httpStatus?: number }
+      err.code = 'miniapp-conversation-kind-unsupported'
+      err.httpStatus = 400
+      throw err
+    }
+    return requested
+  }
+
+  private parseCommonGroupItem(
+    rawItem: Record<string, unknown>,
+    token: string,
+  ): { target: DesktopMiniAppCommonGroupTarget; safeItem: Record<string, unknown> } | undefined {
+    const uid = typeof rawItem.chat_session_uid === 'string' ? rawItem.chat_session_uid.trim() : ''
+    if (!uid) return undefined
+    const title = typeof rawItem.title === 'string' ? rawItem.title.trim() : ''
+    const memberCount = typeof rawItem.member_count === 'number' && Number.isFinite(rawItem.member_count)
+      ? Math.max(0, Math.trunc(rawItem.member_count))
+      : 0
+    const hasPersonalMembership = rawItem.has_personal_membership === true
+    const accessMode: 'personal' | 'team_delegated' = rawItem.access_mode === 'team_delegated' ? 'team_delegated' : 'personal'
+    let teamDelegation: DesktopMiniAppCommonGroupTarget['teamDelegation']
+    let viaTeamName = ''
+    if (isPlainObject(rawItem.team_delegation)) {
+      const td = rawItem.team_delegation
+      const teamId = typeof td.team_id === 'string' ? td.team_id.trim() : ''
+      const membershipUid = typeof td.membership_uid === 'string' ? td.membership_uid.trim() : ''
+      const rev = typeof td.group_membership_revision === 'number' && Number.isFinite(td.group_membership_revision)
+        ? Math.trunc(td.group_membership_revision)
+        : 0
+      const teamName = typeof td.team_name === 'string' ? td.team_name.trim() : ''
+      const teamJotmoId = typeof td.team_jotmo_id === 'string' ? td.team_jotmo_id.trim() : ''
+      if (teamId) {
+        teamDelegation = {
+          team_id: teamId,
+          ...(teamJotmoId ? { team_jotmo_id: teamJotmoId } : {}),
+          ...(teamName ? { team_name: teamName } : {}),
+          membership_uid: membershipUid,
+          group_membership_revision: rev,
+        }
+        if (accessMode === 'team_delegated' && teamName) {
+          viaTeamName = teamName
+        }
+      }
+    }
+    const target: DesktopMiniAppCommonGroupTarget = {
+      groupToken: token,
+      chatSessionUid: uid,
+      title: title || '群聊',
+      accessMode,
+      hasPersonalMembership,
+      ...(teamDelegation ? { teamDelegation } : {}),
+    }
+    const safeItem: Record<string, unknown> = {
+      group_token: token,
+      title: title || '群聊',
+      member_count: memberCount,
+      access_mode: accessMode,
+      has_personal_membership: hasPersonalMembership,
+      ...(viaTeamName ? { via_team_name: viaTeamName } : {}),
+    }
+    return { target, safeItem }
+  }
+
+  private async handleConversationListCommonGroups(
+    session: DesktopMiniAppSessionInternal,
+    id: string,
+    params: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<DesktopMiniAppBridgeCallResult> {
+    const ok = (data: unknown): DesktopMiniAppBridgeCallResult => ({
+      reply: { v: 1, type: 'response', id, source: 'host', target: 'web', method: 'mp.conversation.listCommonGroups', result: { ok: true, data, error: null, meta: {} } },
+    })
+    const fail = (code: string, message: string, meta: Record<string, unknown> = {}): DesktopMiniAppBridgeCallResult => ({
+      reply: { v: 1, type: 'response', id, source: 'host', target: 'web', method: 'mp.conversation.listCommonGroups', result: { ok: false, data: null, error: { code, message }, meta } },
+    })
+    if (!session.grantsConfirmed && session.permissions.length > 0) {
+      return fail('permission_denied', '请先完成小程序权限确认后再查看共同群聊')
+    }
+    if (!this.hasCommonGroupsBridgeGrant(session)) {
+      return fail('permission_denied', '未授予查看共同群聊所需权限（conversation:mount + chat:common_groups.read）')
+    }
+    const convCtx = session.conversationContext
+    if (!convCtx || (convCtx.kind !== 'direct' && convCtx.kind !== 'team_channel')) {
+      return fail('invalid_request', '共同群聊仅支持在私聊与双向团队通道中使用')
+    }
+    const rawChatUid = (convCtx.chatSessionUid ?? '').trim()
+    if (!rawChatUid) {
+      return fail('invalid_request', '当前对话上下文缺少有效会话绑定')
+    }
+    const hostChatUid = convCtx.kind === 'team_channel' && !rawChatUid.startsWith('team_conv:')
+      ? `team_conv:${rawChatUid}`
+      : rawChatUid
+
+    const rawAfterToken = typeof params.after === 'string' ? params.after.trim() : ''
+    const rawKnownTokens = Array.isArray(params.known_group_tokens) ? params.known_group_tokens : undefined
+    if (rawAfterToken !== '' && rawKnownTokens && rawKnownTokens.length > 0) {
+      return fail('invalid_request', 'after 与 known_group_tokens 不能同时传入')
+    }
+    let resolvedAfter = ''
+    if (rawAfterToken !== '') {
+      const mapped = session.commonGroupCursors.get(rawAfterToken)
+      if (!mapped) {
+        return fail('invalid_request', '分页游标无效或已过期，请重新加载')
+      }
+      resolvedAfter = mapped
+    }
+
+    let knownGroupUids: string[] | undefined
+    const unknownRemovedTokens: string[] = []
+    if (rawKnownTokens !== undefined && rawKnownTokens.length > 0) {
+      if (rawKnownTokens.length > 20) {
+        return fail('invalid_request', 'known_group_tokens 最多支持 20 项')
+      }
+      knownGroupUids = []
+      for (const entry of rawKnownTokens) {
+        if (typeof entry !== 'string' || entry.trim() === '') {
+          return fail('invalid_request', 'known_group_tokens 包含无效令牌')
+        }
+        const tok = entry.trim()
+        const target = session.commonGroupTokens.get(tok)
+        if (!target) {
+          unknownRemovedTokens.push(tok)
+        } else {
+          knownGroupUids.push(target.chatSessionUid)
+        }
+      }
+      if (knownGroupUids.length === 0) {
+        return ok({
+          conversation_kind: convCtx.kind,
+          ...(convCtx.teamSide ? { viewer_side: convCtx.teamSide } : {}),
+          items: [],
+          removed: unknownRemovedTokens,
+          has_more: false,
+        })
+      }
+    }
+
+    const runtimeInput: Record<string, unknown> = {
+      chat_session_uid: hostChatUid,
+      ...(convCtx.kind === 'team_channel' && convCtx.teamSide ? { team_side: convCtx.teamSide } : {}),
+      ...(resolvedAfter !== '' ? { after: resolvedAfter } : {}),
+      ...(knownGroupUids && knownGroupUids.length > 0 ? { known_group_uids: knownGroupUids } : {}),
+    }
+    const invokeRes = await this.options.runtimeInvoke(
+      {
+        installation_id: session.installationId,
+        extension_id: session.extensionId,
+        version: session.version,
+        web_sha256: session.webSha256,
+        operation_id: 'queryCommonGroups',
+        input: runtimeInput,
+        request_id: `dsh_${randomBytes(12).toString('hex')}`,
+      },
+      signal,
+    )
+    if (!invokeRes.ok) {
+      return fail(
+        invokeRes.code,
+        invokeRes.message,
+        invokeRes.retry_after_ms === undefined ? {} : { retry_after_ms: invokeRes.retry_after_ms },
+      )
+    }
+
+    const resultObj = isPlainObject(invokeRes.result) ? invokeRes.result : {}
+    const rawItems = Array.isArray(resultObj.items) ? resultObj.items : []
+    const safeItems: Array<Record<string, unknown>> = []
+    for (const rawItem of rawItems) {
+      if (!isPlainObject(rawItem)) continue
+      const uid = typeof rawItem.chat_session_uid === 'string' ? rawItem.chat_session_uid.trim() : ''
+      if (!uid) continue
+      let token = session.commonGroupTokenByUid.get(uid)
+      if (!token) {
+        token = `cg_${randomBytes(12).toString('hex')}`
+        session.commonGroupTokenByUid.set(uid, token)
+      }
+      const parsed = this.parseCommonGroupItem(rawItem, token)
+      if (!parsed) continue
+      session.commonGroupTokens.set(token, parsed.target)
+      safeItems.push(parsed.safeItem)
+    }
+
+    const removedTokens: string[] = [...unknownRemovedTokens]
+    if (Array.isArray(resultObj.removed)) {
+      for (const rawUid of resultObj.removed) {
+        if (typeof rawUid !== 'string') continue
+        const tok = session.commonGroupTokenByUid.get(rawUid.trim())
+        if (tok) {
+          removedTokens.push(tok)
+          session.commonGroupTokens.delete(tok)
+          session.commonGroupTokenByUid.delete(rawUid.trim())
+        }
+      }
+    }
+
+    const hasMore = resultObj.has_more === true
+    let nextAfterToken: string | undefined
+    const rawNextAfter = typeof resultObj.next_after === 'string' ? resultObj.next_after.trim() : ''
+    if (hasMore && rawNextAfter !== '') {
+      nextAfterToken = `cur_${randomBytes(8).toString('hex')}`
+      session.commonGroupCursors.set(nextAfterToken, rawNextAfter)
+      while (session.commonGroupCursors.size > 64) {
+        const oldestKey = session.commonGroupCursors.keys().next().value
+        if (oldestKey === undefined) break
+        session.commonGroupCursors.delete(oldestKey)
+      }
+    }
+
+    return ok({
+      conversation_kind: typeof resultObj.conversation_kind === 'string' && resultObj.conversation_kind ? resultObj.conversation_kind : convCtx.kind,
+      ...(typeof resultObj.viewer_side === 'string' && resultObj.viewer_side ? { viewer_side: resultObj.viewer_side } : {}),
+      items: safeItems,
+      removed: removedTokens,
+      has_more: hasMore,
+      ...(nextAfterToken ? { next_after: nextAfterToken } : {}),
+    })
   }
 
   /** Immediately aborts in-flight archive media/imports and clears strict_isolated, chat-import & system sessions on account switch/logout. */
@@ -7261,6 +7690,7 @@ export class ArkmeDesktopMiniAppRuntime {
       const shouldPurge =
         session.trustTier === 'system' ||
         session.privacyTier === 'strict_isolated' ||
+        session.conversationContext !== undefined ||
         session.permissions.some(
           (p) => p.scope.startsWith('wechat_import:') || p.scope.startsWith('dingtalk_archive:') || p.scope.startsWith('system:'),
         )

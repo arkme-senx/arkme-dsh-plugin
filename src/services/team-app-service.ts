@@ -3006,4 +3006,57 @@ export class TeamAppService {
     }
     return out
   }
+
+  /**
+   * Resolves a team-delegated group chat source for an active team member given
+   * a verified (teamId, chatSessionUid) pair from `queryCommonGroups`.
+   */
+  async resolveDelegatedTeamGroupSource(
+    teamId: string,
+    chatSessionUid: string,
+    signal?: AbortSignal,
+  ): Promise<import('../types.js').ArkmeSourceItem | undefined> {
+    const cleanTeamId = teamId.trim()
+    const cleanGroupUid = chatSessionUid.trim()
+    if (!/^[1-9][0-9]*$/.test(cleanTeamId) || !cleanGroupUid) return undefined
+    const session = await this.runtime.requireSession()
+    const actor = session.userId
+    let after = ''
+    let truncated = false
+    const maxPages = 10
+    for (let page = 0; page < maxPages; page += 1) {
+      signal?.throwIfAborted()
+      const rawDir = await this.runtime.authenticatedChatPost<Record<string, unknown>>(
+        '/api/v1/chats/team-group/directory',
+        { team_id: cleanTeamId, after, limit: 100 },
+        session,
+        signal,
+        { lane: 'interactive-read', bypassCache: true },
+      )
+      const items = list(rawDir.items)
+      for (const rawGroup of items) {
+        if (str(rawGroup.chat_session_uid).trim() === cleanGroupUid) {
+          return await this.groupSource(rawGroup, actor, cleanTeamId)
+        }
+      }
+      const nextAfter = str(rawDir.next_after).trim()
+      if (rawDir.has_more !== true || !nextAfter || nextAfter === after) {
+        truncated = false
+        break
+      }
+      after = nextAfter
+      if (page === maxPages - 1) {
+        truncated = true
+      }
+    }
+    if (truncated) {
+      throw new ArkmePluginError(
+        'common-group-lookup-truncated',
+        '团队群聊目录过多，暂未定位到目标群聊，请稍后重试',
+        true,
+        503,
+      )
+    }
+    return undefined
+  }
 }

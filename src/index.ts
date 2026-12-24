@@ -644,6 +644,7 @@ export function apply(ctx: Context, config: Config): void {
     activityLedger: service.activityLedger,
     chatArchiveBridge: createDesktopChatArchiveBridge(service),
     systemAccountBridge: createDesktopSystemAccountBridge(service),
+    resolveCommonGroupTarget: (target, signal) => service.resolveCommonGroupMiniAppTarget(target, signal),
   })
   service.accountScope.subscribe(() => {
     miniAppDesktopRuntime.purgeSessionsForAccountSwitch()

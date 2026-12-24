@@ -213,7 +213,7 @@ export function ArkmeMiniAppPlayerHost() {
     setLoading(true)
     setOpenError(undefined)
 
-    const { revision, extensionId, systemSlug, version, launchParams, singleInstance, launchTeamRef, launchTeamHint, launchSource, accountKey, shareUrl, fallbackWebUrl, fallbackLabel, teamLabel, teamScene, teamAccentColor } = launchRequest
+    const { revision, extensionId, systemSlug, version, launchParams, conversationContext, singleInstance, launchTeamRef, launchTeamHint, launchSource, accountKey, shareUrl, fallbackWebUrl, fallbackLabel, teamLabel, teamScene, teamAccentColor } = launchRequest
     const resolvedLaunchAccountKey = accountKey ?? authScope
     void openMiniAppInWindowOrFallback({
       ...(extensionId === undefined ? {} : { extensionId }),
@@ -223,6 +223,7 @@ export function ArkmeMiniAppPlayerHost() {
       ...(launchTeamRef === undefined ? {} : { launchTeamRef }),
       ...(launchTeamHint === undefined ? {} : { launchTeamHint }),
       ...(launchParams === undefined ? {} : { launchParams }),
+      ...(conversationContext === undefined ? {} : { conversationContext }),
       ...(singleInstance === true ? { singleInstance: true } : {}),
       ...(resolvedLaunchAccountKey === undefined ? {} : { accountKey: resolvedLaunchAccountKey }),
       ...(shareUrl === undefined ? {} : { shareUrl }),
@@ -317,12 +318,31 @@ export function ArkmeMiniAppPlayerHost() {
         {...(activeTeamMeta.teamScene ? { teamScene: activeTeamMeta.teamScene } : {})}
         {...(activeTeamMeta.teamAccentColor ? { teamAccentColor: activeTeamMeta.teamAccentColor } : {})}
         onClose={() => {
+          const closingSession = session
           abortRef.current?.abort()
           abortRef.current = null
           setLoading(false)
           setSession(undefined)
           setActiveAccountKey(undefined)
           setActiveShareUrl(undefined)
+          if (closingSession.conversationKind !== undefined) {
+            void callArkme('miniapps.desktop.destroy-session', { sessionId: closingSession.sessionId }).catch(() => undefined)
+          }
+        }}
+        onOpenConversationSource={(source, dismiss) => {
+          arkmeUi.selectSource(source)
+          if (dismiss) {
+            const closingSession = session
+            abortRef.current?.abort()
+            abortRef.current = null
+            setLoading(false)
+            setSession(undefined)
+            setActiveAccountKey(undefined)
+            setActiveShareUrl(undefined)
+            if (closingSession.conversationKind !== undefined) {
+              void callArkme('miniapps.desktop.destroy-session', { sessionId: closingSession.sessionId }).catch(() => undefined)
+            }
+          }
         }}
       />
     )

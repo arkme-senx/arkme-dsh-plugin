@@ -925,6 +925,15 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
       getSupportedActions: () => client.request('mp.host.getSupportedActions', {}),
       dispatchAction: (params: { action: string; payload?: Record<string, unknown>; dismiss?: boolean }) => client.request('mp.host.dispatchAction', params),
     },
+    conversation: {
+      getContext: () => client.request('mp.conversation.getContext', {}),
+      getMountSettings: () => client.request('mp.conversation.getMountSettings', {}),
+      openMountPicker: (params?: Record<string, unknown>) => client.request('mp.conversation.openMountPicker', params ?? {}),
+      pickContext: (params?: { kind?: 'direct' | 'group' | 'quick_note' | 'team_channel' | (string & {}) }) => client.request('mp.conversation.pickContext', params ?? {}),
+      listSpaces: (params?: { kind?: string; limit?: number }) => client.request('mp.conversation.listSpaces', params ?? {}),
+      listMembers: (params?: { space_id?: string; cursor?: string; limit?: number }) => client.request('mp.conversation.listMembers', params ?? {}),
+      listCommonGroups: (params?: { after?: string; known_group_tokens?: string[] }) => client.request('mp.conversation.listCommonGroups', params ?? {}),
+    },
     room: {
       getContext: () => client.request('mp.room.getContext', {}),
       inviteToChat: (params?: { max_seats?: number; allow_spectators?: boolean; auto_claim_seat?: boolean; seat_labels?: string[] }) => client.request('mp.room.inviteToChat', params ?? {}),

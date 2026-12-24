@@ -2,6 +2,7 @@
 // PARITY_SPEC: docs/feature-parity/miniapp-desktop-window.md
 // PARITY_SPEC: docs/feature-parity/miniapp-page-deeplink.md (跨端对齐必读：桌面端小程序窗口键隔离与深链团队上下文透传)
 import type { MiniAppLaunchTeamHint } from '../miniapp-deeplink.js'
+import type { ArkmeSourceItem } from '../types.js'
 import type { DesktopMiniAppSessionSummary } from '../miniapps/desktop-runtime.js'
 import { callArkme } from './api.js'
 import { arkmeAuthStore } from './auth-store.js'
@@ -50,6 +51,115 @@ export type MiniAppHostBroadcastEvent =
       version?: string
       launchParams?: Record<string, string>
     }
+  | {
+      type: 'open-conversation-source'
+      accountKey: string
+      source: ArkmeSourceItem
+      dismiss?: boolean
+    }
+  | {
+      type: 'cancel-window-session'
+      accountKey: string
+      sessionId: string
+    }
+
+export type DesktopMiniAppOpenConversationContext =
+  | { kind: 'direct'; sourceRef: string; titleHint?: string }
+  | { kind: 'team_channel'; conversationRef: string; teamSide?: 'team' | 'external'; titleHint?: string }
+
+const conversationBoundWindowSessionIds = new Set<string>()
+const CANCELLED_WINDOW_SESSIONS_STORAGE_KEY = 'arkme.miniapp.cancelled-window-sessions.v1'
+const CANCELLED_WINDOW_SESSION_TTL_MS = 60_000
+const MAX_CANCELLED_WINDOW_SESSIONS = 32
+const cancelledWindowSessionsByKey = new Map<string, number>()
+
+function pruneCancelledWindowSessions(now = Date.now()): void {
+  for (const [key, expiresAt] of cancelledWindowSessionsByKey) {
+    if (expiresAt <= now) cancelledWindowSessionsByKey.delete(key)
+  }
+  while (cancelledWindowSessionsByKey.size > MAX_CANCELLED_WINDOW_SESSIONS) {
+    const oldest = cancelledWindowSessionsByKey.keys().next().value
+    if (!oldest) break
+    cancelledWindowSessionsByKey.delete(oldest)
+  }
+}
+
+export function markMiniAppWindowSessionCancelled(accountKey: string, sessionId: string): void {
+  const acct = accountKey.trim()
+  const sid = sessionId.trim()
+  if (!acct || !sid) return
+  const now = Date.now()
+  pruneCancelledWindowSessions(now)
+  const entryKey = `${acct}:${sid}`
+  cancelledWindowSessionsByKey.set(entryKey, now + CANCELLED_WINDOW_SESSION_TTL_MS)
+  try {
+    const raw = globalThis.localStorage?.getItem(CANCELLED_WINDOW_SESSIONS_STORAGE_KEY)
+    const parsed = raw ? (JSON.parse(raw) as Record<string, number>) : {}
+    const next: Record<string, number> = {}
+    for (const [k, exp] of Object.entries(parsed && typeof parsed === 'object' ? parsed : {})) {
+      if (typeof exp === 'number' && exp > now) next[k] = exp
+    }
+    next[entryKey] = now + CANCELLED_WINDOW_SESSION_TTL_MS
+    const keys = Object.keys(next)
+    if (keys.length > MAX_CANCELLED_WINDOW_SESSIONS) {
+      for (const k of keys.slice(0, keys.length - MAX_CANCELLED_WINDOW_SESSIONS)) {
+        delete next[k]
+      }
+    }
+    globalThis.localStorage?.setItem(CANCELLED_WINDOW_SESSIONS_STORAGE_KEY, JSON.stringify(next))
+  } catch {
+    // Ignore restricted WebStorage environments.
+  }
+}
+
+export function isMiniAppWindowSessionCancelled(accountKey: string, sessionId: string): boolean {
+  const acct = accountKey.trim()
+  const sid = sessionId.trim()
+  if (!acct || !sid) return false
+  const now = Date.now()
+  pruneCancelledWindowSessions(now)
+  const entryKey = `${acct}:${sid}`
+  const memExp = cancelledWindowSessionsByKey.get(entryKey)
+  if (typeof memExp === 'number' && memExp > now) return true
+  try {
+    const raw = globalThis.localStorage?.getItem(CANCELLED_WINDOW_SESSIONS_STORAGE_KEY)
+    if (!raw) return false
+    const parsed = JSON.parse(raw) as Record<string, number> | null
+    const exp = parsed && typeof parsed === 'object' ? parsed[entryKey] : undefined
+    if (typeof exp === 'number' && exp > now) {
+      cancelledWindowSessionsByKey.set(entryKey, exp)
+      return true
+    }
+  } catch {
+    // Ignore parse/storage errors.
+  }
+  return false
+}
+
+export function cancelStaleMiniAppWindowSession(accountKey: string, sessionId: string): void {
+  const acct = accountKey.trim()
+  const sid = sessionId.trim()
+  if (!sid) return
+  conversationBoundWindowSessionIds.delete(sid)
+  if (acct) {
+    markMiniAppWindowSessionCancelled(acct, sid)
+    publishMiniAppHostEvent({
+      type: 'cancel-window-session',
+      accountKey: acct,
+      sessionId: sid,
+    })
+  }
+  void callArkme('miniapps.desktop.close', { sessionId: sid })
+    .catch(() => undefined)
+    .finally(() => {
+      void callArkme('miniapps.desktop.destroy-session', { sessionId: sid }).catch(() => undefined)
+    })
+}
+
+export function registerConversationBoundWindowSession(sessionId: string): void {
+  const clean = sessionId.trim()
+  if (clean) conversationBoundWindowSessionIds.add(clean)
+}
 
 const OFFICIAL_STATS_LAUNCH_STORAGE_PREFIX = 'arkme.miniapp.official-stats-launch.v1:'
 const latestOfficialStatsLaunchByWindowKey = new Map<string, OfficialStatsPendingLaunchParams>()
@@ -382,22 +492,35 @@ export function buildMiniAppWindowKey(
     launchTeamHint?: MiniAppLaunchTeamHint
     launchTeamRef?: string
     singleInstance?: boolean
+    conversationKey?: string
   },
 ): string {
   const acct = accountKey.trim() || 'default'
   const slug = input.systemSlug?.trim() ?? ''
   const ext = slug !== '' ? `system:${slug}` : (input.extensionId?.trim() ?? '')
   const verSuffix = slug === '' && input.version?.trim() ? `@${input.version.trim()}` : ''
+  const convKey = input.conversationKey?.trim() ?? ''
   if (input.sourceKind === 'local') {
-    return `local:${acct}:${ext}`.slice(0, 512)
+    return `local:${acct}:${ext}${convKey ? `:conv:${convKey}` : ''}`.slice(0, 512)
   }
-  if (slug === '' && isOfficialStatisticsMiniAppId(ext, acct)) {
+  if (slug === '' && isOfficialStatisticsMiniAppId(ext, acct) && !convKey) {
     return `cloud:${acct}:${ext}${verSuffix}`.slice(0, 512)
   }
   const paramsKey = input.singleInstance === true ? '' : canonicalMiniAppLaunchParamsKey(input.launchParams)
   const teamScope = canonicalTeamScopeKey(input.launchParams, input.launchTeamHint, input.launchTeamRef)
-  const suffix = teamScope === '' ? paramsKey : `${teamScope}|${paramsKey}`
+  const baseSuffix = teamScope === '' ? paramsKey : `${teamScope}|${paramsKey}`
+  const suffix = convKey === '' ? baseSuffix : `conv:${convKey}|${baseSuffix}`
   return `cloud:${acct}:${ext}${verSuffix}:${suffix}`.slice(0, 512)
+}
+
+function canonicalConversationWindowKey(ctx?: DesktopMiniAppOpenConversationContext): string {
+  if (!ctx) return ''
+  if (ctx.kind === 'direct') {
+    const ref = ctx.sourceRef.trim()
+    return ref ? `direct:${fnv1aHex64(ref)}` : ''
+  }
+  const ref = ctx.conversationRef.trim()
+  return ref ? `team_channel:${ctx.teamSide ?? ''}:${fnv1aHex64(ref)}` : ''
 }
 
 export function computeMiniAppWindowBoundsFromGeometry(
@@ -482,6 +605,7 @@ export async function openMiniAppInWindowOrFallback(input: {
   launchTeamRef?: string
   launchTeamHint?: MiniAppLaunchTeamHint
   launchParams?: Record<string, unknown>
+  conversationContext?: DesktopMiniAppOpenConversationContext
   singleInstance?: boolean
   accountKey?: string
   shareUrl?: string
@@ -499,6 +623,7 @@ export async function openMiniAppInWindowOrFallback(input: {
     ...(input.launchTeamRef === undefined ? {} : { launchTeamRef: input.launchTeamRef }),
     ...(input.launchTeamHint === undefined ? {} : { launchTeamHint: input.launchTeamHint }),
     ...(input.launchParams === undefined ? {} : { launchParams: input.launchParams }),
+    ...(input.conversationContext === undefined ? {} : { conversationContext: input.conversationContext }),
   }
   const invokeOpen = () => (
     input.signal === undefined
@@ -525,6 +650,7 @@ export async function openMiniAppInWindowOrFallback(input: {
   const normalizedLaunchParams = normalizeMiniAppLaunchParams(input.launchParams)
   const singleInstanceWithParams = input.singleInstance === true && normalizedLaunchParams !== undefined
 
+  const convKey = canonicalConversationWindowKey(input.conversationContext)
   const initialWindowKey = buildMiniAppWindowKey(acct, {
     sourceKind: 'cloud',
     ...(input.extensionId === undefined ? {} : { extensionId: input.extensionId }),
@@ -534,6 +660,7 @@ export async function openMiniAppInWindowOrFallback(input: {
     ...(input.launchTeamHint === undefined ? {} : { launchTeamHint: input.launchTeamHint }),
     ...(input.launchTeamRef === undefined ? {} : { launchTeamRef: input.launchTeamRef }),
     ...(input.singleInstance === true ? { singleInstance: true } : {}),
+    ...(convKey ? { conversationKey: convKey } : {}),
   })
 
   return await runSerializedByWindowKey(initialWindowKey, input.signal, async () => {
@@ -602,6 +729,7 @@ export async function openMiniAppInWindowOrFallback(input: {
       ...(input.launchTeamHint === undefined ? {} : { launchTeamHint: input.launchTeamHint }),
       ...(input.launchTeamRef === undefined ? {} : { launchTeamRef: input.launchTeamRef }),
       ...(input.singleInstance === true ? { singleInstance: true } : {}),
+      ...(convKey ? { conversationKey: convKey } : {}),
     })
 
     if (finalWindowKey !== initialWindowKey && !singleInstanceWithParams) {
@@ -661,6 +789,15 @@ export async function openMiniAppInWindowOrFallback(input: {
       throw new MiniAppWindowOpenError(msg, { cause: error })
     }
 
+    if (input.signal?.aborted) {
+      cancelStaleMiniAppWindowSession(acct, session.sessionId)
+      throw new DOMException('Aborted', 'AbortError')
+    }
+
+    if (session.conversationKind !== undefined || input.conversationContext !== undefined) {
+      registerConversationBoundWindowSession(session.sessionId)
+    }
+
     return { mode: 'window', reused: false, session }
   })
 }
@@ -679,10 +816,12 @@ export async function openPreloadedMiniAppSessionInWindowOrFallback(
   }
   assertAccountMatchesMainHost(acct)
 
+  const convKey = session.conversationKind ? `${session.conversationKind}:${session.sessionId}` : ''
   const windowKey = buildMiniAppWindowKey(acct, {
     sourceKind: session.sourceKind,
     extensionId: session.extensionId,
     ...(session.launchParams === undefined ? {} : { launchParams: session.launchParams }),
+    ...(convKey ? { conversationKey: convKey } : {}),
   })
 
   return await runSerializedByWindowKey(windowKey, undefined, async () => {
@@ -695,6 +834,9 @@ export async function openPreloadedMiniAppSessionInWindowOrFallback(
     }
     const focused = await bridge.focusExisting(acct, windowKey, session.sessionId).catch(() => false)
     if (focused) {
+      if (session.conversationKind !== undefined) {
+        registerConversationBoundWindowSession(session.sessionId)
+      }
       return { mode: 'window', reused: true, session }
     }
     try {
@@ -720,6 +862,9 @@ export async function openPreloadedMiniAppSessionInWindowOrFallback(
         ? error.message
         : '无法打开小程序新窗口，请稍后重试'
       throw new MiniAppWindowOpenError(msg, { cause: error })
+    }
+    if (session.conversationKind !== undefined) {
+      registerConversationBoundWindowSession(session.sessionId)
     }
     return { mode: 'window', reused: false, session }
   })
@@ -756,16 +901,29 @@ export function bindMiniAppWindowMainHost(): () => void {
     const durationMs = typeof payload.openedAtMs === 'number' && Number.isFinite(payload.openedAtMs)
       ? Math.max(0, Date.now() - payload.openedAtMs)
       : undefined
+    const shouldDestroyConversationSession = conversationBoundWindowSessionIds.delete(payload.sessionId)
     void callArkme('miniapps.desktop.close', {
       sessionId: payload.sessionId,
       ...(payload.visitId === undefined ? {} : { visitId: payload.visitId }),
       ...(durationMs === undefined ? {} : { durationMs }),
-    }).catch(() => undefined)
+    })
+      .catch(() => undefined)
+      .finally(() => {
+        if (shouldDestroyConversationSession) {
+          void callArkme('miniapps.desktop.destroy-session', { sessionId: payload.sessionId }).catch(() => undefined)
+        }
+      })
   })
 
   const stopHostEvents = subscribeMiniAppHostEvents((event) => {
     const currentAccount = miniAppAccountKey()
     if (!currentAccount || event.accountKey !== currentAccount) return
+    if (event.type === 'open-conversation-source') {
+      if (event.source && typeof event.source === 'object' && typeof event.source.sourceRef === 'string' && event.source.sourceRef.trim() !== '') {
+        arkmeUi.selectSource(event.source)
+      }
+      return
+    }
     if (event.type === 'open-record-evidence') {
       if (typeof event.recordUid === 'string' && event.recordUid.trim() !== '') {
         arkmeUi.openEvidenceRecord(event.recordUid.trim())
