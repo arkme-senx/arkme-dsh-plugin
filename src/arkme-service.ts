@@ -2342,6 +2342,33 @@ recordingAnalysisV1: true,
   async openDirectoryContactChat(contactRef: string, signal?: AbortSignal): Promise<ArkmeOpenPrivateChatResult> { const result = await this.contactDirectory.openContactChat(contactRef, signal); void this.conversationDirectoryVisibility.restoreSource(result.source).catch(() => undefined); return result }
   async openDirectoryGroupChat(sourceRef: string, signal?: AbortSignal): Promise<ArkmeSourceItem> { this.commonGroups.cancelAvatarHydrations(); const source = await this.contactDirectory.openGroupChat(sourceRef, signal); void this.conversationDirectoryVisibility.restoreSource(source).catch(() => undefined); return source }
 
+  async resolveMiniAppConversationContext(
+    sourceRef: string,
+  ): Promise<{ sourceRef: string; chatSessionUid: string; kind: 'direct' | 'group'; title: string }> {
+    const session = await this.runtime.requireSession()
+    const cleanRef = sourceRef.trim()
+    if (!cleanRef) {
+      throw new ArkmePluginError('miniapp-conversation-ref-invalid', '缺少有效的对话引用', false, 400)
+    }
+    const opened = await this.source.openSourceRef(cleanRef, session.userId)
+    if (opened.kind !== 'private_chat' && opened.kind !== 'group_chat') {
+      throw new ArkmePluginError('miniapp-conversation-kind-unsupported', '当前仅支持普通私聊和普通群聊绑定对话小程序', false, 400)
+    }
+    if (opened.groupDelegation) {
+      throw new ArkmePluginError('miniapp-conversation-delegation-unsupported', '团队委托群聊暂未启用对话小程序绑定', false, 400)
+    }
+    const chatSessionUid = opened.ownerRef.trim()
+    if (!chatSessionUid) {
+      throw new ArkmePluginError('miniapp-conversation-uid-missing', '对话会话标识缺失', false, 400)
+    }
+    return {
+      sourceRef: cleanRef,
+      chatSessionUid,
+      kind: opened.kind === 'private_chat' ? 'direct' : 'group',
+      title: opened.displayName || (opened.kind === 'private_chat' ? '私聊' : '群聊'),
+    }
+  }
+
   async resolveContactsMiniAppTarget(
     input: {
       targetKind: 'direct' | 'group' | 'bot' | 'contact_world'

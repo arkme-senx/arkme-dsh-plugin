@@ -349,9 +349,12 @@ export class CalendarService {
         return { bucketDate: date, count, protectedCount: 0, hasRecords: count > 0,
           ...(recordUid && owner !== 0 ? { anchor: { recordUid, recordOwnerUserId: owner, sendAtMillis } } : {}) }
       }).filter(day => day.hasRecords).sort((a, b) => a.bucketDate.localeCompare(b.bucketDate))
+      const rawMutualActiveDays = typeof data.mutual_active_days === 'number' && Number.isSafeInteger(data.mutual_active_days) && data.mutual_active_days >= 0
+        ? data.mutual_active_days
+        : undefined
       const value: ArkmeCalendarBucketPage = { scope: source.kind as 'private_chat' | 'group_chat',
         startDate: '0001-01-01', endDate: '9999-12-31', timezone, refreshedAtMillis: Date.now(),
-        days, totalDayCount: days.length }
+        days, totalDayCount: days.length, ...(rawMutualActiveDays === undefined ? {} : { mutualActiveDays: rawMutualActiveDays }) }
       if(source.groupDelegation)await this.source.authorizeGroupDelegation(source,session,signal)
       signal.throwIfAborted()
       if (isCurrent() && revision() === version) {
