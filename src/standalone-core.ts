@@ -34,6 +34,7 @@ import { createArkmeHostApi, MAX_HOST_API_REQUEST_BYTES } from './host-api.js'
 import { ARKME_RUNTIME_INSTANCE_ID } from './runtime-instance.js'
 import { AVATAR_CACHE_BATCH_MAX_REFS } from './services/media-service.js'
 import type { ArkmeAuthSnapshot, ArkmeClientConfig, ArkmeImagePayload, ArkmeSourceList } from './types.js'
+import { pickDshHostDirectory, type DshServiceContextLike } from './dsh-host-capabilities.js'
 import { createStandaloneLocalFileOpener } from './standalone-local-file-opener.js'
 import { resolveHostPolicy } from './host-policy.js'
 import { createArkmeSessionStore, type ArkmeSessionCredentials, type ArkmeSessionStore } from './keychain-store.js'
@@ -80,6 +81,8 @@ import type { TimelineCachePort } from './timeline-cache-port.js'
 
 type HttpHandler = (req: IncomingMessage, res: ServerResponse) => void | Promise<void>
 type UpgradeHandler = (req: IncomingMessage, socket: Duplex, head: Buffer) => void
+
+const EMPTY_DSH_SERVICE_CONTEXT: DshServiceContextLike = { get: () => undefined }
 
 interface RegisteredRoute {
   kind: 'exact' | 'prefix'
@@ -146,6 +149,8 @@ export interface StandaloneCoreOptions {
   onShutdownRequest?: () => void
   /** Optional custom desktop local file/folder opener (primarily for deterministic testing). */
   openLocalPath?: (path: string, signal: AbortSignal) => Promise<void>
+  /** Optional custom desktop export directory picker (primarily for deterministic testing). */
+  pickExportDirectory?: (signal: AbortSignal) => Promise<string | null>
   /** Optional custom desktop external URL opener for trusted MiniApp links (defaults to OS opener). */
   openExternalUrl?: (url: string) => void | Promise<void>
   /** Optional timeline cache factory (defaults to TimelineCacheWorker; primarily for deterministic tests). */
@@ -914,6 +919,7 @@ function createArkmeCoreRuntime(params: {
   sessionStore?: ArkmeSessionStore
   pendingSessionStore?: ArkmeSessionStore
   openLocalPath?: (path: string, signal: AbortSignal) => Promise<void>
+  pickExportDirectory?: (signal: AbortSignal) => Promise<string | null>
   openExternalUrl?: (url: string) => void | Promise<void>
   createTimelineCache?: (directory: string) => TimelineCachePort
   legacyTeamCodexCleanup?: {
@@ -1087,6 +1093,9 @@ function createArkmeCoreRuntime(params: {
   )
   if (!webMode) {
     service.attachLocalFileOpener(params.openLocalPath ?? createStandaloneLocalFileOpener())
+    service.attachExportDirectoryPicker(
+      params.pickExportDirectory ?? (signal => pickDshHostDirectory(EMPTY_DSH_SERVICE_CONTEXT, signal)),
+    )
   }
   serviceRef = service
 
@@ -2643,6 +2652,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
         ...(options.sessionStore ? { sessionStore: options.sessionStore } : {}),
         ...(options.pendingSessionStore ? { pendingSessionStore: options.pendingSessionStore } : {}),
         ...(options.openLocalPath ? { openLocalPath: options.openLocalPath } : {}),
+        ...(options.pickExportDirectory ? { pickExportDirectory: options.pickExportDirectory } : {}),
         ...(options.openExternalUrl ? { openExternalUrl: options.openExternalUrl } : {}),
         ...(options.createTimelineCache ? { createTimelineCache: options.createTimelineCache } : {}),
         ...(options.legacyTeamCodexCleanup ? { legacyTeamCodexCleanup: options.legacyTeamCodexCleanup } : {}),

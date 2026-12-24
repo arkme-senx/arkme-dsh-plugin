@@ -387,3 +387,67 @@ it('bounds prepared plans and simultaneous distinct prepares, and clears work on
  await vi.waitFor(()=>expect(signals).toHaveLength(4));await expect(f.service.preview('test:11',date(24),1,undefined,undefined,false)).rejects.toThrow('正在准备其他');
  f.service.dispose();expect(await Promise.all(pending)).toEqual([true,true,true,true]);expect(signals.every(s=>s.aborted)).toBe(true);
 });
+
+it('normalizes picker and opener capability errors into ArkmePluginError without masking aborts or leaking raw details', async () => {
+    const f = await fixture();
+    await f.run();
+    const service = new RecordDirectoryExportService(f.runtime as never);
+
+    service.attach(async () => { throw new Error('当前宿主没有本机目录选择能力，请在桌面客户端导出'); });
+    await expect(service.pick('test:11')).rejects.toMatchObject({
+        code: 'backup-directory-invalid',
+        message: '当前宿主没有本机目录选择能力，请在桌面客户端导出',
+        httpStatus: 409,
+        retryable: false,
+    });
+
+    service.attach(async () => { throw new Error('桌面目录选择配置无效'); });
+    await expect(service.pick('test:11')).rejects.toMatchObject({
+        code: 'backup-directory-invalid',
+        message: '桌面目录选择配置无效',
+        httpStatus: 409,
+        retryable: false,
+    });
+
+    service.attach(async () => { throw new Error('桌面目录选择返回了无效响应'); });
+    await expect(service.pick('test:11')).rejects.toMatchObject({
+        code: 'backup-directory-pick-failed',
+        message: '桌面目录选择返回了无效响应',
+        httpStatus: 502,
+        retryable: true,
+    });
+
+    service.attach(async () => { throw new TypeError('connect ECONNREFUSED 127.0.0.1:54321'); });
+    await expect(service.pick('test:11')).rejects.toMatchObject({
+        code: 'backup-directory-pick-failed',
+        message: '桌面目录选择失败，请重试',
+        httpStatus: 502,
+        retryable: true,
+    });
+
+    const abortedPick = new AbortController();
+    const abortReason = new DOMException('aborted', 'AbortError');
+    service.attach(async signal => { abortedPick.abort(abortReason); signal.throwIfAborted(); return f.root; });
+    await expect(service.pick('test:11', abortedPick.signal)).rejects.toBe(abortReason);
+
+    service.attach(async () => f.root, async () => { throw new Error('当前宿主无法打开文件夹'); });
+    const picked = await service.pick('test:11');
+    await expect(service.open('test:11', picked.destinationRef!)).rejects.toMatchObject({
+        code: 'backup-directory-invalid',
+        message: '当前宿主无法打开文件夹',
+        httpStatus: 409,
+        retryable: false,
+    });
+
+    service.attach(async () => f.root, async () => { throw new Error('spawn /usr/bin/open ENOENT'); });
+    await expect(service.open('test:11', picked.destinationRef!)).rejects.toMatchObject({
+        code: 'backup-directory-open-failed',
+        message: '当前宿主无法打开文件夹',
+        httpStatus: 502,
+        retryable: true,
+    });
+
+    const abortedOpen = new AbortController();
+    service.attach(async () => f.root, async (_p, signal) => { abortedOpen.abort(abortReason); signal.throwIfAborted(); });
+    await expect(service.open('test:11', picked.destinationRef!, abortedOpen.signal)).rejects.toBe(abortReason);
+});
