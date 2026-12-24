@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -266,8 +267,17 @@ export function ArkmeStickerMedia({
   const [failedUrls, setFailedUrls] = useState<ReadonlySet<string>>(() => new Set())
   const [pausedFrameUrl, setPausedFrameUrl] = useState<string | undefined>()
   const hostRef = useRef<HTMLSpanElement>(null)
-  const imgRef = useRef<HTMLImageElement>(null)
+  const imgRef = useRef<HTMLImageElement | null>(null)
+  const lastObservedImgRef = useRef<HTMLImageElement | null>(null)
+  const [imgNodeVersion, setImgNodeVersion] = useState(0)
   const pausedNodeRef = useRef<HTMLSpanElement>(null)
+  const attachImg = useCallback((node: HTMLImageElement | null) => {
+    imgRef.current = node
+    if (node !== null && lastObservedImgRef.current !== null && lastObservedImgRef.current !== node) {
+      setImgNodeVersion(version => version + 1)
+    }
+    if (node !== null) lastObservedImgRef.current = node
+  }, [])
 
   const safePreview = safeStickerMediaUrl(previewUrl)
   const safeThumb = safeStickerMediaUrl(thumbUrl)
@@ -318,7 +328,7 @@ export function ArkmeStickerMedia({
     return observeStickerViewport(target, nextIntersecting => {
       setInViewport(nextIntersecting)
     })
-  }, [shouldObserveViewport, usesWrapper, hasRenderableNode, resolved.pausedWithoutStaticFrame, safePreview, safeThumb])
+  }, [shouldObserveViewport, usesWrapper, hasRenderableNode, resolved.pausedWithoutStaticFrame, safePreview, safeThumb, imgNodeVersion])
 
   if (!hasRenderableNode) {
     return <>{fallback}</>
@@ -389,7 +399,7 @@ export function ArkmeStickerMedia({
       })}
     >{!usesWrapper ? tr('动') : null}</span>
     : renderAdmittedMediaImage({
-      ref: usesWrapper ? undefined : imgRef,
+      ref: usesWrapper ? undefined : attachImg,
       src: resolved.src,
       alt,
       ...(title === undefined ? {} : { title }),

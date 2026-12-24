@@ -1069,13 +1069,17 @@ export function ArkmeMediaPreview({ blocks, selected, onSelect, onClose, preview
   const previousDisabled = navigation === undefined ? index <= 0 : navigation.previous === undefined
   const nextDisabled = navigation === undefined ? index >= blocks.length - 1 : navigation.next === undefined
 
+  const admittedPreviewImage = !imageReuse && selected.kind === 'image' && isAdmittedBrowserMediaUrl(originalUrl)
+  const latestDirectPreviewUrlRef = useRef<string | undefined>(undefined)
+  latestDirectPreviewUrlRef.current = admittedPreviewImage ? undefined : originalUrl
   useEffect(() => {
-    if(imageReuse)return // The window's bounded image owner releases this DOM.
+    if (imageReuse || admittedPreviewImage) return // ReusablePreviewImage or AdmittedMediaImage solely owns src lifecycle.
     const image = previewImageRef.current
     // StrictMode replays setup after cleanup without replacing the image node.
-    if (image && !image.hasAttribute('src') && originalUrl) image.setAttribute('src', originalUrl)
+    const directUrl = latestDirectPreviewUrlRef.current
+    if (image && !image.hasAttribute('src') && directUrl) image.setAttribute('src', directUrl)
     return () => { image?.removeAttribute('src') }
-  }, [])
+  }, [imageReuse, admittedPreviewImage])
 
   useLayoutEffect(() => {
     const image = previewImageRef.current

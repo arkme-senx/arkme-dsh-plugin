@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
-import {act} from 'react'
+import {StrictMode,act} from 'react'
 import {createRoot,type Root} from 'react-dom/client'
 import {afterEach,beforeEach,expect,it,vi} from 'vitest'
 import {TeamMessageContent} from '../src/client/TeamMessageContent.js'
-import {ArkmeMessageContent} from '../src/client/ArkmeRichContent.js'
+import {ArkmeMediaPreview,ArkmeMessageContent} from '../src/client/ArkmeRichContent.js'
+import {ArkmeStickerMedia} from '../src/client/ArkmeStickerMedia.js'
+import {AttachmentPreviewImages} from '../src/client/attachment-preview-window.js'
 import {backgroundUiReads} from '../src/client/background-read.js'
 import {arkmeAuthStore} from '../src/client/auth-store.js'
 import {runArkmeBrowserRequest} from '../src/sdk/browser-request-admission.js'
@@ -11,14 +13,16 @@ import type {TeamMessage} from '../src/team-app-contract.js'
 vi.mock('../src/client/api.js',()=>({callArkme:vi.fn()}))
 const message:TeamMessage={key:'message',ref:'message-ref',seq:1,revision:1,side:'team',sender:{nickname:'Synthetic'},own:false,state:'published',createdAt:1,canEdit:false,canDelete:false,version:3,contentStatus:'available',media:['a','b','c','d'].map(key=>({key,ref:key,url:`/authorized-${key}`,name:`${key}.png`,mimeType:'image/png',size:1,kind:1}))}
 let host:HTMLDivElement,root:Root
-const observers=new Set<{element?:Element;callback:IntersectionObserverCallback;options?:IntersectionObserverInit}>()
+const observers=new Set<{element?:Element;elements:Set<Element>;callback:IntersectionObserverCallback;options?:IntersectionObserverInit}>()
 beforeEach(()=>{
  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT',true)
  vi.stubGlobal('IntersectionObserver',class {
   element?:Element
+  elements=new Set<Element>()
   constructor(public callback:IntersectionObserverCallback,public options?:IntersectionObserverInit){observers.add(this)}
-  observe(element:Element){this.element=element}
-  disconnect(){observers.delete(this)}
+  observe(element:Element){this.element=element;this.elements.add(element)}
+  unobserve(element:Element){this.elements.delete(element);if(this.element===element)this.element=[...this.elements].at(-1)}
+  disconnect(){this.elements.clear();this.element=undefined;observers.delete(this)}
  })
  arkmeAuthStore.setAuth({status:'authenticated',environment:'test',userId:42})
  host=document.createElement('div');document.body.append(host);root=createRoot(host)
@@ -286,4 +290,157 @@ it('keeps both image permits available when a third background JSON read is queu
   expect(admitted().map(image => image.alt)).toEqual(['a.png', 'b.png'])
   expect(started).toBe(2)
  } finally { release(); await act(async () => { await Promise.all(jobs) }) }
+})
+
+it('keeps ArkmeMediaPreview same-origin images gated behind browser admission even under StrictMode and never blocks sends (R2-001)', async () => {
+ const releases: Array<() => void> = []
+ const hold = (op: string) => runArkmeBrowserRequest(op, undefined, () => new Promise<void>(resolve => { releases.push(resolve) }))
+ // Fill all 4 shared oss read slots (2 image + 2 interactive-read).
+ const held = [hold('image.read'), hold('image.read'), hold('media.preview.read'), hold('media.preview.read')]
+ const setAttributeSpy = vi.spyOn(HTMLImageElement.prototype, 'setAttribute')
+ const block = { kind: 'image' as const, mediaRef: 'chat-big-1', fileName: 'big.png', mimeType: 'image/png', size: 1024, sortOrder: 0 }
+ try {
+  await act(async () => Promise.resolve())
+  await act(async () => root.render(
+   <StrictMode>
+    <ArkmeMediaPreview blocks={[block]} selected={block} onSelect={() => undefined} onClose={() => undefined} />
+   </StrictMode>,
+  ))
+  const previewImg = host.querySelector<HTMLImageElement>('img[alt="big.png"]')!
+  expect(previewImg).not.toBeNull()
+  // Preview must stay unadmitted with no src while all 4 read slots are busy.
+  expect(previewImg.hasAttribute('src')).toBe(false)
+  // Slot 5 stays free for message sends and localFast SQLite reads.
+  await expect(runArkmeBrowserRequest('source.send-text', undefined, async () => 'sent')).resolves.toBe('sent')
+  await expect(runArkmeBrowserRequest('directory.preferences.read', undefined, async () => 'prefs')).resolves.toBe('prefs')
+
+  // Release 1 oss read slot -> preview admits and sets src exactly once even under StrictMode.
+  await act(async () => { releases.shift()!(); await Promise.resolve() })
+  expect(previewImg.getAttribute('src')).toBe('/arkme-self/api/media?ref=chat-big-1')
+  const previewSrcAssignments = setAttributeSpy.mock.calls.filter(([name, value]) => name === 'src' && value === '/arkme-self/api/media?ref=chat-big-1')
+  expect(previewSrcAssignments.length).toBeLessThanOrEqual(1)
+
+  await load(previewImg)
+  await act(async () => root.render(null))
+  expect(previewImg.hasAttribute('src')).toBe(false)
+ } finally {
+  setAttributeSpy.mockRestore()
+  releases.forEach(release => release())
+  await act(async () => { await Promise.all(held) })
+ }
+})
+
+it('cancels a queued background neighbor preload on next-image navigation so ReusablePreviewImage enters the foreground preview lane immediately (R2-003)', async () => {
+ const releases: Array<() => void> = []
+ const holdImage = () => runArkmeBrowserRequest('image.read', undefined, () => new Promise<void>(resolve => { releases.push(resolve) }))
+ const held = [holdImage(), holdImage()]
+ const previewImages = new AttachmentPreviewImages()
+ const preloadDoc = document.implementation.createHTMLDocument('preload')
+ const createdPreloads: HTMLImageElement[] = []
+ const origCreate = preloadDoc.createElement.bind(preloadDoc)
+ vi.spyOn(preloadDoc, 'createElement').mockImplementation(((tag: string, options?: ElementCreationOptions) => {
+  const el = origCreate(tag, options)
+  if (tag === 'img') createdPreloads.push(el as HTMLImageElement)
+  return el
+ }) as typeof preloadDoc.createElement)
+ try {
+  await act(async () => Promise.resolve())
+  // Neighbor n1 queues behind the 2 busy background image slots (no src yet).
+  previewImages.select('cur', ['n1'])
+  previewImages.prepare(preloadDoc, [{ key: 'n1', url: '/arkme-self/api/media?ref=neighbor-queued', size: 1024, current: () => true, subscribeInvalidation: () => () => undefined }])
+  expect(createdPreloads).toHaveLength(1)
+  expect(createdPreloads[0]!.hasAttribute('src')).toBe(false)
+
+  // User navigates to n1 while both image slots remain saturated: queued preload is cancelled and foreground preview starts immediately.
+  previewImages.select('n1', ['cur'])
+  const block = { kind: 'image' as const, mediaRef: 'neighbor-queued', fileName: 'n1.png', mimeType: 'image/png', size: 1024, sortOrder: 0 }
+  await act(async () => root.render(
+   <ArkmeMediaPreview
+    blocks={[block]}
+    selected={block}
+    onSelect={() => undefined}
+    onClose={() => undefined}
+    imageReuse={{ store: previewImages, key: 'n1', current: () => true, subscribeInvalidation: () => () => undefined }}
+   />,
+  ))
+  expect(createdPreloads[0]!.hasAttribute('src')).toBe(false)
+  const activeImg = host.querySelector<HTMLImageElement>('img[alt="n1.png"]')!
+  expect(activeImg).not.toBeNull()
+  expect(activeImg).not.toBe(createdPreloads[0])
+  expect(activeImg.getAttribute('src')).toBe('/arkme-self/api/media?ref=neighbor-queued')
+  await load(activeImg)
+  await act(async () => root.render(null))
+
+  // Release image slots and verify an already in-flight preload element IS still reused without starting a second GET.
+  releases.forEach(release => release())
+  await act(async () => { await Promise.all(held) })
+  previewImages.select('cur2', ['n2'])
+  previewImages.prepare(preloadDoc, [{ key: 'n2', url: '/arkme-self/api/media?ref=neighbor-inflight', size: 1024, current: () => true, subscribeInvalidation: () => () => undefined }])
+  await act(async () => Promise.resolve())
+  const inflightImg = createdPreloads[1]!
+  expect(inflightImg.getAttribute('src')).toBe('/arkme-self/api/media?ref=neighbor-inflight')
+  previewImages.select('n2', ['cur2'])
+  const block2 = { kind: 'image' as const, mediaRef: 'neighbor-inflight', fileName: 'n2.png', mimeType: 'image/png', size: 1024, sortOrder: 0 }
+  await act(async () => root.render(
+   <ArkmeMediaPreview
+    blocks={[block2]}
+    selected={block2}
+    onSelect={() => undefined}
+    onClose={() => undefined}
+    imageReuse={{ store: previewImages, key: 'n2', current: () => true, subscribeInvalidation: () => () => undefined }}
+   />,
+  ))
+  expect(host.querySelector<HTMLImageElement>('img[alt="n2.png"]')).toBe(inflightImg)
+ } finally {
+  previewImages.dispose()
+  releases.forEach(release => release())
+  await act(async () => { await Promise.all(held) })
+ }
+})
+
+it('resumes animated same-origin GIF without thumbnail after scrolling out of viewport and back in (R2-004)', async () => {
+ const getContextSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage: vi.fn() } as unknown as CanvasRenderingContext2D)
+ const toDataUrlSpy = vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL').mockReturnValue('data:image/png;base64,Zmlyc3Q=')
+ try {
+  await act(async () => root.render(
+   <ArkmeStickerMedia
+    isAnimated
+    playAnimation
+    previewUrl="/arkme-self/api/media?ref=chat-gif-1"
+    alt="chat-gif"
+   />,
+  ))
+  // Make AdmittedMediaImage visible so the GIF loads and captures its paused first frame.
+  await visible()
+  const playingImg = host.querySelector<HTMLImageElement>('img[alt="chat-gif"]')!
+  expect(playingImg.getAttribute('src')).toBe('/arkme-self/api/media?ref=chat-gif-1')
+  expect(playingImg.getAttribute('data-arkme-sticker-playback')).toBe('playing')
+  Object.defineProperty(playingImg, 'complete', { configurable: true, value: true })
+  await load(playingImg)
+
+  // Scroll out of viewport -> switches to paused data: URL frame (different React element type).
+  const triggerStickerViewport = async (target: Element, isIntersecting: boolean) => {
+   await act(async () => {
+    for (const observer of [...observers]) {
+     if (observer.elements.has(target)) {
+      observer.callback([{ target, isIntersecting }] as IntersectionObserverEntry[], {} as IntersectionObserver)
+     }
+    }
+   })
+  }
+  await triggerStickerViewport(playingImg, false)
+  const pausedImg = host.querySelector<HTMLImageElement>('img[alt="chat-gif"]')!
+  expect(pausedImg.getAttribute('data-arkme-sticker-playback')).toBe('paused')
+  expect(pausedImg.getAttribute('src')).toBe('data:image/png;base64,Zmlyc3Q=')
+
+  // Scroll back into viewport -> observer must have rebound to pausedImg and resume animated playback!
+  await triggerStickerViewport(pausedImg, true)
+  await visible()
+  const resumedImg = host.querySelector<HTMLImageElement>('img[alt="chat-gif"]')!
+  expect(resumedImg.getAttribute('data-arkme-sticker-playback')).toBe('playing')
+  expect(resumedImg.getAttribute('src')).toBe('/arkme-self/api/media?ref=chat-gif-1')
+ } finally {
+  getContextSpy.mockRestore()
+  toDataUrlSpy.mockRestore()
+ }
 })

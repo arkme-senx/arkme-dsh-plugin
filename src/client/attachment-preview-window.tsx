@@ -69,6 +69,9 @@ export class AttachmentPreviewImages {
     this.prune()
     const value=this.reserved?.key===key?this.reserved:undefined
     if(!value)return
+    // If the neighbor preload is still queued behind background image slots and has not started a GET,
+    // cancel the queued background permit so the active preview immediately enters the foreground preview lane.
+    if(this.active===value&&!value.image.hasAttribute('src')){this.remove(value);return}
     this.reserved=undefined;value.stop();value.stop=()=>{};value.claimed=true
     return value.image
   }

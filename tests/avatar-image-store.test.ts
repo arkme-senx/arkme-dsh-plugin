@@ -668,4 +668,76 @@ describe('avatar failure exponential backoff', () => {
       vi.useRealTimers()
     }
   })
+
+  it('recovers immediately when a fresh rotating grant replaces an expired grant that failed with team-reference-invalid, both during cooldown and while in-flight (R2-002)', async () => {
+    let now = 1_000
+    const invalidGrantErr = Object.assign(new Error('expired signed url'), {
+      body: { code: 'team-reference-invalid', retryable: false },
+    })
+    const calls: string[] = []
+    let releaseFirst!: () => void
+    const firstPending = new Promise<void>(resolve => { releaseFirst = resolve })
+    const reader = vi.fn(async (ref: string) => {
+      calls.push(ref)
+      if (ref === 'team-grant.expired-1' || ref === 'team-grant.expired-2') throw invalidGrantErr
+      if (ref === 'team-grant.inflight-expired') {
+        await firstPending
+        throw invalidGrantErr
+      }
+      return imagePayload(`ok:${ref}`)
+    })
+    const store = new InMemoryArkmeAvatarImageStore({
+      reader,
+      now: () => now,
+      failureBackoffMs: [5_000, 15_000],
+      invalidateOnError: error => (error as { body?: { code?: string } })?.body?.code === 'team-reference-invalid',
+    })
+    store.activateScope('prod:11')
+
+    // Case 1: expired-1 fails permanently -> same expired-1 stays suppressed during cooldown,
+    // but a newly rotated valid grant-2 bypasses the expired grant's permanent backoff and recovers.
+    const key1 = 'd'.repeat(64)
+    const sub1 = vi.fn()
+    const unsub1 = store.subscribe(key1, sub1)
+    await expect(store.load('team-grant.expired-1', key1)).rejects.toBe(invalidGrantErr)
+    now = 2_000
+    await expect(store.load('team-grant.expired-1', key1)).rejects.toMatchObject({
+      body: { code: ARKME_AVATAR_LOAD_BACKOFF_CODE },
+    })
+    await expect(store.load('team-grant.valid-2', key1)).resolves.toBe(imageDataUrl('ok:team-grant.valid-2'))
+    expect(sub1).toHaveBeenLastCalledWith(imageDataUrl('ok:team-grant.valid-2'))
+    expect(store.failureBackoffUntil(key1)).toBeUndefined()
+    unsub1()
+
+    // Case 2: valid-3 arrives WHILE inflight-expired is still running; when inflight-expired rejects with
+    // team-reference-invalid, it does not poison valid-3 and valid-3 recovers automatically.
+    const key2 = 'e'.repeat(64)
+    const sub2 = vi.fn()
+    const unsub2 = store.subscribe(key2, sub2)
+    const oldLoad = store.load('team-grant.inflight-expired', key2)
+    const rotatedLoad = store.load('team-grant.valid-3', key2)
+    releaseFirst()
+    await expect(oldLoad).rejects.toBe(invalidGrantErr)
+    await expect(rotatedLoad).resolves.toBe(imageDataUrl('ok:team-grant.valid-3'))
+    expect(sub2).toHaveBeenLastCalledWith(imageDataUrl('ok:team-grant.valid-3'))
+    expect(store.failureBackoffUntil(key2)).toBeUndefined()
+    unsub2()
+
+    // Case 3: if two distinct grants both fail permanently, re-submitting the first failed grant stays suppressed (no ping-pong).
+    const key3 = 'f'.repeat(64)
+    await expect(store.load('team-grant.expired-1', key3)).rejects.toBe(invalidGrantErr)
+    await expect(store.load('team-grant.expired-2', key3)).rejects.toBe(invalidGrantErr)
+    now = 3_000
+    await expect(store.load('team-grant.expired-1', key3)).rejects.toMatchObject({
+      body: { code: ARKME_AVATAR_LOAD_BACKOFF_CODE },
+    })
+    expect(calls).toEqual([
+      'team-grant.expired-1',
+      'team-grant.valid-2',
+      'team-grant.inflight-expired',
+      'team-grant.valid-3',
+      'team-grant.expired-1',
+      'team-grant.expired-2',
+    ])
+  })
 })
