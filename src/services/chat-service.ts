@@ -1104,6 +1104,9 @@ function chatExtensionTreeItemFromData(
   if (recordUid === '') return undefined
   const parentRecordUid = firstTextValue(edge, ['parent_record_uid', 'parentRecordUid'])
     || fallbackParentRecordUid
+  const branchRootRecordUid = firstTextValue(child, ['branch_root_record_uid', 'branchRootRecordUid'])
+  const rawDepth = integerLikeValue(child.depth)
+  const depth = rawDepth >= 1 ? rawDepth : undefined
   const recordOwnerUserId = recordOwnerId(edge.child_record_owner_user_id ?? edge.childRecordOwnerUserId)
   const senderDisplayName = firstTextValue(relation, [
     'display_name_snapshot', 'displayNameSnapshot', 'sender_display_name', 'senderDisplayName',
@@ -1121,8 +1124,10 @@ function chatExtensionTreeItemFromData(
     ...(numberValue(relation.seq) > 0 ? { sequence: numberValue(relation.seq) } : {}),
     recordUid,
     ...(parentRecordUid === '' ? {} : { parentRecordUid }),
+    ...(branchRootRecordUid === '' ? {} : { branchRootRecordUid }),
+    ...(depth === undefined ? {} : { depth }),
     ...(recordOwnerUserId === 0 ? {} : { recordOwnerUserId }),
-    level: 2,
+    level: depth !== undefined ? depth + 1 : 2,
     sourceKind: 'record_extension',
     ...(relation.representation == null ? {} : { representation: readTeamRepresentationDisplay(relation.representation)! }),
     senderDisplayName,
@@ -4069,6 +4074,37 @@ export class ChatService {
     return { created_at: createdAt, child_record_owner_user_id: owner, child_record_uid: uid }
   }
 
+  private chatExtensionSubtreeCursor(value: unknown): Record<string, unknown> {
+    const raw = objectValue(value), owner = recordOwnerId(raw.child_record_owner_user_id), uid = stringValue(raw.child_record_uid).trim()
+    if (owner === 0 || !uid || uid.length > 256) {
+      throw new ArkmePluginError('extension-pagination-invalid', '延展分页响应不完整，请重试', true, 502)
+    }
+    return { child_record_owner_user_id: owner, child_record_uid: uid }
+  }
+
+  private isSubtreeEndpointUnsupported(error: unknown): boolean {
+    if (error instanceof ArkmeUpstreamResponseError) {
+      return error.httpStatus === 404 || error.httpStatus === 405 || error.httpStatus === 501
+    }
+    if (error instanceof ArkmePluginError) {
+      const status = error.upstreamStatus ?? error.httpStatus
+      return status === 404 || status === 405 || status === 501
+    }
+    return false
+  }
+
+  private isSubtreeCursorStale(error: unknown): boolean {
+    if (error instanceof ArkmeUpstreamResponseError) {
+      const dataReason = objectValue(error.responseData).reason
+      if (dataReason === 'extension_cursor_stale') return true
+      if (error.reason === 'extension_cursor_stale') return true
+    }
+    if (error instanceof ArkmePluginError) {
+      return error.code === 'extension-cursor-stale' || error.reason === 'extension_cursor_stale'
+    }
+    return false
+  }
+
   private async probePendingNestedExtensionParent(
     source: ArkmeSourceRefPayload,
     chatSessionUid: string,
@@ -4123,52 +4159,118 @@ export class ChatService {
     }
     const scope = JSON.stringify([session.userId, chatSessionUid, String(parentRecordOwnerUserId), parentRecordUid, reference.relationUid, reference.sourceSequence, ...(source.groupDelegation ? [await this.source.sourceScopeKey(source)] : [])])
     let after: Record<string, unknown> | undefined
- let privateAfter = '', privateVersion = '', privateSupported = false, privateDone = false, savedPrivateTotal = 0, publicDone = false, publicTotal = 0
+    let publicMode: 'subtree' | 'tree' = 'subtree'
+    let privateAfter = '', privateVersion = '', privateSupported = false, privateDone = false, savedPrivateTotal = 0, publicDone = false, publicTotal = 0, truncated = false
     if (options.pageCursor) {
       if (!options.paginated) throw new ArkmePluginError('extension-cursor-invalid', '延展分页参数无效', false, 400)
       const parsed = await this.openSignedOpaquePayload(options.pageCursor, 'arkme-extension-page-v1', 'extension-cursor-invalid', '延展分页游标已失效，请重新打开详情')
       if (parsed.scope !== scope) throw new ArkmePluginError('extension-cursor-invalid', '延展分页游标与当前账号或消息不匹配', false, 403)
-      after = parsed.after ? this.chatExtensionPageCursor(parsed.after) : undefined
- privateAfter = stringValue(parsed.privateAfter); privateVersion = stringValue(parsed.privateVersion); publicDone = parsed.publicDone === true; publicTotal = numberValue(parsed.publicTotal); privateSupported = parsed.privateSupported === true; privateDone = parsed.privateDone === true; savedPrivateTotal = numberValue(parsed.privateTotal)
+      // Legacy cursors issued before subtree support omitted `publicMode` and strictly carry `/tree/page` semantics.
+      publicMode = parsed.publicMode === 'subtree' ? 'subtree' : 'tree'
+      after = parsed.after
+        ? (publicMode === 'subtree' ? this.chatExtensionSubtreeCursor(parsed.after) : this.chatExtensionPageCursor(parsed.after))
+        : undefined
+      privateAfter = stringValue(parsed.privateAfter); privateVersion = stringValue(parsed.privateVersion); publicDone = parsed.publicDone === true; publicTotal = numberValue(parsed.publicTotal); privateSupported = parsed.privateSupported === true; privateDone = parsed.privateDone === true; savedPrivateTotal = numberValue(parsed.privateTotal); truncated = parsed.truncated === true
     }
     const seen = new Set<string>(after ? [JSON.stringify(after)] : [])
     const children = new Map<string, unknown>()
     let total = publicTotal, nextCursor: string | undefined
- let nextPublic: Record<string, unknown> | undefined
+    let nextPublic: Record<string, unknown> | undefined
     let auditPendingProtocol = false
     const collectPublicTree = async (bypassFirstPageCache: boolean) => {
+      let staleCursorRetried = false
+      let forceBypassFirstPageCache = bypassFirstPageCache
       if (!publicDone) do {
         signal?.throwIfAborted()
-        const treeRequestBody = {
-          chat_session_uid: chatSessionUid, parent_record_owner_user_id: parentRecordOwnerUserId,
-          parent_record_uid: parentRecordUid, limit: 100, ...(after ? { after_cursor: after } : {}),
-        }
-        const fetchTreePage = (attempt: number) => this.sourceChatPost<Record<string, unknown>>(
+        const fetchLegacyTreePage = (attempt: number) => this.sourceChatPost<Record<string, unknown>>(
           source,
           '/api/v1/chats/extensions/tree/page',
-          treeRequestBody,
+          {
+            chat_session_uid: chatSessionUid, parent_record_owner_user_id: parentRecordOwnerUserId,
+            parent_record_uid: parentRecordUid, limit: 100, ...(after ? { after_cursor: after } : {}),
+          },
           session,
           signal,
-          ...(attempt > 0 || (bypassFirstPageCache && after === undefined) ? [{ bypassCache: true, cacheMs: 0 }] : []),
+          ...(attempt > 0 || (forceBypassFirstPageCache && after === undefined) ? [{ bypassCache: true, cacheMs: 0 }] : []),
         )
-        const data = after === undefined && !bypassFirstPageCache
-          ? await this.withParentAuditPendingRetry(fetchTreePage, session, signal)
-          : await fetchTreePage(0)
+        const fetchSubtreePage = (attempt: number) => this.sourceChatPost<Record<string, unknown>>(
+          source,
+          '/api/v1/chats/extensions/subtree/page',
+          {
+            chat_session_uid: chatSessionUid, anchor_record_owner_user_id: parentRecordOwnerUserId,
+            anchor_record_uid: parentRecordUid, limit: 100, ...(after ? { after_cursor: after } : {}),
+          },
+          session,
+          signal,
+          ...(attempt > 0 || (forceBypassFirstPageCache && after === undefined) ? [{ bypassCache: true, cacheMs: 0 }] : []),
+        )
+        let data: Record<string, unknown>
+        if (publicMode === 'subtree') {
+          try {
+            data = after === undefined && !forceBypassFirstPageCache
+              ? await this.withParentAuditPendingRetry(fetchSubtreePage, session, signal)
+              : await fetchSubtreePage(0)
+          } catch (error) {
+            if (this.isSubtreeEndpointUnsupported(error)) {
+              if (after === undefined && !options.pageCursor) {
+                publicMode = 'tree'
+                data = !forceBypassFirstPageCache
+                  ? await this.withParentAuditPendingRetry(fetchLegacyTreePage, session, signal)
+                  : await fetchLegacyTreePage(0)
+              } else if (!options.paginated && !staleCursorRetried) {
+                // Rolling-deploy fallback mid-pagination: restart once cleanly on legacy `/tree/page`.
+                staleCursorRetried = true
+                forceBypassFirstPageCache = true
+                publicMode = 'tree'
+                after = undefined
+                seen.clear()
+                children.clear()
+                total = 0
+                truncated = false
+                continue
+              } else {
+                throw new ArkmePluginError('extension-cursor-stale', '延展内容已更新，正在重新加载', true, 409, { reason: 'extension_cursor_stale' })
+              }
+            } else if (after !== undefined && this.isSubtreeCursorStale(error)) {
+              if (!options.paginated && !staleCursorRetried) {
+                staleCursorRetried = true
+                forceBypassFirstPageCache = true
+                after = undefined
+                seen.clear()
+                children.clear()
+                total = 0
+                truncated = false
+                continue
+              }
+              throw new ArkmePluginError('extension-cursor-stale', '延展内容已变化，正在重新加载', true, 409, { reason: 'extension_cursor_stale' })
+            } else {
+              throw error
+            }
+          }
+        } else {
+          data = after === undefined && !forceBypassFirstPageCache
+            ? await this.withParentAuditPendingRetry(fetchLegacyTreePage, session, signal)
+            : await fetchLegacyTreePage(0)
+        }
         signal?.throwIfAborted()
         privateSupported = !source.groupDelegation && data.private_thought_reply_protocol === 1
         if (data.audit_pending_protocol === 1) auditPendingProtocol = true
-        total = Math.max(total, integerLikeValue(data.total))
+        if (data.truncated === true) truncated = true
+        total = Math.max(total, integerLikeValue(data.total_visible_count ?? data.total))
         for (const child of listValue(data.children)) {
           const projected = chatExtensionTreeItemFromData(child, parentRecordUid)
           if (!projected) continue
           children.set(JSON.stringify([String(projected.recordOwnerUserId ?? ''), projected.recordUid, projected.sequence ?? '', projected.parentRecordUid]), child)
         }
         if (data.has_more !== true) { publicDone = true; break }
-        const next = this.chatExtensionPageCursor(data.next_after_cursor), key = JSON.stringify(next)
+        const next = publicMode === 'subtree'
+          ? this.chatExtensionSubtreeCursor(data.next_after_cursor)
+          : this.chatExtensionPageCursor(data.next_after_cursor)
+        const key = JSON.stringify(next)
         if (seen.has(key)) throw new ArkmePluginError('extension-pagination-invalid', '延展分页未前进，请重试', true, 502)
         seen.add(key)
         if (options.paginated) {
-nextPublic = next
+          nextPublic = next
           break
         }
         after = next
@@ -4265,8 +4367,9 @@ nextPublic = next
       privateDone = true
     }
     if (nextPublic || nextPrivate) {
-      const encoded = encodeOpaqueJson({ scope, ...(nextPublic ? { after: nextPublic } : {}), publicDone,
-        publicTotal: total, privateAfter: nextPrivate, privateVersion, privateDone, privateTotal, privateSupported })
+      const encoded = encodeOpaqueJson({ scope, publicMode, ...(nextPublic ? { after: nextPublic } : {}), publicDone,
+        publicTotal: total, privateAfter: nextPrivate, privateVersion, privateDone, privateTotal, privateSupported,
+        ...(truncated ? { truncated: true } : {}) })
       const signature = createHmac('sha256', await this.runtime.stateStore.uniqueCode()).update(encoded).digest('base64url')
       nextCursor = `arkme-extension-page-v1.${encoded}.${signature}`
     }
@@ -4313,7 +4416,7 @@ nextPublic = next
     const extensions = (await this.hydrateExtensionMedia(projections, session, signal))
       .sort((left, right) => right.sendAtMillis - left.sendAtMillis)
     const extensionCount = Math.max(total, extensions.length)
-    return extensionCount <= 0 && !nextCursor ? undefined : { extensionCount, extensions, ...(nextCursor ? { nextCursor } : {}) }
+    return extensionCount <= 0 && !nextCursor ? undefined : { extensionCount, extensions, ...(nextCursor ? { nextCursor } : {}), ...(truncated ? { truncated: true } : {}) }
   }
 
   /** Personal and topic notes share the record-owned tree, including replies outside the original topic. */
@@ -4858,6 +4961,7 @@ nextPublic = next
       parentRecordUid: reference.recordUid,
       extensionCount: recordContext?.extensionCount ?? 0,
       extensions: recordContext?.extensions ?? [],
+      ...(recordContext?.truncated ? { truncated: true } : {}),
       ...(recordContext && 'nextCursor' in recordContext && recordContext.nextCursor ? { nextCursor: String(recordContext.nextCursor) } : {}),
       ...(recordContext !== undefined && 'extensionParent' in recordContext
         ? { extensionParent: recordContext.extensionParent as ArkmeTimelineExtensionParent } : {}),
