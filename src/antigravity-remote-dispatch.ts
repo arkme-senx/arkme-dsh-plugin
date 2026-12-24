@@ -189,6 +189,7 @@ export interface AntigravityRemoteDispatchOptions {
   readonly isPidAlive?: (pid: number) => boolean
   readonly createWebSocket?: (url: string) => WebSocketLike
   readonly triggerCollectorSync?: (homeDir: string, conversationId?: string) => void
+  readonly queryPeerStatus?: (expectedAccountScope: string, signal?: AbortSignal) => Promise<AntigravityRemoteDispatchStatus | undefined>
   readonly logger?: {
     info?(msg: string, ...args: unknown[]): void
     warn?(msg: string, ...args: unknown[]): void
@@ -203,6 +204,28 @@ const MAX_IDEMPOTENCY_ENTRIES = 128
 const MAX_ALLOWLISTED_CONVERSATIONS = 32
 const PREBOUND_TEST_TTL_MS = 5 * 60_000
 const SAFE_CONVERSATION_ID_RE = /^[A-Za-z0-9_-]{4,128}$/
+const VALID_BRIDGE_STATES = new Set<AntigravityRemoteBridgeState>([
+  'disabled',
+  'connecting',
+  'online',
+  'antigravity-not-running',
+  'kicked',
+  'error',
+])
+
+function isValidPeerRemoteStatus(value: unknown): value is AntigravityRemoteDispatchStatus {
+  if (!value || typeof value !== 'object') return false
+  const candidate = value as Record<string, unknown>
+  return typeof candidate.supported === 'boolean'
+    && typeof candidate.enabled === 'boolean'
+    && typeof candidate.bridgeState === 'string'
+    && VALID_BRIDGE_STATES.has(candidate.bridgeState as AntigravityRemoteBridgeState)
+    && typeof candidate.deviceName === 'string'
+    && typeof candidate.antigravityInstalled === 'boolean'
+    && typeof candidate.antigravityRunning === 'boolean'
+    && typeof candidate.collectorConfigured === 'boolean'
+    && typeof candidate.collectorRunning === 'boolean'
+}
 
 function defaultIsPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false
@@ -280,6 +303,7 @@ export class AntigravityRemoteDispatchController {
   private reconcilePending = false
   private scopeAbortController = new AbortController()
   private yieldedToPeer: boolean
+  private peerStatusQuery: ((expectedAccountScope: string, signal?: AbortSignal) => Promise<AntigravityRemoteDispatchStatus | undefined>) | undefined
   private disposed = false
   private syncInFlightByScope = new Map<string, Promise<void>>()
   private readonly lastErrorByScope = new Map<string, string>()
@@ -298,6 +322,13 @@ export class AntigravityRemoteDispatchController {
     this.triggerCollectorSync = options.triggerCollectorSync ?? defaultTriggerCollectorSync
     this.getHostname = options.hostname ?? (() => os.hostname())
     this.yieldedToPeer = options.initiallyYieldedToPeer === true
+    this.peerStatusQuery = options.queryPeerStatus
+  }
+
+  setPeerStatusQuery(
+    query: ((expectedAccountScope: string, signal?: AbortSignal) => Promise<AntigravityRemoteDispatchStatus | undefined>) | undefined,
+  ): void {
+    this.peerStatusQuery = query
   }
 
   isYieldedToPeer(): boolean {
@@ -1415,6 +1446,12 @@ export class AntigravityRemoteDispatchController {
 
   async status(expectedAccountScope: string, signal?: AbortSignal): Promise<AntigravityRemoteDispatchStatus> {
     const account = await this.requireMatchingAccount(expectedAccountScope)
+    if (this.yieldedToPeer && this.peerStatusQuery) {
+      const peerStatus = await this.peerStatusQuery(account.scope, signal).catch(() => undefined)
+      if (isValidPeerRemoteStatus(peerStatus)) {
+        return peerStatus
+      }
+    }
     const saved = this.readAccountRecord(account.scope)
     const deviceName = this.deviceName()
     const installed = this.hasAntigravityAppInstalled()
@@ -1430,9 +1467,11 @@ export class AntigravityRemoteDispatchController {
 
     let effectiveBridgeState: AntigravityRemoteBridgeState = !saved.enabled
       ? 'disabled'
-      : this.activeScope === account.scope
-        ? this.bridgeState
-        : 'connecting'
+      : this.yieldedToPeer
+        ? 'connecting'
+        : this.activeScope === account.scope
+          ? this.bridgeState
+          : 'connecting'
     if (saved.enabled && !liveHub && effectiveBridgeState === 'online') {
       effectiveBridgeState = 'antigravity-not-running'
     }
