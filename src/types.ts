@@ -185,7 +185,7 @@ export interface ArkmeBillingOrderSnapshot {
   creditedAtMillis?: number
 }
 
-export type ArkmeContactIdentifierKind = 'phone' | 'arkme_id'
+export type ArkmeContactIdentifierKind = 'phone' | 'arkme_id' | 'email'
 
 /** Browser/model-safe projection returned by contact lookup. */
 export interface ArkmeContactTeamSearchResult {
@@ -2177,6 +2177,12 @@ export interface ArkmeSourceItem {
   /** Whether new-message notifications are allowed for this conversation. */
   notificationAllowed?: boolean
   hasUnreadMention?: boolean
+  /** True when an unfamiliar external email session is folded into the muted 「外部来信」 drawer row. */
+  externalMailFolded?: boolean
+  /** Normalized counterpart email for `pending_email:*` or mail-origin sessions. */
+  counterpartEmail?: string
+  /** Canonical session direct pair key (e.g. `pending_email:<owner_uid>:<lower_email>`). */
+  directPairKey?: string
   unreadMentionKind?: 'all' | 'direct' | undefined
   /** Effective chat notification state. True when mute is on or push notifications are disabled. */
   isMuted?: boolean
@@ -2425,6 +2431,24 @@ export interface ArkmeTimelineMentionTarget {
   botDirectoryKey?: string
 }
 
+export interface ArkmeMailCardMetadata {
+  schemaVersion: number
+  mailUid: string
+  direction: 'inbound' | 'outbound'
+  fromEmail: string
+  fromName: string
+  primaryToEmail: string
+  matchedAliasEmail: string
+  toCount: number
+  ccCount: number
+  attachmentCount: number
+  firstAttachmentName: string
+  trustTier: string
+  hasUnverifiedWarning: boolean
+  deliveryStatus: string
+  repliedByMemberName: string
+}
+
 export interface ArkmeTimelineItem {
   /** Local delivery evidence for an item presented from the personal outbox. */
   localState?: NonNullable<ArkmeSelfRecordItem['localState']>
@@ -2457,6 +2481,8 @@ export interface ArkmeTimelineItem {
   senderNameSnapshot?: boolean
   /** Record owner manual-edit fact; independent of AI polish and content version. */
   hasManualEdit?: boolean | undefined
+  /** Display-only mail card metadata frozen at `display_kind === 2` (`template_extra.mail_card`). */
+  mailCard?: ArkmeMailCardMetadata
   /** Display-only call status; room, participant and call identifiers stay host-side. */
   callRecord?: {
     stableId?: string

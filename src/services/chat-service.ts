@@ -1,4 +1,5 @@
 // PARITY_SPEC: docs/feature-parity/background-sound-progressive-status.md@v1 | docs/feature-parity/member-join-display-name.md@v1 | docs/feature-parity/historical-sender-avatar.md@v2 | docs/feature-parity/desktop-proxy-im-latency.md@v3
+import { parseArkmeMailCardMetadata } from '../mail-card-metadata.js'
 import { currentProfileRecordSnapshot, firstHistoricalAvatarSnapshotRef } from '../record-sender-snapshot.js'
 import { ChatReadRecovery } from '../chat-read-recovery.js'
 import {
@@ -7633,6 +7634,10 @@ export class ChatService {
           ...(extensionProjection === undefined ? {} : extensionProjection),
           templateKind: numberValue(payload.template_kind),
           displayKind: numberValue(payload.display_kind),
+          ...(numberValue(payload.display_kind) === 2 ? (() => {
+            const mailCard = parseArkmeMailCardMetadata(payload)
+            return mailCard ? { mailCard } : {}
+          })() : {}),
           contentBlocks,
           ...(this.media.recordMediaUnavailable(item, contentBlocks) ? { mediaUnavailable: true } : {}),
           ...(this.media.recordMediaUnavailable(item, contentBlocks, true) ? { attachmentSnapshotUnavailable: true } : {}),
@@ -8842,6 +8847,10 @@ export class ChatService {
         ...(recordManualEditFact(item) === undefined ? {} : { hasManualEdit: recordManualEditFact(item) }),
         templateKind: numberValue(payload.template_kind),
         displayKind: numberValue(payload.display_kind),
+        ...(numberValue(payload.display_kind) === 2 ? (() => {
+          const mailCard = parseArkmeMailCardMetadata(payload)
+          return mailCard ? { mailCard } : {}
+        })() : {}),
         version: numberValue(payload.version ?? record.version),
         updateAtMillis: numberValue(payload.update_at ?? record.update_at),
         ...(recordDurationMillis === undefined ? {} : { recordDurationMillis }),

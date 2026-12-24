@@ -105,6 +105,7 @@ export type MiniAppPermissionScope =
   | 'notification:send'
   | 'activity:write'
   | 'system:contacts'
+  | 'system:mail'
   | 'wechat_import:read'
   | 'wechat_import:manage'
   | 'dingtalk_archive:read'
@@ -220,6 +221,7 @@ const ALL_ONLY_SCOPES = new Set<MiniAppPermissionScope>([
   'notification:send',
   'activity:write',
   'system:contacts',
+  'system:mail',
   'dingtalk_archive:bind',
   'dingtalk_archive:bound_read',
   'wechat_import:read',

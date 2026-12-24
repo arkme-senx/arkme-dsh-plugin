@@ -1,3 +1,4 @@
+import { arkmeMailMiniApp } from './mail-miniapp-controller.js'
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
 import { tr, useArkmeLocale } from './locale.js'
 import { IconNewChatOutlineMedium, IconPlusOutlineMedium } from '@deepseek-ai/dsh-client-ui-primitives'
@@ -110,6 +111,7 @@ export function ArkmeQuickAddMenu({ onContactAdd, onCreateGroup, onStartCall, on
         onNewDshSession !== undefined && { id: 'dsh', label: '新建 DSH 会话', icon: <IconNewChatOutlineMedium />, onSelect: onNewDshSession },
         onAddLongArticle !== undefined && { id: 'article', label: '添加长文', icon: <FileText size={16} aria-hidden />, onSelect: onAddLongArticle },
         { id: 'contact', label: '添加联系人', icon: icon(arkmeUserAddIconBase64), onSelect: onContactAdd },
+        { id: 'write-email', label: '写邮件', icon: <FileText size={16} aria-hidden />, onSelect: () => arkmeMailMiniApp.open({ route: 'compose' }) },
         { id: 'group', label: '创建群聊', icon: icon(arkmeGroupIconBase64), onSelect: onCreateGroup },
         { id: 'bot', label: '添加 Bot', icon: icon(arkmeBotIconBase64), onSelect: onAddBot },
         onStartCall !== undefined && { id: 'call', label: '发起通话', icon: <PhoneCall size={16} />, onSelect: onStartCall },

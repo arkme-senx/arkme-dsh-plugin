@@ -1,4 +1,5 @@
 // PARITY_SPEC: docs/feature-parity/member-join-display-name.md@v1; docs/feature-parity/desktop-proxy-im-latency.md@v3 (跨端对齐必读：群聊入群提示、全局代理连接池传输与发送结果待确认单主权草稿恢复)
+import { arkmeMailMiniApp } from './mail-miniapp-controller.js'
 import { arkmeTimelineConversationPreview, combineMediaPreviewPrefix, formatContentBlocksMediaMarker, normalizePreviewDisplayText } from '../message-preview.js'
 import { findConversationRecord, matchesConversationRecord, type ConversationRecordTarget } from '../timeline-record-target.js'
 import { ArkmeRecallDetail, ArkmeRecallPolicyCard, ArkmeRecallPolicyPanel, ArkmeRecalledMessage,
@@ -13267,7 +13268,31 @@ export function ArkmeSurface({
                 disabled={composerTextDisabled || stickerSuggestSending}
                 onSelect={sendSuggestedPackSticker}
               />}
-            <ArkmeComposerCard focused={composerInputFocused} hasTarget={composerHasTarget} highlighted={composerResize.highlighted} borderColor={colors.border}
+            {source?.directPairKey?.startsWith('pending_email:') ? <button
+              type="button"
+              data-arkme-pending-email-reply-bar="true"
+              onClick={() => {
+                const to = source.counterpartEmail?.trim()
+                arkmeMailMiniApp.open({ route: 'compose', ...(to ? { to } : {}) })
+              }}
+              style={{
+                width: '100%',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 8,
+                padding: '12px 16px',
+                borderRadius: 12,
+                border: `1px solid ${colors.border}`,
+                background: 'var(--arkme-surface, #f9fafb)',
+                color: 'var(--arkme-accent, #2563eb)',
+                fontSize: 14,
+                fontWeight: 500,
+                cursor: 'pointer',
+              }}
+            >
+              ✉️ {tr('点击通过即我邮箱回复')}{source.counterpartEmail ? ` (${source.counterpartEmail})` : ''}…
+            </button> : <ArkmeComposerCard focused={composerInputFocused} hasTarget={composerHasTarget} highlighted={composerResize.highlighted} borderColor={colors.border}
               ref={composerRef}
               className="arkme-conversation-composer-inner"
               data-arkme-primary-composer="true"
@@ -13285,6 +13310,7 @@ export function ArkmeSurface({
                 activeRecordReeditComposer === undefined && { id: 'cloud', label: '云端文件', icon: <Cloud />, onSelect: () => { setResourcePicker({ kind: 'file', scope: captureComposerAsyncScope() }); setAddMenuOpen(false) } },
                 activeRecordReeditComposer === undefined && { id: 'article', label: '即我文档', icon: <Article />, disabled: pendingArticle?.sending === true, onSelect: () => { if (pendingArticle?.sending) return; setArticlePickerScope(captureComposerAsyncScope()); setAddMenuOpen(false) } },
                 activeRecordReeditComposer === undefined && { id: 'gallery', label: '视图库', icon: <Images />, onSelect: () => { setResourcePicker({ kind: 'gallery', scope: captureComposerAsyncScope() }); setAddMenuOpen(false) } },
+                activeRecordReeditComposer === undefined && sourceIsChat && { id: 'write-email', label: '邮件', icon: <Article />, onSelect: () => { setAddMenuOpen(false); arkmeMailMiniApp.open({ route: 'compose', ...(source?.counterpartEmail ? { to: source.counterpartEmail } : {}) }) } },
               ]} />}
             <input ref={fileInputRef} type="file" multiple hidden onChange={event => { void selectFiles(event.currentTarget.files) }} />
             <div className="arkme-conversation-input-card">
@@ -13558,7 +13584,7 @@ export function ArkmeSurface({
               owner={recordInputCaptureOwner}
               draftKey={recordInputCaptureDraftKey}
             />}
-          </ArkmeComposerCard>
+          </ArkmeComposerCard>}
           </div></footer>}
           {activeSelectMode !== undefined && <ArkmeMessageSelectionBar style={styles.selectBar} count={selectedMessageCount} actions={[
             source !== undefined && isArkmeSelfWorkspaceSource(source) && {
