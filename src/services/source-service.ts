@@ -2505,6 +2505,13 @@ export class SourceService {
         sourceKey: await this.chatDirectorySourceKey(session.userId, uid),
         kind,
         directMessageAdmissionApplicable: sessionKind === 1 && numberValue(counterpart.user_id) > 0,
+        ...(bundle.external_mail_folded === true || chatSession.external_mail_folded === true ? { externalMailFolded: true } : {}),
+        ...(stringValue(bundle.counterpart_email ?? chatSession.counterpart_email ?? supplement.counterpart_email).trim()
+          ? { counterpartEmail: stringValue(bundle.counterpart_email ?? chatSession.counterpart_email ?? supplement.counterpart_email).trim() }
+          : {}),
+        ...(stringValue(chatSession.direct_pair_key ?? bundle.direct_pair_key).trim()
+          ? { directPairKey: stringValue(chatSession.direct_pair_key ?? bundle.direct_pair_key).trim() }
+          : {}),
         counterpartPresence: parsedCounterpartPresence,
         presenceObservedAtMillis,
         ...groupOwnerProjection(kind, bundle, session.userId),
@@ -3188,6 +3195,13 @@ export class SourceService {
       sourceKey: await this.chatDirectorySourceKey(session.userId, uid),
       kind,
       directMessageAdmissionApplicable: sessionKind === 1 && numberValue(counterpart.user_id) > 0,
+      ...(bundle.external_mail_folded === true || chatSession.external_mail_folded === true ? { externalMailFolded: true } : {}),
+      ...(stringValue(bundle.counterpart_email ?? chatSession.counterpart_email ?? supplement.counterpart_email).trim()
+        ? { counterpartEmail: stringValue(bundle.counterpart_email ?? chatSession.counterpart_email ?? supplement.counterpart_email).trim() }
+        : {}),
+      ...(stringValue(chatSession.direct_pair_key ?? bundle.direct_pair_key).trim()
+        ? { directPairKey: stringValue(chatSession.direct_pair_key ?? bundle.direct_pair_key).trim() }
+        : {}),
       ...presencePatch,
       ...groupOwnerProjection(kind, bundle, session.userId),
       displayName,

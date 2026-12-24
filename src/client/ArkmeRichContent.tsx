@@ -1,3 +1,4 @@
+import { arkmeMailMiniApp } from './mail-miniapp-controller.js'
 import { arkmeWallClockIso } from './display-time-zone.js'
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
 import { ImageSquare } from '@phosphor-icons/react/dist/icons/ImageSquare'
@@ -1502,6 +1503,55 @@ export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachme
     setRetryVersions(new Map())
   }, [mediaRevision])
   if (item.callRecord !== undefined) return <ArkmeCallRecordContent call={item.callRecord} revision={version} onOpenDetail={onCallDetailOpen} />
+  if (item.mailCard !== undefined) {
+    const mail = item.mailCard
+    const subject = item.title?.trim() || tr('(无主题)')
+    const senderText = mail
+      ? mail.direction === 'outbound'
+        ? `${tr('发往')} ${mail.primaryToEmail}`
+        : mail.fromName && mail.fromEmail
+          ? `${mail.fromName} <${mail.fromEmail}>`
+          : mail.fromName || mail.fromEmail
+      : ''
+    const snippet = (item.textContent || '').replace(/^✉️\s*\[邮件]\s*[^\n]*\n?/, '').trim()
+    const meta = [
+      mail && mail.ccCount > 0 ? `${tr('抄送')} ${mail.ccCount}` : '',
+      mail && mail.attachmentCount > 0 ? `📎 ${mail.attachmentCount}${mail.firstAttachmentName ? ` · ${mail.firstAttachmentName}` : ''}` : '',
+      mail?.repliedByMemberName ? `${mail.repliedByMemberName}${tr('已回复')}` : '',
+    ].filter(Boolean).join(' · ')
+    return <div
+      data-arkme-mail-card={mail?.mailUid ?? ''}
+      role="button"
+      tabIndex={0}
+      onClick={() => { if (mail?.mailUid) arkmeMailMiniApp.open({ route: 'detail', mail_uid: mail.mailUid }) }}
+      onKeyDown={e => { if ((e.key === 'Enter' || e.key === ' ') && mail?.mailUid) { e.preventDefault(); arkmeMailMiniApp.open({ route: 'detail', mail_uid: mail.mailUid }) } }}
+      style={{
+        display: 'grid',
+        gap: 6,
+        padding: '10px 12px',
+        borderRadius: 10,
+        border: mail?.hasUnverifiedWarning ? '1px solid #d97706' : '1px solid var(--arkme-border, #e5e7eb)',
+        background: 'var(--arkme-surface, #f9fafb)',
+        cursor: mail?.mailUid ? 'pointer' : 'default',
+        maxWidth: 360,
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+        <strong style={{ fontSize: 14, lineHeight: '20px', wordBreak: 'break-word' }}>✉️ {subject}</strong>
+        {mail?.hasUnverifiedWarning && <span style={{ fontSize: 11, color: '#b45309', background: '#fef3c7', padding: '1px 6px', borderRadius: 6, flexShrink: 0 }}>{tr('未验签')}</span>}
+      </div>
+      {senderText && <div style={{ fontSize: 12, color: 'var(--arkme-secondary, #6b7280)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{senderText}</div>}
+      {snippet && <div style={{ fontSize: 13, lineHeight: '19px', color: 'var(--arkme-text, #374151)', display: '-webkit-box', WebkitLineClamp: 3, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{snippet}</div>}
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 12, color: 'var(--arkme-secondary, #6b7280)', borderTop: '1px solid var(--arkme-border, #e5e7eb)', paddingTop: 6 }}>
+        <span>{meta || tr('点击查看邮件详情')}</span>
+        {mail?.mailUid && <button
+          type="button"
+          onClick={e => { e.stopPropagation(); arkmeMailMiniApp.open({ route: 'reply', mail_uid: mail.mailUid }) }}
+          style={{ border: 'none', background: 'transparent', color: 'var(--arkme-accent, #2563eb)', cursor: 'pointer', fontSize: 12, fontWeight: 500, padding: 0 }}
+        >{tr('回复')}</button>}
+      </div>
+    </div>
+  }
   if (item.dingTalkBindNotice !== undefined) return <div ref={contentRef}><ArkmeDingTalkBindNoticeCard notice={item.dingTalkBindNotice} own={item.isMe} /></div>
   const selfQuote = selectedTextNotePresentation(item.textContent, item.localSelfQuote)
   if (selfQuote && item.status === 1 && item.textFormat !== 'markdown') return <div data-arkme-message-content="message" data-arkme-content-presentation={presentation}>

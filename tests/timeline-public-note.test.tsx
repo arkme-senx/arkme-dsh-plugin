@@ -5,8 +5,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ArkmeWorldFeedItem } from '../src/types.js'
 import {
   ArkmeTimelinePublicNote,
+  WORLD_REPLY_HOT_THRESHOLD,
   WorldStructuredDetailFallback,
   formatWorldMediaClock,
+  formatWorldReplyCount,
   worldPostRelativeTime,
   worldTimelineCardLinkChip,
   worldTimelineCardMediaItems,
@@ -414,5 +416,154 @@ describe('ArkmeTimelinePublicNote', () => {
     expect(mocks.read).toHaveBeenCalledTimes(1)
     expect(mocks.read).toHaveBeenCalledWith('viewport-gated-ref', expect.any(AbortSignal))
     expect(host.querySelector('[data-arkme-world-timeline-card="loaded"]')).not.toBeNull()
+  })
+
+  it('renders calm, hot capsule, 999+ cap, and hidden zero reply counts with accessible labels', async () => {
+    expect(formatWorldReplyCount(0)).toBe('0')
+    expect(formatWorldReplyCount(9)).toBe('9')
+    expect(formatWorldReplyCount(999)).toBe('999')
+    expect(formatWorldReplyCount(1000)).toBe('999+')
+    expect(formatWorldReplyCount(-4)).toBe('0')
+
+    mocks.read.mockResolvedValueOnce(makeNote({ extendCount: 3, extendCountKnown: true }))
+    await act(async () => {
+      root.render(
+        <ArkmeTimelinePublicNote recordRef="calm-ref" authorName="小明" isGroup accountKey="prod:11" store={store} />,
+      )
+    })
+    let badge = host.querySelector('[data-arkme-world-reply-count]')
+    expect(badge?.getAttribute('data-arkme-world-reply-count')).toBe('3')
+    expect(badge?.getAttribute('data-arkme-world-reply-heat')).toBe('normal')
+    expect(badge?.textContent).toBe('回应 3')
+    expect(host.querySelector('[data-arkme-world-timeline-card="loaded"]')?.getAttribute('aria-label')).toContain('3 条回应')
+
+    mocks.read.mockResolvedValueOnce(makeNote({ extendCount: WORLD_REPLY_HOT_THRESHOLD, extendCountKnown: true }))
+    await act(async () => {
+      root.render(
+        <ArkmeTimelinePublicNote recordRef="hot-ref" authorName="小明" isGroup accountKey="prod:11" store={store} />,
+      )
+    })
+    badge = host.querySelector('[data-arkme-world-reply-count]')
+    expect(badge?.getAttribute('data-arkme-world-reply-count')).toBe(String(WORLD_REPLY_HOT_THRESHOLD))
+    expect(badge?.getAttribute('data-arkme-world-reply-heat')).toBe('hot')
+    expect(badge?.textContent).toBe(`回应 ${String(WORLD_REPLY_HOT_THRESHOLD)}`)
+
+    mocks.read.mockResolvedValueOnce(makeNote({ extendCount: 1205, extendCountKnown: true }))
+    await act(async () => {
+      root.render(
+        <ArkmeTimelinePublicNote recordRef="overflow-ref" authorName="小明" isGroup accountKey="prod:11" store={store} />,
+      )
+    })
+    badge = host.querySelector('[data-arkme-world-reply-count]')
+    expect(badge?.getAttribute('data-arkme-world-reply-heat')).toBe('hot')
+    expect(badge?.textContent).toBe('回应 999+')
+    expect(host.querySelector('[data-arkme-world-timeline-card="loaded"]')?.getAttribute('aria-label')).toContain('1205 条回应')
+
+    mocks.read.mockResolvedValueOnce(makeNote({ extendCount: 0, extendCountKnown: true }))
+    await act(async () => {
+      root.render(
+        <ArkmeTimelinePublicNote recordRef="zero-ref" authorName="小明" isGroup accountKey="prod:11" store={store} />,
+      )
+    })
+    expect(host.querySelector('[data-arkme-world-reply-count]')).toBeNull()
+    expect(host.querySelector('[data-arkme-world-timeline-card="loaded"]')?.getAttribute('aria-label')).not.toContain('条回应')
+  })
+
+  it('preserves cached count on fail-open omit, clears on authoritative zero, and fences stale revalidate responses', async () => {
+    let resolveSlow!: (item: ArkmeWorldFeedItem) => void
+    let resolveFresh!: (item: ArkmeWorldFeedItem) => void
+    const slowStore = new TimelineWorldCardStore({
+      readRecord: vi.fn()
+        .mockImplementationOnce(() => new Promise<ArkmeWorldFeedItem>(resolve => { resolveSlow = resolve }))
+        .mockImplementationOnce(() => new Promise<ArkmeWorldFeedItem>(resolve => { resolveFresh = resolve })),
+      debounceMillis: 0,
+      bindGlobals: false,
+    })
+
+    // Start initial load, then revalidate immediately before initial load resolves (simulating stale race).
+    const release = slowStore.retain('prod:11', 'race-ref', { immediate: true })
+    slowStore.revalidate('prod:11', 'race-ref')
+
+    resolveFresh(makeNote({ extendCount: 12, extendCountKnown: true }))
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(slowStore.getSnapshot('prod:11', 'race-ref').item?.extendCount).toBe(12)
+
+    // Stale first response arrives later with outdated count 2 and must be ignored.
+    resolveSlow(makeNote({ extendCount: 2, extendCountKnown: true }))
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(slowStore.getSnapshot('prod:11', 'race-ref').item?.extendCount).toBe(12)
+
+    // Transient fail-open omit (extendCountKnown: false) preserves cached count 12 across consecutive omits
+    // even when initial cached item had legacy extendCountKnown: undefined.
+    slowStore.recordLoaded('prod:11', 'legacy-ref', makeNote({ extendCount: 8 }))
+    slowStore.recordLoaded('prod:11', 'legacy-ref', makeNote({ extendCount: 0, extendCountKnown: false }))
+    expect(slowStore.getSnapshot('prod:11', 'legacy-ref').item?.extendCount).toBe(8)
+    slowStore.recordLoaded('prod:11', 'legacy-ref', makeNote({ extendCount: 0, extendCountKnown: false }))
+    expect(slowStore.getSnapshot('prod:11', 'legacy-ref').item?.extendCount).toBe(8)
+
+    // Authoritative zero (extendCountKnown: true) clears cached count to 0.
+    slowStore.recordLoaded('prod:11', 'legacy-ref', makeNote({ extendCount: 0, extendCountKnown: true }))
+    expect(slowStore.getSnapshot('prod:11', 'legacy-ref').item?.extendCount).toBe(0)
+
+    // Fresh unavailable entry is not re-fetched immediately by revalidate(), and orphan unmounted refs are ignored.
+    slowStore.markUnavailable('prod:11', 'gone-ref')
+    slowStore.revalidate('prod:11', 'gone-ref')
+    expect(slowStore.getSnapshot('prod:11', 'gone-ref').status).toBe('unavailable')
+    slowStore.revalidate('prod:11', 'never-mounted-ref')
+    expect(slowStore.getSnapshot('prod:11', 'never-mounted-ref').status).toBe('idle')
+
+    release()
+    slowStore.dispose()
+
+    // Batch mode: detaching one ref via revalidate lets siblings settle, and late error does not clobber recordLoaded.
+    let resolveSharedBatch!: (items: (ArkmeWorldFeedItem | null)[]) => void
+    let resolveRevalidated!: (items: (ArkmeWorldFeedItem | null)[]) => void
+    const readRecordsBatch = vi.fn()
+      .mockImplementationOnce(() => new Promise<(ArkmeWorldFeedItem | null)[]>(resolve => { resolveSharedBatch = resolve }))
+      .mockImplementationOnce(() => new Promise<(ArkmeWorldFeedItem | null)[]>(resolve => { resolveRevalidated = resolve }))
+    const batchStore = new TimelineWorldCardStore({
+      readRecordsBatch,
+      debounceMillis: 15,
+      bindGlobals: false,
+    })
+    const releaseA = batchStore.retain('prod:11', 'batch-a', { immediate: false })
+    const releaseB = batchStore.retain('prod:11', 'batch-b', { immediate: false })
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(readRecordsBatch).toHaveBeenCalledTimes(1)
+    expect(readRecordsBatch).toHaveBeenNthCalledWith(1, ['batch-a', 'batch-b'], expect.any(AbortSignal))
+    batchStore.revalidate('prod:11', 'batch-a')
+    expect(readRecordsBatch).toHaveBeenCalledTimes(2)
+    resolveRevalidated([makeNote({ recordRef: 'live-a', extendCount: 15, extendCountKnown: true })])
+    resolveSharedBatch([
+      makeNote({ recordRef: 'stale-a', extendCount: 1, extendCountKnown: true }),
+      makeNote({ recordRef: 'live-b', extendCount: 4, extendCountKnown: true }),
+    ])
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(batchStore.getSnapshot('prod:11', 'batch-a').item?.extendCount).toBe(15)
+    expect(batchStore.getSnapshot('prod:11', 'batch-b').item?.extendCount).toBe(4)
+
+    // Late single-read unavailable error after recordLoaded must not overwrite loaded entry.
+    let rejectStaleUnavailable!: (err: unknown) => void
+    const errStore = new TimelineWorldCardStore({
+      readRecord: vi.fn().mockImplementationOnce(() => new Promise<ArkmeWorldFeedItem>((_r, reject) => { rejectStaleUnavailable = reject })),
+      debounceMillis: 0,
+      bindGlobals: false,
+    })
+    const releaseErr = errStore.retain('prod:11', 'err-race', { immediate: true })
+    errStore.recordLoaded('prod:11', 'err-race', makeNote({ extendCount: 11, extendCountKnown: true }))
+    rejectStaleUnavailable(new ArkmeClientError({ code: 'arkme-code-10004', message: 'gone', retryable: false }))
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(errStore.getSnapshot('prod:11', 'err-race').status).toBe('loaded')
+    expect(errStore.getSnapshot('prod:11', 'err-race').item?.extendCount).toBe(11)
+    releaseErr()
+    errStore.dispose()
+
+    releaseA()
+    releaseB()
+    batchStore.dispose()
   })
 })

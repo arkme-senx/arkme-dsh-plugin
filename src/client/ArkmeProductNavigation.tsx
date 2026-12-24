@@ -1,4 +1,5 @@
 // PARITY_SPEC: docs/feature-parity/device-security-system-miniapp.md (跨端对齐必读：左下角头像菜单登录设备管理切换为拉起官方系统小程序 account-devices)
+import { arkmeMailMiniApp } from './mail-miniapp-controller.js'
 import { LoginDeviceEntry } from './ArkmeLoginDevices.js'
 import { currentClientVersionCode, formatProductVersion } from './product-version.js'
 import { IdentityCopyLinkButton } from './IdentityCopyLinkButton.js'
@@ -64,7 +65,7 @@ export interface ArkmeProductNavigationProps {
 }
 
 type NavigationItem = {
-  id: 'conversations' | 'contacts' | 'calls' | 'recordings' | 'calendar' | 'arrangements' | 'world' | 'explore' | 'docs' | 'extensions'
+  id: 'conversations' | 'contacts' | 'mail' | 'calls' | 'recordings' | 'calendar' | 'arrangements' | 'world' | 'explore' | 'docs' | 'extensions'
   label: string
   icon: Icon
 }
@@ -72,6 +73,7 @@ type NavigationItem = {
 const items: NavigationItem[] = [
   { id: 'conversations', get label() { return tr("对话") }, icon: ChatCircleText },
   { id: 'contacts', get label() { return tr("联系人") }, icon: AddressBook },
+  { id: 'mail', get label() { return tr("即我邮箱") }, icon: FileText },
   { id: 'calls', get label() { return tr("通话") }, icon: PhoneCall },
   { id: 'recordings', get label() { return tr("录音") }, icon: Waveform },
   { id: 'calendar', get label() { return tr("日历") }, icon: CalendarBlank },
@@ -82,7 +84,7 @@ const items: NavigationItem[] = [
   { id: 'extensions', get label() { return tr("市集") }, icon: PuzzlePiece },
 ]
 
-const CORE_IDS = new Set<NavigationItem['id']>(['conversations', 'contacts', 'recordings', 'calendar', 'docs'])
+const CORE_IDS = new Set<NavigationItem['id']>(['conversations', 'contacts', 'mail', 'recordings', 'calendar', 'docs'])
 const MORE_ITEMS = items.filter(item => !CORE_IDS.has(item.id))
 
 const styles: Record<string, CSSProperties> = {
@@ -379,6 +381,7 @@ export function ArkmeProductNavigation({
       return
     }
     if (id === 'contacts') arkmeUi.showContacts()
+    else if (id === 'mail') arkmeMailMiniApp.open({ route: 'home' })
     else if (id === 'calls') arkmeUi.showCalls()
     else if (id === 'recordings') arkmeUi.showRecordings()
     else if (id === 'world') arkmeUi.showWorld()

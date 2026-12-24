@@ -1339,3 +1339,122 @@ it('preserves root multipart upload error when sibling workers abort and rejects
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+it('allows bot avatars up to 8 MiB and cancels rejected image/media response bodies without exhausting pooled sockets', async () => {
+  const { default: http } = await import('node:http')
+  const { createArkmePooledFetch } = await import('../../src/services/http-transport.js')
+  const pngHeader = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+  const largeBotAvatar = Buffer.concat([pngHeader, Buffer.alloc(2_500_000, 0x11)])
+  const oversizedChunk = Buffer.alloc(64 * 1024, 0x22)
+  const server = http.createServer((req, res) => {
+    const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
+    if (pathname === '/oversized-bot.jpg') {
+      res.writeHead(200, { 'content-type': 'image/jpeg', 'content-length': String(10 * 1024 * 1024) })
+      let i = 0
+      const push = () => {
+        while (i < 160 && !res.destroyed) {
+          i += 1
+          if (!res.write(oversizedChunk)) { res.once('drain', push); return }
+        }
+        if (!res.destroyed) res.end()
+      }
+      push()
+      return
+    }
+    if (pathname === '/error-500.jpg') {
+      res.writeHead(500, { 'content-type': 'text/plain', 'content-length': String(256 * 1024) })
+      for (let i = 0; i < 4; i += 1) res.write(oversizedChunk)
+      res.end()
+      return
+    }
+    if (pathname === '/video-not-image.mp4') {
+      res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': String(1024 * 1024) })
+      let i = 0
+      const push = () => {
+        while (i < 16 && !res.destroyed) {
+          i += 1
+          if (!res.write(oversizedChunk)) { res.once('drain', push); return }
+        }
+        if (!res.destroyed) res.end()
+      }
+      push()
+      return
+    }
+    if (pathname === '/bot-2_5mb.png') {
+      res.writeHead(200, { 'content-type': 'image/png', 'content-length': String(largeBotAvatar.byteLength) })
+      res.end(largeBotAvatar)
+      return
+    }
+    res.writeHead(200, { 'content-type': 'image/png', 'content-length': String(pngHeader.byteLength) })
+    res.end(pngHeader)
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const port = (server.address() as { port: number }).port
+  const baseUrl = `http://127.0.0.1:${String(port)}`
+  // Disable transport timers so the test strictly proves MediaService cancels every rejected body itself.
+  const pooled = createArkmePooledFetch({
+    interactiveMaxSockets: 2,
+    interactiveMaxFreeSockets: 2,
+    unconsumedBodyTimeoutMs: 0,
+    bodyIdleTimeoutMs: 0,
+  })
+  // Rewrite trusted HTTPS test host to our local HTTP server while routing every byte through createArkmePooledFetch.
+  const routedFetch: typeof fetch = (input, init) => {
+    const raw = input instanceof URL ? input.toString() : String(input)
+    const rewritten = raw.replace(/^https:\/\/jotmo-userfiles-test\.oss-cn-hangzhou\.aliyuncs\.com/, baseUrl)
+    return pooled(rewritten, init)
+  }
+  const sessions = { read: async () => ({ userId: 42, accessToken: 'a', refreshToken: 'r' }), write: async () => {}, delete: async () => {} }
+  const runtime = new ServiceRuntime(config, sessions, {} as StateStore, routedFetch)
+  const openBotImageRef = vi.fn(async (ref: string) => {
+    if (ref.includes('oversized')) return { sourceUrl: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/oversized-bot.jpg?x-oss-signature=fixture' }
+    if (ref.includes('err500')) return { sourceUrl: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/error-500.jpg?x-oss-signature=fixture' }
+    if (ref.includes('bot25')) return { sourceUrl: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/bot-2_5mb.png?x-oss-signature=fixture' }
+    return { sourceUrl: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/small.png?x-oss-signature=fixture' }
+  })
+  const media = new MediaService(runtime, new ProfileService(runtime), {} as never, { recordUid: () => '' }, { openBotImageRef } as never)
+  try {
+    // 1) A 2.5 MiB bot avatar must succeed (aligned with MAX_ARKME_PROFILE_IMAGE_BYTES = 8 MiB).
+    const bot25 = await media.readImage('arkme-bot-image-v1.bot25', { signal: AbortSignal.timeout(5_000) })
+    expect(bot25.mediaType).toBe('image/png')
+    expect(bot25.bytes).toBe(largeBotAvatar.byteLength)
+
+    // 2) Repeated >8 MiB 413 rejections, 500 responses, non-image 415 refs, and fetchMedia 500s
+    // (> interactiveMaxSockets=2) must cancel response bodies and NEVER deadlock the pool.
+    for (let i = 0; i < 4; i += 1) {
+      await expect(media.readImage(`arkme-bot-image-v1.oversized-${String(i)}`, { signal: AbortSignal.timeout(2_000) }))
+        .rejects.toMatchObject({ code: 'image-too-large' })
+      await expect(media.readImage(`arkme-bot-image-v1.err500-${String(i)}`, { signal: AbortSignal.timeout(2_000) }))
+        .rejects.toMatchObject({ code: 'image-download-failed' })
+    }
+    const videoRef = media.issueMediaRef(42, {
+      remoteUrl: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/video-not-image.mp4',
+      mimeType: 'video/mp4',
+      fileName: 'clip.mp4',
+      size: 1024 * 1024,
+    })
+    for (let i = 0; i < 3; i += 1) {
+      await expect(media.readImage(videoRef, { signal: AbortSignal.timeout(2_000) }))
+        .rejects.toMatchObject({ code: 'image-type-unsupported' })
+    }
+    const errorMediaRef = media.issueMediaRef(42, {
+      remoteUrl: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/error-500.jpg',
+      mimeType: 'image/jpeg',
+      fileName: 'broken.jpg',
+      size: 256 * 1024,
+    })
+    for (let i = 0; i < 3; i += 1) {
+      await expect(media.fetchMedia(errorMediaRef, undefined, AbortSignal.timeout(2_000)))
+        .rejects.toMatchObject({ code: 'media-fetch-failed' })
+    }
+
+    // 3) Pool must still serve fresh images immediately.
+    const fresh = await media.readImage('arkme-bot-image-v1.small-ok', { signal: AbortSignal.timeout(2_000) })
+    expect(fresh.mediaType).toBe('image/png')
+    expect(fresh.bytes).toBe(pngHeader.byteLength)
+  } finally {
+    runtime.dispose()
+    pooled.dispose()
+    await new Promise<void>(resolve => { server.closeAllConnections?.(); server.close(() => resolve()) })
+  }
+})

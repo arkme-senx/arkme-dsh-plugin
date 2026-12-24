@@ -33,6 +33,7 @@ import type {
 } from '../types.js'
 import { callArkme } from './api.js'
 import { ArkmeExternalAi } from './ArkmeExternalAi.js'
+import { arkmeMailMiniApp } from './mail-miniapp-controller.js'
 import { arkmeContactsMiniAppPref } from './contacts-miniapp-pref.js'
 import type { WorkBuddyGrantTarget } from './workbuddy-authorization.js'
 import { ArkmeProfileEditor } from './ArkmeProfileEditor.js'
@@ -1258,6 +1259,10 @@ export function ArkmeSettingsSurface({ view = 'account', workBuddyGrant }: { vie
         <AccountInfoRow icon={<EnvelopeSimple size={18} />} title={tr('邮箱')} value={profile?.contact.emailMasked || ''}
           {...(!profile?.contact.emailMasked ? { action: tr('绑定'), disabled: profile === undefined,
             onClick: () => { setActiveAccountDialog('email'); setAccountFeedback('') } } : {})} />
+        <AccountInfoRow icon={<EnvelopeSimple size={18} />} title={tr('即我邮箱')}
+          value={profile?.arkmeId ? `${profile.arkmeId.toLowerCase()}@arkme.cn` : tr('点击定制 @arkme.cn')}
+          action={tr('管理')}
+          onClick={() => { arkmeMailMiniApp.open({ route: 'settings' }) }} />
         {accountFeedback !== '' ? <p className="arkme-account-feedback" role="status"><WarningCircle size={14} aria-hidden />{accountFeedback}</p> : null}
       </SettingsGroup>}
       {authenticatedAccountKey && <SettingsGroup title={tr("外部 AI")}>

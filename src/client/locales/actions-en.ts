@@ -1084,6 +1084,7 @@ export const actionEnglish: Record<string,string> = {
   "这条内容已不可查看": "This post is no longer available",
   "发布了一条内容": "Shared a post",
   "回应 {v0}": "{v0} responses",
+  "{v0} 条回应": "{v0} replies",
   "查看": "View",
   "刚刚": "Just now",
   "{v0}分钟前": "{v0}m ago",

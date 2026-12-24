@@ -701,6 +701,20 @@ export function mutateContacts(
   return client.request('mp.data.contacts.mutate', params)
 }
 
+export function queryMail(
+  client: MiniAppBridgeClient,
+  params: { action: string; payload?: Record<string, unknown> },
+): Promise<Record<string, unknown>> {
+  return client.request('mp.data.mail.query', params)
+}
+
+export function mutateMail(
+  client: MiniAppBridgeClient,
+  params: { action: string; payload?: Record<string, unknown> },
+): Promise<Record<string, unknown>> {
+  return client.request('mp.data.mail.mutate', params)
+}
+
 export function queryWechatImport(
   client: MiniAppBridgeClient,
   params: { action: string; params?: Record<string, unknown> },
@@ -907,6 +921,10 @@ export function createMiniAppSDK(transport: MiniAppBridgeTransport, options?: Mi
       contacts: {
         query: (params: { action: string; payload?: Record<string, unknown> }) => queryContacts(client, params),
         mutate: (params: { action: string; payload?: Record<string, unknown> }) => mutateContacts(client, params),
+      },
+      mail: {
+        query: (params: { action: string; payload?: Record<string, unknown> }) => queryMail(client, params),
+        mutate: (params: { action: string; payload?: Record<string, unknown> }) => mutateMail(client, params),
       },
       wechatImport: {
         query: (params: { action: string; params?: Record<string, unknown> }) => queryWechatImport(client, params),
