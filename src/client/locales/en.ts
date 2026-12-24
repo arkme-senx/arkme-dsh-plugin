@@ -3038,7 +3038,6 @@ USB 固件升级|USB firmware upgrade
 正在升级…|Upgrading…
 升级进行中，请勿拔出 USB 数据线或断开电源|Upgrade in progress — do not unplug USB or disconnect power
 固件升级进度|Firmware upgrade progress
-已启动 USB 固件升级，请保持 USB 连接不要拔线|Started USB firmware upgrade. Keep USB connected.
 已导出充电盒脱敏诊断文件|Exported sanitized case diagnostics
 吊坠|Pendant
 恢复模式|Recovery mode
@@ -3112,6 +3111,26 @@ USB 供电正常|USB power connected
 上次连接时在仓吊坠扫描尚未完成，请重新连接 USB 后点击「刷新状态」。|The previous docked-pendant scan was incomplete. Reconnect USB and click "Refresh status".
 充电盒仍在扫描其余槽位，请稍后点击「刷新状态」查看完整在仓吊坠。|The charging case is still scanning the remaining slot. Click "Refresh status" shortly for the full list.
 上次连接时其余槽位尚未完成扫描，请重新连接 USB 后点击「刷新状态」。|The remaining slot had not finished scanning during the last session. Reconnect USB and click "Refresh status".
+当前固件未提供电量信息|Battery info not provided by this firmware
+供电方式未上报|Power source not reported
+可用空间|Free space
+固件|Firmware
+固件更新|Firmware update
+设备状态|Device status
+空槽位|Empty slot
+在仓|Docked
+扫描中…|Scanning…
+槽位未供电|Slot unpowered
+未检测|Not detected
+充电盒当前未给槽位供电（如电量过低），暂时无法检测在仓吊坠，接通电源后点击「刷新状态」。|The charging case is not powering its slots (for example, low battery), so docked pendants cannot be detected. Connect power and click "Refresh status".
+硬件安全保护下，电脑端仅可读取设备身份；存储卡、网络与在仓吊坠请在即我手机 App 中查看。|With hardware protection on, the desktop can only read device identity. Check storage, network and docked pendants in the Jotmo mobile app.
+上次连接时的数据|From last connection
+连接后显示网络与同步状态|Network and sync status appear after connecting
+上次连接的网络|Network at last connection
+充电盒未连接，重新连接 USB 后即可一键升级。|The charging case is disconnected. Reconnect USB to upgrade.
+升级中，请勿拔线|Upgrading — keep USB connected
+正在升级在仓吊坠|Upgrading docked pendants
+正在升级至最新正式版|Upgrading to the latest release
 执行|Run
 思考|Think
 自动|Auto

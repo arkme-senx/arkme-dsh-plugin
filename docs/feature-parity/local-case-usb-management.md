@@ -1,6 +1,6 @@
 # 桌面端充电盒与在仓吊坠 USB 管理与升级契约 v1
 
-> 更新时间：2026-12-24 10:15 (UTC+08:00)  
+> 更新时间：2026-12-24 17:00 (UTC+08:00)  
 > 关联代码：`src/local-case/{contract,state,uart-client,owner,upgrade-runner}.ts`、`src/client/recordings/{LocalCaseDetail,LocalRecorderEntry}.tsx`
 
 ## 1. 范围与单向权威事实
@@ -39,3 +39,13 @@ macOS 打开 CP2102N 串口会硬件复位 ESP32-S3，且 `CHARGE_V1_3` 为 2 �
 ## 4. 已知物理边界
 
 - `CHARGE_V0_2`（Hub）存量固件在 `usb_host_install()` 后立即上报 `usb_snapshot_valid: true`，PC 端冷启 `< 2500ms && recorders.length === 0` 兜底可覆盖 0→1 枚举；若 Hub 双仓先后在 1.8s 与 2.3s 出现，极端情况下可能只采到第 1 颗，点击「刷新状态」即可补齐。
+
+## 5. 桌面端呈现规则（v1.1 单栏仪表盘）
+
+只改呈现、不改上述数据契约。每项事实只在一个位置出现，未观测的事实不得被渲染成“空”或“正常”。
+
+- **布局**：设备切换上移到弹窗标题栏（仅 ≥ 2 台设备时可选择，原生 `select` 透明覆盖保留键盘/读屏）；充电盒与无设备态为单栏仪表盘，仅录音器保留「存储/同步/录音列表」侧栏。Hero 承载名称、连接、固件版本与环境（生产环境为纯文本，测试/待核对为橙色胶囊）。
+- **读取域优先级**：`telemetryRedacted` → 单张受限说明卡（隐藏状态条/固件卡/槽位）；`firmwarePlan.caseReasonCode === 'mp_mobile_ota_required'`（产线身份快照）→ 只显示固件卡（手机 App 更新）与“仅可读取设备身份”说明，隐藏状态条与槽位；`!connected` → 遥测标注「上次连接时的数据」，不回放充电/同步/上传、`pending_verify`、`ownershipWiping` 等实时态，隐藏升级主按钮并以「重新连接」为主操作。
+- **固件主按钮**：仅在存在可升级项且已连接时渲染；被 `pending`/解绑清理/`PENDANT_COMMIT_OUTCOME_UNKNOWN` 暂时占用时禁用；升级进行中由步骤条与进度条唯一表达，不再渲染禁用的「正在升级…」。`job.doNotUnplug` 独立驱动勿拔线警示（含 `blocked`），运行中的升级在标题栏全局可见（切换设备后仍可见并可跳回）；任意 `completed` 任务以完成回执呈现。
+- **槽位视图**：恒定 2 个物理槽位。`bay ∈ {1,2}` 的吊坠落对应槽并标号；`bay` 缺失/越界/冲突的吊坠按序填空槽且不标号，此时空槽也不标号；`> 2` 颗时追加渲染并显示真实数量。硬件插画只点亮已证明槽位。扫描中未知槽显示「扫描中…/待复核」；`power.rail === 'off'`（固件 `case_status.c` 此时上报 0 颗）显示「槽位未供电」，均不得显示「未放入吊坠」。
+

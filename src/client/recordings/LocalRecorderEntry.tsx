@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/local-case-usb-management.md (§5 标题栏设备切换、单栏仪表盘与录音器侧栏边界)
 import { RecordingUtcOffsetChoice } from './RecordingUtcOffsetChoice.js'
 import { recordingBatchOffset } from '../../recording-time.js'
 import { formatArkmeDateTime, formatArkmeTime, useArkmeEffectiveTimeZone } from '../display-time-zone.js'
@@ -25,8 +26,11 @@ const stopReason = (row: LocalRecorderRecording, syncing: boolean, scanComplete:
   const reason = row.info?.stopReason
   return reason == null ? tr('未知') : tr(['正常结束', '插入 USB', '低电量', '存储已满', '内部错误', 'VAD 静音结束', 'VAD 模式变更', 'App 手动暂停'][reason] ?? `未知原因 ${reason}`)
 }
-function Glyph({ name, size = 18 }: { name: 'wave' | 'case' | 'clock' | 'drive' | 'alert' | 'sync' | 'play' | 'pause' | 'down'; size?: number }) {
+function Glyph({ name, size = 18 }: { name: 'wave' | 'case' | 'clock' | 'drive' | 'alert' | 'sync' | 'play' | 'pause' | 'down' | 'search' | 'close' | 'chevron'; size?: number }) {
   const paths = {
+    search: 'M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14Zm9 2-4-4',
+    close: 'M6 6l12 12M18 6 6 18',
+    chevron: 'm7 10 5 5 5-5',
     wave: 'M3 10v4m4-7v10m5-14v18m5-14v10m4-7v4',
     case: 'M4 7a3 3 0 0 1 3-3h10a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3V7Zm1 4h14M12 7.5h.01',
     clock: 'M12 7v5l3 2M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0',
@@ -111,9 +115,8 @@ export function LocalRecorderPanel({ mediaPath, onClose, onShowImports }: { medi
       finally { if (!controller.signal.aborted) timer = setTimeout(() => { void poll() }, 2000) }
     }
     void poll()
-    const clock = setInterval(() => setNow(Date.now()), 1000)
     const previousFocus = document.activeElement as HTMLElement | null
-    panel.current?.querySelector<HTMLButtonElement>('button')?.focus()
+    panel.current?.focus()
     const escape = (event: KeyboardEvent) => {
       if (event.key === 'Escape') onClose()
       if (event.key === 'Tab') {
@@ -127,8 +130,13 @@ export function LocalRecorderPanel({ mediaPath, onClose, onShowImports }: { medi
     const move = (event: PointerEvent) => { if (drag.current) setSidebarWidth(Math.max(280, Math.min(380, drag.current.width + event.clientX - drag.current.x))) }
     const stopDrag = () => { drag.current = undefined }
     window.addEventListener('keydown', escape); window.addEventListener('pointermove', move); window.addEventListener('pointerup', stopDrag)
-    return () => { controller.abort(); clearTimeout(timer); clearInterval(clock); window.removeEventListener('keydown', escape); window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', stopDrag); if (previousFocus?.isConnected) previousFocus.focus() }
+    return () => { controller.abort(); clearTimeout(timer); window.removeEventListener('keydown', escape); window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', stopDrag); if (previousFocus?.isConnected) previousFocus.focus() }
   }, [])
+  useEffect(() => {
+    if (!syncing) return
+    const clock = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(clock)
+  }, [syncing])
   useEffect(() => { if (!recordingId && device?.recordings[0]) setRecordingId(device.recordings[0].id) }, [device?.id, device?.recordings, recordingId])
   useEffect(() => { startDirty.current = false; setPrepared(undefined); setEditZone(displayTimeZone); setOffsetMinutes(recording?.startAtMillis == null ? undefined : recordingBatchOffset(recording.startAtMillis, displayTimeZone) / 60_000); setStartAt(localDate(recording?.startAtMillis ?? null, displayTimeZone)); setOwnership('self'); setNotice(''); setImportOpen(false); setPosition(0); setPlaying(false) }, [recording?.id])
   useEffect(() => { if (!startDirty.current) { setEditZone(displayTimeZone); setOffsetMinutes(recording?.startAtMillis == null ? undefined : recordingBatchOffset(recording.startAtMillis, displayTimeZone) / 60_000); setStartAt(localDate(recording?.startAtMillis ?? null, displayTimeZone)) } }, [recording?.id, recording?.startAtMillis, displayTimeZone])
@@ -146,7 +154,6 @@ export function LocalRecorderPanel({ mediaPath, onClose, onShowImports }: { medi
     if (!activeCase) return
     void action('case-upgrade', async () => {
       acceptSnapshot(await callArkme<LocalRecorderSnapshot>('recorders.local.case.upgrade', { caseId: activeCase.id }, lifetime.current?.signal))
-      if (!lifetime.current?.signal.aborted) setNotice('已启动 USB 固件升级，请保持 USB 连接不要拔线')
     })
   }
   const exportCaseDiagnostics = () => {
@@ -191,70 +198,61 @@ export function LocalRecorderPanel({ mediaPath, onClose, onShowImports }: { medi
   const endTime = recording?.info?.endAtMillis ?? (recording?.startAtMillis != null ? recording.startAtMillis + (recording.info?.cachedDurationMillis ?? recording.durationMillis) : null)
   const info = recording?.info
   const syncButton = <button type="button" className="arkme-rec-button" disabled={Boolean(pending) || !device?.connected && !syncing} onClick={sync}>{tr(syncing ? '停止同步' : '同步新增录音')}</button>
+  const discoverLabel = tr(pending === 'discover' ? '正在查找…' : '查找设备')
+  const targetOptions = [
+    ...cases.map(row => ({ value: `case:${row.id}`, label: `${tr('充电盒')} · ${row.shortId}`, connected: row.connected })),
+    ...recorders.map(row => ({ value: `recorder:${row.id}`, label: `${tr('录音器')} · ${row.serialNumber ?? row.name}`, connected: row.connected })),
+  ]
+  const hasDevices = targetOptions.length > 0
+  // A running upgrade stays visible in the header even after switching to another device.
+  const upgradingCase = cases.find(row => row.upgradeJob?.state === 'running')
+  // Device context lives in the header; only a recorder has a master list (recordings) worth a sidebar.
+  const showSidebar = Boolean(device)
   return <div role="presentation" className="arkme-rec-overlay">
     <style>{recorderCss}</style>
-    <section ref={panel} role="dialog" aria-modal="true" aria-label={tr('本地设备')} className="arkme-rec-panel" style={{ '--rec-sidebar': `${sidebarWidth}px` } as CSSProperties}>
+    <section ref={panel} role="dialog" aria-modal="true" aria-label={tr('本地设备')} tabIndex={-1} className="arkme-rec-panel" style={{ '--rec-sidebar': `${sidebarWidth}px` } as CSSProperties}>
       <header className="arkme-rec-header">
         <span className="arkme-rec-brand-badge" aria-hidden="true"><Glyph name={activeCase ? 'case' : 'wave'} size={16} /></span>
-        <strong>{tr('本地设备')}</strong>
-        <span className="arkme-rec-header-status" role="status">{activeCase?.upgradeJob?.state === 'running' ? <><Glyph name="sync" size={14} />{activeCase.upgradeJob.currentStepLabel} {Math.round(activeCase.upgradeJob.progressPct)}%</> : syncing && <><Glyph name="down" size={14} />{tr('后台读取')} {progress === null ? '…' : `${Math.floor(progress * 100)}%`}</>}</span>
-        <button type="button" className="arkme-rec-button" disabled={Boolean(pending) || snapshot?.supported === false} onClick={discover}>{tr(pending === 'discover' ? '正在查找…' : '查找设备')}</button>
-        <button type="button" className="arkme-rec-button" aria-label={tr('关闭本地设备')} onClick={onClose}>{tr('关闭')}</button>
+        <strong className="arkme-rec-title">{tr('本地设备')}</strong>
+        {hasDevices && <div className={`arkme-rec-switcher ${targetOptions.length > 1 ? 'is-selectable' : ''}`}>
+          <span className={`arkme-rec-dot ${anyConnected ? 'is-online' : ''}`} aria-hidden="true" />
+          <span className="arkme-rec-switcher-label">{targetOptions.find(option => option.value === activeTargetValue)?.label ?? targetOptions[0]?.label}</span>
+          {/* A transparent native select keeps keyboard/screen-reader behaviour while the pill controls the look. */}
+          {targetOptions.length > 1 && <><select aria-label={tr('选择本地设备')} value={activeTargetValue} disabled={Boolean(pending)} onChange={event => selectTarget(event.target.value)}>
+            {targetOptions.map(option => <option key={option.value} value={option.value}>{option.connected ? option.label : `${option.label} · ${tr('未连接')}`}</option>)}
+          </select><Glyph name="chevron" size={14} /></>}
+        </div>}
+        <span className={`arkme-rec-header-status ${upgradingCase?.upgradeJob?.doNotUnplug ? 'is-critical' : ''}`} role="status">{upgradingCase?.upgradeJob ? <>{upgradingCase.id === activeCase?.id ? <Glyph name="sync" size={14} /> : <button type="button" className="arkme-rec-link" onClick={() => selectTarget(`case:${upgradingCase.id}`)}>{upgradingCase.name}</button>}{upgradingCase.upgradeJob.doNotUnplug ? tr('升级中，请勿拔线') : upgradingCase.upgradeJob.currentStepLabel} {Math.round(upgradingCase.upgradeJob.progressPct)}%</> : syncing && <><Glyph name="down" size={14} />{tr('后台读取')} {progress === null ? '…' : `${Math.floor(progress * 100)}%`}</>}</span>
+        <button type="button" className="arkme-rec-button arkme-rec-ghost" aria-label={discoverLabel} disabled={Boolean(pending) || snapshot?.supported === false} onClick={discover}><Glyph name="search" size={15} /><span>{discoverLabel}</span></button>
+        <span className="arkme-rec-header-divider" aria-hidden="true" />
+        <button type="button" className="arkme-rec-icon-button" aria-label={tr('关闭本地设备')} title={tr('关闭')} onClick={onClose}><Glyph name="close" size={16} /></button>
       </header>
       {(error || notice || snapshot?.supported === false) && <div className="arkme-rec-messages">
         {error && <p role="alert" className="arkme-rec-error">{error}</p>}
         {notice && <p role="status">{tr(notice)} {notice.includes('导入') && <button type="button" className="arkme-rec-link" onClick={() => { onClose(); onShowImports() }}>{tr('查看导入任务')}</button>}</p>}
         {snapshot?.supported === false && <p>{tr(snapshot.reason ?? '当前环境不支持本地设备')}</p>}
       </div>}
-      <div className="arkme-rec-body">
-        <aside className="arkme-rec-sidebar" aria-label={tr('设备与录音列表')}>
+      <div className={`arkme-rec-body ${showSidebar ? '' : 'is-single'}`}>
+        {showSidebar && device && <><aside className="arkme-rec-sidebar" aria-label={tr('设备与录音列表')}>
           <div className="arkme-rec-sidebar-top">
-            <div className={`arkme-rec-device ${anyConnected ? 'is-connected' : ''}`}>
-              <span className={`arkme-rec-dot ${anyConnected ? 'is-online' : ''}`} /><Glyph name={activeCase ? 'case' : 'wave'} size={20} />
-              <label><span className="arkme-rec-visually-hidden">{tr('选择本地设备')}</span>
-                <select aria-label={tr('选择本地设备')} value={activeTargetValue} disabled={(!cases.length && !recorders.length) || Boolean(pending)} onChange={event => selectTarget(event.target.value)}>
-                  {!cases.length && !recorders.length && <option value="">{tr('等待连接设备')}</option>}
-                  {cases.map(row => <option key={`case:${row.id}`} value={`case:${row.id}`}>{tr('充电盒')} · {row.shortId}</option>)}
-                  {recorders.map(row => <option key={`recorder:${row.id}`} value={`recorder:${row.id}`}>{tr('录音器')} · {row.serialNumber ?? row.name}</option>)}
-                </select><small>{activeCase ? (activeCase.telemetryRedacted ? `${tr(activeCase.connected ? '已连接' : '未连接')} · ${tr('暂未读取详情')}` : activeCase.usbScanPending ? (activeCase.connected ? (activeCase.dockedPendants.length > 0 ? `${tr('已连接')} · ${activeCase.dockedPendants.length} ${tr('个在仓吊坠')} · ${tr('扫描中')}` : `${tr('已连接')} · ${tr('正在扫描吊坠')}`) : `${tr('未连接')} · ${tr('上次扫描未完成')}`) : `${tr(activeCase.connected ? '已连接' : '未连接')} · ${activeCase.dockedPendants.length} ${tr('个在仓吊坠')}`) : device ? `${tr(device.connected ? '已连接' : '离线缓存')} · ${device.recordingCount} ${tr('条录音')}` : tr('通过 USB 连接充电盒或录音器')}</small>
-              </label>
-            </div>
-            {activeCase && <section className="arkme-case-sidebar-spec" aria-label={tr('充电盒概览')}>
-              <div className="arkme-case-spec-row"><span>{tr('固件版本')}</span><strong>{activeCase.telemetryRedacted ? tr('暂未读取') : (activeCase.displayVersion ?? (activeCase.firmwareVersion === 'engineering' ? tr('早期工程版本') : activeCase.firmwareVersion) ?? tr('未知'))}</strong></div>
-              <div className="arkme-case-spec-row"><span>{tr('运行环境')}</span><span>{tr(activeCase.environment === 'test' ? '测试环境' : activeCase.environment === 'production' ? '生产环境' : '环境待核对')}</span></div>
-              {!activeCase.telemetryRedacted && activeCase.power.batteryPct !== null && <div className="arkme-case-spec-row"><span>{tr('电池电量')}</span><strong>{activeCase.power.batteryPct}%</strong></div>}
-            </section>}
-            {device && <section className="arkme-rec-storage" aria-label={tr('录音器存储')}>
+            <section className="arkme-rec-storage" aria-label={tr('录音器存储')}>
               <div><strong>{tr('存储')}</strong><small>{storage?.status === 'ready' ? `${tr('剩余')} ${bytes(storage.audioRemainingBytes ?? storage.remainingBytes)}` : tr('容量未知')}</small></div>
               {storage?.status === 'ready' ? <><div className="arkme-rec-capacity-row" title={`${tr('可录音区已用')} ${bytes(storage.usedBytes)} / ${bytes(storage.totalBytes)}`}>
                 <small>{tr(storage.physicalBytes === undefined ? '可录音总量' : '总量')} {bytes(storage.physicalBytes ?? storage.totalBytes)}</small>
                 <progress aria-label={tr('录音器存储已用容量')} max={1} value={usage} style={{ accentColor: storageColor, color: storageColor }} /><small style={{ color: storageColor }}>{Math.round(usage * 100)}%</small></div>
                 {!device.connected && <small>{tr('上次连接时的数据')}</small>}</> : <small>{tr(storage?.status === 'unformatted' ? '存储尚未格式化，无法读取容量' : '当前固件未提供可用容量信息')}</small>}
-            </section>}
-            {device && <section className={`arkme-rec-sync ${syncing ? 'is-syncing' : ''}`} aria-label={tr('同步状态')}>
+            </section>
+            <section className={`arkme-rec-sync ${syncing ? 'is-syncing' : ''}`} aria-label={tr('同步状态')}>
               <div className="arkme-rec-sync-title"><Glyph name="sync" /><strong>{tr(syncing ? '正在同步新增录音' : device.job ? '最近一次读取' : '同步录音')}</strong></div>
               {syncing && <progress aria-label={tr('录音同步进度')} max={1} {...(progress === null ? {} : { value: progress })} />}
               {device.job ? <><p role="status">{tr(device.job.detail)}{transfer?.totalBlocks != null ? ` · ${transfer.scannedBlocks}/${transfer.totalBlocks} ${tr('区块')}` : ` · ${device.job.blocks} ${tr('个区块')}`}</p>
                 {transfer && <dl><dt>{tr('同步总耗时')}</dt><dd>{elapsed(syncing ? Math.max(transfer.elapsedMillis, now - transfer.startedAtMillis) : transfer.elapsedMillis)}</dd>
                   <dt>{tr('设备读取耗时')}</dt><dd>{elapsed(transfer.readMillis)}</dd><dt>{tr('设备读取量')}</dt><dd>{bytes(transfer.readBytes)}</dd></dl>}</> : <p>{tr('读取新增录音，已下载内容会保留在本机。')}</p>}
               {syncButton}
-            </section>}
+            </section>
           </div>
-          <div className="arkme-rec-list-heading"><span>{activeCase ? (activeCase.telemetryRedacted ? `${tr('在仓吊坠')} · ${tr('暂未读取')}` : activeCase.usbScanPending ? (activeCase.connected ? (activeCase.dockedPendants.length > 0 ? `${tr('在仓吊坠')} · ${activeCase.dockedPendants.length} · ${tr('扫描中')}` : `${tr('在仓吊坠')} · ${tr('扫描中')}`) : `${tr('在仓吊坠')} · ${tr('待复核')}`) : `${tr('在仓吊坠')} · ${activeCase.dockedPendants.length}`) : `${tr('当前录音器')} · ${device?.recordingCount ?? 0}`}</span>{syncing && <span className="arkme-rec-blue">{tr('同步中')} {progress === null ? '' : `${Math.floor(progress * 100)}%`}</span>}</div>
-          <div className="arkme-rec-list" role="list" aria-label={tr(activeCase ? '在仓吊坠列表' : '本机录音列表')}>
-            {snapshot === undefined && <p role="status">{tr('正在读取本机设备…')}</p>}
-            {snapshot && !device && !activeCase && <p>{tr('插入充电盒或录音器后，点击“查找设备”。')}</p>}
-            {activeCase && activeCase.telemetryRedacted && <div className="arkme-case-sidebar-empty"><strong>{tr('暂未读取在仓吊坠')}</strong><span>{tr('请先核对环境或账号后刷新')}</span></div>}
-            {activeCase && !activeCase.telemetryRedacted && !activeCase.dockedPendants.length && (activeCase.usbScanPending ? <div className="arkme-case-sidebar-empty"><strong>{tr(activeCase.connected ? '正在扫描在仓吊坠' : '上次扫描未完成')}</strong><span>{tr(activeCase.connected ? '请稍后点击刷新' : '重新连接后点击刷新')}</span></div> : <div className="arkme-case-sidebar-empty"><strong>{tr('暂无在仓吊坠')}</strong><span>{tr('放入充电盒后点击刷新')}</span></div>)}
-            {activeCase && !activeCase.telemetryRedacted && activeCase.dockedPendants.map(pendant => {
-              const caseNeedsConfirm = pendant.plan?.action === 'blocked_by_case' && (pendant.plan.reasonCode === 'case_pending_verify' || pendant.plan.reasonCode === 'case_ota_unconfirmed')
-              return <div key={pendant.pendantRef} role="listitem" className="arkme-case-sidebar-pendant">
-                <div><strong>{tr('吊坠')} {pendant.shortId}</strong><small>{pendant.displayVersion ?? (pendant.firmwareVersion === 'engineering' ? tr('早期工程版本') : pendant.firmwareVersion) ?? tr('暂未读取')}</small></div>
-                <span className={`arkme-case-pill is-${pendant.recoveryMode || caseNeedsConfirm ? 'warn' : pendant.plan?.action === 'upgrade_uart_runtime' || (pendant.plan?.action === 'blocked_by_case' && pendant.plan.reasonCode !== 'case_usb_scan_pending') ? 'blue' : pendant.plan?.action === 'up_to_date' ? 'ok' : 'muted'}`}>
-                  {tr(pendant.recoveryMode ? '恢复模式' : pendant.plan?.action === 'upgrade_uart_runtime' ? '可升级' : pendant.plan?.action === 'blocked_by_case' ? (pendant.plan.reasonCode === 'case_usb_scan_pending' ? '扫描中' : caseNeedsConfirm ? '待确认' : '可升级') : pendant.plan?.action === 'up_to_date' ? '已是最新' : '在线')}
-                </span>
-              </div>
-            })}
+          <div className="arkme-rec-list-heading"><span>{`${tr('当前录音器')} · ${device.recordingCount}`}</span>{syncing && <span className="arkme-rec-blue">{tr('同步中')} {progress === null ? '' : `${Math.floor(progress * 100)}%`}</span>}</div>
+          <div className="arkme-rec-list" role="list" aria-label={tr('本机录音列表')}>
             {device && !device.recordings.length && <p>{tr(syncing ? '正在建立录音索引，录音会逐步出现在这里。' : '点击“同步新增录音”读取录音列表。')}</p>}
             {device?.recordings.map(row => <button type="button" key={row.id} data-recording-id={row.id} disabled={Boolean(pending)} aria-pressed={row.id === recordingId} className={`arkme-rec-row ${row.id === recordingId ? 'is-selected' : ''}`} onClick={() => setRecordingId(row.id)}>
               <span className="arkme-rec-row-date">{date(row.startAtMillis)}</span><span className="arkme-rec-row-duration">{duration(row.durationMillis)}</span>
@@ -266,9 +264,10 @@ export function LocalRecorderPanel({ mediaPath, onClose, onShowImports }: { medi
             }) }}>{tr('加载更多录音')}</button>}
           </div>
         </aside>
-        <div role="separator" aria-label={tr('调整录音列表宽度')} aria-orientation="vertical" aria-valuemin={280} aria-valuemax={380} aria-valuenow={sidebarWidth} tabIndex={0} className="arkme-rec-resize" onPointerDown={event => { event.preventDefault(); drag.current = { x: event.clientX, width: sidebarWidth } }} onKeyDown={event => { if (['ArrowLeft', 'ArrowRight'].includes(event.key)) { event.preventDefault(); setSidebarWidth(width => Math.max(280, Math.min(380, width + (event.key === 'ArrowLeft' ? -16 : 16)))) } }} />
+        <div role="separator" aria-label={tr('调整录音列表宽度')} aria-orientation="vertical" aria-valuemin={280} aria-valuemax={380} aria-valuenow={sidebarWidth} tabIndex={0} className="arkme-rec-resize" onPointerDown={event => { event.preventDefault(); drag.current = { x: event.clientX, width: sidebarWidth } }} onKeyDown={event => { if (['ArrowLeft', 'ArrowRight'].includes(event.key)) { event.preventDefault(); setSidebarWidth(width => Math.max(280, Math.min(380, width + (event.key === 'ArrowLeft' ? -16 : 16)))) } }} /></>}
         <main className="arkme-rec-detail" aria-label={tr(activeCase ? '充电盒与吊坠详情' : '录音详情')}>
-          {activeCase ? <LocalCaseDetail device={activeCase} pending={pending} onRefresh={refreshCase} onStartUpgrade={upgradeCase} onExportDiagnostics={exportCaseDiagnostics} /> : !recording ? <div className="arkme-rec-empty"><Glyph name="wave" size={44} /><h2>{tr(!device ? '连接本地设备' : device.recordings.length ? '选择一条录音' : syncing ? '正在读取录音' : '准备读取录音')}</h2>
+          {activeCase ? <LocalCaseDetail device={activeCase} pending={pending} onRefresh={refreshCase} onStartUpgrade={upgradeCase} onExportDiagnostics={exportCaseDiagnostics} /> : !device && snapshot === undefined ? <div className="arkme-rec-empty" role="status"><span className="arkme-rec-empty-badge"><Glyph name="sync" size={26} /></span><h2>{tr('正在读取本机设备…')}</h2></div>
+            : !recording ? <div className="arkme-rec-empty">{!device ? <span className="arkme-rec-empty-badge"><Glyph name="case" size={28} /></span> : <Glyph name="wave" size={44} />}<h2>{tr(!device ? '连接本地设备' : device.recordings.length ? '选择一条录音' : syncing ? '正在读取录音' : '准备读取录音')}</h2>
             <p>{tr(!device ? '通过 USB 连接充电盒（含在仓吊坠）或录音器，再点击右上方“查找设备”。' : device.recordings.length ? '在左侧选择录音，查看详情并播放。' : syncing ? '已读取的录音会逐步显示在左侧列表。' : '点击“同步新增录音”读取设备中的录音。')}</p>{device && !syncing && syncButton}</div> : <>
             <div className="arkme-rec-recording-title"><h2>{date(recording.startAtMillis, true)}</h2><p>{tr('录音会话')} #{recording.sessionId}{!device?.connected && <span> · {tr('离线缓存')}</span>}</p></div>
             <div className="arkme-rec-metrics"><Metric title="时长" value={duration(recording.durationMillis)} icon="clock" /><Metric title="音频数据量" value={info ? bytes(info.audioBytes) : '—'} icon="drive" /><Metric title="结束原因" value={stopReason(recording, Boolean(syncing), device?.job?.state === 'completed')} icon="alert" /></div>

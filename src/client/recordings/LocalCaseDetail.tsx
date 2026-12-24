@@ -1,6 +1,9 @@
-// PARITY_SPEC: docs/feature-parity/local-case-usb-management.md (跨端对齐必读：受限脱敏态、扫描中态与 Mux 停泊仓吊坠诚实展示)
+// PARITY_SPEC: docs/feature-parity/local-case-usb-management.md (跨端对齐必读：受限脱敏态、扫描中态与 Mux 停泊仓吊坠诚实展示；§5 单栏仪表盘与槽位视图)
 import type { CaseDockedPendantSnapshot, CaseUpgradeJobSnapshot, LocalCaseDevice } from '../../local-case/contract.js'
 import { tr } from '../locale.js'
+
+/** Physical bay count of the Jotmo charging case. */
+const CASE_BAY_COUNT = 2
 
 const formatGigabytes = (value: number | null): string => {
   if (value === null || !Number.isFinite(value) || value < 0) return '—'
@@ -9,16 +12,12 @@ const formatGigabytes = (value: number | null): string => {
   return `${Math.round(value / 1000)} KB`
 }
 
-function CaseIcon({
-  name,
-  size = 16,
-  className,
-}: {
-  name: 'refresh' | 'download' | 'bolt' | 'sd' | 'wifi' | 'check' | 'upgrade' | 'alert' | 'shield' | 'pendant' | 'arrowRight' | 'plug'
-  size?: number | undefined
-  className?: string | undefined
-}) {
-  const paths: Record<typeof name, string> = {
+const formatVolts = (millivolts: number): string => `${(millivolts / 1000).toFixed(2)} V`
+
+type IconName = 'refresh' | 'download' | 'bolt' | 'sd' | 'wifi' | 'check' | 'upgrade' | 'alert' | 'shield' | 'pendant' | 'arrowRight' | 'plug' | 'phone'
+
+function CaseIcon({ name, size = 16, className }: { name: IconName; size?: number | undefined; className?: string | undefined }) {
+  const paths: Record<IconName, string> = {
     refresh: 'M20 11a8 8 0 1 0 2 5.3M20 4v7h-7',
     download: 'M12 3v12m0 0-4.5-4.5M12 15l4.5-4.5M4 19h16',
     bolt: 'M13 2 4.5 13H12l-1 9 8.5-11H12l1-9Z',
@@ -31,6 +30,7 @@ function CaseIcon({
     pendant: 'M9 3h6v3H9V3Zm-1 3h8a3 3 0 0 1 3 3v8a4 4 0 0 1-4 4H9a4 4 0 0 1-4-4V9a3 3 0 0 1 3-3Zm4 5v4',
     arrowRight: 'M5 12h14m0 0-5-5m5 5-5 5',
     plug: 'M9 3v5m6-5v5M7 8h10v3a5 5 0 0 1-10 0V8Zm5 8v5',
+    phone: 'M8 2h8a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2Zm3 17h2',
   }
   return (
     <svg
@@ -50,15 +50,25 @@ function CaseIcon({
   )
 }
 
-function CaseHardwareArtwork({ connected, running }: { connected: boolean; running: boolean }) {
+/** Top-down case illustration; bays light up only for pendants actually reported in the case. */
+function CaseHardwareArtwork({ connected, running, occupied }: { connected: boolean; running: boolean; occupied: boolean[] }) {
   return (
     <div className={`arkme-case-artwork ${running ? 'is-running' : connected ? 'is-connected' : 'is-offline'}`} aria-hidden="true">
-      <svg width="34" height="34" viewBox="0 0 36 36" fill="none">
-        <rect x="4" y="6" width="28" height="24" rx="8" stroke="currentColor" strokeWidth="1.7" opacity="0.92" />
-        <path d="M5 15h26" stroke="currentColor" strokeWidth="1.35" opacity="0.34" />
-        <rect x="10.5" y="19" width="5" height="6.5" rx="2.2" stroke="currentColor" strokeWidth="1.2" opacity="0.45" />
-        <rect x="20.5" y="19" width="5" height="6.5" rx="2.2" stroke="currentColor" strokeWidth="1.2" opacity="0.45" />
-        <circle cx="18" cy="10.8" r="1.8" className="arkme-case-artwork-led" />
+      <svg width="46" height="46" viewBox="0 0 48 48" fill="none">
+        <rect x="5" y="8" width="38" height="32" rx="11" className="arkme-case-artwork-shell" />
+        <path d="M6 19.5h36" className="arkme-case-artwork-seam" />
+        {[0, 1].map(index => (
+          <rect
+            key={index}
+            x={index === 0 ? 14 : 27}
+            y="24"
+            width="7"
+            height="10"
+            rx="3.5"
+            className={occupied[index] ? 'arkme-case-artwork-bay is-occupied' : 'arkme-case-artwork-bay'}
+          />
+        ))}
+        <circle cx="24" cy="14" r="2" className="arkme-case-artwork-led" />
       </svg>
     </div>
   )
@@ -84,42 +94,48 @@ function isAuthRestrictionCode(code: string | null | undefined): boolean {
   )
 }
 
-function powerSummary(power: LocalCaseDevice['power'], redacted: boolean): {
-  value: string
+type Tone = 'ok' | 'blue' | 'warn' | 'muted'
+
+interface StatusSummary {
+  /** null means the device did not report this fact; rendered as a quiet secondary placeholder. */
+  value: string | null
   unit: string | null
   sub: string
   ratio: number | null
-  tone: 'ok' | 'warn' | 'muted'
-} {
-  if (redacted) {
-    return { value: tr('暂未读取'), unit: null, sub: tr('校验通过后显示供电状态'), ratio: null, tone: 'muted' }
-  }
-  const parts: string[] = []
-  if (power.externalPower === true) parts.push(tr('外接 USB 供电'))
-  if (power.charging === true) parts.push(tr('充电中'))
-  else if (power.externalPower === false) parts.push(tr('电池供电'))
-  if (power.batteryMv !== null) parts.push(`${(power.batteryMv / 1000).toFixed(2)} V`)
+  tone: Tone
+}
 
+function powerSummary(power: LocalCaseDevice['power'], offline: boolean): StatusSummary {
+  const batteryKnown = power.batteryPct !== null || power.batteryMv !== null
   const value =
     power.batteryPct !== null
       ? `${power.batteryPct}%`
       : power.batteryMv !== null
-        ? `${(power.batteryMv / 1000).toFixed(2)} V`
+        ? formatVolts(power.batteryMv)
         : power.externalPower === true
           ? tr('外接供电')
-          : tr('未上报')
-  const unit = power.batteryPct !== null && power.batteryMv !== null ? `${(power.batteryMv / 1000).toFixed(2)} V` : null
-  const sub =
-    power.batteryPct === null && power.batteryMv === null && power.externalPower === true && power.charging !== true
-      ? tr('USB 供电正常')
-      : parts.length > 0
-        ? parts.join(' · ')
-        : tr('供电状态正常')
+          : null
+  const unit = power.batteryPct !== null && power.batteryMv !== null ? formatVolts(power.batteryMv) : null
+  const parts: string[] = []
+  if (power.externalPower === true && batteryKnown) parts.push(tr('外接 USB 供电'))
+  if (power.charging === true) parts.push(tr('充电中'))
+  else if (power.externalPower === false) parts.push(tr('电池供电'))
+  // Charging / supply are live facts; a cached snapshot only proves the last reading.
+  const sub = offline
+    ? value === null ? tr('当前固件未提供电量信息') : tr('电池电量')
+    : parts.length > 0
+      ? parts.join(' · ')
+      : value === null
+        ? tr('当前固件未提供电量信息')
+        : power.externalPower === true
+          ? tr('USB 供电正常')
+          : tr('供电方式未上报')
   const ratio = power.batteryPct !== null ? Math.max(0, Math.min(1, power.batteryPct / 100)) : null
-  const tone =
-    power.batteryPct !== null && power.batteryPct <= 15 && power.externalPower !== true
+  const tone: Tone = offline
+    ? 'muted'
+    : power.batteryPct !== null && power.batteryPct <= 15 && power.externalPower !== true
       ? 'warn'
-      : power.externalPower === true || power.batteryPct !== null
+      : value !== null
         ? 'ok'
         : 'muted'
   return { value, unit, sub, ratio, tone }
@@ -143,6 +159,61 @@ function sdUnmountedHint(state: string | null): { value: string; sub: string; wa
     default:
       return { value: tr('未挂载'), sub: tr('请检查存储卡是否插紧'), warn: true }
   }
+}
+
+function sdSummary(sd: LocalCaseDevice['sd']): StatusSummary {
+  if (sd.mounted === false) {
+    const hint = sdUnmountedHint(sd.state)
+    return { value: hint.value, unit: null, sub: hint.sub, ratio: null, tone: hint.warn ? 'warn' : 'muted' }
+  }
+  if (sd.mounted === true) {
+    const hasCapacity = sd.freeBytes !== null && sd.totalBytes !== null && sd.totalBytes > 0
+    const usedRatio = hasCapacity ? Math.max(0, Math.min(1, (sd.totalBytes! - sd.freeBytes!) / sd.totalBytes!)) : null
+    const sub =
+      sd.health === 'replace'
+        ? tr('存储卡健康告警，建议更换')
+        : sd.health === 'degraded'
+          ? tr('存储卡性能降级')
+          : usedRatio !== null
+            ? `${tr('可用空间')} · ${tr('已用')} ${Math.round(usedRatio * 100)}%`
+            : tr('已挂载')
+    return {
+      value: sd.freeBytes !== null ? formatGigabytes(sd.freeBytes) : tr('已挂载'),
+      unit: hasCapacity ? `/ ${formatGigabytes(sd.totalBytes)}` : null,
+      sub,
+      ratio: usedRatio,
+      tone: sd.health === 'degraded' || sd.health === 'replace' || (usedRatio !== null && usedRatio >= 0.9) ? 'warn' : 'ok',
+    }
+  }
+  return { value: null, unit: null, sub: tr('较早固件未上报存储卡详情'), ratio: null, tone: 'muted' }
+}
+
+function networkSummary(device: LocalCaseDevice): StatusSummary {
+  if (!device.connected) {
+    // Sync/upload activity and Wi-Fi link are live facts; never replay them from the cached snapshot.
+    const lastSsid = device.wifi.connected === true ? device.wifi.ssid ?? tr('Wi-Fi 已连接') : null
+    return { value: lastSsid, unit: null, sub: lastSsid ? tr('上次连接的网络') : tr('连接后显示网络与同步状态'), ratio: null, tone: 'muted' }
+  }
+  const tasks: string[] = []
+  if (device.syncRunning) tasks.push(tr('正在同步吊坠'))
+  if (device.uploadRunning) tasks.push(tr('正在云端上传'))
+  else if (device.uploadPaused) tasks.push(tr('上传已暂停'))
+  const taskNote = tasks.length > 0 ? tasks.join(' · ') : tr('后台空闲')
+  const activeSync = device.syncRunning || device.uploadRunning
+
+  if (device.wifi.connected === true) {
+    return { value: device.wifi.ssid ? device.wifi.ssid : tr('Wi-Fi 已连接'), unit: null, sub: taskNote, ratio: null, tone: activeSync ? 'blue' : 'ok' }
+  }
+  if (device.wifi.connected === false) {
+    return {
+      value: device.wifi.configured === false ? tr('未配网') : tr('未连接 Wi-Fi'),
+      unit: null,
+      sub: device.wifi.configured === true ? `${tr('已保存网络')} · ${taskNote}` : taskNote,
+      ratio: null,
+      tone: activeSync ? 'blue' : 'muted',
+    }
+  }
+  return { value: null, unit: null, sub: taskNote, ratio: null, tone: activeSync ? 'blue' : 'muted' }
 }
 
 function pendantReadReasonHint(reason: string | null): string | null {
@@ -169,72 +240,6 @@ function pendantReadReasonHint(reason: string | null): string | null {
   }
 }
 
-function sdSummary(sd: LocalCaseDevice['sd'], redacted: boolean): {
-  value: string
-  unit: string | null
-  sub: string
-  usedRatio: number | null
-  tone: 'ok' | 'warn' | 'muted'
-} {
-  if (redacted) {
-    return { value: tr('暂未读取'), unit: null, sub: tr('校验通过后显示存储卡状态'), usedRatio: null, tone: 'muted' }
-  }
-  const healthWarn = sd.health === 'degraded' || sd.health === 'replace'
-  if (sd.mounted === false) {
-    const hint = sdUnmountedHint(sd.state)
-    return { value: hint.value, unit: null, sub: hint.sub, usedRatio: null, tone: hint.warn ? 'warn' : 'muted' }
-  }
-  if (sd.mounted === true) {
-    const hasCapacity = sd.freeBytes !== null && sd.totalBytes !== null && sd.totalBytes > 0
-    const usedRatio = hasCapacity ? Math.max(0, Math.min(1, (sd.totalBytes! - sd.freeBytes!) / sd.totalBytes!)) : null
-    const unit = hasCapacity ? `/ ${formatGigabytes(sd.totalBytes)}` : null
-    const healthNote =
-      sd.health === 'replace'
-        ? tr('存储卡健康告警，建议更换')
-        : sd.health === 'degraded'
-          ? tr('存储卡性能降级')
-          : hasCapacity
-            ? tr('可用空间正常')
-            : tr('已挂载')
-    return {
-      value: sd.freeBytes !== null ? formatGigabytes(sd.freeBytes) : tr('已挂载'),
-      unit,
-      sub: healthNote,
-      usedRatio,
-      tone: healthWarn || (usedRatio !== null && usedRatio >= 0.9) ? 'warn' : 'ok',
-    }
-  }
-  return { value: tr('未上报'), unit: null, sub: tr('较早固件未上报存储卡详情'), usedRatio: null, tone: 'muted' }
-}
-
-function networkSummary(device: LocalCaseDevice, redacted: boolean): { value: string; sub: string; tone: 'ok' | 'blue' | 'muted' } {
-  if (redacted) {
-    return { value: tr('暂未读取'), sub: tr('校验通过后显示网络与同步状态'), tone: 'muted' }
-  }
-  const tasks: string[] = []
-  if (device.syncRunning) tasks.push(tr('正在同步吊坠'))
-  if (device.uploadRunning) tasks.push(tr('正在云端上传'))
-  else if (device.uploadPaused) tasks.push(tr('上传已暂停'))
-  const taskNote = tasks.length > 0 ? tasks.join(' · ') : tr('后台空闲')
-  const activeSync = device.syncRunning || device.uploadRunning
-
-  if (device.wifi.connected === true) {
-    return {
-      value: device.wifi.ssid ? device.wifi.ssid : tr('Wi-Fi 已连接'),
-      sub: taskNote,
-      tone: activeSync ? 'blue' : 'ok',
-    }
-  }
-  if (device.wifi.connected === false) {
-    return {
-      value: device.wifi.configured === false ? tr('未配网') : tr('未连接 Wi-Fi'),
-      sub: device.wifi.configured === true ? `${tr('已保存网络')} · ${taskNote}` : taskNote,
-      tone: activeSync ? 'blue' : 'muted',
-    }
-  }
-  return { value: tr('未上报'), sub: taskNote, tone: 'muted' }
-}
-
 function canTriggerUpgrade(device: LocalCaseDevice): boolean {
   if (!device.connected || device.ownershipWiping || device.telemetryRedacted) return false
   if (device.upgradeJob?.state === 'running') return false
@@ -252,7 +257,7 @@ function canTriggerUpgrade(device: LocalCaseDevice): boolean {
   return plan.caseAction === 'up_to_date' && plan.hasUpgradeablePendant
 }
 
-function pendantStatusBadge(pendant: CaseDockedPendantSnapshot): { label: string; tone: 'ok' | 'blue' | 'warn' | 'muted' } {
+function pendantStatusBadge(pendant: CaseDockedPendantSnapshot): { label: string; tone: Tone } {
   if (pendant.recoveryMode || pendant.plan?.action === 'recovery_required') {
     return { label: tr('恢复模式'), tone: 'warn' }
   }
@@ -292,6 +297,13 @@ function pendantJobStatusLabel(status: CaseUpgradeJobSnapshot['pendantResults'][
     case 'recovery_required': return tr('恢复模式已跳过')
     case 'failed': return tr('升级失败')
   }
+}
+
+function pendantJobStatusTone(status: CaseUpgradeJobSnapshot['pendantResults'][number]['status']): 'ok' | 'blue' | 'warn' | 'err' {
+  if (status === 'succeeded' || status === 'skipped') return 'ok'
+  if (status === 'failed') return 'err'
+  if (status === 'recovery_required' || status === 'blocked' || status === 'unconfirmed') return 'warn'
+  return 'blue'
 }
 
 function formatVisibleVersion(displayVersion: string | null, firmwareVersion: string | null, emptyLabel: string): string {
@@ -336,6 +348,84 @@ function formatCompletionDetail(job: CaseUpgradeJobSnapshot, pendantCount: numbe
   return job.detail
 }
 
+interface BaySlot {
+  key: string
+  /** Physical bay number shown to the user; null when the firmware did not report bay positions. */
+  bayLabel: number | null
+  pendant: CaseDockedPendantSnapshot | null
+}
+
+/**
+ * Maps docked pendants onto the physical bays. Pendants with a reported bay keep their position;
+ * pendants without one fill free slots in order, and then no slot claims a bay number it cannot prove.
+ */
+function layoutBays(pendants: CaseDockedPendantSnapshot[]): BaySlot[] {
+  const slots: Array<CaseDockedPendantSnapshot | null> = Array.from({ length: CASE_BAY_COUNT }, () => null)
+  const unplaced: CaseDockedPendantSnapshot[] = []
+  for (const pendant of pendants) {
+    const index = pendant.bay !== null && pendant.bay >= 1 && pendant.bay <= CASE_BAY_COUNT ? pendant.bay - 1 : -1
+    if (index >= 0 && slots[index] === null) slots[index] = pendant
+    else unplaced.push(pendant)
+  }
+  const overflow: CaseDockedPendantSnapshot[] = []
+  for (const pendant of unplaced) {
+    const free = slots.indexOf(null)
+    if (free >= 0) slots[free] = pendant
+    else overflow.push(pendant)
+  }
+  const positionsKnown = unplaced.length === 0
+  return [
+    ...slots.map((pendant, index) => ({
+      key: pendant?.pendantRef ?? `bay-${index + 1}`,
+      bayLabel: pendant ? (pendant.bay !== null && pendant.bay >= 1 && pendant.bay <= CASE_BAY_COUNT && slots[pendant.bay - 1] === pendant ? pendant.bay : null) : positionsKnown ? index + 1 : null,
+      pendant,
+    })),
+    ...overflow.map(pendant => ({ key: pendant.pendantRef, bayLabel: null, pendant })),
+  ]
+}
+
+function StatusCell({ icon, label, summary }: { icon: IconName; label: string; summary: StatusSummary }) {
+  return (
+    <div className={`arkme-case-status-cell is-${summary.tone}`}>
+      <div className="arkme-case-status-label">
+        <CaseIcon name={icon} size={14} />
+        <span>{label}</span>
+      </div>
+      <div className="arkme-case-status-value">
+        {summary.value === null ? (
+          <span className="arkme-case-status-unknown">{tr('未上报')}</span>
+        ) : (
+          <>
+            <strong>{summary.value}</strong>
+            {summary.unit && <span className="arkme-case-status-unit">{summary.unit}</span>}
+          </>
+        )}
+      </div>
+      {summary.ratio !== null && (
+        <div className="arkme-case-bar" aria-hidden="true">
+          <div className={`arkme-case-bar-fill is-${summary.tone}`} style={{ width: `${Math.max(3, Math.round(summary.ratio * 100))}%` }} />
+        </div>
+      )}
+      <small className={`arkme-case-status-sub ${summary.tone === 'warn' ? 'is-warn' : ''}`}>{summary.sub}</small>
+    </div>
+  )
+}
+
+function JobPendantList({ job }: { job: CaseUpgradeJobSnapshot }) {
+  if (job.pendantResults.length === 0) return null
+  return (
+    <ul className="arkme-case-job-pendants">
+      {job.pendantResults.map(item => (
+        <li key={item.pendantRef}>
+          <span className="arkme-case-job-pendant-name">{tr('吊坠')} {item.shortId}</span>
+          <span className={`arkme-case-pill is-${pendantJobStatusTone(item.status)}`}>{pendantJobStatusLabel(item.status)}</span>
+          <small>{item.detail}</small>
+        </li>
+      ))}
+    </ul>
+  )
+}
+
 export function LocalCaseDetail({
   device,
   pending,
@@ -352,12 +442,15 @@ export function LocalCaseDetail({
   const redacted = Boolean(device.telemetryRedacted)
   const scanPendingLive = !redacted && Boolean(device.usbScanPending) && device.connected
   const scanPendingOffline = !redacted && Boolean(device.usbScanPending) && !device.connected
-  const power = powerSummary(device.power, redacted)
-  const sd = sdSummary(device.sd, redacted)
-  const network = networkSummary(device, redacted)
+  const scanPending = scanPendingLive || scanPendingOffline
   const plan = device.firmwarePlan
   const job = device.upgradeJob
   const jobRunning = job?.state === 'running'
+  const offline = !device.connected
+  // Production-locked cases expose identity only; storage, network and bays are unobserved, not empty.
+  const identityOnly = !redacted && plan?.caseReasonCode === 'mp_mobile_ota_required'
+  // With the pendant rail off the case cannot see its bays (firmware reports zero recorders), so "empty" is unproven.
+  const railOff = !redacted && !identityOnly && device.power.rail === 'off' && device.dockedPendants.length === 0 && !scanPending
   const upgradeEnabled = canTriggerUpgrade(device) && !pending
   const fullyUpToDate = !redacted && !jobRunning && plan?.caseAction === 'up_to_date' && plan.allPendantsUpToDate
   const hasUpgradeAvailable =
@@ -374,6 +467,11 @@ export function LocalCaseDetail({
     ? tr('暂未读取')
     : formatVisibleVersion(device.displayVersion, device.firmwareVersion, '未知')
   const targetVersionLabel = plan?.caseTargetDisplayVersion ?? plan?.caseTargetVersion ?? null
+  const caseUpgradeAvailable = (hasUpgradeAvailable || jobRunning) && plan?.caseAction !== 'up_to_date'
+  const runningTargetLabel = job?.targetCaseDisplayVersion ?? targetVersionLabel
+  const bays = redacted || identityOnly ? [] : layoutBays(device.dockedPendants)
+  // Light a bay in the artwork only when the firmware proved which bay holds the pendant.
+  const occupied = Array.from({ length: CASE_BAY_COUNT }, (_, index) => Boolean(bays[index]?.pendant && bays[index]?.bayLabel !== null))
 
   const refreshButtonLabel = tr(
     pending === 'case-refresh'
@@ -396,9 +494,59 @@ export function LocalCaseDetail({
         ? 'is-ok'
         : hasUpgradeAvailable
           ? 'is-upgrade'
-          : redacted || plan?.caseAction === 'require_mobile_ota_first' || job?.state === 'blocked'
+          : plan?.caseAction === 'require_mobile_ota_first' || job?.state === 'blocked'
             ? 'is-warn'
             : 'is-muted'
+  const firmwareIcon: IconName = fullyUpToDate || (plan?.caseAction === 'up_to_date' && !hasUpgradeAvailable)
+    ? 'check'
+    : job?.state === 'failed'
+      ? 'alert'
+      : plan?.caseAction === 'require_mobile_ota_first'
+        ? 'phone'
+        : hasUpgradeAvailable || jobRunning
+          ? 'upgrade'
+          : 'refresh'
+
+  const firmwareTitle = jobRunning
+    ? tr(plan?.caseAction === 'up_to_date' ? '正在升级在仓吊坠' : '正在升级至最新正式版')
+    : fullyUpToDate
+    ? tr('当前已是最新正式版固件')
+    : plan?.caseAction === 'require_mobile_ota_first'
+      ? tr('请通过即我手机 App 更新充电盒')
+      : targetVersionLabel && caseUpgradeAvailable
+        ? tr('可升级至最新正式版')
+        : plan?.caseAction === 'require_rom_probe'
+          ? tr('支持电脑 USB 一键升级至最新正式版')
+          : plan?.caseAction === 'up_to_date' && plan.hasUpgradeablePendant
+            ? tr('在仓吊坠有可用新固件')
+            : plan?.caseAction === 'up_to_date' && scanPendingLive
+              ? tr('充电盒已是最新，正在扫描在仓吊坠')
+              : plan?.caseAction === 'up_to_date' && scanPendingOffline
+                ? tr('充电盒已是最新，上次在仓扫描未完成')
+                : plan?.caseAction === 'up_to_date'
+                  ? tr('充电盒已是最新，部分在仓吊坠暂不可升级或待核对')
+                  : tr('暂未获取到可升级固件')
+  const firmwareDescription = plan?.errorMessage
+    ? plan.errorMessage
+    : offline && hasUpgradeAvailable
+      ? tr('充电盒未连接，重新连接 USB 后即可一键升级。')
+    : plan?.caseAction === 'require_mobile_ota_first'
+      ? tr('当前充电盒启用了硬件安全保护，请打开即我手机 App 通过蓝牙完成固件更新。')
+      : plan?.caseAction === 'require_rom_probe'
+        ? tr('当前为早期版本充电盒，点击一键升级后将自动核对硬件兼容性并获取最新已发布固件，先升级充电盒并完成启动确认，再逐台升级在仓吊坠，绑定与历史数据保持完好。')
+        : plan?.caseAction === 'upgrade_rom_inactive_slot' || plan?.caseAction === 'upgrade_uart_runtime'
+          ? tr('升级将分两阶段自动完成：先升级充电盒并等待约 30 秒启动确认，再逐台升级在仓吊坠。')
+          : plan?.caseAction === 'up_to_date' && plan.hasUpgradeablePendant
+            ? tr('充电盒已是最新版本，点击即可通过 USB 逐台升级在仓吊坠。')
+            : fullyUpToDate
+              ? tr(device.dockedPendants.length > 0 ? '充电盒与在仓吊坠均无需更新。' : '充电盒已是最新正式版，无需更新。')
+              : plan?.caseAction === 'up_to_date' && scanPendingLive
+                ? tr('充电盒正在完成槽位扫描，请保持吊坠在仓并稍后点击「刷新状态」获取完整吊坠状态。')
+                : plan?.caseAction === 'up_to_date' && scanPendingOffline
+                  ? tr('上次连接时充电盒尚未完成在仓吊坠扫描，请重新连接 USB 后点击「刷新状态」。')
+                  : plan?.caseAction === 'up_to_date'
+                    ? tr('充电盒已是最新版本，但部分在仓吊坠暂未满足升级条件或处于恢复模式，请查看下方吊坠列表。')
+                    : tr('点击「刷新状态」重新检查云端最新正式版固件。')
 
   const restrictedReasonCode = plan?.caseReasonCode
   const restrictedTitle = isEnvironmentRestrictionCode(restrictedReasonCode)
@@ -411,77 +559,77 @@ export function LocalCaseDetail({
     : isAuthRestrictionCode(restrictedReasonCode)
       ? tr('当前充电盒未通过账号归属校验，出于隐私保护未读取在仓吊坠。请核对登录账号或绑定状态后点击「刷新状态」。')
       : tr('暂未完成设备核验，尚未读取在仓吊坠状态。请核对网络与连接后点击「刷新状态」。')
-  const pendantCountBadge = redacted
-    ? tr('暂未读取')
-    : scanPendingLive
+  const pendantCount = device.dockedPendants.length
+  const pendantCountBadge = railOff
+    ? tr('未检测')
+    : pendantCount > CASE_BAY_COUNT
+      ? String(pendantCount)
+      : scanPendingLive
+    ? device.dockedPendants.length > 0
+      ? `${device.dockedPendants.length} / ${CASE_BAY_COUNT} · ${tr('扫描中')}`
+      : tr('扫描中')
+    : scanPendingOffline
       ? device.dockedPendants.length > 0
-        ? `${device.dockedPendants.length} / 2 · ${tr('扫描中')}`
-        : tr('扫描中')
-      : scanPendingOffline
-        ? device.dockedPendants.length > 0
-          ? `${device.dockedPendants.length} / 2 · ${tr('待复核')}`
-          : tr('扫描未完成')
-        : `${device.dockedPendants.length} / 2`
+        ? `${device.dockedPendants.length} / ${CASE_BAY_COUNT} · ${tr('待复核')}`
+        : tr('扫描未完成')
+      : `${pendantCount} / ${CASE_BAY_COUNT}`
 
   const progressPct = job ? Math.max(0, Math.min(100, Math.round(job.progressPct))) : 0
   const activeStepIdx = job ? upgradeStageIndex(job.stage) : 0
   const milestones = [tr('核验下载'), tr('写入充电盒'), tr('重启确认'), tr('完成核验')]
+  // Only offer the primary action when it can run now or is merely waiting on a short-lived lock.
+  const showUpgradeAction = hasUpgradeAvailable && !offline
 
   return (
     <div className="arkme-case-workspace">
       <header className="arkme-case-hero">
-        <div className="arkme-case-hero-main">
-          <CaseHardwareArtwork connected={device.connected} running={jobRunning} />
-          <div className="arkme-case-hero-identity">
-            <div className="arkme-case-title-line">
-              <h2>{device.name}</h2>
-              <span className={`arkme-case-pill ${device.environment === 'test' ? 'is-warn' : 'is-blue'}`}>
-                {environmentLabel(device.environment)}
-              </span>
-              {device.otaState === 'pending_verify' && (
-                <span className="arkme-case-pill is-warn">{tr('启动确认中')}</span>
-              )}
-            </div>
-            <div className="arkme-case-hero-meta">
-              <span className={`arkme-case-conn-status ${device.connected ? 'is-online' : 'is-offline'}`}>
-                <span className="arkme-case-conn-dot" aria-hidden="true" />
-                {tr(device.connected ? 'USB 已连接' : '未连接')}
-              </span>
-              <span className="arkme-case-meta-sep" aria-hidden="true">·</span>
-              <span className="arkme-case-version-meta">
-                {tr('当前版本')}
-                <span className={`arkme-case-version-chip ${device.firmwareVersion === 'engineering' ? 'is-eng' : ''}`}>
-                  {currentVersionLabel}
-                </span>
-              </span>
-            </div>
+        <CaseHardwareArtwork connected={device.connected} running={jobRunning} occupied={occupied} />
+        <div className="arkme-case-hero-identity">
+          <h2>{device.name}</h2>
+          <div className="arkme-case-hero-meta">
+            <span className={`arkme-case-conn-status ${device.connected ? 'is-online' : 'is-offline'}`}>
+              <span className="arkme-case-conn-dot" aria-hidden="true" />
+              {tr(device.connected ? 'USB 已连接' : '未连接')}
+            </span>
+            {!device.connected && <span className="arkme-case-meta-note">{tr('上次连接时的数据')}</span>}
+            <span className="arkme-case-meta-sep" aria-hidden="true" />
+            <span className="arkme-case-version-meta">
+              {tr('固件')}
+              <span className={`arkme-case-version-value ${redacted ? 'is-unknown' : ''}`}>{currentVersionLabel}</span>
+            </span>
+            <span className="arkme-case-meta-sep" aria-hidden="true" />
+            {device.environment === 'production' ? (
+              <span>{environmentLabel(device.environment)}</span>
+            ) : (
+              <span className="arkme-case-pill is-warn">{environmentLabel(device.environment)}</span>
+            )}
           </div>
         </div>
         <div className="arkme-case-actions">
           <button
             type="button"
-            aria-label={refreshButtonLabel}
-            className="arkme-rec-button arkme-case-tool-btn"
-            disabled={Boolean(pending) || jobRunning}
-            onClick={onRefresh}
-          >
-            <CaseIcon name="refresh" size={14} className={pending === 'case-refresh' ? 'arkme-case-spin' : undefined} />
-            <span>{refreshButtonLabel}</span>
-          </button>
-          <button
-            type="button"
             aria-label={diagButtonLabel}
-            className="arkme-rec-button arkme-case-tool-btn"
+            className="arkme-rec-button arkme-rec-ghost"
             disabled={Boolean(pending)}
             onClick={onExportDiagnostics}
           >
             <CaseIcon name="download" size={14} />
             <span>{diagButtonLabel}</span>
           </button>
+          <button
+            type="button"
+            aria-label={refreshButtonLabel}
+            className={`arkme-rec-button arkme-case-tool-btn ${offline ? 'arkme-rec-primary' : ''}`}
+            disabled={Boolean(pending) || jobRunning}
+            onClick={onRefresh}
+          >
+            <CaseIcon name="refresh" size={14} className={pending === 'case-refresh' ? 'arkme-case-spin' : undefined} />
+            <span>{refreshButtonLabel}</span>
+          </button>
         </div>
       </header>
 
-      {(device.ownershipWiping || device.sd.health === 'replace' || device.otaState === 'pending_verify') && (
+      {!offline && (device.ownershipWiping || device.otaState === 'pending_verify') && (
         <div className="arkme-case-alerts" role="status">
           {device.ownershipWiping && (
             <p className="arkme-case-banner is-warn">
@@ -495,334 +643,194 @@ export function LocalCaseDetail({
               <span>{tr('充电盒新固件正在进行启动稳定性确认，请保持供电与 USB 连接约 30 秒。')}</span>
             </p>
           )}
-          {device.sd.health === 'replace' && (
-            <p className="arkme-case-banner is-warn">
-              <CaseIcon name="alert" size={15} />
-              <span>{tr('存储卡健康告警，建议更换')}</span>
-            </p>
-          )}
         </div>
       )}
 
-      <div className="arkme-case-telemetry">
-        <div className="arkme-case-stat">
-          <div className="arkme-case-stat-head">
-            <span className={`arkme-case-stat-icon is-${power.tone}`}>
-              <CaseIcon name="bolt" size={14} />
-            </span>
-            <span className="arkme-case-stat-label">{tr('电量与供电')}</span>
-            <span className={`arkme-case-stat-dot is-${power.tone}`} aria-hidden="true" />
-          </div>
-          <div className="arkme-case-stat-val-row">
-            <strong>{power.value}</strong>
-            {power.unit && <span className="arkme-case-stat-unit">{power.unit}</span>}
-          </div>
-          {power.ratio !== null && (
-            <div className="arkme-case-bar" aria-hidden="true">
-              <div className={`arkme-case-bar-fill is-${power.tone}`} style={{ width: `${Math.round(power.ratio * 100)}%` }} />
-            </div>
-          )}
-          <small className="arkme-case-metric-sub">{power.sub}</small>
-        </div>
+      {redacted ? (
+        <section className="arkme-case-card arkme-case-restricted" role="status" aria-label={restrictedTitle}>
+          <span className="arkme-case-restricted-emblem" aria-hidden="true">
+            <CaseIcon name="shield" size={22} />
+          </span>
+          <h3>{restrictedTitle}</h3>
+          {plan?.errorMessage && <p>{plan.errorMessage}</p>}
+          <p className="arkme-case-muted">{restrictedPendantNotice}</p>
+        </section>
+      ) : (
+        <>
+          {!identityOnly && <section className={`arkme-case-card arkme-case-status ${offline ? 'is-stale' : ''}`} aria-label={tr('设备状态')}>
+            <StatusCell icon="bolt" label={tr('电量与供电')} summary={powerSummary(device.power, offline)} />
+            <StatusCell icon="sd" label={tr('存储卡')} summary={sdSummary(device.sd)} />
+            <StatusCell icon="wifi" label={tr('网络与同步')} summary={networkSummary(device)} />
+          </section>}
 
-        <div className="arkme-case-stat">
-          <div className="arkme-case-stat-head">
-            <span className={`arkme-case-stat-icon is-${sd.tone}`}>
-              <CaseIcon name="sd" size={14} />
-            </span>
-            <span className="arkme-case-stat-label">{tr('存储卡')}</span>
-            <span className={`arkme-case-stat-dot is-${sd.tone}`} aria-hidden="true" />
-          </div>
-          <div className="arkme-case-stat-val-row">
-            <strong>{sd.value}</strong>
-            {sd.unit && <span className="arkme-case-stat-unit">{sd.unit}</span>}
-          </div>
-          {sd.usedRatio !== null && (
-            <div className="arkme-case-bar" aria-hidden="true">
-              <div className={`arkme-case-bar-fill is-${sd.tone}`} style={{ width: `${Math.max(4, Math.round(sd.usedRatio * 100))}%` }} />
+          <section className="arkme-case-section" aria-label={tr('固件更新')}>
+            <div className="arkme-case-section-head">
+              <h3>{tr('固件更新')}</h3>
             </div>
-          )}
-          <small className={`arkme-case-metric-sub ${sd.tone === 'warn' ? 'is-warn' : ''}`}>{sd.sub}</small>
-        </div>
-
-        <div className="arkme-case-stat">
-          <div className="arkme-case-stat-head">
-            <span className={`arkme-case-stat-icon is-${network.tone}`}>
-              <CaseIcon name="wifi" size={14} />
-            </span>
-            <span className="arkme-case-stat-label">{tr('网络与同步')}</span>
-            <span className={`arkme-case-stat-dot is-${network.tone}`} aria-hidden="true" />
-          </div>
-          <div className="arkme-case-stat-val-row">
-            <strong>{network.value}</strong>
-          </div>
-          <small className="arkme-case-metric-sub">{network.sub}</small>
-        </div>
-      </div>
-
-      <section className="arkme-case-section" aria-label={tr('USB 固件升级')}>
-        <div className="arkme-case-section-head">
-          <h3>{tr('USB 固件升级')}</h3>
-          {targetVersionLabel && hasUpgradeAvailable && (
-            <span className="arkme-case-version-flow">
-              <span>{currentVersionLabel}</span>
-              <CaseIcon name="arrowRight" size={12} />
-              <strong>{targetVersionLabel}</strong>
-            </span>
-          )}
-        </div>
-        <div className={`arkme-case-card arkme-case-firmware ${firmwareTone}`}>
-          <div className="arkme-case-upgrade-head">
-            <div className={`arkme-case-fw-emblem ${firmwareTone}`} aria-hidden="true">
-              <CaseIcon
-                name={
-                  fullyUpToDate
-                    ? 'check'
-                    : job?.state === 'failed'
-                      ? 'alert'
-                      : redacted || plan?.caseAction === 'require_mobile_ota_first'
-                        ? 'shield'
-                        : 'upgrade'
-                }
-                size={18}
-              />
-            </div>
-            <div className="arkme-case-upgrade-copy">
-              <div className="arkme-case-upgrade-title-row">
-                <strong>
-                  {redacted
-                    ? restrictedTitle
-                    : fullyUpToDate
-                      ? tr('当前已是最新正式版固件')
-                      : plan?.caseAction === 'require_mobile_ota_first'
-                        ? tr('请通过即我手机 App 更新充电盒')
-                        : targetVersionLabel
-                          ? `${tr('可升级至最新正式版')} ${targetVersionLabel}`
-                          : plan?.caseAction === 'require_rom_probe'
-                            ? tr('支持电脑 USB 一键升级至最新正式版')
-                            : plan?.caseAction === 'up_to_date' && plan.hasUpgradeablePendant
-                              ? tr('在仓吊坠有可用新固件')
-                              : plan?.caseAction === 'up_to_date' && scanPendingLive
-                                ? tr('充电盒已是最新，正在扫描在仓吊坠')
-                                : plan?.caseAction === 'up_to_date' && scanPendingOffline
-                                  ? tr('充电盒已是最新，上次在仓扫描未完成')
-                                  : plan?.caseAction === 'up_to_date'
-                                    ? tr('充电盒已是最新，部分在仓吊坠暂不可升级或待核对')
-                                    : tr('暂未获取到可升级固件')}
-                </strong>
-                {fullyUpToDate && device.displayVersion && (
-                  <span className="arkme-case-pill is-ok">{`v${device.displayVersion}`}</span>
+            <div className={`arkme-case-card arkme-case-firmware ${firmwareTone}`}>
+              <div className="arkme-case-upgrade-head">
+                <div className={`arkme-case-fw-emblem ${firmwareTone}`} aria-hidden="true">
+                  {jobRunning ? <span className="arkme-case-live-dot" /> : <CaseIcon name={firmwareIcon} size={18} />}
+                </div>
+                <div className="arkme-case-upgrade-copy">
+                  <div className="arkme-case-upgrade-title-row">
+                    <strong>{firmwareTitle}</strong>
+                    {fullyUpToDate && device.displayVersion && (
+                      <span className="arkme-case-pill is-ok">{`v${device.displayVersion}`}</span>
+                    )}
+                    {(jobRunning ? runningTargetLabel : targetVersionLabel) && caseUpgradeAvailable && (
+                      <span className="arkme-case-version-flow">
+                        <span>{currentVersionLabel}</span>
+                        <CaseIcon name="arrowRight" size={12} />
+                        <strong>{jobRunning ? runningTargetLabel : targetVersionLabel}</strong>
+                      </span>
+                    )}
+                  </div>
+                  <p className="arkme-case-muted">{firmwareDescription}</p>
+                  {plan?.caseReleaseNotes && caseUpgradeAvailable && !jobRunning && (
+                    <p className="arkme-case-release-notes">
+                      <span>{tr('版本说明')}</span>
+                      {plan.caseReleaseNotes}
+                    </p>
+                  )}
+                </div>
+                {showUpgradeAction && (
+                  <button
+                    type="button"
+                    aria-label={upgradeButtonLabel}
+                    className="arkme-rec-button arkme-rec-primary arkme-case-upgrade-cta"
+                    disabled={!upgradeEnabled}
+                    onClick={onStartUpgrade}
+                  >
+                    {jobRunning ? <span className="arkme-case-live-dot is-inverse" aria-hidden="true" /> : <CaseIcon name="upgrade" size={14} />}
+                    <span>{upgradeButtonLabel}</span>
+                  </button>
                 )}
               </div>
-              <p className="arkme-case-muted">
-                {plan?.errorMessage
-                  ? plan.errorMessage
-                  : plan?.caseAction === 'require_mobile_ota_first'
-                    ? tr('当前充电盒启用了硬件安全保护，请打开即我手机 App 通过蓝牙完成固件更新。')
-                    : plan?.caseAction === 'require_rom_probe'
-                      ? tr('当前为早期版本充电盒，点击一键升级后将自动核对硬件兼容性并获取最新已发布固件，先升级充电盒并完成启动确认，再逐台升级在仓吊坠，绑定与历史数据保持完好。')
-                      : plan?.caseAction === 'upgrade_rom_inactive_slot' || plan?.caseAction === 'upgrade_uart_runtime'
-                        ? tr('升级将分两阶段自动完成：先升级充电盒并等待约 30 秒启动确认，再逐台升级在仓吊坠。')
-                        : plan?.caseAction === 'up_to_date' && plan.hasUpgradeablePendant
-                          ? tr('充电盒已是最新版本，点击即可通过 USB 逐台升级在仓吊坠。')
-                          : fullyUpToDate
-                            ? tr(device.dockedPendants.length > 0 ? '充电盒与在仓吊坠均无需更新。' : '充电盒已是最新正式版，无需更新。')
-                            : plan?.caseAction === 'up_to_date' && scanPendingLive
-                              ? tr('充电盒正在完成槽位扫描，请保持吊坠在仓并稍后点击「刷新状态」获取完整吊坠状态。')
-                              : plan?.caseAction === 'up_to_date' && scanPendingOffline
-                                ? tr('上次连接时充电盒尚未完成在仓吊坠扫描，请重新连接 USB 后点击「刷新状态」。')
-                                : plan?.caseAction === 'up_to_date'
-                                  ? tr('充电盒已是最新版本，但部分在仓吊坠暂未满足升级条件或处于恢复模式，请查看下方吊坠列表。')
-                                  : tr('点击「刷新状态」重新检查云端最新正式版固件。')}
-              </p>
-              {plan?.caseReleaseNotes && (
-                <p className="arkme-case-release-notes">{tr('版本说明')}：{plan.caseReleaseNotes}</p>
-              )}
-            </div>
-            {fullyUpToDate ? (
-              <span className="arkme-case-verified-pill">
-                <CaseIcon name="check" size={14} />
-                <span>{tr('已是最新')}</span>
-              </span>
-            ) : (
-              <button
-                type="button"
-                aria-label={upgradeButtonLabel}
-                className={`arkme-rec-button ${upgradeEnabled ? 'arkme-rec-primary arkme-case-upgrade-cta' : 'arkme-case-upgrade-muted'}`}
-                disabled={!upgradeEnabled}
-                onClick={onStartUpgrade}
-              >
-                {jobRunning ? (
-                  <span className="arkme-case-live-dot" aria-hidden="true" />
-                ) : upgradeEnabled ? (
-                  <CaseIcon name="upgrade" size={14} />
-                ) : null}
-                <span>{upgradeButtonLabel}</span>
-              </button>
-            )}
-          </div>
 
-          {job && job.state === 'completed' && fullyUpToDate && (
-            <div className="arkme-case-verified-receipt" role="status">
-              <div className="arkme-case-verified-receipt-line">
-                <span className="arkme-case-receipt-icon" aria-hidden="true">
-                  <CaseIcon name="check" size={13} />
-                </span>
-                <strong>{job.currentStepLabel}</strong>
-                <span className="arkme-case-meta-sep" aria-hidden="true">·</span>
-                <span>{formatCompletionDetail(job, device.dockedPendants.length)}</span>
-              </div>
-              {job.pendantResults.length > 0 && (
-                <ul className="arkme-case-job-pendants">
-                  {job.pendantResults.map(item => (
-                    <li key={item.pendantRef}>
-                      <span>{tr('吊坠')} {item.shortId}</span>
-                      <span className={`arkme-case-pill is-${item.status === 'succeeded' || item.status === 'skipped' ? 'ok' : item.status === 'failed' ? 'err' : item.status === 'recovery_required' || item.status === 'blocked' || item.status === 'unconfirmed' ? 'warn' : 'blue'}`}>
-                        {pendantJobStatusLabel(item.status)}
-                      </span>
-                      <small>{item.detail}</small>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          )}
-
-          {job && !(job.state === 'completed' && fullyUpToDate) && (
-            <div className={`arkme-case-job is-${job.state}`} role="status">
-              {job.doNotUnplug && (
-                <p role="alert" className="arkme-case-danger-banner">
-                  <CaseIcon name="plug" size={15} />
-                  <span>{tr('升级进行中，请勿拔出 USB 数据线或断开电源')}</span>
-                </p>
-              )}
-              {job.state === 'running' && (
-                <ol className="arkme-case-stepper" aria-hidden="true">
-                  {milestones.map((label, idx) => (
-                    <li
-                      key={label}
-                      className={idx < activeStepIdx ? 'is-done' : idx === activeStepIdx ? 'is-active' : 'is-todo'}
-                    >
-                      <span className="arkme-case-step-node">
-                        {idx < activeStepIdx ? <CaseIcon name="check" size={10} /> : idx + 1}
-                      </span>
-                      <span>{label}</span>
-                    </li>
-                  ))}
-                </ol>
-              )}
-              <div className="arkme-case-job-head">
-                <strong>{job.currentStepLabel}</strong>
-                <span className="arkme-case-job-pct">{progressPct}%</span>
-              </div>
-              <div
-                className={`arkme-case-progress-track is-${job.state}`}
-                role="progressbar"
-                aria-label={tr('固件升级进度')}
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-valuenow={progressPct}
-              >
-                <div className="arkme-case-progress-fill" style={{ width: `${progressPct}%` }} />
-              </div>
-              <p className="arkme-case-job-detail">{formatCompletionDetail(job, device.dockedPendants.length)}</p>
-              {job.pendantResults.length > 0 && (
-                <ul className="arkme-case-job-pendants">
-                  {job.pendantResults.map(item => (
-                    <li key={item.pendantRef}>
-                      <span>{tr('吊坠')} {item.shortId}</span>
-                      <span className={`arkme-case-pill is-${item.status === 'succeeded' || item.status === 'skipped' ? 'ok' : item.status === 'failed' ? 'err' : item.status === 'recovery_required' || item.status === 'blocked' || item.status === 'unconfirmed' ? 'warn' : 'blue'}`}>
-                        {pendantJobStatusLabel(item.status)}
-                      </span>
-                      <small>{item.detail}</small>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          )}
-        </div>
-      </section>
-
-      <section className="arkme-case-section" aria-label={tr('在仓吊坠')}>
-        <div className="arkme-case-section-head">
-          <h3>{tr('在仓吊坠')}</h3>
-          <span className="arkme-case-count-pill">{pendantCountBadge}</span>
-        </div>
-        {redacted ? (
-          <div className="arkme-case-card arkme-case-bays-empty-wrap" role="status">
-            <p className="arkme-case-muted arkme-case-bays-hint">{restrictedPendantNotice}</p>
-          </div>
-        ) : device.dockedPendants.length === 0 ? (
-          scanPendingLive || scanPendingOffline ? (
-            <div className="arkme-case-card arkme-case-bays-empty-wrap" role="status">
-              <p className="arkme-case-muted arkme-case-bays-hint">
-                {scanPendingLive
-                  ? tr('充电盒正在扫描在仓吊坠，请保持吊坠放好并稍后点击「刷新状态」。')
-                  : tr('上次连接时在仓吊坠扫描尚未完成，请重新连接 USB 后点击「刷新状态」。')}
-              </p>
-            </div>
-          ) : (
-            <div className="arkme-case-card arkme-case-bays-empty-wrap">
-              <div className="arkme-case-bays-grid" aria-hidden="true">
-                {[1, 2].map(slot => (
-                  <div key={slot} className="arkme-case-bay-empty">
-                    <span className="arkme-case-bay-icon">
-                      <CaseIcon name="pendant" size={16} />
+              {job && job.state === 'completed' && (
+                <div className="arkme-case-verified-receipt" role="status">
+                  <div className="arkme-case-verified-receipt-line">
+                    <span className="arkme-case-receipt-icon" aria-hidden="true">
+                      <CaseIcon name="check" size={12} />
                     </span>
-                    <div>
-                      <strong>{tr('槽位')} {slot}</strong>
-                      <span>{tr('未放入吊坠')}</span>
-                    </div>
+                    <strong>{job.currentStepLabel}</strong>
+                    <span>{formatCompletionDetail(job, device.dockedPendants.length)}</span>
                   </div>
-                ))}
-              </div>
-              <p className="arkme-case-muted arkme-case-bays-hint">
-                {tr('当前未检测到在仓吊坠。将吊坠放回充电盒并确保触点接触良好后，点击「刷新状态」。')}
-              </p>
+                  <JobPendantList job={job} />
+                </div>
+              )}
+
+              {job && job.state !== 'completed' && (
+                <div className={`arkme-case-job is-${job.state}`} role="status">
+                  {job.doNotUnplug && (
+                    <p role="alert" className="arkme-case-danger-banner">
+                      <CaseIcon name="plug" size={15} />
+                      <span>{tr('升级进行中，请勿拔出 USB 数据线或断开电源')}</span>
+                    </p>
+                  )}
+                  {job.state === 'running' && (
+                    <ol className="arkme-case-stepper" aria-hidden="true">
+                      {milestones.map((label, idx) => (
+                        <li key={label} className={idx < activeStepIdx ? 'is-done' : idx === activeStepIdx ? 'is-active' : 'is-todo'}>
+                          <span className="arkme-case-step-node">
+                            {idx < activeStepIdx ? <CaseIcon name="check" size={10} /> : idx + 1}
+                          </span>
+                          <span>{label}</span>
+                        </li>
+                      ))}
+                    </ol>
+                  )}
+                  <div className="arkme-case-job-head">
+                    <strong>{job.currentStepLabel}</strong>
+                    <span className="arkme-case-job-pct">{progressPct}%</span>
+                  </div>
+                  <div
+                    className={`arkme-case-progress-track is-${job.state}`}
+                    role="progressbar"
+                    aria-label={tr('固件升级进度')}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={progressPct}
+                  >
+                    <div className="arkme-case-progress-fill" style={{ width: `${progressPct}%` }} />
+                  </div>
+                  <p className="arkme-case-job-detail">{formatCompletionDetail(job, device.dockedPendants.length)}</p>
+                  <JobPendantList job={job} />
+                </div>
+              )}
             </div>
-          )
-        ) : (
-          <>
-            <ul className="arkme-case-pendant-grid">
-              {device.dockedPendants.map(pendant => {
+          </section>
+
+          {identityOnly ? (
+            <p className="arkme-case-identity-note" role="status">
+              <CaseIcon name="shield" size={15} />
+              <span>{tr('硬件安全保护下，电脑端仅可读取设备身份；存储卡、网络与在仓吊坠请在即我手机 App 中查看。')}</span>
+            </p>
+          ) : (
+          <section className="arkme-case-section" aria-label={tr('在仓吊坠')}>
+            <div className="arkme-case-section-head">
+              <h3>{tr('在仓吊坠')}</h3>
+              <span className="arkme-case-count-pill">{pendantCountBadge}</span>
+            </div>
+            <ul className="arkme-case-bays">
+              {bays.map(slot => {
+                if (!slot.pendant) {
+                  return (
+                    <li key={slot.key} className={`arkme-case-bay ${scanPending ? 'is-scanning' : railOff ? 'is-unpowered' : 'is-empty'}`}>
+                      <span className="arkme-case-bay-label">{slot.bayLabel !== null ? `${tr('槽位')} ${slot.bayLabel}` : tr('空槽位')}</span>
+                      <div className="arkme-case-bay-placeholder">
+                        <CaseIcon name="pendant" size={18} />
+                        <span>{scanPendingLive ? tr('扫描中…') : scanPendingOffline ? tr('待复核') : railOff ? tr('槽位未供电') : tr('未放入吊坠')}</span>
+                      </div>
+                    </li>
+                  )
+                }
+                const pendant = slot.pendant
                 const badge = pendantStatusBadge(pendant)
                 const reasonHint = pendantReadReasonHint(pendant.readReason)
                 return (
-                  <li key={pendant.pendantRef} className="arkme-case-pendant-card">
-                    <div className="arkme-case-pendant-top">
-                      <span className={`arkme-case-pendant-glyph is-${badge.tone}`} aria-hidden="true">
-                        <CaseIcon name="pendant" size={16} />
-                      </span>
-                      <div className="arkme-case-pendant-id">
-                        <strong>
-                          {tr('吊坠')} {pendant.shortId}
-                          {pendant.bay !== null ? ` · ${tr('槽位')} ${pendant.bay}` : ''}
-                        </strong>
-                        <p className="arkme-case-muted">
-                          {tr('固件版本')}：{formatVisibleVersion(pendant.displayVersion, pendant.firmwareVersion, '暂未读取')}
-                          {reasonHint ? ` · ${reasonHint}` : ''}
-                        </p>
-                      </div>
+                  <li key={slot.key} className={`arkme-case-bay is-occupied is-${badge.tone}`}>
+                    <div className="arkme-case-bay-top">
+                      <span className="arkme-case-bay-label">{slot.bayLabel !== null ? `${tr('槽位')} ${slot.bayLabel}` : tr('在仓')}</span>
                       <span className={`arkme-case-pill is-${badge.tone}`}>{badge.label}</span>
                     </div>
-                    {pendant.healthWarning && (
-                      <p className="arkme-case-pendant-warning">{pendant.healthWarning.detail}</p>
-                    )}
+                    <div className="arkme-case-bay-body">
+                      <span className={`arkme-case-pendant-glyph is-${badge.tone}`} aria-hidden="true">
+                        <CaseIcon name="pendant" size={17} />
+                      </span>
+                      <div className="arkme-case-pendant-id">
+                        <strong>{tr('吊坠')} {pendant.shortId}</strong>
+                        <p className="arkme-case-muted">
+                          {tr('固件')} {formatVisibleVersion(pendant.displayVersion, pendant.firmwareVersion, '暂未读取')}
+                        </p>
+                      </div>
+                    </div>
+                    {reasonHint && <p className="arkme-case-pendant-note">{reasonHint}</p>}
+                    {pendant.healthWarning && <p className="arkme-case-pendant-warning">{pendant.healthWarning.detail}</p>}
                   </li>
                 )
               })}
             </ul>
-            {(scanPendingLive || scanPendingOffline) && (
-              <p className="arkme-case-muted arkme-case-bays-hint" role="status">
+            {(scanPending || device.dockedPendants.length === 0) && (
+              <p className="arkme-case-bays-hint" role="status">
                 {scanPendingLive
-                  ? tr('充电盒仍在扫描其余槽位，请稍后点击「刷新状态」查看完整在仓吊坠。')
-                  : tr('上次连接时其余槽位尚未完成扫描，请重新连接 USB 后点击「刷新状态」。')}
+                  ? device.dockedPendants.length > 0
+                    ? tr('充电盒仍在扫描其余槽位，请稍后点击「刷新状态」查看完整在仓吊坠。')
+                    : tr('充电盒正在扫描在仓吊坠，请保持吊坠放好并稍后点击「刷新状态」。')
+                  : scanPendingOffline
+                    ? device.dockedPendants.length > 0
+                      ? tr('上次连接时其余槽位尚未完成扫描，请重新连接 USB 后点击「刷新状态」。')
+                      : tr('上次连接时在仓吊坠扫描尚未完成，请重新连接 USB 后点击「刷新状态」。')
+                    : railOff
+                      ? tr('充电盒当前未给槽位供电（如电量过低），暂时无法检测在仓吊坠，接通电源后点击「刷新状态」。')
+                      : tr('当前未检测到在仓吊坠。将吊坠放回充电盒并确保触点接触良好后，点击「刷新状态」。')}
               </p>
             )}
-          </>
-        )}
-      </section>
+          </section>
+          )}
+        </>
+      )}
     </div>
   )
 }
