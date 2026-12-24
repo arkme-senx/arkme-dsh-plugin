@@ -566,6 +566,66 @@ describe('LocalRecorderPanel charging case & docked pendants workspace', () => {
     expect(offlineText).not.toContain('充电盒正在执行解绑清理')
     expect(findButton('一键升级至最新固件')).toBeUndefined()
     expect(String(findButton('重新连接').props.className)).toContain('arkme-rec-primary')
+    expect(findButton('重新连接').props['data-arkme-hover']).toBe('none')
+
+    // Offline early firmware that only reported external power: no replayed supply state, no "电池电量" label.
+    await act(async () => renderer?.unmount())
+    mocks.call.mockResolvedValue(
+      caseSnapshot({ connected: false, power: { externalPower: true, batteryPct: null, batteryMv: null, charging: null, rail: 'host' } }),
+    )
+    await act(async () => {
+      renderer = create(<LocalRecorderPanel mediaPath="/arkme-self/api/media" onClose={() => {}} onShowImports={() => {}} />)
+    })
+    const offlinePowerText = JSON.stringify(renderer!.toJSON())
+    expect(offlinePowerText).not.toContain('外接供电')
+    expect(offlinePowerText).not.toContain('电池电量')
+    expect(offlinePowerText).toContain('当前固件未提供电量信息')
+  })
+
+  it('does not replay a persisted completion receipt once the current snapshot has new work again', async () => {
+    const completedJob = {
+      state: 'completed' as const,
+      stage: 'done' as const,
+      doNotUnplug: false,
+      progressPct: 100,
+      currentStepLabel: '已升级至最新正式版',
+      detail: '充电盒与在仓吊坠均已升级至最新官方正式版并核验通过。',
+      targetCaseDisplayVersion: '1.4.2',
+      caseDone: true,
+      pendantResults: [],
+      startedAtMillis: 1_700_000_000_000,
+      updatedAtMillis: 1_700_000_005_000,
+      errorCode: null,
+    }
+    mocks.call.mockResolvedValue(
+      caseSnapshot({
+        upgradeJob: completedJob,
+        firmwarePlan: {
+          checkedAtMillis: 1_700_000_000_000,
+          environment: 'production',
+          caseAction: 'up_to_date',
+          caseAvailable: false,
+          caseCurrentDisplayVersion: '1.4.2',
+          caseTargetVersion: null,
+          caseTargetDisplayVersion: null,
+          caseReleaseId: null,
+          caseReleaseNotes: null,
+          caseReasonCode: null,
+          hasUpgradeablePendant: true,
+          hasRecoveryPendant: false,
+          allPendantsUpToDate: false,
+          errorMessage: null,
+        },
+      }),
+    )
+    await act(async () => {
+      renderer = create(<LocalRecorderPanel mediaPath="/arkme-self/api/media" onClose={() => {}} onShowImports={() => {}} />)
+    })
+    const text = JSON.stringify(renderer!.toJSON())
+    expect(text).toContain('在仓吊坠有可用新固件')
+    expect(text).not.toContain('已升级至最新正式版')
+    expect(text).not.toContain('progressbar')
+    expect(findButton('一键升级在仓吊坠').props['data-arkme-hover']).toBe('none')
   })
 
   it('renders honest scanning state for usbScanPending (live empty, partial 1/2, offline cached) and shows real status for parked Mux pendants (usbLive=false)', async () => {

@@ -112,7 +112,7 @@ function powerSummary(power: LocalCaseDevice['power'], offline: boolean): Status
       ? `${power.batteryPct}%`
       : power.batteryMv !== null
         ? formatVolts(power.batteryMv)
-        : power.externalPower === true
+        : !offline && power.externalPower === true
           ? tr('外接供电')
           : null
   const unit = power.batteryPct !== null && power.batteryMv !== null ? formatVolts(power.batteryMv) : null
@@ -122,7 +122,7 @@ function powerSummary(power: LocalCaseDevice['power'], offline: boolean): Status
   else if (power.externalPower === false) parts.push(tr('电池供电'))
   // Charging / supply are live facts; a cached snapshot only proves the last reading.
   const sub = offline
-    ? value === null ? tr('当前固件未提供电量信息') : tr('电池电量')
+    ? batteryKnown ? tr('电池电量') : tr('当前固件未提供电量信息')
     : parts.length > 0
       ? parts.join(' · ')
       : value === null
@@ -526,7 +526,9 @@ export function LocalCaseDetail({
                 : plan?.caseAction === 'up_to_date'
                   ? tr('充电盒已是最新，部分在仓吊坠暂不可升级或待核对')
                   : tr('暂未获取到可升级固件')
-  const firmwareDescription = plan?.errorMessage
+  const firmwareDescription = jobRunning
+    ? tr('正在自动完成固件升级与核验，完成前请保持 USB 连接与供电。')
+    : plan?.errorMessage
     ? plan.errorMessage
     : offline && hasUpgradeAvailable
       ? tr('充电盒未连接，重新连接 USB 后即可一键升级。')
@@ -577,6 +579,15 @@ export function LocalCaseDetail({
   const progressPct = job ? Math.max(0, Math.min(100, Math.round(job.progressPct))) : 0
   const activeStepIdx = job ? upgradeStageIndex(job.stage) : 0
   const milestones = [tr('核验下载'), tr('写入充电盒'), tr('重启确认'), tr('完成核验')]
+  // A completed job is persisted with the case; its receipt only applies while the current snapshot still closes that loop.
+  const receiptCurrent =
+    !hasUpgradeAvailable &&
+    !scanPending &&
+    !plan?.errorMessage &&
+    plan?.caseAction === 'up_to_date' &&
+    device.dockedPendants.every(
+      p => !p.healthWarning && (p.plan?.action === 'up_to_date' || p.recoveryMode || p.plan?.action === 'recovery_required'),
+    )
   // Only offer the primary action when it can run now or is merely waiting on a short-lived lock.
   const showUpgradeAction = hasUpgradeAvailable && !offline
 
@@ -619,6 +630,7 @@ export function LocalCaseDetail({
           <button
             type="button"
             aria-label={refreshButtonLabel}
+            data-arkme-hover={offline ? 'none' : undefined}
             className={`arkme-rec-button arkme-case-tool-btn ${offline ? 'arkme-rec-primary' : ''}`}
             disabled={Boolean(pending) || jobRunning}
             onClick={onRefresh}
@@ -698,6 +710,7 @@ export function LocalCaseDetail({
                   <button
                     type="button"
                     aria-label={upgradeButtonLabel}
+                    data-arkme-hover="none"
                     className="arkme-rec-button arkme-rec-primary arkme-case-upgrade-cta"
                     disabled={!upgradeEnabled}
                     onClick={onStartUpgrade}
@@ -708,7 +721,7 @@ export function LocalCaseDetail({
                 )}
               </div>
 
-              {job && job.state === 'completed' && (
+              {job && job.state === 'completed' && receiptCurrent && (
                 <div className="arkme-case-verified-receipt" role="status">
                   <div className="arkme-case-verified-receipt-line">
                     <span className="arkme-case-receipt-icon" aria-hidden="true">

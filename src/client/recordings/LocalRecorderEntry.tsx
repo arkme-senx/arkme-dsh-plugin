@@ -120,11 +120,14 @@ export function LocalRecorderPanel({ mediaPath, onClose, onShowImports }: { medi
     const escape = (event: KeyboardEvent) => {
       if (event.key === 'Escape') onClose()
       if (event.key === 'Tab') {
-        const nodes = panel.current?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select, summary, [role="separator"], a[href]')
+        const nodes = panel.current?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled), summary, [role="separator"], a[href]')
         const visible = nodes ? [...nodes].filter(node => node.getClientRects().length) : []
-        const first = visible[0], last = visible.at(-1)
-        if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus() }
-        else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus() }
+        const first = visible[0], last = visible.at(-1), active = document.activeElement
+        // The dialog container itself can hold focus (initial focus / clicks on blank areas); treat it as outside the ring.
+        const outside = !active || active === panel.current || !panel.current?.contains(active)
+        if (!first || !last) { event.preventDefault(); panel.current?.focus() }
+        else if (event.shiftKey && (active === first || outside)) { event.preventDefault(); last.focus() }
+        else if (!event.shiftKey && (active === last || outside)) { event.preventDefault(); first.focus() }
       }
     }
     const move = (event: PointerEvent) => { if (drag.current) setSidebarWidth(Math.max(280, Math.min(380, drag.current.width + event.clientX - drag.current.x))) }
