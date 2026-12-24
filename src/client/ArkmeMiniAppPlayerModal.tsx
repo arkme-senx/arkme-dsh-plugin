@@ -936,6 +936,7 @@ export function ArkmeMiniAppPlayerModal({
   const [grantBusy, setGrantBusy] = useState(false)
   const [grantError, setGrantError] = useState('')
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [expandedLegacySessionId, setExpandedLegacySessionId] = useState<string | null>(null)
   const [rulesLoading, setRulesLoading] = useState(false)
   const [rulesError, setRulesError] = useState('')
   const [rulesData, setRulesData] = useState<ArkmeMiniAppNotificationRulesResult>()
@@ -2952,9 +2953,14 @@ export function ArkmeMiniAppPlayerModal({
           return
         }
       }
+      const shouldAckPublicSocial =
+        !activeSession.grantsConfirmed &&
+        activeSession.isPublic === true &&
+        !activeSession.firstPartyOfficial
       const updated = await callArkme<DesktopMiniAppSessionSummary>('miniapps.desktop.grant', {
         sessionId: callSessionId,
         grants,
+        ...(shouldAckPublicSocial ? { acknowledgePublicSocial: true } : {}),
         ...(typeof activeSession.grantRevision === 'number' ? { expectedGrantRevision: activeSession.grantRevision } : {}),
       })
       if (activeSessionIdRef.current !== callSessionId) return
@@ -3036,7 +3042,135 @@ export function ArkmeMiniAppPlayerModal({
     }
   }
 
-  const needsConsent = !activeSession.grantsConfirmed && activeSession.permissions.length > 0
+  const needsConsent = !activeSession.grantsConfirmed && (activeSession.permissions.length > 0 || activeSession.openPlanMode === 'one_time_social')
+  const expandedLegacyConsent = expandedLegacySessionId === activeSession.sessionId
+  const useOneTimeSocialUI = needsConsent && !expandedLegacyConsent && activeSession.openPlanMode === 'one_time_social'
+  const useSingleCardConsentUI = needsConsent && !expandedLegacyConsent && activeSession.openPlanMode === 'single_card'
+
+  const handleConfirmOneTimeSocial = async () => {
+    const callSessionId = activeSessionIdRef.current
+    setGrantError('')
+    setGrantBusy(true)
+    try {
+      const grants = activeSession.singleCardBaseGrants ?? []
+      const updated = await callArkme<DesktopMiniAppSessionSummary>('miniapps.desktop.grant', {
+        sessionId: callSessionId,
+        grants,
+        acknowledgePublicSocial: true,
+        ...(typeof activeSession.grantRevision === 'number' ? { expectedGrantRevision: activeSession.grantRevision } : {}),
+      })
+      if (activeSessionIdRef.current !== callSessionId) return
+      setActiveSession(updated)
+      setSelectedGrants(buildInitialSelectedGrants(updated))
+      setSettingsTeamDirty(false)
+    } catch (err) {
+      if (activeSessionIdRef.current !== callSessionId) return
+      setGrantError(err instanceof Error ? err.message : tr('确认进入小程序失败'))
+    } finally {
+      if (activeSessionIdRef.current === callSessionId) {
+        setGrantBusy(false)
+      }
+    }
+  }
+
+  const handleConfirmSingleCardConsent = async () => {
+    const callSessionId = activeSessionIdRef.current
+    const pickerScopes = activeSession.singleCardPickerScopes ?? []
+    const pickerSet = new Set(pickerScopes)
+    const pickerGrants: DesktopMiniAppGrantInput[] = []
+    for (const scope of pickerScopes) {
+      const perm = activeSession.permissions.find((p) => p.scope === scope)
+      if (!perm) continue
+      const existing = activeSession.grantedPermissions.find((g) => g.scope === scope)
+      const selected = selectedGrants[scope]
+      const selectedRange = selected?.range
+      if (isTeamRangeGrantScope(scope)) {
+        const effectiveRange = selectedRange ?? (perm.default_range === 'all' ? 'all' : 'selected_teams')
+        if (effectiveRange === 'selected_teams') {
+          const refs = selected?.allowedTeamRefs ?? []
+          if (refs.length === 0) {
+            setGrantError(tr('请先选择至少 1 个授权团队，或切换为「全部团队」'))
+            return
+          }
+          pickerGrants.push({ scope, range: 'selected_teams', allowedTeamRefs: [...refs] })
+        } else {
+          pickerGrants.push({ scope, range: 'all' })
+        }
+      } else if (isChatRangeGrantScope(scope)) {
+        const candidateRange = (selectedRange ?? existing?.range ?? perm.default_range) as SelectedGrantRange | undefined
+        const effectiveChatRange: 'all' | 'direct_only' | 'group_only' | 'selected_chats' =
+          candidateRange === 'all' || candidateRange === 'direct_only' || candidateRange === 'group_only' || candidateRange === 'selected_chats'
+            ? candidateRange
+            : 'direct_only'
+        const chatUids = effectiveChatRange === 'selected_chats'
+          ? (selected?.allowedChatSessionUids ?? existing?.allowed_chat_session_uids ?? [])
+          : []
+        if (effectiveChatRange === 'selected_chats' && chatUids.length === 0) {
+          setGrantError(tr('「指定会话」权限缺少有效会话列表，请改选「仅单聊」「仅群聊」或「全部会话」'))
+          return
+        }
+        pickerGrants.push({
+          scope,
+          range: effectiveChatRange,
+          ...(effectiveChatRange === 'selected_chats' && chatUids.length > 0 ? { allowed_chat_session_uids: [...chatUids] } : {}),
+        })
+      } else {
+        const effectiveRange = selectedRange === 'topics' && existing?.range === 'topics' && Array.isArray(existing.allowed_topic_uids) && existing.allowed_topic_uids.length > 0
+          ? 'topics'
+          : selectedRange === 'all'
+            ? 'all'
+            : 'created_by_app'
+        pickerGrants.push({
+          scope,
+          range: effectiveRange,
+          ...(effectiveRange === 'topics' && existing?.allowed_topic_uids ? { allowed_topic_uids: [...existing.allowed_topic_uids] } : {}),
+        })
+      }
+    }
+    const baseGrants = (activeSession.singleCardBaseGrants ?? []).filter((g) => !pickerSet.has(g.scope))
+    const finalGrants = [...baseGrants, ...pickerGrants]
+    const submittedIntakeRead = finalGrants.find((g) => g.scope === 'team_intake:read')
+    if (
+      finalGrants.some((g) => g.scope === 'team_intake:write' || g.scope === 'team_intake:manage') &&
+      !submittedIntakeRead
+    ) {
+      setGrantError(tr('授予团队需求协作或管理权限前，必须同时授予「读取团队需求与知识库」权限'))
+      return
+    }
+    if (submittedIntakeRead?.range === 'selected_teams') {
+      const readRefSet = new Set(submittedIntakeRead.allowedTeamRefs ?? [])
+      const exceedsRead = finalGrants.some((g) => {
+        if (g.scope !== 'team_intake:write' && g.scope !== 'team_intake:manage') return false
+        if (g.range === 'all') return true
+        return (g.allowedTeamRefs ?? []).some((ref) => !readRefSet.has(ref))
+      })
+      if (exceedsRead) {
+        setGrantError(tr('team_intake_scope_exceeds_read：团队需求协作或管理授权团队不可超出「读取团队需求与知识库」已选团队'))
+        return
+      }
+    }
+    setGrantError('')
+    setGrantBusy(true)
+    try {
+      const updated = await callArkme<DesktopMiniAppSessionSummary>('miniapps.desktop.grant', {
+        sessionId: callSessionId,
+        grants: finalGrants,
+        ...(activeSession.isPublic && !activeSession.firstPartyOfficial ? { acknowledgePublicSocial: true } : {}),
+        ...(typeof activeSession.grantRevision === 'number' ? { expectedGrantRevision: activeSession.grantRevision } : {}),
+      })
+      if (activeSessionIdRef.current !== callSessionId) return
+      setActiveSession(updated)
+      setSelectedGrants(buildInitialSelectedGrants(updated))
+      setSettingsTeamDirty(false)
+    } catch (err) {
+      if (activeSessionIdRef.current !== callSessionId) return
+      setGrantError(err instanceof Error ? err.message : tr('权限授权保存失败'))
+    } finally {
+      if (activeSessionIdRef.current === callSessionId) {
+        setGrantBusy(false)
+      }
+    }
+  }
   const failCount = diagEntries.filter((e) => !e.ok).length
   const hasFatalRuntimeEvent = runtimeAuditEvents.some((ev) => ev.kind !== 'local_storage_write')
   const showAuditFooter = devPreviewOpen || hasFatalRuntimeEvent
@@ -3525,7 +3659,227 @@ export function ArkmeMiniAppPlayerModal({
         </header>
         )}
 
-        {needsConsent ? (
+        {needsConsent && useOneTimeSocialUI ? (
+          <>
+            <div style={styles.consentPane} data-miniapp-one-time-social="true">
+              <div style={styles.consentCard}>
+                <div style={{ fontSize: 15, fontWeight: 650, color: arkmeTheme.text }}>{tr('公开小程序社交提示')}</div>
+                <div style={{ fontSize: 12, color: arkmeTheme.secondary, marginTop: 6, lineHeight: '18px' }}>
+                  {tr('使用公开小程序时，你的头像和昵称会出现在该小程序的「正在使用」列表中，方便好友与同好发现彼此。此提示仅出现一次，后续符合安全红线的公开小程序将直接打开。')}
+                </div>
+              </div>
+              <div style={{ padding: '10px 12px', borderRadius: 10, background: 'rgba(16,185,129,0.08)', color: arkmeTheme.secondary, fontSize: 12, lineHeight: '18px' }}>
+                {tr('安全红线已保护：该小程序运行在完全禁网的离线沙箱中，数据无法外发，上锁快记与私密主题始终不可访问。')}
+              </div>
+              {grantError !== '' && (
+                <div role="alert" style={{ padding: '8px 10px', borderRadius: 8, background: 'rgba(229,72,77,0.1)', color: arkmeTheme.danger, fontSize: 12 }}>
+                  {grantError}
+                </div>
+              )}
+              <button
+                type="button"
+                data-miniapp-one-time-social-customize="true"
+                onClick={() => setExpandedLegacySessionId(activeSession.sessionId)}
+                style={{
+                  alignSelf: 'center', border: 0, background: 'transparent',
+                  color: arkmeTheme.caption, fontSize: 12, cursor: 'pointer', padding: '4px 8px',
+                }}
+              >
+                {tr('查看或自选具体权限')}
+              </button>
+            </div>
+            <div style={styles.consentFooter}>
+              <button
+                type="button"
+                onClick={onClose}
+                disabled={grantBusy}
+                style={{
+                  flex: 1, height: 36, borderRadius: 10, border: `1px solid ${arkmeTheme.borderSoft}`,
+                  background: 'transparent', color: arkmeTheme.text, font: 'inherit', fontSize: 13, fontWeight: 600, cursor: 'pointer',
+                }}
+              >
+                {tr('取消')}
+              </button>
+              <button
+                type="button"
+                data-miniapp-one-time-social-confirm="true"
+                onClick={() => { void handleConfirmOneTimeSocial() }}
+                disabled={grantBusy}
+                style={{
+                  flex: 1, height: 36, borderRadius: 10, border: 0,
+                  background: arkmeTheme.primaryAction, color: arkmeTheme.onPrimaryAction,
+                  opacity: grantBusy ? 0.55 : 1,
+                  font: 'inherit', fontSize: 13, fontWeight: 600,
+                  cursor: grantBusy ? 'not-allowed' : 'pointer',
+                }}
+              >
+                {grantBusy ? tr('正在进入…') : tr('我知道了，进入小程序')}
+              </button>
+            </div>
+          </>
+        ) : needsConsent && useSingleCardConsentUI ? (
+          <>
+            <div style={styles.consentPane} data-miniapp-single-card-consent="true">
+              <div style={styles.consentCard}>
+                <div style={{ fontSize: 14, fontWeight: 600, color: arkmeTheme.text, lineHeight: '20px' }}>
+                  {activeSession.singleCardSummary || tr('「{v0}」申请访问所选能力以提供核心体验。', { v0: activeSession.name })}
+                </div>
+                <div style={{ fontSize: 12, color: arkmeTheme.secondary, marginTop: 6, lineHeight: '18px' }}>
+                  {tr('你可随时在右上角「设置与权限」中关闭任意权限或缩小数据范围。')}
+                </div>
+              </div>
+              <div style={{ padding: '10px 12px', borderRadius: 10, background: 'rgba(16,185,129,0.08)', color: arkmeTheme.secondary, fontSize: 12, lineHeight: '18px' }}>
+                {tr('离线沙箱完全禁网，上锁快记与私密主题始终不可访问。')}
+              </div>
+              {activeSession.singleCardHasHighSensitivity && (
+                <div style={{ padding: '10px 12px', borderRadius: 10, background: 'rgba(245,158,11,0.10)', color: arkmeTheme.text, fontSize: 12, lineHeight: '18px' }}>
+                  {tr('包含高敏数据访问，仅处理你明确授权的范围，删除与批量修改操作仍会每次弹出确认。')}
+                </div>
+              )}
+              {activeSession.singleCardUsesAI && (
+                <div style={{ padding: '10px 12px', borderRadius: 10, border: `1px solid ${arkmeTheme.borderSoft}`, color: arkmeTheme.secondary, fontSize: 11, lineHeight: '17px' }}>
+                  {tr('AI 数据处理说明：仅必要内容会经安全网关发送至你在「模型广场」配置的第三方 AI 服务商完成推理，上锁快记与私密主题绝不会发送。')}
+                </div>
+              )}
+              {grantError !== '' && (
+                <div role="alert" style={{ padding: '8px 10px', borderRadius: 8, background: 'rgba(229,72,77,0.1)', color: arkmeTheme.danger, fontSize: 12 }}>
+                  {grantError}
+                </div>
+              )}
+              {(activeSession.singleCardPickerScopes ?? []).map((scope) => {
+                const perm = activeSession.permissions.find((p) => p.scope === scope)
+                if (!perm) return null
+                const info = SCOPE_LABELS[perm.scope] ?? { title: perm.scope }
+                const existingGrant = activeSession.grantedPermissions.find((g) => g.scope === perm.scope)
+                const isTeamScope = isTeamRangeGrantScope(perm.scope)
+                const isChatScope = isChatRangeGrantScope(perm.scope)
+                const existingChatCount = existingGrant?.range === 'selected_chats' && Array.isArray(existingGrant.allowed_chat_session_uids) ? existingGrant.allowed_chat_session_uids.length : 0
+                const state: SelectedGrantEntry = selectedGrants[perm.scope] ?? {
+                  enabled: true,
+                  range: isTeamScope
+                    ? (perm.default_range === 'all' ? 'all' : 'selected_teams')
+                    : isChatScope
+                      ? 'direct_only'
+                      : 'created_by_app',
+                  ...(isTeamScope && perm.default_range !== 'all' ? { allowedTeamRefs: [] } : {}),
+                }
+                return (
+                  <div key={perm.scope} style={styles.consentCard}>
+                    <div style={{ fontSize: 13, fontWeight: 600, color: arkmeTheme.text }}>{info.title}</div>
+                    {isTeamScope && renderTeamRangeControls(perm, state, false)}
+                    {isChatScope && (
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 4 }}>
+                        <span style={{ fontSize: 11, color: arkmeTheme.caption }}>{tr('会话范围：')}</span>
+                        <select
+                          data-miniapp-range-scope={perm.scope}
+                          value={state.range}
+                          onChange={(e) => {
+                            const val = e.target.value as SelectedGrantRange
+                            const nextRange: SelectedGrantRange = VALID_CHAT_GRANT_RANGES.has(val) ? val : 'direct_only'
+                            setSelectedGrants((prev) => ({
+                              ...prev,
+                              [perm.scope]: { ...state, range: nextRange },
+                            }))
+                          }}
+                          style={{
+                            fontSize: 11, padding: '2px 6px', borderRadius: 6,
+                            border: `1px solid ${arkmeTheme.borderSoft}`, background: arkmeTheme.base, color: arkmeTheme.text,
+                          }}
+                        >
+                          {(state.range === 'selected_chats' || existingChatCount > 0) && (
+                            <option value="selected_chats">{tr('指定会话（{v0} 个）', { v0: String(existingChatCount || state.allowedChatSessionUids?.length || 0) })}</option>
+                          )}
+                          <option value="direct_only">{tr('仅单聊（不含私密）')}</option>
+                          <option value="group_only">{tr('仅群聊（不含私密）')}</option>
+                          <option value="all">{tr('全部会话（不含私密）')}</option>
+                        </select>
+                      </div>
+                    )}
+                    {!isTeamScope && !isChatScope && (
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 4 }}>
+                        <span style={{ fontSize: 11, color: arkmeTheme.caption }}>{tr('数据范围：')}</span>
+                        <select
+                          data-miniapp-range-scope={perm.scope}
+                          value={state.range}
+                          onChange={(e) => {
+                            const nextRange: SelectedGrantRange = e.target.value === 'all'
+                              ? 'all'
+                              : e.target.value === 'topics'
+                                ? 'topics'
+                                : 'created_by_app'
+                            setSelectedGrants((prev) => ({
+                              ...prev,
+                              [perm.scope]: { ...state, range: nextRange },
+                            }))
+                          }}
+                          style={{
+                            fontSize: 11, padding: '2px 6px', borderRadius: 6,
+                            border: `1px solid ${arkmeTheme.borderSoft}`, background: arkmeTheme.base, color: arkmeTheme.text,
+                          }}
+                        >
+                          {existingGrant?.range === 'topics' && Array.isArray(existingGrant.allowed_topic_uids) && existingGrant.allowed_topic_uids.length > 0 && (
+                            <option value="topics">{tr('指定主题（{v0} 个）', { v0: String(existingGrant.allowed_topic_uids.length) })}</option>
+                          )}
+                          <option value="created_by_app">{tr('仅本小程序创建')}</option>
+                          <option value="all">{tr('全部（不含私密）')}</option>
+                        </select>
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
+              {(activeSession.singleCardDeferredScopes ?? []).some((sc) => sc !== 'notification:send') && (
+                <div style={{ fontSize: 11, color: arkmeTheme.secondary, lineHeight: '16px' }}>
+                  {tr('部分进阶能力（如后台管线）默认暂缓开启，仅在你进入小程序主动使用时再征求确认。')}
+                </div>
+              )}
+              {activeSession.isPublic && !activeSession.firstPartyOfficial && (
+                <div style={{ fontSize: 11, color: arkmeTheme.caption }}>
+                  {tr('公开小程序会在「正在使用」列表中展示你的头像与昵称。')}
+                </div>
+              )}
+              <button
+                type="button"
+                data-miniapp-single-card-customize="true"
+                onClick={() => setExpandedLegacySessionId(activeSession.sessionId)}
+                style={{
+                  alignSelf: 'center', border: 0, background: 'transparent',
+                  color: arkmeTheme.caption, fontSize: 12, cursor: 'pointer', padding: '4px 8px',
+                }}
+              >
+                {tr('查看或自选具体权限')}
+              </button>
+            </div>
+            <div style={styles.consentFooter}>
+              <button
+                type="button"
+                onClick={onClose}
+                disabled={grantBusy}
+                style={{
+                  flex: 1, height: 36, borderRadius: 10, border: `1px solid ${arkmeTheme.borderSoft}`,
+                  background: 'transparent', color: arkmeTheme.text, font: 'inherit', fontSize: 13, fontWeight: 600, cursor: 'pointer',
+                }}
+              >
+                {tr('取消')}
+              </button>
+              <button
+                type="button"
+                data-miniapp-single-card-approve="true"
+                onClick={() => { void handleConfirmSingleCardConsent() }}
+                disabled={grantBusy}
+                style={{
+                  flex: 1, height: 36, borderRadius: 10, border: 0,
+                  background: arkmeTheme.primaryAction, color: arkmeTheme.onPrimaryAction,
+                  opacity: grantBusy ? 0.55 : 1,
+                  font: 'inherit', fontSize: 13, fontWeight: 600,
+                  cursor: grantBusy ? 'not-allowed' : 'pointer',
+                }}
+              >
+                {grantBusy ? tr('授权中…') : tr('允许并打开')}
+              </button>
+            </div>
+          </>
+        ) : needsConsent ? (
           <>
             <div style={styles.consentPane} data-miniapp-consent="true">
               <div>
