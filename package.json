@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.152",
+  "version": "3.0.153",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.152 更新",
-      "summary": "release: 修复桌面端发起视频通话因摄像头权限与无帧死锁导致对方收不到来电的问题",
-      "publishedAt": "2026-12-24T15:12:48.496Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.152"
+      "title": "Arkme 插件 3.0.153 更新",
+      "summary": "release: 清理桌面端对话列表冗余的微信导入与钉钉归档入口（统一收口至官方导入小程序）",
+      "publishedAt": "2026-12-24T18:29:40.268Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.153"
     },
     "localHistory": {
       "version": 1
