@@ -29,7 +29,7 @@ import {
   type RecordingUploadLocation,
 } from '../../recording-snapshot.js'
 import { distinctOriginSourceTag, formatOriginChannelAndProvenance, localizedOriginDisplayName } from './recording-origin-presentation.js'
-import { recordingFileDurationLabel, recordingFileStatusLabel, type RecordingFile } from './recording-day-files.js'
+import { recordingFileDurationLabel, recordingFileEffectiveDurationMillis, recordingFileStatusLabel, type RecordingFile } from './recording-day-files.js'
 import { recordingDisplayName } from './recording-display-name.js'
 import { recordingAudioDurationLabel } from './recording-audio-duration.js'
 import { callArkme, localRecordingSnapshot } from '../api.js'
@@ -70,12 +70,21 @@ export function RecordingSnapshotDialog({ file, accountKey, onClose }: { file: R
   const source = data?.recording_kind === 1 ? tr('手动录音') : data?.recording_kind === 2 ? tr('全天候录音') : data?.recording_kind === 3 ? tr('文件导入') : data?.recording_device?.platform === 'desktop' ? tr('桌面录音') : data?.recording_device?.platform === 'ios' ? tr('iOS 录音') : data?.source === 2 ? tr('上传音频') : tr('未记录')
   const startAt = data?.start_at ?? file.startAtMillis
   const delivery = 'delivery' in file ? file.delivery : undefined
+  const unconfirmedWatch = 'kind' in file && file.kind === 'watch' && !delivery
   const endCandidate = data?.end_at && data.end_at > startAt + 1 ? data.end_at
-    : delivery ? delivery.displayEndAt : file.durationMillis > 0 ? file.endAtMillis : undefined
+    : delivery ? delivery.displayEndAt : !unconfirmedWatch && file.durationMillis > 0 ? file.endAtMillis : undefined
   const endAt = endCandidate && endCandidate > startAt + 1 ? endCandidate : undefined
-  const durationCandidate = data?.duration && data.duration > 0 ? data.duration
-    : delivery ? (delivery.durationFinal ? delivery.audioDurationMs : null) : file.durationMillis
-  const duration = durationCandidate && Number.isFinite(durationCandidate) && durationCandidate > 0 ? durationCandidate : undefined
+  // AC-RD-008: when cloud delivery facts exist or a watch row has not yet received delivery
+  // confirmation, never let unconfirmed snapshot duration hints bypass `durationFinal`.
+  const hasAuthoritativeDeliveryRule = delivery !== undefined || unconfirmedWatch
+  const durationCandidate = hasAuthoritativeDeliveryRule
+    ? recordingFileEffectiveDurationMillis(file.durationMillis, delivery, unconfirmedWatch)
+    : (data?.duration !== undefined && Number.isFinite(data.duration) && data.duration > 0 ? data.duration
+      : recordingFileEffectiveDurationMillis(file.durationMillis, delivery, unconfirmedWatch))
+  const duration = durationCandidate !== undefined && durationCandidate !== null && Number.isFinite(durationCandidate)
+    && (hasAuthoritativeDeliveryRule ? durationCandidate >= 0 : durationCandidate > 0)
+    ? durationCandidate
+    : undefined
   const uploadStatus = data?.status === 'uploaded' ? tr('上传完成') : data?.status === 'uploading' ? tr('正在上传')
     : ['preparing', 'paused', 'uploading', 'failed', 'cancelled', 'incomplete'].includes(file.status) ? tr(recordingFileStatusLabel(file)) : tr('尚未确认上传完成')
   const origin = data?.origin ?? ('origin' in file ? file.origin : undefined)

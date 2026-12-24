@@ -598,7 +598,7 @@ export function validateMiniAppManifest(
           severity: 'error',
           code: 'manifest_conversation_personal_data_conflict',
           path: 'manifest.json#permissions',
-          message: `对话小程序（conversation:*）包含不允许共存的权限（冲突权限: ${forbidden.join(', ')}）`,
+          message: `对话协同小程序（conversation:*）禁止与冲突权限共存（冲突权限: ${forbidden.join(', ')}）`,
         })
       }
     }
@@ -701,6 +701,17 @@ export function validateMiniAppManifest(
           errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: 'manifest.json#conversation.collections', message: 'conversation.collections 必须为键值对象' })
         } else {
           const entries = Object.entries(conv.collections as Record<string, unknown>)
+          const hasPersonalContextBeyondShared = [...declaredScopeSet].some(
+            (s) => !CONVERSATION_ALLOWED_COEXISTENCE_SCOPES.has(s) && CONVERSATION_PERSONAL_TOOL_ALLOWED_SCOPES.has(s),
+          )
+          if (entries.length > 0 && hasPersonalContextBeyondShared) {
+            errors.push({
+              severity: 'error',
+              code: 'manifest_conversation_personal_data_conflict',
+              path: 'manifest.json#conversation.collections',
+              message: '声明个人只读数据权限（chat:read/record:read 等）的对话工具小程序禁止同时声明共享集合 conversation.collections',
+            })
+          }
           if (entries.length > 16) {
             errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: 'manifest.json#conversation.collections', message: 'conversation.collections 最多声明 16 个集合' })
           }

@@ -26,7 +26,10 @@ export function restoreRecordingScrollAnchor(pane: HTMLElement | null, anchor: P
  * position when rows are prepended before the first later page arrives. */
 export function restoreRecordingContextAnchor(anchor: RecordingScrollAnchor, spacer: HTMLElement): void {
   const pane = anchor.pane
-  const row = pane.querySelector<HTMLElement>(`[data-recording-transcript-item="${CSS.escape(anchor.item)}"]`)
+  const rows = [...pane.querySelectorAll<HTMLElement>('[data-recording-transcript-item]')]
+  const row = rows.find(element => element.dataset.recordingTranscriptItem === anchor.item)
+    ?? rows.find(element => Number(element.dataset.recordingStart) >= anchor.time)
+    ?? rows.at(-1)
   if (!row || !pane.contains(spacer)) return
   const bounds = pane.getBoundingClientRect()
   const desired = Math.max(0, pane.scrollTop + row.getBoundingClientRect().top - anchor.viewportTop)

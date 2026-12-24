@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/local-case-usb-management.md (跨端对齐必读：两阶段 USB 固件升级、Stage 2 Mux 切仓前检与安全回滚保护)
 import { setTimeout as delay } from 'node:timers/promises'
 import { ArkmePluginError } from '../services/service.js'
 import type {
@@ -64,7 +65,10 @@ export interface LocalCaseTimingOptions {
   rebootConfirmTimeoutMs?: number
   legacyConfirmUptimeMs?: number
   powerSettleStepMs?: number
+  statusSettleBudgetMs?: number
   stage2RosterWaitMs?: number
+  preFlashScanWaitMs?: number
+  preFlashPollIntervalMs?: number
   quiesceTimeoutMs?: number
   quiescePollIntervalMs?: number
   statusQueryTimeoutMs?: number
@@ -163,7 +167,15 @@ async function readLiveStatusAndPlanOnSession(
   const { uart } = await session.openIfNeeded()
   let status: ParsedCaseStatus
   try {
-    status = await uart.queryStatusSettled(ctx.timing.statusQueryTimeoutMs ?? 3000, ctx.signal, ctx.timing.powerSettleStepMs ?? 900)
+    status = await uart.queryStatusSettled(
+      ctx.timing.statusQueryTimeoutMs ?? 3000,
+      ctx.signal,
+      ctx.timing.powerSettleStepMs ?? 600,
+      {
+        expectedEnv: ctx.env,
+        settleBudgetMs: ctx.timing.statusSettleBudgetMs,
+      },
+    )
   } catch (statusErr) {
     ctx.signal.throwIfAborted()
     const identity = await uart.queryDeviceIdentity(Math.min(ctx.timing.statusQueryTimeoutMs ?? 2000, 2000), ctx.signal)
@@ -1108,25 +1120,50 @@ export async function runCaseUpgradeJob(ctx: UpgradeRunnerContext): Promise<void
         })
 
         const { uart } = await session.openIfNeeded()
+        const preFlashWaitMs = Math.max(0, ctx.timing.preFlashScanWaitMs ?? 6_000)
+        const preFlashStepMs = Math.max(0, ctx.timing.preFlashPollIntervalMs ?? 400)
+        const preFlashMaxAttempts =
+          preFlashStepMs > 0 ? Math.min(20, Math.max(3, Math.ceil(preFlashWaitMs / preFlashStepMs) + 1)) : 3
+        const preFlashDeadline = Date.now() + preFlashWaitMs
         let preFlashStatus: ParsedCaseStatus | null = null
-        for (let attempt = 0; attempt < 3; attempt++) {
-          const st = await uart.queryStatus(3000, ctx.signal)
+        let lastCompleteStatus: ParsedCaseStatus | null = null
+        for (let attempt = 0; attempt < preFlashMaxAttempts; attempt++) {
+          const remaining = preFlashDeadline - Date.now()
+          const queryBudget = attempt === 0 ? 3000 : Math.min(3000, Math.max(500, remaining))
+          const st = await uart.queryStatus(queryBudget, ctx.signal)
           assertExpectedCaseId(st.caseId, ctx.expectedCaseId)
           assertActiveEnvironment(st, ctx.env)
           assertBindingRevUnchanged(st.bindingRev, stage2AuthorizedBindingRev)
           if (st.ownershipWiping) throw new Error('充电盒正在清除归属数据，已停止升级')
           if (st.otaBusy) throw new Error('充电盒正在通过手机 App 或 Wi-Fi 执行固件升级，请等待当前升级完成后再试')
           if (!st.fwUartFrame || st.otaState !== 'valid') throw new Error('充电盒尚未处于已确认就绪状态，已中止吊坠升级')
-          if (!st.usbScanPending && st.usbSnapshotValid !== false) {
-            preFlashStatus = st
-            break
+          if (isLiveScanComplete(st)) {
+            lastCompleteStatus = st
+            const isFresh = st.recorders.some(r => r.fresh && r.serial === entry.rawSerial)
+            const isParkedPresent = st.rail !== 'off' && st.recorders.some(r => r.serial === entry.rawSerial)
+            if (isFresh || !isParkedPresent) {
+              preFlashStatus = st
+              break
+            }
+            if (attempt + 1 >= preFlashMaxAttempts || Date.now() >= preFlashDeadline) {
+              preFlashStatus = st
+              break
+            }
           }
-          if (attempt < 2) await delay(250, undefined, { signal: ctx.signal })
+          const left = preFlashDeadline - Date.now()
+          if (attempt + 1 >= preFlashMaxAttempts || left <= 0) break
+          if (preFlashStepMs > 0) {
+            await delay(Math.min(preFlashStepMs, left), undefined, { signal: ctx.signal })
+          }
         }
+        preFlashStatus ??= lastCompleteStatus
         if (!preFlashStatus) {
           throw new Error('充电盒在仓扫描尚未完成，已中止吊坠写入，请稍后重试')
         }
-        if (!preFlashStatus.recorders.some(r => r.fresh && r.serial === entry.rawSerial)) {
+        const targetPresent =
+          preFlashStatus.recorders.some(r => r.fresh && r.serial === entry.rawSerial) ||
+          (preFlashStatus.rail !== 'off' && preFlashStatus.recorders.some(r => r.serial === entry.rawSerial))
+        if (!targetPresent) {
           throw new Error(`未检测到吊坠 ${entry.shortId} 稳定在仓，已中止写入`)
         }
 
@@ -1304,19 +1341,20 @@ export async function runCaseUpgradeJob(ctx: UpgradeRunnerContext): Promise<void
       }
     }
 
-    // Final refresh on the SAME open handle: default unconfirmed so any failed poll or incomplete Hub scan
-    // NEVER declares whole-case completion.
+    // Final refresh on the SAME open handle: default unconfirmed so any failed poll or incomplete Hub/Mux scan
+    // NEVER declares whole-case completion. Poll STATUS locally until settled, then request usb-plan once.
     let finalScanComplete = false
     try {
+      const { uart } = await session.openIfNeeded()
       const finalDeadline = Date.now() + Math.min(ctx.timing.stage2RosterWaitMs ?? 12_000, 5_000)
       const finalPollInterval = Math.min(ctx.timing.rebootPollIntervalMs ?? 500, 500)
-      let finalSnap: Awaited<ReturnType<typeof readLiveStatusAndPlanOnSession>> | null = null
+      let finalStatus: ParsedCaseStatus | null = null
+      let scanSettled = false
       while (true) {
         ctx.signal.throwIfAborted()
-        finalSnap = await readLiveStatusAndPlanOnSession(ctx, session)
-        if (finalSnap.mpLocked) break
-        if (isLiveScanComplete(finalSnap.status)) {
-          finalScanComplete = true
+        finalStatus = await uart.queryStatus(ctx.timing.statusQueryTimeoutMs ?? 3000, ctx.signal)
+        if (isLiveScanComplete(finalStatus)) {
+          scanSettled = true
           break
         }
         if (Date.now() >= finalDeadline) break
@@ -1324,21 +1362,23 @@ export async function runCaseUpgradeJob(ctx: UpgradeRunnerContext): Promise<void
           await delay(finalPollInterval, undefined, { signal: ctx.signal })
         }
       }
-      if (finalSnap && !finalSnap.mpLocked) {
+      if (finalStatus) {
+        const { proof, plan } = await requestVerifiedPlanOnUart(ctx, uart, finalStatus)
+        finalScanComplete = scanSettled
         ctx.row.device = buildBaseDeviceSnapshot(
-          finalSnap.status,
+          finalStatus,
           ctx.candidate,
           ctx.env,
-          finalSnap.proof.proof_nonce,
-          finalSnap.plan,
+          proof.proof_nonce,
+          plan,
           null,
           ctx.row.device.upgradeJob,
         )
         const lateAdditions = findUnaccountedDockedPendants(
           ctx.expectedCaseId,
-          finalSnap.proof.proof_nonce,
-          finalSnap.status,
-          finalSnap.plan,
+          proof.proof_nonce,
+          finalStatus,
+          plan,
           pendantResults,
         )
         if (lateAdditions.length > 0) {

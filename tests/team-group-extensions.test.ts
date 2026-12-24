@@ -9,8 +9,8 @@ it('reads only public extensions in a delegated group and binds pagination to th
  let more=true
  const runtime=new ServiceRuntime({environment:'test',chatBaseUrl:'https://chat.example',requestTimeoutMs:1000} as ArkmeServiceConfig,{read:async()=>session,write:async()=>{},delete:async()=>{}},{uniqueCode:async()=> 'extension-test-key'} as StateStore,(async(input,init)=>{
   const path=new URL(String(input)).pathname;wire.push({path,frame:new Headers(init?.headers).get('X-Chat-Access-Ref')})
-  if(path!=='/api/v1/chats/extensions/tree/page')throw new Error(`private lane must not be called: ${path}`)
-  return new Response(JSON.stringify({code:200,data:{private_thought_reply_protocol:1,total:0,children:[],has_more:more,...(more?{next_after_cursor:{created_at:10,child_record_owner_user_id:77,child_record_uid:'next'}}:{})}}))
+  if(path!=='/api/v1/chats/extensions/subtree/page')throw new Error(`private lane must not be called: ${path}`)
+  return new Response(JSON.stringify({code:200,data:{private_thought_reply_protocol:1,total_visible_count:0,children:[],has_more:more,...(more?{next_after_cursor:{child_record_owner_user_id:77,child_record_uid:'next'}}:{})}}))
  }) as typeof fetch)
  const sources=new SourceService(runtime,{} as never,{} as never)
  const media=new MediaService(runtime,{} as never,{} as never,{} as never)
@@ -27,12 +27,12 @@ it('reads only public extensions in a delegated group and binds pagination to th
   const a=await action(refA),b=await action(refB)
   const page=await chat.sourceMessageExtensionContext(refA,a,{paginated:true})
   expect(page.nextCursor).toBeTruthy();expect(page.extensions).toEqual([])
-  expect(wire).toEqual([{path:'/api/v1/chats/extensions/tree/page',frame:'team-A'}])
+  expect(wire).toEqual([{path:'/api/v1/chats/extensions/subtree/page',frame:'team-A'}])
   await expect(chat.sourceMessageExtensionContext(refB,b,{paginated:true,pageCursor:page.nextCursor!})).rejects.toMatchObject({code:'extension-cursor-invalid'})
   expect(wire).toHaveLength(1)
   more=false
   const next=await chat.sourceMessageExtensionContext(refA,a,{paginated:true,pageCursor:page.nextCursor!})
   expect(next.nextCursor).toBeUndefined();expect(next.extensionCount).toBe(0)
-  expect(wire).toEqual([{path:'/api/v1/chats/extensions/tree/page',frame:'team-A'},{path:'/api/v1/chats/extensions/tree/page',frame:'team-A'}])
+  expect(wire).toEqual([{path:'/api/v1/chats/extensions/subtree/page',frame:'team-A'},{path:'/api/v1/chats/extensions/subtree/page',frame:'team-A'}])
  }finally{runtime.dispose()}
 })

@@ -1,11 +1,19 @@
+// PARITY_SPEC: docs/feature-parity/miniapp-page-deeplink.md
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   externalAiGrantBucket, type ExternalAiBucket, type ExternalAiGrant, type ExternalAiGrantPage,
   type ExternalAiOAuthDecisionResult, type ExternalAiPendingOAuthRequest, type ExternalAiRevokeResult,
 } from '../external-ai.js'
+import type {
+  AntigravityRemoteDispatchStatus,
+  AntigravityRemoteTestDispatchResult,
+} from '../antigravity-remote-dispatch.js'
+import { parseMiniAppPageDeepLink } from '../miniapp-deeplink.js'
 import { callArkme } from './api.js'
 import { useDesktopDshEngine } from './desktop-engine-store.js'
 import { arkmeIntlLocale, tr } from './locale.js'
+import { openMiniAppDeepLinkIntent } from './miniapp-deeplink-open.js'
+import { arkmeUi } from './ui-controller.js'
 import { formatArkmeDateTime } from './display-time-zone.js'
 import { CaretDown } from '@phosphor-icons/react/CaretDown'
 import { CheckCircle } from '@phosphor-icons/react/CheckCircle'
@@ -142,6 +150,12 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
   const [decidingConsent, setDecidingConsent] = useState(false)
   const [pendingLocalConnect, setPendingLocalConnect] = useState<LocalApiKeyTarget>()
   const [connectingLocal, setConnectingLocal] = useState(false)
+  const [agyRemoteStatus, setAgyRemoteStatus] = useState<AntigravityRemoteDispatchStatus>()
+  const [agyRemoteBusy, setAgyRemoteBusy] = useState<'loading' | 'toggling' | 'testing'>()
+  const agyRemoteMutationSeq = useRef(0)
+  const agyRemoteRefreshSeq = useRef(0)
+  const agyRemoteFallbackTriedForScope = useRef<string | undefined>(undefined)
+  const prevAccountScopeRef = useRef(accountScope)
   const dshEngine = useDesktopDshEngine()
   const isWebMode = dshEngine.runtimeMode === 'web' || dshEngine.localDshSupported === false
   const pendingConsentRef = useRef<PendingNativeConsent | undefined>(undefined)
@@ -188,6 +202,7 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
       loadRequest.current = undefined
     }
     const seq = ++loadSeqRef.current
+    const remoteSeqAtStart = agyRemoteMutationSeq.current
     const controller = new AbortController()
     loadRequest.current = controller
     setLoading(true)
@@ -215,6 +230,12 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
         if (matchedBucket) setView(matchedBucket)
       }
       if (controller.signal.aborted || seq !== loadSeqRef.current) return undefined
+      if (!after) {
+        agyRemoteFallbackTriedForScope.current = undefined
+        if (result.antigravityRemoteStatus !== undefined && agyRemoteMutationSeq.current === remoteSeqAtStart) {
+          setAgyRemoteStatus(result.antigravityRemoteStatus)
+        }
+      }
       setPage(previous => {
         if (after && previous) {
           // Preserve first-page aggregated metadata (apiKeyManageUrl, apiKeyLoadFailed, pendingLocalCleanups, pendingRevokes) across OAuth pagination.
@@ -257,6 +278,13 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
   useEffect(() => {
     const element = dialog.current
     element?.showModal()
+    if (prevAccountScopeRef.current !== accountScope) {
+      prevAccountScopeRef.current = accountScope
+      agyRemoteMutationSeq.current += 1
+      agyRemoteFallbackTriedForScope.current = undefined
+      setAgyRemoteStatus(undefined)
+      setAgyRemoteBusy(prev => prev === 'loading' ? undefined : prev)
+    }
     void load()
     const onReturn = () => {
       if (document.visibilityState === 'visible' && !isWatchingExternalAiAuthorization(accountScope)) void load()
@@ -316,6 +344,123 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
     setView('workbuddy')
     setShowGrants(true)
   }, [workBuddyGrantId])
+
+  const refreshAntigravityRemoteStatus = useCallback(async (signal?: AbortSignal) => {
+    if (isWebMode) return
+    const seqBefore = agyRemoteMutationSeq.current
+    const refreshSeq = ++agyRemoteRefreshSeq.current
+    let claimedLoading = false
+    setAgyRemoteBusy(prev => {
+      if (prev === undefined) {
+        claimedLoading = true
+        return 'loading'
+      }
+      return prev
+    })
+    try {
+      const next = await callArkme<AntigravityRemoteDispatchStatus>(
+        'external-ai.antigravity-remote.status',
+        { expectedAccountScope: accountScope },
+        signal,
+      )
+      if (!signal?.aborted && mountedRef.current && next && agyRemoteMutationSeq.current === seqBefore) {
+        agyRemoteMutationSeq.current += 1
+        setAgyRemoteStatus(next)
+      }
+    } catch {
+      // Degrade quietly; unknown-state card retains manual retry, enable, and disable controls.
+    } finally {
+      if (mountedRef.current && claimedLoading && agyRemoteRefreshSeq.current === refreshSeq) {
+        setAgyRemoteBusy(prev => prev === 'loading' ? undefined : prev)
+      }
+    }
+  }, [accountScope, isWebMode])
+
+  useEffect(() => {
+    // Only invoke fallback local status RPC when OpenAPI grants.list failed (page === undefined)
+    // and the user explicitly opened the Antigravity view, so local remote dispatch remains controllable.
+    if (isWebMode || view !== 'antigravity' || loading || page !== undefined || agyRemoteStatus !== undefined) return
+    if (agyRemoteFallbackTriedForScope.current === accountScope) return
+    const controller = new AbortController()
+    void refreshAntigravityRemoteStatus(controller.signal).finally(() => {
+      if (!controller.signal.aborted) {
+        agyRemoteFallbackTriedForScope.current = accountScope
+      }
+    })
+    return () => { controller.abort() }
+  }, [accountScope, agyRemoteStatus, isWebMode, loading, page, refreshAntigravityRemoteStatus, view])
+
+  const toggleAntigravityRemote = async (enable: boolean) => {
+    if (agyRemoteBusy !== undefined) return
+    setAgyRemoteBusy('toggling')
+    setError('')
+    setFeedback('')
+    try {
+      const next = await callArkme<AntigravityRemoteDispatchStatus>(
+        enable ? 'external-ai.antigravity-remote.enable' : 'external-ai.antigravity-remote.disable',
+        { expectedAccountScope: accountScope },
+      )
+      if (!mountedRef.current) return
+      agyRemoteMutationSeq.current += 1
+      setAgyRemoteStatus(next)
+      setFeedback(enable
+        ? tr('已开启手机远程开工！专属「Antigravity 开工」助手已就绪，随时在手机即我向它发消息即可让当前电脑开工。')
+        : tr('已关闭本机手机远程开工。'))
+    } catch (err) {
+      if (!mountedRef.current) return
+      const errMsg = err instanceof Error && err.message ? err.message : ''
+      setError(errMsg || tr('未能更新手机远程开工状态，请确认已登录即我后重试。'))
+    } finally {
+      if (mountedRef.current) setAgyRemoteBusy(undefined)
+    }
+  }
+
+  const triggerAntigravityTestDispatch = async () => {
+    if (agyRemoteBusy !== undefined) return
+    setAgyRemoteBusy('testing')
+    setError('')
+    setFeedback('')
+    try {
+      const result = await callArkme<AntigravityRemoteTestDispatchResult>(
+        'external-ai.antigravity-remote.test-dispatch',
+        { expectedAccountScope: accountScope },
+      )
+      if (!mountedRef.current) return
+      agyRemoteMutationSeq.current += 1
+      setAgyRemoteStatus(result.status)
+      if (result.receiptDelivered === false) {
+        setError(tr('已在当前电脑创建试跑对话，但向开工助手发送私聊回执未成功（{reason}）。你仍可点击「查看最近开工对话上下文」直接进入该对话。', {
+          reason: result.receiptDeliveryError || tr('网络或会话异常'),
+        }))
+      } else {
+        setFeedback(tr('已在当前电脑创建试跑对话并向开工助手发送深链回执，点击「查看最近开工对话上下文」即可直达！'))
+      }
+    } catch (err) {
+      if (!mountedRef.current) return
+      const errMsg = err instanceof Error && err.message ? err.message : ''
+      setError(errMsg || tr('试跑未成功，请确认本机已打开 Antigravity.app 后重试。'))
+    } finally {
+      if (mountedRef.current) setAgyRemoteBusy(undefined)
+    }
+  }
+
+  const openAntigravityLastDeepLink = (rawUrl: string) => {
+    const intent = parseMiniAppPageDeepLink(rawUrl, { accountKey: accountScope })
+    if (!intent) {
+      setError(tr('最近开工对话深链校验未通过或不属于当前登录环境。'))
+      return
+    }
+    if (arkmeUi.hasMiniAppHost()) {
+      openMiniAppDeepLinkIntent(intent, accountScope)
+      handleClose()
+      return
+    }
+    if (typeof window !== 'undefined' && typeof window.open === 'function') {
+      window.open(intent.rawUrl, '_blank', 'noopener,noreferrer')
+      return
+    }
+    void copy(intent.rawUrl, '已复制开工对话深链。')
+  }
 
   const revoke = async (grant: ExternalAiGrant) => {
     if (revokeRequest.current) return
@@ -1007,11 +1152,13 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
         <div className="arkme-external-ai-row"><AppIcon icon={antigravityIcon} />
           <div>
             <strong>{tr('Antigravity（反重力）')}</strong>
-            {canOneClickLocalClient && localTools?.antigravityApp && <span className="arkme-external-ai-sub">{tr('本机已安装 · 支持一键连接')}</span>}
+            {canOneClickLocalClient && localTools?.antigravityApp
+              ? <span className="arkme-external-ai-sub">{tr('本机已安装 · 支持一键连接 MCP 与手机远程开工实况')}</span>
+              : <span className="arkme-external-ai-sub">{tr('连接即我 MCP 工具，或开启手机发消息让这台电脑远程开工并查看对话上下文')}</span>}
           </div>
-          {hasPendingRevoke('antigravity') ? <small>{tr('待撤销密钥')}</small> : connected('antigravity') ? <small>{tr('已连接')}</small> : null}
-          <button type="button" aria-label={connected('antigravity') || hasPendingRevoke('antigravity') ? tr('管理 Antigravity') : tr('连接 Antigravity')} onClick={() => go('antigravity')}>
-            {connected('antigravity') || hasPendingRevoke('antigravity') ? tr('管理') : tr('连接')}
+          {hasPendingRevoke('antigravity') ? <small>{tr('待撤销密钥')}</small> : agyRemoteStatus?.enabled ? <small>{tr('远程开工已开启')}</small> : connected('antigravity') ? <small>{tr('已连接')}</small> : null}
+          <button type="button" aria-label={connected('antigravity') || agyRemoteStatus?.enabled || hasPendingRevoke('antigravity') ? tr('管理 Antigravity') : tr('连接 Antigravity')} onClick={() => go('antigravity')}>
+            {connected('antigravity') || agyRemoteStatus?.enabled || hasPendingRevoke('antigravity') ? tr('管理') : tr('连接')}
           </button>
         </div>
         <div className="arkme-external-ai-row"><AppIcon icon={todayIcon} />
@@ -1183,8 +1330,134 @@ export function ArkmeExternalAi({ accountScope, displayName, workBuddyGrantId, o
             : tr('可一键在当前即我窗口确认授权并写入 Antigravity 全局配置（~/.gemini/config/mcp_config.json），Antigravity App、IDE 与 agy CLI 通用。')}</p>
           <div className="arkme-external-ai-actions">
             <button type="button" className="arkme-external-ai-primary" disabled={connectingLocal} onClick={() => requestLocalClientConsent('antigravity')}>
-              {tr('一键连接 Antigravity')}
+              {tr('一键连接即我 MCP')}
             </button>
+          </div>
+          <div className="arkme-external-ai-remote-card" role="region" aria-label={tr('手机远程开工与对话实况')}>
+            <div className="arkme-external-ai-remote-head">
+              <strong>{tr('手机远程开工与对话实况')}</strong>
+              <span
+                className="arkme-external-ai-remote-badge"
+                data-online={agyRemoteStatus?.enabled && agyRemoteStatus.bridgeState === 'online' ? 'true' : undefined}
+              >
+                {agyRemoteStatus?.enabled
+                  ? (agyRemoteStatus.bridgeState === 'online'
+                    ? tr('在线待命')
+                    : agyRemoteStatus.bridgeState === 'antigravity-not-running'
+                      ? tr('待打开 Antigravity')
+                      : agyRemoteStatus.bridgeState === 'connecting'
+                        ? tr('连接网关中…')
+                        : tr('需重连'))
+                  : agyRemoteStatus === undefined && !loading && page === undefined
+                    ? tr('状态未知')
+                    : tr('未开启')}
+              </span>
+            </div>
+            <p>{tr('无需建团队或写代码：开启后自动创建专属「Antigravity 开工」助手，手机即我随时发消息让这台电脑新建对话开工，点击回执深链直接进入对应对话查看实时上下文。')}</p>
+            <ul className="arkme-external-ai-remote-facts">
+              <li>
+                {tr('执行电脑：{device}（{state}）', {
+                  device: agyRemoteStatus?.deviceName ?? tr('当前电脑'),
+                  state: agyRemoteStatus?.antigravityRunning
+                    ? tr('Antigravity 运行中')
+                    : agyRemoteStatus?.antigravityInstalled
+                      ? tr('已安装，请打开 Antigravity.app')
+                      : tr('未检测到 Antigravity.app'),
+                })}
+              </li>
+              <li>{tr('隐私保护：仅同步通过即我派单新建的对话，默认仅你本人可见（owner_only）')}</li>
+              {agyRemoteStatus?.bot && <li>{tr('专属开工入口：{name}', { name: agyRemoteStatus.bot.name })}</li>}
+            </ul>
+            {agyRemoteStatus?.lastError && <p className="arkme-external-ai-error" role="alert">{agyRemoteStatus.lastError}</p>}
+            <div className="arkme-external-ai-actions">
+              {agyRemoteStatus === undefined && !loading && page === undefined ? <>
+                <button
+                  type="button"
+                  className="arkme-external-ai-remote-cta"
+                  disabled={agyRemoteBusy !== undefined}
+                  onClick={() => { void refreshAntigravityRemoteStatus() }}
+                >
+                  {agyRemoteBusy === 'loading' ? tr('正在读取状态…') : tr('重新读取状态')}
+                </button>
+                <button
+                  type="button"
+                  disabled={agyRemoteBusy !== undefined}
+                  onClick={() => { void toggleAntigravityRemote(true) }}
+                >
+                  {agyRemoteBusy === 'toggling' ? tr('正在开启远程开工…') : tr('一键开启手机远程开工')}
+                </button>
+                <button
+                  type="button"
+                  disabled={agyRemoteBusy !== undefined}
+                  onClick={() => { void toggleAntigravityRemote(false) }}
+                >
+                  {agyRemoteBusy === 'toggling' ? tr('正在关闭…') : tr('关闭本机远程开工')}
+                </button>
+              </> : !agyRemoteStatus?.enabled ? (
+                <button
+                  type="button"
+                  className="arkme-external-ai-remote-cta"
+                  disabled={agyRemoteBusy !== undefined}
+                  onClick={() => { void toggleAntigravityRemote(true) }}
+                >
+                  {agyRemoteBusy === 'toggling' ? tr('正在开启远程开工…') : tr('一键开启手机远程开工')}
+                </button>
+              ) : <>
+                {(agyRemoteStatus.bridgeState === 'kicked' || agyRemoteStatus.bridgeState === 'error') && (
+                  <button
+                    type="button"
+                    className="arkme-external-ai-remote-cta"
+                    disabled={agyRemoteBusy !== undefined}
+                    onClick={() => { void toggleAntigravityRemote(true) }}
+                  >
+                    {agyRemoteBusy === 'toggling' ? tr('正在重新连接…') : tr('重新连接')}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={agyRemoteStatus.bridgeState === 'kicked' || agyRemoteStatus.bridgeState === 'error' ? undefined : 'arkme-external-ai-remote-cta'}
+                  disabled={agyRemoteBusy !== undefined}
+                  onClick={() => { void triggerAntigravityTestDispatch() }}
+                >
+                  {agyRemoteBusy === 'testing' ? tr('正在本机创建试跑对话…') : tr('试跑一次远程开工')}
+                </button>
+                {agyRemoteStatus.bot && (
+                  <button
+                    type="button"
+                    disabled={agyRemoteBusy !== undefined}
+                    onClick={() => {
+                      arkmeUi.openBotConversation(agyRemoteStatus.bot!)
+                      handleClose()
+                    }}
+                  >
+                    {tr('打开开工助手对话')}
+                  </button>
+                )}
+                {agyRemoteStatus.lastDeepLink && (
+                  <button
+                    type="button"
+                    disabled={agyRemoteBusy !== undefined}
+                    onClick={() => { openAntigravityLastDeepLink(agyRemoteStatus.lastDeepLink!) }}
+                  >
+                    {tr('查看最近开工对话上下文')}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={agyRemoteBusy !== undefined}
+                  onClick={() => { void refreshAntigravityRemoteStatus() }}
+                >
+                  {agyRemoteBusy === 'loading' ? tr('刷新中…') : tr('刷新状态')}
+                </button>
+                <button
+                  type="button"
+                  disabled={agyRemoteBusy !== undefined}
+                  onClick={() => { void toggleAntigravityRemote(false) }}
+                >
+                  {agyRemoteBusy === 'toggling' ? tr('正在关闭…') : tr('关闭')}
+                </button>
+              </>}
+            </div>
           </div>
           <details><summary>{tr('手动配置方式')}</summary>
             <p>{tr('先在即我开发者控制台创建个人 API Key，再在 ~/.gemini/config/mcp_config.json 中添加以下配置并替换密钥：')}</p>

@@ -388,11 +388,11 @@ export class AudioRecordingImportGateway implements RecordingImportGateway, Reco
     let progress = new Map<string, RecordingImportOwnerProgress>()
     if (sessionsWithProgress.length > 0) {
       try {
-        progress = await this.loadOwnerProgressForSession(
-          input.viewerUserId,
-          sessionsWithProgress.map(task => task.session.sessionId),
-          input.signal,
-        )
+        progress = await this.loadOwnerProgressForSession({
+          viewerUserId: input.viewerUserId,
+          sessionIds: sessionsWithProgress.map(task => task.session.sessionId),
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        })
       } catch (error) {
         if (input.signal?.aborted === true || this.isAccountMismatch(error)) throw error
         /* Processing details are optional enrichment; owner task scope remains authoritative. */
@@ -437,21 +437,23 @@ export class AudioRecordingImportGateway implements RecordingImportGateway, Reco
     return owner
   }
 
-  private async loadOwnerProgressForSession(
-    viewerUserId: number,
-    sessionIds: readonly string[],
-    signal?: AbortSignal,
-  ): Promise<Map<string, RecordingImportOwnerProgress>> {
-    const normalized = [...new Set(sessionIds.map(value => value.trim()).filter(value => value !== ''))]
+  async loadOwnerProgressForSession(input: {
+    viewerUserId: number
+    sessionIds: readonly string[]
+    signal?: AbortSignal
+    lane?: 'interactive-read' | 'background-read'
+  }): Promise<Map<string, RecordingImportOwnerProgress>> {
+    const normalized = [...new Set(input.sessionIds.map(value => value.trim()).filter(value => value !== ''))]
     if (normalized.length === 0) return new Map()
     const result = new Map<string, RecordingImportOwnerProgress>()
     for (let offset = 0; offset < normalized.length; offset += AUDIO_IMPORT_PROGRESS_BATCH_SIZE) {
       const batch = normalized.slice(offset, offset + AUDIO_IMPORT_PROGRESS_BATCH_SIZE)
       const data = await this.authenticatedOwnerPost<Record<string, unknown>>(
-        viewerUserId,
+        input.viewerUserId,
         '/api/v1/audio/get-session-deal-status',
         { session_ids: batch },
-        signal,
+        input.signal,
+        { bypassCache: true, ...(input.lane === undefined ? {} : { lane: input.lane }) },
       )
       const observedAtMillis = Date.now()
       for (const raw of Array.isArray(data.item_ls) ? data.item_ls : []) {

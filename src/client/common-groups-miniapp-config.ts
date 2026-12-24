@@ -11,8 +11,8 @@ export const COMMON_GROUPS_MINIAPP_DISPLAY_NAME = '共同群聊'
 // Published official 「共同群聊」 MiniApp ID in TEST (verified on TEST extension-publish).
 export const COMMON_GROUPS_MINIAPP_TEST_EXTENSION_ID: string = 'mp-3d59659d6fbc471d96a07d4e6a28a9cf'
 
-// Published official 「共同群聊」 MiniApp ID in PROD (populated upon PROD release).
-export const COMMON_GROUPS_MINIAPP_PROD_EXTENSION_ID: string = ''
+// Published official 「共同群聊」 MiniApp ID in PROD (`https://extension-publish.jotmo.cc`).
+export const COMMON_GROUPS_MINIAPP_PROD_EXTENSION_ID: string = 'mp-de1ee4d91700488e97fb934b0c83168c'
 
 export const COMMON_GROUPS_MINIAPP_EXTENSION_ID_RE = /^mp-[0-9a-f]{32}$/
 export const COMMON_GROUPS_MINIAPP_CHANGED_EVENT = 'arkme:conversation-miniapps-changed'

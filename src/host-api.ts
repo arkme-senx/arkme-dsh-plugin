@@ -103,28 +103,42 @@ function sanitizeMiniAppSessionForRenderer(
       sanitizedLaunchParams = Object.fromEntries(entries)
     }
   }
-  const { launchParams: _rawLaunchParams, ...restSummary } = summary
+  const sanitizeGrantForRenderer = (grant: DesktopMiniAppGrantInput): DesktopMiniAppGrantInput => {
+    const sanitized: DesktopMiniAppGrantInput = {
+      scope: grant.scope,
+      range: grant.range,
+      ...(Array.isArray(grant.allowed_topic_uids) ? { allowed_topic_uids: [...grant.allowed_topic_uids] } : {}),
+      ...(Array.isArray(grant.allowed_chat_session_uids) ? { allowed_chat_session_uids: [...grant.allowed_chat_session_uids] } : {}),
+    }
+    if (grant.range === 'selected_teams') {
+      const mappedRefs = allowedTeamRefsByScope?.get(grant.scope)
+      if (mappedRefs && mappedRefs.length > 0) {
+        sanitized.allowedTeamRefs = [...mappedRefs]
+        sanitized.allowedTeamCount = mappedRefs.length
+      } else if (Array.isArray(grant.allowed_team_ids) && grant.allowed_team_ids.length > 0) {
+        sanitized.allowedTeamCount = grant.allowed_team_ids.length
+      }
+    }
+    return sanitized
+  }
+  const { launchParams: _rawLaunchParams, openPolicy: rawOpenPolicy, singleCardBaseGrants: rawSingleCardBaseGrants, ...restSummary } = summary
+  const sanitizedOpenPolicy = rawOpenPolicy
+    ? {
+        ...rawOpenPolicy,
+        ...(Array.isArray(rawOpenPolicy.auto_grants)
+          ? { auto_grants: rawOpenPolicy.auto_grants.map(sanitizeGrantForRenderer) }
+          : {}),
+      }
+    : undefined
+  const sanitizedSingleCardBaseGrants = Array.isArray(rawSingleCardBaseGrants)
+    ? rawSingleCardBaseGrants.map(sanitizeGrantForRenderer)
+    : undefined
   return {
     ...restSummary,
     ...(sanitizedLaunchParams === undefined ? {} : { launchParams: sanitizedLaunchParams }),
-    grantedPermissions: summary.grantedPermissions.map((grant) => {
-      const sanitized: DesktopMiniAppGrantInput = {
-        scope: grant.scope,
-        range: grant.range,
-        ...(Array.isArray(grant.allowed_topic_uids) ? { allowed_topic_uids: [...grant.allowed_topic_uids] } : {}),
-        ...(Array.isArray(grant.allowed_chat_session_uids) ? { allowed_chat_session_uids: [...grant.allowed_chat_session_uids] } : {}),
-      }
-      if (grant.range === 'selected_teams') {
-        const mappedRefs = allowedTeamRefsByScope?.get(grant.scope)
-        if (mappedRefs && mappedRefs.length > 0) {
-          sanitized.allowedTeamRefs = [...mappedRefs]
-          sanitized.allowedTeamCount = mappedRefs.length
-        } else if (Array.isArray(grant.allowed_team_ids) && grant.allowed_team_ids.length > 0) {
-          sanitized.allowedTeamCount = grant.allowed_team_ids.length
-        }
-      }
-      return sanitized
-    }),
+    ...(sanitizedOpenPolicy === undefined ? {} : { openPolicy: sanitizedOpenPolicy }),
+    ...(sanitizedSingleCardBaseGrants === undefined ? {} : { singleCardBaseGrants: sanitizedSingleCardBaseGrants }),
+    grantedPermissions: summary.grantedPermissions.map(sanitizeGrantForRenderer),
   }
 }
 
@@ -158,7 +172,7 @@ function searchScopeParam(params: Record<string, unknown> | undefined): { search
 
 function requestBytesLimit(operation: string, params?: unknown): number {
   if (operation === 'records.import-manifest.prepare') return RECORD_MANIFEST_IMPORT_MAX_HTTP_REQUEST_BYTES
-  if (operation === 'recordings.transcript.page' || operation === 'recordings.transcript.seek' || operation === 'recordings.day.overview' || operation === 'recordings.day.review') return MAX_OWNER_MESSAGE_ACTION_REQUEST_BYTES
+  if (operation === 'recordings.transcript.page' || operation === 'recordings.transcript.seek' || operation === 'recordings.day.overview' || operation === 'recordings.day.review' || operation === 'recordings.watch') return MAX_OWNER_MESSAGE_ACTION_REQUEST_BYTES
   if (operation === 'team.world' && params && typeof params === 'object' && (params as Record<string, unknown>).action === 'image-upload') return Math.ceil(ARKME_WORLD_PUBLISH_MAX_IMAGE_BYTES / 3) * 4 + 64 * 1024
   if (operation === 'dictation.transcribe') return 600 * 1024
   if (operation === 'models.hub.media.execute') return 512 * 1024
@@ -1057,6 +1071,10 @@ export interface ArkmeHostApiOptions {
   remoteUnavailableReason?: () => string
   desktopQuarantine?: Pick<ArkmeDesktopExtensionQuarantine, 'status' | 'dismiss' | 'reenable' | 'health'>
   openApiMcpController?: Pick<ManagedOpenApiMcpController, 'status' | 'retry'>
+  antigravityRemoteController?: Pick<
+    import('./antigravity-remote-dispatch.js').AntigravityRemoteDispatchController,
+    'status' | 'enable' | 'disable' | 'testDispatch'
+  >
   teamService?: TeamServicePort
   miniAppDesktopRuntime?: ArkmeDesktopMiniAppRuntime | (() => ArkmeDesktopMiniAppRuntime | undefined)
   openDocsExternalUrl?: (url: string) => void | Promise<void>
@@ -1113,13 +1131,21 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
       }
       const request = await readRequest(req)
       const params = request.params ?? {}
-      if (request.operation === 'external-ai.local-client.connect' && options.allowNonLoopback) {
+      if ((request.operation === 'external-ai.local-client.connect'
+        || request.operation === 'external-ai.antigravity-remote.status'
+        || request.operation === 'external-ai.antigravity-remote.enable'
+        || request.operation === 'external-ai.antigravity-remote.disable'
+        || request.operation === 'external-ai.antigravity-remote.test-dispatch') && options.allowNonLoopback) {
         throw new ArkmePluginError('external-ai-local-only', '云端网页版不支持自动写入本机客户端配置，请改用手动配置方式', false, 403)
       }
       if ((request.operation === 'external-ai.grants.revoke'
         || request.operation === 'external-ai.oauth.request'
         || request.operation === 'external-ai.oauth.decide'
-        || request.operation === 'external-ai.local-client.connect')
+        || request.operation === 'external-ai.local-client.connect'
+        || request.operation === 'external-ai.antigravity-remote.status'
+        || request.operation === 'external-ai.antigravity-remote.enable'
+        || request.operation === 'external-ai.antigravity-remote.disable'
+        || request.operation === 'external-ai.antigravity-remote.test-dispatch')
         && (!isLoopback(req.socket.remoteAddress) || !origin || new URL(origin).host !== req.headers.host)) {
         throw new ArkmePluginError('origin-required', '请在本机即我设置管理外部 AI 授权', false, 403)
       }
@@ -1294,6 +1320,7 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
               openExternal: options.openDocsExternalUrl,
             }
           : undefined,
+        options.antigravityRemoteController,
       ), measured => { phases = measured }, request.operation === 'source.timeline' && isLoopback(req.socket.remoteAddress)
         ? historyReadTrace(confirmationUrl.searchParams.get('historyTrace')) : undefined)
       const priority = req.headers[readPriorityHeader.toLowerCase()]
@@ -1361,6 +1388,10 @@ export async function dispatchArkmeHostOperation(
     handoffOrigin?: string
     openExternal?: (url: string) => void | Promise<void>
   },
+  antigravityRemoteController?: Pick<
+    import('./antigravity-remote-dispatch.js').AntigravityRemoteDispatchController,
+    'status' | 'enable' | 'disable' | 'testDispatch'
+  >,
 ): Promise<unknown> {
   const marketReader = (): ArkmeExtensionManager | ArkmeCloudMarketClient =>
     extensionManager ?? cloudMarketClient ?? requireExtensionManager(undefined)
@@ -1571,12 +1602,28 @@ export async function dispatchArkmeHostOperation(
     case 'user-ban.unban': return browserUserBanRecord(await service.unbanPrivateChatUser(
       stringParam(params, 'sourceRef'), stringParam(params, 'remark'), requestSignal,
     ))
-    case 'external-ai.grants.list': return await service.listExternalAiGrants(
-      stringParam(params, 'expectedAccountScope'),
-      params.after === undefined ? '' : stringParam(params, 'after'),
-      requestSignal,
-      params.oauthOnly === true ? { oauthOnly: true } : undefined,
-    )
+    case 'external-ai.grants.list': {
+      const expectedAccountScope = stringParam(params, 'expectedAccountScope')
+      const after = params.after === undefined ? '' : stringParam(params, 'after')
+      const oauthOnly = params.oauthOnly === true
+      const [page, antigravityRemoteStatus] = await Promise.all([
+        service.listExternalAiGrants(
+          expectedAccountScope,
+          after,
+          requestSignal,
+          oauthOnly ? { oauthOnly: true } : undefined,
+        ),
+        !after && !oauthOnly && antigravityRemoteController
+          ? antigravityRemoteController
+            .status(
+              expectedAccountScope,
+              requestSignal ? AbortSignal.any([requestSignal, AbortSignal.timeout(1_000)]) : AbortSignal.timeout(1_000),
+            )
+            .catch(() => undefined)
+          : Promise.resolve(undefined),
+      ])
+      return antigravityRemoteStatus !== undefined ? { ...page, antigravityRemoteStatus } : page
+    }
     case 'external-ai.grants.revoke': return await service.revokeExternalAiGrant(stringParam(params, 'expectedAccountScope'), stringParam(params, 'id'), requestSignal)
     case 'external-ai.oauth.request': return await service.getExternalAiPendingOAuthRequest(stringParam(params, 'expectedAccountScope'), stringParam(params, 'id'), requestSignal)
     case 'external-ai.oauth.decide': return await service.decideExternalAiOAuth(stringParam(params, 'expectedAccountScope'), stringParam(params, 'id'), requiredBooleanParam(params, 'approve'), stringParam(params, 'scope'), stringParam(params, 'expectedCallbackPrefix'), requestSignal)
@@ -1586,6 +1633,34 @@ export async function dispatchArkmeHostOperation(
         throw new ArkmePluginError('external-ai-invalid-target', '不支持的本机外部 AI 客户端', false, 400)
       }
       return await service.connectExternalAiLocalClient(stringParam(params, 'expectedAccountScope'), target, requestSignal)
+    }
+    case 'external-ai.antigravity-remote.status': {
+      if (!antigravityRemoteController) {
+        throw new ArkmePluginError('external-ai-unavailable', '当前宿主未启用本机 Antigravity 远程开工桥接', false, 503)
+      }
+      return await antigravityRemoteController.status(stringParam(params, 'expectedAccountScope'), requestSignal)
+    }
+    case 'external-ai.antigravity-remote.enable': {
+      if (!antigravityRemoteController) {
+        throw new ArkmePluginError('external-ai-unavailable', '当前宿主未启用本机 Antigravity 远程开工桥接', false, 503)
+      }
+      return await antigravityRemoteController.enable(stringParam(params, 'expectedAccountScope'), requestSignal)
+    }
+    case 'external-ai.antigravity-remote.disable': {
+      if (!antigravityRemoteController) {
+        throw new ArkmePluginError('external-ai-unavailable', '当前宿主未启用本机 Antigravity 远程开工桥接', false, 503)
+      }
+      return await antigravityRemoteController.disable(stringParam(params, 'expectedAccountScope'), requestSignal)
+    }
+    case 'external-ai.antigravity-remote.test-dispatch': {
+      if (!antigravityRemoteController) {
+        throw new ArkmePluginError('external-ai-unavailable', '当前宿主未启用本机 Antigravity 远程开工桥接', false, 503)
+      }
+      return await antigravityRemoteController.testDispatch(
+        stringParam(params, 'expectedAccountScope'),
+        typeof params.prompt === 'string' ? params.prompt : undefined,
+        requestSignal,
+      )
     }
     case 'openapi.mcp.status': return requireOpenApiMcpController(openApiMcpController).status()
     case 'openapi.mcp.retry': return await requireOpenApiMcpController(openApiMcpController).retry()
@@ -2145,6 +2220,25 @@ export async function dispatchArkmeHostOperation(
       ...(params.timeZone === undefined ? [] as const : [stringParam(params, 'timeZone')] as const),
     )
     case 'recordings.day.review': return await service.recordingDayReview(numberParam(params, 'dateStamp', Number.NaN), stringParam(params, 'viewRef'), stringParam(params, 'cursor'), requestSignal)
+    case 'recordings.watch': {
+      if (params.cursor !== undefined && typeof params.cursor !== 'string') {
+        throw new ArkmePluginError('recording-watch-input-invalid', '录音监听分页参数无效', false, 400)
+      }
+      if (params.pendingSessionRefs !== undefined) {
+        if (!Array.isArray(params.pendingSessionRefs) || params.pendingSessionRefs.length > 20
+          || params.pendingSessionRefs.some(item => typeof item !== 'string' || item.trim() === '')) {
+          throw new ArkmePluginError('recording-watch-input-invalid', '录音监听会话参数无效', false, 400)
+        }
+      }
+      return await service.recordingWatch({
+        dateStamp: numberParam(params, 'dateStamp', Number.NaN),
+        ...(params.window === undefined ? {} : { window: recordingWindowParam(params.window) }),
+        ...(typeof params.cursor === 'string' && params.cursor ? { cursor: params.cursor } : {}),
+        ...(Array.isArray(params.pendingSessionRefs) && params.pendingSessionRefs.length > 0
+          ? { pendingSessionRefs: params.pendingSessionRefs as string[] }
+          : {}),
+      }, requestSignal)
+    }
     case 'recordings.day.overview': {
       const source = params.source === undefined ? undefined : params.source
       if (source !== undefined && source !== 'system' && source !== 'doubao') {
@@ -2191,6 +2285,7 @@ export async function dispatchArkmeHostOperation(
         ...(params.beforeCount === undefined ? {} : { beforeCount: numberParam(params, 'beforeCount', 20) }),
         ...(params.limit === undefined ? {} : { limit: numberParam(params, 'limit', 80) }),
         ...(params.window === undefined ? {} : { window: recordingWindowParam(params.window) }),
+        ...(params.bypassCache === true ? { bypassCache: true } : {}),
       }, requestSignal)
     }
     case 'recordings.cache.read': return await service.readCachedRecordingDay(
@@ -4914,13 +5009,15 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
                 ? 'topics'
                 : g.range === 'room'
                   ? 'room'
-                  : g.range === 'direct_only'
-                    ? 'direct_only'
-                    : g.range === 'group_only'
-                      ? 'group_only'
-                      : g.range === 'selected_chats'
-                        ? 'selected_chats'
-                        : 'created_by_app'
+                  : g.range === 'conversation'
+                    ? 'conversation'
+                    : g.range === 'direct_only'
+                      ? 'direct_only'
+                      : g.range === 'group_only'
+                        ? 'group_only'
+                        : g.range === 'selected_chats'
+                          ? 'selected_chats'
+                          : 'created_by_app'
           const chatUids = Array.isArray(g.allowed_chat_session_uids)
             ? g.allowed_chat_session_uids.map(String).map((s) => s.trim()).filter(Boolean)
             : undefined
@@ -4936,6 +5033,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         const updated = await miniAppDesktopRuntime.confirmGrants({
           sessionId,
           ...(toggle ? { toggle } : { grants }),
+          ...(params.acknowledgePublicSocial === true ? { acknowledgePublicSocial: true } : {}),
           ...(expectedGrantRevision === undefined ? {} : { expectedGrantRevision }),
           ...(requestSignal === undefined ? {} : { signal: requestSignal }),
         })
@@ -5012,6 +5110,19 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       const shareRef = stringParam(params, 'shareRef').trim()
       const launchSource = stringParam(params, 'launchSource').trim()
       const launchTeamRef = stringParam(params, 'launchTeamRef').trim()
+      const conversationSourceRef = stringParam(params, 'conversationSourceRef').trim()
+      const rawReadingDate = stringParam(params, 'readingDate').trim()
+      const isValidIsoCalendarDate = (value: string): boolean => {
+        const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value)
+        if (!match) return false
+        const y = Number(match[1])
+        const m = Number(match[2])
+        const d = Number(match[3])
+        if (m < 1 || m > 12 || d < 1 || d > 31) return false
+        const dt = new Date(Date.UTC(y, m - 1, d))
+        return dt.getUTCFullYear() === y && dt.getUTCMonth() + 1 === m && dt.getUTCDate() === d
+      }
+      const readingDate = isValidIsoCalendarDate(rawReadingDate) ? rawReadingDate : undefined
       const rawTeamHint = params.launchTeamHint && typeof params.launchTeamHint === 'object' && !Array.isArray(params.launchTeamHint)
         ? params.launchTeamHint as Record<string, unknown>
         : undefined
@@ -5106,6 +5217,13 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
           )
         } else if (convKind !== '') {
           throw new ArkmePluginError('miniapp-conversation-unsupported', `桌面端侧边栏暂不支持对话类型：${convKind}`, false, 400)
+        }
+      } else if (conversationSourceRef !== '') {
+        const resolvedConv = await service.resolveMiniAppConversationContext(conversationSourceRef)
+        resolvedConversationContext = {
+          ...resolvedConv,
+          titleHint: resolvedConv.title,
+          ...(readingDate ? { readingDate } : {}),
         }
       }
       try {
@@ -5257,6 +5375,115 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         return { destroyed: false }
       }
       return miniAppDesktopRuntime.destroySession(sessionId)
+    }
+    case 'miniapps.desktop.resolve-conversation-locate': {
+      if (!miniAppDesktopRuntime) {
+        throw new ArkmePluginError('miniapp-runtime-unavailable', '桌面端小程序体验运行时暂不可用', true, 503)
+      }
+      const sessionId = stringParam(params, 'sessionId').trim()
+      const verified = await miniAppDesktopRuntime.verifyBoundConversationChatRead(sessionId)
+      if (!verified) {
+        throw new ArkmePluginError('miniapp-conversation-session-required', '仅当前账号已授权 chat:read 且绑定对话的小程序会话可解析定位目标', false, 403)
+      }
+      const { context: bound, accountScope } = verified
+      const mode = stringParam(params, 'mode').trim()
+      if (mode === 'date') {
+        const date = stringParam(params, 'date').trim()
+        const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date)
+        const validCalendarDate = dateMatch !== null && (() => {
+          const y = Number(dateMatch[1])
+          const m = Number(dateMatch[2])
+          const d = Number(dateMatch[3])
+          if (m < 1 || m > 12 || d < 1 || d > 31) return false
+          const dt = new Date(Date.UTC(y, m - 1, d))
+          return dt.getUTCFullYear() === y && dt.getUTCMonth() + 1 === m && dt.getUTCDate() === d
+        })()
+        if (!validCalendarDate) {
+          throw new ArkmePluginError('miniapp-locate-date-invalid', '无效的定位日期格式', false, 400)
+        }
+        const boundSourceRef = bound.sourceRef?.trim() ?? ''
+        if (!boundSourceRef) {
+          throw new ArkmePluginError('miniapp-conversation-ref-invalid', '缺少有效的对话引用', false, 400)
+        }
+        const timezone = stringParam(params, 'timezone').trim() || 'Asia/Shanghai'
+        const timezoneOffsetMillis = numberParam(params, 'timezoneOffsetMillis', 28_800_000)
+        const stats = await service.calendarChatStatistics({
+          sourceRef: boundSourceRef,
+          timezone,
+          timezoneOffsetMillis,
+          ...(requestSignal === undefined ? {} : { signal: requestSignal }),
+        })
+        const matchedDay = stats.days.find((d) => d.bucketDate === date)
+        if (!matchedDay?.anchor) {
+          throw new ArkmePluginError('miniapp-locate-date-empty', '该日期暂无可定位的消息记录', false, 404)
+        }
+        return {
+          mode: 'date' as const,
+          date,
+          messageUid: matchedDay.anchor.recordUid,
+          sendAtMillis: matchedDay.anchor.sendAtMillis,
+          recordOwnerUserId: matchedDay.anchor.recordOwnerUserId,
+        }
+      }
+      if (mode === 'analysis_source') {
+        const scope = stringParam(params, 'scope').trim()
+        const resultId = stringParam(params, 'resultId').trim()
+        const messageSourceRef = stringParam(params, 'messageSourceRef').trim()
+        const timezone = stringParam(params, 'timezone').trim() || 'Asia/Shanghai'
+        const sender = stringParam(params, 'sender').trim() || 'all'
+        const rawFromDate = typeof params.fromDate === 'string' && params.fromDate.trim() !== '' ? params.fromDate.trim() : null
+        const rawToDate = typeof params.toDate === 'string' && params.toDate.trim() !== '' ? params.toDate.trim() : null
+        if (!resultId || !messageSourceRef) {
+          throw new ArkmePluginError('miniapp-locate-source-invalid', '缺少定位所需的快照或来源标识', false, 400)
+        }
+        if (scope === 'conversation_words') {
+          const target = await service.conversationWordsSource(
+            {
+              accountScope,
+              sourceRef: bound.sourceRef,
+              timezone,
+              fromDate: rawFromDate,
+              toDate: rawToDate,
+              sender,
+              resultId,
+              messageSourceRef,
+            },
+            requestSignal,
+          )
+          return { mode: 'analysis_source' as const, ...target }
+        }
+        if (scope === 'conversation_activity') {
+          if (typeof params.hour !== 'number' || !Number.isInteger(params.hour) || params.hour < 0 || params.hour > 23) {
+            throw new ArkmePluginError('miniapp-locate-hour-invalid', '活跃时间定位缺少合法的小时参数（0–23）', false, 400)
+          }
+          const hour = params.hour
+          let weekday: number | null = null
+          if (params.weekday !== undefined && params.weekday !== null) {
+            if (typeof params.weekday !== 'number' || !Number.isInteger(params.weekday) || params.weekday < 1 || params.weekday > 7) {
+              throw new ArkmePluginError('miniapp-locate-weekday-invalid', '活跃时间定位星期参数无效（1–7）', false, 400)
+            }
+            weekday = params.weekday
+          }
+          const target = await service.conversationActivitySource(
+            {
+              accountScope,
+              sourceRef: bound.sourceRef,
+              timezone,
+              fromDate: rawFromDate,
+              toDate: rawToDate,
+              sender,
+              resultId,
+              messageSourceRef,
+              hour,
+              weekday,
+            },
+            requestSignal,
+          )
+          return { mode: 'analysis_source' as const, ...target }
+        }
+        throw new ArkmePluginError('miniapp-locate-scope-invalid', '不支持的分析定位范围', false, 400)
+      }
+      throw new ArkmePluginError('miniapp-locate-mode-invalid', '不支持的小程序定位模式', false, 400)
     }
     case 'miniapps.desktop.resolve-contacts-target': {
       if (!miniAppDesktopRuntime) {

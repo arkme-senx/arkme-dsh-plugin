@@ -1,4 +1,4 @@
-// PARITY_SPEC: docs/feature-parity/desktop-restart-instant-restore.md | docs/feature-parity/historical-sender-avatar.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+// PARITY_SPEC: docs/feature-parity/desktop-restart-instant-restore.md | docs/feature-parity/historical-sender-avatar.md | docs/feature-parity/desktop-chat-instant-cache-open.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { OriginalFileStore, originalFileKey } from './original-file-store.js'
 import { inspectImageBytes, loadOptionalSharp, requestDesktopImageBridge } from './sharp-loader.js'
 import { recordingPlaybackPath, recordingPlaybackRef, recordingPlaybackLocator, sameRecordingPlaybackLocation, type RecordingPlaybackLocator, type RecordingPlaybackRef } from '../recording-playback-ref.js'
@@ -30,6 +30,8 @@ import type {
   ArkmeFileAssetDisplayItem,
   ArkmeImageBytes,
   ArkmeImageMediaType,
+  ArkmeTimelineItem,
+  ArkmeTimelinePage,
   ArkmeUploadedAsset,
 } from '../types.js'
 import { ProfileService } from './profile-service.js'
@@ -37,9 +39,9 @@ import { trustedAvatarImageUrl } from './avatar-url-policy.js'
 import { SelfRoleAvatarStore, MAX_SELF_ROLE_AVATAR_BYTES } from '../self-role-avatar-store.js'
 import { isRecordDynamicPhotoMotion, recordDynamicPhotoGroups } from './dynamic-photo.js'
 import { normalizeStickerMeta } from '../sticker-pack-contract.js'
-import { ArkmePluginError, ServiceRuntime, objectValue, stringValue, waitForSharedRequest } from './service.js'
+import { ArkmePluginError, ServiceRuntime, objectValue, stringValue, waitForSharedRequest, type PersistedMediaRefRecovery } from './service.js'
 import { DINGTALK_ARCHIVE_CHUNK_BYTES, DINGTALK_IMAGE_PREVIEW_MAX_BYTES, sniffDingTalkImageMimeType } from '../dingtalk-archive-contract.js'
-import type {RecordOwnerId} from '../record-owner-id.js'
+import { recordOwnerId, type RecordOwnerId } from '../record-owner-id.js'
 
 export interface ArkmeWorldImageEntry {
   viewerUserId: number
@@ -610,10 +612,43 @@ function cloneImageBytes(value: ArkmeImageBytes): ArkmeImageBytes {
   return { ...value, data: value.data.slice() }
 }
 
+const MAX_MEDIA_REFS = 4_000
+const MEDIA_REF_RECOVERY_BATCH_FLUSH_THRESHOLD = 500
+const MEDIA_REF_RECOVERY_FLUSH_DELAY_MS = 25
+const MAX_PENDING_MEDIA_REF_RECOVERY = 16_000
+
+function extractArkmeMediaRefFromRouteUrl(rawUrl: string | undefined): string | undefined {
+  if (typeof rawUrl !== 'string') return undefined
+  const trimmed = rawUrl.trim()
+  if (!trimmed.startsWith('/arkme-self/api/media?')) return undefined
+  try {
+    const ref = new URL(trimmed, 'http://127.0.0.1').searchParams.get('ref')?.trim() ?? ''
+    return ref.startsWith('arkme-media-v1.') && ref.length <= 100 ? ref : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function isRetryableMediaRefreshError(error: unknown): boolean {
+  if (error instanceof ArkmePluginError) {
+    if (error.retryable) return true
+    return error.upstreamStatus !== undefined && [408, 429, 500, 502, 503, 504].includes(error.upstreamStatus)
+  }
+  return error instanceof Error
+}
+
+function isPositiveOwnerId(value: unknown): value is RecordOwnerId {
+  return recordOwnerId(value) !== 0
+}
+
 export class MediaService {
   private readonly originalFiles: OriginalFileStore
   private readonly mediaRefs = new Map<string, StoredMediaDescriptor>()
   private readonly stableMediaRefs = new Map<string, string>()
+  private readonly pendingMediaRefRecovery = new Map<string, { readonly userId: number; readonly entry: PersistedMediaRefRecovery }>()
+  private readonly flushingMediaRefRecovery = new Map<string, { readonly userId: number; readonly entry: PersistedMediaRefRecovery }>()
+  private mediaRefRecoveryTimer: ReturnType<typeof setTimeout> | undefined
+  private mediaRefRecoveryFlushing = false
   private readonly mediaRefreshInFlight = new Map<string, Promise<Map<string, Record<string, unknown>>>>()
   private readonly cdnRedirectCache = new Map<string, { target: URL; expiresAtMillis: number }>()
   private readonly ossCredentialCache = new Map<string, { credentials: ArkmeOssCredentials; expiresAtMillis: number; client?: OssDefault; wechatImportClient?: OssDefault }>()
@@ -652,6 +687,11 @@ export class MediaService {
     this.avatarAssets.clear()
     this.mediaRefs.clear()
     this.stableMediaRefs.clear()
+    clearTimeout(this.mediaRefRecoveryTimer)
+    this.mediaRefRecoveryTimer = undefined
+    this.pendingMediaRefRecovery.clear()
+    this.flushingMediaRefRecovery.clear()
+    this.mediaRefRecoveryFlushing = false
     this.mediaRefreshInFlight.clear()
     this.cdnRedirectCache.clear()
     for (const entry of this.ossCredentialCache.values()) {
@@ -1284,6 +1324,7 @@ export class MediaService {
         for (const rawResult of listValue(data.items ?? data.results)) {
           const result = objectValue(rawResult)
           if (stringValue(result.record_uid).trim() !== target.recordUid) continue
+          if (Math.trunc(numberValue(result.content_access_state ?? result.contentAccessState)) === 2) continue
           for (const rawItem of listValue(result.items)) {
             const item = objectValue(rawItem)
             const uid = stringValue(item.file_asset_uid).trim()
@@ -1344,6 +1385,406 @@ export class MediaService {
     return nextUrl
   }
 
+  private pendingMediaRefRecoveryKey(userId: number, mediaRef: string): string {
+    return `${String(userId)}\0${mediaRef}`
+  }
+
+  private enqueueMediaRefRecovery(userId: number, entry: PersistedMediaRefRecovery): void {
+    if (this.runtime.stateStore?.saveMediaRefRecoveries === undefined) return
+    const key = this.pendingMediaRefRecoveryKey(userId, entry.mediaRef)
+    this.pendingMediaRefRecovery.delete(key)
+    this.pendingMediaRefRecovery.set(key, { userId, entry })
+    if (this.pendingMediaRefRecovery.size >= MEDIA_REF_RECOVERY_BATCH_FLUSH_THRESHOLD && !this.mediaRefRecoveryFlushing) {
+      if (this.mediaRefRecoveryTimer !== undefined) {
+        clearTimeout(this.mediaRefRecoveryTimer)
+        this.mediaRefRecoveryTimer = undefined
+      }
+      void this.flushPendingMediaRefRecovery()
+      return
+    }
+    while (this.pendingMediaRefRecovery.size > MAX_PENDING_MEDIA_REF_RECOVERY) {
+      const oldest = this.pendingMediaRefRecovery.keys().next().value as string | undefined
+      if (oldest === undefined) break
+      this.pendingMediaRefRecovery.delete(oldest)
+    }
+    if (this.mediaRefRecoveryTimer === undefined && !this.mediaRefRecoveryFlushing) {
+      this.mediaRefRecoveryTimer = setTimeout(() => {
+        this.mediaRefRecoveryTimer = undefined
+        void this.flushPendingMediaRefRecovery()
+      }, MEDIA_REF_RECOVERY_FLUSH_DELAY_MS)
+      this.mediaRefRecoveryTimer.unref?.()
+    }
+  }
+
+  async flushPendingMediaRefRecovery(): Promise<void> {
+    if (this.mediaRefRecoveryTimer !== undefined) {
+      clearTimeout(this.mediaRefRecoveryTimer)
+      this.mediaRefRecoveryTimer = undefined
+    }
+    const save = this.runtime.stateStore?.saveMediaRefRecoveries
+    if (save === undefined || this.pendingMediaRefRecovery.size === 0 || this.mediaRefRecoveryFlushing) return
+    this.mediaRefRecoveryFlushing = true
+    const generation = this.imageGeneration
+    const drained = [...this.pendingMediaRefRecovery.entries()]
+    this.pendingMediaRefRecovery.clear()
+    const byUser = new Map<number, PersistedMediaRefRecovery[]>()
+    for (const [key, item] of drained) {
+      this.flushingMediaRefRecovery.set(key, item)
+      const list = byUser.get(item.userId)
+      if (list !== undefined) list.push(item.entry)
+      else byUser.set(item.userId, [item.entry])
+    }
+    try {
+      for (const [userId, entries] of byUser) {
+        if (this.imageGeneration !== generation) break
+        await save.call(this.runtime.stateStore, this.runtime.config.environment, userId, entries).catch(() => undefined)
+      }
+    } finally {
+      this.mediaRefRecoveryFlushing = false
+      for (const [key, item] of drained) {
+        if (this.flushingMediaRefRecovery.get(key) === item) {
+          this.flushingMediaRefRecovery.delete(key)
+        }
+      }
+      if (this.pendingMediaRefRecovery.size > 0 && this.imageGeneration === generation) {
+        if (this.pendingMediaRefRecovery.size >= MEDIA_REF_RECOVERY_BATCH_FLUSH_THRESHOLD) {
+          void this.flushPendingMediaRefRecovery()
+        } else if (this.mediaRefRecoveryTimer === undefined) {
+          this.mediaRefRecoveryTimer = setTimeout(() => {
+            this.mediaRefRecoveryTimer = undefined
+            void this.flushPendingMediaRefRecovery()
+          }, MEDIA_REF_RECOVERY_FLUSH_DELAY_MS)
+          this.mediaRefRecoveryTimer.unref?.()
+        }
+      }
+    }
+  }
+
+  private putMediaRefInMemory(
+    mediaRef: string,
+    descriptor: StoredMediaDescriptor,
+    preserveExistingStableRef = false,
+  ): void {
+    this.mediaRefs.delete(mediaRef)
+    while (this.mediaRefs.size >= MAX_MEDIA_REFS) {
+      const oldest = this.mediaRefs.keys().next().value as string | undefined
+      if (oldest === undefined) break
+      const oldestDescriptor = this.mediaRefs.get(oldest)
+      this.mediaRefs.delete(oldest)
+      if (oldestDescriptor?.stableKey !== undefined && this.stableMediaRefs.get(oldestDescriptor.stableKey) === oldest) {
+        this.stableMediaRefs.delete(oldestDescriptor.stableKey)
+      }
+    }
+    this.mediaRefs.set(mediaRef, descriptor)
+    if (descriptor.stableKey !== undefined) {
+      if (preserveExistingStableRef) {
+        const currentStableRef = this.stableMediaRefs.get(descriptor.stableKey)
+        const currentStableDesc = currentStableRef === undefined ? undefined : this.mediaRefs.get(currentStableRef)
+        const hasLiveReplacement = currentStableDesc !== undefined
+          && currentStableDesc.viewerUserId === descriptor.viewerUserId
+          && currentStableDesc.expiresAtMillis > Date.now()
+          && (currentStableDesc.remoteUrl ?? '') !== ''
+        if (!hasLiveReplacement) {
+          this.stableMediaRefs.set(descriptor.stableKey, mediaRef)
+        }
+      } else {
+        this.stableMediaRefs.set(descriptor.stableKey, mediaRef)
+      }
+    }
+  }
+
+  private async restorePersistedMediaDescriptor(
+    mediaRef: string,
+    userId: number,
+    signal?: AbortSignal,
+  ): Promise<StoredMediaDescriptor | undefined> {
+    if (!mediaRef.startsWith('arkme-media-v1.') || mediaRef.length > 100) return undefined
+    const generation = this.imageGeneration
+    const key = this.pendingMediaRefRecoveryKey(userId, mediaRef)
+    const buffered = this.pendingMediaRefRecovery.get(key)?.entry ?? this.flushingMediaRefRecovery.get(key)?.entry
+    const recovered = buffered ?? await this.runtime.stateStore?.readMediaRefRecovery?.(
+      this.runtime.config.environment,
+      userId,
+      mediaRef,
+    ).catch(() => undefined)
+    signal?.throwIfAborted()
+    if (this.imageGeneration !== generation || recovered === undefined) return undefined
+    const current = await this.runtime.requireSession()
+    if (this.imageGeneration !== generation || current.userId !== userId) return undefined
+    const concurrent = this.mediaRefs.get(mediaRef)
+    if (concurrent !== undefined && concurrent.viewerUserId === userId) return concurrent
+    const restored: StoredMediaDescriptor = {
+      viewerUserId: userId,
+      remoteUrl: '',
+      mimeType: recovered.mimeType,
+      fileName: recovered.fileName,
+      size: recovered.size,
+      expiresAtMillis: 0,
+      ...(recovered.purpose === undefined ? {} : { purpose: recovered.purpose }),
+      ...(recovered.stableKey === undefined ? {} : { stableKey: recovered.stableKey }),
+      refreshTarget: recovered.refreshTarget,
+    }
+    this.putMediaRefInMemory(mediaRef, restored, true)
+    return restored
+  }
+
+  async ensureTimelinePageMediaRecoverable(
+    viewerUserId: number,
+    page: ArkmeTimelinePage,
+    context?: { readonly chatSessionUid?: string; readonly isDelegation?: boolean; readonly isSelfFeed?: boolean },
+  ): Promise<{ readonly page: ArkmeTimelinePage; readonly hasUnrecoverable: boolean }> {
+    const generation = this.imageGeneration
+    const collectBlocks = (blocks: readonly ArkmeContentBlock[] | undefined): ArkmeContentBlock[] => {
+      if (!blocks?.length) return []
+      const collected: ArkmeContentBlock[] = []
+      for (const block of blocks) {
+        collected.push(block)
+        if (block.dynamicPhoto?.motion !== undefined) {
+          collected.push(block.dynamicPhoto.motion as ArkmeContentBlock)
+        }
+      }
+      return collected
+    }
+    const collectRefsFromBlocks = (blocks: readonly ArkmeContentBlock[] | undefined, out: Set<string>) => {
+      for (const block of collectBlocks(blocks)) {
+        for (const candidate of [
+          block.mediaRef,
+          block.thumbnailRef,
+          block.originalRef,
+          extractArkmeMediaRefFromRouteUrl(block.videoVariants?.h264Url),
+          extractArkmeMediaRefFromRouteUrl(block.videoVariants?.hevcUrl),
+          extractArkmeMediaRefFromRouteUrl(block.videoVariants?.posterUrl),
+        ]) {
+          if (typeof candidate === 'string' && candidate.startsWith('arkme-media-v1.') && candidate.length <= 100) {
+            out.add(candidate)
+          }
+        }
+      }
+    }
+    const collectForwardMediaRefs = (
+      forward: ArkmeTimelineItem['forwardRecords'] | undefined,
+      out: Set<string>,
+      depth = 0,
+    ) => {
+      if (!forward?.items?.length || depth > 4) return
+      for (const entry of forward.items) {
+        collectRefsFromBlocks(entry.contentBlocks, out)
+        if (entry.segments?.length) {
+          for (const segment of entry.segments) {
+            collectRefsFromBlocks(segment.contentBlocks, out)
+          }
+        }
+        if (entry.forwardRecords !== undefined) {
+          collectForwardMediaRefs(entry.forwardRecords, out, depth + 1)
+        }
+      }
+    }
+
+    const itemsToInspect: ArkmeTimelineItem[] = []
+    if (page.unified?.events) {
+      for (const event of page.unified.events) {
+        if (event.kind === 'message') itemsToInspect.push(event.item)
+      }
+    }
+    for (const item of page.items) itemsToInspect.push(item)
+
+    const allRefs = new Set<string>()
+    for (const item of itemsToInspect) {
+      collectRefsFromBlocks(item.contentBlocks, allRefs)
+      collectRefsFromBlocks(item.extensionParent?.contentBlocks, allRefs)
+      collectForwardMediaRefs(item.forwardRecords, allRefs)
+    }
+    if (allRefs.size === 0) return { page, hasUnrecoverable: false }
+
+    const isInMemoryOrPending = (ref: string): boolean => {
+      const existing = this.mediaRefs.get(ref)
+      if (existing !== undefined && existing.viewerUserId === viewerUserId) return true
+      const key = this.pendingMediaRefRecoveryKey(viewerUserId, ref)
+      return this.pendingMediaRefRecovery.has(key) || this.flushingMediaRefRecovery.has(key)
+    }
+
+    const missingFromRam = [...allRefs].filter(ref => !isInMemoryOrPending(ref))
+    if (missingFromRam.length === 0) return { page, hasUnrecoverable: false }
+
+    const persistedSet = await this.runtime.stateStore?.hasMediaRefRecoveries?.(
+      this.runtime.config.environment,
+      viewerUserId,
+      missingFromRam,
+    ).catch(() => new Set<string>()) ?? new Set<string>()
+    if (this.imageGeneration !== generation) return { page, hasUnrecoverable: false }
+
+    const recoverable = new Set<string>()
+    for (const ref of allRefs) {
+      if (isInMemoryOrPending(ref) || persistedSet.has(ref)) recoverable.add(ref)
+    }
+    if (recoverable.size === allRefs.size) return { page, hasUnrecoverable: false }
+
+    // Legacy SQLite cache self-healing: synthesize missing refreshTargets from persisted item metadata
+    // for non-delegation chats and self-feed so cached images recover without 404 flashes.
+    const resolveLegacyRefreshContext = (item: ArkmeTimelineItem): ArkmeMediaRefreshContext | undefined => {
+      if (context?.isSelfFeed === true) {
+        const recordUid = item.itemUid.trim()
+        return recordUid === '' ? undefined : { kind: 'record', recordUid }
+      }
+      if (context?.isDelegation === true) return undefined
+      const recordExcerpt = item.excerptSource?.kind === 'record' ? item.excerptSource : undefined
+      const chatSessionUid = (recordExcerpt?.chat_session_uid ?? context?.chatSessionUid ?? '').trim()
+      const relationUid = (recordExcerpt?.relation_uid ?? item.timelineOrderTie ?? '').trim()
+      const recordUid = (recordExcerpt?.record_uid ?? item.itemUid ?? '').trim()
+      const ownerCandidate = recordExcerpt?.owner_user_id ?? item.recordOwnerUserId
+      if (chatSessionUid === '' || relationUid === '' || recordUid === '' || !isPositiveOwnerId(ownerCandidate)) {
+        return undefined
+      }
+      return { kind: 'chat', chatSessionUid, recordUid, recordOwnerUserId: recordOwnerId(ownerCandidate), relationUid }
+    }
+
+    const registerSynthesizedRef = (
+      ref: string,
+      refreshTarget: MediaRefreshTarget,
+      meta: { purpose?: 'original' | 'thumbnail'; mimeType: string; fileName: string; size: number },
+    ) => {
+      if (recoverable.has(ref) || this.imageGeneration !== generation) return
+      const persisted: PersistedMediaRefRecovery = {
+        mediaRef: ref,
+        ...(meta.purpose === undefined ? {} : { purpose: meta.purpose }),
+        mimeType: meta.mimeType.trim() || 'application/octet-stream',
+        fileName: meta.fileName.trim() || '附件',
+        size: Number.isSafeInteger(meta.size) && meta.size >= 0 ? meta.size : 0,
+        refreshTarget,
+      }
+      this.putMediaRefInMemory(ref, {
+        viewerUserId,
+        remoteUrl: '',
+        mimeType: persisted.mimeType,
+        fileName: persisted.fileName,
+        size: persisted.size,
+        expiresAtMillis: 0,
+        ...(persisted.purpose === undefined ? {} : { purpose: persisted.purpose }),
+        refreshTarget,
+      }, true)
+      this.enqueueMediaRefRecovery(viewerUserId, persisted)
+      recoverable.add(ref)
+    }
+
+    const deadThumbnailRefsToStrip = new Set<string>()
+    const synthesizeForBlocks = (blocks: readonly ArkmeContentBlock[] | undefined, refreshContext: ArkmeMediaRefreshContext) => {
+      for (const block of collectBlocks(blocks)) {
+        const fileAssetUid = block.fileAssetUid?.trim() ?? ''
+        if (fileAssetUid === '') continue
+        if (block.mediaRef.startsWith('arkme-media-v1.') && block.mediaRef.length <= 100 && !recoverable.has(block.mediaRef)) {
+          registerSynthesizedRef(
+            block.mediaRef,
+            { ...refreshContext, fileAssetUid, preferPreview: block.kind === 'image' },
+            { mimeType: block.mimeType, fileName: block.fileName, size: block.size },
+          )
+        }
+        if (block.originalRef && block.originalRef.startsWith('arkme-media-v1.') && block.originalRef.length <= 100 && !recoverable.has(block.originalRef)) {
+          registerSynthesizedRef(
+            block.originalRef,
+            { ...refreshContext, fileAssetUid, preferPreview: false },
+            { purpose: 'original', mimeType: block.mimeType, fileName: block.fileName, size: block.size },
+          )
+        }
+        if (block.videoVariants !== undefined) {
+          const variantEntries: ReadonlyArray<readonly [string | undefined, VideoVariantTag, string]> = [
+            [block.videoVariants.h264Url, 'h264', 'video/mp4'],
+            [block.videoVariants.hevcUrl, 'hevc', 'video/mp4'],
+            [block.videoVariants.posterUrl, 'poster', 'image/jpeg'],
+          ]
+          for (const [variantUrl, tag, variantMime] of variantEntries) {
+            const variantRef = extractArkmeMediaRefFromRouteUrl(variantUrl)
+            if (variantRef !== undefined && !recoverable.has(variantRef)) {
+              registerSynthesizedRef(
+                variantRef,
+                { ...refreshContext, fileAssetUid, preferPreview: tag === 'poster', videoVariant: tag },
+                { mimeType: variantMime, fileName: block.fileName, size: 0 },
+              )
+            }
+          }
+        }
+        // Legacy thumbnailRef lacks its separate preview_asset_uid on ArkmeContentBlock; omit it on the
+        // returned copy when mediaRef is recoverable so the browser renders mediaRef without a 404 flash.
+        if (block.thumbnailRef && block.thumbnailRef.startsWith('arkme-media-v1.') && !recoverable.has(block.thumbnailRef) && recoverable.has(block.mediaRef)) {
+          deadThumbnailRefsToStrip.add(block.thumbnailRef)
+        }
+      }
+    }
+
+    for (const item of itemsToInspect) {
+      const legacyContext = resolveLegacyRefreshContext(item)
+      if (legacyContext !== undefined) {
+        synthesizeForBlocks(item.contentBlocks, legacyContext)
+      }
+      if (context?.isSelfFeed === true && item.extensionParent?.contentBlocks?.length) {
+        const parentRecordUid = item.extensionParent.itemUid.trim()
+        if (parentRecordUid !== '') {
+          synthesizeForBlocks(item.extensionParent.contentBlocks, { kind: 'record', recordUid: parentRecordUid })
+        }
+      }
+    }
+
+    const hasUnrecoverable = [...allRefs].some(ref => !recoverable.has(ref))
+    if (deadThumbnailRefsToStrip.size === 0) {
+      return { page, hasUnrecoverable }
+    }
+
+    const stripDeadThumbnailsFromBlocks = (blocks: readonly ArkmeContentBlock[] | undefined): ArkmeContentBlock[] | undefined => {
+      if (!blocks?.length) return undefined
+      let changed = false
+      const next = blocks.map(block => {
+        if (block.thumbnailRef !== undefined && deadThumbnailRefsToStrip.has(block.thumbnailRef)) {
+          changed = true
+          const { thumbnailRef: _dropped, ...rest } = block
+          return rest
+        }
+        return block
+      })
+      return changed ? next : undefined
+    }
+    const stripDeadThumbnailsFromItem = (item: ArkmeTimelineItem): ArkmeTimelineItem => {
+      const nextBlocks = stripDeadThumbnailsFromBlocks(item.contentBlocks)
+      const nextParentBlocks = item.extensionParent ? stripDeadThumbnailsFromBlocks(item.extensionParent.contentBlocks) : undefined
+      if (nextBlocks === undefined && nextParentBlocks === undefined) return item
+      return {
+        ...item,
+        ...(nextBlocks === undefined ? {} : { contentBlocks: nextBlocks }),
+        ...(nextParentBlocks === undefined || item.extensionParent === undefined
+          ? {}
+          : { extensionParent: { ...item.extensionParent, contentBlocks: nextParentBlocks } }),
+      }
+    }
+
+    let itemsChanged = false
+    const nextItems = page.items.map(item => {
+      const updated = stripDeadThumbnailsFromItem(item)
+      if (updated !== item) itemsChanged = true
+      return updated
+    })
+    let eventsChanged = false
+    const nextUnified = page.unified === undefined ? undefined : (() => {
+      const nextEvents = page.unified.events.map(event => {
+        if (event.kind !== 'message') return event
+        const updated = stripDeadThumbnailsFromItem(event.item)
+        if (updated === event.item) return event
+        eventsChanged = true
+        return { ...event, item: updated }
+      })
+      return eventsChanged ? { ...page.unified, events: nextEvents } : page.unified
+    })()
+
+    if (!itemsChanged && !eventsChanged) {
+      return { page, hasUnrecoverable }
+    }
+    return {
+      page: {
+        ...page,
+        ...(itemsChanged ? { items: nextItems } : {}),
+        ...(nextUnified !== undefined && eventsChanged ? { unified: nextUnified } : {}),
+      },
+      hasUnrecoverable,
+    }
+  }
+
   async fetchMedia(
     mediaRef: string,
     range?: string,
@@ -1352,29 +1793,54 @@ export class MediaService {
     method: 'GET' | 'HEAD' = 'GET',
   ): Promise<{ response: Response; descriptor: ArkmeMediaDescriptor }> {
     const session = await this.runtime.requireSession()
-    const descriptor = this.mediaRefs.get(mediaRef)
-    if (descriptor === undefined || descriptor.viewerUserId !== session.userId) {
+    let descriptor = this.mediaRefs.get(mediaRef)
+    if (descriptor !== undefined && descriptor.viewerUserId === session.userId) {
+      // Promote active reads to MRU so viewed media is not evicted by FIFO churn.
       this.mediaRefs.delete(mediaRef)
-      if (descriptor?.stableKey !== undefined) this.stableMediaRefs.delete(descriptor.stableKey)
+      this.mediaRefs.set(mediaRef, descriptor)
+    } else if (descriptor === undefined) {
+      descriptor = await this.restorePersistedMediaDescriptor(mediaRef, session.userId, signal)
+    }
+    if (descriptor === undefined || descriptor.viewerUserId !== session.userId) {
+      if (descriptor !== undefined && this.mediaRefs.get(mediaRef) === descriptor) {
+        this.mediaRefs.delete(mediaRef)
+        if (descriptor.stableKey !== undefined && this.stableMediaRefs.get(descriptor.stableKey) === mediaRef) {
+          this.stableMediaRefs.delete(descriptor.stableKey)
+        }
+      }
       throw new ArkmePluginError('media-ref-invalid', '媒体引用已失效，请刷新对话后重试', false, 404)
     }
     let refreshedOnExpiry = false
     if (descriptor.expiresAtMillis <= Date.now()) {
       let refreshedUrl: string | undefined
+      let refreshError: unknown
       if (descriptor.refreshTarget !== undefined) {
         try {
           refreshedUrl = await this.refreshRemoteMediaUrl(descriptor, session, signal)
         } catch (error) {
           if (signal?.aborted) throw error
+          refreshError = error
         }
       }
       if (refreshedUrl !== undefined) {
         descriptor.remoteUrl = refreshedUrl
         descriptor.expiresAtMillis = Date.now() + (descriptor.stableKey === undefined ? 30 * 60_000 : 24 * 60 * 60_000)
         refreshedOnExpiry = true
+      } else if (refreshError !== undefined && isRetryableMediaRefreshError(refreshError) && descriptor.refreshTarget !== undefined) {
+        if (this.mediaRefs.get(mediaRef) === descriptor && descriptor.remoteUrl === '') {
+          this.mediaRefs.delete(mediaRef)
+          if (descriptor.stableKey !== undefined && this.stableMediaRefs.get(descriptor.stableKey) === mediaRef) {
+            this.stableMediaRefs.delete(descriptor.stableKey)
+          }
+        }
+        throw new ArkmePluginError('media-fetch-failed', '媒体读取失败，请重试', true, 502, { cause: refreshError })
       } else {
-        this.mediaRefs.delete(mediaRef)
-        if (descriptor.stableKey !== undefined) this.stableMediaRefs.delete(descriptor.stableKey)
+        if (this.mediaRefs.get(mediaRef) === descriptor) {
+          this.mediaRefs.delete(mediaRef)
+          if (descriptor.stableKey !== undefined && this.stableMediaRefs.get(descriptor.stableKey) === mediaRef) {
+            this.stableMediaRefs.delete(descriptor.stableKey)
+          }
+        }
         throw new ArkmePluginError('media-ref-invalid', '媒体引用已失效，请刷新对话后重试', false, 404)
       }
     }
@@ -3062,30 +3528,48 @@ export class MediaService {
     descriptor: IssuableMediaDescriptor,
     stableIdentity?: string,
     lifetimeMillis?: number,
+    options?: { readonly background?: boolean },
   ): string {
     const now = Date.now()
-    if (now - this.lastMediaRefSweepAtMillis >= 10_000 || this.mediaRefs.size >= 2_000) {
+    if (now - this.lastMediaRefSweepAtMillis >= 10_000) {
       this.lastMediaRefSweepAtMillis = now
       for (const [key, value] of this.mediaRefs) {
         if (value.expiresAtMillis <= now) {
           this.mediaRefs.delete(key)
-          if (value.stableKey !== undefined) this.stableMediaRefs.delete(value.stableKey)
+          if (value.stableKey !== undefined && this.stableMediaRefs.get(value.stableKey) === key) {
+            this.stableMediaRefs.delete(value.stableKey)
+          }
         }
       }
     }
-    while (this.mediaRefs.size >= 2_000) {
-      const oldest = this.mediaRefs.keys().next().value as string | undefined
-      if (oldest === undefined) break
-      const oldestDescriptor = this.mediaRefs.get(oldest)
-      this.mediaRefs.delete(oldest)
-      if (oldestDescriptor?.stableKey !== undefined) this.stableMediaRefs.delete(oldestDescriptor.stableKey)
-    }
-    const stableKey = stableIdentity === undefined
+    const scopedStableIdentity = stableIdentity === undefined
       ? undefined
-      : createHash('sha256').update(`${String(viewerUserId)}\0${stableIdentity}`).digest('base64url')
+      : descriptor.refreshTarget === undefined
+        ? stableIdentity
+        : `${this.mediaRefreshGroupKey(viewerUserId, descriptor.refreshTarget)}\0${stableIdentity}`
+    const stableKey = scopedStableIdentity === undefined
+      ? undefined
+      : createHash('sha256').update(`${String(viewerUserId)}\0${scopedStableIdentity}`).digest('base64url')
     const cachedRef = stableKey === undefined ? undefined : this.stableMediaRefs.get(stableKey)
     const existing = cachedRef === undefined ? undefined : this.mediaRefs.get(cachedRef)
     const ref = cachedRef ?? `arkme-media-v1.${randomUUID()}`
+    const canPersistRecovery = descriptor.refreshTarget !== undefined
+      && this.runtime.stateStore?.saveMediaRefRecoveries !== undefined
+    if (canPersistRecovery && descriptor.refreshTarget !== undefined) {
+      this.enqueueMediaRefRecovery(viewerUserId, {
+        mediaRef: ref,
+        ...(stableKey === undefined ? {} : { stableKey }),
+        ...(descriptor.purpose === undefined ? {} : { purpose: descriptor.purpose }),
+        mimeType: descriptor.mimeType,
+        fileName: descriptor.fileName,
+        size: descriptor.size,
+        refreshTarget: descriptor.refreshTarget,
+      })
+    }
+    // Background sync persists recoverable handles without evicting active foreground entries.
+    if (options?.background === true && canPersistRecovery && existing === undefined && this.mediaRefs.size >= MAX_MEDIA_REFS) {
+      return ref
+    }
     let nextDescriptor: IssuableMediaDescriptor = descriptor
     if (
       existing !== undefined
@@ -3104,10 +3588,13 @@ export class MediaService {
         nextDescriptor = { ...descriptor, remoteUrl: existing.remoteUrl }
       }
     }
-    this.mediaRefs.delete(ref)
     const resolvedLifetimeMillis = lifetimeMillis ?? (stableKey === undefined ? 30 * 60_000 : 24 * 60 * 60_000)
-    this.mediaRefs.set(ref, { ...nextDescriptor, viewerUserId, expiresAtMillis: now + resolvedLifetimeMillis, ...(stableKey === undefined ? {} : { stableKey }) })
-    if (stableKey !== undefined) this.stableMediaRefs.set(stableKey, ref)
+    this.putMediaRefInMemory(ref, {
+      ...nextDescriptor,
+      viewerUserId,
+      expiresAtMillis: now + resolvedLifetimeMillis,
+      ...(stableKey === undefined ? {} : { stableKey }),
+    })
     return ref
   }
 
@@ -3167,7 +3654,7 @@ export class MediaService {
 
   private issuePhotoThumbnail(
     source: ArkmeChatMediaSource | undefined, viewerUserId: number, item: Record<string, unknown> | undefined,
-    attachmentUid: string, fileName: string, refresh?: ArkmeMediaRefreshContext,
+    attachmentUid: string, fileName: string, refresh?: ArkmeMediaRefreshContext, options?: { readonly background?: boolean },
   ): string | undefined {
     if (!item || !attachmentUid || item.preview_for_attachment_uid !== attachmentUid || item.mime_type !== 'image/webp') return undefined
     const size = numberValue(item.size)
@@ -3180,7 +3667,7 @@ export class MediaService {
       return this.issueMediaRef(viewerUserId, {
         remoteUrl, mimeType, fileName, size,
         ...(refresh !== undefined && previewAssetUid !== '' ? { refreshTarget: { ...refresh, fileAssetUid: previewAssetUid, preferPreview: false } } : {}),
-      }, `photo-thumbnail:${previewAssetUid}`)
+      }, `photo-thumbnail:${previewAssetUid}`, undefined, options)
     }
     const attachment = stringValue(item.source_attachment_ref)
     if (!attachment || !source.accessRef || !source.chatSessionUid || !source.relationUid || !source.recordUid
@@ -3190,10 +3677,10 @@ export class MediaService {
       record_owner_user_id: source.recordOwnerUserId, record_uid: source.recordUid, version: source.version, attachment,
     }
     const identity = JSON.stringify(['source-thumbnail', source.audienceKey, source.relationUid, source.recordUid, source.version, attachment])
-    return this.issueMediaRef(viewerUserId, { chatSource, sourceBound: true, purpose: 'thumbnail', mimeType, fileName, size }, identity)
+    return this.issueMediaRef(viewerUserId, { chatSource, sourceBound: true, purpose: 'thumbnail', mimeType, fileName, size }, identity, undefined, options)
   }
 
-  richContentBlocks(raw: unknown, viewerUserId: number, hydratedDisplayItems: unknown[] = [], source?: ArkmeChatMediaSource, refresh?: ArkmeMediaRefreshContext): ArkmeContentBlock[] {
+  richContentBlocks(raw: unknown, viewerUserId: number, hydratedDisplayItems: unknown[] = [], source?: ArkmeChatMediaSource, refresh?: ArkmeMediaRefreshContext, options?: { readonly background?: boolean }): ArkmeContentBlock[] {
     if (this.runtime.config.richMediaRenderEnabled === false) return []
     const refreshContext = source !== undefined ? undefined : (refresh ?? this.inferMediaRefreshContext(raw, viewerUserId))
     const root = objectValue(raw)
@@ -3243,7 +3730,7 @@ export class MediaService {
       const mimeType = arkmeNormalizedFileMimeType(declaredMimeType, fileName)
       const kind = this.mediaKind(fileKind, mimeType, fileName)
       const thumbnailRef = kind === 'image'
-        ? this.issuePhotoThumbnail(source, viewerUserId, displayByAsset.get(stringValue(upload.preview_asset_uid)), stringValue(upload.attachment_uid), fileName, refreshContext)
+        ? this.issuePhotoThumbnail(source, viewerUserId, displayByAsset.get(stringValue(upload.preview_asset_uid)), stringValue(upload.attachment_uid), fileName, refreshContext, options)
         : undefined
       const parsedRenderRole = [1, 3].includes(Math.trunc(numberValue(item.render_role)))
         ? Math.trunc(numberValue(item.render_role)) as 1 | 3
@@ -3271,7 +3758,7 @@ export class MediaService {
       const originalRef = originalUrl === '' ? undefined : this.issueMediaRef(viewerUserId, {
         remoteUrl: originalUrl, purpose: 'original', mimeType, fileName, size: Math.max(0, Math.trunc(numberValue(item.size))),
         ...(originalRefreshTarget === undefined ? {} : { refreshTarget: originalRefreshTarget }),
-      }, fileAssetUid === '' ? undefined : `original\0${fileAssetUid}`)
+      }, fileAssetUid === '' ? undefined : `original\0${fileAssetUid}`, undefined, options)
       let videoVariants: ArkmeContentBlock['videoVariants']
       if (kind === 'video') {
         const rawVariants = objectValue(item.video_variants ?? item.videoVariants)
@@ -3289,7 +3776,7 @@ export class MediaService {
               fileName,
               size: 0,
               ...(variantRefreshTarget === undefined ? {} : { refreshTarget: variantRefreshTarget }),
-            }, fileAssetUid === '' ? undefined : `video-${variantTag}\0${fileAssetUid}`)
+            }, fileAssetUid === '' ? undefined : `video-${variantTag}\0${fileAssetUid}`, undefined, options)
             return `/arkme-self/api/media?ref=${encodeURIComponent(ref)}`
           } catch {
             return undefined
@@ -3319,7 +3806,7 @@ export class MediaService {
         }, fileAssetUid === '' ? undefined : kind === 'image' ? fileAssetUid : kind === 'video' ? `video\0${fileAssetUid}` : undefined,
         // Refresh the grant in place so timeline refreshes do not restart video decoding.
         // Preserve the existing video lifetime despite now having a stable identity.
-        kind === 'video' ? 30 * 60_000 : undefined),
+        kind === 'video' ? 30 * 60_000 : undefined, options),
         ...(fileAssetUid === '' ? {} : { fileAssetUid }),
         fileName,
         mimeType,

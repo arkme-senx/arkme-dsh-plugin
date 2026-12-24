@@ -16,6 +16,7 @@ export interface RecordingPlaybackController {
   isLoading: boolean
   error: string
   playItem(item: ArkmeRecordingWorkbenchItem, seekAtMillis?: number, stopAtMillis?: number): Promise<void>
+  playClip(item: ArkmeRecordingWorkbenchItem, resolve?: (signal: AbortSignal) => Promise<ArkmeRecordingWorkbenchItem | undefined>): Promise<void>
   playAt(items: readonly ArkmeRecordingWorkbenchItem[], selectedAtMillis: number): Promise<void>
   selectAt(items: readonly ArkmeRecordingWorkbenchItem[], selectedAtMillis: number): Promise<void>
   pause(): void
@@ -34,14 +35,37 @@ function nextPlayableIndex(items: readonly ArkmeRecordingWorkbenchItem[], from: 
   return -1
 }
 
-export function useRecordingPlayback(mediaPath: string, loadFollowing?: (last: ArkmeRecordingWorkbenchItem, signal: AbortSignal) => Promise<readonly ArkmeRecordingWorkbenchItem[]>, currentItems?: readonly ArkmeRecordingWorkbenchItem[]): RecordingPlaybackController {
+export interface RecordingPlaybackDetachedWindowPolicy {
+  /** Sliding window may legitimately omit playable items before `currentItems[0].startAtMillis`. */
+  hasMoreBefore: boolean
+  /** Sliding window may legitimately omit playable items after `currentItems.at(-1).endAtMillis`. */
+  hasMoreAfter: boolean
+  /**
+   * Session keys confirmed removed/moved off the active day; playback of any removed
+   * session MUST stop immediately even if the sliding window has unread edges.
+   */
+  removedSessionKeys?: ReadonlySet<string> | undefined
+}
+
+export function useRecordingPlayback(
+  mediaPath: string,
+  loadFollowing?: (last: ArkmeRecordingWorkbenchItem, signal: AbortSignal) => Promise<readonly ArkmeRecordingWorkbenchItem[]>,
+  currentItems?: readonly ArkmeRecordingWorkbenchItem[],
+  preserveDetachedWindow: boolean | RecordingPlaybackDetachedWindowPolicy = false,
+): RecordingPlaybackController {
   const audioRef = useRef<{ audio: HTMLAudioElement; item: ArkmeRecordingWorkbenchItem; playback: ArkmeRecordingPlayback }>()
   const cleanupRef = useRef<() => void>()
   const requestAbortRef = useRef<AbortController>()
   const requestRevisionRef = useRef(0)
   const queueRef = useRef<{ items: readonly ArkmeRecordingWorkbenchItem[]; index: number; continuePages: boolean }>()
+  const activeSessionKeyRef = useRef('')
   const followingRef = useRef(loadFollowing)
   followingRef.current = loadFollowing
+  const preserveBefore = typeof preserveDetachedWindow === 'boolean' ? preserveDetachedWindow : preserveDetachedWindow.hasMoreBefore
+  const preserveAfter = typeof preserveDetachedWindow === 'boolean' ? preserveDetachedWindow : preserveDetachedWindow.hasMoreAfter
+  const removedSessionKeys = typeof preserveDetachedWindow === 'boolean' ? undefined : preserveDetachedWindow.removedSessionKeys
+  const removedSessionKeysRef = useRef<ReadonlySet<string> | undefined>(removedSessionKeys)
+  removedSessionKeysRef.current = removedSessionKeys
   const [activeItemRef, setActiveItemRef] = useState('')
   const [positionAtMillis, setPositionAtMillis] = useState<number>()
   const [isPlaying, setIsPlaying] = useState(false)
@@ -55,7 +79,10 @@ export function useRecordingPlayback(mediaPath: string, loadFollowing?: (last: A
     audio?.pause()
     audioRef.current = undefined
     setActiveItemRef('')
-    if (clearPosition) setPositionAtMillis(undefined)
+    if (clearPosition) {
+      activeSessionKeyRef.current = ''
+      setPositionAtMillis(undefined)
+    }
     setIsPlaying(false)
   }, [])
 
@@ -69,6 +96,7 @@ export function useRecordingPlayback(mediaPath: string, loadFollowing?: (last: A
   const stop = useCallback(() => {
     cancelRequest()
     queueRef.current = undefined
+    activeSessionKeyRef.current = ''
     setError('')
     releaseMedia(true)
   }, [cancelRequest, releaseMedia])
@@ -77,11 +105,13 @@ export function useRecordingPlayback(mediaPath: string, loadFollowing?: (last: A
 
   const openItem = async (item: ArkmeRecordingWorkbenchItem, seekAtMillis: number, stopAtMillis?: number) => {
     if (!recordingItemPlaybackRef(item)) { stop(); return }
+    if (item.sessionKey && removedSessionKeysRef.current?.has(item.sessionKey)) { stop(); return }
     const requestRevision = ++requestRevisionRef.current
     requestAbortRef.current?.abort()
     const requestController = new AbortController()
     requestAbortRef.current = requestController
     setError(''); releaseMedia(false)
+    activeSessionKeyRef.current = item.sessionKey ?? ''
     setActiveItemRef(recordingItemPlaybackRef(item))
     setPositionAtMillis(seekAtMillis)
     setIsLoading(true)
@@ -92,6 +122,7 @@ export function useRecordingPlayback(mediaPath: string, loadFollowing?: (last: A
         requestController.signal,
       )
       if (requestRevisionRef.current !== requestRevision) return
+      if (item.sessionKey && removedSessionKeysRef.current?.has(item.sessionKey)) { stop(); return }
       const mediaEnd = stopAtMillis === undefined ? playback.endOffsetMillis : Math.min(playback.endOffsetMillis,
         playback.startOffsetMillis + stopAtMillis - item.startAtMillis)
       const audio = new Audio(`${mediaPath}?ref=${encodeURIComponent(playback.playbackRef)}`)
@@ -158,7 +189,11 @@ export function useRecordingPlayback(mediaPath: string, loadFollowing?: (last: A
 
   const continueQueue = async () => {
     const queue = queueRef.current
-    if (queue === undefined) return
+    if (queue === undefined) {
+      cancelRequest()
+      releaseMedia(false)
+      return
+    }
     // Rows kept only for their transcript (audio deleted or overwritten) cannot play:
     // skip them instead of ending the queue, here and on the pages loaded below.
     let nextIndex = nextPlayableIndex(queue.items, queue.index + 1)
@@ -205,13 +240,47 @@ export function useRecordingPlayback(mediaPath: string, loadFollowing?: (last: A
     await openItem(queue.items[nextIndex]!, queue.items[nextIndex]!.startAtMillis)
   }
 
+  // Unconditionally stop any playing, paused, or resolving playback (including isolated
+  // `playClip` entries from Files/notices and full-day views retaining stale rows after a
+  // failed transcript refresh) as soon as its session is confirmed deleted/moved off today.
+  useEffect(() => {
+    if (!removedSessionKeys || removedSessionKeys.size === 0) return
+    const activeKey = audioRef.current?.item.sessionKey
+      || queueRef.current?.items[queueRef.current.index]?.sessionKey
+      || activeSessionKeyRef.current
+    if (activeKey && removedSessionKeys.has(activeKey)) {
+      stop()
+    }
+  }, [removedSessionKeys, stop])
+
   useEffect(() => {
     const queue = queueRef.current
     if (currentItems === undefined || queue === undefined) return
     const previous = queue.items[queue.index]
     const index = currentItems.findIndex(item => item.itemId === previous?.itemId && item.sessionKey === previous.sessionKey
       && item.transcriptSource === previous.transcriptSource && item.startAtMillis === previous.startAtMillis && item.endAtMillis === previous.endAtMillis)
-    if (index < 0) { stop(); return }
+    if (index < 0) {
+      // Only preserve playback across a sliding seek/context window when the active item
+      // has NOT been confirmed removed and sits strictly beyond an unread edge of the window.
+      // Authoritative replacements at day boundaries (`hasMoreBefore`/`hasMoreAfter` false) or
+      // confirmed deleted/moved sessions must immediately stop and release media.
+      if ((preserveBefore || preserveAfter) && previous !== undefined && currentItems.length > 0) {
+        const sessionRemoved = previous.sessionKey !== '' && removedSessionKeys?.has(previous.sessionKey) === true
+        if (!sessionRemoved) {
+          const windowStart = currentItems[0]!.startAtMillis
+          const windowEnd = currentItems.at(-1)!.endAtMillis
+          const detachedBefore = previous.startAtMillis < windowStart && preserveBefore
+          const detachedAfter = previous.startAtMillis >= windowEnd && preserveAfter
+          if (detachedBefore || detachedAfter) {
+            queue.items = [previous]
+            queue.index = 0
+            return
+          }
+        }
+      }
+      stop()
+      return
+    }
     const item = currentItems[index]!
     // Keep the already-open sentence playing when only its text/name changed.
     // All following opens use current references; removed/resegmented media
@@ -221,11 +290,12 @@ export function useRecordingPlayback(mediaPath: string, loadFollowing?: (last: A
     const playing = audioRef.current
     if (playing !== undefined) {
       playing.item = item
+      activeSessionKeyRef.current = item.sessionKey ?? ''
       setActiveItemRef(recordingItemPlaybackRef(item))
     } else if (requestAbortRef.current !== undefined && (previous && recordingItemPlaybackRef(previous)) !== recordingItemPlaybackRef(item)) {
       void openItem(item, positionAtMillis ?? item.startAtMillis)
     }
-  }, [currentItems, stop])
+  }, [currentItems, stop, preserveBefore, preserveAfter, removedSessionKeys])
 
   const playItem = async (item: ArkmeRecordingWorkbenchItem, seekAtMillis = item.startAtMillis, stopAtMillis?: number) => {
     warmUpPendantPlaybackAudioContext()
@@ -235,6 +305,64 @@ export function useRecordingPlayback(mediaPath: string, loadFollowing?: (last: A
     }
     queueRef.current = { items: [item], index: 0, continuePages: false }
     await openItem(item, seekAtMillis, stopAtMillis)
+  }
+
+  /** Play an isolated clip (e.g. from Files tab or live notice) without binding it to the transcript queue. */
+  const playClip = async (
+    item: ArkmeRecordingWorkbenchItem,
+    resolve?: (signal: AbortSignal) => Promise<ArkmeRecordingWorkbenchItem | undefined>,
+  ) => {
+    warmUpPendantPlaybackAudioContext()
+    queueRef.current = undefined
+    if (item.sessionKey && removedSessionKeysRef.current?.has(item.sessionKey)) {
+      stop()
+      return
+    }
+    if (recordingItemPlaybackRef(item)) {
+      await openItem(item, item.startAtMillis)
+      return
+    }
+    if (!resolve) {
+      stop(); setError('该录音片段暂不可播放'); return
+    }
+    const requestRevision = ++requestRevisionRef.current
+    requestAbortRef.current?.abort()
+    const requestController = new AbortController()
+    requestAbortRef.current = requestController
+    setError(''); releaseMedia(false)
+    activeSessionKeyRef.current = item.sessionKey ?? ''
+    setPositionAtMillis(item.startAtMillis)
+    setIsLoading(true)
+    try {
+      const resolved = await resolve(requestController.signal)
+      if (requestRevisionRef.current !== requestRevision || requestController.signal.aborted) return
+      if (item.sessionKey && removedSessionKeysRef.current?.has(item.sessionKey)) {
+        stop()
+        return
+      }
+      const matched = resolved !== undefined
+        && recordingItemPlaybackRef(resolved) !== ''
+        && resolved.itemId === item.itemId
+        && resolved.sessionKey === item.sessionKey
+        && resolved.startAtMillis === item.startAtMillis
+        && resolved.endAtMillis === item.endAtMillis
+      if (!matched) {
+        if (requestAbortRef.current === requestController) requestAbortRef.current = undefined
+        activeSessionKeyRef.current = ''
+        setError('该录音片段已更新或暂不可播放')
+        setIsLoading(false)
+        releaseMedia(false)
+        return
+      }
+      await openItem(resolved, resolved.startAtMillis)
+    } catch (reason) {
+      if (requestRevisionRef.current !== requestRevision || requestController.signal.aborted) return
+      if (requestAbortRef.current === requestController) requestAbortRef.current = undefined
+      activeSessionKeyRef.current = ''
+      setError(reason instanceof Error ? reason.message : '录音播放失败')
+      setIsLoading(false)
+      releaseMedia(false)
+    }
   }
 
   const playAt = async (items: readonly ArkmeRecordingWorkbenchItem[], selectedAtMillis: number) => {
@@ -301,7 +429,12 @@ export function useRecordingPlayback(mediaPath: string, loadFollowing?: (last: A
 
   const toggle = async (fallbackItem?: ArkmeRecordingWorkbenchItem) => {
     if (requestAbortRef.current !== undefined) { pause(); return }
-    const audio = audioRef.current?.audio
+    const activeAudio = audioRef.current
+    if (activeAudio !== undefined && activeAudio.item.sessionKey && removedSessionKeysRef.current?.has(activeAudio.item.sessionKey)) {
+      stop()
+      return
+    }
+    const audio = activeAudio?.audio
     if (audio === undefined) {
       if (fallbackItem !== undefined) await playItem(fallbackItem)
       return
@@ -324,5 +457,5 @@ export function useRecordingPlayback(mediaPath: string, loadFollowing?: (last: A
     }
   }
 
-  return { activeItemRef, positionAtMillis, isPlaying, isLoading, error, playItem, playAt, selectAt, pause, toggleAt, toggle, stop }
+  return { activeItemRef, positionAtMillis, isPlaying, isLoading, error, playItem, playClip, playAt, selectAt, pause, toggleAt, toggle, stop }
 }

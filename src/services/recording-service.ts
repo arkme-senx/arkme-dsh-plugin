@@ -35,7 +35,8 @@ import {
 } from '../recording-origin.js'
 import { recordingPlaybackLocator, type RecordingPlaybackLocator } from '../recording-playback-ref.js'
 import { RecordingTranscriptVersions, isPartialRetainedTranscript, type RetainedTranscriptItem, type RetainedTranscriptOverviewItem, type RetainedTranscriptRange } from './recording-transcript-versions.js'
-import { RecordingReadOwner, type RecordingReadView, type RecordingDayReadCursor, type RecordingOwnerFragment, type RecordingOwnerDayPage, type RecordingOwnerFact } from './recording-read-owner.js'
+import { RecordingReadOwner, type RecordingReadView, type RecordingDayReadCursor, type RecordingOwnerFragment, type RecordingOwnerDayPage, type RecordingOwnerFact, type RecordingWatchFact } from './recording-read-owner.js'
+import type { RecordingWatchInput, RecordingWatchItem, RecordingWatchPage } from '../recording-watch.js'
 import { RECORDING_DELETION_DAYS_LIMIT, RECORDING_DELETION_LIMIT, type RecordingDeletionFile, type RecordingDeletionRequest, type RecordingDeletionSelection } from '../recording-deletion-contract.js'
 import { createMessageCopyLink } from './message-copy-link-create.js'
 import type { ArkmeRecordingCachedDaySnapshot, ArkmeRecordingDaySearchCandidate, ArkmeRecordingSurfaceState, ArkmeRecordingTranscriptContext, ArkmeRecordingTranscriptLocation, ArkmeRecordingTranscriptSeekPage, ArkmeRecordingWindow } from '../types.js'
@@ -194,6 +195,7 @@ interface ArkmeRecordingPrivateTranscriptItem extends ArkmeRecordingTranscriptIt
 
   searchVersion?: string
   recordingBelongsToViewer?: boolean
+  sessionStartAtMillis?: number
   origin?: RawAudioRecordingOrigin
   fileName?: string
   readView: RecordingReadView
@@ -265,33 +267,160 @@ interface RecordingImportSessionRefPayload {
   sessionId: string
 }
 
+function recordingBusinessStatusProjection(
+  ownerProgress: RecordingImportOwnerProgress | undefined,
+): { state: NonNullable<RecordingImportOwnerProgress['businessStatus']>['state']; status: RecordingImportDisplayStatus; statusDetail: string; progress: number | null } | undefined {
+  const business = ownerProgress?.businessStatus
+  if (business === undefined) return undefined
+  switch (business.state) {
+    case 'syncing':
+      return { state: business.state, status: 'uploading', statusDetail: '同步中', progress: null }
+    case 'incomplete':
+      return { state: business.state, status: 'incomplete', statusDetail: '部分录音未收齐', progress: null }
+    case 'quota_paused':
+      return { state: business.state, status: 'paused', statusDetail: '额度不足已暂停', progress: null }
+    case 'partial':
+      return { state: business.state, status: 'partial', statusDetail: '部分完成', progress: null }
+    case 'failed':
+      return { state: business.state, status: 'failed', statusDetail: '处理失败', progress: null }
+    case 'completed':
+      return { state: business.state, status: 'completed', statusDetail: '已完成', progress: null }
+    case 'processing':
+      return {
+        state: business.state,
+        status: 'processing',
+        statusDetail: '处理中',
+        progress: business.progressPercent !== undefined ? business.progressPercent / 100 : null,
+      }
+  }
+}
+
+function watchFactCaptureDisplayEnd(fact: RecordingWatchFact): number {
+  const cc = fact.progress?.captureCoverage
+  if (cc && cc.startAtMillis > 0 && cc.endAtMillis !== undefined && cc.endAtMillis >= cc.startAtMillis) {
+    return fact.start_at + (cc.endAtMillis - cc.startAtMillis)
+  }
+  return 0
+}
+
+function watchFactCaptureEndToken(fact: RecordingWatchFact): string | undefined {
+  const cc = fact.progress?.captureCoverage
+  if (!cc || cc.endAtMillis === undefined) return undefined
+  return `${String(cc.endAtMillis)}:${cc.endReason ?? ''}`
+}
+
+function watchFactNeedsProgress(fact: RecordingWatchFact): boolean {
+  if (fact.capture_state === 'receiving') return true
+  if (fact.transcriptState === 'processing') return true
+  const status = fact.progress?.status
+  if (status === 'uploading' || status === 'processing' || status === 'pending') return true
+  // Physically interrupted capture whose sources may be complete (`capture_state='complete'`
+  // or legacy without `capture_state`) is ambiguous in technical progress and requires
+  // authoritative `business_status` reconciliation.
+  return status === 'interrupted' && fact.capture_state !== 'interrupted'
+}
+
+function recordingWatchItemStatus(
+  fact: RecordingWatchFact,
+  ownerProgress: RecordingImportOwnerProgress | undefined,
+): {
+  status: RecordingImportDisplayStatus
+  statusDetail: string
+  progress: number | null
+  pending: boolean
+  readable: boolean
+} {
+  const readable = fact.transcriptState === 'ready' || fact.transcriptState === 'partial'
+  const business = recordingBusinessStatusProjection(ownerProgress)
+  if (business !== undefined) {
+    const pending = business.state === 'syncing'
+      || business.state === 'processing'
+      || (business.state === 'incomplete' && fact.transcriptState === 'processing')
+    return {
+      status: business.status,
+      statusDetail: business.statusDetail,
+      progress: business.progress,
+      pending,
+      readable,
+    }
+  }
+  if ((ownerProgress?.pausedCount ?? 0) > 0 || fact.progress?.quotaStatus === 'recording_transcription_quota_exhausted') {
+    const completed = ownerProgress?.completedCount ?? (readable ? 1 : 0)
+    // Quota-paused sessions still have HasDoneChild=false and belong in `active` scope even
+    // when some sibling children already succeeded; keep `status: 'paused'` and surface the
+    // partial completion count in `statusDetail` so Files delivery lookup hits `active` scope.
+    return {
+      status: 'paused',
+      statusDetail: completed > 0
+        ? `${completed} 个文件已完成，${ownerProgress?.pausedCount ?? 1} 个文件因额度不足暂停`
+        : '额度不足已暂停',
+      progress: null,
+      pending: false,
+      readable,
+    }
+  }
+  if (ownerProgress?.serviceUnavailable) {
+    return { status: 'waiting', statusDetail: '服务暂时不可用，稍后自动重试', progress: null, pending: true, readable }
+  }
+  const isIncompleteCapture = fact.capture_state === 'interrupted'
+    || (fact.progress?.status === 'interrupted'
+      && fact.capture_state !== 'complete'
+      && fact.progress?.terminalReason !== 'device_capture_interrupted')
+  if (isIncompleteCapture) {
+    return {
+      status: 'incomplete',
+      statusDetail: '部分录音未收齐',
+      progress: null,
+      pending: fact.transcriptState === 'processing',
+      readable,
+    }
+  }
+  if (fact.capture_state === 'receiving' || fact.progress?.status === 'uploading') {
+    return { status: 'uploading', statusDetail: '同步中', progress: null, pending: true, readable }
+  }
+  // Legacy fallback (no `business_status`): `recording_progress.go` counts only succeeded children
+  // in `Done`, so an all-failed or mixed succeeded+failed session can emit technical `processing`,
+  // while a silent succeeded child + failed child can emit `transcript_state='failed'`.
+  // Prefer complete terminal `child_status_ls` (`partial`/`failed`) when available, falling back
+  // to `transcript_state='failed'` / `quotaStatus` only when child statuses do not adjudicate.
+  if (fact.transcriptState !== 'processing' && ownerProgress?.displayStatus === 'partial') {
+    return { status: 'partial', statusDetail: '部分完成', progress: null, pending: false, readable }
+  }
+  if (fact.transcriptState !== 'processing' && ownerProgress?.displayStatus === 'failed') {
+    return { status: 'failed', statusDetail: '处理失败', progress: null, pending: false, readable }
+  }
+  if (fact.transcriptState === 'failed'
+    || (fact.transcriptState !== 'processing' && fact.progress?.quotaStatus === 'recording_processing_failed' && !readable)) {
+    return { status: 'failed', statusDetail: '处理失败', progress: null, pending: false, readable }
+  }
+  if (fact.transcriptState === 'processing' || fact.progress?.status === 'processing' || fact.progress?.status === 'pending') {
+    switch (ownerProgress?.displayStatus) {
+      case 'speaker-waiting': return { status: 'speaker-waiting', statusDetail: '等待识别说话人', progress: null, pending: true, readable }
+      case 'speaker-recognizing': return { status: 'speaker-recognizing', statusDetail: '说话人识别中', progress: null, pending: true, readable }
+      case 'transcript-waiting': return { status: 'transcript-waiting', statusDetail: '等待转写', progress: null, pending: true, readable }
+      case 'transcribing': return { status: 'transcribing', statusDetail: '转写中', progress: null, pending: true, readable }
+      case 'unavailable': return { status: 'processing', statusDetail: '处理中', progress: null, pending: true, readable }
+      default: return { status: 'processing', statusDetail: '处理中', progress: null, pending: true, readable }
+    }
+  }
+  const done = fact.progress?.status === 'done' || readable || fact.transcriptState === 'unavailable'
+  return {
+    status: 'completed',
+    statusDetail: '已完成',
+    progress: null,
+    pending: !done,
+    readable,
+  }
+}
+
 function recordingImportOwnerStatus(
   task: RecordingImportOwnerTaskSnapshot,
 ): { status: RecordingImportDisplayStatus; statusDetail: string; progress: number | null } {
   const owner = task.session
   const ownerProgress = task.progress
-  const business = ownerProgress?.businessStatus
+  const business = recordingBusinessStatusProjection(ownerProgress)
   if (business !== undefined) {
-    switch (business.state) {
-      case 'syncing':
-        return { status: 'uploading', statusDetail: '同步中', progress: null }
-      case 'incomplete':
-        return { status: 'incomplete', statusDetail: '部分录音未收齐', progress: null }
-      case 'quota_paused':
-        return { status: 'paused', statusDetail: '额度不足已暂停', progress: null }
-      case 'partial':
-        return { status: 'partial', statusDetail: '部分完成', progress: null }
-      case 'failed':
-        return { status: 'failed', statusDetail: '处理失败', progress: null }
-      case 'completed':
-        return { status: 'completed', statusDetail: '已完成', progress: null }
-      case 'processing':
-        return {
-          status: 'processing',
-          statusDetail: '处理中',
-          progress: business.progressPercent !== undefined ? business.progressPercent / 100 : null,
-        }
-    }
+    return { status: business.status, statusDetail: business.statusDetail, progress: business.progress }
   }
   if ((ownerProgress?.pausedCount ?? 0) > 0) {
     const completed = ownerProgress?.completedCount ?? 0
@@ -2232,13 +2361,19 @@ export class RecordingService {
       /* Unresolved local jobs remain actionable when the owner list is temporarily unavailable. */
     }
     const visibleLocal = unresolved
-    const projectedLocal = await Promise.all(visibleLocal.map(async job =>
-      toPublicRecordingImportJob(job, await this.recordingImportRef(job))))
-    if (activeOwnerTasks === undefined) return { items: projectedLocal, owner }
     const [ownerRefKey, originRefKey] = await Promise.all([
       this.recordingRefKey(RECORDING_IMPORT_SESSION_REF_PREFIX),
       this.recordingOriginRefKey(),
     ])
+    const projectedLocal = await Promise.all(visibleLocal.map(async job => {
+      const projected = toPublicRecordingImportJob(job, await this.recordingImportRef(job))
+      if (!page?.includeLongRecordings || !job.sessionId) return projected
+      return {
+        ...projected,
+        ownerTaskKey: await this.recordingImportTaskKey(job.sessionId, session.userId, ownerRefKey),
+      }
+    }))
+    if (activeOwnerTasks === undefined) return { items: projectedLocal, owner }
     const originSealer = createRecordingOriginSealer(this.recordingOriginBinding(session.userId), originRefKey)
     const unresolvedOwnerSessionIds = new Set(unresolved.flatMap(job => job.sessionId === undefined ? [] : [job.sessionId]))
     const acceptedByOwnerSessionId = new Map<string, RecordingImportJob>()
@@ -2284,7 +2419,165 @@ export class RecordingService {
     if ((await this.runtime.requireSession()).userId !== session.userId) {
       throw new ArkmePluginError('recording-delivery-account-changed', '账号已变化，请重新查看录音', false, 409)
     }
-    return { items, offset: query.offset, hasMore: page.hasMore, ...(page.total === undefined ? {} : { total: page.total }) }
+    return {
+      items,
+      offset: query.offset,
+      ...(page.nextOffset === undefined ? {} : { nextOffset: page.nextOffset }),
+      hasMore: page.hasMore,
+      ...(page.total === undefined ? {} : { total: page.total }),
+    }
+  }
+
+  /** Pure read-only day recording watch. Never resumes local uploads or mutates server state. */
+  async recordingWatch(input: RecordingWatchInput, signal?: AbortSignal): Promise<RecordingWatchPage> {
+    this.assertWorkbenchEnabled()
+    this.validateRecordingWindow(input.window)
+    if (!Number.isSafeInteger(input.dateStamp) || input.dateStamp < 0) {
+      throw new ArkmePluginError('recording-watch-input-invalid', '录音监听日期无效', false, 400)
+    }
+    const session = await this.runtime.requireSession()
+    const env = this.runtime.config.environment
+    const dayStart = input.window ? input.window.dateStamp : this.recordingDayStart(input.dateStamp).getTime()
+    const dayEnd = new Date(dayStart)
+    if (input.window) dayEnd.setTime(input.window.endStamp)
+    else dayEnd.setDate(dayEnd.getDate() + 1)
+    const startAt = Math.max(0, dayStart)
+    const endAt = dayEnd.getTime()
+    const cursorPrefix = 'arkme-recording-watch-cursor-v1'
+    let rawCursor = ''
+    if (input.cursor) {
+      if (input.cursor.length > 8192) {
+        throw new ArkmePluginError('recording-watch-cursor-invalid', '录音监听分页无效，请刷新重试', false, 400)
+      }
+      const opened = await this.openRecordingRef(cursorPrefix, input.cursor)
+      if (opened.version !== 1 || opened.viewerUserId !== session.userId || opened.environment !== env
+        || opened.startAt !== startAt || opened.endAt !== endAt || typeof opened.cursor !== 'string' || !opened.cursor) {
+        throw new ArkmePluginError('recording-watch-cursor-invalid', '录音监听分页与当前日期不匹配', false, 409)
+      }
+      rawCursor = opened.cursor
+    }
+    const pendingIds: string[] = []
+    if (!rawCursor && input.pendingSessionRefs && input.pendingSessionRefs.length > 0) {
+      const seenPending = new Set<string>()
+      for (const ref of input.pendingSessionRefs.slice(0, 20)) {
+        try {
+          const opened = await this.openRecordingImportSessionRef(ref)
+          if (opened.viewerUserId !== session.userId || seenPending.has(opened.sessionId)) continue
+          seenPending.add(opened.sessionId)
+          pendingIds.push(opened.sessionId)
+        } catch {
+          /* Ignore stale/unrecognized refs; head page remains authoritative. */
+        }
+      }
+    }
+    const page = await this.overviewReadOwner.watchPage({ startAt, endAt }, session, rawCursor, signal)
+    const facts: RecordingWatchFact[] = [...page.items]
+    const seenIds = new Set(facts.map(fact => fact.recording_uid))
+    const missingPendingIds = pendingIds.filter(id => !seenIds.has(id))
+    const unavailablePendingIds: string[] = []
+    if (missingPendingIds.length > 0) {
+      try {
+        const batched = await this.overviewReadOwner.watchBatch(missingPendingIds, session, signal)
+        for (const id of missingPendingIds) {
+          const entry = batched.get(id)
+          if (entry === undefined) continue
+          if (entry === 'unavailable') {
+            unavailablePendingIds.push(id)
+            continue
+          }
+          const effectiveEnd = Math.max(entry.end_at, entry.start_at + Math.max(entry.duration_ms, 1), watchFactCaptureDisplayEnd(entry))
+          if (entry.start_at < endAt && effectiveEnd > startAt) {
+            if (!seenIds.has(entry.recording_uid)) {
+              seenIds.add(entry.recording_uid)
+              facts.push(entry)
+            }
+          } else {
+            unavailablePendingIds.push(id)
+          }
+        }
+      } catch (error) {
+        if (signal?.aborted || (error instanceof ArkmePluginError && [401, 403, 409].includes(error.httpStatus))) throw error
+        /* Batch refresh for pushed-off pending rows is best-effort enrichment. */
+      }
+    }
+    const activeIds = facts.filter(watchFactNeedsProgress).map(fact => fact.recording_uid)
+    let progressMap = new Map<string, RecordingImportOwnerProgress>()
+    if (activeIds.length > 0 && this.recordingImportOwnerGateway.loadOwnerProgressForSession) {
+      try {
+        progressMap = await this.recordingImportOwnerGateway.loadOwnerProgressForSession({
+          viewerUserId: session.userId,
+          sessionIds: activeIds,
+          ...(signal === undefined ? {} : { signal }),
+          lane: 'background-read',
+        })
+      } catch (error) {
+        if (signal?.aborted === true || recordingImportErrorCode(error) === 'recording-import-account-mismatch') throw error
+        /* Processing progress enrichment is optional; query facts remain authoritative. */
+      }
+    }
+    await this.ensureRecordingSession(session, signal)
+    const [ownerRefKey, itemKey, originRefKey, cursorKey] = await Promise.all([
+      this.recordingRefKey(RECORDING_IMPORT_SESSION_REF_PREFIX),
+      this.recordingRefKey('arkme-recording-item-v1'),
+      this.recordingOriginRefKey(),
+      this.recordingRefKey(cursorPrefix),
+    ])
+    const originSealer = createRecordingOriginSealer(this.recordingOriginBinding(session.userId), originRefKey)
+    const items: RecordingWatchItem[] = await Promise.all(facts.map(async fact => {
+      const status = recordingWatchItemStatus(fact, progressMap.get(fact.recording_uid))
+      const ownership: 'self' | 'other' = fact.memoryOwnerUserId !== undefined
+        ? (fact.memoryOwnerUserId === session.userId ? 'self' : 'other')
+        : (fact.uploaderUserId === undefined || fact.uploaderUserId === session.userId ? 'self' : 'other')
+      const uploadedByViewer = fact.uploaderUserId === undefined || fact.uploaderUserId === session.userId
+      const origin = fact.origin ? originSealer.projectSummary(fact.origin) : undefined
+      const captureDisplayEnd = watchFactCaptureDisplayEnd(fact)
+      const captureEndToken = watchFactCaptureEndToken(fact)
+      const endAtMillis = Math.max(fact.end_at, fact.start_at + fact.duration_ms, captureDisplayEnd)
+      return {
+        kind: 'watch',
+        taskKey: await this.recordingImportTaskKey(fact.recording_uid, session.userId, ownerRefKey),
+        sessionRef: await this.recordingImportSessionRef({ sessionId: fact.recording_uid }, session.userId, ownerRefKey),
+        sessionKey: this.recordingSessionKey(session.userId, fact.recording_uid, itemKey),
+        ownership,
+        ...(origin === undefined ? {} : { origin }),
+        fileName: fact.fileName ?? '',
+        fileSize: 0,
+        parsedSize: 0,
+        durationMillis: fact.duration_ms,
+        startAtMillis: fact.start_at,
+        endAtMillis,
+        createdAtMillis: fact.start_at,
+        updatedAtMillis: 0,
+        ownerVersion: fact.owner_version,
+        ...(captureEndToken === undefined ? {} : { captureEndToken }),
+        uploadedByViewer,
+        status: status.status,
+        statusDetail: status.statusDetail,
+        progress: status.progress,
+        pending: status.pending,
+        readable: status.readable,
+      }
+    }))
+    const nextCursor = page.nextCursor
+      ? this.sealRecordingRefWithKey(cursorPrefix, {
+          version: 1,
+          viewerUserId: session.userId,
+          environment: env,
+          startAt,
+          endAt,
+          cursor: page.nextCursor,
+        }, cursorKey)
+      : ''
+    const unavailableTaskKeys = unavailablePendingIds.length > 0
+      ? await Promise.all(unavailablePendingIds.map(id => this.recordingImportTaskKey(id, session.userId, ownerRefKey)))
+      : undefined
+    return {
+      items,
+      headCount: page.items.length,
+      nextCursor,
+      realtimeInvalidation: page.realtimeInvalidation,
+      ...(unavailableTaskKeys ? { unavailableTaskKeys } : {}),
+    }
   }
 
   async recordingImportHistory(input: {
@@ -3019,6 +3312,7 @@ export class RecordingService {
       itemId: createHash('sha256').update(`${String(viewerUserId)}:${item.recordingId}:${item.locator.child_id}:${item.locator.source}:${String(item.locator.ordinal)}`).digest('base64url'),
       sessionId: item.recordingId, childId: item.locator.child_id, asrItemIndex: item.locator.ordinal,
       transcriptSource: item.locator.source === 'primary' ? 'system' : 'doubao',
+      ...(item.sessionStartAt === undefined ? {} : { sessionStartAtMillis: item.sessionStartAt }),
       startAtMillis: item.startAt, endAtMillis: item.endAt, text: item.text,
       speakerNumber: color, speakerColorIndex: color, speakerLabel: item.speaker.userId === viewerUserId ? profile?.displayName.trim() || item.speaker.label : item.speaker.label,
       ...(profile?.avatarRef === undefined ? {} : { speakerAvatarRef: profile.avatarRef }),
@@ -3184,6 +3478,11 @@ export class RecordingService {
     if (viewRef !== expected) throw new ArkmePluginError('recording-view-changed', '录音内容已更新，请刷新后重试', true, 409)
     const dayStart = window ? window.dateStamp : this.recordingDayStart(dateStamp).getTime()
     const dayEnd = new Date(dayStart); if (window) dayEnd.setTime(window.endStamp); else dayEnd.setDate(dayEnd.getDate() + 1)
+    const preReadDayGen = this.cache?.getDayGeneration(
+      this.runtime.config.environment,
+      session.userId,
+      recordingDayCacheKey(window ? dateStamp : this.recordingDayStart(dateStamp).getTime(), window),
+    )
     const page = await this.overviewReadOwner.dayOverview({ startAt: Math.max(0, dayStart), endAt: dayEnd.getTime() },
       source === 'system' ? 'primary' : 'enhanced', session, continuation, signal, onFragment)
     const profiles = await this.recordingSpeakerProfiles([...new Set(page.items.flatMap(item => item.speaker.userId === undefined ? [] : [item.speaker.userId]))], session, signal, false, 'interactive-read')
@@ -3194,7 +3493,7 @@ export class RecordingService {
     ])
     await this.ensureRecordingSession(session, signal)
     const originSealer = createRecordingOriginSealer(this.recordingOriginBinding(session.userId), originKey)
-    return { page, profiles, session, itemKey, speakerKey, originSealer, window }
+    return { page, profiles, session, itemKey, speakerKey, originSealer, window, preReadDayGen }
   }
 
   async recordingDayOverview(
@@ -3207,14 +3506,16 @@ export class RecordingService {
     if (options?.retainedSnapshot === true || cursor.startsWith('arkme-recording-retained-page-v1.') || (!cursor && options?.window !== undefined)) {
       return await this.recordingRetainedDayOverview(dateStamp, viewRef, cursor, signal, options)
     }
-    const { page, profiles, session, itemKey, speakerKey, originSealer, window } = await this.readDayOverviewSnapshot(dateStamp, viewRef, cursor, signal)
+    const { page, profiles, session, itemKey, speakerKey, originSealer, window: resolvedWindow, preReadDayGen } = await this.readDayOverviewSnapshot(dateStamp, viewRef, cursor, signal)
     const speakerTextCounts: Record<string, number> = Object.create(null) as Record<string, number>
     let textCount = 0
     const items = page.items.map(item => {
-      const value = this.workbenchItem(dateStamp, this.ownerTranscriptItem({ ...item, text: '' }, session.userId, profiles), session.userId, itemKey, speakerKey, window, originSealer)
+      const value = this.workbenchItem(dateStamp, this.ownerTranscriptItem({ ...item, text: '' }, session.userId, profiles), session.userId, itemKey, speakerKey, resolvedWindow, originSealer)
       textCount += item.textCount
       if (!value.isBackground && !value.speakerProvisional && value.recordingBelongsToViewer !== false) speakerTextCounts[value.speakerKey] = (speakerTextCounts[value.speakerKey] ?? 0) + item.textCount
       return { itemId: value.itemId, itemRef: value.itemRef,
+        sessionKey: value.sessionKey,
+        ...(value.sessionStartAtMillis === undefined ? {} : { sessionStartAtMillis: value.sessionStartAtMillis }),
         ...(value.originKey ? { originKey: value.originKey } : {}),
         startAtMillis: value.startAtMillis, endAtMillis: value.endAtMillis,
         speakerKey: value.speakerKey, speakerLabel: value.speakerLabel, speakerColorIndex: value.speakerColorIndex,
@@ -3226,8 +3527,18 @@ export class RecordingService {
     const overview: import('../types.js').ArkmeRecordingDayOverview = {
       viewRef, items, metrics: { ...projectRecordingDailyMetrics(page.storage, [], page.asrInput), textCount, speakerTextCounts },
     }
-    const date = window ? dateStamp : this.recordingDayStart(dateStamp).getTime()
-    this.cache?.writeDayOverview(this.runtime.config.environment, session.userId, recordingDayCacheKey(date, window), date, viewRef, overview)
+    const date = resolvedWindow ? dateStamp : this.recordingDayStart(dateStamp).getTime()
+    this.cache?.writeDayOverview(
+      this.runtime.config.environment,
+      session.userId,
+      recordingDayCacheKey(date, resolvedWindow),
+      date,
+      viewRef,
+      overview,
+      '',
+      '',
+      preReadDayGen === undefined ? undefined : { expectedGeneration: preReadDayGen },
+    )
     return overview
   }
 
@@ -3319,6 +3630,7 @@ export class RecordingService {
     const date = window ? dateStamp : this.recordingDayStart(dateStamp).getTime()
     const range = this.retainedTranscriptRange(date, window)
     const dayKey = recordingDayCacheKey(date, window)
+    const overviewCacheGen = this.cache?.getDayGeneration(env, session.userId, dayKey)
     const wireSource = source === 'system' ? 'primary' : 'enhanced'
     const pageBinding = { version: 1, viewerUserId: session.userId, environment: env, ...range, source, versionId: '' }
     const [pageKey, itemKey, speakerKey, originKey] = await Promise.all([
@@ -3331,7 +3643,8 @@ export class RecordingService {
     const originSealer = createRecordingOriginSealer(this.recordingOriginBinding(session.userId), originKey)
 
     const cachedFp = source === 'system' ? this.cache?.readOverviewFingerprint(env, session.userId, dayKey) : null
-    const canCheckUnchanged = Boolean(cachedFp && (!viewRef || cachedFp.viewRef === viewRef) && cachedFp.rawSnapshotId && cachedFp.overviewHash)
+    const cachedOverviewHasSessionKeys = cachedFp?.overview.items.every(item => typeof item.sessionKey === 'string' && item.sessionKey !== '') === true
+    const canCheckUnchanged = Boolean(cachedFp && cachedOverviewHasSessionKeys && (!viewRef || cachedFp.viewRef === viewRef) && cachedFp.rawSnapshotId && cachedFp.overviewHash)
     const knownSnapshotId = canCheckUnchanged ? cachedFp!.rawSnapshotId : undefined
     const knownOverviewHash = canCheckUnchanged ? cachedFp!.overviewHash : undefined
     const firstOverview = await this.transcriptVersions.overview(
@@ -3420,7 +3733,8 @@ export class RecordingService {
         const recordingBelongsToViewer = item.memory_owner_user_id === undefined ? undefined : item.memory_owner_user_id === session.userId
         const activeRanges = partial || !item.playable ? item.active_ranges?.map(r => ({ startAtMillis: r.start_at, endAtMillis: r.end_at })) : undefined
         const activeTiming = activeRanges ? { activeRanges, activeRangesComplete: item.active_ranges_complete === true } : {}
-        const meta = playable && item.speaker_edit ? metadataMap.get(item.session_id) : undefined
+        const sessionMeta = metadataMap.get(item.session_id)
+        const meta = playable && item.speaker_edit ? sessionMeta : undefined
         textCount += item.text_count
         if (item.speaker_identity) {
           const hasEditableRef = playable && meta !== undefined && item.speaker_edit !== undefined
@@ -3470,6 +3784,8 @@ export class RecordingService {
           return {
             itemId: playable ? ownerItem.itemId : createHmac('sha256', itemKey).update(JSON.stringify([session.userId, item.id])).digest('base64url'),
             itemRef: value ? value.itemRef : '',
+            sessionKey: value ? value.sessionKey : this.recordingSessionKey(session.userId, item.session_id, itemKey),
+            ...(sessionMeta !== undefined ? { sessionStartAtMillis: sessionMeta.startAt } : {}),
             ...(sealedOriginKey ? { originKey: sealedOriginKey } : {}),
             startAtMillis: ownerItem.startAtMillis,
             endAtMillis: ownerItem.endAtMillis,
@@ -3496,6 +3812,8 @@ export class RecordingService {
           itemId: createHmac('sha256', itemKey).update(JSON.stringify([session.userId, item.id])).digest('base64url'),
           ...(sealedOriginKey ? { originKey: sealedOriginKey } : {}),
           itemRef: '',
+          sessionKey: this.recordingSessionKey(session.userId, item.session_id, itemKey),
+          ...(sessionMeta !== undefined ? { sessionStartAtMillis: sessionMeta.startAt } : {}),
           startAtMillis: item.start_at,
           endAtMillis: item.end_at,
           speakerKey: fallbackSpeakerKey,
@@ -3538,7 +3856,10 @@ export class RecordingService {
           env, session.userId, dayKey, date, computedViewRef, overview,
           metadataIncomplete ? '' : firstOverview.snapshot_id,
           metadataIncomplete ? '' : (firstOverview.overview_hash ?? ''),
-          metadataIncomplete ? { degraded: true } : undefined,
+          {
+            ...(metadataIncomplete ? { degraded: true } : {}),
+            ...(overviewCacheGen !== undefined ? { expectedGeneration: overviewCacheGen } : {}),
+          },
         )
       }
       return overview
@@ -3571,6 +3892,8 @@ export class RecordingService {
             textCount += item.textCount
             if (!value.isBackground && value.recordingBelongsToViewer !== false) speakerTextCounts[value.speakerKey] = (speakerTextCounts[value.speakerKey] ?? 0) + item.textCount
             return { itemId: value.itemId, itemRef: value.itemRef,
+              sessionKey: value.sessionKey,
+              ...(value.sessionStartAtMillis === undefined ? {} : { sessionStartAtMillis: value.sessionStartAtMillis }),
               ...(value.originKey ? { originKey: value.originKey } : {}),
               startAtMillis: value.startAtMillis, endAtMillis: value.endAtMillis,
               speakerKey: value.speakerKey, speakerLabel: value.speakerLabel, speakerColorIndex: value.speakerColorIndex,
@@ -3634,12 +3957,13 @@ export class RecordingService {
       const rawOriginKey = fallbackSessionOrigins[item.session_id]
       const sealedOriginKey = rawOriginKey ? originSealer.seal(rawOriginKey) : undefined
       const originFileName = fallbackSessionFileNames[item.session_id]
+      const sessionKeyValue = this.recordingSessionKey(session.userId, item.session_id, itemKey)
       cachedWorkbenchItems.push({
         ...(retainedPlaybackRef ? { retainedPlaybackRef } : {}),
         ...(recordingBelongsToViewer === undefined ? {} : { recordingBelongsToViewer }),
         ...(sealedOriginKey ? { originKey: sealedOriginKey } : {}),
         ...(originFileName ? { originFileName } : {}),
-        itemId, itemRef: '', transcriptSource: source, sessionKey: '', playable, ...activeTiming,
+        itemId, itemRef: '', transcriptSource: source, sessionKey: sessionKeyValue, playable, ...activeTiming,
         startAtMillis: item.start_at, endAtMillis: item.end_at,
         speakerNumber: item.speaker.number, speakerColorIndex: fallbackSpeaker.speakerColorIndex,
         speakerKey: speakerKeyValue, speakerLabel,
@@ -3650,6 +3974,8 @@ export class RecordingService {
       })
       return {
         itemId, itemRef: '',
+        sessionKey: sessionKeyValue,
+        ...(retainedPlaybackRef ? { retainedPlaybackRef } : {}),
         ...(sealedOriginKey ? { originKey: sealedOriginKey } : {}),
         startAtMillis: item.start_at, endAtMillis: item.end_at,
         speakerKey: speakerKeyValue, speakerLabel, speakerColorIndex: fallbackSpeaker.speakerColorIndex,
@@ -3669,7 +3995,10 @@ export class RecordingService {
       metrics: { ...projectRecordingDailyMetrics({ bytes: 0, confirmed_count: 0, pending_count: 0, unknown_count: 1 }, []), textCount, speakerTextCounts },
     }
     if (source === 'system') {
-      this.cache?.writeDayOverview(env, session.userId, dayKey, date, computedViewRef, overview, snapshotId)
+      this.cache?.writeDayOverview(
+        env, session.userId, dayKey, date, computedViewRef, overview, snapshotId, '',
+        overviewCacheGen !== undefined ? { expectedGeneration: overviewCacheGen } : undefined,
+      )
     }
     if (source === 'system' && cachedWorkbenchItems.length > 0) {
       const projectedFallbackOrigins = originSealer.projectCatalog(fallbackOrigins)
@@ -3677,6 +4006,7 @@ export class RecordingService {
         complete: true,
         retainedSnapshot: true,
         ...(projectedFallbackOrigins ? { origins: projectedFallbackOrigins } : {}),
+        ...(overviewCacheGen !== undefined ? { expectedGeneration: overviewCacheGen } : {}),
       })
     }
     return overview
@@ -3692,6 +4022,7 @@ export class RecordingService {
     direction?: 'around' | 'before' | 'after'
     beforeCount?: number
     limit?: number
+    bypassCache?: boolean
   }, signal?: AbortSignal): Promise<ArkmeRecordingTranscriptSeekPage> {
     this.assertWorkbenchEnabled()
     this.validateRecordingWindow(input.window)
@@ -3763,8 +4094,8 @@ export class RecordingService {
       }
     }
 
-    // 2. Local SQLite instant hit for initial seek
-    if (!input.cursor && direction === 'around' && input.targetAtMillis !== undefined && source === 'system') {
+    // 2. Local SQLite instant hit for initial seek (skipped when caller explicitly requests an authoritative identity refresh)
+    if (!input.bypassCache && !input.cursor && direction === 'around' && input.targetAtMillis !== undefined && source === 'system') {
       const clampedTarget = Math.max(dayStart, Math.min(dayEnd - 1, Math.trunc(input.targetAtMillis)))
       const hit = this.cache?.seekDayItems(env, session.userId, dayKey, clampedTarget, beforeCount, limit)
       if (hit && hit.items.length > 0) {
@@ -3782,6 +4113,10 @@ export class RecordingService {
     }
 
     // 3. Direct backend around_at / bidirectional cursor via /transcripts/current/query
+    const seekCacheGen = this.cache?.getDayGeneration(env, session.userId, dayKey)
+    const seekPartSeq = source === 'system'
+      ? this.cache?.beginDayPartRead(env, session.userId, dayKey)
+      : undefined
     const skipAroundAt = !input.cursor && input.targetAtMillis !== undefined
       && this.aroundAtUnsupported.env === env && Date.now() < this.aroundAtUnsupported.until
     if (!input.cursor?.startsWith(`${timePrefix}.`) && !skipAroundAt) {
@@ -3810,6 +4145,12 @@ export class RecordingService {
           await this.ensureRecordingSession(session, signal)
           const originSealer = createRecordingOriginSealer(this.recordingOriginBinding(session.userId), originRefKey)
           const editable = new Map(canonical?.items.map(item => [retainedTranscriptLocatorKey(item), item]))
+          const sessionStartById = new Map<string, number>()
+          for (const entry of canonical?.items ?? []) {
+            if (entry.sessionStartAtMillis !== undefined && !sessionStartById.has(entry.sessionId)) {
+              sessionStartById.set(entry.sessionId, entry.sessionStartAtMillis)
+            }
+          }
           let focusItemId: string | undefined
           const items: ArkmeRecordingWorkbenchItem[] = result.items.map(item => {
             const partial = isPartialRetainedTranscript(item)
@@ -3848,7 +4189,9 @@ export class RecordingService {
                 itemId: playable
                   ? createHash('sha256').update(`${String(binding.viewerUserId)}:${item.session_id}:${item.child_id}:${wireSource}:${String(item.asr_item_index)}`).digest('base64url')
                   : createHmac('sha256', itemKey).update(JSON.stringify([binding.viewerUserId, item.id])).digest('base64url'),
-                itemRef: '', transcriptSource: source, sessionKey: '', playable, ...activeTiming,
+                itemRef: '', transcriptSource: source, sessionKey: this.recordingSessionKey(binding.viewerUserId, item.session_id, itemKey),
+                ...(sessionStartById.has(item.session_id) ? { sessionStartAtMillis: sessionStartById.get(item.session_id)! } : {}),
+                playable, ...activeTiming,
                 startAtMillis: item.start_at, endAtMillis: item.end_at,
                 speakerNumber: item.speaker.number, speakerColorIndex: fallbackSpeaker.speakerColorIndex,
                 speakerKey: fallbackSpeaker.speakerKey,
@@ -3880,6 +4223,8 @@ export class RecordingService {
               complete: prevCursor === '' && nextCursor === '',
               retainedSnapshot: true,
               ...(projectedOrigins ? { origins: projectedOrigins } : {}),
+              ...(seekCacheGen !== undefined ? { expectedGeneration: seekCacheGen } : {}),
+              ...(seekPartSeq !== undefined ? { requestSeq: seekPartSeq } : {}),
             })
           }
           return {
@@ -4058,6 +4403,13 @@ export class RecordingService {
   private async recordingTranscriptPageWithSession(dateStamp: number, session: ArkmeSessionCredentials, options: ArkmeRecordingTranscriptPageOptions): Promise<ArkmeRecordingTranscriptPage> {
     const date = options.window || options.cursor ? dateStamp : this.recordingDayStart(dateStamp).getTime()
     const source = options.source ?? 'system'
+    const initialDayKey = recordingDayCacheKey(date, options.window)
+    const pageCacheGen = options.cursor
+      ? this.cache?.getDayGeneration(this.runtime.config.environment, session.userId, initialDayKey)
+      : undefined
+    const pagePartSeq = !options.cursor && source === 'system' && !options.versionRef && !options.originKeys?.length
+      ? this.cache?.beginDayPartRead(this.runtime.config.environment, session.userId, initialDayKey)
+      : undefined
     if (options.versionRef && options.cursor && !options.cursor.startsWith('arkme-recording-retained-page-v1.')) throw new ArkmePluginError('recording-cursor-invalid', '转写版本分页引用无效', false, 400)
     let resultPage: ArkmeRecordingTranscriptPage
     if (!options.cursor || options.cursor.startsWith('arkme-recording-retained-page-v1.')) {
@@ -4073,17 +4425,21 @@ export class RecordingService {
     }
     // Never persist origin-filtered transcript pages into the unfiltered day SQLite cache,
     // otherwise filtered viewRef/items would wipe all other origins and falsely mark items_complete=1.
-    if (source === 'system' && !options.versionRef && !options.originKeys?.length && resultPage.state !== 'error' && resultPage.viewRef) {
+    // Authoritative all-failed snapshots carry a sealed non-empty `viewRef` (distinct from transport
+    // failures whose `viewRef` is empty); persisting their page-0 shell evicts stale deleted rows
+    // from `recording_day_items` so timeline seek cannot resurrect deleted transcript text.
+    if (source === 'system' && !options.versionRef && !options.originKeys?.length && resultPage.viewRef) {
       const dayKey = recordingDayCacheKey(date, resultPage.window ?? options.window)
       if (!options.cursor) {
         this.cache?.writeDayPart(this.runtime.config.environment, session.userId, dayKey, date, {
           dateStamp: date, totalDurationMillis: resultPage.totalDurationMillis, transcript: resultPage,
-        })
-      } else {
+        }, pagePartSeq !== undefined && dayKey === initialDayKey ? { requestSeq: pagePartSeq } : undefined)
+      } else if (resultPage.state !== 'error') {
         this.cache?.writeDayItemsWindow(this.runtime.config.environment, session.userId, dayKey, date, resultPage.viewRef, resultPage.items, {
           extendPrefix: { fromCursor: options.cursor, nextCursor: resultPage.nextCursor },
           ...(resultPage.retainedSnapshot ? { retainedSnapshot: true } : {}),
           ...(resultPage.origins && resultPage.origins.length > 0 ? { origins: resultPage.origins } : {}),
+          ...(pageCacheGen !== undefined ? { expectedGeneration: pageCacheGen } : {}),
         })
       }
     }
@@ -4169,6 +4525,12 @@ export class RecordingService {
     const projectedOrigins = originSealer.projectCatalog(result.origins)
     const originKindByRawKey = new Map(result.origins?.map(origin => [origin.origin_key, origin.origin_kind]))
     const editable = new Map(canonical?.items.map(item => [retainedTranscriptLocatorKey(item), item]))
+    const sessionStartById = new Map<string, number>()
+    for (const entry of canonical?.items ?? []) {
+      if (entry.sessionStartAtMillis !== undefined && !sessionStartById.has(entry.sessionId)) {
+        sessionStartById.set(entry.sessionId, entry.sessionStartAtMillis)
+      }
+    }
     const generationItems: RecordingGenerationTranscriptItem[] = []
     const items = result.items.map(item => {
       const partial = isPartialRetainedTranscript(item)
@@ -4217,7 +4579,9 @@ export class RecordingService {
         itemId: !versionId && playable
           ? createHash('sha256').update(`${String(binding.viewerUserId)}:${item.session_id}:${item.child_id}:${wireSource}:${String(item.asr_item_index)}`).digest('base64url')
           : createHmac('sha256', itemKey).update(JSON.stringify([binding.viewerUserId, item.id])).digest('base64url'),
-        itemRef: '', transcriptSource: source, sessionKey: '', playable,
+        itemRef: '', transcriptSource: source, sessionKey: this.recordingSessionKey(binding.viewerUserId, item.session_id, itemKey),
+        ...(sessionStartById.has(item.session_id) ? { sessionStartAtMillis: sessionStartById.get(item.session_id)! } : {}),
+        playable,
         ...activeTiming,
         startAtMillis: item.start_at, endAtMillis: item.end_at,
         speakerNumber: item.speaker.number, speakerColorIndex: fallbackSpeaker.speakerColorIndex,
@@ -4832,7 +5196,8 @@ export class RecordingService {
         searchVersion: item.searchVersion ?? recordingSearchVersion(item),
       }),
       transcriptSource: item.transcriptSource,
-      sessionKey: createHmac('sha256', refKey).update(`recording-session:${String(viewerUserId)}:${item.sessionId}`).digest('base64url'),
+      sessionKey: this.recordingSessionKey(viewerUserId, item.sessionId, refKey),
+      ...(item.sessionStartAtMillis === undefined ? {} : { sessionStartAtMillis: item.sessionStartAtMillis }),
       ...(originKey ? { originKey } : {}),
       ...(originFileName ? { originFileName } : {}),
       startAtMillis: item.startAtMillis,
@@ -4852,6 +5217,10 @@ export class RecordingService {
       text: item.text,
       textStartOffset: item.textStartOffset, textEndOffset: item.textEndOffset, textTotalLength: item.textTotalLength,
     }
+  }
+
+  private recordingSessionKey(viewerUserId: number, sessionId: string, refKey: Buffer): string {
+    return createHmac('sha256', refKey).update(`recording-session:${String(viewerUserId)}:${sessionId}`).digest('base64url')
   }
 
   private recordingToolTranscriptItem(item: ArkmeRecordingPrivateTranscriptItem): ArkmeRecordingTranscriptItem {

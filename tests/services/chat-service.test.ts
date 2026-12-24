@@ -1752,8 +1752,8 @@ describe('ChatService', () => {
         chatSessionUid: 'chat-1',
     })
     await chat.sourceMessageExtensionContext('source-ref', items[0]!.messageActionRef!)
-    expect(runtime.authenticatedChatPost).toHaveBeenCalledWith('/api/v1/chats/extensions/tree/page', {
-      chat_session_uid: 'chat-1', parent_record_owner_user_id: owner, parent_record_uid: 'record-b', limit: 100,
+    expect(runtime.authenticatedChatPost).toHaveBeenCalledWith('/api/v1/chats/extensions/subtree/page', {
+      chat_session_uid: 'chat-1', anchor_record_owner_user_id: owner, anchor_record_uid: 'record-b', limit: 100,
     }, session, undefined)
 
   })
@@ -1863,7 +1863,7 @@ describe('ChatService', () => {
       text: '原快记', prefix: '', suffix: '' }
     const worldPost = vi.fn(async () => { throw new Error('chat detail must not use the public-record extension list') })
     const chatPost = vi.fn(async (path: string, body: Record<string, unknown>) => {
-      if (path !== '/api/v1/chats/extensions/tree/page') throw new Error(`unexpected chat path: ${path}`)
+      if (path !== '/api/v1/chats/extensions/subtree/page') throw new Error(`unexpected chat path: ${path}`)
       return {
         chat_session_uid: 'chat-1',
         parent: {
@@ -1952,10 +1952,10 @@ describe('ChatService', () => {
       expect.any(Array),
     )
     expect(chatPost).toHaveBeenCalledWith(
-      '/api/v1/chats/extensions/tree/page',
+      '/api/v1/chats/extensions/subtree/page',
       {
-        chat_session_uid: 'chat-1', parent_record_owner_user_id: 42,
-        parent_record_uid: 'record-snapshot-1', limit: 100,
+        chat_session_uid: 'chat-1', anchor_record_owner_user_id: 42,
+        anchor_record_uid: 'record-snapshot-1', limit: 100,
       },
       expect.anything(), undefined,
     )
@@ -2083,7 +2083,7 @@ describe('ChatService', () => {
     const childRelationUid = '22222222-2222-4222-8222-222222222222'
     const worldPost = vi.fn(async () => { throw new Error('chat descendant must not use the public-record extension list') })
     const chatPost = vi.fn(async (path: string, body: Record<string, unknown>) => {
-      if (path === '/api/v1/chats/extensions/tree/page') return {
+      if (path === '/api/v1/chats/extensions/subtree/page') return {
         chat_session_uid: 'chat-1',
         parent: {
           relation: {
@@ -2149,9 +2149,9 @@ describe('ChatService', () => {
       extension: { parentRecordUid: 'extension-level-two', level: 3, textContent: '三级延展' },
     })
     expect(worldPost).not.toHaveBeenCalled()
-    expect(chatPost).toHaveBeenCalledWith('/api/v1/chats/extensions/tree/page', {
-      chat_session_uid: 'chat-1', parent_record_owner_user_id: 42,
-      parent_record_uid: 'record-snapshot-1', limit: 100,
+    expect(chatPost).toHaveBeenCalledWith('/api/v1/chats/extensions/subtree/page', {
+      chat_session_uid: 'chat-1', anchor_record_owner_user_id: 42,
+      anchor_record_uid: 'record-snapshot-1', limit: 100,
     }, expect.anything(), undefined)
     expect(chatPost).toHaveBeenCalledWith(
       '/api/v1/chats/extensions/children/create',
@@ -4110,7 +4110,7 @@ describe('owner-backed Arko reply contracts', () => {
   it('pages private replies independently and never restarts completed public/private lanes', async()=>{
     const target={version:1,kind:'chat',thought_id:'thought',record_uid:'record-snapshot-1',generation:2,visibility:'user',content:'私密 Arko 原文'}
     const post=vi.fn(async(path:string,body:Record<string,unknown>)=>{
-      if(path==='/api/v1/chats/extensions/tree/page') return {private_thought_reply_protocol:1,total:0,children:[],has_more:false}
+      if(path==='/api/v1/chats/extensions/subtree/page') return {private_thought_reply_protocol:1,total_visible_count:0,children:[],has_more:false}
       if(path==='/api/v1/chats/extensions/private-thought-replies/page'){
         const index=body.after ? 2 : 1
         if(index===2) expect(body.version).toBe('snapshot-v1')
@@ -4133,7 +4133,7 @@ describe('owner-backed Arko reply contracts', () => {
     const second=await chat.sourceMessageExtensionContext('source',snapshotActionRef(),{paginated:true,pageCursor:first.nextCursor!})
     expect(second.extensions[0]?.recordUid).toBe('private-2')
     expect(second.nextCursor).toBeUndefined()
-    expect(post.mock.calls.filter(([path])=>path==='/api/v1/chats/extensions/tree/page')).toHaveLength(1)
+    expect(post.mock.calls.filter(([path])=>path==='/api/v1/chats/extensions/subtree/page')).toHaveLength(1)
     expect(post.mock.calls.filter(([path])=>path==='/api/v1/chats/extensions/private-thought-replies/page')).toHaveLength(2)
   })
 })

@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -38,8 +38,10 @@ async function fixture(topic?: unknown) {
         }
         if (path.endsWith('/page'))
             return { items: p.record_count ? [{ ...item(), file_refs: p.selection.include_attachments ? item().file_refs : [] }] : [], removed_uids: [], next_index: p.record_count, has_more: false };
-        if (path.endsWith('/batch-sign'))
-            return { items: [{ ...baseFile, method: 'GET', url: 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/original.png?Signature=rotating', headers: {} }] };
+        if (path.endsWith('/batch-sign')) {
+            const host = runtime.config.environment === 'prod' ? 'jotmo-userfiles.oss-cn-hangzhou.aliyuncs.com' : 'jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com';
+            return { items: [{ ...baseFile, method: 'GET', url: `https://${host}/original.png?Signature=rotating`, headers: {} }] };
+        }
         if (path.endsWith('/finish')) {
             if (body.success) {
                 finished++;
@@ -83,10 +85,10 @@ it('writes a readable folder and automatically confirms exactly one complete bac
     expect(r.savedConfirmationRef).toBeUndefined();
     expect(f.version()).toBe(1);
     expect(f.finished()).toBe(1);
-    const content = await readFile(join(f.root, '即我备份-test-11', r.fileName), 'utf8');
+    const content = await readFile(join(f.root, '即我数据备份-测试', r.fileName), 'utf8');
     expect(content).toContain('正文');
     expect(content).toContain(`./${imagePath}`);
-    expect(await readFile(join(f.root, '即我备份-test-11', imagePath))).toEqual(Buffer.from([1, 2, 3]));
+    expect(await readFile(join(f.root, '即我数据备份-测试', imagePath))).toEqual(Buffer.from([1, 2, 3]));
 });
 it('reuses originals across a changed-text delta and subsequent full local repack', async () => {
     const f = await fixture();
@@ -102,7 +104,7 @@ it('reuses originals across a changed-text delta and subsequent full local repac
     expect(third.count).toBe(1);
     expect(f.fetchImpl).toHaveBeenCalledTimes(1);
     expect(f.finished()).toBe(2);
-    expect(await readFile(join(f.root, '即我备份-test-11', third.fileName), 'utf8')).toContain('修改之后');
+    expect(await readFile(join(f.root, '即我数据备份-测试', third.fileName), 'utf8')).toContain('修改之后');
 });
 it('keeps a generated folder recoverable when the saved response is lost, without a second finish', async () => {
     const f = await fixture();
@@ -119,7 +121,7 @@ it('keeps a generated folder recoverable when the saved response is lost, withou
 it('does not confirm a reused attachment that was modified in place', async () => {
     const f = await fixture();
     await f.run();
-    await writeFile(join(f.root, '即我备份-test-11', imagePath), new Uint8Array([9, 9, 9]));
+    await writeFile(join(f.root, '即我数据备份-测试', imagePath), new Uint8Array([9, 9, 9]));
     f.change();
     await expect(f.run({ ...all, mode: 'incremental' })).rejects.toThrow('被修改');
     expect(f.version()).toBe(1);
@@ -130,7 +132,7 @@ it('filters a local date export instead of returning the entire local replica', 
     await f.run();
     const r = await f.run({ ...all, mode: 'dates', startDate: '2026-11-01', endDate: '2026-11-02' });
     expect(r.count).toBe(0);
-    expect(await readFile(join(f.root, '即我备份-test-11', r.fileName), 'utf8')).not.toContain('正文');
+    expect(await readFile(join(f.root, '即我数据备份-测试', r.fileName), 'utf8')).not.toContain('正文');
     expect(f.finished()).toBe(1);
 });
 it('rejects another account and forged paths without sending an export request', async () => {
@@ -174,7 +176,7 @@ it('does not acknowledge a recovered date export whose original file was changed
     const f = await fixture();
     f.loseSaved();
     await expect(f.run({ ...all, mode: 'dates', startDate: '2026-11-04', endDate: '2026-11-04' })).rejects.toBeDefined();
-    await writeFile(join(f.root, '即我备份-test-11', imagePath), new Uint8Array([9, 9, 9]));
+    await writeFile(join(f.root, '即我数据备份-测试', imagePath), new Uint8Array([9, 9, 9]));
     await expect(f.preview()).rejects.toThrow('被修改');
     expect(f.version()).toBe(0);
     expect(f.finished()).toBe(1);
@@ -191,7 +193,7 @@ it('does not treat an equal checkpoint version from a different device as the se
     expect(f.finished()).toBe(1);
 });
 it('preserves the original folder initialization error and releases the owner for a later export', async () => {
-    const f = await fixture(), p = await f.preview(), dir = join(f.root, '即我备份-test-11');
+    const f = await fixture(), p = await f.preview(), dir = join(f.root, '即我数据备份-测试');
     await mkdir(dir);
     await writeFile(join(dir, '.arkme-backup.json'), JSON.stringify({ schema: 1, scope: 'test:12' }));
     const options = { expectedAccountScope: 'test:11', confirmed: true, orderKind: 1, selection: all, previewUid: p.previewUid!, destinationRef: f.destinationRef } as const;
@@ -271,7 +273,7 @@ it('recovers a date export with another attachment option without changing the c
 
 it.each([true, false])('retains current topic names across full, dates, delta and offline exports; attachments=%s', async includeAttachments => {
     const f = await fixture({ topic_uid: 'topic', title: '旧名' }), selection = { ...all, includeAttachments };
-    const content = async (r: { fileName: string }) => readFile(join(f.root, '即我备份-test-11', r.fileName), 'utf8');
+    const content = async (r: { fileName: string }) => readFile(join(f.root, '即我数据备份-测试', r.fileName), 'utf8');
     expect(await content(await f.run(selection))).toContain('主题：旧名\n\n标题\n\n正文');
     f.setTopic({ topic_uid: 'topic', title: '改名 <&> [x]\n# line' });
     const updated = await content(await f.run({ ...selection, mode: 'incremental' }));
@@ -288,12 +290,13 @@ it.each([true, false])('retains current topic names across full, dates, delta an
 });
 
 it('accepts legacy Windows receipt names only inside the original backup root', () => {
-    const root = 'C:\\Backup Folder\\即我备份-test-11';
-    expect(backupDocumentName(root, '导出.md')).toBe('导出.md');
-    expect(backupDocumentName(root, root + '\\导出.md')).toBe('导出.md');
-    for (const value of ['C:\\other\\导出.md', 'D:\\Backup Folder\\即我备份-test-11\\导出.md',
-        '..\\导出.md', 'sub\\导出.md', 'bad:stream.md', 'bad\0.md', 1]) {
-        expect(() => backupDocumentName(root, value)).toThrow('凭据无效');
+    for (const root of ['C:\\Backup Folder\\即我备份-test-11', 'C:\\Backup Folder\\即我数据备份']) {
+        expect(backupDocumentName(root, '导出.md')).toBe('导出.md');
+        expect(backupDocumentName(root, root + '\\导出.md')).toBe('导出.md');
+        for (const value of ['C:\\other\\导出.md', 'D:\\Backup Folder\\即我备份-test-11\\导出.md', 'D:\\Backup Folder\\即我数据备份\\导出.md',
+            '..\\导出.md', 'sub\\导出.md', 'bad:stream.md', 'bad\0.md', 1]) {
+            expect(() => backupDocumentName(root, value)).toThrow('凭据无效');
+        }
     }
     expect(() => backupDocumentName('/tmp/backup', '/tmp/backup/导出.md')).toThrow('凭据无效');
 });
@@ -334,9 +337,9 @@ it('bounds original downloads at four, deduplicates shared files and preserves e
  let active=0,max=0;
  f.fetchImpl.mockImplementation(async()=>{active++;max=Math.max(max,active);try{await new Promise(r=>setTimeout(r,10));return new Response(new Uint8Array([1,2,3]),{headers:{'Content-Length':'3'}})}finally{active--}});
  const result=await f.run();expect(max).toBe(4);expect(active).toBe(0);expect(f.fetchImpl).toHaveBeenCalledTimes(8);
- const receipt=JSON.parse(await readFile(join(f.root,'即我备份-test-11',result.fileName+'.json'),'utf8'));
+ const receipt=JSON.parse(await readFile(join(f.root,'即我数据备份-测试',result.fileName+'.json'),'utf8'));
  expect(receipt.records).toBe(1);expect(receipt.files).toHaveLength(8);
- for(const file of refs)expect(await readFile(join(f.root,'即我备份-test-11',file.backup_path))).toEqual(Buffer.from([1,2,3]));
+ for(const file of refs)expect(await readFile(join(f.root,'即我数据备份-测试',file.backup_path))).toEqual(Buffer.from([1,2,3]));
 });
 
 it('settles concurrent attachment writers before failing and never acknowledges an incomplete export',async()=>{
@@ -386,4 +389,116 @@ it('bounds prepared plans and simultaneous distinct prepares, and clears work on
  const pending=Array.from({length:4},(_,i)=>f.service.preview('test:11',date(20+i),1,undefined,undefined,false).then(()=>false,()=>true));
  await vi.waitFor(()=>expect(signals).toHaveLength(4));await expect(f.service.preview('test:11',date(24),1,undefined,undefined,false)).rejects.toThrow('正在准备其他');
  f.service.dispose();expect(await Promise.all(pending)).toEqual([true,true,true,true]);expect(signals.every(s=>s.aborted)).toBe(true);
+});
+
+it('normalizes picker and opener capability errors into ArkmePluginError without masking aborts or leaking raw details', async () => {
+    const f = await fixture();
+    await f.run();
+    const service = new RecordDirectoryExportService(f.runtime as never);
+
+    service.attach(async () => { throw new Error('当前宿主没有本机目录选择能力，请在桌面客户端导出'); });
+    await expect(service.pick('test:11')).rejects.toMatchObject({
+        code: 'backup-directory-invalid',
+        message: '当前宿主没有本机目录选择能力，请在桌面客户端导出',
+        httpStatus: 409,
+        retryable: false,
+    });
+
+    service.attach(async () => { throw new Error('桌面目录选择配置无效'); });
+    await expect(service.pick('test:11')).rejects.toMatchObject({
+        code: 'backup-directory-invalid',
+        message: '桌面目录选择配置无效',
+        httpStatus: 409,
+        retryable: false,
+    });
+
+    service.attach(async () => { throw new Error('桌面目录选择返回了无效响应'); });
+    await expect(service.pick('test:11')).rejects.toMatchObject({
+        code: 'backup-directory-pick-failed',
+        message: '桌面目录选择返回了无效响应',
+        httpStatus: 502,
+        retryable: true,
+    });
+
+    service.attach(async () => { throw new TypeError('connect ECONNREFUSED 127.0.0.1:54321'); });
+    await expect(service.pick('test:11')).rejects.toMatchObject({
+        code: 'backup-directory-pick-failed',
+        message: '桌面目录选择失败，请重试',
+        httpStatus: 502,
+        retryable: true,
+    });
+
+    const abortedPick = new AbortController();
+    const abortReason = new DOMException('aborted', 'AbortError');
+    service.attach(async signal => { abortedPick.abort(abortReason); signal.throwIfAborted(); return f.root; });
+    await expect(service.pick('test:11', abortedPick.signal)).rejects.toBe(abortReason);
+
+    service.attach(async () => f.root, async () => { throw new Error('当前宿主无法打开文件夹'); });
+    const picked = await service.pick('test:11');
+    await expect(service.open('test:11', picked.destinationRef!)).rejects.toMatchObject({
+        code: 'backup-directory-invalid',
+        message: '当前宿主无法打开文件夹',
+        httpStatus: 409,
+        retryable: false,
+    });
+
+    service.attach(async () => f.root, async () => { throw new Error('spawn /usr/bin/open ENOENT'); });
+    await expect(service.open('test:11', picked.destinationRef!)).rejects.toMatchObject({
+        code: 'backup-directory-open-failed',
+        message: '当前宿主无法打开文件夹',
+        httpStatus: 502,
+        retryable: true,
+    });
+
+    const abortedOpen = new AbortController();
+    service.attach(async () => f.root, async (_p, signal) => { abortedOpen.abort(abortReason); signal.throwIfAborted(); });
+    await expect(service.open('test:11', picked.destinationRef!, abortedOpen.signal)).rejects.toBe(abortReason);
+});
+
+it('seamlessly continues incremental backups and opens existing legacy 即我备份-<env>-<uid> directories without creating a second folder', async () => {
+    const f = await fixture();
+    const legacyDir = join(f.root, '即我备份-test-11');
+    await mkdir(legacyDir);
+    await writeFile(join(legacyDir, '.arkme-backup.json'), JSON.stringify({ schema: 1, scope: 'test:11' }));
+
+    const first = await f.run();
+    expect(await readFile(join(legacyDir, first.fileName), 'utf8')).toContain('正文');
+    expect(await readdir(f.root)).not.toContain('即我数据备份-测试');
+
+    f.change();
+    const preview = await f.preview();
+    expect(preview.localReplica).toBe(true);
+    const second = await f.run({ ...all, mode: 'incremental' });
+    expect(second.count).toBe(1);
+    expect(f.fetchImpl).toHaveBeenCalledTimes(1);
+    expect(await readFile(join(legacyDir, second.fileName), 'utf8')).toContain('修改之后');
+    expect(await readdir(f.root)).not.toContain('即我数据备份-测试');
+
+    const opened: string[] = [];
+    f.service.attach(async () => f.root, async (targetPath) => { opened.push(targetPath); });
+    await f.service.open('test:11', f.destinationRef);
+    expect(opened).toEqual([await realpath(legacyDir)]);
+});
+
+it('creates 即我数据备份 in prod environment and opens the resolved directory path', async () => {
+    const f = await fixture();
+    f.runtime.config.environment = 'prod';
+    const opened: string[] = [];
+    const prodService = new RecordDirectoryExportService(f.runtime as never);
+    prodService.attach(async () => f.root, async (targetPath) => { opened.push(targetPath); });
+    const picked = await prodService.pick('prod:11');
+    const preview = await prodService.preview('prod:11', all, 1, picked.destinationRef);
+    const result = await prodService.run({
+        expectedAccountScope: 'prod:11',
+        confirmed: true,
+        orderKind: 1,
+        selection: all,
+        previewUid: preview.previewUid!,
+        destinationRef: picked.destinationRef!,
+    });
+    const prodDir = join(f.root, '即我数据备份');
+    expect(await readFile(join(prodDir, result.fileName), 'utf8')).toContain('正文');
+    await prodService.open('prod:11', picked.destinationRef!);
+    expect(opened).toEqual([await realpath(prodDir)]);
+    prodService.dispose();
 });

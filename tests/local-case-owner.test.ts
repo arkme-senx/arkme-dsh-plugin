@@ -834,7 +834,12 @@ describe('LocalCaseOwner end-to-end orchestration & Round 2 security guards', ()
     expect(disc.cases[0]!.wifi.ssid).toBeNull()
     expect(disc.cases[0]!.sd.totalBytes).toBeNull()
     expect(disc.cases[0]!.dockedPendants).toEqual([])
+    expect(disc.cases[0]!.telemetryRedacted).toBe(true)
+    expect(disc.cases[0]!.usbScanPending).toBe(false)
     expect(disc.cases[0]!.firmwarePlan?.errorMessage).toContain('环境')
+    const diag = await owner.exportDiagnostics(sim.caseId)
+    expect(diag.telemetryRedacted).toBe(true)
+    expect(diag.usbScanPending).toBe(false)
     await expect(owner.startUpgrade(sim.caseId)).rejects.toThrow(/环境或归属/)
     await owner.close()
   })
@@ -1593,10 +1598,19 @@ describe('LocalCaseOwner end-to-end orchestration & Round 2 security guards', ()
         pendants: [],
       }),
       downloadDeviceFirmwareBinary: dlSpy,
-    }, sim.createProvider(), true, 'r3-hub-ns', { rebootPollIntervalMs: 5, stage2RosterWaitMs: 50 })
+    }, sim.createProvider(), true, 'r3-hub-ns', {
+      rebootPollIntervalMs: 5,
+      stage2RosterWaitMs: 50,
+      powerSettleStepMs: 5,
+      statusSettleBudgetMs: 25,
+    })
 
     const disc = await owner.discover()
     expect(disc.cases[0]!.firmwarePlan?.allPendantsUpToDate).toBe(false)
+    expect(disc.cases[0]!.usbScanPending).toBe(true)
+    const hubDiag = await owner.exportDiagnostics(sim.caseId)
+    expect(hubDiag.usbScanPending).toBe(true)
+    expect(hubDiag.telemetryRedacted).toBe(false)
     await owner.startUpgrade(sim.caseId)
     const res = await waitForUpgradeDone(owner, sim.caseId)
     expect(res.upgradeJob?.state).toBe('blocked')
@@ -2253,7 +2267,12 @@ describe('LocalCaseOwner end-to-end orchestration & Round 2 security guards', ()
         }
       },
       downloadDeviceFirmwareBinary: async () => builtPendantV1.binary,
-    }, sim3.createProvider(), true, 'r5-e8008-ns', { rebootPollIntervalMs: 5, stage2RosterWaitMs: 60 })
+    }, sim3.createProvider(), true, 'r5-e8008-ns', {
+      rebootPollIntervalMs: 5,
+      stage2RosterWaitMs: 60,
+      powerSettleStepMs: 5,
+      statusSettleBudgetMs: 25,
+    })
 
     // Post-commit E8008 -> retains health_unconfirmed checkpoint & converges via FW_VERIFY -> OK
     // (also verify scan-incomplete gate on recovery refresh!)
@@ -2264,10 +2283,10 @@ describe('LocalCaseOwner end-to-end orchestration & Round 2 security guards', ()
     expect(afterE8008.upgradeJob?.errorCode).toBe('E8008')
     expect(afterE8008.dockedPendants[0]?.healthWarning?.errorCode).toBe('E8008')
 
-    // Refresh while usbScanPending=true: FW_VERIFY -> OK clears warning, but job stays PENDANT_SCAN_INCOMPLETE!
+    // Refresh while usbScanPending=true persists past settle budget: FW_VERIFY -> OK clears warning, but job stays PENDANT_SCAN_INCOMPLETE!
     sim3.pendants[0]!.hash = builtPendantV1.imageHash
     sim3.verifyOverrideCode = null
-    sim3.usbScanPendingPolls = 1
+    sim3.usbScanPendingPolls = 10
     const afterVerifyWhileScanning = await owner3.refresh(sim3.caseId)
     expect(afterVerifyWhileScanning.cases[0]?.dockedPendants[0]?.healthWarning).toBeUndefined()
     expect(afterVerifyWhileScanning.cases[0]?.upgradeJob?.state).toBe('blocked')
@@ -2418,5 +2437,139 @@ describe('LocalCaseOwner end-to-end orchestration & Round 2 security guards', ()
     expect(done2.upgradeJob?.state).toBe('failed')
     expect(done2.upgradeJob?.detail).toContain('尚未完成稳定性确认')
     await owner2.close()
+  })
+
+  it('Stage 2 pre-flash survives CHARGE_V1_3 Mux bay switch (>500ms) and upgrades 2nd parked pendant whose observed_age_s exceeded 15s during 1st flash', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'local-case-mux-stage2-'))
+    tempDirs.push(dir)
+
+    const builtP1 = buildTestMcubootImage({ profile: 'JW_REC_V4', version: [2, 5, 3] })
+    const p1Sha = createHash('sha256').update(builtP1.binary).digest('hex')
+    const serial1 = '7795917A60FC1699'
+    const serial2 = '94FD7F7E57BACD2A'
+
+    const sim = new SimulatedChargingCase({
+      caseId: 'case_90da727096bc',
+      environment: 'test',
+      modernRuntime: true,
+      activeVersion: '1.3.7',
+      newPendantVersion: '2.5.3',
+      newPendantHash: builtP1.imageHash,
+    })
+    sim.pendants = [
+      { serial: serial1, version: '2.5.2', hash: 'aa'.repeat(32), recovery: false },
+      { serial: serial2, version: '2.5.2', hash: 'bb'.repeat(32), recovery: false },
+    ]
+
+    let downloadCalls = 0
+    let secondPendantParkedStalePolls = 0
+    const origOpen = sim.createProvider().open
+    const muxProvider: CaseSerialProvider = {
+      list: async () => [sim.port],
+      open: async (p, b) => {
+        const tr = await origOpen(p, b)
+        const origRead = tr.readChunk.bind(tr)
+        return {
+          ...tr,
+          async readChunk(timeoutMs, sig) {
+            const chunk = await origRead(timeoutMs, sig)
+            const text = chunk.toString('utf8')
+            if (secondPendantParkedStalePolls > 0 && text.includes('CASE: ')) {
+              // Simulate bay 2 still parked (observed_age_s=45 > 15 -> fresh=false) while bay 1 just finished flashing!
+              return Buffer.from(
+                text.replace(/CASE: (\{[^\r\n]+\})/, (_m, rawJson: string) => {
+                  const doc = JSON.parse(rawJson) as { recorders?: Array<Record<string, unknown>> }
+                  if (Array.isArray(doc.recorders)) {
+                    for (const rec of doc.recorders) {
+                      if (rec.serial === serial2) {
+                        rec.usb_live = false
+                        rec.observed_age_s = 45
+                      }
+                    }
+                  }
+                  return `CASE: ${JSON.stringify(doc)}`
+                }),
+                'utf8',
+              )
+            }
+            return chunk
+          },
+        }
+      },
+    }
+
+    const owner = new LocalCaseOwner(dir, {
+      recordingImportUserId: async () => 1998,
+      deviceEnvironment: () => 'test',
+      requestDeviceUsbFirmwarePlan: async body => {
+        const proof = body.case_proof as { proof_nonce: string }
+        return {
+          environment: 'test',
+          case_id: sim.caseId,
+          case_ota_proto: 2,
+          case: { device_id: sim.caseId, action: 'up_to_date', available: false, current_version: '1.3.7', image_index: 0 },
+          pendants: sim.pendants.map(p => ({
+            pendant_key: computeUsbPlanPendantKey(sim.caseId, proof.proof_nonce, p.serial),
+            short_id: p.serial.slice(-4),
+            action: p.version === '2.5.3' ? 'up_to_date' : 'upgrade_uart_runtime',
+            available: p.version !== '2.5.3',
+            target_version: '2.5.3',
+            target_display_version: '2.5.3',
+            size: builtP1.binary.length,
+            sha256: p1Sha,
+            image_hash: builtP1.imageHash,
+            download_token: `tok-${p.serial.slice(-4)}`,
+            image_index: 0,
+          })),
+        }
+      },
+      downloadDeviceFirmwareBinary: async () => {
+        downloadCalls++
+        if (downloadCalls === 1) {
+          // Simulate a 4-poll Mux switch (> old 3-poll limit!) right before 1st pendant flash
+          sim.usbScanPendingPolls = 4
+        } else if (downloadCalls === 2) {
+          // Simulate bay 2 still parked with observed_age_s=45 (>15s) right after 1st pendant finished
+          secondPendantParkedStalePolls = 1
+        }
+        return builtP1.binary
+      },
+    }, muxProvider, true, 'mux-stage2-ns', {
+      rebootPollIntervalMs: 5,
+      stage2RosterWaitMs: 80,
+      powerSettleStepMs: 5,
+      statusSettleBudgetMs: 120,
+      preFlashScanWaitMs: 120,
+      preFlashPollIntervalMs: 5,
+    })
+
+    const disc = await owner.discover()
+    expect(disc.cases[0]!.dockedPendants).toHaveLength(2)
+    expect(disc.cases[0]!.dockedPendants.every(p => p.plan?.action === 'upgrade_uart_runtime')).toBe(true)
+
+    await owner.startUpgrade(sim.caseId)
+    // Once 2nd pendant FW_BLE_BEGIN is dispatched, clear stale-parked injection so final refresh sees both fresh
+    const checkDone = async () => {
+      const done = await waitForUpgradeDone(owner, sim.caseId)
+      return done
+    }
+    const timer = setInterval(() => {
+      if (sim.uartCommands.some(c => c.includes(`FW_BLE_BEGIN recorder`) && c.includes(serial2))) {
+        secondPendantParkedStalePolls = 0
+      }
+    }, 5)
+    try {
+      const done = await checkDone()
+      expect(done.upgradeJob?.state).toBe('completed')
+      expect(done.upgradeJob?.pendantResults).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ shortId: '1699', status: 'succeeded' }),
+          expect.objectContaining({ shortId: 'CD2A', status: 'succeeded' }),
+        ]),
+      )
+    } finally {
+      clearInterval(timer)
+    }
+    await owner.close()
   })
 })

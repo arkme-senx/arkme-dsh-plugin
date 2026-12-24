@@ -143,8 +143,10 @@ export interface DesktopMiniAppConversationContext {
   kind: MiniAppConversationKind
   chatSessionUid?: string
   teamSide?: 'team' | 'external'
+  title?: string
   titleHint?: string
   sourceRef?: string
+  readingDate?: string
   isStandaloneEntry?: boolean
 }
 

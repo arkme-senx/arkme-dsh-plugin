@@ -41,6 +41,7 @@ import type {} from '@deepseek-ai/dsh-llm'
 import Schema from '@deepseek-ai/schemastery'
 
 export { createOpenClawCliAdapter } from './openclaw/index.js'
+import { AntigravityRemoteDispatchController } from './antigravity-remote-dispatch.js'
 import { createOpenClawCliAdapter, createOpenClawCommandRunner, createOpenClawFileSecretStore, createOpenClawProvisioner } from './openclaw/index.js'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import { registerDSHAgentInputRecordSync } from './dsh-agent-input-sync.js'
@@ -645,6 +646,30 @@ export function apply(ctx: Context, config: Config): void {
     chatArchiveBridge: createDesktopChatArchiveBridge(service),
     systemAccountBridge: createDesktopSystemAccountBridge(service),
     resolveCommonGroupTarget: (target, signal) => service.resolveCommonGroupMiniAppTarget(target, signal),
+    loadBoundConversationStats: async ({ conversationContext, timezone, timezoneOffsetMillis, startDate, endDate }, signal) => {
+      const sourceRef = conversationContext.sourceRef?.trim() ?? ''
+      if (!sourceRef) {
+        throw new ArkmePluginError('miniapp-conversation-ref-invalid', '缺少有效的对话引用', false, 400)
+      }
+      const page = await service.calendarChatStatistics({
+        sourceRef,
+        timezone,
+        timezoneOffsetMillis,
+        ...(signal ? { signal } : {}),
+      })
+      const filteredDays = page.days
+        .filter((day) => day.count > 0 && (!startDate || day.bucketDate >= startDate) && (!endDate || day.bucketDate <= endDate))
+        .map((day) => ({ date: day.bucketDate, count: day.count }))
+      const messageCount = filteredDays.reduce((acc, day) => acc + day.count, 0)
+      return {
+        session_kind: conversationContext.kind === 'group' ? 'group' : 'direct',
+        message_count: messageCount,
+        active_days: filteredDays.length,
+        // Preserve server all-time mutual_active_days when unfiltered (parity with iOS localChatStatsProvider).
+        mutual_active_days: !startDate && !endDate ? (page.mutualActiveDays ?? 0) : 0,
+        daily_data: filteredDays,
+      }
+    },
   })
   service.accountScope.subscribe(() => {
     miniAppDesktopRuntime.purgeSessionsForAccountSwitch()
@@ -998,6 +1023,42 @@ export function apply(ctx: Context, config: Config): void {
   const localRecorder = new LocalRecorderOwner(join(stateDirectory, 'local-recorders'), service, undefined, undefined, `${config.environment}:${config.audioBaseUrl}`)
   const localCase = new LocalCaseOwner(join(stateDirectory, 'local-cases'), service, undefined, undefined, `${config.environment}:${config.deviceBaseUrl ?? ''}`)
   ctx.effect(() => service.accountScope.subscribe(() => { localRecorder.cancelActive(); localCase.cancelActive() }), 'dsh-arkme: recorder account lifetime')
+  const antigravityRemoteController = new AntigravityRemoteDispatchController({
+    environment: config.environment,
+    stateDirectory,
+    teamBaseUrl: config.teamBaseUrl,
+    allowNonLoopback: config.allowNonLoopback,
+    logger: ctx.logger,
+    service: {
+      currentAccountScope: async () => {
+        const session = await sessionStore.read()
+        if (!session || !Number.isSafeInteger(session.userId) || session.userId <= 0) return undefined
+        return { scope: `${config.environment}:${String(session.userId)}`, userId: session.userId }
+      },
+      resolveAccessToken: async () => (await service.resolveManagedAccessCredential()).reveal(),
+      listBots: opts => service.listBots(opts),
+      createBot: (input, opts) => service.createBot(input, opts),
+      manageBotProfile: (botRef, opts) => service.manageBotProfile(botRef, opts),
+      revealManagedBotToken: (botRef, opts) => service.revealManagedBotToken(botRef, opts),
+      openBotPrivateChat: async (botRef, signal) => {
+        await service.openBotPrivateChat(botRef, { ...(signal === undefined ? {} : { signal }) })
+      },
+      sendUserMessageToBot: async (botRef, content, signal) => {
+        await service.openBotPrivateChat(botRef, { ...(signal === undefined ? {} : { signal }) })
+        await service.sendBotPrivateChatMessage(botRef, content, { ...(signal === undefined ? {} : { signal }) })
+      },
+    },
+  })
+  ctx.effect(() => {
+    void antigravityRemoteController.reconcileActiveAccount().catch(() => undefined)
+    const unsubscribe = service.accountScope.subscribe(() => {
+      void antigravityRemoteController.reconcileActiveAccount().catch(() => undefined)
+    })
+    return () => {
+      unsubscribe()
+      antigravityRemoteController.dispose()
+    }
+  }, 'dsh-arkme: Antigravity remote dispatch bridge')
   const handler = createArkmeHostApi(service, {
     localRecorder,
     localCase,
@@ -1025,6 +1086,7 @@ export function apply(ctx: Context, config: Config): void {
     },
     desktopQuarantine,
     openApiMcpController,
+    antigravityRemoteController,
     teamService,
     openDocsExternalUrl: launchSystemBrowserUrl,
   })

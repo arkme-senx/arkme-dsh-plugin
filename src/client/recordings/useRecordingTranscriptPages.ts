@@ -38,7 +38,8 @@ export function useRecordingTranscriptPages(
   }, [page?.viewRef])
 
   const read = useCallback(async (first?: ArkmeRecordingTranscriptPage, refresh = false, callerSignal?: AbortSignal,
-    budget: ViewRecoveryBudget = { remaining: 2 }, force = false): Promise<ArkmeRecordingTranscriptPage | undefined> => {
+    budget: ViewRecoveryBudget = { remaining: 2 }, force = false,
+    beforePublish?: (page: ArkmeRecordingTranscriptPage) => boolean | void): Promise<ArkmeRecordingTranscriptPage | undefined> => {
     const requestedOwner = currentScope.current
     callerSignal?.throwIfAborted()
     while (active.current !== undefined) {
@@ -117,6 +118,7 @@ export function useRecordingTranscriptPages(
           }
         }
         ensureCurrent()
+        if (beforePublish && beforePublish(merged) === false) return undefined
         setUpdating(false)
         latest.current = merged; publishedView.current = merged.viewRef; publish.current(merged)
         return merged
@@ -136,7 +138,12 @@ export function useRecordingTranscriptPages(
   }, [])
 
   const next = useCallback(() => read(), [read])
-  const refresh = useCallback((first: ArkmeRecordingTranscriptPage, signal?: AbortSignal, force = false) => read(first, true, signal, undefined, force), [read])
+  const refresh = useCallback((
+    first: ArkmeRecordingTranscriptPage,
+    signal?: AbortSignal,
+    force = false,
+    beforePublish?: (page: ArkmeRecordingTranscriptPage) => boolean | void,
+  ) => read(first, true, signal, undefined, force, beforePublish), [read])
   const through = useCallback(async (time?: number, signal?: AbortSignal, shared = false): Promise<ArkmeRecordingTranscriptPage | undefined> => {
     signal?.throwIfAborted()
     const owner = currentScope.current
