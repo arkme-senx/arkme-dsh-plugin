@@ -3132,6 +3132,13 @@ USB 供电正常|USB power connected
 正在升级在仓吊坠|Upgrading docked pendants
 正在升级至最新正式版|Upgrading to the latest release
 正在自动完成固件升级与核验，完成前请保持 USB 连接与供电。|Upgrading and verifying firmware automatically. Keep USB and power connected until it finishes.
+设备维护|Maintenance
+设备诊断|Diagnostics
+导出脱敏运行状态与日志，用于问题排查|Export redacted device status and logs for troubleshooting
+可更新|Update
+吊坠可更新|Pendant update
+有新固件|Update available
+跳转到固件更新|Jump to firmware update
 执行|Run
 思考|Think
 自动|Auto

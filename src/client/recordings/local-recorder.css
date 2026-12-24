@@ -114,7 +114,9 @@
 .arkme-case-firmware.is-upgrade,.arkme-case-firmware.is-running{border-color:color-mix(in srgb,var(--rec-blue) 26%,var(--rec-border));background:linear-gradient(180deg,color-mix(in srgb,var(--rec-blue) 4%,var(--rec-base)),var(--rec-base) 70%)}
 .arkme-case-firmware.is-err{border-color:color-mix(in srgb,var(--case-err) 26%,var(--rec-border))}
 .arkme-case-upgrade-head{display:flex;align-items:flex-start;gap:14px;flex-wrap:wrap}
+.arkme-case-upgrade-head.is-compact{align-items:center}
 .arkme-case-fw-emblem{width:38px;height:38px;border-radius:12px;flex-shrink:0;display:flex;align-items:center;justify-content:center;background:color-mix(in srgb,var(--rec-text) 6%,transparent);color:var(--rec-secondary)}
+.arkme-case-fw-emblem.is-compact{width:34px;height:34px;border-radius:10px}
 .arkme-case-fw-emblem.is-ok{background:color-mix(in srgb,var(--case-ok) 13%,transparent);color:color-mix(in srgb,var(--case-ok) 82%,var(--rec-text))}
 .arkme-case-fw-emblem.is-upgrade,.arkme-case-fw-emblem.is-running{background:color-mix(in srgb,var(--rec-blue) 12%,transparent);color:var(--rec-blue)}
 .arkme-case-fw-emblem.is-warn{background:color-mix(in srgb,var(--case-warn) 13%,transparent);color:color-mix(in srgb,var(--case-warn) 82%,var(--rec-text))}
@@ -122,6 +124,8 @@
 .arkme-case-upgrade-copy{flex:1;min-width:240px;display:flex;flex-direction:column;gap:4px;padding-top:1px}
 .arkme-case-upgrade-title-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .arkme-case-upgrade-title-row>strong{font-size:15px;font-weight:640;letter-spacing:-.01em}
+.arkme-case-upgrade-head.is-compact .arkme-case-upgrade-title-row>strong{font-size:14px;font-weight:600}
+.arkme-case-upgrade-head.is-compact .arkme-case-muted{font-size:12.5px}
 .arkme-case-version-flow{display:inline-flex;align-items:center;gap:5px;padding:1px 9px;border-radius:999px;font-size:12px;font-variant-numeric:tabular-nums;background:color-mix(in srgb,var(--rec-blue) 10%,transparent);color:color-mix(in srgb,var(--rec-blue) 82%,var(--rec-text))}
 .arkme-case-version-flow strong{font-weight:680}
 .arkme-case-release-notes{margin-top:8px!important;padding:2px 0 2px 12px;border-left:2px solid color-mix(in srgb,var(--rec-blue) 30%,var(--rec-border));font-size:12.5px;line-height:1.6;color:var(--rec-text);white-space:pre-wrap}
@@ -129,7 +133,6 @@
 .arkme-rec-panel button.arkme-rec-button.arkme-case-upgrade-cta{display:inline-flex;align-items:center;gap:7px;align-self:center;padding:8px 16px;min-height:36px;border-radius:10px;font-weight:600}
 .arkme-rec-panel button.arkme-rec-button.arkme-case-upgrade-cta:disabled{opacity:.55}
 .arkme-case-live-dot{width:8px;height:8px;border-radius:50%;background:var(--rec-blue);animation:arkme-case-pulse 1.2s ease-in-out infinite}
-.arkme-case-live-dot.is-inverse{width:7px;height:7px;background:#fff}
 .arkme-case-verified-receipt{margin-top:16px;padding-top:14px;border-top:1px solid color-mix(in srgb,var(--rec-border) 70%,transparent);display:flex;flex-direction:column;gap:10px}
 .arkme-case-verified-receipt-line{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px;color:var(--rec-secondary)}
 .arkme-case-verified-receipt-line strong{color:color-mix(in srgb,var(--case-ok) 82%,var(--rec-text));font-weight:600}
@@ -188,9 +191,21 @@
 .arkme-case-restricted h3{margin:0;font-size:16px;font-weight:640;letter-spacing:-.01em}
 .arkme-case-restricted p{max-width:520px;font-size:13px;line-height:1.65}
 .arkme-case-restricted p+p{margin-top:2px}
+.arkme-case-restricted-diag{margin-top:10px}
+
+/* Hero anchor to bottom firmware update + grouped bottom maintenance card */
+.arkme-rec-panel button.arkme-case-update-jump{display:inline-flex;align-items:center;gap:4px;margin-left:4px;padding:1px 8px;border:0;border-radius:999px;font-size:11.5px;font-weight:600;line-height:1.6;cursor:pointer;background:color-mix(in srgb,var(--rec-blue) 11%,transparent);color:color-mix(in srgb,var(--rec-blue) 84%,var(--rec-text));transition:background-color 140ms ease}
+.arkme-rec-panel button.arkme-case-update-jump:hover{background:color-mix(in srgb,var(--rec-blue) 18%,transparent)}
+.arkme-case-maintenance{overflow:hidden}
+.arkme-case-maint-row{padding:16px 20px}
+.arkme-case-maint-row.is-compact,.arkme-case-diag-row{padding:14px 20px}
+.arkme-case-maint-row+.arkme-case-maint-row{border-top:1px solid color-mix(in srgb,var(--rec-border) 72%,transparent)}
+.arkme-case-firmware-row.is-upgrade{background:linear-gradient(180deg,color-mix(in srgb,var(--rec-blue) 4%,var(--rec-base)),var(--rec-base) 85%)}
+.arkme-case-maint-status{align-self:center;margin-left:auto}
+.arkme-rec-panel button.arkme-rec-button.arkme-case-maint-btn{align-self:center;padding:6px 12px;min-height:30px;font-size:12.5px}
 
 @media(max-width:900px){.arkme-rec-body.is-single .arkme-rec-detail{padding:22px 20px 32px}.arkme-case-status{grid-template-columns:1fr}.arkme-case-status-cell+.arkme-case-status-cell{border-left:0;border-top:1px solid color-mix(in srgb,var(--rec-border) 70%,transparent)}.arkme-case-bays{grid-template-columns:1fr}.arkme-case-stepper{grid-template-columns:repeat(2,minmax(0,1fr))}.arkme-rec-switcher{max-width:200px}}
-@media(max-width:700px){.arkme-rec-ghost>span{display:none}.arkme-rec-header-divider{display:none}.arkme-case-hero-identity h2{font-size:20px}}
+@media(max-width:700px){.arkme-rec-header .arkme-rec-ghost>span{display:none}.arkme-rec-header-divider{display:none}.arkme-case-hero-identity h2{font-size:20px}}
 .arkme-case-status.is-stale .arkme-case-status-value strong{color:var(--rec-secondary)}
 .arkme-case-bay.is-unpowered{background:color-mix(in srgb,var(--case-warn) 5%,var(--rec-base));box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--case-warn) 20%,transparent)}
 .arkme-case-identity-note{display:flex;align-items:flex-start;gap:9px;padding:12px 16px;border-radius:12px;font-size:13px;line-height:1.6;color:var(--rec-secondary);background:color-mix(in srgb,var(--rec-text) 3%,var(--rec-base));border:1px solid var(--case-card-border)}

@@ -442,6 +442,7 @@ describe('LocalRecorderPanel charging case & docked pendants workspace', () => {
     expect(uiText).not.toContain('电量与供电')
     expect(uiText).not.toContain('槽位')
     expect(findButton('刷新状态').props.disabled).toBe(false)
+    expect(findButton('导出诊断').props.disabled).toBe(false)
   })
 
   it('maps pendants onto physical bays without claiming unproven bay numbers and keeps unknown telemetry quiet and honest', async () => {
@@ -739,5 +740,77 @@ describe('LocalRecorderPanel charging case & docked pendants workspace', () => {
     expect(offlineText).toContain('充电盒已是最新，上次在仓扫描未完成')
     expect(offlineText).toContain('上次连接时在仓吊坠扫描尚未完成')
     expect(offlineText).not.toContain('正在扫描在仓吊坠')
+  })
+
+  it('places firmware & diagnostics in bottom maintenance by default with a hero jump cue, and promotes active/failed/blocked jobs above status', async () => {
+    const sectionOrder = () =>
+      renderer!.root
+        .findAll(node => node.type === 'section' && typeof node.props['aria-label'] === 'string' && node.props['aria-label'] !== '本地设备')
+        .map(node => String(node.props['aria-label']))
+
+    // 1. Update available (idle): status -> docked pendants -> maintenance at bottom, plus hero jump cue.
+    mocks.call.mockResolvedValue(caseSnapshot())
+    await act(async () => {
+      renderer = create(<LocalRecorderPanel mediaPath="/arkme-self/api/media" onClose={() => {}} onShowImports={() => {}} />)
+    })
+    expect(sectionOrder()).toEqual(['设备状态', '在仓吊坠', '设备维护'])
+    const jump = findButton('跳转到固件更新')
+    expect(jump).toBeDefined()
+    expect(jump.props['data-arkme-hover']).toBe('none')
+    expect(JSON.stringify(renderer!.toJSON())).toContain('可更新 1.4.2')
+
+    // 2. Running job: firmware section promotes above status, hero jump cue hides, diagnostics stays in maintenance.
+    await act(async () => renderer?.unmount())
+    mocks.call.mockResolvedValue(
+      caseSnapshot({
+        upgradeJob: {
+          state: 'running',
+          stage: 'flashing_case',
+          doNotUnplug: true,
+          progressPct: 38,
+          currentStepLabel: '正在写入充电盒固件',
+          detail: '已写入 1.0 MB / 2.6 MB',
+          targetCaseDisplayVersion: '1.4.2',
+          caseDone: false,
+          pendantResults: [],
+          startedAtMillis: 1_700_000_000_000,
+          updatedAtMillis: 1_700_000_005_000,
+          errorCode: null,
+        },
+      }),
+    )
+    await act(async () => {
+      renderer = create(<LocalRecorderPanel mediaPath="/arkme-self/api/media" onClose={() => {}} onShowImports={() => {}} />)
+    })
+    expect(sectionOrder()).toEqual(['固件更新', '设备状态', '在仓吊坠', '设备维护'])
+    expect(findButton('跳转到固件更新')).toBeUndefined()
+    expect(findButton('导出诊断').props.disabled).toBe(false)
+
+    // 3. Failed job: stays promoted above status so error detail and retry CTA remain in first viewport.
+    await act(async () => renderer?.unmount())
+    mocks.call.mockResolvedValue(
+      caseSnapshot({
+        upgradeJob: {
+          state: 'failed',
+          stage: 'error',
+          doNotUnplug: false,
+          progressPct: 20,
+          currentStepLabel: '充电盒固件写入失败',
+          detail: '供电不足，请接通稳定 USB 电源后重试。',
+          targetCaseDisplayVersion: '1.4.2',
+          caseDone: false,
+          pendantResults: [],
+          startedAtMillis: 1_700_000_000_000,
+          updatedAtMillis: 1_700_000_005_000,
+          errorCode: 'E8007',
+        },
+      }),
+    )
+    await act(async () => {
+      renderer = create(<LocalRecorderPanel mediaPath="/arkme-self/api/media" onClose={() => {}} onShowImports={() => {}} />)
+    })
+    expect(sectionOrder()).toEqual(['固件更新', '设备状态', '在仓吊坠', '设备维护'])
+    expect(findButton('一键升级至最新固件').props.disabled).toBe(false)
+    expect(findButton('跳转到固件更新')).toBeUndefined()
   })
 })
