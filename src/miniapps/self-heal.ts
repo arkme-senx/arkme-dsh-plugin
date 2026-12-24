@@ -124,6 +124,7 @@ const DEFAULT_PERMISSION_REASONS: Record<MiniAppPermissionScope, string> = {
   'recording:read': '只读查询已授权范围内的录音与转写',
   'call:read': '只读查询已授权范围内的通话与转写',
   'chat:read': '只读查询已授权范围内的聊天记录与统计',
+  'chat:common_groups.read': '读取当前对话双方的共同群聊列表（不读取聊天消息）',
   'room:session': '加入多人房间、管理座位与房主控制',
   'room:state': '在多人房间内同步对局与协作状态',
   'conversation:mount': '在所选对话中挂载小程序入口与协作空间',

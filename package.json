@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.149",
+  "version": "3.0.150",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.149 更新",
-      "summary": "release: conversation calendar v2 & statistics v1 sidebar miniapps (fix CI calendar tests & readingDate sync)",
-      "publishedAt": "2026-12-24T04:41:55.401Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.149"
+      "title": "Arkme 插件 3.0.150 更新",
+      "summary": "fix(miniapps): guard window listeners in Node test renderer & align subtree cursor assertion",
+      "publishedAt": "2026-12-24T06:17:03.654Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.150"
     },
     "localHistory": {
       "version": 1

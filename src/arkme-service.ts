@@ -2452,6 +2452,84 @@ recordingAnalysisV1: true,
     void this.conversationDirectoryVisibility.restoreSource(source).catch(() => undefined)
     return { kind: 'source', source }
   }
+
+  async resolveConversationMiniAppContext(
+    input:
+      | { kind: 'direct'; sourceRef: string; titleHint?: string }
+      | { kind: 'team_channel'; conversationRef: string; teamSide?: 'team' | 'external'; titleHint?: string },
+    signal?: AbortSignal,
+  ): Promise<import('./miniapps/types.js').DesktopMiniAppConversationContext> {
+    signal?.throwIfAborted()
+    const session = await this.runtime.requireSession()
+    signal?.throwIfAborted()
+    const titleHint = input.titleHint?.trim() || undefined
+    if (input.kind === 'direct') {
+      const sourceRef = input.sourceRef.trim()
+      if (!sourceRef) {
+        throw new ArkmePluginError('miniapp-conversation-invalid', '缺少私聊对话标识', false, 400)
+      }
+      const opened = await this.source.openSourceRef(sourceRef, session.userId)
+      signal?.throwIfAborted()
+      if (opened.kind !== 'private_chat' || opened.groupDelegation) {
+        throw new ArkmePluginError('miniapp-conversation-unsupported', '仅私聊对话支持该上下文', false, 403)
+      }
+      const uid = (opened.ownerRef ?? '').trim()
+      if (!uid) {
+        throw new ArkmePluginError('miniapp-conversation-invalid', '私聊会话标识无效', false, 400)
+      }
+      return {
+        kind: 'direct',
+        chatSessionUid: uid,
+        sourceRef,
+        ...(titleHint ? { titleHint } : opened.displayName ? { titleHint: opened.displayName } : {}),
+      }
+    }
+    const conversationRef = input.conversationRef.trim()
+    if (!conversationRef) {
+      throw new ArkmePluginError('miniapp-conversation-invalid', '缺少团队通道标识', false, 400)
+    }
+    const resolved = await this.teamApp.resolveConversation(conversationRef, session.userId)
+    signal?.throwIfAborted()
+    if (input.teamSide && input.teamSide !== resolved.side) {
+      throw new ArkmePluginError('miniapp-conversation-side-mismatch', '团队通道身份侧不匹配', false, 403)
+    }
+    return {
+      kind: 'team_channel',
+      chatSessionUid: `team_conv:${resolved.conversation_uid}`,
+      teamSide: resolved.side,
+      sourceRef: conversationRef,
+      ...(titleHint ? { titleHint } : {}),
+    }
+  }
+
+  async resolveCommonGroupMiniAppTarget(
+    target: import('./miniapps/types.js').DesktopMiniAppCommonGroupTarget,
+    signal?: AbortSignal,
+  ): Promise<ArkmeSourceItem> {
+    const session = await this.runtime.requireSession()
+    const chatSessionUid = (target.chatSessionUid ?? '').trim()
+    const title = (target.title ?? '').trim() || '群聊'
+    if (!chatSessionUid) {
+      throw new ArkmePluginError('common-group-invalid', '缺少目标群聊标识', false, 400)
+    }
+    if (target.hasPersonalMembership || target.accessMode === 'personal') {
+      const sourceRef = await this.source.sealSourceRef(session.userId, 'group_chat', chatSessionUid, title)
+      return await this.openDirectoryGroupChat(sourceRef, signal)
+    }
+    if (target.accessMode === 'team_delegated' && target.teamDelegation?.team_id) {
+      const delegated = await this.teamApp.resolveDelegatedTeamGroupSource(
+        target.teamDelegation.team_id,
+        chatSessionUid,
+        signal,
+      )
+      if (!delegated) {
+        throw new ArkmePluginError('common-group-not-found', '你已不在该群聊或团队委托访问已失效', false, 404)
+      }
+      void this.conversationDirectoryVisibility.restoreSource(delegated).catch(() => undefined)
+      return delegated
+    }
+    throw new ArkmePluginError('common-group-not-found', '无法打开该共同群聊', false, 404)
+  }
   async unmarkedSpeakerOptions(candidateRef: string, signal?: AbortSignal): Promise<ArkmeUnmarkedSpeakerOptions> { return await this.unmarkedSpeaker.markOptions(candidateRef, signal) }
   async retryUnmarkedSpeakerInference(candidateRef: string, signal?: AbortSignal): Promise<ArkmeUnmarkedSpeakerInferenceRetry> { return await this.unmarkedSpeaker.retryInference(candidateRef, signal) }
   async unmarkedSpeakerSegments(candidateRef: string, options: { cursor?: string; limit?: number; signal?: AbortSignal } = {}): Promise<ArkmeUnmarkedSpeakerSegmentPage> { return await this.unmarkedSpeaker.segments(candidateRef, options) }

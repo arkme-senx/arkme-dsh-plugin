@@ -209,6 +209,9 @@ export interface ArkmeMiniAppOpenRequest {
   systemSlug?: string
   version?: string
   launchParams?: Record<string, string>
+  conversationContext?:
+    | { kind: 'direct'; sourceRef: string; titleHint?: string }
+    | { kind: 'team_channel'; conversationRef: string; teamSide?: 'team' | 'external'; titleHint?: string }
   singleInstance?: boolean
   launchTeamRef?: string
   launchTeamHint?: MiniAppLaunchTeamHint
@@ -348,6 +351,7 @@ export class ArkmeUiController {
         ...(systemSlug ? { systemSlug } : {}),
         ...(version ? { version } : {}),
         ...(request.launchParams === undefined ? {} : { launchParams: { ...request.launchParams } }),
+        ...(request.conversationContext === undefined ? {} : { conversationContext: { ...request.conversationContext } }),
         ...(request.singleInstance === true ? { singleInstance: true } : {}),
         ...(launchTeamRef ? { launchTeamRef } : {}),
         ...(launchTeamHint === undefined ? {} : { launchTeamHint: { ...launchTeamHint } }),

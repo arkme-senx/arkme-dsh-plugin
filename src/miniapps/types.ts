@@ -1,9 +1,10 @@
 // PARITY_SPEC: docs/feature-parity/miniapp-desktop-responsive.md (跨端对齐必读：display.layout 宽屏自适应声明、布局快照与跨端契约)
 // PARITY_SPEC: docs/feature-parity/miniapp-notifications.md (跨端对齐必读：notification:send 强制可选、SDK 协议与防骚扰配额红线)
+// PARITY_SPEC: docs/feature-parity/common-groups-miniapp.md (跨端对齐必读：桥接版本 2.6.0、team_channel 与 chat:common_groups.read 契约)
 export const ARKME_MINIAPP_FORMAT = 'arkme-miniapp' as const
 export const ARKME_MINIAPP_FORMAT_VERSION = 1 as const
 export const ARKME_MINIAPP_SCHEME = 'arkme-mp' as const
-export const DESKTOP_MINIAPP_BRIDGE_VERSION = '2.5.0' as const
+export const DESKTOP_MINIAPP_BRIDGE_VERSION = '2.6.0' as const
 
 export type MiniAppPrivacyTier = 'standard' | 'strict_isolated'
 
@@ -96,6 +97,7 @@ export type MiniAppPermissionScope =
   | 'recording:read'
   | 'call:read'
   | 'chat:read'
+  | 'chat:common_groups.read'
   | 'room:session'
   | 'room:state'
   | 'conversation:mount'
@@ -134,8 +136,36 @@ export interface MiniAppTeamStorageDecl {
   collections?: MiniAppTeamStorageCollectionDecl[]
 }
 
-export type MiniAppConversationKind = 'direct' | 'group' | 'quick_note'
+export type MiniAppConversationKind = 'direct' | 'group' | 'quick_note' | 'team_channel'
 export type MiniAppConversationMountMode = 'all' | 'selected' | 'none'
+
+export interface DesktopMiniAppConversationContext {
+  kind: MiniAppConversationKind
+  chatSessionUid?: string
+  teamSide?: 'team' | 'external'
+  title?: string
+  titleHint?: string
+  sourceRef?: string
+  readingDate?: string
+  isStandaloneEntry?: boolean
+}
+
+export interface DesktopMiniAppCommonGroupDelegation {
+  team_id: string
+  team_jotmo_id?: string
+  team_name?: string
+  membership_uid: string
+  group_membership_revision: number
+}
+
+export interface DesktopMiniAppCommonGroupTarget {
+  groupToken: string
+  chatSessionUid: string
+  title: string
+  accessMode: 'personal' | 'team_delegated'
+  hasPersonalMembership: boolean
+  teamDelegation?: DesktopMiniAppCommonGroupDelegation
+}
 export type MiniAppConversationWritePolicy = 'any_member' | 'creator_or_group_owner'
 export type MiniAppConversationDeletePolicy = 'any_member' | 'creator_only' | 'creator_or_group_owner'
 
@@ -170,6 +200,7 @@ export interface MiniAppRoomDecl {
 const ALL_ONLY_SCOPES = new Set<MiniAppPermissionScope>([
   'recording:read',
   'call:read',
+  'chat:common_groups.read',
   'person:read',
   'event:read',
   'event:write',

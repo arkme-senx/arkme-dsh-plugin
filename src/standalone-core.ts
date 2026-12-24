@@ -1499,9 +1499,14 @@ function createArkmeCoreRuntime(params: {
         activityLedger: service.activityLedger,
         chatArchiveBridge: createDesktopChatArchiveBridge(service),
         systemAccountBridge: createDesktopSystemAccountBridge(service),
+        resolveCommonGroupTarget: (target, signal) => service.resolveCommonGroupMiniAppTarget(target, signal),
         loadBoundConversationStats: async ({ conversationContext, timezone, timezoneOffsetMillis, startDate, endDate }, signal) => {
+          const sourceRef = conversationContext.sourceRef?.trim() ?? ''
+          if (!sourceRef) {
+            throw new ArkmePluginError('miniapp-conversation-ref-invalid', '缺少有效的对话引用', false, 400)
+          }
           const page = await service.calendarChatStatistics({
-            sourceRef: conversationContext.sourceRef,
+            sourceRef,
             timezone,
             timezoneOffsetMillis,
             ...(signal ? { signal } : {}),
@@ -1511,7 +1516,7 @@ function createArkmeCoreRuntime(params: {
             .map((day) => ({ date: day.bucketDate, count: day.count }))
           const messageCount = filteredDays.reduce((acc, day) => acc + day.count, 0)
           return {
-            session_kind: conversationContext.kind,
+            session_kind: conversationContext.kind === 'group' ? 'group' : 'direct',
             message_count: messageCount,
             active_days: filteredDays.length,
             // Preserve server all-time mutual_active_days when unfiltered (parity with iOS localChatStatsProvider).

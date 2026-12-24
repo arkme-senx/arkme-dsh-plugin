@@ -51,6 +51,8 @@ import { mergeTeamNotificationPolicy } from '../team-notification-contract.js'
 import { teamMessageActionUnavailable } from './team-message-action-availability.js'
 import { useAskDsh } from './use-ask-dsh.js'
 import { ArkmeComposerInfoRow } from './ArkmeComposerInfoRow.js'
+import { ArkmeConversationMiniAppStrip } from './ArkmeConversationMiniAppStrip.js'
+import { ArkmeMiniAppSidebarPanel } from './ArkmeMiniAppSidebarPanel.js'
 import { ArkmeConversationArrangements } from './ArkmeConversationArrangements.js'
 import { ArkmeComposerInputStats, useArkmeComposerInputTimePreference } from './ArkmeComposerInputStats.js'
 import { ArkmeMessageSnapshotDialog } from './ArkmeMessageSnapshotDialog.js'
@@ -369,8 +371,9 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
   const [recallPolicyOpen, setRecallPolicyOpen] = useState(false)
   const [recallPolicyRevision, setRecallPolicyRevision] = useState(0)
   const [recallDetail, setRecallDetail] = useState<{ scope: string; target: RecallSnapshotTarget }>()
+  const [sidebarMiniApp, setSidebarMiniApp] = useState<{ extensionId: string; name: string; iconRef?: string }>()
   const recallScope = JSON.stringify([accountKey, conversation.key, conversation.side])
-  useEffect(() => { setRecallPolicyOpen(false); setRecallDetail(undefined) }, [accountKey, conversation.key])
+  useEffect(() => { setRecallPolicyOpen(false); setRecallDetail(undefined); setSidebarMiniApp(undefined) }, [accountKey, conversation.key])
   const [captureNotice,setCaptureNotice]=useState('')
   const [teamCardOpen, setTeamCardOpen] = useState(false)
   useEffect(() => { setTeamCardOpen(false) }, [accountKey, conversation.key])
@@ -1353,6 +1356,12 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
     { priority: 2, debounceMs: 150 },
   )
   const isReadOnlyChannel = timeline?.readOnly === true || current.channelKind === 'team_subscription'
+  useEffect(() => {
+    if (isReadOnlyChannel || current.blocked) setSidebarMiniApp(undefined)
+  }, [isReadOnlyChannel, current.blocked])
+  useEffect(() => {
+    if (detailKey || recallPolicyOpen || recallDetail) setSidebarMiniApp(undefined)
+  }, [detailKey, recallPolicyOpen, recallDetail])
   const canOpenCounterpartWorld = current.side === 'external'
     || (current.channelKind === 'team_subscription' ? Boolean(current.peerTeam?.jotmoId) : true)
   const worldActionLabel = current.side === 'team' && current.channelKind !== 'team_subscription' ? tr('TA的世界') : tr('团队的世界')
@@ -1494,7 +1503,27 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
       style={{...composerLayout.composer, flexDirection: 'column', ...(selection.ids ? { visibility: 'hidden', pointerEvents: 'none' } : {})}}
       aria-hidden={selection.ids ? true : undefined} {...(selection.ids ? { inert: '' } : {})} data-team-composer={editing ? 'reedit' : 'message'}>
       <ArkmeComposerInfoRow destination={current.side === 'team' ? `${current.visitor?.nickname ?? tr('用户')}（${current.channel.name}）` : current.channel.name} focused={composerFocused}
-        shortcuts={!editing ? <ArkmeConversationArrangements teamConversation={current} accountScope={accountKey} active refreshRevision={current.revision} /> : undefined}>
+        shortcuts={!editing ? <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+          <ArkmeConversationArrangements teamConversation={current} accountScope={accountKey} active refreshRevision={current.revision} />
+          {!isReadOnlyChannel && !current.blocked && <ArkmeConversationMiniAppStrip
+            accountKey={accountKey}
+            active
+            kind="team_channel"
+            conversationRef={current.ref}
+            teamSide={current.side}
+            {...(sidebarMiniApp ? { activeExtensionId: sidebarMiniApp.extensionId } : {})}
+            onOpenSidebar={(item) => {
+              if (sidebarMiniApp?.extensionId === item.extensionId) {
+                setSidebarMiniApp(undefined)
+                return
+              }
+              setDetailKey(undefined)
+              setRecallPolicyOpen(false)
+              setRecallDetail(undefined)
+              setSidebarMiniApp(item)
+            }}
+          />}
+        </div> : undefined}>
         <ArkmeComposerInputStats active visible={composerFocused || !!richDraft.text || !!draft.localFiles?.length || !!draft.assets.length}
           textLength={Array.from(richDraft.text).length} startedAtMillis={validTeamDraftStart(editing ? editing.startedAtMillis : draft.startedAtMillis)}
           showsInputTime={showsInputTime} onToggle={() => setShowsInputTime(!showsInputTime)} />
@@ -1695,7 +1724,7 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
         onOpenWorld={canOpenCounterpartWorld ? () => { void openCounterpartWorld() } : undefined}
         worldLabel={current.side === 'team' && current.channelKind !== 'team_subscription' ? tr('进入 TA 的世界') : tr('进入团队的世界')}
         key={`${accountKey}:${conversation.key}`} conversation={current} accountKey={accountKey} host={paneHost}
-        overlayOpen={!!(teamCardOpen || detailKey || snapshotKey || visitorRecords || receiptMessage || recallPolicyOpen || recallDetail)} resolveIdentity={personName} onOpenPanel={() => { setTeamCardOpen(false); setDetailKey(undefined); closeSnapshot(); setVisitorRecords(false); receiptRef.current = undefined; setReceiptMessage(undefined) }}
+        overlayOpen={!!(teamCardOpen || detailKey || snapshotKey || visitorRecords || receiptMessage || recallPolicyOpen || recallDetail || sidebarMiniApp)} resolveIdentity={personName} onOpenPanel={() => { setTeamCardOpen(false); setDetailKey(undefined); setSidebarMiniApp(undefined); closeSnapshot(); setVisitorRecords(false); receiptRef.current = undefined; setReceiptMessage(undefined) }}
         getReadingDate={() => {
           const node = scroller.current
           if (!node) return undefined
@@ -1833,6 +1862,23 @@ export function TeamConversationPane({ conversation, accountKey, onReadChanged, 
     {recallPolicyOpen && current.side === 'team' && current.channel.canManage && <ArkmeRecallPolicyPanel
       key={`${accountKey}:${conversation.key}`} target={{ conversationRef: conversation.ref }} context="team"
       revision={recallPolicyRevision} onClose={() => setRecallPolicyOpen(false)} />}
+    {sidebarMiniApp && !isReadOnlyChannel && !current.blocked && <ArkmeMiniAppSidebarPanel
+      key={`${accountKey}:${conversation.key}:${sidebarMiniApp.extensionId}`}
+      accountKey={accountKey}
+      extensionId={sidebarMiniApp.extensionId}
+      title={sidebarMiniApp.name}
+      conversationContext={{
+        kind: 'team_channel',
+        conversationRef: current.ref,
+        teamSide: current.side,
+        titleHint: current.side === 'team' ? (current.visitor?.nickname ?? tr('外部用户')) : current.channel.name,
+      }}
+      onClose={() => setSidebarMiniApp(undefined)}
+      onOpenConversationSource={(target, dismiss) => {
+        arkmeUi.selectSource(target)
+        if (dismiss) setSidebarMiniApp(undefined)
+      }}
+    />}
     {recallDetail?.scope === recallScope && !sourceOnly && <ArkmeRecallDetail target={recallDetail.target} onClose={() => setRecallDetail(undefined)} />}
     {recallTarget && <ArkmeConfirmDialog titleId="team-recall-title" title={tr('撤回消息')} description={tr('撤回后，此对话中将无法查看这条消息；你的原始快记会保留。')} confirmLabel={tr('确认撤回')} busyLabel={tr('正在撤回…')} confirmTone="danger" busy={busy} onConfirm={()=>{void recall()}} onClose={()=>{if(!busy)setRecallTarget(undefined)}} />}
     {selection.confirm && <ArkmeConfirmDialog titleId="team-selected-delete-title" title={tr('删除消息')}

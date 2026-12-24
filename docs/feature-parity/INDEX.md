@@ -1,11 +1,12 @@
-# 跨端功能契约与避坑索引 v115
+# 跨端功能契约与避坑索引 v116
 
-> 最新编辑时间：2026-12-23 21:00 (UTC-08:00)
+> 最新编辑时间：2026-12-23 22:38 (UTC-08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| **共同群聊双端小程序化 × 桌面端侧边栏半屏加载基建（`team_channel` 挂载、`chat:common_groups.read`、`Bridge 2.6.0`、右侧半屏抽屉与旧入口过渡迁移）** | 🚀 3 轮跨模型评审收敛 + 71/71 专项单测全绿 + PROD 官方小程序 `mp-de1ee4d91700488e97fb934b0c83168c` 已上架（`feat/c20261223-common-groups-miniapp` → `master`） | v1 | [common-groups-miniapp.md](./common-groups-miniapp.md) | `src/miniapps/{types,validator,self-heal,desktop-runtime,sdk-runtime}.ts`, `src/client/{ArkmeMiniAppSidebarPanel,ArkmeConversationMiniAppStrip,ArkmeMiniAppPlayerModal,common-groups-miniapp-config,ArkmeSidebar,TeamMessagingPanel}.ts(x)`, `src/{arkme-service,host-api,services/team-app-service}.ts` | 2026-12-23 21:35 |
 | **桌面端聊天消息延展全子树计数与逻辑详情呈现（`descendant_count` + `/extensions/subtree/page` + 2 级缩进 DFS 排序与旧游标/404/游标失效自愈）** | 🚀 2 轮跨模型交叉评审 APPROVE + 8 套件 335/335 单测与 `tsc`/`preflight` 全绿（`feat/c20261223-chat-ext-descendants` → `dev` → `master`） | v1 | [chat-extension-descendants.md](./chat-extension-descendants.md) | `src/message-extension-summary.ts`, `src/client/{message-quote-threads,detail-extension-pages}.ts`, `src/services/chat-service.ts`, `src/client/ArkmeNoteDetails.tsx` | 2026-12-23 20:36 |
 | **桌面端充电盒与在仓吊坠 USB 管理与升级（跨仓 `pendant_key` 32 位哈希对齐、Mux 双仓冷启/切仓 `STATUS` 收敛、停泊仓展示与受限/扫描中诚实态）** | 🟢 独立对抗审查 PASS + 专项单测/双 `tsc`/构建全绿 + 实机 `96BC`/`1699` 联调通过（`agy/c20261224-local-case-pendant-fix`） | v1 | [local-case-usb-management.md](./local-case-usb-management.md) | `src/local-case/{contract,state,uart-client,owner,upgrade-runner}.ts`, `src/client/recordings/{LocalCaseDetail,LocalRecorderEntry}.tsx` | 2026-12-24 10:15 |
 | **官方「即我统计」小程序替代桌面端原生个人统计面板（`mp.data.stats.*` + `keywordRecords` + `calendar.buckets` + `openEvidence` 桥接补齐、首开免弹窗授权、`1380×900` 单例宽屏窗与实时暗黑主题同步）** | 🚀 3 轮跨模型交叉评审收敛 + 专项单测与公开 SDK/Tool 兼容回归通过（`codex/c20261223-stats-miniapp-replace`） | v1 | [statistics-miniapp-platform.md](./statistics-miniapp-platform.md) | `src/client/statistics-miniapp-config.ts`, `src/miniapps/{desktop-runtime,sdk-runtime,validator}.ts`, `src/client/{ArkmeMiniAppPlayerModal,miniapp-window,ui-controller,ArkmeSidebar}.ts(x)` | 2026-12-24 02:05 |

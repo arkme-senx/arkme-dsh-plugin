@@ -7,12 +7,16 @@ import { tr, useArkmeLocale } from './locale.js'
 import { installModalInteractions } from './modal-interactions.js'
 import {
   computeMiniAppWindowBoundsFromGeometry,
+  isMiniAppWindowSessionCancelled,
   miniAppAccountKey,
   miniAppWindowBridge,
+  publishMiniAppHostEvent,
+  subscribeMiniAppHostEvents,
   WINDOW_NATIVE_HEADER_HEIGHT_PX,
   type MiniAppWindowCommand,
   type MiniAppWindowTarget,
 } from './miniapp-window.js'
+import type { ArkmeSourceItem } from '../types.js'
 import type { MiniAppPlayerShellGeometry } from './miniapp-player-layout.js'
 
 const ACTIVE_FALLBACK_POLL_MS = 15_000
@@ -53,6 +57,12 @@ export function ArkmeMiniAppWindow() {
     const stopInvalidated = bridge.onInvalidated(invalidate)
     const stopContextChanged = bridge.onContextChanged((nextTarget) => {
       if (!alive || !nextTarget) return
+      if (isMiniAppWindowSessionCancelled(nextTarget.accountKey, nextTarget.sessionId)) {
+        contextGen += 1
+        setTarget(undefined)
+        void bridge.close().catch(() => undefined)
+        return
+      }
       contextGen += 1
       setInvalidated(false)
       setError('')
@@ -60,6 +70,15 @@ export function ArkmeMiniAppWindow() {
         setIsFullScreen(nextTarget.resolvedChrome.isFullScreen)
       }
       setTarget(nextTarget)
+    })
+    const stopHostEvents = subscribeMiniAppHostEvents((ev) => {
+      if (!alive || ev.type !== 'cancel-window-session') return
+      const activeTarget = targetRef.current
+      if (activeTarget && activeTarget.accountKey === ev.accountKey && activeTarget.sessionId === ev.sessionId) {
+        contextGen += 1
+        setTarget(undefined)
+        void bridge.close().catch(() => undefined)
+      }
     })
     const stopChromeState = bridge.onChromeState?.((state) => {
       if (!alive || !state) return
@@ -78,8 +97,16 @@ export function ArkmeMiniAppWindow() {
       const context = await bridge.context()
       if (!alive || contextGen !== bootGen) return
       if (!context) throw new Error(tr('小程序窗口上下文已失效，请关闭后重新打开'))
+      if (isMiniAppWindowSessionCancelled(context.accountKey, context.sessionId)) {
+        void bridge.close().catch(() => undefined)
+        return
+      }
       await arkmeAuthStore.refresh()
       if (!alive || contextGen !== bootGen) return
+      if (isMiniAppWindowSessionCancelled(context.accountKey, context.sessionId)) {
+        void bridge.close().catch(() => undefined)
+        return
+      }
       const valid = await bridge.active()
       if (!alive || contextGen !== bootGen) return
       if (!valid || miniAppAccountKey() !== context.accountKey) {
@@ -126,6 +153,7 @@ export function ArkmeMiniAppWindow() {
       alive = false
       stopInvalidated()
       stopContextChanged()
+      stopHostEvents()
       stopChromeState?.()
       stopCommand?.()
       clearInterval(timer)
@@ -185,6 +213,20 @@ export function ArkmeMiniAppWindow() {
       return await bridge.prefillArko(prompt)
     } catch {
       return false
+    }
+  }, [bridge])
+
+  const handleOpenConversationSource = useCallback((source: ArkmeSourceItem, dismiss: boolean) => {
+    const activeTarget = targetRef.current
+    if (!activeTarget) return
+    publishMiniAppHostEvent({
+      type: 'open-conversation-source',
+      accountKey: activeTarget.accountKey,
+      source,
+      dismiss,
+    })
+    if (dismiss) {
+      void bridge?.close().catch(() => undefined)
     }
   }, [bridge])
 
@@ -259,6 +301,7 @@ export function ArkmeMiniAppWindow() {
       onSizeModeChange={handleSizeModeChange}
       onVisitStarted={handleVisitStarted}
       onPrefillArko={handlePrefillArko}
+      onOpenConversationSource={handleOpenConversationSource}
     />
   )
 }
