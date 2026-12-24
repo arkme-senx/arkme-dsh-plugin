@@ -905,13 +905,27 @@ describe('AntigravityRemoteDispatchController', () => {
       },
     })
 
-    // Mock peer DSH server to verify single-owner handover when DSH attaches
-    let dshForwardedCalls = 0
-    const mockDshServer = http.createServer(async (_req, res) => {
-      dshForwardedCalls += 1
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
-      res.end(JSON.stringify({ ok: true, value: { enabled: true, bridgeState: 'online', delegatedToDsh: true } }))
-    })
+      // Mock peer DSH server to verify single-owner handover AND live peer status delegation ( incl. kicked/error )
+      let dshForwardedCalls = 0
+      let mockDshBridgeState: 'online' | 'kicked' = 'kicked'
+      const mockDshServer = http.createServer(async (_req, res) => {
+        dshForwardedCalls += 1
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
+        res.end(JSON.stringify({
+          ok: true,
+          value: {
+            supported: true,
+            enabled: true,
+            bridgeState: mockDshBridgeState,
+            deviceName: 'Tison-Air',
+            antigravityInstalled: true,
+            antigravityRunning: true,
+            collectorConfigured: true,
+            collectorRunning: mockDshBridgeState === 'online',
+            ...(mockDshBridgeState === 'kicked' ? { lastError: '被另一台设备踢下线' } : {}),
+          },
+        }))
+      })
     await new Promise<void>(resolve => mockDshServer.listen(0, '127.0.0.1', () => resolve()))
     const dshPort = (mockDshServer.address() as { port: number }).port
 
@@ -1005,6 +1019,34 @@ describe('AntigravityRemoteDispatchController', () => {
       })
       expect(proxiedStatus.status).toBe(200)
       expect(dshForwardedCalls).toBe(1)
+
+      // Piggyback controller.status() while yieldedToPeer delegates to DSH peer (reporting real 'kicked' + lastError, NOT false 'online')
+      const delegatedKicked = await controller.status('prod:77')
+      expect(delegatedKicked.bridgeState).toBe('kicked')
+      expect(delegatedKicked.lastError).toBe('被另一台设备踢下线')
+      expect(delegatedKicked.collectorRunning).toBe(false)
+      expect(dshForwardedCalls).toBe(2)
+
+      mockDshBridgeState = 'online'
+      const delegatedOnline = await controller.status('prod:77')
+      expect(delegatedOnline.bridgeState).toBe('online')
+      expect(delegatedOnline.collectorRunning).toBe(true)
+
+      // If peer query throws, returns malformed payload, or is unavailable while yieldedToPeer, status degrades safely to 'connecting' + collectorRunning=false (never false 'online')
+      controller.setPeerStatusQuery(async () => ({ enabled: true } as unknown as import('../src/antigravity-remote-dispatch.js').AntigravityRemoteDispatchStatus))
+      const malformedPeer = await controller.status('prod:77')
+      expect(malformedPeer.bridgeState).toBe('connecting')
+      expect(malformedPeer.collectorRunning).toBe(false)
+
+      controller.setPeerStatusQuery(async () => { throw new Error('peer socket timeout') })
+      const throwingPeer = await controller.status('prod:77')
+      expect(throwingPeer.bridgeState).toBe('connecting')
+      expect(throwingPeer.collectorRunning).toBe(false)
+
+      controller.setPeerStatusQuery(async () => undefined)
+      const unverifiedPeer = await controller.status('prod:77')
+      expect(unverifiedPeer.bridgeState).toBe('connecting')
+      expect(unverifiedPeer.collectorRunning).toBe(false)
 
       // Detach DSH -> standalone resumes single ownership and reconnects Bot WebSocket
       const detachResp = await fetch(`http://127.0.0.1:${String(standalone.port)}/_arkme-core/engine-target`, {
