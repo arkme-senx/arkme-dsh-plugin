@@ -33,7 +33,7 @@ import {
   generateMiniAppTemplateFiles,
   writeMiniAppTemplateProject,
 } from '../../src/miniapps/template.js'
-import { verifyMiniAppDirectory } from '../../src/miniapps/validator.js'
+import { validateMiniAppManifest, verifyMiniAppDirectory } from '../../src/miniapps/validator.js'
 import { ARKME_MINIAPP_ARKO_SKILL_MD } from '../../src/miniapps/arko-skill.js'
 import { EXTERNAL_AGENT_MINIAPP_SKILL_MD } from '../../src/miniapps/external-skill.js'
 import {
@@ -1937,5 +1937,26 @@ describe('Wave A: activity_spec Validator, Self-Heal, verify-bundle.mjs, SDK Run
     const tplFiles = generateMiniAppTemplateFiles({ name: '模板', description: '模板说明' })
     expect(tplFiles['src/sdk/mp.ts']).toContain('mp.activity.begin')
     expect(tplFiles['SKILL.md']).toContain('activity_spec')
+    const tplManifest = JSON.parse(tplFiles['public/manifest.json']!)
+    expect(tplManifest.permissions.some((p: { scope: string; required?: boolean }) => p.scope === 'activity:write' && p.required === false)).toBe(true)
+    expect(tplManifest.activity_spec?.mode).toBe('semantic')
+    expect(tplManifest.activity_spec?.actions?.length).toBeGreaterThan(0)
+    expect(tplFiles['src/main.tsx']).toContain('window.mp.activity')
+    expect(tplFiles['scripts/verify-bundle.mjs']).toContain('Arko 操作明细复盘')
+
+    // Negative object-form metric assertions: invalid agg, missing key, and forbidden secret key
+    const baseManifest = JSON.parse(tplFiles['public/manifest.json']!)
+    const badAgg = structuredClone(baseManifest)
+    badAgg.activity_spec.actions[0].metrics = [{ key: 'item_count', agg: 'bogus_agg' }]
+    expect(validateMiniAppManifest(badAgg).errors.some((e) => e.code === 'manifest_activity_spec_invalid')).toBe(true)
+
+    const missingKey = structuredClone(baseManifest)
+    missingKey.activity_spec.actions[0].metrics = [{ label: '缺键' }]
+    const missingKeyErr = validateMiniAppManifest(missingKey).errors.find((e) => e.code === 'manifest_activity_spec_invalid')
+    expect(missingKeyErr?.message).toContain('缺键')
+
+    const secretKey = structuredClone(baseManifest)
+    secretKey.activity_spec.actions[0].metrics = [{ key: 'access_token', agg: 'last' }]
+    expect(validateMiniAppManifest(secretKey).errors.some((e) => e.code === 'activity_secret_metric_key')).toBe(true)
   })
 })

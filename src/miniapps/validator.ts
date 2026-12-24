@@ -1186,11 +1186,23 @@ export function validateMiniAppManifest(
         }
         for (let kIdx = 0; kIdx < rawKeys.length; kIdx++) {
           const rawKey = rawKeys[kIdx]
-          const key = typeof rawKey === 'string' ? rawKey.trim() : ''
+          const isObjMetric = Boolean(rawKey && typeof rawKey === 'object' && !Array.isArray(rawKey))
+          const key = typeof rawKey === 'string'
+            ? rawKey.trim()
+            : isObjMetric && typeof (rawKey as Record<string, unknown>).key === 'string'
+              ? String((rawKey as Record<string, unknown>).key).trim()
+              : ''
           if (!ACTIVITY_METRIC_KEY_RE.test(key)) {
-            errors.push({ severity: 'error', code: 'manifest_activity_spec_invalid', path: `${keyPath}[${kIdx}]`, message: `非法的活动指标键名: ${String(rawKey)}` })
+            const desc = isObjMetric ? JSON.stringify(rawKey) : String(rawKey)
+            errors.push({ severity: 'error', code: 'manifest_activity_spec_invalid', path: `${keyPath}[${kIdx}]`, message: `非法的活动指标键名: ${desc}` })
           } else if (isForbiddenActivityMetricKey(key)) {
             errors.push({ severity: 'error', code: 'activity_secret_metric_key', path: `${keyPath}[${kIdx}]`, message: `activity_spec 禁止声明敏感指标键: ${key}` })
+          }
+          if (isObjMetric) {
+            const agg = (rawKey as Record<string, unknown>).agg
+            if (agg !== undefined && (typeof agg !== 'string' || !ACTIVITY_METRIC_AGG_MODES.has(agg.trim()))) {
+              errors.push({ severity: 'error', code: 'manifest_activity_spec_invalid', path: `${keyPath}[${kIdx}].agg`, message: `非法的活动指标聚合模式: ${String(agg)}` })
+            }
           }
         }
       }
