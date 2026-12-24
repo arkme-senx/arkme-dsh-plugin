@@ -17,6 +17,7 @@ import type { ArkmeTimelinePage } from '../types.js'
 import { CHAT_TIMELINE_SOURCES, compareUnifiedTimelineEvents, type ArkmeUnifiedTimelineEvent, type ArkmeUnifiedTimelineQuery, type ArkmeUnifiedTimelineWindow, type ArkmeTimelineSourceStatus } from '../unified-chat-timeline.js'
 import type { ChatService } from './chat-service.js'
 import type { InterwovenService } from './interwoven-service.js'
+import type { MediaService } from './media-service.js'
 import type { SourceService } from './source-service.js'
 import { ArkmePluginError, ArkmeUpstreamResponseError, objectValue, stringValue, type ServiceRuntime } from './service.js'
 
@@ -88,7 +89,8 @@ export class UnifiedChatTimelineService {
   constructor(private readonly runtime: ServiceRuntime, private readonly source: SourceService,
     private readonly chat: ChatService, private readonly interwoven: InterwovenService,
     private readonly createCache: (directory: string) => TimelineCachePort = directory => new TimelineCacheWorker(directory),
-    private readonly offlineContexts?: Pick<OfflineContextService, 'timelineReference' | 'timelineAnchor' | 'messageAnchor' | 'messageReference'>) {
+    private readonly offlineContexts?: Pick<OfflineContextService, 'timelineReference' | 'timelineAnchor' | 'messageAnchor' | 'messageReference'>,
+    private readonly media?: Pick<MediaService, 'ensureTimelinePageMediaRecoverable'>) {
     this.unsubscribe = runtime.subscribeAccountScope?.(() => this.reset())
   }
 
@@ -628,14 +630,25 @@ export class UnifiedChatTimelineService {
       await measureConversationReadPhase('access', assertLocalCurrent)
       if (optimisticDelegation) scheduleDelegationRevalidation()
       const cachedGeneration = cached.cache?.windowGeneration
-      const hydrated = cachedGeneration ? rewritePageTokens(cached, cachedGeneration) : cached
+      let hydrated = cachedGeneration ? rewritePageTokens(cached, cachedGeneration) : cached
+      let hasUnrecoverableMedia = false
+      if (this.media !== undefined) {
+        const mediaCheck = await this.media.ensureTimelinePageMediaRecoverable(session.userId, hydrated, {
+          chatSessionUid: source.ownerRef,
+          isDelegation: Boolean(source.groupDelegation),
+        }).catch(() => ({ page: hydrated, hasUnrecoverable: false }))
+        signal.throwIfAborted()
+        await measureConversationReadPhase('access', assertLocalCurrent)
+        hydrated = mediaCheck.page
+        hasUnrecoverableMedia = mediaCheck.hasUnrecoverable
+      }
       const hasPendingRefresh = this.hasPendingRefreshHint(scope, sourceKey)
       const publicCache = hydrated.cache
         ? (() => {
           const { windowGeneration: _ignoredGeneration, ...rest } = hydrated.cache
-          return { ...rest, stale: optimisticDelegation || rest.stale === true || hasPendingRefresh || state.refreshRevision !== refreshRevision || hydrated.unified?.complete === false }
+          return { ...rest, stale: optimisticDelegation || hasUnrecoverableMedia || rest.stale === true || hasPendingRefresh || state.refreshRevision !== refreshRevision || hydrated.unified?.complete === false }
         })()
-        : (optimisticDelegation ? { origin: 'local' as const, persistence: 'committed' as const, stale: true } : undefined)
+        : (optimisticDelegation || hasUnrecoverableMedia ? { origin: 'local' as const, persistence: 'committed' as const, stale: true } : undefined)
       return { ...hydrated, source: sourceItem, ...(publicCache ? { cache: publicCache } : {}) }
     }
     const durable = mode !== 'refresh' || query.reconcile === true
