@@ -102,28 +102,42 @@ function sanitizeMiniAppSessionForRenderer(
       sanitizedLaunchParams = Object.fromEntries(entries)
     }
   }
-  const { launchParams: _rawLaunchParams, ...restSummary } = summary
+  const sanitizeGrantForRenderer = (grant: DesktopMiniAppGrantInput): DesktopMiniAppGrantInput => {
+    const sanitized: DesktopMiniAppGrantInput = {
+      scope: grant.scope,
+      range: grant.range,
+      ...(Array.isArray(grant.allowed_topic_uids) ? { allowed_topic_uids: [...grant.allowed_topic_uids] } : {}),
+      ...(Array.isArray(grant.allowed_chat_session_uids) ? { allowed_chat_session_uids: [...grant.allowed_chat_session_uids] } : {}),
+    }
+    if (grant.range === 'selected_teams') {
+      const mappedRefs = allowedTeamRefsByScope?.get(grant.scope)
+      if (mappedRefs && mappedRefs.length > 0) {
+        sanitized.allowedTeamRefs = [...mappedRefs]
+        sanitized.allowedTeamCount = mappedRefs.length
+      } else if (Array.isArray(grant.allowed_team_ids) && grant.allowed_team_ids.length > 0) {
+        sanitized.allowedTeamCount = grant.allowed_team_ids.length
+      }
+    }
+    return sanitized
+  }
+  const { launchParams: _rawLaunchParams, openPolicy: rawOpenPolicy, singleCardBaseGrants: rawSingleCardBaseGrants, ...restSummary } = summary
+  const sanitizedOpenPolicy = rawOpenPolicy
+    ? {
+        ...rawOpenPolicy,
+        ...(Array.isArray(rawOpenPolicy.auto_grants)
+          ? { auto_grants: rawOpenPolicy.auto_grants.map(sanitizeGrantForRenderer) }
+          : {}),
+      }
+    : undefined
+  const sanitizedSingleCardBaseGrants = Array.isArray(rawSingleCardBaseGrants)
+    ? rawSingleCardBaseGrants.map(sanitizeGrantForRenderer)
+    : undefined
   return {
     ...restSummary,
     ...(sanitizedLaunchParams === undefined ? {} : { launchParams: sanitizedLaunchParams }),
-    grantedPermissions: summary.grantedPermissions.map((grant) => {
-      const sanitized: DesktopMiniAppGrantInput = {
-        scope: grant.scope,
-        range: grant.range,
-        ...(Array.isArray(grant.allowed_topic_uids) ? { allowed_topic_uids: [...grant.allowed_topic_uids] } : {}),
-        ...(Array.isArray(grant.allowed_chat_session_uids) ? { allowed_chat_session_uids: [...grant.allowed_chat_session_uids] } : {}),
-      }
-      if (grant.range === 'selected_teams') {
-        const mappedRefs = allowedTeamRefsByScope?.get(grant.scope)
-        if (mappedRefs && mappedRefs.length > 0) {
-          sanitized.allowedTeamRefs = [...mappedRefs]
-          sanitized.allowedTeamCount = mappedRefs.length
-        } else if (Array.isArray(grant.allowed_team_ids) && grant.allowed_team_ids.length > 0) {
-          sanitized.allowedTeamCount = grant.allowed_team_ids.length
-        }
-      }
-      return sanitized
-    }),
+    ...(sanitizedOpenPolicy === undefined ? {} : { openPolicy: sanitizedOpenPolicy }),
+    ...(sanitizedSingleCardBaseGrants === undefined ? {} : { singleCardBaseGrants: sanitizedSingleCardBaseGrants }),
+    grantedPermissions: summary.grantedPermissions.map(sanitizeGrantForRenderer),
   }
 }
 
@@ -4913,13 +4927,15 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
                 ? 'topics'
                 : g.range === 'room'
                   ? 'room'
-                  : g.range === 'direct_only'
-                    ? 'direct_only'
-                    : g.range === 'group_only'
-                      ? 'group_only'
-                      : g.range === 'selected_chats'
-                        ? 'selected_chats'
-                        : 'created_by_app'
+                  : g.range === 'conversation'
+                    ? 'conversation'
+                    : g.range === 'direct_only'
+                      ? 'direct_only'
+                      : g.range === 'group_only'
+                        ? 'group_only'
+                        : g.range === 'selected_chats'
+                          ? 'selected_chats'
+                          : 'created_by_app'
           const chatUids = Array.isArray(g.allowed_chat_session_uids)
             ? g.allowed_chat_session_uids.map(String).map((s) => s.trim()).filter(Boolean)
             : undefined
@@ -4935,6 +4951,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         const updated = await miniAppDesktopRuntime.confirmGrants({
           sessionId,
           ...(toggle ? { toggle } : { grants }),
+          ...(params.acknowledgePublicSocial === true ? { acknowledgePublicSocial: true } : {}),
           ...(expectedGrantRevision === undefined ? {} : { expectedGrantRevision }),
           ...(requestSignal === undefined ? {} : { signal: requestSignal }),
         })

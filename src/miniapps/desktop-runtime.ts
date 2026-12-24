@@ -247,6 +247,21 @@ export interface DesktopMiniAppPullResult {
   }
 }
 
+export interface DesktopMiniAppOpenPolicy {
+  policy_version: string
+  mode: string
+  reason?: string
+  first_party_official?: boolean
+  owner_private?: boolean
+  redline_safe: boolean
+  auto_grants?: DesktopMiniAppGrantInput[]
+  deferred_scopes?: string[]
+  prompt_scopes?: string[]
+  grant_mode?: string
+}
+
+export type DesktopMiniAppOpenPlanMode = 'direct_open' | 'one_time_social' | 'single_card' | 'legacy'
+
 export interface DesktopMiniAppSessionSummary {
   sessionId: string
   sourceKind: 'local' | 'cloud'
@@ -259,6 +274,16 @@ export interface DesktopMiniAppSessionSummary {
   trustTier?: MiniAppTrustTier
   systemSlug?: string
   privacyTier?: MiniAppPrivacyTier
+  firstPartyOfficial?: boolean
+  isPublic?: boolean
+  openPolicy?: DesktopMiniAppOpenPolicy
+  openPlanMode?: DesktopMiniAppOpenPlanMode
+  singleCardSummary?: string
+  singleCardUsesAI?: boolean
+  singleCardHasHighSensitivity?: boolean
+  singleCardDeferredScopes?: string[]
+  singleCardBaseGrants?: DesktopMiniAppGrantInput[]
+  singleCardPickerScopes?: string[]
   display?: MiniAppDisplayDeclaration
   storageSchemaVersion: number
   grantsConfirmed: boolean
@@ -886,6 +911,833 @@ const ALLOWED_OFFICIAL_STATS_AUTO_GRANT_SCOPES: ReadonlySet<string> = new Set([
   'record:read',
   'activity:write',
 ])
+
+const DESKTOP_CROSS_BOUNDARY_EGRESS_SCOPES: ReadonlySet<string> = new Set([
+  'storage:team',
+  'team_agent:read',
+  'team_agent:write',
+  'team_agent:manage',
+  'team_intake:read',
+  'team_intake:write',
+  'team_intake:manage',
+  'hardware:team',
+  'hardware:control',
+  'net:bff',
+  'dingtalk_archive:bind',
+])
+
+const DESKTOP_PERSONAL_DATA_SCOPES: ReadonlySet<string> = new Set([
+  'record:read',
+  'record:write',
+  'topic:read',
+  'quick_note:read',
+  'quick_note:write',
+  'arrangement:read',
+  'arrangement:write',
+  'arrangement:delete',
+  'person:read',
+  'event:read',
+  'event:write',
+  'event:manage',
+  'anniversary:read',
+  'anniversary:write',
+  'anniversary:manage',
+  'day_review:read',
+  'day_review:write',
+  'entity:read',
+  'entity:write',
+  'entity:manage',
+  'recording:read',
+  'call:read',
+  'chat:read',
+  'wechat_import:read',
+  'wechat_import:manage',
+  'dingtalk_archive:read',
+  'dingtalk_archive:manage',
+])
+
+const DESKTOP_L1_SANDBOX_SCOPES: ReadonlySet<string> = new Set([
+  'storage:private',
+  'activity:write',
+  'ai:complete',
+  'room:session',
+  'room:state',
+  'conversation:mount',
+  'conversation:state',
+])
+
+const DESKTOP_L2_STANDARD_READ_ONLY_SCOPES: ReadonlySet<string> = new Set([
+  'record:read',
+  'topic:read',
+  'arrangement:read',
+  'quick_note:read',
+  'person:read',
+  'event:read',
+  'anniversary:read',
+  'day_review:read',
+  'entity:read',
+])
+
+const DESKTOP_AI_SCOPES: ReadonlySet<string> = new Set([
+  'ai:complete',
+  'ai:embed',
+  'ai:multimodal',
+  'ai:media_gen',
+])
+
+const DESKTOP_BASELINE_AI_SLOTS: ReadonlySet<string> = new Set([
+  'text.fast',
+  'text.balanced',
+  'text.reasoning',
+])
+
+const DESKTOP_L4_PROMPT_SCOPES: ReadonlySet<string> = new Set([
+  'hardware:team',
+  'hardware:control',
+  'net:bff',
+  'dingtalk_archive:bind',
+])
+
+const DESKTOP_TEAM_CONTEXT_BINDABLE_SCOPES: ReadonlySet<string> = new Set([
+  'storage:team',
+  'team_agent:read',
+  'team_agent:write',
+  'team_agent:manage',
+  'team_intake:read',
+  'team_intake:write',
+  'team_intake:manage',
+])
+
+const DESKTOP_HIGH_SENSITIVITY_SCOPES: ReadonlySet<string> = new Set([
+  'chat:read',
+  'recording:read',
+  'call:read',
+  'wechat_import:read',
+  'wechat_import:manage',
+  'dingtalk_archive:read',
+  'dingtalk_archive:manage',
+  'dingtalk_archive:bound_read',
+  'dingtalk_archive:bind',
+])
+
+const DESKTOP_PROVISIONAL_DEFERRABLE_SCOPES: ReadonlySet<string> = new Set([
+  'pipeline:run',
+  'notification:send',
+  'dingtalk_archive:bind',
+])
+
+export function hasDesktopCrossBoundaryCoexistenceConflict(scopes: Iterable<string>): boolean {
+  let hasCross = false
+  let hasNonBindCross = false
+  let hasPersonal = false
+  let hasBoundRead = false
+  for (const raw of scopes) {
+    const sc = raw.trim()
+    if (sc === 'dingtalk_archive:bound_read') hasBoundRead = true
+    if (DESKTOP_CROSS_BOUNDARY_EGRESS_SCOPES.has(sc)) {
+      hasCross = true
+      if (sc !== 'dingtalk_archive:bind') hasNonBindCross = true
+    }
+    if (DESKTOP_PERSONAL_DATA_SCOPES.has(sc)) hasPersonal = true
+    if ((hasCross && hasPersonal) || (hasBoundRead && hasNonBindCross)) return true
+  }
+  return false
+}
+
+function computeDesktopEffectiveGrantMode(
+  grants: readonly DesktopMiniAppGrantInput[],
+  permissions: DesktopMiniAppSessionSummary['permissions'],
+  privacyTier?: MiniAppPrivacyTier,
+): 'provisional' | undefined {
+  const grantedScopes = new Set(grants.map((g) => g.scope.trim()))
+  for (const p of permissions) {
+    if (!p.required) continue
+    if (privacyTier === 'strict_isolated' && STRICT_ISOLATED_FORBIDDEN_SCOPES.has(p.scope)) continue
+    if (!grantedScopes.has(p.scope)) {
+      return 'provisional'
+    }
+  }
+  return undefined
+}
+
+function extractManifestAISlots(manifest: Partial<MiniAppManifestV0>): string[] {
+  const raw = manifest as Record<string, unknown>
+  const out: string[] = []
+  if (raw.ai && typeof raw.ai === 'object' && !Array.isArray(raw.ai)) {
+    const aiObj = raw.ai as Record<string, unknown>
+    for (const key of ['required_slots', 'optional_slots'] as const) {
+      const list = aiObj[key]
+      if (Array.isArray(list)) {
+        for (const item of list) {
+          if (typeof item === 'string' && item.trim() !== '') out.push(item.trim())
+        }
+      }
+    }
+  }
+  if (Array.isArray(raw.ai_slots)) {
+    for (const item of raw.ai_slots) {
+      if (typeof item === 'string' && item.trim() !== '') out.push(item.trim())
+    }
+  }
+  return out
+}
+
+function buildDesktopPlainLanguageSummary(
+  appName: string,
+  scopes: readonly string[],
+  usesAI: boolean,
+): string {
+  const readLabels: string[] = []
+  const writeLabels: string[] = []
+  const highSensLabels: string[] = []
+  const teamLabels: string[] = []
+  const pushUnique = (arr: string[], label: string) => {
+    if (!arr.includes(label)) arr.push(label)
+  }
+  for (const sc of scopes) {
+    switch (sc) {
+      case 'record:read':
+      case 'quick_note:read':
+        pushUnique(readLabels, '快记')
+        break
+      case 'record:write':
+      case 'quick_note:write':
+        pushUnique(writeLabels, '创建或更新快记')
+        break
+      case 'arrangement:read':
+        pushUnique(readLabels, '日程安排')
+        break
+      case 'arrangement:write':
+      case 'arrangement:delete':
+        pushUnique(writeLabels, '管理日程安排')
+        break
+      case 'topic:read':
+        pushUnique(readLabels, '非私密主题')
+        break
+      case 'person:read':
+        pushUnique(readLabels, '人物关系')
+        break
+      case 'event:read':
+        pushUnique(readLabels, '事件订阅')
+        break
+      case 'event:write':
+      case 'event:manage':
+        pushUnique(writeLabels, '管理事件订阅')
+        break
+      case 'anniversary:read':
+        pushUnique(readLabels, '纪念日')
+        break
+      case 'anniversary:write':
+      case 'anniversary:manage':
+        pushUnique(writeLabels, '管理纪念日')
+        break
+      case 'day_review:read':
+        pushUnique(readLabels, '每日复盘')
+        break
+      case 'day_review:write':
+        pushUnique(writeLabels, '更新每日复盘')
+        break
+      case 'entity:read':
+        pushUnique(readLabels, '实体档案')
+        break
+      case 'entity:write':
+      case 'entity:manage':
+        pushUnique(writeLabels, '管理实体档案')
+        break
+      case 'chat:read':
+        pushUnique(highSensLabels, '指定聊天记录')
+        break
+      case 'recording:read':
+        pushUnique(highSensLabels, '录音与转写')
+        break
+      case 'call:read':
+        pushUnique(highSensLabels, '通话记录')
+        break
+      case 'wechat_import:read':
+      case 'wechat_import:manage':
+        pushUnique(highSensLabels, '微信导入数据')
+        break
+      case 'dingtalk_archive:read':
+      case 'dingtalk_archive:manage':
+      case 'dingtalk_archive:bound_read':
+        pushUnique(highSensLabels, '钉钉聊天存档')
+        break
+      case 'dingtalk_archive:bind':
+        pushUnique(teamLabels, '向指定联系人共享绑定存档')
+        break
+      case 'storage:team':
+      case 'team_agent:read':
+      case 'team_agent:write':
+      case 'team_agent:manage':
+        pushUnique(teamLabels, '访问所选团队协作空间与任务')
+        break
+      case 'team_intake:read':
+      case 'team_intake:write':
+      case 'team_intake:manage':
+        pushUnique(teamLabels, '访问并协作处理所选团队需求与知识库')
+        break
+      case 'hardware:team':
+      case 'hardware:control':
+        pushUnique(teamLabels, '查看或控制所选团队智能硬件')
+        break
+      case 'net:bff':
+        pushUnique(teamLabels, '连接官方业务服务接口')
+        break
+      case 'pipeline:run':
+        pushUnique(writeLabels, '在后台自动运行数据加工管线')
+        break
+      default:
+        break
+    }
+  }
+  const clauses: string[] = []
+  if (readLabels.length > 0) clauses.push(`读取你的${readLabels.join('、')}`)
+  if (highSensLabels.length > 0) clauses.push(`访问高敏数据（${highSensLabels.join('、')}）`)
+  if (writeLabels.length > 0) clauses.push(writeLabels.join('、'))
+  if (teamLabels.length > 0) clauses.push(teamLabels.join('、'))
+  if (usesAI) clauses.push('结合你配置的 AI 模型进行分析或生成')
+  if (clauses.length === 0) {
+    return `「${appName}」将在离线沙箱中运行，仅使用本小程序自身所需的局部能力。`
+  }
+  return `为提供核心体验，「${appName}」需要${clauses.join('，并')}。`
+}
+
+interface VerifiedDesktopOpenPolicyPlan {
+  planMode: DesktopMiniAppOpenPlanMode
+  autoGrants?: DesktopMiniAppGrantInput[]
+  grantMode?: 'provisional'
+  singleCardSummary?: string
+  singleCardUsesAI?: boolean
+  singleCardHasHighSensitivity?: boolean
+  singleCardDeferredScopes?: string[]
+  singleCardBaseGrants?: DesktopMiniAppGrantInput[]
+  singleCardPickerScopes?: string[]
+}
+
+function normalizeServerOpenPolicy(raw: unknown): DesktopMiniAppOpenPolicy | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const obj = raw as Record<string, unknown>
+  const policyVersion = typeof obj.policy_version === 'string' ? obj.policy_version.trim() : ''
+  const mode = typeof obj.mode === 'string' ? obj.mode.trim() : ''
+  if (!policyVersion || !mode) return undefined
+  const autoGrants: DesktopMiniAppGrantInput[] = []
+  if (Array.isArray(obj.auto_grants)) {
+    for (const item of obj.auto_grants) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+      const g = item as Record<string, unknown>
+      const scope = typeof g.scope === 'string' ? g.scope.trim() : ''
+      const range = typeof g.range === 'string' ? g.range.trim() : ''
+      if (!scope || !range) continue
+      const allowedTopics = Array.isArray(g.allowed_topic_uids)
+        ? g.allowed_topic_uids.filter((t): t is string => typeof t === 'string' && t.trim() !== '').map((t) => t.trim())
+        : undefined
+      const allowedChatUids = Array.isArray(g.allowed_chat_session_uids)
+        ? g.allowed_chat_session_uids.filter((t): t is string => typeof t === 'string' && t.trim() !== '').map((t) => t.trim())
+        : undefined
+      const allowedTeamIds = Array.isArray(g.allowed_team_ids)
+        ? sanitizeAllowedTeamIds(g.allowed_team_ids)
+        : undefined
+      autoGrants.push({
+        scope,
+        range: range as DesktopMiniAppGrantInput['range'],
+        ...(allowedTopics && allowedTopics.length > 0 ? { allowed_topic_uids: allowedTopics } : {}),
+        ...(allowedChatUids && allowedChatUids.length > 0 ? { allowed_chat_session_uids: allowedChatUids } : {}),
+        ...(allowedTeamIds && allowedTeamIds.length > 0 ? { allowed_team_ids: allowedTeamIds } : {}),
+      })
+    }
+  }
+  const strList = (v: unknown): string[] | undefined =>
+    Array.isArray(v)
+      ? v.filter((s): s is string => typeof s === 'string' && s.trim() !== '').map((s) => s.trim())
+      : undefined
+  const deferredScopes = strList(obj.deferred_scopes)
+  const promptScopes = strList(obj.prompt_scopes)
+  return {
+    policy_version: policyVersion,
+    mode,
+    ...(typeof obj.reason === 'string' && obj.reason.trim() !== '' ? { reason: obj.reason.trim() } : {}),
+    ...(obj.first_party_official === true ? { first_party_official: true } : {}),
+    ...(obj.owner_private === true ? { owner_private: true } : {}),
+    redline_safe: obj.redline_safe === true,
+    ...(autoGrants.length > 0 ? { auto_grants: autoGrants } : {}),
+    ...(deferredScopes && deferredScopes.length > 0 ? { deferred_scopes: deferredScopes } : {}),
+    ...(promptScopes && promptScopes.length > 0 ? { prompt_scopes: promptScopes } : {}),
+    ...(typeof obj.grant_mode === 'string' && obj.grant_mode.trim() !== '' ? { grant_mode: obj.grant_mode.trim() } : {}),
+  }
+}
+
+function validateAndCanonicalizeDesktopGrants(
+  grants: DesktopMiniAppGrantInput[],
+  declaredSet: Set<string>,
+  privacyTier?: MiniAppPrivacyTier,
+): DesktopMiniAppGrantInput[] | null {
+  const isStrictIsolated = privacyTier === 'strict_isolated'
+  const seen = new Set<string>()
+  const canonical: DesktopMiniAppGrantInput[] = []
+  for (const g of grants) {
+    const scope = String(g.scope ?? '').trim()
+    if (!scope || !declaredSet.has(scope) || seen.has(scope)) return null
+    if (isStrictIsolated && STRICT_ISOLATED_FORBIDDEN_SCOPES.has(scope)) return null
+    seen.add(scope)
+
+    const hasTopics = Array.isArray(g.allowed_topic_uids) && g.allowed_topic_uids.length > 0
+    const hasTeams = Array.isArray(g.allowed_team_ids) && g.allowed_team_ids.length > 0
+    const hasChats = Array.isArray(g.allowed_chat_session_uids) && g.allowed_chat_session_uids.length > 0
+
+    if (isDesktopAllOnlyGrantScope(scope)) {
+      if (g.range !== 'all' || hasTopics || hasTeams || hasChats) return null
+      canonical.push({ scope, range: 'all' })
+      continue
+    }
+    if (isDesktopTeamRangeGrantScope(scope)) {
+      if (hasTopics || hasChats) return null
+      if (g.range === 'all') {
+        if (hasTeams) return null
+        canonical.push({ scope, range: 'all' })
+        continue
+      }
+      if (g.range === 'selected_teams') {
+        const teamIds = sanitizeAllowedTeamIds(g.allowed_team_ids)
+        if (!teamIds) return null
+        canonical.push({ scope, range: 'selected_teams', allowed_team_ids: teamIds })
+        continue
+      }
+      return null
+    }
+    if (isDesktopChatReadGrantScope(scope)) {
+      if (hasTopics || hasTeams || !DESKTOP_CHAT_RANGE_VALUES.has(g.range)) return null
+      if (g.range === 'selected_chats') {
+        const chatUids = sanitizeAllowedChatSessionUids(g.allowed_chat_session_uids)
+        if (!chatUids) return null
+        canonical.push({ scope, range: 'selected_chats', allowed_chat_session_uids: chatUids })
+        continue
+      }
+      if (hasChats) return null
+      canonical.push({ scope, range: g.range })
+      continue
+    }
+    if (scope === 'room:session' || scope === 'room:state') {
+      if (g.range !== 'room' || hasTopics || hasTeams || hasChats) return null
+      canonical.push({ scope, range: 'room' })
+      continue
+    }
+    if (scope === 'conversation:mount' || scope === 'conversation:state') {
+      if (g.range !== 'conversation' || hasTopics || hasTeams || hasChats) return null
+      canonical.push({ scope, range: 'conversation' })
+      continue
+    }
+    if (scope === 'storage:private') {
+      if (g.range !== 'created_by_app' || hasTopics || hasTeams || hasChats) return null
+      canonical.push({ scope, range: 'created_by_app' })
+      continue
+    }
+    if (hasTeams || hasChats) return null
+    if (g.range === 'topics') {
+      if (!hasTopics) return null
+      const topicUids = Array.from(
+        new Set(
+          (g.allowed_topic_uids ?? [])
+            .map((t) => String(t).trim())
+            .filter((t) => t.length > 0),
+        ),
+      )
+      if (topicUids.length === 0) return null
+      canonical.push({ scope, range: 'topics', allowed_topic_uids: topicUids })
+      continue
+    }
+    if (g.range !== 'all' && g.range !== 'created_by_app') return null
+    if (hasTopics) return null
+    canonical.push({ scope, range: g.range })
+  }
+
+  const intakeRead = canonical.find((g) => g.scope === 'team_intake:read')
+  if (
+    canonical.some((g) => g.scope === 'team_intake:write' || g.scope === 'team_intake:manage') &&
+    !intakeRead
+  ) {
+    return null
+  }
+  if (canonical.some((g) => teamIntakeGrantExceedsRead(g, intakeRead))) {
+    return null
+  }
+  const hasWechat = seen.has('wechat_import:read') || seen.has('wechat_import:manage')
+  const hasDing = seen.has('dingtalk_archive:read') || seen.has('dingtalk_archive:manage')
+  if (hasWechat && hasDing) return null
+  if (seen.has('wechat_import:manage') && !seen.has('wechat_import:read')) return null
+  if (seen.has('dingtalk_archive:manage') && !seen.has('dingtalk_archive:read')) return null
+  if (hasDesktopCrossBoundaryCoexistenceConflict(seen)) return null
+
+  return canonical
+}
+
+export function evaluateDesktopMiniAppOpenPolicy(input: {
+  appName: string
+  trustTier?: MiniAppTrustTier
+  firstPartyOfficial: boolean
+  isPublic: boolean
+  isExplicitPrivate?: boolean
+  openPolicy?: DesktopMiniAppOpenPolicy
+  manifest: Partial<MiniAppManifestV0>
+  normalizedPermissions: DesktopMiniAppSessionSummary['permissions']
+  privacyTier?: MiniAppPrivacyTier
+  hasAcknowledgedPublicSocial: boolean
+  launchTeamId?: number
+  priorSaved?: {
+    extensionId: string
+    grants: DesktopMiniAppGrantInput[]
+    declaredScopes?: string[]
+  }
+  extensionId: string
+}): VerifiedDesktopOpenPolicyPlan {
+  const {
+    appName,
+    trustTier,
+    firstPartyOfficial,
+    isPublic,
+    isExplicitPrivate = false,
+    openPolicy,
+    manifest,
+    normalizedPermissions,
+    privacyTier,
+    hasAcknowledgedPublicSocial,
+    launchTeamId,
+    priorSaved,
+    extensionId,
+  } = input
+  if (!openPolicy || openPolicy.policy_version !== 'v2' || openPolicy.mode === 'legacy' || !openPolicy.redline_safe) {
+    return { planMode: 'legacy' }
+  }
+  const declaredScopes = normalizedPermissions.map((p) => p.scope)
+  const declaredSet = new Set(declaredScopes)
+  if (hasDesktopCrossBoundaryCoexistenceConflict(declaredSet)) {
+    return { planMode: 'legacy' }
+  }
+  if (
+    (declaredSet.has('team_intake:write') || declaredSet.has('team_intake:manage')) &&
+    !declaredSet.has('team_intake:read')
+  ) {
+    return { planMode: 'legacy' }
+  }
+  const isStrictIsolated = privacyTier === 'strict_isolated'
+  const effectiveOfficial = Boolean(openPolicy.first_party_official) && (
+    firstPartyOfficial || trustTier === 'system' || trustTier === 'official'
+  )
+  const effectiveOwnerPrivate = Boolean(openPolicy.owner_private) && isExplicitPrivate && !isPublic
+
+  const rawManifest = manifest as Record<string, unknown>
+  const pipelines = Array.isArray(rawManifest.pipelines) ? rawManifest.pipelines : []
+  const aiSlots = extractManifestAISlots(manifest)
+  const hasNonBaselineAI = aiSlots.some((slot) => !DESKTOP_BASELINE_AI_SLOTS.has(slot))
+
+  const mergeWithPriorOptOuts = (candidateAuto: DesktopMiniAppGrantInput[]): DesktopMiniAppGrantInput[] | null => {
+    if (!priorSaved || priorSaved.extensionId !== extensionId) return candidateAuto
+    const prevDeclared = new Set(priorSaved.declaredScopes ?? [])
+    if (prevDeclared.size === 0) return null
+    const prevByScope = new Map(priorSaved.grants.map((g) => [g.scope, cloneWireGrant(g)]))
+    const candByScope = new Map(candidateAuto.map((g) => [g.scope, cloneWireGrant(g)]))
+    const merged: DesktopMiniAppGrantInput[] = []
+    for (const p of normalizedPermissions) {
+      if (isStrictIsolated && STRICT_ISOLATED_FORBIDDEN_SCOPES.has(p.scope)) continue
+      if (prevDeclared.has(p.scope)) {
+        const prev = prevByScope.get(p.scope)
+        if (prev) {
+          merged.push(prev)
+        } else if (p.required && p.scope !== 'pipeline:run' && p.scope !== 'notification:send') {
+          return null
+        }
+      } else {
+        const cand = candByScope.get(p.scope)
+        if (cand) merged.push(cand)
+      }
+    }
+    if (hasDesktopCrossBoundaryCoexistenceConflict(merged.map((g) => g.scope))) return null
+    return merged
+  }
+
+  const buildSingleCard = (): VerifiedDesktopOpenPolicyPlan => {
+    // Preserve narrowed ranges/topics/optional opt-outs on upgrades by routing existing installations to legacy upgrade review (parity with iOS).
+    if (priorSaved && priorSaved.extensionId === extensionId) {
+      return { planMode: 'legacy' }
+    }
+    const hasWechatDeclared = declaredSet.has('wechat_import:read') || declaredSet.has('wechat_import:manage')
+    const hasDingDeclared = declaredSet.has('dingtalk_archive:read') || declaredSet.has('dingtalk_archive:manage')
+    if (
+      (hasWechatDeclared && hasDingDeclared) ||
+      (declaredSet.has('wechat_import:manage') && !declaredSet.has('wechat_import:read')) ||
+      (declaredSet.has('dingtalk_archive:manage') && !declaredSet.has('dingtalk_archive:read'))
+    ) {
+      return { planMode: 'legacy' }
+    }
+    const deferredSet = new Set([...(openPolicy.deferred_scopes ?? []), 'notification:send'])
+    const baseGrants: DesktopMiniAppGrantInput[] = []
+    const pickerScopes: string[] = []
+    const summaryScopes: string[] = []
+    const effectiveDeferred: string[] = []
+    for (const p of normalizedPermissions) {
+      if (isStrictIsolated && STRICT_ISOLATED_FORBIDDEN_SCOPES.has(p.scope)) continue
+      if (p.scope === 'notification:send') {
+        effectiveDeferred.push(p.scope)
+        continue
+      }
+      if (deferredSet.has(p.scope) && (!p.required || DESKTOP_PROVISIONAL_DEFERRABLE_SCOPES.has(p.scope))) {
+        effectiveDeferred.push(p.scope)
+        continue
+      }
+      if (p.scope === 'dingtalk_archive:bind' && !p.required) {
+        effectiveDeferred.push(p.scope)
+        continue
+      }
+      summaryScopes.push(p.scope)
+      if (isDesktopTeamRangeGrantScope(p.scope)) {
+        if (p.default_range === 'all') {
+          baseGrants.push({ scope: p.scope, range: 'all' })
+        } else {
+          pickerScopes.push(p.scope)
+        }
+        continue
+      }
+      if (isDesktopChatReadGrantScope(p.scope)) {
+        pickerScopes.push(p.scope)
+        continue
+      }
+      if (p.scope === 'storage:private') {
+        baseGrants.push({ scope: p.scope, range: 'created_by_app' })
+        continue
+      }
+      if (p.scope === 'room:session' || p.scope === 'room:state') {
+        baseGrants.push({ scope: p.scope, range: 'room' })
+        continue
+      }
+      if (p.scope === 'conversation:mount' || p.scope === 'conversation:state') {
+        baseGrants.push({ scope: p.scope, range: 'conversation' })
+        continue
+      }
+      if (isDesktopAllOnlyGrantScope(p.scope)) {
+        baseGrants.push({ scope: p.scope, range: 'all' })
+        continue
+      }
+      if (p.default_range === 'topics') {
+        pickerScopes.push(p.scope)
+      } else {
+        baseGrants.push({ scope: p.scope, range: p.default_range === 'all' ? 'all' : 'created_by_app' })
+      }
+    }
+    const usesAI = declaredScopes.some((sc) => DESKTOP_AI_SCOPES.has(sc)) || aiSlots.length > 0 || pipelines.length > 0
+    const hasPersonalData = declaredScopes.some((sc) => DESKTOP_PERSONAL_DATA_SCOPES.has(sc))
+    const hasHighSens = declaredScopes.some((sc) => DESKTOP_HIGH_SENSITIVITY_SCOPES.has(sc))
+    return {
+      planMode: 'single_card',
+      singleCardSummary: buildDesktopPlainLanguageSummary(
+        appName,
+        summaryScopes.length > 0 ? summaryScopes : (openPolicy.prompt_scopes ?? []),
+        usesAI,
+      ),
+      singleCardUsesAI: usesAI && (hasPersonalData || hasNonBaselineAI || pipelines.length > 0),
+      singleCardHasHighSensitivity: hasHighSens,
+      singleCardDeferredScopes: [...new Set(effectiveDeferred)].sort(),
+      singleCardBaseGrants: baseGrants,
+      singleCardPickerScopes: pickerScopes,
+    }
+  }
+
+  if (openPolicy.mode === 'direct_auto' || openPolicy.mode === 'direct_provisional') {
+    let valid = true
+    const verified: DesktopMiniAppGrantInput[] = []
+    const seen = new Set<string>()
+    const policyDeferredSet = new Set(openPolicy.deferred_scopes ?? [])
+    for (const g of openPolicy.auto_grants ?? []) {
+      const sc = g.scope.trim()
+      if (!sc || !declaredSet.has(sc) || seen.has(sc) || policyDeferredSet.has(sc)) {
+        valid = false
+        break
+      }
+      if (sc === 'notification:send' || sc === 'pipeline:run') {
+        valid = false
+        break
+      }
+      if (isStrictIsolated && STRICT_ISOLATED_FORBIDDEN_SCOPES.has(sc)) {
+        valid = false
+        break
+      }
+      if (trustTier !== 'system' && DESKTOP_L4_PROMPT_SCOPES.has(sc)) {
+        valid = false
+        break
+      }
+      if (
+        (g.range === 'topics' && (!Array.isArray(g.allowed_topic_uids) || g.allowed_topic_uids.length === 0)) ||
+        (g.range === 'selected_chats' && (!Array.isArray(g.allowed_chat_session_uids) || g.allowed_chat_session_uids.length === 0)) ||
+        (g.range === 'selected_teams' && (!Array.isArray(g.allowed_team_ids) || g.allowed_team_ids.length === 0))
+      ) {
+        valid = false
+        break
+      }
+      verified.push(cloneWireGrant(g))
+      seen.add(sc)
+    }
+
+    // Fail-closed: every non-deferrable required permission MUST be satisfied by verified auto_grants.
+    if (valid) {
+      for (const p of normalizedPermissions) {
+        if (!p.required) continue
+        if (isStrictIsolated && STRICT_ISOLATED_FORBIDDEN_SCOPES.has(p.scope)) continue
+        if (seen.has(p.scope)) continue
+        if (DESKTOP_PROVISIONAL_DEFERRABLE_SCOPES.has(p.scope) && (openPolicy.mode === 'direct_provisional' || policyDeferredSet.has(p.scope))) {
+          continue
+        }
+        valid = false
+        break
+      }
+    }
+
+    if (valid && trustTier !== 'system' && !effectiveOfficial && !effectiveOwnerPrivate) {
+      // Strict 1B client-side fail-closed verification for public community MiniApps.
+      if (pipelines.length > 0) {
+        valid = false
+      } else {
+        let hasAnyAI = aiSlots.length > 0
+        let allL1 = !hasNonBaselineAI
+        let allL1OrL2Read = !hasAnyAI
+        for (const p of normalizedPermissions) {
+          if (isStrictIsolated && STRICT_ISOLATED_FORBIDDEN_SCOPES.has(p.scope)) continue
+          if (p.scope === 'notification:send') continue
+          if (p.scope === 'pipeline:run') {
+            valid = false
+            break
+          }
+          if (DESKTOP_AI_SCOPES.has(p.scope)) {
+            hasAnyAI = true
+            allL1OrL2Read = false
+          }
+          if (!DESKTOP_L1_SANDBOX_SCOPES.has(p.scope)) allL1 = false
+          if (!DESKTOP_L1_SANDBOX_SCOPES.has(p.scope) && !DESKTOP_L2_STANDARD_READ_ONLY_SCOPES.has(p.scope)) {
+            allL1OrL2Read = false
+          }
+        }
+        if (hasAnyAI) allL1OrL2Read = false
+        if (!(allL1 || allL1OrL2Read)) valid = false
+      }
+    } else if (valid && trustTier !== 'system') {
+      for (const p of normalizedPermissions) {
+        if (DESKTOP_L4_PROMPT_SCOPES.has(p.scope) && !(p.scope === 'dingtalk_archive:bind' && !p.required)) {
+          valid = false
+          break
+        }
+      }
+    }
+
+    const canonicalVerified = valid
+      ? validateAndCanonicalizeDesktopGrants(verified, declaredSet, privacyTier)
+      : null
+    if (canonicalVerified !== null) {
+      const mergedRaw = mergeWithPriorOptOuts(canonicalVerified)
+      const merged = mergedRaw !== null
+        ? validateAndCanonicalizeDesktopGrants(mergedRaw, declaredSet, privacyTier)
+        : null
+      if (merged !== null) {
+        const grantMode = openPolicy.mode === 'direct_provisional'
+          ? 'provisional'
+          : computeDesktopEffectiveGrantMode(merged, normalizedPermissions, privacyTier)
+        const hasPickerBackedRange = merged.some(
+          (g) => g.range === 'selected_teams' || g.range === 'topics' || g.range === 'selected_chats',
+        )
+        if (isPublic && !effectiveOfficial && !effectiveOwnerPrivate && !hasAcknowledgedPublicSocial) {
+          if (hasPickerBackedRange) {
+            return buildSingleCard()
+          }
+          return {
+            planMode: 'one_time_social',
+            autoGrants: merged,
+            ...(grantMode ? { grantMode } : {}),
+            singleCardBaseGrants: merged,
+          }
+        }
+        return {
+          planMode: 'direct_open',
+          autoGrants: merged,
+          ...(grantMode ? { grantMode } : {}),
+        }
+      }
+    }
+    return buildSingleCard()
+  }
+
+  if (openPolicy.mode === 'single_card') {
+    const promptScopes = openPolicy.prompt_scopes ?? []
+    if (
+      (effectiveOfficial || effectiveOwnerPrivate) &&
+      typeof launchTeamId === 'number' &&
+      Number.isSafeInteger(launchTeamId) &&
+      launchTeamId > 0 &&
+      promptScopes.length > 0 &&
+      promptScopes.every((sc) => !DESKTOP_L4_PROMPT_SCOPES.has(sc) && DESKTOP_TEAM_CONTEXT_BINDABLE_SCOPES.has(sc))
+    ) {
+      const bound: DesktopMiniAppGrantInput[] = []
+      let canBind = true
+      for (const p of normalizedPermissions) {
+        if (isStrictIsolated && STRICT_ISOLATED_FORBIDDEN_SCOPES.has(p.scope)) continue
+        if (p.scope === 'notification:send' || p.scope === 'pipeline:run') continue
+        if (DESKTOP_L4_PROMPT_SCOPES.has(p.scope)) {
+          if (p.scope === 'dingtalk_archive:bind' && !p.required) continue
+          canBind = false
+          break
+        }
+        if (isDesktopTeamRangeGrantScope(p.scope)) {
+          // Strict team context binding: always narrow to the launched team (never silently widen to "all").
+          bound.push({ scope: p.scope, range: 'selected_teams', allowed_team_ids: [launchTeamId] })
+        } else if (p.scope === 'storage:private') {
+          bound.push({ scope: p.scope, range: 'created_by_app' })
+        } else if (isDesktopAllOnlyGrantScope(p.scope)) {
+          bound.push({ scope: p.scope, range: 'all' })
+        } else if (p.default_range === 'topics' || p.default_range === 'selected_chats') {
+          canBind = false
+          break
+        } else {
+          bound.push({ scope: p.scope, range: p.default_range === 'all' ? 'all' : 'created_by_app' })
+        }
+      }
+      const canonicalBound = canBind
+        ? validateAndCanonicalizeDesktopGrants(bound, declaredSet, privacyTier)
+        : null
+      if (canonicalBound !== null) {
+        let merged = mergeWithPriorOptOuts(canonicalBound)
+        if (merged !== null && priorSaved && priorSaved.extensionId === extensionId) {
+          // Intersect prior team grants with launchTeamId so historical range="all" or another team never overrides strict context narrowing.
+          const intersected: DesktopMiniAppGrantInput[] = []
+          let intersectionOk = true
+          for (const g of merged) {
+            if (!isDesktopTeamRangeGrantScope(g.scope)) {
+              intersected.push(g)
+              continue
+            }
+            if (g.range === 'all') {
+              intersected.push({ scope: g.scope, range: 'selected_teams', allowed_team_ids: [launchTeamId] })
+            } else if (g.range === 'selected_teams' && Array.isArray(g.allowed_team_ids) && g.allowed_team_ids.includes(launchTeamId)) {
+              intersected.push({ scope: g.scope, range: 'selected_teams', allowed_team_ids: [launchTeamId] })
+            } else {
+              intersectionOk = false
+              break
+            }
+          }
+          merged = intersectionOk ? intersected : null
+        }
+        const validatedMerged = merged !== null
+          ? validateAndCanonicalizeDesktopGrants(merged, declaredSet, privacyTier)
+          : null
+        if (validatedMerged !== null) {
+          const grantMode = computeDesktopEffectiveGrantMode(validatedMerged, normalizedPermissions, privacyTier)
+          return {
+            planMode: 'direct_open',
+            autoGrants: validatedMerged,
+            ...(grantMode ? { grantMode } : {}),
+          }
+        }
+      }
+    }
+    return buildSingleCard()
+  }
+
+  return { planMode: 'legacy' }
+}
 
 function computeOfficialStatisticsAutoGrants(input: {
   extensionId: string
@@ -3488,6 +4340,7 @@ export class ArkmeDesktopMiniAppRuntime {
   private readonly pendingConfirmations = new Map<string, PendingConfirmation>()
   private readonly lastSurfaceRefreshAtBySession = new Map<string, number>()
   private readonly persistedGrants = new Map<string, PersistedDesktopGrantRecord>()
+  private readonly persistedPublicSocialAckUserIds = new Set<number>()
   private readonly localTeamCollections = new Map<string, LocalTeamCollectionBucket>()
   private readonly grantRevisions = new Map<string, number>()
   private readonly grantMutationQueue = new Map<string, Promise<void>>()
@@ -3586,6 +4439,14 @@ export class ArkmeDesktopMiniAppRuntime {
     try {
       const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as unknown
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
+      const ackList = (parsed as { publicSocialAckUserIds?: unknown }).publicSocialAckUserIds
+      if (Array.isArray(ackList)) {
+        for (const uid of ackList) {
+          if (typeof uid === 'number' && Number.isSafeInteger(uid) && uid > 0) {
+            this.persistedPublicSocialAckUserIds.add(uid)
+          }
+        }
+      }
       const entries = (parsed as { entries?: unknown }).entries
       if (!entries || typeof entries !== 'object' || Array.isArray(entries)) return
       for (const [key, raw] of Object.entries(entries as Record<string, unknown>)) {
@@ -3659,6 +4520,24 @@ export class ArkmeDesktopMiniAppRuntime {
   private savePersistedGrant(record: PersistedDesktopGrantRecord): void {
     this.ensurePersistedGrantsLoaded()
     this.persistedGrants.set(record.installationId, record)
+    this.flushPersistedGrantStore()
+  }
+
+  private hasAcknowledgedPublicSocial(userId: number): boolean {
+    if (!Number.isSafeInteger(userId) || userId <= 0) return false
+    this.ensurePersistedGrantsLoaded()
+    return this.persistedPublicSocialAckUserIds.has(userId)
+  }
+
+  private markPublicSocialAcknowledged(userId: number): void {
+    if (!Number.isSafeInteger(userId) || userId <= 0) return
+    this.ensurePersistedGrantsLoaded()
+    if (this.persistedPublicSocialAckUserIds.has(userId)) return
+    this.persistedPublicSocialAckUserIds.add(userId)
+    this.flushPersistedGrantStore()
+  }
+
+  private flushPersistedGrantStore(): void {
     if (!this.persistGrantsToDisk) return
     try {
       mkdirSync(this.cacheDir, { recursive: true })
@@ -3667,6 +4546,7 @@ export class ArkmeDesktopMiniAppRuntime {
       const payload = JSON.stringify({
         schemaVersion: 1,
         entries: Object.fromEntries(this.persistedGrants.entries()),
+        publicSocialAckUserIds: [...this.persistedPublicSocialAckUserIds].sort((a, b) => a - b),
       })
       writeFileSync(tmpPath, payload, { mode: 0o600 })
       renameSync(tmpPath, filePath)
@@ -3825,7 +4705,10 @@ export class ArkmeDesktopMiniAppRuntime {
         restored.splice(i, 1)
       }
     }
-    const allRequiredSatisfied = normalizedPermissions.every((p) => !p.required || seen.has(p.scope))
+    const hasCrossBoundaryConflict = hasDesktopCrossBoundaryCoexistenceConflict(seen)
+    const allRequiredSatisfied = !hasCrossBoundaryConflict && normalizedPermissions.every(
+      (p) => !p.required || seen.has(p.scope) || DESKTOP_PROVISIONAL_DEFERRABLE_SCOPES.has(p.scope),
+    )
     const exactPackageMatch = saved.version === version && saved.webSha256 === webSha256.toLowerCase()
     let resolvedPrevDeclared = saved.declaredScopes
     if (resolvedPrevDeclared === undefined) {
@@ -4421,6 +5304,9 @@ export class ArkmeDesktopMiniAppRuntime {
       signature?: string
       trust_tier?: string
       system_slug?: string
+      visibility?: string
+      first_party_official?: boolean
+      open_policy?: unknown
       manifest?: Partial<MiniAppManifestV0>
       privacy_tier?: MiniAppPrivacyTier
       revoked?: boolean
@@ -4594,10 +5480,137 @@ export class ArkmeDesktopMiniAppRuntime {
       finalGrantsConfirmed = true
     }
 
-    // Official first-party MiniApps (verified above by Ed25519 signature and strictly allowlisted scopes)
-    // auto-confirm default_range grants on first open (while preserving user opt-outs on version upgrades).
+    // Official first-party / redline-safe Open Policy v2 adjudication (with legacy fallback).
     const resolvedExtensionId = resolved.extension_id?.trim() || extensionId
-    if (!finalGrantsConfirmed && resolvedExtensionId === extensionId && OFFICIAL_AUTO_GRANT_MINIAPP_IDS.has(extensionId) && MINIAPP_ID_RE.test(extensionId)) {
+    const resolvedOpenPolicy = normalizeServerOpenPolicy(resolved.open_policy)
+    const resolvedFirstPartyOfficial = resolved.first_party_official === true
+      || verifiedIdentity.trustTier === 'system'
+      || verifiedIdentity.trustTier === 'official'
+    const resolvedIsPublic = resolved.visibility === 'public'
+    const resolvedIsExplicitPrivate = resolved.visibility === 'private'
+    const rawLaunchTeamId = launchParams?.team_id ? Number(launchParams.team_id) : NaN
+    const parsedLaunchTeamId = Number.isSafeInteger(rawLaunchTeamId) && rawLaunchTeamId > 0 ? rawLaunchTeamId : undefined
+    let evaluatedOpenPlan: VerifiedDesktopOpenPolicyPlan | undefined
+
+    // Zero-permission public community MiniApps still trigger the one-time account-level public social notice before first open.
+    if (
+      finalGrantsConfirmed &&
+      normalizedPermissions.length === 0 &&
+      resolvedExtensionId === extensionId &&
+      MINIAPP_ID_RE.test(extensionId) &&
+      resolvedOpenPolicy &&
+      resolvedOpenPolicy.policy_version === 'v2' &&
+      resolvedOpenPolicy.mode !== 'legacy' &&
+      resolvedOpenPolicy.redline_safe &&
+      resolvedIsPublic &&
+      !resolvedFirstPartyOfficial &&
+      !resolvedIsExplicitPrivate &&
+      !this.hasAcknowledgedPublicSocial(userId)
+    ) {
+      finalGrantsConfirmed = false
+      evaluatedOpenPlan = {
+        planMode: 'one_time_social',
+        singleCardBaseGrants: [],
+      }
+    }
+
+    if (!finalGrantsConfirmed && !evaluatedOpenPlan && resolvedExtensionId === extensionId && MINIAPP_ID_RE.test(extensionId) && resolvedOpenPolicy) {
+      await this.withInstallationGrantLock(installationId, async () => {
+        const latestRestored = this.restorePersistedGrants(
+          installationId,
+          extensionId,
+          version,
+          webSha256,
+          normalizedPermissions,
+          manifestPrivacyTier,
+        )
+        if (latestRestored.grantsConfirmed) {
+          restored = latestRestored
+          finalGrantsConfirmed = latestRestored.grantsConfirmed
+          finalGrantedPermissions = latestRestored.grantedPermissions
+          evaluatedOpenPlan = { planMode: 'direct_open' }
+          return
+        }
+        this.ensurePersistedGrantsLoaded()
+        const currentRevision = this.currentGrantRevision(installationId)
+        const priorSaved = this.persistedGrants.get(installationId)
+        const recoveredPriorDeclared = priorSaved && priorSaved.extensionId === extensionId
+          ? (priorSaved.declaredScopes ?? this.recoverLegacyDeclaredScopes(priorSaved))
+          : undefined
+        const plan = evaluateDesktopMiniAppOpenPolicy({
+          appName: typeof manifest.name === 'string' && manifest.name.trim() !== '' ? manifest.name.trim() : extensionId,
+          trustTier: verifiedIdentity.trustTier,
+          firstPartyOfficial: resolvedFirstPartyOfficial,
+          isPublic: resolvedIsPublic,
+          isExplicitPrivate: resolvedIsExplicitPrivate,
+          openPolicy: resolvedOpenPolicy,
+          manifest,
+          normalizedPermissions,
+          ...(manifestPrivacyTier ? { privacyTier: manifestPrivacyTier } : {}),
+          hasAcknowledgedPublicSocial: this.hasAcknowledgedPublicSocial(userId),
+          ...(parsedLaunchTeamId !== undefined ? { launchTeamId: parsedLaunchTeamId } : {}),
+          ...(priorSaved ? { priorSaved: { ...priorSaved, ...(recoveredPriorDeclared ? { declaredScopes: recoveredPriorDeclared } : {}) } } : {}),
+          extensionId,
+        })
+        evaluatedOpenPlan = plan
+        if (plan.planMode !== 'direct_open' || !plan.autoGrants) return
+        try {
+          await this.options.extensionPost(
+            '/api/v1/miniapps/grants/upsert',
+            {
+              installation_id: installationId,
+              extension_id: extensionId,
+              version,
+              web_sha256: webSha256,
+              grants: plan.autoGrants,
+              ...(plan.grantMode ? { grant_mode: plan.grantMode } : {}),
+              ...(input.shareRef?.trim() ? { share_ref: input.shareRef.trim() } : {}),
+            },
+            input.signal,
+          )
+        } catch {
+          // Server upsert failed: cleanly downgrade planMode to legacy so summary stays consistent with grantsConfirmed=false.
+          evaluatedOpenPlan = { planMode: 'legacy' }
+          return
+        }
+        const cumulativeDeclaredScopes = Array.from(
+          new Set([
+            ...(recoveredPriorDeclared ?? []),
+            ...normalizedPermissions.map((p) => p.scope),
+          ]),
+        )
+        this.grantRevisions.set(installationId, currentRevision + 1)
+        this.savePersistedGrant({
+          installationId,
+          extensionId,
+          version,
+          webSha256: webSha256.toLowerCase(),
+          grants: plan.autoGrants.map((g) => cloneWireGrant(g)),
+          declaredScopes: cumulativeDeclaredScopes,
+          updatedAt: Date.now(),
+        })
+        this.syncSiblingSessionGrants(
+          '',
+          installationId,
+          extensionId,
+          version,
+          webSha256,
+          plan.autoGrants,
+          cumulativeDeclaredScopes,
+          false,
+          normalizedPermissions,
+        )
+        restored = {
+          grantedPermissions: plan.autoGrants,
+          grantsConfirmed: true,
+          previouslyDeclaredScopes: cumulativeDeclaredScopes,
+        }
+        finalGrantsConfirmed = true
+        finalGrantedPermissions = plan.autoGrants
+      })
+    }
+
+    if (!finalGrantsConfirmed && !resolvedOpenPolicy && resolvedExtensionId === extensionId && OFFICIAL_AUTO_GRANT_MINIAPP_IDS.has(extensionId) && MINIAPP_ID_RE.test(extensionId)) {
       await this.withInstallationGrantLock(installationId, async () => {
         const latestRestored = this.restorePersistedGrants(
           installationId,
@@ -4707,6 +5720,18 @@ export class ArkmeDesktopMiniAppRuntime {
       trustTier: verifiedIdentity.trustTier,
       ...(verifiedIdentity.systemSlug ? { systemSlug: verifiedIdentity.systemSlug } : {}),
       ...(manifestPrivacyTier ? { privacyTier: manifestPrivacyTier } : {}),
+      ...(resolvedFirstPartyOfficial ? { firstPartyOfficial: true } : {}),
+      ...(resolvedIsPublic ? { isPublic: true } : {}),
+      ...(resolvedOpenPolicy ? { openPolicy: resolvedOpenPolicy } : {}),
+      ...(evaluatedOpenPlan ? {
+        openPlanMode: evaluatedOpenPlan.planMode,
+        ...(evaluatedOpenPlan.singleCardSummary ? { singleCardSummary: evaluatedOpenPlan.singleCardSummary } : {}),
+        ...(evaluatedOpenPlan.singleCardUsesAI ? { singleCardUsesAI: true } : {}),
+        ...(evaluatedOpenPlan.singleCardHasHighSensitivity ? { singleCardHasHighSensitivity: true } : {}),
+        ...(evaluatedOpenPlan.singleCardDeferredScopes ? { singleCardDeferredScopes: evaluatedOpenPlan.singleCardDeferredScopes } : {}),
+        ...(evaluatedOpenPlan.singleCardBaseGrants ? { singleCardBaseGrants: evaluatedOpenPlan.singleCardBaseGrants } : {}),
+        ...(evaluatedOpenPlan.singleCardPickerScopes ? { singleCardPickerScopes: evaluatedOpenPlan.singleCardPickerScopes } : {}),
+      } : {}),
       ...(manifest.display && typeof manifest.display === 'object' ? { display: manifest.display as MiniAppDisplayDeclaration } : {}),
       storageSchemaVersion,
       grantsConfirmed: finalGrantsConfirmed,
@@ -5046,7 +6071,9 @@ export class ArkmeDesktopMiniAppRuntime {
         .sort()
         .join('|')
       const filteredScopes = new Set(filtered.map((g) => g.scope))
-      const allRequiredSatisfied = sibling.permissions.every((p) => !p.required || filteredScopes.has(p.scope))
+      const allRequiredSatisfied = !hasDesktopCrossBoundaryCoexistenceConflict(filteredScopes) && sibling.permissions.every(
+        (p) => !p.required || filteredScopes.has(p.scope) || DESKTOP_PROVISIONAL_DEFERRABLE_SCOPES.has(p.scope),
+      )
       // Auto-confirm only matching contract siblings; if required scopes are no longer satisfied, require re-consent.
       if (exactPackageMatch && siblingContractKey === confirmedContractKey && allRequiredSatisfied) {
         sibling.grantsConfirmed = true
@@ -5101,6 +6128,7 @@ export class ArkmeDesktopMiniAppRuntime {
       range?: DesktopMiniAppGrantInput['range']
       allowed_team_ids?: number[]
     }
+    acknowledgePublicSocial?: boolean
     expectedGrantRevision?: number
     signal?: AbortSignal
   }): Promise<DesktopMiniAppSessionSummary> {
@@ -5309,7 +6337,12 @@ export class ArkmeDesktopMiniAppRuntime {
       if (sanitized.some((g) => g.scope === 'dingtalk_archive:manage') && !sanitized.some((g) => g.scope === 'dingtalk_archive:read')) {
         throw new Error('授予 dingtalk_archive:manage 前必须同时授予 dingtalk_archive:read')
       }
+      const isStrictScopeReductionToggle = Boolean(input.toggle && input.toggle.enabled === false)
+      if (!isStrictScopeReductionToggle && hasDesktopCrossBoundaryCoexistenceConflict(sanitized.map((g) => g.scope))) {
+        throw new Error('miniapp_cross_boundary_permission_conflict: 跨边界权限不可与个人数据权限同时授予，请先关闭其中一侧权限')
+      }
 
+      const effectiveGrantMode = computeDesktopEffectiveGrantMode(sanitized, session.permissions, session.privacyTier)
       if (MINIAPP_ID_RE.test(session.extensionId)) {
         await this.options.extensionPost(
           '/api/v1/miniapps/grants/upsert',
@@ -5319,10 +6352,14 @@ export class ArkmeDesktopMiniAppRuntime {
             version: session.version,
             web_sha256: session.webSha256,
             grants: sanitized,
+            ...(effectiveGrantMode ? { grant_mode: effectiveGrantMode } : {}),
             ...(session.shareRef ? { share_ref: session.shareRef } : {}),
           },
           input.signal,
         )
+      }
+      if (input.acknowledgePublicSocial && typeof session.userId === 'number' && session.userId > 0) {
+        this.markPublicSocialAcknowledged(session.userId)
       }
 
       session.grantsConfirmed = true
@@ -7211,6 +8248,16 @@ export class ArkmeDesktopMiniAppRuntime {
       ...(s.trustTier ? { trustTier: s.trustTier } : {}),
       ...(s.systemSlug ? { systemSlug: s.systemSlug } : {}),
       ...(s.privacyTier ? { privacyTier: s.privacyTier } : {}),
+      ...(s.firstPartyOfficial ? { firstPartyOfficial: true } : {}),
+      ...(s.isPublic ? { isPublic: true } : {}),
+      ...(s.openPolicy ? { openPolicy: s.openPolicy } : {}),
+      ...(s.openPlanMode ? { openPlanMode: s.openPlanMode } : {}),
+      ...(s.singleCardSummary ? { singleCardSummary: s.singleCardSummary } : {}),
+      ...(s.singleCardUsesAI ? { singleCardUsesAI: true } : {}),
+      ...(s.singleCardHasHighSensitivity ? { singleCardHasHighSensitivity: true } : {}),
+      ...(s.singleCardDeferredScopes ? { singleCardDeferredScopes: s.singleCardDeferredScopes } : {}),
+      ...(s.singleCardBaseGrants ? { singleCardBaseGrants: s.singleCardBaseGrants } : {}),
+      ...(s.singleCardPickerScopes ? { singleCardPickerScopes: s.singleCardPickerScopes } : {}),
       ...(s.display ? { display: s.display } : {}),
       storageSchemaVersion: s.storageSchemaVersion,
       grantsConfirmed: s.grantsConfirmed,
