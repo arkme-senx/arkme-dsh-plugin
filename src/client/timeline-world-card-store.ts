@@ -114,11 +114,28 @@ interface QueuedRead {
 
 interface InFlightBatch {
   refs: Set<string>
+  refVersions: Map<string, number>
   controller: AbortController
   generation: number
   timeoutId?: ReturnType<typeof setTimeout> | undefined
   timedOut: boolean
   settled: boolean
+}
+
+function mergeHydratedWorldItem(previous: ArkmeWorldFeedItem | undefined, next: ArkmeWorldFeedItem): ArkmeWorldFeedItem {
+  if (
+    next.extendCountKnown === false
+    && previous !== undefined
+    && previous.extendCountKnown !== false
+    && previous.extendCount > 0
+  ) {
+    return {
+      ...next,
+      extendCount: previous.extendCount,
+      extendCountKnown: true,
+    }
+  }
+  return next
 }
 
 /**
@@ -150,6 +167,7 @@ export class TimelineWorldCardStore {
   private batchUnsupported = false
 
   private readonly entries = new Map<string, TimelineWorldCardEntry>()
+  private readonly refVersions = new Map<string, number>()
   private readonly heights = new Map<string, number>()
   private readonly listeners = new Map<string, Set<() => void>>()
   private readonly consumers = new Map<string, Map<symbol, () => number>>()
@@ -221,6 +239,7 @@ export class TimelineWorldCardStore {
     this.queue.clear()
     this.abortAllInFlight()
     this.entries.clear()
+    this.refVersions.clear()
     this.heights.clear()
     this.notifyAll()
   }
@@ -275,6 +294,7 @@ export class TimelineWorldCardStore {
       }
       if (evictedKey === undefined) break
       this.entries.delete(evictedKey)
+      this.refVersions.delete(evictedKey)
     }
   }
 
@@ -376,8 +396,63 @@ export class TimelineWorldCardStore {
 
   recordLoaded(accountKey: string, recordRef: string, item: ArkmeWorldFeedItem): void {
     if (!this.ensureAccountScope(accountKey) || !recordRef) return
-    this.touchEntry(recordRef, { status: 'loaded', item, updatedAtMillis: this.now() })
+    this.bumpRefVersion(recordRef)
+    this.queue.delete(recordRef)
+    const freedBatch = this.detachFromInFlight(recordRef)
+    const previous = this.entries.get(recordRef)?.item
+    const merged = mergeHydratedWorldItem(previous, item)
+    this.touchEntry(recordRef, { status: 'loaded', item: merged, updatedAtMillis: this.now() })
     this.notify(recordRef)
+    if (freedBatch) this.pump()
+  }
+
+  /**
+   * Authoritatively re-fetch a single timeline World card (e.g. after replying or closing detail)
+   * while keeping existing loaded content visible (stale-while-revalidate, zero skeleton flash)
+   * and fencing out older in-flight responses via per-ref version tokens.
+   */
+  revalidate(accountKey: string, recordRef: string): void {
+    if (!this.ensureAccountScope(accountKey) || !recordRef) return
+    const existing = this.entries.get(recordRef)
+    if (!this.consumers.has(recordRef) && existing === undefined) return
+    if (existing?.status === 'unavailable' && this.now() - existing.updatedAtMillis < this.unavailableTtlMillis) {
+      return
+    }
+    this.bumpRefVersion(recordRef)
+    this.queue.delete(recordRef)
+    const freedBatch = this.detachFromInFlight(recordRef)
+    if (existing?.status === 'loaded') {
+      this.touchEntry(recordRef, { ...existing, updatedAtMillis: 0 })
+    } else if (existing?.status === 'unavailable' || existing?.status === 'error') {
+      this.entries.delete(recordRef)
+    }
+    this.enqueue(recordRef, true)
+    if (freedBatch) this.pump()
+  }
+
+  private detachFromInFlight(recordRef: string): boolean {
+    const batch = this.inFlight.get(recordRef)
+    if (!batch) return false
+    this.inFlight.delete(recordRef)
+    batch.refs.delete(recordRef)
+    if (batch.refs.size === 0) {
+      batch.settled = true
+      if (batch.timeoutId !== undefined) clearTimeout(batch.timeoutId)
+      batch.controller.abort()
+      this.activeBatches.delete(batch)
+      return true
+    }
+    return false
+  }
+
+  private isCurrentRefVersion(batch: InFlightBatch, recordRef: string): boolean {
+    return (this.refVersions.get(recordRef) ?? 0) === (batch.refVersions.get(recordRef) ?? 0)
+  }
+
+  private bumpRefVersion(recordRef: string): number {
+    const next = (this.refVersions.get(recordRef) ?? 0) + 1
+    this.refVersions.set(recordRef, next)
+    return next
   }
 
   markUnavailable(accountKey: string, recordRef: string): void {
@@ -610,8 +685,11 @@ export class TimelineWorldCardStore {
 
   private createBatch(refs: readonly string[]): InFlightBatch {
     const controller = new AbortController()
+    const refVersions = new Map<string, number>()
+    for (const ref of refs) refVersions.set(ref, this.refVersions.get(ref) ?? 0)
     const batch: InFlightBatch = {
       refs: new Set(refs),
+      refVersions,
       controller,
       generation: this.generation,
       timedOut: false,
@@ -625,6 +703,7 @@ export class TimelineWorldCardStore {
         controller.abort()
         this.finishBatch(batch)
         for (const ref of batch.refs) {
+          if (!this.isCurrentRefVersion(batch, ref)) continue
           this.applyTransientFailure(ref, TIMEOUT_ERROR_MESSAGE)
         }
         batch.refs.clear()
@@ -682,7 +761,10 @@ export class TimelineWorldCardStore {
         batch.settled = true
         this.finishBatch(batch)
         if (!Array.isArray(items) || items.length !== batchRefs.length) {
-          for (const ref of batch.refs) this.applyTransientFailure(ref, '加载失败')
+          for (const ref of batch.refs) {
+            if (!this.isCurrentRefVersion(batch, ref)) continue
+            this.applyTransientFailure(ref, '加载失败')
+          }
           this.pump()
           return
         }
@@ -690,11 +772,13 @@ export class TimelineWorldCardStore {
         for (let i = 0; i < batchRefs.length; i++) {
           const ref = batchRefs[i]!
           if (!batch.refs.has(ref)) continue
+          if (!this.isCurrentRefVersion(batch, ref)) continue
           const item = items[i]
           if (item === null || item === undefined) {
             this.applyUnavailable(ref)
           } else {
-            this.touchEntry(ref, { status: 'loaded', item, updatedAtMillis: now })
+            const merged = mergeHydratedWorldItem(this.entries.get(ref)?.item, item)
+            this.touchEntry(ref, { status: 'loaded', item: merged, updatedAtMillis: now })
             this.notify(ref)
           }
         }
@@ -721,6 +805,7 @@ export class TimelineWorldCardStore {
         }
         const message = error instanceof Error && error.message.trim() !== '' ? error.message : '加载失败'
         for (const ref of batch.refs) {
+          if (!this.isCurrentRefVersion(batch, ref)) continue
           this.applyTransientFailure(ref, message)
         }
         this.pump()
@@ -736,11 +821,12 @@ export class TimelineWorldCardStore {
         if (batch.settled || generation !== this.generation || controller.signal.aborted) return
         batch.settled = true
         this.finishBatch(batch)
-        if (!batch.refs.has(recordRef)) {
+        if (!batch.refs.has(recordRef) || !this.isCurrentRefVersion(batch, recordRef)) {
           this.pump()
           return
         }
-        this.touchEntry(recordRef, { status: 'loaded', item, updatedAtMillis: this.now() })
+        const merged = mergeHydratedWorldItem(this.entries.get(recordRef)?.item, item)
+        this.touchEntry(recordRef, { status: 'loaded', item: merged, updatedAtMillis: this.now() })
         this.notify(recordRef)
         this.pump()
       })
@@ -748,7 +834,7 @@ export class TimelineWorldCardStore {
         if (batch.settled || generation !== this.generation || controller.signal.aborted) return
         batch.settled = true
         this.finishBatch(batch)
-        if (!batch.refs.has(recordRef)) {
+        if (!batch.refs.has(recordRef) || !this.isCurrentRefVersion(batch, recordRef)) {
           this.pump()
           return
         }

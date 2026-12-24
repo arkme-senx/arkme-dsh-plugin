@@ -13677,7 +13677,12 @@ export function ArkmeSurface({
           item={worldDetail.item}
           readRecordRef={worldDetail.timelineRecordRef}
           shellStyle={{}}
-          onClose={() => setWorldDetail(undefined)}
+          onClose={() => {
+            if (authenticatedAccountKey) {
+              timelineWorldCardStore.revalidate(authenticatedAccountKey, worldDetail.timelineRecordRef)
+            }
+            setWorldDetail(undefined)
+          }}
           onUnavailable={() => {
             if (authenticatedAccountKey) {
               timelineWorldCardStore.markUnavailable(authenticatedAccountKey, worldDetail.timelineRecordRef)
@@ -13699,7 +13704,11 @@ export function ArkmeSurface({
               voiceprintLoading={false}
               interactionsOpen
               onOpenInteractions={() => {}}
-              onInteractionCreated={() => {}}
+              onInteractionCreated={() => {
+                if (authenticatedAccountKey) {
+                  timelineWorldCardStore.revalidate(authenticatedAccountKey, worldDetail.timelineRecordRef)
+                }
+              }}
               onToggleVoiceprint={() => {}}
             />
           </>}

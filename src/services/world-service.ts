@@ -2104,7 +2104,13 @@ export class WorldService {
       ...(videoPreviews.length > 0 ? { videoPreviews } : {}),
       voiceCount,
       ...(voiceDurations.length > 0 ? { voiceDurations } : {}),
-      extendCount: Math.max(0, Math.trunc(numberValue(item.extend_count))),
+      ...(() => {
+        const knownExtendCount = optionalNonNegativeExtendCount(item.extend_count)
+        return {
+          extendCount: knownExtendCount ?? 0,
+          extendCountKnown: knownExtendCount !== undefined,
+        }
+      })(),
       ...(hasMusicPublication ? {
         musicPublication: {
           title: musicTitle,

@@ -931,6 +931,8 @@ export interface ArkmeWorldFeedItem {
   voiceCount: number
   voiceDurations?: number[]
   extendCount: number
+  /** True when backend explicitly returned `extend_count`; false when omitted (e.g. fail-open timeout or legacy Host). */
+  extendCountKnown?: boolean
   recordType?: 'extension_publication' | 'sound_excerpt' | 'music_publication' | 'theme_publication' | 'video_publication'
   soundExcerpt?: import('./world-sound-contract.js').WorldSoundExcerpt
   soundStatus?: 'pending'|'published'|'rejected'|'withdrawn'

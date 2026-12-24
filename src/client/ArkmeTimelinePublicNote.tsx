@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import { CaretRight } from '@phosphor-icons/react/dist/icons/CaretRight'
+import { ChatCircle } from '@phosphor-icons/react/dist/icons/ChatCircle'
 import { GlobeHemisphereEast } from '@phosphor-icons/react/dist/icons/GlobeHemisphereEast'
 import { MusicNote } from '@phosphor-icons/react/dist/icons/MusicNote'
 import { Palette } from '@phosphor-icons/react/dist/icons/Palette'
@@ -34,6 +35,7 @@ import {
 const sdk = createArkmeSdk()
 const DEFAULT_PERSON_NAME = '即我用户'
 const LEGACY_FORBIDDEN_NAME = 'Arkme用户'
+export const WORLD_REPLY_HOT_THRESHOLD = 10
 const TRAILING_THEME_SHARE_URL_RE = /\s*(https?:\/\/[^\s]+\/s\/[A-Za-z0-9_-]+(?:#theme)?)\s*$/i
 const TRAILING_WORLD_SHARE_URL_RE = /\s*(?:点击链接(?:观看完整视频|试听完整音乐|收听完整音乐(?:与歌词)?|查看完整内容)[：:]\s*)?(https?:\/\/[^\s]+\/(?:app\/)?(?:sticker-pack|extension|plugin|music|share\/(?:sticker-pack|extension|music|video|theme))\/[^\s]+)\s*$/i
 
@@ -69,6 +71,11 @@ function sanitizeDisplayName(value: string | undefined): string {
   const trimmed = (value ?? '').trim()
   if (trimmed === '' || trimmed === LEGACY_FORBIDDEN_NAME) return ''
   return trimmed
+}
+
+export function formatWorldReplyCount(count: number): string {
+  const safe = Number.isFinite(count) ? Math.max(0, Math.trunc(count)) : 0
+  return safe > 999 ? '999+' : String(safe)
 }
 
 export function formatWorldMediaClock(seconds: number): string {
@@ -478,7 +485,11 @@ export function ArkmeTimelinePublicNote({
     const isEmptyContent = headline === '' && visibleText === '' && linkChip === undefined && mediaItems.length === 0 && !hasVoicePill
     const accessibilityLead = tr('{v0}发到了世界', { v0: resolvedAuthorName })
     const accessibilitySummary = headline || visibleText || linkChip?.label || ''
-    const ariaLabel = accessibilitySummary ? `${accessibilityLead}：${accessibilitySummary}` : accessibilityLead
+    const replyCount = Math.max(0, Math.trunc(loadedItem.extendCount))
+    const replyLabel = replyCount > 0 ? tr('回应 {v0}', { v0: formatWorldReplyCount(replyCount) }) : ''
+    const replyAriaSuffix = replyCount > 0 ? `，${tr('{v0} 条回应', { v0: String(replyCount) })}` : ''
+    const ariaLabel = `${accessibilitySummary ? `${accessibilityLead}：${accessibilitySummary}` : accessibilityLead}${replyAriaSuffix}`
+    const isHotReply = replyCount >= WORLD_REPLY_HOT_THRESHOLD
 
     cardNode = (
       <button
@@ -516,8 +527,17 @@ export function ArkmeTimelinePublicNote({
         )}
         {isEmptyContent && <div style={styles.fallbackText}>{tr('发布了一条内容')}</div>}
         <div style={styles.footer}>
-          {loadedItem.extendCount > 0
-            ? <span style={styles.footerCount}>{tr('回应 {v0}', { v0: String(loadedItem.extendCount) })}</span>
+          {replyCount > 0
+            ? (
+              <span
+                data-arkme-world-reply-count={String(replyCount)}
+                data-arkme-world-reply-heat={isHotReply ? 'hot' : 'normal'}
+                style={isHotReply ? styles.footerCountHot : styles.footerCount}
+              >
+                <ChatCircle size={12} weight={isHotReply ? 'fill' : 'regular'} aria-hidden />
+                <span>{replyLabel}</span>
+              </span>
+            )
             : <span />}
           <span style={styles.footerAction}>
             <span>{tr('查看')}</span>
@@ -628,11 +648,16 @@ export function ArkmeTimelinePublicNote({
         {...(loadedItem === undefined ? {} : { initialItem: loadedItem })}
         {...(onOpenAuthor ? { onOpenAuthor: () => { setFallbackOpen(false); onOpenAuthor() } } : {})}
         onUnavailable={() => {
-          store.markUnavailable(resolvedAccountKey, recordRef)
+          if (resolvedAccountKey) store.markUnavailable(resolvedAccountKey, recordRef)
           setFallbackOpen(false)
         }}
-        onRevalidated={item => store.recordLoaded(resolvedAccountKey, recordRef, item)}
-        onClose={() => setFallbackOpen(false)}
+        onRevalidated={item => {
+          if (resolvedAccountKey) store.recordLoaded(resolvedAccountKey, recordRef, item)
+        }}
+        onClose={() => {
+          setFallbackOpen(false)
+          if (resolvedAccountKey) store.revalidate(resolvedAccountKey, recordRef)
+        }}
       />
     )}
   </>
@@ -691,12 +716,13 @@ function WorldTimelineMediaTile({ item, single, overflowCount }: {
   )
 }
 
-function PublicNoteDialog({ recordRef, initialItem, onOpenAuthor, onUnavailable, onRevalidated, onClose }: {
+function PublicNoteDialog({ recordRef, initialItem, onOpenAuthor, onUnavailable, onRevalidated, onInteractionCreated, onClose }: {
   recordRef: string
   initialItem?: ArkmeWorldFeedItem
   onOpenAuthor?: () => void
   onUnavailable?: () => void
   onRevalidated?: (item: ArkmeWorldFeedItem) => void
+  onInteractionCreated?: () => void
   onClose(): void
 }) {
   const [item, setItem] = useState<ArkmeWorldFeedItem | undefined>(initialItem)
@@ -767,7 +793,12 @@ function PublicNoteDialog({ recordRef, initialItem, onOpenAuthor, onUnavailable,
                 : item.teamAuthor
                   ? { onOpenAuthor: () => { onClose(); arkmeUi.showTeamWorld({ jotmoId: item.teamAuthor!.jotmoId, name: item.teamAuthor!.name }) } }
                   : {})}
-              onOpenInteractions={() => setComments(value => !value)} onInteractionCreated={() => {}} onToggleVoiceprint={() => {}} />
+              onOpenInteractions={() => setComments(value => !value)}
+              onInteractionCreated={() => {
+                setRevision(value => value + 1)
+                onInteractionCreated?.()
+              }}
+              onToggleVoiceprint={() => {}} />
           </>}
     </div>
   </div>, document.body)
@@ -1015,12 +1046,33 @@ const styles = {
     color: arkmeTheme.secondary,
   },
   footerCount: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 4,
+    minWidth: 0,
+    whiteSpace: 'nowrap',
     color: arkmeTheme.secondary,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  footerCountHot: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 4,
+    minWidth: 0,
+    whiteSpace: 'nowrap',
+    padding: '2px 7px',
+    borderRadius: 999,
+    background: arkmeTheme.accentSoft,
+    color: arkmeTheme.accent,
+    fontWeight: 500,
+    fontVariantNumeric: 'tabular-nums',
   },
   footerAction: {
     display: 'inline-flex',
     alignItems: 'center',
     gap: 2,
+    flex: 'none',
+    whiteSpace: 'nowrap',
     color: arkmeTheme.secondary,
   },
 } satisfies Record<string, CSSProperties>
