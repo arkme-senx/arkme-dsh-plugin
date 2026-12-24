@@ -11625,9 +11625,21 @@ export function ArkmeSurface({
     textareaRef.current?.focus()
   }, [activeRecordReeditComposer, archiveReadOnly, authenticatedAccountKey, baseComposerDraftKey, composerDraftKey, conversationKey, directAdmission.blocked, messageMerge, recordInputCaptureOwner, removeUnconfirmedLocalSend, source?.accessKind, source?.kind, syncUncertainSendSnapshotUids, teamGroupContextState.scope, teamGroupContextState.state, teamIdentityScope])
 
+  const mediaRetryRefreshAtRef = useRef(0)
+  useEffect(() => { mediaRetryRefreshAtRef.current = 0 }, [conversationKey])
+  const retryMessageMedia = useCallback((attempt: number) => {
+    // Attempt 1 lets Host media_ref_recovery re-sign directly; team delegation sourceBound refs
+    // or a second manual retry refresh the current timeline window to obtain fresh handles.
+    if (attempt < 2 && source?.accessKind !== 'team_delegation') return
+    const now = Date.now()
+    if (now - mediaRetryRefreshAtRef.current < 5_000) return
+    mediaRetryRefreshAtRef.current = now
+    void refreshCurrentWindow().catch(() => undefined)
+  }, [refreshCurrentWindow, source?.accessKind])
+
   // Draft updates must not rebuild every loaded message. Event handlers read the
   // latest committed actions; render dependencies below contain only timeline facts.
-  const timelineActionValues = { activateSelfSource, openChatMessage, openMemberEventProfile, openMemberHover, openMemberMenu, openMemberProfile, openBotHover, openBotMenu, openBotProfile, openMentionMemberProfile, openMessageCopyLinkDetail, openMessageMenu, openFileRecoveryMenu, openMomentDetail, openNoteDetail, openWorldDetail, openRecordReedit, reconcileUncertainSend, recoverUncertainSend, retryAiPolish, toggleSelectedMessage, updateComposerText,
+  const timelineActionValues = { activateSelfSource, openChatMessage, openMemberEventProfile, openMemberHover, openMemberMenu, openMemberProfile, openBotHover, openBotMenu, openBotProfile, openMentionMemberProfile, openMessageCopyLinkDetail, openMessageMenu, openFileRecoveryMenu, openMomentDetail, openNoteDetail, openWorldDetail, openRecordReedit, reconcileUncertainSend, recoverUncertainSend, retryAiPolish, retryMessageMedia, toggleSelectedMessage, updateComposerText,
     openTimelineExtensionParent, refreshReedits: reeditSubmissions.refresh }
   const timelineActions = useRef(timelineActionValues)
   useLayoutEffect(() => { timelineActions.current = timelineActionValues })
@@ -12006,6 +12018,7 @@ export function ArkmeSurface({
                               isMentionClickable={mentionOpensMemberProfile}
                               onStickerForward={() => { openForwardTargetPicker([item]) }}
                               onLaunchStickerWorkshop={context => { arkmeStickerPackStore.openWorkshop(context) }}
+                              onMediaRetry={(_block, attempt) => { timelineActions.current.retryMessageMedia(attempt) }}
                               onLongArticleUpdated={detail => {
                                 setItems(current => current.map(candidate => candidate.itemUid === detail.itemUid
                                   ? {

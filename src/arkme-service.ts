@@ -1296,7 +1296,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
       hydrateArchivedTopicRecords: input => this.chat.hydrateArchivedTopicRecords(input),
     }
     this.stickerPacks = new StickerPackService(this.runtime)
-    this.unifiedTimeline = new UnifiedChatTimelineService(this.runtime, this.source, this.chat, this.interwoven, createTimelineCache, this.offlineContexts)
+    this.unifiedTimeline = new UnifiedChatTimelineService(this.runtime, this.source, this.chat, this.interwoven, createTimelineCache, this.offlineContexts, this.media)
     this.realtime.audienceSourceAliases=key=>this.unifiedTimeline.audienceAliases(key)
     this.messageSync = new ChatMessageSyncService(this.runtime, this.unifiedTimeline, this.source, this.chat, (progress, sourceKeys, projections, interactionSourceKeys) => {
       const event = { type: 'message-sync-progress' as const, revision: this.realtime.nextChatClientRevision(), progress,
@@ -2274,6 +2274,7 @@ recordingAnalysisV1: true,
     this.auth.dispose()
     this.bot.dispose()
     this.extensionReview.dispose()
+    void this.media.flushPendingMediaRefRecovery()
     this.media.dispose()
     this.recordingEntitiesOwner.dispose()
     this.offlineContexts.dispose()
@@ -4001,9 +4002,20 @@ recordingAnalysisV1: true,
       const items = ranked.slice(0, limit)
       const hasMore = ranked.length > limit
       const last = items.at(-1)
-      return { source: resultSource, items, hasMore,
+      const localPage: ArkmeTimelinePage = { source: resultSource, items, hasMore,
         ...(confirmedHead || items.length ? { cache: { origin: 'local' as const, persistence: 'committed' as const, stale: true } } : {}),
         ...(hasMore && last ? { nextCursor: selfFeedLocalCursor({ itemUid: last.itemUid, sendAtMillis: last.sendAtMillis }) } : {}) }
+      if (typeof this.media?.ensureTimelinePageMediaRecoverable !== 'function') {
+        return localPage
+      }
+      const recovered = await this.media.ensureTimelinePageMediaRecoverable(session.userId, localPage, { isSelfFeed: true })
+        .catch(() => ({ page: localPage, hasUnrecoverable: false }))
+      options.signal?.throwIfAborted()
+      const afterMediaCheck = await this.runtime.requireSession()
+      if (afterMediaCheck.userId !== session.userId || afterMediaCheck.refreshToken !== session.refreshToken) {
+        throw new ArkmePluginError('read-account-changed', '登录账号已变化，请重新读取', false, 409)
+      }
+      return recovered.page
     }
     if (options.desktopLocal && (!localInitial || source.groupDelegation
       || source.kind !== 'private_chat' && source.kind !== 'group_chat')) {
