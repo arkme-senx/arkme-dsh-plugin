@@ -454,16 +454,15 @@ function runExtendedStaticAudit(params: {
         upgradePrompt: `请为「${manifest?.name ?? '该小程序'}」接入 activity_semantic_v1：在 manifest.json 添加可选权限 activity:write (required: false, default_range: "all") 与 activity_spec (mode: "semantic")，并在关键用户动作处上报不含敏感信息的语义事件与数值指标。`,
       }),
     })
-    const isInteractiveApp = declaredScopes.has('storage:private') || declaredScopes.has('storage:team') || declaredScopes.has('room:session') || declaredScopes.has('conversation:state') || /<button\b|<canvas\b/i.test(combinedHtml)
-    if (!hasSemanticActivity && manifest?.activity_spec?.mode !== 'lifecycle_only' && isInteractiveApp) {
+    if (!hasSemanticActivity && manifest?.activity_spec?.mode !== 'lifecycle_only') {
       issues.push({
-        severity: 'info',
+        severity: 'warning',
         domain: 'activity',
         code: 'upgrade_activity_semantic_v1',
         source: 'static',
         path: 'manifest.json',
-        message: '尚未接入 activity_semantic_v1 行为账本（可选能力），接入后可让本人与私密 Arko 复盘具体使用轨迹与成果',
-        suggestion: '在 manifest.json 增加可选权限 activity:write (required: false) 与 activity_spec，并在关键操作调用 mp.activity.begin/emit/end',
+        message: '尚未接入 activity_semantic_v1（Arko 操作明细复盘），发布后小程序「...」菜单将提示待升级兼容',
+        suggestion: '在 manifest.json 增加可选权限 activity:write (required: false, default_range: "all") 与 activity_spec (mode: "semantic")，并在关键真实业务操作处调用 window.mp.activity.emit/begin/end（严禁含 PII/敏感字段）',
       })
     }
   }
