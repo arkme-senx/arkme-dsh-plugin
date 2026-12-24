@@ -262,4 +262,12 @@ describe('workbench page lifetime', () => {
     expect(current.nextCursor).toBe('')
     expect(pager.error).toBe('')
   })
+
+  it('aborts publication without mutating published state when beforePublish returns false', async () => {
+    await act(async () => { renderer = create(<Harness first={page('a', '', 'old-view')} scope="42" />) })
+    const result = await act(async () => await pager.refresh(page('stale-b', '', 'stale-view'), undefined, false, () => false))
+    expect(result).toBeUndefined()
+    expect(current.viewRef).toBe('old-view')
+    expect(current.items.map(item => item.text)).toEqual(['a'])
+  })
 })

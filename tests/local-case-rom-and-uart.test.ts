@@ -24,6 +24,7 @@ import {
   fwBleCrc16,
   parseCaseStatusJson,
 } from '../src/local-case/uart-client.js'
+import { computeUsbPlanPendantKey } from '../src/local-case/state.js'
 
 class MockRomTransport implements CaseSerialTransport {
   readonly path = '/dev/cu.usbserial-mock'
@@ -600,7 +601,7 @@ describe('ESP32-S3 ROM SLIP client & JW_Station UART client', () => {
     expect(settled.uptimeMs).toBe(2800)
     expect(settled.otaStateReported).toBe(false)
 
-    // Real low-battery + truly missing SD (sd_state=no_card, battery_mv=3500) must NOT wait when wifi is configured
+    // Real low-battery (rail=off) + truly missing SD (sd_state=no_card, battery_mv=3500) must NOT wait when wifi is configured
     let lowBattPolls = 0
     const lowBattTransport = new MockUartTransport((cmd, push) => {
       if (cmd !== 'STATUS') return
@@ -615,7 +616,7 @@ describe('ESP32-S3 ROM SLIP client & JW_Station UART client', () => {
           uptime_ms: 400,
           external_power: false,
           battery_mv: 3500,
-          rail: 'boost',
+          rail: 'off',
           wifi_configured: true,
           wifi_connected: false,
           sd_mounted: false,
@@ -678,5 +679,194 @@ describe('ESP32-S3 ROM SLIP client & JW_Station UART client', () => {
     expect(res.restoreUploadResume).toBe(true)
     expect(res.confirmedStatus.syncAuto).toBe(false)
     expect(res.confirmedStatus.uploadPaused).toBe(true)
+  })
+
+  it('matches jotmo-device computeUSBPendantKey cross-repo golden vector (32-char hex with -ref domain)', () => {
+    // Hardcoded cross-repo golden vector computed from jotmo-device/gin/compound/firmware_usb.go:
+    // sha256("jotmo-usb-pendant-ref-v1\ncase_90da727096bc\na1b2c3d4e5f600112233445566778899\n7795917A60FC1699")[:16]
+    const expected = 'e36dc57368e1391a75be646c6f7731d0'
+    expect(computeUsbPlanPendantKey('case_90da727096bc', 'a1b2c3d4e5f600112233445566778899', '7795917A60FC1699')).toBe(expected)
+    expect(computeUsbPlanPendantKey(' case_90da727096bc ', ' a1b2c3d4e5f600112233445566778899 ', ' 7795917a60fc1699 ')).toBe(expected)
+    expect(expected).toHaveLength(32)
+  })
+
+  it('queryStatusSettled settles Mux cold boot past 3500ms, steady-state Mux switch, Hub cold boot, short-circuits cross-env, and skips wait on booted missing-SD', async () => {
+    // 1. CHARGE_V1_3 Mux cold boot: usb_snapshot_valid stays false at uptime_ms=3541 and resolves at 4621ms with parked bay 1 pendant
+    let muxColdPolls = 0
+    const muxColdUptimes = [514, 1551, 2451, 3541, 4621]
+    const muxColdTransport = new MockUartTransport((cmd, push) => {
+      if (cmd !== 'STATUS') return
+      const idx = Math.min(muxColdPolls++, muxColdUptimes.length - 1)
+      const done = idx >= 4
+      push(
+        `CASE: ${JSON.stringify({
+          case_id: 'case_90da727096bc',
+          environment: 'test',
+          firmware: '1.3.0+gcc60556',
+          uptime_ms: muxColdUptimes[idx],
+          external_power: true,
+          battery_pct: 92,
+          battery_mv: 4098,
+          rail: 'host',
+          wifi_configured: true,
+          wifi_connected: false,
+          sd_mounted: idx >= 1,
+          sd_state: idx >= 1 ? 'ready' : 'recovering',
+          sd_total_bytes: idx >= 3 ? 15_929_966_592 : null,
+          sd_free_bytes: idx >= 3 ? 13_026_099_200 : null,
+          usb_snapshot_valid: done,
+          recorders: done
+            ? [{ serial: '7795917A60FC1699', usb_live: false, observed_age_s: 2, bay: 1, firmware_version: '2.5.3' }]
+            : [],
+        })}`,
+      )
+    })
+    const muxCold = await new CaseUartClient(muxColdTransport).queryStatusSettled(1000, undefined, 5, { expectedEnv: 'test' })
+    expect(muxColdPolls).toBe(5)
+    expect(muxCold.usbSnapshotValid).toBe(true)
+    expect(muxCold.recorders).toHaveLength(1)
+    expect(muxCold.recorders[0]!.serial).toBe('7795917A60FC1699')
+    expect(muxCold.recorders[0]!.fresh).toBe(true)
+
+    // 2. CHARGE_V1_3 steady-state Mux switch (uptime_ms=8936 >= 3500): retries transient usb_snapshot_valid=false
+    let muxSwitchPolls = 0
+    const muxSwitchTransport = new MockUartTransport((cmd, push) => {
+      if (cmd !== 'STATUS') return
+      muxSwitchPolls++
+      const done = muxSwitchPolls >= 3
+      push(
+        `CASE: ${JSON.stringify({
+          case_id: 'case_90da727096bc',
+          environment: 'test',
+          firmware: '1.3.0+gcc60556',
+          uptime_ms: 8936 + muxSwitchPolls * 400,
+          external_power: true,
+          rail: 'host',
+          wifi_configured: true,
+          wifi_connected: false,
+          sd_mounted: true,
+          sd_state: 'ready',
+          sd_total_bytes: 15_929_966_592,
+          usb_snapshot_valid: done,
+          recorders: done
+            ? [{ serial: '7795917A60FC1699', usb_live: true, observed_age_s: 0, bay: 1, firmware_version: '2.5.3' }]
+            : [],
+        })}`,
+      )
+    })
+    const muxSwitch = await new CaseUartClient(muxSwitchTransport).queryStatusSettled(1000, undefined, 5, { expectedEnv: 'test' })
+    expect(muxSwitchPolls).toBe(3)
+    expect(muxSwitch.usbSnapshotValid).toBe(true)
+    expect(muxSwitch.recorders[0]?.serial).toBe('7795917A60FC1699')
+
+    // 3. CHARGE_V0_2 Hub cold boot: reports usb_snapshot_valid=true at uptime_ms=477 before CH334 + pendant enumerate
+    let hubColdPolls = 0
+    const hubColdUptimes = [477, 1350, 2100]
+    const hubColdTransport = new MockUartTransport((cmd, push) => {
+      if (cmd !== 'STATUS') return
+      const idx = Math.min(hubColdPolls++, hubColdUptimes.length - 1)
+      push(
+        `CASE: ${JSON.stringify({
+          case_id: 'case_e83dc1e2845c',
+          environment: 'test',
+          firmware: '1.3.0+g152c591',
+          uptime_ms: hubColdUptimes[idx],
+          external_power: true,
+          rail: 'host',
+          wifi_configured: true,
+          wifi_connected: false,
+          sd_mounted: true,
+          sd_state: 'ready',
+          sd_total_bytes: 15_672_311_808,
+          usb_snapshot_valid: true,
+          recorders: idx >= 2
+            ? [{ serial: '94FD7F7E57BACD2A', usb_live: true, observed_age_s: 0, firmware_version: '2.5.3' }]
+            : [],
+        })}`,
+      )
+    })
+    const hubCold = await new CaseUartClient(hubColdTransport).queryStatusSettled(1000, undefined, 5, { expectedEnv: 'test' })
+    expect(hubColdPolls).toBe(3)
+    expect(hubCold.recorders[0]?.serial).toBe('94FD7F7E57BACD2A')
+
+    // 4. Already-booted case with missing SD (sd_state=unmounted) MUST NOT waste settle budget
+    let missingSdPolls = 0
+    const missingSdTransport = new MockUartTransport((cmd, push) => {
+      if (cmd !== 'STATUS') return
+      missingSdPolls++
+      push(
+        `CASE: ${JSON.stringify({
+          case_id: 'case_e83dc1e2845c',
+          environment: 'test',
+          firmware: '1.3.6',
+          uptime_ms: 12_000,
+          external_power: true,
+          rail: 'host',
+          wifi_configured: true,
+          wifi_connected: true,
+          sd_mounted: false,
+          sd_state: 'unmounted',
+          usb_snapshot_valid: true,
+          recorders: [],
+        })}`,
+      )
+    })
+    const missingSd = await new CaseUartClient(missingSdTransport).queryStatusSettled(1000, undefined, 5, { expectedEnv: 'test' })
+    expect(missingSdPolls).toBe(1)
+    expect(missingSd.sdMounted).toBe(false)
+
+    // 5. Cross-environment or null-environment short-circuits on frame #1 even while usb_snapshot_valid=false
+    for (const badEnv of ['test', null] as const) {
+      let envPolls = 0
+      const envTransport = new MockUartTransport((cmd, push) => {
+        if (cmd !== 'STATUS') return
+        envPolls++
+        push(
+          `CASE: ${JSON.stringify({
+            case_id: 'case_90da727096bc',
+            environment: badEnv,
+            firmware: '1.3.0+gcc60556',
+            uptime_ms: 514,
+            external_power: true,
+            rail: 'host',
+            sd_mounted: false,
+            sd_state: 'recovering',
+            usb_snapshot_valid: false,
+            recorders: [],
+          })}`,
+        )
+      })
+      const resEnv = await new CaseUartClient(envTransport).queryStatusSettled(1000, undefined, 5, { expectedEnv: 'production' })
+      expect(envPolls).toBe(1)
+      expect(resEnv.environment).toBe(badEnv)
+    }
+
+    // 6. Follow-up transient STATUS read timeout falls back to last valid status instead of throwing
+    let timeoutPolls = 0
+    const timeoutTransport = new MockUartTransport((cmd, push) => {
+      if (cmd !== 'STATUS') return
+      timeoutPolls++
+      if (timeoutPolls === 1) {
+        push(
+          `CASE: ${JSON.stringify({
+            case_id: 'case_90da727096bc',
+            environment: 'test',
+            firmware: '1.3.0+gcc60556',
+            uptime_ms: 5000,
+            external_power: true,
+            rail: 'host',
+            usb_snapshot_valid: false,
+            recorders: [],
+          })}`,
+        )
+      }
+      // Subsequent STATUS commands drop silently -> read timeout
+    })
+    const fallbackStatus = await new CaseUartClient(timeoutTransport).queryStatusSettled(120, undefined, 5, {
+      expectedEnv: 'test',
+      settleBudgetMs: 300,
+    })
+    expect(fallbackStatus.caseId).toBe('case_90da727096bc')
+    expect(fallbackStatus.usbSnapshotValid).toBe(false)
   })
 })

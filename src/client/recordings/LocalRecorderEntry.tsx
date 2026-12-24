@@ -216,13 +216,13 @@ export function LocalRecorderPanel({ mediaPath, onClose, onShowImports }: { medi
                   {!cases.length && !recorders.length && <option value="">{tr('等待连接设备')}</option>}
                   {cases.map(row => <option key={`case:${row.id}`} value={`case:${row.id}`}>{tr('充电盒')} · {row.shortId}</option>)}
                   {recorders.map(row => <option key={`recorder:${row.id}`} value={`recorder:${row.id}`}>{tr('录音器')} · {row.serialNumber ?? row.name}</option>)}
-                </select><small>{activeCase ? `${tr(activeCase.connected ? '已连接' : '未连接')} · ${activeCase.dockedPendants.length} ${tr('个在仓吊坠')}` : device ? `${tr(device.connected ? '已连接' : '离线缓存')} · ${device.recordingCount} ${tr('条录音')}` : tr('通过 USB 连接充电盒或录音器')}</small>
+                </select><small>{activeCase ? (activeCase.telemetryRedacted ? `${tr(activeCase.connected ? '已连接' : '未连接')} · ${tr('暂未读取详情')}` : activeCase.usbScanPending ? (activeCase.connected ? (activeCase.dockedPendants.length > 0 ? `${tr('已连接')} · ${activeCase.dockedPendants.length} ${tr('个在仓吊坠')} · ${tr('扫描中')}` : `${tr('已连接')} · ${tr('正在扫描吊坠')}`) : `${tr('未连接')} · ${tr('上次扫描未完成')}`) : `${tr(activeCase.connected ? '已连接' : '未连接')} · ${activeCase.dockedPendants.length} ${tr('个在仓吊坠')}`) : device ? `${tr(device.connected ? '已连接' : '离线缓存')} · ${device.recordingCount} ${tr('条录音')}` : tr('通过 USB 连接充电盒或录音器')}</small>
               </label>
             </div>
             {activeCase && <section className="arkme-case-sidebar-spec" aria-label={tr('充电盒概览')}>
-              <div className="arkme-case-spec-row"><span>{tr('固件版本')}</span><strong>{activeCase.displayVersion ?? (activeCase.firmwareVersion === 'engineering' ? tr('早期工程版本') : activeCase.firmwareVersion) ?? tr('未知')}</strong></div>
+              <div className="arkme-case-spec-row"><span>{tr('固件版本')}</span><strong>{activeCase.telemetryRedacted ? tr('暂未读取') : (activeCase.displayVersion ?? (activeCase.firmwareVersion === 'engineering' ? tr('早期工程版本') : activeCase.firmwareVersion) ?? tr('未知'))}</strong></div>
               <div className="arkme-case-spec-row"><span>{tr('运行环境')}</span><span>{tr(activeCase.environment === 'test' ? '测试环境' : activeCase.environment === 'production' ? '生产环境' : '环境待核对')}</span></div>
-              {activeCase.power.batteryPct !== null && <div className="arkme-case-spec-row"><span>{tr('电池电量')}</span><strong>{activeCase.power.batteryPct}%</strong></div>}
+              {!activeCase.telemetryRedacted && activeCase.power.batteryPct !== null && <div className="arkme-case-spec-row"><span>{tr('电池电量')}</span><strong>{activeCase.power.batteryPct}%</strong></div>}
             </section>}
             {device && <section className="arkme-rec-storage" aria-label={tr('录音器存储')}>
               <div><strong>{tr('存储')}</strong><small>{storage?.status === 'ready' ? `${tr('剩余')} ${bytes(storage.audioRemainingBytes ?? storage.remainingBytes)}` : tr('容量未知')}</small></div>
@@ -240,17 +240,21 @@ export function LocalRecorderPanel({ mediaPath, onClose, onShowImports }: { medi
               {syncButton}
             </section>}
           </div>
-          <div className="arkme-rec-list-heading"><span>{activeCase ? `${tr('在仓吊坠')} · ${activeCase.dockedPendants.length}` : `${tr('当前录音器')} · ${device?.recordingCount ?? 0}`}</span>{syncing && <span className="arkme-rec-blue">{tr('同步中')} {progress === null ? '' : `${Math.floor(progress * 100)}%`}</span>}</div>
+          <div className="arkme-rec-list-heading"><span>{activeCase ? (activeCase.telemetryRedacted ? `${tr('在仓吊坠')} · ${tr('暂未读取')}` : activeCase.usbScanPending ? (activeCase.connected ? (activeCase.dockedPendants.length > 0 ? `${tr('在仓吊坠')} · ${activeCase.dockedPendants.length} · ${tr('扫描中')}` : `${tr('在仓吊坠')} · ${tr('扫描中')}`) : `${tr('在仓吊坠')} · ${tr('待复核')}`) : `${tr('在仓吊坠')} · ${activeCase.dockedPendants.length}`) : `${tr('当前录音器')} · ${device?.recordingCount ?? 0}`}</span>{syncing && <span className="arkme-rec-blue">{tr('同步中')} {progress === null ? '' : `${Math.floor(progress * 100)}%`}</span>}</div>
           <div className="arkme-rec-list" role="list" aria-label={tr(activeCase ? '在仓吊坠列表' : '本机录音列表')}>
             {snapshot === undefined && <p role="status">{tr('正在读取本机设备…')}</p>}
             {snapshot && !device && !activeCase && <p>{tr('插入充电盒或录音器后，点击“查找设备”。')}</p>}
-            {activeCase && !activeCase.dockedPendants.length && <div className="arkme-case-sidebar-empty"><strong>{tr('暂无在仓吊坠')}</strong><span>{tr('放入充电盒后点击刷新')}</span></div>}
-            {activeCase?.dockedPendants.map(pendant => <div key={pendant.pendantRef} role="listitem" className="arkme-case-sidebar-pendant">
-              <div><strong>{tr('吊坠')} {pendant.shortId}</strong><small>{pendant.displayVersion ?? (pendant.firmwareVersion === 'engineering' ? tr('早期工程版本') : pendant.firmwareVersion) ?? tr('暂未读取')}</small></div>
-              <span className={`arkme-case-pill is-${pendant.recoveryMode ? 'warn' : pendant.plan?.action === 'upgrade_uart_runtime' || pendant.plan?.action === 'blocked_by_case' ? 'blue' : pendant.plan?.action === 'up_to_date' ? 'ok' : 'muted'}`}>
-                {tr(pendant.recoveryMode ? '恢复模式' : pendant.plan?.action === 'upgrade_uart_runtime' || pendant.plan?.action === 'blocked_by_case' ? '可升级' : pendant.plan?.action === 'up_to_date' ? '已是最新' : '在线')}
-              </span>
-            </div>)}
+            {activeCase && activeCase.telemetryRedacted && <div className="arkme-case-sidebar-empty"><strong>{tr('暂未读取在仓吊坠')}</strong><span>{tr('请先核对环境或账号后刷新')}</span></div>}
+            {activeCase && !activeCase.telemetryRedacted && !activeCase.dockedPendants.length && (activeCase.usbScanPending ? <div className="arkme-case-sidebar-empty"><strong>{tr(activeCase.connected ? '正在扫描在仓吊坠' : '上次扫描未完成')}</strong><span>{tr(activeCase.connected ? '请稍后点击刷新' : '重新连接后点击刷新')}</span></div> : <div className="arkme-case-sidebar-empty"><strong>{tr('暂无在仓吊坠')}</strong><span>{tr('放入充电盒后点击刷新')}</span></div>)}
+            {activeCase && !activeCase.telemetryRedacted && activeCase.dockedPendants.map(pendant => {
+              const caseNeedsConfirm = pendant.plan?.action === 'blocked_by_case' && (pendant.plan.reasonCode === 'case_pending_verify' || pendant.plan.reasonCode === 'case_ota_unconfirmed')
+              return <div key={pendant.pendantRef} role="listitem" className="arkme-case-sidebar-pendant">
+                <div><strong>{tr('吊坠')} {pendant.shortId}</strong><small>{pendant.displayVersion ?? (pendant.firmwareVersion === 'engineering' ? tr('早期工程版本') : pendant.firmwareVersion) ?? tr('暂未读取')}</small></div>
+                <span className={`arkme-case-pill is-${pendant.recoveryMode || caseNeedsConfirm ? 'warn' : pendant.plan?.action === 'upgrade_uart_runtime' || (pendant.plan?.action === 'blocked_by_case' && pendant.plan.reasonCode !== 'case_usb_scan_pending') ? 'blue' : pendant.plan?.action === 'up_to_date' ? 'ok' : 'muted'}`}>
+                  {tr(pendant.recoveryMode ? '恢复模式' : pendant.plan?.action === 'upgrade_uart_runtime' ? '可升级' : pendant.plan?.action === 'blocked_by_case' ? (pendant.plan.reasonCode === 'case_usb_scan_pending' ? '扫描中' : caseNeedsConfirm ? '待确认' : '可升级') : pendant.plan?.action === 'up_to_date' ? '已是最新' : '在线')}
+                </span>
+              </div>
+            })}
             {device && !device.recordings.length && <p>{tr(syncing ? '正在建立录音索引，录音会逐步出现在这里。' : '点击“同步新增录音”读取录音列表。')}</p>}
             {device?.recordings.map(row => <button type="button" key={row.id} data-recording-id={row.id} disabled={Boolean(pending)} aria-pressed={row.id === recordingId} className={`arkme-rec-row ${row.id === recordingId ? 'is-selected' : ''}`} onClick={() => setRecordingId(row.id)}>
               <span className="arkme-rec-row-date">{date(row.startAtMillis)}</span><span className="arkme-rec-row-duration">{duration(row.durationMillis)}</span>

@@ -190,10 +190,66 @@ function selectWindowBounds(
  * Recordings module. Stores only projected display DTOs (no audio bytes,
  * credentials, or raw tokens). Failures degrade transparently to network reads.
  */
+function extractDayKeyDateStamp(dayKey: string): string | undefined {
+  if (dayKey.startsWith('local:')) {
+    const stamp = dayKey.slice('local:'.length)
+    return stamp !== '' ? stamp : undefined
+  }
+  if (dayKey.startsWith('zoned:')) {
+    const rest = dayKey.slice('zoned:'.length)
+    const sep = rest.indexOf(':')
+    const stamp = sep > 0 ? rest.slice(0, sep) : ''
+    return stamp !== '' ? stamp : undefined
+  }
+  return undefined
+}
+
 export class RecordingCacheStore {
   private db: DatabaseSync | undefined
   private disabled = false
   private readonly dbPath: string
+  private readonly accountGenerations = new Map<string, number>()
+  private readonly dateGenerations = new Map<string, number>()
+  private readonly dayGenerations = new Map<string, number>()
+  private readonly dayPartNextSeq = new Map<string, number>()
+  private readonly dayPartCommittedSeq = new Map<string, number>()
+
+  private accountGenerationKey(environment: string, userId: number): string {
+    return `${environment}:${String(userId)}`
+  }
+
+  private dayGenerationKey(environment: string, userId: number, dayKey: string): string {
+    return `${environment}:${String(userId)}:${dayKey}`
+  }
+
+  getDayGeneration(environment: string, userId: number, dayKey: string): number {
+    const accountKey = this.accountGenerationKey(environment, userId)
+    const dateStamp = extractDayKeyDateStamp(dayKey)
+    return (this.accountGenerations.get(accountKey) ?? 0)
+      + (dateStamp !== undefined ? (this.dateGenerations.get(`${accountKey}:${dateStamp}`) ?? 0) : 0)
+      + (this.dayGenerations.get(this.dayGenerationKey(environment, userId, dayKey)) ?? 0)
+  }
+
+  beginDayPartRead(environment: string, userId: number, dayKey: string): number {
+    const key = this.dayGenerationKey(environment, userId, dayKey)
+    const next = (this.dayPartNextSeq.get(key) ?? 0) + 1
+    this.dayPartNextSeq.set(key, next)
+    return next
+  }
+
+  private advanceDayPartSeq(environment: string, userId: number, dayKey: string): void {
+    const key = this.dayGenerationKey(environment, userId, dayKey)
+    const next = Math.max(this.dayPartNextSeq.get(key) ?? 0, this.dayPartCommittedSeq.get(key) ?? 0) + 1
+    this.dayPartNextSeq.set(key, next)
+    this.dayPartCommittedSeq.set(key, next)
+  }
+
+  private bumpDayGeneration(environment: string, userId: number, dayKey: string): number {
+    const key = this.dayGenerationKey(environment, userId, dayKey)
+    const next = (this.dayGenerations.get(key) ?? 0) + 1
+    this.dayGenerations.set(key, next)
+    return next
+  }
 
   constructor(
     directory: string,
@@ -632,7 +688,7 @@ export class RecordingCacheStore {
     dayKey: string,
     dateStamp: number,
     part: ArkmeRecordingDayPartial,
-    options?: { itemsComplete?: boolean; range?: RecordingCachedTimeRange },
+    options?: { itemsComplete?: boolean; range?: RecordingCachedTimeRange; requestSeq?: number },
   ): void {
     const db = this.database()
     if (!db || !validScope(environment, userId) || !dayKey || !Number.isSafeInteger(dateStamp)) return
@@ -640,6 +696,7 @@ export class RecordingCacheStore {
       const now = Date.now()
       db.exec('BEGIN IMMEDIATE')
       try {
+        const seqKey = this.dayGenerationKey(environment, userId, dayKey)
         const existing = db.prepare(`
           SELECT view_ref, raw_snapshot_id, overview_hash, day_json, overview_json, cached_ranges_json, prefix_next_cursor, items_complete
           FROM recording_day_snapshots
@@ -658,23 +715,41 @@ export class RecordingCacheStore {
         const prevDay = existing?.day_json ? JSON.parse(existing.day_json) as Partial<ArkmeRecordingDay> : {}
         const incomingTranscript = part.transcript
         const viewRefChanged = !!(incomingTranscript?.viewRef && existing?.view_ref && incomingTranscript.viewRef !== existing.view_ref)
+        const prevPresentationRef = prevDay.transcript?.presentationRef ?? ''
+        const incomingPresentationRef = incomingTranscript?.presentationRef ?? ''
+        // Speaker identity / provisional->formal resolution or soundSource updates can advance
+        // presentationRef (identity_hash) while keeping the transcript snapshot viewRef unchanged.
+        // Invalidate cached day items & overview so deep seek windows never serve stale provisional speakers.
+        const presentationRefChanged = !viewRefChanged
+          && Boolean(incomingPresentationRef && prevPresentationRef && incomingPresentationRef !== prevPresentationRef)
+        const snapshotInvalidated = viewRefChanged || presentationRefChanged
+        if (incomingTranscript !== undefined && options?.requestSeq !== undefined) {
+          const committedSeq = this.dayPartCommittedSeq.get(seqKey) ?? 0
+          if (options.requestSeq < committedSeq) {
+            db.exec('ROLLBACK')
+            return
+          }
+        }
         const nextViewRef = incomingTranscript?.viewRef || existing?.view_ref || ''
-        let ranges = viewRefChanged ? [] : parseTimeRanges(existing?.cached_ranges_json)
-        let itemsComplete = viewRefChanged ? 0 : (existing?.items_complete ?? 0)
-        const overviewJson = viewRefChanged ? null : (existing?.overview_json ?? null)
-        const rawSnapshotId = viewRefChanged ? '' : (existing?.raw_snapshot_id ?? '')
-        const overviewHash = viewRefChanged ? '' : (existing?.overview_hash ?? '')
+        let ranges = snapshotInvalidated ? [] : parseTimeRanges(existing?.cached_ranges_json)
+        let itemsComplete = snapshotInvalidated ? 0 : (existing?.items_complete ?? 0)
+        const overviewJson = snapshotInvalidated ? null : (existing?.overview_json ?? null)
+        const rawSnapshotId = snapshotInvalidated ? '' : (existing?.raw_snapshot_id ?? '')
+        const overviewHash = snapshotInvalidated ? '' : (existing?.overview_hash ?? '')
 
-        if (viewRefChanged) {
+        if (snapshotInvalidated) {
           db.prepare('DELETE FROM recording_day_items WHERE environment=? AND user_id=? AND day_key=?').run(environment, userId, dayKey)
         }
-        const existingPrefixRow = viewRefChanged ? { count: 0 } : db.prepare(
+        if (snapshotInvalidated || (!existing?.view_ref && nextViewRef !== '')) {
+          this.bumpDayGeneration(environment, userId, dayKey)
+        }
+        const existingPrefixRow = snapshotInvalidated ? { count: 0 } : db.prepare(
           'SELECT COUNT(*) AS count FROM recording_day_items WHERE environment=? AND user_id=? AND day_key=? AND in_prefix=1',
         ).get(environment, userId, dayKey) as { count?: number } | undefined
         const existingPrefixCount = Number(existingPrefixRow?.count ?? 0)
-        let prefixNextCursor = viewRefChanged ? '' : (existing?.prefix_next_cursor ?? '')
+        let prefixNextCursor = snapshotInvalidated ? '' : (existing?.prefix_next_cursor ?? '')
         if (incomingTranscript) {
-          if (viewRefChanged || existingPrefixCount === 0 || (existingPrefixCount < incomingTranscript.items.length && itemsComplete !== 1)) {
+          if (snapshotInvalidated || existingPrefixCount === 0 || (existingPrefixCount < incomingTranscript.items.length && itemsComplete !== 1)) {
             prefixNextCursor = incomingTranscript.nextCursor
           }
         }
@@ -747,7 +822,17 @@ export class RecordingCacheStore {
         if (totalBytes > this.limits.maxDayBytes) {
           db.prepare('DELETE FROM recording_day_items WHERE environment=? AND user_id=? AND day_key=?').run(environment, userId, dayKey)
           db.prepare('DELETE FROM recording_day_snapshots WHERE environment=? AND user_id=? AND day_key=?').run(environment, userId, dayKey)
+          this.bumpDayGeneration(environment, userId, dayKey)
           db.exec('COMMIT')
+          if (incomingTranscript) {
+            if (options?.requestSeq !== undefined) {
+              if (options.requestSeq > (this.dayPartCommittedSeq.get(seqKey) ?? 0)) {
+                this.dayPartCommittedSeq.set(seqKey, options.requestSeq)
+              }
+            } else {
+              this.advanceDayPartSeq(environment, userId, dayKey)
+            }
+          }
           return
         }
 
@@ -775,6 +860,15 @@ export class RecordingCacheStore {
         )
         this.evictLocked(db, environment, userId)
         db.exec('COMMIT')
+        if (incomingTranscript) {
+          if (options?.requestSeq !== undefined) {
+            if (options.requestSeq > (this.dayPartCommittedSeq.get(seqKey) ?? 0)) {
+              this.dayPartCommittedSeq.set(seqKey, options.requestSeq)
+            }
+          } else {
+            this.advanceDayPartSeq(environment, userId, dayKey)
+          }
+        }
       } catch (error) {
         try { db.exec('ROLLBACK') } catch { /* ignore */ }
         throw error
@@ -791,7 +885,7 @@ export class RecordingCacheStore {
     overview: ArkmeRecordingDayOverview,
     rawSnapshotId = '',
     overviewHash = '',
-    options?: { degraded?: boolean },
+    options?: { degraded?: boolean; expectedGeneration?: number },
   ): void {
     const db = this.database()
     if (!db || !validScope(environment, userId) || !dayKey || !viewRef) return
@@ -801,6 +895,11 @@ export class RecordingCacheStore {
       if (byteLength(overviewJson) > this.limits.maxDayBytes / 2) return
       db.exec('BEGIN IMMEDIATE')
       try {
+        if (options?.expectedGeneration !== undefined
+          && this.getDayGeneration(environment, userId, dayKey) > options.expectedGeneration) {
+          db.exec('COMMIT')
+          return
+        }
         const existing = db.prepare(`
           SELECT view_ref, raw_snapshot_id, overview_hash, day_json, cached_ranges_json, prefix_next_cursor, items_complete
           FROM recording_day_snapshots
@@ -886,6 +985,8 @@ export class RecordingCacheStore {
       retainedSnapshot?: true
       extendPrefix?: { fromCursor: string; nextCursor: string }
       origins?: readonly ArkmeRecordingOriginSummary[]
+      expectedGeneration?: number
+      requestSeq?: number
     },
   ): void {
     const db = this.database()
@@ -894,6 +995,14 @@ export class RecordingCacheStore {
       const now = Date.now()
       db.exec('BEGIN IMMEDIATE')
       try {
+        // Supplemental seek/continuation writes must never roll back a newer authoritative day snapshot
+        // or resurrect stale provisional speaker rows invalidated after the read began.
+        if (options?.expectedGeneration !== undefined
+          && this.getDayGeneration(environment, userId, dayKey) > options.expectedGeneration) {
+          db.exec('COMMIT')
+          return
+        }
+        const seqKey = this.dayGenerationKey(environment, userId, dayKey)
         const existing = db.prepare(`
           SELECT view_ref, raw_snapshot_id, overview_hash, day_json, overview_json, cached_ranges_json, prefix_next_cursor, items_complete
           FROM recording_day_snapshots
@@ -909,8 +1018,19 @@ export class RecordingCacheStore {
           items_complete?: number
         } | undefined
         const viewRefChanged = !!(existing?.view_ref && existing.view_ref !== viewRef)
+        const initializesSnapshot = !existing?.view_ref
+        if (options?.requestSeq !== undefined && (viewRefChanged || initializesSnapshot)) {
+          const committedSeq = this.dayPartCommittedSeq.get(seqKey) ?? 0
+          if (options.requestSeq < committedSeq) {
+            db.exec('ROLLBACK')
+            return
+          }
+        }
         if (viewRefChanged) {
           db.prepare('DELETE FROM recording_day_items WHERE environment=? AND user_id=? AND day_key=?').run(environment, userId, dayKey)
+        }
+        if (viewRefChanged || initializesSnapshot) {
+          this.bumpDayGeneration(environment, userId, dayKey)
         }
         let ranges = viewRefChanged ? [] : parseTimeRanges(existing?.cached_ranges_json)
         let itemsComplete = viewRefChanged ? 0 : (existing?.items_complete ?? 0)
@@ -1051,6 +1171,15 @@ export class RecordingCacheStore {
         )
         this.evictLocked(db, environment, userId)
         db.exec('COMMIT')
+        if (viewRefChanged || initializesSnapshot) {
+          if (options?.requestSeq !== undefined) {
+            if (options.requestSeq > (this.dayPartCommittedSeq.get(seqKey) ?? 0)) {
+              this.dayPartCommittedSeq.set(seqKey, options.requestSeq)
+            }
+          } else if (viewRefChanged) {
+            this.advanceDayPartSeq(environment, userId, dayKey)
+          }
+        }
       } catch (error) {
         try { db.exec('ROLLBACK') } catch { /* ignore */ }
         throw error
@@ -1067,6 +1196,27 @@ export class RecordingCacheStore {
         const rows = db.prepare(
           'SELECT day_key FROM recording_day_snapshots WHERE environment=? AND user_id=? AND date_stamp=?',
         ).all(environment, userId, dateStamp) as Array<{ day_key: string }>
+        const accountKey = this.accountGenerationKey(environment, userId)
+        const truncatedStamp = String(Math.trunc(dateStamp))
+        const dateKey = `${accountKey}:${truncatedStamp}`
+        // O(1) monotonic date-level generation baseline covers cold/unseen/multi-timezone dayKeys
+        // that were never inserted into dayGenerations before invalidation.
+        this.dateGenerations.set(dateKey, (this.dateGenerations.get(dateKey) ?? 0) + 1)
+        const accountPrefix = `${accountKey}:`
+        const localKey = `${accountPrefix}local:${truncatedStamp}`
+        const zonedPrefix = `${accountPrefix}zoned:${truncatedStamp}:`
+        const touchedDayKeys = new Set<string>(rows.map(row => row.day_key))
+        for (const key of this.dayPartNextSeq.keys()) {
+          if (key === localKey || key.startsWith(zonedPrefix)) {
+            touchedDayKeys.add(key.slice(accountPrefix.length))
+          }
+        }
+        for (const dayKey of touchedDayKeys) {
+          if (extractDayKeyDateStamp(dayKey) !== truncatedStamp) {
+            this.bumpDayGeneration(environment, userId, dayKey)
+          }
+          this.advanceDayPartSeq(environment, userId, dayKey)
+        }
         for (const row of rows) {
           db.prepare('DELETE FROM recording_day_items WHERE environment=? AND user_id=? AND day_key=?').run(environment, userId, row.day_key)
         }
@@ -1086,6 +1236,18 @@ export class RecordingCacheStore {
     try {
       db.exec('BEGIN IMMEDIATE')
       try {
+        const accountKey = this.accountGenerationKey(environment, userId)
+        // O(1) monotonic account-level generation baseline covers cold/restarted stores where
+        // in-flight reads captured expectedGeneration=0 with an empty dayGenerations map.
+        this.accountGenerations.set(accountKey, (this.accountGenerations.get(accountKey) ?? 0) + 1)
+        const prefix = `${accountKey}:`
+        for (const key of this.dayPartNextSeq.keys()) {
+          if (key.startsWith(prefix)) {
+            const next = Math.max(this.dayPartNextSeq.get(key) ?? 0, this.dayPartCommittedSeq.get(key) ?? 0) + 1
+            this.dayPartNextSeq.set(key, next)
+            this.dayPartCommittedSeq.set(key, next)
+          }
+        }
         db.prepare('DELETE FROM recording_day_items WHERE environment=? AND user_id=?').run(environment, userId)
         db.prepare('DELETE FROM recording_day_snapshots WHERE environment=? AND user_id=?').run(environment, userId)
         db.prepare('DELETE FROM recording_calendar_months WHERE environment=? AND user_id=?').run(environment, userId)

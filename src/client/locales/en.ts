@@ -3081,6 +3081,37 @@ USB 供电正常|USB power connected
 电池电量|Battery
 暂无在仓吊坠|No docked pendants
 放入充电盒后点击刷新|Dock a pendant and refresh
+暂未读取|Not read
+暂未读取详情|Details withheld
+暂未读取在仓吊坠|Docked pendants withheld
+请先核对环境或账号后刷新|Verify environment or account, then refresh
+正在扫描吊坠|Scanning pendants
+正在扫描在仓吊坠|Scanning docked pendants
+请稍后点击刷新|Refresh in a moment
+上次扫描未完成|Previous scan incomplete
+重新连接后点击刷新|Reconnect and refresh
+扫描中|Scanning
+待复核|Pending check
+扫描未完成|Scan incomplete
+等待扫描完成|Waiting for scan
+待充电盒完成确认|Waiting for case boot confirm
+校验通过后显示供电状态|Power status shown after verification
+校验通过后显示存储卡状态|SD card status shown after verification
+校验通过后显示网络与同步状态|Network & sync status shown after verification
+当前运行环境不一致，已拦截操作|Environment mismatch — actions blocked
+当前账号暂不可管理该充电盒|Account not authorized for this charging case
+暂未完成设备核验|Device verification incomplete
+当前充电盒与登录环境不一致，出于隔离保护未读取在仓吊坠。请切换至对应环境后点击「刷新状态」。|This charging case is on a different environment. Docked pendants are withheld for isolation; switch environments and click "Refresh status".
+当前充电盒未通过账号归属校验，出于隐私保护未读取在仓吊坠。请核对登录账号或绑定状态后点击「刷新状态」。|Ownership verification failed for this account. Docked pendants are withheld for privacy; check your account or binding and click "Refresh status".
+暂未完成设备核验，尚未读取在仓吊坠状态。请核对网络与连接后点击「刷新状态」。|Device verification did not complete, so docked pendants were not read. Check network and USB connection, then click "Refresh status".
+充电盒已是最新，正在扫描在仓吊坠|Charging case is up to date; scanning docked pendants
+充电盒已是最新，上次在仓扫描未完成|Charging case is up to date; previous pendant scan was incomplete
+充电盒正在完成槽位扫描，请保持吊坠在仓并稍后点击「刷新状态」获取完整吊坠状态。|The charging case is still scanning its slots. Keep pendants docked and click "Refresh status" shortly.
+上次连接时充电盒尚未完成在仓吊坠扫描，请重新连接 USB 后点击「刷新状态」。|The charging case had not finished scanning docked pendants during the last session. Reconnect USB and click "Refresh status".
+充电盒正在扫描在仓吊坠，请保持吊坠放好并稍后点击「刷新状态」。|The charging case is scanning docked pendants. Keep them seated and click "Refresh status" shortly.
+上次连接时在仓吊坠扫描尚未完成，请重新连接 USB 后点击「刷新状态」。|The previous docked-pendant scan was incomplete. Reconnect USB and click "Refresh status".
+充电盒仍在扫描其余槽位，请稍后点击「刷新状态」查看完整在仓吊坠。|The charging case is still scanning the remaining slot. Click "Refresh status" shortly for the full list.
+上次连接时其余槽位尚未完成扫描，请重新连接 USB 后点击「刷新状态」。|The remaining slot had not finished scanning during the last session. Reconnect USB and click "Refresh status".
 执行|Run
 思考|Think
 自动|Auto
@@ -3094,4 +3125,13 @@ USB 供电正常|USB power connected
 完整对话 ↗|Full chat ↗
 关闭对话弹窗|Close conversation dialog
 关闭对话动态提示|Dismiss conversation status
+播放原音|Play audio
+跳至该段|Jump to segment
+查看文件|View files
+已完成 · 暂无可展示转写|Completed · No transcript available yet
+新录音已转写完成|New recording transcribed
+有新录音在当前来源筛选中隐藏|New recording hidden by origin filter
+关闭提示|Dismiss notice
+该录音片段暂不可播放|This recording clip is not playable
+该录音片段已更新或暂不可播放|This recording clip was updated or is not playable
 `.trim().split('\n').map(line => { const index = line.indexOf('|'); return [line.slice(0, index), line.slice(index + 1)] }))

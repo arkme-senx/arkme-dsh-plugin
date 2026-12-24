@@ -1,9 +1,10 @@
 import type { ArkmeRecordingWindow } from '../../types.js'
 import type { RecordingDelivery } from '../../recording-delivery.js'
 import type { PublicRecordingImportCurrentItem, PublicRecordingImportHistoryItem, RecordingImportDisplayStatus } from '../../recording-import-shared.js'
+import type { RecordingWatchItem } from '../../recording-watch.js'
 import { tr } from '../locale.js'
 
-export type RecordingFile = PublicRecordingImportCurrentItem | PublicRecordingImportHistoryItem
+export type RecordingFile = PublicRecordingImportCurrentItem | PublicRecordingImportHistoryItem | RecordingWatchItem
 export type RecordingFileDateBasis = 'recorded' | 'uploaded' | 'all'
 
 export function recordingFileKey(file: RecordingFile): string {
@@ -29,8 +30,93 @@ export function recordingFileMatchesDay(file: RecordingFile, dateStamp: number, 
 
 export function mergeRecordingFiles(history: readonly RecordingFile[], current: readonly RecordingFile[]): RecordingFile[] {
   const unique = new Map(history.map(file => [recordingFileKey(file), file]))
-  for (const file of current) unique.set(recordingFileKey(file), file)
+  for (const file of current) {
+    const key = recordingFileKey(file)
+    const prev = unique.get(key)
+    // Never let a stale active owner row with unconfirmed delivery shadow an aggregated
+    // completed-scope history row's authoritative final delivery (durationFinal / expectedBytes),
+    // including completed, partial, and failed aggregated sessions.
+    if (prev && !('importRef' in file) && !('importRef' in prev)
+      && 'delivery' in prev && prev.delivery?.durationFinal === true
+      && (prev.status === 'completed' || prev.status === 'partial' || prev.status === 'failed')
+      && (!('delivery' in file) || file.delivery?.durationFinal !== true)) {
+      unique.set(key, {
+        ...file,
+        delivery: prev.delivery,
+        fileSize: file.fileSize > 0 ? file.fileSize : prev.fileSize,
+        durationMillis: prev.durationMillis > 0 ? prev.durationMillis : file.durationMillis,
+      })
+      continue
+    }
+    unique.set(key, file)
+  }
   return [...unique.values()]
+}
+
+/**
+ * Incrementally merge live read-only watch items onto loaded history/current files.
+ * - Unresolved local upload jobs keep ownership over their session (matched via `ownerTaskKey`).
+ * - Existing owner rows retain authoritative `delivery`, `fileSize`, and `importProgress`,
+ *   while accepting fresher status/progress/metadata from `watch`.
+ */
+export function mergeLiveRecordingFiles(
+  base: readonly RecordingFile[],
+  liveItems: readonly RecordingWatchItem[] | undefined,
+): RecordingFile[] {
+  if (!liveItems || liveItems.length === 0) return [...base]
+  const localOwnedTaskKeys = new Set<string>()
+  const byKey = new Map<string, RecordingFile>()
+  for (const file of base) {
+    byKey.set(recordingFileKey(file), file)
+    if ('importRef' in file && file.ownerTaskKey) localOwnedTaskKeys.add(file.ownerTaskKey)
+  }
+  for (const live of liveItems) {
+    if (localOwnedTaskKeys.has(live.taskKey)) continue
+    const existing = byKey.get(live.taskKey)
+    if (!existing) {
+      byKey.set(live.taskKey, live)
+      continue
+    }
+    if ('importRef' in existing) continue
+    const existingHasDelivery = 'delivery' in existing && existing.delivery !== undefined
+    // If startAtMillis changed cross-device before fresh delivery arrives, translate
+    // cached displayEndAt by the same delta so we never render end < start transiently.
+    const adjustedDelivery = existingHasDelivery && existing.delivery && live.startAtMillis !== existing.startAtMillis
+      ? {
+          ...existing.delivery,
+          displayEndAt: existing.delivery.displayEndAt !== null
+            ? existing.delivery.displayEndAt + (live.startAtMillis - existing.startAtMillis)
+            : null,
+        }
+      : existingHasDelivery ? existing.delivery : undefined
+    // If history/current already has authoritative delivery and both are completed, keep the richer row.
+    if (existingHasDelivery && existing.status === 'completed' && live.status === 'completed') {
+      byKey.set(live.taskKey, {
+        ...existing,
+        ...(adjustedDelivery ? { delivery: adjustedDelivery } : {}),
+        ownership: live.ownership,
+        startAtMillis: live.startAtMillis,
+        endAtMillis: live.endAtMillis > live.startAtMillis ? live.endAtMillis : existing.endAtMillis,
+        ...(live.origin ? { origin: live.origin } : {}),
+        ...(live.fileName ? { fileName: live.fileName } : {}),
+      })
+      continue
+    }
+    byKey.set(live.taskKey, {
+      ...existing,
+      ...(adjustedDelivery ? { delivery: adjustedDelivery } : {}),
+      sessionRef: live.sessionRef,
+      ownership: live.ownership,
+      startAtMillis: live.startAtMillis,
+      endAtMillis: live.endAtMillis > live.startAtMillis ? live.endAtMillis : existing.endAtMillis,
+      ...(live.origin ? { origin: live.origin } : {}),
+      ...(live.fileName ? { fileName: live.fileName } : {}),
+      status: live.status,
+      statusDetail: live.statusDetail,
+      progress: live.progress,
+    })
+  }
+  return [...byKey.values()]
 }
 
 const labels: Record<RecordingImportDisplayStatus, string> = {
@@ -64,8 +150,11 @@ export const recordingFileStatusLabel = (file: RecordingFile) => {
   return ('delivery' in file && file.delivery ? recordingTaskStatusLabel(file) : labels[file.status]) ?? '状态暂不可用'
 }
 
-export const recordingFileDisplayEnd = (file: RecordingFile): number | null =>
-  'delivery' in file && file.delivery ? file.delivery.displayEndAt : file.endAtMillis
+export const recordingFileDisplayEnd = (file: RecordingFile): number | null => {
+  if ('delivery' in file && file.delivery) return file.delivery.displayEndAt
+  if ('kind' in file && file.kind === 'watch' && file.pending) return null
+  return file.endAtMillis
+}
 export const recordingFileExpectedBytes = (file: RecordingFile): number | null =>
   'delivery' in file && file.delivery ? file.delivery.expectedBytes : file.fileSize > 0 ? file.fileSize : null
 
@@ -93,17 +182,21 @@ export function recordingFileUsesTimeRangeTitle(file: RecordingFile): boolean {
 export function recordingFileEffectiveDurationMillis(
   fallbackMillis: number | null,
   delivery?: RecordingDelivery,
+  unconfirmedWatch?: boolean,
 ): number | null {
-  return delivery ? (delivery.durationFinal ? delivery.audioDurationMs : null) : fallbackMillis
+  if (delivery) return delivery.durationFinal ? delivery.audioDurationMs : null
+  if (unconfirmedWatch) return null
+  return fallbackMillis
 }
 
 export function recordingFileIsSubdued(file: RecordingFile): boolean {
-  const ms = recordingFileEffectiveDurationMillis(file.durationMillis, 'delivery' in file ? file.delivery : undefined)
+  const unconfirmedWatch = 'kind' in file && file.kind === 'watch' && !file.delivery
+  const ms = recordingFileEffectiveDurationMillis(file.durationMillis, 'delivery' in file ? file.delivery : undefined, unconfirmedWatch)
   return ms !== null && ms < 1000
 }
 
-export function recordingFileDurationLabel(fallbackMillis: number | null, delivery?: RecordingDelivery): string {
-  const value = recordingFileEffectiveDurationMillis(fallbackMillis, delivery)
+export function recordingFileDurationLabel(fallbackMillis: number | null, delivery?: RecordingDelivery, unconfirmedWatch?: boolean): string {
+  const value = recordingFileEffectiveDurationMillis(fallbackMillis, delivery, unconfirmedWatch)
   if (value === null) return '—'
   if (value <= 0) return tr('{v0}秒', { v0: 0 })
   if (value < 1000) return tr('<1秒')

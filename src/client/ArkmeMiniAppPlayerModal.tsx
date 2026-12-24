@@ -316,6 +316,21 @@ export interface ArkmeMiniAppPlayerModalProps {
 const PUBLISHED_MINIAPP_ID_RE = /^mp-[0-9a-f]{32}$/
 const TRUSTED_TASK_FORM_URL_RE = /^https:\/\/(?:app\.jotmo\.cc|jotmo-app\.senguo\.me)\/f\/[A-Za-z0-9_-]{4,64}$/
 const COLLECTION_WAIT_TIMEOUT_MS = 20_000
+// Mirrors MINIAPP_AUDIT_DARK_THEME.page in desktop-runtime.ts so wrapper and iframe never flash/seam in dark mode.
+const MINIAPP_DARK_PAGE_BG = '#111317'
+
+function buildMiniAppIframeBootUrl(base: string, theme: 'light' | 'dark', reloadSeq: number): string {
+  const hashIdx = base.indexOf('#')
+  const beforeHash = hashIdx >= 0 ? base.slice(0, hashIdx) : base
+  const hash = hashIdx >= 0 ? base.slice(hashIdx) : ''
+  const queryIdx = beforeHash.indexOf('?')
+  const pathname = queryIdx >= 0 ? beforeHash.slice(0, queryIdx) : beforeHash
+  const rawQuery = queryIdx >= 0 ? beforeHash.slice(queryIdx + 1) : ''
+  const params = new URLSearchParams(rawQuery)
+  params.set('theme', theme)
+  params.set('r', String(reloadSeq))
+  return `${pathname}?${params.toString()}${hash}`
+}
 
 let desktopMiniAppVisitSeq = 0
 function createMiniAppVisitId(sessionId: string): string {
@@ -726,14 +741,14 @@ const styles: Record<string, CSSProperties> = {
     position: 'relative',
     flex: 1,
     minHeight: 0,
-    background: '#F7F8FA',
+    background: arkmeTheme.base,
   },
   iframe: {
     width: '100%',
     height: '100%',
     border: 0,
     display: 'block',
-    background: '#FFFFFF',
+    background: 'transparent',
   },
   consentPane: {
     flex: 1,
@@ -898,14 +913,20 @@ export function ArkmeMiniAppPlayerModal({
   const hostSizeModeRef = useRef<'compact' | 'wide' | 'maximized'>('compact')
   const [viewportPreset, setViewportPreset] = useState<PlayerViewportPreset>('390')
   const readHostThemeMode = (displayTheme?: string): 'light' | 'dark' => {
+    if (displayTheme === 'dark') return 'dark'
+    if (displayTheme === 'light') return 'light'
     if (typeof document !== 'undefined' && document.body?.hasAttribute('data-ds-dark-theme')) {
       return 'dark'
     }
-    return displayTheme === 'dark' ? 'dark' : 'light'
+    return 'light'
   }
   const [previewTheme, setPreviewTheme] = useState<'light' | 'dark'>(
     () => readHostThemeMode(session.display?.theme),
   )
+  const previewThemeRef = useRef<'light' | 'dark'>(previewTheme)
+  previewThemeRef.current = previewTheme
+  const manualPreviewThemeRef = useRef<'light' | 'dark' | null>(null)
+  const bootThemeSessionIdRef = useRef<string>(session.sessionId)
   const [evidenceDetail, setEvidenceDetail] = useState<{
     recordUid: string
     loading: boolean
@@ -1028,7 +1049,10 @@ export function ArkmeMiniAppPlayerModal({
       whiteScreenPendingRef.current = false
       setRuntimeAuditEvents([])
       setHighlightOverflow(false)
-      setPreviewTheme(readHostThemeMode(session.display?.theme))
+      manualPreviewThemeRef.current = null
+      const nextSessionTheme = readHostThemeMode(session.display?.theme)
+      previewThemeRef.current = nextSessionTheme
+      setPreviewTheme(nextSessionTheme)
       evidenceAbortRef.current?.abort()
       evidenceAbortRef.current = null
       setEvidenceDetail(undefined)
@@ -1180,6 +1204,8 @@ export function ArkmeMiniAppPlayerModal({
   }, [triggerLiveAudit])
 
   const applyPreviewTheme = useCallback((nextMode: 'light' | 'dark') => {
+    manualPreviewThemeRef.current = nextMode
+    previewThemeRef.current = nextMode
     setPreviewTheme(nextMode)
     setLiveAuditSnapshot(undefined)
     setWhiteScreenConfirmed(false)
@@ -1198,6 +1224,64 @@ export function ArkmeMiniAppPlayerModal({
       scheduleLiveAudit(140, { themeMode: nextMode })
     }
   }, [scheduleLiveAudit])
+
+  useEffect(() => {
+    manualPreviewThemeRef.current = null
+    const syncHostTheme = () => {
+      if (manualPreviewThemeRef.current !== null) return
+      const resolved = readHostThemeMode(activeSession.display?.theme)
+      if (resolved === previewThemeRef.current) return
+      previewThemeRef.current = resolved
+      setPreviewTheme(resolved)
+      const win = iframeRef.current?.contentWindow
+      if (win) {
+        win.postMessage(
+          {
+            __arkme_miniapp_audit_cmd__: 'set_theme',
+            sessionId: activeSessionIdRef.current,
+            themeMode: resolved,
+          },
+          '*',
+        )
+      }
+    }
+    syncHostTheme()
+    if (typeof document === 'undefined' || !document.body || typeof MutationObserver !== 'function') {
+      return
+    }
+    const observer = new MutationObserver(() => {
+      syncHostTheme()
+    })
+    observer.observe(document.body, {
+      attributes: true,
+      attributeFilter: ['data-ds-dark-theme'],
+    })
+    return () => {
+      observer.disconnect()
+    }
+  }, [activeSession.sessionId, activeSession.display?.theme])
+
+  useEffect(() => {
+    if (!devPreviewOpen && manualPreviewThemeRef.current !== null) {
+      manualPreviewThemeRef.current = null
+      const resolved = readHostThemeMode(activeSession.display?.theme)
+      if (resolved !== previewThemeRef.current) {
+        previewThemeRef.current = resolved
+        setPreviewTheme(resolved)
+        const win = iframeRef.current?.contentWindow
+        if (win) {
+          win.postMessage(
+            {
+              __arkme_miniapp_audit_cmd__: 'set_theme',
+              sessionId: activeSessionIdRef.current,
+              themeMode: resolved,
+            },
+            '*',
+          )
+        }
+      }
+    }
+  }, [devPreviewOpen, activeSession.display?.theme])
 
   const closeEvidenceDetail = useCallback(() => {
     evidenceAbortRef.current?.abort()
@@ -1242,17 +1326,6 @@ export function ArkmeMiniAppPlayerModal({
       evidenceDrawerRef.current?.focus()
     }
   }, [evidenceDetail?.recordUid])
-
-  useEffect(() => {
-    if (typeof document === 'undefined' || !document.body || typeof MutationObserver !== 'function') return
-    const syncHostTheme = () => {
-      const next = readHostThemeMode(activeSession.display?.theme)
-      applyPreviewTheme(next)
-    }
-    const observer = new MutationObserver(syncHostTheme)
-    observer.observe(document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme'] })
-    return () => observer.disconnect()
-  }, [activeSession.display?.theme, applyPreviewTheme])
 
   const officialStatsWindowKey = useMemo(
     () =>
@@ -3196,7 +3269,18 @@ export function ArkmeMiniAppPlayerModal({
     [activeSession, liveAuditSnapshot, whiteScreenConfirmed, runtimeAuditEvents, diagEntries, viewportPreset, effectiveAuditViewport, previewTheme],
   )
   const auditProblemCount = liveAuditSummary.errors.length + liveAuditSummary.warnings.length
-  const iframeSrc = `${activeSession.previewUrl}${activeSession.previewUrl.includes('?') ? '&' : '?'}r=${reloadSeq}`
+  const iframeBootTheme = useMemo<'light' | 'dark'>(() => {
+    const switched = bootThemeSessionIdRef.current !== activeSession.sessionId
+    bootThemeSessionIdRef.current = activeSession.sessionId
+    if (switched) {
+      return readHostThemeMode(activeSession.display?.theme)
+    }
+    return manualPreviewThemeRef.current ?? readHostThemeMode(activeSession.display?.theme)
+  }, [activeSession.sessionId, activeSession.previewUrl, activeSession.display?.theme, reloadSeq])
+  const iframeSrc = useMemo(
+    () => buildMiniAppIframeBootUrl(activeSession.previewUrl, iframeBootTheme, reloadSeq),
+    [activeSession.previewUrl, iframeBootTheme, reloadSeq],
+  )
 
   const prefillArkoAndClose = (prompt: string, fallbackToast: string) => {
     if (onPrefillArko) {
@@ -4338,8 +4422,8 @@ export function ArkmeMiniAppPlayerModal({
                 ? { 'data-sensitive': 'true', 'data-sentry-block': 'true' }
                 : {})}
               style={isWindow && devPreviewOpen && geometry.resolvedMode === 'compact'
-                ? { ...styles.viewportWrap, display: 'flex', justifyContent: 'center', background: arkmeTheme.base }
-                : styles.viewportWrap}
+                ? { ...styles.viewportWrap, display: 'flex', justifyContent: 'center', background: previewTheme === 'dark' ? MINIAPP_DARK_PAGE_BG : arkmeTheme.base }
+                : { ...styles.viewportWrap, background: previewTheme === 'dark' ? MINIAPP_DARK_PAGE_BG : arkmeTheme.base }}
             >
               <iframe
                 {...(activeSession.privacyTier === 'strict_isolated'
@@ -4373,7 +4457,7 @@ export function ArkmeMiniAppPlayerModal({
                         boxShadow: '0 0 0 1px rgba(15, 23, 42, 0.08)',
                       }
                     : {}),
-                  background: previewTheme === 'dark' ? '#111317' : '#FFFFFF',
+                  background: previewTheme === 'dark' ? MINIAPP_DARK_PAGE_BG : '#FFFFFF',
                 }}
                 sandbox="allow-scripts allow-forms allow-downloads"
               />

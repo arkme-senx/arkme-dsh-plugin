@@ -3800,6 +3800,8 @@ export interface ArkmeRecordingWorkbenchItem {
   itemRef: string
   transcriptSource: ArkmeRecordingTranscriptSource
   sessionKey: string
+  /** Authoritative parent recording session start timestamp (ms) when known from transcript metadata. */
+  sessionStartAtMillis?: number
   /** Opaque account-bound recording device/source identifier. */
   originKey?: string
   /** Exact imported filename for manual-import rows (shown on hover). */
@@ -4191,7 +4193,8 @@ export interface ArkmeRecordingSurfaceState {
 }
 
 export type ArkmeRecordingOverviewItem = Pick<ArkmeRecordingWorkbenchItem,
-  'itemId' | 'itemRef' | 'originKey' | 'startAtMillis' | 'endAtMillis' | 'speakerKey' | 'speakerLabel' | 'speakerColorIndex' | 'speakerAvatarRef' | 'speakerProvisional' | 'isBackground' | 'recordingBelongsToViewer' | 'playable' | 'activeRanges' | 'activeRangesComplete'> & {
+  'itemId' | 'itemRef' | 'originKey' | 'sessionStartAtMillis' | 'startAtMillis' | 'endAtMillis' | 'speakerKey' | 'speakerLabel' | 'speakerColorIndex' | 'speakerAvatarRef' | 'speakerProvisional' | 'isBackground' | 'recordingBelongsToViewer' | 'playable' | 'activeRanges' | 'activeRangesComplete' | 'retainedPlaybackRef'> & {
+    sessionKey?: string
     textPreview?: string
     textCount?: number
   }
@@ -4958,9 +4961,14 @@ export type ArkmeChatClientEvent = {
   revision: number
   summary: ArkmeChatAttentionSummary
 } | {
+  type: 'realtime-connection-state'
+  revision: number
+  connected: boolean
+  connectionGeneration?: number
+} | {
   type: 'projection-invalidated'
   revision: number
-  projection: 'chat_extensions' | 'message_annotations' | 'dsh_annotations' | 'offline_context' | 'official_notification' | 'miniapp_notifications' | 'docs_notifications' | 'recording_favorites' | 'record' | 'self_role' | 'topic-directory' | 'chat.direct_message_admission'
+  projection: 'chat_extensions' | 'message_annotations' | 'dsh_annotations' | 'offline_context' | 'official_notification' | 'miniapp_notifications' | 'docs_notifications' | 'recording_favorites' | 'recording_day_changed' | 'record' | 'self_role' | 'topic-directory' | 'chat.direct_message_admission'
   /** Confirmed content-only writes may retain visible topic counts while revalidating. */
   retainTopicCounts?: boolean
   /** The connection reconcile event already owns the group interaction refresh. */
@@ -5744,6 +5752,7 @@ export type ArkmeHostOperation = ArkmePluginOperation
   | 'recordings.day.review'
   | 'recordings.day.overview'
   | 'recordings.day'
+  | 'recordings.watch'
   | 'recordings.cache.read'
   | 'recordings.cache.calendar'
   | 'recordings.cache.surface-state'

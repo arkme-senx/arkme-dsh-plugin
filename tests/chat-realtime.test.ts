@@ -835,4 +835,39 @@ describe('SSE Last-Event-ID resume protocol', () => {
       stop()
     }
   })
+
+  it('emits disconnected notice with connected=false when an active SSE stream drops', async () => {
+    const encoder = new TextEncoder()
+    const controllers: Array<ReadableStreamDefaultController<Uint8Array>> = []
+    const fetchImpl = vi.fn(async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) { controllers.push(controller) },
+      })
+      return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+    }) as unknown as typeof fetch
+
+    const runtime = new ArkmeChatRealtimeRuntime({
+      imBaseUrl: 'https://im.example.test',
+      readSession: async () => ({ userId: 10001, accessToken: 'tok-1', refreshToken: 'ref' }),
+      fetchImpl,
+      retryBaseMs: 500,
+      random: () => 0,
+    })
+
+    const notices: Array<{ cause: string; connected: boolean }> = []
+    const unsub = runtime.subscribe(notice => {
+      notices.push({ cause: notice.cause, connected: notice.state.connected })
+    })
+    const stop = runtime.start()
+    try {
+      await vi.waitFor(() => expect(notices.some(n => n.cause === 'reconcile' && n.connected)).toBe(true))
+      controllers[0]?.enqueue(encoder.encode('data: {"t":25,"event_uid":"rdc-1","projection":"recording_day_changed","event_at":1000}\n\n'))
+      await vi.waitFor(() => expect(notices.some(n => n.cause === 'projection-invalidation')).toBe(true))
+      controllers[0]?.close()
+      await vi.waitFor(() => expect(notices.some(n => n.cause === 'disconnected' && !n.connected)).toBe(true))
+    } finally {
+      unsub()
+      stop()
+    }
+  })
 })

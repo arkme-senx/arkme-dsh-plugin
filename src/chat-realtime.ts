@@ -124,7 +124,7 @@ export interface ArkmeChatRealtimeNotice {
   teamReceiptOnly?: boolean
   teamChange?: ArkmeTeamChangeHint
   teamEventAtMillis?: number
-  cause: 'team-message-published' | 'team-invalidation' | 'reconcile' | 'chat-hint' | 'projection-invalidation' | 'conversation-list-preference-invalidation' | 'chat-policy-invalidation' | 'local'
+  cause: 'team-message-published' | 'team-invalidation' | 'reconcile' | 'disconnected' | 'chat-hint' | 'projection-invalidation' | 'conversation-list-preference-invalidation' | 'chat-policy-invalidation' | 'local'
   hint?: ArkmeChatReceiveHint
   policyUpdated?: ArkmeChatPolicyUpdatedHint
   readCursorAdvanced?: ArkmeChatReadCursorAdvancedHint
@@ -688,12 +688,14 @@ export class ArkmeChatRealtimeRuntime {
           continue
         }
       } finally {
-        if (this.connected && !signal.aborted) {
+        const wasConnected = this.connected
+        this.connected = false
+        if (wasConnected && !signal.aborted) {
           this.options.diagnostic?.('sse_disconnected', {
             connectionGeneration: this.connectionGeneration,
           })
+          this.advanceRevision('disconnected', { connectionUserId: session.userId })
         }
-        this.connected = false
       }
       if (this.forceReconnectRequested) {
         this.forceReconnectRequested = false

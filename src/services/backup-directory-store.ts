@@ -2,7 +2,7 @@ import { recordExportTopicMarkdown } from '../record-export-topic.js';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, createReadStream } from 'node:fs';
-import { mkdir, open, rename, lstat, readFile, realpath, unlink, copyFile, chmod } from 'node:fs/promises';
+import { mkdir, open, rename, lstat, readdir, readFile, realpath, unlink, copyFile, chmod } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { ArkmePluginError } from './service.js';
 export const backupFailure = (message: string) => new ArkmePluginError('backup-directory-invalid', message, false, 409);
@@ -74,26 +74,59 @@ export interface BackupMeta {
     pendingStart?: {uid:string;attachments:boolean;chainUid:string} | undefined;
     quotaPending?: boolean;
 }
+const VALID_BACKUP_SCOPE = /^[a-z0-9_-]+:[a-z0-9_-]+$/i;
+function assertBackupScope(scope: string): string {
+    if (!VALID_BACKUP_SCOPE.test(scope))
+        throw backupFailure('备份账号标识无效');
+    return scope;
+}
+export function backupDirectoryName(scope: string): string {
+    assertBackupScope(scope);
+    return scope.startsWith('prod:') ? '即我数据备份' : '即我数据备份-测试';
+}
+export function legacyBackupDirectoryName(scope: string): string {
+    assertBackupScope(scope);
+    return `即我备份-${scope.replace(':', '-')}`;
+}
 /** The chosen folder is an output replica, not a path submitted by a browser.
  * Only fixed names under an attested real directory are used. */
 export class BackupDirectoryStore {
-    readonly root: string;
+    private _root: string;
     private db: DatabaseSync | undefined;
-    constructor(readonly parent: string, readonly scope: string) { this.root = join(parent, `即我备份-${scope.replace(':', '-')}`); }
+    constructor(readonly parent: string, readonly scope: string) { this._root = join(parent, backupDirectoryName(scope)); }
+    get root(): string { return this._root; }
     async open(create = false): Promise<boolean> {
+        if (this.db)
+            return true;
         await safeFolder(this.parent);
+        const legacyRoot = join(this.parent, legacyBackupDirectoryName(this.scope));
+        const primaryRoot = join(this.parent, backupDirectoryName(this.scope));
+        let candidate = primaryRoot;
+        let info: Awaited<ReturnType<typeof lstat>> | undefined;
         try {
-            await lstat(this.root);
+            info = await lstat(legacyRoot);
+            candidate = legacyRoot;
         }
         catch (e) {
-            if (!create)
-                return false;
-            await safeFolder(this.root);
+            if ((e as NodeJS.ErrnoException).code !== 'ENOENT')
+                throw e;
         }
-        const info = await lstat(this.root);
-        if (!info.isDirectory() || info.isSymbolicLink() || await realpath(this.root) !== this.root)
+        if (!info) {
+            try {
+                info = await lstat(primaryRoot);
+            }
+            catch (e) {
+                if ((e as NodeJS.ErrnoException).code !== 'ENOENT')
+                    throw e;
+                if (!create)
+                    return false;
+                await safeFolder(primaryRoot);
+                info = await lstat(primaryRoot);
+            }
+        }
+        if (!info.isDirectory() || info.isSymbolicLink() || await realpath(candidate) !== candidate)
             throw backupFailure('备份目录已变化，请重新选择');
-        const marker = join(this.root, '.arkme-backup.json');
+        const marker = join(candidate, '.arkme-backup.json');
         try {
             await regularFile(marker);
             const value = object(JSON.parse(await readFile(marker, 'utf8')));
@@ -103,13 +136,13 @@ export class BackupDirectoryStore {
         catch (e) {
             if ((e as NodeJS.ErrnoException).code !== 'ENOENT')
                 throw e;
-            if (!create)
+            if (!create || (await readdir(candidate)).length > 0)
                 throw backupFailure('备份目录缺少身份清单');
             await atomicWrite(marker, JSON.stringify({ schema: 1, scope: this.scope }));
         }
-        await safeFolder(join(this.root, 'pic'));
-        await safeFolder(join(this.root, 'voice'));
-        const file = join(this.root, '.arkme-backup.sqlite');
+        await safeFolder(join(candidate, 'pic'));
+        await safeFolder(join(candidate, 'voice'));
+        const file = join(candidate, '.arkme-backup.sqlite');
         try {
             await regularFile(file);
         }
@@ -127,9 +160,17 @@ export class BackupDirectoryStore {
                     throw error;
             }
         }
-        this.db = new DatabaseSync(file);
-        await chmod(file, 0o600);
-        this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS metadata(id INTEGER PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS records(uid TEXT PRIMARY KEY,send_at INTEGER NOT NULL,payload TEXT NOT NULL); CREATE INDEX IF NOT EXISTS record_date ON records(send_at,uid); CREATE TABLE IF NOT EXISTS staged(job TEXT NOT NULL,uid TEXT NOT NULL,send_at INTEGER NOT NULL,payload TEXT,PRIMARY KEY(job,uid)); CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY,size INTEGER NOT NULL,sha256 TEXT NOT NULL);');
+        const db = new DatabaseSync(file);
+        try {
+            await chmod(file, 0o600);
+            db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS metadata(id INTEGER PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS records(uid TEXT PRIMARY KEY,send_at INTEGER NOT NULL,payload TEXT NOT NULL); CREATE INDEX IF NOT EXISTS record_date ON records(send_at,uid); CREATE TABLE IF NOT EXISTS staged(job TEXT NOT NULL,uid TEXT NOT NULL,send_at INTEGER NOT NULL,payload TEXT,PRIMARY KEY(job,uid)); CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY,size INTEGER NOT NULL,sha256 TEXT NOT NULL);');
+        }
+        catch (error) {
+            db.close();
+            throw error;
+        }
+        this.db = db;
+        this._root = candidate;
         return true;
     }
     close() { const db=this.db;this.db=undefined;db?.close(); }

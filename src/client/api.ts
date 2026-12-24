@@ -200,6 +200,8 @@ type ArkmeUiOperation = ArkmePluginOperation | TeamAppOperation | RecordAppOpera
   | 'recordings.day.review'
   | 'recordings.day.overview'
   | 'recordings.day'
+  | 'recordings.watch'
+  | 'recordings.delivery.page'
   | 'recordings.cache.read'
   | 'recordings.cache.calendar'
   | 'recordings.cache.surface-state'

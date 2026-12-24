@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/local-case-usb-management.md (跨端对齐必读：桌面端充电盒与在仓吊坠 USB 管理、跨环境隔离、Mux 扫描收敛与升级契约)
 export type CaseUsbEnvironment = 'production' | 'test'
 
 export type CaseUsbPlanAction =
@@ -164,6 +165,10 @@ export interface LocalCaseDevice {
   uploadRunning: boolean
   uploadPaused: boolean
   ownershipWiping: boolean
+  /** True when telemetry & docked pendants were intentionally withheld due to environment/auth/plan restriction. */
+  telemetryRedacted?: boolean
+  /** True when the charging case had not completed its USB docked-pendant scan when this snapshot was sampled. */
+  usbScanPending?: boolean
   dockedPendants: CaseDockedPendantSnapshot[]
   firmwarePlan: CaseFirmwarePlanSummary | null
   upgradeJob: CaseUpgradeJobSnapshot | null
@@ -210,6 +215,8 @@ export interface LocalCaseDiagnosticExport {
   uploadRunning: boolean
   uploadPaused: boolean
   ownershipWiping: boolean
+  telemetryRedacted?: boolean
+  usbScanPending?: boolean
   dockedPendants: Array<{
     shortId: string
     usbLive: boolean
