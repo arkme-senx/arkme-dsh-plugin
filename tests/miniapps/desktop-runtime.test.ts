@@ -1054,4 +1054,123 @@ describe('ArkmeDesktopMiniAppRuntime security & contract', () => {
       (unsupportedRes.reply?.result as { error?: { code?: string } } | undefined)?.error?.code
     expect(errCode).toBe('bridge_unsupported')
   })
+
+  it('triggers one_time_social on zero-permission public community MiniApp first open, persists ack across restarts, and auto-opens subsequent public apps', async () => {
+    const signer = makeSignedKeyPair()
+    const cacheDirectory = makeTempDir('arkme-mp-social-ack-cache-')
+
+    const makeZeroPermApp = async (extId: string, name: string) => {
+      const appDir = makeTempDir(`arkme-mp-zero-${extId.slice(0, 8)}-`)
+      mkdirSync(appDir, { recursive: true })
+      writeFileSync(path.join(appDir, 'manifest.json'), JSON.stringify({
+        format: 'arkme-miniapp',
+        format_version: 1,
+        name,
+        version: '1.0.0',
+        min_bridge_version: '1.0.0',
+        description: '零权限公开社区小程序测试',
+        entry: 'index.html',
+        icon: 'icon.png',
+        storage: { schema_version: 1 },
+        permissions: [],
+        allowed_external_urls: [],
+      }))
+      writeFileSync(path.join(appDir, 'index.html'), '<!doctype html><html><body><h1>ZeroPerm</h1></body></html>')
+      writeFileSync(path.join(appDir, 'icon.png'), Buffer.from(MINIAPP_PLACEHOLDER_ICON_PNG_BASE64, 'base64'))
+      const packed = packMiniAppDirectoryToZip(appDir)
+      const sig = signer.signEnvelope({
+        format_version: 4,
+        artifact_kind: 'arkme-miniapp',
+        extension_id: extId,
+        version: '1.0.0',
+        execution_model: 'arkme-miniapp-webview',
+        artifact_sha256: packed.artifactSha256,
+        manifest_sha256: packed.manifestSha256,
+        published_at: 1700000000000,
+        signing_key_id: signer.keyId,
+      })
+      return { extId, packed, sig }
+    }
+
+    const appA = await makeZeroPermApp('mp-10101010101010101010101010101010', '公开趣味小工具A')
+    const appB = await makeZeroPermApp('mp-20202020202020202020202020202020', '公开趣味小工具B')
+    const appsById = new Map([
+      [appA.extId, appA],
+      [appB.extId, appB],
+    ])
+
+    const makeRuntime = (port: number) => {
+      const extensionPost = vi.fn(async (apiPath: string, body: Record<string, unknown>) => {
+        if (apiPath === '/api/v1/extensions/resolve-install') {
+          const target = appsById.get(String(body.extension_id))!
+          return {
+            extension_id: target.extId,
+            version: '1.0.0',
+            artifact_kind: 'arkme-miniapp',
+            artifact_url: `https://cdn.example.com/${target.extId}.zip`,
+            artifact_sha256: target.packed.artifactSha256,
+            manifest_sha256: target.packed.manifestSha256,
+            published_at: 1700000000000,
+            signing_key_id: signer.keyId,
+            signature: target.sig,
+            visibility: 'public',
+            first_party_official: false,
+            open_policy: {
+              policy_version: 'v2',
+              mode: 'direct_auto',
+              reason: 'public_l1_sandbox',
+              redline_safe: true,
+              auto_grants: [],
+            },
+          } as never
+        }
+        return { ok: true } as never
+      })
+      const runtime = new ArkmeDesktopMiniAppRuntime({
+        extensionPost,
+        runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+        currentUserId: async () => 2048,
+        webPort: port,
+        trustedSigningKeys: { [signer.keyId]: signer.pubPem },
+        fetchImpl: (async (url: string | URL) => {
+          const id = String(url).includes(appB.extId) ? appB.extId : appA.extId
+          return new Response(new Uint8Array(appsById.get(id)!.packed.zipBytes), { status: 200 })
+        }) as typeof fetch,
+        cacheDirectory,
+        persistGrantsToDisk: true,
+      })
+      activeRuntimes.push(runtime)
+      return runtime
+    }
+
+    // 1. First open of zero-permission public community MiniApp must show one_time_social
+    const rt1 = makeRuntime(34570)
+    const firstA = await rt1.openCloud({ extensionId: appA.extId })
+    expect(firstA.grantsConfirmed).toBe(false)
+    expect(firstA.openPlanMode).toBe('one_time_social')
+
+    // 2. Confirming with empty grants & acknowledgePublicSocial=true persists account-level ack
+    const confirmedA = await rt1.confirmGrants({
+      sessionId: firstA.sessionId,
+      grants: [],
+      acknowledgePublicSocial: true,
+    })
+    expect(confirmedA.grantsConfirmed).toBe(true)
+
+    // 3. Reopening appA and opening a brand-new public community appB both open directly
+    const reopenA = await rt1.openCloud({ extensionId: appA.extId })
+    expect(reopenA.grantsConfirmed).toBe(true)
+    expect(reopenA.openPlanMode).not.toBe('one_time_social')
+
+    const openB = await rt1.openCloud({ extensionId: appB.extId })
+    expect(openB.grantsConfirmed).toBe(true)
+    expect(openB.openPlanMode).not.toBe('one_time_social')
+
+    // 4. Reconstructing runtime from disk recovers persisted publicSocialAckUserIds
+    await rt1.close()
+    const rt2 = makeRuntime(34571)
+    const afterRestartB = await rt2.openCloud({ extensionId: appB.extId })
+    expect(afterRestartB.grantsConfirmed).toBe(true)
+    expect(afterRestartB.openPlanMode).not.toBe('one_time_social')
+  })
 })
