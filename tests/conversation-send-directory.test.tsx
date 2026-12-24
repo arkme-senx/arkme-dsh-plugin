@@ -23,6 +23,8 @@ import { composerArticleKey, composerArticleStore } from '../src/client/composer
 import { ArkmeSelfCalendarPopover } from '../src/client/ArkmeCalendarSurface.js'
 import { ArkmeCalendarNavigationStatus } from '../src/client/ArkmeCalendarNavigationStatus.js'
 import { ArkmeChatCalendar } from '../src/client/ArkmeChatCalendar.js'
+import { ArkmeConversationMiniAppSidebar } from '../src/client/ArkmeConversationMiniAppSidebar.js'
+import { arkmeConversationCalendarMiniAppPref } from '../src/client/conversation-calendar-miniapp-config.js'
 import { arkmeConversationMembers } from '../src/client/conversation-members-store.js'
 import { emojiSample } from './fixtures/emoji.js'
 import { Profiler } from 'react'
@@ -891,6 +893,10 @@ describe('conversation send directory projection', () => {
   })
 
   it.each(['private_chat', 'group_chat', 'send_to_self', 'topic'] as const)('supplies the real visible message date to the %s calendar', async kind => {
+    if (kind === 'private_chat' || kind === 'group_chat') {
+      // Exercise native ArkmeChatCalendar rollback path when the calendar MiniApp toggle is disabled.
+      arkmeConversationCalendarMiniAppPref.setEnabled('test:42', false)
+    }
     const selected: ArkmeSourceItem = kind === 'private_chat' ? target : kind === 'group_chat' ? group
       : kind === 'send_to_self' ? sendToSelf : { ...sendToSelf, kind: 'topic', sourceRef: 'reading-topic', sourceKey: 'topic:reading' }
     activeSource = selected
@@ -914,6 +920,69 @@ describe('conversation send directory projection', () => {
     expect(calendar().props.getReadingDate()).toBe('2026-07-15')
     body.scrollTop = 400
     expect(calendar().props.getReadingDate()).toBe('2026-09-18')
+  })
+
+  it.each(['private_chat', 'group_chat'] as const)('opens the default %s conversation calendar miniapp sidebar with visible readingDate and supports native fallback', async kind => {
+    vi.stubGlobal('HTMLElement', class {})
+    vi.stubGlobal('document', {
+      activeElement: null,
+      body: {},
+      documentElement: { getAttribute: () => null, classList: { contains: () => false } },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      querySelectorAll: () => [],
+    })
+    const selected: ArkmeSourceItem = kind === 'private_chat' ? target : group
+    activeSource = selected
+    arkmeUi.selectSource(selected)
+    timeline = [
+      { itemUid: 'reading-old', senderName: '我', isMe: true, sendAtMillis: new Date(2026, 6, 15, 12).getTime(), textContent: 'old', status: 1, sequence: 1 },
+      { itemUid: 'reading-latest', senderName: '我', isMe: true, sendAtMillis: new Date(2026, 8, 18, 12).getTime(), textContent: 'latest', status: 1, sequence: 2 },
+    ]
+    const baseCall = mocks.callArkme.getMockImplementation()!
+    mocks.callArkme.mockImplementation(async (operation, params, signal) => {
+      if (operation === 'miniapps.desktop.open') {
+        return {
+          sessionId: 'sess-cal-1',
+          extensionId: params?.extensionId ?? 'mp-80db86f1f9af4a31b0e0b5effd508996',
+          version: '2.0.0',
+          title: '对话日历',
+          previewUrl: 'http://127.0.0.1:0/index.html',
+          grantsConfirmed: true,
+          permissions: [],
+        }
+      }
+      if (operation === 'miniapps.desktop.destroy-session') return { ok: true }
+      return baseCall(operation, params, signal)
+    })
+    const body = { scrollTop: 0, scrollHeight: 1000, clientHeight: 600,
+      scrollTo: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn(),
+      getBoundingClientRect: () => ({ top: 0, bottom: 600, height: 600 }),
+      querySelectorAll: () => ['reading-old', 'reading-latest'].map((id, index) => ({
+        dataset: { arkmeConversationRow: `message:${id}`, arkmeMessageItemUid: id },
+        getBoundingClientRect: () => ({ top: index * 500 - body.scrollTop, bottom: index * 500 + 400 - body.scrollTop, height: 400 }),
+      })),
+    }
+    await act(async () => { renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />, {
+      createNodeMock: element => element.props.className === 'arkme-conversation-body' ? body : null,
+    }) })
+    const header = renderer!.root.findByProps({ className: 'arkme-conversation-header' })
+    expect(header.findAllByType(ArkmeChatCalendar)).toHaveLength(0)
+    const calBtn = header.findByProps({ 'aria-label': '对话日历' })
+    expect(header.findByProps({ 'aria-label': '对话统计' })).toBeDefined()
+    body.scrollTop = 0
+    await act(async () => { calBtn.props.onClick() })
+    const sidebar = renderer!.root.findByType(ArkmeConversationMiniAppSidebar)
+    expect(sidebar.props.kind).toBe('calendar')
+    expect(sidebar.props.readingDate).toBe('2026-07-15')
+    expect(mocks.callArkme).toHaveBeenCalledWith('miniapps.desktop.open', expect.objectContaining({
+      launchSource: 'desktop_conversation_calendar',
+      conversationSourceRef: selected.sourceRef,
+      readingDate: '2026-07-15',
+    }), expect.any(AbortSignal))
+    await act(async () => { sidebar.props.onFallbackNative() })
+    expect(renderer!.root.findAllByType(ArkmeConversationMiniAppSidebar)).toHaveLength(0)
+    expect(renderer!.root.findByProps({ className: 'arkme-conversation-header' }).findAllByType(ArkmeChatCalendar)).toHaveLength(1)
   })
 
   async function mountBottomControl(history = false, directory = false) {
@@ -1006,6 +1075,8 @@ describe('conversation send directory projection', () => {
   })
 
   it.each(['complete', 'cancel', 'failure', 'switch'] as const)('locates a historical interaction using private context and shared calendar feedback: %s', async outcome => {
+    // Exercise native ArkmeChatCalendar rollback path when the calendar MiniApp toggle is disabled.
+    arkmeConversationCalendarMiniAppPref.setEnabled('test:42', false)
     activeSource = target
     arkmeUi.selectSource(target)
     const oldPage = deferred<unknown>()
@@ -1062,6 +1133,8 @@ describe('conversation send directory projection', () => {
   })
 
   it.each(['private-complete', 'group-complete', 'cancel', 'failure', 'timeout', 'switch'] as const)('locates chat calendar anchors through the real around window: %s', async outcome => {
+    // Exercise native ArkmeChatCalendar rollback path when the calendar MiniApp toggle is disabled.
+    arkmeConversationCalendarMiniAppPref.setEnabled('test:42', false)
     const selected = outcome === 'group-complete' ? group : target
     activeSource = selected
     arkmeUi.selectSource(selected)

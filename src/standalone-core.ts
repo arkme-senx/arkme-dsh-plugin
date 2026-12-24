@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib'
 import { validateSessionEventData, validateSurfaceMetadata } from '@deepseek-ai/dsh-session/surface'
 import { ArkmePluginError, ArkmeService } from './arkme-service.js'
+import { AntigravityRemoteDispatchController } from './antigravity-remote-dispatch.js'
 import { createArkmePooledFetch, isArkmePooledFetch, tryConfigureIpv4FirstDns, type ArkmePooledFetch } from './services/http-transport.js'
 import { setHarnessNodeModulesPath } from './services/sharp-loader.js'
 import { AppMigrationManager, migrationStateRoot } from './app-migration.js'
@@ -33,6 +34,7 @@ import { createArkmeHostApi, MAX_HOST_API_REQUEST_BYTES } from './host-api.js'
 import { ARKME_RUNTIME_INSTANCE_ID } from './runtime-instance.js'
 import { AVATAR_CACHE_BATCH_MAX_REFS } from './services/media-service.js'
 import type { ArkmeAuthSnapshot, ArkmeClientConfig, ArkmeImagePayload, ArkmeSourceList } from './types.js'
+import { pickDshHostDirectory, type DshServiceContextLike } from './dsh-host-capabilities.js'
 import { createStandaloneLocalFileOpener } from './standalone-local-file-opener.js'
 import { resolveHostPolicy } from './host-policy.js'
 import { createArkmeSessionStore, type ArkmeSessionCredentials, type ArkmeSessionStore } from './keychain-store.js'
@@ -80,6 +82,8 @@ import type { TimelineCachePort } from './timeline-cache-port.js'
 type HttpHandler = (req: IncomingMessage, res: ServerResponse) => void | Promise<void>
 type UpgradeHandler = (req: IncomingMessage, socket: Duplex, head: Buffer) => void
 
+const EMPTY_DSH_SERVICE_CONTEXT: DshServiceContextLike = { get: () => undefined }
+
 interface RegisteredRoute {
   kind: 'exact' | 'prefix'
   path: string
@@ -101,6 +105,8 @@ export interface StandaloneCoreBusyStatus {
 export interface StandaloneCoreOptions {
   /** Existing account-scoped owner for desktop integration previews. Never shared by Web SIDs. */
   miniAppDesktopRuntime?: ArkmeDesktopMiniAppRuntime
+  /** Optional injected Antigravity remote dispatch controller for deterministic desktop testing. */
+  antigravityRemoteController?: AntigravityRemoteDispatchController
   environment?: 'prod' | 'test'
   port?: number
   /** Preferred loopback port for in-place desktop refreshes; falls back to an ephemeral port on conflict. */
@@ -143,6 +149,8 @@ export interface StandaloneCoreOptions {
   onShutdownRequest?: () => void
   /** Optional custom desktop local file/folder opener (primarily for deterministic testing). */
   openLocalPath?: (path: string, signal: AbortSignal) => Promise<void>
+  /** Optional custom desktop export directory picker (primarily for deterministic testing). */
+  pickExportDirectory?: (signal: AbortSignal) => Promise<string | null>
   /** Optional custom desktop external URL opener for trusted MiniApp links (defaults to OS opener). */
   openExternalUrl?: (url: string) => void | Promise<void>
   /** Optional timeline cache factory (defaults to TimelineCacheWorker; primarily for deterministic tests). */
@@ -262,6 +270,7 @@ interface ArkmeCoreRuntime {
   isChatRealtimeRunning(): boolean
   busyStatus(): StandaloneCoreBusyStatus
   readDesktopBootstrap?(signal?: AbortSignal): Promise<DesktopStandaloneBootstrapPayload>
+  setDshEngineConnected?(connected: boolean): void
   close(cleanupStateDir?: boolean): Promise<void>
 }
 
@@ -272,6 +281,7 @@ const DSH_FORWARDED_OPERATIONS_PREFIXES = [
   'mcp.',
   'openclaw.',
   'records.import-manifest.',
+  'external-ai.antigravity-remote.',
 ]
 
 const FRAME_ANCESTOR_ORIGIN_HEADER = 'x-arkme-frame-ancestor-origin'
@@ -313,11 +323,93 @@ function shouldForwardOperationToDsh(operation: unknown): boolean {
 function canFallbackOperationToCloud(operation: unknown, error: NodeJS.ErrnoException): boolean {
   if (typeof operation !== 'string') return false
   if (CLOUD_FALLBACK_READ_OPERATIONS.has(operation)) return true
-  // For mutating remote.session.command, only fall back if TCP connection never reached DSH.
-  if (operation === 'remote.session.command') {
+  // For mutating remote.session.command or local antigravity-remote bridge operations, only fall back if TCP connection never reached DSH.
+  if (
+    operation === 'remote.session.command'
+    || operation.startsWith('external-ai.antigravity-remote.')
+  ) {
     return typeof error.code === 'string' && PRE_DELIVERY_CONNECT_ERROR_CODES.has(error.code)
   }
   return false
+}
+
+async function queryDshAntigravityRemoteStatus(
+  target: DshEngineProxyTarget,
+  routePath: string,
+  expectedAccountScope: string,
+  signal?: AbortSignal,
+): Promise<import('./antigravity-remote-dispatch.js').AntigravityRemoteDispatchStatus | undefined> {
+  if (signal?.aborted) return undefined
+  let parsedOrigin: URL
+  try {
+    parsedOrigin = new URL(target.origin)
+  } catch {
+    return undefined
+  }
+  if (parsedOrigin.protocol !== 'http:') return undefined
+  const payload = Buffer.from(JSON.stringify({
+    operation: 'external-ai.antigravity-remote.status',
+    params: { expectedAccountScope },
+  }), 'utf8')
+  return await new Promise(resolve => {
+    let settled = false
+    const finish = (value: import('./antigravity-remote-dispatch.js').AntigravityRemoteDispatchStatus | undefined) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      resolve(value)
+    }
+    const req = httpRequest({
+      hostname: parsedOrigin.hostname,
+      port: parsedOrigin.port ? Number(parsedOrigin.port) : 80,
+      path: routePath,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': String(payload.byteLength),
+        Origin: parsedOrigin.origin,
+        ...(target.cookieHeader ? { Cookie: target.cookieHeader } : {}),
+      },
+    }, res => {
+      if ((res.statusCode ?? 500) < 200 || (res.statusCode ?? 500) >= 300) {
+        res.resume()
+        finish(undefined)
+        return
+      }
+      const chunks: Buffer[] = []
+      let bytes = 0
+      res.on('data', (chunk: Buffer) => {
+        bytes += chunk.byteLength
+        if (bytes > 128 * 1024) {
+          req.destroy()
+          finish(undefined)
+          return
+        }
+        chunks.push(chunk)
+      })
+      res.on('end', () => {
+        try {
+          const env = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+            ok?: boolean
+            value?: import('./antigravity-remote-dispatch.js').AntigravityRemoteDispatchStatus
+          }
+          finish(env?.ok && env.value ? env.value : undefined)
+        } catch {
+          finish(undefined)
+        }
+      })
+      res.on('error', () => { finish(undefined) })
+    })
+    const onAbort = () => {
+      req.destroy()
+      finish(undefined)
+    }
+    const timer = setTimeout(onAbort, 2_500)
+    signal?.addEventListener('abort', onAbort, { once: true })
+    req.on('error', () => { finish(undefined) })
+    req.end(payload)
+  })
 }
 
 interface PreparedStaticAsset {
@@ -827,6 +919,7 @@ function createArkmeCoreRuntime(params: {
   sessionStore?: ArkmeSessionStore
   pendingSessionStore?: ArkmeSessionStore
   openLocalPath?: (path: string, signal: AbortSignal) => Promise<void>
+  pickExportDirectory?: (signal: AbortSignal) => Promise<string | null>
   openExternalUrl?: (url: string) => void | Promise<void>
   createTimelineCache?: (directory: string) => TimelineCachePort
   legacyTeamCodexCleanup?: {
@@ -834,6 +927,12 @@ function createArkmeCoreRuntime(params: {
     codexHome?: string
     homeDir?: string
   }
+  antigravityRemoteController?: AntigravityRemoteDispatchController
+  initiallyDshConnected?: boolean
+  queryPeerAntigravityRemoteStatus?: (
+    expectedAccountScope: string,
+    signal?: AbortSignal,
+  ) => Promise<import('./antigravity-remote-dispatch.js').AntigravityRemoteDispatchStatus | undefined>
 }): ArkmeCoreRuntime {
   const {
     environment,
@@ -994,6 +1093,9 @@ function createArkmeCoreRuntime(params: {
   )
   if (!webMode) {
     service.attachLocalFileOpener(params.openLocalPath ?? createStandaloneLocalFileOpener())
+    service.attachExportDirectoryPicker(
+      params.pickExportDirectory ?? (signal => pickDshHostDirectory(EMPTY_DSH_SERVICE_CONTEXT, signal)),
+    )
   }
   serviceRef = service
 
@@ -1397,6 +1499,26 @@ function createArkmeCoreRuntime(params: {
         activityLedger: service.activityLedger,
         chatArchiveBridge: createDesktopChatArchiveBridge(service),
         systemAccountBridge: createDesktopSystemAccountBridge(service),
+        loadBoundConversationStats: async ({ conversationContext, timezone, timezoneOffsetMillis, startDate, endDate }, signal) => {
+          const page = await service.calendarChatStatistics({
+            sourceRef: conversationContext.sourceRef,
+            timezone,
+            timezoneOffsetMillis,
+            ...(signal ? { signal } : {}),
+          })
+          const filteredDays = page.days
+            .filter((day) => day.count > 0 && (!startDate || day.bucketDate >= startDate) && (!endDate || day.bucketDate <= endDate))
+            .map((day) => ({ date: day.bucketDate, count: day.count }))
+          const messageCount = filteredDays.reduce((acc, day) => acc + day.count, 0)
+          return {
+            session_kind: conversationContext.kind,
+            message_count: messageCount,
+            active_days: filteredDays.length,
+            // Preserve server all-time mutual_active_days when unfiltered (parity with iOS localChatStatsProvider).
+            mutual_active_days: !startDate && !endDate ? (page.mutualActiveDays ?? 0) : 0,
+            daily_data: filteredDays,
+          }
+        },
       })
       service.accountScope.subscribe(() => {
         ownedStandaloneMiniAppRuntime?.purgeSessionsForAccountSwitch()
@@ -1405,11 +1527,59 @@ function createArkmeCoreRuntime(params: {
     return ownedStandaloneMiniAppRuntime
   }
 
+  const ownedAntigravityRemoteController = webMode || params.antigravityRemoteController !== undefined
+    ? undefined
+    : new AntigravityRemoteDispatchController({
+      environment,
+      stateDirectory,
+      teamBaseUrl: config.teamBaseUrl ?? (environment === 'prod' ? 'https://team.jotmo.cc' : 'https://jotmo-team.senguo.me'),
+      allowNonLoopback,
+      initiallyYieldedToPeer: params.initiallyDshConnected === true,
+      fetchImpl: fetchImpl as typeof fetch,
+      service: {
+        currentAccountScope: async () => {
+          const session = await sessionStore.read()
+          if (!session || !Number.isSafeInteger(session.userId) || session.userId <= 0) return undefined
+          return { scope: `${environment}:${String(session.userId)}`, userId: session.userId }
+        },
+        resolveAccessToken: async () => (await service.resolveManagedAccessCredential()).reveal(),
+        listBots: opts => service.listBots(opts),
+        createBot: (input, opts) => service.createBot(input, opts),
+        manageBotProfile: (botRef, opts) => service.manageBotProfile(botRef, opts),
+        revealManagedBotToken: (botRef, opts) => service.revealManagedBotToken(botRef, opts),
+        openBotPrivateChat: async (botRef, signal) => {
+          await service.openBotPrivateChat(botRef, { ...(signal === undefined ? {} : { signal }) })
+        },
+        sendUserMessageToBot: async (botRef, content, signal) => {
+          await service.openBotPrivateChat(botRef, { ...(signal === undefined ? {} : { signal }) })
+          await service.sendBotPrivateChatMessage(botRef, content, { ...(signal === undefined ? {} : { signal }) })
+        },
+      },
+    })
+  const antigravityRemoteController = webMode
+    ? undefined
+    : (params.antigravityRemoteController ?? ownedAntigravityRemoteController)
+  if (antigravityRemoteController && params.queryPeerAntigravityRemoteStatus) {
+    antigravityRemoteController.setPeerStatusQuery(params.queryPeerAntigravityRemoteStatus)
+  }
+  if (antigravityRemoteController && params.initiallyDshConnected === true) {
+    antigravityRemoteController.setYieldedToPeer(true)
+  }
+  const stopAntigravityRemoteScope = antigravityRemoteController
+    ? service.accountScope.subscribe(() => {
+      void antigravityRemoteController.reconcileActiveAccount().catch(() => undefined)
+    })
+    : () => undefined
+  if (antigravityRemoteController && params.initiallyDshConnected !== true) {
+    void antigravityRemoteController.reconcileActiveAccount().catch(() => undefined)
+  }
+
   const hostApiHandler = createArkmeHostApi(service, {
     ...(!webMode ? { miniAppDesktopRuntime: getStandaloneMiniAppRuntime } : {}),
     cloudMarketClient: () => cloudMarketClient,
     ...(localRecorder ? { localRecorder } : {}),
     ...(localCase ? { localCase } : {}),
+    ...(antigravityRemoteController ? { antigravityRemoteController } : {}),
     expectedPort: boundPort,
     allowNonLoopback,
     ...(allowedOrigins ? { allowedOrigins } : {}),
@@ -1522,6 +1692,8 @@ function createArkmeCoreRuntime(params: {
     activeChatRealtimeUserId = undefined
     webSessionStore?.clearBackgroundSession()
     stopRecorderScope()
+    stopAntigravityRemoteScope()
+    ownedAntigravityRemoteController?.dispose()
     stopBootstrapScope()
     stopRemoteAccountScope()
     stopCloudRemoteDisconnect()
@@ -1570,7 +1742,12 @@ function createArkmeCoreRuntime(params: {
     isChatRealtimeRunning() {
       return stopChatRealtime !== undefined
     },
-    ...(webMode ? {} : { readDesktopBootstrap }),
+    ...(webMode ? {} : {
+      readDesktopBootstrap,
+      setDshEngineConnected(connected: boolean) {
+        antigravityRemoteController?.setYieldedToPeer(connected)
+      },
+    }),
     busyStatus(): StandaloneCoreBusyStatus {
       const reasons: StandaloneCoreBusyReason[] = []
       if (localRecorder?.hasActiveWork()) reasons.push('recording-sync')
@@ -1958,6 +2135,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
           } else {
             dshTarget = undefined
           }
+          desktopRuntime?.setDshEngineConnected?.(dshTarget !== undefined)
           res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: true, connected: dshTarget !== undefined }))
         } catch {
           res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: false }))
@@ -2308,6 +2486,9 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
                 const releaseProxyTracking = isBackgroundRead ? undefined : trackProxiedDesktopResponse(req, res)
                 proxyHttpRequest(req, res, dshTarget, rawBody, error => {
                   if (shuttingDown || !canFallbackOperationToCloud(parsedOp, error)) return false
+                  if (typeof parsedOp === 'string' && parsedOp.startsWith('external-ai.antigravity-remote.')) {
+                    desktopRuntime?.setDshEngineConnected?.(false)
+                  }
                   const replayPromise = invokeLocalReplay()
                   releaseProxyTracking?.()
                   void replayPromise.catch(fallbackError => {
@@ -2491,9 +2672,26 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
         ...(options.sessionStore ? { sessionStore: options.sessionStore } : {}),
         ...(options.pendingSessionStore ? { pendingSessionStore: options.pendingSessionStore } : {}),
         ...(options.openLocalPath ? { openLocalPath: options.openLocalPath } : {}),
+        ...(options.pickExportDirectory ? { pickExportDirectory: options.pickExportDirectory } : {}),
         ...(options.openExternalUrl ? { openExternalUrl: options.openExternalUrl } : {}),
         ...(options.createTimelineCache ? { createTimelineCache: options.createTimelineCache } : {}),
         ...(options.legacyTeamCodexCleanup ? { legacyTeamCodexCleanup: options.legacyTeamCodexCleanup } : {}),
+        ...(options.antigravityRemoteController ? { antigravityRemoteController: options.antigravityRemoteController } : {}),
+        initiallyDshConnected: dshTarget !== undefined,
+        queryPeerAntigravityRemoteStatus: async (expectedAccountScope, signal) => {
+          const target = dshTarget
+          if (!target) return undefined
+          try {
+            const parsed = new URL(target.origin)
+            const targetPort = parsed.port ? Number(parsed.port) : (parsed.protocol === 'https:' ? 443 : 80)
+            if (boundPort > 0 && targetPort === boundPort && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')) {
+              return undefined
+            }
+          } catch {
+            return undefined
+          }
+          return await queryDshAntigravityRemoteStatus(target, routePath, expectedAccountScope, signal)
+        },
         ...(runtimeFetchImpl === undefined ? {} : { fetchImpl: runtimeFetchImpl }),
       })
     }
@@ -2618,6 +2816,7 @@ export async function startArkmeStandaloneCore(options: StandaloneCoreOptions = 
     setDshEngineTarget(target) {
       if (webMode) return
       dshTarget = target
+      desktopRuntime?.setDshEngineConnected?.(target !== undefined)
       if (target === undefined) standaloneLatestSupersededByDsh = false
     },
     getDshEngineTarget() { return dshTarget },

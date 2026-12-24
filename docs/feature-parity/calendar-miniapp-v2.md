@@ -1,6 +1,6 @@
-# 「即我日历 v2.0」公开小程序全平台原语与跨端替换契约 v1
+# 「即我日历 v2.0」公开小程序全平台原语与跨端替换契约 v2
 
-> 最新编辑时间：2026-12-23 21:08 (UTC+08:00)
+> 最新编辑时间：2026-12-23 15:31 (UTC-08:00)
 
 ## 1. 产品拍板与禁止项（DO NOTs）
 
@@ -42,12 +42,14 @@
 1. **分页必须走完整游标**：`mp.data.calendar.dayRecords` 与 `mp.data.record.query` 不得写死 `limit: 50` 单页截断（如真实账号单日 85+ 条快记）。
 2. **位置日期过滤闭环**：`jotmo-record` 公共 `/api/v1/records/location/*` 与内部委托接口统一支持 `start_date`/`end_date`/`timezone`（与 `start_at`/`end_at` 互斥），且内部接口在 `OpenAPIRecordQuery == nil` 时 fail-closed。
 3. **静态权限正则**：需允许属性访问运算符两侧换行与空白，并基于 `stripJSComments` 扫描，防止注释误报与多行调用漏检。
-4. **更新公开小程序版本**：对已有 PROD `mp-*` 发版须先以 `channel: "draft"` 完成上传，再调 `visibility/publish` 推至公开生效。
+4. **更新公开小程序版本**：对已有 PROD `mp-*` 发版须先以 `channel: "draft"` 完成上传，再调 `visibility/publish`（必传最新 `name`/`description`/`age_rating`）推至公开生效。
+5. **桌面端暗色单通道主题同步与对比度红线**：桌面宿主须在 `iframeSrc` 首帧传入 `?theme=dark|light`、由 `injectDesktopPreviewHead` 注入 `data-arkme-theme`/`data-scheme`/`color-scheme` 并在 `ArkmeMiniAppPlayerModal` 监听 `body[data-ds-dark-theme]` 变更实时派发 `set_theme`（零重载、零白闪）；日历小程序通过 `assets/theme-boot.js` 首帧同步 + `mp.ui.getTheme`/`theme.changed` 驱动 `[data-scheme="dark"]` 与 `color-scheme: dark`，并分离填充强调色（`--cal-accent`）与高对比前景强调色（`--cal-accent-text`，WCAG AA ≥ 4.5:1），确保热力格 `heat-1..4`、节日文案、选中段与桌面侧栏独立滚动在暗色下全部清晰。
+6. **移动端「当天位置」总览框选与三态显式化**：iOS 进入带 `initialDateFilter` 的 `NativeRecordSearchLocationPage` 时，禁止先用默认北京 zoom-17 发视口请求或用 `zoom=4` 全球大格质心做 `zoom=17` 聚焦；须以 `zoom=16`（`gridLevel=16`）+ `limit_hint=200` 拉取当日全量点位，用 `RecordSearchLocationCameraFraming` 自动框选全部点位（单点 zoom `15.0`、多点自适应 `BMKCoordinateRegion` 并支持跨 180° 经线最短弧），底部呈现「当天共 N 条位置 · M 处地点」总览卡、地点快切胶囊与「总览全部」按钮，显式区分加载中 / 当天 0 条 / 图层隐藏 / 失败重试四态，杜绝误以为数据未加载。
 
 ## 5. 验收检查项
 
 - [ ] 移动端冷启动直达「日」视图，`日 / 月 / 年` 切换顺畅，单日 85+ 条快记完整分页。
 - [ ] 全数据日回顾 V2 支持一键生成、5s 轮询、续跑、版本切换、模型/6数据源设置、原文跳转与内置原文降级。
 - [ ] 「全部活动」合并快记/聊天/通话/录音，支持 24h 录音覆盖条、15 分钟聚合/原始时间线切换与来源筛选。
-- [ ] 「当天位置」双端可用，点击跳转原生/桌面独立地图并带当日筛选。
-- [ ] 桌面端 `1380×900` 双栏自适应与「全景」双栏正常，单实例跨日期跳转不重复弹窗。
+- [ ] 「当天位置」双端可用：iOS 进页默认框选当日全部位置点、展示总条数/地点快切/总览全部及明确空态与错误态，点击 `×` 平滑恢复全历史位置搜索。
+- [ ] 桌面端 `1280×860` / `1380×900` 浅色与暗色双模式（含 OS 与应用主题相反及实时切换）零白块、零白闪、全组件对比度达标，左侧栏独立滚动正常。

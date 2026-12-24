@@ -581,6 +581,8 @@ export interface ArkmeCalendarBucketPage {
   days: ArkmeCalendarBucketDay[]
   /** Present only when the server supplied the complete conversation date index. */
   totalDayCount?: number
+  /** Present on direct/group chat session statistics when returned by /api/v1/chats/session/statistics. */
+  mutualActiveDays?: number
 }
 
 export type ArkmeCalendarContentAccessState = 'available' | 'protected' | 'unknown'
@@ -3180,8 +3182,12 @@ export interface ArkmeMessageCopyLinkExtensionItem extends ArkmeMessageCopyLinkS
   selfRole?: ArkmeSelfRoleSnapshot
   /** Whether the author's display name came from the record's creation-time snapshot. */
   senderNameSnapshot?: boolean
-  /** Record this extension directly continues; used to render the desktop two-level tree. */
+  /** Record this extension directly continues; used to render the desktop logical tree. */
   parentRecordUid?: string
+  /** Top-level direct child under the opened anchor that heads this branch (from subtree/page). */
+  branchRootRecordUid?: string
+  /** Distance from the opened anchor (1 = direct child, 2 = grandchild, ...). */
+  depth?: number
   /** Owner required by the durable chat extension endpoint when this item becomes the next target. */
   recordOwnerUserId?: RecordOwnerId
   level: number
@@ -3190,6 +3196,8 @@ export interface ArkmeMessageCopyLinkExtensionItem extends ArkmeMessageCopyLinkS
 export interface ArkmeMessageCopyLinkRecordContext {
   extensionCount: number
   extensions: ArkmeMessageCopyLinkExtensionItem[]
+  /** True when backend hit subtree edge/depth scan limits (partial result). */
+  truncated?: boolean
 }
 
 export interface ArkmeMessageCopyLinkResolveResult {
@@ -3802,6 +3810,8 @@ export interface ArkmeRecordingWorkbenchItem {
   itemRef: string
   transcriptSource: ArkmeRecordingTranscriptSource
   sessionKey: string
+  /** Authoritative parent recording session start timestamp (ms) when known from transcript metadata. */
+  sessionStartAtMillis?: number
   /** Opaque account-bound recording device/source identifier. */
   originKey?: string
   /** Exact imported filename for manual-import rows (shown on hover). */
@@ -4193,7 +4203,8 @@ export interface ArkmeRecordingSurfaceState {
 }
 
 export type ArkmeRecordingOverviewItem = Pick<ArkmeRecordingWorkbenchItem,
-  'itemId' | 'itemRef' | 'originKey' | 'startAtMillis' | 'endAtMillis' | 'speakerKey' | 'speakerLabel' | 'speakerColorIndex' | 'speakerAvatarRef' | 'speakerProvisional' | 'isBackground' | 'recordingBelongsToViewer' | 'playable' | 'activeRanges' | 'activeRangesComplete'> & {
+  'itemId' | 'itemRef' | 'originKey' | 'sessionStartAtMillis' | 'startAtMillis' | 'endAtMillis' | 'speakerKey' | 'speakerLabel' | 'speakerColorIndex' | 'speakerAvatarRef' | 'speakerProvisional' | 'isBackground' | 'recordingBelongsToViewer' | 'playable' | 'activeRanges' | 'activeRangesComplete' | 'retainedPlaybackRef'> & {
+    sessionKey?: string
     textPreview?: string
     textCount?: number
   }
@@ -4960,9 +4971,14 @@ export type ArkmeChatClientEvent = {
   revision: number
   summary: ArkmeChatAttentionSummary
 } | {
+  type: 'realtime-connection-state'
+  revision: number
+  connected: boolean
+  connectionGeneration?: number
+} | {
   type: 'projection-invalidated'
   revision: number
-  projection: 'chat_extensions' | 'message_annotations' | 'dsh_annotations' | 'offline_context' | 'official_notification' | 'miniapp_notifications' | 'docs_notifications' | 'recording_favorites' | 'record' | 'self_role' | 'topic-directory' | 'chat.direct_message_admission'
+  projection: 'chat_extensions' | 'message_annotations' | 'dsh_annotations' | 'offline_context' | 'official_notification' | 'miniapp_notifications' | 'docs_notifications' | 'recording_favorites' | 'recording_day_changed' | 'record' | 'self_role' | 'topic-directory' | 'chat.direct_message_admission'
   /** Confirmed content-only writes may retain visible topic counts while revalidating. */
   retainTopicCounts?: boolean
   /** The connection reconcile event already owns the group interaction refresh. */
@@ -5175,6 +5191,10 @@ export type ArkmePluginOperation =
   | 'external-ai.oauth.request'
   | 'external-ai.oauth.decide'
   | 'external-ai.local-client.connect'
+  | 'external-ai.antigravity-remote.status'
+  | 'external-ai.antigravity-remote.enable'
+  | 'external-ai.antigravity-remote.disable'
+  | 'external-ai.antigravity-remote.test-dispatch'
   | 'openapi.mcp.status'
   | 'openapi.mcp.retry'
   | 'team.external'
@@ -5742,6 +5762,7 @@ export type ArkmeHostOperation = ArkmePluginOperation
   | 'recordings.day.review'
   | 'recordings.day.overview'
   | 'recordings.day'
+  | 'recordings.watch'
   | 'recordings.cache.read'
   | 'recordings.cache.calendar'
   | 'recordings.cache.surface-state'
@@ -5874,6 +5895,7 @@ export type ArkmeHostOperation = ArkmePluginOperation
   | 'miniapps.desktop.open'
   | 'miniapps.desktop.open-system'
   | 'miniapps.desktop.destroy-session'
+  | 'miniapps.desktop.resolve-conversation-locate'
   | 'miniapps.desktop.resolve-contacts-target'
   | 'miniapps.desktop.visit-open'
   | 'miniapps.desktop.update-launch-params'

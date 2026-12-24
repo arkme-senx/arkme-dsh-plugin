@@ -73,6 +73,7 @@ export interface PublicRecordingImportJob {
   batch?: import('./recording-workflow-contract.js').RecordingImportBatch
   kind: 'local'
   importRef: string
+  ownerTaskKey?: string
   revision: number
   phase: RecordingImportPhase
   ownership: 'self' | 'other'

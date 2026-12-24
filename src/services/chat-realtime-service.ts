@@ -409,6 +409,15 @@ export class ChatRealtimeService {
       void this.handleThoughtChanged(notice).catch(() => undefined)
       return
     }
+    if (notice.cause === 'disconnected') {
+      this.emitChatClientEvent({
+        type: 'realtime-connection-state',
+        revision: this.nextChatClientRevision(),
+        connected: false,
+        connectionGeneration: notice.state.connectionGeneration,
+      })
+      return
+    }
     if (notice.cause === 'reconcile') {
       const generation = notice.state.connectionGeneration
       const canSkipBaselineReconcile = notice.resumed === true
@@ -496,6 +505,13 @@ export class ChatRealtimeService {
       void this.runtime.accountScopedSession().then(session => {
         if (!this.disposed && session?.userId === notice.connectionUserId && !notice.connectionSignal?.aborted)
           this.emitChatClientEvent({ type: 'projection-invalidated', projection: 'recording_favorites', revision: this.nextChatClientRevision() })
+      }).catch(() => undefined)
+      return
+    }
+    if (notice.cause === 'projection-invalidation' && notice.projectionInvalidation?.projection === 'recording_day_changed') {
+      void this.runtime.accountScopedSession().then(session => {
+        if (!this.disposed && session?.userId === notice.connectionUserId && !notice.connectionSignal?.aborted)
+          this.emitChatClientEvent({ type: 'projection-invalidated', projection: 'recording_day_changed', revision: this.nextChatClientRevision() })
       }).catch(() => undefined)
       return
     }

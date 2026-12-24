@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/local-case-usb-management.md (跨端对齐必读：pendant_key 跨仓哈希契约、受限脱敏快照与状态机单一权威投影)
 import { createHash } from 'node:crypto'
 import { ArkmePluginError } from '../services/service.js'
 import type {
@@ -92,9 +93,9 @@ export function computeLocalPendantRef(caseId: string, serial: string): string {
 /** Matches jotmo-device computeUSBPendantKey(caseID, proofNonce, recorderID). */
 export function computeUsbPlanPendantKey(caseId: string, proofNonce: string, serial: string): string {
   return createHash('sha256')
-    .update(`jotmo-usb-pendant-v1\n${caseId.trim()}\n${proofNonce.trim()}\n${serial.toUpperCase()}`)
+    .update(`jotmo-usb-pendant-ref-v1\n${caseId.trim()}\n${proofNonce.trim()}\n${serial.trim().toUpperCase()}`)
     .digest('hex')
-    .slice(0, 24)
+    .slice(0, 32)
 }
 
 export function sanitizePublicVersion(raw: string | null | undefined): string | null {
@@ -447,6 +448,8 @@ export function buildBlockedNoticeDevice(
     uploadRunning: false,
     uploadPaused: false,
     ownershipWiping: false,
+    telemetryRedacted: true,
+    usbScanPending: false,
     dockedPendants: [],
     firmwarePlan: {
       checkedAtMillis: Date.now(),
@@ -497,6 +500,8 @@ export function buildMpIdentitySnapshot(
     uploadRunning: false,
     uploadPaused: false,
     ownershipWiping: false,
+    telemetryRedacted: false,
+    usbScanPending: false,
     dockedPendants: [],
     firmwarePlan: {
       checkedAtMillis: Date.now(),
@@ -638,6 +643,8 @@ export function buildBaseDeviceSnapshot(
     uploadRunning: status.uploadRunning,
     uploadPaused: status.uploadPaused,
     ownershipWiping: status.ownershipWiping,
+    telemetryRedacted: false,
+    usbScanPending: !isLiveScanComplete(status),
     dockedPendants,
     firmwarePlan,
     upgradeJob: existingJob,
@@ -678,6 +685,8 @@ export function projectCaseDevice(
   return {
     ...row.device,
     connected: options.connected,
+    telemetryRedacted: Boolean(row.device.telemetryRedacted),
+    usbScanPending: Boolean(row.device.usbScanPending),
     dockedPendants,
     firmwarePlan,
     upgradeJob,

@@ -41,7 +41,37 @@ import type {
 import type { ArkmeExtensionReviewOperation } from '../extensions/types.js'
 import type { RecordingImportAdmission, RecordingImportJob } from '../recording-import-contract.js'
 
+export interface PersistedMediaRefRecovery {
+  readonly mediaRef: string
+  readonly stableKey?: string
+  readonly purpose?: 'original' | 'thumbnail'
+  readonly mimeType: string
+  readonly fileName: string
+  readonly size: number
+  readonly refreshTarget:
+    | {
+        readonly kind: 'chat'
+        readonly chatSessionUid: string
+        readonly recordUid: string
+        readonly recordOwnerUserId: number | string
+        readonly relationUid: string
+        readonly fileAssetUid: string
+        readonly preferPreview: boolean
+        readonly videoVariant?: 'h264' | 'hevc' | 'poster'
+      }
+    | {
+        readonly kind: 'record'
+        readonly recordUid: string
+        readonly fileAssetUid: string
+        readonly preferPreview: boolean
+        readonly videoVariant?: 'h264' | 'hevc' | 'poster'
+      }
+}
+
 export interface StateStore extends RecentEmojiStore {
+  readMediaRefRecovery?(environment: string, userId: number, mediaRef: string): Promise<PersistedMediaRefRecovery | undefined>
+  hasMediaRefRecoveries?(environment: string, userId: number, mediaRefs: readonly string[]): Promise<ReadonlySet<string>>
+  saveMediaRefRecoveries?(environment: string, userId: number, entries: readonly PersistedMediaRefRecovery[]): Promise<void>
   readonly chatReadIntents?: import('../local-chat-read-intents.js').LocalChatReadIntents
   recordingDeletionPermission?(scope: string, change?: { enabled?: boolean; timeZone: string }, signal?: AbortSignal): Promise<import('../recording-deletion-contract.js').RecordingDeletionPermission | undefined>
  transcriptViewAttempt?(scope:string,key:string,value?:import("../transcript-view-contract.js").TranscriptViewAttempt|null,acknowledgedAttempt?:import("../transcript-view-contract.js").TranscriptViewAttempt):Promise<import("../transcript-view-contract.js").TranscriptViewAttempt|undefined>
@@ -743,7 +773,7 @@ export class ServiceRuntime {
       '/api/v1/dsh-remote/desktops/list', '/api/v1/dsh-remote/sessions/account-list', '/api/v1/dsh-remote/workspaces/list',
     ]).has(path)) return true
     if (baseUrl === this.config.chatBaseUrl && new Set([
-      '/api/v1/chats/extensions/summaries/batch', '/api/v1/chats/records/revisions/query',
+      '/api/v1/chats/extensions/summaries/batch', '/api/v1/chats/extensions/subtree/page', '/api/v1/chats/records/revisions/query',
       '/api/v1/chats/recording-favorites/status', '/api/v1/chats/recording-favorites/page', '/api/v1/chats/recording-favorites/detail',
       '/api/v1/chats/recording-favorites/notifications/page', '/api/v1/chats/recording-favorites/notifications/summary',
       '/api/v1/chats/members/records/aggregate', '/api/v1/chat/sync/account', '/api/v1/chat/sync/session', '/api/v1/chat/sync/account-diff', '/api/v1/chat/sync/session-diff', '/api/v1/chats/list', '/api/v1/chats/display-snapshots', '/api/v1/chats/unread-snapshot', '/api/v1/chats/contacts/list', '/api/v1/chats/common-group/query',

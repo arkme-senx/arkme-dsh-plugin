@@ -33,7 +33,7 @@ export async function readRecordingDailyMetrics(first: ArkmeRecordingTranscriptP
 export function useRecordingDayOverview(page: ArkmeRecordingTranscriptPage | undefined, scope: string, active: boolean, refreshVersion: string | number = 0,
   cached?: { cache: RecordingDayCache; account: string; onStale?: () => void }) {
   const latest = useRef(page)
-  const lastComplete = useRef<{ scope: string; viewRef: string; value: RecordingDayOverview }>()
+  const lastComplete = useRef<{ scope: string; key: string; viewRef: string; value: RecordingDayOverview }>()
   const staleRecoveries = useRef<{ scope: string; count: number }>({ scope: '', count: 0 })
   const onStaleRef = useRef(cached?.onStale)
   onStaleRef.current = cached?.onStale
@@ -56,12 +56,12 @@ export function useRecordingDayOverview(page: ArkmeRecordingTranscriptPage | und
     preserveStaleBudget.current = false
     if (savedEntry && savedEntry.verified && !retry) {
       staleRecoveries.current = { scope, count: 0 }
-      lastComplete.current = { scope, viewRef: first.viewRef, value: savedEntry.value }; setResult({ key, viewRef: first.viewRef, value: savedEntry.value }); return
+      lastComplete.current = { scope, key, viewRef: first.viewRef, value: savedEntry.value }; setResult({ key, viewRef: first.viewRef, value: savedEntry.value }); return
     }
     if (savedEntry && !retry) {
       // Display SQLite-hydrated overview immediately while running one background SWR check
       // (with known_snapshot_id + known_overview_hash) so metadata changes never stay stale.
-      lastComplete.current = { scope, viewRef: first.viewRef, value: savedEntry.value }
+      lastComplete.current = { scope, key, viewRef: first.viewRef, value: savedEntry.value }
     }
     const controller = new AbortController()
     let staleTimer: ReturnType<typeof setTimeout> | undefined
@@ -97,7 +97,7 @@ export function useRecordingDayOverview(page: ArkmeRecordingTranscriptPage | und
       if (!controller.signal.aborted) {
         staleRecoveries.current = { scope, count: 0 }
         cached?.cache.setOverview(scope, cached.account, key, first.viewRef, value, { verified: true })
-        lastComplete.current = { scope, viewRef: first.viewRef, value }; setResult({ key, viewRef: first.viewRef, value })
+        lastComplete.current = { scope, key, viewRef: first.viewRef, value }; setResult({ key, viewRef: first.viewRef, value })
       }
     }).catch(error => {
       if (!controller.signal.aborted) {
@@ -118,7 +118,7 @@ export function useRecordingDayOverview(page: ArkmeRecordingTranscriptPage | und
         }
         if (savedEntry && !retry) {
           // Keep hydrated cached overview usable if background SWR fails offline.
-          lastComplete.current = { scope, viewRef: first.viewRef, value: savedEntry.value }
+          lastComplete.current = { scope, key, viewRef: first.viewRef, value: savedEntry.value }
           setResult({ key, viewRef: first.viewRef, value: savedEntry.value })
         } else {
           setResult({ key, error: error instanceof Error ? error.message : '读取全天录音概览失败' })
@@ -138,6 +138,14 @@ export function useRecordingDayOverview(page: ArkmeRecordingTranscriptPage | und
     : active && page !== undefined && page.state !== 'error'
       ? (retained !== undefined ? page.viewRef : (lastComplete.current?.scope === scope ? lastComplete.current.viewRef : undefined))
       : undefined
+  // Distinguish an overview verified for the exact current version key (including presentationRef /
+  // speaker identity hash) from a stale lastComplete visual fallback retained across errors.
+  const resolvedKey = current?.value !== undefined
+    ? current.key
+    : active && page !== undefined && page.state !== 'error'
+      ? (retained !== undefined ? key : (lastComplete.current?.scope === scope ? lastComplete.current.key : undefined))
+      : undefined
+  const isCurrent = Boolean(active && page !== undefined && page.state !== 'error' && resolved !== undefined && resolvedKey === key)
   const value = useMemo(() => (
     resolved && resolved.metrics && page?.dailyMetrics
       ? { ...resolved, metrics: { ...page.dailyMetrics, textCount: resolved.metrics.textCount, speakerTextCounts: resolved.metrics.speakerTextCounts } }
@@ -146,6 +154,9 @@ export function useRecordingDayOverview(page: ArkmeRecordingTranscriptPage | und
   return {
     value,
     viewRef: resolvedViewRef,
+    resolvedKey,
+    targetKey: key,
+    isCurrent,
     loading: active && page !== undefined && page.state !== 'error' && current === undefined && retained === undefined,
     error: current?.error ?? '',
     staleUpdating: current?.staleUpdating === true,

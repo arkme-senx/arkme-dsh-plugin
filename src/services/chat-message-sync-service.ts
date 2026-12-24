@@ -899,7 +899,7 @@ export class ChatMessageSyncService {
         entry.kind === 2 ? 'group_chat' : 'private_chat',
         undefined,
         signal,
-        { prefetchHistoricalAvatars: false },
+        { prefetchHistoricalAvatars: false, backgroundMediaProjection: true },
       )
       const items = await this.runtime.runBackgroundMessageProjection(project)
       const byKey = new Map(items.map(item => [item.timelineItemKey, item]))

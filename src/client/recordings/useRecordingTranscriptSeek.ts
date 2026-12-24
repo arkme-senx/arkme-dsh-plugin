@@ -62,6 +62,40 @@ function mergeSeekItems(
     .sort((left, right) => left.startAtMillis - right.startAtMillis || left.endAtMillis - right.endAtMillis || left.itemId.localeCompare(right.itemId))
 }
 
+export interface RecordingSeekAnchorSnapshot {
+  targetAtMillis: number
+  visibleItemId?: string | undefined
+  visibleTime?: number | undefined
+  playingItemId?: string | undefined
+  playingTime?: number | undefined
+}
+
+function seekPageCoversAnchor(
+  items: readonly ArkmeRecordingWorkbenchItem[],
+  anchor: RecordingSeekAnchorSnapshot,
+): boolean {
+  if (items.length === 0) return false
+  const firstStart = items[0]!.startAtMillis
+  const lastEnd = items.at(-1)!.endAtMillis
+  if (anchor.visibleItemId) {
+    if (items.some(item => item.itemId === anchor.visibleItemId)) return true
+    if (anchor.visibleTime !== undefined) {
+      return anchor.visibleTime >= firstStart && anchor.visibleTime <= lastEnd
+    }
+    return false
+  }
+  if (anchor.visibleTime !== undefined) {
+    return anchor.visibleTime >= firstStart && anchor.visibleTime <= lastEnd
+  }
+  if (anchor.playingItemId) {
+    if (items.some(item => item.itemId === anchor.playingItemId)) return true
+    if (anchor.playingTime !== undefined) {
+      return anchor.playingTime >= firstStart && anchor.playingTime <= lastEnd
+    }
+  }
+  return true
+}
+
 /**
  * Owns instant timeline-seek window state and independent bidirectional
  * before/after edge continuation for the active recording day.
@@ -84,12 +118,15 @@ export function useRecordingTranscriptSeek(
 
   const seekRevisionRef = useRef(0)
   const seekControllerRef = useRef<AbortController>()
+  const reconcileControllerRef = useRef<AbortController>()
   const edgeControllersRef = useRef<Partial<Record<RecordingSeekEdgeDirection, AbortController>>>({})
 
   const abortAll = useCallback(() => {
     seekRevisionRef.current += 1
     seekControllerRef.current?.abort()
     seekControllerRef.current = undefined
+    reconcileControllerRef.current?.abort()
+    reconcileControllerRef.current = undefined
     edgeControllersRef.current.before?.abort()
     edgeControllersRef.current.after?.abort()
     edgeControllersRef.current = {}
@@ -106,7 +143,7 @@ export function useRecordingTranscriptSeek(
     return () => { abortAll() }
   }, [scope, clear, abortAll])
 
-  const seek = useCallback(async (targetAtMillis: number): Promise<RecordingSeekOutcome> => {
+  const seek = useCallback(async (targetAtMillis: number, options?: { expectedViewRef?: string; bypassCache?: boolean }): Promise<RecordingSeekOutcome> => {
     const { scope: requestScope, dateStamp, source, window: dayWindow } = live.current
     abortAll()
     const revision = seekRevisionRef.current
@@ -140,7 +177,7 @@ export function useRecordingTranscriptSeek(
     setState(pendingState)
 
     try {
-      const page = await callArkme<ArkmeRecordingTranscriptSeekPage>('recordings.transcript.seek', {
+      let page = await callArkme<ArkmeRecordingTranscriptSeekPage>('recordings.transcript.seek', {
         dateStamp,
         source,
         direction: 'around',
@@ -148,9 +185,25 @@ export function useRecordingTranscriptSeek(
         beforeCount: 20,
         limit: 80,
         ...(dayWindow ? { window: dayWindow } : {}),
+        ...(options?.bypassCache ? { bypassCache: true } : {}),
       }, controller.signal)
       if (controller.signal.aborted || live.current.scope !== requestScope || seekRevisionRef.current !== revision) {
         return { status: 'aborted' }
+      }
+      if (options?.expectedViewRef && page?.fromCache === true && page.viewRef && page.viewRef !== options.expectedViewRef && !options.bypassCache) {
+        page = await callArkme<ArkmeRecordingTranscriptSeekPage>('recordings.transcript.seek', {
+          dateStamp,
+          source,
+          direction: 'around',
+          targetAtMillis,
+          beforeCount: 20,
+          limit: 80,
+          ...(dayWindow ? { window: dayWindow } : {}),
+          bypassCache: true,
+        }, controller.signal)
+        if (controller.signal.aborted || live.current.scope !== requestScope || seekRevisionRef.current !== revision) {
+          return { status: 'aborted' }
+        }
       }
       if (!page || !Array.isArray(page.items)) {
         stateRef.current = undefined
@@ -158,6 +211,11 @@ export function useRecordingTranscriptSeek(
         return { status: 'unsupported' }
       }
       if (page.items.length === 0) {
+        stateRef.current = undefined
+        setState(undefined)
+        return { status: 'empty' }
+      }
+      if (options?.expectedViewRef && page.fromCache === true && page.viewRef && page.viewRef !== options.expectedViewRef) {
         stateRef.current = undefined
         setState(undefined)
         return { status: 'empty' }
@@ -176,6 +234,7 @@ export function useRecordingTranscriptSeek(
         loading: false,
         error: '',
       }
+      if (previous !== undefined) live.current.beforePublish?.()
       stateRef.current = nextState
       setState(nextState)
       return { status: 'ready', page }
@@ -281,11 +340,132 @@ export function useRecordingTranscriptSeek(
     }
   }, [])
 
+  /**
+   * Silent background in-place reconciliation for an active seek window.
+   * Keeps `state.loading` untouched so scrolling, edge loading, and playback continue
+   * uninterrupted; re-verifies the live visible reading anchor after network settlement
+   * (following up to 3 scroll hops) before atomically publishing the refreshed window.
+   */
+  const reconcile = useCallback(async (
+    getAnchor: () => RecordingSeekAnchorSnapshot | undefined,
+    options?: { expectedViewRef?: string; bypassCache?: boolean; signal?: AbortSignal },
+  ): Promise<RecordingSeekOutcome> => {
+    const { scope: requestScope, dateStamp, source, window: dayWindow } = live.current
+    if (seekControllerRef.current !== undefined || options?.signal?.aborted) return { status: 'aborted' }
+    const startState = stateRef.current
+    if (!startState || startState.scope !== requestScope || startState.items.length === 0) return { status: 'aborted' }
+    reconcileControllerRef.current?.abort()
+    const controller = new AbortController()
+    reconcileControllerRef.current = controller
+    const onExternalAbort = () => controller.abort()
+    options?.signal?.addEventListener('abort', onExternalAbort, { once: true })
+    const startRevision = seekRevisionRef.current
+    const isStale = () => (
+      controller.signal.aborted
+      || live.current.scope !== requestScope
+      || seekRevisionRef.current !== startRevision
+      || seekControllerRef.current !== undefined
+      || stateRef.current?.scope !== requestScope
+      || (stateRef.current?.items.length ?? 0) === 0
+    )
+    const MAX_ANCHOR_HOPS = 3
+    try {
+      let anchor = getAnchor()
+      if (!anchor) return { status: 'aborted' }
+      let bypassCache = options?.bypassCache === true
+      for (let hop = 0; hop < MAX_ANCHOR_HOPS; hop += 1) {
+        if (isStale()) return { status: 'aborted' }
+        let page = await callArkme<ArkmeRecordingTranscriptSeekPage>('recordings.transcript.seek', {
+          dateStamp,
+          source,
+          direction: 'around',
+          targetAtMillis: anchor.targetAtMillis,
+          beforeCount: 20,
+          limit: 80,
+          ...(dayWindow ? { window: dayWindow } : {}),
+          ...(bypassCache ? { bypassCache: true } : {}),
+        }, controller.signal)
+        if (isStale()) return { status: 'aborted' }
+        if (options?.expectedViewRef && page?.fromCache === true && page.viewRef && page.viewRef !== options.expectedViewRef && !bypassCache) {
+          bypassCache = true
+          page = await callArkme<ArkmeRecordingTranscriptSeekPage>('recordings.transcript.seek', {
+            dateStamp,
+            source,
+            direction: 'around',
+            targetAtMillis: anchor.targetAtMillis,
+            beforeCount: 20,
+            limit: 80,
+            ...(dayWindow ? { window: dayWindow } : {}),
+            bypassCache: true,
+          }, controller.signal)
+          if (isStale()) return { status: 'aborted' }
+        }
+        if (!page || !Array.isArray(page.items)) {
+          return { status: 'unsupported' }
+        }
+        if (page.items.length === 0) {
+          edgeControllersRef.current.before?.abort()
+          edgeControllersRef.current.after?.abort()
+          edgeControllersRef.current = {}
+          stateRef.current = undefined
+          setState(undefined)
+          return { status: 'empty' }
+        }
+        const liveAnchor = getAnchor()
+        // Only follow a new reading anchor when the user actually moved/scrolled during the
+        // network round-trip. When the anchor is unchanged and no longer covered by the
+        // authoritative page (e.g. that recording was deleted or moved to another day), accept
+        // the authoritative replacement immediately instead of looping 3x on a vanished row.
+        const anchorMoved = liveAnchor !== undefined && (
+          liveAnchor.targetAtMillis !== anchor.targetAtMillis
+          || liveAnchor.visibleItemId !== anchor.visibleItemId
+          || liveAnchor.visibleTime !== anchor.visibleTime
+        )
+        if (liveAnchor && anchorMoved && !seekPageCoversAnchor(page.items, liveAnchor)) {
+          if (hop + 1 < MAX_ANCHOR_HOPS) {
+            anchor = liveAnchor
+            continue
+          }
+          return { status: 'error', message: '滚动位置已变化，稍后重试' }
+        }
+        edgeControllersRef.current.before?.abort()
+        edgeControllersRef.current.after?.abort()
+        edgeControllersRef.current = {}
+        const nextState: RecordingSeekWindowState = {
+          scope: requestScope,
+          targetAtMillis: liveAnchor?.targetAtMillis ?? anchor.targetAtMillis,
+          viewRef: page.viewRef,
+          items: page.items,
+          ...(page.focusItemId ? { focusItemId: page.focusItemId } : {}),
+          prevCursor: page.prevCursor ?? '',
+          nextCursor: page.nextCursor ?? '',
+          before: page.hasMoreBefore && page.prevCursor ? 'idle' : 'done',
+          after: page.hasMoreAfter && page.nextCursor ? 'idle' : 'done',
+          fromCache: page.fromCache === true,
+          loading: false,
+          error: '',
+        }
+        live.current.beforePublish?.()
+        stateRef.current = nextState
+        setState(nextState)
+        return { status: 'ready', page }
+      }
+      return { status: 'error', message: '滚动位置已变化，稍后重试' }
+    } catch (error) {
+      if (isStale()) return { status: 'aborted' }
+      if (isUnsupportedSeekError(error)) return { status: 'unsupported' }
+      return { status: 'error', message: errorMessage(error) }
+    } finally {
+      options?.signal?.removeEventListener('abort', onExternalAbort)
+      if (reconcileControllerRef.current === controller) reconcileControllerRef.current = undefined
+    }
+  }, [])
+
   const retry = useCallback(() => {
     const target = stateRef.current?.targetAtMillis
     if (target !== undefined) void seek(target)
   }, [seek])
 
   const activeState = state?.scope === scope ? state : undefined
-  return { state: activeState, seek, loadEdge, clear, retry }
+  return { state: activeState, seek, reconcile, loadEdge, clear, retry }
 }

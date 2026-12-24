@@ -1,0 +1,60 @@
+# 跨端「对话日历 v2.0」与「对话统计 v1.0」公开小程序契约 v2
+
+> 最新编辑时间：2026-12-23 20:11 (UTC-08:00)
+
+本契约定义官方公开小程序 **「对话日历 v2.0.0」**（PROD `mp-ed1a7c71e6d94147aa2b65e903ce38ae` / TEST `mp-80db86f1f9af4a31b0e0b5effd508996`）与 **「对话统计 v1.0.0」**（PROD `mp-004a442a66c741398f633de45a622e3a` / TEST `mp-789e3f45f7a147d2bde12386dafde325`）在桌面端（`arkme-dsh-plugin`）与移动端（`jotmo-frontend-ios`）统一替代原生会话日历与会话统计的后端委托、安全红线、交互边界与踩坑清单。
+
+## 1. 产品拍板与禁止项（DO NOTs）
+
+1. **双独立公开小程序，零官方特权**：两款小程序均以 `visibility="public"`、`can_customize=true`、`age_rating="12+"` 发布，完全复用公开 MiniApp 权限、安装、授权、改一改与卸载链路。
+2. **Phase 1 会话范围与隐私隔离（`B-TOPIC-01`）**：仅覆盖普通私聊（`direct`）与普通群聊（`group`）；严格排除 `team_delegation`、`team_channel`、`privacyLocked`（后端统一 404、双端隐藏入口）、发给自己/主题与 Arko。
+3. **零 ID 泄露与受信宿主定位红线**：
+   - 严禁向小程序 WebView 暴露 `chat_session_uid`、`session_uid`、`record_owner_user_id`、`first_record_uid`、`message_uid`、`user_id`；
+   - 绑定对话工具（`conversation:mount + chat:read`）强走 Current-Conversation Fence：拒绝跨会话枚举（`listConversations`/`queryConversations`/`resolveConversations`/`listMessageSources`）、强制注入宿主 `chat_session_uid` 并递归剥离响应中 `chat_session_uid`/`session_uid`；
+   - `locate_message` 仅允许 `mode="date"`（宿主查本地统计锚点）或 `mode="analysis_source"`（宿主内存持绑定 `chat_session_uid` 调 `/api/v1/chats/{word-frequency|activity-time}/source` 解析），严禁信任前端伪造裸 `(record_uid, owner_user_id)`。
+4. **桌面端可逆灰度与零破坏**：桌面端保留顶栏 `[📅]` / `[📊]` 图标，通过按账号可逆开关路由至右侧可调宽侧边栏（`ArkmeDetailShell`）；保留原生 `ArkmeChatCalendar` / `ConversationAnalysis` / SDK / Tools 与 `arkme-dsh-client` 零改动；`interwovenMoments` Phase 1 不并入权威消息计数。
+5. **零新增权限 + 写操作限流**：复用 `chat:read`（允许与 `conversation:mount` 共存，禁与 `conversation:state`/`conversation.collections` 混用）；`words.create` 由 `jotmo-openapi` 强制 `3/min/(user,session)` 与 `60/24h/user` 限流。
+
+## 2. 8 项对话分析委托原语
+
+| JS 桥方法 | `jotmo-backend` OperationID | `jotmo-openapi` 委托路由 | `jotmo-chat` 内部路由 |
+| :--- | :--- | :--- | :--- |
+| `mp.data.chat.analysis.capabilities` | `getChatAnalysisCapabilities` | `/api/internal/v1/delegate/chat/analysis/capabilities` | `/api/internal/v1/chat/openapi/analysis/capabilities` |
+| `mp.data.chat.activity.query` | `queryChatActivity` | `/api/internal/v1/delegate/chat/analysis/activity/query` | `/api/internal/v1/chat/openapi/analysis/activity/query` |
+| `mp.data.chat.activity.participants` | `listChatActivityParticipants` | `/api/internal/v1/delegate/chat/analysis/activity/participants` | `/api/internal/v1/chat/openapi/analysis/activity/participants` |
+| `mp.data.chat.activity.messages` | `queryChatActivityMessages` | `/api/internal/v1/delegate/chat/analysis/activity/messages` | `/api/internal/v1/chat/openapi/analysis/activity/messages` |
+| `mp.data.chat.words.state` | `getChatWordsState` | `/api/internal/v1/delegate/chat/analysis/words/state` | `/api/internal/v1/chat/openapi/analysis/words/state` |
+| `mp.data.chat.words.create` | `createChatWordsAnalysis` | `/api/internal/v1/delegate/chat/analysis/words/create` | `/api/internal/v1/chat/openapi/analysis/words/create` |
+| `mp.data.chat.words.participants` | `listChatWordsParticipants` | `/api/internal/v1/delegate/chat/analysis/words/participants` | `/api/internal/v1/chat/openapi/analysis/words/participants` |
+| `mp.data.chat.words.messages` | `queryChatWordsMessages` | `/api/internal/v1/delegate/chat/analysis/words/messages` | `/api/internal/v1/chat/openapi/analysis/words/messages` |
+
+- 快照过期（下游业务码 `2002`）统一映射 HTTP `409 analysis_snapshot_stale`，前端提示刷新重查；`source_ref` 请求体禁透传至小程序桥。
+
+## 3. 跨端交互口径与布局边界
+
+- **对话日历 v2.0.0**：桌面宽屏双列多月历、实时同步对话滚动 `context.reading_date` 高亮、内置离线农历/悬停计数条、零 ID `mode="date"` 定位（桌面 `dismiss: false` 保持侧栏打开，移动端 `dismiss: true` 收起 Sheet）。
+- **对话统计 v1.0.0**：活跃时间（24h 堆叠柱状图 + 7×24 动态分位热力图）+ 词频统计（Top 榜单 / 词云、手动触发分析与异步轮询）+ 时间范围/发送人筛选 + 命中消息列表钻取与 `mode="analysis_source"` 定位；两端独立卸载互不影响。
+
+## 4. 6 仓源码锚点
+
+- `jotmo-chat`: `internal/chat/openapi_analysis_session_kind.go`、`gin/api/chat_openapi_analysis_internal.go`
+- `jotmo-openapi`: `gin/api/internal_delegate_analytics.go`
+- `jotmo-backend`: `internal/extensionruntime/miniapp_chat_analysis_policy.go`
+- `jotmo-extension-publish`: `examples/conversation-calendar/`、`examples/conversation-statistics/`、`internal/publication/miniapp_validator.go`
+- `arkme-dsh-plugin`: `src/client/ArkmeConversationMiniAppSidebar.tsx`、`src/client/conversation-miniapp-pref.ts`、`src/miniapps/desktop-runtime.ts`、`src/host-api.ts`
+- `jotmo-frontend-ios`: `Sources/JotmoCore/MiniAppBuiltInCalendarPackage.swift`、`Sources/JotmoCore/MiniAppBridge.swift`、`App/NativeChatVisualStatisticsHost.swift`、`App/NativeChatView.swift`、`App/NativeMiniAppShellView.swift`
+
+## 5. 实测与评审踩坑清单（Gotchas）
+
+1. **旧迁移群聊 `policy == nil`**：`jotmo-chat` 中 `LoadChatPolicy` 对未建策略行旧群返回 `(nil, nil)`，须按 `BuildDefaultChatPolicy` 兜底（与 `buildReadableConversationOwnerItems` 对齐），避免旧群聊误报 404。
+2. **原生 source 定位契约**：`/api/v1/chats/{word-frequency|activity-time}/source` 必传 `scope` 与 `schema_version=1`，且返回 `record_owner_user_id` 为**字符串**（桌面与 iOS 均须兼容 string/int）。
+3. **严格参数校验**：`conversation_activity` 定位强制 `hour ∈ [0,23]`、`weekday ∈ [1,7] | null`；日期校验须做 UTC Date 回环校验拒绝 `2026-02-31` 等假日期；`sender > 200` 失败闭合。
+4. **本地统计 Provider 与 `mutual_active_days`**：绑定会话下 `mp.data.chat.stats` 优先走 `/api/v1/chats/session/statistics` 宿主本地统计并剥离裸坐标，确保 TEST 与 PROD 行为一致。
+5. **iOS 桥与 Dock 竞态**：`MiniAppBridge.handleHostDispatchAction` 必须放行 `analysis_source` 并强检 `chat:read`；三处 `locate_message` 在 `await` 后均须重检 `isCurrent/dockIsCurrent`；Dock 日历/统计可见性回调须用同步镜像布尔防 `NativeMainQueueStateRelay` 竞态。
+6. **PROD 发版顺序红线**：必须先发布 4 个后端仓 PROD → 发布「对话日历 v2.0.0」与「对话统计 v1.0.0」公开版并回填 `releaseExtensionID` → 再发布桌面端与 iOS TestFlight。
+
+## 6. 跨端验收检查项
+
+- [ ] 私聊与旧迁移群聊下 8 个分析原语全通，响应零敏感 ID 字段泄露，`privacyLocked` 返回统一 404 且隐藏入口；
+- [ ] 桌面端顶栏 `[📅]` / `[📊]` 打开右侧可调宽侧边栏，滚动同步 `reading_date`，点击定位保持侧边栏打开；
+- [ ] iOS 物理真机对话底部 Dock 展示 `[对话日历]` 与 `[对话统计]`，Sheet 打开/钻取/定位闭环且全过程 0 `即我 xxx ms` 卡顿。

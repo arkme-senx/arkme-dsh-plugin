@@ -20,6 +20,8 @@ import { CommonGroupDatabase } from './common-group-database.js'
 import { TeamTimelineCache } from './team-timeline-cache.js'
 import { stripArkmeSourceTransientPresence } from './presence.js'
 import type { BotDisplayCacheEntry } from './chat-sender-display.js'
+import { recordOwnerId } from './record-owner-id.js'
+import type { PersistedMediaRefRecovery } from './services/service.js'
 import type { ArkmeStateStore } from './state-store.js'
 import type {
   ArkmeCachedSnapshot,
@@ -161,6 +163,7 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
   private readonly migrations = new Map<number, Promise<void>>()
   private readonly securedWindowsFiles = new Set<string>()
   private readonly pendingAvatarTouches = new Map<string, { userId: number; imageRef: string; touchedAt: number }>()
+  private readonly pendingMediaRefTouches = new Map<string, { environment: string; userId: number; mediaRef: string; touchedAt: number }>()
 
   constructor(directory: string, private readonly operationalState: ArkmeStateStore) {
     mkdirSync(directory, { recursive: true, mode: 0o700 })
@@ -305,6 +308,18 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
       );
       CREATE UNIQUE INDEX IF NOT EXISTS extension_review_outbox_user_record
         ON extension_review_outbox (user_id, record_uid);
+      CREATE TABLE IF NOT EXISTS media_ref_recovery (
+        environment TEXT NOT NULL,
+        user_id INTEGER NOT NULL,
+        media_ref TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        touched_at INTEGER NOT NULL,
+        PRIMARY KEY (environment, user_id, media_ref)
+      );
+      CREATE INDEX IF NOT EXISTS media_ref_recovery_touched
+        ON media_ref_recovery (environment, user_id, touched_at);
+      CREATE INDEX IF NOT EXISTS media_ref_recovery_global_touched
+        ON media_ref_recovery (touched_at);
     `)
     this.transaction(() => {
       const columns = this.database.prepare('PRAGMA table_info(conversation_member_cache)').all() as unknown as Array<{ name: string }>
@@ -1279,8 +1294,11 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
 
   close(): void {
     try {
-      if (this.pendingAvatarTouches.size > 0) {
-        this.transaction(() => { this.flushPendingAvatarTouches() })
+      if (this.pendingAvatarTouches.size > 0 || this.pendingMediaRefTouches.size > 0) {
+        this.transaction(() => {
+          this.flushPendingAvatarTouches()
+          this.flushPendingMediaRefTouches()
+        })
       }
     } catch { /* Best-effort LRU touch flush on shutdown. */ }
     this.database.close()
@@ -1599,6 +1617,121 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
     return ids
   }
 
+  private flushPendingMediaRefTouches(): void {
+    if (this.pendingMediaRefTouches.size === 0) return
+    const update = this.database.prepare(
+      'UPDATE media_ref_recovery SET touched_at = ? WHERE environment = ? AND user_id = ? AND media_ref = ? AND touched_at < ?',
+    )
+    for (const entry of this.pendingMediaRefTouches.values()) {
+      update.run(entry.touchedAt, entry.environment, entry.userId, entry.mediaRef, entry.touchedAt)
+    }
+    this.pendingMediaRefTouches.clear()
+  }
+
+  async readMediaRefRecovery(
+    environment: string,
+    userId: number,
+    mediaRef: string,
+  ): Promise<PersistedMediaRefRecovery | undefined> {
+    if (!environment || !Number.isSafeInteger(userId) || userId <= 0 || !mediaRef.startsWith('arkme-media-v1.') || mediaRef.length > 100) {
+      return undefined
+    }
+    const row = this.database.prepare(
+      'SELECT payload, touched_at FROM media_ref_recovery WHERE environment = ? AND user_id = ? AND media_ref = ?',
+    ).get(environment, userId, mediaRef) as { payload: string; touched_at: number } | undefined
+    if (row === undefined) return undefined
+    const parsed = parsePersistedMediaRefRecovery(row.payload, mediaRef)
+    if (parsed === undefined) {
+      try {
+        this.database.prepare('DELETE FROM media_ref_recovery WHERE environment = ? AND user_id = ? AND media_ref = ?')
+          .run(environment, userId, mediaRef)
+      } catch { /* Best-effort cleanup of malformed cache rows. */ }
+      return undefined
+    }
+    const now = Date.now()
+    if (now - Number(row.touched_at) >= 60 * 60_000) {
+      // Buffer read recency updates off the hot read path; flushed on write/close.
+      const touchKey = `${environment}\0${String(userId)}\0${mediaRef}`
+      if (this.pendingMediaRefTouches.size >= 1_024 && !this.pendingMediaRefTouches.has(touchKey)) {
+        const oldestKey = this.pendingMediaRefTouches.keys().next().value
+        if (oldestKey !== undefined) this.pendingMediaRefTouches.delete(oldestKey)
+      }
+      this.pendingMediaRefTouches.set(touchKey, { environment, userId, mediaRef, touchedAt: now })
+    }
+    return parsed
+  }
+
+  async hasMediaRefRecoveries(
+    environment: string,
+    userId: number,
+    mediaRefs: readonly string[],
+  ): Promise<ReadonlySet<string>> {
+    const found = new Set<string>()
+    if (!environment || !Number.isSafeInteger(userId) || userId <= 0 || mediaRefs.length === 0) return found
+    const unique = [...new Set(mediaRefs.filter(ref => ref.startsWith('arkme-media-v1.') && ref.length <= 100))]
+    for (let offset = 0; offset < unique.length; offset += 500) {
+      const chunk = unique.slice(offset, offset + 500)
+      const placeholders = chunk.map(() => '?').join(',')
+      const rows = this.database.prepare(
+        `SELECT media_ref FROM media_ref_recovery WHERE environment = ? AND user_id = ? AND media_ref IN (${placeholders})`,
+      ).all(environment, userId, ...chunk) as unknown as Array<{ media_ref: string }>
+      for (const row of rows) found.add(row.media_ref)
+    }
+    return found
+  }
+
+  async saveMediaRefRecoveries(
+    environment: string,
+    userId: number,
+    entries: readonly PersistedMediaRefRecovery[],
+  ): Promise<void> {
+    if (!environment || !Number.isSafeInteger(userId) || userId <= 0 || entries.length === 0) return
+    const valid = entries.filter(entry =>
+      entry.mediaRef.startsWith('arkme-media-v1.')
+      && entry.mediaRef.length <= 100
+      && isValidPersistedMediaRefRecovery(entry))
+    if (valid.length === 0) return
+    const now = Date.now()
+    this.transaction(() => {
+      this.flushPendingMediaRefTouches()
+      const upsert = this.database.prepare(`
+        INSERT INTO media_ref_recovery (environment, user_id, media_ref, payload, touched_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(environment, user_id, media_ref) DO UPDATE SET
+          payload = excluded.payload,
+          touched_at = excluded.touched_at
+      `)
+      for (const entry of valid) {
+        upsert.run(environment, userId, entry.mediaRef, JSON.stringify(entry), now)
+      }
+      const perAccount = (this.database.prepare(
+        'SELECT count(*) AS count FROM media_ref_recovery WHERE environment = ? AND user_id = ?',
+      ).get(environment, userId) as { count: number }).count
+      if (perAccount > MAX_MEDIA_REF_RECOVERY_PER_ACCOUNT + MEDIA_REF_RECOVERY_PRUNE_HYSTERESIS) {
+        this.database.prepare(`
+          DELETE FROM media_ref_recovery
+          WHERE environment = ? AND user_id = ? AND media_ref NOT IN (
+            SELECT media_ref FROM media_ref_recovery
+            WHERE environment = ? AND user_id = ?
+            ORDER BY touched_at DESC, media_ref DESC
+            LIMIT ?
+          )
+        `).run(environment, userId, environment, userId, MAX_MEDIA_REF_RECOVERY_PER_ACCOUNT)
+      }
+      const total = (this.database.prepare('SELECT count(*) AS count FROM media_ref_recovery').get() as { count: number }).count
+      if (total > MAX_MEDIA_REF_RECOVERY_TOTAL + MEDIA_REF_RECOVERY_PRUNE_HYSTERESIS) {
+        this.database.prepare(`
+          DELETE FROM media_ref_recovery
+          WHERE rowid NOT IN (
+            SELECT rowid FROM media_ref_recovery
+            ORDER BY touched_at DESC, rowid DESC
+            LIMIT ?
+          )
+        `).run(MAX_MEDIA_REF_RECOVERY_TOTAL)
+      }
+    })
+  }
+
   private transaction(work: () => void): void {
     this.database.exec('BEGIN IMMEDIATE')
     try {
@@ -1631,5 +1764,50 @@ export class ArkmeLocalDatabase implements RecentEmojiStore {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
       }
     }
+  }
+}
+
+const MAX_MEDIA_REF_RECOVERY_PER_ACCOUNT = 20_000
+const MAX_MEDIA_REF_RECOVERY_TOTAL = 40_000
+const MEDIA_REF_RECOVERY_PRUNE_HYSTERESIS = 1_000
+
+function isValidMediaRefreshOwnerId(value: unknown): value is number | string {
+  return recordOwnerId(value) !== 0
+}
+
+function isValidPersistedMediaRefRecovery(value: unknown): value is PersistedMediaRefRecovery {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
+  const item = value as Record<string, unknown>
+  if (typeof item.mediaRef !== 'string' || !item.mediaRef.startsWith('arkme-media-v1.') || item.mediaRef.length > 100) return false
+  if (item.stableKey !== undefined && (typeof item.stableKey !== 'string' || item.stableKey.length === 0 || item.stableKey.length > 256)) return false
+  if (item.purpose !== undefined && item.purpose !== 'original' && item.purpose !== 'thumbnail') return false
+  if (typeof item.mimeType !== 'string' || item.mimeType.trim() === '' || item.mimeType.length > 256) return false
+  if (typeof item.fileName !== 'string' || item.fileName.trim() === '' || item.fileName.length > 512) return false
+  if (typeof item.size !== 'number' || !Number.isSafeInteger(item.size) || item.size < 0) return false
+  const target = item.refreshTarget
+  if (target === null || typeof target !== 'object' || Array.isArray(target)) return false
+  const t = target as Record<string, unknown>
+  if (typeof t.fileAssetUid !== 'string' || t.fileAssetUid.trim() === '' || t.fileAssetUid.length > 256) return false
+  if (typeof t.preferPreview !== 'boolean') return false
+  if (t.videoVariant !== undefined && t.videoVariant !== 'h264' && t.videoVariant !== 'hevc' && t.videoVariant !== 'poster') return false
+  if (t.kind === 'chat') {
+    return typeof t.chatSessionUid === 'string' && t.chatSessionUid.trim() !== '' && t.chatSessionUid.length <= 256
+      && typeof t.recordUid === 'string' && t.recordUid.trim() !== '' && t.recordUid.length <= 256
+      && typeof t.relationUid === 'string' && t.relationUid.trim() !== '' && t.relationUid.length <= 256
+      && isValidMediaRefreshOwnerId(t.recordOwnerUserId)
+  }
+  if (t.kind === 'record') {
+    return typeof t.recordUid === 'string' && t.recordUid.trim() !== '' && t.recordUid.length <= 256
+  }
+  return false
+}
+
+function parsePersistedMediaRefRecovery(rawJson: string, expectedMediaRef: string): PersistedMediaRefRecovery | undefined {
+  try {
+    const parsed: unknown = JSON.parse(rawJson)
+    if (!isValidPersistedMediaRefRecovery(parsed) || parsed.mediaRef !== expectedMediaRef) return undefined
+    return parsed
+  } catch {
+    return undefined
   }
 }

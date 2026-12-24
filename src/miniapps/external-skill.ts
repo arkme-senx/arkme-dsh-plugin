@@ -111,7 +111,38 @@ description: 在外部 AI 编程工具（Claude Code / Cursor / Codex / Antigrav
 2. **声明 \`activity_spec\`**：在 \`manifest.json\` 中增加 \`activity_spec: { "spec_version": 1, "mode": "semantic", "activities": [{ "kind": "...", "label": "..." }], "actions": [{ "kind": "...", "label": "...", "activity_kind": "..." }] }\`（严禁出现 \`password\` / \`token\` / \`secret\` / \`api_key\` 等敏感指标键）。
 3. **在真实业务节点调用 \`mp?.activity\`**：先 \`begin({ kind, summary })\` → 关键步骤 \`emit({ activity_id, action_key?, kind, summary, metrics })\` → 结束 \`end({ activity_id, status, duration_ms?, metrics })\`；始终做好 \`if (mp && mp.activity)\` 特性检测与 \`try/catch\`，兼容旧宿主及用户关闭权限场景。\`verify\` 会静态核验非注释代码确实调用了 \`mp.activity.*\` 并引用了已声明的语义类型。
 
-## 3. 标准开发与发布工作流
+## 3. 特定页面与具体对话上下文深链直达范式（\`window.mp.launchParams\`）
+
+> **核心防坑**：公开分享链接 \`https://jiwo.cc/app/share/extension/extshare_<32hex>#miniapp\`（以及端内 \`mp.ui.shareMiniApp()\`）在 iOS 与桌面端均被定义为**零参数公共根卡片**，URL 上拼接的任何 query 参数都会被丢弃，点击只会打开小程序公共首页！
+
+1. **三端（iOS / 桌面端 / Web）统一拦截的特定页面 / 对话深链格式**：
+   \`\`\`text
+   https://app.jiwo.cc/app/miniapp/<extension_id>?page=<route>&conversation_id=<id>
+   # TEST 环境域名：https://jotmo-app.senguo.me/app/miniapp/<extension_id>?page=<route>&conversation_id=<id>
+   \`\`\`
+   - 在即我 Bot 会话、私聊、群聊、Arko 对话中直接发送该链接，用户普通点击即由宿主原生拉起小程序并把参数安全注入 \`window.mp.launchParams\`。
+2. **小程序内冷启动 + 热导航双监听标准模板**（必须同时处理首次打开与小程序已打开时点击另一条深链）：
+   \`\`\`js
+   function applyLaunchContext(lp) {
+     if (!lp || typeof lp !== 'object') return;
+     const page = (lp.page || '').trim();
+     const convId = (lp.conversation_id || lp.conv_id || lp.task_id || '').trim();
+     if (page === 'conversation' && convId) {
+       openConversationView(convId); // 切换前立即清空上一对话残留内容
+     }
+   }
+   // 1) 冷启动读取初始 launchParams
+   applyLaunchContext(window.mp?.launchParams ?? {});
+   // 2) 热导航监听（小程序窗口已开启时从聊天再次点开新对话深链）
+   window.mp?.onEvent?.('launch.params', (nextLp) => applyLaunchContext(nextLp));
+   \`\`\`
+3. **宿主安全保留字黑名单（严禁用于业务传参，否则会被客户端静默剥离）**：
+   - 禁止使用：\`session\`、\`session_id\`、\`sessionid\`、\`token\`、\`access_token\`、\`refresh_token\`、\`auth\`、\`authorization\`、\`cookie\`、\`secret\`、\`api_key\`、\`bot_token\`、\`extension_id\`、\`system_slug\`、\`share_ref\`、\`team_id\`、\`team_ref\`、\`launch_source\`、\`notification_uid\`、\`notification_route\`、\`space_id\`、\`target_doc_id\`、\`v\`、\`version\`、\`type\`、\`next\`、\`sign\`、\`nav_seq\`、\`nav_id\`。
+   - **推荐会话/任务参数名**：\`conversation_id\`、\`conv_id\`、\`task_id\`、\`turn_id\`、\`ticket_uid\`、\`device_name\`（上限 16 个参数，单值 ≤ 256 字符）。
+4. **远程开工本地 Antigravity / Codex 对话免开发直达**：
+   - 若需求是“在即我发消息让本机 Antigravity/Codex 新建对话开工，并返回点击直接进入该具体对话查看实时轮次上下文的链接”，无需重复造轮子开发新小程序——直接在即我 MCP（\`https://openapi.jotmo.cc/mcp\`）调用 **\`bind_agent_conversation_deeplink\`**（支持无团队个人用户自动初始化默认 \`owner_only\` 仅本人可见私有空间，也支持传入 \`custom_extension_id\` 为你的自制小程序校验保留字并铸造深链）。
+
+## 4. 标准开发与发布工作流
 
 ### 路径 A：有本地终端（推荐，支持 React / Vite / Tailwind / Canvas 复杂工程）
 
@@ -147,7 +178,7 @@ description: 在外部 AI 编程工具（Claude Code / Cursor / Codex / Antigrav
 3. 直接调用 \`publish_miniapp_inline\` 提交 \`app_js\`、\`style_css\`、\`permissions\`（对话底部小程序需同步传入 \`conversation\` 对象；更新已公开小程序传 \`draft_preview: true\`）；
 4. 若返回 \`validation_error_code\`，根据 \`validation_error_message\` 自动修复代码并重调；若返回 \`execution_state: "running"\` 与 \`publish_session_id\`，按 \`retry_after_millis\` 轮询 \`get_miniapp_publish_status\` 直至 \`published\`（切勿重复发起新发布）。
 
-## 4. 交付与上架边界
+## 5. 交付与上架边界
 
 - 外部 Agent 仅可推送 **私有版（\`private\`）** 或 **公开小程序的作者隔离预览草稿（\`draft\`）**，**无法直接公开上架到市集**。
 - 发布成功后，请直接告知用户：

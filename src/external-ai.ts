@@ -24,6 +24,7 @@ export interface ExternalAiGrantPage {
   apiKeyLoadFailed?: boolean
   pendingLocalCleanups?: Array<{ id: string; target: 'claude-code' | 'antigravity' }>
   pendingRevokes?: ExternalAiPendingRevoke[]
+  antigravityRemoteStatus?: import('./antigravity-remote-dispatch.js').AntigravityRemoteDispatchStatus
 }
 export interface ExternalAiRevokeResult {
   revoked: true

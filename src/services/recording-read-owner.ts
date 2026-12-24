@@ -20,6 +20,29 @@ export interface RecordingOwnerFact {
   origin?: RawAudioRecordingOrigin
   fileName?: string
 }
+export interface RecordingWatchFactProgress {
+  status: string
+  childTotalCount: number
+  childUploadedCount: number
+  childDoneCount: number
+  quotaStatus?: string
+  terminalReason?: string
+  captureCoverage?: {
+    startAtMillis: number
+    endAtMillis?: number
+    endReason?: string
+  }
+}
+export interface RecordingWatchFact extends RecordingOwnerFact {
+  transcriptState?: string
+  sealed?: boolean
+  progress?: RecordingWatchFactProgress
+}
+export interface RecordingWatchOwnerPage {
+  items: RecordingWatchFact[]
+  nextCursor: string
+  realtimeInvalidation: boolean
+}
 export interface RecordingOwnerSpeaker { reference: string; userId?: number; label: string; kind: string; provisional?: boolean }
 export interface RecordingSpeakerEdit {
   start: number; end: number; revision: string; formalSpeakerId: string; sourceNumber: number; assignmentNumber: number; partitionId: string
@@ -37,6 +60,7 @@ export interface RecordingOwnerFragment {
   revision: string
   locator: RecordingPlaybackLocator
   index: number
+  sessionStartAt?: number
   startAt: number
   endAt: number
   text: string
@@ -120,6 +144,76 @@ function captureState(value: unknown): RecordingOwnerFact['capture_state'] {
   if (value === undefined) return ''
   if (value === '' || value === 'receiving' || value === 'complete' || value === 'interrupted') return value
   return invalid()
+}
+function parseRecordingOwnerFact(value: unknown): RecordingOwnerFact {
+  const item = record(value)
+  if (item.status !== 'available') return invalid()
+  const rawOrigin = parseRawRecordingOrigin(item.origin)
+  const fileName = typeof item.name === 'string' && item.name.trim() !== '' ? item.name.trim() : undefined
+  return {
+    ...(item.uploader_user_id === undefined ? {} : { uploaderUserId: integer(item.uploader_user_id, 1) }),
+    ...(item.memory_owner_user_id === undefined ? {} : { memoryOwnerUserId: integer(item.memory_owner_user_id) }),
+    recording_uid: id(item.recording_uid),
+    start_at: integer(item.start_at),
+    end_at: integer(item.end_at ?? 0),
+    duration_ms: integer(item.duration_ms ?? 0),
+    owner_version: integer(item.owner_version, 1),
+    capture_state: captureState(item.capture_state),
+    ...(rawOrigin === undefined ? {} : { origin: rawOrigin }),
+    ...(fileName === undefined ? {} : { fileName }),
+  }
+}
+function parseRecordingWatchFact(value: unknown): RecordingWatchFact | 'unavailable' {
+  const item = record(value)
+  if (item.status === 'unavailable') return 'unavailable'
+  const base = parseRecordingOwnerFact(item)
+  const transcriptState = typeof item.transcript_state === 'string' && item.transcript_state.trim() !== ''
+    ? item.transcript_state.trim()
+    : undefined
+  const sealed = typeof item.sealed === 'boolean' ? item.sealed : undefined
+  let progress: RecordingWatchFactProgress | undefined
+  if (item.progress !== undefined && item.progress !== null && typeof item.progress === 'object' && !Array.isArray(item.progress)) {
+    const raw = item.progress as Record<string, unknown>
+    if (typeof raw.status === 'string' && raw.status.trim() !== '') {
+      let captureCoverage: RecordingWatchFactProgress['captureCoverage']
+      if (raw.capture_coverage !== undefined && raw.capture_coverage !== null && typeof raw.capture_coverage === 'object' && !Array.isArray(raw.capture_coverage)) {
+        const cc = raw.capture_coverage as Record<string, unknown>
+        if (typeof cc.start_at === 'number' && Number.isSafeInteger(cc.start_at) && cc.start_at >= 0) {
+          let endAtMillis: number | undefined
+          let endReason: string | undefined
+          if (cc.capture_end !== undefined && cc.capture_end !== null && typeof cc.capture_end === 'object' && !Array.isArray(cc.capture_end)) {
+            const ce = cc.capture_end as Record<string, unknown>
+            if (typeof ce.end_at === 'number' && Number.isSafeInteger(ce.end_at) && ce.end_at >= cc.start_at) {
+              endAtMillis = ce.end_at
+            }
+            if (typeof ce.reason === 'string' && ce.reason.trim() !== '') {
+              endReason = ce.reason.trim()
+            }
+          }
+          captureCoverage = {
+            startAtMillis: cc.start_at,
+            ...(endAtMillis === undefined ? {} : { endAtMillis }),
+            ...(endReason === undefined ? {} : { endReason }),
+          }
+        }
+      }
+      progress = {
+        status: raw.status.trim(),
+        childTotalCount: typeof raw.child_total_count === 'number' && Number.isSafeInteger(raw.child_total_count) && raw.child_total_count >= 0 ? raw.child_total_count : 0,
+        childUploadedCount: typeof raw.child_uploaded_count === 'number' && Number.isSafeInteger(raw.child_uploaded_count) && raw.child_uploaded_count >= 0 ? raw.child_uploaded_count : 0,
+        childDoneCount: typeof raw.child_done_count === 'number' && Number.isSafeInteger(raw.child_done_count) && raw.child_done_count >= 0 ? raw.child_done_count : 0,
+        ...(typeof raw.quota_status === 'string' && raw.quota_status.trim() !== '' ? { quotaStatus: raw.quota_status.trim() } : {}),
+        ...(typeof raw.terminal_reason === 'string' && raw.terminal_reason.trim() !== '' ? { terminalReason: raw.terminal_reason.trim() } : {}),
+        ...(captureCoverage === undefined ? {} : { captureCoverage }),
+      }
+    }
+  }
+  return {
+    ...base,
+    ...(transcriptState === undefined ? {} : { transcriptState }),
+    ...(sealed === undefined ? {} : { sealed }),
+    ...(progress === undefined ? {} : { progress }),
+  }
 }
 function speaker(value: unknown): RecordingOwnerSpeaker {
   const row = record(value)
@@ -288,22 +382,7 @@ export class RecordingReadOwner {
       metadataBatch &&= row.transcript_metadata_batch === true
       if (!Array.isArray(row.items) || row.items.length > 50) return invalid()
       for (const value of row.items) {
-        const item = record(value)
-        if (item.status !== 'available') return invalid()
-        const rawOrigin = parseRawRecordingOrigin(item.origin)
-        const fileName = typeof item.name === 'string' && item.name.trim() !== '' ? item.name.trim() : undefined
-        const fact: RecordingOwnerFact = {
-          ...(item.uploader_user_id === undefined ? {} : { uploaderUserId: integer(item.uploader_user_id, 1) }),
-          ...(item.memory_owner_user_id === undefined ? {} : { memoryOwnerUserId: integer(item.memory_owner_user_id) }),
-          recording_uid: id(item.recording_uid),
-          start_at: integer(item.start_at),
-          end_at: integer(item.end_at ?? 0),
-          duration_ms: integer(item.duration_ms ?? 0),
-          owner_version: integer(item.owner_version, 1),
-          capture_state: captureState(item.capture_state),
-          ...(rawOrigin === undefined ? {} : { origin: rawOrigin }),
-          ...(fileName === undefined ? {} : { fileName }),
-        }
+        const fact = parseRecordingOwnerFact(value)
         if (seen.has(fact.recording_uid)) return invalid()
         seen.add(fact.recording_uid); facts.push(fact)
       }
@@ -336,6 +415,64 @@ export class RecordingReadOwner {
     const next = nextCursor(row)
     if (next && next === cursor) return invalid()
     return { items, nextCursor: next }
+  }
+
+  /** Pure read-only descending page for today's live recording discovery. */
+  async watchPage(
+    window: RecordingReadWindow,
+    session: ArkmeSessionCredentials,
+    cursor = '',
+    signal?: AbortSignal,
+  ): Promise<RecordingWatchOwnerPage> {
+    validateWindow(window)
+    const limit = cursor ? 20 : 5
+    const row = record(await this.read('/api/v1/audio/recordings/query', {
+      start_at: window.startAt,
+      end_at: window.endAt,
+      order: 'desc',
+      limit,
+      ...(cursor ? { page_cursor: cursor } : {}),
+    }, session, signal))
+    if (!Array.isArray(row.items) || row.items.length > limit) return invalid()
+    const seen = new Set<string>()
+    const items: RecordingWatchFact[] = []
+    for (const value of row.items) {
+      const fact = parseRecordingWatchFact(value)
+      if (fact === 'unavailable') return invalid()
+      if (seen.has(fact.recording_uid)) return invalid()
+      seen.add(fact.recording_uid)
+      items.push(fact)
+    }
+    const next = nextCursor(row)
+    if (next && next === cursor) return invalid()
+    return {
+      items,
+      nextCursor: next,
+      realtimeInvalidation: row.realtime_invalidation === true,
+    }
+  }
+
+  /** Targeted read-only refresh for known pending recordings pushed past the head page. */
+  async watchBatch(
+    recordingIds: readonly string[],
+    session: ArkmeSessionCredentials,
+    signal?: AbortSignal,
+  ): Promise<Map<string, RecordingWatchFact | 'unavailable'>> {
+    const validIds = [...new Set(recordingIds.filter(value => objectID.test(value)))].slice(0, 20)
+    if (validIds.length === 0) return new Map()
+    const row = record(await this.read('/api/v1/audio/recordings/batch-get', {
+      recording_uids: validIds,
+    }, session, signal))
+    if (!Array.isArray(row.items) || row.items.length > validIds.length) return invalid()
+    const result = new Map<string, RecordingWatchFact | 'unavailable'>()
+    const allowed = new Set(validIds)
+    for (const value of row.items) {
+      const item = record(value)
+      const uid = id(item.recording_uid)
+      if (!allowed.has(uid) || result.has(uid)) return invalid()
+      result.set(uid, parseRecordingWatchFact(item))
+    }
+    return result
   }
 
   /** Assign an entire recording to its start day. The owner supplies complete
@@ -437,7 +574,7 @@ export class RecordingReadOwner {
       if (item.sound_source !== undefined && !['unknown', 'in_person', 'playback'].includes(String(item.sound_source))) return invalid()
       if (item.contains_playback !== undefined && typeof item.contains_playback !== 'boolean') return invalid()
       const edit = speakerEdit(item.speaker_edit)
-      return { ...(item.private_view_version === undefined ? {} : {privateViewVersion: revision(item.private_view_version)}), ...(edit === undefined ? {} : { speakerEdit: edit }), ...(item.sound_source === undefined ? {} : { soundSource: item.sound_source as 'unknown' | 'in_person' | 'playback' }), ...(item.contains_playback === undefined ? {} : { containsPlayback: item.contains_playback as boolean }), ...(item.search_version === undefined ? {} : { searchVersion: revision(item.search_version) }), recordingId, revision: version, locator, index: integer(item.utterance_index), startAt: start, endAt: end, text: body, event: item.event === undefined ? '' : text(item.event), isBackground: item.is_background === true, textStart: begin, textEnd: finish, textTotal: total, speaker: identity }
+      return { ...(item.private_view_version === undefined ? {} : {privateViewVersion: revision(item.private_view_version)}), ...(edit === undefined ? {} : { speakerEdit: edit }), ...(item.sound_source === undefined ? {} : { soundSource: item.sound_source as 'unknown' | 'in_person' | 'playback' }), ...(item.contains_playback === undefined ? {} : { containsPlayback: item.contains_playback as boolean }), ...(item.search_version === undefined ? {} : { searchVersion: revision(item.search_version) }), recordingId, revision: version, locator, index: integer(item.utterance_index), sessionStartAt: startAt, startAt: start, endAt: end, text: body, event: item.event === undefined ? '' : text(item.event), isBackground: item.is_background === true, textStart: begin, textEnd: finish, textTotal: total, speaker: identity }
     })
     if (items.reduce((sum, item) => sum + item.textEnd - item.textStart, 0) > 20_000) return invalid()
     for (let index = 1; index < items.length; index++) follows(items[index - 1]!, items[index]!)

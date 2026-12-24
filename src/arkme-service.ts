@@ -1296,7 +1296,7 @@ withReferences: (refs,userId,persist)=>this.filesOwner().withReferences(refs,use
       hydrateArchivedTopicRecords: input => this.chat.hydrateArchivedTopicRecords(input),
     }
     this.stickerPacks = new StickerPackService(this.runtime)
-    this.unifiedTimeline = new UnifiedChatTimelineService(this.runtime, this.source, this.chat, this.interwoven, createTimelineCache, this.offlineContexts)
+    this.unifiedTimeline = new UnifiedChatTimelineService(this.runtime, this.source, this.chat, this.interwoven, createTimelineCache, this.offlineContexts, this.media)
     this.realtime.audienceSourceAliases=key=>this.unifiedTimeline.audienceAliases(key)
     this.messageSync = new ChatMessageSyncService(this.runtime, this.unifiedTimeline, this.source, this.chat, (progress, sourceKeys, projections, interactionSourceKeys) => {
       const event = { type: 'message-sync-progress' as const, revision: this.realtime.nextChatClientRevision(), progress,
@@ -2274,6 +2274,7 @@ recordingAnalysisV1: true,
     this.auth.dispose()
     this.bot.dispose()
     this.extensionReview.dispose()
+    void this.media.flushPendingMediaRefRecovery()
     this.media.dispose()
     this.recordingEntitiesOwner.dispose()
     this.offlineContexts.dispose()
@@ -2340,6 +2341,33 @@ recordingAnalysisV1: true,
   async directoryContactWorld(contactRef: string, options: { limit?: number; offset?: number; signal?: AbortSignal } = {}): Promise<ArkmeWorldFeedPage> { return await this.contactDirectory.contactWorld(contactRef, options) }
   async openDirectoryContactChat(contactRef: string, signal?: AbortSignal): Promise<ArkmeOpenPrivateChatResult> { const result = await this.contactDirectory.openContactChat(contactRef, signal); void this.conversationDirectoryVisibility.restoreSource(result.source).catch(() => undefined); return result }
   async openDirectoryGroupChat(sourceRef: string, signal?: AbortSignal): Promise<ArkmeSourceItem> { this.commonGroups.cancelAvatarHydrations(); const source = await this.contactDirectory.openGroupChat(sourceRef, signal); void this.conversationDirectoryVisibility.restoreSource(source).catch(() => undefined); return source }
+
+  async resolveMiniAppConversationContext(
+    sourceRef: string,
+  ): Promise<{ sourceRef: string; chatSessionUid: string; kind: 'direct' | 'group'; title: string }> {
+    const session = await this.runtime.requireSession()
+    const cleanRef = sourceRef.trim()
+    if (!cleanRef) {
+      throw new ArkmePluginError('miniapp-conversation-ref-invalid', '缺少有效的对话引用', false, 400)
+    }
+    const opened = await this.source.openSourceRef(cleanRef, session.userId)
+    if (opened.kind !== 'private_chat' && opened.kind !== 'group_chat') {
+      throw new ArkmePluginError('miniapp-conversation-kind-unsupported', '当前仅支持普通私聊和普通群聊绑定对话小程序', false, 400)
+    }
+    if (opened.groupDelegation) {
+      throw new ArkmePluginError('miniapp-conversation-delegation-unsupported', '团队委托群聊暂未启用对话小程序绑定', false, 400)
+    }
+    const chatSessionUid = opened.ownerRef.trim()
+    if (!chatSessionUid) {
+      throw new ArkmePluginError('miniapp-conversation-uid-missing', '对话会话标识缺失', false, 400)
+    }
+    return {
+      sourceRef: cleanRef,
+      chatSessionUid,
+      kind: opened.kind === 'private_chat' ? 'direct' : 'group',
+      title: opened.displayName || (opened.kind === 'private_chat' ? '私聊' : '群聊'),
+    }
+  }
 
   async resolveContactsMiniAppTarget(
     input: {
@@ -2453,6 +2481,7 @@ recordingAnalysisV1: true,
   /** @internal Built-in loopback UI only. */ async generateRecordingProjection(dateStamp: number, kind: ArkmeRecordingProjectionKind, routeKey = '', signal?: AbortSignal, window?: ArkmeRecordingWindow): Promise<ArkmeRecordingSection<ArkmeRecordingVersion>> { return await this.recording.generateRecordingProjection(dateStamp, kind, routeKey, signal, window) }
   recordingStrategies(input: Record<string, unknown>, signal?: AbortSignal) { return this.recording.recordingStrategies(input, signal) }
   recordingDeliveryPage(input: import('./recording-delivery.js').RecordingDeliveryQuery, signal?: AbortSignal) { return this.recording.recordingDeliveryPage(input, signal) }
+  recordingWatch(input: import('./recording-watch.js').RecordingWatchInput, signal?: AbortSignal) { return this.recording.recordingWatch(input, signal) }
   recordingSnapshot(input: import('./recording-snapshot.js').RecordingSnapshotInput, save: boolean, signal?: AbortSignal) { return this.recording.recordingSnapshot(input, save, signal) }
 
   recordingFileStorage(input: { sessionRefs: string[] }, signal?: AbortSignal) { return this.recording.recordingFileStorage(input, signal) }
@@ -4000,9 +4029,20 @@ recordingAnalysisV1: true,
       const items = ranked.slice(0, limit)
       const hasMore = ranked.length > limit
       const last = items.at(-1)
-      return { source: resultSource, items, hasMore,
+      const localPage: ArkmeTimelinePage = { source: resultSource, items, hasMore,
         ...(confirmedHead || items.length ? { cache: { origin: 'local' as const, persistence: 'committed' as const, stale: true } } : {}),
         ...(hasMore && last ? { nextCursor: selfFeedLocalCursor({ itemUid: last.itemUid, sendAtMillis: last.sendAtMillis }) } : {}) }
+      if (typeof this.media?.ensureTimelinePageMediaRecoverable !== 'function') {
+        return localPage
+      }
+      const recovered = await this.media.ensureTimelinePageMediaRecoverable(session.userId, localPage, { isSelfFeed: true })
+        .catch(() => ({ page: localPage, hasUnrecoverable: false }))
+      options.signal?.throwIfAborted()
+      const afterMediaCheck = await this.runtime.requireSession()
+      if (afterMediaCheck.userId !== session.userId || afterMediaCheck.refreshToken !== session.refreshToken) {
+        throw new ArkmePluginError('read-account-changed', '登录账号已变化，请重新读取', false, 409)
+      }
+      return recovered.page
     }
     if (options.desktopLocal && (!localInitial || source.groupDelegation
       || source.kind !== 'private_chat' && source.kind !== 'group_chat')) {

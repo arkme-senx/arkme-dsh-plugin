@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/local-case-usb-management.md (跨端对齐必读：CP210x 复位冷启/Mux 双仓与稳态切仓 STATUS 收敛协议)
 import { randomBytes } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { CaseSerialTransport } from './serial.js'
@@ -30,6 +31,15 @@ export interface CaseProofPayload {
   proof_ts: number
   proof_nonce: string
   proof_sign: string
+}
+
+export interface QueryStatusSettledOptions {
+  /** Expected logged-in environment; short-circuits immediately on frame #1 when mismatched or unknown. */
+  expectedEnv?: CaseUsbEnvironment | undefined
+  /** Maximum total wall-clock budget (ms) for follow-up STATUS settle polls after frame #1. Defaults to 8500ms. */
+  settleBudgetMs?: number | undefined
+  /** Optional explicit cap on follow-up STATUS retries. */
+  maxAttempts?: number | undefined
 }
 
 export interface ParsedDeviceIdentity {
@@ -421,31 +431,71 @@ export class CaseUartClient {
   }
 
   /**
-   * Fresh serial-port opens on macOS CP210x auto-reset ESP32-S3; during the first ~3s after reset,
-   * app_main() finishes charge_mgmt ADC sampling (~1.1s), Wi-Fi NVS load (~0.9s), SD FAT32 mount &
-   * capacity scan (~1.5–2.8s), and USB Host pendant scan asynchronously.
-   * Re-sample on the same open handle ONLY while uptime_ms < 3500 and an early-boot subsystem is still
-   * settling, so already-booted boxes (uptime_ms >= 3500) and real missing-SD/low-battery states incur zero wait.
+   * Fresh serial-port opens on macOS CP210x auto-reset ESP32-S3; during cold boot,
+   * app_main() finishes charge_mgmt ADC sampling (~1.1s), Wi-Fi NVS load (~0.9s),
+   * SD FAT32 mount & capacity scan (~1.5–5.5s), and USB Host pendant scan asynchronously
+   * (~1.3–2.5s on Hub boards; ~4.2–7.5s across 2 bays on Mux boards).
+   * In addition, steady-state Mux bay rotation briefly reports usb_snapshot_valid=false (~0.5–3.5s).
+   *
+   * - Short-circuits immediately on frame #1 when `expectedEnv` does not match (or environment is missing).
+   * - Gates power/SD/Wi-Fi settling strictly to cold boot so already-booted missing-SD / legacy cases incur 0 wait.
+   * - Keeps polling USB scan settling across both cold boot and steady-state Mux switching within a bounded budget.
    */
-  async queryStatusSettled(timeoutMs = 3000, signal?: AbortSignal, settleStepMs = 900): Promise<ParsedCaseStatus> {
+  async queryStatusSettled(
+    timeoutMs = 3000,
+    signal?: AbortSignal,
+    settleStepMs = 600,
+    options: QueryStatusSettledOptions = {},
+  ): Promise<ParsedCaseStatus> {
     let status = await this.queryStatus(timeoutMs, signal)
-    for (let attempt = 0; attempt < 4; attempt++) {
-      if (status.uptimeMs === null || status.uptimeMs >= 3500) break
+    if (options.expectedEnv !== undefined && status.environment !== options.expectedEnv) {
+      return status
+    }
+    const startedAlreadyBooted = status.uptimeMs !== null && status.uptimeMs >= 3500
+    const budgetMs = Math.max(0, options.settleBudgetMs ?? (startedAlreadyBooted ? 4000 : 8500))
+    const maxAttempts =
+      options.maxAttempts ??
+      (settleStepMs > 0 ? Math.min(20, Math.max(4, Math.ceil(budgetMs / settleStepMs))) : 4)
+    const deadline = Date.now() + budgetMs
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const earlyBoot = status.uptimeMs !== null && status.uptimeMs < 3500
       const sdState = (status.sdState ?? '').trim().toLowerCase()
       const powerUnsettled =
-        status.externalPower === false && status.batteryMv === null && status.uptimeMs < 2500
+        earlyBoot && status.externalPower === false && status.batteryMv === null && status.uptimeMs! < 2500
       const sdUnsettled =
-        (status.sdMounted === false &&
+        (earlyBoot &&
+          status.sdMounted === false &&
           (sdState === '' || sdState === 'unmounted' || sdState === 'recovering' || sdState === 'pending')) ||
-        (status.sdMounted === true && status.sdTotalBytes === null)
+        (status.uptimeMs !== null && status.uptimeMs < 6000 && status.sdMounted === true && status.sdTotalBytes === null)
       const wifiUnsettled =
-        status.wifiConfigured === false && status.wifiConnected === false && status.uptimeMs < 1500
-      const usbUnsettled = status.usbScanPending || status.usbSnapshotValid === false
-      if (!powerUnsettled && !sdUnsettled && !wifiUnsettled && !usbUnsettled) break
+        earlyBoot && status.wifiConfigured === false && status.wifiConnected === false && status.uptimeMs! < 1500
+      const usbUnsettled =
+        status.rail !== 'off' &&
+        (status.usbScanPending || status.usbSnapshotValid === false || status.hasUnidentifiedFreshRecorder)
+      // Hub boards (CHARGE_V0_2) report usb_snapshot_valid=true before CH334 + downstream pendants enumerate (~1.3-2.5s).
+      const hubColdBootUnsettled =
+        status.rail !== 'off' &&
+        status.uptimeMs !== null &&
+        status.uptimeMs < 2500 &&
+        status.recorders.length === 0 &&
+        status.usbSnapshotValid !== false
+      if (!powerUnsettled && !sdUnsettled && !wifiUnsettled && !usbUnsettled && !hubColdBootUnsettled) break
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) break
       if (settleStepMs > 0) {
-        await delay(settleStepMs, undefined, { signal })
+        await delay(Math.min(settleStepMs, remaining), undefined, { signal })
       }
-      status = await this.queryStatus(timeoutMs, signal)
+      try {
+        const queryTimeoutMs = Math.min(timeoutMs, Math.max(500, deadline - Date.now()))
+        status = await this.queryStatus(queryTimeoutMs, signal)
+      } catch (err) {
+        if (signal?.aborted) throw err
+        if (err instanceof Error && /已关闭|已断开|closed|disconnected|EIO|ENXIO|ENOENT|input\/output error/i.test(err.message)) throw err
+        break
+      }
+      if (options.expectedEnv !== undefined && status.environment !== options.expectedEnv) {
+        return status
+      }
     }
     return status
   }

@@ -15,6 +15,7 @@ import {
 } from './recording-origin-presentation.js'
 import { RecordingViewUpdating } from '../../recording-transcript-page.js'
 import { useRecordingTranscriptPages } from './useRecordingTranscriptPages.js'
+import { computeBoundedBackoffMs, isRecordingForeground, subscribeRecordingForeground } from './recording-foreground-lifecycle.js'
 
 export interface UseRecordingOriginFilterParams {
   active: boolean
@@ -38,6 +39,7 @@ export interface UseRecordingOriginFilterResult {
   originFilterLoading: boolean
   activeOriginFilterError: string | null
   activeOriginRefreshError: string | null
+  originFilterSynced: boolean
   awaitingServerOriginFilter: boolean
   needsServerOriginFilter: boolean
   serverFilteredPage: ArkmeRecordingDay['transcript'] | undefined
@@ -172,14 +174,54 @@ export function useRecordingOriginFilter({
   const [originFilterRetryToken, setOriginFilterRetryToken] = useState(0)
   const lastOriginRetryTokenRef = useRef(0)
 
+  // Preserve the currently displayed locally-filtered transcript whenever a complete single-page
+  // day transitions to multi-page (nextCursor !== '') under the same active origin filter.
+  // Seeding serverFilteredPage from this snapshot avoids a loading-skeleton flash, keeps active
+  // playback & scroll anchor alive, restores past the old local boundary before commit, and
+  // opts transient server-filter failures directly into bounded backoff recovery.
+  const lastDisplayedLocalFilterRef = useRef<{
+    scope: string
+    filterKey: string
+    page: ArkmeRecordingDay['transcript']
+  }>()
+  const localFilteredSnapshot = useMemo(() => {
+    if (activeOriginKeys === null || day?.transcript.state !== 'ready' || day.transcript.nextCursor !== '') {
+      return undefined
+    }
+    return {
+      scope: dayScope,
+      filterKey: originFilterKey,
+      page: {
+        ...day.transcript,
+        items: filterItemsByOrigin(day.transcript.items),
+      },
+    }
+  }, [activeOriginKeys, day?.transcript, dayScope, originFilterKey, filterItemsByOrigin])
+  if (localFilteredSnapshot) {
+    lastDisplayedLocalFilterRef.current = localFilteredSnapshot
+  } else if (
+    activeOriginKeys === null
+    || lastDisplayedLocalFilterRef.current?.scope !== dayScope
+    || lastDisplayedLocalFilterRef.current?.filterKey !== originFilterKey
+  ) {
+    lastDisplayedLocalFilterRef.current = undefined
+  }
+
   const needsServerOriginFilter = activeOriginKeys !== null
     && day?.transcript.nextCursor !== ''
     && day?.transcript.state === 'ready'
-  const serverFilteredPage = needsServerOriginFilter
+  const hasServerFiltered = needsServerOriginFilter
     && filteredTranscript?.scope === dayScope
     && filteredTranscript.filterKey === originFilterKey
-    ? filteredTranscript.page
+  const seededLocalFilter = needsServerOriginFilter
+    && !hasServerFiltered
+    && lastDisplayedLocalFilterRef.current?.scope === dayScope
+    && lastDisplayedLocalFilterRef.current?.filterKey === originFilterKey
+    ? lastDisplayedLocalFilterRef.current.page
     : undefined
+  const serverFilteredPage = hasServerFiltered
+    ? filteredTranscript.page
+    : seededLocalFilter
   const activeOriginFilterError = needsServerOriginFilter
     && !serverFilteredPage
     && originFilterError?.scope === dayScope
@@ -198,10 +240,34 @@ export function useRecordingOriginFilter({
   const daySource = day?.transcript.transcriptSource
   const dayViewRef = day?.transcript.viewRef
   const dayPresentationRef = day?.transcript.presentationRef
+  const originFilterSynced = !needsServerOriginFilter || (
+    hasServerFiltered
+    && filteredTranscript.baseViewRef === dayViewRef
+    && filteredTranscript.basePresentationRef === dayPresentationRef
+    && activeOriginFilterError === null
+    && activeOriginRefreshError === null
+    && !originFilterLoading
+  )
   const dayWindow = day?.transcript.window
+  const dayWindowKey = dayWindow
+    ? `${String(dayWindow.dateStamp)}:${String(dayWindow.endStamp)}:${dayWindow.timeZone}:${dayWindow.date}`
+    : ''
   const dayVersionRef = day?.transcript.versionRef
   const daySnapshotRef = useRef({ viewRef: dayViewRef, presentationRef: dayPresentationRef })
   daySnapshotRef.current = { viewRef: dayViewRef, presentationRef: dayPresentationRef }
+  const latestRefreshInputRef = useRef({
+    dayViewRef,
+    dayPresentationRef,
+    originFilterRetryToken,
+    dayWindow,
+  })
+  latestRefreshInputRef.current = {
+    dayViewRef,
+    dayPresentationRef,
+    originFilterRetryToken,
+    dayWindow,
+  }
+  const triggerOriginRefreshRef = useRef<(() => void) | undefined>(undefined)
 
   // Bind filteredPages to dayScope (not pageScope/activeTab) so switching tabs never aborts an
   // in-flight prefix restore or swallows a refresh error behind an unchanged canQueryServerOrigin.
@@ -211,6 +277,7 @@ export function useRecordingOriginFilter({
     transcript => {
       onBeforeFilteredPageCommitRef.current()
       setOriginFilterError(undefined)
+      lastDisplayedLocalFilterRef.current = undefined
       setFilteredTranscript(current => ({
         scope: dayScope,
         filterKey: originFilterKey,
@@ -238,67 +305,134 @@ export function useRecordingOriginFilter({
   // (ArkmeRecordingFiles filters client-side; cross-tab timeline jumps switch to transcript first).
   const canQueryServerOrigin = active && activeTab === 'transcript' && needsServerOriginFilter
 
+  // Single per-(scope, originFilter, windowKey, versionRef) owner for server-filtered transcript
+  // reads: stabilized on primitive dayWindowKey and coalesced across viewRef/presentationRef/retry
+  // updates so continuous SSE wakes or fresh dayWindow object identities never abort an in-flight
+  // origin-filter refresh.
   useEffect(() => {
     const requestedOriginKeys = activeOriginKeysRef.current
     if (!needsServerOriginFilter || !requestedOriginKeys || dayDateStamp === undefined || daySource === undefined) {
+      triggerOriginRefreshRef.current = undefined
       setFilteredTranscript(undefined)
       setOriginFilterError(undefined)
       setOriginFilterLoading(false)
       return
     }
     if (!canQueryServerOrigin) {
-      setOriginFilterLoading(false)
-      return
-    }
-    const existingForFilter = filteredTranscriptRef.current?.scope === dayScope
-      && filteredTranscriptRef.current.filterKey === originFilterKey
-    const isExplicitRetry = originFilterRetryToken !== lastOriginRetryTokenRef.current
-    if (existingForFilter && !isExplicitRetry
-      && filteredTranscriptRef.current?.baseViewRef === dayViewRef
-      && filteredTranscriptRef.current?.basePresentationRef === dayPresentationRef) {
+      triggerOriginRefreshRef.current = undefined
       setOriginFilterLoading(false)
       return
     }
     const controller = new AbortController()
-    setOriginFilterError(undefined)
-    setOriginFilterLoading(true)
-    const timer = setTimeout(() => {
-      void callArkme<ArkmeRecordingDay['transcript']>('recordings.transcript.page', {
-        dateStamp: dayDateStamp,
-        source: daySource,
-        originKeys: requestedOriginKeys,
-        ...(dayWindow ? { window: dayWindow } : {}),
-        ...(dayVersionRef ? { versionRef: dayVersionRef } : {}),
-      }, controller.signal).then(async page => {
+    let debounceTimer: ReturnType<typeof setTimeout> | undefined
+    let retryTimer: ReturnType<typeof setTimeout> | undefined
+    let inFlight = false
+    let attempts = 0
+    let failedKey = ''
+    const hasExistingCommitted = () => (
+      filteredTranscriptRef.current?.scope === dayScope
+      && filteredTranscriptRef.current.filterKey === originFilterKey
+    )
+    let syncedBase: { viewRef: string | undefined; presentationRef: string | undefined } | undefined = hasExistingCommitted()
+      ? {
+        viewRef: filteredTranscriptRef.current?.baseViewRef,
+        presentationRef: filteredTranscriptRef.current?.basePresentationRef,
+      }
+      : undefined
+    const hasSeededLocal = () => (
+      !hasExistingCommitted()
+      && lastDisplayedLocalFilterRef.current?.scope === dayScope
+      && lastDisplayedLocalFilterRef.current.filterKey === originFilterKey
+    )
+    const hasExistingVisible = () => hasExistingCommitted() || hasSeededLocal()
+    const canRunNow = () => !controller.signal.aborted && isRecordingForeground()
+    const needsRun = () => {
+      const latest = latestRefreshInputRef.current
+      const isExplicitRetry = latest.originFilterRetryToken !== lastOriginRetryTokenRef.current
+      if (syncedBase !== undefined && !isExplicitRetry
+        && syncedBase.viewRef === latest.dayViewRef
+        && syncedBase.presentationRef === latest.dayPresentationRef) {
+        return false
+      }
+      return true
+    }
+    const scheduleRecovery = () => {
+      // Bounded visibility/online-gated recovery when a background refresh of an already-visible
+      // multi-page origin filter (either committed or transitioned from a complete local filter)
+      // fails transiently, so newly completed recordings converge without losing filter/anchor/playback.
+      if (!hasExistingVisible() || !canRunNow() || retryTimer !== undefined) return
+      attempts += 1
+      const delayMs = computeBoundedBackoffMs(attempts, { baseMs: 3_000, maxFastRetries: 4, fastCapMs: 24_000, recoveryMs: 60_000 })
+      retryTimer = setTimeout(() => {
+        retryTimer = undefined
+        void run()
+      }, delayMs)
+    }
+    const run = async () => {
+      if (inFlight || controller.signal.aborted) return
+      if (!needsRun()) {
+        setOriginFilterLoading(false)
+        return
+      }
+      const snap = { ...latestRefreshInputRef.current }
+      const existing = hasExistingCommitted()
+      const seeded = hasSeededLocal()
+      const isExplicitRetry = snap.originFilterRetryToken !== lastOriginRetryTokenRef.current
+      const existingItemCount = existing
+        ? (filteredTranscriptRef.current?.page.items.length ?? 0)
+        : seeded
+          ? (lastDisplayedLocalFilterRef.current?.page.items.length ?? 0)
+          : 0
+      inFlight = true
+      setOriginFilterError(undefined)
+      setOriginFilterLoading(true)
+      try {
+        const page = await callArkme<ArkmeRecordingDay['transcript']>('recordings.transcript.page', {
+          dateStamp: dayDateStamp,
+          source: daySource,
+          originKeys: requestedOriginKeys,
+          ...(snap.dayWindow ? { window: snap.dayWindow } : {}),
+          ...(dayVersionRef ? { versionRef: dayVersionRef } : {}),
+        }, controller.signal)
         if (controller.signal.aborted) return
-        if (existingForFilter && filteredTranscriptRef.current?.page.items.length) {
-          await filteredPages.refresh(page, controller.signal, isExplicitRetry && page.retainedSnapshot === true)
+        if ((existing || seeded) && existingItemCount > 0) {
+          await filteredPages.refresh(
+            page,
+            controller.signal,
+            seeded || (isExplicitRetry && page.retainedSnapshot === true),
+          )
           if (controller.signal.aborted) return
+          lastDisplayedLocalFilterRef.current = undefined
           setFilteredTranscript(current => current && current.scope === dayScope && current.filterKey === originFilterKey
             ? {
               ...current,
-              ...(dayViewRef !== undefined ? { baseViewRef: dayViewRef } : {}),
-              ...(dayPresentationRef !== undefined ? { basePresentationRef: dayPresentationRef } : {}),
+              ...(snap.dayViewRef !== undefined ? { baseViewRef: snap.dayViewRef } : {}),
+              ...(snap.dayPresentationRef !== undefined ? { basePresentationRef: snap.dayPresentationRef } : {}),
             }
             : current)
         } else {
           onBeforeFilteredPageCommitRef.current()
+          lastDisplayedLocalFilterRef.current = undefined
           setFilteredTranscript({
             scope: dayScope,
             filterKey: originFilterKey,
-            ...(dayViewRef !== undefined ? { baseViewRef: dayViewRef } : {}),
-            ...(dayPresentationRef !== undefined ? { basePresentationRef: dayPresentationRef } : {}),
+            ...(snap.dayViewRef !== undefined ? { baseViewRef: snap.dayViewRef } : {}),
+            ...(snap.dayPresentationRef !== undefined ? { basePresentationRef: snap.dayPresentationRef } : {}),
             page,
           })
         }
         // Only consume the explicit retry token after completion so switching away mid-retry
         // cleanly resumes the refresh upon returning to the transcript tab.
-        lastOriginRetryTokenRef.current = originFilterRetryToken
+        syncedBase = { viewRef: snap.dayViewRef, presentationRef: snap.dayPresentationRef }
+        attempts = 0
+        failedKey = ''
+        lastOriginRetryTokenRef.current = snap.originFilterRetryToken
         setOriginFilterError(undefined)
         setOriginFilterLoading(false)
-      }).catch(error => {
+      } catch (error) {
         if (controller.signal.aborted) return
         setOriginFilterLoading(false)
+        failedKey = `${snap.dayViewRef ?? ''}:${snap.dayPresentationRef ?? ''}:${String(snap.originFilterRetryToken)}`
         if (!(error instanceof RecordingViewUpdating)) {
           setOriginFilterError({
             scope: dayScope,
@@ -306,10 +440,50 @@ export function useRecordingOriginFilter({
             message: formatErrorRef.current(error) || tr('按设备来源筛选失败，请稍后重试'),
           })
         }
-      })
-    }, existingForFilter || isExplicitRetry ? 0 : 180)
+        scheduleRecovery()
+      } finally {
+        inFlight = false
+      }
+    }
+    triggerOriginRefreshRef.current = () => {
+      if (inFlight || controller.signal.aborted) return
+      const latest = latestRefreshInputRef.current
+      const isExplicitRetry = latest.originFilterRetryToken !== lastOriginRetryTokenRef.current
+      if (debounceTimer !== undefined && !isExplicitRetry) return
+      const latestKey = `${latest.dayViewRef ?? ''}:${latest.dayPresentationRef ?? ''}:${String(latest.originFilterRetryToken)}`
+      if (!isExplicitRetry && retryTimer !== undefined && latestKey === failedKey) return
+      if (!needsRun()) return
+      if (debounceTimer !== undefined) { clearTimeout(debounceTimer); debounceTimer = undefined }
+      if (retryTimer !== undefined) { clearTimeout(retryTimer); retryTimer = undefined }
+      attempts = 0
+      void run()
+    }
+    const unsubscribeForeground = subscribeRecordingForeground({
+      onResume: () => {
+        if (!inFlight && hasExistingVisible() && attempts > 0 && canRunNow() && needsRun()) {
+          if (retryTimer !== undefined) { clearTimeout(retryTimer); retryTimer = undefined }
+          attempts = 0
+          void run()
+        }
+      },
+      onPause: () => {
+        if (retryTimer !== undefined) { clearTimeout(retryTimer); retryTimer = undefined }
+      },
+    })
+    if (needsRun()) {
+      const initialExisting = hasExistingVisible()
+      const initialRetry = latestRefreshInputRef.current.originFilterRetryToken !== lastOriginRetryTokenRef.current
+      setOriginFilterError(undefined)
+      setOriginFilterLoading(true)
+      debounceTimer = setTimeout(() => { debounceTimer = undefined; void run() }, initialExisting || initialRetry ? 0 : 180)
+    } else {
+      setOriginFilterLoading(false)
+    }
     return () => {
-      clearTimeout(timer)
+      triggerOriginRefreshRef.current = undefined
+      if (debounceTimer !== undefined) clearTimeout(debounceTimer)
+      if (retryTimer !== undefined) clearTimeout(retryTimer)
+      unsubscribeForeground()
       controller.abort()
     }
   }, [
@@ -317,15 +491,16 @@ export function useRecordingOriginFilter({
     needsServerOriginFilter,
     dayScope,
     originFilterKey,
-    originFilterRetryToken,
     dayDateStamp,
     daySource,
-    dayViewRef,
-    dayPresentationRef,
-    dayWindow,
+    dayWindowKey,
     dayVersionRef,
     filteredPages.refresh,
   ])
+
+  useEffect(() => {
+    triggerOriginRefreshRef.current?.()
+  }, [dayViewRef, dayPresentationRef, originFilterRetryToken, filteredTranscript])
 
   return {
     dayOrigins,
@@ -338,6 +513,7 @@ export function useRecordingOriginFilter({
     originFilterLoading,
     activeOriginFilterError,
     activeOriginRefreshError,
+    originFilterSynced,
     awaitingServerOriginFilter,
     needsServerOriginFilter,
     serverFilteredPage,

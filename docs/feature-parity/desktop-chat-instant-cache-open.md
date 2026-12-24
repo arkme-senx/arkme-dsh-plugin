@@ -1,6 +1,6 @@
-# 桌面端对话秒开本地缓存、未读非阻塞定位与受控空闲预热契约 v4
+# 桌面端对话秒开本地缓存、未读非阻塞定位与受控空闲预热契约 v5
 
-> 最新编辑时间：2026-12-23 11:30 (UTC+08:00)
+> 最新编辑时间：2026-12-24 11:25 (UTC+08:00)
 
 本契约沉淀桌面端（`arkme-dsh-plugin`）彻底消除「打开已有本地缓存对话仍白屏骨架等待数秒」的端到端架构边界、产品拍板与实测避坑项，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
@@ -23,6 +23,10 @@
   - L1 内存缓存（`team-timeline-cache.ts`，按账号隔离、每账号 ≤40 会话、单会话 ≤80 条）全局监听 `subscribeTeamMessageChanges`（即使面板卸载亦即时脱敏/驱逐），并随 `clearLastNavigationCache` / `reconcileNavigationProviderInstance` 全清；
   - L2 Host SQLite 缓存（`TeamTimelineCache`，按 `(environment, user_id, conversation_uid, side)` 隔离、≤100 会话/账号、单条 ≤256 KiB、总量 ≤8 MiB、纯只读 `read()` + 单调 `ticket` 围栏防旧网络包覆盖新失效），通过同一 Host owner `TeamAppService` 同步覆盖 UI / SDK（`readTeamMessages({ cacheOnly })`）/ Tools（`arkme_team_messages(cache_only)`）；
   - 冷态无 L1/L2 缓存时使用 `120ms` 延迟气泡骨架屏（`data-team-timeline-skeleton="true"`）取代白屏文字，并将 `TeamGroupSourceCards` 错峰至首帧后以 `priority: 'background'` 加载。
+- **严禁将仅存于进程内存的随机 `mediaRef` 写入 SQLite 时间线缓存后缺乏跨重启/驱逐恢复能力**：
+  - 普通聊天（`UnifiedTimelineCache`、`ChatMessageSyncStore`）与「发给自己」（`SelfFeedCache`）的 `arkme-media-v1.*` 图片/视频/原文件句柄必须将无凭据的 `refreshTarget` 元数据异步合批持久化到 `ArkmeLocalDatabase.media_ref_recovery`（按 `(environment, user_id, media_ref)` 隔离、单账号上限 20,000 / 全局 40,000、绝不落盘签名 URL 或 Token），`MediaService.fetchMedia()` 内存未命中时透明恢复并经在线后端重签（单飞合并同消息兄弟项、隐私锁 `content_access_state === 2` 与撤权 fail-closed、瞬时网络错误返回可重试 `502` 且不删盘）；
+  - `ChatService.projectChatTimelineItems` 对非委派统一时间线必须显式传 `mediaRefresh`，`ChatMessageSyncService` 后台投影传 `backgroundMediaProjection: true` 防止挤掉前台 `mediaRefs`（上限 4,000，命中升 MRU）；
+  - `UnifiedChatTimelineService.read(cacheOnly: true)` 与 `SelfFeedCache` 本地读取前通过 `MediaService.ensureTimelinePageMediaRecoverable` 校验句柄存活，对存量旧缓存页从 `excerptSource`/`fileAssetUid` 现场合成可恢复 `refreshTarget`（同时在返回副本中剔除无法合成的旧死 `thumbnailRef` 消除 404 闪烁），且对含不可恢复句柄（含旧缩略图、转发快照、`team_delegation` `sourceBound`）的缓存页标记 `cache.stale = true`，确保在线 `older`/`newer` 翻页回源升级 SQLite，不再永久裂图。
 
 ## 2. 关键交互与并发调度口径
 
@@ -64,3 +68,4 @@
 - [ ] 刚打开会话时顶栏日历图标不再反复转圈，`calendar.chat-statistics` 与 `sticker-packs` 均延后至首帧后以低优先级/错峰执行。
 - [ ] `UnifiedTimelineCache.read()` / `readLocal()` 零 SQLite 写入；500 会话 `refreshHint` 突发不阻塞前台 `cacheOnly`；后台 P2.2 同步写入满载时前台 `read-local` 仍能越队抢占预留槽位秒出。
 - [ ] 进入团队通道后，点开已缓存的**团队私聊**与**团队群聊**（含切走再切回、冷重启后首次点开）：均毫秒级直出本地消息无白屏/骨架长等；冷开首次加载 120ms 后呈现一致的气泡骨架屏；撤回/编辑/删除/撤权后本地缓存即刻失效不回流。
+- [ ] 冷重启或触发大量后台消息同步后，打开已缓存的私聊/群聊/「发给自己」并上滑历史分页：图片、原图预览与下载均自动重签加载成功（无 `404 media-ref-invalid` 裂图），存量旧缓存页自动自愈且团队委派群聊重试可触发窗口刷新恢复。

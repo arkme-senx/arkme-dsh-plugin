@@ -79,7 +79,21 @@ export class RecordDirectoryExportService {
         await this.ranges.session(scope);
         if (!this.picker)
             throw backupFailure('当前宿主没有本机目录选择能力，请在桌面客户端导出');
-        const path = await this.picker(signal ?? new AbortController().signal);
+        const effectiveSignal = signal ?? new AbortController().signal;
+        let path: string | null;
+        try {
+            path = await this.picker(effectiveSignal);
+        }
+        catch (error) {
+            if (effectiveSignal.aborted || error instanceof ArkmePluginError)
+                throw error;
+            const message = error instanceof Error ? error.message : '';
+            if (message === '当前宿主没有本机目录选择能力，请在桌面客户端导出' || message === '桌面目录选择配置无效')
+                throw backupFailure(message);
+            if (message === '桌面目录选择返回了无效响应' || message === '桌面目录选择失败，请重试')
+                throw new ArkmePluginError('backup-directory-pick-failed', message, true, 502, { cause: error });
+            throw new ArkmePluginError('backup-directory-pick-failed', '桌面目录选择失败，请重试', true, 502, { cause: error });
+        }
         if (path === null)
             return { accountScope: scope, canceled: true as const };
         await this.ranges.session(scope);
@@ -106,7 +120,17 @@ export class RecordDirectoryExportService {
         try {
             if (!this.opener)
                 throw backupFailure('当前宿主无法打开文件夹');
-            await this.opener(store.root, signal ?? new AbortController().signal);
+            const effectiveSignal = signal ?? new AbortController().signal;
+            try {
+                await this.opener(store.root, effectiveSignal);
+            }
+            catch (error) {
+                if (effectiveSignal.aborted || error instanceof ArkmePluginError)
+                    throw error;
+                if (error instanceof Error && error.message === '当前宿主无法打开文件夹')
+                    throw backupFailure(error.message);
+                throw new ArkmePluginError('backup-directory-open-failed', '当前宿主无法打开文件夹', true, 502, { cause: error });
+            }
         }
         finally {
             store.close();

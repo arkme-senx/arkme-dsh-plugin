@@ -407,6 +407,8 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
   const selectedDuringOpen = useRef(false)
   const recentIds = visibleRecent.accountKey === accountKey ? visibleRecent.ids : []
   const [panelGeometry, setPanelGeometry] = useState<ArkmeEmojiPanelGeometry>()
+  const panelGeometryRef = useRef<ArkmeEmojiPanelGeometry | undefined>(panelGeometry)
+  const geometryBurstRef = useRef<{ count: number; scheduled: boolean }>({ count: 0, scheduled: false })
   const previousScopeKey = useRef(scopeKey)
   const recentEmojis = recentIds.map(id => arkmeEmojiById[id]).filter((emoji): emoji is ArkmeEmoji => emoji !== undefined)
 
@@ -464,14 +466,39 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
     const panelRect = panelRef.current?.getBoundingClientRect()
     const panelWidth = panelRect?.width || Math.min(476, Math.max(280, window.innerWidth - 24))
     const panelHeight = panelRect?.height || 368
-    const next = resolveArkmeEmojiPanelGeometry({
+    const rawNext = resolveArkmeEmojiPanelGeometry({
       caret, editor, panelWidth, panelHeight,
       viewportWidth: window.innerWidth, viewportHeight: window.innerHeight,
     })
-    setPanelGeometry(current => current !== undefined
+    if (!Number.isFinite(rawNext.left) || !Number.isFinite(rawNext.top) || !Number.isFinite(rawNext.arrowCenterX)) return
+    const quantize = (value: number) => {
+      const rounded = Math.round(value * 2) / 2
+      return Object.is(rounded, -0) ? 0 : rounded
+    }
+    const next: ArkmeEmojiPanelGeometry = {
+      left: quantize(rawNext.left),
+      top: quantize(rawNext.top),
+      arrowCenterX: quantize(rawNext.arrowCenterX),
+      placement: rawNext.placement,
+    }
+    const current = panelGeometryRef.current
+    // Do not enqueue same-value updates while other surface updates are pending.
+    if (current !== undefined
       && current.left === next.left && current.top === next.top
-      && current.arrowCenterX === next.arrowCenterX && current.placement === next.placement
-      ? current : next)
+      && current.arrowCenterX === next.arrowCenterX && current.placement === next.placement) {
+      return
+    }
+    const burst = geometryBurstRef.current
+    if (burst.count >= 12) return
+    if (!burst.scheduled) {
+      burst.scheduled = true
+      const reset = () => { burst.count = 0; burst.scheduled = false }
+      if (typeof queueMicrotask === 'function') queueMicrotask(reset)
+      else void Promise.resolve().then(reset)
+    }
+    burst.count += 1
+    panelGeometryRef.current = next
+    setPanelGeometry(next)
   }
 
   useLayoutEffect(() => { updatePanelGeometry() })
