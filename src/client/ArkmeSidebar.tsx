@@ -18,9 +18,14 @@ import { groupInteractionTrace, groupInteractionTraceKey } from '../group-intera
 import {useGroupTeamMentions} from './use-group-team-mentions.js'
 import { sanitizeSelfFeedErrorMessage, selfFeedAuthorityChanged, selfFeedLocalCursor, selfFeedTransientRace } from '../self-feed-cursor.js'
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
-import { ArkmeConversationMiniAppSidebar } from './ArkmeConversationMiniAppSidebar.js'
-import { arkmeConversationCalendarMiniAppPref } from './conversation-calendar-miniapp-config.js'
-import { arkmeConversationStatisticsMiniAppPref } from './conversation-statistics-miniapp-config.js'
+import {
+  arkmeConversationCalendarMiniAppPref,
+  isOfficialConversationCalendarMiniAppId,
+} from './conversation-calendar-miniapp-config.js'
+import {
+  arkmeConversationStatisticsMiniAppPref,
+  isOfficialConversationStatisticsMiniAppId,
+} from './conversation-statistics-miniapp-config.js'
 
 import { MessageAvatar } from './MessageAvatar.js'
 export { MessageAvatar } from './MessageAvatar.js'
@@ -114,9 +119,7 @@ import { ArkmeConversationMiniAppStrip } from './ArkmeConversationMiniAppStrip.j
 import { ArkmeMiniAppSidebarPanel } from './ArkmeMiniAppSidebarPanel.js'
 import {
   COMMON_GROUPS_MINIAPP_CHANGED_EVENT,
-  COMMON_GROUPS_MINIAPP_DISPLAY_NAME,
-  isCommonGroupsShortcutDismissed,
-  resolveCommonGroupsMiniAppExtensionId,
+  isOfficialCommonGroupsMiniAppId,
   type CommonGroupsMiniAppChangedDetail,
 } from './common-groups-miniapp-config.js'
 import { watchReactionLayoutCorrection, afterMessageVisible } from './reaction-locate-layout.js'
@@ -3794,9 +3797,15 @@ export function ArkmeSurface({
   const privateActions = usePrivateChatActions(authenticatedAccountKey, authenticatedUserId, source, activeConversation, relatedMenuOpen)
   useEffect(() => { if (relatedMenuOpen) directAdmission.refresh() }, [relatedMenuOpen, directAdmission.refresh])
   const [relatedPanelOpen, setRelatedPanelOpen] = useState(false)
-  const [sidebarMiniApp, setSidebarMiniApp] = useState<{ extensionId: string; name: string; iconRef?: string }>()
+  const [sidebarMiniApp, setSidebarMiniApp] = useState<{
+    extensionId: string
+    name: string
+    iconRef?: string
+    accountKey: string
+    conversationKey: string
+  }>()
   const [, setCommonGroupsMiniAppRevision] = useState(0)
-  useEffect(() => { setSidebarMiniApp(undefined) }, [conversationKey, authenticatedAccountKey, source?.privacyLocked])
+  useEffect(() => { setSidebarMiniApp(undefined) }, [conversationKey, authenticatedAccountKey, source?.privacyLocked, source?.accessKind])
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
     const onChanged = (event: Event) => {
@@ -3810,12 +3819,8 @@ export function ArkmeSurface({
     window.addEventListener(COMMON_GROUPS_MINIAPP_CHANGED_EVENT, onChanged)
     return () => window.removeEventListener(COMMON_GROUPS_MINIAPP_CHANGED_EVENT, onChanged)
   }, [])
-  const [conversationMiniAppPanel, setConversationMiniAppPanel] = useState<'calendar' | 'statistics' | undefined>(undefined)
   const [conversationMiniAppPrefRev, setConversationMiniAppPrefRev] = useState(0)
-  const [sidebarReadingDate, setSidebarReadingDate] = useState<string | undefined>(undefined)
-  const calendarMiniAppButtonRef = useRef<HTMLButtonElement>(null)
-  const statisticsMiniAppButtonRef = useRef<HTMLButtonElement>(null)
-  useEffect(() => { setConversationMiniAppPanel(undefined) }, [conversationKey, authenticatedAccountKey])
+  const [sidebarReadingDate, setSidebarReadingDate] = useState<{ conversationKey: string; date: string } | undefined>(undefined)
   useEffect(() => {
     const unsubCal = arkmeConversationCalendarMiniAppPref.subscribe(() => setConversationMiniAppPrefRev(v => v + 1))
     const unsubStats = arkmeConversationStatisticsMiniAppPref.subscribe(() => setConversationMiniAppPrefRev(v => v + 1))
@@ -4072,9 +4077,8 @@ export function ArkmeSurface({
     return next
   }, [])
 
-  function activateContextPanel(kind: 'note' | 'members' | 'records' | 'moment' | 'related' | 'miniapp-sidebar' | 'world' | 'calendar-miniapp' | 'statistics-miniapp') {
+  function activateContextPanel(kind: 'note' | 'members' | 'records' | 'moment' | 'related' | 'miniapp-sidebar' | 'world') {
     if (kind !== 'miniapp-sidebar') setSidebarMiniApp(undefined)
-    setConversationMiniAppPanel(kind === 'calendar-miniapp' ? 'calendar' : kind === 'statistics-miniapp' ? 'statistics' : undefined)
     if (kind !== 'note') setDrawer(undefined)
     if (kind !== 'world') setWorldDetail(undefined)
     setGroupMembersOpen(kind === 'members')
@@ -11162,14 +11166,32 @@ export function ArkmeSurface({
       ...displayRows,
     ], displayTimeZone)
   }, [activeConversation, timelineStateKey, conversationKey, displayRows, interwovenWindow.prelude, displayTimeZone])
+  const activeSidebarMiniApp =
+    sidebarMiniApp !== undefined &&
+    authenticatedAccountKey !== undefined &&
+    sidebarMiniApp.accountKey === authenticatedAccountKey &&
+    sidebarMiniApp.conversationKey === conversationKey
+      ? sidebarMiniApp
+      : undefined
+  const activeSidebarReadingDate =
+    sidebarReadingDate !== undefined && sidebarReadingDate.conversationKey === conversationKey
+      ? sidebarReadingDate.date
+      : undefined
   useEffect(() => {
-    if (conversationMiniAppPanel !== 'calendar') {
+    if (
+      activeSidebarMiniApp === undefined ||
+      isOfficialCommonGroupsMiniAppId(activeSidebarMiniApp.extensionId, authenticatedAccountKey)
+    ) {
       setSidebarReadingDate(undefined)
       return
     }
     const sync = () => {
       const next = getCalendarReadingDate()
-      setSidebarReadingDate(prev => (prev === next ? prev : next))
+      setSidebarReadingDate((prev) => {
+        if (!next) return undefined
+        if (prev?.conversationKey === conversationKey && prev.date === next) return prev
+        return { conversationKey, date: next }
+      })
     }
     sync()
     const el = bodyRef.current
@@ -11187,7 +11209,7 @@ export function ArkmeSurface({
       el.removeEventListener('scroll', onScroll)
       if (rafId) window.cancelAnimationFrame(rafId)
     }
-  }, [conversationMiniAppPanel, getCalendarReadingDate])
+  }, [activeSidebarMiniApp, authenticatedAccountKey, conversationKey, getCalendarReadingDate])
   const updateScrollAffordances = useConversationScrollFrame(`${authenticatedAccountKey}:${conversationKey}:${activeConversation}`, () => {
     bottomVisibility.measure()
     maybePreloadNewerRef.current()
@@ -11372,29 +11394,46 @@ export function ArkmeSurface({
     ? arkmeComposerGroupMemberCount(conversationMemberSnapshot.complete && conversationMemberSnapshot.error === undefined
       ? conversationMembers.length : 0, source.groupAvatar?.memberCount)
     : undefined
+  const conversationMiniAppEligible =
+    source !== undefined &&
+    (source.kind === 'private_chat' || (source.kind === 'group_chat' && source.accessKind !== 'team_delegation')) &&
+    source.privacyLocked !== true
+  const miniAppEnv = auth?.environment ?? authStoreSnapshot.config?.environment
+  const openConversationSheetApp = (item: { extensionId: string; name: string; iconRef?: string }) => {
+    if (!authenticatedAccountKey) return
+    if (activeSidebarMiniApp?.extensionId === item.extensionId) {
+      setSidebarMiniApp(undefined)
+      return
+    }
+    if (isOfficialCommonGroupsMiniAppId(item.extensionId, authenticatedAccountKey)) {
+      setSidebarReadingDate(undefined)
+    } else {
+      const currentDate = getCalendarReadingDate()
+      setSidebarReadingDate(currentDate ? { conversationKey, date: currentDate } : undefined)
+    }
+    activateContextPanel('miniapp-sidebar')
+    setSidebarMiniApp({
+      ...item,
+      accountKey: authenticatedAccountKey,
+      conversationKey,
+    })
+  }
   // Reserve the stats line even for an empty, unfocused self/topic draft so
   // focus changes cannot resize the message viewport and shift its scroll anchor.
   const composerInfoRow = <ArkmeComposerInfoRow focused={composerInputFocused}
     variant={source?.kind === 'private_chat' ? 'direct' : source?.kind === 'group_chat' ? 'group' : 'self'}
     {...(sourceIsChat ? { destination: destinationName } : {})}
     {...(destinationMemberCount === undefined ? {} : { memberCount: destinationMemberCount })}
-    shortcuts={sourceIsChat && source ? <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+    shortcuts={sourceIsChat && source ? <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: '1 1 auto', minWidth: 0 }}>
       <ArkmeConversationArrangements key={`${authenticatedAccountKey}:${source.sourceKey ?? source.sourceRef}`}
         source={source} accountScope={authenticatedAccountKey ?? ''} active={active && activeConversation} refreshRevision={conversationArrangementRevision} />
-      {source.kind === 'private_chat' && source.privacyLocked !== true && authenticatedAccountKey && <ArkmeConversationMiniAppStrip
+      {conversationMiniAppEligible && authenticatedAccountKey && <ArkmeConversationMiniAppStrip
         accountKey={authenticatedAccountKey}
         active={active && activeConversation}
-        kind="direct"
+        kind={source.kind === 'private_chat' ? 'direct' : 'group'}
         sourceRef={source.sourceRef}
-        {...(sidebarMiniApp ? { activeExtensionId: sidebarMiniApp.extensionId } : {})}
-        onOpenSidebar={(item) => {
-          if (sidebarMiniApp?.extensionId === item.extensionId) {
-            setSidebarMiniApp(undefined)
-            return
-          }
-          activateContextPanel('miniapp-sidebar')
-          setSidebarMiniApp(item)
-        }}
+        {...(activeSidebarMiniApp ? { activeExtensionId: activeSidebarMiniApp.extensionId } : {})}
+        onOpenSidebar={openConversationSheetApp}
       />}
     </div> : undefined}>
     <ArkmeComposerInputStats
@@ -11410,23 +11449,23 @@ export function ArkmeSurface({
       }}
     />
   </ArkmeComposerInfoRow>
-  const effectiveConversationMiniApp = (() => {
-    if (!activeConversation || source === undefined || !sourceIsChat || conversationMiniAppPanel === undefined) return undefined
-    if (source.accessKind === 'team_delegation' || source.privacyLocked === true) return undefined
-    const miniAppEnv = auth?.environment ?? authStoreSnapshot.config?.environment
-    const pref = conversationMiniAppPanel === 'calendar'
-      ? arkmeConversationCalendarMiniAppPref
-      : arkmeConversationStatisticsMiniAppPref
-    if (!pref.isEnabled(authenticatedAccountKey) || pref.isUninstalled(authenticatedAccountKey)) return undefined
-    const extId = pref.resolveExtensionId(miniAppEnv)
-    if (!extId) return undefined
-    return { kind: conversationMiniAppPanel, extId }
-  })()
   useEffect(() => {
-    if (conversationMiniAppPanel !== undefined && effectiveConversationMiniApp === undefined) {
-      setConversationMiniAppPanel(undefined)
+    void conversationMiniAppPrefRev
+    if (!activeSidebarMiniApp || !authenticatedAccountKey) return
+    if (
+      isOfficialConversationCalendarMiniAppId(activeSidebarMiniApp.extensionId, miniAppEnv) &&
+      arkmeConversationCalendarMiniAppPref.isUninstalled(authenticatedAccountKey)
+    ) {
+      setSidebarMiniApp(undefined)
+      return
     }
-  }, [conversationMiniAppPanel, effectiveConversationMiniApp])
+    if (
+      isOfficialConversationStatisticsMiniAppId(activeSidebarMiniApp.extensionId, miniAppEnv) &&
+      arkmeConversationStatisticsMiniAppPref.isUninstalled(authenticatedAccountKey)
+    ) {
+      setSidebarMiniApp(undefined)
+    }
+  }, [activeSidebarMiniApp, authenticatedAccountKey, miniAppEnv, conversationMiniAppPrefRev])
 
   const localNotificationBlockingOverlayOpen = addMenuOpen
     || longArticleCreating
@@ -11441,8 +11480,7 @@ export function ArkmeSurface({
     || conversationLocationOpen
     || offlineContextOpen
     || relatedPanelOpen
-    || sidebarMiniApp !== undefined
-    || effectiveConversationMiniApp !== undefined
+    || activeSidebarMiniApp !== undefined
     || relatedDetail !== undefined
     || memberMenu !== undefined
     || messageMenu !== undefined
@@ -12613,64 +12651,21 @@ export function ArkmeSurface({
           {selfWorkspaceSelected && <div data-arkme-header-selector="self" style={{
             gridColumn: 2, gridRow: 1, justifySelf: 'center', minWidth: 0, maxWidth: '100%',
           }}>{selfTopicMenuOwner}</div>}
-          {authenticated && activeConversation && sourceIsChat && source !== undefined && (() => {
-            void conversationMiniAppPrefRev
-            const miniAppEnv = auth?.environment ?? authStoreSnapshot.config?.environment
-            const eligible = source.accessKind !== 'team_delegation' && source.privacyLocked !== true
-            const calExtId = arkmeConversationCalendarMiniAppPref.resolveExtensionId(miniAppEnv)
-            const useCalMiniApp = eligible && calExtId !== '' && arkmeConversationCalendarMiniAppPref.isEnabled(authenticatedAccountKey)
-            if (useCalMiniApp) {
-              if (arkmeConversationCalendarMiniAppPref.isUninstalled(authenticatedAccountKey)) return null
-              return <ArkmeConversationHeaderIconButton
-                buttonRef={calendarMiniAppButtonRef}
-                label={tr('对话日历')}
-                hasPopup="dialog"
-                expanded={conversationMiniAppPanel === 'calendar'}
-                onClick={() => {
-                  if (conversationMiniAppPanel === 'calendar') setConversationMiniAppPanel(undefined)
-                  else {
-                    setSidebarReadingDate(getCalendarReadingDate())
-                    activateContextPanel('calendar-miniapp')
-                  }
-                }}
-              ><CalendarBlank size={16} aria-hidden /></ArkmeConversationHeaderIconButton>
-            }
-            return <ArkmeChatCalendar
-              key={`chat-calendar:${authenticatedAccountKey}:${conversationKey}`}
-              sourceRef={source.sourceRef} scopeKey={conversationKey} accountScope={authenticatedAccountKey}
-              deferPrefetch={timelineLoadingKey === conversationKey || timelineStateKey !== conversationKey}
-              backgroundPrefetch
-              getReadingDate={getCalendarReadingDate}
-              interactions={source.kind === 'private_chat' ? { moments: interwovenMoments, state: interwovenCalendarState,
-                retry: () => setInterwovenRefreshRevision(value => value + 1) } : undefined}
-              onSelect={calendarNavigation.select} onOpen={calendarNavigation.cancel} />
-          })()}
+          {authenticated && activeConversation && sourceIsChat && source !== undefined && !conversationMiniAppEligible && <ArkmeChatCalendar
+            key={`chat-calendar:${authenticatedAccountKey}:${conversationKey}`}
+            sourceRef={source.sourceRef} scopeKey={conversationKey} accountScope={authenticatedAccountKey}
+            deferPrefetch={timelineLoadingKey === conversationKey || timelineStateKey !== conversationKey}
+            backgroundPrefetch
+            getReadingDate={getCalendarReadingDate}
+            interactions={source.kind === 'private_chat' ? { moments: interwovenMoments, state: interwovenCalendarState,
+              retry: () => setInterwovenRefreshRevision(value => value + 1) } : undefined}
+            onSelect={calendarNavigation.select} onOpen={calendarNavigation.cancel} />}
           {authenticated && activeConversation && source !== undefined && sourceIsChat && <ArkmeConversationSearch
             key={`chat-search:${authenticatedAccountKey}:${conversationOverlayKey}`} source={source} host={panelRef} accountKey={authenticatedAccountKey ?? ''} />}
-          {authenticated && activeConversation && sourceIsChat && source !== undefined && (() => {
-            void conversationMiniAppPrefRev
-            const miniAppEnv = auth?.environment ?? authStoreSnapshot.config?.environment
-            const eligible = source.accessKind !== 'team_delegation' && source.privacyLocked !== true
-            const statsExtId = arkmeConversationStatisticsMiniAppPref.resolveExtensionId(miniAppEnv)
-            const useStatsMiniApp = eligible && statsExtId !== '' && arkmeConversationStatisticsMiniAppPref.isEnabled(authenticatedAccountKey)
-            if (useStatsMiniApp) {
-              if (arkmeConversationStatisticsMiniAppPref.isUninstalled(authenticatedAccountKey)) return null
-              return <ArkmeConversationHeaderIconButton
-                buttonRef={statisticsMiniAppButtonRef}
-                label={tr('对话统计')}
-                hasPopup="dialog"
-                expanded={conversationMiniAppPanel === 'statistics'}
-                onClick={() => {
-                  if (conversationMiniAppPanel === 'statistics') setConversationMiniAppPanel(undefined)
-                  else activateContextPanel('statistics-miniapp')
-                }}
-              ><ChartBar size={22} aria-hidden /></ArkmeConversationHeaderIconButton>
-            }
-            return <ConversationAnalysis
-              key={`chat-words:${authenticatedAccountKey}:${conversationOverlayKey}`} source={source} host={panelRef}
-              accountScope={authenticatedAccountKey ?? ''}
-              refreshRevision={`${source.latestSequence ?? 0}:${chatDelta.latestSequence ?? 0}:${chatDelta.revision}`} />
-          })()}
+          {authenticated && activeConversation && sourceIsChat && source !== undefined && !conversationMiniAppEligible && <ConversationAnalysis
+            key={`chat-words:${authenticatedAccountKey}:${conversationOverlayKey}`} source={source} host={panelRef}
+            accountScope={authenticatedAccountKey ?? ''}
+            refreshRevision={`${source.latestSequence ?? 0}:${chatDelta.latestSequence ?? 0}:${chatDelta.revision}`} />}
           {authenticated && conversationBackdropVisible && source?.kind === 'private_chat' && <ArkmePrivateCallMenu
             key={`private-call:${conversationOverlayKey}`}
             sourceRef={source.sourceRef}
@@ -12804,23 +12799,7 @@ export function ArkmeSurface({
               busy: conversationExport?.status === 'downloading',
               processed: conversationExport?.processed ?? 0,
               invoke: () => { startConversationExport(source) },
-            }, (() => {
-              const commonGroupsExtId = authenticatedAccountKey ? resolveCommonGroupsMiniAppExtensionId(authenticatedAccountKey) : undefined
-              if (
-                source?.kind !== 'private_chat' ||
-                source.privacyLocked === true ||
-                source.peerUserId === undefined ||
-                source.peerUserId <= 0 ||
-                !commonGroupsExtId ||
-                isCommonGroupsShortcutDismissed(authenticatedAccountKey)
-              ) {
-                return undefined
-              }
-              return () => {
-                activateContextPanel('miniapp-sidebar')
-                setSidebarMiniApp({ extensionId: commonGroupsExtId, name: COMMON_GROUPS_MINIAPP_DISPLAY_NAME })
-              }
-            })())]}
+            })]}
               anchor={relatedMenuButtonRef}
               onClose={() => { setRelatedMenuOpen(false) }}
               trigger={{
@@ -14024,41 +14003,35 @@ export function ArkmeSurface({
           </section>
         </div>}
       </section>
-      {activeConversation && sidebarMiniApp !== undefined && source?.kind === 'private_chat' && source.privacyLocked !== true && authenticatedAccountKey && <ArkmeMiniAppSidebarPanel
-        key={`${authenticatedAccountKey}:${conversationKey}:${sidebarMiniApp.extensionId}`}
-        accountKey={authenticatedAccountKey}
-        extensionId={sidebarMiniApp.extensionId}
-        title={sidebarMiniApp.name}
-        conversationContext={{ kind: 'direct', sourceRef: source.sourceRef, ...(source.displayName ? { titleHint: source.displayName } : {}) }}
-        returnFocusRef={relatedMenuButtonRef}
-        onClose={() => setSidebarMiniApp(undefined)}
-        onOpenConversationSource={(target, dismiss) => {
-          activateSource(target)
-          if (dismiss) setSidebarMiniApp(undefined)
-        }}
-      />}
-      {effectiveConversationMiniApp !== undefined && source !== undefined && (
-        <ArkmeConversationMiniAppSidebar
-          key={`${authenticatedAccountKey}:${conversationKey}:${effectiveConversationMiniApp.kind}`}
-          kind={effectiveConversationMiniApp.kind}
-          extensionId={effectiveConversationMiniApp.extId}
-          accountKey={authenticatedAccountKey ?? ''}
-          source={source}
-          readingDate={effectiveConversationMiniApp.kind === 'calendar' ? sidebarReadingDate : undefined}
-          returnFocusRef={effectiveConversationMiniApp.kind === 'calendar' ? calendarMiniAppButtonRef : statisticsMiniAppButtonRef}
-          onClose={() => setConversationMiniAppPanel(undefined)}
-          onFallbackNative={() => {
-            if (authenticatedAccountKey) {
-              if (effectiveConversationMiniApp.kind === 'calendar') {
-                arkmeConversationCalendarMiniAppPref.setEnabled(authenticatedAccountKey, false)
-              } else {
-                arkmeConversationStatisticsMiniAppPref.setEnabled(authenticatedAccountKey, false)
-              }
-            }
-            setConversationMiniAppPanel(undefined)
+      {activeConversation && activeSidebarMiniApp !== undefined && conversationMiniAppEligible && source !== undefined && authenticatedAccountKey && (() => {
+        const isOfficialCalendar = isOfficialConversationCalendarMiniAppId(activeSidebarMiniApp.extensionId, miniAppEnv)
+        const isOfficialStatistics = isOfficialConversationStatisticsMiniAppId(activeSidebarMiniApp.extensionId, miniAppEnv)
+        const isOfficialCommonGroups = isOfficialCommonGroupsMiniAppId(activeSidebarMiniApp.extensionId, authenticatedAccountKey)
+        const launchSource = isOfficialCalendar
+          ? 'desktop_conversation_calendar'
+          : isOfficialStatistics
+            ? 'desktop_conversation_statistics'
+            : 'conversation_sidebar'
+        return <ArkmeMiniAppSidebarPanel
+          key={`${authenticatedAccountKey}:${conversationKey}:${activeSidebarMiniApp.extensionId}`}
+          accountKey={authenticatedAccountKey}
+          extensionId={activeSidebarMiniApp.extensionId}
+          title={activeSidebarMiniApp.name}
+          launchSource={launchSource}
+          conversationContext={{
+            kind: source.kind === 'private_chat' ? 'direct' : 'group',
+            sourceRef: source.sourceRef,
+            ...(source.displayName ? { titleHint: source.displayName } : {}),
+          }}
+          conversationSource={source}
+          {...(isOfficialCommonGroups ? {} : { readingDate: activeSidebarReadingDate })}
+          onClose={() => setSidebarMiniApp(undefined)}
+          onOpenConversationSource={(target, dismiss) => {
+            activateSource(target)
+            if (dismiss) setSidebarMiniApp(undefined)
           }}
         />
-      )}
+      })()}
       {activeConversation && relatedPanelOpen && source?.kind === 'private_chat' && <RelatedRecordingsPanel
         contactName={source.displayName}
         {...(source.avatarRef === undefined ? {} : { contactAvatarRef: source.avatarRef })}

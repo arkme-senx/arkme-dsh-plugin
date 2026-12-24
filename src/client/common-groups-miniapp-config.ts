@@ -6,15 +6,28 @@
  *   `arkme.commonGroupsMiniApp.overrideExtensionId.<prod|test>`
  */
 
-export const COMMON_GROUPS_MINIAPP_DISPLAY_NAME = '共同群聊'
+import {
+  COMMON_GROUPS_MINIAPP_DISPLAY_NAME,
+  COMMON_GROUPS_MINIAPP_EXTENSION_ID_RE,
+  COMMON_GROUPS_MINIAPP_PROD_EXTENSION_ID,
+  COMMON_GROUPS_MINIAPP_TEST_EXTENSION_ID,
+  isOfficialCommonGroupsMiniAppExtensionId,
+} from '../miniapps/official-conversation-tools.js'
+import {
+  arkmeConversationCalendarMiniAppPref,
+  isOfficialConversationCalendarMiniAppId,
+} from './conversation-calendar-miniapp-config.js'
+import {
+  arkmeConversationStatisticsMiniAppPref,
+  isOfficialConversationStatisticsMiniAppId,
+} from './conversation-statistics-miniapp-config.js'
 
-// Published official 「共同群聊」 MiniApp ID in TEST (verified on TEST extension-publish).
-export const COMMON_GROUPS_MINIAPP_TEST_EXTENSION_ID: string = 'mp-3d59659d6fbc471d96a07d4e6a28a9cf'
-
-// Published official 「共同群聊」 MiniApp ID in PROD (`https://extension-publish.jotmo.cc`).
-export const COMMON_GROUPS_MINIAPP_PROD_EXTENSION_ID: string = 'mp-de1ee4d91700488e97fb934b0c83168c'
-
-export const COMMON_GROUPS_MINIAPP_EXTENSION_ID_RE = /^mp-[0-9a-f]{32}$/
+export {
+  COMMON_GROUPS_MINIAPP_DISPLAY_NAME,
+  COMMON_GROUPS_MINIAPP_EXTENSION_ID_RE,
+  COMMON_GROUPS_MINIAPP_PROD_EXTENSION_ID,
+  COMMON_GROUPS_MINIAPP_TEST_EXTENSION_ID,
+}
 export const COMMON_GROUPS_MINIAPP_CHANGED_EVENT = 'arkme:conversation-miniapps-changed'
 
 export type CommonGroupsMiniAppEnvironment = 'prod' | 'test'
@@ -60,10 +73,7 @@ export function isOfficialCommonGroupsMiniAppId(
 ): boolean {
   const normalized = (extensionId ?? '').trim().toLowerCase()
   if (!COMMON_GROUPS_MINIAPP_EXTENSION_ID_RE.test(normalized)) return false
-  if (
-    (COMMON_GROUPS_MINIAPP_PROD_EXTENSION_ID !== '' && normalized === COMMON_GROUPS_MINIAPP_PROD_EXTENSION_ID) ||
-    (COMMON_GROUPS_MINIAPP_TEST_EXTENSION_ID !== '' && normalized === COMMON_GROUPS_MINIAPP_TEST_EXTENSION_ID)
-  ) {
+  if (isOfficialCommonGroupsMiniAppExtensionId(normalized)) {
     return true
   }
   return normalized === resolveCommonGroupsMiniAppExtensionId(accountKey, storage)
@@ -128,6 +138,7 @@ export function handleMiniAppUninstalled(
   const cleanExt = extensionId.trim()
   if (!cleanExt) return
   const key = (accountKey ?? '').trim()
+  const env = commonGroupsMiniAppEnvironment(key)
   if (key && isOfficialCommonGroupsMiniAppId(cleanExt, key, storage)) {
     try {
       const store = storage ?? (typeof window === 'undefined' ? undefined : window.localStorage)
@@ -135,6 +146,12 @@ export function handleMiniAppUninstalled(
     } catch {
       // Ignore restricted WebStorage environments.
     }
+  }
+  if (key && isOfficialConversationCalendarMiniAppId(cleanExt, env)) {
+    arkmeConversationCalendarMiniAppPref.setUninstalled(key, true)
+  }
+  if (key && isOfficialConversationStatisticsMiniAppId(cleanExt, env)) {
+    arkmeConversationStatisticsMiniAppPref.setUninstalled(key, true)
   }
   notifyCommonGroupsMiniAppChanged({
     ...(key ? { accountKey: key } : {}),
@@ -151,6 +168,7 @@ export function handleMiniAppInstalledOrGranted(
   const cleanExt = extensionId.trim()
   if (!cleanExt) return
   const key = (accountKey ?? '').trim()
+  const env = commonGroupsMiniAppEnvironment(key)
   if (key && isOfficialCommonGroupsMiniAppId(cleanExt, key, storage)) {
     try {
       const store = storage ?? (typeof window === 'undefined' ? undefined : window.localStorage)
@@ -158,6 +176,12 @@ export function handleMiniAppInstalledOrGranted(
     } catch {
       // Ignore restricted WebStorage environments.
     }
+  }
+  if (key && isOfficialConversationCalendarMiniAppId(cleanExt, env)) {
+    arkmeConversationCalendarMiniAppPref.setUninstalled(key, false)
+  }
+  if (key && isOfficialConversationStatisticsMiniAppId(cleanExt, env)) {
+    arkmeConversationStatisticsMiniAppPref.setUninstalled(key, false)
   }
   notifyCommonGroupsMiniAppChanged({
     ...(key ? { accountKey: key } : {}),

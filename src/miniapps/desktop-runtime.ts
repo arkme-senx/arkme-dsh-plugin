@@ -238,6 +238,8 @@ export interface DesktopMiniAppBridgeCallResult {
   openConversationSource?: ArkmeSourceItem
   /** Whether the host should dismiss/close the sidebar/sheet after handling a host action. */
   dismissAfterAction?: boolean
+  /** Authoritative live host verdict for bound direct/group chat:read authorization (reflects sibling-session grant revocations immediately). */
+  conversationChatReadAuthorized?: boolean
 }
 
 export interface DesktopMiniAppPullResult {
@@ -307,6 +309,8 @@ export interface DesktopMiniAppSessionSummary {
   launchParams?: Record<string, string>
   conversationKind?: MiniAppConversationKind
   conversationTitleHint?: string
+  /** Authoritative host verdict: whether this bound direct/group session currently holds confirmed chat:read covering the bound conversation. */
+  conversationChatReadAuthorized?: boolean
   createdAt: number
 }
 
@@ -4621,6 +4625,27 @@ export class ArkmeDesktopMiniAppRuntime {
   }
 
   /**
+   * Authoritative synchronous check: whether `session` is bound to a `direct` or `group`
+   * conversation AND currently holds confirmed `chat:read` authorization whose grant range
+   * covers that exact bound conversation.
+   */
+  private hasBoundConversationChatRead(session: DesktopMiniAppSessionInternal): boolean {
+    const convCtx = session.conversationContext
+    if (!convCtx || (convCtx.kind !== 'direct' && convCtx.kind !== 'group')) return false
+    if (!session.grantsConfirmed) return false
+    const chatGrant = session.grantedPermissions.find((g) => g.scope === 'chat:read')
+    if (!chatGrant) return false
+    if (
+      (chatGrant.range === 'direct_only' && convCtx.kind !== 'direct') ||
+      (chatGrant.range === 'group_only' && convCtx.kind !== 'group') ||
+      (chatGrant.range === 'selected_chats' && (!convCtx.chatSessionUid || !(chatGrant.allowed_chat_session_uids ?? []).includes(convCtx.chatSessionUid)))
+    ) {
+      return false
+    }
+    return true
+  }
+
+  /**
    * Verifies that `sessionId` is an active conversation-bound MiniApp session belonging
    * to the currently authenticated user AND holding confirmed `chat:read` authorization
    * whose grant range covers the bound conversation.
@@ -4635,20 +4660,10 @@ export class ArkmeDesktopMiniAppRuntime {
     if (session.userId !== undefined && session.userId > 0 && currentUid !== session.userId) {
       return undefined
     }
-    if (!session.grantsConfirmed) return undefined
-    const chatGrant = session.grantedPermissions.find((g) => g.scope === 'chat:read')
-    if (!chatGrant) return undefined
-    const convCtx = session.conversationContext
-    if (
-      (chatGrant.range === 'direct_only' && convCtx.kind !== 'direct') ||
-      (chatGrant.range === 'group_only' && convCtx.kind !== 'group') ||
-      (chatGrant.range === 'selected_chats' && (!convCtx.chatSessionUid || !(chatGrant.allowed_chat_session_uids ?? []).includes(convCtx.chatSessionUid)))
-    ) {
-      return undefined
-    }
+    if (!this.hasBoundConversationChatRead(session)) return undefined
     const env = this.options.environment ?? 'prod'
     return {
-      context: { ...convCtx },
+      context: { ...session.conversationContext },
       userId: currentUid,
       accountScope: `${env}:${currentUid}`,
     }
@@ -6735,6 +6750,7 @@ export class ArkmeDesktopMiniAppRuntime {
           method: String(input.envelope.method ?? ''),
           result: { ok: false, data: null, error: { code: 'upstream_unavailable', message: '体验会话已过期' }, meta: {} },
         },
+        conversationChatReadAuthorized: false,
       }
     }
 
@@ -6828,12 +6844,16 @@ export class ArkmeDesktopMiniAppRuntime {
         : { ...DEFAULT_THEME_TOKENS, scheme: 'light' as const },
     }
 
+    const boundChatReadAuthorized = session.conversationContext
+      ? this.hasBoundConversationChatRead(session)
+      : undefined
     if (envelope.type === 'ready') {
       return {
         reply: {
           v: 1, type: 'capabilities', source: 'host', target: 'web',
           method: 'capabilities.changed', params: capabilitiesPayload,
         },
+        ...(boundChatReadAuthorized === undefined ? {} : { conversationChatReadAuthorized: boundChatReadAuthorized }),
       }
     }
 
@@ -6846,12 +6866,14 @@ export class ArkmeDesktopMiniAppRuntime {
         v: 1, type: 'response', id, source: 'host', target: 'web', method,
         result: { ok: true, data, error: null, meta: {} },
       },
+      ...(boundChatReadAuthorized === undefined ? {} : { conversationChatReadAuthorized: boundChatReadAuthorized }),
     })
     const errReply = (code: string, message: string, meta: Record<string, unknown> = {}): DesktopMiniAppBridgeCallResult => ({
       reply: {
         v: 1, type: 'response', id, source: 'host', target: 'web', method,
         result: { ok: false, data: null, error: { code, message }, meta },
       },
+      ...(boundChatReadAuthorized === undefined ? {} : { conversationChatReadAuthorized: boundChatReadAuthorized }),
     })
 
     if (method === '__bridge.capabilities.get') return okReply(capabilitiesPayload)
@@ -8171,7 +8193,7 @@ export class ArkmeDesktopMiniAppRuntime {
           host: 'desktop',
           presentation_state: 'sidebar',
           ...(convCtx.teamSide ? { viewer_side: convCtx.teamSide } : {}),
-          ...(convCtx.readingDate ? { reading_date: convCtx.readingDate } : {}),
+          ...(convCtx.readingDate && this.hasBoundConversationChatRead(session) ? { reading_date: convCtx.readingDate } : {}),
         })
       }
       return okReply({ mounted_in_conversation: false, space_id: '', conversation_kind: '', title_hint: '' })
@@ -8845,6 +8867,7 @@ export class ArkmeDesktopMiniAppRuntime {
       ...(s.launchParams ? { launchParams: s.launchParams } : {}),
       ...(s.conversationContext ? {
         conversationKind: s.conversationContext.kind,
+        conversationChatReadAuthorized: this.hasBoundConversationChatRead(s),
         ...(s.conversationContext.titleHint ? { conversationTitleHint: s.conversationContext.titleHint } : {}),
       } : {}),
       createdAt: s.createdAt,
@@ -9714,7 +9737,7 @@ export class ArkmeDesktopMiniAppRuntime {
             presentation_state: 'sidebar',
             conversation_kind: convCtx.kind,
             conversation_title: convCtx.title ?? convCtx.titleHint ?? '',
-            ...(convCtx.readingDate ? { reading_date: convCtx.readingDate } : {}),
+            ...(convCtx.readingDate && this.hasBoundConversationChatRead(session) ? { reading_date: convCtx.readingDate } : {}),
           }
         : undefined
       const js = buildDesktopBridgeScript(sessionId, session.launchParams, session.display, {
