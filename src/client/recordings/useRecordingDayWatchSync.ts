@@ -18,6 +18,12 @@ const DAY_PART_RETRY_BACKOFF: BoundedBackoffOptions = {
   fastCapMs: 16_000,
   recoveryMs: 60_000,
 }
+const OVERVIEW_RECOVERY_BACKOFF: BoundedBackoffOptions = {
+  baseMs: 5_000,
+  maxFastRetries: 4,
+  fastCapMs: 60_000,
+  recoveryMs: 60_000,
+}
 const TRANSCRIPT_SYNC_BACKOFF: BoundedBackoffOptions = {
   baseMs: 1_500,
   maxFastRetries: 4,
@@ -104,6 +110,67 @@ export function useRecordingDayPartRetry(options: {
       unsubscribe()
     }
   }, [part, dayScope, dateStamp, dayWindow?.dateStamp, dayWindow?.endStamp, revisionDepsKey, currentDayScopeRef, dayRef])
+}
+
+/**
+ * Bounded, foreground/online-gated recovery for multi-page day overview failures (both initial
+ * uncached 503 and V1->V2 refresh 503 where V1 overview remains displayed visually) so full-day
+ * timeline, playable map, knownSessionKeys, and pending baseline reconciliation always converge.
+ */
+export function useRecordingOverviewRecovery(options: {
+  active: boolean
+  dayScope: string
+  targetKey: string
+  ready: boolean
+  loading: boolean
+  staleUpdating: boolean
+  error: string
+  retry: () => void
+}): void {
+  const { active, dayScope, targetKey, ready, loading, staleUpdating, error, retry } = options
+  const retryRef = useRef(retry)
+  retryRef.current = retry
+  const recoveryRef = useRef<{ scope: string; targetKey: string; attempts: number }>({
+    scope: '',
+    targetKey: '',
+    attempts: 0,
+  })
+
+  useEffect(() => {
+    if (recoveryRef.current.scope !== dayScope || recoveryRef.current.targetKey !== targetKey || ready) {
+      recoveryRef.current = { scope: dayScope, targetKey, attempts: 0 }
+    }
+    if (!active || ready || loading || staleUpdating || error === '') return
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const clearTimer = () => {
+      if (timer !== undefined) { clearTimeout(timer); timer = undefined }
+    }
+    const schedule = () => {
+      clearTimer()
+      if (!isRecordingForeground()) return
+      const nextAttempt = recoveryRef.current.attempts + 1
+      const delayMs = computeBoundedBackoffMs(nextAttempt, OVERVIEW_RECOVERY_BACKOFF)
+      timer = setTimeout(() => {
+        timer = undefined
+        if (!isRecordingForeground()) return
+        recoveryRef.current = { scope: dayScope, targetKey, attempts: nextAttempt }
+        retryRef.current()
+      }, delayMs)
+    }
+    const unsubscribe = subscribeRecordingForeground({
+      onResume: () => {
+        clearTimer()
+        recoveryRef.current = { scope: dayScope, targetKey, attempts: recoveryRef.current.attempts + 1 }
+        retryRef.current()
+      },
+      onPause: clearTimer,
+    })
+    schedule()
+    return () => {
+      clearTimer()
+      unsubscribe()
+    }
+  }, [active, dayScope, targetKey, ready, loading, staleUpdating, error])
 }
 
 export interface UseRecordingDayWatchSyncOptions {

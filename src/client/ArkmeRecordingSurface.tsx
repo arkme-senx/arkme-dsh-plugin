@@ -118,13 +118,8 @@ import { useRecordingWatch } from './recordings/useRecordingWatch.js'
 import { useRecordingCrossDayProbe } from './recordings/recording-cross-day-discovery.js'
 import { useRecordingSeekReconcile } from './recordings/useRecordingSeekReconcile.js'
 import { useRecordingLocatedReconcile } from './recordings/useRecordingLocatedReconcile.js'
-import { useRecordingDayPartRetry, useRecordingDayWatchSync } from './recordings/useRecordingDayWatchSync.js'
-import {
-  computeBoundedBackoffMs,
-  isRecordingForeground,
-  subscribeRecordingForeground,
-  type BoundedBackoffOptions,
-} from './recordings/recording-foreground-lifecycle.js'
+import { useRecordingDayPartRetry, useRecordingDayWatchSync, useRecordingOverviewRecovery } from './recordings/useRecordingDayWatchSync.js'
+import { isRecordingForeground, subscribeRecordingForeground } from './recordings/recording-foreground-lifecycle.js'
 import { recordingFileStatusLabel } from './recordings/recording-day-files.js'
 import { recordingDisplayName } from './recordings/recording-display-name.js'
 import { useRecordingDayOverview } from './recordings/useRecordingDailyMetrics.js'
@@ -141,13 +136,6 @@ type RecordingModelConfigState =
   | { state: 'loading' }
   | { state: 'ready'; value: ArkmeRecordingSummaryModelConfig }
   | { state: 'error'; message: string }
-
-const OVERVIEW_RECOVERY_BACKOFF: BoundedBackoffOptions = {
-  baseMs: 5_000,
-  maxFastRetries: 4,
-  fastCapMs: 60_000,
-  recoveryMs: 60_000,
-}
 
 const colors = {
   base: arkmeTheme.base,
@@ -1658,55 +1646,16 @@ export function ArkmeRecordingSurface({ onOpenRecordingImport, recordingRefreshR
       watch.reconcileBaseline()
     }
   }, [watchActive, watch.ready, watch.items.length, dayScope, hasKnownWatchSessionKeys, watch.reconcileBaseline])
-  // Bounded, visibility/online-gated recovery for multi-page day overview failures (both initial
-  // uncached 503 and V1->V2 refresh 503 where V1 overview remains displayed visually) so full-day
-  // timeline, playable map, knownSessionKeys, and pending baseline reconciliation always converge.
-  const overviewRetryRef = useRef(overview.retry)
-  overviewRetryRef.current = overview.retry
-  const overviewRecoveryRef = useRef<{ scope: string; targetKey: string; attempts: number }>({ scope: '', targetKey: '', attempts: 0 })
-  useEffect(() => {
-    const targetKey = overview.targetKey
-    if (overviewRecoveryRef.current.scope !== dayScope || overviewRecoveryRef.current.targetKey !== targetKey || currentOverviewReady) {
-      overviewRecoveryRef.current = { scope: dayScope, targetKey, attempts: 0 }
-    }
-    const needsOverviewRecovery = watchActive
-      && dayLoaded
-      && Boolean(day?.transcript.nextCursor)
-      && !currentOverviewReady
-      && !overview.loading
-      && !overview.staleUpdating
-      && overview.error !== ''
-    if (!needsOverviewRecovery) return
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const clearTimer = () => {
-      if (timer !== undefined) { clearTimeout(timer); timer = undefined }
-    }
-    const schedule = () => {
-      clearTimer()
-      if (!isRecordingForeground()) return
-      const nextAttempt = overviewRecoveryRef.current.attempts + 1
-      const delayMs = computeBoundedBackoffMs(nextAttempt, OVERVIEW_RECOVERY_BACKOFF)
-      timer = setTimeout(() => {
-        timer = undefined
-        if (!isRecordingForeground()) return
-        overviewRecoveryRef.current = { scope: dayScope, targetKey, attempts: nextAttempt }
-        overviewRetryRef.current()
-      }, delayMs)
-    }
-    const unsubscribe = subscribeRecordingForeground({
-      onResume: () => {
-        clearTimer()
-        overviewRecoveryRef.current = { scope: dayScope, targetKey, attempts: overviewRecoveryRef.current.attempts + 1 }
-        overviewRetryRef.current()
-      },
-      onPause: clearTimer,
-    })
-    schedule()
-    return () => {
-      clearTimer()
-      unsubscribe()
-    }
-  }, [watchActive, dayLoaded, day?.transcript.nextCursor, overview.targetKey, dayScope, currentOverviewReady, overview.loading, overview.staleUpdating, overview.error])
+  useRecordingOverviewRecovery({
+    active: watchActive && dayLoaded && Boolean(day?.transcript.nextCursor),
+    dayScope,
+    targetKey: overview.targetKey,
+    ready: currentOverviewReady,
+    loading: overview.loading,
+    staleUpdating: overview.staleUpdating,
+    error: overview.error,
+    retry: overview.retry,
+  })
   useEffect(() => {
     displayedCloudRefsRef.current = new Map()
   }, [dayScope])

@@ -466,19 +466,13 @@ export function useRecordingCrossDayProbe({
     }
     const ensureTrailingScheduled = () => {
       if (!canProbeNow() || trailingTimer !== undefined) return
-      const activeNeeds = scopeNeedsTrailing(activeProber)
-      const historyNeeds = scopeNeedsTrailing(historyProber)
-      if (!activeNeeds && !historyNeeds) return
-      const now = Date.now()
-      let delayMs = EXPLAINED_WAKE_TRAILING_PROBE_MS
-      if (activeNeeds) delayMs = Math.max(delayMs, activeProber.getEntry().wm.headRetryAt - now)
-      if (historyNeeds) delayMs = Math.max(delayMs, historyProber.getEntry().wm.headRetryAt - now)
+      if (!scopeNeedsTrailing(activeProber) && !scopeNeedsTrailing(historyProber)) return
       trailingTimer = setTimeout(() => {
         trailingTimer = undefined
         if (!canProbeNow()) return
         if (scopeNeedsTrailing(activeProber)) void activeProber.run(latestWakeRef.current.crossDay, 'safety-head')
         if (scopeNeedsTrailing(historyProber)) void historyProber.run(latestWakeRef.current.crossDay, 'safety-head')
-      }, delayMs)
+      }, EXPLAINED_WAKE_TRAILING_PROBE_MS)
     }
     scheduleTrailingIfNeeded = ensureTrailingScheduled
 
