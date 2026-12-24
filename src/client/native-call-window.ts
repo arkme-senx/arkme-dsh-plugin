@@ -1,11 +1,22 @@
+// PARITY_SPEC: docs/feature-parity/desktop-video-call-resilience.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { parseCallMessage } from './outgoing-call-bridge.js'
 import type { OutgoingCallRuntime } from './outgoing-call-runtime.js'
 
-interface CallWindowBridge {
+export interface NativeCallMediaPermissionsResult {
+  supported: boolean
+  platform?: string
+  cameraStatus?: string
+  microphoneStatus?: string
+  cameraGranted?: boolean
+  microphoneGranted?: boolean
+}
+
+export interface CallWindowBridge {
   sync(id: string, basePath: string, visible: boolean, compact: boolean, fullscreen: boolean, error: string): void
   release(id: string): void
   command(id: string, type: string, payload: Record<string, unknown>): void
   listen(callback: (id: string, event: string, value: string) => void): () => void
+  requestMediaPermissions?(request: { camera: boolean; microphone: boolean }): Promise<NativeCallMediaPermissionsResult>
 }
 
 export const nativeCallWindow = typeof window === 'undefined' ? undefined :
