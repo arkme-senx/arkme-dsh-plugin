@@ -174,6 +174,14 @@ describe('unread locate fallback & tokenless local tail bridge', () => {
     vi.stubGlobal('window', win)
     vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => setTimeout(() => cb(0), 0))
     vi.stubGlobal('cancelAnimationFrame', clearTimeout)
+    vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms: number) => {
+      const controller = new AbortController()
+      const timer = globalThis.setTimeout(() => {
+        controller.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))
+      }, ms)
+      ;(timer as { unref?: () => void }).unref?.()
+      return controller.signal
+    })
   }
 
   function defaultOperationResponse(operation: string, activeSource: ArkmeSourceItem) {

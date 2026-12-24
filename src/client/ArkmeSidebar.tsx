@@ -13310,7 +13310,7 @@ export function ArkmeSurface({
                 activeRecordReeditComposer === undefined && { id: 'cloud', label: '云端文件', icon: <Cloud />, onSelect: () => { setResourcePicker({ kind: 'file', scope: captureComposerAsyncScope() }); setAddMenuOpen(false) } },
                 activeRecordReeditComposer === undefined && { id: 'article', label: '即我文档', icon: <Article />, disabled: pendingArticle?.sending === true, onSelect: () => { if (pendingArticle?.sending) return; setArticlePickerScope(captureComposerAsyncScope()); setAddMenuOpen(false) } },
                 activeRecordReeditComposer === undefined && { id: 'gallery', label: '视图库', icon: <Images />, onSelect: () => { setResourcePicker({ kind: 'gallery', scope: captureComposerAsyncScope() }); setAddMenuOpen(false) } },
-                activeRecordReeditComposer === undefined && sourceIsChat && { id: 'write-email', label: '邮件', icon: <Article />, onSelect: () => { setAddMenuOpen(false); arkmeMailMiniApp.open({ route: 'compose', ...(source?.counterpartEmail ? { to: source.counterpartEmail } : {}) }) } },
+                activeRecordReeditComposer === undefined && source?.kind === 'private_chat' && { id: 'write-email', label: '邮件', icon: <Article />, onSelect: () => { setAddMenuOpen(false); arkmeMailMiniApp.open({ route: 'compose', ...(source?.counterpartEmail ? { to: source.counterpartEmail } : {}) }) } },
               ]} />}
             <input ref={fileInputRef} type="file" multiple hidden onChange={event => { void selectFiles(event.currentTarget.files) }} />
             <div className="arkme-conversation-input-card">
