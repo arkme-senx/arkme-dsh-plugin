@@ -35,29 +35,68 @@ const errorButtonStyle: CSSProperties = {
   cursor: 'pointer',
 }
 
+const DYNAMIC_CHUNK_ERROR_PATTERNS = [
+  /failed to fetch dynamically imported module/i,
+  /importing a module script failed/i,
+  /error loading dynamically imported module/i,
+  /loading (?:css )?chunk \S+ failed/i,
+  /unable to preload css/i,
+  /failed to load module script/i,
+]
+
+export function isDynamicChunkLoadError(error: unknown, depth = 0): boolean {
+  if (depth > 3) return false
+  if (typeof error === 'string') {
+    return DYNAMIC_CHUNK_ERROR_PATTERNS.some(pattern => pattern.test(error))
+  }
+  if (error === null || typeof error !== 'object') return false
+  const name = 'name' in error && typeof error.name === 'string' ? error.name : ''
+  if (name === 'ChunkLoadError') return true
+  const message = 'message' in error && typeof error.message === 'string' ? error.message : ''
+  if (message !== '' && DYNAMIC_CHUNK_ERROR_PATTERNS.some(pattern => pattern.test(message))) return true
+  if ('cause' in error && error.cause !== undefined && error.cause !== error) {
+    return isDynamicChunkLoadError(error.cause, depth + 1)
+  }
+  return false
+}
+
 export class StandaloneChunkErrorBoundary extends Component<
   { locale?: 'zh' | 'en'; onReload?: () => void; children: ReactNode },
-  { failed: boolean }
+  { failureKind: 'chunk' | 'runtime' | null }
 > {
-  override state = { failed: false }
+  override state: { failureKind: 'chunk' | 'runtime' | null } = { failureKind: null }
 
-  static getDerivedStateFromError(): { failed: boolean } {
-    return { failed: true }
+  static getDerivedStateFromError(error: unknown): { failureKind: 'chunk' | 'runtime' } {
+    return { failureKind: isDynamicChunkLoadError(error) ? 'chunk' : 'runtime' }
   }
 
   override render(): ReactNode {
-    if (!this.state.failed) return this.props.children
+    if (this.state.failureKind === null) return this.props.children
+    const isChunkError = this.state.failureKind === 'chunk'
     const isEn = this.props.locale === 'en'
     const reload = this.props.onReload ?? (() => { window.location.reload() })
+    const title = isChunkError
+      ? (isEn ? 'Failed to load Arkme workspace' : '工作台模块加载失败')
+      : (isEn ? 'Arkme workspace encountered a rendering error' : '工作台页面渲染异常')
+    const detail = isChunkError
+      ? (isEn
+        ? 'The application may have been updated or your network connection was interrupted.'
+        : '服务可能刚完成更新或网络短暂波动，请刷新页面重试。')
+      : (isEn
+        ? 'A temporary rendering issue occurred. Please reload to recover.'
+        : '页面遇到临时渲染异常，请刷新页面恢复。')
     return <div style={fallbackContainerStyle}>
-      <section role="alert" data-arkme-chunk-error="true" style={errorCardStyle}>
+      <section
+        role="alert"
+        data-arkme-workspace-error={this.state.failureKind}
+        data-arkme-chunk-error={isChunkError ? 'true' : undefined}
+        style={errorCardStyle}
+      >
         <p style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>
-          {isEn ? 'Failed to load Arkme workspace' : '工作台模块加载失败'}
+          {title}
         </p>
         <p style={{ margin: '8px 0 0', fontSize: 13, color: 'var(--dsw-alias-label-secondary, #5c6470)' }}>
-          {isEn
-            ? 'The application may have been updated or your network connection was interrupted.'
-            : '服务可能刚完成更新或网络短暂波动，请刷新页面重试。'}
+          {detail}
         </p>
         <button
           type="button"
