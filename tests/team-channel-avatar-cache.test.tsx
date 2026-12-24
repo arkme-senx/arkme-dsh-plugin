@@ -241,13 +241,21 @@ describe('Team avatar UI, frame-0 lazy hit, delayed retry, persistent cache, and
       failureBackoffMs: [5_000, 15_000],
       reader: async () => {
         backoffCalls += 1
-        throw new Error('transient network blip')
+        if (backoffCalls === 1) throw new Error('transient network blip')
+        return { mediaType: 'image/png', dataBase64: Buffer.from('recovered-after-backoff').toString('base64') }
       },
     })
     backoffStore.activateScope('prod:11')
     await act(async () => { renderer = create(<Probe store={backoffStore} />) })
-    await act(async () => { await vi.advanceTimersByTimeAsync(15_000) })
     expect(backoffCalls).toBe(1)
+    // Must NOT trigger hook's 2s retry during store-owned 5s backoff.
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_500) })
+    expect(backoffCalls).toBe(1)
+    expect(observedUrl).toBeUndefined()
+    // Once store-owned 5s backoff expires, Store auto-recovers the still-mounted avatar once.
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_600) })
+    expect(backoffCalls).toBe(2)
+    expect(observedUrl).toBe(`data:image/png;base64,${Buffer.from('recovered-after-backoff').toString('base64')}`)
     await act(async () => { renderer.unmount() })
   })
 

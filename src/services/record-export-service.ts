@@ -171,7 +171,7 @@ export class RecordExportService {
                   const download = new AbortController(), timer = setTimeout(() => download.abort(), 120_000)
                   let response: Response | undefined
                   try {
-                    response = await fetchWithRuntimePool(this.runtime, 'background', url, { method: 'GET', redirect: 'error', retryOnStaleSocket: true, headers: headers as Record<string, string>, signal: AbortSignal.any([signal, download.signal]) })
+                    response = await fetchWithRuntimePool(this.runtime, 'background', url, { method: 'GET', redirect: 'error', retryOnStaleSocket: true, backgroundPriority: 'bulk', headers: headers as Record<string, string>, signal: AbortSignal.any([signal, download.signal]) })
                     if (!response.ok || !response.body) throw invalid()
                     let received = 0
                     for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {

@@ -12,6 +12,7 @@ import {
 } from '../dingtalk-archive-contract.js'
 import type { ArkmeContentBlock } from '../types.js'
 import { callArkme } from './api.js'
+import { AdmittedMediaImage } from './admitted-media-image.js'
 import {
   ArkmeMediaPreview,
   arkmeContentMediaUrl,
@@ -437,7 +438,8 @@ function DingTalkInlineImage({
         }}
       >
         {inView ? (
-          <img
+          <AdmittedMediaImage
+            eagerVisibility
             ref={imageRef}
             src={src}
             alt={sanitizeFilename(item.name)}

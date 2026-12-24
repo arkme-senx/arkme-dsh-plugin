@@ -1,4 +1,5 @@
 import { ArkmeCloseButton } from './ArkmeCloseButton.js'
+import { AdmittedMediaImage } from './admitted-media-image.js'
 import { useEffect, useRef, useState, type CSSProperties } from 'react'
 import type { ArkmeComposerResource, ArkmeComposerResourcePage } from '../types.js'
 import { callArkme } from './api.js'
@@ -84,7 +85,7 @@ export function ArkmeComposerResourcePicker({ kind, accountKey, userId, limit, e
               <button type="button" role="checkbox" aria-checked={checked} aria-label={item.asset.fileName} disabled={disabled} onClick={() => toggle(item)}
                 style={{ display: 'flex', flexDirection: kind === 'gallery' ? 'column' : 'row', gap: 10, alignItems: 'center', width: '100%', border: 0, background: 'transparent', color: 'inherit', textAlign: 'left', padding: 12, cursor: disabled ? 'default' : 'pointer' }}>
                 {kind === 'gallery' && <span style={{ width: '100%', aspectRatio: '1', display: 'grid', placeItems: 'center', overflow: 'hidden', borderRadius: 6, background: theme.layer1 }}>
-                  {(item.thumbnailRef || item.mediaRef) && item.asset.fileKind === 1 ? <img loading="lazy" decoding="async" src={createArkmeSdk().mediaUrl(item.thumbnailRef ?? item.mediaRef!)} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} /> : <span>{item.asset.fileKind === 3 ? tr('视频') : tr('图片')}</span>}
+                  {(item.thumbnailRef || item.mediaRef) && item.asset.fileKind === 1 ? <AdmittedMediaImage loading="lazy" decoding="async" src={createArkmeSdk().mediaUrl(item.thumbnailRef ?? item.mediaRef!)} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} /> : <span>{item.asset.fileKind === 3 ? tr('视频') : tr('图片')}</span>}
                 </span>}
                 <span aria-hidden>{checked ? '☑' : '☐'}</span><span style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere', fontSize: 13 }}>{item.asset.fileName}<small style={{ display: 'block', color: theme.secondary, marginTop: 4 }}>{Math.ceil(item.asset.size / 1024)} KB</small></span>
               </button>

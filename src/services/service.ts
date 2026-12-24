@@ -1485,7 +1485,7 @@ export class ServiceRuntime {
       return await this.post<T>(origin, path, body, session.accessToken, [200], signal, false, options())
     } catch (error) {
       if (!(error instanceof ArkmePluginError) || !['auth-http-401', 'auth-http-403'].includes(error.code)) throw error
-      session = await this.refreshAccessToken(session)
+      session = await this.refreshAccessToken(session, signal)
       return await this.post<T>(origin, path, body, session.accessToken, [200], signal, false, options())
     }
   }
@@ -1782,6 +1782,7 @@ export class ServiceRuntime {
       return await this.fetchOnPool('background', targetUrl.toString(), {
         method: 'POST',
         redirect: 'error',
+        backgroundPriority: 'bulk',
         headers: {
           Authorization: `Bearer ${accessToken}`,
           'Content-Type': 'application/json',
@@ -2005,6 +2006,7 @@ export class ServiceRuntime {
         headers: { Authorization: `Bearer ${session.accessToken}`, ...(options.validator ? { 'If-None-Match': options.validator } : {}), ...(options.range === undefined ? {} : { Range: options.range }), ...(isReadOnlyMethod ? {} : { 'content-type': 'application/json' }) },
         ...(isReadOnlyMethod ? {} : { body: options.sourceAttachment ? stringifyOwnerJson(options.body) : JSON.stringify(options.body) }),
         redirect: 'error', signal,
+        backgroundPriority: options.thumbnail === true ? 'short' : 'bulk',
         ...(isReadOnlyMethod ? { retryOnStaleSocket: true } : {}),
       })
     }
@@ -2296,7 +2298,7 @@ export class ServiceRuntime {
             resetIdle()
             response = await this.fetchOnPool('background', joinUrl(this.config.intelligentBaseUrl, '/api/v1/arko/messages/export'), {
               method: 'POST', headers: { 'Content-Type': 'application/json', 'Accept-Language': 'zh-CN', Usersource: '3', Authorization: `Bearer ${session.accessToken}` },
-              body: '{}', signal: controller.signal,
+              body: '{}', signal: controller.signal, backgroundPriority: 'bulk',
             })
             if ((response.status === 401 || response.status === 403) && attempt === 0) {
               await response.body?.cancel()

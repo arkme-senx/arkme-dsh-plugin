@@ -318,7 +318,8 @@ export function createArkmeTeamMediaHandler(service: ArkmeService, options: Arkm
       else res.end()
     } catch (error) {
       if (!teamBodyConsumed) await teamResponse?.body?.cancel().catch(() => undefined)
-      const known = error instanceof ArkmePluginError ? error : new ArkmePluginError('team-media-unavailable', '团队附件读取失败', true, 502)
+      const known = controller.signal.reason instanceof ArkmePluginError ? controller.signal.reason
+        : error instanceof ArkmePluginError ? error : new ArkmePluginError('team-media-unavailable', '团队附件读取失败', true, 502)
       if (!res.headersSent) writeJson(res, known.httpStatus, { ok: false, error: { code: known.code, message: known.message, retryable: known.retryable } })
       else res.destroy(error instanceof Error ? error : undefined)
     } finally { clearTimeout(timeout); res.off('close', disconnect) }

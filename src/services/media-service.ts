@@ -1176,10 +1176,11 @@ export class MediaService {
 
   private async fetchWithSafeCdnRedirect(
     url: URL,
-    options: { method?: 'GET' | 'HEAD'; headers?: Record<string, string>; signal?: AbortSignal },
+    options: { method?: 'GET' | 'HEAD'; headers?: Record<string, string>; signal?: AbortSignal; backgroundPriority?: 'short' | 'bulk' },
   ): Promise<Response> {
     const initialHeaders = options.headers ?? {}
     const safeHeaders = stripSensitiveRedirectHeaders(initialHeaders)
+    const priority = options.backgroundPriority ?? 'bulk'
     const redirectCacheKey = `${this.runtime.config.environment}\0${url.toString()}`
     const cachedRedirect = this.cdnRedirectCache.get(redirectCacheKey)
     if (cachedRedirect !== undefined) {
@@ -1192,6 +1193,7 @@ export class MediaService {
             headers: safeHeaders,
             redirect: 'error',
             retryOnStaleSocket: true,
+            backgroundPriority: priority,
             ...(options.signal === undefined ? {} : { signal: options.signal }),
           })
           if (![401, 403, 404].includes(cachedResponse.status)) return cachedResponse
@@ -1207,6 +1209,7 @@ export class MediaService {
       headers: initialHeaders,
       redirect: 'manual',
       retryOnStaleSocket: true,
+      backgroundPriority: priority,
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     })
     if (response.status === 302) {
@@ -1233,6 +1236,7 @@ export class MediaService {
         headers: safeHeaders,
         redirect: 'error',
         retryOnStaleSocket: true,
+        backgroundPriority: priority,
         ...(options.signal === undefined ? {} : { signal: options.signal }),
       })
     }
@@ -1898,6 +1902,7 @@ export class MediaService {
           ...(method === 'GET' ? {} : { method }),
           redirect: 'error',
           retryOnStaleSocket: true,
+          backgroundPriority: 'short',
           ...(signal === undefined ? {} : { signal }),
         })
         if (!response.ok) {
@@ -1975,6 +1980,7 @@ export class MediaService {
         headers: range === undefined ? {} : { Range: range },
         redirect: 'error',
         retryOnStaleSocket: true,
+        backgroundPriority: 'bulk',
         ...(signal === undefined ? {} : { signal }),
       })
       if (!response.ok && response.status !== 206) {
@@ -3984,6 +3990,7 @@ export class MediaService {
         method: 'GET',
         headers: { Accept: 'image/png,image/jpeg,image/webp,image/gif' },
         signal: controller.signal,
+        backgroundPriority: 'short',
       })
       if (!response.ok) {
         await response.body?.cancel().catch(() => undefined)

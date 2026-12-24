@@ -1,6 +1,8 @@
 import { createContext, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { createRoot, type Root } from 'react-dom/client'
+import { runArkmeBrowserMediaSlot } from '../sdk/browser-request-admission.js'
+import { isAdmittedBrowserMediaUrl } from './admitted-media-image.js'
 
 export const AttachmentPreviewSurface = createContext<Document | undefined>(undefined)
 export interface AttachmentPreviewImageCandidate {
@@ -104,7 +106,10 @@ export class AttachmentPreviewImages {
     const image=this.document.createElement('img')
     const value:RetainedImage={key:candidate.key,image,current:candidate.current,stop:()=>{}}
     this.neighbors.set(value.key,value);this.active=value
-    const clean=()=>{image.removeEventListener('load',loaded);image.removeEventListener('error',failed);if(this.active===value)this.active=undefined;delete value.cancel}
+    const permit=new AbortController()
+    let finishPermit:(()=>void)|undefined
+    const settlePermit=()=>{const done=finishPermit;finishPermit=undefined;done?.()}
+    const clean=()=>{settlePermit();permit.abort();image.removeEventListener('load',loaded);image.removeEventListener('error',failed);if(this.active===value)this.active=undefined;delete value.cancel}
     const finish=(ok:boolean)=>{
       clean()
       if(!value.claimed&&(!ok||!value.current()||!image.complete||image.naturalWidth<=0||image.naturalHeight<=0||image.naturalWidth>2048||image.naturalHeight>2048))this.remove(value)
@@ -115,7 +120,23 @@ export class AttachmentPreviewImages {
     value.stop=candidate.subscribeInvalidation(()=>{this.remove(value);this.pump()})
     if(this.active!==value){value.stop();return}
     image.addEventListener('load',loaded);image.addEventListener('error',failed)
-    image.setAttribute('fetchpriority','low');image.setAttribute('src',candidate.url)
+    if(isAdmittedBrowserMediaUrl(candidate.url)){
+      void runArkmeBrowserMediaSlot(permit.signal,admittedSignal=>{
+        const effectiveSignal=admittedSignal??permit.signal
+        effectiveSignal.throwIfAborted()
+        if(this.active!==value||!value.current())return Promise.resolve()
+        return new Promise<void>((resolve,reject)=>{
+          const abort=()=>{finishPermit=undefined;image.removeAttribute('src');reject(effectiveSignal.reason)}
+          finishPermit=()=>{effectiveSignal.removeEventListener('abort',abort);resolve()}
+          effectiveSignal.addEventListener('abort',abort,{once:true})
+          image.setAttribute('fetchpriority','low');image.setAttribute('src',candidate.url)
+        })
+      }).catch(()=>{
+        if(this.active===value&&!permit.signal.aborted)finish(false)
+      })
+    } else {
+      image.setAttribute('fetchpriority','low');image.setAttribute('src',candidate.url)
+    }
   }
   prune():void {
     for(const value of this.neighbors.values())if(!value.current())this.remove(value)

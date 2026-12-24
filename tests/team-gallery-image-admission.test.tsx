@@ -154,6 +154,45 @@ it('shares the browser loopback 2-slot image budget across TeamGalleryImage, ord
  }
 })
 
+it('bounds AdmittedMediaImage grids (search image wall / stickers / articles) and AttachmentPreviewImages neighbor preload to 2 shared image slots without starving sends',async()=>{
+ const {AdmittedMediaImage}=await import('../src/client/admitted-media-image.js')
+ const {AttachmentPreviewImages}=await import('../src/client/attachment-preview-window.js')
+ const items=Array.from({length:6},(_,i)=>({ref:`wall-${String(i)}`,alt:`wall-${String(i)}.png`}))
+ await act(async()=>root.render(<div>{items.map(item=><AdmittedMediaImage key={item.ref} src={`/arkme-self/api/media?ref=${item.ref}`} alt={item.alt}/>)}</div>))
+ expect(admitted()).toHaveLength(0)
+ await visible()
+ expect(admitted().map(image=>image.alt)).toEqual(['wall-0.png','wall-1.png'])
+
+ // Neighbor preload on same-origin /arkme-self/api/media must also queue behind the 2 active image slots.
+ const previewImages=new AttachmentPreviewImages()
+ const doc=document.implementation.createHTMLDocument('preload')
+ const created:HTMLImageElement[]=[]
+ const origCreate=doc.createElement.bind(doc)
+ vi.spyOn(doc,'createElement').mockImplementation(((tag:string,options?:ElementCreationOptions)=>{const el=origCreate(tag,options);if(tag==='img')created.push(el as HTMLImageElement);return el}) as typeof doc.createElement)
+ previewImages.select('current',['n1'])
+ previewImages.prepare(doc,[{key:'n1',url:'/arkme-self/api/media?ref=neighbor-1',size:1024,current:()=>true,subscribeInvalidation:()=>()=>{}}])
+ expect(created.filter(img=>img.hasAttribute('src'))).toHaveLength(0)
+
+ // Explicit full-size preview uses the shared oss interactive-read lane so saturated thumbnails do not block lightbox opening,
+ // while still leaving slot 5 free for sends and localFast.
+ const previewHost=document.createElement('div');document.body.append(previewHost)
+ const previewRoot=createRoot(previewHost)
+ try{
+  await act(async()=>previewRoot.render(<AdmittedMediaImage eagerVisibility admissionLane="preview" src="/arkme-self/api/media?ref=opened-preview" alt="opened-preview.png"/>))
+  expect(previewHost.querySelector('img[alt="opened-preview.png"]')?.getAttribute('src')).toBe('/arkme-self/api/media?ref=opened-preview')
+  await expect(runArkmeBrowserRequest('source.send-text',undefined,async()=>'sent')).resolves.toBe('sent')
+  await expect(runArkmeBrowserRequest('directory.preferences.read',undefined,async()=>'prefs')).resolves.toBe('prefs')
+ }finally{
+  await act(async()=>previewRoot.unmount())
+  previewHost.remove()
+ }
+
+ // Unmounting the grid and disposing preload releases all slots cleanly.
+ await act(async()=>root.render(null))
+ previewImages.dispose()
+ await expect(runArkmeBrowserRequest('image.read',undefined,async()=>'avatar-free')).resolves.toBe('avatar-free')
+})
+
 it('keeps pending images visually hidden with an explicit loading state and unchanged tile geometry',async()=>{
  await render()
  const tile=host.querySelector<HTMLButtonElement>('button[aria-label="预览图片 a.png"]')!,geometry=tile.getAttribute('style')

@@ -56,12 +56,19 @@ export function isArkmeBrowserHttpOrigin(): boolean {
   return typeof window !== 'undefined' && ['http:', 'https:'].includes(window.location?.protocol ?? '')
 }
 
-/** Reserve one shared image/media slot in the browser loopback coordinator so <img> tags cannot bypass the 5-slot cap. */
+/**
+ * Reserve one shared media slot in the browser loopback coordinator so <img> tags
+ * cannot bypass the 5-slot cap:
+ * - `'image'` (default): gallery/thumbnail/preload images share the 2-slot `image` lane under `oss` (4).
+ * - `'preview'`: explicit user-opened single previews use `interactive-read` under `oss` (4) so
+ *   saturated background thumbnails cannot block an opened lightbox while still reserving slot 5 for sends/localFast.
+ */
 export async function runArkmeBrowserMediaSlot<T>(
   signal: AbortSignal | undefined,
   work: (signal?: AbortSignal) => Promise<T>,
+  lane: 'image' | 'preview' = 'image',
 ): Promise<T> {
-  return await runArkmeBrowserRequest('media.asset.read', signal, work)
+  return await runArkmeBrowserRequest(lane === 'preview' ? 'media.preview.read' : 'media.asset.read', signal, work)
 }
 
 /** Keep four ordinary slots, reserve one for delivery/local-fast ops, and leave one for Harness SSE. */

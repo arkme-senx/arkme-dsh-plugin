@@ -1,4 +1,4 @@
-import { forwardRef, useCallback, useEffect, useRef, useState, type ImgHTMLAttributes } from 'react'
+import { forwardRef, useCallback, useEffect, useRef, useState, useSyncExternalStore, type ImgHTMLAttributes, type ReactElement, type Ref } from 'react'
 import { isArkmeBrowserHttpOrigin, runArkmeBrowserMediaSlot } from '../sdk/browser-request-admission.js'
 import { arkmeAuthStore } from './auth-store.js'
 
@@ -6,6 +6,10 @@ function currentAccountScope(): string | undefined {
   const auth = arkmeAuthStore.getSnapshot().auth
   return auth?.status === 'authenticated' ? `${auth.environment}:${auth.userId}` : undefined
 }
+
+const noopSubscribe = () => () => undefined
+const clientSnapshot = () => true
+const serverSnapshot = () => false
 
 /**
  * Only same-origin Host media proxy routes share the browser HTTP/1.1 connection pool
@@ -38,23 +42,34 @@ type MediaImageCompletion = {
   finish(): void
 }
 
+export interface AdmittedMediaImageProps extends ImgHTMLAttributes<HTMLImageElement> {
+  /** Skip viewport IntersectionObserver gating for explicit user-opened single previews while still enforcing the shared slot budget. */
+  eagerVisibility?: boolean
+  /**
+   * `'image'` (default) shares the 2-slot background image lane; `'preview'` uses the shared
+   * 4-slot `oss` interactive-read pool so opened full-size previews do not stall behind background thumbnails.
+   */
+  admissionLane?: 'image' | 'preview'
+}
+
 /**
  * Routes same-origin `/api/media` <img> loads through the shared browser loopback
- * admission pool (`image` lane, max 2 concurrent; `oss` service, max 4 total),
- * preventing image bursts from filling Chromium's 6 HTTP/1.1 sockets and starving
- * message sends or local-fast SQLite reads.
+ * admission pool without adding wrapper DOM nodes (an unadmitted <img> omits `src`,
+ * issuing zero network requests while remaining directly observable by IntersectionObserver).
  */
-export const AdmittedMediaImage = forwardRef<HTMLImageElement, ImgHTMLAttributes<HTMLImageElement>>(function AdmittedMediaImage(
-  { src, onLoad, onError, style, loading, ...props },
+export const AdmittedMediaImage = forwardRef<HTMLImageElement, AdmittedMediaImageProps>(function AdmittedMediaImage(
+  { src, onLoad, onError, style, loading, eagerVisibility = false, admissionLane = 'image', ...props },
   forwardedRef,
 ) {
+  const isClient = useSyncExternalStore(noopSubscribe, clientSnapshot, serverSnapshot)
   const normalizedSrc = src?.trim() ?? ''
-  const shouldAdmit = isAdmittedBrowserMediaUrl(normalizedSrc)
-  const hasObserver = shouldAdmit && typeof IntersectionObserver === 'function'
-  const target = useRef<HTMLSpanElement>(null)
+  const shouldAdmit = isClient && isAdmittedBrowserMediaUrl(normalizedSrc)
+  const hasObserver = shouldAdmit && !eagerVisibility && typeof IntersectionObserver === 'function'
+  const imageNode = useRef<HTMLImageElement | null>(null)
   const [visibleFor, setVisibleFor] = useState<string>()
   const [admitted, setAdmitted] = useState<MediaImageAttempt>()
   const [loaded, setLoaded] = useState<MediaImageAttempt>()
+  const [nodeGeneration, setNodeGeneration] = useState(0)
   const sequence = useRef(0)
   const completion = useRef<MediaImageCompletion>()
   const loadedIdentity = useRef<string>()
@@ -62,6 +77,7 @@ export const AdmittedMediaImage = forwardRef<HTMLImageElement, ImgHTMLAttributes
   latestOnError.current = onError
 
   const attach = useCallback((element: HTMLImageElement | null) => {
+    imageNode.current = element
     if (element && completion.current) completion.current.image = element
     if (typeof forwardedRef === 'function') forwardedRef(element)
     else if (forwardedRef) forwardedRef.current = element
@@ -69,7 +85,7 @@ export const AdmittedMediaImage = forwardRef<HTMLImageElement, ImgHTMLAttributes
 
   useEffect(() => {
     if (!shouldAdmit || !hasObserver) return
-    const element = target.current
+    const element = imageNode.current
     if (!element || loaded?.identity === normalizedSrc) return
     let disposed = false
     const observer = new IntersectionObserver(entries => {
@@ -81,7 +97,7 @@ export const AdmittedMediaImage = forwardRef<HTMLImageElement, ImgHTMLAttributes
       disposed = true
       observer.disconnect()
     }
-  }, [shouldAdmit, hasObserver, normalizedSrc, loaded])
+  }, [shouldAdmit, hasObserver, normalizedSrc, loaded, nodeGeneration])
 
   const isVisible = !hasObserver || visibleFor === normalizedSrc
 
@@ -93,11 +109,14 @@ export const AdmittedMediaImage = forwardRef<HTMLImageElement, ImgHTMLAttributes
     let disposed = false
     let ownCompletion: MediaImageCompletion | undefined
     const clear = () => {
+      const hadAssignedSrc = ownCompletion?.image?.hasAttribute('src') === true
       ownCompletion?.image?.removeAttribute('src')
       if (completion.current === ownCompletion) completion.current = undefined
       if (loadedIdentity.current === normalizedSrc) loadedIdentity.current = undefined
       setAdmitted(value => (value === attempt ? undefined : value))
       setLoaded(value => (value === attempt ? undefined : value))
+      // Replace the DOM node when an in-flight load was cancelled so late browser events cannot settle a later permit.
+      if (hadAssignedSrc) setNodeGeneration(value => value + 1)
     }
     const stopAuth = initialScope === undefined
       ? () => undefined
@@ -122,12 +141,12 @@ export const AdmittedMediaImage = forwardRef<HTMLImageElement, ImgHTMLAttributes
           effectiveSignal.removeEventListener('abort', abort)
           resolve()
         }
-        ownCompletion = { attempt, finish }
+        ownCompletion = { attempt, finish, ...(imageNode.current ? { image: imageNode.current } : {}) }
         completion.current = ownCompletion
         effectiveSignal.addEventListener('abort', abort, { once: true })
         setAdmitted(attempt)
       })
-    }).catch(() => {
+    }, admissionLane).catch(() => {
       if (!disposed && !controller.signal.aborted && (initialScope === undefined || currentAccountScope() === initialScope)) {
         latestOnError.current?.(new Event('error') as never)
       }
@@ -140,7 +159,7 @@ export const AdmittedMediaImage = forwardRef<HTMLImageElement, ImgHTMLAttributes
       stopAuth()
       clear()
     }
-  }, [shouldAdmit, isVisible, normalizedSrc])
+  }, [shouldAdmit, isVisible, normalizedSrc, admissionLane])
 
   if (!shouldAdmit) {
     return <img {...props} ref={forwardedRef} src={src} loading={loading} style={style} onLoad={onLoad} onError={onError} />
@@ -148,26 +167,47 @@ export const AdmittedMediaImage = forwardRef<HTMLImageElement, ImgHTMLAttributes
 
   const attempt = admitted?.identity === normalizedSrc ? admitted : undefined
   const ready = attempt !== undefined && loaded === attempt
-  return <span ref={target} data-arkme-admitted-media-image style={{ display: 'block', ...style, position: style?.position ?? 'relative' }}>
-    {attempt && <img
-      {...props}
-      key={attempt.sequence}
-      ref={attach}
-      src={normalizedSrc}
-      loading="eager"
-      style={{ ...style, margin: 0, visibility: ready ? style?.visibility : 'hidden' }}
-      onLoad={event => {
-        if (completion.current?.attempt !== attempt) return
-        loadedIdentity.current = normalizedSrc
-        completion.current.finish()
-        setLoaded(attempt)
-        onLoad?.(event)
-      }}
-      onError={event => {
-        if (completion.current?.attempt !== attempt) return
-        completion.current.finish()
-        onError?.(event)
-      }}
-    />}
-  </span>
+  return <img
+    {...props}
+    key={nodeGeneration}
+    ref={attach}
+    {...(attempt === undefined ? {} : { src: normalizedSrc })}
+    loading={attempt === undefined ? undefined : 'eager'}
+    style={ready ? style : { ...style, visibility: 'hidden' }}
+    onLoad={event => {
+      const current = completion.current
+      if (!attempt || current?.attempt !== attempt) return
+      completion.current = undefined
+      loadedIdentity.current = normalizedSrc
+      current.finish()
+      setLoaded(attempt)
+      onLoad?.(event)
+    }}
+    onError={event => {
+      const current = completion.current
+      if (!attempt || current?.attempt !== attempt) return
+      completion.current = undefined
+      current.finish()
+      onError?.(event)
+    }}
+  />
 })
+
+/**
+ * Render an admitted media <img> only for same-origin browser HTTP media URLs; otherwise
+ * return a direct <img> element with zero wrapper component fiber (preserving SSR and Node renderer identity).
+ */
+export function renderAdmittedMediaImage(
+  props: AdmittedMediaImageProps & { ref?: Ref<HTMLImageElement> | undefined; key?: string | number | null | undefined },
+): ReactElement {
+  const { key, eagerVisibility, admissionLane, ...imgProps } = props
+  if (!isAdmittedBrowserMediaUrl(imgProps.src)) {
+    return <img key={key ?? undefined} {...imgProps} />
+  }
+  return <AdmittedMediaImage
+    key={key ?? undefined}
+    {...imgProps}
+    {...(eagerVisibility === undefined ? {} : { eagerVisibility })}
+    {...(admissionLane === undefined ? {} : { admissionLane })}
+  />
+}

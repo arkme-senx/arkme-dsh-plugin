@@ -352,7 +352,7 @@ export class RecordDirectoryExportService {
                                 const original = await this.files.obtain((await this.ranges.session(scope)).userId, new URL(String(signature.url)), Number(signature.size), async () => {
                                     const headers = object(signature.headers ?? {});
                                     if (Object.keys(headers).some(k => !/^x-oss-/i.test(k) || typeof headers[k] !== 'string')) throw backupFailure('原文件请求无效');
-                                    return fetchWithRuntimePool(this.runtime, 'background', String(signature.url), { method: 'GET', redirect: 'error', retryOnStaleSocket: true, headers: headers as Record<string, string>, signal: fileSignal });
+                                    return fetchWithRuntimePool(this.runtime, 'background', String(signature.url), { method: 'GET', redirect: 'error', retryOnStaleSocket: true, backgroundPriority: 'bulk', headers: headers as Record<string, string>, signal: fileSignal });
                                 }, fileSignal);
                                 fileSignal.throwIfAborted();
                                 await store.putFile(relative, original);

@@ -9,6 +9,7 @@ import {
   type SyntheticEvent as ReactSyntheticEvent,
 } from 'react'
 import { tr, useArkmeLocale } from './locale.js'
+import { renderAdmittedMediaImage } from './admitted-media-image.js'
 
 export type StickerMediaPlaybackState = 'static' | 'playing' | 'paused'
 
@@ -387,22 +388,22 @@ export function ArkmeStickerMedia({
         onClick: event => { onClick(event as unknown as ReactMouseEvent<HTMLImageElement>) },
       })}
     >{!usesWrapper ? tr('动') : null}</span>
-    : <img
-      ref={usesWrapper ? undefined : imgRef}
-      src={resolved.src}
-      alt={alt}
-      {...(title === undefined ? {} : { title })}
-      draggable={false}
-      loading={playAnimation ? undefined : 'lazy'}
-      decoding="async"
-      style={imgStyle}
-      data-arkme-sticker-playback={resolved.playback}
-      {...extraAttrs}
-      {...(usesWrapper ? {} : interactiveHoverHandlers)}
-      {...(onClick === undefined ? {} : { onClick })}
-      onLoad={handleLoad}
-      onError={handleError}
-    />
+    : renderAdmittedMediaImage({
+      ref: usesWrapper ? undefined : imgRef,
+      src: resolved.src,
+      alt,
+      ...(title === undefined ? {} : { title }),
+      draggable: false,
+      loading: playAnimation ? undefined : 'lazy',
+      decoding: 'async',
+      style: imgStyle,
+      ...({ 'data-arkme-sticker-playback': resolved.playback } as Record<string, unknown>),
+      ...extraAttrs,
+      ...(usesWrapper ? {} : interactiveHoverHandlers),
+      ...(onClick === undefined ? {} : { onClick }),
+      onLoad: handleLoad,
+      onError: handleError,
+    })
 
   if (!usesWrapper) {
     return mediaNode

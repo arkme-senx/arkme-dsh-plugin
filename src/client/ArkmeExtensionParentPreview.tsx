@@ -1,6 +1,7 @@
 import type { CSSProperties } from 'react'
 import type { ArkmeTimelineExtensionParent } from '../types.js'
 import { useArkmeMediaUrl } from './media-access.js'
+import { AdmittedMediaImage } from './admitted-media-image.js'
 import { createArkmeSdk } from '../sdk/index.js'
 import { ArkmeQuotePreview } from './ArkmeQuotePreview.js'
 import { ArkmeRichText } from './ArkmeRichText.js'
@@ -56,7 +57,7 @@ export function ArkmeExtensionParentPreview({ parent, isMe, onSelect, inline = f
     {visuals.length > 0 && <span style={styles.extensionParentMedia} aria-label={tr("原消息附件")}>
       {visuals.map(block => block.kind === 'image'
         ? <span key={block.mediaRef} style={{ position: 'relative', display: 'flex', alignSelf: 'center', flex: 'none' }}>
-          <img
+          <AdmittedMediaImage
             src={mediaUrl(block) ?? (block.localFileRef === undefined
               ? `/arkme-self/api/media?ref=${encodeURIComponent(block.mediaRef)}`
               : createArkmeSdk().localFileUrl(block.localFileRef))}

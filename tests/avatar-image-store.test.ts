@@ -583,4 +583,89 @@ describe('avatar failure exponential backoff', () => {
     expect(store.failureBackoffUntil('bad-0')).toBeUndefined()
     expect(store.failureBackoffUntil('bad-269')).toBe(6_000)
   })
+
+  it('auto-recovers visible subscribers once backoff expires using the latest rotating grant, allows local cache probes during cooldown, and cancels timers on unmount/scope change', async () => {
+    vi.useFakeTimers()
+    try {
+      let now = 1_000
+      let shouldFail = true
+      const readerCalls: string[] = []
+      const reader = vi.fn(async (ref: string) => {
+        readerCalls.push(ref)
+        if (shouldFail) throw Object.assign(new Error('network blip'), { body: { code: 'image-download-timeout', retryable: true } })
+        return imagePayload(`ok:${ref}`)
+      })
+      let diskHit: ReturnType<typeof imagePayload> | undefined
+      const cachedReader = vi.fn(async () => diskHit)
+      const store = new InMemoryArkmeAvatarImageStore({
+        reader,
+        cachedReader,
+        canProbeCache: () => true,
+        now: () => now,
+        failureBackoffMs: [5_000, 15_000],
+      })
+      store.activateScope('prod:11')
+
+      const cacheKey = 'a'.repeat(64)
+      const subA = vi.fn()
+      const subB = vi.fn()
+      const unsubA = store.subscribe(cacheKey, subA)
+      const unsubB = store.subscribe(cacheKey, subB)
+
+      // Two subscribers share one initial transient failure with grant-v1.
+      const [r1, r2] = await Promise.allSettled([
+        store.load('team-app-image.grant-v1', cacheKey),
+        store.load('team-app-image.grant-v1', cacheKey),
+      ])
+      expect(r1.status).toBe('rejected')
+      expect(r2.status).toBe('rejected')
+      expect(readerCalls).toEqual(['team-app-image.grant-v1'])
+
+      // During cooldown, a newer rotating grant arrives; remote is blocked, but the latest grant is retained.
+      now = 3_000
+      await expect(store.load('team-app-image.grant-v2', cacheKey)).rejects.toMatchObject({
+        body: { code: ARKME_AVATAR_LOAD_BACKOFF_CODE },
+      })
+      expect(readerCalls).toEqual(['team-app-image.grant-v1'])
+
+      // Advance to cooldown expiry (5_000ms after t=1_000 -> t=6_000): Store auto-recovers ONCE using latest grant-v2.
+      shouldFail = false
+      now = 6_000
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(readerCalls).toEqual(['team-app-image.grant-v1', 'team-app-image.grant-v2'])
+      expect(store.current(cacheKey)).toBe(imageDataUrl('ok:team-app-image.grant-v2'))
+      expect(subA).toHaveBeenLastCalledWith(imageDataUrl('ok:team-app-image.grant-v2'))
+      expect(subB).toHaveBeenLastCalledWith(imageDataUrl('ok:team-app-image.grant-v2'))
+      unsubA()
+      unsubB()
+
+      // Verify local cache probe (e.g. syncActiveFromCache) still succeeds during remote cooldown and clears backoff.
+      shouldFail = true
+      const cacheKey2 = 'b'.repeat(64)
+      const sub2 = vi.fn()
+      const unsub2 = store.subscribe(cacheKey2, sub2)
+      await expect(store.load('team-app-image.grant-c1', cacheKey2)).rejects.toThrow('network blip')
+      expect(store.failureBackoffUntil(cacheKey2)).toBe(11_000)
+      diskHit = imagePayload('host-disk-hit')
+      now = 7_000
+      await store.syncActiveFromCache([cacheKey2])
+      expect(store.current(cacheKey2)).toBe(imageDataUrl('host-disk-hit'))
+      expect(store.failureBackoffUntil(cacheKey2)).toBeUndefined()
+      expect(sub2).toHaveBeenLastCalledWith(imageDataUrl('host-disk-hit'))
+      unsub2()
+
+      // Verify unsubscribing last listener cancels scheduled recovery timer (no background polling after unmount).
+      diskHit = undefined
+      const cacheKey3 = 'c'.repeat(64)
+      const unsub3 = store.subscribe(cacheKey3, () => undefined)
+      await expect(store.load('team-app-image.grant-d1', cacheKey3)).rejects.toThrow('network blip')
+      const countBeforeUnmount = reader.mock.calls.length
+      unsub3()
+      now = 20_000
+      await vi.advanceTimersByTimeAsync(20_000)
+      expect(reader.mock.calls.length).toBe(countBeforeUnmount)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })
