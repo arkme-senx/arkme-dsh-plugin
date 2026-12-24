@@ -15,7 +15,9 @@ import {
   OFFICIAL_CONVERSATION_STATISTICS_TEST_ID,
 } from '../../src/client/conversation-statistics-miniapp-config.js'
 import { ArkmeDesktopMiniAppRuntime } from '../../src/miniapps/desktop-runtime.js'
+import { COMMON_GROUPS_MINIAPP_PROD_EXTENSION_ID } from '../../src/miniapps/official-conversation-tools.js'
 import { createArkmeHostApi } from '../../src/host-api.js'
+import { ArkmePluginError } from '../../src/services/service.js'
 import { packMiniAppDirectoryToZip } from '../../src/miniapps/publisher.js'
 import { MINIAPP_PLACEHOLDER_ICON_PNG_BASE64 } from '../../src/miniapps/template.js'
 import { validateMiniAppManifest } from '../../src/miniapps/validator.js'
@@ -203,6 +205,7 @@ describe('Desktop conversation MiniApp runtime & sidebar fence', () => {
 
     // 1. Auto-grant succeeded for official chat miniapp & excluded from latest standalone session
     expect(session.grantsConfirmed).toBe(true)
+    expect(session.conversationChatReadAuthorized).toBe(true)
     expect(grantUpsertCalls.length).toBe(1)
     expect(runtime.getLatestSession()).toBeUndefined()
 
@@ -548,6 +551,104 @@ describe('Desktop conversation MiniApp runtime & sidebar fence', () => {
       envelope: { id: 'g3', method: 'mp.data.chat.analysis.capabilities', params: {} },
     })
     expect(allowedSelected.reply?.result.ok).toBe(true)
+
+    // F1 + F3: Verify conversationChatReadAuthorized and reading_date gating across unconfirmed & mismatched grants
+    const nonOfficialBundle = buildSignedBundle({
+      extensionId: 'mp-11112222333344445555666677778888',
+      name: '待授权自定义日历',
+      keyPair,
+    })
+    const unconfirmedRuntime = new ArkmeDesktopMiniAppRuntime({
+      extensionPost: vi.fn(async (apiPath: string) => {
+        if (apiPath === '/api/v1/extensions/resolve-install') return nonOfficialBundle.resolution as never
+        if (apiPath === '/api/v1/miniapps/grants/list') return { items: [] } as never
+        if (apiPath === '/api/v1/miniapps/grants/upsert') return { ok: true } as never
+        return {} as never
+      }),
+      runtimeInvoke: vi.fn(async () => ({ ok: true as const, result: {} })),
+      currentUserId: async () => 2002,
+      webPort: 39125,
+      environment: 'test',
+      trustedSigningKeys: { [keyPair.keyId]: keyPair.pubPem },
+      cacheDirectory: makeTempDir('arkme-conv-unconfirmed-'),
+      fetchImpl: vi.fn(async () => new Response(new Uint8Array(nonOfficialBundle.zipBuffer), { status: 200 })) as unknown as typeof fetch,
+    })
+    activeRuntimes.push(unconfirmedRuntime)
+
+    const unconfirmedSession = await unconfirmedRuntime.openCloud({
+      extensionId: 'mp-11112222333344445555666677778888',
+      conversationContext: {
+        chatSessionUid: 'group-chat-77',
+        sourceRef: 'opaque-group-77',
+        kind: 'group',
+        title: '研发群',
+        readingDate: '2026-12-24',
+      },
+    })
+    // Before grant confirmation: conversationChatReadAuthorized MUST be false and reading_date MUST NOT leak
+    expect(unconfirmedSession.grantsConfirmed).toBe(false)
+    expect(unconfirmedSession.conversationChatReadAuthorized).toBe(false)
+    const unconfirmedBridgeJs = await (await fetch(new URL('__arkme_desktop_mp_bridge__.js', unconfirmedSession.previewUrl), { headers: { 'Sec-Fetch-Dest': 'script' } })).text()
+    expect(unconfirmedBridgeJs).not.toContain('2026-12-24')
+    const unconfirmedCtx = await unconfirmedRuntime.handleBridgeCall({
+      sessionId: unconfirmedSession.sessionId,
+      envelope: { id: 'uc1', method: 'mp.conversation.getContext', params: {} },
+    })
+    expect((unconfirmedCtx.reply?.result.data as Record<string, unknown>)?.reading_date).toBeUndefined()
+
+    // Grant direct_only on a group conversation -> range mismatch -> STILL unauthorized & no reading_date
+    const wrongRangeSummary = await unconfirmedRuntime.confirmGrants({
+      sessionId: unconfirmedSession.sessionId,
+      grants: [{ scope: 'chat:read', range: 'direct_only' }],
+    })
+    expect(wrongRangeSummary.conversationChatReadAuthorized).toBe(false)
+    const wrongRangeCtx = await unconfirmedRuntime.handleBridgeCall({
+      sessionId: unconfirmedSession.sessionId,
+      envelope: { id: 'uc2', method: 'mp.conversation.getContext', params: {} },
+    })
+    expect((wrongRangeCtx.reply?.result.data as Record<string, unknown>)?.reading_date).toBeUndefined()
+
+    // Grant selected_chats missing current group -> STILL unauthorized
+    const wrongSelectedSummary = await unconfirmedRuntime.confirmGrants({
+      sessionId: unconfirmedSession.sessionId,
+      grants: [{ scope: 'chat:read', range: 'selected_chats', allowed_chat_session_uids: ['other-group'] }],
+    })
+    expect(wrongSelectedSummary.conversationChatReadAuthorized).toBe(false)
+
+    // Grant group_only on group conversation -> NOW authorized & reading_date exposed
+    const matchingSummary = await unconfirmedRuntime.confirmGrants({
+      sessionId: unconfirmedSession.sessionId,
+      grants: [{ scope: 'chat:read', range: 'group_only' }],
+    })
+    expect(matchingSummary.conversationChatReadAuthorized).toBe(true)
+    const matchingCtx = await unconfirmedRuntime.handleBridgeCall({
+      sessionId: unconfirmedSession.sessionId,
+      envelope: { id: 'uc3', method: 'mp.conversation.getContext', params: {} },
+    })
+    expect(matchingCtx.conversationChatReadAuthorized).toBe(true)
+    expect((matchingCtx.reply?.result.data as Record<string, unknown>)?.reading_date).toBe('2026-12-24')
+
+    // R2-F1: Open sibling session for the same installation and narrow grant to direct_only ->
+    // group session's live bridge verdict & verifyBoundConversationChatRead immediately flip to unauthorized!
+    const siblingSession = await unconfirmedRuntime.openCloud({
+      extensionId: 'mp-11112222333344445555666677778888',
+      conversationContext: {
+        chatSessionUid: 'direct-chat-99',
+        sourceRef: 'opaque-direct-99',
+        kind: 'direct',
+        title: '私聊',
+      },
+    })
+    await unconfirmedRuntime.confirmGrants({
+      sessionId: siblingSession.sessionId,
+      grants: [{ scope: 'chat:read', range: 'direct_only' }],
+    })
+    expect(await unconfirmedRuntime.verifyBoundConversationChatRead(unconfirmedSession.sessionId)).toBeUndefined()
+    const afterSiblingNarrow = await unconfirmedRuntime.handleBridgeCall({
+      sessionId: unconfirmedSession.sessionId,
+      envelope: { id: 'uc4', method: 'mp.host.getSupportedActions', params: {} },
+    })
+    expect(afterSiblingNarrow.conversationChatReadAuthorized).toBe(false)
   })
 })
 
@@ -651,5 +752,174 @@ describe('Conversation calendar & statistics MiniApp desktop config', () => {
     } finally {
       ;(globalThis as { window?: unknown }).window = originalWindow
     }
+  })
+})
+
+describe('Host API group conversation MiniApp resolve/hide/open & readingDate forwarding', () => {
+  it('forwards kind="group" for regular group chats, attaches readingDate, and rejects team_delegation groups', async () => {
+    const openCloud = vi.fn(async (input: Record<string, unknown>) => ({
+      sessionId: 'sess-group-1',
+      sourceKind: 'cloud' as const,
+      extensionId: String(input.extensionId ?? ''),
+      name: '对话日历',
+      version: '2.0.0',
+      bridgeVersion: '2.6.0',
+      previewUrl: 'http://127.0.0.1:0/index.html',
+      entryUrl: 'http://127.0.0.1:0/index.html',
+      createdAt: Date.now(),
+      grantsConfirmed: true,
+      permissions: [],
+      grantedPermissions: [],
+      declaresNotification: false,
+      conversationKind: 'group' as const,
+    }))
+    const resolveConversationMiniAppContext = vi.fn(async (input: { kind: string; sourceRef?: string; titleHint?: string }) => {
+      if (input.sourceRef === 'delegated-group-ref') {
+        throw new ArkmePluginError('miniapp-conversation-unsupported', '仅普通群聊支持该上下文', false, 403)
+      }
+      return {
+        kind: input.kind as 'direct' | 'group',
+        chatSessionUid: 'grp_uid_42',
+        sourceRef: input.sourceRef ?? '',
+        ...(input.titleHint ? { titleHint: input.titleHint } : {}),
+      }
+    })
+    const extensionPost = vi.fn(async (apiPath: string) => {
+      if (apiPath === '/api/v1/miniapps/conversation-mounts/resolve-for-conversation') {
+        return {
+          conversation_kind: 'group',
+          items: [
+            {
+              // F4: Even if upstream mistakenly returns official common-groups in group chat, Host API MUST filter it out.
+              extension_id: COMMON_GROUPS_MINIAPP_PROD_EXTENSION_ID,
+              name: '共同群聊',
+              icon_ref: '',
+              presentation: 'sheet',
+              sheet_expandable: true,
+              is_installed: true,
+              mounted_by_self: true,
+              badge_count: 0,
+              has_conversation_state: false,
+            },
+            {
+              extension_id: OFFICIAL_CONVERSATION_CALENDAR_PROD_ID,
+              name: '对话日历',
+              icon_ref: '',
+              presentation: 'sheet',
+              sheet_expandable: true,
+              is_installed: true,
+              mounted_by_self: true,
+              badge_count: 0,
+              has_conversation_state: false,
+            },
+            {
+              extension_id: 'mp-965403c4bd78403fba4f4c864a00da9b',
+              name: '对话待办',
+              icon_ref: '',
+              presentation: 'fullscreen',
+              sheet_expandable: false,
+              is_installed: true,
+              mounted_by_self: true,
+              badge_count: 1,
+              has_conversation_state: true,
+            },
+          ],
+        }
+      }
+      return { ok: true }
+    })
+
+    const hostApiHandler = createArkmeHostApi(
+      {
+        resolveConversationMiniAppContext,
+        extensionPost,
+      } as never,
+      {
+        expectedPort: 39123,
+        miniAppDesktopRuntime: () => ({ openCloud } as never),
+      },
+    )
+    const callHostApi = async (operation: string, params: Record<string, unknown>) => {
+      const req = Object.assign(
+        Readable.from([Buffer.from(JSON.stringify({ operation, params }), 'utf8')]),
+        { method: 'POST', url: '/arkme-self/api', headers: { 'content-type': 'application/json' }, socket: { remoteAddress: '127.0.0.1' } },
+      )
+      let statusCode = 200
+      let rawBody = ''
+      const res = {
+        statusCode: 200,
+        writableEnded: false,
+        once: () => {},
+        off: () => {},
+        setHeader: () => {},
+        getHeader: () => undefined,
+        writeHead: (code: number) => { statusCode = code },
+        end: (chunk?: string | Buffer) => {
+          if (chunk) rawBody += chunk.toString()
+          res.writableEnded = true
+        },
+      }
+      await hostApiHandler(req as never, res as never)
+      const parsed = JSON.parse(rawBody || '{}') as { ok?: boolean; value?: unknown; error?: { message?: string; code?: string } }
+      return { statusCode: res.statusCode !== 200 ? res.statusCode : statusCode, parsed }
+    }
+
+    // 1. resolve supports group
+    const resolvedResp = await callHostApi('miniapps.conversation.resolve', { kind: 'group', sourceRef: 'group-ref-42' })
+    expect(resolvedResp.statusCode).toBe(200)
+    expect(resolveConversationMiniAppContext).toHaveBeenCalledWith(
+      { kind: 'group', sourceRef: 'group-ref-42' },
+      expect.any(AbortSignal),
+    )
+    const resolved = resolvedResp.parsed.value as { conversationKind: string; items: Array<{ extensionId: string }> }
+    expect(resolved.conversationKind).toBe('group')
+    expect(resolved.items.map((it) => it.extensionId)).toEqual([
+      OFFICIAL_CONVERSATION_CALENDAR_PROD_ID,
+      'mp-965403c4bd78403fba4f4c864a00da9b',
+    ])
+    expect(resolved.items.some((it) => it.extensionId === COMMON_GROUPS_MINIAPP_PROD_EXTENSION_ID)).toBe(false)
+
+    // 2. open supports group conversationContext + forwards readingDate
+    const openResp = await callHostApi('miniapps.desktop.open', {
+      extensionId: OFFICIAL_CONVERSATION_CALENDAR_PROD_ID,
+      launchSource: 'desktop_conversation_calendar',
+      conversationContext: { kind: 'group', sourceRef: 'group-ref-42', titleHint: '研发大群' },
+      readingDate: '2026-12-23',
+    })
+    expect(openResp.statusCode).toBe(200)
+    expect(openCloud).toHaveBeenCalledWith(
+      expect.objectContaining({
+        extensionId: OFFICIAL_CONVERSATION_CALENDAR_PROD_ID,
+        conversationContext: expect.objectContaining({
+          kind: 'group',
+          chatSessionUid: 'grp_uid_42',
+          sourceRef: 'group-ref-42',
+          titleHint: '研发大群',
+          readingDate: '2026-12-23',
+        }),
+      }),
+    )
+
+    // 3. hide supports group
+    const hideResp = await callHostApi('miniapps.conversation.hide', {
+      extensionId: OFFICIAL_CONVERSATION_CALENDAR_PROD_ID,
+      kind: 'group',
+      sourceRef: 'group-ref-42',
+    })
+    expect(hideResp.statusCode).toBe(200)
+    expect(extensionPost).toHaveBeenCalledWith(
+      '/api/v1/miniapps/conversation-mounts/hide-in-conversation',
+      expect.objectContaining({
+        extension_id: OFFICIAL_CONVERSATION_CALENDAR_PROD_ID,
+        conversation_kind: 'group',
+        chat_session_uid: 'grp_uid_42',
+      }),
+      expect.any(AbortSignal),
+    )
+
+    // 4. delegated group rejected
+    const delegatedResp = await callHostApi('miniapps.conversation.resolve', { kind: 'group', sourceRef: 'delegated-group-ref' })
+    expect(delegatedResp.parsed.ok).toBe(false)
+    expect(delegatedResp.parsed.error?.message).toContain('仅普通群聊支持该上下文')
   })
 })

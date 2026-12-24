@@ -2454,6 +2454,7 @@ recordingAnalysisV1: true,
   async resolveConversationMiniAppContext(
     input:
       | { kind: 'direct'; sourceRef: string; titleHint?: string }
+      | { kind: 'group'; sourceRef: string; titleHint?: string }
       | { kind: 'team_channel'; conversationRef: string; teamSide?: 'team' | 'external'; titleHint?: string },
     signal?: AbortSignal,
   ): Promise<import('./miniapps/types.js').DesktopMiniAppConversationContext> {
@@ -2461,22 +2462,38 @@ recordingAnalysisV1: true,
     const session = await this.runtime.requireSession()
     signal?.throwIfAborted()
     const titleHint = input.titleHint?.trim() || undefined
-    if (input.kind === 'direct') {
+    if (input.kind === 'direct' || input.kind === 'group') {
       const sourceRef = input.sourceRef.trim()
       if (!sourceRef) {
-        throw new ArkmePluginError('miniapp-conversation-invalid', '缺少私聊对话标识', false, 400)
+        throw new ArkmePluginError(
+          'miniapp-conversation-invalid',
+          input.kind === 'direct' ? '缺少私聊对话标识' : '缺少群聊对话标识',
+          false,
+          400,
+        )
       }
       const opened = await this.source.openSourceRef(sourceRef, session.userId)
       signal?.throwIfAborted()
-      if (opened.kind !== 'private_chat' || opened.groupDelegation) {
-        throw new ArkmePluginError('miniapp-conversation-unsupported', '仅私聊对话支持该上下文', false, 403)
+      const expectedSourceKind = input.kind === 'direct' ? 'private_chat' : 'group_chat'
+      if (opened.kind !== expectedSourceKind || opened.groupDelegation) {
+        throw new ArkmePluginError(
+          'miniapp-conversation-unsupported',
+          input.kind === 'direct' ? '仅私聊对话支持该上下文' : '仅普通群聊支持该上下文',
+          false,
+          403,
+        )
       }
       const uid = (opened.ownerRef ?? '').trim()
       if (!uid) {
-        throw new ArkmePluginError('miniapp-conversation-invalid', '私聊会话标识无效', false, 400)
+        throw new ArkmePluginError(
+          'miniapp-conversation-invalid',
+          input.kind === 'direct' ? '私聊会话标识无效' : '群聊会话标识无效',
+          false,
+          400,
+        )
       }
       return {
-        kind: 'direct',
+        kind: input.kind,
         chatSessionUid: uid,
         sourceRef,
         ...(titleHint ? { titleHint } : opened.displayName ? { titleHint: opened.displayName } : {}),

@@ -23,7 +23,9 @@ import { composerArticleKey, composerArticleStore } from '../src/client/composer
 import { ArkmeSelfCalendarPopover } from '../src/client/ArkmeCalendarSurface.js'
 import { ArkmeCalendarNavigationStatus } from '../src/client/ArkmeCalendarNavigationStatus.js'
 import { ArkmeChatCalendar } from '../src/client/ArkmeChatCalendar.js'
-import { ArkmeConversationMiniAppSidebar } from '../src/client/ArkmeConversationMiniAppSidebar.js'
+import { ArkmeConversationMiniAppStrip } from '../src/client/ArkmeConversationMiniAppStrip.js'
+import { ArkmeMiniAppSidebarPanel } from '../src/client/ArkmeMiniAppSidebarPanel.js'
+import { ConversationAnalysis } from '../src/client/statistics/ConversationAnalysis.js'
 import { arkmeConversationCalendarMiniAppPref } from '../src/client/conversation-calendar-miniapp-config.js'
 import { arkmeConversationMembers } from '../src/client/conversation-members-store.js'
 import { emojiSample } from './fixtures/emoji.js'
@@ -893,11 +895,8 @@ describe('conversation send directory projection', () => {
   })
 
   it.each(['private_chat', 'group_chat', 'send_to_self', 'topic'] as const)('supplies the real visible message date to the %s calendar', async kind => {
-    if (kind === 'private_chat' || kind === 'group_chat') {
-      // Exercise native ArkmeChatCalendar rollback path when the calendar MiniApp toggle is disabled.
-      arkmeConversationCalendarMiniAppPref.setEnabled('test:42', false)
-    }
-    const selected: ArkmeSourceItem = kind === 'private_chat' ? target : kind === 'group_chat' ? group
+    // Native ArkmeChatCalendar is mounted in top-right strictly for restricted chats (privacyLocked/team_delegation).
+    const selected: ArkmeSourceItem = kind === 'private_chat' ? { ...target, privacyLocked: true } : kind === 'group_chat' ? { ...group, accessKind: 'team_delegation' }
       : kind === 'send_to_self' ? sendToSelf : { ...sendToSelf, kind: 'topic', sourceRef: 'reading-topic', sourceKey: 'topic:reading' }
     activeSource = selected
     arkmeUi.selectSource(selected)
@@ -922,11 +921,13 @@ describe('conversation send directory projection', () => {
     expect(calendar().props.getReadingDate()).toBe('2026-09-18')
   })
 
-  it.each(['private_chat', 'group_chat'] as const)('opens the default %s conversation calendar miniapp sidebar with visible readingDate and supports native fallback', async kind => {
+  it.each(['private_chat', 'group_chat'] as const)('removes duplicate top-right calendar/stats icons even with legacy disabled pref, renders unified %s composer miniapp strip, and opens sidebar with visible readingDate', async kind => {
+    // Regression guard (F2): stale localStorage enabled=0 must NOT resurrect top-right icons or drop strip chips in regular chats.
+    arkmeConversationCalendarMiniAppPref.setEnabled('test:42', false)
     vi.stubGlobal('HTMLElement', class {})
     vi.stubGlobal('document', {
       activeElement: null,
-      body: {},
+      body: { hasAttribute: () => false },
       documentElement: { getAttribute: () => null, classList: { contains: () => false } },
       addEventListener: vi.fn(),
       removeEventListener: vi.fn(),
@@ -941,15 +942,21 @@ describe('conversation send directory projection', () => {
     ]
     const baseCall = mocks.callArkme.getMockImplementation()!
     mocks.callArkme.mockImplementation(async (operation, params, signal) => {
+      if (operation === 'miniapps.conversation.resolve') {
+        return { conversationKind: kind === 'private_chat' ? 'direct' : 'group', items: [] }
+      }
       if (operation === 'miniapps.desktop.open') {
         return {
           sessionId: 'sess-cal-1',
           extensionId: params?.extensionId ?? 'mp-80db86f1f9af4a31b0e0b5effd508996',
           version: '2.0.0',
-          title: '对话日历',
+          name: '对话日历',
           previewUrl: 'http://127.0.0.1:0/index.html',
           grantsConfirmed: true,
-          permissions: [],
+          permissions: [{ scope: 'chat:read', required: true, default_range: 'all', reason: '读取当前对话记录' }],
+          grantedPermissions: [{ scope: 'chat:read', range: 'all' }],
+          conversationKind: kind === 'private_chat' ? 'direct' : 'group',
+          conversationChatReadAuthorized: true,
         }
       }
       if (operation === 'miniapps.desktop.destroy-session') return { ok: true }
@@ -967,22 +974,111 @@ describe('conversation send directory projection', () => {
       createNodeMock: element => element.props.className === 'arkme-conversation-body' ? body : null,
     }) })
     const header = renderer!.root.findByProps({ className: 'arkme-conversation-header' })
+    // Duplicate top-right calendar and statistics icons must be gone for regular private and group chats
     expect(header.findAllByType(ArkmeChatCalendar)).toHaveLength(0)
-    const calBtn = header.findByProps({ 'aria-label': '对话日历' })
-    expect(header.findByProps({ 'aria-label': '对话统计' })).toBeDefined()
+    expect(header.findAllByType(ConversationAnalysis)).toHaveLength(0)
+    expect(header.findAllByProps({ 'aria-label': '对话日历' })).toHaveLength(0)
+    expect(header.findAllByProps({ 'aria-label': '对话统计' })).toHaveLength(0)
+
+    const strip = renderer!.root.findByType(ArkmeConversationMiniAppStrip)
+    expect(strip.props.kind).toBe(kind === 'private_chat' ? 'direct' : 'group')
+    const calChip = strip.findByProps({ 'data-arkme-conversation-calendar-entry': 'true' })
+    expect(strip.findByProps({ 'data-arkme-conversation-statistics-entry': 'true' })).toBeDefined()
+    if (kind === 'private_chat') {
+      expect(strip.findAllByProps({ 'data-arkme-common-groups-entry': 'true' })).toHaveLength(1)
+    } else {
+      expect(strip.findAllByProps({ 'data-arkme-common-groups-entry': 'true' })).toHaveLength(0)
+    }
+
     body.scrollTop = 0
-    await act(async () => { calBtn.props.onClick() })
-    const sidebar = renderer!.root.findByType(ArkmeConversationMiniAppSidebar)
-    expect(sidebar.props.kind).toBe('calendar')
+    await act(async () => { calChip.props.onClick({ stopPropagation: () => undefined }) })
+    const sidebar = renderer!.root.findByType(ArkmeMiniAppSidebarPanel)
+    expect(sidebar.props.launchSource).toBe('desktop_conversation_calendar')
     expect(sidebar.props.readingDate).toBe('2026-07-15')
+    expect(sidebar.props.onFallbackNative).toBeUndefined()
+    expect(sidebar.props.conversationContext).toEqual({
+      kind: kind === 'private_chat' ? 'direct' : 'group',
+      sourceRef: selected.sourceRef,
+      titleHint: selected.displayName,
+    })
     expect(mocks.callArkme).toHaveBeenCalledWith('miniapps.desktop.open', expect.objectContaining({
       launchSource: 'desktop_conversation_calendar',
-      conversationSourceRef: selected.sourceRef,
+      conversationContext: expect.objectContaining({
+        kind: kind === 'private_chat' ? 'direct' : 'group',
+        sourceRef: selected.sourceRef,
+      }),
       readingDate: '2026-07-15',
     }), expect.any(AbortSignal))
-    await act(async () => { sidebar.props.onFallbackNative() })
-    expect(renderer!.root.findAllByType(ArkmeConversationMiniAppSidebar)).toHaveLength(0)
-    expect(renderer!.root.findByProps({ className: 'arkme-conversation-header' }).findAllByType(ArkmeChatCalendar)).toHaveLength(1)
+
+    await act(async () => { sidebar.props.onClose() })
+    expect(renderer!.root.findAllByType(ArkmeMiniAppSidebarPanel)).toHaveLength(0)
+    expect(renderer!.root.findByProps({ className: 'arkme-conversation-header' }).findAllByType(ArkmeChatCalendar)).toHaveLength(0)
+  })
+
+  it('does not issue a stale miniapps.desktop.open when switching from private chat with common-groups sidebar open to a group chat (R2-F2)', async () => {
+    vi.stubGlobal('HTMLElement', class {})
+    vi.stubGlobal('document', {
+      activeElement: null,
+      body: { hasAttribute: () => false },
+      documentElement: { getAttribute: () => null, classList: { contains: () => false } },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      querySelectorAll: () => [],
+    })
+    activeSource = target
+    arkmeUi.selectSource(target)
+    const openCalls: Array<Record<string, unknown>> = []
+    const baseCall = mocks.callArkme.getMockImplementation()!
+    mocks.callArkme.mockImplementation(async (operation, params, signal) => {
+      if (operation === 'miniapps.conversation.resolve') {
+        return { conversationKind: params?.kind ?? 'direct', items: [] }
+      }
+      if (operation === 'miniapps.desktop.open') {
+        openCalls.push((params ?? {}) as Record<string, unknown>)
+        return {
+          sessionId: `sess-switch-${openCalls.length}`,
+          extensionId: String(params?.extensionId ?? ''),
+          version: '1.0.0',
+          name: '共同群聊',
+          previewUrl: 'http://127.0.0.1:0/index.html',
+          grantsConfirmed: true,
+          permissions: [],
+          grantedPermissions: [],
+          conversationKind: 'direct',
+          conversationChatReadAuthorized: false,
+        }
+      }
+      if (operation === 'miniapps.desktop.destroy-session') return { ok: true }
+      return baseCall(operation, params, signal)
+    })
+
+    await act(async () => { renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />) })
+    const strip = renderer!.root.findByType(ArkmeConversationMiniAppStrip)
+    const commonGroupsChip = strip.findByProps({ 'data-arkme-common-groups-entry': 'true' })
+    await act(async () => { commonGroupsChip.props.onClick({ stopPropagation: () => undefined }) })
+    expect(openCalls).toHaveLength(1)
+    expect(renderer!.root.findAllByType(ArkmeMiniAppSidebarPanel)).toHaveLength(1)
+
+    // Switch directly from private chat -> group chat: old common-groups sidebar MUST unmount immediately without issuing any open for group
+    openCalls.length = 0
+    activeSource = group
+    await act(async () => { arkmeUi.selectSource(group) })
+    expect(renderer!.root.findAllByType(ArkmeMiniAppSidebarPanel)).toHaveLength(0)
+    expect(openCalls).toHaveLength(0)
+  })
+
+  it.each([
+    ['privacyLocked private_chat', () => ({ ...target, privacyLocked: true })],
+    ['team_delegation group_chat', () => ({ ...group, accessKind: 'team_delegation' as const })],
+  ])('keeps native header calendar/statistics fallback and omits composer miniapp strip for restricted %s', async (_label, buildSource) => {
+    const restricted = buildSource()
+    activeSource = restricted
+    arkmeUi.selectSource(restricted)
+    await act(async () => { renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />) })
+    const header = renderer!.root.findByProps({ className: 'arkme-conversation-header' })
+    expect(header.findAllByType(ArkmeChatCalendar)).toHaveLength(1)
+    expect(header.findAllByType(ConversationAnalysis)).toHaveLength(1)
+    expect(renderer!.root.findAllByType(ArkmeConversationMiniAppStrip)).toHaveLength(0)
   })
 
   async function mountBottomControl(history = false, directory = false) {
@@ -1075,10 +1171,10 @@ describe('conversation send directory projection', () => {
   })
 
   it.each(['complete', 'cancel', 'failure', 'switch'] as const)('locates a historical interaction using private context and shared calendar feedback: %s', async outcome => {
-    // Exercise native ArkmeChatCalendar rollback path when the calendar MiniApp toggle is disabled.
-    arkmeConversationCalendarMiniAppPref.setEnabled('test:42', false)
-    activeSource = target
-    arkmeUi.selectSource(target)
+    // Native ArkmeChatCalendar is mounted for restricted privacyLocked private chats.
+    const restrictedTarget = { ...target, privacyLocked: true }
+    activeSource = restrictedTarget
+    arkmeUi.selectSource(restrictedTarget)
     const oldPage = deferred<unknown>()
     const latest: ArkmeTimelineItem = { itemUid: 'interaction-latest', senderName: '同事', isMe: false,
       recordOwnerUserId: 71, sequence: 50, sendAtMillis: 100, textContent: '当前私聊', status: 1 }
@@ -1133,9 +1229,10 @@ describe('conversation send directory projection', () => {
   })
 
   it.each(['private-complete', 'group-complete', 'cancel', 'failure', 'timeout', 'switch'] as const)('locates chat calendar anchors through the real around window: %s', async outcome => {
-    // Exercise native ArkmeChatCalendar rollback path when the calendar MiniApp toggle is disabled.
-    arkmeConversationCalendarMiniAppPref.setEnabled('test:42', false)
-    const selected = outcome === 'group-complete' ? group : target
+    // Native ArkmeChatCalendar is mounted for restricted conversations (privacyLocked / team_delegation).
+    const selected = outcome === 'group-complete'
+      ? { ...group, accessKind: 'team_delegation' as const }
+      : { ...target, privacyLocked: true }
     activeSource = selected
     arkmeUi.selectSource(selected)
     const oldPage = deferred<unknown>()

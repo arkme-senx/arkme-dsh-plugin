@@ -11,12 +11,15 @@ import {
   COMMON_GROUPS_MINIAPP_CHANGED_EVENT,
   type CommonGroupsMiniAppChangedDetail,
 } from './common-groups-miniapp-config.js'
+import { resolveAndLocateConversationMessage } from './conversation-miniapp-locate.js'
+import { useArkmeEffectiveTimeZone } from './display-time-zone.js'
 import { tr } from './locale.js'
 import { openPreloadedMiniAppSessionInWindowOrFallback } from './miniapp-window.js'
 import { useResizableNoteDetail } from './use-resizable-note-detail.js'
 
 export type DesktopMiniAppSidebarConversationBinding =
   | { kind: 'direct'; sourceRef: string; titleHint?: string }
+  | { kind: 'group'; sourceRef: string; titleHint?: string }
   | { kind: 'team_channel'; conversationRef: string; teamSide: 'team' | 'external'; titleHint?: string }
 
 export interface ArkmeMiniAppSidebarPanelProps {
@@ -24,10 +27,13 @@ export interface ArkmeMiniAppSidebarPanelProps {
   extensionId: string
   title: string
   conversationContext: DesktopMiniAppSidebarConversationBinding
+  conversationSource?: ArkmeSourceItem | undefined
+  readingDate?: string | undefined
   launchSource?: string
   returnFocusRef?: RefObject<HTMLElement>
   onClose: () => void
   onOpenConversationSource?: (source: ArkmeSourceItem, dismiss: boolean) => void
+  onFallbackNative?: () => void
 }
 
 const styles: Record<string, CSSProperties> = {
@@ -109,13 +115,17 @@ export function ArkmeMiniAppSidebarPanel({
   extensionId,
   title,
   conversationContext,
+  conversationSource,
+  readingDate,
   launchSource = 'conversation_sidebar',
   returnFocusRef,
   onClose,
   onOpenConversationSource,
+  onFallbackNative,
 }: ArkmeMiniAppSidebarPanelProps) {
   const panelRef = useRef<HTMLElement>(null)
   const resize = useResizableNoteDetail(panelRef, 'miniapp-sidebar', tr('调整小程序侧边栏宽度'), undefined, true)
+  const timezone = useArkmeEffectiveTimeZone()
   const [session, setSession] = useState<DesktopMiniAppSessionSummary | undefined>()
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -126,6 +136,12 @@ export function ArkmeMiniAppSidebarPanel({
   const mountedRef = useRef(true)
   const onCloseRef = useRef(onClose)
   onCloseRef.current = onClose
+  const readingDateRef = useRef<string | undefined>(readingDate)
+  readingDateRef.current = readingDate
+  const conversationSourceRef = useRef<ArkmeSourceItem | undefined>(conversationSource)
+  conversationSourceRef.current = conversationSource
+  const timezoneRef = useRef(timezone)
+  timezoneRef.current = timezone
 
   useEffect(() => {
     mountedRef.current = true
@@ -148,8 +164,8 @@ export function ArkmeMiniAppSidebarPanel({
     return () => window.removeEventListener(COMMON_GROUPS_MINIAPP_CHANGED_EVENT, onChanged)
   }, [extensionId])
 
-  const bindingKey = conversationContext.kind === 'direct'
-    ? `direct:${conversationContext.sourceRef}`
+  const bindingKey = conversationContext.kind === 'direct' || conversationContext.kind === 'group'
+    ? `${conversationContext.kind}:${conversationContext.sourceRef}`
     : `team_channel:${conversationContext.teamSide}:${conversationContext.conversationRef}`
 
   const destroySessionIfOwned = useCallback((sid: string) => {
@@ -174,6 +190,9 @@ export function ArkmeMiniAppSidebarPanel({
             extensionId,
             launchSource,
             conversationContext,
+            ...(readingDateRef.current && (conversationContext.kind === 'direct' || conversationContext.kind === 'group')
+              ? { readingDate: readingDateRef.current }
+              : {}),
           },
           controller.signal,
         )
@@ -271,6 +290,32 @@ export function ArkmeMiniAppSidebarPanel({
     [onOpenConversationSource],
   )
 
+  const supportsLocateMessage =
+    conversationSource !== undefined &&
+    (conversationContext.kind === 'direct' || conversationContext.kind === 'group')
+
+  const handleLocateConversationMessage = useCallback(
+    async (
+      sessionId: string,
+      payload: Record<string, unknown>,
+      dismiss: boolean,
+      signal?: AbortSignal,
+    ): Promise<{ status: string }> => {
+      return await resolveAndLocateConversationMessage({
+        sessionId,
+        payload,
+        dismiss,
+        timezone: timezoneRef.current,
+        getCurrentSource: () => conversationSourceRef.current,
+        isStillCurrent: () =>
+          mountedRef.current && !signal?.aborted && sessionIdRef.current === sessionId,
+        signal,
+        onDismiss: () => onCloseRef.current(),
+      })
+    },
+    [],
+  )
+
   return (
     <aside
       ref={panelRef}
@@ -286,6 +331,8 @@ export function ArkmeMiniAppSidebarPanel({
           session={session}
           accountKey={accountKey}
           presentation="sidebar"
+          {...(readingDate !== undefined ? { conversationReadingDate: readingDate } : {})}
+          {...(supportsLocateMessage ? { onLocateConversationMessage: handleLocateConversationMessage } : {})}
           onClose={onClose}
           onPopOutToWindow={handlePopOutToWindow}
           onOpenConversationSource={handleOpenConversationSource}
@@ -302,9 +349,16 @@ export function ArkmeMiniAppSidebarPanel({
             ) : (
               <>
                 <span>{error || tr('暂时无法加载小程序')}</span>
-                <button type="button" style={styles.retryBtn} onClick={() => setReloadNonce((n) => n + 1)}>
-                  {tr('重试')}
-                </button>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
+                  <button type="button" style={styles.retryBtn} onClick={() => setReloadNonce((n) => n + 1)}>
+                    {tr('重试')}
+                  </button>
+                  {onFallbackNative && (
+                    <button type="button" style={styles.retryBtn} onClick={onFallbackNative}>
+                      {tr('切回原版面板')}
+                    </button>
+                  )}
+                </div>
               </>
             )}
           </div>

@@ -55,8 +55,11 @@ it.skipIf(!endpoint)('walks menu, drawer, durable paging, offline restart and se
   const opened = vi.fn()
   function App() {
     const [menu, setMenu] = useState(false), [panel, setPanel] = useState(false)
-    const items = privateChatActionItems({ relatedAllowed: false, canManage: false } as ReturnType<typeof usePrivateChatActions>,
-      { applicable: false } as ReturnType<typeof useDirectMessageAdmission>, () => {}, undefined, () => setPanel(true))
+    const items = [
+      { id: 'common-groups', label: '共同群聊', icon: null, invoke: () => setPanel(true) },
+      ...privateChatActionItems({ relatedAllowed: false, canManage: false } as ReturnType<typeof usePrivateChatActions>,
+        { applicable: false } as ReturnType<typeof useDirectMessageAdmission>, () => {}),
+    ]
     return <><ConversationActionsMenu items={items} anchor={anchor} onClose={() => setMenu(false)}
       trigger={{ open: menu, onOpenChange: setMenu }} />
       {panel && <ArkmeCommonGroupsPanel source={source} returnFocusRef={anchor} onClose={() => setPanel(false)} onOpen={opened} />}</>
