@@ -1,4 +1,5 @@
 import { favoriteChanges } from './recording-favorite-client.js'
+import { recordingRealtimeSignals } from './recordings/recording-realtime-signal.js'
 import { groupInteractionTrace, groupInteractionTraceKey, groupInteractionTraceEnabled } from '../group-interaction-diagnostics.js'
 import { wakeArkmeFileTask } from './file-send-tasks.js'
 import { publishThoughtInvalidation } from './thought-invalidations.js'
@@ -135,6 +136,7 @@ export function useArkmeRealtimeClientEvents(
       arkmeInterwovenInvalidation.activateAccount(undefined)
       arkmeAttentionSummary.activateAccount(undefined)
       arkmeMessageReadReceipts.activateAccount(undefined)
+      recordingRealtimeSignals.reset()
       if (ownsMessagePreparing) arkmeMessagePreparing.activateAccount(undefined)
       return
     }
@@ -156,6 +158,7 @@ export function useArkmeRealtimeClientEvents(
     // Only the persistent runtime owns transient presence; optional surfaces must not clear it.
     if (ownsMessagePreparing) arkmeMessagePreparing.activateAccount(authenticatedAccountScope)
     let stopped = false
+    const recordingSignalSource = Symbol('realtime-client-events')
     let observedRevision: number | undefined
     let connectedOnce = false
     let initialConnection: Promise<void> | undefined
@@ -300,8 +303,16 @@ export function useArkmeRealtimeClientEvents(
             const connected = deviceConnection?.accountScope === authenticatedAccountScope && typeof deviceConnection.connected === 'boolean'
               ? deviceConnection.connected : undefined
             if (receivedBaseline || connected !== undefined) publishLoginDeviceChange(authenticatedAccountScope, connected)
+            if (typeof update.connected === 'boolean' && (observedRevision === undefined || update.revision >= observedRevision)) {
+              recordingRealtimeSignals.setConnected(authenticatedAccountScope, update.connected, recordingSignalSource)
+            }
             receivedBaseline = true
           } else if (update.providerInstanceId !== providerInstanceId) { diagnoseAttention('old-instance', update); return }
+        } else if (awaitingBaseline && update.type === 'reconcile') {
+          awaitingBaseline = false
+          if (typeof update.connected === 'boolean' && (observedRevision === undefined || update.revision >= observedRevision)) {
+            recordingRealtimeSignals.setConnected(authenticatedAccountScope, update.connected, recordingSignalSource)
+          }
         }
         if (observedRevision !== undefined && update.revision <= observedRevision) { diagnoseAttention('old-revision', update); return }
         observedRevision = update.revision
@@ -401,7 +412,14 @@ export function useArkmeRealtimeClientEvents(
           if (ownsMessagePreparing) arkmeMessagePreparing.messageArrived(update)
           return
         }
+        if (update.type === 'realtime-connection-state') {
+          recordingRealtimeSignals.setConnected(authenticatedAccountScope, update.connected, recordingSignalSource)
+          return
+        }
         if (update.type === 'reconcile') {
+          if (typeof update.connected === 'boolean') {
+            recordingRealtimeSignals.setConnected(authenticatedAccountScope, update.connected, recordingSignalSource)
+          }
           if (update.selfPrivacy !== undefined && update.selfPrivacy.accountScope === authenticatedAccountScope) {
             reconcileSelfPrivacyHostState(update.selfPrivacy, {
               userId: authenticatedUserId,
@@ -412,6 +430,7 @@ export function useArkmeRealtimeClientEvents(
             if (update.attentionSummary !== undefined) arkmeAttentionSummary.apply(update.attentionSummary)
             return
           }
+          recordingRealtimeSignals.wake(authenticatedAccountScope, 'reconcile')
           publishThoughtInvalidation({ accountScope: authenticatedAccountScope })
           invalidateMessageQuoteSources()
           invalidateMessageMarks(true)
@@ -479,6 +498,7 @@ export function useArkmeRealtimeClientEvents(
           return
         }
         if (update.type === 'projection-invalidated' && update.projection === 'recording_favorites') { favoriteChanges.publish(authenticatedAccountScope); return }
+        if (update.type === 'projection-invalidated' && update.projection === 'recording_day_changed') { recordingRealtimeSignals.wake(authenticatedAccountScope, 'recording_day_changed'); return }
         if (update.type === 'projection-invalidated' && update.projection === 'official_notification') { officialNotifications.invalidate(authenticatedAccountScope); return }
         if (update.type === 'projection-invalidated' && update.projection === 'miniapp_notifications') { miniAppNotifications.invalidate(authenticatedAccountScope); return }
         if (update.type === 'projection-invalidated' && update.projection === 'docs_notifications') { docsNotifications.invalidate(authenticatedAccountScope); return }
@@ -648,6 +668,7 @@ export function useArkmeRealtimeClientEvents(
         onMessage: handleMessage,
         onDisconnect: () => {
           if (stopped) return
+          recordingRealtimeSignals.setConnected(authenticatedAccountScope, false, recordingSignalSource)
           publishLoginDeviceChange(authenticatedAccountScope, false)
           if (ownsMessagePreparing) arkmeMessagePreparing.reset()
         },
@@ -719,6 +740,7 @@ export function useArkmeRealtimeClientEvents(
       if (presencePruneTimer !== undefined) clearInterval(presencePruneTimer)
       recoveryController?.abort()
       if (ownsMessagePreparing) arkmeMessagePreparing.reset()
+      recordingRealtimeSignals.setConnected(authenticatedAccountScope, false, recordingSignalSource)
       disconnectEvents()
       browserDocument?.removeEventListener('visibilitychange', handleVisibilityChange)
       browserWindow?.removeEventListener('focus', handleWindowFocus)

@@ -3125,4 +3125,13 @@ USB 供电正常|USB power connected
 完整对话 ↗|Full chat ↗
 关闭对话弹窗|Close conversation dialog
 关闭对话动态提示|Dismiss conversation status
+播放原音|Play audio
+跳至该段|Jump to segment
+查看文件|View files
+已完成 · 暂无可展示转写|Completed · No transcript available yet
+新录音已转写完成|New recording transcribed
+有新录音在当前来源筛选中隐藏|New recording hidden by origin filter
+关闭提示|Dismiss notice
+该录音片段暂不可播放|This recording clip is not playable
+该录音片段已更新或暂不可播放|This recording clip was updated or is not playable
 `.trim().split('\n').map(line => { const index = line.indexOf('|'); return [line.slice(0, index), line.slice(index + 1)] }))

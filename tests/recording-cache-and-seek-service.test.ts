@@ -1571,4 +1571,781 @@ describe('RecordingService fast overview, unchanged check and instant seek', () 
       service.dispose()
     }
   })
+
+  it('evicts stale SQLite transcript items on authoritative all-failed snapshot while preserving cache on transport failure', async () => {
+    const dir = tempDir()
+    const window = recordingZonedWindow('2026-12-23', 'UTC')
+    const date = window.dateStamp
+    const startAt = date + 9 * 3600_000
+    let mode: 'readable' | 'transport_error' | 'all_failed' = 'readable'
+
+    const post = vi.fn(async (path: string, body: Record<string, unknown>) => {
+      if (path === '/api/v1/audio/transcripts/current/query') {
+        throw new ArkmePluginError('arkme-http-error', 'not found', false, 404, { upstreamStatus: 404 })
+      }
+      if (mode === 'transport_error') {
+        throw new Error('503 backend temporarily unavailable')
+      }
+      if (mode === 'all_failed') {
+        if (path === '/api/v1/audio/recordings/query') {
+          return {
+            items: [{
+              status: 'available',
+              recording_uid: 'bbbbbbbbbbbbbbbbbbbbbbbb',
+              start_at: startAt + 600_000,
+              end_at: startAt + 660_000,
+              duration_ms: 60_000,
+              owner_version: 2,
+              uploader_user_id: 42,
+              memory_owner_user_id: 42,
+              transcript_state: 'failed',
+              progress: { status: 'failed', child_total_count: 1, child_uploaded_count: 1, child_done_count: 0 },
+            }],
+            has_more: false,
+            next_page_cursor: '',
+          }
+        }
+        if (path === '/api/v1/audio/recordings/transcript/query') {
+          return {
+            status: 'available',
+            recording_uid: 'bbbbbbbbbbbbbbbbbbbbbbbb',
+            start_at: startAt + 600_000,
+            revision: 'c'.repeat(64),
+            coverage: { ready_count: 0, processing_count: 0, failed_count: 1, silent_count: 0, candidate_count: 0 },
+            speakers: [],
+            utterances: [],
+            has_more: false,
+            next_page_cursor: '',
+          }
+        }
+      }
+      const owner = recordingOwnerResponse(path, body, [{
+        startAt,
+        duration: 60_000,
+        items: [{ text: '已被手机删除的旧正文', start: 0, end: 20_000, ordinal: 0 }],
+      }])
+      if (owner) return owner
+      throw new Error(`unexpected path ${path}`)
+    })
+
+    const service = new RecordingService({
+      subscribeAccountScope: () => () => {},
+      config: { environment: 'test', maxTextLength: 20_000, fileStateDirectory: dir },
+      requireSession: async () => ({ userId: 42, accessToken: 'tok', refreshToken: 'ref' }),
+      authenticatedAudioPost: post,
+      stateStore: { uniqueCode: async () => 'ref-test-key' },
+    } as unknown as ServiceRuntime, {} as RecordingServiceDependencies)
+
+    try {
+      // 1) Initial readable day populates SQLite and timeline seek hits local cache.
+      const readablePage = await service.recordingTranscriptPage(date, { window })
+      expect(readablePage.state).toBe('ready')
+      expect(readablePage.items).toHaveLength(1)
+      const cachedSeek = await service.recordingTranscriptSeek({
+        dateStamp: date,
+        targetAtMillis: startAt + 5_000,
+        window,
+      })
+      expect(cachedSeek.fromCache).toBe(true)
+      expect(cachedSeek.items[0]?.text).toBe('已被手机删除的旧正文')
+
+      // 2) Genuine transport failure must NOT clobber cached readable items.
+      mode = 'transport_error'
+      await expect(service.recordingTranscriptPage(date, { window })).rejects.toThrow(/503/)
+      const stillCached = await service.readCachedRecordingDay(date, window, 120)
+      expect(stillCached?.day?.transcript.state).toBe('ready')
+      expect(stillCached?.day?.transcript.items).toHaveLength(1)
+
+      // 3) Authoritative all-failed snapshot (recording A deleted, only failed B remains) MUST evict
+      //    stale SQLite items so timeline seek cannot resurrect deleted text!
+      mode = 'all_failed'
+      const failedPage = await service.recordingTranscriptPage(date, { window })
+      expect(failedPage.state).toBe('error')
+      expect(failedPage.viewRef).not.toBe('')
+      expect(failedPage.viewRef).not.toBe(readablePage.viewRef)
+      const afterEvict = await service.readCachedRecordingDay(date, window, 120)
+      expect(afterEvict?.day?.transcript.state).toBe('error')
+      expect(afterEvict?.day?.transcript.viewRef).toBe(failedPage.viewRef)
+      expect(afterEvict?.day?.transcript.items).toEqual([])
+      const seekAfterDelete = await service.recordingTranscriptSeek({
+        dateStamp: date,
+        targetAtMillis: startAt + 5_000,
+        window,
+      })
+      expect(seekAfterDelete.items).toEqual([])
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it('invalidates cached deep-page provisional speaker seek rows when presentationRef/identity_hash changes under the same snapshot_id (R14-F5)', async () => {
+    const dir = tempDir()
+    const window = recordingZonedWindow('2026-11-18', 'Asia/Shanghai')
+    const date = new Date(2026, 10, 18).getTime()
+    const morningStart = window.dateStamp + 9 * 3600_000
+    const eveningStart = window.dateStamp + 18 * 3600_000
+    const sameSnapshotId = 'current:same-snap-r14-f5'
+    let identityPhase: 'provisional' | 'formal' = 'provisional'
+
+    const makeRetainedRow = (id: string, at: number, text: string, provisional: boolean) => ({
+      id,
+      session_id: recordingId,
+      child_id: childId,
+      asr_item_index: at === morningStart ? 0 : 1,
+      transcript_source: 'primary' as const,
+      start_at: at,
+      end_at: at + 15_000,
+      speaker: {
+        number: 1,
+        name: provisional ? '说话人 1' : '张经理',
+        ...(provisional ? { provisional: true } : {}),
+      },
+      speaker_identity: {
+        reference: provisional ? '' : 'speaker:1111111111111111',
+        kind: provisional ? 'anonymous' as const : 'named' as const,
+        label: provisional ? '说话人 1' : '张经理',
+        ...(provisional ? { provisional: true } : {}),
+      },
+      memory_owner_user_id: 42,
+      playable: true,
+      is_background: false,
+      active_ranges: [{ start_at: at, end_at: at + 15_000 }],
+      active_ranges_complete: true,
+      text,
+    })
+
+    const post = vi.fn(async (path: string, body: Record<string, unknown>) => {
+      if (path === '/api/v1/audio/transcripts/current/query') {
+        const provisional = identityPhase === 'provisional'
+        const identityHash = provisional ? 'id-hash-provisional-v1' : 'id-hash-formal-v2'
+        if (body.around_at !== undefined) {
+          return {
+            snapshot_id: sameSnapshotId,
+            identity_hash: identityHash,
+            items: [makeRetainedRow('row-evening', eveningStart, '傍晚深页需要更新说话人', provisional)],
+            focus_id: 'row-evening',
+            prev_cursor: 'prev-c1',
+            next_cursor: '',
+            total_items: 2,
+          }
+        }
+        return {
+          snapshot_id: sameSnapshotId,
+          identity_hash: identityHash,
+          items: [makeRetainedRow('row-morning', morningStart, '上午首页正文', provisional)],
+          prev_cursor: '',
+          next_cursor: 'page-2-c1',
+          total_items: 2,
+        }
+      }
+      if (path === '/api/v1/audio/recordings/transcript/metadata') {
+        return { recordings: [] }
+      }
+      if (path === '/api/v1/audio/recordings/query') {
+        return { recordings: [], next_cursor: '' }
+      }
+      throw new Error(`unexpected path ${path}`)
+    })
+
+    const service = new RecordingService({
+      subscribeAccountScope: () => () => {},
+      config: { environment: 'test', maxTextLength: 20_000, fileStateDirectory: dir },
+      requireSession: async () => ({ userId: 42, accessToken: 'tok', refreshToken: 'ref' }),
+      authenticatedAudioPost: post,
+      stateStore: { uniqueCode: async () => 'ref-test-key' },
+    } as unknown as ServiceRuntime, {} as RecordingServiceDependencies)
+
+    try {
+      // 1) Initial page 0 and deep 18:00 seek cache provisional speaker under sameSnapshotId.
+      const page1 = await service.recordingTranscriptPage(date, { window })
+      expect(page1.viewRef).not.toBe('')
+      expect(page1.presentationRef).not.toBe('')
+      const firstSeek = await service.recordingTranscriptSeek({
+        dateStamp: date, targetAtMillis: eveningStart + 1_000, window,
+      })
+      expect(firstSeek.fromCache).toBeUndefined()
+      expect(firstSeek.items[0]?.speakerProvisional).toBe(true)
+
+      // Confirm second seek hits SQLite cache while identity_hash is unchanged.
+      const cachedSeek = await service.recordingTranscriptSeek({
+        dateStamp: date, targetAtMillis: eveningStart + 1_000, window,
+      })
+      expect(cachedSeek.fromCache).toBe(true)
+      expect(cachedSeek.items[0]?.speakerProvisional).toBe(true)
+
+      // 2) Speaker identity resolves (provisional -> formal) with IDENTICAL snapshot_id / viewRef,
+      //    only identity_hash (presentationRef) changes!
+      identityPhase = 'formal'
+      const page2 = await service.recordingTranscriptPage(date, { window })
+      expect(page2.viewRef).toBe(page1.viewRef)
+      expect(page2.presentationRef).not.toBe(page1.presentationRef)
+
+      // 3) Deep seek MUST NOT hit stale provisional SQLite rows; fetches formal speaker and updates cache!
+      const refreshedSeek = await service.recordingTranscriptSeek({
+        dateStamp: date, targetAtMillis: eveningStart + 1_000, window,
+      })
+      expect(refreshedSeek.fromCache).toBeUndefined()
+      expect(refreshedSeek.items[0]?.speakerProvisional).toBeFalsy()
+      expect(refreshedSeek.items[0]?.speakerLabel).toBe('张经理')
+
+      // 4) Subsequent seek hits updated SQLite cache with formal speaker, while bypassCache skips cache.
+      const postRefreshCached = await service.recordingTranscriptSeek({
+        dateStamp: date, targetAtMillis: eveningStart + 1_000, window,
+      })
+      expect(postRefreshCached.fromCache).toBe(true)
+      expect(postRefreshCached.items[0]?.speakerProvisional).toBeFalsy()
+      expect(postRefreshCached.items[0]?.speakerLabel).toBe('张经理')
+
+      const bypassed = await service.recordingTranscriptSeek({
+        dateStamp: date, targetAtMillis: eveningStart + 1_000, window, bypassCache: true,
+      })
+      expect(bypassed.fromCache).toBeUndefined()
+      expect(bypassed.items[0]?.speakerLabel).toBe('张经理')
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it('prevents a late V1 seek window write from overwriting a newer V2 day snapshot in SQLite (R15-F2)', async () => {
+    const dir = tempDir()
+    const window = recordingZonedWindow('2026-11-18', 'Asia/Shanghai')
+    const date = new Date(2026, 10, 18).getTime()
+    const morningStart = window.dateStamp + 9 * 3600_000
+    const eveningStart = window.dateStamp + 18 * 3600_000
+    const v1EnrichmentEntered = Promise.withResolvers<void>()
+    const slowV1Enrichment = Promise.withResolvers<unknown>()
+    let snapshotPhase: 'v1' | 'v2' = 'v1'
+    let holdNextV1Enrichment = false
+
+    const makeRow = (id: string, at: number, text: string, ordinal: number) => ({
+      id,
+      session_id: recordingId,
+      child_id: childId,
+      asr_item_index: ordinal,
+      transcript_source: 'primary' as const,
+      start_at: at,
+      end_at: at + 15_000,
+      speaker: { number: 1, name: '我' },
+      speaker_identity: { reference: 'speaker:1111111111111111', kind: 'named' as const, label: '我' },
+      memory_owner_user_id: 42,
+      playable: true,
+      is_background: false,
+      active_ranges: [{ start_at: at, end_at: at + 15_000 }],
+      active_ranges_complete: true,
+      text,
+    })
+
+    const post = vi.fn(async (path: string, body: Record<string, unknown>) => {
+      if (path === '/api/v1/audio/transcripts/current/query') {
+        if (body.around_at !== undefined) {
+          return {
+            snapshot_id: `current:snap-${snapshotPhase}`,
+            identity_hash: `id-${snapshotPhase}`,
+            items: [makeRow(`row-e-${snapshotPhase}`, eveningStart, snapshotPhase === 'v1' ? '旧V1傍晚正文' : '新V2傍晚正文', 1)],
+            focus_id: `row-e-${snapshotPhase}`,
+            prev_cursor: 'prev-c1',
+            next_cursor: '',
+            total_items: 2,
+          }
+        }
+        return {
+          snapshot_id: `current:snap-${snapshotPhase}`,
+          identity_hash: `id-${snapshotPhase}`,
+          items: [makeRow(`row-m-${snapshotPhase}`, morningStart, snapshotPhase === 'v1' ? '旧V1上午正文' : '新V2上午正文', 0)],
+          prev_cursor: '',
+          next_cursor: 'page-2',
+          total_items: 2,
+        }
+      }
+      if (path === '/api/v1/audio/recordings/query') {
+        // Hold V1 seek enrichment open while V2 day snapshot commits to SQLite!
+        if (snapshotPhase === 'v1' && holdNextV1Enrichment) {
+          holdNextV1Enrichment = false
+          v1EnrichmentEntered.resolve()
+          return await slowV1Enrichment.promise
+        }
+        return { recordings: [], next_cursor: '' }
+      }
+      if (path === '/api/v1/audio/recordings/transcript/metadata') return { recordings: [] }
+      throw new Error(`unexpected path ${path}`)
+    })
+
+    const service = new RecordingService({
+      subscribeAccountScope: () => () => {},
+      config: { environment: 'test', maxTextLength: 20_000, fileStateDirectory: dir },
+      requireSession: async () => ({ userId: 42, accessToken: 'tok', refreshToken: 'ref' }),
+      authenticatedAudioPost: post,
+      stateStore: { uniqueCode: async () => 'ref-test-key' },
+    } as unknown as ServiceRuntime, {} as RecordingServiceDependencies)
+
+    try {
+      // 1) Initial V1 day page writes V1 to SQLite.
+      const dayV1 = await service.recordingTranscriptPage(date, { window })
+      // 2) Start V1 evening seek; wait until its V1 query finished and it is paused inside enrichment.
+      holdNextV1Enrichment = true
+      const lateV1SeekPromise = service.recordingTranscriptSeek({
+        dateStamp: date, targetAtMillis: eveningStart + 1_000, window,
+      })
+      await v1EnrichmentEntered.promise
+
+      // 3) Meanwhile watch advances day to V2 and writes V2 into SQLite!
+      snapshotPhase = 'v2'
+      const dayV2 = await service.recordingTranscriptPage(date, { window })
+      expect(dayV2.viewRef).not.toBe(dayV1.viewRef)
+
+      // 4) Now let the late V1 seek finish! Its stale writeDayItemsWindow MUST NOT roll SQLite back to V1!
+      slowV1Enrichment.resolve({ recordings: [], next_cursor: '' })
+      const lateV1Seek = await lateV1SeekPromise
+      expect(lateV1Seek.viewRef).toBe(dayV1.viewRef)
+
+      const cachedAfter = await service.readCachedRecordingDay(date, window, 120)
+      expect(cachedAfter?.day?.transcript.viewRef).toBe(dayV2.viewRef)
+      expect(cachedAfter?.day?.transcript.items[0]?.text).toBe('新V2上午正文')
+
+      // 5) Subsequent evening seek MUST NOT hit rolled-back V1 in SQLite; fetches authoritative V2!
+      const freshV2Seek = await service.recordingTranscriptSeek({
+        dateStamp: date, targetAtMillis: eveningStart + 1_000, window,
+      })
+      expect(freshV2Seek.fromCache).toBeUndefined()
+      expect(freshV2Seek.viewRef).toBe(dayV2.viewRef)
+      expect(freshV2Seek.items[0]?.text).toBe('新V2傍晚正文')
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it('prevents a slow initial page-0 V1 read from rolling back a newer watch page-0 V2 snapshot in SQLite (R16-F1)', async () => {
+    const dir = tempDir()
+    const window = recordingZonedWindow('2026-11-18', 'Asia/Shanghai')
+    const date = new Date(2026, 10, 18).getTime()
+    const morningStart = window.dateStamp + 9 * 3600_000
+    const v1PageEntered = Promise.withResolvers<void>()
+    const releaseSlowV1Page = Promise.withResolvers<unknown>()
+    let snapshotPhase: 'v1' | 'v2' = 'v1'
+    let holdNextV1Enrichment = true
+
+    const makeRow = (id: string, at: number, text: string, ordinal: number) => ({
+      id,
+      session_id: recordingId,
+      child_id: childId,
+      asr_item_index: ordinal,
+      transcript_source: 'primary' as const,
+      start_at: at,
+      end_at: at + 15_000,
+      speaker: { number: 1, name: '我' },
+      speaker_identity: { reference: 'speaker:1111111111111111', kind: 'named' as const, label: '我' },
+      memory_owner_user_id: 42,
+      playable: true,
+      is_background: false,
+      active_ranges: [{ start_at: at, end_at: at + 15_000 }],
+      active_ranges_complete: true,
+      text,
+    })
+
+    const post = vi.fn(async (path: string) => {
+      if (path === '/api/v1/audio/transcripts/current/query') {
+        return {
+          snapshot_id: `current:page0-${snapshotPhase}`,
+          identity_hash: `id-${snapshotPhase}`,
+          items: [makeRow(`row-${snapshotPhase}`, morningStart, snapshotPhase === 'v1' ? '旧V1首页正文' : '新V2首页正文', 0)],
+          prev_cursor: '',
+          next_cursor: '',
+          total_items: 1,
+        }
+      }
+      if (path === '/api/v1/audio/recordings/query') {
+        if (snapshotPhase === 'v1' && holdNextV1Enrichment) {
+          holdNextV1Enrichment = false
+          v1PageEntered.resolve()
+          return await releaseSlowV1Page.promise
+        }
+        return { recordings: [], next_cursor: '' }
+      }
+      if (path === '/api/v1/audio/recordings/transcript/metadata') return { recordings: [] }
+      throw new Error(`unexpected path ${path}`)
+    })
+
+    const service = new RecordingService({
+      subscribeAccountScope: () => () => {},
+      config: { environment: 'test', maxTextLength: 20_000, fileStateDirectory: dir },
+      requireSession: async () => ({ userId: 42, accessToken: 'tok', refreshToken: 'ref' }),
+      authenticatedAudioPost: post,
+      stateStore: { uniqueCode: async () => 'ref-test-key' },
+    } as unknown as ServiceRuntime, {} as RecordingServiceDependencies)
+
+    try {
+      // 1) Slow initial page-0 read starts first and pauses in enrichment with V1.
+      const slowV1Promise = service.recordingTranscriptPage(date, { window })
+      await v1PageEntered.promise
+
+      // 2) Concurrent watch page-0 read starts later and finishes first with V2.
+      snapshotPhase = 'v2'
+      const fastV2 = await service.recordingTranscriptPage(date, { window })
+      expect(fastV2.items[0]?.text).toBe('新V2首页正文')
+
+      // 3) Late slow V1 page-0 finishes: its writeDayPart MUST NOT roll SQLite back to V1!
+      releaseSlowV1Page.resolve({ recordings: [], next_cursor: '' })
+      const lateV1 = await slowV1Promise
+      expect(lateV1.viewRef).not.toBe(fastV2.viewRef)
+
+      const cachedAfter = await service.readCachedRecordingDay(date, window, 120)
+      expect(cachedAfter?.day?.transcript.viewRef).toBe(fastV2.viewRef)
+      expect(cachedAfter?.day?.transcript.items[0]?.text).toBe('新V2首页正文')
+
+      // 4) Subsequent timeline seek reads directly from SQLite and gets V2, never stale V1!
+      const cachedSeek = await service.recordingTranscriptSeek({
+        dateStamp: date, targetAtMillis: morningStart + 1_000, window,
+      })
+      expect(cachedSeek.fromCache).toBe(true)
+      expect(cachedSeek.viewRef).toBe(fastV2.viewRef)
+      expect(cachedSeek.items[0]?.text).toBe('新V2首页正文')
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it('allows a later-started V2 full-day read to replace an earlier-started V1 seek that committed first over cached V0 (R18-F2)', async () => {
+    const dir = tempDir()
+    const window = recordingZonedWindow('2026-11-18', 'Asia/Shanghai')
+    const date = new Date(2026, 10, 18).getTime()
+    const morningStart = window.dateStamp + 9 * 3600_000
+    const eveningStart = window.dateStamp + 18 * 3600_000
+    const v1SeekEntered = Promise.withResolvers<void>()
+    const releaseV1Seek = Promise.withResolvers<unknown>()
+    const v2DayEntered = Promise.withResolvers<void>()
+    const releaseV2Day = Promise.withResolvers<unknown>()
+    let snapshotPhase: 'v0' | 'v1' | 'v2' = 'v0'
+    let holdV1Seek = false
+    let holdV2Day = false
+
+    const makeRow = (id: string, at: number, text: string, ordinal: number) => ({
+      id,
+      session_id: recordingId,
+      child_id: childId,
+      asr_item_index: ordinal,
+      transcript_source: 'primary' as const,
+      start_at: at,
+      end_at: at + 15_000,
+      speaker: { number: 1, name: '我' },
+      speaker_identity: { reference: 'speaker:1111111111111111', kind: 'named' as const, label: '我' },
+      memory_owner_user_id: 42,
+      playable: true,
+      is_background: false,
+      active_ranges: [{ start_at: at, end_at: at + 15_000 }],
+      active_ranges_complete: true,
+      text,
+    })
+
+    const post = vi.fn(async (path: string, body: Record<string, unknown>) => {
+      if (path === '/api/v1/audio/transcripts/current/query') {
+        const phase = snapshotPhase
+        if (body.around_at !== undefined) {
+          // V1 seek covers the whole day (prev_cursor='' & next_cursor='') -> would mark items_complete=1!
+          return {
+            snapshot_id: `current:r18f2-${phase}`,
+            identity_hash: `id-${phase}`,
+            items: [
+              makeRow(`row-m-${phase}`, morningStart, `${phase.toUpperCase()}上午正文`, 0),
+              makeRow(`row-e-${phase}`, eveningStart, `${phase.toUpperCase()}傍晚正文`, 1),
+            ],
+            focus_id: `row-e-${phase}`,
+            prev_cursor: '',
+            next_cursor: '',
+            total_items: 2,
+          }
+        }
+        return {
+          snapshot_id: `current:r18f2-${phase}`,
+          identity_hash: `id-${phase}`,
+          items: [makeRow(`row-m-${phase}`, morningStart, `${phase.toUpperCase()}上午正文`, 0)],
+          prev_cursor: '',
+          next_cursor: phase === 'v0' ? 'v0-p2' : '',
+          total_items: phase === 'v0' ? 2 : 1,
+        }
+      }
+      if (path === '/api/v1/audio/recordings/query') {
+        if (holdV1Seek) {
+          holdV1Seek = false
+          v1SeekEntered.resolve()
+          return await releaseV1Seek.promise
+        }
+        if (holdV2Day) {
+          holdV2Day = false
+          v2DayEntered.resolve()
+          return await releaseV2Day.promise
+        }
+        return { recordings: [], next_cursor: '' }
+      }
+      if (path === '/api/v1/audio/recordings/transcript/metadata') return { recordings: [] }
+      throw new Error(`unexpected path ${path}`)
+    })
+
+    const service = new RecordingService({
+      subscribeAccountScope: () => () => {},
+      config: { environment: 'test', maxTextLength: 20_000, fileStateDirectory: dir },
+      requireSession: async () => ({ userId: 42, accessToken: 'tok', refreshToken: 'ref' }),
+      authenticatedAudioPost: post,
+      stateStore: { uniqueCode: async () => 'ref-test-key' },
+    } as unknown as ServiceRuntime, {} as RecordingServiceDependencies)
+
+    try {
+      // 1) Cache V0 (morning prefix only; evening is uncached).
+      const dayV0 = await service.recordingTranscriptPage(date, { window })
+      expect(dayV0.items[0]?.text).toBe('V0上午正文')
+
+      // 2) Uncached evening seek starts FIRST (allocated seq=2), fetches V1, pauses in enrichment.
+      snapshotPhase = 'v1'
+      holdV1Seek = true
+      const v1SeekPromise = service.recordingTranscriptSeek({
+        dateStamp: date, targetAtMillis: eveningStart + 1_000, window,
+      })
+      await v1SeekEntered.promise
+
+      // 3) Authoritative V2 full-day read starts SECOND (allocated seq=3), fetches V2, pauses in enrichment.
+      snapshotPhase = 'v2'
+      holdV2Day = true
+      const v2DayPromise = service.recordingTranscriptPage(date, { window })
+      await v2DayEntered.promise
+
+      // 4) Earlier-started V1 seek finishes and commits FIRST (replacing V0 with V1, items_complete=1).
+      releaseV1Seek.resolve({ recordings: [], next_cursor: '' })
+      const v1Seek = await v1SeekPromise
+      expect(v1Seek.items[0]?.text).toBe('V1上午正文')
+
+      // 5) Later-started V2 full-day read finishes SECOND -> MUST NOT be rejected by V1 seek's commit!
+      releaseV2Day.resolve({ recordings: [], next_cursor: '' })
+      const v2Day = await v2DayPromise
+      expect(v2Day.items[0]?.text).toBe('V2上午正文')
+
+      const cachedFinal = await service.readCachedRecordingDay(date, window, 120)
+      expect(cachedFinal?.day?.transcript.viewRef).toBe(v2Day.viewRef)
+      expect(cachedFinal?.day?.transcript.items[0]?.text).toBe('V2上午正文')
+
+      // 6) Subsequent seek uses V2 (never resurrects stale V1!).
+      const postSeek = await service.recordingTranscriptSeek({
+        dateStamp: date, targetAtMillis: morningStart + 1_000, window,
+      })
+      expect(postSeek.viewRef).toBe(v2Day.viewRef)
+      expect(postSeek.items[0]?.text).toBe('V2上午正文')
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it('blocks post-restart/cold-cache stale writeDayOverview and page-2 writeDayItemsWindow after invalidateAccount or invalidateDay (R19-F1)', async () => {
+    const dir = tempDir()
+    const window = recordingZonedWindow('2026-11-18', 'Asia/Shanghai')
+    const date = new Date(2026, 10, 18).getTime()
+    const dayKey = recordingDayCacheKey(date, window)
+    const morningStart = window.dateStamp + 9 * 3600_000
+    const afternoonStart = window.dateStamp + 14 * 3600_000
+
+    // 1) Simulate persisted disk cache before app restart.
+    const preRestartStore = new RecordingCacheStore(dir)
+    const sampleItem = {
+      itemId: 'item-p1',
+      itemRef: 'ref-p1',
+      transcriptSource: 'system' as const,
+      sessionKey: 'sk-1',
+      startAtMillis: morningStart,
+      endAtMillis: morningStart + 10_000,
+      speakerNumber: 1,
+      speakerKey: 'spk-1',
+      speakerColorIndex: 0,
+      speakerLabel: '我',
+      canBindSpeaker: true,
+      isSelf: true,
+      isBackground: false,
+      playable: true,
+      text: '已删除前第一页',
+      textStartOffset: 0,
+      textEndOffset: 7,
+      textTotalLength: 7,
+    }
+    const page2Item = {
+      ...sampleItem,
+      itemId: 'item-p2',
+      itemRef: 'ref-p2',
+      startAtMillis: afternoonStart,
+      endAtMillis: afternoonStart + 10_000,
+      text: '已删除前第二页',
+    }
+    preRestartStore.writeDayPart('test', 42, dayKey, date, {
+      dateStamp: date,
+      totalDurationMillis: 20_000,
+      transcript: {
+        dateStamp: date,
+        transcriptSource: 'system',
+        viewRef: 'view-v1',
+        nextCursor: 'cursor-p2',
+        state: 'ready',
+        items: [sampleItem],
+        message: '',
+        totalDurationMillis: 20_000,
+        processingCount: 0,
+        window,
+      },
+    })
+    preRestartStore.dispose()
+
+    // 2) App restarts -> brand-new RecordingCacheStore with empty in-memory generation maps!
+    const restartedStore = new RecordingCacheStore(dir)
+    try {
+      const hydrated = restartedStore.readDay('test', 42, dayKey, 120)
+      expect(hydrated?.day?.transcript.viewRef).toBe('view-v1')
+
+      // In-flight overview & page-2 continuation both capture expectedGeneration=0 before invalidation.
+      const capturedGen = restartedStore.getDayGeneration('test', 42, dayKey)
+      expect(capturedGen).toBe(0)
+
+      // User deletes recording -> invalidateAccount runs on empty dayGenerations map!
+      restartedStore.invalidateAccount('test', 42)
+      expect(restartedStore.getDayGeneration('test', 42, dayKey)).toBeGreaterThan(capturedGen)
+
+      // Late stale overview and page-2 continuation return -> MUST NOT resurrect deleted rows in SQLite!
+      restartedStore.writeDayOverview('test', 42, dayKey, date, 'view-v1', {
+        viewRef: 'view-v1',
+        items: [{ ...sampleItem, textPreview: sampleItem.text, textCount: sampleItem.text.length }],
+      }, 'raw-snap-1', 'hash-1', { expectedGeneration: capturedGen })
+      restartedStore.writeDayItemsWindow('test', 42, dayKey, date, 'view-v1', [page2Item], {
+        extendPrefix: { fromCursor: 'cursor-p2', nextCursor: '' },
+        expectedGeneration: capturedGen,
+      })
+      expect(restartedStore.readDay('test', 42, dayKey, 120)).toBeNull()
+
+      // Also verify cold-cache invalidateDay blocks an in-flight overview read for an unseen dayKey!
+      const coldWindow = recordingZonedWindow('2026-11-19', 'Asia/Shanghai')
+      const coldDate = new Date(2026, 10, 19).getTime()
+      const coldDayKey = recordingDayCacheKey(coldDate, coldWindow)
+      const coldGen = restartedStore.getDayGeneration('test', 42, coldDayKey)
+      restartedStore.invalidateDay('test', 42, coldDate)
+      expect(restartedStore.getDayGeneration('test', 42, coldDayKey)).toBeGreaterThan(coldGen)
+      restartedStore.writeDayOverview('test', 42, coldDayKey, coldDate, 'view-cold-v1', {
+        viewRef: 'view-cold-v1',
+        items: [{ ...sampleItem, textPreview: sampleItem.text, textCount: sampleItem.text.length }],
+      }, 'raw-cold', 'hash-cold', { expectedGeneration: coldGen })
+      expect(restartedStore.readDay('test', 42, coldDayKey, 120)).toBeNull()
+    } finally {
+      restartedStore.dispose()
+    }
+  })
+
+  it('prevents an earlier page-0 read with the same viewRef from rolling back formal speakers or completed status written by a later request (R19-F2)', async () => {
+    const dir = tempDir()
+    const window = recordingZonedWindow('2026-11-18', 'Asia/Shanghai')
+    const date = new Date(2026, 10, 18).getTime()
+    const morningStart = window.dateStamp + 9 * 3600_000
+    const p1Entered = Promise.withResolvers<void>()
+    const releaseP1 = Promise.withResolvers<unknown>()
+    let formalResolved = false
+    let holdP1 = true
+
+    const post = vi.fn(async (path: string, body: Record<string, unknown>) => {
+      if (path === '/api/v1/audio/transcripts/current/query') {
+        const isFormal = formalResolved
+        return {
+          // Same snapshot_id (same viewRef!) while speaker resolves provisional -> formal!
+          snapshot_id: 'current:r19f2-same-snap',
+          identity_hash: isFormal ? 'id-formal' : 'id-provisional',
+          items: [{
+            id: 'row-r19f2-0',
+            session_id: recordingId,
+            child_id: childId,
+            asr_item_index: 0,
+            transcript_source: 'primary' as const,
+            start_at: morningStart,
+            end_at: morningStart + 15_000,
+            speaker: { number: 1, name: isFormal ? '张三' : '说话人 1' },
+            speaker_identity: isFormal
+              ? { reference: 'speaker:1111111111111111', kind: 'named' as const, label: '张三' }
+              : { reference: '', kind: 'unknown' as const, label: '说话人 1', provisional: true },
+            memory_owner_user_id: 42,
+            playable: true,
+            is_background: false,
+            active_ranges: [{ start_at: morningStart, end_at: morningStart + 15_000 }],
+            active_ranges_complete: true,
+            text: '同一快照文本',
+          }],
+          ...(body.around_at !== undefined ? { focus_id: 'row-r19f2-0' } : {}),
+          prev_cursor: '',
+          next_cursor: '',
+          total_items: 1,
+        }
+      }
+      if (path === '/api/v1/audio/recordings/query') {
+        if (holdP1) {
+          holdP1 = false
+          p1Entered.resolve()
+          return await releaseP1.promise
+        }
+        return { recordings: [], next_cursor: '' }
+      }
+      if (path === '/api/v1/audio/recordings/transcript/metadata') return { recordings: [] }
+      throw new Error(`unexpected path ${path}`)
+    })
+
+    const service = new RecordingService({
+      subscribeAccountScope: () => () => {},
+      config: { environment: 'test', maxTextLength: 20_000, fileStateDirectory: dir },
+      requireSession: async () => ({ userId: 42, accessToken: 'tok', refreshToken: 'ref' }),
+      authenticatedAudioPost: post,
+      stateStore: { uniqueCode: async () => 'ref-test-key' },
+    } as unknown as ServiceRuntime, {} as RecordingServiceDependencies)
+
+    try {
+      // 1) Cold cache: P1 (seq=1) reads V1 with provisional speaker and pauses in enrichment.
+      const p1Promise = service.recordingTranscriptPage(date, { window })
+      await p1Entered.promise
+
+      // 2) Speaker resolves to formal "张三" under the SAME viewRef; S2 (seq=2) seeks and commits first!
+      formalResolved = true
+      const s2 = await service.recordingTranscriptSeek({
+        dateStamp: date, targetAtMillis: morningStart + 1_000, window,
+      })
+      expect(s2.items[0]?.speakerLabel).toBe('张三')
+      expect(s2.items[0]?.speakerProvisional).toBeFalsy()
+
+      // 3) Late P1 (seq=1) finishes -> MUST NOT bypass requestSeq < committedSeq via sameExistingSnapshot!
+      releaseP1.resolve({ recordings: [], next_cursor: '' })
+      await p1Promise
+
+      const seekAfter = await service.recordingTranscriptSeek({
+        dateStamp: date, targetAtMillis: morningStart + 1_000, window,
+      })
+      expect(seekAfter.fromCache).toBe(true)
+      expect(seekAfter.items[0]?.speakerLabel).toBe('张三')
+      expect(seekAfter.items[0]?.speakerProvisional).toBeFalsy()
+
+      // 4) Also verify same-viewRef + same-presentationRef processingCount progression cannot roll back!
+      const store = new RecordingCacheStore(tempDir())
+      try {
+        const dk = recordingDayCacheKey(date, window)
+        const req1 = store.beginDayPartRead('test', 42, dk)
+        const req2 = store.beginDayPartRead('test', 42, dk)
+        store.writeDayPart('test', 42, dk, date, {
+          dateStamp: date,
+          totalDurationMillis: 15_000,
+          transcript: {
+            dateStamp: date, transcriptSource: 'system', viewRef: 'same-v', presentationRef: 'same-p',
+            nextCursor: '', state: 'ready', items: [], message: '', totalDurationMillis: 15_000, processingCount: 0, window,
+          },
+        }, { requestSeq: req2 })
+        store.writeDayPart('test', 42, dk, date, {
+          dateStamp: date,
+          totalDurationMillis: 15_000,
+          transcript: {
+            dateStamp: date, transcriptSource: 'system', viewRef: 'same-v', presentationRef: 'same-p',
+            nextCursor: '', state: 'processing', items: [], message: '', totalDurationMillis: 15_000, processingCount: 1, window,
+          },
+        }, { requestSeq: req1 })
+        const finalDay = store.readDay('test', 42, dk, 120)
+        expect(finalDay?.day?.transcript.processingCount).toBe(0)
+        expect(finalDay?.day?.transcript.state).toBe('ready')
+      } finally {
+        store.dispose()
+      }
+    } finally {
+      service.dispose()
+    }
+  })
 })
