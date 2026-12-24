@@ -10841,7 +10841,7 @@ describe('conversation send directory projection', () => {
     expect(renderer!.root.findAllByProps({ 'data-arkme-note-extension-item': 'record-new' })).toHaveLength(1)
   })
 
-  it.each([target, group, sendToSelf])('offers the same four composer sources and retains the draft for $kind', async selectedSource => {
+  it.each([target, group, sendToSelf])('offers scoped composer sources (email only in private_chat) and retains the draft for $kind', async selectedSource => {
     activeSource = selectedSource; arkmeUi.selectSource(selectedSource)
     const draftKey = arkmeSourceComposerDraftKey(42, selectedSource)!
     arkmeComposerDraftStore.setText(draftKey, '保留原有文字')
@@ -10854,7 +10854,11 @@ describe('conversation send directory projection', () => {
     await act(async () => { renderer = create(<ArkmeSurface productChrome={false} productNavigation={false} />) })
     act(() => renderer!.root.findByProps({ 'aria-label': '添加内容', 'aria-haspopup': 'menu' }).props.onClick())
     const actions = renderer!.root.findAllByType(ArkmeActionMenu).find(menu => menu.props.label === '添加内容')!.props.actions.filter(Boolean)
-    expect(actions.map((action: { label: string }) => action.label)).toEqual(['本地文件', '云端文件', '即我文档', '视图库'])
+    expect(actions.map((action: { label: string }) => action.label)).toEqual(
+      selectedSource.kind === 'private_chat'
+        ? ['本地文件', '云端文件', '即我文档', '视图库', '邮件']
+        : ['本地文件', '云端文件', '即我文档', '视图库'],
+    )
     act(() => actions.find((action: { id: string }) => action.id === 'cloud').onSelect())
     const picker = renderer!.root.findByType(ArkmeComposerResourcePicker)
     act(() => { picker.props.onSelect([{ key: 'asset', recordUid: 'record', sendAtMillis: 1, asset: { fileAssetUid: 'cloud-asset', fileName: '云端文件.pdf', mimeType: 'application/pdf', size: 1, fileKind: 4 } }]); picker.props.onClose() })
