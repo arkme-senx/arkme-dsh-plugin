@@ -764,27 +764,65 @@ function DetailExtensionAvatar({ author, size = 32 }: { author: ReturnType<typeo
   return <span style={{ ...styles.extensionContextAvatarFallback, width: size, height: size }} aria-hidden>{[...name][0] ?? '?'}</span>
 }
 
-function orderedDetailExtensions(
+export function orderedDetailExtensions(
   extensions: readonly ArkmeMessageCopyLinkExtensionItem[],
   rootRecordUid: string,
 ): Array<{ item: ArkmeMessageCopyLinkExtensionItem; nested: boolean }> {
-  const newestFirst = [...extensions].sort((left, right) => right.sendAtMillis - left.sendAtMillis)
+  const byUid = new Map<string, ArkmeMessageCopyLinkExtensionItem>()
+  for (const item of extensions) byUid.set(item.recordUid, item)
+  const newestFirst = [...extensions].sort((left, right) => right.sendAtMillis - left.sendAtMillis || left.recordUid.localeCompare(right.recordUid))
   const direct = newestFirst.filter(item => item.parentRecordUid === rootRecordUid
     || (item.parentRecordUid === undefined && item.level <= 2))
   const directUids = new Set(direct.map(item => item.recordUid))
+  const childrenByParent = new Map<string, ArkmeMessageCopyLinkExtensionItem[]>()
+  for (const item of extensions) {
+    if (!item.parentRecordUid || item.parentRecordUid === rootRecordUid || item.parentRecordUid === item.recordUid) continue
+    if (!byUid.has(item.parentRecordUid)) continue
+    const list = childrenByParent.get(item.parentRecordUid)
+    if (list) list.push(item)
+    else childrenByParent.set(item.parentRecordUid, [item])
+  }
+  for (const list of childrenByParent.values()) {
+    list.sort((left, right) => left.sendAtMillis - right.sendAtMillis || left.recordUid.localeCompare(right.recordUid))
+  }
   const result: Array<{ item: ArkmeMessageCopyLinkExtensionItem; nested: boolean }> = []
   const used = new Set<string>()
-  for (const item of direct) {
-    result.push({ item, nested: false })
-    used.add(item.recordUid)
-    for (const child of newestFirst.filter(candidate => candidate.parentRecordUid === item.recordUid)) {
-      result.push({ item: child, nested: true })
-      used.add(child.recordUid)
+  const appendSubtree = (root: ArkmeMessageCopyLinkExtensionItem) => {
+    const stack: ArkmeMessageCopyLinkExtensionItem[] = []
+    const rootChildren = childrenByParent.get(root.recordUid) ?? []
+    for (let i = rootChildren.length - 1; i >= 0; i--) stack.push(rootChildren[i]!)
+    while (stack.length > 0) {
+      const current = stack.pop()!
+      if (used.has(current.recordUid)) continue
+      used.add(current.recordUid)
+      result.push({ item: current, nested: true })
+      const nextChildren = childrenByParent.get(current.recordUid) ?? []
+      for (let i = nextChildren.length - 1; i >= 0; i--) {
+        const next = nextChildren[i]!
+        if (!used.has(next.recordUid)) stack.push(next)
+      }
     }
   }
+  for (const item of direct) {
+    if (used.has(item.recordUid)) continue
+    result.push({ item, nested: false })
+    used.add(item.recordUid)
+    appendSubtree(item)
+  }
+  // Disconnected branches (parent outside loaded page): emit roots before their loaded children.
+  for (const item of newestFirst) {
+    if (used.has(item.recordUid)) continue
+    if (item.parentRecordUid && item.parentRecordUid !== item.recordUid && byUid.has(item.parentRecordUid) && !used.has(item.parentRecordUid)) continue
+    result.push({ item, nested: !directUids.has(item.recordUid) && item.level > 2 })
+    used.add(item.recordUid)
+    appendSubtree(item)
+  }
+  // Cycle-only fallback: emit remaining cyclic members deterministically without looping.
   for (const item of newestFirst) {
     if (used.has(item.recordUid)) continue
     result.push({ item, nested: !directUids.has(item.recordUid) && item.level > 2 })
+    used.add(item.recordUid)
+    appendSubtree(item)
   }
   return result
 }
@@ -871,12 +909,12 @@ function DetailExtensionContext({
   const contextError = state.kind === 'error' ? state.message : state.kind === 'success' ? state.pageError : undefined
   if (extensionCount === 0 && !thoughtReplies.hasContent && !contextError) return null
   return <section style={styles.extensionContext} aria-label={tr("快记延展列表")}>
-    {extensionCount > 0 && <div style={styles.extensionContextTitle} data-arkme-note-extension-count="true">{tr("共")}{extensionCount}{continuations.nextCursor ? '+' : ''}{tr("条延展")}</div>}
+    {extensionCount > 0 && <div style={styles.extensionContextTitle} data-arkme-note-extension-count="true">{tr("共")}{extensionCount}{(continuations.nextCursor || context?.truncated) ? '+' : ''}{tr("条延展")}</div>}
     <div style={styles.extensionContextList}>
       {thoughtReplies.hasContent && <div data-arkme-detail-scroll-anchor="original-thought">
         <RecordThoughtContent item={rootItem} embedded selectedThoughtId={selectedThoughtId} onReply={canReply ? onReplyThought : undefined}/>
       </div>}
-      {orderedDetailExtensions(extensions, context?.parentRecordUid ?? '').map(({ item: extension, nested }) => {
+      {orderedDetailExtensions(extensions, context?.parentRecordUid ?? rootItem.itemUid).map(({ item: extension, nested }) => {
       const author = detailExtensionAuthor(extension, personalSource, currentSelfProfile, sourceKind, conversationMembers)
       const timelineItem = detailExtensionTimelineItem(extension, author)
       const missingMedia = extension.mediaUnavailable === true && extension.mediaItems.length > 0
@@ -895,6 +933,7 @@ function DetailExtensionContext({
         role={rowCanReply ? 'button' : undefined} tabIndex={pendingSend || !rowCanReply ? -1 : 0} aria-pressed={rowCanReply ? selected : undefined}
         aria-label={rowCanReply ? `${tr('回复')} ${author.name}` : undefined}
         data-arkme-note-extension-item={extension.recordUid}
+        data-arkme-note-extension-depth={nested ? 'nested' : 'direct'}
         data-arkme-detail-scroll-anchor={`human:${extension.recordUid}`}
         onClick={event => { if (rowCanReply && !pendingSend && detailReplyClickAllowed(event)) onSelect(extension) }}
         onKeyDown={event => { if (rowCanReply && !pendingSend) activateDetailReplyKey(event, () => onSelect(extension)) }}>
@@ -909,7 +948,7 @@ function DetailExtensionContext({
             const replySourceAuthor = replySource ? detailExtensionAuthor(replySource, personalSource, currentSelfProfile, sourceKind, conversationMembers) : undefined
             const wholeReplyParent = replySource ? { itemUid: replySource.recordUid, senderName: replySourceAuthor!.name,
               title: replySource.title, textContent: replySource.textContent, textFormat: replySource.textFormat ?? 'plain' as const } : undefined
-            const parent = extension.thoughtReply && !replySource ? { itemUid: extension.thoughtReply.thoughtId, senderName:'Arko', title:'', textContent:extension.thoughtReply.content, textFormat:'plain' as const } : quoteThreads.store?.commentParent(rootItem, extension)
+            const parent = extension.thoughtReply && !replySource ? { itemUid: extension.thoughtReply.thoughtId, senderName:'Arko', title:'', textContent:extension.thoughtReply.content, textFormat:'plain' as const } : quoteThreads.store?.commentParent(rootItem, extension, replySourceAuthor?.name)
               ?? (extension.quote || extension.quoteState === 'unavailable' ? { itemUid: extension.parentRecordUid ?? rootItem.itemUid,
                 senderName: replySourceAuthor?.name ?? rootItem.senderName, title: '', textContent: '', ...(extension.quote ? { quote: extension.quote } : {}),
                 ...(extension.quoteState ? { quoteState: extension.quoteState } : {}) } : wholeReplyParent)

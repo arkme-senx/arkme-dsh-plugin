@@ -773,7 +773,7 @@ export class ServiceRuntime {
       '/api/v1/dsh-remote/desktops/list', '/api/v1/dsh-remote/sessions/account-list', '/api/v1/dsh-remote/workspaces/list',
     ]).has(path)) return true
     if (baseUrl === this.config.chatBaseUrl && new Set([
-      '/api/v1/chats/extensions/summaries/batch', '/api/v1/chats/records/revisions/query',
+      '/api/v1/chats/extensions/summaries/batch', '/api/v1/chats/extensions/subtree/page', '/api/v1/chats/records/revisions/query',
       '/api/v1/chats/recording-favorites/status', '/api/v1/chats/recording-favorites/page', '/api/v1/chats/recording-favorites/detail',
       '/api/v1/chats/recording-favorites/notifications/page', '/api/v1/chats/recording-favorites/notifications/summary',
       '/api/v1/chats/members/records/aggregate', '/api/v1/chat/sync/account', '/api/v1/chat/sync/session', '/api/v1/chat/sync/account-diff', '/api/v1/chat/sync/session-diff', '/api/v1/chats/list', '/api/v1/chats/display-snapshots', '/api/v1/chats/unread-snapshot', '/api/v1/chats/contacts/list', '/api/v1/chats/common-group/query',
