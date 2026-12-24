@@ -5109,6 +5109,19 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       const shareRef = stringParam(params, 'shareRef').trim()
       const launchSource = stringParam(params, 'launchSource').trim()
       const launchTeamRef = stringParam(params, 'launchTeamRef').trim()
+      const conversationSourceRef = stringParam(params, 'conversationSourceRef').trim()
+      const rawReadingDate = stringParam(params, 'readingDate').trim()
+      const isValidIsoCalendarDate = (value: string): boolean => {
+        const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value)
+        if (!match) return false
+        const y = Number(match[1])
+        const m = Number(match[2])
+        const d = Number(match[3])
+        if (m < 1 || m > 12 || d < 1 || d > 31) return false
+        const dt = new Date(Date.UTC(y, m - 1, d))
+        return dt.getUTCFullYear() === y && dt.getUTCMonth() + 1 === m && dt.getUTCDate() === d
+      }
+      const readingDate = isValidIsoCalendarDate(rawReadingDate) ? rawReadingDate : undefined
       const rawTeamHint = params.launchTeamHint && typeof params.launchTeamHint === 'object' && !Array.isArray(params.launchTeamHint)
         ? params.launchTeamHint as Record<string, unknown>
         : undefined
@@ -5182,6 +5195,16 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       if (extensionId === '' && systemSlug === '') {
         throw new ArkmePluginError('miniapp-extension-id-required', '请指定要体验的小程序 ID 或系统组件标识', false, 400)
       }
+      let conversationContext:
+        | { sourceRef: string; chatSessionUid: string; kind: 'direct' | 'group'; title: string; readingDate?: string }
+        | undefined
+      if (conversationSourceRef !== '') {
+        const resolvedConv = await service.resolveMiniAppConversationContext(conversationSourceRef)
+        conversationContext = {
+          ...resolvedConv,
+          ...(readingDate ? { readingDate } : {}),
+        }
+      }
       try {
         const opened = await miniAppDesktopRuntime.openCloud({
           ...(extensionId === '' ? {} : { extensionId }),
@@ -5190,6 +5213,7 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
           ...(shareRef === '' ? {} : { shareRef }),
           ...(launchSource === '' ? {} : { launchSource }),
           ...(launchParams === undefined ? {} : { launchParams }),
+          ...(conversationContext === undefined ? {} : { conversationContext }),
           ...(requestSignal === undefined ? {} : { signal: requestSignal }),
         })
         return sanitizeMiniAppSessionForRenderer(opened)
@@ -5244,6 +5268,111 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         return { destroyed: false }
       }
       return miniAppDesktopRuntime.destroySession(sessionId)
+    }
+    case 'miniapps.desktop.resolve-conversation-locate': {
+      if (!miniAppDesktopRuntime) {
+        throw new ArkmePluginError('miniapp-runtime-unavailable', '桌面端小程序体验运行时暂不可用', true, 503)
+      }
+      const sessionId = stringParam(params, 'sessionId').trim()
+      const verified = await miniAppDesktopRuntime.verifyBoundConversationChatRead(sessionId)
+      if (!verified) {
+        throw new ArkmePluginError('miniapp-conversation-session-required', '仅当前账号已授权 chat:read 且绑定对话的小程序会话可解析定位目标', false, 403)
+      }
+      const { context: bound, accountScope } = verified
+      const mode = stringParam(params, 'mode').trim()
+      if (mode === 'date') {
+        const date = stringParam(params, 'date').trim()
+        const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date)
+        const validCalendarDate = dateMatch !== null && (() => {
+          const y = Number(dateMatch[1])
+          const m = Number(dateMatch[2])
+          const d = Number(dateMatch[3])
+          if (m < 1 || m > 12 || d < 1 || d > 31) return false
+          const dt = new Date(Date.UTC(y, m - 1, d))
+          return dt.getUTCFullYear() === y && dt.getUTCMonth() + 1 === m && dt.getUTCDate() === d
+        })()
+        if (!validCalendarDate) {
+          throw new ArkmePluginError('miniapp-locate-date-invalid', '无效的定位日期格式', false, 400)
+        }
+        const timezone = stringParam(params, 'timezone').trim() || 'Asia/Shanghai'
+        const timezoneOffsetMillis = numberParam(params, 'timezoneOffsetMillis', 28_800_000)
+        const stats = await service.calendarChatStatistics({
+          sourceRef: bound.sourceRef,
+          timezone,
+          timezoneOffsetMillis,
+          ...(requestSignal === undefined ? {} : { signal: requestSignal }),
+        })
+        const matchedDay = stats.days.find((d) => d.bucketDate === date)
+        if (!matchedDay?.anchor) {
+          throw new ArkmePluginError('miniapp-locate-date-empty', '该日期暂无可定位的消息记录', false, 404)
+        }
+        return {
+          mode: 'date' as const,
+          date,
+          messageUid: matchedDay.anchor.recordUid,
+          sendAtMillis: matchedDay.anchor.sendAtMillis,
+          recordOwnerUserId: matchedDay.anchor.recordOwnerUserId,
+        }
+      }
+      if (mode === 'analysis_source') {
+        const scope = stringParam(params, 'scope').trim()
+        const resultId = stringParam(params, 'resultId').trim()
+        const messageSourceRef = stringParam(params, 'messageSourceRef').trim()
+        const timezone = stringParam(params, 'timezone').trim() || 'Asia/Shanghai'
+        const sender = stringParam(params, 'sender').trim() || 'all'
+        const rawFromDate = typeof params.fromDate === 'string' && params.fromDate.trim() !== '' ? params.fromDate.trim() : null
+        const rawToDate = typeof params.toDate === 'string' && params.toDate.trim() !== '' ? params.toDate.trim() : null
+        if (!resultId || !messageSourceRef) {
+          throw new ArkmePluginError('miniapp-locate-source-invalid', '缺少定位所需的快照或来源标识', false, 400)
+        }
+        if (scope === 'conversation_words') {
+          const target = await service.conversationWordsSource(
+            {
+              accountScope,
+              sourceRef: bound.sourceRef,
+              timezone,
+              fromDate: rawFromDate,
+              toDate: rawToDate,
+              sender,
+              resultId,
+              messageSourceRef,
+            },
+            requestSignal,
+          )
+          return { mode: 'analysis_source' as const, ...target }
+        }
+        if (scope === 'conversation_activity') {
+          if (typeof params.hour !== 'number' || !Number.isInteger(params.hour) || params.hour < 0 || params.hour > 23) {
+            throw new ArkmePluginError('miniapp-locate-hour-invalid', '活跃时间定位缺少合法的小时参数（0–23）', false, 400)
+          }
+          const hour = params.hour
+          let weekday: number | null = null
+          if (params.weekday !== undefined && params.weekday !== null) {
+            if (typeof params.weekday !== 'number' || !Number.isInteger(params.weekday) || params.weekday < 1 || params.weekday > 7) {
+              throw new ArkmePluginError('miniapp-locate-weekday-invalid', '活跃时间定位星期参数无效（1–7）', false, 400)
+            }
+            weekday = params.weekday
+          }
+          const target = await service.conversationActivitySource(
+            {
+              accountScope,
+              sourceRef: bound.sourceRef,
+              timezone,
+              fromDate: rawFromDate,
+              toDate: rawToDate,
+              sender,
+              resultId,
+              messageSourceRef,
+              hour,
+              weekday,
+            },
+            requestSignal,
+          )
+          return { mode: 'analysis_source' as const, ...target }
+        }
+        throw new ArkmePluginError('miniapp-locate-scope-invalid', '不支持的分析定位范围', false, 400)
+      }
+      throw new ArkmePluginError('miniapp-locate-mode-invalid', '不支持的小程序定位模式', false, 400)
     }
     case 'miniapps.desktop.resolve-contacts-target': {
       if (!miniAppDesktopRuntime) {

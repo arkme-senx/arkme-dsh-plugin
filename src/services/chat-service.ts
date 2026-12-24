@@ -7385,7 +7385,7 @@ nextPublic = next
       projectedSourceKind?: 'private_chat' | 'group_chat',
       bundle?: Record<string, unknown>,
       signal?: AbortSignal,
-      options: { prefetchHistoricalAvatars?: boolean } = {},
+      options: { prefetchHistoricalAvatars?: boolean; backgroundMediaProjection?: boolean } = {},
     ): Promise<ArkmeTimelineItem[]> {
       const items: ArkmeTimelineItem[] = []
       const historicalAvatarsToPrefetch: Array<{ ownerUserId: number; avatarRef: string }> = []
@@ -7426,8 +7426,26 @@ nextPublic = next
         const mediaRefresh = chatSessionUid !== '' && relationUid !== '' && recordOwnerUserId !== 0
           ? { kind: 'chat' as const, chatSessionUid, recordUid: uid, recordOwnerUserId, relationUid }
           : undefined
-        const contentBlocks = this.media.richContentBlocks(item, session.userId, [], undefined, mediaRefresh)
-        const extensionProjection = this.timelineExtensionProjection(item, session.userId, botProfiles)
+        const contentBlocks = this.media.richContentBlocks(
+          item,
+          session.userId,
+          [],
+          undefined,
+          mediaRefresh,
+          options.backgroundMediaProjection === true ? { background: true } : undefined,
+        )
+        const extensionSource = chatSessionUid !== ''
+          ? { kind: sourceKind ?? 'private_chat', ownerRef: chatSessionUid } as ArkmeSourceRefPayload
+          : undefined
+        const extensionProjection = this.timelineExtensionProjection(
+          item,
+          session.userId,
+          botProfiles,
+          extensionSource,
+          undefined,
+          undefined,
+          options.backgroundMediaProjection === true,
+        )
         const conversationPreview = arkmeChatConversationPreview(item, session.userId)
         const callRecord = await this.callHistory.timelineCallRecord(item, session.userId)
         const senderName = this.timelineSenderName(relation, botProfiles)
@@ -8625,7 +8643,10 @@ nextPublic = next
       const agentSource = isMe
         ? this.arko.currentUserAgentSourceFallback(session.userId, rawAgentSource)
         : rawAgentSource
-      const contentBlocks = this.media.richContentBlocks(item, session.userId, [], mediaSource)
+      const mediaRefresh = !mediaSource && source.ownerRef !== '' && relationUid !== '' && recordOwnerUserId !== 0
+        ? { kind: 'chat' as const, chatSessionUid: source.ownerRef, recordUid: uid, recordOwnerUserId, relationUid }
+        : undefined
+      const contentBlocks = this.media.richContentBlocks(item, session.userId, [], mediaSource, mediaRefresh)
       const extensionProjection = this.timelineExtensionProjection(item, session.userId, botProfiles,source,audienceKey,presentationRef)
       const senderBotPresentationRef = presentationRef(timelineSenderBotUid(relation))
       const senderName = this.timelineSenderName(relation, botProfiles)
@@ -8844,6 +8865,7 @@ nextPublic = next
     source?:ArkmeSourceRefPayload,
     audienceKey?:string,
     presentationRef?: (uid: string) => string | undefined,
+    backgroundMediaProjection = false,
   ): Pick<ArkmeTimelineItem, 'extensionParentRecordUid' | 'extensionParent'> | undefined {
     const edge = objectValue(item.extension_edge ?? item.extensionEdge)
     const quoteProjection = projectedMessageQuote(edge.quote_reply ?? item.quote_reply, item.extension_projection_state === 'unavailable' ? 'unavailable' : edge.quote_reply_state ?? item.quote_reply_state)
@@ -8884,7 +8906,14 @@ nextPublic = next
     const mediaRefresh = !mediaSource && source?.ownerRef && previewRelUid !== '' && recordOwnerUserId !== 0
       ? { kind: 'chat' as const, chatSessionUid: source.ownerRef, recordUid: previewRecordUid, recordOwnerUserId, relationUid: previewRelUid }
       : undefined
-    const contentBlocks = this.media.richContentBlocks(preview, viewerUserId,[],mediaSource,mediaRefresh)
+    const contentBlocks = this.media.richContentBlocks(
+      preview,
+      viewerUserId,
+      [],
+      mediaSource,
+      mediaRefresh,
+      backgroundMediaProjection ? { background: true } : undefined,
+    )
     const sequence = Math.trunc(numberValue(previewRelation.seq))
     const sendAtMillis = numberValue(previewRelation.attach_at ?? previewRelation.attachAt)
     return {

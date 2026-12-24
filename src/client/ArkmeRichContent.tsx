@@ -1399,7 +1399,7 @@ export function arkmeRelatedRecordingItemFromSharedRecording(item: ArkmeTimeline
     : arkmeRelatedRecordingItemFromSharedRecordingPreview(item.sharedRecording, item)
 }
 
-export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachmentNavigationKey, item, sourceRef, sourceIdentityKey, sourceDisplayName, onLongArticleUpdated, highlightMentions = false, collapseText = true, presentation = 'bubble', readOnly = false, shareWebsite, onMessageCopyLinkOpen, onMentionClick, isMentionClickable, entitySpans, onEntityMentionClick, mediaSelectionIsExplicit = false, onCallDetailOpen, onArticleOpen, onForwardDetailOpen, onStickerClick, onStickerForward, onOpenStickerAuthorProfile, onLaunchStickerWorkshop, selectionTarget }: {
+export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachmentNavigationKey, item, sourceRef, sourceIdentityKey, sourceDisplayName, onLongArticleUpdated, highlightMentions = false, collapseText = true, presentation = 'bubble', readOnly = false, shareWebsite, onMessageCopyLinkOpen, onMentionClick, isMentionClickable, entitySpans, onEntityMentionClick, mediaSelectionIsExplicit = false, onCallDetailOpen, onArticleOpen, onForwardDetailOpen, onStickerClick, onStickerForward, onOpenStickerAuthorProfile, onLaunchStickerWorkshop, onMediaRetry, selectionTarget }: {
   sessionAttachmentPreview?: boolean
   attachmentNavigationKey?:string|undefined
   item: ArkmeTimelineItem
@@ -1426,6 +1426,7 @@ export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachme
   onStickerForward?: () => void
   onOpenStickerAuthorProfile?: (author: StickerPackAuthorView) => void
   onLaunchStickerWorkshop?: (context: StickerWorkshopStarterContext) => void
+  onMediaRetry?: (block: ArkmeContentBlock, attempt: number) => void
 }) {
   useArkmeLocale()
   const selectionRef = useMessageTextSelectionTarget(arkmeMessageCopyText(item), readOnly ? undefined : (selectionTarget ?? (
@@ -1495,7 +1496,7 @@ export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachme
   const [articleOpen, setArticleOpen] = useState(false)
   const [failures, setFailures] = useState<Map<string, MediaFailure>>(() => new Map())
   const [retryVersions, setRetryVersions] = useState<Map<string, number>>(() => new Map())
-  const mediaRevision = `${sourceRef ?? ''}\0${item.itemUid}\0${String(version ?? '')}\0${blocks.map(block => `${block.mediaRef}:${block.kind}`).join(',')}`
+  const mediaRevision = `${sourceRef ?? ''}\0${item.itemUid}\0${String(version ?? '')}\0${blocks.map(block => `${block.mediaRef}:${block.thumbnailRef ?? ''}:${block.kind}`).join(',')}`
   useEffect(() => {
     setFailures(new Map())
     setRetryVersions(new Map())
@@ -1548,9 +1549,10 @@ export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachme
     setFailures(current => new Map(current).set(block.mediaRef, failure))
   }
   const retryMedia = (block: ArkmeContentBlock) => {
+    const nextAttempt = (retryVersions.get(block.mediaRef) ?? 0) + 1
     setRetryVersions(current => {
       const next = new Map(current)
-      next.set(block.mediaRef, (next.get(block.mediaRef) ?? 0) + 1)
+      next.set(block.mediaRef, nextAttempt)
       return next
     })
     setFailures(current => {
@@ -1558,6 +1560,7 @@ export function ArkmeMessageContent({ sessionAttachmentPreview = false, attachme
       next.delete(block.mediaRef)
       return next
     })
+    onMediaRetry?.(block, nextAttempt)
   }
   const openPreview = (block: ArkmeContentBlock, forceDownload = false, image?: HTMLImageElement) => {
     if (sessionAttachmentPreview && attachmentPreviewBridge()?.version === 1) {
