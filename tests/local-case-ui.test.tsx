@@ -533,12 +533,30 @@ describe('LocalRecorderPanel charging case & docked pendants workspace', () => {
     expect(mpText).not.toContain('较早固件未上报存储卡详情')
     expect(mpText).not.toContain('后台空闲')
 
-    // Pendant rail off: firmware reports zero recorders, so bays are "unpowered", never "empty".
+    // Pendant rail off (including Mux boards where usb_snapshot_valid=false sets usbScanPending=true):
+    // bays are "unpowered", never "empty" or "scanning", and up-to-date case does not misreport ineligible pendants.
     await act(async () => renderer?.unmount())
     mocks.call.mockResolvedValue(
       caseSnapshot({
         power: { externalPower: false, batteryPct: 4, batteryMv: 3300, charging: false, rail: 'off' },
+        usbScanPending: true,
         dockedPendants: [],
+        firmwarePlan: {
+          checkedAtMillis: 1_700_000_000_000,
+          environment: 'production',
+          caseAction: 'up_to_date',
+          caseAvailable: false,
+          caseCurrentDisplayVersion: '1.4.2',
+          caseTargetVersion: null,
+          caseTargetDisplayVersion: null,
+          caseReleaseId: null,
+          caseReleaseNotes: null,
+          caseReasonCode: null,
+          hasUpgradeablePendant: false,
+          hasRecoveryPendant: false,
+          allPendantsUpToDate: false,
+          errorMessage: null,
+        },
       }),
     )
     await act(async () => {
@@ -547,8 +565,11 @@ describe('LocalRecorderPanel charging case & docked pendants workspace', () => {
     const railText = JSON.stringify(renderer!.toJSON())
     expect(railText).toContain('槽位未供电')
     expect(railText).toContain('暂时无法检测在仓吊坠')
+    expect(railText).toContain('充电盒已是最新，槽位未供电暂未核对吊坠')
     expect(railText).not.toContain('未放入吊坠')
     expect(railText).not.toContain('当前未检测到在仓吊坠')
+    expect(railText).not.toContain('扫描中')
+    expect(railText).not.toContain('部分在仓吊坠暂不可升级或待核对')
 
     // Offline cached snapshot: no replayed live activity and no unclickable upgrade button; reconnect is primary.
     await act(async () => renderer?.unmount())
@@ -812,5 +833,53 @@ describe('LocalRecorderPanel charging case & docked pendants workspace', () => {
     expect(sectionOrder()).toEqual(['固件更新', '设备状态', '在仓吊坠', '设备维护'])
     expect(findButton('一键升级至最新固件').props.disabled).toBe(false)
     expect(findButton('跳转到固件更新')).toBeUndefined()
+
+    // 4. Persisted historical failed job once the case is now fullyUpToDate: cleared from UI & returns to bottom maintenance.
+    await act(async () => renderer?.unmount())
+    mocks.call.mockResolvedValue(
+      caseSnapshot({
+        displayVersion: '1.4.2',
+        firmwareVersion: '1.4.2',
+        dockedPendants: [],
+        firmwarePlan: {
+          checkedAtMillis: 1_700_000_000_000,
+          environment: 'production',
+          caseAction: 'up_to_date',
+          caseAvailable: false,
+          caseCurrentDisplayVersion: '1.4.2',
+          caseTargetVersion: null,
+          caseTargetDisplayVersion: null,
+          caseReleaseId: null,
+          caseReleaseNotes: null,
+          caseReasonCode: null,
+          hasUpgradeablePendant: false,
+          hasRecoveryPendant: false,
+          allPendantsUpToDate: true,
+          errorMessage: null,
+        },
+        upgradeJob: {
+          state: 'failed',
+          stage: 'error',
+          doNotUnplug: false,
+          progressPct: 20,
+          currentStepLabel: '充电盒固件写入失败',
+          detail: '供电不足，请接通稳定 USB 电源后重试。',
+          targetCaseDisplayVersion: '1.4.2',
+          caseDone: false,
+          pendantResults: [],
+          startedAtMillis: 1_700_000_000_000,
+          updatedAtMillis: 1_700_000_005_000,
+          errorCode: 'E8007',
+        },
+      }),
+    )
+    await act(async () => {
+      renderer = create(<LocalRecorderPanel mediaPath="/arkme-self/api/media" onClose={() => {}} onShowImports={() => {}} />)
+    })
+    expect(sectionOrder()).toEqual(['设备状态', '在仓吊坠', '设备维护'])
+    const resolvedText = JSON.stringify(renderer!.toJSON())
+    expect(resolvedText).toContain('当前已是最新正式版固件')
+    expect(resolvedText).not.toContain('充电盒固件写入失败')
+    expect(resolvedText).not.toContain('progressbar')
   })
 })

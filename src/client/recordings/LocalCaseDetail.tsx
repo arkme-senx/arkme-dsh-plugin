@@ -443,19 +443,20 @@ export function LocalCaseDetail({
 }) {
   const maintenanceRef = useRef<HTMLElement>(null)
   const redacted = Boolean(device.telemetryRedacted)
-  const scanPendingLive = !redacted && Boolean(device.usbScanPending) && device.connected
-  const scanPendingOffline = !redacted && Boolean(device.usbScanPending) && !device.connected
-  const scanPending = scanPendingLive || scanPendingOffline
   const plan = device.firmwarePlan
   const job = device.upgradeJob
   const jobRunning = job?.state === 'running'
   const offline = !device.connected
   // Production-locked cases expose identity only; storage, network and bays are unobserved, not empty.
   const identityOnly = !redacted && plan?.caseReasonCode === 'mp_mobile_ota_required'
-  // With the pendant rail off the case cannot see its bays (firmware reports zero recorders), so "empty" is unproven.
-  const railOff = !redacted && !identityOnly && device.power.rail === 'off' && device.dockedPendants.length === 0 && !scanPending
+  // With the pendant rail off the case cannot scan its bays (Mux boards also report usb_snapshot_valid=false / usbScanPending=true),
+  // so railOff takes physical precedence over scanPending.
+  const railOff = !redacted && !identityOnly && device.power.rail === 'off' && device.dockedPendants.length === 0
+  const scanPendingLive = !redacted && !railOff && Boolean(device.usbScanPending) && device.connected
+  const scanPendingOffline = !redacted && !railOff && Boolean(device.usbScanPending) && !device.connected
+  const scanPending = scanPendingLive || scanPendingOffline
   const upgradeEnabled = canTriggerUpgrade(device) && !pending
-  const fullyUpToDate = !redacted && !jobRunning && plan?.caseAction === 'up_to_date' && plan.allPendantsUpToDate
+  const fullyUpToDate = !redacted && !jobRunning && !railOff && plan?.caseAction === 'up_to_date' && plan.allPendantsUpToDate
   const hasUpgradeAvailable =
     !redacted &&
     !jobRunning &&
@@ -466,6 +467,43 @@ export function LocalCaseDetail({
           plan.caseAction === 'upgrade_uart_runtime' ||
           (plan.caseAction === 'up_to_date' && plan.hasUpgradeablePendant)),
     )
+  // A completed/failed/blocked job stays persisted in case.json; project it once against the current snapshot
+  // so stale historical failures or receipts cannot contradict an up-to-date case or trap it promoted at the top.
+  const receiptCurrent =
+    !hasUpgradeAvailable &&
+    !scanPending &&
+    !railOff &&
+    !plan?.errorMessage &&
+    plan?.caseAction === 'up_to_date' &&
+    device.dockedPendants.every(
+      p => !p.healthWarning && (p.plan?.action === 'up_to_date' || p.recoveryMode || p.plan?.action === 'recovery_required'),
+    )
+  const unresolvedDockedPendant = (candidate: CaseUpgradeJobSnapshot) =>
+    device.dockedPendants.some(
+      p =>
+        Boolean(p.healthWarning) ||
+        candidate.pendantResults.some(
+          r => r.pendantRef === p.pendantRef && (r.status === 'failed' || r.status === 'blocked' || r.status === 'unconfirmed'),
+        ),
+    )
+  const visibleJob: CaseUpgradeJobSnapshot | null =
+    !job || redacted
+      ? null
+      : job.state === 'running' || job.doNotUnplug
+        ? job
+        : job.state === 'completed'
+          ? receiptCurrent
+            ? job
+            : null
+          : fullyUpToDate ||
+              (!hasUpgradeAvailable &&
+                device.connected &&
+                !scanPending &&
+                !railOff &&
+                plan?.caseAction === 'up_to_date' &&
+                !unresolvedDockedPendant(job))
+            ? null
+            : job
   const currentVersionLabel = redacted
     ? tr('暂未读取')
     : formatVisibleVersion(device.displayVersion, device.firmwareVersion, '未知')
@@ -491,24 +529,25 @@ export function LocalCaseDetail({
 
   const firmwareTone = jobRunning
     ? 'is-running'
-    : job?.state === 'failed'
+    : visibleJob?.state === 'failed'
       ? 'is-err'
       : fullyUpToDate
         ? 'is-ok'
         : hasUpgradeAvailable
           ? 'is-upgrade'
-          : plan?.caseAction === 'require_mobile_ota_first' || job?.state === 'blocked'
+          : plan?.caseAction === 'require_mobile_ota_first' || visibleJob?.state === 'blocked'
             ? 'is-warn'
             : 'is-muted'
-  const firmwareIcon: IconName = fullyUpToDate || (plan?.caseAction === 'up_to_date' && !hasUpgradeAvailable)
-    ? 'check'
-    : job?.state === 'failed'
+  const firmwareIcon: IconName =
+    visibleJob?.state === 'failed'
       ? 'alert'
-      : plan?.caseAction === 'require_mobile_ota_first'
-        ? 'phone'
-        : hasUpgradeAvailable || jobRunning
-          ? 'upgrade'
-          : 'refresh'
+      : fullyUpToDate || (plan?.caseAction === 'up_to_date' && !hasUpgradeAvailable)
+        ? 'check'
+        : plan?.caseAction === 'require_mobile_ota_first'
+          ? 'phone'
+          : hasUpgradeAvailable || jobRunning
+            ? 'upgrade'
+            : 'refresh'
 
   const firmwareTitle = jobRunning
     ? tr(plan?.caseAction === 'up_to_date' ? '正在升级在仓吊坠' : '正在升级至最新正式版')
@@ -522,13 +561,15 @@ export function LocalCaseDetail({
           ? tr('支持电脑 USB 一键升级至最新正式版')
           : plan?.caseAction === 'up_to_date' && plan.hasUpgradeablePendant
             ? tr('在仓吊坠有可用新固件')
-            : plan?.caseAction === 'up_to_date' && scanPendingLive
-              ? tr('充电盒已是最新，正在扫描在仓吊坠')
-              : plan?.caseAction === 'up_to_date' && scanPendingOffline
-                ? tr('充电盒已是最新，上次在仓扫描未完成')
-                : plan?.caseAction === 'up_to_date'
-                  ? tr('充电盒已是最新，部分在仓吊坠暂不可升级或待核对')
-                  : tr('暂未获取到可升级固件')
+            : plan?.caseAction === 'up_to_date' && railOff
+              ? tr('充电盒已是最新，槽位未供电暂未核对吊坠')
+              : plan?.caseAction === 'up_to_date' && scanPendingLive
+                ? tr('充电盒已是最新，正在扫描在仓吊坠')
+                : plan?.caseAction === 'up_to_date' && scanPendingOffline
+                  ? tr('充电盒已是最新，上次在仓扫描未完成')
+                  : plan?.caseAction === 'up_to_date'
+                    ? tr('充电盒已是最新，部分在仓吊坠暂不可升级或待核对')
+                    : tr('暂未获取到可升级固件')
   const firmwareDescription = jobRunning
     ? tr('正在自动完成固件升级与核验，完成前请保持 USB 连接与供电。')
     : plan?.errorMessage
@@ -545,13 +586,15 @@ export function LocalCaseDetail({
             ? tr('充电盒已是最新版本，点击即可通过 USB 逐台升级在仓吊坠。')
             : fullyUpToDate
               ? tr(device.dockedPendants.length > 0 ? '充电盒与在仓吊坠均无需更新。' : '充电盒已是最新正式版，无需更新。')
-              : plan?.caseAction === 'up_to_date' && scanPendingLive
-                ? tr('充电盒正在完成槽位扫描，请保持吊坠在仓并稍后点击「刷新状态」获取完整吊坠状态。')
-                : plan?.caseAction === 'up_to_date' && scanPendingOffline
-                  ? tr('上次连接时充电盒尚未完成在仓吊坠扫描，请重新连接 USB 后点击「刷新状态」。')
-                  : plan?.caseAction === 'up_to_date'
-                    ? tr('充电盒已是最新版本，但部分在仓吊坠暂未满足升级条件或处于恢复模式，请查看下方吊坠列表。')
-                    : tr('点击「刷新状态」重新检查云端最新正式版固件。')
+              : plan?.caseAction === 'up_to_date' && railOff
+                ? tr('充电盒已是最新正式版。当前槽位未供电，接通电源后点击「刷新状态」即可核对在仓吊坠。')
+                : plan?.caseAction === 'up_to_date' && scanPendingLive
+                  ? tr('充电盒正在完成槽位扫描，请保持吊坠在仓并稍后点击「刷新状态」获取完整吊坠状态。')
+                  : plan?.caseAction === 'up_to_date' && scanPendingOffline
+                    ? tr('上次连接时充电盒尚未完成在仓吊坠扫描，请重新连接 USB 后点击「刷新状态」。')
+                    : plan?.caseAction === 'up_to_date'
+                      ? tr('充电盒已是最新版本，但部分在仓吊坠暂未满足升级条件或处于恢复模式，请查看在仓吊坠列表。')
+                      : tr('点击「刷新状态」重新检查云端最新正式版固件。')
 
   const restrictedReasonCode = plan?.caseReasonCode
   const restrictedTitle = isEnvironmentRestrictionCode(restrictedReasonCode)
@@ -579,23 +622,15 @@ export function LocalCaseDetail({
         : tr('扫描未完成')
       : `${pendantCount} / ${CASE_BAY_COUNT}`
 
-  const progressPct = job ? Math.max(0, Math.min(100, Math.round(job.progressPct))) : 0
-  const activeStepIdx = job ? upgradeStageIndex(job.stage) : 0
+  const progressPct = visibleJob ? Math.max(0, Math.min(100, Math.round(visibleJob.progressPct))) : 0
+  const activeStepIdx = visibleJob ? upgradeStageIndex(visibleJob.stage) : 0
   const milestones = [tr('核验下载'), tr('写入充电盒'), tr('重启确认'), tr('完成核验')]
-  // A completed job is persisted with the case; its receipt only applies while the current snapshot still closes that loop.
-  const receiptCurrent =
-    !hasUpgradeAvailable &&
-    !scanPending &&
-    !plan?.errorMessage &&
-    plan?.caseAction === 'up_to_date' &&
-    device.dockedPendants.every(
-      p => !p.healthWarning && (p.plan?.action === 'up_to_date' || p.recoveryMode || p.plan?.action === 'recovery_required'),
-    )
   // Only offer the primary action when it can run now or is merely waiting on a short-lived lock.
   const showUpgradeAction = hasUpgradeAvailable && !offline
   // Routine firmware maintenance sits at the bottom so everyday status & bays stay on top;
   // active/unsafe/failed jobs promote directly under the hero so progress & do-not-unplug never scroll out of view.
-  const firmwarePromoted = jobRunning || Boolean(job?.doNotUnplug) || job?.state === 'failed' || job?.state === 'blocked'
+  const firmwarePromoted =
+    jobRunning || Boolean(visibleJob?.doNotUnplug) || visibleJob?.state === 'failed' || visibleJob?.state === 'blocked'
   const showHeroUpdateJump = !redacted && !firmwarePromoted && hasUpgradeAvailable && !offline
   const heroUpdateJumpLabel =
     caseUpgradeAvailable && targetVersionLabel
@@ -648,28 +683,28 @@ export function LocalCaseDetail({
         )}
       </div>
 
-      {job && job.state === 'completed' && receiptCurrent && (
+      {visibleJob && visibleJob.state === 'completed' && (
         <div className="arkme-case-verified-receipt" role="status">
           <div className="arkme-case-verified-receipt-line">
             <span className="arkme-case-receipt-icon" aria-hidden="true">
               <CaseIcon name="check" size={12} />
             </span>
-            <strong>{job.currentStepLabel}</strong>
-            <span>{formatCompletionDetail(job, device.dockedPendants.length)}</span>
+            <strong>{visibleJob.currentStepLabel}</strong>
+            <span>{formatCompletionDetail(visibleJob, device.dockedPendants.length)}</span>
           </div>
-          <JobPendantList job={job} />
+          <JobPendantList job={visibleJob} />
         </div>
       )}
 
-      {job && job.state !== 'completed' && (
-        <div className={`arkme-case-job is-${job.state}`} role="status">
-          {job.doNotUnplug && (
+      {visibleJob && visibleJob.state !== 'completed' && (
+        <div className={`arkme-case-job is-${visibleJob.state}`} role="status">
+          {visibleJob.doNotUnplug && (
             <p role="alert" className="arkme-case-danger-banner">
               <CaseIcon name="plug" size={15} />
               <span>{tr('升级进行中，请勿拔出 USB 数据线或断开电源')}</span>
             </p>
           )}
-          {job.state === 'running' && (
+          {visibleJob.state === 'running' && (
             <ol className="arkme-case-stepper" aria-hidden="true">
               {milestones.map((label, idx) => (
                 <li key={label} className={idx < activeStepIdx ? 'is-done' : idx === activeStepIdx ? 'is-active' : 'is-todo'}>
@@ -682,11 +717,11 @@ export function LocalCaseDetail({
             </ol>
           )}
           <div className="arkme-case-job-head">
-            <strong>{job.currentStepLabel}</strong>
+            <strong>{visibleJob.currentStepLabel}</strong>
             <span className="arkme-case-job-pct">{progressPct}%</span>
           </div>
           <div
-            className={`arkme-case-progress-track is-${job.state}`}
+            className={`arkme-case-progress-track is-${visibleJob.state}`}
             role="progressbar"
             aria-label={tr('固件升级进度')}
             aria-valuemin={0}
@@ -695,8 +730,8 @@ export function LocalCaseDetail({
           >
             <div className="arkme-case-progress-fill" style={{ width: `${progressPct}%` }} />
           </div>
-          <p className="arkme-case-job-detail">{formatCompletionDetail(job, device.dockedPendants.length)}</p>
-          <JobPendantList job={job} />
+          <p className="arkme-case-job-detail">{formatCompletionDetail(visibleJob, device.dockedPendants.length)}</p>
+          <JobPendantList job={visibleJob} />
         </div>
       )}
     </>

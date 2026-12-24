@@ -3047,7 +3047,7 @@ USB 固件升级|USB firmware upgrade
 暂未升级|Not upgraded yet
 待重新核对|Needs re-check
 充电盒已是最新，部分在仓吊坠暂不可升级或待核对|Charging case is up to date; some docked pendants cannot be upgraded or need re-check
-充电盒已是最新版本，但部分在仓吊坠暂未满足升级条件或处于恢复模式，请查看下方吊坠列表。|The charging case is up to date, but some docked pendants are not yet eligible or are in recovery mode. Check the pendant list below.
+充电盒已是最新版本，但部分在仓吊坠暂未满足升级条件或处于恢复模式，请查看在仓吊坠列表。|The charging case is up to date, but some docked pendants are not yet eligible or are in recovery mode. Check the docked pendants list.
 请通过即我手机 App 更新充电盒|Update charging case in the Arkme mobile app
 当前充电盒启用了硬件安全保护，请打开即我手机 App 通过蓝牙完成固件更新。|Hardware security protection is enabled on this charging case. Please update its firmware over Bluetooth in the Arkme mobile app.
 未检测到存储卡，请确认存储卡已插紧|No SD card detected. Make sure the SD card is firmly inserted.
@@ -3139,6 +3139,8 @@ USB 供电正常|USB power connected
 吊坠可更新|Pendant update
 有新固件|Update available
 跳转到固件更新|Jump to firmware update
+充电盒已是最新，槽位未供电暂未核对吊坠|Charging case is up to date; slots are unpowered so pendants were not checked
+充电盒已是最新正式版。当前槽位未供电，接通电源后点击「刷新状态」即可核对在仓吊坠。|The charging case is on the latest release. Connect power to restore slot power, then click "Refresh status" to check docked pendants.
 执行|Run
 思考|Think
 自动|Auto
