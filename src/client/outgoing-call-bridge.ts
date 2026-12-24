@@ -1,4 +1,6 @@
+// PARITY_SPEC: docs/feature-parity/desktop-video-call-resilience.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { tr } from './locale.js'
+import type { CallWindowBridge } from './native-call-window.js'
 // The pinned desktop-call bundle still speaks this legacy wire protocol.
 // Compose the identifier so it remains a compatibility detail rather than Arkme product identity.
 export const DESKTOP_CALL_CHANNEL = `jot${'mo'}-desktop-call`
@@ -7,7 +9,7 @@ const DESKTOP_CALL_HOST_KEY = `__JOT${'MO'}_DESKTOP_CALL_HOST__`
 const BRIDGE_EVENT_TYPES = new Set([
   'im_ready', 'im_kicked',
   'ready', 'state', 'incoming', 'calling', 'begin', 'end', 'user_reject', 'user_no_response',
-  'user_line_busy', 'not_connected', 'permission_denied', 'fatal_error',
+  'user_line_busy', 'not_connected', 'permission_denied', 'fatal_error', 'media_tainted',
   'toggle_fullscreen_request', 'toggle_compact_mode_request', 'hide_window_request',
   'media_permission_request', 'diag',
 ])
@@ -146,15 +148,84 @@ function permissionMessage(error: unknown, label: string): string {
   return tr("{v0}不可用", { v0: label })
 }
 
+export interface DesktopCallMediaPermissionEnv {
+  nativeBridge?: Pick<CallWindowBridge, 'requestMediaPermissions'> | null
+  isMacOS?: boolean
+}
+
+function detectMacOS(): boolean {
+  if (typeof navigator === 'undefined') return false
+  const uaDataPlatform = (navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData?.platform
+  if (typeof uaDataPlatform === 'string' && uaDataPlatform !== '') return /mac/i.test(uaDataPlatform)
+  const platform = typeof navigator.platform === 'string' ? navigator.platform : ''
+  const userAgent = typeof navigator.userAgent === 'string' ? navigator.userAgent : ''
+  return /mac/i.test(platform) || /macintosh|mac os x/i.test(userAgent)
+}
+
+function resolveNativeCallBridge(): CallWindowBridge | undefined {
+  if (typeof window === 'undefined') return undefined
+  return (window as Window & { arkmeCallWindow?: CallWindowBridge }).arkmeCallWindow
+}
+
+function nativeCameraDeniedMessage(status: string): string {
+  if (status === 'restricted') return tr('系统限制了摄像头权限，已关闭本地画面继续通话')
+  return tr('未获得摄像头权限，已关闭本地画面继续通话')
+}
+
 export async function requestDesktopCallMediaPermissions(
   request: DesktopCallMediaRequest,
   mediaDevices: MediaDevicesLike = navigator.mediaDevices,
+  env: DesktopCallMediaPermissionEnv = {},
 ): Promise<DesktopCallMediaPermissionResult> {
   let microphoneGranted = !request.microphone
   let cameraGranted = !request.camera
   let microphoneStatus = request.microphone ? 'denied' : 'not-requested'
   let cameraStatus = request.camera ? 'denied' : 'not-requested'
   const messages: string[] = []
+  const nativeBridge = env.nativeBridge === undefined ? resolveNativeCallBridge() : (env.nativeBridge ?? undefined)
+  const isMacOS = env.isMacOS ?? detectMacOS()
+
+  if (nativeBridge && typeof nativeBridge.requestMediaPermissions === 'function') {
+    try {
+      const nativeResult = await nativeBridge.requestMediaPermissions({
+        camera: request.camera,
+        microphone: request.microphone,
+      })
+      if (nativeResult && nativeResult.supported === true) {
+        if (request.microphone) {
+          microphoneGranted = nativeResult.microphoneGranted === true
+          microphoneStatus = typeof nativeResult.microphoneStatus === 'string' && nativeResult.microphoneStatus !== ''
+            ? nativeResult.microphoneStatus
+            : (microphoneGranted ? 'granted' : 'denied')
+          if (!microphoneGranted) {
+            messages.push(tr('{v0}权限未授权', { v0: '麦克风' }))
+          }
+        }
+        if (request.camera) {
+          cameraGranted = nativeResult.cameraGranted === true
+          cameraStatus = typeof nativeResult.cameraStatus === 'string' && nativeResult.cameraStatus !== ''
+            ? nativeResult.cameraStatus
+            : (cameraGranted ? 'granted' : 'denied')
+          if (!cameraGranted && (microphoneGranted || !request.microphone)) {
+            messages.push(nativeCameraDeniedMessage(cameraStatus))
+          }
+        }
+        return {
+          requestId: request.requestId,
+          cameraRequested: request.camera,
+          microphoneRequested: request.microphone,
+          cameraGranted,
+          microphoneGranted,
+          cameraStatus,
+          microphoneStatus,
+          granted: microphoneGranted,
+          message: messages.join('；'),
+        }
+      }
+    } catch {
+      // Fall back to standard WebRTC media probing if the native IPC bridge is unavailable.
+    }
+  }
 
   if (request.microphone) {
     try {
@@ -165,12 +236,27 @@ export async function requestDesktopCallMediaPermissions(
     } catch (error) { messages.push(permissionMessage(error, '麦克风')) }
   }
   if (request.camera) {
-    try {
-      const stream = await mediaDevices.getUserMedia({ audio: false, video: true })
-      stream.getTracks().forEach(track => { track.stop() })
-      cameraGranted = true
-      cameraStatus = 'granted'
-    } catch (error) { messages.push(permissionMessage(error, '摄像头')) }
+    // Legacy macOS Electron clients (<= 3.0.50) lack com.apple.security.device.camera, causing
+    // getUserMedia({ video: true }) to resolve with a 0-frame track that deadlocks TRTC on Call #2.
+    // Skip local camera acquisition while keeping VIDEO_CALL signaling intact so peer video still works.
+    if (nativeBridge && isMacOS && typeof nativeBridge.requestMediaPermissions !== 'function') {
+      cameraGranted = false
+      cameraStatus = 'unsupported-client'
+      if (microphoneGranted || !request.microphone) {
+        messages.push(tr('当前桌面端版本需更新才能开启摄像头，已关闭本地画面继续通话'))
+      }
+    } else {
+      try {
+        const stream = await mediaDevices.getUserMedia({ audio: false, video: true })
+        stream.getTracks().forEach(track => { track.stop() })
+        cameraGranted = true
+        cameraStatus = 'granted'
+      } catch (error) {
+        if (microphoneGranted || !request.microphone) {
+          messages.push(permissionMessage(error, '摄像头'))
+        }
+      }
+    }
   }
 
   return {

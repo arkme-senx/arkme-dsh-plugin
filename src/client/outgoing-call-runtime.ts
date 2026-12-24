@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/desktop-video-call-resilience.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { tr } from './locale.js'
 import type {
   ArkmeOutgoingCallFailureCode,
@@ -26,7 +27,7 @@ export interface OutgoingCallRuntimeSnapshot {
   phase: OutgoingCallPhase
   assetBasePath: string
   callRequestId: string
-  frameId?: string
+  frameId?: string | undefined
   displayName: string
   mediaType: ArkmeOutgoingCallMediaType
   statusText: string
@@ -79,6 +80,7 @@ const DIAG_PREFIX = 'ArkmeCallDiag'
 const HOST_DIAG_LABEL_PATTERNS = [
   'api_', 'bridge_', 'iframe_engine_', 'iframe_handle_message', 'iframe_post_to_flutter', 'iframe_local_terminal',
   'iframe_start_outgoing_call', 'iframe_finalize', 'iframe_reset_runtime_state', 'iframe_destroy_engine',
+  'iframe_camera_', 'iframe_ensure_local_media_', 'media_tainted',
   'cancel_', 'call_start_', 'state_terminal_', 'finish', 'hide_terminal_overlay', 'schedule_finish', 'release_lease', 'heartbeat_', 'media_permission',
   'flush_', 'start_', 'resolve_intent', 'tool_intent', 'frame_attached',
 ]
@@ -127,6 +129,7 @@ export class OutgoingCallRuntime {
   private receiverBootstrap: ArkmeCallReceiverPrepareResult['bootstrap'] | undefined
   private imUserId: string | undefined
   private imKicked = false
+  private engineTainted = false
   private receiverReady = false
   private receiverError = ''
   private receiverRetryTimer: ReturnType<typeof globalThis.setTimeout> | undefined
@@ -158,6 +161,7 @@ export class OutgoingCallRuntime {
     const generation = ++this.generation
     this.receiverError = ''
     this.receiverReady = false
+    this.engineTainted = false
     this.bootstrapSent = false
     this.callSent = false
     this.receiverBootstrap = undefined
@@ -179,15 +183,31 @@ export class OutgoingCallRuntime {
     }
   }
 
+  private quarantineListeningFrame(reason: string): void {
+    this.diag('quarantine_listening_frame', { reason })
+    this.generation += 1
+    this.clearReceiverTimers()
+    if (this.frame !== null) sendDesktopCallCommand(this.frame, 'logout')
+    this.receiverBootstrap = undefined
+    this.receiverReady = false
+    this.engineTainted = false
+    this.bootstrapSent = false
+    this.callSent = false
+    this.frame = null
+    this.update({ phase: 'idle', visible: false, retainFrame: false, callRequestId: '', frameId: undefined, statusText: '', error: '' })
+    void this.startReceiver()
+  }
+
   private receiverFailed(message: string): void {
     this.generation += 1
     this.clearReceiverTimers()
     if (this.frame !== null) sendDesktopCallCommand(this.frame, 'logout')
     this.receiverBootstrap = undefined
     this.receiverReady = false
+    this.engineTainted = false
     this.bootstrapSent = false
     this.receiverError = message
-    this.update({ phase: 'idle', visible: false, retainFrame: false, callRequestId: '', error: message })
+    this.update({ phase: 'idle', visible: false, retainFrame: false, callRequestId: '', frameId: undefined, error: message })
     if (!this.imKicked && this.receiverUserId !== undefined && this.unregisterReceiver !== undefined) {
       this.receiverRetryTimer = this.startTimeout(() => { void this.startReceiver() }, 30_000)
     }
@@ -207,7 +227,7 @@ export class OutgoingCallRuntime {
   }
 
   private async receiveIncoming(message: DesktopCallBridgeEvent): Promise<void> {
-    if (this.snapshot.phase !== 'listening' || !this.receiverReady) return
+    if (this.snapshot.phase !== 'listening' || !this.receiverReady || this.engineTainted) return
     const generation = this.generation
     const callRequestId = this.snapshot.callRequestId
     this.receiverReady = false
@@ -318,6 +338,14 @@ export class OutgoingCallRuntime {
       return
     }
     if (this.snapshot.phase === 'idle') return
+    if (message.type === 'media_tainted') {
+      this.engineTainted = true
+      this.diag('media_tainted', { reason: message.reason, message: message.message })
+      if (this.snapshot.phase === 'listening') {
+        this.quarantineListeningFrame(message.reason ?? 'media_tainted')
+      }
+      return
+    }
     if (message.type === 'im_kicked') {
       this.imKicked = true
       this.clearReceiverTimers()
@@ -402,6 +430,7 @@ export class OutgoingCallRuntime {
       return
     }
     if (message.type === 'fatal_error') {
+      this.engineTainted = true
       if (this.snapshot.phase === 'listening') { this.receiverFailed(message.message ?? '通话连接已中断'); return }
       void this.finish('call-engine-failed', message.message ?? '呼叫引擎启动失败')
       return
@@ -474,6 +503,7 @@ export class OutgoingCallRuntime {
     this.unregisterReceiver?.()
     this.unregisterReceiver = undefined
     this.receiverReady = false
+    this.engineTainted = false
     this.receiverBootstrap = undefined
     this.receiverUserId = undefined
     this.receiverScope = undefined
@@ -524,9 +554,10 @@ export class OutgoingCallRuntime {
     this.claiming = false
     this.claimEpoch += 1
     this.clearReceiverTimers()
-    const reuseIM = this.snapshot.phase === 'listening' && this.receiverReady && this.frame !== null
+    const reuseIM = !this.engineTainted && this.snapshot.phase === 'listening' && this.receiverReady && this.frame !== null
     if (!reuseIM) {
       this.receiverReady = false
+      this.engineTainted = false
       this.receiverBootstrap = undefined
       if (this.snapshot.phase === 'listening') {
         if (this.frame !== null) sendDesktopCallCommand(this.frame, 'logout')
@@ -666,6 +697,7 @@ export class OutgoingCallRuntime {
         return
       }
       if (phase !== 'bootstrapping' && phase !== 'calling') return
+      this.engineTainted = true
       this.diag('call_start_fallback_fire', { callRequestId, phase })
       void this.finish('call-cancelled', '通话已结束')
     }, delayMs)
@@ -745,10 +777,15 @@ export class OutgoingCallRuntime {
       intentId: intent.intentId, claimToken: intent.claimToken, status: 'failed', code, message,
     }).catch(() => undefined)
     if (generation !== this.generation) return
-    const keepIM = this.receiverReady && !this.imKicked && this.receiverUserId !== undefined && this.frame !== null
-    if (!keepIM && this.frame !== null) sendDesktopCallCommand(this.frame, 'logout')
     await this.releaseLease()
     if (generation !== this.generation) return
+    // Re-evaluate after async lease release so any media_tainted arriving during release triggers rebuild.
+    const keepIM = !this.engineTainted && this.receiverReady && !this.imKicked && this.receiverUserId !== undefined && this.frame !== null
+    if (!keepIM && this.frame !== null) sendDesktopCallCommand(this.frame, 'logout')
+    if (!keepIM) {
+      this.engineTainted = false
+      this.receiverReady = false
+    }
     this.prepared = undefined
     this.bootstrapSent = keepIM
     this.callSent = false
@@ -758,7 +795,7 @@ export class OutgoingCallRuntime {
       return
     }
     this.update({
-      visible: false, retainFrame: false, phase: 'idle', callRequestId: '', displayName: '', mediaType: 'audio',
+      visible: false, retainFrame: false, phase: 'idle', callRequestId: '', frameId: undefined, displayName: '', mediaType: 'audio',
       statusText: '', error: '', compact: false, fullscreen: false,
     })
     this.diag('finish_done', { code, message, settled })

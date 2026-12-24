@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { OutgoingCallRuntime } from '../src/client/outgoing-call-runtime.js'
 import { OutgoingCallUiController } from '../src/client/outgoing-call-ui-controller.js'
+import { connectNativeCallWindow, type CallWindowBridge } from '../src/client/native-call-window.js'
 
 const receiver = { accountUserId: 42, bootstrap: { sdkAppId: 123, userId: 'me', userSig: 'receiver-secret', nickName: '我', avatar: '', outgoingOnly: false } }
 const outgoing = { callRequestId: 'outgoing', displayName: '小林', bootstrap: { ...receiver.bootstrap, outgoingOnly: true },
@@ -189,5 +190,147 @@ describe('desktop incoming call lifecycle', () => {
     api.mockClear()
     await runtime.pollToolIntent()
     expect(api).toHaveBeenCalledWith('calls.outgoing.intent.claim', undefined)
+  })
+
+  it('quarantines and rebuilds the native call view after media_tainted instead of reusing a deadlocked engine', async () => {
+    const { runtime, controller, api } = setup()
+    let listener: ((id: string, event: string, value: string) => void) | undefined
+    const bridge: CallWindowBridge = {
+      sync: vi.fn(),
+      release: vi.fn(),
+      command: vi.fn(),
+      listen: vi.fn(cb => { listener = cb; return () => { listener = undefined } }),
+    }
+    const disconnect = connectNativeCallWindow(runtime, bridge)
+    try {
+      await settle()
+      const firstFrameId = runtime.getSnapshot().frameId!
+      expect(firstFrameId).toBeTruthy()
+      listener?.(firstFrameId, 'loaded', '')
+      listener?.(firstFrameId, 'message', JSON.stringify({ type: 'ready' }))
+      await settle()
+      expect(runtime.getSnapshot().phase).toBe('listening')
+
+      controller.request({ sourceRef: 'private-ref', displayName: '小林', mediaType: 'video' })
+      await settle()
+      listener?.(firstFrameId, 'message', JSON.stringify({ type: 'calling' }))
+      listener?.(firstFrameId, 'message', JSON.stringify({ type: 'media_tainted', reason: 'camera_open_timeout' }))
+      listener?.(firstFrameId, 'message', JSON.stringify({ type: 'end' }))
+      await vi.advanceTimersByTimeAsync(700)
+      await settle()
+
+      expect(bridge.command).toHaveBeenCalledWith(firstFrameId, 'logout', {})
+      expect(bridge.release).toHaveBeenCalledWith(firstFrameId)
+      const secondFrameId = runtime.getSnapshot().frameId!
+      expect(secondFrameId).toBeTruthy()
+      expect(secondFrameId).not.toBe(firstFrameId)
+      expect(runtime.getSnapshot().phase).toBe('listening')
+      expect(api.mock.calls.filter(([op]) => op === 'calls.receiver.prepare').length).toBeGreaterThanOrEqual(2)
+    } finally { disconnect() }
+  })
+
+  it('quarantines a reused IM frame when call_start_fallback fires', async () => {
+    const { runtime, controller } = setup()
+    const target = await ready(runtime)
+    const firstFrameId = runtime.getSnapshot().frameId
+    controller.request({ sourceRef: 'private-ref', displayName: '小林', mediaType: 'video' })
+    await settle()
+    expect(target.commands().map(command => command.type)).toEqual(['bootstrap', 'call'])
+
+    await vi.advanceTimersByTimeAsync(35_001)
+    await settle()
+
+    expect(target.commands().some(command => command.type === 'logout')).toBe(true)
+    expect(runtime.getSnapshot().frameId).not.toBe(firstFrameId)
+    expect(runtime.getSnapshot().phase).toBe('listening')
+  })
+
+  it('immediately quarantines and rebuilds a listening frame if late media_tainted arrives after hangup', async () => {
+    const { runtime } = setup()
+    let listener: ((id: string, event: string, value: string) => void) | undefined
+    const bridge: CallWindowBridge = {
+      sync: vi.fn(),
+      release: vi.fn(),
+      command: vi.fn(),
+      listen: vi.fn(cb => { listener = cb; return () => { listener = undefined } }),
+    }
+    const disconnect = connectNativeCallWindow(runtime, bridge)
+    try {
+      await settle()
+      const firstFrameId = runtime.getSnapshot().frameId!
+      listener?.(firstFrameId, 'loaded', '')
+      listener?.(firstFrameId, 'message', JSON.stringify({ type: 'ready' }))
+      await settle()
+      expect(runtime.getSnapshot().phase).toBe('listening')
+
+      listener?.(firstFrameId, 'message', JSON.stringify({ type: 'media_tainted', reason: 'camera_open_timeout' }))
+      await settle()
+
+      expect(bridge.command).toHaveBeenCalledWith(firstFrameId, 'logout', {})
+      expect(bridge.release).toHaveBeenCalledWith(firstFrameId)
+      expect(runtime.getSnapshot().frameId).not.toBe(firstFrameId)
+      expect(runtime.getSnapshot().phase).toBe('listening')
+    } finally { disconnect() }
+  })
+
+  it('re-evaluates keepIM after releaseLease resolves when media_tainted arrives mid-release', async () => {
+    const releaseDeferred = deferred<unknown>()
+    const { runtime, controller, api } = setup()
+    api.mockImplementation(async (operation: string): Promise<unknown> => {
+      if (operation === 'calls.receiver.prepare') return structuredClone(receiver)
+      if (operation === 'calls.outgoing.prepare') return structuredClone(outgoing)
+      if (operation === 'calls.outgoing.release') return releaseDeferred.promise
+      return undefined
+    })
+    let listener: ((id: string, event: string, value: string) => void) | undefined
+    const bridge: CallWindowBridge = {
+      sync: vi.fn(),
+      release: vi.fn(),
+      command: vi.fn(),
+      listen: vi.fn(cb => { listener = cb; return () => { listener = undefined } }),
+    }
+    const disconnect = connectNativeCallWindow(runtime, bridge)
+    try {
+      await settle()
+      const firstFrameId = runtime.getSnapshot().frameId!
+      listener?.(firstFrameId, 'loaded', '')
+      listener?.(firstFrameId, 'message', JSON.stringify({ type: 'ready' }))
+      await settle()
+      expect(runtime.getSnapshot().phase).toBe('listening')
+
+      controller.request({ sourceRef: 'private-ref', displayName: '小林', mediaType: 'video' })
+      await settle()
+      listener?.(firstFrameId, 'message', JSON.stringify({ type: 'calling' }))
+      listener?.(firstFrameId, 'message', JSON.stringify({ type: 'end' }))
+      // Advance past the 650ms finish delay so finish() starts awaiting calls.outgoing.release.
+      await vi.advanceTimersByTimeAsync(700)
+      await settle()
+      expect(api).toHaveBeenCalledWith('calls.outgoing.release', expect.anything())
+      expect(bridge.release).not.toHaveBeenCalled()
+
+      // Late media_tainted arrives while releaseLease is still pending.
+      listener?.(firstFrameId, 'message', JSON.stringify({ type: 'media_tainted', reason: 'camera_open_timeout' }))
+      releaseDeferred.resolve({})
+      await settle()
+
+      expect(bridge.command).toHaveBeenCalledWith(firstFrameId, 'logout', {})
+      expect(bridge.release).toHaveBeenCalledWith(firstFrameId)
+      expect(runtime.getSnapshot().frameId).not.toBe(firstFrameId)
+      expect(runtime.getSnapshot().phase).toBe('listening')
+    } finally { disconnect() }
+  })
+
+  it('ignores incoming invitations on a tainted receiver while quarantine rebuild is in progress', async () => {
+    const { runtime, api } = setup()
+    await ready(runtime)
+    const firstFrameId = runtime.getSnapshot().frameId!
+    // Trigger media_tainted while listening: immediately quarantines and starts a new receiver (not ready yet).
+    runtime.handleBridgeMessage({ type: 'media_tainted', reason: 'camera_open_timeout' })
+    runtime.handleBridgeMessage({ type: 'incoming', callerName: '来电用户', mediaType: 'video' })
+    await settle()
+    expect(api).not.toHaveBeenCalledWith('calls.receiver.claim', expect.anything())
+    expect(runtime.getSnapshot().frameId).not.toBe(firstFrameId)
+    expect(runtime.getSnapshot().phase).toBe('listening')
+    expect(runtime.getSnapshot().visible).toBe(false)
   })
 })
