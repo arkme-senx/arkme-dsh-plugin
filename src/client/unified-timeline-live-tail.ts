@@ -41,7 +41,10 @@ export function projectCommittedChatMessage(
   if (!change) return item
   // A canonical access restriction must be cleared by a fresh authorized timeline read.
   if (change.item && item.status === 0 && item.quickNoteDetailsSupported === false) return item
-  if (change.version !== 0 && (item.recordVersion ?? item.version ?? 0) > change.version) return item
+  const changeVersion = change.version !== 0
+    ? change.version
+    : (change.item ? (change.item.recordVersion ?? change.item.version ?? 0) : 0)
+  if (changeVersion !== 0 && (item.recordVersion ?? item.version ?? 0) > changeVersion) return item
   if (change.item && change.item.messageActionsV2 === undefined && item.messageActionsV2 === true) {
     let projected = committedBodiesWithConfirmedActions.get(change.item)
     if (projected === undefined) {
@@ -55,24 +58,31 @@ export function projectCommittedChatMessage(
 
 export function projectCommittedChatItems(
   items: readonly ArkmeTimelineItem[],
-  changes: ReadonlyMap<string, ChatSyncProjection['changes'][number]>,
+  changes?: ReadonlyMap<string, ChatSyncProjection['changes'][number]>,
   removedItemKeys?: ReadonlySet<string>,
 ): ArkmeTimelineItem[] {
+  if (!changes?.size && !removedItemKeys?.size) return items as ArkmeTimelineItem[]
+  let changed = false
   const next: ArkmeTimelineItem[] = []
   for (const raw of items) {
-    if (removedItemKeys?.size && raw.timelineItemKey && removedItemKeys.has(raw.timelineItemKey)) continue
-    const projected = projectCommittedChatMessage(raw, changes)
+    if (removedItemKeys?.size && raw.timelineItemKey && removedItemKeys.has(raw.timelineItemKey)) {
+      changed = true
+      continue
+    }
+    const projected = changes?.size ? projectCommittedChatMessage(raw, changes) : raw
+    if (projected !== raw) changed = true
     if (!projected) continue
     next.push(projected)
   }
-  return next
+  return changed ? next : items as ArkmeTimelineItem[]
 }
 
 export function projectCommittedChatWindow(
   window: ArkmeUnifiedTimelineWindow,
-  changes: ReadonlyMap<string, ChatSyncProjection['changes'][number]>,
+  changes?: ReadonlyMap<string, ChatSyncProjection['changes'][number]>,
   removedItemKeys?: ReadonlySet<string>,
 ): ArkmeUnifiedTimelineWindow {
+  if (!changes?.size && !removedItemKeys?.size) return window
   let changed = false
   const events = window.events.flatMap<ArkmeUnifiedTimelineWindow['events'][number]>(event => {
     if (event.kind !== 'message') return [event]
@@ -80,7 +90,7 @@ export function projectCommittedChatWindow(
       changed = true
       return []
     }
-    const item = projectCommittedChatMessage(event.item, changes)
+    const item = changes?.size ? projectCommittedChatMessage(event.item, changes) : event.item
     if (item === event.item) return [event]
     changed = true
     if (!item) return []

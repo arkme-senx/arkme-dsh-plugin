@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { projectChatRecall, projectCommittedChatMessage, projectCommittedChatWindow, removeUnifiedTimelineItems,
+import { projectChatRecall, projectCommittedChatItems, projectCommittedChatMessage, projectCommittedChatWindow, removeUnifiedTimelineItems,
   UnifiedTimelineLiveTail, type ChatRecallNotice } from '../src/client/unified-timeline-live-tail.js'
 import { ArkmeChatTimelineDeltaStore } from '../src/client/chat-directory-store.js'
 import { ConversationReadAckQueue } from '../src/client/conversation-read-ack-queue.js'
@@ -280,4 +280,33 @@ it('retires a pending live-tail message when an authoritative recall notice arri
   expect(owner.hasPending).toBe(false)
   expect(afterRecall.events.some(e => e.eventId === 'event-3')).toBe(false)
   expect(afterRecall.events.some(e => e.eventId === 'recall-3')).toBe(true)
+})
+
+it('prevents zero-version synced bodies from overwriting newer items while keeping tombstones unconditional', () => {
+  const newer = { ...item(5), recordVersion: 3, textContent: '最新正文', messageActionsV2: true }
+  const staleBody = { ...item(5), recordVersion: 1, textContent: '旧正文' }
+  const staleChange = new Map([['relation-5', { itemKey: 'relation-5', revision: 12, version: 0, item: staleBody }]])
+  expect(projectCommittedChatMessage(newer, staleChange)).toBe(newer)
+
+  const sameOrNewerBody = { ...item(5), recordVersion: 3, textContent: '同版本同步正文' }
+  const matchingChange = new Map([['relation-5', { itemKey: 'relation-5', revision: 13, version: 0, item: sameOrNewerBody }]])
+  expect(projectCommittedChatMessage(newer, matchingChange)).toMatchObject({
+    textContent: '同版本同步正文',
+    messageActionsV2: true,
+  })
+
+  const tombstone = new Map([['relation-5', { itemKey: 'relation-5', revision: 14, version: 0 }]])
+  expect(projectCommittedChatMessage(newer, tombstone)).toBeUndefined()
+})
+
+it('preserves array and window identity when committed sync changes do not affect mounted rows', () => {
+  const baseItems = [item(1), item(2)]
+  const baseWindow = window([1, 2])
+  const unrelatedChanges = new Map([
+    ['relation-999', { itemKey: 'relation-999', revision: 1, version: 2, item: item(999) }],
+  ])
+  expect(projectCommittedChatItems(baseItems, unrelatedChanges)).toBe(baseItems)
+  expect(projectCommittedChatItems(baseItems, undefined, new Set(['relation-999']))).toBe(baseItems)
+  expect(projectCommittedChatWindow(baseWindow, unrelatedChanges)).toBe(baseWindow)
+  expect(projectCommittedChatWindow(baseWindow, undefined, new Set(['relation-999']))).toBe(baseWindow)
 })
