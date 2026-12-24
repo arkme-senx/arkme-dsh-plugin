@@ -411,6 +411,7 @@ function sendOnce(
 
       let rawReader: ReadableStreamDefaultReader<Uint8Array> | undefined
       let consumerStarted = false
+      let cancelledByConsumer = false
       let bodyFinalized = false
       let unconsumedTimer: ReturnType<typeof setTimeout> | undefined
       let bodyIdleTimer: ReturnType<typeof setTimeout> | undefined
@@ -445,13 +446,15 @@ function sendOnce(
 
       const destroyUpstream = (error?: Error): void => {
         teardownBodyTracking()
+        // Always destroy a distinct decompression transform so AbortSignal / idle timeout
+        // still aborts buffered decompressed reads even after raw res finished receiving bytes.
+        if (bodyStream !== res) {
+          if (bodyStream.listenerCount('error') === 0) bodyStream.on('error', swallowStreamError)
+          if (!bodyStream.destroyed) bodyStream.destroy(error)
+        }
         if (isUpstreamComplete()) return
         // Prevent Node from emitting an uncaught 'error' event if no consumer ever attached.
         if (res.listenerCount('error') === 0) res.on('error', swallowStreamError)
-        if (bodyStream !== res && bodyStream.listenerCount('error') === 0) {
-          bodyStream.on('error', swallowStreamError)
-        }
-        if (bodyStream !== res && !bodyStream.destroyed) bodyStream.destroy(error)
         if (!res.destroyed) res.destroy(error)
         if (!req.destroyed) req.destroy(error)
       }
@@ -469,20 +472,24 @@ function sendOnce(
         destroyUpstream(createAbortError(signal?.reason))
       }
 
-      // If a decompression transform closes or errors before the raw IncomingMessage ends
-      // (for example, when webStream.cancel() destroys gunzip), tear down res & req so the
-      // underlying keep-alive socket does not stay pinned in agent.sockets.
-      if (bodyStream !== res) {
-        bodyStream.once('close', () => {
-          if (!res.readableEnded && !res.complete) {
-            destroyUpstream()
-          }
-        })
-      }
-
+      // If a decompression transform closes or errors before the raw IncomingMessage releases
+      // its socket (e.g. webStream.cancel() or a corrupt gzip payload), tear down res & req
+      // before clearing safety timers so the underlying socket cannot stay pinned in agent.sockets.
       bodyStream.once('end', teardownBodyTracking)
-      bodyStream.once('close', teardownBodyTracking)
-      bodyStream.once('error', teardownBodyTracking)
+      bodyStream.once('error', err => {
+        if (bodyStream !== res && !isUpstreamComplete()) {
+          destroyUpstream(err instanceof Error ? err : undefined)
+        } else {
+          teardownBodyTracking()
+        }
+      })
+      bodyStream.once('close', () => {
+        if (bodyStream !== res && !isUpstreamComplete()) {
+          destroyUpstream()
+        } else {
+          teardownBodyTracking()
+        }
+      })
       res.once('close', () => {
         if (bodyStream === res || bodyStream.destroyed || bodyStream.readableEnded) {
           teardownBodyTracking()
@@ -498,31 +505,44 @@ function sendOnce(
       // Guard against callers that drop a Response without reading or cancelling its body:
       // 1) highWaterMark: 0 ensures pull() only runs once a consumer actually starts reading.
       // 2) unconsumedTimer reclaims pinned sockets if no consumer starts within unconsumedBodyTimeoutMs.
-      // 3) FinalizationRegistry reclaims sockets even earlier once an unread webStream is GC'd.
+      // 3) FinalizationRegistry stays registered until teardownBodyTracking() so responses dropped
+      //    either before the first read or mid-stream are reclaimed on GC.
+      // 4) bodyIdleTimer only bounds an active upstream rawReader.read() call — downstream
+      //    backpressure (such as paused audio/video playback) never spends the network idle budget.
       const webStream = new ReadableStream<Uint8Array>({
         async pull(controller) {
+          if (signal?.aborted) {
+            const abortErr = createAbortError(signal.reason)
+            destroyUpstream(abortErr)
+            if (!cancelledByConsumer) controller.error(abortErr)
+            return
+          }
           if (!consumerStarted) {
             consumerStarted = true
             clearUnconsumedTimer()
-            unconsumedBodyFinalizer?.unregister(finalizerToken)
             rawReader = rawWebStream.getReader()
           }
           resetBodyIdleTimer()
+          let next: ReadableStreamReadResult<Uint8Array>
           try {
-            const next = await rawReader!.read()
-            if (next.done) {
-              teardownBodyTracking()
-              controller.close()
-              return
-            }
-            resetBodyIdleTimer()
-            controller.enqueue(next.value)
+            next = await rawReader!.read()
           } catch (error) {
             destroyUpstream(error instanceof Error ? error : undefined)
-            controller.error(error)
+            if (!cancelledByConsumer) controller.error(error)
+            return
+          } finally {
+            clearBodyIdleTimer()
           }
+          if (cancelledByConsumer) return
+          if (next.done) {
+            teardownBodyTracking()
+            controller.close()
+            return
+          }
+          controller.enqueue(next.value)
         },
         async cancel(reason) {
+          cancelledByConsumer = true
           const cancelErr = reason instanceof Error ? reason : undefined
           teardownBodyTracking()
           try {
@@ -538,14 +558,14 @@ function sendOnce(
         },
       }, { highWaterMark: 0 })
 
-      if (!bodyFinalized && !isUpstreamComplete()) {
+      if (!bodyFinalized && (!isUpstreamComplete() || bodyStream !== res)) {
         unconsumedBodyFinalizer?.register(webStream, () => {
-          if (!consumerStarted && !bodyFinalized && !isUpstreamComplete()) {
+          if (!bodyFinalized && (!isUpstreamComplete() || bodyStream !== res)) {
             destroyUpstream(createAbortError('Unconsumed response body was garbage collected'))
           }
         }, finalizerToken)
 
-        if (timeouts.unconsumedBodyTimeoutMs > 0) {
+        if (timeouts.unconsumedBodyTimeoutMs > 0 && !isUpstreamComplete()) {
           unconsumedTimer = setTimeout(() => {
             if (!consumerStarted && !bodyFinalized && !isUpstreamComplete()) {
               destroyUpstream(createAbortError('Response body was not consumed within timeout'))

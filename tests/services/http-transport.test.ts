@@ -421,4 +421,123 @@ describe('ArkmePooledFetch (Node native dual-pool HTTP transport)', () => {
     const okRes = await transport(`${baseUrl}/ok`, { signal: AbortSignal.timeout(1_000) })
     expect(await okRes.text()).toBe('ok')
   })
+
+  it('does not kill a paused downstream consumer under backpressure past bodyIdleTimeoutMs', async () => {
+    const chunk = Buffer.alloc(64 * 1024, 0x44)
+    const server = http.createServer((req, res) => {
+      if (req.url === '/backpressure') {
+        res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': String(8 * chunk.byteLength) })
+        let i = 0
+        const push = () => {
+          while (i < 8 && !res.destroyed) {
+            i += 1
+            if (!res.write(chunk)) { res.once('drain', push); return }
+          }
+          if (!res.destroyed) res.end()
+        }
+        push()
+        return
+      }
+      res.writeHead(200, { 'content-type': 'text/plain', 'content-length': '2' })
+      res.end('ok')
+    })
+    servers.push(server)
+    const baseUrl = await listen(server)
+
+    const transport = createArkmePooledFetch({
+      interactiveMaxSockets: 2,
+      interactiveMaxFreeSockets: 2,
+      unconsumedBodyTimeoutMs: 5_000,
+      bodyIdleTimeoutMs: 60,
+    })
+    transports.push(transport)
+
+    const res = await transport(`${baseUrl}/backpressure`)
+    const reader = res.body!.getReader()
+    let total = 0
+    const first = await reader.read()
+    expect(first.done).toBe(false)
+    total += first.value!.byteLength
+    // Simulate a paused browser media player holding backpressure longer than bodyIdleTimeoutMs.
+    await new Promise(resolve => setTimeout(resolve, 140))
+    while (true) {
+      const next = await reader.read()
+      if (next.done) break
+      total += next.value.byteLength
+    }
+    expect(total).toBe(8 * chunk.byteLength)
+  })
+
+  it('aborts mid-decompression reads on high-ratio gzip responses even after raw TCP reception finished', async () => {
+    // 4 MiB of repeated bytes compresses to ~4 KiB, so raw res finishes before the consumer reads all decompressed chunks.
+    const compressed = gzipSync(Buffer.alloc(4 * 1024 * 1024, 0x41))
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, {
+        'content-type': 'application/octet-stream',
+        'content-encoding': 'gzip',
+        'content-length': String(compressed.byteLength),
+      })
+      res.end(compressed)
+    })
+    servers.push(server)
+    const baseUrl = await listen(server)
+
+    const transport = createArkmePooledFetch({
+      interactiveMaxSockets: 2,
+      interactiveMaxFreeSockets: 2,
+      unconsumedBodyTimeoutMs: 5_000,
+      bodyIdleTimeoutMs: 5_000,
+    })
+    transports.push(transport)
+
+    const ac = new AbortController()
+    const res = await transport(`${baseUrl}/high-ratio`, { signal: ac.signal })
+    // Allow raw compressed payload to finish arriving in full on the socket.
+    await new Promise(resolve => setTimeout(resolve, 40))
+    const reader = res.body!.getReader()
+    const first = await reader.read()
+    expect(first.done).toBe(false)
+    ac.abort(new Error('cancel gzip'))
+    await expect((async () => {
+      while (true) {
+        const part = await reader.read()
+        if (part.done) break
+      }
+    })()).rejects.toThrow(/cancel gzip/i)
+  })
+
+  it('reclaims sockets when a large corrupt gzip response errors without being consumed or cancelled', async () => {
+    const corruptPayload = Buffer.alloc(192 * 1024, 0xff)
+    const server = http.createServer((req, res) => {
+      if (req.url === '/corrupt-gz') {
+        res.writeHead(200, {
+          'content-type': 'application/octet-stream',
+          'content-encoding': 'gzip',
+          'content-length': String(corruptPayload.byteLength),
+        })
+        res.end(corruptPayload)
+        return
+      }
+      res.writeHead(200, { 'content-type': 'text/plain', 'content-length': '2' })
+      res.end('ok')
+    })
+    servers.push(server)
+    const baseUrl = await listen(server)
+
+    // Disable safety timers so the test strictly verifies decompress error/close socket reclamation.
+    const transport = createArkmePooledFetch({
+      interactiveMaxSockets: 2,
+      interactiveMaxFreeSockets: 2,
+      unconsumedBodyTimeoutMs: 0,
+      bodyIdleTimeoutMs: 0,
+    })
+    transports.push(transport)
+
+    for (let i = 0; i < 4; i += 1) {
+      await transport(`${baseUrl}/corrupt-gz`, { signal: AbortSignal.timeout(1_000) })
+    }
+    await new Promise(resolve => setTimeout(resolve, 50))
+    const okRes = await transport(`${baseUrl}/ok`, { signal: AbortSignal.timeout(1_000) })
+    expect(await okRes.text()).toBe('ok')
+  })
 })

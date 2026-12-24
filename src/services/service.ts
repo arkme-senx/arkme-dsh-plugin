@@ -1559,6 +1559,7 @@ export class ServiceRuntime {
               throw new ArkmePluginError('arkme-response-invalid', '发送流响应无效', true, 502)
             }
             if (!response.body || !response.headers.get('content-type')?.startsWith('application/x-ndjson')) {
+              await response.body?.cancel().catch(() => undefined)
               throw new ArkmePluginError('arkme-response-invalid', '发送流响应无效', true, 502)
             }
             reader = response.body.getReader()

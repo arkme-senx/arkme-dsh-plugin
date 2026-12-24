@@ -217,7 +217,8 @@ export function createArkmeMediaHandler(service: ArkmeService, options: ArkmeRic
     const timeout = setTimeout(() => {
       controller.abort(new ArkmePluginError('media-read-timeout', '媒体读取超时，请重试', true, 504))
     }, options.requestTimeoutMs ?? 35_000)
-    const abortOnClose = () => { controller.abort(new Error('媒体请求已取消')) }
+    let clientClosed = false
+    const abortOnClose = () => { clientClosed = true; controller.abort(new Error('媒体请求已取消')) }
     res.once('close', abortOnClose)
     let mediaResponse: Response | undefined
     let bodyConsumed = false
@@ -229,9 +230,12 @@ export function createArkmeMediaHandler(service: ArkmeService, options: ArkmeRic
       mediaResponse = response
       clearTimeout(timeout)
       if (controller.signal.aborted) {
-        await response.body?.cancel().catch(() => undefined)
         bodyConsumed = true
-        return
+        await response.body?.cancel().catch(() => undefined)
+        if (clientClosed) return
+        throw controller.signal.reason instanceof Error
+          ? controller.signal.reason
+          : new ArkmePluginError('media-read-timeout', '媒体读取超时，请重试', true, 504)
       }
       const upstreamContentType = response.headers.get('content-type')?.trim() ?? ''
       const concreteDescriptorType = /^(image|video|audio)\//i.test(descriptor.mimeType.trim()) ? descriptor.mimeType.trim() : ''
@@ -281,7 +285,8 @@ export function createArkmeTeamMediaHandler(service: ArkmeService, options: Arkm
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const controller = new AbortController()
     const timeout = setTimeout(() => { controller.abort() }, 120_000)
-    const disconnect = () => { controller.abort() }
+    let clientClosed = false
+    const disconnect = () => { clientClosed = true; controller.abort() }
     res.once('close', disconnect)
     let teamResponse: Response | undefined
     let teamBodyConsumed = false
@@ -294,7 +299,10 @@ export function createArkmeTeamMediaHandler(service: ArkmeService, options: Arkm
       if (controller.signal.aborted) {
         teamBodyConsumed = true
         await response.body?.cancel().catch(() => undefined)
-        return
+        if (clientClosed) return
+        throw controller.signal.reason instanceof Error
+          ? controller.signal.reason
+          : new ArkmePluginError('team-media-unavailable', '团队附件读取失败', true, 502)
       }
       const inline = /^(image\/(png|jpeg|gif|webp)|video\/(mp4|webm|quicktime)|audio\/(mpeg|mp4|ogg|wav|x-wav|flac))$/.test(mimeType)
       res.writeHead(response.status, { 'Content-Type': inline ? mimeType : 'application/octet-stream', 'Cache-Control': 'private, no-store',
