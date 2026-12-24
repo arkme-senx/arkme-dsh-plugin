@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/conversation-calendar-and-statistics-miniapps.md
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
 import { ArrowsClockwise } from '@phosphor-icons/react/dist/icons/ArrowsClockwise'
 import type { DesktopMiniAppBridgeCallResult, DesktopMiniAppSessionSummary } from '../miniapps/desktop-runtime.js'

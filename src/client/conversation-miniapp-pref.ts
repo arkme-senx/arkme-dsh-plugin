@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/conversation-calendar-and-statistics-miniapps.md
 /**
  * Shared reversible rollout toggle, per-account uninstall tracking, cross-window
  * storage sync, and environment extension ID resolution for official conversation

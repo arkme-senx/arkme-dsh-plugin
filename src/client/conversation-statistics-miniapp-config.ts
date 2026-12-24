@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/conversation-calendar-and-statistics-miniapps.md
 /**
  * Configuration, reversible rollout toggle, and per-account uninstall tracking
  * for the official Conversation Statistics MiniApp (`对话统计`) on Desktop.
