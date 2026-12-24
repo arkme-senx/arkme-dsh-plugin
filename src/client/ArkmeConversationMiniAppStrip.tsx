@@ -154,6 +154,7 @@ export function ArkmeConversationMiniAppStrip({
   }, [cacheKey])
 
   useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
     const onChanged = () => {
       for (const key of Array.from(stripCache.keys())) {
         if (key.startsWith(`${accountKey}:`)) {
