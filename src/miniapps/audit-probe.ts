@@ -76,6 +76,13 @@ export interface LiveDomContrastIssue {
   textSample: string
 }
 
+export interface LiveDomDuplicateBackBar {
+  detected: boolean
+  source?: 'visible' | 'hidden_view'
+  selector?: string
+  text?: string
+}
+
 export interface LiveDomAuditSnapshot {
   viewportWidth: number
   viewportHeight: number
@@ -91,6 +98,7 @@ export interface LiveDomAuditSnapshot {
   smallInputFonts: LiveDomSmallInput[]
   lowContrastNodes: LiveDomContrastIssue[]
   duplicateNavbar: { detected: boolean; text?: string }
+  duplicateBackBar?: LiveDomDuplicateBackBar
   capturedAt: number
 }
 
@@ -189,6 +197,17 @@ export function sanitizeLiveDomAuditSnapshot(raw: unknown): LiveDomAuditSnapshot
     : undefined
   const dupText = rawDup ? sanitizeUntrustedAuditText(rawDup.text, 40) : ''
 
+  const rawDupBack = obj.duplicateBackBar && typeof obj.duplicateBackBar === 'object' && !Array.isArray(obj.duplicateBackBar)
+    ? (obj.duplicateBackBar as Record<string, unknown>)
+    : undefined
+  const dupBackText = rawDupBack ? sanitizeUntrustedAuditText(rawDupBack.text, 40) : ''
+  const dupBackSelector = rawDupBack ? sanitizeUntrustedAuditText(rawDupBack.selector, 64) : ''
+  const dupBackSource = rawDupBack?.source === 'hidden_view'
+    ? 'hidden_view'
+    : rawDupBack?.source === 'visible'
+      ? 'visible'
+      : undefined
+
   return {
     viewportWidth: finiteInt(obj.viewportWidth),
     viewportHeight: finiteInt(obj.viewportHeight),
@@ -207,6 +226,14 @@ export function sanitizeLiveDomAuditSnapshot(raw: unknown): LiveDomAuditSnapshot
       detected: rawDup?.detected === true,
       ...(dupText ? { text: dupText } : {}),
     },
+    ...(rawDupBack ? {
+      duplicateBackBar: {
+        detected: rawDupBack.detected === true,
+        ...(dupBackSource ? { source: dupBackSource } : {}),
+        ...(dupBackSelector ? { selector: dupBackSelector } : {}),
+        ...(dupBackText ? { text: dupBackText } : {}),
+      },
+    } : {}),
     capturedAt: typeof obj.capturedAt === 'number' && Number.isFinite(obj.capturedAt) ? obj.capturedAt : Date.now(),
   }
 }
@@ -225,6 +252,7 @@ export function buildLiveDomAuditEvaluatorSource(): string {
   var appName = typeof opts.appName === 'string' ? opts.appName.trim() : '';
   var themeMode = opts.themeMode === 'dark' ? 'dark' : 'light';
   var highlightOverflow = opts.highlightOverflow;
+  var backButtonVisible = opts.backButtonVisible === true;
   var vw = document.documentElement ? document.documentElement.clientWidth : window.innerWidth;
   var vh = document.documentElement ? document.documentElement.clientHeight : window.innerHeight;
   var docScrollW = Math.max(
@@ -372,10 +400,88 @@ export function buildLiveDomAuditEvaluatorSource(): string {
   var smallInputFonts = [];
   var lowContrastNodes = [];
   var duplicateNavbar = { detected: false };
+  var duplicateBackBar = { detected: false };
   var seenOverflowSel = Object.create(null);
   var seenSmallSel = Object.create(null);
   var seenInputSel = Object.create(null);
   var seenContrastSel = Object.create(null);
+
+  function hasExemptBackAncestor(node) {
+    var cur = node;
+    var depth = 0;
+    while (cur && cur.nodeType === 1 && depth < 12) {
+      if (cur.hasAttribute && cur.hasAttribute('data-arkme-allow-inline-back')) return true;
+      var curTag = cur.tagName ? cur.tagName.toLowerCase() : '';
+      if (curTag === 'dialog') return true;
+      var role = cur.getAttribute ? String(cur.getAttribute('role') || '').toLowerCase() : '';
+      if (role === 'dialog' || role === 'alertdialog' || (cur.getAttribute && cur.getAttribute('aria-modal') === 'true')) return true;
+      var cls = typeof cur.className === 'string' ? cur.className : '';
+      var idVal = typeof cur.id === 'string' ? cur.id : '';
+      if (/(?:^|[-_\\s])(modal|dialog|sheet|drawer|overlay|backdrop|popup)(?:$|[-_\\s])/i.test(cls + ' ' + idVal)) return true;
+      if (vw >= 768 && (/breadcrumb/i.test(cls + ' ' + idVal) || /breadcrumb/i.test(String(cur.getAttribute ? (cur.getAttribute('aria-label') || '') : '')))) return true;
+      cur = cur.parentElement;
+      depth++;
+    }
+    return false;
+  }
+
+  function isExcludedNonBackText(rawTxt) {
+    var txt = String(rawTxt || '').replace(/\\s+/g, ' ').trim();
+    return /返回顶部|回到顶部|back\\s+to\\s+top/i.test(txt);
+  }
+
+  function isBackControlText(rawTxt) {
+    var txt = String(rawTxt || '').replace(/\\s+/g, ' ').trim();
+    if (!txt || txt.length > 24 || isExcludedNonBackText(txt)) return false;
+    if (/^(?:[‹←◀]|<)\\s*(?:返回(?:[\\u4e00-\\u9fa5A-Za-z0-9]{0,6})?|Back(?:\\s+to\\s+\\w{1,12})?|上一页|上一步|列表|首页|主页|总览|全部[\\u4e00-\\u9fa5]{0,4})?$/i.test(txt)) return true;
+    if (/^(?:返回(?:列表|上一页|上一步|首页|主页|总览|上级|概览)?|Back(?:\\s+to\\s+\\w{1,12})?)$/i.test(txt)) return true;
+    return false;
+  }
+
+  function isControlHiddenIndividually(ctrl, stopAncestor, requireVisibleBox) {
+    var cur = ctrl;
+    var depth = 0;
+    while (cur && cur !== stopAncestor && cur.nodeType === 1 && depth < 12) {
+      if (cur.hasAttribute && cur.hasAttribute('hidden')) return true;
+      var cs = window.getComputedStyle(cur);
+      if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.02)) return true;
+      cur = cur.parentElement;
+      depth++;
+    }
+    if (requireVisibleBox) {
+      var cStyle = window.getComputedStyle(ctrl);
+      var cRect = ctrl.getBoundingClientRect();
+      if (!isVisible(ctrl, cStyle, cRect)) return true;
+    }
+    return false;
+  }
+
+  function findBackControlInContainer(container, requireVisibleBox, stopAncestor) {
+    if (!container || !container.querySelectorAll) return null;
+    var controls = container.querySelectorAll('button, a, [role="button"]');
+    var limit = Math.min(controls.length, 8);
+    var boundary = stopAncestor || container;
+    for (var k = 0; k < limit; k++) {
+      var ctrl = controls[k];
+      if (!ctrl || hasExemptBackAncestor(ctrl)) continue;
+      if (isControlHiddenIndividually(ctrl, boundary, requireVisibleBox)) continue;
+      var textLabel = String(ctrl.textContent || '').replace(/\\s+/g, ' ').trim();
+      var ariaLabel = String((ctrl.getAttribute && (ctrl.getAttribute('aria-label') || ctrl.getAttribute('title'))) || '').replace(/\\s+/g, ' ').trim();
+      if (isExcludedNonBackText(textLabel) || isExcludedNonBackText(ariaLabel)) continue;
+      var effectiveLabel = textLabel || ariaLabel;
+      var isMatched = isBackControlText(effectiveLabel);
+      if (!isMatched && !effectiveLabel && ctrl.querySelector && ctrl.querySelector('svg')) {
+        var ctrlMeta = (typeof ctrl.className === 'string' ? ctrl.className : '') + ' ' + (typeof ctrl.id === 'string' ? ctrl.id : '');
+        if (!/top/i.test(ctrlMeta) && /(?:^|[-_\\s])(?:back[-_]?btn|btn[-_]?back|go[-_]?back|nav[-_]?back)(?:$|[-_\\s])/i.test(ctrlMeta)) {
+          isMatched = true;
+        }
+      }
+      if (isMatched) {
+        return { el: ctrl, label: effectiveLabel || 'back-icon' };
+      }
+    }
+    return null;
+  }
 
   var allEls = document.body ? document.body.querySelectorAll('*') : [];
   var maxScan = Math.min(allEls.length, 600);
@@ -455,6 +561,62 @@ export function buildLiveDomAuditEvaluatorSource(): string {
         }
       }
     }
+
+    if (!duplicateBackBar.detected && !hasExemptBackAncestor(el) && rect.top >= -2 && rect.top <= (backButtonVisible ? 64 : 24) && rect.height >= 28 && rect.height <= 76 && rect.width >= vw * 0.55) {
+      var isTopBarCandidate = tag === 'header' || tag === 'nav' || style.position === 'fixed' || style.position === 'sticky';
+      var elMeta = (typeof el.className === 'string' ? el.className : '') + ' ' + (typeof el.id === 'string' ? el.id : '');
+      var isSubnavLike = backButtonVisible && /(?:subnav|back[-_]?bar|sub[-_]?header|detail[-_]?header|page[-_]?header|top[-_]?back|nav[-_]?bar)/i.test(elMeta);
+      var isNormalTopRow = backButtonVisible && (tag === 'div' || tag === 'section') && rect.top <= 28 && el.children && el.children.length <= 4;
+      if (isTopBarCandidate || isSubnavLike || isNormalTopRow) {
+        var rowText = String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+        if (rowText.length <= 48) {
+          var hitCtrl = findBackControlInContainer(el, true, el);
+          if (hitCtrl) {
+            duplicateBackBar = {
+              detected: true,
+              source: 'visible',
+              selector: sel,
+              text: (rowText || hitCtrl.label).slice(0, 40)
+            };
+          }
+        }
+      }
+    }
+  }
+
+  if (!duplicateBackBar.detected && document.body) {
+    var hiddenCandidates = document.body.querySelectorAll('[data-view], [hidden], [style*="display:none"], [style*="display: none"]');
+    var hiddenLimit = Math.min(hiddenCandidates.length, 40);
+    for (var hIdx = 0; hIdx < hiddenLimit && !duplicateBackBar.detected; hIdx++) {
+      var viewEl = hiddenCandidates[hIdx];
+      if (!viewEl || hasExemptBackAncestor(viewEl)) continue;
+      var viewStyle = window.getComputedStyle(viewEl);
+      var isHiddenContainer = viewEl.hasAttribute('hidden') || viewStyle.display === 'none';
+      if (!isHiddenContainer) continue;
+      var directChildren = viewEl.children || [];
+      var childLimit = Math.min(directChildren.length, 2);
+      for (var chIdx = 0; chIdx < childLimit; chIdx++) {
+        var child = directChildren[chIdx];
+        if (!child || hasExemptBackAncestor(child)) continue;
+        var chTag = child.tagName ? child.tagName.toLowerCase() : '';
+        var chMeta = (typeof child.className === 'string' ? child.className : '') + ' ' + (typeof child.id === 'string' ? child.id : '');
+        var chStyle = window.getComputedStyle(child);
+        var looksLikeBackHeader = chTag === 'header' || chTag === 'nav' || chStyle.position === 'fixed' || chStyle.position === 'sticky' ||
+          /(?:subnav|back[-_]?bar|sub[-_]?header|detail[-_]?header|page[-_]?header|top[-_]?back|nav[-_]?bar)/i.test(chMeta);
+        if (!looksLikeBackHeader) continue;
+        var chText = String(child.textContent || '').replace(/\\s+/g, ' ').trim();
+        var hiddenHitCtrl = chText.length <= 48 ? findBackControlInContainer(child, false, viewEl) : null;
+        if (hiddenHitCtrl) {
+          duplicateBackBar = {
+            detected: true,
+            source: 'hidden_view',
+            selector: cssSelectorFor(child),
+            text: (chText || hiddenHitCtrl.label).slice(0, 40)
+          };
+          break;
+        }
+      }
+    }
   }
 
   if (highlightOverflow === true && overflowRects.length > 0 && document.body) {
@@ -492,6 +654,7 @@ export function buildLiveDomAuditEvaluatorSource(): string {
     smallInputFonts: smallInputFonts,
     lowContrastNodes: lowContrastNodes,
     duplicateNavbar: duplicateNavbar,
+    duplicateBackBar: duplicateBackBar,
     capturedAt: Date.now()
   };
 })`

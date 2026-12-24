@@ -3268,7 +3268,8 @@ ${bootstrapSnippet}
         var snapshot = evaluator({
           appName: typeof data.appName === 'string' ? data.appName : '',
           themeMode: data.themeMode === 'dark' ? 'dark' : 'light',
-          highlightOverflow: data.highlightOverflow === true
+          highlightOverflow: data.highlightOverflow === true,
+          backButtonVisible: data.backButtonVisible === true
         });
         notifyParent({
           __arkme_miniapp_audit_result__: true,

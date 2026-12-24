@@ -1,6 +1,6 @@
-# 跨端功能契约与避坑索引 v121
+# 跨端功能契约与避坑索引 v122
 
-> 最新编辑时间：2026-12-25 02:42 (UTC+08:00)
+> 最新编辑时间：2026-12-25 02:58 (UTC+08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
@@ -68,11 +68,11 @@
 | 桌面端 DSH 工具链 PATH、小程序体验与发布审核状态直出 | 待整合验收与发布 | v2 | [desktop-dsh-login-path-and-miniapp-ux.md](./desktop-dsh-login-path-and-miniapp-ux.md) | `src/login-shell-path.ts`, `src/standalone-core.ts`, `src/miniapps/desktop-runtime.ts`, `src/miniapps/publisher.ts`, `src/client/my-extension-model.ts`, `src/client/ArkmeMarketplace.tsx` | 2026-11-28 00:39 |
 | 群聊 AI 润色 V2（发送优先移除阻塞、群主模型/计费、权限边界与试润色沙盒） | 🚧 开发验收中（`feat/group-ai-polish-v2`） | v1 | [group-ai-polish-v2.md](./group-ai-polish-v2.md) | `src/types.ts`, `src/services/group-ai-polish-service.ts`, `src/client/ArkmeGroupChatControls.tsx`, `src/client/ArkmeSidebar.tsx` | 2026-12-01 12:00 |
 | 手机端主对话/独立对话智能调度桌面端 Arko（`arkme_miniapp_pull` 团队草稿权限、桌面汇报卡与 `arko_thread` 来源超链接回跳） | 🚧 开发验收中（`feat/c20261202-thread-desktop-team-draft`） | v5 | [arko-desktop-delegation.md](./arko-desktop-delegation.md) | `src/miniapps/desktop-runtime.ts`, `src/miniapps/publisher.ts`, `src/tools/miniapps/index.ts`, `src/client/ArkmeArkoWorkroomUI.tsx`, `src/client/workroom-origin-link.ts`, `src/client/DeepSeekHarnessSurface.tsx`, `src/client/ArkmeArkoSurface.tsx`, `src/client/ArkmeArkoThreadPane.tsx`, `src/client/ui-controller.ts` | 2026-12-02 02:24 |
-| 小程序全维度自动体检引擎、CLI `audit` 与桌面播放器实时体检面板（Phase 3 + 对话协同卡片/成员通知 manifest 校验） | ✅ 待合入 `dev` | v3 | [miniapp-auto-audit.md](./miniapp-auto-audit.md) | `src/miniapps/audit.ts`, `src/miniapps/audit-probe.ts`, `src/miniapps/cdp-browser.ts`, `src/miniapps/validator.ts`, `src/miniapps/types.ts`, `src/miniapps/cli.ts`, `src/tools/miniapps/index.ts`, `src/miniapps/desktop-runtime.ts`, `src/client/ArkmeMiniAppPlayerModal.tsx` | 2026-12-06 21:25 |
+| 小程序全维度自动体检引擎、CLI `audit` 与桌面播放器实时体检面板（Phase 3 + 对话协同卡片/成员通知 manifest 校验 + 二级页重复返回栏静/动双检） | 🧪 v4：新增静态 `mobile_duplicate_back_bar`、运行态 `runtime_duplicate_backbar` 及 `data-arkme-allow-inline-back` 豁免（`codex/c20261225-miniapp-secondary-nav`） | v4 | [miniapp-auto-audit.md](./miniapp-auto-audit.md) | `src/miniapps/audit.ts`, `src/miniapps/audit-probe.ts`, `src/miniapps/cdp-browser.ts`, `src/miniapps/validator.ts`, `src/miniapps/types.ts`, `src/miniapps/cli.ts`, `src/tools/miniapps/index.ts`, `src/miniapps/desktop-runtime.ts`, `src/client/ArkmeMiniAppPlayerModal.tsx` | 2026-12-25 02:29 |
 | 桌面端按需下载启动 DeepSeek Harness 与入口门控（市集免 DSH 直入） | 🧪 阶段 2.1 更新门控边界 | v2 | [on-demand-harness-install.md](./on-demand-harness-install.md) | `src/client/ArkmeDshEnginePanel.tsx`, `src/client/desktop-engine-store.ts`, `src/client/screenshot-ask-dsh.ts`, `src/client/ArkmePersistentShell.tsx`, `src/client/ArkmeNotificationCenter.tsx`, `src/client/ArkmeUnifiedMarketPage.tsx`, `src/extensions/cloud-market-client.ts`, `src/standalone-core.ts`, `src/services/sharp-loader.ts` | 2026-12-01 21:23 |
 | Arko 通用任务表单浮窗挂载与小程序 `mp.ui.openTaskForm` 原位打开（`arkoTaskSession` 隔离 RPC、全 3 宿主面挂载与降级兜底） | 🧪 开发自测与评审收敛（`feat/c20261210-arko-dsh-float-task-mount`） | v1 | [arko-universal-task-mount.md](./arko-universal-task-mount.md) | `src/client/{arko-task-link,ArkmeFloatingArkoCompanion,ArkmeMiniAppPlayerModal}.tsx`, `src/services/arko-service.ts`, `src/miniapps/desktop-runtime.ts`, `src/host-api.ts` | 2026-12-10 07:20 |
 
-- 小程序原生体验 Phase 2 v3（已合并，npm/Runtime 发版进行中）：[miniapp-native-ui.md](miniapp-native-ui.md)；七项 UI 桥、可选组件、旧宿主降级、六场景、Linux 隔离凭据与独立 CLI 发布边界。
+- 小程序原生体验 Phase 2 v4（补充二级页宿主导航所有权红线、按 `ui_kit` 配对返回事件、脚手架 `createMiniAppNav` 助手与双返回栏静/动双检）：[miniapp-native-ui.md](miniapp-native-ui.md)；七项 UI 桥、可选组件、旧宿主降级、六场景、Linux 隔离凭据与独立 CLI 发布边界。
 
 - Web 与桌面共用浮层主题 v1（本地实现，未发布）：[shared-overlay-theme.md](shared-overlay-theme.md)；菜单、Tooltip、HoverCard 与 Modal，共用入口及浅深色独立文档验证。
 | 「即我日历 v2.0」公开响应式小程序全平台替代原生日历 | 🚀 桌面暗色首帧零白闪+实时同步就绪（待发版） | v2 | [calendar-miniapp-v2.md](./calendar-miniapp-v2.md) | `src/client/calendar-miniapp-config.ts`, `src/client/ArkmeMiniAppPlayerHost.tsx`, `src/client/ArkmeMiniAppPlayerModal.tsx`, `src/miniapps/desktop-runtime.ts`, `src/miniapps/validator.ts` | 2026-12-23 15:55 |

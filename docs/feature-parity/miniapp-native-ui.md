@@ -1,7 +1,7 @@
-# 小程序原生体验组件 Phase 2 v3
+# 小程序原生体验组件 Phase 2 v4
 
-> 更新时间：2026-11-28 06:55 PST (UTC-08:00)
-> 状态：PR1489→dev、PR1492→master 已合并；发布服务 TEST112/PROD68 成功。本仓发版正在进行，npm/Runtime 尚未激活。
+> 最新编辑时间：2026-12-25 02:10 (UTC+08:00)
+> 状态：PR1489→dev、PR1492→master 已合并；发布服务 TEST112/PROD68 成功；本次补充二级页宿主导航所有权红线、脚手架视图栈助手与双返回栏静/动双检告警。
 
 ## 产品决策与禁止事项
 - `display.ui_kit` 仅允许省略、`none`、`arkme-v1`；省略/none 不注入宿主组件样式，历史包不批量升级。
@@ -17,6 +17,7 @@
 - 标题≤100、消息≤1000、按钮文案≤30、选项 ID≤80/标签≤100 UTF-16 单元；选项 1–50 个且 ID 唯一。
 - 取消是正常结果；非法参数 invalid_request；同时弹窗 host_busy；切后台、销毁、进程中断取消未完成面板。
 - `mp.ui.setBackButton({visible})` 只控制返回入口；根页隐藏；按钮/合格边缘手势发 nav.back，不直接关闭作品。
+- **二级页导航所有权与视觉克制红线（默认强约定）**：非沉浸模式下宿主壳已托管左上角返回按钮 + 动态标题（`mp.ui.setTitle`）+ 右上角胶囊；二级页严禁在内容区顶部再绘制「← 返回 / ‹ 返回列表」固定/粘性或普通流返回栏（也不得为兼容旧宿主手写页内返回条，旧宿主由 `window.arkmeUI.setBackButton` 自动降级）。仅 4 类场景豁免：① 用户明确要求页内返回（标记 `data-arkme-allow-inline-back`）；② `display.immersive: true` 全屏游戏/画板；③ 局部弹层/抽屉自身关闭；④ 桌面宽屏（`responsive` ≥768px）多栏视图中仅宽屏可见的面包屑。静态 `mobile_duplicate_back_bar` 与运行态 `runtime_duplicate_backbar` 均先走 `warning` 进自愈闭环，不修改 `manifest.json` Schema、不自动删 DOM。
 - `display.pull_to_refresh` 显式 opt-in；ui.pullRefresh 后应用调用 mp.ui.stopPullRefresh()，30 秒超时清理。
 - 沉浸/横屏/横滚内容不接管下拉手势；显式 disable_bounce 的滚动禁用优先，游戏不默认开刷新。
 - 普通控件≥44px、输入≥16px；明暗主题、安全区、减少动画；Web Sheet 锁背景并恢复滚动与焦点。
