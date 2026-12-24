@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/desktop-video-call-resilience.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import TencentChat from "@tencentcloud/lite-chat/basic";
 import { createIMBridge, imBridgePayload } from "./im-bridge.js";
 let sharedIM;
@@ -76,7 +77,13 @@ var SIZE_MODE = {
   regular: "regular",
   compact: "compact"
 };
-var HOST_PERMISSION_REQUEST_TIMEOUT_MS = 8e3;
+var HOST_PERMISSION_REQUEST_TIMEOUT_MS = 2e4;
+var CAMERA_OPEN_TIMEOUT_MS = 4e3;
+var CAMERA_CLOSE_TIMEOUT_MS = 1500;
+var TERMINAL_CAMERA_CLOSE_TIMEOUT_MS = 500;
+var TERMINAL_MEDIA_STEP_TIMEOUT_MS = 400;
+var HANGUP_SIGNALING_WAIT_MS = 400;
+var ENGINE_DESTROY_TIMEOUT_MS = 2500;
 var TICK_INTERVAL_MS = 1e3;
 var CALL_ENGINE_READY_TIMEOUT_MS = 15e3;
 var CALLER_PROFILE_LOOKUP_TIMEOUT_MS = 1200;
@@ -132,6 +139,18 @@ var state = {
   preferredVideoEnabled: true,
   cameraPermissionDenied: false,
   microphonePermissionDenied: false,
+  cameraPermissionGrantedOnce: false,
+  cameraUnsupportedClient: false,
+  cameraUnsupportedReason: "",
+  cameraPipelineTainted: false,
+  cameraTaintReason: "",
+  cameraOpenInFlight: false,
+  cameraCloseInFlight: false,
+  cameraOpenOpId: 0,
+  cameraOwnerOpId: 0,
+  cameraIntentGeneration: 0,
+  mediaCleanupInFlight: false,
+  sessionGeneration: 0,
   sessionNotice: "",
   autoplayResumeHint: "",
   devices: {
@@ -836,20 +855,31 @@ function resolveRoomId(payload = {}) {
 function resolveCallSessionKey(payload = {}) {
   return safeString(payload.callId) || resolveRoomId(payload) || state.activeCallId || state.activeRoomId || state.connectionRole || "call-session";
 }
-function isExpectedSessionStale(expectedSessionKey = "") {
-  if (!expectedSessionKey) {
+function isExpectedSessionStale(expectedSessionKey = "", expectedSessionGeneration = 0) {
+  if (expectedSessionGeneration > 0 && state.sessionGeneration !== expectedSessionGeneration) {
+    return true;
+  }
+  if (!expectedSessionKey && expectedSessionGeneration <= 0) {
     return false;
   }
   if (!getFlutterHasActiveCall()) {
     return true;
   }
+  if (!expectedSessionKey) {
+    return false;
+  }
+  if (expectedSessionKey === state.activeCallId || expectedSessionKey === state.activeRoomId) {
+    return false;
+  }
   const currentSessionKey = resolveCallSessionKey();
   return Boolean(currentSessionKey && currentSessionKey !== expectedSessionKey);
 }
-function buildExpectedSessionSnapshot(reason, expectedSessionKey = "") {
+function buildExpectedSessionSnapshot(reason, expectedSessionKey = "", expectedSessionGeneration = 0) {
   return captureRuntimeSnapshot({
     reason,
     expectedSessionKey,
+    expectedSessionGeneration,
+    sessionGeneration: state.sessionGeneration,
     currentSessionKey: resolveCallSessionKey(),
     flutterHasActiveCall: getFlutterHasActiveCall()
   });
@@ -1700,6 +1730,9 @@ function positionDevicePopover(deviceType = state.activeDevicePopover) {
 }
 function showDevicePopover(deviceType) {
   const normalizedType = safeString(deviceType);
+  if (normalizedType === DEVICE_TYPE.camera && (state.cameraUnsupportedClient || state.cameraPipelineTainted || (isMacFlutterWebViewHost() && !state.cameraPermissionGrantedOnce))) {
+    return;
+  }
   clearDevicePopoverCloseTimer();
   state.activeDevicePopover = normalizedType;
   render();
@@ -3392,8 +3425,9 @@ async function refreshDeviceInventory({
   if (!state.engine) {
     return;
   }
+  const allowCameraInventory = includeCamera && !state.cameraUnsupportedClient && !state.cameraPipelineTainted && (!isMacFlutterWebViewHost() || state.cameraPermissionGrantedOnce);
   const [cameraList, microphoneList, speakerList] = await Promise.all([
-    includeCamera ? state.engine.getDeviceList(DEVICE_TYPE.camera).catch(() => []) : Promise.resolve(null),
+    allowCameraInventory ? state.engine.getDeviceList(DEVICE_TYPE.camera).catch(() => []) : Promise.resolve(null),
     includeMicrophone ? state.engine.getDeviceList(DEVICE_TYPE.microphone).catch(() => []) : Promise.resolve(null),
     includeSpeaker ? state.engine.getDeviceList(DEVICE_TYPE.speaker).catch(() => []) : Promise.resolve(null)
   ]);
@@ -3425,6 +3459,9 @@ async function refreshDeviceInventoryForType(deviceType) {
   if (!normalizedType) {
     return;
   }
+  if (normalizedType === DEVICE_TYPE.camera && (state.cameraUnsupportedClient || state.cameraPipelineTainted || (isMacFlutterWebViewHost() && !state.cameraPermissionGrantedOnce))) {
+    return;
+  }
   if (normalizedType === DEVICE_TYPE.camera && state.devices.cameraList.length === 0) {
     await refreshDeviceInventory({
       includeCamera: true,
@@ -3452,6 +3489,9 @@ async function refreshDeviceInventoryForType(deviceType) {
 async function switchDevice(deviceType, deviceId) {
   const normalizedDeviceId = safeString(deviceId);
   if (!state.engine || !normalizedDeviceId) {
+    return;
+  }
+  if (deviceType === DEVICE_TYPE.camera && (state.cameraUnsupportedClient || state.cameraPipelineTainted || (isMacFlutterWebViewHost() && !state.cameraPermissionGrantedOnce))) {
     return;
   }
   try {
@@ -3560,6 +3600,8 @@ function resetRuntimeState({ preserveBootstrap = false } = {}) {
   state.preferredVideoEnabled = true;
   state.cameraPermissionDenied = false;
   state.microphonePermissionDenied = false;
+  state.cameraIntentGeneration += 1;
+  state.sessionGeneration += 1;
   clearSessionNotice();
   state.autoplayResumeHint = "";
   state.activeDevicePopover = "";
@@ -3591,11 +3633,19 @@ async function destroyEngine({ preserveBootstrap = false } = {}) {
     unbindTRTCCloudEvents();
     unbindEngineEvents();
     try {
-      await state.engine.destroyInstance();
+      await withTimeout(
+        state.engine.destroyInstance(),
+        ENGINE_DESTROY_TIMEOUT_MS,
+        `destroyInstance timeout after ${ENGINE_DESTROY_TIMEOUT_MS}ms`
+      );
     } catch (error) {
       console.warn("[DesktopCall] destroyInstance failed", error);
       try {
-        await state.engine.logout();
+        await withTimeout(
+          state.engine.logout(),
+          ENGINE_DESTROY_TIMEOUT_MS,
+          `logout timeout after ${ENGINE_DESTROY_TIMEOUT_MS}ms`
+        );
       } catch (_) {
       }
     }
@@ -3605,6 +3655,16 @@ async function destroyEngine({ preserveBootstrap = false } = {}) {
   });
   if (sharedIM) { await sharedIM.dispose(); sharedIM = undefined; }
   state.engine = null;
+  state.cameraPipelineTainted = false;
+  state.cameraTaintReason = "";
+  state.cameraUnsupportedClient = false;
+  state.cameraUnsupportedReason = "";
+  state.cameraPermissionGrantedOnce = false;
+  state.cameraOpenInFlight = false;
+  state.cameraCloseInFlight = false;
+  state.cameraOwnerOpId = 0;
+  state.cameraIntentGeneration += 1;
+  state.mediaCleanupInFlight = false;
   state.initialized = preserveBootstrap && state.initialized;
   if (!preserveBootstrap) {
     state.bootstrapPayload = null;
@@ -3717,6 +3777,10 @@ async function finalizeTerminalState(type, payload = {}, statusText) {
     return;
   }
   markTerminalEmitted(payload);
+  const originEngine = state.engine;
+  state.sessionGeneration += 1;
+  state.cameraIntentGeneration += 1;
+  const terminalGeneration = state.sessionGeneration;
   const localTerminalAction = state.pendingLocalTerminalAction;
   state.pendingLocalTerminalAction = "";
   let resolvedStatusText = statusText;
@@ -3725,20 +3789,37 @@ async function finalizeTerminalState(type, payload = {}, statusText) {
   } else if (type === "end") {
     resolvedStatusText = localTerminalAction === "hangup" ? "\u901A\u8BDD\u5DF2\u7ED3\u675F" : "\u5BF9\u65B9\u5DF2\u6302\u65AD";
   }
-  state.phase = CALL_PHASE.ending;
-  setStatusText(resolvedStatusText);
-  render();
-  postToFlutter(type, {
+  const terminalSnapshot = {
     roomId: state.activeRoomId,
     callId: state.activeCallId,
     mediaType: state.activeMediaType,
     userData: state.lastUserData,
     callerName: state.caller.name,
-    callerAvatar: state.caller.avatar,
+    callerAvatar: state.caller.avatar
+  };
+  // Run bounded media cleanup BEFORE rendering phase=ending (which emits state hasActiveCall=false
+  // and starts the host's 650ms reuse timer) so media_tainted always arrives before host terminal handling.
+  await cleanupActiveMedia({
+    expectedEngine: originEngine,
+    expectedSessionGeneration: terminalGeneration,
+    cameraTimeoutMs: TERMINAL_CAMERA_CLOSE_TIMEOUT_MS
+  });
+  if (state.engine !== originEngine || state.sessionGeneration !== terminalGeneration) {
+    diagLog("finalize_terminal_state_aborted_superseded", {
+      type,
+      terminalGeneration,
+      currentSessionGeneration: state.sessionGeneration
+    });
+    return;
+  }
+  state.phase = CALL_PHASE.ending;
+  setStatusText(resolvedStatusText);
+  render();
+  postToFlutter(type, {
+    ...terminalSnapshot,
     reason: safeString(payload.reason),
     message: resolvedStatusText
   });
-  await cleanupActiveMedia();
   resetRuntimeState({ preserveBootstrap: true });
   render();
   diagLog("finalize_terminal_state_done", {
@@ -3770,22 +3851,64 @@ async function attachRemoteView(userId) {
   window.setTimeout(syncSpeakerOutputState, 0);
   window.setTimeout(syncSpeakerOutputState, 260);
 }
-async function stopRemoteView() {
+async function stopRemoteView({ timeoutMs = TERMINAL_MEDIA_STEP_TIMEOUT_MS } = {}) {
   if (!state.engine || !state.remoteVideoAttachedUserId) {
+    return { stopped: true, timedOut: false };
+  }
+  const engine = state.engine;
+  const userId = state.remoteVideoAttachedUserId;
+  let timedOut = false;
+  try {
+    await withTimeout(
+      engine.stopRemoteView({
+        userID: userId
+      }),
+      timeoutMs,
+      `stopRemoteView timeout after ${timeoutMs}ms`
+    );
+  } catch (error) {
+    const errorText = trimDiagText(error?.message || error);
+    timedOut = errorText.includes("stopRemoteView timeout");
+    if (timedOut && engine === state.engine) {
+      markCameraPipelineTainted("stop_remote_view_timeout", errorText);
+    }
+  }
+  if (state.remoteVideoAttachedUserId === userId) {
+    state.remoteVideoAttachedUserId = "";
+    state.remoteVideoAvailable = false;
+    render();
+  }
+  return { stopped: !timedOut, timedOut };
+}
+async function closeTerminalCameraWithFallback(engine, reason, timeoutMs = TERMINAL_CAMERA_CLOSE_TIMEOUT_MS) {
+  let closeResult = await closeLocalCameraSafely({
+    reason,
+    expectedEngine: engine,
+    timeoutMs
+  });
+  if (!closeResult.closed && !closeResult.skipped && !closeResult.tainted && engine === state.engine) {
+    closeResult = await closeLocalCameraSafely({
+      reason: `${reason}_retry`,
+      expectedEngine: engine,
+      timeoutMs: Math.min(250, timeoutMs)
+    });
+  }
+  if (!closeResult.closed && !closeResult.skipped && !closeResult.tainted && engine === state.engine) {
+    markCameraPipelineTainted("camera_close_failed_on_terminal", closeResult.error || "closeCamera rejected on terminal cleanup");
+  }
+  return closeResult;
+}
+async function cleanupActiveMedia({
+  expectedEngine = null,
+  expectedSessionGeneration = 0,
+  cameraTimeoutMs = TERMINAL_CAMERA_CLOSE_TIMEOUT_MS
+} = {}) {
+  const isSuperseded = () => (expectedEngine && state.engine !== expectedEngine) || (expectedSessionGeneration > 0 && state.sessionGeneration !== expectedSessionGeneration);
+  if (isSuperseded()) {
     return;
   }
-  try {
-    await state.engine.stopRemoteView({
-      userID: state.remoteVideoAttachedUserId
-    });
-  } catch (_) {
-  }
-  state.remoteVideoAttachedUserId = "";
-  state.remoteVideoAvailable = false;
-  render();
-}
-async function cleanupActiveMedia() {
-  if (!state.engine) {
+  const engine = expectedEngine || state.engine;
+  if (!engine) {
     state.remoteVideoAttachedUserId = "";
     state.remoteVideoAvailable = false;
     state.remoteVideoObserved = false;
@@ -3795,32 +3918,68 @@ async function cleanupActiveMedia() {
     state.videoEnabled = false;
     return;
   }
-  if (state.remoteVideoAttachedUserId) {
-    await stopRemoteView();
-  }
-  if (state.videoEnabled) {
-    try {
-      await state.engine.closeCamera();
-    } catch (_) {
+  state.mediaCleanupInFlight = true;
+  try {
+    // Prioritize local camera and microphone teardown BEFORE remote view cleanup, with strict bounds on each step.
+    if (state.cameraOpenInFlight || state.cameraCloseInFlight) {
+      markCameraPipelineTainted("camera_open_in_flight_on_cleanup", "cleanupActiveMedia called while camera op still in flight");
+    } else if (state.videoEnabled && !state.cameraPipelineTainted) {
+      await closeTerminalCameraWithFallback(engine, "cleanup_active_media", cameraTimeoutMs);
+      if (isSuperseded()) {
+        return;
+      }
+    } else if (state.cameraPipelineTainted) {
+      diagLog("cleanup_skip_close_camera_tainted", captureRuntimeSnapshot({
+        cameraTaintReason: state.cameraTaintReason
+      }));
+    }
+    state.cameraOwnerOpId = 0;
+    if (state.audioEnabled) {
+      try {
+        await withTimeout(
+          engine.closeMicrophone(),
+          TERMINAL_MEDIA_STEP_TIMEOUT_MS,
+          `closeMicrophone timeout after ${TERMINAL_MEDIA_STEP_TIMEOUT_MS}ms`
+        );
+      } catch (micErr) {
+        const micErrText = trimDiagText(micErr?.message || micErr);
+        if (micErrText.includes("closeMicrophone timeout") && engine === state.engine) {
+          markCameraPipelineTainted("close_microphone_timeout", micErrText);
+        }
+      }
+      if (isSuperseded()) {
+        return;
+      }
+    }
+    if (state.remoteVideoAttachedUserId) {
+      await stopRemoteView({ timeoutMs: TERMINAL_MEDIA_STEP_TIMEOUT_MS });
+      if (isSuperseded()) {
+        return;
+      }
+    }
+    state.audioEnabled = false;
+    state.videoEnabled = false;
+    state.remoteVideoAttachedUserId = "";
+    state.remoteVideoAvailable = false;
+    state.remoteVideoObserved = false;
+    state.remoteAudioAvailable = false;
+    state.remoteAudioObserved = false;
+  } finally {
+    if (!isSuperseded()) {
+      state.mediaCleanupInFlight = false;
     }
   }
-  if (state.audioEnabled) {
-    try {
-      await state.engine.closeMicrophone();
-    } catch (_) {
-    }
-  }
-  state.audioEnabled = false;
-  state.videoEnabled = false;
-  state.remoteVideoAttachedUserId = "";
-  state.remoteVideoAvailable = false;
-  state.remoteVideoObserved = false;
-  state.remoteAudioAvailable = false;
-  state.remoteAudioObserved = false;
 }
 function applyPermissionSnapshot(permissionResult = {}) {
   if (permissionResult.cameraRequested) {
     state.cameraPermissionDenied = permissionResult.cameraGranted !== true;
+    if (permissionResult.cameraGranted === true) {
+      state.cameraPermissionGrantedOnce = true;
+    }
+    if (permissionResult.cameraStatus === "unsupported-client") {
+      state.cameraUnsupportedClient = true;
+      state.cameraUnsupportedReason = safeString(permissionResult.message) || "\u5F53\u524D\u684C\u9762\u7AEF\u7248\u672C\u9700\u66F4\u65B0\u624D\u80FD\u5F00\u542F\u6444\u50CF\u5934\uFF0C\u5DF2\u5173\u95ED\u672C\u5730\u753B\u9762\u7EE7\u7EED\u901A\u8BDD";
+    }
   }
   if (permissionResult.microphoneRequested) {
     state.microphonePermissionDenied = permissionResult.microphoneGranted !== true;
@@ -3835,8 +3994,193 @@ function getPermissionErrorMessage(permissionResult = {}, fallbackMessage) {
   }
   return permissionResult.message || fallbackMessage || "\u7F3A\u5C11\u9EA6\u514B\u98CE\u6216\u76F8\u673A\u6743\u9650";
 }
+function markCameraPipelineTainted(reason = "camera_open_timeout", errorMessage = "", { preserveActiveVideo = false } = {}) {
+  const normalizedReason = safeString(reason) || "camera_open_timeout";
+  const alreadyTainted = state.cameraPipelineTainted === true;
+  state.cameraPipelineTainted = true;
+  state.cameraTaintReason = normalizedReason;
+  if (!preserveActiveVideo) {
+    state.videoEnabled = false;
+    state.preferredVideoEnabled = false;
+  }
+  diagLog("camera_pipeline_tainted", captureRuntimeSnapshot({
+    reason: normalizedReason,
+    alreadyTainted,
+    preserveActiveVideo,
+    error: trimDiagText(errorMessage)
+  }));
+  if (!alreadyTainted) {
+    postToFlutter("media_tainted", {
+      reason: normalizedReason,
+      message: trimDiagText(errorMessage)
+    });
+  }
+}
+function invokeRealEngineCloseCamera(engine) {
+  if (!engine) {
+    return Promise.resolve();
+  }
+  if (typeof engine.__rawCloseCamera === "function") {
+    return engine.__rawCloseCamera();
+  }
+  if (typeof engine.closeCamera === "function") {
+    return engine.closeCamera();
+  }
+  return Promise.resolve();
+}
+async function closeLocalCameraSafely({
+  reason = "close_camera",
+  expectedEngine = null,
+  expectedOpId = 0,
+  allowWhenTainted = false,
+  timeoutMs = CAMERA_CLOSE_TIMEOUT_MS
+} = {}) {
+  const engine = expectedEngine || state.engine;
+  if (!engine || (typeof engine.__rawCloseCamera !== "function" && typeof engine.closeCamera !== "function")) {
+    return { closed: true, tainted: false, skipped: true };
+  }
+  if (expectedOpId > 0 && engine === state.engine && state.cameraOwnerOpId > 0 && state.cameraOwnerOpId !== expectedOpId) {
+    diagLog("close_camera_skip_superseded_owner", captureRuntimeSnapshot({
+      reason,
+      expectedOpId,
+      cameraOwnerOpId: state.cameraOwnerOpId
+    }));
+    return { closed: false, tainted: false, skipped: true };
+  }
+  if (!allowWhenTainted && engine === state.engine && state.cameraPipelineTainted) {
+    diagLog("close_camera_skip_tainted", captureRuntimeSnapshot({
+      reason,
+      cameraTaintReason: state.cameraTaintReason
+    }));
+    return { closed: false, tainted: true, skipped: true };
+  }
+  if (engine === state.engine) {
+    state.cameraCloseInFlight = true;
+  }
+  const closePromise = Promise.resolve().then(() => invokeRealEngineCloseCamera(engine));
+  closePromise.then(
+    () => {
+      if (engine === state.engine) {
+        state.cameraCloseInFlight = false;
+      }
+    },
+    () => {
+      if (engine === state.engine) {
+        state.cameraCloseInFlight = false;
+      }
+    }
+  );
+  try {
+    await withTimeout(
+      closePromise,
+      timeoutMs,
+      `closeCamera timeout after ${timeoutMs}ms`
+    );
+    if (engine === state.engine && (!expectedOpId || state.cameraOwnerOpId === expectedOpId)) {
+      state.videoEnabled = false;
+      state.cameraOwnerOpId = 0;
+    }
+    diagLog("close_camera_success", captureRuntimeSnapshot({ reason, expectedOpId }));
+    return { closed: true, tainted: false, skipped: false };
+  } catch (error) {
+    const errorText = trimDiagText(error?.message || error);
+    const isTimeout = errorText.includes("closeCamera timeout");
+    diagLog("close_camera_failed", captureRuntimeSnapshot({
+      reason,
+      expectedOpId,
+      isTimeout,
+      error: errorText
+    }));
+    if (isTimeout && engine === state.engine) {
+      markCameraPipelineTainted("camera_close_timeout", errorText);
+    }
+    return { closed: false, tainted: isTimeout, skipped: false, error: errorText };
+  }
+}
+async function openCameraWithTimeout(domId, {
+  opId = 0,
+  timeoutMs = CAMERA_OPEN_TIMEOUT_MS
+} = {}) {
+  const originEngine = state.engine;
+  let timeoutId = null;
+  let settled = false;
+  state.cameraOpenInFlight = true;
+  const openPromise = Promise.resolve().then(() => originEngine.openCamera(domId));
+  openPromise.then(
+    () => {
+      if (state.cameraOpenOpId === opId) {
+        state.cameraOpenInFlight = false;
+      }
+      if (settled) {
+        diagLog("camera_open_late_resolved", captureRuntimeSnapshot({ domId, opId }));
+        // If openCamera finally succeeded after our timeout degraded local video to OFF,
+        // stop capture immediately so the camera does not silently publish while UI shows OFF.
+        if (originEngine && (typeof originEngine.__rawCloseCamera === "function" || typeof originEngine.closeCamera === "function")) {
+          const canStop = originEngine !== state.engine || state.cameraOwnerOpId === 0 || state.cameraOwnerOpId === opId;
+          if (canStop) {
+            void withTimeout(
+              invokeRealEngineCloseCamera(originEngine),
+              CAMERA_CLOSE_TIMEOUT_MS,
+              `late closeCamera timeout after ${CAMERA_CLOSE_TIMEOUT_MS}ms`
+            ).then(
+              () => {
+                diagLog("camera_open_late_resolved_closed", { domId, opId });
+              },
+              (closeErr) => {
+                const closeErrText = trimDiagText(closeErr?.message || closeErr);
+                diagLog("camera_open_late_resolved_close_failed", { domId, opId, error: closeErrText });
+                if (originEngine === state.engine) {
+                  markCameraPipelineTainted("camera_late_close_failed", closeErrText);
+                }
+              }
+            );
+          }
+        }
+      }
+    },
+    (lateError) => {
+      if (state.cameraOpenOpId === opId) {
+        state.cameraOpenInFlight = false;
+      }
+      if (settled) {
+        diagLog("camera_open_late_rejected", captureRuntimeSnapshot({
+          domId,
+          opId,
+          error: trimDiagText(lateError?.message || lateError)
+        }));
+      }
+    }
+  );
+  try {
+    return await Promise.race([
+      openPromise,
+      new Promise((_, reject) => {
+        timeoutId = window.setTimeout(() => {
+          const timeoutError = new Error(`openCamera timeout after ${timeoutMs}ms`);
+          timeoutError.code = "CAMERA_OPEN_TIMEOUT";
+          timeoutError.isCameraTimeout = true;
+          reject(timeoutError);
+        }, timeoutMs);
+      })
+    ]);
+  } finally {
+    settled = true;
+    if (timeoutId !== null) {
+      window.clearTimeout(timeoutId);
+    }
+  }
+}
+function resolveCameraUnavailableNotice(permissionResult = null, fallbackNotice = "") {
+  if (permissionResult && permissionResult.cameraStatus === "unsupported-client" && safeString(permissionResult.message)) {
+    return safeString(permissionResult.message);
+  }
+  if (permissionResult && permissionResult.cameraRequested && permissionResult.cameraGranted !== true && safeString(permissionResult.message)) {
+    return safeString(permissionResult.message);
+  }
+  return safeString(fallbackNotice) || "\u672A\u83B7\u5F97\u6444\u50CF\u5934\u6743\u9650\uFF0C\u5DF2\u5173\u95ED\u672C\u5730\u753B\u9762\u7EE7\u7EED\u901A\u8BDD";
+}
 function shouldAttemptLocalCamera() {
-  return state.activeMediaType === CALL_MEDIA.video && state.preferredVideoEnabled && !state.cameraPermissionDenied;
+  return state.activeMediaType === CALL_MEDIA.video && state.preferredVideoEnabled && !state.cameraPermissionDenied && !state.cameraUnsupportedClient && !state.cameraPipelineTainted;
 }
 function shouldAttemptLocalMicrophone() {
   return state.preferredAudioEnabled;
@@ -3848,10 +4192,14 @@ async function ensureLocalMediaActive({
   allowCameraFailure = false,
   noticeOnCameraFailure = "",
   permissionResult: initialPermissionResult = null,
-  expectedSessionKey = ""
+  expectedSessionKey = "",
+  expectedSessionGeneration = 0
 }) {
   const needsCamera = Boolean(withCamera && !state.videoEnabled);
   const needsMicrophone = Boolean(withMicrophone && !state.audioEnabled);
+  const expectedCameraIntentGeneration = state.cameraIntentGeneration;
+  const skipCameraBecauseTainted = Boolean(needsCamera && state.cameraPipelineTainted);
+  const skipCameraBecauseUnsupported = Boolean(needsCamera && state.cameraUnsupportedClient);
   diagLog(
     "ensure_local_media_active_start",
     captureRuntimeSnapshot({
@@ -3860,15 +4208,100 @@ async function ensureLocalMediaActive({
       withMicrophone: withMicrophone === true,
       allowCameraFailure,
       expectedSessionKey,
+      expectedSessionGeneration,
       needsCamera,
-      needsMicrophone
+      needsMicrophone,
+      cameraPipelineTainted: state.cameraPipelineTainted,
+      cameraUnsupportedClient: state.cameraUnsupportedClient
     })
   );
-  const permissionResult = initialPermissionResult || (needsCamera || needsMicrophone ? await requestHostMediaPermissions({
-    camera: needsCamera,
-    microphone: needsMicrophone,
-    reason
-  }) : null);
+  const requestCameraPermission = needsCamera && !skipCameraBecauseTainted && !skipCameraBecauseUnsupported;
+  let permissionResult = initialPermissionResult;
+  const isCameraRequestSuperseded = () => needsCamera && (
+    state.cameraIntentGeneration !== expectedCameraIntentGeneration ||
+    state.videoEnabled ||
+    (reason !== "toggle_camera" && reason !== "incoming_camera_preview" && state.preferredVideoEnabled !== true)
+  );
+  if (!permissionResult && (requestCameraPermission || needsMicrophone)) {
+    try {
+      permissionResult = await requestHostMediaPermissions({
+        camera: requestCameraPermission,
+        microphone: needsMicrophone,
+        reason
+      });
+    } catch (permError) {
+      if (isExpectedSessionStale(expectedSessionKey, expectedSessionGeneration) || (needsCamera && !needsMicrophone && isCameraRequestSuperseded())) {
+        return {
+          microphoneGranted: !needsMicrophone,
+          cameraGranted: state.videoEnabled,
+          degradedToAudio: false,
+          cameraFailed: false,
+          cameraTimedOut: false,
+          aborted: true
+        };
+      }
+      if (needsCamera && !needsMicrophone && allowCameraFailure) {
+        const permErrText = trimDiagText(permError?.message || permError);
+        diagLog("ensure_local_media_active_camera_permission_error", captureRuntimeSnapshot({
+          reason,
+          error: permErrText
+        }));
+        state.videoEnabled = false;
+        state.preferredVideoEnabled = false;
+        state.cameraPermissionDenied = true;
+        setSessionNotice(
+          permErrText.includes("timeout")
+            ? "\u6444\u50CF\u5934\u6743\u9650\u786E\u8BA4\u8D85\u65F6\uFF0C\u5DF2\u5173\u95ED\u672C\u5730\u753B\u9762\u7EE7\u7EED\u901A\u8BDD"
+            : resolveCameraUnavailableNotice(null, noticeOnCameraFailure)
+        );
+        render();
+        return {
+          microphoneGranted: true,
+          cameraGranted: false,
+          degradedToAudio: true,
+          cameraFailed: true,
+          cameraTimedOut: permErrText.includes("timeout"),
+          aborted: false
+        };
+      }
+      throw permError;
+    }
+  }
+  if (isExpectedSessionStale(expectedSessionKey, expectedSessionGeneration)) {
+    diagLog(
+      "ensure_local_media_active_aborted_stale_after_permissions",
+      buildExpectedSessionSnapshot(reason, expectedSessionKey, expectedSessionGeneration)
+    );
+    return {
+      microphoneGranted: !needsMicrophone || permissionResult?.microphoneGranted !== false,
+      cameraGranted: false,
+      degradedToAudio: needsCamera,
+      cameraFailed: false,
+      cameraTimedOut: false,
+      aborted: true
+    };
+  }
+  const cameraIntentSuperseded = isCameraRequestSuperseded();
+  if (cameraIntentSuperseded && !needsMicrophone) {
+    diagLog(
+      "ensure_local_media_active_aborted_camera_intent_superseded",
+      captureRuntimeSnapshot({
+        reason,
+        expectedCameraIntentGeneration,
+        currentCameraIntentGeneration: state.cameraIntentGeneration,
+        videoEnabled: state.videoEnabled,
+        preferredVideoEnabled: state.preferredVideoEnabled
+      })
+    );
+    return {
+      microphoneGranted: true,
+      cameraGranted: state.videoEnabled,
+      degradedToAudio: false,
+      cameraFailed: false,
+      cameraTimedOut: false,
+      aborted: true
+    };
+  }
   if (permissionResult) {
     applyPermissionSnapshot(permissionResult);
     diagLog(
@@ -3888,9 +4321,14 @@ async function ensureLocalMediaActive({
     );
   }
   const microphoneGranted = !needsMicrophone || permissionResult?.microphoneGranted !== false;
-  const cameraGranted = !needsCamera || permissionResult?.cameraGranted !== false;
+  let cameraGranted = !needsCamera || (!cameraIntentSuperseded && !skipCameraBecauseTainted && !skipCameraBecauseUnsupported && !state.cameraUnsupportedClient && permissionResult?.cameraGranted !== false);
+  let cameraFailed = skipCameraBecauseTainted;
+  let cameraTimedOut = skipCameraBecauseTainted;
   if (!microphoneGranted) {
     throw new Error(getPermissionErrorMessage(permissionResult, "\u7F3A\u5C11\u9EA6\u514B\u98CE\u6743\u9650"));
+  }
+  if (skipCameraBecauseTainted && !allowCameraFailure) {
+    throw new Error("\u6444\u50CF\u5934\u901A\u9053\u5F02\u5E38\uFF0C\u8BF7\u7ED3\u675F\u901A\u8BDD\u540E\u91CD\u8BD5");
   }
   if (needsCamera && !cameraGranted && !allowCameraFailure) {
     throw new Error(getPermissionErrorMessage(permissionResult, "\u7F3A\u5C11\u6444\u50CF\u5934\u6743\u9650"));
@@ -3909,18 +4347,22 @@ async function ensureLocalMediaActive({
       microphoneGranted,
       cameraGranted,
       degradedToAudio: needsCamera && !cameraGranted,
+      cameraFailed,
+      cameraTimedOut,
       aborted: false
     };
   }
-  if (isExpectedSessionStale(expectedSessionKey)) {
+  if (isExpectedSessionStale(expectedSessionKey, expectedSessionGeneration)) {
     diagLog(
       "ensure_local_media_active_aborted_stale_session",
-      buildExpectedSessionSnapshot(reason, expectedSessionKey)
+      buildExpectedSessionSnapshot(reason, expectedSessionKey, expectedSessionGeneration)
     );
     return {
       microphoneGranted,
       cameraGranted,
       degradedToAudio: needsCamera && !cameraGranted,
+      cameraFailed,
+      cameraTimedOut,
       aborted: true
     };
   }
@@ -3933,7 +4375,7 @@ async function ensureLocalMediaActive({
     );
     try {
       await state.engine.openMicrophone();
-      if (isExpectedSessionStale(expectedSessionKey)) {
+      if (isExpectedSessionStale(expectedSessionKey, expectedSessionGeneration)) {
         try {
           await state.engine.closeMicrophone();
         } catch (_) {
@@ -3941,12 +4383,14 @@ async function ensureLocalMediaActive({
         state.audioEnabled = false;
         diagLog(
           "ensure_local_media_active_aborted_after_open_microphone",
-          buildExpectedSessionSnapshot(reason, expectedSessionKey)
+          buildExpectedSessionSnapshot(reason, expectedSessionKey, expectedSessionGeneration)
         );
         return {
           microphoneGranted,
           cameraGranted,
           degradedToAudio: needsCamera && !cameraGranted,
+          cameraFailed,
+          cameraTimedOut,
           aborted: true
         };
       }
@@ -3969,32 +4413,42 @@ async function ensureLocalMediaActive({
       throw error;
     }
   }
-  if (needsCamera && cameraGranted) {
+  if (needsCamera && !cameraIntentSuperseded && cameraGranted && !state.cameraPipelineTainted && !state.cameraUnsupportedClient) {
+    const originEngine = state.engine;
+    const opId = ++state.cameraOpenOpId;
+    state.cameraOwnerOpId = opId;
     state.videoEnabled = true;
     render();
     diagLog(
       "ensure_local_media_active_open_camera_start",
       captureRuntimeSnapshot({
-        reason
+        reason,
+        opId
       })
     );
     try {
-      await state.engine.openCamera(LOCAL_VIDEO_ID);
-      if (isExpectedSessionStale(expectedSessionKey)) {
-        try {
-          await state.engine.closeCamera();
-        } catch (_) {
+      await openCameraWithTimeout(LOCAL_VIDEO_ID, { opId });
+      const isStale = originEngine !== state.engine || opId !== state.cameraOpenOpId || state.cameraIntentGeneration !== expectedCameraIntentGeneration || isExpectedSessionStale(expectedSessionKey, expectedSessionGeneration);
+      if (isStale) {
+        // Close ONLY if no newer op owns the camera on originEngine; never close a newer session's camera!
+        if (originEngine && (originEngine !== state.engine || state.cameraOwnerOpId === 0 || state.cameraOwnerOpId === opId)) {
+          await closeLocalCameraSafely({
+            reason: "stale_open_camera_cleanup",
+            expectedEngine: originEngine,
+            expectedOpId: opId,
+            allowWhenTainted: true
+          });
         }
-        state.videoEnabled = false;
-        render();
         diagLog(
           "ensure_local_media_active_aborted_after_open_camera",
-          buildExpectedSessionSnapshot(reason, expectedSessionKey)
+          buildExpectedSessionSnapshot(reason, expectedSessionKey, expectedSessionGeneration)
         );
         return {
           microphoneGranted,
           cameraGranted,
           degradedToAudio: needsCamera && !cameraGranted,
+          cameraFailed,
+          cameraTimedOut,
           aborted: true
         };
       }
@@ -4003,27 +4457,86 @@ async function ensureLocalMediaActive({
       diagLog(
         "ensure_local_media_active_open_camera_success",
         captureRuntimeSnapshot({
-          reason
+          reason,
+          opId
         })
       );
     } catch (error) {
+      const isTimeout = error?.isCameraTimeout === true || error?.code === "CAMERA_OPEN_TIMEOUT";
+      const isStale = originEngine !== state.engine || opId !== state.cameraOpenOpId || state.cameraIntentGeneration !== expectedCameraIntentGeneration || isExpectedSessionStale(expectedSessionKey, expectedSessionGeneration);
+      if (isStale) {
+        if (isTimeout && originEngine === state.engine) {
+          const anotherOpOwnsCamera = state.videoEnabled && state.cameraOwnerOpId > 0 && state.cameraOwnerOpId !== opId;
+          markCameraPipelineTainted(
+            anotherOpOwnsCamera ? "stale_camera_open_timeout" : "camera_open_timeout",
+            error?.message || error,
+            { preserveActiveVideo: anotherOpOwnsCamera }
+          );
+        }
+        diagLog(
+          isTimeout ? "ensure_local_media_active_stale_open_camera_timeout" : "ensure_local_media_active_stale_open_camera_failed",
+          buildExpectedSessionSnapshot(reason, expectedSessionKey, expectedSessionGeneration)
+        );
+        return {
+          microphoneGranted,
+          cameraGranted: false,
+          degradedToAudio: true,
+          cameraFailed: true,
+          cameraTimedOut: isTimeout,
+          aborted: true
+        };
+      }
+      if (isTimeout && originEngine === state.engine) {
+        markCameraPipelineTainted("camera_open_timeout", error?.message || error);
+      }
       state.videoEnabled = false;
-      render();
-      emitStateSnapshot("camera_open_failed", { force: true });
+      state.preferredVideoEnabled = false;
+      if (state.cameraOwnerOpId === opId) {
+        state.cameraOwnerOpId = 0;
+      }
+      cameraGranted = false;
+      cameraFailed = true;
+      cameraTimedOut = isTimeout;
+      emitStateSnapshot(isTimeout ? "camera_open_timeout" : "camera_open_failed", { force: true });
       diagLog(
-        "ensure_local_media_active_open_camera_failed",
+        isTimeout ? "ensure_local_media_active_open_camera_timeout" : "ensure_local_media_active_open_camera_failed",
         captureRuntimeSnapshot({
           reason,
+          opId,
+          isTimeout,
+          allowCameraFailure,
           error: trimDiagText(error?.message || error)
         })
       );
+      if (allowCameraFailure) {
+        setSessionNotice(
+          isTimeout
+            ? "\u6444\u50CF\u5934\u542F\u52A8\u8D85\u65F6\uFF0C\u5DF2\u5173\u95ED\u672C\u5730\u753B\u9762\u7EE7\u7EED\u901A\u8BDD"
+            : "\u6444\u50CF\u5934\u6253\u5F00\u5931\u8D25\uFF0C\u5DF2\u5173\u95ED\u672C\u5730\u753B\u9762\u7EE7\u7EED\u901A\u8BDD"
+        );
+        render();
+        return {
+          microphoneGranted,
+          cameraGranted: false,
+          degradedToAudio: true,
+          cameraFailed: true,
+          cameraTimedOut: isTimeout,
+          aborted: false
+        };
+      }
+      render();
       throw error;
     }
   }
   if (needsCamera && !cameraGranted) {
     state.videoEnabled = false;
-    if (noticeOnCameraFailure) {
-      setSessionNotice(noticeOnCameraFailure);
+    state.preferredVideoEnabled = false;
+    if (skipCameraBecauseTainted) {
+      setSessionNotice("\u6444\u50CF\u5934\u901A\u9053\u5F02\u5E38\uFF0C\u5DF2\u5173\u95ED\u672C\u5730\u753B\u9762\u7EE7\u7EED\u901A\u8BDD");
+    } else if (skipCameraBecauseUnsupported || state.cameraUnsupportedClient) {
+      setSessionNotice(state.cameraUnsupportedReason || resolveCameraUnavailableNotice(permissionResult, noticeOnCameraFailure));
+    } else {
+      setSessionNotice(resolveCameraUnavailableNotice(permissionResult, noticeOnCameraFailure));
     }
   }
   render();
@@ -4031,18 +4544,22 @@ async function ensureLocalMediaActive({
     "ensure_local_media_active_done",
     captureRuntimeSnapshot({
       reason,
-      degradedToAudio: needsCamera && !cameraGranted
+      degradedToAudio: needsCamera && !cameraGranted,
+      cameraFailed,
+      cameraTimedOut
     })
   );
   return {
     microphoneGranted,
     cameraGranted,
     degradedToAudio: needsCamera && !cameraGranted,
+    cameraFailed,
+    cameraTimedOut,
     aborted: false
   };
 }
-async function prepareIncomingVideoPreview(expectedSessionKey = "") {
-  if (!state.engine || state.phase !== CALL_PHASE.incoming || state.activeMediaType !== CALL_MEDIA.video || state.preferredVideoEnabled !== true) {
+async function prepareIncomingVideoPreview(expectedSessionKey = "", expectedSessionGeneration = 0) {
+  if (!state.engine || state.phase !== CALL_PHASE.incoming || state.activeMediaType !== CALL_MEDIA.video || state.preferredVideoEnabled !== true || state.cameraPipelineTainted) {
     return;
   }
   try {
@@ -4051,21 +4568,22 @@ async function prepareIncomingVideoPreview(expectedSessionKey = "") {
       withMicrophone: false,
       reason: "incoming_auto_camera_preview",
       allowCameraFailure: true,
-      noticeOnCameraFailure: "\u672A\u83B7\u5F97\u6444\u50CF\u5934\u6743\u9650\uFF0C\u5C06\u4EE5\u8BED\u97F3\u65B9\u5F0F\u63A5\u542C",
-      expectedSessionKey
+      noticeOnCameraFailure: "\u672A\u83B7\u5F97\u6444\u50CF\u5934\u6743\u9650\uFF0C\u5DF2\u5173\u95ED\u672C\u5730\u753B\u9762",
+      expectedSessionKey,
+      expectedSessionGeneration
     });
     if (mediaResult.aborted) {
       return;
     }
-    state.preferredVideoEnabled = mediaResult.cameraGranted === true;
+    state.preferredVideoEnabled = mediaResult.cameraGranted === true && mediaResult.cameraFailed !== true;
     render();
   } catch (error) {
     console.warn("[DesktopCall] incoming video preview failed", error);
-    if (expectedSessionKey && resolveCallSessionKey() && resolveCallSessionKey() !== expectedSessionKey) {
+    if (isExpectedSessionStale(expectedSessionKey, expectedSessionGeneration)) {
       return;
     }
     state.preferredVideoEnabled = false;
-    setSessionNotice("\u672A\u83B7\u5F97\u6444\u50CF\u5934\u6743\u9650\uFF0C\u5C06\u4EE5\u8BED\u97F3\u65B9\u5F0F\u63A5\u542C");
+    setSessionNotice("\u6444\u50CF\u5934\u6253\u5F00\u5931\u8D25\uFF0C\u5DF2\u5173\u95ED\u672C\u5730\u753B\u9762");
     render();
   }
 }
@@ -4123,27 +4641,47 @@ async function toggleCamera() {
   );
   if (state.phase === CALL_PHASE.incoming) {
     if (state.videoEnabled) {
-      await state.engine.closeCamera();
-      state.videoEnabled = false;
+      state.cameraIntentGeneration += 1;
       state.preferredVideoEnabled = false;
+      const closeResult = await closeLocalCameraSafely({ reason: "toggle_camera_incoming", allowWhenTainted: true });
+      if (closeResult.closed) {
+        state.videoEnabled = false;
+        state.preferredVideoEnabled = false;
+        clearSessionNotice();
+      } else if (closeResult.tainted) {
+        state.videoEnabled = false;
+        state.preferredVideoEnabled = false;
+        setSessionNotice("\u6444\u50CF\u5934\u5173\u95ED\u8D85\u65F6\uFF0C\u901A\u8BDD\u7ED3\u675F\u540E\u5C06\u81EA\u52A8\u6062\u590D");
+      } else {
+        state.preferredVideoEnabled = true;
+        setSessionNotice("\u6444\u50CF\u5934\u5173\u95ED\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5");
+      }
       render();
       diagLog(
         "toggle_camera_done",
         captureRuntimeSnapshot({
           reason: "toggle_camera",
-          incomingOnly: true
+          incomingOnly: true,
+          closed: closeResult.closed,
+          tainted: closeResult.tainted
         })
       );
       return;
     }
+    state.cameraIntentGeneration += 1;
+    state.preferredVideoEnabled = true;
     const mediaResult2 = await ensureLocalMediaActive({
       withCamera: true,
       withMicrophone: false,
       reason: "incoming_camera_preview",
       allowCameraFailure: true,
-      noticeOnCameraFailure: "\u672A\u83B7\u5F97\u6444\u50CF\u5934\u6743\u9650\uFF0C\u5C06\u4EE5\u8BED\u97F3\u65B9\u5F0F\u63A5\u542C"
+      noticeOnCameraFailure: "\u672A\u83B7\u5F97\u6444\u50CF\u5934\u6743\u9650\uFF0C\u5DF2\u5173\u95ED\u672C\u5730\u753B\u9762",
+      expectedSessionKey: resolveCallSessionKey(),
+      expectedSessionGeneration: state.sessionGeneration
     });
-    state.preferredVideoEnabled = mediaResult2.cameraGranted === true;
+    if (!mediaResult2.aborted) {
+      state.preferredVideoEnabled = mediaResult2.cameraGranted === true && mediaResult2.cameraFailed !== true;
+    }
     diagLog(
       "toggle_camera_done",
       captureRuntimeSnapshot({
@@ -4158,20 +4696,38 @@ async function toggleCamera() {
     return;
   }
   if (state.videoEnabled) {
-    await state.engine.closeCamera();
-    state.videoEnabled = false;
+    state.cameraIntentGeneration += 1;
     state.preferredVideoEnabled = false;
+    const closeResult = await closeLocalCameraSafely({ reason: "toggle_camera", allowWhenTainted: true });
+    if (closeResult.closed) {
+      state.videoEnabled = false;
+      state.preferredVideoEnabled = false;
+      clearSessionNotice();
+    } else if (closeResult.tainted) {
+      state.videoEnabled = false;
+      state.preferredVideoEnabled = false;
+      setSessionNotice("\u6444\u50CF\u5934\u5173\u95ED\u8D85\u65F6\uFF0C\u901A\u8BDD\u7ED3\u675F\u540E\u5C06\u81EA\u52A8\u6062\u590D");
+    } else {
+      state.preferredVideoEnabled = true;
+      setSessionNotice("\u6444\u50CF\u5934\u5173\u95ED\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5");
+    }
     render();
     return;
   }
+  state.cameraIntentGeneration += 1;
+  state.preferredVideoEnabled = true;
   const mediaResult = await ensureLocalMediaActive({
     withCamera: true,
     withMicrophone: false,
     reason: "toggle_camera",
     allowCameraFailure: true,
-    noticeOnCameraFailure: "\u672A\u83B7\u5F97\u6444\u50CF\u5934\u6743\u9650\uFF0C\u65E0\u6CD5\u5F00\u542F\u672C\u5730\u89C6\u9891"
+    noticeOnCameraFailure: "\u672A\u83B7\u5F97\u6444\u50CF\u5934\u6743\u9650\uFF0C\u65E0\u6CD5\u5F00\u542F\u672C\u5730\u89C6\u9891",
+    expectedSessionKey: resolveCallSessionKey(),
+    expectedSessionGeneration: state.sessionGeneration
   });
-  state.preferredVideoEnabled = mediaResult.cameraGranted === true;
+  if (!mediaResult.aborted) {
+    state.preferredVideoEnabled = mediaResult.cameraGranted === true && mediaResult.cameraFailed !== true;
+  }
   diagLog(
     "toggle_camera_done",
     captureRuntimeSnapshot({
@@ -4205,34 +4761,131 @@ async function acceptIncomingCall() {
   if (!state.engine) {
     return;
   }
-  const withCamera = state.activeMediaType === CALL_MEDIA.video && state.preferredVideoEnabled === true;
+  const expectedSessionKey = resolveCallSessionKey();
+  const expectedSessionGeneration = state.sessionGeneration;
+  const withCamera = state.activeMediaType === CALL_MEDIA.video && state.preferredVideoEnabled === true && !state.cameraPipelineTainted;
   const withMicrophone = state.preferredAudioEnabled === true;
-  const mediaResult = await ensureLocalMediaActive({
-    withCamera,
+  const micResult = await ensureLocalMediaActive({
+    withCamera: false,
     withMicrophone,
-    reason: "accept_call",
-    allowCameraFailure: withCamera,
-    noticeOnCameraFailure: "\u672A\u83B7\u5F97\u6444\u50CF\u5934\u6743\u9650\uFF0C\u5DF2\u5207\u6362\u4E3A\u8BED\u97F3\u63A5\u542C"
+    reason: "accept_call_mic",
+    expectedSessionKey,
+    expectedSessionGeneration
   });
+  if (micResult.aborted || isExpectedSessionStale(expectedSessionKey, expectedSessionGeneration)) {
+    return;
+  }
   state.preferredAudioEnabled = withMicrophone;
-  state.preferredVideoEnabled = withCamera ? mediaResult.cameraGranted === true : false;
   state.activeDevicePopover = "";
   await state.engine.accept();
+  if (withCamera && !state.videoEnabled && !isExpectedSessionStale(expectedSessionKey, expectedSessionGeneration)) {
+    void ensureLocalMediaActive({
+      withCamera: true,
+      withMicrophone: false,
+      reason: "accept_call_camera",
+      allowCameraFailure: true,
+      noticeOnCameraFailure: "\u672A\u83B7\u5F97\u6444\u50CF\u5934\u6743\u9650\uFF0C\u5DF2\u5173\u95ED\u672C\u5730\u753B\u9762\u7EE7\u7EED\u901A\u8BDD",
+      expectedSessionKey,
+      expectedSessionGeneration
+    }).then((cameraResult) => {
+      if (!cameraResult || cameraResult.aborted || isExpectedSessionStale(expectedSessionKey, expectedSessionGeneration)) {
+        return;
+      }
+      state.preferredVideoEnabled = cameraResult.cameraGranted === true && cameraResult.cameraFailed !== true;
+      render();
+    }).catch(() => {
+    });
+  }
+}
+async function invokeEngineHangupSignaling(engine, expectedHangupGen = 0) {
+  if (!engine) {
+    return;
+  }
+  // TUICallEngine.hangup() invokes this.closeCamera() synchronously up to its first await.
+  // Calling engine.hangup() synchronously and restoring engine.closeCamera in finally ensures
+  // engine.closeCamera is NEVER left stubbed during any subsequent microtask or async wait.
+  const originalCloseCamera = engine.closeCamera;
+  let patched = false;
+  let hangupPromise;
+  try {
+    if (typeof originalCloseCamera === "function") {
+      engine.closeCamera = () => Promise.resolve();
+      patched = true;
+    }
+    hangupPromise = Promise.resolve(engine.hangup());
+  } catch (syncError) {
+    hangupPromise = Promise.reject(syncError);
+  } finally {
+    if (patched) {
+      engine.closeCamera = originalCloseCamera;
+    }
+  }
+  try {
+    await withTimeout(hangupPromise, 2e3, "engine hangup timeout");
+  } catch (error) {
+    const canSendFallbackHangup = state.engine === engine &&
+      !getFlutterHasActiveCall() &&
+      (expectedHangupGen === 0 || state.sessionGeneration <= expectedHangupGen + 2);
+    if (canSendFallbackHangup && typeof engine.JSCallNativeFunctionPromise === "function") {
+      await withTimeout(engine.JSCallNativeFunctionPromise("hangup"), 1500, "direct hangup timeout").catch(() => {
+      });
+    }
+    throw error;
+  }
 }
 async function hangupCall() {
   if (!state.engine) {
     return;
   }
   const engine = state.engine;
+  const hangupSessionGen = state.sessionGeneration;
+  state.cameraIntentGeneration += 1;
+  state.preferredVideoEnabled = false;
   state.pendingLocalTerminalAction = "hangup";
   diagLog("hangup_call_start", captureRuntimeSnapshot({
     pendingLocalTerminalAction: state.pendingLocalTerminalAction
   }));
-  postLocalTerminalToWebHost("end", "\u901A\u8BDD\u5DF2\u7ED3\u675F");
-  void engine.hangup().catch(() => {
-    state.pendingLocalTerminalAction = "";
-    diagLog("hangup_call_engine_failed", captureRuntimeSnapshot());
+  // Bound local camera teardown BEFORE emitting local terminal hint and invoking engine.hangup(),
+  // retrying non-timeout failures once and tainting the engine if camera stop cannot be confirmed.
+  if (state.cameraOpenInFlight || state.cameraCloseInFlight) {
+    markCameraPipelineTainted("hangup_while_camera_busy", "hangup requested while camera operation in flight");
+  } else if (state.videoEnabled && !state.cameraPipelineTainted) {
+    await closeTerminalCameraWithFallback(engine, "hangup_close_camera", TERMINAL_CAMERA_CLOSE_TIMEOUT_MS);
+  }
+  if (state.engine !== engine || state.sessionGeneration !== hangupSessionGen) {
+    return;
+  }
+  const hangupSignalingPromise = invokeEngineHangupSignaling(engine, hangupSessionGen);
+  let hangupSettled = false;
+  void hangupSignalingPromise.then(
+    () => {
+      hangupSettled = true;
+    },
+    () => {
+      hangupSettled = true;
+      state.pendingLocalTerminalAction = "";
+      if (state.engine === engine) {
+        markCameraPipelineTainted("hangup_signaling_failed", "engine hangup signaling failed or timed out");
+      }
+      diagLog("hangup_call_engine_failed", captureRuntimeSnapshot());
+    }
+  );
+  // Wait briefly (up to 400ms) for remote hangup signaling to settle; if still pending, taint the
+  // engine BEFORE emitting terminal end so the host destroys & rebuilds rather than reusing an engine
+  // with an in-flight hangup Promise that could hang up a subsequent call.
+  await withTimeout(
+    hangupSignalingPromise.catch(() => undefined),
+    HANGUP_SIGNALING_WAIT_MS,
+    "hangup signaling wait timeout"
+  ).catch(() => {
+    if (!hangupSettled && state.engine === engine) {
+      markCameraPipelineTainted("hangup_signaling_pending", "engine hangup signaling still pending after wait budget");
+    }
   });
+  if (state.engine !== engine || state.sessionGeneration !== hangupSessionGen) {
+    return;
+  }
+  postLocalTerminalToWebHost("end", "\u901A\u8BDD\u5DF2\u7ED3\u675F");
   await finalizeTerminalState("end", {}, "\u901A\u8BDD\u5DF2\u7ED3\u675F");
   diagLog("hangup_call_done", captureRuntimeSnapshot());
 }
@@ -4278,7 +4931,7 @@ async function bootstrap(payload = {}) {
     safeString(payload.nickName),
     safeString(payload.avatar)
   ].join("|");
-  if (state.initialized && state.bootstrapSignature === signature && state.engine) {
+  if (state.initialized && state.bootstrapSignature === signature && state.engine && !state.cameraPipelineTainted) {
     await configureTRTCAutoplayHandling();
     diagLog("bootstrap_reuse_existing_engine", {
       userId: safeString(payload.userId),
@@ -4302,6 +4955,9 @@ async function bootstrap(payload = {}) {
   const engine = callEngineExport.value.createInstance({
     SDKAppID: safeNumber(payload.sdkAppId), tim: sharedIM.chat
   });
+  if (engine && typeof engine.closeCamera === "function") {
+    engine.__rawCloseCamera = engine.closeCamera.bind(engine);
+  }
   diagLog("bootstrap_engine_created", {
     engineExportSource: callEngineExport.source,
     userId: safeString(payload.userId),
@@ -4355,9 +5011,15 @@ async function bootstrap(payload = {}) {
     state.remoteVideoAvailable = false;
     state.remoteAudioAvailable = false;
     state.preferredAudioEnabled = true;
-    state.preferredVideoEnabled = state.activeMediaType === CALL_MEDIA.video;
+    if (state.cameraCloseInFlight || state.mediaCleanupInFlight) {
+      markCameraPipelineTainted("camera_cleanup_in_flight", "incoming call arrived while previous camera cleanup in flight");
+    }
+    state.preferredVideoEnabled = state.activeMediaType === CALL_MEDIA.video && !state.cameraPipelineTainted;
     state.cameraPermissionDenied = false;
     state.microphonePermissionDenied = false;
+    state.cameraIntentGeneration += 1;
+    state.sessionGeneration += 1;
+    const incomingSessionGeneration = state.sessionGeneration;
     clearSessionNotice();
     await updateCallerFromIncoming(eventPayload);
     setStatusText("\u6536\u5230\u65B0\u7684\u6765\u7535\u9080\u8BF7");
@@ -4377,7 +5039,7 @@ async function bootstrap(payload = {}) {
     });
     if (state.activeMediaType === CALL_MEDIA.video) {
       const incomingSessionKey = resolveCallSessionKey(eventPayload);
-      void prepareIncomingVideoPreview(incomingSessionKey);
+      void prepareIncomingVideoPreview(incomingSessionKey, incomingSessionGeneration);
     }
     });
   }
@@ -4391,10 +5053,15 @@ async function bootstrap(payload = {}) {
     }
     if (state.connectionRole === "outgoing") {
       markConnected(eventPayload, "user_accept");
+      const currentSessionGeneration = state.sessionGeneration;
       await ensureLocalMediaActive({
         withCamera: shouldAttemptLocalCamera(),
         withMicrophone: shouldAttemptLocalMicrophone(),
-        reason: "caller_connected"
+        reason: "caller_connected",
+        allowCameraFailure: true,
+        noticeOnCameraFailure: "\u6444\u50CF\u5934\u6253\u5F00\u5931\u8D25\uFF0C\u5DF2\u5173\u95ED\u672C\u5730\u753B\u9762\u7EE7\u7EED\u901A\u8BDD",
+        expectedSessionKey: resolveCallSessionKey(eventPayload),
+        expectedSessionGeneration: currentSessionGeneration
       });
     }
   });
@@ -4483,10 +5150,15 @@ async function bootstrap(payload = {}) {
   });
   bindEngineEvent(import_call_engine_lite_js.TUICallEvent.ON_CALL_BEGIN, async (eventPayload) => {
     markConnected(eventPayload, "on_call_begin");
+    const currentSessionGeneration = state.sessionGeneration;
     await ensureLocalMediaActive({
       withCamera: shouldAttemptLocalCamera(),
       withMicrophone: shouldAttemptLocalMicrophone(),
-      reason: "call_begin"
+      reason: "call_begin",
+      allowCameraFailure: true,
+      noticeOnCameraFailure: "\u6444\u50CF\u5934\u6253\u5F00\u5931\u8D25\uFF0C\u5DF2\u5173\u95ED\u672C\u5730\u753B\u9762\u7EE7\u7EED\u901A\u8BDD",
+      expectedSessionKey: resolveCallSessionKey(eventPayload),
+      expectedSessionGeneration: currentSessionGeneration
     });
   });
   bindEngineEvent(import_call_engine_lite_js.TUICallEvent.ON_CALL_END, async (eventPayload) => {
@@ -4580,6 +5252,12 @@ async function startOutgoingCall(payload = {}) {
     throw new Error("\u684C\u9762\u901A\u8BDD\u5F15\u64CE\u5C1A\u672A\u521D\u59CB\u5316");
   }
   const mediaType = resolveMediaType(payload.mediaType);
+  if (state.cameraCloseInFlight || state.mediaCleanupInFlight) {
+    markCameraPipelineTainted("camera_cleanup_in_flight", "outgoing call started while previous camera cleanup in flight");
+  }
+  state.cameraIntentGeneration += 1;
+  state.sessionGeneration += 1;
+  const expectedSessionGeneration = state.sessionGeneration;
   state.connectionRole = "outgoing";
   state.phase = CALL_PHASE.outgoing;
   state.activeRoomId = safeString(payload.roomId);
@@ -4596,7 +5274,7 @@ async function startOutgoingCall(payload = {}) {
   state.remoteAudioObserved = false;
   state.speakerEnabled = true;
   state.preferredAudioEnabled = true;
-  state.preferredVideoEnabled = mediaType === CALL_MEDIA.video;
+  state.preferredVideoEnabled = mediaType === CALL_MEDIA.video && !state.cameraPipelineTainted;
   state.cameraPermissionDenied = false;
   state.microphonePermissionDenied = false;
   clearSessionNotice();
@@ -4604,40 +5282,39 @@ async function startOutgoingCall(payload = {}) {
   setStatusText("\u6B63\u5728\u68C0\u67E5\u901A\u8BDD\u6743\u9650...");
   render();
   const expectedSessionKey = safeString(payload.roomId) || resolveCallSessionKey(payload);
-  const permissionResult = await requestHostMediaPermissions({
-    camera: mediaType === CALL_MEDIA.video,
+  const wantVideo = mediaType === CALL_MEDIA.video;
+  // Request microphone ONLY before signaling so camera permission dialogs or probes can never block engine.calls().
+  const micPermissionResult = await requestHostMediaPermissions({
+    camera: false,
     microphone: true,
-    reason: "outgoing_call"
+    reason: "outgoing_call_mic"
   });
-  applyPermissionSnapshot(permissionResult);
-  if (permissionResult.microphoneGranted !== true) {
-    throw new Error(getPermissionErrorMessage(permissionResult));
+  if (isExpectedSessionStale(expectedSessionKey, expectedSessionGeneration)) {
+    diagLog(
+      "start_outgoing_call_stale_after_permissions",
+      buildExpectedSessionSnapshot("outgoing_permissions", expectedSessionKey, expectedSessionGeneration)
+    );
+    return;
   }
-  if (mediaType === CALL_MEDIA.video && permissionResult.cameraGranted !== true) {
-    state.preferredVideoEnabled = false;
-    state.videoEnabled = false;
-    setSessionNotice("\u672A\u83B7\u5F97\u6444\u50CF\u5934\u6743\u9650\uFF0C\u5C06\u4EE5\u8BED\u97F3\u65B9\u5F0F\u53D1\u8D77\u901A\u8BDD");
-    render();
+  applyPermissionSnapshot(micPermissionResult);
+  if (micPermissionResult.microphoneGranted !== true) {
+    throw new Error(getPermissionErrorMessage(micPermissionResult));
   }
-  const mediaResult = await ensureLocalMediaActive({
-    withCamera: mediaType === CALL_MEDIA.video,
+  const micResult = await ensureLocalMediaActive({
+    withCamera: false,
     withMicrophone: true,
-    reason: "outgoing_preflight",
-    allowCameraFailure: mediaType === CALL_MEDIA.video,
-    noticeOnCameraFailure: "\u672A\u83B7\u5F97\u6444\u50CF\u5934\u6743\u9650\uFF0C\u5C06\u4EE5\u8BED\u97F3\u65B9\u5F0F\u53D1\u8D77\u901A\u8BDD",
-    permissionResult,
-    expectedSessionKey
+    reason: "outgoing_preflight_mic",
+    permissionResult: micPermissionResult,
+    expectedSessionKey,
+    expectedSessionGeneration
   });
-  if (mediaResult.aborted || isExpectedSessionStale(expectedSessionKey)) {
+  if (micResult.aborted || isExpectedSessionStale(expectedSessionKey, expectedSessionGeneration)) {
     diagLog(
       "start_outgoing_call_skip_stale_engine_call",
-      buildExpectedSessionSnapshot("outgoing_preflight_complete", expectedSessionKey)
+      buildExpectedSessionSnapshot("outgoing_preflight_complete", expectedSessionKey, expectedSessionGeneration)
     );
     await cleanupActiveMedia();
     return;
-  }
-  if (mediaType === CALL_MEDIA.video) {
-    state.preferredVideoEnabled = mediaResult.cameraGranted === true;
   }
   const offlinePushInfo = buildOfflinePushInfo(payload, mediaType);
   diagLog("start_outgoing_call_offline_push_info", {
@@ -4665,12 +5342,51 @@ async function startOutgoingCall(payload = {}) {
     await cleanupActiveMedia();
     throw error;
   }
+  if (isExpectedSessionStale(expectedSessionKey, expectedSessionGeneration)) {
+    diagLog(
+      "start_outgoing_call_stale_after_engine_call",
+      buildExpectedSessionSnapshot("outgoing_calls_complete", expectedSessionKey, expectedSessionGeneration)
+    );
+    return;
+  }
   render();
   postToFlutter("calling", {
     roomId: state.activeRoomId,
     mediaType: state.activeMediaType,
     userData: state.lastUserData
   });
+  if (wantVideo && !isExpectedSessionStale(expectedSessionKey, expectedSessionGeneration)) {
+    if (state.cameraPipelineTainted || state.cameraUnsupportedClient) {
+      state.preferredVideoEnabled = false;
+      state.videoEnabled = false;
+      setSessionNotice(
+        state.cameraPipelineTainted
+          ? "\u6444\u50CF\u5934\u901A\u9053\u5F02\u5E38\uFF0C\u5DF2\u5173\u95ED\u672C\u5730\u753B\u9762\u7EE7\u7EED\u901A\u8BDD"
+          : (state.cameraUnsupportedReason || "\u5F53\u524D\u684C\u9762\u7AEF\u7248\u672C\u9700\u66F4\u65B0\u624D\u80FD\u5F00\u542F\u6444\u50CF\u5934\uFF0C\u5DF2\u5173\u95ED\u672C\u5730\u753B\u9762\u7EE7\u7EED\u901A\u8BDD")
+      );
+      render();
+    } else {
+      void ensureLocalMediaActive({
+        withCamera: true,
+        withMicrophone: false,
+        reason: "outgoing_async_camera",
+        allowCameraFailure: true,
+        noticeOnCameraFailure: "\u672A\u83B7\u5F97\u6444\u50CF\u5934\u6743\u9650\uFF0C\u5DF2\u5173\u95ED\u672C\u5730\u753B\u9762\u7EE7\u7EED\u901A\u8BDD",
+        expectedSessionKey,
+        expectedSessionGeneration
+      }).then((cameraResult) => {
+        if (!cameraResult || cameraResult.aborted || isExpectedSessionStale(expectedSessionKey, expectedSessionGeneration)) {
+          return;
+        }
+        state.preferredVideoEnabled = cameraResult.cameraGranted === true && cameraResult.cameraFailed !== true;
+        render();
+      }).catch((cameraError) => {
+        diagLog("outgoing_async_camera_unexpected_error", captureRuntimeSnapshot({
+          error: trimDiagText(cameraError?.message || cameraError)
+        }));
+      });
+    }
+  }
 }
 async function logout() {
   await destroyEngine();

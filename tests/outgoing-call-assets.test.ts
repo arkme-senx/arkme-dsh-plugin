@@ -161,11 +161,11 @@ describe('outgoing call assets', () => {
     const hangup = bundle.slice(bundle.indexOf('async function hangupCall()'), bundle.indexOf('async function requestToggleFullscreen()'))
 
     expect(hangup).toContain('const engine = state.engine;')
+    expect(hangup).toContain('const hangupSignalingPromise = invokeEngineHangupSignaling(engine, hangupSessionGen);')
+    expect(hangup).toContain('HANGUP_SIGNALING_WAIT_MS')
     expect(hangup).toContain('postLocalTerminalToWebHost("end", "\\u901A\\u8BDD\\u5DF2\\u7ED3\\u675F");')
-    expect(hangup).toContain('void engine.hangup().catch(() => {')
     expect(hangup).toContain('state.pendingLocalTerminalAction = "";')
     expect(hangup).toContain('await finalizeTerminalState("end", {}, "\\u901A\\u8BDD\\u5DF2\\u7ED3\\u675F");')
-    expect(hangup.indexOf('postLocalTerminalToWebHost("end"')).toBeLessThan(hangup.indexOf('void engine.hangup()'))
   })
 
   it('posts terminal events to the DSH web iframe parent when native bridges are unavailable', async () => {
@@ -208,6 +208,31 @@ describe('outgoing call assets', () => {
     expect(hint).toContain('const posted = postToWebHostBridge(payload);')
     expect(hint).toContain('diagLog("local_terminal_web_host_hint"')
     expect(bundle).not.toContain('getElapsedLabel')
+  })
+
+  it('decouples outgoing engine.calls() from camera startup and bounds openCamera with taint recovery', async () => {
+    const bundle = await readFile(join(assetDirectory, 'bundle.js'), 'utf8')
+    const startOutgoing = bundle.slice(
+      bundle.indexOf('async function startOutgoingCall('),
+      bundle.indexOf('async function logout()'),
+    )
+    const ensureMedia = bundle.slice(
+      bundle.indexOf('async function ensureLocalMediaActive('),
+      bundle.indexOf('async function prepareIncomingVideoPreview('),
+    )
+
+    expect(startOutgoing).toContain('reason: "outgoing_preflight_mic"')
+    expect(startOutgoing).toContain('withCamera: false')
+    expect(startOutgoing).toContain('reason: "outgoing_async_camera"')
+    expect(startOutgoing.indexOf('await state.engine.calls(')).toBeLessThan(
+      startOutgoing.indexOf('reason: "outgoing_async_camera"'),
+    )
+    expect(ensureMedia).toContain('openCameraWithTimeout(LOCAL_VIDEO_ID, { opId })')
+    expect(ensureMedia).toContain('if (allowCameraFailure)')
+    expect(ensureMedia).toContain('markCameraPipelineTainted("camera_open_timeout"')
+    expect(bundle).toContain('postToFlutter("media_tainted"')
+    expect(bundle).toContain('cleanup_skip_close_camera_tainted')
+    expect(bundle).toContain('invokeEngineHangupSignaling(')
   })
 })
 
