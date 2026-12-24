@@ -74,6 +74,7 @@ const VALID_SCOPES = new Set<MiniAppPermissionScope>([
   'recording:read',
   'call:read',
   'chat:read',
+  'chat:common_groups.read',
   'room:session',
   'room:state',
   'conversation:mount',
@@ -98,6 +99,7 @@ const STRICT_ISOLATED_FORBIDDEN_SCOPES = new Set<string>([
   'room:state',
   'conversation:mount',
   'conversation:state',
+  'chat:common_groups.read',
   'storage:team',
   'hardware:team',
   'hardware:control',
@@ -123,11 +125,15 @@ const CONVERSATION_PERSONAL_TOOL_ALLOWED_SCOPES = new Set<string>([
   'ai:complete',
   'activity:write',
   'chat:read',
+  'chat:common_groups.read',
   'record:read',
+  'recording:read',
+  'call:read',
   'topic:read',
+  'person:read',
   'arrangement:read',
 ])
-const CONVERSATION_KINDS = new Set<string>(['direct', 'group', 'quick_note'])
+const CONVERSATION_KINDS = new Set<string>(['direct', 'group', 'quick_note', 'team_channel'])
 const CONVERSATION_MOUNT_MODES = new Set<string>(['all', 'selected', 'none'])
 const CONVERSATION_WRITE_POLICIES = new Set<string>(['', 'any_member', 'creator_or_group_owner'])
 const CONVERSATION_DELETE_POLICIES = new Set<string>(['', 'any_member', 'creator_only', 'creator_or_group_owner'])
@@ -596,6 +602,24 @@ export function validateMiniAppManifest(
         })
       }
     }
+    if (seen.has('chat:common_groups.read')) {
+      if (!seen.has('conversation:mount')) {
+        errors.push({
+          severity: 'error',
+          code: 'manifest_conversation_permission_missing',
+          path: 'manifest.json#permissions',
+          message: '声明 chat:common_groups.read 权限时必须同时声明 conversation:mount',
+        })
+      }
+      if (typeof obj.min_bridge_version !== 'string' || !semver.valid(obj.min_bridge_version) || semver.lt(obj.min_bridge_version, '2.6.0')) {
+        errors.push({
+          severity: 'error',
+          code: 'manifest_common_groups_min_bridge_too_low',
+          path: 'manifest.json#min_bridge_version',
+          message: '声明 chat:common_groups.read 权限的小程序要求 min_bridge_version >= 2.6.0',
+        })
+      }
+    }
   }
 
   if (obj.conversation === undefined) {
@@ -621,19 +645,37 @@ export function validateMiniAppManifest(
       errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: 'manifest.json#conversation', message: 'conversation 必须为对象' })
     } else {
       const supportedKindSet = new Set<string>()
-      if (!Array.isArray(conv.supported_kinds) || conv.supported_kinds.length < 1 || conv.supported_kinds.length > 3) {
-        errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: 'manifest.json#conversation.supported_kinds', message: 'conversation.supported_kinds 必须声明 1..3 种支持的对话类型（direct/group/quick_note）' })
+      if (!Array.isArray(conv.supported_kinds) || conv.supported_kinds.length < 1 || conv.supported_kinds.length > 4) {
+        errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: 'manifest.json#conversation.supported_kinds', message: 'conversation.supported_kinds 必须声明 1..4 种支持的对话类型（direct/group/quick_note/team_channel）' })
       } else {
         for (let i = 0; i < conv.supported_kinds.length; i++) {
           const rawKind = conv.supported_kinds[i]
           const kind = typeof rawKind === 'string' ? rawKind.trim() : ''
           if (!CONVERSATION_KINDS.has(kind)) {
-            errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: `manifest.json#conversation.supported_kinds[${i}]`, message: `conversation.supported_kinds 仅支持 direct / group / quick_note: ${String(rawKind)}` })
+            errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: `manifest.json#conversation.supported_kinds[${i}]`, message: `conversation.supported_kinds 仅支持 direct / group / quick_note / team_channel: ${String(rawKind)}` })
           } else if (supportedKindSet.has(kind)) {
             errors.push({ severity: 'error', code: 'manifest_conversation_invalid', path: `manifest.json#conversation.supported_kinds[${i}]`, message: `conversation.supported_kinds 包含重复项: ${kind}` })
           } else {
             supportedKindSet.add(kind)
           }
+        }
+      }
+      if (supportedKindSet.has('team_channel')) {
+        if (declaredScopeSet.has('conversation:state')) {
+          errors.push({
+            severity: 'error',
+            code: 'manifest_team_channel_state_forbidden',
+            path: 'manifest.json#conversation.supported_kinds',
+            message: 'team_channel 对话挂载仅支持个人对话工具，不支持 conversation:state 共享协同空间',
+          })
+        }
+        if (typeof obj.min_bridge_version !== 'string' || !semver.valid(obj.min_bridge_version) || semver.lt(obj.min_bridge_version, '2.6.0')) {
+          errors.push({
+            severity: 'error',
+            code: 'manifest_team_channel_min_bridge_too_low',
+            path: 'manifest.json#min_bridge_version',
+            message: 'conversation.supported_kinds 包含 team_channel 时要求 min_bridge_version >= 2.6.0',
+          })
         }
       }
       if (conv.default_mount_mode !== undefined) {
@@ -1520,7 +1562,8 @@ export function extractMiniAppScopesFromCode(source: string): MiniAppPermissionS
     [new RegExp(String.raw`\bmp(?:${dot})data(?:${dot})chat(?:${dot})(?:listConversations|queryConversations|resolveConversations|queryMessages|searchMessages|batchGetMessages|readContext|listMembers|listMessageSources|readMessageChanges|readMessageContent|stats)\b|['"]mp\.data\.chat\.(?:listConversations|queryConversations|resolveConversations|queryMessages|searchMessages|batchGetMessages|readContext|listMembers|listMessageSources|readMessageChanges|readMessageContent|stats)['"]`, 'g'), 'chat:read'],
     [new RegExp(String.raw`\bmp(?:${dot})room(?:${dot})(?:getContext|getLaunchContext|inviteToChat|shareCurrentRoom|createOpenRoom|getSnapshot|claimSeat|leaveSeat|setReady|setStatus|updateStatus|emitMilestone|host(?:${dot})(?:kick|lock)|hostKick|hostLock|realtime(?:${dot})(?:connect|send|disconnect|getStatus))\b|['"]mp\.room\.(?:getContext|getLaunchContext|inviteToChat|shareCurrentRoom|createOpenRoom|getSnapshot|claimSeat|leaveSeat|setReady|setStatus|updateStatus|emitMilestone|host\.(?:kick|lock)|hostKick|hostLock|realtime\.(?:connect|send|disconnect|getStatus))['"]`, 'g'), 'room:session'],
     [new RegExp(String.raw`\bmp(?:${dot})room(?:${dot})state(?:${dot})(?:upsert|delete|query|sync)\b|['"]mp\.room\.state\.(?:upsert|delete|query|sync)['"]`, 'g'), 'room:state'],
-    [new RegExp(String.raw`\bmp(?:${dot})conversation(?:${dot})(?:getContext|getMountSettings|openMountPicker|pickContext|listSpaces)\b|['"]mp\.conversation\.(?:getContext|getMountSettings|openMountPicker|pickContext|listSpaces)['"]`, 'g'), 'conversation:mount'],
+    [new RegExp(String.raw`\bmp(?:${dot})conversation(?:${dot})(?:getContext|getMountSettings|openMountPicker|pickContext|listSpaces|listCommonGroups)\b|['"]mp\.conversation\.(?:getContext|getMountSettings|openMountPicker|pickContext|listSpaces|listCommonGroups)['"]`, 'g'), 'conversation:mount'],
+    [new RegExp(String.raw`\bmp(?:${dot})conversation(?:${dot})listCommonGroups\b|['"]mp\.conversation\.listCommonGroups['"]|\bmp(?:${dot})data(?:${dot})chat(?:${dot})commonGroups\b|['"]mp\.data\.chat\.commonGroups['"]`, 'g'), 'chat:common_groups.read'],
     [new RegExp(String.raw`\bmp(?:${dot})conversation(?:${dot})(?:listMembers|collection(?:${dot})(?:upsert|delete|query|sync|resync))\b|['"]mp\.conversation\.(?:listMembers|collection\.(?:upsert|delete|query|sync|resync))['"]`, 'g'), 'conversation:state'],
     [new RegExp(String.raw`\bmp(?:${dot})notification(?:${dot})(?:send|requestPermission|history|schedule)\b|['"]mp\.notification\.(?:send|requestPermission|history|schedule(?:\.(?:upsert|list|delete))?)['"]`, 'g'), 'notification:send'],
   ]

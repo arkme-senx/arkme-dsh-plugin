@@ -85,6 +85,7 @@ import type {
   DesktopMiniAppGrantInput,
   DesktopMiniAppSessionSummary,
 } from './miniapps/desktop-runtime.js'
+import { DESKTOP_MINIAPP_BRIDGE_VERSION, type DesktopMiniAppConversationContext } from './miniapps/types.js'
 import { createDesktopSystemAccountBridge } from './miniapps/system-account-host-bridge.js'
 
 function isSensitiveTeamIdLaunchParamKey(key: string): boolean {
@@ -5195,13 +5196,33 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
       if (extensionId === '' && systemSlug === '') {
         throw new ArkmePluginError('miniapp-extension-id-required', '请指定要体验的小程序 ID 或系统组件标识', false, 400)
       }
-      let conversationContext:
-        | { sourceRef: string; chatSessionUid: string; kind: 'direct' | 'group'; title: string; readingDate?: string }
-        | undefined
-      if (conversationSourceRef !== '') {
+      let resolvedConversationContext: DesktopMiniAppConversationContext | undefined
+      if (params.conversationContext && typeof params.conversationContext === 'object' && !Array.isArray(params.conversationContext)) {
+        const rawConv = params.conversationContext as Record<string, unknown>
+        const convKind = typeof rawConv.kind === 'string' ? rawConv.kind.trim() : ''
+        const titleHint = typeof rawConv.titleHint === 'string' ? rawConv.titleHint.trim() : undefined
+        if (convKind === 'direct') {
+          const sourceRef = typeof rawConv.sourceRef === 'string' ? rawConv.sourceRef.trim() : ''
+          resolvedConversationContext = await service.resolveConversationMiniAppContext(
+            { kind: 'direct', sourceRef, ...(titleHint ? { titleHint } : {}) },
+            requestSignal,
+          )
+        } else if (convKind === 'team_channel') {
+          const conversationRef = typeof rawConv.conversationRef === 'string' ? rawConv.conversationRef.trim() : ''
+          const rawSide = typeof rawConv.teamSide === 'string' ? rawConv.teamSide.trim() : ''
+          const teamSide = rawSide === 'team' || rawSide === 'external' ? rawSide : undefined
+          resolvedConversationContext = await service.resolveConversationMiniAppContext(
+            { kind: 'team_channel', conversationRef, ...(teamSide ? { teamSide } : {}), ...(titleHint ? { titleHint } : {}) },
+            requestSignal,
+          )
+        } else if (convKind !== '') {
+          throw new ArkmePluginError('miniapp-conversation-unsupported', `桌面端侧边栏暂不支持对话类型：${convKind}`, false, 400)
+        }
+      } else if (conversationSourceRef !== '') {
         const resolvedConv = await service.resolveMiniAppConversationContext(conversationSourceRef)
-        conversationContext = {
+        resolvedConversationContext = {
           ...resolvedConv,
+          titleHint: resolvedConv.title,
           ...(readingDate ? { readingDate } : {}),
         }
       }
@@ -5213,12 +5234,22 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
           ...(shareRef === '' ? {} : { shareRef }),
           ...(launchSource === '' ? {} : { launchSource }),
           ...(launchParams === undefined ? {} : { launchParams }),
-          ...(conversationContext === undefined ? {} : { conversationContext }),
+          ...(resolvedConversationContext === undefined ? {} : { conversationContext: resolvedConversationContext }),
           ...(requestSignal === undefined ? {} : { signal: requestSignal }),
         })
         return sanitizeMiniAppSessionForRenderer(opened)
       } catch (error) {
         if (error instanceof ArkmePluginError) throw error
+        const errObj = error && typeof error === 'object' ? (error as { code?: unknown }) : undefined
+        if (errObj?.code === 'miniapp-conversation-kind-unsupported') {
+          throw new ArkmePluginError(
+            'miniapp-conversation-kind-unsupported',
+            error instanceof Error ? error.message : '小程序不支持当前对话类型上下文',
+            false,
+            400,
+            { cause: error },
+          )
+        }
         throw new ArkmePluginError(
           'miniapp-desktop-open-failed',
           error instanceof Error ? error.message : '打开小程序桌面体验失败',
@@ -5259,6 +5290,82 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         )
       }
     }
+    case 'miniapps.conversation.resolve': {
+      const kind = stringParam(params, 'kind').trim()
+      let ctx: DesktopMiniAppConversationContext
+      if (kind === 'direct') {
+        const sourceRef = stringParam(params, 'sourceRef').trim()
+        ctx = await service.resolveConversationMiniAppContext({ kind: 'direct', sourceRef }, requestSignal)
+      } else if (kind === 'team_channel') {
+        const conversationRef = stringParam(params, 'conversationRef').trim()
+        const rawSide = stringParam(params, 'teamSide').trim()
+        const teamSide = rawSide === 'team' || rawSide === 'external' ? rawSide : undefined
+        ctx = await service.resolveConversationMiniAppContext(
+          { kind: 'team_channel', conversationRef, ...(teamSide ? { teamSide } : {}) },
+          requestSignal,
+        )
+      } else {
+        throw new ArkmePluginError('miniapp-conversation-unsupported', '仅支持查询 direct 或 team_channel 对话小程序', false, 400)
+      }
+      const raw = await service.extensionPost<{
+        conversation_kind?: string
+        items?: Array<Record<string, unknown>>
+      }>(
+        '/api/v1/miniapps/conversation-mounts/resolve-for-conversation',
+        {
+          conversation_kind: ctx.kind,
+          chat_session_uid: ctx.chatSessionUid,
+          ...(ctx.teamSide ? { team_side: ctx.teamSide } : {}),
+          client_bridge_version: DESKTOP_MINIAPP_BRIDGE_VERSION,
+        },
+        requestSignal,
+      )
+      const items = Array.isArray(raw.items)
+        ? raw.items.map((item) => ({
+            extensionId: typeof item.extension_id === 'string' ? item.extension_id : '',
+            name: typeof item.name === 'string' ? item.name : '',
+            iconRef: typeof item.icon_ref === 'string' ? item.icon_ref : '',
+            presentation: typeof item.presentation === 'string' ? item.presentation : 'fullscreen',
+            sheetExpandable: item.sheet_expandable === true,
+            isInstalled: item.is_installed === true,
+            mountedBySelf: item.mounted_by_self === true,
+            badgeCount: typeof item.badge_count === 'number' && Number.isFinite(item.badge_count) ? item.badge_count : 0,
+            hasConversationState: item.has_conversation_state === true,
+          })).filter((it) => it.extensionId !== '')
+        : []
+      return { conversationKind: raw.conversation_kind || ctx.kind, items }
+    }
+    case 'miniapps.conversation.hide': {
+      const extensionId = stringParam(params, 'extensionId').trim()
+      const kind = stringParam(params, 'kind').trim()
+      if (!extensionId) {
+        throw new ArkmePluginError('miniapp-extension-id-required', '缺少小程序 ID', false, 400)
+      }
+      let ctx: DesktopMiniAppConversationContext
+      if (kind === 'direct') {
+        ctx = await service.resolveConversationMiniAppContext({ kind: 'direct', sourceRef: stringParam(params, 'sourceRef').trim() }, requestSignal)
+      } else if (kind === 'team_channel') {
+        const rawSide = stringParam(params, 'teamSide').trim()
+        const teamSide = rawSide === 'team' || rawSide === 'external' ? rawSide : undefined
+        ctx = await service.resolveConversationMiniAppContext(
+          { kind: 'team_channel', conversationRef: stringParam(params, 'conversationRef').trim(), ...(teamSide ? { teamSide } : {}) },
+          requestSignal,
+        )
+      } else {
+        throw new ArkmePluginError('miniapp-conversation-unsupported', '不支持隐藏该对话类型的小程序', false, 400)
+      }
+      await service.extensionPost(
+        '/api/v1/miniapps/conversation-mounts/hide-in-conversation',
+        {
+          extension_id: extensionId,
+          conversation_kind: ctx.kind,
+          chat_session_uid: ctx.chatSessionUid,
+          ...(ctx.teamSide ? { team_side: ctx.teamSide } : {}),
+        },
+        requestSignal,
+      )
+      return { hidden: true }
+    }
     case 'miniapps.desktop.destroy-session': {
       if (!miniAppDesktopRuntime) {
         return { destroyed: false }
@@ -5294,10 +5401,14 @@ params.kind === undefined ? 'summary' : recordingProjectionKindParam(params),
         if (!validCalendarDate) {
           throw new ArkmePluginError('miniapp-locate-date-invalid', '无效的定位日期格式', false, 400)
         }
+        const boundSourceRef = bound.sourceRef?.trim() ?? ''
+        if (!boundSourceRef) {
+          throw new ArkmePluginError('miniapp-conversation-ref-invalid', '缺少有效的对话引用', false, 400)
+        }
         const timezone = stringParam(params, 'timezone').trim() || 'Asia/Shanghai'
         const timezoneOffsetMillis = numberParam(params, 'timezoneOffsetMillis', 28_800_000)
         const stats = await service.calendarChatStatistics({
-          sourceRef: bound.sourceRef,
+          sourceRef: boundSourceRef,
           timezone,
           timezoneOffsetMillis,
           ...(requestSignal === undefined ? {} : { signal: requestSignal }),
