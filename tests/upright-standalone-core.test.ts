@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createServer, type Server } from 'node:http'
 import { createConnection } from 'node:net'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { WebSocket } from 'ws'
@@ -1693,6 +1693,254 @@ describe('Phase 3 Upright Architecture — Standalone Core HTTP + Proxy', () => 
       expect(failedPool.disposeSpy).toHaveBeenCalledTimes(1)
     } finally {
       await new Promise<void>(resolve => occupant.close(() => resolve()))
+    }
+  })
+
+  it('wires export directory picker bridge and folder opener in desktop standalone mode while refusing webMode', async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'arkme-standalone-export-picker-'))
+    const chosenDir = join(tmpDir, 'My Export Folder')
+    mkdirSync(chosenDir, { recursive: true })
+    const canonicalChosenDir = realpathSync(chosenDir)
+    const backupRoot = join(canonicalChosenDir, '即我数据备份-测试')
+    mkdirSync(backupRoot, { recursive: true })
+    writeFileSync(join(backupRoot, '.arkme-backup.json'), JSON.stringify({ schema: 1, scope: 'test:42' }), 'utf8')
+
+    const legacyChosenDir = join(tmpDir, 'Legacy Export Folder')
+    mkdirSync(legacyChosenDir, { recursive: true })
+    const canonicalLegacyChosenDir = realpathSync(legacyChosenDir)
+    const legacyBackupRoot = join(canonicalLegacyChosenDir, '即我备份-test-42')
+    mkdirSync(legacyBackupRoot, { recursive: true })
+    writeFileSync(join(legacyBackupRoot, '.arkme-backup.json'), JSON.stringify({ schema: 1, scope: 'test:42' }), 'utf8')
+
+    const bridgeToken = 'p'.repeat(48)
+    const bridgeRequests: Array<{ method?: string; url?: string; token?: string | string[]; body: string }> = []
+    let bridgeMode: 'pick' | 'pick-legacy' | 'cancel' | 'fail' = 'pick'
+    const pickerBridgeServer = createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', chunk => { chunks.push(Buffer.from(chunk)) })
+      req.on('end', () => {
+        bridgeRequests.push({
+          method: req.method,
+          url: req.url,
+          token: req.headers['x-arkme-picker-token'],
+          body: Buffer.concat(chunks).toString('utf8'),
+        })
+        if (req.method !== 'POST' || req.url !== '/choose-directory' || req.headers['x-arkme-picker-token'] !== bridgeToken) {
+          res.writeHead(404).end()
+          return
+        }
+        if (bridgeMode === 'fail') {
+          res.writeHead(500, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'dialog failed' }))
+          return
+        }
+        if (bridgeMode === 'cancel') {
+          res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ canceled: true }))
+          return
+        }
+        const selectedPath = bridgeMode === 'pick-legacy' ? legacyChosenDir : chosenDir
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ canceled: false, path: selectedPath }))
+      })
+    })
+    await new Promise<void>(resolve => pickerBridgeServer.listen(0, '127.0.0.1', () => resolve()))
+    const bridgePort = (pickerBridgeServer.address() as { port: number }).port
+    const prevBridgeUrl = process.env.ARKME_DIRECTORY_PICKER_BRIDGE_URL
+    const prevBridgeToken = process.env.ARKME_DIRECTORY_PICKER_BRIDGE_TOKEN
+
+    try {
+      process.env.ARKME_DIRECTORY_PICKER_BRIDGE_URL = `http://127.0.0.1:${bridgePort}/choose-directory`
+      process.env.ARKME_DIRECTORY_PICKER_BRIDGE_TOKEN = bridgeToken
+
+      const openedPaths: string[] = []
+      const sessionStore = createMemorySessionStore()
+      await sessionStore.write({ accessToken: 'acc_42', refreshToken: 'ref_42', userId: 42 })
+
+      core = await startArkmeStandaloneCore({
+        environment: 'test',
+        dshHome: tmpDir,
+        stateDirectory: join(tmpDir, 'state-desktop-export'),
+        sessionStore,
+        pendingSessionStore: createMemorySessionStore(),
+        openLocalPath: async (targetPath: string) => {
+          openedPaths.push(targetPath)
+        },
+      })
+
+      const desktopBaseUrl = core.url.replace(/\/+$/, '')
+
+      // 1. Desktop standalone core picks a directory (with spaces) via the Electron bridge env vars.
+      const pickRes = await fetch(`${desktopBaseUrl}/arkme-self/api`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: desktopBaseUrl },
+        body: JSON.stringify({
+          operation: 'data.export.directory.pick',
+          params: { expectedAccountScope: 'test:42' },
+        }),
+      })
+      expect(pickRes.status).toBe(200)
+      const pickJson = await pickRes.json() as {
+        ok: boolean
+        value?: {
+          accountScope: string
+          canceled: boolean
+          destinationRef?: string
+          displayName?: string
+          displayPath?: string
+        }
+      }
+      expect(pickJson.ok).toBe(true)
+      expect(pickJson.value).toMatchObject({
+        accountScope: 'test:42',
+        canceled: false,
+        displayName: 'My Export Folder',
+        displayPath: canonicalChosenDir,
+      })
+      expect(typeof pickJson.value?.destinationRef).toBe('string')
+      expect(bridgeRequests).toHaveLength(1)
+      expect(bridgeRequests[0]).toMatchObject({
+        method: 'POST',
+        url: '/choose-directory',
+        token: bridgeToken,
+      })
+      expect(JSON.parse(bridgeRequests[0]!.body)).toEqual({ title: '选择导出文件夹' })
+
+      // 2. Opening the picked export directory invokes the desktop standalone local file opener.
+      const openDirRes = await fetch(`${desktopBaseUrl}/arkme-self/api`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: desktopBaseUrl },
+        body: JSON.stringify({
+          operation: 'data.export.directory.open',
+          params: { expectedAccountScope: 'test:42', destinationRef: pickJson.value!.destinationRef },
+        }),
+      })
+      expect(openDirRes.status).toBe(200)
+      expect(openedPaths).toEqual([backupRoot])
+
+      // 2b. Opening an existing legacy 即我备份-<env>-<uid> backup folder resolves and opens that legacy folder.
+      bridgeMode = 'pick-legacy'
+      const legacyPickRes = await fetch(`${desktopBaseUrl}/arkme-self/api`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: desktopBaseUrl },
+        body: JSON.stringify({
+          operation: 'data.export.directory.pick',
+          params: { expectedAccountScope: 'test:42' },
+        }),
+      })
+      expect(legacyPickRes.status).toBe(200)
+      const legacyPickJson = await legacyPickRes.json() as { ok: boolean; value?: { destinationRef?: string } }
+      expect(legacyPickJson.ok).toBe(true)
+      const openLegacyDirRes = await fetch(`${desktopBaseUrl}/arkme-self/api`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: desktopBaseUrl },
+        body: JSON.stringify({
+          operation: 'data.export.directory.open',
+          params: { expectedAccountScope: 'test:42', destinationRef: legacyPickJson.value!.destinationRef },
+        }),
+      })
+      expect(openLegacyDirRes.status).toBe(200)
+      expect(openedPaths).toEqual([backupRoot, legacyBackupRoot])
+
+      // 3. Cancellation from the bridge is preserved cleanly.
+      bridgeMode = 'cancel'
+      const cancelRes = await fetch(`${desktopBaseUrl}/arkme-self/api`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: desktopBaseUrl },
+        body: JSON.stringify({
+          operation: 'data.export.directory.pick',
+          params: { expectedAccountScope: 'test:42' },
+        }),
+      })
+      expect(cancelRes.status).toBe(200)
+      expect(await cancelRes.json()).toEqual({
+        ok: true,
+        value: { accountScope: 'test:42', canceled: true },
+      })
+
+      // 4. Bridge HTTP failures surface actionable error semantics instead of 500 internal-error.
+      bridgeMode = 'fail'
+      const failRes = await fetch(`${desktopBaseUrl}/arkme-self/api`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: desktopBaseUrl },
+        body: JSON.stringify({
+          operation: 'data.export.directory.pick',
+          params: { expectedAccountScope: 'test:42' },
+        }),
+      })
+      expect(failRes.status).toBe(502)
+      const failJson = await failRes.json() as { ok: boolean; error?: { code?: string; message?: string; retryable?: boolean } }
+      expect(failJson).toMatchObject({
+        ok: false,
+        error: { code: 'backup-directory-pick-failed', message: '桌面目录选择失败，请重试', retryable: true },
+      })
+
+      // 5. Missing bridge env in desktop mode preserves the exact capability error message.
+      delete process.env.ARKME_DIRECTORY_PICKER_BRIDGE_URL
+      delete process.env.ARKME_DIRECTORY_PICKER_BRIDGE_TOKEN
+      const noBridgeRes = await fetch(`${desktopBaseUrl}/arkme-self/api`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: desktopBaseUrl },
+        body: JSON.stringify({
+          operation: 'data.export.directory.pick',
+          params: { expectedAccountScope: 'test:42' },
+        }),
+      })
+      expect(noBridgeRes.status).toBe(409)
+      const noBridgeJson = await noBridgeRes.json() as { ok: boolean; error?: { code?: string; message?: string } }
+      expect(noBridgeJson).toMatchObject({
+        ok: false,
+        error: { code: 'backup-directory-invalid', message: '当前宿主没有本机目录选择能力，请在桌面客户端导出' },
+      })
+
+      await core.close()
+      core = undefined
+
+      // 6. webMode never attaches the picker even when bridge env vars and pickExportDirectory are present.
+      process.env.ARKME_DIRECTORY_PICKER_BRIDGE_URL = `http://127.0.0.1:${bridgePort}/choose-directory`
+      process.env.ARKME_DIRECTORY_PICKER_BRIDGE_TOKEN = bridgeToken
+      bridgeMode = 'pick'
+      const bridgeCallsBeforeWeb = bridgeRequests.length
+      const webPickerSpy = vi.fn(async () => chosenDir)
+      const cookieSecret = 'test-web-cookie-secret-0123456789abcdef'
+      core = await startArkmeStandaloneCore({
+        environment: 'test',
+        dshHome: tmpDir,
+        stateDirectory: join(tmpDir, 'state-web-export'),
+        webMode: true,
+        cookieSecret,
+        pickExportDirectory: webPickerSpy,
+      })
+      const webBaseUrl = core.url.replace(/\/+$/, '')
+      const { sid, signedValue } = createSignedWebSessionId(cookieSecret)
+      const sessionKey = deriveWebCookieAesKey(cookieSecret, 'session', 'arkme_web_session_test')
+      const sessionCookie = encryptWebSessionCookie(
+        { accessToken: 'acc_42', refreshToken: 'ref_42', userId: 42 },
+        sessionKey,
+        Date.now(),
+        3600,
+        buildWebCookieAad('session', 'arkme_web_session_test', sid),
+      )
+      const webCookieHeader = `arkme_web_sid_test=${signedValue}; arkme_web_session_test=${sessionCookie}`
+      const webPickRes = await fetch(`${webBaseUrl}/arkme-self/api`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: webBaseUrl, cookie: webCookieHeader },
+        body: JSON.stringify({
+          operation: 'data.export.directory.pick',
+          params: { expectedAccountScope: 'test:42' },
+        }),
+      })
+      expect(webPickRes.status).toBe(409)
+      const webPickJson = await webPickRes.json() as { ok: boolean; error?: { code?: string; message?: string } }
+      expect(webPickJson).toMatchObject({
+        ok: false,
+        error: { code: 'backup-directory-invalid', message: '当前宿主没有本机目录选择能力，请在桌面客户端导出' },
+      })
+      expect(webPickerSpy).not.toHaveBeenCalled()
+      expect(bridgeRequests.length).toBe(bridgeCallsBeforeWeb)
+    } finally {
+      if (prevBridgeUrl === undefined) delete process.env.ARKME_DIRECTORY_PICKER_BRIDGE_URL
+      else process.env.ARKME_DIRECTORY_PICKER_BRIDGE_URL = prevBridgeUrl
+      if (prevBridgeToken === undefined) delete process.env.ARKME_DIRECTORY_PICKER_BRIDGE_TOKEN
+      else process.env.ARKME_DIRECTORY_PICKER_BRIDGE_TOKEN = prevBridgeToken
+      await new Promise<void>(resolve => pickerBridgeServer.close(() => resolve()))
     }
   })
 })
