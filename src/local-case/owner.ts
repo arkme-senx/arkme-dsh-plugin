@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/local-case-usb-management.md (跨端对齐必读：充电盒发现/刷新/受限隔离与诊断导出单一 Owner)
 import { createHash } from 'node:crypto'
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -349,7 +350,15 @@ export class LocalCaseOwner {
 
       let status: ParsedCaseStatus | null = null
       try {
-        status = await uart.queryStatusSettled(this.timing.statusQueryTimeoutMs ?? 3000, signal, this.timing.powerSettleStepMs ?? 900)
+        status = await uart.queryStatusSettled(
+          this.timing.statusQueryTimeoutMs ?? 3000,
+          signal,
+          this.timing.powerSettleStepMs ?? 600,
+          {
+            expectedEnv: env,
+            settleBudgetMs: this.timing.statusSettleBudgetMs,
+          },
+        )
       } catch (statusErr) {
         signal?.throwIfAborted()
         const identity = await uart.queryDeviceIdentity(Math.min(this.timing.statusQueryTimeoutMs ?? 2000, 2000), signal)
@@ -684,6 +693,8 @@ export class LocalCaseOwner {
       uploadRunning: dev.uploadRunning,
       uploadPaused: dev.uploadPaused,
       ownershipWiping: dev.ownershipWiping,
+      telemetryRedacted: Boolean(dev.telemetryRedacted),
+      usbScanPending: Boolean(dev.usbScanPending),
       dockedPendants: dev.dockedPendants.map(p => ({
         shortId: p.shortId,
         usbLive: p.usbLive,

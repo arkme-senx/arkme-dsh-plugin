@@ -1,11 +1,12 @@
-# 跨端功能契约与避坑索引 v110
+# 跨端功能契约与避坑索引 v111
 
-> 最新编辑时间：2026-12-23 15:42 (UTC-08:00)
+> 最新编辑时间：2026-12-24 10:15 (UTC+08:00)
 
 本目录沉淀桌面端（`arkme-dsh-plugin`）在产品口径拍板、已下线项、接口契约与实测踩坑方面的高信号约定，供 Android / HarmonyOS / iOS / Web 跨端对齐时先读后改。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| **桌面端充电盒与在仓吊坠 USB 管理与升级（跨仓 `pendant_key` 32 位哈希对齐、Mux 双仓冷启/切仓 `STATUS` 收敛、停泊仓展示与受限/扫描中诚实态）** | 🟢 独立对抗审查 PASS + 专项单测/双 `tsc`/构建全绿 + 实机 `96BC`/`1699` 联调通过（`agy/c20261224-local-case-pendant-fix`） | v1 | [local-case-usb-management.md](./local-case-usb-management.md) | `src/local-case/{contract,state,uart-client,owner,upgrade-runner}.ts`, `src/client/recordings/{LocalCaseDetail,LocalRecorderEntry}.tsx` | 2026-12-24 10:15 |
 | **官方「即我统计」小程序替代桌面端原生个人统计面板（`mp.data.stats.*` + `keywordRecords` + `calendar.buckets` + `openEvidence` 桥接补齐、首开免弹窗授权、`1380×900` 单例宽屏窗与实时暗黑主题同步）** | 🚀 3 轮跨模型交叉评审收敛 + 专项单测与公开 SDK/Tool 兼容回归通过（`codex/c20261223-stats-miniapp-replace`） | v1 | [statistics-miniapp-platform.md](./statistics-miniapp-platform.md) | `src/client/statistics-miniapp-config.ts`, `src/miniapps/{desktop-runtime,sdk-runtime,validator}.ts`, `src/client/{ArkmeMiniAppPlayerModal,miniapp-window,ui-controller,ArkmeSidebar}.ts(x)` | 2026-12-24 02:05 |
 | **桌面端首页弹窗对话模式（`HomeArkoSheetWindow`）、单行自适应输入框、顶部 `[云端 \| 本机]` Tab 下线、四态执行模式（自动/云端/本机/云电脑，含自动唤醒已安装本机引擎与原位展开完整汇报结果）与三档思考快慢迁移** | 🔵 Phase 5「执行·自动」无缝调度本机与首页弹窗原位完整结果闭环评审与 TEST 联调中（`fix/c20261223-auto-local-execution`） | v2 | [desktop-home-modal-and-execution-modes.md](./desktop-home-modal-and-execution-modes.md) | `src/client/{ArkmeArkoSurface,ArkmeArkoWorkroomUI,ArkoComposerModePills,ArkmeArkoThreadPane,ArkmeFloatingArkoCompanion,ArkmeHarnessHeaderBar,ArkmePersistentShell}.tsx`, `src/client/{arko-home-sheet-window,arko-execution-preferences,thought-invalidations}.ts`, `src/services/{arko-service,thought-realtime-service}.ts`, `src/arko-turn-contract.ts` | 2026-12-23 14:43 |
 | **桌面端左下角「登录设备管理」迁移调用官方系统小程序 `account-devices`（`trust_tier=system` 验签、`mp.systemAccount.*` 宿主桥接、原生确认与旧弹窗减法清理）** | 🟠 2 轮跨模型评审 APPROVE + 13 套件 237 用例 + `typecheck`/`build`/`preflight` + PROD `account-devices` v1.0.5 真实端到端验证通过，合入 `dev` 待发版（`feat/c20261223-desktop-account-devices-miniapp`） | v1 | [device-security-system-miniapp.md](./device-security-system-miniapp.md) | `src/miniapps/{system-account-host-bridge,desktop-runtime}.ts`, `src/extensions/trusted-signing-keys.ts`, `src/services/{login-devices-service,device-lock-service}.ts`, `src/client/{ArkmeLoginDevices,ArkmeProductNavigation,ArkmeMiniAppPlayerModal,ArkmeMiniAppPlayerHost,miniapp-window}.ts(x)` | 2026-12-23 05:49 |
