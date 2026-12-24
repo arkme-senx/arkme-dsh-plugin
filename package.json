@@ -1,6 +1,6 @@
 {
   "name": "@senguoyun/dsh-arkme",
-  "version": "3.0.154",
+  "version": "3.0.155",
   "description": "Arkme account, records, chat and interwoven-moments integration for DeepSeek Harness",
   "license": "UNLICENSED",
   "repository": {
@@ -89,10 +89,10 @@
     "updateNotice": {
       "schemaVersion": 1,
       "level": "normal",
-      "title": "Arkme 插件 3.0.154 更新",
-      "summary": "release: 桌面端私聊与群聊统一输入框上方小程序快捷入口，清理顶栏与菜单重复入口",
-      "publishedAt": "2026-12-24T18:53:17.244Z",
-      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.154"
+      "title": "Arkme 插件 3.0.155 更新",
+      "summary": "release: 优化即我小程序二级页面导航规范与体验体检，默认由宿主返回键托管减少重复返回栏",
+      "publishedAt": "2026-12-24T19:21:51.594Z",
+      "releaseNotesUrl": "https://github.com/arkme-senx/arkme-dsh-plugin/releases/tag/v3.0.155"
     },
     "localHistory": {
       "version": 1
