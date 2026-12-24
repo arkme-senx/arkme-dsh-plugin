@@ -1056,6 +1056,10 @@ export interface ArkmeHostApiOptions {
   remoteUnavailableReason?: () => string
   desktopQuarantine?: Pick<ArkmeDesktopExtensionQuarantine, 'status' | 'dismiss' | 'reenable' | 'health'>
   openApiMcpController?: Pick<ManagedOpenApiMcpController, 'status' | 'retry'>
+  antigravityRemoteController?: Pick<
+    import('./antigravity-remote-dispatch.js').AntigravityRemoteDispatchController,
+    'status' | 'enable' | 'disable' | 'testDispatch'
+  >
   teamService?: TeamServicePort
   miniAppDesktopRuntime?: ArkmeDesktopMiniAppRuntime | (() => ArkmeDesktopMiniAppRuntime | undefined)
   openDocsExternalUrl?: (url: string) => void | Promise<void>
@@ -1112,13 +1116,21 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
       }
       const request = await readRequest(req)
       const params = request.params ?? {}
-      if (request.operation === 'external-ai.local-client.connect' && options.allowNonLoopback) {
+      if ((request.operation === 'external-ai.local-client.connect'
+        || request.operation === 'external-ai.antigravity-remote.status'
+        || request.operation === 'external-ai.antigravity-remote.enable'
+        || request.operation === 'external-ai.antigravity-remote.disable'
+        || request.operation === 'external-ai.antigravity-remote.test-dispatch') && options.allowNonLoopback) {
         throw new ArkmePluginError('external-ai-local-only', '云端网页版不支持自动写入本机客户端配置，请改用手动配置方式', false, 403)
       }
       if ((request.operation === 'external-ai.grants.revoke'
         || request.operation === 'external-ai.oauth.request'
         || request.operation === 'external-ai.oauth.decide'
-        || request.operation === 'external-ai.local-client.connect')
+        || request.operation === 'external-ai.local-client.connect'
+        || request.operation === 'external-ai.antigravity-remote.status'
+        || request.operation === 'external-ai.antigravity-remote.enable'
+        || request.operation === 'external-ai.antigravity-remote.disable'
+        || request.operation === 'external-ai.antigravity-remote.test-dispatch')
         && (!isLoopback(req.socket.remoteAddress) || !origin || new URL(origin).host !== req.headers.host)) {
         throw new ArkmePluginError('origin-required', '请在本机即我设置管理外部 AI 授权', false, 403)
       }
@@ -1293,6 +1305,7 @@ export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiO
               openExternal: options.openDocsExternalUrl,
             }
           : undefined,
+        options.antigravityRemoteController,
       ), measured => { phases = measured }, request.operation === 'source.timeline' && isLoopback(req.socket.remoteAddress)
         ? historyReadTrace(confirmationUrl.searchParams.get('historyTrace')) : undefined)
       const priority = req.headers[readPriorityHeader.toLowerCase()]
@@ -1360,6 +1373,10 @@ export async function dispatchArkmeHostOperation(
     handoffOrigin?: string
     openExternal?: (url: string) => void | Promise<void>
   },
+  antigravityRemoteController?: Pick<
+    import('./antigravity-remote-dispatch.js').AntigravityRemoteDispatchController,
+    'status' | 'enable' | 'disable' | 'testDispatch'
+  >,
 ): Promise<unknown> {
   const marketReader = (): ArkmeExtensionManager | ArkmeCloudMarketClient =>
     extensionManager ?? cloudMarketClient ?? requireExtensionManager(undefined)
@@ -1585,6 +1602,34 @@ export async function dispatchArkmeHostOperation(
         throw new ArkmePluginError('external-ai-invalid-target', '不支持的本机外部 AI 客户端', false, 400)
       }
       return await service.connectExternalAiLocalClient(stringParam(params, 'expectedAccountScope'), target, requestSignal)
+    }
+    case 'external-ai.antigravity-remote.status': {
+      if (!antigravityRemoteController) {
+        throw new ArkmePluginError('external-ai-unavailable', '当前宿主未启用本机 Antigravity 远程开工桥接', false, 503)
+      }
+      return await antigravityRemoteController.status(stringParam(params, 'expectedAccountScope'), requestSignal)
+    }
+    case 'external-ai.antigravity-remote.enable': {
+      if (!antigravityRemoteController) {
+        throw new ArkmePluginError('external-ai-unavailable', '当前宿主未启用本机 Antigravity 远程开工桥接', false, 503)
+      }
+      return await antigravityRemoteController.enable(stringParam(params, 'expectedAccountScope'), requestSignal)
+    }
+    case 'external-ai.antigravity-remote.disable': {
+      if (!antigravityRemoteController) {
+        throw new ArkmePluginError('external-ai-unavailable', '当前宿主未启用本机 Antigravity 远程开工桥接', false, 503)
+      }
+      return await antigravityRemoteController.disable(stringParam(params, 'expectedAccountScope'), requestSignal)
+    }
+    case 'external-ai.antigravity-remote.test-dispatch': {
+      if (!antigravityRemoteController) {
+        throw new ArkmePluginError('external-ai-unavailable', '当前宿主未启用本机 Antigravity 远程开工桥接', false, 503)
+      }
+      return await antigravityRemoteController.testDispatch(
+        stringParam(params, 'expectedAccountScope'),
+        typeof params.prompt === 'string' ? params.prompt : undefined,
+        requestSignal,
+      )
     }
     case 'openapi.mcp.status': return requireOpenApiMcpController(openApiMcpController).status()
     case 'openapi.mcp.retry': return await requireOpenApiMcpController(openApiMcpController).retry()

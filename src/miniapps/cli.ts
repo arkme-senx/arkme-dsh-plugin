@@ -644,10 +644,28 @@ export async function runCli(argv: string[], io: CliIO = {
         autoFixManifest: boolFlag(flags, 'fix'),
       })
       const ok = res.ok === true
+      const resolveFallbackDeepLinkOrigin = (rawBaseUrl: string): string | undefined => {
+        try {
+          const host = new URL(rawBaseUrl).hostname.toLowerCase()
+          if (host === 'senguo.me' || host.endsWith('.senguo.me')) return 'https://jotmo-app.senguo.me'
+          if (host === 'jotmo.cc' || host.endsWith('.jotmo.cc') || host === 'jiwo.cc' || host.endsWith('.jiwo.cc')) return 'https://app.jiwo.cc'
+        } catch {
+          // Unknown/malformed custom base-url: do not forge a mismatched environment deep-link template.
+        }
+        return undefined
+      }
+      const fallbackOrigin = resolveFallbackDeepLinkOrigin(client.baseUrl)
+      const pageDeepLinkTemplate = ok && typeof res.extension_id === 'string' && MINIAPP_ID_RE.test(res.extension_id)
+        ? (typeof res.page_deeplink_template === 'string' && res.page_deeplink_template.trim() !== ''
+          ? res.page_deeplink_template.trim()
+          : (fallbackOrigin ? `${fallbackOrigin}/app/miniapp/${res.extension_id}?page=<route>&conversation_id=<id>` : undefined))
+        : undefined
+      const enrichedRes = pageDeepLinkTemplate ? { ...res, page_deeplink_template: pageDeepLinkTemplate } : res
+      const deepLinkLine = pageDeepLinkTemplate ? `\n🔗 页面/上下文直达深链模板：${pageDeepLinkTemplate}` : ''
       const human = ok
-        ? `✅ 发布成功：${String(res.extension_id)} v${String(res.version)} (${String(res.visibility)}/${String(res.channel)})\n${String(res.next_step_hint || '')}`
+        ? `✅ 发布成功：${String(res.extension_id)} v${String(res.version)} (${String(res.visibility)}/${String(res.channel)})${deepLinkLine}\n${String(res.next_step_hint || '')}`
         : `❌ 发布未完成：status=${String(res.status || res.execution_state || 'failed')} code=${String(res.validation_error_code || res.error_code || 'unknown')}\n  ${String(res.validation_error_message || '')}`
-      emit(res, human)
+      emit(enrichedRes, human)
       return ok ? 0 : 1
     }
 

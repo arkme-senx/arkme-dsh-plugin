@@ -141,3 +141,23 @@ img.arkme-external-ai-icon { object-fit: contain; background: transparent; }
   margin: 0; padding-inline-start: 18px; display: grid; gap: 5px; font-size: 12px; line-height: 1.45;
 }
 .arkme-external-ai-consent-hint { color: var(--ai-muted); font-size: 12px; }
+.arkme-external-ai-remote-card {
+  display: grid; gap: 9px; margin-top: 4px; padding: 13px 14px;
+  border: 1px solid var(--ai-line); border-radius: 11px; background: var(--ai-surface);
+}
+.arkme-external-ai-remote-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.arkme-external-ai-remote-head strong { font-size: 13px; font-weight: 620; }
+.arkme-external-ai-remote-badge {
+  padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 560;
+  border: 1px solid var(--ai-line); background: var(--ai-paper); color: var(--ai-muted);
+}
+.arkme-external-ai-remote-badge[data-online="true"] {
+  background: light-dark(#e9f8ef, #163322);
+  color: light-dark(#156f3b, #7ee2a8);
+  border-color: light-dark(#b7e6c9, #25583a);
+}
+.arkme-external-ai-remote-facts {
+  margin: 0; padding-inline-start: 17px; display: grid; gap: 4px; color: var(--ai-muted); font-size: 12px; line-height: 1.45;
+}

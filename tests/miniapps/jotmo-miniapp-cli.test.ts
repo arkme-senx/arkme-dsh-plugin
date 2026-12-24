@@ -868,4 +868,87 @@ describe('@senguoyun/jotmo-miniapp Wave A alignment & CLI workflow', () => {
     expect(zeroCss).not.toContain('overflow-x:')
     expect(zeroCss).not.toContain('max-width: 100%')
   })
+
+  it('uses environment-matched page_deeplink_template fallback on TEST --base-url and never forges prod URLs on custom origins (R2 F6)', async () => {
+    const workDir = makeTempDir('jotmo-miniapp-cli-deeplink-env-')
+    writeZeroBuildMiniAppTemplate(workDir, { name: '深链环境测试', description: '验证 CLI 非生产环境深链模板回退' })
+    const prevKey = process.env.JOTMO_API_KEY
+    process.env.JOTMO_API_KEY = 'ak_test_dummy_key_123456'
+
+    const makePublishFetch = () => (async (_input: string | URL | Request, init?: RequestInit) => {
+      const bodyStr = typeof init?.body === 'string' ? init.body : ''
+      const rpc = bodyStr ? (JSON.parse(bodyStr) as { id?: number; params?: { name?: string } }) : {}
+      const toolName = rpc.params?.name ?? ''
+      if (toolName === 'create_miniapp_publish_session') {
+        return new Response(JSON.stringify({
+          jsonrpc: '2.0',
+          id: rpc.id ?? 1,
+          result: {
+            structuredContent: {
+              publish_session_id: 'ps_test_1',
+              extension_id: 'mp-11112222333344445555666677778888',
+              version: '0.1.0',
+              visibility: 'private',
+              channel: 'stable',
+              status: 'uploading',
+              idempotent_replay: false,
+              artifact_upload: {
+                url: 'https://upload.example.test/put',
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/zip' },
+                expires_at: '2030-01-01T00:00:00Z',
+              },
+            },
+          },
+        }), { status: 200 })
+      }
+      if (toolName === 'complete_miniapp_publish_session') {
+        // Deliberately omit page_deeplink_template from upstream response to test CLI fallback logic
+        return new Response(JSON.stringify({
+          jsonrpc: '2.0',
+          id: rpc.id ?? 2,
+          result: {
+            structuredContent: {
+              publish_session_id: 'ps_test_1',
+              extension_id: 'mp-11112222333344445555666677778888',
+              version: '0.1.0',
+              visibility: 'private',
+              channel: 'stable',
+              status: 'published',
+              execution_state: 'published',
+              can_resume: false,
+              next_step_hint: '测试发布完成',
+            },
+          },
+        }), { status: 200 })
+      }
+      // Binary PUT upload
+      return new Response('', { status: 200 })
+    }) as unknown as typeof fetch
+
+    try {
+      const testOut: string[] = []
+      const testCode = await runCli(
+        ['publish', workDir, '--base-url', 'https://jotmo-openapi.senguo.me', '--json'],
+        { stdout: s => testOut.push(s), stderr: () => undefined, cwd: () => workDir, fetchImpl: makePublishFetch() },
+      )
+      expect(testCode).toBe(0)
+      const testJson = JSON.parse(testOut.join('\n')) as Record<string, unknown>
+      expect(testJson.page_deeplink_template).toBe(
+        'https://jotmo-app.senguo.me/app/miniapp/mp-11112222333344445555666677778888?page=<route>&conversation_id=<id>',
+      )
+
+      const customOut: string[] = []
+      const customCode = await runCli(
+        ['publish', workDir, '--base-url', 'http://127.0.0.1:18080', '--json'],
+        { stdout: s => customOut.push(s), stderr: () => undefined, cwd: () => workDir, fetchImpl: makePublishFetch() },
+      )
+      expect(customCode).toBe(0)
+      const customJson = JSON.parse(customOut.join('\n')) as Record<string, unknown>
+      expect(customJson.page_deeplink_template).toBeUndefined()
+    } finally {
+      if (prevKey === undefined) delete process.env.JOTMO_API_KEY
+      else process.env.JOTMO_API_KEY = prevKey
+    }
+  })
 })
