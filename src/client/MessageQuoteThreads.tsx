@@ -101,14 +101,54 @@ export function MessageQuoteThreadTimestamp({ item }: { item: ArkmeTimelineItem 
 function MessageQuoteUnderlines({ store, sourceRef }: { store: MessageQuoteThreadStore; sourceRef?: string | undefined }) {
   const revision = useSyncExternalStore(store.subscribe, store.getSnapshot, emptyRevision)
   const name = `arkme-quote-thread-${useId().replace(/[^a-z0-9]/gi, '')}`
+  const anchorRef = useRef<HTMLStyleElement>(null)
+  const scheduleRef = useRef<(() => void) | undefined>(undefined)
   useEffect(() => {
     const api = globalThis as unknown as { Highlight?: new (...ranges: Range[]) => unknown; CSS?: { highlights?: Map<string, unknown> } }
     if (!sourceRef || !api.Highlight || !api.CSS?.highlights || typeof MutationObserver === 'undefined') return
     const Highlight = api.Highlight, highlights = api.CSS.highlights
     let disposed = false, generation = 0, frame = 0
+    const collectRootsFromTargets = (targets: ReadonlyArray<{ element: HTMLElement }>) => {
+      const roots = new Set<Element>()
+      const providerParent = anchorRef.current?.parentElement
+      if (providerParent && providerParent.isConnected && providerParent !== document.body && providerParent !== document.documentElement) {
+        roots.add(providerParent)
+      }
+      for (const { element } of targets) {
+        if (!element.isConnected) continue
+        const scoped = element.closest('[data-arkme-note-detail], [data-arkme-message-selection-scope], [role="list"], [role="log"], main')
+        const candidate = scoped && scoped !== document.body && scoped !== document.documentElement
+          ? scoped
+          : element.parentElement && element.parentElement !== document.body && element.parentElement !== document.documentElement
+            ? element.parentElement
+            : element
+        if (candidate.isConnected && candidate !== document.body && candidate !== document.documentElement) roots.add(candidate)
+      }
+      return roots
+    }
+    let observedRoots = new Set<Element>()
+    const syncObservedRoots = (nextRoots: Set<Element>, mutation: MutationObserver, resize: ResizeObserver | undefined) => {
+      let changed = nextRoots.size !== observedRoots.size
+      if (!changed) {
+        for (const root of observedRoots) {
+          if (!root.isConnected || !nextRoots.has(root)) { changed = true; break }
+        }
+      }
+      if (!changed) return
+      mutation.disconnect()
+      resize?.disconnect()
+      observedRoots = nextRoots
+      for (const root of observedRoots) {
+        if (!root.isConnected) continue
+        mutation.observe(root, { childList: true, subtree: true, characterData: true })
+        resize?.observe(root)
+      }
+    }
     const paint = async () => {
+      const targets = registeredMessageTargets(sourceRef)
+      syncObservedRoots(collectRootsFromTargets(targets), observer, resize)
       const current = ++generation, ranges: Range[] = []
-      for (const { element, target } of registeredMessageTargets(sourceRef)) {
+      for (const { element, target } of targets) {
         const box = element.getBoundingClientRect()
         if (box.width <= 0 || box.height <= 0 || box.bottom < 0 || box.top > innerHeight) continue
         const quotes = store.quotes(target.item)
@@ -122,11 +162,20 @@ function MessageQuoteUnderlines({ store, sourceRef }: { store: MessageQuoteThrea
       if (!disposed && current === generation) highlights.set(name, new Highlight(...ranges))
     }
     const schedule = () => { cancelAnimationFrame(frame); frame = requestAnimationFrame(() => { void paint().catch(() => highlights.delete(name)) }) }
-    const observer = new MutationObserver(schedule); observer.observe(document.body, { childList: true, subtree: true, characterData: true })
-    const resize = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(schedule); resize?.observe(document.body)
+    const observer = new MutationObserver(schedule)
+    const resize = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(schedule)
+    syncObservedRoots(collectRootsFromTargets([]), observer, resize)
+    scheduleRef.current = schedule
     document.addEventListener('scroll', schedule, true); window.addEventListener('resize', schedule)
     schedule()
-    return () => { disposed = true; generation++; cancelAnimationFrame(frame); observer.disconnect(); resize?.disconnect(); document.removeEventListener('scroll', schedule, true); window.removeEventListener('resize', schedule); highlights.delete(name) }
-  }, [store, sourceRef, revision, name])
-  return <style>{`::highlight(${name}) { text-decoration-line: underline; text-decoration-color: ${arkmeTheme.info}; text-decoration-thickness: 1.5px; text-decoration-style: solid; }`}</style>
+    return () => {
+      disposed = true; generation++; cancelAnimationFrame(frame)
+      if (scheduleRef.current === schedule) scheduleRef.current = undefined
+      observer.disconnect(); resize?.disconnect(); observedRoots.clear()
+      document.removeEventListener('scroll', schedule, true); window.removeEventListener('resize', schedule)
+      highlights.delete(name)
+    }
+  }, [store, sourceRef, name])
+  useEffect(() => { scheduleRef.current?.() }, [revision])
+  return <style ref={anchorRef}>{`::highlight(${name}) { text-decoration-line: underline; text-decoration-color: ${arkmeTheme.info}; text-decoration-thickness: 1.5px; text-decoration-style: solid; }`}</style>
 }
