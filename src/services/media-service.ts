@@ -695,10 +695,8 @@ export class MediaService {
     this.mediaRefreshInFlight.clear()
     this.cdnRedirectCache.clear()
     for (const entry of this.ossCredentialCache.values()) {
-      for (const client of [entry.client, entry.wechatImportClient]) {
-        const agent = (client as unknown as { agent?: { destroy?: () => void } } | undefined)?.agent
-        agent?.destroy?.()
-      }
+      const agent = (entry.wechatImportClient as unknown as { agent?: { destroy?: () => void } } | undefined)?.agent
+      agent?.destroy?.()
     }
     this.ossCredentialCache.clear()
     this.ossCredentialInFlight.clear()
@@ -2392,12 +2390,7 @@ export class MediaService {
           }
         },
       })
-      try {
-        signedUrlText = client.signatureUrl(objectPath, { method: 'GET', expires: 120 })
-      } finally {
-        const agent = (client as unknown as { agent?: { destroy?: () => void } }).agent
-        agent?.destroy?.()
-      }
+      signedUrlText = client.signatureUrl(objectPath, { method: 'GET', expires: 120 })
     } catch (error) {
       throw new ArkmePluginError('unmarked-audio-sign-failed', '说话片段音频授权失败', true, 502, { cause: error })
     }

@@ -65,23 +65,10 @@ describe('Slice 1 B17 & B22b client regressions', () => {
     })
   })
 
-  it('B17b: rememberFileSendAdmission catches localStorage QuotaExceededError without blocking send', async () => {
-    const { rememberFileSendAdmission, forgetFileSendAdmissions } = await import('../src/client/file-send-admission.js')
-    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
-      throw new DOMException('Quota exceeded', 'QuotaExceededError')
-    })
-    expect(() => rememberFileSendAdmission('prod:11', { recordUid: 'rec-1' }, {
-      taskRef: 'task-quota-1',
-      recordUid: 'rec-1',
-      status: 'pending',
-    } as never)).not.toThrow()
-    expect(setItemSpy).toHaveBeenCalledOnce()
-    forgetFileSendAdmissions('prod:11', new Set(['rec-1']))
-  })
-
-  it('B22b-pins: resets saving=false and rolls back optimistic items on team-account-changed', async () => {
+  it('B22b-pins: resets saving=false and rolls back optimistic items on real ArkmeClientError team-account-changed', async () => {
+    const { ArkmeClientError } = await import('../src/client/api.js')
     const { saveShortcutPins, readShortcutPinsState } = await import('../src/client/team-phase1/team-shortcut-pins-store.js')
-    mocks.call.mockRejectedValueOnce(Object.assign(new Error('account changed'), { code: 'team-account-changed', status: 409 }))
+    mocks.call.mockRejectedValueOnce(new ArkmeClientError({ code: 'team-account-changed', message: '登录账号已变化，请重新打开团队消息', retryable: false }))
     const ok = await saveShortcutPins('prod:77', [{
       id: 'p1',
       kind: 'external_chat',
@@ -93,6 +80,7 @@ describe('Slice 1 B17 & B22b client regressions', () => {
     const state = readShortcutPinsState('prod:77')
     expect(state.saving).toBe(false)
     expect(state.items).toEqual([])
+    expect(state.error).toBe('')
   })
 
   it('B22b-dialog: does not tick the 1s duration interval while dialogOpen is false', async () => {

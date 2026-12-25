@@ -2457,8 +2457,7 @@ export class ServiceRuntime {
     const baseUrl = this.config.authBaseUrl.replace(/\/+$/, '')
     let session = await this.requireSession()
     const sendOnce = async (accessToken: string) => {
-      const timeoutSignal = AbortSignal.timeout(this.config.requestTimeoutMs)
-      const combinedSignal = signal === undefined ? timeoutSignal : AbortSignal.any([signal, timeoutSignal])
+      const requestSignal = signal ?? AbortSignal.timeout(Math.max(this.config.requestTimeoutMs, 120_000))
       return await fetch(`${baseUrl}/api/v1/extensions/runtime/openapi/invoke`, {
         method: 'POST',
         headers: {
@@ -2467,7 +2466,7 @@ export class ServiceRuntime {
           Authorization: `Bearer ${accessToken}`,
         },
         body: JSON.stringify(body),
-        signal: combinedSignal,
+        signal: requestSignal,
       })
     }
     let response = await sendOnce(session.accessToken)

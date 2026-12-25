@@ -28,6 +28,7 @@ const RETRY_MAX_MILLIS = 30_000
 const COMMITTED_RETENTION_MILLIS = 7 * 24 * 60 * 60_000
 const DEFAULT_MAX_OBJECT_BYTES = 5 * 1024 * 1024 * 1024
 const DEFAULT_MAX_PENDING_SPOOL_BYTES = 512 * 1024 * 1024
+const DEFAULT_PUT_OBJECT_IDLE_TIMEOUT_MS = 120_000
 // A Turn-only checkpoint does not prove that the native journal's gaps exist.
 const JOURNAL_REVISION_PREFIX = 'native-journal-v2:'
 function journalRevision(revision: string): string {
@@ -99,6 +100,7 @@ export interface DshRemoteTurnUploadOutboxOptions {
   retryBaseMillis?: number
   maxObjectBytes?: number
   maxPendingSpoolBytes?: number
+  putObjectIdleTimeoutMs?: number
   onError?: (error: unknown, sessionRef?: string) => void
   onFinalized?: (sessionRef: string) => void
   canUploadSession?: (sessionRef: string) => boolean
@@ -200,6 +202,7 @@ export class DshRemoteTurnUploadOutbox {
   private readonly retryBaseMillis: number
   private readonly maxObjectBytes: number
   private readonly maxPendingSpoolBytes: number
+  private readonly putObjectIdleTimeoutMs: number
   private readonly key: Buffer
   private readonly databasePath: string
   private readonly recovery: Promise<void>
@@ -223,6 +226,7 @@ export class DshRemoteTurnUploadOutbox {
       1,
       Math.min(DEFAULT_MAX_PENDING_SPOOL_BYTES, options.maxPendingSpoolBytes ?? DEFAULT_MAX_PENDING_SPOOL_BYTES),
     )
+    this.putObjectIdleTimeoutMs = Math.max(50, options.putObjectIdleTimeoutMs ?? DEFAULT_PUT_OBJECT_IDLE_TIMEOUT_MS)
     mkdirSync(options.directory, { recursive: true, mode: 0o700 })
     securePrivateDirectorySync(options.directory)
     this.spoolDirectory = join(options.directory, 'spool')
@@ -1045,21 +1049,40 @@ export class DshRemoteTurnUploadOutbox {
     const uploadUrl = requiredString(credential.uploadUrl, 'persisted upload_url', 8_192)
     const headers = new Headers(record(credential.uploadHeaders ?? {}, 'persisted upload_headers') as Record<string, string>)
     headers.set('content-length', String(row.compressed_bytes))
-    const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(120_000)])
-    const response = await this.fetcher(uploadUrl, {
-      method: 'PUT', headers,
-      body: Readable.toWeb(createReadStream(this.objectPath(row), { signal: requestSignal })) as ReadableStream,
-      signal: requestSignal,
-      duplex: 'half',
-    } as RequestInit & { duplex: 'half' })
-    // A no-overwrite exact-object policy can report an earlier unknown-success
-    // retry as conflict; Backend HEAD validation remains the final authority.
+    const controller = new AbortController()
+    const onExternalAbort = () => { controller.abort(signal.reason) }
+    if (signal.aborted) controller.abort(signal.reason)
+    else signal.addEventListener('abort', onExternalAbort, { once: true })
+    let idleTimer: ReturnType<typeof setTimeout> | undefined
+    const resetIdleTimer = () => {
+      if (idleTimer !== undefined) clearTimeout(idleTimer)
+      idleTimer = setTimeout(() => {
+        controller.abort(new DshRemoteError('REMOTE_NETWORK_UNAVAILABLE', 'OSS Turn 上传超时无进展', true))
+      }, this.putObjectIdleTimeoutMs)
+      idleTimer.unref?.()
+    }
+    const fileStream = createReadStream(this.objectPath(row), { signal: controller.signal })
+    fileStream.on('data', resetIdleTimer)
+    resetIdleTimer()
+    let response: Response | undefined
     try {
+      response = await this.fetcher(uploadUrl, {
+        method: 'PUT', headers,
+        body: Readable.toWeb(fileStream) as ReadableStream,
+        signal: controller.signal,
+        duplex: 'half',
+      } as RequestInit & { duplex: 'half' })
+      // A no-overwrite exact-object policy can report an earlier unknown-success
+      // retry as conflict; Backend HEAD validation remains the final authority.
       if (!response.ok && response.status !== 409 && response.status !== 412) {
         throw new DshRemoteError('REMOTE_NETWORK_UNAVAILABLE', `OSS Turn 上传失败（HTTP ${String(response.status)}）`, true)
       }
     } finally {
-      await response.body?.cancel().catch(() => undefined)
+      if (idleTimer !== undefined) clearTimeout(idleTimer)
+      signal.removeEventListener('abort', onExternalAbort)
+      fileStream.off('data', resetIdleTimer)
+      if (!fileStream.destroyed && !fileStream.readableEnded) fileStream.destroy()
+      await response?.body?.cancel().catch(() => undefined)
     }
   }
 

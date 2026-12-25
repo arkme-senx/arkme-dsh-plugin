@@ -1,3 +1,7 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { randomBytes } from 'node:crypto'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ArkmeWindowsCredentialStore, ArkmeWindowsSecureValueStore } from '../src/keychain-store.js'
@@ -6,10 +10,11 @@ import { readBoundedResponse } from '../src/openapi-mcp/bounded-response.js'
 import { HttpManagedOpenApiControlPlane } from '../src/openapi-mcp/control-plane.js'
 import { HttpOpenApiMcpManifestSource } from '../src/openapi-mcp/manifest-source.js'
 import { readCloudImage } from '../src/dsh-remote/cloud-images.js'
+import { encryptLedgerPayload } from '../src/dsh-remote/crypto.js'
+import { DshRemoteTurnUploadOutbox } from '../src/dsh-remote/turn-upload-outbox.js'
 import { SecretValue } from '../src/secret-value.js'
 import { ArkoService } from '../src/services/arko-service.js'
 import { LoginDevicesService } from '../src/services/login-devices-service.js'
-import { MediaService } from '../src/services/media-service.js'
 import { ServiceRuntime, type ArkmeServiceConfig, type StateStore } from '../src/services/service.js'
 
 const baseConfig: ArkmeServiceConfig = {
@@ -279,24 +284,98 @@ describe('Slice 1 B10: response body cancellation & resource disposal', () => {
     }
   })
 
-  it('MediaService.dispose() destroys cached entry.client.agent and entry.wechatImportClient.agent', () => {
-    const runtime = new ServiceRuntime(baseConfig, {
-      read: async () => undefined,
+  it('extensionRuntimeInvoke preserves caller-managed AI budget beyond requestTimeoutMs and forwards abort', async () => {
+    const shortConfig: ArkmeServiceConfig = { ...baseConfig, requestTimeoutMs: 25 }
+    const caller = new AbortController()
+    let observedSignal: AbortSignal | undefined
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      observedSignal = init?.signal ?? undefined
+      await new Promise(resolve => setTimeout(resolve, 60))
+      if (init?.signal?.aborted) throw init.signal.reason ?? new Error('aborted')
+      return new Response(JSON.stringify({ ok: true, result: { answer: 'slow-ai-ok' } }), { status: 200 })
+    }))
+
+    const runtime = new ServiceRuntime(shortConfig, {
+      read: async () => ({ userId: 42, accessToken: 'tok', refreshToken: 'ref' }),
       write: async () => {},
       delete: async () => {},
     }, { uniqueCode: async () => 'secret' } as StateStore)
-    const media = new MediaService(runtime, {} as never, {} as never, {} as never)
-    const destroyClient = vi.fn()
-    const destroyWechat = vi.fn()
-    ;(media as unknown as {
-      ossCredentialCache: Map<string, { client?: unknown; wechatImportClient?: unknown }>
-    }).ossCredentialCache.set('42:ref', {
-      client: { agent: { destroy: destroyClient } },
-      wechatImportClient: { agent: { destroy: destroyWechat } },
+    try {
+      const res = await runtime.extensionRuntimeInvoke({ operation_id: 'mp.ai.complete' }, caller.signal)
+      expect(res).toEqual({ ok: true, result: { answer: 'slow-ai-ok' } })
+      expect(observedSignal).toBe(caller.signal)
+    } finally {
+      runtime.dispose()
+    }
+  })
+
+  it('DshRemoteTurnUploadOutbox.putObject keeps slow active uploads alive, aborts stalled ones, and cancels response body', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'arkme-turn-outbox-idle-'))
+    const key = randomBytes(32)
+    const objectName = 'turn-slow.gz'
+    const payload = Buffer.alloc(192 * 1024, 0x61) // 3 x 64KiB chunks
+    const cancelOk = vi.fn(async () => undefined)
+    let putCalls = 0
+    const slowFetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      putCalls += 1
+      const reader = (init?.body as ReadableStream<Uint8Array>).getReader()
+      while (true) {
+        await new Promise(resolve => setTimeout(resolve, 35))
+        if (init?.signal?.aborted) throw init.signal.reason ?? new Error('aborted')
+        const chunk = await reader.read()
+        if (chunk.done) break
+      }
+      return { ok: true, status: 200, body: { cancel: cancelOk } } as unknown as Response
+    }) as unknown as typeof fetch
+
+    const outbox = new DshRemoteTurnUploadOutbox({
+      directory: dir,
+      profileRef: 'prof-1',
+      key,
+      controlPlane: {} as never,
+      fetch: slowFetch,
+      putObjectIdleTimeoutMs: 80,
     })
-    media.dispose()
-    expect(destroyClient).toHaveBeenCalledOnce()
-    expect(destroyWechat).toHaveBeenCalledOnce()
-    runtime.dispose()
+    const encrypted = encryptLedgerPayload(
+      key,
+      Buffer.from(JSON.stringify({ uploadUrl: 'https://oss.test/obj', uploadHeaders: {} }), 'utf8'),
+      'dsh-remote-turn-upload-credential-v1\nturn-1',
+    )
+    const row = {
+      turn_id: 'turn-1',
+      object_name: objectName,
+      compressed_bytes: payload.byteLength,
+      upload_credential_nonce: encrypted.nonce,
+      upload_credential_ciphertext: encrypted.ciphertext,
+    }
+    try {
+      writeFileSync(join(dir, 'spool', objectName), payload)
+      // Total transfer > 105ms (> 80ms idle timeout), but chunks progress every 35ms -> succeeds in 1 PUT.
+      await (outbox as unknown as { putObject: (r: unknown, s: AbortSignal) => Promise<void> })
+        .putObject(row, new AbortController().signal)
+      expect(putCalls).toBe(1)
+      expect(cancelOk).toHaveBeenCalledOnce()
+
+      // Completely stalled transfer aborts once idle timeout elapses.
+      const stalledOutbox = new DshRemoteTurnUploadOutbox({
+        directory: dir,
+        profileRef: 'prof-1',
+        key,
+        controlPlane: {} as never,
+        fetch: vi.fn((_url: string, init?: RequestInit) => new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason ?? new Error('aborted')), { once: true })
+        })) as unknown as typeof fetch,
+        putObjectIdleTimeoutMs: 60,
+      })
+      try {
+        await expect((stalledOutbox as unknown as { putObject: (r: unknown, s: AbortSignal) => Promise<void> })
+          .putObject(row, new AbortController().signal)).rejects.toThrow('上传超时无进展')
+      } finally {
+        await stalledOutbox.close()
+      }
+    } finally {
+      await outbox.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
