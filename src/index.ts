@@ -1,5 +1,6 @@
 import { createGameAssetHandler } from './game-assets.js'
 import { resolveExtensionTrustedSigningKeys } from './extensions/trusted-signing-keys.js'
+import { configurePersistentArkmeTrustedSigningKeys } from './extensions/persistent-runtime.js'
 import { LocalRecorderOwner } from './local-recorder/owner.js'
 import { LocalCaseOwner } from './local-case/owner.js'
 import { createLocalRecorderMediaHandler } from './local-recorder/routes.js'
@@ -616,6 +617,9 @@ export function apply(ctx: Context, config: Config): void {
   // Hydrate DSH process PATH asynchronously from the user's login shell (DSH-only; never runs
   // in standalone-core or Electron cold start) so local bash tool calls see npm/node/brew/etc.
   void ensureDshProcessPathHydrated(ctx.logger)
+  configurePersistentArkmeTrustedSigningKeys(
+    resolveExtensionTrustedSigningKeys(config.environment, config.extensionTrustedSigningKeys),
+  )
   const miniAppDesktopRuntime = new ArkmeDesktopMiniAppRuntime({
     extensionPost: async <T>(
       path: string,

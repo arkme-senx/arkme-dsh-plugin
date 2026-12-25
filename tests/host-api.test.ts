@@ -3,6 +3,7 @@ import { once } from 'node:events'
 import { describe, expect, it, vi } from 'vitest'
 import { createArkmeHostApi, dispatchArkmeHostOperation } from '../src/host-api.js'
 import { ARKME_RUNTIME_INSTANCE_ID } from '../src/runtime-instance.js'
+import { createArkmeSdk } from '../src/sdk/index.js'
 import { ArkmePluginError } from '../src/services/service.js'
 
 it('passes paginated conversation-name reads and cancellation without trusting caller identity', async () => {
@@ -1937,4 +1938,125 @@ it.each([
     if (lane) expect(service.runWithReadPriority).toHaveBeenCalledWith(lane, expect.any(Function))
     else expect(service.runWithReadPriority).not.toHaveBeenCalled()
   } finally { server.closeAllConnections(); server.close(); await once(server, 'close') }
+})
+
+describe('high-risk operation origin enforcement', () => {
+  it.each([
+    'bots.manage.reveal-token',
+    'bots.manage.delete',
+    'bots.manage.update',
+    'bots.manage.webhook.rotate',
+    'auth.logout',
+    'auth.cancellation.submit',
+    'auth.qr.begin',
+    'auth.sms.send',
+    'plugin.update.install',
+    'device.lock.setup',
+    'device.lock.change-passcode',
+    'device.lock.disable',
+    'miniapps.desktop.bridge',
+  ])('rejects %s without Origin or from a cross-site Origin with 403', async operation => {
+    const service = fakeService()
+    const server = createServer(createArkmeHostApi(service as never, { expectedPort: 3080, allowNonLoopback: false }))
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('test server address missing')
+    const endpoint = `http://127.0.0.1:${address.port}/arkme-self/api`
+    try {
+      const missingOrigin = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operation, params: {} }),
+      })
+      expect(missingOrigin.status).toBe(403)
+      await expect(missingOrigin.json()).resolves.toMatchObject({ ok: false, error: { code: 'origin-required' } })
+
+      const crossSite = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+        body: JSON.stringify({ operation, params: {} }),
+      })
+      expect(crossSite.status).toBe(403)
+      await expect(crossSite.json()).resolves.toMatchObject({ ok: false, error: { code: 'origin-rejected' } })
+    } finally {
+      server.closeAllConnections()
+      server.close()
+      await once(server, 'close')
+    }
+  })
+
+  it('keeps public Node ArkmeSdk operations callable without Origin while still rejecting cross-site Origin', async () => {
+    const service = {
+      providerCapabilities: vi.fn(() => ({ contractVersion: 1, features: { passwordLogin: true } })),
+      authStatus: vi.fn(async () => ({ status: 'logged-out' })),
+      loginByPassword: vi.fn(async () => ({ status: 'logged-in' })),
+      checkPhoneUnbindEligibility: vi.fn(async () => ({ allowed: true })),
+      unbindPhone: vi.fn(async () => ({ status: 'logged-in' })),
+      listBots: vi.fn(async () => ({ bots: [] })),
+      createGroup: vi.fn(async () => ({ sourceRef: 'g1', kind: 'group_chat', title: 'sdk-group' })),
+      createBotSummary: vi.fn(async () => ({ botRef: 'b1', name: 'sdk-bot', provider: 'webhook' })),
+      addGroupBot: vi.fn(async () => ({ groupSourceRef: 'g1', botRef: 'b1', installed: true })),
+      removeGroupBot: vi.fn(async () => ({ groupSourceRef: 'g1', botRef: 'b1', installed: false })),
+      deviceLockStatus: vi.fn(async () => ({ status: 'unlocked', locked: false })),
+      lockDevice: vi.fn(async () => ({ status: 'locked', locked: true })),
+      requestDeviceUnlock: vi.fn(async () => ({ status: 'unlocked', locked: false })),
+      saveModelHubPreferences: vi.fn(async () => ({ ok: true })),
+    }
+    const server = createServer(createArkmeHostApi(service as never, { expectedPort: 3080, allowNonLoopback: false }))
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('test server address missing')
+    const endpoint = `http://127.0.0.1:${address.port}/arkme-self/api`
+    const sdk = createArkmeSdk({
+      route: '/arkme-self/api',
+      fetchImpl: (input, init) => fetch(`http://127.0.0.1:${address.port}${String(input)}`, init),
+    })
+    try {
+      const authRes = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operation: 'auth.status', params: {} }),
+      })
+      expect(authRes.status).toBe(200)
+      await expect(sdk.loginByPassword('13800138000', 'pw')).resolves.toMatchObject({ status: 'logged-in' })
+      await expect(sdk.checkPhoneUnbindEligibility(1)).resolves.toMatchObject({ allowed: true })
+      await expect(sdk.unbindPhone('123456')).resolves.toMatchObject({ status: 'logged-in' })
+      await expect(sdk.listBots()).resolves.toMatchObject({ bots: [] })
+      await expect(sdk.createGroup('sdk-group')).resolves.toMatchObject({ sourceRef: 'g1' })
+      await expect(sdk.createBot({ name: 'sdk-bot', provider: 'webhook' })).resolves.toMatchObject({ botRef: 'b1' })
+      await expect(sdk.addGroupBot('g1', 'b1')).resolves.toMatchObject({ installed: true })
+      await expect(sdk.removeGroupBot('g1', 'b1')).resolves.toMatchObject({ installed: false })
+      await expect(sdk.deviceLockStatus()).resolves.toMatchObject({ status: 'unlocked' })
+      await expect(sdk.lockDevice()).resolves.toMatchObject({ status: 'locked' })
+      await expect(sdk.requestDeviceUnlock()).resolves.toMatchObject({ status: 'unlocked' })
+      const prefsRes = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operation: 'models.hub.preferences.save', params: { input: {} } }),
+      })
+      expect(prefsRes.status).toBe(200)
+
+      // Browser cross-site requests to public SDK ops are still unconditionally blocked.
+      for (const operation of [
+        'auth.password.login', 'auth.phone.unbind', 'auth.phone.send',
+        'group.create', 'bots.create', 'group.bot.add', 'group.bot.remove',
+        'device.lock.status', 'device.lock.lock', 'device.lock.unlock',
+        'models.hub.preferences.save',
+      ]) {
+        const crossSite = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+          body: JSON.stringify({ operation, params: {} }),
+        })
+        expect(crossSite.status, operation).toBe(403)
+        await expect(crossSite.json()).resolves.toMatchObject({ ok: false, error: { code: 'origin-rejected' } })
+      }
+    } finally {
+      server.closeAllConnections()
+      server.close()
+      await once(server, 'close')
+    }
+  })
 })

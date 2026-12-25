@@ -4,7 +4,7 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { expect, it, vi } from 'vitest'
 import { registerArkmeExtensionTools } from '../../src/tools/extensions/index.js'
-import { recordToolResults, sessionEvents } from '../helpers/tool-session.js'
+import { appendAssistantQuestion, recordToolResults, sessionEvents } from '../helpers/tool-session.js'
 import { ExtensionPublishClient } from '../../src/extensions/publish-client.js'
 
 it('keeps registry upload and audit internals out of the status tool result', async () => {
@@ -40,7 +40,8 @@ it('exposes read-only publication receipts and confirms recovery in the DSH runt
   expect(JSON.stringify(prepare)).toContain('confirmation_required')
   const sameTurn = await execute('arkme_extension_publish_resume', { publish_session_id: 'pub_recovery' }, 'same-turn')
   expect(JSON.stringify(sameTurn)).toContain('confirmation_required'); expect(manager.resumePublish).not.toHaveBeenCalled()
-  events.push({ seq: 20, type: 'user/message', data: { content: [{ type: 'text', text: '确认恢复这个发布' }], source: { kind: 'user' } } })
+  appendAssistantQuestion(events)
+  events.push({ seq: 20, type: 'user/message', data: { content: [{ type: 'text', text: '确认恢复' }], source: { kind: 'user' } } })
   const result = await execute('arkme_extension_publish_resume', { publish_session_id: 'pub_recovery' }, 'confirm')
   expect(result.isError).toBe(false); expect(JSON.stringify(result)).toContain('published')
   expect(manager.resumePublish).toHaveBeenCalledTimes(1)

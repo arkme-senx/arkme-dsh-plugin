@@ -9,7 +9,7 @@ import {tmpdir} from 'node:os'
 import {join,resolve} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {expect,it} from 'vitest'
-import {createUserMessage,createToolResultMessage} from '@deepseek-ai/dsh-llm'
+import {createAssistantMessage,createUserMessage,createToolResultMessage} from '@deepseek-ai/dsh-llm'
 const dsh=process.env.ARKME_DSH_CHECKOUT,profile=process.env.ARKME_PACKED_PROFILE
 if(!dsh||!profile||!process.env.NODE_EXTRA_CA_CERTS||!process.env.ARKME_E2E_TLS_KEY)throw new Error('isolated installed profile, official DSH and TLS fixture required')
 const load=path=>import(/* @vite-ignore */pathToFileURL(path).href)
@@ -88,9 +88,12 @@ it('uses exact Team occurrences through the installed SDK, confirmed session too
    ['arkme_team_message_send',{conversation_ref:source.ref,text:'引用回复验收',reply_message_ref:selected.ref,reply_version:3},'/conversations/messages/send'],
   ]){
    const before=calls.filter(c=>c.path.endsWith(path)).length
-   expect(JSON.stringify(await invoke(name,args))).toContain('confirmation_required')
+   const prepared=await invoke(name,args)
+   const parsed=JSON.parse(prepared.content.filter(item=>item.type==='text').map(item=>item.text).join('\n'))
+   expect(parsed.status).toBe('confirmation_required')
    expect(calls.filter(c=>c.path.endsWith(path))).toHaveLength(before)
-   handle.agent.session.append('user/message',createUserMessage({content:[{type:'text',text:'确认执行刚才所选团队消息的这项操作'}],source:{kind:'user'}}),{surfaceOp:'append'})
+   handle.agent.session.append('assistant/message',{turn:1,step:1,message:createAssistantMessage({source:{kind:'model',provider:'fixture',model:'fixture'},content:[{type:'text',text:parsed.question}]})},{surfaceOp:'append'})
+   handle.agent.session.append('user/message',createUserMessage({content:[{type:'text',text:'确认执行'}],source:{kind:'user'}}),{surfaceOp:'append'})
    const result=await invoke(name,args);expect(result.isError,JSON.stringify(result)).toBe(false)
    await expect.poll(()=>calls.filter(c=>c.path.endsWith(path)).length).toBe(before+1)
   }

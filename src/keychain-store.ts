@@ -4,6 +4,67 @@ import { ArkmeWindowsCredentialManagerBackend } from './windows-credential-helpe
 
 const execFileAsync = promisify(execFile)
 const WINDOWS_CREDENTIAL_BLOB_MAX_BYTES = 5 * 512
+// Apple's `/usr/bin/security -i` reads stdin via a 4096-byte line buffer (`fgets`).
+// Keep a strict safety margin below 4096 so interactive writes never truncate or split lines.
+const MACOS_SECURITY_INTERACTIVE_MAX_LINE_BYTES = 4000
+const macOSKeychainServiceQueues = new Map<string, Promise<void>>()
+
+function encodeAsciiJson(value: unknown): string {
+  return JSON.stringify(value).replace(/[^\x20-\x7e]/g, ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`)
+}
+
+function quoteSecurityInteractiveArg(value: string): string {
+  if (value === '' || /[\r\n\0]/.test(value)) {
+    throw new Error('macOS Keychain 参数无效')
+  }
+  return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
+}
+
+async function writeMacOSKeychainInteractive(account: string, service: string, payload: string): Promise<void> {
+  const line = `add-generic-password -a ${quoteSecurityInteractiveArg(account)} -s ${quoteSecurityInteractiveArg(service)} -U -w ${quoteSecurityInteractiveArg(payload)}\n`
+  if (Buffer.byteLength(line, 'utf8') > MACOS_SECURITY_INTERACTIVE_MAX_LINE_BYTES) {
+    throw new Error('Arkme 登录凭据超出 macOS Keychain 单行写入限制')
+  }
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn('/usr/bin/security', ['-i'], {
+      detached: true,
+      shell: false,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+    let stderr = ''
+    let settled = false
+    const finish = (error?: Error): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (error === undefined) resolve()
+      else reject(error)
+    }
+    const terminate = (): void => {
+      if (child.pid !== undefined) {
+        try { process.kill(-child.pid, 'SIGKILL') }
+        catch { child.kill('SIGKILL') }
+      } else child.kill('SIGKILL')
+    }
+    const timer = setTimeout(() => {
+      terminate()
+      finish(new Error('写入 macOS Keychain 超时'))
+    }, 5_000)
+    timer.unref()
+    child.stdout.resume()
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data', chunk => {
+      if (stderr.length < 64 * 1024) stderr += String(chunk).slice(0, 64 * 1024 - stderr.length)
+    })
+    child.once('error', error => finish(new Error('无法启动 macOS Keychain 写入命令', { cause: error })))
+    child.once('close', code => {
+      if (code === 0 && stderr.trim() === '') finish()
+      else finish(new Error(`macOS Keychain 写入失败（退出码 ${String(code)}）`))
+    })
+    child.stdin.once('error', error => finish(new Error('无法向 macOS Keychain 写入数据', { cause: error })))
+    child.stdin.end(line, 'utf8')
+  })
+}
 
 export interface ArkmeSessionCredentials {
   accessToken: string
@@ -36,78 +97,86 @@ export class ArkmeKeychainStore implements ArkmeSessionStore {
   private readonly account = 'session'
   private cached: ArkmeSessionCredentials | undefined
   private loaded = false
-  private persistence: Promise<void> = Promise.resolve()
 
   constructor(private readonly service: string) {}
+
+  private enqueue<T>(work: () => Promise<T>): Promise<T> {
+    const previous = macOSKeychainServiceQueues.get(this.service) ?? Promise.resolve()
+    const next = previous.then(work, work)
+    const settled = next.then(() => undefined, () => undefined)
+    macOSKeychainServiceQueues.set(this.service, settled)
+    void settled.finally(() => {
+      if (macOSKeychainServiceQueues.get(this.service) === settled) {
+        macOSKeychainServiceQueues.delete(this.service)
+      }
+    })
+    return next
+  }
 
   async read(): Promise<ArkmeSessionCredentials | undefined> {
     if (this.loaded) return this.cached === undefined ? undefined : { ...this.cached }
     this.requireMacOS()
-    try {
-      const { stdout } = await execFileAsync('/usr/bin/security', [
-        'find-generic-password',
-        '-a', this.account,
-        '-s', this.service,
-        '-w',
-      ], { encoding: 'utf8', maxBuffer: 1024 * 1024 })
-      this.cached = validSession(JSON.parse(stdout.trim()))
-      this.loaded = true
-      return this.cached === undefined ? undefined : { ...this.cached }
-    } catch (error) {
-      const code = (error as { code?: unknown }).code
-      if (code === 44 || code === 45) {
+    return await this.enqueue(async () => {
+      if (this.loaded) return this.cached === undefined ? undefined : { ...this.cached }
+      try {
+        const { stdout } = await execFileAsync('/usr/bin/security', [
+          'find-generic-password',
+          '-a', this.account,
+          '-s', this.service,
+          '-w',
+        ], { encoding: 'utf8', maxBuffer: 1024 * 1024, timeout: 5000 })
+        this.cached = validSession(JSON.parse(stdout.trim()))
         this.loaded = true
-        this.cached = undefined
-        return undefined
+        return this.cached === undefined ? undefined : { ...this.cached }
+      } catch (error) {
+        const code = (error as { code?: unknown }).code
+        const stderr = String((error as { stderr?: unknown }).stderr ?? '')
+        if (code === 44 || code === 45 || stderr.includes('could not be found')) {
+          this.loaded = true
+          this.cached = undefined
+          return undefined
+        }
+        throw new Error('无法读取 Arkme 登录凭据', { cause: error })
       }
-      const stderr = String((error as { stderr?: unknown }).stderr ?? '')
-      if (stderr.includes('could not be found')) {
-        this.loaded = true
-        this.cached = undefined
-        return undefined
-      }
-      throw new Error('无法读取 Arkme 登录凭据', { cause: error })
-    }
+    })
   }
 
   async write(session: ArkmeSessionCredentials): Promise<void> {
     this.requireMacOS()
-    const payload = JSON.stringify(session)
-    const persist = async (): Promise<void> => {
-      await execFileAsync('/usr/bin/security', [
-        'add-generic-password',
-        '-a', this.account,
-        '-s', this.service,
-        '-U',
-        '-w', payload,
-      ], { encoding: 'utf8', maxBuffer: 1024 * 1024, timeout: 5000 })
+    // Keep the exact same `/usr/bin/security` binary and `session` Keychain slot as
+    // previous releases (preserving ACLs and rollback/re-upgrade continuity), while
+    // passing the ASCII-escaped JSON secret solely over `-i` stdin instead of argv.
+    const payload = encodeAsciiJson(session)
+    try {
+      await this.enqueue(async () => {
+        await writeMacOSKeychainInteractive(this.account, this.service, payload)
+        this.cached = { ...session }
+        this.loaded = true
+      })
+    } catch {
+      throw new Error('无法保存 Arkme 登录凭据，请重试登录')
     }
-    const next = this.persistence.then(persist, persist)
-    this.persistence = next.catch(() => undefined)
-    // Account-scope commit can restart the Host immediately after this resolves.
-    try { await next }
-    catch { throw new Error('无法保存 Arkme 登录凭据，请重试登录') }
-    this.cached = { ...session }
-    this.loaded = true
   }
 
   async delete(): Promise<void> {
     this.requireMacOS()
-    this.cached = undefined
-    this.loaded = true
-    await this.persistence
-    try {
-      await execFileAsync('/usr/bin/security', [
-        'delete-generic-password',
-        '-a', this.account,
-        '-s', this.service,
-      ], { encoding: 'utf8', maxBuffer: 1024 * 1024, timeout: 5000 })
-    } catch (error) {
-      const code = (error as { code?: unknown }).code
-      const stderr = String((error as { stderr?: unknown }).stderr ?? '')
-      if (code === 44 || code === 45 || stderr.includes('could not be found')) return
-      throw new Error('无法删除 Arkme 登录凭据', { cause: error })
-    }
+    await this.enqueue(async () => {
+      try {
+        await execFileAsync('/usr/bin/security', [
+          'delete-generic-password',
+          '-a', this.account,
+          '-s', this.service,
+        ], { encoding: 'utf8', maxBuffer: 1024 * 1024, timeout: 5000 })
+      } catch (error) {
+        const code = (error as { code?: unknown }).code
+        const stderr = String((error as { stderr?: unknown }).stderr ?? '')
+        if (code !== 44 && code !== 45 && !stderr.includes('could not be found')) {
+          throw new Error('无法删除 Arkme 登录凭据', { cause: error })
+        }
+      }
+      this.cached = undefined
+      this.loaded = true
+    })
   }
 
   private requireMacOS(): void {

@@ -567,6 +567,7 @@ export function registerArkmeMiniAppTools(
         callId: exec.callId,
         rootCallId: exec.rootCallId,
         operationKey: 'arkme_miniapp_publish_public',
+        allowedActions: ['发布', '上架', '公开', '提交'],
         arguments: {
           extension_id: extensionId,
           ...(version ? { version } : {}),
@@ -613,6 +614,7 @@ export function registerArkmeMiniAppTools(
         callId: exec.callId,
         rootCallId: exec.rootCallId,
         operationKey: 'arkme_miniapp_unpublish',
+        allowedActions: ['下架', '设为私有'],
         arguments: { extension_id: extensionId },
         question: `是否确认将小程序 ${extensionId} 设为私有（下架）？下架后仅你自己可见与使用，新用户将无法安装；已产生的公开改版作品会保留你的来源署名。`,
         execute: async () => await publisher.unpublishToPrivate({
@@ -670,6 +672,7 @@ export function registerArkmeMiniAppTools(
           callId: exec.callId,
           rootCallId: exec.rootCallId,
           operationKey: 'arkme_miniapp_notifications_read',
+          allowedActions: ['已读'],
           arguments: { account_key: accountKey, ...(all ? { all: true } : { notification_uids: uids }) },
           question: all
             ? '是否将当前全部小程序通知标记为已读？'
@@ -731,6 +734,7 @@ export function registerArkmeMiniAppTools(
           callId: exec.callId,
           rootCallId: exec.rootCallId,
           operationKey: 'arkme_miniapp_notification_rule_manage',
+          allowedActions: action === 'delete' ? ['删除'] : args.enabled === true ? ['开启', '启用'] : ['暂停', '关闭', '停用'],
           arguments: {
             account_key: accountKey,
             action,

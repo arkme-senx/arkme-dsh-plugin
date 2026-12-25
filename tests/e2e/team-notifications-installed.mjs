@@ -17,7 +17,7 @@ const dshReq=createRequire(req.resolve('@deepseek-ai/dsh/package.json'))
 const load=async name=>import(pathToFileURL(dshReq.resolve(name)).href)
 const {runProfile}=await load('@deepseek-ai/dsh/profile-boot')
 const {createLaunchEnvironmentSnapshot}=await load('@deepseek-ai/dsh-launch-environment')
-const {createUserMessage,createToolResultMessage}=await load('@deepseek-ai/dsh-llm')
+const {createAssistantMessage,createUserMessage,createToolResultMessage}=await load('@deepseek-ai/dsh-llm')
 const {chromium}=createRequire(playwrightAnchor)('playwright')
 // This isolated web profile exercises the browser boundary, never an inherited
 // real desktop bridge belonging to another running application.
@@ -65,8 +65,10 @@ try{
  let step=0
  const invoke=async(name,args)=>{const callId=randomUUID();const call=agent.session.append('tool/call',{turn:1,step:++step,callId,name,arguments:JSON.stringify(args)});const r=await ctx.tools.execute({agent,name,callId,arguments:args,signal:AbortSignal.timeout(10000)});agent.session.append('tool/result',{turn:1,step,message:createToolResultMessage({callId,content:r.content,isError:r.isError})},{surfaceOp:'append',sourceEventSeqs:[call.seq]});return r}
  assert.equal((await invoke('arkme_team_notification_policy',{conversation_ref:item.conversationRef})).isError,false)
- assert.match(JSON.stringify(await invoke('arkme_team_notification_policy_set',{conversation_ref:item.conversationRef,muted:true})),/confirmation_required/);assert.equal(muted,false)
- agent.session.append('user/message',createUserMessage({content:[{type:'text',text:'请开启这个团队对话的消息免打扰'}],source:{kind:'user'}}),{surfaceOp:'append'})
+ const preparedMute=await invoke('arkme_team_notification_policy_set',{conversation_ref:item.conversationRef,muted:true}),parsedMute=JSON.parse(preparedMute.content.filter(entry=>entry.type==='text').map(entry=>entry.text).join('\n'))
+ assert.equal(parsedMute.status,'confirmation_required');assert.equal(muted,false)
+ agent.session.append('assistant/message',{turn:1,step,message:createAssistantMessage({source:{kind:'model',provider:'fixture',model:'fixture'},content:[{type:'text',text:parsedMute.question}]})},{surfaceOp:'append'})
+ agent.session.append('user/message',createUserMessage({content:[{type:'text',text:'确认开启'}],source:{kind:'user'}}),{surfaceOp:'append'})
  assert.equal((await invoke('arkme_team_notification_policy_set',{conversation_ref:item.conversationRef,muted:true})).isError,false);assert.equal(muted,true)
  assert.equal((await invoke('arkme_team_notification_policy_set',{conversation_ref:item.conversationRef,muted:'false'})).isError,true)
  await ctx.sessions.flush(agent.session)

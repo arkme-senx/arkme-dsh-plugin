@@ -15,7 +15,7 @@ const { launchWebScaffold } = await importFile(join(dsh, 'apps/web/tests/scaffol
 const requireDsh = createRequire(join(dsh, 'apps/cli/package.json'))
 const { chromium } = createRequire(join(dsh, 'apps/web/package.json'))('playwright')
 const installed = createRequire(join(profile, 'package.json'))
-const { createUserMessage, createToolResultMessage } = await importFile(requireDsh.resolve('@deepseek-ai/dsh-llm'))
+const { createAssistantMessage, createUserMessage, createToolResultMessage } = await importFile(requireDsh.resolve('@deepseek-ai/dsh-llm'))
 const { createArkmeSdk, projectDayReviewRecordingSection } = await importFile(installed.resolve('@senguoyun/dsh-arkme/sdk'))
 const manifest = JSON.parse(await readFile(join(profile, 'package.json'), 'utf8'))
 for (const name of ['@senguoyun/dsh-arkme', '@arkme-examples/day-review']) if (!/^file:.*\.tgz$/.test(manifest.dependencies?.[name] ?? '')) throw new Error('Both plugins must be installed from immutable artifacts')
@@ -111,8 +111,11 @@ it('generates from the installed consumer, shares real Tools results, and replay
     ? { ...toolQuery, action: 'create', source_kinds: intent.sourceKinds, request_id: intent.requestId, model_code: intent.modelCode }
     : { ...toolQuery, action: 'resume', job_id: intent.jobId }
    handle.agent.session.append('user/message', createUserMessage({ content: [{ type: 'text', text: '请使用原请求标识核对这次日回顾。' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
-   expect(JSON.stringify(await execute('arkme_day_review_generate', args))).toContain('confirmation_required')
-   handle.agent.session.append('user/message', createUserMessage({ content: [{ type: 'text', text: '确认核对原请求。' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+   const preparedReplay = await execute('arkme_day_review_generate', args)
+   const parsedReplay = JSON.parse(preparedReplay.content.filter(item => item.type === 'text').map(item => item.text).join('\n'))
+   expect(parsedReplay.status).toBe('confirmation_required')
+   handle.agent.session.append('assistant/message', { turn: 1, step: 1, message: createAssistantMessage({ source: { kind: 'model', provider: 'fixture', model: 'fixture' }, content: [{ type: 'text', text: parsedReplay.question }] }) }, { surfaceOp: 'append' })
+   handle.agent.session.append('user/message', createUserMessage({ content: [{ type: 'text', text: '确认' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
    expect(JSON.stringify(await execute('arkme_day_review_generate', args))).toContain(result.id)
    expect((await sdk.dayReviewState(query)).versions).toEqual(ready.versions)
    evidence.idempotentReplay = true
@@ -120,8 +123,11 @@ it('generates from the installed consumer, shares real Tools results, and replay
   }
   const resumeArgs = { ...toolQuery, action: 'resume', job_id: result.id }
   handle.agent.session.append('user/message', createUserMessage({ content: [{ type: 'text', text: '请核对已完成日回顾的恢复请求，保留原结果。' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
-  expect(JSON.stringify(await execute('arkme_day_review_generate', resumeArgs))).toContain('confirmation_required')
-  handle.agent.session.append('user/message', createUserMessage({ content: [{ type: 'text', text: '确认核对原任务。' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+  const preparedResume = await execute('arkme_day_review_generate', resumeArgs)
+  const parsedResume = JSON.parse(preparedResume.content.filter(item => item.type === 'text').map(item => item.text).join('\n'))
+  expect(parsedResume.status).toBe('confirmation_required')
+  handle.agent.session.append('assistant/message', { turn: 1, step: 1, message: createAssistantMessage({ source: { kind: 'model', provider: 'fixture', model: 'fixture' }, content: [{ type: 'text', text: parsedResume.question }] }) }, { surfaceOp: 'append' })
+  handle.agent.session.append('user/message', createUserMessage({ content: [{ type: 'text', text: '确认' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
   expect(JSON.stringify(await execute('arkme_day_review_generate', resumeArgs))).toContain(result.id)
   expect((await sdk.dayReviewState(query)).versions).toEqual(ready.versions)
   evidence.completedResumeIdempotent = true

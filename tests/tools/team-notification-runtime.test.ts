@@ -1,6 +1,7 @@
 import {Context} from '@deepseek-ai/cordis'
 import type {Agent} from '@deepseek-ai/dsh-agent'
 import {createSessionInput} from '../helpers/session-input.js'
+import {appendAssistantQuestion} from '../helpers/tool-session.js'
 import {ToolCallId as CallId,createUserMessage,createToolResultMessage} from '@deepseek-ai/dsh-llm'
 import {Session,SessionId} from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
@@ -13,7 +14,7 @@ it('discovers notification tools, enforces human confirmation and explicit boole
  const mounted=await ctx.plugin(Object.assign((inner:Context)=>registerArkmeTools(inner,{getTeamNotificationPolicy:read,setTeamNotificationPolicy:write} as unknown as ArkmeToolPorts),{inject:['tools','systemPrompt']}))
  const session=Session.create(SessionId('team-notification-session')),inbox=createSessionInput(session),agent={id:session.id,session,inbox} as unknown as Agent
  let count=0
- const human=()=>{inbox.append('next-step',createUserMessage({content:[{type:'text',text:'确认开启此团队对话的消息免打扰'}],source:{kind:'user'}}));for(const m of inbox.claim('next-step',0))session.append('user/message',m,{surfaceOp:'append'})}
+ const human=()=>{appendAssistantQuestion(session);inbox.append('next-step',createUserMessage({content:[{type:'text',text:'确认'}],source:{kind:'user'}}));for(const m of inbox.claim('next-step',0))session.append('user/message',m,{surfaceOp:'append'})}
  const invoke=async(name:string,args:Record<string,unknown>)=>{
   const callId=CallId(`notice-${++count}`),call=session.append('tool/call',{turn:1,step:count,callId,name,arguments:JSON.stringify(args)})
   const result=await ctx.tools.execute({callId,name,arguments:args,agent,signal:new AbortController().signal})

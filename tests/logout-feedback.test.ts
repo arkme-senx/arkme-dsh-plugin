@@ -40,13 +40,18 @@ it('preserves the detailed failure through the real Host HTTP error envelope', a
     }),
     logoutFailureFeedback: () => feedback.snapshot(),
   }
-  const server = createServer(createArkmeHostApi(service as never, { expectedPort: 0, allowNonLoopback: false }))
+  const options = { expectedPort: 0, allowNonLoopback: false }
+  const server = createServer(createArkmeHostApi(service as never, options))
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   const address = server.address()
   if (address === null || typeof address === 'string') throw new Error('missing test address')
-  const request = async (operation: string) => await fetch(`http://127.0.0.1:${address.port}/arkme-self/api`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operation, params: {} }),
+  options.expectedPort = address.port
+  const origin = `http://127.0.0.1:${address.port}`
+  const request = async (operation: string) => await fetch(`${origin}/arkme-self/api`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: origin },
+    body: JSON.stringify({ operation, params: {} }),
   })
   try {
     const response = await request('auth.logout')

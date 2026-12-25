@@ -4,7 +4,7 @@ import {pathToFileURL} from 'node:url'
 import {randomUUID} from 'node:crypto'
 const require=createRequire(import.meta.url)
 const installed=createRequire(require.resolve('@senguoyun/dsh-arkme/package.json'))
-const {createUserMessage,createToolResultMessage}=await import(pathToFileURL(installed.resolve('@deepseek-ai/dsh-llm')).href)
+const {createAssistantMessage,createUserMessage,createToolResultMessage}=await import(pathToFileURL(installed.resolve('@deepseek-ai/dsh-llm')).href)
 export const inject=['arkmeData','agents','tools','sessions','webServer']
 function acceptance(ctx){ctx.effect(()=>ctx.webServer.register({kind:'exact',path:'/__t22/acceptance',handler:async(req,res)=>{
  try{
@@ -27,8 +27,9 @@ function acceptance(ctx){ctx.effect(()=>ctx.webServer.register({kind:'exact',pat
  if(!schemas.includes('arkme_team_members_add')||!schemas.includes('arkme_team_member_candidates'))throw new Error('tool visibility')
  const invoke=async(args)=>{const callId=randomUUID(),name='arkme_team_members_add',call=agent.session.append('tool/call',{turn:1,step:1,callId,name,arguments:JSON.stringify(args)});const value=await ctx.tools.execute({agent,name,callId,arguments:args,signal:AbortSignal.timeout(15000)});agent.session.append('tool/result',{turn:1,step:1,message:createToolResultMessage({callId,content:value.content,isError:value.isError})},{surfaceOp:'append',sourceEventSeqs:[call.seq]});return value}
  const args={team_ref:teamRef,action:'add',candidate_refs:[selected.candidateRef]}
- const denied=await invoke(args);if(!JSON.stringify(denied).includes('confirmation_required'))throw new Error('write grant not enforced')
- agent.session.append('user/message',createUserMessage({content:[{type:'text',text:'确认将所选同事直接加入团队'}],source:{kind:'user'}}),{surfaceOp:'append'})
+ const denied=await invoke(args);const parsedDenied=JSON.parse(denied.content.filter(item=>item.type==='text').map(item=>item.text).join('\n'));if(parsedDenied.status!=='confirmation_required')throw new Error('write grant not enforced')
+ agent.session.append('assistant/message',{turn:1,step:1,message:createAssistantMessage({source:{kind:'model',provider:'fixture',model:'fixture'},content:[{type:'text',text:parsedDenied.question}]})},{surfaceOp:'append'})
+ agent.session.append('user/message',createUserMessage({content:[{type:'text',text:'确认添加'}],source:{kind:'user'}}),{surfaceOp:'append'})
  const actual=await invoke(args);if(actual.isError||!JSON.stringify(actual).includes('already_member'))throw new Error('tool actual business receipt')
  const saved=await sdk.teamMemberManagement({teamRef,action:'recover'});await sdk.teamMemberManagement({teamRef,action:'ack',requestUid:saved.requestUid})
  await ctx.sessions.flush(agent.session)

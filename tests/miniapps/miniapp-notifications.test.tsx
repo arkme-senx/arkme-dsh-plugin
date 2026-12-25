@@ -432,8 +432,14 @@ describe('SDK, Host API, and DSH Tools coverage for MiniApp notifications', () =
       },
       {
         seq: 2,
+        type: 'assistant/message',
+        surfaceOp: 'append',
+        data: { message: { role: 'assistant', content: [{ type: 'text', text: String(firstRead.question) }] } },
+      },
+      {
+        seq: 3,
         type: 'user/message',
-        data: { id: 'u1', source: { kind: 'user' }, content: [{ type: 'text', text: '确认全部标为已读' }] },
+        data: { id: 'u1', source: { kind: 'user' }, content: [{ type: 'text', text: '确认执行' }] },
       },
     )
     const confirmedRead = await tools.get('arkme_miniapp_notifications_read').execute(
@@ -453,7 +459,7 @@ describe('SDK, Host API, and DSH Tools coverage for MiniApp notifications', () =
 
     sessionEvents.push(
       {
-        seq: 3,
+        seq: 4,
         type: 'tool/result',
         surfaceOp: 'append',
         data: {
@@ -467,9 +473,15 @@ describe('SDK, Host API, and DSH Tools coverage for MiniApp notifications', () =
         },
       },
       {
-        seq: 4,
+        seq: 5,
+        type: 'assistant/message',
+        surfaceOp: 'append',
+        data: { message: { role: 'assistant', content: [{ type: 'text', text: String(firstRuleToggle.question) }] } },
+      },
+      {
+        seq: 6,
         type: 'user/message',
-        data: { id: 'u2', source: { kind: 'user' }, content: [{ type: 'text', text: '确认暂停' }] },
+        data: { id: 'u2', source: { kind: 'user' }, content: [{ type: 'text', text: '确认' }] },
       },
     )
     await tools.get('arkme_miniapp_notification_rule_manage').execute(

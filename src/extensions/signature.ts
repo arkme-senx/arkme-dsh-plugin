@@ -20,6 +20,10 @@ function publicKey(value: string) {
   return createPublicKey({ key: decoded, format: 'der', type: 'spki' })
 }
 
+export function normalizeExtensionPublicKeySpki(value: string): string {
+  return publicKey(value.trim()).export({ format: 'der', type: 'spki' }).toString('base64')
+}
+
 export function verifyExtensionResolutionSignature(
   resolution: {
     extension_id: string

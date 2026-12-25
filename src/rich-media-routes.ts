@@ -211,6 +211,16 @@ export function createArkmeLocalFileHandler(service: ArkmeService, options: Arkm
   }
 }
 
+const MEDIA_SANDBOX_CSP = "sandbox; default-src 'none'"
+
+function isSvgMediaResource(contentType: string, descriptorMimeType: string, fileName: string): boolean {
+  const baseContentType = contentType.split(';', 1)[0]?.trim().toLowerCase() ?? ''
+  const baseDescriptorType = descriptorMimeType.split(';', 1)[0]?.trim().toLowerCase() ?? ''
+  return baseContentType === 'image/svg+xml'
+    || baseDescriptorType === 'image/svg+xml'
+    || /\.svgz?$/i.test(fileName.trim())
+}
+
 export function createArkmeMediaHandler(service: ArkmeService, options: ArkmeRichMediaRouteOptions) {
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const controller = new AbortController()
@@ -243,15 +253,17 @@ export function createArkmeMediaHandler(service: ArkmeService, options: ArkmeRic
         ? concreteDescriptorType
         : (upstreamContentType || descriptor.mimeType)
       const cacheableImage = contentType.toLowerCase().startsWith('image/') && response.status === 200
+      const forceAttachment = isSvgMediaResource(contentType, descriptor.mimeType, descriptor.fileName)
+        || (descriptor.sourceBound && !/^(image|audio|video)\//i.test(contentType))
       const headers: Record<string, string> = {
         'Content-Type': contentType,
         'Cache-Control': response.headers.get('cache-control')?.includes('no-store')
           ? 'private, no-store' : cacheableImage ? 'private, max-age=86400, immutable' : 'private, max-age=3600',
-        'Content-Disposition': `${descriptor.sourceBound&&!/^(image|audio|video)\//i.test(contentType)?'attachment':'inline'}; filename*=UTF-8''${encodeURIComponent(descriptor.fileName)}`,
+        'Content-Disposition': `${forceAttachment ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(descriptor.fileName)}`,
         'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': MEDIA_SANDBOX_CSP,
         'Accept-Ranges': response.headers.get('accept-ranges') ?? 'bytes',
       }
-      if(descriptor.sourceBound)headers['Content-Security-Policy']="sandbox; default-src 'none'"
       for (const name of ['content-length', 'content-range', 'etag', 'last-modified']) {
         const value = response.headers.get(name)
         if (value !== null) headers[name] = value

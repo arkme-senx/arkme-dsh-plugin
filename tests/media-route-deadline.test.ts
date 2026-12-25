@@ -273,4 +273,29 @@ describe('authorized media response deadline', () => {
     await expect(siblingWaiter).resolves.toMatchObject({ accessToken: 'fresh-token' })
     runtime.dispose()
   })
+
+  it.each([
+    { upstreamType: 'image/svg+xml', descriptorType: 'image/svg+xml', fileName: 'vector.svg', expectedDisposition: 'attachment' },
+    { upstreamType: 'IMAGE/SVG+XML; charset=utf-8', descriptorType: 'application/octet-stream', fileName: 'vector.bin', expectedDisposition: 'attachment' },
+    { upstreamType: 'application/octet-stream', descriptorType: 'image/svg+xml', fileName: 'vector.bin', expectedDisposition: 'attachment' },
+    { upstreamType: 'image/png', descriptorType: 'image/png', fileName: 'evil.svg', expectedDisposition: 'attachment' },
+    { upstreamType: 'image/png', descriptorType: 'image/png', fileName: 'photo.png', expectedDisposition: 'inline' },
+  ])('unconditionally attaches sandbox CSP on non-sourceBound /media and forces SVG attachment: $fileName ($upstreamType)', async ({ upstreamType, descriptorType, fileName, expectedDisposition }) => {
+    const fetchMedia = vi.fn(async () => ({
+      response: new Response(null, { status: 200, headers: { 'content-type': upstreamType } }),
+      descriptor: { mimeType: descriptorType, fileName, sourceBound: false },
+    }))
+    const res = Object.assign(new EventEmitter(), {
+      headersSent: false, writeHead: vi.fn(), end: vi.fn(), destroy: vi.fn(),
+    })
+    const handler = createArkmeMediaHandler({ fetchMedia } as never, {
+      expectedPort: 0, allowNonLoopback: false, temporaryDirectory: '', maxUploadBytes: 1, requestTimeoutMs: 5_000,
+    })
+    await handler({ method: 'HEAD', url: '/media?ref=opaque', headers: {}, socket: { remoteAddress: '127.0.0.1' } } as never, res as never)
+    expect(res.writeHead).toHaveBeenCalledWith(200, expect.objectContaining({
+      'Content-Security-Policy': "sandbox; default-src 'none'",
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Disposition': expect.stringMatching(new RegExp(`^${expectedDisposition};`)),
+    }))
+  })
 })

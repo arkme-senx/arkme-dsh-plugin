@@ -1,4 +1,4 @@
-import { recordToolResults, sessionEvents } from '../helpers/tool-session.js'
+import { appendAssistantQuestion, recordToolResults, sessionEvents } from '../helpers/tool-session.js'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import AttachmentStore, { AttachmentId } from '@deepseek-ai/dsh-attachment'
@@ -62,11 +62,39 @@ class RecordingAttachmentStore extends AttachmentStore {
   }
 }
 
-async function setup() {
+async function setup({ presentConfirmation = true }: { presentConfirmation?: boolean } = {}) {
   const ctx = new Context()
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
+  if (presentConfirmation) {
+    const execute = ctx.tools.execute.bind(ctx.tools)
+    vi.spyOn(ctx.tools, 'execute').mockImplementation(async input => {
+      const result = await execute(input)
+      if (input.agent?.session !== undefined) {
+        const events = input.agent.session.events as unknown as Array<Record<string, unknown>>
+        const { createToolResultMessage } = await import('@deepseek-ai/dsh-llm')
+        events.push({ seq: events.length, type: 'tool/result', data: { turn: 1, step: 1,
+          message: createToolResultMessage({ callId: input.rootCallId ?? input.callId, content: result.content, isError: result.isError }),
+        } })
+        if (!result.isError && typeof result.value === 'string') {
+          try {
+            const parsed = JSON.parse(result.value) as { status?: string; question?: string }
+            if (parsed.status === 'confirmation_required' && parsed.question) {
+              events.push({
+                seq: events.length,
+                type: 'assistant/message',
+                surfaceOp: 'append',
+                data: { message: { role: 'assistant', content: [{ type: 'text', text: parsed.question }] } },
+              })
+            }
+          } catch { /* non-JSON tool result */ }
+        }
+      }
+      return result
+    })
+  } else {
     recordToolResults(ctx)
+  }
   return ctx
 }
 
@@ -95,7 +123,8 @@ describe('registerArkmeTools', () => {
     expect(loginDevices.mock.calls.every(([x]) => x.action === 'prepare')).toBe(true)
     events.push({ type: 'user/message', data: { source: { kind: 'plugin' }, content: [{ type: 'text', text: '确认' }] } })
     expect(JSON.stringify(await run('plugin'))).toContain('confirmation_required')
-    events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认退出工作电脑' }] } })
+    appendAssistantQuestion(events)
+    events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认退出' }] } })
     expect((await run('human')).isError).toBe(false)
     expect(loginDevices).toHaveBeenLastCalledWith({ action: 'confirm', accountScope: 'test:7', ticket: 'host-ticket' }, expect.any(AbortSignal))
     await mounted.dispose()
@@ -113,12 +142,14 @@ describe('registerArkmeTools', () => {
     events.push({ type: 'user/message', data: { source: { kind: 'plugin' }, content: [{ type: 'text', text: '确认' }] } })
     expect(JSON.stringify(await run('untrusted'))).toContain('confirmation_required')
     expect(recordingAnalysis).not.toHaveBeenCalled()
-    events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认原操作' }] } })
+    appendAssistantQuestion(events)
+    events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认' }] } })
     // A changed target needs a fresh confirmation, even after the human approves the original.
     const changed = { ...args, account_scope: 'test:43' }
     expect(JSON.stringify(await run('changed', changed))).toContain('confirmation_required')
     expect(recordingAnalysis).not.toHaveBeenCalled()
-    events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认变更后的账号' }] } })
+    appendAssistantQuestion(events)
+    events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认' }] } })
     expect((await run('confirmed', changed)).isError).toBe(false)
     expect(recordingAnalysis).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ action, accountScope: 'test:43', kind: 'summary' }), expect.any(AbortSignal))
     await mounted.dispose()
@@ -130,7 +161,8 @@ describe('registerArkmeTools', () => {
     const args = {action:'change',account_key:'test:7',ref:'sealed',command_json:JSON.stringify({operation_id:'one',expected_revision:0,original_version:'v1',action:'restore'})}
     const run = (id:string) => ctx.tools.execute({callId:CallId(id),name:'arkme_transcript_view_change',arguments:args,agent,signal:new AbortController().signal})
     expect(JSON.stringify(await run('prepare'))).toContain('confirmation_required');expect(changeTranscriptView).not.toHaveBeenCalled()
-    events.push({type:'user/message',data:{source:{kind:'user'},content:[{type:'text',text:'确认恢复刚才这段个人转写原文'}]}})
+    appendAssistantQuestion(events)
+    events.push({type:'user/message',data:{source:{kind:'user'},content:[{type:'text',text:'确认'}]}})
     expect((await run('confirmed')).isError).toBe(false);expect(changeTranscriptView).toHaveBeenCalledOnce()
     await mounted.dispose()
   })
@@ -145,7 +177,8 @@ describe('registerArkmeTools', () => {
     events.push({ type: 'user/message', data: { source: { kind: 'plugin' }, content: [{ type: 'text', text: '确认' }] } })
     expect(JSON.stringify(await run('untrusted'))).toContain('confirmation_required')
     expect(extendSourceMessage).not.toHaveBeenCalled()
-    events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认发送回复' }] } })
+    appendAssistantQuestion(events)
+    events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认发送' }] } })
     expect((await run('confirmed')).isError).toBe(false)
     expect(extendSourceMessage).toHaveBeenCalledOnce()
     await mounted.dispose()
@@ -159,7 +192,8 @@ describe('registerArkmeTools', () => {
     expect(JSON.stringify(await run('prepare'))).toContain('confirmation_required');expect(publicSocialWrite).not.toHaveBeenCalled()
     events.push({type:'user/message',data:{source:{kind:'plugin'},content:[{type:'text',text:'确认'}]}})
     expect(JSON.stringify(await run('untrusted'))).toContain('confirmation_required');expect(publicSocialWrite).not.toHaveBeenCalled()
-    events.push({type:'user/message',data:{source:{kind:'user'},content:[{type:'text',text:'确认同意入群申请'}]}})
+    appendAssistantQuestion(events)
+    events.push({type:'user/message',data:{source:{kind:'user'},content:[{type:'text',text:'确认'}]}})
     expect((await run('confirmed')).isError).toBe(false);expect(publicSocialWrite).toHaveBeenCalledOnce()
     await mounted.dispose()
   })
@@ -174,7 +208,8 @@ describe('registerArkmeTools', () => {
     expect(changeTeamEntryPreferences).not.toHaveBeenCalled()
     events.push({ type: 'user/message', data: { source: { kind: 'plugin' }, content: [{ type: 'text', text: '确认' }] } })
     expect(JSON.stringify(await run('untrusted'))).toContain('confirmation_required')
-    events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认置顶我的团队入口' }] } })
+    appendAssistantQuestion(events)
+    events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认置顶' }] } })
     expect((await run('human')).isError).toBe(false)
     expect(changeTeamEntryPreferences).toHaveBeenCalledExactlyOnceWith({ operationId: args.operation_id, changes: [{ target: { kind: 'folder', ref: 'opaque' }, action: 'pin', expectedVersion: 0 }] }, expect.any(AbortSignal))
   })
@@ -227,7 +262,8 @@ describe('registerArkmeTools', () => {
     events.push({ type: 'user/message', data: { source: { kind: 'plugin' }, content: [{ type: 'text', text: '确认' }] } })
     expect(JSON.stringify(await run('untrusted'))).toContain('confirmation_required')
     expect(createDayReview).not.toHaveBeenCalled()
-    events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '使用我的积分生成当天回顾' }] } })
+    appendAssistantQuestion(events)
+    events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认生成' }] } })
     expect((await run('confirmed')).isError).toBe(false)
     expect(createDayReview).toHaveBeenCalledExactlyOnceWith({ accountScope: 'test:7', bucketDate: '2026-10-16', timezone: 'Asia/Shanghai', requestId: args.request_id, sourceKinds: ['self'] }, expect.any(AbortSignal))
     await registration.dispose()
@@ -598,11 +634,11 @@ describe('registerArkmeTools', () => {
     expect(prepared.isError).toBe(false)
     expect(prepared.isError ? '' : prepared.value).toContain('confirmation_required')
     expect(inviteWorldVoiceprint).not.toHaveBeenCalled()
-
+    appendAssistantQuestion(events, prepared)
     events.push(
       { seq: 3, type: 'turn/end', data: { turn: 1, reason: 'completed' } },
       { seq: 4, type: 'turn/start', data: { turn: 2 } },
-      { seq: 5, type: 'user/message', data: { content: [{ type: 'text', text: '确认，就提醒他吧' }], source: { kind: 'user' } } },
+      { seq: 5, type: 'user/message', data: { content: [{ type: 'text', text: '确认' }], source: { kind: 'user' } } },
     )
     const confirmed = await ctx.tools.execute({
       callId: CallId('confirmed'), name: 'arkme_world_voiceprint_invite', arguments: args, agent, signal,
@@ -638,11 +674,11 @@ describe('registerArkmeTools', () => {
     expect(prepared.isError ? '' : prepared.value).toContain('confirmation_required')
     expect(prepared.isError ? '' : prepared.value).toContain('刚才搜索到的 Arkme 用户')
     expect(createRecognizedPersonVoiceprintInvitation).not.toHaveBeenCalled()
-
+    appendAssistantQuestion(events, prepared)
     events.push(
       { seq: 3, type: 'turn/end', data: { turn: 1, reason: 'completed' } },
       { seq: 4, type: 'turn/start', data: { turn: 2 } },
-      { seq: 5, type: 'user/message', data: { content: [{ type: 'text', text: '确认，生成专属邀请' }], source: { kind: 'user' } } },
+      { seq: 5, type: 'user/message', data: { content: [{ type: 'text', text: '确认生成' }], source: { kind: 'user' } } },
     )
     await ctx.tools.execute({
       callId: CallId('confirmed'), name: 'arkme_voiceprint_recognized_person_invite', arguments: args, agent, signal,
@@ -824,7 +860,7 @@ describe('registerArkmeTools', () => {
     expect(commitRecordReedit).not.toHaveBeenCalled()
 
     events.push({
-      seq: 2, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认提交' }] },
+      seq: 2, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认更新' }] },
     })
     const committed = await ctx.tools.execute({
       callId: CallId('record-reedit-confirm'), name: 'arkme_record_reedit', arguments: args, agent, signal,
@@ -1039,8 +1075,11 @@ describe('recording import write authorization', () => {
     const invoke = (arguments_: Record<string, unknown> = args, signal = new AbortController().signal) => ctx.tools.execute({
       callId: CallId(`directory-${++call}`), name: 'arkme_recording_import_folder', arguments: arguments_, agent, signal,
     })
-    const message = (text: string) => events.push({ seq: events.length + 1, type: 'user/message',
-      data: { source: { kind: 'user' }, content: [{ type: 'text', text }] } })
+    const message = (text: string) => {
+      appendAssistantQuestion(events)
+      events.push({ seq: events.length + 1, type: 'user/message',
+        data: { source: { kind: 'user' }, content: [{ type: 'text', text }] } })
+    }
     return { ctx, prepared, prepareRecordingDirectory, importRecordingDirectory, backgroundSoundPreference, updateBackgroundSoundPreference, agent, args, invoke, message }
   }
 
@@ -1064,7 +1103,7 @@ describe('recording import write authorization', () => {
       const prepared = await invokeOther('background-prepare')
       expect(prepared.isError).toBe(false)
       expect(prepared.isError ? '' : prepared.value).toContain('confirmation_required')
-      f.message('确认关闭文字背景音')
+      f.message('确认关闭')
       expect((await invokeOther('background-confirm')).isError).toBe(false)
       expect(f.updateBackgroundSoundPreference).toHaveBeenCalledOnce()
     } finally { release() }
@@ -1172,7 +1211,7 @@ describe('recording import write authorization', () => {
       expect(expired.isError ? '' : expired.value).toContain('confirmation_required')
       expect(f.prepareRecordingDirectory).toHaveBeenCalledTimes(2)
       expect(f.importRecordingDirectory).not.toHaveBeenCalled()
-      f.message('确认刚才重新核对的清单')
+      f.message('确认')
       expect((await f.invoke({ ...f.args, action: 'upload' })).isError).toBe(false)
       expect(f.importRecordingDirectory).toHaveBeenCalledOnce()
     } finally { now.mockRestore() }
@@ -1190,7 +1229,7 @@ describe('recording import write authorization', () => {
     expect(response.isError ? '' : response.value).toContain('confirmation_required')
     expect(f.prepareRecordingDirectory).toHaveBeenCalledTimes(2)
     expect(f.importRecordingDirectory).not.toHaveBeenCalled()
-    f.message('确认更改后的范围')
+    f.message('确认上传')
     expect((await f.invoke(args)).isError).toBe(false)
     expect(f.importRecordingDirectory).toHaveBeenCalledOnce()
   })
@@ -1312,7 +1351,8 @@ describe('recording import write authorization', () => {
     expect(next.isError ? '' : next.value).toContain('待上传 3')
     expect(next.isError ? '' : next.value).toContain('时间待补 0')
     expect(importRecordingDirectory).not.toHaveBeenCalled()
-    events.push({ seq: 2, type: 'user/message', data: { content: [{ type: 'text', text: '确认上传，归属自己' }], source: { kind: 'user' } } })
+    appendAssistantQuestion(events, next)
+    events.push({ seq: 2, type: 'user/message', data: { content: [{ type: 'text', text: '确认上传' }], source: { kind: 'user' } } })
     const done = await ctx.tools.execute({ callId: CallId('mixed-confirmed'), name: 'arkme_recording_import_folder', arguments: { ...corrected, action: 'upload' }, agent, signal })
     expect(done.isError).toBe(false)
     expect(prepareRecordingDirectory).toHaveBeenCalledTimes(2)
@@ -1347,7 +1387,8 @@ describe('recording import write authorization', () => {
     expect(prepareRecordingDirectory).toHaveBeenCalledOnce()
     expect(importRecordingDirectory).not.toHaveBeenCalled()
     prepareRecordingDirectory.mockResolvedValue({ ...captured, expectedUserId: 77 })
-    events.push({ seq: 2, type: 'user/message', data: { content: [{ type: 'text', text: '确认导入' }], source: { kind: 'user' } } })
+    appendAssistantQuestion(events, prepared)
+    events.push({ seq: 2, type: 'user/message', data: { content: [{ type: 'text', text: '确认' }], source: { kind: 'user' } } })
     const confirmed = await ctx.tools.execute({ callId: CallId('confirm-directory'), name: 'arkme_recording_import_folder', arguments: { ...args, action: 'upload' }, agent, signal })
     expect(confirmed.isError).toBe(false)
     expect(prepareRecordingDirectory).toHaveBeenCalledOnce()
@@ -1411,7 +1452,8 @@ describe('recording import write authorization', () => {
     const args={conversation_ref:'conversation',message_ref:'message',version:1,revision_uid:revisionUid,text:'new'}
     const first=await ctx.tools.execute({name:'arkme_team_message_edit',callId:CallId('edit-prepare'),arguments:args,agent,signal})
     expect(first.isError?'':first.value).toContain('confirmation_required');expect(editTeamMessage).not.toHaveBeenCalled();expect(readTeamEditReceipt).not.toHaveBeenCalled()
-    events.push({type:'user/message',data:{content:[{type:'text',text:'确认修改'}],source:{kind:'user'}}})
+    appendAssistantQuestion(events, first)
+    events.push({type:'user/message',data:{content:[{type:'text',text:'确认'}],source:{kind:'user'}}})
     const accepted=await ctx.tools.execute({name:'arkme_team_message_edit',callId:CallId('edit-confirmed'),arguments:args,agent,signal})
     expect(accepted.isError).toBe(false);expect(editTeamMessage).toHaveBeenCalledOnce();expect(editTeamMessage.mock.calls[0]![0]).toMatchObject({revisionUid,version:1})
     await registration.dispose()
@@ -1431,7 +1473,8 @@ it('discovers account/points tools and fences preference changes behind a curren
  expect(JSON.stringify(await invoke('arkme_account_model_preference','prepare',args))).toContain('confirmation_required');expect(save).not.toHaveBeenCalled()
  events.push({type:'user/message',data:{source:{kind:'plugin'},content:[{type:'text',text:'确认'}]}})
  await invoke('arkme_account_model_preference','untrusted',args);expect(save).not.toHaveBeenCalled()
- events.push({type:'user/message',data:{source:{kind:'user'},content:[{type:'text',text:'确认修改默认模型'}]}})
+ appendAssistantQuestion(events)
+ events.push({type:'user/message',data:{source:{kind:'user'},content:[{type:'text',text:'确认'}]}})
  await invoke('arkme_account_model_preference','commit',args)
  expect(save).toHaveBeenCalledWith('test:42',8,expect.objectContaining({default_route:'system-default',points_fallback:false}),expect.any(AbortSignal))
  await mounted.dispose()
@@ -1463,7 +1506,8 @@ it('fences arkme_beans_buy_ai_points behind prepared balance/product confirmatio
  events.push({type:'user/message',data:{source:{kind:'plugin'},content:[{type:'text',text:'确认'}]}})
  expect(JSON.stringify(await invoke('untrusted'))).toContain('confirmation_required')
  expect(purchaseAiPointsWithBeans).not.toHaveBeenCalled()
- events.push({type:'user/message',data:{source:{kind:'user'},content:[{type:'text',text:'确认兑换 600 AI 积分'}]}})
+ appendAssistantQuestion(events)
+ events.push({type:'user/message',data:{source:{kind:'user'},content:[{type:'text',text:'确认兑换'}]}})
  expect(JSON.stringify(await invoke('changed',{...args,productCode:'ai_points_1800'}))).toContain('confirmation_required')
  expect(purchaseAiPointsWithBeans).not.toHaveBeenCalled()
  events.push({type:'user/message',data:{source:{kind:'user'},content:[{type:'text',text:'还是兑换 600 AI 积分'}]}})
@@ -1474,4 +1518,180 @@ it('fences arkme_beans_buy_ai_points behind prepared balance/product confirmatio
  expect(committed.isError).toBe(false)
  expect(purchaseAiPointsWithBeans).toHaveBeenCalledExactlyOnceWith({productCode:'ai_points_600',clientRequestId:'11111111-1111-4111-8111-111111111111'},'test:42',expect.any(AbortSignal))
  await mounted.dispose()
+})
+
+it.each([
+  ['arkme_world_publish_text', { text: 'hello world' }, 'publishWorldTextForConversation'],
+  ['arkme_bot_create', { name: 'helper', provider: 'webhook' }, 'createBot'],
+  ['arkme_group_bot_add', { group_source_ref: 'g1', bot_ref: 'b1' }, 'addGroupBot'],
+  ['arkme_group_bot_remove', { group_source_ref: 'g1', bot_ref: 'b1' }, 'removeGroupBot'],
+  ['arkme_call_start', { source_ref: 'p1', media_type: 'audio' }, 'requestOutgoingCall'],
+  ['arkme_direct_text_send', { recipient_arkme_id: 'alice', text: 'hi' }, 'sendDirectText'],
+  ['arkme_ai_video', { action: 'create', recording_uid: 'rec1', utterances: [{ start_offset_ms: 0, end_offset_ms: 1000, text: 'hi' }] }, 'aiVideoCreate'],
+  ['arkme_text_ai_video', { action: 'create', texts: ['hello'] }, 'textAiVideoCreate'],
+  ['arkme_copy_link_extend', { sid: '0123456789abcdef', text: 'comment' }, 'extendMessageCopyLink'],
+] as const)('requires conversational confirmation for high-risk write tool %s', async (toolName, args, portMethod) => {
+  const ctx = await setup()
+  const spy = vi.fn(async () => ({}))
+  const mounted = await mountArkmeTools(ctx, 'business', { ...ports, [portMethod]: spy } as unknown as ArkmeToolPorts)
+  const events = sessionEvents()
+  const agent = { id: SessionId(`confirm-${toolName}`), session: { events } } as unknown as Agent
+  const result = await ctx.tools.execute({
+    callId: CallId(`call-${toolName}`),
+    name: toolName,
+    arguments: args as Record<string, unknown>,
+    agent,
+    signal: new AbortController().signal,
+  })
+  expect(JSON.stringify(result)).toContain('confirmation_required')
+  expect(spy).not.toHaveBeenCalled()
+  await mounted.dispose()
+})
+
+it('blocks arkme_world_publish_text on missing prompt, question reply, or 确认放弃, and executes once on full prompt + explicit approval', async () => {
+  const ctx = await setup({ presentConfirmation: false })
+  const publishWorldTextForConversation = vi.fn(async () => ({ ok: true }))
+  const mounted = await mountArkmeTools(ctx, 'business', { ...ports, publishWorldTextForConversation } as unknown as ArkmeToolPorts)
+  const events = sessionEvents()
+  const agent = { id: SessionId('world-publish-strict'), session: { events } } as unknown as Agent
+  const args = { text: 'public post' }
+  const run = (id: string) => ctx.tools.execute({
+    callId: CallId(id), name: 'arkme_world_publish_text', arguments: args, agent, signal: new AbortController().signal,
+  })
+  const parseQuestion = (res: { isError: boolean; value?: unknown }) =>
+    (JSON.parse(String(res.value)) as { question: string }).question
+
+  // 1. Missing assistant prompt blocks execution.
+  const q1 = parseQuestion(await run('w-prep-1'))
+  events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认发布' }] } })
+  const missingPrompt = await run('w-missing')
+  expect(missingPrompt.isError).toBe(true)
+  expect(String(missingPrompt.content?.[0] && 'text' in missingPrompt.content[0] ? missingPrompt.content[0].text : '')).toContain('确认问题')
+  expect(publishWorldTextForConversation).not.toHaveBeenCalled()
+
+  // 2. Question reply ("这会发给谁") stays pending.
+  const q2 = parseQuestion(await run('w-prep-2'))
+  events.push({ type: 'assistant/message', surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: q2 }] } } })
+  events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '这会发给谁' }] } })
+  expect(JSON.stringify(await run('w-question'))).toContain('confirmation_required')
+  expect(publishWorldTextForConversation).not.toHaveBeenCalled()
+
+  // 3. "确认放弃" rejects instead of publishing.
+  events.push({ type: 'assistant/message', surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: q1 }] } } })
+  events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认放弃' }] } })
+  expect((await run('w-discard')).isError).toBe(true)
+  expect(publishWorldTextForConversation).not.toHaveBeenCalled()
+
+  // 4. Full prompt + explicit approval executes exactly once.
+  const q4 = parseQuestion(await run('w-prep-4'))
+  events.push({ type: 'assistant/message', surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: q4 }] } } })
+  events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认发布' }] } })
+  expect((await run('w-approve')).isError).toBe(false)
+  expect(publishWorldTextForConversation).toHaveBeenCalledOnce()
+  await mounted.dispose()
+})
+
+it('keeps read-only actions on arkme_ai_video and arkme_text_ai_video unblocked without confirmation', async () => {
+  const ctx = await setup()
+  const aiVideoList = vi.fn(async () => ({ items: [], hasMore: false }))
+  const aiVideoStatus = vi.fn(async () => ({ jobId: 'j1', status: 'running', createdAtMillis: 1, updatedAtMillis: 1 }))
+  const mounted = await mountArkmeTools(ctx, 'business', { ...ports, aiVideoList, aiVideoStatus } as unknown as ArkmeToolPorts)
+  const agent = { id: SessionId('video-reads'), session: { events: sessionEvents() } } as unknown as Agent
+  const listRes = await ctx.tools.execute({ callId: CallId('vl'), name: 'arkme_ai_video', arguments: { action: 'list' }, agent, signal: new AbortController().signal })
+  expect(listRes.isError).toBe(false)
+  expect(aiVideoList).toHaveBeenCalledOnce()
+  const statusRes = await ctx.tools.execute({ callId: CallId('vs'), name: 'arkme_text_ai_video', arguments: { action: 'status', job_id: 'j1' }, agent, signal: new AbortController().signal })
+  expect(statusRes.isError).toBe(false)
+  expect(aiVideoStatus).toHaveBeenCalledOnce()
+  await mounted.dispose()
+})
+
+it('enforces exact branch-specific allowedActions across opposing branches and avoids substring collisions (R5-001)', async () => {
+  const ctx = await setup()
+  const recallTeamMessage = vi.fn(async () => ({ recalled: true }))
+  const accountModels = vi.fn(async () => ({
+    accountScope: 'test:42', revision: 3, enabled: true,
+    models: [{ uid: 'm-1' }], connectors: [], scenes: [],
+    preferences: { default_route: '', scenes: {}, points_fallback: false },
+  }))
+  const disableAccountModel = vi.fn(async () => ({
+    accountScope: 'test:42', revision: 4, enabled: true,
+    models: [{ uid: 'm-1', disabled: false }], connectors: [], scenes: [],
+    preferences: { default_route: '', scenes: {}, points_fallback: false },
+  }))
+  const publicSocialWrite = vi.fn(async () => ({ operation: 'group', enabled: true }))
+  const setArchiveState = vi.fn(async () => ({ selfArchived: false, revision: 2 }))
+  const requestOutgoingCall = vi.fn(async () => ({ callId: 'call-1' }))
+  const mounted = await mountArkmeTools(ctx, 'business', {
+    ...ports,
+    recallTeamMessage,
+    accountModels,
+    disableAccountModel,
+    publicSocialWrite,
+    setArchiveState,
+    requestOutgoingCall,
+  } as unknown as ArkmeToolPorts)
+
+  const cases = [
+    {
+      name: 'arkme_team_message_recall',
+      args: { conversation_ref: 'conv-1', message_ref: 'msg-1' },
+      blockedReply: '确认通话',
+      matchingReply: '确认撤回',
+      spy: recallTeamMessage,
+    },
+    {
+      name: 'arkme_call_start',
+      args: { source_ref: 'p-1', media_type: 'audio' },
+      blockedReply: '确认删除',
+      matchingReply: '确认通话',
+      spy: requestOutgoingCall,
+    },
+    {
+      name: 'arkme_account_model_disable',
+      args: { uid: 'm-1', disabled: false },
+      blockedReply: '确认停用',
+      matchingReply: '确认启用',
+      spy: disableAccountModel,
+    },
+    {
+      name: 'arkme_social_write',
+      args: { operation: 'group', account_scope: 'test:42', reference: 'grp-1', enabled: true },
+      blockedReply: '确认关闭',
+      matchingReply: '确认公开',
+      spy: publicSocialWrite,
+    },
+    {
+      name: 'arkme_archive_set',
+      args: { source_ref: 'topic-1', self_archived: false, expected_revision: 1 },
+      blockedReply: '确认归档',
+      matchingReply: '确认取消归档',
+      spy: setArchiveState,
+    },
+  ] as const
+
+  for (const [index, item] of cases.entries()) {
+    const events = sessionEvents()
+    const agent = { id: SessionId(`r5-001-${index}`), session: { events } } as unknown as Agent
+    const run = (id: string) => ctx.tools.execute({
+      callId: CallId(id),
+      name: item.name,
+      arguments: item.args as Record<string, unknown>,
+      agent,
+      signal: new AbortController().signal,
+    })
+    expect(JSON.stringify(await run(`prep-${index}`))).toContain('confirmation_required')
+    expect(item.spy).not.toHaveBeenCalled()
+
+    // Mismatched / opposing-branch / substring-colliding action verb must NOT execute.
+    events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: item.blockedReply }] } })
+    expect(JSON.stringify(await run(`blocked-${index}`)), `${item.name} / ${item.blockedReply}`).toContain('confirmation_required')
+    expect(item.spy).not.toHaveBeenCalled()
+
+    // Exact declared verb for the active branch executes once.
+    events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: item.matchingReply }] } })
+    expect((await run(`ok-${index}`)).isError, `${item.name} / ${item.matchingReply}`).toBe(false)
+    expect(item.spy).toHaveBeenCalledOnce()
+  }
+  await mounted.dispose()
 })

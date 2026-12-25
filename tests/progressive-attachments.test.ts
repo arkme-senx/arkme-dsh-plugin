@@ -5,6 +5,7 @@ import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { createSessionInput } from './helpers/session-input.js'
+import { appendAssistantQuestion } from './helpers/tool-session.js'
 import { registerArkmeTools } from '../src/tools/registry/registrar.js'
 import { createArkmeSdk } from '../src/sdk/index.js'
 import { dispatchArkmeHostOperation } from '../src/host-api.js'
@@ -279,7 +280,8 @@ it('official DSH session confirmation and public SDK share the same durable send
     const args = { source_ref: 'source', file_refs: f.input.fileRefs, text: '会话工具附件' }
     expect(JSON.stringify(await invoke('arkme_files_send', args))).toContain('confirmation_required')
     expect(f.send).toHaveBeenCalledTimes(1)
-    inbox.append('next-step', createUserMessage({ content: [{ type: 'text', text: '确认发送这些附件' }], source: { kind: 'user' } }))
+    appendAssistantQuestion(session)
+    inbox.append('next-step', createUserMessage({ content: [{ type: 'text', text: '确认发送' }], source: { kind: 'user' } }))
     for (const message of inbox.claim('next-step', 0)) session.append('user/message', message, { surfaceOp: 'append' })
     expect((await invoke('arkme_files_send', args)).isError).toBe(false)
     await f.owner.settled()
