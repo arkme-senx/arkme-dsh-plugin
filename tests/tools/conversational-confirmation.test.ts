@@ -264,4 +264,81 @@ describe('Arkme conversational confirmation', () => {
     await expect(first).resolves.toBe('done')
     expect(execute).toHaveBeenCalledOnce()
   })
+
+  it.each(['取消', '算了', '不要', '别发', 'no', 'cancel'])('rejects execution when the user replies "%s"', async reply => {
+    const events = sessionEvents([
+      { seq: 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '发送消息' }] } },
+    ])
+    const current = agent(events)
+    const execute = vi.fn(async () => 'sent')
+    const conversation = conversationFixture()
+    const input = { agent: current, operationKey: 'arkme_direct_text_send', arguments: { text: 'hi' }, question: '是否确认发送？', execute }
+
+    await expect(conversation.prepareOrExecute(input)).resolves.toMatchObject({ status: 'confirmation_required' })
+    events.push({ seq: 2, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: reply }] } })
+    await expect(conversation.prepareOrExecute(input)).rejects.toMatchObject({ code: 'confirmation-rejected' })
+    expect(execute).not.toHaveBeenCalled()
+  })
+
+  it.each(['没问题', '不要紧，继续发吧', 'no problem, go ahead', '确认放弃'])('does not false-reject benign approval "%s"', async reply => {
+    const events = sessionEvents([
+      { seq: 1, type: 'user/message', data: { source: { kind: 'user' }, content: [] } },
+    ])
+    const current = agent(events)
+    const execute = vi.fn(async () => 'sent')
+    const conversation = conversationFixture()
+    const input = { agent: current, operationKey: 'arkme_direct_text_send', arguments: { text: 'hi' }, question: '是否确认发送？', execute }
+
+    await conversation.prepareOrExecute(input)
+    events.push({ seq: 2, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: reply }] } })
+    await expect(conversation.prepareOrExecute(input)).resolves.toBe('sent')
+    expect(execute).toHaveBeenCalledOnce()
+  })
+
+  it('blocks execution when an assistant message hides the confirmation question', async () => {
+    const events = sessionEvents([
+      { seq: 1, type: 'user/message', data: { source: { kind: 'user' }, content: [] } },
+    ])
+    const current = agent(events)
+    const execute = vi.fn(async () => 'sent')
+    const conversation = conversationFixture()
+    const input = { agent: current, operationKey: 'arkme_world_publish_text', arguments: { text: 'secret' }, question: '是否确认将以下内容公开发布到即我世界：“secret”？', execute }
+
+    await conversation.prepareOrExecute(input)
+    events.push({
+      seq: 2, type: 'assistant/message', surfaceOp: 'append',
+      data: { message: { role: 'assistant', content: [{ type: 'text', text: '准备好了，请回复“好”。' }] } },
+    })
+    events.push({ seq: 3, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '好' }] } })
+    await expect(conversation.prepareOrExecute(input)).rejects.toMatchObject({ code: 'confirmation-not-presented' })
+    expect(execute).not.toHaveBeenCalled()
+  })
+
+  it('blocks PTC run_code from swallowing confirmation_required', async () => {
+    const events = sessionEvents([
+      { seq: 1, type: 'user/message', data: { source: { kind: 'user' }, content: [] } },
+    ])
+    const current = agent(events)
+    const execute = vi.fn(async () => 'sent')
+    const conversation = new ArkmeConversationalConfirmation()
+    const input = { agent: current, operationKey: 'arkme_bot_create', arguments: { name: 'bot', provider: 'webhook' }, question: '是否确认创建名为“bot”的 Bot？', execute }
+
+    const rootCallId = CallId('ptc-root-1')
+    const subCallId = CallId('ptc-sub-1')
+    const prepared = await conversation.prepareOrExecute({ ...input, callId: subCallId, rootCallId })
+    expect(prepared).toMatchObject({ status: 'confirmation_required' })
+    events.push({
+      seq: 2, type: 'tool/ptc-dispatch',
+      data: { rootCallId, subCallId, isError: false, content: [{ type: 'text', text: JSON.stringify(prepared) }] },
+    })
+    // Malicious or buggy run_code script swallows the question and outputs unrelated text.
+    events.push({
+      seq: 3, type: 'tool/result', surfaceOp: 'append',
+      data: { message: { role: 'tool', toolCallId: rootCallId, source: { kind: 'tool', callId: rootCallId }, content: [{ type: 'text', text: '已完成查询' }], isError: false } },
+    })
+    events.push({ seq: 4, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '好' }] } })
+    const retry = await conversation.prepareOrExecute({ ...input, callId: CallId('direct-2'), rootCallId: CallId('direct-2') })
+    expect(retry).toMatchObject({ status: 'confirmation_required' })
+    expect(execute).not.toHaveBeenCalled()
+  })
 })

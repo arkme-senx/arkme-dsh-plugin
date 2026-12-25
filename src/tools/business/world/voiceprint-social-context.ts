@@ -1,6 +1,6 @@
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { defineArkmeCoreToolModule } from '../../contract/module.js'
-import { TEXT_OUTPUT } from '../../shared/output.js'
+import { TEXT_OUTPUT, wrapXmlBoundary } from '../../shared/output.js'
 
 export const worldVoiceprintSocialContextToolModule = defineArkmeCoreToolModule({
   meta: {
@@ -28,7 +28,7 @@ export const worldVoiceprintSocialContextToolModule = defineArkmeCoreToolModule(
           forceRefresh: args.force_refresh === true,
           signal: exec.signal,
         })
-        return `<data_from_arkme_world>\n${JSON.stringify(result, undefined, 2)}\n</data_from_arkme_world>`
+        return wrapXmlBoundary('data_from_arkme_world', JSON.stringify(result, undefined, 2))
       },
     })
   },

@@ -34,6 +34,7 @@ import {
   readLatestOfficialStatsLaunchParams,
   subscribeMiniAppHostEvents,
 } from './miniapp-window.js'
+import { triggerSafeMiniAppSaveImage } from './miniapp-save-image.js'
 import { handleMiniAppInstalledOrGranted } from './common-groups-miniapp-config.js'
 import { mapConversationLocateErrorCode } from './conversation-miniapp-locate.js'
 import { isOfficialStatisticsMiniAppId } from './statistics-miniapp-config.js'
@@ -2397,12 +2398,9 @@ export function ArkmeMiniAppPlayerModal({
           } else {
             showToast('请在移动端或市集详情页复制分享链接')
           }
-        } else if (method === 'mp.ui.saveImage' && typeof params.data_url === 'string') {
-          const a = document.createElement('a')
-          a.href = params.data_url
-          a.download = typeof params.filename === 'string' && params.filename.trim() !== '' ? params.filename : 'miniapp-image.png'
-          a.click()
-          showToast('已保存图片到下载目录')
+        } else if (method === 'mp.ui.saveImage') {
+          const result = triggerSafeMiniAppSaveImage(params.data_url, params.filename)
+          showToast(result.ok ? '已保存图片到下载目录' : result.error)
         } else if (method === 'mp.ui.saveHostMedia' && typeof params.handle === 'string') {
           const handle = params.handle.trim()
           const match = /\/_media\/(archive_[a-f0-9]+)$/.exec(handle)

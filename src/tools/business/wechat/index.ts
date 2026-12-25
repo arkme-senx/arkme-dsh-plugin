@@ -27,6 +27,8 @@ export const ARKME_WECHAT_TOOL_PROMPT =
   + 'otherwise state that coverage is incomplete. In user-facing replies, summarize naturally and never expose tool names, '
   + 'conversation_ref values, next_cursor values, pagination offsets, or import session keys.'
 
+import { wrapXmlBoundary } from '../../shared/output.js'
+
 const TEXT_OUTPUT = {
   schema: { type: 'string' as const },
   render: (_args: unknown, value: string) => [{ type: 'text' as const, text: value }],
@@ -39,7 +41,7 @@ function boundedWechatLimit(value: number | undefined, fallback: number, maximum
 }
 
 function taggedWechatJSON(label: string, value: unknown): string {
-  return `${label}\n<data_from_arkme_wechat>\n${JSON.stringify(value, undefined, 2)}\n</data_from_arkme_wechat>`
+  return wrapXmlBoundary('data_from_arkme_wechat', JSON.stringify(value, undefined, 2), label)
 }
 
 export function createArkmeWechatToolDefinitions(service: ArkmeWechatToolPort): ToolDefinition[] {

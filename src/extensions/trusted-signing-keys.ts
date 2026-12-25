@@ -34,6 +34,26 @@ export interface MiniAppTrustedSigningRings {
   officialKeys: ReadonlyMap<string, string>
   systemKeys: ReadonlyMap<string, string>
 }
+
+export function parseExtensionTrustedSigningKeys(configured: string): Map<string, string> {
+  let value: unknown
+  try {
+    value = JSON.parse(configured) as unknown
+  } catch (error) {
+    throw new Error('可信扩展签名公钥配置不是有效的 JSON', { cause: error })
+  }
+  if (value === null || Array.isArray(value) || typeof value !== 'object') {
+    throw new Error('可信扩展签名公钥配置必须是 JSON 对象')
+  }
+  const keys = new Map<string, string>()
+  for (const [keyId, encoded] of Object.entries(value as Record<string, unknown>)) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(keyId) || typeof encoded !== 'string' || encoded.trim() === '') {
+      throw new Error('可信扩展签名公钥配置包含无效条目')
+    }
+    keys.set(keyId, encoded.trim())
+  }
+  return keys
+}
 /**
  * `environment: test` additionally trusts the dedicated TEST key so TEST never needs the PROD private key.
  * `prod` returns the configured value untouched. Invalid JSON is passed through so the extension manager

@@ -4,7 +4,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { createHash } from 'node:crypto'
 import type { ArkmeToolProfile } from '../contract/module.js'
 import { ArkmeConversationalConfirmation } from '../shared/conversational-confirmation.js'
-import { TEXT_OUTPUT } from '../shared/output.js'
+import { TEXT_OUTPUT, wrapXmlBoundary } from '../shared/output.js'
 import type { ArkmeExtensionManager } from '../../extensions/manager.js'
 import type { ArkmeOwnedExtensionInventory } from '../../extensions/owned-inventory.js'
 import type { ArkmeExtensionVisibility } from '../../extensions/types.js'
@@ -385,7 +385,7 @@ export function registerArkmeExtensionTools(
             categoryId,
             ...options,
           }, exec.signal)
-      return `<data_from_arkme_extensions>\n${JSON.stringify(result, undefined, 2)}\n</data_from_arkme_extensions>`
+      return wrapXmlBoundary('data_from_arkme_extensions', JSON.stringify(result, undefined, 2))
     },
   }))
 
@@ -399,7 +399,7 @@ export function registerArkmeExtensionTools(
     isConcurrencySafe: () => true,
     async execute(args, exec) {
       const result = await manager.inspect(args.extension_id, exec.signal)
-      return `<data_from_arkme_extensions>\n${JSON.stringify(result, undefined, 2)}\n</data_from_arkme_extensions>`
+      return wrapXmlBoundary('data_from_arkme_extensions', JSON.stringify(result, undefined, 2))
     },
   }))
 
@@ -417,7 +417,7 @@ export function registerArkmeExtensionTools(
         trigger: 'tool',
         signal: exec.signal,
       })
-      return `<data_from_arkme_extension_audit>\n${JSON.stringify(result, undefined, 2)}\n</data_from_arkme_extension_audit>`
+      return wrapXmlBoundary('data_from_arkme_extension_audit', JSON.stringify(result, undefined, 2))
     },
   }))
 
@@ -466,7 +466,7 @@ export function registerArkmeExtensionTools(
       const agent = requireAgent(exec) as { id?: unknown }
       if (typeof agent.id !== 'string' || agent.id.trim() === '') throw new Error('当前 DSH 会话身份无效')
       const result = await ownedInventory.list({ currentSessionId: agent.id, signal: exec.signal })
-      return `<data_from_arkme_extensions>\n${JSON.stringify(result, undefined, 2)}\n</data_from_arkme_extensions>`
+      return wrapXmlBoundary('data_from_arkme_extensions', JSON.stringify(result, undefined, 2))
     },
   }))
 
@@ -477,7 +477,7 @@ export function registerArkmeExtensionTools(
     output: TEXT_OUTPUT,
     isConcurrencySafe: () => true,
     async execute() {
-      return `<data_from_arkme_extensions>\n${JSON.stringify(await manager.listInstalled(), undefined, 2)}\n</data_from_arkme_extensions>`
+      return wrapXmlBoundary('data_from_arkme_extensions', JSON.stringify(await manager.listInstalled(), undefined, 2))
     },
   }))
 

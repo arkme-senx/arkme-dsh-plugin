@@ -2313,18 +2313,14 @@ describe('Markdown text_format across Tools, Host API, SDK, RecordService, ChatS
     apiOptions.expectedPort = addr.port
     const base = `http://127.0.0.1:${addr.port}`
 
-    const sdkDisabled = createArkmeSdk({
-      route: '/disabled',
-      fetchImpl: (url, init) => fetch(new URL(String(url), base), init),
-    })
-    const sdkEnabled = createArkmeSdk({
-      route: '/enabled',
-      fetchImpl: (url, init) => fetch(new URL(String(url), base), init),
-    })
-    const sdkLegacy = createArkmeSdk({
-      route: '/legacy',
-      fetchImpl: (url, init) => fetch(new URL(String(url), base), init),
-    })
+    const sameOriginFetch: typeof fetch = (url, init) => {
+      const headers = new Headers(init?.headers)
+      if (!headers.has('origin')) headers.set('origin', base)
+      return fetch(new URL(String(url), base), { ...init, headers })
+    }
+    const sdkDisabled = createArkmeSdk({ route: '/disabled', fetchImpl: sameOriginFetch })
+    const sdkEnabled = createArkmeSdk({ route: '/enabled', fetchImpl: sameOriginFetch })
+    const sdkLegacy = createArkmeSdk({ route: '/legacy', fetchImpl: sameOriginFetch })
 
     try {
       // 1. Old Host advertising markdownQuickNotes without markdownTextSendV1 MUST reject explicit Markdown before writing (R1-008).

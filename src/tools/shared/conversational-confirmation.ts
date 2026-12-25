@@ -9,6 +9,32 @@ import { ArkmePluginError } from '../../services/service-error.js'
 const DEFAULT_CONFIRMATION_TTL_MILLIS = 10 * 60_000
 const MAX_PENDING_CONFIRMATIONS = 1024
 
+const DEFAULT_REJECT_REPLY_RE = /(?:(?<!确认|同意)(?:取消|放弃|停止|终止|撤回|拒绝)|算了|不要(?!紧)|别发|别删|别执行|别改|别调|别做|别创建|别加|别移|别播|别打|不用了|不同意|不行|先别|暂时不|不发|不删|不确认|\b(?:no(?!\s+problem\b)|nope|nah|cancel|cancelled|canceled|abort|stop|don'?t|do\s+not|never|reject|deny|decline|skip|hold\s+off)\b)/i
+
+export function defaultVerifyConfirmationUserReply(
+  messages: readonly ArkmeDirectUserMessage[],
+): ArkmeConfirmationReplyDecision {
+  for (const message of messages) {
+    const trimmed = message.text.trim()
+    if (trimmed !== '' && DEFAULT_REJECT_REPLY_RE.test(trimmed)) return 'rejected'
+  }
+  return 'approved'
+}
+
+export function defaultVerifyConfirmationPresentedPrompt(
+  assistantTexts: readonly string[],
+  question: string,
+): boolean {
+  if (assistantTexts.length === 0) return false
+  const expected = question.trim()
+  if (expected === '') return false
+  return assistantTexts.some(text => {
+    const trimmed = text.trim()
+    if (trimmed === '') return false
+    return trimmed.includes(expected) || expected.includes(trimmed)
+  })
+}
+
 export interface ArkmeConversationalConfirmationRequired {
   status: 'confirmation_required'
   question: string
@@ -141,14 +167,13 @@ export class ArkmeConversationalConfirmation {
     this.clearExpired()
     const argumentsFingerprint = fingerprintArguments(operationKey, input.arguments)
     let existing = this.pending.get(agentId)
+    const effectiveVerifyUserReply = input.verifyUserReply ?? ((messages: readonly ArkmeDirectUserMessage[]) => defaultVerifyConfirmationUserReply(messages))
     const verifyPresentedPromptUntyped = input.verifyPresentedPrompt === undefined
       ? undefined
       : (assistantTexts: readonly string[], context: unknown) =>
         input.verifyPresentedPrompt!(assistantTexts, context as PreparedContext | undefined)
-    const verifyUserReplyUntyped = input.verifyUserReply === undefined
-      ? undefined
-      : (messages: readonly ArkmeDirectUserMessage[], context: unknown) =>
-        input.verifyUserReply!(messages, context as PreparedContext | undefined)
+    const verifyUserReplyUntyped = (messages: readonly ArkmeDirectUserMessage[], context: unknown) =>
+      effectiveVerifyUserReply(messages, context as PreparedContext | undefined)
     const onDiscardUntyped = input.onDiscard === undefined
       ? undefined
       : (context: unknown) => input.onDiscard!(context as PreparedContext | undefined)
@@ -234,22 +259,22 @@ export class ArkmeConversationalConfirmation {
         expiresAtMillis: existing.expiresAtMillis,
       }
     }
-    if (input.verifyUserReply !== undefined) {
-      const laterMessages = directUserMessagesFromEvents(events, published.seq)
-      const unconsumedInboxMessages = unconsumedInboxDirectUserMessagesAfter(events, published.seq)
-      for (const message of [...laterMessages, ...unconsumedInboxMessages]) {
-        const msgDecision = input.verifyUserReply([message], existing.preparedContext as PreparedContext | undefined)
-        if (msgDecision === 'rejected') {
-          this.pending.delete(agentId)
-          await this.discardPendingEntryAsync(existing)
-          throw new ArkmePluginError('confirmation-rejected', '用户已拒绝或取消该操作，已清理待确认暂存批次', false, 409)
-        }
-        if (msgDecision === 'superseded') {
-          this.pending.delete(agentId)
-          await this.discardPendingEntryAsync(existing)
-          throw new ArkmePluginError('confirmation-superseded', '用户发送了新附件，原待确认暂存批次已自动失效并清理，请针对最新目标重新发起确认', false, 409)
-        }
+    const laterMessages = directUserMessagesFromEvents(events, published.seq)
+    const unconsumedInboxMessages = unconsumedInboxDirectUserMessagesAfter(events, published.seq)
+    for (const message of [...laterMessages, ...unconsumedInboxMessages]) {
+      const msgDecision = effectiveVerifyUserReply([message], existing.preparedContext as PreparedContext | undefined)
+      if (msgDecision === 'rejected') {
+        this.pending.delete(agentId)
+        await this.discardPendingEntryAsync(existing)
+        throw new ArkmePluginError('confirmation-rejected', '用户已拒绝或取消该操作，已清理待确认暂存批次', false, 409)
       }
+      if (msgDecision === 'superseded') {
+        this.pending.delete(agentId)
+        await this.discardPendingEntryAsync(existing)
+        throw new ArkmePluginError('confirmation-superseded', '用户发送了新附件，原待确认暂存批次已自动失效并清理，请针对最新目标重新发起确认', false, 409)
+      }
+    }
+    if (input.verifyUserReply !== undefined) {
       if (laterMessages.length === 0) {
         return {
           status: 'confirmation_required',
@@ -296,6 +321,14 @@ export class ArkmeConversationalConfirmation {
           question: existing.question,
           expiresAtMillis: existing.expiresAtMillis,
         }
+      }
+    } else if (laterMessages.length > 0) {
+      const firstReply = laterMessages[0]!
+      const lastVisiblePrompt = lastVisibleAssistantMessageBetween(events, published.seq, firstReply.seq)
+      if (lastVisiblePrompt !== undefined && !defaultVerifyConfirmationPresentedPrompt([lastVisiblePrompt], existing.question)) {
+        this.pending.delete(agentId)
+        await this.discardPendingEntryAsync(existing)
+        throw new ArkmePluginError('confirmation-not-presented', '尚未向用户展示本次操作的确认问题，已清理待确认操作，请先向用户展示确认问题后再等待明确确认', false, 409)
       }
     }
 
@@ -753,9 +786,9 @@ function matchConfirmationToolResult(
   // establishes publication; arbitrary failures still require preparation.
   const isDirectCall = pending.preparedCallId === pending.preparedRootCallId
   const publishedConfirmation = isDirectCall && isPreparedConfirmation(result.content, pending)
-  if (!isDirectCall && pending.verifyPresentedPrompt !== undefined) {
+  if (!isDirectCall) {
     // In PTC mode, a run_code script that swallows confirmation_required and returns unrelated output
-    // must never establish publication for a strict Host-verified confirmation.
+    // must never establish publication for any confirmation.
     const rootText = result.content
       .filter((block): block is { type: 'text'; text: string } => block.type === 'text' && typeof block.text === 'string')
       .map(block => block.text)

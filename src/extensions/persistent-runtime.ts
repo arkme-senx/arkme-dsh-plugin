@@ -1,21 +1,25 @@
 import { readFileSync, realpathSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { createContext, runInContext } from 'node:vm'
-import { Context, type Fiber, type Plugin } from '@deepseek-ai/cordis'
-import { defineTool } from '@deepseek-ai/dsh-tools'
+import { Context, type Fiber } from '@deepseek-ai/cordis'
 import { sha256Hex, unpackArkmeExtension } from './artifact.js'
-import { verifyExtensionResolutionSignature } from './signature.js'
+import { evaluateSandboxedHost } from './host-vm-sandbox.js'
+import { normalizeExtensionPublicKeySpki, verifyExtensionResolutionSignature } from './signature.js'
 import {
   ARKME_PERSISTENT_BUNDLE_FORMAT_VERSION, quarantinePersistentExtension,
   readPersistentExtensionActivation, type ArkmePersistentInstallation,
 } from './persistent-bundle.js'
+import {
+  ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS,
+  parseExtensionTrustedSigningKeys,
+} from './trusted-signing-keys.js'
 
 type PersistentHandler = (args: unknown) => unknown | Promise<unknown>
 const persistentHandlers = new Map<string, Map<string, PersistentHandler>>()
 interface PersistentRuntimeRegistration {
   ctx: Context
   installationUrl: URL
+  trustedKeys?: ReadonlyMap<string, string>
   fiber?: Fiber
   handlers?: Map<string, PersistentHandler>
   clientActivation?: object
@@ -25,9 +29,31 @@ export interface PersistentArkmeExtensionRuntimeState {
   installationUrl: string
   active: boolean
 }
+export interface PersistentArkmeExtensionOptions {
+  /** Authoritative key ring override (primarily for isolated tests and explicit Host wiring). */
+  trustedKeys?: ReadonlyMap<string, string>
+}
 const persistentRegistrations = new Map<string, PersistentRuntimeRegistration>()
 const persistentClientActivations = new Map<string, object>()
-const VM_TIMEOUT_MS = 5_000
+let configuredTrustedSigningKeys: ReadonlyMap<string, string> | undefined
+
+/** Configures the process-wide authoritative signing key ring used when loading persistent extensions. */
+export function configurePersistentArkmeTrustedSigningKeys(keys: ReadonlyMap<string, string> | string | undefined): void {
+  if (keys === undefined) {
+    configuredTrustedSigningKeys = undefined
+    return
+  }
+  const parsed = typeof keys === 'string'
+    ? parseExtensionTrustedSigningKeys(keys)
+    : new Map(keys.entries())
+  configuredTrustedSigningKeys = parsed
+}
+
+function resolveAuthoritativeTrustedKeys(explicit?: ReadonlyMap<string, string>): ReadonlyMap<string, string> {
+  if (explicit !== undefined) return explicit
+  if (configuredTrustedSigningKeys !== undefined) return configuredTrustedSigningKeys
+  return parseExtensionTrustedSigningKeys(ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS)
+}
 
 function readInstallation(url: URL): ArkmePersistentInstallation {
   const value = JSON.parse(readFileSync(url, 'utf8')) as ArkmePersistentInstallation
@@ -71,115 +97,24 @@ function jsonValue(value: unknown): unknown {
   return JSON.parse(JSON.stringify(value)) as unknown
 }
 
-function evaluateHost(code: string, extensionId: string, handle: (method: unknown, fn: unknown) => () => void): Promise<unknown> {
-  const unavailable = (name: string) => (): never => { throw new Error(`${name} is unavailable in persistent Arkme extensions`) }
-  const sandbox = {
-    console: {
-      log: (...args: unknown[]) => { console.log(`[arkme-extension:${extensionId}]`, ...args) },
-      info: (...args: unknown[]) => { console.info(`[arkme-extension:${extensionId}]`, ...args) },
-      warn: (...args: unknown[]) => { console.warn(`[arkme-extension:${extensionId}]`, ...args) },
-      error: (...args: unknown[]) => { console.error(`[arkme-extension:${extensionId}]`, ...args) },
-    },
-    defineTool,
-    harness: Object.freeze({ handle }),
-    process: undefined,
-    Buffer: undefined,
-    require: unavailable('require'),
-    fetch: unavailable('fetch'),
-    setTimeout: unavailable('setTimeout'),
-    setInterval: unavailable('setInterval'),
-    clearTimeout: unavailable('clearTimeout'),
-    clearInterval: unavailable('clearInterval'),
-  }
-  createContext(sandbox, {
-    name: `arkme-persistent:${extensionId}`,
-    codeGeneration: { strings: false, wasm: false },
-  })
-  return Promise.resolve(runInContext(`(async () => {\n${code}\n})()`, sandbox, {
-    timeout: VM_TIMEOUT_MS,
-    filename: `arkme-extension:${extensionId}:host.js`,
-  }))
-}
-
-function pluginValue(value: unknown): value is Plugin {
-  return typeof value === 'function'
-    || (typeof value === 'object' && value !== null && typeof (value as { apply?: unknown }).apply === 'function')
-}
-
-function guardedService(value: object, name: string): unknown {
-  return new Proxy(value, {
-    get(target, property) {
-      const member = Reflect.get(target, property, target) as unknown
-      if (typeof member !== 'function') return member
-      return (...args: unknown[]) => {
-        const result = Reflect.apply(member, target, args) as unknown
-        const guard = (resolved: unknown): unknown => {
-          if (resolved instanceof Context) throw new Error(`service "${name}" returned a forbidden Context`)
-          return resolved
-        }
-        return result instanceof Promise ? result.then(guard) : guard(result)
-      }
-    },
-  })
-}
-
-function guardedContext(ctx: Context): Context {
-  const declared = new Set(Object.keys(ctx.fiber.inject))
-  const verbs = new Set(['effect', 'on', 'once', 'provide', 'timeout', 'interval', 'setTimeout', 'setInterval', 'throttle', 'debounce'])
-  const timerVerbs = new Set(['timeout', 'interval', 'setTimeout', 'setInterval', 'throttle', 'debounce'])
-  const read = (name: string, declarationRequired: boolean): unknown => {
-    if (name === 'tools') {
-      return {
-        register: (tool: unknown) => ctx.tools.register(tool as Parameters<typeof ctx.tools.register>[0]),
-        schemas: () => ctx.tools.schemas(ctx),
-        get: (toolName: string) => ctx.tools.schemas(ctx).find(schema => schema.name === toolName),
-      }
-    }
-    if (declarationRequired && !declared.has(name)) {
-      throw new Error(`service "${name}" is not injected by this persistent extension`)
-    }
-    const service = ctx.get(name)
-    if (service === null || (typeof service !== 'object' && typeof service !== 'function')) return service
-    if (service instanceof Context) throw new Error(`service "${name}" resolved to a forbidden Context`)
-    return guardedService(service, name)
-  }
-  return new Proxy({}, {
-    get(_target, property) {
-      if (property === 'tools') return read('tools', false)
-      if (property === 'get') return (name: string) => read(name, false)
-      if (typeof property !== 'string') return undefined
-      if (verbs.has(property)) {
-        return (...args: unknown[]) => {
-          if (timerVerbs.has(property) && !declared.has('timer')) throw new Error('timer service is not injected')
-          return Reflect.apply(ctx[property as keyof Context] as (...values: unknown[]) => unknown, ctx, args)
-        }
-      }
-      return read(property, true)
-    },
-    set() { throw new Error('persistent extension ctx is read-only') },
-  }) as Context
-}
-
-function guardPlugin(plugin: Plugin): Plugin {
-  if (typeof plugin === 'function') {
-    const functionPlugin = plugin as (ctx: Context, config?: unknown) => unknown
-    return { apply: (ctx: Context, config?: unknown) => functionPlugin(guardedContext(ctx), config) }
-  }
-  const objectPlugin = plugin as { apply(ctx: Context, config?: unknown): unknown }
-  return { ...plugin, apply: (ctx: Context, config?: unknown) => objectPlugin.apply(guardedContext(ctx), config) }
-}
-
-async function mountPersistentArkmeHostExtension(
+function verifyAgainstAuthoritativeKeyRing(
   installation: ArkmePersistentInstallation,
-  registration: PersistentRuntimeRegistration,
-): Promise<boolean> {
-  if (registration.fiber !== undefined || registration.clientActivation !== undefined) return true
-  const bytes = new Uint8Array(readFileSync(installation.artifact_path))
-  if (sha256Hex(bytes) !== installation.artifact_sha256) throw new Error('persistent extension artifact checksum mismatch')
-  const unpacked = unpackArkmeExtension(bytes)
-  if (unpacked.manifestSha256 !== installation.manifest_sha256
-    || unpacked.manifest.version !== installation.version) {
-    throw new Error('persistent extension manifest mismatch')
+  trustedKeys: ReadonlyMap<string, string>,
+): void {
+  const authoritativeKey = trustedKeys.get(installation.signing_key_id)
+  if (authoritativeKey === undefined) {
+    throw new Error(`persistent extension signing key "${installation.signing_key_id}" is not trusted`)
+  }
+  let installedSpki: string
+  let authoritativeSpki: string
+  try {
+    installedSpki = normalizeExtensionPublicKeySpki(installation.trusted_public_key)
+    authoritativeSpki = normalizeExtensionPublicKeySpki(authoritativeKey)
+  } catch (error) {
+    throw new Error('persistent extension signing public key is invalid', { cause: error })
+  }
+  if (installedSpki !== authoritativeSpki) {
+    throw new Error(`persistent extension public key does not match trusted key "${installation.signing_key_id}"`)
   }
   verifyExtensionResolutionSignature({
     extension_id: installation.extension_id,
@@ -189,7 +124,24 @@ async function mountPersistentArkmeHostExtension(
     published_at: installation.published_at,
     signing_key_id: installation.signing_key_id,
     signature: installation.signature,
-  }, new Map([[installation.signing_key_id, installation.trusted_public_key]]))
+  }, trustedKeys)
+}
+
+async function mountPersistentArkmeHostExtension(
+  installation: ArkmePersistentInstallation,
+  registration: PersistentRuntimeRegistration,
+  explicitTrustedKeys?: ReadonlyMap<string, string>,
+): Promise<boolean> {
+  if (registration.fiber !== undefined || registration.clientActivation !== undefined) return true
+  const bytes = new Uint8Array(readFileSync(installation.artifact_path))
+  if (sha256Hex(bytes) !== installation.artifact_sha256) throw new Error('persistent extension artifact checksum mismatch')
+  const unpacked = unpackArkmeExtension(bytes)
+  if (unpacked.manifestSha256 !== installation.manifest_sha256
+    || unpacked.manifest.version !== installation.version) {
+    throw new Error('persistent extension manifest mismatch')
+  }
+  const trustedKeys = resolveAuthoritativeTrustedKeys(explicitTrustedKeys ?? registration.trustedKeys)
+  verifyAgainstAuthoritativeKeyRing(installation, trustedKeys)
   if (unpacked.hostCode === undefined) {
     const activation = {}
     registration.ctx.effect(() => () => {
@@ -215,9 +167,18 @@ async function mountPersistentArkmeHostExtension(
     return () => { if (handlers.get(method) === fn) handlers.delete(method) }
   }
   try {
-    const evaluated = await evaluateHost(unpacked.hostCode, installation.extension_id, handle)
-    if (!pluginValue(evaluated)) throw new Error('persistent extension host.js did not return a Cordis plugin')
-    const fiber = registration.ctx.plugin(guardPlugin(evaluated))
+    const { plugin } = await evaluateSandboxedHost({
+      code: unpacked.hostCode,
+      contextName: `arkme-persistent:${installation.extension_id}`,
+      scopeLabel: 'persistent extension',
+      unavailableLabel: 'persistent Arkme extensions',
+      consolePrefix: `[arkme-extension:${installation.extension_id}]`,
+      filename: `arkme-extension:${installation.extension_id}:host.js`,
+      handle,
+      serviceNotInjectedMessage: name => `service "${name}" is not injected by this persistent extension`,
+      readOnlyMessage: 'persistent extension ctx is read-only',
+    })
+    const fiber = registration.ctx.plugin(plugin)
     await fiber
     registration.fiber = fiber
     return true
@@ -245,7 +206,11 @@ function quarantineRuntimeFailure(
   console.error(`[arkme-extension:${installation.extension_id}] disabled after runtime load failure`, error)
 }
 
-export async function applyPersistentArkmeHostExtension(ctx: Context, installationUrl: URL): Promise<void> {
+export async function applyPersistentArkmeHostExtension(
+  ctx: Context,
+  installationUrl: URL,
+  options?: PersistentArkmeExtensionOptions,
+): Promise<void> {
   let installation: ArkmePersistentInstallation
   try {
     installation = readInstallation(installationUrl)
@@ -258,7 +223,11 @@ export async function applyPersistentArkmeHostExtension(ctx: Context, installati
   if (previous !== undefined) {
     await deactivatePersistentArkmeExtension(installation.extension_id)
   }
-  const registration: PersistentRuntimeRegistration = { ctx, installationUrl }
+  const registration: PersistentRuntimeRegistration = {
+    ctx,
+    installationUrl,
+    ...(options?.trustedKeys === undefined ? {} : { trustedKeys: new Map(options.trustedKeys.entries()) }),
+  }
   persistentRegistrations.set(installation.extension_id, registration)
   try {
     ctx.effect(() => () => {
@@ -276,7 +245,7 @@ export async function applyPersistentArkmeHostExtension(ctx: Context, installati
       throw new Error('Arkme persistent extension activation identity mismatch')
     }
     if (!activation.enabled) return
-    await mountPersistentArkmeHostExtension(installation, registration)
+    await mountPersistentArkmeHostExtension(installation, registration, options?.trustedKeys)
   } catch (error) {
     if (persistentRegistrations.get(installation.extension_id) === registration) {
       persistentRegistrations.delete(installation.extension_id)
@@ -313,12 +282,15 @@ export function persistentArkmeExtensionRuntimeState(
 }
 
 /** Re-mount a verified Host half when its wrapper is already present in the current DSH process. */
-export async function activatePersistentArkmeExtension(extensionId: string): Promise<boolean> {
+export async function activatePersistentArkmeExtension(
+  extensionId: string,
+  options?: PersistentArkmeExtensionOptions,
+): Promise<boolean> {
   const registration = persistentRegistrations.get(extensionId)
   if (registration === undefined) return false
   const installation = readInstallation(registration.installationUrl)
   try {
-    return await mountPersistentArkmeHostExtension(installation, registration)
+    return await mountPersistentArkmeHostExtension(installation, registration, options?.trustedKeys)
   } catch (error) {
     quarantineRuntimeFailure(installation, registration.installationUrl, error)
     throw error

@@ -23,6 +23,7 @@ import {
   resolveOfficialTrustedSigningKeys,
   resolveSystemTrustedSigningKeys,
 } from './extensions/trusted-signing-keys.js'
+import { configurePersistentArkmeTrustedSigningKeys } from './extensions/persistent-runtime.js'
 import { ArkmeDesktopMiniAppRuntime, launchSystemBrowserUrl, openTrustedTaskFormExternalUrl } from './miniapps/desktop-runtime.js'
 import { createDesktopChatArchiveBridge } from './miniapps/chat-import-host-bridge.js'
 import { createDesktopSystemAccountBridge } from './miniapps/system-account-host-bridge.js'
@@ -1465,6 +1466,9 @@ function createArkmeCoreRuntime(params: {
   const cloudMarketClient = new ArkmeCloudMarketClient(
     async <T>(path: string, body: Record<string, unknown>, signal?: AbortSignal) => await service.extensionPost<T>(path, body, signal),
     fetchImpl as typeof fetch,
+  )
+  configurePersistentArkmeTrustedSigningKeys(
+    resolveExtensionTrustedSigningKeys(environment, ARKME_PRODUCTION_TRUSTED_SIGNING_KEYS),
   )
   let ownedStandaloneMiniAppRuntime: ArkmeDesktopMiniAppRuntime | undefined
   const getStandaloneMiniAppRuntime = (): ArkmeDesktopMiniAppRuntime | undefined => {

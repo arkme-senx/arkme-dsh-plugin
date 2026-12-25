@@ -83,6 +83,15 @@ const CORE_CONFIRMATION_TOOLS = new Set([
   'arkme_voiceprint_restore_playback',
   'arkme_user_ban',
   'arkme_user_unban',
+  'arkme_world_publish_text',
+  'arkme_bot_create',
+  'arkme_group_bot_add',
+  'arkme_group_bot_remove',
+  'arkme_call_start',
+  'arkme_direct_text_send',
+  'arkme_ai_video',
+  'arkme_text_ai_video',
+  'arkme_copy_link_extend',
 ])
 
 function validateMaterializedTool(module: ArkmeToolModule, definition: ToolDefinition): ToolDefinition {
@@ -338,6 +347,34 @@ function coreConfirmationQuestion(name: string, args: Record<string, unknown>): 
       ? `是否确认向扩展 ${extensionId} 发表 ${String(rating ?? '?')} 星评价？评论正文也会作为普通快记显示在首页。`
       : `是否确认回复扩展 ${extensionId} 的这条评论？回复正文也会作为普通快记显示在首页。`
   }
+  if (name === 'arkme_world_publish_text') {
+    return `是否确认将以下内容公开发布到即我世界：“${cleanArgument(args.text, 120)}”？`
+  }
+  if (name === 'arkme_bot_create') {
+    return `是否确认创建名为“${cleanArgument(args.name, 64)}”（类型：${cleanArgument(args.provider, 24)}）的 Bot？`
+  }
+  if (name === 'arkme_group_bot_add') {
+    return '是否确认将所选 Bot 添加到该群聊？添加后 Bot 将按群权限参与协作。'
+  }
+  if (name === 'arkme_group_bot_remove') {
+    return '是否确认将所选 Bot 从该群聊移除？这不会删除 Bot 本身。'
+  }
+  if (name === 'arkme_call_start') {
+    const kind = args.media_type === 'video' ? '视频' : '语音'
+    return `是否确认向选定私聊发起${kind}通话？`
+  }
+  if (name === 'arkme_direct_text_send') {
+    return `是否确认向即我号“${cleanArgument(args.recipient_arkme_id, 64)}”发送消息：“${cleanArgument(args.text, 120)}”？`
+  }
+  if (name === 'arkme_ai_video') {
+    return '是否确认使用选定的录音片段生成 AI 视频？这会消耗当前账号的相应权益或积分。'
+  }
+  if (name === 'arkme_text_ai_video') {
+    return `是否确认使用选定文字生成 AI 视频${typeof args.title === 'string' && args.title.trim() !== '' ? `（标题：“${cleanArgument(args.title, 64)}”）` : ''}？这会消耗当前账号的相应权益或积分。`
+  }
+  if (name === 'arkme_copy_link_extend') {
+    return `是否确认在分享链接“${cleanArgument(args.sid, 32)}”下延展内容：“${cleanArgument(args.text, 120)}”？`
+  }
   throw new Error(`Unhandled confirmation question for tool "${name}"`)
 }
 
@@ -367,6 +404,16 @@ function withCoreConversationalConfirmation(
         const request = JSON.parse(String((args as Record<string, unknown>).request_json)) as { action?: string }
         // The confirmed start returns a short-lived account-bound capability; audio/control use it.
         if (['audio', 'status', 'finish', 'cancel'].includes(request.action ?? '')) return await definition.execute(args, exec)
+      }
+      if (definition.name === 'arkme_ai_video'
+        && typeof args === 'object' && args !== null && 'action' in args
+        && (args.action === 'list' || args.action === 'status')) {
+        return await definition.execute(args, exec)
+      }
+      if (definition.name === 'arkme_text_ai_video'
+        && typeof args === 'object' && args !== null && 'action' in args
+        && args.action === 'status') {
+        return await definition.execute(args, exec)
       }
       if (exec.agent === undefined) throw new Error('该 Arkme 操作必须在一个真实 DSH Agent 会话中执行')
       const hooks = arkmeConfirmationContextHooks(definition)

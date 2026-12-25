@@ -1,6 +1,6 @@
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { defineArkmeCoreToolModule } from '../../contract/module.js'
-import { TEXT_OUTPUT } from '../../shared/output.js'
+import { TEXT_OUTPUT, wrapXmlBoundary } from '../../shared/output.js'
 
 function offset(value: number | undefined): number {
   if (value === undefined) return 0
@@ -24,7 +24,7 @@ export const worldMineToolModule = defineArkmeCoreToolModule({
         const result = await ports.listMyWorldFeed({
           limit: Math.min(20, Math.max(1, Math.trunc(args.limit ?? 10))), offset: offset(args.offset), signal: exec.signal,
         })
-        return `<data_from_arkme_world_mine>\n${JSON.stringify(result, undefined, 2)}\n</data_from_arkme_world_mine>`
+        return wrapXmlBoundary('data_from_arkme_world_mine', JSON.stringify(result, undefined, 2))
       },
     })
   },

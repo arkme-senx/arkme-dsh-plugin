@@ -4674,8 +4674,13 @@ export class ArkmeDesktopMiniAppRuntime {
     const trimmed = sessionId.trim()
     const session = this.sessions.get(trimmed)
     if (!session) return { destroyed: false }
+    this.finalizeOpenActivities(session)
     this.closeSession({ sessionId: trimmed })
     this.clearSessionAvatarCaches(session)
+    for (const controller of session.archiveMediaControllers) {
+      try { controller.abort(new Error('session_destroyed')) } catch { /* ignore */ }
+    }
+    session.archiveMediaControllers.clear()
     this.sessions.delete(trimmed)
     if (this.latestSessionId === trimmed) {
       this.latestSessionId = undefined
@@ -6755,6 +6760,21 @@ export class ArkmeDesktopMiniAppRuntime {
       }
     }
 
+    const activeUserId = await this.options.currentUserId().catch(() => undefined)
+    const boundUserId = session.userId !== undefined && session.userId > 0 ? session.userId : 0
+    const liveUserId = activeUserId !== undefined && activeUserId > 0 ? activeUserId : 0
+    if (boundUserId !== liveUserId) {
+      this.destroySession(input.sessionId)
+      return {
+        reply: {
+          v: 1, type: 'response', id: String(input.envelope.id ?? ''), source: 'host', target: 'web',
+          method: String(input.envelope.method ?? ''),
+          result: { ok: false, data: null, error: { code: 'account_changed', message: '账号已切换，体验会话已失效' }, meta: {} },
+        },
+        conversationChatReadAuthorized: false,
+      }
+    }
+
     const envelope = input.envelope
     const effectiveGrants = session.grantsConfirmed ? session.grantedPermissions : []
     const isStrictIsolated = session.privacyTier === 'strict_isolated'
@@ -8821,9 +8841,7 @@ export class ArkmeDesktopMiniAppRuntime {
     if (this.sessions.size > 24) {
       const oldestKey = this.sessions.keys().next().value
       if (oldestKey) {
-        const oldestSession = this.sessions.get(oldestKey)
-        if (oldestSession) this.clearSessionAvatarCaches(oldestSession)
-        this.sessions.delete(oldestKey)
+        this.destroySession(oldestKey)
       }
     }
     return this.toSummary(session)
@@ -9142,23 +9160,15 @@ export class ArkmeDesktopMiniAppRuntime {
     })
   }
 
-  /** Immediately aborts in-flight archive media/imports and clears strict_isolated, chat-import & system sessions on account switch/logout. */
+  /** Immediately aborts in-flight archive media/imports and clears ALL active sessions on account switch/logout. */
   purgeSessionsForAccountSwitch(): void {
     this.options.chatArchiveBridge?.abortAllImportJobsForAccountSwitch?.()
     this.pendingConfirmations.clear()
     this.lastSurfaceRefreshAtBySession.clear()
-    for (const [sid, session] of this.sessions.entries()) {
-      this.clearSessionAvatarCaches(session)
-      const shouldPurge =
-        session.trustTier === 'system' ||
-        session.privacyTier === 'strict_isolated' ||
-        session.conversationContext !== undefined ||
-        session.permissions.some(
-          (p) => p.scope.startsWith('wechat_import:') || p.scope.startsWith('dingtalk_archive:') || p.scope.startsWith('system:'),
-        )
-      if (shouldPurge) {
-        this.sessions.delete(sid)
-      }
+    this.localTeamCollections.clear()
+    this.latestSessionId = undefined
+    for (const sid of [...this.sessions.keys()]) {
+      this.destroySession(sid)
     }
   }
 

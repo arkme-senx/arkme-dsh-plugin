@@ -1475,3 +1475,46 @@ it('fences arkme_beans_buy_ai_points behind prepared balance/product confirmatio
  expect(purchaseAiPointsWithBeans).toHaveBeenCalledExactlyOnceWith({productCode:'ai_points_600',clientRequestId:'11111111-1111-4111-8111-111111111111'},'test:42',expect.any(AbortSignal))
  await mounted.dispose()
 })
+
+it.each([
+  ['arkme_world_publish_text', { text: 'hello world' }, 'publishWorldTextForConversation'],
+  ['arkme_bot_create', { name: 'helper', provider: 'webhook' }, 'createBot'],
+  ['arkme_group_bot_add', { group_source_ref: 'g1', bot_ref: 'b1' }, 'addGroupBot'],
+  ['arkme_group_bot_remove', { group_source_ref: 'g1', bot_ref: 'b1' }, 'removeGroupBot'],
+  ['arkme_call_start', { source_ref: 'p1', media_type: 'audio' }, 'requestOutgoingCall'],
+  ['arkme_direct_text_send', { recipient_arkme_id: 'alice', text: 'hi' }, 'sendDirectText'],
+  ['arkme_ai_video', { action: 'create', recording_uid: 'rec1', utterances: [{ start_offset_ms: 0, end_offset_ms: 1000, text: 'hi' }] }, 'aiVideoCreate'],
+  ['arkme_text_ai_video', { action: 'create', texts: ['hello'] }, 'textAiVideoCreate'],
+  ['arkme_copy_link_extend', { sid: '0123456789abcdef', text: 'comment' }, 'extendMessageCopyLink'],
+] as const)('requires conversational confirmation for high-risk write tool %s', async (toolName, args, portMethod) => {
+  const ctx = await setup()
+  const spy = vi.fn(async () => ({}))
+  const mounted = await mountArkmeTools(ctx, 'business', { ...ports, [portMethod]: spy } as unknown as ArkmeToolPorts)
+  const events = sessionEvents()
+  const agent = { id: SessionId(`confirm-${toolName}`), session: { events } } as unknown as Agent
+  const result = await ctx.tools.execute({
+    callId: CallId(`call-${toolName}`),
+    name: toolName,
+    arguments: args as Record<string, unknown>,
+    agent,
+    signal: new AbortController().signal,
+  })
+  expect(JSON.stringify(result)).toContain('confirmation_required')
+  expect(spy).not.toHaveBeenCalled()
+  await mounted.dispose()
+})
+
+it('keeps read-only actions on arkme_ai_video and arkme_text_ai_video unblocked without confirmation', async () => {
+  const ctx = await setup()
+  const aiVideoList = vi.fn(async () => ({ items: [], hasMore: false }))
+  const aiVideoStatus = vi.fn(async () => ({ jobId: 'j1', status: 'running', createdAtMillis: 1, updatedAtMillis: 1 }))
+  const mounted = await mountArkmeTools(ctx, 'business', { ...ports, aiVideoList, aiVideoStatus } as unknown as ArkmeToolPorts)
+  const agent = { id: SessionId('video-reads'), session: { events: sessionEvents() } } as unknown as Agent
+  const listRes = await ctx.tools.execute({ callId: CallId('vl'), name: 'arkme_ai_video', arguments: { action: 'list' }, agent, signal: new AbortController().signal })
+  expect(listRes.isError).toBe(false)
+  expect(aiVideoList).toHaveBeenCalledOnce()
+  const statusRes = await ctx.tools.execute({ callId: CallId('vs'), name: 'arkme_text_ai_video', arguments: { action: 'status', job_id: 'j1' }, agent, signal: new AbortController().signal })
+  expect(statusRes.isError).toBe(false)
+  expect(aiVideoStatus).toHaveBeenCalledOnce()
+  await mounted.dispose()
+})

@@ -74,13 +74,13 @@ export class ArkmeKeychainStore implements ArkmeSessionStore {
     this.requireMacOS()
     const payload = JSON.stringify(session)
     const persist = async (): Promise<void> => {
-      await execFileAsync('/usr/bin/security', [
+      await writeArkmeMacOSSecureValue([
         'add-generic-password',
         '-a', this.account,
         '-s', this.service,
         '-U',
-        '-w', payload,
-      ], { encoding: 'utf8', maxBuffer: 1024 * 1024, timeout: 5000 })
+        '-w',
+      ], payload)
     }
     const next = this.persistence.then(persist, persist)
     this.persistence = next.catch(() => undefined)

@@ -1938,3 +1938,78 @@ it.each([
     else expect(service.runWithReadPriority).not.toHaveBeenCalled()
   } finally { server.closeAllConnections(); server.close(); await once(server, 'close') }
 })
+
+describe('high-risk operation origin enforcement', () => {
+  it.each([
+    'bots.manage.reveal-token',
+    'bots.manage.delete',
+    'auth.logout',
+    'auth.password.login',
+    'auth.phone.unbind',
+    'auth.cancellation.submit',
+    'plugin.update.install',
+    'device.lock.lock',
+    'device.lock.unlock',
+    'device.lock.status',
+  ])('rejects %s without Origin or from a cross-site Origin with 403', async operation => {
+    const service = fakeService()
+    const server = createServer(createArkmeHostApi(service as never, { expectedPort: 3080, allowNonLoopback: false }))
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('test server address missing')
+    const endpoint = `http://127.0.0.1:${address.port}/arkme-self/api`
+    try {
+      const missingOrigin = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operation, params: {} }),
+      })
+      expect(missingOrigin.status).toBe(403)
+      await expect(missingOrigin.json()).resolves.toMatchObject({ ok: false, error: { code: 'origin-required' } })
+
+      const crossSite = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+        body: JSON.stringify({ operation, params: {} }),
+      })
+      expect(crossSite.status).toBe(403)
+      await expect(crossSite.json()).resolves.toMatchObject({ ok: false, error: { code: 'origin-rejected' } })
+    } finally {
+      server.closeAllConnections()
+      server.close()
+      await once(server, 'close')
+    }
+  })
+
+  it('keeps read-only auth.status and bots.list callable without Origin', async () => {
+    const service = {
+      authStatus: vi.fn(async () => ({ status: 'logged-out' })),
+      listBots: vi.fn(async () => []),
+    }
+    const server = createServer(createArkmeHostApi(service as never, { expectedPort: 3080, allowNonLoopback: false }))
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('test server address missing')
+    const endpoint = `http://127.0.0.1:${address.port}/arkme-self/api`
+    try {
+      const authRes = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operation: 'auth.status', params: {} }),
+      })
+      expect(authRes.status).toBe(200)
+      const botsRes = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operation: 'bots.list', params: {} }),
+      })
+      expect(botsRes.status).toBe(200)
+    } finally {
+      server.closeAllConnections()
+      server.close()
+      await once(server, 'close')
+    }
+  })
+})
