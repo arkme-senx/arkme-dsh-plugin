@@ -263,4 +263,52 @@ describe('Arkme billing client state', () => {
 
     expect(retryDelays.slice(0, 7)).toEqual([1_000, 2_000, 4_000, 8_000, 10_000, 10_000, 10_000])
   })
+
+  it('aborts in-flight status fetch on stop() and supports custom terminal statuses and post-expiry grace polling', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(10_000)
+    const billing = await import('../src/client/arkme-billing.js')
+    let aborted = false
+    const stopPoller = new billing.ArkmeBillingOrderPoller<{ status: string }>({
+      isTerminalStatus: status => status === 'completed' || status === 'refunded',
+      readStatus: async (_id, signal) => await new Promise((_resolve, reject) => {
+        signal?.addEventListener('abort', () => {
+          aborted = true
+          reject(new DOMException('Aborted', 'AbortError'))
+        })
+      }),
+      onUpdate: () => undefined,
+      onError: () => { throw new Error('Abort must not trigger onError') },
+    })
+    stopPoller.start('spend-1', 60_000, 1_000, 'delivering')
+    await vi.advanceTimersByTimeAsync(1_000)
+    stopPoller.stop()
+    expect(aborted).toBe(true)
+
+    let graceReads = 0
+    let expiredCalls = 0
+    const statuses: string[] = []
+    const gracePoller = new billing.ArkmeBillingOrderPoller<{ status: string }>({
+      postExpiryGraceMillis: 30_000,
+      maxPostExpiryPolls: 2,
+      minPostExpiryIntervalMillis: 5_000,
+      isTerminalStatus: status => status !== 'pending',
+      readStatus: async () => {
+        graceReads += 1
+        return { status: graceReads >= 2 ? 'paid' : 'pending' }
+      },
+      onUpdate: order => { statuses.push(order.status) },
+      onError: error => { throw error },
+      onExpired: () => { expiredCalls += 1 },
+    })
+    gracePoller.start('topup-1', 9_000, 1_000, 'pending')
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(expiredCalls).toBe(1)
+    expect(graceReads).toBe(1)
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(graceReads).toBe(2)
+    expect(statuses).toEqual(['pending', 'paid'])
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(graceReads).toBe(2)
+  })
 })

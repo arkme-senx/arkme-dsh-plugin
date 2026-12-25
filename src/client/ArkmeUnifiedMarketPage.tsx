@@ -1,5 +1,5 @@
 // PARITY_SPEC: docs/feature-parity/unified-market-desktop.md (跨端对齐必读：桌面端统一市集、4类作品回流与老DSH插件强隔离)
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
 import { ArrowLeft } from '@phosphor-icons/react/dist/icons/ArrowLeft'
 import { ArrowsClockwise } from '@phosphor-icons/react/dist/icons/ArrowsClockwise'
 import { CaretRight } from '@phosphor-icons/react/dist/icons/CaretRight'
@@ -61,15 +61,19 @@ import { arkmeArkoComposerDraftKey, arkmeComposerDraftStore } from './composer-d
 import { ArkmeDshEnginePanel } from './ArkmeDshEnginePanel.js'
 import { useDesktopDshEngine } from './desktop-engine-store.js'
 import { ArkmeExtensionPublishDialog, type ArkmeExtensionPublishFormValue } from './ArkmeExtensionPublishDialog.js'
+import { ArkmeExtensionDetailModal } from './ArkmeExtensionDetailModal.js'
 import {
-  ArkmeMarketplace,
   actionableExtensionUpdates,
   buildMiniAppCapabilityUpgradePrompt,
   type MarketplaceAuthorFilter,
-} from './ArkmeMarketplace.js'
+} from './extension-market-model.js'
 import { ArkmeMiniAppPlayerModal } from './ArkmeMiniAppPlayerModal.js'
 import { ArkmeStickerDetailModal } from './ArkmeStickerDetailModal.js'
-import { ArkmeStickerMarketModal } from './ArkmeStickerMarketModal.js'
+import { ArkmeSubscribedStickersModal } from './ArkmeSubscribedStickersModal.js'
+
+const LazyArkmeMarketplace = lazy(async () => ({
+  default: (await import('./ArkmeMarketplace.js')).ArkmeMarketplace,
+}))
 import { ArkmeThemeShareDialog } from './ArkmeThemePreviewCard.js'
 import {
   MyMiniAppCard,
@@ -1735,25 +1739,31 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
         </div>
       </section>
     }
-    return <ArkmeMarketplace
-      displayMode="page"
-      legacyDshIsolated
-      onBackToUnifiedMarket={() => {
-        setLegacyDshMode(false)
-        void refreshLegacyUpdateCount()
-      }}
-      {...(currentSessionId === undefined ? {} : { currentSessionId })}
-      {...(currentUserId === undefined ? {} : { currentUserId })}
-      {...(currentUserAvatarRef === undefined ? {} : { currentUserAvatarRef })}
-      {...(shareRef === undefined ? {} : { shareRef })}
-      {...(shareAction === undefined ? {} : { shareAction })}
-      {...(initialExtensionId === undefined ? {} : { initialExtensionId })}
-      {...(initialAuthorFilter === undefined ? {} : { initialAuthorFilter })}
-      {...(initialMarketplaceIntent === undefined ? {} : { initialMarketplaceIntent })}
-      {...(onShareResolved === undefined ? {} : { onShareResolved })}
-      {...(onShareExit === undefined ? {} : { onShareExit })}
-      {...(onPrivateChatOpened === undefined ? {} : { onPrivateChatOpened })}
-    />
+    return <Suspense fallback={
+      <div role="status" style={{ padding: 32, color: arkmeTheme.secondary, fontSize: 13 }}>
+        {tr('正在加载桌面插件市集…')}
+      </div>
+    }>
+      <LazyArkmeMarketplace
+        displayMode="page"
+        legacyDshIsolated
+        onBackToUnifiedMarket={() => {
+          setLegacyDshMode(false)
+          void refreshLegacyUpdateCount()
+        }}
+        {...(currentSessionId === undefined ? {} : { currentSessionId })}
+        {...(currentUserId === undefined ? {} : { currentUserId })}
+        {...(currentUserAvatarRef === undefined ? {} : { currentUserAvatarRef })}
+        {...(shareRef === undefined ? {} : { shareRef })}
+        {...(shareAction === undefined ? {} : { shareAction })}
+        {...(initialExtensionId === undefined ? {} : { initialExtensionId })}
+        {...(initialAuthorFilter === undefined ? {} : { initialAuthorFilter })}
+        {...(initialMarketplaceIntent === undefined ? {} : { initialMarketplaceIntent })}
+        {...(onShareResolved === undefined ? {} : { onShareResolved })}
+        {...(onShareExit === undefined ? {} : { onShareExit })}
+        {...(onPrivateChatOpened === undefined ? {} : { onPrivateChatOpened })}
+      />
+    </Suspense>
   }
 
   const refreshActiveView = () => {
@@ -2707,16 +2717,14 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
     )}
 
     {detailTarget !== undefined && (
-      <ArkmeMarketplace
-        displayMode="dialog"
-        detailOnly
-        initialExtensionId={detailTarget.extensionId}
-        {...(detailTarget.isOwned ? {
-          initialMarketplaceIntent: { revision: 0, tab: 'mine' },
-          ...(dshRuntimeReady
+      <ArkmeExtensionDetailModal
+        extensionId={detailTarget.extensionId}
+        isOwned={detailTarget.isOwned === true}
+        {...(detailTarget.isOwned ? (
+          dshRuntimeReady
             ? { allowDeleteOwnedDetail: true }
-            : { deleteOwnedBlockedReason: tr('请先启动桌面插件引擎后再完全删除') }),
-        } : {})}
+            : { deleteOwnedBlockedReason: tr('请先启动桌面插件引擎后再完全删除') }
+        ) : {})}
         closeOnDetailClose
         {...(currentSessionId === undefined ? {} : { currentSessionId })}
         {...(currentUserId === undefined ? {} : { currentUserId })}
@@ -2762,10 +2770,14 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
     )}
 
     {stickerSubModalOpen && (
-      <ArkmeStickerMarketModal
-        initialTab="subscribed"
+      <ArkmeSubscribedStickersModal
         {...(effectiveUserId === undefined ? {} : { currentUserId: effectiveUserId })}
         onClose={() => setStickerSubModalOpen(false)}
+        onGoToDiscover={() => {
+          setStickerSubModalOpen(false)
+          setSection('published')
+          setCategory('sticker')
+        }}
         onLaunchWorkshop={context => {
           setStickerSubModalOpen(false)
           arkmeStickerPackStore.openWorkshop(context)

@@ -222,6 +222,9 @@ describe('Desktop Unified Market UI', () => {
     // Click isolated 🧩 桌面插件 button -> enters Legacy DSH view showing ONLY legacy DSH plugin and ← 返回市集
     const legacyBtn = el.querySelector<HTMLButtonElement>('[data-unified-market-legacy-dsh-entry="true"]')!
     await act(async () => { legacyBtn.click() })
+    for (let i = 0; i < 50 && !el.querySelector('[data-legacy-dsh-market-header="true"]'); i += 1) {
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+    }
     await flushPromises(6)
     expect(el.querySelector('[data-legacy-dsh-market-header="true"]')).not.toBeNull()
     expect(el.querySelector('[data-legacy-dsh-back-to-unified="true"]')).not.toBeNull()
@@ -954,5 +957,67 @@ describe('Desktop Unified Market UI', () => {
     await act(async () => { [...document.body.querySelectorAll('button')].find(b => b.textContent?.includes('确认删除'))!.click() })
     await flushPromises(6)
     expect(el2.textContent).toContain('请手动重启 DSH')
+  })
+
+  it('mounts ArkmeSubscribedStickersModal standalone without prefetching discover or author packs (D12)', async () => {
+    const { ArkmeSubscribedStickersModal } = await import('../src/client/ArkmeSubscribedStickersModal.js')
+    const ops: string[] = []
+    vi.spyOn(clientApi, 'callArkme').mockImplementation(async (op: string) => {
+      ops.push(op)
+      if (op === 'sticker-packs.subscriptions.list') {
+        return {
+          items: [{
+            pack_id: 'stk-sub-only-1',
+            pack_version: '1.0.0',
+            availability_status: 'available',
+            summary: { pack_id: 'stk-sub-only-1', name: '独立订阅贴纸', pack_mode: 'static', sticker_count: 6, subscriber_count: 10, visibility: 'public' },
+          }],
+        }
+      }
+      return { items: [], has_more: false }
+    })
+    const onClose = vi.fn()
+    renderNode(<ArkmeSubscribedStickersModal currentUserId={742} onClose={onClose} />)
+    await flushPromises(6)
+    expect(document.body.textContent).toContain('独立订阅贴纸')
+    expect(ops).toContain('sticker-packs.subscriptions.list')
+    expect(ops).not.toContain('sticker-packs.market.list')
+    expect(ops).not.toContain('sticker-packs.author.list')
+  })
+
+  it('mounts ArkmeExtensionDetailModal standalone with honest delete copy and blocked guidance (D12)', async () => {
+    const { ArkmeExtensionDetailModal } = await import('../src/client/ArkmeExtensionDetailModal.js')
+    const onDeleted = vi.fn()
+    vi.spyOn(clientApi, 'callArkme').mockImplementation(async (op: string) => {
+      if (op === 'extensions.install.preview') {
+        return {
+          extension_id: 'mp-standalone-1',
+          version: '1.2.0',
+          manifest: { id: 'mp-standalone-1', name: '独立详情小程序', description: 'standalone', runtime: 'miniapp' },
+        }
+      }
+      if (op === 'extensions.delete') return { deleted: true, restart_required: false }
+      return { items: [], total: 0 }
+    })
+    renderNode(
+      <ArkmeExtensionDetailModal
+        extensionId="mp-standalone-1"
+        isOwned
+        allowDeleteOwnedDetail
+        currentUserId={742}
+        onExtensionDeleted={onDeleted}
+      />,
+    )
+    await flushPromises(6)
+    expect(document.body.textContent).toContain('独立详情小程序')
+    await act(async () => {
+      [...document.body.querySelectorAll('button')].find(b => b.textContent?.includes('删除市集扩展'))!.click()
+    })
+    expect(document.body.textContent).toContain('完整删除会同时卸载当前设备中的本地安装')
+    await act(async () => {
+      [...document.body.querySelectorAll('button')].find(b => b.textContent?.includes('确认删除'))!.click()
+    })
+    await flushPromises(4)
+    expect(onDeleted).toHaveBeenCalledWith('mp-standalone-1', { restartRequired: false })
   })
 })
