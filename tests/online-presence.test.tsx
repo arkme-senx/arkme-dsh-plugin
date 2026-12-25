@@ -800,7 +800,7 @@ describe('Desktop presence UI across 3 lists', () => {
   })
 
   it('keeps group timeline, team timeline, and read-receipt wiring aligned with privacy and badge collision rules', () => {
-    const sidebar = readFileSync(join(root, 'src/client/ArkmeSidebar.tsx'), 'utf8')
+    const sidebar = `${readFileSync(join(root, 'src/client/ArkmeSidebar.tsx'), 'utf8')}\n${readFileSync(join(root, 'src/client/ConversationMessageRow.tsx'), 'utf8')}`
     const teamPanel = readFileSync(join(root, 'src/client/TeamMessagingPanel.tsx'), 'utf8')
     const receipt = readFileSync(join(root, 'src/client/ArkmeMessageReadReceipt.tsx'), 'utf8')
     expect(sidebar).toContain('item.representation === undefined')

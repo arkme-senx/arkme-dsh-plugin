@@ -61,11 +61,11 @@ describe('topic create UI', () => {
   })
 
   it('keeps the add action at the far left of the composer tool row', async () => {
-    const source = await readFile(new URL('../src/client/ArkmeSidebar.tsx', import.meta.url), 'utf8')
+    const source = await readFile(new URL('../src/client/ArkmeConversationComposer.tsx', import.meta.url), 'utf8')
 
     expect(arkmeConversationComposerLayout.tools.justifyContent).toBe('space-between')
     expect(source).toContain('tools: { ...arkmeConversationComposerLayout.tools }')
-    const file = ts.createSourceFile('ArkmeSidebar.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+    const file = ts.createSourceFile('ArkmeConversationComposer.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
     const toolbars: ts.JsxElement[] = []
     function visit(node: ts.Node): void {
       if (ts.isJsxElement(node) && node.openingElement.attributes.properties.some(attribute =>

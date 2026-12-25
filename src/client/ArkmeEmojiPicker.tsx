@@ -505,7 +505,10 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
   const updatePanelGeometryRef = useRef(updatePanelGeometry)
   updatePanelGeometryRef.current = updatePanelGeometry
 
-  useLayoutEffect(() => { updatePanelGeometry() })
+  useLayoutEffect(() => {
+    if (!open) return
+    updatePanelGeometryRef.current()
+  }, [open, tab, scopeKey, recentIds.length, stickers.length, pendingStickers.length, subscribedPacks.length, loadPhase, pickerNotice])
 
   useEffect(() => {
     if (!open || typeof document === 'undefined') return
@@ -520,8 +523,14 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
     document.addEventListener('selectionchange', update)
     window.addEventListener('resize', update)
     window.addEventListener('scroll', update, true)
+    const panelNode = panelRef.current
+    const resizeObserver = panelNode && typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver(update)
+      : undefined
+    if (panelNode && resizeObserver) resizeObserver.observe(panelNode)
     return () => {
       if (frame) cancelAnimationFrame(frame)
+      resizeObserver?.disconnect()
       document.removeEventListener('selectionchange', update)
       window.removeEventListener('resize', update)
       window.removeEventListener('scroll', update, true)
