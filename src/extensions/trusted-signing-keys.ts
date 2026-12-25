@@ -36,9 +36,11 @@ export interface MiniAppTrustedSigningRings {
 }
 
 export function parseExtensionTrustedSigningKeys(configured: string): Map<string, string> {
+  const trimmed = configured.trim()
+  if (trimmed === '') return new Map()
   let value: unknown
   try {
-    value = JSON.parse(configured) as unknown
+    value = JSON.parse(trimmed) as unknown
   } catch (error) {
     throw new Error('可信扩展签名公钥配置不是有效的 JSON', { cause: error })
   }

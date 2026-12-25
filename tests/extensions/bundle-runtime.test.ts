@@ -76,4 +76,52 @@ describe('Arkme sandboxed Bundle Host runtime', () => {
       thrown: 'BLOCKED',
     })
   })
+
+  it('returns the same restricted tools facade for ctx.tools and ctx.get("tools")', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'arkme-bundle-tools-facade-'))
+    directories.push(root)
+    const sourcePath = join(root, 'source.json')
+    writeFileSync(sourcePath, JSON.stringify({
+      format: 'arkme-cordis-source',
+      formatVersion: 1,
+      name: '工具门面测试',
+      description: '',
+      hostCode: `
+        let info
+        harness.handle('info', () => info)
+        return {
+          name: 'bundle-tools-facade',
+          apply(ctx) {
+            info = {
+              same: ctx.tools === ctx.get('tools'),
+              keys: Object.keys(ctx.get('tools')).sort(),
+              hasExec: typeof ctx.get('tools').execute,
+              got: ctx.get('tools').get('sample'),
+            }
+          },
+        }
+      `,
+    }))
+    const rawTools = {
+      register: vi.fn(),
+      schemas: vi.fn(() => [{ name: 'sample', description: 'ok', parameters: {} }]),
+      execute: vi.fn(() => 'FORBIDDEN'),
+    }
+    const plugin = vi.fn((value: { apply(ctx: unknown): unknown }) => {
+      const applied = Promise.resolve(value.apply({
+        fiber: { inject: {} },
+        tools: rawTools,
+        get: vi.fn((name: string) => (name === 'tools' ? rawTools : undefined)),
+        effect: vi.fn(),
+      }))
+      return { dispose: vi.fn(async () => undefined), then: (r: (v: unknown) => unknown, e?: (err: unknown) => unknown) => applied.then(r, e) }
+    })
+    await applyArkmeBundleHostExtension({ plugin, effect: vi.fn() } as never, pathToFileURL(sourcePath), '@arkme-generated/tools-facade')
+    await expect(invokeArkmeBundle('@arkme-generated/tools-facade', 'info', {})).resolves.toEqual({
+      same: true,
+      keys: ['get', 'register', 'schemas'],
+      hasExec: 'undefined',
+      got: { name: 'sample', description: 'ok', parameters: {} },
+    })
+  })
 })

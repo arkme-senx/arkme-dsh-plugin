@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events'
+import { PassThrough } from 'node:stream'
 import { afterEach, expect, it, vi } from 'vitest'
 import { ArkmeKeychainStore } from '../src/keychain-store.js'
 import { ArkmeAccountSessionOwner } from '../src/account-session-owner.js'
@@ -15,28 +16,29 @@ vi.mock('node:child_process', async importOriginal => ({
 }))
 
 afterEach(() => {
-  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
   execFileMock.mockReset()
   spawnMock.mockReset()
 })
 
 const session = { userId: 42, accessToken: 'test-access-secret', refreshToken: 'test-refresh-secret' }
 
-function fakeSpawnChild(onStdinEnd: (payload: string, child: EventEmitter) => void) {
+function fakeSpawnChild(onStdinFinish: (payload: string, child: EventEmitter & { stdout: PassThrough; stderr: PassThrough }) => void) {
   const child = Object.assign(new EventEmitter(), {
     pid: 12345,
-    stdout: Object.assign(new EventEmitter(), { setEncoding: vi.fn() }),
-    stderr: Object.assign(new EventEmitter(), { setEncoding: vi.fn() }),
-    stdin: Object.assign(new EventEmitter(), {
-      end: vi.fn((data: string) => { onStdinEnd(data, child) }),
-    }),
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+    stdin: new PassThrough(),
     kill: vi.fn(),
   })
+  const chunks: Buffer[] = []
+  child.stdin.on('data', chunk => { chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)) })
+  child.stdin.on('finish', () => { onStdinFinish(Buffer.concat(chunks).toString('utf8'), child) })
   return child
 }
 
 it('commits a relaunching account scope only after Keychain JXA stdin write completes without leaking secrets in argv', async () => {
-  vi.stubGlobal('process', { ...process, platform: 'darwin' })
+  vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin')
   let disk: string | undefined
   let finish!: () => void
   const pending = new Promise<void>(resolve => { finish = resolve })
@@ -55,6 +57,8 @@ it('commits a relaunching account scope only after Keychain JXA stdin write comp
     return fakeSpawnChild((payload, child) => {
       void pending.then(() => {
         disk = payload
+        child.stdout.end()
+        child.stderr.end()
         child.emit('close', 0)
       })
     })
@@ -75,13 +79,15 @@ it('commits a relaunching account scope only after Keychain JXA stdin write comp
 })
 
 it('keeps the previous session and aborts account switching when persistence fails without exposing credentials', async () => {
-  vi.stubGlobal('process', { ...process, platform: 'darwin' })
+  vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin')
   execFileMock.mockImplementation(async (_file: string, args: string[]) => {
     if (args[0] === 'find-generic-password') return { stdout: JSON.stringify(session) }
     throw new Error(`unexpected execFile call: ${args.join(' ')}`)
   })
   spawnMock.mockImplementation(() => fakeSpawnChild((_payload, child) => {
-    child.stderr.emit('data', 'command contained secret-access-token')
+    child.stderr.write('command contained secret-access-token')
+    child.stderr.end()
+    child.stdout.end()
     child.emit('close', 1)
   }))
 

@@ -134,6 +134,7 @@ describe('directory import through the existing recording coordinator', () => {
       expect(execute).not.toHaveBeenCalled()
       expect(await readdir(f.uploads)).toEqual([])
       if (changed) await writeFile(join(f.directoryPath, f.names[0]!), Buffer.from('changed'))
+      events.push({ type: 'assistant/message', surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: '确认上传？' }] } } })
       events.push({ seq: 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认上传' }] } })
       const result = await confirmation.prepareOrExecute({ ...request, callId: CallId('upload'), rootCallId: CallId('upload') })
       expect(result).toMatchObject({ remaining: 0, counts: changed ? { invalid: 1 } : { uploaded: 1 } })

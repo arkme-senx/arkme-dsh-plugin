@@ -82,4 +82,21 @@ describe('miniapp mp.ui.saveImage XSS hardening', () => {
     expect(result).toEqual({ ok: false, error: 'blocked' })
     expect(revokeObjectURL).toHaveBeenCalledWith('blob:fail-click')
   })
+
+  it('validates 4 MiB and exact 20 MiB PNG payloads without regex stack overflow, and rejects 20 MiB + 1 byte cleanly', () => {
+    const fourMiB = Buffer.alloc(4 * 1024 * 1024, 0x42).toString('base64')
+    const decoded4 = decodeSafeMiniAppSaveImage(`data:image/png;base64,${fourMiB}`, 'large.png')
+    expect(decoded4.ok).toBe(true)
+    if (decoded4.ok) expect(decoded4.bytes.byteLength).toBe(4 * 1024 * 1024)
+
+    const exactTwentyMiB = Buffer.alloc(20 * 1024 * 1024, 0x11).toString('base64')
+    const decoded20 = decodeSafeMiniAppSaveImage(`data:image/png;base64,${exactTwentyMiB}`, 'limit.png')
+    expect(decoded20.ok).toBe(true)
+    if (decoded20.ok) expect(decoded20.bytes.byteLength).toBe(20 * 1024 * 1024)
+
+    const overLimit = Buffer.alloc(20 * 1024 * 1024 + 1, 0x11).toString('base64')
+    const decodedOver = decodeSafeMiniAppSaveImage(`data:image/png;base64,${overLimit}`, 'over.png')
+    expect(decodedOver.ok).toBe(false)
+    if (!decodedOver.ok) expect(decodedOver.error).toContain('过大')
+  })
 })

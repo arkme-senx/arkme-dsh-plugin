@@ -480,6 +480,8 @@ interface DesktopMiniAppSessionInternal extends DesktopMiniAppSessionSummary {
   archiveMediaRefs: Map<string, { opaqueRef: string; filename?: string }>
   archiveMediaRefToToken: Map<string, string>
   archiveMediaControllers: Set<AbortController>
+  lifecycleController: AbortController
+  destroyed?: boolean
   taskFormOpenTimestamps: number[]
   commonGroupTokens: Map<string, DesktopMiniAppCommonGroupTarget>
   commonGroupTokenByUid: Map<string, string>
@@ -3472,6 +3474,42 @@ ${bootstrapSnippet}
         });
         return;
       }
+      if (method === 'mp.ui.saveImage') {
+        var imgUrl = params && typeof params.data_url === 'string' ? params.data_url : '';
+        var imgPrefix = /^data:image\\/(png|jpeg|webp|gif);base64,/.exec(imgUrl);
+        var imgErr = '';
+        if (!imgPrefix) {
+          imgErr = '仅支持保存 PNG、JPEG、WebP 或 GIF 格式的 base64 图片';
+        } else {
+          var b64 = imgUrl.slice(imgPrefix[0].length);
+          var bLen = b64.length;
+          var pad = 0;
+          if (bLen > 0 && b64.charCodeAt(bLen - 1) === 61) pad += 1;
+          if (bLen >= 2 && b64.charCodeAt(bLen - 2) === 61) pad += 1;
+          var decBytes = (bLen / 4) * 3 - pad;
+          if (bLen === 0 || bLen % 4 !== 0 || pad > 2 || decBytes <= 0 || decBytes > 20 * 1024 * 1024) {
+            imgErr = decBytes > 20 * 1024 * 1024 ? '图片体积过大，已拒绝保存' : '图片 base64 编码无效，已拒绝保存';
+          } else {
+            for (var bi = 0; bi < bLen - pad; bi += 1) {
+              var cc = b64.charCodeAt(bi);
+              if (!((cc >= 65 && cc <= 90) || (cc >= 97 && cc <= 122) || (cc >= 48 && cc <= 57) || cc === 43 || cc === 47)) {
+                imgErr = '图片 base64 编码无效，已拒绝保存';
+                break;
+              }
+            }
+          }
+        }
+        if (imgErr) {
+          notifyParent({ __arkme_miniapp_diag__: true, sessionId: SESSION_ID, method: method, ok: false, durationMs: Date.now() - startedAt });
+          Promise.resolve().then(function () {
+            dispatch({
+              v: 1, type: 'response', id: envelope.id, source: 'host', target: 'web', method: method,
+              result: { ok: false, data: null, error: { code: 'invalid_request', message: imgErr }, meta: {} }
+            });
+          });
+          return;
+        }
+      }
       if (method.indexOf('mp.ui.') === 0) {
         notifyParent({ __arkme_miniapp_ui__: true, sessionId: SESSION_ID, method: method, params: params });
       }
@@ -4674,6 +4712,8 @@ export class ArkmeDesktopMiniAppRuntime {
     const trimmed = sessionId.trim()
     const session = this.sessions.get(trimmed)
     if (!session) return { destroyed: false }
+    session.destroyed = true
+    try { session.lifecycleController.abort(new Error('session_destroyed')) } catch { /* ignore */ }
     this.finalizeOpenActivities(session)
     this.closeSession({ sessionId: trimmed })
     this.clearSessionAvatarCaches(session)
@@ -6760,20 +6800,43 @@ export class ArkmeDesktopMiniAppRuntime {
       }
     }
 
+    const accountChangedReply = (): DesktopMiniAppBridgeCallResult => ({
+      reply: {
+        v: 1, type: 'response', id: String(input.envelope.id ?? ''), source: 'host', target: 'web',
+        method: String(input.envelope.method ?? ''),
+        result: { ok: false, data: null, error: { code: 'account_changed', message: '账号已切换，体验会话已失效' }, meta: {} },
+      },
+      conversationChatReadAuthorized: false,
+    })
+    const isSessionAlive = () => !session.destroyed && this.sessions.get(input.sessionId) === session
+
     const activeUserId = await this.options.currentUserId().catch(() => undefined)
+    if (!isSessionAlive()) return accountChangedReply()
     const boundUserId = session.userId !== undefined && session.userId > 0 ? session.userId : 0
     const liveUserId = activeUserId !== undefined && activeUserId > 0 ? activeUserId : 0
     if (boundUserId !== liveUserId) {
       this.destroySession(input.sessionId)
-      return {
-        reply: {
-          v: 1, type: 'response', id: String(input.envelope.id ?? ''), source: 'host', target: 'web',
-          method: String(input.envelope.method ?? ''),
-          result: { ok: false, data: null, error: { code: 'account_changed', message: '账号已切换，体验会话已失效' }, meta: {} },
-        },
-        conversationChatReadAuthorized: false,
-      }
+      return accountChangedReply()
     }
+    const mergedSignal = input.signal
+      ? AbortSignal.any([input.signal, session.lifecycleController.signal])
+      : session.lifecycleController.signal
+    const result = await this.executeHandleBridgeCallWithSession(session, { ...input, signal: mergedSignal })
+    if (!isSessionAlive()) return accountChangedReply()
+    return result
+  }
+
+  private async executeHandleBridgeCallWithSession(
+    session: DesktopMiniAppSessionInternal,
+    input: {
+      sessionId: string
+      visitId?: string
+      envelope: Record<string, unknown>
+      confirmationToken?: string
+      preferInHostTaskForm?: boolean
+      signal?: AbortSignal
+    },
+  ): Promise<DesktopMiniAppBridgeCallResult> {
 
     const envelope = input.envelope
     const effectiveGrants = session.grantsConfirmed ? session.grantedPermissions : []
@@ -8797,7 +8860,7 @@ export class ArkmeDesktopMiniAppRuntime {
     isolatedPort: number,
     input: Omit<
       DesktopMiniAppSessionInternal,
-      'sessionId' | 'previewUrl' | 'createdAt' | 'activeVisits' | 'pendingEarlyCloses' | 'closedVisitIds' | 'activeActivities' | 'latestActivityByVisit' | 'localKV' | 'localOnlyKV' | 'localCollections' | 'localCollectionSeq' | 'localNotifications' | 'localNotificationRules' | 'notificationPromptDismissedInSession' | 'proxiedAvatars' | 'proxiedAvatarBytes' | 'proxiedAvatarHandles' | 'failedAvatarAt' | 'inFlightAvatars' | 'archiveMediaRefs' | 'archiveMediaRefToToken' | 'archiveMediaControllers' | 'taskFormOpenTimestamps' | 'commonGroupTokens' | 'commonGroupTokenByUid' | 'commonGroupCursors'
+      'sessionId' | 'previewUrl' | 'createdAt' | 'activeVisits' | 'pendingEarlyCloses' | 'closedVisitIds' | 'activeActivities' | 'latestActivityByVisit' | 'localKV' | 'localOnlyKV' | 'localCollections' | 'localCollectionSeq' | 'localNotifications' | 'localNotificationRules' | 'notificationPromptDismissedInSession' | 'proxiedAvatars' | 'proxiedAvatarBytes' | 'proxiedAvatarHandles' | 'failedAvatarAt' | 'inFlightAvatars' | 'archiveMediaRefs' | 'archiveMediaRefToToken' | 'archiveMediaControllers' | 'lifecycleController' | 'destroyed' | 'taskFormOpenTimestamps' | 'commonGroupTokens' | 'commonGroupTokenByUid' | 'commonGroupCursors'
     >,
     options?: { excludeFromLatest?: boolean },
   ): DesktopMiniAppSessionSummary {
@@ -8829,6 +8892,7 @@ export class ArkmeDesktopMiniAppRuntime {
       archiveMediaRefs: new Map(),
       archiveMediaRefToToken: new Map(),
       archiveMediaControllers: new Set(),
+      lifecycleController: new AbortController(),
       taskFormOpenTimestamps: [],
       commonGroupTokens: new Map(),
       commonGroupTokenByUid: new Map(),

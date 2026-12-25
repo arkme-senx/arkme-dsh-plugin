@@ -1205,51 +1205,31 @@ const EXPLICIT_ORIGIN_REQUIRED_OPERATIONS = new Set([
   'team.join-by-jotmo-id',
   'models.hub.platform.test',
   'models.hub.platform.identifyKey',
+  'models.hub.platform.save',
+  'models.hub.platform.delete',
+  'models.hub.custom.save',
+  'models.hub.custom.delete',
+  'models.hub.preferences.save',
+  'models.hub.migration.apply',
   'models.hub.media.execute',
   'models.hub.media.cancel',
+  'models.account.save',
+  'models.account.disable',
+  'models.connector.enroll',
+  'models.preferences.save',
+  'billing.order.create',
+  'group.bot.add',
+  'group.bot.remove',
   'miniapps.desktop.bridge',
+  'miniapps.notifications.rules.delete',
 ])
-
-const HEADLESS_ORIGIN_EXEMPT_OPERATIONS = new Set([
-  'extensions.quarantine.health',
-  'extensions.install.preview',
-  'recordings.forward.capabilities',
-  'recordings.import.status',
-  'recordings.import.list',
-  'recordings.import.history',
-  'recordings.import.preflight',
-  'records.import-manifest.status',
-  'records.import-manifest.capabilities',
-  'source.message-copy-link.resolve',
-  'calls.history.list',
-  'calls.history.detail',
-  'group.invite-preview',
-  'extensions.share.detail',
-  'extensions.share.resolve',
-  'openapi.mcp.status',
-  'plugin.update.status',
-  'plugin.update.install-status',
-  'appearance.theme.share.resolve',
-  'arrangements.deleted.list',
-  'arrangements.deleted.detail',
-  'arrangements.recognition.settings.get',
-  'arrangements.occurrences.reviews.list',
-  'arrangements.occurrences.reviews.summary',
-  'settings.background-sound.get',
-  'source.ai-polish.settings',
-  'user-ban.status',
-])
-
-const MUTATING_OR_CREDENTIAL_OPERATION_SEGMENT_RE = /(?:^|\.)(create|update|delete|remove|set|save|write|send|revoke|install|uninstall|restart|publish|unpublish|ban|unban|export|import|connect|enable|disable|transfer|rename|assign|unassign|apply|retry|submit|confirm|lock|unlock|reset|rotate|clear|purge|dismiss|reenable|topup|purchase|buy|share|unshare|extend|forward|recall|withdraw|report|edit|add|join|leave|invite|kick|approve|reject|decline|accept|resolve|mutate|start|stop|capture|pick|prepare|acknowledge|unbind|verify|enroll|reveal-token|mark-read|mark-all-read|mark-viewed|reorder|restore|dissolve|execute|cancel|change|upload|abort)(?:\.|$)/i
 
 function requiresOriginWithoutHeader(operation: string): boolean {
   if (operation.startsWith('device.lock.')) return true
   if (operation.startsWith('auth.')) return !HEADLESS_AUTH_READ_OPERATIONS.has(operation)
   if (operation.startsWith('bots.')) return !HEADLESS_BOT_READ_OPERATIONS.has(operation)
   if (operation.startsWith('self-roles.')) return operation !== 'self-roles.list'
-  if (EXPLICIT_ORIGIN_REQUIRED_OPERATIONS.has(operation)) return true
-  if (HEADLESS_ORIGIN_EXEMPT_OPERATIONS.has(operation)) return false
-  return MUTATING_OR_CREDENTIAL_OPERATION_SEGMENT_RE.test(operation)
+  return EXPLICIT_ORIGIN_REQUIRED_OPERATIONS.has(operation)
 }
 
 export function createArkmeHostApi(service: ArkmeService, options: ArkmeHostApiOptions) {

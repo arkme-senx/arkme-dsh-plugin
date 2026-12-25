@@ -433,7 +433,10 @@ describe('DSH large file staging (arkme_file_stage & arkme_files_list)', () => {
         signal,
       })
       expect(openPrep.isError).toBe(false)
-      expect(String(openPrep.isError ? '' : openPrep.value)).toContain('confirmation_required')
+      const openPrepText = String(openPrep.isError ? '' : openPrep.value)
+      expect(openPrepText).toContain('confirmation_required')
+      const openQuestion = (JSON.parse(openPrepText) as { question: string }).question
+      events.push({ type: 'assistant/message', surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: openQuestion }] } } })
       events.push({ type: 'user/message', data: { id: 'msg-confirm-open', source: { kind: 'user' }, content: [{ type: 'text', text: '确认打开' }] } })
       const openResult = await ctx.tools.execute({
         callId: CallId('open-local-confirm'),

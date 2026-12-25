@@ -52,9 +52,23 @@ async function fixture(code = false, snapshotOnly = false) {
     }, { surfaceOp: 'append', sourceEventSeqs: [call.seq] })
     return result
   }
-  const enqueue = (text: string, kind: 'user' | 'plugin' = 'user') => inbox.append('next-step', createUserMessage({
-    content: [{ type: 'text', text }], source: kind === 'user' ? { kind } : { kind, plugin: 'test' },
-  }))
+  const enqueue = (text: string, kind: 'user' | 'plugin' = 'user') => {
+    if (kind === 'user') {
+      const lastResult = [...session.snapshotEvents()].reverse().find(e => e.type === 'tool/result')
+      if (lastResult && lastResult.type === 'tool/result') {
+        const body = lastResult.data.message.content.map(b => ('text' in b && typeof b.text === 'string' ? b.text : '')).join('\n')
+        try {
+          const parsed = JSON.parse(body) as { status?: string; question?: string }
+          if (parsed.status === 'confirmation_required' && parsed.question) {
+            session.append('assistant/message', { turn: 1, step: count + 1, message: { role: 'assistant', content: [{ type: 'text', text: parsed.question }], source: { kind: 'model' } } } as never, { surfaceOp: 'append' })
+          }
+        } catch { /* non-JSON tool result */ }
+      }
+    }
+    inbox.append('next-step', createUserMessage({
+      content: [{ type: 'text', text }], source: kind === 'user' ? { kind } : { kind, plugin: 'test' },
+    }))
+  }
   const consume = () => {
     for (const message of inbox.claim('next-step', 0)) session.append('user/message', message, { surfaceOp: 'append' })
   }

@@ -54,6 +54,18 @@ async function fixture(name: string, code = false) {
     return result
   }
   const user = (kind: 'user' | 'plugin' = 'user') => {
+    if (kind === 'user') {
+      const lastTool = [...session.snapshotEvents()].reverse().find(e => e.type === 'tool/result' || e.type === 'tool/ptc-dispatch')
+      if (lastTool) {
+        const text = lastTool.type === 'tool/ptc-dispatch'
+          ? lastTool.data.content.map(b => ('text' in b && typeof b.text === 'string' ? b.text : '')).join('\n')
+          : lastTool.data.message.content.map(b => ('text' in b && typeof b.text === 'string' ? b.text : '')).join('\n')
+        const match = /"question":"([^"]+)"/.exec(text) ?? /\\"question\\":\\"([^\\"]+)\\"/.exec(text)
+        if (match) {
+          session.append('assistant/message', { turn: count, step: 2, message: { role: 'assistant', content: [{ type: 'text', text: match[1]! }], source: { kind: 'model' } } } as never, { surfaceOp: 'append' })
+        }
+      }
+    }
     inbox.append('next-step', createUserMessage({ content: [{ type: 'text', text: '确认执行刚才选定的操作' }], source: kind === 'user' ? { kind } : { kind, plugin: 'fixture' } }))
     for (const message of inbox.claim('next-step', 0)) session.append('user/message', message, { surfaceOp: 'append' })
   }

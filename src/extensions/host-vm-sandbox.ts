@@ -180,6 +180,7 @@ const SANDBOX_BOOTSTRAP = String.raw`(function bootstrapSandbox(hostCall, scopeN
   function decodeBridgeDescriptor(descriptor) {
     if (descriptor === null || descriptor === undefined) return undefined
     if (descriptor.kind === 'undefined') return undefined
+    if (descriptor.kind === 'toolsFacade') return toolsFacadesByCtxId.get(descriptor.ctxId)
     if (descriptor.kind === 'json') return descriptor.value
     if (descriptor.kind === 'service') return makeServiceProxy(descriptor.handleId)
     if (descriptor.kind === 'function') {
@@ -222,6 +223,8 @@ const SANDBOX_BOOTSTRAP = String.raw`(function bootstrapSandbox(hostCall, scopeN
     })
   }
 
+  const toolsFacadesByCtxId = new vmMap()
+
   function createContextProxy(ctxId) {
     const toolsObj = vmFreeze(vmAssign(vmCreate(null), {
       register: function (tool) {
@@ -234,12 +237,14 @@ const SANDBOX_BOOTSTRAP = String.raw`(function bootstrapSandbox(hostCall, scopeN
         return decodeBridgeDescriptor(callHost('ctxToolsGet', ctxId, toolName))
       },
     }))
+    toolsFacadesByCtxId.set(ctxId, toolsObj)
 
     return new vmProxy(vmCreate(null), {
       get: function (_target, property) {
         if (property === 'tools') return toolsObj
         if (property === 'get') {
           return function (name) {
+            if (name === 'tools') return toolsObj
             return decodeBridgeDescriptor(callHost('ctxRead', ctxId, name, false))
           }
         }
@@ -450,9 +455,12 @@ export async function evaluateSandboxedHost(
           return JSON.stringify({ ok: true, value: typeof a === 'string' && CONTEXT_VERBS.has(a) })
         }
         case 'ctxRead': {
-          const ctx = contextsById.get(Number(a))
+          const ctxId = Number(a)
+          const ctx = contextsById.get(ctxId)
           if (ctx === undefined) throw new Error('sandbox context is unavailable')
-          return JSON.stringify({ ok: true, value: readService(ctx, String(b), c === true) })
+          const serviceName = String(b)
+          if (serviceName === 'tools') return JSON.stringify({ ok: true, value: { kind: 'toolsFacade', ctxId } })
+          return JSON.stringify({ ok: true, value: readService(ctx, serviceName, c === true) })
         }
         case 'ctxVerb': {
           const ctx = contextsById.get(Number(a))

@@ -62,11 +62,39 @@ class RecordingAttachmentStore extends AttachmentStore {
   }
 }
 
-async function setup() {
+async function setup({ presentConfirmation = true }: { presentConfirmation?: boolean } = {}) {
   const ctx = new Context()
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
+  if (presentConfirmation) {
+    const execute = ctx.tools.execute.bind(ctx.tools)
+    vi.spyOn(ctx.tools, 'execute').mockImplementation(async input => {
+      const result = await execute(input)
+      if (input.agent?.session !== undefined) {
+        const events = input.agent.session.events as unknown as Array<Record<string, unknown>>
+        const { createToolResultMessage } = await import('@deepseek-ai/dsh-llm')
+        events.push({ seq: events.length, type: 'tool/result', data: { turn: 1, step: 1,
+          message: createToolResultMessage({ callId: input.rootCallId ?? input.callId, content: result.content, isError: result.isError }),
+        } })
+        if (!result.isError && typeof result.value === 'string') {
+          try {
+            const parsed = JSON.parse(result.value) as { status?: string; question?: string }
+            if (parsed.status === 'confirmation_required' && parsed.question) {
+              events.push({
+                seq: events.length,
+                type: 'assistant/message',
+                surfaceOp: 'append',
+                data: { message: { role: 'assistant', content: [{ type: 'text', text: parsed.question }] } },
+              })
+            }
+          } catch { /* non-JSON tool result */ }
+        }
+      }
+      return result
+    })
+  } else {
     recordToolResults(ctx)
+  }
   return ctx
 }
 
@@ -227,7 +255,7 @@ describe('registerArkmeTools', () => {
     events.push({ type: 'user/message', data: { source: { kind: 'plugin' }, content: [{ type: 'text', text: '确认' }] } })
     expect(JSON.stringify(await run('untrusted'))).toContain('confirmation_required')
     expect(createDayReview).not.toHaveBeenCalled()
-    events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '使用我的积分生成当天回顾' }] } })
+    events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认使用我的积分生成当天回顾' }] } })
     expect((await run('confirmed')).isError).toBe(false)
     expect(createDayReview).toHaveBeenCalledExactlyOnceWith({ accountScope: 'test:7', bucketDate: '2026-10-16', timezone: 'Asia/Shanghai', requestId: args.request_id, sourceKinds: ['self'] }, expect.any(AbortSignal))
     await registration.dispose()
@@ -1501,6 +1529,49 @@ it.each([
   })
   expect(JSON.stringify(result)).toContain('confirmation_required')
   expect(spy).not.toHaveBeenCalled()
+  await mounted.dispose()
+})
+
+it('blocks arkme_world_publish_text on missing prompt, question reply, or 确认放弃, and executes once on full prompt + explicit approval', async () => {
+  const ctx = await setup({ presentConfirmation: false })
+  const publishWorldTextForConversation = vi.fn(async () => ({ ok: true }))
+  const mounted = await mountArkmeTools(ctx, 'business', { ...ports, publishWorldTextForConversation } as unknown as ArkmeToolPorts)
+  const events = sessionEvents()
+  const agent = { id: SessionId('world-publish-strict'), session: { events } } as unknown as Agent
+  const args = { text: 'public post' }
+  const run = (id: string) => ctx.tools.execute({
+    callId: CallId(id), name: 'arkme_world_publish_text', arguments: args, agent, signal: new AbortController().signal,
+  })
+  const parseQuestion = (res: { isError: boolean; value?: unknown }) =>
+    (JSON.parse(String(res.value)) as { question: string }).question
+
+  // 1. Missing assistant prompt blocks execution.
+  const q1 = parseQuestion(await run('w-prep-1'))
+  events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认发布' }] } })
+  const missingPrompt = await run('w-missing')
+  expect(missingPrompt.isError).toBe(true)
+  expect(String(missingPrompt.content?.[0] && 'text' in missingPrompt.content[0] ? missingPrompt.content[0].text : '')).toContain('确认问题')
+  expect(publishWorldTextForConversation).not.toHaveBeenCalled()
+
+  // 2. Question reply ("这会发给谁") stays pending.
+  const q2 = parseQuestion(await run('w-prep-2'))
+  events.push({ type: 'assistant/message', surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: q2 }] } } })
+  events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '这会发给谁' }] } })
+  expect(JSON.stringify(await run('w-question'))).toContain('confirmation_required')
+  expect(publishWorldTextForConversation).not.toHaveBeenCalled()
+
+  // 3. "确认放弃" rejects instead of publishing.
+  events.push({ type: 'assistant/message', surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: q1 }] } } })
+  events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认放弃' }] } })
+  expect((await run('w-discard')).isError).toBe(true)
+  expect(publishWorldTextForConversation).not.toHaveBeenCalled()
+
+  // 4. Full prompt + explicit approval executes exactly once.
+  const q4 = parseQuestion(await run('w-prep-4'))
+  events.push({ type: 'assistant/message', surfaceOp: 'append', data: { message: { role: 'assistant', content: [{ type: 'text', text: q4 }] } } })
+  events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认发布' }] } })
+  expect((await run('w-approve')).isError).toBe(false)
+  expect(publishWorldTextForConversation).toHaveBeenCalledOnce()
   await mounted.dispose()
 })
 

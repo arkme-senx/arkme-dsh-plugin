@@ -1982,10 +1982,11 @@ describe('high-risk operation origin enforcement', () => {
     }
   })
 
-  it('keeps read-only auth.status and bots.list callable without Origin', async () => {
+  it('keeps read-only auth.status, bots.list, and Node SDK group.create callable without Origin', async () => {
     const service = {
       authStatus: vi.fn(async () => ({ status: 'logged-out' })),
       listBots: vi.fn(async () => []),
+      createGroup: vi.fn(async () => ({ sourceRef: 'g1', kind: 'group_chat' })),
     }
     const server = createServer(createArkmeHostApi(service as never, { expectedPort: 3080, allowNonLoopback: false }))
     server.listen(0, '127.0.0.1')
@@ -2006,6 +2007,12 @@ describe('high-risk operation origin enforcement', () => {
         body: JSON.stringify({ operation: 'bots.list', params: {} }),
       })
       expect(botsRes.status).toBe(200)
+      const groupRes = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operation: 'group.create', params: { title: 'sdk-group', accountScope: 'test:1' } }),
+      })
+      expect(groupRes.status).toBe(200)
     } finally {
       server.closeAllConnections()
       server.close()

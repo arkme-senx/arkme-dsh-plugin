@@ -30,6 +30,7 @@ import {
 } from './persistent-runtime.js'
 import { verifyBundleResolutionSignature, verifyExtensionResolutionSignature, verifyNativeBundleResolutionSignature } from './signature.js'
 export { verifyExtensionResolutionSignature } from './signature.js'
+import { parseExtensionTrustedSigningKeys } from './trusted-signing-keys.js'
 import {
   type ArkmeExtensionCatalogItem, type ArkmeExtensionCatalogPage,
   type ArkmeExtensionCatalogSort, type ArkmeExtensionClassificationPage, type ArkmeExtensionClassificationTree,
@@ -337,23 +338,17 @@ function assertPreviewGallery(value: ArkmeExtensionPreviewGallery, extensionId: 
 }
 
 function parseTrustedKeys(raw: string): Map<string, string> {
-  const text = raw.trim()
-  if (text === '') return new Map()
-  let value: unknown
-  try { value = JSON.parse(text) } catch (error) {
-    throw new ArkmePluginError('extension-signing-keys-invalid', '可信扩展签名公钥配置必须是 JSON 对象', false, 500, { cause: error })
+  try {
+    return parseExtensionTrustedSigningKeys(raw)
+  } catch (error) {
+    throw new ArkmePluginError(
+      'extension-signing-keys-invalid',
+      error instanceof Error ? error.message : '可信扩展签名公钥配置必须是 JSON 对象',
+      false,
+      500,
+      { cause: error },
+    )
   }
-  if (value === null || Array.isArray(value) || typeof value !== 'object') {
-    throw new ArkmePluginError('extension-signing-keys-invalid', '可信扩展签名公钥配置必须是 JSON 对象', false, 500)
-  }
-  const keys = new Map<string, string>()
-  for (const [keyId, encoded] of Object.entries(value as Record<string, unknown>)) {
-    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(keyId) || typeof encoded !== 'string' || encoded.trim() === '') {
-      throw new ArkmePluginError('extension-signing-keys-invalid', '可信扩展签名公钥配置包含无效条目', false, 500)
-    }
-    keys.set(keyId, encoded.trim())
-  }
-  return keys
 }
 
 function semverParts(value: string): { core: [number, number, number]; pre: string[] } | undefined {

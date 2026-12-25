@@ -277,6 +277,60 @@ describe('persistent extension Host runtime', () => {
     await deactivatePersistentArkmeExtension('ext_legit_tool')
   })
 
+  it('exposes the same restricted register/schemas/get facade for both ctx.tools and ctx.get("tools")', async () => {
+    const { url, trustedKeys } = signedInstallation({
+      extensionId: 'ext_tools_facade',
+      hostCode: `
+        let report
+        harness.handle('report', () => report)
+        return {
+          name: 'tools-facade-probe',
+          apply(ctx) {
+            const direct = ctx.tools
+            const aliased = ctx.get('tools')
+            report = {
+              sameRef: direct === aliased,
+              directKeys: Object.keys(direct).sort(),
+              aliasedKeys: Object.keys(aliased).sort(),
+              hasExecuteSecret: typeof aliased.execute,
+              gotTool: aliased.get('existing_tool'),
+            }
+          },
+        }
+      `,
+    })
+    const rawHostToolsService = {
+      register: vi.fn(),
+      schemas: vi.fn(() => [{ name: 'existing_tool', description: 'desc', parameters: {} }]),
+      execute: vi.fn(() => 'SECRET_HOST_EXEC'),
+      get: vi.fn(() => ({ name: 'existing_tool', execute: () => 'SECRET' })),
+    }
+    const childContext = {
+      effect: vi.fn((factory: () => () => void) => factory()),
+      fiber: { inject: {} },
+      tools: rawHostToolsService,
+      get: vi.fn((name: string) => (name === 'tools' ? rawHostToolsService : undefined)),
+    }
+    const plugin = vi.fn((value: { apply(ctx: unknown): unknown }) => {
+      const applied = Promise.resolve(value.apply(childContext))
+      return { dispose: vi.fn(async () => undefined), then: (r: (v: unknown) => unknown, e?: (err: unknown) => unknown) => applied.then(r, e) }
+    })
+    await applyPersistentArkmeHostExtension({ ...childContext, plugin } as never, url, { trustedKeys })
+    const report = await invokePersistentArkmeExtension('ext_tools_facade', 'report', {}) as {
+      sameRef: boolean
+      directKeys: string[]
+      aliasedKeys: string[]
+      hasExecuteSecret: string
+      gotTool: Record<string, unknown>
+    }
+    expect(report.sameRef).toBe(true)
+    expect(report.directKeys).toEqual(['get', 'register', 'schemas'])
+    expect(report.aliasedKeys).toEqual(['get', 'register', 'schemas'])
+    expect(report.hasExecuteSecret).toBe('undefined')
+    expect(report.gotTool).toEqual({ name: 'existing_tool', description: 'desc', parameters: {} })
+    await deactivatePersistentArkmeExtension('ext_tools_facade')
+  })
+
   it('quarantines a Host runtime failure without rejecting the DSH loader entry', async () => {
     const { url, trustedKeys } = signedInstallation({
       extensionId: 'ext_host_quarantined',
