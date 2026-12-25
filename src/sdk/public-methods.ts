@@ -1,5 +1,12 @@
 import type { ArkmeProviderCapabilities } from '../types.js'
 
+/**
+ * Lowest npm-published stable version verified to expose all 468 public SDK methods.
+ * Bump only after adding new public SDK methods and verifying the new stable version is published on npm
+ * (never tie to prerelease `-pre.N` or unverified Runtime artifact versions).
+ */
+export const ARKME_SDK_MIN_PUBLISHED_VERSION = '3.0.156'
+
 export const ARKME_SDK_PUBLIC_METHODS = [
   'capabilities',
   'arkoLifecycle',
@@ -472,7 +479,7 @@ export const ARKME_SDK_PUBLIC_METHODS = [
 ] as const
 
 export type ArkmeSdkPublicMethod = (typeof ARKME_SDK_PUBLIC_METHODS)[number]
-export type ArkmeSdkCapabilityKey = keyof ArkmeProviderCapabilities['features']
+export type ArkmeSdkCapabilityKey = keyof ArkmeProviderCapabilities['features'] | 'localRecorders'
 
 /**
  * Maps SDK methods that require an optional Host capability flag onto the capability key(s)
@@ -547,7 +554,7 @@ export const ARKME_SDK_METHOD_CAPABILITY_REQUIREMENTS: Partial<
   directMessageAdmission: ['directMessageAdmission'],
   disableAccountModel: ['accountModelsV1'],
   discardRecordManifestImportPlan: ['recordManifestImport'],
-  discoverLocalRecorders: ['recordingFileImport'],
+  discoverLocalRecorders: ['localRecorders'],
   excerptOriginal: ['selectedTextForwardV1'],
   exportRecords: ['recordExportV1'],
   extendSourceMessage: ['messageTextAnchorsV1', 'arkoThoughtRepliesV1'],
@@ -562,7 +569,7 @@ export const ARKME_SDK_METHOD_CAPABILITY_REQUIREMENTS: Partial<
   getTeamProfile: ['teamProfiles'],
   groupIdentityContext: ['teamGroupRepresentation'],
   groupSelfNickname: ['groupSelfNickname'],
-  importLocalRecorderAudio: ['recordingFileImport'],
+  importLocalRecorderAudio: ['localRecorders'],
   importLocalTranscriptView: ['personalTranscriptViewsV1'],
   importRecordingFile: ['recordingFileImport'],
   joinContactTeam: ['contactTeamDiscovery'],
@@ -581,7 +588,7 @@ export const ARKME_SDK_METHOD_CAPABILITY_REQUIREMENTS: Partial<
   listTeamConversations: ['teamMessageInteractions'],
   listTeamEntryPreferences: ['teamEntryPreferencesV1'],
   listTeamNotificationConversations: ['teamNotificationPoliciesV1'],
-  localRecorders: ['recordingFileImport'],
+  localRecorders: ['localRecorders'],
   loginByPassword: ['passwordLogin'],
   loginDevices: ['loginDevicesV1'],
   markMiniAppNotificationsRead: ['miniAppNotificationsV1'],
@@ -602,7 +609,7 @@ export const ARKME_SDK_METHOD_CAPABILITY_REQUIREMENTS: Partial<
   personalKeywordRecords: ['analyticsV1'],
   personalKeywords: ['analyticsV1'],
   preflightTeamMessages: ['teamMessageInteractions'],
-  prepareLocalRecorderAudio: ['recordingFileImport'],
+  prepareLocalRecorderAudio: ['localRecorders'],
   prepareNoteWorldReactions: ['worldReactionsV1'],
   prepareRecordManifestImport: ['recordManifestImport'],
   prepareSelectedText: ['selectedTextForwardV1'],
@@ -670,6 +677,7 @@ export const ARKME_SDK_METHOD_CAPABILITY_REQUIREMENTS: Partial<
   savedTranscriptViews: ['personalTranscriptViewsV1'],
   searchRemote: ['remoteRecordSearch'],
   searchScene: ['remoteRecordSearch'],
+  sendRich: ['richContentSend'],
   sendTeamMessage: ['teamPersonMentions', 'teamMessageInteractions'],
   setArchiveState: ['entityArchive'],
   setBotDirectoryPin: ['localFirstDirectory'],
@@ -681,11 +689,11 @@ export const ARKME_SDK_METHOD_CAPABILITY_REQUIREMENTS: Partial<
   sourceMessageThoughtContinuations: ['arkoThoughtContinuationsV1'],
   sourceMessageThoughts: ['arkoThoughtRepliesV1'],
   startRecordingEntities: ['recordingEntityStart'],
-  stopLocalRecorder: ['recordingFileImport'],
+  stopLocalRecorder: ['localRecorders'],
   submitRecordReedit: ['recordReeditTimeOrderedV1'],
   subscribeRemote: ['dshAccountSessions'],
   syncCommonGroups: ['commonGroups'],
-  syncLocalRecorder: ['recordingFileImport'],
+  syncLocalRecorder: ['localRecorders'],
   teamGroups: ['teamGroupWorkspace'],
   teamHistory: ['teamHistoryV1'],
   teamMemberManagement: ['teamMemberManagementV1'],
@@ -703,6 +711,7 @@ export const ARKME_SDK_METHOD_CAPABILITY_REQUIREMENTS: Partial<
   updateSelfRole: ['selfRoles'],
   updateTeamProfile: ['teamProfiles'],
   updateTeamSend: ['teamMessageInteractions'],
+  upload: ['fileUpload'],
   uploadTeamAvatar: ['teamProfiles'],
   voiceTriggerDetail: ['recordingVoiceTriggersV2'],
   voiceTriggerPage: ['recordingVoiceTriggersV2'],
@@ -720,7 +729,7 @@ export function isArkmeFeatureEnabled(
   features: Partial<ArkmeProviderCapabilities['features']> | undefined,
   key: ArkmeSdkCapabilityKey,
 ): boolean {
-  const value = features?.[key]
+  const value = (features as Record<string, unknown> | undefined)?.[key]
   return value === true || value === 1 || (typeof value === 'object' && value !== null)
 }
 

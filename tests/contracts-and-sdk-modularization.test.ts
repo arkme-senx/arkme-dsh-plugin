@@ -8,6 +8,7 @@ import * as sdkModule from '../src/sdk/index.js'
 import {
   ARKME_PROVIDER_CONTRACT_VERSION,
   ARKME_SDK_METHOD_CAPABILITY_REQUIREMENTS,
+  ARKME_SDK_MIN_PUBLISHED_VERSION,
   ARKME_SDK_PUBLIC_METHODS,
   ArkmeClientError,
   ArkmeSdk,
@@ -205,7 +206,6 @@ describe('contracts and SDK modularization', () => {
       expect(manifestMethods).not.toContain(excluded)
     }
 
-    const pkg = JSON.parse(readFileSync(join(ROOT_DIR, 'package.json'), 'utf8')) as { version: string }
     const baseCapabilities = {
       contractVersion: 1,
       provider: '@senguoyun/dsh-arkme',
@@ -236,25 +236,46 @@ describe('contracts and SDK modularization', () => {
       limits: { maxTextLength: 20_000, maxSearchResults: 30, maxSyncPages: 20, maxImageBytes: 2_097_152, maxUploadBytes: 10_485_760 },
     } as unknown as ArkmeProviderCapabilities
 
-    // 1. Default minimal (no DSH remote, no local recorder / file import)
+    // 1. Default minimal (no DSH remote, no local recorder / file import, richContentSend/fileUpload off)
     const defaultContract = JSON.parse(consumerPluginContract(baseCapabilities)) as {
       dependency: Record<string, string>
       availableMethods: string[]
       optionalMethodsByCapability: Record<string, string[]>
     }
-    expect(defaultContract.dependency['@senguoyun/dsh-arkme']).toBe(`^${pkg.version}`)
+    expect(ARKME_SDK_MIN_PUBLISHED_VERSION).toBe('3.0.156')
+    expect(ARKME_SDK_MIN_PUBLISHED_VERSION).not.toContain('-')
+    expect(defaultContract.dependency['@senguoyun/dsh-arkme']).toBe(`^${ARKME_SDK_MIN_PUBLISHED_VERSION}`)
     expect(defaultContract.availableMethods).toContain('capabilities')
     expect(defaultContract.availableMethods).toContain('listSources')
     expect(defaultContract.availableMethods).toContain('sendText')
+    expect(defaultContract.availableMethods).not.toContain('sendRich')
+    expect(defaultContract.availableMethods).not.toContain('upload')
     expect(defaultContract.availableMethods).not.toContain('listDshAccountSessions')
     expect(defaultContract.availableMethods).not.toContain('localRecorders')
     expect(defaultContract.availableMethods).not.toContain('importRecordingFile')
     expect(defaultContract.availableMethods).not.toContain('beansWallet')
     expect(defaultContract.optionalMethodsByCapability.dshAccountSessions).toContain('listDshAccountSessions')
-    expect(defaultContract.optionalMethodsByCapability.recordingFileImport).toContain('localRecorders')
     expect(defaultContract.optionalMethodsByCapability.recordingFileImport).toContain('importRecordingFile')
+    expect(defaultContract.optionalMethodsByCapability.recordingFileImport).not.toContain('localRecorders')
+    expect(defaultContract.optionalMethodsByCapability.localRecorders).toContain('localRecorders')
+    expect(defaultContract.optionalMethodsByCapability.richContentSend).toContain('sendRich')
+    expect(defaultContract.optionalMethodsByCapability.fileUpload).toContain('upload')
 
-    // 2. With dshAccountSessions enabled (still no recordingFileImport)
+    // 1b. Simulated prerelease / ahead runtime environment must still pin stable npm version (no -pre.N)
+    const prereleaseContract = JSON.parse(consumerPluginContract({
+      ...baseCapabilities,
+      runtimeVersion: '3.0.157-pre.42',
+    } as unknown as ArkmeProviderCapabilities)) as {
+      dependency: Record<string, string>
+      availableMethods: string[]
+    }
+    expect(prereleaseContract.dependency['@senguoyun/dsh-arkme']).toBe('^3.0.156')
+    expect(prereleaseContract.dependency['@senguoyun/dsh-arkme']).not.toContain('-pre.')
+    for (const method of prereleaseContract.availableMethods) {
+      expect(prototypeMethods).toContain(method)
+    }
+
+    // 2. With dshAccountSessions enabled (still no recordingFileImport or localRecorders)
     const remoteCapabilities = {
       ...baseCapabilities,
       features: { ...baseCapabilities.features, dshAccountSessions: true },
@@ -268,18 +289,41 @@ describe('contracts and SDK modularization', () => {
     expect(remoteContract.availableMethods).not.toContain('localRecorders')
     expect(remoteContract.availableMethods).not.toContain('importRecordingFile')
 
-    // 3. Pure Web (recordingFileImport absent) vs enabled recordingFileImport
-    const recordingCapabilities = {
+    // 3. Pure Web (recordingFileImport only, without localRecorders) vs localRecorders enabled vs richContentSend/fileUpload enabled
+    const pureWebRecordingCapabilities = {
       ...baseCapabilities,
       features: { ...baseCapabilities.features, recordingFileImport: true },
     } as unknown as ArkmeProviderCapabilities
-    const recordingContract = JSON.parse(consumerPluginContract(recordingCapabilities)) as {
+    const pureWebRecordingContract = JSON.parse(consumerPluginContract(pureWebRecordingCapabilities)) as {
       availableMethods: string[]
     }
-    expect(recordingContract.availableMethods).toContain('localRecorders')
-    expect(recordingContract.availableMethods).toContain('discoverLocalRecorders')
-    expect(recordingContract.availableMethods).toContain('importRecordingFile')
-    expect(recordingContract.availableMethods).not.toContain('listDshAccountSessions')
+    expect(pureWebRecordingContract.availableMethods).toContain('importRecordingFile')
+    expect(pureWebRecordingContract.availableMethods).toContain('recordingImportStatus')
+    expect(pureWebRecordingContract.availableMethods).toContain('retryRecordingImport')
+    expect(pureWebRecordingContract.availableMethods).not.toContain('localRecorders')
+    expect(pureWebRecordingContract.availableMethods).not.toContain('discoverLocalRecorders')
+    expect(pureWebRecordingContract.availableMethods).not.toContain('syncLocalRecorder')
+    expect(pureWebRecordingContract.availableMethods).not.toContain('stopLocalRecorder')
+    expect(pureWebRecordingContract.availableMethods).not.toContain('listDshAccountSessions')
+
+    const desktopMediaAndRecorderCapabilities = {
+      ...baseCapabilities,
+      features: {
+        ...baseCapabilities.features,
+        recordingFileImport: true,
+        localRecorders: true,
+        richContentSend: true,
+        fileUpload: true,
+      },
+    } as unknown as ArkmeProviderCapabilities
+    const desktopContract = JSON.parse(consumerPluginContract(desktopMediaAndRecorderCapabilities)) as {
+      availableMethods: string[]
+    }
+    expect(desktopContract.availableMethods).toContain('localRecorders')
+    expect(desktopContract.availableMethods).toContain('discoverLocalRecorders')
+    expect(desktopContract.availableMethods).toContain('importRecordingFile')
+    expect(desktopContract.availableMethods).toContain('sendRich')
+    expect(desktopContract.availableMethods).toContain('upload')
 
     // Every capability-gated method must be a valid public SDK method
     for (const method of Object.keys(ARKME_SDK_METHOD_CAPABILITY_REQUIREMENTS)) {

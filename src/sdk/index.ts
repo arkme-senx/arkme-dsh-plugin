@@ -424,6 +424,7 @@ export {
 }
 export {
   ARKME_SDK_METHOD_CAPABILITY_REQUIREMENTS,
+  ARKME_SDK_MIN_PUBLISHED_VERSION,
   ARKME_SDK_PUBLIC_METHODS,
   filterAvailableSdkMethods,
   groupOptionalSdkMethodsByCapability,

@@ -1,6 +1,6 @@
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { readInstalledPluginVersion } from '../../plugin-update.js'
 import {
+  ARKME_SDK_MIN_PUBLISHED_VERSION,
   filterAvailableSdkMethods,
   groupOptionalSdkMethodsByCapability,
 } from '../../sdk/public-methods.js'
@@ -9,13 +9,12 @@ import { defineArkmeCoreToolModule } from '../contract/module.js'
 import { TEXT_OUTPUT } from '../shared/output.js'
 
 export function consumerPluginContract(capabilities: ArkmeProviderCapabilities): string {
-  const packageVersion = readInstalledPluginVersion()
   return JSON.stringify({
     contractVersion: capabilities.contractVersion,
     environment: capabilities.environment,
     providerPackage: capabilities.provider,
     sdkImport: capabilities.sdk,
-    dependency: { [capabilities.provider]: `^${packageVersion}` },
+    dependency: { [capabilities.provider]: `^${ARKME_SDK_MIN_PUBLISHED_VERSION}` },
     browserUsage: [
       `import { createArkmeSdk } from '${capabilities.sdk}'`,
       'const arkme = createArkmeSdk()',
