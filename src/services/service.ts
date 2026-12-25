@@ -1006,6 +1006,7 @@ export class ServiceRuntime {
     const requestBudget = imageIntake ? 150_000 : publishing ? 100_000 : 0
     const effectiveTimeoutMs = Math.max(requestBudget, requestTimeoutMs)
     const timeout = setTimeout(() => controller.abort(), effectiveTimeoutMs)
+    timeout.unref?.()
     try {
       const multipart = body instanceof FormData
       const response = responseOverride ?? await this.dispatchFetch(transportPool, joinUrl(baseUrl, path), {
@@ -1171,6 +1172,7 @@ export class ServiceRuntime {
     if (signal.aborted) abort()
     else signal.addEventListener('abort', abort, { once: true })
     const timeout = setTimeout(() => controller.abort(), this.config.requestTimeoutMs)
+    timeout.unref?.()
     try {
       const response = await this.dispatchFetch(transportPool, joinUrl(baseUrl, path), {
         method: 'GET',
@@ -1959,6 +1961,7 @@ export class ServiceRuntime {
     const session = await this.requireSession()
     const opening = new AbortController()
     const timer = setTimeout(() => opening.abort(new DOMException('Media opening timed out', 'TimeoutError')), 35_000)
+    timer.unref?.()
     const signal = AbortSignal.any([opening.signal, ...(options.signal ? [options.signal] : [])])
     try {
       // Admission, token recovery and first headers are bounded independently
@@ -2287,8 +2290,13 @@ export class ServiceRuntime {
           controller.abort(new ArkmePluginError('arko-account-changed', '账号已切换，导出已取消', false, 409))
         })
         const total = setTimeout(() => controller.abort(new Error('导出超过时间限制')), 5 * 60_000)
+        total.unref?.()
         let idle: ReturnType<typeof setTimeout> | undefined
-        const resetIdle = () => { clearTimeout(idle); idle = setTimeout(() => controller.abort(new Error('导出读取超时')), 20_000) }
+        const resetIdle = () => {
+          clearTimeout(idle)
+          idle = setTimeout(() => controller.abort(new Error('导出读取超时')), 20_000)
+          idle.unref?.()
+        }
         let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
         try {
           let session = initialSession
@@ -2448,22 +2456,32 @@ export class ServiceRuntime {
   ): Promise<{ ok: true; result: unknown } | { ok: false; code: string; message: string; retry_after_ms?: number }> {
     const baseUrl = this.config.authBaseUrl.replace(/\/+$/, '')
     let session = await this.requireSession()
-    const sendOnce = async (accessToken: string) => await fetch(`${baseUrl}/api/v1/extensions/runtime/openapi/invoke`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        Authorization: `Bearer ${accessToken}`,
-      },
-      body: JSON.stringify(body),
-      ...(signal === undefined ? {} : { signal }),
-    })
+    const sendOnce = async (accessToken: string) => {
+      const requestSignal = signal ?? AbortSignal.timeout(Math.max(this.config.requestTimeoutMs, 120_000))
+      return await fetch(`${baseUrl}/api/v1/extensions/runtime/openapi/invoke`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify(body),
+        signal: requestSignal,
+      })
+    }
     let response = await sendOnce(session.accessToken)
     if (response.status === 401) {
+      await response.body?.cancel().catch(() => undefined)
       session = await this.refreshAccessToken(session)
       response = await sendOnce(session.accessToken)
     }
-    const text = await response.text()
+    let text: string
+    try {
+      text = await response.text()
+    } catch (error) {
+      await response.body?.cancel().catch(() => undefined)
+      throw error
+    }
     let parsed: Record<string, unknown> | undefined
     try { parsed = text ? JSON.parse(text) as Record<string, unknown> : undefined } catch { parsed = undefined }
     if (response.ok) {

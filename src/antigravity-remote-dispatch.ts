@@ -457,7 +457,11 @@ export class AntigravityRemoteDispatchController {
             signal: probeSignal,
           },
         )
-        if (resp.ok) return hub
+        try {
+          if (resp.ok) return hub
+        } finally {
+          await resp.body?.cancel().catch(() => undefined)
+        }
       } catch {
         continue
       }
@@ -564,9 +568,16 @@ export class AntigravityRemoteDispatchController {
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
     })
     if (!resp.ok) {
+      await resp.body?.cancel().catch(() => undefined)
       throw new ArkmePluginError('team-agent-http-error', `远程工作台请求失败 (HTTP ${String(resp.status)})`, resp.status >= 500, resp.status)
     }
-    const envelope = (await resp.json()) as { code?: number; msg?: string; data?: unknown }
+    let envelope: { code?: number; msg?: string; data?: unknown }
+    try {
+      envelope = (await resp.json()) as { code?: number; msg?: string; data?: unknown }
+    } catch (error) {
+      await resp.body?.cancel().catch(() => undefined)
+      throw error
+    }
     await this.requireMatchingAccount(expectedAccount.scope, expectedAccount.userId)
     if (envelope.code !== 200 || envelope.data === undefined || envelope.data === null) {
       const errCode = typeof (envelope.data as Record<string, unknown> | undefined)?.error_code === 'string'
@@ -666,7 +677,10 @@ export class AntigravityRemoteDispatchController {
         }),
         signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
       })
-      if (!resp.ok) return false
+      if (!resp.ok) {
+        await resp.body?.cancel().catch(() => undefined)
+        return false
+      }
       const env = (await resp.json().catch(() => undefined)) as { code?: number } | undefined
       return env?.code === 200
     } catch {
@@ -947,6 +961,7 @@ export class AntigravityRemoteDispatchController {
       },
     )
     if (!resp.ok) {
+      await resp.body?.cancel().catch(() => undefined)
       throw new ArkmePluginError(
         'antigravity-create-failed',
         `调用本机 Antigravity 创建对话失败 (HTTP ${String(resp.status)})`,
@@ -954,7 +969,13 @@ export class AntigravityRemoteDispatchController {
         502,
       )
     }
-    const payload = (await resp.json()) as { conversation?: { id?: string } }
+    let payload: { conversation?: { id?: string } }
+    try {
+      payload = (await resp.json()) as { conversation?: { id?: string } }
+    } catch (error) {
+      await resp.body?.cancel().catch(() => undefined)
+      throw error
+    }
     const conversationId = typeof payload.conversation?.id === 'string' ? payload.conversation.id.trim() : ''
     if (!conversationId) {
       throw new ArkmePluginError('antigravity-create-invalid', '本机 Antigravity 未返回有效的对话 ID', false, 502)

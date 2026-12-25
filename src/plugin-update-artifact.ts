@@ -288,6 +288,7 @@ async function readResponseBytes(
 ): Promise<Buffer> {
   const declared = Number(response.headers.get('content-length'))
   if (Number.isFinite(declared) && declared > maximumSize) {
+    await response.body?.cancel().catch(() => undefined)
     throw new PluginUpdateArtifactError('plugin-update-artifact-too-large', '插件制品响应超过最大限制', true)
   }
   if (response.body === null) {
@@ -300,15 +301,24 @@ async function readResponseBytes(
   const reader = response.body.getReader()
   const chunks: Buffer[] = []
   let total = 0
-  while (true) {
-    const result = await reader.read()
-    if (result.done) break
-    total += result.value.byteLength
-    if (total > maximumSize || total > MAX_PLUGIN_ARTIFACT_BYTES) {
-      await reader.cancel()
-      throw new PluginUpdateArtifactError('plugin-update-artifact-too-large', '插件制品响应超过声明大小', true)
+  let done = false
+  try {
+    while (true) {
+      const result = await reader.read()
+      if (result.done) {
+        done = true
+        break
+      }
+      total += result.value.byteLength
+      if (total > maximumSize || total > MAX_PLUGIN_ARTIFACT_BYTES) {
+        await reader.cancel().catch(() => undefined)
+        throw new PluginUpdateArtifactError('plugin-update-artifact-too-large', '插件制品响应超过声明大小', true)
+      }
+      chunks.push(Buffer.from(result.value))
     }
-    chunks.push(Buffer.from(result.value))
+  } finally {
+    if (!done) await reader.cancel().catch(() => undefined)
+    reader.releaseLock()
   }
   return Buffer.concat(chunks)
 }
@@ -331,6 +341,7 @@ async function fetchPluginArtifactBytes(
       signal: controller.signal,
     })
     if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined)
       throw new PluginUpdateArtifactError(
         'plugin-update-artifact-http-error',
         `插件制品下载返回 HTTP ${String(response.status)}`,

@@ -135,6 +135,7 @@ export function readInstalledPluginVersion(): string {
 async function readLimitedResponse(response: Response): Promise<string> {
   const declaredLength = Number(response.headers.get('content-length'))
   if (Number.isFinite(declaredLength) && declaredLength > MAX_UPDATE_RESPONSE_BYTES) {
+    await response.body?.cancel().catch(() => undefined)
     throw new ArkmePluginUpdateError('plugin-update-response-too-large', '更新服务响应过大', true)
   }
   if (response.body === null) {
@@ -147,15 +148,24 @@ async function readLimitedResponse(response: Response): Promise<string> {
   const reader = response.body.getReader()
   const chunks: Uint8Array[] = []
   let bytes = 0
-  while (true) {
-    const result = await reader.read()
-    if (result.done) break
-    bytes += result.value.byteLength
-    if (bytes > MAX_UPDATE_RESPONSE_BYTES) {
-      await reader.cancel()
-      throw new ArkmePluginUpdateError('plugin-update-response-too-large', '更新服务响应过大', true)
+  let done = false
+  try {
+    while (true) {
+      const result = await reader.read()
+      if (result.done) {
+        done = true
+        break
+      }
+      bytes += result.value.byteLength
+      if (bytes > MAX_UPDATE_RESPONSE_BYTES) {
+        await reader.cancel().catch(() => undefined)
+        throw new ArkmePluginUpdateError('plugin-update-response-too-large', '更新服务响应过大', true)
+      }
+      chunks.push(result.value)
     }
-    chunks.push(result.value)
+  } finally {
+    if (!done) await reader.cancel().catch(() => undefined)
+    reader.releaseLock()
   }
   return Buffer.concat(chunks.map(chunk => Buffer.from(chunk))).toString('utf8')
 }
@@ -778,8 +788,12 @@ export class ArkmePluginUpdateManager {
         redirect: 'error',
         signal: controller.signal,
       })
-      if (response.status === 404 || response.status === 204) return undefined
+      if (response.status === 404 || response.status === 204) {
+        await response.body?.cancel().catch(() => undefined)
+        return undefined
+      }
       if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined)
         throw new ArkmePluginUpdateError(
           'plugin-update-http-error',
           `更新服务返回 HTTP ${String(response.status)}`,

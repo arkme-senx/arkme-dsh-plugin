@@ -250,15 +250,21 @@ export class ArkmeToolSurface {
       // ARKME_CONFIRMATION_REQUIRED, ARKME_MCP_LIFECYCLE_CHANGED, UNKNOWN_TOOL) on invoke failure.
       const disposeErrorPassthrough = this.ctx.on('tools/execute', async (execution, next): Promise<ToolExecutionResult> => {
         if (execution.name !== ARKME_TOOL_INVOKE_NAME) return await next()
-        const result = await next()
-        const propagated = propagatedErrors.get(execution.token)
-        if (propagated !== undefined) {
+        try {
+          const result = await next()
+          const propagated = propagatedErrors.get(execution.token)
+          if (propagated !== undefined) {
+            return propagated
+          }
+          return result
+        } finally {
           propagatedErrors.delete(execution.token)
-          return propagated
         }
-        return result
       })
-      disposers.push(() => { disposeErrorPassthrough() })
+      disposers.push(() => {
+        disposeErrorPassthrough()
+        propagatedErrors.clear()
+      })
 
       // Official DSH prompt/tool-schema assembly waterfall: compact model-facing tools[], prune unused
       // Arkme sections in non-Arkme/scoped subagents, and keep native ToolRuntime scoping & KV Cache intact.

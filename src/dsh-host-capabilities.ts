@@ -48,8 +48,17 @@ export async function pickDshHostDirectory(
     const response = await fetchImpl(url, { method: 'POST', redirect: 'error', signal,
       headers: { 'content-type': 'application/json', 'x-arkme-picker-token': token },
       body: JSON.stringify({ title: '选择导出文件夹' }) })
-    if (!response.ok) throw new Error('桌面目录选择失败，请重试')
-    const value: unknown = await response.json()
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined)
+      throw new Error('桌面目录选择失败，请重试')
+    }
+    let value: unknown
+    try {
+      value = await response.json()
+    } catch (error) {
+      await response.body?.cancel().catch(() => undefined)
+      throw error
+    }
     if (isRecord(value) && value.canceled === true) return null
     if (!isRecord(value) || value.canceled !== false || typeof value.path !== 'string'
       || value.path.includes('\0') || !isAbsolute(value.path)) throw new Error('桌面目录选择返回了无效响应')

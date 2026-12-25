@@ -1205,8 +1205,7 @@ export class TeamAppService {
         })
         this.groupAvatarBackgroundFetches.set(memberKey, bgTracked)
       }
-      const onParentAbort = () => { if (fgTimer !== undefined) clearTimeout(fgTimer) }
-      signal?.addEventListener('abort', onParentAbort, { once: true })
+      let onParentAbort: (() => void) | undefined
       let timedOut = false
       const values = await Promise.race([
         livePromise.catch(error => {
@@ -1217,12 +1216,16 @@ export class TeamAppService {
           fgTimer = setTimeout(() => { timedOut = true; resolve(undefined) }, 1_200)
         }),
         ...(signal ? [new Promise<undefined>((_resolve, reject) => {
-          if (signal.aborted) { reject(signal.reason); return }
-          signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+          onParentAbort = () => {
+            if (fgTimer !== undefined) clearTimeout(fgTimer)
+            reject(signal.reason)
+          }
+          if (signal.aborted) { onParentAbort(); return }
+          signal.addEventListener('abort', onParentAbort, { once: true })
         })] : []),
       ]).finally(() => {
         if (fgTimer !== undefined) clearTimeout(fgTimer)
-        signal?.removeEventListener('abort', onParentAbort)
+        if (onParentAbort !== undefined) signal?.removeEventListener('abort', onParentAbort)
       })
       signal?.throwIfAborted()
       const resolved = values

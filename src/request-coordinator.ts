@@ -447,6 +447,7 @@ export class ArkmeRequestCoordinator {
     let lastError: unknown
     const recovery = request.recovery
     const deadline = recovery === undefined ? undefined : setTimeout(() => controller.abort(recovery.timeout()), recovery.deadlineMs)
+    deadline?.unref?.()
     try {
       while (true) {
         release = await this.acquire(request.lane, request.service, controller.signal, route, request.onQueue, request.admission, request.continuation, request.lane === 'write' && request.deferToWrites === true)
@@ -516,6 +517,7 @@ export class ArkmeRequestCoordinator {
       const abort = () => { clearTimeout(timer); reject(abortError(signal.reason)) }
       // Node 将超出 int32 的 timer 缩成 1ms；长提示由请求总 deadline 结束，不能形成忙循环。
       const timer = setTimeout(() => { signal.removeEventListener('abort', abort); resolve() }, Math.min(2_147_483_647, delay))
+      timer.unref?.()
       signal.addEventListener('abort', abort, { once: true })
     })
   }
@@ -701,6 +703,7 @@ export class ArkmeRequestCoordinator {
       this.timer = undefined
       this.drain()
     }, scheduledDelay)
+    this.timer.unref?.()
   }
 
   private tokenDelay(limit: ResolvedLimit): number {

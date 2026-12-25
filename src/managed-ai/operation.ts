@@ -59,7 +59,11 @@ export function registerManagedTurnFunding(ctx: Context, intelligentBaseUrl: str
         body: JSON.stringify({ operation_uid: operationUid }),
         signal: AbortSignal.timeout(5_000),
       })
-      if (!response.ok) throw new Error('Could not close AI turn')
+      try {
+        if (!response.ok) throw new Error('Could not close AI turn')
+      } finally {
+        await response.body?.cancel().catch(() => undefined)
+      }
     },
     () => ctx.logger.warn('Arkme AI turn close failed; server authorization expiry will reclaim it'),
   )

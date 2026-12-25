@@ -73,7 +73,8 @@ export class AccountModelAdapter extends LlmAdapter {
     const lastUser = [...options.messages].reverse().find(message => message.role === 'user' && 'id' in message)
     // Durable user identity groups every tool step into one logical operation.
     // Request-only inputs have no durable turn and are intentionally independent.
-    const operation = this.owner.operation?.(options) ?? createHash('sha256').update(JSON.stringify([scope,options.sessionId,lastUser && 'id' in lastUser ? lastUser.id : randomUUID(),options.purpose])).digest('hex')
+    const ownerOperation = this.owner.operation?.(options)
+    const operation = ownerOperation ?? createHash('sha256').update(JSON.stringify([scope,options.sessionId,lastUser && 'id' in lastUser ? lastUser.id : randomUUID(),options.purpose])).digest('hex')
     const key = `${operation}:${current.uid}`
     let model = this.turns.get(key)
     if (!model) {
@@ -84,8 +85,12 @@ export class AccountModelAdapter extends LlmAdapter {
       if (issues.length) throw new LlmError(`DSH 对话：${issues.join('、')}。请在使用偏好中选择其他模型`, 'MODEL_UNAVAILABLE')
       model = structuredClone(current); this.turns.set(key,model)
     }
-    const prepared = await this.delegate(model,token,operation,options.signal)
-    yield* prepared.stream({...options,maxTokens:Math.min(options.maxTokens ?? model.capabilities.output_tokens,model.capabilities.output_tokens)})
+    try {
+      const prepared = await this.delegate(model,token,operation,options.signal)
+      yield* prepared.stream({...options,maxTokens:Math.min(options.maxTokens ?? model.capabilities.output_tokens,model.capabilities.output_tokens)})
+    } finally {
+      if (ownerOperation === undefined) this.turns.delete(key)
+    }
   }
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> { yield* (await this.prepareCall(options.provider, options.model, options.signal)).stream(options) }
 }

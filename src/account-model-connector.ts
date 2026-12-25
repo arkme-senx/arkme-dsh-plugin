@@ -71,11 +71,13 @@ export class AccountModelConnector {
     if(await this.scope()!==scope)throw new Error('Account changed')
     const token=(await this.service.resolveManagedAccessCredential()).reveal()
     const response=await fetch(`${this.baseUrl.replace(/\/+$/,'')}/api/v1/user-models/connector/${path}`,{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json','X-Arkme-Connector-ID':enrollment.id,'X-Arkme-Connector-Secret':enrollment.secret},body:JSON.stringify(body),signal:AbortSignal.any([signal,AbortSignal.timeout(25000)]),redirect:'error'})
+    if(response.status!==200){await response.body?.cancel().catch(()=>undefined);throw new Error('Connector request failed')}
     const reader=response.body?.getReader();if(!reader)throw new Error('Connector response missing')
     const chunks:Uint8Array[]=[];let size=0
-    for(;;){const item=await reader.read();if(item.done)break;size+=item.value.byteLength;if(size>12<<20){await reader.cancel();throw new Error('Connector response too large')};chunks.push(item.value)}
+    try{for(;;){const item=await reader.read();if(item.done)break;size+=item.value.byteLength;if(size>12<<20){await reader.cancel();throw new Error('Connector response too large')};chunks.push(item.value)}}
+    finally{await reader.cancel().catch(()=>undefined)}
     const value=JSON.parse(Buffer.concat(chunks).toString('utf8')) as {code:number;data:T}
-    if(response.status!==200 || value.code!==200 || await this.scope()!==scope)throw new Error('Connector request failed')
+    if(value.code!==200 || await this.scope()!==scope)throw new Error('Connector request failed')
     return value.data
   }
   private async loop(){
@@ -88,7 +90,7 @@ export class AccountModelConnector {
         const enrollment=JSON.parse(raw) as Enrollment
         const value=await this.post<{work:Work|null}>(scope,enrollment,'poll',{},signal)
         if(value.work)await this.execute(scope,enrollment,value.work,signal)
-      }catch{if(!this.stopped && !signal.aborted)await pause(2000).catch(()=>{})}
+      }catch{if(!this.stopped && !signal.aborted)await pause(2000,undefined,{signal}).catch(()=>{})}
     }
   }
   private async execute(scope:string,enrollment:Enrollment,work:Work,parent:AbortSignal){

@@ -76,11 +76,20 @@ describe('Arkme session credential stores', () => {
   it('rejects sessions that exceed the native Windows credential blob limit', async () => {
     const backend = new MemoryWindowsCredentialBackend()
     const store = new ArkmeWindowsCredentialStore('test', backend)
+    const emptyPayloadBytes = Buffer.byteLength(JSON.stringify({ ...session, accessToken: '' }), 'utf8')
+    const maxTokenLen = 2_560 - emptyPayloadBytes
 
-    await expect(store.write({ ...session, accessToken: 'a'.repeat(2000) }))
+    await expect(store.write({ ...session, accessToken: 'a'.repeat(maxTokenLen) })).resolves.toBeUndefined()
+    expect(backend.operations).toHaveLength(1)
+
+    const freshBackend = new MemoryWindowsCredentialBackend()
+    const freshStore = new ArkmeWindowsCredentialStore('test', freshBackend)
+    await expect(freshStore.write({ ...session, accessToken: 'a'.repeat(maxTokenLen + 1) }))
       .rejects.toThrow(/超出 Windows Credential Locker 容量限制/)
-    expect(backend.operations).toEqual([])
-    await expect(store.read()).resolves.toBeUndefined()
+    await expect(freshStore.write({ ...session, accessToken: '中'.repeat(900) }))
+      .rejects.toThrow(/超出 Windows Credential Locker 容量限制/)
+    expect(freshBackend.operations).toEqual([])
+    await expect(freshStore.read()).resolves.toBeUndefined()
   })
 
   it('serializes Windows writes before deleting the credential', async () => {

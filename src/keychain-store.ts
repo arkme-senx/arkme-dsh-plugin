@@ -344,7 +344,7 @@ export class ArkmeWindowsSecureValueStore implements ArkmeSecureValueStore {
   }
 
   async write(account: string, payload: string): Promise<void> {
-    if (Buffer.byteLength(payload, 'utf16le') > WINDOWS_CREDENTIAL_BLOB_MAX_BYTES) {
+    if (Buffer.byteLength(payload, 'utf8') > WINDOWS_CREDENTIAL_BLOB_MAX_BYTES) {
       throw new Error('Arkme 安全数据超出 Windows Credential Manager 容量限制')
     }
     await this.backend.write(this.service, account, payload)
@@ -392,7 +392,7 @@ export class ArkmeWindowsCredentialStore implements ArkmeSessionStore {
 
   async write(session: ArkmeSessionCredentials): Promise<void> {
     const payload = JSON.stringify(session)
-    if (Buffer.byteLength(payload, 'utf16le') > WINDOWS_CREDENTIAL_BLOB_MAX_BYTES) {
+    if (Buffer.byteLength(payload, 'utf8') > WINDOWS_CREDENTIAL_BLOB_MAX_BYTES) {
       throw new Error('Arkme 登录凭据超出 Windows Credential Locker 容量限制')
     }
     const persist = async (): Promise<void> => {

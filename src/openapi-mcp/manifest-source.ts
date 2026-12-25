@@ -34,7 +34,10 @@ export class HttpOpenApiMcpManifestSource implements OpenApiMcpManifestSource {
       if (signal.aborted) throw signal.reason
       throw new OpenApiMcpManifestError('transient', 'OpenAPI MCP 服务清单暂时不可用', { cause: error })
     }
-    if (!response.ok) throw new OpenApiMcpManifestError('transient', 'OpenAPI MCP 服务清单暂时不可用')
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined)
+      throw new OpenApiMcpManifestError('transient', 'OpenAPI MCP 服务清单暂时不可用')
+    }
     let raw: string
     try { raw = await readBoundedResponse(response) } catch (error) {
       throw new OpenApiMcpManifestError('contract', 'OpenAPI MCP 服务清单超出限制', { cause: error })

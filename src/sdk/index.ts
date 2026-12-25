@@ -734,7 +734,7 @@ export class ArkmeSdk {
     const controller=new AbortController(),scoped=AbortSignal.any([controller.signal,this.requestLifetime.signal,...(signal?[signal]:[])])
     let timer:ReturnType<typeof setTimeout>|undefined
     const snapshots:Awaited<ReturnType<TranscriptViewPort['readTranscriptViews']>>={}
-    const read=async()=>{try{const watched=items.map(item=>({...item,...(snapshots[item.id]?{knownRevision:snapshots[item.id]!.revision,knownOriginalVersion:snapshots[item.id]!.originalVersion,...(snapshots[item.id]!.pendingCommand?{knownPendingOperationId:snapshots[item.id]!.pendingCommand!.operation_id}:{})}:{})}));const entries=await this.readTranscriptViews(accountKey,scope,watched,scoped);if(!scoped.aborted){Object.assign(snapshots,entries);if(Object.keys(entries).length||!items.length)onChange({...snapshots})}}catch(error){if(!scoped.aborted)onError(error)}finally{if(!scoped.aborted)timer=setTimeout(()=>{void read()},15000)}}
+    const read=async()=>{try{const watched=items.map(item=>({...item,...(snapshots[item.id]?{knownRevision:snapshots[item.id]!.revision,knownOriginalVersion:snapshots[item.id]!.originalVersion,...(snapshots[item.id]!.pendingCommand?{knownPendingOperationId:snapshots[item.id]!.pendingCommand!.operation_id}:{})}:{})}));const entries=await this.readTranscriptViews(accountKey,scope,watched,scoped);if(!scoped.aborted){Object.assign(snapshots,entries);if(Object.keys(entries).length||!items.length)onChange({...snapshots})}}catch(error){if(!scoped.aborted)onError(error)}finally{if(!scoped.aborted){timer=setTimeout(()=>{void read()},15000);(timer as {unref?:()=>void}).unref?.()}}}
     const dispose=()=>{if(timer)clearTimeout(timer);controller.abort()};scoped.addEventListener('abort',()=>{if(timer)clearTimeout(timer)},{once:true});if(!scoped.aborted)void read();return dispose
   }
 
@@ -749,7 +749,7 @@ export class ArkmeSdk {
     const read = async () => {
       try { const rows = await this.listNativeAnnotations(messageRefs, scoped); if (!scoped.aborted) onChange(rows) }
       catch (error) { if (!scoped.aborted) onError(error) }
-      finally { if (!scoped.aborted) timer = setTimeout(() => { void read() }, 15000) }
+      finally { if (!scoped.aborted) { timer = setTimeout(() => { void read() }, 15000); (timer as { unref?: () => void }).unref?.() } }
     }
     const dispose = () => { if (timer) clearTimeout(timer); controller.abort() }
     scoped.addEventListener('abort', () => { if (timer) clearTimeout(timer) }, { once: true })
@@ -3668,10 +3668,10 @@ export class ArkmeSdk {
     const poll = async () => {
       try { const tasks = await this.fileSendTasks(sourceRef, controller.signal); if (!controller.signal.aborted) listener(tasks) }
       catch (error) { if (!controller.signal.aborted) options.onError?.(error) }
-      finally { if (!controller.signal.aborted) timer = setTimeout(() => { void poll() }, Math.max(250, options.intervalMs ?? 750)) }
+      finally { if (!controller.signal.aborted) { timer = setTimeout(() => { void poll() }, Math.max(250, options.intervalMs ?? 750)); (timer as { unref?: () => void }).unref?.() } }
     }
     if (options.immediate !== false) void poll()
-    else timer = setTimeout(() => { void poll() }, Math.max(250, options.intervalMs ?? 750))
+    else { timer = setTimeout(() => { void poll() }, Math.max(250, options.intervalMs ?? 750)); (timer as { unref?: () => void }).unref?.() }
     return () => { controller.abort(); if (timer !== undefined) clearTimeout(timer) }
   }
   localFileUrl(fileRef: string, download = false): string {
@@ -3786,6 +3786,7 @@ export class ArkmeSdk {
       await new Promise<void>((resolve, reject) => {
         const done = () => { signal?.removeEventListener('abort', abort); resolve() }
         const timer = setTimeout(done, 1000)
+        ;(timer as { unref?: () => void }).unref?.()
         const abort = () => { clearTimeout(timer); signal?.removeEventListener('abort', abort); reject(signal?.reason ?? new Error('已取消等待')) }
         signal?.addEventListener('abort', abort, { once: true })
       })
@@ -3813,9 +3814,9 @@ export class ArkmeSdk {
         if (!controller.signal.aborted) listener(state)
       }
       catch (error) { nextRead = Math.min(60000, nextRead * 2); if (!controller.signal.aborted) options.onError?.(error) }
-      finally { if (!controller.signal.aborted) timer = setTimeout(() => { void poll() }, nextRead) }
+      finally { if (!controller.signal.aborted) { timer = setTimeout(() => { void poll() }, nextRead); (timer as { unref?: () => void }).unref?.() } }
     }
-    if (options.immediate === false) timer = setTimeout(() => { void poll() }, nextRead)
+    if (options.immediate === false) { timer = setTimeout(() => { void poll() }, nextRead); (timer as { unref?: () => void }).unref?.() }
     else void poll()
     return () => { controller.abort(); if (timer !== undefined) clearTimeout(timer) }
   }
@@ -4113,10 +4114,10 @@ export class ArkmeSdk {
       } catch (error) {
         options.onError?.(error)
       } finally {
-        if (!stopped) timeout = setTimeout(() => { void poll() }, intervalMs)
+        if (!stopped) { timeout = setTimeout(() => { void poll() }, intervalMs); (timeout as { unref?: () => void }).unref?.() }
       }
     }
-    if (options.immediate === false) timeout = setTimeout(() => { void poll() }, intervalMs)
+    if (options.immediate === false) { timeout = setTimeout(() => { void poll() }, intervalMs); (timeout as { unref?: () => void }).unref?.() }
     else void poll()
     return () => {
       stopped = true
@@ -4180,9 +4181,9 @@ export class ArkmeSdk {
         const status = await this.remoteStatus()
         if (!stopped && status.revision !== revision) { revision = status.revision; listener(status) }
       } catch (error) { options.onError?.(error) }
-      finally { if (!stopped) timer = setTimeout(() => { void poll() }, intervalMs) }
+      finally { if (!stopped) { timer = setTimeout(() => { void poll() }, intervalMs); (timer as { unref?: () => void }).unref?.() } }
     }
-    if (options.immediate === false) timer = setTimeout(() => { void poll() }, intervalMs)
+    if (options.immediate === false) { timer = setTimeout(() => { void poll() }, intervalMs); (timer as { unref?: () => void }).unref?.() }
     else void poll()
     return () => { stopped = true; if (timer !== undefined) clearTimeout(timer) }
   }
