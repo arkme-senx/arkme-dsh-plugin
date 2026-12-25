@@ -33,7 +33,7 @@
 
 ## 3. 核心源码锚点
 
-- 探索与模型目录裁剪：`src/explore-contract.ts`、`src/services/explore-service.ts`、`src/client/explore/{ExploreNavigation,ExploreSurface,ExploreModelControl}.tsx`、`src/explore-models.ts`、`src/model-directory.ts`、`src/services/model-directory-service.ts`、`src/client/model-catalog.ts`、`src/client/ArkmeAutomaticAiSettings.tsx`
+- 探索与模型目录裁剪：`src/explore-contract.ts`、`src/services/explore-service.ts`、`src/client/explore/{ExploreNavigation,ExploreSurface,ExploreModelControl}.tsx`、`src/explore-models.ts`、`src/model-directory.ts`、`src/services/model-directory-service.ts`、`src/client/ArkmeAutomaticAiSettings.tsx`
 - 小程序事件平台原语：`src/miniapps/{types,validator,self-heal,desktop-runtime,sdk-runtime,audit,mock-bridge,template}.ts`、`src/client/ArkmeMiniAppPlayerModal.tsx`
 
 ## 4. 实测与开发避坑清单（Gotchas）

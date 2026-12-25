@@ -1,6 +1,10 @@
 import type { ArkmeCalendarRecordItem, ArkmeCalendarRecordLocation, ArkmeRecordLocationObservation } from '../types.js'
-import type { DayActivityQuery } from './calendar-activity-model.js'
 import { callArkme } from './api.js'
+
+export interface DayLocationQuery {
+  bucketDate: string
+  timezone: string
+}
 
 export interface DayLocationPoint {
   id: string
@@ -21,7 +25,7 @@ export function validDeviceLocation(value: ArkmeRecordLocationObservation | unde
 }
 
 /** Read all raw owner records for the selected day, independent of timeline grouping/filters. */
-export async function readDayLocations(query: Pick<DayActivityQuery, 'bucketDate' | 'timezone'>, signal: AbortSignal,
+export async function readDayLocations(query: DayLocationQuery, signal: AbortSignal,
   progress: (snapshot: DayLocationsSnapshot) => void, read: typeof callArkme = callArkme): Promise<DayLocationsSnapshot> {
   const points = new Map<string, DayLocationPoint>(), seenRecords = new Set<string>(), cursors = new Set<string>()
   let cursor: Record<string, unknown> = {}, failed = 0
