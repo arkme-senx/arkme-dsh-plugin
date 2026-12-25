@@ -260,17 +260,13 @@ describe('v3.0.81 Codex P1 UI regression tests', () => {
       interactionCursor: 'bad-interaction-cursor',
     })
 
-    let interactionOlderCalls = 0
-    vi.mocked(callArkme).mockImplementation(async (method, params) => {
-      const p = (params ?? {}) as Record<string, unknown>
+    let interactionCalls = 0
+    vi.mocked(callArkme).mockImplementation(async (method) => {
       if (method === 'arko.timeline.cache') return undefined as never
       if (method === 'arko.session') return { sessionId: 88, name: 'Arko', created: false } as never
       if (method === 'arko.messages') return { items: [], hasMore: false, scanned: 0, consistency: 'live' } as never
       if (method === 'arko.interactions') {
-        if (p.cursor === 'bad-interaction-cursor') {
-          interactionOlderCalls += 1
-          throw new ArkmeClientError({ code: 'arkme-http-error', message: '服务端临时失败', retryable: true })
-        }
+        interactionCalls += 1
         return { accountScope: 'test:10001', items: [], removedKeys: [], hasMore: false } as never
       }
       return new Promise(() => {}) as never
@@ -282,9 +278,9 @@ describe('v3.0.81 Codex P1 UI regression tests', () => {
     try {
       await act(async () => { root.render(<ArkmeArkoSurface />) })
       await act(async () => { await Promise.resolve(); await Promise.resolve() })
-      // Once failed, interactionError pauses auto-observer so the failing page is only attempted ONCE
-      expect(interactionOlderCalls).toBe(1)
-      expect(host.textContent).toContain('互动记录暂未同步')
+      // Retired arko.interactions is never queried even when legacy cache retains interactionCursor
+      expect(interactionCalls).toBe(0)
+      expect(host.textContent).not.toContain('互动记录暂未同步')
     } finally {
       await act(async () => { root.unmount() })
       host.remove()
