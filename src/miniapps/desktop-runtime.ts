@@ -51,14 +51,15 @@ import {
   CACHE_VERSION_RE,
   DEFAULT_CACHE_MAX_BYTES,
   DEFAULT_CACHE_MAX_ENTRIES,
+  acquireBundleCacheOwner,
   extractMiniAppZipSafely,
   parseTrustedKeys,
   pruneCacheDirectories,
-  resolveBundleCacheDir,
   resolveCacheExtractDir,
   sanitizeRelativeEntryPath,
   touchCacheDirectoryAsync,
   verifyMiniAppResolutionSignature,
+  type BundleCacheOwnerLease,
 } from './desktop-runtime/bundle-store.js'
 import { handleIsolatedAssetRequest, type IsolatedAssetServerHost } from './desktop-runtime/http-server.js'
 import {
@@ -208,6 +209,7 @@ export class ArkmeDesktopMiniAppRuntime {
   private persistedGrantsLoaded = false
   private latestSessionId: string | undefined
   private readonly cacheDir: string
+  private readonly bundleCacheOwnerLease: BundleCacheOwnerLease
   private readonly bundleCacheDir: string
   private readonly cacheMaxEntries: number
   private readonly cacheMaxBytes: number
@@ -236,7 +238,8 @@ export class ArkmeDesktopMiniAppRuntime {
   constructor(private readonly options: ArkmeDesktopMiniAppRuntimeOptions) {
     this.persistGrantsToDisk = typeof options.cacheDirectory === 'string' && options.cacheDirectory.trim() !== ''
     this.cacheDir = options.cacheDirectory ?? path.join(os.tmpdir(), 'arkme-miniapp-desktop-preview')
-    this.bundleCacheDir = resolveBundleCacheDir(this.cacheDir, options.cacheOwner)
+    this.bundleCacheOwnerLease = acquireBundleCacheOwner(this.cacheDir, options.cacheOwner)
+    this.bundleCacheDir = this.bundleCacheOwnerLease.bundleCacheDir
     this.cacheMaxEntries = typeof options.cacheMaxEntries === 'number' && Number.isFinite(options.cacheMaxEntries) && options.cacheMaxEntries >= 0
       ? Math.trunc(options.cacheMaxEntries)
       : DEFAULT_CACHE_MAX_ENTRIES
@@ -436,16 +439,16 @@ export class ArkmeDesktopMiniAppRuntime {
     downloadErrorLabel: string
     shaErrorLabel: string
     signal?: AbortSignal
-  }): Promise<{ extractDir: string; manifestPath: string; extractedFresh: boolean; releaseExtractDir: () => void }> {
+  }): Promise<{ extractDir: string; manifestPath: string; releaseExtractDir: () => void }> {
     const extractDir = resolveCacheExtractDir(this.bundleCacheDir, input.dirName)
     const manifestPath = path.join(extractDir, 'manifest.json')
     const releaseExtractDir = this.retainActiveExtractDir(extractDir)
-    let extractedFresh = false
     try {
       await this.withPullDestinationLock(extractDir, async () => {
         const exists = await fsp.access(manifestPath).then(() => true, () => false)
         if (exists) {
           void touchCacheDirectoryAsync(extractDir)
+          this.scheduleCachePruneAfterOpen(false)
           return
         }
         const response = await this.fetchImpl(input.artifactUrl, {
@@ -466,13 +469,14 @@ export class ArkmeDesktopMiniAppRuntime {
           extractMiniAppZipSafely(zipBuffer, stagingDir)
           await fsp.rm(extractDir, { recursive: true, force: true })
           await fsp.rename(stagingDir, extractDir)
-          extractedFresh = true
+          // Schedule GC immediately on publish so cancels before registerSession still converge to quota.
+          this.scheduleCachePruneAfterOpen(true)
         } catch (error) {
           await fsp.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined)
           throw error
         }
       })
-      return { extractDir, manifestPath, extractedFresh, releaseExtractDir }
+      return { extractDir, manifestPath, releaseExtractDir }
     } catch (error) {
       releaseExtractDir()
       throw error
@@ -928,6 +932,7 @@ export class ArkmeDesktopMiniAppRuntime {
     if (s) {
       await new Promise<void>((resolve) => s.close(() => resolve()))
     }
+    this.bundleCacheOwnerLease.release()
   }
 
   /**
@@ -1555,7 +1560,7 @@ export class ArkmeDesktopMiniAppRuntime {
     }
     const artifactSha256 = resolved.artifact_sha256!.toLowerCase()
     const shaPrefix = artifactSha256.slice(0, 12)
-    const { extractDir, manifestPath, extractedFresh, releaseExtractDir } = await this.ensureCachedBundleExtracted({
+    const { extractDir, manifestPath, releaseExtractDir } = await this.ensureCachedBundleExtracted({
       dirName: `${extensionId}-${version}-${shaPrefix}`,
       artifactUrl: resolved.artifact_url,
       ...(resolved.artifact_headers ? { artifactHeaders: resolved.artifact_headers } : {}),
@@ -1943,7 +1948,6 @@ export class ArkmeDesktopMiniAppRuntime {
       ...(pendingCapabilityUpgrades !== undefined ? { pendingCapabilityUpgrades } : {}),
       permissions: normalizedPermissions,
     }, input.conversationContext ? { excludeFromLatest: true } : undefined)
-    this.scheduleCachePruneAfterOpen(extractedFresh)
     return summary
     } finally {
       releaseExtractDir()
@@ -2033,7 +2037,7 @@ export class ArkmeDesktopMiniAppRuntime {
       throw new Error(`无效的系统组件版本号：${version}`)
     }
     const shaPrefix = artifactSha256.slice(0, 12)
-    const { extractDir, manifestPath, extractedFresh, releaseExtractDir } = await this.ensureCachedBundleExtracted({
+    const { extractDir, manifestPath, releaseExtractDir } = await this.ensureCachedBundleExtracted({
       dirName: `sys-${slug}-${extensionId}-${version}-${shaPrefix}`,
       artifactUrl: resolved.artifact_url,
       ...(resolved.artifact_headers ? { artifactHeaders: resolved.artifact_headers } : {}),
@@ -2113,7 +2117,6 @@ export class ArkmeDesktopMiniAppRuntime {
       ...(launchParams ? { launchParams } : {}),
       permissions: normalizedPermissions,
     }, { excludeFromLatest: true })
-    this.scheduleCachePruneAfterOpen(extractedFresh)
     if (!summary.grantsConfirmed) {
       const autoGrants: DesktopMiniAppGrantInput[] = normalizedPermissions
         .filter((p) => p.required || p.scope === expectedScope)

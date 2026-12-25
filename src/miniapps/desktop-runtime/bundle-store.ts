@@ -1,5 +1,5 @@
-import { createPublicKey, verify as verifySignature } from 'node:crypto'
-import { mkdirSync, realpathSync, writeFileSync } from 'node:fs'
+import { createPublicKey, randomBytes, verify as verifySignature } from 'node:crypto'
+import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import * as fsp from 'node:fs/promises'
 import path from 'node:path'
 import {
@@ -43,6 +43,119 @@ export function resolveBundleCacheDir(cacheDir: string, cacheOwner?: string): st
     throw new Error(`小程序缓存宿主目录越界：${cacheOwner}`)
   }
   return resolved
+}
+
+export interface BundleCacheOwnerLease {
+  bundleCacheDir: string
+  isEphemeral: boolean
+  release: () => void
+}
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === 'EPERM'
+  }
+}
+
+/**
+ * Acquires a lightweight PID-lease lock for `<cacheDir>/bundles-<cacheOwner>` so two live
+ * processes sharing the same `cacheOwner` never evict each other's unpacked bundles.
+ * - Single live owner: uses the canonical `<cacheDir>/bundles-<cacheOwner>` directory.
+ * - Stale lock (`ESRCH`): reclaims the dead lock once and inherits the canonical directory.
+ * - Concurrent live owner: falls back to an isolated ephemeral directory cleaned up on `close()`.
+ */
+export function acquireBundleCacheOwner(cacheDir: string, cacheOwner?: string): BundleCacheOwnerLease {
+  const baseDir = path.resolve(cacheDir)
+  if (cacheOwner === undefined) {
+    return { bundleCacheDir: baseDir, isEphemeral: false, release: () => {} }
+  }
+  const owner = cacheOwner.trim()
+  if (!CACHE_OWNER_RE.test(owner)) {
+    throw new Error(`无效的小程序缓存宿主标识：${cacheOwner}`)
+  }
+  const canonicalDir = path.resolve(baseDir, `bundles-${owner}`)
+  if (path.dirname(canonicalDir) !== baseDir) {
+    throw new Error(`小程序缓存宿主目录越界：${cacheOwner}`)
+  }
+  const lockPath = path.join(baseDir, `.gc-owner-${owner}.lock`)
+  const token = randomBytes(8).toString('hex')
+  const payload = JSON.stringify({ pid: process.pid, startedAt: Date.now(), token })
+
+  const tryAcquireLock = (): boolean => {
+    mkdirSync(baseDir, { recursive: true })
+    let fd: number | undefined
+    try {
+      fd = openSync(lockPath, 'wx', 0o600)
+      writeFileSync(fd, payload, 'utf8')
+      return true
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'EEXIST') return false
+      throw error
+    } finally {
+      if (fd !== undefined) {
+        try { closeSync(fd) } catch { /* ignore */ }
+      }
+    }
+  }
+
+  let acquired = false
+  try {
+    acquired = tryAcquireLock()
+    if (!acquired) {
+      let stale = false
+      try {
+        const raw = JSON.parse(readFileSync(lockPath, 'utf8')) as { pid?: unknown }
+        if (typeof raw?.pid === 'number' && Number.isInteger(raw.pid) && raw.pid > 0 && !isProcessAlive(raw.pid)) {
+          stale = true
+        }
+      } catch {
+        // Lock may be mid-write by a concurrent creator; treat as contended rather than stealing it.
+      }
+      if (stale) {
+        try { unlinkSync(lockPath) } catch { /* ignore */ }
+        acquired = tryAcquireLock()
+      }
+    }
+  } catch {
+    acquired = false
+  }
+
+  if (acquired) {
+    let released = false
+    const release = (): void => {
+      if (released) return
+      released = true
+      process.off('exit', release)
+      try {
+        const raw = JSON.parse(readFileSync(lockPath, 'utf8')) as { token?: unknown }
+        if (raw?.token === token) {
+          unlinkSync(lockPath)
+        }
+      } catch {
+        // Already removed or replaced by a newer owner.
+      }
+    }
+    process.once('exit', release)
+    return { bundleCacheDir: canonicalDir, isEphemeral: false, release }
+  }
+
+  const ephemeralDir = path.resolve(baseDir, `bundles-${owner}-ephemeral-${process.pid}-${randomBytes(6).toString('hex')}`)
+  let released = false
+  const release = (): void => {
+    if (released) return
+    released = true
+    process.off('exit', release)
+    try {
+      rmSync(ephemeralDir, { recursive: true, force: true })
+    } catch {
+      // Best-effort cleanup of this instance's isolated directory.
+    }
+  }
+  process.once('exit', release)
+  return { bundleCacheDir: ephemeralDir, isEphemeral: true, release }
 }
 
 export function resolveCacheExtractDir(cacheDir: string, dirName: string): string {
@@ -174,9 +287,26 @@ export async function pruneCacheDirectories(options: {
     sizeBytes: number
   }
   const managed: CandidateEntry[] = []
+  const leftoverTrashPaths: string[] = []
   for (const entry of entries) {
     if (signal?.aborted) {
       return { removed: [], remainingEntries: managed.length, remainingBytes: managed.reduce((s, i) => s + i.sizeBytes, 0), deferredDueToProtection: false, aborted: true }
+    }
+    if (entry.name.startsWith('.evict-')) {
+      const trashCandidate = path.resolve(baseDir, entry.name)
+      if (!trashCandidate.startsWith(basePrefix) || path.dirname(trashCandidate) !== baseDir) continue
+      try {
+        const tStat = await fsp.lstat(trashCandidate)
+        if (tStat.isDirectory() && !tStat.isSymbolicLink()) {
+          const tReal = await fsp.realpath(trashCandidate)
+          if (tReal.startsWith(basePrefix) && path.dirname(tReal) === baseDir) {
+            leftoverTrashPaths.push(tReal)
+          }
+        }
+      } catch {
+        // Trash entry disappeared; ignore.
+      }
+      continue
     }
     if (!CACHE_BUNDLE_DIR_RE.test(entry.name)) continue
     const resolvedPath = path.resolve(baseDir, entry.name)
@@ -208,6 +338,17 @@ export async function pruneCacheDirectories(options: {
     })
   }
 
+  for (const trashPath of leftoverTrashPaths) {
+    if (signal?.aborted) {
+      return { removed: [], remainingEntries: managed.length, remainingBytes: managed.reduce((s, i) => s + i.sizeBytes, 0), deferredDueToProtection: false, aborted: true }
+    }
+    try {
+      await fsp.rm(trashPath, { recursive: true, force: true })
+    } catch {
+      // Retry on the next GC sweep.
+    }
+  }
+
   let remainingEntries = managed.length
   let remainingBytes = managed.reduce((sum, item) => sum + item.sizeBytes, 0)
   if (remainingEntries <= maxEntries && remainingBytes <= maxBytes) {
@@ -228,6 +369,7 @@ export async function pruneCacheDirectories(options: {
 
   const runWithLock = options.withEntryLock ?? (async <T>(_p: string, work: () => Promise<T>) => await work())
   const removed: string[] = []
+  const pendingTrashPaths: string[] = []
   let aborted = false
   for (const candidate of evictable) {
     if (signal?.aborted) {
@@ -235,6 +377,7 @@ export async function pruneCacheDirectories(options: {
       break
     }
     if (remainingEntries <= maxEntries && remainingBytes <= maxBytes) break
+    let movedTrashPath: string | undefined
     try {
       await runWithLock(candidate.resolvedPath, async () => {
         if (signal?.aborted) {
@@ -251,13 +394,34 @@ export async function pruneCacheDirectories(options: {
         if (!checkStat.isDirectory() || checkStat.isSymbolicLink()) return
         const checkReal = await fsp.realpath(candidate.resolvedPath)
         if (!checkReal.startsWith(basePrefix) || path.dirname(checkReal) !== baseDir) return
-        await fsp.rm(checkReal, { recursive: true, force: true })
+        if (signal?.aborted) {
+          aborted = true
+          return
+        }
+        // Atomically move out of bundle namespace before recursive delete so crashes never leave partial 404 bundles.
+        const trashPath = path.join(baseDir, `.evict-${randomBytes(6).toString('hex')}`)
+        await fsp.rename(checkReal, trashPath)
+        movedTrashPath = trashPath
         removed.push(candidate.name)
         remainingEntries -= 1
         remainingBytes = Math.max(0, remainingBytes - candidate.sizeBytes)
       })
     } catch {
       // Best-effort removal; keep quota accounting accurate and continue with older candidates.
+    }
+    if (movedTrashPath) {
+      pendingTrashPaths.push(movedTrashPath)
+    }
+  }
+  for (const trashPath of pendingTrashPaths) {
+    if (signal?.aborted) {
+      aborted = true
+      break
+    }
+    try {
+      await fsp.rm(trashPath, { recursive: true, force: true })
+    } catch {
+      // Leftover `.evict-*` dir will be swept on the next GC run.
     }
   }
   const stillOverQuota = remainingEntries > maxEntries || remainingBytes > maxBytes

@@ -997,7 +997,14 @@ export async function executeHandleBridgeCallWithSession(
       if (clean === '') return undefined
       const existingToken = session.archiveMediaRefToToken.get(clean)
       if (existingToken) {
-        return `./_media/${existingToken}`
+        const existingEntry = session.archiveMediaRefs.get(existingToken)
+        if (existingEntry) {
+          // Refresh LRU recency so reused handles are never evicted by new entries in the same batch.
+          session.archiveMediaRefs.delete(existingToken)
+          session.archiveMediaRefs.set(existingToken, existingEntry)
+          return `./_media/${existingToken}`
+        }
+        session.archiveMediaRefToToken.delete(clean)
       }
       const token = `archive_${randomBytes(16).toString('hex')}`
       if (session.archiveMediaRefs.size >= 512) {

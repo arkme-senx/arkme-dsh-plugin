@@ -351,7 +351,7 @@ export function createDesktopChatArchiveBridge(
                 const hay = `${asStr(c.name)} ${asStr(c.remark)} ${asStr(c.nickname)}`.toLowerCase()
                 if (!hay.includes(keyword)) continue
               }
-              matched.push(rewriteMediaFields(c))
+              matched.push(c)
             }
             upstreamHasMore = Boolean(res.hasMore && res.nextCursor)
             scanCursor = res.nextCursor ?? ''
@@ -362,9 +362,10 @@ export function createDesktopChatArchiveBridge(
               truncated = true
             }
           }
+          const finalItems = matched.map(rewriteMediaFields)
           return {
-            items: matched,
-            total: matched.length,
+            items: finalItems,
+            total: finalItems.length,
             has_more: upstreamHasMore,
             ...(upstreamHasMore && scanCursor ? { next_cursor: scanCursor } : {}),
             ...(truncated ? { truncated: true } : {}),
@@ -414,7 +415,7 @@ export function createDesktopChatArchiveBridge(
             const raw = res.messages ?? []
             for (const m of raw) {
               if (asStr(m.content).toLowerCase().includes(kw) || asStr(m.senderName).toLowerCase().includes(kw)) {
-                matched.push(rewriteMediaFields(m))
+                matched.push(m)
               }
             }
             upstreamHasMore = Boolean(res.hasMore && res.nextCursor)
@@ -427,7 +428,7 @@ export function createDesktopChatArchiveBridge(
             }
           }
           return {
-            items: matched,
+            items: matched.map(rewriteMediaFields),
             has_more: upstreamHasMore,
             ...(upstreamHasMore && scanCursor ? { next_cursor: scanCursor } : {}),
             ...(truncated ? { truncated: true } : {}),
