@@ -590,6 +590,92 @@ import {
   type ArkmeRecordInputCaptureResult,
 } from './record-input-capture.js'
 export { ArkmeTimelineDetailDrawer, arkmeTimelineDetailSenderText } from './ArkmeNoteDetails.js'
+import { CopyLinkDetailDrawer, type ArkmeCopyLinkDetailState } from './CopyLinkDetailDrawer.js'
+import {
+  ARKME_NOTIFICATION_BLOCKING_OVERLAY_SELECTOR,
+  ARKME_NOTIFICATION_OVERLAY_OBSERVER_TIMEOUT_MILLIS,
+  observeArkmeNotificationBlockingOverlayChanges,
+  arkmeNotificationBlockingOverlayPresent,
+  arkmeNotificationConversationPanelMatches,
+  takeArkmeNotificationSurfaceCommit,
+} from './notification-overlay-guard.js'
+export {
+  ARKME_NOTIFICATION_BLOCKING_OVERLAY_SELECTOR,
+  ARKME_NOTIFICATION_OVERLAY_OBSERVER_TIMEOUT_MILLIS,
+  observeArkmeNotificationBlockingOverlayChanges,
+  arkmeNotificationBlockingOverlayPresent,
+  arkmeNotificationConversationPanelMatches,
+  takeArkmeNotificationSurfaceCommit,
+} from './notification-overlay-guard.js'
+import {
+  arkmeAuthView,
+  arkmeAuthenticatedAccountChanged,
+  arkmeAuthenticatedAccountKey,
+  arkmeLoginNeedsPhoneBinding,
+  arkmeShouldBeginWechat,
+  useArkmeAuthFlow,
+  type ArkmeAuthView,
+} from './use-arkme-auth-flow.js'
+export {
+  arkmeAuthView,
+  arkmeAuthenticatedAccountChanged,
+  arkmeLoginNeedsPhoneBinding,
+  arkmeShouldBeginWechat,
+  type ArkmeAuthView,
+} from './use-arkme-auth-flow.js'
+import {
+  aiPolishStatus,
+  ArkmeMemberJoinNotice,
+  ArkmeMemberLeaveNotice,
+  arkmeConversationJoinEventsInLoadedWindow,
+  arkmeMemberJoinDisplayName,
+  arkmeMemberJoinTimeLabel,
+  arkmeMessageSelectionAnchor,
+  arkmeShouldToggleMessageSelectFromRowClick,
+  arkmeSourceShowsMessageAvatars,
+  ArkmeTimelineAgentSourceBadge,
+  arkmeTimelineAvatarRef,
+  ArkmeTimelineMessageHeader,
+  arkmeTimelineMessageName,
+  arkmeTimelineOccurrenceKey,
+  ArkmeTimelineSelfTopicBadge,
+  arkmeTimelineSelfTopicPresentation,
+  arkmeTimelineSelfTopicSource,
+  arkmeTimelineSenderName,
+  arkmeVisibleMemberJoinInvitees,
+  isSameDayConversationNotice,
+} from './conversation-row-helpers.js'
+export {
+  aiPolishStatus,
+  ArkmeMemberJoinNotice,
+  ArkmeMemberLeaveNotice,
+  arkmeConversationJoinEventsInLoadedWindow,
+  arkmeMemberJoinDisplayName,
+  arkmeMemberJoinTimeLabel,
+  arkmeShouldToggleMessageSelectFromRowClick,
+  arkmeSourceShowsMessageAvatars,
+  ArkmeTimelineAgentSourceBadge,
+  arkmeTimelineAvatarRef,
+  ArkmeTimelineMessageHeader,
+  arkmeTimelineMessageName,
+  arkmeTimelineOccurrenceKey,
+  ArkmeTimelineSelfTopicBadge,
+  arkmeTimelineSelfTopicPresentation,
+  arkmeTimelineSelfTopicSource,
+  arkmeTimelineSenderName,
+  arkmeVisibleMemberJoinInvitees,
+} from './conversation-row-helpers.js'
+import { ConversationRowOverlayStore } from './conversation-row-overlay-store.js'
+import {
+  ConversationMessageRow,
+  type ArkmeConversationDisplayRow,
+  type ConversationRowActions,
+} from './ConversationMessageRow.js'
+import {
+  ArkmeConversationComposer,
+  type ArkmeComposerAsyncScope,
+  type ArkmeConversationComposerHandle,
+} from './ArkmeConversationComposer.js'
 
 const ARKME_RECORD_REEDIT_AUTOSAVE_MILLIS = 10_000
 const ARKME_RECORD_REEDIT_HIGHLIGHT_MILLIS = 3_000
@@ -613,8 +699,6 @@ export interface ArkmeSurfaceProps {
   /** Whether the visible surface owns foreground requests, timers and polling. */
   active?: boolean
 }
-
-export type ArkmeAuthView = 'login' | 'content'
 
 const EMPTY_SELF_SOURCES: readonly ArkmeSourceItem[] = []
 
@@ -642,35 +726,6 @@ export function arkmeShouldDismissAnchoredMenu(
   trigger: Pick<Node, 'contains'> | null,
 ): boolean {
   return target !== null && menu?.contains(target) !== true && trigger?.contains(target) !== true
-}
-
-export function arkmeShouldToggleMessageSelectFromRowClick(target: EventTarget | null): boolean {
-  return !(typeof Element !== 'undefined' && target instanceof Element && target.closest('[data-arkme-select-check]') !== null)
-}
-
-function AgentAssistantIcon({ size = 12 }: { size?: number }) {
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="2 1.4 12 12"
-      fill="none"
-      xmlns="http://www.w3.org/2000/svg"
-      data-arkme-agent-source-icon="assistant"
-    >
-      <path d="M3.25 6.72C3.25 5.67 3.67 4.78 4.38 4.18L4.25 2.7C4.22 2.4 4.57 2.22 4.82 2.42L6.2 3.5C6.76 3.33 7.37 3.24 8 3.24C8.63 3.24 9.24 3.33 9.8 3.5L11.18 2.42C11.43 2.22 11.78 2.4 11.75 2.7L11.62 4.18C12.33 4.78 12.75 5.67 12.75 6.72V8.78C12.75 11.11 10.63 12.76 8 12.76C5.37 12.76 3.25 11.11 3.25 8.78V6.72Z" fill="#FFFDF4" stroke="#252525" strokeWidth="0.7" strokeLinejoin="round" />
-      <path d="M4.38 4.18L4.25 2.7C4.22 2.4 4.57 2.22 4.82 2.42L6.2 3.5C6.55 3.4 6.93 3.32 7.32 3.28C7.26 4.12 7.28 4.79 7.16 5.42C7.04 6.1 6.84 6.65 6.68 7.18C6.5 7.78 6.13 8.19 5.57 8.35C4.75 8.58 3.9 8.23 3.26 7.67V6.72C3.26 5.67 3.67 4.78 4.38 4.18Z" fill="#252525" />
-      <path d="M8.68 3.28C9.07 3.32 9.45 3.4 9.8 3.5L11.18 2.42C11.43 2.22 11.78 2.4 11.75 2.7L11.62 4.18C12.33 4.78 12.74 5.67 12.74 6.72V7.84C12.12 8.38 11.29 8.63 10.51 8.34C9.9 8.11 9.5 7.66 9.34 7.08C9.19 6.54 8.97 5.99 8.84 5.34C8.72 4.72 8.74 4.08 8.68 3.28Z" fill="#252525" />
-      <ellipse cx="5.92" cy="6.76" rx="0.66" ry="0.72" fill="#FFFDF4" />
-      <ellipse cx="10.08" cy="6.76" rx="0.66" ry="0.72" fill="#FFFDF4" />
-      <ellipse cx="5.98" cy="6.7" rx="0.32" ry="0.43" fill="#252525" />
-      <ellipse cx="10.14" cy="6.7" rx="0.32" ry="0.43" fill="#252525" />
-      <circle cx="5.86" cy="6.46" r="0.14" fill="#FFFDF4" />
-      <circle cx="10.02" cy="6.46" r="0.14" fill="#FFFDF4" />
-      <path d="M7.58 8.24C7.8 8.09 8.2 8.09 8.42 8.24C8.54 8.32 8.51 8.49 8.38 8.56L8 8.75L7.62 8.56C7.49 8.49 7.46 8.32 7.58 8.24Z" fill="#EFA7A2" />
-      <path d="M8 8.76V8.92M8 8.92C7.83 9.1 7.55 9.08 7.34 8.9M8 8.92C8.17 9.1 8.45 9.08 8.66 8.9" stroke="#252525" strokeWidth="0.44" strokeLinecap="round" />
-    </svg>
-  )
 }
 
 const colors = {
@@ -959,69 +1014,9 @@ const styles: Record<string, CSSProperties> = {
   loginBody: { flex: 1, minHeight: 0, overflowY: 'auto' },
 }
 
-export function arkmeAuthView(auth: ArkmeAuthSnapshot | undefined): ArkmeAuthView {
-  return auth?.status === 'authenticated' ? 'content' : 'login'
-}
-
-export function arkmeLoginNeedsPhoneBinding(auth: ArkmeAuthSnapshot | undefined): boolean {
-  return auth?.status === 'binding-required'
-}
-
-export function arkmeAuthenticatedAccountChanged(
-  previous: ArkmeAuthSnapshot | undefined,
-  next: ArkmeAuthSnapshot,
-): boolean {
-  return next.status === 'authenticated'
-    && (previous?.status !== 'authenticated' || previous.userId !== next.userId || previous.environment !== next.environment)
-}
-
-function arkmeAuthenticatedAccountKey(auth: ArkmeAuthSnapshot | undefined): string | undefined {
-  return auth?.status === 'authenticated' ? `${auth.environment}:${String(auth.userId)}` : undefined
-}
-
 export function arkmeArkoSurfaceKey(auth: ArkmeAuthSnapshot | undefined): number | 'authenticated' | 'logged-out' {
   if (auth?.status !== 'authenticated') return 'logged-out'
   return auth.userId ?? 'authenticated'
-}
-
-export function ArkmeTimelineAgentSourceBadge({ item }: { item: ArkmeTimelineItem }) {
-  if (item.agentSource === undefined) return null
-  return <span style={styles.agentSource} data-arkme-agent-source={item.agentSource.kind}>
-    <span style={styles.agentSourceIcon} aria-hidden><AgentAssistantIcon size={12} /></span>
-    <span style={styles.agentSourceText}>{item.agentSource.label}</span>
-  </span>
-}
-
-export function arkmeTimelineSelfTopicSource(
-  item: ArkmeTimelineItem,
-  sources: readonly ArkmeSourceItem[],
-): ArkmeSourceItem | undefined {
-  const topic = item.selfTopic
-  if (topic === undefined) return undefined
-  const resolved = sources.find(source => source.kind === 'topic' && source.topicHierarchyKey === topic.topicHierarchyKey)
-  if (resolved !== undefined) return resolved
-  if (topic.sourceRef === undefined || topic.title === undefined) return undefined
-  return {
-    sourceRef: topic.sourceRef,
-    kind: 'topic',
-    displayName: topic.title,
-    activeAtMillis: 0,
-    unreadCount: 0,
-  }
-}
-
-export function arkmeTimelineSelfTopicPresentation(
-  item: ArkmeTimelineItem,
-  currentSource: ArkmeSourceItem | undefined,
-  sources: readonly ArkmeSourceItem[],
-): { topic: ArkmeSourceItem; displayLabel?: string } | undefined {
-  if (currentSource?.kind !== 'send_to_self' && currentSource?.kind !== 'topic') return undefined
-  const topic = arkmeTimelineSelfTopicSource(item, sources)
-  if (topic === undefined) return undefined
-  if (currentSource.kind === 'topic' && (topic.sourceRef === currentSource.sourceRef
-    || topic.topicHierarchyKey !== undefined && topic.topicHierarchyKey === currentSource.topicHierarchyKey)) return undefined
-  const displayLabel = arkmeTopicPathNames(topic, sources).join(' / ') || topic.displayName
-  return { topic, displayLabel }
 }
 
 type ArkmeDetailBackTarget = ConversationRecordTarget & {
@@ -1032,49 +1027,6 @@ type ArkmeDetailBackTarget = ConversationRecordTarget & {
 type ArkmePendingExtensionParentDetail =
   | { revision: number; kind: 'push'; from: ArkmeDetailBackTarget }
   | { revision: number; kind: 'restore'; stack: ArkmeDetailBackTarget[] }
-
-export function ArkmeTimelineSelfTopicBadge({
-  topic,
-  displayLabel,
-  onSelect,
-}: {
-  topic: ArkmeSourceItem
-  displayLabel?: string
-  onSelect: (source: ArkmeSourceItem) => void
-}) {
-  const label = displayLabel?.trim() || topic.displayName
-  return <button data-arkme-feedback="neutral"
-    type="button"
-    data-arkme-self-topic-badge={label}
-    aria-label={`查看主题「${label}」`}
-    title={label}
-    style={styles.selfTopicBadge}
-    onClick={event => {
-      event.stopPropagation()
-      onSelect(topic)
-    }}
-  ><ArkmeTopicSourceIcon size={13} /><span style={styles.selfTopicBadgeText}>{label}</span><span aria-hidden style={styles.selfTopicBadgeChevron}>›</span>
-  </button>
-}
-
-export function arkmeShouldBeginWechat(
-  auth: ArkmeAuthSnapshot | undefined,
-  authView: ArkmeAuthView,
-  loginMode: ArkmeLoginMode,
-  agreed: boolean,
-  qr: string,
-  qrRequestStarted: boolean,
-  ownsQrLogin = true,
-): boolean {
-  return ownsQrLogin
-    && authView === 'login'
-    && auth !== undefined
-    && ['logged-out', 'expired'].includes(auth.status)
-    && loginMode === 'wechat'
-    && agreed
-    && qr === ''
-    && !qrRequestStarted
-}
 
 function errorMessage(error: unknown): string {
   if (error instanceof ArkmeClientError) return sanitizeSelfFeedErrorMessage(error.body.code, error.body.message)
@@ -1096,19 +1048,10 @@ function relatedQuickNoteReferenceExpired(error: unknown): boolean {
   return error instanceof ArkmeClientError && error.body.code === 'related-quick-note-ref-expired'
 }
 
-function qrDataUrl(content: string): string {
-  const qr = qrcode(0, 'M'); qr.addData(content); qr.make(); return qr.createDataURL(6, 12)
-}
-
 export { arkmeMessageCopyText } from './message-copy-text.js'
 
 export function arkmeTimelineMessageActionRef(item: ArkmeTimelineItem): string {
   return item.messageActionRef?.trim() ?? ''
-}
-
-export function arkmeTimelineOccurrenceKey(item: ArkmeTimelineItem): string {
-  const opaqueKey = item.timelineItemKey?.trim() ?? ''
-  return opaqueKey === '' ? `item:${item.itemUid}` : opaqueKey
 }
 
 const ARKME_MESSAGE_ACTION_MENU_LABELS = ['复制', '复制链接', '延展', '多选', '转发'] as const
@@ -1242,66 +1185,9 @@ function arkmeForwardTargetMeta(source: ArkmeSourceItem): string {
   }
 }
 
-export function arkmeConversationJoinEventsInLoadedWindow(
-  events: readonly ArkmeConversationMemberJoinEvent[],
-  items: readonly ArkmeTimelineItem[],
-  hasMore: boolean,
-): ArkmeConversationMemberJoinEvent[] {
-  if (!hasMore) return [...events]
-  if (items.length === 0) return []
-  const oldestLoadedMillis = Math.min(...items.map(item => item.sendAtMillis).filter(value => value > 0))
-  if (!Number.isFinite(oldestLoadedMillis)) return []
-  return events.filter(event => event.occurredAtMillis >= oldestLoadedMillis)
-}
-
-export function arkmeMemberJoinDisplayName(person: ArkmeConversationMemberJoinPerson, maxCount: number): string {
-  if (person.isSelf) return '你'
-  const normalized = person.displayName.replace(/[\u0000-\u001F\u007F]/g, ' ').replace(/\s+/g, ' ').trim()
-  const characters = [...new Intl.Segmenter('zh-CN', { granularity: 'grapheme' }).segment(normalized)]
-    .map(item => item.segment)
-  if (characters.length <= maxCount) return normalized
-  return `${characters.slice(0, maxCount).join('')}...`
-}
-
-export function arkmeMemberJoinTimeLabel(value: number, nowMillis = Date.now()): string {
-  const dayOffset = -arkmeDayDelta(value, nowMillis)
-  const time = timeLabel(value)
-  if (dayOffset === 0) return time
-  if (dayOffset === 1) return tr("昨天 {v0}", { v0: time })
-  if (dayOffset === 2) return tr("前天 {v0}", { v0: time })
-  const day = arkmeDayKey(value)
-  return `${day.slice(5, 7)}月${day.slice(8, 10)}日 ${time}`
-}
-
-export function arkmeVisibleMemberJoinInvitees(
-  event: Pick<ArkmeConversationMemberJoinEvent, 'invitees'>,
-): ArkmeConversationMemberJoinPerson[] {
-  if (event.invitees.length <= 2) return [...event.invitees]
-  const visible = event.invitees.slice(0, 2)
-  if (visible.some(person => person.isSelf)) return visible
-  const self = event.invitees.find(person => person.isSelf)
-  if (self !== undefined) visible[visible.length - 1] = self
-  return visible
-}
-
 export function arkmeSourceDestinationLabel(source: ArkmeSourceItem | undefined): string {
   return source === undefined ? tr("发给自己")
     : arkmeTopicDisplayName(source.displayName, source.kind === 'topic' ? source.topicKind : undefined)
-}
-
-function arkmeComposerPlaceholderTargetForSource(
-  source: ArkmeSourceItem | undefined,
-  currentMemberCount: number,
-): ArkmeComposerPlaceholderTarget {
-  if (source === undefined || source.kind === 'send_to_self'
-    || source.kind === 'default_category' || source.kind === 'topic') return { kind: 'record' }
-  if (source.kind === 'private_chat') return { kind: 'private_chat', displayName: source.displayName }
-  const memberCount = arkmeComposerGroupMemberCount(currentMemberCount, source.groupAvatar?.memberCount)
-  return {
-    kind: 'group_chat',
-    displayName: source.displayName,
-    ...(memberCount === undefined ? {} : { memberCount }),
-  }
 }
 
 export interface ArkmeAccountSelfSourcesResolution {
@@ -1441,13 +1327,6 @@ interface ArkmeTimelineViewState {
   commitRevision?: number | undefined
 }
 
-interface ArkmeComposerAsyncScope {
-  accountKey: string | undefined
-  sourceKey: string
-  draftKey: string | undefined
-  generation: number
-}
-
 function arkmeRecordReeditFailure(caught: unknown): Pick<ArkmeRecordReeditComposerState, 'error' | 'conflict'> {
   const code = caught instanceof ArkmeClientError ? caught.body.code : undefined
   return {
@@ -1514,170 +1393,8 @@ export function arkmeRealtimeDeltaCoversTimelineGap(
   return true
 }
 
-export function aiPolishStatus(item: ArkmeTimelineItem): string {
-  switch (item.aiPolish?.state) {
-    case 'polishing': return 'AI润色中...'
-    case 'polished': return '✨已润色'
-    case 'kept_original': return '保持原文'
-    case 'failed': return '润色失败 · 重试'
-    default: return ''
-  }
-}
-
-export function arkmeTimelineSenderName(item: Pick<ArkmeTimelineItem, 'senderName' | 'isMe' | 'avatarSnapshot' | 'senderNameSnapshot'>, profile?: ArkmeUserProfile): string {
-  if (!item.isMe || profile === undefined) return item.senderName
-  if (item.avatarSnapshot === true) {
-    return item.senderNameSnapshot === true
-      ? item.senderName
-      : profile.nickname.trim() || profile.displayName.trim() || item.senderName
-  }
-  return profile.displayName.trim() || profile.nickname.trim() || item.senderName
-}
-
-export function arkmeTimelineAvatarRef(item: ArkmeTimelineItem, profile?: Pick<ArkmeUserProfile, 'avatarRef'>): string | undefined {
-  const itemAvatarRef = item.avatarRef?.trim()
-  if (itemAvatarRef !== undefined && itemAvatarRef !== '') return itemAvatarRef
-  if (item.avatarSnapshot === true) return undefined
-  if (!item.isMe) return undefined
-  const profileAvatarRef = profile?.avatarRef.trim()
-  return profileAvatarRef === '' ? undefined : profileAvatarRef
-}
-
-type ArkmeMessageSelectionAnchor = 'avatar' | 'card-center'
-
-/** Selection placement follows the visible business object instead of assuming every row owns an avatar. */
-function arkmeMessageSelectionAnchor(
-  item: Pick<ArkmeTimelineItem, 'sharedRecording'>,
-): ArkmeMessageSelectionAnchor {
-  return item.sharedRecording === undefined ? 'avatar' : 'card-center'
-}
-
-/** Every conversation timeline shows avatars, including the aggregate and personal topic views. */
-export function arkmeSourceShowsMessageAvatars(source: ArkmeSourceItem | undefined): boolean {
-  if (source === undefined) return false
-  return isArkmeSelfWorkspaceSource(source) || source.kind === 'private_chat' || source.kind === 'group_chat'
-}
-
-export function ArkmeMemberJoinNotice(props: {
-  rowId: string
-  systemRef?: string | undefined
-  event: ArkmeTimelineMemberJoinEvent
-  membersByRef: ReadonlyMap<string, ArkmeConversationMemberItem>
-  startsGroup?: boolean
-  onOpenMember: (member: ArkmeConversationMemberItem) => void
-}) {
-  const visibleInvitees = arkmeVisibleMemberJoinInvitees(props.event)
-  const inviteeMaxCount = visibleInvitees.length > 1 ? 10 : 14
-  const renderPerson = (person: ArkmeConversationMemberJoinPerson, maxCount: number, key: string) => {
-    const member = person.memberRef === undefined ? undefined : props.membersByRef.get(person.memberRef)
-    const rawName = (person.displayName ?? '').trim()
-    const memberName = (member?.displayName ?? '').trim()
-    const resolvedPerson = !person.isSelf
-      && (rawName === '' || rawName === '群成员' || rawName === '成员')
-      && memberName !== '' && memberName !== '群成员' && memberName !== '成员'
-      ? { ...person, displayName: memberName }
-      : person
-    const label = arkmeMemberJoinDisplayName(resolvedPerson, maxCount)
-    return member === undefined
-      ? <span key={key} style={{ color: arkmeTheme.info, fontWeight: 500 }}>{label}</span>
-      : <button key={key} type="button" style={styles.memberJoinLink}
-        aria-label={tr("查看 {v0}", { v0: label })} onClick={() => { props.onOpenMember(member) }}>{label}</button>
-  }
-  return <li
-    data-arkme-conversation-row={props.rowId}
-    data-arkme-system-anchor-ref={props.systemRef}
-    data-arkme-member-join-event={props.event.eventId}
-    data-arkme-member-join-group-start={props.startsGroup === false ? 'false' : 'true'}
-    style={{ ...styles.memberJoinNotice, marginTop: props.startsGroup === false ? 20 : 26 }}
-  >
-    <div style={styles.memberJoinTime}>{arkmeMemberJoinTimeLabel(props.event.occurredAtMillis)}</div>
-    <div style={styles.memberJoinLine}>
-      {props.event.action !== 'join' && <>
-        {renderPerson(props.event.inviter, 14, 'inviter')}
-        <span>{` ${props.event.action === 'direct_add' ? tr("添加") : tr("邀请")} `}</span>
-      </>}
-      {visibleInvitees.map((person, index) => <Fragment key={`${person.memberRef ?? person.displayName}:${index}`}>
-        {index > 0 && <span>、</span>}
-        {renderPerson(person, inviteeMaxCount, `invitee:${person.memberRef ?? person.displayName}:${index}`)}
-      </Fragment>)}
-      {props.event.invitees.length > 2 && <span>{`等${String(props.event.invitees.length)}人`}</span>}
-      <span> {tr("加入群聊")}</span>
-    </div>
-  </li>
-}
-
-export function ArkmeMemberLeaveNotice(props: { rowId:string; systemRef?: string | undefined; event:ArkmeMemberEvent; onOpen:(event:ArkmeMemberEvent)=>void }) {
-  const label = arkmeMemberJoinDisplayName({displayName:props.event.displayName,isSelf:false},14)
-  return <li data-arkme-conversation-row={props.rowId} data-arkme-system-anchor-ref={props.systemRef} data-arkme-member-leave-event={props.event.eventId}
-    style={{...styles.memberJoinNotice,marginTop:26}}>
-    <div style={styles.memberJoinTime}>{arkmeMemberJoinTimeLabel(props.event.occurredAtMillis)}</div>
-    <div style={styles.memberJoinLine}>
-      <button type="button" style={styles.memberJoinLink} aria-label={tr("查看 {v0}", { v0: label })} onClick={() => { props.onOpen(props.event) }}>{label}</button>
-      <span> {tr("退出了群聊")}</span>
-    </div>
-  </li>
-}
-
-export function arkmeTimelineMessageName(
-  item: Pick<ArkmeTimelineItem, 'senderName' | 'isMe' | 'selfRole' | 'avatarSnapshot' | 'senderNameSnapshot'>,
-  profile?: ArkmeUserProfile,
-  member?: Pick<ArkmeConversationMemberItem, 'displayName'>,
-): string {
-  const memberDisplayName = member?.displayName.trim()
-  return item.selfRole?.name ?? (memberDisplayName && memberDisplayName !== '群成员' ? memberDisplayName : arkmeTimelineSenderName(item, profile))
-}
-
-export function ArkmeTimelineMessageHeader({
-  item,
-  profile,
-  member,
-}: {
-  item: Pick<ArkmeTimelineItem, 'senderKind' | 'senderName' | 'isMe' | 'selfRole' | 'avatarSnapshot' | 'senderNameSnapshot'>
-  profile?: ArkmeUserProfile
-  member?: Pick<ArkmeConversationMemberItem, 'displayName'>
-}) {
-  const senderName = arkmeTimelineMessageName(item, profile, member)
-  return <span style={styles.messageHeader}>
-    {item.senderKind === 'bot' ? <ArkmeBotSenderName name={senderName} /> : <span style={styles.sender}>{senderName}</span>}
-  </span>
-}
-
-function isSameDayConversationNotice(row: { kind: string; occurredAtMillis: number; recall?: RecalledTimelineMessage }, at: number) {
-  return row.kind === 'notice' && row.recall === undefined && dayKey(row.occurredAtMillis) === dayKey(at)
-}
-
 function normalizedEpochMillis(value: number): number {
   return value > 0 && value < 100_000_000_000 ? value * 1000 : value
-}
-
-function forwardDateLabel(value: number): string {
-  const millis = normalizedEpochMillis(value)
-  if (millis <= 0) return ''
-  const [year, month, day] = arkmeDayKey(millis).split('-').map(Number)
-  return `${year}年${month}月${day}日`
-}
-
-function forwardShortTimeLabel(value: number): string {
-  const millis = normalizedEpochMillis(value)
-  if (millis <= 0) return ''
-  const wall = arkmeWallClockIso(millis)
-  return `${wall.slice(5, 7)}月${wall.slice(8, 10)}日 ${wall.slice(11, 16)}`
-}
-
-function forwardFullTimeLabel(value: number): string {
-  const millis = normalizedEpochMillis(value)
-  if (millis <= 0) return ''
-  return arkmeWallClockIso(millis).slice(0, 19).replace('T', ' ')
-}
-
-function copyLinkDetailDateRange(items: readonly Pick<ArkmeMessageCopyLinkSnapshotItem, 'sendAtMillis'>[]): string {
-  const timestamps = items.map(item => normalizedEpochMillis(item.sendAtMillis)).filter(value => value > 0)
-  if (timestamps.length === 0) return ''
-  const start = Math.min(...timestamps)
-  const end = Math.max(...timestamps)
-  const startText = forwardDateLabel(start)
-  const endText = forwardDateLabel(end)
-  return startText === endText ? startText : tr("{v0} 至 {v1}", { v0: startText, v1: endText })
 }
 
 function copyLinkShareUrl(shareWebsite: string, sid: string): string {
@@ -1759,266 +1476,7 @@ function ArkmeSearchIcon() {
   </svg>
 }
 
-type ArkmeCopyLinkDetailState =
-  | { sid: string; status: 'loading' }
-  | { sid: string; status: 'ready'; detail: ArkmeMessageCopyLinkResolveResult }
-  | { sid: string; status: 'error'; message: string }
-
-function copyLinkSnapshotSenderName(item: ArkmeMessageCopyLinkSnapshotItem): string {
-  const sender = item.senderDisplayName.trim()
-  if (sender !== '') return sender
-  return item.sourceKind === 'agent_message' ? 'Agent' : '未知用户'
-}
-
-function CopyLinkRecordAvatar({ item, size = 46 }: { item: ArkmeMessageCopyLinkSnapshotItem; size?: number }) {
-  const name = copyLinkSnapshotSenderName(item)
-  const avatar = item.senderAvatarUrl?.trim() ?? ''
-  const sizedStyle = { ...styles.copyLinkDetailPlaceholderAvatar, width: size, height: size }
-  if (item.sourceKind === 'dsh_native') return <span role="img" aria-label="DeepSeek Harness 头像" style={sizedStyle}><DeepSeekLogoMark style={{ width: size, height: size, color: arkmeTheme.accent, opacity: 1 }} /></span>
-  if (/^(https?:|data:|blob:)/iu.test(avatar)) {
-    return <span style={sizedStyle} aria-hidden><img src={avatar} alt="" draggable={false} style={styles.copyLinkDetailAvatarImage} /></span>
-  }
-  if (avatar !== '') {
-    return <ArkmeUserAvatar avatarRef={avatar} size={size} label={tr("分享快记头像")} />
-  }
-  return <span style={sizedStyle} aria-hidden>{[...name][0] ?? '?'}</span>
-}
-
-function copyLinkSnapshotTimelineItem(item: ArkmeMessageCopyLinkSnapshotItem, index: number): ArkmeTimelineItem {
-  const avatar = item.senderAvatarUrl?.trim() ?? ''
-  return {
-    itemUid: `copy-link:${String(index)}:${String(item.sendAtMillis)}`,
-    senderName: copyLinkSnapshotSenderName(item),
-    isMe: false,
-    sendAtMillis: item.sendAtMillis,
-    title: item.title,
-    textContent: item.textContent,
-    textFormat: item.textFormat ?? 'plain',
-    status: 1,
-    templateKind: item.templateKind,
-    displayKind: item.displayKind,
-    ...(item.contentBlocks === undefined ? {} : { contentBlocks: item.contentBlocks }),
-    ...(item.mediaUnavailable ? { mediaUnavailable: true } : {}),
-    ...(avatar !== '' && !/^(https?:|data:|blob:)/iu.test(avatar) ? { avatarRef: avatar } : {}),
-  }
-}
-
-function CopyLinkDetailDrawer({
-  state,
-  onClose,
-  onRetry,
-  onShare,
-  draft,
-  onDraftChange,
-  onSendDraft,
-  sendBusy,
-  sendDisabled,
-  sendError,
-  shareWebsite,
-}: {
-  state: ArkmeCopyLinkDetailState
-  onClose: () => void
-  onRetry: () => void
-  onShare: () => void
-  draft: string
-  onDraftChange: (value: string) => void
-  onSendDraft: () => void
-  sendBusy: boolean
-  sendDisabled: boolean
-  sendError: string
-  shareWebsite: string
-}) {
-  useArkmeLocale()
-  const panelRef = useRef<HTMLElement>(null)
-  const resize = useResizableNoteDetail(panelRef)
-  const detail = state.status === 'ready' ? state.detail : undefined
-  const recording = detail?.items.length === 1 ? detail.items[0] : undefined
-  const segments = recording?.structuredContent?.longRecordingSegments
-  const title = recording && segments?.length
-    ? recordingShareTitle(recording.senderDisplayName, segments.length)
-    : detail?.displayTitle.trim() || '快记详情'
-  const subtitle = detail === undefined ? '' : copyLinkDetailDateRange(detail.items)
-  const generatedAt = detail === undefined ? '' : forwardFullTimeLabel(detail.generatedAtMillis)
-  const shareDisabled = state.status !== 'ready'
-  const renderSingleRecord = (item: ArkmeMessageCopyLinkSnapshotItem) => {
-    const snapshot = copyLinkSnapshotTimelineItem(item, 0)
-    return <div style={styles.copyLinkDetailRecord}>
-      <TeamRepresentationAvatar value={item.representation}><CopyLinkRecordAvatar item={item} /></TeamRepresentationAvatar>
-      <div style={styles.copyLinkDetailRecordMeta}>
-        <span style={styles.copyLinkDetailRecordSender}>{copyLinkSnapshotSenderName(item)}</span>
-        {forwardShortTimeLabel(item.sendAtMillis) !== '' && <span style={styles.copyLinkDetailRecordTime}>{forwardShortTimeLabel(item.sendAtMillis)}</span>}
-      </div>
-      <div style={styles.copyLinkDetailRecordContent}>
-        <CopyLinkSnapshotContent item={item} snapshot={snapshot} shareWebsite={shareWebsite} />
-      </div>
-    </div>
-  }
-  const renderMultiRecord = (item: ArkmeMessageCopyLinkSnapshotItem, index: number) => {
-    const snapshot = copyLinkSnapshotTimelineItem(item, index)
-    return <div key={`${String(index)}:${String(item.sendAtMillis)}:${copyLinkSnapshotSenderName(item)}`} style={styles.copyLinkDetailMultiRow}>
-      <TeamRepresentationAvatar value={item.representation}><CopyLinkRecordAvatar item={item} size={36} /></TeamRepresentationAvatar>
-      <div style={styles.copyLinkDetailMultiContent}>
-        <span style={styles.copyLinkDetailRecordSender}>{copyLinkSnapshotSenderName(item)}</span>
-        {forwardShortTimeLabel(item.sendAtMillis) !== '' && <span style={styles.copyLinkDetailRecordTime}>{forwardShortTimeLabel(item.sendAtMillis)}</span>}
-        <CopyLinkSnapshotContent item={item} snapshot={snapshot} shareWebsite={shareWebsite} />
-        {item.mediaItems.length > 0 && <p style={styles.copyLinkDetailContentLabel}>
-          {item.mediaItems.map(media => media.fileName.trim()).filter(value => value !== '').slice(0, 2).join('、')}
-        </p>}
-      </div>
-    </div>
-  }
-  const renderExtensionItem = (item: ArkmeMessageCopyLinkExtensionItem) => {
-    const snapshot = copyLinkSnapshotTimelineItem(item, 0)
-    return <div key={item.recordUid} style={styles.copyLinkDetailExtensionItem}>
-      <TeamRepresentationAvatar value={item.representation}><CopyLinkRecordAvatar item={item} size={36} /></TeamRepresentationAvatar>
-      <div style={{ minWidth: 0 }}>
-        <div style={styles.copyLinkDetailExtensionHead}>
-          <span style={styles.copyLinkDetailExtensionSender}>{copyLinkSnapshotSenderName(item)}</span>
-          {forwardShortTimeLabel(item.sendAtMillis) !== '' && <span style={styles.copyLinkDetailExtensionTime}>{forwardShortTimeLabel(item.sendAtMillis)}</span>}
-        </div>
-        <div style={styles.copyLinkDetailExtensionContent}>
-          <CopyLinkSnapshotContent item={item} snapshot={snapshot} shareWebsite={shareWebsite} />
-        </div>
-      </div>
-    </div>
-  }
-  const extensionItems = detail?.recordContext?.extensions ?? []
-  const extensionCount = Math.max(detail?.recordContext?.extensionCount ?? 0, extensionItems.length)
-  const showExtensions = extensionCount > 0 || extensionItems.length > 0
-  return <aside ref={panelRef} style={{ ...styles.copyLinkDetailPanel, ...resize.style }} aria-label={tr("快记分享链接详情")} data-arkme-copy-link-detail="true">
-    {resize.handle}
-    <ArkmeRightPanelHeader title={title} subtitle={subtitle} onClose={onClose}
-      actions={<button data-arkme-feedback="neutral" type="button" className="arkme-right-panel-header-button"
-        style={{ ...styles.copyLinkDetailHeaderButton, width: 30, height: 30, marginTop: -3, opacity: shareDisabled ? .38 : 1, cursor: shareDisabled ? 'default' : 'pointer' }}
-        disabled={shareDisabled} aria-label={tr("分享快记链接")} onClick={onShare}><ArkmeForwardSubmitIcon /></button>} />
-    {segments?.length && state.status === 'ready' ? <RecordingFavoriteAction sid={state.sid} /> : null}
-    {state.status === 'loading' && <div role="status" style={styles.copyLinkDetailStatus}>{tr("正在加载链接内容...")}</div>}
-    {state.status === 'error' && <div role="alert" style={styles.copyLinkDetailStatus}>
-      <div style={styles.copyLinkDetailError}>
-        <span>{state.message}</span>
-        <button data-arkme-feedback="neutral" type="button" style={styles.copyLinkDetailRetry} onClick={onRetry}>{tr("重试")}</button>
-      </div>
-    </div>}
-    {detail !== undefined && <div style={styles.copyLinkDetailBody}>
-      {detail.items.length === 1
-        ? renderSingleRecord(detail.items[0]!)
-        : <div style={styles.copyLinkDetailMultiList}>{detail.items.map(renderMultiRecord)}</div>}
-      <div style={styles.copyLinkDetailDivider} aria-hidden />
-      {showExtensions && <>
-        <div style={styles.copyLinkDetailExtensionTitle}>{tr("共")}{extensionCount}{tr("条延展")}</div>
-        {extensionItems.length > 0 && <div style={styles.copyLinkDetailExtensionList}>{extensionItems.map(renderExtensionItem)}</div>}
-      </>}
-    </div>}
-    {detail !== undefined && <footer style={styles.copyLinkDetailFooter}>
-      {generatedAt !== '' && <div style={styles.copyLinkDetailGeneratedAt}>{tr("此链接生成时间：")}{generatedAt}</div>}
-      <div className="arkme-detail-extension-input-bar" style={styles.copyLinkDetailInputArea}>
-        <div className="arkme-detail-extension-input-shell" style={styles.copyLinkDetailInputBar}>
-          <span aria-hidden style={styles.copyLinkDetailInputIcon}><FileTextIcon size={18} /></span>
-          <textarea
-            style={styles.copyLinkDetailInput}
-            value={draft}
-            placeholder={tr("记录此刻想法...")}
-            aria-label={tr("记录此刻想法")}
-            disabled={sendBusy}
-            rows={1}
-            maxLength={20000}
-            onChange={event => { onDraftChange(event.target.value) }}
-            onKeyDown={event => {
-              if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
-                event.preventDefault()
-                if (!sendDisabled) onSendDraft()
-              }
-            }}
-          />
-          <ArkmeComposerSendButton
-            ariaLabel={sendBusy ? tr("发送中") : tr("发送延展")}
-            disabled={sendDisabled}
-            onClick={onSendDraft}
-          />
-        </div>
-        {sendError !== '' && <div role="alert" style={styles.copyLinkDetailSendError}>{sendError}</div>}
-      </div>
-    </footer>}
-  </aside>
-}
-
-export const ARKME_NOTIFICATION_BLOCKING_OVERLAY_SELECTOR = [
-  '[data-arkme-notification-blocking-overlay="true"]',
-  '[data-arkme-web-login-dialog="true"]',
-].join(', ')
-export const ARKME_NOTIFICATION_OVERLAY_OBSERVER_TIMEOUT_MILLIS = 30_000
-
-interface ArkmeNotificationOverlayObserver {
-  observe(target: Node, options: MutationObserverInit): void
-  disconnect(): void
-}
-
-export function observeArkmeNotificationBlockingOverlayChanges(
-  target: Node,
-  onChange: () => void,
-  options: {
-    createObserver?(callback: () => void): ArkmeNotificationOverlayObserver
-    setTimer?(callback: () => void, delay: number): ReturnType<typeof setTimeout>
-    clearTimer?(timer: ReturnType<typeof setTimeout>): void
-  } = {},
-): () => void {
-  const observer = (options.createObserver ?? (callback => new MutationObserver(callback)))(onChange)
-  const schedule = options.setTimer ?? ((callback, delay) => setTimeout(callback, delay))
-  const cancel = options.clearTimer ?? (timer => { clearTimeout(timer) })
-  let stopped = false
-  const stop = () => {
-    if (stopped) return
-    stopped = true
-    observer.disconnect()
-    cancel(timeout)
-  }
-  observer.observe(target, { childList: true, subtree: true })
-  const timeout = schedule(stop, ARKME_NOTIFICATION_OVERLAY_OBSERVER_TIMEOUT_MILLIS)
-  return stop
-}
-
-export function arkmeNotificationBlockingOverlayPresent(
-  scope: Pick<Document, 'querySelector'>,
-): boolean {
-  return scope.querySelector(ARKME_NOTIFICATION_BLOCKING_OVERLAY_SELECTOR) !== null
-}
-
-export function arkmeNotificationConversationPanelMatches(
-  panel: Pick<HTMLElement, 'getAttribute'> | null,
-  activeConversation: boolean,
-  sourceIdentity: string,
-  targetIdentity: string,
-): boolean {
-  return activeConversation
-    && sourceIdentity === targetIdentity
-    && panel?.getAttribute('data-arkme-active-conversation-identity') === targetIdentity
-}
-
-export function takeArkmeNotificationSurfaceCommit({
-  store,
-  revision,
-  targetIdentity,
-  activeConversation,
-  sourceIdentity,
-  panel,
-  documentScope,
-}: {
-  store: ArkmeNotificationActivationStore
-  revision: number
-  targetIdentity: string
-  activeConversation: boolean
-  sourceIdentity: string
-  panel: Pick<HTMLElement, 'getAttribute'> | null
-  documentScope: Pick<Document, 'querySelector'>
-}): ArkmeNotificationActivationSnapshot | undefined {
-  const current = store.getSnapshot()
-  if (current.revision !== revision || current.source === undefined
-    || arkmeSourceIdentityKey(current.source) !== targetIdentity
-    || !arkmeNotificationConversationPanelMatches(panel, activeConversation, sourceIdentity, targetIdentity)
-    || arkmeNotificationBlockingOverlayPresent(documentScope)) return undefined
-  if (!current.surfaceCommitted && !store.markSurfaceCommitted(revision)) return undefined
-  return store.takeReady(revision)
-}
+let nextComposerAsyncScopeGeneration = 0
 
 export function ArkmeSurface({
   t = defaultArkmeLoginTranslate,
@@ -2146,21 +1604,19 @@ export function ArkmeSurface({
 
   const conversationKey = source === undefined ? '' : arkmeSourceIdentityKey(source)
   const notificationActivationRevision = ui.notificationActivationRevision ?? 0
-  const [dictationBusy, setDictationBusy] = useState(false)
   const activeConversation = active && ui.calendarOpen !== true && source !== undefined
   const activeConversationRef = useRef(activeConversation)
-  activeConversationRef.current = activeConversation
+  useLayoutEffect(() => { activeConversationRef.current = activeConversation }, [activeConversation])
   const { markdownQuickNotesEnabled, backgroundSoundSupported, backgroundSoundCapabilityKnown,
     backgroundSoundEligibilityReason, backgroundSoundCaptureEnabled, backgroundSoundMicrophonePermission } =
       useArkmeRecordInputPolicy(authenticatedAccountKey, authenticatedUserId, activeConversation)
   const conversationOverlayKey = `${activeConversation ? 'active' : 'inactive'}:${conversationKey}:notification-${String(notificationActivationRevision)}`
-  const conversationOverlayScopeRef = useRef({ key: conversationOverlayKey, generation: 0 })
-  if (conversationOverlayScopeRef.current.key !== conversationOverlayKey) {
-    conversationOverlayScopeRef.current = {
-      key: conversationOverlayKey,
-      generation: conversationOverlayScopeRef.current.generation + 1,
-    }
-  }
+  const conversationOverlayScope = useMemo(
+    () => ({ key: conversationOverlayKey, token: Symbol('conversation-overlay-scope') }),
+    [conversationOverlayKey],
+  )
+  const conversationOverlayScopeRef = useRef(conversationOverlayScope)
+  useLayoutEffect(() => { conversationOverlayScopeRef.current = conversationOverlayScope }, [conversationOverlayScope])
   const chatDelta = useSyncExternalStore(
     activeConversation ? arkmeChatTimelineDelta.subscribe : NOOP_SUBSCRIBE,
     () => activeConversation ? arkmeChatTimelineDelta.getSnapshotForSource(conversationKey) : EMPTY_CHAT_DELTA_SNAPSHOT,
@@ -2252,26 +1708,16 @@ export function ArkmeSurface({
   useConversationDraftPresence(activeConversation ? composerDraftKey : undefined)
   const directAdmission = useDirectMessageAdmission(authenticatedAccountKey, source,
     activeConversation && source?.directMessageAdmissionApplicable === true)
-  const composerAsyncScopeRef = useRef<ArkmeComposerAsyncScope>({
-    accountKey: undefined,
-    sourceKey: '',
-    draftKey: undefined,
-    generation: 0,
-  })
-  const composerAsyncScope = composerAsyncScopeRef.current
-  if (composerAsyncScope.accountKey !== authenticatedAccountKey
-    || composerAsyncScope.sourceKey !== conversationKey
-    || composerAsyncScope.draftKey !== composerDraftKey) {
-    composerAsyncScopeRef.current = {
-      accountKey: authenticatedAccountKey,
-      sourceKey: conversationKey,
-      draftKey: composerDraftKey,
-      generation: composerAsyncScope.generation + 1,
-    }
-  }
-  const captureComposerAsyncScope = (): ArkmeComposerAsyncScope => ({ ...composerAsyncScopeRef.current })
-  const renderedComposerAsyncScope = captureComposerAsyncScope()
-  const sameComposerAsyncScope = (expected: ArkmeComposerAsyncScope): boolean => {
+  const composerAsyncScope = useMemo<ArkmeComposerAsyncScope>(() => ({
+    accountKey: authenticatedAccountKey,
+    sourceKey: conversationKey,
+    draftKey: composerDraftKey,
+    generation: ++nextComposerAsyncScopeGeneration,
+  }), [authenticatedAccountKey, conversationKey, composerDraftKey])
+  const composerAsyncScopeRef = useRef<ArkmeComposerAsyncScope>(composerAsyncScope)
+  useLayoutEffect(() => { composerAsyncScopeRef.current = composerAsyncScope }, [composerAsyncScope])
+  const captureComposerAsyncScope = useCallback((): ArkmeComposerAsyncScope => ({ ...composerAsyncScopeRef.current }), [])
+  const sameComposerAsyncScope = useCallback((expected: ArkmeComposerAsyncScope): boolean => {
     const current = composerAsyncScopeRef.current
     return activeConversationRef.current
       && current.accountKey === expected.accountKey
@@ -2279,20 +1725,11 @@ export function ArkmeSurface({
       && current.draftKey === expected.draftKey
       && current.generation === expected.generation
       && arkmeAuthenticatedAccountKey(arkmeAuthStore.getSnapshot().auth) === expected.accountKey
-  }
-  const composerDraft = useSyncExternalStore(
-    activeConversation ? arkmeComposerDraftStore.subscribe : NOOP_SUBSCRIBE,
-    () => activeConversation ? arkmeComposerDraftStore.get(composerDraftKey) : arkmeComposerDraftStore.get(undefined),
-    () => arkmeComposerDraftStore.get(undefined),
-  )
-  const draft = composerDraft.text
-  const attachments = composerDraft.attachments
-  const [composerInputFocused, setComposerInputFocused] = useState(false)
-  const [composerShowsInputTime, setComposerShowsInputTime] = useArkmeComposerInputTimePreference()
-  const composerExtensionTarget = composerDraft.extensionTarget
+  }, [])
+  const composerHandleRef = useRef<ArkmeConversationComposerHandle>(null)
+  const [composerOverlayOpen, setComposerOverlayOpen] = useState(false)
   const [messageMarkStorage, setMessageMarkStorage] = useState<'local' | 'cloud'>('cloud')
   const messageUnderlines = useMessageUnderlines(`${authenticatedAccountKey}:${conversationKey}`, activeConversation && source && (sourceIsChat || isArkmeSelfWorkspaceSource(source)) ? source.sourceRef : undefined, authenticatedUserId, undefined, messageMarkStorage)
-  const quoteReplySupport = useQuoteReplySupport(`${authenticatedAccountKey}:${conversationKey}`, source?.sourceRef, !!composerExtensionTarget?.quote, sourceIsChat ? '回复' : '延展')
   const { composer: recordReeditComposer, composerRef: recordReeditComposerRef, setComposer: setRecordReeditComposer,
     updateCandidate: updateRecordReeditCandidate, activateScope: activateRecordReeditScope,
     findCandidate: findRecordReeditCandidate, detachCandidate: detachRecordReeditCandidate } = useRecordReeditEditors()
@@ -2448,36 +1885,8 @@ export function ArkmeSurface({
     recordInputCaptureOwner.activate()
     return () => { recordInputCaptureOwner.deactivate() }
   }, [recordInputCaptureOwner])
-  const visibleComposerText = activeRecordReeditComposer?.textContent ?? (directAdmission.blocked ? '' : draft)
-  const visibleComposerAttachments = activeRecordReeditComposer === undefined ? attachments
-    : activeRecordReeditComposer.attachments.map(attachment => {
-      const block = arkmeRecordReeditAttachmentBlock(attachment)
-      return block === undefined ? attachment : { ...attachment, previewUrl: arkmeContentMediaUrl(block) }
-    })
-  const composerTextLength = Array.from(visibleComposerText).length
-  const composerHasUserContent = composerTextLength > 0
-    || visibleComposerAttachments.length > 0
-  const composerStatsVisible = composerInputFocused || composerHasUserContent
   const recordInputCaptureDraftKey = activeRecordReeditComposer === undefined ? composerDraftKey
     : `record-reedit:${authenticatedAccountKey}:${conversationKey}:${activeRecordReeditComposer.item.itemUid}`
-  const composerInputStartedAtMillis = recordInputCaptureOwner.getStartedAtMillis(recordInputCaptureDraftKey)
-  useEffect(() => {
-    recordInputCaptureOwner.sync({
-      draftKey: recordInputCaptureDraftKey,
-      isActive: !directAdmission.blocked && activeConversation
-        && composerInputFocused && arkmeSourceSupportsRecordInputCapture(source?.kind),
-      hasUserContent: composerHasUserContent,
-    })
-  }, [directAdmission.blocked, activeConversation, activeRecordReeditComposer, backgroundSoundEligibilityReason, backgroundSoundSupported, recordInputCaptureDraftKey, composerHasUserContent, composerInputFocused, recordInputCaptureOwner, source?.kind])
-  const syncComposerUserInput = useCallback((hasUserContent: boolean) => {
-    recordInputCaptureOwner.sync({
-      draftKey: recordInputCaptureDraftKey,
-      isActive: !directAdmission.blocked && activeConversation
-        && composerInputFocused && arkmeSourceSupportsRecordInputCapture(source?.kind),
-      hasUserContent,
-    })
-    if (hasUserContent) recordInputCaptureOwner.beginUserInput(recordInputCaptureDraftKey)
-  }, [directAdmission.blocked, activeConversation, activeRecordReeditComposer, backgroundSoundEligibilityReason, backgroundSoundSupported, recordInputCaptureDraftKey, composerInputFocused, recordInputCaptureOwner, source?.kind])
   const surfaceRef = useRef<HTMLDivElement>(null)
   const panelRef = useRef<HTMLElement>(null)
   const bodyRef = useRef<HTMLDivElement>(null)
@@ -2487,11 +1896,8 @@ export function ArkmeSurface({
   const sentinelRef = useRef<HTMLDivElement>(null)
   const newerSentinelRef = useRef<HTMLDivElement>(null)
   const composerRef = useRef<HTMLDivElement>(null)
-  const composerResize = useResizableComposer(composerRef, activeConversation ? composerDraftKey : undefined, bodyRef)
   const textareaRef = useRef<ArkmeRichComposerHandle>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
-
-  const addMenuTriggerRef = useRef<HTMLButtonElement>(null)
   const selfTopicCreateRef = useRef<ArkmeTopicCreateOpener | undefined>()
   const [activeTopicDissolve, setActiveTopicDissolveState] = useState<ArkmeTopicDissolveTask>()
   const activeTopicDissolveRef = useRef<ArkmeTopicDissolveTask>()
@@ -2774,13 +2180,7 @@ export function ArkmeSurface({
   const unreadLocateUserScrolledRef = useRef<{ scopeKey: string; scrolled: boolean }>({ scopeKey: '', scrolled: false })
   const unreadLocalPreviewAbortRef = useRef<AbortController | undefined>(undefined)
   const [longArticleCreating, setLongArticleCreating] = useState(false)
-  const [articlePickerScope, setArticlePickerScope] = useState<ArkmeComposerAsyncScope>()
   const articleDraftKey = composerArticleKey(authenticatedAccountKey, composerDraftKey)
-  const storedArticle = useComposerArticle(articleDraftKey)
-  const pendingArticle = activeRecordReeditComposer === undefined ? storedArticle : undefined
-  const articlePickerOpen = articlePickerScope !== undefined && sameComposerAsyncScope(articlePickerScope) && activeRecordReeditComposer === undefined
-  const [addMenuOpen, setAddMenuOpen] = useState(false)
-  const [resourcePicker, setResourcePicker] = useState<{ kind: 'file' | 'gallery'; scope: ArkmeComposerAsyncScope }>()
   const preparationJobs = useRef(new Map<string, Promise<boolean>>())
   const stageControllers = useRef(new Set<AbortController>())
   const backgroundDirectUploadCacheRef = useRef(new Map<string, ArkmeUploadedAsset[]>())
@@ -2789,7 +2189,6 @@ export function ArkmeSurface({
     return () => { backgroundDirectUploadCacheRef.current.clear() }
   }, [authenticatedAccountKey])
   const [preparingKeys, setPreparingKeys] = useState<Set<string>>(() => new Set())
-  const [draftPreview, setDraftPreview] = useState<ArkmeContentBlock>()
   const fileTasks = useArkmeFileSendTasks(source?.sourceRef, authenticatedUserId, activeConversation)
   const fileTasksRef = useRef(fileTasks)
   fileTasksRef.current = fileTasks
@@ -2817,10 +2216,8 @@ export function ArkmeSurface({
   }, [fileAdmissionScope, fileTasks.tasks, visibleFileAdmissions])
   const notifiedFileTasks = useRef(new Set<string>())
   const notifiedSupersededTasks = useRef(new Set<string>())
-  useEffect(() => { setDraftPreview(undefined) }, [authenticatedUserId])
   useEffect(() => () => { for (const controller of stageControllers.current) controller.abort() }, [authenticatedUserId])
   const [busy, setBusy] = useState(false)
-  const preparingFiles = arkmeAttachmentsPending(attachments)
   const preparingReeditFiles = activeRecordReeditComposer !== undefined
     && preparingKeys.has(arkmeRecordReeditPreparationKey(activeRecordReeditComposer))
   const composerFilesDisabled = activeRecordReeditComposer === undefined
@@ -2829,14 +2226,6 @@ export function ArkmeSurface({
       || activeRecordReeditComposer.loading || activeRecordReeditComposer.busy
   const composerTextDisabled = activeRecordReeditComposer === undefined ? composerFilesDisabled
     : activeRecordReeditComposer.busy || preparingReeditFiles
-  const composerFileAddingDisabled = composerFilesDisabled || activeRecordReeditComposer?.snapshot?.maxAttachments === 0
-  const messagePreparing = useMessagePreparing({
-    source, accountScope: authenticatedAccountKey,
-    enabled: activeConversation && activeRecordReeditComposer === undefined && !directAdmission.blocked,
-    focused: composerInputFocused,
-  })
-  // Transport is per message.  It must never lock the next draft while a previous
-  // message waits for the server, otherwise fast keyboard input is dropped.
   const archiveReadOnly = isArkmeDSHInputTopic(source) || isArkmeDSHInputTopic(selectedSource)
   const recordArchiveRevision = useSyncExternalStore(recordArchiveStore.subscribe, recordArchiveStore.getSnapshot, recordArchiveStore.getSnapshot)
   const activeTopicArchive = useArchiveState(activeConversation && source?.kind === 'topic' && !archiveReadOnly ? source.sourceRef : undefined)
@@ -2846,17 +2235,8 @@ export function ArkmeSurface({
     archivingRecordUidsRef.current.clear()
     setArchivingRecordUids(new Set())
   }, [authenticatedAccountKey, conversationKey])
-  useSyncExternalStore(conversationSending.subscribe, conversationSending.getRevision, conversationSending.getRevision)
-  const canSend = !dictationBusy && (activeRecordReeditComposer !== undefined || !composerExtensionTarget?.quote || quoteReplySupport.ready) && !conversationSending.has(composerDraftKey) && (activeRecordReeditComposer === undefined
-    ? !archiveReadOnly && !directAdmission.blocked && (pendingArticle ? !pendingArticle.sending : arkmeComposerCanSend(draft, attachments.length + (composerDraftKey !== undefined && preparingKeys.has(composerDraftKey) ? 1 : 0), preparingFiles))
-    : !activeRecordReeditComposer.busy
-      && !activeRecordReeditComposer.conflict
-      && !preparingReeditFiles
-      && (activeRecordReeditComposer.textContent.trim() !== ''
-        || activeRecordReeditComposer.attachments.length > 0 || activeRecordReeditComposer.snapshot?.hasVoice === true))
   const pendingComposerFocusDraftKeyRef = useRef<string>()
   const [compactNavigation, setCompactNavigation] = useState(false)
-  const [submitBusy, setSubmitBusy] = useState(false)
   const [loadingOlder, setLoadingOlder] = useState(false)
   const olderLoadRef = useRef({ preload: new ConversationHistoryPreload(), error: '' })
   const olderLoadError = olderLoadRef.current.error
@@ -2913,16 +2293,6 @@ export function ArkmeSurface({
       if (!await openComposerLongArticleWindow()) setLongArticleCreating(true)
     } catch (caught) { setError(errorMessage(caught)) }
   }
-  const [agreed, setAgreed] = useState(true)
-  const [loginMode, setLoginMode] = useState<ArkmeLoginMode>(initialAuth?.status === 'binding-required' ? 'phone' : 'jiwo')
-  const [phone, setPhone] = useState('')
-  const [smsCode, setSmsCode] = useState('')
-  const [smsCountdown, setSmsCountdown] = useState(0)
-  const [captchaId, setCaptchaId] = useState('')
-  const [testLoginEnabled, setTestLoginEnabled] = useState(false)
-  const [jiwoScanLoginEnabled, setJiwoScanLoginEnabled] = useState(false)
-  const [testUserId, setTestUserId] = useState('')
-  const [qr, setQr] = useState('')
   const conversationMemberSnapshot = useConversationMembers(authenticatedAccountKey, source, activeConversation)
   const conversationMembers = conversationMemberSnapshot.items
   const conversationJoinEvents = conversationMemberSnapshot.joinEvents
@@ -2938,30 +2308,6 @@ export function ArkmeSurface({
   const recallPolicyRevision = latestRecallPolicy?.kind === 'notice' && latestRecallPolicy.recallPolicy
     ? [latestRecallPolicy.eventId, latestRecallPolicy.recallPolicy.status, latestRecallPolicy.recallPolicy.version].join(':') : undefined
   useEffect(() => { setRecallPolicyOpen(false); setRecallDetail(undefined); setWorldDetail(undefined) }, [conversationKey, authenticatedAccountKey, activeConversation, hideSyncWindow])
-  // Member reads own their feedback in the member panel; they must not insert
-  // an unrelated banner into the message viewport or overwrite send failures.
-  const [mentionTrigger, setMentionTrigger] = useState<ArkmeComposerMentionTrigger>()
-  const mentionBots = useMentionBots(authenticatedAccountKey, source?.kind, source?.sourceRef, conversationKey, activeConversation, mentionTrigger !== undefined)
-  const [hashTagTrigger, setHashTagTrigger] = useState<ArkmeHashTagTrigger>()
-  const [hashTagMemory, setHashTagMemory] = useState<{ accountKey?: string; items: ArkmeRecordTagItem[] }>({ items: [] })
-  const hashTagItems = hashTagMemory.accountKey === authenticatedAccountKey ? hashTagMemory.items : []
-  const [hashTagLoading, setHashTagLoading] = useState(false)
-  const [hashTagError, setHashTagError] = useState(false)
-  const [hashTagRemote, setHashTagRemote] = useState<{ key: string; items: ArkmeRecordTagItem[] }>({ key: '', items: [] })
-  const hashTagRetryRef = useRef<() => void>()
-  const [hashTagCandidateIndex, setHashTagCandidateIndex] = useState(0)
-  const [hashTagRefreshRevision, setHashTagRefreshRevision] = useState(0)
-  const hashTagSuggestionListRef = useRef<HTMLDivElement | null>(null)
-  const activeHashTagStartRef = useRef<number>()
-  const dismissedHashTagStartRef = useRef<number>()
-  const hashTagActive = hashTagTrigger !== undefined
-  const hashTagQuery = hashTagTrigger?.query ?? ''
-  const hashTagSearchKey = JSON.stringify([authenticatedAccountKey, conversationKey, hashTagQuery])
-  useEffect(() => {
-    // Candidate memory belongs to an account, never to a conversation. Clear it
-    // only when the authenticated account changes or logs out.
-    setHashTagMemory({ ...(authenticatedAccountKey === undefined ? {} : { accountKey: authenticatedAccountKey }), items: [] })
-  }, [authenticatedAccountKey])
   const [memberMenu, setMemberMenu] = useState<{
     member: MemberActionTarget
     position: ArkmeMemberMenuPosition
@@ -2993,7 +2339,9 @@ export function ArkmeSurface({
   const [snapshot, setSnapshot] = useState<ArkmeMessageSnapshotDialogState>()
   const snapshotSessionSeqRef = useRef(0)
   const activeSnapshotSessionRef = useRef(0)
-  if (!activeConversation || snapshot === undefined) activeSnapshotSessionRef.current = 0
+  useEffect(() => {
+    if (!activeConversation || snapshot === undefined) activeSnapshotSessionRef.current = 0
+  }, [activeConversation, snapshot])
   const [messageReportTarget, setMessageReportTarget] = useState<{item:ArkmeTimelineItem;sourceRef:string}>()
   const [messageWithdrawalTarget, setMessageWithdrawalTarget] = useState<{
     item: ArkmeTimelineItem; sourceRef: string; notice?: ChatRecallNotice | undefined
@@ -3049,8 +2397,6 @@ export function ArkmeSurface({
     subscriptions: [],
     itemsByPackId: new Map(),
   })
-  const [stickerSuggestSending, setStickerSuggestSending] = useState(false)
-  const stickerSuggestSendingRef = useRef(false)
 
   useEffect(() => {
     if (stickerPackSuggestCacheRef.current.accountKey !== authenticatedAccountKey) {
@@ -3272,47 +2618,6 @@ export function ArkmeSurface({
     recentRecall.current = undefined
   }, [activeConversation, authenticatedAccountKey, conversationKey, source?.kind, source?.sourceRef, hideSyncWindow])
 
-  useEffect(() => {
-    if (!activeConversation || authenticatedAccountKey === undefined || authenticatedUserId === undefined || source === undefined || !hashTagActive) return
-    const controller = new AbortController()
-    const localItems = arkmeMergeHashTagSuggestions([], items)
-    setHashTagMemory(current => ({ accountKey: authenticatedAccountKey, items: arkmeReconcileHashTagSuggestionSnapshots(
-      current.accountKey === authenticatedAccountKey ? current.items : [], localItems,
-    ) }))
-    setHashTagRemote({ key: hashTagSearchKey, items: [] })
-    setHashTagError(false)
-    setHashTagLoading(true)
-    let inFlight = false
-    // Each query/account owns its controller. Even transports that
-    // ignore abort cannot publish an old response into the new candidate list.
-    const loadTags = () => {
-      if (inFlight || controller.signal.aborted) return
-      inFlight = true
-      setHashTagLoading(true)
-      setHashTagError(false)
-      void callArkme<ArkmeRecordTagList>('records.tags.list', {
-        query: hashTagQuery, limit: 100,
-      }, controller.signal).then(snapshot => {
-        if (controller.signal.aborted) return
-        setHashTagRemote({ key: hashTagSearchKey, items: snapshot.items })
-      }).catch(caught => {
-        if (controller.signal.aborted) return
-        setHashTagError(true)
-        console.warn('dsh-arkme: hashtag refresh failed', errorMessage(caught))
-      }).finally(() => {
-        inFlight = false
-        if (!controller.signal.aborted) setHashTagLoading(false)
-      })
-    }
-    hashTagRetryRef.current = loadTags
-    const timer = window.setTimeout(loadTags, 200)
-    return () => {
-      window.clearTimeout(timer)
-      controller.abort()
-      hashTagRetryRef.current = undefined
-    }
-  }, [activeConversation, authenticatedAccountKey, authenticatedUserId, conversationKey, hashTagActive, hashTagQuery, hashTagSearchKey, hashTagRefreshRevision, source?.sourceRef])
-
   useEffect(() => () => {
     if (messageActionStatusTimerRef.current !== undefined) window.clearTimeout(messageActionStatusTimerRef.current)
     if (forwardSuccessTimerRef.current !== undefined) window.clearTimeout(forwardSuccessTimerRef.current)
@@ -3385,10 +2690,6 @@ export function ArkmeSurface({
     }
   }, [highlightedTargetUid])
 
-  const qrRequestStartedRef = useRef(false)
-  const qrFlowRevisionRef = useRef(0)
-  const currentJiwoAttemptRef = useRef<string>()
-  const selectedLoginModeRef = useRef<ArkmeLoginMode>()
   const [viewportPersistence] = useState(() => new ConversationViewportPersistence(undefined, {
     read: (accountKey, surface, signal) => callArkme('conversation.viewport.read', { accountKey, surface }, signal),
     write: (accountKey, surface, entries) => callArkme('conversation.viewport.write', { accountKey, surface, entries }, AbortSignal.timeout(5000)),
@@ -3632,8 +2933,6 @@ export function ArkmeSurface({
   const forwardSubmissionScopeRef = useRef({ sending: false, commands:new Map<string,{fingerprint:string;recordUid:string;relationUid:string;sendAtMillis:number}>() })
   const copyLinkRefreshTimerRef = useRef<number>()
   const lastReadAckRef = useRef<{ queue: ConversationReadAckQueue; sequence: number; failed: boolean }>()
-  const bindingNotifiedUserIdRef = useRef<number | undefined>()
-  const ignoreStaleBindingAuthRef = useRef(false)
   useEffect(() => {
     if (activeConversation) return
     timelineGenerationRef.current += 1
@@ -3704,15 +3003,14 @@ export function ArkmeSurface({
       window.clearTimeout(forwardSuccessTimerRef.current)
       forwardSuccessTimerRef.current = undefined
     }
-    setDraftPreview(undefined)
+    composerHandleRef.current?.resetDraftPreview()
     setLongArticleCreating(false)
-    setArticlePickerScope(undefined)
+    composerHandleRef.current?.closePickers()
+    composerHandleRef.current?.clearRichTriggers()
     const reeditTarget = recordReeditComposerRef.current
     if (reeditTarget !== undefined) {
       persistRecordReeditBeforeContextExit(reeditTarget, () => !activeConversationRef.current)
     }
-    setAddMenuOpen(false)
-    setMentionTrigger(undefined)
     setRelatedMenuOpen(false)
     setRelatedPanelOpen(false)
     setRelatedDetail(undefined)
@@ -3901,79 +3199,42 @@ export function ArkmeSurface({
     return () => { observer.disconnect() }
   }, [active])
 
-  const acceptAuthSnapshot = useCallback((snapshot: ArkmeAuthSnapshot) => {
-    const previous = arkmeAuthStore.getSnapshot().auth
-    const accountChanged = arkmeAuthenticatedAccountChanged(previous, snapshot)
-    if (!arkmeAuthStore.acceptHostAuthSnapshot(snapshot)) return
-    if (snapshot.status === 'authenticated' || snapshot.status === 'binding-required') selectedLoginModeRef.current = undefined
-    if (snapshot.status === 'binding-required') {
-      setLoginMode('phone')
-      setAgreed(true)
-      setQr('')
-      setSmsCode('')
-      setError(t('error.binding.required'))
-      if (bindingNotifiedUserIdRef.current !== snapshot.userId) {
-        bindingNotifiedUserIdRef.current = snapshot.userId
-        arkmeUi.authChanged(false)
-      }
-      return
-    }
-    bindingNotifiedUserIdRef.current = undefined
-    if (snapshot.status !== 'authenticated') {
-      if (arkmeUi.getSnapshot().mode !== 'login') arkmeUi.authChanged(false)
-      return
-    }
-    if (accountChanged || arkmeUi.getSnapshot().mode === 'login') {
-      arkmeUi.authChanged(true, accountChanged)
-    }
-  }, [t])
-
-  useEffect(() => {
-    if (initialAuth === undefined) return
-    if (ignoreStaleBindingAuthRef.current && initialAuth.status !== 'logged-out') return
-    ignoreStaleBindingAuthRef.current = false
-    if (auth?.status === 'binding-required' && initialAuth.status === 'logged-out') return
-    acceptAuthSnapshot(initialAuth)
-  }, [acceptAuthSnapshot, auth?.status, initialAuth])
-  useEffect(() => {
-    if (authStoreSnapshot.auth === undefined) return
-    if (ignoreStaleBindingAuthRef.current && authStoreSnapshot.auth.status !== 'logged-out') return
-    ignoreStaleBindingAuthRef.current = false
-    if (auth?.status === 'binding-required' && authStoreSnapshot.auth.status === 'logged-out') return
-    acceptAuthSnapshot(authStoreSnapshot.auth)
-  }, [acceptAuthSnapshot, auth?.status, authStoreSnapshot.auth])
-  useEffect(() => {
-    if (authStoreSnapshot.config === undefined) return
-    setCaptchaId(authStoreSnapshot.config.captchaId)
-    setTestLoginEnabled(authStoreSnapshot.config.testLoginEnabled)
-    setJiwoScanLoginEnabled(authStoreSnapshot.config.jiwoScanLoginEnabled)
-    if (!phoneBindingRequired && (auth?.status === 'logged-out' || auth?.status === 'expired')) {
-      setLoginMode(arkmeConfiguredLoginMode(selectedLoginModeRef.current, authStoreSnapshot.config))
-    }
-  }, [auth?.status, authStoreSnapshot.config, phoneBindingRequired])
-  useEffect(() => {
-    if (authStoreSnapshot.error !== '' && authView === 'login') {
-      setError(arkmeStoredLoginErrorMessage(authStoreSnapshot.error, t))
-    }
-  }, [authStoreSnapshot.error, authView, t])
-
-  const refreshAuth = useCallback(async () => {
-    setBusy(true); setError('')
-    try {
-      const snapshot = await arkmeAuthStore.refresh()
-      const config = arkmeAuthStore.getSnapshot().config
-      acceptAuthSnapshot(snapshot)
-      if (config !== undefined) {
-        setCaptchaId(config.captchaId)
-        setTestLoginEnabled(config.testLoginEnabled)
-        setJiwoScanLoginEnabled(config.jiwoScanLoginEnabled)
-      }
-      if (!['authenticated', 'binding-required'].includes(snapshot.status)) {
-        setLoginMode(arkmeConfiguredLoginMode(selectedLoginModeRef.current, config))
-      }
-    } catch (caught) { setError(arkmeLoginErrorMessage(caught, t)) }
-    finally { setBusy(false) }
-  }, [acceptAuthSnapshot, t])
+  const {
+    agreed,
+    setAgreed,
+    loginMode,
+    phone,
+    setPhone,
+    smsCode,
+    setSmsCode,
+    smsCountdown,
+    testLoginEnabled,
+    jiwoScanLoginEnabled,
+    testUserId,
+    setTestUserId,
+    qr,
+    submitBusy,
+    passwordLogin,
+    refreshAuth,
+    beginWechat,
+    beginJiwo,
+    sendCode,
+    verifyCode,
+    testLogin,
+    cancelBinding,
+    changeLoginMode,
+  } = useArkmeAuthFlow({
+    initialAuth,
+    auth,
+    authStoreSnapshot,
+    authView,
+    phoneBindingRequired,
+    ownsQrLogin,
+    t,
+    busy,
+    setBusy,
+    setError,
+  })
 
   const loadRelatedPage = useCallback(async (
     month: string,
@@ -6458,12 +5719,12 @@ export function ArkmeSurface({
     if (arkmeUi.getSnapshot().conversationTarget?.revision !== pendingParent?.revision) {
       pendingExtensionParentDetailRef.current = undefined
     }
-    setDraftPreview(undefined)
+    composerHandleRef.current?.resetDraftPreview()
     setTimelineError(syncReset?.access === 'restricted' ? tr('你已无权查看此会话') : '')
     if (authenticated) setError('')
-    setLongArticleCreating(false); setAddMenuOpen(false)
-    setArticlePickerScope(undefined)
-    setMentionTrigger(undefined)
+    setLongArticleCreating(false)
+    composerHandleRef.current?.closePickers()
+    composerHandleRef.current?.clearRichTriggers()
     setRelatedMenuOpen(false)
     setRelatedPanelOpen(false)
     setRelatedDetail(undefined)
@@ -6955,19 +6216,23 @@ export function ArkmeSurface({
       || timelineStateKey !== conversationKey || timelineLoadingKey === conversationKey) return
     let cancelled = false
     let pending = false
+    let unchangedPolls = 0
     let timer: ReturnType<typeof setTimeout> | undefined
     let controller: AbortController | undefined
     const browserDocument = typeof document === 'undefined' ? undefined : document
+    const browserWindow = typeof window === 'undefined' ? undefined : window
     const foreground = () => browserDocument?.visibilityState !== 'hidden'
     const clearTimer = () => {
       if (timer !== undefined) clearTimeout(timer)
       timer = undefined
     }
+    const nextPollDelayMillis = () => (unchangedPolls <= 1 ? 3_000 : unchangedPolls === 2 ? 10_000 : 30_000)
     const refreshPresentation = async () => {
       if (cancelled || pending || !foreground()) return
       pending = true
       const request = new AbortController()
       controller = request
+      let changed = false
       try {
         const [settingsResult, noticesResult] = await Promise.allSettled([
           callArkme<ArkmeGroupAiPolishSnapshot>('source.ai-polish.settings', {
@@ -6981,37 +6246,49 @@ export function ArkmeSurface({
             const snapshot = settingsResult.value
             aiPolishSettingsRef.current = snapshot
             setAiPolishSettings(snapshot)
+            changed = true
           } else if (settingsResult.status === 'rejected' && source.accessKind === 'team_delegation'
             && isGroupAiPolishMembershipRequired(settingsResult.reason) && aiPolishSettingsRef.current !== undefined) {
             aiPolishSettingsRef.current = undefined
             setAiPolishSettings(undefined)
+            changed = true
           }
           if (noticesResult.status === 'fulfilled'
             && !sameStateValue(aiPolishNoticesRef.current, noticesResult.value)) {
             const notices = noticesResult.value
             aiPolishNoticesRef.current = notices
             setAiPolishNotices(notices)
+            changed = true
           }
+          unchangedPolls = changed ? 0 : unchangedPolls + 1
         }
       } catch {
         // Keep the last owner snapshot on a transient presentation read failure.
       } finally {
         if (controller === request) controller = undefined
         pending = false
-        if (!cancelled && foreground()) timer = setTimeout(() => { timer = undefined; void refreshPresentation() }, 3_000)
+        if (!cancelled && foreground()) timer = setTimeout(() => { timer = undefined; void refreshPresentation() }, nextPollDelayMillis())
       }
     }
-    const onVisibilityChange = () => {
-      if (foreground()) void refreshPresentation()
-      else { clearTimer(); controller?.abort() }
+    const onForegroundResume = () => {
+      if (foreground()) {
+        clearTimer()
+        unchangedPolls = 0
+        void refreshPresentation()
+      } else {
+        clearTimer()
+        controller?.abort()
+      }
     }
     void refreshPresentation()
-    browserDocument?.addEventListener('visibilitychange', onVisibilityChange)
+    browserDocument?.addEventListener('visibilitychange', onForegroundResume)
+    browserWindow?.addEventListener('focus', onForegroundResume)
     return () => {
       cancelled = true
       clearTimer()
       controller?.abort()
-      browserDocument?.removeEventListener('visibilitychange', onVisibilityChange)
+      browserDocument?.removeEventListener('visibilitychange', onForegroundResume)
+      browserWindow?.removeEventListener('focus', onForegroundResume)
     }
   }, [activeConversation, authenticated, conversationKey, timelineStateKey, timelineLoadingKey, source?.kind, source?.sourceRef, source?.accessKind])
 
@@ -7236,183 +6513,6 @@ export function ArkmeSurface({
   }, [activeConversation, authenticated, canPreemptBackgroundRefreshForNewer, conversationKey, timelineStateKey, loadNewerHistory,
     loadingNewer, newerCursor, canLoadNewer, newerHasMore, newerLoadFailed, knownLatestSequence, newerResumeRevision, ui.conversationTarget])
 
-  useEffect(() => {
-    if (smsCountdown <= 0) return
-    const timer = setTimeout(() => { setSmsCountdown(value => Math.max(0, value - 1)) }, 1000)
-    return () => { clearTimeout(timer) }
-  }, [smsCountdown])
-
-  useEffect(() => {
-    const ownsCurrentQrLogin = ownsQrLogin && ['jiwo', 'wechat'].includes(loginMode)
-    if (!ownsCurrentQrLogin || !agreed || auth?.status !== 'pending' || auth.attemptId === undefined) return
-    let stopped = false; let timer: ReturnType<typeof setTimeout>
-    const operation = loginMode === 'jiwo' ? 'auth.app.poll' : 'auth.poll'
-    const poll = async () => {
-      try {
-        const snapshot = await callArkme<ArkmeAuthSnapshot>(operation, { attemptId: auth.attemptId })
-        if (stopped) return
-        acceptAuthSnapshot(snapshot)
-        if (snapshot.status === 'authenticated' || snapshot.status === 'expired') {
-          if (loginMode === 'jiwo') currentJiwoAttemptRef.current = undefined
-          setQr('')
-          return
-        }
-      } catch (caught) { if (!stopped) setError(arkmeLoginErrorMessage(caught, t)) }
-      if (!stopped) timer = setTimeout(() => { void poll() }, 1200)
-    }
-    timer = setTimeout(() => { void poll() }, 1200)
-    return () => { stopped = true; clearTimeout(timer) }
-  }, [agreed, auth?.attemptId, auth?.status, loginMode, ownsQrLogin, t])
-
-  const beginWechat = async () => {
-    const flowRevision = ++qrFlowRevisionRef.current
-    if (!agreed) { setError(t('error.agreement.required')); return }
-    setBusy(true); setError('')
-    try {
-      const snapshot = await callArkme<ArkmeAuthSnapshot>('auth.begin')
-      if (flowRevision !== qrFlowRevisionRef.current) return
-      acceptAuthSnapshot(snapshot)
-      setQr(snapshot.qrContent === undefined ? '' : qrDataUrl(snapshot.qrContent))
-    } catch (caught) {
-      if (flowRevision === qrFlowRevisionRef.current) setError(arkmeLoginErrorMessage(caught, t))
-    } finally {
-      if (flowRevision === qrFlowRevisionRef.current) setBusy(false)
-    }
-  }
-
-  const beginJiwo = async () => {
-    const flowRevision = ++qrFlowRevisionRef.current
-    if (!agreed) { setError(t('error.agreement.required')); return }
-    setBusy(true); setError('')
-    try {
-      const snapshot = await callArkme<ArkmeAuthSnapshot>('auth.app.begin')
-      if (flowRevision !== qrFlowRevisionRef.current) {
-        if (snapshot.attemptId !== undefined) {
-          void callArkme('auth.app.cancel', { attemptId: snapshot.attemptId }).catch(() => undefined)
-        }
-        return
-      }
-      currentJiwoAttemptRef.current = snapshot.attemptId
-      acceptAuthSnapshot(snapshot)
-      setQr(snapshot.qrContent === undefined ? '' : qrDataUrl(snapshot.qrContent))
-    } catch (caught) {
-      if (flowRevision === qrFlowRevisionRef.current) setError(arkmeLoginErrorMessage(caught, t))
-    } finally {
-      if (flowRevision === qrFlowRevisionRef.current) setBusy(false)
-    }
-  }
-
-  const sendCode = async () => {
-    if (!/^1[3-9]\d{9}$/.test(phone)) { setError(t('error.phone.eleven')); return }
-    setBusy(true); setError('')
-    try { const captcha = await verifyPhoneCaptcha(captchaId, phone); await callArkme('auth.phone.send', { phone, captcha }); setSmsCountdown(60) }
-    catch (caught) { setError(arkmeLoginErrorMessage(caught, t)) } finally { setBusy(false) }
-  }
-
-  const verifyCode = async () => {
-    if (!/^1[3-9]\d{9}$/.test(phone)) { setError(t('error.phone.invalid')); return }
-    if (!/^\d{6}$/.test(smsCode)) { setError(t('error.code.invalid')); return }
-    if (!agreed) { setError(t('error.agreement.required')); return }
-    setBusy(true); setSubmitBusy(true); setError('')
-    try {
-      const snapshot = await callArkme<ArkmeAuthSnapshot>('auth.phone.verify', { phone, code: smsCode })
-      acceptAuthSnapshot(snapshot)
-      confirmPhoneBinding(snapshot, true)
-    } catch (caught) { setError(arkmeLoginErrorMessage(caught, t)) } finally { setSubmitBusy(false); setBusy(false) }
-  }
-
-  const testLogin = async () => {
-    const userId = Number(testUserId)
-    if (!Number.isSafeInteger(userId) || userId <= 0) { setError(t('error.test.invalid')); return }
-    if (!agreed) { setError(t('error.agreement.required')); return }
-    setBusy(true); setError('')
-    try {
-      const snapshot = await callArkme<ArkmeAuthSnapshot>('auth.test.login', { userId })
-      acceptAuthSnapshot(snapshot)
-    } catch (caught) { setError(arkmeLoginErrorMessage(caught, t)) } finally { setBusy(false) }
-  }
-
-  const cancelBinding = async () => {
-    setBusy(true); setError('')
-    try {
-      const snapshot = await callArkme<ArkmeAuthSnapshot>('auth.logout')
-      if (!arkmeAuthStore.acceptHostAuthSnapshot(snapshot)) return
-      ignoreStaleBindingAuthRef.current = true
-      setPhone('')
-      setSmsCode('')
-      setQr('')
-      setSubmitBusy(false)
-      qrRequestStartedRef.current = false
-      setLoginMode(jiwoScanLoginEnabled ? 'jiwo' : testLoginEnabled ? 'test' : 'wechat')
-      arkmeUi.authChanged(false)
-    } catch (caught) { setError(arkmeLoginErrorMessage(caught, t)) } finally { setBusy(false) }
-  }
-
-  useEffect(() => {
-    qrRequestStartedRef.current = arkmeWechatRequestStartedAfterAuthStatus(
-      qrRequestStartedRef.current,
-      auth?.status,
-    )
-  }, [auth?.status])
-
-  useEffect(() => {
-    const shouldBegin = loginMode === 'jiwo'
-      ? ownsQrLogin && jiwoScanLoginEnabled && authView === 'login' && auth !== undefined
-        && ['logged-out', 'expired'].includes(auth.status) && agreed && qr === '' && !qrRequestStartedRef.current
-      : arkmeShouldBeginWechat(auth, authView, loginMode, agreed, qr, qrRequestStartedRef.current, ownsQrLogin)
-    if (!shouldBegin) return
-    qrRequestStartedRef.current = true
-    void (loginMode === 'jiwo' ? beginJiwo() : beginWechat())
-  }, [agreed, auth, authView, jiwoScanLoginEnabled, loginMode, ownsQrLogin, qr])
-
-  useEffect(() => () => {
-    qrFlowRevisionRef.current += 1
-    const attemptId = currentJiwoAttemptRef.current
-    currentJiwoAttemptRef.current = undefined
-    if (attemptId !== undefined) {
-      void callArkme('auth.app.cancel', { attemptId }).catch(() => undefined)
-    }
-  }, [])
-
-  const changeLoginMode = (mode: ArkmeLoginMode) => {
-    if (submitBusy) return
-    selectedLoginModeRef.current = mode
-    qrFlowRevisionRef.current += 1
-    const attemptId = currentJiwoAttemptRef.current
-    currentJiwoAttemptRef.current = undefined
-    if (attemptId !== undefined) {
-      void callArkme('auth.app.cancel', { attemptId }).catch(() => undefined)
-    }
-    if (auth?.status === 'pending') {
-      arkmeAuthStore.setAuth({ status: 'logged-out', environment: auth.environment })
-    }
-    setLoginMode(mode)
-    setQr('')
-    setError('')
-    qrRequestStartedRef.current = false
-  }
-
-  const passwordLogin = usePasswordLogin({
-    active: authView === 'login' && loginMode === 'password' && !phoneBindingRequired,
-    agreed, busy, t, setBusy, setSubmitBusy, setError, acceptAuthSnapshot,
-  })
-
-  const uploadFavoriteSticker = async (file: File): Promise<ArkmeUploadedAsset> => await new Promise((resolve, reject) => {
-    const request = new XMLHttpRequest()
-    request.open('POST', '/arkme-self/api/upload')
-    request.setRequestHeader('Content-Type', file.type || 'application/octet-stream')
-    request.setRequestHeader('X-Arkme-File-Name', encodeURIComponent(file.name))
-    request.onerror = () => { reject(new Error('文件上传网络错误')) }
-    request.onload = () => {
-      try {
-        const payload = JSON.parse(request.responseText) as ArkmePluginResponse<ArkmeUploadedAsset>
-        if (!payload.ok) { reject(new ArkmeClientError(payload.error)); return }
-        resolve(payload.value)
-      } catch (caught) { reject(caught) }
-    }
-    request.send(file)
-  })
-
   const selectFiles = async (files: FileList | readonly File[] | null, pasted = false) => {
     if (activeRecordReeditComposer === undefined && directAdmission.blocked) return
     if (files === null || files.length === 0) return
@@ -7422,9 +6522,9 @@ export function ArkmeSurface({
     const targetUserId = authenticatedUserId
     if (targetDraftKey === undefined || targetUserId === undefined) return
     if (reeditTarget === undefined) {
-      setAddMenuOpen(false)
+      composerHandleRef.current?.closeAddMenu()
       setError('')
-      syncComposerUserInput(true)
+      composerHandleRef.current?.syncComposerUserInput(true)
       const picked = Array.from(files)
       if (fileInputRef.current) fileInputRef.current.value = ''
       try { prepareComposerAttachments(targetDraftKey, targetUserId, picked) }
@@ -7444,10 +6544,10 @@ export function ArkmeSurface({
       else if (sameReeditTarget()) setRecordReeditComposer(current => sameArkmeRecordReeditSession(current, reeditTarget)
         ? { ...current, error: message } : current)
     }
-    if (reeditTarget === undefined) syncComposerUserInput(true)
+    if (reeditTarget === undefined) composerHandleRef.current?.syncComposerUserInput(true)
     const picked = Array.from(files)
     const controller = new AbortController(); stageControllers.current.add(controller)
-    setAddMenuOpen(false); showPreparationError(''); setPreparingKeys(current => new Set([...current, preparationKey]))
+    composerHandleRef.current?.closeAddMenu(); showPreparationError(''); setPreparingKeys(current => new Set([...current, preparationKey]))
     if (fileInputRef.current !== null) fileInputRef.current.value = ''
     const job = (preparationJobs.current.get(preparationKey) ?? Promise.resolve(true)).catch(() => false).then(async () => {
       const sdk = createArkmeSdk()
@@ -7504,13 +6604,7 @@ export function ArkmeSurface({
     sendAtMillis: number,
     textFormat?: 'plain' | 'markdown',
   ) => {
-    if (arkmeAuthenticatedAccountKey(arkmeAuthStore.getSnapshot().auth) !== accountKey) return
-    setHashTagMemory(current => ({ accountKey, items: arkmeMergeHashTagSuggestions(current.accountKey === accountKey ? current.items : [], [{
-      itemUid,
-      textContent,
-      textFormat: textFormat ?? 'plain',
-      sendAtMillis,
-    }]) }))
+    composerHandleRef.current?.rememberSentHashTags(accountKey, itemUid, textContent, sendAtMillis, textFormat)
   }, [])
 
   const send = async () => {
@@ -7566,7 +6660,7 @@ export function ArkmeSurface({
       const scope = captureComposerAsyncScope()
       const auth = arkmeAuthStore.getSnapshot().auth
       if (!sameComposerAsyncScope(scope) || auth?.status !== 'authenticated') return
-      messagePreparing.stop()
+      composerHandleRef.current?.stopMessagePreparing()
       const result = await composerArticleStore.send(articleDraftKey, source.sourceRef, authenticatedUserId, auth.environment, consumed, representation, speakAsPersonal)
       if (!result || !sameComposerAsyncScope(scope)) return
       // Read the canonical forwarded/published card; do not synthesize article text as a normal message.
@@ -7597,6 +6691,7 @@ export function ArkmeSurface({
     const readyDraft = arkmeComposerDraftStore.get(targetDraftKey)
     if (arkmeAttachmentsPending(readyDraft.attachments)) return
     const extensionTarget = readyDraft.extensionTarget
+    const quoteReplySupport = composerHandleRef.current?.getQuoteReplySupport() ?? { ready: false, maxQuoteLength: 500, message: '当前环境暂不支持引用回复' }
     if (extensionTarget?.quote && (!quoteReplySupport.ready || extensionTarget.quote.text.length > quoteReplySupport.maxQuoteLength)) {
       if (sameTargetComposer()) setError(quoteReplySupport.ready ? `引用最多 ${quoteReplySupport.maxQuoteLength} 个字符，请缩小选区` : quoteReplySupport.message)
       return
@@ -7615,7 +6710,7 @@ export function ArkmeSurface({
       if (!sameTargetComposer()) return
       if (arkmeComposerDraftStore.get(targetDraftKey) !== readyDraft) throw new Error(tr('内容已更新，请再次发送'))
     }
-    if (sameTargetComposer()) messagePreparing.stop()
+    if (sameTargetComposer()) composerHandleRef.current?.stopMessagePreparing()
     const inputStartedAtMillis = recordInputCaptureOwner.getStartedAtMillis(targetDraftKey)
     const locationCaptureRequested = arkmeSourceSupportsLocationCapture(targetSource.kind)
     messageMerge.assertCanBegin()
@@ -7655,10 +6750,7 @@ export function ArkmeSurface({
     }
     // take/restore keep the parent, content and send identity in one snapshot.
     const restorePendingDraft = () => arkmeComposerDraftStore.restore(targetDraftKey, pendingDraft)
-    setHashTagTrigger(undefined)
-    setHashTagCandidateIndex(0)
-    activeHashTagStartRef.current = undefined
-    dismissedHashTagStartRef.current = undefined
+    composerHandleRef.current?.clearRichTriggers()
     const pendingAttachments = [...pendingDraft.attachments]
     const pendingAssets = pendingAttachments.flatMap(attachment => attachment.asset === undefined ? [] : [attachment.asset])
     const pendingFileRefs = pendingAttachments.flatMap(attachment => attachment.localFile === undefined ? [] : [attachment.localFile.fileRef])
@@ -8350,85 +7442,6 @@ export function ArkmeSurface({
     }
   }
 
-  const updateComposerText = (text: string, emojis?: readonly ArkmeComposerEmoji[]) => {
-    if (activeRecordReeditComposer === undefined && directAdmission.blocked) return
-    if (activeRecordReeditComposer !== undefined) {
-      if (activeRecordReeditComposer.busy
-        || preparationJobs.current.has(arkmeRecordReeditPreparationKey(activeRecordReeditComposer))) return
-      syncComposerUserInput(text.length > 0 || activeRecordReeditComposer.attachments.length > 0)
-      setRecordReeditComposer(current => sameArkmeRecordReeditSession(current, activeRecordReeditComposer)
-        ? { ...current, textContent: text, mentions: reconcileArkmeComposerMentions(current.textContent, text, current.mentions ?? [], current.snapshot?.textFormat ?? current.item.textFormat), error: current.snapshot === undefined || current.conflict ? current.error : '' }
-        : current)
-      return
-    }
-    const hasUserContent = text.length > 0 || attachments.length > 0
-    syncComposerUserInput(hasUserContent)
-    arkmeComposerDraftStore.setText(composerDraftKey, text, emojis)
-  }
-
-  const sendSuggestedPackSticker = async (suggestion: StickerKeywordSuggestion) => {
-    if (
-      source === undefined
-      || (source.kind !== 'private_chat' && source.kind !== 'group_chat')
-      || stickerSuggestSendingRef.current
-      || activeSelectMode !== undefined
-      || directAdmission.blocked
-      || activeRecordReeditComposer !== undefined
-      || archiveReadOnly
-    ) {
-      return
-    }
-    const expectedScope = captureComposerAsyncScope()
-    const targetDraftKey = composerDraftKey
-    const sentQuery = targetDraftKey === undefined ? draft : arkmeComposerDraftStore.get(targetDraftKey).text
-    const targetSourceRef = source.sourceRef
-    const targetRepresentation = selectedTeamIdentity?.selection
-    const targetSpeakAsPersonal = speakAsPersonalInDelegatedGroup
-    const caption = suggestion.sticker.caption?.trim() ?? ''
-    stickerSuggestSendingRef.current = true
-    setStickerSuggestSending(true)
-    try {
-      await callArkme<ArkmeSourceSendResult>('sticker-packs.send', {
-        sourceRef: targetSourceRef,
-        fileAssetUid: suggestion.sticker.file_asset_uid,
-        fileName: `${suggestion.sticker.sticker_id}.webp`,
-        mimeType: suggestion.sticker.mime_type || 'image/webp',
-        stickerMeta: {
-          packId: suggestion.packId,
-          ...(suggestion.packVersion ? { packVersion: suggestion.packVersion } : {}),
-          stickerId: suggestion.sticker.sticker_id,
-          ...(caption === '' ? {} : { caption }),
-          isAnimated: suggestion.sticker.is_animated,
-        },
-        recordUid: crypto.randomUUID(),
-        relationUid: crypto.randomUUID(),
-        sendAtMillis: Date.now(),
-        ...(targetRepresentation === undefined ? {} : { representation: targetRepresentation }),
-        ...(targetSpeakAsPersonal ? { speakAsPersonal: true } : {}),
-      })
-      if (
-        targetDraftKey !== undefined
-        && arkmeAuthenticatedAccountKey(arkmeAuthStore.getSnapshot().auth) === expectedScope.accountKey
-        && arkmeComposerDraftStore.get(targetDraftKey).text === sentQuery
-      ) {
-        arkmeComposerDraftStore.setText(targetDraftKey, '')
-        if (sameComposerAsyncScope(expectedScope)) {
-          syncComposerUserInput(false)
-        }
-      }
-      if (sameComposerAsyncScope(expectedScope)) {
-        await loadTimeline(undefined, false, 40, 'return-to-latest')
-      }
-    } catch (caught) {
-      if (sameComposerAsyncScope(expectedScope)) {
-        setError(caught instanceof Error ? caught.message : tr('表情发送失败'))
-      }
-    } finally {
-      stickerSuggestSendingRef.current = false
-      setStickerSuggestSending(false)
-    }
-  }
-
   const retryAiPolish = async (item: ArkmeTimelineItem) => {
     const retryRef = item.aiPolish?.retryRef
     if (retryRef === undefined) return
@@ -8656,55 +7669,10 @@ export function ArkmeSurface({
     return local ? { ...actor, ...local, presentationPending: false } : undefined
   }, [authenticatedUserId, source, selfProfile, conversationMembers, localReactionActors])
   const composerMentionsEnabled = source?.kind === 'group_chat' || source?.kind === 'private_chat' || isArkmeSelfWorkspaceSource(source)
-  const mentionTeams=useGroupTeamMentions(authenticatedAccountKey??'',source?.kind==='group_chat'?source.sourceRef:undefined,mentionTrigger!==undefined)
-  const mentionCandidates = useMemo(
-    (): ArkmeMentionCandidate[] => {
-      if (!composerMentionsEnabled || mentionTrigger === undefined) return []
-      if (source?.kind === 'group_chat') {
-        return arkmeGroupMentionCandidates(
-          mentionTrigger.query,
-          mentionBots.group,
-          conversationMembers,mentionTeams.items,
-        )
-      } else if (source?.kind === 'private_chat') {
-        return arkmePrivateMentionCandidates(mentionTrigger.query, mentionBots.private)
-      }
-      return arkmeReservedAsenMentionCandidate(mentionTrigger.query)
-    },
-    [composerMentionsEnabled, conversationMembers, mentionBots.group, mentionTrigger, mentionBots.private, source?.kind,mentionTeams.items],
-  )
-  const mentionLoading = sourceIsChat && (mentionBots.loading || (!mentionBots.ready && !mentionBots.error)
-    || (source?.kind === 'group_chat' && (mentionTeams.loading || conversationMemberSnapshot.refreshing
-      || (!conversationMemberSnapshot.ready && conversationMemberSnapshot.error === undefined))))
-  const mentionSession = useMentionSuggestions(JSON.stringify([authenticatedAccountKey, conversationKey, activeRecordReeditComposer?.generation]), mentionTrigger, mentionCandidates, mentionLoading)
-  const hashTagCandidates = useMemo(() => {
-    if (hashTagTrigger === undefined) return []
-    const query = hashTagTrigger.query.toLocaleLowerCase()
-    const remote = hashTagRemote.key === hashTagSearchKey ? hashTagRemote.items : []
-    return arkmeReconcileHashTagSuggestionSnapshots(remote, hashTagItems)
-      .filter(item => arkmeHashTagMatches(item.tagText, hashTagTrigger.query))
-      .sort((left, right) => Number(right.tagText.toLocaleLowerCase() === query) - Number(left.tagText.toLocaleLowerCase() === query)
-        || right.latestSendAtMillis - left.latestSendAtMillis || left.normalizedTag.localeCompare(right.normalizedTag))
-      .slice(0, 100)
-  }, [hashTagItems, hashTagRemote, hashTagSearchKey, hashTagTrigger])
   const selfConversationMember = useMemo(
     () => conversationMembers.find(member => member.isSelf),
     [conversationMembers],
   )
-  useEffect(() => { setHashTagCandidateIndex(0) }, [hashTagTrigger?.startIndex, hashTagTrigger?.endIndex, hashTagTrigger?.query])
-  useLayoutEffect(() => {
-    if (hashTagTrigger === undefined || hashTagCandidates.length === 0) return
-    hashTagSuggestionListRef.current
-      ?.querySelector<HTMLElement>('[role="option"][aria-selected="true"]')
-      ?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-  }, [hashTagCandidateIndex, hashTagCandidates.length, hashTagTrigger?.endIndex, hashTagTrigger?.startIndex])
-  useEffect(() => {
-    setMentionTrigger(undefined)
-    setHashTagTrigger(undefined)
-    setHashTagCandidateIndex(0)
-    activeHashTagStartRef.current = undefined
-    dismissedHashTagStartRef.current = undefined
-  }, [conversationKey, source?.kind, activeRecordReeditComposer?.generation])
   const closeMemberMenu = useCallback(() => { setMemberMenu(undefined) }, [])
   const closeBotMenu = useCallback(() => { setBotMenu(undefined) }, [])
   const openBotHover = useCallback((identity: ArkmeBotAvatarIdentity, anchor: HTMLElement, preferredSide?: 'left') => {
@@ -8798,217 +7766,9 @@ export function ArkmeSurface({
     setMemberRecords(undefined)
     setBotRecords({ identity, mode })
   }, [])
-  const [editedComposerSelection, setEditedComposerSelection] = useState<{
-    scope: ArkmeComposerAsyncScope
-    reeditGeneration?: number | undefined
-    request: ArkmeComposerSelectionRequest
-  }>()
-  const beginPasteFocus = useComposerPasteFocus({
-    scope: composerAsyncScopeRef.current,
-    generation: activeRecordReeditComposer?.generation,
-    active: activeConversation,
-    editor: textareaRef,
-    container: composerRef,
-    onReady: request => setEditedComposerSelection({
-      scope: composerAsyncScopeRef.current,
-      reeditGeneration: activeRecordReeditComposer?.generation,
-      request,
-    }),
-  })
-  const focusEditedComposer = useCallback((cursor: number) => {
-    if (composerDraftKey === undefined) return
-    const reedit = recordReeditComposerRef.current
-    const text = reedit?.textContent ?? arkmeComposerDraftStore.get(composerDraftKey).text
-    // The editor consumes this once, after its document has committed. A single
-    // animation frame can run before a newly initialized editor is ready.
-    setEditedComposerSelection({
-      scope: composerAsyncScopeRef.current,
-      reeditGeneration: reedit?.generation,
-      request: { text, start: cursor, end: cursor },
-    })
-    messagePreparing.input(text)
-  }, [composerDraftKey, messagePreparing.input])
-  const insertReeditMentionAt = useCallback((identity: Pick<ArkmeComposerMention, 'mentionRef' | 'botRef' | 'teamMentionRef' | 'all'>,
-    displayName: string, start: number, end: number) => {
-    const target = activeRecordReeditComposer
-    if (!target || target.loading || target.busy || !target.snapshot
-      || preparationJobs.current.has(arkmeRecordReeditPreparationKey(target))) return
-    const inserted = insertArkmeComposerMentionToken({ text: target.textContent, mentions: target.mentions ?? [], emojis: [] }, identity, displayName, start, end, target.snapshot.textFormat ?? target.item.textFormat)
-    if (!inserted) return
-    setRecordReeditComposer(current => sameArkmeRecordReeditSession(current, target)
-      ? { ...current, textContent: inserted.text, mentions: inserted.mentions, error: '' } : current)
-    setMentionTrigger(undefined)
-    setMemberMenu(undefined)
-    focusEditedComposer(inserted.caretIndex)
-  }, [activeRecordReeditComposer, setRecordReeditComposer, focusEditedComposer])
-  const insertMemberMentionAt = useCallback((
-    member: MemberActionTarget,
-    selectionStart: number,
-    selectionEnd = selectionStart,
-  ) => {
-    if (composerDraftKey === undefined
-      || member.isSelf
-      || member.mentionRef === undefined
-      || member.mentionDisplayName === undefined
-      || !composerMentionsEnabled) return
-    if (activeRecordReeditComposer !== undefined) {
-      insertReeditMentionAt({ mentionRef: member.mentionRef }, member.mentionDisplayName, selectionStart, selectionEnd)
-      return
-    }
-    syncComposerUserInput(true)
-    const cursor = arkmeComposerDraftStore.insertMention(
-      composerDraftKey,
-      member.mentionRef,
-      member.mentionDisplayName,
-      selectionStart,
-      selectionEnd,
-    )
-    setMemberMenu(undefined)
-    setMentionTrigger(undefined)
-    if (cursor === undefined) return
-    focusEditedComposer(cursor)
-  }, [activeRecordReeditComposer, insertReeditMentionAt, composerDraftKey, composerMentionsEnabled, focusEditedComposer, syncComposerUserInput])
-
-  const insertEmoji = useCallback((emoji: ArkmeEmoji) => {
-    if (composerDraftKey === undefined || busy) return
-    syncComposerUserInput(true)
-    const textarea = textareaRef.current
-    const start = textarea?.selectionStart ?? draft.length
-    const end = textarea?.selectionEnd ?? start
-    const caretIndex = arkmeComposerDraftStore.insertEmoji(composerDraftKey, emoji, start, end)
-    if (caretIndex === undefined) return
-    focusEditedComposer(caretIndex)
-  }, [busy, composerDraftKey, draft, focusEditedComposer, syncComposerUserInput])
-  const insertMemberMention = useCallback((member: MemberActionTarget) => {
-    const textarea = textareaRef.current
-    const start = textarea?.selectionStart ?? draft.length
-    const end = textarea?.selectionEnd ?? start
-    insertMemberMentionAt(member, start, end)
-  }, [draft.length, insertMemberMentionAt])
-  const insertBotMention = useCallback((botRef: string, displayName: string) => {
-    const textarea = textareaRef.current
-    const start = textarea?.selectionStart ?? draft.length
-    const end = textarea?.selectionEnd ?? start
-    if (activeRecordReeditComposer !== undefined) {
-      insertReeditMentionAt({ botRef }, displayName, start, end)
-      setBotMenu(undefined)
-      return
-    }
-    if (composerDraftKey === undefined || !composerMentionsEnabled) return
-    syncComposerUserInput(true)
-    const cursor = arkmeComposerDraftStore.insertBotMention(composerDraftKey, botRef, displayName, start, end)
-    setBotMenu(undefined)
-    if (cursor !== undefined) focusEditedComposer(cursor)
-  }, [activeRecordReeditComposer, composerDraftKey, composerMentionsEnabled, draft.length,
-    focusEditedComposer, insertReeditMentionAt, syncComposerUserInput])
   const fillThoughtSuggestion = useCallback((text: string, mentionAsen?: boolean) => {
-    if (!composerDraftKey || directAdmission.blocked || activeRecordReeditComposer || archiveReadOnly) return
-    const current = arkmeComposerDraftStore.get(composerDraftKey).text
-    syncComposerUserInput(true)
-    let cursor: number | undefined
-    if (mentionAsen) cursor = arkmeComposerDraftStore.insertBotMention(composerDraftKey, 'asen', '阿森', current.length, current.length)
-    else {
-      const next = current.trim() ? `${current}\n${text}` : text
-      arkmeComposerDraftStore.setText(composerDraftKey, next)
-      cursor = next.length
-    }
-    setDrawer(undefined); setDetailBackStack([]); pendingExtensionParentDetailRef.current = undefined
-    if (cursor !== undefined) focusEditedComposer(cursor)
-  }, [composerDraftKey, directAdmission.blocked, activeRecordReeditComposer, archiveReadOnly, syncComposerUserInput, focusEditedComposer])
-  const insertMentionCandidate = useCallback((member: ArkmeMentionCandidate) => {
-    if (mentionTrigger === undefined) return
-    if (activeRecordReeditComposer !== undefined && member.kind !== 'member') {
-      if (member.kind === 'all') insertReeditMentionAt({ all: true }, '所有人', mentionTrigger.startIndex, mentionTrigger.endIndex)
-      else if(member.kind==='team')insertReeditMentionAt({teamMentionRef:member.teamMentionRef},member.displayName,mentionTrigger.startIndex,mentionTrigger.endIndex)
-      else if (member.kind === 'bot') insertReeditMentionAt({ botRef: member.botRef }, member.displayName, mentionTrigger.startIndex, mentionTrigger.endIndex)
-      return
-    }
-    if (member.kind === 'all') {
-      if (composerDraftKey === undefined || !composerMentionsEnabled) return
-      syncComposerUserInput(true)
-      const cursor = arkmeComposerDraftStore.insertAllMention(
-        composerDraftKey,
-        mentionTrigger.startIndex,
-        mentionTrigger.endIndex,
-      )
-      setMentionTrigger(undefined)
-      if (cursor === undefined) return
-      focusEditedComposer(cursor)
-      return
-    }
-    if (member.kind === 'bot') {
-      if (composerDraftKey === undefined || !composerMentionsEnabled) return
-      syncComposerUserInput(true)
-      const cursor = arkmeComposerDraftStore.insertBotMention(
-        composerDraftKey,
-        member.botRef,
-        member.displayName,
-        mentionTrigger.startIndex,
-        mentionTrigger.endIndex,
-      )
-      setMentionTrigger(undefined)
-      if (cursor === undefined) return
-      focusEditedComposer(cursor)
-      return
-    }
-    if(member.kind==='team') {
-      if(composerDraftKey===undefined||!composerMentionsEnabled)return
-      syncComposerUserInput(true)
-      const cursor=arkmeComposerDraftStore.insertTeamMention(composerDraftKey,member.teamMentionRef,member.displayName,mentionTrigger.startIndex,mentionTrigger.endIndex)
-      setMentionTrigger(undefined);if(cursor!==undefined)focusEditedComposer(cursor);return
-    }
-    insertMemberMentionAt(member, mentionTrigger.startIndex, mentionTrigger.endIndex)
-  }, [activeRecordReeditComposer, insertReeditMentionAt, composerDraftKey, composerMentionsEnabled, focusEditedComposer, insertMemberMentionAt, mentionTrigger, syncComposerUserInput])
-  const insertHashTagCandidate = useCallback((item: ArkmeRecordTagItem) => {
-    if (activeRecordReeditComposer !== undefined || hashTagTrigger === undefined || composerDraftKey === undefined) return
-    syncComposerUserInput(true)
-    const cursor = arkmeComposerDraftStore.insertHashTag(
-      composerDraftKey,
-      item.tagText,
-      hashTagTrigger.startIndex,
-      hashTagTrigger.endIndex,
-    )
-    setHashTagTrigger(undefined)
-    activeHashTagStartRef.current = undefined
-    dismissedHashTagStartRef.current = undefined
-    if (cursor === undefined) return
-    focusEditedComposer(cursor)
-  }, [activeRecordReeditComposer, composerDraftKey, focusEditedComposer, hashTagTrigger, syncComposerUserInput])
-  const updateComposerRichTrigger = useCallback((text: string, selectionStart: number, selectionEnd: number) => {
-    if (activeRecordReeditComposer !== undefined) {
-      setHashTagTrigger(undefined)
-      activeHashTagStartRef.current = undefined
-      dismissedHashTagStartRef.current = undefined
-      const trigger = composerMentionsEnabled ? arkmeComposerMentionTrigger(text, selectionStart, selectionEnd) : undefined
-      const textFormat = activeRecordReeditComposer.snapshot?.textFormat ?? activeRecordReeditComposer.item.textFormat
-      setMentionTrigger(trigger && textFormat === 'markdown'
-        && !arkmeMarkdownTextRanges(text).some(range => trigger.startIndex >= range.start && trigger.endIndex <= range.end) ? undefined : trigger)
-      return
-    }
-    const nextHashTagTrigger = arkmeHashTagTrigger(text, selectionStart, selectionEnd)
-    if (nextHashTagTrigger === undefined) {
-      activeHashTagStartRef.current = undefined
-      dismissedHashTagStartRef.current = undefined
-    }
-    if (nextHashTagTrigger !== undefined && dismissedHashTagStartRef.current === nextHashTagTrigger.startIndex) {
-      setHashTagTrigger(undefined)
-      return
-    }
-    if (nextHashTagTrigger !== undefined && activeHashTagStartRef.current !== nextHashTagTrigger.startIndex) {
-      activeHashTagStartRef.current = nextHashTagTrigger.startIndex
-      setHashTagRefreshRevision(value => value + 1)
-    }
-    setHashTagTrigger(nextHashTagTrigger)
-    if (nextHashTagTrigger !== undefined) {
-      setMentionTrigger(undefined)
-      return
-    }
-    if (!composerMentionsEnabled) {
-      setMentionTrigger(undefined)
-      return
-    }
-    setMentionTrigger(arkmeComposerMentionTrigger(text, selectionStart, selectionEnd))
-  }, [activeRecordReeditComposer, composerMentionsEnabled])
+    composerHandleRef.current?.fillThoughtSuggestion(text, mentionAsen)
+  }, [])
   const resolveSendToSelfSource = useCallback(async (signal: AbortSignal): Promise<ArkmeSourceItem> => {
     if (aggregateSource !== undefined) return aggregateSource
     if (authenticatedUserId === undefined) {
@@ -9968,7 +8728,6 @@ export function ArkmeSurface({
     })
     closeMessageMenu()
   }
-  const pendingExtensionMentionTargetRef = useRef<typeof composerExtensionTarget>()
   const startMessageExtension = useCallback((item: ArkmeTimelineItem, quote?: ArkmeMessageQuote) => {
     const actionRef = arkmeTimelineMessageActionRef(item)
     closeMessageMenu()
@@ -9978,36 +8737,10 @@ export function ArkmeSurface({
       return
     }
     arkmeComposerDraftStore.setExtensionTarget(composerDraftKey, item, quote)
-    pendingExtensionMentionTargetRef.current = arkmeComposerDraftStore.get(composerDraftKey).extensionTarget
+    composerHandleRef.current?.markExtensionMentionTarget(arkmeComposerDraftStore.get(composerDraftKey).extensionTarget)
     setDrawer(undefined)
     requestAnimationFrame(() => { textareaRef.current?.focus() })
   }, [activeRecordReeditComposer, closeMessageMenu, composerDraftKey, showMessageActionStatus, source])
-  useEffect(() => {
-    // Default mentions belong to an explicit selection in this window. Restoring
-    // or replicating a draft must not undo the user's mention edits.
-    if (pendingExtensionMentionTargetRef.current !== composerExtensionTarget) {
-      pendingExtensionMentionTargetRef.current = undefined
-      return
-    }
-    if (composerExtensionTarget === undefined
-      || source?.kind !== 'group_chat'
-      || !activeConversation || activeRecordReeditComposer !== undefined) return
-    const item = composerExtensionTarget.item
-    const member = item.memberRef === undefined ? undefined : conversationMemberByRef.get(item.memberRef)
-    if (member === undefined && !conversationMemberSnapshot.complete && conversationMemberSnapshot.error === undefined) return
-    pendingExtensionMentionTargetRef.current = undefined
-    if (item.isMe || member === undefined || member.isSelf || member.status !== 'active'
-      || member.mentionRef === undefined || member.mentionDisplayName === undefined) return
-    const current = arkmeComposerDraftStore.get(composerDraftKey)
-    if (current.attachments.length > 0 || current.emojis.length > 0) return
-    const mention = current.mentions.length === 1 ? current.mentions[0] : undefined
-    const onlyMention = mention !== undefined && mention.all !== true
-      && current.text.trim() === current.text.slice(mention.startIndex, mention.startIndex + mention.length).trim()
-    if (current.text.trim() !== '' && !onlyMention) return
-    insertMemberMentionAt(member, 0, current.text.length)
-  }, [activeConversation, activeRecordReeditComposer, composerDraftKey, composerExtensionTarget,
-    conversationMemberByRef, conversationMemberSnapshot.complete, conversationMemberSnapshot.error,
-    insertMemberMentionAt, source])
   const closeRecordReedit = useCallback(() => {
     const target = recordReeditComposerRef.current
     if (target === undefined || target.busy || preparationJobs.current.has(arkmeRecordReeditPreparationKey(target))) return
@@ -10210,7 +8943,7 @@ export function ArkmeSurface({
           busy: false, conflict: undefined, recoveryConfirmation: false,
           error: draftChanged ? '已重新载入其他入口更新的草稿，请检查后再决定是否放弃' : '',
         } : current)
-      setDraftPreview(undefined)
+      composerHandleRef.current?.resetDraftPreview()
     } catch (caught) {
       if (sameTarget()) setRecordReeditComposer(current => sameArkmeRecordReeditSession(current, target)
         ? { ...current, busy: false, ...arkmeRecordReeditFailure(caught) } : current)
@@ -10225,11 +8958,7 @@ export function ArkmeSurface({
     const submission = reeditSubmissions.jobs.find(job => job.itemUid === item.itemUid)
     const activeLocalEdit = (authenticatedAccountKey ? recordReeditBackground.latest(authenticatedAccountKey, item.itemUid) : undefined)
       ?? (submission && (submission.state !== 'committed' || !recordReeditProjectionSettled(item, submission)) ? submission : undefined)
-    const focusReeditEnd = (generation: number) => setEditedComposerSelection({
-      scope: composerAsyncScopeRef.current,
-      reeditGeneration: generation,
-      request: { atEnd: true },
-    })
+    const focusReeditEnd = (generation: number) => composerHandleRef.current?.focusReeditEnd(generation)
     const previous = recordReeditComposerRef.current
     if (previous !== undefined) {
       if (previous.accountKey === authenticatedAccountKey && previous.sourceKey === arkmeSourceIdentityKey(source)
@@ -10263,12 +8992,9 @@ export function ArkmeSurface({
       error: '',
     } : { ...retained, generation }
     arkmeComposerDraftStore.setExtensionTarget(composerDraftKey, undefined)
-    setAddMenuOpen(false)
-    setHashTagTrigger(undefined)
-    activeHashTagStartRef.current = undefined
-    dismissedHashTagStartRef.current = undefined
-    setMentionTrigger(undefined)
-    setDraftPreview(undefined)
+    composerHandleRef.current?.closeAddMenu()
+    composerHandleRef.current?.clearRichTriggers()
+    composerHandleRef.current?.resetDraftPreview()
     setDrawer(undefined)
     setRecordReeditComposer(target)
     focusReeditEnd(generation)
@@ -10755,9 +9481,9 @@ export function ArkmeSurface({
   const sendCopyLinkDetailThought = useCallback(async () => {
     const scope = copyLinkDetailScopeRef.current
     if (!activeConversationRef.current || copyLinkDetail?.status !== 'ready' || scope.sending) return
-    const overlayGeneration = conversationOverlayScopeRef.current.generation
+    const overlayToken = conversationOverlayScopeRef.current.token
     const isCurrent = () => activeConversationRef.current
-      && conversationOverlayScopeRef.current.generation === overlayGeneration
+      && conversationOverlayScopeRef.current.token === overlayToken
       && copyLinkDetailScopeRef.current === scope
     const target = copyLinkDetailExtensionTarget(copyLinkDetail.detail)
     if (target === undefined) {
@@ -10809,7 +9535,7 @@ export function ArkmeSurface({
       showMessageActionStatus('当前消息暂不支持多选')
       return
     }
-    setAddMenuOpen(false)
+    composerHandleRef.current?.closeAddMenu()
     pendingComposerFocusDraftKeyRef.current = undefined
     const focused = typeof document === 'undefined' ? null : document.activeElement
     if (typeof HTMLElement !== 'undefined' && focused instanceof HTMLElement && composerRef.current?.contains(focused)) focused.blur()
@@ -10835,7 +9561,7 @@ export function ArkmeSurface({
     const covered = [...keys].filter(key => availableKeys.has(key))
     if (covered.length === 0) return
     closeMessageMenu()
-    setAddMenuOpen(false)
+    composerHandleRef.current?.closeAddMenu()
     pendingComposerFocusDraftKeyRef.current = undefined
     const focused = typeof document === 'undefined' ? null : document.activeElement
     if (typeof HTMLElement !== 'undefined' && focused instanceof HTMLElement && composerRef.current?.contains(focused)) focused.blur()
@@ -11376,36 +10102,12 @@ export function ArkmeSurface({
   const utilityContentVisible = authView === 'content'
     && (ui.mode === 'explore' || ui.mode === 'recordings' || ui.mode === 'recording-favorites' || ui.mode === 'arrangements' || ui.mode === 'recognized-speakers' || ui.mode === 'world' || ui.mode === 'search' || ui.mode === 'extensions' || ui.mode === 'notifications'
       || ui.mode === 'voiceprint' || ui.mode === 'calls')
-  const composerPlaceholder = arkmeComposerPlaceholderText(
-    arkmeComposerPlaceholderTargetForSource(selectedSource, conversationMemberSnapshot.complete && conversationMemberSnapshot.error === undefined ? conversationMembers.length : 0),
-  ) + (selectedTeamIdentity ? ` · ${tr('我 · {v0}团队', { v0: selectedTeamIdentity.team.name })}` : '')
-  const effectiveComposerPlaceholder = activeRecordReeditComposer !== undefined
-    ? '重新编辑快记…'
-    : directAdmission.blocked ? directAdmission.message
-    : composerExtensionTarget === undefined
-      ? composerPlaceholder
-      : tr("发送到「{v0}」…", { v0: source?.displayName ?? '' })
-  const activeComposerTargetItem = activeRecordReeditComposer === undefined
-    ? composerExtensionTarget?.item
-    : {
-      ...activeRecordReeditComposer.item,
-      title: activeRecordReeditComposer.snapshot?.title ?? activeRecordReeditComposer.item.title,
-      textContent: activeRecordReeditComposer.snapshot?.textContent ?? activeRecordReeditComposer.item.textContent,
-    }
-  const composerHasTarget = activeComposerTargetItem !== undefined
-  // The desktop hint sits above the bordered input card. Keep its reserved
-  // space outside that card so fading it never adds blank space above the text.
-  const destinationName = source?.displayName ?? ''
-  const destinationMemberCount = source?.kind === 'group_chat'
-    ? arkmeComposerGroupMemberCount(conversationMemberSnapshot.complete && conversationMemberSnapshot.error === undefined
-      ? conversationMembers.length : 0, source.groupAvatar?.memberCount)
-    : undefined
   const conversationMiniAppEligible =
     source !== undefined &&
     (source.kind === 'private_chat' || (source.kind === 'group_chat' && source.accessKind !== 'team_delegation')) &&
     source.privacyLocked !== true
   const miniAppEnv = auth?.environment ?? authStoreSnapshot.config?.environment
-  const openConversationSheetApp = (item: { extensionId: string; name: string; iconRef?: string }) => {
+  const openConversationSheetApp = useCallback((item: { extensionId: string; name: string; iconRef?: string }) => {
     if (!authenticatedAccountKey) return
     if (activeSidebarMiniApp?.extensionId === item.extensionId) {
       setSidebarMiniApp(undefined)
@@ -11423,38 +10125,7 @@ export function ArkmeSurface({
       accountKey: authenticatedAccountKey,
       conversationKey,
     })
-  }
-  // Reserve the stats line even for an empty, unfocused self/topic draft so
-  // focus changes cannot resize the message viewport and shift its scroll anchor.
-  const composerInfoRow = <ArkmeComposerInfoRow focused={composerInputFocused}
-    variant={source?.kind === 'private_chat' ? 'direct' : source?.kind === 'group_chat' ? 'group' : 'self'}
-    {...(sourceIsChat ? { destination: destinationName } : {})}
-    {...(destinationMemberCount === undefined ? {} : { memberCount: destinationMemberCount })}
-    shortcuts={sourceIsChat && source ? <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: '1 1 auto', minWidth: 0 }}>
-      <ArkmeConversationArrangements key={`${authenticatedAccountKey}:${source.sourceKey ?? source.sourceRef}`}
-        source={source} accountScope={authenticatedAccountKey ?? ''} active={active && activeConversation} refreshRevision={conversationArrangementRevision} />
-      {conversationMiniAppEligible && authenticatedAccountKey && <ArkmeConversationMiniAppStrip
-        accountKey={authenticatedAccountKey}
-        active={active && activeConversation}
-        kind={source.kind === 'private_chat' ? 'direct' : 'group'}
-        sourceRef={source.sourceRef}
-        {...(activeSidebarMiniApp ? { activeExtensionId: activeSidebarMiniApp.extensionId } : {})}
-        onOpenSidebar={openConversationSheetApp}
-      />}
-    </div> : undefined}>
-    <ArkmeComposerInputStats
-      active={activeConversation}
-      visible={composerStatsVisible}
-      textLength={composerTextLength}
-      {...(composerInputStartedAtMillis === undefined ? {} : { startedAtMillis: composerInputStartedAtMillis })}
-      showsInputTime={composerShowsInputTime}
-      onToggle={() => {
-        const next = !composerShowsInputTime
-        setComposerShowsInputTime(next)
-        textareaRef.current?.focus()
-      }}
-    />
-  </ArkmeComposerInfoRow>
+  }, [activeSidebarMiniApp?.extensionId, authenticatedAccountKey, conversationKey, getCalendarReadingDate])
   useEffect(() => {
     void conversationMiniAppPrefRev
     if (!activeSidebarMiniApp || !authenticatedAccountKey) return
@@ -11473,9 +10144,8 @@ export function ArkmeSurface({
     }
   }, [activeSidebarMiniApp, authenticatedAccountKey, miniAppEnv, conversationMiniAppPrefRev])
 
-  const localNotificationBlockingOverlayOpen = addMenuOpen
+  const localNotificationBlockingOverlayOpen = composerOverlayOpen
     || longArticleCreating
-    || articlePickerOpen
     || groupMembersOpen
     || drawer !== undefined
     || selectedMoment !== undefined
@@ -11602,15 +10272,31 @@ export function ArkmeSurface({
       onDissolveTopic={async (topic, parent, children, onProgress) => {
         const requestId = globalThis.crypto?.randomUUID?.() ?? `topic-dissolve-${String(Date.now())}`
         let polling = true
-        const reportProgress = async () => {
-          if (!polling) return
-          const progress = await callArkme<ArkmeTopicDissolveTask | null>('topic.dissolve.status', { requestId })
+        let timer: ReturnType<typeof setTimeout> | undefined
+        let pollController: AbortController | undefined
+        const reportProgress = async (signal?: AbortSignal) => {
+          const progress = await callArkme<ArkmeTopicDissolveTask | null>('topic.dissolve.status', { requestId }, signal)
           if (progress !== null) {
             onProgress(progress)
             publishActiveTopicDissolve(progress)
           }
         }
-        const timer = globalThis.setInterval(() => { void reportProgress().catch(() => undefined) }, 250)
+        const schedulePoll = () => {
+          if (!polling) return
+          timer = globalThis.setTimeout(() => {
+            timer = undefined
+            if (!polling) return
+            const controller = new AbortController()
+            pollController = controller
+            void reportProgress(controller.signal)
+              .catch(() => undefined)
+              .finally(() => {
+                if (pollController === controller) pollController = undefined
+                if (polling) schedulePoll()
+              })
+          }, 250)
+        }
+        schedulePoll()
         try {
           await callArkme('topic.dissolve', {
             sourceRef: topic.sourceRef,
@@ -11619,11 +10305,23 @@ export function ArkmeSurface({
             requestId,
             expectedRecordCount: Math.max(0, topic.recordCount ?? 0),
           })
+          polling = false
+          if (timer !== undefined) {
+            globalThis.clearTimeout(timer)
+            timer = undefined
+          }
+          pollController?.abort()
+          pollController = undefined
           await reportProgress()
           setSelfSourcesRetryRevision(value => value + 1)
         } finally {
           polling = false
-          globalThis.clearInterval(timer)
+          if (timer !== undefined) {
+            globalThis.clearTimeout(timer)
+            timer = undefined
+          }
+          pollController?.abort()
+          pollController = undefined
         }
       }}
       {...(activeTopicDissolve === undefined ? {} : { activeDissolve: activeTopicDissolve })}
@@ -11779,11 +10477,83 @@ export function ArkmeSurface({
     void refreshCurrentWindow().catch(() => undefined)
   }, [refreshCurrentWindow, source?.accessKind])
 
+  const rowOverlayStore = useMemo(() => new ConversationRowOverlayStore(), [])
+  useLayoutEffect(() => {
+    rowOverlayStore.update({
+      highlightedTargetUid,
+      recordReeditHighlightUid,
+      highlightBackdropKey: conversationTargetLocatedRevisionRef.current,
+      transientReactionHighlight: transientReactionHighlightRef.current,
+      reactionMenuRequest,
+      worldDetailTimelineRecordRef: worldDetail?.timelineRecordRef,
+      retryingFileTasks,
+      uncertainSendSnapshotUids,
+      reconcilingUncertainUids,
+    })
+  }, [
+    rowOverlayStore,
+    highlightedTargetUid,
+    recordReeditHighlightUid,
+    reactionMenuRequest,
+    worldDetail?.timelineRecordRef,
+    retryingFileTasks,
+    uncertainSendSnapshotUids,
+    reconcilingUncertainUids,
+  ])
+
   // Draft updates must not rebuild every loaded message. Event handlers read the
   // latest committed actions; render dependencies below contain only timeline facts.
-  const timelineActionValues = { activateSelfSource, openChatMessage, openMemberEventProfile, openMemberHover, openMemberMenu, openMemberProfile, openBotHover, openBotMenu, openBotProfile, openMentionMemberProfile, openMessageCopyLinkDetail, openMessageMenu, openFileRecoveryMenu, openMomentDetail, openNoteDetail, openWorldDetail, openRecordReedit, reconcileUncertainSend, recoverUncertainSend, retryAiPolish, retryMessageMedia, toggleSelectedMessage, updateComposerText,
-    openTimelineExtensionParent, refreshReedits: reeditSubmissions.refresh }
-  const timelineActions = useRef(timelineActionValues)
+  const timelineActionValues: ConversationRowActions = {
+    activateSelfSource,
+    openChatMessage,
+    openMemberEventProfile,
+    openMemberHover,
+    openMemberMenu,
+    openMemberProfile,
+    openBotHover,
+    openBotMenu,
+    openBotProfile,
+    openMentionMemberProfile,
+    openMessageCopyLinkDetail,
+    openMessageMenu,
+    openFileRecoveryMenu,
+    openMomentDetail,
+    openNoteDetail,
+    openWorldDetail,
+    openRecordReedit,
+    reconcileUncertainSend,
+    recoverUncertainSend,
+    retryAiPolish,
+    retryMessageMedia,
+    toggleSelectedMessage,
+    updateComposerText: (text: string) => { composerHandleRef.current?.updateComposerText(text) },
+    openTimelineExtensionParent,
+    refreshReedits: reeditSubmissions.refresh,
+    openForwardTargetPicker,
+    refreshTimelineAfterOfflineContext: () => { void loadTimeline(undefined, true, 40, 'refresh').catch(() => {}) },
+    retryTimelineNotice: () => { timelineRefreshScheduler.request(0) },
+    openRecallDetail: target => { setRecallDetail({ scope: recallScope, target }) },
+    setReactionMenuRequest,
+    onLongArticleUpdated: detail => {
+      setItems(current => current.map(candidate => candidate.itemUid === detail.itemUid
+        ? {
+          ...candidate,
+          title: detail.title,
+          textContent: detail.textContent,
+          textFormat: detail.textFormat ?? 'plain',
+          sendAtMillis: detail.sendAtMillis,
+          updateAtMillis: detail.updateAtMillis,
+          templateKind: 1,
+          displayKind: 1,
+          version: detail.version,
+          recordDurationMillis: detail.recordDurationMillis,
+          editDurationMillis: detail.editDurationMillis,
+        }
+        : candidate))
+    },
+    setError,
+  }
+  const timelineActions = useRef<ConversationRowActions>(timelineActionValues)
   useLayoutEffect(() => { timelineActions.current = timelineActionValues })
   const timelineReediting = activeRecordReeditComposer !== undefined
   const timelineFileTasks = visibleFileTasks
@@ -11805,565 +10575,90 @@ export function ArkmeSurface({
   }, [messageMenu?.recoveryTaskRef, messageMenuTask, closeMessageMenu])
   const timelineReeditJobs = reeditSubmissions.jobs
   const renderMessageRow = useCallback((index: number) => {
-    const rows = displayRowsRef.current
+    const rows = displayRowsRef.current as readonly ArkmeConversationDisplayRow[]
     const row = rows[index]
     if (source === undefined || row === undefined) return null
-                const previous = index === 0 ? undefined : rows[index - 1]
-                const startsDay = previous === undefined
-                  || dayKey(previous.occurredAtMillis) !== dayKey(row.occurredAtMillis)
-                if (row.kind === 'community-welcome') return <Fragment key={row.id}>
-                  {startsDay && <li style={styles.date}><ArkmeConversationDate at={row.occurredAtMillis} /></li>}
-                  <li data-arkme-conversation-row={row.id}>
-                  <ArkmeBetaCommunityWelcome title={row.title}
-                    disabled={composerFilesDisabled || timelineReediting || archiveReadOnly}
-                    onChoose={text => {
-                      if (!composerDraftKey || composerFilesDisabled || timelineReediting || archiveReadOnly) return
-                      const current = arkmeComposerDraftStore.get(composerDraftKey)
-                      const previous = welcomeSuggestionRef.current
-                      const suggestionKey = `${authenticatedAccountKey}:${composerDraftKey}`
-                      const next = welcomeDraft(current.text, previous?.key === suggestionKey ? previous.text : undefined, text)
-                      if (current.attachments.length === 0 && next !== current.text) {
-                        timelineActions.current.updateComposerText(next)
-                        welcomeSuggestionRef.current = { key: suggestionKey, text: next }
-                      }
-                      textareaRef.current?.focus()
-                      const focusedEditor = document.activeElement
-                      // The controlled editor renders the new draft after this click.
-                      // Position the caret after that render, without stealing focus
-                      // if the user has switched conversations or focused elsewhere.
-                      requestAnimationFrame(() => {
-                        const editor = textareaRef.current
-                        if (!focusedEditor?.isConnected || document.activeElement !== focusedEditor || !editor || editor.disabled) return
-                        editor.setSelectionRange(editor.value.length, editor.value.length)
-                      })
-                    }} />
-                  </li>
-                </Fragment>
-                if (row.kind === 'member-event-gap') return <li key={row.id} data-arkme-member-event-gap={row.gapId} aria-hidden style={{height:1,width:'100%'}}/>
-                if (row.kind === 'member-event') return <ArkmeMemberLeaveNotice key={row.id} rowId={row.id} systemRef={row.systemRef} event={row.item} onOpen={(...args) => timelineActions.current.openMemberEventProfile(...args)}/>
-                if (row.kind === 'member-join') return <ArkmeMemberJoinNotice
-                  key={row.id}
-                  rowId={row.id}
-                  systemRef={row.systemRef}
-                  event={row.item}
-                  membersByRef={conversationMemberByRef}
-                  startsGroup={previous?.kind !== 'member-join'}
-                  onOpenMember={(...args) => timelineActions.current.openMemberProfile(...args)}
-                />
-                if (row.kind === 'offline-context') return <Fragment key={row.id}>
-                  {startsDay && <li style={styles.date}><ArkmeConversationDate at={row.occurredAtMillis} /></li>}
-                  <li data-arkme-conversation-row={row.id} data-offline-context-ref={row.entryRef} style={{ listStyle: 'none' }}><OfflineContextConnected entryRef={row.entryRef} revision={row.revision} title={row.title} source={source} relinkOptions={offlineRelinkOptions(displayItemsRef.current)} onChanged={() => { void loadTimeline(undefined, true, 40, 'refresh').catch(() => {}) }} /></li>
-                </Fragment>
-                if (row.kind === 'world-public') {
-                  const worldMember = row.memberRef !== undefined
-                    ? conversationMemberByRef.get(row.memberRef)
-                    : row.isOwn === true ? selfConversationMember : undefined
-                  const worldAvatarRef = row.isOwn === true
-                    ? selfProfile?.avatarRef
-                    : worldMember?.avatarRef || (source?.kind === 'private_chat' ? source.avatarRef : undefined)
-                  return <Fragment key={row.id}>
-                    {startsDay && <li style={styles.date}><ArkmeConversationDate at={row.occurredAtMillis} /></li>}
-                    <li data-arkme-conversation-row={row.id} style={{ listStyle: 'none' }}>
-                      <ArkmeTimelinePublicNote
-                        recordRef={row.recordRef}
-                        authorName={row.authorName}
-                        occurredAtMillis={row.occurredAtMillis}
-                        isGroup={source?.kind === 'group_chat'}
-                        isOwn={row.isOwn === true}
-                        {...(worldMember?.displayName ? { memberName: worldMember.displayName } : {})}
-                        {...(worldAvatarRef === undefined ? {} : { avatarRef: worldAvatarRef })}
-                        showAvatar={showMessageAvatars}
-                        accountKey={authenticatedAccountKey ?? ''}
-                        selected={worldDetail?.timelineRecordRef === row.recordRef}
-                        {...(source?.kind === 'private_chat' && row.isOwn !== true && source.peerUserId !== undefined && source.peerUserId > 0 ? {
-                          onOpenAuthor: () => arkmeUi.showUserWorld({
-                            userId: source.peerUserId!,
-                            displayName: source.displayName || row.authorName || tr('即我用户'),
-                            ...(source.avatarRef ? { avatarRef: source.avatarRef } : {}),
-                          }),
-                        } : {})}
-                        onOpenDetail={(item, timelineRef) => timelineActions.current.openWorldDetail(item, timelineRef)}
-                      />
-                    </li>
-                  </Fragment>
-                }
-                if (row.kind === 'notice' && row.recall) {
-                  const detailRef = row.recall.snapshotRef
-                  const memberRef = row.recallSender?.memberRef
-                  const member = memberRef ? conversationMemberByRef.get(memberRef) : row.recall.own ? selfConversationMember : undefined
-                  const sender = row.recall.own ? selfProfile?.displayName || tr('我')
-                    : member?.displayName || row.recallSender?.senderName || source?.displayName || tr('对方')
-                  const avatarRef = row.recall.own ? selfProfile?.avatarRef : member?.avatarRef || (source?.kind === 'private_chat' ? source.avatarRef : undefined)
-                  const presentation = { isMe: row.recall.own, senderName: sender,
-                    ...(memberRef ? { memberRef } : {}), ...(avatarRef ? { avatarRef } : {}) }
-                  const memberTarget = messageMemberTarget(presentation, member)
-                  const next = rows[index + 1]
-                  const recallAvatarNode = showMessageAvatars ? <MessageAvatar label={sender}
-                    {...(avatarRef ? { avatarRef } : {})} {...(memberTarget ? { member: memberTarget } : {})}
-                    profileEnabled={source?.kind === 'group_chat' || (source?.kind === 'private_chat' && memberTarget?.isSelf === false)}
-                    hoverEnabled={source?.kind === 'group_chat' || (source?.kind === 'private_chat' && memberTarget?.isSelf === false)}
-                    onOpen={(...args) => timelineActions.current.openMemberProfile(...args)}
-                    onContextMenu={(...args) => timelineActions.current.openMemberMenu(...args)}
-                    onHover={(...args) => timelineActions.current.openMemberHover(...args)} /> : null
-                  const showRecallPresence = recallAvatarNode !== null
-                    && source?.kind === 'group_chat'
-                    && source.accessKind !== 'team_delegation'
-                    && !row.recall.own
-                    && memberTarget !== undefined
-                    && !memberTarget.isSelf
-                  return <Fragment key={row.id}>
-                    {startsDay && <li style={styles.date}><ArkmeConversationDate at={row.occurredAtMillis} /></li>}
-                    <li data-arkme-conversation-row={row.id} style={{ ...styles.row, ...(row.recall.own ? styles.rowMe : styles.rowOther) }}>
-                      <ArkmeRecalledMessage own={row.recall.own} pending={row.recallPending} sentAt={row.occurredAtMillis}
-                        bottomGap={!next || isSameDayConversationNotice(next, row.occurredAtMillis) ? 0 : undefined}
-                        header={source?.kind === 'group_chat' && !row.recall.own ? <ArkmeTimelineMessageHeader item={presentation} /> : undefined}
-                        avatar={showRecallPresence
-                          ? <span style={{ position: 'relative', display: 'inline-flex', alignSelf: 'flex-start', flex: 'none' }}>
-                              {recallAvatarNode}
-                              <ArkmeGroupMemberPresenceDot
-                                account={authenticatedAccountKey}
-                                source={source}
-                                memberRef={memberTarget.memberRef}
-                                size={9}
-                                ringColor={arkmeTheme.base}
-                                style={{ pointerEvents: 'none' }}
-                              />
-                            </span>
-                          : recallAvatarNode}
-                        senderLabel={row.item.message} onDetail={detailRef && source && activeSelectMode === undefined
-                          ? () => setRecallDetail({ scope: recallScope, target: { sourceRef: source.sourceRef, snapshotRef: detailRef } }) : undefined} />
-                    </li>
-                  </Fragment>
-                }
-                if (row.kind === 'notice' && row.recallPolicy && source) {
-                  return <Fragment key={`${row.id}:${row.recallPolicy.status}`}>
-                    {startsDay && <li style={styles.date}><ArkmeConversationDate at={row.occurredAtMillis} /></li>}
-                    <li data-arkme-conversation-row={row.id} style={source.kind === 'group_chat' ? arkmeConversationMessageLayout.notice : undefined}>
-                      {source.kind === 'private_chat' ? <ArkmeRecallPolicyCard event={row.recallPolicy} sourceRef={source.sourceRef} participant={source.displayName} />
-                        : recallPolicyUpdatedText(row.recallPolicy.mode)}
-                    </li>
-                  </Fragment>
-                }
-                if (row.kind === 'notice') return <Fragment key={row.id}>
-                  {startsDay && <li style={styles.date}><ArkmeConversationDate at={row.occurredAtMillis} /></li>}
-                  <li data-arkme-conversation-row={row.id} data-arkme-system-anchor-ref={row.systemRef} style={arkmeConversationMessageLayout.notice}>{row.recallSender
-                    ? row.recallSender.isMe ? tr('你撤回了一条消息') : tr('{v0}撤回了一条消息', { v0: arkmeTimelineMessageName(row.recallSender, selfProfile,
-                      row.recallSender.memberRef ? conversationMemberByRef.get(row.recallSender.memberRef) : undefined) })
-                    : row.item.message}
-                    {row.retryContent && <button type="button" style={styles.linkButton} onClick={() => timelineRefreshScheduler.request(0)}>{tr('重试')}</button>}
-                  </li>
-                </Fragment>
-                if (row.kind === 'moment') {
-                  return <Fragment key={row.id}>
-                    {startsDay && <li style={styles.date}><ArkmeConversationDate at={row.occurredAtMillis} /></li>}
-                    <ArkmeInterwovenMentionCard moment={row.item} rowId={row.id} onOpen={(...args) => timelineActions.current.openMomentDetail(...args)}
-                      highlighted={highlightedTargetUid === row.id} />
-                  </Fragment>
-                }
-                const item = presentTimelineBotSender(personalExtensionParents.has(row.item.itemUid)
-                  ? { ...row.item, extensionParent: personalExtensionParents.get(row.item.itemUid)! } : row.item, timelineBotPresentations)
-                const selfTopicPresentation = arkmeTimelineSelfTopicPresentation(item, source, selfSources)
-                const selfWorkspace = isArkmeSelfWorkspaceSource(source)
-                // A self-role is only a presentation identity. Keep item.isMe as
-                // the real author/permission fact, and choose the left lane here.
-                const role = arkmeSelfRoleForPresentation(item, source.kind)
-                const presentationIsMe = item.isMe && role === undefined
-                const roleFallback = role === undefined ? undefined : arkmeSelfRoleAvatarFallback(role)
-                const avatarProfile = selfProfile ?? (conversationBootstrap && conversationBootstrap.accountKey === authenticatedAccountKey
-                  && conversationBootstrap.content?.selfAvatarRef ? {avatarRef: conversationBootstrap.content.selfAvatarRef} : undefined)
-                const avatarRef = selfWorkspace
-                  ? arkmePersonalAvatarRef(item, avatarProfile)
-                  : arkmeTimelineAvatarRef(item, avatarProfile)
-                const messageMember = messageMemberTarget(item, item.memberRef === undefined
-                  ? (item.isMe ? selfConversationMember : undefined)
-                  : conversationMemberByRef.get(item.memberRef))
-                const messageHeader = presentationIsMe || source.kind === 'private_chat' ? null : <ArkmeTimelineMessageHeader
-                  item={item}
-                  {...(selfProfile === undefined ? {} : { profile: selfProfile })}
-                  {...(source.kind === 'group_chat' && messageMember !== undefined ? { member: messageMember } : {})}
-                />
-                const polishStatus = aiPolishStatus(item)
-                const selectedForAction = activeSelectMode?.selectedIds.has(arkmeTimelineOccurrenceKey(item)) === true
-                const isForwardMessageCard = item.forwardRecords !== undefined
-                const isSharedRecordingCard = item.sharedRecording !== undefined
-                const isStructuredMessageCard = isForwardMessageCard || isSharedRecordingCard
-                const isExtensionMessage = !isSharedRecordingCard && item.extensionParent !== undefined
-                const personalMessageAvatar = showMessageAvatars && !isSharedRecordingCard
-                  ? <MessageAvatar senderKind={item.senderKind} label={arkmeTimelineSenderName(item, selfProfile)}
-                    {...(avatarRef === undefined ? {} : { avatarRef })}
-                    {...(roleFallback === undefined ? {} : { fallback: roleFallback, label: `${role?.name ?? ''}的角色头像` })}
-                    {...(messageMember === undefined ? {} : { member: messageMember })}
-                    {...(source?.kind !== 'group_chat' || item.senderKind !== 'bot' ? {} : { bot: {
-                      itemUid: item.itemUid, name: item.senderName,
-                      ...(item.senderBotDirectoryKey === undefined ? {} : { directoryKey: item.senderBotDirectoryKey }),
-                      ...(avatarRef === undefined ? {} : { avatarRef }),
-                    } })}
-                    profileEnabled={source?.kind === 'group_chat' || (source?.kind === 'private_chat' && messageMember?.isSelf === false)}
-                    hoverEnabled={source.kind === 'group_chat' || (source.kind === 'private_chat' && messageMember?.isSelf === false)}
-                    onOpen={(...args) => timelineActions.current.openMemberProfile(...args)}
-                    onContextMenu={(...args) => timelineActions.current.openMemberMenu(...args)}
-                    onHover={(...args) => timelineActions.current.openMemberHover(...args)}
-                    onBotHover={(...args) => timelineActions.current.openBotHover(...args)}
-                    onBotMenu={(...args) => timelineActions.current.openBotMenu(...args)}
-                    onBotOpen={(...args) => timelineActions.current.openBotProfile(...args)}
-                  />
-                  : null
-                const showGroupMessagePresence = personalMessageAvatar !== null
-                  && item.representation === undefined
-                  && source.kind === 'group_chat'
-                  && source.accessKind !== 'team_delegation'
-                  && !presentationIsMe
-                  && item.senderKind !== 'bot'
-                  && messageMember !== undefined
-                  && !messageMember.isSelf
-                const messageAvatar = personalMessageAvatar && item.representation
-                  ? <span style={{ position: 'relative', display: 'inline-flex', alignSelf: 'flex-start' }}>
-                    {personalMessageAvatar}<TeamRepresentationBadge value={item.representation} compact side={presentationIsMe ? 'left' : 'right'} />
-                  </span>
-                  : showGroupMessagePresence
-                    ? <span style={{ position: 'relative', display: 'inline-flex', alignSelf: 'flex-start', flex: 'none' }}>
-                      {personalMessageAvatar}
-                      <ArkmeGroupMemberPresenceDot
-                        account={authenticatedAccountKey}
-                        source={source}
-                        memberRef={messageMember.memberRef}
-                        size={9}
-                        ringColor={arkmeTheme.base}
-                        style={{ pointerEvents: 'none' }}
-                      />
-                    </span>
-                    : personalMessageAvatar
-                const selectionAnchor = arkmeMessageSelectionAnchor(item)
-                const isHighlighted = highlightedTargetUid === row.id || recordReeditHighlightUid === item.itemUid
-                const next = rows[index + 1]
-                const messageBottomGap = !next || isSameDayConversationNotice(next, item.sendAtMillis) ? 0 : isSharedRecordingCard ? 42 : 18
-                return <Fragment key={conversationMessageRenderKey(item)}>
-                  {startsDay && <li style={styles.date}><ArkmeConversationDate at={item.sendAtMillis} /></li>}
-                  <li data-arkme-width-anchor={row.id} data-arkme-width-preview={(item.conversationPreview || item.textContent || item.title).slice(0, 320)}
-                    data-arkme-width-avatar={avatarRef}
-                    data-arkme-width-sender={role?.name ?? arkmeTimelineSenderName(item, selfProfile)}
-                    data-arkme-width-sender-kind={item.senderKind ?? 'human'}
-                    data-arkme-selection-key={arkmeTimelineOccurrenceKey(item)} data-arkme-conversation-row={row.id} data-arkme-message-item-uid={item.itemUid}
-                    data-arkme-message-version={item.recordVersion ?? 0} data-arkme-message-sequence={item.sequence}
-                    data-arkme-read-sequence={row.kind === 'message' && isIncomingForRead(row.item) && 'readSequence' in row ? row.readSequence : undefined}
-                    data-arkme-message-owner-id={item.recordOwnerUserId}
-                    aria-description={item.representation ? tr('代表{v0}发言', { v0: item.representation.name }) : undefined} style={{
-                    ...styles.row,
-                    ...(activeSelectMode === undefined
-                      ? isSharedRecordingCard
-                        ? styles.sharedRecordingRow
-                        : presentationIsMe ? styles.rowMe : styles.rowOther
-                      : selectionAnchor === 'avatar'
-                        ? styles.rowSelectAvatarMode
-                        : styles.rowSelectCardCenterMode),
-                    ...(activeSelectMode !== undefined ? { marginBottom: messageBottomGap } : {}),
-                    ...(selectedForAction ? styles.rowSelectedForAction : {}),
-                    ...(isHighlighted ? styles.rowSearchTarget : {}),
-                  }}
-                    onClickCapture={event => {
-                      if (activeSelectMode === undefined) return
-                      if (!arkmeShouldToggleMessageSelectFromRowClick(event.target)) return
-                      event.preventDefault()
-                      event.stopPropagation()
-                      timelineActions.current.toggleSelectedMessage(item)
-                    }}
-                  >
-                    {isHighlighted && <span
-                      key={`highlight:${conversationTargetLocatedRevisionRef.current}`}
-                      aria-hidden="true"
-                      data-arkme-highlight-backdrop="true"
-                      style={{ ...styles.rowSearchTargetBackdrop, bottom: (activeSelectMode === undefined ? messageBottomGap : 0) - 6, ...(highlightedTargetUid === row.id && transientReactionHighlightRef.current ? { animation: 'arkme-reaction-highlight 2s ease-out both' } : {}) }}
-                    />}
-                    {activeSelectMode !== undefined && <ArkmeMessageSelectionControl
-                      anchor={selectionAnchor}
-                      checked={selectedForAction}
-                      disabled={messageActionBusy !== undefined}
-                      onToggle={() => { timelineActions.current.toggleSelectedMessage(item) }}
-                    />}
-                    <div
-                      data-arkme-message-line={presentationIsMe && !isSharedRecordingCard ? 'self' : 'other'}
-                      style={{
-                      ...styles.messageLine,
-                      ...(activeSelectMode !== undefined && selectionAnchor === 'avatar' ? styles.messageLineSelectAvatarMode : {}),
-                      ...(presentationIsMe && !isSharedRecordingCard ? styles.messageLineMe : {}),
-                      ...(isForwardMessageCard ? styles.forwardMessageLine : {}),
-                      ...(isSharedRecordingCard ? styles.sharedRecordingMessageLine : {}),
-                      ...(activeSelectMode !== undefined && selectionAnchor === 'card-center' ? styles.messageLineSelectCardCenterMode : {}),
-                      // The viewport already supplies the gap above the composer.
-                      marginBottom: activeSelectMode === undefined ? messageBottomGap : 0,
-                    }}>
-                      {!isExtensionMessage && messageAvatar}
-                      <div style={{
-                        ...styles.messageBody,
-                        ...(presentationIsMe && !isSharedRecordingCard ? styles.messageBodyMe : {}),
-                        ...(isForwardMessageCard ? styles.forwardMessageBody : {}),
-                        ...(isSharedRecordingCard ? styles.sharedRecordingMessageBody : {}),
-                      }}>
-                        {!isSharedRecordingCard && !isExtensionMessage && messageHeader}
-                        {(() => {
-                          const reactionTarget = { resolveActor: resolveReactionActor, sourceKey: source.sourceKey, itemUid: item.itemUid, id: `${conversationKey}:${arkmeTimelineOccurrenceKey(item)}`, sourceRef: source.sourceRef, messageActionRef: item.messageActionRef ?? '', source: source.displayName, sourceKind: source.kind, text: item.textContent ?? '' }
-                          const canReact = !!item.messageActionRef
-                          const openMessageDetail = () => timelineActions.current.openNoteDetail(item)
-                          const sendPlaceholder = item.isMe && !item.timelineEventId ? sendPlaceholders.get(item.itemUid) : undefined
-                          const openMessageBubble = selfWorkspace ? openMessageDetail : () => timelineActions.current.openChatMessage(item)
-                          const messageTimestamp = source && item.offlineContextMessageRef && offlineMessageLinks.has(item.offlineContextMessageRef)
-                            ? <div className="arkme-offline-message-footer"><OfflineContextMessageLink onOpen={() => {
-                              const entry = offlineMessageLinks.get(item.offlineContextMessageRef!)!
-                              arkmeUi.showConversationTarget(source, entry.id, entry.startAtMillis, undefined, undefined, false, false, entry.id)
-                            }} /><MessageQuoteThreadTimestamp item={item} /></div>
-                            : <MessageQuoteThreadTimestamp item={item} />
-                          const messageBubble = <ArkmeConversationMessageBubble
-                            direction={role === undefined ? item.isMe ? 'self' : 'other' : 'self-role'}
-                            role={sendPlaceholder ? undefined : "button"}
-                            tabIndex={sendPlaceholder ? undefined : 0}
-                            data-arkme-send-placeholder={sendPlaceholder}
-                            style={{
-                              ...(isSharedRecordingCard ? styles.sharedRecordingBubble : {}),
-                              ...(isForwardMessageCard ? styles.forwardBubble : {}),
-                              ...(item.callRecord ? arkmeCallRecordBubbleStyle(presentationIsMe) : {}),
-                            }}
-                            onClick={event => {
-                              if (sendPlaceholder) return
-                              // Portal clicks follow the React tree but do not belong to this bubble's DOM.
-                              if (!(event.target instanceof Element) || !event.currentTarget.contains(event.target)) return
-                              if (event.target.closest('button,a,audio,video,input,select,textarea,[contenteditable],[role=link],[role=slider]')) return
-                              if (window.getSelection()?.toString()) return
-                              event.currentTarget.focus({ preventScroll: true })
-                              openMessageBubble()
-                            }}
-                            onKeyDown={event => {
-                              if (sendPlaceholder || event.target !== event.currentTarget) return
-                              if (event.key !== 'Enter' && event.key !== ' ') return
-                              event.preventDefault(); openMessageBubble()
-                            }}
-                            onContextMenu={event => { if (sendPlaceholder !== 'confirmed') timelineActions.current.openMessageMenu(item, event, event.currentTarget) }}
-                            aria-label={sendPlaceholder ? item.textContent : item.callRecord ? '打开通话详情' : isSharedRecordingCard ? '打开录音详情' : tr("打开快记详情")}
-                          ><MessageWorldPublicationBadge item={item} sourceRef={canPublishSelfNote(source, item) ? source.sourceRef : undefined} />{polishStatus !== '' && <span style={styles.polishMeta}>
-                            {item.aiPolish?.state === 'failed' ? <button data-arkme-feedback="neutral"
-                              type="button" style={styles.retry} onClick={event => { event.stopPropagation(); void timelineActions.current.retryAiPolish(item) }}
-                            >{polishStatus}</button> : polishStatus}
-                          </span>}
-                            <ArkmeMessageContent
-                              key={`message-content:${conversationOverlayKey}`}
-                              sessionAttachmentPreview
-                              attachmentNavigationKey={conversationMessageRenderKey(item)}
-                              item={item}
-                              mediaSelectionIsExplicit={reeditItems.has(item)}
-                              onCallDetailOpen={videoUrl => { timelineActions.current.openNoteDetail(item, videoUrl) }}
-                              sourceRef={source.sourceRef}
-                              sourceIdentityKey={conversationKey}
-                              sourceDisplayName={source.displayName}
-                              highlightMentions
-                              shareWebsite={shareWebsite}
-                              onMessageCopyLinkOpen={(...args) => timelineActions.current.openMessageCopyLinkDetail(...args)}
-                              onMentionClick={(...args) => timelineActions.current.openMentionMemberProfile(...args)}
-                              isMentionClickable={mentionOpensMemberProfile}
-                              onStickerForward={() => { openForwardTargetPicker([item]) }}
-                              onLaunchStickerWorkshop={context => { arkmeStickerPackStore.openWorkshop(context) }}
-                              onMediaRetry={(_block, attempt) => { timelineActions.current.retryMessageMedia(attempt) }}
-                              onLongArticleUpdated={detail => {
-                                setItems(current => current.map(candidate => candidate.itemUid === detail.itemUid
-                                  ? {
-                                    ...candidate,
-                                    title: detail.title,
-                                    textContent: detail.textContent,
-                                    textFormat: detail.textFormat ?? 'plain',
-                                    sendAtMillis: detail.sendAtMillis,
-                                    updateAtMillis: detail.updateAtMillis,
-                                    templateKind: 1,
-                                    displayKind: 1,
-                                    version: detail.version,
-                                    recordDurationMillis: detail.recordDurationMillis,
-                                    editDurationMillis: detail.editDurationMillis,
-                                  }
-                                  : candidate))
-                              }}
-                            />
-                            {!isSharedRecordingCard && <ArkmeTimelineAgentSourceBadge item={item} />}
-                            {canReact && authenticatedAccountKey && <ArkmeReactionSelections scope={authenticatedAccountKey} target={reactionTarget}
-                              actorName={selfProfile?.displayName.trim() || selfProfile?.nickname.trim() || '我'}
-                              actorGroupNickname={source.kind === 'group_chat' ? selfConversationMember?.memberName : undefined}
-                              actorAvatarRef={selfProfile?.avatarRef}
-                              onAdd={() => setReactionMenuRequest({ scope: authenticatedAccountKey, occurrenceKey: arkmeTimelineOccurrenceKey(item), toggle: true })} />}
-                            {extensionSendTasks.filter(task => (task.result?.recordUid ?? task.recordUid) === item.itemUid).map(task => <DetailExtensionSendStatus key={task.recordUid} task={task} />)}
-                            {timelineReeditJobs.filter(job => job.itemUid === item.itemUid && (job.state === 'failed' || job.state === 'uncertain')).map(job => <div key={job.submissionId} role="status" aria-label={tr("重新编辑保存状态")} style={styles.polishMeta}>
-                              {job.state === 'failed' ? tr("保存失败：{v0}", { v0: job.error ?? '请恢复编辑后重试' }) : '保存结果待确认'}
-                              {job.state === 'failed' && <button data-arkme-feedback="neutral" type="button" style={styles.retry} onClick={event => { event.stopPropagation(); void timelineActions.current.openRecordReedit(item) }}>{tr("恢复编辑")}</button>}
-                              {job.state === 'uncertain' && <button data-arkme-feedback="neutral" type="button" style={styles.retry} onClick={event => { event.stopPropagation(); void timelineActions.current.refreshReedits(true).catch(caught => setError(errorMessage(caught))) }}>{tr("核对结果")}</button>}
-                            </div>)}
-                            {(selfWorkspace || sourceIsChat) && activeSelectMode === undefined
-                              ? <RecordThoughtMessageFooter item={item} onOpen={openMessageDetail}>{messageTimestamp}</RecordThoughtMessageFooter>
-                              : messageTimestamp}
-                          </ArkmeConversationMessageBubble>
-                          const messageFileTasks = timelineFileTasksByItem.get(item.itemUid)?.filter(task => matchesFileSendTask(item, task)) ?? []
-                          const statusOnlyPlaceholder = sendPlaceholder === 'admission' || sendPlaceholder === 'attachment-recovery'
-                          const chatSendAccessory = sourceIsChat
-                            && presentationIsMe && !statusOnlyPlaceholder
-                          const pendingTask = chatSendAccessory ? messageFileTasks.find(task => task.result?.localState !== 'synced'
-                            && (task.state === 'queued' || task.state === 'uploading' || task.state === 'sending'
-                              || retryingFileTasks.has(task.taskRef))) : undefined
-                          const defaultUnread = conversationMessageDefaultUnread(item)
-                          const photoShowsProgress = item.contentBlocks?.some(block => block.kind === 'image'
-                            && (block.attachmentState === 'pending' || block.uploadProgress && block.uploadProgress.phase !== 'ready'))
-                          const sendingLabel = photoShowsProgress ? undefined : pendingTask
-                            ? tr(pendingTask.state === 'queued' ? '等待发送' : '正在发送…')
-                            : chatSendAccessory && !messageFileTasks.length && defaultUnread && item.status === 0
-                              ? tr('正在发送…') : undefined
-                          const hideReceipt = chatSendAccessory && messageFileTasks.some(task => task.state !== 'sent'
-                            && task.result?.localState !== 'synced')
-                          const fileSendStatus = messageFileTasks
-                            .filter(task => task.state !== 'sent' && fileTaskShowsInlineStatus(task, statusOnlyPlaceholder ? undefined : item.contentBlocks)
-                              && (task !== pendingTask || task.state === 'uploading' && task.fileRefs.length > 0))
-                            .map(task => {
-                              const working = retryingFileTasks.has(task.taskRef)
-                              const needsRecovery = task.state === 'failed' || task.state === 'uncertain'
-                              const compact = (selfWorkspace || sourceIsChat) && task.fileRefs.length === 0
-                              if (compact && selfWorkspace && (!needsRecovery || working)) return null
-                              const waiting = task.nextRetryAtMillis !== undefined
-                              let statusText: string
-                              if (working) statusText = tr(task.state === 'uncertain' ? '正在确认…' : '正在发送…')
-                              else if (waiting) statusText = tr('等待重试')
-                              else if (task.state === 'uncertain') statusText = tr('发送结果待确认')
-                              else if (task.state === 'failed') statusText = tr(task.result && task.delivery === 'progressive' ? '附件上传失败，消息已发送' : '发送失败')
-                              else if (task.state === 'queued') statusText = tr(task.fileRefs.length ? '等待上传' : '等待发送')
-                              else statusText = tr(task.state === 'uploading' && task.fileRefs.length ? '正在上传' : '正在发送…')
-                              return <ArkmeSendTaskStatus label={tr(task.fileRefs.length ? '附件发送状态' : '消息发送状态')} key={task.taskRef} state={task.state} own={presentationIsMe}>
-                                {needsRecovery && !working
-                                  ? <button type="button" aria-haspopup="menu" data-arkme-send-recovery-trigger
-                                      aria-label={tr('{status}，打开消息操作', { status: statusText })} title={task.error ?? statusText}
-                                      style={{ ...styles.fileTaskAction, color: task.state === 'failed' && !waiting ? arkmeTheme.danger : undefined }}
-                                      onClick={event => {
-                                        event.stopPropagation()
-                                        timelineActions.current.openFileRecoveryMenu(item, task, event.currentTarget)
-                                      }}>
-                                      <WarningCircleIcon size={15} aria-hidden />{compact && !statusOnlyPlaceholder ? null : statusText}
-                                    </button>
-                                  : <span>{statusText}</span>}
-                              </ArkmeSendTaskStatus>
-                            })
-                          if (statusOnlyPlaceholder) return <div data-arkme-send-placeholder={sendPlaceholder}>{fileSendStatus}</div>
-                          const sendFailure = selfWorkspace && messageFileTasks.length ? undefined : conversationMessageSendFailure(item)
-                          const uncertainReconciling = sendFailure?.state === 'uncertain' && reconcilingUncertainUids.has(item.itemUid)
-                          const canRecoverFailedSend = sendFailure !== undefined && uncertainSendSnapshotUids.has(item.itemUid)
-                          const textSendStatus = sendFailure && <ArkmeSendTaskStatus label={tr('消息发送状态')} state={sendFailure.state} own={presentationIsMe}>
-                            {sendFailure.state === 'uncertain' ? tr('发送结果待确认') : tr('发送失败')}：{sendFailure.message}
-                            {sendFailure.state === 'uncertain' && <>
-                              {' '}
-                              <button
-                                data-arkme-feedback="neutral"
-                                data-arkme-uncertain-reconcile="true"
-                                type="button"
-                                disabled={uncertainReconciling}
-                                style={{ ...styles.retry, color: arkmeTheme.info, marginLeft: 6 }}
-                                onClick={event => {
-                                  event.stopPropagation()
-                                  void timelineActions.current.reconcileUncertainSend(item)
-                                }}
-                              >
-                                {tr(uncertainReconciling ? '核对中…' : '核对结果')}
-                              </button>
-                            </>}
-                            {canRecoverFailedSend && <button
-                              data-arkme-feedback="neutral"
-                              data-arkme-uncertain-recover="true"
-                              type="button"
-                              disabled={uncertainReconciling || timelineReediting || archiveReadOnly || directAdmission.blocked}
-                              style={{ ...styles.retry, color: arkmeTheme.text, marginLeft: 8 }}
-                              onClick={event => {
-                                event.stopPropagation()
-                                timelineActions.current.recoverUncertainSend(item)
-                              }}
-                            >
-                              {tr('取回编辑')}
-                            </button>}
-                          </ArkmeSendTaskStatus>
-                          const auditStatusNode = !sendingLabel && !sendFailure
-                            ? <ArkmeMessageAuditStatus source={source} item={item} own={presentationIsMe} />
-                            : null
-                          const messageContentLine = isSharedRecordingCard
-                            ? messageBubble
-                            : <ArkmeMessageReadReceiptLine
-                              key={`read-receipt:${conversationOverlayKey}`}
-                              source={source}
-                              item={item}
-                              defaultUnread={defaultUnread}
-                              {...(sendingLabel === undefined ? {} : { sendingLabel })}
-                              hideReceipt={hideReceipt}
-                              wide={isStructuredMessageCard}
-                              onOpenMember={(...args) => timelineActions.current.openMemberProfile(...args)}
-                            >
-                              {messageBubble}
-                            </ArkmeMessageReadReceiptLine>
-                          const topicBadge = selfTopicPresentation === undefined
-                            ? null
-                            : <ArkmeTimelineSelfTopicBadge
-                                topic={selfTopicPresentation.topic}
-                                {...(selfTopicPresentation.displayLabel === undefined ? {} : { displayLabel: selfTopicPresentation.displayLabel })}
-                                onSelect={(...args) => timelineActions.current.activateSelfSource(...args)}
-                              />
-                          const reactionMessageLine = authenticatedAccountKey
-                              ? <ArkmeReactionPreview
-                                key={`reaction:${conversationKey}:${conversationMessageRenderKey(item)}`}
-                                enabled={canReact && activeSelectMode === undefined}
-                                isMe={presentationIsMe}
-                                scope={authenticatedAccountKey}
-                                openRequested={reactionMenuRequest?.scope === authenticatedAccountKey && reactionMenuRequest?.occurrenceKey === arkmeTimelineOccurrenceKey(item)}
-                                toggleRequested={reactionMenuRequest?.toggle === true}
-                                onOpenHandled={() => setReactionMenuRequest(undefined)}
-                                target={reactionTarget}>{messageContentLine}</ArkmeReactionPreview> : messageContentLine
-                          if (!isExtensionMessage || item.extensionParent === undefined) return <>
-                            {reactionMessageLine}
-                            {fileSendStatus}
-                            {textSendStatus}
-                            {auditStatusNode}
-                            {topicBadge}
-                          </>
-                          return <div
-                            data-arkme-extension-message-cluster="true"
-                            style={{
-                              ...styles.extensionMessageGroup,
-                              ...(presentationIsMe ? styles.extensionMessageGroupMe : {}),
-                            }}
-                          >
-                            <ArkmeExtensionParentPreview
-                              parent={item.extensionParent}
-                              isMe={presentationIsMe}
-                              onSelect={() => {
-                                if (item.extensionParent !== undefined) timelineActions.current.openTimelineExtensionParent(item.extensionParent, item)
-                              }}
-                            />
-                            <div
-                              data-arkme-extension-child-line="true"
-                              style={{
-                                ...styles.extensionChildLine,
-                                ...(presentationIsMe ? styles.extensionChildLineMe : {}),
-                              }}
-                            >
-                              {messageAvatar}
-                              <div style={{
-                                ...styles.extensionChildBody,
-                                ...(presentationIsMe ? styles.extensionChildBodyMe : {}),
-                              }}>
-                                {messageHeader}
-                                {reactionMessageLine}
-                                {fileSendStatus}
-                                {textSendStatus}
-                                {auditStatusNode}
-                                {topicBadge}
-                              </div>
-                            </div>
-                          </div>
-                        })()}
-                      </div>
-                    </div>
-                  </li>
-                </Fragment>
-  }, [offlineMessageLinks, personalExtensionParents, source, selfSources, selfProfile, conversationBootstrap, selfConversationMember, conversationMemberByRef, resolveReactionActor,
-    activeSelectMode, archiveReadOnly, authenticatedAccountKey, composerDraftKey, composerFilesDisabled, directAdmission.blocked,
-    timelineReediting, conversationKey, conversationOverlayKey, timelineFileTasksByItem, retryingFileTasks, sendPlaceholders,
-    highlightedTargetUid, mentionOpensMemberProfile, messageActionBusy, recordReeditHighlightUid,
-    reeditItems, timelineReeditJobs, shareWebsite, showMessageAvatars, locale, displayTimeZone, reactionMenuRequest, extensionSendTasks, timelineBotPresentations, worldDetail?.timelineRecordRef,
-    uncertainSendSnapshotUids, reconcilingUncertainUids])
+    const rowKey = row.kind === 'message'
+      ? conversationMessageRenderKey(row.item)
+      : row.kind === 'notice' && row.recallPolicy
+        ? `${row.id}:${row.recallPolicy.status}`
+        : row.id
+    return <ConversationMessageRow
+      key={rowKey}
+      row={row}
+      previous={index === 0 ? undefined : rows[index - 1]}
+      next={rows[index + 1]}
+      source={source}
+      sourceIsChat={sourceIsChat}
+      selfSources={selfSources}
+      selfProfile={selfProfile}
+      conversationBootstrap={conversationBootstrap}
+      selfConversationMember={selfConversationMember}
+      conversationMemberByRef={conversationMemberByRef}
+      resolveReactionActor={resolveReactionActor}
+      activeSelectMode={activeSelectMode}
+      archiveReadOnly={archiveReadOnly}
+      authenticatedAccountKey={authenticatedAccountKey}
+      composerDraftKey={composerDraftKey}
+      composerFilesDisabled={composerFilesDisabled}
+      directAdmissionBlocked={directAdmission.blocked}
+      timelineReediting={timelineReediting}
+      conversationKey={conversationKey}
+      conversationOverlayKey={conversationOverlayKey}
+      timelineFileTasksByItem={timelineFileTasksByItem}
+      sendPlaceholders={sendPlaceholders}
+      mentionOpensMemberProfile={mentionOpensMemberProfile}
+      messageActionBusy={messageActionBusy}
+      reeditItems={reeditItems}
+      timelineReeditJobs={timelineReeditJobs}
+      shareWebsite={shareWebsite}
+      showMessageAvatars={showMessageAvatars}
+      extensionSendTasks={extensionSendTasks}
+      timelineBotPresentations={timelineBotPresentations}
+      offlineMessageLinks={offlineMessageLinks}
+      personalExtensionParents={personalExtensionParents}
+      displayItemsRef={displayItemsRef}
+      textareaRef={textareaRef}
+      welcomeSuggestionRef={welcomeSuggestionRef}
+      timelineActions={timelineActions}
+      overlayStore={rowOverlayStore}
+      locale={locale}
+      timeZone={displayTimeZone}
+    />
+  }, [
+    offlineMessageLinks,
+    personalExtensionParents,
+    source,
+    sourceIsChat,
+    selfSources,
+    selfProfile,
+    conversationBootstrap,
+    selfConversationMember,
+    conversationMemberByRef,
+    resolveReactionActor,
+    activeSelectMode,
+    archiveReadOnly,
+    authenticatedAccountKey,
+    composerDraftKey,
+    composerFilesDisabled,
+    directAdmission.blocked,
+    timelineReediting,
+    conversationKey,
+    conversationOverlayKey,
+    timelineFileTasksByItem,
+    sendPlaceholders,
+    mentionOpensMemberProfile,
+    messageActionBusy,
+    reeditItems,
+    timelineReeditJobs,
+    shareWebsite,
+    showMessageAvatars,
+    locale,
+    displayTimeZone,
+    extensionSendTasks,
+    timelineBotPresentations,
+    rowOverlayStore,
+  ])
   const unwindowedMessageRows = useMemo(() => source && !unifiedWindow
     ? displayRows.map((_, index) => renderMessageRow(index)) : null,
   [source, unifiedWindow, displayRows, renderMessageRow])
@@ -12477,7 +10772,7 @@ export function ArkmeSurface({
       }}
       onReply={(target, quote) => {
         if (!source || source.sourceRef !== target.sourceRef || (!sourceIsChat && !isArkmeSelfWorkspaceSource(source))) return
-        const oldQuote = composerExtensionTarget?.quote
+        const oldQuote = arkmeComposerDraftStore.get(composerDraftKey).extensionTarget?.quote
         startMessageExtension(target.item, quote)
         if (oldQuote) showMessageActionStatus('已更换引用')
       }} />}
@@ -13166,397 +11461,79 @@ export function ArkmeSurface({
             style={{ visibility: activeSelectMode === undefined ? 'visible' : 'hidden' }}>
             <ArkmeTopicReadOnlyNotice />
           </div>}
-          {(!archiveReadOnly || activeRecordReeditComposer !== undefined) && <footer data-arkme-width-composer className="arkme-conversation-composer"
-            aria-hidden={activeSelectMode !== undefined || undefined}
-            {...(activeSelectMode === undefined ? {} : { inert: '' })}
-            style={{ ...styles.composer, ...(activeSelectMode === undefined ? {} : { visibility: 'hidden', pointerEvents: 'none' }) }}
-            onClick={event => { focusArkmeComposerFromClick(textareaRef.current, event) }}
-            onDragOver={event => { if (!composerFileAddingDisabled && Array.from(event.dataTransfer.types).includes('Files')) { event.preventDefault(); event.dataTransfer.dropEffect = 'copy' } }}
-            onDrop={event => { if (!composerFileAddingDisabled && event.dataTransfer.files.length > 0) { event.preventDefault(); void selectFiles(event.dataTransfer.files) } }}
-          ><div style={styles.composerStack}>
-            {activeRecordReeditComposer !== undefined && activeRecordReeditComposer.error !== ''
-              && <div role="alert" style={styles.error}>{activeRecordReeditComposer.error}</div>}
-            {activeRecordReeditComposer !== undefined && (activeRecordReeditComposer.conflict !== undefined
-              || (activeRecordReeditComposer.snapshot?.draft !== undefined
-                && activeRecordReeditComposer.snapshot.draft.baseVersion !== undefined
-                && activeRecordReeditComposer.snapshot.draft.baseVersion !== activeRecordReeditComposer.snapshot.version)) && <button data-arkme-feedback="neutral"
-              type="button" style={styles.retry} disabled={composerFilesDisabled}
-              aria-label={activeRecordReeditComposer.conflict === 'draft' ? '重新载入草稿' : '放弃草稿并重新载入'}
-              onClick={() => setRecordReeditComposer(current => sameArkmeRecordReeditSession(current, activeRecordReeditComposer)
-                ? { ...current, recoveryConfirmation: true } : current)}
-            >{activeRecordReeditComposer.conflict === 'draft' ? '重新载入草稿' : '放弃草稿并重新载入'}</button>}
-            {activeRecordReeditComposer?.recoveryConfirmation && <ArkmeConfirmDialog
-              titleId="arkme-reedit-recovery-title"
-              title={activeRecordReeditComposer.conflict === 'draft' ? '重新载入最新草稿？' : '放弃草稿并重新载入？'}
-              description={activeRecordReeditComposer.conflict === 'draft'
-                ? '当前输入区将替换为其他入口保存的最新草稿。不会删除草稿或修改已保存的快记。'
-                : '本机这份重新编辑草稿中的正文和附件改动将被放弃，重新载入已保存的快记。此操作不会删除线上附件。'}
-              busy={activeRecordReeditComposer.busy}
-              error={activeRecordReeditComposer.error}
-              confirmTone={activeRecordReeditComposer.conflict === 'draft' ? 'primary' : 'danger'}
-              confirmLabel={activeRecordReeditComposer.conflict === 'draft' ? '重新载入' : '放弃并重新载入'}
-              busyLabel={tr("正在重新载入…")}
-              onClose={() => setRecordReeditComposer(current => sameArkmeRecordReeditSession(current, activeRecordReeditComposer) && !current.busy
-                ? { ...current, recoveryConfirmation: false } : current)}
-              onConfirm={() => { void recoverRecordReedit() }}
-            />}
-            {composerInfoRow}
-            {(quoteNavigation.back || quoteNavigation.notice) && <div role="status" style={{ padding: '4px 10px', fontSize: 12, color: arkmeTheme.secondary }}>
-              {quoteNavigation.notice}
-              {quoteNavigation.back && <button type="button" onClick={() => { const back = quoteNavigation.back; quoteNavigation.clear(); if (source && back) arkmeUi.showConversationTarget(source, back.itemUid, back.sendAtMillis, conversationTargetIdentity(back)) }} style={{ border: 0, background: 'transparent', color: arkmeTheme.text, cursor: 'pointer', font: 'inherit' }}>返回回复位置</button>}
-            </div>}
-            {activeComposerTargetItem !== undefined && <ArkmeComposerTargetPreview
-              mode={activeRecordReeditComposer === undefined ? 'extension' : 'reedit'}
-              {...(activeRecordReeditComposer === undefined ? composerExtensionTarget?.quote ? { label: sourceIsChat ? `回复 ${arkmeTimelineDetailSenderText(activeComposerTargetItem, conversationMembers)}` : '延展片段' } : {} : { label: tr('重新编辑:') })}
-              text={activeRecordReeditComposer === undefined && composerExtensionTarget?.quote ? composerExtensionTarget.quote.text : activeComposerTargetItem.textContent.trim() || activeComposerTargetItem.title.trim()}
-              quote={activeRecordReeditComposer === undefined && !!composerExtensionTarget?.quote}
-              closeLabel={activeRecordReeditComposer === undefined ? composerExtensionTarget?.quote ? '取消引用' : '取消延展' : '关闭重新编辑'}
-              disabled={activeRecordReeditComposer?.busy === true || preparingReeditFiles}
-              onClose={() => {
-                if (activeRecordReeditComposer === undefined) { arkmeComposerDraftStore.setExtensionTarget(composerDraftKey, undefined); textareaRef.current?.focus() }
-                else void closeRecordReedit()
-              }}>
-                {(activeRecordReeditComposer !== undefined || !composerExtensionTarget?.quote) && <ArkmeComposerTargetAttachments blocks={activeComposerTargetItem.contentBlocks ?? []} />}
-            </ArkmeComposerTargetPreview>}
-            {activeRecordReeditComposer === undefined && composerExtensionTarget?.quote && !quoteReplySupport.ready && <div role="status" data-arkme-quote-support style={{ padding: '6px 10px', fontSize: 12, color: arkmeTheme.secondary }}>
-              {quoteReplySupport.message} <button type="button" onClick={quoteReplySupport.retry} style={{ font: 'inherit', color: arkmeTheme.text, border: 0, background: 'transparent', cursor: 'pointer' }}>重新检查</button>
-            </div>}
-            {sourceIsChat
-              && activeRecordReeditComposer === undefined
-              && !directAdmission.blocked
-              && activeSelectMode === undefined
-              && !archiveReadOnly
-              && hashTagTrigger === undefined
-              && mentionTrigger === undefined
-              && attachments.length === 0
-              && pendingArticle === undefined
-              && subscribedStickerPacks.accountKey === authenticatedAccountKey
-              && subscribedStickerPacks.items.length > 0
-              && <ArkmeStickerKeywordSuggestBar
-                query={visibleComposerText}
-                subscriptions={subscribedStickerPacks.items}
-                packItemsById={stickerPackItemsById.accountKey === authenticatedAccountKey ? stickerPackItemsById.itemsById : {}}
-                disabled={composerTextDisabled || stickerSuggestSending}
-                onSelect={sendSuggestedPackSticker}
-              />}
-            {source?.directPairKey?.startsWith('pending_email:') ? <button
-              type="button"
-              data-arkme-pending-email-reply-bar="true"
-              onClick={() => {
-                const to = source.counterpartEmail?.trim()
-                arkmeMailMiniApp.open({ route: 'compose', ...(to ? { to } : {}) })
-              }}
-              style={{
-                width: '100%',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: 8,
-                padding: '12px 16px',
-                borderRadius: 12,
-                border: `1px solid ${colors.border}`,
-                background: 'var(--arkme-surface, #f9fafb)',
-                color: 'var(--arkme-accent, #2563eb)',
-                fontSize: 14,
-                fontWeight: 500,
-                cursor: 'pointer',
-              }}
-            >
-              ✉️ {tr('点击通过即我邮箱回复')}{source.counterpartEmail ? ` (${source.counterpartEmail})` : ''}…
-            </button> : <ArkmeComposerCard focused={composerInputFocused} hasTarget={composerHasTarget} highlighted={composerResize.highlighted} borderColor={colors.border}
-              ref={composerRef}
-              className="arkme-conversation-composer-inner"
-              data-arkme-primary-composer="true"
-              data-arkme-composer-focused={composerInputFocused ? 'true' : 'false'}
-              data-arkme-composer-resize-highlighted={composerResize.highlighted ? 'true' : undefined}
-              style={{
-              ...styles.composerInner,
-              }}
-            >
-            {composerResize.handle}
-            {addMenuOpen && <ArkmeActionMenu label={tr("添加内容")} side="top"
-              getAnchorRect={() => addMenuTriggerRef.current?.getBoundingClientRect() ?? null}
-              onClose={() => setAddMenuOpen(false)} actions={[
-                { id: 'files', label: '本地文件', icon: <IconPaperclipOutlineMedium />, onSelect: () => { setAddMenuOpen(false); fileInputRef.current?.click() } },
-                activeRecordReeditComposer === undefined && { id: 'cloud', label: '云端文件', icon: <Cloud />, onSelect: () => { setResourcePicker({ kind: 'file', scope: captureComposerAsyncScope() }); setAddMenuOpen(false) } },
-                activeRecordReeditComposer === undefined && { id: 'article', label: '即我文档', icon: <Article />, disabled: pendingArticle?.sending === true, onSelect: () => { if (pendingArticle?.sending) return; setArticlePickerScope(captureComposerAsyncScope()); setAddMenuOpen(false) } },
-                activeRecordReeditComposer === undefined && { id: 'gallery', label: '视图库', icon: <Images />, onSelect: () => { setResourcePicker({ kind: 'gallery', scope: captureComposerAsyncScope() }); setAddMenuOpen(false) } },
-                activeRecordReeditComposer === undefined && source?.kind === 'private_chat' && { id: 'write-email', label: '邮件', icon: <Article />, onSelect: () => { setAddMenuOpen(false); arkmeMailMiniApp.open({ route: 'compose', ...(source?.counterpartEmail ? { to: source.counterpartEmail } : {}) }) } },
-              ]} />}
-            <input ref={fileInputRef} type="file" multiple hidden onChange={event => { void selectFiles(event.currentTarget.files) }} />
-            <div className="arkme-conversation-input-card">
-            {pendingArticle && <div data-arkme-pending-article="true" style={{ display: 'flex', gap: 12, alignItems: 'center', margin: '8px 12px', padding: '10px 12px', border: `1px solid ${arkmeTheme.border}`, borderRadius: 10, background: arkmeTheme.layer1, color: arkmeTheme.text }}>
-              <IconEditOutlineMedium />
-              <div style={{ minWidth: 0, flex: 1 }}>
-                <div style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', fontWeight: 600 }}>{pendingArticle.article.kind === 'existing' ? pendingArticle.article.detail.title : pendingArticle.article.draft.title}</div>
-                <div style={{ color: arkmeTheme.secondary, fontSize: 12, marginTop: 4 }}>{pendingArticle.sending ? '长文发送中…' : '长文将单独发送，原文字和附件保留'}</div>
-                {pendingArticle.error && <div role="alert" style={{ color: arkmeTheme.danger, fontSize: 12 }}>{pendingArticle.error} {tr("· 点击发送重试")}</div>}
-              </div>
-              <button type="button" aria-label={tr("移除待发送长文")} disabled={pendingArticle.sending} style={{ color: arkmeTheme.secondary, background: 'transparent', border: 0, cursor: 'pointer', fontSize: 20 }} onClick={() => { if (articleDraftKey) composerArticleStore.remove(articleDraftKey) }}>×</button>
-            </div>}
-            {visibleComposerAttachments.length > 0 && <ArkmeAttachmentStrip attachments={visibleComposerAttachments} disabled={composerFilesDisabled}
-              onMove={(from, to) => {
-                if (composerFilesDisabled) return
-                if (activeRecordReeditComposer === undefined) arkmeComposerDraftStore.moveAttachment(composerDraftKey, from, to)
-                else setRecordReeditComposer(current => {
-                  if (!sameArkmeRecordReeditSession(current, activeRecordReeditComposer)) return current
-                  const next = [...current.attachments]
-                  const attachment = next[from]
-                  if (attachment === undefined || to < 0 || to >= next.length) return current
-                  next.splice(from, 1); next.splice(to, 0, attachment)
-                  return { ...current, attachments: next, error: '' }
-                })
-              }}
-              canPreview={attachment => activeRecordReeditComposer === undefined
-                ? attachment.localFile !== undefined || attachment.resourceMediaRef !== undefined
-                : activeRecordReeditComposer.attachments.some(view => arkmeAttachmentId(view) === arkmeAttachmentId(attachment)
-                  && arkmeRecordReeditAttachmentBlock(view) !== undefined)}
-              onPreview={attachment => {
-                if (activeRecordReeditComposer === undefined) {
-                  const block = composerAttachmentBlock(attachment, 0)
-                  if (block) {
-                    if (attachmentPreviewBridge()?.version === 1) {
-                      try { openSessionAttachmentPreview(attachments.flatMap((value, index) => { const item = composerAttachmentBlock(value, index); return item ? [item] : [] }), block, 'composer') }
-                      catch { setError('无法创建预览窗口，请再次点击附件重试') }
-                    } else setDraftPreview(block)
-                  }
-                } else {
-                  const view = activeRecordReeditComposer.attachments.find(view => arkmeAttachmentId(view) === arkmeAttachmentId(attachment))
-                  if (view !== undefined) {
-                    const block = arkmeRecordReeditAttachmentBlock(view)
-                    if (block !== undefined && attachmentPreviewBridge()?.version === 1) {
-                      try { openSessionAttachmentPreview(activeRecordReeditComposer.attachments.flatMap(value => { const item = arkmeRecordReeditAttachmentBlock(value); return item === undefined ? [] : [item] }), block, 'composer-reedit') }
-                      catch { setError('无法创建预览窗口，请再次点击附件重试') }
-                    } else setDraftPreview(block)
-                  }
-                }
-              }}
-              onRemove={attachment => {
-                if (composerFilesDisabled) return
-                if (activeRecordReeditComposer !== undefined) {
-                  setRecordReeditComposer(current => sameArkmeRecordReeditSession(current, activeRecordReeditComposer)
-                    ? { ...current, attachments: current.attachments.filter(view => arkmeAttachmentId(view) !== arkmeAttachmentId(attachment)), error: '' }
-                    : current)
-                  setDraftPreview(undefined)
-                  return
-                }
-                arkmeComposerDraftStore.removeAttachment(composerDraftKey, arkmeAttachmentId(attachment))
-                if (attachment.localFile !== undefined) void callArkme('files.local.remove', { fileRef: attachment.localFile.fileRef }).catch(caught => setError(errorMessage(caught)))
-              }}
-            />}
-            {activeRecordReeditComposer?.attachments.some(attachment => attachment.unavailable) && <div role="status" style={styles.error}>{tr("部分附件不可用，请移除后重新添加")}</div>}
-            {activeConversation && draftPreview !== undefined && typeof document !== 'undefined' && createPortal(<ArkmeMediaPreview selected={draftPreview} blocks={activeRecordReeditComposer === undefined
-              ? attachments.flatMap((attachment, index) => { const block = composerAttachmentBlock(attachment, index); return block ? [block] : [] })
-              : activeRecordReeditComposer.attachments.flatMap(attachment => { const block = arkmeRecordReeditAttachmentBlock(attachment); return block === undefined ? [] : [block] })} onSelect={setDraftPreview} onClose={() => setDraftPreview(undefined)} openLocalFile={false} />, document.body)}
-            {activeRecordReeditComposer === undefined && hashTagTrigger !== undefined && <div ref={hashTagSuggestionListRef} style={styles.mentionSuggestions} role="listbox" aria-label={tr("选择标签")}>
-              {hashTagCandidates.length === 0 && !hashTagError
-                ? <div style={styles.mentionSuggestionsEmpty}>{hashTagLoading ? '正在加载标签…' : '暂无匹配标签，可继续输入创建新标签'}</div>
-                : hashTagCandidates.map((item, index) => <button data-arkme-feedback="neutral"
-                  key={`${item.normalizedTag}:${item.tagText}`}
-                  type="button"
-                  role="option"
-                  aria-selected={index === hashTagCandidateIndex}
-                  style={{
-                    ...styles.mentionSuggestionRow,
-                    ...(index === hashTagCandidateIndex ? styles.mentionSuggestionRowActive : {}),
-                  }}
-                  onMouseEnter={() => { setHashTagCandidateIndex(index) }}
-                  onMouseDown={event => {
-                    event.preventDefault()
-                    insertHashTagCandidate(item)
-                  }}
-                >
-                  <span style={{ ...styles.mentionSuggestionBotAvatar, flex: 'none', fontWeight: 600 }} aria-hidden>#</span>
-                  <span style={styles.mentionSuggestionText}>
-                    <span style={styles.mentionSuggestionName}>{item.tagText}</span>
-                    <span style={styles.mentionSuggestionSecondary}>{tr("使用")} {item.recordCount} {tr("次")}</span>
-                  </span>
-                </button>)}
-              {hashTagError && <div role="status" style={styles.mentionSuggestionsEmpty}>{tr("标签加载失败，")}<button type="button" onMouseDown={event => event.preventDefault()} onClick={() => hashTagRetryRef.current?.()}>{tr("重试")}</button>
-              </div>}
-            </div>}
-            {mentionTrigger !== undefined && <ArkmeMentionSuggestions session={mentionSession}
-              style={styles.mentionSuggestions!}
-              loading={mentionLoading}
-              error={sourceIsChat && (mentionBots.error||mentionTeams.error)} onRetry={()=>{mentionBots.retry();mentionTeams.retry()}} onSelect={insertMentionCandidate}
-              rowStyles={{ row: styles.mentionSuggestionRow!, rowActive: styles.mentionSuggestionRowActive!,
-                avatar: styles.mentionSuggestionAvatar!, botAvatar: styles.mentionSuggestionBotAvatar!,
-                text: styles.mentionSuggestionText!, name: styles.mentionSuggestionName!, secondary: styles.mentionSuggestionSecondary! }}
-            />}
-            <ArkmeRichComposerInput textFormat={activeRecordReeditComposer?.snapshot?.textFormat ?? activeRecordReeditComposer?.item.textFormat ?? 'plain'} markdownEnabled={activeRecordReeditComposer === undefined && markdownQuickNotesEnabled} key={activeRecordReeditComposer === undefined ? composerDraftKey : `record-reedit:${activeRecordReeditComposer.generation}`} className="arkme-conversation-textarea" ref={textareaRef} style={{ ...styles.textarea!, ...composerResize.editorStyle }} value={visibleComposerText} mentions={activeRecordReeditComposer === undefined ? composerDraft.mentions : activeRecordReeditComposer.mentions ?? []} emojis={activeRecordReeditComposer === undefined ? composerDraft.emojis : []} maxLength={activeRecordReeditComposer?.snapshot?.maxTextLength ?? (activeRecordReeditComposer?.item.displayKind === 1 ? 40000 : 20000)} placeholder={effectiveComposerPlaceholder} ariaLabel={activeRecordReeditComposer === undefined ? effectiveComposerPlaceholder : '重新编辑快记'} disabled={composerTextDisabled}
-              selectionRequest={activeConversation && !composerTextDisabled
-                && editedComposerSelection?.scope === composerAsyncScopeRef.current
-                && authenticatedAccountKey === editedComposerSelection.scope.accountKey
-                && activeRecordReeditComposer?.generation === editedComposerSelection.reeditGeneration
-                ? editedComposerSelection.request : undefined}
-              markdown={activeRecordReeditComposer === undefined && !directAdmission.blocked ? composerDraft.markdown : undefined}
-              onMarkdownChange={(markdown, text, mentions, emojis) => {
-                if (activeRecordReeditComposer === undefined && !directAdmission.blocked) arkmeComposerDraftStore.setMarkdown(composerDraftKey, markdown, text, mentions, emojis)
-              }}
-              onTextChange={updateComposerText}
-              onInputActivity={text => {
-                messagePreparing.input(text)
-                if (text.trim() && recordInputCaptureDraftKey) recordInputCaptureOwner.beginUserInput(recordInputCaptureDraftKey)
-              }}
-              onFocus={() => { messagePreparing.focus(true); setComposerInputFocused(true) }}
-              onBlur={() => { messagePreparing.focus(false); setComposerInputFocused(false) }}
-              onSelectionChange={updateComposerRichTrigger}
-              onPaste={event => {
-                if (composerFileAddingDisabled) return
-                const files = arkmeClipboardFiles(event.clipboardData)
-                if (files.length === 0) return
-                event.preventDefault()
-                const restoreFocus = beginPasteFocus()
-                setEditedComposerSelection(undefined)
-                void selectFiles(files, true).finally(restoreFocus)
-              }}
-              onKeyDown={event => {
-                if (event.nativeEvent.isComposing) return
-                if (activeRecordReeditComposer === undefined && hashTagTrigger !== undefined) {
-                  if (event.key === 'Escape') {
-                    event.preventDefault()
-                    dismissedHashTagStartRef.current = hashTagTrigger.startIndex
-                    setHashTagTrigger(undefined)
-                    return
-                  }
-                  if (event.key === 'ArrowDown' && hashTagCandidates.length > 0) {
-                    event.preventDefault()
-                    setHashTagCandidateIndex(index => (index + 1) % hashTagCandidates.length)
-                    return
-                  }
-                  if (event.key === 'ArrowUp' && hashTagCandidates.length > 0) {
-                    event.preventDefault()
-                    setHashTagCandidateIndex(index => (index + hashTagCandidates.length - 1) % hashTagCandidates.length)
-                    return
-                  }
-                  if ((event.key === 'Enter' || event.key === 'Tab') && hashTagCandidates.length > 0) {
-                    event.preventDefault()
-                    const selectedCandidate = hashTagCandidates[Math.min(hashTagCandidateIndex, hashTagCandidates.length - 1)]
-                    if (selectedCandidate !== undefined) insertHashTagCandidate(selectedCandidate)
-                    return
-                  }
-                }
-                if (mentionTrigger !== undefined && !event.nativeEvent.isComposing) {
-                  if (event.key === 'Escape') {
-                    event.preventDefault()
-                    setMentionTrigger(undefined)
-                    return
-                  }
-                  if (event.key === 'ArrowDown' && mentionCandidates.length > 0) {
-                    event.preventDefault()
-                    mentionSession.move(1)
-                    return
-                  }
-                  if (event.key === 'ArrowUp' && mentionCandidates.length > 0) {
-                    event.preventDefault()
-                    mentionSession.move(-1)
-                    return
-                  }
-                  if ((event.key === 'Enter' || event.key === 'Tab') && mentionSession.rows.length > 0) {
-                    event.preventDefault()
-                    const selectedCandidate = mentionSession.activeCandidate
-                    if (selectedCandidate !== undefined) insertMentionCandidate(selectedCandidate)
-                    return
-                  }
-                }
-                if (activeRecordReeditComposer !== undefined && !event.nativeEvent.isComposing && (event.key === 'Backspace' || event.key === 'Delete')) {
-                  const deletion = arkmeComposerAtomicDeletion(visibleComposerText, activeRecordReeditComposer.mentions ?? [],
-                    textareaRef.current?.selectionStart ?? visibleComposerText.length,
-                    textareaRef.current?.selectionEnd ?? visibleComposerText.length,
-                    event.key === 'Backspace' ? 'backward' : 'forward')
-                  if (deletion) {
-                    event.preventDefault()
-                    updateComposerText(deletion.text)
-                    focusEditedComposer(deletion.caretIndex)
-                    return
-                  }
-                }
-                if (activeRecordReeditComposer === undefined && !event.nativeEvent.isComposing && (event.key === 'Backspace' || event.key === 'Delete')) {
-                  const caret = arkmeComposerDraftStore.deleteMentionAtSelection(
-                    composerDraftKey,
-                    textareaRef.current?.selectionStart ?? draft.length,
-                    textareaRef.current?.selectionEnd ?? draft.length,
-                    event.key === 'Backspace' ? 'backward' : 'forward',
-                  )
-                  if (caret !== undefined) {
-                    event.preventDefault()
-                    focusEditedComposer(caret)
-                    return
-                  }
-                }
-                if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
-                  event.preventDefault()
-                  if (canSend) void send()
-                }
-              }} />
-            </div>
-            <div data-arkme-composer-footer="tools" style={styles.tools}><div style={styles.toolGroup}><ArkmeComposerToolButton ref={addMenuTriggerRef} onPointerDown={event => event.stopPropagation()} aria-label={tr("添加内容")} aria-haspopup="menu" aria-expanded={addMenuOpen} disabled={composerFileAddingDisabled} onClick={() => { setAddMenuOpen(value => !value) }}>{activeRecordReeditComposer !== undefined && preparingReeditFiles ? <ArkmeFilePreparingIndicator /> : <ArkmeComposerPlusIcon />}</ArkmeComposerToolButton><ArkmeEmojiPicker
-              representation={selectedTeamIdentity?.selection}
-              speakAsPersonal={speakAsPersonalInDelegatedGroup}
-              key={`emoji-picker:${authenticatedAccountKey}:${conversationOverlayKey}`}
-              accountKey={authenticatedAccountKey}
-              disabled={activeSelectMode !== undefined || directAdmission.blocked || activeRecordReeditComposer !== undefined}
-              scopeKey={composerDraftKey}
-              stickerPacksEnabled
-              {...(source?.kind === 'private_chat' || source?.kind === 'group_chat' ? { sourceRef: source.sourceRef } : {})}
-              onOpenStickerMarket={() => { arkmeUi.showMarketplace({ section: 'published', category: 'sticker' }) }}
-              onLaunchWorkshop={context => { arkmeStickerPackStore.openWorkshop(context) }}
-              getCaretGeometry={() => textareaRef.current?.getCaretGeometry()}
-              getEditorGeometry={() => textareaRef.current?.getEditorGeometry()}
-              onSelect={insertEmoji}
-              onUploadSticker={async file => {
-                if (composerDraftKey === undefined) throw new Error('请先选择聊天')
-                return await uploadFavoriteSticker(file)
-              }}
-              onStickerSent={async () => {
-                if (!sameComposerAsyncScope(renderedComposerAsyncScope)) return
-                await loadTimeline(undefined, false, 40, 'return-to-latest')
-              }}
-              onError={message => { setError(message) }}
-            />{authenticatedUserId !== undefined && activeRecordReeditComposer === undefined && arkmeSourceSupportsRecordInputCapture(source?.kind) && <ArkmeComposerScreenshotButton
-              userId={authenticatedUserId}
-              scope={composerAsyncScopeRef.current}
-              active={activeConversation}
-              disabled={composerFileAddingDisabled || activeSelectMode !== undefined || !activeConversation}
-              isCurrent={() => sameComposerAsyncScope(renderedComposerAsyncScope) && recordReeditComposerRef.current === undefined}
-              onBegin={options => {
-                syncComposerUserInput(true)
-                textareaRef.current?.focus({ preventScroll: true })
-                return beginPasteFocus({ nativeDialog: true, ...options })
-              }}
-              onFile={file => selectFiles([file], true)}
-              onError={message => setError(message)}
-            />}<ArkmeDictationButton key={`dictation:${composerDraftKey}:${activeRecordReeditComposer?.item.itemUid ?? ''}`} scopeKey={composerDraftKey} active={activeConversation && activeSelectMode === undefined} disabled={composerFilesDisabled || directAdmission.blocked} getTarget={() => textareaRef.current?.createDictationTarget?.()} onBusyChange={setDictationBusy} /></div><div style={styles.composerSendArea}>
-              {authenticatedUserId !== undefined && authenticatedAccountKey !== undefined
-                && source !== undefined && isArkmeSelfWorkspaceSource(source)
-                && activeRecordReeditComposer === undefined && <ArkmeSelfRolePicker
-                  accountKey={authenticatedAccountKey}
-                  userId={authenticatedUserId}
-                  selectedRole={selectedSelfRole}
-                  onSelect={setSelectedSelfRole}
-                  selfAvatarRef={selfProfile?.avatarRef}
-                  disabled={composerFilesDisabled || activeSelectMode !== undefined}
-                />}
-              {authenticatedAccountKey !== undefined && source?.kind === 'group_chat'
-                && activeRecordReeditComposer === undefined && <TeamGroupIdentityPicker
-                  key={JSON.stringify([authenticatedAccountKey, source.sourceRef])}
-                  accountKey={authenticatedAccountKey} sourceRef={source.sourceRef} selfAvatarRef={selfProfile?.avatarRef}
-                  value={selectedTeamIdentity} onSelect={selectTeamIdentity} onContextChange={handleTeamGroupContextChange}
-                  disabled={composerFilesDisabled || activeSelectMode !== undefined}
-                />}
-              <ArkmeComposerSendButton
-                disabled={!canSend}
-                ariaLabel={activeRecordReeditComposer === undefined ? pendingArticle ? '发送长文' : tr("发送消息") : '保存重新编辑'}
-                shortcutHint={attachmentPreparationHint(visibleComposerAttachments) ?? tr("Enter发送 / Shift+Enter换行")}
-                onClick={() => { void send() }}
-              />
-            </div></div>
-            {arkmeSourceSupportsRecordInputCapture(source?.kind) && <ArkmeBackgroundSoundWaveform
-              owner={recordInputCaptureOwner}
-              draftKey={recordInputCaptureDraftKey}
-            />}
-          </ArkmeComposerCard>}
-          </div></footer>}
+          {(!archiveReadOnly || activeRecordReeditComposer !== undefined) && <ArkmeConversationComposer
+            ref={composerHandleRef}
+            active={active}
+            activeConversation={activeConversation}
+            activeSelectMode={activeSelectMode}
+            archiveReadOnly={archiveReadOnly}
+            authenticatedAccountKey={authenticatedAccountKey}
+            authenticatedUserId={authenticatedUserId}
+            source={source}
+            selectedSource={selectedSource}
+            sourceIsChat={sourceIsChat}
+            conversationKey={conversationKey}
+            conversationOverlayKey={conversationOverlayKey}
+            composerDraftKey={composerDraftKey}
+            recordInputCaptureDraftKey={recordInputCaptureDraftKey}
+            recordInputCaptureOwner={recordInputCaptureOwner}
+            backgroundSoundSupported={backgroundSoundSupported}
+            backgroundSoundEligibilityReason={backgroundSoundEligibilityReason}
+            markdownQuickNotesEnabled={markdownQuickNotesEnabled}
+            directAdmission={directAdmission}
+            activeRecordReeditComposer={activeRecordReeditComposer}
+            recordReeditComposerRef={recordReeditComposerRef}
+            setRecordReeditComposer={setRecordReeditComposer}
+            preparingKeys={preparingKeys}
+            preparationJobsRef={preparationJobs}
+            busy={busy}
+            selectedSelfRole={selectedSelfRole}
+            onSelectSelfRole={setSelectedSelfRole}
+            selectedTeamIdentity={selectedTeamIdentity}
+            onSelectTeamIdentity={selectTeamIdentity}
+            onTeamGroupContextChange={handleTeamGroupContextChange}
+            speakAsPersonalInDelegatedGroup={speakAsPersonalInDelegatedGroup}
+            selectedTeamComposition={selectedTeamComposition}
+            selfProfile={selfProfile}
+            conversationMembers={conversationMembers}
+            conversationMemberByRef={conversationMemberByRef}
+            conversationMemberComplete={conversationMemberSnapshot.complete}
+            conversationMemberError={conversationMemberSnapshot.error}
+            conversationMemberRefreshing={conversationMemberSnapshot.refreshing}
+            conversationMemberReady={conversationMemberSnapshot.ready}
+            conversationArrangementRevision={conversationArrangementRevision}
+            conversationMiniAppEligible={conversationMiniAppEligible}
+            activeSidebarMiniAppExtensionId={activeSidebarMiniApp?.extensionId}
+            onOpenConversationSheetApp={openConversationSheetApp}
+            quoteNavigation={quoteNavigation}
+            onJumpToQuoteBack={back => {
+              if (source) arkmeUi.showConversationTarget(source, back.itemUid, back.sendAtMillis, conversationTargetIdentity(back))
+            }}
+            subscribedStickerPacks={subscribedStickerPacks}
+            stickerPackItemsById={stickerPackItemsById}
+            itemsRef={displayItemsRef}
+            bodyRef={bodyRef}
+            composerRef={composerRef}
+            textareaRef={textareaRef}
+            fileInputRef={fileInputRef}
+            composerAsyncScope={composerAsyncScope}
+            captureComposerAsyncScope={captureComposerAsyncScope}
+            sameComposerAsyncScope={sameComposerAsyncScope}
+            onSelectFiles={selectFiles}
+            onSend={send}
+            onCloseRecordReedit={closeRecordReedit}
+            onRecoverRecordReedit={recoverRecordReedit}
+            onReturnToLatestTimeline={async () => { await loadTimeline(undefined, false, 40, 'return-to-latest') }}
+            onCloseMemberMenu={closeMemberMenu}
+            onCloseBotMenu={closeBotMenu}
+            onCloseDrawerForThoughtSuggestion={() => {
+              setDrawer(undefined)
+              setDetailBackStack([])
+              pendingExtensionParentDetailRef.current = undefined
+            }}
+            onError={setError}
+            onBlockingOverlayChange={setComposerOverlayOpen}
+          />}
           {activeSelectMode !== undefined && <ArkmeMessageSelectionBar style={styles.selectBar} count={selectedMessageCount} actions={[
             source !== undefined && isArkmeSelfWorkspaceSource(source) && {
               id: 'assign', label: tr('指定主题'), icon: <ArkmeSelectActionIcon kind="assign" size={20} />,
@@ -13738,7 +11715,7 @@ export function ArkmeSurface({
           position={memberMenu.position}
           hoverAnchor={memberMenu.hoverAnchor}
           hoverSide={memberMenu.hoverSide}
-          onMention={() => { insertMemberMention(visibleMemberMenu) }}
+          onMention={() => { composerHandleRef.current?.insertMemberMention(visibleMemberMenu) }}
           onPrivateChat={() => { openPrivateChatForMember(visibleMemberMenu) }}
           onWorld={() => { openWorldForMember(visibleMemberMenu) }}
           onRecords={mode => { openMemberRecords(visibleMemberMenu, mode) }}
@@ -13756,7 +11733,7 @@ export function ArkmeSurface({
           hoverAnchor={botMenu.hoverAnchor}
           hoverSide={botMenu.hoverSide}
           position={botMenu.position}
-          onMention={insertBotMention}
+          onMention={(botRef, displayName) => { composerHandleRef.current?.insertBotMention(botRef, displayName) }}
           onRecords={mode => { openBotRecords(botMenu.identity, mode) }}
           canRemove={groupSelfRole === 'owner'}
           onRemove={bot => { openBotRemoval(botMenu.identity, bot) }}
@@ -14084,21 +12061,6 @@ export function ArkmeSurface({
           arkmeUi.selectSource(detailGroupTarget)
         } })}
       />}
-      {resourcePicker && sameComposerAsyncScope(resourcePicker.scope) && authenticatedAccountKey && authenticatedUserId !== undefined && composerDraftKey && typeof document !== 'undefined' && createPortal(
-        <ArkmeComposerResourcePicker kind={resourcePicker.kind} accountKey={authenticatedAccountKey} userId={authenticatedUserId}
-          limit={Math.max(0, 9 - attachments.length)} existingAssetUids={attachments.flatMap(item => item.asset ? [item.asset.fileAssetUid] : [])}
-          onClose={() => { setResourcePicker(undefined); if (sameComposerAsyncScope(resourcePicker.scope)) textareaRef.current?.focus() }}
-          onSelect={items => { if (!sameComposerAsyncScope(resourcePicker.scope)) return
-            arkmeComposerDraftStore.appendAttachments(composerDraftKey, items.map(item => ({ asset: item.asset, ...(item.mediaRef ? { resourceMediaRef: item.mediaRef } : {}), ...(item.mediaRef && item.asset.fileKind === 1 ? { previewUrl: createArkmeSdk().mediaUrl(item.mediaRef) } : {}) })), 9)
-          }} />, document.body)}
-      {articlePickerOpen && source !== undefined && authenticatedUserId !== undefined && typeof document !== 'undefined' && createPortal(
-        <ArkmeArticlePicker key={`${articleDraftKey}:${articlePickerScope.generation}`} sourceRef={source.sourceRef} userId={authenticatedUserId}
-          draftScope={`composer:${articleDraftKey}`}
-          composition={selectedTeamComposition}
-          onClose={() => { setArticlePickerScope(undefined); if (sameComposerAsyncScope(articlePickerScope)) textareaRef.current?.focus() }}
-          onSelect={article => { if (articleDraftKey && sameComposerAsyncScope(articlePickerScope)) composerArticleStore.set(articleDraftKey, article) }} />,
-        document.body,
-      )}
       {activeConversation && longArticleCreating && source !== undefined && typeof document !== 'undefined' && createPortal(
         <ArkmeLongArticleDialog
           key={composerDraftKey}

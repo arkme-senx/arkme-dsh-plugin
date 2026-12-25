@@ -2875,6 +2875,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
           onLaunchWorkshop={context => { arkmeStickerPackStore.openWorkshop(context) }}
           getCaretGeometry={() => textareaRef.current?.getCaretGeometry()}
           getEditorGeometry={() => textareaRef.current?.getEditorGeometry()}
+          getAnchorElement={() => composerRef.current}
           onBeforeToggle={() => { textareaRef.current?.captureSelection() }}
           onSelect={insertEmoji}
         />

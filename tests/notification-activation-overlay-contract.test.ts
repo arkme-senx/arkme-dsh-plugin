@@ -20,7 +20,7 @@ describe('notification activation overlay contract', () => {
     const search = readClient('ArkmeSearchSurface.tsx')
     const productNavigation = readClient('ArkmeProductNavigation.tsx')
     const startupGate = readClient('ArkmeStartupAuthGate.tsx')
-    const conversation = readClient('ArkmeSidebar.tsx')
+    const conversation = `${readClient('ArkmeSidebar.tsx')}\n${readClient('notification-overlay-guard.ts')}`
 
     expect(search).toContain('data-arkme-notification-blocking-overlay="true"')
     expect(productNavigation).toContain('setProfileOpen(false)')
