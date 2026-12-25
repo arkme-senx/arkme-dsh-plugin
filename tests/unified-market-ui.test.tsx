@@ -848,7 +848,7 @@ describe('Desktop Unified Market UI', () => {
     await act(async () => { confirmBtn!.click() })
     await flushPromises(4)
     expect(clientApi.callArkme).toHaveBeenCalledWith('extensions.delete', { extensionId: 'miniapp-owned-1' })
-    expect(onDeleted).toHaveBeenCalledWith('miniapp-owned-1')
+    expect(onDeleted).toHaveBeenCalledWith('miniapp-owned-1', { restartRequired: false })
     expect(onClose).toHaveBeenCalledOnce()
 
     // When DSH runtime is unavailable, show guidance instead of an always-failing delete button.
@@ -924,5 +924,35 @@ describe('Desktop Unified Market UI', () => {
     })
     await flushPromises(4)
     expect(el.textContent).not.toContain('待删小程序')
+    expect(el.textContent).not.toContain('请手动重启 DSH')
+
+    // Also verify restart_required: true preserves restart notice after detailOnly modal closes (R2-004).
+    const ownedRestart = {
+      ownedRef: 'owned-2', name: '重启小程序', description: 'desc',
+      artifactKind: 'arkme-miniapp', publish: { allowed: false },
+      published: { extensionId: 'mp-del-2', version: '1.0.0', visibility: 'public', artifactKind: 'arkme-miniapp' },
+    }
+    vi.spyOn(clientApi, 'callArkme').mockImplementation(async (op: string) => {
+      if (op === 'extensions.mine.list') return { items: [ownedRestart], warnings: [] }
+      if (op === 'extensions.install.preview') return { extension_id: 'mp-del-2', version: '1.0.0', manifest: { id: 'mp-del-2', name: '重启小程序', description: 'desc', runtime: 'miniapp' } }
+      if (op === 'extensions.delete') return { deleted: true, restart_required: true }
+      return { items: [], hasMore: false, has_more: false }
+    })
+    const el2 = renderNode(<ArkmeUnifiedMarketPage currentUserId={742} />)
+    await flushPromises(6)
+    await act(async () => {
+      el2.querySelector<HTMLButtonElement>('[data-unified-market-section="mine"]')!.click()
+    })
+    await flushPromises(6)
+    await act(async () => {
+      el2.querySelector<HTMLButtonElement>('[data-unified-market-category="miniapp"]')!.click()
+    })
+    await flushPromises(6)
+    await act(async () => { [...el2.querySelectorAll('button')].find(b => b.textContent?.includes('详情'))!.click() })
+    await flushPromises(6)
+    await act(async () => { [...document.body.querySelectorAll('button')].find(b => b.textContent?.includes('删除市集扩展'))!.click() })
+    await act(async () => { [...document.body.querySelectorAll('button')].find(b => b.textContent?.includes('确认删除'))!.click() })
+    await flushPromises(6)
+    expect(el2.textContent).toContain('请手动重启 DSH')
   })
 })

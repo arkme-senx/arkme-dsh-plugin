@@ -95,4 +95,56 @@ describe('BrowserPcmVoiceprintRecorder lifecycle safety', () => {
     expect(trackStop2).toHaveBeenCalledOnce()
     expect(cancelMocks.close).toHaveBeenCalledOnce()
   })
+
+  it('does not let a late-settling cancelled start A close generation B AudioContext (R2-006)', async () => {
+    const contexts: Array<{ close: ReturnType<typeof vi.fn>; resume: ReturnType<typeof vi.fn> }> = []
+    const stops: Array<ReturnType<typeof vi.fn>> = []
+    let finishResumeA!: () => void
+    let callIdx = 0
+    class FakeAudioContext {
+      sampleRate = 48_000
+      state = 'suspended'
+      destination = {}
+      close = vi.fn(async () => { this.state = 'closed' })
+      resume = vi.fn(() => {
+        if (contexts.length === 1) return new Promise<void>(resolve => { finishResumeA = resolve })
+        return Promise.resolve()
+      })
+      constructor() { contexts.push({ close: this.close, resume: this.resume }) }
+      createMediaStreamSource() { return { connect: vi.fn(), disconnect: vi.fn() } }
+      createScriptProcessor() { return { connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: null } }
+    }
+    vi.stubGlobal('navigator', {
+      mediaDevices: {
+        getUserMedia: vi.fn(async () => {
+          const stop = vi.fn()
+          stops.push(stop)
+          callIdx += 1
+          return { getTracks: () => [{ stop }] } as unknown as MediaStream
+        }),
+      },
+    })
+    vi.stubGlobal('window', { AudioContext: FakeAudioContext })
+
+    const recorder = new BrowserPcmVoiceprintRecorder()
+    const startA = recorder.start()
+    await vi.waitFor(() => expect(contexts).toHaveLength(1))
+    await recorder.cancel()
+    expect(contexts[0]?.close).toHaveBeenCalledOnce()
+    expect(stops[0]).toHaveBeenCalledOnce()
+
+    await recorder.start()
+    expect(contexts).toHaveLength(2)
+    expect(contexts[1]?.close).not.toHaveBeenCalled()
+
+    // Late A resume resolves after B started -> MUST NOT close B's AudioContext or stop B's track!
+    finishResumeA()
+    await startA
+    expect(contexts[1]?.close).not.toHaveBeenCalled()
+    expect(stops[1]).not.toHaveBeenCalled()
+
+    await recorder.cancel()
+    expect(contexts[1]?.close).toHaveBeenCalledOnce()
+    expect(stops[1]).toHaveBeenCalledOnce()
+  })
 })

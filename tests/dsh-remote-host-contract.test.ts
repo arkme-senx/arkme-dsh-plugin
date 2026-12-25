@@ -1146,20 +1146,29 @@ it('serializes stop() against an in-flight syncSession() and keeps connectionFli
   await Promise.resolve()
   expect((host as any).connected).toBe(true)
 
-  // Verify normal stop() drains pending turn/end batch before clearing started (R1-004).
-  const published = vi.fn(async () => undefined)
+  // Verify normal stop() rejects new commands via requireReady(), closes nativeTransport only after
+  // flushing the final turn/end batch, and clears started afterwards (R1-004/R2-005).
+  let releaseFlush!: () => void
+  const published = vi.fn(async () => { await new Promise<void>(r => { releaseFlush = r }) })
+  const closeNative = vi.fn()
   Object.assign(host, {
     connected: true,
     channelManager: { publishProjectionEvent: published, close: vi.fn(async () => {}) },
     sessionOwnership: new MemorySessionOwnership([['session-drain', '1']]),
     ledger: undefined,
     sessionLedger: undefined,
+    options: { ...(host as any).options, nativeTransport: { close: closeNative } },
   })
   await (host as any).publishProjectionEvent({
     kind: 'session-event', sessionId: 'session-drain',
     entry: { event: { type: 'turn/end', seq: 1, time: 1_500, data: {} } },
   })
-  await host.stop()
-  expect(published).toHaveBeenCalled()
+  const drainStop = host.stop()
+  await vi.waitFor(() => expect(published).toHaveBeenCalledOnce())
+  expect(() => (host as any).requireReady()).toThrow()
+  expect(closeNative).not.toHaveBeenCalled()
+  releaseFlush()
+  await drainStop
+  expect(closeNative).toHaveBeenCalled()
   expect((host as any).started).toBe(false)
 })

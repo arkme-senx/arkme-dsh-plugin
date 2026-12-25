@@ -69,11 +69,12 @@ describe('profile editing preserves mobile contract', () => {
     await expect(f.service.invitationRewards('test:43')).rejects.toMatchObject({ code: 'profile-account-changed' })
     expect(f.read).toHaveBeenCalledTimes(1)
   })
-  it('suppresses stale publicAvatarUrl right after avatar update but accepts fresh publicAvatarUrl on subsequent refresh', async () => {
-    const oldUrl = 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/avatar/old.png?x-oss-signature=old'
-    const newUrl = 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/avatar/new.png?x-oss-signature=new'
+  it('suppresses stale publicAvatarUrl (including intermediate B) during A->B->C guard window until URL matches latest asset (R2-003)', async () => {
+    const urlA = 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/avatar/oldasset01234567.png?x-oss-signature=old'
+    const urlB = 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/avatar/newasset01234567.png?x-oss-signature=b'
+    const urlC = 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/avatar/thirdasset012345.png?x-oss-signature=c'
     const f = fixture()
-    let publicUrl = oldUrl
+    let publicUrl = urlA
     f.setRaw({ head_img: 'file_asset://oldasset01234567' })
     f.post.mockImplementation(async (url: string, body: Record<string, unknown>) => {
       if (url.endsWith('update-user-info')) {
@@ -83,27 +84,27 @@ describe('profile editing preserves mobile contract', () => {
       return { items: [{ user_id: 42, nick_name: '原昵称', head_img: publicUrl }] }
     })
     const initial = await f.service.refreshProfileForSession({ userId: 42, accessToken: 'test', refreshToken: 'test' })
-    expect(initial.profile?.avatarUrl).toBe(oldUrl)
+    expect(initial.profile?.avatarUrl).toBe(urlA)
 
-    // Immediately after update, public endpoint still returns stale oldUrl -> must suppress oldUrl.
-    const immediatelyAfter = await f.service.updateProfile({
+    // Update A -> B while public still lags on A -> suppress A.
+    const afterB = await f.service.updateProfile({
       field: 'avatar', value: 'file_asset://newasset01234567', expectedAccountScope: 'test:42',
     })
-    expect(immediatelyAfter.profile?.avatarUrl).toBeUndefined()
-    expect(immediatelyAfter.profile?.avatarAssetRef).toBe('file_asset://newasset01234567')
+    expect(afterB.profile?.avatarUrl).toBeUndefined()
+    expect(afterB.profile?.avatarAssetRef).toBe('file_asset://newasset01234567')
 
-    // Update nickname in between (calls invalidate(42)) and update avatar again (A -> B -> nickname -> C):
-    // stale oldUrl MUST remain suppressed until public endpoint reflects newUrl (R1-011/R1-013/R1-017).
+    // Update nickname in between + update B -> C while public lags and returns intermediate B -> MUST suppress B too!
     await f.service.updateProfile({ field: 'nickname', value: '新昵称', expectedAccountScope: 'test:42' })
-    const secondAvatar = await f.service.updateProfile({
+    publicUrl = urlB
+    const afterC = await f.service.updateProfile({
       field: 'avatar', value: 'file_asset://thirdasset012345', expectedAccountScope: 'test:42',
     })
-    expect(secondAvatar.profile?.avatarUrl).toBeUndefined()
-    expect(secondAvatar.profile?.avatarAssetRef).toBe('file_asset://thirdasset012345')
+    expect(afterC.profile?.avatarUrl).toBeUndefined()
+    expect(afterC.profile?.avatarAssetRef).toBe('file_asset://thirdasset012345')
 
-    // Once public endpoint reflects newUrl -> MUST accept newUrl instead of permanently dropping it.
-    publicUrl = newUrl
+    // Once public endpoint reflects latest C asset URL -> MUST accept C immediately and clear guard.
+    publicUrl = urlC
     const refreshed = await f.service.refreshProfileForSession({ userId: 42, accessToken: 'test', refreshToken: 'test' })
-    expect(refreshed.profile?.avatarUrl).toBe(newUrl)
+    expect(refreshed.profile?.avatarUrl).toBe(urlC)
   })
 })

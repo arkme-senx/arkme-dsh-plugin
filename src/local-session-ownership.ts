@@ -4,7 +4,6 @@ import { mkdirSync } from 'node:fs'
 import { createConnection } from 'node:net'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import semver from 'semver'
 import { securePrivateDirectorySync, securePrivateFileSync } from './private-filesystem.js'
 
 const MAX_PEERS = 256
@@ -13,14 +12,6 @@ const PEER_PROBE_CONCURRENCY = 32
 const WAL_BUSY_RETRY_COUNT = 5
 const WAL_BUSY_RETRY_DELAY_MS = 25
 const WAL_SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4))
-
-export function isSupportedDshVersion(version: string): boolean {
-  const parsed = semver.parse(version)
-  return parsed !== null
-    && parsed.major === 0
-    && parsed.minor === 2
-    && semver.gte(parsed, '0.2.1-rc.2')
-}
 
 function enableWalWithBusyRetry(db: DatabaseSync): void {
   db.exec('PRAGMA busy_timeout = 1000;')

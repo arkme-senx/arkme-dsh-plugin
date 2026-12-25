@@ -1464,14 +1464,14 @@ function syncSpeakerOutputState() {
     mediaNode.volume = state.speakerEnabled ? 1 : 0;
   });
 }
-function getTRTCCloudInstance() {
-  if (!state.engine) {
+function getTRTCCloudInstance(engine = state.engine) {
+  if (!engine) {
     return null;
   }
-  if (typeof state.engine.getTRTCCloudInstance === "function") {
-    return state.engine.getTRTCCloudInstance();
+  if (typeof engine.getTRTCCloudInstance === "function") {
+    return engine.getTRTCCloudInstance();
   }
-  return state.engine.trtcCloud ?? null;
+  return engine.trtcCloud ?? null;
 }
 async function syncSpeakerOutputStateToEngine() {
   const trtcCloud = getTRTCCloudInstance();
@@ -1519,19 +1519,20 @@ function bindTRTCCloudEvent(eventName, handler) {
     handler: wrapped
   });
 }
-function unbindTRTCCloudEvents() {
-  const trtcCloud = getTRTCCloudInstance();
-  if (!trtcCloud || typeof trtcCloud.off !== "function") {
+function unbindTRTCCloudEvents(engine = state.engine, listeners = state.trtcCloudListeners) {
+  const trtcCloud = getTRTCCloudInstance(engine);
+  if (listeners === state.trtcCloudListeners) {
     state.trtcCloudListeners = [];
+  }
+  if (!trtcCloud || typeof trtcCloud.off !== "function") {
     return;
   }
-  state.trtcCloudListeners.forEach((item) => {
+  listeners.forEach((item) => {
     try {
       trtcCloud.off(item.eventName, item.handler, void 0);
     } catch (_) {
     }
   });
-  state.trtcCloudListeners = [];
 }
 async function configureTRTCAutoplayHandling() {
   const trtcCloud = getTRTCCloudInstance();
@@ -3547,18 +3548,19 @@ function bindEngineEvent(eventName, handler) {
     handler: wrapped
   });
 }
-function unbindEngineEvents() {
-  if (!state.engine) {
+function unbindEngineEvents(engine = state.engine, listeners = state.engineListeners) {
+  if (listeners === state.engineListeners) {
     state.engineListeners = [];
+  }
+  if (!engine || typeof engine.off !== "function") {
     return;
   }
-  state.engineListeners.forEach((item) => {
+  listeners.forEach((item) => {
     try {
-      state.engine.off(item.eventName, item.handler, void 0);
+      engine.off(item.eventName, item.handler, void 0);
     } catch (_) {
     }
   });
-  state.engineListeners = [];
 }
 function resetRuntimeState({ preserveBootstrap = false } = {}) {
   diagLog("reset_runtime_state", {
@@ -3629,10 +3631,18 @@ async function destroyEngine({ preserveBootstrap = false } = {}) {
   if (!targetEngine && !targetIM && activeDestroyPromise) {
     return activeDestroyPromise;
   }
-  // Claim and clear target references synchronously before the first await so
-  // concurrent KICKED_OUT, host logout, and login-failure paths never double-destroy.
+  // Snapshot listener lists and detach from the captured SDK instances synchronously
+  // BEFORE clearing state.engine so module-level SDK listeners are never leaked.
+  const targetTrtcListeners = state.trtcCloudListeners;
+  const targetEngineListeners = state.engineListeners;
+  state.trtcCloudListeners = [];
+  state.engineListeners = [];
   state.engine = null;
   sharedIM = undefined;
+  if (targetEngine) {
+    unbindTRTCCloudEvents(targetEngine, targetTrtcListeners);
+    unbindEngineEvents(targetEngine, targetEngineListeners);
+  }
   const run = (async () => {
     diagLog("destroy_engine_start", {
       preserveBootstrap,
@@ -3646,8 +3656,6 @@ async function destroyEngine({ preserveBootstrap = false } = {}) {
     });
     pendingHostPermissionRequests.clear();
     if (targetEngine) {
-      unbindTRTCCloudEvents();
-      unbindEngineEvents();
       try {
         await withTimeout(
           targetEngine.destroyInstance(),

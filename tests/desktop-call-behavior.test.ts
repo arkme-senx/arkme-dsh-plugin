@@ -779,9 +779,28 @@ describe('desktop-call runtime resilience behaviors (F2-F8)', () => {
     expect(engine.JSCallNativeFunctionPromise).not.toHaveBeenCalledWith('hangup')
   })
 
-  it('includes outgoingOnly in bootstrap reuse signature so switching to duplex rebinds incoming listener (B11)', async () => {
-    const firstEngine = createMockEngine()
-    const secondEngine = createMockEngine()
+  it('includes outgoingOnly in bootstrap reuse signature, detaches old listeners on a shared SDK bus, and deduplicates KICKED_OUT teardown (B11/R2-001)', async () => {
+    const sharedListeners = new Map<string, Array<(payload: Record<string, unknown>) => unknown>>()
+    const createSharedMockEngine = () => {
+      const e = createMockEngine()
+      e.on.mockImplementation((name: string, handler: (payload: Record<string, unknown>) => unknown) => {
+        const list = sharedListeners.get(name) ?? []
+        list.push(handler)
+        sharedListeners.set(name, list)
+      })
+      e.off.mockImplementation((name: string, handler: (payload: Record<string, unknown>) => unknown) => {
+        const list = sharedListeners.get(name)
+        if (list) sharedListeners.set(name, list.filter(item => item !== handler))
+      })
+      e.emitEvent = async (name: string, payload: Record<string, unknown> = {}) => {
+        for (const handler of [...(sharedListeners.get(name) ?? [])]) {
+          await handler(payload)
+        }
+      }
+      return e
+    }
+    const firstEngine = createSharedMockEngine()
+    const secondEngine = createSharedMockEngine()
     let instanceCount = 0
     const mockChatListeners = new Map<string, Array<() => void>>()
     const mockTencentChat = {
@@ -851,12 +870,17 @@ describe('desktop-call runtime resilience behaviors (F2-F8)', () => {
     await flushMicrotasks()
     expect(firstEngine.on).not.toHaveBeenCalledWith('onCallReceived', expect.any(Function))
 
-    // 2) Re-bootstrap with outgoingOnly=false -> MUST rebuild engine & bind ON_CALL_RECEIVED!
+    // 2) Re-bootstrap with outgoingOnly=false -> MUST detach old listeners on shared bus & rebuild engine!
+    const oldBeginCount = sharedListeners.get('onCallBegin')?.length ?? 0
+    expect(oldBeginCount).toBe(1)
     hostQueue.push(JSON.stringify({ type: 'bootstrap', payload: { ...basePayload, outgoingOnly: false } }))
     subscriber?.()
     await flushMicrotasks()
+    expect(firstEngine.off).toHaveBeenCalled()
     expect(firstEngine.destroyInstance).toHaveBeenCalledTimes(1)
     expect(secondEngine.on).toHaveBeenCalledWith('onCallReceived', expect.any(Function))
+    // Shared bus must contain only the NEW engine's listener (1 total, not 2!).
+    expect(sharedListeners.get('onCallBegin')).toHaveLength(1)
 
     // 3) acceptIncomingCall closes microphone if engine.accept() throws!
     secondEngine.accept.mockRejectedValueOnce(new Error('accept failed'))

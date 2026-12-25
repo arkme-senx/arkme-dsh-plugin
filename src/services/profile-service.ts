@@ -185,7 +185,6 @@ export class ProfileService {
   private readonly historicalAvatarBatches = new Map<string, Promise<void>>()
   private readonly avatarRevisions = new Map<number, number>()
   private readonly pendingAvatarRefresh = new Map<number, {
-    stalePublicUrlIdentities: Set<string>
     avatarAssetRef: string
     updatedAtMillis: number
   }>()
@@ -618,14 +617,19 @@ export class ProfileService {
         : this.publicProfilesByUserIds([session.userId], session))
         .then(profiles => profiles.get(session.userId)?.avatarUrl)
         .catch(() => undefined)
-      const publicAvatarIdentity = publicAvatarUrl ? imagePresentationIdentity(publicAvatarUrl) : undefined
-      const publicAvatarIsStale = pendingGuardActive
-        && publicAvatarIdentity !== undefined
-        && pendingAvatar.stalePublicUrlIdentities.has(publicAvatarIdentity)
-      if (pendingGuardActive && publicAvatarUrl !== undefined && !publicAvatarIsStale) {
+      const pendingAssetId = pendingAvatar?.avatarAssetRef.replace(/^file_asset:\/\//i, '')
+      const publicMatchesPendingAsset = pendingGuardActive
+        && publicAvatarUrl !== undefined
+        && pendingAssetId !== undefined
+        && pendingAssetId.length > 0
+        && publicAvatarUrl.includes(pendingAssetId)
+      if (publicMatchesPendingAsset) {
         this.pendingAvatarRefresh.delete(session.userId)
       }
-      const avatarUrl = publicAvatarIsStale
+      // During the post-avatar-mutation guard window, never accept a publicAvatarUrl unless
+      // it can be confirmed to match the latest written avatarAssetRef; this prevents stale
+      // intermediate URLs (A -> B -> C returning A then B) from overwriting the newer edit.
+      const avatarUrl = pendingGuardActive && !publicMatchesPendingAsset
         ? (/^https?:\/\//i.test(rawAvatarRef) ? rawAvatarRef : undefined)
         : publicAvatarUrl ?? (/^https?:\/\//i.test(rawAvatarRef) ? rawAvatarRef : undefined)
       const selfAvatarVersionSource = avatarUrl ?? avatarAssetRef
@@ -729,29 +733,11 @@ export class ProfileService {
       await assertOwner()
       // A pre-mutation read must finish before the final authoritative refresh.
       await this.profileInFlight.get(session.userId)?.catch(() => undefined)
-      const previousProfileBeforeMutation = input.field === 'avatar'
-        ? (this.profileCache.get(session.userId)?.value.profile
-          ?? (await this.runtime.stateStore?.cachedProfile?.(session.userId).catch(() => undefined))?.profile
-          ?? null)
-        : null
-      const previousUrlIdentity = previousProfileBeforeMutation?.avatarUrl
-        ? imagePresentationIdentity(previousProfileBeforeMutation.avatarUrl)
-        : undefined
-      const existingPendingAvatar = input.field === 'avatar'
-        ? this.pendingAvatarRefresh.get(session.userId)
-        : undefined
-      const stalePublicUrlIdentities = new Set<string>(
-        existingPendingAvatar && Date.now() - existingPendingAvatar.updatedAtMillis < PROFILE_CACHE_TTL_MS
-          ? existingPendingAvatar.stalePublicUrlIdentities
-          : [],
-      )
-      if (previousUrlIdentity !== undefined) stalePublicUrlIdentities.add(previousUrlIdentity)
       this.invalidate(session.userId)
       this.runtime.requestCoordinator.invalidateKey(this.runtime.requestScope(session.userId), 'profile:self')
       if (input.field === 'avatar') {
         this.avatarRevisions.set(session.userId, Math.max(Date.now(), (this.avatarRevisions.get(session.userId) ?? 0) + 1))
         this.pendingAvatarRefresh.set(session.userId, {
-          stalePublicUrlIdentities,
           avatarAssetRef: value,
           updatedAtMillis: Date.now(),
         })

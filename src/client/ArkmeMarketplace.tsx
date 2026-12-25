@@ -1999,7 +1999,7 @@ export function ArkmeMarketplace({
   detailOnly?: boolean
   allowDeleteOwnedDetail?: boolean | undefined
   deleteOwnedBlockedReason?: string | undefined
-  onExtensionDeleted?: ((extensionId: string) => void) | undefined
+  onExtensionDeleted?: ((extensionId: string, result: { restartRequired: boolean }) => void) | undefined
 }) {
   useArkmeLocale()
   const initialDetailId = normalizedInitialMarketplaceExtensionId(initialExtensionId)
@@ -2777,7 +2777,7 @@ export function ArkmeMarketplace({
       setLoadedTabs(current => new Set(current).add('installed').add('mine').add('updates'))
       setUninstallConfirmExtensionId(undefined)
       setDeleteConfirmExtensionId(undefined)
-      onExtensionDeleted?.(extensionId)
+      onExtensionDeleted?.(extensionId, { restartRequired: result.restart_required === true })
       closeDetail()
       setRestartNotice(result.restart_required
         ? '扩展已完全删除；请手动重启 DSH，使当前进程卸载残留的 Client/原生能力。'

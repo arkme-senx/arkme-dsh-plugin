@@ -2722,7 +2722,7 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
         {...(currentUserId === undefined ? {} : { currentUserId })}
         {...(currentUserAvatarRef === undefined ? {} : { currentUserAvatarRef })}
         {...(onPrivateChatOpened === undefined ? {} : { onPrivateChatOpened })}
-        onExtensionDeleted={extensionId => {
+        onExtensionDeleted={(extensionId, deleteResult) => {
           pubAllSeqRef.current += 1
           pubAllAbortRef.current?.abort()
           miniAppsSeqRef.current += 1
@@ -2735,6 +2735,9 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
           setMyMiniApps(curr => curr.filter(item => item.published?.extensionId !== extensionId))
           setMiniAppsItems(curr => curr.filter(item => item.extension_id !== extensionId))
           setAllMiniApps(curr => curr.filter(item => item.extension_id !== extensionId))
+          if (deleteResult.restartRequired) {
+            setNotice(tr('已删除小程序；请手动重启 DSH，使当前进程卸载残留的 Client/原生能力。'))
+          }
           void loadMine({ silent: true })
         }}
         onClose={() => setDetailTarget(undefined)}

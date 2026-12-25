@@ -372,9 +372,11 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
     this.lifecycleEpoch += 1
     this.connectionEpoch += 1
     this.stopping = true
-    if (!flushPending) this.started = false
+    if (!flushPending) {
+      this.started = false
+      this.options.nativeTransport?.close()
+    }
     this.stopApiProxyEvents()
-    this.options.nativeTransport?.close()
     this.connectionController?.abort()
     this.connectionController = undefined
     this.connectionFlight = undefined
@@ -401,6 +403,7 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
         else this.clearPendingSessionEventBatches()
       } finally {
         this.started = false
+        this.options.nativeTransport?.close()
       }
       try {
         await this.deactivateAccount()
@@ -1727,6 +1730,8 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
             }
           } } : {}),
           call: async (request, signal) => {
+            this.requireReady()
+            signal.throwIfAborted()
             const native = () => this.options.sessionChannel!.native(request.runtimeRef, request.sessionRef, request.body, signal)
             if (nativeRequestIsRead(request.body)) return native()
             const envelope = parseDshRemoteRequest({ protocol: 'dsh.remote', protocol_major: 1, kind: 'request',
@@ -2443,7 +2448,7 @@ export class ArkmeRemoteRealtimeHost implements DshRemoteHostFacade {
   }
 
   private requireReady(): void {
-    if (!this.started || this.accountId === undefined || this.runtime === undefined) {
+    if (!this.started || this.stopping || this.accountId === undefined || this.runtime === undefined) {
       throw new DshRemoteError('REMOTE_LOGIN_REQUIRED', '请先登录 Arkme 后使用远控')
     }
   }
