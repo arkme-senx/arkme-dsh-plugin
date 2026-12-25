@@ -4,8 +4,7 @@ import { parseArkoTimelineCache } from '../arko-timeline-cache.js'
 import { WindowedTimelineRows } from './WindowedTimelineRows.js'
 import { subscribeThoughtInvalidation } from './thought-invalidations.js'
 import { arkoTimelineMemory } from './arko-timeline-memory.js'
-import { ArkoInteractionRow } from './ArkoInteractionRow.js'
-import type { ArkmeArkoTimelineCache, ArkmeArkoInteractionPage, ArkmeArkoInteraction } from '../arko-timeline-contract.js'
+import type { ArkmeArkoTimelineCache } from '../arko-timeline-contract.js'
 import { arkoLifecycleSync } from './arko-lifecycle-sync.js'
 import type { ArkmeArkoLifecycleItem, ArkmeArkoLifecycleSnapshot } from '../arko-lifecycle-contract.js'
 import { ArkmeDictationButton } from './ArkmeDictationButton.js'
@@ -878,21 +877,6 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     return () => { active = false }
   }, [accountKey, refreshModelCatalog, sessionReadyForModels])
   const [messages, setMessages] = useState<ArkoMessage[]>(initialTimeline.current?.messages ?? [])
-  const interactionReadQueue = useRef<Promise<unknown>>(Promise.resolve())
-  const readInteractions = useCallback((query: import('../arko-timeline-contract.js').ArkmeArkoInteractionQuery, signal: AbortSignal) => {
-    const task = interactionReadQueue.current.catch(() => undefined).then(() => { signal.throwIfAborted(); return callArkme<ArkmeArkoInteractionPage>('arko.interactions', { ...query }, signal) })
-    interactionReadQueue.current = task
-    return task
-  }, [])
-  const [interactions, setInteractions] = useState<ArkmeArkoInteraction[]>(initialTimeline.current?.interactions ?? [])
-  const [interactionCursor, setInteractionCursor] = useState<string | undefined>(initialTimeline.current?.interactionCursor)
-  const [interactionBeforeMillis, setInteractionBeforeMillis] = useState<number | undefined>(initialTimeline.current?.interactionBeforeMillis)
-  const [interactionError, setInteractionError] = useState('')
-  const mergeInteractions = (old: ArkmeArkoInteraction[], page: ArkmeArkoInteractionPage) => {
-    const removed = new Set(page.removedKeys)
-    return [...new Map([...old.filter(item => !removed.has(item.interactionKey)), ...page.items].map(item => [item.interactionKey, item])).values()]
-      .sort((a,b) => a.occurredAtMillis - b.occurredAtMillis || a.interactionKey.localeCompare(b.interactionKey))
-  }
   const [historyWindow, setHistoryWindow] = useState<ArkmeArkoContextWindow>()
   const [windowLoading, setWindowLoading] = useState(false)
   const [windowError, setWindowError] = useState<{ direction: 'asc' | 'desc'; message: string }>()
@@ -949,9 +933,9 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   const [loading, setLoading] = useState(!initialTimeline.current)
   const [historyLoading, setHistoryLoading] = useState(false)
   const timelineSnapshot = useRef<ArkmeArkoTimelineCache>()
-  const committedTimeline: ArkmeArkoTimelineCache = { schemaVersion: 1, savedAtMillis: Date.now(), messages, interactions,
-    ...(session ? { session } : {}), ...(historyCursor ? { historyCursor } : {}), ...(interactionCursor ? { interactionCursor } : {}),
-    ...(historyBeforeMillis ? { historyBeforeMillis } : {}), ...(interactionBeforeMillis ? { interactionBeforeMillis } : {}) }
+  const committedTimeline: ArkmeArkoTimelineCache = { schemaVersion: 1, savedAtMillis: Date.now(), messages, interactions: [],
+    ...(session ? { session } : {}), ...(historyCursor ? { historyCursor } : {}),
+    ...(historyBeforeMillis ? { historyBeforeMillis } : {}) }
   const restoredTimelineScope = useRef<string>()
   const [viewportAnchor, setViewportAnchor] = useState<string | undefined>(initialTimeline.current?.viewport?.anchorId)
   const restoreTimelineViewport = useRef(initialTimeline.current?.viewport)
@@ -959,9 +943,9 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     if (restoredTimelineScope.current === accountKey) return
     restoredTimelineScope.current = accountKey
     const cached = arkoTimelineMemory.get(accountKey)
-    setMessages(cached?.messages ?? []); setInteractions(cached?.interactions ?? []); setSession(cached?.session)
-    setHistoryCursor(cached?.historyCursor); setInteractionCursor(cached?.interactionCursor); setInteractionError('')
-    setHistoryBeforeMillis(cached?.historyBeforeMillis); setInteractionBeforeMillis(cached?.interactionBeforeMillis)
+    setMessages(cached?.messages ?? []); setSession(cached?.session)
+    setHistoryCursor(cached?.historyCursor)
+    setHistoryBeforeMillis(cached?.historyBeforeMillis)
     setViewportAnchor(cached?.viewport?.anchorId)
     restoreTimelineViewport.current = cached?.viewport
     followTailRef.current = cached?.viewport?.followTail ?? true
@@ -969,12 +953,12 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   }, [accountKey])
   useLayoutEffect(() => {
     const viewport = restoreTimelineViewport.current, body = bodyRef.current
-    if (!viewport || !body || !messages.length && !interactions.length) return
+    if (!viewport || !body || !messages.length) return
     const offset = arkmeConversationAnchorOffset(body,viewport.anchorId)
     body.scrollTop = viewport.followTail ? body.scrollHeight : offset === undefined || viewport.anchorOffset === undefined
       ? viewport.scrollTop : Math.max(0,body.scrollTop+offset-viewport.anchorOffset)
     restoreTimelineViewport.current = undefined
-  }, [messages, interactions])
+  }, [messages])
   useLayoutEffect(() => {
     if (!accountKey) return
     const body = bodyRef.current
@@ -999,7 +983,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       void callArkme('arko.timeline.cache', { accountScope: accountKey, value: snapshot }).catch(() => undefined)
     }, 700)
     return () => clearTimeout(timer)
-  }, [accountKey, messages, interactions, historyCursor, interactionCursor, historyBeforeMillis, interactionBeforeMillis, session])
+  }, [accountKey, messages, historyCursor, historyBeforeMillis, session])
   const bottomVisibility = useScrollBottomVisibility(bodyRef, recordsRef, !loading, visibleMessages)
   const measureBottom = useRef(bottomVisibility.measure)
   measureBottom.current = bottomVisibility.measure
@@ -1037,7 +1021,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
     if (bodyRef.current) observer.observe(bodyRef.current)
     if (recordsRef.current) observer.observe(recordsRef.current)
     return () => observer.disconnect()
-  }, [loading, visibleMessages, interactions, bottomVisibility.measure])
+  }, [loading, visibleMessages, bottomVisibility.measure])
   const [sending, setSending] = useState(false)
   const [clearing, setClearing] = useState(false)
   const selectingModel = arkoModelCache.isSelecting(accountKey)
@@ -1247,9 +1231,9 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         if (cached) {
           const cachedMessages = cached.messages
           arkoTimelineMemory.set(accountKey, cached)
-          setMessages(current => mergeCachedMessages(current, cachedMessages)); setInteractions(cached.interactions); setSession(cached.session)
-          setHistoryCursor(cached.historyCursor); setInteractionCursor(cached.interactionCursor)
-          setHistoryBeforeMillis(cached.historyBeforeMillis); setInteractionBeforeMillis(cached.interactionBeforeMillis)
+          setMessages(current => mergeCachedMessages(current, cachedMessages)); setSession(cached.session)
+          setHistoryCursor(cached.historyCursor)
+          setHistoryBeforeMillis(cached.historyBeforeMillis)
           setViewportAnchor(cached.viewport?.anchorId); restoreTimelineViewport.current = cached.viewport; followTailRef.current = cached.viewport?.followTail ?? true
           setLoading(false)
         }
@@ -1294,73 +1278,10 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       const applySession = sessionRead.then(value => { if (!controller.signal.aborted) setSession(value) }).catch(caught => { if (!controller.signal.aborted) setError(errorMessage(caught)) })
       const profileRead = callArkme<ArkmeArkoProfile>('arko.profile', undefined, controller.signal).then(value => { if (!controller.signal.aborted && profileUserId !== undefined) arkmeArkoProfileStore.setProfile(profileUserId, value) })
       const userRead = callArkme<ArkmeUserProfileSnapshot>('user.profile', undefined, controller.signal).then(async value => value.profile ? value : callArkme<ArkmeUserProfileSnapshot>('user.profile.refresh', undefined, controller.signal)).then(value => { if (!controller.signal.aborted) setUserProfile(value.profile) })
-      // External records load independently; slow owner authorization cannot block direct chat.
-      const interactionRead = (async () => {
-        const after = Math.max(0, ...(cached?.interactions ?? []).map(item => item.occurredAtMillis))
-        let cursor: string | undefined
-        const visited = new Set<string>()
-        do {
-          const page = await readInteractions(cursor ? { cursor, limit: 20 } : { limit: 20, ...(after ? { afterMillis: after } : {}) }, controller.signal)
-          if (controller.signal.aborted || page.accountScope !== accountKey) return
-          if (!followTailRef.current && bodyRef.current) pendingHistoryViewport.current = arkmeConversationViewport(bodyRef.current)
-          setInteractions(current => mergeInteractions(current, page))
-          if (!cached?.interactions.length) { setInteractionCursor(page.nextCursor); break }
-          cursor = page.hasMore ? page.nextCursor : undefined
-          if (cursor) { if (visited.has(cursor) || visited.size >= 100) throw new Error('Arko interaction cursor did not advance'); visited.add(cursor) }
-        } while (cursor)
-        setInteractionError('')
-      })().catch(caught => { if (!controller.signal.aborted) setInteractionError(errorMessage(caught)) })
-      const validateCached = async () => {
-        for (let at = 0; at < (cached?.interactions.length ?? 0); at += 100) {
-          const page = await readInteractions({ knownRefs: cached!.interactions.slice(at, at + 100).map(item => item.interactionRef) }, controller.signal)
-          if (controller.signal.aborted || page.accountScope !== accountKey) return
-          setInteractions(current => mergeInteractions(current, page))
-        }
-      }
-      await Promise.allSettled([applyHistory, applySession, profileRead, userRead, interactionRead, validateCached()])
+      await Promise.allSettled([applyHistory, applySession, profileRead, userRead])
     })().finally(() => { if (!controller.signal.aborted) setLoading(false) })
     return () => controller.abort()
   }, [accountKey, profileUserId, scrollToBottom])
-
-  useEffect(() => {
-    if (!accountKey) return
-    const controller = new AbortController(); let timer: ReturnType<typeof setTimeout> | undefined, inFlight = false, dirty = false, revalidate = false
-    const refresh = async () => {
-      if (inFlight || controller.signal.aborted || document.visibilityState === 'hidden') return
-      inFlight = true; dirty = false
-      const verify = revalidate; revalidate = false
-      try {
-        const loaded = timelineSnapshot.current?.interactions ?? []
-        const after = Math.max(0, ...loaded.map(item => item.occurredAtMillis))
-        let cursor: string | undefined; const seen = new Set<string>()
-        do {
-          const page = await readInteractions(cursor ? { cursor, limit: 20 } : { limit: 20, ...(after ? { afterMillis: after } : {}) }, controller.signal)
-          if (controller.signal.aborted || page.accountScope !== accountKey) return
-          if (!followTailRef.current && bodyRef.current) pendingHistoryViewport.current = arkmeConversationViewport(bodyRef.current)
-          setInteractions(current => mergeInteractions(current,page))
-          if (!loaded.length) { setInteractionCursor(page.nextCursor); break }
-          cursor = page.hasMore ? page.nextCursor : undefined
-          if (cursor) { if (seen.has(cursor) || seen.size >= 100) throw new Error('Arko interaction cursor did not advance'); seen.add(cursor) }
-        } while (cursor)
-        if (verify) for(let at=0;at<loaded.length;at+=100) {
-          const page = await readInteractions({knownRefs:loaded.slice(at,at+100).map(item=>item.interactionRef)},controller.signal)
-          if (controller.signal.aborted || page.accountScope!==accountKey) return
-          if (!followTailRef.current && bodyRef.current) pendingHistoryViewport.current=arkmeConversationViewport(bodyRef.current)
-          setInteractions(current=>mergeInteractions(current,page))
-        }
-        setInteractionError('')
-      } catch(caught) { if(!controller.signal.aborted) setInteractionError(errorMessage(caught)) }
-      finally { inFlight=false; if(dirty&&!controller.signal.aborted) timer=setTimeout(()=>{void refresh()},250) }
-    }
-    const unsubscribe=subscribeThoughtInvalidation(change=>{
-      if(change.accountScope!==accountKey || change.stream && change.stream.phase==='generating') return
-      dirty=true; revalidate ||= change.clear===true
-      if(timer) clearTimeout(timer); timer=setTimeout(()=>{void refresh()},250)
-    })
-    const onVisible=()=>{if(dirty&&document.visibilityState!=='hidden')void refresh()}
-    document.addEventListener('visibilitychange',onVisible)
-    return()=>{controller.abort();unsubscribe();if(timer)clearTimeout(timer);document.removeEventListener('visibilitychange',onVisible)}
-  },[accountKey,readInteractions])
 
   const refreshLatestMessagesIncremental = useCallback(async (signal: AbortSignal, options?: { fullTail?: boolean }) => {
     if (!accountKey) return
@@ -1600,10 +1521,9 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   }, [activeRun, profileUserId, scrollToBottom])
 
   const canLoadEarlierMessages = historyCursor !== undefined || historyBeforeMillis !== undefined
-  const canLoadEarlierInteractions = interactionError === '' && (interactionCursor !== undefined || interactionBeforeMillis !== undefined)
 
   const loadEarlier = useCallback(async (forceBoundaryFallback = false) => {
-    if ((!canLoadEarlierMessages && !canLoadEarlierInteractions && !forceBoundaryFallback) || historyLoadInFlightRef.current) return
+    if ((!canLoadEarlierMessages && !forceBoundaryFallback) || historyLoadInFlightRef.current) return
     historyLoadInFlightRef.current = true
     setHistoryLoading(true)
     const controller = new AbortController(); historyController.current = controller
@@ -1642,14 +1562,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
           })
           : queryEarlierByBoundary(!forceBoundaryFallback))
         : Promise.resolve(undefined)
-      const interactionRead = canLoadEarlierInteractions ? readInteractions({ limit: 20, ...(interactionCursor ? {cursor:interactionCursor} : {}), ...(!interactionCursor && interactionBeforeMillis ? {beforeMillis:interactionBeforeMillis} : {}) }, controller.signal).catch(caught => {
-        if (!isExpiredArkoCursorError(caught)) throw caught
-        const oldest = Math.min(...interactions.map(item=>item.occurredAtMillis))
-        return readInteractions({limit:20,...(Number.isFinite(oldest) && oldest > 0 ? {beforeMillis:oldest} : {})},controller.signal)
-      }) : Promise.resolve(undefined)
-      const [messageResult, interactionResult] = await Promise.allSettled([messageRead,interactionRead])
-      const page=messageResult.status==='fulfilled'?messageResult.value:undefined
-      const interactionPage=interactionResult.status==='fulfilled'?interactionResult.value:undefined
+      const page = await messageRead
       if (controller.signal.aborted) return
       if (!historyViewRef.current && bodyRef.current) pendingHistoryViewport.current = arkmeConversationViewport(bodyRef.current)
       if (page) {
@@ -1657,15 +1570,6 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
         setHistoryCursor(page.hasMore ? page.nextCursor : undefined)
         setHistoryBeforeMillis(page.hasMore ? messageBoundary : undefined)
       }
-      if (interactionPage && interactionPage.accountScope === accountKey) {
-        setInteractions(current => mergeInteractions(current, interactionPage))
-        setInteractionCursor(interactionPage.hasMore ? interactionPage.nextCursor : undefined)
-        setInteractionBeforeMillis(undefined)
-        setInteractionError('')
-      } else if (interactionResult.status === 'rejected') {
-        setInteractionError(errorMessage(interactionResult.reason))
-      }
-      if (messageResult.status === 'rejected') throw messageResult.reason
       setHistoryError('')
     } catch (caught) {
       if (controller.signal.aborted) return
@@ -1675,19 +1579,19 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       historyLoadInFlightRef.current = false
       setHistoryLoading(false)
     }
-  }, [canLoadEarlierMessages, canLoadEarlierInteractions, historyCursor, interactionCursor, historyBeforeMillis, interactionBeforeMillis, accountKey, messages, interactions, readInteractions])
+  }, [canLoadEarlierMessages, historyCursor, historyBeforeMillis, messages])
 
   useEffect(() => {
     const root = bodyRef.current
     const sentinel = historySentinelRef.current
-    if (historyWindow !== undefined || loading || historyLoading || historyError !== '' || root === null || sentinel === null || (!canLoadEarlierMessages && !canLoadEarlierInteractions)) return
+    if (historyWindow !== undefined || loading || historyLoading || historyError !== '' || root === null || sentinel === null || !canLoadEarlierMessages) return
     const observer = new IntersectionObserver(entries => {
       if (entries[0]?.isIntersecting !== true || historyLoadInFlightRef.current) return
       void loadEarlier()
     }, { root, rootMargin: '120px 0px 0px' })
     observer.observe(sentinel)
     return () => { observer.disconnect() }
-  }, [historyError, historyLoading, canLoadEarlierMessages, canLoadEarlierInteractions, loadEarlier, loading, historyWindow])
+  }, [historyError, historyLoading, canLoadEarlierMessages, loadEarlier, loading, historyWindow])
 
   const pageWindow = async (direction: 'asc' | 'desc') => {
     const current = historyWindow
@@ -2691,12 +2595,9 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
   }, [homeModalOpen, inputDisabled])
 
   const timelineRows = useMemo(() => {
-    const rows = [
-      ...visibleMessages.map(message => ({ kind: 'message' as const, message, at: message.orderAtMillis ?? message.createdAtMillis ?? Date.now(), key: message.id })),
-      ...(historyWindow ? [] : interactions.map(interaction => ({ kind: 'interaction' as const, interaction, at: interaction.occurredAtMillis, key: `interaction:${interaction.interactionKey}` }))),
-    ]
+    const rows = visibleMessages.map(message => ({ kind: 'message' as const, message, at: message.orderAtMillis ?? message.createdAtMillis ?? Date.now(), key: message.id }))
     return rows.sort((a,b) => a.at - b.at || a.key.localeCompare(b.key))
-  }, [visibleMessages, messages, interactions, historyCursor, interactionCursor, historyWindow])
+  }, [visibleMessages])
 
   const displayedTimelineRows = useMemo(() => (
     homeMode
@@ -3182,12 +3083,6 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
           {historyLoading ? tr("加载中...") : tr("重新加载")}
         </button>
       </div>}
-      {!homeMode && interactionError && <div role="status" style={{ ...styles.notice, fontSize: 12 }}>
-        {tr('互动记录暂未同步，已加载内容仍可查看。')}
-        <button type="button" style={styles.retryButton} onClick={() => {
-          void callArkme<ArkmeArkoInteractionPage>('arko.interactions', { limit: 20 }).then(page => { if (page.accountScope === accountKey) { setInteractions(current => mergeInteractions(current, page)); setInteractionCursor(page.nextCursor); setInteractionBeforeMillis(undefined); setInteractionError('') } }).catch(() => undefined)
-        }}>{tr('重试')}</button>
-      </div>}
       {!homeMode && historyWindow === undefined && <div ref={historySentinelRef} style={styles.historySentinel} />}
       {!homeMode && historyWindow === undefined && historyLoading && <div style={styles.historyLoading} role="status">{tr("正在加载更早内容…")}</div>}
       {!loading && historyError === '' && !showHomeLocalEnginePanel && homeLocalFallbackSession === undefined && displayedTimelineRows.length === 0 && (
@@ -3196,8 +3091,7 @@ export function ArkmeArkoSurface({ homeMode = false, visitRevision = 0 }: ArkmeA
       {displayedTimelineRows.length > 0 && <ul ref={recordsRef} style={styles.records} data-arkme-message-selection-scope data-arkme-message-selecting={messageActions.selecting}>
         <WindowedTimelineRows scrollport={bodyRef} rowIds={displayedTimelineRows.map(row=>({id:row.key}))} anchorId={locationTarget!==undefined ? `history:${locationTarget}` : viewportAnchor}>
         {displayedTimelineRows.map((row, index) => {
-          const startsDay = (row.kind==='interaction'||row.message.role!=='divider') && (index===0 || dayKey(displayedTimelineRows[index-1]!.at)!==dayKey(row.at))
-          if (row.kind === 'interaction') return <Fragment key={row.key}>{startsDay && <li style={arkmeConversationMessageLayout.date}><ArkmeConversationDate at={row.at}/></li>}<ArkoInteractionRow item={row.interaction} scope={accountKey!}/></Fragment>
+          const startsDay = row.message.role!=='divider' && (index===0 || dayKey(displayedTimelineRows[index-1]!.at)!==dayKey(row.at))
           const item = row.message
 
           const activity = arkoRunActivityLabel(item.runStatus)

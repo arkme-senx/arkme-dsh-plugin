@@ -122,7 +122,7 @@ describe('v3.0.81 Arko UX feedback fixes', () => {
         })
       }
       if (url.endsWith('/api/v1/arko/interactions/query')) {
-        return new Response('404 page not found', { status: 404 })
+        throw new Error('Retired /api/v1/arko/interactions/query must not be requested over HTTP')
       }
       throw new Error(`Unexpected URL ${url}`)
     }
@@ -167,7 +167,7 @@ describe('v3.0.81 Arko UX feedback fixes', () => {
       await expect(service.arkoAsk('hello', { sessionId: 88, modelRouteKey: 'platform-key/../etc/passwd' }))
         .rejects.toMatchObject({ code: 'arko-model-route-invalid' })
 
-      // Undeployed optional interactions endpoint (HTTP 404) returns an empty page instead of surfacing a permanent error banner
+      // Retired interactions endpoint short-circuits locally with zero upstream HTTP requests
       const interactions = await service.arkoInteractions({ limit: 20 })
       expect(interactions).toEqual({ accountScope: 'test:42', items: [], removedKeys: [], hasMore: false })
     } finally {
