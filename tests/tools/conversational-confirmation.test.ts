@@ -225,7 +225,7 @@ describe('Arkme conversational confirmation', () => {
     appendPrompt(events, '安装？')
     events.push({
       type: 'user/message',
-      data: { source: { kind: 'user' }, content: [{ type: 'text', text: '安装吧' }] },
+      data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认安装' }] },
     })
     await expect(conversation.prepareOrExecute({
       agent: current,
@@ -317,7 +317,7 @@ describe('Arkme conversational confirmation', () => {
     },
   )
 
-  it.each(['没问题', 'no problem, go ahead', '确认发布', '好的'])('allows explicit approval "%s" after full prompt presentation', async reply => {
+  it.each(['没问题', 'no problem, go ahead', '确认发送', '好的', '确认', '确认执行'])('allows explicit approval "%s" after full prompt presentation', async reply => {
     const events = sessionEvents([
       { type: 'user/message', data: { source: { kind: 'user' }, content: [] } },
     ])
@@ -331,6 +331,42 @@ describe('Arkme conversational confirmation', () => {
     events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: reply }] } })
     await expect(conversation.prepareOrExecute(input)).resolves.toBe('sent')
     expect(execute).toHaveBeenCalledOnce()
+  })
+
+  it('binds action-specific confirmations to the presented question and blocks cross-action or quote-injected approvals', async () => {
+    const cases: Array<{ question: string; reply: string; shouldExecute: boolean }> = [
+      // Cross-action mismatches must never execute the pending action.
+      { question: '是否确认向张三发送私信“你好”？', reply: '确认删除', shouldExecute: false },
+      { question: '是否确认向张三发送私信“你好”？', reply: '确认发布', shouldExecute: false },
+      { question: '是否确认向张三发送私信“你好”？', reply: '确认修改', shouldExecute: false },
+      { question: '是否确认向张三发送私信“确认删除”？', reply: '确认删除', shouldExecute: false },
+      { question: '是否确认将以下内容公开发布到即我世界：“hello”？', reply: '确认删除', shouldExecute: false },
+      { question: '是否确认将以下内容公开发布到即我世界：“hello”？', reply: '确认发送私信', shouldExecute: false },
+      // Matching action phrases and natural Chinese verb+abbreviated-object phrases succeed.
+      { question: '是否确认向张三发送私信“你好”？', reply: '确认发送', shouldExecute: true },
+      { question: '是否确认将这个群聊的名称修改为“新产品群”？', reply: '确认修改群名', shouldExecute: true },
+      { question: '是否确认将以下内容公开发布到即我世界：“hello”？', reply: '确认发布', shouldExecute: true },
+    ]
+    for (const item of cases) {
+      const events = sessionEvents([
+        { type: 'user/message', data: { source: { kind: 'user' }, content: [] } },
+      ])
+      const current = agent(events)
+      const execute = vi.fn(async () => 'done')
+      const conversation = conversationFixture()
+      const input = { agent: current, operationKey: 'action-bound-op', arguments: { q: item.question }, question: item.question, execute }
+      await conversation.prepareOrExecute(input)
+      appendPrompt(events, item.question)
+      events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: item.reply }] } })
+      const result = await conversation.prepareOrExecute(input)
+      if (item.shouldExecute) {
+        expect(result, `${item.question} / ${item.reply}`).toBe('done')
+        expect(execute).toHaveBeenCalledOnce()
+      } else {
+        expect(result, `${item.question} / ${item.reply}`).toMatchObject({ status: 'confirmation_required' })
+        expect(execute).not.toHaveBeenCalled()
+      }
+    }
   })
 
   it.each([

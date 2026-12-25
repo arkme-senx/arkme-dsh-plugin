@@ -222,7 +222,7 @@ describe('Arkme extension tools', () => {
       toolExec(editAgent, 'call-edit-prepare'),
     )).resolves.toContain('"status": "confirmation_required"')
     expect(updateMetadata).not.toHaveBeenCalled()
-    addNaturalConfirmation(editAgent, '确认保存')
+    addNaturalConfirmation(editAgent, '确认更新')
     await expect(editTool?.execute?.(
       { extension_id: 'ext-1', name: '新名称', description: '', visibility: 'private' },
       toolExec(editAgent, 'call-edit-confirm'),
@@ -355,7 +355,7 @@ describe('Arkme extension tools', () => {
       { extension_id: 'ext-native', version: '1.0.0' }, toolExec(applyAgent, 'call-apply-prepare'),
     )).resolves.toContain('"status": "confirmation_required"')
     expect(applyExtension).not.toHaveBeenCalled()
-    addNaturalConfirmation(applyAgent, '确认安装')
+    addNaturalConfirmation(applyAgent, '确认')
     await expect(applyTool?.execute?.(
       { extension_id: 'ext-native', version: '1.0.0' }, toolExec(applyAgent, 'call-apply-confirm'),
     )).resolves.toContain('"active": true')

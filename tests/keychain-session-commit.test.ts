@@ -52,6 +52,7 @@ it('commits a relaunching account scope only after Keychain JXA stdin write comp
   spawnMock.mockImplementation((cmd: string, args: string[]) => {
     expect(cmd).toBe('/usr/bin/osascript')
     const script = args[3] ?? ''
+    expect(args.slice(-2)).toEqual(['session-v2', 'test'])
     expect(args.join(' ')).not.toContain(session.accessToken)
     expect(args.join(' ')).not.toContain(session.refreshToken)
     return fakeSpawnChild((payload, child) => {
@@ -101,6 +102,7 @@ it('keeps the previous session and aborts account switching when persistence fai
   })
   spawnMock.mockImplementation((_cmd: string, args: string[]) => {
     const script = args[3] ?? ''
+    expect(args.slice(-2)).toEqual(['session-v2', 'test'])
     return fakeSpawnChild((_payload, child) => {
       if (script.includes('SecItemCopyMatching')) {
         child.stdout.write(JSON.stringify({ found: true, payload: Buffer.from(stored, 'utf8').toString('base64') }))

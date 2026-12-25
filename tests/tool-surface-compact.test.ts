@@ -432,7 +432,7 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
             if (q) session.append('assistant/message', { turn: count, step: 2, message: { role: 'assistant', content: [{ type: 'text', text: JSON.parse(`"${q}"`) }], source: { kind: 'model' } } } as never, { surfaceOp: 'append' })
           }
         }
-        inbox.append('next-step', createUserMessage({ content: [{ type: 'text', text: '确认移除' }], source: kind === 'user' ? { kind } : { kind, plugin: 'x' } }))
+        inbox.append('next-step', createUserMessage({ content: [{ type: 'text', text: '确认' }], source: kind === 'user' ? { kind } : { kind, plugin: 'x' } }))
         for (const msg of inbox.claim('next-step', 0)) session.append('user/message', msg, { surfaceOp: 'append' })
       }
 
@@ -815,7 +815,7 @@ describe('ArkmeToolSurface compact vs legacy mode (PR-B1)', () => {
         session.append('assistant/message', { turn: seq, step: 2, message: { role: 'assistant', content: [{ type: 'text', text: JSON.parse(`"${prepQuestion}"`) }], source: { kind: 'model' } } } as never, { surfaceOp: 'append' })
       }
 
-      inbox.append('next-step', createUserMessage({ content: [{ type: 'text', text: '确认移除' }], source: { kind: 'user' } }))
+      inbox.append('next-step', createUserMessage({ content: [{ type: 'text', text: '确认' }], source: { kind: 'user' } }))
       for (const msg of inbox.claim('next-step', 0)) session.append('user/message', msg, { surfaceOp: 'append' })
 
       const pendingRun = invokeRemove()

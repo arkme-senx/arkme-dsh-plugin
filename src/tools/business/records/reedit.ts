@@ -145,7 +145,9 @@ export const reeditRecordToolModule = defineArkmeCoreToolModule({
     verifyPresentedPrompt: (assistantTexts, prepared) =>
       defaultVerifyConfirmationPresentedPrompt(assistantTexts, confirmationQuestion(prepared)),
     verifyUserReply: (messages: readonly ArkmeDirectUserMessage[], prepared) => {
-      if (prepared.action !== 'discard') return defaultVerifyConfirmationUserReply(messages)
+      if (prepared.action !== 'discard') {
+        return defaultVerifyConfirmationUserReply(messages, confirmationQuestion(prepared))
+      }
       for (const message of messages) {
         const trimmed = message.text.trim()
         if (trimmed !== '' && /(?:取消|不放弃|别放弃|保留|算了|不要|不用了|不同意|不行|no\b|cancel|keep)/iu.test(trimmed)) {

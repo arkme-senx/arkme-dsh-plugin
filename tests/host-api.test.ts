@@ -1947,15 +1947,10 @@ describe('high-risk operation origin enforcement', () => {
     'bots.manage.update',
     'bots.manage.webhook.rotate',
     'auth.logout',
-    'auth.password.login',
-    'auth.phone.unbind',
-    'auth.phone.send',
     'auth.cancellation.submit',
     'auth.qr.begin',
     'auth.sms.send',
     'plugin.update.install',
-    'device.lock.lock',
-    'device.lock.unlock',
     'device.lock.setup',
     'device.lock.change-passcode',
     'device.lock.disable',
@@ -1993,13 +1988,19 @@ describe('high-risk operation origin enforcement', () => {
 
   it('keeps public Node ArkmeSdk operations callable without Origin while still rejecting cross-site Origin', async () => {
     const service = {
+      providerCapabilities: vi.fn(() => ({ contractVersion: 1, features: { passwordLogin: true } })),
       authStatus: vi.fn(async () => ({ status: 'logged-out' })),
+      loginByPassword: vi.fn(async () => ({ status: 'logged-in' })),
+      checkPhoneUnbindEligibility: vi.fn(async () => ({ allowed: true })),
+      unbindPhone: vi.fn(async () => ({ status: 'logged-in' })),
       listBots: vi.fn(async () => ({ bots: [] })),
       createGroup: vi.fn(async () => ({ sourceRef: 'g1', kind: 'group_chat', title: 'sdk-group' })),
       createBotSummary: vi.fn(async () => ({ botRef: 'b1', name: 'sdk-bot', provider: 'webhook' })),
       addGroupBot: vi.fn(async () => ({ groupSourceRef: 'g1', botRef: 'b1', installed: true })),
       removeGroupBot: vi.fn(async () => ({ groupSourceRef: 'g1', botRef: 'b1', installed: false })),
       deviceLockStatus: vi.fn(async () => ({ status: 'unlocked', locked: false })),
+      lockDevice: vi.fn(async () => ({ status: 'locked', locked: true })),
+      requestDeviceUnlock: vi.fn(async () => ({ status: 'unlocked', locked: false })),
       saveModelHubPreferences: vi.fn(async () => ({ ok: true })),
     }
     const server = createServer(createArkmeHostApi(service as never, { expectedPort: 3080, allowNonLoopback: false }))
@@ -2019,12 +2020,17 @@ describe('high-risk operation origin enforcement', () => {
         body: JSON.stringify({ operation: 'auth.status', params: {} }),
       })
       expect(authRes.status).toBe(200)
+      await expect(sdk.loginByPassword('13800138000', 'pw')).resolves.toMatchObject({ status: 'logged-in' })
+      await expect(sdk.checkPhoneUnbindEligibility(1)).resolves.toMatchObject({ allowed: true })
+      await expect(sdk.unbindPhone('123456')).resolves.toMatchObject({ status: 'logged-in' })
       await expect(sdk.listBots()).resolves.toMatchObject({ bots: [] })
       await expect(sdk.createGroup('sdk-group')).resolves.toMatchObject({ sourceRef: 'g1' })
       await expect(sdk.createBot({ name: 'sdk-bot', provider: 'webhook' })).resolves.toMatchObject({ botRef: 'b1' })
       await expect(sdk.addGroupBot('g1', 'b1')).resolves.toMatchObject({ installed: true })
       await expect(sdk.removeGroupBot('g1', 'b1')).resolves.toMatchObject({ installed: false })
       await expect(sdk.deviceLockStatus()).resolves.toMatchObject({ status: 'unlocked' })
+      await expect(sdk.lockDevice()).resolves.toMatchObject({ status: 'locked' })
+      await expect(sdk.requestDeviceUnlock()).resolves.toMatchObject({ status: 'unlocked' })
       const prefsRes = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -2033,7 +2039,12 @@ describe('high-risk operation origin enforcement', () => {
       expect(prefsRes.status).toBe(200)
 
       // Browser cross-site requests to public SDK ops are still unconditionally blocked.
-      for (const operation of ['group.create', 'bots.create', 'group.bot.add', 'group.bot.remove', 'device.lock.status', 'models.hub.preferences.save']) {
+      for (const operation of [
+        'auth.password.login', 'auth.phone.unbind', 'auth.phone.send',
+        'group.create', 'bots.create', 'group.bot.add', 'group.bot.remove',
+        'device.lock.status', 'device.lock.lock', 'device.lock.unlock',
+        'models.hub.preferences.save',
+      ]) {
         const crossSite = await fetch(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },

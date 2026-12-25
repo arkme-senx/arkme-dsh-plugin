@@ -162,7 +162,7 @@ describe('registerArkmeTools', () => {
     const run = (id:string) => ctx.tools.execute({callId:CallId(id),name:'arkme_transcript_view_change',arguments:args,agent,signal:new AbortController().signal})
     expect(JSON.stringify(await run('prepare'))).toContain('confirmation_required');expect(changeTranscriptView).not.toHaveBeenCalled()
     appendAssistantQuestion(events)
-    events.push({type:'user/message',data:{source:{kind:'user'},content:[{type:'text',text:'确认恢复'}]}})
+    events.push({type:'user/message',data:{source:{kind:'user'},content:[{type:'text',text:'确认'}]}})
     expect((await run('confirmed')).isError).toBe(false);expect(changeTranscriptView).toHaveBeenCalledOnce()
     await mounted.dispose()
   })
@@ -860,7 +860,7 @@ describe('registerArkmeTools', () => {
     expect(commitRecordReedit).not.toHaveBeenCalled()
 
     events.push({
-      seq: 2, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认提交' }] },
+      seq: 2, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '确认更新' }] },
     })
     const committed = await ctx.tools.execute({
       callId: CallId('record-reedit-confirm'), name: 'arkme_record_reedit', arguments: args, agent, signal,
@@ -1387,7 +1387,8 @@ describe('recording import write authorization', () => {
     expect(prepareRecordingDirectory).toHaveBeenCalledOnce()
     expect(importRecordingDirectory).not.toHaveBeenCalled()
     prepareRecordingDirectory.mockResolvedValue({ ...captured, expectedUserId: 77 })
-    events.push({ seq: 2, type: 'user/message', data: { content: [{ type: 'text', text: '确认导入' }], source: { kind: 'user' } } })
+    appendAssistantQuestion(events, prepared)
+    events.push({ seq: 2, type: 'user/message', data: { content: [{ type: 'text', text: '确认' }], source: { kind: 'user' } } })
     const confirmed = await ctx.tools.execute({ callId: CallId('confirm-directory'), name: 'arkme_recording_import_folder', arguments: { ...args, action: 'upload' }, agent, signal })
     expect(confirmed.isError).toBe(false)
     expect(prepareRecordingDirectory).toHaveBeenCalledOnce()
@@ -1452,7 +1453,7 @@ describe('recording import write authorization', () => {
     const first=await ctx.tools.execute({name:'arkme_team_message_edit',callId:CallId('edit-prepare'),arguments:args,agent,signal})
     expect(first.isError?'':first.value).toContain('confirmation_required');expect(editTeamMessage).not.toHaveBeenCalled();expect(readTeamEditReceipt).not.toHaveBeenCalled()
     appendAssistantQuestion(events, first)
-    events.push({type:'user/message',data:{content:[{type:'text',text:'确认保存'}],source:{kind:'user'}}})
+    events.push({type:'user/message',data:{content:[{type:'text',text:'确认'}],source:{kind:'user'}}})
     const accepted=await ctx.tools.execute({name:'arkme_team_message_edit',callId:CallId('edit-confirmed'),arguments:args,agent,signal})
     expect(accepted.isError).toBe(false);expect(editTeamMessage).toHaveBeenCalledOnce();expect(editTeamMessage.mock.calls[0]![0]).toMatchObject({revisionUid,version:1})
     await registration.dispose()
@@ -1473,7 +1474,7 @@ it('discovers account/points tools and fences preference changes behind a curren
  events.push({type:'user/message',data:{source:{kind:'plugin'},content:[{type:'text',text:'确认'}]}})
  await invoke('arkme_account_model_preference','untrusted',args);expect(save).not.toHaveBeenCalled()
  appendAssistantQuestion(events)
- events.push({type:'user/message',data:{source:{kind:'user'},content:[{type:'text',text:'确认设置'}]}})
+ events.push({type:'user/message',data:{source:{kind:'user'},content:[{type:'text',text:'确认'}]}})
  await invoke('arkme_account_model_preference','commit',args)
  expect(save).toHaveBeenCalledWith('test:42',8,expect.objectContaining({default_route:'system-default',points_fallback:false}),expect.any(AbortSignal))
  await mounted.dispose()

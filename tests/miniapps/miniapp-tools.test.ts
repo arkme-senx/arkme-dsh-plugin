@@ -422,7 +422,7 @@ describe('DSH MiniApp tool and prompt wiring', () => {
       {
         seq: 10,
         type: 'user/message',
-        data: { id: 'msg-confirm-pub', source: { kind: 'user' }, content: [{ type: 'text', text: '确认发布' }] },
+        data: { id: 'msg-confirm-pub', source: { kind: 'user' }, content: [{ type: 'text', text: '确认' }] },
       },
     )
     const pubPublicOut = JSON.parse(await tools.get('arkme_miniapp_publish_public')!.execute(

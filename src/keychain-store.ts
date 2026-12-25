@@ -34,6 +34,9 @@ function validSession(value: unknown): ArkmeSessionCredentials | undefined {
 
 export class ArkmeKeychainStore implements ArkmeSessionStore {
   private readonly account = 'session'
+  // Use a dedicated JXA account coordinate so `osascript` never hits ACL prompts
+  // or denials against legacy entries previously created by `/usr/bin/security`.
+  private readonly jxaAccount = `${this.account}-v2`
   private cached: ArkmeSessionCredentials | undefined
   private loaded = false
   private persistence: Promise<void> = Promise.resolve()
@@ -44,7 +47,7 @@ export class ArkmeKeychainStore implements ArkmeSessionStore {
     if (this.loaded) return this.cached === undefined ? undefined : { ...this.cached }
     this.requireMacOS()
     try {
-      const jxaPayload = await readArkmeMacOSSecureValue(this.account, this.service)
+      const jxaPayload = await readArkmeMacOSSecureValue(this.jxaAccount, this.service)
       if (jxaPayload !== undefined) {
         this.cached = validSession(JSON.parse(jxaPayload.trim()))
         this.loaded = true
@@ -57,7 +60,31 @@ export class ArkmeKeychainStore implements ArkmeSessionStore {
         '-s', this.service,
         '-w',
       ], { encoding: 'utf8', maxBuffer: 1024 * 1024 })
-      this.cached = validSession(JSON.parse(stdout.trim()))
+      const legacy = validSession(JSON.parse(stdout.trim()))
+      if (legacy !== undefined) {
+        // Migrate valid legacy credentials into the dedicated JXA ACL domain before removing the legacy item.
+        try {
+          await writeArkmeMacOSSecureValue([
+            'add-generic-password',
+            '-a', this.jxaAccount,
+            '-s', this.service,
+            '-U',
+            '-w',
+          ], JSON.stringify(legacy))
+          try {
+            await execFileAsync('/usr/bin/security', [
+              'delete-generic-password',
+              '-a', this.account,
+              '-s', this.service,
+            ], { encoding: 'utf8', maxBuffer: 1024 * 1024, timeout: 5000 })
+          } catch {
+            // Keep cold start available; residual legacy cleanup is retried on write/delete.
+          }
+        } catch {
+          // Preserve cold-start login and leave legacy entry intact so the next read retries migration.
+        }
+      }
+      this.cached = legacy
       this.loaded = true
       return this.cached === undefined ? undefined : { ...this.cached }
     } catch (error) {
@@ -83,11 +110,20 @@ export class ArkmeKeychainStore implements ArkmeSessionStore {
     const persist = async (): Promise<void> => {
       await writeArkmeMacOSSecureValue([
         'add-generic-password',
-        '-a', this.account,
+        '-a', this.jxaAccount,
         '-s', this.service,
         '-U',
         '-w',
       ], payload)
+      try {
+        await execFileAsync('/usr/bin/security', [
+          'delete-generic-password',
+          '-a', this.account,
+          '-s', this.service,
+        ], { encoding: 'utf8', maxBuffer: 1024 * 1024, timeout: 5000 })
+      } catch {
+        // Best-effort removal of stale pre-migration items; logout delete() enforces full cleanup.
+      }
     }
     const next = this.persistence.then(persist, persist)
     this.persistence = next.catch(() => undefined)
@@ -106,7 +142,7 @@ export class ArkmeKeychainStore implements ArkmeSessionStore {
     let jxaError: unknown
     let legacyError: unknown
     try {
-      await deleteArkmeMacOSSecureValue(this.account, this.service)
+      await deleteArkmeMacOSSecureValue(this.jxaAccount, this.service)
     } catch (error) {
       jxaError = error
     }

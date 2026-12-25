@@ -31,7 +31,7 @@ it('discovers sound tools in a DSH session and requires a later human message be
     expect(JSON.stringify(await invoke('arkme_world_sound_write', command))).toContain('confirmation_required')
     expect(owner).not.toHaveBeenCalled()
     appendAssistantQuestion(session)
-    inbox.append('next-step', createUserMessage({ content: [{ type: 'text', text: '确认发布' }], source: { kind: 'user' } }))
+    inbox.append('next-step', createUserMessage({ content: [{ type: 'text', text: '确认' }], source: { kind: 'user' } }))
     for (const m of inbox.claim('next-step', 0)) session.append('user/message', m, { surfaceOp: 'append' })
     expect((await invoke('arkme_world_sound_write', command)).isError).toBe(false)
     expect(owner).toHaveBeenCalledWith(command, expect.any(AbortSignal))

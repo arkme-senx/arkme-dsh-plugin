@@ -96,7 +96,7 @@ it('shares self-only nickname writes, cache and validation through Host, SDK and
     expect(pending.isError).toBe(false)
     expect(writes).toHaveLength(before)
     appendAssistantQuestion(events)
-    events.push({ seq: 2, type: 'user/message', data: { content: [{ type: 'text', text: '确认设置' }], source: { kind: 'user' } } })
+    events.push({ seq: 2, type: 'user/message', data: { content: [{ type: 'text', text: '确认' }], source: { kind: 'user' } } })
     const result = await ctx.tools.execute({ callId: CallId('save'), name: 'arkme_group_self_nickname_set', agent, signal, arguments: args })
     expect(result.isError).toBe(false)
     expect(writes).toHaveLength(before + 1)

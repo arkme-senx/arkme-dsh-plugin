@@ -1089,11 +1089,7 @@ const EXPLICIT_ORIGIN_REQUIRED_OPERATIONS = new Set([
   'bots.manage.delete',
   'bots.manage.update',
   'auth.logout',
-  'auth.password.login',
-  'auth.phone.unbind',
   'auth.cancellation.submit',
-  'device.lock.lock',
-  'device.lock.unlock',
   'device.lock.setup',
   'device.lock.change-passcode',
   'device.lock.disable',
@@ -1207,7 +1203,6 @@ const EXPLICIT_ORIGIN_REQUIRED_OPERATIONS = new Set([
 
 const EXPLICIT_ORIGIN_REQUIRED_PREFIXES = [
   'bots.manage.webhook.',
-  'auth.phone.',
   'auth.cancellation.',
   'auth.qr.',
   'auth.sms.',

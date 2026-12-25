@@ -45,7 +45,7 @@ it('discovers archive tools in an official DSH session, requires a human grant, 
     expect(JSON.stringify(await invoke('arkme_archive_set', args))).toContain('confirmation_required')
     expect(write).not.toHaveBeenCalled()
     appendAssistantQuestion(session)
-    human('确认设置')
+    human('确认')
     const result = await invoke('arkme_archive_set', args)
     expect(result.isError).toBe(false)
     expect(write).toHaveBeenCalledExactlyOnceWith({ sourceRef: 'opaque', selfArchived: false, expectedRevision: 2 }, signal)

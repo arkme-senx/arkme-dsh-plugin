@@ -265,7 +265,7 @@ describe.each([false, true])('conversational confirmation with durable DSH inbox
     const f = await fixtureForSession()
     const args = { action: 'upload', file_ref: 'arkme-file-v1.00000000-0000-4000-8000-000000000001', start_at_millis: 1_700_000_000_000 }
     await f.invoke(args, 'arkme_recording_import')
-    f.enqueue('确认上传')
+    f.enqueue('确认')
     f.consume()
     const { action: _, ...missingAction } = args
     const malformed = Object.keys(invalid).length === 0 ? missingAction : { ...args, ...invalid }

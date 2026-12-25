@@ -9,14 +9,46 @@ import { ArkmePluginError } from '../../services/service-error.js'
 const DEFAULT_CONFIRMATION_TTL_MILLIS = 10 * 60_000
 const MAX_PENDING_CONFIRMATIONS = 1024
 
-const DEFAULT_REJECT_REPLY_RE = /(?:取消|放弃|停止|终止|撤回|拒绝|算了|不要(?!紧)|别(?:发|删|执行|改|调|做|创建|加|移|播|打|弄|继续|上传|导入|提交)?|不用了|不同意|不行|不可以|不对|不需要|先别|暂不|先不|暂时不|不发|不删|不确认|改发|修改|换成|改成|改为|另发|替换|转给|改到|改去|换个|改用|no(?!\s+problem\b)|nope|nah|cancel|cancelled|canceled|abort|stop|don'?t|do\s+not|never|reject|deny|decline|skip|hold\s+off|never\s*mind)/iu
+const DEFAULT_REJECT_REPLY_RE = /(?:取消|放弃|停止|终止|撤回|拒绝|算了|不要(?!紧)|别(?:发|删|执行|改|调|做|创建|加|移|播|打|弄|继续|上传|导入|提交)?|不用了|不同意|不行|不可以|不对|不需要|先别|暂不|先不|暂时不|不发|不删|不确认|改发|换成|改成|改为|另发|替换|转给|改到|改去|换个|改用|no(?!\s+problem\b)|nope|nah|cancel|cancelled|canceled|abort|stop|don'?t|do\s+not|never|reject|deny|decline|skip|hold\s+off|never\s*mind)/iu
 const DEFAULT_QUESTION_OR_AMBIGUOUS_RE = /[?？]|(?:发给谁|发到哪|给谁|发什么|哪个|哪种|哪条|谁啊|是谁|是什么|什么意思|为什么|怎么|多少|是否|会不会|能不能|确认一下|等一下|等等|稍等|我想想|考虑一下|还是先|但是|不过|如果|要不|吗|呢|么)$/u
 const DEFAULT_QUESTION_CLAUSE_RE = /(?:发给谁|发到哪|发给哪|给谁看|谁能看|谁会收到|什么意思|为什么|多少钱|会不会|能不能|确认一下|等一下|等等|稍等|我想想|先等等|先别急)/u
-const DEFAULT_APPROVE_ZH_RE = /^(?:(?:嗯|好(?:的|吧|呀)?|行(?:的|吧)?|可以(?:的|吧)?|没问题|是(?:的)?|对(?:的)?|请)[，,、\s]*)?(?:确认(?:发送|发布|创建|添加|移除|删除|执行|呼叫|拨打|延期|设置|生成|保存|提交|上传|导入|打开|关闭|共享|封禁|解封|拒收|计算|置顶|继续|退出|恢复|兑换|安装|卸载|重启|导出|归档|转发)?|同意(?:发送|发布|创建|添加|移除|删除|执行|呼叫|拨打|延期|设置|生成|继续)?|批准|允许|继续|就按这个来|按这个来|没问题|好(?:的|吧)?|行(?:的|吧)?|可以(?:的|吧)?|安装|创建|发布|发送|执行|上传|导入|打开)(?:[，,、\s]*(?:吧|呀|啊|啦|了|谢谢))?$/u
+const DEFAULT_GENERIC_APPROVE_ZH_RE = /^(?:(?:嗯|好(?:的|吧|呀)?|行(?:的|吧)?|可以(?:的|吧)?|没问题|是(?:的)?|对(?:的)?|请)[，,、\s]*)?(?:确认(?:执行)?|同意(?:执行)?|批准|允许|继续|就按这个来|按这个来|没问题|好(?:的|吧)?|行(?:的|吧)?|可以(?:的|吧)?|执行)(?:[，,、\s]*(?:吧|呀|啊|啦|了|谢谢))?$/u
 const DEFAULT_APPROVE_EN_RE = /^(?:(?:yes|yep|yeah|ok|okay|sure|please)[,\s]+)?(?:confirm(?:ed)?|approve[d]?|allow|proceed|go\s+ahead|yes|yep|yeah|ok|okay|sure|no\s+problem)(?:[,\s]+(?:please|thanks|thank\s+you|go\s+ahead|proceed|do\s+it|it|this|that))*$/iu
+const DEFAULT_ACTION_PREFIX_ZH_RE = /^(?:(?:嗯|好(?:的|吧|呀)?|行(?:的|吧)?|可以(?:的|吧)?|没问题|是(?:的)?|对(?:的)?|请)[，,、\s]*)?(?:确认|同意|批准|允许|请)(?:[，,、\s]+)?(.+?)(?:[，,、\s]*(?:吧|呀|啊|啦|了|谢谢))?$/u
+
+function normalizeActionBindingText(text: string): string {
+  return text.replace(/[\s"'`“”‘’「」『』《》【】[\]()（）]/gu, '')
+}
+
+function actionSurfaceFromQuestion(question: string): string {
+  // Strip quoted user/content payloads so message text like "确认删除" can never authorize a different action.
+  const withoutQuotedPayloads = question
+    .replace(/“[^”]*”/gu, '')
+    .replace(/"[^"]*"/gu, '')
+    .replace(/‘[^’]*’/gu, '')
+  return normalizeActionBindingText(withoutQuotedPayloads)
+}
+
+function matchesQuestionAction(suffix: string, question: string | undefined): boolean {
+  if (question === undefined || question.trim() === '') return false
+  const normSuffix = normalizeActionBindingText(suffix)
+  if (normSuffix === '' || normSuffix.length > 40) return false
+  const actionSurface = actionSurfaceFromQuestion(question)
+  if (actionSurface === '') return false
+  if (actionSurface.includes(normSuffix)) return true
+  // Support natural Chinese verb+abbreviated-object phrases (e.g. "确认修改群名" for "将这个群聊的名称修改为…")
+  // only when the leading 2-char verb is verbatim in the question surface and every character stays inside it.
+  if (normSuffix.length >= 3 && normSuffix.length <= 12 && !/[0-9A-Za-z，,。；;：:]/u.test(normSuffix)) {
+    if (!actionSurface.includes(normSuffix.slice(0, 2))) return false
+    const allowedChars = new Set(Array.from(actionSurface))
+    return Array.from(normSuffix).every(ch => allowedChars.has(ch))
+  }
+  return false
+}
 
 export function defaultVerifyConfirmationUserReply(
   messages: readonly ArkmeDirectUserMessage[],
+  question?: string,
 ): ArkmeConfirmationReplyDecision {
   for (const message of messages) {
     const trimmed = message.text.trim()
@@ -28,7 +60,9 @@ export function defaultVerifyConfirmationUserReply(
   if (DEFAULT_QUESTION_OR_AMBIGUOUS_RE.test(single) || DEFAULT_QUESTION_CLAUSE_RE.test(single)) return 'unrelated'
   const stripped = single.replace(/^[\s"'`“”‘’【】[\]()（）!！。.,，~～]+|[\s"'`“”‘’【】[\]()（）!！。.,，~～]+$/gu, '')
   if (stripped === '') return 'unrelated'
-  if (DEFAULT_APPROVE_ZH_RE.test(stripped) || DEFAULT_APPROVE_EN_RE.test(stripped)) return 'approved'
+  if (DEFAULT_GENERIC_APPROVE_ZH_RE.test(stripped) || DEFAULT_APPROVE_EN_RE.test(stripped)) return 'approved'
+  const actionMatch = DEFAULT_ACTION_PREFIX_ZH_RE.exec(stripped)
+  if (actionMatch !== null && matchesQuestionAction(actionMatch[1]!.trim(), question)) return 'approved'
   return 'unrelated'
 }
 
@@ -177,7 +211,7 @@ export class ArkmeConversationalConfirmation {
     this.clearExpired()
     const argumentsFingerprint = fingerprintArguments(operationKey, input.arguments)
     let existing = this.pending.get(agentId)
-    const effectiveVerifyUserReply = input.verifyUserReply ?? ((messages: readonly ArkmeDirectUserMessage[]) => defaultVerifyConfirmationUserReply(messages))
+    const effectiveVerifyUserReply = input.verifyUserReply ?? ((messages: readonly ArkmeDirectUserMessage[]) => defaultVerifyConfirmationUserReply(messages, existing?.question))
     const verifyPresentedPromptUntyped = input.verifyPresentedPrompt === undefined
       ? undefined
       : (assistantTexts: readonly string[], context: unknown) =>
@@ -340,7 +374,7 @@ export class ArkmeConversationalConfirmation {
         await this.discardPendingEntryAsync(existing)
         throw new ArkmePluginError('confirmation-not-presented', '尚未向用户完整展示本次操作的确认问题，已清理待确认操作，请先向用户展示确认问题后再等待明确确认', false, 409)
       }
-      const decision = defaultVerifyConfirmationUserReply([firstReply])
+      const decision = defaultVerifyConfirmationUserReply([firstReply], existing.question)
       if (decision === 'rejected') {
         this.pending.delete(agentId)
         await this.discardPendingEntryAsync(existing)

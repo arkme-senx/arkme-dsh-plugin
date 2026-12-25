@@ -51,7 +51,7 @@ it('discovers reads and commands in an official DSH session and enforces the wri
   }
   const reportArgs={message_ref:'message',category:'illegal',source_ref:'exact-source'}
   expect(JSON.stringify(await invoke('arkme_message_report',reportArgs))).toContain('confirmation_required')
-  expect(report).not.toHaveBeenCalled();confirm('确认提交')
+  expect(report).not.toHaveBeenCalled();confirm('确认')
   expect((await invoke('arkme_message_report',reportArgs)).isError).toBe(false)
   expect(report).toHaveBeenCalledWith('message',2,expect.objectContaining({sourceRef:'exact-source',signal:expect.any(AbortSignal)}))
   const withdrawArgs={message_withdrawal_ref:'withdrawal',source_ref:'exact-source'}
