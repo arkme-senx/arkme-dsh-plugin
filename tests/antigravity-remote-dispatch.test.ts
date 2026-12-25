@@ -1181,4 +1181,153 @@ describe('AntigravityRemoteDispatchController', () => {
       controller.dispose()
     }
   })
+
+  it('streams past >256KiB legacy lines and >4MiB oversized JSONL lines, merges allowlist safely during concurrent dispatch, and isolates per-file errors', async () => {
+    const { homeDir, stateDir } = createSandbox()
+    const brainDir = path.join(homeDir, '.gemini', 'antigravity', 'brain')
+    const convLegacy = 'conv-legacy-big'
+    const convOversized = 'conv-oversized'
+    const convHealthy1 = 'conv-healthy-1'
+    const convBroken = 'conv-broken'
+    const convHealthy2 = 'conv-healthy-2'
+    const convRemoved = 'conv-removed'
+    const convConcurrent = 'conv-concurrent-new'
+
+    const logFile = (cid: string) => {
+      const dir = path.join(brainDir, cid, '.system_generated', 'logs')
+      mkdirSync(dir, { recursive: true })
+      return path.join(dir, 'transcript.jsonl')
+    }
+
+    // 1) Legacy transcript > 300 KiB spanning multiple 256 KiB chunks with 20 old lines.
+    const legacyPath = logFile(convLegacy)
+    const oldLines = Array.from({ length: 20 }, (_, i) =>
+      JSON.stringify({ step_index: i, type: 'PLANNER_RESPONSE', content: `old-${i}-${'x'.repeat(16 * 1024)}` }),
+    )
+    writeFileSync(legacyPath, oldLines.join('\n') + '\n')
+
+    // 2) Oversized > 4 MiB line followed by a normal reply line.
+    const oversizedPath = logFile(convOversized)
+    const hugeLine = JSON.stringify({ step_index: 0, type: 'PLANNER_RESPONSE', content: 'H'.repeat(4 * 1024 * 1024 + 1024) })
+    const afterHuge = JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', content: '超长行之后的正常回复' })
+    writeFileSync(oversizedPath, `${hugeLine}\n${afterHuge}\n`)
+
+    // 3) Healthy-1, Broken (transcript.jsonl is actually a directory -> EISDIR), Healthy-2.
+    writeFileSync(logFile(convHealthy1), JSON.stringify({ step_index: 0, type: 'PLANNER_RESPONSE', content: 'healthy-1-reply' }) + '\n')
+    const brokenPath = logFile(convBroken)
+    mkdirSync(brokenPath, { recursive: true })
+    writeFileSync(logFile(convHealthy2), JSON.stringify({ step_index: 0, type: 'PLANNER_RESPONSE', content: 'healthy-2-reply' }) + '\n')
+
+    const uploadedBySession = new Map<string, string[]>()
+    let releaseFirstPost!: () => void
+    let firstPostStarted!: () => void
+    const firstPostGate = new Promise<void>(resolve => { releaseFirstPost = resolve })
+    const firstPostStartedPromise = new Promise<void>(resolve => { firstPostStarted = resolve })
+    let blockedOnce = false
+    const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input) === 'https://team.jotmo.cc/api/public/v1/team-agent/ingest/events') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { events: Array<{ external_session_id: string; reply_text?: string }> }
+        if (!blockedOnce) {
+          blockedOnce = true
+          firstPostStarted()
+          await firstPostGate
+        }
+        for (const ev of body.events) {
+          const list = uploadedBySession.get(ev.external_session_id) ?? []
+          if (ev.reply_text) list.push(ev.reply_text)
+          uploadedBySession.set(ev.external_session_id, list)
+        }
+        return new Response(JSON.stringify({ code: 200, data: { accepted: body.events.length } }), { status: 200 })
+      }
+      return new Response('not found', { status: 404 })
+    }) as unknown as typeof fetch
+
+    const statePath = path.join(stateDir, 'antigravity-remote-dispatch.json')
+    writeFileSync(statePath, JSON.stringify({
+      version: 1,
+      accounts: {
+        'prod:95': {
+          enabled: true,
+          workspaceTeamId: 95,
+          sourceId: 'src_95',
+          ingestToken: 'agt_95',
+          ingestOwnerUserId: 95,
+          ingestEnvironment: 'prod',
+          ingestApiOrigin: 'https://team.jotmo.cc',
+          dispatchedConversations: [
+            { conversationId: convLegacy, title: 'legacy', createdAt: 1, lastSyncedLineCount: 25, nextSeq: 30 },
+            { conversationId: convOversized, title: 'huge', createdAt: 2, lastSyncedLineCount: 0, nextSeq: 2 },
+            { conversationId: convHealthy1, title: 'h1', createdAt: 3, lastSyncedLineCount: 0, nextSeq: 2 },
+            { conversationId: convBroken, title: 'broken', createdAt: 4, lastSyncedLineCount: 0, nextSeq: 2 },
+            { conversationId: convHealthy2, title: 'h2', createdAt: 5, lastSyncedLineCount: 0, nextSeq: 2 },
+            { conversationId: convRemoved, title: 'removed', createdAt: 6, lastSyncedLineCount: 0, nextSeq: 2 },
+          ],
+        },
+      },
+    }))
+
+    const controller = new AntigravityRemoteDispatchController({
+      environment: 'prod',
+      stateDirectory: stateDir,
+      teamBaseUrl: 'https://team.jotmo.cc',
+      homeDir,
+      platform: 'darwin',
+      service: {
+        currentAccountScope: async () => ({ scope: 'prod:95', userId: 95 }),
+        resolveAccessToken: async () => 'jwt_95',
+        listBots: async () => ({ items: [] }),
+        createBot: async () => { throw new Error('unused') },
+        manageBotProfile: async () => { throw new Error('unused') },
+        revealManagedBotToken: async () => { throw new Error('unused') },
+      },
+      fetchImpl,
+      isPidAlive: () => false,
+    })
+
+    try {
+      const syncPromise = controller.syncAllowlistedConversations('prod:95')
+      await firstPostStartedPromise
+      // While sync is in flight: remove convRemoved and add convConcurrent!
+      const liveState = JSON.parse(readFileSync(statePath, 'utf8'))
+      liveState.accounts['prod:95'].dispatchedConversations = liveState.accounts['prod:95'].dispatchedConversations
+        .filter((item: { conversationId: string }) => item.conversationId !== convRemoved)
+        .concat([{ conversationId: convConcurrent, title: 'new', createdAt: 7, lastSyncedLineCount: 0, nextSeq: 2 }])
+      writeFileSync(statePath, JSON.stringify(liveState))
+      releaseFirstPost()
+      await syncPromise
+
+      // Legacy file had only 20 lines < lastSyncedLineCount=25 -> MUST NOT commit byte offset or replay old lines!
+      const after1 = JSON.parse(readFileSync(statePath, 'utf8'))
+      const byId = new Map<string, { lastSyncedByteOffset?: number; lastSyncedLineCount: number }>(
+        after1.accounts['prod:95'].dispatchedConversations.map((c: { conversationId: string; lastSyncedByteOffset?: number; lastSyncedLineCount: number }) => [c.conversationId, c]),
+      )
+      expect(byId.get(convLegacy)?.lastSyncedByteOffset).toBeUndefined()
+      expect(uploadedBySession.has(convLegacy)).toBe(false)
+      // Oversized line was skipped and normal reply right after it reported once!
+      expect(uploadedBySession.get(convOversized)).toEqual(['超长行之后的正常回复'])
+      // Both healthy transcripts synced despite broken EISDIR in the middle!
+      expect(uploadedBySession.get(convHealthy1)).toEqual(['healthy-1-reply'])
+      expect(uploadedBySession.get(convHealthy2)).toEqual(['healthy-2-reply'])
+      expect(byId.get(convBroken)?.lastSyncedByteOffset).toBeUndefined()
+      // Concurrent dispatch preserved & removed session NOT resurrected!
+      expect(byId.has(convConcurrent)).toBe(true)
+      expect(byId.has(convRemoved)).toBe(false)
+
+      // Fix legacy count to exact 20 and append 1 new line -> skips all 20 (>300KiB) old lines and reports ONLY the new line!
+      const afterState = JSON.parse(readFileSync(statePath, 'utf8'))
+      const legacyEntry = afterState.accounts['prod:95'].dispatchedConversations.find((c: { conversationId: string }) => c.conversationId === convLegacy)
+      legacyEntry.lastSyncedLineCount = 20
+      writeFileSync(statePath, JSON.stringify(afterState))
+      appendFileSync(legacyPath, JSON.stringify({ step_index: 20, type: 'PLANNER_RESPONSE', content: 'brand-new-after-300kib' }) + '\n')
+
+      // Recover broken file from directory to regular file -> resumes cleanly from original cursor!
+      rmSync(brokenPath, { recursive: true, force: true })
+      writeFileSync(brokenPath, JSON.stringify({ step_index: 0, type: 'PLANNER_RESPONSE', content: 'broken-recovered' }) + '\n')
+      await controller.syncAllowlistedConversations('prod:95')
+      expect(uploadedBySession.get(convLegacy)).toEqual(['brand-new-after-300kib'])
+      expect(uploadedBySession.get(convBroken)).toEqual(['broken-recovered'])
+    } finally {
+      controller.dispose()
+    }
+  })
 })

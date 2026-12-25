@@ -4601,6 +4601,26 @@ interface PersistedDesktopGrantRecord {
 
 export class ArkmeDesktopMiniAppRuntime {
   private readonly sessions = new Map<string, DesktopMiniAppSessionInternal>()
+  private readonly pullLocksByDestDir = new Map<string, Promise<unknown>>()
+  private accountEpoch = 0
+
+  private async withPullDestinationLock<T>(destDir: string, work: () => Promise<T>): Promise<T> {
+    const key = path.resolve(destDir)
+    const previous = this.pullLocksByDestDir.get(key) ?? Promise.resolve()
+    let release!: () => void
+    const current = new Promise<void>(resolve => { release = resolve })
+    const chain = previous.then(() => current)
+    this.pullLocksByDestDir.set(key, chain)
+    await previous
+    try {
+      return await work()
+    } finally {
+      release()
+      if (this.pullLocksByDestDir.get(key) === chain) {
+        this.pullLocksByDestDir.delete(key)
+      }
+    }
+  }
   private readonly pendingConfirmations = new Map<string, PendingConfirmation>()
   private readonly lastSurfaceRefreshAtBySession = new Map<string, number>()
   private readonly persistedGrants = new Map<string, PersistedDesktopGrantRecord>()
@@ -5480,148 +5500,151 @@ export class ArkmeDesktopMiniAppRuntime {
       throw new Error(`无效的小程序 ID：${extensionId}`)
     }
     const destDir = path.resolve(input.destDir)
-    try {
-      const destStat = await fsp.stat(destDir)
-      if (!destStat.isDirectory()) {
-        throw new Error(`目标路径已存在且不是目录：${destDir}`)
-      }
-      if (input.overwrite !== true && (await fsp.readdir(destDir)).length > 0) {
-        throw new Error(`目标目录非空（${destDir}）。请改用其它 dest_dir 或显式传 overwrite=true 后再拉取`)
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
-    }
-
-    interface ResolveInstallPayload {
-      extension_id?: string
-      version?: string
-      artifact_kind?: string
-      artifact_url?: string
-      artifact_headers?: Record<string, string>
-      artifact_sha256?: string
-      manifest_sha256?: string
-      published_at?: number
-      signing_key_id?: string
-      signature?: string
-      revoked?: boolean
-    }
-    const resolved = await this.options.extensionPost<ResolveInstallPayload>(
-      '/api/v1/extensions/resolve-install',
-      {
-        extension_id: extensionId,
-        client_bridge_version: DESKTOP_MINIAPP_BRIDGE_VERSION,
-        ...(input.version?.trim() ? { version: input.version.trim() } : {}),
-      },
-      input.signal,
-    )
-    if (resolved.revoked === true) {
-      throw new Error('该小程序已被撤销或下架，无法拉取源码')
-    }
-    if (resolved.artifact_kind && resolved.artifact_kind !== ARKME_MINIAPP_FORMAT) {
-      throw new Error(`该扩展不是移动端小程序（artifact_kind=${resolved.artifact_kind}）`)
-    }
-    if (!resolved.artifact_url) {
-      throw new Error('服务端未返回小程序安装包下载地址')
-    }
-
-    const artifactSha256 = (resolved.artifact_sha256 ?? '').toLowerCase()
-    const manifestSha256 = (resolved.manifest_sha256 ?? '').toLowerCase()
-    verifyMiniAppResolutionSignature(
-      {
-        extension_id: resolved.extension_id?.trim() || extensionId,
-        version: resolved.version?.trim() || '',
-        artifact_sha256: artifactSha256,
-        manifest_sha256: manifestSha256,
-        published_at: Number(resolved.published_at ?? 0),
-        signing_key_id: resolved.signing_key_id?.trim() || '',
-        signature: resolved.signature?.trim() || '',
-      },
-      this.trustedKeys,
-    )
-
-    const response = await this.fetchImpl(resolved.artifact_url, {
-      method: 'GET',
-      headers: resolved.artifact_headers ?? {},
-      ...(input.signal === undefined ? {} : { signal: input.signal }),
-    })
-    if (!response.ok) {
-      throw new Error(`下载小程序安装包失败（HTTP ${response.status}）`)
-    }
-    const zipBuffer = Buffer.from(await response.arrayBuffer())
-    if (sha256Hex(zipBuffer) !== artifactSha256) {
-      throw new Error('小程序安装包 SHA-256 校验失败')
-    }
-
-    const parentDir = path.dirname(destDir)
-    await fsp.mkdir(parentDir, { recursive: true })
-    const stagingDir = path.join(parentDir, `.arkme-miniapp-pull-${randomBytes(6).toString('hex')}`)
-    let extractedFiles: string[]
-    try {
-      extractedFiles = extractMiniAppZipSafely(zipBuffer, stagingDir)
-      const stagedManifestPath = path.join(stagingDir, 'manifest.json')
-      let stagedManifestBytes: Buffer
+    return await this.withPullDestinationLock(destDir, async () => {
       try {
-        stagedManifestBytes = await fsp.readFile(stagedManifestPath)
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
-          throw new Error('小程序安装包缺少 manifest.json')
+        const destStat = await fsp.stat(destDir)
+        if (!destStat.isDirectory()) {
+          throw new Error(`目标路径已存在且不是目录：${destDir}`)
         }
-        throw error
-      }
-      if (sha256Hex(stagedManifestBytes) !== manifestSha256) {
-        throw new Error('小程序 manifest.json SHA-256 校验失败')
-      }
-      let backupDir: string | undefined
-      let destExists = true
-      try {
-        await fsp.access(destDir)
-      } catch {
-        destExists = false
-      }
-      if (destExists) {
-        if (input.overwrite === true || (await fsp.readdir(destDir)).length === 0) {
-          backupDir = path.join(parentDir, `.arkme-miniapp-prev-${randomBytes(6).toString('hex')}`)
-          await fsp.rename(destDir, backupDir)
-        } else {
+        if (input.overwrite !== true && (await fsp.readdir(destDir)).length > 0) {
           throw new Error(`目标目录非空（${destDir}）。请改用其它 dest_dir 或显式传 overwrite=true 后再拉取`)
         }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
       }
-      try {
-        await fsp.rename(stagingDir, destDir)
-      } catch (swapErr) {
-        if (backupDir) {
-          try { await fsp.rename(backupDir, destDir) } catch { /* ignore */ }
-        }
-        throw swapErr
-      }
-      if (backupDir) {
-        try { await fsp.rm(backupDir, { recursive: true, force: true }) } catch { /* ignore */ }
-      }
-    } catch (err) {
-      try { await fsp.rm(stagingDir, { recursive: true, force: true }) } catch { /* ignore */ }
-      throw err
-    }
 
-    const manifest = JSON.parse(await fsp.readFile(path.join(destDir, 'manifest.json'), 'utf8')) as Partial<MiniAppManifestV0>
-    const permissions = Array.isArray(manifest.permissions)
-      ? manifest.permissions.map(p => String(p?.scope ?? '').trim()).filter(s => s !== '')
-      : []
-    const version = resolved.version!.trim()
-    return {
-      extensionId: resolved.extension_id?.trim() || extensionId,
-      version,
-      artifactSha256,
-      manifestSha256,
-      destDir,
-      files: extractedFiles,
-      manifest: {
-        name: typeof manifest.name === 'string' ? manifest.name : '',
-        description: typeof manifest.description === 'string' ? manifest.description : '',
-        version: typeof manifest.version === 'string' && manifest.version.trim() !== '' ? manifest.version.trim() : version,
-        entry: typeof manifest.entry === 'string' && manifest.entry.trim() !== '' ? manifest.entry.trim() : 'index.html',
-        permissions,
-      },
-    }
+      interface ResolveInstallPayload {
+        extension_id?: string
+        version?: string
+        artifact_kind?: string
+        artifact_url?: string
+        artifact_headers?: Record<string, string>
+        artifact_sha256?: string
+        manifest_sha256?: string
+        published_at?: number
+        signing_key_id?: string
+        signature?: string
+        revoked?: boolean
+      }
+      const resolved = await this.options.extensionPost<ResolveInstallPayload>(
+        '/api/v1/extensions/resolve-install',
+        {
+          extension_id: extensionId,
+          client_bridge_version: DESKTOP_MINIAPP_BRIDGE_VERSION,
+          ...(input.version?.trim() ? { version: input.version.trim() } : {}),
+        },
+        input.signal,
+      )
+      if (resolved.revoked === true) {
+        throw new Error('该小程序已被撤销或下架，无法拉取源码')
+      }
+      if (resolved.artifact_kind && resolved.artifact_kind !== ARKME_MINIAPP_FORMAT) {
+        throw new Error(`该扩展不是移动端小程序（artifact_kind=${resolved.artifact_kind}）`)
+      }
+      if (!resolved.artifact_url) {
+        throw new Error('服务端未返回小程序安装包下载地址')
+      }
+
+      const artifactSha256 = (resolved.artifact_sha256 ?? '').toLowerCase()
+      const manifestSha256 = (resolved.manifest_sha256 ?? '').toLowerCase()
+      verifyMiniAppResolutionSignature(
+        {
+          extension_id: resolved.extension_id?.trim() || extensionId,
+          version: resolved.version?.trim() || '',
+          artifact_sha256: artifactSha256,
+          manifest_sha256: manifestSha256,
+          published_at: Number(resolved.published_at ?? 0),
+          signing_key_id: resolved.signing_key_id?.trim() || '',
+          signature: resolved.signature?.trim() || '',
+        },
+        this.trustedKeys,
+      )
+
+      const response = await this.fetchImpl(resolved.artifact_url, {
+        method: 'GET',
+        headers: resolved.artifact_headers ?? {},
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+      if (!response.ok) {
+        throw new Error(`下载小程序安装包失败（HTTP ${response.status}）`)
+      }
+      const zipBuffer = Buffer.from(await response.arrayBuffer())
+      if (sha256Hex(zipBuffer) !== artifactSha256) {
+        throw new Error('小程序安装包 SHA-256 校验失败')
+      }
+
+      const parentDir = path.dirname(destDir)
+      await fsp.mkdir(parentDir, { recursive: true })
+      const stagingDir = path.join(parentDir, `.arkme-miniapp-pull-${randomBytes(6).toString('hex')}`)
+      let extractedFiles: string[]
+      let manifest: Partial<MiniAppManifestV0>
+      try {
+        extractedFiles = extractMiniAppZipSafely(zipBuffer, stagingDir)
+        const stagedManifestPath = path.join(stagingDir, 'manifest.json')
+        let stagedManifestBytes: Buffer
+        try {
+          stagedManifestBytes = await fsp.readFile(stagedManifestPath)
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+            throw new Error('小程序安装包缺少 manifest.json')
+          }
+          throw error
+        }
+        if (sha256Hex(stagedManifestBytes) !== manifestSha256) {
+          throw new Error('小程序 manifest.json SHA-256 校验失败')
+        }
+        manifest = JSON.parse(stagedManifestBytes.toString('utf8')) as Partial<MiniAppManifestV0>
+        let backupDir: string | undefined
+        let destExists = true
+        try {
+          await fsp.access(destDir)
+        } catch {
+          destExists = false
+        }
+        if (destExists) {
+          if (input.overwrite === true || (await fsp.readdir(destDir)).length === 0) {
+            backupDir = path.join(parentDir, `.arkme-miniapp-prev-${randomBytes(6).toString('hex')}`)
+            await fsp.rename(destDir, backupDir)
+          } else {
+            throw new Error(`目标目录非空（${destDir}）。请改用其它 dest_dir 或显式传 overwrite=true 后再拉取`)
+          }
+        }
+        try {
+          await fsp.rename(stagingDir, destDir)
+        } catch (swapErr) {
+          if (backupDir) {
+            try { await fsp.rename(backupDir, destDir) } catch { /* ignore */ }
+          }
+          throw swapErr
+        }
+        if (backupDir) {
+          try { await fsp.rm(backupDir, { recursive: true, force: true }) } catch { /* ignore */ }
+        }
+      } catch (err) {
+        try { await fsp.rm(stagingDir, { recursive: true, force: true }) } catch { /* ignore */ }
+        throw err
+      }
+
+      const permissions = Array.isArray(manifest.permissions)
+        ? manifest.permissions.map(p => String(p?.scope ?? '').trim()).filter(s => s !== '')
+        : []
+      const version = resolved.version!.trim()
+      return {
+        extensionId: resolved.extension_id?.trim() || extensionId,
+        version,
+        artifactSha256,
+        manifestSha256,
+        destDir,
+        files: extractedFiles,
+        manifest: {
+          name: typeof manifest.name === 'string' ? manifest.name : '',
+          description: typeof manifest.description === 'string' ? manifest.description : '',
+          version: typeof manifest.version === 'string' && manifest.version.trim() !== '' ? manifest.version.trim() : version,
+          entry: typeof manifest.entry === 'string' && manifest.entry.trim() !== '' ? manifest.entry.trim() : 'index.html',
+          permissions,
+        },
+      }
+    })
   }
 
   async openCloud(input: {
@@ -5634,6 +5657,7 @@ export class ArkmeDesktopMiniAppRuntime {
     conversationContext?: DesktopMiniAppConversationContext
     signal?: AbortSignal
   }): Promise<DesktopMiniAppSessionSummary> {
+    const expectedAccountEpoch = this.accountEpoch
     const requestedExtensionId = input.extensionId?.trim() ?? ''
     const requestedSystemSlug = input.systemSlug?.trim() ?? ''
     if (requestedExtensionId !== '' && !MINIAPP_ID_RE.test(requestedExtensionId)) {
@@ -6069,6 +6093,11 @@ export class ArkmeDesktopMiniAppRuntime {
       ? (normalizePendingCapabilityUpgrades(resolved.pending_capability_upgrades) ?? [])
       : (platformCapabilities !== undefined ? [] : undefined)
     const validatedConversationContext = this.validateManifestConversationContext(manifest, input.conversationContext)
+    const rootDir = await fsp.realpath(extractDir)
+    input.signal?.throwIfAborted()
+    if (this.accountEpoch !== expectedAccountEpoch) {
+      throw new Error('账号已切换，已取消打开小程序')
+    }
     return this.registerSession(port, {
       sourceKind: 'cloud',
       extensionId,
@@ -6078,7 +6107,7 @@ export class ArkmeDesktopMiniAppRuntime {
       description: typeof manifest.description === 'string' ? manifest.description : '',
       version,
       entry,
-      rootDir: await fsp.realpath(extractDir),
+      rootDir,
       webSha256,
       installationId,
       trustTier: verifiedIdentity.trustTier,
@@ -6128,6 +6157,7 @@ export class ArkmeDesktopMiniAppRuntime {
     launchParams?: Record<string, unknown>
     signal?: AbortSignal
   }): Promise<DesktopMiniAppSessionSummary> {
+    const expectedAccountEpoch = this.accountEpoch
     const slug = input.systemSlug.trim()
     if (slug !== 'contacts' && slug !== 'mail') {
       throw new Error(`不支持的系统小程序标识：${slug}`)
@@ -6253,6 +6283,11 @@ export class ArkmeDesktopMiniAppRuntime {
       normalizedPermissions,
     )
     const launchParams = sanitizeLaunchParams(input.launchParams)
+    const rootDir = await fsp.realpath(extractDir)
+    input.signal?.throwIfAborted()
+    if (this.accountEpoch !== expectedAccountEpoch) {
+      throw new Error('账号已切换，已取消打开系统小程序')
+    }
     const summary = this.registerSession(port, {
       sourceKind: 'cloud',
       extensionId,
@@ -6264,7 +6299,7 @@ export class ArkmeDesktopMiniAppRuntime {
       description: typeof manifest.description === 'string' ? manifest.description : '',
       version,
       entry,
-      rootDir: await fsp.realpath(extractDir),
+      rootDir,
       webSha256: artifactSha256,
       installationId,
       ...(manifest.display && typeof manifest.display === 'object' ? { display: manifest.display as MiniAppDisplayDeclaration } : {}),
@@ -9267,6 +9302,7 @@ export class ArkmeDesktopMiniAppRuntime {
 
   /** Immediately aborts in-flight archive media/imports and clears ALL active sessions on account switch/logout. */
   purgeSessionsForAccountSwitch(): void {
+    this.accountEpoch += 1
     this.options.chatArchiveBridge?.abortAllImportJobsForAccountSwitch?.()
     this.pendingConfirmations.clear()
     this.lastSurfaceRefreshAtBySession.clear()
@@ -9958,6 +9994,13 @@ export class ArkmeDesktopMiniAppRuntime {
       return
     }
 
+    const sessionSignal = session.lifecycleController.signal
+    const isSessionStillLive = (): boolean => !session.destroyed && !sessionSignal.aborted && this.sessions.get(sessionId) === session
+    const sendSessionExpired = (): void => {
+      if (res.writableEnded || res.destroyed) return
+      res.writeHead(404)
+      res.end('Session expired')
+    }
     const fullPath = path.resolve(session.rootDir, safeRel)
     const relative = path.relative(session.rootDir, fullPath)
     if (relative.startsWith('..') || path.isAbsolute(relative)) {
@@ -9968,13 +10011,16 @@ export class ArkmeDesktopMiniAppRuntime {
     let realAsset: string
     try {
       const fileStat = await fsp.stat(fullPath)
+      if (!isSessionStillLive()) { sendSessionExpired(); return }
       if (!fileStat.isFile()) {
         res.writeHead(404)
         res.end('Not Found')
         return
       }
       realAsset = await fsp.realpath(fullPath)
+      if (!isSessionStillLive()) { sendSessionExpired(); return }
     } catch {
+      if (!isSessionStillLive()) { sendSessionExpired(); return }
       res.writeHead(404)
       res.end('Not Found')
       return
@@ -10018,13 +10064,16 @@ export class ArkmeDesktopMiniAppRuntime {
               : 'light'
       let rawHtml: string
       try {
-        rawHtml = await fsp.readFile(realAsset, 'utf8')
+        rawHtml = await fsp.readFile(realAsset, { encoding: 'utf8', signal: sessionSignal })
       } catch {
+        if (!isSessionStillLive()) { sendSessionExpired(); return }
         res.writeHead(404)
         res.end('Not Found')
         return
       }
+      if (!isSessionStillLive()) { sendSessionExpired(); return }
       const html = injectDesktopPreviewHead(rawHtml, session.display, themeMode, session.privacyTier)
+      if (res.writableEnded || res.destroyed) return
       res.writeHead(200, {
         'Content-Type': contentType,
         'Content-Security-Policy': csp,
@@ -10037,12 +10086,15 @@ export class ArkmeDesktopMiniAppRuntime {
 
     let body: Buffer
     try {
-      body = await fsp.readFile(realAsset)
+      body = await fsp.readFile(realAsset, { signal: sessionSignal })
     } catch {
+      if (!isSessionStillLive()) { sendSessionExpired(); return }
       res.writeHead(404)
       res.end('Not Found')
       return
     }
+    if (!isSessionStillLive()) { sendSessionExpired(); return }
+    if (res.writableEnded || res.destroyed) return
     res.writeHead(200, {
       'Content-Type': contentType,
       'Content-Security-Policy': csp,

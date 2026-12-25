@@ -332,7 +332,7 @@ describe('canonical events and commit fences', () => {
     // Verify user_version=3, message_sync_work reset to pending re-projection, and no orphan contents left.
     const verifyDb = new DatabaseSync(join(path, TIMELINE_CACHE_FILE))
     try {
-      expect(Number(verifyDb.prepare('PRAGMA user_version').get()!.user_version)).toBe(3)
+      expect(Number(verifyDb.prepare('PRAGMA user_version').get()!.user_version)).toBe(4)
       const workRow = verifyDb.prepare("SELECT stored_revision, stored_version, state, pending, done FROM message_sync_work WHERE event_id='msg-stale-human'").get() as Record<string, unknown>
       expect(workRow).toEqual({ stored_revision: -1, stored_version: -1, state: 'pending', pending: 1, done: 0 })
       const staleContents = verifyDb.prepare("SELECT COUNT(*) AS n FROM contents WHERE scope='scope-stale'").get() as { n: number }
@@ -565,7 +565,7 @@ it('drops all 29 legacy SQLite triggers on reopen, heals drifted stats, and keep
     }
     try {
       expect(verifyDb.prepare("SELECT name FROM sqlite_master WHERE type='trigger'").all()).toEqual([])
-      expect(Number(verifyDb.prepare('PRAGMA user_version').get()?.user_version)).toBe(3)
+      expect(Number(verifyDb.prepare('PRAGMA user_version').get()?.user_version)).toBe(4)
       assertExact()
       expect(store.write('s1', 'r2', page('updated-longer-中文'), { generation: 'g2', confirmAccess: true })).toBe(true)
       assertExact()
@@ -576,4 +576,48 @@ it('drops all 29 legacy SQLite triggers on reopen, heals drifted stats, and keep
       expect(Number(verifyDb.prepare('SELECT COUNT(*) AS n FROM page_generations').get()?.n)).toBe(0)
     } finally { verifyDb.close() }
   } finally { store.close() }
+})
+
+it('rolls back legacy trigger drops atomically if migration fails mid-way, and heals missing cache_stats rows on reopen', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'arkme atomic migration ')); directories.push(dir)
+  const initial = new UnifiedTimelineCache(dir)
+  expect(initial.write('keep', 'r1', page('survive-restart'), { latest: true, generation: 'g1', confirmAccess: true })).toBe(true)
+  initial.close()
+
+  // Seed legacy trigger + stale user_version=3 + drifted stats + fault trigger aborting recalibration.
+  const db = new DatabaseSync(join(dir, TIMELINE_CACHE_FILE))
+  try {
+    db.exec(`
+      CREATE TRIGGER page_added AFTER INSERT ON pages BEGIN UPDATE cache_stats SET bytes=bytes+length(CAST(NEW.metadata AS BLOB)) WHERE id=1; END;
+      CREATE TRIGGER fail_recalibrate BEFORE UPDATE ON contents BEGIN SELECT RAISE(ABORT, 'simulated-migration-crash'); END;
+      UPDATE cache_stats SET bytes=123456 WHERE id=1;
+      PRAGMA user_version=3;
+    `)
+  } finally { db.close() }
+
+  expect(() => new UnifiedTimelineCache(dir)).toThrow('simulated-migration-crash')
+
+  // Because the entire migration ran in one transaction, page_added and user_version=3 MUST still exist!
+  const afterCrash = new DatabaseSync(join(dir, TIMELINE_CACHE_FILE))
+  try {
+    expect(afterCrash.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name='page_added'").get()).toBeDefined()
+    expect(Number(afterCrash.prepare('PRAGMA user_version').get()?.user_version)).toBe(3)
+    expect(Number(afterCrash.prepare('SELECT bytes FROM cache_stats WHERE id=1').get()?.bytes)).toBe(123456)
+    // Remove fault and also delete cache_stats row to test missing-row recovery.
+    afterCrash.exec('DROP TRIGGER fail_recalibrate; DELETE FROM cache_stats WHERE id=1;')
+  } finally { afterCrash.close() }
+
+  const recovered = new UnifiedTimelineCache(dir)
+  try {
+    expect(recovered.read('keep', 'r1')?.unified?.events).toMatchObject([{ text: 'survive-restart' }])
+    const verifyDb = new DatabaseSync(join(dir, TIMELINE_CACHE_FILE), { readOnly: true })
+    try {
+      expect(verifyDb.prepare("SELECT name FROM sqlite_master WHERE type='trigger'").all()).toEqual([])
+      expect(Number(verifyDb.prepare('PRAGMA user_version').get()?.user_version)).toBe(4)
+      const actualContents = Number(verifyDb.prepare('SELECT COALESCE(SUM(length(CAST(payload AS BLOB))),0) AS n FROM contents').get()?.n)
+      const actualPages = Number(verifyDb.prepare('SELECT COALESCE(SUM(length(CAST(metadata AS BLOB))),0) AS n FROM pages').get()?.n)
+      expect(Number(verifyDb.prepare('SELECT bytes FROM cache_stats WHERE id=1').get()?.bytes)).toBe(actualContents + actualPages)
+      expect(Number(verifyDb.prepare('SELECT COUNT(*) AS n FROM contents c WHERE c.refs<>(SELECT COUNT(*) FROM entries e WHERE e.scope=c.scope AND e.event_id=c.event_id)').get()?.n)).toBe(0)
+    } finally { verifyDb.close() }
+  } finally { recovered.close() }
 })

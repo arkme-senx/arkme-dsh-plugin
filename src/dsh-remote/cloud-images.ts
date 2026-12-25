@@ -19,6 +19,8 @@ const digestPattern = /^sha256:[0-9a-f]{64}$/
 const imageTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 const COMPLETED_JOB_RETENTION_MS = 7 * 24 * 60 * 60_000
 const MAX_COMPLETED_JOBS = 2_000
+const PRUNE_INTERVAL_MS = 10 * 60_000
+const MISSING_CHECK_BATCH_SIZE = 64
 
 type Source = { home: string; runtime: string; session: string }
 type Owner = { account: string; runtimeRef: string; generation: number; desktopRef: string | undefined }
@@ -130,6 +132,7 @@ export async function readCloudImage(
 export class DshCloudImageSync {
   private readonly db: DatabaseSync
   private nextScan = 0
+  private nextPruneAt = 0
   private capability = { account: '', available: false, nextProbe: 0 }
   private nextScanGroup = 0
   private sharedPage: { account: string; items: DshAccountSessionPage['items']; cursor?: DshAccountSessionPage['nextCursor'] } | undefined
@@ -171,13 +174,23 @@ export class DshCloudImageSync {
         marker TEXT NOT NULL, cursor TEXT, PRIMARY KEY(account, home, runtime_ref, session_ref)
       );
     `)
-    const jobColumns = new Set((this.db.prepare('PRAGMA table_info(image_jobs)').all() as Array<{ name: string }>).map(column => String(column.name)))
-    if (!jobColumns.has('completed_at')) {
-      this.db.exec('ALTER TABLE image_jobs ADD COLUMN completed_at INTEGER')
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const jobColumns = new Set((this.db.prepare('PRAGMA table_info(image_jobs)').all() as Array<{ name: string }>).map(column => String(column.name)))
+      if (!jobColumns.has('completed_at')) {
+        this.db.exec('ALTER TABLE image_jobs ADD COLUMN completed_at INTEGER')
+      }
+      // Always backfill legacy NULL completed_at rows atomically (covers interrupted prior migrations).
       this.db.prepare('UPDATE image_jobs SET completed_at=? WHERE complete=1 AND completed_at IS NULL').run(Date.now())
+      this.db.exec('CREATE INDEX IF NOT EXISTS ix_image_jobs_completed ON image_jobs(completed_at, id) WHERE complete=1 AND completed_at IS NOT NULL')
+      this.pruneCompletedJobs()
+      this.db.exec('COMMIT')
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      this.db.close()
+      throw error
     }
-    this.db.exec('CREATE INDEX IF NOT EXISTS ix_image_jobs_completed ON image_jobs(completed_at, id) WHERE complete=1')
-    this.pruneCompletedJobs()
+    this.nextPruneAt = Date.now() + PRUNE_INTERVAL_MS
   }
 
   close(): void {
@@ -191,11 +204,11 @@ export class DshCloudImageSync {
     if (this.closed) return
     this.db.prepare('DELETE FROM image_jobs WHERE complete=1 AND completed_at IS NOT NULL AND completed_at<?')
       .run(now - COMPLETED_JOB_RETENTION_MS)
-    const cutoff = this.db.prepare('SELECT id, completed_at FROM image_jobs WHERE complete=1 ORDER BY completed_at DESC, id DESC LIMIT 1 OFFSET ?')
-      .get(MAX_COMPLETED_JOBS) as { id: number; completed_at: number | null } | undefined
+    const cutoff = this.db.prepare('SELECT id, completed_at FROM image_jobs WHERE complete=1 AND completed_at IS NOT NULL ORDER BY completed_at DESC, id DESC LIMIT 1 OFFSET ?')
+      .get(MAX_COMPLETED_JOBS) as { id: number; completed_at: number } | undefined
     if (cutoff) {
-      this.db.prepare('DELETE FROM image_jobs WHERE complete=1 AND (COALESCE(completed_at, 0)<? OR (COALESCE(completed_at, 0)=? AND id<=?))')
-        .run(cutoff.completed_at ?? 0, cutoff.completed_at ?? 0, cutoff.id)
+      this.db.prepare('DELETE FROM image_jobs WHERE complete=1 AND completed_at IS NOT NULL AND (completed_at<? OR (completed_at=? AND id<=?))')
+        .run(cutoff.completed_at, cutoff.completed_at, cutoff.id)
     }
   }
 
@@ -265,6 +278,51 @@ export class DshCloudImageSync {
     return false
   }
 
+  private async filterMissingCloudImages(
+    account: string,
+    source: Source,
+    images: ImageCandidate[],
+    signal: AbortSignal,
+  ): Promise<ImageCandidate[]> {
+    if (images.length === 0) return []
+    const existingRows = this.db.prepare(`SELECT attachment_id FROM image_jobs
+      WHERE account=? AND runtime_ref=? AND session_ref=? AND home=?
+        AND attachment_id IN (SELECT value FROM json_each(?))`)
+      .all(account, source.runtime, source.session, source.home, JSON.stringify(images.map(image => image.attachmentId))) as Array<{ attachment_id: string }>
+    const knownLocal = new Set(existingRows.map(row => String(row.attachment_id)))
+    const untracked = images.filter(image => !knownLocal.has(image.attachmentId))
+    if (untracked.length === 0) return []
+    const grouped = new Map<string, ImageCandidate[]>()
+    for (const image of untracked) {
+      const viewKey = image.historyView ?? ''
+      const list = grouped.get(viewKey)
+      if (list) list.push(image)
+      else grouped.set(viewKey, [image])
+    }
+    const missingCandidates: ImageCandidate[] = []
+    for (const [viewKey, candidates] of grouped.entries()) {
+      for (let offset = 0; offset < candidates.length; offset += MISSING_CHECK_BATCH_SIZE) {
+        signal.throwIfAborted()
+        if (this.closed) return []
+        const batch = candidates.slice(offset, offset + MISSING_CHECK_BATCH_SIZE)
+        const response = await this.options.request.post(`${prefix}/missing`, {
+          runtime_ref: source.runtime,
+          session_ref: source.session,
+          ...(viewKey ? { history_view: viewKey } : {}),
+          attachment_ids: batch.map(image => image.attachmentId),
+        }, signal)
+        signal.throwIfAborted()
+        if (this.closed) return []
+        if (!Array.isArray(response.attachment_ids)) throw new Error('DSH 云图片缺项回执无效')
+        const missingIds = new Set(response.attachment_ids.map(String))
+        for (const candidate of batch) {
+          if (missingIds.has(candidate.attachmentId)) missingCandidates.push(candidate)
+        }
+      }
+    }
+    return missingCandidates
+  }
+
   private async scanCloudSource(owner: Owner, source: Source, signal: AbortSignal): Promise<boolean> {
     const previous = this.checkpoint(owner.account, source, true)
     const cursor = previous?.cursor ? record(JSON.parse(previous.cursor)) : undefined
@@ -285,7 +343,10 @@ export class DshCloudImageSync {
         return imageReferences([raw]).map<ImageCandidate>(image =>
           historyView === 'active' || historyView === 'legacy' ? { ...image, historyView } : image)
       })
-      this.enqueue(owner.account, source, images)
+      // Avoid re-queueing pruned already-uploaded cloud images as complete=0 work items.
+      const missingImages = await this.filterMissingCloudImages(owner.account, source, images, signal)
+      if (this.closed || signal.aborted) { signal.throwIfAborted(); return false }
+      this.enqueue(owner.account, source, missingImages)
       if (page.next_cursor !== undefined) {
         const next = record(page.next_cursor)
         if (typeof next.view !== 'string' || JSON.stringify(next) === previous?.cursor) throw new Error('DSH 图片历史未推进')
@@ -408,7 +469,12 @@ export class DshCloudImageSync {
     }
     if (!this.capability.available || this.closed) return
     await this.drain(owner, signal)
-    if (this.closed || signal.aborted || Date.now() < this.nextScan) return
+    const now = Date.now()
+    if (!this.closed && now >= this.nextPruneAt) {
+      this.nextPruneAt = now + PRUNE_INTERVAL_MS
+      this.pruneCompletedJobs(now)
+    }
+    if (this.closed || signal.aborted || now < this.nextScan) return
     this.nextScan = Date.now() + 12_000
     const scans = [this.scanCatalog, this.scanRetired]
     const first = this.nextScanGroup
@@ -475,7 +541,6 @@ export class DshCloudImageSync {
       const now = Date.now()
       this.db.prepare('UPDATE image_jobs SET complete=1,completed_at=?,last_error_code=NULL WHERE account=? AND runtime_ref=? AND session_ref=? AND attachment_id=?')
         .run(now, owner.account, row.runtime_ref, row.session_ref, row.attachment_id)
-      this.pruneCompletedJobs(now)
     } catch (error) {
       if (signal.aborted || this.closed) throw error
       const pendingReference = error instanceof Error && 'code' in error && error.code === 'REMOTE_IMAGE_REFERENCE_PENDING'

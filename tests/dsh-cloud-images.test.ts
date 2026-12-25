@@ -343,4 +343,92 @@ describe('persistent DSH cloud images', () => {
     } finally { db.close(); sync.close() }
   })
 
+  it('backfills NULL completed_at even when column already exists and batch-filters already-uploaded cloud references without flooding the queue', async () => {
+    const parent = root(), home = join(parent, 'dsh'), state = join(parent, 'queue')
+    mkdirSync(state, { recursive: true })
+    const dbPath = join(state, 'images.sqlite3')
+    const ownership = new DshRemoteSessionOwnershipStore(state, 'current')
+    await ownership.claimUnownedAndListOwned({
+      accountId: '42', sessionRefs: ['session_new'], origin: 'observed-while-active',
+    })
+    // Seed a DB where completed_at column ALREADY exists (interrupted migration) with NULL on a complete=1 row and one complete=0 row.
+    const seeded = new DatabaseSync(dbPath)
+    seeded.exec(`
+      CREATE TABLE image_jobs (
+        id INTEGER PRIMARY KEY, account TEXT NOT NULL, runtime_ref TEXT NOT NULL,
+        session_ref TEXT NOT NULL, home TEXT NOT NULL, attachment_id TEXT NOT NULL,
+        image TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
+        retry_at INTEGER NOT NULL DEFAULT 0, complete INTEGER NOT NULL DEFAULT 0, last_error_code TEXT,
+        completed_at INTEGER,
+        UNIQUE(account, runtime_ref, session_ref, attachment_id, home)
+      );
+      INSERT INTO image_jobs(account, runtime_ref, session_ref, home, attachment_id, image, complete, completed_at)
+      VALUES ('42', 'r', 's', '${home.replace(/'/g, "''")}', 'sha256:${'a'.repeat(64)}', '{}', 1, NULL);
+      INSERT INTO image_jobs(account, runtime_ref, session_ref, home, attachment_id, image, complete, completed_at)
+      VALUES ('42', 'r', 's', '${home.replace(/'/g, "''")}', 'sha256:${'b'.repeat(64)}', '{}', 0, NULL);
+    `)
+    seeded.close()
+
+    // Prepare 2,000 already-uploaded cloud references across pages + 1 genuinely missing tail image (real `ref.attachmentId`).
+    localImage(home)
+    let pageIdx = 0
+    const totalUploaded = 2000
+    const missingBatches: number[] = []
+    const request = {
+      post: vi.fn(async (path: string, body: Record<string, unknown>) => {
+        if (path.endsWith('/capabilities')) return { available: true }
+        if (path.endsWith('/references')) {
+          const start = pageIdx * 64
+          pageIdx += 1
+          const items: Array<Record<string, unknown>> = []
+          for (let i = start; i < Math.min(totalUploaded, start + 64); i++) {
+            items.push({
+              attachment_id: `sha256:${(i + 1).toString(16).padStart(64, '0')}`,
+              source_seq: i, media_type: 'image/png', bytes: png.length, width: 1, height: 1,
+            })
+          }
+          if (start + 64 >= totalUploaded) {
+            items.push({ attachment_id: ref.attachmentId, source_seq: totalUploaded, media_type: 'image/png', bytes: png.length, width: 1, height: 1 })
+            return { items, complete: true, revision: 'rev-final' }
+          }
+          return { items, next_cursor: { view: 'active', offset: start + 64 } }
+        }
+        if (path.endsWith('/missing')) {
+          const ids = body.attachment_ids as string[]
+          missingBatches.push(ids.length)
+          return { attachment_ids: ids.filter(id => id === ref.attachmentId) }
+        }
+        if (path.endsWith('/prepare')) return { upload_url: 'https://objects.test.invalid/new', upload_headers: { 'Content-Type': 'image/png' } }
+        if (path.endsWith('/commit')) return { ready: true, attachment_id: body.attachment_id }
+        throw new Error(`unexpected ${path}`)
+      }),
+    }
+    const fetcher = vi.fn<typeof fetch>(async () => new Response(null, { status: 200 }))
+    let now = Date.now()
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const queue = new DshCloudImageSync(state, {
+      request, home, environment: 'test', ownership, fetcher,
+      directory: { list: async () => ({ contractVersion: 1 as const, items: [{ runtimeRef: 'runtime_current', sessionRef: 'session_new', sameDesktop: true }] as never[] }) },
+    })
+    const db = new DatabaseSync(dbPath)
+    try {
+      const backfilled = db.prepare('SELECT completed_at FROM image_jobs WHERE attachment_id=?').get(`sha256:${'a'.repeat(64)}`) as { completed_at: number | null }
+      expect(backfilled.completed_at).not.toBeNull()
+      expect(Number(db.prepare('SELECT COUNT(*) AS n FROM image_jobs WHERE complete=0').get()?.n)).toBe(1)
+
+      // Walk all reference pages (each <= 64 items). Only the single truly missing image may be enqueued and uploaded.
+      for (let i = 0; i < 34; i++) {
+        await queue.tick(status, signal())
+        now += 12_000
+      }
+      expect(missingBatches.every(size => size <= 64)).toBe(true)
+      expect(fetcher).toHaveBeenCalledTimes(1)
+      expect(db.prepare('SELECT attachment_id FROM image_jobs WHERE complete=1 AND session_ref=?').all('session_new')).toEqual([{ attachment_id: ref.attachmentId }])
+    } finally {
+      clock.mockRestore()
+      db.close()
+      queue.close()
+    }
+  })
+
 })

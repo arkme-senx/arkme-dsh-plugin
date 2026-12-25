@@ -153,5 +153,11 @@ it('sets busy_timeout=3000 and computes statistics in SQL without parsing full r
   expect(store.statistics({start:'2026-12-25',end:'2026-12-25',timeZone:'Asia/Shanghai'})).toEqual({recordCount:2,imageCount:1,voiceCount:1});
   expect(()=>store.statistics()).toThrow('备份数据无效');
   expect(()=>store.statistics({start:'2026-12-26',end:'2026-12-26',timeZone:'Asia/Shanghai'})).toThrow('备份数据无效');
+  // Non-array object/scalar file_refs must also fail closed without false counts.
+  for(const badRefs of [{a:{file_kind:1}},123,'bad']){
+   store.stagePage('bad-shape',[{record_uid:'r5',send_at:boundary,title:'bad',text:'bad',file_refs:badRefs}],[]);
+   store.commit('bad-shape','incremental',{scope:'test:11',version:3,attachments:false,savedAtMillis:3});
+   expect(()=>store.statistics({start:'2026-12-25',end:'2026-12-25',timeZone:'Asia/Shanghai'})).toThrow('备份数据无效');
+  }
  }finally{store.close();await rm(parent,{recursive:true,force:true});}
 });

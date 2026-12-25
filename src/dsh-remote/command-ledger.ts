@@ -62,6 +62,7 @@ export class DshRemoteCommandLedger {
   private readonly database: DatabaseSync
   private readonly key: Buffer
   private readonly now: () => number
+  private readonly hardenedFileIdentities = new Map<string, { dev: bigint; ino: bigint; birthtimeNs: bigint }>()
 
   constructor(
     directory: string,
@@ -130,7 +131,7 @@ export class DshRemoteCommandLedger {
         dshRemoteCommandRpcId(input), input.executeBeforeMillis, now,
       )
       this.appendEvent(Number(result.lastInsertRowid), 'pending', { arguments: input.arguments }, now)
-      this.secureFiles()
+      this.secureFiles(false)
       const row = this.identity(input)
       if (row === undefined) throw new DshRemoteError('REMOTE_STORAGE_FAILED', '命令账本写入失败')
       return { duplicate: false, entry: this.entry(row) }
@@ -148,7 +149,7 @@ export class DshRemoteCommandLedger {
       throw new DshRemoteError('COMMAND_OUTCOME_UNKNOWN', '命令结果尚未完成对账，禁止覆盖')
     }
     this.appendEvent(row.identity_id, 'completed', { result }, this.now())
-    this.secureFiles()
+    this.secureFiles(false)
     return this.entry(row)
   }
 
@@ -171,7 +172,7 @@ export class DshRemoteCommandLedger {
     const current = this.entry(row)
     if (current.state === 'completed' || current.state === 'outcome_unknown') return current
     this.appendEvent(row.identity_id, 'outcome_unknown', { reason: reason.slice(0, 500) }, this.now())
-    this.secureFiles()
+    this.secureFiles(false)
     return this.entry(row)
   }
 
@@ -335,17 +336,48 @@ export class DshRemoteCommandLedger {
     catch (error) { this.database.exec('ROLLBACK'); throw error }
   }
 
-  private secureFiles(): void {
-    securePrivateFileSync(this.path)
+  private secureFiles(force = true): void {
+    this.secureSingleFile(this.path, false, force)
     for (const suffix of ['-wal', '-shm']) {
       const path = `${this.path}${suffix}`
       // SQLite may remove these optional files when the last connection closes.
       // Check the filesystem rather than interpreting localized icacls output.
-      if (statSync(path, { throwIfNoEntry: false }) === undefined) continue
-      try { securePrivateFileSync(path) } catch (error) {
+      if (statSync(path, { throwIfNoEntry: false }) === undefined) {
+        this.hardenedFileIdentities.delete(path)
+        continue
+      }
+      try { this.secureSingleFile(path, true, force) } catch (error) {
         // The sidecar can disappear between the check and the ACL operation.
         if (statSync(path, { throwIfNoEntry: false }) !== undefined) throw error
+        this.hardenedFileIdentities.delete(path)
       }
+    }
+  }
+
+  private secureSingleFile(path: string, optional: boolean, force: boolean): void {
+    const stat = statSync(path, { bigint: true, throwIfNoEntry: false })
+    if (stat === undefined) {
+      this.hardenedFileIdentities.delete(path)
+      if (!optional) securePrivateFileSync(path)
+      return
+    }
+    const hasStableIdentity = stat.ino > 0n && stat.birthtimeNs > 0n
+    const previous = this.hardenedFileIdentities.get(path)
+    if (
+      !force
+      && process.platform === 'win32'
+      && hasStableIdentity
+      && previous !== undefined
+      && previous.dev === stat.dev
+      && previous.ino === stat.ino
+      && previous.birthtimeNs === stat.birthtimeNs
+    ) {
+      return
+    }
+    this.hardenedFileIdentities.delete(path)
+    securePrivateFileSync(path)
+    if (hasStableIdentity) {
+      this.hardenedFileIdentities.set(path, { dev: stat.dev, ino: stat.ino, birthtimeNs: stat.birthtimeNs })
     }
   }
 }

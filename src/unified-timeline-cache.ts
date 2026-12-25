@@ -77,19 +77,21 @@ export class UnifiedTimelineCache {
       CREATE INDEX IF NOT EXISTS entries_token ON entries(scope,token);
       CREATE TABLE IF NOT EXISTS sources (scope TEXT NOT NULL, source TEXT NOT NULL, status TEXT NOT NULL, ticket INTEGER NOT NULL, retired_ticket INTEGER NOT NULL, PRIMARY KEY(scope,source));
       CREATE TABLE IF NOT EXISTS cache_stats (id INTEGER PRIMARY KEY, bytes INTEGER NOT NULL);`)
-    const hadCacheStatsRow = this.prepare('SELECT id FROM cache_stats WHERE id=1').get() !== undefined
-    if (!hadCacheStatsRow) this.db.exec('INSERT OR IGNORE INTO cache_stats VALUES (1,0);')
-    const placeholders = ALL_LEGACY_TRIGGERS.map(() => '?').join(',')
-    const hadLegacyTriggers = this.prepare(`SELECT 1 FROM sqlite_master WHERE type='trigger' AND name IN (${placeholders}) LIMIT 1`).get(...ALL_LEGACY_TRIGGERS) !== undefined
-    for (const trigger of ALL_LEGACY_TRIGGERS) {
-      this.db.exec(`DROP TRIGGER IF EXISTS ${trigger};`)
-    }
     this.accounting = new TimelineStorageAccounting(this.db)
-    this.messageSync = new ChatMessageSyncStore(this.db, () => this.reserve(), () => this.enforceSyncBudget(), this.accounting)
-    // Older caches can already be at the file cap. Reclaim their least-recent
-    // windows before the first write; no VACUUM or loss of authority fences.
+    // Run trigger drops, stats bootstrap, migrations, and version bump inside one atomic transaction.
     this.db.exec('BEGIN IMMEDIATE')
     try {
+      const hadCacheStatsRow = this.prepare('SELECT id FROM cache_stats WHERE id=1').get() !== undefined
+      if (!hadCacheStatsRow) this.db.exec('INSERT OR IGNORE INTO cache_stats VALUES (1,0);')
+      const hadMessageSyncStatsTable = this.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_sync_stats' LIMIT 1").get() !== undefined
+      const hadMessageSyncStatsRow = hadMessageSyncStatsTable
+        && this.prepare('SELECT id FROM message_sync_stats WHERE id=1').get() !== undefined
+      const placeholders = ALL_LEGACY_TRIGGERS.map(() => '?').join(',')
+      const hadLegacyTriggers = this.prepare(`SELECT 1 FROM sqlite_master WHERE type='trigger' AND name IN (${placeholders}) LIMIT 1`).get(...ALL_LEGACY_TRIGGERS) !== undefined
+      for (const trigger of ALL_LEGACY_TRIGGERS) {
+        this.db.exec(`DROP TRIGGER IF EXISTS ${trigger};`)
+      }
+      this.messageSync = new ChatMessageSyncStore(this.db, () => this.reserve(), () => this.enforceSyncBudget(), this.accounting)
       const version = Number(this.prepare('PRAGMA user_version').get()!.user_version)
       if (version < 1) {
         // Older stores could leave windows for a removed member or schedule work that cannot run.
@@ -127,8 +129,9 @@ export class UnifiedTimelineCache {
         this.accounting.deleteOrphanContents()
         this.db.exec('PRAGMA user_version=3;')
       }
-      if (hadLegacyTriggers || !hadCacheStatsRow) {
+      if (version < 4 || hadLegacyTriggers || !hadCacheStatsRow || !hadMessageSyncStatsRow) {
         this.accounting.recalibrateStats()
+        this.db.exec('PRAGMA user_version=4;')
       }
       this.trimPhysicalPages(); this.db.exec('COMMIT')
     }
@@ -366,13 +369,15 @@ export class UnifiedTimelineCache {
       this.accounting.insertPage(scope, request, metadata, writeTouched, ticket, options.latest ? 1 : 0)
       if (options.generation) this.prepare('INSERT OR REPLACE INTO page_generations VALUES (?,?,?)').run(scope, request, options.generation)
       const sourceStates = new Map(this.prepare('SELECT source,retired_ticket,status FROM sources WHERE scope=?').all(scope).map(row => [String(row.source), row]))
+      const batch = { cache: 0, syncBody: 0 }
       window.events.forEach((event, ordinal) => {
         const retired = sourceStates.get(event.source)
         if (retired?.status === 'not_applicable' || Number(retired?.retired_ticket ?? 0) > ticket) return
         const version = event.kind === 'message' ? event.item.recordVersion ?? event.item.version ?? 0 : 0
-        this.accounting.upsertContent(scope, event.eventId, event.source, payloads[ordinal]!, version, ticket, true)
+        this.accounting.upsertContent(scope, event.eventId, event.source, payloads[ordinal]!, version, ticket, true, batch)
         this.accounting.insertEntry(scope, request, ordinal, event.eventId, event.windowToken ?? '')
       })
+      this.accounting.flushContentBatch(batch)
       this.collect(scope)
       const oldest = this.prepare('SELECT scope,request FROM pages ORDER BY touched DESC LIMIT -1 OFFSET 256').all()
       for (const row of oldest) { this.remove(String(row.scope), String(row.request)); this.collect(String(row.scope)) }

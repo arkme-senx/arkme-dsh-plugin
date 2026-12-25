@@ -498,3 +498,54 @@ it('maintains exact cache_stats and message_sync_stats across inserts, updates, 
     s.close()
   }
 })
+
+it('rolls back first realtime ACK atomically on stats failure, counts retries once, and avoids full payload reads in upsertContent', () => {
+  const s = setup()
+  const db = new DatabaseSync(join(s.path, TIMELINE_CACHE_FILE))
+  const accounting = new TimelineStorageAccounting(db)
+  try {
+    s.begin()
+    const w = work('ack-msg', 5)
+    s.page([session([w])])
+    s.action('freeze')
+    s.page([session([body(w)])], false)
+    s.action('finish')
+
+    const beforeCache = Number(db.prepare('SELECT bytes FROM cache_stats WHERE id=1').get()?.bytes)
+    const beforeStats = db.prepare('SELECT metadata,bodies FROM message_sync_stats WHERE id=1').get()
+    db.exec("CREATE TRIGGER fail_ack_stats BEFORE UPDATE ON message_sync_stats BEGIN SELECT RAISE(ABORT, 'ack-stats-failed'); END;")
+    expect(() => s.execute({ action: 'ack', account: 'test:1', sourceKey: 'source:chat', through: 5 })).toThrow('ack-stats-failed')
+    expect(db.prepare('SELECT * FROM message_sync_acks').all()).toEqual([])
+    expect(Number(db.prepare('SELECT bytes FROM cache_stats WHERE id=1').get()?.bytes)).toBe(beforeCache)
+    expect(db.prepare('SELECT metadata,bodies FROM message_sync_stats WHERE id=1').get()).toEqual(beforeStats)
+    expect(Number(db.prepare("SELECT unread FROM message_sync_work WHERE id='ack-msg'").get()?.unread)).toBe(1)
+
+    db.exec('DROP TRIGGER fail_ack_stats;')
+    s.execute({ action: 'ack', account: 'test:1', sourceKey: 'source:chat', through: 5 })
+    const afterFirstMeta = Number(db.prepare('SELECT metadata FROM message_sync_stats WHERE id=1').get()?.metadata)
+    expect(Number(db.prepare("SELECT unread FROM message_sync_work WHERE id='ack-msg'").get()?.unread)).toBe(0)
+    // Repeated ACK must not double-count metadata bytes.
+    s.execute({ action: 'ack', account: 'test:1', sourceKey: 'source:chat', through: 5 })
+    expect(Number(db.prepare('SELECT metadata FROM message_sync_stats WHERE id=1').get()?.metadata)).toBe(afterFirstMeta)
+
+    // Verify upsertContent handles equal-length replacement, rejected stale write, and synced work bodies without fetching full payload text.
+    const prepareSpy = vi.spyOn(db, 'prepare')
+    try {
+      db.exec('BEGIN IMMEDIATE')
+      accounting.upsertContent('test:1:chat', 'event:ack-msg', 'messages', JSON.stringify({ eventId: 'event:ack-msg', source: 'messages', contentStatus: 'available', text: 'A'.repeat(200) }), 2, 100, true)
+      accounting.upsertContent('test:1:chat', 'event:ack-msg', 'messages', JSON.stringify({ eventId: 'event:ack-msg', source: 'messages', contentStatus: 'available', text: 'B'.repeat(200) }), 2, 101, true)
+      accounting.upsertContent('test:1:chat', 'event:ack-msg', 'messages', JSON.stringify({ eventId: 'event:ack-msg', source: 'messages', contentStatus: 'available', text: 'C'.repeat(500) }), 1, 50, true)
+      db.exec('COMMIT')
+      const selectedPayload = prepareSpy.mock.calls.some(([sql]) => /SELECT\s+payload\b/i.test(String(sql)))
+      expect(selectedPayload).toBe(false)
+    } finally {
+      prepareSpy.mockRestore()
+    }
+    const actualBodies = Number(db.prepare('SELECT COALESCE(SUM(length(CAST(payload AS BLOB))),0) AS n FROM contents c WHERE EXISTS(SELECT 1 FROM message_sync_work w WHERE w.scope=c.scope AND w.event_id=c.event_id)').get()?.n)
+    expect(Number(db.prepare('SELECT bodies FROM message_sync_stats WHERE id=1').get()?.bodies)).toBe(actualBodies)
+  } finally {
+    accounting.clearStatements()
+    db.close()
+    s.close()
+  }
+})

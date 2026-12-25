@@ -203,7 +203,8 @@ export interface AntigravityRemoteDispatchOptions {
 
 const HEARTBEAT_INTERVAL_MS = 20_000
 const ALLOWLIST_SYNC_INTERVAL_MS = 6_000
-const MAX_TRANSCRIPT_DELTA_BYTES = 16 * 1024 * 1024
+const TRANSCRIPT_STREAM_CHUNK_BYTES = 256 * 1024
+const MAX_TRANSCRIPT_LINE_BYTES = 4 * 1024 * 1024
 const RECONNECT_BASE_MS = 2_000
 const RECONNECT_MAX_MS = 30_000
 const MAX_IDEMPOTENCY_ENTRIES = 128
@@ -697,6 +698,7 @@ export class AntigravityRemoteDispatchController {
   private async readTranscriptIncrement(
     transcriptPath: string,
     cursor: AllowlistedConversationSyncCursor,
+    signal?: AbortSignal,
   ): Promise<{
     unchanged: boolean
     lines: string[]
@@ -706,103 +708,192 @@ export class AntigravityRemoteDispatchController {
     mtimeMs: number
     inode: string
   } | undefined> {
-    let info: Awaited<ReturnType<typeof fsStat>>
+    let quickStat: Awaited<ReturnType<typeof fsStat>>
     try {
-      info = await fsStat(transcriptPath)
+      quickStat = await fsStat(transcriptPath)
     } catch {
       return undefined
     }
-    if (!info.isFile()) return undefined
-    const inode = info.ino > 0 ? `${info.dev}:${info.ino}` : ''
-    const hasByteCursor = cursor.lastSyncedByteOffset !== undefined
+    if (!quickStat.isFile()) return undefined
+    const quickInode = quickStat.ino > 0 ? `${quickStat.dev}:${quickStat.ino}` : ''
+    const hasCursorOffset = cursor.lastSyncedByteOffset !== undefined
       && Number.isFinite(cursor.lastSyncedByteOffset)
       && cursor.lastSyncedByteOffset >= 0
-    const inodeChanged = inode !== '' && cursor.lastSyncedInode !== undefined && cursor.lastSyncedInode !== '' && cursor.lastSyncedInode !== inode
-    const truncated = hasByteCursor && info.size < cursor.lastSyncedByteOffset!
-    const fileReplaced = !hasByteCursor || inodeChanged || truncated
-
+    const quickInodeChanged = quickInode !== ''
+      && cursor.lastSyncedInode !== undefined
+      && cursor.lastSyncedInode !== ''
+      && cursor.lastSyncedInode !== quickInode
+    const quickTruncated = hasCursorOffset && quickStat.size < cursor.lastSyncedByteOffset!
     if (
-      !fileReplaced
-      && cursor.lastSyncedFileSize === info.size
-      && cursor.lastSyncedMtimeMs === info.mtimeMs
-      && (!inode || cursor.lastSyncedInode === inode)
+      hasCursorOffset
+      && !quickInodeChanged
+      && !quickTruncated
+      && cursor.lastSyncedFileSize === quickStat.size
+      && cursor.lastSyncedMtimeMs === quickStat.mtimeMs
+      && (!quickInode || cursor.lastSyncedInode === quickInode)
     ) {
       return {
         unchanged: true,
         lines: [],
         nextByteOffset: cursor.lastSyncedByteOffset!,
         nextLineCount: cursor.lastSyncedLineCount,
-        fileSize: info.size,
-        mtimeMs: info.mtimeMs,
-        inode,
+        fileSize: quickStat.size,
+        mtimeMs: quickStat.mtimeMs,
+        inode: quickInode,
       }
     }
 
-    const startOffset = fileReplaced ? 0 : cursor.lastSyncedByteOffset!
-    if (info.size === startOffset) {
-      return {
-        unchanged: !fileReplaced,
-        lines: [],
-        nextByteOffset: startOffset,
-        nextLineCount: fileReplaced ? 0 : cursor.lastSyncedLineCount,
-        fileSize: info.size,
-        mtimeMs: info.mtimeMs,
-        inode,
-      }
-    }
-
-    const fullDelta = info.size - startOffset
-    const readLength = Math.min(fullDelta, MAX_TRANSCRIPT_DELTA_BYTES)
-    const buffer = Buffer.allocUnsafe(readLength)
     const handle = await fsOpen(transcriptPath, 'r')
-    let bytesReadTotal = 0
     try {
-      while (bytesReadTotal < readLength) {
-        const { bytesRead } = await handle.read(
-          buffer,
-          bytesReadTotal,
-          readLength - bytesReadTotal,
-          startOffset + bytesReadTotal,
-        )
+      // Read identity from the opened fd so stat/open rotation cannot mix two files.
+      const info = await handle.stat()
+      if (!info.isFile()) return undefined
+      const inode = info.ino > 0 ? `${info.dev}:${info.ino}` : ''
+      const hasByteCursor = hasCursorOffset
+      const inodeChanged = inode !== ''
+        && cursor.lastSyncedInode !== undefined
+        && cursor.lastSyncedInode !== ''
+        && cursor.lastSyncedInode !== inode
+      const truncated = hasByteCursor && info.size < cursor.lastSyncedByteOffset!
+      const fileReplaced = !hasByteCursor || inodeChanged || truncated
+
+      if (
+        !fileReplaced
+        && cursor.lastSyncedFileSize === info.size
+        && cursor.lastSyncedMtimeMs === info.mtimeMs
+        && (!inode || cursor.lastSyncedInode === inode)
+      ) {
+        return {
+          unchanged: true,
+          lines: [],
+          nextByteOffset: cursor.lastSyncedByteOffset!,
+          nextLineCount: cursor.lastSyncedLineCount,
+          fileSize: info.size,
+          mtimeMs: info.mtimeMs,
+          inode,
+        }
+      }
+
+      const startOffset = fileReplaced ? 0 : cursor.lastSyncedByteOffset!
+      if (info.size === startOffset) {
+        return {
+          unchanged: !fileReplaced,
+          lines: [],
+          nextByteOffset: startOffset,
+          nextLineCount: fileReplaced ? 0 : cursor.lastSyncedLineCount,
+          fileSize: info.size,
+          mtimeMs: info.mtimeMs,
+          inode,
+        }
+      }
+
+      const legacySkip = !hasByteCursor && cursor.lastSyncedLineCount > 0 ? cursor.lastSyncedLineCount : 0
+      const chunk = Buffer.allocUnsafe(TRANSCRIPT_STREAM_CHUNK_BYTES)
+      let readPos = startOffset
+      let lineStartOffset = startOffset
+      let pendingChunks: Buffer[] = []
+      let pendingBytes = 0
+      let discardingOversizedLine = false
+      let skippedLegacyLines = 0
+      let lineCount = !hasByteCursor ? 0 : (fileReplaced ? 0 : cursor.lastSyncedLineCount)
+      const lines: string[] = []
+
+      const consumeCompleteLine = (segment: Buffer): void => {
+        if (discardingOversizedLine) {
+          discardingOversizedLine = false
+          if (skippedLegacyLines < legacySkip) skippedLegacyLines += 1
+          else lineCount += 1
+          return
+        }
+        const totalBytes = pendingBytes + segment.length
+        if (totalBytes > MAX_TRANSCRIPT_LINE_BYTES) {
+          this.options.logger?.warn?.(`[antigravity-remote] 跳过超长 transcript 行 (${totalBytes} bytes): ${transcriptPath}`)
+          if (skippedLegacyLines < legacySkip) skippedLegacyLines += 1
+          else lineCount += 1
+          return
+        }
+        const combined = pendingBytes > 0
+          ? (segment.length > 0 ? Buffer.concat([...pendingChunks, segment], totalBytes) : Buffer.concat(pendingChunks, pendingBytes))
+          : segment
+        const trimmed = combined.toString('utf8').trim()
+        if (!trimmed) return
+        if (skippedLegacyLines < legacySkip) {
+          skippedLegacyLines += 1
+          lineCount += 1
+          return
+        }
+        lines.push(trimmed)
+        lineCount += 1
+      }
+
+      while (true) {
+        if (this.disposed || signal?.aborted) return undefined
+        const { bytesRead } = await handle.read(chunk, 0, chunk.length, readPos)
         if (bytesRead === 0) break
-        bytesReadTotal += bytesRead
+        const chunkStartOffset = readPos
+        readPos += bytesRead
+        const view = chunk.subarray(0, bytesRead)
+        let scanPos = 0
+        while (scanPos < view.length) {
+          const nl = view.indexOf(0x0a, scanPos)
+          if (nl === -1) {
+            const tail = view.subarray(scanPos)
+            if (!discardingOversizedLine) {
+              if (pendingBytes + tail.length > MAX_TRANSCRIPT_LINE_BYTES) {
+                this.options.logger?.warn?.(`[antigravity-remote] 丢弃超长 transcript 行 (> ${MAX_TRANSCRIPT_LINE_BYTES} bytes): ${transcriptPath}`)
+                pendingChunks = []
+                pendingBytes = 0
+                discardingOversizedLine = true
+              } else if (tail.length > 0) {
+                pendingChunks.push(Buffer.from(tail))
+                pendingBytes += tail.length
+              }
+            }
+            break
+          }
+          consumeCompleteLine(view.subarray(scanPos, nl))
+          pendingChunks = []
+          pendingBytes = 0
+          lineStartOffset = chunkStartOffset + nl + 1
+          scanPos = nl + 1
+        }
+      }
+
+      let nextByteOffset = discardingOversizedLine ? readPos : lineStartOffset
+      if (!discardingOversizedLine && pendingBytes > 0 && skippedLegacyLines >= legacySkip) {
+        const trailingText = Buffer.concat(pendingChunks, pendingBytes).toString('utf8').trim()
+        if (trailingText.endsWith('}') && !trailingText.includes('\uFFFD')) {
+          try {
+            JSON.parse(trailingText)
+            lines.push(trailingText)
+            lineCount += 1
+            nextByteOffset = readPos
+          } catch {
+            // Incomplete trailing JSON line; retry on the next poll once flushed.
+          }
+        }
+      }
+      // Never commit a byte cursor before the legacy line count has been fully skipped.
+      if (skippedLegacyLines < legacySkip) return undefined
+      return {
+        unchanged: false,
+        lines,
+        nextByteOffset,
+        nextLineCount: lineCount,
+        fileSize: info.size,
+        mtimeMs: info.mtimeMs,
+        inode,
       }
     } finally {
       await handle.close()
     }
-    const slice = bytesReadTotal === readLength ? buffer : buffer.subarray(0, bytesReadTotal)
-    const lastNewline = slice.lastIndexOf(0x0a)
-    let consumableEnd = lastNewline >= 0 ? lastNewline + 1 : 0
-    if (consumableEnd < slice.length && readLength === fullDelta) {
-      const trailingText = slice.subarray(consumableEnd).toString('utf8').trim()
-      if (trailingText.endsWith('}') && !trailingText.includes('\uFFFD')) {
-        try {
-          JSON.parse(trailingText)
-          consumableEnd = slice.length
-        } catch {
-          // Incomplete trailing JSON line; retry on the next poll once flushed.
-        }
-      }
-    }
-    const consumedLines = consumableEnd > 0
-      ? slice.subarray(0, consumableEnd).toString('utf8').split('\n').map(l => l.trim()).filter(Boolean)
-      : []
-    const legacySkip = !hasByteCursor && cursor.lastSyncedLineCount > 0 ? cursor.lastSyncedLineCount : 0
-    const lines = legacySkip > 0 ? consumedLines.slice(legacySkip) : consumedLines
-    const baseLineCount = !hasByteCursor
-      ? Math.max(0, consumedLines.length - lines.length)
-      : (fileReplaced ? 0 : cursor.lastSyncedLineCount)
-    const nextByteOffset = startOffset + consumableEnd
-    return {
-      unchanged: false,
-      lines,
-      nextByteOffset,
-      nextLineCount: baseLineCount + lines.length,
-      // When capped by MAX_TRANSCRIPT_DELTA_BYTES, record nextByteOffset so the next poll keeps reading.
-      fileSize: readLength < fullDelta ? nextByteOffset : info.size,
-      mtimeMs: info.mtimeMs,
-      inode,
-    }
+  }
+
+  private cursorsMatchStart(a: AllowlistedConversationSyncCursor, b: AllowlistedConversationSyncCursor): boolean {
+    return a.lastSyncedLineCount === b.lastSyncedLineCount
+      && a.lastSyncedByteOffset === b.lastSyncedByteOffset
+      && a.lastSyncedInode === b.lastSyncedInode
+      && a.nextSeq === b.nextSeq
   }
 
   async syncAllowlistedConversations(scope: string, signal?: AbortSignal): Promise<void> {
@@ -822,8 +913,7 @@ export class AntigravityRemoteDispatchController {
       if (allowlist.length === 0) return
 
       const brainRoot = path.resolve(this.homeDir, '.gemini', 'antigravity', 'brain')
-      const updatedCursors: AllowlistedConversationSyncCursor[] = []
-      let anyChanged = false
+      const cursorUpdates = new Map<string, { expected: AllowlistedConversationSyncCursor; next: AllowlistedConversationSyncCursor }>()
 
       for (const cursor of allowlist) {
         if (this.disposed || signal?.aborted) return
@@ -832,10 +922,19 @@ export class AntigravityRemoteDispatchController {
           continue
         }
         const transcriptPath = path.join(convDir, '.system_generated', 'logs', 'transcript.jsonl')
-        const increment = await this.readTranscriptIncrement(transcriptPath, cursor)
+        let increment: Awaited<ReturnType<typeof this.readTranscriptIncrement>>
+        try {
+          increment = await this.readTranscriptIncrement(transcriptPath, cursor, signal)
+        } catch (error) {
+          if (this.disposed || signal?.aborted) return
+          const code = (error as NodeJS.ErrnoException)?.code
+          if (code !== 'ENOENT') {
+            this.options.logger?.warn?.(`[antigravity-remote] 读取 transcript 失败 (${cursor.conversationId}): ${String(error)}`)
+          }
+          continue
+        }
         if (this.disposed || signal?.aborted) return
         if (!increment || increment.unchanged) {
-          updatedCursors.push(cursor)
           continue
         }
         const nextCursorMeta = {
@@ -846,8 +945,7 @@ export class AntigravityRemoteDispatchController {
           ...(increment.inode ? { lastSyncedInode: increment.inode } : {}),
         }
         if (increment.lines.length === 0) {
-          updatedCursors.push({ ...cursor, ...nextCursorMeta })
-          anyChanged = true
+          cursorUpdates.set(cursor.conversationId, { expected: cursor, next: { ...cursor, ...nextCursorMeta } })
           continue
         }
 
@@ -908,33 +1006,39 @@ export class AntigravityRemoteDispatchController {
         }
 
         if (events.length === 0) {
-          updatedCursors.push({ ...cursor, ...nextCursorMeta, nextSeq: seq })
-          anyChanged = true
+          cursorUpdates.set(cursor.conversationId, { expected: cursor, next: { ...cursor, ...nextCursorMeta, nextSeq: seq } })
           continue
         }
 
         const posted = await this.postScopedIngestEvents(channel, events, signal)
         if (this.disposed || signal?.aborted) return
         if (posted) {
-          updatedCursors.push({
-            ...cursor,
-            ...nextCursorMeta,
-            nextSeq: seq,
-            completed: Boolean(latestReply),
+          cursorUpdates.set(cursor.conversationId, {
+            expected: cursor,
+            next: {
+              ...cursor,
+              ...nextCursorMeta,
+              nextSeq: seq,
+              completed: Boolean(latestReply),
+            },
           })
-          anyChanged = true
-        } else {
-          updatedCursors.push(cursor)
         }
       }
 
-      if (anyChanged && !this.disposed && !signal?.aborted) {
+      if (cursorUpdates.size > 0 && !this.disposed && !signal?.aborted) {
         const verifiedAfter = await this.options.service.currentAccountScope().catch(() => undefined)
         if (verifiedAfter && verifiedAfter.scope === scope && !this.disposed && !signal?.aborted) {
-          this.updateAccountRecord(scope, prev => ({
-            ...prev,
-            dispatchedConversations: updatedCursors.slice(-MAX_ALLOWLISTED_CONVERSATIONS),
-          }))
+          this.updateAccountRecord(scope, prev => {
+            const latestList = prev.dispatchedConversations ?? []
+            let changed = false
+            const merged = latestList.map(item => {
+              const update = cursorUpdates.get(item.conversationId)
+              if (!update || !this.cursorsMatchStart(item, update.expected)) return item
+              changed = true
+              return update.next
+            })
+            return changed ? { ...prev, dispatchedConversations: merged } : prev
+          })
         }
       }
     })()

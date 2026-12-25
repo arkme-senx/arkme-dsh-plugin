@@ -162,13 +162,24 @@ export class TimelineStorageAccounting {
   deleteAllEntries(): void {
     this.db.exec('DELETE FROM entries')
   }
-  private applyContentDelta(scope: string, eventId: string, delta: number): void {
+  private applyContentDelta(scope: string, eventId: string, delta: number, batch?: { cache: number; syncBody: number }): void {
     if (delta === 0) return
+    if (batch) {
+      batch.cache += delta
+      if (this.hasWork(scope, eventId)) batch.syncBody += delta
+      return
+    }
     this.addCacheBytes(delta)
     if (this.hasWork(scope, eventId)) this.addSyncBodyBytes(delta)
   }
-  upsertContent(scope: string, eventId: string, source: string, payload: string, version: number, ticket: number, guarded: boolean): void {
-    const previous = this.prepare('SELECT payload,length(CAST(payload AS BLOB)) AS bytes FROM contents WHERE scope=? AND event_id=?').get(scope, eventId)
+  flushContentBatch(batch: { cache: number; syncBody: number }): void {
+    this.addCacheBytes(batch.cache)
+    this.addSyncBodyBytes(batch.syncBody)
+    batch.cache = 0
+    batch.syncBody = 0
+  }
+  upsertContent(scope: string, eventId: string, source: string, payload: string, version: number, ticket: number, guarded: boolean, batch?: { cache: number; syncBody: number }): void {
+    const previous = this.prepare('SELECT length(CAST(payload AS BLOB)) AS bytes FROM contents WHERE scope=? AND event_id=?').get(scope, eventId)
     const result = guarded
       ? this.prepare(`INSERT INTO contents(scope,event_id,source,payload,version,ticket) VALUES (?,?,?,?,?,?) ON CONFLICT(scope,event_id) DO UPDATE SET payload=excluded.payload,version=excluded.version,ticket=max(contents.ticket,excluded.ticket)
         WHERE (excluded.ticket>=contents.ticket OR json_extract(contents.payload,'$.contentStatus')<>'unavailable')
@@ -178,16 +189,14 @@ export class TimelineStorageAccounting {
     if (Number(result.changes) === 0) return
     const delta = previous === undefined
       ? byteLen(payload)
-      : String(previous.payload) === payload ? 0 : byteLen(payload) - Number(previous.bytes)
-    this.applyContentDelta(scope, eventId, delta)
+      : byteLen(payload) - Number(previous.bytes)
+    this.applyContentDelta(scope, eventId, delta, batch)
   }
   updateContentPayload(scope: string, eventId: string, payload: string, ticket: number): void {
-    const previous = this.prepare('SELECT payload,length(CAST(payload AS BLOB)) AS bytes FROM contents WHERE scope=? AND event_id=?').get(scope, eventId)
+    const previous = this.prepare('SELECT length(CAST(payload AS BLOB)) AS bytes FROM contents WHERE scope=? AND event_id=?').get(scope, eventId)
     if (!previous) return
     this.prepare('UPDATE contents SET payload=?,ticket=? WHERE scope=? AND event_id=?').run(payload, ticket, scope, eventId)
-    if (String(previous.payload) !== payload) {
-      this.applyContentDelta(scope, eventId, byteLen(payload) - Number(previous.bytes))
-    }
+    this.applyContentDelta(scope, eventId, byteLen(payload) - Number(previous.bytes))
   }
   private recordDeletedContents(rows: Row[]): void {
     if (!rows.length) return
@@ -548,10 +557,17 @@ export class ChatMessageSyncStore {
     }
     if (command.action === 'ack') {
       if (!Number.isSafeInteger(command.through) || command.through < 0) return
-      // Observe the existing server ACK; never create or advance one ourselves.
-      this.accounting.upsertAck(account, command.sourceKey, command.through, MAX_SESSIONS)
-      const session = this.prepare('SELECT scope,uid FROM message_sync_sessions WHERE account=? AND source_key=?').get(account, command.sourceKey)
-      if (session) this.prepare('UPDATE message_sync_work SET unread=0 WHERE account=? AND uid=? AND sequence<=?').run(account, String(session.uid), command.through)
+      // Observe the existing server ACK atomically with stats and unread clearing.
+      this.db.exec('BEGIN IMMEDIATE')
+      try {
+        this.accounting.upsertAck(account, command.sourceKey, command.through, MAX_SESSIONS)
+        const session = this.prepare('SELECT scope,uid FROM message_sync_sessions WHERE account=? AND source_key=?').get(account, command.sourceKey)
+        if (session) this.prepare('UPDATE message_sync_work SET unread=0 WHERE account=? AND uid=? AND sequence<=?').run(account, String(session.uid), command.through)
+        this.db.exec('COMMIT')
+      } catch (error) {
+        this.db.exec('ROLLBACK')
+        throw error
+      }
       return
     }
     if (command.action === 'pending') {

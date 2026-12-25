@@ -274,11 +274,14 @@ export class BackupDirectoryStore {
         end: string;
         timeZone: string;
     }) {
-        const imageCountExpr = "CASE WHEN json_type(payload,'$.file_refs')='array' THEN (SELECT COALESCE(SUM(CASE WHEN type='object' THEN (CASE WHEN json_type(value,'$.file_kind') IN ('integer','real') AND json_extract(value,'$.file_kind')=1 THEN 1 ELSE 0 END) ELSE 0 END),0) FROM json_each(payload,'$.file_refs')) ELSE 0 END";
-        const voiceCountExpr = "CASE WHEN json_type(payload,'$.file_refs')='array' THEN (SELECT COALESCE(SUM(CASE WHEN type='object' THEN (CASE WHEN json_type(value,'$.file_kind') IN ('integer','real') AND json_extract(value,'$.file_kind')=2 THEN 1 ELSE 0 END) ELSE 0 END),0) FROM json_each(payload,'$.file_refs')) ELSE 0 END";
-        const invalidRefsExpr = "CASE WHEN json_type(payload,'$.file_refs') IS NULL OR json_type(payload,'$.file_refs')='null' THEN 0 WHEN json_type(payload,'$.file_refs')<>'array' THEN 1 ELSE EXISTS(SELECT 1 FROM json_each(payload,'$.file_refs') WHERE type<>'object') END";
+        const isFirstExpr = "CASE WHEN j.key IS NULL OR j.key=0 THEN 1 ELSE 0 END";
+        const kindExpr = "CASE WHEN j.type='object' THEN json_extract(j.value,'$.file_kind') END";
+        const kindTypeExpr = "CASE WHEN j.type='object' THEN json_type(j.value,'$.file_kind') END";
+        // For JSON arrays j.key is integer (0,1,...); file_refs:null emits (key=NULL,type='null').
+        const invalidRefExpr = "CASE WHEN j.key IS NOT NULL AND (typeof(j.key)='text' OR j.type<>'object') THEN 1 WHEN j.key IS NULL AND j.type IS NOT NULL AND j.type<>'null' THEN 1 WHEN j.key IS NULL AND j.type IS NULL AND json_type(r.payload,'$.file_refs') IS NOT NULL AND json_type(r.payload,'$.file_refs') NOT IN ('array','null') THEN 1 ELSE 0 END";
+        const joinSql = "FROM records r LEFT JOIN json_each(r.payload,'$.file_refs') j";
         if (!dates) {
-            const row = this.db!.prepare(`SELECT COUNT(*) AS record_count, COALESCE(SUM(${imageCountExpr}),0) AS image_count, COALESCE(SUM(${voiceCountExpr}),0) AS voice_count, COALESCE(SUM(${invalidRefsExpr}),0) AS invalid_refs FROM records`).get() as {
+            const row = this.db!.prepare(`WITH e AS (SELECT ${isFirstExpr} AS is_first, ${kindExpr} AS k, ${kindTypeExpr} AS kt, ${invalidRefExpr} AS is_invalid ${joinSql}) SELECT COALESCE(SUM(is_first),0) AS record_count, COALESCE(SUM(kt IN ('integer','real') AND k=1),0) AS image_count, COALESCE(SUM(kt IN ('integer','real') AND k=2),0) AS voice_count, COALESCE(SUM(is_invalid),0) AS invalid_refs FROM e`).get() as {
                 record_count: number;
                 image_count: number;
                 voice_count: number;
@@ -297,21 +300,31 @@ export class BackupDirectoryStore {
         const endAnchor = /^\d{4}-\d{2}-\d{2}$/.test(dates.end) ? Date.parse(`${dates.end}T23:59:59.999Z`) : NaN;
         const padMs = 26 * 60 * 60 * 1000;
         const hasRange = Number.isFinite(startAnchor) && Number.isFinite(endAnchor);
-        const stmt = hasRange
-            ? this.db!.prepare(`SELECT send_at, ${imageCountExpr} AS image_count, ${voiceCountExpr} AS voice_count, ${invalidRefsExpr} AS invalid_refs FROM records WHERE send_at>=? AND send_at<=?`)
-            : this.db!.prepare(`SELECT send_at, ${imageCountExpr} AS image_count, ${voiceCountExpr} AS voice_count, ${invalidRefsExpr} AS invalid_refs FROM records`);
+        const whereSql = hasRange ? ' WHERE r.send_at>=? AND r.send_at<=?' : '';
+        const stmt = this.db!.prepare(`WITH e AS (SELECT r.send_at AS send_at, ${isFirstExpr} AS is_first, ${kindExpr} AS k, ${kindTypeExpr} AS kt, ${invalidRefExpr} AS is_invalid ${joinSql}${whereSql}) SELECT send_at, is_first, (kt IN ('integer','real') AND k=1) AS is_image, (kt IN ('integer','real') AND k=2) AS is_voice, is_invalid FROM e`);
         const rows = hasRange ? stmt.iterate(startAnchor - padMs, endAnchor + padMs) : stmt.iterate();
         let recordCount = 0, imageCount = 0, voiceCount = 0;
+        let lastSendAt: number | undefined;
+        let lastInRange = false;
         for (const row of rows) {
-            const parts = formatter.formatToParts(Number(row.send_at));
-            const date = ['year', 'month', 'day'].map(k => parts.find(p => p.type === k)?.value).join('-');
-            if (date < dates.start || date > dates.end)
+            const sendAt = Number(row.send_at);
+            let inRange: boolean;
+            if (sendAt === lastSendAt) {
+                inRange = lastInRange;
+            } else {
+                const parts = formatter.formatToParts(sendAt);
+                const date = ['year', 'month', 'day'].map(k => parts.find(p => p.type === k)?.value).join('-');
+                inRange = date >= dates.start && date <= dates.end;
+                lastSendAt = sendAt;
+                lastInRange = inRange;
+            }
+            if (!inRange)
                 continue;
-            if (Number(row.invalid_refs) > 0)
+            if (Number(row.is_invalid) > 0)
                 throw backupFailure('备份数据无效');
-            recordCount++;
-            imageCount += Number(row.image_count);
-            voiceCount += Number(row.voice_count);
+            recordCount += Number(row.is_first);
+            imageCount += Number(row.is_image);
+            voiceCount += Number(row.is_voice);
         }
         return { recordCount, imageCount, voiceCount };
     }
