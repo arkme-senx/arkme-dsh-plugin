@@ -12,9 +12,10 @@ import type { ArkmeService } from '../src/arkme-service.js'
 import { ArkmeCallDetailContent } from '../src/client/ArkmeCallDetailContent.js'
 import { OutgoingCallRuntime, outgoingCallRealtimeSignals } from '../src/client/outgoing-call-runtime.js'
 import { OutgoingCallUiController } from '../src/client/outgoing-call-ui-controller.js'
+import { useArkmeRealtimeClientEvents } from '../src/client/realtime-client-events.js'
 import { ArkmeOutgoingCallBroker } from '../src/outgoing-call-broker.js'
 import { ArkmeRealtimeEvents } from '../src/realtime-events.js'
-import type { ArkmeCallDetail, ArkmeCallHistoryItem, ArkmeChatClientEvent } from '../src/types.js'
+import type { ArkmeAuthSnapshot, ArkmeCallDetail, ArkmeCallHistoryItem, ArkmeChatClientEvent } from '../src/types.js'
 import { createVoiceVolumeDiagThrottler } from '../tools/desktop-call/src/bridge-protocol.js'
 
 const REPO_ROOT = join(import.meta.dirname, '..')
@@ -41,6 +42,8 @@ describe('W3-S3b2b desktop call stack governance', () => {
     for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
     outgoingCallRealtimeSignals.reset('test:7')
     outgoingCallRealtimeSignals.reset('test:42')
+    outgoingCallRealtimeSignals.reset('test:99')
+    vi.unstubAllGlobals()
     vi.useRealTimers()
   })
 
@@ -138,51 +141,76 @@ describe('W3-S3b2b desktop call stack governance', () => {
     expect(claimCount).toBe(4)
   })
 
-  it('pushes a scoped, metadata-free outgoing-call-intent wakeup from broker to realtime WS', async () => {
+  it('pushes a scoped, metadata-free outgoing-call-intent wakeup strictly to the owning session without invoking authStatus on other sessions', async () => {
     vi.useRealTimers()
-    const broker = new ArkmeOutgoingCallBroker()
-    const service = {
+    const brokerA = new ArkmeOutgoingCallBroker()
+    const brokerB = new ArkmeOutgoingCallBroker()
+    const authStatusA = vi.fn(async () => ({ status: 'authenticated', userId: 7, environment: 'test' }))
+    const authStatusB = vi.fn(async () => ({ status: 'authenticated', userId: 9, environment: 'test' }))
+    const serviceA = {
       subscribeChatRealtime: (_listener: (event: ArkmeChatClientEvent) => void) => () => {},
       chatRealtimeInitialEvent: () => ({ type: 'reconcile', revision: 5, connected: true, connectionGeneration: 1 }),
-      authStatus: vi.fn(async () => ({ status: 'authenticated', userId: 7, environment: 'test' })),
+      authStatus: authStatusA,
+    } as unknown as ArkmeService
+    const serviceB = {
+      subscribeChatRealtime: (_listener: (event: ArkmeChatClientEvent) => void) => () => {},
+      chatRealtimeInitialEvent: () => ({ type: 'reconcile', revision: 1, connected: true, connectionGeneration: 1 }),
+      authStatus: authStatusB,
     } as unknown as ArkmeService
     const server = createServer((_req, res) => { res.end('ok') })
     server.listen(0, '127.0.0.1')
     await once(server, 'listening')
     const port = (server.address() as { port: number }).port
-    const realtime = new ArkmeRealtimeEvents(service, { expectedPort: port, allowNonLoopback: false })
-    server.on('upgrade', realtime.handler)
+    const realtimeA = new ArkmeRealtimeEvents(serviceA, { expectedPort: port, allowNonLoopback: false, outgoingCallBroker: brokerA })
+    const realtimeB = new ArkmeRealtimeEvents(serviceB, { expectedPort: port, allowNonLoopback: false, outgoingCallBroker: brokerB })
+    server.on('upgrade', (req, socket, head) => {
+      if (req.url === '/events-b') realtimeB.handler(req, socket, head)
+      else realtimeA.handler(req, socket, head)
+    })
     cleanups.push(async () => {
-      broker.dispose()
-      realtime.close()
+      brokerA.dispose()
+      brokerB.dispose()
+      realtimeA.close()
+      realtimeB.close()
       server.closeAllConnections()
       await new Promise<void>(resolve => server.close(() => resolve()))
     })
 
-    const client = new WebSocket(`ws://127.0.0.1:${port}/events`, { origin: `http://127.0.0.1:${port}` })
-    cleanups.push(() => { client.close() })
-    const messages: string[] = []
-    client.on('message', data => messages.push(data.toString()))
-    await once(client, 'open')
-    await vi.waitFor(() => expect(messages).toHaveLength(1))
+    const clientA = new WebSocket(`ws://127.0.0.1:${port}/events-a`, { origin: `http://127.0.0.1:${port}` })
+    const clientB = new WebSocket(`ws://127.0.0.1:${port}/events-b`, { origin: `http://127.0.0.1:${port}` })
+    cleanups.push(() => { clientA.close(); clientB.close() })
+    const messagesA: string[] = []
+    const messagesB: string[] = []
+    clientA.on('message', data => messagesA.push(data.toString()))
+    clientB.on('message', data => messagesB.push(data.toString()))
+    await Promise.all([once(clientA, 'open'), once(clientB, 'open')])
+    await vi.waitFor(() => {
+      expect(messagesA).toHaveLength(1)
+      expect(messagesB).toHaveLength(1)
+    })
+    expect(JSON.parse(messagesA[0]!).outgoingCallIntentEvents).toBe(true)
 
-    // Different user must NOT wake user 7's WebSocket.
-    const otherCall = broker.request({ userId: 8, sourceRef: 'secret-ref-8', displayName: '他人', mediaType: 'audio' })
+    // Different user on brokerA must NOT wake user 7's WebSocket and must NOT touch serviceB.authStatus.
+    const otherCall = brokerA.request({ userId: 8, sourceRef: 'secret-ref-8', displayName: '他人', mediaType: 'audio' })
     otherCall.catch(() => undefined)
     await new Promise(resolve => setTimeout(resolve, 60))
-    expect(messages).toHaveLength(1)
+    expect(messagesA).toHaveLength(1)
+    expect(messagesB).toHaveLength(1)
+    expect(authStatusB).not.toHaveBeenCalled()
 
-    // Matching user immediately receives metadata-free wakeup.
-    const ownCall = broker.request({ userId: 7, sourceRef: 'secret-ref-7', displayName: '小林', mediaType: 'video' })
+    // Matching user on brokerA wakes clientA only; serviceB.authStatus remains untouched.
+    const ownCall = brokerA.request({ userId: 7, sourceRef: 'secret-ref-7', displayName: '小林', mediaType: 'video' })
     ownCall.catch(() => undefined)
-    await vi.waitFor(() => expect(messages).toHaveLength(2))
-    const parsed = JSON.parse(messages[1]!)
+    await vi.waitFor(() => expect(messagesA).toHaveLength(2))
+    const parsed = JSON.parse(messagesA[1]!)
     expect(parsed.type).toBe('outgoing-call-intent')
     expect(typeof parsed.providerInstanceId).toBe('string')
-    expect(messages[1]).not.toContain('secret-ref-7')
-    expect(messages[1]).not.toContain('小林')
-    expect(messages[1]).not.toContain('intentId')
-    expect(messages[1]).not.toContain('callRequestId')
+    expect(messagesA[1]).not.toContain('secret-ref-7')
+    expect(messagesA[1]).not.toContain('小林')
+    expect(messagesA[1]).not.toContain('intentId')
+    expect(messagesA[1]).not.toContain('callRequestId')
+    expect(messagesB).toHaveLength(1)
+    expect(authStatusB).not.toHaveBeenCalled()
   })
 
   it('throttles USER_VOICE_VOLUME diagnostics and suppresses duplicate silent frames', () => {
@@ -325,5 +353,330 @@ describe('W3-S3b2b desktop call stack governance', () => {
       expect(v.removeAttribute).toHaveBeenCalledWith('src')
       expect(v.load).toHaveBeenCalled()
     }
+  })
+
+  it('replays ended dual-perspective videos from time 0 without re-triggering play during timeupdate (R1-001)', async () => {
+    vi.useRealTimers()
+    const createdVideos: Array<{
+      paused: boolean
+      ended: boolean
+      currentTime: number
+      duration: number
+      play: ReturnType<typeof vi.fn>
+      pause: ReturnType<typeof vi.fn>
+      removeAttribute: ReturnType<typeof vi.fn>
+      load: ReturnType<typeof vi.fn>
+    }> = []
+    const makeVideoMock = () => {
+      const mock = {
+        paused: true,
+        ended: false,
+        currentTime: 0,
+        duration: 60,
+        play: vi.fn(async () => { mock.paused = false; mock.ended = false }),
+        pause: vi.fn(() => { mock.paused = true }),
+        removeAttribute: vi.fn(),
+        load: vi.fn(),
+      }
+      createdVideos.push(mock)
+      return mock
+    }
+    const selected: Pick<ArkmeCallHistoryItem, 'callRef' | 'peerDisplayName' | 'mediaType' | 'durationSeconds' | 'acceptedAtMillis' | 'summaryPreview'> = {
+      callRef: 'call-r1-001',
+      peerDisplayName: '小林',
+      mediaType: 'video',
+      durationSeconds: 60,
+      acceptedAtMillis: 1_000,
+      summaryPreview: '',
+    }
+    const detail: ArkmeCallDetail = {
+      callRef: 'call-r1-001',
+      stableId: 'stable-r1-001',
+      mediaType: 'video',
+      startedAtMillis: 1_000,
+      acceptedAtMillis: 1_000,
+      endedAtMillis: 61_000,
+      durationSeconds: 60,
+      participants: [],
+      transcriptSegments: [],
+      videoRecord: {
+        available: true,
+        source: 'real',
+        perspectives: [
+          { perspective: 'peer', videoUrl: 'https://example.com/r1-main.mp4' },
+          { perspective: 'self', videoUrl: 'https://example.com/r1-inset.mp4' },
+        ],
+      },
+    }
+    let view!: ReactTestRenderer
+    await act(async () => {
+      view = create(
+        createElement(ArkmeCallDetailContent, { selectedItem: selected, detail, detailState: 'ready' }),
+        { createNodeMock: node => node.type === 'video' ? makeVideoMock() : null },
+      )
+    })
+    await act(async () => {
+      view.root.findByProps({ 'aria-label': '播放视频记录' }).props.onClick()
+    })
+    const mainVideoNode = view.root.findAllByType('video')[0]!
+    const mainMock = createdVideos.at(-2)!
+    const insetMock = createdVideos.at(-1)!
+    expect(mainMock.play).toHaveBeenCalledTimes(1)
+    expect(insetMock.play).toHaveBeenCalledTimes(1)
+
+    // Both reach ended state.
+    mainMock.ended = true
+    mainMock.paused = true
+    mainMock.currentTime = 60
+    insetMock.ended = true
+    insetMock.paused = true
+    insetMock.currentTime = 60
+    await act(async () => { mainVideoNode.props.onEnded() })
+
+    // Explicit resume replays from 0 on both videos.
+    await act(async () => {
+      view.root.findByProps({ 'aria-label': '继续播放视频记录' }).props.onClick()
+    })
+    expect(mainMock.currentTime).toBe(0)
+    expect(insetMock.currentTime).toBe(0)
+    expect(mainMock.play).toHaveBeenCalledTimes(2)
+    expect(insetMock.play).toHaveBeenCalledTimes(2)
+
+    // Subsequent timeupdate ticks still do not call play() again.
+    mainMock.currentTime = 0.5
+    await act(async () => { mainVideoNode.props.onTimeUpdate({ currentTarget: mainMock }) })
+    expect(mainMock.play).toHaveBeenCalledTimes(2)
+    expect(insetMock.play).toHaveBeenCalledTimes(2)
+    await act(async () => { view.unmount() })
+  })
+
+  it('keeps active video mounted when only posterUrl refreshes and releases old video when videoUrl changes (R1-002)', async () => {
+    vi.useRealTimers()
+    const createdVideos: Array<{
+      id: number
+      paused: boolean
+      ended: boolean
+      currentTime: number
+      duration: number
+      play: ReturnType<typeof vi.fn>
+      pause: ReturnType<typeof vi.fn>
+      removeAttribute: ReturnType<typeof vi.fn>
+      load: ReturnType<typeof vi.fn>
+    }> = []
+    const makeVideoMock = () => {
+      const mock = {
+        id: createdVideos.length + 1,
+        paused: true,
+        ended: false,
+        currentTime: 0,
+        duration: 60,
+        play: vi.fn(async () => { mock.paused = false }),
+        pause: vi.fn(() => { mock.paused = true }),
+        removeAttribute: vi.fn(),
+        load: vi.fn(),
+      }
+      createdVideos.push(mock)
+      return mock
+    }
+    const selected: Pick<ArkmeCallHistoryItem, 'callRef' | 'peerDisplayName' | 'mediaType' | 'durationSeconds' | 'acceptedAtMillis' | 'summaryPreview'> = {
+      callRef: 'call-r1-002',
+      peerDisplayName: '小林',
+      mediaType: 'video',
+      durationSeconds: 60,
+      acceptedAtMillis: 1_000,
+      summaryPreview: '',
+    }
+    const makeDetail = (insetPosterUrl: string, insetVideoUrl: string): ArkmeCallDetail => ({
+      callRef: 'call-r1-002',
+      stableId: 'stable-r1-002',
+      mediaType: 'video',
+      startedAtMillis: 1_000,
+      acceptedAtMillis: 1_000,
+      endedAtMillis: 61_000,
+      durationSeconds: 60,
+      participants: [],
+      transcriptSegments: [],
+      videoRecord: {
+        available: true,
+        source: 'real',
+        perspectives: [
+          { perspective: 'peer', videoUrl: 'https://example.com/main-v1.mp4', posterUrl: 'https://example.com/main-p1.jpg' },
+          { perspective: 'self', videoUrl: insetVideoUrl, posterUrl: insetPosterUrl },
+        ],
+      },
+    })
+    let view!: ReactTestRenderer
+    await act(async () => {
+      view = create(
+        createElement(ArkmeCallDetailContent, { selectedItem: selected, detail: makeDetail('https://example.com/inset-p1.jpg', 'https://example.com/inset-v1.mp4'), detailState: 'ready' }),
+        { createNodeMock: node => node.type === 'video' ? makeVideoMock() : null },
+      )
+    })
+    await act(async () => {
+      view.root.findByProps({ 'aria-label': '播放视频记录' }).props.onClick()
+    })
+    const activeCountBefore = createdVideos.length
+    const insetBefore = createdVideos.at(-1)!
+    expect(insetBefore.removeAttribute).not.toHaveBeenCalled()
+    expect(insetBefore.load).not.toHaveBeenCalled()
+
+    // Updating ONLY posterUrl must keep the exact same <video> instance alive without clearing src or calling load().
+    await act(async () => {
+      view.update(createElement(ArkmeCallDetailContent, { selectedItem: selected, detail: makeDetail('https://example.com/inset-p2.jpg', 'https://example.com/inset-v1.mp4'), detailState: 'ready' }))
+    })
+    expect(createdVideos).toHaveLength(activeCountBefore)
+    expect(insetBefore.removeAttribute).not.toHaveBeenCalled()
+    expect(insetBefore.load).not.toHaveBeenCalled()
+
+    // Changing videoUrl mounts a new video element and releases the old one once.
+    await act(async () => {
+      view.update(createElement(ArkmeCallDetailContent, { selectedItem: selected, detail: makeDetail('https://example.com/inset-p2.jpg', 'https://example.com/inset-v2.mp4'), detailState: 'ready' }))
+    })
+    expect(createdVideos).toHaveLength(activeCountBefore + 1)
+    expect(insetBefore.pause).toHaveBeenCalledTimes(1)
+    expect(insetBefore.removeAttribute).toHaveBeenCalledWith('src')
+    expect(insetBefore.load).toHaveBeenCalledTimes(1)
+
+    await act(async () => { view.unmount() })
+  })
+
+  it.each([true, false])('reconciles a wake received during busy/ending once returning to ready state (keepIM=%s, R1-003)', async keepIM => {
+    const scope = 'test:7'
+    const receiverPrep = { accountUserId: 7, bootstrap: { sdkAppId: 123, userId: 'me', userSig: 'sig', nickName: '我', avatar: '', outgoingOnly: false } }
+    const makePrepare = (id: string) => ({
+      callRequestId: id, displayName: '小林', bootstrap: { ...receiverPrep.bootstrap, outgoingOnly: true },
+      call: { roomId: `room-${id}`, mediaType: 'audio', calleeAccounts: ['peer'], calleeName: '小林', calleeAvatar: '', callerName: '我', callerAvatar: '', timeoutSec: 30, userData: '{}',
+        offlinePushInfo: { title: '我', description: '语音邀请', extension: '{}', ignoreIOSBadge: true, iOSPushType: 1 } },
+    })
+    const secondIntent = {
+      intentId: 'intent-2', claimToken: 'token-2', callRequestId: 'req-2',
+      sourceRef: 'private-ref-2', displayName: '二号', mediaType: 'audio' as const, expiresAtMillis: Date.now() + 30_000,
+    }
+    let claims = 0
+    let prepares = 0
+    const api = vi.fn(async (operation: string) => {
+      if (operation === 'calls.receiver.prepare') return structuredClone(receiverPrep)
+      if (operation === 'calls.outgoing.prepare') return makePrepare(`p-${++prepares}`)
+      if (operation === 'calls.outgoing.intent.claim') {
+        claims += 1
+        return claims === 2 ? secondIntent : null
+      }
+      return undefined
+    })
+    const controller = new OutgoingCallUiController()
+    const runtime = new OutgoingCallRuntime({ api, controller })
+    cleanups.push(() => runtime.dispose())
+    outgoingCallRealtimeSignals.setConnected(scope, true)
+    runtime.configureReceiver(7, scope)
+    runtime.mount()
+    await flushMicrotasks()
+    runtime.attachFrame({ contentWindow: { __JOTMO_DESKTOP_CALL_HOST__: { onHostMessage: vi.fn() } } } as unknown as HTMLIFrameElement)
+    runtime.handleBridgeMessage({ type: 'ready' })
+    await flushMicrotasks()
+
+    controller.request({ sourceRef: 'private-ref-1', displayName: '一号', mediaType: 'audio' })
+    await flushMicrotasks()
+    if (!keepIM) runtime.handleBridgeMessage({ type: 'media_tainted', reason: 'test_taint' })
+    runtime.handleBridgeMessage({ type: 'end' })
+    expect(runtime.getSnapshot().phase).toBe('ending')
+
+    // Wake arrives while call #1 is ending.
+    outgoingCallRealtimeSignals.wake(scope)
+    expect(claims).toBe(1)
+
+    // Finish call #1 -> runtime must immediately reconcile and claim intent #2!
+    await vi.advanceTimersByTimeAsync(700)
+    await flushMicrotasks()
+    expect(claims).toBe(2)
+    expect(api).toHaveBeenCalledWith('calls.outgoing.prepare', expect.objectContaining({ callRequestId: 'req-2' }))
+  })
+
+  it('retries transiently failed claim wakes with bounded backoff and dials exactly once (R1-004)', async () => {
+    const scope = 'test:7'
+    const intent = {
+      intentId: 'intent-retry', claimToken: 'token-retry', callRequestId: 'req-retry',
+      sourceRef: 'private-ref', displayName: '重试对象', mediaType: 'audio' as const, expiresAtMillis: Date.now() + 30_000,
+    }
+    let claimCount = 0
+    let prepareCount = 0
+    const api = vi.fn(async (operation: string) => {
+      if (operation === 'calls.outgoing.intent.claim') {
+        claimCount += 1
+        if (claimCount === 1) return null // initial mount claim
+        if (claimCount === 2) throw new Error('transient host restart')
+        return intent
+      }
+      if (operation === 'calls.outgoing.prepare') {
+        prepareCount += 1
+        return deferred<never>().promise
+      }
+      return undefined
+    })
+    const runtime = new OutgoingCallRuntime({ api, controller: new OutgoingCallUiController() })
+    cleanups.push(() => runtime.dispose())
+    outgoingCallRealtimeSignals.setConnected(scope, true)
+    runtime.configureReceiver(7, scope)
+    runtime.mount()
+    await flushMicrotasks()
+    expect(claimCount).toBe(1)
+
+    // Wake arrives, first claim transiently fails -> bounded retry fires at 1s and succeeds once.
+    outgoingCallRealtimeSignals.wake(scope)
+    await flushMicrotasks()
+    expect(claimCount).toBe(2)
+    expect(prepareCount).toBe(0)
+
+    await vi.advanceTimersByTimeAsync(999)
+    expect(claimCount).toBe(2)
+    await vi.advanceTimersByTimeAsync(1)
+    await flushMicrotasks()
+    expect(claimCount).toBe(3)
+    expect(prepareCount).toBe(1)
+
+    // No duplicate retries after intent is claimed.
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(claimCount).toBe(3)
+    expect(prepareCount).toBe(1)
+  })
+
+  it('requires explicit outgoingCallIntentEvents capability handshake before disabling fallback polling (R1-005)', async () => {
+    const scope = 'test:99'
+    const sockets: Array<{ onopen: (() => void) | null; onmessage: ((ev: { data: string }) => void) | null; onerror: (() => void) | null; onclose: (() => void) | null; close: ReturnType<typeof vi.fn> }> = []
+    class FakeWebSocket {
+      onopen: (() => void) | null = null
+      onmessage: ((ev: { data: string }) => void) | null = null
+      onerror: (() => void) | null = null
+      onclose: (() => void) | null = null
+      close = vi.fn()
+      constructor() { sockets.push(this) }
+    }
+    vi.stubGlobal('WebSocket', FakeWebSocket)
+
+    const auth: ArkmeAuthSnapshot = { status: 'authenticated', userId: 99, environment: 'test' } as ArkmeAuthSnapshot
+    let view!: ReactTestRenderer
+    const Probe = () => { useArkmeRealtimeClientEvents(auth, 1, false); return null }
+    await act(async () => { view = create(createElement(Probe)) })
+    cleanups.push(() => { act(() => view.unmount()) })
+    expect(sockets).toHaveLength(1)
+
+    // Old Host opens WS and sends reconcile WITHOUT outgoingCallIntentEvents -> must stay disconnected (keep fallback polling)!
+    await act(async () => {
+      sockets[0]!.onopen?.()
+      sockets[0]!.onmessage?.({ data: JSON.stringify({ type: 'reconcile', revision: 1, connected: true, connectionGeneration: 1, providerInstanceId: 'old-host' }) })
+    })
+    expect(outgoingCallRealtimeSignals.isConnected(scope)).toBe(false)
+
+    // Reconnects to new Host declaring outgoingCallIntentEvents: true -> enables push mode and disables polling!
+    await act(async () => {
+      sockets[0]!.onopen?.()
+      sockets[0]!.onmessage?.({ data: JSON.stringify({ type: 'reconcile', revision: 2, connected: true, connectionGeneration: 2, providerInstanceId: 'new-host', outgoingCallIntentEvents: true }) })
+    })
+    expect(outgoingCallRealtimeSignals.isConnected(scope)).toBe(true)
+
+    // Switching back on reconnect resets support until capability is advertised again.
+    await act(async () => {
+      sockets[0]!.onopen?.()
+    })
+    expect(outgoingCallRealtimeSignals.isConnected(scope)).toBe(false)
   })
 })

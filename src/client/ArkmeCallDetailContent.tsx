@@ -106,7 +106,18 @@ export function ArkmeCallDetailContent({ active = true, selectedItem, detail, de
   const previewVideoRefs = useRef(new Map<string, HTMLVideoElement>())
   const videoRefCallbacks = useRef(new Map<string, (element: HTMLVideoElement | null) => void>())
   const previewVideoRefCallbacks = useRef(new Map<string, (element: HTMLVideoElement | null) => void>())
-  const standaloneVideo = useRef<HTMLVideoElement>(null)
+  const standaloneVideo = useRef<HTMLVideoElement | null>(null)
+  const setStandaloneVideoRef = useCallback((element: HTMLVideoElement | null) => {
+    if (element === null) {
+      releaseVideoElement(standaloneVideo.current)
+      standaloneVideo.current = null
+      return
+    }
+    if (standaloneVideo.current !== null && standaloneVideo.current !== element) {
+      releaseVideoElement(standaloneVideo.current)
+    }
+    standaloneVideo.current = element
+  }, [])
   const transcriptPlayback = useCallTranscriptPlayback(selectedItem.callRef, () => {
     setVideoPlaying(false)
     for (const video of videoRefs.current.values()) video.pause()
@@ -178,7 +189,10 @@ export function ArkmeCallDetailContent({ active = true, selectedItem, detail, de
   const syncVideoPlayback = useCallback(() => {
     for (const video of videoRefs.current.values()) {
       if (videoPlaying) {
-        if (video.paused !== false && video.ended !== true) {
+        if (video.ended === true) {
+          try { video.currentTime = 0 } catch {}
+        }
+        if (video.paused !== false || video.ended === true) {
           void video.play().catch(() => undefined)
         }
       } else if (video.paused !== true) {
@@ -211,12 +225,15 @@ export function ArkmeCallDetailContent({ active = true, selectedItem, detail, de
   const videoPerspectiveKey = (perspective: ArkmeCallVideoPerspective): string => {
     return `${perspective.perspective}:${perspective.videoUrl ?? ''}:${perspective.posterUrl ?? ''}`
   }
+  const videoPlaybackKey = (perspective: ArkmeCallVideoPerspective): string => {
+    return `${perspective.perspective}:${perspective.videoUrl ?? ''}`
+  }
   const markVideoPreviewFailed = useCallback((key: string) => {
     setFailedVideoPreviewKeys(current => current.includes(key) ? current : [...current, key])
   }, [])
   const startVideoPlayback = (perspective: ArkmeCallVideoPerspective) => {
     transcriptPlayback.stop()
-    setPlayingVideoKey(videoPerspectiveKey(perspective))
+    setPlayingVideoKey(videoPlaybackKey(perspective))
     setVideoPlaying(true)
   }
   const toggleVideoPlayback = () => {
@@ -262,33 +279,36 @@ export function ArkmeCallDetailContent({ active = true, selectedItem, detail, de
         style={style}
       />
     }
-    if (perspective.videoUrl !== undefined) return <video
-      key={`${perspective.videoUrl}:${options.inset === true ? 'inset' : 'main'}`}
-      ref={getVideoRefCallback(key)}
-      src={perspective.videoUrl}
-      {...(perspective.posterUrl === undefined ? {} : { poster: perspective.posterUrl })}
-      controls={false}
-      onPlay={transcriptPlayback.stop}
-      muted={options.inset === true}
-      autoPlay={options.active === true && videoPlaying}
-      preload="metadata"
-      playsInline
-      onLoadedMetadata={event => {
-        if (options.inset === true) return
-        const duration = event.currentTarget.duration
-        if (Number.isFinite(duration) && duration > 0) setVideoDuration(duration)
-      }}
-      onTimeUpdate={event => {
-        if (options.inset === true) return
-        const current = event.currentTarget.currentTime
-        const duration = event.currentTarget.duration
-        setVideoCurrentTime(Number.isFinite(current) ? current : 0)
-        if (Number.isFinite(duration) && duration > 0) setVideoDuration(duration)
-        alignVideoTime(event.currentTarget, current)
-      }}
-      onEnded={() => { setVideoPlaying(false) }}
-      style={style}
-    />
+    if (perspective.videoUrl !== undefined) {
+      const activeKey = `${perspective.videoUrl}:${options.inset === true ? 'inset' : 'main'}`
+      return <video
+        key={activeKey}
+        ref={getVideoRefCallback(activeKey)}
+        src={perspective.videoUrl}
+        {...(perspective.posterUrl === undefined ? {} : { poster: perspective.posterUrl })}
+        controls={false}
+        onPlay={transcriptPlayback.stop}
+        muted={options.inset === true}
+        autoPlay={options.active === true && videoPlaying}
+        preload="metadata"
+        playsInline
+        onLoadedMetadata={event => {
+          if (options.inset === true) return
+          const duration = event.currentTarget.duration
+          if (Number.isFinite(duration) && duration > 0) setVideoDuration(duration)
+        }}
+        onTimeUpdate={event => {
+          if (options.inset === true) return
+          const current = event.currentTarget.currentTime
+          const duration = event.currentTarget.duration
+          setVideoCurrentTime(Number.isFinite(current) ? current : 0)
+          if (Number.isFinite(duration) && duration > 0) setVideoDuration(duration)
+          alignVideoTime(event.currentTarget, current)
+        }}
+        onEnded={() => { setVideoPlaying(false) }}
+        style={style}
+      />
+    }
     if (perspective.posterUrl !== undefined) return <img
       src={perspective.posterUrl}
       alt={options.alt}
@@ -328,7 +348,7 @@ export function ArkmeCallDetailContent({ active = true, selectedItem, detail, de
     const sampleInset = samplePerspective === 'primary' ? SAMPLE_VIDEO_SELF_URL : SAMPLE_VIDEO_PEER_URL
     const sampleMainLabel = samplePerspective === 'primary' ? '我的视角' : selectedItem.peerDisplayName
     const sampleInsetLabel = samplePerspective === 'primary' ? selectedItem.peerDisplayName : '我的视角'
-    const realPlaybackActive = realMain !== undefined && playingVideoKey === videoPerspectiveKey(realMain)
+    const realPlaybackActive = realMain !== undefined && playingVideoKey === videoPlaybackKey(realMain)
     const progress = videoDuration > 0 ? Math.min(1, Math.max(0, videoCurrentTime / videoDuration)) : 0
     const realMainPillBottom = realPlaybackActive ? 50 : 12
     const hasRenderableVideo = selectedIsSample || realPerspectives.length > 0 || videoRecord?.videoUrl !== undefined || videoRecord?.posterUrl !== undefined
@@ -398,7 +418,7 @@ export function ArkmeCallDetailContent({ active = true, selectedItem, detail, de
             <span style={styles.videoTimeText}>{formatDuration(videoCurrentTime)} / {formatDuration(videoDuration || selectedItem.durationSeconds)}</span>
           </div>}
         </> : videoRecord?.videoUrl !== undefined ? <video
-          ref={standaloneVideo}
+          ref={setStandaloneVideoRef}
           onPlay={transcriptPlayback.stop}
           src={videoRecord.videoUrl}
           {...(videoRecord.posterUrl === undefined ? {} : { poster: videoRecord.posterUrl })}

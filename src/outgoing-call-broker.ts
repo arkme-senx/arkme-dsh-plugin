@@ -14,15 +14,6 @@ export interface OutgoingCallIntentCreatedEvent {
   userId: number
 }
 
-const intentCreatedListeners = new Set<(event: OutgoingCallIntentCreatedEvent) => void>()
-
-export function subscribeOutgoingCallIntentCreated(
-  listener: (event: OutgoingCallIntentCreatedEvent) => void,
-): () => void {
-  intentCreatedListeners.add(listener)
-  return () => { intentCreatedListeners.delete(listener) }
-}
-
 interface BrokerOptions {
   now?: () => number
   randomId?: () => string
@@ -77,9 +68,17 @@ export class ArkmeOutgoingCallBroker {
   private readonly setTimer: (callback: () => void, delay: number) => unknown
   private readonly clearTimer: (handle: unknown) => void
   private readonly onIntentCreated: ((event: OutgoingCallIntentCreatedEvent) => void) | undefined
+  private readonly intentCreatedListeners = new Set<(event: OutgoingCallIntentCreatedEvent) => void>()
   private readonly intents = new Map<string, PendingIntent>()
   private readonly leases = new Map<number, ActiveLease>()
   private disposed = false
+
+  subscribeIntentCreated(
+    listener: (event: OutgoingCallIntentCreatedEvent) => void,
+  ): () => void {
+    this.intentCreatedListeners.add(listener)
+    return () => { this.intentCreatedListeners.delete(listener) }
+  }
 
   constructor(options: BrokerOptions = {}) {
     this.now = options.now ?? Date.now
@@ -152,7 +151,7 @@ export class ArkmeOutgoingCallBroker {
       this.intents.set(intentId, intent)
       const createdEvent: OutgoingCallIntentCreatedEvent = { userId }
       try { this.onIntentCreated?.(createdEvent) } catch { /* Observer failure must not disrupt call creation. */ }
-      for (const listener of [...intentCreatedListeners]) {
+      for (const listener of [...this.intentCreatedListeners]) {
         try { listener(createdEvent) } catch { /* Observer failure must not disrupt call creation. */ }
       }
     })

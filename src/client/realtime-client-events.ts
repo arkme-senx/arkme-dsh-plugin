@@ -213,7 +213,7 @@ export function useArkmeRealtimeClientEvents(
     if (refreshDirectoryBaseline) void refreshUnread().catch(() => undefined)
     const handleOpen = () => {
       if (stopped) return
-      outgoingCallRealtimeSignals.setConnected(authenticatedAccountScope, true, callSignalSource)
+      outgoingCallRealtimeSignals.setConnected(authenticatedAccountScope, false, callSignalSource)
       homeTourDiagnostic('realtime-open', { accountKey: authenticatedAccountScope, ownsMessagePreparing, refreshDirectoryBaseline })
       const generation = ++connectionGeneration
       localReconnectGap = observedRevision !== undefined
@@ -312,6 +312,8 @@ export function useArkmeRealtimeClientEvents(
             }
             providerInstanceId = update.providerInstanceId
             awaitingBaseline = false
+            const supportsCallPush = (raw as { outgoingCallIntentEvents?: unknown }).outgoingCallIntentEvents === true
+            outgoingCallRealtimeSignals.setConnected(authenticatedAccountScope, supportsCallPush, callSignalSource)
             const deviceConnection = update.loginDevicesConnection
             const connected = deviceConnection?.accountScope === authenticatedAccountScope && typeof deviceConnection.connected === 'boolean'
               ? deviceConnection.connected : undefined
@@ -323,6 +325,8 @@ export function useArkmeRealtimeClientEvents(
           } else if (update.providerInstanceId !== providerInstanceId) { diagnoseAttention('old-instance', update); return }
         } else if (awaitingBaseline && update.type === 'reconcile') {
           awaitingBaseline = false
+          const supportsCallPush = (raw as { outgoingCallIntentEvents?: unknown }).outgoingCallIntentEvents === true
+          outgoingCallRealtimeSignals.setConnected(authenticatedAccountScope, supportsCallPush, callSignalSource)
           if (typeof update.connected === 'boolean' && (observedRevision === undefined || update.revision >= observedRevision)) {
             recordingRealtimeSignals.setConnected(authenticatedAccountScope, update.connected, recordingSignalSource)
           }
