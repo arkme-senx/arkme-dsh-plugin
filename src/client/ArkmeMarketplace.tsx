@@ -1977,6 +1977,7 @@ export function ArkmeMarketplace({
   onShareResolved, onShareExit, onClose,
   displayMode = 'dialog', onPrivateChatOpened, sortingEnabled = true, closeOnDetailClose = false,
   legacyDshIsolated = false, onBackToUnifiedMarket, detailOnly = false,
+  allowDeleteOwnedDetail = false, onExtensionDeleted,
 }: {
   currentSessionId?: string | undefined
   currentUserId?: number | undefined
@@ -1996,6 +1997,8 @@ export function ArkmeMarketplace({
   legacyDshIsolated?: boolean
   onBackToUnifiedMarket?: (() => void) | undefined
   detailOnly?: boolean
+  allowDeleteOwnedDetail?: boolean | undefined
+  onExtensionDeleted?: ((extensionId: string) => void) | undefined
 }) {
   useArkmeLocale()
   const initialDetailId = normalizedInitialMarketplaceExtensionId(initialExtensionId)
@@ -2772,6 +2775,8 @@ export function ArkmeMarketplace({
       setInstallTask(current => current?.extensionId === extensionId ? undefined : current)
       setLoadedTabs(current => new Set(current).add('installed').add('mine').add('updates'))
       setUninstallConfirmExtensionId(undefined)
+      setDeleteConfirmExtensionId(undefined)
+      onExtensionDeleted?.(extensionId)
       closeDetail()
       setRestartNotice(result.restart_required
         ? '扩展已完全删除；请手动重启 DSH，使当前进程卸载残留的 Client/原生能力。'
@@ -3190,8 +3195,12 @@ export function ArkmeMarketplace({
     : detailAction
   const detailTask = installTask?.extensionId === detail?.extension_id ? installTask : undefined
   const detailHasPreviews = extensionDetailHasPreviews(detail?.preview_images)
+  const matchesCallerOwnedDetail = allowDeleteOwnedDetail === true
+    && detail !== undefined
+    && detail.extension_id === normalizedInitialMarketplaceExtensionId(initialExtensionId)
+    && (detail.owner_user_id === undefined || currentUserId === undefined || detail.owner_user_id === currentUserId)
   const canDeleteDetail = detail !== undefined && tab === 'mine'
-    && myExtensions.some(item => item.published?.extensionId === detail.extension_id)
+    && (myExtensions.some(item => item.published?.extensionId === detail.extension_id) || matchesCallerOwnedDetail)
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return

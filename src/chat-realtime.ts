@@ -548,6 +548,7 @@ export class ArkmeChatRealtimeRuntime {
   private forceReconnectRequested = false
   private lastEventAtMillis: number | undefined
   private lastIdentityVersion = ''
+  private lastSessionUserId: number | undefined
   private lastCursorUserId: number | undefined
   private lastCursor: string | undefined
   private readonly seenEventUids = new Set<string>()
@@ -591,10 +592,18 @@ export class ArkmeChatRealtimeRuntime {
     return () => { this.stop() }
   }
 
-  stop(): void {
-    this.restartRequested = false
+  private resetSessionState(): void {
+    this.lastSessionUserId = undefined
     this.lastCursorUserId = undefined
     this.lastCursor = undefined
+    this.lastAcceptedAccessToken = undefined
+    this.lastEventAtMillis = undefined
+    this.seenEventUids.clear()
+  }
+
+  stop(): void {
+    this.restartRequested = false
+    this.resetSessionState()
     this.rootController?.abort()
     this.connectionController?.abort()
     this.waitController?.abort()
@@ -634,11 +643,17 @@ export class ArkmeChatRealtimeRuntime {
       if (session === undefined) {
         this.connected = false
         blockedAccessToken = undefined
-        this.lastCursorUserId = undefined
-        this.lastCursor = undefined
+        refreshedButUnacceptedToken = undefined
+        this.resetSessionState()
         await this.wait(this.idlePollMs, signal)
         continue
       }
+      if (this.lastSessionUserId !== undefined && this.lastSessionUserId !== session.userId) {
+        blockedAccessToken = undefined
+        refreshedButUnacceptedToken = undefined
+        this.resetSessionState()
+      }
+      this.lastSessionUserId = session.userId
       if (this.lastCursorUserId !== undefined && this.lastCursorUserId !== session.userId) {
         this.lastCursorUserId = undefined
         this.lastCursor = undefined
@@ -675,17 +690,20 @@ export class ArkmeChatRealtimeRuntime {
             continue
           }
           let refreshed: ArkmeSessionCredentials | undefined
+          let transientRefreshFailure = false
           try { refreshed = await this.options.refreshSession?.(session) }
-          catch { refreshed = undefined }
-          if (refreshed !== undefined && refreshed.accessToken !== session.accessToken) {
-            refreshedButUnacceptedToken = refreshed.accessToken
-            this.forceReconnectRequested = false
-            retryMs = this.retryBaseMs
+          catch { transientRefreshFailure = true }
+          if (!transientRefreshFailure) {
+            if (refreshed !== undefined && refreshed.accessToken !== session.accessToken) {
+              refreshedButUnacceptedToken = refreshed.accessToken
+              this.forceReconnectRequested = false
+              retryMs = this.retryBaseMs
+              continue
+            }
+            blockedAccessToken = session.accessToken
+            await this.wait(this.idlePollMs, signal)
             continue
           }
-          blockedAccessToken = session.accessToken
-          await this.wait(this.idlePollMs, signal)
-          continue
         }
       } finally {
         const wasConnected = this.connected

@@ -808,4 +808,45 @@ describe('Desktop Unified Market UI', () => {
     await flushPromises(4)
     expect(startSpy).toHaveBeenCalledTimes(1)
   })
+
+  it('shows delete action in detailOnly mode when caller marks an owned mini-app and triggers deletion callback (B19)', async () => {
+    const { ArkmeMarketplace } = await import('../src/client/ArkmeMarketplace.js')
+    const onDeleted = vi.fn()
+    const onClose = vi.fn()
+    vi.spyOn(clientApi, 'callArkme').mockImplementation(async (op: string) => {
+      if (op === 'extensions.install.preview') {
+        return {
+          extension_id: 'miniapp-owned-1',
+          version: '1.0.0',
+          manifest: { id: 'miniapp-owned-1', name: '我的小程序', description: 'desc', runtime: 'miniapp' },
+        }
+      }
+      if (op === 'extensions.delete') return { deleted: true, restart_required: false }
+      return { items: [], total: 0 }
+    })
+    renderNode(
+      <ArkmeMarketplace
+        displayMode="dialog"
+        detailOnly
+        allowDeleteOwnedDetail
+        closeOnDetailClose
+        currentUserId={742}
+        initialExtensionId="miniapp-owned-1"
+        initialMarketplaceIntent={{ revision: 0, tab: 'mine' }}
+        onExtensionDeleted={onDeleted}
+        onClose={onClose}
+      />,
+    )
+    await flushPromises(6)
+    const deleteBtn = [...document.body.querySelectorAll('button')].find(b => b.textContent?.includes('删除市集扩展'))
+    expect(deleteBtn).toBeDefined()
+    await act(async () => { deleteBtn!.click() })
+    const confirmBtn = [...document.body.querySelectorAll('button')].find(b => b.textContent?.includes('确认删除'))
+    expect(confirmBtn).toBeDefined()
+    await act(async () => { confirmBtn!.click() })
+    await flushPromises(4)
+    expect(clientApi.callArkme).toHaveBeenCalledWith('extensions.delete', { extensionId: 'miniapp-owned-1' })
+    expect(onDeleted).toHaveBeenCalledWith('miniapp-owned-1')
+    expect(onClose).toHaveBeenCalledOnce()
+  })
 })

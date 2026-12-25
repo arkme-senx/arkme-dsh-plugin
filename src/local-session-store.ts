@@ -3,20 +3,25 @@ import { createReadStream } from 'node:fs'
 import { lstat, mkdir, readdir, readFile, rename, link } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import semver from 'semver'
 import { securePrivateDirectory } from './private-filesystem.js'
 import { LocalSessionOwnership } from './local-session-ownership.js'
 import { parse, stringify } from 'yaml'
 import type { LocalHistoryPersistenceConfig } from './local-session-persistence.js'
 
 type LocalSessionScope = { root: string; accountRef: string; environment: 'test' | 'prod'; dshVersion: string }
+const SUPPORTED_DSH_VERSION_RANGE = '>=0.2.1-rc.2 <0.3.0'
+function isSupportedDshVersion(version: string): boolean {
+  return semver.satisfies(version, SUPPORTED_DSH_VERSION_RANGE, { includePrerelease: true })
+}
 
 /** Automatic history discovery keeps each original journal in place. This
  * composition deliberately does not call the legacy move-based preparation. */
 export function localHistoryProfilePatch(input: LocalSessionScope & {
   pluginDir: string; basePatch: string; history: LocalHistoryPersistenceConfig
 }): string {
-  if (!['test', 'prod'].includes(input.environment) || input.dshVersion !== '0.2.1-rc.2'
-    || !isAbsolute(input.root) || !/^[a-f0-9]{64}$/.test(input.accountRef)) throw new Error('本机历史需要匹配账号与 DSH 0.2.1-rc.2')
+  if (!['test', 'prod'].includes(input.environment) || !isSupportedDshVersion(input.dshVersion)
+    || !isAbsolute(input.root) || !/^[a-f0-9]{64}$/.test(input.accountRef)) throw new Error('本机历史需要匹配账号与兼容的 DSH 0.2.1-rc.2 及以上 0.2.x 版本')
   const value: unknown = parse(input.basePatch)
   if (!Array.isArray(value)) throw new Error('当前 Profile 配置无法安全扩展')
   let primaryRoot: string | undefined
@@ -49,7 +54,7 @@ export function localHistoryProfilePatch(input: LocalSessionScope & {
 }
 
 function assertSupportedScope(input: LocalSessionScope): void {
-  if (input.environment !== 'test' || input.dshVersion !== '0.2.1-rc.2') throw new Error('本机接管需要测试环境与 DSH 0.2.1-rc.2')
+  if (input.environment !== 'test' || !isSupportedDshVersion(input.dshVersion)) throw new Error('本机接管需要测试环境与兼容的 DSH 0.2.1-rc.2 及以上 0.2.x 版本')
   if (!isAbsolute(input.root) || !/^[a-f0-9]{64}$/.test(input.accountRef)) throw new Error('共享会话作用域无效')
 }
 

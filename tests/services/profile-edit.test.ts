@@ -69,4 +69,32 @@ describe('profile editing preserves mobile contract', () => {
     await expect(f.service.invitationRewards('test:43')).rejects.toMatchObject({ code: 'profile-account-changed' })
     expect(f.read).toHaveBeenCalledTimes(1)
   })
+  it('suppresses stale publicAvatarUrl right after avatar update but accepts fresh publicAvatarUrl on subsequent refresh', async () => {
+    const oldUrl = 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/avatar/old.png?x-oss-signature=old'
+    const newUrl = 'https://jotmo-userfiles-test.oss-cn-hangzhou.aliyuncs.com/avatar/new.png?x-oss-signature=new'
+    const f = fixture()
+    let publicUrl = oldUrl
+    f.setRaw({ head_img: 'file_asset://oldasset01234567' })
+    f.post.mockImplementation(async (url: string, body: Record<string, unknown>) => {
+      if (url.endsWith('update-user-info')) {
+        f.setRaw(body)
+        return {}
+      }
+      return { items: [{ user_id: 42, nick_name: '原昵称', head_img: publicUrl }] }
+    })
+    const initial = await f.service.refreshProfileForSession({ userId: 42, accessToken: 'test', refreshToken: 'test' })
+    expect(initial.profile?.avatarUrl).toBe(oldUrl)
+
+    // Immediately after update, public endpoint still returns stale oldUrl -> must suppress oldUrl.
+    const immediatelyAfter = await f.service.updateProfile({
+      field: 'avatar', value: 'file_asset://newasset01234567', expectedAccountScope: 'test:42',
+    })
+    expect(immediatelyAfter.profile?.avatarUrl).toBeUndefined()
+    expect(immediatelyAfter.profile?.avatarAssetRef).toBe('file_asset://newasset01234567')
+
+    // Once public endpoint reflects newUrl -> MUST accept newUrl instead of permanently dropping it.
+    publicUrl = newUrl
+    const refreshed = await f.service.refreshProfileForSession({ userId: 42, accessToken: 'test', refreshToken: 'test' })
+    expect(refreshed.profile?.avatarUrl).toBe(newUrl)
+  })
 })

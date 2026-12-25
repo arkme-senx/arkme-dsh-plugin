@@ -1070,3 +1070,70 @@ it.each(['session.rename', 'session.archive'] as const)('authorizes and deduplic
     expect(edit).toHaveBeenCalledOnce()
   } finally { ledger.close() }
 })
+
+it('serializes stop() against an in-flight syncSession() and keeps connectionFlight occupied until aborted connectHost unwinds (B16)', async () => {
+  vi.useFakeTimers()
+  const closeLedger = vi.fn()
+  const openLedger = vi.fn(() => ({ cleanup: vi.fn(), close: closeLedger, isOpen: true }))
+  let releaseLedger!: () => void
+  let ledgerEntered = false
+  const ledgerReady = new Promise<void>(resolve => { releaseLedger = resolve })
+  const realtime = {
+    subscribeDisconnect: () => () => {},
+    subscribeHostLease: () => () => {},
+    disconnect: vi.fn(async () => {}),
+    unregisterHost: vi.fn(async () => {}),
+    revalidate: vi.fn(),
+  } as unknown as DshRemoteRealtimeTransport
+  const apiProxy = new DshApiProxyAdapter({})
+  vi.spyOn(apiProxy, 'capabilities').mockReturnValue(['session.history'])
+  const host = new ArkmeRemoteRealtimeHost({
+    featureEnabled: true, profileRef: 'web', hostClientRef: 'hc-1',
+    readSession: async () => ({ userId: 1, clientId: 7, accessToken: 'a', refreshToken: 'r' }),
+    secretBroker: { ledgerKey: async () => Buffer.alloc(32, 1) } as unknown as DshRemoteRuntimeSecretBroker,
+    runtimeStore: { activateRuntime: async () => ({ runtimeRef: 'rt-1', profileRef: 'web', accountId: '1', hostGeneration: 1, capabilities: [], updatedAtMillis: 1 }) } as unknown as DshRemoteRuntimeStore,
+    sessionOwnership: new MemorySessionOwnership(),
+    controlPlane: {} as DshRemoteControlPlane,
+    realtime,
+    apiProxy,
+    ledgerForAccount: async () => { ledgerEntered = true; await ledgerReady; return openLedger() as unknown as DshRemoteCommandLedger },
+    now: () => 1_000,
+  })
+  const startPromise = host.start()
+  await vi.waitFor(() => expect(ledgerEntered).toBe(true))
+  const stopPromise = host.stop()
+  releaseLedger()
+  await Promise.all([startPromise, stopPromise])
+  expect(closeLedger).toHaveBeenCalledOnce()
+  expect((host as any).ledger).toBeUndefined()
+  expect((host as any).connected).toBe(false)
+
+  // Verify 30s connectHost timeout keeps connectionFlight occupied until aborted connectHost finishes unwinding.
+  let finishAbortCleanup!: () => void
+  let connectCalls = 0
+  vi.spyOn(host as any, 'connectHost').mockImplementation(async (signal: AbortSignal) => {
+    connectCalls += 1
+    if (connectCalls === 1) {
+      await new Promise<void>(resolve => {
+        signal.addEventListener('abort', () => {
+          void new Promise<void>(r => { finishAbortCleanup = r }).then(resolve)
+        }, { once: true })
+      })
+    }
+  })
+  Object.assign(host, {
+    started: true, accountInitialized: true, accountId: '1',
+    runtime: { runtimeRef: 'rt-1', profileRef: 'web', accountId: '1', hostGeneration: 1, capabilities: [], updatedAtMillis: 1 },
+  })
+  const firstOutcome = (host as any).ensureAutomaticConnection().then(
+    () => undefined,
+    (error: unknown) => error,
+  )
+  await vi.advanceTimersByTimeAsync(30_001)
+  expect(await firstOutcome).toMatchObject({ message: expect.stringContaining('超时') })
+  // connectionFlight MUST still be occupied until finishAbortCleanup resolves!
+  expect((host as any).connectionFlight).toBeDefined()
+  finishAbortCleanup()
+  await (host as any).connectionFlight
+  expect((host as any).connectionFlight).toBeUndefined()
+})

@@ -1,5 +1,10 @@
-import { describe, expect, it } from 'vitest'
-import { encodeMonoPcm16Wav } from '../src/client/voiceprint-recorder.js'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { BrowserPcmVoiceprintRecorder, encodeMonoPcm16Wav } from '../src/client/voiceprint-recorder.js'
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+})
 
 describe('voiceprint WAV encoder', () => {
   it('encodes mono float samples as bounded PCM16 WAV bytes', () => {
@@ -19,5 +24,75 @@ describe('voiceprint WAV encoder', () => {
 
   it('rejects invalid sample rates instead of creating malformed audio', () => {
     expect(() => encodeMonoPcm16Wav([], 0)).toThrow(TypeError)
+  })
+})
+
+describe('BrowserPcmVoiceprintRecorder lifecycle safety', () => {
+  function installMediaMock(options: {
+    getUserMedia: () => Promise<MediaStream>
+    resume?: () => Promise<void>
+  }) {
+    const close = vi.fn(async function (this: { state: string }) { this.state = 'closed' })
+    const disconnectSource = vi.fn()
+    const disconnectProcessor = vi.fn()
+    const resume = vi.fn(options.resume ?? (async () => undefined))
+    class FakeAudioContext {
+      sampleRate = 48_000
+      state = 'suspended'
+      destination = {}
+      createMediaStreamSource() { return { connect: vi.fn(), disconnect: disconnectSource } }
+      createScriptProcessor() { return { connect: vi.fn(), disconnect: disconnectProcessor, onaudioprocess: null } }
+      resume = resume
+      close = close
+    }
+    vi.stubGlobal('navigator', { mediaDevices: { getUserMedia: vi.fn(options.getUserMedia) } })
+    vi.stubGlobal('window', { AudioContext: FakeAudioContext })
+    return { close, disconnectSource, disconnectProcessor, resume }
+  }
+
+  it('stops late microphone tracks without creating AudioContext if cancelled while getUserMedia is pending', async () => {
+    const trackStop = vi.fn()
+    let resolveStream!: (stream: MediaStream) => void
+    const stream = { getTracks: () => [{ stop: trackStop }] } as unknown as MediaStream
+    const mocks = installMediaMock({ getUserMedia: () => new Promise(resolve => { resolveStream = resolve }) })
+    const recorder = new BrowserPcmVoiceprintRecorder()
+    const starting = recorder.start()
+    await expect(recorder.start()).rejects.toThrow('已经开始')
+    await recorder.cancel()
+    resolveStream(stream)
+    await starting
+    expect(trackStop).toHaveBeenCalledOnce()
+    expect(mocks.resume).not.toHaveBeenCalled()
+    expect(mocks.close).not.toHaveBeenCalled()
+  })
+
+  it('releases tracks, nodes, and AudioContext when context.resume() rejects or cancel arrives mid-resume', async () => {
+    const trackStop = vi.fn()
+    const stream = { getTracks: () => [{ stop: trackStop }] } as unknown as MediaStream
+    const failMocks = installMediaMock({
+      getUserMedia: async () => stream,
+      resume: async () => { throw new Error('autoplay blocked') },
+    })
+    const recorder1 = new BrowserPcmVoiceprintRecorder()
+    await expect(recorder1.start()).rejects.toThrow('autoplay blocked')
+    expect(trackStop).toHaveBeenCalledOnce()
+    expect(failMocks.disconnectProcessor).toHaveBeenCalledOnce()
+    expect(failMocks.disconnectSource).toHaveBeenCalledOnce()
+    expect(failMocks.close).toHaveBeenCalledOnce()
+
+    const trackStop2 = vi.fn()
+    let finishResume!: () => void
+    const cancelMocks = installMediaMock({
+      getUserMedia: async () => ({ getTracks: () => [{ stop: trackStop2 }] } as unknown as MediaStream),
+      resume: () => new Promise<void>(resolve => { finishResume = resolve }),
+    })
+    const recorder2 = new BrowserPcmVoiceprintRecorder()
+    const starting2 = recorder2.start()
+    await vi.waitFor(() => expect(cancelMocks.resume).toHaveBeenCalledOnce())
+    await recorder2.cancel()
+    finishResume()
+    await starting2
+    expect(trackStop2).toHaveBeenCalledOnce()
+    expect(cancelMocks.close).toHaveBeenCalledOnce()
   })
 })

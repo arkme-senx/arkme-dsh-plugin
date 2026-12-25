@@ -1,8 +1,55 @@
+import { spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
+import { createConnection } from 'node:net'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { securePrivateDirectorySync, securePrivateFileSync } from './private-filesystem.js'
+
+const MAX_PEERS = 256
+const PEER_PROBE_TIMEOUT_MS = 150
+const PEER_PROBE_CONCURRENCY = 32
+
+function probeLoopbackRefused(port: number, timeoutMs = PEER_PROBE_TIMEOUT_MS): Promise<boolean> {
+  return new Promise(resolve => {
+    let settled = false
+    const socket = createConnection({ host: '127.0.0.1', port })
+    const finish = (refused: boolean) => {
+      if (settled) return
+      settled = true
+      socket.removeAllListeners()
+      socket.destroy()
+      resolve(refused)
+    }
+    socket.setTimeout(timeoutMs, () => finish(false))
+    socket.once('connect', () => finish(false))
+    socket.once('error', (error: NodeJS.ErrnoException) => {
+      finish(error.code === 'ECONNREFUSED')
+    })
+  })
+}
+
+const SYNC_PROBE_SCRIPT = `
+import { createConnection } from 'node:net';
+import { readFileSync } from 'node:fs';
+const peers = JSON.parse(readFileSync(0, 'utf8'));
+const timeoutMs = ${PEER_PROBE_TIMEOUT_MS};
+const probe = port => new Promise(resolve => {
+  let done = false;
+  const s = createConnection({ host: '127.0.0.1', port });
+  const end = refused => { if (done) return; done = true; s.removeAllListeners(); s.destroy(); resolve(refused); };
+  s.setTimeout(timeoutMs, () => end(false));
+  s.once('connect', () => end(false));
+  s.once('error', err => end(err && err.code === 'ECONNREFUSED'));
+});
+const dead = [];
+for (let i = 0; i < peers.length; i += ${PEER_PROBE_CONCURRENCY}) {
+  const batch = peers.slice(i, i + ${PEER_PROBE_CONCURRENCY});
+  const results = await Promise.all(batch.map(p => probe(p.port)));
+  for (let j = 0; j < batch.length; j += 1) if (results[j]) dead.push(batch[j].instance);
+}
+process.stdout.write(JSON.stringify(dead));
+`
 
 export interface LocalSessionOwner {
   sessionId: string
@@ -36,7 +83,8 @@ export class LocalSessionOwnership {
       securePrivateFileSync(path)
       // Only short metadata statements contend; never hold a SQLite transaction
       // while waiting for IPC, a model, or DSH disposal.
-      this.db.exec(`PRAGMA busy_timeout = 100;
+      this.db.exec(`PRAGMA journal_mode = WAL;
+        PRAGMA busy_timeout = 1000;
         CREATE TABLE IF NOT EXISTS scope (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), environment TEXT NOT NULL, account TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS owners (
           sessionId TEXT PRIMARY KEY, conversationRef TEXT NOT NULL UNIQUE,
@@ -58,14 +106,78 @@ export class LocalSessionOwnership {
     if (current?.environment !== scope.environment || current.account !== scope.accountId) throw new Error('共享会话目录属于其他账号或环境')
   }
 
-  publishPeer(peer: LocalSessionPeer): void {
+  private validatePeer(peer: LocalSessionPeer): void {
     this.validateRef(peer.instance)
     if (!Number.isInteger(peer.port) || peer.port < 1 || peer.port > 65535 || !/^[a-f0-9]{64}$/.test(peer.token)) throw new Error('本机实例地址无效')
-    // Refuse rather than evict discovery for a possibly live writer. Normal
-    // shutdown removes the row; crash recovery may retire the exact old peer.
-    const inserted = this.db.prepare('INSERT INTO peers SELECT ?, ?, ? WHERE (SELECT COUNT(*) FROM peers) < 256')
+  }
+
+  private tryInsertPeer(peer: LocalSessionPeer): boolean {
+    const inserted = this.db.prepare(`INSERT INTO peers SELECT ?, ?, ? WHERE (SELECT COUNT(*) FROM peers) < ${MAX_PEERS}`)
       .run(peer.instance, peer.port, peer.token)
-    if (Number(inserted.changes) !== 1) throw new Error('本机实例记录已达上限，需要清理已确认退出的实例')
+    return Number(inserted.changes) === 1
+  }
+
+  private allPeers(): LocalSessionPeer[] {
+    return this.db.prepare('SELECT instance, port, token FROM peers ORDER BY instance').all() as unknown as LocalSessionPeer[]
+  }
+
+  private removeExactPeer(peer: LocalSessionPeer): boolean {
+    const removed = this.db.prepare('DELETE FROM peers WHERE instance = ? AND port = ? AND token = ?')
+      .run(peer.instance, peer.port, peer.token)
+    return Number(removed.changes) === 1
+  }
+
+  /** Probe registered loopback listeners and delete only confirmed ECONNREFUSED rows (exact CAS on instance+port+token). */
+  async reclaimDeadPeers(timeoutMs = PEER_PROBE_TIMEOUT_MS): Promise<number> {
+    const snapshot = this.allPeers()
+    let removed = 0
+    for (let i = 0; i < snapshot.length; i += PEER_PROBE_CONCURRENCY) {
+      const batch = snapshot.slice(i, i + PEER_PROBE_CONCURRENCY)
+      const results = await Promise.all(batch.map(row => probeLoopbackRefused(row.port, timeoutMs)))
+      for (let j = 0; j < batch.length; j += 1) {
+        if (results[j] && this.removeExactPeer(batch[j]!)) removed += 1
+      }
+    }
+    return removed
+  }
+
+  private reclaimDeadPeersSync(): number {
+    const snapshot = this.allPeers()
+    if (snapshot.length === 0) return 0
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', SYNC_PROBE_SCRIPT], {
+      input: JSON.stringify(snapshot.map(row => ({ instance: row.instance, port: row.port }))),
+      encoding: 'utf8',
+      timeout: 2_000,
+    })
+    if (result.status !== 0 || !result.stdout) return 0
+    let dead: unknown
+    try { dead = JSON.parse(result.stdout) } catch { return 0 }
+    if (!Array.isArray(dead)) return 0
+    const byInstance = new Map(snapshot.map(row => [row.instance, row]))
+    let removed = 0
+    for (const instance of dead) {
+      const row = typeof instance === 'string' ? byInstance.get(instance) : undefined
+      if (row && this.removeExactPeer(row)) removed += 1
+    }
+    return removed
+  }
+
+  async publishPeerAsync(peer: LocalSessionPeer, options?: { timeoutMs?: number }): Promise<void> {
+    this.validatePeer(peer)
+    if (this.tryInsertPeer(peer)) return
+    await this.reclaimDeadPeers(options?.timeoutMs)
+    if (this.tryInsertPeer(peer)) return
+    throw new Error('本机实例记录已达上限，需要清理已确认退出的实例')
+  }
+
+  publishPeer(peer: LocalSessionPeer): void {
+    this.validatePeer(peer)
+    // Fast path keeps normal startup (<256 rows) strictly synchronous. When the
+    // table fills up, reclaim only peers confirmed dead (ECONNREFUSED) before retrying.
+    if (this.tryInsertPeer(peer)) return
+    this.reclaimDeadPeersSync()
+    if (this.tryInsertPeer(peer)) return
+    throw new Error('本机实例记录已达上限，需要清理已确认退出的实例')
   }
 
   peer(instance: string): LocalSessionPeer | undefined {

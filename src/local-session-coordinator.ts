@@ -142,7 +142,19 @@ export class LocalSessionCoordinator {
     const address = this.server.address()
     if (!address || typeof address === 'string') throw new Error('本机交接通道未启动')
     const peer = { instance: this.options.instance, port: address.port, token: randomBytes(32).toString('hex') }
-    try { this.lifetime.signal.throwIfAborted(); this.options.ownership.publishPeer(peer); this.peer = peer }
+    try {
+      this.lifetime.signal.throwIfAborted()
+      if (typeof this.options.ownership.publishPeerAsync === 'function') {
+        await this.options.ownership.publishPeerAsync(peer)
+      } else {
+        this.options.ownership.publishPeer(peer)
+      }
+      if (this.lifetime.signal.aborted) {
+        this.options.ownership.removePeer(peer)
+        this.lifetime.signal.throwIfAborted()
+      }
+      this.peer = peer
+    }
     catch (error) { await new Promise<void>(resolve => this.server.close(() => resolve())); throw error }
   }
 

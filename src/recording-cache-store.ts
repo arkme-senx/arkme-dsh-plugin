@@ -18,6 +18,7 @@ import type {
 const CACHE_SCHEMA_VERSION = 2
 const MAX_DAYS_PER_ACCOUNT = 60
 const MAX_BYTES_PER_ACCOUNT = 96 * 1024 * 1024
+const MAX_TOTAL_BYTES = 104 * 1024 * 1024
 const MAX_DAY_BYTES = 16 * 1024 * 1024
 const MAX_CALENDAR_MONTHS_PER_ACCOUNT = 24
 const MAX_SURFACE_STATE_BYTES = 64 * 1024
@@ -93,14 +94,6 @@ function validScope(environment: string, userId: number): boolean {
 
 function byteLength(text: string): number {
   return Buffer.byteLength(text, 'utf8')
-}
-
-function findFocusItem(items: readonly ArkmeRecordingWorkbenchItem[], targetAtMillis: number): number {
-  if (items.length === 0) return -1
-  for (let i = 0; i < items.length; i++) {
-    if (items[i]!.endAtMillis > targetAtMillis) return i
-  }
-  return items.length - 1
 }
 
 function isCompleteItemText(item: ArkmeRecordingWorkbenchItem): boolean {
@@ -253,11 +246,18 @@ export class RecordingCacheStore {
 
   constructor(
     directory: string,
-    private readonly limits = {
+    private readonly limits: {
+      maxDaysPerAccount: number
+      maxBytesPerAccount: number
+      maxDayBytes: number
+      maxCalendarMonthsPerAccount: number
+      maxTotalBytes?: number
+    } = {
       maxDaysPerAccount: MAX_DAYS_PER_ACCOUNT,
       maxBytesPerAccount: MAX_BYTES_PER_ACCOUNT,
       maxDayBytes: MAX_DAY_BYTES,
       maxCalendarMonthsPerAccount: MAX_CALENDAR_MONTHS_PER_ACCOUNT,
+      maxTotalBytes: MAX_TOTAL_BYTES,
     },
   ) {
     const dir = join(directory, 'recordings')
@@ -303,6 +303,8 @@ export class RecordingCacheStore {
           ON recording_day_snapshots(environment, user_id, date_stamp);
         CREATE INDEX IF NOT EXISTS idx_rec_day_snap_lru
           ON recording_day_snapshots(environment, user_id, accessed_at ASC);
+        CREATE INDEX IF NOT EXISTS idx_rec_day_snap_global_lru
+          ON recording_day_snapshots(accessed_at ASC);
         CREATE TABLE IF NOT EXISTS recording_day_items (
           environment TEXT NOT NULL,
           user_id INTEGER NOT NULL,
@@ -458,7 +460,8 @@ export class RecordingCacheStore {
               SELECT item_json FROM recording_day_items
               WHERE environment=? AND user_id=? AND day_key=?
               ORDER BY start_at_ms ASC, sort_order ASC, item_id ASC
-            `).all(environment, userId, dayKey) as Array<{ item_json: string }>
+              LIMIT ?
+            `).all(environment, userId, dayKey, maxHydrate) as Array<{ item_json: string }>
             items = itemRows.map(row => JSON.parse(row.item_json) as ArkmeRecordingWorkbenchItem)
             nextCursor = ''
           } else {
@@ -468,7 +471,8 @@ export class RecordingCacheStore {
               SELECT item_json FROM recording_day_items
               WHERE environment=? AND user_id=? AND day_key=? AND in_prefix=1
               ORDER BY start_at_ms ASC, sort_order ASC, item_id ASC
-            `).all(environment, userId, dayKey) as Array<{ item_json: string }>
+              LIMIT ?
+            `).all(environment, userId, dayKey, maxHydrate) as Array<{ item_json: string }>
             items = prefixRows.map(row => JSON.parse(row.item_json) as ArkmeRecordingWorkbenchItem)
           }
           if (!itemsComplete && items.length === 0 && nextCursor === '' && totalCachedItems > 0) {
@@ -569,29 +573,39 @@ export class RecordingCacheStore {
       const rangeCovers = ranges.some(([s, e]) => targetAtMillis >= s && targetAtMillis <= e)
       if (!complete && !rangeCovers) return null
 
-      const allRows = db.prepare(`
-        SELECT item_json FROM recording_day_items
-        WHERE environment=? AND user_id=? AND day_key=?
-        ORDER BY start_at_ms ASC, sort_order ASC, item_id ASC
-      `).all(environment, userId, dayKey) as Array<{ item_json: string }>
-      if (allRows.length === 0) return null
-
-      const allItems = allRows.map(row => JSON.parse(row.item_json) as ArkmeRecordingWorkbenchItem)
-      // If incomplete cache, restrict the seek slice strictly to the contiguous
-      // cached range containing targetAtMillis so items across an uncached gap
-      // are never stitched together.
-      let scopedItems = allItems
       let containing: RecordingCachedTimeRange | undefined
       if (!complete) {
         containing = ranges.find(([s, e]) => targetAtMillis >= s && targetAtMillis <= e)
         if (!containing) return null
-        scopedItems = allItems.filter(item => item.startAtMillis <= containing![1] && item.endAtMillis >= containing![0])
-        if (scopedItems.length === 0) return null
       }
-      const focusIdx = findFocusItem(scopedItems, targetAtMillis)
-      if (focusIdx < 0) return null
-      const { start, end } = selectWindowBounds(scopedItems.length, limit, 0, false, focusIdx, beforeCount)
-      const slice = scopedItems.slice(start, end)
+      const rangeClause = containing ? ' AND start_at_ms <= ? AND end_at_ms >= ?' : ''
+      const scopeParams: Array<string | number> = containing
+        ? [environment, userId, dayKey, containing[1], containing[0]]
+        : [environment, userId, dayKey]
+      // Locate focus index using indexed numeric columns only, then LIMIT/OFFSET JSON parsing
+      // to the returned window so large days never block the Host event loop.
+      const countRow = db.prepare(`
+        SELECT COUNT(*) AS total FROM recording_day_items
+        WHERE environment=? AND user_id=? AND day_key=?${rangeClause}
+      `).get(...scopeParams) as { total?: number } | undefined
+      const totalItems = Number(countRow?.total ?? 0)
+      if (totalItems === 0) return null
+
+      const beforeRow = db.prepare(`
+        SELECT COUNT(*) AS before_count FROM recording_day_items
+        WHERE environment=? AND user_id=? AND day_key=?${rangeClause} AND end_at_ms <= ?
+      `).get(...scopeParams, targetAtMillis) as { before_count?: number } | undefined
+      const rawFocusIdx = Number(beforeRow?.before_count ?? 0)
+      const focusIdx = rawFocusIdx >= totalItems ? totalItems - 1 : rawFocusIdx
+      const { start, end } = selectWindowBounds(totalItems, limit, 0, false, focusIdx, beforeCount)
+      const windowRows = db.prepare(`
+        SELECT item_json FROM recording_day_items
+        WHERE environment=? AND user_id=? AND day_key=?${rangeClause}
+        ORDER BY start_at_ms ASC, sort_order ASC, item_id ASC
+        LIMIT ? OFFSET ?
+      `).all(...scopeParams, Math.max(0, end - start), start) as Array<{ item_json: string }>
+      const slice = windowRows.map(row => JSON.parse(row.item_json) as ArkmeRecordingWorkbenchItem)
+      const focusItem = slice[focusIdx - start]
       let retainedSnapshot: true | undefined
       try {
         const parsedDay = JSON.parse(snap.day_json ?? '{}') as Partial<ArkmeRecordingDay> & { retainedSnapshot?: unknown }
@@ -604,12 +618,12 @@ export class RecordingCacheStore {
         viewRef: snap.view_ref,
         ...(retainedSnapshot ? { retainedSnapshot } : {}),
         items: slice,
-        ...(scopedItems[focusIdx] ? { focusItemId: scopedItems[focusIdx]!.itemId } : {}),
+        ...(focusItem ? { focusItemId: focusItem.itemId } : {}),
         startOffset: start,
         endOffset: end,
-        totalItems: scopedItems.length,
+        totalItems,
         hasMoreBefore: start > 0 || !complete,
-        hasMoreAfter: end < scopedItems.length || !complete,
+        hasMoreAfter: end < totalItems || !complete,
         complete,
         ...(!complete && containing ? { range: containing } : {}),
       }
@@ -650,16 +664,23 @@ export class RecordingCacheStore {
         const ranges = parseTimeRanges(snap.cached_ranges_json)
         if (!ranges.some(([s, e]) => s <= range[0] && e >= range[1])) return null
       }
-      const allRows = db.prepare(`
+      const rangeClause = !complete && range ? ' AND start_at_ms <= ? AND end_at_ms >= ?' : ''
+      const scopeParams: Array<string | number> = !complete && range
+        ? [environment, userId, dayKey, range[1], range[0]]
+        : [environment, userId, dayKey]
+      const countRow = db.prepare(`
+        SELECT COUNT(*) AS total FROM recording_day_items
+        WHERE environment=? AND user_id=? AND day_key=?${rangeClause}
+      `).get(...scopeParams) as { total?: number } | undefined
+      const totalItems = Number(countRow?.total ?? 0)
+      const { start, end } = selectWindowBounds(totalItems, limit, offset, reverse, -1, 0)
+      const windowRows = end > start ? db.prepare(`
         SELECT item_json FROM recording_day_items
-        WHERE environment=? AND user_id=? AND day_key=?
+        WHERE environment=? AND user_id=? AND day_key=?${rangeClause}
         ORDER BY start_at_ms ASC, sort_order ASC, item_id ASC
-      `).all(environment, userId, dayKey) as Array<{ item_json: string }>
-      const allItems = allRows.map(row => JSON.parse(row.item_json) as ArkmeRecordingWorkbenchItem)
-      const scopedItems = !complete && range
-        ? allItems.filter(item => item.startAtMillis <= range[1] && item.endAtMillis >= range[0])
-        : allItems
-      const { start, end } = selectWindowBounds(scopedItems.length, limit, offset, reverse, -1, 0)
+        LIMIT ? OFFSET ?
+      `).all(...scopeParams, end - start, start) as Array<{ item_json: string }> : []
+      const items = windowRows.map(row => JSON.parse(row.item_json) as ArkmeRecordingWorkbenchItem)
       let retainedSnapshot: true | undefined
       try {
         const parsedDay = JSON.parse(snap.day_json ?? '{}') as Partial<ArkmeRecordingDay> & { retainedSnapshot?: unknown }
@@ -668,12 +689,12 @@ export class RecordingCacheStore {
       return {
         viewRef: snap.view_ref,
         ...(retainedSnapshot ? { retainedSnapshot } : {}),
-        items: scopedItems.slice(start, end),
+        items,
         startOffset: start,
         endOffset: end,
-        totalItems: scopedItems.length,
+        totalItems,
         hasMoreBefore: start > 0 || !complete,
-        hasMoreAfter: end < scopedItems.length || !complete,
+        hasMoreAfter: end < totalItems || !complete,
         complete,
         ...(!complete && range ? { range } : {}),
       }
@@ -1314,6 +1335,27 @@ export class RecordingCacheStore {
       db.prepare('DELETE FROM recording_day_snapshots WHERE environment=? AND user_id=? AND day_key=?').run(environment, userId, row.day_key)
       count--
       totalBytes -= Number(row.bytes ?? 0)
+    }
+
+    // Enforce global byte budget across all accounts and environments so multi-account
+    // usage never pushes the database past PRAGMA max_page_count (32768 ~= 128 MiB).
+    const maxTotalBytes = this.limits.maxTotalBytes ?? MAX_TOTAL_BYTES
+    const calendarBytesRow = db.prepare(
+      'SELECT COALESCE(SUM(bytes), 0) AS total FROM recording_calendar_months',
+    ).get() as { total?: number } | undefined
+    const globalRows = db.prepare(`
+      SELECT environment, user_id, day_key, bytes FROM recording_day_snapshots
+      ORDER BY accessed_at ASC
+    `).all() as Array<{ environment: string; user_id: number; day_key: string; bytes: number }>
+    const effectiveMaxDayTotal = Math.max(0, maxTotalBytes - Number(calendarBytesRow?.total ?? 0))
+    let globalBytes = globalRows.reduce((sum, row) => sum + Number(row.bytes ?? 0), 0)
+    for (const row of globalRows) {
+      if (globalBytes <= effectiveMaxDayTotal) break
+      db.prepare('DELETE FROM recording_day_items WHERE environment=? AND user_id=? AND day_key=?')
+        .run(row.environment, row.user_id, row.day_key)
+      db.prepare('DELETE FROM recording_day_snapshots WHERE environment=? AND user_id=? AND day_key=?')
+        .run(row.environment, row.user_id, row.day_key)
+      globalBytes -= Number(row.bytes ?? 0)
     }
   }
 }

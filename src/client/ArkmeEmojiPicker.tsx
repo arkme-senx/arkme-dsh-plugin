@@ -502,20 +502,31 @@ export function ArkmeEmojiPicker({ disabled, mode = 'all', accountKey, scopeKey,
     setPanelGeometry(next)
   }
 
+  const updatePanelGeometryRef = useRef(updatePanelGeometry)
+  updatePanelGeometryRef.current = updatePanelGeometry
+
   useLayoutEffect(() => { updatePanelGeometry() })
 
   useEffect(() => {
     if (!open || typeof document === 'undefined') return
-    const update = () => { requestAnimationFrame(updatePanelGeometry) }
+    let frame = 0
+    const update = () => {
+      if (frame) cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(() => {
+        frame = 0
+        updatePanelGeometryRef.current()
+      })
+    }
     document.addEventListener('selectionchange', update)
     window.addEventListener('resize', update)
     window.addEventListener('scroll', update, true)
     return () => {
+      if (frame) cancelAnimationFrame(frame)
       document.removeEventListener('selectionchange', update)
       window.removeEventListener('resize', update)
       window.removeEventListener('scroll', update, true)
     }
-  }, [open, getCaretGeometry, getEditorGeometry])
+  }, [open])
 
   useEffect(() => {
     pendingStickersRef.current = pendingStickers

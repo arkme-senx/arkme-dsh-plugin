@@ -2348,4 +2348,61 @@ describe('RecordingService fast overview, unchanged check and instant seek', () 
       service.dispose()
     }
   })
+
+  it('evicts oldest snapshots globally across accounts/environments and slices seek/page in SQL without parsing unrelated rows (B12)', () => {
+    const dir = tempDir()
+    const base = new Date(2026, 10, 18).getTime()
+    const store = new RecordingCacheStore(dir, {
+      maxDaysPerAccount: 60,
+      maxBytesPerAccount: 50 * 1024,
+      maxDayBytes: 30 * 1024,
+      maxCalendarMonthsPerAccount: 24,
+      maxTotalBytes: 8 * 1024,
+    })
+    try {
+      const makeDay = (label: string, size: number) => ({
+        dateStamp: base,
+        totalDurationMillis: 60_000,
+        transcript: {
+          dateStamp: base, transcriptSource: 'system' as const, viewRef: `v-${label}`, nextCursor: '',
+          state: 'ready' as const, message: '', totalDurationMillis: 60_000, processingCount: 0,
+          items: [makeItem(0, base, `${label}:${'x'.repeat(size)}`)],
+        },
+      })
+      // Account 1 writes ~3.5KB, Account 2 (test) writes ~3.5KB, Account 3 (prod) writes ~3.5KB -> total > 8KB global budget.
+      store.writeDayPart('prod', 1, 'local:1', base, makeDay('a1', 3_000))
+      store.writeDayPart('test', 2, 'local:2', base, makeDay('a2', 3_000))
+      store.writeDayPart('prod', 3, 'local:3', base, makeDay('a3', 3_000))
+      expect(store.readDay('prod', 1, 'local:1', 10)).toBeNull()
+      expect(store.readDay('prod', 3, 'local:3', 10)).not.toBeNull()
+    } finally {
+      store.dispose()
+    }
+
+    // Verify seekDayItems and pageDayItems only JSON.parse the returned SQL LIMIT/OFFSET window.
+    const seekDir = tempDir()
+    const seekStore = new RecordingCacheStore(seekDir)
+    try {
+      const items = Array.from({ length: 50 }, (_, i) => makeItem(i, base, `句-${i}`))
+      seekStore.writeDayPart('prod', 7, 'local:7', base, {
+        dateStamp: base,
+        totalDurationMillis: 3_000_000,
+        transcript: {
+          dateStamp: base, transcriptSource: 'system', viewRef: 'v-sql', nextCursor: '',
+          state: 'ready', message: '', totalDurationMillis: 3_000_000, processingCount: 0, items,
+        },
+      }, { itemsComplete: true })
+      const rawDb = new DatabaseSync(join(seekDir, 'recordings', 'recording-cache-v1.sqlite3'))
+      // Corrupt item-0 JSON outside the sought window [22..27] to prove SQL LIMIT/OFFSET never parses it!
+      rawDb.prepare("UPDATE recording_day_items SET item_json='{not-json' WHERE item_id='item-0'").run()
+      rawDb.close()
+      const seekRes = seekStore.seekDayItems('prod', 7, 'local:7', items[25]!.startAtMillis + 100, 3, 6)
+      expect(seekRes?.focusItemId).toBe('item-25')
+      expect(seekRes?.items.map(i => i.itemId)).toEqual(['item-22', 'item-23', 'item-24', 'item-25', 'item-26', 'item-27'])
+      const pageRes = seekStore.pageDayItems('prod', 7, 'local:7', 'v-sql', 22, 4, false)
+      expect(pageRes?.items.map(i => i.itemId)).toEqual(['item-22', 'item-23', 'item-24', 'item-25'])
+    } finally {
+      seekStore.dispose()
+    }
+  })
 })

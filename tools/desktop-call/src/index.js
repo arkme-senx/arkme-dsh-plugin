@@ -108,6 +108,7 @@ var state = {
   initialized: false,
   bootstrapSignature: "",
   bootstrapPayload: null,
+  imKickedEmitted: false,
   phase: CALL_PHASE.idle,
   connectionRole: "",
   activeRoomId: "",
@@ -3669,6 +3670,7 @@ async function destroyEngine({ preserveBootstrap = false } = {}) {
   if (!preserveBootstrap) {
     state.bootstrapPayload = null;
     state.bootstrapSignature = "";
+    state.imKickedEmitted = false;
   }
   resetRuntimeState({ preserveBootstrap });
   render();
@@ -4761,6 +4763,7 @@ async function acceptIncomingCall() {
   if (!state.engine) {
     return;
   }
+  const engine = state.engine;
   const expectedSessionKey = resolveCallSessionKey();
   const expectedSessionGeneration = state.sessionGeneration;
   const withCamera = state.activeMediaType === CALL_MEDIA.video && state.preferredVideoEnabled === true && !state.cameraPipelineTainted;
@@ -4773,11 +4776,19 @@ async function acceptIncomingCall() {
     expectedSessionGeneration
   });
   if (micResult.aborted || isExpectedSessionStale(expectedSessionKey, expectedSessionGeneration)) {
+    if (withMicrophone && state.audioEnabled && state.engine === engine && state.sessionGeneration === expectedSessionGeneration) {
+      await cleanupActiveMedia({ expectedEngine: engine, expectedSessionGeneration });
+    }
     return;
   }
   state.preferredAudioEnabled = withMicrophone;
   state.activeDevicePopover = "";
-  await state.engine.accept();
+  try {
+    await engine.accept();
+  } catch (error) {
+    await cleanupActiveMedia({ expectedEngine: engine, expectedSessionGeneration });
+    throw error;
+  }
   if (withCamera && !state.videoEnabled && !isExpectedSessionStale(expectedSessionKey, expectedSessionGeneration)) {
     void ensureLocalMediaActive({
       withCamera: true,
@@ -4929,7 +4940,8 @@ async function bootstrap(payload = {}) {
     safeString(payload.userId),
     safeString(payload.userSig),
     safeString(payload.nickName),
-    safeString(payload.avatar)
+    safeString(payload.avatar),
+    payload.outgoingOnly === true ? "outgoing" : "duplex"
   ].join("|");
   if (state.initialized && state.bootstrapSignature === signature && state.engine && !state.cameraPipelineTainted) {
     await configureTRTCAutoplayHandling();
@@ -4951,7 +4963,21 @@ async function bootstrap(payload = {}) {
     type: typeof callEngineExport.value
   });
   await waitForCallEngineReady(callEngineExport);
-  sharedIM = createIMBridge(TencentChat, safeNumber(payload.sdkAppId), safeString(payload.userId), postToFlutter);
+  const emitKickedOnce = (reason = "kicked_out") => {
+    if (state.imKickedEmitted) {
+      return;
+    }
+    state.imKickedEmitted = true;
+    postToFlutter("im_kicked", { reason: safeString(reason) || "kicked_out" });
+  };
+  state.imKickedEmitted = false;
+  sharedIM = createIMBridge(TencentChat, safeNumber(payload.sdkAppId), safeString(payload.userId), (type, extra) => {
+    if (type === "im_kicked") {
+      emitKickedOnce(extra?.reason);
+      return;
+    }
+    postToFlutter(type, extra);
+  });
   const engine = callEngineExport.value.createInstance({
     SDKAppID: safeNumber(payload.sdkAppId), tim: sharedIM.chat
   });
@@ -5194,10 +5220,16 @@ async function bootstrap(payload = {}) {
     render();
   });
   bindEngineEvent(import_call_engine_lite_js.TUICallEvent.KICKED_OUT, async () => {
-    postToFlutter("im_kicked", { reason: "kicked_out" });
+    if (state.engine !== engine) {
+      return;
+    }
+    emitKickedOnce("kicked_out");
     diagLog("engine_kicked_out", {
       userId: safeString(payload.userId)
     });
+    await cleanupActiveMedia({ expectedEngine: engine }).catch(() => {
+    });
+    await destroyEngine();
     emitFatalError(new Error("\u5F53\u524D\u767B\u5F55\u5DF2\u5728\u5176\u4ED6\u8BBE\u5907\u63A5\u7BA1\uFF0C\u684C\u9762\u901A\u8BDD\u5DF2\u9000\u51FA"));
   });
   bindEngineEvent(import_call_engine_lite_js.TUICallEvent.ERROR, async (eventPayload) => {
@@ -5209,43 +5241,50 @@ async function bootstrap(payload = {}) {
   diagLog("bootstrap_login_start", {
     userId: safeString(payload.userId)
   });
-  await engine.login({
-    userID: safeString(payload.userId),
-    userSig: safeString(payload.userSig)
-  });
-  diagLog("bootstrap_login_success", {
-    userId: safeString(payload.userId)
-  });
-  await configureTRTCAutoplayHandling();
-  if (safeString(payload.nickName) || safeString(payload.avatar)) {
-    try {
-      await engine.setSelfInfo({
-        nickName: safeString(payload.nickName),
-        avatar: safeString(payload.avatar)
-      });
-    } catch (error) {
-      diagLog("bootstrap_set_self_info_failed", {
-        userId: safeString(payload.userId),
-        error: trimDiagText(error?.message || error)
-      });
-      console.warn("[DesktopCall] setSelfInfo failed", error);
+  try {
+    await engine.login({
+      userID: safeString(payload.userId),
+      userSig: safeString(payload.userSig)
+    });
+    diagLog("bootstrap_login_success", {
+      userId: safeString(payload.userId)
+    });
+    await configureTRTCAutoplayHandling();
+    if (safeString(payload.nickName) || safeString(payload.avatar)) {
+      try {
+        await engine.setSelfInfo({
+          nickName: safeString(payload.nickName),
+          avatar: safeString(payload.avatar)
+        });
+      } catch (error) {
+        diagLog("bootstrap_set_self_info_failed", {
+          userId: safeString(payload.userId),
+          error: trimDiagText(error?.message || error)
+        });
+        console.warn("[DesktopCall] setSelfInfo failed", error);
+      }
     }
+    state.initialized = true;
+    resetRuntimeState({ preserveBootstrap: true });
+    diagLog("bootstrap_skip_device_inventory_preload", {
+      userId: safeString(payload.userId)
+    });
+    diagLog("bootstrap_ready", {
+      userId: safeString(payload.userId),
+      devices: {
+        cameraCount: state.devices.cameraList.length,
+        microphoneCount: state.devices.microphoneList.length,
+        speakerCount: state.devices.speakerList.length
+      }
+    });
+    render();
+    postToFlutter("ready");
+  } catch (error) {
+    if (state.engine === engine) {
+      await destroyEngine();
+    }
+    throw error;
   }
-  state.initialized = true;
-  resetRuntimeState({ preserveBootstrap: true });
-  diagLog("bootstrap_skip_device_inventory_preload", {
-    userId: safeString(payload.userId)
-  });
-  diagLog("bootstrap_ready", {
-    userId: safeString(payload.userId),
-    devices: {
-      cameraCount: state.devices.cameraList.length,
-      microphoneCount: state.devices.microphoneList.length,
-      speakerCount: state.devices.speakerList.length
-    }
-  });
-  render();
-  postToFlutter("ready");
 }
 async function startOutgoingCall(payload = {}) {
   if (!state.engine) {

@@ -2711,12 +2711,17 @@ export function ArkmeUnifiedMarketPage(props: ArkmeUnifiedMarketPageProps) {
         displayMode="dialog"
         detailOnly
         initialExtensionId={detailTarget.extensionId}
-        {...(detailTarget.isOwned ? { initialMarketplaceIntent: { revision: 0, tab: 'mine' } } : {})}
+        {...(detailTarget.isOwned ? { initialMarketplaceIntent: { revision: 0, tab: 'mine' }, allowDeleteOwnedDetail: true } : {})}
         closeOnDetailClose
         {...(currentSessionId === undefined ? {} : { currentSessionId })}
         {...(currentUserId === undefined ? {} : { currentUserId })}
         {...(currentUserAvatarRef === undefined ? {} : { currentUserAvatarRef })}
         {...(onPrivateChatOpened === undefined ? {} : { onPrivateChatOpened })}
+        onExtensionDeleted={extensionId => {
+          setMyMiniApps(curr => curr.filter(item => item.published?.extensionId !== extensionId))
+          setMiniAppsItems(curr => curr.filter(item => item.extension_id !== extensionId))
+          void loadMine({ silent: true })
+        }}
         onClose={() => setDetailTarget(undefined)}
       />
     )}

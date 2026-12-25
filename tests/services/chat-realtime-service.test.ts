@@ -1693,3 +1693,29 @@ it.each([
     runtime.dispose()
   }
 })
+
+it('rethrows transient SSE refresh failures while returning undefined only for permanent auth invalidation (B15)', async () => {
+  const session = { userId: 42, accessToken: 'old', refreshToken: 'refresh' }
+  const sessions: ArkmeSessionStore = {
+    async read() { return session }, async write() {}, async delete() {},
+  }
+  const runtime = new ServiceRuntime(config, sessions, {} as StateStore)
+  const source = new SourceService(runtime, new ProfileService(runtime), {
+    async summary() { return { recordCount: 0, wordsCount: 0, totalSec: 0 } }, recordItem() { return undefined },
+  })
+  const service = new ChatRealtimeService(runtime, source, { chatTimelineItems: vi.fn(async () => []) })
+  const refresh = (service as unknown as {
+    chatRealtime: { options: { refreshSession: (s: typeof session) => Promise<typeof session | undefined> } }
+  }).chatRealtime.options.refreshSession
+  try {
+    vi.spyOn(runtime, 'refreshAccessToken').mockRejectedValueOnce(new Error('network ECONNRESET'))
+    await expect(refresh(session)).rejects.toThrow('network ECONNRESET')
+
+    const { ArkmePluginError } = await import('../../src/services/service.js')
+    vi.spyOn(runtime, 'refreshAccessToken').mockRejectedValueOnce(new ArkmePluginError('login-expired', 'expired', false, 401))
+    await expect(refresh(session)).resolves.toBeUndefined()
+  } finally {
+    service.dispose()
+    runtime.dispose()
+  }
+})

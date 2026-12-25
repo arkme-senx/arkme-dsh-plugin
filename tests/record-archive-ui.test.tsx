@@ -1008,4 +1008,26 @@ describe('Single-record archive UI & store', () => {
     // Card is cleanly rolled back on write failure.
     expect(host.querySelector('[data-arkme-archived-record-id="rec-1"]')).not.toBeNull()
   })
+
+  it('does not treat transient HTTP 401 or auth-http-401 as permanent archive access revocation (B17c)', async () => {
+    mock.call.mockImplementation(async (operation: string) => {
+      if (operation === 'archives.records.page') {
+        throw Object.assign(new Error('login expired'), { status: 401, code: 'auth-http-401' })
+      }
+      return {}
+    })
+    const onRevoked = vi.fn()
+    await act(async () => {
+      root.render(
+        <ArkmeArchivedTopicRecordsView
+          sourceRef="topic-reading"
+          topicTitle="读书笔记"
+          topicHierarchyKey="key-reading"
+          mode="embedded"
+          onAccessRevoked={onRevoked}
+        />,
+      )
+    })
+    expect(onRevoked).not.toHaveBeenCalled()
+  })
 })

@@ -3,7 +3,10 @@ import { AgentRegistry, type AgentHandle, type AgentSetup, type CreateAgentOptio
 import agentPackage from '@deepseek-ai/dsh-agent/package.json' with { type: 'json' }
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { AsyncLocalStorage } from 'node:async_hooks'
+import semver from 'semver'
 import type { LocalSessionOwnership } from './local-session-ownership.js'
+
+const SUPPORTED_DSH_AGENT_RANGE = '>=0.2.1-rc.2 <0.3.0'
 
 /** Opt-in Profile replacement for the public agent registry; never patches a live service. */
 export default class LocalSessionRegistry extends AgentRegistry {
@@ -16,7 +19,9 @@ export default class LocalSessionRegistry extends AgentRegistry {
   private coordination: { ownership: LocalSessionOwnership; instance: string; restore?: (id: SessionId, activate: () => Promise<AgentHandle>) => Promise<AgentHandle> } | undefined
 
   constructor(ctx: Context) {
-    if (agentPackage.version !== '0.2.1-rc.2') throw new Error('本机接管需要已验证的 DSH Agent 0.2.1-rc.2')
+    if (!semver.satisfies(agentPackage.version, SUPPORTED_DSH_AGENT_RANGE, { includePrerelease: true })) {
+      throw new Error(`本机接管需要兼容的 DSH Agent（0.2.1-rc.2 及以上 0.2.x），当前为 ${agentPackage.version}`)
+    }
     super(ctx)
     ctx.on('agent/disposed', ({ agent }) => {
       if (this.handles.get(agent.id)?.agent === agent) this.handles.delete(agent.id)

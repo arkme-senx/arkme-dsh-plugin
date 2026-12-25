@@ -778,4 +778,151 @@ describe('desktop-call runtime resilience behaviors (F2-F8)', () => {
     await flushMicrotasks()
     expect(engine.JSCallNativeFunctionPromise).not.toHaveBeenCalledWith('hangup')
   })
+
+  it('includes outgoingOnly in bootstrap reuse signature so switching to duplex rebinds incoming listener (B11)', async () => {
+    const firstEngine = createMockEngine()
+    const secondEngine = createMockEngine()
+    let instanceCount = 0
+    const mockChatListeners = new Map<string, Array<() => void>>()
+    const mockTencentChat = {
+      EVENT: { SDK_READY: 'sdkStateReady', KICKED_OUT: 'kickedOut' },
+      create: vi.fn(() => ({
+        on: vi.fn((ev: string, fn: () => void) => {
+          const list = mockChatListeners.get(ev) ?? []; list.push(fn); mockChatListeners.set(ev, list)
+        }),
+        off: vi.fn(),
+        getLoginUser: vi.fn(() => 'caller_11'),
+        logout: vi.fn(async () => undefined),
+        destroy: vi.fn(async () => undefined),
+      })),
+    }
+    const mockCallEngineModule = {
+      TUICallType: { AUDIO_CALL: 1, VIDEO_CALL: 2 },
+      TUICallEvent: {
+        ON_CALL_RECEIVED: 'onCallReceived', USER_ACCEPT: 'userAccept', USER_ENTER: 'userEnter',
+        USER_VIDEO_AVAILABLE: 'userVideoAvailable', USER_AUDIO_AVAILABLE: 'userAudioAvailable',
+        USER_VOICE_VOLUME: 'userVoiceVolume', ON_CALL_BEGIN: 'onCallBegin', ON_CALL_END: 'onCallEnd',
+        REJECT: 'reject', NO_RESP: 'noResp', LINE_BUSY: 'lineBusy', ON_CALL_NOT_CONNECTED: 'onCallNotConnected',
+        DEVICED_UPDATED: 'deviceUpdated', ON_USER_NETWORK_QUALITY_CHANGED: 'onUserNetworkQualityChanged',
+        KICKED_OUT: 'kickedOut', ERROR: 'error',
+      },
+      TUICallEngine: {
+        isWasmReady: true,
+        createInstance: vi.fn(() => (++instanceCount === 1 ? firstEngine : secondEngine)),
+      },
+    }
+    const events: BridgeMessage[] = []
+    const hostQueue: string[] = []
+    let subscriber: (() => void) | null = null
+    document.body.innerHTML = '<div id="app"></div>'
+    Object.defineProperty(window, '__JOTMO_DESKTOP_CALL_HOST__', {
+      configurable: true, writable: true,
+      value: {
+        onHostMessage: (raw: string) => { hostQueue.push(raw); subscriber?.() },
+        drain: () => hostQueue.splice(0, hostQueue.length),
+        subscribe: (fn: () => void) => { subscriber = fn; return () => { if (subscriber === fn) subscriber = null } },
+      },
+    })
+    Object.defineProperty(window, 'JotmoDesktopCallBridge', {
+      configurable: true, writable: true,
+      value: {
+        postMessage: (raw: string) => {
+          const parsed = JSON.parse(raw) as BridgeMessage
+          events.push(parsed)
+          if (parsed.type === 'media_permission_request') {
+            hostQueue.push(JSON.stringify({
+              type: 'media_permission_result',
+              payload: { requestId: parsed.requestId, cameraRequested: false, microphoneRequested: true, cameraGranted: true, microphoneGranted: true, cameraStatus: 'not-requested', microphoneStatus: 'granted', granted: true, message: '' },
+            }))
+            subscriber?.()
+          }
+        },
+      },
+    })
+    new Function('TencentChat', 'createIMBridge', 'imBridgePayload', 'import_call_engine_lite_js', DESKTOP_CALL_BODY)(
+      mockTencentChat, createIMBridge, imBridgePayload, mockCallEngineModule,
+    )
+    await flushMicrotasks()
+
+    const basePayload = { sdkAppId: 1400000001, userId: 'caller_11', userSig: 'sig_test', nickName: 'Caller', avatar: '' }
+    // 1) Bootstrap outgoingOnly=true -> must NOT bind ON_CALL_RECEIVED.
+    hostQueue.push(JSON.stringify({ type: 'bootstrap', payload: { ...basePayload, outgoingOnly: true } }))
+    subscriber?.()
+    await flushMicrotasks()
+    expect(firstEngine.on).not.toHaveBeenCalledWith('onCallReceived', expect.any(Function))
+
+    // 2) Re-bootstrap with outgoingOnly=false -> MUST rebuild engine & bind ON_CALL_RECEIVED!
+    hostQueue.push(JSON.stringify({ type: 'bootstrap', payload: { ...basePayload, outgoingOnly: false } }))
+    subscriber?.()
+    await flushMicrotasks()
+    expect(firstEngine.destroyInstance).toHaveBeenCalledTimes(1)
+    expect(secondEngine.on).toHaveBeenCalledWith('onCallReceived', expect.any(Function))
+
+    // 3) acceptIncomingCall closes microphone if engine.accept() throws!
+    secondEngine.accept.mockRejectedValueOnce(new Error('accept failed'))
+    await secondEngine.emitEvent('onCallReceived', { strRoomID: 'room-inc', callId: 'c-inc', callMediaType: 1, sponsor: 'caller_22' })
+    await flushMicrotasks()
+    hostQueue.push(JSON.stringify({ type: 'accept', payload: {} }))
+    subscriber?.()
+    await flushMicrotasks()
+    expect(secondEngine.openMicrophone).toHaveBeenCalledTimes(1)
+    expect(secondEngine.closeMicrophone).toHaveBeenCalledTimes(1)
+
+    // 4) IM KICKED_OUT + TUICallEvent KICKED_OUT deduplicates im_kicked and destroys engine.
+    for (const cb of mockChatListeners.get('kickedOut') ?? []) cb()
+    await secondEngine.emitEvent('kickedOut', {})
+    await flushMicrotasks()
+    expect(events.filter(e => e.type === 'im_kicked')).toHaveLength(1)
+    expect(secondEngine.destroyInstance).toHaveBeenCalledTimes(1)
+  })
+
+  it('destroys created engine when bootstrap login rejects (B11)', async () => {
+    const engine = createMockEngine()
+    engine.login.mockRejectedValueOnce(new Error('login rejected'))
+    const mockTencentChat = {
+      EVENT: { SDK_READY: 'sdkStateReady', KICKED_OUT: 'kickedOut' },
+      create: vi.fn(() => ({
+        on: vi.fn(), off: vi.fn(), getLoginUser: vi.fn(() => 'caller_11'),
+        logout: vi.fn(async () => undefined), destroy: vi.fn(async () => undefined),
+      })),
+    }
+    const mockCallEngineModule = {
+      TUICallType: { AUDIO_CALL: 1, VIDEO_CALL: 2 },
+      TUICallEvent: {
+        ON_CALL_RECEIVED: 'onCallReceived', USER_ACCEPT: 'userAccept', USER_ENTER: 'userEnter',
+        USER_VIDEO_AVAILABLE: 'userVideoAvailable', USER_AUDIO_AVAILABLE: 'userAudioAvailable',
+        USER_VOICE_VOLUME: 'userVoiceVolume', ON_CALL_BEGIN: 'onCallBegin', ON_CALL_END: 'onCallEnd',
+        REJECT: 'reject', NO_RESP: 'noResp', LINE_BUSY: 'lineBusy', ON_CALL_NOT_CONNECTED: 'onCallNotConnected',
+        DEVICED_UPDATED: 'deviceUpdated', ON_USER_NETWORK_QUALITY_CHANGED: 'onUserNetworkQualityChanged',
+        KICKED_OUT: 'kickedOut', ERROR: 'error',
+      },
+      TUICallEngine: { isWasmReady: true, createInstance: vi.fn(() => engine) },
+    }
+    const hostQueue: string[] = []
+    let subscriber: (() => void) | null = null
+    document.body.innerHTML = '<div id="app"></div>'
+    Object.defineProperty(window, '__JOTMO_DESKTOP_CALL_HOST__', {
+      configurable: true, writable: true,
+      value: {
+        onHostMessage: (raw: string) => { hostQueue.push(raw); subscriber?.() },
+        drain: () => hostQueue.splice(0, hostQueue.length),
+        subscribe: (fn: () => void) => { subscriber = fn; return () => { if (subscriber === fn) subscriber = null } },
+      },
+    })
+    Object.defineProperty(window, 'JotmoDesktopCallBridge', {
+      configurable: true, writable: true,
+      value: { postMessage: vi.fn() },
+    })
+    new Function('TencentChat', 'createIMBridge', 'imBridgePayload', 'import_call_engine_lite_js', DESKTOP_CALL_BODY)(
+      mockTencentChat, createIMBridge, imBridgePayload, mockCallEngineModule,
+    )
+    await flushMicrotasks()
+    hostQueue.push(JSON.stringify({
+      type: 'bootstrap',
+      payload: { sdkAppId: 1400000001, userId: 'caller_11', userSig: 'bad', nickName: '', avatar: '', outgoingOnly: false },
+    }))
+    subscriber?.()
+    await flushMicrotasks()
+    expect(engine.destroyInstance).toHaveBeenCalledTimes(1)
+  })
 })

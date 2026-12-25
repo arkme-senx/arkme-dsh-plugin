@@ -386,4 +386,59 @@ describe('ArkmeFloatingArkoCompanion quick-window layout & floating header drag'
       }
     }
   })
+
+  it('wires AbortController signal to desktop task turns so clicking 停止 aborts the in-flight request (B19)', async () => {
+    const { callArkme } = await import('../src/client/api.js')
+    const mockCall = vi.mocked(callArkme)
+    const origImpl = mockCall.getMockImplementation()
+    let messageSignal: AbortSignal | undefined
+    mockCall.mockImplementation(async (op: string, params?: Record<string, unknown>, signal?: AbortSignal) => {
+      if (op === 'arko.task.session' && params?.action === 'startByCode') {
+        return {
+          instance: { instance_uid: 'inst-1', status: 'COLLECTING', version: 1, collected_fields: {} },
+          definition: { share_code: 'AbCd1234', title: '测试表单', fields: [], disable_memory_save: false },
+          privacy_bar: { respondent_mode: 'standard' },
+          messages: [],
+        }
+      }
+      if (op === 'arko.task.session' && params?.action === 'message') {
+        messageSignal = signal
+        return await new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true })
+        })
+      }
+      return { eligible: true, killSwitch: false }
+    })
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    root = createRoot(host)
+    try {
+      await act(async () => {
+        root!.render(<ArkmeFloatingArkoCompanion pendingTaskMount={{ shareCode: 'AbCd1234', nonce: 1 }} />)
+      })
+      const textarea = host.querySelector<HTMLTextAreaElement>('textarea')!
+      expect(textarea).toBeTruthy()
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!
+        setter.call(textarea, '填写测试内容')
+        textarea.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+      const form = textarea.closest('form')!
+      await act(async () => {
+        form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+      })
+      expect(messageSignal).toBeDefined()
+      expect(messageSignal?.aborted).toBe(false)
+      const stopBtn = [...host.querySelectorAll('button')].find(b => b.textContent?.trim() === '停止')!
+      expect(stopBtn).toBeTruthy()
+      await act(async () => { stopBtn.click() })
+      expect(messageSignal?.aborted).toBe(true)
+      expect(host.textContent).toContain('已停止本次等待')
+    } finally {
+      await act(async () => { root?.unmount() })
+      root = undefined
+      host.remove()
+      if (origImpl) mockCall.mockImplementation(origImpl)
+    }
+  })
 })

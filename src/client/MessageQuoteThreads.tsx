@@ -27,7 +27,11 @@ export function MessageQuoteThreadsProvider({ scope, sourceRef, accessKind, chat
   useSyncExternalStore(store.subscribe, store.getSnapshot, emptyRevision)
   const open = useRef(onOpenComments); open.current = onOpenComments
   const value = useMemo(() => ({ store, open: (item: ArkmeTimelineItem) => { store.requestComments(item); open.current(item) } }), [store])
-  useEffect(() => { store.ingest(items) }, [store, items])
+  const refreshRef = useRef<{ request(delay?: number): void } | undefined>(undefined)
+  useEffect(() => {
+    store.ingest(items)
+    refreshRef.current?.request()
+  }, [store, items])
   useEffect(() => {
     // The summary owner requires human membership; delegation grants no such role.
     if (accessKind === 'team_delegation') return
@@ -44,13 +48,19 @@ export function MessageQuoteThreadsProvider({ scope, sourceRef, accessKind, chat
       subscribe: invalidate => subscribeMessageQuoteInvalidations(() => { store.invalidate(); invalidate() }),
       onError: () => {}, // The store clears unconfirmed data and supplies the existing inline retry notice.
     })
+    refreshRef.current = refresh
     const recover = () => { store.invalidate(); refresh.request(0) }
     const visible = () => { if (!document.hidden) recover() }
     const scroll = () => refresh.request()
     window.addEventListener('focus', recover); document.addEventListener('visibilitychange', visible)
     document.addEventListener('scroll', scroll, true)
-    return () => { controller.abort(); refresh.dispose(); window.removeEventListener('focus', recover); document.removeEventListener('visibilitychange', visible); document.removeEventListener('scroll', scroll, true) }
-  }, [store, sourceRef, accessKind, chat, items])
+    return () => {
+      if (refreshRef.current === refresh) refreshRef.current = undefined
+      controller.abort(); refresh.dispose()
+      window.removeEventListener('focus', recover); document.removeEventListener('visibilitychange', visible)
+      document.removeEventListener('scroll', scroll, true)
+    }
+  }, [store, sourceRef, accessKind, chat])
   return <context.Provider value={value}><MessageQuoteUnderlines store={store} sourceRef={sourceRef}/>{children}{store.notice && <button type="button" aria-live="polite" onClick={() => invalidateMessageQuoteSources()} style={{ border: 0, background: 'transparent', color: arkmeTheme.secondary, font: 'inherit', cursor: 'pointer', padding: 6 }}>{store.notice}</button>}</context.Provider>
 }
 export function MessageQuoteThreadBadge({ item }: { item: ArkmeTimelineItem }) {
